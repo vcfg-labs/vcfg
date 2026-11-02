@@ -598,12 +598,14 @@ pl.append(f"#define NET_POOL_SIZE 0x{off:X}u")
 pl.append("static const struct { uint32_t pool, size; } k_net_v[NET_NV] = {")
 pl += [f"    {{ NET_POOL_{p} + 0x{o:X}u, 0x{b:X}u }},   // {n}" for n, p, o, b in pool.slots]
 pl.append("};")
-pl.append("static const struct { const char *name; const uint32_t *code; uint32_t nwords, rsrc1, rsrc2, gx, gy; } k_net_pass[NET_NPASS] = {")
+pl.append("static const struct { const char *name; const uint32_t *code; uint32_t nwords, rsrc1, rsrc2, gx, gy, chain; } k_net_pass[NET_NPASS] = {")
 print(f"{'pass':10s} {'dispatch':>9s} {'px':>8s} {'MAC/px':>7s} {'GFLOP':>6s}")
-for name, s, gx, gy in passes:
+for i, (name, s, gx, gy) in enumerate(passes):
+    # next pass is another piece of the same search or box: they read the same input and write different channels
+    chain = int(i + 1 < len(passes) and "_" in name and name[:3] in ("sad", "box") and passes[i + 1][0].split("_")[0] == name.split("_")[0])
     open(os.path.join(sd, f"n_{name}.ll"), "w").write(s.text())
     up = f"N_{name.upper()}"
-    pl.append(f'    {{ "{name}", n_{name}_code, {up}_NWORDS, {up}_RSRC1, {up}_RSRC2, {gx}, {gy} }},')
+    pl.append(f'    {{ "{name}", n_{name}_code, {up}_NWORDS, {up}_RSRC1, {up}_RSRC2, {gx}, {gy}, {chain} }},')
     px = s.w * s.h
     g = 2 * s.macs * px / 1e9
     total += g

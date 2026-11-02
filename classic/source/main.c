@@ -4925,7 +4925,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         mid_lru_flipped(&g_mid_lru, mi1 - (uint32_t)g_mbase, third_flip && mid2_flip_idx == mi2 && mi2 >= (uint32_t)g_mbase &&
                                         mi2 < (uint32_t)g_mbase + (uint32_t)g_nmid, mi2 - (uint32_t)g_mbase);
                     g_slot_three[slot] = (uint8_t)(third_flip ? 1 : 0);
-                    net_tick(g_buf[g_prev_idx], g_buf[index], g_pitch, tidx);
+                    net_tick(g_flips, g_buf[g_prev_idx], g_buf[index], g_pitch, tidx);
                     n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[index], g_buf[mi1], g_buf[mi2], g_pitch,
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
@@ -5526,7 +5526,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                         pcopy = 0;
                     }
                 }
-                net_tick(g_buf[g_prev_idx], g_buf[u_idx], g_pitch, tidx);
+                net_tick(vf, g_buf[g_prev_idx], g_buf[u_idx], g_pitch, tidx);
                 n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[u_idx], g_buf[mi1], g_buf[mi2], g_pitch,
                                     tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);

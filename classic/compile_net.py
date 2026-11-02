@@ -1,6 +1,6 @@
 """classic/gen_shaders.py on the net's shaders, with the instruction scheduler off: it spills the largest ones otherwise."""
 import subprocess, sys, pathlib, runpy
-sys.path.insert(0, "E:/ngfg/port/vcfg/classic")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import gen_shaders
 real = subprocess.run
 def run(cmd, **kw):
