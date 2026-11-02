@@ -296,6 +296,7 @@ static int g_diag_hooks = 0, g_pad_state_hooked = 0, g_pad_read_hooked = 0;
 static FILE *g_log = NULL;
 static uint64_t g_freq = 0, g_t0 = 0, g_last = 0, g_win_t = 0, g_fps_win_t = 0;
 static uint32_t g_flips = 0, g_win_n = 0, g_fps_win_n = 0;
+static uint32_t g_ts_ticks_per_ms = 0;            // GPU timestamp clock, from the PASSES window (0 = not measured yet); moved up for net_time.h
 static double g_win_max = 0.0;
 
 // ---- 1.1: Frame interval & fractional pulldown scheduler state ----
@@ -1625,6 +1626,8 @@ static int post_mid_only(void)
     }
     return g_mid_only;
 }
+
+#include "net_time.h"   // test build: see that file
 
 static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M1, uint64_t M2,
                                 uint32_t pitch, uint32_t tidx, uint32_t nbytes, uint32_t slot, uint32_t seq,
@@ -3328,7 +3331,6 @@ static Below30 g_b30;                             // below-30 regime state (pace
 // flipped longest ago, and the regime is fed own - our extra GPU time.
 static MidLru g_mid_lru;
 static B30Extra g_b30x;
-static uint32_t g_ts_ticks_per_ms = 0;            // GPU timestamp clock, from the PASSES window (0 = not measured yet)
 static uint8_t g_slot_three[4];                   // the pair of each DCB slot had 3 slots (read back 3 frames later)
 static uint32_t b30c_win_f1_after3_us, b30c_win_n_after3, b30c_win_f1_us, b30c_win_n;   // B30COST line, per HOOK window
 static volatile uint32_t g_pll_t_permille = 500u;
@@ -4923,6 +4925,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         mid_lru_flipped(&g_mid_lru, mi1 - (uint32_t)g_mbase, third_flip && mid2_flip_idx == mi2 && mi2 >= (uint32_t)g_mbase &&
                                         mi2 < (uint32_t)g_mbase + (uint32_t)g_nmid, mi2 - (uint32_t)g_mbase);
                     g_slot_three[slot] = (uint8_t)(third_flip ? 1 : 0);
+                    net_tick(g_buf[g_prev_idx], g_buf[index], g_pitch, tidx);
                     n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[index], g_buf[mi1], g_buf[mi2], g_pitch,
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
@@ -5523,6 +5526,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                         pcopy = 0;
                     }
                 }
+                net_tick(g_buf[g_prev_idx], g_buf[u_idx], g_pitch, tidx);
                 n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[u_idx], g_buf[mi1], g_buf[mi2], g_pitch,
                                     tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
