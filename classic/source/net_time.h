@@ -60,7 +60,10 @@ static void net_setup(void)
     uint32_t *tb = (uint32_t *)(ctl + NET_TBL_OFF);
     tb[16] = 2u | (2u << 3) | (2u << 6) | (1u << 15); tb[17] = 0; tb[18] = (1u << 20) | (1u << 22); tb[19] = 0;   // +0x40 S#, as fill_table8
     for (int i = 0; i < NET_NV; i++)
+    {
         make_v(tb + 20 + i * 4, (uint64_t)(uintptr_t)(pool + k_net_v[i].pool), k_net_v[i].size);
+        tb[20 + i * 4 + 3] = k_net_v[i].word3;
+    }
     uint64_t tbl = (uint64_t)(uintptr_t)tb;
     uint64_t code_pg[NET_NPASS];
     for (int i = 0; i < NET_NPASS; i++) {

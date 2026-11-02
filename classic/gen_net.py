@@ -36,6 +36,10 @@ declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.floor.f32(float)
+declare float @llvm.amdgcn.s.buffer.load.f32(<4 x i32>, i32, i32 immarg)
+declare <4 x float> @llvm.amdgcn.raw.buffer.load.format.v4f32(<4 x i32>, i32, i32, i32 immarg)
+declare i32 @llvm.amdgcn.sad.u8(i32, i32, i32)
+declare void @llvm.amdgcn.s.barrier()
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.exp2.f32(float)
 declare float @llvm.amdgcn.rcp.f32(float)
@@ -66,7 +70,7 @@ class S:
 
     def __init__(self, name, w, h):
         self.name, self.lines, self.n, self.macs = name, [], 0, 0
-        self.w, self.h, self.desc = w, h, {}
+        self.w, self.h, self.desc, self.glob = w, h, {}, ""
         self.e("  %lx = and i32 %tid, 7")
         self.e("  %ly = lshr i32 %tid, 3")
         self.e("  %bx = shl i32 %gx, 3")
@@ -157,7 +161,7 @@ class S:
         return self.op(f"add i32 {r}, {c}")
 
     def text(self):
-        return (HEAD % self.name) + "\n".join(self.lines) + "\n" + TAIL
+        return (HEAD % self.name).replace("\ndefine amdgpu_cs", "\n" + self.glob + "\ndefine amdgpu_cs") + "\n".join(self.lines) + "\n" + TAIL
 
 
 def vec(c):
@@ -170,8 +174,8 @@ class Pool:
     def __init__(self):
         self.slots = []     # (name, pool, offset, bytes)
 
-    def add(self, name, pool, offset, size):
-        self.slots.append((name, pool, offset, size))
+    def add(self, name, pool, offset, size, word3=0x27FAC):
+        self.slots.append((name, pool, offset, size, word3))
         return len(self.slots) - 1
 
 
@@ -582,6 +586,8 @@ for i in range(len(L)):
     level_conv(i)
 blend_passes()
 
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench_part.py"), encoding="utf-8").read())
+
 os.makedirs(OUT, exist_ok=True)
 sd = os.path.join(OUT, "shaders")
 os.makedirs(sd, exist_ok=True)
@@ -595,8 +601,8 @@ for k in ("PYR", "FLOW", "INPUT", "A", "B"):
     pl.append(f"#define NET_POOL_{k} 0x{off:X}u")
     off += (ps[k] + 0xFFFF) & ~0xFFFF
 pl.append(f"#define NET_POOL_SIZE 0x{off:X}u")
-pl.append("static const struct { uint32_t pool, size; } k_net_v[NET_NV] = {")
-pl += [f"    {{ NET_POOL_{p} + 0x{o:X}u, 0x{b:X}u }},   // {n}" for n, p, o, b in pool.slots]
+pl.append("static const struct { uint32_t pool, size, word3; } k_net_v[NET_NV] = {")
+pl += [f"    {{ NET_POOL_{p} + 0x{o:X}u, 0x{b:X}u, 0x{w3:X}u }},   // {n}" for n, p, o, b, w3 in pool.slots]
 pl.append("};")
 pl.append("static const struct { const char *name; const uint32_t *code; uint32_t nwords, rsrc1, rsrc2, gx, gy, chain; } k_net_pass[NET_NPASS] = {")
 print(f"{'pass':10s} {'dispatch':>9s} {'px':>8s} {'MAC/px':>7s} {'GFLOP':>6s}")
