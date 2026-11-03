@@ -15,6 +15,12 @@ OUT = sys.argv[1]
 LEVELS = ast.literal_eval(sys.argv[2]) if len(sys.argv) > 2 else ((16, 32, 3, 4), (8, 20, 3, 2), (4, 12, 2, 1))
 SB = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 BLEND = 8
+# NET_LEAN=1: first layer 3x3 only over the images, 1x1 over the rest (model.py lean). NET_BLEND3=c: one-pass Blend3 of c channels
+# (sblend must be 0), the 1/4 still difference travels with the flow. NET_VARIANTS=1: extra passes after the net, ways of doing res4.
+LEAN = bool(os.environ.get("NET_LEAN"))
+BLEND3 = int(os.environ.get("NET_BLEND3", 0))
+VARIANTS = bool(os.environ.get("NET_VARIANTS"))
+HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
 assert SB <= 2, "1/2-res context layout holds 4 x 2 channels"
 W, H = 1920, 1088
 rnd = random.Random(14)
@@ -71,8 +77,9 @@ def fl(v):
 class S:
     """One shader: emits IR lines, new SSA names, and keeps the count of multiply-adds with a weight."""
 
-    def __init__(self, name, w, h):
+    def __init__(self, name, w, h, fence=True):
         self.name, self.lines, self.n, self.macs = name, [], 0, 0
+        self.fence = fence
         self.w, self.h, self.desc, self.glob = w, h, {}, ""
         self.e("  %lx = and i32 %tid, 7")
         self.e("  %ly = lshr i32 %tid, 3")
@@ -131,7 +138,8 @@ class S:
     def sync(self):
         """Fence between one fetch's multiply-adds and the next fetch: llc otherwise clusters all fetches of a tap first,
         32 values + 32 accumulators spill."""
-        self.e("  call void @llvm.amdgcn.s.waitcnt(i32 0)")
+        if self.fence:
+            self.e("  call void @llvm.amdgcn.s.waitcnt(i32 0)")
 
     def fop(self, o, a, b):
         return self.op(f"{o} float {a}, {b}")
@@ -204,7 +212,7 @@ def typed(name, p, off, size, fmt):
     return i
 
 
-ps = {"PYR": 0, "FLOW": 0, "INPUT": 4 * W * H, "A": 16 * (W // 2) * (H // 2), "B": 0, "WPK": 0, "C1": 0, "C2": 0}
+ps = {"PYR": 0, "FLOW": 0, "INPUT": 4 * W * H, "A": 0 if BLEND3 else 16 * (W // 2) * (H // 2), "B": 0, "WPK": 0, "C1": 0, "C2": 0}
 PYR, FLOW, INP, A, B, WPK, C1, C2 = {}, {}, {}, {}, {}, {}, {}, {}
 for s, c, d, r, w, h, k in L:
     PYR[s] = typed(f"pyr{s}", "PYR", ps["PYR"], 8 * w * h, RGBA8)
@@ -222,8 +230,9 @@ for s, c, d, r, w, h, k in L:
         C1[s] = pool.add(f"c1_{s}", "C1", 0, 4 * nd * w * h)
         C2[s] = pool.add(f"c2_{s}", "C2", 0, 4 * nd * w * h)
         ps["WPK"], ps["C1"], ps["C2"] = max(ps["WPK"], 8 * w * h), max(ps["C1"], 4 * nd * w * h), max(ps["C2"], 4 * nd * w * h)
-CTXIN = pool.add("ctxin", "INPUT", 0, 4 * W * H)
-CTXOUT = pool.add("ctxout", "A", 0, 16 * (W // 2) * (H // 2))
+if SB:
+    CTXIN = pool.add("ctxin", "INPUT", 0, 4 * W * H)
+    CTXOUT = pool.add("ctxout", "A", 0, 16 * (W // 2) * (H // 2))
 OUTF = pool.add("out", "INPUT", 0, 4 * W * H)
 
 
@@ -281,8 +290,8 @@ def down2(sf, st):
     add(s.name, s, *groups(w, h))
 
 
-def bilinear_flow(s, flow_slot, wp, hp, up):
-    """flow + mask of the coarser level at this pixel: 4 taps, 5 channels in 2 RGBA16F texels. Returns 5 floats."""
+def bilinear_flow(s, flow_slot, wp, hp, up, nch=5):
+    """flow + mask (+ still difference) of the coarser level at this pixel: 4 taps, nch channels in 2 RGBA16F texels."""
     fx = s.fop("fmul", s.fop("fadd", s.op("uitofp i32 %x to float"), fl(0.5)), fl(1.0 / up))
     fy = s.fop("fmul", s.fop("fadd", s.op("uitofp i32 %y to float"), fl(0.5)), fl(1.0 / up))
     fx, fy = s.fop("fsub", fx, fl(0.5)), s.fop("fsub", fy, fl(0.5))
@@ -296,7 +305,7 @@ def bilinear_flow(s, flow_slot, wp, hp, up):
     r1 = s.op(f"mul i32 {iy1}, {wp * 16}")
     c0 = s.op(f"shl i32 {ix}, 4")
     c1 = s.op(f"shl i32 {ix1}, 4")
-    acc = [fl(0.0)] * 5
+    acc = [fl(0.0)] * nch
     wx = (s.fop("fsub", fl(1.0), ax), ax)
     wy = (s.fop("fsub", fl(1.0), ay), ay)
     for j, r in enumerate((r0, r1)):
@@ -304,7 +313,7 @@ def bilinear_flow(s, flow_slot, wp, hp, up):
             a = s.op(f"add i32 {r}, {c}")
             v = s.load4(flow_slot, a) + s.load4(flow_slot, s.op(f"add i32 {a}, 8"))
             wt = s.fop("fmul", wx[i], wy[j])
-            for n in range(5):
+            for n in range(nch):
                 acc[n] = s.mad(v[n], wt, acc[n])
     return [s.fop("fmul", a, fl(float(up))) if n < 4 else a for n, a in enumerate(acc)]
 
@@ -446,6 +455,30 @@ def level_conv(i):
     taps = s.taps3(24)
     ctaps = s.taps3(nd * 4) if k else [None] * 9
     acc = [fl(0.0)] * c
+    if LEAN:    # INP: vec0 = aw, cw0; vec1 = cw1, cw2, diff, f0; vec2 = f1, f2, f3, mask
+        for tap in taps:
+            for g in range(2):
+                v = s.load4(INP[sc], s.op(f"add i32 {tap}, {8 * g}") if g else tap)
+                for x in v[:4 - 2 * g]:
+                    acc = [s.mac(x, a) for a in acc]
+                s.sync()
+        off = s.here(24)
+        for x in s.load4(INP[sc], s.op(f"add i32 {off}, 8"))[2:] + s.load4(INP[sc], s.op(f"add i32 {off}, 16")):
+            acc = [s.mac(x, a) for a in acc]
+        s.sync()
+        if k:
+            co, n = s.here(nd * 4), 0
+            for j0 in range(0, nd, 4):
+                v = s.op(f"call <4 x i32> @llvm.amdgcn.raw.buffer.load.v4i32(<4 x i32> {s.desc_v(C2[sc])}, i32 {s.op(f'add i32 {co}, {4 * j0}')}, i32 0, i32 0)")
+                for j in range(j0, min(j0 + 4, nd)):
+                    dw = s.op(f"extractelement <4 x i32> {v}, i32 {j - j0}")
+                    for b in range(4):
+                        if n < k:
+                            x = s.op(f"uitofp i32 {s.op(f'and i32 {s.op(f'lshr i32 {dw}, {8 * b}')}, 255')} to float")
+                            acc = [s.mac(x, a2) for a2 in acc]
+                            n += 1
+                s.sync()
+        taps, ctaps = [], []
     for tap, ctap in zip(taps, ctaps):
         for g in range(3):
             v = s.load4(INP[sc], s.op(f"add i32 {tap}, {8 * g}") if g else tap)
@@ -482,7 +515,15 @@ def level_conv(i):
         add(s.name, s, *groups(w, h))
         src, dst = dst, src
     s = S(f"head{sc}", w, h)
-    acc = conv3(s, src, c, 5)
+    if HEAD1:
+        acc, fo = [fl(0.0)] * 5, s.here(8 * vec(c))
+        for g in range(vec(c)):
+            v = s.load4(src, s.op(f"add i32 {fo}, {8 * g}") if g else fo)
+            for q in range(4):
+                if g * 4 + q < c:
+                    acc = [s.mac(v[q], a) for a in acc]
+    else:
+        acc = conv3(s, src, c, 5)
     off = s.here(24)
     prev = s.load4(INP[sc], s.op(f"add i32 {off}, 8")) + s.load4(INP[sc], s.op(f"add i32 {off}, 16"))
     # prev[3..7] = flow / s, mask: antisymmetric update as in the net
@@ -497,7 +538,14 @@ def level_conv(i):
     m = s.fop("fadd", prev[7], acc[4])
     o = s.here(16)
     s.store4(FLOW[sc], o, [f0, f1, f2, f3])
-    s.store4(FLOW[sc], s.op(f"add i32 {o}, 8"), [m, fl(0.0), fl(0.0), fl(0.0)])
+    still = fl(0.0)
+    if BLEND3 and i == len(L) - 1:      # |a - c| of the 1/4 pyramid: Blend3's dii, read with the flow's own 4 taps
+        pa = s.here(4)
+        va, vc = s.load4(PYR[sc], pa), s.load4(PYR[sc], s.op(f"add i32 {pa}, {4 * w * h}"))
+        for q in range(3):
+            still = s.fop("fadd", still, s.abs(s.fop("fsub", va[q], vc[q])))
+        still = s.fop("fmul", still, fl(1 / 3))
+    s.store4(FLOW[sc], s.op(f"add i32 {o}, 8"), [m, still, fl(0.0), fl(0.0)])
     add(s.name, s, *groups(w, h))
 
 
@@ -537,7 +585,48 @@ def blend_features(s):
     return x, w0, w1, i0, i1, fl5[4], dii, vm
 
 
+def blend3_pass():
+    """model.py Blend3: one full-res pass."""
+    s = S("blend3", W, 1080)
+    last = L[-1]
+    fl6 = bilinear_flow(s, FLOW[last[0]], last[4], last[5], last[0], 6)
+    tex, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
+    bx, by = s.op("uitofp i32 %x to float"), s.op("uitofp i32 %y to float")
+
+    def sample(f, u, v):
+        t = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {u}, float {v}, <8 x i32> {tex[f]}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+        return [s.op(f"extractelement <4 x float> {t}, i32 {q}") for q in range(3)]
+
+    w0 = sample(0, s.fop("fadd", bx, fl6[0]), s.fop("fadd", by, fl6[1]))
+    w1 = sample(1, s.fop("fadd", bx, fl6[2]), s.fop("fadd", by, fl6[3]))
+    i0, i1 = sample(0, bx, by), sample(1, bx, by)
+    w1a = [s.mad(a, fl(1.03), fl(-0.01)) for a in w1]
+    i1a = [s.mad(a, fl(1.03), fl(-0.01)) for a in i1]
+
+    def lum(a, b):
+        e = fl(0.0)
+        for q in range(3):
+            e = s.fop("fadd", e, s.abs(s.fop("fsub", a[q], b[q])))
+        return s.fop("fmul", e, fl(1 / 3))
+
+    ml, dii = fl6[4], fl6[5]
+    vx, vy = s.fop("fsub", fl6[0], fl6[2]), s.fop("fsub", fl6[1], fl6[3])
+    vm = s.fop("fmul", s.op(f"call float @llvm.sqrt.f32(float {s.mad(vx, vx, s.fop('fmul', vy, vy))})"), fl(0.05))
+    x = [ml, lum(w0, w1a), lum(w0, i1a), lum(w1a, i0), lum(w0, i0), lum(w1a, i1a), dii, vm]
+    h = []
+    for c in range(BLEND3):
+        acc = fl(0.0)
+        for v in x:
+            acc = s.mac(v, acc)
+        h.append(s.leaky(acc))
+    blend_out(s, h, ml, dii, vm, w0, w1, i0, i1)
+    add(s.name, s, 240, 135)
+
+
 def blend_passes():
+    if BLEND3:
+        blend3_pass()
+        return
     if SB:
         s = S("blend1", W, 1080)
         x, *_ = blend_features(s)
@@ -611,6 +700,11 @@ def blend_passes():
         for ch in range(SB):
             v = s.op(f"sitofp i32 {s.op(f'ashr i32 {s.op(f'shl i32 {w}, {16 - 16 * ch}')}, 16')} to float")
             h[ch] = s.fop("fadd", h[ch], s.fop("fmul", v, fl(1 / 4096.0)))
+    blend_out(s, h, ml, dii, vm, w0, w1, i0, i1)
+    add(s.name, s, 240, 135)
+
+
+def blend_out(s, h, ml, dii, vm, w0, w1, i0, i1):
     d = [fl(0.0)] * 2
     for v in h:
         d = [s.mac(v, a) for a in d]
@@ -634,7 +728,56 @@ def blend_passes():
         b = s.op(f"fptoui float {s.fop('fmul', c, fl(255.0))} to i32")
         word = s.op(f"or i32 {word}, {s.op(f'shl i32 {b}, {8 * q}')}")
     s.e(f"  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {word}, <4 x i32> {s.desc_v(OUTF)}, i32 {s.here(4)}, i32 0, i32 0)")
-    add(s.name, s, 240, 135)
+
+
+def variants():
+    """Why is the real res4 twice the block benchmark's conv? Each pass changes one thing against vbase, the same pass again."""
+    sc, c, _, _, w, h, _ = L[-1]
+    ncs = {"c8": 8}.get
+    st = typed("vstatic", "VAR", 0, 24 * w * h, RGBA16F)        # never written: its data is not fresh from the last pass
+    raw = pool.add("vraw", "VAR2", 0, 48 * w * h)
+    ps["VAR"], ps["VAR2"] = 24 * w * h, 48 * w * h
+    planes = [typed(f"vp{g}", "VAR", 8 * g * w * h, 8 * w * h, RGBA16F) for g in range(3)]
+    for mode in ("base", "nf", "nores", "raw", "static", "c8", "planar"):
+        cc = ncs(mode, c)
+        s = S(f"v{mode}", w, h, fence=mode != "nf")
+        src = st if mode == "static" else B[sc]
+        if mode == "planar":        # one 8-byte texel per plane: more texels in a cache line
+            acc = [fl(0.0)] * cc
+            for g in range(vec(cc)):
+                for tap in s.taps3(8):
+                    v = s.load4(planes[g], tap)
+                    for x in v:
+                        acc = [s.mac(x, a) for a in acc]
+                    s.sync()
+        else:
+            acc = conv3(s, src, cc, cc)
+        acc = [s.leaky(a) for a in acc]
+        off = s.here(8 * vec(c))
+        for g in range(vec(cc)):
+            o = s.op(f"add i32 {off}, {8 * g}") if g else off
+            q4 = (acc + [fl(0.0)] * 3)[g * 4:g * 4 + 4]
+            if mode == "nores":
+                s.store4(A[sc], o, q4)
+            elif mode == "raw":
+                s.store4(raw, s.op(f"add i32 {off}, {8 * g}") if g else off, q4)
+            else:
+                v = s.load4(src, o)
+                s.store4(A[sc], o, [s.fop("fadd", v[q], q4[q]) for q in range(4)])
+        add(s.name, s, *groups(w, h))
+    # the pyramid of one frame: the other one is last frame's, if the buffers stay
+    s = S("vdown1", w, h)
+    tex, smp = s.desc_t(1), s.desc_s()
+    bx, by = s.op("uitofp i32 %x to float"), s.op("uitofp i32 %y to float")
+    acc = [fl(0.0)] * 3
+    for oy in (1.0, 3.0):
+        for ox in (1.0, 3.0):
+            u, v = s.mad(bx, fl(float(sc)), fl(ox)), s.mad(by, fl(float(sc)), fl(oy))
+            t = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {u}, float {v}, <8 x i32> {tex}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            for i in range(3):
+                acc[i] = s.fop("fadd", acc[i], s.op(f"extractelement <4 x float> {t}, i32 {i}"))
+    s.store4(PYR[sc], s.here(4), [s.fop("fmul", a, fl(0.25)) for a in acc] + [fl(0.0)])
+    add(s.name, s, *groups(w, h))
 
 
 down4()
@@ -646,6 +789,8 @@ for i in range(len(L)):
     level_cost(i)
     level_conv(i)
 blend_passes()
+if VARIANTS:
+    variants()
 
 os.makedirs(OUT, exist_ok=True)
 sd = os.path.join(OUT, "shaders")
@@ -657,6 +802,7 @@ pl = ["// generated by gen_net.py", f"#define NET_NPASS {len(passes)}", f"#defin
 off = 0
 for k in ps:
     pl.append(f"#define NET_POOL_{k} 0x{off:X}u")
+    print(f"pool {k}: {ps[k] / 1048576:.2f} MB")
     off += (ps[k] + 0xFFFF) & ~0xFFFF
 pl.append(f"#define NET_POOL_SIZE 0x{off:X}u")
 pl.append("static const struct { uint32_t pool, size, word3; } k_net_v[NET_NV] = {")
