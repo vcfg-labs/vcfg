@@ -20,6 +20,7 @@ BLEND = 8
 LEAN = bool(os.environ.get("NET_LEAN"))
 BLEND3 = int(os.environ.get("NET_BLEND3", 0))
 VARIANTS = bool(os.environ.get("NET_VARIANTS"))
+PLANAR = bool(os.environ.get("NET_PLANAR"))     # features in planes of 8-byte texels, a fetch per plane: run 4 vplanar, 3 x faster than interleaved at 1/4
 HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
 SEP = int(os.environ.get("NET_SEP", 0))         # model.py sep: levels of this scale and coarser
 assert SB <= 2, "1/2-res context layout holds 4 x 2 channels"
@@ -370,10 +371,9 @@ def level_warp(i):
     diff = s.fop("fmul", diff, fl(1 / 3))
     fs = [s.fop("fmul", f, fl(1.0 / sc)) for f in fl5[:4]] + [fl5[4]]
     ch = aw + cw + [diff] + fs
-    off = s.here(24)
+    off = s.here(vstride(3))
     for g in range(3):
-        o = s.op(f"add i32 {off}, {8 * g}") if g else off
-        s.store4(INP[sc], o, ch[g * 4:g * 4 + 4])
+        s.store4(INP[sc], voff(s, off, g), ch[g * 4:g * 4 + 4])
     if k:       # the same warped frames packed for the search
         pk = s.here(8)
         s.e(f"  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {pack8(s, aw)}, <4 x i32> {s.desc_v(WPK[sc])}, i32 {pk}, i32 0, i32 0)")
@@ -435,10 +435,31 @@ def level_cost(i):
         add(s.name, s, *groups(w, h))
 
 
+def vstride(n):
+    """bytes per pixel of the buffer's one addressing unit: a plane's 8 under PLANAR, all n vectors otherwise"""
+    return 8 if PLANAR else 8 * n
+
+
+def voff(s, base, g):
+    """address of vector g of a pixel, base from taps3 or here with vstride"""
+    if not g:
+        return base
+    return s.op(f"add i32 {base}, {8 * g * s.w * s.h if PLANAR else 8 * g}")
+
+
 def conv3(s, in_slot, cin, cout):
     """3x3 convolution over an RGBA16F buffer: one texel at a time, its 4 values go straight into the cout accumulators."""
-    taps = s.taps3(8 * vec(cin))
     acc = [fl(0.0)] * cout
+    if PLANAR:
+        for g in range(vec(cin)):
+            for tap in s.taps3(8):
+                v = s.load4(in_slot, voff(s, tap, g))
+                for q in range(4):
+                    if g * 4 + q < cin:
+                        acc = [s.mac(v[q], a) for a in acc]
+                s.sync()
+        return acc
+    taps = s.taps3(8 * vec(cin))
     for tap in taps:
         for g in range(vec(cin)):
             v = s.load4(in_slot, s.op(f"add i32 {tap}, {8 * g}") if g else tap)
@@ -452,12 +473,20 @@ def conv3(s, in_slot, cin, cout):
 def sepconv3(s, in_slot, c):
     """Depthwise 3x3 + 1x1 over an RGBA16F buffer. No activation between the two, as in model.py."""
     dw = [fl(0.0)] * c
-    for tap in s.taps3(8 * vec(c)):
+    if PLANAR:
         for g in range(vec(c)):
-            v = s.load4(in_slot, s.op(f"add i32 {tap}, {8 * g}") if g else tap)
-            for q in range(4):
-                if g * 4 + q < c:
-                    dw[g * 4 + q] = s.mac(v[q], dw[g * 4 + q])
+            for tap in s.taps3(8):
+                v = s.load4(in_slot, voff(s, tap, g))
+                for q in range(4):
+                    if g * 4 + q < c:
+                        dw[g * 4 + q] = s.mac(v[q], dw[g * 4 + q])
+    else:
+        for tap in s.taps3(8 * vec(c)):
+            for g in range(vec(c)):
+                v = s.load4(in_slot, s.op(f"add i32 {tap}, {8 * g}") if g else tap)
+                for q in range(4):
+                    if g * 4 + q < c:
+                        dw[g * 4 + q] = s.mac(v[q], dw[g * 4 + q])
     acc = [fl(0.0)] * c
     for x in dw:
         acc = [s.mac(x, a) for a in acc]
@@ -470,18 +499,19 @@ def level_conv(i, first_name=None):
     nd = (k + 3) // 4
     lean = LEAN and not first_name
     s = S(first_name or f"first{sc}", w, h)
-    taps = s.taps3(24)
+    taps = s.taps3(vstride(3))
     ctaps = s.taps3(nd * 4) if k else [None] * 9
     acc = [fl(0.0)] * c
     if lean:    # INP: vec0 = aw, cw0; vec1 = cw1, cw2, diff, f0; vec2 = f1, f2, f3, mask
-        for tap in taps:
-            for g in range(2):
-                v = s.load4(INP[sc], s.op(f"add i32 {tap}, {8 * g}") if g else tap)
-                for x in v[:4 - 2 * g]:
-                    acc = [s.mac(x, a) for a in acc]
-                s.sync()
-        off = s.here(24)
-        for x in s.load4(INP[sc], s.op(f"add i32 {off}, 8"))[2:] + s.load4(INP[sc], s.op(f"add i32 {off}, 16")):
+        for g in range(2) if PLANAR else [None]:
+            for tap in s.taps3(vstride(3)):
+                for g2 in (g,) if PLANAR else range(2):
+                    v = s.load4(INP[sc], voff(s, tap, g2))
+                    for x in v[:4 - 2 * g2]:
+                        acc = [s.mac(x, a) for a in acc]
+                    s.sync()
+        off = s.here(vstride(3))
+        for x in s.load4(INP[sc], voff(s, off, 1))[2:] + s.load4(INP[sc], voff(s, off, 2)):
             acc = [s.mac(x, a) for a in acc]
         s.sync()
         if k:
@@ -497,8 +527,14 @@ def level_conv(i, first_name=None):
                             n += 1
                 s.sync()
         taps, ctaps = [], []
-    for tap, ctap in zip(taps, ctaps):
+    if PLANAR and not lean:     # the images plane by plane, then the costs tap by tap
         for g in range(3):
+            for tap in s.taps3(8):
+                for x in s.load4(INP[sc], voff(s, tap, g)):
+                    acc = [s.mac(x, a) for a in acc]
+                s.sync()
+    for tap, ctap in zip(taps, ctaps):
+        for g in range(3) if not PLANAR else ():
             v = s.load4(INP[sc], s.op(f"add i32 {tap}, {8 * g}") if g else tap)
             for x in v:
                 acc = [s.mac(x, a) for a in acc]
@@ -516,9 +552,9 @@ def level_conv(i, first_name=None):
                         n += 1
             s.sync()
     acc = [s.leaky(a) for a in acc]
-    off = s.here(8 * vec(c))
+    off = s.here(vstride(vec(c)))
     for g in range(vec(c)):
-        s.store4(B[sc], s.op(f"add i32 {off}, {8 * g}") if g else off, (acc + [fl(0.0)] * 3)[g * 4:g * 4 + 4])
+        s.store4(B[sc], voff(s, off, g), (acc + [fl(0.0)] * 3)[g * 4:g * 4 + 4])
     add(s.name, s, *groups(w, h))
     if first_name:
         return
@@ -527,25 +563,25 @@ def level_conv(i, first_name=None):
         s = S(f"res{sc}_{n}", w, h)
         acc = sepconv3(s, src, c) if SEP and sc >= SEP else conv3(s, src, c, c)
         acc = [s.leaky(a) for a in acc]
-        off = s.here(8 * vec(c))
+        off = s.here(vstride(vec(c)))
         for g in range(vec(c)):       # x + conv(x)
-            o = s.op(f"add i32 {off}, {8 * g}") if g else off
+            o = voff(s, off, g)
             v = s.load4(src, o)
             s.store4(dst, o, [s.fop("fadd", v[q], acc[g * 4 + q]) if g * 4 + q < c else fl(0.0) for q in range(4)])
         add(s.name, s, *groups(w, h))
         src, dst = dst, src
     s = S(f"head{sc}", w, h)
     if HEAD1:
-        acc, fo = [fl(0.0)] * 5, s.here(8 * vec(c))
+        acc, fo = [fl(0.0)] * 5, s.here(vstride(vec(c)))
         for g in range(vec(c)):
-            v = s.load4(src, s.op(f"add i32 {fo}, {8 * g}") if g else fo)
+            v = s.load4(src, voff(s, fo, g))
             for q in range(4):
                 if g * 4 + q < c:
                     acc = [s.mac(v[q], a) for a in acc]
     else:
         acc = conv3(s, src, c, 5)
-    off = s.here(24)
-    prev = s.load4(INP[sc], s.op(f"add i32 {off}, 8")) + s.load4(INP[sc], s.op(f"add i32 {off}, 16"))
+    off = s.here(vstride(3))
+    prev = s.load4(INP[sc], voff(s, off, 1)) + s.load4(INP[sc], voff(s, off, 2))
     # prev[3..7] = flow / s, mask: antisymmetric update as in the net
     dvx, dvy = s.fop("fmul", acc[0], fl(-0.5)), s.fop("fmul", acc[1], fl(-0.5))
     ox, oy = s.fop("fmul", acc[2], fl(0.1)), s.fop("fmul", acc[3], fl(0.1))
@@ -835,6 +871,16 @@ for i in range(len(L)):
 blend_passes()
 if VARIANTS:
     variants()
+if PLANAR:      # one more res4 layer without the fences: does it add to the planar gain
+    sc, c = L[-1][0], L[-1][1]
+    s = S("vpnf", L[-1][4], L[-1][5], fence=False)
+    acc = [s.leaky(a) for a in conv3(s, B[sc], c, c)]
+    off = s.here(8)
+    for g in range(vec(c)):
+        o = voff(s, off, g)
+        v = s.load4(B[sc], o)
+        s.store4(A[sc], o, [s.fop("fadd", v[q], acc[g * 4 + q]) if g * 4 + q < c else fl(0.0) for q in range(4)])
+    add(s.name, s, *groups(L[-1][4], L[-1][5]))
 
 os.makedirs(OUT, exist_ok=True)
 sd = os.path.join(OUT, "shaders")
