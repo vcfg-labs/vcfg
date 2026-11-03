@@ -21,6 +21,7 @@ LEAN = bool(os.environ.get("NET_LEAN"))
 BLEND3 = int(os.environ.get("NET_BLEND3", 0))
 VARIANTS = bool(os.environ.get("NET_VARIANTS"))
 HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
+SEP = int(os.environ.get("NET_SEP", 0))         # model.py sep: levels of this scale and coarser
 assert SB <= 2, "1/2-res context layout holds 4 x 2 channels"
 W, H = 1920, 1088
 rnd = random.Random(14)
@@ -448,6 +449,21 @@ def conv3(s, in_slot, cin, cout):
     return acc
 
 
+def sepconv3(s, in_slot, c):
+    """Depthwise 3x3 + 1x1 over an RGBA16F buffer. No activation between the two, as in model.py."""
+    dw = [fl(0.0)] * c
+    for tap in s.taps3(8 * vec(c)):
+        for g in range(vec(c)):
+            v = s.load4(in_slot, s.op(f"add i32 {tap}, {8 * g}") if g else tap)
+            for q in range(4):
+                if g * 4 + q < c:
+                    dw[g * 4 + q] = s.mac(v[q], dw[g * 4 + q])
+    acc = [fl(0.0)] * c
+    for x in dw:
+        acc = [s.mac(x, a) for a in acc]
+    return acc
+
+
 def level_conv(i):
     sc, c, d, r, w, h, k = L[i]
     nd = (k + 3) // 4
@@ -505,7 +521,7 @@ def level_conv(i):
     src, dst = B[sc], A[sc]
     for n in range(d):
         s = S(f"res{sc}_{n}", w, h)
-        acc = conv3(s, src, c, c)
+        acc = sepconv3(s, src, c) if SEP and sc >= SEP else conv3(s, src, c, c)
         acc = [s.leaky(a) for a in acc]
         off = s.here(8 * vec(c))
         for g in range(vec(c)):       # x + conv(x)
@@ -738,29 +754,42 @@ def variants():
     raw = pool.add("vraw", "VAR2", 0, 48 * w * h)
     ps["VAR"], ps["VAR2"] = 24 * w * h, 48 * w * h
     planes = [typed(f"vp{g}", "VAR", 8 * g * w * h, 8 * w * h, RGBA16F) for g in range(3)]
-    for mode in ("base", "nf", "nores", "raw", "static", "c8", "planar"):
+    oplanes = [typed(f"vq{g}", "VAR3", 8 * g * w * h, 8 * w * h, RGBA16F) for g in range(3)]
+    ps["VAR3"] = 24 * w * h
+    # compare: nf, nores, c8, static with base; raw with nores; planar with static (both read never-written data);
+    # block = no fence, no residual, raw store, static input: the block benchmark's f16 form inside this build
+    for mode in ("base", "nf", "nores", "raw", "static", "c8", "planar", "block"):
         cc = ncs(mode, c)
-        s = S(f"v{mode}", w, h, fence=mode != "nf")
-        src = st if mode == "static" else B[sc]
-        if mode == "planar":        # one 8-byte texel per plane: more texels in a cache line
+        s = S(f"v{mode}", w, h, fence=mode not in ("nf", "block"))
+        src = st if mode in ("static", "block") else B[sc]
+        if mode == "planar":        # one 8-byte texel per plane: more texels in a cache line; residual and output planar too
             acc = [fl(0.0)] * cc
-            for g in range(vec(cc)):
+            for pl_ in range(vec(cc)):
                 for tap in s.taps3(8):
-                    v = s.load4(planes[g], tap)
+                    v = s.load4(planes[pl_], tap)
                     for x in v:
                         acc = [s.mac(x, a) for a in acc]
                     s.sync()
-        else:
-            acc = conv3(s, src, cc, cc)
-        acc = [s.leaky(a) for a in acc]
-        off = s.here(8 * vec(c))
+            acc = [s.leaky(a) for a in acc]
+            off = s.here(8)
+            for pl_ in range(vec(cc)):
+                v = s.load4(planes[pl_], off)
+                s.store4(oplanes[pl_], off, [s.fop("fadd", v[q], acc[pl_ * 4 + q]) for q in range(4)])
+            add(s.name, s, *groups(w, h))
+            continue
+        acc = [s.leaky(a) for a in conv3(s, src, cc, cc)]
+        if mode in ("raw", "block"):    # fp32 as in the block benchmark: 16 bytes per texel, 48 per pixel
+            off = s.here(48)
+            for g in range(vec(cc)):
+                s.store4(raw, s.op(f"add i32 {off}, {16 * g}") if g else off, acc[g * 4:g * 4 + 4])
+            add(s.name, s, *groups(w, h))
+            continue
+        off = s.here(8 * vec(cc))
         for g in range(vec(cc)):
             o = s.op(f"add i32 {off}, {8 * g}") if g else off
             q4 = (acc + [fl(0.0)] * 3)[g * 4:g * 4 + 4]
             if mode == "nores":
                 s.store4(A[sc], o, q4)
-            elif mode == "raw":
-                s.store4(raw, s.op(f"add i32 {off}, {8 * g}") if g else off, q4)
             else:
                 v = s.load4(src, o)
                 s.store4(A[sc], o, [s.fop("fadd", v[q], q4[q]) for q in range(4)])
