@@ -464,14 +464,16 @@ def sepconv3(s, in_slot, c):
     return acc
 
 
-def level_conv(i):
+def level_conv(i, first_name=None):
+    """first_name: only a dense first layer under that name, a variant."""
     sc, c, d, r, w, h, k = L[i]
     nd = (k + 3) // 4
-    s = S(f"first{sc}", w, h)
+    lean = LEAN and not first_name
+    s = S(first_name or f"first{sc}", w, h)
     taps = s.taps3(24)
     ctaps = s.taps3(nd * 4) if k else [None] * 9
     acc = [fl(0.0)] * c
-    if LEAN:    # INP: vec0 = aw, cw0; vec1 = cw1, cw2, diff, f0; vec2 = f1, f2, f3, mask
+    if lean:    # INP: vec0 = aw, cw0; vec1 = cw1, cw2, diff, f0; vec2 = f1, f2, f3, mask
         for tap in taps:
             for g in range(2):
                 v = s.load4(INP[sc], s.op(f"add i32 {tap}, {8 * g}") if g else tap)
@@ -518,6 +520,8 @@ def level_conv(i):
     for g in range(vec(c)):
         s.store4(B[sc], s.op(f"add i32 {off}, {8 * g}") if g else off, (acc + [fl(0.0)] * 3)[g * 4:g * 4 + 4])
     add(s.name, s, *groups(w, h))
+    if first_name:
+        return
     src, dst = B[sc], A[sc]
     for n in range(d):
         s = S(f"res{sc}_{n}", w, h)
@@ -601,9 +605,9 @@ def blend_features(s):
     return x, w0, w1, i0, i1, fl5[4], dii, vm
 
 
-def blend3_pass():
+def blend3_pass(name="blend3", channels=0):
     """model.py Blend3: one full-res pass."""
-    s = S("blend3", W, 1080)
+    s = S(name, W, 1080)
     last = L[-1]
     fl6 = bilinear_flow(s, FLOW[last[0]], last[4], last[5], last[0], 6)
     tex, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
@@ -630,7 +634,7 @@ def blend3_pass():
     vm = s.fop("fmul", s.op(f"call float @llvm.sqrt.f32(float {s.mad(vx, vx, s.fop('fmul', vy, vy))})"), fl(0.05))
     x = [ml, lum(w0, w1a), lum(w0, i1a), lum(w1a, i0), lum(w0, i0), lum(w1a, i1a), dii, vm]
     h = []
-    for c in range(BLEND3):
+    for c in range(channels or BLEND3):
         acc = fl(0.0)
         for v in x:
             acc = s.mac(v, acc)
@@ -794,6 +798,17 @@ def variants():
                 v = s.load4(src, o)
                 s.store4(A[sc], o, [s.fop("fadd", v[q], q4[q]) for q in range(4)])
         add(s.name, s, *groups(w, h))
+    # separable layers at 1/4; a dense first layer at 1/16; Blend3 with 8 channels
+    s = S("vsep4", w, h)
+    acc = [s.leaky(a) for a in sepconv3(s, B[sc], c)]
+    off = s.here(8 * vec(c))
+    for g in range(vec(c)):
+        o = s.op(f"add i32 {off}, {8 * g}") if g else off
+        v = s.load4(B[sc], o)
+        s.store4(A[sc], o, [s.fop("fadd", v[q], acc[g * 4 + q]) for q in range(4)])
+    add(s.name, s, *groups(w, h))
+    level_conv(0, "vfirstd16")
+    blend3_pass("vblend8", 8)
     # the pyramid of one frame: the other one is last frame's, if the buffers stay
     s = S("vdown1", w, h)
     tex, smp = s.desc_t(1), s.desc_s()
