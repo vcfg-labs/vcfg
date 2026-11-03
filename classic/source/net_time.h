@@ -64,6 +64,14 @@ static void net_setup(void)
         make_v(tb + 20 + i * 4, (uint64_t)(uintptr_t)(pool + k_net_v[i].pool), k_net_v[i].size);
         tb[20 + i * 4 + 3] = k_net_v[i].word3;
     }
+#ifdef NET_W_BYTES
+    // random weights for the loop variants, the same range as the literals; the V# is bounded to this block
+    uint32_t lcg_ = 12345u;
+    for (uint32_t i = 0; i < NET_W_BYTES / 4u; i++) {
+        lcg_ = lcg_ * 1664525u + 1013904223u;
+        ((float *)(pool + NET_POOL_VW))[i] = ((float)(lcg_ >> 8) / 16777216.0f - 0.5f) * 0.6f;
+    }
+#endif
     uint64_t tbl = (uint64_t)(uintptr_t)tb;
     uint64_t code_pg[NET_NPASS];
     for (int i = 0; i < NET_NPASS; i++) {

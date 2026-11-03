@@ -20,6 +20,7 @@ BLEND = 8
 LEAN = bool(os.environ.get("NET_LEAN"))
 BLEND3 = int(os.environ.get("NET_BLEND3", 0))
 VARIANTS = bool(os.environ.get("NET_VARIANTS"))
+CB = bool(os.environ.get("NET_CB"))     # variants: one res layer of each level with its weights in memory and a MAC loop, against the same layer with literals
 PLANAR = bool(os.environ.get("NET_PLANAR"))     # features in planes of 8-byte texels, a fetch per plane: run 4 vplanar, 3 x faster than interleaved at 1/4
 HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
 SEP = int(os.environ.get("NET_SEP", 0))         # model.py sep: levels of this scale and coarser
@@ -871,7 +872,68 @@ for i in range(len(L)):
 blend_passes()
 if VARIANTS:
     variants()
-if PLANAR:      # one more res4 layer without the fences: does it add to the planar gain
+
+
+def res_cb(i, wslot, wbase):
+    """x + leaky(conv3(x)) with the weights read from memory by a loop over plane * tap: run 5 left 1/16 slow with 113 KB of literals per layer. Same fetches and multiply-adds as the literal layer."""
+    sc, c, _, _, w, h, _ = L[i]
+    s = S(f"vres{sc}cb", w, h)
+    s.glob = "declare <16 x float> @llvm.amdgcn.s.buffer.load.v16f32(<4 x i32>, i32, i32 immarg)\n"
+    src, wt = s.desc_v(B[sc]), s.desc_v(wslot)
+    s.desc_v(A[sc])
+    s.e("  br label %loop")
+    s.e("")
+    s.e("loop:")
+    s.e("  %k = phi i32 [ 0, %body ], [ %kn, %loop ]")
+    for a in range(c):
+        s.e(f"  %a{a} = phi float [ 0.0, %body ], [ %n{a}, %loop ]")
+    tap, plane = s.op("urem i32 %k, 9"), s.op("udiv i32 %k, 9")
+    dy, dx = s.op(f"udiv i32 {tap}, 3"), s.op(f"urem i32 {tap}, 3")
+    yy = s.clampi(s.op(f"add i32 {s.op(f'add i32 %y, {dy}')}, -1"), h - 1)
+    xx = s.clampi(s.op(f"add i32 {s.op(f'add i32 %x, {dx}')}, -1"), w - 1)
+    at = s.op(f"add i32 {s.op(f'mul i32 {yy}, {w * 8}')}, {s.op(f'mul i32 {xx}, 8')}")
+    v = s.load4(B[sc], s.op(f"add i32 {at}, {s.op(f'mul i32 {plane}, {8 * w * h}')}"))
+    wo = s.op(f"add i32 {wbase}, {s.op(f'mul i32 %k, {16 * c}')}")      # 4 values x c outputs x 4 bytes per fetch
+    acc = [f"%a{a}" for a in range(c)]
+    for q in range(4):
+        for b in range(0, c, 16):
+            wv = s.op(f"call <16 x float> @llvm.amdgcn.s.buffer.load.v16f32(<4 x i32> {wt}, i32 {s.op(f'add i32 {wo}, {(q * c + b) * 4}')}, i32 0)")
+            for j in range(min(16, c - b)):
+                wj = s.op(f"extractelement <16 x float> {wv}, i32 {j}")
+                acc[b + j] = s.mad(v[q], wj, acc[b + j])
+                s.macs += 1
+    for a in range(c):
+        s.e(f"  %n{a} = fadd float {acc[a]}, 0.0")
+    s.e("  %kn = add i32 %k, 1")
+    s.e(f"  %more = icmp ult i32 %kn, {vec(c) * 9}")
+    s.e("  br i1 %more, label %loop, label %done")
+    s.e("")
+    s.e("done:")
+    out = [s.leaky(f"%n{a}") for a in range(c)]
+    off = s.here(8)
+    for g in range(vec(c)):
+        o = voff(s, off, g)
+        v = s.load4(B[sc], o)
+        s.store4(A[sc], o, [s.fop("fadd", v[q], out[g * 4 + q]) if g * 4 + q < c else fl(0.0) for q in range(4)])
+    add(s.name, s, *groups(w, h))
+
+
+if CB:      # the literal layer at the same place in the frame, then the loop of each level
+    sc, c, _, _, w, h, _ = L[0]
+    s = S(f"vres{sc}", w, h)
+    acc = [s.leaky(a) for a in conv3(s, B[sc], c, c)]
+    off = s.here(8)
+    for g in range(vec(c)):
+        o = voff(s, off, g)
+        v = s.load4(B[sc], o)
+        s.store4(A[sc], o, [s.fop("fadd", v[q], acc[g * 4 + q]) if g * 4 + q < c else fl(0.0) for q in range(4)])
+    add(s.name, s, *groups(w, h))
+    size = [vec(c) * 9 * 4 * c * 4 for _, c, *_ in L]
+    wslot = pool.add("vweights", "VW", 0, sum(size))
+    ps["VW"] = sum(size)
+    for i in range(len(L)):
+        res_cb(i, wslot, sum(size[:i]))
+if PLANAR and not CB:      # one more res4 layer without the fences: does it add to the planar gain
     sc, c = L[-1][0], L[-1][1]
     s = S("vpnf", L[-1][4], L[-1][5], fence=False)
     acc = [s.leaky(a) for a in conv3(s, B[sc], c, c)]
@@ -895,6 +957,8 @@ for k in ps:
     print(f"pool {k}: {ps[k] / 1048576:.2f} MB")
     off += (ps[k] + 0xFFFF) & ~0xFFFF
 pl.append(f"#define NET_POOL_SIZE 0x{off:X}u")
+if CB:
+    pl.append(f"#define NET_W_BYTES {ps['VW']}u")
 pl.append("static const struct { uint32_t pool, size, word3; } k_net_v[NET_NV] = {")
 pl += [f"    {{ NET_POOL_{p} + 0x{o:X}u, 0x{b:X}u, 0x{w3:X}u }},   // {n}" for n, p, o, b, w3 in pool.slots]
 pl.append("};")
