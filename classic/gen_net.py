@@ -24,6 +24,7 @@ CB = bool(os.environ.get("NET_CB"))     # variants: one res layer of each level 
 PLANAR = bool(os.environ.get("NET_PLANAR"))     # features in planes of 8-byte texels, a fetch per plane: run 4 vplanar, 3 x faster than interleaved at 1/4
 HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
 SEP = int(os.environ.get("NET_SEP", 0))         # model.py sep: levels of this scale and coarser
+BP = bool(os.environ.get("NET_BP"))             # blender probes on a smooth flow field
 assert SB <= 2, "1/2-res context layout holds 4 x 2 channels"
 W, H = 1920, 1088
 rnd = random.Random(14)
@@ -116,7 +117,8 @@ class S:
     def desc_t(self, frame):
         k = ("t", frame)
         if k not in self.desc:
-            p = self.op(f"getelementptr i8, ptr addrspace(4) %tbl, i64 {frame * 32}")
+            off = frame * 32 if frame < 2 else 0x400 + (frame - 2) * 32
+            p = self.op(f"getelementptr i8, ptr addrspace(4) %tbl, i64 {off}")
             self.desc[k] = self.op(f"load <8 x i32>, ptr addrspace(4) {p}, align 32, !invariant.load !0")
         return self.desc[k]
 
@@ -611,7 +613,8 @@ def blend_features(s):
     last = L[-1]
     fl5 = bilinear_flow(s, FLOW[last[0]], last[4], last[5], last[0])
     tex, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
-    bx, by = s.op("uitofp i32 %x to float"), s.op("uitofp i32 %y to float")
+    bx = s.fop("fadd", s.op("uitofp i32 %x to float"), fl(0.5))
+    by = s.fop("fadd", s.op("uitofp i32 %y to float"), fl(0.5))
 
     def sample(f, u, v):
         t = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {u}, float {v}, <8 x i32> {tex[f]}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
@@ -646,9 +649,11 @@ def blend3_pass(name="blend3", channels=0):
     """model.py Blend3: one full-res pass."""
     s = S(name, W, 1080)
     last = L[-1]
+    s.desc_v(OUTF)
     fl6 = bilinear_flow(s, FLOW[last[0]], last[4], last[5], last[0], 6)
     tex, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
-    bx, by = s.op("uitofp i32 %x to float"), s.op("uitofp i32 %y to float")
+    bx = s.fop("fadd", s.op("uitofp i32 %x to float"), fl(0.5))
+    by = s.fop("fadd", s.op("uitofp i32 %y to float"), fl(0.5))
 
     def sample(f, u, v):
         t = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {u}, float {v}, <8 x i32> {tex[f]}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
@@ -929,7 +934,195 @@ def res_literal(name):
     add(s.name, s, *groups(w, h))
 
 
-if CB:      # the literal layer at the same place in the frame, then the loop of each level, then the literal layer again
+def blend_probes():
+    """Review 15: random weights send FLOW[4] into tens of thousands of pixels or uncorrelated noise. Run the blender
+    variants on a smooth sine flow field (amplitude 12 full-frame pixels = 3.0 in head4's 1/4-res units)."""
+    sc, _, _, _, w, h, _ = L[-1]
+    blend3_pass("vb_rand", 8)
+    vft0 = typed("vft0", "B", 0, 8 * w * h, RGBA16F)
+    vft1 = typed("vft1", "B", 8 * w * h, 8 * w * h, RGBA16F)
+    vctx4 = typed("vctx4", "B", 16 * w * h, 8 * w * h, RGBA16F)
+    valign = pool.add("valign", "VW", 0, 64)
+    ps["VW"] = 64
+
+    s = S("vflow", w, h)
+    s.glob = "declare float @llvm.sin.f32(float)\n"
+    fx, fy = s.op("uitofp i32 %x to float"), s.op("uitofp i32 %y to float")
+    sx = s.op(f"call float @llvm.sin.f32(float {s.fop('fmul', fx, fl(0.02))})")
+    sy = s.op(f"call float @llvm.sin.f32(float {s.fop('fmul', fy, fl(0.02))})")
+    u = s.fop("fmul", s.fop("fadd", sx, sy), fl(1.5))
+    v = s.fop("fmul", s.fop("fsub", sx, sy), fl(1.5))
+    nu, nv = s.fop("fmul", u, fl(-1.0)), s.fop("fmul", v, fl(-1.0))
+    still = s.fop("fmul", s.abs(sy), fl(0.02))
+    o16, o8 = s.here(16), s.here(8)
+    s.store4(FLOW[sc], o16, [u, v, nu, nv])
+    s.store4(FLOW[sc], s.op(f"add i32 {o16}, 8"), [sx, still, fl(0.0), fl(0.0)])
+    s.store4(vft0, o8, [u, v, nu, nv])
+    s.store4(vft1, o8, [sx, still, fl(0.0), fl(0.0)])
+    s.store4(vctx4, o8, [sx, sy, u, v])
+    add(s.name, s, *groups(w, h))
+
+    blend3_pass("vb_smooth", 8)
+
+    def probe(name, ctx=False, order=False, quad=False, tex=False, fast=False):
+        s = S(name, W, 1080)
+        s.glob = (
+            "declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg)\n"
+            "declare <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32>, i32, i32 immarg)\n"
+        )
+        if quad:
+            s.lines = [
+                "  %gx_shl = shl i32 %gx, 3",
+                "  %gy_shl = shl i32 %gy, 3",
+                "  %qx0 = and i32 %tid, 1",
+                "  %qx1 = lshr i32 %tid, 1",
+                "  %qx2 = and i32 %qx1, 6",
+                "  %lx = or i32 %qx0, %qx2",
+                "  %qy0 = and i32 %qx1, 1",
+                "  %qy1 = lshr i32 %tid, 3",
+                "  %qy2 = and i32 %qy1, 6",
+                "  %ly = or i32 %qy0, %qy2",
+                "  %x = or i32 %gx_shl, %lx",
+                "  %y = add i32 %gy_shl, %ly",
+                "  %ok = icmp ult i32 %y, 1080",
+                "  br i1 %ok, label %body, label %exit",
+                "",
+                "body:",
+            ]
+        t01, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
+        s.desc_v(OUTF)
+        bx = s.fop("fadd", s.op("uitofp i32 %x to float"), fl(0.5))
+        by = s.fop("fadd", s.op("uitofp i32 %y to float"), fl(0.5))
+
+        def sample(f, u, v):
+            t = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {u}, float {v}, <8 x i32> {t01[f]}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            return [s.op(f"extractelement <4 x float> {t}, i32 {q}") for q in range(3)]
+
+        nch = 10 if ctx else 6
+        early = {}
+        if tex:
+            tf0, tf1, tf2 = s.desc_t(2), s.desc_t(3), s.desc_t(4)
+            uf, vf = s.fop("fmul", bx, fl(0.25)), s.fop("fmul", by, fl(0.25))
+            s0 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {uf}, float {vf}, <8 x i32> {tf0}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            s1 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {uf}, float {vf}, <8 x i32> {tf1}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            s2 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {uf}, float {vf}, <8 x i32> {tf2}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            early["i0"], early["i1"] = sample(0, bx, by), sample(1, bx, by)
+            fln = [s.fop("fmul", s.op(f"extractelement <4 x float> {s0}, i32 {q}"), fl(4.0)) for q in range(4)] + \
+                  [s.op(f"extractelement <4 x float> {s1}, i32 {q}") for q in range(2)] + \
+                  [s.op(f"extractelement <4 x float> {s2}, i32 {q}") for q in range(4)]
+        else:
+            s.desc_v(FLOW[sc])
+            if ctx:
+                s.desc_v(vctx4)
+            fx = s.fop("fsub", s.fop("fmul", bx, fl(0.25)), fl(0.5))
+            fy = s.fop("fsub", s.fop("fmul", by, fl(0.25)), fl(0.5))
+            x0, y0 = s.op(f"call float @llvm.floor.f32(float {fx})"), s.op(f"call float @llvm.floor.f32(float {fy})")
+            ax, ay = s.fop("fsub", fx, x0), s.fop("fsub", fy, y0)
+            ix = s.clampi(s.op(f"fptosi float {x0} to i32"), w - 1)
+            iy = s.clampi(s.op(f"fptosi float {y0} to i32"), h - 1)
+            ix1 = s.op(f"call i32 @llvm.smin.i32(i32 {s.op(f'add i32 {ix}, 1')}, i32 {w - 1})")
+            iy1 = s.op(f"call i32 @llvm.smin.i32(i32 {s.op(f'add i32 {iy}, 1')}, i32 {h - 1})")
+            r0, r1 = s.op(f"mul i32 {iy}, {w * 16}"), s.op(f"mul i32 {iy1}, {w * 16}")
+            c0, c1 = s.op(f"shl i32 {ix}, 4"), s.op(f"shl i32 {ix1}, 4")
+            wx, wy = (s.fop("fsub", fl(1.0), ax), ax), (s.fop("fsub", fl(1.0), ay), ay)
+            if quad:
+                qx, qy = s.op("and i32 %tid, 1"), s.op("and i32 %tid, 2")
+                csel = s.op(f"select i1 {s.op(f'icmp ne i32 {qx}, 0')}, i32 {c1}, i32 {c0}")
+                rsel = s.op(f"select i1 {s.op(f'icmp ne i32 {qy}, 0')}, i32 {r1}, i32 {r0}")
+                addr = s.op(f"add i32 {rsel}, {csel}")
+                addrc = s.op(f"lshr i32 {addr}, 1")
+                vals = s.load4(FLOW[sc], addr) + s.load4(FLOW[sc], s.op(f"add i32 {addr}, 8"))[:2] + s.load4(vctx4, addrc)
+                early["i0"], early["i1"] = sample(0, bx, by), sample(1, bx, by)
+                wts = [s.fop("fmul", wx[i], wy[j]) for j in range(2) for i in range(2)]
+                vi = [s.op(f"bitcast float {v} to i32") for v in vals]
+                acc = [fl(0.0)] * nch
+                for wt, msk in zip(wts, (0x8000, 0x8055, 0x80AA, 0x80FF)):
+                    sf = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[n]}, i32 {msk})')} to float") for n in range(nch)]
+                    for n in range(nch):
+                        acc[n] = s.mad(sf[n], wt, acc[n])
+                fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
+            elif order:
+                v0s, addrs, wts = [], [], []
+                for j, r in enumerate((r0, r1)):
+                    for i, c in enumerate((c0, c1)):
+                        a = s.op(f"add i32 {r}, {c}")
+                        addrs.append(a)
+                        v0s.append(s.load4(FLOW[sc], a))
+                        wts.append(s.fop("fmul", wx[i], wy[j]))
+                early["i0"], early["i1"] = sample(0, bx, by), sample(1, bx, by)
+                acc = [fl(0.0)] * nch
+                for v0, wt in zip(v0s, wts):
+                    for n in range(4):
+                        acc[n] = s.mad(v0[n], wt, acc[n])
+                v1s = [s.load4(FLOW[sc], s.op(f"add i32 {a}, 8")) for a in addrs]
+                for v1, wt in zip(v1s, wts):
+                    for n in range(4, 6):
+                        acc[n] = s.mad(v1[n - 4], wt, acc[n])
+                fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
+            else:
+                acc = [fl(0.0)] * nch
+                for j, r in enumerate((r0, r1)):
+                    for i, c in enumerate((c0, c1)):
+                        a = s.op(f"add i32 {r}, {c}")
+                        ac = s.op(f"lshr i32 {a}, 1")
+                        v = s.load4(FLOW[sc], a) + s.load4(FLOW[sc], s.op(f"add i32 {a}, 8"))[:2] + s.load4(vctx4, ac)
+                        wt = s.fop("fmul", wx[i], wy[j])
+                        for n in range(nch):
+                            acc[n] = s.mad(v[n], wt, acc[n])
+                fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
+
+        if order:
+            i0, i1 = early["i0"], early["i1"]
+            w1 = sample(1, s.fop("fadd", bx, fln[2]), s.fop("fadd", by, fln[3]))
+            w0 = sample(0, s.fop("fadd", bx, fln[0]), s.fop("fadd", by, fln[1]))
+        else:
+            w0 = sample(0, s.fop("fadd", bx, fln[0]), s.fop("fadd", by, fln[1]))
+            w1 = sample(1, s.fop("fadd", bx, fln[2]), s.fop("fadd", by, fln[3]))
+            i0, i1 = sample(0, bx, by), sample(1, bx, by)
+
+        if ctx:
+            va = s.desc_v(valign)
+            gb0 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 0, i32 0)")
+            gb1 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 16, i32 0)")
+            gains = [s.op(f"extractelement <4 x float> {gb0}, i32 {q}") for q in range(3)]
+            biases = [s.op(f"extractelement <4 x float> {gb1}, i32 {q}") for q in range(3)]
+            clamp01 = lambda x: s.op(f"call float @llvm.minnum.f32(float {s.op(f'call float @llvm.maxnum.f32(float {x}, float {fl(0.0)})')}, float {fl(1.0)})")
+            w1a = [clamp01(s.mad(w1[q], gains[q], biases[q])) for q in range(3)]
+            i1a = [clamp01(s.mad(i1[q], gains[q], biases[q])) for q in range(3)]
+        else:
+            w1a = [s.mad(a, fl(1.03), fl(-0.01)) for a in w1]
+            i1a = [s.mad(a, fl(1.03), fl(-0.01)) for a in i1]
+
+        def lum(a, b):
+            e = fl(0.0)
+            for q in range(3):
+                e = s.fop("fadd", e, s.abs(s.fop("fsub", a[q], b[q])))
+            return s.fop("fmul", e, fl(1 / 3))
+
+        ml, dii = fln[4], fln[5]
+        vx, vy = s.fop("fsub", fln[0], fln[2]), s.fop("fsub", fln[1], fln[3])
+        v2 = s.mad(vx, vx, s.fop("fmul", vy, vy))
+        sq = "call afn float @llvm.sqrt.f32" if fast else "call float @llvm.sqrt.f32"
+        vm = s.fop("fmul", s.op(f"{sq}(float {v2})"), fl(0.05))
+        x = [ml, lum(w0, w1a), lum(w0, i1a), lum(w1a, i0), lum(w0, i0), lum(w1a, i1a), dii, vm] + fln[6:]
+        h_ = []
+        for _ in range(8):
+            acc = fl(0.0)
+            for v in x:
+                acc = s.mac(v, acc)
+            h_.append(s.leaky(acc))
+        blend_out(s, h_, ml, dii, vm, w0, w1, i0, i1)
+        add(s.name, s, 240, 135)
+
+    probe("vb_order", order=True)
+    probe("vb_quad", ctx=True, order=True, quad=True, fast=True)
+    probe("vb_buf", ctx=True)
+    probe("vb_tex", ctx=True, order=True, tex=True, fast=True)
+
+
+if BP:
+    blend_probes()
+elif CB:      # the literal layer at the same place in the frame, then the loop of each level, then the literal layer again
     res_literal("vres16")
     size = [vec(c) * 9 * 4 * c * 4 for _, c, *_ in L]
     wslot = pool.add("vweights", "VW", 0, sum(size) + 64)       # + the rest of the last 16-dword load when c is not a multiple of 16
@@ -937,7 +1130,7 @@ if CB:      # the literal layer at the same place in the frame, then the loop of
     for i in range(len(L)):
         res_cb(i, wslot, sum(size[:i]))
     res_literal("vres16z")
-if PLANAR and not CB:      # one more res4 layer without the fences: does it add to the planar gain
+if PLANAR and not CB and not BP:      # one more res4 layer without the fences: does it add to the planar gain
     sc, c = L[-1][0], L[-1][1]
     s = S("vpnf", L[-1][4], L[-1][5], fence=False)
     acc = [s.leaky(a) for a in conv3(s, B[sc], c, c)]
@@ -961,11 +1154,17 @@ for k in ps:
     print(f"pool {k}: {ps[k] / 1048576:.2f} MB")
     off += (ps[k] + 0xFFFF) & ~0xFFFF
 pl.append(f"#define NET_POOL_SIZE 0x{off:X}u")
-if CB:
+if CB or BP:
     pl.append(f"#define NET_W_BYTES {ps['VW']}u")
 pl.append("static const struct { uint32_t pool, size, word3; } k_net_v[NET_NV] = {")
 pl += [f"    {{ NET_POOL_{p} + 0x{o:X}u, 0x{b:X}u, 0x{w3:X}u }},   // {n}" for n, p, o, b, w3 in pool.slots]
 pl.append("};")
+if BP:
+    w4, h4 = L[-1][4], L[-1][5]
+    pl.append("#define NET_NT 3")
+    pl.append("static const struct { uint32_t pool, w, h; } k_net_t[NET_NT] = {")
+    pl += [f"    {{ NET_POOL_B + 0x{g * 8 * w4 * h4:X}u, {w4}, {h4} }}," for g in range(3)]
+    pl.append("};")
 pl.append("static const struct { const char *name; const uint32_t *code; uint32_t nwords, rsrc1, rsrc2, gx, gy, chain; } k_net_pass[NET_NPASS] = {")
 print(f"{'pass':10s} {'dispatch':>9s} {'px':>8s} {'MAC/px':>7s} {'GFLOP':>6s}")
 for i, (name, s, gx, gy) in enumerate(passes):

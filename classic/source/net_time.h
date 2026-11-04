@@ -17,6 +17,9 @@
 #define NET_DCB2_OFF 0x6000u   // the same work with timestamps only at the two ends: what the others cost
 #define NET_CTL_SZ  0x10000u
 _Static_assert(0x50 + NET_NV * 16 <= NET_TS_OFF, "net table");
+#ifdef NET_NT
+_Static_assert(0x50 + NET_NV * 16 <= 0x400 && 0x400 + NET_NT * 32 <= NET_TS_OFF, "net T# table");
+#endif
 _Static_assert(NET_TS_OFF + (NET_NPASS + 1) * 8 <= NET_DCB_OFF, "net timestamps");
 _Static_assert(NET_DCB_OFF + (30 + NET_NPASS * 30) * 4 <= NET_DCB2_OFF, "net DCB");
 _Static_assert(NET_DCB2_OFF + (30 + NET_NPASS * 30) * 4 <= NET_CTL_SZ, "net DCB 2");
@@ -64,6 +67,17 @@ static void net_setup(void)
         make_v(tb + 20 + i * 4, (uint64_t)(uintptr_t)(pool + k_net_v[i].pool), k_net_v[i].size);
         tb[20 + i * 4 + 3] = k_net_v[i].word3;
     }
+#ifdef NET_NT
+    for (int i = 0; i < NET_NT; i++) {
+        uint64_t a = (uint64_t)(uintptr_t)(pool + k_net_t[i].pool);
+        uint32_t w = k_net_t[i].w, h = k_net_t[i].h, *t = tb + 256 + i * 8;
+        t[0] = (uint32_t)(a >> 8);
+        t[1] = (uint32_t)((a >> 40) & 0xFFu) | (12u << 20) | (7u << 26);   // 16_16_16_16 FLOAT
+        t[2] = (w - 1u) | ((h - 1u) << 14);
+        t[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | (8u << 20) | (9u << 28);   // XYZW, linear aligned, 2D
+        t[4] = (w - 1u) << 13;
+    }
+#endif
 #ifdef NET_W_BYTES
     // random weights for the loop variants, the same range as the literals; the V# is bounded to this block
     uint32_t lcg_ = 12345u;
