@@ -79,12 +79,17 @@ static void net_setup(void)
     }
 #endif
 #ifdef NET_W_BYTES
+#ifdef NET_REAL_WEIGHTS
+    _Static_assert(sizeof(k_net_weights) == NET_W_BYTES, "real weights size");
+    memcpy(pool + NET_POOL_VW, k_net_weights, NET_W_BYTES);
+#else
     // random weights for the loop variants, the same range as the literals; the V# is bounded to this block
     uint32_t lcg_ = 12345u;
     for (uint32_t i = 0; i < NET_W_BYTES / 4u; i++) {
         lcg_ = lcg_ * 1664525u + 1013904223u;
         ((float *)(pool + NET_POOL_VW))[i] = ((float)(lcg_ >> 8) / 16777216.0f - 0.5f) * 0.6f;
     }
+#endif
 #endif
     uint64_t tbl = (uint64_t)(uintptr_t)tb;
     uint64_t code_pg[NET_NPASS];
