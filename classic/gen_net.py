@@ -9,7 +9,7 @@ Differences from model.py, all small: mean/std reduction of align is not run (ga
 the 5x5 pooled still difference is 4 bilinear taps per frame, 1/2-res context stores 16-bit fixed point, and from the
 block benchmark (console_run2): pyramid RGBA8, features and flow RGBA16F, search on packed RGBA8 with v_sad_u8, costs as bytes.
 """
-import ast, os, random, struct, sys
+import ast, os, random, re, struct, sys
 
 OUT = sys.argv[1]
 LEVELS = ast.literal_eval(sys.argv[2]) if len(sys.argv) > 2 else ((16, 32, 3, 4), (8, 20, 3, 2), (4, 12, 2, 1))
@@ -901,15 +901,14 @@ def res_cb(i, wslot, wbase):
             for j in range(min(16, c - b)):
                 wj = s.op(f"extractelement <16 x float> {wv}, i32 {j}")
                 acc[b + j] = s.mad(v[q], wj, acc[b + j])
-                s.macs += 1
-    for a in range(c):
-        s.e(f"  %n{a} = fadd float {acc[a]}, 0.0")
+    s.macs = c * c * 9
+    s.lines = [re.sub(r"%n(\d+)(?=, %loop \])", lambda m: acc[int(m[1])], l) for l in s.lines]
     s.e("  %kn = add i32 %k, 1")
     s.e(f"  %more = icmp ult i32 %kn, {vec(c) * 9}")
     s.e("  br i1 %more, label %loop, label %done")
     s.e("")
     s.e("done:")
-    out = [s.leaky(f"%n{a}") for a in range(c)]
+    out = [s.leaky(a) for a in acc]
     off = s.here(8)
     for g in range(vec(c)):
         o = voff(s, off, g)
@@ -918,9 +917,9 @@ def res_cb(i, wslot, wbase):
     add(s.name, s, *groups(w, h))
 
 
-if CB:      # the literal layer at the same place in the frame, then the loop of each level
+def res_literal(name):
     sc, c, _, _, w, h, _ = L[0]
-    s = S(f"vres{sc}", w, h)
+    s = S(name, w, h)
     acc = [s.leaky(a) for a in conv3(s, B[sc], c, c)]
     off = s.here(8)
     for g in range(vec(c)):
@@ -928,11 +927,16 @@ if CB:      # the literal layer at the same place in the frame, then the loop of
         v = s.load4(B[sc], o)
         s.store4(A[sc], o, [s.fop("fadd", v[q], acc[g * 4 + q]) if g * 4 + q < c else fl(0.0) for q in range(4)])
     add(s.name, s, *groups(w, h))
+
+
+if CB:      # the literal layer at the same place in the frame, then the loop of each level, then the literal layer again
+    res_literal("vres16")
     size = [vec(c) * 9 * 4 * c * 4 for _, c, *_ in L]
-    wslot = pool.add("vweights", "VW", 0, sum(size))
-    ps["VW"] = sum(size)
+    wslot = pool.add("vweights", "VW", 0, sum(size) + 64)       # + the rest of the last 16-dword load when c is not a multiple of 16
+    ps["VW"] = sum(size) + 64
     for i in range(len(L)):
         res_cb(i, wslot, sum(size[:i]))
+    res_literal("vres16z")
 if PLANAR and not CB:      # one more res4 layer without the fences: does it add to the planar gain
     sc, c = L[-1][0], L[-1][1]
     s = S("vpnf", L[-1][4], L[-1][5], fence=False)
