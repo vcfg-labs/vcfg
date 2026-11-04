@@ -25,8 +25,8 @@ PLANAR = bool(os.environ.get("NET_PLANAR"))     # features in planes of 8-byte t
 HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
 SEP = int(os.environ.get("NET_SEP", 0))         # model.py sep: levels of this scale and coarser
 BP = bool(os.environ.get("NET_BP"))             # blender probes on a smooth flow field
-OOB = bool(os.environ.get("NET_OOB"))           # model.py oob: ray leaving the frame gives way to the other one in vb_quad
-GUIDED = bool(os.environ.get("NET_GUIDED"))     # model.py guided_up: 2x2 corner nearest in frame difference in vb_quad
+OOB = os.environ.get("NET_OOB", "1") not in ("0", "")           # model.py oob: ray leaving the frame gives way to the other one in vb_quadog
+GUIDED = os.environ.get("NET_GUIDED", "1") not in ("0", "")     # model.py guided_up: 2x2 corner nearest in frame difference in vb_quadog
 assert SB <= 2, "1/2-res context layout holds 4 x 2 channels"
 W, H = 1920, 1088
 rnd = random.Random(14)
@@ -1155,7 +1155,11 @@ def blend_probes():
         add(s.name, s, 240, 135)
 
     probe("vb_order", order=True, fast=True)
-    probe("vb_quad", ctx=True, order=True, quad=True, fast=True, oob=OOB, guided=GUIDED)
+    rstate = rnd.getstate()
+    probe("vb_quad", ctx=True, order=True, quad=True, fast=True)
+    if OOB or GUIDED:
+        rnd.setstate(rstate)
+        probe("vb_quadog", ctx=True, order=True, quad=True, fast=True, oob=OOB, guided=GUIDED)
     probe("vb_buf", ctx=True, order=True, fast=True)
     probe("vb_tex", ctx=True, order=True, tex=True, fast=True)
     blend3_pass("vb_smooth2", 8)
