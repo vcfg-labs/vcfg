@@ -25,6 +25,8 @@ PLANAR = bool(os.environ.get("NET_PLANAR"))     # features in planes of 8-byte t
 HEAD1 = bool(os.environ.get("NET_HEAD1"))       # model.py head1
 SEP = int(os.environ.get("NET_SEP", 0))         # model.py sep: levels of this scale and coarser
 BP = bool(os.environ.get("NET_BP"))             # blender probes on a smooth flow field
+OOB = bool(os.environ.get("NET_OOB"))           # model.py oob: ray leaving the frame gives way to the other one in vb_quad
+GUIDED = bool(os.environ.get("NET_GUIDED"))     # model.py guided_up: 2x2 corner nearest in frame difference in vb_quad
 assert SB <= 2, "1/2-res context layout holds 4 x 2 channels"
 W, H = 1920, 1088
 rnd = random.Random(14)
@@ -965,7 +967,7 @@ def blend_probes():
     blend3_pass("vb_warm", 8)
     blend3_pass("vb_smooth", 8)
 
-    def probe(name, ctx=False, order=False, quad=False, tex=False, fast=False):
+    def probe(name, ctx=False, order=False, quad=False, tex=False, fast=False, oob=False, guided=False):
         s = S(name, W, 1080)
         s.glob = (
             "declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg)\n"
@@ -992,12 +994,22 @@ def blend_probes():
             ]
         t01, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
         s.desc_v(OUTF)
-        bx = s.fop("fadd", s.op("uitofp i32 %x to float"), fl(0.5))
-        by = s.fop("fadd", s.op("uitofp i32 %y to float"), fl(0.5))
+        px = s.op("uitofp i32 %x to float")
+        bx = s.fop("fadd", px, fl(0.5))
+        py = s.op("uitofp i32 %y to float")
+        by = s.fop("fadd", py, fl(0.5))
 
         def sample(f, u, v):
             t = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {u}, float {v}, <8 x i32> {t01[f]}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
             return [s.op(f"extractelement <4 x float> {t}, i32 {q}") for q in range(3)]
+
+        clamp01 = lambda x: s.op(f"call float @llvm.minnum.f32(float {s.op(f'call float @llvm.maxnum.f32(float {x}, float {fl(0.0)})')}, float {fl(1.0)})")
+
+        def lum(a, b):
+            e = fl(0.0)
+            for q in range(3):
+                e = s.fop("fadd", e, s.abs(s.fop("fsub", a[q], b[q])))
+            return s.fop("fmul", e, fl(1 / 3))
 
         nch = 10 if ctx else 6
         early = {}
@@ -1019,10 +1031,12 @@ def blend_probes():
             fy = s.fop("fsub", s.fop("fmul", by, fl(0.25)), fl(0.5))
             x0, y0 = s.op(f"call float @llvm.floor.f32(float {fx})"), s.op(f"call float @llvm.floor.f32(float {fy})")
             ax, ay = s.fop("fsub", fx, x0), s.fop("fsub", fy, y0)
-            ix = s.clampi(s.op(f"fptosi float {x0} to i32"), w - 1)
-            iy = s.clampi(s.op(f"fptosi float {y0} to i32"), h - 1)
-            ix1 = s.op(f"call i32 @llvm.smin.i32(i32 {s.op(f'add i32 {ix}, 1')}, i32 {w - 1})")
-            iy1 = s.op(f"call i32 @llvm.smin.i32(i32 {s.op(f'add i32 {iy}, 1')}, i32 {h - 1})")
+            ix0 = s.op(f"fptosi float {x0} to i32")
+            ix = s.clampi(ix0, w - 1)
+            iy0 = s.op(f"fptosi float {y0} to i32")
+            iy = s.clampi(iy0, h - 1)
+            ix1 = s.op(f"call i32 @llvm.smin.i32(i32 {s.op(f'add i32 {ix0 if guided else ix}, 1')}, i32 {w - 1})")
+            iy1 = s.op(f"call i32 @llvm.smin.i32(i32 {s.op(f'add i32 {iy0 if guided else iy}, 1')}, i32 {h - 1})")
             r0, r1 = s.op(f"mul i32 {iy}, {w * 16}"), s.op(f"mul i32 {iy1}, {w * 16}")
             c0, c1 = s.op(f"shl i32 {ix}, 4"), s.op(f"shl i32 {ix1}, 4")
             wx, wy = (s.fop("fsub", fl(1.0), ax), ax), (s.fop("fsub", fl(1.0), ay), ay)
@@ -1037,10 +1051,35 @@ def blend_probes():
                 wts = [s.fop("fmul", wx[i], wy[j]) for j in range(2) for i in range(2)]
                 vi = [s.op(f"bitcast float {v} to i32") for v in vals]
                 acc = [fl(0.0)] * nch
-                for wt, msk in zip(wts, (0x8000, 0x8055, 0x80AA, 0x80FF)):
-                    sf = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[n]}, i32 {msk})')} to float") for n in range(nch)]
-                    for n in range(nch):
-                        acc[n] = s.mad(sf[n], wt, acc[n])
+                if guided:
+                    va = s.desc_v(valign)
+                    gb0 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 0, i32 0)")
+                    gb1 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 16, i32 0)")
+                    gains = [s.op(f"extractelement <4 x float> {gb0}, i32 {q}") for q in range(3)]
+                    biases = [s.op(f"extractelement <4 x float> {gb1}, i32 {q}") for q in range(3)]
+                    d4s = []
+                    for wt, msk in zip(wts, (0x8000, 0x8055, 0x80AA, 0x80FF)):
+                        sf = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[n]}, i32 {msk})')} to float") for n in range(5, nch)]
+                        d4s.append(sf[0])
+                        for n in range(5, nch):
+                            acc[n] = s.mad(sf[n - 5], wt, acc[n])
+                    early["i1a"] = [clamp01(s.mad(early["i1"][q], gains[q], biases[q])) for q in range(3)]
+                    dii0 = lum(early["i0"], early["i1a"])
+                    best = None
+                    for d4, msk in zip(d4s, (0x8000, 0x8055, 0x80AA, 0x80FF)):
+                        sf = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[n]}, i32 {msk})')} to float") for n in range(5)]
+                        e = s.abs(s.fop("fsub", d4, dii0))
+                        if best is None:
+                            best, acc[:5] = e, sf
+                        else:
+                            lt = s.op(f"fcmp olt float {e}, {best}")
+                            acc[:5] = [s.op(f"select i1 {lt}, float {sf[n]}, float {acc[n]}") for n in range(5)]
+                            best = s.op(f"call float @llvm.minnum.f32(float {e}, float {best})")
+                else:
+                    for wt, msk in zip(wts, (0x8000, 0x8055, 0x80AA, 0x80FF)):
+                        sf = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[n]}, i32 {msk})')} to float") for n in range(nch)]
+                        for n in range(nch):
+                            acc[n] = s.mad(sf[n], wt, acc[n])
                 fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
             else:
                 v0s, addrs, wts = [], [], []
@@ -1075,24 +1114,30 @@ def blend_probes():
             w1 = sample(1, s.fop("fadd", bx, fln[2]), s.fop("fadd", by, fln[3]))
             i0, i1 = sample(0, bx, by), sample(1, bx, by)
 
+        if oob:
+            def over(fx_, fy_):
+                rx, ry = s.fop("fadd", px, fx_), s.fop("fadd", py, fy_)
+                mx = s.op(f"call float @llvm.maxnum.f32(float {s.fop('fsub', fl(0.0), rx)}, float {s.fop('fsub', rx, fl(W - 1))})")
+                my = s.op(f"call float @llvm.maxnum.f32(float {s.fop('fsub', fl(0.0), ry)}, float {s.fop('fsub', ry, fl(1079.0))})")
+                return s.op(f"call float @llvm.maxnum.f32(float {mx}, float {my})")
+
+            d0, d1 = over(fln[0], fln[1]), over(fln[2], fln[3])
+            s0 = s.op(f"select i1 {s.op(f'fcmp ole float {d1}, {fl(0.0)}')}, float {clamp01(s.fop('fmul', d0, fl(0.125)))}, float {fl(0.0)}")
+            s1 = s.op(f"select i1 {s.op(f'fcmp ole float {d0}, {fl(0.0)}')}, float {clamp01(s.fop('fmul', d1, fl(0.125)))}, float {fl(0.0)}")
+            w0, w1 = [s.mad(s.fop("fsub", w1[q], w0[q]), s0, w0[q]) for q in range(3)], [s.mad(s.fop("fsub", w0[q], w1[q]), s1, w1[q]) for q in range(3)]
+
         if ctx:
-            va = s.desc_v(valign)
-            gb0 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 0, i32 0)")
-            gb1 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 16, i32 0)")
-            gains = [s.op(f"extractelement <4 x float> {gb0}, i32 {q}") for q in range(3)]
-            biases = [s.op(f"extractelement <4 x float> {gb1}, i32 {q}") for q in range(3)]
-            clamp01 = lambda x: s.op(f"call float @llvm.minnum.f32(float {s.op(f'call float @llvm.maxnum.f32(float {x}, float {fl(0.0)})')}, float {fl(1.0)})")
+            if "i1a" not in early:
+                va = s.desc_v(valign)
+                gb0 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 0, i32 0)")
+                gb1 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 16, i32 0)")
+                gains = [s.op(f"extractelement <4 x float> {gb0}, i32 {q}") for q in range(3)]
+                biases = [s.op(f"extractelement <4 x float> {gb1}, i32 {q}") for q in range(3)]
             w1a = [clamp01(s.mad(w1[q], gains[q], biases[q])) for q in range(3)]
-            i1a = [clamp01(s.mad(i1[q], gains[q], biases[q])) for q in range(3)]
+            i1a = early.get("i1a") or [clamp01(s.mad(i1[q], gains[q], biases[q])) for q in range(3)]
         else:
             w1a = [s.mad(a, fl(1.03), fl(-0.01)) for a in w1]
             i1a = [s.mad(a, fl(1.03), fl(-0.01)) for a in i1]
-
-        def lum(a, b):
-            e = fl(0.0)
-            for q in range(3):
-                e = s.fop("fadd", e, s.abs(s.fop("fsub", a[q], b[q])))
-            return s.fop("fmul", e, fl(1 / 3))
 
         ml, dii = fln[4], fln[5]
         vx, vy = s.fop("fsub", fln[0], fln[2]), s.fop("fsub", fln[1], fln[3])
@@ -1110,7 +1155,7 @@ def blend_probes():
         add(s.name, s, 240, 135)
 
     probe("vb_order", order=True, fast=True)
-    probe("vb_quad", ctx=True, order=True, quad=True, fast=True)
+    probe("vb_quad", ctx=True, order=True, quad=True, fast=True, oob=OOB, guided=GUIDED)
     probe("vb_buf", ctx=True, order=True, fast=True)
     probe("vb_tex", ctx=True, order=True, tex=True, fast=True)
     blend3_pass("vb_smooth2", 8)
