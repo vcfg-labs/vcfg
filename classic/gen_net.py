@@ -993,7 +993,8 @@ def blend_probes():
                 "body:",
             ]
         t01, smp = (s.desc_t(0), s.desc_t(1)), s.desc_s()
-        s.desc_v(OUTF)
+        if not (tex and quad):
+            s.desc_v(OUTF)
         px = s.op("uitofp i32 %x to float")
         bx = s.fop("fadd", px, fl(0.5))
         py = s.op("uitofp i32 %y to float")
@@ -1004,6 +1005,8 @@ def blend_probes():
             return [s.op(f"extractelement <4 x float> {t}, i32 {q}") for q in range(3)]
 
         clamp01 = lambda x: s.op(f"call float @llvm.minnum.f32(float {s.op(f'call float @llvm.maxnum.f32(float {x}, float {fl(0.0)})')}, float {fl(1.0)})")
+        fmax = lambda a, b: s.op(f"call float @llvm.maxnum.f32(float {a}, float {b})")
+        fmin = lambda a, b: s.op(f"call float @llvm.minnum.f32(float {a}, float {b})")
 
         def lum(a, b):
             e = fl(0.0)
@@ -1013,7 +1016,62 @@ def blend_probes():
 
         nch = 10 if ctx else 6
         early = {}
-        if tex:
+        if tex and quad and guided:
+            tf0, tf1 = s.desc_t(2), s.desc_t(3)
+            uf, vf = s.fop("fmul", bx, fl(0.25)), s.fop("fmul", by, fl(0.25))
+            ix0 = s.op(f"ashr i32 {s.op('add i32 %x, -2')}, 2")
+            iy0 = s.op(f"ashr i32 {s.op('add i32 %y, -2')}, 2")
+            ix_l = s.clampi(s.op(f"add i32 %qx0, {ix0}"), w - 1)
+            iy_l = s.clampi(s.op(f"add i32 %qy0, {iy0}"), h - 1)
+            c_t0 = s.op(f"call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 15, i32 {ix_l}, i32 {iy_l}, <8 x i32> {tf0}, i32 0, i32 0)")
+            c_t1 = s.op(f"call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 3, i32 {ix_l}, i32 {iy_l}, <8 x i32> {tf1}, i32 0, i32 0)")
+            vals = [s.op(f"extractelement <4 x float> {c_t0}, i32 {q}") for q in range(4)] + \
+                   [s.op(f"extractelement <4 x float> {c_t1}, i32 {q}") for q in range(2)]
+            s1 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 3, float {uf}, float {vf}, <8 x i32> {tf1}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            early["i0"], early["i1"] = sample(0, bx, by), sample(1, bx, by)
+            vi = [s.op(f"bitcast float {v} to i32") for v in vals]
+            opps = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[q]}, i32 {0x801B})')} to float") for q in range(4)]
+            d4s = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[5]}, i32 {msk})')} to float") for msk in (0x8000, 0x8055, 0x80AA, 0x80FF)]
+            d_pair = fl(0.0)
+            for q in range(4):
+                d_pair = fmax(d_pair, s.abs(s.fop("fsub", vals[q], opps[q])))
+            d_other = s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {s.op(f'bitcast float {d_pair} to i32')}, i32 {0x80B1})')} to float")
+            diag = fmax(d_pair, d_other)
+            va = s.desc_v(valign)
+            gb0 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 0, i32 0)")
+            gb1 = s.op(f"call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {va}, i32 16, i32 0)")
+            gains = [s.op(f"extractelement <4 x float> {gb0}, i32 {q}") for q in range(3)]
+            biases = [s.op(f"extractelement <4 x float> {gb1}, i32 {q}") for q in range(3)]
+            early["i1a"] = [clamp01(s.mad(early["i1"][q], gains[q], biases[q])) for q in range(3)]
+            dii0 = lum(early["i0"], early["i1a"])
+            best = s.abs(s.fop("fsub", d4s[0], dii0))
+            lts = []
+            for d4 in d4s[1:]:
+                e = s.abs(s.fop("fsub", d4, dii0))
+                lts.append(s.op(f"fcmp olt float {e}, {best}"))
+                best = fmin(e, best)
+            dmax = fmax(fmax(d4s[0], d4s[1]), fmax(d4s[2], d4s[3]))
+            dmin = fmin(fmin(d4s[0], d4s[1]), fmin(d4s[2], d4s[3]))
+            bil_d = s.op(f"extractelement <4 x float> {s1}, i32 1")
+            c1 = s.op(f"fcmp ogt float {diag}, {fl(0.3125)}")
+            c2 = s.op(f"fcmp ogt float {s.fop('fsub', dmax, dmin)}, {fl(0.005)}")
+            c3 = s.op(f"fcmp olt float {best}, {s.abs(s.fop('fsub', bil_d, dii0))}")
+            use = s.op(f"and i1 {s.op(f'and i1 {c1}, {c2}')}, {c3}")
+            s0 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {uf}, float {vf}, <8 x i32> {tf0}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            tf2 = s.desc_t(4)
+            s2 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {uf}, float {vf}, <8 x i32> {tf2}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
+            bil5 = [s.op(f"extractelement <4 x float> {s0}, i32 {q}") for q in range(4)] + [s.op(f"extractelement <4 x float> {s1}, i32 0")]
+            ctx_bil = [s.op(f"extractelement <4 x float> {s2}, i32 {q}") for q in range(4)]
+            win = []
+            for n in range(5):
+                cn = [s.op(f"bitcast i32 {s.op(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {vi[n]}, i32 {msk})')} to float") for msk in (0x8000, 0x8055, 0x80AA, 0x80FF)]
+                w_n = cn[0]
+                for lt, c_val in zip(lts, cn[1:]):
+                    w_n = s.op(f"select i1 {lt}, float {c_val}, float {w_n}")
+                win.append(w_n)
+            sel5 = [s.op(f"select i1 {use}, float {win[n]}, float {bil5[n]}") for n in range(5)]
+            fln = [s.fop("fmul", sel5[n], fl(4.0)) for n in range(4)] + [sel5[4], bil_d] + ctx_bil
+        elif tex:
             tf0, tf1, tf2 = s.desc_t(2), s.desc_t(3), s.desc_t(4)
             uf, vf = s.fop("fmul", bx, fl(0.25)), s.fop("fmul", by, fl(0.25))
             s0 = s.op(f"call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float {uf}, float {vf}, <8 x i32> {tf0}, <4 x i32> {smp}, i1 false, i32 0, i32 0)")
@@ -1161,7 +1219,13 @@ def blend_probes():
         rnd.setstate(rstate)
         probe("vb_quadog", ctx=True, order=True, quad=True, fast=True, oob=OOB, guided=GUIDED)
     probe("vb_buf", ctx=True, order=True, fast=True)
+    rstate_tex = rnd.getstate()
     probe("vb_tex", ctx=True, order=True, tex=True, fast=True)
+    if OOB or GUIDED:
+        rstate_after_tex = rnd.getstate()
+        rnd.setstate(rstate_tex)
+        probe("vb_texog", ctx=True, order=True, quad=True, tex=True, fast=True, oob=OOB, guided=GUIDED)
+        rnd.setstate(rstate_after_tex)
     blend3_pass("vb_smooth2", 8)
 
 
