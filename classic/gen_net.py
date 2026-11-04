@@ -962,6 +962,7 @@ def blend_probes():
     s.store4(vctx4, o8, [sx, sy, u, v])
     add(s.name, s, *groups(w, h))
 
+    blend3_pass("vb_warm", 8)
     blend3_pass("vb_smooth", 8)
 
     def probe(name, ctx=False, order=False, quad=False, tex=False, fast=False):
@@ -1041,7 +1042,7 @@ def blend_probes():
                     for n in range(nch):
                         acc[n] = s.mad(sf[n], wt, acc[n])
                 fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
-            elif order:
+            else:
                 v0s, addrs, wts = [], [], []
                 for j, r in enumerate((r0, r1)):
                     for i, c in enumerate((c0, c1)):
@@ -1058,17 +1059,11 @@ def blend_probes():
                 for v1, wt in zip(v1s, wts):
                     for n in range(4, 6):
                         acc[n] = s.mad(v1[n - 4], wt, acc[n])
-                fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
-            else:
-                acc = [fl(0.0)] * nch
-                for j, r in enumerate((r0, r1)):
-                    for i, c in enumerate((c0, c1)):
-                        a = s.op(f"add i32 {r}, {c}")
-                        ac = s.op(f"lshr i32 {a}, 1")
-                        v = s.load4(FLOW[sc], a) + s.load4(FLOW[sc], s.op(f"add i32 {a}, 8"))[:2] + s.load4(vctx4, ac)
-                        wt = s.fop("fmul", wx[i], wy[j])
-                        for n in range(nch):
-                            acc[n] = s.mad(v[n], wt, acc[n])
+                if ctx:
+                    vcs = [s.load4(vctx4, s.op(f"lshr i32 {a}, 1")) for a in addrs]
+                    for vc, wt in zip(vcs, wts):
+                        for n in range(6, 10):
+                            acc[n] = s.mad(vc[n - 6], wt, acc[n])
                 fln = [s.fop("fmul", a, fl(4.0)) if n < 4 else a for n, a in enumerate(acc)]
 
         if order:
@@ -1114,10 +1109,11 @@ def blend_probes():
         blend_out(s, h_, ml, dii, vm, w0, w1, i0, i1)
         add(s.name, s, 240, 135)
 
-    probe("vb_order", order=True)
+    probe("vb_order", order=True, fast=True)
     probe("vb_quad", ctx=True, order=True, quad=True, fast=True)
-    probe("vb_buf", ctx=True)
+    probe("vb_buf", ctx=True, order=True, fast=True)
     probe("vb_tex", ctx=True, order=True, tex=True, fast=True)
+    blend3_pass("vb_smooth2", 8)
 
 
 if BP:
