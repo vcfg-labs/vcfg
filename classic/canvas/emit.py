@@ -212,9 +212,7 @@ def convolution(k,s):
     ci,h,w=k.buffers[inp].shape
     ci=s.get('input_channels',ci)
     co,oh,ow=k.buffers[s['outputs'][0]].shape
-    id,x,y=k.init(ow,oh,co,'reset_flag')
     stride=s['stride']
-    co_id='%gy'
     kw=4 if s['deconv'] else 3
     wd=k.vd('weights')
     def weight(index):
@@ -224,24 +222,94 @@ def convolution(k,s):
         packed=k.v(f'call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> {wd},i32 {off},i32 0)')
         bits=k.op('lshr',packed,k.op('shl',k.op('and',index,1),4))
         return k.cast('fpext',k.cast('bitcast',k.cast('trunc',bits,'i32','i16'),'i16','half'),'half','float')
-    taps=[]
-    for dy in range(2 if s['deconv'] else 3):
-        for dx in range(2 if s['deconv'] else 3):
-            if s['deconv']:
-                xp=k.op('add',x,1)
-                yp=k.op('add',y,1)
-                tx=k.op('add',k.op('and',xp,1),2*dx)
-                ty=k.op('add',k.op('and',yp,1),2*dy)
-                ix=k.op('ashr',k.op('sub',xp,tx),1)
-                iy=k.op('ashr',k.op('sub',yp,ty),1)
-                q=k.op('add',k.op('mul',ty,4),tx)
+    def make_taps(x,y):
+        taps=[]
+        for dy in range(2 if s['deconv'] else 3):
+            for dx in range(2 if s['deconv'] else 3):
+                if s['deconv']:
+                    xp=k.op('add',x,1)
+                    yp=k.op('add',y,1)
+                    tx=k.op('add',k.op('and',xp,1),2*dx)
+                    ty=k.op('add',k.op('and',yp,1),2*dy)
+                    ix=k.op('ashr',k.op('sub',xp,tx),1)
+                    iy=k.op('ashr',k.op('sub',yp,ty),1)
+                    q=k.op('add',k.op('mul',ty,4),tx)
+                else:
+                    ix=k.op('add',k.op('mul',x,stride),dx-1)
+                    iy=k.op('add',k.op('mul',y,stride),dy-1)
+                    q=dy*3+dx
+                valid=k.op('and',k.compare('ult',ix,w),k.compare('ult',iy,h),'i1')
+                safe=k.op('add',k.op('mul',k.clip(iy,0,h-1),w),k.clip(ix,0,w-1))
+                taps.append((q,valid,safe))
+        return taps
+    if s['name'].startswith(('block0_','block1_')):
+        if ow*oh==8:
+            T,K,M,t_sh=8,8,4,3
+        elif ci%4!=0:
+            T,K,M,t_sh=32,2,2,5
+        else:
+            T,K,M,t_sh=16,4,4,4
+        k.gx=(ow*oh)//T
+        k.gy=co//M
+        flag=k.read('reset_flag',0)
+        good=k.compare('oeq',flag,f(0),'float')
+        k.e(f'  br i1 {good},label %work,label %exit')
+        k.e('work:')
+        pix=k.op('and','%tid',T-1)
+        k_id=k.op('lshr','%tid',t_sh)
+        id=pix if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix)
+        x=k.op('urem',id,ow)
+        y=k.op('udiv',id,ow)
+        co_base=k.op('mul','%gy',M)
+        co_ids=[co_base if m==0 else k.op('add',co_base,m) for m in range(M)]
+        taps=make_taps(x,y)
+        steps=(ci+K-1)//K
+        def body(c_step,acc):
+            c=k.op('add',k.op('mul',c_step,K),k_id)
+            if ci%K!=0:
+                c_valid=k.compare('ult',c,ci)
+                c_safe=k.sel(c_valid,c,0,'i32')
             else:
-                ix=k.op('add',k.op('mul',x,stride),dx-1)
-                iy=k.op('add',k.op('mul',y,stride),dy-1)
-                q=dy*3+dx
-            valid=k.op('and',k.compare('ult',ix,w),k.compare('ult',iy,h),'i1')
-            safe=k.op('add',k.op('mul',k.clip(iy,0,h-1),w),k.clip(ix,0,w-1))
-            taps.append((q,valid,safe))
+                c_safe=c
+            ii=k.op('mul',k.op('add',c_safe,s.get('input_start',0)),h*w)
+            wis=[k.op('add',k.op('mul',k.op('add',k.op('mul',cid,ci),c_safe),kw*kw),s['weight']) for cid in co_ids]
+            vals=list(acc)
+            for q,valid,safe in taps:
+                t_valid=k.op('and',valid,c_valid,'i1') if ci%K!=0 else valid
+                p=k.sel(t_valid,k.read(inp,k.op('add',ii,safe)),f(0))
+                for m in range(M):
+                    v=weight(k.op('add',wis[m],q))
+                    vals[m]=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {p},float {v},float {vals[m]})')
+            return vals
+        accs=k.accumulate('channels',steps,[f(0)]*M,body)
+        tm=T*M
+        k_base=k.op('mul',k_id,tm)
+        for m in range(M):
+            out_loc=pix if m==0 else k.op('add',pix,m*T)
+            k.lds_store(k.op('add',k_base,out_loc),accs[m])
+        k.barrier()
+        if tm<64:
+            ep=k.compare('ult','%tid',tm)
+            k.e(f'  br i1 {ep},label %epilogue,label %exit')
+            k.e('epilogue:')
+        pix_out=k.op('and','%tid',T-1)
+        m_out=k.op('lshr','%tid',t_sh)
+        id_out=pix_out if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix_out)
+        co_out=k.op('add',co_base,m_out)
+        terms=[k.lds_load(k.op('add','%tid',ks*tm) if ks else '%tid') for ks in range(K)]
+        while len(terms)>1:
+            terms=[k.fa(terms[2*i],terms[2*i+1]) for i in range(len(terms)//2)]
+        out=k.fa(terms[0],k.read('weights',k.op('add',co_out,s['bias'])))
+        pos=k.op('add',k.op('mul',co_out,oh*ow),id_out)
+        if s['skip']:
+            out=k.fa(k.fm(out,k.read('weights',k.op('add',co_out,s['beta']))),k.read(s['skip'],pos))
+        if s['relu']:
+            out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
+        for name in s['outputs']:k.store(name,pos,out)
+        return
+    id,x,y=k.init(ow,oh,co,'reset_flag')
+    co_id='%gy'
+    taps=make_taps(x,y)
     def body(c,acc):
         value=acc[0]
         wi=k.op('add',k.op('mul',k.op('add',k.op('mul',co_id,ci),c),kw*kw),s['weight'])
