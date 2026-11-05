@@ -18,8 +18,8 @@ if os.name=='nt':
     kernel.SetPriorityClass.argtypes=[ctypes.c_void_p,ctypes.c_uint32]
     kernel.SetPriorityClass(kernel.GetCurrentProcess(),0x40)
 
+import re
 import numpy as np
-import torch
 from emit import IR,EMITTERS,BUFFER_BASE
 from graph import Buffer,make_graph,allocate
 
@@ -27,7 +27,32 @@ HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from gen_shaders import text_words,stat,resources
 
-def pack(steps,checkpoint):
+def pack(steps,checkpoint,buffers=None):
+    if Path(checkpoint).suffix in ('.h','.fp16'):
+        raw=np.fromfile(checkpoint,dtype='<u2') if Path(checkpoint).suffix=='.fp16' else np.array([int(x,16) for x in re.findall(r'0x[0-9a-fA-F]+',Path(checkpoint).read_text())],dtype='<u2')
+        offsets={}
+        total=0
+        def put_n(key,count):
+            nonlocal total
+            if key not in offsets:
+                offsets[key]=total
+                total+=count+(count&1)
+            return offsets[key]
+        for step in steps:
+            if step['kind']!='conv':
+                continue
+            key=step['key']
+            ci=step.get('input_channels',buffers[step['inputs'][0]].shape[0])
+            co=52 if key=='block4.lastconv.0' else buffers[step['outputs'][0]].shape[0]
+            k=4 if step['deconv'] else 3
+            step['weight']=put_n(key+'.weight',co*ci*k*k)
+            step['bias']=put_n(key+'.bias',co)
+            if step['skip']:
+                beta=key.removesuffix('.conv')+'.beta'
+                step['beta']=put_n(beta,co)
+        assert total==len(raw),(total,len(raw))
+        return raw
+    import torch
     loaded=torch.load(checkpoint,map_location='cpu',weights_only=True)
     loaded={key.removeprefix('module.'):value for key,value in loaded.items()}
     offsets={}
@@ -64,7 +89,7 @@ def round64(size):return (size+0xffff)&~0xffff
 def build(args):
     buffers,steps=make_graph()
     work=allocate(buffers)
-    weights=pack(steps,args.weights)
+    weights=pack(steps,args.weights,buffers)
     buffers['weights']=Buffer('weights',(1,1,len(weights)),2,0,len(steps),work)
     idx={name:i for i,name in enumerate(buffers)}
     assert BUFFER_BASE+16*len(buffers)<=4096
@@ -120,12 +145,13 @@ def build(args):
     plan+=['};']
     for name,data in [('canvas_plan.h',plan),('canvas_shaders.h',shader_lines)]:
         (out/name).write_text('\n'.join(data)+'\n',newline='\n')
-    with (out/'canvas_weights.h').open('w',newline='\n') as file:
-        file.write('/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {\n')
-        for i in range(0,len(weights),32):
-            file.write('    '+','.join(f'0x{x:04x}' for x in weights[i:i+32])+',\n')
-        file.write('};\n')
-    weights.tofile(out/'weights.fp16')
+    if args.weights.suffix not in ('.h','.fp16') or not (out/'canvas_weights.h').exists():
+        with (out/'canvas_weights.h').open('w',newline='\n') as file:
+            file.write('/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {\n')
+            for i in range(0,len(weights),32):
+                file.write('    '+','.join(f'0x{x:04x}' for x in weights[i:i+32])+',\n')
+            file.write('};\n')
+        weights.tofile(out/'weights.fp16')
     (out/'manifest.json').write_text(json.dumps(dict(steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
                                                       weight_bytes=weights.nbytes,work_bytes=work,code_bytes=sizes,
                                                       history_offset=history,code_offset=code,pool_bytes=pool),indent=2))

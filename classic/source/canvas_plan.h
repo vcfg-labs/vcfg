@@ -161,9 +161,9 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 7995392u, 11245400u }, /* weights */
 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {
-    { "box8", cv_box8, 2304u, 0x002c01c9u, 0x00000184u, 507u, 1u, 0u },
-    { "tiles32", cv_tiles32, 768u, 0x002c00c4u, 0x00000184u, 31u, 1u, 2304u },
-    { "hist32", cv_hist32, 512u, 0x002c0082u, 0x00000184u, 1u, 1u, 3072u },
+    { "box8", cv_box8, 1792u, 0x002c01c7u, 0x00030184u, 60u, 135u, 0u },
+    { "tiles32", cv_tiles32, 768u, 0x002c00c4u, 0x00000184u, 31u, 1u, 1792u },
+    { "hist32", cv_hist32, 1024u, 0x002c00c2u, 0x00030184u, 32u, 1u, 2560u },
     { "cut_pause", cv_cut_pause, 512u, 0x002c0080u, 0x00000184u, 1u, 1u, 3584u },
     { "hud", cv_hud, 768u, 0x002c0102u, 0x00000184u, 2025u, 1u, 4096u },
     { "canvas_resize", cv_canvas_resize, 512u, 0x002c0082u, 0x00000184u, 512u, 6u, 4864u },

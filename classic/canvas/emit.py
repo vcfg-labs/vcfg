@@ -154,6 +154,19 @@ class IR:
         r,g,b=xyz
         return self.fa(self.fa(self.fm(r,f(.299)),self.fm(g,f(.587))),self.fm(b,f(.114)))
 
+    def lds_store(self,off,value):
+        self.lds=True
+        p=self.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
+        self.e(f'  store float {value},ptr addrspace(3) {p},align 4')
+
+    def lds_load(self,off):
+        self.lds=True
+        p=self.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
+        return self.v(f'load float,ptr addrspace(3) {p},align 4')
+
+    def barrier(self):
+        self.e('  call void @llvm.amdgcn.s.barrier()')
+
     def init(self,w,h,c=1,reset=None):
         self.gx=(w*h+63)//64
         self.gy=c
@@ -248,36 +261,69 @@ def convolution(k,s):
     for name in s['outputs']:k.store(name,pos,out)
 
 def box(k,s):
-    _,x,y=k.init(240,135)
+    k.gx,k.gy=60,135
     pool,lum,static,changed,a4,b4=s['outputs']
+    blk=k.op('lshr','%tid',4)
+    q=k.op('and',k.op('lshr','%tid',2),3)
+    iy=k.op('and','%tid',3)
+    bx=k.op('add',k.op('add',k.op('shl','%gx',5),k.op('shl',blk,3)),k.op('shl',k.op('and',q,1),2))
+    by=k.op('add',k.op('add',k.op('shl','%gy',3),k.op('shl',k.op('lshr',q,1),2)),iy)
+    row=[f(0)]*6
+    any_diff='false'
+    for ix in range(4):
+        xx=bx if ix==0 else k.op('add',bx,ix)
+        va=k.tex('a',xx,by)
+        vb=k.tex('b',xx,by)
+        aa=[k.channel(va,j) for j in range(3)]
+        bb=[k.channel(vb,j) for j in range(3)]
+        diff=k.compare('une',aa[0],bb[0],'float')
+        for j in [1,2]:diff=k.op('or',diff,k.compare('une',aa[j],bb[j],'float'),'i1')
+        row=[v if ix==0 else k.fa(z,v) for z,v in zip(row,aa+bb)]
+        any_diff=diff if ix==0 else k.op('or',any_diff,diff,'i1')
+    for c,v in enumerate(row+[k.sel(any_diff,f(1),f(0))]):
+        k.lds_store(k.op('add','%tid',64*c),v)
+    k.barrier()
+    is_quad=k.compare('ult','%tid',16)
+    k.e(f'  br i1 {is_quad},label %quad_work,label %quad_done')
+    k.e('quad_work:')
+    r0=k.op('shl','%tid',2)
+    z=[f(0)]*7
+    for r in range(4):
+        rt=r0 if r==0 else k.op('add',r0,r)
+        vals=[k.lds_load(k.op('add',rt,64*c)) for c in range(7)]
+        z=[vals[c] if r==0 else k.fa(z[c],vals[c]) for c in range(7)]
+    z6=k.sel(k.compare('ogt',z[6],f(0),'float'),f(1),f(0))
+    qblk=k.op('lshr','%tid',2)
+    qq=k.op('and','%tid',3)
+    qx=k.op('add',k.op('add',k.op('shl','%gx',3),k.op('shl',qblk,1)),k.op('and',qq,1))
+    qy=k.op('add',k.op('shl','%gy',1),k.op('lshr',qq,1))
+    p4=k.index(0,qx,qy,480,270)
+    av=[k.fm(a,f(1/16)) for a in z[:6]]
+    k.store(lum,p4,k.gray(av[:3]))
+    k.store_vector(a4,p4,av[:3]+[f(0)])
+    k.store_vector(b4,p4,av[3:]+[f(0)])
+    d=[k.fn('fabs',k.fs(av[j],av[j+3])) for j in range(3)]
+    dd=k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
+    k.store(static,p4,k.sel(k.compare('olt',dd,f(.006),'float'),f(1),f(0)))
+    for c,v in enumerate(z[:6]+[z6]):
+        k.lds_store(k.op('add',448+16*c,'%tid'),v)
+    k.e('  br label %quad_done')
+    k.e('quad_done:')
+    k.barrier()
+    is_blk=k.compare('ult','%tid',4)
+    k.e(f'  br i1 {is_blk},label %blk_work,label %exit')
+    k.e('blk_work:')
+    q0=k.op('shl','%tid',2)
     totals=[f(0)]*6
     same=f(0)
     for q in range(4):
-        bx=k.op('add',k.op('shl',x,3),4*(q%2))
-        by=k.op('add',k.op('shl',y,3),4*(q//2))
-        def body(i,a):
-            xx=k.op('add',bx,k.op('and',i,3))
-            yy=k.op('add',by,k.op('lshr',i,2))
-            va=k.tex('a',xx,yy)
-            vb=k.tex('b',xx,yy)
-            aa=[k.channel(va,j) for j in range(3)]
-            bb=[k.channel(vb,j) for j in range(3)]
-            diff=k.compare('une',aa[0],bb[0],'float')
-            for i in [1,2]:diff=k.op('or',diff,k.compare('une',aa[i],bb[i],'float'),'i1')
-            return [k.fa(z,v) for z,v in zip(a,aa+bb)]+[k.sel(diff,f(1),a[-1])]
-        z=k.accumulate(f'quad{q}',16,[f(0)]*7,body)
-        p4=k.index(0,k.op('add',k.op('shl',x,1),q%2),k.op('add',k.op('shl',y,1),q//2),480,270)
-        av=[k.fm(a,f(1/16)) for a in z[:6]]
-        k.store(lum,p4,k.gray(av[:3]))
-        k.store_vector(a4,p4,av[:3]+[f(0)])
-        k.store_vector(b4,p4,av[3:]+[f(0)])
-        d=[k.fn('fabs',k.fs(av[j],av[j+3])) for j in range(3)]
-        dd=k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
-        k.store(static,p4,k.sel(k.compare('olt',dd,f(.006),'float'),f(1),f(0)))
-        totals=[k.fa(a,b) for a,b in zip(totals,z[:6])]
-        same=k.fa(same,z[6])
-    for c,v in enumerate(totals):k.store(pool,k.index(c,x,y,240,135),k.fm(v,f(1/64)))
-    k.store(changed,k.index(0,x,y,240,135),same)
+        qt=q0 if q==0 else k.op('add',q0,q)
+        vals=[k.lds_load(k.op('add',448+16*c,qt)) for c in range(7)]
+        totals=[vals[c] if q==0 else k.fa(totals[c],vals[c]) for c in range(6)]
+        same=vals[6] if q==0 else k.fa(same,vals[6])
+    bx8=k.op('add',k.op('shl','%gx',2),'%tid')
+    for c,v in enumerate(totals):k.store(pool,k.index(c,bx8,'%gy',240,135),k.fm(v,f(1/64)))
+    k.store(changed,k.index(0,bx8,'%gy',240,135),same)
 
 def tiles(k,s):
     _,x,y=k.init(60,33)
@@ -300,18 +346,41 @@ def tiles(k,s):
         k.store(out,k.index(channel,x,y,60,33),v)
 
 def hist(k,s):
-    tid,_,_=k.init(32,1)
+    k.gx,k.gy=32,1
     src=s['inputs'][0]
     out=s['outputs'][0]
-    def body(i,a):
-        values=[k.read(src,k.op('add',i,j*1980)) for j in range(4)]
+    b='%gx'
+    def body(step,a):
+        i=k.op('add',k.op('shl',step,6),'%tid')
+        valid=k.compare('ult',i,1980)
+        safe=k.sel(valid,i,0,'i32')
+        values=[k.read(src,k.op('add',safe,j*1980)) for j in range(4)]
         counts=[]
         for j in range(2):
             bin=k.clip(k.cast('fptosi',k.fm(values[j],f(32)),'float','i32'),0,31)
-            counts.append(k.fa(a[j],k.sel(k.compare('eq',bin,tid),f(1),f(0))))
-        return counts+[k.fa(a[2],values[2]),k.fa(a[3],values[3])]
-    result=k.accumulate('histogram',1980,[f(0)]*4,body)
-    for j,v in enumerate(result):k.store(out,k.op('add',tid,j*32),v)
+            hit=k.op('and',valid,k.compare('eq',bin,b),'i1')
+            counts.append(k.fa(a[j],k.sel(hit,f(1),f(0))))
+        return counts+[k.fa(a[2],k.sel(valid,values[2],f(0))),k.fa(a[3],k.sel(valid,values[3],f(0)))]
+    part=k.accumulate('histogram',31,[f(0)]*4,body)
+    for j,v in enumerate(part):
+        k.lds_store(k.op('add','%tid',64*j),v)
+    k.barrier()
+    for stride in (32,16,8,4,2,1):
+        active=k.compare('ult','%tid',stride)
+        k.e(f'  br i1 {active},label %red{stride},label %red{stride}_done')
+        k.e(f'red{stride}:')
+        for j in range(4):
+            idx0=k.op('add','%tid',64*j)
+            idx1=k.op('add',idx0,stride)
+            k.lds_store(idx0,k.fa(k.lds_load(idx0),k.lds_load(idx1)))
+        k.e(f'  br label %red{stride}_done')
+        k.e(f'red{stride}_done:')
+        if stride>1:k.barrier()
+    first=k.compare('eq','%tid',0)
+    k.e(f'  br i1 {first},label %write_out,label %exit')
+    k.e('write_out:')
+    for j in range(4):
+        k.store(out,k.op('add',b,32*j),k.lds_load(64*j))
 
 def control(k,s):
     k.init(1,1)
