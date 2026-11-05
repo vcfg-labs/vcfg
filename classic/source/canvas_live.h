@@ -1,0 +1,285 @@
+/* Live midpoint renderer. Included in main.c beside the existing PM4 helpers. */
+#pragma once
+#include "canvas_plan.h"
+#include "canvas_weights.h"
+
+#define CV_LIMIT (37u << 20)
+#define CV_CTL_BYTES 0x20000u
+#define CV_SLOT_BYTES 0x8000u
+#define CV_STAMPS 0x1000u
+#define CV_DCB 0x2000u
+#define CV_WINDOW 90u
+_Static_assert(CV_TABLE_BYTES <= CV_STAMPS, "canvas descriptor region");
+_Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp region");
+_Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u) * 4u <= CV_SLOT_BYTES, "canvas DCB region");
+_Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
+
+static uint8_t *cv_ctl;
+static long cv_ctl_phys;
+static uint8_t *cv_initialized_pool;
+static volatile uint32_t *cv_label;
+static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
+static uint32_t cv_last_dt, cv_last_handle;
+static uint32_t cv_pending_mid;
+static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;
+static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
+static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
+static uint32_t cv_samples, cv_copies, cv_rate;
+
+static int canvas_release_blocked(void)
+{
+    if (!g_canvas_mode) return 0;
+    if (__atomic_load_n(&cv_busy, __ATOMIC_ACQUIRE)) return 1;
+    uint32_t seq = __atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE);
+    return seq && cv_label && *cv_label != seq;
+}
+
+static void canvas_invalidate(void)
+{
+    __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+}
+
+static void canvas_forget_pool(void)
+{
+    cv_initialized_pool = NULL;
+    __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
+    cv_label = NULL;
+    canvas_invalidate();
+}
+
+static void canvas_close(void)
+{
+    if (!cv_ctl || canvas_release_blocked()) return;
+    canvas_forget_pool();
+    size_t bytes = CV_CTL_BYTES;
+    void *ctl = cv_ctl;
+    free_dm_block(&ctl, &cv_ctl_phys, &bytes, "canvas control");
+    cv_ctl = NULL;
+}
+
+static int canvas_setup(void)
+{
+    if (cv_fault || !g_work || g_work != g_pre_work || g_pre_work_sz != CV_POOL_BYTES) return 0;
+    if (g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES > CV_LIMIT) {
+        lg("CANVAS: allocation exceeds budget, native only\n");
+        cv_fault = 1;
+        return 0;
+    }
+    if (!cv_ctl) {
+        cv_ctl = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CTL_BYTES, 0x10000u, 0, &cv_ctl_phys);
+        if (!cv_ctl) {
+            lg("CANVAS: no descriptor memory, native only\n");
+            cv_fault = 1;
+            return 0;
+        }
+        memset(cv_ctl, 0, CV_CTL_BYTES);
+    }
+    if (cv_initialized_pool != g_work) {
+        memcpy(g_work + CV_WEIGHT_OFFSET, cv_weights, CV_WEIGHT_BYTES);
+        for (uint32_t i = 0; i < CV_COUNT; ++i) {
+            memcpy(g_work + CV_CODE_OFFSET + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
+        }
+        __asm__ volatile("sfence" ::: "memory");
+        cv_initialized_pool = g_work;
+        canvas_invalidate();
+        lg("CANVAS: live 1080p midpoint, %u passes, direct=%zu bytes (pool %u, scanout %zu, control %u, base %u)\n",
+           CV_COUNT, g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES, CV_POOL_BYTES,
+           g_pre_size, CV_CTL_BYTES, g_gpu_sz);
+    }
+    return 1;
+}
+
+static void canvas_float_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format)
+{
+    make_t_ex(t, a, w, h, pitch, 8u, 0);
+    t[1] = (t[1] & 255u) | (format << 20) | (7u << 26);
+}
+
+static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t value)
+{
+    *p++ = PKT3(0x47, 5, 0);
+    *p++ = 0x00000528;
+    *p++ = (uint32_t)addr;
+    *p++ = (counter ? 0x60000000u : 0x40000000u) | ((uint32_t)(addr >> 32) & 0xffffu);
+    *p++ = value;
+    *p++ = 0;
+    return p;
+}
+
+static void canvas_harvest(void)
+{
+    if (!cv_pending_seq || !cv_label || *cv_label != cv_pending_seq) return;
+    volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+    if (t[CV_COUNT] <= t[0]) return;
+    uint64_t before_gather = t[CV_COUNT + 1u];
+    uint64_t fence = before_gather > t[CV_WAIT_PASS] ? before_gather - t[CV_WAIT_PASS] : 0;
+    cv_fence_ticks += fence;
+    for (uint32_t i = 0; i < CV_COUNT; ++i) {
+        uint64_t start = i == CV_WAIT_PASS ? before_gather : t[i];
+        if (t[i + 1] >= start) cv_pass_ticks[i] += t[i + 1] - start;
+    }
+    if (!cv_samples) {
+        cv_first_cpu = cv_cpu;
+        cv_first_gpu = t[0];
+    }
+    cv_last_cpu = cv_cpu;
+    cv_last_gpu = t[0];
+    float reason = *(volatile float *)(g_work + CV_RESET_OFFSET);
+    if (reason != 0.f) {
+        cv_copies++;
+        cv_last_dt = 0;
+        if (cv_copies == 1 || (cv_pending_seq % CV_WINDOW) == 0)
+            lg("CANVAS: real B copied to mid, reset=%u seq=%u\n", (unsigned)reason, cv_pending_seq);
+    } else if (!cv_reported_mid) {
+        lg("CANVAS: computed midpoint completed seq=%u scanout_idx=%u\n", cv_pending_seq, cv_pending_mid);
+        cv_reported_mid = 1;
+    }
+    __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
+    if (++cv_samples < CV_WINDOW || cv_last_cpu <= cv_first_cpu || cv_last_gpu <= cv_first_gpu) return;
+    double freq = (double)(cv_last_gpu - cv_first_gpu) * 1000.0 / (double)(cv_last_cpu - cv_first_cpu);
+    if (freq >= 1000.0 && freq <= 10000000.0) cv_rate = (uint32_t)(freq + .5);
+    if (!cv_rate) return;
+    double scale = (double)cv_rate * cv_samples;
+    double total = 0;
+    for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
+    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
+       total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
+       (double)cv_pass_ticks[CV_COUNT - 1u] / scale, cv_samples, cv_copies);
+    for (uint32_t i = 0; i < CV_COUNT; i += 8u) {
+        char line[240] = {0};
+        size_t at = 0;
+        for (uint32_t j = i; j < CV_COUNT && j < i + 8u; ++j) {
+            int written = snprintf(line + at, sizeof(line) - at, "%s %.3f ", cv_pass[j].name, (double)cv_pass_ticks[j] / scale);
+            if (written < 0 || (size_t)written >= sizeof(line) - at) break;
+            at += (size_t)written;
+        }
+        lg("NET pass: %s\n", line);
+    }
+    memset(cv_pass_ticks, 0, sizeof(cv_pass_ticks));
+    cv_samples = cv_copies = 0;
+    cv_fence_ticks = 0;
+}
+
+static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, uint32_t pitch, uint32_t tile,
+                                    uint32_t slot, uint32_t seq, uint32_t dt_us, uint32_t route,
+                                    int32_t handle, uint32_t mid_index, const uint32_t *tail)
+{
+    if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u ||
+        pitch < 1920u || g_is_neo || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
+        !canvas_setup()) return 0;
+    canvas_harvest();
+    if (cv_pending_seq) return 0;
+    uint8_t *page = cv_ctl + slot * CV_SLOT_BYTES;
+    uint32_t *t = (uint32_t *)page;
+    uint64_t pool = (uint64_t)(uintptr_t)g_work;
+    uint64_t history = pool + CV_HISTORY_OFFSET;
+    int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
+               cv_last_route != route || cv_last_handle != (uint32_t)handle;
+    int hitch = dt_us > 66667u || (cv_last_dt &&
+                 ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
+                  (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
+    make_t(t, cold ? B : history, 1920u, 1080u, cold ? pitch : 1920u, cold ? tile : 8u);
+    make_t(t + 8, B, 1920u, 1080u, pitch, tile);
+    make_t(t + 16, mid, 1920u, 1080u, pitch, tile);
+    make_t(t + 24, history, 1920u, 1080u, 1920u, 8u);
+    canvas_float_texture(t + 32, pool + CV_FLOW_OFFSET, 256u, 128u, 256u, 14u);
+    canvas_float_texture(t + 40, pool + CV_MASK_OFFSET, 256u, 128u, 256u, 4u);
+    canvas_float_texture(t + 48, pool + CV_HUD_OFFSET, 480u, 270u, 512u, 2u);
+    canvas_float_texture(t + 64, pool + CV_A4_OFFSET, 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 72, pool + CV_B4_OFFSET, 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 80, pool + CV_GA4_OFFSET, 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 88, pool + CV_GB4_OFFSET, 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 96, pool + CV_CORRECTED_FLOW_OFFSET, 480u, 270u, 480u, 14u);
+    t[56] = 2u | (2u << 3) | (2u << 6) | (1u << 15);
+    t[57] = 0; t[58] = (1u << 20) | (1u << 22); t[59] = 0;
+    t[60] = (uint32_t)(cold || hitch);
+    t[61] = (uint32_t)cold;
+    t[62] = t[63] = 0;
+    for (uint32_t i = 0; i < sizeof(cv_buffer) / sizeof(cv_buffer[0]); ++i)
+        make_v(t + CV_BUFFER_BASE / 4u + i * 4u, pool + cv_buffer[i].offset, cv_buffer[i].bytes);
+
+    uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
+    uint64_t label = (uint64_t)(uintptr_t)(slotb + 0x900u);
+    uint64_t ts = (uint64_t)(uintptr_t)(page + CV_STAMPS);
+    uint32_t *start = (uint32_t *)(page + CV_DCB);
+    uint32_t *p = start;
+    *p++ = PKT3(0x46, 1, 0); *p++ = 0x2Eu;
+    *p++ = PKT3(0x46, 1, 0); *p++ = 0x407u;
+    p = canvas_stamp(p, label + 8u, 0, seq);
+    *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13u; *p++ = (uint32_t)(label + 8u);
+    *p++ = (uint32_t)((label + 8u) >> 32); *p++ = seq; *p++ = 0xffffffffu; *p++ = 0x0au;
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x82003fc0u; *p++ = pitch * 1088u * 4u >> 8; *p++ = 0;
+    *p++ = (uint32_t)(B >> 8); *p++ = (uint32_t)(B >> 40); *p++ = 0x0au;
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
+    *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
+    uint64_t table = (uint64_t)(uintptr_t)t;
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
+    p = canvas_stamp(p, ts, 1, 0);
+    uint64_t gb = pool + CV_CODE_OFFSET;  /* SET_PASS adds the compiled code offset. */
+    for (uint32_t i = 0; i < CV_COUNT; ++i) {
+        if (i == CV_WAIT_PASS) {
+            int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);
+            if (status != 0) {
+                lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)status);
+                cv_fault = 1;
+                return 0;
+            }
+            p += 7;
+            p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
+        }
+        SET_PASS(cv_pass[i].offset, cv_pass[i].r1, cv_pass[i].r2);
+        *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[i].gx; *p++ = cv_pass[i].gy; *p++ = 1; *p++ = 1;
+        PASS_BARRIER();
+        p = canvas_stamp(p, ts + (i + 1u) * 8u, 1, 0);
+    }
+    p = canvas_stamp(p, label, 0, seq);
+    *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13u; *p++ = (uint32_t)label; *p++ = (uint32_t)(label >> 32);
+    *p++ = seq; *p++ = 0xffffffffu; *p++ = 0x0au;
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
+    for (uint32_t i = 0; i < 64u; ++i) *p++ = tail[i];
+    memset(page + CV_STAMPS, 0, (CV_COUNT + 2u) * 8u);
+    *(volatile uint64_t *)(slotb + 0x900u) = 0;
+    *(volatile uint64_t *)(slotb + 0x908u) = 0;
+    __asm__ volatile("sfence" ::: "memory");
+    cv_label = (volatile uint32_t *)(uintptr_t)label;
+    cv_pending_slot = slot;
+    cv_pending_mid = mid_index;
+    cv_last_seq = seq;
+    cv_last_route = route;
+    cv_last_handle = (uint32_t)handle;
+    cv_last_dt = dt_us;
+    cv_cpu = sceKernelGetProcessTime();
+    __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
+    *out = start;
+    return (uint32_t)(p - start);
+}
+
+static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t pitch, uint32_t tile,
+                             uint32_t slot, uint32_t seq, uint32_t dt_us, uint32_t route,
+                             int32_t handle, uint32_t mid_index, const uint32_t *tail)
+{
+    if (__atomic_exchange_n(&cv_busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t n = canvas_build_locked(out, B, mid, pitch, tile, slot, seq, dt_us, route, handle, mid_index, tail);
+    __atomic_store_n(&cv_busy, 0, __ATOMIC_RELEASE);
+    return n;
+}
+
+static void canvas_submit_error(int32_t status)
+{
+    lg("CANVAS: submit failed 0x%08x, native only\n", (unsigned)status);
+    cv_fault = 1;
+    /* An ambiguous API failure can leave work in the ring. Keep its allocation. */
+    canvas_invalidate();
+}
+
+static int canvas_wait_screen(uint32_t slot, uint32_t seq)
+{
+    volatile uint32_t *label = (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900u);
+    uint64_t deadline = sceKernelGetProcessTime() + 16683u;
+    while (*label != seq && sceKernelGetProcessTime() < deadline) sceKernelUsleep(50);
+    if (*label == seq) return 1;
+    canvas_invalidate();
+    if (seq % CV_WINDOW == 0) lg("CANVAS: missed screen deadline, showing real B\n");
+    return 0;
+}

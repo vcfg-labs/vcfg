@@ -454,6 +454,9 @@ static uint32_t g_pp_g2_n = 0;   // rcas8 + osd t2[10]..t2[7]; frames that had i
 static uint32_t g_ts_span_n = 0;
 static uint32_t g_pend_seq = 0, g_pend_slot = 0;
 static int g_inject_on = 0;
+static int g_canvas_mode = 0;
+static int canvas_release_blocked(void);
+static void canvas_forget_pool(void);
 static int g_gpu_state = 0; // 0 untried, 1 ok, -1 failed
 
 static void *g_pre_gpu = NULL, *g_pre_work = NULL;
@@ -703,6 +706,7 @@ static void release_early_dump(void)
 }
 static void release_early_mem(void)
 {
+    if (canvas_release_blocked()) return;
     free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "display");
     s14_reserve_now(0, "released");
     if (g_mbuf_state == 1) reset_mbuf_on_early_release();
@@ -711,6 +715,8 @@ static void release_early_mem(void)
 }
 static void release_early_work(void)
 {
+    if (canvas_release_blocked()) return;
+    if (g_canvas_mode) canvas_forget_pool();
     free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "work");
     g_work = NULL;
     g_work_garlic = 0;
@@ -718,6 +724,8 @@ static void release_early_work(void)
 }
 static void release_early_gpu(void)
 {
+    if (canvas_release_blocked()) return;
+    if (g_canvas_mode) canvas_forget_pool();
     size_t sz = g_pre_gpu ? (size_t)g_gpu_sz : 0;
     free_dm_block(&g_pre_gpu, &g_pre_gpu_phys, &sz, "gpu");
 }
@@ -1130,7 +1138,7 @@ static void gpu_init(void)
     }
     if (g_pre_work) {
         g_work = (uint8_t *)g_pre_work;
-    } else {
+    } else if (!g_canvas_mode) {
         size_t wsz = (g_inject_on == 8) ? WORK_SZ_8 : WORK_SZ;
         g_pre_work = alloc_work_early(wsz, 3);
         g_work_garlic = (g_pre_work != NULL && g_pre_work_phys >= 0);
@@ -1627,7 +1635,7 @@ static int post_mid_only(void)
     return g_mid_only;
 }
 
-#include "net_time.h"   // test build: see that file
+#include "canvas_live.h"
 
 static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M1, uint64_t M2,
                                 uint32_t pitch, uint32_t tidx, uint32_t nbytes, uint32_t slot, uint32_t seq,
@@ -2471,6 +2479,12 @@ static int mbufs_ready(uint32_t handle)
 static size_t safe_surface_stride(void);
 static void on_register_buffers_2buf(int count, size_t surf_sz)
 {
+    if (g_canvas_mode) {
+        canvas_invalidate();
+        g_runtime_2buf = count == 2;
+        g_pcopy_avail = g_pcopy_on = g_vq_on = 0;
+        return;
+    }
     g_flip_ring_cnt = 0;
     g_pbuf_valid = 0;
     g_pbuf_last_seq = 0;
@@ -2514,7 +2528,7 @@ static void on_flip_2buf_track(uint32_t idx)
         if (only_two && b1 != 0xFFFFFFFFu && b0 != b1) {
             if (!g_runtime_2buf) {
                 g_runtime_2buf = 1;
-                if (g_cfg.present_copy != 2 && (g_mbuf_state >= 0 || g_pre_mem != NULL || g_pre_size > 0)) {
+                if (!g_canvas_mode && g_cfg.present_copy != 2 && (g_mbuf_state >= 0 || g_pre_mem != NULL || g_pre_size > 0)) {
                     g_vq_on = 1;
                     if (!g_pbuf && (!g_pcopy_avail || g_pcopy_k < 2)) {
                         if (alloc_pbuf_history(safe_surface_stride())) {
@@ -2534,7 +2548,7 @@ static void on_flip_2buf_track(uint32_t idx)
             pyr_cache_invalidate();
         }
     }
-    if ((g_mbuf_state >= 0 || g_pre_mem != NULL || g_pre_size > 0) && (g_ngame == 2 || g_runtime_2buf || g_vq_on) && g_cfg.present_copy != 2 &&
+    if (!g_canvas_mode && (g_mbuf_state >= 0 || g_pre_mem != NULL || g_pre_size > 0) && (g_ngame == 2 || g_runtime_2buf || g_vq_on) && g_cfg.present_copy != 2 &&
         !g_pbuf && (!g_pcopy_avail || g_pcopy_k < 2)) {
         if (alloc_pbuf_history(safe_surface_stride())) {
             g_pcopy_avail = 1;
@@ -2882,12 +2896,16 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (!g_fmt_supported) { char w[24]; snprintf(w, sizeof(w), "FMT 0x%x", g_attr.format); safe_refuse(w); return; }
+    if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u)) {
+        safe_refuse("CANVAS FORMAT"); return;
+    }
+    if (g_canvas_mode && g_mem_tight) { safe_refuse("CANVAS LOWMEM"); return; }
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
     size_t one = safe_surface_stride();
     if (!one) { safe_refuse("SURFACE SIZE"); return; }
     int hi = g_game_idx_hi > g_ngame ? g_game_idx_hi : g_ngame;
-    int want_pcopy = (g_cfg.present_copy == 1) || (g_cfg.present_copy == 0 && g_ngame == 2);
+    int want_pcopy = !g_canvas_mode && ((g_cfg.present_copy == 1) || (g_cfg.present_copy == 0 && g_ngame == 2));
     int hi_res = (g_bw > 1920 || g_bh > 1080);
     int stream_3buf = (!want_pcopy &&
                        ((!g_known_game && g_dbg_allocs >= 32u) ||
@@ -2908,7 +2926,10 @@ static void safe_try_activate(uint32_t handle)
         }
     }
     int avail_idx = free_end - free_base;
-    int want = want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3));
+    int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
+    if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
+        safe_refuse("CANVAS DISPLAY BUDGET"); return;
+    }
     if (want > avail_idx) want = avail_idx;
     if (want < 1) { safe_refuse("NO INDICES"); return; }
     // Allocate display buffers (m) FIRST before g_pre_gpu / g_pre_work so our 2MB-aligned scanout allocation never
@@ -2951,17 +2972,23 @@ static void safe_try_activate(uint32_t handle)
         g_pre_gpu_phys = -1;
     }
     if (!g_pre_gpu) { safe_refuse("NO GPU MEM"); return; }
-    if (!g_pre_work && stream_3buf) {
+    if (g_canvas_mode && !g_pre_work) {
+        g_pre_work = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(),
+                                   CV_POOL_BYTES, 0x10000u, 3, &g_pre_work_phys);
+        g_pre_work_sz = g_pre_work ? CV_POOL_BYTES : 0u;
+        g_work_garlic = g_pre_work != NULL;
+    }
+    if (!g_canvas_mode && !g_pre_work && stream_3buf) {
         g_pre_work = alloc_flex_gpu(WORK_SZ_8, 0x10000);
         g_pre_work_phys = -1;
         g_pre_work_sz = g_pre_work ? WORK_SZ_8 : 0;
         g_work_garlic = 0;
     }
-    if (!g_pre_work) {
+    if (!g_canvas_mode && !g_pre_work) {
         g_pre_work = alloc_work_early(WORK_SZ_8, 3);
         g_work_garlic = (g_pre_work != NULL && g_pre_work_phys >= 0);
     }
-    if (!g_pre_work) g_pre_work = alloc_work_early(WORK_SZ_8, 0);
+    if (!g_canvas_mode && !g_pre_work) g_pre_work = alloc_work_early(WORK_SZ_8, 0);
     if (!g_pre_work) { safe_refuse("NO WORK MEM"); return; }
     int base = free_end - nm;   // top of the available index range: the game's own indices stay free
     if (base < free_base) { safe_refuse("NO INDICES"); return; }
@@ -4754,14 +4781,25 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 
                 int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                                fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready(handle));
-                int want_fg = (!g_fg_off || g_ab_x_flag) && (!g_detected_60fps || g_cfg.fps_lock == 30);
+                int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30);
 
                 g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
                 if (!(can_fg8 && want_fg)) {
                     pyr_cache_invalidate();
                 }
 
-                if (can_fg8 && want_fg) {
+                if (can_fg8 && want_fg && g_canvas_mode) {
+                    on_flip_2buf_track(index);
+                    uint32_t mid = (uint32_t)g_mbase;
+                    n = canvas_build(&mine, g_buf[index], g_buf[mid], g_pitch, tile_idx_now(),
+                                     slot, g_flips, (uint32_t)raw_dt_us, 1u, (int32_t)handle, mid, tail64);
+                    if (n) {
+                        flip_idx = mid;
+                        second_flip = 1;
+                        g_slot_three[slot] = 0;
+                        __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE);
+                    }
+                } else if (can_fg8 && want_fg) {
                     g_inert_reason[0] = 0;
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                     uint32_t tidx = tile_idx_now();
@@ -4925,13 +4963,12 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         mid_lru_flipped(&g_mid_lru, mi1 - (uint32_t)g_mbase, third_flip && mid2_flip_idx == mi2 && mi2 >= (uint32_t)g_mbase &&
                                         mi2 < (uint32_t)g_mbase + (uint32_t)g_nmid, mi2 - (uint32_t)g_mbase);
                     g_slot_three[slot] = (uint8_t)(third_flip ? 1 : 0);
-                    net_tick(g_flips, g_buf[g_prev_idx], g_buf[index], g_pitch, tidx);
                     n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[index], g_buf[mi1], g_buf[mi2], g_pitch,
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                     flip_idx = mi1;
                     second_flip = 1;
-                } else if (g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
+                } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
                     // 1.4: Native / Post-only path (FG off in menu, or 60fps game): draw OSD menu/overlay + RCAS/Enhance on cur.
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                     uint32_t tidx = tile_idx_now();
@@ -4988,7 +5025,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 }
 
                 void *d2[GV_MAXE]; uint32_t s2[GV_MAXE]; void *c2[GV_MAXE]; uint32_t cs2[GV_MAXE];
-                if (n * 4u > (dcb8 ? DCB8_SZ : 0x800u)) {
+                if (n * 4u > (g_canvas_mode ? CV_SLOT_BYTES - CV_DCB : (dcb8 ? DCB8_SZ : 0x800u))) {
                     static int warned = 0;
                     if (!warned) { warned = 1; lg("ERROR: our DCB is %u dwords, memory layout overlap\n", n); }
                 }
@@ -5095,7 +5132,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 }
                 uint64_t t_s1 = t_p1;
                 if (can_fg8 && want_fg && !g_fg_off && raw_dt_us <= 66667ull) {
-                    if ((g_cfg.preset != 1 || !g_fast_pace) && !(VCFG_2BUF_TEST == 3 && tb_title() && g_pcopy_on)) {
+                    if (!g_canvas_mode && (g_cfg.preset != 1 || !g_fast_pace) && !(VCFG_2BUF_TEST == 3 && tb_title() && g_pcopy_on)) {
                         uint32_t t_pll_q16 = pll_predict_t_interp_q16((int32_t)handle, t_s1, dt_enter_us, hold_mid_us);
                         uint32_t *tb_slot = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00);
                         tb_slot[29] = (tb_slot[29] & 0xFFFFu) | ((t_pll_q16 & 0xFFFFu) << 16);
@@ -5125,6 +5162,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     lat_fifo_push(flip_idx, flipArg, t_hook_in, t_s1, pace_pre ? (t_p1 - t_p0) : 0ull);
                 }
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
+                if (g_canvas_mode && rc != 0) canvas_submit_error(rc);
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
                 if (third_flip) {
                     void *dm2[1] = { fb2 };
@@ -5461,10 +5499,20 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
 
             int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                            fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready((uint32_t)handle));
-            int want_fg = (!g_fg_off || g_ab_x_flag) && (!g_detected_60fps || g_cfg.fps_lock == 30);
+            int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30);
             g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
 
-            if (can_fg8 && want_fg) {
+            if (can_fg8 && want_fg && g_canvas_mode) {
+                on_flip_2buf_track(u_idx);
+                uint32_t mid = (uint32_t)g_mbase;
+                n = canvas_build(&mine, g_buf[u_idx], g_buf[mid], g_pitch, tile_idx_now(),
+                                 slot, vf, (uint32_t)raw_dt_us, 2u, handle, mid, k_nop64_pkt);
+                if (n) {
+                    flip_idx = mid;
+                    second_flip = 1;
+                    __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE);
+                }
+            } else if (can_fg8 && want_fg) {
                 g_inert_reason[0] = 0;
                 uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                 uint32_t tidx = tile_idx_now();
@@ -5526,13 +5574,12 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                         pcopy = 0;
                     }
                 }
-                net_tick(vf, g_buf[g_prev_idx], g_buf[u_idx], g_pitch, tidx);
                 n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[u_idx], g_buf[mi1], g_buf[mi2], g_pitch,
                                     tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                 flip_idx = mi1;
                 second_flip = 1;
-            } else if (g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
+            } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
                 uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                 uint32_t tidx = tile_idx_now();
                 n = build_dcb_post8(mine, g_buf[u_idx], g_bw, g_bh, g_pitch, tidx, px * 4u, slot, vf, k_nop64_pkt);
@@ -5578,7 +5625,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 uint64_t vo_t_s1 = vo_t_p1;
                 if (can_fg8 && want_fg && !g_fg_off && raw_dt_us <= 66667ull) {
-                    if (g_cfg.preset != 1) {
+                    if (!g_canvas_mode && g_cfg.preset != 1) {
                         uint32_t t_pll_q16 = pll_predict_t_interp_q16(handle, vo_t_s1, dt_enter_us, hold_mid_us);
                         uint32_t *tb_slot = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00);
                         tb_slot[29] = (tb_slot[29] & 0xFFFFu) | ((t_pll_q16 & 0xFFFFu) << 16);
@@ -5590,6 +5637,11 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 __atomic_store_n(&g_done, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_last_seq, vf, __ATOMIC_RELEASE);
                 int32_t s_rc = vout_submit_dcb(mine, n);
+                if (g_canvas_mode && s_rc != 0) canvas_submit_error(s_rc);
+                if (g_canvas_mode && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
+                    flip_idx = u_idx;
+                    second_flip = 0;
+                }
                 if (vf == INJECT_AFTER_FLIPS || (vf % 600u) == 0)
                     lg("vout inject #%u: dcb=%u dw submit=0x%08x flip_idx=%u show_idx=%u pcopy=%d pace_pre=%d\n",
                        vf, n, (unsigned)s_rc, flip_idx, show_idx, g_pcopy_on, pace_pre);
@@ -6457,7 +6509,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();
     // Always install sceVideoOutGetFlipStatus hook unless present_copy=2 (Standard forced) so any 2-buffer game
     // discovered at RegisterBuffers time automatically gets full virtual flip queue + currentBuffer/flipArg translation.
-    if (!g_bench_enabled && (g_vq_on || tb_title() || read_present_copy_raw() != 2)) {
+    if (!g_bench_enabled && (read_mode_raw() == 8 || g_vq_on || tb_title() || read_present_copy_raw() != 2)) {
         HOOK32(sceVideoOutGetFlipStatus);
         g_status_hooked = 1;
         STAGE("status hook installed (two_buffer=%d, test=%d)", g_vq_on, VCFG_2BUF_TEST);
@@ -6502,14 +6554,19 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
                       g_title_id, INJECT_AFTER_FLIPS);
             }
         }
-        int late_alloc = (!g_bench_enabled &&
+        g_canvas_mode = m == 8 && !g_bench_enabled;
+        if (g_canvas_mode) {
+            g_safe = 1;
+            g_vq_on = 0;
+        }
+        int late_alloc = g_canvas_mode || (!g_bench_enabled &&
                           (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2)));
-        s14_decide(m);
+        if (!g_canvas_mode) s14_decide(m);
         if (late_alloc) {
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
         }
-        if (m == 8 && !g_bench_enabled) gv_load(alloc_gv_dm);
+        if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif
@@ -6659,6 +6716,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutSetFlipRate);
     UNHOOK(sceVideoOutSubmitFlip);
+    canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
     if (g_log) { fclose(g_log); g_log = NULL; }
     return 0;

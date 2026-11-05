@@ -1,0 +1,137 @@
+"""Exercise the real canvas C command builder with mock GPU completion labels."""
+import json
+import subprocess
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[2]
+SRC=ROOT/'classic/source'
+MAIN=(SRC/'main.c').read_text(encoding='utf-8')
+DESC=(SRC/'fg8_table.h').read_text(encoding='utf-8')
+
+def macro(name):
+    lines=MAIN.splitlines()
+    i=next(i for i,line in enumerate(lines) if line.startswith('#define '+name+'('))
+    out=[lines[i]]
+    while out[-1].endswith('\\'):
+        i+=1
+        out.append(lines[i])
+    return '\n'.join(out)+'\n'
+
+def run():
+    pre=r'''
+#include <stdint.h>
+#include <stddef.h>
+#include "canvas_plan.h"
+#define GPU_SZ 0x20000u
+#define SLOT0 0x1000u
+#define SLOT_SZ 0x1000u
+#define GNM_T6_ALT_TILE_MODE_NEO (1u << 24)
+extern int printf(const char *,...);
+extern void *memset(void *,int,size_t);
+extern void *memcpy(void *,const void *,size_t);
+static uint32_t g_t_dfmt=10u;
+static int g_t_is_neo, g_t6_bit_override=-1, g_is_neo, g_mem_hibernating;
+static int g_canvas_mode=1, fail_wait=0;
+static uint32_t g_bw=1920, g_bh=1080, g_gpu_sz=GPU_SZ;
+static size_t g_pre_size=0xa00000u, g_pre_work_sz=CV_POOL_BYTES;
+static _Alignas(256) uint8_t work[CV_POOL_BYTES], gpu[GPU_SZ], ctl[0x20000];
+static uint8_t *g_gpu=gpu, *g_work=work;
+static void *g_pre_work=work;
+static uint32_t *wait_packet;
+static uint64_t simulated_us;
+static void lg(const char *msg,...) {(void)msg;}
+static int snprintf(char *out,size_t n,const char *fmt,...) {
+    (void)fmt;if (n) out[0]=0;return 0;
+}
+static uint64_t sceKernelGetProcessTime(void) { return simulated_us+=500u; }
+static uint64_t sceKernelGetDirectMemorySize(void) { return 0x10000000u; }
+static void sceKernelUsleep(unsigned n) { simulated_us+=n; }
+static void *alloc_dm_range(long a,long b,size_t n,size_t align,int type,long *phys) {
+    (void)a;(void)b;(void)align;(void)type;*phys=1;
+    return n==sizeof(ctl)?ctl:0;
+}
+static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
+    (void)tag;*p=0;*a=0;*b=0;
+}
+static int32_t insert_wait_flip_done(uint32_t *p,unsigned n,int32_t handle,uint32_t idx) {
+    if (fail_wait || n!=7 || handle!=1 || idx!=15) return -1;
+    wait_packet=p;
+    p[0]=PKT3(0x10,6,0);
+    for (unsigned i=1;i<7;i++) p[i]=0;
+    return 0;
+}
+'''
+    checks=r'''
+#include "canvas_live.h"
+#define CHECK(x) do { if (!(x)) { printf("canvas check line %d failed\n",__LINE__); return __LINE__; } } while (0)
+static void finish(uint32_t seq, float reset) {
+    volatile uint64_t *t=(volatile uint64_t *)(cv_ctl+cv_pending_slot*CV_SLOT_BYTES+CV_STAMPS);
+    for (unsigned i=0;i<=CV_COUNT;i++) t[i]=1000u+100u*i;
+    t[CV_COUNT+1u]=t[CV_WAIT_PASS]+10u;
+    *(float *)(g_work+CV_RESET_OFFSET)=reset;
+    *cv_label=seq;
+}
+int main(void) {
+    uint32_t tail[64]={PKT3(0x10,63,0)},*dcb=0;
+    uint64_t b=0x123400000ull, mid=0x125000000ull;
+    uint32_t n=canvas_build(&dcb,b,mid,1920,8,0,1,33333,1,1,15,tail);
+    CHECK(n && n*4u<=CV_SLOT_BYTES-CV_DCB);
+    CHECK(cv_pending_seq==1 && canvas_release_blocked());
+    CHECK(((uint32_t *)ctl)[16]==(uint32_t)(mid>>8));
+    CHECK(((uint32_t *)ctl)[0]==(uint32_t)(b>>8));
+    CHECK(((uint32_t *)ctl)[60]==1 && ((uint32_t *)ctl)[61]==1);
+    CHECK(((uint32_t *)ctl)[CV_BUFFER_BASE/4u+2u]==cv_buffer[0].bytes);
+    uint32_t dispatched=0, off=0;
+    while (off<n-64u) {
+        uint32_t header=dcb[off], op=(header>>8)&255u;
+        CHECK((header>>30)==3);
+        if (dcb+off==wait_packet) CHECK(dispatched==CV_WAIT_PASS);
+        if (op==0x15u) {
+            CHECK(dispatched<CV_COUNT);
+            CHECK(dcb[off+1]==cv_pass[dispatched].gx && dcb[off+2]==cv_pass[dispatched].gy);
+            dispatched++;
+        }
+        off+=((header>>16)&0x3fffu)+2u;
+    }
+    CHECK(off==n-64 && dispatched==CV_COUNT);
+    CHECK(!canvas_build(&dcb,b,mid,1920,8,1,2,33333,1,1,15,tail));
+    finish(1,3.f);
+    CHECK(!canvas_release_blocked());
+    CHECK(canvas_build(&dcb,b,mid,1920,8,1,2,33333,1,1,15,tail));
+    uint32_t *t=(uint32_t *)(ctl+CV_SLOT_BYTES);
+    CHECK(t[0]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_HISTORY_OFFSET)>>8));
+    CHECK(t[60]==0 && t[61]==0);
+    finish(2,0.f);
+    CHECK(canvas_wait_screen(1,2));
+    CHECK(canvas_build(&dcb,b,mid,1920,8,2,3,80000,1,1,15,tail));
+    t=(uint32_t *)(ctl+2*CV_SLOT_BYTES);
+    CHECK(t[60]==1 && t[61]==0);
+    CHECK(!canvas_wait_screen(2,3));
+    finish(3,3.f);
+    CHECK(canvas_build(&dcb,b,mid,1920,8,3,4,33333,2,1,15,tail));
+    t=(uint32_t *)(ctl+3*CV_SLOT_BYTES);
+    CHECK(t[60]==1 && t[61]==1);
+    finish(4,3.f);
+    fail_wait=1;
+    CHECK(!canvas_build(&dcb,b,mid,1920,8,0,5,33333,2,1,15,tail));
+    CHECK(cv_fault && !cv_pending_seq);
+    CHECK(!canvas_build(&dcb,b,mid,1920,8,1,6,33333,2,1,15,tail));
+    canvas_close();
+    CHECK(!cv_ctl);
+    printf("canvas runtime: %u dispatches, %u DCB dwords; output, fence, busy, history, hitch, route and error gates passed\n",dispatched,n);
+    return 0;
+}
+'''
+    code=macro('PKT3')+pre+DESC[DESC.index('static inline void make_t_ex'):DESC.index('static inline void fill_pcopy8_table')]
+    code+=macro('PASS_BARRIER')+macro('SET_PASS')+checks
+    out=ROOT/'build/tests'
+    out.mkdir(parents=True,exist_ok=True)
+    src=out/'test_canvas_runtime.c'
+    src.write_text(code,encoding='utf-8')
+    llvm=Path(json.loads((ROOT/'config.json').read_text())['llvm_bin'])
+    bc=out/'test_canvas_runtime.bc'
+    subprocess.run([str(llvm/'clang.exe'),'--target=x86_64-pc-windows-msvc','-O0','-fno-builtin',
+                    '-I',str(SRC),'-emit-llvm','-c',str(src),'-o',str(bc)],check=True)
+    subprocess.run([str(llvm/'lli.exe'),'--dlopen=msvcrt.dll',str(bc)],check=True)
+
+if __name__=='__main__':run()

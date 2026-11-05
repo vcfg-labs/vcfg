@@ -1719,6 +1719,12 @@ def main() -> None:
     bitcode = out / "test_lowmem_valve.bc"
     full_c = (
         HARNESS_C
+        + "\n/* The existing trace corpus exercises the legacy allocator. */\n"
+        + "static int g_canvas_mode, g_is_neo;\n"
+        + "static unsigned g_t_dfmt = 10;\n"
+        + "static int canvas_release_blocked(void) { return 0; }\n"
+        + "static void canvas_forget_pool(void) {}\n"
+        + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
         + "\n"
         + HOOKS_DECLS
         + "\n"

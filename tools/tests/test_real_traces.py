@@ -1870,6 +1870,10 @@ def main() -> None:
     )
     full_c = (
         harness_c
+        + "\n/* The existing trace corpus exercises the legacy allocator. */\n"
+        + "static int g_canvas_mode;\n"
+        + "static int canvas_release_blocked(void) { return 0; }\n"
+        + "static void canvas_forget_pool(void) {}\n"
         + "\n"
         + FAMILIES_BODY
         + "\n"
