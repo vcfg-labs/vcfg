@@ -242,7 +242,8 @@ def convolution(k,s):
                 safe=k.op('add',k.op('mul',k.clip(iy,0,h-1),w),k.clip(ix,0,w-1))
                 taps.append((q,valid,safe))
         return taps
-    if s['name'].startswith(('block0_','block1_')):
+    r_idx=1 if s['name'].startswith('encode_0_') else 0
+    if ow*oh<=128:
         if ow*oh==8:
             T,K,M,t_sh=8,8,4,3
         elif ci%4!=0:
@@ -251,15 +252,22 @@ def convolution(k,s):
             T,K,M,t_sh=16,4,4,4
         k.gx=(ow*oh)//T
         k.gy=co//M
-        flag=k.read('reset_flag',0)
+        flag=k.read('reset_flag',r_idx)
         good=k.compare('oeq',flag,f(0),'float')
         k.e(f'  br i1 {good},label %work,label %exit')
         k.e('work:')
         pix=k.op('and','%tid',T-1)
         k_id=k.op('lshr','%tid',t_sh)
-        id=pix if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix)
-        x=k.op('urem',id,ow)
-        y=k.op('udiv',id,ow)
+        if T==16:
+            tiles_x=ow//4
+            tx=k.op('add',k.op('shl',k.op('urem','%gx',tiles_x),2),k.op('and',pix,3))
+            ty=k.op('add',k.op('shl',k.op('udiv','%gx',tiles_x),2),k.op('lshr',pix,2))
+            x,y=tx,ty
+            id=k.op('add',k.op('mul',y,ow),x)
+        else:
+            id=pix if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix)
+            x=k.op('urem',id,ow)
+            y=k.op('udiv',id,ow)
         co_base=k.op('mul','%gy',M)
         co_ids=[co_base if m==0 else k.op('add',co_base,m) for m in range(M)]
         taps=make_taps(x,y)
@@ -294,7 +302,13 @@ def convolution(k,s):
             k.e('epilogue:')
         pix_out=k.op('and','%tid',T-1)
         m_out=k.op('lshr','%tid',t_sh)
-        id_out=pix_out if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix_out)
+        if T==16:
+            tiles_x=ow//4
+            ox=k.op('add',k.op('shl',k.op('urem','%gx',tiles_x),2),k.op('and',pix_out,3))
+            oy=k.op('add',k.op('shl',k.op('udiv','%gx',tiles_x),2),k.op('lshr',pix_out,2))
+            id_out=k.op('add',k.op('mul',oy,ow),ox)
+        else:
+            id_out=pix_out if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix_out)
         co_out=k.op('add',co_base,m_out)
         terms=[k.lds_load(k.op('add','%tid',ks*tm) if ks else '%tid') for ks in range(K)]
         while len(terms)>1:
@@ -307,27 +321,40 @@ def convolution(k,s):
             out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
         for name in s['outputs']:k.store(name,pos,out)
         return
-    r_idx=1 if s['name'].startswith('encode_0_') else 0
-    id,x,y=k.init(ow,oh,co,'reset_flag',r_idx)
-    co_id='%gy'
+    M=4
+    k.gx=(ow*oh)//64
+    k.gy=co//M
+    flag=k.read('reset_flag',r_idx)
+    good=k.compare('oeq',flag,f(0),'float')
+    k.e(f'  br i1 {good},label %work,label %exit')
+    k.e('work:')
+    tiles_x=ow//8
+    x=k.op('add',k.op('shl',k.op('urem','%gx',tiles_x),3),k.op('and','%tid',7))
+    y=k.op('add',k.op('shl',k.op('udiv','%gx',tiles_x),3),k.op('lshr','%tid',3))
+    id=k.op('add',k.op('mul',y,ow),x)
+    co_base=k.op('mul','%gy',M)
+    co_ids=[co_base if m==0 else k.op('add',co_base,m) for m in range(M)]
     taps=make_taps(x,y)
     def body(c,acc):
-        value=acc[0]
-        wi=k.op('add',k.op('mul',k.op('add',k.op('mul',co_id,ci),c),kw*kw),s['weight'])
         ii=k.op('mul',k.op('add',c,s.get('input_start',0)),h*w)
+        wis=[k.op('add',k.op('mul',k.op('add',k.op('mul',cid,ci),c),kw*kw),s['weight']) for cid in co_ids]
+        vals=list(acc)
         for q,valid,safe in taps:
             p=k.sel(valid,k.read(inp,k.op('add',ii,safe)),f(0))
-            v=weight(k.op('add',wi,q))
-            value=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {p},float {v},float {value})')
-        return [value]
-    acc,=k.accumulate('channels',ci,[f(0)],body)
-    out=k.fa(acc,weight(k.op('add',co_id,s['bias'])))
-    pos=k.op('add',k.op('mul',co_id,oh*ow),id)
-    if s['skip']:
-        out=k.fa(k.fm(out,weight(k.op('add',co_id,s['beta']))),k.read(s['skip'],pos))
-    if s['relu']:
-        out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
-    for name in s['outputs']:k.store(name,pos,out)
+            for m in range(M):
+                v=weight(k.op('add',wis[m],q))
+                vals[m]=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {p},float {v},float {vals[m]})')
+        return vals
+    accs=k.accumulate('channels',ci,[f(0)]*M,body)
+    for m in range(M):
+        co_id=co_ids[m]
+        out=k.fa(accs[m],weight(k.op('add',co_id,s['bias'])))
+        pos=k.op('add',k.op('mul',co_id,oh*ow),id)
+        if s['skip']:
+            out=k.fa(k.fm(out,weight(k.op('add',co_id,s['beta']))),k.read(s['skip'],pos))
+        if s['relu']:
+            out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
+        for name in s['outputs']:k.store(name,pos,out)
 
 def box(k,s):
     k.gx,k.gy=60,135
