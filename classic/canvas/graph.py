@@ -1,0 +1,141 @@
+"""RIFE lite schedule. Tensor dimensions are CHW.
+
+Architecture and parameters: Practical-RIFE, 4.25 lite model pack, MIT.
+Residual skips and fields stay FP32. Convolution operands cross FP16 storage.
+"""
+from dataclasses import dataclass
+
+W, H = 256, 128
+FULL_W, FULL_H = 1920, 1080
+
+@dataclass
+class Buffer:
+    name: str
+    shape: tuple
+    itemsize: int
+    first: int
+    last: int
+    offset: int = 0
+
+    @property
+    def count(self):
+        c,h,w=self.shape
+        return c*h*w
+
+    @property
+    def size(self):
+        return self.count*self.itemsize
+
+def make_graph():
+    buffers={}
+    steps=[]
+    def tensor(name,shape,itemsize=4):
+        buffers[name]=Buffer(name,shape,itemsize,len(steps),len(steps))
+        return name
+    def step(name,kind,inputs,outputs,**params):
+        for t in (*inputs,*outputs):
+            buffers[t].last=len(steps)
+        steps.append(dict(name=name,kind=kind,inputs=inputs,outputs=outputs,**params))
+    def convolution(name,key,inp,c,*,stride=1,deconv=False,relu=True,half=True,skip=None,fp32=False):
+        _,h,w=buffers[inp].shape
+        if deconv:
+            h,w=h*2,w*2
+        else:
+            h,w=(h+stride-1)//stride,(w+stride-1)//stride
+        outputs=[]
+        if half:
+            outputs.append(tensor(name+'_half',(c,h,w),2))
+        if fp32 or not half:
+            outputs.append(tensor(name+'_float',(c,h,w)))
+        step(name,'conv',[inp]+([skip] if skip else []),outputs,key=key,stride=stride,deconv=deconv,relu=relu,skip=skip)
+        return outputs
+
+    pool=tensor('pool8',(6,135,240))
+    lum=tensor('lum4',(1,270,480))
+    static=tensor('static4',(1,270,480),2)
+    changed=tensor('changed8',(1,135,240))
+    a4=tensor('a4',(4,270,480),2)
+    b4=tensor('b4',(4,270,480),2)
+    step('box8','box',[],[pool,lum,static,changed,a4,b4])
+    tiles=tensor('tiles32',(4,33,60))
+    step('tiles32','tiles',[pool,changed],[tiles])
+    partial=tensor('hist_partial',(4,1,32))
+    step('hist32','hist',[tiles],[partial])
+    reset=tensor('reset_flag',(1,1,1))
+    step('cut_pause','control',[partial],[reset])
+    protect=tensor('protect4',(1,270,512),2)
+    previous=tensor('previous_static4',(1,270,480),2)
+    step('hud','hud',[lum,static,previous,reset],[protect,previous])
+    rgb=tensor('rgb_canvas',(6,H,W))
+    enc_in=tensor('enc_rgb_half',(6,H,W),2)
+    step('canvas_resize','resize',[pool,reset],[rgb,enc_in])
+    enc=[]
+    for source in range(2):
+        x=enc_in
+        for layer in range(4):
+            name=f'encode_{source}_{layer}'
+            o=convolution(name,f'encode.cnn{layer}',x,16 if layer<3 else 4,
+                          stride=2 if layer==0 else 1,deconv=layer==3,relu=layer<3,half=layer<3)
+            if layer==0:
+                steps[-1]['input_channels']=3
+                steps[-1]['input_start']=3*source
+            x=o[0]
+        enc.append(x)
+    state=None
+    for level,(scale,c) in enumerate(zip([16,8,4,2,1],[192,128,96,64,24])):
+        old=state
+        x=tensor(f'block_input{level}',(15 if not old else 28,H//scale,W//scale),2)
+        if old:
+            step(f'warp{level}','lowwarp',[rgb,*enc,old,reset],[x],scale=scale)
+        step(f'prepare{level}','prepare',[old,reset] if old else [rgb,*enc,reset],[x],scale=scale,first=old is None)
+        x,=convolution(f'block{level}_down0',f'block{level}.conv0.0.0',x,c//2,stride=2)
+        x,skip=convolution(f'block{level}_down1',f'block{level}.conv0.1.0',x,c,stride=2,fp32=True)
+        for layer in range(8):
+            x,skip=convolution(f'block{level}_res{layer}',f'block{level}.convblock.{layer}.conv',x,c,skip=skip,fp32=True)
+        deconv,=convolution(f'block{level}_head',f'block{level}.lastconv.0',x,20 if scale==1 else 52,deconv=True,relu=False,half=False)
+        if not old:
+            state=tensor('state',(13,H,W))
+        # Each lane updates only its own field element. All reads of the old
+        # neighborhood finished in warp/prepare before any channel is replaced.
+        step(f'field{level}','field',[deconv]+([old] if old else [])+[reset],[state],
+             scale=scale,first=old is None,channels=5 if scale==1 else 13)
+    flowtex=tensor('flowtex',(4,H,W))
+    masktex=tensor('masktex',(1,H,W))
+    step('texture_fields','texture',[state,reset],[flowtex,masktex])
+    ga=tensor('ga4',(4,270,480),2)
+    gb=tensor('gb4',(4,270,480),2)
+    step('lk_features','lk_features',[a4,b4,reset],[ga,gb])
+    half=tensor('half0',(2,270,480))
+    step('lk_seed','lk_seed',[flowtex,reset],[half])
+    for i in range(2):
+        new=tensor(f'half{i+1}',(2,270,480))
+        step(f'lk_step{i+1}','lk_step',[ga,gb,half,reset],[new])
+        half=new
+    costs=tensor('lk_costs',(2,270,480),2)
+    step('lk_cost','lk_cost',[a4,b4,half,flowtex,reset],[costs])
+    row=tensor('lk_cost_row',(2,270,480),2)
+    step('lk_cost_h','lk_cost_h',[costs,reset],[row])
+    confidence=tensor('lk_confidence',(1,270,480),2)
+    step('lk_confidence','lk_confidence',[row,reset],[confidence])
+    corrected=tensor('corrected_flow',(4,270,480))
+    step('lk_mix','lk_mix',[confidence,half,flowtex,reset],[corrected])
+    step('screen_gather','gather',[corrected,masktex,protect,reset],[])
+    step('retain_b','retain',[],[])
+    buffers[previous].first=0
+    buffers[previous].last=len(steps)
+    buffers[reset].last=len(steps)
+    return buffers,steps
+
+def allocate(buffers):
+    """Pack the largest live intervals first with 256-byte texture alignment."""
+    placed=[]
+    for b in sorted(buffers.values(),key=lambda v:(-v.size,v.first)):
+        offset=0
+        alive=sorted((v for v in placed if b.first<=v.last and v.first<=b.last),key=lambda v:v.offset)
+        for v in alive:
+            if offset+b.size<=v.offset:
+                break
+            offset=max(offset,(v.offset+v.size+255)&~255)
+        b.offset=offset
+        placed.append(b)
+    return (max(v.offset+v.size for v in placed)+65535)&~65535

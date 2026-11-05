@@ -1,0 +1,641 @@
+"""Emit the table-pointer gfx700 kernels for the canvas schedule."""
+import struct
+
+from graph import H,W,FULL_H,FULL_W
+
+TEXTURES={'a':0,'b':32,'mid':64,'history':96,'flow':128,'mask':160,'hud':192,
+          'a4':256,'b4':288,'ga4':320,'gb4':352,'corrected':384}
+SAMPLER=224
+FLAGS=240
+BUFFER_BASE=416
+
+DECLS="""target triple = "amdgcn--"
+declare i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32>,i32,i32,i32 immarg)
+declare float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32>,i32,i32,i32 immarg)
+declare void @llvm.amdgcn.raw.buffer.store.i16(i16,<4 x i32>,i32,i32,i32 immarg)
+declare void @llvm.amdgcn.raw.buffer.store.f32(float,<4 x i32>,i32,i32,i32 immarg)
+declare void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float>,<4 x i32>,i32,i32,i32 immarg)
+declare i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32>,i32,i32 immarg)
+declare float @llvm.amdgcn.fmad.ftz.f32(float,float,float)
+declare float @llvm.amdgcn.rcp.f32(float)
+declare float @llvm.exp2.f32(float)
+declare float @llvm.floor.f32(float)
+declare float @llvm.fabs.f32(float)
+declare float @llvm.sqrt.f32(float)
+declare void @llvm.amdgcn.s.barrier()
+declare float @llvm.minnum.f32(float,float)
+declare float @llvm.maxnum.f32(float,float)
+declare i32 @llvm.smin.i32(i32,i32)
+declare i32 @llvm.smax.i32(i32,i32)
+declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg,i32,i32,<8 x i32>,i32 immarg,i32 immarg)
+declare void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float>,i32 immarg,i32,i32,<8 x i32>,i32 immarg,i32 immarg)
+declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg,float,float,<8 x i32>,<4 x i32>,i1 immarg,i32 immarg,i32 immarg)
+"""
+
+def f(value):
+    v=struct.unpack('<f',struct.pack('<f',value))[0]
+    return '0x'+struct.pack('>d',v).hex().upper()
+
+class IR:
+    def __init__(self,buffers,idx):
+        self.buffers=buffers
+        self.idx=idx
+        self.entry=[]
+        self.code=[]
+        self.cached={}
+        self.n=0
+        self.gx=self.gy=1
+
+    def e(self,line):
+        self.code.append(line)
+
+    def v(self,expr):
+        self.n+=1
+        name=f'%v{self.n}'
+        self.e(f'  {name} = {expr}')
+        return name
+
+    def op(self,op,a,b,typ='i32'):return self.v(f'{op} {typ} {a},{b}')
+    def fa(self,a,b):return self.op('fadd',a,b,'float')
+    def fs(self,a,b):return self.op('fsub',a,b,'float')
+    def fm(self,a,b):return self.op('fmul',a,b,'float')
+    def fn(self,op,a):return self.v(f'call float @llvm.{op}.f32(float {a})')
+    def cast(self,op,x,t1,t2):return self.v(f'{op} {t1} {x} to {t2}')
+    def cf(self,x):return self.cast('sitofp',x,'i32','float')
+    def compare(self,op,a,b,typ='i32'):return self.op(('f' if typ=='float' else 'i')+'cmp '+op,a,b,typ)
+    def sel(self,p,a,b,t='float'):return self.v(f'select i1 {p},{t} {a},{t} {b}')
+    def clip(self,x,lo,hi):
+        y=self.v(f'call i32 @llvm.smax.i32(i32 {x},i32 {lo})')
+        return self.v(f'call i32 @llvm.smin.i32(i32 {y},i32 {hi})')
+
+    def desc(self,off,n=4):
+        key=(off,n)
+        if key not in self.cached:
+            self.n+=1
+            name=f'%d{self.n}'
+            self.entry.extend([f'  {name}p = getelementptr i8,ptr addrspace(4) %tbl,i64 {off}',
+                               f'  {name} = load <{n} x i32>,ptr addrspace(4) {name}p,align 16,!invariant.load !0'])
+            self.cached[key]=name
+        return self.cached[key]
+
+    def flag(self,index):return self.v(f'extractelement <4 x i32> {self.desc(FLAGS)},i32 {index}')
+    def vd(self,name):return self.desc(BUFFER_BASE+self.idx[name]*16)
+
+    def read(self,name,index):
+        half=self.buffers[name].itemsize==2
+        d=self.vd(name)
+        offset=self.op('shl',index,1 if half else 2)
+        if not half:
+            return self.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {d},i32 {offset},i32 0,i32 0)')
+        bits=self.v(f'call i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32> {d},i32 {offset},i32 0,i32 0)')
+        return self.cast('fpext',self.cast('bitcast',bits,'i16','half'),'half','float')
+
+    def store(self,name,index,value):
+        half=self.buffers[name].itemsize==2
+        d=self.vd(name)
+        offset=self.op('shl',index,1 if half else 2)
+        if half:
+            bits=self.cast('bitcast',self.cast('fptrunc',value,'float','half'),'half','i16')
+            self.e(f'  call void @llvm.amdgcn.raw.buffer.store.i16(i16 {bits},<4 x i32> {d},i32 {offset},i32 0,i32 0)')
+        else:
+            self.e(f'  call void @llvm.amdgcn.raw.buffer.store.f32(float {value},<4 x i32> {d},i32 {offset},i32 0,i32 0)')
+
+    def tex(self,name,x,y,sample=False,mask=15):
+        d=self.desc(TEXTURES[name],8)
+        if sample:
+            sam=self.desc(SAMPLER)
+            return self.v(f'call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 {mask},float {x},float {y},<8 x i32> {d},<4 x i32> {sam},i1 false,i32 0,i32 0)')
+        return self.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 {mask},i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
+
+    def tstore(self,name,x,y,color):
+        d=self.desc(TEXTURES[name],8)
+        self.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
+
+    def channel(self,color,c):return self.v(f'extractelement <4 x float> {color},i32 {c}')
+    def vec(self,values):
+        x='poison'
+        for j,y in enumerate(values):x=self.v(f'insertelement <4 x float> {x},float {y},i32 {j}')
+        return x
+
+    def clampf(self,v,lo,hi):
+        lo=self.v(f'call float @llvm.maxnum.f32(float {v},float {f(lo)})')
+        return self.v(f'call float @llvm.minnum.f32(float {lo},float {f(hi)})')
+
+    def store_vector(self,name,id,values):
+        if self.buffers[name].itemsize==2:
+            for c,val in enumerate(values):
+                self.store(name,self.op('add',self.op('shl',id,2),c),val)
+            return
+        d=self.vd(name)
+        p=self.op('shl',id,4)
+        value=self.vec(values)
+        self.e(f'  call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> {value},<4 x i32> {d},i32 {p},i32 0,i32 0)')
+
+    def index(self,c,x,y,w,h):
+        return self.op('add',self.op('add',self.op('mul',c,w*h),self.op('mul',y,w)),x)
+
+    def lerp(self,a,b,t):return self.fa(a,self.fm(self.fs(b,a),t))
+    def bilinear(self,name,c,x,y,w,h,raw=None):
+        xx=self.fn('floor',x)
+        yy=self.fn('floor',y)
+        fx=self.fs(x,xx)
+        fy=self.fs(y,yy)
+        x0=self.cast('fptosi',xx,'float','i32')
+        y0=self.cast('fptosi',yy,'float','i32')
+        x1=self.clip(self.op('add',x0,1),0,w-1)
+        y1=self.clip(self.op('add',y0,1),0,h-1)
+        x0=self.clip(x0,0,w-1)
+        y0=self.clip(y0,0,h-1)
+        def tap(px,py):
+            return raw(px,py) if raw else self.read(name,self.index(c,px,py,w,h))
+        return self.lerp(self.lerp(tap(x0,y0),tap(x1,y0),fx),self.lerp(tap(x0,y1),tap(x1,y1),fx),fy)
+
+    def gray(self,xyz):
+        r,g,b=xyz
+        return self.fa(self.fa(self.fm(r,f(.299)),self.fm(g,f(.587))),self.fm(b,f(.114)))
+
+    def init(self,w,h,c=1,reset=None):
+        self.gx=(w*h+63)//64
+        self.gy=c
+        id=self.op('add',self.op('shl','%gx',6),'%tid')
+        good=self.compare('ult',id,w*h)
+        if reset:
+            flag=self.read(reset,0)
+            good=self.op('and',good,self.compare('oeq',flag,f(0),'float'),'i1')
+        self.e(f'  br i1 {good},label %work,label %exit')
+        self.e('work:')
+        return id,self.op('urem',id,w),self.op('udiv',id,w)
+
+    def accumulate(self,tag,count,initial,body):
+        """Run a bounded loop with float accumulators."""
+        self.e(f'  br label %{tag}_pre')
+        self.e(f'{tag}_pre:')
+        self.e(f'  br label %{tag}')
+        self.e(f'{tag}:')
+        it=f'%{tag}_i'
+        self.e(f'  {it} = phi i32 [0,%{tag}_pre],[%{tag}_next,%{tag}]')
+        acc=[f'%{tag}_a{j}' for j in range(len(initial))]
+        for j,(name,value) in enumerate(zip(acc,initial)):
+            self.e(f'  {name} = phi float [{value},%{tag}_pre],[%{tag}_b{j},%{tag}]')
+        new=body(it,acc)
+        for j,val in enumerate(new):
+            self.e(f'  %{tag}_b{j} = fadd float {val},0.0')
+        self.e(f'  %{tag}_next = add i32 {it},1')
+        more=self.compare('ult',f'%{tag}_next',count)
+        self.e(f'  br i1 {more},label %{tag},label %{tag}_done')
+        self.e(f'{tag}_done:')
+        return [f'%{tag}_b{j}' for j in range(len(initial))]
+
+    def finish(self):
+        lds='@norms = internal addrspace(3) global [720 x float] undef, align 16\n' if getattr(self,'lds',False) else ''
+        return ('; user_sgprs=2\n; tgid_y=1\n'+DECLS+lds+
+            'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
+            '\n'.join(self.entry+self.code)+
+            '\n  br label %exit\nexit:\n  ret void\n}\n!0 = !{}\n'+
+            'attributes #0 = { nounwind "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }\n')
+
+def convolution(k,s):
+    inp=s['inputs'][0]
+    ci,h,w=k.buffers[inp].shape
+    ci=s.get('input_channels',ci)
+    co,oh,ow=k.buffers[s['outputs'][0]].shape
+    id,x,y=k.init(ow,oh,co,'reset_flag')
+    stride=s['stride']
+    co_id='%gy'
+    kw=4 if s['deconv'] else 3
+    wd=k.vd('weights')
+    def weight(index):
+        if s['deconv']:
+            return k.read('weights',index)
+        off=k.op('shl',k.op('lshr',index,1),2)
+        packed=k.v(f'call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> {wd},i32 {off},i32 0)')
+        bits=k.op('lshr',packed,k.op('shl',k.op('and',index,1),4))
+        return k.cast('fpext',k.cast('bitcast',k.cast('trunc',bits,'i32','i16'),'i16','half'),'half','float')
+    taps=[]
+    for dy in range(2 if s['deconv'] else 3):
+        for dx in range(2 if s['deconv'] else 3):
+            if s['deconv']:
+                xp=k.op('add',x,1)
+                yp=k.op('add',y,1)
+                tx=k.op('add',k.op('and',xp,1),2*dx)
+                ty=k.op('add',k.op('and',yp,1),2*dy)
+                ix=k.op('ashr',k.op('sub',xp,tx),1)
+                iy=k.op('ashr',k.op('sub',yp,ty),1)
+                q=k.op('add',k.op('mul',ty,4),tx)
+            else:
+                ix=k.op('add',k.op('mul',x,stride),dx-1)
+                iy=k.op('add',k.op('mul',y,stride),dy-1)
+                q=dy*3+dx
+            valid=k.op('and',k.compare('ult',ix,w),k.compare('ult',iy,h),'i1')
+            safe=k.op('add',k.op('mul',k.clip(iy,0,h-1),w),k.clip(ix,0,w-1))
+            taps.append((q,valid,safe))
+    def body(c,acc):
+        value=acc[0]
+        wi=k.op('add',k.op('mul',k.op('add',k.op('mul',co_id,ci),c),kw*kw),s['weight'])
+        ii=k.op('mul',k.op('add',c,s.get('input_start',0)),h*w)
+        for q,valid,safe in taps:
+            p=k.sel(valid,k.read(inp,k.op('add',ii,safe)),f(0))
+            v=weight(k.op('add',wi,q))
+            value=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {p},float {v},float {value})')
+        return [value]
+    acc,=k.accumulate('channels',ci,[f(0)],body)
+    out=k.fa(acc,weight(k.op('add',co_id,s['bias'])))
+    pos=k.op('add',k.op('mul',co_id,oh*ow),id)
+    if s['skip']:
+        out=k.fa(k.fm(out,weight(k.op('add',co_id,s['beta']))),k.read(s['skip'],pos))
+    if s['relu']:
+        out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
+    for name in s['outputs']:k.store(name,pos,out)
+
+def box(k,s):
+    _,x,y=k.init(240,135)
+    pool,lum,static,changed,a4,b4=s['outputs']
+    totals=[f(0)]*6
+    same=f(0)
+    for q in range(4):
+        bx=k.op('add',k.op('shl',x,3),4*(q%2))
+        by=k.op('add',k.op('shl',y,3),4*(q//2))
+        def body(i,a):
+            xx=k.op('add',bx,k.op('and',i,3))
+            yy=k.op('add',by,k.op('lshr',i,2))
+            va=k.tex('a',xx,yy)
+            vb=k.tex('b',xx,yy)
+            aa=[k.channel(va,j) for j in range(3)]
+            bb=[k.channel(vb,j) for j in range(3)]
+            diff=k.compare('une',aa[0],bb[0],'float')
+            for i in [1,2]:diff=k.op('or',diff,k.compare('une',aa[i],bb[i],'float'),'i1')
+            return [k.fa(z,v) for z,v in zip(a,aa+bb)]+[k.sel(diff,f(1),a[-1])]
+        z=k.accumulate(f'quad{q}',16,[f(0)]*7,body)
+        p4=k.index(0,k.op('add',k.op('shl',x,1),q%2),k.op('add',k.op('shl',y,1),q//2),480,270)
+        av=[k.fm(a,f(1/16)) for a in z[:6]]
+        k.store(lum,p4,k.gray(av[:3]))
+        k.store_vector(a4,p4,av[:3]+[f(0)])
+        k.store_vector(b4,p4,av[3:]+[f(0)])
+        d=[k.fn('fabs',k.fs(av[j],av[j+3])) for j in range(3)]
+        dd=k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
+        k.store(static,p4,k.sel(k.compare('olt',dd,f(.006),'float'),f(1),f(0)))
+        totals=[k.fa(a,b) for a,b in zip(totals,z[:6])]
+        same=k.fa(same,z[6])
+    for c,v in enumerate(totals):k.store(pool,k.index(c,x,y,240,135),k.fm(v,f(1/64)))
+    k.store(changed,k.index(0,x,y,240,135),same)
+
+def tiles(k,s):
+    _,x,y=k.init(60,33)
+    pool,changed=s['inputs']
+    out=s['outputs'][0]
+    def body(i,a):
+        xx=k.op('add',k.op('shl',x,2),k.op('and',i,3))
+        yy=k.op('add',k.op('shl',y,2),k.op('lshr',i,2))
+        return [k.fa(z,k.read(pool,k.index(c,xx,yy,240,135))) for c,z in enumerate(a[:6])]+[k.fa(a[6],k.read(changed,k.index(0,xx,yy,240,135)))]
+    z=k.accumulate('tile',16,[f(0)]*7,body)
+    def extra(i,a):
+        xx=k.op('add',k.op('shl',x,2),k.op('and',i,3))
+        yy=k.op('add',132,k.op('lshr',i,2))
+        return [k.fa(a[0],k.read(changed,k.index(0,xx,yy,240,135)))]
+    extra_change,=k.accumulate('bottom',12,[f(0)],extra)
+    changes=k.fa(z[6],k.sel(k.compare('eq',y,32),extra_change,f(0)))
+    av=[k.fm(a,f(1/16)) for a in z[:6]]
+    da=[k.fn('fabs',k.fs(av[j],av[j+3])) for j in range(3)]
+    for channel,v in enumerate([k.gray(av[:3]),k.gray(av[3:]),k.fm(k.fa(k.fa(*da[:2]),da[2]),f(1/3)),changes]):
+        k.store(out,k.index(channel,x,y,60,33),v)
+
+def hist(k,s):
+    tid,_,_=k.init(32,1)
+    src=s['inputs'][0]
+    out=s['outputs'][0]
+    def body(i,a):
+        values=[k.read(src,k.op('add',i,j*1980)) for j in range(4)]
+        counts=[]
+        for j in range(2):
+            bin=k.clip(k.cast('fptosi',k.fm(values[j],f(32)),'float','i32'),0,31)
+            counts.append(k.fa(a[j],k.sel(k.compare('eq',bin,tid),f(1),f(0))))
+        return counts+[k.fa(a[2],values[2]),k.fa(a[3],values[3])]
+    result=k.accumulate('histogram',1980,[f(0)]*4,body)
+    for j,v in enumerate(result):k.store(out,k.op('add',tid,j*32),v)
+
+def control(k,s):
+    k.init(1,1)
+    src=s['inputs'][0]
+    out=s['outputs'][0]
+    def body(i,a):
+        v=k.fn('fabs',k.fs(k.read(src,i),k.read(src,k.op('add',i,32))))
+        return [k.fa(a[0],v)]
+    hd,=k.accumulate('distance',32,[f(0)],body)
+    d=k.fm(k.read(src,64),f(1/1980))
+    changed=k.read(src,96)
+    pause=k.compare('oeq',changed,f(0),'float')
+    cut=k.op('or',k.compare('ogt',d,f(.23),'float'),k.op('and',k.compare('ogt',d,f(.12),'float'),k.compare('ogt',hd,f(1980*.65),'float'),'i1'),'i1')
+    host=k.compare('ne',k.flag(0),0)
+    flag=k.sel(host,f(3),k.sel(pause,f(1),k.sel(cut,f(2),f(0))))
+    k.store(out,0,flag)
+
+def hud(k,s):
+    id,x,y=k.init(480,270)
+    lum,static,prev,reset=s['inputs']
+    out=s['outputs'][0]
+    def body(i,a):
+        xx=k.op('add',x,k.op('sub',k.op('urem',i,3),1))
+        yy=k.op('add',y,k.op('sub',k.op('udiv',i,3),1))
+        valid=k.op('and',k.compare('ult',xx,480),k.compare('ult',yy,270),'i1')
+        p=k.index(0,k.clip(xx,0,479),k.clip(yy,0,269),480,270)
+        return [k.fa(a[0],k.sel(valid,k.read(lum,p),f(0))),k.fa(a[1],k.sel(valid,f(1),f(0)))]
+    sum,n=k.accumulate('hud_window',9,[f(0)]*2,body)
+    edge=k.fn('fabs',k.fs(k.read(lum,id),k.fm(sum,k.fn('amdgcn.rcp',n))))
+    good=k.compare('ogt',edge,f(.02),'float')
+    cold=k.compare('ne',k.flag(1),0)
+    running=k.compare('oeq',k.read(reset,0),f(0),'float')
+    current=k.sel(running,k.read(static,id),f(0))
+    protect=k.sel(k.op('and',good,k.op('xor',cold,'true','i1'),'i1'),k.fm(current,k.read(prev,id)),f(0))
+    k.store(out,k.index(0,x,y,512,270),protect)
+    k.store(prev,id,current)
+
+def resize(k,s):
+    id,x,y=k.init(W,H,6,'reset_flag')
+    sx=k.fs(k.fm(k.fa(k.cf(x),f(.5)),f(240/W)),f(.5))
+    sy=k.fs(k.fm(k.fa(k.cf(y),f(.5)),f(135/H)),f(.5))
+    value=k.bilinear(s['inputs'][0],'%gy',sx,sy,240,135)
+    i=k.op('add',k.op('mul','%gy',H*W),id)
+    for out in s['outputs']:k.store(out,i,value)
+
+def lowwarp(k,s):
+    scale=s['scale']
+    w,h=W//scale,H//scale
+    id,x,y=k.init(w,h,14,'reset_flag')
+    rgb,ea,eb,flow,_=s['inputs']
+    c='%gy'
+    # Each workgroup processes one channel. Both values are in bounds.
+    b=k.op('or',k.op('and',k.compare('uge',c,3),k.compare('ult',c,6),'i1'),k.compare('uge',c,10),'i1')
+    j=k.sel(b,2,0,'i32')
+    cr=k.clip(c,0,5)
+    ce=k.op('and',k.op('sub',c,6),3)
+    def tap(px,py):
+        ii=k.index(cr,px,py,W,H)
+        jj=k.index(ce,px,py,W,H)
+        return k.sel(k.compare('ult',c,6),k.read(rgb,ii),k.sel(b,k.read(eb,jj),k.read(ea,jj)))
+    def warped(px,py):
+        pos=k.index(j,px,py,W,H)
+        xx=k.fa(k.cf(px),k.read(flow,pos))
+        yy=k.fa(k.cf(py),k.read(flow,k.op('add',pos,H*W)))
+        return k.bilinear(None,None,xx,yy,W,H,tap)
+    # Downsampling by these even integer factors always uses the four central
+    # samples with identical weights, matching bilinear align_corners=False.
+    if scale==1:
+        value=warped(x,y)
+    else:
+        xx=k.op('add',k.op('mul',x,scale),scale//2-1)
+        yy=k.op('add',k.op('mul',y,scale),scale//2-1)
+        xr=k.op('add',xx,1)
+        yb=k.op('add',yy,1)
+        v0=k.lerp(warped(xx,yy),warped(xr,yy),f(.5))
+        v1=k.lerp(warped(xx,yb),warped(xr,yb),f(.5))
+        value=k.lerp(v0,v1,f(.5))
+    k.store(s['outputs'][0],k.op('add',k.op('mul',c,h*w),id),value)
+
+def prepare(k,s):
+    out=s['outputs'][0]
+    c,h,w=k.buffers[out].shape
+    id,x,y=k.init(w,h,c if s['first'] else c-14,'reset_flag')
+    c='%gy' if s['first'] else k.op('add','%gy',14)
+    scale=s['scale']
+    xx=k.fa(k.fm(k.cf(x),f(scale)),f((scale-1)/2))
+    yy=k.fa(k.fm(k.cf(y),f(scale)),f((scale-1)/2))
+    if s['first']:
+        rgb,ea,eb,_=s['inputs']
+        def tap(px,py):
+            value=k.read(rgb,k.index(k.clip(c,0,5),px,py,W,H))
+            a=k.read(ea,k.index(k.op('and',k.op('sub',c,6),3),px,py,W,H))
+            b=k.read(eb,k.index(k.op('and',k.op('sub',c,10),3),px,py,W,H))
+            return k.sel(k.compare('ult',c,6),value,k.sel(k.compare('ult',c,10),a,b))
+    else:
+        old,_=s['inputs']
+        def tap(px,py):
+            c2=k.sel(k.compare('ult',c,24),k.clip(k.op('sub',c,11),0,12),k.op('sub',c,24),'i32')
+            q=k.read(old,k.index(c2,px,py,W,H))
+            return k.sel(k.compare('uge',c,24),k.fm(q,f(1/scale)),q)
+    value=tap(x,y) if scale==1 else k.bilinear(None,None,xx,yy,W,H,tap)
+    value=k.sel(k.compare('eq',c,14),f(.5),value)
+    k.store(out,k.op('add',k.op('mul',c,h*w),id),value)
+
+def field(k,s):
+    id,x,y=k.init(W,H,s['channels'],'reset_flag')
+    c='%gy'
+    inp=s['inputs'][0]
+    _,ph,pw=k.buffers[inp].shape
+    scale=s['scale']
+    xx=k.fs(k.fm(k.fa(k.cf(x),f(.5)),f(1/scale)),f(.5))
+    yy=k.fs(k.fm(k.fa(k.cf(y),f(.5)),f(1/scale)),f(.5))
+    def shuffled(px,py):
+        q=k.op('add',k.op('mul',c,4),k.op('add',k.op('mul',k.op('and',py,1),2),k.op('and',px,1)))
+        return k.read(inp,k.index(q,k.op('lshr',px,1),k.op('lshr',py,1),pw,ph))
+    new=shuffled(x,y) if scale==1 else k.bilinear(None,None,xx,yy,pw*2,ph*2,shuffled)
+    off=k.op('add',k.op('mul',c,H*W),id)
+    flow=k.fm(new,f(scale))
+    if not s['first']:flow=k.fa(flow,k.read(s['inputs'][1],off))
+    k.store(s['outputs'][0],off,k.sel(k.compare('ult',c,4),flow,new))
+
+def texture(k,s):
+    i,_,_=k.init(W,H,1,'reset_flag')
+    src=s['inputs'][0]
+    flow,mask=s['outputs']
+    values=[k.read(src,k.op('add',i,c*H*W)) for c in range(5)]
+    d=k.vd(flow)
+    p=k.op('shl',i,4)
+    fv=k.vec(values[:4])
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> {fv},<4 x i32> {d},i32 {p},i32 0,i32 0)')
+    # Computing sigmoid before the full-resolution sample is intentional.
+    q=k.fn('exp2',k.fm(values[4],f(-1.4426950408889634)))
+    k.store(mask,i,k.fn('amdgcn.rcp',k.fa(f(1),q)))
+
+QW,QH=480,270
+QN=QW*QH
+
+def q_sample(k,name,x,y,dx=f(0),dy=f(0),mask=15):
+    u=k.fm(k.fa(k.fa(k.cf(x),f(.5)),dx),f(1/QW))
+    v=k.fm(k.fa(k.fa(k.cf(y),f(.5)),dy),f(1/QH))
+    return k.tex(name,u,v,True,mask)
+
+def lk_features(k,s):
+    i,x,y=k.init(QW,QH,1,'reset_flag')
+    for name,out in zip(('a4','b4'),s['outputs']):
+        def value(xx,yy):
+            color=k.tex(name,k.clip(xx,0,QW-1),k.clip(yy,0,QH-1),mask=7)
+            return k.gray([k.channel(color,c) for c in range(3)])
+        y0=value(x,y)
+        dx=k.fm(k.fs(value(k.op('add',x,1),y),value(k.op('sub',x,1),y)),f(.5))
+        dy=k.fm(k.fs(value(x,k.op('add',y,1)),value(x,k.op('sub',y,1))),f(.5))
+        k.store_vector(out,i,[y0,dx,dy,f(0)])
+
+def q_flow(k,x,y):
+    sample=q_sample(k,'flow',x,y)
+    return [k.fm(k.channel(sample,c),f(QW/W if c%2==0 else QH/H)) for c in range(4)]
+
+def lk_seed(k,s):
+    i,x,y=k.init(QW,QH,1,'reset_flag')
+    d=q_flow(k,x,y)
+    for c in range(2):
+        k.store(s['outputs'][0],k.op('add',i,c*QN),k.fm(k.fs(d[c+2],d[c]),f(.5)))
+
+def lk_step(k,s):
+    k.lds=True
+    k.gx,k.gy=60,34
+    reset=k.read('reset_flag',0)
+    good=k.compare('oeq',reset,f(0),'float')
+    k.e(f'  br i1 {good},label %work,label %exit')
+    k.e('work:')
+    bx=k.op('shl','%gx',3)
+    by=k.op('shl','%gy',3)
+    half=s['inputs'][2]
+    # Each group owns an 8x8 output tile and a radius-two halo in LDS.
+    # All lanes reach the barrier even when the bottom of the tile is outside.
+    for chunk in range(3):
+        i=k.op('add','%tid',64*chunk)
+        if chunk==2:
+            valid=k.compare('ult',i,144)
+            k.e(f'  br i1 {valid},label %halo,label %after_halo')
+            k.e('halo:')
+        rx=k.op('add',bx,k.op('sub',k.op('urem',i,12),2))
+        ry=k.op('add',by,k.op('sub',k.op('udiv',i,12),2))
+        x=k.clip(rx,0,QW-1)
+        y=k.clip(ry,0,QH-1)
+        pos=k.index(0,x,y,QW,QH)
+        fx=k.read(half,pos)
+        fy=k.read(half,k.op('add',pos,QN))
+        a=q_sample(k,'ga4',x,y,k.fs(f(0),fx),k.fs(f(0),fy),7)
+        b=q_sample(k,'gb4',x,y,fx,fy,7)
+        ix=k.fa(k.channel(a,1),k.channel(b,1))
+        iy=k.fa(k.channel(a,2),k.channel(b,2))
+        e=k.fs(k.channel(b,0),k.channel(a,0))
+        valid=k.op('and',k.compare('ult',rx,QW),k.compare('ult',ry,QH),'i1')
+        for c,term in enumerate([k.fm(ix,ix),k.fm(ix,iy),k.fm(iy,iy),k.fm(ix,e),k.fm(iy,e)]):
+            off=k.op('add',i,144*c)
+            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
+            value=k.sel(valid,term,f(0))
+            k.e(f'  store float {value},ptr addrspace(3) {p},align 4')
+        if chunk==2:
+            k.e('  br label %after_halo')
+            k.e('after_halo:')
+    k.e('  call void @llvm.amdgcn.s.barrier()')
+    lx=k.op('and','%tid',7)
+    ly=k.op('lshr','%tid',3)
+    x=k.op('add',bx,lx)
+    y=k.op('add',by,ly)
+    bound=k.compare('ult',y,QH)
+    k.e(f'  br i1 {bound},label %solve,label %exit')
+    k.e('solve:')
+    def sums(i,a):
+        loc=k.op('add',k.op('add',lx,k.op('urem',i,5)),k.op('mul',k.op('add',ly,k.op('udiv',i,5)),12))
+        out=[]
+        for c in range(5):
+            off=k.op('add',loc,144*c)
+            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
+            value=k.v(f'load float,ptr addrspace(3) {p},align 4')
+            out.append(k.fa(a[c],value))
+        return out
+    xxs,xy, yys,ex,ey=k.accumulate('normal',25,[f(0)]*5,sums)
+    n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',QW-1,x),0,2)))
+    n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',QH-1,y),0,2)))
+    inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
+    xx,xy,yy,ex,ey=[k.fm(v,inv) for v in (xxs,xy,yys,ex,ey)]
+    xx=k.fa(xx,f(.00008))
+    yy=k.fa(yy,f(.00008))
+    det=k.v(f'call float @llvm.maxnum.f32(float {k.fs(k.fm(xx,yy),k.fm(xy,xy))},float {f(1e-8)})')
+    r=k.fn('amdgcn.rcp',det)
+    dx=k.clampf(k.fm(k.fs(k.fm(yy,ex),k.fm(xy,ey)),r),-.65,.65)
+    dy=k.clampf(k.fm(k.fs(k.fm(xx,ey),k.fm(xy,ex)),r),-.65,.65)
+    pos=k.index(0,x,y,QW,QH)
+    for c,d in enumerate([dx,dy]):
+        i=k.op('add',pos,c*QN)
+        k.store(s['outputs'][0],i,k.fs(k.read(half,i),d))
+
+def lk_cost(k,s):
+    i,x,y=k.init(QW,QH,1,'reset_flag')
+    half=s['inputs'][2]
+    dx=k.read(half,i)
+    dy=k.read(half,k.op('add',i,QN))
+    old=q_flow(k,x,y)
+    pairs=[[k.fs(f(0),dx),k.fs(f(0),dy),dx,dy],old]
+    for c,(ax,ay,bx,by) in enumerate(pairs):
+        a=q_sample(k,'a4',x,y,ax,ay,7)
+        b=q_sample(k,'b4',x,y,bx,by,7)
+        diff=[k.fn('fabs',k.fs(k.channel(a,j),k.channel(b,j))) for j in range(3)]
+        cost=k.fm(k.fa(k.fa(diff[0],diff[1]),diff[2]),f(1/3))
+        k.store(s['outputs'][0],k.op('add',i,c*QN),cost)
+
+def lk_cost_h(k,s):
+    i,x,y=k.init(QW,QH,2,'reset_flag')
+    c='%gy'
+    def body(j,a):
+        p=k.op('add',x,k.op('sub',j,2))
+        v=k.read(s['inputs'][0],k.index(c,k.clip(p,0,QW-1),y,QW,QH))
+        return [k.fa(a[0],k.sel(k.compare('ult',p,QW),v,f(0)))]
+    v,=k.accumulate('cost_row',5,[f(0)],body)
+    k.store(s['outputs'][0],k.op('add',i,k.op('mul',c,QN)),v)
+
+def lk_confidence(k,s):
+    i,x,y=k.init(QW,QH,1,'reset_flag')
+    def body(j,a):
+        p=k.op('add',y,k.op('sub',j,2))
+        q=k.index(0,x,k.clip(p,0,QH-1),QW,QH)
+        valid=k.compare('ult',p,QH)
+        return [k.fa(a[c],k.sel(valid,k.read(s['inputs'][0],k.op('add',q,c*QN)),f(0))) for c in range(2)]
+    av,bv=k.accumulate('cost_col',5,[f(0),f(0)],body)
+    nx=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',QW-1,x),0,2)))
+    ny=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',QH-1,y),0,2)))
+    norm=k.fn('amdgcn.rcp',k.cf(k.op('mul',nx,ny)))
+    den=k.fa(f(.012),k.fm(k.fm(bv,norm),f(1.2)))
+    t=k.clampf(k.fs(f(1),k.fm(k.fm(av,norm),k.fn('amdgcn.rcp',den))),0,1)
+    k.store(s['outputs'][0],i,k.fn('sqrt',t))
+
+def lk_mix(k,s):
+    i,x,y=k.init(QW,QH,1,'reset_flag')
+    def body(j,a):
+        xx=k.op('add',x,k.op('sub',k.op('urem',j,3),1))
+        yy=k.op('add',y,k.op('sub',k.op('udiv',j,3),1))
+        good=k.op('and',k.compare('ult',xx,QW),k.compare('ult',yy,QH),'i1')
+        p=k.index(0,k.clip(xx,0,QW-1),k.clip(yy,0,QH-1),QW,QH)
+        return [k.fa(a[0],k.sel(good,k.read(s['inputs'][0],p),f(0))),k.fa(a[1],k.sel(good,f(1),f(0)))]
+    sum,n=k.accumulate('trust',9,[f(0)]*2,body)
+    t=k.fm(sum,k.fn('amdgcn.rcp',n))
+    half=s['inputs'][1]
+    dx=k.read(half,i)
+    dy=k.read(half,k.op('add',i,QN))
+    sym=[k.fs(f(0),dx),k.fs(f(0),dy),dx,dy]
+    k.store_vector(s['outputs'][0],i,[k.lerp(a,b,t) for a,b in zip(q_flow(k,x,y),sym)])
+
+def gather(k,s):
+    _,x,y=k.init(FULL_W,FULL_H)
+    reset=k.read(s['inputs'][-1],0)
+    paused=k.compare('une',reset,f(0),'float')
+    k.e(f'  br i1 {paused},label %copy,label %infer')
+    k.e('copy:')
+    k.tstore('mid',x,y,k.tex('b',x,y))
+    k.e('  br label %exit')
+    k.e('infer:')
+    u=k.fm(k.fa(k.cf(x),f(.5)),f(1/FULL_W))
+    v=k.fm(k.fa(k.cf(y),f(.5)),f(1/FULL_H))
+    field=k.tex('corrected',u,v,True)
+    mask=k.channel(k.tex('mask',u,v,True,1),0)
+    protect=k.channel(k.tex('hud',u,v,True,1),0)
+    d=[k.channel(field,c) for c in range(4)]
+    a=k.tex('a',k.fa(u,k.fm(d[0],f(1/QW))),k.fa(v,k.fm(d[1],f(1/QH))),True,7)
+    b=k.tex('b',k.fa(u,k.fm(d[2],f(1/QW))),k.fa(v,k.fm(d[3],f(1/QH))),True,7)
+    rgb=[k.lerp(k.channel(b,c),k.channel(a,c),mask) for c in range(3)]
+    ui=k.compare('ogt',protect,f(0),'float')
+    k.e(f'  br i1 {ui},label %hud,label %render')
+    k.e('hud:')
+    a=k.tex('a',x,y)
+    b=k.tex('b',x,y)
+    new=[k.lerp(rgb[c],k.fm(k.fa(k.channel(a,c),k.channel(b,c)),f(.5)),protect) for c in range(3)]
+    k.e('  br label %render')
+    k.e('render:')
+    o=[k.v(f'phi float [{a},%infer],[{b},%hud]') for a,b in zip(rgb,new)]
+    k.tstore('mid',x,y,k.vec(o+[f(1)]))
+
+def retain(k,s):
+    _,x,y=k.init(FULL_W,FULL_H)
+    k.tstore('history',x,y,k.tex('b',x,y))
+
+EMITTERS={'conv':convolution,'box':box,'tiles':tiles,'hist':hist,'control':control,'hud':hud,
+          'resize':resize,'lowwarp':lowwarp,'prepare':prepare,'field':field,'texture':texture,'gather':gather,'retain':retain,
+          'lk_features':lk_features,'lk_seed':lk_seed,'lk_step':lk_step,'lk_cost':lk_cost,
+          'lk_cost_h':lk_cost_h,'lk_confidence':lk_confidence,'lk_mix':lk_mix}
