@@ -224,6 +224,13 @@ static int g_safe_never = 0;
 static long g_low_sub2mb_end = 0;
 static size_t g_gpu_sz = GPU_SZ_BASE;
 static int g_work_garlic = 0;
+static int g_canvas_mode = 0;
+static int canvas_release_blocked(void) {{ return 0; }}
+static void canvas_forget_pool(void) {{ }}
+static void canvas_invalidate(void) {{ }}
+#define CV_POOL_BYTES 0u
+#define CV_CTL_BYTES 0u
+#define CV_LIMIT (37u << 20)
 
 static void *g_pre_gpu = NULL;
 static void *g_pre_work = NULL;
