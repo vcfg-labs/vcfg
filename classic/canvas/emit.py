@@ -167,13 +167,13 @@ class IR:
     def barrier(self):
         self.e('  call void @llvm.amdgcn.s.barrier()')
 
-    def init(self,w,h,c=1,reset=None):
+    def init(self,w,h,c=1,reset=None,reset_idx=0):
         self.gx=(w*h+63)//64
         self.gy=c
         id=self.op('add',self.op('shl','%gx',6),'%tid')
         good=self.compare('ult',id,w*h)
         if reset:
-            flag=self.read(reset,0)
+            flag=self.read(reset,reset_idx)
             good=self.op('and',good,self.compare('oeq',flag,f(0),'float'),'i1')
         self.e(f'  br i1 {good},label %work,label %exit')
         self.e('work:')
@@ -307,7 +307,8 @@ def convolution(k,s):
             out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
         for name in s['outputs']:k.store(name,pos,out)
         return
-    id,x,y=k.init(ow,oh,co,'reset_flag')
+    r_idx=1 if s['name'].startswith('encode_0_') else 0
+    id,x,y=k.init(ow,oh,co,'reset_flag',r_idx)
     co_id='%gy'
     taps=make_taps(x,y)
     def body(c,acc):
@@ -464,7 +465,12 @@ def control(k,s):
     cut=k.op('or',k.compare('ogt',d,f(.23),'float'),k.op('and',k.compare('ogt',d,f(.12),'float'),k.compare('ogt',hd,f(1980*.65),'float'),'i1'),'i1')
     host=k.compare('ne',k.flag(0),0)
     flag=k.sel(host,f(3),k.sel(pause,f(1),k.sel(cut,f(2),f(0))))
+    prev_flag=k.read(out,0)
+    cold=k.compare('ne',k.flag(1),0)
+    need_enc0=k.op('or',cold,k.compare('une',prev_flag,f(0),'float'),'i1')
+    enc0_flag=k.sel(need_enc0,flag,f(1))
     k.store(out,0,flag)
+    k.store(out,1,enc0_flag)
 
 def hud(k,s):
     id,x,y=k.init(480,270)
@@ -572,8 +578,8 @@ def field(k,s):
 
 def texture(k,s):
     i,_,_=k.init(W,H,1,'reset_flag')
-    src=s['inputs'][0]
-    flow,mask=s['outputs']
+    src,eb,_=s['inputs']
+    flow,mask,ea=s['outputs']
     values=[k.read(src,k.op('add',i,c*H*W)) for c in range(5)]
     d=k.vd(flow)
     p=k.op('shl',i,4)
@@ -582,6 +588,9 @@ def texture(k,s):
     # Computing sigmoid before the full-resolution sample is intentional.
     q=k.fn('exp2',k.fm(values[4],f(-1.4426950408889634)))
     k.store(mask,i,k.fn('amdgcn.rcp',k.fa(f(1),q)))
+    for c in range(4):
+        off=k.op('add',i,c*H*W)
+        k.store(ea,off,k.read(eb,off))
 
 QW,QH=480,270
 QN=QW*QH

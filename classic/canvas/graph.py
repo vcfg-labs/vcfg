@@ -61,7 +61,7 @@ def make_graph():
     step('tiles32','tiles',[pool,changed],[tiles])
     partial=tensor('hist_partial',(4,1,32))
     step('hist32','hist',[tiles],[partial])
-    reset=tensor('reset_flag',(1,1,1))
+    reset=tensor('reset_flag',(1,1,2))
     step('cut_pause','control',[partial],[reset])
     protect=tensor('protect4',(1,270,512),2)
     previous=tensor('previous_static4',(1,270,480),2)
@@ -101,7 +101,7 @@ def make_graph():
              scale=scale,first=old is None,channels=5 if scale==1 else 13)
     flowtex=tensor('flowtex',(4,H,W))
     masktex=tensor('masktex',(1,H,W))
-    step('texture_fields','texture',[state,reset],[flowtex,masktex])
+    step('texture_fields','texture',[state,enc[1],reset],[flowtex,masktex,enc[0]])
     ga=tensor('ga4',(4,270,480),2)
     gb=tensor('gb4',(4,270,480),2)
     step('lk_features','lk_features',[a4,b4,reset],[ga,gb])
@@ -123,6 +123,9 @@ def make_graph():
     step('retain_b','retain',[],[])
     buffers[previous].first=0
     buffers[previous].last=len(steps)
+    buffers[enc[0]].first=0
+    buffers[enc[0]].last=len(steps)
+    buffers[reset].first=0
     buffers[reset].last=len(steps)
     return buffers,steps
 

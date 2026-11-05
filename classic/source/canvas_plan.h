@@ -4,15 +4,15 @@
 #define CV_COUNT 94u
 #define CV_TABLE_BYTES 2640u
 #define CV_BUFFER_BASE 416u
-#define CV_HISTORY_OFFSET 19267584u
-#define CV_CODE_OFFSET 27656192u
-#define CV_POOL_BYTES 27852800u
-#define CV_WEIGHT_OFFSET 7995392u
+#define CV_HISTORY_OFFSET 20185088u
+#define CV_CODE_OFFSET 28573696u
+#define CV_POOL_BYTES 28770304u
+#define CV_WEIGHT_OFFSET 8912896u
 #define CV_WEIGHT_BYTES 11245400u
-#define CV_FLOW_OFFSET 6649344u
-#define CV_MASK_OFFSET 7173632u
-#define CV_HUD_OFFSET 7447552u
-#define CV_RESET_OFFSET 7983360u
+#define CV_FLOW_OFFSET 7697920u
+#define CV_MASK_OFFSET 8758016u
+#define CV_HUD_OFFSET 8222208u
+#define CV_RESET_OFFSET 8889088u
 #define CV_A4_OFFSET 3538944u
 #define CV_B4_OFFSET 4575744u
 #define CV_GA4_OFFSET 0u
@@ -28,19 +28,19 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 4575744u, 1036800u }, /* b4 */
     { 1685248u, 31680u }, /* tiles32 */
     { 1555456u, 512u }, /* hist_partial */
-    { 7983360u, 4u }, /* reset_flag */
-    { 7447552u, 276480u }, /* protect4 */
-    { 7724032u, 259200u }, /* previous_static4 */
+    { 8889088u, 8u }, /* reset_flag */
+    { 8222208u, 276480u }, /* protect4 */
+    { 8498688u, 259200u }, /* previous_static4 */
     { 5612544u, 786432u }, /* rgb_canvas */
     { 777728u, 393216u }, /* enc_rgb_half */
     { 0u, 262144u }, /* encode_0_0_half */
     { 262144u, 262144u }, /* encode_0_1_half */
     { 0u, 262144u }, /* encode_0_2_half */
-    { 6398976u, 524288u }, /* encode_0_3_float */
+    { 6649344u, 524288u }, /* encode_0_3_float */
     { 0u, 262144u }, /* encode_1_0_half */
     { 262144u, 262144u }, /* encode_1_1_half */
     { 0u, 262144u }, /* encode_1_2_half */
-    { 6923264u, 524288u }, /* encode_1_3_float */
+    { 7173632u, 524288u }, /* encode_1_3_float */
     { 6144u, 3840u }, /* block_input0 */
     { 0u, 6144u }, /* block0_down0_half */
     { 12288u, 3072u }, /* block0_down1_half */
@@ -147,8 +147,8 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 655360u, 98304u }, /* block4_res7_half */
     { 0u, 196608u }, /* block4_res7_float */
     { 0u, 655360u }, /* block4_head_float */
-    { 6649344u, 524288u }, /* flowtex */
-    { 7173632u, 131072u }, /* masktex */
+    { 7697920u, 524288u }, /* flowtex */
+    { 8758016u, 131072u }, /* masktex */
     { 0u, 1036800u }, /* ga4 */
     { 1036800u, 1036800u }, /* gb4 */
     { 2073600u, 1036800u }, /* half0 */
@@ -158,13 +158,13 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 518400u, 518400u }, /* lk_cost_row */
     { 3110400u, 259200u }, /* lk_confidence */
     { 0u, 2073600u }, /* corrected_flow */
-    { 7995392u, 11245400u }, /* weights */
+    { 8912896u, 11245400u }, /* weights */
 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {
     { "box8", cv_box8, 1792u, 0x002c01c7u, 0x00030184u, 60u, 135u, 0u },
     { "tiles32", cv_tiles32, 768u, 0x002c00c4u, 0x00000184u, 31u, 1u, 1792u },
     { "hist32", cv_hist32, 1024u, 0x002c00c2u, 0x00030184u, 32u, 1u, 2560u },
-    { "cut_pause", cv_cut_pause, 512u, 0x002c0080u, 0x00000184u, 1u, 1u, 3584u },
+    { "cut_pause", cv_cut_pause, 512u, 0x002c00c1u, 0x00000184u, 1u, 1u, 3584u },
     { "hud", cv_hud, 768u, 0x002c0102u, 0x00000184u, 2025u, 1u, 4096u },
     { "canvas_resize", cv_canvas_resize, 512u, 0x002c0082u, 0x00000184u, 512u, 6u, 4864u },
     { "encode_0_0", cv_encode_0_0, 1280u, 0x002c01c5u, 0x00000184u, 128u, 16u, 5376u },
@@ -244,7 +244,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "block4_res7", cv_block4_res7, 1280u, 0x002c0206u, 0x00000184u, 32u, 24u, 123136u },
     { "block4_head", cv_block4_head, 768u, 0x002c00c3u, 0x00000184u, 128u, 20u, 124416u },
     { "field4", cv_field4, 512u, 0x002c0080u, 0x00000184u, 512u, 5u, 125184u },
-    { "texture_fields", cv_texture_fields, 512u, 0x002c0081u, 0x00000184u, 512u, 1u, 125696u },
+    { "texture_fields", cv_texture_fields, 512u, 0x002c00c2u, 0x00000184u, 512u, 1u, 125696u },
     { "lk_features", cv_lk_features, 768u, 0x002c00c6u, 0x00000184u, 2025u, 1u, 126208u },
     { "lk_seed", cv_lk_seed, 512u, 0x002c00c1u, 0x00000184u, 2025u, 1u, 126976u },
     { "lk_step1", cv_lk_step1, 1792u, 0x002c0185u, 0x00030184u, 60u, 34u, 127488u },
