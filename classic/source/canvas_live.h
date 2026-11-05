@@ -190,7 +190,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     canvas_float_texture(t + 80, pool + CV_GA4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 88, pool + CV_GB4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 96, pool + CV_CORRECTED_FLOW_OFFSET, 480u, 270u, 480u, 14u);
-    t[56] = 2u | (2u << 3) | (2u << 6) | (1u << 15);
+    t[56] = 2u | (2u << 3) | (2u << 6);   // normalized UV: every canvas sample passes [0,1] coordinates
     t[57] = 0; t[58] = (1u << 20) | (1u << 22); t[59] = 0;
     t[60] = (uint32_t)(cold || hitch);
     t[61] = (uint32_t)cold;
