@@ -91,6 +91,9 @@ static void net_setup(void)
     }
 #endif
 #endif
+#ifdef NET_WARM_POOL
+    memset(pool + NET_WARM_POOL, 0, NET_WARM_BYTES);     // the first run starts from a zero flow history
+#endif
     uint64_t tbl = (uint64_t)(uintptr_t)tb;
     uint64_t code_pg[NET_NPASS];
     for (int i = 0; i < NET_NPASS; i++) {
