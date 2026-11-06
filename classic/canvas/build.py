@@ -112,6 +112,51 @@ def pack_raw(steps,checkpoint,buffers,full_last_head):
     assert total==len(raw),(total,len(raw))
     return raw
 
+def repack32(buffers,steps,blob):
+    """Convolution weights become FP32 in the scalar-load order of emit.conv_plan.
+
+    FP16 -> FP32 is exact, so the kernels multiply by the same values. Bias and
+    beta stay FP16 in front. Steps that share a tensor (encode_0/encode_1) share
+    one copy."""
+    from emit import conv_plan,conv_weights32,conv_dims
+    chunks=[]
+    total=0
+    def put(values):
+        nonlocal total
+        at=total
+        values=np.ascontiguousarray(values).view('<u2')
+        chunks.append(values)
+        total+=len(values)
+        pad=(-total)%32           # 64-byte alignment for the next section
+        chunks.append(np.zeros(pad,dtype='<u2'))
+        total+=pad
+        return at
+    small={}
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        co=conv_dims(buffers,step)[3]
+        for key in ('bias','beta'):
+            if key in step:
+                old=step[key]
+                if old not in small:
+                    small[old]=put(blob[old:old+co])
+                step[key]=small[old]
+    large={}
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        ci,_,_,co,_,_=conv_dims(buffers,step)
+        kk=16 if step['deconv'] else 9
+        plan=conv_plan(buffers,step)
+        old=step.pop('weight')
+        key=(old,plan['M'],plan['phases'])
+        if key not in large:
+            weight=blob[old:old+co*ci*kk].view('<f2').reshape(co,ci,kk)
+            large[key]=put(conv_weights32(weight,plan,step).astype('<f4'))*2
+        step['w32']=large[key]
+    return np.concatenate(chunks)
+
 def round64(size):return (size+0xffff)&~0xffff
 
 def build(args):
@@ -133,6 +178,7 @@ def build(args):
     work=allocate(buffers)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
     weights=pack_raw(steps,args.weights,buffers,full_last_head) if packed else pack_torch(buffers,steps,loaded,full_last_head)
+    weights=repack32(buffers,steps,weights)
     buffers['weights']=Buffer('weights',(1,1,len(weights)),2,0,len(steps),work)
     idx={name:i for i,name in enumerate(buffers)}
     assert BUFFER_BASE+16*len(buffers)<=4096
@@ -147,15 +193,20 @@ def build(args):
         EMITTERS[step['kind']](ir,step)
         path=ir_dir/(step['name']+'.ll')
         path.write_text(ir.finish())
-        for flags in [[],['-enable-misched=0']]:
+        # Convolutions are emitted in the order "load channel c+1, compute
+        # channel c"; the machine scheduler would regroup the loads and add a
+        # full wait per loop, so they keep the emitted order when it fits.
+        order=[['-enable-misched=0'],[]] if step['kind']=='conv' else [[],['-enable-misched=0']]
+        for flags in order:
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
             asm=subprocess.run([*cmd,'-filetype=asm',str(path),'-o','-'],capture_output=True,text=True,check=True).stdout
             nv=stat(asm,'NumVgprs')
             scratch=stat(asm,'ScratchSize')
-            if nv<=64 and scratch==0:
+            ns=stat(asm,'TotalNumSgprs','NumSgprs')
+            # resources() keeps one spare SGPR granule: at most 96 SGPRs.
+            if nv<=64 and scratch==0 and ns<=96:
                 break
-        assert nv<=64 and scratch==0,(step['name'],nv,scratch)
-        ns=stat(asm,'TotalNumSgprs','NumSgprs')
+        assert nv<=64 and scratch==0 and ns<=96,(step['name'],nv,scratch,ns)
         r1,r2=resources(nv,ns,2,stat(asm,'LDSByteSize'),scratch,True)
         obj=subprocess.run([*cmd,'-filetype=obj',str(path),'-o','-'],capture_output=True,check=True).stdout
         words=text_words(obj)

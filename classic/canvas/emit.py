@@ -1,4 +1,5 @@
 """Emit the table-pointer gfx700 kernels for the canvas schedule."""
+import re
 import struct
 
 from graph import H,W,FULL_H,FULL_W
@@ -16,6 +17,11 @@ declare void @llvm.amdgcn.raw.buffer.store.i16(i16,<4 x i32>,i32,i32,i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.f32(float,<4 x i32>,i32,i32,i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float>,<4 x i32>,i32,i32,i32 immarg)
 declare i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32>,i32,i32 immarg)
+declare float @llvm.amdgcn.s.buffer.load.f32(<4 x i32>,i32,i32 immarg)
+declare <2 x float> @llvm.amdgcn.s.buffer.load.v2f32(<4 x i32>,i32,i32 immarg)
+declare <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32>,i32,i32 immarg)
+declare <8 x float> @llvm.amdgcn.s.buffer.load.v8f32(<4 x i32>,i32,i32 immarg)
+declare <16 x float> @llvm.amdgcn.s.buffer.load.v16f32(<4 x i32>,i32,i32 immarg)
 declare float @llvm.amdgcn.fmad.ftz.f32(float,float,float)
 declare float @llvm.amdgcn.rcp.f32(float)
 declare float @llvm.exp2.f32(float)
@@ -207,155 +213,243 @@ class IR:
             '\n  br label %exit\nexit:\n  ret void\n}\n!0 = !{}\n'+
             'attributes #0 = { nounwind "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }\n')
 
+def conv_dims(buffers,s):
+    ci,h,w=buffers[s['inputs'][0]].shape
+    co,oh,ow=buffers[s['outputs'][0]].shape
+    return s.get('input_channels',ci),h,w,co,oh,ow
+
+WAVES_WANTED=150
+
+def conv_plan(buffers,s):
+    """Lane layout and FP32 weight order of one convolution.
+
+    Every output keeps the arithmetic of the c2bf11c kernels: K partial chains
+    over c = step*K + k (K = 1 on grids above 128 pixels), the taps in the same
+    order, the same pairwise sum of the chains, bias, beta, skip and leaky ReLU.
+    Only the lane that computes an output changes. A wave owns one deconvolution
+    phase and one group of M output channels, so its weights are wave-uniform
+    and come from scalar loads of FP32 values laid out [phase][group][ci][tap][M].
+    """
+    ci,h,w,co,oh,ow=conv_dims(buffers,s)
+    phases=4 if s['deconv'] else 1
+    taps=4 if s['deconv'] else 9
+    if ow*oh<=128:
+        K=8 if ow*oh==8 else (2 if ci%4 else 4)
+        per=ow*oh//phases
+        lanes=min(64,per)
+        assert per%lanes==0,(s['name'],per)
+        return dict(small=True,K=K,M=1,phases=phases,taps=taps,lanes=lanes,
+                    gx=phases*(per//lanes),gy=co,ci=ci,co=co)
+    pw,ph=(ow//2,oh//2) if s['deconv'] else (ow,oh)
+    assert pw%8==0 and ph%8==0,(s['name'],pw,ph)
+    tiles=(pw//8)*(ph//8)
+    M=next((m for m in (4,2) if co%m==0 and phases*tiles*co//m>=WAVES_WANTED),1)
+    return dict(small=False,K=1,M=M,phases=phases,taps=taps,tiles=tiles,tiles_x=pw//8,
+                gx=phases*tiles,gy=co//M,ci=ci,co=co)
+
+def conv_tap_order(s):
+    """(dy, dx) tap order of the old kernels and the kernel index of each tap per phase."""
+    if not s['deconv']:
+        return [[dy*3+dx for dy in range(3) for dx in range(3)]]
+    return [[((1-py)+2*dy)*4+(1-px)+2*dx for dy in range(2) for dx in range(2)]
+            for py in range(2) for px in range(2)]
+
+def conv_weights32(weight,plan,s):
+    """weight[co][ci][kk] (FP16 values) -> FP32 in the scalar-load order."""
+    import numpy as np
+    co,ci=plan['co'],plan['ci']
+    M=plan['M']
+    out=[]
+    for order in conv_tap_order(s):
+        w=weight[:,:,order].astype(np.float32)               # co, ci, taps
+        w=w.reshape(co//M,M,ci,len(order)).transpose(0,2,3,1) # group, ci, taps, M
+        out.append(w.ravel())
+    return np.concatenate(out)
+
+def scalar_floats(k,desc,off,n):
+    """n consecutive FP32 values at a wave-uniform byte offset, widest loads first."""
+    values=[]
+    at=0
+    while at<n:
+        width=next(p for p in (16,8,4,2,1) if p<=n-at)
+        o=off if at==0 else k.op('add',off,4*at)
+        if width==1:
+            values.append(k.v(f'call float @llvm.amdgcn.s.buffer.load.f32(<4 x i32> {desc},i32 {o},i32 0)'))
+        else:
+            vec=k.v(f'call <{width} x float> @llvm.amdgcn.s.buffer.load.v{width}f32(<4 x i32> {desc},i32 {o},i32 0)')
+            values.extend(k.v(f'extractelement <{width} x float> {vec},i32 {j}') for j in range(width))
+        at+=width
+    return values
+
 def convolution(k,s):
     inp=s['inputs'][0]
-    ci,h,w=k.buffers[inp].shape
-    ci=s.get('input_channels',ci)
-    co,oh,ow=k.buffers[s['outputs'][0]].shape
+    ci,h,w,co,oh,ow=conv_dims(k.buffers,s)
+    plan=conv_plan(k.buffers,s)
+    s['conv_plan']={n:plan[n] for n in ('small','K','M','gx','gy')}
     stride=s['stride']
-    kw=4 if s['deconv'] else 3
     wd=k.vd('weights')
-    def weight(index):
-        if s['deconv']:
-            return k.read('weights',index)
-        off=k.op('shl',k.op('lshr',index,1),2)
-        packed=k.v(f'call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> {wd},i32 {off},i32 0)')
-        bits=k.op('lshr',packed,k.op('shl',k.op('and',index,1),4))
-        return k.cast('fpext',k.cast('bitcast',k.cast('trunc',bits,'i32','i16'),'i16','half'),'half','float')
-    def make_taps(x,y):
-        taps=[]
-        for dy in range(2 if s['deconv'] else 3):
-            for dx in range(2 if s['deconv'] else 3):
-                if s['deconv']:
-                    xp=k.op('add',x,1)
-                    yp=k.op('add',y,1)
-                    tx=k.op('add',k.op('and',xp,1),2*dx)
-                    ty=k.op('add',k.op('and',yp,1),2*dy)
-                    ix=k.op('ashr',k.op('sub',xp,tx),1)
-                    iy=k.op('ashr',k.op('sub',yp,ty),1)
-                    q=k.op('add',k.op('mul',ty,4),tx)
-                else:
-                    ix=k.op('add',k.op('mul',x,stride),dx-1)
-                    iy=k.op('add',k.op('mul',y,stride),dy-1)
-                    q=dy*3+dx
-                valid=k.op('and',k.compare('ult',ix,w),k.compare('ult',iy,h),'i1')
-                safe=k.op('add',k.op('mul',k.clip(iy,0,h-1),w),k.clip(ix,0,w-1))
-                taps.append((q,valid,safe))
-        return taps
+    idesc=k.vd(inp)
+    taps_n=plan['taps']
+    M,K=plan['M'],plan['K']
+    k.gx,k.gy=plan['gx'],plan['gy']
     r_idx=1 if s['name'].startswith('encode_0_') else 0
-    if ow*oh<=128:
-        if ow*oh==8:
-            T,K,M,t_sh=8,8,4,3
-        elif ci%4!=0:
-            T,K,M,t_sh=32,2,2,5
-        else:
-            T,K,M,t_sh=16,4,4,4
-        assert ow*oh%T==0 and co%M==0,(s['name'],ow,oh,co,T,M)
-        assert T!=16 or (ow%4==0 and oh%4==0),(s['name'],ow,oh)
-        s['split_k']=K
-        k.gx=(ow*oh)//T
-        k.gy=co//M
-        flag=k.read('reset_flag',r_idx)
-        good=k.compare('oeq',flag,f(0),'float')
-        k.e(f'  br i1 {good},label %work,label %exit')
-        k.e('work:')
-        pix=k.op('and','%tid',T-1)
-        k_id=k.op('lshr','%tid',t_sh)
-        if T==16:
-            tiles_x=ow//4
-            tx=k.op('add',k.op('shl',k.op('urem','%gx',tiles_x),2),k.op('and',pix,3))
-            ty=k.op('add',k.op('shl',k.op('udiv','%gx',tiles_x),2),k.op('lshr',pix,2))
-            x,y=tx,ty
-            id=k.op('add',k.op('mul',y,ow),x)
-        else:
-            id=pix if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix)
-            x=k.op('urem',id,ow)
-            y=k.op('udiv',id,ow)
-        co_base=k.op('mul','%gy',M)
-        co_ids=[co_base if m==0 else k.op('add',co_base,m) for m in range(M)]
-        taps=make_taps(x,y)
-        steps=(ci+K-1)//K
-        def body(c_step,acc):
-            c=k.op('add',k.op('mul',c_step,K),k_id)
-            if ci%K!=0:
-                c_valid=k.compare('ult',c,ci)
-                c_safe=k.sel(c_valid,c,0,'i32')
-            else:
-                c_safe=c
-            ii=k.op('mul',k.op('add',c_safe,s.get('input_start',0)),h*w)
-            wis=[k.op('add',k.op('mul',k.op('add',k.op('mul',cid,ci),c_safe),kw*kw),s['weight']) for cid in co_ids]
-            vals=list(acc)
-            for q,valid,safe in taps:
-                t_valid=k.op('and',valid,c_valid,'i1') if ci%K!=0 else valid
-                p=k.sel(t_valid,k.read(inp,k.op('add',ii,safe)),f(0))
-                for m in range(M):
-                    v=weight(k.op('add',wis[m],q))
-                    vals[m]=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {p},float {v},float {vals[m]})')
-            return vals
-        accs=k.accumulate('channels',steps,[f(0)]*M,body)
-        tm=T*M
-        k_base=k.op('mul',k_id,tm)
-        for m in range(M):
-            out_loc=pix if m==0 else k.op('add',pix,m*T)
-            k.lds_store(k.op('add',k_base,out_loc),accs[m])
-        k.barrier()
-        if tm<64:
-            ep=k.compare('ult','%tid',tm)
-            k.e(f'  br i1 {ep},label %epilogue,label %exit')
-            k.e('epilogue:')
-        pix_out=k.op('and','%tid',T-1)
-        m_out=k.op('lshr','%tid',t_sh)
-        if T==16:
-            tiles_x=ow//4
-            ox=k.op('add',k.op('shl',k.op('urem','%gx',tiles_x),2),k.op('and',pix_out,3))
-            oy=k.op('add',k.op('shl',k.op('udiv','%gx',tiles_x),2),k.op('lshr',pix_out,2))
-            id_out=k.op('add',k.op('mul',oy,ow),ox)
-        else:
-            id_out=pix_out if k.gx==1 else k.op('add',k.op('shl','%gx',t_sh),pix_out)
-        co_out=k.op('add',co_base,m_out)
-        terms=[k.lds_load(k.op('add','%tid',ks*tm) if ks else '%tid') for ks in range(K)]
-        while len(terms)>1:
-            terms=[k.fa(terms[2*i],terms[2*i+1]) for i in range(len(terms)//2)]
-        out=k.fa(terms[0],k.read('weights',k.op('add',co_out,s['bias'])))
-        pos=k.op('add',k.op('mul',co_out,oh*ow),id_out)
-        if s['skip']:
-            out=k.fa(k.fm(out,k.read('weights',k.op('add',co_out,s['beta']))),k.read(s['skip'],pos))
-        if s['relu']:
-            out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
-        for name in s['outputs']:k.store(name,pos,out)
-        return
-    M=4
-    assert ow%8==0 and oh%8==0 and co%M==0,(s['name'],ow,oh,co)
-    k.gx=(ow*oh)//64
-    k.gy=co//M
     flag=k.read('reset_flag',r_idx)
     good=k.compare('oeq',flag,f(0),'float')
-    k.e(f'  br i1 {good},label %work,label %exit')
-    k.e('work:')
-    tiles_x=ow//8
-    x=k.op('add',k.op('shl',k.op('urem','%gx',tiles_x),3),k.op('and','%tid',7))
-    y=k.op('add',k.op('shl',k.op('udiv','%gx',tiles_x),3),k.op('lshr','%tid',3))
-    id=k.op('add',k.op('mul',y,ow),x)
-    co_base=k.op('mul','%gy',M)
-    co_ids=[co_base if m==0 else k.op('add',co_base,m) for m in range(M)]
-    taps=make_taps(x,y)
-    def body(c,acc):
-        ii=k.op('mul',k.op('add',c,s.get('input_start',0)),h*w)
-        wis=[k.op('add',k.op('mul',k.op('add',k.op('mul',cid,ci),c),kw*kw),s['weight']) for cid in co_ids]
-        vals=list(acc)
-        for q,valid,safe in taps:
-            p=k.sel(valid,k.read(inp,k.op('add',ii,safe)),f(0))
-            for m in range(M):
-                v=weight(k.op('add',wis[m],q))
-                vals[m]=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {p},float {v},float {vals[m]})')
+    if plan['small']:
+        per=plan['gx']//plan['phases']
+        if plan['lanes']<64:
+            good=k.op('and',good,k.compare('ult','%tid',plan['lanes']),'i1')
+        k.e(f'  br i1 {good},label %work,label %exit')
+        k.e('work:')
+        phase=k.op('udiv','%gx',per) if plan['phases']>1 else 0
+        p=k.op('add',k.op('mul',k.op('urem','%gx',per),plan['lanes']),'%tid') if per>1 else '%tid'
+        if s['deconv']:
+            X=k.op('urem',p,ow//2)
+            Y=k.op('udiv',p,ow//2)
+        else:
+            x=k.op('urem',p,ow)
+            y=k.op('udiv',p,ow)
+        group='%gy'
+    else:
+        k.e(f'  br i1 {good},label %work,label %exit')
+        k.e('work:')
+        tiles=plan['tiles']
+        tile=k.op('urem','%gx',tiles) if plan['phases']>1 else '%gx'
+        phase=k.op('udiv','%gx',tiles) if plan['phases']>1 else 0
+        tx=k.op('add',k.op('shl',k.op('urem',tile,plan['tiles_x']),3),k.op('and','%tid',7))
+        ty=k.op('add',k.op('shl',k.op('udiv',tile,plan['tiles_x']),3),k.op('lshr','%tid',3))
+        if s['deconv']:
+            X,Y=tx,ty
+        else:
+            x,y=tx,ty
+        group='%gy'
+    if s['deconv']:
+        px=k.op('and',phase,1) if plan['phases']>1 else 0
+        py=k.op('lshr',phase,1) if plan['phases']>1 else 0
+        x=k.op('add',k.op('shl',X,1),px)
+        y=k.op('add',k.op('shl',Y,1),py)
+    # Tap addresses: same clamped index and validity as the old kernels.
+    taps=[]
+    for dy in range(2 if s['deconv'] else 3):
+        for dx in range(2 if s['deconv'] else 3):
+            if s['deconv']:
+                ix=k.op('sub',k.op('add',X,px),dx)
+                iy=k.op('sub',k.op('add',Y,py),dy)
+            else:
+                ix=k.op('add',k.op('mul',x,stride),dx-1)
+                iy=k.op('add',k.op('mul',y,stride),dy-1)
+            valid=k.op('and',k.compare('ult',ix,w),k.compare('ult',iy,h),'i1')
+            safe=k.op('add',k.op('mul',k.clip(iy,0,h-1),w),k.clip(ix,0,w-1))
+            taps.append((valid,k.op('shl',safe,1)))
+    plane=h*w*2
+    start=s.get('input_start',0)
+    wstride=taps_n*M*4
+    groups=plan['co']//M
+    wbase=k.op('add',k.op('mul',k.op('add',k.op('mul',phase,groups) if plan['phases']>1 else 0,group),ci*wstride),s['w32'])
+    def load_inputs(c):
+        so=k.op('mul',k.op('add',c,start),plane) if start else k.op('mul',c,plane)
+        return [k.v(f'call i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32> {idesc},i32 {voff},i32 {so},i32 0)') for _,voff in taps]
+    def expand(bits):
+        return k.cast('fpext',k.cast('bitcast',bits,'i16','half'),'half','float')
+    # One loop iteration runs U channels in the old order. The inputs (and the
+    # weights when they are at most 18 dwords) of channel c+1 are loaded into
+    # the other of two register sets before channel c is computed, so the wait
+    # for channel c+1 overlaps the arithmetic of channel c and no register copy
+    # (with its full wait) is needed at the loop edge.
+    small=plan['small']
+    U=K if small else 2
+    acc_n=K if small else M
+    iters=(ci+K-1)//K if small else ci//2
+    tail=not small and ci%2==1
+    prefetch_w=wstride<=18*4
+    def chan(c):
+        # Channels past ci: the padded split-K steps read channel 0 like the
+        # old kernels; otherwise only the unused prefetch after the last one.
+        if small and ci%K:
+            return k.sel(k.compare('ult',c,ci),c,0,'i32')
+        return k.v(f'call i32 @llvm.smin.i32(i32 {c},i32 {ci-1})')
+    def load_weights(c):
+        return scalar_floats(k,wd,k.op('add',wbase,k.op('mul',c,wstride)),taps_n*M)
+    def channel(cur,wc,c,vals):
+        c_valid=k.compare('ult',c,ci) if small and ci%K else None
+        for t,((valid,_),b) in enumerate(zip(taps,cur)):
+            t_valid=k.op('and',valid,c_valid,'i1') if c_valid else valid
+            pv=k.sel(t_valid,expand(b),f(0))
+            if small:
+                vals[0]=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {pv},float {wc[t]},float {vals[0]})')
+            else:
+                for m in range(M):
+                    vals[m]=k.v(f'call float @llvm.amdgcn.fmad.ftz.f32(float {pv},float {wc[t*M+m]},float {vals[m]})')
         return vals
-    accs=k.accumulate('channels',ci,[f(0)]*M,body)
-    for m in range(M):
-        co_id=co_ids[m]
-        out=k.fa(accs[m],weight(k.op('add',co_id,s['bias'])))
+    first=load_inputs(chan(0) if small else 0)
+    w0=load_weights(chan(0) if small else 0) if prefetch_w else None
+    k.e('  br label %channels_pre')
+    k.e('channels_pre:')
+    k.e('  br label %channels')
+    k.e('channels:')
+    k.e('  %ch_it = phi i32 [0,%channels_pre],[%ch_next,%channels]')
+    acc=[f'%ch_a{j}' for j in range(acc_n)]
+    for j,a in enumerate(acc):
+        k.e(f'  {a} = phi float [{f(0)},%channels_pre],[@@A{j}@@,%channels]')
+    A=[f'%ch_i{t}' for t in range(taps_n)]
+    for t,v in enumerate(A):
+        k.e(f'  {v} = phi i16 [{first[t]},%channels_pre],[@@I{t}@@,%channels]')
+    WA=None
+    if prefetch_w:
+        WA=[f'%ch_w{j}' for j in range(taps_n*M)]
+        for j,v in enumerate(WA):
+            k.e(f'  {v} = phi float [{w0[j]},%channels_pre],[@@W{j}@@,%channels]')
+    c0=k.op('mul','%ch_it',U)
+    sets=[(A,WA),None]
+    vals=list(acc)
+    for j in range(U):
+        c=k.op('add',c0,j) if j else c0
+        cn=k.op('add',c,1)
+        nidx=chan(cn) if small else k.v(f'call i32 @llvm.smin.i32(i32 {cn},i32 {ci-1})')
+        nxt=(load_inputs(nidx),load_weights(nidx) if prefetch_w else None)
+        cur,wc=sets[j%2]
+        if not prefetch_w:
+            wc=load_weights(chan(c) if small else c)
+        if small:
+            vals[j:j+1]=channel(cur,wc,c,[vals[j]])
+        else:
+            vals=channel(cur,wc,c,vals)
+            vals=[k.fa(v,f(0)) for v in vals]
+        sets[(j+1)%2]=nxt
+    if small:
+        vals=[k.fa(v,f(0)) for v in vals]
+    fill={f'@@A{j}@@':vals[j] for j in range(acc_n)}
+    fill.update({f'@@I{t}@@':sets[0][0][t] for t in range(taps_n)})
+    if prefetch_w:
+        fill.update({f'@@W{j}@@':sets[0][1][j] for j in range(taps_n*M)})
+    for i,line in enumerate(k.code):
+        if '@@' in line:
+            k.code[i]=re.sub(r'@@\w+@@',lambda m:fill[m.group(0)],line)
+    k.e('  %ch_next = add i32 %ch_it,1')
+    more=k.compare('ult','%ch_next',iters)
+    k.e(f'  br i1 {more},label %channels,label %channels_done')
+    k.e('channels_done:')
+    if tail:
+        cur,wc=sets[0]
+        if not prefetch_w:
+            wc=load_weights(ci-1)
+        vals=[k.fa(v,f(0)) for v in channel(cur,wc,ci-1,list(vals))]
+    if small:
+        terms=vals
+        while len(terms)>1:
+            terms=[k.fa(terms[2*i],terms[2*i+1]) for i in range(len(terms)//2)]
+        sums=[terms[0]]
+        co_ids=['%gy']
+    else:
+        sums=vals
+        base=k.op('mul','%gy',M)
+        co_ids=[base if m==0 else k.op('add',base,m) for m in range(M)]
+    id=k.op('add',k.op('mul',y,ow),x)
+    for m,co_id in enumerate(co_ids):
+        out=k.fa(sums[m],k.read('weights',k.op('add',co_id,s['bias'])))
         pos=k.op('add',k.op('mul',co_id,oh*ow),id)
         if s['skip']:
-            out=k.fa(k.fm(out,weight(k.op('add',co_id,s['beta']))),k.read(s['skip'],pos))
+            out=k.fa(k.fm(out,k.read('weights',k.op('add',co_id,s['beta']))),k.read(s['skip'],pos))
         if s['relu']:
             out=k.sel(k.compare('olt',out,f(0),'float'),k.fm(out,f(.2)),out)
         for name in s['outputs']:k.store(name,pos,out)
