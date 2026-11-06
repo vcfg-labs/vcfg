@@ -1185,6 +1185,67 @@ def zero_q(k,s):
     still=k.fs(f(1),k.clampf(k.fm(k.fs(mag,f(.5)),f(1/.5)),0,1))
     k.store(evidence,pos,k.v(f'call float @llvm.maxnum.f32(float {raw},float {still})'))
 
+def cell_pick(k,x,y,u,v,cell,d,mask,label):
+    """mv mode: flow + mask of the pixel from ONE quarter cell instead of the bilinear mix of the 4 around it.
+    cell 1: the cell of the 4 whose own flow explains the pixel best (min sum |A(x + 4 dA) - B(x + 4 dB)|), only where
+    the 4 flows differ by more than 1 display px (elsewhere the bilinear value is kept); cell 2: the nearest cell."""
+    def maximum(a,b):return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
+    def minimum(a,b):return k.v(f'call float @llvm.minnum.f32(float {a},float {b})')
+    qx=k.fs(k.fm(k.cf(x),f(.25)),f(.375))
+    qy=k.fs(k.fm(k.cf(y),f(.25)),f(.375))
+    ox,oy=k.fn('floor',qx),k.fn('floor',qy)
+    ix=k.cast('fptosi',ox,'float','i32')
+    iy=k.cast('fptosi',oy,'float','i32')
+    on=k.compare('ne',cell,0)
+    k.e(f'  br i1 {on},label %cell_on,label %cell_done')
+    k.e('cell_on:')
+    cells=[]
+    for sx,sy in ((0,0),(1,0),(0,1),(1,1)):
+        px=k.clip(k.op('add',ix,sx),0,QW-1)
+        py=k.clip(k.op('add',iy,sy),0,QH-1)
+        fl=k.tex('corrected',px,py)
+        cells.append(([k.channel(fl,c) for c in range(4)],k.channel(k.tex('mask',px,py,mask=1),0)))
+    # nearest cell: fraction >= .5 -> the +1 cell
+    nx=k.compare('oge',k.fs(qx,ox),f(.5),'float')
+    ny=k.compare('oge',k.fs(qy,oy),f(.5),'float')
+    def pick2(a,b,p):return [k.sel(p,bb,aa) for aa,bb in zip(a,b)]
+    top=pick2(cells[0][0]+[cells[0][1]],cells[1][0]+[cells[1][1]],nx)
+    bot=pick2(cells[2][0]+[cells[2][1]],cells[3][0]+[cells[3][1]],nx)
+    near=pick2(top,bot,ny)
+    best_mode=k.compare('eq',cell,1)
+    spread=f(0)
+    for c in range(4):
+        vals=[cl[0][c] for cl in cells]
+        hi=maximum(maximum(vals[0],vals[1]),maximum(vals[2],vals[3]))
+        lo=minimum(minimum(vals[0],vals[1]),minimum(vals[2],vals[3]))
+        spread=maximum(spread,k.fs(hi,lo))
+    split=k.op('and',best_mode,k.compare('ogt',spread,f(.25),'float'),'i1')
+    k.e(f'  br i1 {split},label %cell_best,label %cell_one')
+    k.e('cell_best:')
+    best=None
+    for fl,m in cells:
+        a=k.tex('a',k.fa(u,k.fm(fl[0],f(1/QW))),k.fa(v,k.fm(fl[1],f(1/QH))),True,7)
+        b=k.tex('b',k.fa(u,k.fm(fl[2],f(1/QW))),k.fa(v,k.fm(fl[3],f(1/QH))),True,7)
+        cost=k.fa(k.fa(k.fn('fabs',k.fs(k.channel(a,0),k.channel(b,0))),k.fn('fabs',k.fs(k.channel(a,1),k.channel(b,1)))),
+                  k.fn('fabs',k.fs(k.channel(a,2),k.channel(b,2))))
+        vals=fl+[m]
+        if best is None:
+            best,bc=vals,cost
+        else:
+            better=k.compare('olt',cost,bc,'float')
+            best=[k.sel(better,n,o) for n,o in zip(vals,best)]
+            bc=k.sel(better,cost,bc)
+    k.e('  br label %cell_one')
+    k.e('cell_one:')
+    # cell 1 without a split: the bilinear value; cell 2: the nearest cell; cell 1 with a split: the best cell
+    keep_bil=k.v(f'phi i1 [{best_mode},%cell_on],[false,%cell_best]')
+    chosen=[k.v(f'phi float [{n},%cell_on],[{b},%cell_best]') for n,b in zip(near,best)]
+    out=[k.sel(keep_bil,o,c) for o,c in zip([*d,mask],chosen)]
+    k.e('  br label %cell_done')
+    k.e('cell_done:')
+    res=[k.v(f'phi float [{o},%{label}],[{n},%cell_one]') for o,n in zip([*d,mask],out)]
+    return res[:4],res[4],'cell_done'
+
 def gather(k,s,post=None):
     """post(k,s,x,y,d,rgb) -> rgb: optional last step on the generated colour (gmv_gather); None keeps the old code"""
     _,x,y=k.init(FULL_W,FULL_H)
@@ -1205,6 +1266,18 @@ def gather(k,s,post=None):
     zero=k.channel(k.tex('zero',u,v,True,1),0)
     d=[k.channel(field,c) for c in range(4)]
     infer_label='infer'
+    guards=None
+    if s.get('mvflags') is not None:
+        # gmv_gather runtime flags (gflags2.x): bits 0-1 cell mode (0 bilinear, 1 best of the 4 cells, 2 nearest
+        # cell), bit 2 stationary / edge guards (protect4 channels 1-2), bit 3 v2.36 HUD guard (gmv.hud236)
+        word=k.v(f'extractelement <4 x i32> {k.desc(s["mvflags"])},i32 0')
+        cell=k.op('and',word,3)
+        guards=k.compare('ne',k.op('and',word,4),0)
+        s['_hudflag']=k.compare('ne',k.op('and',word,8),0)
+        if steady:
+            ch=[k.channel(support,c) for c in range(4)]
+            support=k.vec([ch[0],k.sel(guards,ch[1],f(0)),k.sel(guards,ch[2],f(0)),ch[3]])
+        d,mask,infer_label=cell_pick(k,x,y,u,v,cell,d,mask,infer_label)
     if s['edge_history']:
         def maximum(a,b):
             return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
@@ -1220,7 +1293,7 @@ def gather(k,s,post=None):
         values=[k.lerp(a,b,strength) for a,b in zip([*d,mask],guided(k,x,y))]
         k.e('  br label %edge_done')
         k.e('edge_done:')
-        res=[k.v(f'phi float [{a},%infer],[{b},%guided_mix_done]') for a,b in zip([*d,mask],values)]
+        res=[k.v(f'phi float [{a},%{infer_label}],[{b},%guided_mix_done]') for a,b in zip([*d,mask],values)]
         d,mask=res[:4],res[4]
         infer_label='edge_done'
     au=k.fa(u,k.fm(d[0],f(1/QW)))
@@ -1245,6 +1318,8 @@ def gather(k,s,post=None):
         k.e('owners:')
         def keep(su,sv,shift):
             src=k.channel(k.tex('hud',su,sv,True,3),1)
+            if guards is not None:
+                src=k.sel(guards,src,f(0))
             trust=k.clampf(k.fm(k.fs(src,f(.60)),f(1/.40)),0,1)
             return k.fs(f(1),k.fm(trust,shift))
         wa=k.fm(mask,keep(au,av,sa))

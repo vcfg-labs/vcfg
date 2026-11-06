@@ -55,6 +55,14 @@ static void *alloc_dm_range(long a,long b,size_t n,size_t align,int type,long *p
 static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
     (void)tag;*p=0;*a=0;*b=0;
 }
+typedef struct { int dummy; } FILE;
+static unsigned flags_file[3]; static int flags_have;
+static FILE dummy_file;
+static FILE *fopen(const char *path,const char *mode) { (void)path;(void)mode; return flags_have ? &dummy_file : 0; }
+static int fclose(FILE *f) { (void)f; return 0; }
+static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c) {
+    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];return 3;
+}
 static int zfg_mode=0;
 static int gv_zfg_on(void) { return zfg_mode; }
 static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, int *rev, uint32_t *gen) {
@@ -177,6 +185,16 @@ int main(void) {
         uint32_t *g=(uint32_t *)ctl+CV_GTABLE/4u;
         float sc; memcpy(&sc,&g[2],4);
         CHECK(g[0]==1 && sc==1.f && g[3]==g_hud_packed && g[8]==0x6b000000u);
+#ifdef CV_GFLAGS2
+        CHECK(((uint32_t *)ctl)[CV_GFLAGS2/4u]==CV_GMV_FLAGS_DEFAULT);
+        canvas_flags_io(); CHECK(cv_gmv_flags==9u);                       /* no file: best of 4, guards off, hud on */
+        flags_have=1; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0;
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==4u);   /* f2596069 */
+        flags_file[0]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==9u);   /* invalid -> default */
+        flags_file[0]=2; flags_file[1]=0; flags_file[2]=1; canvas_flags_io(); CHECK(cv_gmv_flags==9u);   /* < 2 s */
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==10u);
+        flags_have=0;
+#endif
         CHECK(g[16]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_KEY_OFFSET) && g[18]==CV_GMV_KEY_BYTES);
         CHECK(g[28]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_STATS_OFFSET));
         CHECK(((uint32_t *)ctl)[40]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_GMV_MASK_OFFSET)>>8));

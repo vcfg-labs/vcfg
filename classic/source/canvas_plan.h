@@ -2,7 +2,7 @@
 #pragma once
 #include "canvas_shaders.h"
 #define CV_COUNT 94u
-#define CV_TABLE_BYTES 2880u
+#define CV_TABLE_BYTES 2896u
 #define CV_BUFFER_BASE 480u
 #define CV_STEADY_ANCHOR 1u
 #define CV_EDGE_HISTORY 1u
@@ -42,6 +42,7 @@
 #define CV_GMV_VEC_BYTES 1036800u
 #define CV_GMV_MASK_BYTES 518400u
 #define CV_GMV_STATS_BYTES 1024u
+#define CV_GFLAGS2 2880u
 #define CV_MV_COUNT 12u
 #define CV_MV_WAIT 10u
 static const uint8_t cv_mv_order[] = { 0, 1, 2, 3, 4, 84, 89, 90, 91, 92, 93, 88 };
@@ -279,5 +280,5 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "gmv_splat", cv_gmv_splat, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 185088u },
     { "gmv_resolve", cv_gmv_resolve, 3072u, 0x002c01c5u, 0x00000184u, 2025u, 1u, 185856u },
     { "gmv_post", cv_gmv_post, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 188928u },
-    { "gmv_gather", cv_gmv_gather, 2560u, 0x002c0289u, 0x00000184u, 32400u, 1u, 189184u },
+    { "gmv_gather", cv_gmv_gather, 3584u, 0x002c028fu, 0x00000184u, 32400u, 1u, 189184u },
 };

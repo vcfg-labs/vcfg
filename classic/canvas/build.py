@@ -265,10 +265,12 @@ def build(args):
         # after the depth descriptors (every other pass keeps its table offsets): gflags 16 B, velocity T# 32 B at +32,
         # V#s of gmv_key / gmv_vec / gmv_mask / gmv_stats at +64
         gtable=(table+31)&~31
-        table=gtable+128
+        table=gtable+144                      # + gflags2 (gmv_gather runtime flags) at +128
         for s in steps:
             if s['kind'].startswith('gmv_'):
                 s['gtable']=gtable
+            if s['kind']=='gmv_gather':
+                s['mvflags']=gtable+128
         gmv=place_gmv(buffers,steps,work)
     assert table<=4096
     out=args.out
@@ -335,6 +337,7 @@ def build(args):
           *([f'#define CV_MV_FG 1u',f'#define CV_GTABLE {gtable}u',f'#define CV_BASE_COUNT {len(steps)-len(GMV.PASSES)}u',
              *[f'#define CV_{n.upper()}_OFFSET {o}u' for n,(o,_) in gmv.items()],
              *[f'#define CV_{n.upper()}_BYTES {b}u' for n,(_,b) in gmv.items()],
+             f'#define CV_GFLAGS2 {gtable+128}u',
              f'#define CV_MV_COUNT {len(mv_order(steps))}u',
              f'#define CV_MV_WAIT {mv_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="gmv_gather"))}u',
              'static const uint8_t cv_mv_order[] = { '+', '.join(str(i) for i in mv_order(steps))+' };']

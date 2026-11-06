@@ -256,6 +256,8 @@ def hud236(k, s, x, y, d, mov):
     k.e('  br label %hud236_pre')
     k.e('hud236_pre:')
     fire = k.compare('ogt', pre, f(0), 'float')
+    if s.get('_hudflag') is not None:      # runtime flag (gflags2 bit 3): v2.36 guard + hud file off
+        fire = k.op('and', fire, s['_hudflag'], 'i1')
     k.e(f'  br i1 {fire},label %hud236,label %hud236_done')
     k.e('hud236:')
     # spr: spread of the 4 quarter-cell vectors around the pixel (the bilinear sampler's cells)
@@ -291,6 +293,8 @@ def hud236(k, s, x, y, d, mov):
     out = [k.v(f'phi float [{m},%hud236_pre],[{g},%hud236]') for m, g in zip(mov, guarded)]
     # hud file rectangle / circle (uniform: skipped when no hud file)
     hnz = k.compare('ne', hudw, 0)
+    if s.get('_hudflag') is not None:
+        hnz = k.op('and', hnz, s['_hudflag'], 'i1')
     k.e(f'  br i1 {hnz},label %hud_rect,label %hud_rect_done')
     k.e('hud_rect:')
     hb = [k.op('and', k.op('lshr', hudw, 8 * j), 255) for j in range(4)]
@@ -311,7 +315,8 @@ def hud236(k, s, x, y, d, mov):
 def gmv_gather(k, s):
     """screen_gather (emit.gather, same textures and inputs) + the v2.36 HUD guard; dispatched instead of it in mv mode"""
     from emit import gather
-    gather(k, dict(s, inputs=list(GATHER_INPUTS)), post=hud236)
+    sd = dict(s, inputs=list(GATHER_INPUTS))
+    gather(k, sd, post=lambda k_, s_, x, y, d, o: hud236(k_, sd, x, y, d, o))
 
 
 EMITTERS = {'gmv_clear': gmv_clear, 'gmv_splat': gmv_splat, 'gmv_resolve': gmv_resolve, 'gmv_post': gmv_post,

@@ -265,6 +265,8 @@ static struct {
 // Written by the IO thread (probe_scan), read by the submit thread: gen odd while being updated.
 #define MVFG_MIN_SCORE 90
 static int g_mvfg = 0;
+// depth_fg: the last capturable depth target a scan found (IO thread), re-armed when a later scan sees none
+static struct { int ok; pm4_desc_t d; uint64_t addr; uint32_t w, h, scan, reuse; int zrev; } ZC;
 static struct {
     volatile uint32_t gen;
     volatile int ok, want_scan;
@@ -1748,6 +1750,17 @@ static void probe_scan(void)
     if (bz < 0) bz = bd;
     if (bz < 0) {
         lg("GVP: no depth target in this frame (menu / loading?)\n");
+        // depth_fg: after a pause / menu / map the walker often sees only the flip; the depth target found before is
+        // re-armed from the cache (the canvas plausibility check drops it again if it is wrong)
+        if (g_zfg && !Z.ok && ZC.ok) {
+            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            Z.d = ZC.d; Z.addr = ZC.addr; Z.w = ZC.w; Z.h = ZC.h; Z.zrev = ZC.zrev; Z.ok = 1;
+            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            Z.found++; Z.want_scan = 0; ZC.reuse++;
+            lg("GVZ depth target re-armed from the cache (not in this frame): %010llx %ux%u pitch %u tile %u, %s Z, "
+               "seen in scan %u (found %u, lost %u, cache uses %u)\n", (unsigned long long)ZC.addr, ZC.w, ZC.h, ZC.d.pitch,
+               ZC.d.tile, ZC.zrev ? "reversed" : "normal", ZC.scan, Z.found, Z.lost, ZC.reuse);
+        }
         return;
     }
     const pm4_rt_t *z = &f->rt[bz];
@@ -1771,6 +1784,7 @@ static void probe_scan(void)
             Z.found++;
         }
         Z.want_scan = 0;
+        if (ok) { ZC.d = S.zcap; ZC.addr = z->base; ZC.w = z->w; ZC.h = z->h; ZC.zrev = S.zrev; ZC.scan = P.scans; ZC.ok = 1; }
         lg("GVZ depth target %s: %010llx %s %ux%u pitch %u tile %u, %s Z, ok %d (found %u, lost %u)\n",
            same ? "confirmed" : "cached", (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h,
            S.zcap.pitch, S.zcap.tile, S.zrev ? "reversed" : "normal", Z.ok, Z.found, Z.lost);

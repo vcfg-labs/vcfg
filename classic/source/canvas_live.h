@@ -100,6 +100,42 @@ static int canvas_mv_check(const float *st)
     return sv <= .75f * s0 ? 1 : -1;
 }
 #endif
+#if CV_MV_FG && defined(CV_GFLAGS2)
+/* gmv_gather runtime flags (gflags2.x), file /data/bb_probe/gmv_flags 'cell guards hud236' read by the IO thread every
+   2 s: cell 0 bilinear flow/mask (f2596069), 1 best of the 4 cells by |A(x + fA) - B(x + fB)|, 2 nearest cell
+   (3 = 2: no full-resolution mode in this build); guards 1 = stationary / edge guards (protect4 ch 1-2) as f2596069;
+   hud236 1 = the v2.36 HUD guard + hud file. No file: 1 0 1. f2596069 exactly: 0 1 0; 8dcd623 (e9231a0f): 0 1 1. */
+#define CV_GMV_FLAGS_DEFAULT (1u | 8u)
+static volatile uint32_t cv_gmv_flags = CV_GMV_FLAGS_DEFAULT;
+static uint64_t cv_gmv_flags_t;
+static uint32_t cv_gmv_flags_logged = 0xffffffffu;
+
+static void canvas_flags_io(void)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    if (cv_gmv_flags_t && now - cv_gmv_flags_t < 2000000u) return;
+    cv_gmv_flags_t = now;
+    uint32_t v = CV_GMV_FLAGS_DEFAULT;
+    int from_file = 0;
+    FILE *f = fopen("/data/bb_probe/gmv_flags", "r");
+    if (f) {
+        unsigned c = 0, g = 0, h = 0;
+        if (fscanf(f, "%u %u %u", &c, &g, &h) == 3 && c <= 3u && g <= 1u && h <= 1u) {
+            v = c | (g << 2) | (h << 3);
+            from_file = 1;
+        }
+        fclose(f);
+    }
+    __atomic_store_n(&cv_gmv_flags, v, __ATOMIC_RELEASE);
+    if (v != cv_gmv_flags_logged) {
+        static const char *cells[4] = { "bilinear (f2596069)", "best of 4 cells", "nearest cell", "nearest cell (3: no full-res)" };
+        lg("CANVAS: gmv flags %s: cell %u %s, guards %s, hud236 %s%s\n", from_file ? "from /data/bb_probe/gmv_flags" : "default",
+           v & 3u, cells[v & 3u], (v & 4u) ? "on" : "off", (v & 8u) ? "on" : "off",
+           v == 4u ? " = f2596069" : v == 12u ? " = 8dcd623 (e9231a0f)" : "");
+        cv_gmv_flags_logged = v;
+    }
+}
+#endif
 static const uint8_t *cv_pend_order;
 static uint32_t cv_pend_count = CV_COUNT, cv_pend_wait = CV_WAIT_PASS;
 
@@ -365,6 +401,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         mvmode = 1;
         gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
         gf[3] = g_hud_packed;   /* gmv_gather: v2.36 hud file rectangle / circle (8 px units), 0 = none */
+#ifdef CV_GFLAGS2
+        {
+            uint32_t *g2 = t + CV_GFLAGS2 / 4u;
+            g2[0] = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE); g2[1] = g2[2] = g2[3] = 0;
+        }
+#endif
         make_v(t + (CV_GTABLE + 64u) / 4u, pool + CV_GMV_KEY_OFFSET, CV_GMV_KEY_BYTES);
         make_v(t + (CV_GTABLE + 80u) / 4u, pool + CV_GMV_VEC_OFFSET, CV_GMV_VEC_BYTES);
         make_v(t + (CV_GTABLE + 96u) / 4u, pool + CV_GMV_MASK_OFFSET, CV_GMV_MASK_BYTES);

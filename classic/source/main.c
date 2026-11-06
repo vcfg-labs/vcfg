@@ -3646,6 +3646,9 @@ static void *io_thread(void *arg)
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         opt_status_tick(sceKernelGetProcessTime());
         if (g_inject_on == 8) gv_io_tick();
+#if CV_MV_FG && defined(CV_GFLAGS2)
+        if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
+#endif
         poll_n++;
         uint64_t io_now = sceKernelGetProcessTime();
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
