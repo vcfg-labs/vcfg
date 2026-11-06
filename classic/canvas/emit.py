@@ -5,10 +5,10 @@ import struct
 from graph import H,W,FULL_H,FULL_W
 
 TEXTURES={'a':0,'b':32,'mid':64,'history':96,'flow':128,'mask':160,'hud':192,
-          'a4':256,'b4':288,'ga4':320,'gb4':352,'corrected':384,'edge_guide':416}
+          'a4':256,'b4':288,'ga4':320,'gb4':352,'corrected':384,'edge_guide':416,'zero':448}
 SAMPLER=224
 FLAGS=240
-BUFFER_BASE=448
+BUFFER_BASE=480
 
 DECLS="""target triple = "amdgcn--"
 declare i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32>,i32,i32,i32 immarg)
@@ -206,7 +206,8 @@ class IR:
         return [f'%{tag}_b{j}' for j in range(len(initial))]
 
     def finish(self):
-        lds='@norms = internal addrspace(3) global [720 x float] undef, align 16\n' if getattr(self,'lds',False) else ''
+        size=getattr(self,'lds_floats',720)
+        lds=f'@norms = internal addrspace(3) global [{size} x float] undef, align 16\n' if getattr(self,'lds',False) else ''
         return ('; user_sgprs=2\n; tgid_y=1\n'+DECLS+lds+
             'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
             '\n'.join(self.entry+self.code)+
@@ -850,6 +851,7 @@ def q_sample(k,name,x,y,dx=f(0),dy=f(0),mask=15):
 
 def lk_features(k,s):
     i,x,y=k.init(QW,QH,1,'reset_flag')
+    level=[]
     for name,out in zip(('a4','b4'),s['outputs']):
         def value(xx,yy):
             color=k.tex(name,k.clip(xx,0,QW-1),k.clip(yy,0,QH-1),mask=7)
@@ -858,6 +860,11 @@ def lk_features(k,s):
         dx=k.fm(k.fs(value(k.op('add',x,1),y),value(k.op('sub',x,1),y)),f(.5))
         dy=k.fm(k.fs(value(x,k.op('add',y,1)),value(x,k.op('sub',y,1))),f(.5))
         k.store_vector(out,i,[y0,dx,dy,f(0)])
+        level+=[k.fn('fabs',dx),k.fn('fabs',dy)]
+    if s.get('zero'):
+        # Gradient level of both frames for the zero candidate's texture gate (channel 2).
+        tex=k.fm(k.fa(k.fa(level[0],level[1]),k.fa(level[2],level[3])),f(.25))
+        k.store(s['outputs'][2],k.op('add',i,2*QN),tex)
 
 def q_flow(k,x,y):
     sample=q_sample(k,'flow',x,y)
@@ -871,6 +878,9 @@ def lk_seed(k,s):
 
 def lk_step(k,s):
     k.lds=True
+    robust=s.get('robust',False)
+    if robust:
+        k.lds_floats=6*144
     k.gx,k.gy=60,34
     reset=k.read('reset_flag',0)
     good=k.compare('oeq',reset,f(0),'float')
@@ -900,7 +910,14 @@ def lk_step(k,s):
         iy=k.fa(k.channel(a,2),k.channel(b,2))
         e=k.fs(k.channel(b,0),k.channel(a,0))
         valid=k.op('and',k.compare('ult',rx,QW),k.compare('ult',ry,QH),'i1')
-        for c,term in enumerate([k.fm(ix,ix),k.fm(ix,iy),k.fm(iy,iy),k.fm(ix,e),k.fm(iy,e)]):
+        terms=[k.fm(ix,ix),k.fm(ix,iy),k.fm(iy,iy),k.fm(ix,e),k.fm(iy,e)]
+        if robust:
+            # Cauchy weight of the brightness residual, floored so textured foliage keeps its window.
+            q=k.fm(e,f(1/.03))
+            w=k.fn('amdgcn.rcp',k.fa(f(1),k.fm(q,q)))
+            w=k.v(f'call float @llvm.maxnum.f32(float {w},float {f(.2)})')
+            terms=[k.fm(w,t) for t in terms]+[w]
+        for c,term in enumerate(terms):
             off=k.op('add',i,144*c)
             p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
             value=k.sel(valid,term,f(0))
@@ -919,16 +936,21 @@ def lk_step(k,s):
     def sums(i,a):
         loc=k.op('add',k.op('add',lx,k.op('urem',i,5)),k.op('mul',k.op('add',ly,k.op('udiv',i,5)),12))
         out=[]
-        for c in range(5):
+        for c in range(len(a)):
             off=k.op('add',loc,144*c)
             p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
             value=k.v(f'load float,ptr addrspace(3) {p},align 4')
             out.append(k.fa(a[c],value))
         return out
-    xxs,xy, yys,ex,ey=k.accumulate('normal',25,[f(0)]*5,sums)
-    n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',QW-1,x),0,2)))
-    n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',QH-1,y),0,2)))
-    inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
+    sums=k.accumulate('normal',25,[f(0)]*(6 if robust else 5),sums)
+    xxs,xy,yys,ex,ey=sums[:5]
+    if robust:
+        norm=k.v(f'call float @llvm.maxnum.f32(float {sums[5]},float {f(1e-6)})')
+        inv=k.fn('amdgcn.rcp',norm)
+    else:
+        n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',QW-1,x),0,2)))
+        n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',QH-1,y),0,2)))
+        inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
     xx,xy,yy,ex,ey=[k.fm(v,inv) for v in (xxs,xy,yys,ex,ey)]
     xx=k.fa(xx,f(.00008))
     yy=k.fa(yy,f(.00008))
@@ -994,13 +1016,29 @@ def lk_mix(k,s):
     dx=k.read(half,i)
     dy=k.read(half,k.op('add',i,QN))
     sym=[k.fs(f(0),dx),k.fs(f(0),dy),dx,dy]
-    k.store_vector(s['outputs'][0],i,[k.lerp(a,b,t) for a,b in zip(q_flow(k,x,y),sym)])
-    if s['edge_history']:
+    mixed=[k.lerp(a,b,t) for a,b in zip(q_flow(k,x,y),sym)]
+    k.store_vector(s['outputs'][0],i,mixed)
+    if s['edge_history'] or s.get('zero'):
         aa=k.tex('a4',x,y,mask=7)
         bb=k.tex('b4',x,y)
+    if s['edge_history']:
         la=k.gray([k.channel(aa,c) for c in range(3)])
         mask=k.channel(q_sample(k,'mask',x,y,mask=1),0)
         k.store_vector(s['outputs'][1],i,[la,k.channel(bb,3),mask,f(0)])
+    if s.get('zero'):
+        # Zero-motion candidate costs on the quarter grid: |A-B| at the pixel and |A(x+fA)-B(x+fB)|
+        # with the corrected field. lk_features already wrote the gradient level (channel 2).
+        def mad(p,q):
+            d=[k.fn('fabs',k.fs(k.channel(p,c),k.channel(q,c))) for c in range(3)]
+            return k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
+        wa=q_sample(k,'a4',x,y,mixed[0],mixed[1],7)
+        wb=q_sample(k,'b4',x,y,mixed[2],mixed[3],7)
+        out=s['outputs'][-1]
+        # Channel 3: stillness evidence left by the previous pair (zero_q writes it after this pass).
+        prev=k.read(s['inputs'][-1],i)
+        for c,v in enumerate([mad(aa,bb),mad(wa,wb)]):
+            k.store(out,k.op('add',i,c*QN),v)
+        k.store(out,k.op('add',i,3*QN),prev)
 
 def guided(k,x,y):
     # Quarter-grid centres share the same origin as the bilinear sampler.
@@ -1033,6 +1071,120 @@ def guided(k,x,y):
     inv=k.fn('amdgcn.rcp',norm)
     return [k.fm(a,inv) for a in weights[:5]]
 
+def zero_q(k,s):
+    """Quarter-grid zero candidate. Margin m = box5(|A(x+fA)-B(x+fB)|) - box5(|A-B|); weight
+    clamp((m-0.015)/0.010) gated by texture, zero within 4 cells of the frame edge, and allowed only
+    where the previous pair left stillness evidence (its field was ~0 there or this candidate fired).
+    Then a 5x5 opening. Writes the new evidence max(weight, 1-ramp(|field|,0.5,0.5)) for the next pair.
+    LDS: 20x20 costs, 20x16 row sums, 16x16 weights and raw weights, 12x12 eroded values."""
+    k.lds=True
+    k.lds_floats=2816
+    k.gx,k.gy=60,34
+    bx=k.op('shl','%gx',3)
+    by=k.op('shl','%gy',3)
+    lx=k.op('and','%tid',7)
+    ly=k.op('lshr','%tid',3)
+    x=k.op('add',bx,lx)
+    y=k.op('add',by,ly)
+    pos=k.index(0,x,y,QW,QH)
+    weight_out,evidence=s['outputs']
+    reset=k.read('reset_flag',0)
+    good=k.compare('oeq',reset,f(0),'float')
+    k.e(f'  br i1 {good},label %work,label %clear')
+    k.e('clear:')
+    cbound=k.compare('ult',y,QH)
+    k.e(f'  br i1 {cbound},label %cstore,label %exit')
+    k.e('cstore:')
+    k.store(weight_out,pos,f(0))
+    k.store(evidence,pos,f(0))
+    k.e('  br label %exit')
+    k.e('work:')
+    costs=s['inputs'][0]
+    def chunks(count,tag,body):
+        for chunk in range((count+63)//64):
+            i=k.op('add','%tid',64*chunk)
+            last=chunk==(count+63)//64-1 and count%64
+            if last:
+                k.e(f'  br i1 {k.compare("ult",i,count)},label %{tag},label %after_{tag}')
+                k.e(f'{tag}:')
+            body(i,chunk)
+            if last:
+                k.e(f'  br label %after_{tag}')
+                k.e(f'after_{tag}:')
+        k.barrier()
+    # Costs on the 20x20 halo; points outside the frame hold zero and are not counted.
+    def load(i,chunk):
+        rx=k.op('add',bx,k.op('sub',k.op('urem',i,20),6))
+        ry=k.op('add',by,k.op('sub',k.op('udiv',i,20),6))
+        valid=k.op('and',k.compare('ult',rx,QW),k.compare('ult',ry,QH),'i1')
+        p=k.index(0,k.clip(rx,0,QW-1),k.clip(ry,0,QH-1),QW,QH)
+        for c in range(3):
+            k.lds_store(k.op('add',i,400*c),k.sel(valid,k.read(costs,k.op('add',p,c*QN)),f(0)))
+    chunks(400,'halo',load)
+    # Separable box5: row sums for 20 rows x 16 centre columns.
+    def rows(i,chunk):
+        base=k.op('add',k.op('mul',k.op('udiv',i,16),20),k.op('urem',i,16))
+        for c in range(3):
+            v=f(0)
+            for dx in range(5):
+                v=k.fa(v,k.lds_load(k.op('add',base,400*c+dx)))
+            k.lds_store(k.op('add',i,1200+320*c),v)
+    chunks(320,'rows',rows)
+    # Weights on 16x16 at clamped positions (replicate border for the opening).
+    def weight(i,chunk):
+        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,16),4)),0,QW-1)
+        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,16),4)),0,QH-1)
+        base=k.op('add',k.op('add',k.op('sub',cx,bx),4),k.op('mul',k.op('add',k.op('sub',cy,by),4),16))
+        sums=[]
+        for c in range(3):
+            v=f(0)
+            for dy in range(5):
+                v=k.fa(v,k.lds_load(k.op('add',base,1200+320*c+16*dy)))
+            sums.append(v)
+        n_x=k.op('add',1,k.op('add',k.clip(cx,0,2),k.clip(k.op('sub',QW-1,cx),0,2)))
+        n_y=k.op('add',1,k.op('add',k.clip(cy,0,2),k.clip(k.op('sub',QH-1,cy),0,2)))
+        inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
+        e0,en,tex=[k.fm(v,inv) for v in sums]
+        step=k.clampf(k.fm(k.fs(k.fs(en,e0),f(.015)),f(1/.010)),0,1)
+        gate=k.clampf(k.fm(k.fs(tex,f(.008)),f(1/.008)),0,1)
+        inside=k.op('and',k.compare('ult',k.op('sub',cx,4),QW-8),k.compare('ult',k.op('sub',cy,4),QH-8),'i1')
+        raw=k.sel(inside,k.fm(step,gate),f(0))
+        prev=k.read(costs,k.op('add',k.index(0,cx,cy,QW,QH),3*QN))
+        w=k.v(f'call float @llvm.minnum.f32(float {raw},float {prev})')
+        k.lds_store(k.op('add',i,2160),w)
+        k.lds_store(k.op('add',i,2416),raw)
+    chunks(256,'weights',weight)
+    # Erosion 5x5 on 12x12 at clamped positions.
+    def erode(i,chunk):
+        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,12),2)),0,QW-1)
+        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,12),2)),0,QH-1)
+        base=k.op('add',k.op('add',k.op('sub',cx,bx),2),k.op('mul',k.op('add',k.op('sub',cy,by),2),16))
+        m=f(1)
+        for dy in range(5):
+            for dx in range(5):
+                v=k.lds_load(k.op('add',base,2160+dy*16+dx))
+                m=k.v(f'call float @llvm.minnum.f32(float {m},float {v})')
+        k.lds_store(k.op('add',i,2672),m)
+    chunks(144,'erode',erode)
+    bound=k.compare('ult',y,QH)
+    k.e(f'  br i1 {bound},label %dilate,label %exit')
+    k.e('dilate:')
+    base=k.op('add',lx,k.op('mul',ly,12))
+    m=f(0)
+    for dy in range(5):
+        for dx in range(5):
+            v=k.lds_load(k.op('add',base,2672+dy*12+dx))
+            m=k.v(f'call float @llvm.maxnum.f32(float {m},float {v})')
+    k.store(weight_out,pos,m)
+    # Stillness evidence for the next pair: this cell's raw weight or a near-zero field.
+    raw=k.lds_load(k.op('add',k.op('add',lx,4),k.op('add',k.op('mul',k.op('add',ly,4),16),2416)))
+    field=k.tex('corrected',x,y)
+    mag=f(0)
+    for c in range(4):
+        mag=k.v(f'call float @llvm.maxnum.f32(float {mag},float {k.fn("fabs",k.channel(field,c))})')
+    still=k.fs(f(1),k.clampf(k.fm(k.fs(mag,f(.5)),f(1/.5)),0,1))
+    k.store(evidence,pos,k.v(f'call float @llvm.maxnum.f32(float {raw},float {still})'))
+
 def gather(k,s):
     _,x,y=k.init(FULL_W,FULL_H)
     reset=k.read(s['inputs'][-1],0)
@@ -1049,6 +1201,7 @@ def gather(k,s):
     steady=s['steady']
     support=k.tex('hud',u,v,True,15 if steady else 1)
     protect=k.channel(support,0)
+    zero=k.channel(k.tex('zero',u,v,True,1),0)
     d=[k.channel(field,c) for c in range(4)]
     infer_label='infer'
     if s['edge_history']:
@@ -1114,25 +1267,27 @@ def gather(k,s):
         protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {fallback})')
     else:
         rgb=[k.lerp(k.channel(b,c),k.channel(a,c),mask) for c in range(3)]
-    ui=k.compare('ogt',protect,f(0),'float')
+    ui=k.op('or',k.compare('ogt',protect,f(0),'float'),k.compare('ogt',zero,f(0),'float'),'i1')
     if steady:
         ui=k.op('or',ui,k.compare('ogt',k.fa(anchor,structure),f(0),'float'),'i1')
     k.e(f'  br i1 {ui},label %hud,label %render')
     k.e('hud:')
     a=k.tex('a',x,y)
     b=k.tex('b',x,y)
+    still=[k.fm(k.fa(k.channel(a,c),k.channel(b,c)),f(.5)) for c in range(3)]
     if steady:
         delta=[k.fn('fabs',k.fs(k.channel(a,c),k.channel(b,c))) for c in range(3)]
         dd=k.fm(k.fa(k.fa(delta[0],delta[1]),delta[2]),f(1/3))
         local=k.clampf(k.fm(k.fs(f(.065),dd),f(1/.040)),0,1)
         weight=k.fm(anchor,local)
         protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {weight})')
-    new=[k.lerp(rgb[c],k.fm(k.fa(k.channel(a,c),k.channel(b,c)),f(.5)),protect) for c in range(3)]
+    new=[k.lerp(rgb[c],still[c],protect) for c in range(3)]
     if steady:
         relaxed=k.clampf(k.fm(k.fs(f(.15),dd),f(1/.10)),0,1)
         blend=k.fm(structure,relaxed)
         sharper=k.channel(support,3)
         new=[k.lerp(new[c],k.lerp(k.channel(b,c),k.channel(a,c),sharper),blend) for c in range(3)]
+    new=[k.lerp(new[c],still[c],zero) for c in range(3)]
     k.e('  br label %render')
     k.e('render:')
     o=[k.v(f'phi float [{a},%{sample_label}],[{b},%hud]') for a,b in zip(rgb,new)]
@@ -1145,4 +1300,5 @@ def retain(k,s):
 EMITTERS={'conv':convolution,'box':box,'tiles':tiles,'hist':hist,'control':control,'hud':hud,
           'resize':resize,'lowwarp':lowwarp,'prepare':prepare,'warp_prepare':warp_prepare,'field':field,'texture':texture,'gather':gather,'retain':retain,
           'lk_features':lk_features,'lk_seed':lk_seed,'lk_step':lk_step,'lk_cost':lk_cost,
-          'lk_cost_h':lk_cost_h,'lk_confidence':lk_confidence,'lk_mix':lk_mix}
+          'lk_cost_h':lk_cost_h,'lk_confidence':lk_confidence,'lk_mix':lk_mix,
+          'zero_q':zero_q}
