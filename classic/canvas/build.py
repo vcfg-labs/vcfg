@@ -127,7 +127,9 @@ def build(args):
         if args.thin_mid and (tuple(actual[0]),tuple(actual[1]))!=(widths,residuals):
             raise ValueError('--thin-mid does not match the checkpoint')
         widths,residuals=actual
-    buffers,steps=make_graph(widths,residuals,args.stationary)
+    if args.edge_history and not args.stationary:
+        raise ValueError('--edge-history requires --stationary')
+    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history)
     work=allocate(buffers)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
     weights=pack_raw(steps,args.weights,buffers,full_last_head) if packed else pack_torch(buffers,steps,loaded,full_last_head)
@@ -172,6 +174,8 @@ def build(args):
           f'#define CV_COUNT {len(steps)}u',f'#define CV_TABLE_BYTES {BUFFER_BASE+16*len(buffers)}u',
           f'#define CV_BUFFER_BASE {BUFFER_BASE}u',
           f'#define CV_STEADY_ANCHOR {int(args.stationary)}u',
+          f'#define CV_EDGE_HISTORY {int(args.edge_history)}u',
+          f'#define CV_GUIDE_OFFSET {buffers["edge_guide4"].offset if args.edge_history else 0}u',
           f'#define CV_HISTORY_OFFSET {history}u',f'#define CV_CODE_OFFSET {code}u',f'#define CV_POOL_BYTES {pool}u',
           f'#define CV_WEIGHT_OFFSET {work}u',f'#define CV_WEIGHT_BYTES {weights.nbytes}u',
           f'#define CV_FLOW_OFFSET {buffers["flowtex"].offset}u',f'#define CV_MASK_OFFSET {buffers["masktex"].offset}u',
@@ -205,4 +209,5 @@ if __name__=='__main__':
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--thin-mid',action='store_true',help='shape of packed review20 weights')
     p.add_argument('--stationary',action='store_true',help='anchor a confirmed stationary layer in the gather')
+    p.add_argument('--edge-history',action='store_true',help='full-resolution edge guide and stationary history')
     build(p.parse_args())

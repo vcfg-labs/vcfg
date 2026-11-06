@@ -26,7 +26,7 @@ class Buffer:
     def size(self):
         return self.count*self.itemsize
 
-def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False):
+def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False):
     buffers={}
     steps=[]
     def tensor(name,shape,itemsize=4):
@@ -61,11 +61,14 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False):
     step('tiles32','tiles',[pool,changed],[tiles])
     partial=tensor('hist_partial',(4,1,32))
     step('hist32','hist',[tiles],[partial])
-    reset=tensor('reset_flag',(1,1,2))
-    step('cut_pause','control',[partial],[reset])
+    reset=tensor('reset_flag',(1,1,3 if edge_history else 2))
+    step('cut_pause','control',[partial],[reset],edge_history=edge_history)
     protect=tensor('protect4',(4 if steady else 1,270,512),2)
     previous=tensor('previous_static4',(1,270,480),2)
-    step('hud_anchor' if steady else 'hud','hud',[lum,static,previous,reset]+([a4,b4] if steady else []),[protect,previous],steady=steady)
+    credit=tensor('still_history4',(1,270,480),2) if edge_history else None
+    history=[credit] if credit else []
+    step('hud_anchor' if steady else 'hud','hud',[lum,static,previous,reset]+([a4,b4] if steady else [])+history,
+         [protect,previous]+history,steady=steady,edge_history=edge_history)
     rgb=tensor('rgb_canvas',(6,H,W))
     enc_in=tensor('enc_rgb_half',(6,H,W),2)
     step('canvas_resize','resize',[pool,reset],[rgb,enc_in])
@@ -118,8 +121,11 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False):
     confidence=tensor('lk_confidence',(1,270,480),2)
     step('lk_confidence','lk_confidence',[row,reset],[confidence])
     corrected=tensor('corrected_flow',(4,270,480))
-    step('lk_mix','lk_mix',[confidence,half,flowtex,reset],[corrected])
-    step('screen_gather','gather',[corrected,masktex,protect,reset],[],steady=steady)
+    guide=tensor('edge_guide4',(4,270,480),2) if edge_history else None
+    step('lk_mix','lk_mix',[confidence,half,flowtex,reset]+([a4,b4,masktex] if guide else []),
+         [corrected]+([guide] if guide else []),edge_history=edge_history)
+    step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[reset],
+         [],steady=steady,edge_history=edge_history)
     step('retain_b','retain',[],[])
     buffers[previous].first=0
     buffers[previous].last=len(steps)
@@ -127,6 +133,9 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False):
     buffers[enc[0]].last=len(steps)
     buffers[reset].first=0
     buffers[reset].last=len(steps)
+    if credit:
+        buffers[credit].first=0
+        buffers[credit].last=len(steps)
     return buffers,steps
 
 def allocate(buffers):

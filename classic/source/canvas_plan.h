@@ -2,18 +2,20 @@
 #pragma once
 #include "canvas_shaders.h"
 #define CV_COUNT 90u
-#define CV_TABLE_BYTES 2512u
-#define CV_BUFFER_BASE 416u
+#define CV_TABLE_BYTES 2576u
+#define CV_BUFFER_BASE 448u
 #define CV_STEADY_ANCHOR 1u
-#define CV_HISTORY_OFFSET 12189696u
-#define CV_CODE_OFFSET 20578304u
-#define CV_POOL_BYTES 20774912u
-#define CV_WEIGHT_OFFSET 9764864u
+#define CV_EDGE_HISTORY 1u
+#define CV_GUIDE_OFFSET 6718464u
+#define CV_HISTORY_OFFSET 12451840u
+#define CV_CODE_OFFSET 20840448u
+#define CV_POOL_BYTES 21037056u
+#define CV_WEIGHT_OFFSET 10027008u
 #define CV_WEIGHT_BYTES 2416720u
 #define CV_FLOW_OFFSET 8803840u
-#define CV_MASK_OFFSET 9587456u
+#define CV_MASK_OFFSET 9846784u
 #define CV_HUD_OFFSET 3538944u
-#define CV_RESET_OFFSET 9718528u
+#define CV_RESET_OFFSET 9977856u
 #define CV_A4_OFFSET 4644864u
 #define CV_B4_OFFSET 5681664u
 #define CV_GA4_OFFSET 0u
@@ -29,9 +31,10 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 5681664u, 1036800u }, /* b4 */
     { 1685248u, 31680u }, /* tiles32 */
     { 1555456u, 512u }, /* hist_partial */
-    { 9718528u, 8u }, /* reset_flag */
+    { 9977856u, 12u }, /* reset_flag */
     { 3538944u, 1105920u }, /* protect4 */
     { 9328128u, 259200u }, /* previous_static4 */
+    { 9587456u, 259200u }, /* still_history4 */
     { 6718464u, 786432u }, /* rgb_canvas */
     { 777728u, 393216u }, /* enc_rgb_half */
     { 0u, 262144u }, /* encode_0_0_half */
@@ -141,7 +144,7 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 0u, 196608u }, /* block4_res7_float */
     { 0u, 655360u }, /* block4_head_float */
     { 8803840u, 524288u }, /* flowtex */
-    { 9587456u, 131072u }, /* masktex */
+    { 9846784u, 131072u }, /* masktex */
     { 0u, 1036800u }, /* ga4 */
     { 1036800u, 1036800u }, /* gb4 */
     { 2073600u, 1036800u }, /* half0 */
@@ -151,14 +154,15 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 518400u, 518400u }, /* lk_cost_row */
     { 3110400u, 259200u }, /* lk_confidence */
     { 0u, 2073600u }, /* corrected_flow */
-    { 9764864u, 2416720u }, /* weights */
+    { 6718464u, 1036800u }, /* edge_guide4 */
+    { 10027008u, 2416720u }, /* weights */
 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {
     { "box8", cv_box8, 2048u, 0x002c01c7u, 0x00030184u, 60u, 135u, 0u },
     { "tiles32", cv_tiles32, 768u, 0x002c00c4u, 0x00000184u, 31u, 1u, 2048u },
     { "hist32", cv_hist32, 1024u, 0x002c00c2u, 0x00030184u, 32u, 1u, 2816u },
     { "cut_pause", cv_cut_pause, 512u, 0x002c00c1u, 0x00000184u, 1u, 1u, 3840u },
-    { "hud_anchor", cv_hud_anchor, 1536u, 0x002c0104u, 0x00000184u, 2025u, 1u, 4352u },
+    { "hud_anchor", cv_hud_anchor, 1536u, 0x002c0144u, 0x00000184u, 2025u, 1u, 4352u },
     { "canvas_resize", cv_canvas_resize, 512u, 0x002c0082u, 0x00000184u, 512u, 6u, 5888u },
     { "encode_0_0", cv_encode_0_0, 2560u, 0x002c01c6u, 0x00000184u, 128u, 4u, 6400u },
     { "encode_0_1", cv_encode_0_1, 2560u, 0x002c01c6u, 0x00000184u, 128u, 4u, 8960u },
@@ -241,7 +245,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "lk_cost", cv_lk_cost, 768u, 0x002c0143u, 0x00000184u, 2025u, 1u, 173824u },
     { "lk_cost_h", cv_lk_cost_h, 512u, 0x002c0081u, 0x00000184u, 2025u, 2u, 174592u },
     { "lk_confidence", cv_lk_confidence, 768u, 0x002c0082u, 0x00000184u, 2025u, 1u, 175104u },
-    { "lk_mix", cv_lk_mix, 768u, 0x002c00c3u, 0x00000184u, 2025u, 1u, 175872u },
-    { "screen_gather", cv_screen_gather, 1024u, 0x002c01c4u, 0x00000184u, 32400u, 1u, 176640u },
-    { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 177664u },
+    { "lk_mix", cv_lk_mix, 768u, 0x002c0144u, 0x00000184u, 2025u, 1u, 175872u },
+    { "screen_gather", cv_screen_gather, 1536u, 0x002c0248u, 0x00000184u, 32400u, 1u, 176640u },
+    { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 178176u },
 };

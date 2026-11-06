@@ -4,10 +4,10 @@ import struct
 from graph import H,W,FULL_H,FULL_W
 
 TEXTURES={'a':0,'b':32,'mid':64,'history':96,'flow':128,'mask':160,'hud':192,
-          'a4':256,'b4':288,'ga4':320,'gb4':352,'corrected':384}
+          'a4':256,'b4':288,'ga4':320,'gb4':352,'corrected':384,'edge_guide':416}
 SAMPLER=224
 FLAGS=240
-BUFFER_BASE=416
+BUFFER_BASE=448
 
 DECLS="""target triple = "amdgcn--"
 declare i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32>,i32,i32,i32 immarg)
@@ -516,6 +516,8 @@ def control(k,s):
     enc0_flag=k.sel(need_enc0,flag,f(1))
     k.store(out,0,flag)
     k.store(out,1,enc0_flag)
+    if s['edge_history']:
+        k.store(out,2,d)
 
 def hud(k,s):
     id,x,y=k.init(480,270)
@@ -570,6 +572,21 @@ def hud(k,s):
         contrast=k.clampf(k.fm(k.fs(minimum(std_a,std_b),f(.012)),f(1/.026)),0,1)
         colour=k.clampf(k.fm(k.fs(f(.090),k.fn('fabs',k.fs(mean_a,mean_b))),f(1/.065)),0,1)
         confidence=k.sel(running,k.fm(k.fm(match,contrast),colour),f(0))
+        if s['edge_history']:
+            history=s['inputs'][-1]
+            continuous=k.op('and',running,k.op('xor',cold,'true','i1'),'i1')
+            old=k.sel(continuous,k.read(history,id),f(0))
+            evidence=maximum(trust,k.fm(confidence,f(.95)))
+            accumulated=k.clampf(k.fa(old,k.fs(k.fm(evidence,f(.85)),f(.35))),0,1)
+            still=k.compare('oge',evidence,f(.15),'float')
+            credit=k.sel(k.op('and',continuous,still,'i1'),accumulated,f(0))
+            k.store(history,id,credit)
+            prior=k.clampf(k.fm(k.fs(credit,f(.55)),f(1/.40)),0,1)
+            agree=k.clampf(k.fm(k.fs(evidence,f(.14)),f(1/.45)),0,1)
+            scene=k.clampf(k.fm(k.fs(k.read(reset,2),f(.008)),f(1/.018)),0,1)
+            boost=k.fm(k.fm(prior,agree),scene)
+            trust=maximum(trust,k.fm(boost,f(.75)))
+            confidence=maximum(confidence,k.fm(boost,f(.92)))
         sharp_d=k.fm(k.fs(std_a,std_b),k.fn('amdgcn.rcp',k.fa(f(.035),k.fa(std_a,std_b))))
         sharper=k.clampf(k.fa(f(.5),k.fm(f(1.1),sharp_d)),.15,.85)
         k.store_vector(out,pos,[protect,trust,confidence,sharper])
@@ -833,6 +850,43 @@ def lk_mix(k,s):
     dy=k.read(half,k.op('add',i,QN))
     sym=[k.fs(f(0),dx),k.fs(f(0),dy),dx,dy]
     k.store_vector(s['outputs'][0],i,[k.lerp(a,b,t) for a,b in zip(q_flow(k,x,y),sym)])
+    if s['edge_history']:
+        aa=k.tex('a4',x,y,mask=7)
+        bb=k.tex('b4',x,y)
+        la=k.gray([k.channel(aa,c) for c in range(3)])
+        mask=k.channel(q_sample(k,'mask',x,y,mask=1),0)
+        k.store_vector(s['outputs'][1],i,[la,k.channel(bb,3),mask,f(0)])
+
+def guided(k,x,y):
+    # Quarter-grid centres share the same origin as the bilinear sampler.
+    qx=k.fs(k.fm(k.cf(x),f(.25)),f(.375))
+    qy=k.fs(k.fm(k.cf(y),f(.25)),f(.375))
+    ox,oy=k.fn('floor',qx),k.fn('floor',qy)
+    fx,fy=k.fs(qx,ox),k.fs(qy,oy)
+    ix=k.cast('fptosi',ox,'float','i32')
+    iy=k.cast('fptosi',oy,'float','i32')
+    def native(name):
+        rgb=k.tex(name,x,y,mask=7)
+        return k.gray([k.channel(rgb,c) for c in range(3)])
+    la,lb=native('a'),native('b')
+    def tap(i,a):
+        sx,sy=k.op('and',i,1),k.op('lshr',i,1)
+        px=k.clip(k.op('add',ix,sx),0,QW-1)
+        py=k.clip(k.op('add',iy,sy),0,QH-1)
+        guide=k.tex('edge_guide',px,py,mask=7)
+        d_a=k.fn('fabs',k.fs(la,k.channel(guide,0)))
+        d_b=k.fn('fabs',k.fs(lb,k.channel(guide,1)))
+        radial=k.fn('exp2',k.fm(k.fa(d_a,d_b),f(-13)))
+        wx=k.sel(k.compare('eq',sx,0),k.fs(f(1),fx),fx)
+        wy=k.sel(k.compare('eq',sy,0),k.fs(f(1),fy),fy)
+        w=k.fm(k.fm(wx,wy),radial)
+        field=k.tex('corrected',px,py)
+        values=[k.channel(field,c) for c in range(4)]+[k.channel(guide,2)]
+        return [k.fa(v,k.fm(w,t)) for v,t in zip(a,values)]+[k.fa(a[-1],w)]
+    weights=k.accumulate('guided_mix',4,[f(0)]*6,tap)
+    norm=k.v(f'call float @llvm.maxnum.f32(float {weights[-1]},float {f(1e-8)})')
+    inv=k.fn('amdgcn.rcp',norm)
+    return [k.fm(a,inv) for a in weights[:5]]
 
 def gather(k,s):
     _,x,y=k.init(FULL_W,FULL_H)
@@ -851,11 +905,30 @@ def gather(k,s):
     support=k.tex('hud',u,v,True,15 if steady else 1)
     protect=k.channel(support,0)
     d=[k.channel(field,c) for c in range(4)]
+    infer_label='infer'
+    if s['edge_history']:
+        def maximum(a,b):
+            return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
+        da,db,dc,dd=[k.fn('fabs',v) for v in d]
+        extent=maximum(maximum(da,db),maximum(dc,dd))
+        stationary=maximum(k.channel(support,1),k.channel(support,2))
+        motion=k.clampf(k.fm(k.fs(extent,f(.80)),f(1/.65)),0,1)
+        support_edge=k.clampf(k.fm(k.fs(stationary,f(.075)),f(1/.25)),0,1)
+        strength=k.fm(motion,support_edge)
+        active=k.compare('ogt',strength,f(0),'float')
+        k.e(f'  br i1 {active},label %edge_guided,label %edge_done')
+        k.e('edge_guided:')
+        values=[k.lerp(a,b,strength) for a,b in zip([*d,mask],guided(k,x,y))]
+        k.e('  br label %edge_done')
+        k.e('edge_done:')
+        res=[k.v(f'phi float [{a},%infer],[{b},%guided_mix_done]') for a,b in zip([*d,mask],values)]
+        d,mask=res[:4],res[4]
+        infer_label='edge_done'
     au=k.fa(u,k.fm(d[0],f(1/QW)))
     av=k.fa(v,k.fm(d[1],f(1/QH)))
     bu=k.fa(u,k.fm(d[2],f(1/QW)))
     bv=k.fa(v,k.fm(d[3],f(1/QH)))
-    sample_label='infer'
+    sample_label=infer_label
     if steady:
         def ramp(dx,dy):
             x=k.fn('fabs',dx)
@@ -885,9 +958,9 @@ def gather(k,s):
         recheck=k.clampf(k.fm(k.fs(f(.18),total),f(1/.18)),0,1)
         k.e('  br label %sample')
         k.e('sample:')
-        w_a=k.v(f'phi float [{mask},%infer],[{na},%owners]')
-        w_b=k.v(f'phi float [{inverse_mask},%infer],[{nb},%owners]')
-        fallback=k.v(f'phi float [{f(0)},%infer],[{recheck},%owners]')
+        w_a=k.v(f'phi float [{mask},%{infer_label}],[{na},%owners]')
+        w_b=k.v(f'phi float [{inverse_mask},%{infer_label}],[{nb},%owners]')
+        fallback=k.v(f'phi float [{f(0)},%{infer_label}],[{recheck},%owners]')
         sample_label='sample'
     a=k.tex('a',au,av,True,7)
     b=k.tex('b',bu,bv,True,7)

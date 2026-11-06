@@ -86,6 +86,7 @@ static int canvas_setup(void)
            CV_COUNT, g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES, CV_POOL_BYTES,
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
         if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active (RGB + structure)\n");
+        if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
     }
     return 1;
 }
@@ -191,6 +192,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     canvas_float_texture(t + 80, pool + CV_GA4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 88, pool + CV_GB4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 96, pool + CV_CORRECTED_FLOW_OFFSET, 480u, 270u, 480u, 14u);
+    if (CV_EDGE_HISTORY) canvas_float_texture(t + 104, pool + CV_GUIDE_OFFSET, 480u, 270u, 480u, 12u);
     t[56] = 2u | (2u << 3) | (2u << 6);   // normalized UV: every canvas sample passes [0,1] coordinates
     t[57] = 0; t[58] = (1u << 20) | (1u << 22); t[59] = 0;
     t[60] = (uint32_t)(cold || hitch);
