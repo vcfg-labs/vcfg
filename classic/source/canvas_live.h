@@ -69,6 +69,39 @@ static int canvas_depth_plausible(const uint8_t *buf)
     return nz >= 8u && nd >= 3u;
 }
 #endif
+#ifndef CV_MV_FG
+#define CV_MV_FG 0u
+#endif
+#if CV_MV_FG && !CV_DEPTH_FG
+#error "mv_fg needs the depth_fg passes (build.py --depth-fg --mv-fg)"
+#endif
+#if CV_MV_FG
+/* mv_fg (gv_mvfg_target): in mv mode the DCB dispatches cv_mv_order (box8 .. hud, depth_near, gmv_clear / splat /
+   resolve / post, gather, retain): the game's vectors replace the net, LK, depth_mbs and zero_q. mv mode needs the
+   velocity target, the game's depth read this frame and no failed check: gmv_resolve writes a photometric check on 64
+   cells (gmv_stats), canvas_harvest compares |A(x+fA) - B(x+fB)| with |A - B| where the cells move; 15 failed frames
+   in a row -> gv_mvfg_invalid (rescan), after 3 of those the title runs without vectors for the session. */
+static uint32_t cv_mv_pend, cv_mv_prev, cv_mv_bad, cv_mv_drops, cv_mv_off, cv_mv_logged;
+static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
+static uint64_t cv_mv_addr_log;
+
+/* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
+static int canvas_mv_check(const float *st)
+{
+    float sv = 0.f, s0 = 0.f;
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        float ev = st[4u * j], e0 = st[4u * j + 1u], mag = st[4u * j + 2u], m = st[4u * j + 3u];
+        if (!(ev >= 0.f && ev <= 4.f && e0 >= 0.f && e0 <= 4.f && mag >= 0.f && mag <= 300.f && m >= 0.f && m <= 1.f))
+            return -1;
+        if (mag >= .5f && m > .25f && m < .75f) { sv += ev; s0 += e0; n++; }
+    }
+    if (n < 8u || s0 < .02f * (float)n) return 0;
+    return sv <= .75f * s0 ? 1 : -1;
+}
+#endif
+static const uint8_t *cv_pend_order;
+static uint32_t cv_pend_count = CV_COUNT, cv_pend_wait = CV_WAIT_PASS;
 
 static int canvas_release_blocked(void)
 {
@@ -133,6 +166,11 @@ static int canvas_setup(void)
         if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
         if (CV_DEPTH_FG) lg("CANVAS: depth_fg passes built in (depth_near, depth_mbs); %s\n",
                             gv_zfg_on() ? "this title is listed in depth_fg" : "title not in depth_fg: passes exit at once");
+#if CV_MV_FG
+        lg("CANVAS: mv_fg passes built in (gmv_clear, gmv_splat, gmv_resolve, gmv_post); %s\n",
+           gv_mvfg_on() ? "this title is listed in mv_fg: game vectors replace the net when the target is found"
+                        : "title not in mv_fg: never dispatched");
+#endif
         lg("CANVAS: quarter-grid zero-motion candidate (stillness evidence, 5x5 opening) active\n");
     }
     return 1;
@@ -159,13 +197,15 @@ static void canvas_harvest(void)
 {
     if (!cv_pending_seq || !cv_label || *cv_label != cv_pending_seq) return;
     volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
-    if (t[CV_COUNT] <= t[0]) return;
+    /* stamp k + 1 follows the k-th dispatched pass (cv_pend_order[k], or pass k) */
+    if (t[cv_pend_count] <= t[0]) return;
     uint64_t before_gather = t[CV_COUNT + 1u];
-    uint64_t fence = before_gather > t[CV_WAIT_PASS] ? before_gather - t[CV_WAIT_PASS] : 0;
+    uint64_t fence = before_gather > t[cv_pend_wait] ? before_gather - t[cv_pend_wait] : 0;
     cv_fence_ticks += fence;
-    for (uint32_t i = 0; i < CV_COUNT; ++i) {
-        uint64_t start = i == CV_WAIT_PASS ? before_gather : t[i];
-        if (t[i + 1] >= start) cv_pass_ticks[i] += t[i + 1] - start;
+    for (uint32_t k = 0; k < cv_pend_count; ++k) {
+        uint32_t i = cv_pend_order ? cv_pend_order[k] : k;
+        uint64_t start = k == cv_pend_wait ? before_gather : t[k];
+        if (t[k + 1] >= start) cv_pass_ticks[i] += t[k + 1] - start;
     }
     if (!cv_samples) {
         cv_first_cpu = cv_cpu;
@@ -189,6 +229,25 @@ static void canvas_harvest(void)
     }
 #endif
     float reason = *(volatile float *)(g_work + CV_RESET_OFFSET);
+#if CV_MV_FG
+    if (cv_mv_pend && reason == 0.f) {
+        int r = canvas_mv_check((const float *)(g_work + CV_GMV_STATS_OFFSET));
+        if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; }
+        else if (r == 0) cv_mvn_neutral++;
+        else {
+            cv_mvn_bad++;
+            if (++cv_mv_bad == 15u) {
+                cv_mv_bad = 0;
+                if (++cv_mv_drops >= 3u) {
+                    cv_mv_off = 1;
+                    lg("CANVAS: game vectors failed the check 3 times: FG without game vectors for this session\n");
+                } else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
+                gv_mvfg_invalid();
+            }
+        }
+    }
+    cv_mv_pend = 0;
+#endif
     if (reason != 0.f) {
         cv_copies++;
         cv_last_dt = 0;
@@ -208,7 +267,13 @@ static void canvas_harvest(void)
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
     lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
        total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
-       (double)cv_pass_ticks[CV_COUNT - 1u] / scale, cv_samples, cv_copies);
+       (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies);
+#if CV_MV_FG
+    if (cv_mvn_used || cv_mvn_bad)
+        lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
+           cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_samples - cv_mvn_used, cv_samples);
+    cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
+#endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
         lg("CANVAS: game depth %u frames read, %u used by depth_mbs, %u implausible (of %u)\n", cv_zn_read, cv_zn_used,
@@ -290,6 +355,32 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         cv_zn_read++; cv_zn_used += zuse;
     }
 #endif
+#if CV_MV_FG
+    uint32_t mvmode = 0, mbytes = 0, mgen = 0;
+    uint64_t maddr = 0;
+    float mscale = 1.f;
+    uint32_t *gf = t + CV_GTABLE / 4u;
+    gf[0] = gf[1] = gf[2] = gf[3] = 0;
+    if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
+        mvmode = 1;
+        gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
+        make_v(t + (CV_GTABLE + 64u) / 4u, pool + CV_GMV_KEY_OFFSET, CV_GMV_KEY_BYTES);
+        make_v(t + (CV_GTABLE + 80u) / 4u, pool + CV_GMV_VEC_OFFSET, CV_GMV_VEC_BYTES);
+        make_v(t + (CV_GTABLE + 96u) / 4u, pool + CV_GMV_MASK_OFFSET, CV_GMV_MASK_BYTES);
+        make_v(t + (CV_GTABLE + 112u) / 4u, pool + CV_GMV_STATS_OFFSET, CV_GMV_STATS_BYTES);
+        /* the gather's mask (weight of A) comes from gmv_resolve on the quarter grid */
+        canvas_float_texture(t + 40, pool + CV_GMV_MASK_OFFSET, 480u, 270u, 480u, 4u);
+        if (maddr != cv_mv_addr_log || !cv_mv_logged) {
+            lg("CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
+               (unsigned long long)maddr, mbytes, (double)mscale);
+            cv_mv_addr_log = maddr; cv_mv_logged = 1;
+        }
+        cv_mvn_used++;
+    } else if (cv_mv_prev) {
+        t[60] = t[61] = 1u;   /* back to the net: one real B (zero_q evidence reset), encode_0 sees A again */
+        lg("CANVAS: game vectors not available this frame (depth %u): own flow\n", zread);
+    }
+#endif
 
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint64_t label = (uint64_t)(uintptr_t)(slotb + 0x900u);
@@ -310,6 +401,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         *p++ = (uint32_t)(zaddr >> 8); *p++ = (uint32_t)(zaddr >> 40); *p++ = 0x0au;
     }
 #endif
+#if CV_MV_FG
+    if (mvmode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (mbytes + 255u) >> 8; *p++ = 0;
+        *p++ = (uint32_t)(maddr >> 8); *p++ = (uint32_t)(maddr >> 40); *p++ = 0x0au;
+    }
+#endif
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
@@ -317,8 +414,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
     p = canvas_stamp(p, ts, 1, 0);
     uint64_t gb = pool + CV_CODE_OFFSET;  /* SET_PASS adds the compiled code offset. */
-    for (uint32_t i = 0; i < CV_COUNT; ++i) {
-        if (i == CV_WAIT_PASS) {
+    const uint8_t *order = NULL;
+    uint32_t count = CV_COUNT, wait = CV_WAIT_PASS;
+#if CV_MV_FG
+    count = CV_BASE_COUNT;   /* the gmv passes only in mv mode */
+    if (mvmode) { order = cv_mv_order; count = CV_MV_COUNT; wait = CV_MV_WAIT; }
+#endif
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t i = order ? order[k] : k;
+        if (k == wait) {
             int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);
             if (status != 0) {
                 lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)status);
@@ -331,7 +435,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         SET_PASS(cv_pass[i].offset, cv_pass[i].r1, cv_pass[i].r2);
         *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[i].gx; *p++ = cv_pass[i].gy; *p++ = 1; *p++ = 1;
         PASS_BARRIER();
-        p = canvas_stamp(p, ts + (i + 1u) * 8u, 1, 0);
+        p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
     p = canvas_stamp(p, label, 0, seq);
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13u; *p++ = (uint32_t)label; *p++ = (uint32_t)(label >> 32);
@@ -349,6 +453,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_route = route;
     cv_last_handle = (uint32_t)handle;
     cv_last_dt = dt_us;
+    cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
+#if CV_MV_FG
+    cv_mv_pend = mvmode; cv_mv_prev = mvmode;
+#endif
 #if CV_DEPTH_FG
     cv_zpend_read = zread; cv_zpend_slot = zslot; cv_zpend_gen = zgen;
     if (zread) cv_zpar ^= 1u;   /* this frame's B depth is the next frame's A */

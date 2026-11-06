@@ -29,6 +29,7 @@ def run():
 extern int printf(const char *,...);
 extern void *memset(void *,int,size_t);
 extern void *memcpy(void *,const void *,size_t);
+extern int strcmp(const char *,const char *);
 static uint32_t g_t_dfmt=10u;
 static int g_t_is_neo, g_t6_bit_override=-1, g_is_neo, g_mem_hibernating;
 static int g_canvas_mode=1, fail_wait=0;
@@ -62,6 +63,14 @@ static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, int *rev, 
 }
 static int zfg_invalid_calls=0;
 static void gv_zfg_invalid(void) { zfg_invalid_calls++; }
+static int mvfg_mode=0, mvfg_invalid_calls=0;
+static int gv_mvfg_on(void) { return mvfg_mode; }
+static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t *gen, float *scale) {
+    if (!mvfg_mode) return 0;
+    for (unsigned i=0;i<8;i++) t[i]=0x6b000000u+i;
+    *a=0x8c2610000ull; *bytes=1920u*1088u*4u; *gen=4; *scale=1.f; return 1;
+}
+static void gv_mvfg_invalid(void) { mvfg_invalid_calls++; mvfg_mode=0; }
 static int32_t insert_wait_flip_done(uint32_t *p,unsigned n,int32_t handle,uint32_t idx) {
     if (fail_wait || n!=7 || handle!=1 || idx!=15) return -1;
     wait_packet=p;
@@ -72,6 +81,9 @@ static int32_t insert_wait_flip_done(uint32_t *p,unsigned n,int32_t handle,uint3
 '''
     checks=r'''
 #include "canvas_live.h"
+#ifndef CV_BASE_COUNT
+#define CV_BASE_COUNT CV_COUNT
+#endif
 #define CHECK(x) do { if (!(x)) { printf("canvas check line %d failed\n",__LINE__); return __LINE__; } } while (0)
 static void finish(uint32_t seq, float reset) {
     volatile uint64_t *t=(volatile uint64_t *)(cv_ctl+cv_pending_slot*CV_SLOT_BYTES+CV_STAMPS);
@@ -100,13 +112,13 @@ int main(void) {
         CHECK((header>>30)==3);
         if (dcb+off==wait_packet) CHECK(dispatched==CV_WAIT_PASS);
         if (op==0x15u) {
-            CHECK(dispatched<CV_COUNT);
+            CHECK(dispatched<CV_BASE_COUNT);
             CHECK(dcb[off+1]==cv_pass[dispatched].gx && dcb[off+2]==cv_pass[dispatched].gy);
             dispatched++;
         }
         off+=((header>>16)&0x3fffu)+2u;
     }
-    CHECK(off==n-64 && dispatched==CV_COUNT);
+    CHECK(off==n-64 && dispatched==CV_BASE_COUNT);
     CHECK(!canvas_build(&dcb,b,mid,1920,8,1,2,33333,1,1,15,tail));
     finish(1,3.f);
     CHECK(!canvas_release_blocked());
@@ -153,6 +165,59 @@ int main(void) {
         CHECK(k2 && zt[0]==0 && zt[1]==0);
         for (uint32_t o=0;o+1<k2;o++) CHECK(!(d2[o]==PKT3(0x46,1,0) && d2[o+1]==0x2Cu));
         finish(12,0.f);
+    }
+#endif
+#if CV_MV_FG
+    {   /* mv_fg: mv mode only with the target and depth; cv_mv_order dispatched, the wait before the gather, the CB
+           flush over the target, gflags / T# / mask; 15 failed checks -> invalid; back to the net -> t[60] = t[61] = 1 */
+        zfg_mode=1; mvfg_mode=1;
+        uint32_t *d3=0, k3=canvas_build(&d3,b,mid,1920,8,0,20,33333,1,1,15,tail);
+        CHECK(k3);
+        uint32_t *g=(uint32_t *)ctl+CV_GTABLE/4u;
+        float sc; memcpy(&sc,&g[2],4);
+        CHECK(g[0]==1 && sc==1.f && g[8]==0x6b000000u);
+        CHECK(g[16]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_KEY_OFFSET) && g[18]==CV_GMV_KEY_BYTES);
+        CHECK(g[28]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_STATS_OFFSET));
+        CHECK(((uint32_t *)ctl)[40]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_GMV_MASK_OFFSET)>>8));
+        uint32_t nd=0, o3=0, cbflush=0;
+        while (o3<k3-64u) {
+            uint32_t header=d3[o3], op=(header>>8)&255u;
+            if (d3+o3==wait_packet) CHECK(nd==CV_MV_WAIT);
+            if (op==0x58u && d3[o3+1]==0x86007FC0u && d3[o3+4]==(uint32_t)(0x8c2610000ull>>8)) cbflush=1;
+            if (op==0x15u) {
+                CHECK(nd<CV_MV_COUNT);
+                uint32_t i=cv_mv_order[nd];
+                CHECK(d3[o3+1]==cv_pass[i].gx && d3[o3+2]==cv_pass[i].gy);
+                nd++;
+            }
+            o3+=((header>>16)&0x3fffu)+2u;
+        }
+        CHECK(nd==CV_MV_COUNT && cbflush);
+        CHECK(!strcmp(cv_pass[cv_mv_order[CV_MV_WAIT]].name,"screen_gather"));
+        CHECK(!strcmp(cv_pass[cv_mv_order[CV_MV_WAIT-1u]].name,"gmv_post"));
+        CHECK(cv_mvn_used==1);
+        /* failing photometric check (vectors no better than zero motion) on every frame */
+        float *st=(float *)(g_work+CV_GMV_STATS_OFFSET);
+        uint32_t seq=20;
+        for (unsigned f=0;f<15u;f++) {
+            for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
+            finish(seq,0.f);
+            seq++;
+            CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+        }
+        CHECK(mvfg_invalid_calls==1 && !mvfg_mode);
+        uint32_t *t5=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
+        CHECK(t5[60]==1 && t5[61]==1 && t5[CV_GTABLE/4u]==0);
+        /* good check resets the counter */
+        CHECK(canvas_mv_check(st)==-1);
+        for (unsigned j=0;j<64u;j++) { st[4*j]=.02f; st[4*j+1]=.1f; }
+        CHECK(canvas_mv_check(st)==1);
+        for (unsigned j=0;j<64u;j++) st[4*j+2]=0.f;
+        CHECK(canvas_mv_check(st)==0);
+        st[0]=0.f/0.f;
+        CHECK(canvas_mv_check(st)==-1);
+        finish(seq,0.f);
+        zfg_mode=0;
     }
 #endif
     canvas_close();
