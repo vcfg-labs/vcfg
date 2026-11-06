@@ -26,7 +26,7 @@ class Buffer:
     def size(self):
         return self.count*self.itemsize
 
-def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False, depth=None):
+def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False, depth=None, mv=False):
     buffers={}
     steps=[]
     def tensor(name,shape,itemsize=4):
@@ -153,6 +153,13 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     if credit:
         buffers[credit].first=0
         buffers[credit].last=len(steps)
+    if mv:
+        # mv_fg (classic/canvas/gmv.py): appended after everything else, so every other pass keeps its index, code
+        # offset and buffers; the runtime dispatches them (after depth_near) only in mv mode. Their own buffers live
+        # in pool bytes of the passes mv mode skips (build.py places them), nothing is declared here.
+        assert depth is not None
+        for name in ('gmv_clear','gmv_splat','gmv_resolve','gmv_post'):
+            step(name,name,[],[],edge_history=edge_history)
     return buffers,steps
 
 def allocate(buffers):

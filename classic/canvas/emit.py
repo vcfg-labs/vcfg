@@ -208,7 +208,7 @@ class IR:
     def finish(self):
         size=getattr(self,'lds_floats',720)
         lds=f'@norms = internal addrspace(3) global [{size} x float] undef, align 16\n' if getattr(self,'lds',False) else ''
-        return ('; user_sgprs=2\n; tgid_y=1\n'+DECLS+lds+
+        return ('; user_sgprs=2\n; tgid_y=1\n'+DECLS+getattr(self,'decls','')+lds+
             'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
             '\n'.join(self.entry+self.code)+
             '\n  br label %exit\nexit:\n  ret void\n}\n!0 = !{}\n'+

@@ -23,6 +23,8 @@ import numpy as np
 from emit import IR,EMITTERS,BUFFER_BASE
 from depth import EMITTERS as DEPTH_EMITTERS
 EMITTERS.update(DEPTH_EMITTERS)
+import gmv as GMV
+EMITTERS.update(GMV.EMITTERS)
 from graph import Buffer,make_graph,allocate
 
 HERE=Path(__file__).resolve().parent
@@ -176,6 +178,44 @@ def check_disjoint(buffers,steps):
 
 def round64(size):return (size+0xffff)&~0xffff
 
+GMV_SIZES=(('gmv_key',270*480*4),('gmv_vec',270*480*8),('gmv_mask',270*480*4),('gmv_stats',64*16))
+
+def mv_order(steps):
+    """pass indices the runtime dispatches in mv mode: the kept passes in schedule order, the gmv passes after
+    depth_near, then the gather and retain"""
+    names=[s['name'] for s in steps]
+    order=[i for i,n in enumerate(names) if n in GMV.KEEP]
+    assert names[order[-1]]=='depth_near',names[order[-1]]
+    order+=[names.index(n) for n in GMV.PASSES]+[names.index(n) for n in GMV.TAIL]
+    return order
+
+def place_gmv(buffers,steps,work):
+    """gmv buffers in work-region bytes no buffer of an mv-mode pass (or a persistent one) uses"""
+    order=mv_order(steps)
+    live=set()
+    for i in order:
+        live.update(steps[i]['inputs']); live.update(steps[i]['outputs'])
+    live.update(n for n,b in buffers.items() if b.first==0 and b.last>=len(steps)-len(GMV.PASSES))
+    live.update(('corrected_flow','zero_weight','edge_guide4','a4','b4','reset_flag','protect4'))
+    live&=set(buffers)
+    used=[(buffers[n].offset,buffers[n].offset+buffers[n].size) for n in live if buffers[n].offset<work]
+    out={}
+    for n,b in sorted(GMV_SIZES,key=lambda v:-v[1]):      # first fit, largest first
+        at=0
+        for lo,hi in sorted(used):
+            if at+b<=lo:
+                break
+            at=max(at,(hi+255)&~255)
+        assert at+b<=work,('no room for the gmv buffers',n,at,b,work)
+        out[n]=(at,b)
+        used.append((at,at+b))
+    out={n:out[n] for n,_ in GMV_SIZES}
+    for n in live:
+        o,e=buffers[n].offset,buffers[n].offset+buffers[n].size
+        for g,(go,gb) in out.items():
+            assert e<=go or go+gb<=o,(n,g)
+    return out
+
 def build(args):
     widths=(192,128,96,64,24)
     residuals=(8,8,8,8,8)
@@ -196,7 +236,9 @@ def build(args):
         # guard picked on tools/depth_eval (zmbs.py): see the work-zfg commit message
         depth=dict(K=args.depth_k,M=args.depth_m,NW=(args.depth_nw0,args.depth_nw1) if args.depth_nw0>0 else None,
                    win=args.depth_win,step=args.depth_step)
-    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history,depth)
+    if args.mv_fg and depth is None:
+        raise ValueError('--mv-fg requires --depth-fg')
+    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history,depth,args.mv_fg)
     work=allocate(buffers)
     check_disjoint(buffers,steps)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
@@ -217,6 +259,16 @@ def build(args):
         for s in steps:
             if s['kind'] in ('depth_near','depth_mbs'):
                 s.update(zflags=zflags,ztex=ztex)
+    gmv=None
+    if args.mv_fg:
+        # after the depth descriptors (every other pass keeps its table offsets): gflags 16 B, velocity T# 32 B at +32,
+        # V#s of gmv_key / gmv_vec / gmv_mask / gmv_stats at +64
+        gtable=(table+31)&~31
+        table=gtable+128
+        for s in steps:
+            if s['kind'].startswith('gmv_'):
+                s['gtable']=gtable
+        gmv=place_gmv(buffers,steps,work)
     assert table<=4096
     out=args.out
     out.mkdir(parents=True,exist_ok=True)
@@ -279,6 +331,13 @@ def build(args):
              f'#define CV_DEPTH_A_OFFSET {buffers["depth_a"].offset}u',f'#define CV_DEPTH_B_OFFSET {buffers["depth_b"].offset}u',
              f'#define CV_DEPTH_BYTES {buffers["depth_a"].size}u']
             if depth is not None else []),
+          *([f'#define CV_MV_FG 1u',f'#define CV_GTABLE {gtable}u',f'#define CV_BASE_COUNT {len(steps)-len(GMV.PASSES)}u',
+             *[f'#define CV_{n.upper()}_OFFSET {o}u' for n,(o,_) in gmv.items()],
+             *[f'#define CV_{n.upper()}_BYTES {b}u' for n,(_,b) in gmv.items()],
+             f'#define CV_MV_COUNT {len(mv_order(steps))}u',
+             f'#define CV_MV_WAIT {mv_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="gather"))}u',
+             'static const uint8_t cv_mv_order[] = { '+', '.join(str(i) for i in mv_order(steps))+' };']
+            if gmv is not None else []),
           'static const struct { uint32_t offset, bytes; } cv_buffer[] = {']
     plan += [f'    {{ {v.offset}u, {v.size}u }}, /* {n} */' for n,v in buffers.items()]
     plan += ['};','static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {']
@@ -314,4 +373,5 @@ if __name__=='__main__':
     p.add_argument('--depth-nw1',type=float,default=0.0)
     p.add_argument('--depth-win',type=int,default=1)
     p.add_argument('--depth-step',type=int,default=4)
+    p.add_argument('--mv-fg',action='store_true',help='game motion vector passes (gmv_*), dispatched only in mv mode')
     build(p.parse_args())
