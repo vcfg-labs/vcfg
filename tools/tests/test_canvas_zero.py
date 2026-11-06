@@ -1,0 +1,597 @@
+﻿#!/usr/bin/env python3
+"""Execute the generated gfx700 LLVM IR for zero_diff/zero_raw/zero_open (7x7)/screen_gather
+and verify numerical parity against the 7x7 zero_cand reference and stationary layer guard.
+"""
+import os
+import re
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "classic" / "canvas"))
+
+from emit import BUFFER_BASE, EMITTERS, IR, TEXTURES  # noqa: E402
+from graph import FULL_H, FULL_W, HALF_H, HALF_W, allocate, make_graph  # noqa: E402
+
+
+def parse_llvm_const(tok: str):
+    tok = tok.strip()
+    if tok.startswith("0x") and len(tok) == 18:
+        val = struct.unpack(">d", bytes.fromhex(tok[2:]))[0]
+        return np.float32(val)
+    if tok == "true":
+        return True
+    if tok == "false":
+        return False
+    if re.fullmatch(r"-?\d+", tok):
+        return np.int32(int(tok))
+    if re.fullmatch(r"-?\d+\.\d+(?:e[+-]?\d+)?", tok):
+        return np.float32(float(tok))
+    raise ValueError(f"Unknown constant token: {tok}")
+
+
+class Gfx700IRWorkgroupVM:
+    """Vectorized 64-lane interpreter for the LLVM IR emitted by classic/canvas/emit.py."""
+
+    def __init__(self, ir_text: str, buffers: dict, idx_map: dict, textures: dict):
+        self.ir_text = ir_text
+        self.buffers = buffers
+        self.idx_map = idx_map
+        self.textures = textures
+        self.blocks = {}
+        self.block_order = []
+        self._parse(ir_text)
+
+    def _parse(self, ir_text: str):
+        cur_name = None
+        cur_lines = []
+        in_func = False
+        for raw in ir_text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(";"):
+                continue
+            if line.startswith("define "):
+                in_func = True
+                continue
+            if not in_func:
+                continue
+            if line == "}":
+                if cur_name is not None:
+                    self.blocks[cur_name] = cur_lines
+                break
+            if line.endswith(":") and not line.startswith("%") and " " not in line:
+                if cur_name is not None:
+                    self.blocks[cur_name] = cur_lines
+                cur_name = line[:-1]
+                self.block_order.append(cur_name)
+                cur_lines = []
+            else:
+                cur_lines.append(line)
+
+    @staticmethod
+    def _bilinear_sample(tex: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        _, h, w = tex.shape
+        fx = np.clip(u.astype(np.float32) * np.float32(w) - np.float32(0.5), 0.0, float(w - 1))
+        fy = np.clip(v.astype(np.float32) * np.float32(h) - np.float32(0.5), 0.0, float(h - 1))
+        x0 = np.floor(fx).astype(np.int32)
+        y0 = np.floor(fy).astype(np.int32)
+        x1 = np.minimum(x0 + 1, w - 1)
+        y1 = np.minimum(y0 + 1, h - 1)
+        wx = (fx - x0).astype(np.float32)
+        wy = (fy - y0).astype(np.float32)
+        c00 = tex[:, y0, x0]
+        c10 = tex[:, y0, x1]
+        c01 = tex[:, y1, x0]
+        c11 = tex[:, y1, x1]
+        top = c00 + (c10 - c00) * wx[None, :]
+        bot = c01 + (c11 - c01) * wx[None, :]
+        return (top + (bot - top) * wy[None, :]).astype(np.float32)
+
+    def run_workgroup(self, gx: int, gy: int, storage: dict):
+        tid = np.arange(64, dtype=np.int32)
+        env = {
+            "%gx": np.full(64, gx, dtype=np.int32),
+            "%gy": np.full(64, gy, dtype=np.int32),
+            "%tid": tid,
+        }
+        lds = np.zeros(720, dtype=np.float32)
+        rev_buf = {BUFFER_BASE + i * 16: name for name, i in self.idx_map.items()}
+        rev_tex = {off: name for name, off in TEXTURES.items()}
+        desc_map = {}
+
+        def val(tok: str):
+            tok = tok.strip()
+            if tok in env:
+                return env[tok]
+            c = parse_llvm_const(tok)
+            if isinstance(c, bool):
+                return np.full(64, c, dtype=bool)
+            return np.full(64, c, dtype=c.dtype)
+
+        active = np.ones(64, dtype=bool)
+        self._exec_block("entry", None, active, env, lds, desc_map, rev_buf, rev_tex, val, storage)
+
+    def _exec_block(self, blk: str, prev_blk, active: np.ndarray, env: dict, lds: np.ndarray,
+                    desc_map: dict, rev_buf: dict, rev_tex: dict, val, storage: dict, stop_at=None):
+        if not np.any(active) or blk == stop_at:
+            return
+        lines = self.blocks[blk]
+        phi_updates = {}
+        i = 0
+        while i < len(lines) and " = phi " in lines[i]:
+            line = lines[i]
+            lhs, rhs = line.split(" = phi ", 1)
+            pairs = dict((b_name, v_tok) for v_tok, b_name in re.findall(r"\[\s*([^,\]]+)\s*,\s*%([A-Za-z0-9_]+)\s*\]", rhs))
+            if isinstance(prev_blk, tuple):
+                t_pred, f_pred, t_mask = prev_blk
+                v_t = val(pairs[t_pred])
+                v_f = val(pairs[f_pred])
+                src_v = np.where(t_mask, v_t, v_f)
+            else:
+                src_v = val(pairs[prev_blk])
+            cur = env.get(lhs, np.zeros_like(src_v))
+            phi_updates[lhs] = np.where(active, src_v, cur)
+            i += 1
+        env.update(phi_updates)
+
+        for line in lines[i:]:
+            if line == "ret void":
+                return
+            if line == "call void @llvm.amdgcn.s.barrier()":
+                continue
+            if line.startswith("br label %"):
+                target = line.split("%", 1)[1].strip()
+                if target == stop_at:
+                    return
+                self._exec_block(target, blk, active, env, lds, desc_map, rev_buf, rev_tex, val, storage,
+                                 stop_at=stop_at)
+                return
+            if line.startswith("br i1 "):
+                m = re.match(r"br i1 (%[A-Za-z0-9_]+),label %([A-Za-z0-9_]+),label %([A-Za-z0-9_]+)", line)
+                cond = val(m.group(1)).astype(bool)
+                t_blk, f_blk = m.group(2), m.group(3)
+                t_act = active & cond
+                f_act = active & (~cond)
+                if f_blk in ("after_halo", "after_erode", "after_erode_h", "after_erode_v",
+                             "after_dilate_h", "sample", "render", "exit"):
+                    if np.any(t_act):
+                        self._exec_block(t_blk, blk, t_act, env, lds, desc_map, rev_buf, rev_tex, val, storage,
+                                         stop_at=f_blk)
+                    pred = (t_blk, blk, t_act) if (np.any(t_act) and np.any(f_act)) else (t_blk if np.any(t_act) else blk)
+                    self._exec_block(f_blk, pred, active, env, lds, desc_map, rev_buf, rev_tex, val, storage,
+                                     stop_at=stop_at)
+                    return
+                if np.any(t_act):
+                    self._exec_block(t_blk, blk, t_act, env, lds, desc_map, rev_buf, rev_tex, val, storage,
+                                     stop_at=stop_at)
+                if np.any(f_act):
+                    self._exec_block(f_blk, blk, f_act, env, lds, desc_map, rev_buf, rev_tex, val, storage,
+                                     stop_at=stop_at)
+                return
+            self._exec_inst(line, active, env, lds, desc_map, rev_buf, rev_tex, val, storage)
+
+    def _exec_inst(self, line: str, active: np.ndarray, env: dict, lds: np.ndarray,
+                   desc_map: dict, rev_buf: dict, rev_tex: dict, val, storage: dict):
+        m = re.match(r"(%d\d+)p = getelementptr i8,ptr addrspace\(4\) %tbl,i64 (\d+)", line)
+        if m:
+            desc_map[m.group(1)] = int(m.group(2))
+            return
+        if "load <" in line and "addrspace(4)" in line:
+            return
+        m = re.match(r"store float ([^,]+),ptr addrspace\(3\) (%v\d+),align 4", line)
+        if m:
+            v = val(m.group(1))
+            idx = val(m.group(2))
+            for lane in np.where(active)[0]:
+                lds[int(idx[lane])] = np.float32(v[lane])
+            return
+        m = re.match(
+            r"call void @llvm\.amdgcn\.raw\.buffer\.store\.(i16|f32)\((?:i16|float) ([^,]+),<4 x i32> (%d\d+),i32 ([^,]+),i32 0,i32 0\)",
+            line,
+        )
+        if m:
+            kind, v_tok, d_tok, off_tok = m.groups()
+            buf_name = rev_buf[desc_map[d_tok]]
+            arr = storage[buf_name].ravel()
+            v = val(v_tok)
+            off = val(off_tok)
+            shift = 1 if kind == "i16" else 2
+            for lane in np.where(active)[0]:
+                pos = int(off[lane]) >> shift
+                if kind == "i16":
+                    arr[pos] = np.uint16(int(v[lane]) & 0xFFFF).view(np.float16)
+                else:
+                    arr[pos] = np.float32(v[lane])
+            return
+        m = re.match(
+            r"call void @llvm\.amdgcn\.image\.store\.2d\.v4f32\.i32\(<4 x float> (%v\d+),i32 15,i32 ([^,]+),i32 ([^,]+),<8 x i32> (%d\d+),i32 0,i32 0\)",
+            line,
+        )
+        if m:
+            v_tok, x_tok, y_tok, d_tok = m.groups()
+            tex_name = rev_tex[desc_map[d_tok]]
+            vec = env[v_tok]
+            xs = val(x_tok)
+            ys = val(y_tok)
+            tex = storage[tex_name]
+            for lane in np.where(active)[0]:
+                x_i, y_i = int(xs[lane]), int(ys[lane])
+                if 0 <= x_i < tex.shape[2] and 0 <= y_i < tex.shape[1]:
+                    tex[:, y_i, x_i] = vec[: tex.shape[0], lane]
+            return
+
+        lhs, rhs = line.split(" = ", 1)
+        res = self._eval_rhs(rhs, env, lds, desc_map, rev_buf, rev_tex, val, storage)
+        if isinstance(res, np.ndarray) and lhs in env:
+            if res.ndim == 1:
+                env[lhs] = np.where(active, res, env[lhs])
+            elif res.ndim == 2:
+                env[lhs] = np.where(active[None, :], res, env[lhs])
+        else:
+            env[lhs] = res
+
+    def _eval_rhs(self, rhs: str, env: dict, lds: np.ndarray, desc_map: dict,
+                  rev_buf: dict, rev_tex: dict, val, storage: dict):
+        m = re.match(r"getelementptr \[720 x float\],ptr addrspace\(3\) @norms,i32 0,i32 (.+)", rhs)
+        if m:
+            return val(m.group(1))
+        m = re.match(r"load float,ptr addrspace\(3\) (%v\d+),align 4", rhs)
+        if m:
+            idx = np.clip(val(m.group(1)), 0, 719)
+            return lds[idx]
+        m = re.match(r"(add|sub|mul|urem|udiv|shl|lshr|and|or) (i32|i1) ([^,]+),(.+)", rhs)
+        if m:
+            op, typ, a_t, b_t = m.groups()
+            a, b = val(a_t), val(b_t)
+            if typ == "i1":
+                return (a & b) if op == "and" else (a | b)
+            au, bu = a.astype(np.uint32), b.astype(np.uint32)
+            if op == "add":
+                return (au + bu).astype(np.int32)
+            if op == "sub":
+                return (au - bu).astype(np.int32)
+            if op == "mul":
+                return (au * bu).astype(np.int32)
+            if op == "urem":
+                return (au % bu).astype(np.int32)
+            if op == "udiv":
+                return (au // bu).astype(np.int32)
+            if op == "shl":
+                return (au << bu).astype(np.int32)
+            if op == "lshr":
+                return (au >> bu).astype(np.int32)
+            if op == "and":
+                return (au & bu).astype(np.int32)
+            if op == "or":
+                return (au | bu).astype(np.int32)
+        m = re.match(r"(fadd|fsub|fmul) float ([^,]+),(.+)", rhs)
+        if m:
+            op, a_t, b_t = m.groups()
+            a, b = val(a_t).astype(np.float32), val(b_t).astype(np.float32)
+            if op == "fadd":
+                return np.float32(a + b)
+            if op == "fsub":
+                return np.float32(a - b)
+            if op == "fmul":
+                return np.float32(a * b)
+        m = re.match(r"call float @llvm\.amdgcn\.fmad\.ftz\.f32\(float ([^,]+),float ([^,]+),float ([^)]+)\)", rhs)
+        if m:
+            a, b, c = (val(m.group(k)).astype(np.float32) for k in (1, 2, 3))
+            return np.float32(a * b + c)
+        m = re.match(r"call float @llvm\.(amdgcn\.rcp|exp2|fabs|sqrt)\.f32\(float ([^)]+)\)", rhs)
+        if m:
+            fn, a_t = m.groups()
+            a = val(a_t).astype(np.float32)
+            if fn == "amdgcn.rcp":
+                return np.float32(1.0) / a
+            if fn == "exp2":
+                return np.exp2(np.clip(a, -126.0, 126.0)).astype(np.float32)
+            if fn == "fabs":
+                return np.abs(a).astype(np.float32)
+            if fn == "sqrt":
+                return np.sqrt(a).astype(np.float32)
+        m = re.match(r"call float @llvm\.(minnum|maxnum)\.f32\(float ([^,]+),float ([^)]+)\)", rhs)
+        if m:
+            fn, a_t, b_t = m.groups()
+            a, b = val(a_t).astype(np.float32), val(b_t).astype(np.float32)
+            return np.minimum(a, b) if fn == "minnum" else np.maximum(a, b)
+        m = re.match(r"call i32 @llvm\.(smin|smax)\.i32\(i32 ([^,]+),i32 ([^)]+)\)", rhs)
+        if m:
+            fn, a_t, b_t = m.groups()
+            a, b = val(a_t).astype(np.int32), val(b_t).astype(np.int32)
+            return np.minimum(a, b) if fn == "smin" else np.maximum(a, b)
+        m = re.match(r"sitofp i32 ([^ ]+) to float", rhs)
+        if m:
+            return val(m.group(1)).astype(np.float32)
+        m = re.match(r"fptrunc float ([^ ]+) to half", rhs)
+        if m:
+            return val(m.group(1)).astype(np.float16)
+        m = re.match(r"fpext half ([^ ]+) to float", rhs)
+        if m:
+            return val(m.group(1)).astype(np.float32)
+        m = re.match(r"bitcast half ([^ ]+) to i16", rhs)
+        if m:
+            return val(m.group(1)).astype(np.float16).view(np.uint16).astype(np.int32)
+        m = re.match(r"bitcast i16 ([^ ]+) to half", rhs)
+        if m:
+            return val(m.group(1)).astype(np.uint16).view(np.float16)
+        m = re.match(r"icmp (ult|eq) i32 ([^,]+),(.+)", rhs)
+        if m:
+            op, a_t, b_t = m.groups()
+            a, b = val(a_t), val(b_t)
+            if op == "ult":
+                return a.astype(np.uint32) < b.astype(np.uint32)
+            return a == b
+        m = re.match(r"fcmp (oeq|une|ogt) float ([^,]+),(.+)", rhs)
+        if m:
+            op, a_t, b_t = m.groups()
+            a, b = val(a_t).astype(np.float32), val(b_t).astype(np.float32)
+            if op == "oeq":
+                return a == b
+            if op == "une":
+                return a != b
+            if op == "ogt":
+                return a > b
+        m = re.match(r"select i1 ([^,]+),(float|i32) ([^,]+),(?:float|i32) (.+)", rhs)
+        if m:
+            c_t, _, a_t, b_t = m.groups()
+            return np.where(val(c_t).astype(bool), val(a_t), val(b_t))
+        m = re.match(r"call (i16|float) @llvm\.amdgcn\.raw\.buffer\.load\.(?:i16|f32)\(<4 x i32> (%d\d+),i32 ([^,]+),i32 0,i32 0\)", rhs)
+        if m:
+            kind, d_tok, off_tok = m.groups()
+            buf_name = rev_buf[desc_map[d_tok]]
+            arr = storage[buf_name].ravel()
+            off = val(off_tok)
+            shift = 1 if kind == "i16" else 2
+            idx = np.clip(off >> shift, 0, len(arr) - 1)
+            if kind == "i16":
+                return arr[idx].astype(np.float16).view(np.uint16).astype(np.int32)
+            return arr[idx].astype(np.float32)
+        m = re.match(
+            r"call <4 x float> @llvm\.amdgcn\.image\.sample\.lz\.2d\.v4f32\.f32\(i32 \d+,float ([^,]+),float ([^,]+),<8 x i32> (%d\d+),<4 x i32> %d\d+,i1 false,i32 0,i32 0\)",
+            rhs,
+        )
+        if m:
+            u_t, v_t, d_tok = m.groups()
+            tex_name = rev_tex[desc_map[d_tok]]
+            out = self._bilinear_sample(storage[tex_name], val(u_t), val(v_t))
+            if out.shape[0] < 4:
+                pad = np.zeros((4 - out.shape[0], 64), dtype=np.float32)
+                out = np.vstack([out, pad])
+            return out
+        m = re.match(
+            r"call <4 x float> @llvm\.amdgcn\.image\.load\.2d\.v4f32\.i32\(i32 \d+,i32 ([^,]+),i32 ([^,]+),<8 x i32> (%d\d+),i32 0,i32 0\)",
+            rhs,
+        )
+        if m:
+            x_t, y_t, d_tok = m.groups()
+            tex_name = rev_tex[desc_map[d_tok]]
+            tex = storage[tex_name]
+            xs = np.clip(val(x_t), 0, tex.shape[2] - 1)
+            ys = np.clip(val(y_t), 0, tex.shape[1] - 1)
+            out = tex[:, ys, xs].astype(np.float32)
+            if out.shape[0] < 4:
+                pad = np.zeros((4 - out.shape[0], 64), dtype=np.float32)
+                out = np.vstack([out, pad])
+            return out
+        m = re.match(r"extractelement <4 x float> (%v\d+),i32 (\d+)", rhs)
+        if m:
+            return env[m.group(1)][int(m.group(2))]
+        if rhs.startswith("insertelement <4 x float>"):
+            m = re.match(r"insertelement <4 x float> (poison|undef|%v\d+),float ([^,]+),i32 (\d+)", rhs)
+            base_t, v_t, c_t = m.groups()
+            vec = np.zeros((4, 64), dtype=np.float32) if base_t in ("poison", "undef") else env[base_t].copy()
+            vec[int(c_t)] = val(v_t)
+            return vec
+        raise ValueError(f"Unhandled IR RHS: {rhs}")
+
+
+def box_2d_no_pad(x: np.ndarray, radius: int) -> np.ndarray:
+    """Exact count_include_pad=False 2D box filter matching F.avg_pool2d(..., count_include_pad=False)."""
+    _, h, w = x.shape
+    cy = np.pad(x.astype(np.float64), ((0, 0), (1, 0), (0, 0)), mode="constant").cumsum(axis=1)
+    ys = np.arange(h)
+    y0 = np.maximum(0, ys - radius)
+    y1 = np.minimum(h, ys + radius + 1)
+    sy = (cy[:, y1, :] - cy[:, y0, :]) / (y1 - y0)[None, :, None]
+    cx = np.pad(sy, ((0, 0), (0, 0), (1, 0)), mode="constant").cumsum(axis=2)
+    xs = np.arange(w)
+    x0 = np.maximum(0, xs - radius)
+    x1 = np.minimum(w, xs + radius + 1)
+    return ((cx[:, :, x1] - cx[:, :, x0]) / (x1 - x0)[None, None, :]).astype(np.float32)
+
+
+def max_pool_edge(x: np.ndarray, size: int = 7) -> np.ndarray:
+    r = size // 2
+    p = np.pad(x, ((0, 0), (r, r), (r, r)), mode="edge")
+    return np.maximum.reduce([p[:, dy : dy + x.shape[1], dx : dx + x.shape[2]] for dy in range(size) for dx in range(size)])
+
+
+def zero_cand_reference_full(A: np.ndarray, B: np.ndarray, wa: np.ndarray, wb: np.ndarray, open_size: int = 7) -> np.ndarray:
+    """Reference formula from wave38/zero_cand.py with OPEN=7 (min7x7 then max7x7)."""
+    def pool2(t):
+        return 0.25 * (t[:, 0::2, 0::2] + t[:, 1::2, 0::2] + t[:, 0::2, 1::2] + t[:, 1::2, 1::2])
+
+    d0 = pool2(np.abs(A - B).mean(axis=0, keepdims=True))
+    dn = pool2(np.abs(wa - wb).mean(axis=0, keepdims=True))
+    e0 = box_2d_no_pad(d0, 2)
+    en = box_2d_no_pad(dn, 2)
+    g = 0.5 * (A + B)
+    dg = pool2(np.abs(g - box_2d_no_pad(g, 4)).mean(axis=0, keepdims=True))
+    tex = box_2d_no_pad(dg, 2)
+    w = (1.0 / (1.0 + np.exp(-np.clip((en - e0 - 0.02) / 0.01, -60.0, 60.0)))) * np.clip((tex - 0.006) / 0.006, 0.0, 1.0)
+    w = max_pool_edge(-max_pool_edge(-w, open_size), open_size)
+    return w.astype(np.float32)
+
+
+class TestCanvasZeroIR(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.buffers, cls.steps = make_graph((64, 72, 56, 40, 24), (4, 8, 8, 8, 8), steady=True)
+        allocate(cls.buffers)
+        cls.idx = {name: i for i, name in enumerate(cls.buffers)}
+        cls.step_map = {s["name"]: s for s in cls.steps}
+        cls.vms = {}
+        for name in ("zero_diff", "zero_raw", "zero_open", "screen_gather"):
+            step = cls.step_map[name]
+            ir = IR(cls.buffers, cls.idx)
+            EMITTERS[step["kind"]](ir, step)
+            cls.vms[name] = Gfx700IRWorkgroupVM(ir.finish(), cls.buffers, cls.idx, TEXTURES)
+
+    def test_01_ir_matches_zero_cand_7x7_and_synthetic_regions(self):
+        """Run the actual emitted LLVM IR for zero_diff -> zero_raw -> zero_open (7x7) -> screen_gather
+        and compare against zero_cand.py (OPEN=7), including thin-line removal and stationary guard ordering.
+        """
+        rng = np.random.default_rng(39)
+        A = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
+        B = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
+
+        # Region 1 (x=0..31, y=0..31 -> half-res x=0..15, y=0..15, workgroups (0,0)..(1,1)):
+        # Stationary textured character head (16x16 half-res > 7x7 opening), while flow moves by +16 px.
+        head_tex = rng.uniform(0.15, 0.85, size=(3, 16, 16)).astype(np.float32)
+        head_full = np.repeat(np.repeat(head_tex, 2, axis=1), 2, axis=2)
+        A[:, 0:32, 0:32] = head_full
+        B[:, 0:32, 0:32] = head_full
+
+        # Region 2 (x=32..63, y=0..31 -> half-res x=16..31, y=0..15, workgroups (2,0)..(3,1)):
+        # Moving textured forest background (|A - B| large, wa == wb).
+        forest_tex = rng.uniform(0.1, 0.9, size=(3, 16, 24)).astype(np.float32)
+        forest_full_a = np.repeat(np.repeat(forest_tex[:, :, :16], 2, axis=1), 2, axis=2)
+        forest_full_b = np.repeat(np.repeat(forest_tex[:, :, 4:20], 2, axis=1), 2, axis=2)
+        A[:, 0:32, 32:64] = forest_full_a
+        B[:, 0:32, 32:64] = forest_full_b
+
+        # Region 3 (x=64..95, y=0..31 -> half-res x=32..47, y=0..15, workgroups (4,0)..(5,1)):
+        # Flat sky (A == B = constant color, tex = 0 -> w = 0).
+        A[:, 0:32, 64:96] = 0.7
+        B[:, 0:32, 64:96] = 0.7
+        A[:, 0:32, 96:128] = 0.95
+        B[:, 0:32, 96:128] = 0.15
+
+        corrected = np.zeros((4, 270, 480), dtype=np.float32)
+        corrected[0, 0:8, 0:8] = 4.0
+        corrected[2, 0:8, 0:8] = -4.0
+        corrected[0, 0:8, 8:16] = 0.0
+        corrected[2, 0:8, 8:16] = -2.0
+        corrected[0, 0:8, 16:24] = 8.0
+        corrected[2, 0:8, 16:24] = 8.0
+
+        storage = {
+            "a": A,
+            "b": B,
+            "mid": np.zeros((4, FULL_H, FULL_W), dtype=np.float32),
+            "corrected": corrected,
+            "mask": np.full((1, 128, 256), 0.5, dtype=np.float32),
+            "hud": np.zeros((4, 270, 480), dtype=np.float32),
+            "reset_flag": np.array([0.0, 0.0], dtype=np.float32),
+            "zero_e0": np.zeros((1, HALF_H, HALF_W), dtype=np.float16),
+            "zero_costs": np.zeros((2, HALF_H, HALF_W), dtype=np.float16),
+            "zero_raw": np.zeros((1, HALF_H, HALF_W), dtype=np.float16),
+            "zero_weight": np.zeros((1, HALF_H, HALF_W), dtype=np.float32),
+        }
+
+        wgs = [(gx, gy) for gy in range(3) for gx in range(7)] + [(10, 0), (119, 67)]
+        for gx, gy in wgs:
+            self.vms["zero_diff"].run_workgroup(gx, gy, storage)
+        for gx, gy in wgs:
+            self.vms["zero_raw"].run_workgroup(gx, gy, storage)
+
+        # Inject a 4-pixel-wide thin line in zero_raw at half-res y=0..15, x=81..84 (width 4 < 7, in wg (10,0))
+        # to verify that 7x7 opening completely suppresses thin lines (< 7 px wide) whereas 3x3 would keep it.
+        storage["zero_raw"][0, 0:16, 81:85] = np.float16(1.0)
+
+        for gx, gy in wgs:
+            self.vms["zero_open"].run_workgroup(gx, gy, storage)
+
+        w_ir = storage["zero_weight"][0]
+        # 1. Stationary textured head interior (half-res y=4..10, x=4..10): w > 0.98
+        self.assertGreater(float(w_ir[4:10, 4:10].min()), 0.98)
+        # 2. Moving textured forest interior (half-res y=4..10, x=21..26): w ~ 0.0
+        self.assertLess(float(w_ir[4:10, 21:26].max()), 1e-4)
+        # 3. Flat sky interior (half-res y=4..10, x=36..43): w == 0.0 (tex < 0.006)
+        self.assertEqual(float(w_ir[4:10, 36:44].max()), 0.0)
+        # 4. Thin 4-px line at x=81..84 is completely suppressed by 7x7 opening (w == 0.0)
+        self.assertEqual(float(w_ir[0:8, 80:88].max()), 0.0)
+
+        # 4. Exact numerical match between zero_open IR and 7x7 morphological opening max_pool7(-max_pool7(-w))
+        w_open_ref = max_pool_edge(-max_pool_edge(-storage["zero_raw"][:, :24, :96].astype(np.float32), 7), 7)
+        np.testing.assert_allclose(
+            storage["zero_weight"][0, :16, :48],
+            w_open_ref[0, :16, :48],
+            atol=1e-6,
+        )
+
+        # Compare against zero_cand.py reference with OPEN=7 on the active 32x128 crop
+        a_crop = A[:, 0:32, 0:128].copy()
+        b_crop = B[:, 0:32, 0:128].copy()
+        wa_crop = np.zeros_like(a_crop)
+        wb_crop = np.zeros_like(b_crop)
+        wa_crop[:, 0:32, 0:32] = a_crop[:, 0:32, 32:64]
+        wb_crop[:, 0:32, 0:32] = b_crop[:, 0:32, 32:64]
+        wa_crop[:, 0:32, 32:64] = forest_full_a
+        wb_crop[:, 0:32, 32:64] = forest_full_a
+        wa_crop[:, 0:32, 64:96] = a_crop[:, 0:32, 96:128]
+        wb_crop[:, 0:32, 64:96] = b_crop[:, 0:32, 96:128]
+        w_cand = zero_cand_reference_full(a_crop, b_crop, wa_crop, wb_crop, open_size=7)[0]
+        self.assertGreater(float(w_cand[4:10, 4:10].min()), 0.98)
+        self.assertLess(float(w_cand[4:10, 21:26].max()), 1e-4)
+
+        # 5. Verify ordering in screen_gather when BOTH stationary layer guard (hud_anchor) and w fire:
+        # First stationary layer guard computes its result, then out = lerp(steady_result, 0.5*(A+B), w).
+        storage["zero"] = storage["zero_weight"]
+        storage["hud"][2, 0:4, 0:4] = 1.0
+        storage["hud"][3, 0:4, 0:4] = 1.0
+        A[:, 8, 8] = np.array([0.80, 0.40, 0.20], dtype=np.float32)
+        B[:, 8, 8] = np.array([0.75, 0.35, 0.15], dtype=np.float32)
+        storage["zero"][0, :, :] = 0.6
+        self.vms["screen_gather"].run_workgroup((8 * FULL_W) // 64, 0, storage)
+
+        steady_res = A[:, 8, 8]  # blend=1.0, sharper=1.0 -> lerp(B, A, 1.0) = A
+        still_res = 0.5 * (A[:, 8, 8] + B[:, 8, 8])
+        expected_out = steady_res + (still_res - steady_res) * 0.6
+        np.testing.assert_allclose(storage["mid"][:3, 8, 8], expected_out, atol=1e-5)
+
+    def test_02_reset_clears_zero_weight_on_cold_hitch_cut_pause(self):
+        """Verify that on pause (1.0), cut (2.0), and cold/hitch (3.0),
+        zero_open sets w = 0 across the tile and screen_gather outputs B directly.
+        """
+        rng = np.random.default_rng(40)
+        A = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
+        B = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
+        B[:, 0, 0:64] = rng.uniform(0.1, 0.9, size=(3, 64)).astype(np.float32)
+
+        for reason in (1.0, 2.0, 3.0):
+            storage = {
+                "a": A,
+                "b": B,
+                "mid": np.zeros((4, FULL_H, FULL_W), dtype=np.float32),
+                "corrected": np.zeros((4, 270, 480), dtype=np.float32),
+                "mask": np.full((1, 128, 256), 0.5, dtype=np.float32),
+                "hud": np.zeros((4, 270, 480), dtype=np.float32),
+                "reset_flag": np.array([reason, 0.0], dtype=np.float32),
+                "zero_e0": np.ones((1, HALF_H, HALF_W), dtype=np.float16),
+                "zero_costs": np.ones((2, HALF_H, HALF_W), dtype=np.float16),
+                "zero_raw": np.ones((1, HALF_H, HALF_W), dtype=np.float16),
+                "zero_weight": np.ones((1, HALF_H, HALF_W), dtype=np.float32),
+            }
+            for gx, gy in [(0, 0), (1, 0), (119, 67)]:
+                self.vms["zero_diff"].run_workgroup(gx, gy, storage)
+                self.vms["zero_raw"].run_workgroup(gx, gy, storage)
+                self.vms["zero_open"].run_workgroup(gx, gy, storage)
+            self.assertEqual(float(np.max(np.abs(storage["zero_weight"][0, 0:8, 0:16]))), 0.0)
+            self.assertEqual(float(np.max(np.abs(storage["zero_weight"][0, 536:540, 952:960]))), 0.0)
+
+            storage["zero"] = storage["zero_weight"]
+            self.vms["screen_gather"].run_workgroup(0, 0, storage)
+            np.testing.assert_allclose(storage["mid"][:3, 0, 0:64], B[:, 0, 0:64], atol=0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

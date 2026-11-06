@@ -82,6 +82,8 @@ int main(void) {
     CHECK(((uint32_t *)ctl)[60]==1 && ((uint32_t *)ctl)[61]==1);
     CHECK((((uint32_t *)ctl)[49]>>20 & 63u)==(CV_STEADY_ANCHOR ? 12u : 2u));
     if (CV_EDGE_HISTORY) CHECK((((uint32_t *)ctl)[105]>>20 & 63u)==12u);
+    CHECK(((uint32_t *)ctl)[112]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_ZERO_WEIGHT_OFFSET)>>8));
+    CHECK((((uint32_t *)ctl)[113]>>20 & 63u)==4u);
     CHECK(((uint32_t *)ctl)[CV_BUFFER_BASE/4u+2u]==cv_buffer[0].bytes);
     uint32_t dispatched=0, off=0;
     while (off<n-64u) {

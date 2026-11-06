@@ -180,7 +180,7 @@ def build(args):
           f'#define CV_WEIGHT_OFFSET {work}u',f'#define CV_WEIGHT_BYTES {weights.nbytes}u',
           f'#define CV_FLOW_OFFSET {buffers["flowtex"].offset}u',f'#define CV_MASK_OFFSET {buffers["masktex"].offset}u',
           f'#define CV_HUD_OFFSET {buffers["protect4"].offset}u',f'#define CV_RESET_OFFSET {buffers["reset_flag"].offset}u',
-          *[f'#define CV_{name.upper()}_OFFSET {buffers[name].offset}u' for name in ('a4','b4','ga4','gb4','corrected_flow')],
+          *[f'#define CV_{name.upper()}_OFFSET {buffers[name].offset}u' for name in ('a4','b4','ga4','gb4','corrected_flow','zero_weight')],
           f'#define CV_WAIT_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="gather")}u',
           'static const struct { uint32_t offset, bytes; } cv_buffer[] = {']
     plan += [f'    {{ {v.offset}u, {v.size}u }}, /* {n} */' for n,v in buffers.items()]

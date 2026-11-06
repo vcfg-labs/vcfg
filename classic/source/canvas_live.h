@@ -9,6 +9,11 @@
 #define CV_STAMPS 0x1000u
 #define CV_DCB 0x2000u
 #define CV_WINDOW 90u
+#if defined(__x86_64__) || defined(_M_X64)
+#define CV_SFENCE() __asm__ volatile("sfence" ::: "memory")
+#else
+#define CV_SFENCE() __atomic_thread_fence(__ATOMIC_RELEASE)
+#endif
 _Static_assert(CV_TABLE_BYTES <= CV_STAMPS, "canvas descriptor region");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp region");
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u) * 4u <= CV_SLOT_BYTES, "canvas DCB region");
@@ -79,7 +84,7 @@ static int canvas_setup(void)
         for (uint32_t i = 0; i < CV_COUNT; ++i) {
             memcpy(g_work + CV_CODE_OFFSET + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
         }
-        __asm__ volatile("sfence" ::: "memory");
+        CV_SFENCE();
         cv_initialized_pool = g_work;
         canvas_invalidate();
         lg("CANVAS: live 1080p midpoint, %u passes, direct=%zu bytes (pool %u, scanout %zu, control %u, base %u)\n",
@@ -87,6 +92,7 @@ static int canvas_setup(void)
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
         if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active (RGB + structure)\n");
         if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
+        lg("CANVAS: zero-motion candidate 960x540 with 7x7 opening active\n");
     }
     return 1;
 }
@@ -193,6 +199,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     canvas_float_texture(t + 88, pool + CV_GB4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 96, pool + CV_CORRECTED_FLOW_OFFSET, 480u, 270u, 480u, 14u);
     if (CV_EDGE_HISTORY) canvas_float_texture(t + 104, pool + CV_GUIDE_OFFSET, 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 112, pool + CV_ZERO_WEIGHT_OFFSET, 960u, 540u, 960u, 4u);
     t[56] = 2u | (2u << 3) | (2u << 6);   // normalized UV: every canvas sample passes [0,1] coordinates
     t[57] = 0; t[58] = (1u << 20) | (1u << 22); t[59] = 0;
     t[60] = (uint32_t)(cold || hitch);
@@ -244,7 +251,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     memset(page + CV_STAMPS, 0, (CV_COUNT + 2u) * 8u);
     *(volatile uint64_t *)(slotb + 0x900u) = 0;
     *(volatile uint64_t *)(slotb + 0x908u) = 0;
-    __asm__ volatile("sfence" ::: "memory");
+    CV_SFENCE();
     cv_label = (volatile uint32_t *)(uintptr_t)label;
     cv_pending_slot = slot;
     cv_pending_mid = mid_index;

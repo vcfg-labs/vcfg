@@ -6,6 +6,7 @@ Residual skips and fields stay FP32. Convolution operands cross FP16 storage.
 from dataclasses import dataclass
 
 W, H = 256, 128
+HALF_W, HALF_H = 960, 540
 FULL_W, FULL_H = 1920, 1080
 
 @dataclass
@@ -124,7 +125,16 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     guide=tensor('edge_guide4',(4,270,480),2) if edge_history else None
     step('lk_mix','lk_mix',[confidence,half,flowtex,reset]+([a4,b4,masktex] if guide else []),
          [corrected]+([guide] if guide else []),edge_history=edge_history)
-    step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[reset],
+    # Zero-motion candidate on 960x540: chosen where zero motion explains A/B clearly
+    # better than the field, then opened 7x7 so single spots and thin sliding lines drop.
+    ze0=tensor('zero_e0',(1,HALF_H,HALF_W),2)
+    zcosts=tensor('zero_costs',(2,HALF_H,HALF_W),2)
+    step('zero_diff','zero_diff',[corrected,reset],[ze0,zcosts])
+    zraw=tensor('zero_raw',(1,HALF_H,HALF_W),2)
+    step('zero_raw','zero_raw',[ze0,zcosts,reset],[zraw])
+    zweight=tensor('zero_weight',(1,HALF_H,HALF_W))
+    step('zero_open','zero_open',[zraw,reset],[zweight])
+    step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[zweight,reset],
          [],steady=steady,edge_history=edge_history)
     step('retain_b','retain',[],[])
     buffers[previous].first=0
