@@ -76,6 +76,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->dwords = f->packets = f->ibs = f->ib_unreadable = f->draws = f->dispatches = f->passes = f->dma = 0;
     f->loads = f->clear_state = f->tsharp_hits = f->tables_read = f->rt_overflow = f->type0 = f->depth_max = 0;
     f->calls = f->entries = f->ce_entries = 0;
+    f->zdecomp = 0;
     f->t_start = f->clock ? f->clock(f->user) : 0;
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
@@ -461,6 +462,15 @@ static void on_draw(pm4_frame_t *f)
         }
     }
     if (f->mode & PM4_FULL) {
+        // HTILE decompress / depth copy (GFX7 DB_RENDER_CONTROL: bit 2 DEPTH_COPY, 3 STENCIL_COPY,
+        // 5 STENCIL_COMPRESS_DISABLE, 6 DEPTH_COMPRESS_DISABLE). Such a pass may not write Z, so it is matched
+        // against the targets already in the table by the bound DB_Z_WRITE_BASE.
+        uint32_t rc = f->ctx[CTX_DB_RENDER_CONTROL], zb = f->ctx[CTX_DB_Z_WRITE_BASE];
+        if ((rc & 0x6Cu) && zb && (f->ctx[CTX_DB_Z_INFO] & 3u)) {
+            f->zdecomp++;
+            for (uint32_t i = 0; i < f->nrt; i++)
+                if (f->rt[i].d.depth && f->rt[i].base == ((uint64_t)zb << 8)) { f->rt[i].flags |= PM4RT_DECOMP; f->rt[i].decomp++; }
+        }
         scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 0);
         scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0);
     }

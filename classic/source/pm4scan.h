@@ -88,6 +88,8 @@ typedef struct {
 #define PM4RT_SAMPLED     0x0100u  // a T# with its base address was bound after its first write
 #define PM4RT_DISPLAY     0x0200u  // it is one of the game's display buffers
 #define PM4RT_WITHMRT     0x0400u  // written together with other colour targets (MRT)
+#define PM4RT_DECOMP      0x0800u  // depth probe: a draw ran with it bound as DB and DB_RENDER_CONTROL DEPTH/STENCIL_COPY or
+                                   // DEPTH/STENCIL_COMPRESS_DISABLE set (HTILE decompress / depth copy pass)
 
 typedef struct {
     uint64_t base, size;        // bytes
@@ -106,6 +108,7 @@ typedef struct {
     uint32_t mark;              // index of the debug-marker pass name active at the first write (+1, 0 = none)
     uint32_t samp_t[8];         // merged build: the first T# the game bound with this base address (valid if samp_draw)
     int32_t score;              // velocity / depth candidate score (pm4_rank)
+    uint32_t decomp;            // depth probe: decompress / copy draws over it (see PM4RT_DECOMP)
 } pm4_rt_t;
 
 // what the frame tracker found for the tracked target in one submit call
@@ -147,6 +150,7 @@ typedef struct {
     // ---- per frame results ----
     uint32_t dwords, packets, ibs, ib_unreadable, draws, dispatches, passes, dma, loads, clear_state, tsharp_hits;
     uint32_t tables_read, rt_overflow, type0, depth_max, calls, entries, ce_entries;
+    uint32_t zdecomp;           // draws with DB_RENDER_CONTROL copy / compress-disable bits and a depth target bound
     uint64_t t_start; uint32_t us; int abort; uint32_t abort_at_dw;   // us = CPU time spent walking this frame
     pm4_rt_t rt[PM4_MAX_RT]; uint32_t nrt;
     char marks[PM4_MAX_MARK][PM4_MAX_PASSNAME]; uint32_t nmark, cur_mark;
