@@ -2,26 +2,26 @@
 #pragma once
 #include "canvas_shaders.h"
 #define CV_COUNT 91u
-#define CV_TABLE_BYTES 2640u
+#define CV_TABLE_BYTES 2656u
 #define CV_BUFFER_BASE 480u
 #define CV_STEADY_ANCHOR 1u
 #define CV_EDGE_HISTORY 1u
-#define CV_GUIDE_OFFSET 6718464u
-#define CV_HISTORY_OFFSET 12713984u
-#define CV_CODE_OFFSET 21102592u
-#define CV_POOL_BYTES 21299200u
-#define CV_WEIGHT_OFFSET 10289152u
+#define CV_GUIDE_OFFSET 7755264u
+#define CV_HISTORY_OFFSET 13238272u
+#define CV_CODE_OFFSET 21626880u
+#define CV_POOL_BYTES 21823488u
+#define CV_WEIGHT_OFFSET 10813440u
 #define CV_WEIGHT_BYTES 2416720u
-#define CV_FLOW_OFFSET 9057280u
-#define CV_MASK_OFFSET 10100224u
+#define CV_FLOW_OFFSET 9316352u
+#define CV_MASK_OFFSET 10618624u
 #define CV_HUD_OFFSET 3538944u
-#define CV_RESET_OFFSET 10231296u
+#define CV_RESET_OFFSET 10749696u
 #define CV_A4_OFFSET 4644864u
 #define CV_B4_OFFSET 5681664u
 #define CV_GA4_OFFSET 0u
 #define CV_GB4_OFFSET 1036800u
 #define CV_CORRECTED_FLOW_OFFSET 0u
-#define CV_ZERO_WEIGHT_OFFSET 2073600u
+#define CV_ZERO_WEIGHT_OFFSET 4644864u
 #define CV_WAIT_PASS 89u
 static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 0u, 777600u }, /* pool8 */
@@ -32,16 +32,16 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 5681664u, 1036800u }, /* b4 */
     { 1685248u, 31680u }, /* tiles32 */
     { 1555456u, 512u }, /* hist_partial */
-    { 10231296u, 12u }, /* reset_flag */
+    { 10749696u, 12u }, /* reset_flag */
     { 3538944u, 1105920u }, /* protect4 */
-    { 9581568u, 259200u }, /* previous_static4 */
-    { 9840896u, 259200u }, /* still_history4 */
+    { 9840640u, 259200u }, /* previous_static4 */
+    { 10099968u, 259200u }, /* still_history4 */
     { 6718464u, 786432u }, /* rgb_canvas */
     { 777728u, 393216u }, /* enc_rgb_half */
     { 0u, 262144u }, /* encode_0_0_half */
     { 262144u, 262144u }, /* encode_0_1_half */
     { 0u, 262144u }, /* encode_0_2_half */
-    { 8532992u, 524288u }, /* encode_0_3_float */
+    { 8792064u, 524288u }, /* encode_0_3_float */
     { 0u, 262144u }, /* encode_1_0_half */
     { 262144u, 262144u }, /* encode_1_1_half */
     { 0u, 262144u }, /* encode_1_2_half */
@@ -144,21 +144,22 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 655360u, 98304u }, /* block4_res7_half */
     { 0u, 196608u }, /* block4_res7_float */
     { 0u, 655360u }, /* block4_head_float */
-    { 9057280u, 524288u }, /* flowtex */
-    { 10100224u, 131072u }, /* masktex */
+    { 9316352u, 524288u }, /* flowtex */
+    { 10618624u, 131072u }, /* masktex */
     { 0u, 1036800u }, /* ga4 */
     { 1036800u, 1036800u }, /* gb4 */
-    { 7755264u, 777600u }, /* zero_cost4 */
-    { 2073600u, 1036800u }, /* half0 */
-    { 6718464u, 1036800u }, /* half1 */
-    { 2073600u, 1036800u }, /* half2 */
+    { 2073600u, 1036800u }, /* zero_cost4 */
+    { 10359296u, 259200u }, /* zero_evidence4 */
+    { 6718464u, 1036800u }, /* half0 */
+    { 7755264u, 1036800u }, /* half1 */
+    { 6718464u, 1036800u }, /* half2 */
     { 0u, 518400u }, /* lk_costs */
     { 518400u, 518400u }, /* lk_cost_row */
     { 3110400u, 259200u }, /* lk_confidence */
     { 0u, 2073600u }, /* corrected_flow */
-    { 6718464u, 1036800u }, /* edge_guide4 */
-    { 2073600u, 518400u }, /* zero_weight */
-    { 10289152u, 2416720u }, /* weights */
+    { 7755264u, 1036800u }, /* edge_guide4 */
+    { 4644864u, 518400u }, /* zero_weight */
+    { 10813440u, 2416720u }, /* weights */
 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {
     { "box8", cv_box8, 2048u, 0x002c01c7u, 0x00030184u, 60u, 135u, 0u },
@@ -248,8 +249,8 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "lk_cost", cv_lk_cost, 768u, 0x002c0143u, 0x00000184u, 2025u, 1u, 174336u },
     { "lk_cost_h", cv_lk_cost_h, 512u, 0x002c0081u, 0x00000184u, 2025u, 2u, 175104u },
     { "lk_confidence", cv_lk_confidence, 768u, 0x002c0082u, 0x00000184u, 2025u, 1u, 175616u },
-    { "lk_mix", cv_lk_mix, 1024u, 0x002c0186u, 0x00000184u, 2025u, 1u, 176384u },
-    { "zero_q", cv_zero_q, 3584u, 0x002c0086u, 0x00068184u, 60u, 34u, 177408u },
-    { "screen_gather", cv_screen_gather, 1536u, 0x002c0289u, 0x00000184u, 32400u, 1u, 180992u },
-    { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 182528u },
+    { "lk_mix", cv_lk_mix, 1024u, 0x002c0185u, 0x00000184u, 2025u, 1u, 176384u },
+    { "zero_q", cv_zero_q, 6400u, 0x002c014au, 0x000b0184u, 60u, 34u, 177408u },
+    { "screen_gather", cv_screen_gather, 1536u, 0x002c0289u, 0x00000184u, 32400u, 1u, 183808u },
+    { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 185344u },
 };

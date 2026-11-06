@@ -107,7 +107,8 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     step('texture_fields','texture',[state,enc[1],reset],[flowtex,masktex,enc[0]])
     ga=tensor('ga4',(4,270,480),2)
     gb=tensor('gb4',(4,270,480),2)
-    zcost=tensor('zero_cost4',(3,270,480),2)
+    zcost=tensor('zero_cost4',(4,270,480),2)
+    zev=tensor('zero_evidence4',(1,270,480),2)
     step('lk_features','lk_features',[a4,b4,reset],[ga,gb,zcost],zero=True)
     half=tensor('half0',(2,270,480))
     step('lk_seed','lk_seed',[flowtex,reset],[half])
@@ -125,10 +126,10 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     guide=tensor('edge_guide4',(4,270,480),2) if edge_history else None
     # Zero-motion candidate on the quarter grid: lk_features writes the gradient level, lk_mix
     # |A-B| and |A(x+fA)-B(x+fB)|; zero_q chooses zero where it explains A/B clearly better, then opens 3x3.
-    step('lk_mix','lk_mix',[confidence,half,flowtex,reset,a4,b4]+([masktex] if guide else []),
+    step('lk_mix','lk_mix',[confidence,half,flowtex,reset,a4,b4]+([masktex] if guide else [])+[zev],
          [corrected]+([guide] if guide else [])+[zcost],edge_history=edge_history,zero=True)
     zweight=tensor('zero_weight',(1,270,480))
-    step('zero_q','zero_q',[zcost,reset],[zweight])
+    step('zero_q','zero_q',[zcost,corrected,reset],[zweight,zev])
     step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[zweight,reset],
          [],steady=steady,edge_history=edge_history)
     step('retain_b','retain',[],[])
@@ -138,6 +139,8 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     buffers[enc[0]].last=len(steps)
     buffers[reset].first=0
     buffers[reset].last=len(steps)
+    buffers[zev].first=0
+    buffers[zev].last=len(steps)
     if credit:
         buffers[credit].first=0
         buffers[credit].last=len(steps)

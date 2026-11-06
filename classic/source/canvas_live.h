@@ -92,7 +92,7 @@ static int canvas_setup(void)
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
         if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active (RGB + structure)\n");
         if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
-        lg("CANVAS: quarter-grid zero-motion candidate with 3x3 opening active\n");
+        lg("CANVAS: quarter-grid zero-motion candidate (stillness evidence, 5x5 opening) active\n");
     }
     return 1;
 }

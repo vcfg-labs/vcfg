@@ -889,8 +889,11 @@ def lk_mix(k,s):
         wa=q_sample(k,'a4',x,y,mixed[0],mixed[1],7)
         wb=q_sample(k,'b4',x,y,mixed[2],mixed[3],7)
         out=s['outputs'][-1]
+        # Channel 3: stillness evidence left by the previous pair (zero_q writes it after this pass).
+        prev=k.read(s['inputs'][-1],i)
         for c,v in enumerate([mad(aa,bb),mad(wa,wb)]):
             k.store(out,k.op('add',i,c*QN),v)
+        k.store(out,k.op('add',i,3*QN),prev)
 
 def guided(k,x,y):
     # Quarter-grid centres share the same origin as the bilinear sampler.
@@ -924,10 +927,13 @@ def guided(k,x,y):
     return [k.fm(a,inv) for a in weights[:5]]
 
 def zero_q(k,s):
-    """Quarter-grid zero candidate: box5 of the lk_mix costs, logistic choice gated by texture,
-    3x3 opening. 8x8 tile, 16x16 cost halo, 16x12 row sums, 12x12 weights, 10x10 eroded values in LDS."""
+    """Quarter-grid zero candidate. Margin m = box5(|A(x+fA)-B(x+fB)|) - box5(|A-B|); weight
+    clamp((m-0.015)/0.010) gated by texture, zero within 4 cells of the frame edge, and allowed only
+    where the previous pair left stillness evidence (its field was ~0 there or this candidate fired).
+    Then a 5x5 opening. Writes the new evidence max(weight, 1-ramp(|field|,0.5,0.5)) for the next pair.
+    LDS: 20x20 costs, 20x16 row sums, 16x16 weights and raw weights, 12x12 eroded values."""
     k.lds=True
-    k.lds_floats=1600
+    k.lds_floats=2816
     k.gx,k.gy=60,34
     bx=k.op('shl','%gx',3)
     by=k.op('shl','%gy',3)
@@ -936,6 +942,7 @@ def zero_q(k,s):
     x=k.op('add',bx,lx)
     y=k.op('add',by,ly)
     pos=k.index(0,x,y,QW,QH)
+    weight_out,evidence=s['outputs']
     reset=k.read('reset_flag',0)
     good=k.compare('oeq',reset,f(0),'float')
     k.e(f'  br i1 {good},label %work,label %clear')
@@ -943,7 +950,8 @@ def zero_q(k,s):
     cbound=k.compare('ult',y,QH)
     k.e(f'  br i1 {cbound},label %cstore,label %exit')
     k.e('cstore:')
-    k.store(s['outputs'][0],pos,f(0))
+    k.store(weight_out,pos,f(0))
+    k.store(evidence,pos,f(0))
     k.e('  br label %exit')
     k.e('work:')
     costs=s['inputs'][0]
@@ -959,68 +967,78 @@ def zero_q(k,s):
                 k.e(f'  br label %after_{tag}')
                 k.e(f'after_{tag}:')
         k.barrier()
-    # Costs on the 16x16 halo; points outside the frame hold zero and are not counted.
+    # Costs on the 20x20 halo; points outside the frame hold zero and are not counted.
     def load(i,chunk):
-        rx=k.op('add',bx,k.op('sub',k.op('and',i,15),4))
-        ry=k.op('add',by,k.op('sub',k.op('lshr',i,4),4))
+        rx=k.op('add',bx,k.op('sub',k.op('urem',i,20),6))
+        ry=k.op('add',by,k.op('sub',k.op('udiv',i,20),6))
         valid=k.op('and',k.compare('ult',rx,QW),k.compare('ult',ry,QH),'i1')
         p=k.index(0,k.clip(rx,0,QW-1),k.clip(ry,0,QH-1),QW,QH)
         for c in range(3):
-            k.lds_store(k.op('add',i,256*c),k.sel(valid,k.read(costs,k.op('add',p,c*QN)),f(0)))
-    chunks(256,'halo',load)
-    # Separable box5: row sums for 16 rows x 12 centre columns, then column sums at the weights.
+            k.lds_store(k.op('add',i,400*c),k.sel(valid,k.read(costs,k.op('add',p,c*QN)),f(0)))
+    chunks(400,'halo',load)
+    # Separable box5: row sums for 20 rows x 16 centre columns.
     def rows(i,chunk):
-        r=k.op('udiv',i,12)
-        base=k.op('add',k.op('mul',r,16),k.op('urem',i,12))
+        base=k.op('add',k.op('mul',k.op('udiv',i,16),20),k.op('urem',i,16))
         for c in range(3):
             v=f(0)
             for dx in range(5):
-                v=k.fa(v,k.lds_load(k.op('add',base,256*c+dx)))
-            k.lds_store(k.op('add',i,768+192*c),v)
-    chunks(192,'rows',rows)
-    # Weights on 12x12, each at its clamped position (replicate border for the opening).
+                v=k.fa(v,k.lds_load(k.op('add',base,400*c+dx)))
+            k.lds_store(k.op('add',i,1200+320*c),v)
+    chunks(320,'rows',rows)
+    # Weights on 16x16 at clamped positions (replicate border for the opening).
     def weight(i,chunk):
-        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,12),2)),0,QW-1)
-        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,12),2)),0,QH-1)
-        base=k.op('add',k.op('sub',cx,k.op('sub',bx,2)),k.op('mul',k.op('sub',cy,k.op('sub',by,2)),12))
+        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,16),4)),0,QW-1)
+        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,16),4)),0,QH-1)
+        base=k.op('add',k.op('add',k.op('sub',cx,bx),4),k.op('mul',k.op('add',k.op('sub',cy,by),4),16))
         sums=[]
         for c in range(3):
             v=f(0)
             for dy in range(5):
-                v=k.fa(v,k.lds_load(k.op('add',base,768+192*c+12*dy)))
+                v=k.fa(v,k.lds_load(k.op('add',base,1200+320*c+16*dy)))
             sums.append(v)
         n_x=k.op('add',1,k.op('add',k.clip(cx,0,2),k.clip(k.op('sub',QW-1,cx),0,2)))
         n_y=k.op('add',1,k.op('add',k.clip(cy,0,2),k.clip(k.op('sub',QH-1,cy),0,2)))
         inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
         e0,en,tex=[k.fm(v,inv) for v in sums]
-        q=k.fn('exp2',k.fm(k.fs(k.fs(en,e0),f(.010)),f(-100*1.4426950408889634)))
-        sig=k.fn('amdgcn.rcp',k.fa(f(1),q))
+        step=k.clampf(k.fm(k.fs(k.fs(en,e0),f(.015)),f(1/.010)),0,1)
         gate=k.clampf(k.fm(k.fs(tex,f(.008)),f(1/.008)),0,1)
-        k.lds_store(k.op('add',i,1344),k.fm(sig,gate))
-    chunks(144,'weights',weight)
-    # Erosion on 10x10 at clamped positions.
+        inside=k.op('and',k.compare('ult',k.op('sub',cx,4),QW-8),k.compare('ult',k.op('sub',cy,4),QH-8),'i1')
+        raw=k.sel(inside,k.fm(step,gate),f(0))
+        prev=k.read(costs,k.op('add',k.index(0,cx,cy,QW,QH),3*QN))
+        w=k.v(f'call float @llvm.minnum.f32(float {raw},float {prev})')
+        k.lds_store(k.op('add',i,2160),w)
+        k.lds_store(k.op('add',i,2416),raw)
+    chunks(256,'weights',weight)
+    # Erosion 5x5 on 12x12 at clamped positions.
     def erode(i,chunk):
-        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,10),1)),0,QW-1)
-        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,10),1)),0,QH-1)
-        base=k.op('add',k.op('add',k.op('sub',cx,bx),1),k.op('mul',k.op('add',k.op('sub',cy,by),1),12))
+        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,12),2)),0,QW-1)
+        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,12),2)),0,QH-1)
+        base=k.op('add',k.op('add',k.op('sub',cx,bx),2),k.op('mul',k.op('add',k.op('sub',cy,by),2),16))
         m=f(1)
-        for dy in range(3):
-            for dx in range(3):
-                v=k.lds_load(k.op('add',base,1344+dy*12+dx))
+        for dy in range(5):
+            for dx in range(5):
+                v=k.lds_load(k.op('add',base,2160+dy*16+dx))
                 m=k.v(f'call float @llvm.minnum.f32(float {m},float {v})')
-        k.lds_store(k.op('add',i,1488),m)
-    chunks(100,'erode',erode)
+        k.lds_store(k.op('add',i,2672),m)
+    chunks(144,'erode',erode)
     bound=k.compare('ult',y,QH)
     k.e(f'  br i1 {bound},label %dilate,label %exit')
     k.e('dilate:')
-    base=k.op('add',lx,k.op('mul',ly,10))
+    base=k.op('add',lx,k.op('mul',ly,12))
     m=f(0)
-    for dy in range(3):
-        for dx in range(3):
-            v=k.lds_load(k.op('add',base,1488+dy*10+dx))
+    for dy in range(5):
+        for dx in range(5):
+            v=k.lds_load(k.op('add',base,2672+dy*12+dx))
             m=k.v(f'call float @llvm.maxnum.f32(float {m},float {v})')
-    k.store(s['outputs'][0],pos,m)
-
+    k.store(weight_out,pos,m)
+    # Stillness evidence for the next pair: this cell's raw weight or a near-zero field.
+    raw=k.lds_load(k.op('add',k.op('add',lx,4),k.op('add',k.op('mul',k.op('add',ly,4),16),2416)))
+    field=k.tex('corrected',x,y)
+    mag=f(0)
+    for c in range(4):
+        mag=k.v(f'call float @llvm.maxnum.f32(float {mag},float {k.fn("fabs",k.channel(field,c))})')
+    still=k.fs(f(1),k.clampf(k.fm(k.fs(mag,f(.5)),f(1/.5)),0,1))
+    k.store(evidence,pos,k.v(f'call float @llvm.maxnum.f32(float {raw},float {still})'))
 
 def gather(k,s):
     _,x,y=k.init(FULL_W,FULL_H)
