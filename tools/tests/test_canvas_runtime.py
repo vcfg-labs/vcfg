@@ -80,6 +80,7 @@ int main(void) {
     CHECK(((uint32_t *)ctl)[16]==(uint32_t)(mid>>8));
     CHECK(((uint32_t *)ctl)[0]==(uint32_t)(b>>8));
     CHECK(((uint32_t *)ctl)[60]==1 && ((uint32_t *)ctl)[61]==1);
+    CHECK((((uint32_t *)ctl)[49]>>20 & 63u)==(CV_STEADY_ANCHOR ? 5u : 2u));
     CHECK(((uint32_t *)ctl)[CV_BUFFER_BASE/4u+2u]==cv_buffer[0].bytes);
     uint32_t dispatched=0, off=0;
     while (off<n-64u) {

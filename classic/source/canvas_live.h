@@ -85,6 +85,7 @@ static int canvas_setup(void)
         lg("CANVAS: live 1080p midpoint, %u passes, direct=%zu bytes (pool %u, scanout %zu, control %u, base %u)\n",
            CV_COUNT, g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES, CV_POOL_BYTES,
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
+        if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active\n");
     }
     return 1;
 }
@@ -184,7 +185,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     make_t(t + 24, history, 1920u, 1080u, 1920u, 8u);
     canvas_float_texture(t + 32, pool + CV_FLOW_OFFSET, 256u, 128u, 256u, 14u);
     canvas_float_texture(t + 40, pool + CV_MASK_OFFSET, 256u, 128u, 256u, 4u);
-    canvas_float_texture(t + 48, pool + CV_HUD_OFFSET, 480u, 270u, 512u, 2u);
+    canvas_float_texture(t + 48, pool + CV_HUD_OFFSET, 480u, 270u, 512u, CV_STEADY_ANCHOR ? 5u : 2u);
     canvas_float_texture(t + 64, pool + CV_A4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 72, pool + CV_B4_OFFSET, 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 80, pool + CV_GA4_OFFSET, 480u, 270u, 480u, 12u);

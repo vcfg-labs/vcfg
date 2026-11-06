@@ -26,7 +26,7 @@ class Buffer:
     def size(self):
         return self.count*self.itemsize
 
-def make_graph():
+def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False):
     buffers={}
     steps=[]
     def tensor(name,shape,itemsize=4):
@@ -56,16 +56,16 @@ def make_graph():
     changed=tensor('changed8',(1,135,240))
     a4=tensor('a4',(4,270,480),2)
     b4=tensor('b4',(4,270,480),2)
-    step('box8','box',[],[pool,lum,static,changed,a4,b4])
+    step('box8','box',[],[pool,lum,static,changed,a4,b4],steady=steady)
     tiles=tensor('tiles32',(4,33,60))
     step('tiles32','tiles',[pool,changed],[tiles])
     partial=tensor('hist_partial',(4,1,32))
     step('hist32','hist',[tiles],[partial])
     reset=tensor('reset_flag',(1,1,2))
     step('cut_pause','control',[partial],[reset])
-    protect=tensor('protect4',(1,270,512),2)
+    protect=tensor('protect4',(2 if steady else 1,270,512),2)
     previous=tensor('previous_static4',(1,270,480),2)
-    step('hud','hud',[lum,static,previous,reset],[protect,previous])
+    step('hud_anchor' if steady else 'hud','hud',[lum,static,previous,reset]+([a4] if steady else []),[protect,previous],steady=steady)
     rgb=tensor('rgb_canvas',(6,H,W))
     enc_in=tensor('enc_rgb_half',(6,H,W),2)
     step('canvas_resize','resize',[pool,reset],[rgb,enc_in])
@@ -82,7 +82,7 @@ def make_graph():
             x=o[0]
         enc.append(x)
     state=None
-    for level,(scale,c) in enumerate(zip([16,8,4,2,1],[192,128,96,64,24])):
+    for level,(scale,c) in enumerate(zip((16,8,4,2,1),widths,strict=True)):
         old=state
         x=tensor(f'block_input{level}',(15 if not old else 28,H//scale,W//scale),2)
         if old:
@@ -90,7 +90,7 @@ def make_graph():
         step(f'prepare{level}','prepare',[old,reset] if old else [rgb,*enc,reset],[x],scale=scale,first=old is None)
         x,=convolution(f'block{level}_down0',f'block{level}.conv0.0.0',x,c//2,stride=2)
         x,skip=convolution(f'block{level}_down1',f'block{level}.conv0.1.0',x,c,stride=2,fp32=True)
-        for layer in range(8):
+        for layer in range(residuals[level]):
             x,skip=convolution(f'block{level}_res{layer}',f'block{level}.convblock.{layer}.conv',x,c,skip=skip,fp32=True)
         deconv,=convolution(f'block{level}_head',f'block{level}.lastconv.0',x,20 if scale==1 else 52,deconv=True,relu=False,half=False)
         if not old:
@@ -119,7 +119,7 @@ def make_graph():
     step('lk_confidence','lk_confidence',[row,reset],[confidence])
     corrected=tensor('corrected_flow',(4,270,480))
     step('lk_mix','lk_mix',[confidence,half,flowtex,reset],[corrected])
-    step('screen_gather','gather',[corrected,masktex,protect,reset],[])
+    step('screen_gather','gather',[corrected,masktex,protect,reset],[],steady=steady)
     step('retain_b','retain',[],[])
     buffers[previous].first=0
     buffers[previous].last=len(steps)

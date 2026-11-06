@@ -27,34 +27,25 @@ HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from gen_shaders import text_words,stat,resources
 
-def pack(steps,checkpoint,buffers=None):
-    if Path(checkpoint).suffix in ('.h','.fp16'):
-        raw=np.fromfile(checkpoint,dtype='<u2') if Path(checkpoint).suffix=='.fp16' else np.array([int(x,16) for x in re.findall(r'0x[0-9a-fA-F]+',Path(checkpoint).read_text())],dtype='<u2')
-        offsets={}
-        total=0
-        def put_n(key,count):
-            nonlocal total
-            if key not in offsets:
-                offsets[key]=total
-                total+=count+(count&1)
-            return offsets[key]
-        for step in steps:
-            if step['kind']!='conv':
-                continue
-            key=step['key']
-            ci=step.get('input_channels',buffers[step['inputs'][0]].shape[0])
-            co=52 if key=='block4.lastconv.0' else buffers[step['outputs'][0]].shape[0]
-            k=4 if step['deconv'] else 3
-            step['weight']=put_n(key+'.weight',co*ci*k*k)
-            step['bias']=put_n(key+'.bias',co)
-            if step['skip']:
-                beta=key.removesuffix('.conv')+'.beta'
-                step['beta']=put_n(beta,co)
-        assert total==len(raw),(total,len(raw))
-        return raw
+def load_weights(checkpoint):
     import torch
     loaded=torch.load(checkpoint,map_location='cpu',weights_only=True)
-    loaded={key.removeprefix('module.'):value for key,value in loaded.items()}
+    return {key.removeprefix('module.'):value for key,value in loaded.get('sd',loaded).items()}
+
+def architecture(weights):
+    widths=[]
+    residuals=[]
+    for level in range(5):
+        prefix=f'block{level}.'
+        width=int(weights[prefix+'conv0.1.0.weight'].shape[0])
+        assert 0<width<=192 and width%2==0,(level,width)
+        layers=sum(key.startswith(prefix+'convblock.') and key.endswith('.conv.weight') for key in weights)
+        assert layers<=8,(level,layers)
+        widths.append(width)
+        residuals.append(layers)
+    return widths,residuals
+
+def pack_torch(buffers,steps,loaded,full_last_head):
     offsets={}
     chunks=[]
     total=0
@@ -73,23 +64,73 @@ def pack(steps,checkpoint,buffers=None):
             continue
         key=step['key']
         weight=loaded[key+'.weight'].numpy()
+        ci=step.get('input_channels',buffers[step['inputs'][0]].shape[0])
+        co=buffers[step['outputs'][0]].shape[0]
+        if full_last_head and key=='block4.lastconv.0':
+            co=52
         if step['deconv']:
             weight=weight.transpose(1,0,2,3)
+            assert weight.shape[0]==co or (key=='block4.lastconv.0' and weight.shape[0]==52),(key,weight.shape)
+            weight=weight[:co]
+        tap=4 if step['deconv'] else 3
+        assert weight.shape==(co,ci,tap,tap),(key,weight.shape,ci,co)
+        bias=loaded[key+'.bias'].numpy()[:co]
+        assert bias.shape==(co,),(key,bias.shape,co)
         step['weight']=put(key+'.weight',weight)
-        step['bias']=put(key+'.bias',loaded[key+'.bias'].numpy())
+        step['bias']=put(key+'.bias',bias)
         if step['skip']:
             beta=key.removesuffix('.conv')+'.beta'
-            step['beta']=put(beta,loaded[beta].numpy())
+            value=loaded[beta].numpy()
+            assert value.shape==(1,co,1,1),(beta,value.shape,co)
+            step['beta']=put(beta,value)
     unexpected=set(loaded)-set(offsets)
     assert all(key.startswith(('teacher.','caltime.')) for key in unexpected),unexpected
     return np.concatenate(chunks)
 
+def pack_raw(steps,checkpoint,buffers,full_last_head):
+    raw=np.fromfile(checkpoint,dtype='<u2') if Path(checkpoint).suffix=='.fp16' else np.array([int(x,16) for x in re.findall(r'0x[0-9a-fA-F]+',Path(checkpoint).read_text())],dtype='<u2')
+    offsets={}
+    total=0
+    def put_n(key,count):
+        nonlocal total
+        if key not in offsets:
+            offsets[key]=total
+            total+=count+(count&1)
+        return offsets[key]
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        key=step['key']
+        ci=step.get('input_channels',buffers[step['inputs'][0]].shape[0])
+        co=52 if full_last_head and key=='block4.lastconv.0' else buffers[step['outputs'][0]].shape[0]
+        k=4 if step['deconv'] else 3
+        step['weight']=put_n(key+'.weight',co*ci*k*k)
+        step['bias']=put_n(key+'.bias',co)
+        if step['skip']:
+            beta=key.removesuffix('.conv')+'.beta'
+            step['beta']=put_n(beta,co)
+    assert total==len(raw),(total,len(raw))
+    return raw
+
 def round64(size):return (size+0xffff)&~0xffff
 
 def build(args):
-    buffers,steps=make_graph()
+    widths=(192,128,96,64,24)
+    residuals=(8,8,8,8,8)
+    if args.thin_mid:
+        widths=(64,72,56,40,24)
+        residuals=(4,8,8,8,8)
+    packed=args.weights.suffix in ('.h','.fp16')
+    if not packed:
+        loaded=load_weights(args.weights)
+        actual=architecture(loaded)
+        if args.thin_mid and (tuple(actual[0]),tuple(actual[1]))!=(widths,residuals):
+            raise ValueError('--thin-mid does not match the checkpoint')
+        widths,residuals=actual
+    buffers,steps=make_graph(widths,residuals,args.stationary)
     work=allocate(buffers)
-    weights=pack(steps,args.weights,buffers)
+    full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
+    weights=pack_raw(steps,args.weights,buffers,full_last_head) if packed else pack_torch(buffers,steps,loaded,full_last_head)
     buffers['weights']=Buffer('weights',(1,1,len(weights)),2,0,len(steps),work)
     idx={name:i for i,name in enumerate(buffers)}
     assert BUFFER_BASE+16*len(buffers)<=4096
@@ -130,6 +171,7 @@ def build(args):
     plan=['/* generated by classic/canvas/build.py */','#pragma once','#include "canvas_shaders.h"',
           f'#define CV_COUNT {len(steps)}u',f'#define CV_TABLE_BYTES {BUFFER_BASE+16*len(buffers)}u',
           f'#define CV_BUFFER_BASE {BUFFER_BASE}u',
+          f'#define CV_STEADY_ANCHOR {int(args.stationary)}u',
           f'#define CV_HISTORY_OFFSET {history}u',f'#define CV_CODE_OFFSET {code}u',f'#define CV_POOL_BYTES {pool}u',
           f'#define CV_WEIGHT_OFFSET {work}u',f'#define CV_WEIGHT_BYTES {weights.nbytes}u',
           f'#define CV_FLOW_OFFSET {buffers["flowtex"].offset}u',f'#define CV_MASK_OFFSET {buffers["masktex"].offset}u',
@@ -145,14 +187,13 @@ def build(args):
     plan+=['};']
     for name,data in [('canvas_plan.h',plan),('canvas_shaders.h',shader_lines)]:
         (out/name).write_text('\n'.join(data)+'\n',newline='\n')
-    if args.weights.suffix not in ('.h','.fp16') or not (out/'canvas_weights.h').exists():
-        with (out/'canvas_weights.h').open('w',newline='\n') as file:
-            file.write('/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {\n')
-            for i in range(0,len(weights),32):
-                file.write('    '+','.join(f'0x{x:04x}' for x in weights[i:i+32])+',\n')
-            file.write('};\n')
-        weights.tofile(out/'weights.fp16')
-    (out/'manifest.json').write_text(json.dumps(dict(steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
+    with (out/'canvas_weights.h').open('w',newline='\n') as file:
+        file.write('/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {\n')
+        for i in range(0,len(weights),32):
+            file.write('    '+','.join(f'0x{x:04x}' for x in weights[i:i+32])+',\n')
+        file.write('};\n')
+    weights.tofile(out/'weights.fp16')
+    (out/'manifest.json').write_text(json.dumps(dict(widths=widths,residuals=residuals,steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
                                                       weight_bytes=weights.nbytes,work_bytes=work,code_bytes=sizes,
                                                       history_offset=history,code_offset=code,pool_bytes=pool),indent=2))
     print(f'{len(steps)} passes, {pool} pool bytes, {work} scratch bytes',flush=True)
@@ -162,4 +203,6 @@ if __name__=='__main__':
     p.add_argument('--llc',type=Path,required=True)
     p.add_argument('--weights',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--thin-mid',action='store_true',help='shape of packed review20 weights')
+    p.add_argument('--stationary',action='store_true',help='anchor a confirmed stationary layer in the gather')
     build(p.parse_args())

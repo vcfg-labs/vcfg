@@ -250,6 +250,9 @@ def convolution(k,s):
             T,K,M,t_sh=32,2,2,5
         else:
             T,K,M,t_sh=16,4,4,4
+        assert ow*oh%T==0 and co%M==0,(s['name'],ow,oh,co,T,M)
+        assert T!=16 or (ow%4==0 and oh%4==0),(s['name'],ow,oh)
+        s['split_k']=K
         k.gx=(ow*oh)//T
         k.gy=co//M
         flag=k.read('reset_flag',r_idx)
@@ -322,6 +325,7 @@ def convolution(k,s):
         for name in s['outputs']:k.store(name,pos,out)
         return
     M=4
+    assert ow%8==0 and oh%8==0 and co%M==0,(s['name'],ow,oh,co)
     k.gx=(ow*oh)//64
     k.gy=co//M
     flag=k.read('reset_flag',r_idx)
@@ -366,6 +370,7 @@ def box(k,s):
     by=k.op('add',k.op('add',k.op('shl','%gy',3),k.op('shl',k.op('lshr',q,1),2)),iy)
     row=[f(0)]*6
     any_diff='false'
+    native_diff=f(0)
     for ix in range(4):
         xx=bx if ix==0 else k.op('add',bx,ix)
         va=k.tex('a',xx,by)
@@ -376,8 +381,15 @@ def box(k,s):
         for j in [1,2]:diff=k.op('or',diff,k.compare('une',aa[j],bb[j],'float'),'i1')
         row=[v if ix==0 else k.fa(z,v) for z,v in zip(row,aa+bb)]
         any_diff=diff if ix==0 else k.op('or',any_diff,diff,'i1')
+        if s['steady']:
+            delta=[k.fn('fabs',k.fs(x,y)) for x,y in zip(aa,bb)]
+            native_diff=k.fa(native_diff,k.fa(k.fa(delta[0],delta[1]),delta[2]))
     for c,v in enumerate(row+[k.sel(any_diff,f(1),f(0))]):
         k.lds_store(k.op('add','%tid',64*c),v)
+    if s['steady']:
+        # Separate row sums avoid colour cancellation when a moving texture is
+        # averaged over the box. This LDS segment does not overlap quad sums.
+        k.lds_store(k.op('add','%tid',560),native_diff)
     k.barrier()
     is_quad=k.compare('ult','%tid',16)
     k.e(f'  br i1 {is_quad},label %quad_work,label %quad_done')
@@ -388,6 +400,11 @@ def box(k,s):
         rt=r0 if r==0 else k.op('add',r0,r)
         vals=[k.lds_load(k.op('add',rt,64*c)) for c in range(7)]
         z=[vals[c] if r==0 else k.fa(z[c],vals[c]) for c in range(7)]
+    native_cost=f(0)
+    if s['steady']:
+        for r in range(4):
+            native_cost=k.fa(native_cost,k.lds_load(k.op('add',r0,560+r)))
+        native_cost=k.fm(native_cost,f(1/48))
     z6=k.sel(k.compare('ogt',z[6],f(0),'float'),f(1),f(0))
     qblk=k.op('lshr','%tid',2)
     qq=k.op('and','%tid',3)
@@ -396,10 +413,11 @@ def box(k,s):
     p4=k.index(0,qx,qy,480,270)
     av=[k.fm(a,f(1/16)) for a in z[:6]]
     k.store(lum,p4,k.gray(av[:3]))
-    k.store_vector(a4,p4,av[:3]+[f(0)])
-    k.store_vector(b4,p4,av[3:]+[f(0)])
     d=[k.fn('fabs',k.fs(av[j],av[j+3])) for j in range(3)]
     dd=k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
+    # Alpha was spare. Storing endpoint agreement here needs no new surface.
+    k.store_vector(a4,p4,av[:3]+[native_cost])
+    k.store_vector(b4,p4,av[3:]+[f(0)])
     k.store(static,p4,k.sel(k.compare('olt',dd,f(.006),'float'),f(1),f(0)))
     for c,v in enumerate(z[:6]+[z6]):
         k.lds_store(k.op('add',448+16*c,'%tid'),v)
@@ -501,22 +519,39 @@ def control(k,s):
 
 def hud(k,s):
     id,x,y=k.init(480,270)
-    lum,static,prev,reset=s['inputs']
+    lum,static,prev,reset=s['inputs'][:4]
+    steady=s['steady']
+    if steady:
+        a4=s['inputs'][4]
+        def agreement(p):
+            off=k.op('add',k.op('shl',p,2),3)
+            delta=k.read(a4,off)
+            return k.clampf(k.fm(k.fs(f(.028),delta),f(1/.018)),0,1)
     out=s['outputs'][0]
     def body(i,a):
         xx=k.op('add',x,k.op('sub',k.op('urem',i,3),1))
         yy=k.op('add',y,k.op('sub',k.op('udiv',i,3),1))
         valid=k.op('and',k.compare('ult',xx,480),k.compare('ult',yy,270),'i1')
         p=k.index(0,k.clip(xx,0,479),k.clip(yy,0,269),480,270)
-        return [k.fa(a[0],k.sel(valid,k.read(lum,p),f(0))),k.fa(a[1],k.sel(valid,f(1),f(0)))]
-    sum,n=k.accumulate('hud_window',9,[f(0)]*2,body)
-    edge=k.fn('fabs',k.fs(k.read(lum,id),k.fm(sum,k.fn('amdgcn.rcp',n))))
+        values=[k.fa(a[0],k.sel(valid,k.read(lum,p),f(0))),k.fa(a[1],k.sel(valid,f(1),f(0)))]
+        if steady:
+            values.append(k.fa(a[2],k.sel(valid,agreement(p),f(0))))
+        return values
+    sums=k.accumulate('hud_window',9,[f(0)]*(3 if steady else 2),body)
+    inv=k.fn('amdgcn.rcp',sums[1])
+    edge=k.fn('fabs',k.fs(k.read(lum,id),k.fm(sums[0],inv)))
     good=k.compare('ogt',edge,f(.02),'float')
     cold=k.compare('ne',k.flag(1),0)
     running=k.compare('oeq',k.read(reset,0),f(0),'float')
     current=k.sel(running,k.read(static,id),f(0))
     protect=k.sel(k.op('and',good,k.op('xor',cold,'true','i1'),'i1'),k.fm(current,k.read(prev,id)),f(0))
-    k.store(out,k.index(0,x,y,512,270),protect)
+    pos=k.index(0,x,y,512,270)
+    if steady:
+        neighbourhood=k.clampf(k.fm(k.fs(k.fm(sums[2],inv),f(.28)),f(1/.42)),0,1)
+        trust=k.sel(running,k.fm(agreement(id),neighbourhood),f(0))
+        pos=k.op('shl',pos,1)
+        k.store(out,k.op('add',pos,1),trust)
+    k.store(out,pos,protect)
     k.store(prev,id,current)
 
 def resize(k,s):
@@ -536,12 +571,13 @@ def lowwarp(k,s):
     # Each workgroup processes one channel. Both values are in bounds.
     b=k.op('or',k.op('and',k.compare('uge',c,3),k.compare('ult',c,6),'i1'),k.compare('uge',c,10),'i1')
     j=k.sel(b,2,0,'i32')
-    cr=k.clip(c,0,5)
-    ce=k.op('and',k.op('sub',c,6),3)
+    rgb_channel=k.compare('ult',c,6)
+    channel=k.sel(rgb_channel,k.clip(c,0,5),k.op('and',k.op('sub',c,6),3),'i32')
+    desc=k.sel(rgb_channel,k.vd(rgb),k.sel(b,k.vd(eb),k.vd(ea),'<4 x i32>'),'<4 x i32>')
     def tap(px,py):
-        ii=k.index(cr,px,py,W,H)
-        jj=k.index(ce,px,py,W,H)
-        return k.sel(k.compare('ult',c,6),k.read(rgb,ii),k.sel(b,k.read(eb,jj),k.read(ea,jj)))
+        ii=k.index(channel,px,py,W,H)
+        off=k.op('shl',ii,2)
+        return k.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {desc},i32 {off},i32 0,i32 0)')
     def warped(px,py):
         pos=k.index(j,px,py,W,H)
         xx=k.fa(k.cf(px),k.read(flow,pos))
@@ -788,20 +824,71 @@ def gather(k,s):
     v=k.fm(k.fa(k.cf(y),f(.5)),f(1/FULL_H))
     field=k.tex('corrected',u,v,True)
     mask=k.channel(k.tex('mask',u,v,True,1),0)
-    protect=k.channel(k.tex('hud',u,v,True,1),0)
+    steady=s['steady']
+    support=k.tex('hud',u,v,True,3 if steady else 1)
+    protect=k.channel(support,0)
     d=[k.channel(field,c) for c in range(4)]
-    a=k.tex('a',k.fa(u,k.fm(d[0],f(1/QW))),k.fa(v,k.fm(d[1],f(1/QH))),True,7)
-    b=k.tex('b',k.fa(u,k.fm(d[2],f(1/QW))),k.fa(v,k.fm(d[3],f(1/QH))),True,7)
-    rgb=[k.lerp(k.channel(b,c),k.channel(a,c),mask) for c in range(3)]
+    au=k.fa(u,k.fm(d[0],f(1/QW)))
+    av=k.fa(v,k.fm(d[1],f(1/QH)))
+    bu=k.fa(u,k.fm(d[2],f(1/QW)))
+    bv=k.fa(v,k.fm(d[3],f(1/QH)))
+    sample_label='infer'
+    if steady:
+        def ramp(dx,dy):
+            x=k.fn('fabs',dx)
+            y=k.fn('fabs',dy)
+            extent=k.v(f'call float @llvm.maxnum.f32(float {x},float {y})')
+            return k.clampf(k.fm(k.fs(extent,f(.80)),f(1/.65)),0,1)
+        sa=ramp(d[0],d[1])
+        sb=ramp(d[2],d[3])
+        motion=k.v(f'call float @llvm.maxnum.f32(float {sa},float {sb})')
+        anchor=k.fm(k.channel(support,1),motion)
+        inverse_mask=k.fs(f(1),mask)
+        moving=k.compare('ogt',motion,f(0),'float')
+        k.e(f'  br i1 {moving},label %owners,label %sample')
+        k.e('owners:')
+        def keep(su,sv,shift):
+            src=k.channel(k.tex('hud',su,sv,True,3),1)
+            trust=k.clampf(k.fm(k.fs(src,f(.60)),f(1/.40)),0,1)
+            return k.fs(f(1),k.fm(trust,shift))
+        wa=k.fm(mask,keep(au,av,sa))
+        wb=k.fm(inverse_mask,keep(bu,bv,sb))
+        total=k.fa(wa,wb)
+        safe=k.v(f'call float @llvm.maxnum.f32(float {total},float {f(.0001)})')
+        inv=k.fn('amdgcn.rcp',safe)
+        na=k.fm(wa,inv)
+        nb=k.fm(wb,inv)
+        recheck=k.clampf(k.fm(k.fs(f(.18),total),f(1/.18)),0,1)
+        k.e('  br label %sample')
+        k.e('sample:')
+        w_a=k.v(f'phi float [{mask},%infer],[{na},%owners]')
+        w_b=k.v(f'phi float [{inverse_mask},%infer],[{nb},%owners]')
+        fallback=k.v(f'phi float [{f(0)},%infer],[{recheck},%owners]')
+        sample_label='sample'
+    a=k.tex('a',au,av,True,7)
+    b=k.tex('b',bu,bv,True,7)
+    if steady:
+        rgb=[k.fa(k.fm(k.channel(a,c),w_a),k.fm(k.channel(b,c),w_b)) for c in range(3)]
+        protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {fallback})')
+    else:
+        rgb=[k.lerp(k.channel(b,c),k.channel(a,c),mask) for c in range(3)]
     ui=k.compare('ogt',protect,f(0),'float')
+    if steady:
+        ui=k.op('or',ui,k.compare('ogt',anchor,f(0),'float'),'i1')
     k.e(f'  br i1 {ui},label %hud,label %render')
     k.e('hud:')
     a=k.tex('a',x,y)
     b=k.tex('b',x,y)
+    if steady:
+        delta=[k.fn('fabs',k.fs(k.channel(a,c),k.channel(b,c))) for c in range(3)]
+        dd=k.fm(k.fa(k.fa(delta[0],delta[1]),delta[2]),f(1/3))
+        local=k.clampf(k.fm(k.fs(f(.065),dd),f(1/.040)),0,1)
+        weight=k.fm(anchor,local)
+        protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {weight})')
     new=[k.lerp(rgb[c],k.fm(k.fa(k.channel(a,c),k.channel(b,c)),f(.5)),protect) for c in range(3)]
     k.e('  br label %render')
     k.e('render:')
-    o=[k.v(f'phi float [{a},%infer],[{b},%hud]') for a,b in zip(rgb,new)]
+    o=[k.v(f'phi float [{a},%{sample_label}],[{b},%hud]') for a,b in zip(rgb,new)]
     k.tstore('mid',x,y,k.vec(o+[f(1)]))
 
 def retain(k,s):
