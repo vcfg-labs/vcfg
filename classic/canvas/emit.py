@@ -287,18 +287,21 @@ def scalar_floats(k,desc,off,n):
         at+=width
     return values
 
-def pingpong(k,n,load,compute,acc_n):
-    """Steps 0..n-1 of a convolution loop, two per iteration (plus a tail).
+PREFETCH=2
 
-    The data of step s+1 (load(index) -> [(value, type)]) is loaded into the
-    other of two register sets before step s is computed, so its wait overlaps
-    the arithmetic of step s and no register copy (with its full wait) sits on
-    the loop edge. Every step ends with +0.0 on each accumulator, as in the
-    old loops."""
-    assert n>=2
+def pingpong(k,n,load,compute,acc_n,depth=PREFETCH):
+    """Steps 0..n-1 of a convolution loop, depth+1 per iteration (plus a tail).
+
+    The data of step s+depth (load(index) -> [(value, type)]) is loaded into a
+    free one of depth+1 register sets before step s is computed, so its wait
+    overlaps the arithmetic of the depth steps in between, and no register copy
+    (with its full wait) sits on the loop edge. Every step ends with +0.0 on
+    each accumulator, as in the old loops."""
+    U=depth+1
+    assert n>=U
     def clamp(i):
         return k.v(f'call i32 @llvm.smin.i32(i32 {i},i32 {n-1})')
-    first=load(0)
+    first=[load(i) for i in range(depth)]
     k.e('  br label %channels_pre')
     k.e('channels_pre:')
     k.e('  br label %channels')
@@ -307,28 +310,30 @@ def pingpong(k,n,load,compute,acc_n):
     acc=[f'%ch_a{j}' for j in range(acc_n)]
     for j,a in enumerate(acc):
         k.e(f'  {a} = phi float [{f(0)},%channels_pre],[@@A{j}@@,%channels]')
-    A=[]
-    for j,(v,t) in enumerate(first):
-        A.append((f'%ch_d{j}',t))
-        k.e(f'  %ch_d{j} = phi {t} [{v},%channels_pre],[@@D{j}@@,%channels]')
-    s0=k.op('shl','%ch_it',1)
-    sets=[A,None]
+    sets=[None]*U
+    for i,data in enumerate(first):
+        sets[i]=[]
+        for j,(v,t) in enumerate(data):
+            sets[i].append((f'%ch_d{i}_{j}',t))
+            k.e(f'  %ch_d{i}_{j} = phi {t} [{v},%channels_pre],[@@D{i}_{j}@@,%channels]')
+    s0=k.op('mul','%ch_it',U)
     vals=list(acc)
-    for j in range(2):
-        step=k.op('add',s0,1) if j else s0
-        sets[(j+1)%2]=load(clamp(k.op('add',step,1)))
+    for j in range(U):
+        step=k.op('add',s0,j) if j else s0
+        sets[(j+depth)%U]=load(clamp(k.op('add',step,depth)))
         vals=[k.fa(v,f(0)) for v in compute(step,[v for v,_ in sets[j]],vals)]
     fill={f'@@A{j}@@':vals[j] for j in range(acc_n)}
-    fill.update({f'@@D{j}@@':v for j,(v,_) in enumerate(sets[0])})
+    for i in range(depth):
+        fill.update({f'@@D{i}_{j}@@':v for j,(v,_) in enumerate(sets[i])})
     for i,line in enumerate(k.code):
         if '@@' in line:
             k.code[i]=re.sub(r'@@\w+@@',lambda m:fill[m.group(0)],line)
     k.e('  %ch_next = add i32 %ch_it,1')
-    more=k.compare('ult','%ch_next',n//2)
+    more=k.compare('ult','%ch_next',n//U)
     k.e(f'  br i1 {more},label %channels,label %channels_done')
     k.e('channels_done:')
-    if n%2:
-        vals=[k.fa(v,f(0)) for v in compute(n-1,[v for v,_ in sets[0]],vals)]
+    for i in range(n%U):
+        vals=[k.fa(v,f(0)) for v in compute(n-n%U+i,[v for v,_ in sets[i]],vals)]
     return vals
 
 def convolution(k,s):
@@ -416,7 +421,9 @@ def convolution(k,s):
                 pv=k.sel(valid,expand(b),f(0))
                 vals=[fmad(pv,wc[t*M+m],vals[m]) for m in range(M)]
             return vals
-        sums=pingpong(k,ci,load,compute,M)
+        # Three register sets when the prefetched weights are at most 9 SGPRs per
+        # step; 18-dword weight sets (M = 2) keep two sets to stay within 96 SGPRs.
+        sums=pingpong(k,ci,load,compute,M,depth=2 if not prefetch_w or taps_n*M<=9 else 1)
         base=k.op('mul','%gy',M)
         co_ids=[base if m==0 else k.op('add',base,m) for m in range(M)]
         lanes_out=None
