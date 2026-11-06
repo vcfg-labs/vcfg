@@ -59,6 +59,15 @@ __declspec(dllexport) void rt_st32(u32 v, u32 base, u32 size, u32 voff, u32 soff
     if (!ok(base, size, off, 4) || (off & 3)) return;
     *(u32 *)(g_pool + base + off) = v;
 }
+/* buffer atomic umax (lanes run one after another: plain read-modify-write), returns the old value */
+__declspec(dllexport) u32 rt_atomax(u32 v, u32 base, u32 size, u32 voff, u32 soff)
+{
+    u32 off = voff + soff;
+    if (!ok(base, size, off, 4) || (off & 3)) return 0;
+    u32 *q = (u32 *)(g_pool + base + off), old = *q;
+    if (v > old) *q = v;
+    return old;
+}
 /* scalar buffer load: dword aligned (the hardware ignores the low two bits) */
 __declspec(dllexport) u32 rt_sld(u32 base, u32 size, u32 off)
 {
