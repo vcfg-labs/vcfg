@@ -217,7 +217,25 @@ typedef struct {
     uint64_t caddr; uint32_t cidx;
     uint32_t walk_us, dwords, calls, draws;
     uint64_t cpu_t;
+    int bk; uint32_t bfs; uint64_t baddr;   // mv mode: candidate B fragment (A uses zk / zfs / zaddr)
 } pd_slot_t;
+// mv mode ('mv' token in depth_probe): the dump captures the game's velocity candidates instead of the depth.
+// Candidates = 2-channel 16-bit colour targets of at least half the display size, collected over all scans (the
+// geometry submit and the post-process submit are often scanned in different frames), ranked by mv_score; up to two
+// of them (MV_MAX) are captured raw (gvc8 mode 4: the centre sample of each 4x4 cell, read through a UINT T#, both
+// 16-bit channels packed into one dword, lossless for FLOAT / UNORM / SNORM) into the slot's depth area:
+// A at 0, B at PD_MV_B (2 x 480*270*4 = 0xFD200 = the depth grid), so the ring keeps its size.
+// A is the tracked target (spliced before an overwrite, else next-frame); B is always copied at the next frame start.
+#define MV_MAX      2
+#define MV_NC       8
+#define PD_MV_B     0x80000u
+#define GVO_PD_B    0x05A100u                  // timestamps of candidate B per slot {t0, t1}
+static int g_mv = 0;
+static uint64_t g_mv_pin[MV_MAX]; static int g_mv_npin = 0;   // 'mv=<hex address>' tokens: these first
+typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zdraws, flags, samp_ps, samp_cs, slots,
+                 seen, scan, tok; int score; } mv_cand_t;
+static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
+static struct { int n; mv_cand_t c[MV_MAX]; } MVD;            // frozen at dump start (published by g_pd_want)
 static int g_probe = 0;                         // armed for this title by the depth_probe file
 static int g_pd_split = 0;                      // 'split' token: allow cutting inside a DCB entry
 static uint8_t *g_pdr = NULL;                   // the ring
@@ -284,8 +302,8 @@ static uint32_t *ts_eop(uint32_t *p, volatile uint64_t *slot)
     return p;
 }
 
-// depth probe: output buffers of the next mode 1 / mode 3 capture (0 = the velocity build's GVW grid)
-static uint64_t g_cap_out_z = 0, g_cap_out_c = 0;
+// depth probe: output buffers of the next mode 1 / mode 3 / mode 4 capture (0 = the velocity build's GVW grid)
+static uint64_t g_cap_out_z = 0, g_cap_out_c = 0, g_cap_out_v = 0;
 
 // One capture: wait for the game's work so far, flush its CB / DB caches over the target, run gvc8 into our grid,
 // wait for our dispatch (so the game cannot overwrite the target before we read it), write the done label,
@@ -297,8 +315,15 @@ static uint32_t *emit_capture(uint32_t *p, int k, uint64_t a, const pm4_desc_t *
     uint32_t *tb = (uint32_t *)GVO(GVO_CTAB + (uint32_t)k * 0x80u);
     uint64_t size = (uint64_t)d->pitch * d->alloc_h * (d->depth ? (d->fmt == 1 ? 2u : 4u) : pm4_cb_bpp(d->fmt));
     if (!size || !mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ)) return NULL;   // never point the GPU at a hole
-    if (!mk_t_target(tb, a, d, w, h)) return NULL;
-    if (mode == 3) {                                       // depth probe: colour centre sample, RGBA8 (gvc8 mode 3)
+    if (mode == 4) {                                       // mv probe: raw 16-bit channels through a UINT T#
+        if (d->depth || d->fmt != 5u || !g_cap_out_v) return NULL;   // 16_16 only (gvc8 packs 2 x 16 bits)
+        pm4_desc_t r = *d; r.num = 0;
+        if (!mk_t_target(tb, a, &r, w, h)) return NULL;
+        tb[1] = (tb[1] & ~(0xFu << 26)) | (4u << 26);      // IMG_NUM_FORMAT_UINT: image_load returns the raw bits
+        mk_v(tb + 8, g_cap_out_v, CELLS_W * CELLS_H * 4);
+    } else if (!mk_t_target(tb, a, d, w, h)) return NULL;
+    if (mode == 4) {
+    } else if (mode == 3) {                                // depth probe: colour centre sample, RGBA8 (gvc8 mode 3)
         if (!g_cap_out_c) return NULL;
         mk_v(tb + 8, g_cap_out_c, CELLS_W * CELLS_H * 4);
     } else if (mode == 1) mk_v(tb + 8, g_cap_out_z ? g_cap_out_z : GVA(g_gvw + GVW_Z), CELLS_W * CELLS_H * 8);
@@ -365,20 +390,23 @@ static int frag_capture(void **d, uint32_t *s, uint64_t a, const pm4_desc_t *dd,
 }
 
 // ---- depth probe, submit thread ----
-// one probe fragment (own DCB entry): GPU timestamp, capture into ring slot s (part 0 depth, 1 colour), timestamp
+// one probe fragment (own DCB entry): GPU timestamp, capture into ring slot s (part 0 depth / mv candidate A,
+// 1 colour, 2 mv candidate B), timestamp
 static int probe_frag(void **fd, uint32_t *fsz, uint64_t a, const pm4_desc_t *dd, uint32_t w, uint32_t h, uint32_t mode,
                       int s, int part, const pm4_csregs_t *rest, int *k_out, uint32_t *fs_out)
 {
     int k = ring_take();
     if (k < 0) return 0;
     uint32_t *p0 = (uint32_t *)GVO(GVO_FRAG + (uint32_t)k * 0x400u), *p = p0;
-    volatile uint64_t *ts = (volatile uint64_t *)GVO(GVO_PD + (uint32_t)s * 32u + (uint32_t)part * 16u);
+    volatile uint64_t *ts = (volatile uint64_t *)GVO(part == 2 ? GVO_PD_B + (uint32_t)s * 16u
+                                                               : GVO_PD + (uint32_t)s * 32u + (uint32_t)part * 16u);
     ts[1] = 0;
     p = ts_eop(p, &ts[0]);
     g_cap_out_z = GVA(g_pdr + (uint32_t)s * PD_SLOT_SZ);
     g_cap_out_c = GVA(g_pdr + (uint32_t)s * PD_SLOT_SZ + PD_C_OFF);
+    g_cap_out_v = GVA(g_pdr + (uint32_t)s * PD_SLOT_SZ + (part == 2 ? PD_MV_B : 0u));
     uint32_t *q = emit_capture(p, k, a, dd, w, h, mode, 0, rest);
-    g_cap_out_z = g_cap_out_c = 0;
+    g_cap_out_z = g_cap_out_c = g_cap_out_v = 0;
     if (!q) { g_ring_seq[k] = 0; ts[0] = 0; return 0; }
     q = ts_eop(q, &ts[1]);
     *fd = p0; *fsz = (uint32_t)(q - p0) * 4u;
@@ -399,6 +427,7 @@ static int probe_frame_begin(void)
     d->zhow = PDZ_NONE; d->zk = d->ck = -1; d->zfs = d->cfs = 0;
     d->zaddr = d->caddr = 0; d->zw = d->zh = d->zord_seen = d->rewritten = 0; d->cidx = 0xFFFFFFFFu;
     d->walk_us = d->dwords = d->calls = d->draws = 0; d->cpu_t = 0;
+    d->bk = -1; d->bfs = 0; d->baddr = 0;
     g_pd_next++;
     __atomic_sub_fetch(&g_pd_want, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&d->st, 1, __ATOMIC_RELEASE);
@@ -411,7 +440,8 @@ static int probe_splice_frag(void **fd, uint32_t *fsz, uint64_t a, uint32_t w, u
 {
     if (g_pd_cur < 0) return 0;
     pd_slot_t *d = &g_pd[g_pd_cur];
-    if (!probe_frag(fd, fsz, a, &R.cfg.zcap, w, h, 1, g_pd_cur, 0, rest, &d->zk, &d->zfs)) return 0;
+    if (g_mv ? !probe_frag(fd, fsz, a, &MVD.c[0].cap, w, h, 4, g_pd_cur, 0, rest, &d->zk, &d->zfs)
+             : !probe_frag(fd, fsz, a, &R.cfg.zcap, w, h, 1, g_pd_cur, 0, rest, &d->zk, &d->zfs)) return 0;
     *sl = d->zk;
     return 1;
 }
@@ -420,14 +450,33 @@ static int probe_splice_frag(void **fd, uint32_t *fsz, uint64_t a, uint32_t w, u
 // flipped, before any game command of this frame. Two own entries in front of the game's. Returns how many.
 static uint32_t probe_prepend(void **od, uint32_t *os, void **oc, uint32_t *ocs, uint32_t count, int is_flip)
 {
-    if (count + 2u > (is_flip ? GV_MAXE - 1u : GV_MAXE)) return 0;   // no room in this call: try the next one
+    if (count + (g_mv ? 3u : 2u) > (is_flip ? GV_MAXE - 1u : GV_MAXE)) return 0;   // no room in this call: try the next one
     int s = g_pd_pend;
     pd_slot_t *d = &g_pd[s];
     g_pd_pend = -1;
     uint32_t n = 0;
     pm4_csregs_t none;
     memset(&none, 0, sizeof(none));   // full wait recipe (CS partial flush + EOP wait), no game registers to give back
-    if (d->zhow == PDZ_NEXT) {
+    if (g_mv) {
+        // A: unless spliced before an overwrite last frame, copy it now (also when the walk could not prove that it
+        // survived: zhow stays in the meta file as the diagnosis); B: always now, at its scanned address
+        if (d->zk < 0 && MVD.n > 0) {
+            const mv_cand_t *c = &MVD.c[0];
+            uint64_t a = d->zhow == PDZ_NEXT && d->zaddr ? d->zaddr : c->base;
+            uint32_t w = d->zhow == PDZ_NEXT && d->zw ? d->zw : c->w, h = d->zhow == PDZ_NEXT && d->zh ? d->zh : c->h;
+            if (probe_frag(&od[n], &os[n], a, &c->cap, w, h, 4, s, 0, &none, &d->zk, &d->zfs)) {
+                d->zaddr = a; d->zw = w; d->zh = h;
+                oc[n] = NULL; ocs[n] = 0; n++;
+            } else d->zhow = PDZ_REFUSED;
+        }
+        if (MVD.n > 1) {
+            const mv_cand_t *c = &MVD.c[1];
+            if (probe_frag(&od[n], &os[n], c->base, &c->cap, c->w, c->h, 4, s, 2, &none, &d->bk, &d->bfs)) {
+                d->baddr = c->base;
+                oc[n] = NULL; ocs[n] = 0; n++;
+            }
+        }
+    } else if (d->zhow == PDZ_NEXT) {
         if (probe_frag(&od[n], &os[n], d->zaddr, &R.cfg.zcap, d->zw, d->zh, 1, s, 0, &none, &d->zk, &d->zfs)) {
             oc[n] = NULL; ocs[n] = 0; n++;
         } else d->zhow = PDZ_REFUSED;
@@ -576,10 +625,11 @@ int gv_load(void *(*alloc)(size_t, size_t, int))
 int gv_armed(void) { return g_armed; }
 
 // canvas build: the depth probe is armed only when /data/bb_probe/depth_probe exists and lists this title (or '*').
-// Tokens (spaces, commas or new lines): CUSAxxxxx | * | split (allow cutting inside a DCB entry at the alias point).
+// Tokens (spaces, commas or new lines): CUSAxxxxx | * | split (allow cutting inside a DCB entry at the alias point) |
+// mv (dumps capture the game's velocity candidates instead of the depth) | mv=<hex address> (pin a candidate, up to 2).
 // No memory is taken here; the 4.6 MB ring + 384 KB of command memory come at the first dump (gv_io_tick).
 // 1 = the title (or '*') is listed in the file; *split set by the 'split' token. -1 = no file.
-static int list_has_title(const char *path, int *split)
+static int list_has_title(const char *path, int *split, int *mv)
 {
     int fd = sceKernelOpen(path, 0, 0);
     if (fd < 0) return -1;
@@ -598,6 +648,24 @@ static int list_has_title(const char *path, int *split)
         size_t len = (size_t)(e - p);
         if (len == 1 && p[0] == '*') match = 1;
         else if (len == 5 && strncmp(p, "split", 5) == 0) { if (split) *split = 1; }
+        else if (len == 2 && strncmp(p, "mv", 2) == 0) { if (mv) *mv = 1; }
+        else if (len > 3 && strncmp(p, "mv=", 3) == 0) {
+            if (mv) {
+                *mv = 1;
+                uint64_t a = 0; int ok = 1;
+                const char *q = p + 3;
+                if (e - q > 2 && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+                for (; q < e; q++) {
+                    char ch = *q; uint32_t v;
+                    if (ch >= '0' && ch <= '9') v = (uint32_t)(ch - '0');
+                    else if (ch >= 'a' && ch <= 'f') v = (uint32_t)(ch - 'a' + 10);
+                    else if (ch >= 'A' && ch <= 'F') v = (uint32_t)(ch - 'A' + 10);
+                    else { ok = 0; break; }
+                    a = (a << 4) | v;
+                }
+                if (ok && a && g_mv_npin < MV_MAX) g_mv_pin[g_mv_npin++] = a;
+            }
+        }
         else if (len == strlen(g_title) && strncmp(p, g_title, len) == 0) match = 1;
         p = e;
     }
@@ -609,9 +677,9 @@ static int list_has_title(const char *path, int *split)
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
 {
     gv_read_title();
-    int split = 0;
-    int diag = list_has_title(GV_DIR "/depth_probe", &split);
-    int zfg = list_has_title(GV_DIR "/depth_fg", NULL);
+    int split = 0, mv = 0;
+    int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv);
+    int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL);
     if (diag == 0) klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title);
     if (zfg == 0) klog("[bb_probe] depth_fg file present, title %s not listed: FG without game depth\n", g_title);
     if (diag != 1 && zfg != 1) return 0;
@@ -623,10 +691,12 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_pd_split = split;
+    g_mv = diag == 1 && mv;
     g_probe = 1;
     g_armed = 1;
-    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s%s\n", g_title, g_appver, split ? ", split" : "",
-         g_zfg ? ", depth_fg (frame generator reads the game's depth)" : "");
+    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s%s%s\n", g_title, g_appver, split ? ", split" : "",
+         g_zfg ? ", depth_fg (frame generator reads the game's depth)" : "",
+         g_mv ? ", mv (dumps capture velocity candidates, no depth)" : "");
     return 1;
 }
 
@@ -703,6 +773,7 @@ static void frame_begin(void)
     R.pf.trk_on = track;
     if (track && !g_probe) { R.pf.trk_desc = R.cfg.vd; R.pf.trk_ordinal = R.cfg.vord; }
     if (track && g_probe) { R.pf.trk_desc = R.cfg.zd; R.pf.trk_ordinal = R.cfg.zord; }
+    if (track && g_probe && g_mv && MVD.n > 0) { R.pf.trk_desc = MVD.c[0].d; R.pf.trk_ordinal = MVD.c[0].ord; }
     R.pf.ndisplay = (uint32_t)g_ndisp;
     for (int i = 0; i < g_ndisp; i++) R.pf.display[i] = g_disp[i];
     // Allow 10 ms budget on the first 8 tracking frames of a candidate so large-DCB games (e.g. CUSA08519: 118k dwords)
@@ -1461,6 +1532,7 @@ static struct {
     uint64_t t_stat, t_scan, t_trig, t_dump0;
     uint32_t scans, retries, run, written, ringfull0;
     uint64_t gz_ticks, gc_ticks; uint32_t gz_n, gc_n, walk_sum, walk_max, walk_n, zok;
+    uint64_t gb_ticks; uint32_t gb_n, bok;
     int active;
     char meta[96];
 } P;
@@ -1495,6 +1567,84 @@ static int probe_mem(void)
     return 1;
 }
 
+static const char *mv_decode(uint32_t num)
+{
+    return num == 7 ? "half" : num == 0 ? "unorm16" : num == 1 ? "snorm16" : num == 5 ? "sint16" : "uint16";
+}
+
+static int mv_score(const mv_cand_t *c)
+{
+    int s = c->d.num == 7 ? 30 : c->d.num == 1 ? 20 : c->d.num == 0 ? 15 : 0;
+    if (c->flags & PM4RT_SAMPLED) s += 20;
+    if (c->zdraws) s += 20;
+    if (c->draws >= 64u) s += 20;
+    if (c->w >= g_dw && c->h >= g_dh) s += 10;
+    if (c->flags & PM4RT_ALIASED) s -= 30;
+    for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base) s += 1000 - 100 * i;
+    return s;
+}
+
+// mv mode: remember every 2-channel 16-bit target of at least half the display size seen by this scan
+static void mv_collect(const pm4_frame_t *f)
+{
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if (r->d.depth || r->d.fmt != 5u || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
+        if (r->w < g_dw / 2u || r->h < g_dh / 2u) continue;
+        int j = -1;
+        for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == r->base) { j = k; break; }
+        int fresh = j < 0;
+        if (fresh) {
+            if (g_mvc_n < MV_NC) j = g_mvc_n++;
+            else {   // table full: replace the weakest
+                j = 0;
+                for (int k = 1; k < MV_NC; k++) if (g_mvc[k].score < g_mvc[j].score) j = k;
+            }
+            memset(&g_mvc[j], 0, sizeof(g_mvc[j]));
+            g_mvc[j].base = r->base;
+        }
+        mv_cand_t *c = &g_mvc[j];
+        uint32_t tt, tp;
+        // descriptor of the observation with the most draws (the geometry passes): the tracker needs that one
+        if (fresh || r->draws > c->draws) {
+            c->d = r->d; c->cap = r->d; c->w = r->w; c->h = r->h; c->ord = r->ordinal; c->draws = r->draws;
+            c->zdraws = r->zdraws; c->slots = r->slot_mask;
+            c->tok = pm4_rt_game_tsharp(r, &tt, &tp) ? 1u : 0u;
+            if (c->tok) { c->cap.tile = tt; c->cap.pitch = tp; }
+        } else if (!c->tok && pm4_rt_game_tsharp(r, &tt, &tp)) {
+            c->tok = 1; c->cap.tile = tt; c->cap.pitch = tp;   // the T# the game samples it with (post-process scan)
+        }
+        c->flags |= r->flags;
+        if (r->samp_ps > c->samp_ps) c->samp_ps = r->samp_ps;
+        if (r->samp_cs > c->samp_cs) c->samp_cs = r->samp_cs;
+        c->seen++; c->scan = P.scans;
+    }
+    for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
+    for (int k = 0; k < g_mvc_n; k++) {
+        const mv_cand_t *c = &g_mvc[k];
+        lg("GVP mv cand %d: %010llx 16_16 %s %ux%u pitch %u allocH %u tile %u (capture T#: %s pitch %u tile %u) | draws %u "
+           "zdraws %u slots %03x flags %04x sampled ps %u cs %u | ord %u seen %u last scan %u | score %d\n", k,
+           (unsigned long long)c->base, pm4_num_name(c->d.num), c->w, c->h, c->d.pitch, c->d.alloc_h, c->d.tile,
+           c->tok ? "game" : "CB", c->cap.pitch, c->cap.tile, c->draws, c->zdraws, c->slots, c->flags, c->samp_ps,
+           c->samp_cs, c->ord, c->seen, c->scan, c->score);
+    }
+}
+
+// dump start: the best MV_MAX candidates (pinned addresses first)
+static void mv_pick(void)
+{
+    int used[MV_NC] = { 0 };
+    MVD.n = 0;
+    while (MVD.n < MV_MAX) {
+        int b = -1;
+        for (int k = 0; k < g_mvc_n; k++)
+            if (!used[k] && (b < 0 || g_mvc[k].score > g_mvc[b].score)) b = k;
+        if (b < 0) break;
+        used[b] = 1;
+        MVD.c[MVD.n++] = g_mvc[b];
+    }
+}
+
 static void probe_scan(void)
 {
     pm4_frame_t *f = &g_scan;
@@ -1515,6 +1665,7 @@ static void probe_scan(void)
         return;
     }
     P.retries = 0;
+    if (g_mv) mv_collect(f);
     int bz = -1, bd = -1;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
@@ -1593,16 +1744,29 @@ static void probe_drain(uint64_t now)
         volatile uint64_t *ts = (volatile uint64_t *)GVO(GVO_PD + (uint32_t)s * 32u);
         int zd = d->zk < 0 || ((int32_t)((uint32_t)clbl(d->zk)[1] - d->zfs) >= 0 && ts[1]);
         int cd = d->ck < 0 || ((int32_t)((uint32_t)clbl(d->ck)[1] - d->cfs) >= 0 && ts[3]);
-        if (!(zd && cd) && d->cpu_t && now - d->cpu_t < 1000000u) continue;
+        volatile uint64_t *tb = (volatile uint64_t *)GVO(GVO_PD_B + (uint32_t)s * 16u);
+        int bd = !g_mv || d->bk < 0 || ((int32_t)((uint32_t)clbl(d->bk)[1] - d->bfs) >= 0 && tb[1]);
+        if (!(zd && cd && bd) && d->cpu_t && now - d->cpu_t < 1000000u) continue;
         __atomic_store_n(&d->st, 4, __ATOMIC_RELEASE);
-        char zn[64] = "-", cn[64] = "-";
+        char zn[64] = "-", cn[64] = "-", bn[64] = "-";
         uint8_t *slot = g_pdr + (uint32_t)s * PD_SLOT_SZ;
-        double gz = -1, gc = -1;
+        double gz = -1, gc = -1, gb = -1;
         if (d->zk >= 0 && zd) {
-            snprintf(zn, sizeof(zn), "%s_r%u_f%u_depth_480x270_f32x2.bin", g_title, P.run, d->idx);
-            pd_write(zn, slot, CELLS_W * CELLS_H * 8);
+            if (g_mv) {
+                snprintf(zn, sizeof(zn), "%s_r%u_f%u_mvA_480x270_raw16x2.bin", g_title, P.run, d->idx);
+                pd_write(zn, slot, CELLS_W * CELLS_H * 4);
+            } else {
+                snprintf(zn, sizeof(zn), "%s_r%u_f%u_depth_480x270_f32x2.bin", g_title, P.run, d->idx);
+                pd_write(zn, slot, CELLS_W * CELLS_H * 8);
+            }
             if (ts[1] > ts[0]) { P.gz_ticks += ts[1] - ts[0]; P.gz_n++; gz = pd_ms(ts[1] - ts[0]); }
             P.zok++;
+        }
+        if (g_mv && d->bk >= 0 && bd) {
+            snprintf(bn, sizeof(bn), "%s_r%u_f%u_mvB_480x270_raw16x2.bin", g_title, P.run, d->idx);
+            pd_write(bn, slot + PD_MV_B, CELLS_W * CELLS_H * 4);
+            if (tb[1] > tb[0]) { P.gb_ticks += tb[1] - tb[0]; P.gb_n++; gb = pd_ms(tb[1] - tb[0]); }
+            P.bok++;
         }
         if (d->ck >= 0 && cd) {
             snprintf(cn, sizeof(cn), "%s_r%u_f%u_color_480x270_rgba8.bin", g_title, P.run, d->idx);
@@ -1611,15 +1775,24 @@ static void probe_drain(uint64_t now)
         }
         P.walk_sum += d->walk_us; P.walk_n++; if (d->walk_us > P.walk_max) P.walk_max = d->walk_us;
         FILE *o = fopen(P.meta, "a");
-        if (o) {
+        if (o && g_mv) {
+            fprintf(o, "frame %u gvframe %u mvA %s %s addr %010llx %ux%u ord_seen %u rewritten %u | mvB %s addr %010llx | "
+                       "colour %s idx %u addr %010llx | walk_us %u dw %u calls %u draws %u | gpu_ms a %.3f b %.3f colour %.3f\n",
+                    d->idx, d->frame, pdz_name(d->zhow), zn, (unsigned long long)d->zaddr, d->zw, d->zh, d->zord_seen,
+                    d->rewritten, bn, (unsigned long long)d->baddr, cn, d->cidx, (unsigned long long)d->caddr, d->walk_us,
+                    d->dwords, d->calls, d->draws, gz, gb, gc);
+            fclose(o);
+        } else if (o) {
             fprintf(o, "frame %u gvframe %u depth %s %s addr %010llx %ux%u ord_seen %u rewritten %u | colour %s idx %u addr %010llx | "
                        "walk_us %u dw %u calls %u draws %u | gpu_ms depth %.3f colour %.3f\n", d->idx, d->frame, pdz_name(d->zhow),
                     zn, (unsigned long long)d->zaddr, d->zw, d->zh, d->zord_seen, d->rewritten, cn, d->cidx,
                     (unsigned long long)d->caddr, d->walk_us, d->dwords, d->calls, d->draws, gz, gc);
             fclose(o);
         }
-        lg("GVP dump frame %u: depth %s%s, colour %s, walk %u us, GPU %.3f + %.3f ms\n", d->idx, pdz_name(d->zhow),
-           d->zk >= 0 && !zd ? " (TIMEOUT)" : "", d->ck >= 0 ? (cd ? "ok" : "TIMEOUT") : "none", d->walk_us, gz, gc);
+        lg("GVP dump frame %u: %s %s%s%s, colour %s, walk %u us, GPU %.3f + %.3f ms\n", d->idx, g_mv ? "mvA" : "depth",
+           pdz_name(d->zhow), d->zk >= 0 && !zd ? " (TIMEOUT)" : "",
+           !g_mv ? "" : d->bk < 0 ? ", mvB none" : bd ? ", mvB ok" : ", mvB TIMEOUT",
+           d->ck >= 0 ? (cd ? "ok" : "TIMEOUT") : "none", d->walk_us, gz, gc);
         P.written++;
         __atomic_store_n(&d->st, 0, __ATOMIC_RELEASE);
     }
@@ -1629,6 +1802,10 @@ static void probe_start_dump(uint64_t now)
 {
     if (P.active) { lg("GVP dump already running\n"); return; }
     if (!S.cfg.depth_on) { lg("GVP dump: no depth target yet (wait for the 'GVP depth target' line, then trigger again)\n"); return; }
+    if (g_mv) {
+        mv_pick();
+        if (!MVD.n) { lg("GVP dump: mv mode, no 16_16 candidate seen yet (wait for 'GVP mv cand' lines, then trigger again)\n"); return; }
+    }
     if (!probe_mem()) return;
     sceKernelMkdir(PD_DIR, 0777);
     for (P.run = 1; P.run < 1000; P.run++) {     // first free run number for this title
@@ -1646,10 +1823,20 @@ static void probe_start_dump(uint64_t now)
                 c->zord, (unsigned)c->zrev);
         fprintf(o, "colour dfmt %u pitch %u tile %u (8_8_8_8 UNORM centre sample, byte 0 = channel x)\n", g_pd_dfmt, g_pd_dpitch,
                 g_pd_dtile);
+        for (int i = 0; g_mv && i < MVD.n; i++) {
+            const mv_cand_t *m = &MVD.c[i];
+            fprintf(o, "mv %c addr %010llx fmt 16_16 num %s decode %s pitch %u allocH %u tile %u capture_pitch %u capture_tile %u "
+                       "capture_tsharp %s w %u h %u ordinal %u draws %u zdraws %u slots %03x flags %04x samp %u/%u score %d "
+                       "file raw16x2 (dword per cell: bits 0-15 channel x, 16-31 channel y, centre sample (2,2) of each 4x4 cell)\n",
+                    'A' + i, (unsigned long long)m->base, pm4_num_name(m->d.num), mv_decode(m->d.num), m->d.pitch, m->d.alloc_h,
+                    m->d.tile, m->cap.pitch, m->cap.tile, m->tok ? "game" : "CB", m->w, m->h, m->ord, m->draws, m->zdraws,
+                    m->slots, m->flags, m->samp_ps, m->samp_cs, m->score);
+        }
         fclose(o);
     }
     memset((void *)&P.gz_ticks, 0, sizeof(uint64_t) * 2);
     P.gz_n = P.gc_n = P.walk_sum = P.walk_max = P.walk_n = P.zok = P.written = 0;
+    P.gb_ticks = 0; P.gb_n = P.bok = 0;
     P.ringfull0 = g_pd_ringfull;
     g_pd_claimed = 0;
     P.t_dump0 = now;
@@ -1705,8 +1892,12 @@ static void probe_tick(void)
                "| %u frames written, %u depth, ring full %u\n", P.gz_n ? pd_ms(P.gz_ticks / P.gz_n) : -1.0,
                P.gc_n ? pd_ms(P.gc_ticks / P.gc_n) : -1.0, P.gz_n, P.gc_n, P.walk_sum / wn, P.walk_max, P.written, P.zok,
                g_pd_ringfull - P.ringfull0);
+            if (g_mv)
+                lg("PASSES ms: mvprobe gpu A %.3f B %.3f per frame (%u + %u captures)\n", P.gz_n ? pd_ms(P.gz_ticks / P.gz_n) : -1.0,
+                   P.gb_n ? pd_ms(P.gb_ticks / P.gb_n) : -1.0, P.gz_n, P.gb_n);
             FILE *o = fopen(P.meta, "a");
-            if (o) { fprintf(o, "end frames %u depth %u ringfull %u\n", P.written, P.zok, g_pd_ringfull - P.ringfull0); fclose(o); }
+            if (o && g_mv) { fprintf(o, "end frames %u mvA %u mvB %u ringfull %u\n", P.written, P.zok, P.bok, g_pd_ringfull - P.ringfull0); fclose(o); }
+            else if (o) { fprintf(o, "end frames %u depth %u ringfull %u\n", P.written, P.zok, g_pd_ringfull - P.ringfull0); fclose(o); }
             P.t_scan = now;
         }
     }
