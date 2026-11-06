@@ -72,6 +72,7 @@ typedef struct {
     int cap_fixed; uint64_t vfix; uint32_t vfw, vfh;   // end-of-frame copy at a fixed address (no tracking)
     uint64_t vscan_addr; uint32_t vscan_w, vscan_h;    // non-aliased scan base address fallback for huge-DCB games
     int depth_on; pm4_desc_t zd; uint64_t zaddr; uint32_t zw, zh; int zrev;
+    uint32_t zord;                   // depth probe: ordinal of the depth target among same-descriptor targets (tracker)
     int apply, warp, sent, jitter, swap_xy;
     float ax, ay, bx, by; uint32_t sx, sy;
     uint32_t cal_w, cal_h; int drs_scale;
@@ -193,6 +194,43 @@ static int ring_take(void)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// depth probe (canvas build, diagnostics only, armed by /data/bb_probe/depth_probe at plugin load, see gv_probe_load).
+// Never touches the frame generator: no velocity, no gflags, only a scanner table in the log, submit-path counters
+// and, on a trigger file, captures of the game's depth (min / max on the 480 x 270 grid, gvc8 mode 1, spliced before
+// the game reuses its memory or at the start of the next frame) and of the shown colour frame (gvc8 mode 3, RGBA8
+// centre sample of each 4x4 cell) into a 3-slot ring the IO thread writes to /data/bb_probe/depth_dump/.
+#define PD_SLOTS    3
+#define PD_SLOT_SZ  0x180000u                  // depth 480*270*8 = 0xFD200 at 0, colour 480*270*4 = 0x7E900 at 0x100000
+#define PD_C_OFF    0x100000u
+#define PD_RING_SZ  (PD_SLOTS * PD_SLOT_SZ)    // 0x480000 = 4718592 bytes (WB_ONION: CPU reads it for the files)
+#define GVO_PD      0x05A000u                  // timestamps: per slot {t0, t1} depth fragment, {t2, t3} colour fragment
+#define PD_FRAMES   8
+enum { PDZ_NONE = 0, PDZ_SPLICE = 1, PDZ_SPLIT = 2, PDZ_NEXT = 3, PDZ_ALIASED = -1, PDZ_UNWRITTEN = -2,
+       PDZ_REFUSED = -3, PDZ_ABORT = -4 };
+typedef struct {
+    volatile int st;                 // 0 free, 1 frame being walked, 2 frame ended (colour / next-frame depth due),
+                                     // 3 everything emitted (GPU), 4 IO thread writing
+    uint32_t frame, idx;             // gv frame counter, index in this dump
+    int zhow;                        // PDZ_*
+    int zk, ck; uint32_t zfs, cfs;   // fragment ring slots + done-label values (-1 = no fragment)
+    uint64_t zaddr; uint32_t zw, zh, zord_seen, rewritten;
+    uint64_t caddr; uint32_t cidx;
+    uint32_t walk_us, dwords, calls, draws;
+    uint64_t cpu_t;
+} pd_slot_t;
+static int g_probe = 0;                         // armed for this title by the depth_probe file
+static int g_pd_split = 0;                      // 'split' token: allow cutting inside a DCB entry
+static uint8_t *g_pdr = NULL;                   // the ring
+static volatile int g_pd_mem = 0;               // 1 ring + GVO ready, -1 allocation failed
+static pd_slot_t g_pd[PD_SLOTS];
+static volatile int g_pd_want = 0;              // frames still to claim in this dump (IO sets, submit thread claims)
+static uint32_t g_pd_next = 0, g_pd_claimed = 0, g_pd_ringfull = 0;
+static int g_pd_cur = -1, g_pd_pend = -1;       // submit thread: slot of the frame being walked / due at next frame start
+static volatile uint32_t g_pd_flip_idx = 0xFFFFFFFFu, g_pd_dpitch = 0, g_pd_dtile = 0, g_pd_dfmt = 0, g_pd_rate = 0;
+// submit paths seen by the hooks (kind 0 normal, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload, 4 VideoOut flip)
+static volatile uint32_t g_ps_calls[5], g_ps_dw[5], g_ps_frames = 0;
+
+// ---------------------------------------------------------------------------------------------------------------
 // descriptors (same encodings as fg8_table.h make_t / make_v)
 static void mk_v(uint32_t *v, uint64_t a, uint32_t nbytes)
 {
@@ -232,6 +270,9 @@ static uint32_t *ts_eop(uint32_t *p, volatile uint64_t *slot)
     return p;
 }
 
+// depth probe: output buffers of the next mode 1 / mode 3 capture (0 = the velocity build's GVW grid)
+static uint64_t g_cap_out_z = 0, g_cap_out_c = 0;
+
 // One capture: wait for the game's work so far, flush its CB / DB caches over the target, run gvc8 into our grid,
 // wait for our dispatch (so the game cannot overwrite the target before we read it), write the done label,
 // restore the compute registers the game had set (only when spliced into the game's stream: `rest`).
@@ -243,7 +284,10 @@ static uint32_t *emit_capture(uint32_t *p, int k, uint64_t a, const pm4_desc_t *
     uint64_t size = (uint64_t)d->pitch * d->alloc_h * (d->depth ? (d->fmt == 1 ? 2u : 4u) : pm4_cb_bpp(d->fmt));
     if (!size || !mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ)) return NULL;   // never point the GPU at a hole
     if (!mk_t_target(tb, a, d, w, h)) return NULL;
-    if (mode == 1) mk_v(tb + 8, GVA(g_gvw + GVW_Z), CELLS_W * CELLS_H * 8);
+    if (mode == 3) {                                       // depth probe: colour centre sample, RGBA8 (gvc8 mode 3)
+        if (!g_cap_out_c) return NULL;
+        mk_v(tb + 8, g_cap_out_c, CELLS_W * CELLS_H * 4);
+    } else if (mode == 1) mk_v(tb + 8, g_cap_out_z ? g_cap_out_z : GVA(g_gvw + GVW_Z), CELLS_W * CELLS_H * 8);
     else if (mode == 0) mk_v(tb + 8, GVA(g_gvw + GVW_G), CELLS_W * CELLS_H * 16);
     else mk_v(tb + 8, GVA(g_gvw + GVW_G), 0);                                         // stats only: stores dropped
     volatile uint32_t *st = (volatile uint32_t *)GVO(GVO_CSTAT + (uint32_t)k * 16u);
@@ -306,6 +350,124 @@ static int frag_capture(void **d, uint32_t *s, uint64_t a, const pm4_desc_t *dd,
     return 1;
 }
 
+// ---- depth probe, submit thread ----
+// one probe fragment (own DCB entry): GPU timestamp, capture into ring slot s (part 0 depth, 1 colour), timestamp
+static int probe_frag(void **fd, uint32_t *fsz, uint64_t a, const pm4_desc_t *dd, uint32_t w, uint32_t h, uint32_t mode,
+                      int s, int part, const pm4_csregs_t *rest, int *k_out, uint32_t *fs_out)
+{
+    int k = ring_take();
+    if (k < 0) return 0;
+    uint32_t *p0 = (uint32_t *)GVO(GVO_FRAG + (uint32_t)k * 0x400u), *p = p0;
+    volatile uint64_t *ts = (volatile uint64_t *)GVO(GVO_PD + (uint32_t)s * 32u + (uint32_t)part * 16u);
+    ts[1] = 0;
+    p = ts_eop(p, &ts[0]);
+    g_cap_out_z = GVA(g_pdr + (uint32_t)s * PD_SLOT_SZ);
+    g_cap_out_c = GVA(g_pdr + (uint32_t)s * PD_SLOT_SZ + PD_C_OFF);
+    uint32_t *q = emit_capture(p, k, a, dd, w, h, mode, 0, rest);
+    g_cap_out_z = g_cap_out_c = 0;
+    if (!q) { g_ring_seq[k] = 0; ts[0] = 0; return 0; }
+    q = ts_eop(q, &ts[1]);
+    *fd = p0; *fsz = (uint32_t)(q - p0) * 4u;
+    *k_out = k; *fs_out = g_ring_seq[k];
+    R.nfrag++;
+    return 1;
+}
+
+// frame_begin: claim a ring slot for this frame while a dump is wanted. Returns 1 = track the depth target.
+static int probe_frame_begin(void)
+{
+    g_pd_cur = -1;
+    if (__atomic_load_n(&g_pd_want, __ATOMIC_ACQUIRE) <= 0 || g_pd_mem != 1 || !R.cfg.depth_on) return 0;
+    int s = (int)(g_pd_next % PD_SLOTS);
+    pd_slot_t *d = &g_pd[s];
+    if (__atomic_load_n(&d->st, __ATOMIC_ACQUIRE) != 0) { g_pd_ringfull++; return 0; }   // IO thread still writing it
+    d->frame = R.frames; d->idx = g_pd_claimed++;
+    d->zhow = PDZ_NONE; d->zk = d->ck = -1; d->zfs = d->cfs = 0;
+    d->zaddr = d->caddr = 0; d->zw = d->zh = d->zord_seen = d->rewritten = 0; d->cidx = 0xFFFFFFFFu;
+    d->walk_us = d->dwords = d->calls = d->draws = 0; d->cpu_t = 0;
+    g_pd_next++;
+    __atomic_sub_fetch(&g_pd_want, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&d->st, 1, __ATOMIC_RELEASE);
+    g_pd_cur = s;
+    return 1;
+}
+
+// gv_rewrite: the depth target is about to be overwritten (alias) in this call: capture it in our own entry
+static int probe_splice_frag(void **fd, uint32_t *fsz, uint64_t a, uint32_t w, uint32_t h, const pm4_csregs_t *rest, int *sl)
+{
+    if (g_pd_cur < 0) return 0;
+    pd_slot_t *d = &g_pd[g_pd_cur];
+    if (!probe_frag(fd, fsz, a, &R.cfg.zcap, w, h, 1, g_pd_cur, 0, rest, &d->zk, &d->zfs)) return 0;
+    *sl = d->zk;
+    return 1;
+}
+
+// first submit call of the next frame: depth (if it was never overwritten last frame) + the colour frame that was
+// flipped, before any game command of this frame. Two own entries in front of the game's. Returns how many.
+static uint32_t probe_prepend(void **od, uint32_t *os, void **oc, uint32_t *ocs, uint32_t count, int is_flip)
+{
+    if (count + 2u > (is_flip ? GV_MAXE - 1u : GV_MAXE)) return 0;   // no room in this call: try the next one
+    int s = g_pd_pend;
+    pd_slot_t *d = &g_pd[s];
+    g_pd_pend = -1;
+    uint32_t n = 0;
+    pm4_csregs_t none;
+    memset(&none, 0, sizeof(none));   // full wait recipe (CS partial flush + EOP wait), no game registers to give back
+    if (d->zhow == PDZ_NEXT) {
+        if (probe_frag(&od[n], &os[n], d->zaddr, &R.cfg.zcap, d->zw, d->zh, 1, s, 0, &none, &d->zk, &d->zfs)) {
+            oc[n] = NULL; ocs[n] = 0; n++;
+        } else d->zhow = PDZ_REFUSED;
+    }
+    if (d->caddr && g_pd_dfmt == 10u && g_pd_dpitch >= g_dw) {
+        pm4_desc_t cd = { 0u, 10u, 0u, g_pd_dpitch, g_dh, g_pd_dtile };   // 8_8_8_8 UNORM, display tiling
+        if (probe_frag(&od[n], &os[n], d->caddr, &cd, g_dw, g_dh, 3, s, 1, &none, &d->ck, &d->cfs)) {
+            oc[n] = NULL; ocs[n] = 0; n++;
+        }
+    }
+    d->cpu_t = sceKernelGetProcessTime();
+    __atomic_store_n(&d->st, 3, __ATOMIC_RELEASE);
+    return n;
+}
+
+// gv_frame_end: how the depth of this frame was (or will be) captured; the colour comes at the next frame's start
+static void probe_frame_end(void)
+{
+    pd_slot_t *d = &g_pd[g_pd_cur];
+    pm4_track_t *k = &R.pf.trk;
+    d->walk_us = R.pf.us; d->dwords = R.pf.dwords; d->calls = R.pf.calls; d->draws = R.pf.draws;
+    d->zord_seen = k->ord_seen; d->rewritten = k->rewritten;
+    if (d->zhow == PDZ_NONE) {
+        if (R.pf.abort || R.incomplete) d->zhow = PDZ_ABORT;
+        else if (!k->written) d->zhow = PDZ_UNWRITTEN;
+        else if (k->aliased) d->zhow = PDZ_ALIASED;
+        else { d->zhow = PDZ_NEXT; d->zaddr = k->addr; d->zw = k->w; d->zh = k->h; }
+    }
+    uint32_t fi = g_pd_flip_idx;
+    d->cidx = fi;
+    d->caddr = fi < (uint32_t)g_ndisp ? g_disp[fi] : 0;
+    if (g_pd_pend >= 0) __atomic_store_n(&g_pd[g_pd_pend].st, 3, __ATOMIC_RELEASE);   // never got its next frame
+    __atomic_store_n(&d->st, 2, __ATOMIC_RELEASE);
+    g_pd_pend = g_pd_cur;
+    g_pd_cur = -1;
+}
+
+void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz)
+{
+    if (!g_probe || kind < 0 || kind > 4) return;
+    uint32_t dw = 0;
+    for (uint32_t i = 0; dcbSz && i < count && i < 64u; i++) dw += dcbSz[i] / 4u;
+    __atomic_add_fetch(&g_ps_calls[kind], 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_ps_dw[kind], dw, __ATOMIC_RELAXED);
+}
+
+void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms)
+{
+    if (!g_probe) return;
+    g_pd_flip_idx = index; g_pd_dpitch = pitch; g_pd_dtile = tile; g_pd_dfmt = dfmt;
+    if (ticks_per_ms) g_pd_rate = ticks_per_ms;
+    __atomic_add_fetch(&g_ps_frames, 1u, __ATOMIC_RELAXED);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 static int gv_ini_check(const char *path, int *mode_io, int *gv_io)
 {
@@ -352,7 +514,7 @@ static int gv_ensure_mem(void)
     return 1;
 }
 
-int gv_load(void *(*alloc)(size_t, size_t, int))
+static void gv_read_title(void)
 {
     {   // title id + app version for the profile and per-game config name (GoldHEN SDK: current process)
         struct proc_info pi;
@@ -368,6 +530,11 @@ int gv_load(void *(*alloc)(size_t, size_t, int))
             for (int i = 0; i < 6; i++) if (g_appver[i] && (g_appver[i] < 32 || g_appver[i] > 126)) g_appver[i] = '?';
         }
     }
+}
+
+int gv_load(void *(*alloc)(size_t, size_t, int))
+{
+    gv_read_title();
     int mode = 8, want = 1;
     int fd = sceKernelOpen(GV_DIR "/inject", 0, 0);
     char b[16] = { 0 };
@@ -394,10 +561,50 @@ int gv_load(void *(*alloc)(size_t, size_t, int))
 }
 int gv_armed(void) { return g_armed; }
 
+// canvas build: the depth probe is armed only when /data/bb_probe/depth_probe exists and lists this title (or '*').
+// Tokens (spaces, commas or new lines): CUSAxxxxx | * | split (allow cutting inside a DCB entry at the alias point).
+// No memory is taken here; the 4.6 MB ring + 384 KB of command memory come at the first dump (gv_io_tick).
+int gv_probe_load(void *(*alloc)(size_t, size_t, int))
+{
+    int fd = sceKernelOpen(GV_DIR "/depth_probe", 0, 0);
+    if (fd < 0) return 0;
+    char b[256];
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    gv_read_title();
+    int match = 0, split = 0;
+    char *p = b;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        char *e = p;
+        while (*e && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r' && *e != '\n') e++;
+        size_t len = (size_t)(e - p);
+        if (len == 1 && p[0] == '*') match = 1;
+        else if (len == 5 && strncmp(p, "split", 5) == 0) split = 1;
+        else if (len == strlen(g_title) && strncmp(p, g_title, len) == 0) match = 1;
+        p = e;
+    }
+    if (!match) { klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title); return 0; }
+    g_gv_alloc = alloc;
+    memset(&R, 0, sizeof(R));
+    R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
+    R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
+    g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
+    g_pd_split = split;
+    g_probe = 1;
+    g_armed = 1;
+    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s\n", g_title, g_appver, split ? ", split" : "");
+    return 1;
+}
+
 static volatile int g_started = 0;
 void gv_set_shaders(uint8_t *gpu, uint32_t o_gv8, uint32_t o_gvc8, uint32_t o_warp8g, uint32_t o_gvz8)
 {
     g_gpu_ = gpu; gv_off_gv8 = o_gv8; g_off_gvc8 = o_gvc8; gv_off_warp8g = o_warp8g; g_off_gvz8 = o_gvz8;
+    if (g_probe) { if (g_started && g_gpu_ && g_off_gvc8) g_live = 1; return; }   // probe: memory only on a dump
     if (g_started && (g_letters & GVL_ON) && g_gpu_ && g_off_gvc8 && gv_off_gv8 && gv_off_warp8g && gv_ensure_mem()) g_live = 1;
 }
 void gv_set_display(const uint64_t *bufs, int n, uint32_t w, uint32_t h)
@@ -440,6 +647,11 @@ void gv_start(int mode8)
     S.cfg.biasg = 48; S.cfg.biasz = 96;
     S.st = ST_OFF;
     g_started = 1;
+    if (g_probe) {
+        if (g_gpu_ && g_off_gvc8) g_live = 1;
+        lg("GV depth probe start: title %s version %s (no velocity, frame generator untouched)\n", g_title, g_appver);
+        return;
+    }
     if ((g_letters & GVL_ON) && g_gpu_ && g_off_gvc8 && gv_off_gv8 && gv_off_warp8g && gv_ensure_mem()) g_live = 1;   // else when gpu_init hands the shaders over or GVL_ON is enabled
     lg("GV start: title %s version %s, profile %s/%s.ini\n", g_title, g_appver, GV_PROF_DIR, g_title);
 }
@@ -454,17 +666,20 @@ static void frame_begin(void)
     g_mcn = 0;                                   // memory-protection cache lives for one frame only
     int scan = g_scan_state == 1;
     int track = R.cfg.vel_on && !R.cfg.cap_fixed && !R.wd_track_off;
+    if (g_probe) track = probe_frame_begin();   // depth probe: track the depth target only while dumping
     R.mode = (scan ? PM4_FULL : 0) | (track ? PM4_TRACK : 0);
     R.val = track && g_val_state == 1;
     R.pf.mode = (uint32_t)R.mode;
     R.pf.trk_on = track;
-    if (track) { R.pf.trk_desc = R.cfg.vd; R.pf.trk_ordinal = R.cfg.vord; }
+    if (track && !g_probe) { R.pf.trk_desc = R.cfg.vd; R.pf.trk_ordinal = R.cfg.vord; }
+    if (track && g_probe) { R.pf.trk_desc = R.cfg.zd; R.pf.trk_ordinal = R.cfg.zord; }
     R.pf.ndisplay = (uint32_t)g_ndisp;
     for (int i = 0; i < g_ndisp; i++) R.pf.display[i] = g_disp[i];
     // Allow 10 ms budget on the first 8 tracking frames of a candidate so large-DCB games (e.g. CUSA08519: 118k dwords)
     // can lock in the O(1) fast-track (R.addr_same >= 8) instead of aborting at 1.5 ms on every frame.
     uint32_t trk_budget = (track && R.addr_same < 8u && R.walk_n < 12u) ? 10000u : 1500u;
     R.pf.budget_us = (g_letters & GVL_WIDE) ? 15000u : (scan ? 10000u : trk_budget);
+    if (g_probe) R.pf.budget_us = track ? 15000u : 10000u;   // a few dump / scan frames: walk the whole frame
     pm4_frame_begin(&R.pf);
     R.frames++;
 }
@@ -480,8 +695,10 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
 {
     if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }
-    uint32_t nout = 0;
+    uint32_t nout = 0, npre = 0;
     if (!R.begun) frame_begin();
+    if (g_probe && g_pd_pend >= 0) npre = probe_prepend(od, os, oc, ocs, count, is_flip);
+    nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
     pm4_call_begin(&R.pf);
     int nosplice = (g_letters & GVL_NOSPLICE) != 0;
@@ -526,7 +743,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
         if (k->aliased && k->al_entry >= 0 && !R.vcaptured) {
             uint32_t i = (uint32_t)k->al_entry;
             if (k->lw_entry < k->al_entry) before = (int)i;                  // last write in an earlier entry / call
-            else if ((g_letters & GVL_SPLIT) && k->lw_entry == k->al_entry && k->lw_end != 0xFFFFFFFFu &&
+            else if (((g_letters & GVL_SPLIT) || (g_probe && g_pd_split)) && k->lw_entry == k->al_entry && k->lw_end != 0xFFFFFFFFu &&
                      k->lw_end <= k->al_off && !k->al_nested && !(ccbSz && ccbSz[i]) && (k->al_off & 3u) == 0 &&
                      k->al_off > 0 && k->al_off * 4u < dcbSz[i])
                 split = (int)i;                                                // cut between two top-level packets
@@ -544,7 +761,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
         if (before < 0 && split < 0 && vafter < 0) goto out;
         // the flip submit gets one more entry from main.c afterwards (our DCB): leave room for it (merged build fix;
         // v1.13 could hand flip_inner 24 entries, which it then refused, so that frame had no generated frame)
-        if (count + 3u > (is_flip ? GV_MAXE - 1u : GV_MAXE)) goto out;
+        if (count + 3u + npre > (is_flip ? GV_MAXE - 1u : GV_MAXE)) goto out;
         uint32_t nfrag0 = R.nfrag;
         for (uint32_t i = 0; i < count; i++) {
             uint32_t kw = k->w, kh = k->h;
@@ -556,7 +773,12 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
                 pm4_csregs_t rs = (int)i == before ? R.pf.entry_cs[i] : k->al_cs;
                 void *fd; uint32_t fsz; int sl;
                 // build the fragment first: an entry is only ever split when our copy really goes in between
-                if (frag_capture(&fd, &fsz, k->addr, &R.cfg.vcap, kw, kh, 0, R.cfg.swz, &rs, &sl)) {
+                if (g_probe ? probe_splice_frag(&fd, &fsz, k->addr, kw, kh, &rs, &sl)
+                            : frag_capture(&fd, &fsz, k->addr, &R.cfg.vcap, kw, kh, 0, R.cfg.swz, &rs, &sl)) {
+                    if (g_probe) {
+                        pd_slot_t *pd = &g_pd[g_pd_cur];
+                        pd->zhow = (int)i == split ? PDZ_SPLIT : PDZ_SPLICE; pd->zaddr = k->addr; pd->zw = kw; pd->zh = kh;
+                    }
                     if ((int)i == split) {           // first part of the game's entry, then ours, then the rest
                         od[nout] = dcb[i]; os[nout] = k->al_off * 4u; oc[nout] = ccb ? ccb[i] : NULL; ocs[nout] = ccbSz ? ccbSz[i] : 0; nout++;
                     }
@@ -582,11 +804,17 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
                 }
             }
         }
-        if (R.nfrag == nfrag0) nout = 0;                 // nothing of ours went in: hand the game's arrays on as they are
+        if (R.nfrag == nfrag0) nout = npre;              // nothing of ours went in: hand the game's arrays on as they are
         // a zero-size entry makes the CP fetch garbage (GPU page fault, README): never hand one out
         for (uint32_t i = 0; i < nout; i++) if (!os[i] || !od[i]) { nout = 0; R.vcaptured = 0; break; }
     }
 out:
+    if (npre && nout <= npre) {   // depth probe: our entries in front, then every game entry unchanged
+        nout = npre;
+        for (uint32_t i = 0; i < count; i++) {
+            od[nout] = dcb[i]; os[nout] = dcbSz[i]; oc[nout] = ccb ? ccb[i] : NULL; ocs[nout] = ccbSz ? ccbSz[i] : 0; nout++;
+        }
+    }
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     return nout;
 }
@@ -733,7 +961,7 @@ void gv_frame_end(void)
             if (R.pf.us > R.walk_us_max) R.walk_us_max = R.pf.us;
             if (R.pf.us > 4000u) R.wd_hits++;
             // watchdog: per-frame tracking costs more than 0.5 ms on average or 4 ms three times -> stop tracking
-            if (!R.wd_track_off && !(g_letters & GVL_WIDE) && (R.mode & PM4_TRACK) &&
+            if (!R.wd_track_off && !g_probe && !(g_letters & GVL_WIDE) && (R.mode & PM4_TRACK) &&
                 ((wn >= 120u && (wsum / (wn ? wn : 1u)) > 500u) || R.wd_hits >= 3)) {
                 R.wd_track_off = 1;
                 lg("GV watchdog: command buffer walk %u us avg (%u max, %u over 4 ms): per-frame tracking OFF\n",
@@ -746,6 +974,7 @@ void gv_frame_end(void)
             }
         }
         if (R.val && g_val_state == 1) g_val_state = 0;   // requested but nothing emitted this frame: retry
+        if (g_probe && g_pd_cur >= 0) probe_frame_end();
     }
     R.begun = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
@@ -1194,8 +1423,248 @@ static void do_dump(void)
     S.letters_seen |= GVL_DUMP;
 }
 
+// ---- depth probe, IO thread ----
+#define PD_DIR      GV_DIR "/depth_dump"
+#define PD_TRIGGER  GV_DIR "/depth_dump_now"
+#define PD_TABLE_US 10000000u          // depth-target table (one full walk of a frame) every 10 s
+static struct {
+    uint64_t t_stat, t_scan, t_trig, t_dump0;
+    uint32_t scans, retries, run, written, ringfull0;
+    uint64_t gz_ticks, gc_ticks; uint32_t gz_n, gc_n, walk_sum, walk_max, walk_n, zok;
+    int active;
+    char meta[96];
+} P;
+
+static const char *pdz_name(int z)
+{
+    switch (z) {
+    case PDZ_SPLICE: return "splice";        // copied right before the entry that overwrites it
+    case PDZ_SPLIT: return "split";          // copied between two packets of the overwriting entry
+    case PDZ_NEXT: return "next-frame";      // never overwritten: copied before the first command of the next frame
+    case PDZ_ALIASED: return "ALIASED-uncuttable";
+    case PDZ_UNWRITTEN: return "NOT-WRITTEN";
+    case PDZ_REFUSED: return "REFUSED";
+    case PDZ_ABORT: return "WALK-ABORTED";
+    default: return "none";
+    }
+}
+
+static int probe_mem(void)
+{
+    if (g_pd_mem) return g_pd_mem == 1;
+    if (!g_gv_alloc) { g_pd_mem = -1; return 0; }
+    if (!g_gvo) g_gvo = (uint8_t *)g_gv_alloc(GVO_SZ, 0x10000, 0 /*WB_ONION*/);
+    if (!g_pdr) g_pdr = (uint8_t *)g_gv_alloc(PD_RING_SZ, 0x10000, 0 /*WB_ONION: the IO thread reads it*/);
+    if (!g_gvo || !g_pdr) {
+        lg("GVP memory unavailable (gvo %p ring %p): no dumps this session\n", (void *)g_gvo, (void *)g_pdr);
+        g_pd_mem = -1;
+        return 0;
+    }
+    lg("GVP memory: ring %u + commands %u = %u bytes (WB_ONION)\n", PD_RING_SZ, GVO_SZ, PD_RING_SZ + GVO_SZ);
+    __atomic_store_n(&g_pd_mem, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static void probe_scan(void)
+{
+    pm4_frame_t *f = &g_scan;
+    P.scans++;
+    pm4_rank(f, g_dw, g_dh);
+    write_scan_file(f, P.scans);
+    uint32_t nz = 0;
+    for (uint32_t i = 0; i < f->nrt; i++) nz += f->rt[i].d.depth != 0;
+    lg("GVP scan %u: %u dw, %u submit calls, %u entries, %u IBs (%u unreadable), %u draws, %u dispatches, %u passes, "
+       "%u targets (%u depth), decompress/copy draws %u, walk %u us, abort %d -> scan_%u.txt\n", P.scans, f->dwords, f->calls,
+       f->entries, f->ibs, f->ib_unreadable, f->draws, f->dispatches, f->passes, f->nrt, nz, f->zdecomp, f->us, f->abort,
+       P.scans % 8u);
+    if (f->draws < 16u && P.retries < 4u) {
+        P.retries++;
+        lg("GVP scan %u saw only %u draws in %u submit calls: the walker missed most of the frame (see GVP submits); "
+           "retrying on the next frame\n", P.scans, f->draws, f->calls);
+        g_scan_state = 1;
+        return;
+    }
+    P.retries = 0;
+    int bz = -1, bd = -1;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (!z->d.depth) continue;
+        uint32_t tt = 0, tp = 0;
+        int tok = pm4_rt_game_tsharp(z, &tt, &tp);
+        lg("GVP depth %2u: %010llx %s %ux%u pitch %u allocH %u tile %u (game T#: %s%u/%u) | draws %u zdraws %u | ZFUNC "
+           "never %u less %u eq %u lequal %u greater %u neq %u gequal %u always %u | %s%s%s%s%s%s| decompress %u | "
+           "sampled ps %u cs %u first@%u | ord %u score %d\n", i, (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w,
+           z->h, z->d.pitch, z->d.alloc_h, z->d.tile, tok ? "" : "none ", tt, tp, z->draws, z->zdraws, z->zfunc[0], z->zfunc[1],
+           z->zfunc[2], z->zfunc[3], z->zfunc[4], z->zfunc[5], z->zfunc[6], z->zfunc[7],
+           (z->flags & PM4RT_COMPRESSED) ? "HTILE " : "", (z->flags & PM4RT_SAMPLED) ? "SAMPLED " : "",
+           (z->flags & PM4RT_ALIASED) ? "ALIASED " : "", (z->flags & PM4RT_ZCLEAR) ? "ZCLEAR " : "",
+           (z->flags & PM4RT_MSAA) ? "MSAA " : "", (z->flags & PM4RT_DISPLAY) ? "DISPLAY " : "", z->decomp,
+           z->samp_ps, z->samp_cs, z->samp_draw, z->ordinal, z->score);
+        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
+        if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
+    }
+    if (bz < 0) bz = bd;
+    if (bz < 0) {
+        lg("GVP: no depth target in this frame (menu / loading?)\n");
+        return;
+    }
+    const pm4_rt_t *z = &f->rt[bz];
+    S.depth_ok = !(z->flags & PM4RT_MSAA) && (z->d.fmt == 3 || z->d.fmt == 2 || z->d.fmt == 1);
+    S.zd = z->d; S.zcap = z->d; S.zaddr = z->base; S.zw = z->w; S.zh = z->h;
+    uint32_t tt, tp;
+    if (pm4_rt_game_tsharp(z, &tt, &tp)) { S.zcap.tile = tt; S.zcap.pitch = tp; }
+    S.zrev = z->zfunc[4] + z->zfunc[6] > z->zfunc[1] + z->zfunc[3];
+    S.cfg.vel_on = 0; S.cfg.apply = S.cfg.warp = 0;
+    S.cfg.depth_on = S.depth_ok; S.cfg.zd = S.zd; S.cfg.zcap = S.zcap; S.cfg.zaddr = S.zaddr; S.cfg.zw = S.zw; S.cfg.zh = S.zh;
+    S.cfg.zrev = S.zrev; S.cfg.zord = z->ordinal;
+    cfg_publish(&S.cfg);
+    lg("GVP depth target: #%d %s %ux%u pitch %u tile %u (capture T#: pitch %u tile %u), ordinal %u, %s Z%s%s\n", bz,
+       pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->d.pitch, z->d.tile, S.zcap.pitch, S.zcap.tile, z->ordinal,
+       S.zrev ? "reversed" : "normal", S.depth_ok ? "" : " (format / MSAA not capturable)",
+       (z->flags & PM4RT_COMPRESSED) && !z->decomp ? " (HTILE on, no decompress pass seen: values may be stale where compressed)" : "");
+}
+
+static double pd_ms(uint64_t ticks)
+{
+    double r = g_pd_rate ? (double)g_pd_rate : (g_gpu_rate > 0 ? g_gpu_rate / 1000.0 : 0.0);
+    return r > 0 ? (double)ticks / r : -1.0;
+}
+
+static void pd_write(const char *name, const uint8_t *src, uint32_t bytes)
+{
+    char path[128];
+    snprintf(path, sizeof(path), PD_DIR "/%s", name);
+    FILE *o = fopen(path, "wb");
+    if (!o) { lg("GVP dump: cannot write %s\n", path); return; }
+    fwrite(src, 1, bytes, o);
+    fclose(o);
+}
+
+static void probe_drain(uint64_t now)
+{
+    for (int s = 0; s < PD_SLOTS; s++) {
+        pd_slot_t *d = &g_pd[s];
+        if (__atomic_load_n(&d->st, __ATOMIC_ACQUIRE) != 3) continue;
+        volatile uint64_t *ts = (volatile uint64_t *)GVO(GVO_PD + (uint32_t)s * 32u);
+        int zd = d->zk < 0 || ((int32_t)((uint32_t)clbl(d->zk)[1] - d->zfs) >= 0 && ts[1]);
+        int cd = d->ck < 0 || ((int32_t)((uint32_t)clbl(d->ck)[1] - d->cfs) >= 0 && ts[3]);
+        if (!(zd && cd) && d->cpu_t && now - d->cpu_t < 1000000u) continue;
+        __atomic_store_n(&d->st, 4, __ATOMIC_RELEASE);
+        char zn[64] = "-", cn[64] = "-";
+        uint8_t *slot = g_pdr + (uint32_t)s * PD_SLOT_SZ;
+        double gz = -1, gc = -1;
+        if (d->zk >= 0 && zd) {
+            snprintf(zn, sizeof(zn), "%s_r%u_f%u_depth_480x270_f32x2.bin", g_title, P.run, d->idx);
+            pd_write(zn, slot, CELLS_W * CELLS_H * 8);
+            if (ts[1] > ts[0]) { P.gz_ticks += ts[1] - ts[0]; P.gz_n++; gz = pd_ms(ts[1] - ts[0]); }
+            P.zok++;
+        }
+        if (d->ck >= 0 && cd) {
+            snprintf(cn, sizeof(cn), "%s_r%u_f%u_color_480x270_rgba8.bin", g_title, P.run, d->idx);
+            pd_write(cn, slot + PD_C_OFF, CELLS_W * CELLS_H * 4);
+            if (ts[3] > ts[2]) { P.gc_ticks += ts[3] - ts[2]; P.gc_n++; gc = pd_ms(ts[3] - ts[2]); }
+        }
+        P.walk_sum += d->walk_us; P.walk_n++; if (d->walk_us > P.walk_max) P.walk_max = d->walk_us;
+        FILE *o = fopen(P.meta, "a");
+        if (o) {
+            fprintf(o, "frame %u gvframe %u depth %s %s addr %010llx %ux%u ord_seen %u rewritten %u | colour %s idx %u addr %010llx | "
+                       "walk_us %u dw %u calls %u draws %u | gpu_ms depth %.3f colour %.3f\n", d->idx, d->frame, pdz_name(d->zhow),
+                    zn, (unsigned long long)d->zaddr, d->zw, d->zh, d->zord_seen, d->rewritten, cn, d->cidx,
+                    (unsigned long long)d->caddr, d->walk_us, d->dwords, d->calls, d->draws, gz, gc);
+            fclose(o);
+        }
+        lg("GVP dump frame %u: depth %s%s, colour %s, walk %u us, GPU %.3f + %.3f ms\n", d->idx, pdz_name(d->zhow),
+           d->zk >= 0 && !zd ? " (TIMEOUT)" : "", d->ck >= 0 ? (cd ? "ok" : "TIMEOUT") : "none", d->walk_us, gz, gc);
+        P.written++;
+        __atomic_store_n(&d->st, 0, __ATOMIC_RELEASE);
+    }
+}
+
+static void probe_start_dump(uint64_t now)
+{
+    if (P.active) { lg("GVP dump already running\n"); return; }
+    if (!S.cfg.depth_on) { lg("GVP dump: no depth target yet (wait for the 'GVP depth target' line, then trigger again)\n"); return; }
+    if (!probe_mem()) return;
+    sceKernelMkdir(PD_DIR, 0777);
+    for (P.run = 1; P.run < 1000; P.run++) {     // first free run number for this title
+        snprintf(P.meta, sizeof(P.meta), PD_DIR "/%s_r%u_meta.txt", g_title, P.run);
+        int fd = sceKernelOpen(P.meta, 0, 0);
+        if (fd < 0) break;
+        sceKernelClose(fd);
+    }
+    FILE *o = fopen(P.meta, "w");
+    if (o) {
+        const gv_cfg_t *c = &S.cfg;
+        fprintf(o, "probe 1 title %s ver %s run %u grid 480x270 cell 4x4 of %ux%u\n", g_title, g_appver, P.run, g_dw, g_dh);
+        fprintf(o, "depth fmt %s pitch %u allocH %u tile %u capture_pitch %u capture_tile %u w %u h %u ordinal %u zrev %u\n",
+                pm4_fmt_name(1, c->zd.fmt), c->zd.pitch, c->zd.alloc_h, c->zd.tile, c->zcap.pitch, c->zcap.tile, c->zw, c->zh,
+                c->zord, (unsigned)c->zrev);
+        fprintf(o, "colour dfmt %u pitch %u tile %u (8_8_8_8 UNORM centre sample, byte 0 = channel x)\n", g_pd_dfmt, g_pd_dpitch,
+                g_pd_dtile);
+        fclose(o);
+    }
+    memset((void *)&P.gz_ticks, 0, sizeof(uint64_t) * 2);
+    P.gz_n = P.gc_n = P.walk_sum = P.walk_max = P.walk_n = P.zok = P.written = 0;
+    P.ringfull0 = g_pd_ringfull;
+    g_pd_claimed = 0;
+    P.t_dump0 = now;
+    P.active = 1;
+    __atomic_store_n(&g_pd_want, PD_FRAMES, __ATOMIC_RELEASE);
+    lg("GVP dump run %u started: %u frames -> %s\n", P.run, PD_FRAMES, P.meta);
+}
+
+static void probe_tick(void)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    if (!P.t_stat) { P.t_stat = now; P.t_trig = now; }
+    if (g_scan_state == 2) { g_scan_state = 0; probe_scan(); }
+    if (!P.active && g_scan_state == 0 && (!P.t_scan || now - P.t_scan > PD_TABLE_US)) { P.t_scan = now; g_scan_state = 1; }
+    if (now - P.t_stat > 4000000u) {
+        P.t_stat = now;
+        uint32_t fr = __atomic_exchange_n(&g_ps_frames, 0u, __ATOMIC_RELAXED), c[5], w[5];
+        for (int k = 0; k < 5; k++) { c[k] = __atomic_exchange_n(&g_ps_calls[k], 0u, __ATOMIC_RELAXED); w[k] = __atomic_exchange_n(&g_ps_dw[k], 0u, __ATOMIC_RELAXED); }
+        double nf = fr ? (double)fr : 1.0;
+        lg("GVP submits per frame (%u flips in 4 s): Submit %.2f (%.0f dw) | ForWorkload %.2f (%.0f dw) | SubmitAndFlip %.2f "
+           "(%.0f dw) | SubmitAndFlipForWorkload %.2f (%.0f dw) | VideoOutSubmitFlip %u\n", fr, c[0] / nf, w[0] / nf, c[1] / nf,
+           w[1] / nf, c[2] / nf, w[2] / nf, c[3] / nf, w[3] / nf, c[4]);
+    }
+    if (now - P.t_trig > 250000u) {
+        P.t_trig = now;
+        int fd = sceKernelOpen(PD_TRIGGER, 0, 0);
+        if (fd >= 0) {
+            sceKernelClose(fd);
+            sceKernelUnlink(PD_TRIGGER);
+            lg("GVP trigger file seen\n");
+            probe_start_dump(now);
+        }
+    }
+    if (g_pd_mem == 1) probe_drain(now);
+    if (P.active) {
+        int busy = __atomic_load_n(&g_pd_want, __ATOMIC_ACQUIRE) > 0;
+        for (int s = 0; s < PD_SLOTS; s++) if (__atomic_load_n(&g_pd[s].st, __ATOMIC_ACQUIRE) != 0) busy = 1;
+        if (busy && now - P.t_dump0 > 15000000u) {   // game paused / no frames: give up, keep what was written
+            __atomic_store_n(&g_pd_want, 0, __ATOMIC_RELEASE);
+            lg("GVP dump run %u: timeout after 15 s\n", P.run);
+            busy = 0;
+            for (int s = 0; s < PD_SLOTS; s++) if (__atomic_load_n(&g_pd[s].st, __ATOMIC_ACQUIRE) == 1) busy = 1;
+        }
+        if (!busy) {
+            P.active = 0;
+            uint32_t wn = P.walk_n ? P.walk_n : 1u;
+            lg("PASSES ms: depthprobe gpu depth %.3f colour %.3f per frame (%u + %u captures) | cpu walk %u us avg %u max "
+               "| %u frames written, %u depth, ring full %u\n", P.gz_n ? pd_ms(P.gz_ticks / P.gz_n) : -1.0,
+               P.gc_n ? pd_ms(P.gc_ticks / P.gc_n) : -1.0, P.gz_n, P.gc_n, P.walk_sum / wn, P.walk_max, P.written, P.zok,
+               g_pd_ringfull - P.ringfull0);
+            FILE *o = fopen(P.meta, "a");
+            if (o) { fprintf(o, "end frames %u depth %u ringfull %u\n", P.written, P.zok, g_pd_ringfull - P.ringfull0); fclose(o); }
+            P.t_scan = now;
+        }
+    }
+}
+
 void gv_io_tick(void)
 {
+    if (g_probe) { if (g_live) probe_tick(); return; }
     uint32_t L = g_letters;
     if (!g_live) {
         if ((L & GVL_ON) && g_started && g_gpu_ && g_off_gvc8 && gv_off_gv8 && gv_off_warp8g && gv_ensure_mem())

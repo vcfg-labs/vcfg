@@ -31,6 +31,15 @@ void gv_set_display(const uint64_t *bufs, int n, uint32_t w, uint32_t h);
 void gv_start(int mode8);
 void gv_set_letters(uint32_t l);
 int  gv_armed(void);
+// canvas build, diagnostics: depth probe (scanner table + submit paths in the log, depth / colour dumps on the trigger
+// file /data/bb_probe/depth_dump_now). Armed only if /data/bb_probe/depth_probe lists this title or '*'; never
+// changes the generated frame. Returns 1 if armed (gv_armed() is then 1 too).
+int  gv_probe_load(void *(*alloc)(size_t len, size_t align, int type));
+// every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
+// 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
+void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
+// flip hooks, before gv_frame_end: the flipped display index, scanout pitch / tile index / data format, GPU ticks per ms
+void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms);
 // both submit hooks: walk the game's entries and possibly insert our fragments. Returns the new entry count
 // (arrays od/os/oc/ocs filled, max GV_MAXE) or 0 = pass the game's arrays unchanged.
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,
