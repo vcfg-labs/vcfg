@@ -259,6 +259,31 @@ static struct {
     uint32_t found, lost;
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
 } Z;
+// mv_fg: the frame generator uses the game's motion vectors (gv_mvfg_target) for the titles /data/bb_probe/mv_fg lists
+// (or '*'); it also arms depth_fg (the middle flow needs the depth). The scanner collects the 16_16 candidates
+// (mv_collect) and caches the best FLOAT one of display size; the decode comes from the title's measured profile.
+// Written by the IO thread (probe_scan), read by the submit thread: gen odd while being updated.
+#define MVFG_MIN_SCORE 90
+static int g_mvfg = 0;
+static struct {
+    volatile uint32_t gen;
+    volatile int ok, want_scan;
+    pm4_desc_t d; uint64_t addr; uint32_t w, h; float scale;
+    uint32_t found, lost;
+    uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
+} V;
+// measured decode per title: value in display pixels times `scale` = displacement current -> previous (B -> A)
+typedef struct { const char *title; float scale; const char *note; } mv_profile_t;
+static const mv_profile_t g_mv_profiles[] = {
+    { "CUSA08519", 1.0f, "16_16 FLOAT, display px, current->previous, lag 0 (fit slope 0.99/1.02, R2 0.998/0.975)" },
+};
+static float mv_profile_scale(const char **note)
+{
+    for (size_t i = 0; i < sizeof(g_mv_profiles) / sizeof(g_mv_profiles[0]); i++)
+        if (strcmp(g_title, g_mv_profiles[i].title) == 0) { *note = g_mv_profiles[i].note; return g_mv_profiles[i].scale; }
+    *note = "no measured profile: assuming display px, current->previous (the canvas check decides)";
+    return 1.0f;
+}
 // submit paths seen by the hooks (kind 0 normal, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload, 4 VideoOut flip)
 static volatile uint32_t g_ps_calls[5], g_ps_dw[5], g_ps_frames = 0;
 
@@ -680,11 +705,15 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     int split = 0, mv = 0;
     int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv);
     int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL);
+    int mvpin = 0;
+    int mvfg = list_has_title(GV_DIR "/mv_fg", NULL, &mvpin);   // 'mv=<hex>' tokens pin the target like in depth_probe
     if (diag == 0) klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title);
     if (zfg == 0) klog("[bb_probe] depth_fg file present, title %s not listed: FG without game depth\n", g_title);
-    if (diag != 1 && zfg != 1) return 0;
+    if (mvfg == 0) klog("[bb_probe] mv_fg file present, title %s not listed: FG without game vectors\n", g_title);
+    if (diag != 1 && zfg != 1 && mvfg != 1) return 0;
     g_probe_diag = diag == 1;
-    g_zfg = zfg == 1;
+    g_mvfg = mvfg == 1;
+    g_zfg = zfg == 1 || g_mvfg;
     g_gv_alloc = alloc;
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
@@ -694,9 +723,10 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_mv = diag == 1 && mv;
     g_probe = 1;
     g_armed = 1;
-    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s%s%s\n", g_title, g_appver, split ? ", split" : "",
+    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s%s%s%s\n", g_title, g_appver, split ? ", split" : "",
          g_zfg ? ", depth_fg (frame generator reads the game's depth)" : "",
-         g_mv ? ", mv (dumps capture velocity candidates, no depth)" : "");
+         g_mv ? ", mv (dumps capture velocity candidates, no depth)" : "",
+         g_mvfg ? ", mv_fg (frame generator uses the game's motion vectors)" : "");
     return 1;
 }
 
@@ -1630,6 +1660,36 @@ static void mv_collect(const pm4_frame_t *f)
     }
 }
 
+// mv_fg: cache the best FLOAT 16_16 candidate of display size (pinned addresses first) for the canvas
+static void mvfg_pick(void)
+{
+    int b = -1;
+    for (int k = 0; k < g_mvc_n; k++) {
+        const mv_cand_t *c = &g_mvc[k];
+        if (c->d.num != 7u || c->d.fmt != 5u || c->w != g_dw || c->h != g_dh || c->score < MVFG_MIN_SCORE) continue;
+        if (b < 0 || c->score > g_mvc[b].score) b = k;
+    }
+    if (b < 0) {
+        lg("GVM no velocity target yet (FLOAT 16_16 %ux%u with score >= %d): FG without game vectors\n", g_dw, g_dh,
+           MVFG_MIN_SCORE);
+        return;
+    }
+    const mv_cand_t *c = &g_mvc[b];
+    const char *note = "";
+    float scale = mv_profile_scale(&note);
+    int same = V.ok && V.addr == c->base && V.d.pitch == c->cap.pitch && V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h;
+    if (!same) {
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = scale; V.ok = 1;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        V.found++;
+    }
+    V.want_scan = 0;
+    lg("GVM velocity target %s: %010llx 16_16 FLOAT %ux%u pitch %u tile %u (%s T#), draws %u, score %d, scale %.3f: %s "
+       "(found %u, lost %u)\n", same ? "confirmed" : "cached", (unsigned long long)c->base, c->w, c->h, c->cap.pitch,
+       c->cap.tile, c->tok ? "game" : "CB", c->draws, c->score, (double)scale, note, V.found, V.lost);
+}
+
 // dump start: the best MV_MAX candidates (pinned addresses first)
 static void mv_pick(void)
 {
@@ -1665,7 +1725,8 @@ static void probe_scan(void)
         return;
     }
     P.retries = 0;
-    if (g_mv) mv_collect(f);
+    if (g_mv || g_mvfg) mv_collect(f);
+    if (g_mvfg) mvfg_pick();
     int bz = -1, bd = -1;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
@@ -1853,7 +1914,10 @@ static void probe_tick(void)
     if (!P.active && g_scan_state == 0) {
         // diagnostics: a table every 10 s. depth_fg alone: scan until a target is found (every 2 s), then only on
         // request (invalid depth, at most every 10 s) or every 120 s (one full walk of a frame, ~7-10 ms CPU).
-        uint64_t every = g_probe_diag ? PD_TABLE_US : !Z.ok ? (Z.want_scan ? ZFG_RESCAN_US : 2000000u) : ZFG_REFRESH_US;
+        // mv_fg: the same until the velocity target is cached too
+        int want = Z.want_scan || (g_mvfg && V.want_scan);
+        uint64_t every = g_probe_diag ? PD_TABLE_US : (!Z.ok || (g_mvfg && !V.ok)) ? (want ? ZFG_RESCAN_US : 2000000u)
+                                                    : ZFG_REFRESH_US;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
     }
     if (now - P.t_stat > 4000000u) {
@@ -2129,4 +2193,41 @@ void gv_zfg_invalid(void)
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.want_scan = 1;
     lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", Z.lost);
+}
+
+// ---- mv_fg: the canvas reads the game's motion vectors (submit thread) ----
+int gv_mvfg_on(void) { return g_mvfg; }
+
+// T# (FLOAT 16_16, 1920x1080) of the cached velocity target + its decode scale; 0 = no target / not mapped / not
+// GPU-readable (the canvas runs its own flow). The GPU range is re-checked every 60 frames and on a new address.
+int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale)
+{
+    if (!g_mvfg) return 0;
+    uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    if ((g0 & 1u) || !V.ok) return 0;
+    pm4_desc_t d = V.d; uint64_t a = V.addr; uint32_t w = V.w, h = V.h; float sc = V.scale;
+    if (__atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != g0) return 0;
+    if (w != 1920u || h != 1080u || d.fmt != 5u || d.num != 7u || d.depth) return 0;
+    uint64_t size = (uint64_t)d.pitch * d.alloc_h * 4u;
+    if (!size || size > 0x4000000u) return 0;
+    if (V.mem_addr != a || ++V.mem_frames >= 60u) {
+        g_mcn = 0;
+        V.mem_good = mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ);
+        V.mem_addr = a; V.mem_frames = 0;
+    }
+    if (!V.mem_good) return 0;
+    if (!mk_t_target(t, a, &d, w, h)) return 0;
+    *addr = a; *bytes = (uint32_t)size; *gen = g0; *scale = sc;
+    return 1;
+}
+
+// the canvas check failed for a while: drop the target and scan again (IO thread, at most every 10 s)
+void gv_mvfg_invalid(void)
+{
+    if (!g_mvfg || !V.ok) return;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.ok = 0; V.lost++;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.want_scan = 1;
+    lg("GVM game vectors failed the canvas check: target dropped, rescan (lost %u)\n", V.lost);
 }

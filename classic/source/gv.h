@@ -41,6 +41,12 @@ int  gv_probe_load(void *(*alloc)(size_t len, size_t align, int type));
 int  gv_zfg_on(void);
 int  gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen);
 void gv_zfg_invalid(void);
+// mv_fg (canvas build): /data/bb_probe/mv_fg lists the title (it also arms depth_fg). gv_mvfg_target fills the T# of
+// the cached game velocity target (1920x1080 16_16 FLOAT) and its decode scale (value x scale = display px current ->
+// previous), or returns 0 = the canvas runs its own flow. gv_mvfg_invalid: the canvas check failed, rescan.
+int  gv_mvfg_on(void);
+int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
+void gv_mvfg_invalid(void);
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
