@@ -417,7 +417,7 @@ def box(k,s):
     dd=k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
     # Alpha was spare. Storing endpoint agreement here needs no new surface.
     k.store_vector(a4,p4,av[:3]+[native_cost])
-    k.store_vector(b4,p4,av[3:]+[f(0)])
+    k.store_vector(b4,p4,av[3:]+[k.gray(av[3:]) if s['steady'] else f(0)])
     k.store(static,p4,k.sel(k.compare('olt',dd,f(.006),'float'),f(1),f(0)))
     for c,v in enumerate(z[:6]+[z6]):
         k.lds_store(k.op('add',448+16*c,'%tid'),v)
@@ -522,7 +522,7 @@ def hud(k,s):
     lum,static,prev,reset=s['inputs'][:4]
     steady=s['steady']
     if steady:
-        a4=s['inputs'][4]
+        a4,b4=s['inputs'][4:6]
         def agreement(p):
             off=k.op('add',k.op('shl',p,2),3)
             delta=k.read(a4,off)
@@ -533,13 +533,18 @@ def hud(k,s):
         yy=k.op('add',y,k.op('sub',k.op('udiv',i,3),1))
         valid=k.op('and',k.compare('ult',xx,480),k.compare('ult',yy,270),'i1')
         p=k.index(0,k.clip(xx,0,479),k.clip(yy,0,269),480,270)
-        values=[k.fa(a[0],k.sel(valid,k.read(lum,p),f(0))),k.fa(a[1],k.sel(valid,f(1),f(0)))]
+        la=k.sel(valid,k.read(lum,p),f(0))
+        values=[k.fa(a[0],la),k.fa(a[1],k.sel(valid,f(1),f(0)))]
         if steady:
-            values.append(k.fa(a[2],k.sel(valid,agreement(p),f(0))))
+            off=k.op('add',k.op('shl',p,2),3)
+            lb=k.sel(valid,k.read(b4,off),f(0))
+            terms=[k.sel(valid,agreement(p),f(0)),lb,k.fm(la,la),k.fm(lb,lb),k.fm(la,lb)]
+            values.extend(k.fa(t,v) for t,v in zip(a[2:],terms))
         return values
-    sums=k.accumulate('hud_window',9,[f(0)]*(3 if steady else 2),body)
+    sums=k.accumulate('hud_window',9,[f(0)]*(7 if steady else 2),body)
     inv=k.fn('amdgcn.rcp',sums[1])
-    edge=k.fn('fabs',k.fs(k.read(lum,id),k.fm(sums[0],inv)))
+    mean_a=k.fm(sums[0],inv)
+    edge=k.fn('fabs',k.fs(k.read(lum,id),mean_a))
     good=k.compare('ogt',edge,f(.02),'float')
     cold=k.compare('ne',k.flag(1),0)
     running=k.compare('oeq',k.read(reset,0),f(0),'float')
@@ -549,9 +554,27 @@ def hud(k,s):
     if steady:
         neighbourhood=k.clampf(k.fm(k.fs(k.fm(sums[2],inv),f(.28)),f(1/.42)),0,1)
         trust=k.sel(running,k.fm(agreement(id),neighbourhood),f(0))
-        pos=k.op('shl',pos,1)
-        k.store(out,k.op('add',pos,1),trust)
-    k.store(out,pos,protect)
+        # Pearson agreement on 3x3 quarter cells tolerates unequal blur.
+        mean_b,aa,bb,ab=[k.fm(x,inv) for x in sums[3:]]
+        def maximum(a,b):
+            return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
+        def minimum(a,b):
+            return k.v(f'call float @llvm.minnum.f32(float {a},float {b})')
+        va=maximum(k.fs(aa,k.fm(mean_a,mean_a)),f(0))
+        vb=maximum(k.fs(bb,k.fm(mean_b,mean_b)),f(0))
+        std_a=k.fn('sqrt',va)
+        std_b=k.fn('sqrt',vb)
+        inv_var=k.fn('amdgcn.rcp',k.fn('sqrt',maximum(k.fm(va,vb),f(1e-9))))
+        corr=k.fm(k.fs(ab,k.fm(mean_a,mean_b)),inv_var)
+        match=k.clampf(k.fm(k.fs(corr,f(.70)),f(1/.30)),0,1)
+        contrast=k.clampf(k.fm(k.fs(minimum(std_a,std_b),f(.012)),f(1/.026)),0,1)
+        colour=k.clampf(k.fm(k.fs(f(.090),k.fn('fabs',k.fs(mean_a,mean_b))),f(1/.065)),0,1)
+        confidence=k.sel(running,k.fm(k.fm(match,contrast),colour),f(0))
+        sharp_d=k.fm(k.fs(std_a,std_b),k.fn('amdgcn.rcp',k.fa(f(.035),k.fa(std_a,std_b))))
+        sharper=k.clampf(k.fa(f(.5),k.fm(f(1.1),sharp_d)),.15,.85)
+        k.store_vector(out,pos,[protect,trust,confidence,sharper])
+    else:
+        k.store(out,pos,protect)
     k.store(prev,id,current)
 
 def resize(k,s):
@@ -825,7 +848,7 @@ def gather(k,s):
     field=k.tex('corrected',u,v,True)
     mask=k.channel(k.tex('mask',u,v,True,1),0)
     steady=s['steady']
-    support=k.tex('hud',u,v,True,3 if steady else 1)
+    support=k.tex('hud',u,v,True,15 if steady else 1)
     protect=k.channel(support,0)
     d=[k.channel(field,c) for c in range(4)]
     au=k.fa(u,k.fm(d[0],f(1/QW)))
@@ -843,6 +866,7 @@ def gather(k,s):
         sb=ramp(d[2],d[3])
         motion=k.v(f'call float @llvm.maxnum.f32(float {sa},float {sb})')
         anchor=k.fm(k.channel(support,1),motion)
+        structure=k.fm(k.channel(support,2),motion)
         inverse_mask=k.fs(f(1),mask)
         moving=k.compare('ogt',motion,f(0),'float')
         k.e(f'  br i1 {moving},label %owners,label %sample')
@@ -874,7 +898,7 @@ def gather(k,s):
         rgb=[k.lerp(k.channel(b,c),k.channel(a,c),mask) for c in range(3)]
     ui=k.compare('ogt',protect,f(0),'float')
     if steady:
-        ui=k.op('or',ui,k.compare('ogt',anchor,f(0),'float'),'i1')
+        ui=k.op('or',ui,k.compare('ogt',k.fa(anchor,structure),f(0),'float'),'i1')
     k.e(f'  br i1 {ui},label %hud,label %render')
     k.e('hud:')
     a=k.tex('a',x,y)
@@ -886,6 +910,11 @@ def gather(k,s):
         weight=k.fm(anchor,local)
         protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {weight})')
     new=[k.lerp(rgb[c],k.fm(k.fa(k.channel(a,c),k.channel(b,c)),f(.5)),protect) for c in range(3)]
+    if steady:
+        relaxed=k.clampf(k.fm(k.fs(f(.15),dd),f(1/.10)),0,1)
+        blend=k.fm(structure,relaxed)
+        sharper=k.channel(support,3)
+        new=[k.lerp(new[c],k.lerp(k.channel(b,c),k.channel(a,c),sharper),blend) for c in range(3)]
     k.e('  br label %render')
     k.e('render:')
     o=[k.v(f'phi float [{a},%{sample_label}],[{b},%hud]') for a,b in zip(rgb,new)]
