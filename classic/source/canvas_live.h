@@ -77,7 +77,7 @@ static int canvas_depth_plausible(const uint8_t *buf)
 #endif
 #if CV_MV_FG
 /* mv_fg (gv_mvfg_target): in mv mode the DCB dispatches cv_mv_order (box8 .. hud, depth_near, gmv_clear / splat /
-   resolve / post, gather, retain): the game's vectors replace the net, LK, depth_mbs and zero_q. mv mode needs the
+   resolve / post / gather (screen_gather + the v2.36 HUD guard), retain): the game's vectors replace the net, LK, depth_mbs and zero_q. mv mode needs the
    velocity target, the game's depth read this frame and no failed check: gmv_resolve writes a photometric check on 64
    cells (gmv_stats), canvas_harvest compares |A(x+fA) - B(x+fB)| with |A - B| where the cells move; 15 failed frames
    in a row -> gv_mvfg_invalid (rescan), after 3 of those the title runs without vectors for the session. */
@@ -167,7 +167,7 @@ static int canvas_setup(void)
         if (CV_DEPTH_FG) lg("CANVAS: depth_fg passes built in (depth_near, depth_mbs); %s\n",
                             gv_zfg_on() ? "this title is listed in depth_fg" : "title not in depth_fg: passes exit at once");
 #if CV_MV_FG
-        lg("CANVAS: mv_fg passes built in (gmv_clear, gmv_splat, gmv_resolve, gmv_post); %s\n",
+        lg("CANVAS: mv_fg passes built in (gmv_clear, gmv_splat, gmv_resolve, gmv_post, gmv_gather = gather + v2.36 HUD guard); %s\n",
            gv_mvfg_on() ? "this title is listed in mv_fg: game vectors replace the net when the target is found"
                         : "title not in mv_fg: never dispatched");
 #endif
@@ -364,6 +364,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
         mvmode = 1;
         gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
+        gf[3] = g_hud_packed;   /* gmv_gather: v2.36 hud file rectangle / circle (8 px units), 0 = none */
         make_v(t + (CV_GTABLE + 64u) / 4u, pool + CV_GMV_KEY_OFFSET, CV_GMV_KEY_BYTES);
         make_v(t + (CV_GTABLE + 80u) / 4u, pool + CV_GMV_VEC_OFFSET, CV_GMV_VEC_BYTES);
         make_v(t + (CV_GTABLE + 96u) / 4u, pool + CV_GMV_MASK_OFFSET, CV_GMV_MASK_BYTES);

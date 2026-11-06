@@ -160,6 +160,8 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
         assert depth is not None
         for name in ('gmv_clear','gmv_splat','gmv_resolve','gmv_post'):
             step(name,name,[],[],edge_history=edge_history)
+        # screen_gather + the v2.36 HUD guard (gmv.py hud236); reads screen_gather's buffers, declares none
+        step('gmv_gather','gmv_gather',[],[],steady=steady,edge_history=edge_history)
     return buffers,steps
 
 def allocate(buffers):

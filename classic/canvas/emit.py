@@ -1185,7 +1185,8 @@ def zero_q(k,s):
     still=k.fs(f(1),k.clampf(k.fm(k.fs(mag,f(.5)),f(1/.5)),0,1))
     k.store(evidence,pos,k.v(f'call float @llvm.maxnum.f32(float {raw},float {still})'))
 
-def gather(k,s):
+def gather(k,s,post=None):
+    """post(k,s,x,y,d,rgb) -> rgb: optional last step on the generated colour (gmv_gather); None keeps the old code"""
     _,x,y=k.init(FULL_W,FULL_H)
     reset=k.read(s['inputs'][-1],0)
     paused=k.compare('une',reset,f(0),'float')
@@ -1291,6 +1292,8 @@ def gather(k,s):
     k.e('  br label %render')
     k.e('render:')
     o=[k.v(f'phi float [{a},%{sample_label}],[{b},%hud]') for a,b in zip(rgb,new)]
+    if post:
+        o=post(k,s,x,y,d,o)
     k.tstore('mid',x,y,k.vec(o+[f(1)]))
 
 def retain(k,s):

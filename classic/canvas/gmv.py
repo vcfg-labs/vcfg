@@ -194,8 +194,129 @@ def gmv_post(k, s):
     k.store('zero_weight', i, f(0))
 
 
-EMITTERS = {'gmv_clear': gmv_clear, 'gmv_splat': gmv_splat, 'gmv_resolve': gmv_resolve, 'gmv_post': gmv_post}
-PASSES = ('gmv_clear', 'gmv_splat', 'gmv_resolve', 'gmv_post')
+# inputs of screen_gather (graph.py): gmv_gather declares none, so no buffer's live range (and offset) changes
+GATHER_INPUTS = ('corrected_flow', 'masktex', 'protect4', 'edge_guide4', 'zero_weight', 'reset_flag')
+FG_CELLS = 2        # v2.36 hasfg is a 16 px block flag: a near depth layer within +-2 quarter cells (8 px)
+
+
+def _sat(k, v):
+    return k.clampf(v, 0, 1)
+
+
+def _max(k, a, b):
+    return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
+
+
+def _min(k, a, b):
+    return k.v(f'call float @llvm.minnum.f32(float {a},float {b})')
+
+
+def _sum3(k, c):
+    return k.fa(k.fa(c[0], c[1]), c[2])
+
+
+def hud236(k, s, x, y, d, mov):
+    """v2.36 warp8 inline static HUD / crosshair / subtitle guard (warp8.ll 1192-1231) and the hud-file rectangle or
+    circle (1396-1434) on the gather's colour. v2.36 names: sp = A(x), sc = B(x) (point loads), es = diff3_k(sp, sc),
+    mov = the motion-compensated colour, stat = the static colour, dl_s = sum3(stat) - sum3(mov), pos_c = white or
+    one channel brighter than mov, vmg = |interpolated vector| (L1, 1080p px), spr = spread of the 4 block vectors
+    around the pixel. Here the vectors are the game's (corrected_flow, middle -> A, quarter cells x 4 = 1080p px),
+    spr over the 4 quarter cells around the pixel; stat = (A + B) / 2 where A ~ B, B where they start to differ
+    (the guard is gone at es >= .08 anyway); hasfg = a nearer depth layer within FG_CELLS (game depth, v2.36 used its
+    foreground block flag). The wire-foliage kill has no counterpart (that flag came from warp8's own block search).
+    w_hud = sat(2 (vmg + spr)) sat(32 (.08 - es)) sat(64 pos_c) sat(25 (dl_s - .05)), 0 on hasfg; out = lerp(mov,
+    stat, w_hud). Hud file (gflags.w, 8 px units, v2.36 packing): inside the rectangle / circle out = B(x)."""
+    fl = k.desc(s['gtable'])
+    hudw = k.v(f'extractelement <4 x i32> {fl},i32 3')
+    a = k.tex('a', x, y, mask=7)
+    b = k.tex('b', x, y, mask=7)
+    sp = [k.channel(a, c) for c in range(3)]
+    sc = [k.channel(b, c) for c in range(3)]
+    # diff3_k (warp8.ll 452)
+    l_hi = _sum3(k, [_max(k, p, q) for p, q in zip(sp, sc)])
+    l_lo = _sum3(k, [_min(k, p, q) for p, q in zip(sp, sc)])
+    ex_hi = _max(k, k.fs(l_hi, f(1.95)), f(0))
+    ex_lo = _max(k, k.fs(l_lo, f(.90)), f(0))
+    den = k.fa(f(1), k.fa(k.fm(ex_hi, f(1.25)), k.fm(ex_lo, f(.75))))
+    es = k.fm(k.fs(l_hi, l_lo), k.fn('amdgcn.rcp', den))
+    kb = _sat(k, k.fm(k.fs(es, f(.02)), f(1 / .03)))
+    stat = [k.lerp(k.fm(k.fa(p, q), f(.5)), q, kb) for p, q in zip(sp, sc)]
+    l_stat = _sum3(k, stat)
+    dl_s = k.fs(l_stat, _sum3(k, mov))
+    dsm = [k.fs(p, q) for p, q in zip(stat, mov)]
+    mx_ch = _max(k, _max(k, dsm[0], dsm[1]), dsm[2])
+    ch_ex = k.fs(k.fs(k.fm(mx_ch, f(3)), dl_s), f(.60))
+    wh_ex = k.fs(l_stat, f(2.56))
+    pos_c = _max(k, wh_ex, ch_ex)
+    w_he = _sat(k, k.fm(k.fs(f(.08), es), f(32)))
+    w_hc = _sat(k, k.fm(pos_c, f(64)))
+    w_nd = _sat(k, k.fm(k.fs(dl_s, f(.05)), f(25)))
+    pre = k.fm(k.fm(w_he, w_hc), w_nd)
+    vmg = k.fm(k.fa(k.fn('fabs', d[0]), k.fn('fabs', d[1])), f(4))
+    k.e('  br label %hud236_pre')
+    k.e('hud236_pre:')
+    fire = k.compare('ogt', pre, f(0), 'float')
+    k.e(f'  br i1 {fire},label %hud236,label %hud236_done')
+    k.e('hud236:')
+    # spr: spread of the 4 quarter-cell vectors around the pixel (the bilinear sampler's cells)
+    qx = k.fs(k.fm(k.cf(x), f(.25)), f(.375))
+    qy = k.fs(k.fm(k.cf(y), f(.25)), f(.375))
+    ix = k.cast('fptosi', k.fn('floor', qx), 'float', 'i32')
+    iy = k.cast('fptosi', k.fn('floor', qy), 'float', 'i32')
+    vx, vy = [], []
+    for sx, sy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        px = k.clip(k.op('add', ix, sx), 0, QW - 1)
+        py = k.clip(k.op('add', iy, sy), 0, QH - 1)
+        c = k.tex('corrected', px, py, mask=3)
+        vx.append(k.channel(c, 0))
+        vy.append(k.channel(c, 1))
+    def spread(v):
+        return k.fs(_max(k, _max(k, v[0], v[1]), _max(k, v[2], v[3])), _min(k, _min(k, v[0], v[1]), _min(k, v[2], v[3])))
+    spr = k.fm(_max(k, spread(vx), spread(vy)), f(4))
+    w_hv = _sat(k, k.fm(k.fa(vmg, spr), f(2)))
+    # hasfg: a nearer game-depth layer within +-FG_CELLS cells (near depth: bigger = nearer)
+    cx, cy = k.clip(ix, 0, QW - 1), k.clip(iy, 0, QH - 1)
+    zs = []
+    for ox, oy in ((0, 0), (-FG_CELLS, -FG_CELLS), (FG_CELLS, -FG_CELLS), (-FG_CELLS, FG_CELLS), (FG_CELLS, FG_CELLS)):
+        px = k.clip(k.op('add', cx, ox), 0, QW - 1)
+        py = k.clip(k.op('add', cy, oy), 0, QH - 1)
+        zs.append(k.read('depth_b', k.op('add', k.op('mul', py, QW), px)))
+    zmax = _max(k, _max(k, _max(k, zs[0], zs[1]), _max(k, zs[2], zs[3])), zs[4])
+    zmin = _min(k, _min(k, _min(k, zs[0], zs[1]), _min(k, zs[2], zs[3])), zs[4])
+    hasfg = k.compare('ogt', zmax, k.fa(k.fm(zmin, f(1 + ZTOL)), f(1e-4)), 'float')
+    w_hud = k.sel(hasfg, f(0), k.fm(pre, w_hv))
+    guarded = [k.lerp(m, t, w_hud) for m, t in zip(mov, stat)]
+    k.e('  br label %hud236_done')
+    k.e('hud236_done:')
+    out = [k.v(f'phi float [{m},%hud236_pre],[{g},%hud236]') for m, g in zip(mov, guarded)]
+    # hud file rectangle / circle (uniform: skipped when no hud file)
+    hnz = k.compare('ne', hudw, 0)
+    k.e(f'  br i1 {hnz},label %hud_rect,label %hud_rect_done')
+    k.e('hud_rect:')
+    hb = [k.op('and', k.op('lshr', hudw, 8 * j), 255) for j in range(4)]
+    hx0, hy0, hx1, hy1 = [k.op('shl', v, 3) for v in hb]
+    inx = k.op('and', k.compare('uge', x, hx0), k.compare('ult', x, hx1), 'i1')
+    iny = k.op('and', k.compare('uge', y, hy0), k.compare('ult', y, hy1), 'i1')
+    inr = k.op('and', inx, iny, 'i1')
+    cdx, cdy = k.op('sub', x, hx0), k.op('sub', y, hy0)
+    cd2 = k.op('add', k.op('mul', cdx, cdx), k.op('mul', cdy, cdy))
+    cin = k.compare('ule', cd2, k.op('mul', hx1, hx1))
+    inside = k.v(f'select i1 {k.compare("eq", hy1, 0)},i1 {cin},i1 {inr}')
+    rect = [k.sel(inside, q, m) for q, m in zip(sc, out)]
+    k.e('  br label %hud_rect_done')
+    k.e('hud_rect_done:')
+    return [k.v(f'phi float [{m},%hud236_done],[{r},%hud_rect]') for m, r in zip(out, rect)]
+
+
+def gmv_gather(k, s):
+    """screen_gather (emit.gather, same textures and inputs) + the v2.36 HUD guard; dispatched instead of it in mv mode"""
+    from emit import gather
+    gather(k, dict(s, inputs=list(GATHER_INPUTS)), post=hud236)
+
+
+EMITTERS = {'gmv_clear': gmv_clear, 'gmv_splat': gmv_splat, 'gmv_resolve': gmv_resolve, 'gmv_post': gmv_post,
+            'gmv_gather': gmv_gather}
+PASSES = ('gmv_clear', 'gmv_splat', 'gmv_resolve', 'gmv_post', 'gmv_gather')
 # passes the runtime keeps in mv mode (by name, in schedule order), the gmv passes go after depth_near
 KEEP = ('box8', 'tiles32', 'hist32', 'cut_pause', 'hud', 'hud_anchor', 'depth_near')
-TAIL = ('screen_gather', 'retain_b')
+TAIL = ('retain_b',)

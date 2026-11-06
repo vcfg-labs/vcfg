@@ -182,7 +182,7 @@ GMV_SIZES=(('gmv_key',270*480*4),('gmv_vec',270*480*8),('gmv_mask',270*480*4),('
 
 def mv_order(steps):
     """pass indices the runtime dispatches in mv mode: the kept passes in schedule order, the gmv passes after
-    depth_near, then the gather and retain"""
+    depth_near (gmv_gather last: screen_gather + the v2.36 HUD guard), then retain"""
     names=[s['name'] for s in steps]
     order=[i for i,n in enumerate(names) if n in GMV.KEEP]
     assert names[order[-1]]=='depth_near',names[order[-1]]
@@ -197,6 +197,7 @@ def place_gmv(buffers,steps,work):
         live.update(steps[i]['inputs']); live.update(steps[i]['outputs'])
     live.update(n for n,b in buffers.items() if b.first==0 and b.last>=len(steps)-len(GMV.PASSES))
     live.update(('corrected_flow','zero_weight','edge_guide4','a4','b4','reset_flag','protect4'))
+    live.update(GMV.GATHER_INPUTS)
     live&=set(buffers)
     used=[(buffers[n].offset,buffers[n].offset+buffers[n].size) for n in live if buffers[n].offset<work]
     out={}
@@ -335,7 +336,7 @@ def build(args):
              *[f'#define CV_{n.upper()}_OFFSET {o}u' for n,(o,_) in gmv.items()],
              *[f'#define CV_{n.upper()}_BYTES {b}u' for n,(_,b) in gmv.items()],
              f'#define CV_MV_COUNT {len(mv_order(steps))}u',
-             f'#define CV_MV_WAIT {mv_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="gather"))}u',
+             f'#define CV_MV_WAIT {mv_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="gmv_gather"))}u',
              'static const uint8_t cv_mv_order[] = { '+', '.join(str(i) for i in mv_order(steps))+' };']
             if gmv is not None else []),
           'static const struct { uint32_t offset, bytes; } cv_buffer[] = {']

@@ -33,6 +33,7 @@ extern int strcmp(const char *,const char *);
 static uint32_t g_t_dfmt=10u;
 static int g_t_is_neo, g_t6_bit_override=-1, g_is_neo, g_mem_hibernating;
 static int g_canvas_mode=1, fail_wait=0;
+static uint32_t g_hud_packed=0x00007f1au;   /* hud file circle (v2.36 packing): gmv_gather reads it from gflags.w */
 static uint32_t g_bw=1920, g_bh=1080, g_gpu_sz=GPU_SZ;
 static size_t g_pre_size=0xa00000u, g_pre_work_sz=CV_POOL_BYTES;
 static _Alignas(256) uint8_t work[CV_POOL_BYTES], gpu[GPU_SZ], ctl[0x20000];
@@ -175,7 +176,7 @@ int main(void) {
         CHECK(k3);
         uint32_t *g=(uint32_t *)ctl+CV_GTABLE/4u;
         float sc; memcpy(&sc,&g[2],4);
-        CHECK(g[0]==1 && sc==1.f && g[8]==0x6b000000u);
+        CHECK(g[0]==1 && sc==1.f && g[3]==g_hud_packed && g[8]==0x6b000000u);
         CHECK(g[16]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_KEY_OFFSET) && g[18]==CV_GMV_KEY_BYTES);
         CHECK(g[28]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_STATS_OFFSET));
         CHECK(((uint32_t *)ctl)[40]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_GMV_MASK_OFFSET)>>8));
@@ -193,7 +194,7 @@ int main(void) {
             o3+=((header>>16)&0x3fffu)+2u;
         }
         CHECK(nd==CV_MV_COUNT && cbflush);
-        CHECK(!strcmp(cv_pass[cv_mv_order[CV_MV_WAIT]].name,"screen_gather"));
+        CHECK(!strcmp(cv_pass[cv_mv_order[CV_MV_WAIT]].name,"gmv_gather"));
         CHECK(!strcmp(cv_pass[cv_mv_order[CV_MV_WAIT-1u]].name,"gmv_post"));
         CHECK(cv_mvn_used==1);
         /* failing photometric check (vectors no better than zero motion) on every frame */
