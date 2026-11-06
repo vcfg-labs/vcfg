@@ -113,7 +113,7 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     step('lk_seed','lk_seed',[flowtex,reset],[half])
     for i in range(2):
         new=tensor(f'half{i+1}',(2,270,480))
-        step(f'lk_step{i+1}','lk_step',[ga,gb,half,reset],[new])
+        step(f'lk_step{i+1}','lk_step',[ga,gb,half,reset],[new],robust=True)
         half=new
     costs=tensor('lk_costs',(2,270,480),2)
     step('lk_cost','lk_cost',[a4,b4,half,flowtex,reset],[costs])

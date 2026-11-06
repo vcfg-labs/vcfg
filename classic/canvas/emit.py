@@ -200,7 +200,8 @@ class IR:
         return [f'%{tag}_b{j}' for j in range(len(initial))]
 
     def finish(self):
-        lds='@norms = internal addrspace(3) global [720 x float] undef, align 16\n' if getattr(self,'lds',False) else ''
+        size=getattr(self,'lds_floats',720)
+        lds=f'@norms = internal addrspace(3) global [{size} x float] undef, align 16\n' if getattr(self,'lds',False) else ''
         return ('; user_sgprs=2\n; tgid_y=1\n'+DECLS+lds+
             'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
             '\n'.join(self.entry+self.code)+
@@ -726,6 +727,9 @@ def lk_seed(k,s):
 
 def lk_step(k,s):
     k.lds=True
+    robust=s.get('robust',False)
+    if robust:
+        k.lds_floats=6*144
     k.gx,k.gy=60,34
     reset=k.read('reset_flag',0)
     good=k.compare('oeq',reset,f(0),'float')
@@ -755,7 +759,14 @@ def lk_step(k,s):
         iy=k.fa(k.channel(a,2),k.channel(b,2))
         e=k.fs(k.channel(b,0),k.channel(a,0))
         valid=k.op('and',k.compare('ult',rx,QW),k.compare('ult',ry,QH),'i1')
-        for c,term in enumerate([k.fm(ix,ix),k.fm(ix,iy),k.fm(iy,iy),k.fm(ix,e),k.fm(iy,e)]):
+        terms=[k.fm(ix,ix),k.fm(ix,iy),k.fm(iy,iy),k.fm(ix,e),k.fm(iy,e)]
+        if robust:
+            # Cauchy weight of the brightness residual, floored so textured foliage keeps its window.
+            q=k.fm(e,f(1/.03))
+            w=k.fn('amdgcn.rcp',k.fa(f(1),k.fm(q,q)))
+            w=k.v(f'call float @llvm.maxnum.f32(float {w},float {f(.2)})')
+            terms=[k.fm(w,t) for t in terms]+[w]
+        for c,term in enumerate(terms):
             off=k.op('add',i,144*c)
             p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
             value=k.sel(valid,term,f(0))
@@ -774,16 +785,21 @@ def lk_step(k,s):
     def sums(i,a):
         loc=k.op('add',k.op('add',lx,k.op('urem',i,5)),k.op('mul',k.op('add',ly,k.op('udiv',i,5)),12))
         out=[]
-        for c in range(5):
+        for c in range(len(a)):
             off=k.op('add',loc,144*c)
             p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
             value=k.v(f'load float,ptr addrspace(3) {p},align 4')
             out.append(k.fa(a[c],value))
         return out
-    xxs,xy, yys,ex,ey=k.accumulate('normal',25,[f(0)]*5,sums)
-    n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',QW-1,x),0,2)))
-    n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',QH-1,y),0,2)))
-    inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
+    sums=k.accumulate('normal',25,[f(0)]*(6 if robust else 5),sums)
+    xxs,xy,yys,ex,ey=sums[:5]
+    if robust:
+        norm=k.v(f'call float @llvm.maxnum.f32(float {sums[5]},float {f(1e-6)})')
+        inv=k.fn('amdgcn.rcp',norm)
+    else:
+        n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',QW-1,x),0,2)))
+        n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',QH-1,y),0,2)))
+        inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
     xx,xy,yy,ex,ey=[k.fm(v,inv) for v in (xxs,xy,yys,ex,ey)]
     xx=k.fa(xx,f(.00008))
     yy=k.fa(yy,f(.00008))

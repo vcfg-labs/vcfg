@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Execute the generated gfx700 LLVM IR for zero_diff/zero_raw/zero_open (7x7)/screen_gather
 and verify numerical parity against the 7x7 zero_cand reference and stationary layer guard.
 """
@@ -101,7 +101,7 @@ class Gfx700IRWorkgroupVM:
             "%gy": np.full(64, gy, dtype=np.int32),
             "%tid": tid,
         }
-        lds = np.zeros(720, dtype=np.float32)
+        lds = np.zeros(1024, dtype=np.float32)
         rev_buf = {BUFFER_BASE + i * 16: name for name, i in self.idx_map.items()}
         rev_tex = {off: name for name, off in TEXTURES.items()}
         desc_map = {}
@@ -244,7 +244,7 @@ class Gfx700IRWorkgroupVM:
             return val(m.group(1))
         m = re.match(r"load float,ptr addrspace\(3\) (%v\d+),align 4", rhs)
         if m:
-            idx = np.clip(val(m.group(1)), 0, 719)
+            idx = np.clip(val(m.group(1)), 0, 1023)
             return lds[idx]
         m = re.match(r"(add|sub|mul|urem|udiv|shl|lshr|and|or) (i32|i1) ([^,]+),(.+)", rhs)
         if m:
@@ -439,7 +439,7 @@ class TestCanvasZeroIR(unittest.TestCase):
         cls.idx = {name: i for i, name in enumerate(cls.buffers)}
         cls.step_map = {s["name"]: s for s in cls.steps}
         cls.vms = {}
-        for name in ("zero_diff", "zero_raw", "zero_open", "screen_gather"):
+        for name in ("zero_diff", "zero_raw", "zero_open", "screen_gather", "lk_step1"):
             step = cls.step_map[name]
             ir = IR(cls.buffers, cls.idx)
             EMITTERS[step["kind"]](ir, step)
@@ -592,6 +592,57 @@ class TestCanvasZeroIR(unittest.TestCase):
             self.vms["screen_gather"].run_workgroup(0, 0, storage)
             np.testing.assert_allclose(storage["mid"][:3, 0, 0:64], B[:, 0, 0:64], atol=0.0)
 
+
+    def test_03_robust_lk_step_matches_cauchy_weighted_reference(self):
+        """lk_step: Cauchy weight max(.2, 1/(1+(e/.03)^2)) per window point, sums normalised by the weight sum."""
+        self.assertTrue(self.step_map["lk_step1"].get("robust"))
+        rng = np.random.default_rng(41)
+        h, w = 270, 480
+        y = np.zeros((h, w), np.float32)
+        y[:48, :64] = rng.uniform(0.1, 0.9, (48, 64)).astype(np.float32)
+        y[:48, :64] = box_2d_no_pad(y[None, :48, :64], 1)[0]
+        yb = np.roll(y, 1, axis=1).copy()
+        yb[:20, 30:40] += 0.25  # outliers: a bright patch present only in B
+
+        def feat(v):
+            p = np.pad(v, 1, mode="edge")
+            gx = (p[1:-1, 2:] - p[1:-1, :-2]) * 0.5
+            gy = (p[2:, 1:-1] - p[:-2, 1:-1]) * 0.5
+            return np.stack([v, gx, gy, np.zeros_like(v)]).astype(np.float16).astype(np.float32)
+
+        ga, gb = feat(y), feat(yb)
+        half = np.zeros((2, h, w), np.float32)
+        half[0] = 0.4
+        storage = {"ga4": ga, "gb4": gb, "half0": half.copy(), "half1": np.zeros((2, h, w), np.float32),
+                   "reset_flag": np.zeros(3, np.float32)}
+        for gx in range(8):
+            for gy in range(6):
+                self.vms["lk_step1"].run_workgroup(gx, gy, storage)
+
+        def bil(img, xs, ys):
+            xs = np.clip(xs, 0, w - 1); ys = np.clip(ys, 0, h - 1)
+            x0 = np.floor(xs).astype(int); y0 = np.floor(ys).astype(int)
+            x1 = np.minimum(x0 + 1, w - 1); y1 = np.minimum(y0 + 1, h - 1)
+            fx = xs - x0; fy = ys - y0
+            top = img[:, y0, x0] * (1 - fx) + img[:, y0, x1] * fx
+            bot = img[:, y1, x0] * (1 - fx) + img[:, y1, x1] * fx
+            return top * (1 - fy) + bot * fy
+
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        wa = bil(ga, xx - half[0], yy - half[1])
+        wb = bil(gb, xx + half[0], yy + half[1])
+        ix, iy = wa[1] + wb[1], wa[2] + wb[2]
+        e = wb[0] - wa[0]
+        wt = np.maximum(1 / (1 + (e / 0.03) ** 2), 0.2)
+        terms = np.stack([ix * ix, ix * iy, iy * iy, ix * e, iy * e, np.ones_like(e)]) * wt
+        sums = box_2d_no_pad(terms, 2) * 1.0  # mean over valid points; ratio cancels the count
+        xx_, xy, yy_, ex, ey = sums[:5] / np.maximum(sums[5], 1e-6)
+        xx_ += 0.00008; yy_ += 0.00008
+        det = np.maximum(xx_ * yy_ - xy * xy, 1e-8)
+        dx = np.clip((yy_ * ex - xy * ey) / det, -0.65, 0.65)
+        dy = np.clip((xx_ * ey - xy * ex) / det, -0.65, 0.65)
+        ref = np.stack([half[0] - dx, half[1] - dy])
+        np.testing.assert_allclose(storage["half1"][:, :48, :64], ref[:, :48, :64], atol=2e-4)
 
 if __name__ == "__main__":
     unittest.main()
