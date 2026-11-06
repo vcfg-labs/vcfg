@@ -53,6 +53,15 @@ static void *alloc_dm_range(long a,long b,size_t n,size_t align,int type,long *p
 static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
     (void)tag;*p=0;*a=0;*b=0;
 }
+static int zfg_mode=0;
+static int gv_zfg_on(void) { return zfg_mode; }
+static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, int *rev, uint32_t *gen) {
+    if (!zfg_mode) return 0;
+    for (unsigned i=0;i<8;i++) t[i]=0x5a000000u+i;
+    *a=0x8a2710000ull; *bytes=2048u*1152u*4u; *rev=1; *gen=2; return 1;
+}
+static int zfg_invalid_calls=0;
+static void gv_zfg_invalid(void) { zfg_invalid_calls++; }
 static int32_t insert_wait_flip_done(uint32_t *p,unsigned n,int32_t handle,uint32_t idx) {
     if (fail_wait || n!=7 || handle!=1 || idx!=15) return -1;
     wait_packet=p;
@@ -120,6 +129,32 @@ int main(void) {
     CHECK(!canvas_build(&dcb,b,mid,1920,8,0,5,33333,2,1,15,tail));
     CHECK(cv_fault && !cv_pending_seq);
     CHECK(!canvas_build(&dcb,b,mid,1920,8,1,6,33333,2,1,15,tail));
+#if CV_DEPTH_FG
+    {   /* depth_fg: flags off for titles not listed; read + DB flush when listed, use only after a plausible frame */
+        CHECK(((uint32_t *)ctl)[CV_ZFLAGS/4u]==0 && ((uint32_t *)ctl)[CV_ZFLAGS/4u+1u]==0);
+        fail_wait=0; cv_fault=0; zfg_mode=1;
+        uint32_t *d2=0, k2=canvas_build(&d2,b,mid,1920,8,0,10,33333,1,1,15,tail);
+        CHECK(k2);
+        uint32_t *zt=(uint32_t *)ctl+CV_ZFLAGS/4u;
+        CHECK(zt[0]==1 && zt[1]==0 && zt[2]==1 && ((uint32_t *)ctl)[CV_ZTEX/4u]==0x5a000000u);
+        int dbflush=0;
+        for (uint32_t o=0;o+1<k2;o++) if (d2[o]==PKT3(0x46,1,0) && d2[o+1]==0x2Cu) dbflush=1;
+        CHECK(dbflush);
+        uint16_t *zb=(uint16_t *)(g_work+cv_zpend_slot);
+        for (unsigned j=0;j<480u*270u;j++) zb[j]=(uint16_t)(0x2000u+(j%977u));
+        finish(10,0.f);
+        k2=canvas_build(&d2,b,mid,1920,8,1,11,33333,1,1,15,tail);
+        zt=(uint32_t *)(ctl+CV_SLOT_BYTES)+CV_ZFLAGS/4u;
+        CHECK(k2 && zt[0]==1 && zt[1]==1);
+        finish(11,0.f);
+        zfg_mode=0;
+        k2=canvas_build(&d2,b,mid,1920,8,2,12,33333,1,1,15,tail);
+        zt=(uint32_t *)(ctl+2*CV_SLOT_BYTES)+CV_ZFLAGS/4u;
+        CHECK(k2 && zt[0]==0 && zt[1]==0);
+        for (uint32_t o=0;o+1<k2;o++) CHECK(!(d2[o]==PKT3(0x46,1,0) && d2[o+1]==0x2Cu));
+        finish(12,0.f);
+    }
+#endif
     canvas_close();
     CHECK(!cv_ctl);
     printf("canvas runtime: %u dispatches, %u DCB dwords; output, fence, busy, history, hitch, route and error gates passed\n",dispatched,n);

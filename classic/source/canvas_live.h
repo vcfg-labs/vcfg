@@ -30,6 +30,45 @@ static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
+#ifndef CV_DEPTH_FG
+#define CV_DEPTH_FG 0u
+#endif
+#if CV_DEPTH_FG
+/* depth_fg (gv_zfg_target): depth_near writes the game's near depth into one of two pool buffers, the other one
+   holds the previous frame's. depth_mbs runs only when the previous frame's depth passed the CPU check in
+   canvas_harvest (cv_zok_seq) for the same target generation. Otherwise both passes exit at once. */
+static uint32_t cv_zpar, cv_zpend_read, cv_zpend_slot, cv_zpend_gen, cv_zok_seq, cv_zok_gen, cv_zbad;
+static uint32_t cv_zn_read, cv_zn_used, cv_zn_bad, cv_zlogged;
+static uint64_t cv_zaddr_log;
+
+static float cv_half(uint16_t h)
+{
+    uint32_t e = (h >> 10) & 31u, m = h & 1023u, sgn = (uint32_t)(h >> 15) << 31, b;
+    if (e == 0) { float v = (float)m * (1.0f / 16777216.0f); return sgn ? -v : v; }
+    if (e == 31) b = sgn | 0x7f800000u | (m << 13);
+    else b = sgn | ((e + 112u) << 23) | (m << 13);
+    float v; memcpy(&v, &b, 4); return v;
+}
+
+/* 64 cells spread over the frame: finite, in [0, 1], at least 8 non-zero and 3 distinct values */
+static int canvas_depth_plausible(const uint8_t *buf)
+{
+    const uint16_t *z = (const uint16_t *)buf;
+    uint32_t nz = 0, nd = 0;
+    uint16_t seen[3] = {0, 0, 0};
+    for (uint32_t j = 0; j < 64u; ++j) {
+        uint32_t x = 7u + (j & 7u) * 59u, y = 5u + (j >> 3) * 33u;
+        uint16_t h = z[y * 480u + x];
+        float v = cv_half(h);
+        if (!(v >= 0.f && v <= 1.f)) return 0;
+        if (v > 0.f) nz++;
+        int known = 0;
+        for (uint32_t i = 0; i < nd; ++i) known |= seen[i] == h;
+        if (!known && nd < 3u) seen[nd++] = h;
+    }
+    return nz >= 8u && nd >= 3u;
+}
+#endif
 
 static int canvas_release_blocked(void)
 {
@@ -92,6 +131,8 @@ static int canvas_setup(void)
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
         if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active (RGB + structure)\n");
         if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
+        if (CV_DEPTH_FG) lg("CANVAS: depth_fg passes built in (depth_near, depth_mbs); %s\n",
+                            gv_zfg_on() ? "this title is listed in depth_fg" : "title not in depth_fg: passes exit at once");
         lg("CANVAS: quarter-grid zero-motion candidate (stillness evidence, 5x5 opening) active\n");
     }
     return 1;
@@ -132,6 +173,21 @@ static void canvas_harvest(void)
     }
     cv_last_cpu = cv_cpu;
     cv_last_gpu = t[0];
+#if CV_DEPTH_FG
+    if (cv_zpend_read) {
+        if (canvas_depth_plausible(g_work + cv_zpend_slot)) {
+            cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen; cv_zbad = 0;
+        } else {
+            cv_zn_bad++;
+            if (++cv_zbad == 30u) {
+                lg("CANVAS: game depth implausible for 30 frames: FG without depth until gv finds the target again\n");
+                gv_zfg_invalid();
+                cv_zbad = 0;
+            }
+        }
+        cv_zpend_read = 0;
+    }
+#endif
     float reason = *(volatile float *)(g_work + CV_RESET_OFFSET);
     if (reason != 0.f) {
         cv_copies++;
@@ -153,6 +209,12 @@ static void canvas_harvest(void)
     lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
        total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
        (double)cv_pass_ticks[CV_COUNT - 1u] / scale, cv_samples, cv_copies);
+#if CV_DEPTH_FG
+    if (cv_zn_read || cv_zn_bad)
+        lg("CANVAS: game depth %u frames read, %u used by depth_mbs, %u implausible (of %u)\n", cv_zn_read, cv_zn_used,
+           cv_zn_bad, cv_samples);
+    cv_zn_read = cv_zn_used = cv_zn_bad = 0;
+#endif
     for (uint32_t i = 0; i < CV_COUNT; i += 8u) {
         char line[240] = {0};
         size_t at = 0;
@@ -207,6 +269,27 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     t[62] = t[63] = 0;
     for (uint32_t i = 0; i < sizeof(cv_buffer) / sizeof(cv_buffer[0]); ++i)
         make_v(t + CV_BUFFER_BASE / 4u + i * 4u, pool + cv_buffer[i].offset, cv_buffer[i].bytes);
+#if CV_DEPTH_FG
+    uint64_t zaddr = 0;
+    uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
+    int zrev = 0;
+    uint32_t *zf = t + CV_ZFLAGS / 4u;
+    zf[0] = zf[1] = zf[2] = zf[3] = 0;
+    if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
+        zread = 1;
+        zuse = !cold && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
+        make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, pool + zslot, CV_DEPTH_BYTES);
+        make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
+               pool + (cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
+        zf[0] = 1u; zf[1] = zuse; zf[2] = (uint32_t)(zrev != 0);
+        if (zaddr != cv_zaddr_log || !cv_zlogged) {
+            lg("CANVAS: game depth %010llx (%u bytes, %s Z) -> depth_near + depth_mbs\n", (unsigned long long)zaddr, zbytes,
+               zrev ? "reversed" : "normal");
+            cv_zaddr_log = zaddr; cv_zlogged = 1;
+        }
+        cv_zn_read++; cv_zn_used += zuse;
+    }
+#endif
 
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint64_t label = (uint64_t)(uintptr_t)(slotb + 0x900u);
@@ -220,6 +303,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     *p++ = (uint32_t)((label + 8u) >> 32); *p++ = seq; *p++ = 0xffffffffu; *p++ = 0x0au;
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x82003fc0u; *p++ = pitch * 1088u * 4u >> 8; *p++ = 0;
     *p++ = (uint32_t)(B >> 8); *p++ = (uint32_t)(B >> 40); *p++ = 0x0au;
+#if CV_DEPTH_FG
+    if (zread) {   /* the game's depth: flush the DB metadata (HTILE) and DB caches over the target (gv emit_capture) */
+        *p++ = PKT3(0x46, 1, 0); *p++ = 0x2Cu;
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (zbytes + 255u) >> 8; *p++ = 0;
+        *p++ = (uint32_t)(zaddr >> 8); *p++ = (uint32_t)(zaddr >> 40); *p++ = 0x0au;
+    }
+#endif
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
@@ -259,6 +349,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_route = route;
     cv_last_handle = (uint32_t)handle;
     cv_last_dt = dt_us;
+#if CV_DEPTH_FG
+    cv_zpend_read = zread; cv_zpend_slot = zslot; cv_zpend_gen = zgen;
+    if (zread) cv_zpar ^= 1u;   /* this frame's B depth is the next frame's A */
+#endif
     cv_cpu = sceKernelGetProcessTime();
     __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
     *out = start;

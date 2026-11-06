@@ -26,7 +26,7 @@ class Buffer:
     def size(self):
         return self.count*self.itemsize
 
-def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False):
+def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False, depth=None):
     buffers={}
     steps=[]
     def tensor(name,shape,itemsize=4):
@@ -130,6 +130,13 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     # |A-B| and |A(x+fA)-B(x+fB)|; zero_q chooses zero where it explains A/B clearly better, then opens 3x3.
     step('lk_mix','lk_mix',[confidence,half,flowtex,reset,a4,b4]+([masktex] if guide else [])+[zev],
          [corrected]+([guide] if guide else [])+[zcost],edge_history=edge_history,zero=True)
+    if depth is not None:
+        # depth_fg: the game's near depth (runtime buffers 'depth_a' / 'depth_b', added after the weights so the
+        # other passes keep their descriptor indices), then the guarded same-layer block search on the flow.
+        # No outputs declared: both passes write in place and nothing new is allocated, so the pool layout of
+        # the other buffers is unchanged.
+        step('depth_near','depth_near',[reset],[],**depth)
+        step('depth_mbs','depth_mbs',[a4,b4,zcost,corrected,reset],[],**depth)
     zweight=tensor('zero_weight',(1,270,480))
     step('zero_q','zero_q',[zcost,corrected,reset],[zweight,zev])
     step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[zweight,reset],
