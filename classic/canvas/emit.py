@@ -1,7 +1,7 @@
 """Emit the table-pointer gfx700 kernels for the canvas schedule."""
 import struct
 
-from graph import H,W,HALF_H,HALF_W,FULL_H,FULL_W
+from graph import H,W,FULL_H,FULL_W
 
 TEXTURES={'a':0,'b':32,'mid':64,'history':96,'flow':128,'mask':160,'hud':192,
           'a4':256,'b4':288,'ga4':320,'gb4':352,'corrected':384,'edge_guide':416,'zero':448}
@@ -706,6 +706,7 @@ def q_sample(k,name,x,y,dx=f(0),dy=f(0),mask=15):
 
 def lk_features(k,s):
     i,x,y=k.init(QW,QH,1,'reset_flag')
+    level=[]
     for name,out in zip(('a4','b4'),s['outputs']):
         def value(xx,yy):
             color=k.tex(name,k.clip(xx,0,QW-1),k.clip(yy,0,QH-1),mask=7)
@@ -714,6 +715,11 @@ def lk_features(k,s):
         dx=k.fm(k.fs(value(k.op('add',x,1),y),value(k.op('sub',x,1),y)),f(.5))
         dy=k.fm(k.fs(value(x,k.op('add',y,1)),value(x,k.op('sub',y,1))),f(.5))
         k.store_vector(out,i,[y0,dx,dy,f(0)])
+        level+=[k.fn('fabs',dx),k.fn('fabs',dy)]
+    if s.get('zero'):
+        # Gradient level of both frames for the zero candidate's texture gate (channel 2).
+        tex=k.fm(k.fa(k.fa(level[0],level[1]),k.fa(level[2],level[3])),f(.25))
+        k.store(s['outputs'][2],k.op('add',i,2*QN),tex)
 
 def q_flow(k,x,y):
     sample=q_sample(k,'flow',x,y)
@@ -865,13 +871,26 @@ def lk_mix(k,s):
     dx=k.read(half,i)
     dy=k.read(half,k.op('add',i,QN))
     sym=[k.fs(f(0),dx),k.fs(f(0),dy),dx,dy]
-    k.store_vector(s['outputs'][0],i,[k.lerp(a,b,t) for a,b in zip(q_flow(k,x,y),sym)])
-    if s['edge_history']:
+    mixed=[k.lerp(a,b,t) for a,b in zip(q_flow(k,x,y),sym)]
+    k.store_vector(s['outputs'][0],i,mixed)
+    if s['edge_history'] or s.get('zero'):
         aa=k.tex('a4',x,y,mask=7)
         bb=k.tex('b4',x,y)
+    if s['edge_history']:
         la=k.gray([k.channel(aa,c) for c in range(3)])
         mask=k.channel(q_sample(k,'mask',x,y,mask=1),0)
         k.store_vector(s['outputs'][1],i,[la,k.channel(bb,3),mask,f(0)])
+    if s.get('zero'):
+        # Zero-motion candidate costs on the quarter grid: |A-B| at the pixel and |A(x+fA)-B(x+fB)|
+        # with the corrected field. lk_features already wrote the gradient level (channel 2).
+        def mad(p,q):
+            d=[k.fn('fabs',k.fs(k.channel(p,c),k.channel(q,c))) for c in range(3)]
+            return k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
+        wa=q_sample(k,'a4',x,y,mixed[0],mixed[1],7)
+        wb=q_sample(k,'b4',x,y,mixed[2],mixed[3],7)
+        out=s['outputs'][-1]
+        for c,v in enumerate([mad(aa,bb),mad(wa,wb)]):
+            k.store(out,k.op('add',i,c*QN),v)
 
 def guided(k,x,y):
     # Quarter-grid centres share the same origin as the bilinear sampler.
@@ -904,266 +923,104 @@ def guided(k,x,y):
     inv=k.fn('amdgcn.rcp',norm)
     return [k.fm(a,inv) for a in weights[:5]]
 
-HW,HH=HALF_W,HALF_H
-HN=HW*HH
-
-def h_sample(k,name,x,y,dx=f(0),dy=f(0),mask=15):
-    u=k.fm(k.fa(k.fa(k.cf(x),f(.5)),dx),f(1/HW))
-    v=k.fm(k.fa(k.fa(k.cf(y),f(.5)),dy),f(1/HH))
-    return k.tex(name,u,v,True,mask)
-
-def zero_diff(k,s):
+def zero_q(k,s):
+    """Quarter-grid zero candidate: box5 of the lk_mix costs, logistic choice gated by texture,
+    3x3 opening. 8x8 tile, 16x16 cost halo, 16x12 row sums, 12x12 weights, 10x10 eroded values in LDS."""
     k.lds=True
-    k.gx,k.gy=120,68
-    reset=k.read('reset_flag',0)
-    good=k.compare('oeq',reset,f(0),'float')
-    k.e(f'  br i1 {good},label %work,label %exit')
-    k.e('work:')
-    bx=k.op('shl','%gx',3)
-    by=k.op('shl','%gy',3)
-    for chunk in range(3):
-        i=k.op('add','%tid',64*chunk)
-        if chunk==2:
-            valid=k.compare('ult',i,144)
-            k.e(f'  br i1 {valid},label %halo,label %after_halo')
-            k.e('halo:')
-        rx=k.op('add',bx,k.op('sub',k.op('urem',i,12),2))
-        ry=k.op('add',by,k.op('sub',k.op('udiv',i,12),2))
-        x=k.clip(rx,0,HW-1)
-        y=k.clip(ry,0,HH-1)
-        a=h_sample(k,'a',x,y,mask=7)
-        b=h_sample(k,'b',x,y,mask=7)
-        ac=[k.channel(a,c) for c in range(3)]
-        bc=[k.channel(b,c) for c in range(3)]
-        g=[k.fm(k.fa(ac[c],bc[c]),f(.5)) for c in range(3)]
-        d0=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(ac[0],bc[0])),k.fn('fabs',k.fs(ac[1],bc[1]))),k.fn('fabs',k.fs(ac[2],bc[2]))),f(1/3))
-        valid=k.op('and',k.compare('ult',rx,HW),k.compare('ult',ry,HH),'i1')
-        for c,term in enumerate([*g,d0]):
-            off=k.op('add',i,144*c)
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
-            value=k.sel(valid,term,f(0))
-            k.e(f'  store float {value},ptr addrspace(3) {p},align 4')
-        if chunk==2:
-            k.e('  br label %after_halo')
-            k.e('after_halo:')
-    k.e('  call void @llvm.amdgcn.s.barrier()')
-    lx=k.op('and','%tid',7)
-    ly=k.op('lshr','%tid',3)
-    x=k.op('add',bx,lx)
-    y=k.op('add',by,ly)
-    bound=k.compare('ult',y,HH)
-    k.e(f'  br i1 {bound},label %solve,label %exit')
-    k.e('solve:')
-    def sums(i,a):
-        loc=k.op('add',k.op('add',lx,k.op('urem',i,5)),k.op('mul',k.op('add',ly,k.op('udiv',i,5)),12))
-        out=[]
-        for c in range(4):
-            off=k.op('add',loc,144*c)
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
-            value=k.v(f'load float,ptr addrspace(3) {p},align 4')
-            out.append(k.fa(a[c],value))
-        return out
-    gr,gg,gb,s_e0=k.accumulate('box5',25,[f(0)]*4,sums)
-    n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',HW-1,x),0,2)))
-    n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',HH-1,y),0,2)))
-    inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
-    blur=[k.fm(v,inv) for v in (gr,gg,gb)]
-    e0=k.fm(s_e0,inv)
-    center=k.op('add',k.op('add',lx,2),k.op('mul',k.op('add',ly,2),12))
-    gc=[]
-    for c in range(3):
-        off=k.op('add',center,144*c)
-        p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
-        gc.append(k.v(f'load float,ptr addrspace(3) {p},align 4'))
-    dg=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(gc[0],blur[0])),k.fn('fabs',k.fs(gc[1],blur[1]))),k.fn('fabs',k.fs(gc[2],blur[2]))),f(1/3))
-    u=k.fm(k.fa(k.cf(x),f(.5)),f(1/HW))
-    v=k.fm(k.fa(k.cf(y),f(.5)),f(1/HH))
-    field=k.tex('corrected',u,v,True)
-    d=[k.channel(field,c) for c in range(4)]
-    wa=k.tex('a',k.fa(u,k.fm(d[0],f(1/QW))),k.fa(v,k.fm(d[1],f(1/QH))),True,7)
-    wb=k.tex('b',k.fa(u,k.fm(d[2],f(1/QW))),k.fa(v,k.fm(d[3],f(1/QH))),True,7)
-    dn=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(k.channel(wa,0),k.channel(wb,0))),k.fn('fabs',k.fs(k.channel(wa,1),k.channel(wb,1)))),k.fn('fabs',k.fs(k.channel(wa,2),k.channel(wb,2)))),f(1/3))
-    pos=k.index(0,x,y,HW,HH)
-    k.store(s['outputs'][0],pos,e0)
-    costs=s['outputs'][1]
-    k.store(costs,pos,dn)
-    k.store(costs,k.op('add',pos,HN),dg)
-
-def zero_raw(k,s):
-    k.lds=True
-    k.gx,k.gy=120,68
-    reset=k.read('reset_flag',0)
-    good=k.compare('oeq',reset,f(0),'float')
-    k.e(f'  br i1 {good},label %work,label %exit')
-    k.e('work:')
-    bx=k.op('shl','%gx',3)
-    by=k.op('shl','%gy',3)
-    costs=s['inputs'][1]
-    for chunk in range(3):
-        i=k.op('add','%tid',64*chunk)
-        if chunk==2:
-            valid=k.compare('ult',i,144)
-            k.e(f'  br i1 {valid},label %halo,label %after_halo')
-            k.e('halo:')
-        rx=k.op('add',bx,k.op('sub',k.op('urem',i,12),2))
-        ry=k.op('add',by,k.op('sub',k.op('udiv',i,12),2))
-        x=k.clip(rx,0,HW-1)
-        y=k.clip(ry,0,HH-1)
-        pos=k.index(0,x,y,HW,HH)
-        valid=k.op('and',k.compare('ult',rx,HW),k.compare('ult',ry,HH),'i1')
-        for c in range(2):
-            val=k.read(costs,k.op('add',pos,c*HN))
-            off=k.op('add',i,144*c)
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
-            k.e(f'  store float {k.sel(valid,val,f(0))},ptr addrspace(3) {p},align 4')
-        if chunk==2:
-            k.e('  br label %after_halo')
-            k.e('after_halo:')
-    k.e('  call void @llvm.amdgcn.s.barrier()')
-    lx=k.op('and','%tid',7)
-    ly=k.op('lshr','%tid',3)
-    x=k.op('add',bx,lx)
-    y=k.op('add',by,ly)
-    bound=k.compare('ult',y,HH)
-    k.e(f'  br i1 {bound},label %solve,label %exit')
-    k.e('solve:')
-    def sums(i,a):
-        loc=k.op('add',k.op('add',lx,k.op('urem',i,5)),k.op('mul',k.op('add',ly,k.op('udiv',i,5)),12))
-        out=[]
-        for c in range(2):
-            off=k.op('add',loc,144*c)
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {off}')
-            value=k.v(f'load float,ptr addrspace(3) {p},align 4')
-            out.append(k.fa(a[c],value))
-        return out
-    s_en,s_tex=k.accumulate('box5',25,[f(0)]*2,sums)
-    n_x=k.op('add',1,k.op('add',k.clip(x,0,2),k.clip(k.op('sub',HW-1,x),0,2)))
-    n_y=k.op('add',1,k.op('add',k.clip(y,0,2),k.clip(k.op('sub',HH-1,y),0,2)))
-    inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
-    en=k.fm(s_en,inv)
-    tex=k.fm(s_tex,inv)
-    pos=k.index(0,x,y,HW,HH)
-    e0=k.read(s['inputs'][0],pos)
-    logit=k.fm(k.fs(k.fs(en,e0),f(.02)),f(100))
-    q=k.fn('exp2',k.fm(logit,f(-1.4426950408889634)))
-    sig=k.fn('amdgcn.rcp',k.fa(f(1),q))
-    tgate=k.clampf(k.fm(k.fs(tex,f(.006)),f(1/.006)),0,1)
-    k.store(s['outputs'][0],pos,k.fm(sig,tgate))
-
-def zero_open(k,s):
-    k.lds=True
-    k.gx,k.gy=120,68
+    k.lds_floats=1600
+    k.gx,k.gy=60,34
     bx=k.op('shl','%gx',3)
     by=k.op('shl','%gy',3)
     lx=k.op('and','%tid',7)
     ly=k.op('lshr','%tid',3)
     x=k.op('add',bx,lx)
     y=k.op('add',by,ly)
-    pos=k.index(0,x,y,HW,HH)
+    pos=k.index(0,x,y,QW,QH)
     reset=k.read('reset_flag',0)
     good=k.compare('oeq',reset,f(0),'float')
     k.e(f'  br i1 {good},label %work,label %clear')
     k.e('clear:')
-    cbound=k.compare('ult',y,HH)
+    cbound=k.compare('ult',y,QH)
     k.e(f'  br i1 {cbound},label %cstore,label %exit')
     k.e('cstore:')
     k.store(s['outputs'][0],pos,f(0))
     k.e('  br label %exit')
     k.e('work:')
-    raw=s['inputs'][0]
-    for chunk in range(7):
-        i=k.op('add','%tid',64*chunk)
-        if chunk==6:
-            valid=k.compare('ult',i,400)
-            k.e(f'  br i1 {valid},label %halo,label %after_halo')
-            k.e('halo:')
-        rx=k.op('add',bx,k.op('sub',k.op('urem',i,20),6))
-        ry=k.op('add',by,k.op('sub',k.op('udiv',i,20),6))
-        cx=k.clip(rx,0,HW-1)
-        cy=k.clip(ry,0,HH-1)
-        val=k.read(raw,k.index(0,cx,cy,HW,HH))
-        p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {i}')
-        k.e(f'  store float {val},ptr addrspace(3) {p},align 4')
-        if chunk==6:
-            k.e('  br label %after_halo')
-            k.e('after_halo:')
-    k.e('  call void @llvm.amdgcn.s.barrier()')
-    for chunk in range(5):
-        i=k.op('add','%tid',64*chunk)
-        if chunk==4:
-            valid=k.compare('ult',i,280)
-            k.e(f'  br i1 {valid},label %erode_h,label %after_erode_h')
-            k.e('erode_h:')
-        ox=k.op('urem',i,14)
-        hy=k.op('udiv',i,14)
-        xc=k.op('add',k.op('sub',k.clip(k.op('add',bx,k.op('sub',ox,3)),0,HW-1),bx),3)
-        base=k.op('add',k.op('mul',hy,20),xc)
+    costs=s['inputs'][0]
+    def chunks(count,tag,body):
+        for chunk in range((count+63)//64):
+            i=k.op('add','%tid',64*chunk)
+            last=chunk==(count+63)//64-1 and count%64
+            if last:
+                k.e(f'  br i1 {k.compare("ult",i,count)},label %{tag},label %after_{tag}')
+                k.e(f'{tag}:')
+            body(i,chunk)
+            if last:
+                k.e(f'  br label %after_{tag}')
+                k.e(f'after_{tag}:')
+        k.barrier()
+    # Costs on the 16x16 halo; points outside the frame hold zero and are not counted.
+    def load(i,chunk):
+        rx=k.op('add',bx,k.op('sub',k.op('and',i,15),4))
+        ry=k.op('add',by,k.op('sub',k.op('lshr',i,4),4))
+        valid=k.op('and',k.compare('ult',rx,QW),k.compare('ult',ry,QH),'i1')
+        p=k.index(0,k.clip(rx,0,QW-1),k.clip(ry,0,QH-1),QW,QH)
+        for c in range(3):
+            k.lds_store(k.op('add',i,256*c),k.sel(valid,k.read(costs,k.op('add',p,c*QN)),f(0)))
+    chunks(256,'halo',load)
+    # Separable box5: row sums for 16 rows x 12 centre columns, then column sums at the weights.
+    def rows(i,chunk):
+        r=k.op('udiv',i,12)
+        base=k.op('add',k.op('mul',r,16),k.op('urem',i,12))
+        for c in range(3):
+            v=f(0)
+            for dx in range(5):
+                v=k.fa(v,k.lds_load(k.op('add',base,256*c+dx)))
+            k.lds_store(k.op('add',i,768+192*c),v)
+    chunks(192,'rows',rows)
+    # Weights on 12x12, each at its clamped position (replicate border for the opening).
+    def weight(i,chunk):
+        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,12),2)),0,QW-1)
+        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,12),2)),0,QH-1)
+        base=k.op('add',k.op('sub',cx,k.op('sub',bx,2)),k.op('mul',k.op('sub',cy,k.op('sub',by,2)),12))
+        sums=[]
+        for c in range(3):
+            v=f(0)
+            for dy in range(5):
+                v=k.fa(v,k.lds_load(k.op('add',base,768+192*c+12*dy)))
+            sums.append(v)
+        n_x=k.op('add',1,k.op('add',k.clip(cx,0,2),k.clip(k.op('sub',QW-1,cx),0,2)))
+        n_y=k.op('add',1,k.op('add',k.clip(cy,0,2),k.clip(k.op('sub',QH-1,cy),0,2)))
+        inv=k.fn('amdgcn.rcp',k.cf(k.op('mul',n_x,n_y)))
+        e0,en,tex=[k.fm(v,inv) for v in sums]
+        q=k.fn('exp2',k.fm(k.fs(k.fs(en,e0),f(.010)),f(-100*1.4426950408889634)))
+        sig=k.fn('amdgcn.rcp',k.fa(f(1),q))
+        gate=k.clampf(k.fm(k.fs(tex,f(.008)),f(1/.008)),0,1)
+        k.lds_store(k.op('add',i,1344),k.fm(sig,gate))
+    chunks(144,'weights',weight)
+    # Erosion on 10x10 at clamped positions.
+    def erode(i,chunk):
+        cx=k.clip(k.op('add',bx,k.op('sub',k.op('urem',i,10),1)),0,QW-1)
+        cy=k.clip(k.op('add',by,k.op('sub',k.op('udiv',i,10),1)),0,QH-1)
+        base=k.op('add',k.op('add',k.op('sub',cx,bx),1),k.op('mul',k.op('add',k.op('sub',cy,by),1),12))
         m=f(1)
-        for dx in range(7):
-            loc=k.op('add',base,dx)
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {loc}')
-            v=k.v(f'load float,ptr addrspace(3) {p},align 4')
-            m=k.v(f'call float @llvm.minnum.f32(float {m},float {v})')
-        dst=k.op('add',i,400)
-        p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {dst}')
-        k.e(f'  store float {m},ptr addrspace(3) {p},align 4')
-        if chunk==4:
-            k.e('  br label %after_erode_h')
-            k.e('after_erode_h:')
-    k.e('  call void @llvm.amdgcn.s.barrier()')
-    for chunk in range(4):
-        i=k.op('add','%tid',64*chunk)
-        if chunk==3:
-            valid=k.compare('ult',i,196)
-            k.e(f'  br i1 {valid},label %erode_v,label %after_erode_v')
-            k.e('erode_v:')
-        ox=k.op('urem',i,14)
-        oy=k.op('udiv',i,14)
-        yc=k.op('add',k.op('sub',k.clip(k.op('add',by,k.op('sub',oy,3)),0,HH-1),by),3)
-        m=f(1)
-        for dy in range(7):
-            loc=k.op('add',400,k.op('add',ox,k.op('mul',k.op('add',yc,dy),14)))
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {loc}')
-            v=k.v(f'load float,ptr addrspace(3) {p},align 4')
-            m=k.v(f'call float @llvm.minnum.f32(float {m},float {v})')
-        p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {i}')
-        k.e(f'  store float {m},ptr addrspace(3) {p},align 4')
-        if chunk==3:
-            k.e('  br label %after_erode_v')
-            k.e('after_erode_v:')
-    k.e('  call void @llvm.amdgcn.s.barrier()')
-    for chunk in range(2):
-        i=k.op('add','%tid',64*chunk)
-        if chunk==1:
-            valid=k.compare('ult',i,112)
-            k.e(f'  br i1 {valid},label %dilate_h,label %after_dilate_h')
-            k.e('dilate_h:')
-        lx_d=k.op('and',i,7)
-        oy=k.op('lshr',i,3)
-        base=k.op('add',lx_d,k.op('mul',oy,14))
-        m=f(0)
-        for dx in range(7):
-            loc=k.op('add',base,dx)
-            p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {loc}')
-            v=k.v(f'load float,ptr addrspace(3) {p},align 4')
-            m=k.v(f'call float @llvm.maxnum.f32(float {m},float {v})')
-        dst=k.op('add',i,400)
-        p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {dst}')
-        k.e(f'  store float {m},ptr addrspace(3) {p},align 4')
-        if chunk==1:
-            k.e('  br label %after_dilate_h')
-            k.e('after_dilate_h:')
-    k.e('  call void @llvm.amdgcn.s.barrier()')
-    bound=k.compare('ult',y,HH)
+        for dy in range(3):
+            for dx in range(3):
+                v=k.lds_load(k.op('add',base,1344+dy*12+dx))
+                m=k.v(f'call float @llvm.minnum.f32(float {m},float {v})')
+        k.lds_store(k.op('add',i,1488),m)
+    chunks(100,'erode',erode)
+    bound=k.compare('ult',y,QH)
     k.e(f'  br i1 {bound},label %dilate,label %exit')
     k.e('dilate:')
+    base=k.op('add',lx,k.op('mul',ly,10))
     m=f(0)
-    for dy in range(7):
-        loc=k.op('add',400,k.op('add',lx,k.op('mul',k.op('add',ly,dy),8)))
-        p=k.v(f'getelementptr [720 x float],ptr addrspace(3) @norms,i32 0,i32 {loc}')
-        v=k.v(f'load float,ptr addrspace(3) {p},align 4')
-        m=k.v(f'call float @llvm.maxnum.f32(float {m},float {v})')
+    for dy in range(3):
+        for dx in range(3):
+            v=k.lds_load(k.op('add',base,1488+dy*10+dx))
+            m=k.v(f'call float @llvm.maxnum.f32(float {m},float {v})')
     k.store(s['outputs'][0],pos,m)
+
 
 def gather(k,s):
     _,x,y=k.init(FULL_W,FULL_H)
@@ -1281,4 +1138,4 @@ EMITTERS={'conv':convolution,'box':box,'tiles':tiles,'hist':hist,'control':contr
           'resize':resize,'lowwarp':lowwarp,'prepare':prepare,'field':field,'texture':texture,'gather':gather,'retain':retain,
           'lk_features':lk_features,'lk_seed':lk_seed,'lk_step':lk_step,'lk_cost':lk_cost,
           'lk_cost_h':lk_cost_h,'lk_confidence':lk_confidence,'lk_mix':lk_mix,
-          'zero_diff':zero_diff,'zero_raw':zero_raw,'zero_open':zero_open}
+          'zero_q':zero_q}

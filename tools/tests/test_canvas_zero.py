@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Execute the generated gfx700 LLVM IR for zero_diff/zero_raw/zero_open (7x7)/screen_gather
-and verify numerical parity against the 7x7 zero_cand reference and stationary layer guard.
+"""Execute the generated gfx700 LLVM IR for lk_features/lk_mix/zero_q (quarter grid)/screen_gather/lk_step
+and verify numerical parity against numpy references, the guard ordering and the resets.
 """
 import os
 import re
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "classic" / "canvas"))
 
 from emit import BUFFER_BASE, EMITTERS, IR, TEXTURES  # noqa: E402
-from graph import FULL_H, FULL_W, HALF_H, HALF_W, allocate, make_graph  # noqa: E402
+from graph import FULL_H, FULL_W, allocate, make_graph  # noqa: E402
 
 
 def parse_llvm_const(tok: str):
@@ -101,7 +101,7 @@ class Gfx700IRWorkgroupVM:
             "%gy": np.full(64, gy, dtype=np.int32),
             "%tid": tid,
         }
-        lds = np.zeros(1024, dtype=np.float32)
+        lds = np.zeros(2048, dtype=np.float32)
         rev_buf = {BUFFER_BASE + i * 16: name for name, i in self.idx_map.items()}
         rev_tex = {off: name for name, off in TEXTURES.items()}
         desc_map = {}
@@ -160,7 +160,7 @@ class Gfx700IRWorkgroupVM:
                 t_act = active & cond
                 f_act = active & (~cond)
                 if f_blk in ("after_halo", "after_erode", "after_erode_h", "after_erode_v",
-                             "after_dilate_h", "sample", "render", "exit"):
+                             "after_dilate_h", "after_weights", "after_rows", "sample", "render", "exit"):
                     if np.any(t_act):
                         self._exec_block(t_blk, blk, t_act, env, lds, desc_map, rev_buf, rev_tex, val, storage,
                                          stop_at=f_blk)
@@ -191,6 +191,16 @@ class Gfx700IRWorkgroupVM:
             idx = val(m.group(2))
             for lane in np.where(active)[0]:
                 lds[int(idx[lane])] = np.float32(v[lane])
+            return
+        m = re.match(r"call void @llvm\.amdgcn\.raw\.buffer\.store\.v4f32\(<4 x float> (%v\d+),<4 x i32> (%d\d+),i32 ([^,]+),i32 0,i32 0\)", line)
+        if m:
+            v_tok, d_tok, off_tok = m.groups()
+            arr = storage[rev_buf[desc_map[d_tok]]].reshape(-1)
+            vec = env[v_tok]
+            off = val(off_tok)
+            for lane in np.where(active)[0]:
+                pos = int(off[lane]) >> 2
+                arr[pos:pos + 4] = vec[:, lane]
             return
         m = re.match(
             r"call void @llvm\.amdgcn\.raw\.buffer\.store\.(i16|f32)\((?:i16|float) ([^,]+),<4 x i32> (%d\d+),i32 ([^,]+),i32 0,i32 0\)",
@@ -244,7 +254,7 @@ class Gfx700IRWorkgroupVM:
             return val(m.group(1))
         m = re.match(r"load float,ptr addrspace\(3\) (%v\d+),align 4", rhs)
         if m:
-            idx = np.clip(val(m.group(1)), 0, 1023)
+            idx = np.clip(val(m.group(1)), 0, 2047)
             return lds[idx]
         m = re.match(r"(add|sub|mul|urem|udiv|shl|lshr|and|or) (i32|i1) ([^,]+),(.+)", rhs)
         if m:
@@ -408,27 +418,22 @@ def box_2d_no_pad(x: np.ndarray, radius: int) -> np.ndarray:
     return ((cx[:, :, x1] - cx[:, :, x0]) / (x1 - x0)[None, None, :]).astype(np.float32)
 
 
-def max_pool_edge(x: np.ndarray, size: int = 7) -> np.ndarray:
+def max_pool_edge(x: np.ndarray, size: int = 3) -> np.ndarray:
     r = size // 2
     p = np.pad(x, ((0, 0), (r, r), (r, r)), mode="edge")
     return np.maximum.reduce([p[:, dy : dy + x.shape[1], dx : dx + x.shape[2]] for dy in range(size) for dx in range(size)])
 
 
-def zero_cand_reference_full(A: np.ndarray, B: np.ndarray, wa: np.ndarray, wb: np.ndarray, open_size: int = 7) -> np.ndarray:
-    """Reference formula from wave38/zero_cand.py with OPEN=7 (min7x7 then max7x7)."""
-    def pool2(t):
-        return 0.25 * (t[:, 0::2, 0::2] + t[:, 1::2, 0::2] + t[:, 0::2, 1::2] + t[:, 1::2, 1::2])
+def zero_q_reference(costs: np.ndarray) -> np.ndarray:
+    """box5 (count_include_pad=False) of |A-B|, |A(x+fA)-B(x+fB)| and the gradient level, logistic step
+    0.010/0.010, texture gate 0.008, then a 3x3 opening with replicated borders."""
+    e0, en, tex = box_2d_no_pad(costs.astype(np.float32), 2)
+    w = 1.0 / (1.0 + np.exp2(np.clip((en - e0 - 0.010) * -100 * 1.4426950408889634, -126, 126)))
+    w = (w * np.clip((tex - 0.008) / 0.008, 0.0, 1.0))[None].astype(np.float32)
+    return max_pool_edge(-max_pool_edge(-w, 3), 3)[0]
 
-    d0 = pool2(np.abs(A - B).mean(axis=0, keepdims=True))
-    dn = pool2(np.abs(wa - wb).mean(axis=0, keepdims=True))
-    e0 = box_2d_no_pad(d0, 2)
-    en = box_2d_no_pad(dn, 2)
-    g = 0.5 * (A + B)
-    dg = pool2(np.abs(g - box_2d_no_pad(g, 4)).mean(axis=0, keepdims=True))
-    tex = box_2d_no_pad(dg, 2)
-    w = (1.0 / (1.0 + np.exp(-np.clip((en - e0 - 0.02) / 0.01, -60.0, 60.0)))) * np.clip((tex - 0.006) / 0.006, 0.0, 1.0)
-    w = max_pool_edge(-max_pool_edge(-w, open_size), open_size)
-    return w.astype(np.float32)
+
+QW, QH = 480, 270
 
 
 class TestCanvasZeroIR(unittest.TestCase):
@@ -439,159 +444,103 @@ class TestCanvasZeroIR(unittest.TestCase):
         cls.idx = {name: i for i, name in enumerate(cls.buffers)}
         cls.step_map = {s["name"]: s for s in cls.steps}
         cls.vms = {}
-        for name in ("zero_diff", "zero_raw", "zero_open", "screen_gather", "lk_step1"):
+        for name in ("lk_features", "lk_mix", "zero_q", "screen_gather", "lk_step1"):
             step = cls.step_map[name]
             ir = IR(cls.buffers, cls.idx)
             EMITTERS[step["kind"]](ir, step)
             cls.vms[name] = Gfx700IRWorkgroupVM(ir.finish(), cls.buffers, cls.idx, TEXTURES)
 
-    def test_01_ir_matches_zero_cand_7x7_and_synthetic_regions(self):
-        """Run the actual emitted LLVM IR for zero_diff -> zero_raw -> zero_open (7x7) -> screen_gather
-        and compare against zero_cand.py (OPEN=7), including thin-line removal and stationary guard ordering.
-        """
+    def test_01_quarter_zero_candidate_matches_reference_and_regions(self):
+        """lk_features + lk_mix write the three cost planes, zero_q chooses and opens 3x3; the IR matches
+        the numpy reference; a still textured head fires, moving foliage, flat sky and a thin line do not."""
         rng = np.random.default_rng(39)
-        A = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
-        B = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
+        a4 = np.zeros((4, QH, QW), np.float32)
+        b4 = np.zeros((4, QH, QW), np.float32)
+        head = rng.uniform(0.15, 0.85, (3, 16, 16)).astype(np.float32)
+        a4[:3, 0:16, 0:16] = head
+        b4[:3, 0:16, 0:16] = head
+        forest = rng.uniform(0.1, 0.9, (3, 16, 20)).astype(np.float32)
+        a4[:3, 0:16, 16:32] = forest[:, :, :16]
+        b4[:3, 0:16, 16:32] = forest[:, :, 4:20]
+        a4[:3, 0:16, 32:48] = 0.7
+        b4[:3, 0:16, 32:48] = 0.7
+        line = rng.uniform(0.1, 0.9, (3, 16, 2)).astype(np.float32)  # 2-cell still line in moving foliage
+        wide = rng.uniform(0.1, 0.9, (3, 16, 51)).astype(np.float32)
+        a4[:3, 0:16, 48:96] = wide[:, :, 3:]
+        b4[:3, 0:16, 48:96] = wide[:, :, :48]
+        a4[:3, 0:16, 70:72] = line
+        b4[:3, 0:16, 70:72] = line
+        a4, b4 = a4.astype(np.float16).astype(np.float32), b4.astype(np.float16).astype(np.float32)
+        flow = np.zeros((4, 128, 256), np.float32)
+        q = 256 / 480                            # quarter cells -> canvas field units
+        flow[0, 0:10, 0:18] = 2.0 * q            # head and foliage get the foliage motion (+2/-2 cells)
+        flow[2, 0:10, 0:18] = -2.0 * q
+        flow[0, 0:10, 24:54] = -1.5 * q          # foliage around the line moves by 3 cells
+        flow[2, 0:10, 24:54] = 1.5 * q
+        storage = {
+            "a4": a4, "b4": b4, "reset_flag": np.zeros(3, np.float32),
+            "ga4": np.zeros((4, QH, QW), np.float16), "gb4": np.zeros((4, QH, QW), np.float16),
+            "zero_cost4": np.zeros((3, QH, QW), np.float16),
+            "lk_confidence": np.zeros((1, QH, QW), np.float16), "half2": np.zeros((2, QH, QW), np.float32),
+            "flow": flow, "mask": np.full((1, 128, 256), 0.5, np.float32),
+            "corrected_flow": np.zeros((4, QH, QW), np.float32), "zero_weight": np.zeros((1, QH, QW), np.float32),
+        }
+        lin = sorted({(QW * y + x) // 64 for y in range(0, 24) for x in range(0, 104)})
+        for gx in lin:
+            self.vms["lk_features"].run_workgroup(gx, 0, storage)
+            self.vms["lk_mix"].run_workgroup(gx, 0, storage)
+        for gx in range(12):
+            for gy in range(2):
+                self.vms["zero_q"].run_workgroup(gx, gy, storage)
+        costs = storage["zero_cost4"].astype(np.float32)
+        ref = zero_q_reference(costs[:, :24, :104])
+        w = storage["zero_weight"][0]
+        np.testing.assert_allclose(w[:12, :96], ref[:12, :96], atol=2e-5)
+        self.assertGreater(float(w[3:13, 3:13].min()), 0.98)      # still head under a moving field
+        self.assertLess(float(w[3:13, 20:28].max()), 1e-3)        # foliage moving with its field
+        self.assertEqual(float(w[3:13, 35:45].max()), 0.0)        # flat sky: texture gate
+        self.assertLess(float(w[3:13, 66:76].max()), 0.1)         # 2-cell line removed by the opening
+        e0, en, tex = box_2d_no_pad(costs[:, :24, :104], 2)
+        raw = 1 / (1 + np.exp((en - e0 - 0.010) / -0.010)) * np.clip((tex - 0.008) / 0.008, 0, 1)
+        self.assertGreater(float(raw[3:13, 66:76].max()), 0.5)    # ... which the choice alone keeps
 
-        # Region 1 (x=0..31, y=0..31 -> half-res x=0..15, y=0..15, workgroups (0,0)..(1,1)):
-        # Stationary textured character head (16x16 half-res > 7x7 opening), while flow moves by +16 px.
-        head_tex = rng.uniform(0.15, 0.85, size=(3, 16, 16)).astype(np.float32)
-        head_full = np.repeat(np.repeat(head_tex, 2, axis=1), 2, axis=2)
-        A[:, 0:32, 0:32] = head_full
-        B[:, 0:32, 0:32] = head_full
-
-        # Region 2 (x=32..63, y=0..31 -> half-res x=16..31, y=0..15, workgroups (2,0)..(3,1)):
-        # Moving textured forest background (|A - B| large, wa == wb).
-        forest_tex = rng.uniform(0.1, 0.9, size=(3, 16, 24)).astype(np.float32)
-        forest_full_a = np.repeat(np.repeat(forest_tex[:, :, :16], 2, axis=1), 2, axis=2)
-        forest_full_b = np.repeat(np.repeat(forest_tex[:, :, 4:20], 2, axis=1), 2, axis=2)
-        A[:, 0:32, 32:64] = forest_full_a
-        B[:, 0:32, 32:64] = forest_full_b
-
-        # Region 3 (x=64..95, y=0..31 -> half-res x=32..47, y=0..15, workgroups (4,0)..(5,1)):
-        # Flat sky (A == B = constant color, tex = 0 -> w = 0).
-        A[:, 0:32, 64:96] = 0.7
-        B[:, 0:32, 64:96] = 0.7
-        A[:, 0:32, 96:128] = 0.95
-        B[:, 0:32, 96:128] = 0.15
-
-        corrected = np.zeros((4, 270, 480), dtype=np.float32)
+        # Ordering in screen_gather: guards first, then lerp(result, 0.5*(A+B), zero).
+        A = np.zeros((3, FULL_H, FULL_W), np.float32)
+        B = np.zeros((3, FULL_H, FULL_W), np.float32)
+        A[:, 8, 8] = [0.80, 0.40, 0.20]
+        B[:, 8, 8] = [0.75, 0.35, 0.15]
+        hud = np.zeros((4, QH, QW), np.float32)
+        hud[2:4, 0:4, 0:4] = 1.0
+        corrected = np.zeros((4, QH, QW), np.float32)
         corrected[0, 0:8, 0:8] = 4.0
         corrected[2, 0:8, 0:8] = -4.0
-        corrected[0, 0:8, 8:16] = 0.0
-        corrected[2, 0:8, 8:16] = -2.0
-        corrected[0, 0:8, 16:24] = 8.0
-        corrected[2, 0:8, 16:24] = 8.0
-
-        storage = {
-            "a": A,
-            "b": B,
-            "mid": np.zeros((4, FULL_H, FULL_W), dtype=np.float32),
-            "corrected": corrected,
-            "mask": np.full((1, 128, 256), 0.5, dtype=np.float32),
-            "hud": np.zeros((4, 270, 480), dtype=np.float32),
-            "reset_flag": np.array([0.0, 0.0], dtype=np.float32),
-            "zero_e0": np.zeros((1, HALF_H, HALF_W), dtype=np.float16),
-            "zero_costs": np.zeros((2, HALF_H, HALF_W), dtype=np.float16),
-            "zero_raw": np.zeros((1, HALF_H, HALF_W), dtype=np.float16),
-            "zero_weight": np.zeros((1, HALF_H, HALF_W), dtype=np.float32),
-        }
-
-        wgs = [(gx, gy) for gy in range(3) for gx in range(7)] + [(10, 0), (119, 67)]
-        for gx, gy in wgs:
-            self.vms["zero_diff"].run_workgroup(gx, gy, storage)
-        for gx, gy in wgs:
-            self.vms["zero_raw"].run_workgroup(gx, gy, storage)
-
-        # Inject a 4-pixel-wide thin line in zero_raw at half-res y=0..15, x=81..84 (width 4 < 7, in wg (10,0))
-        # to verify that 7x7 opening completely suppresses thin lines (< 7 px wide) whereas 3x3 would keep it.
-        storage["zero_raw"][0, 0:16, 81:85] = np.float16(1.0)
-
-        for gx, gy in wgs:
-            self.vms["zero_open"].run_workgroup(gx, gy, storage)
-
-        w_ir = storage["zero_weight"][0]
-        # 1. Stationary textured head interior (half-res y=4..10, x=4..10): w > 0.98
-        self.assertGreater(float(w_ir[4:10, 4:10].min()), 0.98)
-        # 2. Moving textured forest interior (half-res y=4..10, x=21..26): w ~ 0.0
-        self.assertLess(float(w_ir[4:10, 21:26].max()), 1e-4)
-        # 3. Flat sky interior (half-res y=4..10, x=36..43): w == 0.0 (tex < 0.006)
-        self.assertEqual(float(w_ir[4:10, 36:44].max()), 0.0)
-        # 4. Thin 4-px line at x=81..84 is completely suppressed by 7x7 opening (w == 0.0)
-        self.assertEqual(float(w_ir[0:8, 80:88].max()), 0.0)
-
-        # 4. Exact numerical match between zero_open IR and 7x7 morphological opening max_pool7(-max_pool7(-w))
-        w_open_ref = max_pool_edge(-max_pool_edge(-storage["zero_raw"][:, :24, :96].astype(np.float32), 7), 7)
-        np.testing.assert_allclose(
-            storage["zero_weight"][0, :16, :48],
-            w_open_ref[0, :16, :48],
-            atol=1e-6,
-        )
-
-        # Compare against zero_cand.py reference with OPEN=7 on the active 32x128 crop
-        a_crop = A[:, 0:32, 0:128].copy()
-        b_crop = B[:, 0:32, 0:128].copy()
-        wa_crop = np.zeros_like(a_crop)
-        wb_crop = np.zeros_like(b_crop)
-        wa_crop[:, 0:32, 0:32] = a_crop[:, 0:32, 32:64]
-        wb_crop[:, 0:32, 0:32] = b_crop[:, 0:32, 32:64]
-        wa_crop[:, 0:32, 32:64] = forest_full_a
-        wb_crop[:, 0:32, 32:64] = forest_full_a
-        wa_crop[:, 0:32, 64:96] = a_crop[:, 0:32, 96:128]
-        wb_crop[:, 0:32, 64:96] = b_crop[:, 0:32, 96:128]
-        w_cand = zero_cand_reference_full(a_crop, b_crop, wa_crop, wb_crop, open_size=7)[0]
-        self.assertGreater(float(w_cand[4:10, 4:10].min()), 0.98)
-        self.assertLess(float(w_cand[4:10, 21:26].max()), 1e-4)
-
-        # 5. Verify ordering in screen_gather when BOTH stationary layer guard (hud_anchor) and w fire:
-        # First stationary layer guard computes its result, then out = lerp(steady_result, 0.5*(A+B), w).
-        storage["zero"] = storage["zero_weight"]
-        storage["hud"][2, 0:4, 0:4] = 1.0
-        storage["hud"][3, 0:4, 0:4] = 1.0
-        A[:, 8, 8] = np.array([0.80, 0.40, 0.20], dtype=np.float32)
-        B[:, 8, 8] = np.array([0.75, 0.35, 0.15], dtype=np.float32)
-        storage["zero"][0, :, :] = 0.6
-        self.vms["screen_gather"].run_workgroup((8 * FULL_W) // 64, 0, storage)
-
-        steady_res = A[:, 8, 8]  # blend=1.0, sharper=1.0 -> lerp(B, A, 1.0) = A
-        still_res = 0.5 * (A[:, 8, 8] + B[:, 8, 8])
-        expected_out = steady_res + (still_res - steady_res) * 0.6
-        np.testing.assert_allclose(storage["mid"][:3, 8, 8], expected_out, atol=1e-5)
+        g = {"a": A, "b": B, "mid": np.zeros((4, FULL_H, FULL_W), np.float32), "corrected": corrected,
+             "mask": np.full((1, 128, 256), 0.5, np.float32), "hud": hud, "reset_flag": np.zeros(3, np.float32),
+             "zero": np.full((1, QH, QW), 0.6, np.float32)}
+        self.vms["screen_gather"].run_workgroup((8 * FULL_W) // 64, 0, g)
+        expected = A[:, 8, 8] + (0.5 * (A[:, 8, 8] + B[:, 8, 8]) - A[:, 8, 8]) * 0.6
+        np.testing.assert_allclose(g["mid"][:3, 8, 8], expected, atol=1e-5)
 
     def test_02_reset_clears_zero_weight_on_cold_hitch_cut_pause(self):
-        """Verify that on pause (1.0), cut (2.0), and cold/hitch (3.0),
-        zero_open sets w = 0 across the tile and screen_gather outputs B directly.
-        """
+        """On pause (1), cut (2) and cold/hitch (3) zero_q writes 0 and screen_gather copies B."""
         rng = np.random.default_rng(40)
-        A = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
-        B = np.zeros((3, FULL_H, FULL_W), dtype=np.float32)
-        B[:, 0, 0:64] = rng.uniform(0.1, 0.9, size=(3, 64)).astype(np.float32)
-
+        A = np.zeros((3, FULL_H, FULL_W), np.float32)
+        B = np.zeros((3, FULL_H, FULL_W), np.float32)
+        B[:, 0, 0:64] = rng.uniform(0.1, 0.9, (3, 64)).astype(np.float32)
         for reason in (1.0, 2.0, 3.0):
-            storage = {
-                "a": A,
-                "b": B,
-                "mid": np.zeros((4, FULL_H, FULL_W), dtype=np.float32),
-                "corrected": np.zeros((4, 270, 480), dtype=np.float32),
-                "mask": np.full((1, 128, 256), 0.5, dtype=np.float32),
-                "hud": np.zeros((4, 270, 480), dtype=np.float32),
-                "reset_flag": np.array([reason, 0.0], dtype=np.float32),
-                "zero_e0": np.ones((1, HALF_H, HALF_W), dtype=np.float16),
-                "zero_costs": np.ones((2, HALF_H, HALF_W), dtype=np.float16),
-                "zero_raw": np.ones((1, HALF_H, HALF_W), dtype=np.float16),
-                "zero_weight": np.ones((1, HALF_H, HALF_W), dtype=np.float32),
-            }
-            for gx, gy in [(0, 0), (1, 0), (119, 67)]:
-                self.vms["zero_diff"].run_workgroup(gx, gy, storage)
-                self.vms["zero_raw"].run_workgroup(gx, gy, storage)
-                self.vms["zero_open"].run_workgroup(gx, gy, storage)
-            self.assertEqual(float(np.max(np.abs(storage["zero_weight"][0, 0:8, 0:16]))), 0.0)
-            self.assertEqual(float(np.max(np.abs(storage["zero_weight"][0, 536:540, 952:960]))), 0.0)
-
-            storage["zero"] = storage["zero_weight"]
-            self.vms["screen_gather"].run_workgroup(0, 0, storage)
-            np.testing.assert_allclose(storage["mid"][:3, 0, 0:64], B[:, 0, 0:64], atol=0.0)
-
+            storage = {"reset_flag": np.array([reason, 0.0, 0.0], np.float32),
+                       "zero_cost4": np.ones((3, QH, QW), np.float16),
+                       "zero_weight": np.ones((1, QH, QW), np.float32)}
+            for gx, gy in [(0, 0), (1, 0), (59, 33)]:
+                self.vms["zero_q"].run_workgroup(gx, gy, storage)
+            self.assertEqual(float(np.abs(storage["zero_weight"][0, 0:8, 0:16]).max()), 0.0)
+            self.assertEqual(float(np.abs(storage["zero_weight"][0, 264:270, 472:480]).max()), 0.0)
+            g = {"a": A, "b": B, "mid": np.zeros((4, FULL_H, FULL_W), np.float32),
+                 "corrected": np.zeros((4, QH, QW), np.float32), "mask": np.full((1, 128, 256), 0.5, np.float32),
+                 "hud": np.zeros((4, QH, QW), np.float32), "reset_flag": np.array([reason, 0.0, 0.0], np.float32),
+                 "zero": storage["zero_weight"]}
+            self.vms["screen_gather"].run_workgroup(0, 0, g)
+            np.testing.assert_allclose(g["mid"][:3, 0, 0:64], B[:, 0, 0:64], atol=0.0)
 
     def test_03_robust_lk_step_matches_cauchy_weighted_reference(self):
         """lk_step: Cauchy weight max(.2, 1/(1+(e/.03)^2)) per window point, sums normalised by the weight sum."""

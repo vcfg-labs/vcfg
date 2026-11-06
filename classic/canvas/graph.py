@@ -6,7 +6,6 @@ Residual skips and fields stay FP32. Convolution operands cross FP16 storage.
 from dataclasses import dataclass
 
 W, H = 256, 128
-HALF_W, HALF_H = 960, 540
 FULL_W, FULL_H = 1920, 1080
 
 @dataclass
@@ -108,7 +107,8 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     step('texture_fields','texture',[state,enc[1],reset],[flowtex,masktex,enc[0]])
     ga=tensor('ga4',(4,270,480),2)
     gb=tensor('gb4',(4,270,480),2)
-    step('lk_features','lk_features',[a4,b4,reset],[ga,gb])
+    zcost=tensor('zero_cost4',(3,270,480),2)
+    step('lk_features','lk_features',[a4,b4,reset],[ga,gb,zcost],zero=True)
     half=tensor('half0',(2,270,480))
     step('lk_seed','lk_seed',[flowtex,reset],[half])
     for i in range(2):
@@ -123,17 +123,12 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     step('lk_confidence','lk_confidence',[row,reset],[confidence])
     corrected=tensor('corrected_flow',(4,270,480))
     guide=tensor('edge_guide4',(4,270,480),2) if edge_history else None
-    step('lk_mix','lk_mix',[confidence,half,flowtex,reset]+([a4,b4,masktex] if guide else []),
-         [corrected]+([guide] if guide else []),edge_history=edge_history)
-    # Zero-motion candidate on 960x540: chosen where zero motion explains A/B clearly
-    # better than the field, then opened 7x7 so single spots and thin sliding lines drop.
-    ze0=tensor('zero_e0',(1,HALF_H,HALF_W),2)
-    zcosts=tensor('zero_costs',(2,HALF_H,HALF_W),2)
-    step('zero_diff','zero_diff',[corrected,reset],[ze0,zcosts])
-    zraw=tensor('zero_raw',(1,HALF_H,HALF_W),2)
-    step('zero_raw','zero_raw',[ze0,zcosts,reset],[zraw])
-    zweight=tensor('zero_weight',(1,HALF_H,HALF_W))
-    step('zero_open','zero_open',[zraw,reset],[zweight])
+    # Zero-motion candidate on the quarter grid: lk_features writes the gradient level, lk_mix
+    # |A-B| and |A(x+fA)-B(x+fB)|; zero_q chooses zero where it explains A/B clearly better, then opens 3x3.
+    step('lk_mix','lk_mix',[confidence,half,flowtex,reset,a4,b4]+([masktex] if guide else []),
+         [corrected]+([guide] if guide else [])+[zcost],edge_history=edge_history,zero=True)
+    zweight=tensor('zero_weight',(1,270,480))
+    step('zero_q','zero_q',[zcost,reset],[zweight])
     step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[zweight,reset],
          [],steady=steady,edge_history=edge_history)
     step('retain_b','retain',[],[])
