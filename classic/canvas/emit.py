@@ -173,7 +173,7 @@ class IR:
     def barrier(self):
         self.e('  call void @llvm.amdgcn.s.barrier()')
 
-    def init(self,w,h,c=1,reset=None,reset_idx=0):
+    def init(self,w,h,c=1,reset=None,reset_idx=0,label='work'):
         self.gx=(w*h+63)//64
         self.gy=c
         id=self.op('add',self.op('shl','%gx',6),'%tid')
@@ -181,8 +181,8 @@ class IR:
         if reset:
             flag=self.read(reset,reset_idx)
             good=self.op('and',good,self.compare('oeq',flag,f(0),'float'),'i1')
-        self.e(f'  br i1 {good},label %work,label %exit')
-        self.e('work:')
+        self.e(f'  br i1 {good},label %{label},label %exit')
+        self.e(f'{label}:')
         return id,self.op('urem',id,w),self.op('udiv',id,w)
 
     def accumulate(self,tag,count,initial,body):
@@ -696,10 +696,10 @@ def resize(k,s):
     i=k.op('add',k.op('mul','%gy',H*W),id)
     for out in s['outputs']:k.store(out,i,value)
 
-def lowwarp(k,s):
+def lowwarp(k,s,label='work'):
     scale=s['scale']
     w,h=W//scale,H//scale
-    id,x,y=k.init(w,h,14,'reset_flag')
+    id,x,y=k.init(w,h,14,'reset_flag',label=label)
     rgb,ea,eb,flow,_=s['inputs']
     c='%gy'
     # Each workgroup processes one channel. Both values are in bounds.
@@ -731,11 +731,12 @@ def lowwarp(k,s):
         value=k.lerp(v0,v1,f(.5))
     k.store(s['outputs'][0],k.op('add',k.op('mul',c,h*w),id),value)
 
-def prepare(k,s):
+def prepare(k,s,label='work',merged=False):
     out=s['outputs'][0]
     c,h,w=k.buffers[out].shape
-    id,x,y=k.init(w,h,c if s['first'] else c-14,'reset_flag')
-    c='%gy' if s['first'] else k.op('add','%gy',14)
+    id,x,y=k.init(w,h,c if s['first'] else c-14,'reset_flag',label=label)
+    # Merged with the warp, %gy already counts the 14 warped channels.
+    c='%gy' if s['first'] or merged else k.op('add','%gy',14)
     scale=s['scale']
     xx=k.fa(k.fm(k.cf(x),f(scale)),f((scale-1)/2))
     yy=k.fa(k.fm(k.cf(y),f(scale)),f((scale-1)/2))
@@ -755,6 +756,22 @@ def prepare(k,s):
     value=tap(x,y) if scale==1 else k.bilinear(None,None,xx,yy,W,H,tap)
     value=k.sel(k.compare('eq',c,14),f(.5),value)
     k.store(out,k.op('add',k.op('mul',c,h*w),id),value)
+
+def warp_prepare(k,s):
+    """warp{l} (channels 0-13) and prepare{l} (14-27) of one block input in one dispatch.
+
+    Both only read rgb, the encoder features, the previous field and the reset
+    flag, and write disjoint channels of block_input{l}; build.py checks that
+    no read buffer overlaps the written one. Workgroups with %gy < 14 run the
+    unchanged warp code, the others the unchanged prepare code."""
+    pick=k.compare('ult','%gy',14)
+    k.e(f'  br i1 {pick},label %warp_part,label %prepare_part')
+    k.e('warp_part:')
+    lowwarp(k,s,label='warp_work')
+    k.e('  br label %exit')
+    k.e('prepare_part:')
+    prepare(k,dict(s,inputs=s['inputs'][3:5],first=False),label='prepare_work',merged=True)
+    k.gy=28
 
 def field(k,s):
     id,x,y=k.init(W,H,s['channels'],'reset_flag')
@@ -1092,6 +1109,6 @@ def retain(k,s):
     k.tstore('history',x,y,k.tex('b',x,y))
 
 EMITTERS={'conv':convolution,'box':box,'tiles':tiles,'hist':hist,'control':control,'hud':hud,
-          'resize':resize,'lowwarp':lowwarp,'prepare':prepare,'field':field,'texture':texture,'gather':gather,'retain':retain,
+          'resize':resize,'lowwarp':lowwarp,'prepare':prepare,'warp_prepare':warp_prepare,'field':field,'texture':texture,'gather':gather,'retain':retain,
           'lk_features':lk_features,'lk_seed':lk_seed,'lk_step':lk_step,'lk_cost':lk_cost,
           'lk_cost_h':lk_cost_h,'lk_confidence':lk_confidence,'lk_mix':lk_mix}

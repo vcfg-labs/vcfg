@@ -157,6 +157,21 @@ def repack32(buffers,steps,blob):
         step['w32']=large[key]
     return np.concatenate(chunks)
 
+def check_disjoint(buffers,steps):
+    """Every pair of different buffers one step touches lies in disjoint pool bytes.
+
+    The allocator shares bytes between buffers whose lifetimes do not meet, so
+    names alone do not prove that a merged pass (warp_prepare) reads nothing it
+    writes; the offsets do."""
+    for s in steps:
+        used=sorted({*s['inputs'],*s['outputs']},key=lambda n:buffers[n].offset)
+        for a,b in zip(used,used[1:]):
+            assert buffers[a].offset+buffers[a].size<=buffers[b].offset,(s['name'],a,b)
+        if s['kind']=='warp_prepare':
+            out,=s['outputs']
+            c,_,_=buffers[out].shape
+            assert c==28 and out not in s['inputs'],(s['name'],c)   # warp writes 0-13, prepare 14-27
+
 def round64(size):return (size+0xffff)&~0xffff
 
 def build(args):
@@ -176,6 +191,7 @@ def build(args):
         raise ValueError('--edge-history requires --stationary')
     buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history)
     work=allocate(buffers)
+    check_disjoint(buffers,steps)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
     weights=pack_raw(steps,args.weights,buffers,full_last_head) if packed else pack_torch(buffers,steps,loaded,full_last_head)
     weights=repack32(buffers,steps,weights)

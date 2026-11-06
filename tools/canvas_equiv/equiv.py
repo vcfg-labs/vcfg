@@ -141,13 +141,16 @@ def chain(old, new, report):
             done_new.add(u['name'])
             if u['name'] == s['name']:
                 break
-        for out in s['outputs']:
-            if out not in new.buffers:
-                continue
-            item = old.buffers[out]['itemsize']
-            r = compare(f"{s['name']}:{out}", old.view(out), new.view(out), item)
-            r['kind'] = s['kind']
-            report.append(r)
+        # outputs, and the inputs too: a step that exists only in one graph
+        # (a merged pass) is checked through the inputs of the next common step
+        for io, names in (('out', s['outputs']), ('in', s['inputs'])):
+            for out in names:
+                if out not in new.buffers:
+                    continue
+                item = old.buffers[out]['itemsize']
+                r = compare(f"{s['name']}:{io}:{out}", old.view(out), new.view(out), item)
+                r['kind'] = s['kind'] if io == 'out' else 'input'
+                report.append(r)
         if s['name'] == 'cut_pause':
             flag = old.view('reset_flag').view('<f4')
             print('reset_flag', flag, flush=True)

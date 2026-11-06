@@ -89,8 +89,10 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
         old=state
         x=tensor(f'block_input{level}',(15 if not old else 28,H//scale,W//scale),2)
         if old:
-            step(f'warp{level}','lowwarp',[rgb,*enc,old,reset],[x],scale=scale)
-        step(f'prepare{level}','prepare',[old,reset] if old else [rgb,*enc,reset],[x],scale=scale,first=old is None)
+            # warp (channels 0-13) and prepare (14-27) are independent: one dispatch.
+            step(f'warp_prepare{level}','warp_prepare',[rgb,*enc,old,reset],[x],scale=scale)
+        else:
+            step(f'prepare{level}','prepare',[rgb,*enc,reset],[x],scale=scale,first=True)
         x,=convolution(f'block{level}_down0',f'block{level}.conv0.0.0',x,c//2,stride=2)
         x,skip=convolution(f'block{level}_down1',f'block{level}.conv0.1.0',x,c,stride=2,fp32=True)
         for layer in range(residuals[level]):
