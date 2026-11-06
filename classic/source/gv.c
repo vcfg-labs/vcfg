@@ -227,6 +227,20 @@ static volatile int g_pd_want = 0;              // frames still to claim in this
 static uint32_t g_pd_next = 0, g_pd_claimed = 0, g_pd_ringfull = 0;
 static int g_pd_cur = -1, g_pd_pend = -1;       // submit thread: slot of the frame being walked / due at next frame start
 static volatile uint32_t g_pd_flip_idx = 0xFFFFFFFFu, g_pd_dpitch = 0, g_pd_dtile = 0, g_pd_dfmt = 0, g_pd_rate = 0;
+static int g_probe_diag = 0;                    // depth_probe lists the title: dumps + table every 10 s
+// depth_fg: the canvas reads the game's depth itself at the cached address (gv_zfg_target). One scan finds the target;
+// a new scan only when the canvas reports the depth invalid (gv_zfg_invalid, at most every ZFG_RESCAN_US) or every
+// ZFG_REFRESH_US. Written by the IO thread (probe_scan), read by the submit thread: gen odd while being updated.
+#define ZFG_RESCAN_US   10000000u
+#define ZFG_REFRESH_US 120000000u
+static int g_zfg = 0;
+static struct {
+    volatile uint32_t gen;                       // even = stable
+    volatile int ok, want_scan;
+    pm4_desc_t d; uint64_t addr; uint32_t w, h; int zrev;
+    uint32_t found, lost;
+    uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
+} Z;
 // submit paths seen by the hooks (kind 0 normal, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload, 4 VideoOut flip)
 static volatile uint32_t g_ps_calls[5], g_ps_dw[5], g_ps_frames = 0;
 
@@ -564,17 +578,17 @@ int gv_armed(void) { return g_armed; }
 // canvas build: the depth probe is armed only when /data/bb_probe/depth_probe exists and lists this title (or '*').
 // Tokens (spaces, commas or new lines): CUSAxxxxx | * | split (allow cutting inside a DCB entry at the alias point).
 // No memory is taken here; the 4.6 MB ring + 384 KB of command memory come at the first dump (gv_io_tick).
-int gv_probe_load(void *(*alloc)(size_t, size_t, int))
+// 1 = the title (or '*') is listed in the file; *split set by the 'split' token. -1 = no file.
+static int list_has_title(const char *path, int *split)
 {
-    int fd = sceKernelOpen(GV_DIR "/depth_probe", 0, 0);
-    if (fd < 0) return 0;
+    int fd = sceKernelOpen(path, 0, 0);
+    if (fd < 0) return -1;
     char b[256];
     long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
     sceKernelClose(fd);
     if (n < 0) n = 0;
     b[n] = 0;
-    gv_read_title();
-    int match = 0, split = 0;
+    int match = 0;
     char *p = b;
     while (*p) {
         while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -583,11 +597,26 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
         while (*e && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r' && *e != '\n') e++;
         size_t len = (size_t)(e - p);
         if (len == 1 && p[0] == '*') match = 1;
-        else if (len == 5 && strncmp(p, "split", 5) == 0) split = 1;
+        else if (len == 5 && strncmp(p, "split", 5) == 0) { if (split) *split = 1; }
         else if (len == strlen(g_title) && strncmp(p, g_title, len) == 0) match = 1;
         p = e;
     }
-    if (!match) { klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title); return 0; }
+    return match;
+}
+
+// canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
+// the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
+int gv_probe_load(void *(*alloc)(size_t, size_t, int))
+{
+    gv_read_title();
+    int split = 0;
+    int diag = list_has_title(GV_DIR "/depth_probe", &split);
+    int zfg = list_has_title(GV_DIR "/depth_fg", NULL);
+    if (diag == 0) klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title);
+    if (zfg == 0) klog("[bb_probe] depth_fg file present, title %s not listed: FG without game depth\n", g_title);
+    if (diag != 1 && zfg != 1) return 0;
+    g_probe_diag = diag == 1;
+    g_zfg = zfg == 1;
     g_gv_alloc = alloc;
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
@@ -596,7 +625,8 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_pd_split = split;
     g_probe = 1;
     g_armed = 1;
-    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s\n", g_title, g_appver, split ? ", split" : "");
+    klog("[bb_probe] gv: depth probe armed, title %s ver %s%s%s\n", g_title, g_appver, split ? ", split" : "",
+         g_zfg ? ", depth_fg (frame generator reads the game's depth)" : "");
     return 1;
 }
 
@@ -1518,6 +1548,21 @@ static void probe_scan(void)
     S.cfg.depth_on = S.depth_ok; S.cfg.zd = S.zd; S.cfg.zcap = S.zcap; S.cfg.zaddr = S.zaddr; S.cfg.zw = S.zw; S.cfg.zh = S.zh;
     S.cfg.zrev = S.zrev; S.cfg.zord = z->ordinal;
     cfg_publish(&S.cfg);
+    if (g_zfg) {
+        int ok = S.depth_ok && !(z->flags & PM4RT_MSAA);
+        int same = Z.ok && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
+                   Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
+        if (!same) {
+            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.ok = ok;
+            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            Z.found++;
+        }
+        Z.want_scan = 0;
+        lg("GVZ depth target %s: %010llx %s %ux%u pitch %u tile %u, %s Z, ok %d (found %u, lost %u)\n",
+           same ? "confirmed" : "cached", (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h,
+           S.zcap.pitch, S.zcap.tile, S.zrev ? "reversed" : "normal", Z.ok, Z.found, Z.lost);
+    }
     lg("GVP depth target: #%d %s %ux%u pitch %u tile %u (capture T#: pitch %u tile %u), ordinal %u, %s Z%s%s\n", bz,
        pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->d.pitch, z->d.tile, S.zcap.pitch, S.zcap.tile, z->ordinal,
        S.zrev ? "reversed" : "normal", S.depth_ok ? "" : " (format / MSAA not capturable)",
@@ -1618,7 +1663,12 @@ static void probe_tick(void)
     uint64_t now = sceKernelGetProcessTime();
     if (!P.t_stat) { P.t_stat = now; P.t_trig = now; }
     if (g_scan_state == 2) { g_scan_state = 0; probe_scan(); }
-    if (!P.active && g_scan_state == 0 && (!P.t_scan || now - P.t_scan > PD_TABLE_US)) { P.t_scan = now; g_scan_state = 1; }
+    if (!P.active && g_scan_state == 0) {
+        // diagnostics: a table every 10 s. depth_fg alone: scan until a target is found (every 2 s), then only on
+        // request (invalid depth, at most every 10 s) or every 120 s (one full walk of a frame, ~7-10 ms CPU).
+        uint64_t every = g_probe_diag ? PD_TABLE_US : !Z.ok ? (Z.want_scan ? ZFG_RESCAN_US : 2000000u) : ZFG_REFRESH_US;
+        if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
+    }
     if (now - P.t_stat > 4000000u) {
         P.t_stat = now;
         uint32_t fr = __atomic_exchange_n(&g_ps_frames, 0u, __ATOMIC_RELAXED), c[5], w[5];
@@ -1850,4 +1900,42 @@ void gv_io_tick(void)
     default:
         break;
     }
+}
+
+// ---- depth_fg: the canvas pass reads the game's depth (submit thread) ----
+int gv_zfg_on(void) { return g_zfg; }
+
+// T# of the cached depth target for a 1920x1080 frame; 0 = no target / not mapped / not GPU-readable (FG without
+// depth). The GPU range is re-checked every 60 frames and whenever the address changes.
+int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen)
+{
+    if (!g_zfg) return 0;
+    uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+    if ((g0 & 1u) || !Z.ok) return 0;
+    pm4_desc_t d = Z.d; uint64_t a = Z.addr; uint32_t w = Z.w, h = Z.h; int rev = Z.zrev;
+    if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0) return 0;
+    if (w != 1920u || h != 1080u || (d.fmt != 3u && d.fmt != 1u)) return 0;    // Z32F or Z16 on the canvas grid
+    uint64_t size = (uint64_t)d.pitch * d.alloc_h * (d.fmt == 1u ? 2u : 4u);
+    if (!size || size > 0x4000000u) return 0;
+    if (Z.mem_addr != a || ++Z.mem_frames >= 60u) {
+        g_mcn = 0;
+        Z.mem_good = mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ);
+        Z.mem_addr = a; Z.mem_frames = 0;
+    }
+    if (!Z.mem_good) return 0;
+    d.depth = 1;
+    if (!mk_t_target(t, a, &d, w, h)) return 0;
+    *addr = a; *bytes = (uint32_t)size; *zrev = rev; *gen = g0;
+    return 1;
+}
+
+// the canvas saw invalid depth for a while: drop the target and scan again (IO thread, at most every 10 s)
+void gv_zfg_invalid(void)
+{
+    if (!g_zfg || !Z.ok) return;
+    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    Z.ok = 0; Z.lost++;
+    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    Z.want_scan = 1;
+    lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", Z.lost);
 }
