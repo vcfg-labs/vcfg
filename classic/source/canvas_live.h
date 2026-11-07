@@ -82,6 +82,14 @@ static int canvas_depth_plausible(const uint8_t *buf)
    cells (gmv_stats), canvas_harvest compares |A(x+fA) - B(x+fB)| with |A - B| where the cells move; 15 failed frames
    in a row -> gv_mvfg_invalid (rescan), after 3 of those the title runs without vectors for the session. */
 static uint32_t cv_mv_pend, cv_mv_prev, cv_mv_bad, cv_mv_drops, cv_mv_off, cv_mv_logged;
+#if CV_PC
+/* pcnet vq (classic/canvas/pcnet.py): in mv mode with the net flag (gmv_flags 4th field, default on) the DCB
+   dispatches cv_pc_order (box8 .. depth_near, gmv_clear / splat / resolve, pc_cell .. pc_out, pc_vcopy, retain)
+   instead of cv_mv_order. The net needs A's vectors (vprev, written by pc_vcopy in either mv order: valid when the
+   previous frame was mv mode with seq - 1 and the same velocity target generation, and this frame is not cold) and
+   A's depth (zuse); otherwise this frame takes cv_mv_order (the gmv gather with the first three flags). */
+static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 2u;
+#endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
 
@@ -100,12 +108,24 @@ static int canvas_mv_check(const float *st)
     return sv <= .75f * s0 ? 1 : -1;
 }
 #endif
+#ifndef CV_PC
+#define CV_PC 0u
+#endif
+#if CV_PC && !defined(CV_GFLAGS2)
+#error "pcnet needs the gmv runtime flags (gflags2)"
+#endif
 #if CV_MV_FG && defined(CV_GFLAGS2)
-/* gmv_gather runtime flags (gflags2.x), file /data/bb_probe/gmv_flags 'cell guards hud236' read by the IO thread every
-   2 s: cell 0 bilinear flow/mask (f2596069), 1 best of the 4 cells by |A(x + fA) - B(x + fB)|, 2 nearest cell
+/* gmv_gather runtime flags (gflags2.x), file /data/bb_probe/gmv_flags 'cell guards hud236 [net]' read by the IO thread
+   every 2 s: cell 0 bilinear flow/mask (f2596069), 1 best of the 4 cells by |A(x + fA) - B(x + fB)|, 2 nearest cell
    (3 = 2: no full-resolution mode in this build); guards 1 = stationary / edge guards (protect4 ch 1-2) as f2596069;
-   hud236 1 = the v2.36 HUD guard + hud file. No file: 1 0 1. f2596069 exactly: 0 1 0; 8dcd623 (e9231a0f): 0 1 1. */
+   hud236 1 = the v2.36 HUD guard + hud file. No file: 1 0 1. f2596069 exactly: 0 1 0; 8dcd623 (e9231a0f): 0 1 1.
+   net (pcnet builds, bit 4): 1 = pcnet vq makes the middle frame in mv mode (the default, also when the 4th field is
+   missing), 0 = the gather above with the first three fields; '0 1 0 0' = f2596069 exactly. */
+#if CV_PC
+#define CV_GMV_FLAGS_DEFAULT (1u | 8u | 16u)
+#else
 #define CV_GMV_FLAGS_DEFAULT (1u | 8u)
+#endif
 static volatile uint32_t cv_gmv_flags = CV_GMV_FLAGS_DEFAULT;
 static uint64_t cv_gmv_flags_t;
 static uint32_t cv_gmv_flags_logged = 0xffffffffu;
@@ -119,9 +139,11 @@ static void canvas_flags_io(void)
     int from_file = 0;
     FILE *f = fopen("/data/bb_probe/gmv_flags", "r");
     if (f) {
-        unsigned c = 0, g = 0, h = 0;
-        if (fscanf(f, "%u %u %u", &c, &g, &h) == 3 && c <= 3u && g <= 1u && h <= 1u) {
+        unsigned c = 0, g = 0, h = 0, n = 1;
+        int got = fscanf(f, "%u %u %u %u", &c, &g, &h, &n);
+        if (got >= 3 && c <= 3u && g <= 1u && h <= 1u && n <= 1u) {
             v = c | (g << 2) | (h << 3);
+            if (CV_PC && (got == 3 || n)) v |= 16u;
             from_file = 1;
         }
         fclose(f);
@@ -129,9 +151,10 @@ static void canvas_flags_io(void)
     __atomic_store_n(&cv_gmv_flags, v, __ATOMIC_RELEASE);
     if (v != cv_gmv_flags_logged) {
         static const char *cells[4] = { "bilinear (f2596069)", "best of 4 cells", "nearest cell", "nearest cell (3: no full-res)" };
-        lg("CANVAS: gmv flags %s: cell %u %s, guards %s, hud236 %s%s\n", from_file ? "from /data/bb_probe/gmv_flags" : "default",
+        lg("CANVAS: gmv flags %s: cell %u %s, guards %s, hud236 %s%s%s\n", from_file ? "from /data/bb_probe/gmv_flags" : "default",
            v & 3u, cells[v & 3u], (v & 4u) ? "on" : "off", (v & 8u) ? "on" : "off",
-           v == 4u ? " = f2596069" : v == 12u ? " = 8dcd623 (e9231a0f)" : "");
+           !CV_PC ? "" : (v & 16u) ? ", net pcnet vq (gather unused)" : ", net off: gather",
+           (v & 15u) == 4u ? " = f2596069" : (v & 15u) == 12u ? " = 8dcd623 (e9231a0f)" : "");
         cv_gmv_flags_logged = v;
     }
 }
@@ -309,6 +332,12 @@ static void canvas_harvest(void)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
            cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_samples - cv_mvn_used, cv_samples);
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
+#if CV_PC
+    if (cv_pcn_used || cv_pcn_noa)
+        lg("CANVAS: pcnet vq made %u frames, gather %u frames for want of A's vectors / depth (of %u)\n",
+           cv_pcn_used, cv_pcn_noa, cv_samples);
+    cv_pcn_used = cv_pcn_noa = 0;
+#endif
 #endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
@@ -392,6 +421,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     }
 #endif
 #if CV_MV_FG
+    int pcmode = 0;
     uint32_t mvmode = 0, mbytes = 0, mgen = 0;
     uint64_t maddr = 0;
     float mscale = 1.f;
@@ -411,6 +441,29 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         make_v(t + (CV_GTABLE + 80u) / 4u, pool + CV_GMV_VEC_OFFSET, CV_GMV_VEC_BYTES);
         make_v(t + (CV_GTABLE + 96u) / 4u, pool + CV_GMV_MASK_OFFSET, CV_GMV_MASK_BYTES);
         make_v(t + (CV_GTABLE + 112u) / 4u, pool + CV_GMV_STATS_OFFSET, CV_GMV_STATS_BYTES);
+#if CV_PC
+        {
+            uint32_t fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
+            int vok = !cold && cv_pc_vseq && cv_pc_vseq + 1u == seq && cv_pc_vgen == mgen;
+            pcmode = (fl & 16u) && vok && zuse;
+            uint32_t *pf = t + CV_PTABLE / 4u;
+            pf[0] = pcmode; pf[1] = pf[2] = pf[3] = 0;
+            /* the 12 logits: three RGBA FP16 textures on the quarter grid (pc_l5 -> pc_out) */
+            canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + CV_PC_LG0_OFFSET, 480u, 270u, 480u, 12u);
+            canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + CV_PC_LG1_OFFSET, 480u, 270u, 480u, 12u);
+            canvas_float_texture(t + (CV_PTABLE + 96u) / 4u, pool + CV_PC_LG2_OFFSET, 480u, 270u, 480u, 12u);
+            for (uint32_t j = 0; j < CV_PC_NBUF; ++j)
+                make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + cv_pc_buf[j][0], cv_pc_buf[j][1]);
+            if (pcmode) cv_pcn_used++;
+            else if (fl & 16u) cv_pcn_noa++;
+            if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {
+                lg("CANVAS: pcnet vq %s (net flag %u, A vectors %s, depth A %s) seq=%u\n", pcmode ? "on" : "off",
+                   (fl >> 4) & 1u, vok ? "valid" : "not valid", zuse ? "valid" : "not valid", seq);
+                cv_pc_logged = (uint32_t)pcmode;
+            }
+            cv_pc_vseq = seq; cv_pc_vgen = mgen;     /* pc_vcopy runs in both mv orders */
+        }
+#endif
         /* the gather's mask (weight of A) comes from gmv_resolve on the quarter grid */
         canvas_float_texture(t + 40, pool + CV_GMV_MASK_OFFSET, 480u, 270u, 480u, 4u);
         if (maddr != cv_mv_addr_log || !cv_mv_logged) {
@@ -420,6 +473,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
         cv_mvn_used++;
     } else if (cv_mv_prev) {
+#if CV_PC
+        cv_pc_vseq = 0;
+#endif
         t[60] = t[61] = 1u;   /* back to the net: one real B (zero_q evidence reset), encode_0 sees A again */
         lg("CANVAS: game vectors not available this frame (depth %u): own flow\n", zread);
     }
@@ -462,6 +518,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_MV_FG
     count = CV_BASE_COUNT;   /* the gmv passes only in mv mode */
     if (mvmode) { order = cv_mv_order; count = CV_MV_COUNT; wait = CV_MV_WAIT; }
+#if CV_PC
+    if (mvmode && pcmode) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
+#endif
 #endif
     for (uint32_t k = 0; k < count; ++k) {
         uint32_t i = order ? order[k] : k;

@@ -26,7 +26,8 @@ class Buffer:
     def size(self):
         return self.count*self.itemsize
 
-def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False, depth=None, mv=False):
+def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False, depth=None, mv=False,
+               pc=False):
     buffers={}
     steps=[]
     def tensor(name,shape,itemsize=4):
@@ -162,6 +163,13 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
             step(name,name,[],[],edge_history=edge_history)
         # screen_gather + the v2.36 HUD guard (gmv.py hud236); reads screen_gather's buffers, declares none
         step('gmv_gather','gmv_gather',[],[],steady=steady,edge_history=edge_history)
+    if pc:
+        # pcnet vq (classic/canvas/pcnet.py): appended after the gmv passes, same rules (no declared buffers; build.py
+        # places them in pool bytes the mv-mode orders do not use)
+        assert mv
+        from pcnet import PASSES as PC_PASSES
+        for name in PC_PASSES:
+            step(name,name,[],[])
     return buffers,steps
 
 def allocate(buffers):

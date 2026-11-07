@@ -25,6 +25,8 @@ from depth import EMITTERS as DEPTH_EMITTERS
 EMITTERS.update(DEPTH_EMITTERS)
 import gmv as GMV
 EMITTERS.update(GMV.EMITTERS)
+import pcnet as PC
+EMITTERS.update(PC.EMITTERS)
 from graph import Buffer,make_graph,allocate
 
 HERE=Path(__file__).resolve().parent
@@ -182,12 +184,103 @@ GMV_SIZES=(('gmv_key',270*480*4),('gmv_vec',270*480*8),('gmv_mask',270*480*4),('
 
 def mv_order(steps):
     """pass indices the runtime dispatches in mv mode: the kept passes in schedule order, the gmv passes after
-    depth_near (gmv_gather last: screen_gather + the v2.36 HUD guard), then retain"""
+    depth_near (gmv_gather last: screen_gather + the v2.36 HUD guard), with pcnet pc_vcopy (A's vectors for the next
+    frame), then retain"""
     names=[s['name'] for s in steps]
     order=[i for i,n in enumerate(names) if n in GMV.KEEP]
     assert names[order[-1]]=='depth_near',names[order[-1]]
-    order+=[names.index(n) for n in GMV.PASSES]+[names.index(n) for n in GMV.TAIL]
+    order+=[names.index(n) for n in GMV.PASSES]
+    if 'pc_vcopy' in names:
+        order.append(names.index('pc_vcopy'))
+    order+=[names.index(n) for n in GMV.TAIL]
     return order
+
+def pc_order(steps):
+    """the net order (pcnet on): kept passes, gmv_clear / splat / resolve (B's splat, the photometric check), the
+    pcnet passes (pc_out writes the middle frame, after the flip wait), pc_vcopy, retain"""
+    names=[s['name'] for s in steps]
+    order=[i for i,n in enumerate(names) if n in GMV.KEEP]
+    order+=[names.index(n) for n in ('gmv_clear','gmv_splat','gmv_resolve')]
+    order+=[names.index(n) for n in PC.PASSES]
+    order+=[names.index(n) for n in GMV.TAIL]
+    return order
+
+def base_count(steps):
+    """passes dispatched outside mv mode (everything before the appended gmv / pcnet passes)"""
+    names=[s['name'] for s in steps]
+    return names.index('gmv_clear') if 'gmv_clear' in names else len(steps)
+
+def _uses(steps,order,extra):
+    """pool buffer -> (first, last) position in a dispatch order (graph buffers, gmv / pcnet buffers by name)"""
+    span={}
+    def use(n,k):
+        a,b=span.get(n,(k,k))
+        span[n]=(min(a,k),max(b,k))
+    for k,i in enumerate(order):
+        s=steps[i]
+        for n in (*s['inputs'],*s['outputs']):
+            use(n,k)
+        for n in extra.get(s['name'],()):
+            use(n,k)
+    return span
+
+GMV_USES={'gmv_clear':('gmv_key',),'gmv_splat':('gmv_key','gmv_vec'),
+          'gmv_resolve':('gmv_key','gmv_vec','gmv_mask','gmv_stats','corrected_flow','edge_guide4','a4','b4','reset_flag'),
+          'gmv_post':('zero_weight',),'gmv_gather':GMV.GATHER_INPUTS+('gmv_mask','a4','b4')}
+
+def place_pc(buffers,steps,work,gmv):
+    """pcnet buffers in work-region bytes (first fit, persistent first, then largest first). A within-frame buffer may
+    share bytes with a buffer whose live span in the net order does not meet its own; persistent ones (graph buffers
+    live across frames, gmv_stats read by the CPU after the frame, vprev) are never shared, and vprev also avoids every
+    buffer either mv order touches."""
+    base=base_count(steps)
+    sizes={k:b.size for k,b in buffers.items() if b.offset<work}
+    offs={k:b.offset for k,b in buffers.items() if b.offset<work}
+    for g,(o,b) in gmv.items():
+        sizes[g],offs[g]=b,o
+    persistent={k for k,b in buffers.items() if b.first==0 and b.last>=base and b.offset<work}|{'gmv_stats'}
+    porder=pc_order(steps)
+    uses=dict(GMV_USES); uses.update(PC.USES)
+    span=_uses(steps,porder,uses)
+    gspan=_uses(steps,mv_order(steps),uses)
+    order=sorted(PC.PC_BUFFERS,key=lambda v:(not v[2],-v[1]))
+    def fixed_busy(name,keep,lo_,hi_):
+        busy=[]
+        for k in offs:
+            if k in persistent:
+                hit=True
+            elif keep:
+                hit=k in span or k in gspan
+            else:
+                a,z=span.get(k,(None,None))
+                hit=a is not None and a<=hi_ and lo_<=z
+            if hit:
+                busy.append((offs[k],offs[k]+sizes[k]))
+        return busy
+    out={}
+    def solve(j):
+        """depth-first over the gaps (first fit order): the first assignment that places every buffer"""
+        if j==len(order):
+            return True
+        name,b,keep=order[j]
+        lo_,hi_=(0,len(porder)) if keep else span[name]
+        busy=fixed_busy(name,keep,lo_,hi_)
+        for k,(o,bb,(a,z)) in out.items():
+            if keep or k=='vprev' or (a<=hi_ and lo_<=z):
+                busy.append((o,o+bb))
+        busy.sort()
+        starts=[0]+[(hi+255)&~255 for _,hi in busy]
+        for at in sorted(set(starts)):
+            if at+b>work or any(lo<at+b and at<hi for lo,hi in busy):
+                continue
+            out[name]=(at,b,(lo_,hi_))
+            if solve(j+1):
+                return True
+            del out[name]
+        return False
+    assert solve(0),'no room for the pcnet buffers'
+    names=[x[0] for x in PC.PC_BUFFERS]
+    return {k:(out[k][0],out[k][1]) for k in names}
 
 def place_gmv(buffers,steps,work):
     """gmv buffers in work-region bytes no buffer of an mv-mode pass (or a persistent one) uses"""
@@ -195,7 +288,7 @@ def place_gmv(buffers,steps,work):
     live=set()
     for i in order:
         live.update(steps[i]['inputs']); live.update(steps[i]['outputs'])
-    live.update(n for n,b in buffers.items() if b.first==0 and b.last>=len(steps)-len(GMV.PASSES))
+    live.update(n for n,b in buffers.items() if b.first==0 and b.last>=base_count(steps))
     live.update(('corrected_flow','zero_weight','edge_guide4','a4','b4','reset_flag','protect4'))
     live.update(GMV.GATHER_INPUTS)
     live&=set(buffers)
@@ -239,7 +332,9 @@ def build(args):
                    win=args.depth_win,step=args.depth_step)
     if args.mv_fg and depth is None:
         raise ValueError('--mv-fg requires --depth-fg')
-    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history,depth,args.mv_fg)
+    if args.pcnet and not args.mv_fg:
+        raise ValueError('--pcnet requires --mv-fg')
+    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history,depth,args.mv_fg,args.pcnet)
     work=allocate(buffers)
     check_disjoint(buffers,steps)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
@@ -272,6 +367,15 @@ def build(args):
             if s['kind']=='gmv_gather':
                 s['mvflags']=gtable+128
         gmv=place_gmv(buffers,steps,work)
+    pcb=None
+    if args.pcnet:
+        # after gflags2: flags 16 B, the 3 logit T#s at +32, V#s of PC_BUFFERS at +128
+        ptable=(table+31)&~31
+        table=ptable+128+16*len(PC.PC_BUFFERS)
+        for s in steps:
+            if s['kind'].startswith('pc_'):
+                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags)
+        pcb=place_pc(buffers,steps,work,gmv)
     assert table<=4096
     out=args.out
     out.mkdir(parents=True,exist_ok=True)
@@ -334,7 +438,7 @@ def build(args):
              f'#define CV_DEPTH_A_OFFSET {buffers["depth_a"].offset}u',f'#define CV_DEPTH_B_OFFSET {buffers["depth_b"].offset}u',
              f'#define CV_DEPTH_BYTES {buffers["depth_a"].size}u']
             if depth is not None else []),
-          *([f'#define CV_MV_FG 1u',f'#define CV_GTABLE {gtable}u',f'#define CV_BASE_COUNT {len(steps)-len(GMV.PASSES)}u',
+          *([f'#define CV_MV_FG 1u',f'#define CV_GTABLE {gtable}u',f'#define CV_BASE_COUNT {base_count(steps)}u',
              *[f'#define CV_{n.upper()}_OFFSET {o}u' for n,(o,_) in gmv.items()],
              *[f'#define CV_{n.upper()}_BYTES {b}u' for n,(_,b) in gmv.items()],
              f'#define CV_GFLAGS2 {gtable+128}u',
@@ -342,6 +446,15 @@ def build(args):
              f'#define CV_MV_WAIT {mv_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="gmv_gather"))}u',
              'static const uint8_t cv_mv_order[] = { '+', '.join(str(i) for i in mv_order(steps))+' };']
             if gmv is not None else []),
+          *([f'#define CV_PC 1u',f'#define CV_PTABLE {ptable}u',
+             *[f'#define CV_PC_{n.upper()}_OFFSET {o}u' for n,(o,_) in pcb.items()],
+             *[f'#define CV_PC_{n.upper()}_BYTES {b}u' for n,(_,b) in pcb.items()],
+             f'#define CV_PC_NBUF {len(pcb)}u',
+             'static const uint32_t cv_pc_buf[][2] = { '+', '.join(f'{{ {o}u, {b}u }}' for o,b in pcb.values())+' };',
+             f'#define CV_PC_COUNT {len(pc_order(steps))}u',
+             f'#define CV_PC_WAIT {pc_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="pc_out"))}u',
+             'static const uint8_t cv_pc_order[] = { '+', '.join(str(i) for i in pc_order(steps))+' };']
+            if pcb is not None else []),
           'static const struct { uint32_t offset, bytes; } cv_buffer[] = {']
     plan += [f'    {{ {v.offset}u, {v.size}u }}, /* {n} */' for n,v in buffers.items()]
     plan += ['};','static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {']
@@ -358,6 +471,7 @@ def build(args):
         file.write('};\n')
     weights.tofile(out/'weights.fp16')
     (out/'manifest.json').write_text(json.dumps(dict(widths=widths,residuals=residuals,steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
+                                                      pc_buffers=pcb,gmv_buffers=gmv,
                                                       weight_bytes=weights.nbytes,work_bytes=work,code_bytes=sizes,
                                                       history_offset=history,code_offset=code,pool_bytes=pool),indent=2))
     print(f'{len(steps)} passes, {pool} pool bytes, {work} scratch bytes',flush=True)
@@ -378,4 +492,5 @@ if __name__=='__main__':
     p.add_argument('--depth-win',type=int,default=1)
     p.add_argument('--depth-step',type=int,default=4)
     p.add_argument('--mv-fg',action='store_true',help='game motion vector passes (gmv_*), dispatched only in mv mode')
+    p.add_argument('--pcnet',action='store_true',help='pcnet vq passes (pc_*) on the game vectors, mv mode, runtime flag')
     build(p.parse_args())

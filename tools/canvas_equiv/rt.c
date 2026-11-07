@@ -89,6 +89,9 @@ static void fetch(u32 id, int x, int y, float *o)
     if (t->kind == 0) {
         u16 *p = (u16 *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
         for (int i = 0; i < 4; i++) o[i] = u16f(p[i]);
+    } else if (t->kind == 2) {      /* FP16 RGBA (pcnet logits) */
+        __fp16 *p = (__fp16 *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
+        for (int i = 0; i < 4; i++) o[i] = (float)p[i];
     } else {
         float *p = (float *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
         for (int i = 0; i < 4; i++) o[i] = p[i];
@@ -142,6 +145,20 @@ __declspec(dllexport) float exp2f(float x)
     double s = 1.0;
     if (i > 0) for (int k = 0; k < i; k++) s *= 2.0; else for (int k = 0; k < -i; k++) s *= 0.5;
     return (float)(r * s);
+}
+/* log2 for the lowered llvm.log2.f32 (pcnet lz): exponent + 2 atanh series in double, deterministic */
+__declspec(dllexport) float log2f(float x)
+{
+    if (x != x || x < 0.0f) return 0.0f / 0.0f;
+    if (x == 0.0f) return -1.0f / 0.0f;
+    if (x > 3.4e38f) return x;
+    union { float f; u32 u; } v = { x };
+    int e = (int)((v.u >> 23) & 255u) - 127;
+    if (e == -127) { v.f = x * 8388608.0f; e = (int)((v.u >> 23) & 255u) - 127 - 23; }
+    v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;          /* mantissa in [1, 2) */
+    double m = v.f, t = (m - 1.0) / (m + 1.0), t2 = t * t, term = t, sum = 0.0;
+    for (int k = 1; k < 40; k += 2) { sum += term / k; term *= t2; }
+    return (float)((double)e + 2.0 * sum * 1.4426950408889634);
 }
 void *memset(void *d, int c, u64 n) { volatile u8 *p = d; while (n--) *p++ = (u8)c; return d; }
 void *memcpy(void *d, const void *s, u64 n) { volatile u8 *p = d; const u8 *q = s; while (n--) *p++ = *q++; return d; }

@@ -56,12 +56,12 @@ static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
     (void)tag;*p=0;*a=0;*b=0;
 }
 typedef struct { int dummy; } FILE;
-static unsigned flags_file[3]; static int flags_have;
+static unsigned flags_file[4], flags_n=3; static int flags_have;
 static FILE dummy_file;
 static FILE *fopen(const char *path,const char *mode) { (void)path;(void)mode; return flags_have ? &dummy_file : 0; }
 static int fclose(FILE *f) { (void)f; return 0; }
-static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c) {
-    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];return 3;
+static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c,unsigned *d) {
+    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];if (flags_n>3) *d=flags_file[3];return (int)flags_n;
 }
 static int zfg_mode=0;
 static int gv_zfg_on(void) { return zfg_mode; }
@@ -187,13 +187,18 @@ int main(void) {
         CHECK(g[0]==1 && sc==1.f && g[3]==g_hud_packed && g[8]==0x6b000000u);
 #ifdef CV_GFLAGS2
         CHECK(((uint32_t *)ctl)[CV_GFLAGS2/4u]==CV_GMV_FLAGS_DEFAULT);
-        canvas_flags_io(); CHECK(cv_gmv_flags==9u);                       /* no file: best of 4, guards off, hud on */
+        const uint32_t NET=CV_PC ? 16u : 0u;
+        canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));                  /* no file: best of 4, guards off, hud on (+ net) */
         flags_have=1; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0;
-        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==4u);   /* f2596069 */
-        flags_file[0]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==9u);   /* invalid -> default */
-        flags_file[0]=2; flags_file[1]=0; flags_file[2]=1; canvas_flags_io(); CHECK(cv_gmv_flags==9u);   /* < 2 s */
-        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==10u);
-        flags_have=0;
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET));   /* f2596069 gather (net default on) */
+        flags_file[0]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
+        flags_file[0]=2; flags_file[1]=0; flags_file[2]=1; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* < 2 s */
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(10u|NET));
+        flags_n=4; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0; flags_file[3]=0;
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==4u);   /* '0 1 0 0': net off, f2596069 exactly */
+        flags_file[3]=1; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET));
+        flags_file[3]=2; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
+        flags_have=0; flags_n=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));
 #endif
         CHECK(g[16]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_KEY_OFFSET) && g[18]==CV_GMV_KEY_BYTES);
         CHECK(g[28]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_STATS_OFFSET));
@@ -225,6 +230,9 @@ int main(void) {
             CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
         }
         CHECK(mvfg_invalid_calls==1 && !mvfg_mode);
+#if CV_PC
+        CHECK(cv_pc_vseq==0);                    /* back to the net: A's vectors are no longer valid */
+#endif
         uint32_t *t5=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
         CHECK(t5[60]==1 && t5[61]==1 && t5[CV_GTABLE/4u]==0);
         /* good check resets the counter */
@@ -236,6 +244,52 @@ int main(void) {
         st[0]=0.f/0.f;
         CHECK(canvas_mv_check(st)==-1);
         finish(seq,0.f);
+#if CV_PC
+        {   /* pcnet: the first mv frame has no A vectors (gather order + pc_vcopy), the next one (seq + 1, depth A
+               valid, net flag) dispatches cv_pc_order with the wait before pc_out; net flag 0 -> the gather order */
+            mvfg_mode=1;
+            uint16_t *zz=(uint16_t *)(g_work+CV_DEPTH_A_OFFSET);
+            for (unsigned j=0;j<480u*270u;j++) zz[j]=(uint16_t)(0x2000u+(j%977u));
+            zz=(uint16_t *)(g_work+CV_DEPTH_B_OFFSET);
+            for (unsigned j=0;j<480u*270u;j++) zz[j]=(uint16_t)(0x2000u+(j%977u));
+            for (unsigned j=0;j<64u;j++) { st[4*j]=.02f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
+            uint32_t want[3]={0,1,0}, seen=0;
+            for (unsigned f=0;f<6u;f++) {
+                seq++;
+                if (f==4u) { flags_have=1; flags_n=4; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0; flags_file[3]=0;
+                             simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==4u); }
+                uint32_t *d4=0, k4=canvas_build(&d4,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
+                CHECK(k4);
+                uint32_t *tt=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
+                uint32_t pcm=tt[CV_PTABLE/4u], zu=tt[CV_ZFLAGS/4u+1u];
+                CHECK(tt[CV_GTABLE/4u]==1);
+                if (f==0) CHECK(pcm==0);                     /* first mv frame: vprev not valid yet */
+                if (f>0 && f<4u) CHECK(pcm==zu);             /* valid A vectors: net whenever depth A is valid */
+                if (f>=4u) CHECK(pcm==0);                    /* net flag off */
+                const uint8_t *ord=pcm ? cv_pc_order : cv_mv_order;
+                uint32_t cnt=pcm ? CV_PC_COUNT : CV_MV_COUNT, wt=pcm ? CV_PC_WAIT : CV_MV_WAIT, nd=0, o=0;
+                while (o<k4-64u) {
+                    uint32_t header=d4[o], op=(header>>8)&255u;
+                    if (d4+o==wait_packet) CHECK(nd==wt);
+                    if (op==0x15u) { CHECK(nd<cnt); uint32_t i=ord[nd]; CHECK(d4[o+1]==cv_pass[i].gx && d4[o+2]==cv_pass[i].gy); nd++; }
+                    o+=((header>>16)&0x3fffu)+2u;
+                }
+                CHECK(nd==cnt);
+                if (pcm) {
+                    seen++;
+                    CHECK(!strcmp(cv_pass[cv_pc_order[CV_PC_WAIT]].name,"pc_out"));
+                    CHECK(!strcmp(cv_pass[cv_pc_order[CV_PC_COUNT-2u]].name,"pc_vcopy"));
+                    CHECK(tt[(CV_PTABLE+128u)/4u]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_PC_VPREV_OFFSET));
+                    CHECK(tt[(CV_PTABLE+32u)/4u]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_PC_LG0_OFFSET)>>8));
+                }
+                CHECK(!strcmp(cv_pass[cv_mv_order[CV_MV_COUNT-2u]].name,"pc_vcopy"));
+                finish(seq,0.f);
+            }
+            CHECK(seen>=1);
+            (void)want;
+            flags_have=0; flags_n=3;
+        }
+#endif
         zfg_mode=0;
     }
 #endif
