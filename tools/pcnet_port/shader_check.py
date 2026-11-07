@@ -234,14 +234,14 @@ def main():
         a = list(to_np(t))
         if NAN:
             # --nan: non-finite game vectors at 4096 pixels (every 4th one a cell centre, which pc_vcopy stores); the
-            # shaders must read them as torch does after core.to_gpu (NaN -> 0, inf -> +-1024)
+            # shaders must read them as torch does after core.to_gpu (nan_to_num(0, 0, 0): NaN and +-inf -> 0)
             rng = np.random.default_rng(1)
             ys, xs = rng.integers(0, FH, 4096), rng.integers(0, FW, 4096)
             ys[::4], xs[::4] = ys[::4] // 4 * 4 + 2, xs[::4] // 4 * 4 + 2
             bad = np.array([np.nan, np.inf, -np.inf, np.nan], np.float32)[np.arange(4096) % 4][::-1]
             a[2] = a[2].copy(); a[2][0, ys, xs] = bad; a[2][1, ys, xs] = np.nan
             vB = t['vB'].clone()
-            fix = torch.from_numpy(np.nan_to_num(bad, nan=0.0, posinf=1024, neginf=-1024)).to(C.DEV)
+            fix = torch.from_numpy(np.nan_to_num(bad, nan=0.0, posinf=0.0, neginf=0.0)).to(C.DEV)
             vB[0, ys, xs] = fix; vB[1, ys, xs] = 0
             t = dict(t, vB=vB)
         sh = K.frame(*a)

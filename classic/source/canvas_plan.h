@@ -314,7 +314,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "gmv_resolve", cv_gmv_resolve, 3072u, 0x002c01c5u, 0x00000184u, 2025u, 1u, 185856u },
     { "gmv_post", cv_gmv_post, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 188928u },
     { "gmv_gather", cv_gmv_gather, 3584u, 0x002c028fu, 0x00000184u, 32400u, 1u, 189184u },
-    { "pc_cell", cv_pc_cell, 768u, 0x002c0103u, 0x00010184u, 8100u, 1u, 192768u },
+    { "pc_cell", cv_pc_cell, 768u, 0x002c0143u, 0x00010184u, 8100u, 1u, 192768u },
     { "pc_splat", cv_pc_splat, 768u, 0x002c00c1u, 0x00000184u, 2025u, 1u, 193536u },
     { "pc_resolve", cv_pc_resolve, 2560u, 0x002c0104u, 0x00000184u, 2025u, 1u, 194304u },
     { "pc_nbr", cv_pc_nbr, 2816u, 0x002c0085u, 0x00000184u, 2025u, 1u, 196864u },
