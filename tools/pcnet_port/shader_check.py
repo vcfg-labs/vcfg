@@ -7,7 +7,7 @@ at the cell centres in FP16 (what pc_vcopy stored the frame before), scale 1, zu
 Compared: h0 (after pc_feat), the 12 logits (after pc_l5), the middle frame (pc_out, float and UNORM8), pc_vcopy.
 Sources: --pc N (val triplets of the pcnet val split, N of them) and/or --probe (the 15 probe3 crops, console.py
 placement on a black 1080p canvas, vA := vB, depth A = PRE). Usage:
-  shader_check.py GEN_DIR WORK_DIR RUN_DIR [--pc N] [--probe] [--out JSON]"""
+  shader_check.py GEN_DIR WORK_DIR RUN_DIR [--pc N] [--probe] [--nan] [--out JSON]"""
 import ctypes, json, re, sys, time
 from pathlib import Path
 import numpy as np
@@ -170,6 +170,7 @@ QN2 = QH * QW * 2
 LOG2E = 1.4426950408889634   # pc_l5 stores the logits x log2(e)
 import os
 POISON = os.environ.get('PC_POISON') == '1'
+NAN = '--nan' in sys.argv
 
 
 @torch.no_grad()
@@ -223,7 +224,20 @@ def main():
 
     def one(tag, t, inner=None):
         t0 = time.time()
-        sh = K.frame(*to_np(t))
+        a = list(to_np(t))
+        if NAN:
+            # --nan: non-finite game vectors at 4096 pixels (every 4th one a cell centre, which pc_vcopy stores); the
+            # shaders must read them as torch does after core.to_gpu (NaN -> 0, inf -> +-1024)
+            rng = np.random.default_rng(1)
+            ys, xs = rng.integers(0, FH, 4096), rng.integers(0, FW, 4096)
+            ys[::4], xs[::4] = ys[::4] // 4 * 4 + 2, xs[::4] // 4 * 4 + 2
+            bad = np.array([np.nan, np.inf, -np.inf, np.nan], np.float32)[np.arange(4096) % 4][::-1]
+            a[2] = a[2].copy(); a[2][0, ys, xs] = bad; a[2][1, ys, xs] = np.nan
+            vB = t['vB'].clone()
+            fix = torch.from_numpy(np.nan_to_num(bad, nan=0.0, posinf=1024, neginf=-1024)).to(C.DEV)
+            vB[0, ys, xs] = fix; vB[1, ys, xs] = 0
+            t = dict(t, vB=vB)
+        sh = K.frame(*a)
         ref = torch_ref(net, t)
         r = dict(src=tag, **compare(sh, ref, inner), sec=round(time.time() - t0, 1))
         # the same against torch with grid_sample's own nearest rule (pcnet core.fetch, as in training / eval)

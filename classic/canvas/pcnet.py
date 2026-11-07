@@ -8,7 +8,7 @@ plus pc_vcopy.
 
 Torch model: E:/ngfg/work/pcnet model.Net2 (c 12, ce 16, no refine) with qfeat2 on the 'nofull' inputs, vq.py
 definitions. Names: p = pixel (x, y integer, centre x), cell = (x >> 2, y >> 2), vB(p) = game vector (display px,
-B -> A) x scale, NaN / inf -> 0, clamped +-1024 (core.to_gpu), nearest(q) = rint(clamp(q, 0, W-1)) (grid_sample
+B -> A) x scale, NaN -> 0, clamped +-1024 (core.to_gpu), nearest(q) = rint(clamp(q, 0, W-1)) (grid_sample
 nearest + border), bilinear = the sampler (clamp to edge, align_corners False), q8(c) = floor(255 c + .5) / 255.
 
 pc_cell    (quarter) cellstat = (pool4 vB, max4x4 lz(zB), hole of B's splat = key 0); key = 0
@@ -152,10 +152,9 @@ def _img_sample(k, t, u, v, mask=15):
 
 
 def _clean(k, v, scale):
-    """clamp +-1024 (core.to_gpu), then the per-title scale (1 on CUSA08519): one v_med3 + one v_mul. Unlike to_gpu a
-    NaN becomes -1024 and +-inf +-1024 instead of 0 (min/max return the number); the console dumps (probe3,
-    mv_run1) never hold non-finite vectors, the CPU checks see none."""
-    return k.fm(k.clampf(v, -1024, 1024), scale)
+    """core.to_gpu: NaN -> 0, +-inf -> +-1024, clamp +-1024, then the per-title scale (1 on CUSA08519): v_med3, the
+    NaN select (v_cmp_o + v_cndmask: med3 / min / max alone return -1024 for a NaN), v_mul"""
+    return k.fm(k.sel(k.compare('ord', v, v, 'float'), k.clampf(v, -1024, 1024), f(0)), scale)
 
 
 def _vel(k, s, px, py, scale):
@@ -799,7 +798,7 @@ def pc_out(k, s):
 
 
 def pc_vcopy(k, s):
-    """vprev = B's vector at the cell centre, cleaned (NaN / inf -> 0, +-1024) and scaled, FP16 (exact for the FP16
+    """vprev = B's vector at the cell centre, cleaned (NaN -> 0, clamp +-1024) and scaled, FP16 (exact for the FP16
     game texel at scale 1): A's vector next frame"""
     scale = _setup(k, s)
     i, x, y = k.init(QW, QH)
