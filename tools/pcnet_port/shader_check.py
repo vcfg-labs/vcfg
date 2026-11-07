@@ -18,6 +18,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'canvas_equiv'))
 sys.path.insert(0, str(HERE.parents[1] / 'classic' / 'canvas'))
 import vq                     # noqa: E402  (pcnet on sys.path)
+import os as _os               # noqa: E402
+vq.VARIANT = _os.environ.get('PC_VARIANT', 'vq')
 import cpuir                  # noqa: E402
 from equiv import linker      # noqa: E402
 from emit import TEXTURES, BUFFER_BASE   # noqa: E402
@@ -38,6 +40,9 @@ class Kernels:
         self.d = {k: int(v) for k, v in re.findall(r'#define (CV_\w+) (\d+)u', plan)}
         dll = cpuir.build_dll(gen / 'ir', NAMES, work, linker(work.parent))
         lib = self.lib = ctypes.CDLL(str(dll))
+        k32 = ctypes.windll.kernel32
+        lib.rt_fiber_api(*[ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
+                           ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')])
         lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
         lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
         self.kern = {n: ctypes.cast(getattr(lib, 'k_' + n), ctypes.c_void_p).value for n in NAMES}
@@ -99,7 +104,8 @@ class Kernels:
     def run(self, name):
         s = self.steps[name]
         before = self.oob.value
-        assert self.lib.rt_run(self.kern[name], s['gx'], s['gy'], 0) == 0, name
+        fib = 1 if name in ('pc_cell', 'pc_feat') else 0          # LDS + barriers: lanes as fibers
+        assert self.lib.rt_run(self.kern[name], s['gx'], s['gy'], fib) == 0, name
         assert self.oob.value == before, (name, self.oob.value - before)
 
     def frame(self, A, B, vB, zA, zB, vAq):
@@ -115,6 +121,15 @@ class Kernels:
         za4 = np.zeros((FH, FW, 4), np.float32); za4[..., 0] = zA
         zb4 = np.zeros((FH, FW, 4), np.float32); zb4[..., 0] = zB
         bufs = self.man['buffers']
+        if POISON:
+            # every work-region byte NaN (FP16 / FP32 0xFF..) except the persistent buffers: a kernel that reads
+            # bytes nothing wrote this frame changes the output
+            keep = [(bufs[n]['offset'], int(np.prod(bufs[n]['shape'])) * bufs[n]['itemsize']) for n in
+                    ('previous_static4', 'still_history4', 'zero_evidence4', 'encode_0_3_float')]
+            saved = [(o, self.pool[o:o + b].copy()) for o, b in keep]
+            self.pool[:self.man['work_bytes']] = 0xFF
+            for o, v in saved:
+                self.pool[o:o + len(v)] = v
         self.view(bufs['reset_flag']['offset'], '<f4', 3)[:] = 0
         # depth_near for A into depth_a (depth_b's descriptor pointed at depth_a), then for B
         ia, oa, sa = self.bidx['depth_a']
@@ -130,6 +145,11 @@ class Kernels:
         self.view(bufs['corrected_flow']['offset'], '<f4', QH * QW * 4)[:] = np.nan
         out = {}
         for n in NAMES[1:]:
+            late = getattr(self, 'late', None)
+            if late and n in late:
+                # race_sim: the game's targets changed (in parts) by the time this pass reads them
+                self.tex('vel', late[n][0], 1)
+                self.tex('z', late[n][1], 1)
             self.run(n)
             if n == 'pc_feat':
                 h0 = np.concatenate([self.view(pc['h0a'][0], '<f2', 4 * QH * QW).reshape(4, QH, QW),
@@ -137,7 +157,7 @@ class Kernels:
                 out['h0'] = h0
             if n == 'pc_l5':
                 out['L'] = np.concatenate([self.view(pc[f'lg{j}'][0], '<f2', QH * QW * 4).reshape(QH, QW, 4)
-                                           for j in range(3)], 2).transpose(2, 0, 1).astype(np.float32)
+                                           for j in range(3)], 2).transpose(2, 0, 1).astype(np.float32) / LOG2E
             if n == 'pc_out':
                 out['mid'] = mid[..., :3].transpose(2, 0, 1).copy()
         out['vprev'] = self.view(pc['vprev'][0], '<f2', QN2).reshape(QH, QW, 2).transpose(2, 0, 1).copy()
@@ -147,6 +167,9 @@ class Kernels:
 
 
 QN2 = QH * QW * 2
+LOG2E = 1.4426950408889634   # pc_l5 stores the logits x log2(e)
+import os
+POISON = os.environ.get('PC_POISON') == '1'
 
 
 @torch.no_grad()
@@ -155,7 +178,7 @@ def torch_ref(net, t, rint=True):
         with vq.rint_nearest():
             return torch_ref(net, t, False)
     cc, f, hl = vq.all_inputs(t)
-    x = M.qfeat2(cc[None], f[None], hl[None])
+    x = (vq.qfeat2_cb if isinstance(net, vq.NetCB) else M.qfeat2)(cc[None], f[None], hl[None])
     h0 = F.relu(net.l0(x))[0]
     L = net.core(x)[0]
     out, w = net(cc[None], f[None], hl[None])
@@ -195,7 +218,7 @@ def main():
     outp = Path(args[args.index('--out') + 1]) if '--out' in args else work / 'shader_check.json'
     C.low_priority()
     K = Kernels(gen, work)
-    net = E.load_net(run)
+    net = vq.load_net(run)
     rows = []
 
     def one(tag, t, inner=None):
@@ -208,7 +231,7 @@ def main():
                   if k_ in ('h0_max', 'L_max', 'mid_max', 'mid_mean', 'u8_max', 'u8_gt1', 'u8_ne')})
         vAq = to_np(t)[5]
         # pc_vcopy writes B's centre vector (raw FP16) for the next frame
-        vb = t['vB'][:, 2::4, 2::4].cpu().numpy().astype(np.float16)
+        vb = t['vB'][:, 2::4, 2::4].cpu().numpy().astype(np.float16)     # vB already NaN-free / clamped (to_gpu)
         r['vcopy_eq'] = bool(np.array_equal(sh['vprev'].view(np.uint16), vb.view(np.uint16)))
         zb = C.near_cells(t['zB']).cpu().numpy(); za = C.near_cells(t['zA']).cpu().numpy()
         r['depth_eq'] = bool(np.array_equal(sh['depth_b'], zb) and np.array_equal(sh['depth_a'], za))

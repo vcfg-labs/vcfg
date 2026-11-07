@@ -56,12 +56,13 @@ static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
     (void)tag;*p=0;*a=0;*b=0;
 }
 typedef struct { int dummy; } FILE;
-static unsigned flags_file[4], flags_n=3; static int flags_have;
+static unsigned flags_file[5], flags_n=3; static int flags_have;
 static FILE dummy_file;
 static FILE *fopen(const char *path,const char *mode) { (void)path;(void)mode; return flags_have ? &dummy_file : 0; }
 static int fclose(FILE *f) { (void)f; return 0; }
-static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c,unsigned *d) {
-    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];if (flags_n>3) *d=flags_file[3];return (int)flags_n;
+static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c,unsigned *d,unsigned *e) {
+    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];if (flags_n>3) *d=flags_file[3];
+    if (flags_n>4) *e=flags_file[4];return (int)flags_n;
 }
 static int zfg_mode=0;
 static int gv_zfg_on(void) { return zfg_mode; }
@@ -197,6 +198,9 @@ int main(void) {
         flags_n=4; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0; flags_file[3]=0;
         simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==4u);   /* '0 1 0 0': net off, f2596069 exactly */
         flags_file[3]=1; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET));
+        flags_n=5; flags_file[3]=1; flags_file[4]=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET|(CV_PC ? 96u : 0u)));
+        flags_file[4]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
+        flags_n=4;
         flags_file[3]=2; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
         flags_have=0; flags_n=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));
 #endif

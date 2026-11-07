@@ -5,13 +5,15 @@ import json, random, sys, time
 from pathlib import Path
 import numpy as np
 import torch
-import vq            # noqa: F401  (puts pcnet on sys.path)
+import vq            # (puts pcnet on sys.path)
 import core as C
 import model as M
 import train as T
 
 DELTA, OUT = Path(sys.argv[1]), Path(sys.argv[2])
-ARGS = dict(tag='vq', iters=40000, c=12, ce=16, rh=6, norefine=True, bs=12, lr=0.002, seed=0, v2=True, nofull=True,
+import os
+VARIANT = os.environ.get('PC_VARIANT', 'vq')
+ARGS = dict(tag=VARIANT, variant=VARIANT, iters=40000, c=12, ce=16, rh=6, norefine=True, bs=12, lr=0.002, seed=0, v2=True, nofull=True,
             lam=0.01, delta=str(DELTA))
 
 
@@ -46,7 +48,7 @@ def main():
     names = sorted({b for (b, k), v in keep.items() if v and (T.CACHE / f'{b}.npy').exists()})
     log(f'{a} train bursts {len(names)} kept triplets {sum(keep.values())}')
     pool = Pool(names, keep)
-    net = M.Net2(a['c'], a['ce'], a['rh'], not a['norefine']).to(C.DEV)
+    net = (vq.NetCB if VARIANT == 'vq2' else M.Net2)(a['c'], a['ce'], a['rh'], not a['norefine']).to(C.DEV)
     log(f'cost {json.dumps(net.cost())}')
     opt = torch.optim.AdamW(net.parameters(), a['lr'], weight_decay=1e-4)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a['lr'], total_steps=a['iters'], pct_start=.05)

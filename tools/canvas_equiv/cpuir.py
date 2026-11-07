@@ -170,8 +170,9 @@ def lower(text, name):
             out.append('attributes #0 = { nounwind "no-stack-arg-probe" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }')
             continue
         if line.startswith('@norms'):
-            assert line.startswith('@norms = internal addrspace(3) global [720 x float] undef'), line
-            out.append('@norms = external global [720 x float], align 16')
+            m = re.match(r'@norms = internal addrspace\(3\) global \[(\d+) x float\] undef', line)
+            assert m and int(m.group(1)) <= 8192, line                 # rt.c norms[8192]
+            out.append(f'@norms = external global [{m.group(1)} x float], align 16')
             continue
         if line.startswith('define amdgpu_cs void @main('):
             assert line == 'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {', line

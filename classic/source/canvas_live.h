@@ -120,7 +120,8 @@ static int canvas_mv_check(const float *st)
    (3 = 2: no full-resolution mode in this build); guards 1 = stationary / edge guards (protect4 ch 1-2) as f2596069;
    hud236 1 = the v2.36 HUD guard + hud file. No file: 1 0 1. f2596069 exactly: 0 1 0; 8dcd623 (e9231a0f): 0 1 1.
    net (pcnet builds, bit 4): 1 = pcnet vq makes the middle frame in mv mode (the default, also when the 4th field is
-   missing), 0 = the gather above with the first three fields; '0 1 0 0' = f2596069 exactly. */
+   missing), 0 = the gather above with the first three fields; '0 1 0 0' = f2596069 exactly. 5th field (bits 5-6,
+   diagnostics): candidate mask of the net, 1 = without the unwarped A0 / B0, 2 = without WA1, 3 = both. */
 #if CV_PC
 #define CV_GMV_FLAGS_DEFAULT (1u | 8u | 16u)
 #else
@@ -139,11 +140,12 @@ static void canvas_flags_io(void)
     int from_file = 0;
     FILE *f = fopen("/data/bb_probe/gmv_flags", "r");
     if (f) {
-        unsigned c = 0, g = 0, h = 0, n = 1;
-        int got = fscanf(f, "%u %u %u %u", &c, &g, &h, &n);
-        if (got >= 3 && c <= 3u && g <= 1u && h <= 1u && n <= 1u) {
+        unsigned c = 0, g = 0, h = 0, n = 1, m = 0;
+        int got = fscanf(f, "%u %u %u %u %u", &c, &g, &h, &n, &m);
+        if (got >= 3 && c <= 3u && g <= 1u && h <= 1u && n <= 1u && m <= 3u) {
             v = c | (g << 2) | (h << 3);
             if (CV_PC && (got == 3 || n)) v |= 16u;
+            if (CV_PC && got == 5) v |= m << 5;     /* pcnet candidate mask: 1 no A0 / B0, 2 no WA1 */
             from_file = 1;
         }
         fclose(f);
@@ -153,7 +155,8 @@ static void canvas_flags_io(void)
         static const char *cells[4] = { "bilinear (f2596069)", "best of 4 cells", "nearest cell", "nearest cell (3: no full-res)" };
         lg("CANVAS: gmv flags %s: cell %u %s, guards %s, hud236 %s%s%s\n", from_file ? "from /data/bb_probe/gmv_flags" : "default",
            v & 3u, cells[v & 3u], (v & 4u) ? "on" : "off", (v & 8u) ? "on" : "off",
-           !CV_PC ? "" : (v & 16u) ? ", net pcnet vq (gather unused)" : ", net off: gather",
+           !CV_PC ? "" : (v & 16u) ? ((v & 96u) == 0 ? ", net pcnet vq (gather unused)" : (v & 96u) == 32u ? ", net pcnet vq without A0/B0" :
+                                      (v & 96u) == 64u ? ", net pcnet vq without WA1" : ", net pcnet vq without A0/B0 and WA1") : ", net off: gather",
            (v & 15u) == 4u ? " = f2596069" : (v & 15u) == 12u ? " = 8dcd623 (e9231a0f)" : "");
         cv_gmv_flags_logged = v;
     }
@@ -447,7 +450,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             int vok = !cold && cv_pc_vseq && cv_pc_vseq + 1u == seq && cv_pc_vgen == mgen;
             pcmode = (fl & 16u) && vok && zuse;
             uint32_t *pf = t + CV_PTABLE / 4u;
-            pf[0] = pcmode; pf[1] = pf[2] = pf[3] = 0;
+            pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
             /* the 12 logits: three RGBA FP16 textures on the quarter grid (pc_l5 -> pc_out) */
             canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + CV_PC_LG0_OFFSET, 480u, 270u, 480u, 12u);
             canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + CV_PC_LG1_OFFSET, 480u, 270u, 480u, 12u);

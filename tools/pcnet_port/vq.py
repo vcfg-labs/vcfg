@@ -19,6 +19,16 @@ if PCNET not in sys.path:
 import core as C        # noqa: E402
 
 
+# variant: 'vq' = A's per-pixel vector for WA1 / a1 = the cell's (nearest), 'vq2' = bilinear between the cell centres
+# (F.interpolate align_corners False). The quarter features use the cell values in both.
+VARIANT = 'vq'
+
+
+def up_bilinear(a):
+    """(c, h, w) -> (c, 4h, 4w), F.interpolate bilinear align_corners False"""
+    return F.interpolate(a[None], scale_factor=4, mode='bilinear', align_corners=False)[0]
+
+
 def up4(a):
     """nearest-cell upsample (..., h, w) -> (..., 4h, 4w)"""
     return a.repeat_interleave(4, -1).repeat_interleave(4, -2)
@@ -43,7 +53,8 @@ def candidates(t):
     v2 = C.fetch(vB, q2x, q2y, 'nearest')
     b1x, b1y = q1x + v1[0], q1y + v1[1]
     b2x, b2y = q2x + v2[0], q2y + v2[1]
-    a1x, a1y = x + .5 * vA[0], y + .5 * vA[1]
+    va = up_bilinear(vAq) if VARIANT == 'vq2' else vA
+    a1x, a1y = x + .5 * va[0], y + .5 * va[1]
     c = torch.cat((C.fetch(B, q1x, q1y), C.fetch(B, q2x, q2y), C.fetch(A, b1x, b1y), C.fetch(A, b2x, b2y),
                    C.fetch(A, a1x, a1y), A, B), 0)
     zs = torch.cat((zB, zA, C.fetch(zB, q1x, q1y, 'nearest'), C.fetch(zB, q2x, q2y, 'nearest'),
@@ -85,3 +96,67 @@ def all_inputs(t):
     cc = torch.cat((c, sc), 0)
     f = torch.cat((t['vB'], vA, z), 0)
     return cc, f, holes
+
+
+# ------------------------------------------------------------------ vq2 features: half of each cell's pixels
+import model as M          # noqa: E402
+
+
+def cb_mask(h, w, dev):
+    """checkerboard (x + y) even, in frame (or 4-aligned crop) coordinates"""
+    y, x = torch.meshgrid(torch.arange(h, device=dev), torch.arange(w, device=dev), indexing='ij')
+    return ((x + y) % 2 == 0).float()
+
+
+def pool4cb(x):
+    """mean over the 8 checkerboard pixels of each 4x4 cell (the shader samples only those)"""
+    m = cb_mask(x.shape[-2], x.shape[-1], x.device)
+    return F.avg_pool2d(x * m, 4) * 2
+
+
+def qfeat2_cb(c, f, holes):
+    """model.qfeat2 (nofull layout) with every per-pixel term pooled over the checkerboard pixels only; the vector
+    features (pool4 of vB / vA, their neighbour spreads) and the depth jump stay on all 16 pixels"""
+    cand = M.cand
+    d = lambda i, j: pool4cb((cand(c, i) - cand(c, j)).abs().mean(1, keepdim=True)) * 4  # noqa: E731
+    base = pool4cb(cand(c, M.I_WB1)) - .5
+    diffs = [d(k, M.I_WB1) for k in range(1, M.NC2)]
+    pairs = [d(M.I_WB2, M.I_WAB2), d(M.I_WA1, M.I_WAB1), d(M.I_A0, M.I_B0), d(M.I_SA, M.I_SB), d(M.I_SA1, M.I_SB1),
+             d(M.I_SAA, M.I_SB)]
+    pool4 = M.pool4
+    vB, vA = pool4(f[:, 0:2]), pool4(f[:, 2:4])
+    vec = [(vB / 32).clamp(-4, 4), (vA / 32).clamp(-4, 4), ((vB - vA).norm(dim=1, keepdim=True) / 16).clamp(0, 4),
+           (M.nbr_dis(vB) / 8).clamp(0, 4), (M.nbr_dis(vA) / 8).clamp(0, 4)]
+    z = f[:, 4:11]
+    zB, zBq1, zBq2, zAb1, zAb2, zAa1 = z[:, 0:1], z[:, 2:3], z[:, 3:4], z[:, 4:5], z[:, 5:6], z[:, 6:7]
+    zc = F.max_pool2d(zB, 4)
+    jump = ((F.max_pool2d(zc, 3, 1, 1) + F.max_pool2d(-zc, 3, 1, 1)) / 4).clamp(0, 2)
+    zr = M.zrel
+    dep = [jump, pool4cb(zr(zBq1, zAb1)), pool4cb(zr(zBq2, zAb2)), pool4cb(zr(zBq1, zAa1)), pool4cb(zr(zBq1, zBq2)),
+           pool4cb((zBq1 < -29).float()), pool4cb((zAb1 < -29).float()), pool4cb((zAa1 < -29).float())]
+    return torch.cat([base] + diffs + pairs + [pool4cb(holes)] + vec + dep, 1)
+
+
+class NetCB(M.Net2):
+    """Net2 (no refine) on qfeat2_cb"""
+    def forward(self, c, f, holes):
+        lg = self.core(qfeat2_cb(c, f, holes))
+        L = F.interpolate(lg, size=c.shape[-2:], mode='bilinear', align_corners=False)
+        for j in getattr(self, 'drop', ()):        # the runtime candidate mask (pc_out): channel off
+            L[:, j] = -1000
+        w = torch.softmax(L, 1)
+        out = sum(w[:, k:k + 1] * M.cand(c, k) for k in range(M.NC2))
+        return out, w
+
+
+def load_net(run):
+    """pcnet evaluate.load_net, NetCB for the vq2 runs"""
+    import evaluate as E
+    d = torch.load(f'{run}/net.pt', weights_only=False)
+    if d['args'].get('variant') != 'vq2':
+        return E.load_net(run)
+    a = d['args']
+    net = NetCB(a['c'], a['ce'], a['rh'], False).to(C.DEV)
+    net.load_state_dict(d['state']); net.eval()
+    net.v2, net.nofull = True, True
+    return net

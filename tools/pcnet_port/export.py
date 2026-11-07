@@ -16,7 +16,7 @@ def main():
     a = d['args']
     assert a.get('v2') and a.get('nofull') and a.get('norefine') and a['c'] == 12 and a['ce'] == 16, a
     w = {k: v.float().tolist() for k, v in d['state'].items()}
-    w['_meta'] = dict(run=str(run), sha256=hashlib.sha256(blob).hexdigest(), args={k: v for k, v in a.items()},
+    w['_meta'] = dict(variant=('vq2' if 'vq2' in str(run) else 'vq'), run=str(run), sha256=hashlib.sha256(blob).hexdigest(), args={k: v for k, v in a.items()},
                       params=sum(v.numel() for v in d['state'].values()))
     out.write_text(json.dumps(w, separators=(',', ':')) + '\n', newline='\n')
     print(out, w['_meta']['params'], w['_meta']['sha256'][:16])

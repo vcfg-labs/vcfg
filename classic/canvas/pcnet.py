@@ -36,13 +36,17 @@ EW, EH = QW // 2, QH // 2
 EN = EW * EH
 DECLS = GMV_DECLS + """declare float @llvm.rint.f32(float)
 declare float @llvm.log2.f32(float)
-declare i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32>,i32,i32,i32 immarg)
 """
-DECLS = DECLS.replace('declare i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32>,i32,i32,i32 immarg)\n', '', 1) \
-    if 'raw.buffer.load.i16' in __import__('emit').DECLS else DECLS
+# A's per-pixel vector for WA1 / a1: 'vq' nearest cell (blocky: squares on the console), 'vq2' bilinear between the
+# cell centres (tools/pcnet_port/vq.py VARIANT); the quarter features use the cell values in both
+def va_bilinear():
+    return weights().get('_meta', {}).get('variant', 'vq') == 'vq2'
+# candidates rounded to 8 bit as the training cache (q8) or not (saves ~6 VALU per channel; < 0.5/255 per candidate)
+Q8 = False
 NC = 12
 WEIGHTS = Path(__file__).resolve().parent / 'pcnet_weights.json'
 INF = float('inf')
+LOG2E = 1.4426950408889634
 
 # pool buffers of the net order (placed by build.place_pc): name -> (bytes, persistent)
 PC_BUFFERS = (
@@ -148,10 +152,10 @@ def _img_sample(k, t, u, v, mask=15):
 
 
 def _clean(k, v, scale):
-    """core.to_gpu: NaN / inf -> 0, clamp +-1024 (then the per-title scale, 1 on CUSA08519)"""
-    fin = k.compare('olt', k.fn('fabs', v), f(INF), 'float')
-    c = k.clampf(v, -1024, 1024)
-    return k.fm(k.sel(fin, c, f(0)), scale)
+    """clamp +-1024 (core.to_gpu), then the per-title scale (1 on CUSA08519): one v_med3 + one v_mul. Unlike to_gpu a
+    NaN becomes -1024 and +-inf +-1024 instead of 0 (min/max return the number); the console dumps (probe3,
+    mv_run1) never hold non-finite vectors, the CPU checks see none."""
+    return k.fm(k.clampf(v, -1024, 1024), scale)
 
 
 def _vel(k, s, px, py, scale):
@@ -179,6 +183,8 @@ def _near(k, q, n):
 
 
 def _q8(k, c):
+    if not Q8:
+        return c
     return k.fm(k.fn('floor', k.fa(k.fm(k.clampf(c, 0, 1), f(255)), f(.5))), f(1 / 255))
 
 
@@ -186,9 +192,15 @@ def _rgb(k, name, X, Y):
     """bilinear sample of 'a' / 'b' at pixel coordinate (X, Y), q8"""
     from emit import TEXTURES
     t = k.desc(TEXTURES[name], 8)
-    u = k.fm(k.fa(X, f(.5)), f(1 / FW))
-    v = k.fm(k.fa(Y, f(.5)), f(1 / FH))
+    u = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))           # one v_mad each
+    v = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
     c = _img_sample(k, t, u, v, 7)
+    return [_q8(k, k.channel(c, j)) for j in range(3)]
+
+
+def _rgb_uv(k, name, u, v):
+    from emit import TEXTURES
+    c = _img_sample(k, k.desc(TEXTURES[name], 8), u, v, 7)
     return [_q8(k, k.channel(c, j)) for j in range(3)]
 
 
@@ -218,9 +230,31 @@ def geometry(k, s, px, py, X, Y, vA, scale):
     q2x, q2y = k.fs(X, k.fm(v1x, f(.5))), k.fs(Y, k.fm(v1y, f(.5)))
     n2x, n2y = _near(k, q2x, FW), _near(k, q2y, FH)
     v2x, v2y = _vel(k, s, n2x, n2y, scale)
+    if va_bilinear():
+        vA = va_pixel(k, s, px, py, scale)
     g = dict(q1=(q1x, q1y), q2=(q2x, q2y), n1=(n1x, n1y), n2=(n2x, n2y), b1=(k.fa(q1x, v1x), k.fa(q1y, v1y)),
              b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)), a1=(k.fa(X, k.fm(vA[0], f(.5))), k.fa(Y, k.fm(vA[1], f(.5)))))
     return g
+
+
+def va_pixel(k, s, px, py, scale):
+    """A's vector at pixel p, bilinear between the cell centres (F.interpolate x4, align_corners False: source
+    (p + .5) / 4 - .5, clamped to the grid)"""
+    out = []
+    sx = k.fs(k.fm(k.fa(k.cf(px), f(.5)), f(.25)), f(.5))
+    sy = k.fs(k.fm(k.fa(k.cf(py), f(.5)), f(.25)), f(.5))
+    sx, sy = _mx(k, sx, f(0)), _mx(k, sy, f(0))
+    x0 = k.cast('fptosi', k.fn('floor', sx), 'float', 'i32')
+    y0 = k.cast('fptosi', k.fn('floor', sy), 'float', 'i32')
+    fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
+    x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
+    x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
+    v = [_vprev(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
+    for c in range(2):
+        out.append(k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
+                        k.fm(fy, k.fa(k.fm(gx, v[2][c]), k.fm(fx, v[3][c])))))
+    return out
 
 
 def depths(k, s, g):
@@ -242,8 +276,10 @@ STREAM = ('WB1', 'WB2', 'WAB2', 'WAB1', 'WA1', 'A0', 'B0', 'SA', 'SB', 'SAA')
 def stream(k, s, px, py, X, Y, g, sink):
     """sample the candidates in STREAM order, sink(name, rgb) after each"""
     from emit import TEXTURES
-    cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), k.fm(k.fa(X, f(.5)), f(1 / FW)),
-                     k.fm(k.fa(Y, f(.5)), f(1 / FH)))
+    u0 = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))
+    v0 = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+    cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), u0, v0)
+    # corrected_flow is in quarter cells: x 4 px, / W -> one v_mad per coordinate
     for n in STREAM:
         if n == 'WB1':
             c = _rgb(k, 'b', *g['q1'])
@@ -260,18 +296,19 @@ def stream(k, s, px, py, X, Y, g, sink):
         elif n == 'B0':
             c = _rgb_at(k, 'b', px, py)
         elif n in ('SA', 'SB'):
-            dx, dy = k.fm(k.channel(cf, 0), f(4)), k.fm(k.channel(cf, 1), f(4))
-            c = _rgb(k, 'a', k.fa(X, dx), k.fa(Y, dy)) if n == 'SA' else _rgb(k, 'b', k.fs(X, dx), k.fs(Y, dy))
+            sg = 4 if n == 'SA' else -4
+            c = _rgb_uv(k, 'a' if n == 'SA' else 'b', k.fa(k.fm(k.channel(cf, 0), f(sg / FW)), u0),
+                        k.fa(k.fm(k.channel(cf, 1), f(sg / FH)), v0))
         else:
-            ex, ey = k.fm(k.channel(cf, 2), f(4)), k.fm(k.channel(cf, 3), f(4))
-            c = _rgb(k, 'a', k.fs(X, ex), k.fs(Y, ey))
+            c = _rgb_uv(k, 'a', k.fa(k.fm(k.channel(cf, 2), f(-4 / FW)), u0), k.fa(k.fm(k.channel(cf, 3), f(-4 / FH)), v0))
         sink(n, c)
 
 
 def _vprev(k, s, cell, scale):
     d = _vdesc(k, s, 'vprev')
     b = k.op('shl', cell, 2)
-    return _clean(k, _ldh(k, d, b), scale), _clean(k, _ldh(k, d, k.op('add', b, 2)), scale)
+    del scale                      # pc_vcopy stored the cleaned, scaled vector
+    return _ldh(k, d, b), _ldh(k, d, k.op('add', b, 2))
 
 
 def _cell(k, x, y, dx, dy, w=QW, h=QH):
@@ -286,17 +323,66 @@ def _inside(k, x, y, dx, dy, w, h):
 
 
 # ------------------------------------------------------------------------------------------------------- passes
+TW, TH = 64, 4          # one wave = 64 x 4 pixels = 16 cells x 1 row of cells; lane = one pixel row of a cell
+TGX = FW // TW
+
+
+def _tile(k, s):
+    """lane l: cell column l % 16 of the tile, pixel row l // 16 of that cell; the lane walks the 4 pixels of its row.
+    Returns (pixel x of the row start, pixel y, cell index)"""
+    k.gx, k.gy = TGX * (FH // TH), 1
+    reset = k.read('reset_flag', 0)
+    k.e(f'  br i1 {k.compare("oeq", reset, f(0), "float")},label %work,label %exit')
+    k.e('work:')
+    tx, ty = k.op('urem', '%gx', TGX), k.op('udiv', '%gx', TGX)
+    c, r = k.op('and', '%tid', 15), k.op('lshr', '%tid', 4)
+    cx = k.op('add', k.op('shl', tx, 4), c)
+    px0 = k.op('shl', cx, 2)
+    py = k.op('add', k.op('shl', ty, 2), r)
+    i = k.op('add', k.op('mul', ty, QW), cx)
+    return px0, py, i
+
+
+def _lds_put(k, vals, j0):
+    """value j0 + j of lane l at LDS float 64 (j0 + j) + l"""
+    k.lds = True
+    k.lds_floats = max(getattr(k, 'lds_floats', 0), 64 * (j0 + len(vals)))
+    for j, v in enumerate(vals):
+        k.lds_store(k.op('add', '%tid', 64 * (j0 + j)), v)
+
+
+def _reduce_finish(k, ops):
+    """after _lds_put of len(ops) values: barrier, then the leader lanes 0..15 (row 0 of each cell) sum / max the 4 row
+    lanes l, l + 16, l + 32, l + 48 and continue; the others exit"""
+    k.barrier()
+    k.e(f'  br i1 {k.compare("ult", "%tid", 16)},label %red_lead,label %exit')
+    k.e('red_lead:')
+    out = []
+    for j, op in enumerate(ops):
+        acc = None
+        for d in (0, 16, 32, 48):
+            v = k.lds_load(k.op('add', '%tid', 64 * j + d))
+            acc = v if acc is None else (k.fa(acc, v) if op == 'add' else _mx(k, acc, v))
+        out.append(acc)
+    return out
+
+
+def _reduce(k, vals, ops):
+    _lds_put(k, vals, 0)
+    return _reduce_finish(k, ops)
+
+
 def pc_cell(k, s):
     scale = _setup(k, s)
-    i, x, y = _reset_gate(k, QW, QH)
+    px0, py, i = _tile(k, s)
 
     def body(it, a):
-        px = k.op('add', k.op('shl', x, 2), k.op('and', it, 3))
-        py = k.op('add', k.op('shl', y, 2), k.op('lshr', it, 2))
+        px = k.op('add', px0, it)
         vx, vy = _vel(k, s, px, py, scale)
         z = _lz(k, _zfull(k, s, px, py))
         return [k.fa(a[0], vx), k.fa(a[1], vy), _mx(k, a[2], z)]
-    sx, sy, zc = k.accumulate('px', 16, [f(0), f(0), f(-1e30)], body)
+    r = k.accumulate('px', 4, [f(0), f(0), f(-1e30)], body)
+    sx, sy, zc = _reduce(k, r, ['add', 'add', 'max'])
     kd = k.desc(s['gtable'] + 64)
     key = k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {kd},i32 {k.op("shl", i, 2)},i32 0,i32 0)')
     hole = k.sel(k.compare('eq', key, 0), f(1), f(0))
@@ -421,56 +507,53 @@ FEATS = 38
 
 
 def pc_feat(k, s):
+    """lane = pixel (16x4 tile, 4 cells): the pixel's 26 contributions (WB1 3, |c - WB1| 9, pairs 5, up-sampled hole
+    flags 2, zrel 4, sky 3), summed per cell through LDS; the leader lane of each cell adds the cell features and
+    runs l0 (qfeat2 order), relu -> h0"""
     W = weights()
     scale = _setup(k, s)
-    i, x, y = _reset_gate(k, QW, QH)
-    vA = _vprev(k, s, i, scale)
+    px0, py, i = _tile(k, s)
+    cx, cy = k.op('lshr', px0, 2), k.op('lshr', py, 2)
+    Y = k.cf(py)
+    vAc = None if va_bilinear() else _vprev(k, s, i, scale)     # vq2: per-pixel bilinear in geometry
     cs = _vdesc(k, s, 'cellstat')
-    # 3x3 hole flags (B bit 0, A bit 1 of cellstat.w; clamped = replicate), bit (3 r + c) / (9 + 3 r + c)
+    # hole flags of the 3 x 2 cells around this pixel row (columns cx-1..cx+1, rows by the row's bilinear pair)
+    iy = k.op('and', py, 3)
+    ty_ = k.fa(k.fm(k.cf(iy), f(.25)), f(.625))
+    oy = k.op('sub', k.cast('fptosi', k.fn('floor', ty_), 'float', 'i32'), 1)
+    fy = k.fs(ty_, k.fn('floor', ty_))
     hbits = '0'
-    for r, dy in enumerate((-1, 0, 1)):
-        for c, dx in enumerate((-1, 0, 1)):
-            w = _ldf(k, cs, k.op('add', k.op('shl', _cell(k, x, y, dx, dy), 4), 12))
-            wi = k.cast('fptosi', w, 'float', 'i32')          # hB + 2 hA, exact small integer
-            hbits = k.op('or', hbits, k.op('shl', k.op('and', wi, 1), 3 * r + c))
-            hbits = k.op('or', hbits, k.op('shl', k.op('and', k.op('lshr', wi, 1), 1), 9 + 3 * r + c))
+    for dy in (0, 1):
+        for dx in (-1, 0, 1):
+            n = _cell(k, cx, k.op('add', cy, oy), dx, dy)
+            wi = k.cast('fptosi', _ldf(k, cs, k.op('add', k.op('shl', n, 4), 12)), 'float', 'i32')
+            hbits = k.op('or', hbits, k.op('shl', wi, 2 * (3 * dy + dx + 1)))
 
-    def hole_up(it, bit0):
-        ix, iy = k.op('and', it, 3), k.op('lshr', it, 2)
+    def hole_up(ix, bit):
         tx = k.fa(k.fm(k.cf(ix), f(.25)), f(.625))
-        ty = k.fa(k.fm(k.cf(iy), f(.25)), f(.625))
-        cx = k.cast('fptosi', k.fn('floor', tx), 'float', 'i32')       # 0 or 1: left column of the pair
-        cy = k.cast('fptosi', k.fn('floor', ty), 'float', 'i32')
-        fx, fy = k.fs(tx, k.cf(cx)), k.fs(ty, k.cf(cy))
+        c0 = k.cast('fptosi', k.fn('floor', tx), 'float', 'i32')          # 0 or 1 = column cx-1+c0 of the pair
+        fx = k.fs(tx, k.cf(c0))
 
-        def h(cc, rr):
-            sh = k.op('add', k.op('add', k.op('mul', rr, 3), cc), bit0)
+        def h(dx, dy):
+            sh = k.op('add', k.op('shl', k.op('add', k.op('add', k.op('mul', dy, 3), c0), dx), 1), bit)
             return k.cf(k.op('and', k.op('lshr', hbits, sh), 1))
-        cx1, cy1 = k.op('add', cx, 1), k.op('add', cy, 1)
-        top = k.lerp(h(cx, cy), h(cx1, cy), fx)
-        bot = k.lerp(h(cx, cy1), h(cx1, cy1), fx)
-        return _q8(k, k.lerp(top, bot, fy))
-
-    w0, b0 = W['l0.weight'], W['l0.bias']
-    acc = [lit(b0[o]) for o in range(NC)]
-
-    def fold(j, v):
-        """l0: add feature j (qfeat2 order) to the 12 pre-activations"""
-        for o in range(NC):
-            acc[o] = k.fa(acc[o], k.fm(v, lit(w0[o][j][0][0])))
-
-    def pix(it):
-        px = k.op('add', k.op('shl', x, 2), k.op('and', it, 3))
-        py = k.op('add', k.op('shl', y, 2), k.op('lshr', it, 2))
-        return px, py, k.cf(px), k.cf(py)
-
-    # loop 1: colour features (sums over the 16 pixels): WB1 (3), |c - WB1| (9), pairs (5)
+        return _q8h(k, k.lerp(k.lerp(h(0, 0), h(1, 0), fx), k.lerp(h(0, 1), h(1, 1), fx), fy))
     D = ('WB2', 'WAB1', 'WAB2', 'WA1', 'A0', 'B0', 'SA', 'SB', 'SAA')
     P = {'WAB2': ('WB2', 0), 'WA1': ('WAB1', 1), 'B0': ('A0', 2), 'SB': ('SA', 3), 'SAA': ('SB', 4)}
 
+    cb = va_bilinear()          # vq2: the 8 checkerboard pixels of the cell, (x + y) even: 2 per row lane
+    npx = 2 if cb else 4
+
+    def pix(it):
+        if not cb:
+            return it, k.op('add', px0, it)
+        ix = k.op('add', k.op('and', py, 1), k.op('shl', it, 1))
+        return ix, k.op('add', px0, ix)
+
     def body_c(it, a):
-        px, py, X, Y = pix(it)
-        g = geometry(k, s, px, py, X, Y, vA, scale)
+        _, px = pix(it)
+        X = k.cf(px)
+        g = geometry(k, s, px, py, X, Y, vAc, scale)
         out = list(a)
         held = {}
 
@@ -489,50 +572,69 @@ def pc_feat(k, s):
                 held[n] = c
         stream(k, s, px, py, X, Y, g, sink)
         return out
-    S = k.accumulate('pxc', 16, [f(0)] * 17, body_c)
-    q16 = lambda v: k.fm(v, f(1 / 16))       # noqa: E731
-    q4 = lambda v: k.fm(v, f(.25))           # noqa: E731
-    for j in range(3):
-        fold(j, k.fs(q16(S[j]), f(.5)))
-    d9 = [q4(S[3 + j]) for j in range(9)]                  # WB2 WAB1 WAB2 WA1 A0 B0 SA SB SAA
-    for j, v in enumerate(d9[:8] + [d9[6], d9[7], d9[8]]):
-        fold(3 + j, v)
-    p5 = [q4(S[12 + j]) for j in range(5)]                 # WB2-WAB2 WA1-WAB1 A0-B0 SA-SB SAA-SB
-    for j, v in enumerate(p5[:4] + [p5[3], p5[4]]):
-        fold(14 + j, v)
+    _lds_put(k, k.accumulate('pxc', npx, [f(0)] * 17, body_c), 0)
 
-    # loop 2: hole flags (2) and depth cues (4 zrel, 3 sky)
     def body_z(it, a):
-        px, py, X, Y = pix(it)
-        g = geometry(k, s, px, py, X, Y, vA, scale)
+        ix, px = pix(it)
+        X = k.cf(px)
+        g = geometry(k, s, px, py, X, Y, vAc, scale)
         zq1, zq2, zab1, zab2, zaa1 = depths(k, s, g)
 
         def zrel(p_, q_):
             return k.clampf(k.fm(k.fs(p_, q_), f(.5)), -2, 2)
-        out = [k.fa(a[0], hole_up(it, 0)), k.fa(a[1], hole_up(it, 9))]
+        out = [k.fa(a[0], hole_up(ix, 0)), k.fa(a[1], hole_up(ix, 1))]
         for j, (p_, q_) in enumerate(((zq1, zab1), (zq2, zab2), (zq1, zaa1), (zq1, zq2))):
             out.append(k.fa(a[2 + j], zrel(p_, q_)))
         for j, zz in enumerate((zq1, zab1, zaa1)):
             out.append(k.fa(a[6 + j], k.sel(k.compare('olt', zz, f(-29), 'float'), f(1), f(0))))
         return out
-    Z = k.accumulate('pxz', 16, [f(0)] * 9, body_z)
-    hB, hA = q16(Z[0]), q16(Z[1])
+    _lds_put(k, k.accumulate('pxz', npx, [f(0)] * 9, body_z), 17)
+    S = _reduce_finish(k, ['add'] * 26)
+    # leader lane: per-cell features, l0
+    w0, b0 = W['l0.weight'], W['l0.bias']
+    acc = [lit(b0[o]) for o in range(NC)]
+
+    # qfeat2 (nofull) repeats 4 features (SA1 = SA, SB1 = SB diffs and pair, hole q twice): one MAC with the summed weight
+    DUP = {11: 9, 12: 10, 18: 17, 21: 20}
+
+    def fold(j, v):
+        if j in DUP:
+            return
+        for o in range(NC):
+            w = float(w0[o][j][0][0]) + sum(float(w0[o][d][0][0]) for d, t in DUP.items() if t == j)
+            acc[o] = k.fa(acc[o], k.fm(v, lit(w)))
+    q16 = lambda v: k.fm(v, f(1 / 8 if cb else 1 / 16))       # noqa: E731  (cell mean)
+    q4 = lambda v: k.fm(v, f(.5 if cb else .25))             # noqa: E731  (cell mean x 4)
+    for j in range(3):
+        fold(j, k.fs(q16(S[j]), f(.5)))
+    d9 = [q4(S[3 + j]) for j in range(9)]
+    for j, v in enumerate(d9[:8] + [d9[6], d9[7], d9[8]]):
+        fold(3 + j, v)
+    p5 = [q4(S[12 + j]) for j in range(5)]
+    for j, v in enumerate(p5[:4] + [p5[3], p5[4]]):
+        fold(14 + j, v)
+    hB, hA = q16(S[17]), q16(S[18])
     for j, v in enumerate((hB, hB, hA)):
         fold(20 + j, v)
-    # per-cell features
     vbx = _ldf(k, cs, k.op('shl', i, 4))
     vby = _ldf(k, cs, k.op('add', k.op('shl', i, 4), 4))
     nd = _vdesc(k, s, 'nbr')
     nb = [_ldh(k, nd, k.op('add', k.op('shl', i, 3), 2 * j)) for j in range(3)]
+    vAc = _vprev(k, s, i, scale)
     cellf = [k.clampf(k.fm(vbx, f(1 / 32)), -4, 4), k.clampf(k.fm(vby, f(1 / 32)), -4, 4),
-             k.clampf(k.fm(vA[0], f(1 / 32)), -4, 4), k.clampf(k.fm(vA[1], f(1 / 32)), -4, 4),
-             k.clampf(k.fm(_norm(k, vbx, vby, vA[0], vA[1]), f(1 / 16)), 0, 4)] + nb
-    cellf += [q16(Z[2 + j]) for j in range(4)] + [q16(Z[6 + j]) for j in range(3)]
+             k.clampf(k.fm(vAc[0], f(1 / 32)), -4, 4), k.clampf(k.fm(vAc[1], f(1 / 32)), -4, 4),
+             k.clampf(k.fm(_norm(k, vbx, vby, vAc[0], vAc[1]), f(1 / 16)), 0, 4)] + nb
+    cellf += [q16(S[19 + j]) for j in range(4)] + [q16(S[23 + j]) for j in range(3)]
     for j, v in enumerate(cellf):
         fold(23 + j, v)
     assert 23 + len(cellf) == FEATS
     for o in range(NC):
         act_st(k, s, 'h0', o, i, _relu(k, acc[o]))
+
+
+def _q8h(k, c):
+    """q8 of the up-sampled hole flags (exact multiples of 1/64: always as the training cache)"""
+    return k.fm(k.fn('floor', k.fa(k.fm(c, f(255)), f(.5))), f(1 / 255))
 
 
 def _dw(k, s, name, chans, x, y, w, h, dil, wt, bias):
@@ -637,7 +739,7 @@ def pc_l5(k, s):
     for t in range(3):
         dsc = _vdesc(k, s, f'lg{t}')
         for c in range(4):
-            _sth(k, dsc, k.op('add', k.op('shl', i, 3), 2 * c), L[4 * t + c])
+            _sth(k, dsc, k.op('add', k.op('shl', i, 3), 2 * c), k.fm(L[4 * t + c], f(LOG2E)))
 
 
 # candidate of each of the 12 net channels (nofull: SA1 = SA, SB1 = SB)
@@ -663,10 +765,16 @@ def pc_out(k, s):
     for t in range(3):
         c = _img_sample(k, k.desc(s['ptable'] + 32 * (t + 1), 8), u, v)
         L += [k.channel(c, j) for j in range(4)]
+    # runtime candidate mask (ptable flags.y, gmv_flags 5th field): bit 0 drops the unwarped A0 / B0, bit 1 WA1
+    pm = k.v(f'extractelement <4 x i32> {k.desc(s["ptable"])},i32 1')
+    off_s = k.compare('ne', k.op('and', pm, 1), 0)
+    off_a = k.compare('ne', k.op('and', pm, 2), 0)
+    for j, off in ((5, off_s), (6, off_s), (4, off_a)):
+        L[j] = k.sel(off, f(-1000), L[j])
     m = L[0]
     for l_ in L[1:]:
         m = _mx(k, m, l_)
-    w = [k.fn('exp2', k.fm(k.fs(l_, m), f(1.4426950408889634))) for l_ in L]
+    w = [k.fn('exp2', k.fs(l_, m)) for l_ in L]          # logits stored x log2(e) (pc_l5)
     tot = w[0]
     for w_ in w[1:]:
         tot = k.fa(tot, w_)
@@ -674,25 +782,32 @@ def pc_out(k, s):
     for wk, n in zip(w, CAND12):
         wn[n] = wk if n not in wn else k.fa(wn[n], wk)
     acc = [None] * 3
+    b0 = {}
 
     def sink(n, c):
+        if n == 'B0':
+            b0['c'] = c
         for j in range(3):
             t = k.fm(wn[n], c[j])
             acc[j] = t if acc[j] is None else k.fa(acc[j], t)
     stream(k, s, x, y, X, Y, geometry(k, s, x, y, X, Y, vA, scale), sink)
     inv = k.fn('amdgcn.rcp', tot)
-    rgb = [k.clampf(k.fm(v_, inv), 0, 1) for v_ in acc]
+    # guard: a non-finite blend (NaN / inf logits) shows B(p) instead of black (never taken on the CPU checks)
+    good = k.op('and', k.compare('ogt', tot, f(0), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
+    rgb = [k.sel(good, k.clampf(k.fm(v_, inv), 0, 1), bq) for v_, bq in zip(acc, b0['c'])]
     k.tstore('mid', x, y, k.vec(rgb + [f(1)]))
 
 
 def pc_vcopy(k, s):
-    _setup(k, s)
+    """vprev = B's vector at the cell centre, cleaned (NaN / inf -> 0, +-1024) and scaled, FP16 (exact for the FP16
+    game texel at scale 1): A's vector next frame"""
+    scale = _setup(k, s)
     i, x, y = k.init(QW, QH)
-    c = _img_load(k, k.desc(s['gtable'] + 32, 8), k.op('add', k.op('shl', x, 2), 2), k.op('add', k.op('shl', y, 2), 2), 3)
+    vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), 2), k.op('add', k.op('shl', y, 2), 2), scale)
     d = _vdesc(k, s, 'vprev')
     b = k.op('shl', i, 2)
-    _sth(k, d, b, k.channel(c, 0))
-    _sth(k, d, k.op('add', b, 2), k.channel(c, 1))
+    _sth(k, d, b, vx)
+    _sth(k, d, k.op('add', b, 2), vy)
 
 
 EMITTERS = {n: globals()[n] for n in PASSES}

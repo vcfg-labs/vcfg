@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import vq
+import os as _os
+vq.VARIANT = _os.environ.get('PC_VARIANT', 'vq')
 C = vq.C
 
 CACHE2 = Path('E:/ngfg/work/pcnet/cache2')

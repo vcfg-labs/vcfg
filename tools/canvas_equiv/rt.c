@@ -13,7 +13,7 @@ int _fltused = 0;
 __declspec(dllexport) u8 *g_pool;
 __declspec(dllexport) u64 g_pool_bytes;
 __declspec(dllexport) u32 g_table[1024];
-__declspec(dllexport) float norms[720];
+__declspec(dllexport) float norms[8192];
 __declspec(dllexport) u64 g_oob, g_oob_first;   /* count, (base<<32)|offset of the first */
 __declspec(dllexport) u64 g_loads, g_slds;
 
@@ -215,7 +215,7 @@ __declspec(dllexport) int rt_run(kernel_t k, u32 ngx, u32 ngy, int fibers)
     for (u32 gy = 0; gy < ngy && !status; gy++)
         for (u32 gx = 0; gx < ngx && !status; gx++) {
             u32 nan = 0x7FC00001u;
-            for (int i = 0; i < 720; i++) ((u32 *)norms)[i] = nan;
+            for (int i = 0; i < 8192; i++) ((u32 *)norms)[i] = nan;
             g_gx = gx; g_gy = gy;
             if (!fibers) {
                 for (u32 t = 0; t < 64; t++) k(g_table, gx, gy, t);

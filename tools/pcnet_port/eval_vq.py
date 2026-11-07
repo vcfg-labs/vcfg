@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import vq
+import os as _os
+vq.VARIANT = _os.environ.get('PC_VARIANT', 'vq')
 import core as C
 import evaluate as E
 import filt
@@ -14,13 +16,13 @@ import filt
 @torch.no_grad()
 def main():
     C.low_priority()
-    m2q, vqn = E.load_net(sys.argv[1]), E.load_net(sys.argv[2])
+    m2q, vqn = E.load_net(sys.argv[1]), vq.load_net(sys.argv[2])
     out = Path(sys.argv[3])
     keep = filt.decide(val=True)
     vb = sorted({b for (b, k) in keep})
     if '--limit' in sys.argv:
         vb = vb[:int(sys.argv[sys.argv.index('--limit') + 1])]
-    meths = ['GMV', 'm2q', 'm2q_vqin', 'vq']
+    meths = ['GMV', 'm2q', 'm2q_vqin', 'vq', 'vq_noAB', 'vq_noWA1']
     acc = {m: {} for m in meths}
     per = []
     q = queue.Queue(maxsize=2)
@@ -42,7 +44,10 @@ def main():
             c, z, sc, holes = E.all_cands(t)
             outs = {'GMV': C.gmv(t)[0], 'm2q': E.run_net(m2q, c, t, z, sc, holes)[0]}
             cc, f, hl = vq.all_inputs(t)
-            for n, net in (('m2q_vqin', m2q), ('vq', vqn)):
+            import copy
+            nab = copy.deepcopy(vqn); nab.drop = (5, 6)
+            nwa = copy.deepcopy(vqn); nwa.drop = (4,)
+            for n, net in (('m2q_vqin', m2q), ('vq', vqn), ('vq_noAB', nab), ('vq_noWA1', nwa)):
                 outs[n] = net(cc[None], f[None], hl[None])[0][0].clamp(0, 1)
             Mk = C.regions(t)
             allc = torch.cat((c, sc), 0)
