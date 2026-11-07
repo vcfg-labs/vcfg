@@ -7,7 +7,7 @@ at the cell centres in FP16 (what pc_vcopy stored the frame before), scale 1, zu
 Compared: h0 (after pc_feat), the 12 logits (after pc_l5), the middle frame (pc_out, float and UNORM8), pc_vcopy.
 Sources: --pc N (val triplets of the pcnet val split, N of them) and/or --probe (the 15 probe3 crops, console.py
 placement on a black 1080p canvas, vA := vB, depth A = PRE). Usage:
-  shader_check.py GEN_DIR WORK_DIR RUN_DIR [--pc N] [--probe] [--nan] [--out JSON]"""
+  shader_check.py GEN_DIR WORK_DIR RUN_DIR [--pc N] [--probe] [--nan] [--hud] [--out JSON]"""
 import ctypes, json, re, sys, time
 from pathlib import Path
 import numpy as np
@@ -70,7 +70,7 @@ class Kernels:
         gt, pt = d['CV_GTABLE'], d['CV_PTABLE']
         for j, n in enumerate(('GMV_KEY', 'GMV_VEC', 'GMV_MASK', 'GMV_STATS')):
             self.vsharp(gt + 64 + 16 * j, d[f'CV_{n}_OFFSET'], d[f'CV_{n}_BYTES'])
-        t[gt // 4:gt // 4 + 4] = [1, 1, np.float32(1.0).view(np.uint32), 0]
+        t[gt // 4:gt // 4 + 4] = [1, 1, np.float32(1.0).view(np.uint32), HUD_PACKED if HUD else 0]
         t[(gt + 128) // 4] = 4                                 # gmv flags 0 1 0 (f2596069), unused by the net
         t[(gt + 32) // 4] = TID['vel']
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
@@ -171,6 +171,8 @@ LOG2E = 1.4426950408889634   # pc_l5 stores the logits x log2(e)
 import os
 POISON = os.environ.get('PC_POISON') == '1'
 NAN = '--nan' in sys.argv
+HUD = '--hud' in sys.argv             # the console's hud file (216 904 112 circle): pc_out shows B inside it
+HUD_PACKED = 0x000e711b
 
 
 @torch.no_grad()
@@ -183,7 +185,10 @@ def torch_ref(net, t, rint=True):
     h0 = F.relu(net.l0(x))[0]
     L = net.core(x)[0]
     out, w = net(cc[None], f[None], hl[None])
-    return dict(h0=h0.cpu().numpy(), L=L.cpu().numpy(), mid=out[0].clamp(0, 1).cpu().numpy())
+    mid = out[0].clamp(0, 1)
+    if HUD:
+        mid = vq.hud_b(mid, t['B'])
+    return dict(h0=h0.cpu().numpy(), L=L.cpu().numpy(), mid=mid.cpu().numpy())
 
 
 def compare(sh, ref, inner=None):

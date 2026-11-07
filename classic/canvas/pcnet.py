@@ -793,8 +793,25 @@ def pc_out(k, s):
     inv = k.fn('amdgcn.rcp', tot)
     # guard: a non-finite blend (NaN / inf logits) shows B(p) instead of black (never taken on the CPU checks)
     good = k.op('and', k.compare('ogt', tot, f(0), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
-    rgb = [k.sel(good, k.clampf(k.fm(v_, inv), 0, 1), bq) for v_, bq in zip(acc, b0['c'])]
+    # hud file (gtable dword 3, v2.36 packing as gmv.hud236): inside the rectangle / circle B(p), as the gather does.
+    # The minimap turns with the camera, so A0 != B0 there and the net blends them (doubled icons) or warps it.
+    use_b = k.op('or', k.op('xor', good, 'true', 'i1'), _hud_file(k, s, x, y), 'i1')
+    rgb = [k.sel(use_b, bq, k.clampf(k.fm(v_, inv), 0, 1)) for v_, bq in zip(acc, b0['c'])]
     k.tstore('mid', x, y, k.vec(rgb + [f(1)]))
+
+
+def _hud_file(k, s, x, y):
+    """pixel (x, y) inside the hud file's rectangle (x0 y0 x1 y1) or circle (cx cy r, 4th byte 0), 8 px units; 0 = no
+    file (hud_protect 0 or none on the console) -> false"""
+    hudw = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
+    hb = [k.op('and', k.op('lshr', hudw, 8 * j), 255) for j in range(4)]
+    hx0, hy0, hx1, hy1 = [k.op('shl', v, 3) for v in hb]
+    inx = k.op('and', k.compare('uge', x, hx0), k.compare('ult', x, hx1), 'i1')
+    iny = k.op('and', k.compare('uge', y, hy0), k.compare('ult', y, hy1), 'i1')
+    cdx, cdy = k.op('sub', x, hx0), k.op('sub', y, hy0)
+    cin = k.compare('ule', k.op('add', k.op('mul', cdx, cdx), k.op('mul', cdy, cdy)), k.op('mul', hx1, hx1))
+    inside = k.v(f'select i1 {k.compare("eq", hy1, 0)},i1 {cin},i1 {k.op("and", inx, iny, "i1")}')
+    return k.op('and', inside, k.compare('ne', hudw, 0), 'i1')
 
 
 def pc_vcopy(k, s):

@@ -63,6 +63,12 @@ def candidates(t, variant=None):
     return c, C.lz(zs), vA
 
 
+def hud_b(out, B, cx=C.HUD_C[0], cy=C.HUD_C[1], r=C.HUD_R):
+    """pc_out with the console's hud file (circle cx cy r, 8 px units): B(p) inside the circle"""
+    x, y = C.grid(*out.shape[-2:])
+    return torch.where(((x - cx) ** 2 + (y - cy) ** 2 <= r * r)[None], B, out)
+
+
 def q8(x):
     return (x.clamp(0, 1) * 255 + .5).floor() / 255
 
