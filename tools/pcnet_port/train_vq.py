@@ -4,6 +4,8 @@ PC_ABPEN = mu > 0: + mu * mean over the crop of (w_A0 + w_B0) where both unwarpe
 outside the minimap circle (core.HUD_C, HUD_R + 8; the minimap turns with the camera, there the A0 / B0 blend is the best
 there is): the net may still take A0 / B0 where they are right (static HUD, static scene) but pays for them on moving
 content (the silhouette copies of 75670726 on the console, fast thin objects).
+PC_FAST = dir of prep_fast.py crops (final vq inputs, no delta): each batch sample is a fast crop with probability
+PC_FAST_FRAC (default .4); PC_INIT = run dir to start from (its net.pt); PC_ITERS, PC_LR override the recipe's 40000 / 2e-3.
 Usage: train_vq.py DELTA_DIR RUN_DIR"""
 import json, random, sys, time
 from pathlib import Path
@@ -18,8 +20,12 @@ DELTA, OUT = Path(sys.argv[1]), Path(sys.argv[2])
 import os
 VARIANT = os.environ.get('PC_VARIANT', 'vq')
 ABPEN = float(os.environ.get('PC_ABPEN', '0'))
-ARGS = dict(tag=VARIANT, variant=VARIANT, abpen=ABPEN, iters=40000, c=12, ce=16, rh=6, norefine=True, bs=12, lr=0.002, seed=0, v2=True, nofull=True,
-            lam=0.01, delta=str(DELTA))
+FAST = os.environ.get('PC_FAST', '')
+FAST_FRAC = float(os.environ.get('PC_FAST_FRAC', '0.4')) if FAST else 0.0
+INIT = os.environ.get('PC_INIT', '')
+ARGS = dict(tag=VARIANT, variant=VARIANT, abpen=ABPEN, iters=int(os.environ.get('PC_ITERS', '40000')), c=12, ce=16, rh=6,
+            norefine=True, bs=12, lr=float(os.environ.get('PC_LR', '0.002')), seed=int(os.environ.get('PC_SEED', '0')),
+            v2=True, nofull=True, lam=0.01, delta=str(DELTA), fast=FAST, fast_frac=FAST_FRAC, init=INIT)
 
 
 class Pool(T.Pool):
@@ -49,6 +55,23 @@ class Pool(T.Pool):
         return np.stack(us), np.stack(fs), xy
 
 
+class FastPool(Pool):
+    """prep_fast.py crops: already the vq inputs; kept = every crop (prep_fast filtered the triplets)"""
+    def load(self, n):
+        u = np.load(Path(FAST) / f'{n}.npy')
+        f = np.load(Path(FAST) / f'{n}_f.npy')
+        meta = json.loads((Path(FAST) / f'{n}.json').read_text())
+        return (u, f, [(m['x0'], m['y0']) for m in meta])
+
+
+def mixed_batch(pool, fpool, bs):
+    """bs samples, each from the fast pool with probability FAST_FRAC"""
+    nf = sum(random.random() < FAST_FRAC for _ in range(bs)) if fpool else 0
+    parts = [p.batch(n) for p, n in ((pool, bs - nf), (fpool, nf)) if n]
+    return (np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]),
+            [xy for p in parts for xy in p[2]])
+
+
 def hud_mask(xy, s, flip):
     """(bs, 1, s, s) minimap circle (+8 px) of the crops, flipped with them"""
     yy, xx = torch.meshgrid(torch.arange(s, device=C.DEV), torch.arange(s, device=C.DEV), indexing='ij')
@@ -73,13 +96,24 @@ def main():
     names = sorted({b for (b, k), v in keep.items() if v and (T.CACHE / f'{b}.npy').exists()})
     log(f'{a} train bursts {len(names)} kept triplets {sum(keep.values())}')
     pool = Pool(names, keep)
+    fpool = None
+    if FAST:
+        fnames = sorted(p.stem for p in Path(FAST).glob('*.json'))
+        import filt
+        vb = {b for (b, k) in filt.decide(val=True)}
+        assert not (set(fnames) & vb) and not (set(names) & vb), 'val burst in the train crops'
+        fpool = FastPool(fnames, {})
+        log(f'fast crops: bursts {len(fnames)} frac {FAST_FRAC}')
     net = (vq.NetCB if VARIANT == 'vq2' else M.Net2)(a['c'], a['ce'], a['rh'], not a['norefine']).to(C.DEV)
     log(f'cost {json.dumps(net.cost())}')
+    if INIT:
+        net.load_state_dict(torch.load(Path(INIT) / 'net.pt', weights_only=False)['state'])
+        log(f'init from {INIT}')
     opt = torch.optim.AdamW(net.parameters(), a['lr'], weight_decay=1e-4)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a['lr'], total_steps=a['iters'], pct_start=.05)
     t0, acc = time.time(), []
     for it in range(a['iters']):
-        u, f, xy = pool.batch(a['bs'])
+        u, f, xy = mixed_batch(pool, fpool, a['bs'])
         flip = torch.rand(a['bs'], device=C.DEV) < .5
         c, g, f, hl = T.to_dev(u, f, flip)
         c = torch.cat((c[:, :27], c[:, 21:27], c[:, 33:36]), 1)
