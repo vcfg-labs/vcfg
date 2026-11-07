@@ -20,7 +20,7 @@ def main():
     t = C.triplet(g, k)
     c, z, sc, holes = E.all_cands(t)
     o_m = E.run_net(m2q, c, t, z, sc, holes)[0]
-    cc, f, hl = vq.all_inputs(t)
+    cc, f, hl = vq.all_inputs(t, vqn.variant)       # the net's own inputs (vq2: bilinear WA1)
     o_v, w = vqn(cc[None], f[None], hl[None])
     o_v, w = o_v[0].clamp(0, 1), w[0]
     o_g = C.gmv(t)[0]

@@ -40,8 +40,8 @@ def quarter_a(t):
     return vAq, zAn
 
 
-def candidates(t):
-    """core.candidates with A's vector / depth from the quarter grid (see the module doc)"""
+def candidates(t, variant=None):
+    """core.candidates with A's vector / depth from the quarter grid (see the module doc); variant None = VARIANT"""
     x, y = C.grid()
     A, B, vB = t['A'], t['B'], t['vB']
     vAq, zAn = quarter_a(t)
@@ -53,7 +53,7 @@ def candidates(t):
     v2 = C.fetch(vB, q2x, q2y, 'nearest')
     b1x, b1y = q1x + v1[0], q1y + v1[1]
     b2x, b2y = q2x + v2[0], q2y + v2[1]
-    va = up_bilinear(vAq) if VARIANT == 'vq2' else vA
+    va = up_bilinear(vAq) if (variant or VARIANT) == 'vq2' else vA
     a1x, a1y = x + .5 * va[0], y + .5 * va[1]
     c = torch.cat((C.fetch(B, q1x, q1y), C.fetch(B, q2x, q2y), C.fetch(A, b1x, b1y), C.fetch(A, b2x, b2y),
                    C.fetch(A, a1x, a1y), A, B), 0)
@@ -85,11 +85,11 @@ class rint_nearest:
         C.fetch = self.orig
 
 
-def all_inputs(t):
+def all_inputs(t, variant=None):
     """the net's inputs as evaluate.py feeds m2q (8-bit candidates / holes, float f), vq definitions:
     c (36, H, W), f (11, H, W), holes (3, H, W) in the m2q (nofull) layout. A's splat (SAA, hole A) uses A's cell
     vectors in FP16 as the console stores them (the training cache2 had them in FP32: < 1e-3 relative)"""
-    c, z, vA = candidates(t)
+    c, z, vA = candidates(t, variant)
     sc, holes = C.splat_cands(dict(t, vA=t['vA'].half().float()), full=False)
     c, sc, holes = q8(c), q8(sc), q8(holes)
     # nofull: SA1 / SB1 = SA / SB, hole flags (q, q, a); splat_cands(full=False) already duplicates them
@@ -150,13 +150,17 @@ class NetCB(M.Net2):
 
 
 def load_net(run):
-    """pcnet evaluate.load_net, NetCB for the vq2 runs"""
+    """pcnet evaluate.load_net, NetCB for the vq2 runs; net.variant = the inputs it was trained on (pass it to
+    all_inputs: a vq2 net fed the 'vq' inputs gets WA1 from the nearest cell)"""
     import evaluate as E
     d = torch.load(f'{run}/net.pt', weights_only=False)
-    if d['args'].get('variant') != 'vq2':
-        return E.load_net(run)
     a = d['args']
+    if a.get('variant') != 'vq2':
+        net = E.load_net(run)
+        net.variant = a.get('variant', 'vq')
+        return net
     net = NetCB(a['c'], a['ce'], a['rh'], False).to(C.DEV)
     net.load_state_dict(d['state']); net.eval()
     net.v2, net.nofull = True, True
+    net.variant = 'vq2'
     return net

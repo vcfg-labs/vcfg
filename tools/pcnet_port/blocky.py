@@ -41,12 +41,16 @@ def main():
         t = C.triplet(g, k)
         c, z, sc, holes = E.all_cands(t)
         outs = {'truth': t['G'], 'GMV': C.gmv(t)[0]}
-        cc, f, hl = vq.all_inputs(t)
+        inp = {}
         for name, net in nets.items():
-            if getattr(net, 'vq', None) is None:
-                pass
-            outs[name] = net(cc[None], f[None], hl[None])[0][0].clamp(0, 1) if name != 'net0' else \
-                E.run_net(net, c, t, z, sc, holes)[0]
+            if name == 'net0':
+                outs[name] = E.run_net(net, c, t, z, sc, holes)[0]
+                continue
+            v = net.variant              # each net on the inputs it was trained on (vq2: bilinear WA1)
+            if v not in inp:
+                inp[v] = vq.all_inputs(t, v)
+            cc, f, hl = inp[v]
+            outs[name] = net(cc[None], f[None], hl[None])[0][0].clamp(0, 1)
         err = {m: F.avg_pool2d((o - t['G']).abs().mean(0)[None, None], 4)[0, 0] for m, o in outs.items()}
         ok = (err['net0'] < 12 / 255) & (err['GMV'] < 12 / 255)
         line = [b, k]

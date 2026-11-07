@@ -43,7 +43,7 @@ def main():
             t = C.triplet(g, k)
             c, z, sc, holes = E.all_cands(t)
             outs = {'GMV': C.gmv(t)[0], 'm2q': E.run_net(m2q, c, t, z, sc, holes)[0]}
-            cc, f, hl = vq.all_inputs(t)
+            cc, f, hl = vq.all_inputs(t, vqn.variant)     # the vq net's own inputs
             import copy
             nab = copy.deepcopy(vqn); nab.drop = (5, 6)
             nwa = copy.deepcopy(vqn); nwa.drop = (4,)

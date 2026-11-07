@@ -177,7 +177,7 @@ def torch_ref(net, t, rint=True):
     if rint:
         with vq.rint_nearest():
             return torch_ref(net, t, False)
-    cc, f, hl = vq.all_inputs(t)
+    cc, f, hl = vq.all_inputs(t, net.variant)
     x = (vq.qfeat2_cb if isinstance(net, vq.NetCB) else M.qfeat2)(cc[None], f[None], hl[None])
     h0 = F.relu(net.l0(x))[0]
     L = net.core(x)[0]
