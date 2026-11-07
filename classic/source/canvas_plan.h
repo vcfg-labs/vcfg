@@ -326,6 +326,6 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "pc_d3", cv_pc_d3, 10752u, 0x002c0188u, 0x00000184u, 507u, 1u, 232704u },
     { "pc_l5a", cv_pc_l5a, 2304u, 0x002c0084u, 0x00000184u, 2025u, 1u, 243456u },
     { "pc_l5", cv_pc_l5, 7680u, 0x002c0106u, 0x00000184u, 2025u, 1u, 245760u },
-    { "pc_out", cv_pc_out, 2048u, 0x002c020cu, 0x00000184u, 32400u, 1u, 253440u },
+    { "pc_out", cv_pc_out, 2048u, 0x002c024cu, 0x00000184u, 32400u, 1u, 253440u },
     { "pc_vcopy", cv_pc_vcopy, 512u, 0x002c0081u, 0x00000184u, 2025u, 1u, 255488u },
 };

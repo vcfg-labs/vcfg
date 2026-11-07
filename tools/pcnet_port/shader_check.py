@@ -71,7 +71,7 @@ class Kernels:
         for j, n in enumerate(('GMV_KEY', 'GMV_VEC', 'GMV_MASK', 'GMV_STATS')):
             self.vsharp(gt + 64 + 16 * j, d[f'CV_{n}_OFFSET'], d[f'CV_{n}_BYTES'])
         t[gt // 4:gt // 4 + 4] = [1, 1, np.float32(1.0).view(np.uint32), HUD_PACKED if HUD else 0]
-        t[(gt + 128) // 4] = 4                                 # gmv flags 0 1 0 (f2596069), unused by the net
+        t[(gt + 128) // 4] = GFLAGS                            # gmv flags word (pc_out: bit 3 hud236 gates the hud file)
         t[(gt + 32) // 4] = TID['vel']
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
         t[d['CV_ZTEX'] // 4] = TID['z']
@@ -173,6 +173,8 @@ POISON = os.environ.get('PC_POISON') == '1'
 NAN = '--nan' in sys.argv
 HUD = '--hud' in sys.argv             # the console's hud file (216 904 112 circle): pc_out shows B inside it
 HUD_PACKED = 0x000e711b
+GFLAGS = int(os.environ.get('PC_GFLAGS', '12' if HUD else '4'))   # 12 = guards + hud236 on; 4 = f2596069 '0 1 0'
+DUMP = os.environ.get('PC_DUMP')     # directory: save the shaders' middle frame of every source as <tag>.npy
 
 
 @torch.no_grad()
@@ -186,7 +188,7 @@ def torch_ref(net, t, rint=True):
     L = net.core(x)[0]
     out, w = net(cc[None], f[None], hl[None])
     mid = out[0].clamp(0, 1)
-    if HUD:
+    if HUD and GFLAGS & 8:
         mid = vq.hud_b(mid, t['B'])
     return dict(h0=h0.cpu().numpy(), L=L.cpu().numpy(), mid=mid.cpu().numpy())
 
@@ -243,6 +245,9 @@ def main():
             vB[0, ys, xs] = fix; vB[1, ys, xs] = 0
             t = dict(t, vB=vB)
         sh = K.frame(*a)
+        if DUMP:
+            Path(DUMP).mkdir(parents=True, exist_ok=True)
+            np.save(Path(DUMP) / (tag.replace(':', '_') + '.npy'), sh['mid'])
         ref = torch_ref(net, t)
         r = dict(src=tag, **compare(sh, ref, inner), sec=round(time.time() - t0, 1))
         # the same against torch with grid_sample's own nearest rule (pcnet core.fetch, as in training / eval)
