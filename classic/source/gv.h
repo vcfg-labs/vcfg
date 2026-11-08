@@ -47,6 +47,9 @@ void gv_zfg_invalid(void);
 int  gv_mvfg_on(void);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
+// canvas build, IO thread: 1 = the canvas cannot use a depth / velocity target now (FG off, canvas stopped), the
+// scanner makes no frame-generator scans; 0 = scan again
+void gv_probe_idle(int idle);
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);

@@ -65,7 +65,15 @@ static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
 static uint32_t cv_last_dt, cv_last_handle;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
-static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;
+static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;   /* cv_fault: 1 native for the session, 2 submit
+                                                                       failure, retry pending (canvas_setup) */
+/* Why the canvas shows native frames (review item 7): scanout format / size / pitch changed after activation or the
+   pool is not ready (one line per episode, again every 30 s, one line when it runs again); frames skipped while the
+   previous canvas frame is still on the GPU (gpu_busy_skips in PASSES, a frame stuck for 90 frames is logged once);
+   submit failures (retry after 2 / 4 / 8 s, at most CV_RETRY_MAX times, only when the failed frame finished). */
+#define CV_RETRY_MAX 3u
+static uint32_t cv_stop_why, cv_stop_n, cv_stop_seq, cv_busy_skips, cv_busy_run, cv_retries;
+static uint64_t cv_stop_t, cv_fault_t;
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
@@ -235,9 +243,51 @@ static void canvas_close(void)
     cv_ctl = NULL;
 }
 
+static const char *canvas_stop_name(uint32_t why)
+{
+    return why == 1u ? "scanout format or size changed" : why == 2u ? "scanout pitch changed" : "canvas pool not ready";
+}
+
+/* one log line per stop episode, again at most every 30 s while it lasts (submit thread) */
+static void canvas_stop_note(uint32_t why, uint32_t pitch)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    if (why != cv_stop_why) { cv_stop_n = 0; cv_stop_seq = cv_last_seq + 1u; }
+    cv_stop_n++;
+    if (why != cv_stop_why || now - cv_stop_t >= 30000000u) {
+        lg("CANVAS: native frames since seq %u: %s (scanout %ux%u dfmt %u fmt 0x%x pitch %u neo %d; the canvas needs "
+           "1920x1080 dfmt 10, or dfmt 9 fmt 0x88000000 with canvas_10bit), %u frames so far\n", cv_stop_seq,
+           canvas_stop_name(why), (unsigned)g_bw, (unsigned)g_bh, (unsigned)g_t_dfmt, (unsigned)g_cv_scanout_fmt, pitch,
+           (int)g_is_neo, cv_stop_n);
+        cv_stop_why = why;
+        cv_stop_t = now;
+    }
+}
+
+/* submit failure (cv_fault 2): after 2 / 4 / 8 s run again if the failed canvas frame finished on the GPU (its label
+   arrived: nothing of ours is left in the ring), else native for the session */
+static void canvas_retry_check(void)
+{
+    if (sceKernelGetProcessTime() - cv_fault_t < (2000000ull << cv_retries)) return;
+    uint32_t ps = cv_pending_seq;
+    if (!ps || (cv_label && *cv_label == ps)) {
+        cv_retries++;
+        cv_fault = 0;
+        canvas_invalidate();
+        lg("CANVAS: retry %u/%u after the submit failure (the failed canvas frame finished on the GPU)\n", cv_retries,
+           CV_RETRY_MAX);
+    } else {
+        cv_fault = 1;
+        lg("CANVAS: no retry after the submit failure (the failed canvas frame seq %u never finished on the GPU): native "
+           "only for this session\n", ps);
+    }
+}
+
 static int canvas_setup(void)
 {
-    if (cv_fault || !g_work || g_work != g_pre_work || g_pre_work_sz != CV_POOL_BYTES) return 0;
+    if (cv_fault == 2) canvas_retry_check();
+    if (cv_fault) return 0;
+    if (!g_work || g_work != g_pre_work || g_pre_work_sz != CV_POOL_BYTES) { canvas_stop_note(3u, 0); return 0; }
     if (g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES > CV_LIMIT) {
         lg("CANVAS: allocation exceeds budget, native only\n");
         cv_fault = 1;
@@ -374,9 +424,9 @@ static void canvas_harvest(void)
     double scale = (double)cv_rate * cv_samples;
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
-    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
+    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u gpu_busy_skips %u\n",
        total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
-       (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies);
+       (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies, cv_busy_skips);
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
@@ -406,7 +456,7 @@ static void canvas_harvest(void)
         lg("NET pass: %s\n", line);
     }
     memset(cv_pass_ticks, 0, sizeof(cv_pass_ticks));
-    cv_samples = cv_copies = 0;
+    cv_samples = cv_copies = cv_busy_skips = 0;
     cv_fence_ticks = 0;
 }
 
@@ -415,11 +465,25 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                                     int32_t handle, uint32_t mid_index, const uint32_t *tail)
 {
     uint32_t dfmt = __atomic_load_n(&g_t_dfmt, __ATOMIC_ACQUIRE), sfmt = __atomic_load_n(&g_cv_scanout_fmt, __ATOMIC_ACQUIRE);
-    if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(dfmt, sfmt) ||
-        pitch < 1920u || g_is_neo || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
-        !canvas_setup()) return 0;
+    if (!seq || !B || !mid || B == mid) return 0;
+    if (g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(dfmt, sfmt) || pitch < 1920u || g_is_neo) {
+        if (!__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) canvas_stop_note(pitch < 1920u ? 2u : 1u, pitch);
+        return 0;
+    }
+    if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !canvas_setup()) return 0;
+    if (cv_stop_why) {
+        lg("CANVAS: running again after %u native frames (%s)\n", cv_stop_n, canvas_stop_name(cv_stop_why));
+        cv_stop_why = 0;
+    }
     canvas_harvest();
-    if (cv_pending_seq) return 0;
+    if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
+        cv_busy_skips++;
+        if (++cv_busy_run == 90u)
+            lg("CANVAS: canvas frame seq %u still on the GPU after %u frames: native frames until it finishes\n",
+               cv_pending_seq, cv_busy_run);
+        return 0;
+    }
+    cv_busy_run = 0;
     uint8_t *page = cv_ctl + slot * CV_SLOT_BYTES;
     uint32_t *t = (uint32_t *)page;
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
@@ -633,9 +697,24 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
 
 static void canvas_submit_error(int32_t status)
 {
-    lg("CANVAS: submit failed 0x%08x, native only\n", (unsigned)status);
-    cv_fault = 1;
-    /* An ambiguous API failure can leave work in the ring. Keep its allocation. */
+    static uint32_t errs;
+    errs++;
+    /* An ambiguous API failure can leave work in the ring. Keep its allocation. A retry (canvas_retry_check) only
+       after the failed canvas frame finished on the GPU, at most CV_RETRY_MAX times per session. */
+    if (cv_fault == 1) {   /* already native for the session: the log at most every 300 failures */
+        if (errs % 300u == 1u) lg("CANVAS: submit failed 0x%08x, native only (%u failures)\n", (unsigned)status, errs);
+    } else if (cv_fault == 2) {   /* another failure while the retry waits: wait again, quietly */
+        cv_fault_t = sceKernelGetProcessTime();
+    } else if (cv_retries < CV_RETRY_MAX) {
+        lg("CANVAS: submit failed 0x%08x, native until a retry in %u s (if the canvas frame finishes on the GPU)\n",
+           (unsigned)status, (unsigned)(2u << cv_retries));
+        cv_fault = 2;
+        cv_fault_t = sceKernelGetProcessTime();
+    } else {
+        lg("CANVAS: submit failed 0x%08x, native only\n", (unsigned)status);
+        lg("CANVAS: no retry after the submit failure (%u retries used): native only for this session\n", cv_retries);
+        cv_fault = 1;
+    }
     canvas_invalidate();
 }
 
