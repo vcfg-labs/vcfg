@@ -13,7 +13,10 @@ test_lowmem_valve.py, with g_canvas_mode = 1 and the real canvas constants.
 3. CUSA05571: a real shortage after the reserve (arena shave) still refuses with CANVAS LOWMEM.
 4. Real boot traces (tools/tests/real_traces.json) in canvas mode: CUSA13323 and CUSA10249 on the base PS4 leave far
    less DirectMemory than the canvas needs; the CUSA11456 base PS4 trace (same family, same pool size) is not tight and
-   keeps the canvas. CUSA10249 stays refused by its 2_10_10_10 scanout (CANVAS FORMAT).
+   keeps the canvas. CUSA10249 (2_10_10_10 scanout, allowed by default for this exact title) is tight like the
+   8888 case: the classic fallback; with /data/bb_probe/canvas_10bit '0' it stays refused (CANVAS FORMAT).
+7. canvas_10bit (canvas_live.h): a 2_10_10_10 scanout (dfmt 9) is opt-in (file /data/bb_probe/canvas_10bit, default
+   the exact title CUSA10249), only 1920x1080 on the base PS4 and not HDR10 PQ; dfmt 10 as before.
 5. Memory tight at frame 120 (was: CANVAS LOWMEM, the game ran with no frame generation): the check falls back to the
    classic (2.36) activation instead of refusing. CUSA13323 on its base PS4 trace gets what 2.36 had on the console
    (arena shave 0x800000, "activated at frame 120 (base=15, extra=1)", work memory garlic): one generated-frame buffer
@@ -102,7 +105,8 @@ static void canvas_boot_reset(size_t dm, const char *tid)
     g_cv_boot_reserve_n = 0; g_cv_reserve_off = 0;
     g_cfg.audio_fix = strcmp(tid, "CUSA10249") == 0 ? 1 : 0;
     g_cfg.shave_mode = (strcmp(tid, "CUSA13323") == 0 || strcmp(tid, "CUSA11456") == 0) ? 2 : 0;   // cfg_apply_title_defaults (CUSA11456 family)
-    g_t_dfmt = 10;
+    g_t_dfmt = 10; g_is_neo = 0;
+    g_cv_10bit = 0; g_cv_scanout_pq = 0;
     g_safe_done = 0; g_safe_active = 0; g_last_safe_refuse[0] = 0;
     g_pbuf = NULL; g_pcopy_avail = 0;
     g_bw = 1920; g_bh = 1080; g_pitch = 1920;
@@ -297,6 +301,7 @@ static void test_real_traces_canvas(void)
            dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_shave_n, g_mem_tight, canvas_need());
     ASSERT(g_mem_tight == 1 && dm_avail(0x10000u) + g_pre_size < canvas_need());
     g_t_dfmt = 9;   // scanout 0x88000000 (2_10_10_10) at frame 120
+    g_cv_10bit = cv_10bit_decide("0\n", g_title_id);   // canvas_10bit '0': off for every title
     safe_try_activate(1u);
     ASSERT(refused("CANVAS FORMAT"));
     ASSERT(g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);   // FORMAT is checked first: no classic fallback here
@@ -304,6 +309,85 @@ static void test_real_traces_canvas(void)
     safe_try_activate(1u);
     printf("CUSA10249 (8888 scanout) canvas mode, frame 120: %s\n", g_last_safe_refuse[0] ? g_last_safe_refuse : "classic activated");
     ASSERT(fell_back_to_classic());
+    const char *r8888 = refused("NO DISPLAY MEM") ? "NO DISPLAY MEM" : g_last_safe_refuse;
+
+    // the same trace with its real 2_10_10_10 scanout and the default canvas_10bit (no file: exact title CUSA10249)
+    replay_CUSA10249_0x137200000();
+    g_t_dfmt = 9;
+    g_cv_10bit = cv_10bit_decide(NULL, g_title_id);
+    ASSERT(g_cv_10bit == 1);
+    safe_try_activate(1u);
+    printf("CUSA10249 (2_10_10_10 scanout, canvas_10bit default) canvas mode, frame 120: %s, free 0x%zx, canvas needs 0x%zx "
+           "(short by 0x%zx)\n", g_last_safe_refuse[0] ? g_last_safe_refuse : "classic activated", dm_avail(0x10000u),
+           canvas_need(), canvas_need() - dm_avail(0x10000u) - g_pre_size);
+    ASSERT(!refused("CANVAS FORMAT"));
+    ASSERT(fell_back_to_classic());                        // memory tight: the canvas never gets its pool here
+    ASSERT(g_pre_work_sz != CV_POOL_BYTES);
+    ASSERT(strcmp(g_last_safe_refuse, r8888) == 0);        // as the 8888 scanout on the same memory
+}
+
+// canvas_10bit (canvas_live.h): the 2_10_10_10 scanout (dfmt 9) is opt-in, dfmt 10 as before.
+static void test_tenbit(void)
+{
+    // the decision from /data/bb_probe/canvas_10bit (NULL: no file)
+    ASSERT(cv_10bit_decide(NULL, "CUSA10249") == 1);
+    ASSERT(cv_10bit_decide(NULL, "CUSA04529") == 0);       // same family, not the exact title id
+    ASSERT(cv_10bit_decide(NULL, "CUSA102490") == 0 && cv_10bit_decide(NULL, "CUSA1024") == 0);
+    ASSERT(cv_10bit_decide(NULL, "CUSA05571") == 0 && cv_10bit_decide(NULL, "") == 0);
+    ASSERT(cv_10bit_decide("0", "CUSA10249") == 0 && cv_10bit_decide("0\n", "CUSA05571") == 0);
+    ASSERT(cv_10bit_decide("", "CUSA05571") == 1 && cv_10bit_decide(" \r\n", "CUSA05571") == 1);   // empty file: all
+    ASSERT(cv_10bit_decide("1", "CUSA05571") == 1 && cv_10bit_decide("*\n", "CUSA00411") == 1);
+    ASSERT(cv_10bit_decide("CUSA05571 CUSA00411\n", "CUSA00411") == 1);
+    ASSERT(cv_10bit_decide("CUSA05571,CUSA00411", "CUSA05571") == 1);
+    ASSERT(cv_10bit_decide("CUSA05571\n", "CUSA10249") == 0);   // a list replaces the default
+    ASSERT(cv_10bit_decide("CUSA055711", "CUSA05571") == 0 && cv_10bit_decide("CUSA0557", "CUSA05571") == 0);
+    ASSERT(cv_10bit_decide("10", "CUSA05571") == 0);
+
+    // the data-format gate (safe_try_activate and canvas_build_locked)
+    g_cv_10bit = 0; g_cv_scanout_pq = 0;
+    ASSERT(cv_dfmt_ok(10u) && !cv_dfmt_ok(9u) && !cv_dfmt_ok(0u));
+    g_cv_10bit = 1;
+    ASSERT(cv_dfmt_ok(10u) && cv_dfmt_ok(9u) && !cv_dfmt_ok(0u) && !cv_dfmt_ok(16u));
+    g_cv_scanout_pq = 1;   // HDR10 PQ 0x88740000: refused (the net is trained on sRGB)
+    ASSERT(cv_dfmt_ok(10u) && !cv_dfmt_ok(9u));
+
+    // CUSA05571 memory (the canvas fits) with a 0x88000000 scanout: canvas when allowed
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_t_dfmt = 9; g_cv_10bit = 1;
+    safe_try_activate(1u);
+    printf("CUSA05571 canvas, 2_10_10_10 scanout, canvas_10bit on: %s\n", g_last_safe_refuse[0] ? g_last_safe_refuse : "canvas activated");
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);
+    ASSERT(g_pre_work_sz == CV_POOL_BYTES && g_nbuf - g_mbase == 1);
+    // the flag off: CANVAS FORMAT as before
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_t_dfmt = 9;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS FORMAT") && g_safe_active == 0);
+    // with the flag: HDR10 PQ, the PS4 Pro and 1280x720 stay refused
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_t_dfmt = 9; g_cv_10bit = 1; g_cv_scanout_pq = 1;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS FORMAT") && g_safe_active == 0);
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_t_dfmt = 9; g_cv_10bit = 1; g_is_neo = 1;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS FORMAT") && g_safe_active == 0);
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_t_dfmt = 9; g_cv_10bit = 1; g_bw = 1280; g_bh = 720; g_pitch = 1280;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS FORMAT") && g_safe_active == 0);
+    // dfmt 10 with the flag on: as with the flag off (the canvas)
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_cv_10bit = 1;
+    safe_try_activate(1u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_pre_work_sz == CV_POOL_BYTES);
+    g_cv_10bit = 0;
 }
 
 // cv_classic_title (debug_hooks.h), used by plugin_load: exact title ids only.
@@ -328,7 +412,8 @@ int main(void)
     test_reserve_limits_05571();
     test_real_traces_canvas();
     test_classic_titles();
-    printf("canvas lowmem: CUSA05571 boot reserve, unchanged titles, classic fallback and real traces passed\n");
+    test_tenbit();
+    printf("canvas lowmem: CUSA05571 boot reserve, unchanged titles, classic fallback, real traces and canvas_10bit passed\n");
     return 0;
 }
 """
@@ -352,6 +437,13 @@ def check_sources() -> None:
     hooks = lv.HOOKS_H
     assert re.search(r'vcfg_in_family\(g_title_id, "CUSA11456"\) &&', hooks) and "Never roll back to shave_mode=0" in hooks, \
         "debug_hooks.h: the family never rolls back to shave_mode=0 (2.36)"
+    # canvas_10bit: one gate (cv_dfmt_ok) in both places, the file read once in plugin_load, PQ tracked by RegisterBuffers
+    assert re.search(r"g_canvas_mode && \(g_is_neo \|\| g_bw != 1920u \|\| g_bh != 1080u \|\| !cv_dfmt_ok\(g_t_dfmt\)\)", main_c), \
+        "safe_try_activate: CANVAS FORMAT through cv_dfmt_ok"
+    assert re.search(r"g_bh != 1080u \|\| !cv_dfmt_ok\(g_t_dfmt\) \|\|", LIVE_H), "canvas_build_locked: cv_dfmt_ok"
+    assert "g_t_dfmt != 10u" not in LIVE_H, "canvas_build_locked: no 8888-only check left"
+    assert re.search(r"g_cv_10bit = cv_10bit_decide\(", main_c), "plugin_load: canvas_10bit decided once"
+    assert re.search(r"g_cv_scanout_pq = attr->format == 0x88740000u;", main_c), "RegisterBuffers: HDR10 PQ tracked"
 
 
 def main() -> None:
@@ -362,8 +454,9 @@ def main() -> None:
     replays = (replay_c("CUSA13323_0x13ca00000", "0x2C00000") + "\n" + replay_c("CUSA11456_0x13ca00000", "0x2C00000") + "\n"
                + replay_c("CUSA10249_0x137200000", "0xE00000"))
     check_sources()
+    tenbit = lv.extract_between(LIVE_H, "/* canvas_10bit:", "/* end canvas_10bit */")
     full_c = (
-        lv.HARNESS_C + PRE + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
+        lv.HARNESS_C + PRE + tenbit + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
         "#ifndef CV_RESERVE_OFF_FLAG\nstatic int g_cv_reserve_off;\n#endif\n"
         + lv.HOOKS_VMAP + "\n" + lv.MAIN_ALLOC_PART1 + "\n" + lv.HOOKS_CORE
         + "\n" + lv.HOOKS_VQUERY + "\n" + lv.MAIN_ALLOC_PART2 + "\n" + lv.MAIN_SAFE_ACTIVATE + "\n" + RESET_SHAVE
