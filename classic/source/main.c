@@ -2661,6 +2661,8 @@ static size_t safe_surface_stride(void)
 static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
 static int canvas_720_flag(void) { return 0; }
+static int canvas_ring_listed(void) { return 0; }
+static int canvas_ctl_alloc(void) { return 1; }
 #endif
 #define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
 static size_t cv_pool_need(void)
@@ -2681,7 +2683,7 @@ static int canvas_dm_fits(size_t one, size_t pool)
 static int canvas_lite_choose(size_t one)
 {
     if (!CV_LITE_FLEX_BYTES || !one) return 0;
-    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf, mode = 0;
+    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed(), mode = 0;
     if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
     else if (ring_ok && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
     size_t flex_av = 0;
@@ -2693,6 +2695,18 @@ static int canvas_lite_choose(size_t one)
        CV_LITE_FLEX_BYTES, CV_LITE_FLEX_MARGIN, !mode ? "does not fit" : !flex_ok ? "FlexibleMemory short" :
        mode == 1 ? "lite with history" : "lite ring");
     return flex_ok ? mode : 0;
+}
+// a refusal after the lite pool: the FlexibleMemory block goes back too (the pool goes in safe_refuse)
+static void canvas_lite_drop(void)
+{
+    if (g_cv_flex) {
+        long ph = -1L;
+        size_t sz = CV_LITE_FLEX_BYTES;
+        free_dm_block(&g_cv_flex, &ph, &sz, "canvas weights + code");
+    }
+    g_cv_flex = NULL;
+    g_cv_lite = 0;
+    g_cv_720 = 0;
 }
 
 static void *g_ext_va[8];
@@ -2980,8 +2994,9 @@ static void safe_try_activate(uint32_t handle)
     g_cv_720 = g_canvas_mode && canvas_720_flag();   // experiment, /data/bb_probe/canvas_720: generated frame 1280x720
     if (g_canvas_mode) {
         size_t one_cv = g_cv_720 ? CV_720_SURFACE : safe_surface_stride();
-        // the full pool is DirectMemory only, checked here (before the scanout): else lite, else classic
-        if (g_mem_tight || g_cv_720 || (one_cv && !canvas_dm_fits(one_cv, CV_POOL_BYTES))) {
+        // the full pool is DirectMemory only, checked here (before the scanout): full whenever it fits (also when the
+        // memory is marked tight), else lite, else classic
+        if (g_cv_720 || !one_cv || !canvas_dm_fits(one_cv, CV_POOL_BYTES)) {
             g_cv_lite = canvas_lite_choose(one_cv);
             if (!g_cv_lite && g_cv_720 && !g_mem_tight && canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES)) {
                 lg("canvas_720: no room for the lite layout, full 1080p canvas\n");
@@ -3077,9 +3092,14 @@ static void safe_try_activate(uint32_t handle)
             free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "canvas lite pool");
             g_work_garlic = 0;
         }
+        if (g_pre_work && !canvas_ctl_alloc()) {   // control block with the pool (DirectMemory only)
+            free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "canvas pool (no control block)");
+            g_work_garlic = 0;
+        }
         if (!g_pre_work) {
-            lg("canvas: pool 0x%zx (lite %d) not in DirectMemory (free 0x%zx), FlexibleMemory block %p\n", cv_pool_need(),
-               g_cv_lite, dm_avail(0x10000u), g_cv_flex);
+            lg("canvas: pool 0x%zx (lite %d) or control not in DirectMemory (free 0x%zx), FlexibleMemory block %p\n",
+               cv_pool_need(), g_cv_lite, dm_avail(0x10000u), g_cv_flex);
+            canvas_lite_drop();
             safe_refuse("CANVAS POOL");
             return;
         }
@@ -3097,7 +3117,7 @@ static void safe_try_activate(uint32_t handle)
     if (!g_canvas_mode && !g_pre_work) g_pre_work = alloc_work_early(WORK_SZ_8, 0);
     if (!g_pre_work) { safe_refuse("NO WORK MEM"); return; }
     int base = free_end - nm;   // top of the available index range: the game's own indices stay free
-    if (base < free_base) { safe_refuse("NO INDICES"); return; }
+    if (base < free_base) { canvas_lite_drop(); safe_refuse("NO INDICES"); return; }
     void *ext[8];
     for (int i = 0; i < nm; i++) ext[i] = m + (size_t)i * one;
     int32_t r1 = -1;
@@ -3121,7 +3141,7 @@ static void safe_try_activate(uint32_t handle)
         }
         STAGE("safe mode RegisterBuffers (late group at %d, %d x 0x%zx) = 0x%08x", base, nm, one, (unsigned)r1);
     }
-    if (r1 < 0) { g_attr = game_attr; safe_refuse("REGISTER FAILED"); return; }
+    if (r1 < 0) { g_attr = game_attr; canvas_lite_drop(); safe_refuse("REGISTER FAILED"); return; }
     g_ext_attr_slot = one_grp ? -1 : r1;   // -1: ours share the game's group (never unregistered on their own)
     g_ext_nm = nm <= 8 ? nm : 8;
     for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[i];

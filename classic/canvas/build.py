@@ -475,6 +475,14 @@ def build(args):
         name=step['name']
         plan.append(f'    {{ "{name}", cv_{name}, {step["nwords"]*4}u, 0x{step["rsrc1"]:08x}u, 0x{step["rsrc2"]:08x}u, {step["gx"]}u, {step["gy"]}u, {step["code_offset"]}u }},')
     plan+=['};']
+    # ring mode (canvas_live.h, g_cv_lite 2) drops the last pass of the dispatch order: it must be retain_b in all three
+    retain=next(i for i,s in enumerate(steps) if s['name']=='retain_b')
+    assert base_count(steps)-1==retain,('retain_b not last in the base order',base_count(steps),retain)
+    if args.mv_fg:
+        assert mv_order(steps)[-1]==retain,('retain_b not last in cv_mv_order',mv_order(steps)[-1])
+    if args.pcnet:
+        assert pc_order(steps)[-1]==retain,('retain_b not last in cv_pc_order',pc_order(steps)[-1])
+    plan+=[f'#define CV_RETAIN_PASS {retain}u']
     if variants:
         plan+=[f'#define CV_720_COUNT {len(variants)}u',f'#define CV_CODE_ALL_BYTES {all_sizes}u',
                'static const uint8_t cv_720_of[] = { '+', '.join(str(v["of"]) for v in variants)+' };',

@@ -124,10 +124,10 @@ static void test_tight_history(void)
 {
     lite_reset(0x40000000u, "CUSA00411");
     size_t flex0 = g_sim_flex_avail;
-    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x600000u, 1);
+    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x200000u, 1);
     safe_try_activate(1u);
     printf("tight, 2 buffers, 0x%zx free: %s, lite %d, pool 0x%zx, flex block %p (flex 0x%zx -> 0x%zx)\n",
-           lite_need(1, 0x800000u) + 0x600000u, g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite,
+           lite_need(1, 0x800000u) + 0x200000u, g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite,
            g_pre_work_sz, g_cv_flex, flex0, g_sim_flex_avail);
     ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);
     ASSERT(g_cv_lite == 1 && g_pre_work_sz == CV_LITE_POOL_HIST && g_pre_work_phys >= 0 && g_work_garlic == 1);
@@ -223,7 +223,7 @@ static void test_refusal_frees_flex(void)
 {
     lite_reset(0x40000000u, "CUSA00411");
     size_t flex0 = g_sim_flex_avail;
-    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x600000u, 1);
+    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x200000u, 1);
     g_vo_fail_count = 1;
     safe_try_activate(1u);
     printf("lite, RegisterBuffers refused: %s, flex block %p, flex 0x%zx (was 0x%zx)\n", g_last_safe_refuse, g_cv_flex,
@@ -231,7 +231,7 @@ static void test_refusal_frees_flex(void)
     ASSERT(refused("REGISTER FAILED") && g_cv_flex == NULL && g_cv_lite == 0 && g_sim_flex_avail == flex0);
 
     lite_reset(0x40000000u, "CUSA00411");
-    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x600000u, 1);
+    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x200000u, 1);
     g_test_ctl_ok = 0;
     safe_try_activate(1u);
     ASSERT(refused("CANVAS POOL") && g_cv_flex == NULL && g_pre_work == NULL && g_sim_flex_avail == flex0);
@@ -275,7 +275,7 @@ static void run_trace(const char *key, replay_fn fn, int is_full_baseline)
     struct fit f = { key, dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_sim_flex_avail, g_mem_tight, g_ngame };
     report(&f);
     int was_tight = g_mem_tight;
-    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0; g_test_ring = 0;
+    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0; g_test_ring = 0; g_test_ctl_ok = 1;
     safe_try_activate(1u);
     printf("    -> frame 120: %s (pool 0x%zx)\n", decision(), g_pre_work_sz);
     // never lite where the full canvas was set up before: not tight and the full pool allocated

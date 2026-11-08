@@ -83,6 +83,10 @@ static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t 
 static void gv_mvfg_invalid(void) { mvfg_invalid_calls++; mvfg_mode=0; }
 /* main.c state the lite pool reads (canvas_live.h: cv_addr, canvas_ring_a) */
 static int g_ngame=2, g_runtime_2buf=0, g_mbase=15, g_dm_no_flex=0;
+static char g_title_id[16]="CUSA00000";
+extern char *strstr(const char *,const char *);
+extern size_t strlen(const char *);
+static size_t fread(void *b,size_t s,size_t n,FILE *f) { (void)b;(void)s;(void)n;(void)f; return 0; }
 static uint32_t g_flip_ring_hist[8], g_flip_ring_cnt=0;
 static uint64_t g_buf[16];
 static size_t cv_pool_need(void);

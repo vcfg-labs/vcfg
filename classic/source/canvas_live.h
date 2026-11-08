@@ -34,9 +34,28 @@ _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 #define CV_720_SURFACE ((1280u * 720u * 4u + 0x7FFFu) & ~0x7FFFu)
 _Static_assert(CV_WEIGHT_OFFSET + CV_WEIGHT_BYTES <= CV_HISTORY_OFFSET && CV_HISTORY_OFFSET < CV_CODE_OFFSET &&
                CV_CODE_OFFSET < CV_DEPTH_A_OFFSET && CV_DEPTH_A_OFFSET < CV_DEPTH_B_OFFSET, "canvas pool layout");
+_Static_assert(CV_RETAIN_PASS == CV_BASE_COUNT - 1u, "ring mode drops the last pass: retain_b must be last (build.py checks the mv / pc orders)");
 static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
 static size_t cv_pool_need(void);
+
+/* lite ring only for the titles listed in /data/bb_probe/canvas_ring (title ids, any separators); none by default:
+   v2.36 read P from the game's buffer for CUSA18723 only, on another path (pcopy8), so nothing is listed here */
+static int canvas_ring_listed(void)
+{
+    FILE *f = fopen("/data/bb_probe/canvas_ring", "r");
+    if (!f) return 0;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = 0;
+    size_t tl = strlen(g_title_id);
+    for (char *s = buf; tl && (s = strstr(s, g_title_id)) != NULL; s += tl) {
+        char after = s[tl];
+        if (!((after >= '0' && after <= '9') || (after >= 'A' && after <= 'Z'))) return 1;
+    }
+    return 0;
+}
 
 static int canvas_720_flag(void)
 {
@@ -252,6 +271,18 @@ static void canvas_close(void)
     cv_ctl = NULL;
 }
 
+/* the control block (descriptor tables, DCBs, labels): DirectMemory only, allocated with the pool at frame 120 */
+static int canvas_ctl_alloc(void)
+{
+    if (!cv_ctl) {
+        g_dm_no_flex = 1;
+        cv_ctl = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CTL_BYTES, 0x10000u, 0, &cv_ctl_phys);
+        g_dm_no_flex = 0;
+        if (cv_ctl) memset(cv_ctl, 0, CV_CTL_BYTES);
+    }
+    return cv_ctl != NULL;
+}
+
 static int canvas_setup(void)
 {
     if (cv_fault || !g_work || g_work != g_pre_work || g_pre_work_sz != cv_pool_need() || (g_cv_lite && !g_cv_flex)) return 0;
@@ -392,9 +423,10 @@ static void canvas_harvest(void)
     double scale = (double)cv_rate * cv_samples;
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
-    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
+    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u pool %s\n",
        total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
-       (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies);
+       (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies,
+       g_cv_lite == 0 ? "full" : g_cv_lite == 1 ? "lite history (weights+code in flex)" : "lite ring (weights+code in flex)");
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
@@ -598,7 +630,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (mvmode && pcmode) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
 #endif
 #endif
-    if (g_cv_lite == 2) count--;   /* retain_b (last in every order) copies B into the history: none in ring mode */
+    if (g_cv_lite == 2) {   /* retain_b (last in every order) copies B into the history: none in ring mode */
+        if ((order ? order[count - 1u] : count - 1u) != CV_RETAIN_PASS) {
+            lg("CANVAS: lite ring: the last pass is not retain_b, native only\n");
+            cv_fault = 1;
+            return 0;
+        }
+        count--;
+    }
     for (uint32_t k = 0; k < count; ++k) {
         uint32_t i = order ? order[k] : k;
         if (k == wait) {
