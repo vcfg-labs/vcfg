@@ -48,6 +48,9 @@ static void canvas_forget_pool(void) {{}}
 static int g_cv_lite, g_cv_720, g_test_720;
 static void *g_cv_flex;
 static int canvas_720_flag(void) {{ return g_test_720; }}
+static int g_test_ring, g_test_ctl_ok = 1, g_test_ctl_n;
+static int canvas_ring_listed(void) {{ return g_test_ring; }}   /* /data/bb_probe/canvas_ring lists the title */
+static int canvas_ctl_alloc(void) {{ g_test_ctl_n++; return g_test_ctl_ok; }}   /* control block, with the pool */
 """
 
 HELPERS = lm.TESTS_C[:lm.TESTS_C.index("static void test_reserve_05571(void)")]
@@ -59,6 +62,7 @@ static void lite_reset(size_t dm, const char *tid)
 {
     canvas_boot_reset(dm, tid);
     g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0;
+    g_test_ring = 0; g_test_ctl_ok = 1; g_test_ctl_n = 0;
     g_pre_work = NULL; g_pre_work_sz = 0; g_pre_gpu = NULL; g_pre_mem = NULL; g_pre_size = 0;
     g_runtime_2buf = 0;
 }
@@ -105,6 +109,14 @@ static void test_full_unchanged(void)
     ASSERT(g_cv_lite == 0 && g_cv_flex == NULL && g_cv_720 == 0);
     ASSERT(g_pre_work_sz == CV_POOL_BYTES && g_nbuf - g_mbase == 1);
     ASSERT(g_ext_attr.width == g_attr.width && g_ext_attr.height == g_attr.height);
+    ASSERT(g_test_ctl_n == 1);   // the control block is allocated with the pool, not lazily
+
+    // memory marked tight, but the full pool fits DirectMemory: full canvas (not lite, not classic)
+    lite_reset(0x40000000u, "CUSA24705");
+    g_mem_tight = 1;
+    safe_try_activate(1u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);
+    ASSERT(g_cv_lite == 0 && g_cv_flex == NULL && g_pre_work_sz == CV_POOL_BYTES);
 }
 
 // 2. tight, 2 game buffers: lite with history when it fits, else classic as before
@@ -134,6 +146,13 @@ static void test_tight_ring(void)
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
     game_leaves(0x40000000u, lite_need(2, 0x800000u) + 0x600000u, 1);
     safe_try_activate(1u);
+    ASSERT(fell_back_to_classic() && g_cv_lite == 0 && g_cv_flex == NULL);   // ring: listed titles only (default none)
+
+    lite_reset(0x40000000u, "CUSA00411");
+    g_test_ring = 1;
+    g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
+    game_leaves(0x40000000u, lite_need(2, 0x800000u) + 0x600000u, 1);
+    safe_try_activate(1u);
     printf("tight, 3 buffers, 0x%zx free: %s, lite %d, pool 0x%zx\n", lite_need(2, 0x800000u) + 0x600000u,
            g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite, g_pre_work_sz);
     ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1);
@@ -143,6 +162,7 @@ static void test_tight_ring(void)
     lite_reset(0x40000000u, "CUSA00411");
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
     game_leaves(0x40000000u, lite_need(2, 0x800000u) + 0x600000u, 1);
+    g_test_ring = 1;
     g_runtime_2buf = 1;
     safe_try_activate(1u);
     ASSERT(fell_back_to_classic() && g_cv_lite == 0);
@@ -154,6 +174,7 @@ static void test_flex_short(void)
     lite_reset(0x40000000u, "CUSA00411");
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
     game_leaves(0x40000000u, lite_need(2, 0x800000u) + 0x600000u, 1);
+    g_test_ring = 1;
     g_sim_flex_avail = CV_LITE_FLEX_BYTES + 0x400000u;
     safe_try_activate(1u);
     ASSERT(fell_back_to_classic() && g_cv_lite == 0 && g_cv_flex == NULL);
@@ -190,11 +211,30 @@ static void test_720(void)
 
     // tight with 720p: a 3-buffer game needs 4 MB less scanout
     lite_reset(0x40000000u, "CUSA00411");
-    g_test_720 = 1;
+    g_test_720 = 1; g_test_ring = 1;
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
     game_leaves(0x40000000u, lite_need(2, 0x400000u) + 0x600000u, 1);
     safe_try_activate(1u);
     ASSERT(g_last_safe_refuse[0] == 0 && g_cv_720 == 1 && g_cv_lite == 2);
+}
+
+// a refusal after the lite pool (RegisterBuffers refused, control block refused) gives the FlexibleMemory block back
+static void test_refusal_frees_flex(void)
+{
+    lite_reset(0x40000000u, "CUSA00411");
+    size_t flex0 = g_sim_flex_avail;
+    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x600000u, 1);
+    g_vo_fail_count = 1;
+    safe_try_activate(1u);
+    printf("lite, RegisterBuffers refused: %s, flex block %p, flex 0x%zx (was 0x%zx)\n", g_last_safe_refuse, g_cv_flex,
+           g_sim_flex_avail, flex0);
+    ASSERT(refused("REGISTER FAILED") && g_cv_flex == NULL && g_cv_lite == 0 && g_sim_flex_avail == flex0);
+
+    lite_reset(0x40000000u, "CUSA00411");
+    game_leaves(0x40000000u, lite_need(1, 0x800000u) + 0x600000u, 1);
+    g_test_ctl_ok = 0;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS POOL") && g_cv_flex == NULL && g_pre_work == NULL && g_sim_flex_avail == flex0);
 }
 
 __REPLAYS__
@@ -235,7 +275,7 @@ static void run_trace(const char *key, replay_fn fn, int is_full_baseline)
     struct fit f = { key, dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_sim_flex_avail, g_mem_tight, g_ngame };
     report(&f);
     int was_tight = g_mem_tight;
-    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0;
+    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0; g_test_ring = 0;
     safe_try_activate(1u);
     printf("    -> frame 120: %s (pool 0x%zx)\n", decision(), g_pre_work_sz);
     // never lite where the full canvas was set up before: not tight and the full pool allocated
@@ -252,6 +292,7 @@ int main(void)
     test_flex_short();
     test_full_pool_refused();
     test_720();
+    test_refusal_frees_flex();
 __RUNS__
     printf("canvas lite: sizes, unchanged full canvas, lite history / ring, FlexibleMemory check, 720p flag and traces passed\n");
     return 0;
@@ -273,6 +314,21 @@ def check_sources() -> None:
     main_c = lv.MAIN_C
     assert "canvas_lite_choose(" in main_c, "main.c: lite choice in safe_try_activate"
     assert '"/data/bb_probe/canvas_720"' in LIVE_H, "canvas_live.h: 720p flag file"
+    assert '"/data/bb_probe/canvas_ring"' in LIVE_H, "canvas_live.h: ring whitelist file"
+    assert "canvas_ring_listed()" in main_c, "main.c: lite ring only for listed titles"
+    assert "canvas_ctl_alloc()" in main_c, "main.c: control block allocated with the pool"
+    assert re.search(r'lg\("PASSES ms: [^\n]*pool %s', LIVE_H), "canvas_live.h: PASSES line tells full / lite"
+    # retain_b must be the last pass of every dispatch order (ring mode drops the last one)
+    m = re.search(r"^#define CV_RETAIN_PASS (\d+)u$", PLAN_H, re.M)
+    assert m, "canvas_plan.h: CV_RETAIN_PASS (build.py)"
+    retain = int(m.group(1))
+    names = re.findall(r'^    \{ "(\w+)", cv_\w+, ', PLAN_H, re.M)
+    assert names[retain] == "retain_b", names[retain]
+    assert int(re.search(r"^#define CV_BASE_COUNT (\d+)u$", PLAN_H, re.M).group(1)) - 1 == retain
+    for arr in ("cv_mv_order", "cv_pc_order"):
+        order = [int(x) for x in re.search(arr + r"\[\] = \{ ([^}]*) \}", PLAN_H).group(1).split(",")]
+        assert order[-1] == retain, (arr, order[-1])
+    assert "_Static_assert(CV_RETAIN_PASS == CV_BASE_COUNT - 1u" in LIVE_H, "canvas_live.h: retain_b last, compile time"
 
 
 def main() -> None:

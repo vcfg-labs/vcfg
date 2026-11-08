@@ -188,12 +188,13 @@ static void test_reserve_limits_05571(void)
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0);
     printf("CUSA05571 canvas: after CANVAS FORMAT the game is told 0x%zx (free 0x%zx)\n", av, dm_avail(0x200000u));
     ASSERT(av == dm_avail(0x200000u) && av == CV_BOOT_RESERVE);
-    // tight with more memory free: the classic check activates (it was CANVAS LOWMEM), no cut once the check ran
+    // tight, but the full canvas fits DirectMemory: the full canvas (lite / classic only where it does not fit),
+    // no cut once the check ran
     canvas_boot_reset(0x40000000u, "CUSA05571");
     g_mem_tight = 1;
     safe_try_activate(1u);
-    ASSERT(fell_back_to_classic() && g_last_safe_refuse[0] == 0 && g_safe_active == 1);
-    ASSERT(g_pre_work_sz == WORK_SZ_8 && g_pre_gpu != NULL);
+    ASSERT(!fell_back_to_classic() && g_canvas_mode == 1 && g_last_safe_refuse[0] == 0 && g_safe_active == 1);
+    ASSERT(g_pre_work_sz == CV_POOL_BYTES && g_pre_gpu != NULL);
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == dm_avail(0x200000u));
 
     // b. fragmented: 2 x 20 MB free, largest block 20 MB < reserve + 16 MB -> nothing cut, not tight
