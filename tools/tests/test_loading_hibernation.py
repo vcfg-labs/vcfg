@@ -749,6 +749,7 @@ static void setup_canvas_work_d(void)
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x0E000000L, 0x0E000000u, 0x200000u, 3, &fill) == 0);
     g_own_alloc = 0;
     g_pre_work = vw; g_pre_work_phys = pw; g_pre_work_sz = 0x2000000u; g_work = (uint8_t *)vw;
+    g_pre_mem = (void *)0x550080000000ULL; g_pre_size = 0x800000u;   // the canvas scanout buffer (not touched here)
     g_mbuf_state = 1; g_gpu_state = 1; g_canvas_mode = 1;
     g_flips = 300u;
 }
@@ -763,10 +764,13 @@ static void test_scenario_d_canvas_busy_hibernation(void)
     printf("canvas busy, never finishes: hibernate_work_dm = %d, work %s\n", r, g_pre_work ? "kept" : "released");
     ASSERT(g_pre_work != NULL && g_pre_work_phys == 0x0E000000L);
     ASSERT(r == 0);
-    // the game's allocation that needed it fails honestly; FG resumes from the kept memory after 180 flips
+    // the game's allocation goes on with the other valve steps (not with our pool, which stays mapped and ours);
+    // a second hibernation in the same episode does not wait again; FG resumes from the kept memory after 180 flips
     long ph = 0;
-    ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &ph) != 0);
-    ASSERT(g_pre_work != NULL);
+    uint32_t sleeps = g_sim_usleep_calls;
+    (void)sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &ph);
+    ASSERT(g_pre_work != NULL && g_pre_work_phys == 0x0E000000L && sim_dm_is_allocated_range(0x0E000000L, 0x2000000u));
+    ASSERT(g_sim_usleep_calls - sleeps <= 50u);
     g_sim_cv_blocked = 0;
     g_flips = 300u + 180u;
     ASSERT(on_sub() == 1 && g_mem_hibernating == 0 && g_work == (uint8_t *)g_pre_work);
