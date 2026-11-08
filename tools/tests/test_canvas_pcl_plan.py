@@ -78,7 +78,7 @@ def main():
         o, b = place[n]
         assert b == sizes[n] and o + b <= scratch and o % 256 == 0, (n, o, b, sizes[n], scratch)
     for n, o, b in pcl:
-        if n not in span:
+        if n not in span and n not in ("depth_a", "depth_b"):   # depth: after the scratch (canvas_live.h cv_addr)
             assert b == 0, f"{n} is not touched by the net order but has a pc-lite V# of {b} bytes"
     persistent = {n for n in touched if n in buffers and buffers[n].first == 0 and buffers[n].last >= base}
     persistent |= {"reset_flag", "gmv_stats", "vprev"}

@@ -197,6 +197,11 @@ def _q8(k, c):
 def _rgb(k, name, X, Y):
     """bilinear sample of 'a' / 'b' at pixel coordinate (X, Y), q8"""
     from emit import TEXTURES
+    if name == 'a' and getattr(k, 'ay', False):      # pc-lite: A as Y + CoCg (emit.IR.tex_ay)
+        u = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))
+        v = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+        c = k.tex('a', u, v, True)
+        return [_q8(k, k.channel(c, j)) for j in range(3)]
     t = k.desc(TEXTURES[name], 8)
     u = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))           # one v_mad each
     v = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
@@ -206,12 +211,18 @@ def _rgb(k, name, X, Y):
 
 def _rgb_uv(k, name, u, v):
     from emit import TEXTURES
+    if name == 'a' and getattr(k, 'ay', False):
+        c = k.tex('a', u, v, True)
+        return [_q8(k, k.channel(c, j)) for j in range(3)]
     c = _img_sample(k, k.desc(TEXTURES[name], 8), u, v, 7)
     return [_q8(k, k.channel(c, j)) for j in range(3)]
 
 
 def _rgb_at(k, name, px, py):
     from emit import TEXTURES
+    if name == 'a' and getattr(k, 'ay', False):
+        c = k.tex('a', px, py)
+        return [_q8(k, k.channel(c, j)) for j in range(3)]
     c = _img_load(k, k.desc(TEXTURES[name], 8), px, py, 7)
     return [_q8(k, k.channel(c, j)) for j in range(3)]
 
