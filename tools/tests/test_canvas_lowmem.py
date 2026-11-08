@@ -91,6 +91,7 @@ static void canvas_boot_reset(size_t dm, const char *tid)
     for (int i = 0; i < 15; i++) { g_title_id[i] = tid[i]; if (!tid[i]) break; }
     g_title_id[15] = 0;
     g_canvas_mode = 1;
+    g_cv_boot_reserve_n = 0; g_cv_reserve_off = 0;
     g_cfg.audio_fix = strcmp(tid, "CUSA10249") == 0 ? 1 : 0;
     g_cfg.shave_mode = (strcmp(tid, "CUSA13323") == 0) ? 2 : 0;   // cfg_apply_title_defaults (CUSA11456 family)
     g_t_dfmt = 10;
@@ -131,9 +132,10 @@ static void test_reserve_05571(void)
     ASSERT(g_mem_tight == 0);
     ASSERT(av == 0x40000000u - CV_BOOT_RESERVE);
     ASSERT(dm_avail(0x200000u) >= canvas_need());
-    // a second query of the game sees nothing left to take
+    // a second query sees the 32 MB left: below reserve + 16 MB nothing is cut (as the 8 MB branch below 16 MB)
     off_t st = 0; size_t av2 = 1;
-    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av2) == 0 && av2 == 0);
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av2) == 0 && av2 == CV_BOOT_RESERVE);
+    ASSERT(g_mem_tight == 0);
     safe_try_activate(1u);
     ASSERT(g_last_safe_refuse[0] == 0);
     ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_nbuf - g_mbase == 1);
@@ -154,6 +156,53 @@ static void test_reserve_05571(void)
     g_flips = 120;
     safe_try_activate(1u);
     ASSERT(refused("CANVAS LOWMEM") && g_safe_active == 0);
+}
+
+// Review 5 (5e81601) non-blockers: no cut after the frame-120 check, and no cut on small or fragmented ranges.
+static void test_reserve_limits_05571(void)
+{
+    // a. after a canvas refusal (here FORMAT) the game is told the real free memory, not 0
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    game_takes_available();
+    g_t_dfmt = 9;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS FORMAT"));
+    off_t st = 0; size_t av = 0;
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0);
+    printf("CUSA05571 canvas: after CANVAS FORMAT the game is told 0x%zx (free 0x%zx)\n", av, dm_avail(0x200000u));
+    ASSERT(av == dm_avail(0x200000u) && av == CV_BOOT_RESERVE);
+    // the same after a LOWMEM refusal with more memory free (no cut at all once the check ran)
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    g_mem_tight = 1;
+    safe_try_activate(1u);
+    ASSERT(refused("CANVAS LOWMEM"));
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x40000000u);
+
+    // b. fragmented: 2 x 20 MB free, largest block 20 MB < reserve + 16 MB -> nothing cut, not tight
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    long f0 = 0, f1 = 0, f2 = 0;
+    g_own_alloc++;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x1EC00000u, 0x200000u, 3, &f0) == 0);   // [0, 0x1ec00000)
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x20000000L, 0x40000000L, 0x1EC00000u, 0x200000u, 3, &f1) == 0);
+    (void)f2;
+    g_own_alloc--;
+    ASSERT(dm_avail(0x200000u) == 0x1400000u);
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x1400000u);
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x20000000L, 0x200000u, &st, &av) == 0 && av == 0x1400000u);
+    ASSERT(g_mem_tight == 0 && g_cv_boot_reserve_n == 0);
+    // c. exactly reserve + 16 MB in one block: cut to 16 MB; one 2 MB step less: not cut
+    canvas_boot_reset(0x40000000u, "CUSA05571");
+    g_own_alloc++;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x40000000u - CV_BOOT_RESERVE - 0x1000000u, 0x200000u, 3, &f2) == 0);
+    g_own_alloc--;
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x1000000u);
+    long f3 = 0;
+    g_own_alloc++;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x200000u, 0x200000u, 3, &f3) == 0);
+    g_own_alloc--;
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 &&
+           av == CV_BOOT_RESERVE + 0x1000000u - 0x200000u);
+    ASSERT(g_mem_tight == 0);
 }
 
 static void test_unchanged_elsewhere(void)
@@ -199,6 +248,7 @@ int main(void)
 {
     test_unchanged_elsewhere();
     test_reserve_05571();
+    test_reserve_limits_05571();
     test_real_traces_canvas();
     printf("canvas lowmem: CUSA05571 boot reserve, unchanged titles and real-trace refusals passed\n");
     return 0;
@@ -214,6 +264,7 @@ def main() -> None:
     replays = replay_c("CUSA13323_0x13ca00000", "0x2C00000") + "\n" + replay_c("CUSA10249_0x137200000", "0xE00000")
     full_c = (
         lv.HARNESS_C + PRE + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
+        "#ifndef CV_RESERVE_OFF_FLAG\nstatic int g_cv_reserve_off;\n#endif\n"
         + lv.HOOKS_VMAP + "\n" + lv.MAIN_ALLOC_PART1 + "\n" + lv.HOOKS_CORE
         + "\n" + lv.HOOKS_VQUERY + "\n" + lv.MAIN_ALLOC_PART2 + "\n" + lv.MAIN_SAFE_ACTIVATE + "\n" + RESET_SHAVE
         + TESTS_C.replace("__REPLAYS__", replays)
