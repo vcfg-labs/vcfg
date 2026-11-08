@@ -29,6 +29,8 @@ HOOK_INIT(sceKernelAvailableDirectMemorySize);
 HOOK_INIT(sceKernelMapDirectMemory);
 HOOK_INIT(sceKernelMapNamedDirectMemory);
 
+#include "memprobe.h"   // read-only memory forensics, off unless /data/bb_probe/memprobe[_<TITLE>] exists
+
 static int g_dbg_hooks;
 static int g_dm_hooks;
 static volatile int g_own_alloc;            // our own requests are logged by alloc_dm / alloc_mbufs themselves
@@ -37,6 +39,9 @@ static volatile uint32_t g_dbg_maps;
 static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (after valve/shaving): one input of the safe-mode check
 
 #define SHAVE_MAX 512
+#ifndef MP_CALL
+#define MP_CALL(x) do { } while (0)   // memprobe.h not included (host replay harness)
+#endif
 static volatile uint32_t g_dbg_releases __attribute__((unused));
 static volatile uint32_t g_dbg_batch_maps __attribute__((unused));
 static volatile uint32_t g_dbg_batch_fail __attribute__((unused));
@@ -971,6 +976,8 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
     int32_t r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
                               int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
                               s, e, align, startOut, sizeOut);
+    if (!g_own_alloc)
+        MP_CALL(mp_on_avail(r, s, e, align, startOut ? *startOut : 0, sizeOut ? *sizeOut : 0, __builtin_return_address(0)));
     if (!g_own_alloc && !g_safe_never && !g_fg_off && r == 0 && sizeOut &&
         g_gpu_state == 0 && g_mbuf_state <= 0) {
         // Canvas boot reserve (cv_boot_reserve_title): the canvas takes all of its memory at frame 120, so the game is told
@@ -1404,6 +1411,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         void *caller = __builtin_return_address(0);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p",
                       len, align, type, (unsigned)r, (r == 0 && phys) ? *phys : 0L, caller);
+        MP_CALL(mp_on_alloc(r, (r == 0 && phys) ? *phys : 0L, s, e, len, align, type, caller));
         int early_boot = (g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS);
         if (r != 0 || (early_boot && (len >= 0x100000u || acnt <= 48u)))
             STAGE("game AllocateDirectMemory(len=0x%zx align=0x%zx type=%d range=0x%lx..0x%lx) = 0x%08x phys=0x%lx caller=%p",
@@ -1768,6 +1776,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
     if (!g_own_alloc) {
         uintptr_t va_out = (r == 0 && addr && *addr) ? (uintptr_t)(*addr) : 0;
         uint32_t mcnt = __atomic_add_fetch(&g_dbg_maps, 1u, __ATOMIC_RELAXED);
+        MP_CALL(mp_on_map(r, dmStart, len, va_out, prot, caller));
         api_ring_push("%s(phys=0x%lx len=0x%zx prot=0x%x fl=0x%x in=%p) = 0x%08x va=0x%lx c=%p",
                       mname, dmStart, len, prot, flags, orig_addr_in, (unsigned)r, (unsigned long)va_out, caller);
         if (r == 0 && len == 0x100000u && map_kind != 1) {
@@ -1990,6 +1999,7 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
     if (!is_ours) {
         uint32_t rcnt = __atomic_add_fetch(&g_dbg_releases, 1u, __ATOMIC_ACQ_REL);
         api_ring_push("ReleaseDM(phys=0x%lx len=0x%zx) = 0x%08x c=%p", (long)start, len, (unsigned)r, caller);
+        MP_CALL(mp_on_release((long)start, len, r));
         int early_boot = (g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS);
         if (r != 0 || (early_boot && (len >= 0x100000u || rcnt <= 32u)))
             STAGE("game ReleaseDirectMemory(phys=0x%lx len=0x%zx) = 0x%08x caller=%p", (long)start, len, (unsigned)r, caller);
@@ -2170,6 +2180,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
         if (r != 0) __atomic_add_fetch(&g_dbg_batch_fail, 1u, __ATOMIC_RELAXED);
         uint32_t bcnt = __atomic_add_fetch(&g_dbg_batch_maps, 1u, __ATOMIC_RELAXED);
         int n_done = numOut ? *numOut : total_done;
+        MP_CALL(mp_on_batch(entries, n_done, r, caller));
         long e0_phys = (ent && numEntries > 0) ? (long)ent[0].offset : 0L;
         size_t e0_len = (ent && numEntries > 0) ? ent[0].length : 0u;
         void *e0_va = (ent && numEntries > 0) ? ent[0].start : NULL;
@@ -2240,6 +2251,7 @@ static void debug_hooks_install(void)
     HOOK32(sceKernelMapNamedDirectMemory);
     g_dm_hooks = 1;
     crash_load_modules();
+    mp_install();
     // Hook libkernel DirectMemory / BatchMap / VirtualQuery entrypoints directly via their resolved PLT/GOT symbols
     // (on PS4 firmware 11.00+, sceKernelGetModuleList only enumerates user modules and omits libkernel.sprx).
     if (!g_main_dm_hooked &&
@@ -2287,6 +2299,7 @@ static void debug_hooks_install(void)
 static void debug_hooks_remove(void)
 {
     if (g_vquery_hooked) { Detour_RestoreFunction(&Detour_sceKernelVirtualQuery); g_vquery_hooked = 0; }
+    mp_remove();
     if (g_main_dm_hooked) { Detour_RestoreFunction(&Detour_sceKernelAllocateMainDirectMemory); g_main_dm_hooked = 0; }
     if (g_map2_dm_hooked) { Detour_RestoreFunction(&Detour_sceKernelMapDirectMemory2); g_map2_dm_hooked = 0; }
     if (g_rel_dm_hooked) { Detour_RestoreFunction(&Detour_sceKernelReleaseDirectMemory); g_rel_dm_hooked = 0; }
