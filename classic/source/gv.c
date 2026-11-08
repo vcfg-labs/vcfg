@@ -275,18 +275,22 @@ static struct {
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
 } V;
 // Scanner pause (review item 5): a scan walks a whole frame on the game's submit thread (~7-10 ms). After
-// ZFG_EMPTY_FAST complete scans without the target the pause before the next one doubles (from 2 s, or 10 s after a
-// dropped target) up to ZFG_EMPTY_MAX_US; a found target resets it. gv_probe_idle(1): the canvas cannot use the
+// ZFG_EMPTY_FAST complete scans without the target the pause before the next one doubles from 2 s up to
+// ZFG_EMPTY_MAX_US (after a dropped target: 10 s, as before); a found target resets it. The cap stays at 10 s: in
+// CUSA08519 the walker sees the game frame rarely (trace_p3c.txt), longer pauses would miss it. A scan whose only
+// velocity candidates are banned (below) does not extend the pause. gv_probe_idle(1): the canvas cannot use the
 // result (FG off, canvas stopped), no frame-generator scans. The diagnostics table (depth_probe) is not affected.
 #define ZFG_EMPTY_FAST   4u
-#define ZFG_EMPTY_MAX_US 60000000u
+#define ZFG_EMPTY_MAX_US 10000000u
 static volatile int g_probe_idle = 0;
-// mv_fg (review item 6): mvfg_pick takes only candidates seen in the latest scan; an address the canvas check failed
-// (gv_mvfg_invalid, submit thread -> g_mvban_req) is not picked again for MVFG_BAN_US (IO thread table).
+// mv_fg (review item 6): an address the canvas check failed (gv_mvfg_invalid, submit thread -> g_mvban_req) is not
+// picked again for MVFG_BAN_US (IO thread table). Candidates of earlier scans stay eligible: in CUSA08519 the target is
+// found again only from the cached candidate (trace_p3c.txt:282-283, "seen 1 last scan 195", "found 2, lost 1").
 #define MVFG_BAN_N  4
 #define MVFG_BAN_US 60000000u
 static volatile uint64_t g_mvban_req = 0;
 static struct { uint64_t base, until; } g_mvban[MVFG_BAN_N];
+static int g_mvfg_only_banned = 0;   // the last mvfg_pick found candidates, all of them banned
 // measured decode per title: value in display pixels times `scale` = displacement current -> previous (B -> A)
 typedef struct { const char *title; float scale; const char *note; } mv_profile_t;
 static const mv_profile_t g_mv_profiles[] = {
@@ -1675,8 +1679,8 @@ static void mv_collect(const pm4_frame_t *f)
     }
 }
 
-// mv_fg: cache the best FLOAT 16_16 candidate of display size (pinned addresses first) for the canvas; only candidates
-// of the latest scan, none the canvas check failed in the last MVFG_BAN_US
+// mv_fg: cache the best FLOAT 16_16 candidate of display size (pinned addresses first) for the canvas, none the canvas
+// check failed in the last MVFG_BAN_US
 static void mvfg_pick(void)
 {
     uint64_t now = sceKernelGetProcessTime();
@@ -1690,19 +1694,19 @@ static void mvfg_pick(void)
         g_mvban[j].base = req; g_mvban[j].until = now + MVFG_BAN_US;
     }
     int b = -1;
-    uint32_t stale = 0, banned = 0;
+    uint32_t banned = 0;
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *c = &g_mvc[k];
         if (c->d.num != 7u || c->d.fmt != 5u || c->w != g_dw || c->h != g_dh || c->score < MVFG_MIN_SCORE) continue;
-        if (c->scan != P.scans) { stale++; continue; }
         int ban = 0;
         for (int i = 0; i < MVFG_BAN_N; i++) ban |= g_mvban[i].base == c->base && now < g_mvban[i].until;
         if (ban) { banned++; continue; }
         if (b < 0 || c->score > g_mvc[b].score) b = k;
     }
+    g_mvfg_only_banned = b < 0 && banned > 0;
     if (b < 0) {
-        lg("GVM no velocity target yet (FLOAT 16_16 %ux%u with score >= %d; %u not in this scan, %u failed the canvas check "
-           "< %u s ago): FG without game vectors\n", g_dw, g_dh, MVFG_MIN_SCORE, stale, banned, MVFG_BAN_US / 1000000u);
+        lg("GVM no velocity target yet (FLOAT 16_16 %ux%u with score >= %d; %u failed the canvas check < %u s ago): FG "
+           "without game vectors\n", g_dw, g_dh, MVFG_MIN_SCORE, banned, MVFG_BAN_US / 1000000u);
         return;
     }
     const mv_cand_t *c = &g_mvc[b];
@@ -1968,10 +1972,11 @@ static void probe_tick(void)
         g_scan_state = 0; probe_scan();
         if (g_scan_state == 0 && !g_probe_diag) {   // a complete scan (not a walker retry): count it if it found nothing
             if (Z.ok && (!g_mvfg || V.ok)) P.empty = 0;
+            else if (Z.ok && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
             else if (P.empty < 64u) {
                 P.empty++;
                 int want = Z.want_scan || (g_mvfg && V.want_scan);
-                if (P.empty > ZFG_EMPTY_FAST && P.empty <= ZFG_EMPTY_FAST + 8u)   // while the pause grows
+                if (P.empty > ZFG_EMPTY_FAST && P.empty <= ZFG_EMPTY_FAST + 3u)   // while the pause grows
                     lg("GVP no %s target in %u scans: next scan in %u s\n", !Z.ok ? "depth" : "velocity", P.empty,
                        (unsigned)(probe_pause_us(want) / 1000000u));
             }
