@@ -156,11 +156,13 @@ int main(void) {
         fail_wait=0; cv_fault=0;
         uint32_t *d5=0, *t9;
         uint64_t hist=(uint64_t)(uintptr_t)g_work+CV_HISTORY_OFFSET;
-        g_t_dfmt=9u; g_cv_10bit=0;
+        g_t_dfmt=9u; g_cv_10bit=0; g_cv_scanout_fmt=0x88000000u;
         CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
-        g_cv_10bit=1; g_cv_scanout_pq=1;
+        g_cv_10bit=1; g_cv_scanout_fmt=0x88740000u;   /* HDR10 PQ */
         CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
-        g_cv_scanout_pq=0; g_is_neo=1;
+        g_cv_scanout_fmt=0x88060000u;                 /* 0x88 family, not 0x88000000 */
+        CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
+        g_cv_scanout_fmt=0x88000000u; g_is_neo=1;
         CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
         g_is_neo=0;
         CHECK(canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
