@@ -19,23 +19,21 @@ _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp reg
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u) * 4u <= CV_SLOT_BYTES, "canvas DCB region");
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
-/* canvas_10bit: the canvas on a 2_10_10_10 scanout (VideoOut 0x88xxxxxx, T# dfmt 9). Every pass reads and writes the
-   game's buffers, the generated frame and the history through T# from make_t (g_t_dfmt in t[1], UNORM, 4 bytes per
+/* canvas_10bit: the canvas on the 2_10_10_10 scanout 0x88000000 (T# dfmt 9). Every pass reads and writes the game's
+   buffers, the generated frame and the history through T# with the scanout data format in t[1] (UNORM, 4 bytes per
    pixel), as the 2.36 classic did with 10-bit output: only the data format field changes. Opt-in, decided once in
-   plugin_load from the file /data/bb_probe/canvas_10bit: no file -> only the exact title CUSA10249; '0' -> off for every
-   title; empty, '1' or '*' -> every title; otherwise the title ids listed in it (spaces, commas or new lines between).
-   HDR10 PQ (0x88740000, g_cv_scanout_pq from RegisterBuffers) stays refused: the net is trained on sRGB. */
+   plugin_load from the file /data/bb_probe/canvas_10bit: no file -> off; '0' -> off; empty, '1' or '*' -> every title;
+   otherwise the title ids listed in it (spaces, commas or new lines between). Only the VideoOut format 0x88000000
+   (g_cv_scanout_fmt, recorded by RegisterBuffers): HDR10 PQ 0x88740000 (the net is trained on sRGB) and the other
+   0x88xxxxxx formats stay refused. */
 #define CV_10BIT_FILE "/data/bb_probe/canvas_10bit"
-static int g_cv_10bit = 0, g_cv_scanout_pq = 0;
+#define CV_10BIT_FORMAT 0x88000000u
+static int g_cv_10bit = 0;
+static uint32_t g_cv_scanout_fmt = 0;
 
 static int __attribute__((unused)) cv_10bit_decide(const char *text, const char *title)   // used by plugin_load (main.c)
 {
-    static const char dflt[] = "CUSA10249";
-    if (!text) {
-        uint32_t i = 0;
-        while (dflt[i] && title[i] == dflt[i]) i++;
-        return dflt[i] == 0 && title[i] == 0;
-    }
+    if (!text) return 0;
     int any = 0;
     for (const char *p = text; *p;) {
         while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -52,9 +50,10 @@ static int __attribute__((unused)) cv_10bit_decide(const char *text, const char 
     return !any;
 }
 
-static inline int cv_dfmt_ok(uint32_t dfmt)
+/* dfmt: T# data format of the scanout (g_t_dfmt), fmt: its VideoOut format (g_cv_scanout_fmt) */
+static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)
 {
-    return dfmt == 10u || (dfmt == 9u && g_cv_10bit && !g_cv_scanout_pq);
+    return dfmt == 10u || (dfmt == 9u && g_cv_10bit && fmt == CV_10BIT_FORMAT);
 }
 /* end canvas_10bit */
 
@@ -284,6 +283,14 @@ static void canvas_float_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h
     t[1] = (t[1] & 255u) | (format << 20) | (7u << 26);
 }
 
+/* T# of a scanout-format surface (A / B / mid / history) with the data format the caller read once (make_t reads the
+   global g_t_dfmt, which RegisterBuffers may change on another thread meanwhile) */
+static void canvas_scene_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t tidx, uint32_t dfmt)
+{
+    make_t(t, a, w, h, pitch, tidx);
+    t[1] = (t[1] & ~(63u << 20)) | (dfmt << 20);
+}
+
 static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t value)
 {
     *p++ = PKT3(0x47, 5, 0);
@@ -407,7 +414,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                                     uint32_t slot, uint32_t seq, uint32_t dt_us, uint32_t route,
                                     int32_t handle, uint32_t mid_index, const uint32_t *tail)
 {
-    if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt) ||
+    uint32_t dfmt = __atomic_load_n(&g_t_dfmt, __ATOMIC_ACQUIRE), sfmt = __atomic_load_n(&g_cv_scanout_fmt, __ATOMIC_ACQUIRE);
+    if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(dfmt, sfmt) ||
         pitch < 1920u || g_is_neo || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
         !canvas_setup()) return 0;
     canvas_harvest();
@@ -417,14 +425,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
     uint64_t history = pool + CV_HISTORY_OFFSET;
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
-               cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != g_t_dfmt;
+               cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != dfmt;
     int hitch = dt_us > 66667u || (cv_last_dt &&
                  ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
                   (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
-    make_t(t, cold ? B : history, 1920u, 1080u, cold ? pitch : 1920u, cold ? tile : 8u);
-    make_t(t + 8, B, 1920u, 1080u, pitch, tile);
-    make_t(t + 16, mid, 1920u, 1080u, pitch, tile);
-    make_t(t + 24, history, 1920u, 1080u, 1920u, 8u);
+    canvas_scene_texture(t, cold ? B : history, 1920u, 1080u, cold ? pitch : 1920u, cold ? tile : 8u, dfmt);
+    canvas_scene_texture(t + 8, B, 1920u, 1080u, pitch, tile, dfmt);
+    canvas_scene_texture(t + 16, mid, 1920u, 1080u, pitch, tile, dfmt);
+    canvas_scene_texture(t + 24, history, 1920u, 1080u, 1920u, 8u, dfmt);
     canvas_float_texture(t + 32, pool + CV_FLOW_OFFSET, 256u, 128u, 256u, 14u);
     canvas_float_texture(t + 40, pool + CV_MASK_OFFSET, 256u, 128u, 256u, 4u);
     canvas_float_texture(t + 48, pool + CV_HUD_OFFSET, 480u, 270u, 512u, CV_STEADY_ANCHOR ? 12u : 2u);
@@ -597,7 +605,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_seq = seq;
     cv_last_route = route;
     cv_last_handle = (uint32_t)handle;
-    cv_last_dfmt = g_t_dfmt;
+    cv_last_dfmt = dfmt;
     cv_last_dt = dt_us;
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_MV_FG

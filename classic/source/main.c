@@ -2919,7 +2919,7 @@ static void safe_try_activate(uint32_t handle)
            "reserve answers 8 MB %u canvas %u, scanout dfmt %u\n", g_flips, dm_avail(0x10000), dm_avail(0x200000),
            0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ, g_pre_size, g_mem_tight, g_shave_n, total_shaved_bytes(),
            g_avail_reserve_n, g_cv_boot_reserve_n, g_t_dfmt);
-    if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt))) {
+    if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
         safe_refuse("CANVAS FORMAT"); return;
     }
     if (g_canvas_mode && g_t_dfmt == 9u)
@@ -5789,7 +5789,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             g_t_dfmt = dfmt;
         }
         vov_set_hdr(attr->format == 0x88740000u);   // HDR10 (BT.2020 PQ): overlay palette re-encoded, passes unchanged
-        g_cv_scanout_pq = attr->format == 0x88740000u;   // canvas_10bit: never the canvas on PQ
+        g_cv_scanout_fmt = attr->format;   // canvas_10bit: only 0x88000000 (never PQ or another 0x88 format)
         lg("  attr: fmt=0x%x (supported=%d) tiling=%u aspect=%u %ux%u pitch=%u option=%u\n",
            attr->format, g_fmt_supported, attr->tilingMode, attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
     }
@@ -6607,7 +6607,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
             }
             g_cv_10bit = cv_10bit_decide(have_tf ? txt : NULL, g_title_id);
             STAGE("canvas: 2_10_10_10 scanout %s for %s (%s)", g_cv_10bit ? "allowed" : "not allowed", g_title_id,
-                  have_tf ? "file " CV_10BIT_FILE : "no " CV_10BIT_FILE ": CUSA10249 only");
+                  have_tf ? "file " CV_10BIT_FILE : "no " CV_10BIT_FILE ": off");
         }
         int late_alloc = g_canvas_mode || (!g_bench_enabled &&
                           (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2)));
