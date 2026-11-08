@@ -219,6 +219,23 @@ static void test_pcl(void)
     g_test_pcl = 1;
     safe_try_activate(1u);
     ASSERT(g_last_safe_refuse[0] == 0 && g_cv_lite == 0 && g_pre_work_sz == CV_POOL_BYTES);
+    // 'force' in the flag file (canvas_pcl_flag 2): pc-lite even where the full canvas fits (console check on CUSA08519)
+    lite_reset(0x40000000u, "CUSA08519");
+    g_test_pcl = 2;
+    safe_try_activate(1u);
+    printf("pc-lite force, 2 buffers, memory free: %s, lite %d, pool 0x%zx, flex block %p\n",
+           g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite, g_pre_work_sz, g_cv_flex);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_cv_lite == 3 && g_pre_work_sz == CV_PCL_POOL_HY && g_cv_flex == NULL);
+    lite_reset(0x40000000u, "CUSA08519");
+    g_test_pcl = 2; g_test_720 = 1;
+    safe_try_activate(1u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_cv_lite == 3 && g_cv_720 == 1);
+    // force, but pc-lite does not fit while the full canvas would not either: classic as before
+    lite_reset(0x40000000u, "CUSA08519");
+    g_test_pcl = 2;
+    game_leaves(0x40000000u, pcl_need(3, 0x800000u) - 0x200000u, 1);
+    safe_try_activate(1u);
+    ASSERT(fell_back_to_classic() && g_cv_lite == 0);
 }
 
 // 6. 720p flag: off by default; on -> 1280x720 linear surface (4 MB scanout), lite layout
@@ -331,6 +348,7 @@ def check_sources() -> None:
     assert re.search(r"^#define CV_PCL_POOL_HY ", LIVE_H, re.M), "canvas_live.h: pc-lite pool sizes (CV_PCL_*)"
     assert '"/data/bb_probe/canvas_pcl"' in LIVE_H, "canvas_live.h: pc-lite flag file"
     assert "canvas_pcl_flag()" in main_c, "main.c: pc-lite choice in canvas_lite_choose"
+    assert "canvas_pcl_flag() == 2" in main_c, "main.c: pc-lite force ('force' in /data/bb_probe/canvas_pcl)"
 
 
 def main() -> None:

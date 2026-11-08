@@ -22,6 +22,7 @@ def check_sources():
     live=(SRC/'canvas_live.h').read_text(encoding='utf-8')
     assert 'cv_buffer_pcl[]' in plan and 'cv_passy[]' in plan, 'canvas_plan.h: pc-lite layout and Y + CoCg variants (build.py)'
     assert '#define CV_PCL_POOL_HY ' in live and '"/data/bb_probe/canvas_pcl"' in live, 'canvas_live.h: pc-lite pool and flag'
+    assert 'canvas_mode_name(' in live and 'PASSES ms: mode %s' in live, 'canvas_live.h: layout name in the PASSES line'
 
 def run():
     check_sources()
@@ -67,6 +68,12 @@ static unsigned flags_file[5], flags_n=3; static int flags_have;
 static FILE dummy_file;
 static FILE *fopen(const char *path,const char *mode) { (void)path;(void)mode; return flags_have ? &dummy_file : 0; }
 static int fclose(FILE *f) { (void)f; return 0; }
+static const char *pcl_file_word="";   /* /data/bb_probe/canvas_pcl content for canvas_pcl_flag */
+static char *fgets(char *s,int n,FILE *f) {
+    (void)f; if (!flags_have) return 0;
+    int i=0; for (;pcl_file_word[i] && i<n-1;i++) s[i]=pcl_file_word[i];
+    s[i]=0; return s;
+}
 static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c,unsigned *d,unsigned *e) {
     (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];if (flags_n>3) *d=flags_file[3];
     if (flags_n>4) *e=flags_file[4];return (int)flags_n;
@@ -205,6 +212,15 @@ static int pcl_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
     uint64_t pool=(uint64_t)(uintptr_t)g_work, fc=0, a=0;
     fail_wait=0; cv_fault=0; cv_pending_seq=0; zfg_mode=1; mvfg_mode=1; flags_have=0; flags_n=3;
     simulated_us+=3000000u; canvas_flags_io();
+    /* the PASSES line names the layout; the flag file: present 1, 'force' 2 */
+    CHECK(!strcmp(canvas_mode_name(),"full"));
+    g_cv_lite=1; CHECK(!strcmp(canvas_mode_name(),"lite")); g_cv_lite=4; CHECK(!strcmp(canvas_mode_name(),"pcl"));
+    g_cv_lite=0;
+    flags_have=1; pcl_file_word="force\n"; CHECK(canvas_pcl_flag()==2);
+    pcl_file_word=""; CHECK(canvas_pcl_flag()==1);
+    pcl_file_word="x"; CHECK(canvas_pcl_flag()==1);
+    mvfg_mode=0; pcl_file_word="force"; CHECK(canvas_pcl_flag()==0);    /* title not in mv_fg */
+    mvfg_mode=1; flags_have=0; CHECK(canvas_pcl_flag()==0);
     g_cv_lite=3; g_cv_flex=0; g_cv_720=0; g_ngame=2; g_pre_work_sz=CV_PCL_POOL_HY; cv_initialized_pool=0;
     CHECK(CV_PCL_SCRATCH_BYTES<=CV_WEIGHT_OFFSET && CV_PCL_RESET_OFFSET==0u);
     CHECK(CV_PCL_POOL_HY<CV_LITE_POOL_HIST &&CV_PCL_POOL_RING==CV_PCL_HIST && CV_PCL_POOL_HY>=CV_PCL_HIST+CV_PCL_HIST_BYTES);
