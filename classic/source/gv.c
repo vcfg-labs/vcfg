@@ -812,7 +812,7 @@ static void frame_begin(void)
     // can lock in the O(1) fast-track (R.addr_same >= 8) instead of aborting at 1.5 ms on every frame.
     uint32_t trk_budget = (track && R.addr_same < 8u && R.walk_n < 12u) ? 10000u : 1500u;
     R.pf.budget_us = (g_letters & GVL_WIDE) ? 15000u : (scan ? 10000u : trk_budget);
-    if (g_probe) R.pf.budget_us = track ? 15000u : 10000u;   // a few dump / scan frames: walk the whole frame
+    if (g_probe) R.pf.budget_us = track ? 15000u : (g_mv ? 40000u : 10000u);   // a few dump / scan frames: walk the whole frame (mv probe: 40 ms, large post-process chains)
     pm4_frame_begin(&R.pf);
     R.frames++;
 }
