@@ -33,7 +33,7 @@ LIVE_H = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf
 TRACES = json.loads((ROOT / "tools" / "tests" / "real_traces.json").read_text(encoding="utf-8"))
 
 PLAN_DEFS = "\n".join(re.findall(r"^#define CV_[A-Z0-9_]+ \d+u$", PLAN_H, re.M))
-LITE_DEFS = "\n".join(re.findall(r"^#define CV_(?:LITE|720)_[A-Z0-9_]+ .*$", LIVE_H, re.M))
+LITE_DEFS = "\n".join(re.findall(r"^#define CV_(?:LITE|720|PCL)_[A-Z0-9_]+ .*$", LIVE_H, re.M))
 
 PRE = f"""
 static int g_canvas_mode = 1, g_is_neo;
@@ -48,6 +48,8 @@ static void canvas_forget_pool(void) {{}}
 static int g_cv_lite, g_cv_720, g_test_720;
 static void *g_cv_flex;
 static int canvas_720_flag(void) {{ return g_test_720; }}
+static int g_test_pcl;   /* canvas_pcl_flag: /data/bb_probe/canvas_pcl and the title listed in mv_fg */
+static int canvas_pcl_flag(void) {{ return g_test_pcl; }}
 """
 
 HELPERS = lm.TESTS_C[:lm.TESTS_C.index("static void test_reserve_05571(void)")]
@@ -58,7 +60,7 @@ extern int _flushall(void);
 static void lite_reset(size_t dm, const char *tid)
 {
     canvas_boot_reset(dm, tid);
-    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0;
+    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0; g_test_pcl = 0;
     g_pre_work = NULL; g_pre_work_sz = 0; g_pre_gpu = NULL; g_pre_mem = NULL; g_pre_size = 0;
     g_runtime_2buf = 0;
 }
@@ -77,6 +79,11 @@ static size_t full_need(void) { return 0x800000u + CV_POOL_BYTES + CV_CTL_BYTES 
 static size_t lite_need(int mode, size_t scan)
 {
     return scan + (mode == 1 ? CV_LITE_POOL_HIST : CV_LITE_POOL_RING) + CV_CTL_BYTES + GPU_SZ_BASE;
+}
+
+static size_t pcl_need(int mode, size_t scan)
+{
+    return scan + (mode == 3 ? CV_PCL_POOL_HY : CV_PCL_POOL_RING) + CV_CTL_BYTES + GPU_SZ_BASE;
 }
 
 static void test_sizes(void)
@@ -173,6 +180,47 @@ static void test_full_pool_refused(void)
     ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_cv_lite == 1 && g_pre_work_sz == CV_LITE_POOL_HIST);
 }
 
+// 7. pc-lite (flag canvas_pcl, titles with game vectors): the net order alone, DirectMemory only, Y + CoCg history (3)
+//    or the ring (4); only where neither the full nor the lite canvas fits; flag off: as before
+static void test_pcl(void)
+{
+    printf("pc-lite sizes: scratch 0x%x, Y + CoCg pool 0x%x (720p total 0x%zx), ring pool 0x%x (720p total 0x%zx); "
+           "lite history 720p total 0x%zx\n", CV_PCL_SCRATCH_BYTES, CV_PCL_POOL_HY, pcl_need(3, 0x400000u), CV_PCL_POOL_RING,
+           pcl_need(4, 0x400000u), lite_need(1, 0x400000u));
+    ASSERT(pcl_need(3, 0x400000u) < lite_need(1, 0x400000u) && pcl_need(4, 0x400000u) < pcl_need(3, 0x400000u));
+    size_t left = pcl_need(3, 0x400000u) + 0x600000u;
+    ASSERT(left < lite_need(1, 0x400000u));
+    lite_reset(0x40000000u, "CUSA00411");
+    g_test_720 = 1;
+    game_leaves(0x40000000u, left, 1);
+    safe_try_activate(1u);
+    ASSERT(fell_back_to_classic() && g_cv_lite == 0);   // flag off: as before
+    lite_reset(0x40000000u, "CUSA00411");
+    g_test_720 = 1; g_test_pcl = 1;
+    size_t flex0 = g_sim_flex_avail;
+    game_leaves(0x40000000u, left, 1);
+    safe_try_activate(1u);
+    printf("pc-lite, 2 buffers, 0x%zx free: %s, lite %d, 720 %d, pool 0x%zx, flex block %p\n", left,
+           g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite, g_cv_720, g_pre_work_sz, g_cv_flex);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);
+    ASSERT(g_cv_lite == 3 && g_cv_720 == 1 && g_pre_work_sz == CV_PCL_POOL_HY && g_cv_flex == NULL && g_sim_flex_avail == flex0);
+    // 3 buffers and less: the ring
+    lite_reset(0x40000000u, "CUSA00411");
+    g_test_720 = 1; g_test_pcl = 1;
+    g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
+    left = pcl_need(4, 0x400000u) + 0x600000u;
+    ASSERT(left < pcl_need(3, 0x400000u) + 0x600000u);
+    game_leaves(0x40000000u, left, 1);
+    safe_try_activate(1u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && (g_cv_lite == 4 || g_cv_lite == 2));
+    printf("pc-lite, 3 buffers, 0x%zx free: lite %d, pool 0x%zx\n", left, g_cv_lite, g_pre_work_sz);
+    // where the full canvas fits: unchanged with the flag on
+    lite_reset(0x40000000u, "CUSA00411");
+    g_test_pcl = 1;
+    safe_try_activate(1u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_cv_lite == 0 && g_pre_work_sz == CV_POOL_BYTES);
+}
+
 // 6. 720p flag: off by default; on -> 1280x720 linear surface (4 MB scanout), lite layout
 static void test_720(void)
 {
@@ -226,6 +274,10 @@ static void report(struct fit *f)
            " | 720: lite-hist %-3s lite-ring %-3s\n", f->key, f->free64k, f->free2m, f->ours, f->tight, f->ngame,
            fits(rest_full, 0x800000u, f), fits(rest_h, 0x800000u, f), f->ngame >= 3 ? fits(rest_r, 0x800000u, f) : "n/a",
            fits(rest_h, 0x400000u, f), f->ngame >= 3 ? fits(rest_r, 0x400000u, f) : "n/a");
+    size_t rest_p3 = CV_PCL_POOL_HY + CV_CTL_BYTES + GPU_SZ_BASE, rest_p4 = CV_PCL_POOL_RING + CV_CTL_BYTES + GPU_SZ_BASE;
+    printf("PCL %-30s pc-lite Y+CoCg %-3s ring %-3s | 720: Y+CoCg %-3s ring %-3s\n", f->key, fits(rest_p3, 0x800000u, f),
+           f->ngame >= 3 ? fits(rest_p4, 0x800000u, f) : "n/a", fits(rest_p3, 0x400000u, f),
+           f->ngame >= 3 ? fits(rest_p4, 0x400000u, f) : "n/a");
 }
 
 typedef void (*replay_fn)(void);
@@ -252,6 +304,7 @@ int main(void)
     test_flex_short();
     test_full_pool_refused();
     test_720();
+    test_pcl();
 __RUNS__
     printf("canvas lite: sizes, unchanged full canvas, lite history / ring, FlexibleMemory check, 720p flag and traces passed\n");
     return 0;
@@ -273,6 +326,9 @@ def check_sources() -> None:
     main_c = lv.MAIN_C
     assert "canvas_lite_choose(" in main_c, "main.c: lite choice in safe_try_activate"
     assert '"/data/bb_probe/canvas_720"' in LIVE_H, "canvas_live.h: 720p flag file"
+    assert re.search(r"^#define CV_PCL_POOL_HY ", LIVE_H, re.M), "canvas_live.h: pc-lite pool sizes (CV_PCL_*)"
+    assert '"/data/bb_probe/canvas_pcl"' in LIVE_H, "canvas_live.h: pc-lite flag file"
+    assert "canvas_pcl_flag()" in main_c, "main.c: pc-lite choice in canvas_lite_choose"
 
 
 def main() -> None:
