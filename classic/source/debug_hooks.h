@@ -86,6 +86,7 @@ static volatile int g_mem_hibernating = 0;
 static volatile uint32_t g_hibernated_at_flip = 0;
 static size_t g_hibernated_work_sz = 0;
 static uint32_t g_hibernated_releases_base = 0;
+static int g_hib_cv_vain = 0;   // this hibernation already waited in vain for a canvas frame (hibernate_work_dm)
 static volatile uint32_t *g_done = NULL;
 static volatile uint32_t g_last_seq = 0;
 static volatile uint32_t g_gpu_drain_waits = 0;
@@ -740,6 +741,24 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
     g_own_alloc++;
     release_early_work();
+    if (g_pre_work && canvas_release_blocked()) {
+        // Canvas (review item 8): release_early_work frees nothing while the canvas frame is still on the GPU (it reads
+        // and writes the pool). Wait up to 100 ms more for it, once per hibernation (a frame that never finishes,
+        // e.g. after a submit failure, must not stall every allocation of the game), then try again.
+        for (int i = 0; i < 200 && !g_hib_cv_vain && canvas_release_blocked(); i++) {
+            __atomic_add_fetch(&g_gpu_drain_waits, 1u, __ATOMIC_RELAXED);
+            sceKernelUsleep(500);
+        }
+        release_early_work();
+    }
+    if (g_pre_work) {   // nothing was given back: say so, the caller does not retry the game's allocation with it
+        g_hib_cv_vain = 1;
+        g_own_alloc--;
+        STAGE("memory valve (step 2 hibernation): work memory NOT released at flip %u (canvas frame still on the GPU, "
+              "waits=%u): FG paused, the memory stays ours", g_hibernated_at_flip, g_gpu_drain_waits);
+        return 0;
+    }
+    g_hib_cv_vain = 0;
     if (g_gpu_state == 0 && !g_gpu && !g_mon && g_pre_gpu && g_pre_gpu_phys >= 0 &&
         (g_pre_gpu_phys & ~0x1FFFFFL) == work_2mb_page && eff_align >= 0x200000u) {
         release_early_gpu();

@@ -976,6 +976,7 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
     if (g_pre_work) {
         g_work = (uint8_t *)g_pre_work;
         pyr_cache_invalidate();
+        g_hib_cv_vain = 0;   // a new hibernation may wait for the canvas frame again
         __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
         return 1;
     }
