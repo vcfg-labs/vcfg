@@ -739,18 +739,16 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
     valve_hibernate_and_drain_gpu();
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
+    // Canvas (review item 8): release_early_work frees nothing while the canvas frame is still on the GPU (it reads
+    // and writes the pool). Wait up to 100 ms more for it, once per hibernation (a frame that never finishes, e.g.
+    // after a submit failure, must not stall every allocation of the game). The wait runs before g_own_alloc++:
+    // while that counter is raised the allocation hooks of the game's other threads skip the valve and the shave.
+    for (int i = 0; i < 200 && !g_hib_cv_vain && canvas_release_blocked(); i++) {
+        __atomic_add_fetch(&g_gpu_drain_waits, 1u, __ATOMIC_RELAXED);
+        sceKernelUsleep(500);
+    }
     g_own_alloc++;
     release_early_work();
-    if (g_pre_work && canvas_release_blocked()) {
-        // Canvas (review item 8): release_early_work frees nothing while the canvas frame is still on the GPU (it reads
-        // and writes the pool). Wait up to 100 ms more for it, once per hibernation (a frame that never finishes,
-        // e.g. after a submit failure, must not stall every allocation of the game), then try again.
-        for (int i = 0; i < 200 && !g_hib_cv_vain && canvas_release_blocked(); i++) {
-            __atomic_add_fetch(&g_gpu_drain_waits, 1u, __ATOMIC_RELAXED);
-            sceKernelUsleep(500);
-        }
-        release_early_work();
-    }
     if (g_pre_work) {   // nothing was given back: say so, the caller does not retry the game's allocation with it
         g_hib_cv_vain = 1;
         g_own_alloc--;
