@@ -3655,7 +3655,11 @@ static void *io_thread(void *arg)
         bench_io_tick();
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         opt_status_tick(sceKernelGetProcessTime());
-        if (g_inject_on == 8) gv_io_tick();
+        if (g_inject_on == 8) {
+            // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
+            if (g_canvas_mode) gv_probe_idle(cv_fault == 1 || g_fg_off || (g_detected_60fps && g_cfg.fps_lock != 30));
+            gv_io_tick();
+        }
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
 #endif
