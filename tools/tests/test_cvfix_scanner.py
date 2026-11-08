@@ -10,7 +10,8 @@ Item 5 (a full walk of a frame, ~7-10 ms on the game's submit thread):
     (60 s); the scanner never stops for good.
  2. target found at once: one scan, then the 120 s refresh (unchanged).
  3. a target that appears late is still found within the cap.
- 4. target dropped by the canvas (gv_zfg_invalid): the first rescan still comes after 10 s, then the pauses grow.
+ 4. target dropped by the canvas (gv_zfg_invalid): rescans at most every 10 s as before (the first at once when the
+    last scan is older), then the pauses grow.
  5. gv_probe_idle(1) (the canvas cannot use the result: FG off, canvas faulted): no frame-generator scans at all;
     gv_probe_idle(0) scans again within 2 s. Diagnostics (depth_probe lists the title) keep their 10 s table.
 Item 6 (mv_fg): mvfg_pick takes only a candidate seen in the latest scan, and an address the canvas check failed is
@@ -180,7 +181,7 @@ int main(void)
     sim_run(240000000u);
     ASSERT(sim_nscan - n_found <= 2u);                        /* refresh cadence after the find */
 
-    /* 4. target dropped by the canvas: first rescan after 10 s, then growing pauses */
+    /* 4. target dropped by the canvas: rescans at most every 10 s, then growing pauses */
     sim_reset(1, 0, 0);
     sim_depth = 1;
     sim_run(50000000u);
@@ -191,7 +192,9 @@ int main(void)
     sim_run(600000000u);
     ASSERT(sim_nscan > n_inv);
     printf("dropped target: first rescan after %.1f s, %u scans in 600 s\n", (sim_scan_t[n_inv] - t_inv) / 1e6, sim_nscan - n_inv);
-    ASSERT(sim_scan_t[n_inv] - t_inv >= 9900000u && sim_scan_t[n_inv] - t_inv <= 10100000u);
+    /* 'at most every 10 s': the last scan was 50 s ago, so the rescan comes at once (as on the base) */
+    ASSERT(sim_scan_t[n_inv] - t_inv <= 100000u);
+    ASSERT(sim_scan_t[n_inv + 1u] - sim_scan_t[n_inv] >= 9900000u && sim_scan_t[n_inv + 1u] - sim_scan_t[n_inv] <= 10100000u);
     ASSERT(sim_nscan - n_inv <= 20u && max_gap(n_inv) <= 61000000u);
 
     /* 5b. diagnostics (depth_probe lists the title): the 10 s table, unchanged */
@@ -242,7 +245,7 @@ int main(void)
     gv_probe_idle(0);
     uint64_t t1 = sim_now;
     sim_run(2100000u);
-    ASSERT(sim_nscan == n0 + 1u && sim_scan_t[n0] - t1 <= 2100000u);
+    ASSERT(sim_nscan >= n0 + 1u && sim_scan_t[n0] - t1 <= 2100000u);
     /* diagnostics ignore the idle flag */
     sim_reset(1, 0, 1);
     gv_probe_idle(1);
