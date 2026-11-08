@@ -197,6 +197,7 @@ static void flush_map_run(void) {{}}
 static void crash_handlers_install(void) {{}}
 static void pyr_cache_invalidate(void) {{}}
 static void vov_set_hdr(int h) {{ (void)h; }}
+static uint32_t g_cv_scanout_fmt;   /* canvas_10bit (canvas_live.h): set by the RegisterBuffers hook */
 static int fg_res_supported(uint32_t w, uint32_t h) {{ return w >= 960 && h >= 540; }}
 static void shrink_early_mem_to_ex(size_t k, int t) {{ (void)t; if (g_pre_size > k) g_pre_size = k; }}
 static void *alloc_dm_range(long s, long e, size_t l, size_t a, int t, long *p) {{ (void)s; (void)e; (void)l; (void)a; (void)t; (void)p; return NULL; }}

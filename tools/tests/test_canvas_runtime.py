@@ -151,6 +151,41 @@ int main(void) {
     CHECK(!canvas_build(&dcb,b,mid,1920,8,0,5,33333,2,1,15,tail));
     CHECK(cv_fault && !cv_pending_seq);
     CHECK(!canvas_build(&dcb,b,mid,1920,8,1,6,33333,2,1,15,tail));
+    {   /* canvas_10bit: dfmt 9 (2_10_10_10) only with the flag and not HDR10 PQ; the T# of A / B / mid / history carry
+           dfmt 9; a data-format change makes the next frame cold (the history holds the old format) */
+        fail_wait=0; cv_fault=0;
+        uint32_t *d5=0, *t9;
+        uint64_t hist=(uint64_t)(uintptr_t)g_work+CV_HISTORY_OFFSET;
+        g_t_dfmt=9u; g_cv_10bit=0; g_cv_scanout_fmt=0x88000000u;
+        CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
+        g_cv_10bit=1; g_cv_scanout_fmt=0x88740000u;   /* HDR10 PQ */
+        CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
+        g_cv_scanout_fmt=0x88060000u;                 /* 0x88 family, not 0x88000000 */
+        CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
+        g_cv_scanout_fmt=0x88000000u; g_is_neo=1;
+        CHECK(!canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
+        g_is_neo=0;
+        CHECK(canvas_build(&d5,b,mid,1920,8,0,30,33333,1,1,15,tail));
+        t9=(uint32_t *)ctl;
+        for (unsigned j=0;j<4u;j++) CHECK((t9[8u*j+1u]>>20 & 63u)==9u && (t9[8u*j+1u]>>26 & 15u)==0u);
+        CHECK(t9[61]==1);
+        finish(30,0.f);
+        CHECK(canvas_build(&d5,b,mid,1920,8,1,31,33333,1,1,15,tail));
+        t9=(uint32_t *)(ctl+CV_SLOT_BYTES);
+        CHECK(t9[61]==0 && t9[0]==(uint32_t)(hist>>8) && t9[24]==(uint32_t)(hist>>8));
+        CHECK((t9[1]>>20 & 63u)==9u && (t9[25]>>20 & 63u)==9u);
+        finish(31,0.f);
+        g_t_dfmt=10u;   /* back to 8888 on the next frame: the history was written as 2_10_10_10 -> cold */
+        CHECK(canvas_build(&d5,b,mid,1920,8,2,32,33333,1,1,15,tail));
+        t9=(uint32_t *)(ctl+2*CV_SLOT_BYTES);
+        CHECK(t9[61]==1 && t9[0]==(uint32_t)(b>>8) && (t9[1]>>20 & 63u)==10u && (t9[25]>>20 & 63u)==10u);
+        finish(32,0.f);
+        CHECK(canvas_build(&d5,b,mid,1920,8,3,33,33333,1,1,15,tail));
+        t9=(uint32_t *)(ctl+3*CV_SLOT_BYTES);
+        CHECK(t9[61]==0);   /* 8888 again: warm on the next frame */
+        finish(33,0.f);
+        g_cv_10bit=0;
+    }
 #if CV_DEPTH_FG
     {   /* depth_fg: flags off for titles not listed; read + DB flush when listed, use only after a plausible frame */
         CHECK(((uint32_t *)ctl)[CV_ZFLAGS/4u]==0 && ((uint32_t *)ctl)[CV_ZFLAGS/4u+1u]==0);
