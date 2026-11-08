@@ -7,15 +7,19 @@ next tick) and a stub probe_scan that feeds a scripted target table to the real 
 
 Item 5 (a full walk of a frame, ~7-10 ms on the game's submit thread):
  1. no target ever: the first scans keep the 2 s cadence, then the pause between empty scans doubles up to a cap
-    (60 s); the scanner never stops for good.
+    of 10 s (review of e461256: CUSA08519 sees the game frame rarely, long pauses would miss it).
  2. target found at once: one scan, then the 120 s refresh (unchanged).
  3. a target that appears late is still found within the cap.
  4. target dropped by the canvas (gv_zfg_invalid): rescans at most every 10 s as before (the first at once when the
     last scan is older), then the pauses grow.
  5. gv_probe_idle(1) (the canvas cannot use the result: FG off, canvas faulted): no frame-generator scans at all;
     gv_probe_idle(0) scans again within 2 s. Diagnostics (depth_probe lists the title) keep their 10 s table.
-Item 6 (mv_fg): mvfg_pick takes only a candidate seen in the latest scan, and an address the canvas check failed is
- not picked again for 60 s (then it may come back: the canvas still turns the vectors off after 3 failures).
+Item 6 (mv_fg): an address the canvas check failed is not picked again for 60 s (then it may come back: the canvas
+ still turns the vectors off after 3 failures). A candidate the walker saw in an earlier scan stays eligible
+ (review of e461256): in CUSA08519 the walker sees the game frame rarely (trace_p3c.txt:282-283, "seen 1 last scan 195",
+ "found 2, lost 1"), the target comes back only from the cached candidate.
+ 7. CUSA08519: target seen in one scan only, dropped by the canvas, found again from the cache when its ban ends;
+    scans stay <= 10 s apart while the only candidate is banned.
 """
 import json
 import pathlib
@@ -121,6 +125,7 @@ static void sim_reset(int zfg, int mvfg, int diag)
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
     g_zfg = zfg; g_mvfg = mvfg; g_probe_diag = diag; g_mv = 0; g_scan_state = 0;
     sim_depth = 0; sim_nrt = 0; sim_nscan = 0; sim_now = 1000000u;
+    memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0;
 }
 /* the IO thread ticks every 10 ms; a requested scan is walked by the submit thread on the next tick */
 static void sim_run(uint64_t us)
@@ -155,8 +160,8 @@ int main(void)
     sim_run(600000000u);
     printf("no target, 600 s: %u scans (old cadence: one every 2 s), longest pause %.0f s\n", sim_nscan, max_gap(0) / 1e6);
     ASSERT(scans_between(t0, t0 + 9000000u) >= 4u);          /* the start keeps the 2 s cadence */
-    ASSERT(sim_nscan >= 10u && sim_nscan <= 24u);
-    ASSERT(max_gap(0) <= 61000000u);                          /* cap: never more than ~60 s between scans */
+    ASSERT(sim_nscan >= 55u && sim_nscan <= 70u);
+    ASSERT(max_gap(0) <= 10100000u);                          /* cap: never more than 10 s between scans */
     ASSERT(scans_between(sim_now - 130000000u, sim_now) >= 2u);   /* still scanning at the end */
 
     /* 2. target at once: the 120 s refresh, as before */
@@ -176,7 +181,7 @@ int main(void)
     uint32_t i_found = 0;
     for (uint32_t i = 0; i < sim_nscan; i++) if (sim_scan_t[i] >= t_on) { i_found = i; break; }
     printf("late target: found %.1f s after it appeared\n", (sim_scan_t[i_found] - t_on) / 1e6);
-    ASSERT(sim_scan_t[i_found] - t_on <= 61000000u);
+    ASSERT(sim_scan_t[i_found] - t_on <= 10100000u);
     uint32_t n_found = sim_nscan;
     sim_run(240000000u);
     ASSERT(sim_nscan - n_found <= 2u);                        /* refresh cadence after the find */
@@ -195,7 +200,7 @@ int main(void)
     /* 'at most every 10 s': the last scan was 50 s ago, so the rescan comes at once (as on the base) */
     ASSERT(sim_scan_t[n_inv] - t_inv <= 100000u);
     ASSERT(sim_scan_t[n_inv + 1u] - sim_scan_t[n_inv] >= 9900000u && sim_scan_t[n_inv + 1u] - sim_scan_t[n_inv] <= 10100000u);
-    ASSERT(sim_nscan - n_inv <= 20u && max_gap(n_inv) <= 61000000u);
+    ASSERT(sim_nscan - n_inv <= 61u && max_gap(n_inv) <= 10100000u);   /* the 10 s of the base */
 
     /* 5b. diagnostics (depth_probe lists the title): the 10 s table, unchanged */
     sim_reset(1, 0, 1);
@@ -214,8 +219,8 @@ int main(void)
     sim_nrt = 0;                                              /* menu: no 16_16 target in the frame */
     uint32_t n0 = sim_nscan;
     while (sim_nscan == n0) sim_run(10000u);
-    printf("mv_fg: after the failed check the menu scan picks %s\n", V.ok ? "the stale address again" : "nothing");
-    ASSERT(!V.ok);                                            /* A was not in that scan */
+    printf("mv_fg: after the failed check the menu scan picks %s\n", V.ok ? "the failed address again" : "nothing");
+    ASSERT(!V.ok);                                            /* A is banned */
     sim_rt[0] = mv_target(A); sim_rt[1] = mv_target(B); sim_nrt = 2;
     n0 = sim_nscan;
     while (sim_nscan == n0) sim_run(10000u);
@@ -226,6 +231,26 @@ int main(void)
     while (!V.ok && sim_now < t_banA + 300000000u) sim_run(10000u);
     printf("mv_fg: A picked again %.1f s after its failure\n", (sim_now - t_banA) / 1e6);
     ASSERT(V.ok && V.addr == A && sim_now >= t_banA + 60000000u && sim_now <= t_banA + 125000000u);
+
+    /* 7. CUSA08519 (trace_p3c.txt:282-283): the walker sees the target in one scan only, then 0 targets */
+    sim_reset(1, 1, 0);
+    sim_depth = 1;
+    sim_rt[0] = mv_target(A); sim_nrt = 1;
+    sim_run(1000000u);
+    ASSERT(V.ok && V.addr == A);
+    sim_nrt = 0;
+    sim_run(100000000u);
+    ASSERT(V.ok && V.addr == A);
+    gv_mvfg_invalid();
+    uint64_t t_inv8 = sim_now; uint32_t n_inv8 = sim_nscan;
+    sim_run(59000000u);
+    ASSERT(!V.ok);                                            /* banned for 60 s */
+    while (!V.ok && sim_now < t_inv8 + 200000000u) sim_run(10000u);
+    printf("CUSA08519-like: target dropped, found again from the cached candidate %.1f s later (found %u, lost %u), "
+           "longest pause %.1f s\n", (sim_now - t_inv8) / 1e6, V.found, V.lost, max_gap(n_inv8) / 1e6);
+    ASSERT(V.ok && V.addr == A && V.found == 2u && V.lost == 1u);
+    ASSERT(sim_now >= t_inv8 + 60000000u && sim_now <= t_inv8 + 71000000u);
+    ASSERT(max_gap(n_inv8) <= 10100000u);
 
     printf("scanner (items 5, 6): all checks passed\n");
     return 0;

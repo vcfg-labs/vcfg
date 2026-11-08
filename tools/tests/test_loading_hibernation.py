@@ -119,6 +119,7 @@ static int g_work_garlic = 0;
 static int g_canvas_mode = 0;
 static int g_sim_cv_blocked = 0;            /* canvas frame still on the GPU (cv_busy / label not arrived) */
 static uint32_t g_sim_cv_unblock_on_sleep = 0;
+static uint32_t g_sim_cv_sleeps_in_own_alloc = 0;   /* waits for the canvas while g_own_alloc is raised */
 static int canvas_release_blocked(void) { return g_sim_cv_blocked; }
 static void canvas_forget_pool(void) { }
 
@@ -378,6 +379,7 @@ static int32_t sceKernelUsleep(uint32_t usec)
     if (g_sim_usleep_calls == 1 && g_pre_work != NULL) {
         g_sim_work_still_mapped_on_first_sleep = 1;
     }
+    if (g_sim_cv_blocked && g_own_alloc) g_sim_cv_sleeps_in_own_alloc++;
     if (g_sim_cv_unblock_on_sleep && g_sim_usleep_calls >= g_sim_cv_unblock_on_sleep) g_sim_cv_blocked = 0;
     if (g_sim_check_hibernating_in_sleep) {
         if (on_sub() == 0) g_sim_render_saw_hibernating = 1;
@@ -526,6 +528,7 @@ static void reset_hibernation_test_state(void)
     g_sim_render_saw_hibernating = 0;
     g_sim_cv_blocked = 0;
     g_sim_cv_unblock_on_sleep = 0;
+    g_sim_cv_sleeps_in_own_alloc = 0;
     g_sim_work_still_mapped_on_first_sleep = 0;
     g_sim_done_val_at_work_release = 0;
     g_shave_last_probe_s = -1;
@@ -764,6 +767,8 @@ static void test_scenario_d_canvas_busy_hibernation(void)
     printf("canvas busy, never finishes: hibernate_work_dm = %d, work %s\n", r, g_pre_work ? "kept" : "released");
     ASSERT(g_pre_work != NULL && g_pre_work_phys == 0x0E000000L);
     ASSERT(r == 0);
+    // review of e461256: the wait runs with g_own_alloc down (other game threads keep the valve and the shave)
+    ASSERT(g_sim_cv_sleeps_in_own_alloc == 0);
     // the game's allocation goes on with the other valve steps (not with our pool, which stays mapped and ours);
     // a second hibernation in the same episode does not wait again; FG resumes from the kept memory after 180 flips
     long ph = 0;
@@ -783,6 +788,7 @@ static void test_scenario_d_canvas_busy_hibernation(void)
     r = hibernate_work_dm(0, 0x10000000L, 0x200000u);
     printf("canvas busy for %u sleeps: hibernate_work_dm = %d, work %s\n", g_sim_usleep_calls, r, g_pre_work ? "kept" : "released");
     ASSERT(r == 1 && g_pre_work == NULL && g_work == NULL);
+    ASSERT(g_sim_cv_sleeps_in_own_alloc == 0);
     ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x2000000u, 0x200000u, 3, &ph) == 0);
     g_canvas_mode = 0;
 }
