@@ -203,16 +203,16 @@ static void test_pcl(void)
     printf("pc-lite, 2 buffers, 0x%zx free: %s, lite %d, 720 %d, pool 0x%zx, flex block %p\n", left,
            g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite, g_cv_720, g_pre_work_sz, g_cv_flex);
     ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);
-    ASSERT(g_cv_lite == 3 && g_cv_720 == 1 && g_pre_work_sz == CV_PCL_POOL_HY && g_cv_flex == NULL && g_sim_flex_avail == flex0);
+    ASSERT(g_cv_lite == 3 && g_cv_720 == 1 && g_pre_work_sz == CV_PCL_POOL_HY && g_cv_flex == NULL && flex0 - g_sim_flex_avail < CV_LITE_FLEX_BYTES);   // no weights + code block
     // 3 buffers and less: the ring
     lite_reset(0x40000000u, "CUSA00411");
     g_test_720 = 1; g_test_pcl = 1;
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
-    left = pcl_need(4, 0x400000u) + 0x600000u;
-    ASSERT(left < pcl_need(3, 0x400000u) + 0x600000u);
+    left = pcl_need(4, 0x400000u) + 0x80000u;   // the pc-lite ring fits, the lite ring (0x400000 + CV_LITE_POOL_RING) not
+    ASSERT(left < lite_need(2, 0x400000u));
     game_leaves(0x40000000u, left, 1);
     safe_try_activate(1u);
-    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && (g_cv_lite == 4 || g_cv_lite == 2));
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_cv_lite == 4 && g_pre_work_sz == CV_PCL_POOL_RING);
     printf("pc-lite, 3 buffers, 0x%zx free: lite %d, pool 0x%zx\n", left, g_cv_lite, g_pre_work_sz);
     // where the full canvas fits: unchanged with the flag on
     lite_reset(0x40000000u, "CUSA00411");
