@@ -2889,6 +2889,7 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
 static void safe_try_activate(uint32_t handle)
 {
     g_safe_done = 1;
+    g_cv_reserve_off = 1;   // canvas boot reserve: only while this check is pending
     STAGE("safe mode frame %u: check (title %s, %ux%u fmt=0x%x ngame=%d idx_hi=%d detected60=%d game_alloc_fail=%u)", g_flips,
           g_title_id, g_bw, g_bh, g_attr.format, g_ngame, g_game_idx_hi, g_detected_60fps, g_dbg_alloc_fail);
     STAGE("safe mode frame %u: free direct memory: largest block for align 0x10000 = 0x%zx, 0x200000 = 0x%zx (pool 0x%zx)", g_flips,

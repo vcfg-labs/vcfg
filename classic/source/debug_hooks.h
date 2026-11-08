@@ -60,6 +60,9 @@ static int g_shave_type = 0, g_shave_tail_mapped = 0, g_mem_tight = 0;
 #define CV_BOOT_RESERVE 0x2000000u
 static uint32_t g_cv_boot_reserve_n = 0;   // AvailableDirectMemorySize answers cut by CV_BOOT_RESERVE
 static uint32_t g_avail_reserve_n = 0;     // AvailableDirectMemorySize answers cut by the 8 MB reserve
+// 1 once the frame-120 check ran (safe_try_activate / safe mode given up): no canvas reserve after that.
+#define CV_RESERVE_OFF_FLAG 1
+static int g_cv_reserve_off __attribute__((unused)) = 0;
 // CUSA05571: its 2.36 classic start held 4 x 8 MB display buffers + work + base (0x21b0000) from plugin_load and the
 // game ran with no shave; the canvas start (8 MB reserve only) was marked tight and refused at frame 120 (CANVAS LOWMEM).
 static inline int cv_boot_reserve_title(void)
@@ -965,7 +968,11 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
         // Canvas boot reserve (cv_boot_reserve_title): the canvas takes all of its memory at frame 120, so the game is told
         // about the whole canvas budget. Reported, not held, and not "tight": a real shortage later (arena shave) still
         // marks it and frame 120 refuses as before.
+        // Only while the canvas activation is pending (g_cv_reserve_off: frame-120 check done) and, like the 8 MB branch
+        // (>= 16 MB), only on an answer >= CV_BOOT_RESERVE + 16 MB: a smaller or fragmented range is answered unchanged
+        // and frame 120 decides.
         if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && cv_boot_reserve_title()) {
+            if (g_cv_reserve_off || *sizeOut < CV_BOOT_RESERVE + 0x1000000u) return r;
             size_t dm_sz = sceKernelGetDirectMemorySize();
             size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
