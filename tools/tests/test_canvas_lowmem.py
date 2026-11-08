@@ -324,6 +324,18 @@ static void test_real_traces_canvas(void)
     ASSERT(fell_back_to_classic());                        // memory tight: the canvas never gets its pool here
     ASSERT(g_pre_work_sz != CV_POOL_BYTES);
     ASSERT(strcmp(g_last_safe_refuse, r8888) == 0);        // as the 8888 scanout on the same memory
+
+    // classic from the start (cv_classic_title: CUSA10249 boots with g_canvas_mode = 0, as 2.36), 2_10_10_10 scanout
+    replay_CUSA10249_0x137200000();
+    g_canvas_mode = 0;
+    g_t_dfmt = 9;
+    printf("CUSA10249 base PS4 trace, classic: free 0x%zx, ours 0x%zx, shaved %d (0x%zx), tight %d\n",
+           dm_avail(0x10000u), g_pre_size, g_shave_n, total_shaved_bytes(), g_mem_tight);
+    safe_try_activate(1u);
+    printf("CUSA10249 classic, frame 120: %s, base %d extra %d, work 0x%zx (phys %s), free after 0x%zx\n",
+           g_last_safe_refuse[0] ? g_last_safe_refuse : "classic activated", g_mbase, g_nbuf - g_mbase, g_pre_work_sz,
+           g_pre_work_phys >= 0 ? "DirectMemory" : "FlexibleMemory", dm_avail(0x10000u));
+    ASSERT(g_canvas_lowmem_classic == 0 && !refused("CANVAS FORMAT"));
 }
 
 // canvas_10bit (canvas_live.h): the 2_10_10_10 scanout (dfmt 9) is opt-in, dfmt 10 as before.
@@ -393,8 +405,9 @@ static void test_tenbit(void)
 // cv_classic_title (debug_hooks.h), used by plugin_load: exact title ids only.
 static void test_classic_titles(void)
 {
-    static const char *yes[] = { "CUSA13323" };
-    static const char *no[] = { "CUSA11456", "CUSA08519", "CUSA05571", "CUSA00411", "CUSA10249", "CUSA13324", "CUSA1145" };
+    static const char *yes[] = { "CUSA13323", "CUSA10249" };
+    static const char *no[] = { "CUSA11456", "CUSA08519", "CUSA05571", "CUSA00411", "CUSA04529", "CUSA102490", "CUSA1024",
+                                "CUSA13324", "CUSA1145" };
     for (unsigned i = 0; i < sizeof(yes) / sizeof(yes[0]); i++) {
         canvas_boot_reset(0x40000000u, yes[i]);
         ASSERT(cv_classic_title() == 1);
