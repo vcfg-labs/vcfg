@@ -19,6 +19,62 @@ _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp reg
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u) * 4u <= CV_SLOT_BYTES, "canvas DCB region");
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
+/* Lite layout (safe_try_activate: only where the full pool does not fit, or with the canvas_720 flag). The full pool is
+   scratch | weights | 1080p history | code | depth A/B, all DirectMemory (garlic). Lite: the weights and the code (also
+   the 720p passes, CV_CODE_ALL_BYTES) in one FlexibleMemory block (alloc_flex_gpu, read only by the GPU, as 2.36 kept
+   g_gpu / g_work there); DirectMemory pool = scratch | depth A/B [| history]. g_cv_lite 1: with the history (the same
+   data as the full canvas); 2: no history, A is read from the game's previous buffer on a 3/4-buffer ring that rotates
+   in turn (v2.36 pbuf_skip: the game renders into it again only after this DCB on the same ring), retain_b is not
+   dispatched, any other frame is cold (real B). Every pool address goes through cv_addr(): pool + offset in the full
+   layout, so the full canvas builds the same descriptors as before. */
+#define CV_LITE 1
+#define CV_LITE_POOL_RING (CV_WEIGHT_OFFSET + (CV_POOL_BYTES - CV_DEPTH_A_OFFSET))
+#define CV_LITE_POOL_HIST (CV_LITE_POOL_RING + (CV_CODE_OFFSET - CV_HISTORY_OFFSET))
+#define CV_LITE_FLEX_BYTES ((CV_HISTORY_OFFSET - CV_WEIGHT_OFFSET) + ((CV_CODE_ALL_BYTES + 0xFFFFu) & ~0xFFFFu))
+#define CV_720_SURFACE ((1280u * 720u * 4u + 0x7FFFu) & ~0x7FFFu)
+_Static_assert(CV_WEIGHT_OFFSET + CV_WEIGHT_BYTES <= CV_HISTORY_OFFSET && CV_HISTORY_OFFSET < CV_CODE_OFFSET &&
+               CV_CODE_OFFSET < CV_DEPTH_A_OFFSET && CV_DEPTH_A_OFFSET < CV_DEPTH_B_OFFSET, "canvas pool layout");
+static int g_cv_lite, g_cv_720;
+static void *g_cv_flex;
+static size_t cv_pool_need(void);
+
+static int canvas_720_flag(void)
+{
+    FILE *f = fopen("/data/bb_probe/canvas_720", "r");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static uint64_t cv_addr(uint32_t off)
+{
+    uint64_t pool = (uint64_t)(uintptr_t)g_work;
+    if (!g_cv_lite) return pool + off;
+    uint64_t flex = (uint64_t)(uintptr_t)g_cv_flex;
+    if (off < CV_WEIGHT_OFFSET) return pool + off;
+    if (off < CV_HISTORY_OFFSET) return flex + (off - CV_WEIGHT_OFFSET);
+    if (off < CV_CODE_OFFSET) return pool + CV_LITE_POOL_RING + (off - CV_HISTORY_OFFSET);
+    if (off < CV_DEPTH_A_OFFSET) return flex + (CV_HISTORY_OFFSET - CV_WEIGHT_OFFSET) + (off - CV_CODE_OFFSET);
+    return pool + CV_WEIGHT_OFFSET + (off - CV_DEPTH_A_OFFSET);
+}
+static uint8_t *cv_ptr(uint32_t off) { return (uint8_t *)(uintptr_t)cv_addr(off); }
+
+/* lite ring: the game buffer index of A (the real frame flipped before B) when the last flips rotate over 3 or 4
+   distinct buffers in turn and the ring is not a 2-buffer one; -1 otherwise */
+static int canvas_ring_a(uint32_t b_index)
+{
+    uint32_t n = (uint32_t)g_ngame, c = g_flip_ring_cnt;
+    if (n < 3u || n > 4u || g_runtime_2buf || c < 2u * n) return -1;
+    if (g_flip_ring_hist[(c - 1u) & 7u] != b_index) return -1;
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t v = g_flip_ring_hist[(c - 1u - k) & 7u];
+        if (v >= 16u || (int)v >= g_mbase || g_flip_ring_hist[(c - 1u - k - n) & 7u] != v) return -1;
+        for (uint32_t j = 0; j < k; ++j)
+            if (g_flip_ring_hist[(c - 1u - j) & 7u] == v) return -1;
+    }
+    return (int)g_flip_ring_hist[(c - 2u) & 7u];
+}
+
 static uint8_t *cv_ctl;
 static long cv_ctl_phys;
 static uint8_t *cv_initialized_pool;
@@ -198,14 +254,16 @@ static void canvas_close(void)
 
 static int canvas_setup(void)
 {
-    if (cv_fault || !g_work || g_work != g_pre_work || g_pre_work_sz != CV_POOL_BYTES) return 0;
-    if (g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES > CV_LIMIT) {
+    if (cv_fault || !g_work || g_work != g_pre_work || g_pre_work_sz != cv_pool_need() || (g_cv_lite && !g_cv_flex)) return 0;
+    if (g_pre_size + g_gpu_sz + cv_pool_need() + CV_CTL_BYTES > CV_LIMIT) {
         lg("CANVAS: allocation exceeds budget, native only\n");
         cv_fault = 1;
         return 0;
     }
     if (!cv_ctl) {
+        g_dm_no_flex = 1;   /* DirectMemory only */
         cv_ctl = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CTL_BYTES, 0x10000u, 0, &cv_ctl_phys);
+        g_dm_no_flex = 0;
         if (!cv_ctl) {
             lg("CANVAS: no descriptor memory, native only\n");
             cv_fault = 1;
@@ -214,16 +272,23 @@ static int canvas_setup(void)
         memset(cv_ctl, 0, CV_CTL_BYTES);
     }
     if (cv_initialized_pool != g_work) {
-        memcpy(g_work + CV_WEIGHT_OFFSET, cv_weights, CV_WEIGHT_BYTES);
+        memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);
         for (uint32_t i = 0; i < CV_COUNT; ++i) {
-            memcpy(g_work + CV_CODE_OFFSET + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
+            memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
         }
+        if (g_cv_lite)   /* the 720p passes: only the FlexibleMemory code block has room for them */
+            for (uint32_t i = 0; i < CV_720_COUNT; ++i)
+                memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass720[i].offset, cv_pass720[i].code, cv_pass720[i].bytes);
         CV_SFENCE();
         cv_initialized_pool = g_work;
         canvas_invalidate();
         lg("CANVAS: live 1080p midpoint, %u passes, direct=%zu bytes (pool %u, scanout %zu, control %u, base %u)\n",
-           CV_COUNT, g_pre_size + g_gpu_sz + CV_POOL_BYTES + CV_CTL_BYTES, CV_POOL_BYTES,
+           CV_COUNT, g_pre_size + g_gpu_sz + cv_pool_need() + CV_CTL_BYTES, (unsigned)cv_pool_need(),
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
+        if (g_cv_lite)
+            lg("CANVAS: lite pool (%s): weights + code in FlexibleMemory %p (%u bytes), DirectMemory pool %zu instead of %u, scanout %s\n",
+               g_cv_lite == 1 ? "1080p history kept" : "no history: A from the game's previous buffer on its 3/4-buffer ring",
+               g_cv_flex, CV_LITE_FLEX_BYTES, cv_pool_need(), CV_POOL_BYTES, g_cv_720 ? "1280x720 (canvas_720 flag)" : "1080p");
         if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active (RGB + structure)\n");
         if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
         if (CV_DEPTH_FG) lg("CANVAS: depth_fg passes built in (depth_near, depth_mbs); %s\n",
@@ -277,7 +342,7 @@ static void canvas_harvest(void)
     cv_last_gpu = t[0];
 #if CV_DEPTH_FG
     if (cv_zpend_read) {
-        if (canvas_depth_plausible(g_work + cv_zpend_slot)) {
+        if (canvas_depth_plausible(cv_ptr(cv_zpend_slot))) {
             cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen; cv_zbad = 0;
         } else {
             cv_zn_bad++;
@@ -367,6 +432,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                                     uint32_t slot, uint32_t seq, uint32_t dt_us, uint32_t route,
                                     int32_t handle, uint32_t mid_index, const uint32_t *tail)
 {
+    uint32_t b_index = g_flip_ring_cnt ? g_flip_ring_hist[(g_flip_ring_cnt - 1u) & 7u] : 0xFFFFu;   /* on_flip_2buf_track(B) ran just before */
     if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u ||
         pitch < 1920u || g_is_neo || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
         !canvas_setup()) return 0;
@@ -375,16 +441,23 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint8_t *page = cv_ctl + slot * CV_SLOT_BYTES;
     uint32_t *t = (uint32_t *)page;
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
-    uint64_t history = pool + CV_HISTORY_OFFSET;
+    uint64_t history = cv_addr(CV_HISTORY_OFFSET);
+    int ring_a = g_cv_lite == 2 ? canvas_ring_a(b_index) : -1;
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
-               cv_last_route != route || cv_last_handle != (uint32_t)handle;
+               cv_last_route != route || cv_last_handle != (uint32_t)handle || (g_cv_lite == 2 && ring_a < 0);
     int hitch = dt_us > 66667u || (cv_last_dt &&
                  ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
                   (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
-    make_t(t, cold ? B : history, 1920u, 1080u, cold ? pitch : 1920u, cold ? tile : 8u);
+    if (g_cv_lite == 2) {   /* no history: A is the game's previous buffer (same pitch / tile as B) */
+        make_t(t, cold ? B : g_buf[ring_a < 0 ? 0 : ring_a], 1920u, 1080u, pitch, tile);
+        if (ring_a < 0 && seq % CV_WINDOW == 0) lg("CANVAS: lite ring: the flips do not rotate over 3/4 buffers in turn: real B\n");
+    } else
+        make_t(t, cold ? B : history, 1920u, 1080u, cold ? pitch : 1920u, cold ? tile : 8u);
     make_t(t + 8, B, 1920u, 1080u, pitch, tile);
-    make_t(t + 16, mid, 1920u, 1080u, pitch, tile);
-    make_t(t + 24, history, 1920u, 1080u, 1920u, 8u);
+    if (g_cv_720) make_t(t + 16, mid, 1280u, 720u, 1280u, 8u);   /* linear 1280x720 surface (safe_try_activate) */
+    else make_t(t + 16, mid, 1920u, 1080u, pitch, tile);
+    if (g_cv_lite == 2) make_t(t + 24, B, 1920u, 1080u, pitch, tile);   /* never written: retain_b is not dispatched */
+    else make_t(t + 24, history, 1920u, 1080u, 1920u, 8u);
     canvas_float_texture(t + 32, pool + CV_FLOW_OFFSET, 256u, 128u, 256u, 14u);
     canvas_float_texture(t + 40, pool + CV_MASK_OFFSET, 256u, 128u, 256u, 4u);
     canvas_float_texture(t + 48, pool + CV_HUD_OFFSET, 480u, 270u, 512u, CV_STEADY_ANCHOR ? 12u : 2u);
@@ -401,7 +474,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     t[61] = (uint32_t)cold;
     t[62] = t[63] = 0;
     for (uint32_t i = 0; i < sizeof(cv_buffer) / sizeof(cv_buffer[0]); ++i)
-        make_v(t + CV_BUFFER_BASE / 4u + i * 4u, pool + cv_buffer[i].offset, cv_buffer[i].bytes);
+        make_v(t + CV_BUFFER_BASE / 4u + i * 4u, cv_addr(cv_buffer[i].offset), cv_buffer[i].bytes);
 #if CV_DEPTH_FG
     uint64_t zaddr = 0;
     uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
@@ -411,9 +484,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
         zread = 1;
         zuse = !cold && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
-        make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, pool + zslot, CV_DEPTH_BYTES);
+        make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
-               pool + (cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
+               cv_addr(cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
         zf[0] = 1u; zf[1] = zuse; zf[2] = (uint32_t)(zrev != 0);
         if (zaddr != cv_zaddr_log || !cv_zlogged) {
             lg("CANVAS: game depth %010llx (%u bytes, %s Z) -> depth_near + depth_mbs\n", (unsigned long long)zaddr, zbytes,
@@ -515,7 +588,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint64_t table = (uint64_t)(uintptr_t)t;
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
     p = canvas_stamp(p, ts, 1, 0);
-    uint64_t gb = pool + CV_CODE_OFFSET;  /* SET_PASS adds the compiled code offset. */
+    uint64_t gb = cv_addr(CV_CODE_OFFSET);  /* SET_PASS adds the compiled code offset. */
     const uint8_t *order = NULL;
     uint32_t count = CV_COUNT, wait = CV_WAIT_PASS;
 #if CV_MV_FG
@@ -525,6 +598,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (mvmode && pcmode) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
 #endif
 #endif
+    if (g_cv_lite == 2) count--;   /* retain_b (last in every order) copies B into the history: none in ring mode */
     for (uint32_t k = 0; k < count; ++k) {
         uint32_t i = order ? order[k] : k;
         if (k == wait) {
@@ -537,8 +611,16 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             p += 7;
             p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
         }
-        SET_PASS(cv_pass[i].offset, cv_pass[i].r1, cv_pass[i].r2);
-        *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[i].gx; *p++ = cv_pass[i].gy; *p++ = 1; *p++ = 1;
+        uint32_t v = CV_720_COUNT;
+        if (g_cv_720)
+            for (v = 0; v < CV_720_COUNT && cv_720_of[v] != i; ++v) {}
+        if (v < CV_720_COUNT) {   /* the 720p variant of a pass that writes the middle frame (stamps stay under i) */
+            SET_PASS(cv_pass720[v].offset, cv_pass720[v].r1, cv_pass720[v].r2);
+            *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass720[v].gx; *p++ = cv_pass720[v].gy; *p++ = 1; *p++ = 1;
+        } else {
+            SET_PASS(cv_pass[i].offset, cv_pass[i].r1, cv_pass[i].r2);
+            *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[i].gx; *p++ = cv_pass[i].gy; *p++ = 1; *p++ = 1;
+        }
         PASS_BARRIER();
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }

@@ -118,7 +118,7 @@ typedef struct {
 } fg_config_t;
 
 typedef struct {
-    uint32_t format;
+    uint32_t format, tilingMode, aspectRatio, width, height, pitchInPixel, option, reserved0;   // main.c VoAttr fields
 } VoAttr;
 
 static char g_title_id[16] = "CUSA13323";
@@ -126,7 +126,7 @@ static int g_known_game = 1;
 static int g_safe_done = 0, g_safe_active = 0;
 static int32_t g_game_flip_rate = 0;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920;
-static VoAttr g_attr = { 0x80000000u };
+static VoAttr g_attr = { .format = 0x80000000u };
 static int g_ngame = 2, g_game_idx_hi = 6, g_detected_60fps = 0, g_fmt_supported = 1;
 static uint64_t g_buf[16];
 static int g_mbase = 3, g_nbuf = 0, g_pcopy_avail = 0, g_pcopy_k = 2, g_nmid = 1;
@@ -518,7 +518,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
         return (int32_t)0x80020016u;
     g_sim_map_dm_calls++;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x40000u) {   // the base is aligned up by up to 256 KB
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {

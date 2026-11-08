@@ -796,6 +796,8 @@ static void *alloc_flex_gpu(size_t sz, size_t align)
     return aligned;
 }
 
+// 1: alloc_dm_range never falls back to FlexibleMemory (the canvas pool and control: DirectMemory only)
+static int g_dm_no_flex = 0;
 static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, long *phys_out)
 {
     long phys = 0; void *addr = NULL;
@@ -807,7 +809,7 @@ static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, 
     if (r != 0 || !addr) {
         if (stage == 2) sceKernelReleaseDirectMemory(phys, len);
         size_t dm_sz = sceKernelGetDirectMemorySize();
-        if (s == 0 && (size_t)e >= dm_sz) {
+        if (s == 0 && (size_t)e >= dm_sz && !g_dm_no_flex) {
             void *flex = alloc_flex_gpu(len, align);
             if (flex) {
                 if (phys_out) *phys_out = -1L;
@@ -986,7 +988,12 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
     }
     size_t wsz = g_hibernated_work_sz ? g_hibernated_work_sz : WORK_SZ_8;
     void *w = NULL;
-    if (dm2m >= 0x400000u || dm_avail(0x10000u) >= wsz) {
+    if (g_canvas_mode) {   // the canvas pool: DirectMemory only (garlic), never FlexibleMemory
+        g_dm_no_flex = 1;
+        w = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), wsz, 0x10000u, 3, &g_pre_work_phys);
+        g_dm_no_flex = 0;
+        if (w) g_pre_work_sz = wsz;
+    } else if (dm2m >= 0x400000u || dm_avail(0x10000u) >= wsz) {
         w = alloc_work_early(wsz, 3 /*WC_GARLIC*/);
         if (!w) w = alloc_work_early(wsz, 0 /*WB_ONION*/);
     } else {
@@ -2642,6 +2649,52 @@ static size_t safe_surface_stride(void)
     return (one < 0x100000 || one > 0x4000000 || (one & 0x7FFF)) ? 0 : one;
 }
 
+// Lite canvas (canvas_live.h CV_LITE_*): the weights and the code in one FlexibleMemory block, scratch + depth (+ the 1080p
+// history in mode 1) in DirectMemory; mode 2 needs a 3/4-buffer game ring. Chosen only where the full pool does not fit
+// in DirectMemory (checked before the scanout is allocated). The full pool and every other part of the canvas stay
+// DirectMemory only (no FlexibleMemory fallback). Test builds of this part without canvas_live.h: no lite pool.
+#ifndef CV_LITE
+#define CV_LITE_POOL_RING 0u
+#define CV_LITE_POOL_HIST 0u
+#define CV_LITE_FLEX_BYTES 0u
+#define CV_720_SURFACE 0u
+static int g_cv_lite, g_cv_720;
+static void *g_cv_flex;
+static int canvas_720_flag(void) { return 0; }
+#endif
+#define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
+static size_t cv_pool_need(void)
+{
+    return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : CV_POOL_BYTES;
+}
+// Does a canvas pool of `pool` bytes fit in DirectMemory with its scanout (`one`, from the late reserve or a free 2 MB
+// block with the 4 MB margin of the one-buffer rule below), control and base? Conservative: from free memory the scanout
+// and the rest must fit in the largest 2 MB block.
+static int canvas_dm_fits(size_t one, size_t pool)
+{
+    size_t scan = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu, rest = pool + CV_CTL_BYTES + GPU_SZ_BASE;
+    if (g_pre_mem && g_pre_size >= one) return dm_avail(0x10000u) >= rest;
+    size_t big = dm_avail(0x200000u);
+    return big >= scan + 0x400000u && big >= scan + rest;
+}
+// 1 lite with history, 2 lite ring, 0 neither fits (DirectMemory, or FlexibleMemory for weights + code + 8 MB margin)
+static int canvas_lite_choose(size_t one)
+{
+    if (!CV_LITE_FLEX_BYTES || !one) return 0;
+    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf, mode = 0;
+    if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
+    else if (ring_ok && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
+    size_t flex_av = 0;
+    int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
+    int flex_ok = fq == 0 && flex_av >= CV_LITE_FLEX_BYTES + CV_LITE_FLEX_MARGIN;
+    lg("canvas lite at frame %u: scanout 0x%zx, DirectMemory free 0x%zx (2 MB blocks 0x%zx), lite history needs 0x%x, "
+       "ring needs 0x%x (game buffers %d, 2-buffer ring %d), FlexibleMemory 0x%zx of 0x%x + 0x%x -> %s\n", g_flips, one,
+       dm_avail(0x10000u), dm_avail(0x200000u), CV_LITE_POOL_HIST, CV_LITE_POOL_RING, g_ngame, g_runtime_2buf, flex_av,
+       CV_LITE_FLEX_BYTES, CV_LITE_FLEX_MARGIN, !mode ? "does not fit" : !flex_ok ? "FlexibleMemory short" :
+       mode == 1 ? "lite with history" : "lite ring");
+    return flex_ok ? mode : 0;
+}
+
 static void *g_ext_va[8];
 static int g_ext_nm = 0;
 static int g_ext_attr_slot = -1;
@@ -2708,6 +2761,7 @@ static int safe_one_group(uint32_t handle, void *const *ext, int nm, int base, i
 {
     if (g_og2 < 0) g_og2 = vcfg_in_family(g_title_id, "CUSA02299") ? 1 : 0;
     if (!g_og2) return 0;
+    if (g_cv_720) return 0;   // canvas_720: the 1280x720 surface is a group of its own
     int32_t h = (int32_t)handle;
     int n = g_ngame + nm;
     const char *why = NULL;
@@ -2922,11 +2976,27 @@ static void safe_try_activate(uint32_t handle)
     if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u)) {
         safe_refuse("CANVAS FORMAT"); return;
     }
-    if (g_canvas_mode && g_mem_tight) canvas_lowmem_to_classic();
+    g_cv_lite = 0;
+    g_cv_720 = g_canvas_mode && canvas_720_flag();   // experiment, /data/bb_probe/canvas_720: generated frame 1280x720
+    if (g_canvas_mode) {
+        size_t one_cv = g_cv_720 ? CV_720_SURFACE : safe_surface_stride();
+        // the full pool is DirectMemory only, checked here (before the scanout): else lite, else classic
+        if (g_mem_tight || g_cv_720 || (one_cv && !canvas_dm_fits(one_cv, CV_POOL_BYTES))) {
+            g_cv_lite = canvas_lite_choose(one_cv);
+            if (!g_cv_lite && g_cv_720 && !g_mem_tight && canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES)) {
+                lg("canvas_720: no room for the lite layout, full 1080p canvas\n");
+                g_cv_720 = 0;
+            } else if (!g_cv_lite) {
+                g_cv_720 = 0;
+                canvas_lowmem_to_classic();
+            }
+        }
+    }
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
     size_t one = safe_surface_stride();
     if (!one) { safe_refuse("SURFACE SIZE"); return; }
+    if (g_cv_720) one = CV_720_SURFACE;
     int hi = g_game_idx_hi > g_ngame ? g_game_idx_hi : g_ngame;
     int want_pcopy = !g_canvas_mode && ((g_cfg.present_copy == 1) || (g_cfg.present_copy == 0 && g_ngame == 2));
     int hi_res = (g_bw > 1920 || g_bh > 1080);
@@ -2950,7 +3020,7 @@ static void safe_try_activate(uint32_t handle)
     }
     int avail_idx = free_end - free_base;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
-    if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
+    if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + cv_pool_need() + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
         safe_refuse("CANVAS DISPLAY BUDGET"); return;
     }
     if (want > avail_idx) want = avail_idx;
@@ -2996,10 +3066,23 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_pre_gpu) { safe_refuse("NO GPU MEM"); return; }
     if (g_canvas_mode && !g_pre_work) {
+        g_dm_no_flex = 1;   // the canvas pool never goes to FlexibleMemory (only the lite weights + code block)
         g_pre_work = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(),
-                                   CV_POOL_BYTES, 0x10000u, 3, &g_pre_work_phys);
-        g_pre_work_sz = g_pre_work ? CV_POOL_BYTES : 0u;
+                                   cv_pool_need(), 0x10000u, 3, &g_pre_work_phys);
+        g_dm_no_flex = 0;
+        g_pre_work_sz = g_pre_work ? cv_pool_need() : 0u;
         g_work_garlic = g_pre_work != NULL;
+        if (g_pre_work && g_cv_lite && !g_cv_flex) g_cv_flex = alloc_flex_gpu(CV_LITE_FLEX_BYTES, 0x10000u);
+        if (g_pre_work && g_cv_lite && !g_cv_flex) {
+            free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "canvas lite pool");
+            g_work_garlic = 0;
+        }
+        if (!g_pre_work) {
+            lg("canvas: pool 0x%zx (lite %d) not in DirectMemory (free 0x%zx), FlexibleMemory block %p\n", cv_pool_need(),
+               g_cv_lite, dm_avail(0x10000u), g_cv_flex);
+            safe_refuse("CANVAS POOL");
+            return;
+        }
     }
     if (!g_canvas_mode && !g_pre_work && stream_3buf) {
         g_pre_work = alloc_flex_gpu(WORK_SZ_8, 0x10000);
@@ -3018,6 +3101,10 @@ static void safe_try_activate(uint32_t handle)
     void *ext[8];
     for (int i = 0; i < nm; i++) ext[i] = m + (size_t)i * one;
     int32_t r1 = -1;
+    // canvas_720: our buffer is a linear 1280x720 surface in a group of its own (safe_one_group returns 0); g_attr holds its
+    // attributes only for the RegisterBuffers below and g_ext_attr, the game's are restored right after
+    VoAttr game_attr = g_attr;
+    if (g_cv_720) { g_attr.width = 1280u; g_attr.height = 720u; g_attr.pitchInPixel = 1280u; g_attr.tilingMode = 1u; }
     int og = safe_one_group(handle, ext, nm, base, &r1);   // 0: separate group below, 1: one group, 2: ours at base already
     int one_grp = (og == 1);
     if (one_grp) {
@@ -3034,11 +3121,12 @@ static void safe_try_activate(uint32_t handle)
         }
         STAGE("safe mode RegisterBuffers (late group at %d, %d x 0x%zx) = 0x%08x", base, nm, one, (unsigned)r1);
     }
-    if (r1 < 0) { safe_refuse("REGISTER FAILED"); return; }
+    if (r1 < 0) { g_attr = game_attr; safe_refuse("REGISTER FAILED"); return; }
     g_ext_attr_slot = one_grp ? -1 : r1;   // -1: ours share the game's group (never unregistered on their own)
     g_ext_nm = nm <= 8 ? nm : 8;
     for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[i];
     g_ext_attr = g_attr;
+    g_attr = game_attr;
     for (int i = 0; i < nm; i++) g_buf[base + i] = (uint64_t)(uintptr_t)ext[i];
     g_mbase = base;
     g_nbuf = base + nm;

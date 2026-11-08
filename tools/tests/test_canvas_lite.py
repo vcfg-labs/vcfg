@@ -53,6 +53,8 @@ static int canvas_720_flag(void) {{ return g_test_720; }}
 HELPERS = lm.TESTS_C[:lm.TESTS_C.index("static void test_reserve_05571(void)")]
 
 TESTS_C = HELPERS + r"""
+extern int _flushall(void);
+#define printf(...) (printf(__VA_ARGS__), _flushall())
 static void lite_reset(size_t dm, const char *tid)
 {
     canvas_boot_reset(dm, tid);
@@ -157,11 +159,12 @@ static void test_flex_short(void)
     ASSERT(fell_back_to_classic() && g_cv_lite == 0 && g_cv_flex == NULL);
 }
 
-// 5. not tight, but the full pool is refused after the scanout: lite pool from what is left (was NO WORK MEM)
+// 5. not tight, but the full pool does not fit DirectMemory (checked before the scanout; before, alloc_dm_range put the
+//    whole pool in FlexibleMemory without a word): lite pool
 static void test_full_pool_refused(void)
 {
     lite_reset(0x40000000u, "CUSA00411");
-    size_t left = 0x800000u + 0x400000u + CV_LITE_POOL_HIST + 0x200000u;   // scanout + margin, < scanout + full pool
+    size_t left = lite_need(1, 0x800000u) + 0x200000u;   // lite history fits, scanout + full pool does not
     ASSERT(left < full_need());
     game_leaves(0x40000000u, left, 0);
     safe_try_activate(1u);
@@ -175,6 +178,8 @@ static void test_720(void)
 {
     lite_reset(0x40000000u, "CUSA00411");
     g_test_720 = 1;
+    printf("720 test: free 0x%zx flex 0x%zx ngame %d one 0x%zx\n", dm_avail(0x10000u), g_sim_flex_avail, g_ngame, safe_surface_stride());
+    printf("choose %d fits %d flag %d\n", canvas_lite_choose(CV_720_SURFACE), canvas_dm_fits(CV_720_SURFACE, CV_LITE_POOL_HIST), canvas_720_flag());
     safe_try_activate(1u);
     printf("canvas_720 flag: %s, lite %d, 720 %d, surface %ux%u pitch %u tiling %u, scanout 0x%zx\n",
            g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite, g_cv_720, g_ext_attr.width,
@@ -277,10 +282,13 @@ def main() -> None:
     source = out / "test_canvas_lite.c"
     bitcode = out / "test_canvas_lite.bc"
     keys = [t["trace_key"] for t in TRACES]
+    for t in lm.TRACES:   # replay_c maps the low range first: a trace with nothing below gets 16 KB (16 KB less to share)
+        if int(t["pre_occupied_low"], 16) == 0:
+            t["pre_occupied_low"] = "0x4000"
     replays, runs = [], []
     for k in keys:
         flex = FLEX.get(k.split("_")[0], "0x2C00000")
-        replays.append(lm.replay_c(k, flex).replace(f"static void replay_{k}(void)", f"static void replay_{re.sub(r'[^A-Za-z0-9_]', '_', k)}(void)"))
+        replays.append(lm.replay_c(k, flex).replace("id_phys[64]; size_t id_len[64]", "id_phys[1024]; size_t id_len[1024]").replace(f"static void replay_{k}(void)", f"static void replay_{re.sub(r'[^A-Za-z0-9_]', '_', k)}(void)"))
         runs.append(f'    run_trace("{k}", replay_{re.sub(r"[^A-Za-z0-9_]", "_", k)}, {int(k in FULL_BASELINE)});')
     full_c = (
         lv.HARNESS_C + PRE + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
