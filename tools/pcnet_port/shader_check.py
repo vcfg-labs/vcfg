@@ -184,6 +184,8 @@ def torch_ref(net, t, rint=True):
             return torch_ref(net, t, False)
     cc, f, hl = vq.all_inputs(t, net.variant)
     x = (vq.qfeat2_cb if isinstance(net, vq.NetCB) else M.qfeat2)(cc[None], f[None], hl[None])
+    if isinstance(net, vq.NetCBZ):          # vq2z: + the 7 depth features
+        x = torch.cat((x, vq.zfeat_cb(f[None])), 1)
     h0 = F.relu(net.l0(x))[0]
     L = net.core(x)[0]
     out, w = net(cc[None], f[None], hl[None])

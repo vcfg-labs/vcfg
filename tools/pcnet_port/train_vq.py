@@ -6,6 +6,9 @@ there is): the net may still take A0 / B0 where they are right (static HUD, stat
 content (the silhouette copies of 75670726 on the console, fast thin objects).
 PC_FAST = dir of prep_fast.py crops (final vq inputs, no delta): each batch sample is a fast crop with probability
 PC_FAST_FRAC (default .4); PC_INIT = run dir to start from (its net.pt); PC_ITERS, PC_LR override the recipe's 40000 / 2e-3.
+PC_RESUME=1: continue RUN_DIR from its net.pt (the iteration it saved; the optimizer state too when saved, else
+fresh AdamW moments) with the same OneCycle schedule fast-forwarded.
+PC_ZFEAT=1 (vq2 only): vq.NetCBZ, + the 7 depth features of vq.zfeat_cb.
 Usage: train_vq.py DELTA_DIR RUN_DIR"""
 import json, random, sys, time
 from pathlib import Path
@@ -23,9 +26,10 @@ ABPEN = float(os.environ.get('PC_ABPEN', '0'))
 FAST = os.environ.get('PC_FAST', '')
 FAST_FRAC = float(os.environ.get('PC_FAST_FRAC', '0.4')) if FAST else 0.0
 INIT = os.environ.get('PC_INIT', '')
+ZFEAT = os.environ.get('PC_ZFEAT', '') == '1'
 ARGS = dict(tag=VARIANT, variant=VARIANT, abpen=ABPEN, iters=int(os.environ.get('PC_ITERS', '40000')), c=12, ce=16, rh=6,
             norefine=True, bs=12, lr=float(os.environ.get('PC_LR', '0.002')), seed=int(os.environ.get('PC_SEED', '0')),
-            v2=True, nofull=True, lam=0.01, delta=str(DELTA), fast=FAST, fast_frac=FAST_FRAC, init=INIT)
+            v2=True, nofull=True, lam=0.01, delta=str(DELTA), fast=FAST, fast_frac=FAST_FRAC, init=INIT, zfeat=ZFEAT)
 
 
 class Pool(T.Pool):
@@ -104,15 +108,28 @@ def main():
         assert not (set(fnames) & vb) and not (set(names) & vb), 'val burst in the train crops'
         fpool = FastPool(fnames, {})
         log(f'fast crops: bursts {len(fnames)} frac {FAST_FRAC}')
-    net = (vq.NetCB if VARIANT == 'vq2' else M.Net2)(a['c'], a['ce'], a['rh'], not a['norefine']).to(C.DEV)
+    net = ((vq.NetCBZ if ZFEAT else vq.NetCB) if VARIANT == 'vq2' else M.Net2)(a['c'], a['ce'], a['rh'], not a['norefine']).to(C.DEV)
     log(f'cost {json.dumps(net.cost())}')
     if INIT:
         net.load_state_dict(torch.load(Path(INIT) / 'net.pt', weights_only=False)['state'])
         log(f'init from {INIT}')
     opt = torch.optim.AdamW(net.parameters(), a['lr'], weight_decay=1e-4)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a['lr'], total_steps=a['iters'], pct_start=.05)
+    start = 0
+    if os.environ.get('PC_RESUME') == '1' and (OUT / 'net.pt').exists():
+        d = torch.load(OUT / 'net.pt', weights_only=False)
+        net.load_state_dict(d['state'])
+        start = d.get('it', -1) + 1
+        if start <= 0:          # older saves: the last 'it N' of the log
+            start = max(int(l.split()[1]) for l in (OUT / 'train.log').read_text().splitlines() if l.startswith('it ')) + 1
+        if 'opt' in d:
+            opt.load_state_dict(d['opt'])
+        for _ in range(start):
+            sch.step()
+        random.seed(a['seed'] + start); torch.manual_seed(a['seed'] + start)
+        log(f'resume at it {start} (optimizer state {"loaded" if "opt" in d else "fresh"})')
     t0, acc = time.time(), []
-    for it in range(a['iters']):
+    for it in range(start, a['iters']):
         u, f, xy = mixed_batch(pool, fpool, a['bs'])
         flip = torch.rand(a['bs'], device=C.DEV) < .5
         c, g, f, hl = T.to_dev(u, f, flip)
@@ -139,7 +156,7 @@ def main():
             log(f'it {it} loss*255 {np.mean(acc) * 255:.3f} {time.time() - t0:.0f}s wmean '
                 + ' '.join(f'{x:.2f}' for x in w.mean((0, 2, 3)).tolist()))
             acc = []
-            torch.save(dict(state=net.state_dict(), args=a), OUT / 'net.pt')
+            torch.save(dict(state=net.state_dict(), args=a, it=it, opt=opt.state_dict()), OUT / 'net.pt')
     torch.save(dict(state=net.state_dict(), args=a), OUT / 'net.pt')
     log('done')
 

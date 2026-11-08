@@ -14,8 +14,9 @@ nearest + border), bilinear = the sampler (clamp to edge, align_corners False), 
 pc_cell    (quarter) cellstat = (pool4 vB, max4x4 lz(zB), hole of B's splat = key 0); key = 0
 pc_splat   (quarter) A's cells forward along their own vector (-vAq), key = (near depth A 14 bit + 1) << 18 | s
 pc_resolve (quarter) A's winner (holes: farthest key on rings 1..4, else own) -> corrected_flow.zw = .5 D, hole flag
-pc_nbr     (quarter) the 3x3 cell features: nbr_dis(pool4 vB), nbr_dis(vAq), jump (FP16)
-pc_feat    (quarter) the 38 qfeat2 features from the 16 pixels of the cell, 1x1 l0 + relu -> h0 (12, FP16)
+pc_nbr     (quarter) the 3x3 cell features: nbr_dis(pool4 vB), nbr_dis(vAq), jump, vq2z: zN = local near (FP16)
+pc_feat    (quarter) the 38 qfeat2 features from the 16 pixels of the cell (vq2z: + the 7 zfeat_cb depth features),
+                     1x1 l0 + relu -> h0 (12, FP16)
 pc_l1      (quarter) DW 3x3 + 1x1 + relu -> h1 (12, FP16)
 pc_pool    (eighth)  2x2 average -> e0 (12)
 pc_d1/2/3  (eighth)  d1 = DW + 1x1 12->16 + relu; e2 = e1 + DW(dil 2); e3 = e2 + DW(dil 4); u = up 1x1 16->12
@@ -41,6 +42,11 @@ declare float @llvm.log2.f32(float)
 # cell centres (tools/pcnet_port/vq.py VARIANT); the quarter features use the cell values in both
 def va_bilinear():
     return weights().get('_meta', {}).get('variant', 'vq') == 'vq2'
+
+
+def zfeat():
+    """vq2z (tools/pcnet_port/vq.py zfeat_cb): + 7 depth features relative to the local near layer"""
+    return bool(weights().get('_meta', {}).get('args', {}).get('zfeat'))
 # candidates rounded to 8 bit as the training cache (q8) or not (saves ~6 VALU per channel; < 0.5/255 per candidate)
 Q8 = False
 NC = 12
@@ -52,7 +58,7 @@ LOG2E = 1.4426950408889634
 PC_BUFFERS = (
     ('vprev', QN * 4, True),           # A's vector at the cell centres, raw FP16 x 2 (pc_vcopy -> next frame)
     ('cellstat', QN * 16, False),      # FP32 x 4: pool4 vB x, y, cell max lz(zB), holes (B + 2 A)
-    ('nbr', QN * 8, False),            # FP16 x 4: nbr_dis(vB) / 8, nbr_dis(vA) / 8, jump (clamped as qfeat), 0
+    ('nbr', QN * 8, False),            # FP16 x 4: nbr_dis(vB) / 8, nbr_dis(vA) / 8, jump (clamped as qfeat), zN (vq2z) or 0
     ('h0a', QN * 2 * 4, False), ('h0b', QN * 2 * 8, False),     # h0 channels 0-3 / 4-11
     ('h1', QN * 2 * 12, False),        # h1, then g in place
     ('e0', EN * 2 * 12, False), ('e1', EN * 2 * 16, False), ('e2', EN * 2 * 16, False), ('u', EN * 2 * 12, False),
@@ -474,7 +480,8 @@ def _norm(k, ax, ay, bx, by):
 
 def pc_nbr(k, s):
     """qfeat: nbr_dis = max over the 8 neighbours (replicate) of |v - v(n)|, of pool4 vB and of vAq, / 8 clamped to
-    [0, 4]; jump = (max - min of the cell maxima of lz(zB) over the 3x3, -inf padding = in-bounds only) / 4 in [0, 2]"""
+    [0, 4]; jump = (max - min of the cell maxima of lz(zB) over the 3x3, -inf padding = in-bounds only) / 4 in [0, 2];
+    vq2z: zN = that 3x3 max itself (the local near layer, lz units) in the 4th channel"""
     scale = _setup(k, s)
     i, x, y = _reset_gate(k, QW, QH)
     cs = _vdesc(k, s, 'cellstat')
@@ -499,17 +506,19 @@ def pc_nbr(k, s):
     nd = _vdesc(k, s, 'nbr')
     b = k.op('shl', i, 3)
     for j, v in enumerate((k.clampf(k.fm(nb_b, f(1 / 8)), 0, 4), k.clampf(k.fm(nb_a, f(1 / 8)), 0, 4),
-                           k.clampf(k.fm(k.fs(zmax, zmin), f(.25)), 0, 2), f(0))):
+                           k.clampf(k.fm(k.fs(zmax, zmin), f(.25)), 0, 2), zmax if zfeat() else f(0))):
         _sth(k, nd, k.op('add', b, 2 * j), v)
 
 
 FEATS = 38
+NZ = 7          # vq2z depth features after the 38
 
 
 def pc_feat(k, s):
     """lane = pixel (16x4 tile, 4 cells): the pixel's 26 contributions (WB1 3, |c - WB1| 9, pairs 5, up-sampled hole
-    flags 2, zrel 4, sky 3), summed per cell through LDS; the leader lane of each cell adds the cell features and
-    runs l0 (qfeat2 order), relu -> h0"""
+    flags 2, zrel 4, sky 3; vq2z + 5: zrel of zBq1, zBq2, zAb1, zAb2, zAa1 against the cell's zN), summed per cell
+    through LDS; the leader lane of each cell adds the cell features (vq2z + zrel(cell max lz(zB), zN), zrel(lz(zAn),
+    zN)) and runs l0 (qfeat2 order, then vq.zfeat_cb order), relu -> h0"""
     W = weights()
     scale = _setup(k, s)
     px0, py, i = _tile(k, s)
@@ -573,6 +582,9 @@ def pc_feat(k, s):
         stream(k, s, px, py, X, Y, g, sink)
         return out
     _lds_put(k, k.accumulate('pxc', npx, [f(0)] * 17, body_c), 0)
+    ZF = zfeat()
+    nd = _vdesc(k, s, 'nbr')
+    zN = _ldh(k, nd, k.op('add', k.op('shl', i, 3), 6)) if ZF else None
 
     def body_z(it, a):
         ix, px = pix(it)
@@ -587,9 +599,13 @@ def pc_feat(k, s):
             out.append(k.fa(a[2 + j], zrel(p_, q_)))
         for j, zz in enumerate((zq1, zab1, zaa1)):
             out.append(k.fa(a[6 + j], k.sel(k.compare('olt', zz, f(-29), 'float'), f(1), f(0))))
+        if ZF:          # vq2z: each candidate's source depth against the local near layer
+            for j, zz in enumerate((zq1, zq2, zab1, zab2, zaa1)):
+                out.append(k.fa(a[9 + j], zrel(zz, zN)))
         return out
-    _lds_put(k, k.accumulate('pxz', npx, [f(0)] * 9, body_z), 17)
-    S = _reduce_finish(k, ['add'] * 26)
+    NZP = 5 if ZF else 0
+    _lds_put(k, k.accumulate('pxz', npx, [f(0)] * (9 + NZP), body_z), 17)
+    S = _reduce_finish(k, ['add'] * (26 + NZP))
     # leader lane: per-cell features, l0
     w0, b0 = W['l0.weight'], W['l0.bias']
     acc = [lit(b0[o]) for o in range(NC)]
@@ -618,7 +634,6 @@ def pc_feat(k, s):
         fold(20 + j, v)
     vbx = _ldf(k, cs, k.op('shl', i, 4))
     vby = _ldf(k, cs, k.op('add', k.op('shl', i, 4), 4))
-    nd = _vdesc(k, s, 'nbr')
     nb = [_ldh(k, nd, k.op('add', k.op('shl', i, 3), 2 * j)) for j in range(3)]
     vAc = _vprev(k, s, i, scale)
     cellf = [k.clampf(k.fm(vbx, f(1 / 32)), -4, 4), k.clampf(k.fm(vby, f(1 / 32)), -4, 4),
@@ -628,6 +643,12 @@ def pc_feat(k, s):
     for j, v in enumerate(cellf):
         fold(23 + j, v)
     assert 23 + len(cellf) == FEATS
+    if ZF:
+        zc = _ldf(k, cs, k.op('add', k.op('shl', i, 4), 8))
+        zac = _lz(k, k.read('depth_a', i))
+        zf = [q16(S[26 + j]) for j in range(5)] + [k.clampf(k.fm(k.fs(zz, zN), f(.5)), -2, 2) for zz in (zc, zac)]
+        for j, v in enumerate(zf):
+            fold(FEATS + j, v)
     for o in range(NC):
         act_st(k, s, 'h0', o, i, _relu(k, acc[o]))
 

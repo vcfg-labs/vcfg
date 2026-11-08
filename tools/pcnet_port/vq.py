@@ -165,8 +165,43 @@ def load_net(run):
         net = E.load_net(run)
         net.variant = a.get('variant', 'vq')
         return net
-    net = NetCB(a['c'], a['ce'], a['rh'], False).to(C.DEV)
+    net = (NetCBZ if a.get('zfeat') else NetCB)(a['c'], a['ce'], a['rh'], False).to(C.DEV)
     net.load_state_dict(d['state']); net.eval()
     net.v2, net.nofull = True, True
     net.variant = 'vq2'
     return net
+
+
+# ------------------------------------------------------------------ vq2z: + game depth relative to the local near layer
+NZ = 7
+
+
+def zfeat_cb(f):
+    """7 quarter features: depth of each candidate's source relative to the local near layer zN (max over the 3x3 cells
+    of the cell max lz(zB), the pc_nbr window), zrel (log2 ratio / 2, clamped +-2: format-free, 0 = on the near layer,
+    < 0 = behind it): zBq1, zBq2, zAb1, zAb2, zAa1 per pixel pooled over the checkerboard pixels, and per cell the cell's
+    own B near (max lz(zB)) and A near (zAn) against zN"""
+    z = f[:, 4:11]
+    zc = F.max_pool2d(z[:, 0:1], 4)
+    zN = F.max_pool2d(zc, 3, 1, 1)
+    zNu = up4(zN)
+    zr = M.zrel
+    pix = [pool4cb(zr(z[:, j:j + 1], zNu)) for j in (2, 3, 4, 5, 6)]
+    zAc = F.max_pool2d(z[:, 1:2], 4)
+    return torch.cat(pix + [zr(zc, zN), zr(zAc, zN)], 1)
+
+
+class NetCBZ(NetCB):
+    """NetCB with zfeat_cb appended to the l0 input (38 + 7)"""
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.l0 = torch.nn.Conv2d(M.NQ2 + NZ, self.c, 1)
+
+    def forward(self, c, f, holes):
+        lg = self.core(torch.cat((qfeat2_cb(c, f, holes), zfeat_cb(f)), 1))
+        L = F.interpolate(lg, size=c.shape[-2:], mode='bilinear', align_corners=False)
+        for j in getattr(self, 'drop', ()):
+            L[:, j] = -1000
+        w = torch.softmax(L, 1)
+        out = sum(w[:, k:k + 1] * M.cand(c, k) for k in range(M.NC2))
+        return out, w
