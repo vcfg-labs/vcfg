@@ -48,7 +48,7 @@ MAIN_SAFE_ACTIVATE = (
     "    return alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, 0x200000, 3, &g_pre_mem_phys);\n"
     "}\n"
     "static void on_register_buffers_2buf(int count, size_t surf_sz) {\n"
-    "    if (count == 2 && !g_pcopy_avail) {\n"
+    "    if (count == 2 && !g_pcopy_avail && g_cfg.present_copy != 2) {   /* as main.c: no history with present_copy=2 */\n"
     "        if (alloc_pbuf_history(surf_sz)) g_pcopy_avail = 1;\n"
     "    }\n"
     "}\n"
