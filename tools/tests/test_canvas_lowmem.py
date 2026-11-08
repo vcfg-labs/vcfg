@@ -11,9 +11,16 @@ test_lowmem_valve.py, with g_canvas_mode = 1 and the real canvas constants.
    alone does not mark the memory tight, so frame 120 sets up the canvas from the memory the game left free.
 2. Unchanged: other titles in canvas mode and CUSA05571 outside canvas mode keep the 8 MB reserve and g_mem_tight.
 3. CUSA05571: a real shortage after the reserve (arena shave) still refuses with CANVAS LOWMEM.
-4. Real boot traces (tools/tests/real_traces.json) in canvas mode: CUSA13323 and CUSA10249 on the base PS4 leave far
-   less DirectMemory than the canvas needs, so both stay refused (CUSA10249 by its 2_10_10_10 scanout first, and by
-   LOWMEM if the format were accepted). Prints the measured free memory.
+4. Real boot traces (tools/tests/real_traces.json) in canvas mode: CUSA13323, CUSA11456 and CUSA10249 on the base PS4
+   leave far less DirectMemory than the canvas needs. CUSA10249 stays refused by its 2_10_10_10 scanout (CANVAS FORMAT).
+5. Memory tight at frame 120 (was: CANVAS LOWMEM, the game ran with no frame generation): the check falls back to the
+   classic (2.36) activation instead of refusing. CUSA13323 on its base PS4 trace gets what 2.36 had on the console
+   (arena shave 0x800000, "activated at frame 120 (base=15, extra=1)", work memory garlic): one generated-frame buffer
+   from the 8 MB late reserve, work + base in DirectMemory, no canvas pool.
+6. CUSA13323 / CUSA11456 (exact title ids): classic from plugin_load on (cv_classic_title), so the whole start is the
+   2.36 one (virtual flip queue, GV, shave14 decision, profile M2-R2-P3-T0-F30). The 2.36 profile and the arena-shave
+   rule of the family are locked here too. Other titles keep the canvas.
+Prints the measured free memory.
 """
 import importlib.util
 import json
@@ -90,10 +97,10 @@ static void canvas_boot_reset(size_t dm, const char *tid)
     reset_shave_state();
     for (int i = 0; i < 15; i++) { g_title_id[i] = tid[i]; if (!tid[i]) break; }
     g_title_id[15] = 0;
-    g_canvas_mode = 1;
+    g_canvas_mode = 1; g_canvas_lowmem_classic = 0;
     g_cv_boot_reserve_n = 0; g_cv_reserve_off = 0;
     g_cfg.audio_fix = strcmp(tid, "CUSA10249") == 0 ? 1 : 0;
-    g_cfg.shave_mode = (strcmp(tid, "CUSA13323") == 0) ? 2 : 0;   // cfg_apply_title_defaults (CUSA11456 family)
+    g_cfg.shave_mode = (strcmp(tid, "CUSA13323") == 0 || strcmp(tid, "CUSA11456") == 0) ? 2 : 0;   // cfg_apply_title_defaults (CUSA11456 family)
     g_t_dfmt = 10;
     g_safe_done = 0; g_safe_active = 0; g_last_safe_refuse[0] = 0;
     g_pbuf = NULL; g_pcopy_avail = 0;
@@ -121,6 +128,12 @@ static size_t game_takes_available(void)
 }
 
 static int refused(const char *why) { return strcmp(g_last_safe_refuse, why) == 0; }
+
+// Memory tight at frame 120 in canvas mode: no CANVAS LOWMEM refusal, the classic check ran instead (canvas off from here).
+static int fell_back_to_classic(void)
+{
+    return !refused("CANVAS LOWMEM") && g_canvas_mode == 0 && g_canvas_lowmem_classic == 1;
+}
 
 static void test_reserve_05571(void)
 {
@@ -155,7 +168,10 @@ static void test_reserve_05571(void)
     ASSERT(g_mem_tight == 1 && g_shave_n == 1);
     g_flips = 120;
     safe_try_activate(1u);
-    ASSERT(refused("CANVAS LOWMEM") && g_safe_active == 0);
+    printf("CUSA05571 canvas, memory tight at frame 120 -> classic check: %s (free 0x%zx)\n",
+           g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", dm_avail(0x10000u));
+    ASSERT(fell_back_to_classic());
+    ASSERT(g_pre_work_sz != CV_POOL_BYTES);   // never the canvas pool on the classic path
 }
 
 // Review 5 (5e81601) non-blockers: no cut after the frame-120 check, and no cut on small or fragmented ranges.
@@ -171,12 +187,13 @@ static void test_reserve_limits_05571(void)
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0);
     printf("CUSA05571 canvas: after CANVAS FORMAT the game is told 0x%zx (free 0x%zx)\n", av, dm_avail(0x200000u));
     ASSERT(av == dm_avail(0x200000u) && av == CV_BOOT_RESERVE);
-    // the same after a LOWMEM refusal with more memory free (no cut at all once the check ran)
+    // tight with more memory free: the classic check activates (it was CANVAS LOWMEM), no cut once the check ran
     canvas_boot_reset(0x40000000u, "CUSA05571");
     g_mem_tight = 1;
     safe_try_activate(1u);
-    ASSERT(refused("CANVAS LOWMEM"));
-    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x40000000u);
+    ASSERT(fell_back_to_classic() && g_last_safe_refuse[0] == 0 && g_safe_active == 1);
+    ASSERT(g_pre_work_sz == WORK_SZ_8 && g_pre_gpu != NULL);
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == dm_avail(0x200000u));
 
     // b. fragmented: 2 x 20 MB free, largest block 20 MB < reserve + 16 MB -> nothing cut, not tight
     canvas_boot_reset(0x40000000u, "CUSA05571");
@@ -207,12 +224,20 @@ static void test_reserve_limits_05571(void)
 
 static void test_unchanged_elsewhere(void)
 {
-    // 2a. another title in canvas mode: 8 MB reserve, tight, CANVAS LOWMEM (as before)
+    // 2a. another title in canvas mode: 8 MB reserve, tight (as before); frame 120 now runs the classic check (was
+    //     CANVAS LOWMEM). The 8 MB the game left is one scanout without the 4 MB margin: classic refuses on its own.
     canvas_boot_reset(0x40000000u, "CUSA00411");
     size_t av = game_takes_available();
     ASSERT(av == 0x40000000u - 0x800000u && g_mem_tight == 1);
     safe_try_activate(1u);
-    ASSERT(refused("CANVAS LOWMEM"));
+    printf("CUSA00411 canvas, tight -> classic check: %s\n", g_last_safe_refuse[0] ? g_last_safe_refuse : "activated");
+    ASSERT(fell_back_to_classic());
+    ASSERT(refused("NO DISPLAY MEM") && g_safe_active == 0);
+    // 2c. canvas fits (not tight): canvas as before, no classic fallback
+    canvas_boot_reset(0x40000000u, "CUSA00411");
+    safe_try_activate(1u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);
+    ASSERT(g_pre_work_sz == CV_POOL_BYTES && g_nbuf - g_mbase == 1);
     // 2b. CUSA05571 outside canvas mode: 8 MB reserve, tight (as before)
     canvas_boot_reset(0x40000000u, "CUSA05571");
     g_canvas_mode = 0;
@@ -223,14 +248,46 @@ static void test_unchanged_elsewhere(void)
 
 __REPLAYS__
 
+// What 2.36 had on the console for CUSA13323: arena shave 0x800000, one generated-frame buffer at index 15
+// (base=15, extra=1) from the 8 MB late reserve, work memory garlic (DirectMemory), no canvas pool.
+static void assert_236_classic_13323(void)
+{
+    ASSERT(g_shave_n == 1 && total_shaved_bytes() == 0x800000u);
+    ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_mbuf_state == 1);
+    ASSERT(g_mbase == 15 && g_nbuf - g_mbase == 1 && g_nmid == 1 && g_pcopy_avail == 0);
+    ASSERT(g_pre_work != NULL && g_pre_work_sz == WORK_SZ_8 && g_pre_work_phys >= 0 && g_work_garlic == 1);
+    ASSERT(g_pre_gpu != NULL && g_pre_gpu_phys >= 0);
+}
+
 static void test_real_traces_canvas(void)
 {
     replay_CUSA13323_0x13ca00000();
-    printf("CUSA13323 base PS4 trace, canvas mode: free 0x%zx (2 MB blocks 0x%zx), ours 0x%zx, shaved %d, tight %d, canvas needs 0x%zx\n",
-           dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_shave_n, g_mem_tight, canvas_need());
+    printf("CUSA13323 base PS4 trace, canvas mode: free 0x%zx (2 MB blocks 0x%zx), ours 0x%zx, shaved %d (0x%zx), tight %d, canvas needs 0x%zx\n",
+           dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_shave_n, total_shaved_bytes(), g_mem_tight, canvas_need());
     ASSERT(g_mem_tight == 1 && dm_avail(0x10000u) + g_pre_size < canvas_need());
     safe_try_activate(1u);
-    ASSERT(refused("CANVAS LOWMEM"));
+    printf("CUSA13323 canvas mode, frame 120: %s, base %d extra %d, work 0x%zx (phys %s), free after 0x%zx\n",
+           g_last_safe_refuse[0] ? g_last_safe_refuse : "classic activated", g_mbase, g_nbuf - g_mbase, g_pre_work_sz,
+           g_pre_work_phys >= 0 ? "DirectMemory" : "FlexibleMemory", dm_avail(0x10000u));
+    ASSERT(fell_back_to_classic());
+    assert_236_classic_13323();
+
+    // classic from the start (cv_classic_title: CUSA13323 boots with g_canvas_mode = 0, as 2.36)
+    replay_CUSA13323_0x13ca00000();
+    g_canvas_mode = 0;
+    printf("CUSA13323 base PS4 trace, classic: free 0x%zx, ours 0x%zx, shaved %d (0x%zx), tight %d\n",
+           dm_avail(0x10000u), g_pre_size, g_shave_n, total_shaved_bytes(), g_mem_tight);
+    safe_try_activate(1u);
+    ASSERT(g_canvas_lowmem_classic == 0);
+    assert_236_classic_13323();
+
+    replay_CUSA11456_0x13ca00000();
+    printf("CUSA11456 base PS4 trace, canvas mode: free 0x%zx (2 MB blocks 0x%zx), ours 0x%zx, shaved %d (0x%zx), tight %d, canvas needs 0x%zx\n",
+           dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_shave_n, total_shaved_bytes(), g_mem_tight, canvas_need());
+    ASSERT(g_mem_tight == 1 && dm_avail(0x10000u) + g_pre_size < canvas_need());
+    safe_try_activate(1u);
+    printf("CUSA11456 canvas mode, frame 120: %s\n", g_last_safe_refuse[0] ? g_last_safe_refuse : "classic activated");
+    ASSERT(fell_back_to_classic() && g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_nbuf - g_mbase == 1);
 
     replay_CUSA10249_0x137200000();
     printf("CUSA10249 base PS4 trace, canvas mode: free 0x%zx (2 MB blocks 0x%zx), ours 0x%zx, shaved %d, tight %d, canvas needs 0x%zx\n",
@@ -239,9 +296,26 @@ static void test_real_traces_canvas(void)
     g_t_dfmt = 9;   // scanout 0x88000000 (2_10_10_10) at frame 120
     safe_try_activate(1u);
     ASSERT(refused("CANVAS FORMAT"));
+    ASSERT(g_canvas_mode == 1 && g_canvas_lowmem_classic == 0);   // FORMAT is checked first: no classic fallback here
     g_safe_done = 0; g_last_safe_refuse[0] = 0; g_t_dfmt = 10;   // the same memory with an 8888 scanout
     safe_try_activate(1u);
-    ASSERT(refused("CANVAS LOWMEM"));
+    printf("CUSA10249 (8888 scanout) canvas mode, frame 120: %s\n", g_last_safe_refuse[0] ? g_last_safe_refuse : "classic activated");
+    ASSERT(fell_back_to_classic());
+}
+
+// cv_classic_title (debug_hooks.h), used by plugin_load: exact title ids only.
+static void test_classic_titles(void)
+{
+    static const char *yes[] = { "CUSA13323", "CUSA11456" };
+    static const char *no[] = { "CUSA08519", "CUSA05571", "CUSA00411", "CUSA10249", "CUSA13324", "CUSA1145" };
+    for (unsigned i = 0; i < sizeof(yes) / sizeof(yes[0]); i++) {
+        canvas_boot_reset(0x40000000u, yes[i]);
+        ASSERT(cv_classic_title() == 1);
+    }
+    for (unsigned i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+        canvas_boot_reset(0x40000000u, no[i]);
+        ASSERT(cv_classic_title() == 0);
+    }
 }
 
 int main(void)
@@ -250,10 +324,31 @@ int main(void)
     test_reserve_05571();
     test_reserve_limits_05571();
     test_real_traces_canvas();
-    printf("canvas lowmem: CUSA05571 boot reserve, unchanged titles and real-trace refusals passed\n");
+    test_classic_titles();
+    printf("canvas lowmem: CUSA05571 boot reserve, unchanged titles, classic fallback and real traces passed\n");
     return 0;
 }
 """
+
+
+def check_sources() -> None:
+    """Source checks: the boot decision in plugin_load and the 2.36 profile / arena-shave rule of the CUSA11456 family."""
+    main_c = lv.MAIN_C
+    assert re.search(r"g_canvas_mode = m == 8 && !g_bench_enabled && !cv_classic_title\(\);", main_c), \
+        "plugin_load must keep CUSA13323 / CUSA11456 on the classic path (cv_classic_title)"
+    assert "static void canvas_lowmem_to_classic(void)" in main_c
+    assert 'safe_refuse("CANVAS LOWMEM")' not in main_c, "memory tight at frame 120 falls back to classic, not a refusal"
+    prof = re.search(r'if \(vcfg_in_family\(g_title_id, "CUSA11456"\)\) \{(.*?)\}', main_c, re.S)
+    assert prof, "CUSA11456 family profile"
+    body = re.sub(r"//[^\n]*", "", prof.group(1))
+    for want in ("c->present_copy = 2;", "c->two_buffer = 0;", "c->shave_mode = 2;", "c->reg_mode = 2;",
+                 "c->pace_order = 3;", "c->fps_lock = 30;"):
+        assert want in body, f"2.36 profile of the CUSA11456 family lost: {want}"
+    assert re.search(r'strcmp\(g_title_id, "CUSA13323"\) == 0 \|\| strcmp\(g_title_id, "CUSA11456"\) == 0\) &&', main_c), \
+        "alloc_pbuf_history: no history buffer for CUSA13323 / CUSA11456 (2.36)"
+    hooks = lv.HOOKS_H
+    assert re.search(r'vcfg_in_family\(g_title_id, "CUSA11456"\) &&', hooks) and "Never roll back to shave_mode=0" in hooks, \
+        "debug_hooks.h: the family never rolls back to shave_mode=0 (2.36)"
 
 
 def main() -> None:
@@ -261,7 +356,9 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     source = out / "test_canvas_lowmem.c"
     bitcode = out / "test_canvas_lowmem.bc"
-    replays = replay_c("CUSA13323_0x13ca00000", "0x2C00000") + "\n" + replay_c("CUSA10249_0x137200000", "0xE00000")
+    replays = (replay_c("CUSA13323_0x13ca00000", "0x2C00000") + "\n" + replay_c("CUSA11456_0x13ca00000", "0x2C00000") + "\n"
+               + replay_c("CUSA10249_0x137200000", "0xE00000"))
+    check_sources()
     full_c = (
         lv.HARNESS_C + PRE + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
         "#ifndef CV_RESERVE_OFF_FLAG\nstatic int g_cv_reserve_off;\n#endif\n"
