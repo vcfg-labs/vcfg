@@ -244,7 +244,7 @@ static void test_720(void)
     lite_reset(0x40000000u, "CUSA00411");
     g_test_720 = 1;
     printf("720 test: free 0x%zx flex 0x%zx ngame %d one 0x%zx\n", dm_avail(0x10000u), g_sim_flex_avail, g_ngame, safe_surface_stride());
-    printf("choose %d fits %d flag %d\n", canvas_lite_choose(CV_720_SURFACE), canvas_dm_fits(CV_720_SURFACE, CV_LITE_POOL_HIST), canvas_720_flag());
+    printf("choose %d fits %d flag %d\n", canvas_lite_choose(CV_720_SURFACE, 0), canvas_dm_fits(CV_720_SURFACE, CV_LITE_POOL_HIST), canvas_720_flag());
     safe_try_activate(1u);
     printf("canvas_720 flag: %s, lite %d, 720 %d, surface %ux%u pitch %u tiling %u, scanout 0x%zx\n",
            g_last_safe_refuse[0] ? g_last_safe_refuse : "activated", g_cv_lite, g_cv_720, g_ext_attr.width,

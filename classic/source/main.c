@@ -2682,10 +2682,15 @@ static int canvas_dm_fits(size_t one, size_t pool)
     return big >= scan + 0x400000u && big >= scan + rest;
 }
 // 1 lite with history, 2 lite ring, 0 neither fits (DirectMemory, or FlexibleMemory for weights + code + 8 MB margin)
-static int canvas_lite_choose(size_t one)
+static int canvas_lite_choose(size_t one, int force_pcl)
 {
     if (!CV_LITE_FLEX_BYTES || !one) return 0;
     int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf, mode = 0;
+    if (force_pcl) {   // 'force' in /data/bb_probe/canvas_pcl: pc-lite Y + CoCg (the console check), else nothing forced
+        int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : 0;
+        lg("canvas pc-lite FORCED at frame %u: pool 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY, pm ? "pc-lite, A as Y + CoCg" : "does not fit");
+        if (pm) return pm;
+    }
     if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
     else if (ring_ok && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
     size_t flex_av = 0;
@@ -2991,9 +2996,13 @@ static void safe_try_activate(uint32_t handle)
     if (g_canvas_mode) {
         size_t one_cv = g_cv_720 ? CV_720_SURFACE : safe_surface_stride();
         // the full pool is DirectMemory only, checked here (before the scanout): else lite, else classic
-        if (g_mem_tight || g_cv_720 || (one_cv && !canvas_dm_fits(one_cv, CV_POOL_BYTES))) {
-            g_cv_lite = canvas_lite_choose(one_cv);
-            if (!g_cv_lite && g_cv_720 && !g_mem_tight && canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES)) {
+        int force_pcl = canvas_pcl_flag() == 2;   // 'force' in /data/bb_probe/canvas_pcl (titles in mv_fg only)
+        if (g_mem_tight || g_cv_720 || force_pcl || (one_cv && !canvas_dm_fits(one_cv, CV_POOL_BYTES))) {
+            g_cv_lite = canvas_lite_choose(one_cv, force_pcl);
+            int full_fits = !g_mem_tight && canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES);
+            if (!g_cv_lite && force_pcl && !g_cv_720 && full_fits) {
+                lg("canvas pc-lite force: no room for it, full canvas\n");
+            } else if (!g_cv_lite && g_cv_720 && full_fits) {
                 lg("canvas_720: no room for the lite layout, full 1080p canvas\n");
                 g_cv_720 = 0;
             } else if (!g_cv_lite) {

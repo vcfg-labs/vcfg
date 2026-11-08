@@ -57,17 +57,26 @@ static size_t cv_pool_need(void);
 #define CV_O(N) (g_cv_lite >= 3 ? CV_PCL_##N##_OFFSET : CV_##N##_OFFSET)
 _Static_assert(CV_PCL_SCRATCH_BYTES <= CV_WEIGHT_OFFSET && CV_PCL_HIST_Y == 1920u * 1080u, "pc-lite pool layout");
 
+/* 0 off (no file, or the title not listed in mv_fg), 1 the file exists, 2 it starts with the word 'force': pc-lite even
+   where the full canvas fits (a console check of the pc-lite passes against the full canvas, safe_try_activate) */
 static int canvas_pcl_flag(void)
 {
 #if CV_PC
     if (!gv_mvfg_on()) return 0;
     FILE *f = fopen("/data/bb_probe/canvas_pcl", "r");
     if (!f) return 0;
+    char w[16] = {0};
+    int force = fgets(w, sizeof(w), f) && w[0] == 'f' && w[1] == 'o' && w[2] == 'r' && w[3] == 'c' && w[4] == 'e';
     fclose(f);
-    return 1;
+    return force ? 2 : 1;
 #else
     return 0;
 #endif
+}
+
+static const char *canvas_mode_name(void)
+{
+    return g_cv_lite >= 3 ? "pcl" : g_cv_lite ? "lite" : "full";
 }
 
 /* an 8-bit UNORM texture of the pc-lite history: dfmt 1 (8) or 3 (8_8), linear (tile 8) */
@@ -447,8 +456,8 @@ static void canvas_harvest(void)
     double scale = (double)cv_rate * cv_samples;
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
-    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
-       total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
+    lg("PASSES ms: mode %s canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u\n",
+       canvas_mode_name(), total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
        (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies);
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad)
