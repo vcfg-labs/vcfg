@@ -254,6 +254,7 @@ static const char *decision(void)
     if (g_last_safe_refuse[0]) return g_last_safe_refuse;
     if (g_canvas_lowmem_classic) return "classic";
     if (g_cv_lite == 0) return "canvas full";
+    if (g_cv_lite >= 3) return g_cv_lite == 3 ? "canvas pc-lite Y+CoCg" : "canvas pc-lite ring";
     return g_cv_720 ? (g_cv_lite == 1 ? "canvas lite history 720p" : "canvas lite ring 720p")
                     : (g_cv_lite == 1 ? "canvas lite history" : "canvas lite ring");
 }
@@ -287,9 +288,10 @@ static void run_trace(const char *key, replay_fn fn, int is_full_baseline)
     struct fit f = { key, dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_sim_flex_avail, g_mem_tight, g_ngame };
     report(&f);
     int was_tight = g_mem_tight;
-    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0;
+    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0; g_test_pcl = 0;   // the decision as shipped: flags off
     safe_try_activate(1u);
     printf("    -> frame 120: %s (pool 0x%zx)\n", decision(), g_pre_work_sz);
+    ASSERT(g_cv_lite < 3);
     // never lite where the full canvas was set up before: not tight and the full pool allocated
     if (!was_tight && g_cv_lite) ASSERT(is_full_baseline == 0);
     if (is_full_baseline) ASSERT(g_cv_lite == 0 && g_pre_work_sz == CV_POOL_BYTES);
