@@ -2180,7 +2180,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
         if (r != 0) __atomic_add_fetch(&g_dbg_batch_fail, 1u, __ATOMIC_RELAXED);
         uint32_t bcnt = __atomic_add_fetch(&g_dbg_batch_maps, 1u, __ATOMIC_RELAXED);
         int n_done = numOut ? *numOut : total_done;
-        MP_CALL(mp_on_batch(entries, n_done, r, caller));
+        MP_CALL(mp_on_batch(entries, numEntries, n_done, r, caller));
         long e0_phys = (ent && numEntries > 0) ? (long)ent[0].offset : 0L;
         size_t e0_len = (ent && numEntries > 0) ? ent[0].length : 0u;
         void *e0_va = (ent && numEntries > 0) ? ent[0].start : NULL;

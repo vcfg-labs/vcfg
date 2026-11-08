@@ -15,6 +15,8 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out);
 static int crash_resolve_addr(uintptr_t addr, char *out, size_t out_sz);
 static size_t total_shaved_bytes(void);
 static int g_shave_n;
+static Detour Detour_sceKernelVirtualQuery;   // scan: the original VirtualQuery, not our answer for shaved arenas
+static int g_vquery_hooked;
 
 #define MP_ALLOC_MAX 256
 #define MP_LINES_MAX 4000
@@ -174,6 +176,17 @@ static void mp_dmq(const char *tag)
            dm_avail_range(0, (long)g_mp_dm, 0x200000u, NULL));
 }
 
+// Whole words only ("noscan" or "scanX" do not switch scan on); separators: anything but a letter, digit or '_'.
+static int mp_word_ch(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+static int mp_has_word(const char *body, const char *w)
+{
+    size_t n = strlen(w);
+    for (const char *s = body; (s = strstr(s, w)) != NULL; s++) {
+        if ((s == body || !mp_word_ch(s[-1])) && !mp_word_ch(s[n])) return 1;
+    }
+    return 0;
+}
+
 static void mp_init(void)
 {
     char path[64], body[64];
@@ -185,8 +198,8 @@ static void mp_init(void)
     memset(body, 0, sizeof(body));
     sceKernelRead(fd, body, sizeof(body) - 1);
     sceKernelClose(fd);
-    g_mp_dmsize = strstr(body, "dmsize") != NULL;
-    g_mp_scan = strstr(body, "scan") != NULL;
+    g_mp_dmsize = mp_has_word(body, "dmsize");
+    g_mp_scan = mp_has_word(body, "scan");
     g_mp_dm = sceKernelGetDirectMemorySize();
     if (g_mp_dm > MP_POOL_MAX) g_mp_dm = MP_POOL_MAX;
     OrbisKernelVirtualQueryInfo vq;
@@ -259,8 +272,9 @@ static void mp_on_map(int32_t r, long phys, size_t len, uintptr_t va, int prot, 
 }
 
 // BatchMap entry layout as in debug_hooks.h (OrbisBatchMapEntry): start, offset, length, protection, type, op.
-static void mp_on_batch(const void *entries, int n_done, int32_t r, void *caller)
+static void mp_on_batch(const void *entries, int num_entries, int n_done, int32_t r, void *caller)
 {
+    if (n_done > num_entries) n_done = num_entries;   // *numOut may be stale on an early refusal
     if (!g_mp_on || !entries || n_done <= 0) return;
     __atomic_add_fetch(&g_mp_seq, 1u, __ATOMIC_ACQ_REL);
     const uint8_t *p = (const uint8_t *)entries;
@@ -313,6 +327,15 @@ static void mp_on_dmsize(size_t v, void *caller)
 // All-zero tail of a whole-mapped CPU-readable allocation: 8 qwords per 64 KB page, from the top down, until a page
 // with a nonzero word. Every 2 MB is checked with VirtualQuery first (still DirectMemory, CPU-readable), so an unmapped
 // or GPU-only range is never read. A zero tail is a hint, not proof (cleared render targets are zero too).
+#define MP_SCAN_PAGES_MAX 65536u
+static int32_t mp_vquery_raw(const void *va, OrbisKernelVirtualQueryInfo *vq)
+{
+    if (g_vquery_hooked)
+        return ((int32_t (*)(const void *, int, OrbisKernelVirtualQueryInfo *, size_t))Detour_sceKernelVirtualQuery.StubPtr)(
+            va, 0, vq, sizeof(*vq));
+    return sceKernelVirtualQuery(va, 0, vq, sizeof(*vq));
+}
+
 static size_t mp_zero_tail(const MpAlloc *a, uint32_t *pages_read)
 {
     if (!a->va || !(a->prot & 0x1)) return (size_t)-1;
@@ -320,12 +343,13 @@ static size_t mp_zero_tail(const MpAlloc *a, uint32_t *pages_read)
     size_t zero = 0;
     uintptr_t checked_lo = 0;
     for (size_t pg = pages; pg-- > 0;) {
+        if (*pages_read >= MP_SCAN_PAGES_MAX) break;   // the budget of one summary, checked per page
         uintptr_t va = a->va + (pg << MP_PAGE_SHIFT);
         if (!checked_lo || va < checked_lo) {
             OrbisKernelVirtualQueryInfo vq;
             memset(&vq, 0, sizeof(vq));
-            if (sceKernelVirtualQuery((const void *)va, 0, &vq, sizeof(vq)) != 0 || !vq.isDirectMemory ||
-                !(vq.unk04 & 0x1) || (uintptr_t)vq.unk01 > va)
+            if (mp_vquery_raw((const void *)va, &vq) != 0 || !vq.isDirectMemory || !vq.isCommitted ||
+                vq.isPooledMemory || !(vq.unk04 & 0x1) || (uintptr_t)vq.unk01 > va)
                 return zero ? (zero << MP_PAGE_SHIFT) : (size_t)-2;
             checked_lo = (uintptr_t)vq.unk01 > (va & ~(uintptr_t)0x1FFFFF) ? (uintptr_t)vq.unk01 : (va & ~(uintptr_t)0x1FFFFF);
         }
@@ -363,7 +387,7 @@ static void mp_summary(const char *why)
             else { run = 0; top = 0; }
         }
         char zt[48] = "-";
-        if (g_mp_scan && a->len >= 0x1000000u && scan_pages < 65536u) {
+        if (g_mp_scan && a->len >= 0x1000000u && scan_pages < MP_SCAN_PAGES_MAX) {
             size_t z = mp_zero_tail(a, &scan_pages);
             if (z == (size_t)-1) snprintf(zt, sizeof(zt), "no-cpu-map");
             else if (z == (size_t)-2) snprintf(zt, sizeof(zt), "vq-refused");
