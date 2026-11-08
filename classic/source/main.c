@@ -1636,6 +1636,9 @@ static int post_mid_only(void)
 }
 
 #include "canvas_live.h"
+// One 1080p scanout (2 MB aligned) + pool (64 KB aligned) + control + base must fit the canvas boot reserve.
+_Static_assert(0x800000u + ((CV_POOL_BYTES + 0xFFFFu) & ~0xFFFFu) + CV_CTL_BYTES + GPU_SZ <= CV_BOOT_RESERVE,
+               "canvas boot reserve too small for the canvas");
 
 static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M1, uint64_t M2,
                                 uint32_t pitch, uint32_t tidx, uint32_t nbytes, uint32_t slot, uint32_t seq,
@@ -2896,6 +2899,11 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (!g_fmt_supported) { char w[24]; snprintf(w, sizeof(w), "FMT 0x%x", g_attr.format); safe_refuse(w); return; }
+    if (g_canvas_mode)
+        lg("canvas memory at frame %u: free 0x%zx (2 MB blocks 0x%zx), need 0x%x, ours 0x%zx, tight %d, game shaves %d (0x%zx), "
+           "reserve answers 8 MB %u canvas %u, scanout dfmt %u\n", g_flips, dm_avail(0x10000), dm_avail(0x200000),
+           0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ, g_pre_size, g_mem_tight, g_shave_n, total_shaved_bytes(),
+           g_avail_reserve_n, g_cv_boot_reserve_n, g_t_dfmt);
     if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u)) {
         safe_refuse("CANVAS FORMAT"); return;
     }

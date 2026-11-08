@@ -146,8 +146,12 @@ static void test_reserve_05571(void)
     canvas_boot_reset(0x40000000u, "CUSA05571");
     game_takes_available();
     long p = 0;
-    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x2200000u, 0x200000u, 3, &p) == 0);
-    ASSERT(g_mem_tight == 1);
+    g_flips = 60;   // a streaming allocation in game, before frame 120
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x2400000u, 0x200000u, 3, &p) == 0);
+    printf("CUSA05571 canvas: game took 0x2400000 more with 0x%zx free -> shaves %d, tight %d\n",
+           (size_t)CV_BOOT_RESERVE, g_shave_n, g_mem_tight);
+    ASSERT(g_mem_tight == 1 && g_shave_n == 1);
+    g_flips = 120;
     safe_try_activate(1u);
     ASSERT(refused("CANVAS LOWMEM") && g_safe_active == 0);
 }

@@ -53,6 +53,19 @@ static size_t g_syn_phys_cursor = 0;
 static long g_shave_phys = 0, g_shave_end = 0;
 static size_t g_shave_real_len = 0, g_shave_orig_len = 0;
 static int g_shave_type = 0, g_shave_tail_mapped = 0, g_mem_tight = 0;
+// Canvas boot reserve: in canvas mode (late_alloc) nothing is taken in plugin_load and the canvas takes one 1080p scanout
+// (8 MB, 2 MB aligned) + pool + control + base at frame 120 (0x1ff0000 bytes, CANVAS: direct= line). For a title listed in
+// cv_boot_reserve_title() the AvailableDirectMemorySize hook reports this much less to the game instead of 8 MB.
+// main.c checks the canvas need against it (_Static_assert next to canvas_live.h).
+#define CV_BOOT_RESERVE 0x2000000u
+static uint32_t g_cv_boot_reserve_n = 0;   // AvailableDirectMemorySize answers cut by CV_BOOT_RESERVE
+static uint32_t g_avail_reserve_n = 0;     // AvailableDirectMemorySize answers cut by the 8 MB reserve
+// CUSA05571: its 2.36 classic start held 4 x 8 MB display buffers + work + base (0x21b0000) from plugin_load and the
+// game ran with no shave; the canvas start (8 MB reserve only) was marked tight and refused at frame 120 (CANVAS LOWMEM).
+static inline int cv_boot_reserve_title(void)
+{
+    return g_canvas_mode && strcmp(g_title_id, "CUSA05571") == 0;
+}
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;
 static size_t g_shave_last_probe_len = 0;
 static int g_shave_last_probe_tid = -1;
@@ -949,9 +962,25 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
                               s, e, align, startOut, sizeOut);
     if (!g_own_alloc && !g_safe_never && !g_fg_off && r == 0 && sizeOut &&
         g_gpu_state == 0 && g_mbuf_state <= 0) {
+        // Canvas boot reserve (cv_boot_reserve_title): the canvas takes all of its memory at frame 120, so the game is told
+        // about the whole canvas budget. Reported, not held, and not "tight": a real shortage later (arena shave) still
+        // marks it and frame 120 refuses as before.
+        if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && cv_boot_reserve_title()) {
+            size_t dm_sz = sceKernelGetDirectMemorySize();
+            size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
+            size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
+            if (out_lo + out_hi < CV_BOOT_RESERVE) {
+                size_t keep = CV_BOOT_RESERVE;
+                if (align > 0x4000u && !(align & (align - 1u))) keep = (keep + align - 1u) & ~(align - 1u);
+                size_t was = *sizeOut;
+                *sizeOut = was > keep ? was - keep : 0;
+                g_cv_boot_reserve_n++;
+                STAGE("AvailableDirectMemorySize canvas reserve: reported 0x%zx of 0x%zx (reserved 0x%zx for the canvas in range 0x%lx..0x%lx)",
+                      *sizeOut, was, keep, (long)s, (long)e);
+            }
         // If g_pre_mem is not yet held (e.g. shave_mode=2 LATE ALLOC) and the game queries the remaining pool,
         // reserve 8 MB (0x800000) in the reported size when < 8 MB is free outside [s, e) so the game leaves 8 MB for 1 mid buffer.
-        if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && *sizeOut >= 0x1000000u) {
+        } else if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && *sizeOut >= 0x1000000u) {
             size_t dm_sz = sceKernelGetDirectMemorySize();
             size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
@@ -960,6 +989,7 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
                 if (*sizeOut > keep) {
                     *sizeOut -= keep;
                     g_mem_tight = 1;
+                    g_avail_reserve_n++;
                     STAGE("AvailableDirectMemorySize reserve: reported 0x%zx (reserved 0x%zx for 1 mid buffer in range 0x%lx..0x%lx)",
                           *sizeOut, keep, (long)s, (long)e);
                 }
