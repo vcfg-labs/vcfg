@@ -58,6 +58,11 @@ MAIN_SAFE_ACTIVATE = (
         "static uint64_t g_pace_next = 0;",
     )
 )
+LIVE_TENBIT = extract_between(
+    (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8"),
+    "/* canvas_10bit:",
+    "/* end canvas_10bit */",
+)
 HOOKS_DECLS = extract_between(
     HOOKS_H,
     "#define SHAVE_MAX ",
@@ -1725,6 +1730,8 @@ def main() -> None:
         + "static int canvas_release_blocked(void) { return 0; }\n"
         + "static void canvas_forget_pool(void) {}\n"
         + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
+        + "\n"
+        + LIVE_TENBIT   # canvas_10bit gate (cv_dfmt_ok) used by safe_try_activate
         + "\n"
         + HOOKS_DECLS
         + "\n"

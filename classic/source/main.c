@@ -2919,9 +2919,11 @@ static void safe_try_activate(uint32_t handle)
            "reserve answers 8 MB %u canvas %u, scanout dfmt %u\n", g_flips, dm_avail(0x10000), dm_avail(0x200000),
            0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ, g_pre_size, g_mem_tight, g_shave_n, total_shaved_bytes(),
            g_avail_reserve_n, g_cv_boot_reserve_n, g_t_dfmt);
-    if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u)) {
+    if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt))) {
         safe_refuse("CANVAS FORMAT"); return;
     }
+    if (g_canvas_mode && g_t_dfmt == 9u)
+        STAGE("safe mode frame %u: canvas on the 2_10_10_10 scanout fmt=0x%x (canvas_10bit)", g_flips, g_attr.format);
     if (g_canvas_mode && g_mem_tight) canvas_lowmem_to_classic();
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
@@ -5787,6 +5789,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             g_t_dfmt = dfmt;
         }
         vov_set_hdr(attr->format == 0x88740000u);   // HDR10 (BT.2020 PQ): overlay palette re-encoded, passes unchanged
+        g_cv_scanout_pq = attr->format == 0x88740000u;   // canvas_10bit: never the canvas on PQ
         lg("  attr: fmt=0x%x (supported=%d) tiling=%u aspect=%u %ux%u pitch=%u option=%u\n",
            attr->format, g_fmt_supported, attr->tilingMode, attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
     }
@@ -6593,6 +6596,18 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         if (g_canvas_mode) {
             g_safe = 1;
             g_vq_on = 0;
+            // canvas_10bit (canvas_live.h): may the canvas run on a 2_10_10_10 scanout? Decided once here.
+            char txt[256] = {0};
+            FILE *tf = fopen(CV_10BIT_FILE, "r");
+            int have_tf = tf != NULL;
+            if (tf) {
+                size_t at = 0;
+                while (at + 1u < sizeof(txt) && fgets(txt + at, (int)(sizeof(txt) - at), tf)) at = strlen(txt);
+                fclose(tf);
+            }
+            g_cv_10bit = cv_10bit_decide(have_tf ? txt : NULL, g_title_id);
+            STAGE("canvas: 2_10_10_10 scanout %s for %s (%s)", g_cv_10bit ? "allowed" : "not allowed", g_title_id,
+                  have_tf ? "file " CV_10BIT_FILE : "no " CV_10BIT_FILE ": CUSA10249 only");
         }
         int late_alloc = g_canvas_mode || (!g_bench_enabled &&
                           (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2)));

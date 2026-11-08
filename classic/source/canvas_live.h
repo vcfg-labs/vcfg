@@ -19,6 +19,45 @@ _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp reg
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u) * 4u <= CV_SLOT_BYTES, "canvas DCB region");
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
+/* canvas_10bit: the canvas on a 2_10_10_10 scanout (VideoOut 0x88xxxxxx, T# dfmt 9). Every pass reads and writes the
+   game's buffers, the generated frame and the history through T# from make_t (g_t_dfmt in t[1], UNORM, 4 bytes per
+   pixel), as the 2.36 classic did with 10-bit output: only the data format field changes. Opt-in, decided once in
+   plugin_load from the file /data/bb_probe/canvas_10bit: no file -> only the exact title CUSA10249; '0' -> off for every
+   title; empty, '1' or '*' -> every title; otherwise the title ids listed in it (spaces, commas or new lines between).
+   HDR10 PQ (0x88740000, g_cv_scanout_pq from RegisterBuffers) stays refused: the net is trained on sRGB. */
+#define CV_10BIT_FILE "/data/bb_probe/canvas_10bit"
+static int g_cv_10bit = 0, g_cv_scanout_pq = 0;
+
+static int __attribute__((unused)) cv_10bit_decide(const char *text, const char *title)   // used by plugin_load (main.c)
+{
+    static const char dflt[] = "CUSA10249";
+    if (!text) {
+        uint32_t i = 0;
+        while (dflt[i] && title[i] == dflt[i]) i++;
+        return dflt[i] == 0 && title[i] == 0;
+    }
+    int any = 0;
+    for (const char *p = text; *p;) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        uint32_t n = (uint32_t)(p - s), i = 0;
+        if (!any && n == 1u && s[0] == '0') return 0;
+        if (n == 1u && (s[0] == '1' || s[0] == '*')) return 1;
+        while (i < n && title[i] == s[i]) i++;
+        if (i == n && title[i] == 0) return 1;
+        any = 1;
+    }
+    return !any;
+}
+
+static inline int cv_dfmt_ok(uint32_t dfmt)
+{
+    return dfmt == 10u || (dfmt == 9u && g_cv_10bit && !g_cv_scanout_pq);
+}
+/* end canvas_10bit */
+
 static uint8_t *cv_ctl;
 static long cv_ctl_phys;
 static uint8_t *cv_initialized_pool;
@@ -26,6 +65,7 @@ static volatile uint32_t *cv_label;
 static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
 static uint32_t cv_last_dt, cv_last_handle;
 static uint32_t cv_pending_mid;
+static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
 static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
@@ -367,7 +407,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                                     uint32_t slot, uint32_t seq, uint32_t dt_us, uint32_t route,
                                     int32_t handle, uint32_t mid_index, const uint32_t *tail)
 {
-    if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u ||
+    if (!seq || !B || !mid || B == mid || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt) ||
         pitch < 1920u || g_is_neo || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
         !canvas_setup()) return 0;
     canvas_harvest();
@@ -377,7 +417,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
     uint64_t history = pool + CV_HISTORY_OFFSET;
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
-               cv_last_route != route || cv_last_handle != (uint32_t)handle;
+               cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != g_t_dfmt;
     int hitch = dt_us > 66667u || (cv_last_dt &&
                  ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
                   (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
@@ -557,6 +597,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_seq = seq;
     cv_last_route = route;
     cv_last_handle = (uint32_t)handle;
+    cv_last_dfmt = g_t_dfmt;
     cv_last_dt = dt_us;
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_MV_FG
