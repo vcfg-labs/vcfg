@@ -73,9 +73,12 @@ static inline int cv_boot_reserve_title(void)
 // generated-frame buffer). On its base PS4 trace frame 120 has 0x1d0000 free + the 8 MB late reserve, the canvas needs
 // 0x1ff0000: the canvas never fits there, and a canvas start skips the 2.36 queue / GV / shave14 setup. CUSA11456 (same
 // family) is not listed: its base PS4 trace leaves the canvas enough; when it is tight, frame 120 falls back to classic.
+// CUSA10249 (exact id): classic from plugin_load on, as 2.36 (trace-CUSA10249.prev.txt: early display buffer, audio_fix
+// Variant C, arena shave 0x600000, FG on). The canvas needs 0x1ff0000 at frame 120, its base PS4 trace leaves 0x800000,
+// also with the 2_10_10_10 scanout allowed (canvas_10bit); the rest of the CUSA04529 family is not listed.
 static inline int __attribute__((unused)) cv_classic_title(void)   // used by plugin_load (main.c), not by the hooks
 {
-    return strcmp(g_title_id, "CUSA13323") == 0;
+    return strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA10249") == 0;
 }
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;
 static size_t g_shave_last_probe_len = 0;
