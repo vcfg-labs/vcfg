@@ -329,3 +329,11 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "pc_out", cv_pc_out, 2048u, 0x002c024cu, 0x00000184u, 32400u, 1u, 254720u },
     { "pc_vcopy", cv_pc_vcopy, 512u, 0x002c0081u, 0x00000184u, 2025u, 1u, 256768u },
 };
+#define CV_720_COUNT 3u
+#define CV_CODE_ALL_BYTES 265216u
+static const uint8_t cv_720_of[] = { 87, 93, 106 };
+static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass720[] = {
+    { "screen_gather_720", cv_screen_gather_720, 1792u, 0x002c0289u, 0x00000184u, 32400u, 1u, 257280u },
+    { "gmv_gather_720", cv_gmv_gather_720, 3840u, 0x002c028fu, 0x00000184u, 32400u, 1u, 259072u },
+    { "pc_out_720", cv_pc_out_720, 2304u, 0x002c02ccu, 0x00000184u, 32400u, 1u, 262912u },
+};

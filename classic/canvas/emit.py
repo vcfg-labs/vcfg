@@ -115,6 +115,20 @@ class IR:
 
     def tstore(self,name,x,y,color):
         d=self.desc(TEXTURES[name],8)
+        if name=='mid' and getattr(self,'mid720',False):
+            # 720p variant (build.py V720): the 1080p pixel (x, y) with x % 3 != 2 and y % 3 != 2 goes to
+            # (x - x / 3, y - y / 3) of the 1280x720 surface (nearest decimation 3:2), the other 5 of 9 are not stored
+            self.n+=1
+            tag=self.n
+            keep=self.op('and',self.compare('ne',self.op('urem',x,3),2),self.compare('ne',self.op('urem',y,3),2),'i1')
+            x=self.op('sub',x,self.op('udiv',x,3))
+            y=self.op('sub',y,self.op('udiv',y,3))
+            self.e(f'  br i1 {keep},label %m720s{tag},label %m720e{tag}')
+            self.e(f'm720s{tag}:')
+            self.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
+            self.e(f'  br label %m720e{tag}')
+            self.e(f'm720e{tag}:')
+            return
         self.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
 
     def channel(self,color,c):return self.v(f'extractelement <4 x float> {color},i32 {c}')
