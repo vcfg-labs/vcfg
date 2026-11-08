@@ -73,7 +73,7 @@ static inline int cv_boot_reserve_title(void)
 // generated-frame buffer). On its base PS4 trace frame 120 has 0x1d0000 free + the 8 MB late reserve, the canvas needs
 // 0x1ff0000: the canvas never fits there, and a canvas start skips the 2.36 queue / GV / shave14 setup. CUSA11456 (same
 // family) is not listed: its base PS4 trace leaves the canvas enough; when it is tight, frame 120 falls back to classic.
-static inline int cv_classic_title(void)
+static inline int __attribute__((unused)) cv_classic_title(void)   // used by plugin_load (main.c), not by the hooks
 {
     return strcmp(g_title_id, "CUSA13323") == 0;
 }

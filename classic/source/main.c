@@ -2887,8 +2887,9 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
 
 // Canvas memory tight at frame 120 (was the CANVAS LOWMEM refusal: no frame generation at all): the rest of this check
 // is the classic (2.36) activation. Only on that path, so a title whose canvas fits is not touched. The canvas took no
-// memory before frame 120 (late alloc), so there is nothing of it to give back. The start already ran as canvas: no
-// virtual flip queue (g_vq_on 0), no GV, shave14 not decided; the classic flip path runs without them.
+// memory before frame 120 (late alloc), so there is nothing of it to give back. The start already ran as canvas: the
+// config's virtual flip queue is off (on_register_buffers_2buf below may still turn it on, as for any late activation),
+// no GV, shave14 not decided; the classic flip path runs without them.
 static int g_canvas_lowmem_classic = 0;
 static void canvas_lowmem_to_classic(void)
 {
