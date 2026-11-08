@@ -2885,20 +2885,6 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
     return 1;
 }
 
-// Canvas memory tight at frame 120 (was the CANVAS LOWMEM refusal: no frame generation at all): the rest of this check
-// is the classic (2.36) activation. Only on that path, so a title whose canvas fits is not touched. The canvas took no
-// memory before frame 120 (late alloc), so there is nothing of it to give back. The start already ran as canvas: the
-// config's virtual flip queue is off (on_register_buffers_2buf below may still turn it on, as for any late activation),
-// no GV, shave14 not decided; the classic flip path runs without them.
-static int g_canvas_lowmem_classic = 0;
-static void canvas_lowmem_to_classic(void)
-{
-    g_canvas_mode = 0;
-    g_canvas_lowmem_classic = 1;
-    STAGE("safe mode frame %u: canvas memory tight -> classic frame generation (2.36 path) instead of CANVAS LOWMEM", g_flips);
-    lg("canvas: memory tight at frame %u -> classic frame generation (2.36 path)\n", g_flips);
-}
-
 // Called once on the game's flip thread at frame INJECT_AFTER_FLIPS, after the config was read.
 static void safe_try_activate(uint32_t handle)
 {
@@ -2922,7 +2908,8 @@ static void safe_try_activate(uint32_t handle)
     if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || g_t_dfmt != 10u)) {
         safe_refuse("CANVAS FORMAT"); return;
     }
-    if (g_canvas_mode && g_mem_tight) canvas_lowmem_to_classic();
+    // Tight titles refuse (no generic classic fallback, review of 6b3fe7b); CUSA13323 starts classic (cv_classic_title).
+    if (g_canvas_mode && g_mem_tight) { safe_refuse("CANVAS LOWMEM"); return; }
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
     size_t one = safe_surface_stride();
