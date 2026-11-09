@@ -7,7 +7,8 @@ as test_lowmem_valve.py) with PhOps pointing at fakes; raw syscalls 629/630 cann
 1. No flag file: init leaves the probe off, 20000 ticks make no kernel call and no log line.
 2. Flag without this title (another CUSA, a longer id, a substring): off, no calls.
 3. Flag with the title: nothing before frame PH_FRAME, one full run at it, never again; every taken object is released
-   once, in reverse order (munmap 0x33, munmap 0x03, close, unlink); 0x33 mapping is never touched by the CPU.
+   once (fstat checks the fd, unlink right after open, then munmap 0x33, munmap 0x03, close); 0x33 mapping is never
+   touched by the CPU. A 629 answer that is not an empty non-file/dir object stops the probe without touching the fd.
 4. Verdicts: creator pays once in flex (PS5-like) or in DM, mapper pays (at mmap or at first touch), not in the game
    budget at all, unclear (noise).
 5. Failures: open refused (ENOSYS / EPERM), ftruncate refused, mmap 0x03 refused, pattern mismatch, mmap 0x33 refused,
@@ -59,10 +60,12 @@ typedef struct {
     const char *flag;          /* NULL: no flag file */
     int open_err, trunc_rc, map03_rc, map33_rc, unmap33_rc, corrupt;
     int64_t trunc_charge, map_charge, touch_charge, dm_charge, noise;
+    int fstat_rc, fstat_mode, unlink_fail_first, unlink_fail_all, keep;   /* keep: close does not give the flex back */
+    int64_t fstat_size;
 } World;
 static World W;
 static int64_t flex_now, dm_now;
-static int n_calls, n_open, n_unlink, n_trunc, n_map, n_unmap, n_close, n_log, n_flag;
+static int n_calls, n_open, n_unlink, n_fstat, n_trunc, n_map, n_unmap, n_close, n_log, n_flag;
 static char seq[64]; static int nseq;
 static void *bufs[2]; static int nbufs;
 static void *va03, *va33;
@@ -87,6 +90,7 @@ static long f_unlink(const char *name, int *err) {
     n_calls++; n_unlink++; ev('U');
     int same = 1; for (int i = 0; name[i] || last_name[i]; i++) if (name[i] != last_name[i]) { same = 0; break; }
     ASSERT(same);
+    if (W.unlink_fail_all || (W.unlink_fail_first && n_unlink == 1)) { *err = 2; return -1; }
     *err = 0; return 0;
 }
 static int f_trunc(int fd, uint64_t size) {
@@ -126,7 +130,7 @@ static int f_unmap(void *va, uint64_t len) {
 }
 static int f_close(int fd) {
     n_calls++; n_close++; ev('C'); ASSERT(fd == 7); fd_open = 0;
-    flex_now += W.trunc_charge; dm_now += W.dm_charge; return 0;
+    if (!W.keep) flex_now += W.trunc_charge; dm_now += W.dm_charge; return 0;
 }
 static int touched = 0;
 static int64_t f_flex(void) {
@@ -143,12 +147,17 @@ static int f_vq(const void *va, PhVq *q) {
     q->start = (uint64_t)(uintptr_t)va; q->end = q->start + 0x200000u;
     q->prot = va == va33 ? 0x33 : 0x03; q->type = 3; q->flex = 0; q->direct = 0; q->committed = 1; return 0;
 }
+static int f_fstat(int fd, int64_t *size, int *mode) {
+    n_calls++; n_fstat++; ev('S'); ASSERT(fd == 7);
+    *size = W.fstat_size; *mode = W.fstat_mode ? W.fstat_mode : 0;
+    return W.fstat_rc;
+}
 static int f_pid(void) { return 4242; }
 static void f_log(const char *line) {
     n_log++;
     if (nlines < 200) { int i = 0; for (; line[i] && i < 255; i++) lines[nlines][i] = line[i]; lines[nlines][i] = 0; nlines++; }
 }
-static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log };
+static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat };
 
 static int has_line(const char *needle) {
     for (int k = 0; k < nlines; k++) {
@@ -163,7 +172,7 @@ static int has_line(const char *needle) {
 
 static void reset(World w) {
     W = w; flex_now = 200 * MB; dm_now = 40 * MB;
-    n_calls = n_open = n_unlink = n_trunc = n_map = n_unmap = n_close = n_log = n_flag = 0;
+    n_calls = n_open = n_unlink = n_fstat = n_trunc = n_map = n_unmap = n_close = n_log = n_flag = 0;
     nseq = 0; seq[0] = 0;
     for (int i = 0; i < nbufs; i++) free(bufs[i]);
     nbufs = 0; va03 = va33 = 0; fd_open = 0; maps_alive = 0; touched = 0; nlines = 0; last_name[0] = 0;
@@ -205,12 +214,12 @@ int main(void) {
         ASSERT(n_calls == 0);
         ph_tick(&OPS, PH_FRAME);
         ASSERT(g_ph_res.ran == 1);
-        ASSERT(streq(seq, "OTMGgmCU"));
+        ASSERT(streq(seq, "OSUTMGgmC"));
         ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
         ASSERT(g_ph_res.mismatch == 0);
         ASSERT(g_ph_res.verdict == PH_V_CREATOR_ONCE);
         ASSERT(g_ph_res.gpu_rc == 0);
-        ASSERT(has_line("RESULT OK-FOR-STAGE-B"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
         ASSERT(has_line("VERDICT charge: CREATOR-PAYS-ONCE"));
         ASSERT(has_line("VERDICT gpu_prot: 0x33 ACCEPTED"));
         ASSERT(has_line("VERDICT freed: yes"));
@@ -228,7 +237,7 @@ int main(void) {
         ASSERT(g_ph_res.ran == 1); ASSERT(n_open == 1);
         ASSERT(g_ph_res.verdict == PH_V_NOT_IN_GAME);
         ASSERT(has_line("VERDICT charge: NOT-IN-GAME-FLEX"));
-        ASSERT(has_line("RESULT OK-FOR-STAGE-B"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B nothing-visible"));
     }
 
     /* 4. mapper pays */
@@ -238,7 +247,7 @@ int main(void) {
         ASSERT(g_ph_res.verdict == PH_V_MAPPER_PAYS);
         ASSERT(has_line("VERDICT charge: MAPPER-PAYS"));
         ASSERT(has_line("RESULT PATH-CLOSED"));
-        ASSERT(streq(seq, "OTMGgmCU"));
+        ASSERT(streq(seq, "OSUTMGgmC"));
     }
     {   /* charged when touched (lazy) */
         World w = z; w.flag = "CUSA05571"; w.touch_charge = 2 * MB; reset(w);
@@ -256,14 +265,14 @@ int main(void) {
         drive("CUSA05571", 400);
         ASSERT(g_ph_res.verdict == PH_V_CREATOR_DM);
         ASSERT(has_line("VERDICT charge: CREATOR-PAYS-ONCE-DM"));
-        ASSERT(has_line("RESULT OK-FOR-STAGE-B"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
     }
     {   /* noise: flex keeps falling 300 KB per query */
         World w = z; w.flag = "CUSA05571"; w.noise = 0x4b000; reset(w);
         drive("CUSA05571", 400);
         ASSERT(g_ph_res.verdict == PH_V_UNCLEAR);
         ASSERT(has_line("RESULT UNCLEAR"));
-        ASSERT(streq(seq, "OTMGgmCU"));
+        ASSERT(streq(seq, "OSUTMGgmC"));
     }
 
     /* 5. failures */
@@ -282,25 +291,25 @@ int main(void) {
     {
         World w = z; w.flag = "CUSA05571"; w.trunc_rc = (int)0x80020016; reset(w);
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "OTCU")); ASSERT(fd_open == 0);
+        ASSERT(streq(seq, "OSUTC")); ASSERT(fd_open == 0);
         ASSERT(has_line("RESULT STOPPED")); ASSERT(has_line("0x80020016"));
     }
     {
         World w = z; w.flag = "CUSA05571"; w.map03_rc = (int)0x8002000c; reset(w);
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "OTMCU")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        ASSERT(streq(seq, "OSUTMC")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
         ASSERT(has_line("RESULT STOPPED"));
     }
     {
         World w = z; w.flag = "CUSA05571"; w.corrupt = 1; reset(w);
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "OTMmCU")); ASSERT(g_ph_res.mismatch == 1); ASSERT(maps_alive == 0);
+        ASSERT(streq(seq, "OSUTMmC")); ASSERT(g_ph_res.mismatch == 1); ASSERT(maps_alive == 0);
         ASSERT(has_line("RESULT STOPPED"));
     }
     {
         World w = z; w.flag = "CUSA05571"; w.trunc_charge = 2 * MB; w.map33_rc = (int)0x80020016; reset(w);
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "OTMGmCU")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        ASSERT(streq(seq, "OSUTMGmC")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
         ASSERT(g_ph_res.gpu_rc == (int)0x80020016);
         ASSERT(has_line("VERDICT gpu_prot: 0x33 REFUSED"));
         ASSERT(has_line("RESULT GPU-PROT-REFUSED"));
@@ -308,9 +317,52 @@ int main(void) {
     {   /* munmap of the 0x33 view refused: do not close the object under a live mapping, keep going */
         World w = z; w.flag = "CUSA05571"; w.unmap33_rc = (int)0x80020016; reset(w);
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "OTMGgm")); ASSERT(fd_open == 1);
+        ASSERT(streq(seq, "OSUTMGgm")); ASSERT(fd_open == 1);
         ASSERT(has_line("RESULT STOPPED"));
         ASSERT(has_line("left mapped"));
+        ASSERT(n_unlink == 1);   /* the name went right after open: nothing named is left behind */
+    }
+    /* review B1: the answer of 629 is checked with fstat before anything touches the fd */
+    {
+        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0100644; reset(w);   /* a regular file */
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OS")); ASSERT(fd_open == 1);   /* no ftruncate, no close, no unlink */
+        ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0040755; reset(w);   /* a directory */
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OS")); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.fstat_size = 4096; reset(w);       /* not empty */
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OS")); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.fstat_rc = (int)0x80020009; reset(w);   /* fstat refused */
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OS")); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    /* review B2: early unlink refused -> again at the end */
+    {
+        World w = z; w.flag = "CUSA05571"; w.trunc_charge = 2 * MB; w.unlink_fail_first = 1; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OSUTMGgmCU"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
+    }
+    /* review M1: a leak decides RESULT */
+    {
+        World w = z; w.flag = "CUSA05571"; w.trunc_charge = 2 * MB; w.unlink_fail_all = 1; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OSUTMGgmCU"));
+        ASSERT(has_line("RESULT LEAK")); ASSERT(!has_line("RESULT OK-FOR-STAGE-B"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.trunc_charge = 2 * MB; w.keep = 1; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(has_line("VERDICT freed: no"));
+        ASSERT(has_line("RESULT LEAK")); ASSERT(!has_line("RESULT OK-FOR-STAGE-B"));
     }
 
     if (g_fail) { printf("physhm probe tests: FAILED\n"); exit(1); }
