@@ -81,6 +81,15 @@ static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t 
     *a=0x8c2610000ull; *bytes=1920u*1088u*4u; *gen=4; *scale=1.f; return 1;
 }
 static void gv_mvfg_invalid(void) { mvfg_invalid_calls++; mvfg_mode=0; }
+/* main.c state the lite pool reads (canvas_live.h: cv_addr, canvas_ring_a) */
+static int g_ngame=2, g_runtime_2buf=0, g_mbase=15, g_dm_no_flex=0;
+static char g_title_id[16]="CUSA00000";
+extern char *strstr(const char *,const char *);
+extern size_t strlen(const char *);
+static size_t fread(void *b,size_t s,size_t n,FILE *f) { (void)b;(void)s;(void)n;(void)f; return 0; }
+static uint32_t g_flip_ring_hist[8], g_flip_ring_cnt=0;
+static uint64_t g_buf[16];
+static size_t cv_pool_need(void);
 static int32_t insert_wait_flip_done(uint32_t *p,unsigned n,int32_t handle,uint32_t idx) {
     if (fail_wait || n!=7 || handle!=1 || idx!=15) return -1;
     wait_packet=p;
@@ -95,6 +104,73 @@ static int32_t insert_wait_flip_done(uint32_t *p,unsigned n,int32_t handle,uint3
 #define CV_BASE_COUNT CV_COUNT
 #endif
 #define CHECK(x) do { if (!(x)) { printf("canvas check line %d failed\n",__LINE__); return __LINE__; } } while (0)
+static size_t cv_pool_need(void) { return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : CV_POOL_BYTES; }
+static uint32_t count_dispatch(const uint32_t *dcb, uint32_t n, uint64_t *first_code) {
+    uint32_t d=0, off=0;
+    *first_code=0;
+    while (off<n-64u) {
+        uint32_t header=dcb[off], op=(header>>8)&255u;
+        if (op==0x76u && dcb[off+1]==0x20Cu && !*first_code) *first_code=((uint64_t)dcb[off+3]<<40)|((uint64_t)dcb[off+2]<<8);
+        if (op==0x15u) d++;
+        off+=((header>>16)&0x3fffu)+2u;
+    }
+    return d;
+}
+static void finish(uint32_t seq, float reset);
+static void ring(const uint32_t *idx, uint32_t n) { for (uint32_t i=0;i<n;i++) g_flip_ring_hist[(g_flip_ring_cnt++)&7u]=idx[i]; }
+/* lite pool (safe_try_activate g_cv_lite): weights + code in the FlexibleMemory block, depth A/B after the scratch, the
+   history after them (1) or none (2: A = the game's previous buffer on a 3-buffer ring, retain_b not dispatched) */
+static int lite_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
+    static _Alignas(256) uint8_t flexblk[CV_LITE_FLEX_BYTES];
+    uint64_t pool=(uint64_t)(uintptr_t)g_work, flex=(uint64_t)(uintptr_t)flexblk, code=flex+(CV_HISTORY_OFFSET-CV_WEIGHT_OFFSET), fc=0;
+    fail_wait=0; cv_fault=0; zfg_mode=0; mvfg_mode=0; cv_pending_seq=0;
+    g_cv_lite=1; g_cv_flex=flexblk; g_pre_work_sz=CV_LITE_POOL_HIST; cv_initialized_pool=0;   /* as a new pool: weights + code copied again */
+    CHECK(cv_addr(0)==pool && cv_addr(CV_WEIGHT_OFFSET)==flex && cv_addr(CV_CODE_OFFSET)==code);
+    CHECK(cv_addr(CV_DEPTH_A_OFFSET)==pool+CV_WEIGHT_OFFSET && cv_addr(CV_DEPTH_B_OFFSET)==pool+CV_WEIGHT_OFFSET+(CV_DEPTH_B_OFFSET-CV_DEPTH_A_OFFSET));
+    CHECK(cv_addr(CV_HISTORY_OFFSET)==pool+CV_LITE_POOL_RING && cv_addr(CV_HISTORY_OFFSET)+(CV_CODE_OFFSET-CV_HISTORY_OFFSET)==pool+CV_LITE_POOL_HIST);
+    uint32_t *d=0, n=canvas_build(&d,b,mid,1920,8,0,100,33333,1,1,15,tail);
+    CHECK(n && cv_initialized_pool==g_work);
+    for (uint32_t i=0;i<CV_WEIGHT_BYTES;i+=4093u) CHECK(flexblk[i]==((const uint8_t *)cv_weights)[i]);
+    CHECK(*(uint32_t *)(code+cv_pass[0].offset)==cv_pass[0].code[0] && *(uint32_t *)(code+cv_pass720[0].offset)==cv_pass720[0].code[0]);
+    uint32_t *t=(uint32_t *)ctl, wi=0;
+    while (cv_buffer[wi].offset!=CV_WEIGHT_OFFSET) wi++;
+    CHECK(t[CV_BUFFER_BASE/4u+wi*4u]==(uint32_t)flex && t[24]==(uint32_t)((pool+CV_LITE_POOL_RING)>>8));
+    CHECK(count_dispatch(d,n,&fc)==CV_BASE_COUNT && fc==code+cv_pass[0].offset);
+    finish(100,0.f);
+    /* ring: B = index 2, A = index 1 (flips 0,1,2,0,1,2) */
+    g_cv_lite=2; g_pre_work_sz=CV_LITE_POOL_RING; g_ngame=3; g_buf[1]=0x127000000ull; g_buf[2]=b;
+    static const uint32_t r3[6]={0,1,2,0,1,2}, r2[6]={0,1,0,1,0,1};
+    ring(r3,6);
+    d=0; n=canvas_build(&d,b,mid,1920,8,1,101,33333,1,1,15,tail);
+    t=(uint32_t *)(ctl+CV_SLOT_BYTES);
+    CHECK(n && t[0]==(uint32_t)(g_buf[1]>>8) && t[61]==0);
+    CHECK(count_dispatch(d,n,&fc)==CV_BASE_COUNT-1u);   /* no retain_b */
+    finish(101,0.f);
+    ring(r2,6);   /* not a 3-buffer rotation: cold, real B */
+    d=0; n=canvas_build(&d,b,mid,1920,8,2,102,33333,1,1,15,tail);
+    t=(uint32_t *)(ctl+2*CV_SLOT_BYTES);
+    CHECK(n && t[0]==(uint32_t)(b>>8) && t[61]==1);
+    finish(102,3.f);
+    /* 720p: mid is a 1280x720 linear T#, the 3 gather passes dispatch their _720 variant */
+    g_cv_720=1; g_cv_lite=1; g_pre_work_sz=CV_LITE_POOL_HIST; g_ngame=2;
+    d=0; n=canvas_build(&d,b,mid,1920,8,3,103,33333,1,1,15,tail);
+    t=(uint32_t *)(ctl+3*CV_SLOT_BYTES);
+    CHECK(n && t[16]==(uint32_t)(mid>>8) && ((t[18]&0x3fffu)+1u)==1280u && (((t[18]>>14)&0x3fffu)+1u)==720u);
+    uint32_t off=0, hit=0;
+    while (off<n-64u) {
+        uint32_t header=d[off], op=(header>>8)&255u;
+        if (op==0x76u && d[off+1]==0x20Cu) {
+            uint64_t a=((uint64_t)d[off+3]<<40)|((uint64_t)d[off+2]<<8);
+            for (uint32_t v=0;v<CV_720_COUNT;v++) hit+=a==code+cv_pass720[v].offset;
+            CHECK(a!=code+cv_pass[CV_WAIT_PASS].offset);
+        }
+        off+=((header>>16)&0x3fffu)+2u;
+    }
+    CHECK(hit==1u);   /* base order: screen_gather_720 only */
+    finish(103,0.f);
+    g_cv_720=0; g_cv_lite=0; g_cv_flex=0; g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0;
+    return 0;
+}
 static void finish(uint32_t seq, float reset) {
     volatile uint64_t *t=(volatile uint64_t *)(cv_ctl+cv_pending_slot*CV_SLOT_BYTES+CV_STAMPS);
     for (unsigned i=0;i<=CV_COUNT;i++) t[i]=1000u+100u*i;
@@ -332,6 +408,11 @@ int main(void) {
         zfg_mode=0;
     }
 #endif
+    {
+        int r=lite_checks(tail,b,mid);
+        if (r) return r;
+        printf("canvas lite runtime: cv_addr layout, weights/code in the FlexibleMemory block, ring A and no retain_b, 720p passes\n");
+    }
     canvas_close();
     CHECK(!cv_ctl);
     printf("canvas runtime: %u dispatches, %u DCB dwords; output, fence, busy, history, hitch, route and error gates passed\n",dispatched,n);

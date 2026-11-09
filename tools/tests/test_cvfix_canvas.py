@@ -47,6 +47,8 @@ static unsigned lg_count(const char *needle) {
 
 CHECKS = r"""
 #include "canvas_live.h"
+/* main.c's cv_pool_need (canvas lite), as in the checks of test_canvas_runtime.py */
+static size_t cv_pool_need(void) { return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : CV_POOL_BYTES; }
 #define CHECK(x) do { if (!(x)) { printf("cvfix canvas check line %d failed: %s\n", __LINE__, #x); return __LINE__; } } while (0)
 static uint32_t tail[64], *dcb;
 static const uint64_t B = 0x123400000ull, MID = 0x125000000ull;

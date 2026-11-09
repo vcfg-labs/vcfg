@@ -191,12 +191,14 @@ static void test_reserve_limits_05571(void)
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0);
     printf("CUSA05571 canvas: after CANVAS FORMAT the game is told 0x%zx (free 0x%zx)\n", av, dm_avail(0x200000u));
     ASSERT(av == dm_avail(0x200000u) && av == CV_BOOT_RESERVE);
-    // the same after a LOWMEM refusal with more memory free (no cut at all once the check ran)
+    // tight, but the full canvas fits DirectMemory (1 GB free against 0x1ff0000): the full canvas (lite / CANVAS
+    // LOWMEM only where it does not fit), no cut once the check ran
     canvas_boot_reset(0x40000000u, "CUSA05571");
     g_mem_tight = 1;
     safe_try_activate(1u);
-    ASSERT(lowmem_refused());
-    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x40000000u);
+    ASSERT(g_canvas_mode == 1 && g_last_safe_refuse[0] == 0 && g_safe_active == 1);
+    ASSERT(g_pre_work_sz == CV_POOL_BYTES && g_pre_gpu != NULL);
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == dm_avail(0x200000u));
 
     // b. fragmented: 2 x 20 MB free, largest block 20 MB < reserve + 16 MB -> nothing cut, not tight
     canvas_boot_reset(0x40000000u, "CUSA05571");
@@ -450,8 +452,9 @@ def check_sources() -> None:
     assert re.search(r"g_canvas_mode = m == 8 && !g_bench_enabled && !cv_classic_title\(\);", main_c), \
         "plugin_load must keep CUSA13323 on the classic path (cv_classic_title)"
     assert "canvas_lowmem_to_classic" not in main_c, "no generic classic fallback at frame 120 (variant B)"
-    assert 'if (g_canvas_mode && g_mem_tight) { safe_refuse("CANVAS LOWMEM"); return; }' in main_c, \
-        "memory tight at frame 120 in canvas mode refuses (CANVAS LOWMEM)"
+    assert "g_canvas_mode && g_mem_tight) { safe_refuse" not in main_c, "tight alone decides nothing (litepool merge)"
+    assert re.search(r'else if \(!g_cv_lite\) \{\s*g_cv_720 = 0;\s*safe_refuse\("CANVAS LOWMEM"\);\s*return;', main_c), \
+        "neither the full nor the lite pool fits at frame 120: CANVAS LOWMEM"
     prof = re.search(r'if \(vcfg_in_family\(g_title_id, "CUSA11456"\)\) \{(.*?)\}', main_c, re.S)
     assert prof, "CUSA11456 family profile"
     body = re.sub(r"//[^\n]*", "", prof.group(1))
