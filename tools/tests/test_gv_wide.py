@@ -17,6 +17,7 @@ D. canvas: every shader binary and every plan value of 3121338 is unchanged (onl
    a gv_wide target, and leaves the table, the code region and the order as before otherwise.
 """
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -31,8 +32,11 @@ BASE = "3121338"   # the merge the console build 3d21df9c comes from
 
 
 def git_show(path: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{BASE}:{path}"], check=True, capture_output=True,
-                          text=True, encoding="utf-8").stdout
+    # the base files come from git: this checkout, or VCFG_GIT_DIR when the tree is a 'git archive' export
+    repo = os.environ.get("VCFG_GIT_DIR", str(ROOT))
+    r = subprocess.run(["git", "-C", repo, "show", f"{BASE}:{path}"], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, f"git show {BASE}:{path} in {repo} failed (an export? set VCFG_GIT_DIR): {r.stderr.strip()}"
+    return r.stdout
 
 
 def between(text: str, start: str, end: str) -> str:
