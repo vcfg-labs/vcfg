@@ -99,7 +99,8 @@ int main(void)
 {
     /* eligibility: CUSA05571-like half-resolution FLOAT (score 70), CUSA00411-like display FLOAT aliased (50) */
     ASSERT(gvw_eligible(0, 5, 7, 960, 540, 0x100, 70, 1920, 1080) == GVW_OK);
-    ASSERT(gvw_eligible(0, 5, 7, 1920, 1080, 0x120, 50, 1920, 1080) == GVW_OK);
+    ASSERT(gvw_eligible(0, 5, 7, 1920, 1080, 0x100, 50, 1920, 1080) == GVW_OK);
+    ASSERT(gvw_eligible(0, 5, 7, 1920, 1080, 0x120, 50, 1920, 1080) == GVW_FLAGS);   /* review B3: ALIASED (CUSA00411) */
     ASSERT(gvw_eligible(0, 5, 0, 1920, 1080, 0x100, 60, 1920, 1080) == GVW_OK);      /* UNORM (CUSA10123-like) */
     ASSERT(gvw_eligible(0, 5, 1, 1920, 1080, 0x100, 60, 1920, 1080) == GVW_OK);      /* SNORM */
     ASSERT(gvw_eligible(0, 5, 7, 2560, 1440, 0x100, 60, 1920, 1080) == GVW_OK);      /* CUSA03448-like 2560 target */
@@ -145,6 +146,8 @@ int main(void)
     ASSERT(gvw_token(&c2, "walk=400", 8) == 1 && c2.walk_ms == 40);
     ASSERT(gvw_token(&c2, "walk=2", 6) == 1 && c2.walk_ms == 10);
     ASSERT(gvw_token(&c2, "walk=4x", 7) == 0);
+    ASSERT(!c2.diag && gvw_token(&c2, "diag", 4) == 1 && c2.diag);      /* review B1: diagnostics only */
+    c2.diag = 0;
     ASSERT(gvw_token(&c2, "CUSA00918", 9) == 0 && gvw_token(&c2, "mv", 2) == 0);
     /* classic profile (prof_write format), CUSA00918-like UV units */
     const char *prof =
@@ -154,6 +157,12 @@ int main(void)
     ASSERT(gvw_profile(&c2, prof) == 1 && c2.prof && c2.pfmt == 5 && c2.pnum == 7 && c2.ppitch == 1920);
     n = gvw_hyps(&c2, 5, 7, 1920, 1920, 1080, h, GVW_MAXH);
     ASSERT(n == 6 && !strcmp(h[0].name, "profile") && near(h[0].ax, 1938.5f) && near(h[0].by, .02802f) && !strcmp(h[1].name, "px"));
+    for (int k = 0; k < n; k++) {                                    /* review: no uninitialised bytes after the name */
+        size_t l = strlen(h[k].name);
+        for (size_t q = l; q < sizeof(h[k].name); q++) ASSERT(h[k].name[q] == 0);
+    }
+    n = gvw_hyps(&c2, 5, 7, 1024, 1920, 1080, h, GVW_MAXH);        /* review: profile of another pitch is not used */
+    ASSERT(n == 5 && !strcmp(h[0].name, "px"));
     n = gvw_hyps(&c2, 5, 0, 1920, 1920, 1080, h, GVW_MAXH);        /* the profile is for FLOAT only */
     ASSERT(n == 2 && strcmp(h[0].name, "profile"));
     gvw_cfg_t c3; memset(&c3, 0, sizeof(c3));
@@ -175,13 +184,17 @@ int main(void)
     ASSERT(!gvw_target_ok(0, 5, 7, 3840, 2160, 8192, 4096, 1920, 1080));     /* > 64 MB */
     /* zero vectors on a moving picture */
     float st[256];
+    /* review B2: 'zero vectors on a changing picture' = most cells (>= 40 of 64) differ by > 0.05, < 8 move */
     for (int j = 0; j < 64; j++) { st[4*j] = .1f; st[4*j+1] = .1f; st[4*j+2] = 0.f; st[4*j+3] = .5f; }
-    ASSERT(gvw_check(0, st) == -1);
+    ASSERT(gvw_check(st) == 1);
     for (int j = 0; j < 64; j++) st[4*j+1] = .005f;
-    ASSERT(gvw_check(0, st) == 0);                                  /* still picture: no evidence */
-    ASSERT(gvw_check(1, st) == 1 && gvw_check(-1, st) == -1);
+    ASSERT(gvw_check(st) == 0);                                     /* still picture */
+    for (int j = 0; j < 64; j++) st[4*j+1] = j < 39 ? .1f : .01f;
+    ASSERT(gvw_check(st) == 0);                                     /* a part of the picture changes (particles, a light) */
+    for (int j = 0; j < 64; j++) st[4*j+1] = .04f;
+    ASSERT(gvw_check(st) == 0);                                     /* a soft change everywhere (mean .04 > .03 before) */
     for (int j = 0; j < 64; j++) { st[4*j+1] = .1f; st[4*j+2] = j < 8 ? 2.f : 0.f; }
-    ASSERT(gvw_check(0, st) == 0);                                  /* 8 moving cells: the standard verdict */
+    ASSERT(gvw_check(st) == 0);                                     /* 8 moving cells: the standard verdict decides */
     printf("gvwide unit: eligibility, hypotheses, tokens, profile, T#, zero-vector check passed\n");
     return 0;
 }
@@ -259,7 +272,7 @@ int main(void)
                V.d.pitch, V.d.tile, (double)V.scale, V.found, V.lost, V.want_scan, V.gen, g_mvc_n, g_mvfg_only_banned);
     }
 #ifdef NEW
-    ASSERT(gv_mvfg_drop_limit() == 3u && g_gvwide == 0);
+    ASSERT(gv_mvfg_drop_limit() == 3u && g_gvwide == 0 && g_gvwide_fg == 0);
 #endif
     return 0;
 }
@@ -286,7 +299,7 @@ static void reset(int wide)
     memset(&P, 0, sizeof(P)); memset((void *)&V, 0, sizeof(V)); memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
-    g_mvfg = 1; g_zfg = 1; g_gvwide = wide;
+    g_mvfg = 1; g_zfg = 1; g_gvwide = wide; g_gvwide_fg = wide;
 }
 static int near(float a, float b) { float d = a - b; return d < 1e-3f && d > -1e-3f; }
 int main(void)
@@ -367,7 +380,16 @@ int main(void)
     /* the zero-vector check */
     float st[256];
     for (int j = 0; j < 64; j++) { st[4*j] = .1f; st[4*j+1] = .1f; st[4*j+2] = 0.f; st[4*j+3] = .5f; }
-    ASSERT(gv_mvfg_check_wide(0, st) == -1 && gv_mvfg_check_wide(1, st) == 1);
+    ASSERT(gv_mvfg_check_wide(st) == 1);
+    /* review B1: 'diag' = listed for the log only: the wide gate never takes a target */
+    reset(1); g_gvwide_fg = 0;
+    scan(&half, 1);
+    ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0 && gv_mvfg_drop_limit() == 3u);
+    /* review B3: an ALIASED candidate (CUSA00411 08ba2b0000) is not taken */
+    reset(1);
+    pm4_rt_t al = cand(A, 1920, 1080, 7, 20); al.flags |= 0x20u;
+    scan(&al, 1);
+    ASSERT(!V.ok);
     printf("gv_wide glue: half-resolution target with decodes, walk on failure, ban, standard first, dec=, UNORM passed\n");
     return 0;
 }
@@ -476,11 +498,10 @@ static float wide_dec[4] = { 1920.f, 1080.f, 0.f, 0.f };
 static int gv_wide_on(void) { return wide_on; }
 static int gv_mvfg_wide(float d[4]) { if (!wide_on || !wide_tgt || !mvfg_mode) return 0; memcpy(d, wide_dec, 16); return 1; }
 static uint32_t gv_mvfg_drop_limit(void) { return wide_on ? 9u : 3u; }
-static int gv_mvfg_check_wide(int r, const float *st) {
-    if (r) return r;
-    float s0 = 0.f; uint32_t m = 0;
-    for (uint32_t j = 0; j < 64u; j++) { s0 += st[4u * j + 1u]; m += st[4u * j + 2u] >= .5f; }
-    return m < 8u && s0 > .03f * 64.f ? -1 : 0;
+static int gv_mvfg_check_wide(const float *st) {
+    uint32_t m = 0, d = 0;
+    for (uint32_t j = 0; j < 64u; j++) { d += st[4u * j + 1u] > .05f; m += st[4u * j + 2u] >= .5f; }
+    return m < 8u && d >= 40u;
 }
 static void gv_mvfg_wide_note(uint32_t g, uint32_t n, uint32_t b) { (void)g; (void)n; (void)b; wide_notes++; }
 #include "canvas_live.h"
@@ -552,14 +573,17 @@ int main(void) {
         for (uint32_t k=0;k<cnt;k++) if (ord[k]!=cv_passw[0].of) { CHECK(code_at(d,n,k,&a) && a==code+cv_pass[ord[k]].offset); }
         finish(seq,0.f);
     }
-    /* zero vectors on a moving picture: wide -> bad -> invalid after 15 frames; more drops before 'off' (9) */
+    /* review B2: zero vectors on a changing picture: a drop only after 45 frames in a row, never once the target has
+       30 good checks (fades / flashes on a proven target); more drops before 'off' (9) for a wide target */
     float *st=(float *)(g_work+CV_GMV_STATS_OFFSET);
     uint32_t drops=0;
     for (unsigned round=0;round<4u;round++) {
         mvfg_mode=1;
-        for (unsigned f=0;f<(round ? 16u : 15u);f++,seq++) {   /* round > 0: the first build harvests the non-mv frame */
+        unsigned nf = round ? 46u : 45u;   /* round > 0: the first build harvests the non-mv frame */
+        for (unsigned f=0;f<nf;f++,seq++) {
             for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; }
             CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+            if (f==nf-2u) CHECK(mvfg_invalid_calls==(int)drops);        /* not before the 45th */
             finish(seq,0.f);
         }
         drops++;
@@ -567,14 +591,34 @@ int main(void) {
         CHECK(mvfg_invalid_calls==(int)drops && !mvfg_mode && !cv_mv_off && wide_notes==(int)drops);
         CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); seq++;
     }
-    /* the same stats without a wide target: no evidence, no invalid (the standard check, as before) */
-    wide_tgt=0; mvfg_mode=1;
-    for (unsigned f=0;f<20u;f++,seq++) {
+    /* a proven wide target (30 good checks) is not dropped by a long fade */
+    mvfg_mode=1; wide_tgt=1;
+    for (unsigned f=0;f<32u;f++,seq++) { good_stats(); CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); }
+    for (unsigned f=0;f<90u;f++,seq++) {
         for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; }
         CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
         finish(seq,0.f);
     }
     CHECK(mvfg_invalid_calls==(int)drops && mvfg_mode);
+    /* the same stats without a wide target: no evidence, no invalid (the standard check, as before) */
+    wide_tgt=0; mvfg_mode=1;
+    for (unsigned f=0;f<60u;f++,seq++) {
+        for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; }
+        CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+        finish(seq,0.f);
+    }
+    CHECK(mvfg_invalid_calls==(int)drops && mvfg_mode);
+    /* review B4: a standard target of a title listed in gv_wide keeps the limit 3 */
+    cv_mv_drops=0; cv_mv_off=0;
+    for (unsigned round=0;round<3u;round++) {
+        mvfg_mode=1;
+        for (unsigned f=0;f<16u;f++,seq++) {
+            for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
+            CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+            finish(seq,0.f);
+        }
+    }
+    CHECK(cv_mv_off==1 && cv_mv_drops==3u);
     printf("canvas gv_wide: gmv_splat_w and the decode only for a gv_wide target, order / table / code untouched otherwise, "
            "zero-vector check and drop limit passed\n");
     return 0;
@@ -628,6 +672,19 @@ int main(void)
 """
 
 
+def part_f(gv_new: str) -> None:
+    """review: load path (diag, '*'), log text, decode name read under the gen protocol"""
+    load = fn(gv_new, "gv_probe_load")
+    assert "g_mvfg = mvfg == 1 || wide_fg;" in load and "g_gvwide_fg = wide_fg;" in load, "diag: mv_fg only for a used gv_wide"
+    assert 'list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0)' in gv_new, "gv_wide: '*' is not a title"
+    live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    assert "failed the check %u times" in live, "drop log names the limit"
+    assert "cv_mv_wpend ? gv_mvfg_drop_limit() : 3u" in live, "B4: the wide limit only for a wide target"
+    inv = between(gv_new, "static void mvw_invalid(void)", "// ---- gv_wide end")
+    assert "V.gen" in inv.split("lg(")[0] and "name[" in inv, "mvw_invalid copies the decode name under the gen protocol"
+    print("gv_wide review fixes: diag mode, '*', limits, log text, name copy")
+
+
 def part_e(gv_new: str) -> None:
     """diagnostics (read only): every vector-like target of a scan with the reason of each gate, the depth the canvas
     would need; probe_scan calls it only with the flag"""
@@ -656,6 +713,7 @@ def main() -> None:
     part_d_static()
     part_d_runtime()
     part_e(gv_new)
+    part_f(gv_new)
     print("test_gv_wide: all checks passed")
 
 
