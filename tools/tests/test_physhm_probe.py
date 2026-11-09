@@ -103,7 +103,8 @@ static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
     if (prot == 0x33 && W.map33_rc) return W.map33_rc;
     if (prot == 0x33) ASSERT(va03 != 0);   /* 0x03 first */
     void *b = malloc(0x200000u); bufs[nbufs++] = b; *va = b;
-    if (prot == 0x03) va03 = b; else va33 = b;
+    if (prot == 0x03) { va03 = b; volatile uint64_t *w = (volatile uint64_t *)b; for (int i = 0; i < 128; i++) w[i * 2048] = 0; }
+    else va33 = b;
     /* the 0x33 view gets a canary the probe must not touch */
     if (prot == 0x33) { volatile uint64_t *w = (volatile uint64_t *)b; for (int i = 0; i < 128; i++) w[i * 2048] = 0xCAFEull; }
     maps_alive++;
@@ -129,8 +130,8 @@ static int f_close(int fd) {
 }
 static int touched = 0;
 static int64_t f_flex(void) {
-    /* called once right after the pattern is written: charge the touch, corrupt if asked */
-    if (va03 && !touched && n_map == 1) {
+    /* first query after the pattern is written (word 0 no longer zero): charge the touch, corrupt if asked */
+    if (va03 && !touched && ((volatile uint64_t *)va03)[0] != 0) {
         touched = 1; flex_now -= W.touch_charge;
         if (W.corrupt) ((volatile uint64_t *)va03)[2048 * 5] ^= 1u;
     }

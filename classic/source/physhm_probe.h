@@ -1,0 +1,396 @@
+// physhm probe, stage A: does the game process get physical shared memory (physhm_open, raw syscall 629) and which
+// budget pays for it. Off unless /data/bb_probe/physhm_probe lists this title (whole word, e.g. "CUSA05571").
+// Runs once on the plugin's io thread at the first wake with g_flips >= PH_FRAME (after the frame-120 setup), never on
+// the flip path. Takes 2 MB: physhm_open -> ftruncate -> mmap prot 0x03 (CPU writes/reads one word per 16 KB page) ->
+// a second mmap prot 0x33 (map, VirtualQuery, unmap only: no CPU or GPU access through it) -> munmap -> close ->
+// physhm_unlink. Flex and DirectMemory are logged after every step. Any refusal: free what was taken, stop.
+// Never: /dev/dmem*, fork, budget syscalls, GPU work, MAP_FIXED, anything on the game's own memory.
+// Output: /data/bb_probe/physhm-<TITLE>.txt (own file, like mem-<TITLE>.txt of memprobe.h).
+// The core below talks to the kernel only through PhOps, so tools/tests/test_physhm_probe.py runs it on a PC.
+// Idea only (no code taken): PS5 measurements in a GPL-3.0 project, see E:\ngfg\work\swarm\shm_gpu\SHM_GPU.txt 1.3, 5.
+#pragma once
+
+/* physhm core */
+#define PH_FRAME 150u
+#define PH_SIZE 0x200000u
+#define PH_PAGE 0x4000u
+#define PH_OFLAGS 0x0a02            /* O_RDWR | O_CREAT | O_EXCL */
+#define PH_MODE 0600
+#define PH_ARG4 0x0c                /* the only value seen in an open source (PS5 10.01); meaning on PS4 unknown */
+#define PH_PROT_CPU 0x03
+#define PH_PROT_GPU 0x33
+#define PH_MAP_SHARED 0x1
+#define PH_PAT 0x5643464750485331ull   /* "VCFGPHS1" ^ page index */
+#define PH_FULL 0x180000ll          /* a drop of >= 1.5 MB = the 2 MB object */
+#define PH_ZERO 0x40000ll           /* within +-256 KB = nothing */
+
+typedef struct {
+    uint64_t start, end;
+    int prot, type, flex, direct, committed;
+} PhVq;
+
+typedef struct {
+    int (*read_flag)(char *body, int n);                                   /* bytes read, < 0: no file */
+    long (*sys_open)(const char *name, long flags, long mode, long arg4, int *err);   /* fd, or -1 and errno */
+    long (*sys_unlink)(const char *name, int *err);
+    int (*ftrunc)(int fd, uint64_t size);                                  /* 0 or SCE error code */
+    int (*map)(uint64_t len, int prot, int flags, int fd, void **va);
+    int (*unmap)(void *va, uint64_t len);
+    int (*close_fd)(int fd);
+    int64_t (*flex_av)(void);                                              /* -1: query refused */
+    int64_t (*dm_av)(void);
+    int (*vquery)(const void *va, PhVq *q);
+    int (*pid)(void);
+    void (*log)(const char *line);
+} PhOps;
+
+enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
+
+typedef struct {
+    int ran, verdict, gpu_rc, mismatch;
+    int64_t flex[10], dm[10];
+} PhResult;
+
+static int g_ph_on = 0;
+static PhResult g_ph_res;
+static char g_ph_title[16];
+
+static void ph_reset_state(void)
+{
+    char *p = (char *)&g_ph_res;
+    for (unsigned i = 0; i < sizeof(g_ph_res); i++) p[i] = 0;
+    g_ph_on = 0;
+    g_ph_title[0] = 0;
+}
+
+static void ph_log(const PhOps *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void ph_log(const PhOps *o, const char *fmt, ...)
+{
+    char buf[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1] = 0;
+    o->log(buf);
+}
+
+static void ph_fmt(char *b, unsigned n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void ph_fmt(char *b, unsigned n, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, n, fmt, ap);
+    va_end(ap);
+    b[n - 1] = 0;
+}
+
+static int ph_word_ch(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+
+// Whole word, case-sensitive ("CUSA055711" or "xCUSA05571" do not list CUSA05571).
+static int ph_listed(const char *body, const char *w)
+{
+    int n = 0;
+    while (w[n]) n++;
+    if (!n) return 0;
+    for (int i = 0; body[i]; i++) {
+        if (i > 0 && ph_word_ch(body[i - 1])) continue;
+        int j = 0;
+        while (j < n && body[i + j] == w[j]) j++;
+        if (j == n && !ph_word_ch(body[i + n])) return 1;
+    }
+    return 0;
+}
+
+// Plugin load: one read of the flag file, nothing else. Off: no kernel call, no log line, ever.
+static void ph_init(const PhOps *o, const char *title)
+{
+    char body[256];
+    int n = o->read_flag(body, (int)sizeof(body));
+    if (n <= 0) return;
+    if (n >= (int)sizeof(body)) n = (int)sizeof(body) - 1;
+    body[n] = 0;
+    if (!ph_listed(body, title)) return;
+    int i = 0;
+    for (; title[i] && i < (int)sizeof(g_ph_title) - 1; i++) g_ph_title[i] = title[i];
+    g_ph_title[i] = 0;
+    g_ph_on = 1;
+    ph_log(o, "physhm probe armed: title %s, runs once at frame >= %u on the io thread (2 MB, prot 0x03 then 0x33)",
+           g_ph_title, PH_FRAME);
+}
+
+static const char *const k_ph_step[10] = { "before", "after physhm_open", "after ftruncate", "after mmap 0x03",
+                                           "after CPU write", "after mmap 0x33", "after munmap 0x33",
+                                           "after munmap 0x03", "after close", "after physhm_unlink" };
+
+static void ph_point(const PhOps *o, int k)
+{
+    PhResult *r = &g_ph_res;
+    r->flex[k] = o->flex_av();
+    r->dm[k] = o->dm_av();
+    ph_log(o, "STEP %d %s: flex_av 0x%llx (%+lld KB vs before) dm_free 0x%llx (%+lld KB vs before)", k, k_ph_step[k],
+           (long long)r->flex[k], (long long)(r->flex[k] - r->flex[0]) / 1024, (long long)r->dm[k],
+           (long long)(r->dm[k] - r->dm[0]) / 1024);
+}
+
+static void ph_vq(const PhOps *o, const void *va, const char *tag)
+{
+    PhVq q;
+    q.start = q.end = 0;
+    q.prot = q.type = q.flex = q.direct = q.committed = 0;
+    int rc = o->vquery(va, &q);
+    ph_log(o, "VQ %s va %p -> rc 0x%08x range 0x%llx..0x%llx prot 0x%x type %d flexible %d direct %d committed %d", tag, va,
+           (unsigned)rc, (unsigned long long)q.start, (unsigned long long)q.end, q.prot, q.type, q.flex, q.direct,
+           q.committed);
+}
+
+static int ph_cls(int64_t drop) { return drop >= PH_FULL ? 2 : (drop <= PH_ZERO && drop >= -PH_ZERO ? 0 : 1); }
+
+static int64_t ph_min3(int64_t a, int64_t b, int64_t c) { int64_t m = a < b ? a : b; return m < c ? m : c; }
+
+static int ph_verdict(const PhResult *r)
+{
+    for (int k = 0; k <= 5; k++)
+        if (r->flex[k] < 0 || r->dm[k] < 0) return PH_V_UNCLEAR;
+    int cf = ph_cls(r->flex[0] - r->flex[2]), cd = ph_cls(r->dm[0] - r->dm[2]);
+    int mf = ph_cls(r->flex[2] - ph_min3(r->flex[3], r->flex[4], r->flex[5]));
+    int md = ph_cls(r->dm[2] - ph_min3(r->dm[3], r->dm[4], r->dm[5]));
+    if (mf == 2 || md == 2) return PH_V_MAPPER_PAYS;
+    if (cf == 1 || cd == 1 || mf == 1 || md == 1) return PH_V_UNCLEAR;
+    if (cf == 2) return PH_V_CREATOR_ONCE;
+    if (cd == 2) return PH_V_CREATOR_DM;
+    return PH_V_NOT_IN_GAME;
+}
+
+static void ph_run(const PhOps *o, uint32_t flips)
+{
+    PhResult *r = &g_ph_res;
+    char name[48];
+    int pid = o->pid();
+    ph_fmt(name, sizeof(name), "/vcfg-phprobe-%d", pid);
+    ph_log(o, "START title %s frame %u pid %d name %s size 0x%x oflags 0x%x mode 0%o arg4 0x%x", g_ph_title, flips, pid,
+           name, PH_SIZE, PH_OFLAGS, PH_MODE, PH_ARG4);
+    ph_point(o, 0);
+    int err = 0;
+    long fdl = o->sys_open(name, PH_OFLAGS, PH_MODE, PH_ARG4, &err);
+    ph_log(o, "physhm_open (syscall 629) -> %ld errno %d", fdl, err);
+    if (fdl < 0) {
+        r->verdict = PH_V_NO_PHYSHM;
+        ph_log(o, "VERDICT open: REFUSED errno %d: the game process cannot create physhm with these arguments", err);
+        ph_log(o, "RESULT NO-PHYSHM (nothing was taken)");
+        return;
+    }
+    int fd = (int)fdl;
+    ph_point(o, 1);
+    const char *stop = 0;
+    int left = 0;
+    void *va = 0;
+    int rc = o->ftrunc(fd, PH_SIZE);
+    ph_log(o, "ftruncate(fd %d, 0x%x) -> 0x%08x", fd, PH_SIZE, (unsigned)rc);
+    ph_point(o, 2);
+    if (rc) { stop = "ftruncate"; goto close_out; }
+    rc = o->map(PH_SIZE, PH_PROT_CPU, PH_MAP_SHARED, fd, &va);
+    ph_log(o, "mmap(NULL, 0x%x, prot 0x03, MAP_SHARED, fd %d, 0) -> 0x%08x va %p", PH_SIZE, fd, (unsigned)rc, va);
+    if (rc || !va) { stop = "mmap 0x03"; va = 0; goto close_out; }
+    ph_point(o, 3);
+    ph_vq(o, va, "cpu");
+    {
+        volatile uint64_t *w = (volatile uint64_t *)va;
+        const unsigned pages = PH_SIZE / PH_PAGE, step = PH_PAGE / 8u;
+        for (unsigned i = 0; i < pages; i++) w[i * step] = PH_PAT ^ i;
+        ph_point(o, 4);
+        unsigned bad = 0;
+        for (unsigned i = 0; i < pages; i++)
+            if (w[i * step] != (PH_PAT ^ i)) bad++;
+        ph_log(o, "CPU pattern: %u words written, %u read back wrong", pages, bad);
+        if (bad) { r->mismatch = 1; stop = "pattern mismatch"; goto unmap_cpu; }
+    }
+    {
+        void *vg = 0;
+        rc = o->map(PH_SIZE, PH_PROT_GPU, PH_MAP_SHARED, fd, &vg);
+        ph_log(o, "mmap(NULL, 0x%x, prot 0x33, MAP_SHARED, fd %d, 0) -> 0x%08x va %p", PH_SIZE, fd, (unsigned)rc, vg);
+        r->gpu_rc = (rc || !vg) ? (rc ? rc : -1) : 0;
+        if (r->gpu_rc == 0) {
+            ph_point(o, 5);
+            ph_vq(o, vg, "gpu");
+            rc = o->unmap(vg, PH_SIZE);
+            ph_log(o, "munmap(0x33 view) -> 0x%08x", (unsigned)rc);
+            ph_point(o, 6);
+            if (rc) { left = 1; stop = "munmap 0x33"; }
+        } else {
+            r->flex[5] = r->flex[6] = r->flex[4];
+            r->dm[5] = r->dm[6] = r->dm[4];
+        }
+    }
+unmap_cpu:
+    rc = o->unmap(va, PH_SIZE);
+    ph_log(o, "munmap(0x03 view) -> 0x%08x", (unsigned)rc);
+    ph_point(o, 7);
+    if (rc) { left = 1; if (!stop) stop = "munmap 0x03"; }
+    if (left) {
+        ph_log(o, "a view is left mapped: fd %d and name %s kept until the game exits (no close/unlink under a live view)",
+               fd, name);
+        ph_log(o, "RESULT STOPPED at %s", stop);
+        return;
+    }
+close_out:
+    rc = o->close_fd(fd);
+    ph_log(o, "close(fd %d) -> 0x%08x", fd, (unsigned)rc);
+    ph_point(o, 8);
+    rc = (int)o->sys_unlink(name, &err);
+    ph_log(o, "physhm_unlink (syscall 630) -> %d errno %d", rc, err);
+    ph_point(o, 9);
+    {
+        int64_t df = r->flex[9] - r->flex[0], dd = r->dm[9] - r->dm[0];
+        int ok = r->flex[9] >= 0 && r->dm[9] >= 0 && ph_cls(-df) == 0 && ph_cls(-dd) == 0;
+        ph_log(o, "VERDICT freed: %s (flex %+lld KB, dm %+lld KB vs before)", ok ? "yes" : "no", (long long)df / 1024,
+               (long long)dd / 1024);
+    }
+    if (stop) { ph_log(o, "RESULT STOPPED at %s", stop); return; }
+    r->verdict = ph_verdict(r);
+    {
+        int64_t cf = r->flex[0] - r->flex[2], cd = r->dm[0] - r->dm[2];
+        int64_t mf = r->flex[2] - ph_min3(r->flex[3], r->flex[4], r->flex[5]);
+        int64_t md = r->dm[2] - ph_min3(r->dm[3], r->dm[4], r->dm[5]);
+        static const char *const vn[] = { "-", "NO-PHYSHM", "CREATOR-PAYS-ONCE", "CREATOR-PAYS-ONCE-DM",
+                                          "NOT-IN-GAME-FLEX", "MAPPER-PAYS", "UNCLEAR" };
+        ph_log(o, "VERDICT charge: %s (ftruncate: flex -%lld KB dm -%lld KB; mmap+touch: flex -%lld KB dm -%lld KB)",
+               vn[r->verdict], (long long)cf / 1024, (long long)cd / 1024, (long long)mf / 1024, (long long)md / 1024);
+    }
+    if (r->gpu_rc == 0) ph_log(o, "VERDICT gpu_prot: 0x33 ACCEPTED by mmap (no GPU access was made)");
+    else ph_log(o, "VERDICT gpu_prot: 0x33 REFUSED rc 0x%08x", (unsigned)r->gpu_rc);
+    if (r->verdict == PH_V_MAPPER_PAYS) ph_log(o, "RESULT PATH-CLOSED (mapping physhm charges the game)");
+    else if (r->gpu_rc) ph_log(o, "RESULT GPU-PROT-REFUSED");
+    else if (r->verdict == PH_V_UNCLEAR) ph_log(o, "RESULT UNCLEAR (the game changed its memory during the probe: run again)");
+    else ph_log(o, "RESULT OK-FOR-STAGE-B (the mapping did not charge the game)");
+}
+
+// Once: the first call with flips >= PH_FRAME.
+static void ph_tick(const PhOps *o, uint32_t flips)
+{
+    if (!g_ph_on || g_ph_res.ran || flips < PH_FRAME) return;
+    g_ph_res.ran = 1;
+    ph_run(o, flips);
+}
+/* end physhm core */
+
+// ---- PS4 side ----
+#define PH_CALL(x) do { if (g_ph_on) { x; } } while (0)
+
+// Raw FreeBSD amd64 syscall: rax = number, args rdi rsi rdx r10; carry set -> rax = errno.
+static long ph_syscall_raw(long n, long a1, long a2, long a3, long a4, int *err)
+{
+    long rax = n, rdi = a1, rsi = a2, rdx = a3;
+    register long r10 __asm__("r10") = a4;
+    unsigned char cf = 0;
+    __asm__ __volatile__("syscall\n\tsetc %1"
+                         : "+a"(rax), "=q"(cf), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10)
+                         :
+                         : "rcx", "r8", "r9", "r11", "memory", "cc");
+    if (cf) { *err = (int)rax; return -1; }
+    *err = 0;
+    return rax;
+}
+
+// SIGSYS ignored around the call: a syscall the kernel does not have then returns ENOSYS instead of raising SIGSYS
+// (the plugin's crash handler would end the game). The previous action (crash handler) is put back right after.
+static long ph_syscall(long n, long a1, long a2, long a3, long a4, int *err)
+{
+    OrbisSigaction ign, old;
+    memset(&ign, 0, sizeof(ign));
+    memset(&old, 0, sizeof(old));
+    ign.sa_handler = (void (*)(int, void *, void *))(uintptr_t)1;   // SIG_IGN
+    int saved = sigaction(12 /*SIGSYS*/, &ign, &old) == 0;
+    long r = ph_syscall_raw(n, a1, a2, a3, a4, err);
+    if (saved) sigaction(12, &old, NULL);
+    return r;
+}
+
+static int ph_ps4_read_flag(char *body, int n)
+{
+    int fd = sceKernelOpen(LOG_DIR "/physhm_probe", 0, 0);
+    if (fd < 0) return -1;
+    int got = (int)sceKernelRead(fd, body, (size_t)(n - 1));
+    sceKernelClose(fd);
+    return got;
+}
+static long ph_ps4_open(const char *name, long flags, long mode, long arg4, int *err)
+{
+    return ph_syscall(629, (long)(uintptr_t)name, flags, mode, arg4, err);
+}
+static long ph_ps4_unlink(const char *name, int *err) { return ph_syscall(630, (long)(uintptr_t)name, 0, 0, 0, err); }
+static int ph_ps4_ftrunc(int fd, uint64_t size) { return sceKernelFtruncate(fd, (off_t)size); }
+static int ph_ps4_map(uint64_t len, int prot, int flags, int fd, void **va)
+{
+    return sceKernelMmap(NULL, (size_t)len, prot, flags, fd, 0, va);
+}
+static int ph_ps4_unmap(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }
+static int ph_ps4_close(int fd) { return sceKernelClose(fd); }
+static int64_t ph_ps4_flex(void)
+{
+    size_t v = mp_flex_av();
+    return v == (size_t)-1 ? -1 : (int64_t)v;
+}
+// DirectMemory not allocated = pool size - sum of the chunks the DirectMemoryQuery walk returns (a 2 MB charge shows
+// even when it comes from a hole that is not the largest one).
+static int64_t ph_ps4_dm(void)
+{
+    uint64_t dm = sceKernelGetDirectMemorySize(), pos = 0, used = 0;
+    for (int n = 0; n < 8192 && pos < dm; n++) {
+        MpDmq q;
+        memset(&q, 0, sizeof(q));
+        if (sceKernelDirectMemoryQuery((off_t)pos, 1, &q, sizeof(q)) != 0) return (int64_t)(dm - used);
+        if (q.end <= pos || q.start >= q.end || q.end > dm || q.start < pos) return -1;
+        used += q.end - q.start;
+        pos = q.end;
+    }
+    return (int64_t)(dm - used);
+}
+static int ph_ps4_vquery(const void *va, PhVq *q)
+{
+    OrbisKernelVirtualQueryInfo vq;
+    memset(&vq, 0, sizeof(vq));
+    int rc = mp_vquery_raw(va, &vq);
+    if (rc == 0) {
+        q->start = (uint64_t)(uintptr_t)vq.unk01;
+        q->end = (uint64_t)(uintptr_t)vq.unk02;
+        q->prot = vq.unk04;
+        q->type = vq.unk05;
+        q->flex = vq.isFlexibleMemory;
+        q->direct = vq.isDirectMemory;
+        q->committed = vq.isCommitted;
+    }
+    return rc;
+}
+static int ph_ps4_pid(void)
+{
+    int err = 0;
+    long p = ph_syscall_raw(20 /*getpid*/, 0, 0, 0, 0, &err);
+    return p < 0 ? 0 : (int)p;
+}
+#define PH_LINES_MAX 300u
+static uint32_t g_ph_lines = 0;
+static void ph_ps4_log(const char *msg)
+{
+    if (g_in_crash || g_ph_lines >= PH_LINES_MAX) return;
+    char line[400], path[64];
+    uint64_t us = sceKernelGetProcessTime();
+    int n = snprintf(line, sizeof(line), "%5llu.%03llu f:%u %s\n", (unsigned long long)(us / 1000000ull),
+                     (unsigned long long)(us / 1000ull % 1000ull), g_flips, msg);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
+    snprintf(path, sizeof(path), LOG_DIR "/physhm-%s.txt", g_title_id);
+    int fd = sceKernelOpen(path, g_ph_lines == 0 ? 0x601 : 0x209, 0666);   // first line truncates, then append
+    g_ph_lines++;
+    if (fd < 0) return;
+    sceKernelWrite(fd, line, (size_t)n);
+    sceKernelClose(fd);
+}
+
+static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
+                                ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log };
+
+// debug_hooks_install(), after mp_install(): reads the flag file only.
+static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }
+// io thread loop (main.c io_thread), through PH_CALL.
+static void ph_io_tick(void) { ph_tick(&g_ph_ops, g_flips); }
