@@ -48,7 +48,7 @@ static int g_fail = 0;
 """
 
 FAKES = r"""
-typedef struct { int log_fail, open_err, trunc_err, map_err; int64_t attach_at_ms, done_at_ms; } World;
+typedef struct { int log_fail, open_err, trunc_err, map_err, no_go; int64_t attach_at_ms, done_at_ms; } World;
 static World W;
 static int64_t now_ms;
 static char ev[64]; static int nev;
@@ -70,7 +70,7 @@ static int has(const char *needle) {
     for (int i = 0; i < nlog; i++) { int j = 0; while (needle[j] && i + j < nlog && logbuf[i + j] == needle[j]) j++; if (!needle[j]) return 1; }
     return 0;
 }
-enum { FD_LOG = 3, FD_READY = 4, FD_POLL = 5, FD_PHYS = 9 };
+enum { FD_LOG = 3, FD_READY = 4, FD_POLL = 5, FD_GO = 6, FD_PHYS = 9 };
 
 static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int *err) {
     (void)a5; (void)a6;
@@ -90,6 +90,7 @@ static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         if (ends(p, "/physhm-b.ready")) { ASSERT(a2 == 0x601); e('R'); ready_exists = 1; nready = 0; return FD_READY; }
         if (ends(p, "/physhm-b.attached")) { ASSERT(a2 == 0); if (W.attach_at_ms && now_ms >= W.attach_at_ms) return FD_POLL; *err = 2; return -1; }
         if (ends(p, "/physhm-b.done")) { ASSERT(a2 == 0); if (W.done_at_ms && now_ms >= W.done_at_ms) return FD_POLL; *err = 2; return -1; }
+        if (ends(p, "/physhm-b.go")) { ASSERT(a2 == 0); if (W.no_go) { *err = 2; return -1; } return FD_GO; }
         ASSERT(0); *err = 2; return -1;
     }
     case 6:   /* close */
@@ -131,6 +132,7 @@ static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         return 0;
     }
     case 20: return 77;   /* getpid */
+    case 39: return 1;    /* getppid */
     default: bad_sys = 1; *err = 78; return -1;
     }
 }
@@ -182,6 +184,13 @@ int main(void) {
         World w = z; w.log_fail = 1; w.attach_at_ms = 100; w.done_at_ms = 200; int rc = run(w);
         ASSERT(rc == 0); ASSERT(seq_eq(ev, "uuuXPTMRXmCu")); ASSERT(nlog == 0);
     }
+    {   /* 6. task #4: no go flag -> the context is not confirmed as a standalone process, so refuse and take nothing.
+           Nothing is created or mapped and no name is touched; _start returns (never exit), so a host process lives on. */
+        World w = z; w.no_go = 1; w.attach_at_ms = 100; w.done_at_ms = 200; int rc = run(w);
+        ASSERT(rc == 4); ASSERT(seq_eq(ev, "")); ASSERT(!bad_sys);
+        ASSERT(!phys_open); ASSERT(maps == 0); ASSERT(!ready_exists);
+        ASSERT(has("RESULT CREATOR-REFUSED"));
+    }
     if (g_fail) { printf("physhm creator tests: FAILED\n"); exit(1); }
     printf("physhm creator tests: all passed\n");
     return 0;
@@ -196,8 +205,18 @@ def static_checks():
         assert bad not in code, f"creator.c must not use {bad}"
     core = re.sub(r"/\*.*?\*/", "", CORE, flags=re.S)
     nums = set(int(n) for n in re.findall(r"PC_SYS\(\s*(\d+)", core))
-    assert nums and nums <= {4, 5, 6, 10, 20, 73, 240, 477, 480, 629, 630}, nums
+    assert nums and nums <= {4, 5, 6, 10, 20, 39, 73, 240, 477, 480, 629, 630}, nums
     assert re.search(r"PC_SYS\(\s*477\s*,\s*0\s*,", core), "mmap at address 0 (no MAP_FIXED)"
+    # review B6 / task #4: no relocations and never exit the host.
+    # The old static ops table (static const PcOps g_pc_ops = { pc_raw }) forced an R_X86_64_RELATIVE: it must be gone;
+    # production calls pc_raw directly, PcOps exists only for the host test (#ifdef PC_HOST_TEST).
+    nocmt = re.sub(r"//[^\n]*", "", SRC)
+    nocmt = re.sub(r"/\*.*?\*/", "", nocmt, flags=re.S)
+    assert not re.search(r"static\s+const\s+PcOps\s+\w+\s*=\s*\{", nocmt), "no static ops table (needs a relocation)"
+    assert "noreturn" not in nocmt, "_start must return, never exit the host process"
+    assert "#ifdef PC_HOST_TEST" in nocmt, "PcOps indirection is test-only"
+    assert re.search(r"#define\s+PC_SYS\([^)]*\)\s*\\?\s*\n?\s*pc_raw\(", nocmt), "production PC_SYS calls pc_raw directly"
+    assert not re.search(r"PC_SYS\(\s*1\b", core) and not re.search(r"pc_raw\(\s*1\b", nocmt), "no exit syscall (1)"
 
 
 def main():

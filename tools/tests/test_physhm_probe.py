@@ -500,6 +500,25 @@ int main(void) {
         drive("CUSA05571", 2000);
         ASSERT(has_line("RESULT B-GAME-PAYS"));
     }
+    /* review B5: the game does not pay, but mmap with the GPU prot 0x33 is refused -> the path is useless for canvas,
+       so a separate RESULT B-GPU-PROT-REFUSED, never the success line B-OTHER-PROCESS-PAYS */
+    {
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 0x200000;
+        w.fstat_mode = 0110600; w.map33_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGmCw")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        ASSERT(g_ph_res.gpu_rc == (int)0x80020016);
+        ASSERT(has_line("VERDICT gpu_prot: 0x33 REFUSED"));
+        ASSERT(has_line("RESULT B-GPU-PROT-REFUSED"));
+        ASSERT(!has_line("RESULT B-OTHER-PROCESS-PAYS"));
+    }
+    {   /* B5: the game pays AND 0x33 is refused -> B-GAME-PAYS wins (path closed by budget), as stage A reports
+           PATH-CLOSED over GPU-PROT-REFUSED */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 0x200000;
+        w.map_charge = 2 * MB; w.map33_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(has_line("RESULT B-GAME-PAYS")); ASSERT(!has_line("RESULT B-OTHER-PROCESS-PAYS"));
+    }
     {   /* waits for the creator: no kernel call before ready, checks the file about once a second */
         World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 900; w.creator_pattern = 1; w.fstat_size = 0x200000; reset(w);
         ph_init(&OPS, "CUSA05571");
