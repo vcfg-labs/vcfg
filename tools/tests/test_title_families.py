@@ -36,7 +36,7 @@ BENCH = (SRC / "bench_capture.h").read_text(encoding="utf-8")
 
 
 def fn(text: str, name: str) -> str:
-    m = re.search(r"^(?:static\s+)?[^\n(]*\b" + name + r"\([^)]*\)\n\{", text, re.M)
+    m = re.search(r"^[^\n;]*\b" + name + r"\([^)]*\)[^\n{;]*\n\{", text, re.M)   # attributes / trailing comment
     assert m, f"{name} not found"
     pos = text.index("{", m.start())
     depth, end = 1, pos + 1
@@ -148,8 +148,8 @@ int main(void)
 {
     int fo = -1;
     /* the owner's example: CUSA08519 in mv_fg works for CUSA03041 */
-    ASSERT(lst("CUSA03041", "CUSA08519 mv=08c2610000", 1, &fo) == 1 && fo == 1 && g_mv_npin == 1 && g_mv_pin_hint == 1);
-    ASSERT(lst("CUSA08519", "CUSA08519 mv=08c2610000", 1, &fo) == 1 && fo == 0 && g_mv_pin_hint == 0);
+    ASSERT(lst("CUSA03041", "CUSA08519 mv=08c2610000", 1, &fo) == 1 && fo == 1 && g_mv_npin == 1);   /* gv_probe_load: hint */
+    ASSERT(lst("CUSA08519", "CUSA08519 mv=08c2610000", 1, &fo) == 1 && fo == 0);
     ASSERT(lst("CUSA00419", "CUSA00411", 1, &fo) == 1 && fo == 1);
     ASSERT(lst("CUSA03041", "CUSA05571 CUSA13323", 1, &fo) == 0);
     ASSERT(lst("CUSA03041", "CUSA03041", 1, &fo) == 1 && fo == 0);
@@ -225,7 +225,8 @@ int main(void)
 
 
 def part_live():
-    funcs = fn(LIVE, "canvas_ring_listed") + fn(LIVE, "cv_10bit_decide")
+    funcs = (fn(LIVE, "canvas_ring_listed") +
+             between(LIVE, "static int __attribute__((unused)) cv_10bit_decide(", "\n}\n") + "\n}\n")
     pre = between(LIVE, "/* canvas_ring / canvas_10bit lists", "*/") + "*/\n" if "/* canvas_ring / canvas_10bit lists" in LIVE else ""
     helper = between(LIVE, "static int cv_title_token(", "\n}\n") + "\n}\n"
     print(run_c("fam_live", LIVE_MAIN.replace("@@FUNCS@@", pre + helper + funcs)).strip())
@@ -258,14 +259,14 @@ def part_rules():
     print(run_c("fam_rules", RULES_MAIN.replace("@@FUNCS@@", funcs)).strip())
     # places converted to the family (text): no exact compare of these ids left, the family test instead
     pbuf = fn(MAIN, "alloc_pbuf_history")
-    assert 'vcfg_in_family(g_title_id, "CUSA11456")' in pbuf and 'vcfg_in_family(g_title_id, "CUSA44372")' in pbuf, "pbuf"
+    assert 'VCFG_TITLE_IS(g_title_id, "CUSA11456")' in pbuf and 'VCFG_TITLE_IS(g_title_id, "CUSA44372")' in pbuf, "pbuf"
     assert 'strcmp(g_title_id, "CUSA13323")' not in pbuf
-    assert 'vcfg_in_family(g_title_id, "CUSA06782")' in MAIN and 'strcmp(g_title_id, "CUSA06782")' not in MAIN, "main 06782"
+    assert 'VCFG_TITLE_IS(g_title_id, "CUSA06782")' in MAIN and 'strcmp(g_title_id, "CUSA06782")' not in MAIN, "main 06782"
     for t in ("CUSA06782", "CUSA26967", "CUSA31580", "CUSA11456", "CUSA05571"):
         assert f'strcmp(g_title_id, "{t}")' not in DH, f"debug_hooks.h still compares {t} exactly"
     for t in ("CUSA03041", "CUSA05571", "CUSA08519", "CUSA00557", "CUSA09171"):
         assert f'strcmp(g_title_id, "{t}")' not in BENCH, f"bench_capture.h {t}"
-    assert 'vcfg_in_family(g_title_id, "CUSA08519")' in BENCH
+    assert 'VCFG_TITLE_IS(g_title_id, "CUSA08519")' in BENCH
     # kept exact on purpose: listed in the report with the reason
     assert 'strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA10249") == 0' in fn(DH, "cv_classic_title")
     assert MAIN.count('strcmp(g_title_id, "CUSA07820") == 0') == 2 and MAIN.count('strcmp(g_title_id, "CUSA10249") == 0') == 2

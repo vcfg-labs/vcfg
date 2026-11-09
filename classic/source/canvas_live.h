@@ -31,6 +31,22 @@ _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 static int g_cv_10bit = 0;
 static uint32_t g_cv_scanout_fmt = 0;
 
+/* canvas_ring / canvas_10bit lists: a token is the title when it is the same CUSA or one of its regional family
+   (overlay/title_families.h, included by main.c before this file; without it - host tests - the exact id) */
+static int cv_title_token(const char *s, uint32_t n, const char *title)
+{
+    uint32_t i = 0;
+    while (i < n && title[i] == s[i]) i++;
+    if (i == n && title[i] == 0) return 1;
+#ifdef VCFG_TITLE_FAMILIES
+    if (n == 9u && s[0] == 'C' && s[1] == 'U' && s[2] == 'S' && s[3] == 'A') {
+        char id[10];
+        memcpy(id, s, 9); id[9] = 0;
+        return strcmp(vcfg_title_family(id), vcfg_title_family(title)) == 0;
+    }
+#endif
+    return 0;
+}
 static int __attribute__((unused)) cv_10bit_decide(const char *text, const char *title)   // used by plugin_load (main.c)
 {
     if (!text) return 0;
@@ -43,8 +59,8 @@ static int __attribute__((unused)) cv_10bit_decide(const char *text, const char 
         uint32_t n = (uint32_t)(p - s), i = 0;
         if (!any && n == 1u && s[0] == '0') return 0;
         if (n == 1u && (s[0] == '1' || s[0] == '*')) return 1;
-        while (i < n && title[i] == s[i]) i++;
-        if (i == n && title[i] == 0) return 1;
+        (void)i;
+        if (cv_title_token(s, n, title)) return 1;
         any = 1;
     }
     return !any;
@@ -87,10 +103,12 @@ static int canvas_ring_listed(void)
     size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
     fclose(f);
     buf[n] = 0;
-    size_t tl = strlen(g_title_id);
-    for (char *s = buf; tl && (s = strstr(s, g_title_id)) != NULL; s += tl) {
-        char after = s[tl];
-        if (!((after >= '0' && after <= '9') || (after >= 'A' && after <= 'Z'))) return 1;
+    for (char *s = buf; *s;) {   /* tokens = runs of letters / digits (any separators, as before) */
+        while (*s && !((*s >= '0' && *s <= '9') || (*s >= 'A' && *s <= 'Z'))) s++;
+        char *e = s;
+        while (*e && ((*e >= '0' && *e <= '9') || (*e >= 'A' && *e <= 'Z'))) e++;
+        if (e > s && cv_title_token(s, (uint32_t)(e - s), g_title_id)) return 1;
+        s = e;
     }
     return 0;
 }

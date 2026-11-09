@@ -676,7 +676,7 @@ def part_f(gv_new: str) -> None:
     """review: load path (diag, '*'), log text, decode name read under the gen protocol"""
     load = between(gv_new, "int gv_probe_load(", "static volatile int g_started")
     assert "g_mvfg = mvfg == 1 || wide_fg;" in load and "g_gvwide_fg = wide_fg;" in load, "diag: mv_fg only for a used gv_wide"
-    assert 'list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0)' in gv_new, "gv_wide: '*' is not a title"
+    assert 'list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0, NULL)' in gv_new, "gv_wide: '*' is not a title"
     live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     assert "failed the check %u times" in live, "drop log names the limit"
     assert "cv_mv_wpend ? gv_mvfg_drop_limit() : 3u" in live, "B4: the wide limit only for a wide target"

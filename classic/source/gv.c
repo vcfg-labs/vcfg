@@ -9,6 +9,7 @@
 #include "pm4scan.h"
 #include "gvcal.h"
 #include "gvwide.h"
+#include "title_families.h"   // regional families: flag lists, profiles
 
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // main.c (queued, IO thread writes)
 static int g_gv_neo = 0;
@@ -233,6 +234,18 @@ typedef struct {
 #define GVO_PD_B    0x05A100u                  // timestamps of candidate B per slot {t0, t1}
 static int g_mv = 0;
 static uint64_t g_mv_pin[MV_MAX]; static int g_mv_npin = 0;   // 'mv=<hex address>' tokens: these first
+// the list matched the title through its regional family only (not the exact CUSA): the pins are a hint (no +1000;
+// among targets that pass the gate on their own the pinned one is preferred), a missing address = normal search
+static int g_mv_pin_hint = 0;
+// same title or same regional family (overlay/title_families.h); without the table (host test harnesses) the exact id
+static int gv_same_title(const char *a, const char *b)
+{
+#ifdef VCFG_TITLE_FAMILIES
+    return strcmp(a, b) == 0 || strcmp(vcfg_title_family(a), vcfg_title_family(b)) == 0;
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
 typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zdraws, flags, samp_ps, samp_cs, slots,
                  seen, scan, tok; int score; } mv_cand_t;
 static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
@@ -314,7 +327,7 @@ static const mv_profile_t g_mv_profiles[] = {
 static float mv_profile_scale(const char **note)
 {
     for (size_t i = 0; i < sizeof(g_mv_profiles) / sizeof(g_mv_profiles[0]); i++)
-        if (strcmp(g_title, g_mv_profiles[i].title) == 0) { *note = g_mv_profiles[i].note; return g_mv_profiles[i].scale; }
+        if (gv_same_title(g_title, g_mv_profiles[i].title)) { *note = g_mv_profiles[i].note; return g_mv_profiles[i].scale; }
     *note = "no measured profile: assuming display px, current->previous (the canvas check decides)";
     return 1.0f;
 }
@@ -687,8 +700,10 @@ int gv_armed(void) { return g_armed; }
 // Tokens (spaces, commas or new lines): CUSAxxxxx | * (unless star == 0) | split (allow cutting inside a DCB entry at the alias point) |
 // mv (dumps capture the game's velocity candidates instead of the depth) | mv=<hex address> (pin a candidate, up to 2).
 // No memory is taken here; the 4.6 MB ring + 384 KB of command memory come at the first dump (gv_io_tick).
-// 1 = the title (or '*') is listed in the file; *split set by the 'split' token. -1 = no file.
-static int list_has_title(const char *path, int *split, int *mv, int star)
+// 1 = the title (or '*') is listed in the file; *split set by the 'split' token. -1 = no file. A CUSA of the title's
+// regional family (overlay/title_families.h) counts as the title; *fam_only (if not NULL) = 1 when only such one
+// matched (not the exact id, not '*'): mv= pins of the file are then a hint only (g_mv_pin_hint).
+static int list_has_title(const char *path, int *split, int *mv, int star, int *fam_only)
 {
     int fd = sceKernelOpen(path, 0, 0);
     if (fd < 0) return -1;
@@ -697,7 +712,7 @@ static int list_has_title(const char *path, int *split, int *mv, int star)
     sceKernelClose(fd);
     if (n < 0) n = 0;
     b[n] = 0;
-    int match = 0;
+    int match = 0, exact = 0;
     char *p = b;
     while (*p) {
         while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -705,7 +720,7 @@ static int list_has_title(const char *path, int *split, int *mv, int star)
         char *e = p;
         while (*e && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r' && *e != '\n') e++;
         size_t len = (size_t)(e - p);
-        if (len == 1 && p[0] == '*') { if (star) match = 1; }
+        if (len == 1 && p[0] == '*') { if (star) match = exact = 1; }
         else if (len == 5 && strncmp(p, "split", 5) == 0) { if (split) *split = 1; }
         else if (len == 2 && strncmp(p, "mv", 2) == 0) { if (mv) *mv = 1; }
         else if (len > 3 && strncmp(p, "mv=", 3) == 0) {
@@ -725,9 +740,15 @@ static int list_has_title(const char *path, int *split, int *mv, int star)
                 if (ok && a && g_mv_npin < MV_MAX) g_mv_pin[g_mv_npin++] = a;
             }
         }
-        else if (len == strlen(g_title) && strncmp(p, g_title, len) == 0) match = 1;
+        else if (len == strlen(g_title) && strncmp(p, g_title, len) == 0) match = exact = 1;
+        else if (len == 9 && strncmp(p, "CUSA", 4) == 0) {   // a CUSA of the same regional family
+            char id[10];
+            memcpy(id, p, 9); id[9] = 0;
+            if (gv_same_title(id, g_title)) match = 1;
+        }
         p = e;
     }
+    if (fam_only) *fam_only = match && !exact;
     return match;
 }
 
@@ -735,7 +756,7 @@ static int list_has_title(const char *path, int *split, int *mv, int star)
 // title (state accepted, 16_16) go to g_gvwc
 static int mvw_load(void)
 {
-    int w = list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0);   // '*' would arm the scanner for every game
+    int w = list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0, NULL);   // '*' would arm the scanner for every game
     if (w == 0) klog("[bb_probe] gv_wide file present, title %s not listed: standard game-vector gate\n", g_title);
     if (w != 1) return 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
@@ -774,10 +795,14 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
 {
     gv_read_title();
     int split = 0, mv = 0;
-    int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv, 1);
-    int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL, 1);
+    int pfam = 0, mfam = 0;
+    int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv, 1, &pfam);
+    int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL, 1, NULL);
     int mvpin = 0;
-    int mvfg = list_has_title(GV_DIR "/mv_fg", NULL, &mvpin, 1);   // 'mv=<hex>' tokens pin the target like in depth_probe
+    int mvfg = list_has_title(GV_DIR "/mv_fg", NULL, &mvpin, 1, &mfam);
+    // pins from a list that matched this CUSA only through its family: a hint (an address of another region's exe)
+    g_mv_pin_hint = g_mv_npin > 0 && ((mvfg == 1 && mfam) || (mvfg != 1 && diag == 1 && pfam));
+    if (g_mv_pin_hint) klog("[bb_probe] mv= pins come from another CUSA of the family: hint only\n");   // 'mv=<hex>' tokens pin the target like in depth_probe
     if (diag == 0) klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title);
     if (zfg == 0) klog("[bb_probe] depth_fg file present, title %s not listed: FG without game depth\n", g_title);
     if (mvfg == 0) klog("[bb_probe] mv_fg file present, title %s not listed: FG without game vectors\n", g_title);
@@ -1688,7 +1713,7 @@ static int mv_score(const mv_cand_t *c)
     if (c->draws >= 64u) s += 20;
     if (c->w >= g_dw && c->h >= g_dh) s += 10;
     if (c->flags & PM4RT_ALIASED) s -= 30;
-    for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base) s += 1000 - 100 * i;
+    for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base && !g_mv_pin_hint) s += 1000 - 100 * i;
     return s;
 }
 
@@ -1899,7 +1924,9 @@ static void mvfg_pick(void)
         int ban = 0;
         for (int i = 0; i < MVFG_BAN_N; i++) ban |= g_mvban[i].base == c->base && now < g_mvban[i].until;
         if (ban) { banned++; continue; }
-        if (b < 0 || c->score > g_mvc[b].score) b = k;
+        int pin = 0, bpin = 0;
+        for (int i = 0; g_mv_pin_hint && b >= 0 && i < g_mv_npin; i++) { pin |= g_mv_pin[i] == c->base; bpin |= g_mv_pin[i] == g_mvc[b].base; }
+        if (b < 0 || c->score > g_mvc[b].score || (pin && !bpin)) b = k;
     }
     g_mvfg_only_banned = b < 0 && banned > 0;
     if (b < 0) {

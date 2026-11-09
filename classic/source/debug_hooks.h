@@ -72,7 +72,10 @@ static int g_cv_reserve_off __attribute__((unused)) = 0;
 // game ran with no shave; the canvas start (8 MB reserve only) was marked tight and refused at frame 120 (CANVAS LOWMEM).
 static inline int cv_boot_reserve_title(void)
 {
-    return g_canvas_mode && strcmp(g_title_id, "CUSA05571") == 0;
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
+    return g_canvas_mode && VCFG_TITLE_IS(g_title_id, "CUSA05571");   // the release in every region
 }
 // CUSA13323 (exact id): classic from plugin_load on, as 2.36 (profile M2-R2-P3-T0-F30, arena shave 8 MB, one
 // generated-frame buffer). On its base PS4 trace frame 120 has 0x1d0000 free + the 8 MB late reserve, the canvas needs
@@ -120,7 +123,10 @@ static inline __attribute__((unused)) int cusa10249_audio_fix(void)
 
 static inline int is_cusa06782(void)
 {
-    return strcmp(g_title_id, "CUSA06782") == 0;
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
+    return VCFG_TITLE_IS(g_title_id, "CUSA06782");   // no other region in the table yet: the exact id
 }
 
 // ---- CUSA04529-family audio_fix (arena pre-shave, no flex-backed audio chunk; Variant C tail deferred on CUSA10249 only) ----
@@ -581,7 +587,10 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             int next_shave = g_cfg.shave_mode;
             int next_reg = g_cfg.reg_mode;
             int rollback_shave2 = 0;
-            if (strcmp(g_title_id, "CUSA06782") == 0) {
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
+            if (VCFG_TITLE_IS(g_title_id, "CUSA06782")) {
                 if (g_cfg.shave_mode <= 0) next_shave = 2;
                 if (g_cfg.reg_mode <= 0)   next_reg = 2;
                 g_adapt_shave2_failed = 0;
@@ -1104,7 +1113,10 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         if (fq == 0 && flex_av >= (len - shave_av) + 0x400000u && max_total_shave < 0x4000000u) {
             max_total_shave = 0x4000000u;
         }
-        if ((strcmp(g_title_id, "CUSA26967") == 0 || strcmp(g_title_id, "CUSA31580") == 0) &&
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
+        if ((VCFG_TITLE_IS(g_title_id, "CUSA26967") || VCFG_TITLE_IS(g_title_id, "CUSA31580")) &&
             fq == 0 && flex_av >= (len - shave_av) + 0x2000000u && max_total_shave < 0x6000000u) {
             max_total_shave = 0x6000000u;
         }
@@ -1372,11 +1384,14 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                 r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
         }
         int is_exact_fixed_range = (s > 0 && e > s && (size_t)(e - s) < len + 0x800000u);
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
         if ((uint32_t)r == 0x80020023u && g_pre_mem &&
             !(is_cusa06782() && !boot_phase) &&
             (g_mbuf_state <= 0 ||
              (boot_phase && g_vo_submit_flips == 0 &&
-              (strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA11456") == 0) &&
+              (VCFG_TITLE_IS(g_title_id, "CUSA11456") || VCFG_TITLE_IS(g_title_id, "CUSA13323")) &&
               len >= 0x4000000u) ||
              (!boot_phase && (g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3))) &&
             !(non_2mb_giant_bundle && g_cfg.shave_mode == 2 && !is_exact_fixed_range) && total_shaved_bytes() < g_pre_size) {
