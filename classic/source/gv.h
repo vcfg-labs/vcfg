@@ -47,6 +47,10 @@ void gv_zfg_invalid(void);
 int  gv_mvfg_on(void);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
+// gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible
+// frame of the game depth; after enough of them gv stores the target for the next start of the same CUSA + version
+void gv_mvfg_good(void);
+void gv_zfg_good(void);
 // gv_wide (/data/bb_probe/gv_wide lists the title, default off): a 16_16 UNORM / SNORM / FLOAT target of 1/2 .. 2 x the
 // display size when the standard gate finds none. gv_mvfg_wide: 1 = the target of the last gv_mvfg_target is such a
 // one, dec = flow x = dec[0] * raw + dec[2], y = dec[1] * raw + dec[3] (display px, current -> previous) for

@@ -272,6 +272,7 @@ static struct {
     pm4_desc_t d; uint64_t addr; uint32_t w, h; int zrev;
     uint32_t found, lost;
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
+    int seeded;                                              // the target came from gvcache (IO thread writes)
 } Z;
 // mv_fg: the frame generator uses the game's motion vectors (gv_mvfg_target) for the titles /data/bb_probe/mv_fg lists
 // (or '*'); it also arms depth_fg (the middle flow needs the depth). The scanner collects the 16_16 candidates
@@ -288,7 +289,17 @@ static struct {
     uint32_t found, lost;
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
     int wide, hyp, nhyp; gvw_dec_t dec;                      // gv_wide target: decode hypothesis hyp of nhyp
+    int seeded;                                              // the target came from gvcache (IO thread writes)
 } V;
+// gvcache (/data/bb_probe/gvcache-<CUSA>.txt, see '---- gvcache'): requests of the submit thread / canvas for the IO
+// thread (GVC_REQ_*), good canvas checks of the velocity target and plausible frames of the depth target (counters),
+// score and T# source of the last picked velocity candidate (written to the cache)
+#define GVC_REQ_V_UNREADABLE 1
+#define GVC_REQ_Z_UNREADABLE 2
+#define GVC_REQ_V_FAILED     4
+#define GVC_REQ_Z_FAILED     8
+static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0;
+static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 // Scanner pause (review item 5): a scan walks a whole frame on the game's submit thread (~7-10 ms). After
 // ZFG_EMPTY_FAST complete scans without the target the pause before the next one doubles from 2 s up to
 // ZFG_EMPTY_MAX_US (after a dropped target: 10 s, as before); a found target resets it. The cap stays at 10 s: in
@@ -1830,7 +1841,7 @@ static int mvfg_pick_wide(uint64_t now)
         if (!same) {
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = 1.0f;
-            V.wide = 1; V.hyp = hi; V.nhyp = nh; V.dec = h[hi]; V.ok = 1;
+            V.wide = 1; V.hyp = hi; V.nhyp = nh; V.dec = h[hi]; V.seeded = 0; V.ok = 1;
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.found++;
         }
@@ -1941,10 +1952,11 @@ static void mvfg_pick(void)
     int same = V.ok && !V.wide && V.addr == c->base && V.d.pitch == c->cap.pitch && V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h;
     if (!same) {
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-        V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = scale; V.wide = 0; V.ok = 1;
+        V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = scale; V.wide = 0; V.seeded = 0; V.ok = 1;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         V.found++;
     }
+    g_gvc_vscore = c->score; g_gvc_vtok = c->tok;   // gvcache: what the scan saw (a seeded target found again: kept)
     V.want_scan = 0;
     lg("GVM velocity target %s: %010llx 16_16 FLOAT %ux%u pitch %u tile %u (%s T#), draws %u, score %d, scale %.3f: %s "
        "(found %u, lost %u)\n", same ? "confirmed" : "cached", (unsigned long long)c->base, c->w, c->h, c->cap.pitch,
@@ -2014,7 +2026,7 @@ static void probe_scan(void)
         // re-armed from the cache (the canvas plausibility check drops it again if it is wrong)
         if (g_zfg && !Z.ok && ZC.ok) {
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-            Z.d = ZC.d; Z.addr = ZC.addr; Z.w = ZC.w; Z.h = ZC.h; Z.zrev = ZC.zrev; Z.ok = 1;
+            Z.d = ZC.d; Z.addr = ZC.addr; Z.w = ZC.w; Z.h = ZC.h; Z.zrev = ZC.zrev; Z.seeded = 0; Z.ok = 1;
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
             Z.found++; Z.want_scan = 0; ZC.reuse++;
             lg("GVZ depth target re-armed from the cache (not in this frame): %010llx %ux%u pitch %u tile %u, %s Z, "
@@ -2039,7 +2051,7 @@ static void probe_scan(void)
                    Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
         if (!same) {
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-            Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.ok = ok;
+            Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0; Z.ok = ok;
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
             Z.found++;
         }
@@ -2265,9 +2277,342 @@ static void probe_tick(void)
     }
 }
 
+// gvcache file primitives (the host tests replace them with an in-memory file system)
+static int gvc_fs_read(const char *path, char *b, int cap)   // -1 = no file, else bytes read (b terminated)
+{
+    int fd = sceKernelOpen(path, 0, 0);
+    if (fd < 0) return -1;
+    long n = (long)sceKernelRead(fd, b, (size_t)cap - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    return (int)n;
+}
+static int gvc_fs_write(const char *path, const char *text)   // atomic: a temporary file renamed over the old one
+{
+    char tmp[112];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return 0;
+    size_t n = strlen(text);
+    int ok = fwrite(text, 1, n, f) == n;
+    ok &= fflush(f) == 0;
+    fclose(f);
+    if (!ok || rename(tmp, path) != 0) { sceKernelUnlink(tmp); return 0; }
+    return 1;
+}
+static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
+
+// ---- gvcache: IO thread (gv_io_tick). A target the canvas confirmed (GVC_CONFIRM good canvas checks of the velocity
+// target, GVC_CONFIRM plausible frames of the depth target) is written to /data/bb_probe/gvcache-<CUSA>.txt with the
+// exact title id and app version. When the same CUSA and version start again, the targets are seeded from the file
+// as soon as the canvas runs (g_live, after the frame-120 set-up), without waiting for a lucky scan. The protection
+// stays: gv_*_target check the GPU range (not readable yet = unseeded, retried every GVC_RETRY_US, not counted; after
+// GVC_UNREAD_MAX tries no more seeding this session), the canvas checks the content (a failure bans the address for
+// MVFG_BAN_US as before and counts; GVC_FAIL_MAX failures of seeded targets in a row, over sessions too = the file is
+// deleted and the scanner works as without it). Regional families never share a file (one per CUSA, title and version
+// compared exactly: addresses differ between executables). No file = as before, plus the file is written once the
+// scanner's target is confirmed. mv= pins of mv_fg are untouched (scan score only).
+#define GVC_CONFIRM    30u
+#define GVC_FAIL_MAX   2u
+#define GVC_RETRY_US   10000000u
+#define GVC_UNREAD_MAX 30u
+typedef struct { int ok; uint64_t addr; uint32_t fmt, num, w, h, pitch, alloch, tile; int score, zrev; char src[8]; } gvc_ent_t;
+static struct {
+    int init, file;                               // init: the file was read; file: it holds this title + version
+    char path[80];
+    gvc_ent_t v, z;                               // the entries (loaded or confirmed this session)
+    uint32_t fails;                               // seeded targets that failed the canvas check in a row (in the file)
+    uint32_t vgen, zgen, vgood0, zgood0;          // confirmation: counters when the target last changed
+    int vconf, zconf;
+    uint64_t v_retry, z_retry;
+    uint32_t v_unread, z_unread;
+} GC;
+
+// value of 'key' in a line of 'key value' pairs (hex for hex != 0); 0 = missing / bad
+static int gvc_kv(const char *line, const char *key, int hex, uint64_t *out)
+{
+    size_t kl = strlen(key);
+    for (const char *p = line; *p && *p != '\n'; p++) {
+        if ((p != line && p[-1] != ' ') || strncmp(p, key, kl) != 0 || p[kl] != ' ') continue;
+        const char *q = p + kl + 1;
+        uint64_t v = 0; int n = 0;
+        for (; *q && *q != ' ' && *q != '\n' && *q != '\r'; q++, n++) {
+            char c = *q; uint32_t d;
+            if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+            else if (hex && c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+            else if (hex && c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+            else return 0;
+            if (n >= 16) return 0;
+            v = v * (hex ? 16u : 10u) + d;
+        }
+        if (!n) return 0;
+        *out = v;
+        return 1;
+    }
+    return 0;
+}
+// the word after 'key ' at the start of line (up to n - 1 chars); 0 = missing
+static int gvc_word(const char *line, const char *key, char *out, size_t n)
+{
+    size_t kl = strlen(key);
+    if (strncmp(line, key, kl) != 0 || line[kl] != ' ') return 0;
+    const char *q = line + kl + 1;
+    size_t i = 0;
+    while (q[i] && q[i] != ' ' && q[i] != '\n' && q[i] != '\r' && i + 1 < n) { out[i] = q[i]; i++; }
+    out[i] = 0;
+    return i > 0;
+}
+// an entry the canvas can read: 1920x1080 (gv_mvfg_target / gv_zfg_target), velocity 16_16 FLOAT, depth Z32F / Z16
+static int gvc_ent_ok(const gvc_ent_t *e, int depth)
+{
+    if (depth ? (e->fmt != 3u && e->fmt != 1u) : (e->fmt != 5u || e->num != 7u)) return 0;
+    if (e->w != 1920u || e->h != 1080u || e->pitch < e->w || e->pitch > 16384u || e->alloch < e->h || e->alloch > 16384u)
+        return 0;
+    if (e->tile > 31u || !e->addr || (e->addr & 0xFFu) || e->addr >= (1ull << 40)) return 0;
+    return (uint64_t)e->pitch * e->alloch * (depth && e->fmt == 1u ? 2u : 4u) <= 0x4000000u;
+}
+// one 'mv <hex> ...' / 'z <hex> ...' line -> e (ok = 1 when it is usable)
+static void gvc_ent_parse(const char *line, int depth, gvc_ent_t *e)
+{
+    uint64_t a = 0, fmt = 0, num = 0, w = 0, h = 0, pitch = 0, ah = 0, tile = 0, score = 0, zrev = 0;
+    memset(e, 0, sizeof(*e));
+    char hx[32];
+    memcpy(hx, "addr ", 5);
+    const char *p = line + (depth ? 2 : 3);
+    size_t n = 0;
+    while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' && n < 20u) { hx[5 + n] = p[n]; n++; }
+    hx[5 + n] = 0;
+    if (!n || !gvc_kv(hx, "addr", 1, &a)) return;
+    if (!gvc_kv(line, "fmt", 0, &fmt) || !gvc_kv(line, "num", 0, &num) || !gvc_kv(line, "w", 0, &w) ||
+        !gvc_kv(line, "h", 0, &h) || !gvc_kv(line, "pitch", 0, &pitch) || !gvc_kv(line, "alloch", 0, &ah) ||
+        !gvc_kv(line, "tile", 0, &tile)) return;
+    if (depth && !gvc_kv(line, "zrev", 0, &zrev)) return;
+    gvc_kv(line, "score", 0, &score);
+    e->addr = a; e->fmt = (uint32_t)fmt; e->num = (uint32_t)num; e->w = (uint32_t)w; e->h = (uint32_t)h;
+    e->pitch = (uint32_t)pitch; e->alloch = (uint32_t)ah; e->tile = (uint32_t)tile; e->score = (int)score;
+    e->zrev = zrev != 0;
+    for (const char *s = line; *s && *s != '\n'; s++)
+        if (*s == ' ' && !strncmp(s + 1, "src ", 4)) { gvc_word(s + 1, "src", e->src, sizeof(e->src)); break; }
+    e->ok = gvc_ent_ok(e, depth);
+}
+// file text -> v, z, fails. 1 = made for exactly this title and version with a usable entry; 0 = not (why says why)
+static int gvc_parse(const char *text, const char *title, const char *ver, gvc_ent_t *v, gvc_ent_t *z, uint32_t *fails,
+                     const char **why)
+{
+    char ft[16] = "", fv[16] = "";
+    int magic = 0;
+    uint64_t fl = 0;
+    memset(v, 0, sizeof(*v)); memset(z, 0, sizeof(*z));
+    *fails = 0;
+    for (const char *l = text; *l; ) {
+        if (!strncmp(l, "gvcache 1", 9) && (l[9] == '\n' || l[9] == '\r' || !l[9])) magic = 1;
+        else if (!strncmp(l, "title ", 6)) gvc_word(l, "title", ft, sizeof(ft));
+        else if (!strncmp(l, "ver ", 4)) gvc_word(l, "ver", fv, sizeof(fv));
+        else if (!strncmp(l, "fails ", 6) && gvc_kv(l, "fails", 0, &fl)) *fails = fl > 99u ? 99u : (uint32_t)fl;
+        else if (!strncmp(l, "mv ", 3)) gvc_ent_parse(l, 0, v);
+        else if (!strncmp(l, "z ", 2)) gvc_ent_parse(l, 1, z);
+        while (*l && *l != '\n') l++;
+        if (*l) l++;
+    }
+    if (!magic) { *why = "not a gvcache 1 file"; return 0; }
+    if (strcmp(ft, title) != 0) { *why = "another title id"; return 0; }
+    if (!ver[0] || strcmp(fv, ver) != 0) { *why = "another app version"; return 0; }
+    if (!v->ok && !z->ok) { *why = "no usable entry"; return 0; }
+    *why = "";
+    return 1;
+}
+// the file text for title + version and the entries that are ok; 0 = does not fit
+static int gvc_format(char *o, size_t n, const char *title, const char *ver, const gvc_ent_t *v, const gvc_ent_t *z,
+                      uint32_t fails)
+{
+    int k = snprintf(o, n, "gvcache 1\ntitle %s\nver %s\nfails %u\n", title, ver, fails);
+    if (v->ok && k > 0 && (size_t)k < n)
+        k += snprintf(o + k, n - (size_t)k, "mv %010llx fmt %u num %u w %u h %u pitch %u alloch %u tile %u score %d src %s\n",
+                      (unsigned long long)v->addr, v->fmt, v->num, v->w, v->h, v->pitch, v->alloch, v->tile, v->score,
+                      v->src[0] ? v->src : "CB");
+    if (z->ok && k > 0 && (size_t)k < n)
+        k += snprintf(o + k, n - (size_t)k, "z %010llx fmt %u num %u w %u h %u pitch %u alloch %u tile %u zrev %d\n",
+                      (unsigned long long)z->addr, z->fmt, z->num, z->w, z->h, z->pitch, z->alloch, z->tile, z->zrev);
+    return k > 0 && (size_t)k < n;
+}
+static void gvc_store(const char *why)
+{
+    char text[512];
+    if (!GC.v.ok && !GC.z.ok) return;
+    if (!gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails) || !gvc_fs_write(GC.path, text)) {
+        lg("gvcache store FAILED %s (%s)\n", GC.path, why);
+        return;
+    }
+    GC.file = 1;
+    lg("gvcache stored %s (%s): title %s ver %s, velocity %s%010llx, depth %s%010llx, fails %u/%u\n", GC.path, why, g_title,
+       g_appver, GC.v.ok ? "" : "none ", (unsigned long long)GC.v.addr, GC.z.ok ? "" : "none ", (unsigned long long)GC.z.addr,
+       GC.fails, GVC_FAIL_MAX);
+}
+static void gvc_drop(const char *why)
+{
+    if (GC.file) gvc_fs_unlink(GC.path);
+    lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
+    memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
+    GC.file = 0; GC.fails = 0;
+}
+static void gvc_load(void)
+{
+    char text[512];
+    snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
+    int n = gvc_fs_read(GC.path, text, (int)sizeof(text));
+    if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
+    const char *why = "";
+    if (!gvc_parse(text, g_title, g_appver, &GC.v, &GC.z, &GC.fails, &why)) {
+        memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z)); GC.fails = 0;
+        lg("gvcache %s not used: %s (running %s ver %s); replaced when a target is confirmed\n", GC.path, why, g_title,
+           g_appver);
+        return;
+    }
+    GC.file = 1;
+    lg("gvcache loaded %s: title %s ver %s, velocity %s, depth %s, fails %u/%u\n", GC.path, g_title, g_appver,
+       GC.v.ok ? "yes" : "no", GC.z.ok ? "yes" : "no", GC.fails, GVC_FAIL_MAX);
+}
+// a seeded target failed the canvas check (gv_*_invalid already dropped it and banned the velocity address)
+static void gvc_failed(uint64_t now, int depth)
+{
+    if (depth) GC.z_retry = now + MVFG_BAN_US; else GC.v_retry = now + MVFG_BAN_US;
+    if (!GC.file) return;
+    GC.fails++;
+    if (GC.fails >= GVC_FAIL_MAX) {
+        char why[96];
+        snprintf(why, sizeof(why), "seeded targets failed the canvas check %u times in a row", GC.fails);
+        gvc_drop(why);
+        return;
+    }
+    lg("gvcache: seeded %s target failed the canvas check (%u of %u in a row): seeded again in %u s\n",
+       depth ? "depth" : "velocity", GC.fails, GVC_FAIL_MAX, MVFG_BAN_US / 1000000u);
+    gvc_store("failure count");
+}
+// a seeded target is not GPU-readable (not mapped yet / any more): unseed it, the scanner runs as usual
+static void gvc_unreadable(uint64_t now, int depth)
+{
+    uint32_t *nu = depth ? &GC.z_unread : &GC.v_unread;
+    if (depth) {
+        if (!Z.ok || !Z.seeded) return;
+        __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+        Z.ok = 0; Z.seeded = 0;
+        __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+        GC.z_retry = now + GVC_RETRY_US;
+    } else {
+        if (!V.ok || !V.seeded) return;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        V.ok = 0; V.seeded = 0;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        GC.v_retry = now + GVC_RETRY_US;
+    }
+    ++*nu;
+    if (*nu == 1u || *nu == GVC_UNREAD_MAX)
+        lg("gvcache: seeded %s target %010llx not GPU-readable (try %u of %u): unseeded, %s\n", depth ? "depth" : "velocity",
+           (unsigned long long)(depth ? GC.z.addr : GC.v.addr), *nu, GVC_UNREAD_MAX,
+           *nu < GVC_UNREAD_MAX ? "retried every 10 s" : "no more seeding this session");
+}
+static void gvc_seed_v(void)
+{
+    const char *note = "";
+    float scale = mv_profile_scale(&note);
+    pm4_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.fmt = GC.v.fmt; d.num = GC.v.num; d.pitch = GC.v.pitch; d.alloc_h = GC.v.alloch; d.tile = GC.v.tile;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = scale; V.wide = 0; V.seeded = 1; V.ok = 1;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.found++; V.want_scan = 0;
+    GC.vgen = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE); GC.vgood0 = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE); GC.vconf = 0;
+    lg("GVM target seeded from gvcache: velocity %010llx 16_16 FLOAT %ux%u pitch %u allocH %u tile %u (%s T#), stored "
+       "score %d, scale %.3f: %s (title %s ver %s, found %u, lost %u)\n", (unsigned long long)GC.v.addr, GC.v.w, GC.v.h,
+       GC.v.pitch, GC.v.alloch, GC.v.tile, GC.v.src[0] ? GC.v.src : "CB", GC.v.score, (double)scale, note, g_title,
+       g_appver, V.found, V.lost);
+}
+static void gvc_seed_z(void)
+{
+    pm4_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.depth = 1; d.fmt = GC.z.fmt; d.num = GC.z.num; d.pitch = GC.z.pitch; d.alloc_h = GC.z.alloch; d.tile = GC.z.tile;
+    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.ok = 1;
+    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    Z.found++; Z.want_scan = 0;
+    GC.zgen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE); GC.zgood0 = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE); GC.zconf = 0;
+    lg("GVM target seeded from gvcache: depth %010llx %s %ux%u pitch %u allocH %u tile %u, %s Z (title %s ver %s, "
+       "found %u, lost %u)\n", (unsigned long long)GC.z.addr, GC.z.fmt == 3u ? "Z32F" : "Z16", GC.z.w, GC.z.h,
+       GC.z.pitch, GC.z.alloch, GC.z.tile, GC.z.zrev ? "reversed" : "normal", g_title, g_appver, Z.found, Z.lost);
+}
+// the canvas confirmed the current target(s): remember them, write the file when something changed
+static void gvc_confirm(void)
+{
+    int dirty = 0, reset = 0;
+    uint32_t vg = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE), zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+    uint32_t vgood = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE), zgood = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE);
+    if (vg != GC.vgen) { GC.vgen = vg; GC.vgood0 = vgood; GC.vconf = 0; }
+    if (zg != GC.zgen) { GC.zgen = zg; GC.zgood0 = zgood; GC.zconf = 0; }
+    if (g_mvfg && V.ok && !V.wide && !GC.vconf && vgood - GC.vgood0 >= GVC_CONFIRM) {
+        GC.vconf = 1;
+        gvc_ent_t e;
+        memset(&e, 0, sizeof(e));
+        e.addr = V.addr; e.fmt = V.d.fmt; e.num = V.d.num; e.w = V.w; e.h = V.h; e.pitch = V.d.pitch;
+        e.alloch = V.d.alloc_h; e.tile = V.d.tile;
+        e.score = V.seeded ? GC.v.score : g_gvc_vscore;
+        snprintf(e.src, sizeof(e.src), "%s", V.seeded ? (GC.v.src[0] ? GC.v.src : "CB") : g_gvc_vtok ? "game" : "CB");
+        e.ok = gvc_ent_ok(&e, 0);
+        if (e.ok) {
+            if (V.seeded) {
+                lg("gvcache: seeded velocity target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
+                reset = 1;
+            }
+            if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile)
+                dirty = 1;
+            GC.v = e;
+        }
+    }
+    if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= GVC_CONFIRM) {
+        GC.zconf = 1;
+        gvc_ent_t e;
+        memset(&e, 0, sizeof(e));
+        e.addr = Z.addr; e.fmt = Z.d.fmt; e.num = Z.d.num; e.w = Z.w; e.h = Z.h; e.pitch = Z.d.pitch;
+        e.alloch = Z.d.alloc_h; e.tile = Z.d.tile; e.zrev = Z.zrev != 0;
+        e.ok = gvc_ent_ok(&e, 1);
+        if (e.ok) {
+            if (Z.seeded) {
+                lg("gvcache: seeded depth target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
+                reset = 1;
+            }
+            if (!GC.z.ok || GC.z.addr != e.addr || GC.z.fmt != e.fmt || GC.z.pitch != e.pitch || GC.z.alloch != e.alloch ||
+                GC.z.tile != e.tile || GC.z.zrev != e.zrev)
+                dirty = 1;
+            GC.z = e;
+        }
+    }
+    if (reset && GC.fails) { GC.fails = 0; dirty = 1; }
+    if (dirty) gvc_store("confirmed by the canvas");
+}
+static void gvc_tick(uint64_t now)
+{
+    if ((!g_zfg && !g_mvfg) || !g_appver[0]) return;
+    if (!GC.init) { GC.init = 1; gvc_load(); }
+    uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
+    if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
+    if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
+    if (req & GVC_REQ_V_UNREADABLE) gvc_unreadable(now, 0);
+    if (req & GVC_REQ_Z_UNREADABLE) gvc_unreadable(now, 1);
+    gvc_confirm();
+    if (g_probe_idle || !GC.file) return;
+    if (g_mvfg && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
+    if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
+}
+// ---- gvcache end
+
 void gv_io_tick(void)
 {
-    if (g_probe) { if (g_live) probe_tick(); return; }
+    if (g_probe) {
+        if (g_live) { probe_tick(); gvc_tick(sceKernelGetProcessTime()); }
+        return;
+    }
     uint32_t L = g_letters;
     if (!g_live) {
         if ((L & GVL_ON) && g_started && g_gpu_ && g_off_gvc8 && gv_off_gv8 && gv_off_warp8g && gv_ensure_mem())
@@ -2475,7 +2820,10 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
         Z.mem_good = mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ);
         Z.mem_addr = a; Z.mem_frames = 0;
     }
-    if (!Z.mem_good) return 0;
+    if (!Z.mem_good) {
+        if (Z.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_UNREADABLE, __ATOMIC_ACQ_REL);   // gvcache: unseed
+        return 0;
+    }
     d.depth = 1;
     if (!mk_t_target(t, a, &d, w, h)) return 0;
     *addr = a; *bytes = (uint32_t)size; *zrev = rev; *gen = g0;
@@ -2486,6 +2834,7 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 void gv_zfg_invalid(void)
 {
     if (!g_zfg || !Z.ok) return;
+    if (Z.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.ok = 0; Z.lost++;
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
@@ -2495,6 +2844,9 @@ void gv_zfg_invalid(void)
 
 // ---- mv_fg: the canvas reads the game's motion vectors (submit thread) ----
 int gv_mvfg_on(void) { return g_mvfg; }
+// gvcache: one good canvas check of the velocity target / one plausible frame of the game depth (IO thread counts)
+void gv_mvfg_good(void) { if (g_mvfg) __atomic_add_fetch(&g_gvc_vgood, 1u, __ATOMIC_RELAXED); }
+void gv_zfg_good(void) { if (g_zfg) __atomic_add_fetch(&g_gvc_zgood, 1u, __ATOMIC_RELAXED); }
 
 // gv_mvfg_target for a wide target (V copied under the gen protocol by the caller)
 static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale, pm4_desc_t d,
@@ -2535,7 +2887,10 @@ int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen
         V.mem_good = mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ);
         V.mem_addr = a; V.mem_frames = 0;
     }
-    if (!V.mem_good) return 0;
+    if (!V.mem_good) {
+        if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_UNREADABLE, __ATOMIC_ACQ_REL);   // gvcache: unseed
+        return 0;
+    }
     if (!mk_t_target(t, a, &d, w, h)) return 0;
     *addr = a; *bytes = (uint32_t)size; *gen = g0; *scale = sc;
     return 1;
@@ -2547,6 +2902,7 @@ void gv_mvfg_invalid(void)
     if (!g_mvfg || !V.ok) return;
     if (g_gvwide_fg && V.wide) { mvw_invalid(); return; }
     uint64_t a = V.addr;
+    if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);

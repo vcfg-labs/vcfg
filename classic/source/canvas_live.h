@@ -656,6 +656,7 @@ static void canvas_harvest(void)
     if (cv_zpend_read) {
         if (canvas_depth_plausible(cv_ptr(cv_zpend_slot))) {
             cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen; cv_zbad = 0;
+            gv_zfg_good();   /* gvcache: confirmation */
         } else {
             cv_zn_bad++;
             if (++cv_zbad == 30u) {
@@ -685,7 +686,7 @@ static void canvas_harvest(void)
 #else
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
 #endif
-        if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; }
+        if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; gv_mvfg_good(); }   /* gvcache: confirmation */
         else if (r == 0) cv_mvn_neutral++;
         else {
             cv_mvn_bad++;

@@ -95,6 +95,9 @@ static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t 
     *a=0x8c2610000ull; *bytes=1920u*1088u*4u; *gen=4; *scale=1.f; return 1;
 }
 static void gv_mvfg_invalid(void) { mvfg_invalid_calls++; mvfg_mode=0; }
+static int mvfg_good_calls=0, zfg_good_calls=0;   /* gvcache confirmations */
+static void gv_mvfg_good(void) { mvfg_good_calls++; }
+static void gv_zfg_good(void) { zfg_good_calls++; }
 /* main.c state the lite pool reads (canvas_live.h: cv_addr, canvas_ring_a) */
 static int g_ngame=2, g_runtime_2buf=0, g_mbase=15, g_dm_no_flex=0;
 static char g_title_id[16]="CUSA00000";
