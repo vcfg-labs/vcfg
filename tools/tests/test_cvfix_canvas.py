@@ -90,15 +90,15 @@ int main(void) {
     CHECK(lg_count("CANVAS: running again") == 2u);
 
     /* 2. GPU busy skips in the PASSES line */
-    unsigned passes0 = lg_count("PASSES ms: canvas");
-    for (int i = 0; i < 200 && lg_count("PASSES ms: canvas") == passes0; i++) {
+    unsigned passes0 = lg_count("PASSES ms: mode ");
+    for (int i = 0; i < 200 && lg_count("PASSES ms: mode ") == passes0; i++) {
         CHECK(build(1920));
         uint32_t s = seq++;
         if (i % 3 == 0) { CHECK(!build(1920)); seq++; }       /* previous canvas frame still on the GPU */
         fin(s);
     }
-    printf("PASSES lines %u, with gpu_busy_skips %u\n", lg_count("PASSES ms: canvas") - passes0, lg_count("gpu_busy_skips"));
-    CHECK(lg_count("PASSES ms: canvas") > passes0);
+    printf("PASSES lines %u, with gpu_busy_skips %u\n", lg_count("PASSES ms: mode ") - passes0, lg_count("gpu_busy_skips"));
+    CHECK(lg_count("PASSES ms: mode ") > passes0);
     CHECK(lg_count("gpu_busy_skips") >= 1u);
     CHECK(build(1920));                                       /* a canvas frame that does not finish */
     uint32_t stuck = seq++;

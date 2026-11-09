@@ -107,11 +107,36 @@ class IR:
             self.e(f'  call void @llvm.amdgcn.raw.buffer.store.f32(float {value},<4 x i32> {d},i32 {offset},i32 0,i32 0)')
 
     def tex(self,name,x,y,sample=False,mask=15):
+        if name=='a' and getattr(self,'ay',False):
+            return self.tex_ay(x,y,sample)
         d=self.desc(TEXTURES[name],8)
         if sample:
             sam=self.desc(SAMPLER)
             return self.v(f'call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 {mask},float {x},float {y},<8 x i32> {d},<4 x i32> {sam},i1 false,i32 0,i32 0)')
         return self.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 {mask},i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
+
+    def tex_ay(self,x,y,sample):
+        """pc-lite variant (build.py VHY): frame A kept as Y (T# a: R8 1920x1080) + CoCg (T# history: RG8 960x540, each
+        + .5), YCoCg -> RGB clamped to [0, 1]. A point load (x, y) reads Y exactly and samples CoCg at the pixel centre
+        (bilinear chroma), a sample (u, v) samples both. self.ay_y = the raw Y of the last call."""
+        sam=self.desc(SAMPLER)
+        ty=self.desc(TEXTURES['a'],8)
+        tc=self.desc(TEXTURES['history'],8)
+        if sample:
+            u,v=x,y
+            yc=self.v(f'call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 1,float {u},float {v},<8 x i32> {ty},<4 x i32> {sam},i1 false,i32 0,i32 0)')
+        else:
+            yc=self.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {x},i32 {y},<8 x i32> {ty},i32 0,i32 0)')
+            u=self.fm(self.fa(self.cf(x),f(.5)),f(1/FULL_W))
+            v=self.fm(self.fa(self.cf(y),f(.5)),f(1/FULL_H))
+        cc=self.v(f'call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 3,float {u},float {v},<8 x i32> {tc},<4 x i32> {sam},i1 false,i32 0,i32 0)')
+        yy=self.channel(yc,0)
+        co=self.fs(self.channel(cc,0),f(.5))
+        cg=self.fs(self.channel(cc,1),f(.5))
+        t=self.fs(yy,cg)
+        rgb=[self.clampf(self.fa(t,co),0,1),self.clampf(self.fa(yy,cg),0,1),self.clampf(self.fs(t,co),0,1)]
+        self.ay_y=yy
+        return self.vec(rgb+[f(1)])
 
     def tstore(self,name,x,y,color):
         d=self.desc(TEXTURES[name],8)
@@ -226,7 +251,10 @@ class IR:
             'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
             '\n'.join(self.entry+self.code)+
             '\n  br label %exit\nexit:\n  ret void\n}\n!0 = !{}\n'+
-            'attributes #0 = { nounwind "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }\n')
+            'attributes #0 = { nounwind "amdgpu-flat-work-group-size"="64,64" '+
+            # pc-lite Y + CoCg variants: two samples per A candidate; the 64-VGPR budget (build.py) as an allocation target
+            ('"amdgpu-waves-per-eu"="4" ' if getattr(self,'ay',False) else '')+
+            '"denormal-fp-math-f32"="preserve-sign,preserve-sign" }\n')
 
 def conv_dims(buffers,s):
     ci,h,w=buffers[s['inputs'][0]].shape
@@ -520,8 +548,12 @@ def box(k,s):
         vb=k.tex('b',xx,by)
         aa=[k.channel(va,j) for j in range(3)]
         bb=[k.channel(vb,j) for j in range(3)]
-        diff=k.compare('une',aa[0],bb[0],'float')
-        for j in [1,2]:diff=k.op('or',diff,k.compare('une',aa[j],bb[j],'float'),'i1')
+        if getattr(k,'ay',False):
+            yb=k.fa(k.fa(k.fm(bb[0],f(.25)),k.fm(bb[1],f(.5))),k.fm(bb[2],f(.25)))
+            diff=k.compare('ogt',k.fn('fabs',k.fs(k.ay_y,yb)),f(.6/255),'float')
+        else:
+            diff=k.compare('une',aa[0],bb[0],'float')
+            for j in [1,2]:diff=k.op('or',diff,k.compare('une',aa[j],bb[j],'float'),'i1')
         row=[v if ix==0 else k.fa(z,v) for z,v in zip(row,aa+bb)]
         any_diff=diff if ix==0 else k.op('or',any_diff,diff,'i1')
         if s['steady']:
@@ -1387,6 +1419,24 @@ def gather(k,s,post=None):
 
 def retain(k,s):
     _,x,y=k.init(FULL_W,FULL_H)
+    if getattr(k,'ay',False):
+        # pc-lite variant: B -> Y (T# a, every pixel) + CoCg + .5 of the 2x2 block mean (T# history 960x540, the even
+        # pixel of each block: bilinear sample at the block centre = the 4-pixel mean). Last pass: A is read before.
+        c=k.tex('b',x,y)
+        r,g,b=[k.channel(c,j) for j in range(3)]
+        yy=k.fa(k.fa(k.fm(r,f(.25)),k.fm(g,f(.5))),k.fm(b,f(.25)))
+        k.tstore('a',x,y,k.vec([yy,f(0),f(0),f(1)]))
+        even=k.compare('eq',k.op('and',k.op('or',x,y),1),0)
+        k.e(f'  br i1 {even},label %chroma,label %exit')
+        k.e('chroma:')
+        u=k.fm(k.cf(k.op('add',x,1)),f(1/FULL_W))
+        v=k.fm(k.cf(k.op('add',y,1)),f(1/FULL_H))
+        m=k.tex('b',u,v,True,7)
+        r,g,b=[k.channel(m,j) for j in range(3)]
+        co=k.fa(k.fm(k.fs(r,b),f(.5)),f(.5))
+        cg=k.fa(k.fs(k.fm(g,f(.5)),k.fm(k.fa(r,b),f(.25))),f(.5))
+        k.tstore('history',k.op('lshr',x,1),k.op('lshr',y,1),k.vec([co,cg,f(0),f(1)]))
+        return
     k.tstore('history',x,y,k.tex('b',x,y))
 
 EMITTERS={'conv':convolution,'box':box,'tiles':tiles,'hist':hist,'control':control,'hud':hud,

@@ -31,6 +31,10 @@ from graph import Buffer,make_graph,allocate
 
 # passes that write the middle frame: a 720p variant of each (emit.IR.mid720) for the canvas_720 flag
 V720=('screen_gather','gmv_gather','pc_out')
+# pc-lite (canvas_live.h g_cv_lite 3): the passes of the net order that touch frame A, in a variant that keeps A as Y
+# 1920x1080 8 bit (T# a) + CoCg 960x540 8 bit x 2 (T# history) instead of RGBA8 1920x1080 (emit.IR.ay); pc_out also
+# in its 720p form. Compiled after the 720p variants (CV_CODE_ALL_BYTES), every other pass keeps its code.
+VHY=('box8','pc_feat','pc_out','retain_b')
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
@@ -285,6 +289,47 @@ def place_pc(buffers,steps,work,gmv):
     names=[x[0] for x in PC.PC_BUFFERS]
     return {k:(out[k][0],out[k][1]) for k in names}
 
+def place_pcl(buffers,steps,gmv,pcb):
+    """pc-lite layout: every pool buffer the net order (pc_order) touches, packed from 0 for a pool that holds only the
+    net order (canvas_live.h g_cv_lite 3 / 4). Persistent first and never shared: reset_flag at 0 (cut_pause reads the
+    previous flag, the CPU reads it after the frame), gmv_stats (CPU), vprev (next frame), the graph buffers that live
+    across frames; then the within-frame buffers largest first, first fit, sharing bytes only with buffers whose live
+    span in the net order does not meet their own. Same byte sizes as the full layout. Returns name -> (offset, bytes)
+    and the scratch size (64 KB rounded)."""
+    porder=pc_order(steps)
+    uses=dict(GMV_USES); uses.update(PC.USES)
+    span=_uses(steps,porder,uses)
+    base=base_count(steps)
+    sizes={k:b.size for k,b in buffers.items() if k not in ('weights','depth_a','depth_b')}
+    for g,(o,b) in gmv.items():
+        sizes[g]=b
+    for g,(o,b) in pcb.items():
+        sizes[g]=b
+    names=[n for n in span if n in sizes]
+    persistent={n for n in names if n in buffers and buffers[n].first==0 and buffers[n].last>=base}
+    persistent|={'reset_flag','gmv_stats','vprev'}
+    first=['reset_flag','gmv_stats','vprev']
+    order=first+sorted((n for n in names if n in persistent and n not in first),key=lambda n:(-sizes[n],n))
+    order+=sorted((n for n in names if n not in persistent),key=lambda n:(-sizes[n],n))
+    out={}
+    for n in order:
+        b=sizes[n]
+        lo_,hi_=span[n]
+        busy=sorted((o,o+bb) for k,(o,bb) in out.items()
+                    if n in persistent or k in persistent or (span[k][0]<=hi_ and lo_<=span[k][1]))
+        at=0
+        for lo,hi in busy:
+            if at+b<=lo:
+                break
+            at=max(at,(hi+255)&~255)
+        out[n]=(at,b)
+    scratch=(max(o+b for o,b in out.values())+65535)&~65535
+    for a,(oa,ba) in out.items():      # the same rule once more over every pair
+        for c,(oc,bc) in out.items():
+            if a<c and (a in persistent or c in persistent or (span[a][0]<=span[c][1] and span[c][0]<=span[a][1])):
+                assert oa+ba<=oc or oc+bc<=oa,('pcl overlap',a,c)
+    return out,scratch
+
 def place_gmv(buffers,steps,work):
     """gmv buffers in work-region bytes no buffer of an mv-mode pass (or a persistent one) uses"""
     order=mv_order(steps)
@@ -379,6 +424,8 @@ def build(args):
             if s['kind'].startswith('pc_'):
                 s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags)
         pcb=place_pc(buffers,steps,work,gmv)
+        pcl,pcl_scratch=place_pcl(buffers,steps,gmv,pcb)
+        assert pcl_scratch<=work,(pcl_scratch,work)
     assert table<=4096
     out=args.out
     out.mkdir(parents=True,exist_ok=True)
@@ -388,13 +435,25 @@ def build(args):
     sizes=0
     # 720p variants (V720) of the passes that write the middle frame: compiled after every other pass, their code
     # follows the main code (CV_CODE_ALL_BYTES); CV_POOL_BYTES and every other pass keep their values
-    variants=[dict(s,name=s['name']+'_720',of=i) for i,s in enumerate(steps) if s['name'] in V720]
+    variants=[dict(s,name=s['name']+'_720',of=i,m720=True) for i,s in enumerate(steps) if s['name'] in V720]
+    yvars=[]
+    if args.pcnet:
+        for i,s in enumerate(steps):
+            if s['name'] in VHY:
+                yvars.append(dict(s,name=s['name']+'_y',of=i,ay=True))
+                if s['name'] in V720:
+                    yvars.append(dict(s,name=s['name']+'_720_y',of=i,ay=True,m720=True))
     main_sizes=None
-    for i,step in [*enumerate(steps),*((len(steps)+j,v) for j,v in enumerate(variants))]:
+    v720_sizes=None
+    extra=[*variants,*yvars]
+    for i,step in [*enumerate(steps),*((len(steps)+j,v) for j,v in enumerate(extra))]:
         if i==len(steps):
             main_sizes=sizes
+        if i==len(steps)+len(variants):
+            v720_sizes=sizes
         ir=IR(buffers,idx)
-        ir.mid720='of' in step
+        ir.mid720=step.get('m720',False)
+        ir.ay=step.get('ay',False)
         EMITTERS[step['kind']](ir,step)
         path=ir_dir/(step['name']+'.ll')
         path.write_text(ir.finish())
@@ -484,12 +543,39 @@ def build(args):
         assert pc_order(steps)[-1]==retain,('retain_b not last in cv_pc_order',pc_order(steps)[-1])
     plan+=[f'#define CV_RETAIN_PASS {retain}u']
     if variants:
-        plan+=[f'#define CV_720_COUNT {len(variants)}u',f'#define CV_CODE_ALL_BYTES {all_sizes}u',
+        plan+=[f'#define CV_720_COUNT {len(variants)}u',f'#define CV_CODE_ALL_BYTES {v720_sizes if yvars else all_sizes}u',
                'static const uint8_t cv_720_of[] = { '+', '.join(str(v["of"]) for v in variants)+' };',
                'static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass720[] = {']
         for step in variants:
             name=step['name']
             plan.append(f'    {{ "{name}", cv_{name}, {step["nwords"]*4}u, 0x{step["rsrc1"]:08x}u, 0x{step["rsrc2"]:08x}u, {step["gx"]}u, {step["gy"]}u, {step["code_offset"]}u }},')
+        plan+=['};']
+    if yvars:
+        # pc-lite (g_cv_lite 3 / 4): the net order alone, its own compact scratch layout (place_pcl) and the Y + CoCg
+        # history variants; appended after every table above, so the full / lite runtime reads the same lines as before
+        def po(n):
+            return pcl[n][0] if n in pcl else 0
+        named={'RESET':'reset_flag','HUD':'protect4','A4':'a4','B4':'b4','GA4':'ga4','GB4':'gb4',
+               'CORRECTED_FLOW':'corrected_flow','ZERO_WEIGHT':'zero_weight','GUIDE':'edge_guide4','FLOW':'flowtex',
+               'MASK':'masktex','GMV_KEY':'gmv_key','GMV_VEC':'gmv_vec','GMV_MASK':'gmv_mask','GMV_STATS':'gmv_stats'}
+        plan+=[f'#define CV_PCL_SCRATCH_BYTES {pcl_scratch}u',
+               *[f'#define CV_PCL_{k}_OFFSET {po(n)}u' for k,n in named.items()],
+               *[f'#define CV_PCL_PC_{n.upper()}_OFFSET {pcl[n][0]}u' for n in pcb],
+               '/* pc-lite V#s: bytes 0 = not touched by the net order (no records) */',
+               'static const struct { uint32_t offset, bytes; } cv_buffer_pcl[] = {']
+        for n,v in buffers.items():
+            if n in ('depth_a','depth_b'):
+                plan.append(f'    {{ {v.offset}u, {v.size}u }}, /* {n} (cv_addr: after the pc-lite scratch) */')
+            elif n in pcl:
+                plan.append(f'    {{ {pcl[n][0]}u, {pcl[n][1]}u }}, /* {n} */')
+            else:
+                plan.append(f'    {{ 0u, 0u }}, /* {n} */')
+        plan+=['};','static const uint32_t cv_pc_buf_pcl[][2] = { '+', '.join(f'{{ {pcl[n][0]}u, {pcl[n][1]}u }}' for n in pcb)+' };',
+               f'#define CV_HY_COUNT {len(yvars)}u',f'#define CV_CODE_HY_BYTES {all_sizes-v720_sizes}u',
+               'static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of, m720; } cv_passy[] = {']
+        for step in yvars:
+            name=step['name']
+            plan.append(f'    {{ "{name}", cv_{name}, {step["nwords"]*4}u, 0x{step["rsrc1"]:08x}u, 0x{step["rsrc2"]:08x}u, {step["gx"]}u, {step["gy"]}u, {step["code_offset"]}u, {step["of"]}u, {int(step.get("m720",False))}u }},')
         plan+=['};']
     for name,data in [('canvas_plan.h',plan),('canvas_shaders.h',shader_lines)]:
         (out/name).write_text('\n'.join(data)+'\n',newline='\n')
@@ -501,6 +587,7 @@ def build(args):
     weights.tofile(out/'weights.fp16')
     (out/'manifest.json').write_text(json.dumps(dict(widths=widths,residuals=residuals,steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
                                                       pc_buffers=pcb,gmv_buffers=gmv,
+                                                      pcl_buffers=pcl if args.pcnet else None,
                                                       weight_bytes=weights.nbytes,work_bytes=work,code_bytes=sizes,
                                                       history_offset=history,code_offset=code,pool_bytes=pool),indent=2))
     print(f'{len(steps)} passes, {pool} pool bytes, {work} scratch bytes',flush=True)

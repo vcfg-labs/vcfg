@@ -2664,11 +2664,15 @@ static void *g_cv_flex;
 static int canvas_720_flag(void) { return 0; }
 static int canvas_ring_listed(void) { return 0; }
 static int canvas_ctl_alloc(void) { return 1; }
+#define CV_PCL_POOL_HY 0u
+#define CV_PCL_POOL_RING 0u
+static int canvas_pcl_flag(void) { return 0; }
 #endif
 #define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
 static size_t cv_pool_need(void)
 {
-    return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : CV_POOL_BYTES;
+    return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : g_cv_lite == 3 ? CV_PCL_POOL_HY :
+           g_cv_lite == 4 ? CV_PCL_POOL_RING : CV_POOL_BYTES;
 }
 // Does a canvas pool of `pool` bytes fit in DirectMemory with its scanout (`one`, from the late reserve or a free 2 MB
 // block with the 4 MB margin of the one-buffer rule below), control and base? Conservative: from free memory the scanout
@@ -2680,11 +2684,17 @@ static int canvas_dm_fits(size_t one, size_t pool)
     size_t big = dm_avail(0x200000u);
     return big >= scan + 0x400000u && big >= scan + rest;
 }
-// 1 lite with history, 2 lite ring, 0 neither fits (DirectMemory, or FlexibleMemory for weights + code + 8 MB margin)
-static int canvas_lite_choose(size_t one)
+// 1 lite with history, 2 lite ring, 3 pc-lite (Y + CoCg history), 4 pc-lite ring, 0 nothing fits (DirectMemory, or
+// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring
+static int canvas_lite_choose(size_t one, int force_pcl)
 {
     if (!CV_LITE_FLEX_BYTES || !one) return 0;
-    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed(), mode = 0;
+    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed(), mode = 0;   // modes 2 and 4
+    if (force_pcl) {   // 'force' in /data/bb_probe/canvas_pcl: pc-lite Y + CoCg (the console check), else nothing forced
+        int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : 0;
+        lg("canvas pc-lite FORCED at frame %u: pool 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY, pm ? "pc-lite, A as Y + CoCg" : "does not fit");
+        if (pm) return pm;
+    }
     if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
     else if (ring_ok && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
     size_t flex_av = 0;
@@ -2695,7 +2705,13 @@ static int canvas_lite_choose(size_t one)
        dm_avail(0x10000u), dm_avail(0x200000u), CV_LITE_POOL_HIST, CV_LITE_POOL_RING, g_ngame, g_runtime_2buf, flex_av,
        CV_LITE_FLEX_BYTES, CV_LITE_FLEX_MARGIN, !mode ? "does not fit" : !flex_ok ? "FlexibleMemory short" :
        mode == 1 ? "lite with history" : "lite ring");
-    return flex_ok ? mode : 0;
+    if (mode && flex_ok) return mode;
+    // pc-lite (canvas_live.h, flag /data/bb_probe/canvas_pcl, titles listed in mv_fg): the net order alone, no FlexibleMemory
+    if (!CV_PCL_POOL_HY || !canvas_pcl_flag()) return 0;
+    int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : (ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0;
+    lg("canvas pc-lite at frame %u: Y + CoCg history needs 0x%x, ring 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY,
+       CV_PCL_POOL_RING, pm == 3 ? "pc-lite, A as Y + CoCg" : pm == 4 ? "pc-lite ring" : "does not fit");
+    return pm;
 }
 // a refusal after the lite pool: the FlexibleMemory block goes back too (the pool goes in safe_refuse)
 static void canvas_lite_drop(void)
@@ -2984,11 +3000,15 @@ static void safe_try_activate(uint32_t handle)
     if (g_canvas_mode) {
         size_t one_cv = g_cv_720 ? CV_720_SURFACE : safe_surface_stride();
         // the full pool is DirectMemory only, checked here (before the scanout): full whenever it fits (also when the
-        // memory is marked tight), else lite, else CANVAS LOWMEM (no generic classic fallback, variant B; CUSA13323 and
-        // CUSA10249 start classic from plugin_load, cv_classic_title)
-        if (g_cv_720 || !one_cv || !canvas_dm_fits(one_cv, CV_POOL_BYTES)) {
-            g_cv_lite = canvas_lite_choose(one_cv);
-            if (!g_cv_lite && g_cv_720 && !g_mem_tight && canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES)) {
+        // memory is marked tight), else lite, else pc-lite (flag canvas_pcl), else CANVAS LOWMEM (no generic classic
+        // fallback, variant B; CUSA13323 and CUSA10249 start classic from plugin_load, cv_classic_title)
+        int force_pcl = canvas_pcl_flag() == 2;   // 'force' in /data/bb_probe/canvas_pcl (titles in mv_fg only)
+        if (g_cv_720 || force_pcl || !one_cv || !canvas_dm_fits(one_cv, CV_POOL_BYTES)) {
+            g_cv_lite = canvas_lite_choose(one_cv, force_pcl);
+            int full_fits = canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES);   // also when tight
+            if (!g_cv_lite && force_pcl && !g_cv_720 && full_fits) {
+                lg("canvas pc-lite force: no room for it, full canvas\n");
+            } else if (!g_cv_lite && g_cv_720 && full_fits) {
                 lg("canvas_720: no room for the lite layout, full 1080p canvas\n");
                 g_cv_720 = 0;
             } else if (!g_cv_lite) {
@@ -3078,8 +3098,9 @@ static void safe_try_activate(uint32_t handle)
         g_dm_no_flex = 0;
         g_pre_work_sz = g_pre_work ? cv_pool_need() : 0u;
         g_work_garlic = g_pre_work != NULL;
-        if (g_pre_work && g_cv_lite && !g_cv_flex) g_cv_flex = alloc_flex_gpu(CV_LITE_FLEX_BYTES, 0x10000u);
-        if (g_pre_work && g_cv_lite && !g_cv_flex) {
+        int lite_flex = g_cv_lite == 1 || g_cv_lite == 2;   // pc-lite (3 / 4): no FlexibleMemory block
+        if (g_pre_work && lite_flex && !g_cv_flex) g_cv_flex = alloc_flex_gpu(CV_LITE_FLEX_BYTES, 0x10000u);
+        if (g_pre_work && lite_flex && !g_cv_flex) {
             free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "canvas lite pool");
             g_work_garlic = 0;
         }

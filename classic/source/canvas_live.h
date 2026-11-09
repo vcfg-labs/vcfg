@@ -95,6 +95,58 @@ static int canvas_ring_listed(void)
     return 0;
 }
 
+/* pc-lite (g_cv_lite 3 / 4; flag /data/bb_probe/canvas_pcl, default off, titles listed in mv_fg; safe_try_activate only
+   where neither the full nor the lite canvas fits): the canvas runs the net order (cv_pc_order) alone. Pool, all
+   DirectMemory, no FlexibleMemory block: the net order's compact scratch (build.py place_pcl: cv_buffer_pcl,
+   CV_PCL_*_OFFSET, cv_pc_buf_pcl; reset_flag at 0) | depth A/B | code (no RIFE weights) | history. 3: frame A kept as
+   Y 1920x1080 8 bit + CoCg 960x540 8 bit x 2 (3 110 400 bytes instead of 8 294 400), read and written by the _y variants
+   of box8 / pc_feat / pc_out / retain_b (cv_passy); 4: no history, A from the game's previous buffer on a 3/4-buffer
+   ring as lite 2. Frames: no game vectors -> no generated frame (canvas_build 0: the game's frame as it is); vectors
+   but no valid A vectors / depth A -> the net order as a cold frame (real B: pc_out copies B, pc_vcopy / depth_near /
+   retain_b set up the next frame); else the net. Every address of a full-layout name goes through CV_O(). */
+#define CV_PCL_DEPTH CV_PCL_SCRATCH_BYTES
+#define CV_PCL_CODE (CV_PCL_DEPTH + (CV_POOL_BYTES - CV_DEPTH_A_OFFSET))
+#define CV_PCL_HIST (CV_PCL_CODE + ((CV_CODE_ALL_BYTES + CV_CODE_HY_BYTES + 0xFFFFu) & ~0xFFFFu))
+#define CV_PCL_HIST_Y 2073600u
+#define CV_PCL_HIST_BYTES (CV_PCL_HIST_Y + 960u * 540u * 2u)
+#define CV_PCL_POOL_RING CV_PCL_HIST
+#define CV_PCL_POOL_HY (CV_PCL_HIST + ((CV_PCL_HIST_BYTES + 0xFFFFu) & ~0xFFFFu))
+#define CV_O(N) (g_cv_lite >= 3 ? CV_PCL_##N##_OFFSET : CV_##N##_OFFSET)
+_Static_assert(CV_PCL_SCRATCH_BYTES <= CV_WEIGHT_OFFSET && CV_PCL_HIST_Y == 1920u * 1080u, "pc-lite pool layout");
+
+/* 0 off (no file, or the title not listed in mv_fg), 1 the file exists, 2 it starts with the word 'force': pc-lite even
+   where the full canvas fits (a console check of the pc-lite passes against the full canvas, safe_try_activate) */
+#if CV_PC
+static int canvas_net_on(void);
+#endif
+static int canvas_pcl_flag(void)
+{
+#if CV_PC
+    if (!gv_mvfg_on()) return 0;
+    FILE *f = fopen("/data/bb_probe/canvas_pcl", "r");   /* the file first: without it gmv_flags is not read */
+    if (!f) return 0;
+    if (!canvas_net_on()) { fclose(f); return 0; }   /* the net off in gmv_flags: pc-lite would only copy B */
+    char w[16] = {0};
+    int force = fgets(w, sizeof(w), f) && w[0] == 'f' && w[1] == 'o' && w[2] == 'r' && w[3] == 'c' && w[4] == 'e';
+    fclose(f);
+    return force ? 2 : 1;
+#else
+    return 0;
+#endif
+}
+
+static const char *canvas_mode_name(void)
+{
+    return g_cv_lite >= 3 ? "pcl" : g_cv_lite ? "lite" : "full";
+}
+
+/* an 8-bit UNORM texture of the pc-lite history: dfmt 1 (8) or 3 (8_8), linear (tile 8) */
+static void canvas_unorm_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t dfmt)
+{
+    make_t_ex(t, a, w, h, pitch, 8u, 0);
+    t[1] = (t[1] & 255u) | (dfmt << 20);
+}
+
 static int canvas_720_flag(void)
 {
     FILE *f = fopen("/data/bb_probe/canvas_720", "r");
@@ -107,6 +159,12 @@ static uint64_t cv_addr(uint32_t off)
 {
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
     if (!g_cv_lite) return pool + off;
+    if (g_cv_lite >= 3) {   /* pc-lite: a scratch offset here is a pc-lite one (cv_buffer_pcl, CV_O) */
+        if (off >= CV_DEPTH_A_OFFSET) return pool + CV_PCL_DEPTH + (off - CV_DEPTH_A_OFFSET);
+        if (off >= CV_CODE_OFFSET) return pool + CV_PCL_CODE + (off - CV_CODE_OFFSET);
+        if (off >= CV_HISTORY_OFFSET) return pool + CV_PCL_HIST + (off - CV_HISTORY_OFFSET);
+        return pool + off;
+    }
     uint64_t flex = (uint64_t)(uintptr_t)g_cv_flex;
     if (off < CV_WEIGHT_OFFSET) return pool + off;
     if (off < CV_HISTORY_OFFSET) return flex + (off - CV_WEIGHT_OFFSET);
@@ -284,6 +342,15 @@ static void canvas_flags_io(void)
     }
 }
 #endif
+#if CV_PC
+/* the net flag of /data/bb_probe/gmv_flags, read now (safe_try_activate runs before the IO thread's first read) */
+static int canvas_net_on(void)
+{
+    cv_gmv_flags_t = 0;
+    canvas_flags_io();
+    return (__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u) != 0;
+}
+#endif
 static const uint8_t *cv_pend_order;
 static uint32_t cv_pend_count = CV_COUNT, cv_pend_wait = CV_WAIT_PASS;
 
@@ -374,7 +441,7 @@ static int canvas_setup(void)
 {
     if (cv_fault == 2) canvas_retry_check();
     if (cv_fault) return 0;
-    if (!g_work || g_work != g_pre_work || g_pre_work_sz != cv_pool_need() || (g_cv_lite && !g_cv_flex)) {
+    if (!g_work || g_work != g_pre_work || g_pre_work_sz != cv_pool_need() || (g_cv_lite && g_cv_lite < 3 && !g_cv_flex)) {
         canvas_stop_note(3u, 0);
         return 0;
     }
@@ -395,20 +462,29 @@ static int canvas_setup(void)
         memset(cv_ctl, 0, CV_CTL_BYTES);
     }
     if (cv_initialized_pool != g_work) {
-        memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);
+        if (g_cv_lite < 3) memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);   /* pc-lite: no RIFE pass */
         for (uint32_t i = 0; i < CV_COUNT; ++i) {
             memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
         }
-        if (g_cv_lite)   /* the 720p passes: only the FlexibleMemory code block has room for them */
+        if (g_cv_lite)   /* the 720p passes: only the FlexibleMemory code block (or the pc-lite pool) has room for them */
             for (uint32_t i = 0; i < CV_720_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass720[i].offset, cv_pass720[i].code, cv_pass720[i].bytes);
+        if (g_cv_lite >= 3)   /* the Y + CoCg history variants (after the 720p code) */
+            for (uint32_t i = 0; i < CV_HY_COUNT; ++i)
+                memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passy[i].offset, cv_passy[i].code, cv_passy[i].bytes);
         CV_SFENCE();
         cv_initialized_pool = g_work;
         canvas_invalidate();
         lg("CANVAS: live 1080p midpoint, %u passes, direct=%zu bytes (pool %u, scanout %zu, control %u, base %u)\n",
            CV_COUNT, g_pre_size + g_gpu_sz + cv_pool_need() + CV_CTL_BYTES, (unsigned)cv_pool_need(),
            g_pre_size, CV_CTL_BYTES, g_gpu_sz);
-        if (g_cv_lite)
+        if (g_cv_lite >= 3)
+            lg("CANVAS: pc-lite pool (%s): the net order only (game vectors), DirectMemory pool %zu (scratch %u, depth, code, "
+               "history %u) instead of %u + FlexibleMemory, no frame without the game's vectors, scanout %s\n",
+               g_cv_lite == 3 ? "frame A as Y 1080p + CoCg 540p" : "no history: A from the game's previous buffer on its 3/4-buffer ring",
+               cv_pool_need(), CV_PCL_SCRATCH_BYTES, g_cv_lite == 3 ? CV_PCL_HIST_BYTES : 0u, CV_POOL_BYTES,
+               g_cv_720 ? "1280x720 (canvas_720 flag)" : "1080p");
+        else if (g_cv_lite)
             lg("CANVAS: lite pool (%s): weights + code in FlexibleMemory %p (%u bytes), DirectMemory pool %zu instead of %u, scanout %s\n",
                g_cv_lite == 1 ? "1080p history kept" : "no history: A from the game's previous buffer on its 3/4-buffer ring",
                g_cv_flex, CV_LITE_FLEX_BYTES, cv_pool_need(), CV_POOL_BYTES, g_cv_720 ? "1280x720 (canvas_720 flag)" : "1080p");
@@ -486,10 +562,10 @@ static void canvas_harvest(void)
         cv_zpend_read = 0;
     }
 #endif
-    float reason = *(volatile float *)(g_work + CV_RESET_OFFSET);
+    float reason = *(volatile float *)(g_work + CV_O(RESET));
 #if CV_MV_FG
     if (cv_mv_pend && reason == 0.f) {
-        int r = canvas_mv_check((const float *)(g_work + CV_GMV_STATS_OFFSET));
+        int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
         if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; }
         else if (r == 0) cv_mvn_neutral++;
         else {
@@ -523,11 +599,12 @@ static void canvas_harvest(void)
     double scale = (double)cv_rate * cv_samples;
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
-    lg("PASSES ms: canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u pool %s gpu_busy_skips %u\n",
-       total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
+    lg("PASSES ms: mode %s canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u pool %s gpu_busy_skips %u\n",
+       canvas_mode_name(), total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
        (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies,
-       g_cv_lite == 0 ? "full" : g_cv_lite == 1 ? "lite history (weights+code in flex)" : "lite ring (weights+code in flex)",
-       cv_busy_skips);
+       g_cv_lite == 0 ? "full" : g_cv_lite == 1 ? "lite history (weights+code in flex)" :
+       g_cv_lite == 2 ? "lite ring (weights+code in flex)" : g_cv_lite == 3 ? "pc-lite Y + CoCg history (DirectMemory)" :
+       "pc-lite ring (DirectMemory)", cv_busy_skips);
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
@@ -590,40 +667,50 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint32_t *t = (uint32_t *)page;
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
     uint64_t history = cv_addr(CV_HISTORY_OFFSET);
-    int ring_a = g_cv_lite == 2 ? canvas_ring_a(b_index) : -1;
+    int ringm = g_cv_lite == 2 || g_cv_lite == 4;
+    int ring_a = ringm ? canvas_ring_a(b_index) : -1;
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
                cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != dfmt ||
-               (g_cv_lite == 2 && ring_a < 0);
+               (ringm && ring_a < 0);
     int hitch = dt_us > 66667u || (cv_last_dt &&
                  ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
                   (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
-    int ring = g_cv_lite == 2;   /* no history: A is the game's previous buffer (same pitch / tile as B) */
-    if (ring && ring_a < 0 && seq % CV_WINDOW == 0) lg("CANVAS: lite ring: the flips do not rotate over 3/4 buffers in turn: real B\n");
-    uint64_t a_addr = cold ? B : ring ? g_buf[ring_a < 0 ? 0 : ring_a] : history;
-    canvas_scene_texture(t, a_addr, 1920u, 1080u, (cold || ring) ? pitch : 1920u, (cold || ring) ? tile : 8u, dfmt);
+    if (ringm && ring_a < 0 && seq % CV_WINDOW == 0) lg("CANVAS: lite ring: the flips do not rotate over 3/4 buffers in turn: real B\n");
+    if (g_cv_lite == 3) {   /* pc-lite: A = Y plane + CoCg plane of the history, also cold (pc_out copies B then) */
+        canvas_unorm_texture(t, history, 1920u, 1080u, 1920u, 1u);
+        canvas_unorm_texture(t + 24, history + CV_PCL_HIST_Y, 960u, 540u, 960u, 3u);
+    } else {   /* ring (2, 4): no history, A is the game's previous buffer (same pitch / tile as B), T# history = B,
+                  never written (retain_b is not dispatched) */
+        uint64_t a_addr = cold ? B : ringm ? g_buf[ring_a < 0 ? 0 : ring_a] : history;
+        canvas_scene_texture(t, a_addr, 1920u, 1080u, (cold || ringm) ? pitch : 1920u, (cold || ringm) ? tile : 8u, dfmt);
+        canvas_scene_texture(t + 24, ringm ? B : history, 1920u, 1080u, ringm ? pitch : 1920u, ringm ? tile : 8u, dfmt);
+    }
     canvas_scene_texture(t + 8, B, 1920u, 1080u, pitch, tile, dfmt);
     /* canvas_720: linear 1280x720 surface (safe_try_activate) */
     canvas_scene_texture(t + 16, mid, g_cv_720 ? 1280u : 1920u, g_cv_720 ? 720u : 1080u, g_cv_720 ? 1280u : pitch,
                          g_cv_720 ? 8u : tile, dfmt);
-    /* ring: never written, retain_b is not dispatched */
-    canvas_scene_texture(t + 24, ring ? B : history, 1920u, 1080u, ring ? pitch : 1920u, ring ? tile : 8u, dfmt);
-    canvas_float_texture(t + 32, pool + CV_FLOW_OFFSET, 256u, 128u, 256u, 14u);
-    canvas_float_texture(t + 40, pool + CV_MASK_OFFSET, 256u, 128u, 256u, 4u);
-    canvas_float_texture(t + 48, pool + CV_HUD_OFFSET, 480u, 270u, 512u, CV_STEADY_ANCHOR ? 12u : 2u);
-    canvas_float_texture(t + 64, pool + CV_A4_OFFSET, 480u, 270u, 480u, 12u);
-    canvas_float_texture(t + 72, pool + CV_B4_OFFSET, 480u, 270u, 480u, 12u);
-    canvas_float_texture(t + 80, pool + CV_GA4_OFFSET, 480u, 270u, 480u, 12u);
-    canvas_float_texture(t + 88, pool + CV_GB4_OFFSET, 480u, 270u, 480u, 12u);
-    canvas_float_texture(t + 96, pool + CV_CORRECTED_FLOW_OFFSET, 480u, 270u, 480u, 14u);
-    if (CV_EDGE_HISTORY) canvas_float_texture(t + 104, pool + CV_GUIDE_OFFSET, 480u, 270u, 480u, 12u);
-    canvas_float_texture(t + 112, pool + CV_ZERO_WEIGHT_OFFSET, 480u, 270u, 480u, 4u);
+    /* pc-lite: the names the net order never reads (flow, ga4, gb4, zero_weight, the RIFE mask) point at its pool start */
+    canvas_float_texture(t + 32, pool + CV_O(FLOW), 256u, 128u, 256u, 14u);
+    canvas_float_texture(t + 40, pool + CV_O(MASK), 256u, 128u, 256u, 4u);
+    canvas_float_texture(t + 48, pool + CV_O(HUD), 480u, 270u, 512u, CV_STEADY_ANCHOR ? 12u : 2u);
+    canvas_float_texture(t + 64, pool + CV_O(A4), 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 72, pool + CV_O(B4), 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 80, pool + CV_O(GA4), 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 88, pool + CV_O(GB4), 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 96, pool + CV_O(CORRECTED_FLOW), 480u, 270u, 480u, 14u);
+    if (CV_EDGE_HISTORY) canvas_float_texture(t + 104, pool + CV_O(GUIDE), 480u, 270u, 480u, 12u);
+    canvas_float_texture(t + 112, pool + CV_O(ZERO_WEIGHT), 480u, 270u, 480u, 4u);
     t[56] = 2u | (2u << 3) | (2u << 6);   // normalized UV: every canvas sample passes [0,1] coordinates
     t[57] = 0; t[58] = (1u << 20) | (1u << 22); t[59] = 0;
     t[60] = (uint32_t)(cold || hitch);
     t[61] = (uint32_t)cold;
     t[62] = t[63] = 0;
-    for (uint32_t i = 0; i < sizeof(cv_buffer) / sizeof(cv_buffer[0]); ++i)
-        make_v(t + CV_BUFFER_BASE / 4u + i * 4u, cv_addr(cv_buffer[i].offset), cv_buffer[i].bytes);
+    for (uint32_t i = 0; i < sizeof(cv_buffer) / sizeof(cv_buffer[0]); ++i) {
+        if (g_cv_lite >= 3)   /* bytes 0: not touched by the net order */
+            make_v(t + CV_BUFFER_BASE / 4u + i * 4u, cv_addr(cv_buffer_pcl[i].offset), cv_buffer_pcl[i].bytes);
+        else
+            make_v(t + CV_BUFFER_BASE / 4u + i * 4u, cv_addr(cv_buffer[i].offset), cv_buffer[i].bytes);
+    }
 #if CV_DEPTH_FG
     uint64_t zaddr = 0;
     uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
@@ -662,10 +749,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             g2[0] = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE); g2[1] = g2[2] = g2[3] = 0;
         }
 #endif
-        make_v(t + (CV_GTABLE + 64u) / 4u, pool + CV_GMV_KEY_OFFSET, CV_GMV_KEY_BYTES);
-        make_v(t + (CV_GTABLE + 80u) / 4u, pool + CV_GMV_VEC_OFFSET, CV_GMV_VEC_BYTES);
-        make_v(t + (CV_GTABLE + 96u) / 4u, pool + CV_GMV_MASK_OFFSET, CV_GMV_MASK_BYTES);
-        make_v(t + (CV_GTABLE + 112u) / 4u, pool + CV_GMV_STATS_OFFSET, CV_GMV_STATS_BYTES);
+        make_v(t + (CV_GTABLE + 64u) / 4u, pool + CV_O(GMV_KEY), CV_GMV_KEY_BYTES);
+        make_v(t + (CV_GTABLE + 80u) / 4u, pool + CV_O(GMV_VEC), CV_GMV_VEC_BYTES);
+        make_v(t + (CV_GTABLE + 96u) / 4u, pool + CV_O(GMV_MASK), CV_GMV_MASK_BYTES);
+        make_v(t + (CV_GTABLE + 112u) / 4u, pool + CV_O(GMV_STATS), CV_GMV_STATS_BYTES);
 #if CV_PC
         {
             uint32_t fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
@@ -674,11 +761,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
             /* the 12 logits: three RGBA FP16 textures on the quarter grid (pc_l5 -> pc_out) */
-            canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + CV_PC_LG0_OFFSET, 480u, 270u, 480u, 12u);
-            canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + CV_PC_LG1_OFFSET, 480u, 270u, 480u, 12u);
-            canvas_float_texture(t + (CV_PTABLE + 96u) / 4u, pool + CV_PC_LG2_OFFSET, 480u, 270u, 480u, 12u);
-            for (uint32_t j = 0; j < CV_PC_NBUF; ++j)
-                make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + cv_pc_buf[j][0], cv_pc_buf[j][1]);
+            canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + CV_O(PC_LG0), 480u, 270u, 480u, 12u);
+            canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + CV_O(PC_LG1), 480u, 270u, 480u, 12u);
+            canvas_float_texture(t + (CV_PTABLE + 96u) / 4u, pool + CV_O(PC_LG2), 480u, 270u, 480u, 12u);
+            for (uint32_t j = 0; j < CV_PC_NBUF; ++j) {
+                const uint32_t *pb = g_cv_lite >= 3 ? cv_pc_buf_pcl[j] : cv_pc_buf[j];
+                make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + pb[0], pb[1]);
+            }
             if (pcmode) cv_pcn_used++;
             else if (fl & 16u) cv_pcn_noa++;
             if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {
@@ -690,7 +779,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
 #endif
         /* the gather's mask (weight of A) comes from gmv_resolve on the quarter grid */
-        canvas_float_texture(t + 40, pool + CV_GMV_MASK_OFFSET, 480u, 270u, 480u, 4u);
+        canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
         if (maddr != cv_mv_addr_log || !cv_mv_logged) {
             lg("CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
                (unsigned long long)maddr, mbytes, (double)mscale);
@@ -703,6 +792,16 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
         t[60] = t[61] = 1u;   /* back to the net: one real B (zero_q evidence reset), encode_0 sees A again */
         lg("CANVAS: game vectors not available this frame (depth %u): own flow\n", zread);
+    }
+#endif
+#if CV_PC
+    if (g_cv_lite >= 3) {   /* pc-lite: the net order only */
+        if (!mvmode || !(__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u)) {   /* no vectors, or the net off */
+            cv_mv_prev = 0;
+            if (seq % CV_WINDOW == 0) lg("CANVAS: pc-lite: no game vectors this frame (depth %u): no generated frame\n", zread);
+            return 0;
+        }
+        if (!pcmode) t[60] = t[61] = 1u;   /* cold: pc_out copies B; pc_vcopy, depth_near, retain_b set up the next frame */
     }
 #endif
 
@@ -744,10 +843,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     count = CV_BASE_COUNT;   /* the gmv passes only in mv mode */
     if (mvmode) { order = cv_mv_order; count = CV_MV_COUNT; wait = CV_MV_WAIT; }
 #if CV_PC
-    if (mvmode && pcmode) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
+    if (mvmode && (pcmode || g_cv_lite >= 3)) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
 #endif
 #endif
-    if (g_cv_lite == 2) {   /* retain_b (last in every order) copies B into the history: none in ring mode */
+    if (ringm) {   /* retain_b (last in every order) copies B into the history: none in ring mode (2, 4) */
         if ((order ? order[count - 1u] : count - 1u) != CV_RETAIN_PASS) {
             lg("CANVAS: lite ring: the last pass is not retain_b, native only\n");
             cv_fault = 1;
@@ -767,10 +866,19 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             p += 7;
             p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
         }
-        uint32_t v = CV_720_COUNT;
-        if (g_cv_720)
+        uint32_t v = CV_720_COUNT, y = CV_HY_COUNT;
+        if (g_cv_lite == 3) {   /* pc-lite Y + CoCg history: every pass that touches A runs its _y variant; with 720p the
+                                   _720_y one where there is one (pc_out writes mid), else the 1080p _y one */
+            for (y = g_cv_720 ? 0u : CV_HY_COUNT; y < CV_HY_COUNT && !(cv_passy[y].of == i && cv_passy[y].m720); ++y) {}
+            if (y >= CV_HY_COUNT)
+                for (y = 0; y < CV_HY_COUNT && !(cv_passy[y].of == i && !cv_passy[y].m720); ++y) {}
+        }
+        if (g_cv_720 && y == CV_HY_COUNT)
             for (v = 0; v < CV_720_COUNT && cv_720_of[v] != i; ++v) {}
-        if (v < CV_720_COUNT) {   /* the 720p variant of a pass that writes the middle frame (stamps stay under i) */
+        if (y < CV_HY_COUNT) {
+            SET_PASS(cv_passy[y].offset, cv_passy[y].r1, cv_passy[y].r2);
+            *p++ = PKT3(0x15, 4, 1); *p++ = cv_passy[y].gx; *p++ = cv_passy[y].gy; *p++ = 1; *p++ = 1;
+        } else if (v < CV_720_COUNT) {   /* the 720p variant of a pass that writes the middle frame (stamps stay under i) */
             SET_PASS(cv_pass720[v].offset, cv_pass720[v].r1, cv_pass720[v].r2);
             *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass720[v].gx; *p++ = cv_pass720[v].gy; *p++ = 1; *p++ = 1;
         } else {
