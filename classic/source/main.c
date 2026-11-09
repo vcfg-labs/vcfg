@@ -460,6 +460,19 @@ static void canvas_forget_pool(void);
 static int g_gpu_state = 0; // 0 untried, 1 ok, -1 failed
 
 static void *g_pre_gpu = NULL, *g_pre_work = NULL;
+// netpool (netpool.h, canvas_live.h): canvas groups that live in the external physhm pool. g_np_work: g_pre_work is the
+// pool's scratch group (never unmapped or released by us, only forgotten); g_cv_hist: the 1080p history as a
+// DirectMemory block of its own (a 16 MB pool holds everything but the history).
+#ifndef VCFG_NP_STATE_DEFINED
+#define VCFG_NP_STATE_DEFINED
+static uint32_t g_cv_np, g_cv_np_staged;
+static uint64_t g_cv_np_base[5];
+static int g_np_work;
+static void *g_cv_hist;
+static long g_cv_hist_phys;
+static size_t g_cv_hist_sz;
+#endif
+static size_t cv_pool_need(void);
 #define WORK_SZ   0x220000u
 #define WORK_SZ_8 0x190000u
 _Static_assert(W8_END <= WORK_SZ_8, "mode 8 work memory layout does not fit WORK_SZ_8");
@@ -713,11 +726,39 @@ static void release_early_mem(void)
     if (g_mbuf_state == 1) g_mbuf_state = -1;
     pyr_cache_invalidate();
 }
+#ifdef VCFG_NP_STATE_DEFINED
+// g_pre_work of a netpool canvas is the pool's scratch group: not ours to unmap or release, only forgotten
+static void canvas_work_free(const char *tag)
+{
+    if (g_np_work) {
+        STAGE("memory valve: %s is the netpool's scratch group (%p): forgotten, nothing unmapped or released", tag, g_pre_work);
+        if (g_pbuf) {
+            free_dm_block(&g_pbuf, &g_pbuf_phys, &g_pbuf_sz, "pbuf");
+            g_pbuf_ycocg = 0; g_pbuf_valid = 0; g_pbuf_last_seq = 0; g_pbuf_prev_va = 0;
+        }
+        g_pre_work = NULL; g_pre_work_phys = 0; g_pre_work_sz = 0; g_np_work = 0;
+        return;
+    }
+    free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, tag);
+}
+// a refusal after the netpool layout was chosen: the history block goes back, the canvas forgets the pool (the pool
+// itself stays mapped until the game exits: the creator frees it then)
+static void canvas_np_drop(void)
+{
+    if (g_cv_hist) free_dm_block(&g_cv_hist, &g_cv_hist_phys, &g_cv_hist_sz, "canvas history (netpool layout)");
+    g_cv_hist = NULL; g_cv_hist_sz = 0;
+    g_cv_np = 0; g_cv_np_staged = 0;
+}
+#endif
 static void release_early_work(void)
 {
     if (canvas_release_blocked()) return;
     if (g_canvas_mode) canvas_forget_pool();
+#ifdef VCFG_NP_STATE_DEFINED
+    canvas_work_free("work");
+#else
     free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "work");
+#endif
     g_work = NULL;
     g_work_garlic = 0;
     pyr_cache_invalidate();
@@ -993,6 +1034,15 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
     }
     size_t wsz = g_hibernated_work_sz ? g_hibernated_work_sz : WORK_SZ_8;
     void *w = NULL;
+#ifdef VCFG_NP_STATE_DEFINED
+    if (g_canvas_mode && (g_cv_np & 1u)) {   // netpool: the scratch group is still in the pool, where it was
+        wsz = cv_pool_need();
+        w = (void *)(uintptr_t)g_cv_np_base[0];
+        g_pre_work_phys = -1L;
+        g_pre_work_sz = wsz;
+        g_np_work = 1;
+    } else
+#endif
     if (g_canvas_mode) {   // the canvas pool: DirectMemory only (garlic), never FlexibleMemory
         g_dm_no_flex = 1;
         w = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), wsz, 0x10000u, 3, &g_pre_work_phys);
@@ -1648,6 +1698,7 @@ static int post_mid_only(void)
 }
 
 #include "canvas_live.h"
+#include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
 // One 1080p scanout (2 MB aligned) + pool (64 KB aligned) + control + base must fit the canvas boot reserve.
 _Static_assert(0x800000u + ((CV_POOL_BYTES + 0xFFFFu) & ~0xFFFFu) + CV_CTL_BYTES + GPU_SZ <= CV_BOOT_RESERVE,
                "canvas boot reserve too small for the canvas");
@@ -2632,6 +2683,17 @@ static void safe_refuse(const char *why)
     release_early_mem();
     release_early_work();
     release_early_gpu();
+#ifdef VCFG_NETPOOL
+    canvas_np_drop();
+    if (g_np.on) {
+        np_logf("NETPOOL the frame-%u set-up refused frame generation (%s): no canvas in this launch", g_flips, why);
+        if (g_np.forced) {   // a classic-by-default title got nothing from its canvas launch: classic again next time
+            np_strike_write(why);
+            np_logf("NETPOOL %s is classic by default: " LOG_DIR "/netpool-%s.nopool written, the next launches use classic "
+                    "frame generation until that file is deleted", g_title_id, g_title_id);
+        }
+    }
+#endif
     if (g_safe && !strncmp(why, "NO ", 3) && strstr(why, "MEM")) {   // no free memory late: next start takes it early
         safe_state_write(1);
         STAGE("safe mode: state saved -> the next start takes its memory early (a start that does not reach frame %d is then given up)", INJECT_AFTER_FLIPS);
@@ -2678,6 +2740,10 @@ static int canvas_pcl_flag(void) { return 0; }
 #define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
 static size_t cv_pool_need(void)
 {
+#ifdef VCFG_NETPOOL
+    if (g_cv_np & CV_NP_SCRATCH) return CV_WEIGHT_OFFSET;    // netpool: g_pre_work is the pool's scratch group
+    if (g_cv_np & CV_NP_HISTORY) return CV_LITE_POOL_RING;   // netpool: the lite canvas without its history
+#endif
     return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : g_cv_lite == 3 ? CV_PCL_POOL_HY :
            g_cv_lite == 4 ? CV_PCL_POOL_RING : CV_POOL_BYTES;
 }
@@ -2731,7 +2797,135 @@ static void canvas_lite_drop(void)
     g_cv_flex = NULL;
     g_cv_lite = 0;
     g_cv_720 = 0;
+#ifdef VCFG_NETPOOL
+    canvas_np_drop();
+#endif
 }
+
+#ifdef VCFG_NETPOOL
+// netpool thread, once, before the pool is published: the CPU-written groups. The main passes and gmv_splat_w; the
+// 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
+static void canvas_np_stage(uint8_t *weights, uint8_t *code)
+{
+    if (weights) memcpy(weights, cv_weights, CV_WEIGHT_BYTES);
+    if (code) {
+        for (uint32_t i = 0; i < CV_COUNT; ++i) memcpy(code + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
+#if CV_WIDE
+        for (uint32_t i = 0; i < CV_W_COUNT; ++i) memcpy(code + cv_passw[i].offset, cv_passw[i].code, cv_passw[i].bytes);
+#endif
+    }
+    CV_SFENCE();
+}
+
+// netpool thread, every ~10 s: per-frame GPU time of the canvas since the last call
+static int canvas_np_stats(char *buf, int n)
+{
+    uint32_t k = __atomic_exchange_n(&cv_np_gpu_n, 0u, __ATOMIC_RELAXED);
+    uint32_t cp = __atomic_exchange_n(&cv_np_gpu_copies, 0u, __ATOMIC_RELAXED);
+    uint64_t sum = __atomic_exchange_n(&cv_np_gpu_sum, 0ull, __ATOMIC_RELAXED);
+    uint64_t mx = __atomic_exchange_n(&cv_np_gpu_max, 0ull, __ATOMIC_RELAXED);
+    uint32_t rate = cv_rate;   // GPU counter ticks per ms, measured by canvas_harvest in its first 90-frame window
+    const char *net = "own flow net";
+#if CV_MV_FG
+    if (cv_mv_prev) net = "game vectors, gather";
+#if CV_PC
+    if (cv_mv_prev && cv_pc_logged == 1u) net = "game vectors, pcnet vq";
+#endif
+#endif
+    if (!k)
+        return snprintf(buf, (size_t)n, "net: no canvas frame finished in the last 10 s (canvas %s, pool groups 0x%02x, fault %d)",
+                        canvas_mode_name(), g_cv_np, cv_fault);
+    if (!rate)
+        return snprintf(buf, (size_t)n, "net: %u canvas frames, GPU clock rate not measured yet (canvas %s, %s, pool groups 0x%02x)",
+                        k, canvas_mode_name(), net, g_cv_np);
+    return snprintf(buf, (size_t)n, "net GPU ms per frame: avg %.3f max %.3f over %u frames (%u real-B copies); canvas %s, %s, "
+                    "pool groups 0x%02x", (double)sum / (double)rate / (double)k, (double)mx / (double)rate, k, cp,
+                    canvas_mode_name(), net, g_cv_np);
+}
+
+// The canvas decision (safe_try_activate, once per launch): a ready pool first, game memory for what is left.
+// one = 0: the canvas_720 / pc-lite-force experiments keep their own layouts, the pool is not used.
+// Returns 1 when the netpool layout was taken (g_cv_np, and g_cv_lite 1 for the history-only form).
+static int canvas_np_choose(size_t one)
+{
+    uint64_t va = 0, size = 0;
+    uint32_t staged = 0;
+    const NpPlan *pl = one ? np_ready_plan(&va, &size, &staged) : NULL;
+    int form = NP_FIT_NONE;
+    if (!pl) {
+        int st = __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE);
+        np_logf("NETPOOL canvas decision at frame %u WITHOUT the pool (%s): game memory as before", g_flips,
+                !one ? "canvas_720 / pc-lite force keep their own layout" : st == NP_FAILED ? "the pool failed" :
+                st == NP_PENDING ? "the pool is not there yet" : "the service did not start");
+    } else {
+        NpFitIn in;
+        size_t flex_av = 0;
+        int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
+        in.scan = ((uint64_t)one + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;
+        in.dm_big = dm_avail(0x200000u);
+        in.dm_64k = dm_avail(0x10000u);
+        in.flex = fq == 0 ? flex_av : 0;
+        in.own = CV_CTL_BYTES + GPU_SZ_BASE;
+        in.hist = CV_CODE_OFFSET - CV_HISTORY_OFFSET;
+        in.lite_ring = CV_LITE_POOL_RING;
+        in.lite_flex = CV_LITE_FLEX_BYTES;
+        in.flex_margin = CV_LITE_FLEX_MARGIN;
+        in.have_reserve = g_pre_mem && g_pre_size >= one;
+        form = np_fit(pl, &in);
+        np_logf("NETPOOL canvas decision at frame %u: pool %u MB (groups 0x%02x), game DirectMemory free 0x%llx (2 MB blocks "
+                "0x%llx), display reserve %s, FlexibleMemory 0x%llx, scanout 0x%llx -> %s", g_flips, (unsigned)(size >> 20),
+                pl->mask, (unsigned long long)in.dm_64k, (unsigned long long)in.dm_big, in.have_reserve ? "holds the scanout" : "none",
+                (unsigned long long)in.flex, (unsigned long long)in.scan,
+                form == NP_FIT_ALL ? "the whole canvas pool in the netpool" :
+                form == NP_FIT_NOHIST ? "all but the history in the netpool, the history in game DirectMemory" :
+                form == NP_FIT_HIST ? "the history in the netpool, the rest as the lite canvas" :
+                "does not fit even with the pool: game memory as before");
+        if (form != NP_FIT_NONE) {
+            for (int g = 0; g < NP_NG; g++) g_cv_np_base[g] = (pl->mask & (1u << g)) ? va + pl->off[g] : 0;
+            g_cv_np_staged = staged & pl->mask;
+            g_cv_np = pl->mask;
+            if (form == NP_FIT_HIST) g_cv_lite = 1;
+            __atomic_store_n(&g_np.claimed, 1, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_np.decided, 1, __ATOMIC_RELEASE);
+    return form != NP_FIT_NONE;
+}
+
+// Once per launch, after the activation: what went where.
+static void canvas_np_report(size_t one, int nm)
+{
+    static const char *const gname[NP_NG] = { "scratch", "weights", "history", "code", "depth" };
+    char g[200];
+    size_t at = 0;
+    uint64_t in_pool = 0, in_game = 0;
+    for (int i = 0; i < NP_NG; i++) {
+        int pool = (g_cv_np >> i) & 1;
+        if (g_cv_lite >= 3 && !pool) continue;   // pc-lite: its own compact layout, counted below
+        if (pool) in_pool += g_np.grp[i]; else in_game += g_np.grp[i];
+        int w = snprintf(g + at, sizeof(g) - at, "%s %.2f MB %s%s", gname[i], (double)g_np.grp[i] / 1048576.0,
+                         pool ? "POOL" : "game", i + 1 < NP_NG ? ", " : "");
+        if (w < 0 || (size_t)w >= sizeof(g) - at) break;
+        at += (size_t)w;
+    }
+    g[sizeof(g) - 1] = 0;
+    if (!g_cv_np) in_game = g_pre_work_sz + (g_cv_flex ? CV_LITE_FLEX_BYTES : 0u);   // the layout of the build before netpool
+    np_logf("NETPOOL LAYOUT title %s: pool %u MB, canvas %s; %s", g_title_id,
+            __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? (unsigned)(g_np.size >> 20) : 0u, canvas_mode_name(),
+            g_cv_lite >= 3 ? "pc-lite layout in game memory" : g);
+    np_logf("NETPOOL LAYOUT totals: %.2f MB of the canvas in the pool, %.2f MB in game memory; besides, always game "
+            "DirectMemory: scanout %d x 0x%zx, control 0x%x, base 0x%x", (double)in_pool / 1048576.0, (double)in_game / 1048576.0,
+            nm, one, CV_CTL_BYTES, (unsigned)g_gpu_sz);
+#if CV_PC
+    int net_on = canvas_net_on();
+#else
+    int net_on = 0;
+#endif
+    np_logf("NETPOOL LAYOUT net: %s", !gv_mvfg_on() ? "own flow net (title not in mv_fg)" :
+            net_on ? "pcnet vq on the game's vectors when the target is found (mv_fg + gmv_flags), else own flow net" :
+            "game-vector gather when the target is found (net off in gmv_flags), else own flow net");
+}
+#endif
 
 static void *g_ext_va[8];
 static int g_ext_nm = 0;
@@ -3010,7 +3204,14 @@ static void safe_try_activate(uint32_t handle)
         // memory is marked tight), else lite, else pc-lite (flag canvas_pcl), else CANVAS LOWMEM (no generic classic
         // fallback, variant B; CUSA13323 and CUSA10249 start classic from plugin_load, cv_classic_title)
         int force_pcl = canvas_pcl_flag() == 2;   // 'force' in /data/bb_probe/canvas_pcl (titles in mv_fg only)
-        if (g_cv_720 || force_pcl || !one_cv || !canvas_dm_fits(one_cv, CV_POOL_BYTES)) {
+        int np_layout = 0;
+#ifdef VCFG_NETPOOL
+        // netpool: a ready pool takes the canvas groups first; the fit is then pool + free game memory (np_fit)
+        if (g_np.on) np_layout = canvas_np_choose(g_cv_720 || force_pcl ? 0 : one_cv);
+#endif
+        if (np_layout) {
+            // the pool holds the canvas: no full / lite / pc-lite choice in game memory
+        } else if (g_cv_720 || force_pcl || !one_cv || !canvas_dm_fits(one_cv, CV_POOL_BYTES)) {
             g_cv_lite = canvas_lite_choose(one_cv, force_pcl);
             int full_fits = canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES);   // also when tight
             if (!g_cv_lite && force_pcl && !g_cv_720 && full_fits) {
@@ -3099,22 +3300,46 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_pre_gpu) { safe_refuse("NO GPU MEM"); return; }
     if (g_canvas_mode && !g_pre_work) {
+#ifdef VCFG_NETPOOL
+        if (g_cv_np & CV_NP_SCRATCH) {   // netpool: the pool's scratch group is the work block (nothing of the game's)
+            g_pre_work = (void *)(uintptr_t)g_cv_np_base[0];
+            g_pre_work_phys = -1L;
+            g_np_work = 1;
+        } else
+#endif
+        {
         g_dm_no_flex = 1;   // the canvas pool never goes to FlexibleMemory (only the lite weights + code block)
         g_pre_work = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(),
                                    cv_pool_need(), 0x10000u, 3, &g_pre_work_phys);
         g_dm_no_flex = 0;
+        }
         g_pre_work_sz = g_pre_work ? cv_pool_need() : 0u;
-        g_work_garlic = g_pre_work != NULL;
+        g_work_garlic = g_pre_work != NULL && g_pre_work_phys >= 0;
         int lite_flex = g_cv_lite == 1 || g_cv_lite == 2;   // pc-lite (3 / 4): no FlexibleMemory block
         if (g_pre_work && lite_flex && !g_cv_flex) g_cv_flex = alloc_flex_gpu(CV_LITE_FLEX_BYTES, 0x10000u);
         if (g_pre_work && lite_flex && !g_cv_flex) {
             free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "canvas lite pool");
             g_work_garlic = 0;
         }
+#ifdef VCFG_NETPOOL
+        if (g_pre_work && g_cv_np && !(g_cv_np & CV_NP_HISTORY) && !g_cv_hist) {   // the history beside a 16 MB pool
+            g_dm_no_flex = 1;
+            g_cv_hist = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CODE_OFFSET - CV_HISTORY_OFFSET, 0x10000u, 3,
+                                       &g_cv_hist_phys);
+            g_dm_no_flex = 0;
+            g_cv_hist_sz = g_cv_hist ? CV_CODE_OFFSET - CV_HISTORY_OFFSET : 0u;
+            if (!g_cv_hist) { canvas_work_free("canvas pool (no history block)"); g_work_garlic = 0; }
+        }
+        if (g_pre_work && !canvas_ctl_alloc()) {   // control block with the pool (DirectMemory only)
+            canvas_work_free("canvas pool (no control block)");
+            g_work_garlic = 0;
+        }
+#else
         if (g_pre_work && !canvas_ctl_alloc()) {   // control block with the pool (DirectMemory only)
             free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "canvas pool (no control block)");
             g_work_garlic = 0;
         }
+#endif
         if (!g_pre_work) {
             lg("canvas: pool 0x%zx (lite %d) or control not in DirectMemory (free 0x%zx), FlexibleMemory block %p\n",
                cv_pool_need(), g_cv_lite, dm_avail(0x10000u), g_cv_flex);
@@ -3180,6 +3405,9 @@ static void safe_try_activate(uint32_t handle)
     STAGE("safe mode activated at frame %u: nm=%d base=%d game flip rate was %d, SetFlipRate(0)=0x%08x", g_flips, nm, base,
           (int)g_game_flip_rate, (unsigned)rr);
     lg("safe mode: activated at frame %u (base=%d, extra=%d, SetFlipRate(0)=0x%08x)\n", g_flips, base, nm, (unsigned)rr);
+#ifdef VCFG_NETPOOL
+    if (g_np.on && g_canvas_mode) canvas_np_report(one, nm);
+#endif
 }
 
 static uint64_t g_pace_next = 0;
@@ -4714,6 +4942,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     g_flips++;
     MP_CALL(mp_tick(g_flips));   // memprobe summaries (frames 120, 1800, 9000, then every 18000)
     if (g_flips == 1) {
+#ifdef VCFG_NETPOOL
+        NP_CALL(np_start());   // netpool service thread, once (off unless /data/bb_probe/netpool lists the title)
+#endif
         lg("first SubmitAndFlip%s: count=%u flipMode=%u title=%s\n", has_wl ? "ForWorkload" : "", count, flipMode, g_title_id);
         lg("CLASSIC_BUILD version=%s test=%d target=%d two_buffer=%d status_hook=%d\n", VCFG_TRACE_VERSION, VCFG_2BUF_TEST, tb_title(),
            g_vq_on, g_status_hooked);
@@ -4739,9 +4970,18 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 #endif
 
 #if INJECT
+#ifdef VCFG_NETPOOL
+    // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
+    // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
+    if (g_flips == INJECT_AFTER_FLIPS || g_np_deferred) {
+        g_np_deferred = NP_HOLD();
+        if (!g_np_deferred) vout_fg_ctx_init(handle, 0);
+    }
+#else
     if (g_flips == INJECT_AFTER_FLIPS) {
         vout_fg_ctx_init(handle, 0);
     }
+#endif
 
     if (on_sub_hibernation_gate(g_flips)) {
         g_prev2_idx = g_prev_idx;
@@ -5618,6 +5858,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
 
     if (vf == 1) {
+#ifdef VCFG_NETPOOL
+        NP_CALL(np_start());   // netpool service thread, once
+#endif
         uint32_t sw = __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE);
         lg("first VideoOutSubmitFlip: handle=%d index=%d mode=%u arg=%lld gnmSubmits=%u title=%s\n",
            handle, index, mode, (long long)arg, sw, g_title_id);
@@ -5635,8 +5878,12 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 
 #if INJECT
-    if (vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
-        (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) {
+    if ((vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
+         (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS))
+#ifdef VCFG_NETPOOL
+        && !NP_HOLD()   // netpool: wait (bounded) for a pending pool; the next frames come back here
+#endif
+        ) {
         vout_fg_ctx_init((uint32_t)handle, 1);
     }
 
@@ -6095,7 +6342,11 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                                     g_pre_gpu = nv; g_pre_gpu_phys = np;
                                 }
                             }
-                            if (g_pre_work && g_pre_work_phys >= old_pm - 0x200000L && g_pre_work_phys < old_pm) {
+                            int np_work = 0;
+#ifdef VCFG_NP_STATE_DEFINED
+                            np_work = g_np_work;   // the netpool's scratch group is not DirectMemory: nothing to repack
+#endif
+                            if (!np_work && g_pre_work && g_pre_work_phys >= old_pm - 0x200000L && g_pre_work_phys < old_pm) {
                                 long np = 0;
                                 size_t wsz = g_pre_work_sz;
                                 void *nv = alloc_dm_range(new_pack_s, new_pack_e, wsz, 0x10000, g_work_garlic ? 3 : 0, &np);
@@ -6721,7 +6972,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
                       g_title_id, INJECT_AFTER_FLIPS);
             }
         }
-        g_canvas_mode = m == 8 && !g_bench_enabled && !cv_classic_title();
+        int np_canvas = 0;   // netpool: a listed classic-by-default title starts as a canvas title (netpool.h np_install)
+#ifdef VCFG_NETPOOL
+        if (m == 8 && !g_bench_enabled) np_canvas = np_install(cv_classic_title());
+#endif
+        g_canvas_mode = m == 8 && !g_bench_enabled && (!cv_classic_title() || np_canvas);
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: the canvas does not fit its memory)", g_title_id);
         if (g_canvas_mode) {

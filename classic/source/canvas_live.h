@@ -93,6 +93,50 @@ static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
 static size_t cv_pool_need(void);
 
+/* netpool (netpool.h): groups of the full layout that live in the external physhm pool instead of game memory, chosen
+   once by safe_try_activate (main.c canvas_np_choose). Group g = the full-layout offsets [cv_np_start[g],
+   cv_np_start[g + 1]): 0 scratch (activations), 1 weights, 2 the 1080p history, 3 code, 4 depth A/B. g_cv_np: bit g =
+   the group is in the pool at g_cv_np_base[g]. g_cv_np_staged: groups whose contents the netpool thread wrote once
+   (weights, code): canvas_setup never writes them. Forms: all five in the pool (g_work = the pool's scratch group,
+   g_cv_lite 0); all but the history, which is a DirectMemory block of its own (g_cv_hist); the history alone, the
+   rest as the lite canvas (g_cv_lite 1: g_work = scratch | depth in DirectMemory, weights + code in FlexibleMemory).
+   g_cv_np 0 (no pool, flag off, pool late or failed): every address below is the one of the build before netpool. */
+#ifndef VCFG_NP_STATE_DEFINED
+#define VCFG_NP_STATE_DEFINED
+static uint32_t g_cv_np, g_cv_np_staged;
+static uint64_t g_cv_np_base[5];
+static int g_np_work;
+static void *g_cv_hist;
+static long g_cv_hist_phys;
+static size_t g_cv_hist_sz;
+#endif
+#define CV_NP_SCRATCH 1u
+#define CV_NP_WEIGHTS 2u
+#define CV_NP_HISTORY 4u
+#define CV_NP_CODE 8u
+#define CV_NP_DEPTH 16u
+static const uint32_t cv_np_start[6] = { 0u, CV_WEIGHT_OFFSET, CV_HISTORY_OFFSET, CV_CODE_OFFSET, CV_DEPTH_A_OFFSET, CV_POOL_BYTES };
+/* The CPU reads a few bytes the GPU wrote (reset flag, vector check, 64 depth samples). In the pool they are read
+   after a clflush of their lines, as the stage C / D probe read the pool after a GPU write (physhm_probe.h); for
+   memory that is not cached at all the flush does nothing. */
+static inline void cv_np_fresh(const volatile void *p, uint32_t bytes)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!g_cv_np) return;
+    const volatile char *c = (const volatile char *)p;
+    for (uint32_t i = 0; i < bytes + 63u; i += 64u) {
+        const volatile char *q = c + (i < bytes ? i : bytes - 1u);
+        __asm__ volatile("clflush (%0)" :: "r"(q) : "memory");
+    }
+#else
+    (void)p; (void)bytes;
+#endif
+}
+/* per-frame GPU time of the canvas DCB (ticks of the GPU counter; cv_rate ticks per ms), read and cleared every ~10 s
+   by the netpool thread (canvas_np_stats in main.c) */
+static volatile uint64_t cv_np_gpu_sum, cv_np_gpu_max;
+static volatile uint32_t cv_np_gpu_n, cv_np_gpu_copies;
+
 /* lite ring only for the titles listed in /data/bb_probe/canvas_ring (title ids, any separators); none by default:
    v2.36 read P from the game's buffer for CUSA18723 only, on another path (pcopy8), so nothing is listed here */
 static int canvas_ring_listed(void)
@@ -176,6 +220,12 @@ static int canvas_720_flag(void)
 static uint64_t cv_addr(uint32_t off)
 {
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
+    if (g_cv_np) {   /* netpool: a group in the pool; the others below, as without it */
+        uint32_t g = off < CV_WEIGHT_OFFSET ? 0u : off < CV_HISTORY_OFFSET ? 1u : off < CV_CODE_OFFSET ? 2u :
+                     off < CV_DEPTH_A_OFFSET ? 3u : 4u;
+        if (g_cv_np & (1u << g)) return g_cv_np_base[g] + (off - cv_np_start[g]);
+        if (g == 2u && g_cv_hist) return (uint64_t)(uintptr_t)g_cv_hist + (off - CV_HISTORY_OFFSET);
+    }
     if (!g_cv_lite) return pool + off;
     if (g_cv_lite >= 3) {   /* pc-lite: a scratch offset here is a pc-lite one (cv_buffer_pcl, CV_O) */
         if (off >= CV_DEPTH_A_OFFSET) return pool + CV_PCL_DEPTH + (off - CV_DEPTH_A_OFFSET);
@@ -256,6 +306,7 @@ static int canvas_depth_plausible(const uint8_t *buf)
     uint16_t seen[3] = {0, 0, 0};
     for (uint32_t j = 0; j < 64u; ++j) {
         uint32_t x = 7u + (j & 7u) * 59u, y = 5u + (j >> 3) * 33u;
+        cv_np_fresh(&z[y * 480u + x], 2u);
         uint16_t h = z[y * 480u + x];
         float v = cv_half(h);
         if (!(v >= 0.f && v <= 1.f)) return 0;
@@ -493,7 +544,10 @@ static int canvas_setup(void)
         memset(cv_ctl, 0, CV_CTL_BYTES);
     }
     if (cv_initialized_pool != g_work) {
-        if (g_cv_lite < 3) memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);   /* pc-lite: no RIFE pass */
+        /* netpool: weights / code in the pool were written once by the netpool thread and stay there */
+        if (g_cv_lite < 3 && !(g_cv_np_staged & CV_NP_WEIGHTS))
+            memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);   /* pc-lite: no RIFE pass */
+        if (!(g_cv_np_staged & CV_NP_CODE)) {
         for (uint32_t i = 0; i < CV_COUNT; ++i) {
             memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
         }
@@ -508,6 +562,7 @@ static int canvas_setup(void)
             for (uint32_t i = 0; i < CV_W_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passw[i].offset, cv_passw[i].code, cv_passw[i].bytes);
 #endif
+        }
         CV_SFENCE();
         cv_initialized_pool = g_work;
         canvas_invalidate();
@@ -524,6 +579,13 @@ static int canvas_setup(void)
             lg("CANVAS: lite pool (%s): weights + code in FlexibleMemory %p (%u bytes), DirectMemory pool %zu instead of %u, scanout %s\n",
                g_cv_lite == 1 ? "1080p history kept" : "no history: A from the game's previous buffer on its 3/4-buffer ring",
                g_cv_flex, CV_LITE_FLEX_BYTES, cv_pool_need(), CV_POOL_BYTES, g_cv_720 ? "1280x720 (canvas_720 flag)" : "1080p");
+        if (g_cv_np)
+            lg("CANVAS: netpool layout: groups 0x%02x in the external pool (scratch %s, weights %s, history %s, code %s, depth %s), "
+               "written by the netpool thread 0x%02x; game DirectMemory for the canvas pool %zu bytes%s\n", g_cv_np,
+               (g_cv_np & CV_NP_SCRATCH) ? "pool" : "game", (g_cv_np & CV_NP_WEIGHTS) ? "pool" : "game",
+               (g_cv_np & CV_NP_HISTORY) ? "pool" : "game", (g_cv_np & CV_NP_CODE) ? "pool" : "game",
+               (g_cv_np & CV_NP_DEPTH) ? "pool" : "game", g_cv_np_staged,
+               (g_np_work ? (size_t)0 : cv_pool_need()) + g_cv_hist_sz, g_cv_lite ? " + the lite FlexibleMemory block" : "");
         if (CV_STEADY_ANCHOR) lg("CANVAS: stationary layer guard active (RGB + structure)\n");
         if (CV_EDGE_HISTORY) lg("CANVAS: full-resolution edge guide and stationary history active\n");
         if (CV_DEPTH_FG) lg("CANVAS: depth_fg passes built in (depth_near, depth_mbs); %s\n",
@@ -583,6 +645,13 @@ static void canvas_harvest(void)
     }
     cv_last_cpu = cv_cpu;
     cv_last_gpu = t[0];
+    {   /* netpool statistics: GPU time of this canvas DCB without the wait for the flip */
+        uint64_t ft = t[cv_pend_count] - t[0];
+        ft = ft > fence ? ft - fence : 0;
+        __atomic_add_fetch(&cv_np_gpu_sum, ft, __ATOMIC_RELAXED);
+        if (ft > __atomic_load_n(&cv_np_gpu_max, __ATOMIC_RELAXED)) __atomic_store_n(&cv_np_gpu_max, ft, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&cv_np_gpu_n, 1u, __ATOMIC_RELAXED);
+    }
 #if CV_DEPTH_FG
     if (cv_zpend_read) {
         if (canvas_depth_plausible(cv_ptr(cv_zpend_slot))) {
@@ -598,8 +667,10 @@ static void canvas_harvest(void)
         cv_zpend_read = 0;
     }
 #endif
+    cv_np_fresh(g_work + CV_O(RESET), 4u);
     float reason = *(volatile float *)(g_work + CV_O(RESET));
 #if CV_MV_FG
+    if (cv_mv_pend) cv_np_fresh(g_work + CV_O(GMV_STATS), CV_GMV_STATS_BYTES);
     if (cv_mv_pend && reason == 0.f) {
 #if CV_WIDE
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
@@ -638,6 +709,7 @@ static void canvas_harvest(void)
     cv_mv_pend = 0;
 #endif
     if (reason != 0.f) {
+        __atomic_add_fetch(&cv_np_gpu_copies, 1u, __ATOMIC_RELAXED);
         cv_copies++;
         cv_last_dt = 0;
         if (cv_copies == 1 || (cv_pending_seq % CV_WINDOW) == 0)
