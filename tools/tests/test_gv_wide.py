@@ -589,6 +589,59 @@ def part_d_runtime() -> None:
     print(run_c("gvwide_canvas", code).strip())
 
 
+DIAG_MAIN = r"""
+static pm4_rt_t rt(uint64_t base, uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t nch, uint32_t bpp)
+{
+    pm4_rt_t r; memset(&r, 0, sizeof(r));
+    r.base = base; r.d.depth = depth; r.d.fmt = fmt; r.d.num = num; r.d.pitch = w; r.d.alloc_h = h; r.d.tile = 14;
+    r.w = w; r.h = h; r.nch = nch; r.bpp = bpp; r.draws = r.zdraws = 9; r.flags = 0x100u; r.slot_mask = 1;
+    return r;
+}
+int main(void)
+{
+    g_mvfg = 1; g_zfg = 1; g_gvwide = 1;
+    g_scan.nrt = 0;
+    g_scan.rt[g_scan.nrt++] = rt(0x8a2440000ull, 0, 5, 7, 960, 540, 2, 4);      /* CUSA05571-like half resolution */
+    g_scan.rt[g_scan.nrt++] = rt(0x8ba2b0000ull, 0, 5, 7, 1920, 1080, 2, 4);    /* display size, low score */
+    g_scan.rt[g_scan.nrt++] = rt(0x8c7000000ull, 0, 3, 0, 1920, 1080, 2, 2);    /* 8_8 UNORM */
+    g_scan.rt[g_scan.nrt++] = rt(0x8b0510000ull, 0, 12, 7, 1920, 1080, 4, 8);   /* 16_16_16_16 FLOAT */
+    g_scan.rt[g_scan.nrt++] = rt(0x8c74a0000ull, 0, 5, 0, 256, 256, 2, 4);      /* small: not logged */
+    g_scan.rt[g_scan.nrt++] = rt(0x8a6e90000ull, 0, 10, 0, 1920, 1080, 4, 4);   /* 8_8_8_8: not logged */
+    g_scan.rt[g_scan.nrt++] = rt(0x8aac30000ull, 1, 3, 7, 1408, 792, 1, 4);     /* depth, DRS size */
+    P.scans = 1;
+    mv_collect(&g_scan);
+    static uint8_t v0[sizeof(V)], c0[sizeof(g_mvc)];
+    memcpy(v0, (const void *)&V, sizeof(V)); memcpy(c0, g_mvc, sizeof(g_mvc));
+    int n0 = g_mvc_n;
+    printf("--- scan log\n");
+    mvw_scan_log(&g_scan);
+    printf("--- end\n");
+    ASSERT(!memcmp(v0, (const void *)&V, sizeof(V)) && !memcmp(c0, g_mvc, sizeof(g_mvc)) && n0 == g_mvc_n);   /* read only */
+    P.scans = 21; printf("--- scan 21\n"); mvw_scan_log(&g_scan); printf("--- end\n");   /* not logged */
+    P.scans = 30; printf("--- scan 30\n"); mvw_scan_log(&g_scan); printf("--- end\n");   /* every 10th */
+    return 0;
+}
+"""
+
+
+def part_e(gv_new: str) -> None:
+    """diagnostics (read only): every vector-like target of a scan with the reason of each gate, the depth the canvas
+    would need; probe_scan calls it only with the flag"""
+    ps = fn(gv_new, "probe_scan")
+    assert "    if (g_gvwide) mvw_scan_log(f);\n" in ps, "probe_scan: mvw_scan_log only with the flag"
+    out = run_c("gvwide_diag", HARNESS + '#include "gvwide.c"\n' + gv_parts(gv_new, True) + DIAG_MAIN)
+    log = between(out, "--- scan log", "--- end")
+    lines = [x for x in log.splitlines() if "GVW scan 1 cand" in x]
+    assert len(lines) == 4, log
+    assert "08a2440000" in lines[0] and "standard: not display size" in lines[0] and "gv_wide: ok" in lines[0], lines[0]
+    assert "08ba2b0000" in lines[1] and "standard: score" in lines[1] and "gv_wide: ok" in lines[1], lines[1]
+    assert "standard: format" in lines[2] and "gv_wide: format (16_16 only)" in lines[2], lines[2]
+    assert "standard: format" in lines[3] and "bpp 8" in lines[3], lines[3]
+    assert "4 vector-like targets; depth 08aac30000" in log and "1408x792" in log and "NOT 1920x1080" in log, log
+    assert "GVW" not in between(out, "--- scan 21", "--- end") and "GVW scan 30" in between(out, "--- scan 30", "--- end")
+    print("gv_wide diagnostics: candidate table with both gates' reasons and the depth size, read only, scans 1-20 + every 10th")
+
+
 def main() -> None:
     gv_new = (SRC / "gv.c").read_text(encoding="utf-8")
     part_a()
@@ -596,6 +649,7 @@ def main() -> None:
     part_c(gv_new)
     part_d_static()
     part_d_runtime()
+    part_e(gv_new)
     print("test_gv_wide: all checks passed")
 
 
