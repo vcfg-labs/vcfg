@@ -629,6 +629,8 @@ def part_e(gv_new: str) -> None:
     would need; probe_scan calls it only with the flag"""
     ps = fn(gv_new, "probe_scan")
     assert "    if (g_gvwide) mvw_scan_log(f);\n" in ps, "probe_scan: mvw_scan_log only with the flag"
+    assert ("if (g_probe && !track && !g_mv && g_gvwide && g_gvwc.walk_ms) R.pf.budget_us = g_gvwc.walk_ms * 1000u;"
+            in gv_new), "walk=<ms>: the budget of a scan frame (the load-time value is overwritten every frame)"
     out = run_c("gvwide_diag", HARNESS + '#include "gvwide.c"\n' + gv_parts(gv_new, True) + DIAG_MAIN)
     log = between(out, "--- scan log", "--- end")
     lines = [x for x in log.splitlines() if "GVW scan 1 cand" in x]

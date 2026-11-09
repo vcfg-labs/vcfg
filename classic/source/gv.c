@@ -788,7 +788,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_gv_alloc = alloc;
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
-    R.pf.budget_us = wide && g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : 10000; R.pf.max_dwords = 8u << 20;
+    R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_pd_split = split;
     g_mv = diag == 1 && mv;
@@ -883,6 +883,7 @@ static void frame_begin(void)
     uint32_t trk_budget = (track && R.addr_same < 8u && R.walk_n < 12u) ? 10000u : 1500u;
     R.pf.budget_us = (g_letters & GVL_WIDE) ? 15000u : (scan ? 10000u : trk_budget);
     if (g_probe) R.pf.budget_us = track ? 15000u : (g_mv ? 40000u : 10000u);   // a few dump / scan frames: walk the whole frame (mv probe: 40 ms, large post-process chains)
+    if (g_probe && !track && !g_mv && g_gvwide && g_gvwc.walk_ms) R.pf.budget_us = g_gvwc.walk_ms * 1000u;   // gv_wide walk=<ms>
     pm4_frame_begin(&R.pf);
     R.frames++;
 }
