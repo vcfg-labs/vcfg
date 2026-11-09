@@ -1,12 +1,21 @@
 // physhm creator (VCFG stage B): a separate PS4 process that owns a 2 MB physhm object the game only opens.
-// Own code, no SDK and no libc: raw FreeBSD/PS4 syscalls only (numbers from open syscall tables). Built as a static
-// PIE ELF for an ELF loader that runs each payload as its own process (ps4-payload-dev/elfldr, port 9021).
-// Flow: remove stale markers and the stale name -> physhm_open("/vcfg-phb", O_CREAT|O_EXCL|O_RDWR, 0666, type 3)
-// (the stage A arguments that opened on 11.02) -> ftruncate 2 MB -> mmap 0x03 -> pattern "VCFGPHB1" ^ page per
+// Own code, no SDK and no libc: raw FreeBSD/PS4 syscalls only (numbers from open syscall tables).
+//
+// Two ways a loader may run this .bin (see REPORT_PHYSHM.txt, "STAGE B - LAUNCH / RAW .bin"):
+//   - its own process (e.g. ps4-payload-dev/elfldr): safe to do the full blocking flow;
+//   - a thread or a call inside the loader's own process (the closed GoldHEN BinLoader on 9090 is undocumented):
+//     then exiting would kill the host, and blocking ~10 min would freeze it.
+// We cannot tell the two apart from inside, so: (1) the entry RETURNS, it never calls the exit syscall, so a host
+// process survives; (2) the full flow runs only when the owner, having first run whereami.bin and confirmed a
+// standalone process, creates the flag file /data/bb_probe/physhm-b.go. With no go flag the creator writes
+// "RESULT CREATOR-REFUSED" and returns at once, taking nothing. See task 4 in the report for the thread case.
+//
+// With the go flag: remove stale markers and the stale name -> physhm_open("/vcfg-phb", O_CREAT|O_EXCL|O_RDWR, 0666,
+// type 3) (the stage A arguments that opened on 11.02) -> ftruncate 2 MB -> mmap 0x03 -> pattern "VCFGPHB1" ^ page per
 // 16 KB page -> /data/bb_probe/physhm-b.ready -> wait for physhm-b.attached (600 s) -> unlink the name -> wait for
-// physhm-b.done (120 s) -> munmap, close, remove the ready file -> exit. Log: /data/bb_probe/physhm-creator.txt.
-// Never: /dev/dmem, fork, budget calls, GPU work, MAP_FIXED. No globals that need zeroing (the loader does not
-// clear .bss): all state lives on the stack.
+// physhm-b.done (120 s) -> munmap, close, remove the ready file -> return. Log: /data/bb_probe/physhm-creator.txt.
+// Never: /dev/dmem, fork, budget calls, GPU work, MAP_FIXED. No globals that need an initializer (no relocations):
+// production calls pc_raw directly, so the .bin runs with its entry at file offset 0 and an empty .rela.dyn / no GOT.
 
 #ifndef PC_HOST_TEST
 typedef long int64_t;
@@ -15,9 +24,22 @@ typedef long intptr_t;
 #endif
 
 /* creator core */
+#ifdef PC_HOST_TEST
+// Host test only: the kernel is reached through one function pointer so tools/tests/test_physhm_creator.py can fake it.
 typedef struct {
     int64_t (*sys)(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int *err);
 } PcOps;
+static const PcOps *g_pc_ops;
+#define PC_SYS(n, a1, a2, a3, a4, a5, a6, errp)                                                                     \
+    g_pc_ops->sys((n), (int64_t)(intptr_t)(a1), (int64_t)(intptr_t)(a2), (int64_t)(intptr_t)(a3),                   \
+                  (int64_t)(intptr_t)(a4), (int64_t)(intptr_t)(a5), (int64_t)(intptr_t)(a6), (errp))
+#else
+// Production: call the raw syscall wrapper directly. No function-pointer table, so no relocation is emitted.
+static int64_t pc_raw(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int *err);
+#define PC_SYS(n, a1, a2, a3, a4, a5, a6, errp)                                                                     \
+    pc_raw((n), (int64_t)(intptr_t)(a1), (int64_t)(intptr_t)(a2), (int64_t)(intptr_t)(a3),                          \
+           (int64_t)(intptr_t)(a4), (int64_t)(intptr_t)(a5), (int64_t)(intptr_t)(a6), (errp))
+#endif
 
 #define PC_SIZE 0x200000
 #define PC_PAGE 0x4000
@@ -26,13 +48,9 @@ typedef struct {
 #define PC_DONE_TICKS 1200             /* x 100 ms = 120 s */
 #define PC_NAME "/vcfg-phb"
 #define PC_DIR "/data/bb_probe"
-
-#define PC_SYS(n, a1, a2, a3, a4, a5, a6, errp)                                                                     \
-    o->sys((n), (int64_t)(intptr_t)(a1), (int64_t)(intptr_t)(a2), (int64_t)(intptr_t)(a3), (int64_t)(intptr_t)(a4), \
-           (int64_t)(intptr_t)(a5), (int64_t)(intptr_t)(a6), (errp))
+#define PC_GO PC_DIR "/physhm-b.go"    /* owner's confirmation (after whereami) that this is a standalone process */
 
 typedef struct {
-    const PcOps *o;
     int64_t logfd;
     char line[256];
     int n;
@@ -58,7 +76,6 @@ static void pc_x(PcCtx *c, uint64_t v)
 }
 static void pc_end(PcCtx *c)
 {
-    const PcOps *o = c->o;
     int e = 0;
     c->line[c->n++] = '\n';
     if (c->logfd >= 0) PC_SYS(4, c->logfd, c->line, c->n, 0, 0, 0, &e);
@@ -70,7 +87,7 @@ static void pc_rc(PcCtx *c, const char *what, int64_t r, int e)
     pc_s(c, what); pc_s(c, " -> "); pc_d(c, r); pc_s(c, " errno "); pc_d(c, e); pc_end(c);
 }
 
-static int pc_exists(const PcOps *o, const char *path)
+static int pc_exists(const char *path)
 {
     int e = 0;
     int64_t fd = PC_SYS(5, path, 0, 0, 0, 0, 0, &e);
@@ -80,29 +97,45 @@ static int pc_exists(const PcOps *o, const char *path)
 }
 
 // Polls every 100 ms; returns the number of 100 ms ticks waited, or -1 on timeout.
-static int64_t pc_wait(const PcOps *o, const char *path, int64_t ticks)
+static int64_t pc_wait(const char *path, int64_t ticks)
 {
     int e = 0;
     int64_t ts[2];
     for (int64_t k = 0; k < ticks; k++) {
-        if (pc_exists(o, path)) return k;
+        if (pc_exists(path)) return k;
         ts[0] = 0;
         ts[1] = 100000000;
         PC_SYS(240, ts, 0, 0, 0, 0, 0, &e);
     }
-    return pc_exists(o, path) ? ticks : -1;
+    return pc_exists(path) ? ticks : -1;
 }
 
+#ifdef PC_HOST_TEST
 static int pc_main(const PcOps *o)
 {
+    g_pc_ops = o;
+#else
+static int pc_main(void)
+{
+#endif
     PcCtx cx;
     PcCtx *c = &cx;
     int e = 0;
-    c->o = o;
-    c->n = 0;
     c->logfd = PC_SYS(5, PC_DIR "/physhm-creator.txt", 0x601, 0666, 0, 0, 0, &e);
+    c->n = 0;
     int64_t pid = PC_SYS(20, 0, 0, 0, 0, 0, 0, &e);
-    pc_s(c, "CREATOR start pid "); pc_d(c, pid); pc_s(c, " name " PC_NAME " size "); pc_x(c, PC_SIZE); pc_end(c);
+    int64_t ppid = PC_SYS(39, 0, 0, 0, 0, 0, 0, &e);
+    pc_s(c, "CREATOR start pid "); pc_d(c, pid); pc_s(c, " ppid "); pc_d(c, ppid);
+    pc_s(c, " name " PC_NAME " size "); pc_x(c, PC_SIZE); pc_end(c);
+
+    // Task 4: run the full flow only when the owner has confirmed (with whereami) a standalone process.
+    if (!pc_exists(PC_GO)) {
+        pc_s(c, "RESULT CREATOR-REFUSED (no " PC_GO "; this build never exits, so it cannot risk a host process. "
+                "Run whereami.bin first; if it is a separate process, create the go flag, else discuss) exit 4");
+        pc_end(c);
+        if (c->logfd >= 0) PC_SYS(6, c->logfd, 0, 0, 0, 0, 0, &e);
+        return 4;
+    }
 
     int64_t r = PC_SYS(10, PC_DIR "/physhm-b.ready", 0, 0, 0, 0, 0, &e);
     pc_rc(c, "unlink stale physhm-b.ready", r, e);
@@ -137,13 +170,13 @@ static int pc_main(const PcOps *o)
     {
         int64_t rf = PC_SYS(5, PC_DIR "/physhm-b.ready", 0x601, 0666, 0, 0, 0, &e);
         PcCtx t;
-        t.o = o; t.logfd = -1; t.n = 0;
+        t.logfd = -1; t.n = 0;
         pc_s(&t, "vcfg-phb 1\nname " PC_NAME "\nsize "); pc_d(&t, PC_SIZE); pc_s(&t, "\npid "); pc_d(&t, pid); pc_s(&t, "\n");
         if (rf >= 0) { PC_SYS(4, rf, t.line, t.n, 0, 0, 0, &e); PC_SYS(6, rf, 0, 0, 0, 0, 0, &e); }
         pc_rc(c, "ready file written (open)", rf, rf < 0 ? e : 0);
     }
     int code;
-    int64_t waited = pc_wait(o, PC_DIR "/physhm-b.attached", PC_ATTACH_TICKS);
+    int64_t waited = pc_wait(PC_DIR "/physhm-b.attached", PC_ATTACH_TICKS);
     if (waited < 0) {
         pc_s(c, "no attached marker in 600 s"); pc_end(c);
         code = 2;
@@ -152,7 +185,7 @@ static int pc_main(const PcOps *o)
         r = PC_SYS(630, PC_NAME, 0, 0, 0, 0, 0, &e);
         pc_rc(c, "physhm_unlink " PC_NAME " after attach (630)", r, e);
         linked = 0;
-        int64_t d = pc_wait(o, PC_DIR "/physhm-b.done", PC_DONE_TICKS);
+        int64_t d = pc_wait(PC_DIR "/physhm-b.done", PC_DONE_TICKS);
         if (d < 0) { pc_s(c, "no done marker in 120 s after attach"); pc_end(c); code = 3; }
         else { pc_s(c, "game done after "); pc_d(c, d * 100); pc_s(c, " ms more"); pc_end(c); code = 0; }
     }
@@ -197,13 +230,11 @@ static int64_t pc_raw(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
     return rax;
 }
 
-static const PcOps g_pc_ops = { pc_raw };
-
-// Entry from the ELF loader (rsp aligned as after a call). Never returns.
-__attribute__((noreturn, used)) void _start(void)
+// Entry from the loader. It RETURNS (ret): never the exit syscall, so a loader that runs this .bin as a thread or a
+// call inside its own process is not killed. For a true standalone process, returning here faults after the work is
+// already done and cleaned up (no crt) - harmless, the flash is untouched. See REPORT_PHYSHM.txt task 4.
+__attribute__((used, section(".text.start"))) void _start(void)
 {
-    int e = 0;
-    int rc = pc_main(&g_pc_ops);
-    for (;;) pc_raw(1 /*exit*/, rc, 0, 0, 0, 0, 0, &e);
+    (void)pc_main();
 }
 #endif

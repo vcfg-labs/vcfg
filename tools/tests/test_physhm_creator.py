@@ -37,6 +37,7 @@ def between(src, a, b):
 CORE = between(SRC, "/* creator core */", "/* end creator core */")
 
 PRELUDE = r"""
+#define PC_HOST_TEST 1
 #include <stdint.h>
 #include <stddef.h>
 extern int printf(const char *, ...);
