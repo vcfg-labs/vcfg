@@ -78,7 +78,7 @@ typedef struct {
     /* stage C */
     int64_t c_size;      /* ready file size (bytes); 0: stage B text */
     const char *c_ready; /* raw ready text instead (bad sizes) */
-    int own_rc, gpu_mode; int64_t own_charge;   /* gpu_mode: 0 ok, 1 timeout, 2 submit error, 3 reads stale, 4 writes lost */
+    int own_rc, gpu_mode; int64_t own_charge;   /* gpu_mode: 0 ok, 1 timeout, 2 submit error, 3 reads stale, 4 writes lost, 5 no safe moment */
 } World;
 static World W;
 static int64_t flex_now, dm_now;
@@ -297,6 +297,7 @@ static int f_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint
     ASSERT(vs_base(ud + 4) == (uint64_t)(uintptr_t)own_va + PH_C_O_OUT); ASSERT(ud[6] >= 64u + pages * 8u);
     ASSERT(ud[6] + PH_C_O_OUT <= PH_C_OWN);
     if (W.gpu_mode == 2) return (int)0x80020003;
+    if (W.gpu_mode == 5) return 2;   /* review C2d: not submitted */
     if (W.gpu_mode == 1) return 1;
     uint32_t *pool = (uint32_t *)(uintptr_t)vs_base(ud), *out = (uint32_t *)(uintptr_t)vs_base(ud + 4);
     for (uint32_t g = 0; g < gx; g++)
@@ -793,6 +794,13 @@ int main(void) {
         ASSERT(streq(seq, "OSUwMGAXw")); ASSERT(has_line("RESULT C-GPU-SUBMIT-FAIL")); ASSERT(maps_alive == 2);
         ASSERT(n_own_free == 0);
     }
+    {   /* review C2d: no safe moment -> nothing submitted, so everything is released */
+        World w = c0; w.gpu_mode = 5; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAXagmCw")); ASSERT(has_line("RESULT C-NO-SAFE-MOMENT")); ASSERT(has_line("NOT SUBMITTED"));
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0); ASSERT(n_own_free == 1); ASSERT(mark_is(1, "/physhm-c.done"));
+        ASSERT(!has_line("C-GPU-RW-OK")); ASSERT(!has_line("GPU read:"));
+    }
     {   /* the game pays for the mappings: GPU worked, path closed */
         World w = c0; w.map_charge = 2 * MB; reset(w);
         drive("CUSA05571", 2000);
@@ -843,15 +851,35 @@ int main(void) {
         ASSERT(m.quiet); ASSERT(m.t_end >= 27000 && m.t_end < 27400);
     }
     {   /* C2c: a thread stays in a hook: the limit, logged as such */
-        mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 10000; mo_b1[0] = 500000; mo_nb = 1;
+        mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 10000; mo_b1[0] = 5000000; mo_nb = 1;
         PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
-        ASSERT(m.seen && !m.quiet && m.busy_last); ASSERT(m.busy_seen > 500); ASSERT(m.t_end >= 100000 && m.t_end < 100400);
+        /* review C2d: the search goes on to 1 s, then no safe moment (the caller does not submit) */
+        ASSERT(m.seen && !m.quiet && m.busy_last && m.no_safe); ASSERT(m.busy_seen > 5000);
+        ASSERT(m.t_end >= 1000000 && m.t_end < 1000400);
     }
     {   /* C2c: the table is not asked before a flip and the quiet time (a thread in a hook before the flip is the
            game's previous frame) */
         mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 0; mo_b1[0] = 9000; mo_nb = 1;
         PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
         ASSERT(m.quiet); ASSERT(m.busy_seen == 0); ASSERT(mo_busy_calls == 1); ASSERT(m.t_end >= 14000 && m.t_end < 14400);
+    }
+    {   /* C2d: a thread in a hook from 10 to 300 ms: past the 100 ms limit the search goes on and finds the moment */
+        mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 10000; mo_b1[0] = 300000; mo_nb = 1;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(m.quiet && !m.no_safe); ASSERT(m.t_end >= 300000 && m.t_end < 300400);
+    }
+    {   /* C2d: busy, then the next flips: a new window each time; the hook stays busy after every flip -> no_safe */
+        mo_reset(); for (int i = 0; i < 40; i++) mo_at[i] = 10000 + 33000u * (uint64_t)i; mo_n = 40;
+        for (int i = 0; i < 4; i++) { mo_b0[i] = 0; mo_b1[i] = 2000000; } mo_nb = 4;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(m.no_safe && !m.quiet); ASSERT(m.again >= 25); ASSERT(m.t_end >= 1000000 && m.t_end < 1000400);
+    }
+    {   /* C2d: flips every 3 ms with an empty table and no flip at all keep the 100 ms limit and are not no_safe */
+        mo_reset(); for (int i = 0; i < 40; i++) mo_at[i] = 1000 + 3000u * (uint64_t)i; mo_n = 40;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(!m.quiet && !m.no_safe && m.t_end < 100400);
+        mo_reset(); m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(!m.seen && !m.no_safe && m.t_end < 100400);
     }
     {   /* a flip in the last 4 ms of the limit: not quiet in time, the limit holds */
         mo_reset(); mo_at[0] = 98000; mo_n = 1;
@@ -879,6 +907,9 @@ def static_checks():
     assert "vout_submit_dcb(dcb, ndw)" in gpu
     # review C2b: the submit moment comes from ph_c_moment (core, tested below) on g_flips, before the submit
     assert gpu.find("ph_c_moment(ph_ps4_flips, ph_ps4_in_hook, ph_ps4_now_us, ph_ps4_nap)") >= 0
+    # review C2d: no_safe -> no vout_submit_dcb at all, gpu_run returns 2
+    assert re.search(r"if \(!mo\.no_safe\) \{[^}]*vout_submit_dcb\(dcb, ndw\);", gpu)
+    assert "if (mo.no_safe) return 2;" in gpu
     hook = between(code, "static int ph_ps4_in_hook(", "\n}\n")
     assert "__atomic_load_n(&g_in_submit_tid[i], __ATOMIC_ACQUIRE)" in hook and "VCFG_TLS_SLOTS" in hook
     # g_in_submit_tid / VCFG_TLS_SLOTS are declared in main.c before debug_hooks.h (and so physhm_probe.h) is included

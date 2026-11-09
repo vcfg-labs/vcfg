@@ -109,6 +109,7 @@ typedef struct {
     int (*own_free)(void *va, uint64_t len);
     void (*cache_flush)(const volatile void *va, uint64_t len);   /* CPU cache lines written back + invalidated */
     /* submit ndw dwords and poll *label for seq up to timeout_ms: 0 done, 1 timeout, else the submit's error code */
+    /* ... 2: not submitted (no safe moment, review C2d) */
     int (*gpu_run)(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms);
     uint64_t (*now_us)(void);   /* process time, for the length of the CPU passes over the pool (review C3) */
 } PhOps;
@@ -635,9 +636,12 @@ static uint32_t ph_c_dcb(uint32_t *p0, uint64_t code, uint64_t pool, uint32_t po
 // So the moment needs all of: g_flips changed; PH_C_QUIET_US passed without another change; and no thread is inside a
 // submit hook - main.c g_in_submit_tid[] (declared before this header) is non-zero for a thread between
 // vcfg_in_submit_inc and _dec, which brackets flip_inner_ex in the SubmitAndFlip hooks and the original call in the
-// SubmitCommandBuffers hooks. A change of g_flips starts the quiet time again. PH_C_FLIP_WAIT_US in all; without a
-// moment the submit goes anyway (logged, with how often a thread was seen in a hook).
+// SubmitCommandBuffers hooks. A change of g_flips starts the quiet time again. PH_C_FLIP_WAIT_US in all while no
+// thread was seen in a hook (no flip, or flips too close together: the submit goes as before, logged). Review C2d: once
+// a thread was seen in a hook after a flip, the search goes on (window after window) up to PH_C_BUSY_WAIT_US in all;
+// no empty table after a flip by then = no_safe: nothing is submitted (RESULT C-NO-SAFE-MOMENT, all released).
 #define PH_C_FLIP_WAIT_US 100000u
+#define PH_C_BUSY_WAIT_US 1000000u
 #define PH_C_QUIET_US 4000u
 typedef struct {
     int seen, quiet;          /* a flip was seen; then PH_C_QUIET_US passed without another one */
@@ -645,6 +649,7 @@ typedef struct {
     uint32_t again;           /* changes during a quiet time (each restarted it) */
     uint32_t busy_seen;       /* polls after the quiet time that found a thread inside a submit hook */
     int busy_last;            /* the last poll found one (a LIMIT end with a thread in a hook) */
+    int no_safe;              /* review C2d: no moment, and a thread was seen in a hook after a flip: do not submit */
     uint64_t t_flip, t_end;   /* us from the start: last change seen, end of the wait */
 } PhMoment;
 static PhMoment ph_c_moment(uint32_t (*flips)(void), int (*in_hook)(void), uint64_t (*now)(void),
@@ -653,12 +658,12 @@ static PhMoment ph_c_moment(uint32_t (*flips)(void), int (*in_hook)(void), uint6
     PhMoment m;
     m.seen = m.quiet = 0;
     m.again = m.busy_seen = 0;
-    m.busy_last = 0;
+    m.busy_last = m.no_safe = 0;
     m.t_flip = 0;
     uint64_t t0 = now(), t;
     uint32_t last = flips();
     m.f_from = m.f_flip = last;
-    while ((t = now()) - t0 < PH_C_FLIP_WAIT_US) {
+    while ((t = now()) - t0 < (m.busy_seen ? PH_C_BUSY_WAIT_US : PH_C_FLIP_WAIT_US)) {
         uint32_t f = flips();
         if (f != last) {
             if (m.seen) m.again++;
@@ -673,6 +678,7 @@ static PhMoment ph_c_moment(uint32_t (*flips)(void), int (*in_hook)(void), uint6
         nap(100);
     }
     m.t_end = now() - t0;
+    m.no_safe = !m.quiet && m.busy_seen > 0;
     return m;
 }
 
@@ -789,8 +795,13 @@ static void ph_run_c(const PhOps *o, uint32_t flips, uint64_t size)
         o->cache_flush(own, PH_C_OWN);
         rc = o->gpu_run(dcb, ndw, label, PH_C_SEQ, PH_C_GPU_MS);
         ph_log(o, "GPU dispatch: %u groups x 64 threads, %u dwords of commands -> %s rc 0x%08x label 0x%08x", pages, ndw,
-               rc == 0 ? "done" : (rc == 1 ? "TIMEOUT" : "SUBMIT FAILED"), (unsigned)rc, *label);
+               rc == 0 ? "done" : (rc == 1 ? "TIMEOUT" : (rc == 2 ? "NOT SUBMITTED (no safe moment)" : "SUBMIT FAILED")),
+               (unsigned)rc, *label);
         ph_point_c(o, 6);
+        if (rc == 2) {   // review C2d: the GPU got nothing, so everything can go
+            stop = "no safe moment to submit"; res = "C-NO-SAFE-MOMENT";
+            goto release;
+        }
         if (rc) {
             keep = 1;
             stop = rc == 1 ? "GPU timeout" : "GPU submit";
@@ -1104,17 +1115,22 @@ static int ph_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label,
 {
     char m[300];
     PhMoment mo = ph_c_moment(ph_ps4_flips, ph_ps4_in_hook, ph_ps4_now_us, ph_ps4_nap);
-    __asm__ volatile("mfence" ::: "memory");
-    int32_t rc = vout_submit_dcb(dcb, ndw);
+    int32_t rc = 0;
+    if (!mo.no_safe) {
+        __asm__ volatile("mfence" ::: "memory");
+        rc = vout_submit_dcb(dcb, ndw);
+    }
     snprintf(m, sizeof(m), "submit moment: %s; g_flips %u -> %u, last change at +%llu us, %u change(s) in a quiet time, "
-             "%u poll(s) saw a thread in a submit hook, submit at +%llu us (quiet %u us, limit %u us), submit rc 0x%08x",
+             "%u poll(s) saw a thread in a submit hook, %s at +%llu us (quiet %u us, limits %u / %u us), rc 0x%08x",
              mo.quiet ? "QUIET after a flip, no thread in a submit hook"
-                      : (!mo.seen ? "LIMIT, NO flip" : (mo.busy_last ? "LIMIT, a thread stayed in a submit hook"
-                                                                     : "LIMIT, flips kept coming")),
+                      : (mo.no_safe ? "NO SAFE MOMENT (a thread was in a submit hook after every flip)"
+                                    : (!mo.seen ? "LIMIT, NO flip" : "LIMIT, flips kept coming")),
              mo.f_from, mo.f_flip, (unsigned long long)mo.t_flip, mo.again, mo.busy_seen,
-             (unsigned long long)mo.t_end, PH_C_QUIET_US, PH_C_FLIP_WAIT_US, (unsigned)rc);
+             mo.no_safe ? "NOT submitted, gave up" : "submit", (unsigned long long)mo.t_end, PH_C_QUIET_US,
+             PH_C_FLIP_WAIT_US, PH_C_BUSY_WAIT_US, (unsigned)rc);
     ph_ps4_log(m);
-    if (rc != 0) return rc == 1 ? -1 : (int)rc;
+    if (mo.no_safe) return 2;
+    if (rc != 0) return (rc == 1 || rc == 2) ? -1 : (int)rc;
     uint64_t t0 = sceKernelGetProcessTime(), dl = t0 + (uint64_t)timeout_ms * 1000u;
     while (*label != seq && sceKernelGetProcessTime() < dl) sceKernelUsleep(500);
     if (*label != seq) return 1;
