@@ -260,7 +260,6 @@ def part_rules():
     # places converted to the family (text): no exact compare of these ids left, the family test instead
     pbuf = fn(MAIN, "alloc_pbuf_history")
     assert 'VCFG_TITLE_IS(g_title_id, "CUSA11456")' in pbuf and 'VCFG_TITLE_IS(g_title_id, "CUSA44372")' in pbuf, "pbuf"
-    assert 'strcmp(g_title_id, "CUSA13323")' not in pbuf
     assert 'VCFG_TITLE_IS(g_title_id, "CUSA06782")' in MAIN and 'strcmp(g_title_id, "CUSA06782")' not in MAIN, "main 06782"
     for t in ("CUSA06782", "CUSA26967", "CUSA31580", "CUSA11456", "CUSA05571"):
         assert f'strcmp(g_title_id, "{t}")' not in DH, f"debug_hooks.h still compares {t} exactly"

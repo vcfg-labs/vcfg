@@ -869,8 +869,9 @@ static void *alloc_pbuf_history(size_t surf_sz)
 {
     if (cusa04529_audio_fix() ||
         ((VCFG_TITLE_IS(g_title_id, "CUSA44372") ||
-          ((VCFG_TITLE_IS(g_title_id, "CUSA11456") || VCFG_TITLE_IS(g_title_id, "CUSA13323")) &&
-           surf_sz >= 0xE00000u)) &&
+          ((strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA11456") == 0) &&
+           surf_sz >= 0xE00000u) ||
+          (VCFG_TITLE_IS(g_title_id, "CUSA11456") && surf_sz >= 0xE00000u)) &&   /* + the rest of its family */
          g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS))
         return NULL;
     if (g_pbuf && g_pbuf_sz > 0) return g_pbuf;
