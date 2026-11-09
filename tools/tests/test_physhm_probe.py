@@ -13,8 +13,16 @@ as test_lowmem_valve.py) with PhOps pointing at fakes; raw syscalls 629/630 cann
    budget at all, unclear (noise).
 5. Failures: open refused (ENOSYS / EPERM), ftruncate refused, mmap 0x03 refused, pattern mismatch, mmap 0x33 refused,
    munmap refused: the probe frees what it took and stops; never a second run.
-6. Source guards: no /dev/dmem, fork, budget syscalls, dmem aliasing, GPU submission, MAP_FIXED; raw syscalls only
-   20 / 629 / 630; the plugin calls the probe only through PH_CALL (io thread) and ph_install, never in the flip path.
+6. Source guards: no /dev/dmem, fork, budget syscalls, dmem aliasing, MAP_FIXED, no direct sceGnm call; raw syscalls
+   only 20 / 629 / 630; the plugin calls the probe only through PH_CALL (io thread) and ph_install, never in the flip
+   path; the only GPU submission is stage C's, through main.c vout_submit_dcb.
+7. Stage C (flag token "stage=c"): the creator's ready file names a 4/8/16/24/32 MB pool; fstat in bytes or 16 KB
+   pages; CPU check of the creator's pattern; then a mocked GPU executes the DCB the probe built (packets, shader in the
+   own block, V#s of the 0x33 view and of the own block, EOP label) with the semantics of phc.ll: GPU read (checksum,
+   threads, per-page words) and GPU write (new pattern) are verified on the CPU. Results C-GPU-RW-OK <MB>,
+   C-GPU-READ-FAIL, C-GPU-WRITE-FAIL, C-GPU-TIMEOUT / C-GPU-SUBMIT-FAIL (everything kept: the GPU may still write),
+   C-GPU-PROT-REFUSED, C-NO-OWN-MEM, C-NOT-SAME-OBJECT, C-GAME-PAYS, C-NO-CREATOR, C-BAD-READY, C-OPEN-REFUSED.
+8. physhm_shader.h is what classic/gen_shaders.py makes of classic/physhm_shaders/phc.ll (when llc is configured).
 """
 import json
 import pathlib
@@ -25,6 +33,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 PH_H = (SRC / "physhm_probe.h").read_text(encoding="utf-8")
+PH_SHADER_H = (SRC / "physhm_shader.h").read_text(encoding="utf-8")
 MAIN_C = (SRC / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
 
@@ -49,6 +58,7 @@ extern void *malloc(size_t);
 extern void free(void *);
 extern void exit(int);
 #define vsnprintf _vsnprintf
+extern void *memcpy(void *, const void *, size_t);
 static int g_fail = 0;
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); g_fail = 1; } } while (0)
 """
@@ -65,6 +75,10 @@ typedef struct {
     int fd7_used;   /* fd 7 (the number 629 returns here) was already open before the sweep */
     int fstat_rc, fstat_mode, unlink_fail_first, unlink_fail_all, keep;   /* keep: close does not give the flex back */
     int64_t fstat_size;
+    /* stage C */
+    int64_t c_size;      /* ready file size (bytes); 0: stage B text */
+    const char *c_ready; /* raw ready text instead (bad sizes) */
+    int own_rc, gpu_mode; int64_t own_charge;   /* gpu_mode: 0 ok, 1 timeout, 2 submit error, 3 reads stale, 4 writes lost */
 } World;
 static World W;
 static int64_t flex_now, dm_now;
@@ -72,6 +86,12 @@ static int n_calls, n_open, n_unlink, n_fstat, n_trunc, n_map, n_unmap, n_close,
 static char seq[64]; static int nseq;
 static void *bufs[2]; static int nbufs;
 static void *va03, *va33;
+static void *araw[8]; static int naraw;
+static void *aalloc(size_t n) {   /* 16 KB aligned, freed at reset */
+    char *r = (char *)malloc(n + 0x4000); araw[naraw++] = r;
+    return (void *)(((uintptr_t)r + 0x3FFF) & ~(uintptr_t)0x3FFF);
+}
+static uint64_t sz_exp(void) { return W.c_size ? (uint64_t)W.c_size : 0x200000u; }
 static int fd_open = 0, maps_alive = 0;
 static char last_name[64];
 static char lines[200][256]; static int nlines;
@@ -113,11 +133,23 @@ static int f_trunc(int fd, uint64_t size) {
 }
 static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
     n_calls++; n_map++; ev(prot == 0x33 ? 'G' : 'M');
-    ASSERT(len == 0x200000u); ASSERT(flags == 1); ASSERT(fd == 7); ASSERT(fd_open);
+    ASSERT(len == sz_exp()); ASSERT(flags == 1); ASSERT(fd == 7); ASSERT(fd_open);
     ASSERT(prot == 0x03 || prot == 0x33);
     if (prot == 0x03 && W.map03_rc) return W.map03_rc;
     if (prot == 0x33 && W.map33_rc) return W.map33_rc;
     if (prot == 0x33) ASSERT(va03 != 0);   /* 0x03 first */
+    if (W.c_size) {   /* stage C: both views show the same memory (the fake copies between them, see f_gpu_run) */
+        void *b = aalloc((size_t)len); *va = b;
+        if (prot == 0x03) {
+            va03 = b; volatile uint32_t *d = (volatile uint32_t *)b;
+            for (uint64_t i = 0; i < len / 4u; i++) d[i] = (uint32_t)(i * 2654435761u);
+            volatile uint64_t *w = (volatile uint64_t *)b;
+            for (uint64_t i = 0; i < len / 0x4000u; i++) w[i * 2048] = W.creator_pattern ? (0x5643464750484331ull ^ i) : 0;
+        } else {
+            va33 = b; memcpy(b, va03, (size_t)len);
+        }
+        maps_alive++; flex_now -= W.map_charge; return 0;
+    }
     void *b = malloc(0x200000u); bufs[nbufs++] = b; *va = b;
     if (prot == 0x03) {
         va03 = b; volatile uint64_t *w = (volatile uint64_t *)b;
@@ -132,13 +164,13 @@ static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
 }
 static int f_unmap(void *va, uint64_t len) {
     n_calls++; n_unmap++; ev(va == va33 ? 'g' : 'm');
-    ASSERT(len == 0x200000u); ASSERT(va == va03 || va == va33);
-    if (va == va33) {
+    ASSERT(len == sz_exp()); ASSERT(va == va03 || va == va33);
+    if (va == va33 && !W.c_size) {
         volatile uint64_t *w = (volatile uint64_t *)va; int ok = 1;
         for (int i = 0; i < 128; i++) if (w[i * 2048] != 0xCAFEull) ok = 0;
         ASSERT(ok);   /* the probe never wrote through the GPU view */
-        if (W.unmap33_rc) return W.unmap33_rc;
     }
+    if (va == va33 && W.unmap33_rc) return W.unmap33_rc;
     maps_alive--;
     if (va == va03) flex_now += W.map_charge + W.touch_charge; else flex_now += W.map_charge;
     return 0;
@@ -183,11 +215,20 @@ static uint32_t cur_frame; static int n_ready_reads;
 static char marks[8][64]; static int nmarks;
 static int f_read_text(const char *path, char *buf, int n) {
     n_ready_reads++;
-    const char *want = "/data/bb_probe/physhm-b.ready";
+    const char *want = (W.c_size || W.c_ready) ? "/data/bb_probe/physhm-c.ready" : "/data/bb_probe/physhm-b.ready";
     int i = 0; while (want[i] && path[i] == want[i]) i++;
     ASSERT(!want[i] && !path[i]);
     if (!W.ready_at || cur_frame < (uint32_t)W.ready_at) return -1;
     const char *t = "vcfg-phb 1\nname /vcfg-phb\nsize 2097152\npid 77\n";
+    static char ct[96];
+    if (W.c_ready) t = W.c_ready;
+    else if (W.c_size) {
+        char num[24]; int k = 0; uint64_t v = (uint64_t)W.c_size; do { num[k++] = (char)('0' + v % 10u); v /= 10u; } while (v);
+        const char *h = "vcfg-phc 1\nname /vcfg-phc\nsize "; int n = 0;
+        while (*h) ct[n++] = *h++;
+        while (k) ct[n++] = num[--k];
+        const char *tl = "\npid 77\n"; while (*tl) ct[n++] = *tl++; ct[n] = 0; t = ct;
+    }
     int k = 0; for (; t[k] && k < n - 1; k++) buf[k] = t[k]; buf[k] = 0; return k;
 }
 static int f_write_text(const char *path, const char *text) {
@@ -195,8 +236,78 @@ static int f_write_text(const char *path, const char *text) {
     if (nmarks < 8) { int i = 0; for (; path[i] && i < 63; i++) marks[nmarks][i] = path[i]; marks[nmarks][i] = 0; nmarks++; }
     ev('w'); return 0;
 }
+/* stage C: own block, cache flush, and a GPU that executes the probe's DCB with the semantics of phc.ll */
+static void *own_va; static int n_own, n_own_free, n_gpu, n_flush_pool, flush_pool_before_gpu, flush_pool_after_gpu;
+static int f_own_alloc(uint64_t len, void **va) {
+    n_calls++; n_own++; ev('A'); ASSERT(len == PH_C_OWN);
+    if (W.own_rc) return W.own_rc;
+    own_va = aalloc((size_t)len); *va = own_va; flex_now -= W.own_charge; return 0;
+}
+static int f_own_free(void *va, uint64_t len) {
+    n_calls++; n_own_free++; ev('a'); ASSERT(va == own_va); ASSERT(len == PH_C_OWN); flex_now += W.own_charge; return 0;
+}
+static void f_flush(const volatile void *va, uint64_t len) {
+    if (va == va03 && va03) { ASSERT(len == sz_exp()); n_flush_pool++; if (n_gpu) flush_pool_after_gpu++; else flush_pool_before_gpu++; }
+}
+static uint64_t vs_base(const uint32_t *v) { return (uint64_t)v[0] | ((uint64_t)(v[1] & 0xFFFFu) << 32); }
+static int f_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms) {
+    n_calls++; n_gpu++; ev('X');
+    ASSERT(timeout_ms >= 1000u);
+    ASSERT((uint8_t *)dcb == (uint8_t *)own_va + PH_C_O_DCB);
+    ASSERT((uint8_t *)label == (uint8_t *)own_va + PH_C_O_LABEL);
+    ASSERT(flush_pool_before_gpu >= 1);
+    uint64_t pgm = 0, lbl = 0; uint32_t r1 = 0, r2 = 0, nt = 0, gx = 0, ud[8] = {0}, eop_data = 0;
+    int have_ud = 0, disp_at = -1, eop_at = -1, wait_at = -1, k = 0;
+    for (uint32_t i = 0; i < ndw; k++) {
+        uint32_t h = dcb[i]; ASSERT((h >> 30) == 3u);
+        uint32_t op = (h >> 8) & 0xFFu, nb = ((h >> 16) & 0x3FFFu) + 1u; const uint32_t *b = dcb + i + 1;
+        ASSERT(i + 1u + nb <= ndw);
+        if (op == 0x76) {
+            ASSERT(disp_at < 0);
+            if (b[0] == 0x20C) pgm = ((uint64_t)b[1] | ((uint64_t)b[2] << 32)) << 8;
+            else if (b[0] == 0x212) { r1 = b[1]; r2 = b[2]; }
+            else if (b[0] == 0x207) { nt = b[1] * b[2] * b[3]; }
+            else if (b[0] == 0x240) { ASSERT(nb == 9); for (int j = 0; j < 8; j++) ud[j] = b[1 + j]; have_ud = 1; }
+            else ASSERT(0);
+        } else if (op == 0x15) { gx = b[0]; ASSERT(b[1] == 1 && b[2] == 1); disp_at = k; }
+        else if (op == 0x47) { lbl = (uint64_t)b[1] | ((uint64_t)(b[2] & 0xFFFFu) << 32); eop_data = b[3]; eop_at = k; }
+        else if (op == 0x3C) { ASSERT(((uint64_t)b[1] | ((uint64_t)b[2] << 32)) == lbl); ASSERT(b[3] == seq); wait_at = k; }
+        else ASSERT(op == 0x58);
+        i += 1u + nb;
+    }
+    ASSERT(disp_at >= 0 && eop_at > disp_at && wait_at > eop_at);
+    ASSERT(pgm == (uint64_t)(uintptr_t)own_va + PH_C_O_CODE); ASSERT((pgm & 0xFFu) == 0);
+    { const uint32_t *code = (const uint32_t *)(uintptr_t)pgm; int same = 1;
+      for (int j = 0; j < PHC_NWORDS; j++) if (code[j] != phc_code[j]) same = 0; ASSERT(same); }
+    ASSERT(r1 == PHC_RSRC1 && r2 == PHC_RSRC2); ASSERT(nt == 64); ASSERT(have_ud);
+    ASSERT(lbl == (uint64_t)(uintptr_t)label); ASSERT(eop_data == seq);
+    uint64_t size = sz_exp(); uint32_t pages = (uint32_t)(size / 0x4000u);
+    ASSERT(gx == pages);
+    ASSERT(vs_base(ud) == (uint64_t)(uintptr_t)va33); ASSERT(ud[2] == size); ASSERT(ud[3] == 0x00027FACu);
+    ASSERT(vs_base(ud + 4) == (uint64_t)(uintptr_t)own_va + PH_C_O_OUT); ASSERT(ud[6] >= 64u + pages * 8u);
+    ASSERT(ud[6] + PH_C_O_OUT <= PH_C_OWN);
+    if (W.gpu_mode == 2) return (int)0x80020003;
+    if (W.gpu_mode == 1) return 1;
+    uint32_t *pool = (uint32_t *)(uintptr_t)vs_base(ud), *out = (uint32_t *)(uintptr_t)vs_base(ud + 4);
+    for (uint32_t g = 0; g < gx; g++)
+        for (uint32_t t = 0; t < 64u; t++) {
+            uint32_t sum = 0, first = 0;
+            for (uint32_t kk = 0; kk < 64u; kk++) {
+                uint32_t off = (g << 14) + t * 4u + kk * 256u;
+                uint32_t v = W.gpu_mode == 3 ? 0u : pool[off / 4u];
+                sum += v; if (!kk) first = v;
+            }
+            out[0] += sum; out[1] += 1u;
+            if (t < 2u) out[16u + 2u * g + t] = first;
+        }
+    if (W.gpu_mode != 4)
+        for (uint32_t d = 0; d < (uint32_t)(size / 4u); d++) pool[d] = 0x50484332u ^ d;
+    memcpy(va03, va33, (size_t)size);   /* the same memory under both views */
+    *label = seq;
+    return 0;
+}
 static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used,
-                           f_read_text, f_write_text };
+                           f_read_text, f_write_text, f_own_alloc, f_own_free, f_flush, f_gpu_run };
 
 static int has_line(const char *needle) {
     for (int k = 0; k < nlines; k++) {
@@ -216,6 +327,8 @@ static void reset(World w) {
     nseq = 0; seq[0] = 0;
     for (int i = 0; i < nbufs; i++) free(bufs[i]);
     nbufs = 0; va03 = va33 = 0; fd_open = 0; maps_alive = 0; touched = 0; nlines = 0; last_name[0] = 0;
+    for (int i = 0; i < naraw; i++) free(araw[i]);
+    naraw = 0; own_va = 0; n_own = n_own_free = n_gpu = n_flush_pool = flush_pool_before_gpu = flush_pool_after_gpu = 0;
     ph_reset_state();
 }
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
@@ -567,6 +680,118 @@ int main(void) {
         ASSERT(streq(seq, "OSUwMmCw")); ASSERT(has_line("RESULT B-NOT-SAME-OBJECT")); ASSERT(maps_alive == 0);
     }
 
+    /* ---- stage C: the creator's 4..32 MB pool, CPU check, one GPU read/write dispatch ---- */
+    {   /* flag parsing: stage=c whole token; with stage=b too, stage C wins */
+        World w = z; w.flag = "CUSA05571 stage=c"; reset(w); ph_init(&OPS, "CUSA05571");
+        ASSERT(g_ph_on == 1 && g_ph_stage_c == 1 && g_ph_stage_b == 0); ASSERT(has_line("stage C"));
+        w.flag = "CUSA05571 stage=cx"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_stage_c == 0 && g_ph_stage_b == 0);
+        w.flag = "CUSA05571 stage=b stage=c"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_stage_c == 1 && g_ph_stage_b == 0);
+        w.flag = "stage=c"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_on == 0);
+    }
+    World c0 = z; c0.flag = "CUSA05571 stage=c"; c0.ready_at = 1; c0.creator_pattern = 1; c0.c_size = 32 * MB;
+    c0.fstat_size = 2048; c0.fstat_mode = 0110666; c0.own_charge = 0x8000;
+    {   /* 32 MB, size in 16 KB pages: GPU reads and writes all of it, nothing charged to the game */
+        reset(c0);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAXagmCw")); ASSERT(n_trunc == 0);
+        ASSERT(ntries == 1 && tries[0].flags == 0x2 && tries[0].a3 == 0 && tries[0].a4 == 3);
+        ASSERT(streq(last_name, "/vcfg-phc"));
+        ASSERT(mark_is(0, "/physhm-c.attached")); ASSERT(mark_is(1, "/physhm-c.done"));
+        ASSERT(has_line("size unit: 16K pages")); ASSERT(has_line("creator pattern: 2048 pages, 0 wrong"));
+        ASSERT(has_line("-> OK")); ASSERT(has_line("GPU write: 0 of 8388608 dwords wrong"));
+        ASSERT(has_line("RESULT C-GPU-RW-OK 32")); ASSERT(n_gpu == 1);
+        ASSERT(flush_pool_before_gpu >= 1 && flush_pool_after_gpu >= 1);
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0); ASSERT(n_own == 1 && n_own_free == 1);
+        int c = n_calls; for (uint32_t f = 2000; f < 20000; f++) { cur_frame = f; ph_tick(&OPS, f); } ASSERT(n_calls == c);
+    }
+    {   /* every ladder size the creator may keep, size in bytes */
+        const int64_t mbs[4] = { 4, 8, 16, 24 };
+        for (int i = 0; i < 4; i++) {
+            World w = c0; w.c_size = mbs[i] * MB; w.fstat_size = mbs[i] * MB; reset(w);
+            drive("CUSA05571", 2000);
+            ASSERT(streq(seq, "OSUwMGAXagmCw")); ASSERT(has_line("size unit: bytes"));
+            char want[32] = "RESULT C-GPU-RW-OK ";
+            int n = 19; if (mbs[i] >= 10) want[n++] = (char)('0' + mbs[i] / 10); want[n++] = (char)('0' + mbs[i] % 10); want[n] = 0;
+            ASSERT(has_line(want));
+        }
+    }
+    {   /* fstat names another size (the 2 MB stage B object): not ours, fd untouched */
+        World w = c0; w.fstat_size = 128; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSw")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD")); ASSERT(n_gpu == 0);
+    }
+    {   /* ready file with a size outside the ladder: nothing opened */
+        const char *bad[4] = { "vcfg-phc 1\nname /vcfg-phc\nsize 2097152\n", "vcfg-phc 1\nname /vcfg-phc\nsize 12582912\n",
+                               "vcfg-phc 1\nname /vcfg-phc\nsize 67108864\n", "vcfg-phc 1\nname /vcfg-phc\n" };
+        for (int i = 0; i < 4; i++) {
+            World w = c0; w.c_ready = bad[i]; reset(w);
+            drive("CUSA05571", 2000);
+            ASSERT(n_calls == 0); ASSERT(has_line("RESULT C-BAD-READY")); ASSERT(mark_is(0, "/physhm-c.done"));
+        }
+    }
+    {   /* no creator: give up once after PH_C_WAIT, nothing taken; a stage B ready text is not a stage C one */
+        World w = c0; w.ready_at = 0; reset(w);
+        drive("CUSA05571", PH_FRAME + PH_C_WAIT + 100);
+        ASSERT(n_calls == 0); ASSERT(has_line("RESULT C-NO-CREATOR")); ASSERT(g_ph_res.ran == 1);
+    }
+    {   /* open refused */
+        World w = c0; w.open_err = 2; w.ok_from = 99; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "Ow")); ASSERT(mark_is(0, "/physhm-c.done")); ASSERT(has_line("RESULT C-OPEN-REFUSED"));
+    }
+    {   /* creator's pattern missing: no GPU work */
+        World w = c0; w.creator_pattern = 0; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMmCw")); ASSERT(has_line("RESULT C-NOT-SAME-OBJECT")); ASSERT(n_gpu == 0); ASSERT(maps_alive == 0);
+    }
+    {   /* 0x33 refused */
+        World w = c0; w.map33_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGmCw")); ASSERT(has_line("RESULT C-GPU-PROT-REFUSED")); ASSERT(n_gpu == 0);
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+    }
+    {   /* own block refused */
+        World w = c0; w.own_rc = (int)0x8002000c; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAgmCw")); ASSERT(has_line("RESULT C-NO-OWN-MEM")); ASSERT(n_gpu == 0);
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+    }
+    {   /* the GPU read stale data: read fails, write is fine; everything released */
+        World w = c0; w.gpu_mode = 3; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAXagmCw")); ASSERT(has_line("RESULT C-GPU-READ-FAIL")); ASSERT(!has_line("C-GPU-RW-OK"));
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0); ASSERT(n_own_free == 1);
+    }
+    {   /* the GPU writes never reached the pool */
+        World w = c0; w.gpu_mode = 4; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAXagmCw")); ASSERT(has_line("GPU read: ")); ASSERT(has_line("RESULT C-GPU-WRITE-FAIL"));
+        ASSERT(!has_line("C-GPU-RW-OK")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+    }
+    {   /* no label in time: keep the views, the fd and the own block (the GPU may still write there) */
+        World w = c0; w.gpu_mode = 1; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAXw")); ASSERT(has_line("RESULT C-GPU-TIMEOUT"));
+        ASSERT(maps_alive == 2); ASSERT(fd_open == 1); ASSERT(n_own_free == 0); ASSERT(mark_is(1, "/physhm-c.done"));
+        int c = n_calls; for (uint32_t f = 2000; f < 9000; f++) ph_tick(&OPS, f); ASSERT(n_calls == c);
+    }
+    {   /* submit error: the same, an ambiguous failure may leave work in the ring */
+        World w = c0; w.gpu_mode = 2; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGAXw")); ASSERT(has_line("RESULT C-GPU-SUBMIT-FAIL")); ASSERT(maps_alive == 2);
+        ASSERT(n_own_free == 0);
+    }
+    {   /* the game pays for the mappings: GPU worked, path closed */
+        World w = c0; w.map_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(has_line("RESULT C-GAME-PAYS 32")); ASSERT(!has_line("C-GPU-RW-OK"));
+    }
+    {   /* noise: unclear */
+        World w = c0; w.noise = 0x14000; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(has_line("RESULT C-UNCLEAR 32"));
+    }
+
     if (g_fail) { printf("physhm probe tests: FAILED\n"); exit(1); }
     printf("physhm probe tests: all passed\n");
     return 0;
@@ -578,8 +803,17 @@ def static_checks():
     code = re.sub(r"//[^\n]*", "", PH_H)
     code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
     for bad in ("/dev/dmem", "fork", "SetGameDirectMemoryLimit", "EnableDmemAliasing", "ProtectDirectMemoryForPID",
-                "sceGnm", "Submit", "MapDirectMemory", "AllocateDirectMemory", "budget"):
+                "sceGnm", "Submit", "MapDirectMemory", "AllocateDirectMemory", "budget", "MAP_FIXED"):
         assert bad not in code, f"physhm_probe.h must not use {bad}"
+    # stage C: the only GPU submission goes through main.c vout_submit_dcb (the original sceGnmSubmitCommandBuffers),
+    # once, inside ph_ps4_gpu_run; the core never submits by itself
+    assert code.count("vout_submit_dcb(") == 2, "one declaration + one call"
+    gpu = between(code, "static int ph_ps4_gpu_run(", "\n}\n")
+    assert "vout_submit_dcb(dcb, ndw)" in gpu
+    assert "vout_submit_dcb" not in CORE and "gpu_run(" in CORE
+    assert CORE.count("o->gpu_run(") == 1, "one dispatch per run"
+    assert "#include \"physhm_shader.h\"" in PH_H
+    assert re.search(r"static int32_t vout_submit_dcb\(uint32_t \*mine, uint32_t n_dwords\)", MAIN_C)
     nums = set(int(n) for n in re.findall(r"ph_syscall\(\s*(\d+)", code))
     assert nums and nums <= {20, 629, 630}, f"raw syscalls {nums}"
     assert re.search(r"#define\s+PH_MAP_SHARED\s+0x1\b", PH_H), "MAP_SHARED only, no MAP_FIXED"
@@ -600,17 +834,31 @@ def static_checks():
     assert len(hrefs) == 5, hrefs
 
 
+def shader_check(cfg):
+    """physhm_shader.h must be what gen_shaders.py makes of physhm_shaders/phc.ll (skipped without llc)."""
+    llc = cfg.get("llc_gfx700") or cfg.get("llc")
+    if not llc or not pathlib.Path(llc).exists():
+        print("physhm shader check skipped (no llc)")
+        return
+    out = pathlib.Path(tempfile.mkdtemp(prefix="physhm_sh_")) / "physhm_shader.h"
+    subprocess.run([cfg["python"], "-I", str(ROOT / "classic" / "gen_shaders.py"), llc, str(ROOT / "classic" / "physhm_shaders"),
+                    str(out)], check=True, capture_output=True)
+    assert out.read_text(encoding="utf-8") == PH_SHADER_H.replace("\r\n", "\n"), "physhm_shader.h is stale: regenerate it"
+    print("physhm shader check: physhm_shader.h matches phc.ll")
+
+
 def main():
     static_checks()
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     out = pathlib.Path(tempfile.mkdtemp(prefix="physhm_test_"))
     src = out / "t.c"
-    src.write_text(PRELUDE + CORE + FAKES + TESTS, encoding="utf-8")
+    src.write_text(PRELUDE + PH_SHADER_H.replace("#pragma once", "") + CORE + FAKES + TESTS, encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     bc = out / "t.bc"
     subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-Wall", "-Wextra", "-Werror",
                     "-Wno-format", "-fno-builtin", "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
     subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], check=True)
+    shader_check(cfg)
 
 
 if __name__ == "__main__":

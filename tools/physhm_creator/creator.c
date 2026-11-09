@@ -16,6 +16,14 @@
 // physhm-b.done (120 s) -> munmap, close, remove the ready file -> return. Log: /data/bb_probe/physhm-creator.txt.
 // Never: /dev/dmem, fork, budget calls, GPU work, MAP_FIXED. No globals that need an initializer (no relocations):
 // production calls pc_raw directly, so the .bin runs with its entry at file offset 0 and an empty .rela.dyn / no GOT.
+//
+// Stage C (go flag /data/bb_probe/physhm-c.go, checked before the stage B flag; its text = target MB, default 32):
+// stale physhm-c.* markers and the stale name go -> physhm_open("/vcfg-phc", 0xa02, 0666, type 3) -> size ladder
+// 4, 8, 16, 24, 32 MB, never above the target: each step unmaps the previous view, ftruncates to the new size, maps it
+// 0x03 and writes "VCFGPHC1" ^ page into every 16 KB page. The first refused step is undone (ftruncate back to the last
+// good size, map it again, pattern again) and the largest good size is kept; if even 4 MB fails: RESULT
+// CREATOR-NO-POOL. physhm-c.ready ("vcfg-phc 1", name, size in bytes, pid) -> wait for physhm-c.attached (600 s) ->
+// unlink the name -> wait for physhm-c.done for the whole game session (30 min) -> munmap, close, remove ready.
 
 #ifndef PC_HOST_TEST
 typedef long int64_t;
@@ -49,6 +57,12 @@ static int64_t pc_raw(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
 #define PC_NAME "/vcfg-phb"
 #define PC_DIR "/data/bb_probe"
 #define PC_GO PC_DIR "/physhm-b.go"    /* owner's confirmation (after whereami) that this is a standalone process */
+#define PC_C_GO PC_DIR "/physhm-c.go"  /* stage C: the same confirmation; its text is the target size in MB */
+#define PC_C_NAME "/vcfg-phc"
+#define PC_C_PAT 0x5643464750484331ull /* "VCFGPHC1" */
+#define PC_C_MB_DEF 32
+#define PC_C_MB_MAX 32
+#define PC_C_DONE_TICKS 18000         /* x 100 ms = 30 min: the creator lives for the whole game session */
 
 typedef struct {
     int64_t logfd;
@@ -110,6 +124,142 @@ static int64_t pc_wait(const char *path, int64_t ticks)
     return pc_exists(path) ? ticks : -1;
 }
 
+// Stage C ladder step k (0..4): 4, 8, 16, 24, 32 MB. Computed, no table (no relocation).
+static int64_t pc_c_step_mb(int k) { return k < 3 ? (int64_t)4 << k : 24 + 8 * (int64_t)(k - 3); }
+
+// Target MB from the go flag text: first decimal number; none -> 32; above 32 -> 32; below 4 -> 0 (no step fits).
+static int64_t pc_c_target(PcCtx *c)
+{
+    int e = 0;
+    char b[32];
+    int64_t n = 0;
+    int64_t fd = PC_SYS(5, PC_C_GO, 0, 0, 0, 0, 0, &e);
+    if (fd >= 0) { n = PC_SYS(3, fd, b, (int64_t)sizeof(b) - 1, 0, 0, 0, &e); PC_SYS(6, fd, 0, 0, 0, 0, 0, &e); }
+    if (n < 0) n = 0;
+    int64_t v = 0, digits = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (b[i] >= '0' && b[i] <= '9') { if (v < 100000) v = v * 10 + (b[i] - '0'); digits++; }
+        else if (digits) break;
+    }
+    if (!digits) v = PC_C_MB_DEF;
+    pc_s(c, "stage C target "); pc_d(c, v); pc_s(c, " MB"); pc_s(c, digits ? " (go flag)" : " (default)");
+    if (v > PC_C_MB_MAX) { v = PC_C_MB_MAX; pc_s(c, ", capped to 32"); }
+    pc_end(c);
+    return v < 4 ? 0 : v;
+}
+
+static void pc_c_touch(PcCtx *c, int64_t va, int64_t size)
+{
+    volatile uint64_t *w = (volatile uint64_t *)(intptr_t)va;
+    for (uint64_t i = 0; i < (uint64_t)size / PC_PAGE; i++) w[i * (PC_PAGE / 8)] = PC_C_PAT ^ i;
+    pc_s(c, "pattern written: "); pc_d(c, size / PC_PAGE); pc_s(c, " pages"); pc_end(c);
+}
+
+static int pc_stage_c(PcCtx *c, int64_t pid)
+{
+    int e = 0;
+    int64_t r;
+    int64_t target = pc_c_target(c);
+    if (!target) {
+        pc_s(c, "RESULT CREATOR-NO-POOL (target below the 4 MB step; nothing was taken) exit 5"); pc_end(c);
+        return 5;
+    }
+    r = PC_SYS(10, PC_DIR "/physhm-c.ready", 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "unlink stale physhm-c.ready", r, e);
+    r = PC_SYS(10, PC_DIR "/physhm-c.attached", 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "unlink stale physhm-c.attached", r, e);
+    r = PC_SYS(10, PC_DIR "/physhm-c.done", 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "unlink stale physhm-c.done", r, e);
+    r = PC_SYS(630, PC_C_NAME, 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "physhm_unlink stale " PC_C_NAME " (630)", r, e);
+    int64_t fd = PC_SYS(629, PC_C_NAME, 0x0a02, 0666, 3, 0, 0, &e);
+    pc_rc(c, "physhm_open " PC_C_NAME " 0xa02 0666 type 3 (629)", fd, e);
+    if (fd < 0) { pc_s(c, "RESULT CREATOR-FAILED at physhm_open exit 1"); pc_end(c); return 1; }
+    int linked = 1;
+    int64_t va = 0, kept = 0;
+    const char *fail = 0;
+    for (int k = 0; k < 5 && pc_c_step_mb(k) <= target; k++) {
+        int64_t mb = pc_c_step_mb(k), size = mb << 20;
+        if (va) {   // the previous view goes first: the object is resized with no live mapping
+            r = PC_SYS(73, va, kept, 0, 0, 0, 0, &e);
+            pc_rc(c, "munmap previous view (73)", r, e);
+            if (r < 0) { fail = "munmap before resize"; goto failed; }
+            va = 0;
+        }
+        r = PC_SYS(480, fd, size, 0, 0, 0, 0, &e);
+        pc_s(c, "step "); pc_d(c, mb); pc_s(c, " MB: "); pc_rc(c, "ftruncate (480)", r, e);
+        int64_t nv = -1;
+        if (r >= 0) {
+            nv = PC_SYS(477, 0, size, 0x03, 0x1, fd, 0, &e);
+            pc_s(c, "step "); pc_d(c, mb); pc_s(c, " MB: mmap prot 0x03 MAP_SHARED (477) -> "); pc_x(c, (uint64_t)nv);
+            pc_s(c, " errno "); pc_d(c, e); pc_end(c);
+            if (nv == 0) nv = -1;
+        }
+        if (nv == -1) {   // this step is refused: back to the last good size, mapped and patterned again
+            pc_s(c, "step "); pc_d(c, mb); pc_s(c, " MB refused: keep "); pc_d(c, kept >> 20); pc_s(c, " MB"); pc_end(c);
+            if (!kept) break;
+            r = PC_SYS(480, fd, kept, 0, 0, 0, 0, &e);
+            pc_rc(c, "ftruncate back to the kept size (480)", r, e);
+            if (r < 0) { fail = "ftruncate back"; goto failed; }
+            va = PC_SYS(477, 0, kept, 0x03, 0x1, fd, 0, &e);
+            pc_s(c, "mmap the kept size again (477) -> "); pc_x(c, (uint64_t)va); pc_s(c, " errno "); pc_d(c, e); pc_end(c);
+            if (va == -1 || va == 0) { va = 0; fail = "mmap of the kept size"; goto failed; }
+            pc_c_touch(c, va, kept);
+            break;
+        }
+        va = nv;
+        kept = size;
+        pc_c_touch(c, va, kept);
+    }
+    if (!kept) {
+        r = PC_SYS(630, PC_C_NAME, 0, 0, 0, 0, 0, &e); pc_rc(c, "physhm_unlink " PC_C_NAME " (630)", r, e);
+        r = PC_SYS(6, fd, 0, 0, 0, 0, 0, &e); pc_rc(c, "close physhm fd (6)", r, e);
+        pc_s(c, "RESULT CREATOR-NO-POOL (even 4 MB was refused) exit 5"); pc_end(c);
+        return 5;
+    }
+    {
+        int64_t rf = PC_SYS(5, PC_DIR "/physhm-c.ready", 0x601, 0666, 0, 0, 0, &e);
+        PcCtx t;
+        t.logfd = -1; t.n = 0;
+        pc_s(&t, "vcfg-phc 1\nname " PC_C_NAME "\nsize "); pc_d(&t, kept); pc_s(&t, "\npid "); pc_d(&t, pid); pc_s(&t, "\n");
+        if (rf >= 0) { PC_SYS(4, rf, t.line, t.n, 0, 0, 0, &e); PC_SYS(6, rf, 0, 0, 0, 0, 0, &e); }
+        pc_rc(c, "ready file written (open)", rf, rf < 0 ? e : 0);
+        pc_s(c, "pool kept: "); pc_d(c, kept >> 20); pc_s(c, " MB"); pc_end(c);
+    }
+    int code;
+    int64_t waited = pc_wait(PC_DIR "/physhm-c.attached", PC_ATTACH_TICKS);
+    if (waited < 0) {
+        pc_s(c, "no attached marker in 600 s"); pc_end(c);
+        code = 2;
+    } else {
+        pc_s(c, "game attached after "); pc_d(c, waited * 100); pc_s(c, " ms"); pc_end(c);
+        r = PC_SYS(630, PC_C_NAME, 0, 0, 0, 0, 0, &e);
+        pc_rc(c, "physhm_unlink " PC_C_NAME " after attach (630)", r, e);
+        linked = 0;
+        int64_t d = pc_wait(PC_DIR "/physhm-c.done", PC_C_DONE_TICKS);
+        if (d < 0) { pc_s(c, "no done marker in 30 min after attach"); pc_end(c); code = 3; }
+        else { pc_s(c, "game done after "); pc_d(c, d * 100); pc_s(c, " ms more"); pc_end(c); code = 0; }
+    }
+    if (linked) { r = PC_SYS(630, PC_C_NAME, 0, 0, 0, 0, 0, &e); pc_rc(c, "physhm_unlink " PC_C_NAME " (630)", r, e); }
+    r = PC_SYS(73, va, kept, 0, 0, 0, 0, &e);
+    pc_rc(c, "munmap (73)", r, e);
+    r = PC_SYS(6, fd, 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "close physhm fd (6)", r, e);
+    r = PC_SYS(10, PC_DIR "/physhm-c.ready", 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "unlink physhm-c.ready", r, e);
+    pc_s(c, code == 0 ? "RESULT CREATOR-OK " : (code == 2 ? "RESULT CREATOR-NO-GAME " : "RESULT CREATOR-NO-DONE "));
+    pc_d(c, kept >> 20); pc_s(c, " MB exit "); pc_d(c, code); pc_end(c);
+    return code;
+
+failed:
+    if (linked) { r = PC_SYS(630, PC_C_NAME, 0, 0, 0, 0, 0, &e); pc_rc(c, "physhm_unlink " PC_C_NAME " (630)", r, e); }
+    if (va) { r = PC_SYS(73, va, kept, 0, 0, 0, 0, &e); pc_rc(c, "munmap (73)", r, e); }
+    r = PC_SYS(6, fd, 0, 0, 0, 0, 0, &e);
+    pc_rc(c, "close physhm fd (6)", r, e);
+    pc_s(c, "RESULT CREATOR-FAILED at "); pc_s(c, fail); pc_s(c, " exit 1"); pc_end(c);
+    return 1;
+}
+
 #ifdef PC_HOST_TEST
 static int pc_main(const PcOps *o)
 {
@@ -125,13 +275,21 @@ static int pc_main(void)
     c->n = 0;
     int64_t pid = PC_SYS(20, 0, 0, 0, 0, 0, 0, &e);
     int64_t ppid = PC_SYS(39, 0, 0, 0, 0, 0, 0, &e);
-    pc_s(c, "CREATOR start pid "); pc_d(c, pid); pc_s(c, " ppid "); pc_d(c, ppid);
-    pc_s(c, " name " PC_NAME " size "); pc_x(c, PC_SIZE); pc_end(c);
+    pc_s(c, "CREATOR start pid "); pc_d(c, pid); pc_s(c, " ppid "); pc_d(c, ppid); pc_end(c);
+
+    // Stage C first: its go flag is the owner's confirmation too (a stage B flag may still lie around).
+    if (pc_exists(PC_C_GO)) {
+        int code = pc_stage_c(c, pid);
+        if (c->logfd >= 0) PC_SYS(6, c->logfd, 0, 0, 0, 0, 0, &e);
+        return code;
+    }
+    pc_s(c, "stage B: name " PC_NAME " size "); pc_x(c, PC_SIZE); pc_end(c);
 
     // Task 4: run the full flow only when the owner has confirmed (with whereami) a standalone process.
     if (!pc_exists(PC_GO)) {
-        pc_s(c, "RESULT CREATOR-REFUSED (no " PC_GO "; this build never exits, so it cannot risk a host process. "
-                "Run whereami.bin first; if it is a separate process, create the go flag, else discuss) exit 4");
+        pc_s(c, "RESULT CREATOR-REFUSED (no " PC_C_GO " or " PC_GO "; this build never exits, so it cannot risk a "
+                "host process. Run whereami.bin first; if it is a separate process, create a go flag, else discuss) "
+                "exit 4");
         pc_end(c);
         if (c->logfd >= 0) PC_SYS(6, c->logfd, 0, 0, 0, 0, 0, &e);
         return 4;

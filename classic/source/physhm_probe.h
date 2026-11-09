@@ -10,6 +10,11 @@
 // The core below talks to the kernel only through PhOps, so tools/tests/test_physhm_probe.py runs it on a PC.
 // Idea only (no code taken): PS5 measurements in a GPL-3.0 project, see E:\ngfg\work\swarm\shm_gpu\SHM_GPU.txt 1.3, 5.
 #pragma once
+// Stage C (flag token "stage=c"): the creator's pool of 4..32 MB, CPU check, then one real GPU dispatch through the
+// plugin's own submit path (vout_submit_dcb = the original sceGnmSubmitCommandBuffers, as the decoupled-flip FG uses)
+// with the classic label fence (EOP write + CPU poll), see ph_run_c. Shader: classic/physhm_shaders/phc.ll, compiled by
+// classic/gen_shaders.py into physhm_shader.h (committed, like shaders.h).
+#include "physhm_shader.h"
 
 /* physhm core */
 #define PH_FRAME 150u
@@ -40,6 +45,21 @@ typedef struct {
 #define PH_B_WAIT 3600u                  /* frames after PH_FRAME to wait for the ready file (~2 min at 30 fps) */
 #define PH_B_DIR "/data/bb_probe"
 #define PH_FD_SCAN 1024             /* fd numbers checked (read-only) before the sweep */
+// Stage C: the creator (tools/physhm_creator/creator.c, go flag physhm-c.go) keeps the largest of 4/8/16/24/32 MB it
+// could size, map and touch, and names it in physhm-c.ready ("size <bytes>").
+#define PH_C_NAME "/vcfg-phc"
+#define PH_C_PAT 0x5643464750484331ull   /* "VCFGPHC1" ^ page, written by the creator */
+#define PH_C_NEW 0x50484332u             /* the GPU writes PH_C_NEW ^ dword index over the whole pool */
+#define PH_C_WAIT 9000u                  /* frames after PH_FRAME to wait for the ready file (~5 min at 30 fps) */
+#define PH_C_MB_MAX 32u
+#define PH_C_OWN 0x8000u                 /* plugin-owned block: shader, DCB, label, results */
+#define PH_C_O_CODE 0x0u
+#define PH_C_O_DCB 0x400u
+#define PH_C_O_LABEL 0x800u
+#define PH_C_O_OUT 0x1000u               /* out[0] sum, out[1] threads, out[16 + 2 * page + k] the page's first dwords */
+#define PH_C_GPU_MS 3000u                /* label poll limit; past it nothing the GPU may still write is freed */
+#define PH_C_SEQ 0x50480001u
+#define PH_PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 static const PhTry k_ph_try[PH_NTRY] = {
     { 0, 0, 0, 0x0a02, 0600, 0x0c, "PS5 10.01 exact" },
     { 0, 0, 0, 0x0a02, 0600, 3, "PS5 Sisr game-side type 3" },
@@ -84,6 +104,12 @@ typedef struct {
     int (*fd_used)(int fd);                                                /* read-only: 0 = no open fd there */
     int (*read_text)(const char *path, char *buf, int n);                  /* stage B handshake: bytes, < 0 none */
     int (*write_text)(const char *path, const char *text);
+    /* stage C */
+    int (*own_alloc)(uint64_t len, void **va);   /* plugin-owned CPU+GPU memory (prot 0x33): 0 or SCE error */
+    int (*own_free)(void *va, uint64_t len);
+    void (*cache_flush)(const volatile void *va, uint64_t len);   /* CPU cache lines written back + invalidated */
+    /* submit ndw dwords and poll *label for seq up to timeout_ms: 0 done, 1 timeout, else the submit's error code */
+    int (*gpu_run)(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms);
 } PhOps;
 
 enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
@@ -98,6 +124,7 @@ static PhResult g_ph_res;
 static char g_ph_title[16];
 static int g_ph_stage_b = 0;      // flag token "stage=b": open the creator's object instead of creating one
 static uint32_t g_ph_b_next = 0;  // next frame to look for the creator's ready file
+static int g_ph_stage_c = 0;      // flag token "stage=c": the creator's 4..32 MB pool + one GPU read/write dispatch
 
 static void ph_reset_state(void)
 {
@@ -107,6 +134,7 @@ static void ph_reset_state(void)
     g_ph_title[0] = 0;
     g_ph_stage_b = 0;
     g_ph_b_next = 0;
+    g_ph_stage_c = 0;
 }
 
 static void ph_log(const PhOps *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -176,8 +204,13 @@ static void ph_init(const PhOps *o, const char *title)
     for (; title[i] && i < (int)sizeof(g_ph_title) - 1; i++) g_ph_title[i] = title[i];
     g_ph_title[i] = 0;
     g_ph_on = 1;
-    g_ph_stage_b = ph_token(body, "stage=b");
-    if (g_ph_stage_b)
+    g_ph_stage_c = ph_token(body, "stage=c");
+    g_ph_stage_b = !g_ph_stage_c && ph_token(body, "stage=b");
+    if (g_ph_stage_c)
+        ph_log(o, "physhm probe armed: title %s, stage C: from frame %u the io thread waits up to %u frames for the "
+                  "creator's ready file, then opens its pool once, checks it on the CPU and runs one GPU read/write "
+                  "dispatch", g_ph_title, PH_FRAME, PH_C_WAIT);
+    else if (g_ph_stage_b)
         ph_log(o, "physhm probe armed: title %s, stage B: from frame %u the io thread waits up to %u frames for the "
                   "creator's ready file, then opens its object once", g_ph_title, PH_FRAME, PH_B_WAIT);
     else
@@ -537,9 +570,272 @@ close_b:
     }
 }
 
+// ---- stage C ----
+static const char *const k_ph_c_step[9] = { "before", "after open + unlink", "after mmap 0x03", "after the CPU check",
+                                            "after mmap 0x33", "after the own block", "after the GPU dispatch",
+                                            "after the CPU verify", "after release" };
+static void ph_point_c(const PhOps *o, int k)
+{
+    PhResult *r = &g_ph_res;
+    r->flex[k] = o->flex_av();
+    r->dm[k] = o->dm_av();
+    ph_log(o, "STEP C%d %s: flex_av 0x%llx (%+lld KB vs before) dm_free 0x%llx (%+lld KB vs before)", k, k_ph_c_step[k],
+           (long long)r->flex[k], (long long)(r->flex[k] - r->flex[0]) / 1024, (long long)r->dm[k],
+           (long long)(r->dm[k] - r->dm[0]) / 1024);
+}
+
+// "size <bytes>" of the ready file: 4, 8, 16, 24 or 32 MB, else 0.
+static uint64_t ph_c_ready_size(const char *t)
+{
+    for (int i = 0; t[i]; i++) {
+        if ((i == 0 || t[i - 1] == '\n') && t[i] == 's' && t[i + 1] == 'i' && t[i + 2] == 'z' && t[i + 3] == 'e' &&
+            t[i + 4] == ' ') {
+            uint64_t v = 0;
+            int j = i + 5, n = 0;
+            while (t[j] >= '0' && t[j] <= '9' && n < 12) { v = v * 10u + (uint64_t)(t[j] - '0'); j++; n++; }
+            if (!n || (t[j] != '\n' && t[j] != 0)) return 0;
+            uint64_t mb = v >> 20;
+            if ((v & 0xFFFFFu) || !(mb == 4 || mb == 8 || mb == 16 || mb == 24 || mb == 32)) return 0;
+            return v;
+        }
+    }
+    return 0;
+}
+
+// One dispatch: group g = 16 KB page g of the pool (phc.ll). User data: V# pool (the 0x33 view), V# out (own block).
+// Packets as the classic build_dcb: SET_SH_REG, DISPATCH_DIRECT, EOP label write (cache flush + 32-bit seq), WAIT_REG_MEM
+// on it, SURFACE_SYNC; one SURFACE_SYNC before the dispatch so no stale line of the pool is read.
+static uint32_t ph_c_dcb(uint32_t *p0, uint64_t code, uint64_t pool, uint32_t pool_sz, uint64_t out, uint32_t out_sz,
+                         uint64_t lbl, uint32_t seq)
+{
+    uint32_t *p = p0;
+    uint32_t vs[8] = { (uint32_t)pool, (uint32_t)(pool >> 32) & 0xFFFFu, pool_sz, 0x00027FACu,
+                       (uint32_t)out, (uint32_t)(out >> 32) & 0xFFFFu, out_sz, 0x00027FACu };
+    *p++ = PH_PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
+    *p++ = PH_PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(code >> 8); *p++ = (uint32_t)(code >> 40);
+    *p++ = PH_PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = PHC_RSRC1; *p++ = PHC_RSRC2;
+    *p++ = PH_PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
+    *p++ = PH_PKT3(0x76, 9, 1); *p++ = 0x240; for (int i = 0; i < 8; i++) *p++ = vs[i];
+    *p++ = PH_PKT3(0x15, 4, 1); *p++ = pool_sz / PH_PAGE; *p++ = 1; *p++ = 1; *p++ = 1;
+    *p++ = PH_PKT3(0x47, 5, 0); *p++ = 0x00000528u; *p++ = (uint32_t)lbl; *p++ = 0x40000000u | ((uint32_t)(lbl >> 32) & 0xFFFFu);
+    *p++ = seq; *p++ = 0;
+    *p++ = PH_PKT3(0x3C, 6, 0); *p++ = 0x13; *p++ = (uint32_t)lbl; *p++ = (uint32_t)(lbl >> 32); *p++ = seq;
+    *p++ = 0xFFFFFFFFu; *p++ = 0x0A;
+    *p++ = PH_PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
+    return (uint32_t)(p - p0);
+}
+
+// Stage C: open the creator's pool by name (no O_CREAT, never sized here), check it on the CPU, then one GPU dispatch
+// reads all of it (checksum + the creator's per-page words into the own block) and writes a new pattern over all of it.
+// Runs on the io thread, once. Any failure: release everything and stop; the game runs on. Only a GPU that has not
+// answered (timeout / ambiguous submit error) keeps the views, the fd and the own block for the rest of the session.
+static void ph_run_c(const PhOps *o, uint32_t flips, uint64_t size)
+{
+    PhResult *r = &g_ph_res;
+    const char *att = PH_B_DIR "/physhm-c.attached", *done = PH_B_DIR "/physhm-c.done";
+    const uint32_t pages = (uint32_t)(size / PH_PAGE), mb = (uint32_t)(size >> 20);
+    ph_log(o, "START stage C title %s frame %u: open %s (629 O_RDWR, mode 0, type 3), creator size 0x%llx (%u MB, %u pages)",
+           g_ph_title, flips, PH_C_NAME, (unsigned long long)size, mb, pages);
+    ph_point_c(o, 0);
+    static uint8_t used[PH_FD_SCAN];
+    int nused = 0;
+    for (int i = 0; i < PH_FD_SCAN; i++) { used[i] = (uint8_t)(o->fd_used(i) != 0); nused += used[i]; }
+    ph_log(o, "fd numbers 0..%d in use before open: %d", PH_FD_SCAN - 1, nused);
+    int err = 0;
+    long fdl = o->sys_open(PH_C_NAME, 0x2, 0, 3, &err);
+    ph_log(o, "physhm_open (syscall 629) %s O_RDWR 0 3 -> %ld errno %d", PH_C_NAME, fdl, err);
+    if (fdl < 0) {
+        o->write_text(done, "open refused\n");
+        ph_log(o, "RESULT C-OPEN-REFUSED errno %d", err);
+        return;
+    }
+    int fd = (int)fdl;
+    {
+        int64_t sz = -1;
+        int mode = 0;
+        int src = o->fstat_fd(fd, &sz, &mode);
+        int ft = mode & PH_S_IFMT, was_free = fd >= 0 && fd < PH_FD_SCAN && !used[fd];
+        ph_log(o, "fstat(fd %d) -> 0x%08x mode 0%o size %lld; fd %s before open", fd, (unsigned)src, (unsigned)mode,
+               (long long)sz, was_free ? "was free" : "was IN USE");
+        int sz_ok = sz == (int64_t)size || sz == (int64_t)pages;   // bytes, or 16 KB pages as on the console (stage B)
+        if (src == 0 && sz_ok) ph_log(o, "size unit: %s", sz == (int64_t)size ? "bytes" : "16K pages");
+        if (src != 0 || !sz_ok || ft == PH_S_IFDIR || (ft == PH_S_IFREG && !was_free)) {
+            o->write_text(done, "not the creator's object\n");
+            ph_log(o, "RESULT NOT-PHYSHM-FD (fd %d is not the creator's %u MB pool: not touched, not closed)", fd, mb);
+            return;
+        }
+    }
+    {
+        long ur = o->sys_unlink(PH_C_NAME, &err);
+        ph_log(o, "physhm_unlink (syscall 630) %s right after open -> %ld errno %d (ENOENT 2 = the creator was first)",
+               PH_C_NAME, ur, err);
+    }
+    o->write_text(att, "attached\n");
+    ph_point_c(o, 1);
+    const char *stop = 0, *res = 0;
+    int keep = 0, rc;
+    void *va = 0, *vg = 0, *own = 0;
+    uint32_t sum = 0;
+    rc = o->map(size, PH_PROT_CPU, PH_MAP_SHARED, fd, &va);
+    ph_log(o, "mmap(NULL, 0x%llx, prot 0x03, MAP_SHARED, fd %d, 0) -> 0x%08x va %p", (unsigned long long)size, fd,
+           (unsigned)rc, va);
+    if (rc || !va) { va = 0; stop = "mmap 0x03"; res = "C-STOPPED"; goto release; }
+    ph_point_c(o, 2);
+    {
+        volatile uint64_t *w = (volatile uint64_t *)va;
+        volatile uint32_t *d = (volatile uint32_t *)va;
+        const unsigned step = PH_PAGE / 8u;
+        unsigned bad = 0;
+        o->cache_flush(va, size);
+        for (unsigned i = 0; i < pages; i++)
+            if (w[i * step] != (PH_C_PAT ^ i)) bad++;
+        for (uint64_t i = 0; i < size / 4u; i++) sum += d[i];
+        ph_log(o, "creator pattern: %u pages, %u wrong; CPU sum of all %llu dwords 0x%08x", pages, bad,
+               (unsigned long long)(size / 4u), sum);
+        ph_point_c(o, 3);
+        if (bad) { r->mismatch = 1; stop = "pattern"; res = "C-NOT-SAME-OBJECT"; goto release; }
+    }
+    rc = o->map(size, PH_PROT_GPU, PH_MAP_SHARED, fd, &vg);
+    ph_log(o, "mmap(NULL, 0x%llx, prot 0x33, MAP_SHARED, fd %d, 0) -> 0x%08x va %p", (unsigned long long)size, fd,
+           (unsigned)rc, vg);
+    r->gpu_rc = (rc || !vg) ? (rc ? rc : -1) : 0;
+    if (r->gpu_rc) { vg = 0; stop = "mmap 0x33"; res = "C-GPU-PROT-REFUSED"; goto release; }
+    ph_point_c(o, 4);
+    ph_vq(o, vg, "gpu");
+    {
+        uint64_t g = (uint64_t)(uintptr_t)vg;
+        if ((g & 0xFFu) || ((g + size - 1u) >> 48)) {   // mmap gives 16 KB alignment; a V# base must be below 2^48
+            ph_log(o, "0x33 view %p is not usable for a V# (alignment or above 48 bits)", vg);
+            stop = "GPU VA"; res = "C-GPU-VA-BAD"; goto release;
+        }
+    }
+    rc = o->own_alloc(PH_C_OWN, &own);
+    ph_log(o, "own block 0x%x prot 0x33 -> 0x%08x va %p", PH_C_OWN, (unsigned)rc, own);
+    if (rc || !own || ((uint64_t)(uintptr_t)own & 0xFFu) || (((uint64_t)(uintptr_t)own + PH_C_OWN - 1u) >> 48)) {
+        if (!rc && own) { o->own_free(own, PH_C_OWN); }
+        own = 0; stop = "own block"; res = "C-NO-OWN-MEM"; goto release;
+    }
+    ph_point_c(o, 5);
+    {
+        uint8_t *b = (uint8_t *)own;
+        for (uint32_t i = 0; i < PH_C_OWN; i++) b[i] = 0;
+        const uint32_t *code = phc_code;
+        uint32_t *cd = (uint32_t *)(b + PH_C_O_CODE);
+        for (uint32_t i = 0; i < PHC_NWORDS; i++) cd[i] = code[i];
+        volatile uint32_t *out = (volatile uint32_t *)(b + PH_C_O_OUT);
+        volatile uint32_t *label = (volatile uint32_t *)(b + PH_C_O_LABEL);
+        uint32_t out_sz = 64u + pages * 8u;
+        uint32_t *dcb = (uint32_t *)(b + PH_C_O_DCB);
+        uint32_t ndw = ph_c_dcb(dcb, (uint64_t)(uintptr_t)cd, (uint64_t)(uintptr_t)vg, (uint32_t)size,
+                                (uint64_t)(uintptr_t)out, out_sz, (uint64_t)(uintptr_t)label, PH_C_SEQ);
+        o->cache_flush(va, size);   // nothing of the pool may wait in a CPU cache while the GPU reads it
+        o->cache_flush(own, PH_C_OWN);
+        rc = o->gpu_run(dcb, ndw, label, PH_C_SEQ, PH_C_GPU_MS);
+        ph_log(o, "GPU dispatch: %u groups x 64 threads, %u dwords of commands -> %s rc 0x%08x label 0x%08x", pages, ndw,
+               rc == 0 ? "done" : (rc == 1 ? "TIMEOUT" : "SUBMIT FAILED"), (unsigned)rc, *label);
+        ph_point_c(o, 6);
+        if (rc) {
+            keep = 1;
+            stop = rc == 1 ? "GPU timeout" : "GPU submit";
+            res = rc == 1 ? "C-GPU-TIMEOUT" : "C-GPU-SUBMIT-FAIL";
+            goto release;
+        }
+        o->cache_flush(own, PH_C_OWN);
+        o->cache_flush(va, size);
+        uint32_t copy_bad = 0, wbad = 0;
+        for (uint32_t i = 0; i < pages; i++) {
+            uint64_t want = PH_C_PAT ^ i;
+            if (out[16u + 2u * i] != (uint32_t)want || out[17u + 2u * i] != (uint32_t)(want >> 32)) copy_bad++;
+        }
+        int read_ok = out[0] == sum && out[1] == pages * 64u && !copy_bad;
+        ph_log(o, "GPU read: sum 0x%08x (CPU 0x%08x), threads %u of %u, creator words wrong %u of %u -> %s", out[0], sum,
+               out[1], pages * 64u, copy_bad, pages, read_ok ? "OK" : "FAIL");
+        volatile uint32_t *d = (volatile uint32_t *)va;
+        uint32_t first_bad = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < (uint32_t)(size / 4u); i++)
+            if (d[i] != (PH_C_NEW ^ i)) { if (!wbad) first_bad = i; wbad++; }
+        ph_log(o, "GPU write: %u of %u dwords wrong (first at dword %u) -> %s", wbad, (uint32_t)(size / 4u),
+               wbad ? first_bad : 0u, wbad ? "FAIL" : "OK");
+        ph_point_c(o, 7);
+        if (!read_ok) { stop = "GPU read"; res = "C-GPU-READ-FAIL"; }
+        else if (wbad) { stop = "GPU write"; res = "C-GPU-WRITE-FAIL"; }
+    }
+release:
+    if (keep) {
+        o->write_text(done, "gpu did not answer\n");
+        ph_log(o, "the GPU may still use the pool and the own block: fd %d, both views and the own block are kept until "
+                  "the game exits (nothing freed under a live GPU job)", fd);
+        ph_log(o, "RESULT %s at %s", res, stop);
+        return;
+    }
+    {
+        int left = 0;
+        if (own) { rc = o->own_free(own, PH_C_OWN); ph_log(o, "own block freed -> 0x%08x", (unsigned)rc); }
+        if (vg) { rc = o->unmap(vg, size); ph_log(o, "munmap(0x33 view) -> 0x%08x", (unsigned)rc); if (rc) left = 1; }
+        if (va) { rc = o->unmap(va, size); ph_log(o, "munmap(0x03 view) -> 0x%08x", (unsigned)rc); if (rc) left = 1; }
+        if (left) {
+            o->write_text(done, "stopped\n");
+            ph_log(o, "a view is left mapped: fd %d kept until the game exits; RESULT C-STOPPED at munmap%s%s", fd,
+                   stop ? " after " : "", stop ? stop : "");
+            return;
+        }
+        rc = o->close_fd(fd);
+        ph_log(o, "close(fd %d) -> 0x%08x", fd, (unsigned)rc);
+        ph_point_c(o, 8);
+        o->write_text(done, "done\n");
+    }
+    if (stop) { ph_log(o, "RESULT %s at %s", res, stop); return; }
+    {
+        int64_t mf = 0, md = 0;
+        int bad = 0;
+        for (int k = 0; k <= 7; k++) {
+            if (r->flex[k] < 0 || r->dm[k] < 0) bad = 1;
+            if (r->flex[0] - r->flex[k] > mf) mf = r->flex[0] - r->flex[k];
+            if (r->dm[0] - r->dm[k] > md) md = r->dm[0] - r->dm[k];
+        }
+        int cf = ph_cls(mf), cd = ph_cls(md);
+        ph_log(o, "VERDICT C charge: game flex -%lld KB, game dm -%lld KB at most between open and the CPU verify "
+                  "(the own block is 0x%x)", (long long)mf / 1024, (long long)md / 1024, PH_C_OWN);
+        ph_log(o, "VERDICT C gpu: the dispatch read all %u MB of the creator's pool and wrote all of it", mb);
+        if (cf == 2 || cd == 2)
+            ph_log(o, "RESULT C-GAME-PAYS %u (GPU read/write worked, but the pool charged the game: path closed)", mb);
+        else if (bad || cf == 1 || cd == 1)
+            ph_log(o, "RESULT C-UNCLEAR %u (GPU read/write worked; the game changed its memory or a query failed)", mb);
+        else
+            ph_log(o, "RESULT C-GPU-RW-OK %u (GPU read and wrote the creator's %u MB; not in the game's flex/DM)", mb, mb);
+    }
+}
+
 static void ph_tick(const PhOps *o, uint32_t flips)
 {
     if (!g_ph_on || g_ph_res.ran || flips < PH_FRAME) return;
+    if (g_ph_stage_c) {
+        if (flips < g_ph_b_next) return;
+        g_ph_b_next = flips + 30u;   // about once a second
+        char rb[128];
+        int n = o->read_text(PH_B_DIR "/physhm-c.ready", rb, (int)sizeof(rb));
+        static const char head[] = "vcfg-phc 1\n";
+        int ready = n >= 11;
+        for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
+        if (!ready) {
+            if (flips >= PH_FRAME + PH_C_WAIT) {
+                g_ph_res.ran = 1;
+                ph_log(o, "RESULT C-NO-CREATOR (no ready file from the creator by frame %u; nothing was taken)", flips);
+            }
+            return;
+        }
+        if (n >= (int)sizeof(rb)) n = (int)sizeof(rb) - 1;
+        rb[n] = 0;
+        g_ph_res.ran = 1;
+        uint64_t size = ph_c_ready_size(rb);
+        if (!size) {
+            o->write_text(PH_B_DIR "/physhm-c.done", "bad ready file\n");
+            ph_log(o, "RESULT C-BAD-READY (the ready file names no size of 4/8/16/24/32 MB; nothing was taken)");
+            return;
+        }
+        ph_run_c(o, flips, size);
+        return;
+    }
     if (g_ph_stage_b) {
         if (flips < g_ph_b_next) return;
         g_ph_b_next = flips + 30u;   // about once a second
@@ -710,9 +1006,44 @@ static void ph_ps4_log(const char *msg)
     sceKernelClose(fd);
 }
 
+// Stage C. Own block: FlexibleMemory prot 0x33 like alloc_flex_gpu (g_own_alloc marks it as the plugin's own).
+static int ph_ps4_own_alloc(uint64_t len, void **va)
+{
+    *va = NULL;
+    g_own_alloc++;
+    int rc = sceKernelMapFlexibleMemory(va, (size_t)len, 0x33 /*PROT_CPU_RW | PROT_GPU_RW*/, 0);
+    g_own_alloc--;
+    return rc;
+}
+static int ph_ps4_own_free(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }
+static void ph_ps4_cache_flush(const volatile void *va, uint64_t len)
+{
+    __asm__ volatile("mfence" ::: "memory");
+    for (uint64_t a = (uint64_t)(uintptr_t)va & ~63ull, e = (uint64_t)(uintptr_t)va + len; a < e; a += 64u)
+        __asm__ volatile("clflush (%0)" : : "r"((const void *)(uintptr_t)a) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+// The plugin's own submit path (main.c): the original sceGnmSubmitCommandBuffers, one DCB, no CCB, on the game's
+// graphics ring, as the decoupled-flip frame generation submits its compute DCB. Defined after this header.
+static int32_t vout_submit_dcb(uint32_t *mine, uint32_t n_dwords);
+static int ph_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms)
+{
+    __asm__ volatile("mfence" ::: "memory");
+    int32_t rc = vout_submit_dcb(dcb, ndw);
+    if (rc != 0) return rc == 1 ? -1 : (int)rc;
+    uint64_t t0 = sceKernelGetProcessTime(), dl = t0 + (uint64_t)timeout_ms * 1000u;
+    while (*label != seq && sceKernelGetProcessTime() < dl) sceKernelUsleep(500);
+    if (*label != seq) return 1;
+    char m[64];
+    snprintf(m, sizeof(m), "GPU label seen after %llu us", (unsigned long long)(sceKernelGetProcessTime() - t0));
+    ph_ps4_log(m);
+    return 0;
+}
+
 static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
                                 ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log,
-                                ph_ps4_fstat, ph_ps4_fd_used, ph_ps4_read_text, ph_ps4_write_text };
+                                ph_ps4_fstat, ph_ps4_fd_used, ph_ps4_read_text, ph_ps4_write_text,
+                                ph_ps4_own_alloc, ph_ps4_own_free, ph_ps4_cache_flush, ph_ps4_gpu_run };
 
 // debug_hooks_install(), after mp_install(): reads the flag file only.
 static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }
