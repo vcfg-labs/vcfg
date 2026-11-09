@@ -35,7 +35,20 @@ Write-Host "reloc check: no R_X86_64_RELATIVE / GOT / .rela.dyn"
 Run "$ll/ld.lld.exe" @("$out/creator.o", '-o', "$out/physhm_creator.bin", '-m', 'elf_x86_64', '-e', '_start',
     '--oformat', 'binary', '-T', "$PSScriptRoot/raw.ld", '--build-id=none')
 
-foreach ($f in @("$out/physhm_creator.elf", "$out/physhm_creator.bin")) {
+# whereami (step 0): same own-code, relocation-free recipe; raw .bin only (entry at offset 0).
+Run "$ll/clang.exe" @('--target=x86_64-pc-freebsd12-elf', '-O1', '-fPIE', '-ffreestanding', '-fno-builtin', '-nostdlib',
+    '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror',
+    '-c', "$PSScriptRoot/whereami.c", '-o', "$out/whereami.o")
+Run "$ll/ld.lld.exe" @("$out/whereami.o", '-o', "$out/whereami.elf", '-m', 'elf_x86_64', '-pie', '--no-dynamic-linker',
+    '-static', '-e', '_start', '-z', 'max-page-size=0x4000', '--build-id=none')
+$relw = & "$ll/llvm-readelf.exe" @('-r', "$out/whereami.elf") 2>&1 | Out-String
+if ($relw -match 'R_X86_64_RELATIVE' -or $relw -match 'R_X86_64_GLOB_DAT' -or $relw -match 'R_X86_64_JUMP_SLOT') {
+    throw "whereami has runtime relocations:`n$relw"
+}
+Run "$ll/ld.lld.exe" @("$out/whereami.o", '-o', "$out/whereami.bin", '-m', 'elf_x86_64', '-e', '_start',
+    '--oformat', 'binary', '-T', "$PSScriptRoot/raw.ld", '--build-id=none')
+
+foreach ($f in @("$out/physhm_creator.elf", "$out/physhm_creator.bin", "$out/whereami.bin")) {
     $i = Get-Item $f
     Write-Host ("{0}  {1} bytes  SHA256 {2}" -f $i.Name, $i.Length, (Get-FileHash $f -Algorithm SHA256).Hash)
 }
