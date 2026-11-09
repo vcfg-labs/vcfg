@@ -150,8 +150,13 @@ typedef struct {
     int64_t peer_beat;
     uint32_t beat;
     int gpu_stuck, creator_left, checked2, late;
-    int64_t f0, d0, worst_f, worst_d;   /* before open; largest drop seen while holding (up to check 2: the verdict) */
+    int64_t f0, d0, worst_f, worst_d;   /* before open; largest drop seen while holding (information only) */
     int qbad;
+    /* the charge verdict looks only at short windows around our own events: open + both maps + the page touch (STEP D0
+       -> D5, a few ms), and in mode early the one heartbeat (~1 s) in which the creator left. A long session's drift is
+       the game's own loading (CUSA05571: 0x7100000 -> 0x5100000 -> 0x4d00000 with an 8 and a 32 MB pool alike). */
+    int64_t open_f, open_d, there_f, there_d, left_f, left_d;
+    int there_ok, left_ok;
 } PhD;
 static PhD g_ph_d;
 
@@ -1256,6 +1261,13 @@ static void ph_d_open(const PhOps *o, uint32_t flips, uint64_t size)
         o->write_text(PH_D_DIR "/physhm-d.attached", t);
     }
     ph_point_d(o, 5);
+    d->open_f = d->open_d = 0;
+    for (int k = 1; k <= 5; k++) {   // the open window: the largest drop at any step of open / map / touch / map
+        if (g_ph_res.flex[k] < 0 || g_ph_res.dm[k] < 0 || d->f0 < 0 || d->d0 < 0) { d->qbad = 1; continue; }
+        if (d->f0 - g_ph_res.flex[k] > d->open_f) d->open_f = d->f0 - g_ph_res.flex[k];
+        if (d->d0 - g_ph_res.dm[k] > d->open_d) d->open_d = d->d0 - g_ph_res.dm[k];
+    }
+    d->there_f = g_ph_res.flex[5]; d->there_d = g_ph_res.dm[5]; d->there_ok = d->there_f >= 0 && d->there_d >= 0;
     uint64_t now = o->now_us();
     d->t_hold = d->t_beat = d->t_sample = d->t_check1 = now;
     d->beat = 0;
@@ -1290,10 +1302,19 @@ static void ph_d_verdict(const PhOps *o, int g, uint32_t pb)
     PhD *d = &g_ph_d;
     const char *mode = d->early ? "EARLY" : "KEEP";
     uint32_t mb = (uint32_t)(d->size >> 20);
-    int cf = ph_d_cls(d->worst_f, d->size), cd = ph_d_cls(d->worst_d, d->size);
-    ph_log(o, "VERDICT D charge: game flex -%lld KB, game dm -%lld KB at most while holding (vs before open)%s; creator %s",
-           (long long)d->worst_f / 1024, (long long)d->worst_d / 1024, d->qbad ? ", a query failed" : "",
-           d->creator_left ? "left" : "still there");
+    int cf = ph_d_cls(d->open_f, d->size), cd = ph_d_cls(d->open_d, d->size);
+    if (d->early && d->creator_left && d->left_ok) {   // the second short window: the heartbeat in which the creator left
+        int lf = ph_d_cls(d->left_f, d->size), ld = ph_d_cls(d->left_d, d->size);
+        if (lf > cf) cf = lf;
+        if (ld > cd) cd = ld;
+    }
+    ph_log(o, "VERDICT D charge (short windows only): at open + map game flex -%lld KB, game dm -%lld KB; at the creator's "
+              "leaving flex -%lld KB, dm -%lld KB%s%s; creator %s", (long long)d->open_f / 1024, (long long)d->open_d / 1024,
+           (long long)d->left_f / 1024, (long long)d->left_d / 1024, d->left_ok ? "" : " (no such window)",
+           d->qbad ? ", a query failed" : "", d->creator_left ? "left" : "still there");
+    ph_log(o, "INFO long session: game flex -%lld KB, game dm -%lld KB at most while holding vs before open (information "
+              "only: the game's own allocations are in it, not a charge verdict)", (long long)d->worst_f / 1024,
+           (long long)d->worst_d / 1024);
     if (d->early && !d->creator_left)
         ph_log(o, "RESULT D-EARLY-CREATOR-STAYED %u (the creator did not leave: no early measurement)", mb);
     else if (pb)
@@ -1321,10 +1342,13 @@ static void ph_d_hold(const PhOps *o, uint64_t now)
         if (!d->creator_left) {
             char rb[32];
             int n = o->read_text(PH_D_DIR "/physhm-d.ready", rb, (int)sizeof(rb));
-            if (n < 10 || rb[0] != 'v') {
+            int64_t f = o->flex_av(), m = o->dm_av();   // every beat while the creator is there: the window of its leaving
+            if (n >= 10 && rb[0] == 'v') {
+                d->there_f = f; d->there_d = m; d->there_ok = f >= 0 && m >= 0;
+            } else {
                 d->creator_left = 1;
                 d->t_left = now;
-                int64_t f = o->flex_av(), m = o->dm_av();
+                if (d->there_ok && f >= 0 && m >= 0) { d->left_f = d->there_f - f; d->left_d = d->there_d - m; d->left_ok = 1; }
                 ph_log(o, "creator left (ready file gone) %llu ms after attach: flex_av 0x%llx (%+lld KB vs before open) "
                           "dm_free 0x%llx (%+lld KB)", (unsigned long long)((now - d->t_hold) / 1000u), (long long)f,
                        (long long)(f - d->f0) / 1024, (long long)m, (long long)(m - d->d0) / 1024);
@@ -1343,11 +1367,12 @@ static void ph_d_hold(const PhOps *o, uint64_t now)
         ph_log(o, "D SAMPLE +%llu s: flex_av 0x%llx (%+lld KB vs before open) dm_free 0x%llx (%+lld KB) creator %s beat %u",
                (unsigned long long)((now - d->t_hold) / 1000000u), (long long)f, (long long)(f - d->f0) / 1024,
                (long long)m, (long long)(m - d->d0) / 1024, d->creator_left ? "left" : "there", d->beat);
-        if (d->checked2 && !d->late && f >= 0 && m >= 0 &&
+        if (!d->late && f >= 0 && m >= 0 &&
             (ph_d_cls(d->f0 - f, d->size) == 2 || ph_d_cls(d->d0 - m, d->size) == 2)) {
-            d->late = 1;
-            ph_log(o, "RESULT D-LATE-GAME-PAYS %u (after check 2 the game's flex/DM fell by the pool size)",
-                   (uint32_t)(d->size >> 20));
+            d->late = 1;   // once; not a RESULT: the false D-KEEP-GAME-PAYS / D-LATE-GAME-PAYS of the first D runs
+            ph_log(o, "INFO long-session drift: the game's flex/DM is now lower than before open by half the %u MB pool or "
+                      "more (information only: the game's own allocations, e.g. a level load, are not told apart; the "
+                      "charge verdict uses the open + map window)", (uint32_t)(d->size >> 20));
         }
     }
     if (!d->checked2 && !d->gpu_stuck && now - d->t_check1 >= PH_D_CHECK2_US) {

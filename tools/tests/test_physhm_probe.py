@@ -1086,8 +1086,27 @@ int main(void) {
     {   /* a charge that comes after check 2 */
         World w = d0; w.late_pay_at = 2400; reset(w);
         drive("CUSA05571", 300 + 2600);
-        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32")); ASSERT(has_line("RESULT D-LATE-GAME-PAYS 32"));
-        ASSERT(count_lines("D-LATE-GAME-PAYS") == 1);
+        /* verdict fix: long-session drift is information, never a GAME-PAYS result */
+        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32")); ASSERT(!has_line("D-LATE-GAME-PAYS"));
+        ASSERT(!has_line("GAME-PAYS")); ASSERT(count_lines("INFO long-session drift") == 1);
+    }
+    {   /* verdict fix: the game's own 32 MB allocation while holding, BEFORE check 2 (the console's level load 10..20 s
+           after the open): was D-KEEP-GAME-PAYS, is OK-NOT-GAME + one information line */
+        World w = d0; w.late_pay_at = 700; reset(w);
+        drive("CUSA05571", 300 + 2600);
+        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32")); ASSERT(!has_line("GAME-PAYS"));
+        ASSERT(count_lines("INFO long-session drift") == 1);
+        ASSERT(has_line("INFO long session: game flex -32768 KB"));
+    }
+    {   /* verdict fix: a charge at our own map (the short open window) is still the game paying */
+        World w = d0; w.map_charge = 32 * MB; reset(w);
+        drive("CUSA05571", 300 + 2600);
+        ASSERT(has_line("RESULT D-KEEP-GAME-PAYS 32")); ASSERT(!has_line("OK-NOT-GAME"));
+    }
+    {   /* verdict fix, mode early: a drop long after the creator left is not its leaving */
+        World w = d0; w.early = 1; w.left_at = 305; w.late_pay_at = 900; reset(w);
+        drive("CUSA05571", 300 + 2600);
+        ASSERT(has_line("RESULT D-EARLY-OK-NOT-GAME 32")); ASSERT(!has_line("GAME-PAYS"));
     }
     {   /* check 1 stuck: held for the session (heartbeat goes on), no check 2 */
         World w = d0; w.gpu_mode = 1; reset(w);
