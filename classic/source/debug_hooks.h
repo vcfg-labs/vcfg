@@ -30,6 +30,7 @@ HOOK_INIT(sceKernelMapDirectMemory);
 HOOK_INIT(sceKernelMapNamedDirectMemory);
 
 #include "memprobe.h"   // read-only memory forensics, off unless /data/bb_probe/memprobe[_<TITLE>] exists
+#include "physhm_probe.h"   // physhm probe (stage A), off unless /data/bb_probe/physhm_probe lists the title
 
 static int g_dbg_hooks;
 static int g_dm_hooks;
@@ -42,6 +43,9 @@ static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (
 #ifndef MP_CALL
 #define MP_CALL(x) do { } while (0)   // memprobe.h not included (host replay harness)
 #endif
+#ifndef PH_CALL
+#define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
+#endif   // PH_CALL
 static volatile uint32_t g_dbg_releases __attribute__((unused));
 static volatile uint32_t g_dbg_batch_maps __attribute__((unused));
 static volatile uint32_t g_dbg_batch_fail __attribute__((unused));
@@ -2289,6 +2293,7 @@ static void debug_hooks_install(void)
     g_dm_hooks = 1;
     crash_load_modules();
     mp_install();
+    ph_install();   // reads /data/bb_probe/physhm_probe only; the probe itself runs later on the io thread
     // Hook libkernel DirectMemory / BatchMap / VirtualQuery entrypoints directly via their resolved PLT/GOT symbols
     // (on PS4 firmware 11.00+, sceKernelGetModuleList only enumerates user modules and omits libkernel.sprx).
     if (!g_main_dm_hooked &&
