@@ -1829,6 +1829,40 @@ static void mvw_invalid(void)
        (unsigned long long)a, hyp + 1 < nh ? "the next decode at the next scan" : "the last one, the address is banned",
        V.lost);
 }
+// gv_wide diagnostics (read only, never changes the frame): every target of the scanned frame that could hold motion
+// vectors (2 channels, or 4 x 16 bit, at least 1/4 of the display), with the reason each gate refuses it, and the depth
+// target the canvas would need (mv mode reads only a 1920x1080 Z32F / Z16 depth). First 20 scans, then every 10th.
+static void mvw_scan_log(const pm4_frame_t *f)
+{
+    if (P.scans > 20u && P.scans % 10u) return;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if (r->d.depth || !(r->nch == 2u || (r->nch == 4u && r->bpp == 8u))) continue;
+        if (4u * r->w < g_dw || 4u * r->h < g_dh) continue;
+        int score = -999;
+        for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == r->base) score = g_mvc[k].score;
+        const char *sr = r->d.fmt == 5u ? gvw_std_reason(0, r->d.fmt, r->d.num, r->w, r->h, score, g_dw, g_dh, MVFG_MIN_SCORE)
+                                        : "format";
+        int wr = gvw_eligible(0, r->d.fmt, r->d.num, r->w, r->h, r->flags, score, g_dw, g_dh);
+        lg("GVW scan %u cand %u: %010llx %s %s %ux%u pitch %u allocH %u tile %u bpp %u | draws %u zdraws %u, draws %u..%u, "
+           "passes %u..%u, flags %04x, sampled ps %u cs %u first@%u, ord %u | mv score %d | standard: %s | gv_wide: %s\n",
+           P.scans, n++, (unsigned long long)r->base, pm4_fmt_name(0, r->d.fmt), pm4_num_name(r->d.num), r->w, r->h,
+           r->d.pitch, r->d.alloc_h, r->d.tile, r->bpp, r->draws, r->zdraws, r->first_draw, r->last_draw, r->first_pass,
+           r->last_pass, r->flags, r->samp_ps, r->samp_cs, r->samp_draw, r->ordinal, score, *sr ? sr : "would take it",
+           gvw_reason(wr));
+    }
+    int bz = -1;
+    for (uint32_t i = 0; i < f->nrt; i++)
+        if (f->rt[i].d.depth && (bz < 0 || f->rt[i].zdraws > f->rt[bz].zdraws)) bz = (int)i;
+    if (bz >= 0) {
+        const pm4_rt_t *z = &f->rt[bz];
+        int ok = z->w == 1920u && z->h == 1080u && (z->d.fmt == 3u || z->d.fmt == 1u) && !(z->flags & PM4RT_MSAA);
+        lg("GVW scan %u: %u vector-like targets; depth %010llx %s %ux%u zdraws %u: %s\n", P.scans, n,
+           (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->zdraws,
+           ok ? "the canvas can read it (mv mode possible)" : "NOT 1920x1080 Z32F / Z16: no mv mode with this depth");
+    } else lg("GVW scan %u: %u vector-like targets, no depth target\n", P.scans, n);
+}
 // ---- gv_wide end
 
 // mv_fg: cache the best FLOAT 16_16 candidate of display size (pinned addresses first) for the canvas, none the canvas
@@ -1914,6 +1948,7 @@ static void probe_scan(void)
     }
     P.retries = 0;
     if (g_mv || g_mvfg) mv_collect(f);
+    if (g_gvwide) mvw_scan_log(f);
     if (g_mvfg) mvfg_pick();
     int bz = -1, bd = -1;
     for (uint32_t i = 0; i < f->nrt; i++) {
