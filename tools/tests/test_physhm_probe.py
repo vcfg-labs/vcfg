@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""physhm probe (stage A, classic/source/physhm_probe.h): host tests of the probe core with a fake kernel layer.
+
+The core between "/* physhm core */" and "/* end physhm core */" is compiled for the host (clang -> LLVM bitcode -> lli,
+as test_lowmem_valve.py) with PhOps pointing at fakes; raw syscalls 629/630 cannot run on a PC.
+
+1. No flag file: init leaves the probe off, 20000 ticks make no kernel call and no log line.
+2. Flag without this title (another CUSA, a longer id, a substring): off, no calls.
+3. Flag with the title: nothing before frame PH_FRAME, one full run at it, never again; every taken object is released
+   once, in reverse order (munmap 0x33, munmap 0x03, close, unlink); 0x33 mapping is never touched by the CPU.
+4. Verdicts: creator pays once in flex (PS5-like) or in DM, mapper pays (at mmap or at first touch), not in the game
+   budget at all, unclear (noise).
+5. Failures: open refused (ENOSYS / EPERM), ftruncate refused, mmap 0x03 refused, pattern mismatch, mmap 0x33 refused,
+   munmap refused: the probe frees what it took and stops; never a second run.
+6. Source guards: no /dev/dmem, fork, budget syscalls, dmem aliasing, GPU submission, MAP_FIXED; raw syscalls only
+   20 / 629 / 630; the plugin calls the probe only through PH_CALL (io thread) and ph_install, never in the flip path.
+"""
+import json
+import pathlib
+import re
+import subprocess
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source"
+PH_H = (SRC / "physhm_probe.h").read_text(encoding="utf-8")
+MAIN_C = (SRC / "main.c").read_text(encoding="utf-8")
+HOOKS_H = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
+
+
+def between(src, a, b):
+    s = src.find(a)
+    assert s >= 0, f"marker not found: {a}"
+    e = src.find(b, s)
+    assert e > s, f"marker not found: {b}"
+    return src[s:e]
+
+
+CORE = between(PH_H, "/* physhm core */", "/* end physhm core */")
+
+PRELUDE = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+extern int printf(const char *, ...);
+extern int _vsnprintf(char *, size_t, const char *, va_list);
+extern void *malloc(size_t);
+extern void free(void *);
+extern void exit(int);
+#define vsnprintf _vsnprintf
+static int g_fail = 0;
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); g_fail = 1; } } while (0)
+"""
+
+FAKES = r"""
+/* ---- fake kernel ---- */
+#define MB 0x100000ll
+typedef struct {
+    const char *flag;          /* NULL: no flag file */
+    int open_err, trunc_rc, map03_rc, map33_rc, unmap33_rc, corrupt;
+    int64_t trunc_charge, map_charge, touch_charge, dm_charge, noise;
+} World;
+static World W;
+static int64_t flex_now, dm_now;
+static int n_calls, n_open, n_unlink, n_trunc, n_map, n_unmap, n_close, n_log, n_flag;
+static char seq[64]; static int nseq;
+static void *bufs[2]; static int nbufs;
+static void *va03, *va33;
+static int fd_open = 0, maps_alive = 0;
+static char last_name[64];
+static char lines[200][256]; static int nlines;
+
+static void ev(char c) { if (nseq < 63) seq[nseq++] = c; seq[nseq] = 0; }
+static int f_read_flag(char *body, int n) {
+    n_flag++;
+    if (!W.flag) return -1;
+    int i = 0; for (; W.flag[i] && i < n - 1; i++) body[i] = W.flag[i]; body[i] = 0; return i;
+}
+static long f_open(const char *name, long flags, long mode, long arg4, int *err) {
+    n_calls++; n_open++; ev('O');
+    int i = 0; for (; name[i] && i < 63; i++) last_name[i] = name[i]; last_name[i] = 0;
+    ASSERT(flags == 0x0a02); ASSERT(mode == 0600); ASSERT(arg4 == 0x0c);
+    if (W.open_err) { *err = W.open_err; return -1; }
+    *err = 0; fd_open = 1; return 7;
+}
+static long f_unlink(const char *name, int *err) {
+    n_calls++; n_unlink++; ev('U');
+    int same = 1; for (int i = 0; name[i] || last_name[i]; i++) if (name[i] != last_name[i]) { same = 0; break; }
+    ASSERT(same);
+    *err = 0; return 0;
+}
+static int f_trunc(int fd, uint64_t size) {
+    n_calls++; n_trunc++; ev('T');
+    ASSERT(fd == 7); ASSERT(size == 0x200000u);
+    if (W.trunc_rc) return W.trunc_rc;
+    flex_now -= W.trunc_charge; dm_now -= W.dm_charge; return 0;
+}
+static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
+    n_calls++; n_map++; ev(prot == 0x33 ? 'G' : 'M');
+    ASSERT(len == 0x200000u); ASSERT(flags == 1); ASSERT(fd == 7); ASSERT(fd_open);
+    ASSERT(prot == 0x03 || prot == 0x33);
+    if (prot == 0x03 && W.map03_rc) return W.map03_rc;
+    if (prot == 0x33 && W.map33_rc) return W.map33_rc;
+    if (prot == 0x33) ASSERT(va03 != 0);   /* 0x03 first */
+    void *b = malloc(0x200000u); bufs[nbufs++] = b; *va = b;
+    if (prot == 0x03) va03 = b; else va33 = b;
+    /* the 0x33 view gets a canary the probe must not touch */
+    if (prot == 0x33) { volatile uint64_t *w = (volatile uint64_t *)b; for (int i = 0; i < 128; i++) w[i * 2048] = 0xCAFEull; }
+    maps_alive++;
+    flex_now -= W.map_charge;
+    return 0;
+}
+static int f_unmap(void *va, uint64_t len) {
+    n_calls++; n_unmap++; ev(va == va33 ? 'g' : 'm');
+    ASSERT(len == 0x200000u); ASSERT(va == va03 || va == va33);
+    if (va == va33) {
+        volatile uint64_t *w = (volatile uint64_t *)va; int ok = 1;
+        for (int i = 0; i < 128; i++) if (w[i * 2048] != 0xCAFEull) ok = 0;
+        ASSERT(ok);   /* the probe never wrote through the GPU view */
+        if (W.unmap33_rc) return W.unmap33_rc;
+    }
+    maps_alive--;
+    if (va == va03) flex_now += W.map_charge + W.touch_charge; else flex_now += W.map_charge;
+    return 0;
+}
+static int f_close(int fd) {
+    n_calls++; n_close++; ev('C'); ASSERT(fd == 7); fd_open = 0;
+    flex_now += W.trunc_charge; dm_now += W.dm_charge; return 0;
+}
+static int touched = 0;
+static int64_t f_flex(void) {
+    /* called once right after the pattern is written: charge the touch, corrupt if asked */
+    if (va03 && !touched && n_map == 1) {
+        touched = 1; flex_now -= W.touch_charge;
+        if (W.corrupt) ((volatile uint64_t *)va03)[2048 * 5] ^= 1u;
+    }
+    flex_now -= W.noise;
+    return flex_now;
+}
+static int64_t f_dm(void) { return dm_now; }
+static int f_vq(const void *va, PhVq *q) {
+    q->start = (uint64_t)(uintptr_t)va; q->end = q->start + 0x200000u;
+    q->prot = va == va33 ? 0x33 : 0x03; q->type = 3; q->flex = 0; q->direct = 0; q->committed = 1; return 0;
+}
+static int f_pid(void) { return 4242; }
+static void f_log(const char *line) {
+    n_log++;
+    if (nlines < 200) { int i = 0; for (; line[i] && i < 255; i++) lines[nlines][i] = line[i]; lines[nlines][i] = 0; nlines++; }
+}
+static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log };
+
+static int has_line(const char *needle) {
+    for (int k = 0; k < nlines; k++) {
+        const char *h = lines[k];
+        for (int i = 0; h[i]; i++) {
+            int j = 0; while (needle[j] && h[i + j] == needle[j]) j++;
+            if (!needle[j]) return 1;
+        }
+    }
+    return 0;
+}
+
+static void reset(World w) {
+    W = w; flex_now = 200 * MB; dm_now = 40 * MB;
+    n_calls = n_open = n_unlink = n_trunc = n_map = n_unmap = n_close = n_log = n_flag = 0;
+    nseq = 0; seq[0] = 0;
+    for (int i = 0; i < nbufs; i++) free(bufs[i]);
+    nbufs = 0; va03 = va33 = 0; fd_open = 0; maps_alive = 0; touched = 0; nlines = 0; last_name[0] = 0;
+    ph_reset_state();
+}
+static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+
+/* run init + ticks 0..last for title, return number of runs */
+static void drive(const char *title, uint32_t last) {
+    ph_init(&OPS, title);
+    for (uint32_t f = 0; f <= last; f++) ph_tick(&OPS, f);
+}
+"""
+
+TESTS = r"""
+int main(void) {
+    World z = {0};
+    /* 1. no flag file */
+    reset(z);
+    drive("CUSA05571", 20000);
+    ASSERT(n_flag == 1); ASSERT(g_ph_on == 0); ASSERT(n_calls == 0); ASSERT(n_log == 0);
+    ASSERT(g_ph_res.ran == 0);
+
+    /* 2. flag without this title */
+    const char *others[] = { "CUSA00411\n", "CUSA055711", "xCUSA05571", "CUSA05571_x", "", "cusa05571" };
+    for (int i = 0; i < 6; i++) {
+        World w = z; w.flag = others[i]; reset(w);
+        drive("CUSA05571", 20000);
+        ASSERT(g_ph_on == 0); ASSERT(n_calls == 0); ASSERT(n_log == 0);
+    }
+
+    /* 3. PS5-like: creator pays once at ftruncate, maps free */
+    {
+        World w = z; w.flag = "CUSA00411 CUSA05571\n"; w.trunc_charge = 2 * MB; reset(w);
+        ph_init(&OPS, "CUSA05571");
+        ASSERT(g_ph_on == 1); ASSERT(n_calls == 0);
+        ASSERT(n_log == 1 && has_line("armed"));
+        for (uint32_t f = 0; f < PH_FRAME; f++) ph_tick(&OPS, f);
+        ASSERT(n_calls == 0);
+        ph_tick(&OPS, PH_FRAME);
+        ASSERT(g_ph_res.ran == 1);
+        ASSERT(streq(seq, "OTMGgmCU"));
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        ASSERT(g_ph_res.mismatch == 0);
+        ASSERT(g_ph_res.verdict == PH_V_CREATOR_ONCE);
+        ASSERT(g_ph_res.gpu_rc == 0);
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B"));
+        ASSERT(has_line("VERDICT charge: CREATOR-PAYS-ONCE"));
+        ASSERT(has_line("VERDICT gpu_prot: 0x33 ACCEPTED"));
+        ASSERT(has_line("VERDICT freed: yes"));
+        ASSERT(has_line("/vcfg-phprobe-4242"));
+        int c = n_calls;
+        for (uint32_t f = PH_FRAME; f < 40000; f++) ph_tick(&OPS, f);
+        ASSERT(n_calls == c);   /* once */
+        ASSERT(g_ph_res.ran == 1);
+    }
+    /* tick that jumps over PH_FRAME still runs once */
+    {
+        World w = z; w.flag = "CUSA05571"; reset(w);
+        ph_init(&OPS, "CUSA05571");
+        ph_tick(&OPS, 3); ph_tick(&OPS, PH_FRAME + 77); ph_tick(&OPS, PH_FRAME + 78);
+        ASSERT(g_ph_res.ran == 1); ASSERT(n_open == 1);
+        ASSERT(g_ph_res.verdict == PH_V_NOT_IN_GAME);
+        ASSERT(has_line("VERDICT charge: NOT-IN-GAME-FLEX"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B"));
+    }
+
+    /* 4. mapper pays */
+    {
+        World w = z; w.flag = "CUSA05571"; w.map_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(g_ph_res.verdict == PH_V_MAPPER_PAYS);
+        ASSERT(has_line("VERDICT charge: MAPPER-PAYS"));
+        ASSERT(has_line("RESULT PATH-CLOSED"));
+        ASSERT(streq(seq, "OTMGgmCU"));
+    }
+    {   /* charged when touched (lazy) */
+        World w = z; w.flag = "CUSA05571"; w.touch_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(g_ph_res.verdict == PH_V_MAPPER_PAYS);
+        ASSERT(has_line("RESULT PATH-CLOSED"));
+    }
+    {   /* creator pays and mapper pays too */
+        World w = z; w.flag = "CUSA05571"; w.trunc_charge = 2 * MB; w.map_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(g_ph_res.verdict == PH_V_MAPPER_PAYS);
+    }
+    {   /* creator pays once, from the game DM instead of flex */
+        World w = z; w.flag = "CUSA05571"; w.dm_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(g_ph_res.verdict == PH_V_CREATOR_DM);
+        ASSERT(has_line("VERDICT charge: CREATOR-PAYS-ONCE-DM"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B"));
+    }
+    {   /* noise: flex keeps falling 300 KB per query */
+        World w = z; w.flag = "CUSA05571"; w.noise = 0x4b000; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(g_ph_res.verdict == PH_V_UNCLEAR);
+        ASSERT(has_line("RESULT UNCLEAR"));
+        ASSERT(streq(seq, "OTMGgmCU"));
+    }
+
+    /* 5. failures */
+    {
+        World w = z; w.flag = "CUSA05571"; w.open_err = 78; reset(w);   /* ENOSYS */
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "O")); ASSERT(g_ph_res.verdict == PH_V_NO_PHYSHM);
+        ASSERT(has_line("errno 78")); ASSERT(has_line("RESULT NO-PHYSHM"));
+        ASSERT(g_ph_res.ran == 1);
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.open_err = 1; reset(w);    /* EPERM */
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "O")); ASSERT(has_line("RESULT NO-PHYSHM"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.trunc_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OTCU")); ASSERT(fd_open == 0);
+        ASSERT(has_line("RESULT STOPPED")); ASSERT(has_line("0x80020016"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.map03_rc = (int)0x8002000c; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OTMCU")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        ASSERT(has_line("RESULT STOPPED"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.corrupt = 1; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OTMmCU")); ASSERT(g_ph_res.mismatch == 1); ASSERT(maps_alive == 0);
+        ASSERT(has_line("RESULT STOPPED"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.trunc_charge = 2 * MB; w.map33_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OTMGmCU")); ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        ASSERT(g_ph_res.gpu_rc == (int)0x80020016);
+        ASSERT(has_line("VERDICT gpu_prot: 0x33 REFUSED"));
+        ASSERT(has_line("RESULT GPU-PROT-REFUSED"));
+    }
+    {   /* munmap of the 0x33 view refused: do not close the object under a live mapping, keep going */
+        World w = z; w.flag = "CUSA05571"; w.unmap33_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OTMGgm")); ASSERT(fd_open == 1);
+        ASSERT(has_line("RESULT STOPPED"));
+        ASSERT(has_line("left mapped"));
+    }
+
+    if (g_fail) { printf("physhm probe tests: FAILED\n"); exit(1); }
+    printf("physhm probe tests: all passed\n");
+    return 0;
+}
+"""
+
+
+def static_checks():
+    code = re.sub(r"//[^\n]*", "", PH_H)
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    for bad in ("/dev/dmem", "fork", "SetGameDirectMemoryLimit", "EnableDmemAliasing", "ProtectDirectMemoryForPID",
+                "sceGnm", "Submit", "MapDirectMemory", "AllocateDirectMemory", "budget"):
+        assert bad not in code, f"physhm_probe.h must not use {bad}"
+    nums = set(int(n) for n in re.findall(r"ph_syscall\(\s*(\d+)", code))
+    assert nums and nums <= {20, 629, 630}, f"raw syscalls {nums}"
+    assert re.search(r"#define\s+PH_MAP_SHARED\s+0x1\b", PH_H), "MAP_SHARED only, no MAP_FIXED"
+    assert re.search(r"#define\s+PH_SIZE\s+0x200000u?\b", PH_H), "2 MB"
+    assert re.search(r"#define\s+PH_CALL\(x\)\s+do\s*\{\s*if\s*\(g_ph_on\)", PH_H), "PH_CALL gated by g_ph_on"
+    # plugin hooks: include, install, io thread tick, fallback for the host replay harness
+    assert '#include "physhm_probe.h"' in HOOKS_H
+    inst = between(HOOKS_H, "static void debug_hooks_install(void)", "static void debug_hooks_remove(void)")
+    assert "ph_install();" in inst
+    assert re.search(r"#ifndef PH_CALL\s*\n#define PH_CALL\(x\) do \{ \} while \(0\)", HOOKS_H)
+    io = between(MAIN_C, "static void *io_thread(void *arg)", "static void *mon_thread(void *arg)")
+    assert "PH_CALL(ph_io_tick());" in io
+    flip = between(MAIN_C, "static int32_t flip_inner_ex(", "\n}\n")
+    assert "ph_" not in flip, "never in the flip path"
+    refs = [l for l in MAIN_C.splitlines() if re.search(r"\bph_|g_ph_|PH_CALL", l)]
+    assert refs == ["        PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title"], refs
+    hrefs = [l.strip() for l in HOOKS_H.splitlines() if re.search(r"\bph_|g_ph_|PH_CALL|physhm", l)]
+    assert len(hrefs) == 5, hrefs
+
+
+def main():
+    static_checks()
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    out = pathlib.Path(tempfile.mkdtemp(prefix="physhm_test_"))
+    src = out / "t.c"
+    src.write_text(PRELUDE + CORE + FAKES + TESTS, encoding="utf-8")
+    llvm = pathlib.Path(cfg["llvm_bin"])
+    bc = out / "t.bc"
+    subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-format", "-fno-builtin", "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+    subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], check=True)
+
+
+if __name__ == "__main__":
+    main()
