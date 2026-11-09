@@ -155,6 +155,23 @@ static void pc_c_touch(PcCtx *c, int64_t va, int64_t size)
     pc_s(c, "pattern written: "); pc_d(c, size / PC_PAGE); pc_s(c, " pages"); pc_end(c);
 }
 
+// Review C1: a ftruncate the kernel accepted is trusted only if fstat (syscall 189) then names the size, in bytes or in
+// 16 KB pages (the plugin saw "size 128" for the 2 MB object in stage B). Otherwise the step counts as refused and no
+// page of it is touched: touching a page the kernel did not back would fault inside the host process.
+// struct stat of the PS4 libkernel (OpenOrbis toolchain, the one sceKernelFstat fills): st_size at byte 80.
+static int pc_c_size_ok(PcCtx *c, int64_t fd, int64_t size)
+{
+    int e = 0;
+    uint64_t st[32];   /* 256 bytes, more than struct stat */
+    for (int i = 0; i < 32; i++) st[i] = 0;
+    int64_t r = PC_SYS(189, fd, st, 0, 0, 0, 0, &e);
+    int64_t got = r < 0 ? -1 : (int64_t)st[10];
+    int ok = r >= 0 && (got == size || got == size / PC_PAGE);
+    pc_s(c, "fstat (189) -> "); pc_d(c, r); pc_s(c, " errno "); pc_d(c, e); pc_s(c, " size "); pc_d(c, got);
+    pc_s(c, ok ? (got == size ? " = bytes: ok" : " = 16K pages: ok") : " - NOT the size asked for"); pc_end(c);
+    return ok;
+}
+
 static int pc_stage_c(PcCtx *c, int64_t pid)
 {
     int e = 0;
@@ -189,6 +206,7 @@ static int pc_stage_c(PcCtx *c, int64_t pid)
         r = PC_SYS(480, fd, size, 0, 0, 0, 0, &e);
         pc_s(c, "step "); pc_d(c, mb); pc_s(c, " MB: "); pc_rc(c, "ftruncate (480)", r, e);
         int64_t nv = -1;
+        if (r >= 0 && !pc_c_size_ok(c, fd, size)) r = -1;   // accepted but the object did not become this size
         if (r >= 0) {
             nv = PC_SYS(477, 0, size, 0x03, 0x1, fd, 0, &e);
             pc_s(c, "step "); pc_d(c, mb); pc_s(c, " MB: mmap prot 0x03 MAP_SHARED (477) -> "); pc_x(c, (uint64_t)nv);
@@ -200,7 +218,7 @@ static int pc_stage_c(PcCtx *c, int64_t pid)
             if (!kept) break;
             r = PC_SYS(480, fd, kept, 0, 0, 0, 0, &e);
             pc_rc(c, "ftruncate back to the kept size (480)", r, e);
-            if (r < 0) { fail = "ftruncate back"; goto failed; }
+            if (r < 0 || !pc_c_size_ok(c, fd, kept)) { fail = "ftruncate back"; goto failed; }
             va = PC_SYS(477, 0, kept, 0x03, 0x1, fd, 0, &e);
             pc_s(c, "mmap the kept size again (477) -> "); pc_x(c, (uint64_t)va); pc_s(c, " errno "); pc_d(c, e); pc_end(c);
             if (va == -1 || va == 0) { va = 0; fail = "mmap of the kept size"; goto failed; }

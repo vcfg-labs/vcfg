@@ -249,6 +249,8 @@ static int f_own_free(void *va, uint64_t len) {
 static void f_flush(const volatile void *va, uint64_t len) {
     if (va == va03 && va03) { ASSERT(len == sz_exp()); n_flush_pool++; if (n_gpu) flush_pool_after_gpu++; else flush_pool_before_gpu++; }
 }
+static uint64_t clock_us; static int n_now;
+static uint64_t f_now_us(void) { n_now++; clock_us += 1000u; return clock_us; }
 static uint64_t vs_base(const uint32_t *v) { return (uint64_t)v[0] | ((uint64_t)(v[1] & 0xFFFFu) << 32); }
 static int f_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms) {
     n_calls++; n_gpu++; ev('X');
@@ -307,7 +309,7 @@ static int f_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint
     return 0;
 }
 static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used,
-                           f_read_text, f_write_text, f_own_alloc, f_own_free, f_flush, f_gpu_run };
+                           f_read_text, f_write_text, f_own_alloc, f_own_free, f_flush, f_gpu_run, f_now_us };
 
 static int has_line(const char *needle) {
     for (int k = 0; k < nlines; k++) {
@@ -700,6 +702,8 @@ int main(void) {
         ASSERT(has_line("size unit: 16K pages")); ASSERT(has_line("creator pattern: 2048 pages, 0 wrong"));
         ASSERT(has_line("-> OK")); ASSERT(has_line("GPU write: 0 of 8388608 dwords wrong"));
         ASSERT(has_line("RESULT C-GPU-RW-OK 32")); ASSERT(n_gpu == 1);
+        ASSERT(has_line("CPU passes: clflush 1000 us, pattern 1000 us, sum of 32 MB 1000 us"));
+        ASSERT(has_line("CPU passes: clflush 1000 us, read check + write check of 32 MB 1000 us"));
         ASSERT(flush_pool_before_gpu >= 1 && flush_pool_after_gpu >= 1);
         ASSERT(maps_alive == 0); ASSERT(fd_open == 0); ASSERT(n_own == 1 && n_own_free == 1);
         int c = n_calls; for (uint32_t f = 2000; f < 20000; f++) { cur_frame = f; ph_tick(&OPS, f); } ASSERT(n_calls == c);
@@ -810,6 +814,12 @@ def static_checks():
     assert code.count("vout_submit_dcb(") == 2, "one declaration + one call"
     gpu = between(code, "static int ph_ps4_gpu_run(", "\n}\n")
     assert "vout_submit_dcb(dcb, ndw)" in gpu
+    # review C2: wait for a change of g_flips (bounded) right before the submit; C4: atomic own counter
+    assert re.search(r"__atomic_load_n\(&g_flips[^;]*;[^}]*sceKernelUsleep\(100\)", gpu, re.S), "flip wait before submit"
+    assert gpu.find("g_flips") < gpu.find("vout_submit_dcb(dcb, ndw)")
+    assert re.search(r"#define PH_C_FLIP_WAIT_US 100000u", code)
+    own = between(code, "static int ph_ps4_own_alloc(", "\n}\n")
+    assert "__atomic_add_fetch(&g_own_alloc" in own and "__atomic_sub_fetch(&g_own_alloc" in own and "g_own_alloc++" not in own
     assert "vout_submit_dcb" not in CORE and "gpu_run(" in CORE
     assert CORE.count("o->gpu_run(") == 1, "one dispatch per run"
     assert "#include \"physhm_shader.h\"" in PH_H

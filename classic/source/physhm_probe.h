@@ -110,6 +110,7 @@ typedef struct {
     void (*cache_flush)(const volatile void *va, uint64_t len);   /* CPU cache lines written back + invalidated */
     /* submit ndw dwords and poll *label for seq up to timeout_ms: 0 done, 1 timeout, else the submit's error code */
     int (*gpu_run)(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms);
+    uint64_t (*now_us)(void);   /* process time, for the length of the CPU passes over the pool (review C3) */
 } PhOps;
 
 enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
@@ -686,12 +687,18 @@ static void ph_run_c(const PhOps *o, uint32_t flips, uint64_t size)
         volatile uint32_t *d = (volatile uint32_t *)va;
         const unsigned step = PH_PAGE / 8u;
         unsigned bad = 0;
+        uint64_t t0 = o->now_us();
         o->cache_flush(va, size);
+        uint64_t t1 = o->now_us();
         for (unsigned i = 0; i < pages; i++)
             if (w[i * step] != (PH_C_PAT ^ i)) bad++;
+        uint64_t t2 = o->now_us();
         for (uint64_t i = 0; i < size / 4u; i++) sum += d[i];
+        uint64_t t3 = o->now_us();
         ph_log(o, "creator pattern: %u pages, %u wrong; CPU sum of all %llu dwords 0x%08x", pages, bad,
                (unsigned long long)(size / 4u), sum);
+        ph_log(o, "CPU passes: clflush %llu us, pattern %llu us, sum of %u MB %llu us", (unsigned long long)(t1 - t0),
+               (unsigned long long)(t2 - t1), mb, (unsigned long long)(t3 - t2));
         ph_point_c(o, 3);
         if (bad) { r->mismatch = 1; stop = "pattern"; res = "C-NOT-SAME-OBJECT"; goto release; }
     }
@@ -740,8 +747,10 @@ static void ph_run_c(const PhOps *o, uint32_t flips, uint64_t size)
             res = rc == 1 ? "C-GPU-TIMEOUT" : "C-GPU-SUBMIT-FAIL";
             goto release;
         }
+        uint64_t t4 = o->now_us();
         o->cache_flush(own, PH_C_OWN);
         o->cache_flush(va, size);
+        uint64_t t5 = o->now_us();
         uint32_t copy_bad = 0, wbad = 0;
         for (uint32_t i = 0; i < pages; i++) {
             uint64_t want = PH_C_PAT ^ i;
@@ -754,8 +763,11 @@ static void ph_run_c(const PhOps *o, uint32_t flips, uint64_t size)
         uint32_t first_bad = 0xFFFFFFFFu;
         for (uint32_t i = 0; i < (uint32_t)(size / 4u); i++)
             if (d[i] != (PH_C_NEW ^ i)) { if (!wbad) first_bad = i; wbad++; }
+        uint64_t t6 = o->now_us();
         ph_log(o, "GPU write: %u of %u dwords wrong (first at dword %u) -> %s", wbad, (uint32_t)(size / 4u),
                wbad ? first_bad : 0u, wbad ? "FAIL" : "OK");
+        ph_log(o, "CPU passes: clflush %llu us, read check + write check of %u MB %llu us", (unsigned long long)(t5 - t4),
+               mb, (unsigned long long)(t6 - t5));
         ph_point_c(o, 7);
         if (!read_ok) { stop = "GPU read"; res = "C-GPU-READ-FAIL"; }
         else if (wbad) { stop = "GPU write"; res = "C-GPU-WRITE-FAIL"; }
@@ -1010,9 +1022,9 @@ static void ph_ps4_log(const char *msg)
 static int ph_ps4_own_alloc(uint64_t len, void **va)
 {
     *va = NULL;
-    g_own_alloc++;
+    __atomic_add_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);   // io thread: atomic, the game's threads read it (review C4)
     int rc = sceKernelMapFlexibleMemory(va, (size_t)len, 0x33 /*PROT_CPU_RW | PROT_GPU_RW*/, 0);
-    g_own_alloc--;
+    __atomic_sub_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
     return rc;
 }
 static int ph_ps4_own_free(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }
@@ -1023,18 +1035,32 @@ static void ph_ps4_cache_flush(const volatile void *va, uint64_t len)
         __asm__ volatile("clflush (%0)" : : "r"((const void *)(uintptr_t)a) : "memory");
     __asm__ volatile("mfence" ::: "memory");
 }
+static uint64_t ph_ps4_now_us(void) { return sceKernelGetProcessTime(); }
 // The plugin's own submit path (main.c): the original sceGnmSubmitCommandBuffers, one DCB, no CCB, on the game's
 // graphics ring, as the decoupled-flip frame generation submits its compute DCB. Defined after this header.
 static int32_t vout_submit_dcb(uint32_t *mine, uint32_t n_dwords);
+// Review C2: no lock guards sceGnmSubmitCommandBuffers against the game's own submit on another thread. In a
+// SubmitAndFlip game g_flips grows right after the game's frame went out, and its next submit is milliseconds of CPU
+// work away: so wait (up to 100 ms, polling every 100 us) for g_flips to change and submit at once after it. The frame
+// path is not touched; without a flip in 100 ms the submit goes anyway (logged).
+#define PH_C_FLIP_WAIT_US 100000u
 static int ph_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms)
 {
+    char m[120];
+    uint32_t f0 = __atomic_load_n(&g_flips, __ATOMIC_ACQUIRE), f1 = f0;
+    uint64_t w0 = sceKernelGetProcessTime(), w1 = w0;
+    while ((f1 = __atomic_load_n(&g_flips, __ATOMIC_ACQUIRE)) == f0 && (w1 = sceKernelGetProcessTime()) - w0 < PH_C_FLIP_WAIT_US)
+        sceKernelUsleep(100);
     __asm__ volatile("mfence" ::: "memory");
     int32_t rc = vout_submit_dcb(dcb, ndw);
+    snprintf(m, sizeof(m), "submit %s: flip %u -> %u after %llu us of waiting (limit %u us), submit rc 0x%08x",
+             f1 != f0 ? "right after a flip" : "WITHOUT a flip change", f0, f1,
+             (unsigned long long)(sceKernelGetProcessTime() - w0), PH_C_FLIP_WAIT_US, (unsigned)rc);
+    ph_ps4_log(m);
     if (rc != 0) return rc == 1 ? -1 : (int)rc;
     uint64_t t0 = sceKernelGetProcessTime(), dl = t0 + (uint64_t)timeout_ms * 1000u;
     while (*label != seq && sceKernelGetProcessTime() < dl) sceKernelUsleep(500);
     if (*label != seq) return 1;
-    char m[64];
     snprintf(m, sizeof(m), "GPU label seen after %llu us", (unsigned long long)(sceKernelGetProcessTime() - t0));
     ph_ps4_log(m);
     return 0;
@@ -1043,7 +1069,7 @@ static int ph_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label,
 static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
                                 ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log,
                                 ph_ps4_fstat, ph_ps4_fd_used, ph_ps4_read_text, ph_ps4_write_text,
-                                ph_ps4_own_alloc, ph_ps4_own_free, ph_ps4_cache_flush, ph_ps4_gpu_run };
+                                ph_ps4_own_alloc, ph_ps4_own_free, ph_ps4_cache_flush, ph_ps4_gpu_run, ph_ps4_now_us };
 
 // debug_hooks_install(), after mp_install(): reads the flag file only.
 static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }

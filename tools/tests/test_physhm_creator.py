@@ -61,6 +61,9 @@ typedef struct {
     const char *c_go;              /* stage C go flag text (NULL: no physhm-c.go) */
     int trunc_err_mb, map_err_mb;  /* stage C: refuse growing to this size (MB) */
     int back_err;                  /* stage C: refuse the ftruncate back to the kept size */
+    int fstat_pages;               /* stage C: fstat reports the size in 16 KB pages */
+    int stuck_mb;                  /* stage C: ftruncate to this size "succeeds" but the object stays at the old size */
+    int fstat_err;                 /* stage C: fstat refused */
 } World;
 static World W;
 static int64_t now_ms;
@@ -70,7 +73,7 @@ static char ready[256]; static int nready, ready_exists;
 static void *buf; static int phys_open, maps;
 static char names[8][32]; static int nnames;
 static int bad_sys;
-static int64_t map_len, trunc_last, trunc_req; static int stage_c;
+static int64_t map_len, trunc_last, trunc_req, obj_size; static int stage_c, n_fstat;
 #define BUF_SZ 0x2000000
 
 static int seq_eq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
@@ -115,6 +118,14 @@ static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         for (; W.c_go && W.c_go[i] && i < a3; i++) p[i] = W.c_go[i];
         return i;
     }
+    case 189: {   /* fstat: st_size at byte 80 of the PS4 struct stat */
+        ASSERT(stage_c); ASSERT(a1 == FD_PHYS); n_fstat++;
+        if (W.fstat_err) { *err = 9; return -1; }
+        uint8_t *st = (uint8_t *)(intptr_t)a2;
+        for (int i = 0; i < 120; i++) st[i] = 0xEE;   /* garbage around st_size */
+        *(int64_t *)(st + 80) = W.fstat_pages ? obj_size / 0x4000 : obj_size;
+        return 0;
+    }
     case 6:   /* close */
         if (a1 == FD_PHYS) { e('C'); phys_open = 0; }
         return 0;
@@ -137,6 +148,7 @@ static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         ASSERT(a1 == 0); ASSERT(a3 == 3); ASSERT(a4 == 1); ASSERT(a5 == FD_PHYS); ASSERT(a6 == 0);
         if (!stage_c) ASSERT(a2 == 0x200000);
         ASSERT(a2 == trunc_last); ASSERT(a2 <= BUF_SZ); ASSERT(maps == 0);   /* one view at a time, of the object's size */
+        if (stage_c) ASSERT(a2 == obj_size);   /* never a view (and so no touch) beyond what fstat confirmed */
         if (W.map_err) { *err = W.map_err; return -1; }
         if (W.map_err_mb && a2 == ((int64_t)W.map_err_mb << 20)) { *err = 12; return -1; }
         maps++; map_len = a2;
@@ -149,7 +161,9 @@ static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         if (W.trunc_err) { *err = W.trunc_err; return -1; }
         if (W.trunc_err_mb && a2 == ((int64_t)W.trunc_err_mb << 20)) { *err = 12; return -1; }
         if (W.back_err && a2 < trunc_req) { *err = 22; return -1; }
-        trunc_last = a2; return 0;
+        trunc_last = a2;
+        if (!(W.stuck_mb && a2 == ((int64_t)W.stuck_mb << 20))) obj_size = a2;
+        return 0;
     case 629: {
         e('P');
         const char *p = (const char *)(intptr_t)a1; int i = 0; for (; p[i] && i < 31; i++) names[nnames & 7][i] = p[i]; names[nnames & 7][i] = 0; nnames++;
@@ -175,7 +189,7 @@ static const PcOps OPS = { fsys };
 
 static int run(World w) {
     W = w; now_ms = 0; nev = 0; ev[0] = 0; nlog = 0; nready = 0; ready_exists = 0; phys_open = 0; maps = 0; nnames = 0; bad_sys = 0;
-    map_len = 0; trunc_last = 0; trunc_req = 0; stage_c = 0;
+    map_len = 0; trunc_last = 0; trunc_req = 0; obj_size = 0; stage_c = 0; n_fstat = 0;
     for (int i = 0; i < (int)sizeof(logbuf); i++) logbuf[i] = 0;
     for (int i = 0; i < 256; i++) ready[i] = 0;
     return pc_main(&OPS);
@@ -313,6 +327,26 @@ int main(void) {
         World w = z; w.c_go = "32"; w.attach_at_ms = 1000; w.done_at_ms = 1200000; int rc = run(w);
         ASSERT(rc == 0); ASSERT(now_ms >= 1200000 && now_ms < 1201000);
     }
+    {   /* review C1: fstat in 16 KB pages is accepted the same way */
+        World w = z; w.c_go = "32"; w.fstat_pages = 1; w.attach_at_ms = 100; w.done_at_ms = 200;
+        int rc = run(w);
+        ASSERT(rc == 0); ASSERT(seq_eq(ev, "uuuXPTMmTMmTMmTMmTMRXmCu")); ASSERT(n_fstat == 5);
+        ASSERT(has("= 16K pages: ok")); ASSERT(has("RESULT CREATOR-OK 32 MB"));
+    }
+    {   /* review C1: ftruncate to 16 MB "succeeds" but the object stays at 8 MB: no mmap, no touch, keep 8 MB */
+        World w = z; w.c_go = "32"; w.stuck_mb = 16; w.attach_at_ms = 100; w.done_at_ms = 200;
+        int rc = run(w);
+        ASSERT(rc == 0); ASSERT(seq_eq(ev, "uuuXPTMmTMmTTMRXmCu"));
+        ASSERT(has("NOT the size asked for")); ASSERT(has("step 16 MB refused: keep 8 MB"));
+        ASSERT(seq_eq(ready, "vcfg-phc 1\nname /vcfg-phc\nsize 8388608\npid 77\n"));
+        w.stuck_mb = 4; rc = run(w);   /* not even 4 MB: NO-POOL, nothing mapped */
+        ASSERT(rc == 5); ASSERT(seq_eq(ev, "uuuXPTXC")); ASSERT(has("RESULT CREATOR-NO-POOL"));
+    }
+    {   /* review C1: fstat refused -> the step counts as refused */
+        World w = z; w.c_go = "32"; w.fstat_err = 1;
+        int rc = run(w);
+        ASSERT(rc == 5); ASSERT(seq_eq(ev, "uuuXPTXC")); ASSERT(has("RESULT CREATOR-NO-POOL"));
+    }
     {   /* stage C open refused */
         World w = z; w.c_go = "32"; w.open_err = 22; int rc = run(w);
         ASSERT(rc == 1); ASSERT(seq_eq(ev, "uuuXP")); ASSERT(has("RESULT CREATOR-FAILED at physhm_open"));
@@ -331,7 +365,9 @@ def static_checks():
         assert bad not in code, f"creator.c must not use {bad}"
     core = re.sub(r"/\*.*?\*/", "", CORE, flags=re.S)
     nums = set(int(n) for n in re.findall(r"PC_SYS\(\s*(\d+)", core))
-    assert nums and nums <= {3, 4, 5, 6, 10, 20, 39, 73, 240, 477, 480, 629, 630}, nums
+    assert nums and nums <= {3, 4, 5, 6, 10, 20, 39, 73, 189, 240, 477, 480, 629, 630}, nums
+    # review C1: every stage C step and the way back are confirmed by fstat before any page is touched
+    assert CORE.count("pc_c_size_ok(c, fd,") == 2
     assert re.search(r"PC_SYS\(\s*477\s*,\s*0\s*,", core), "mmap at address 0 (no MAP_FIXED)"
     assert all(m == "0" for m in re.findall(r"PC_SYS\(\s*477\s*,\s*(\w+)", core)), "every mmap at address 0"
     assert re.search(r"#define\s+PC_C_MB_MAX\s+32\b", SRC) and re.search(r"#define\s+PC_C_MB_DEF\s+32\b", SRC)
