@@ -59,10 +59,13 @@ _Static_assert(CV_PCL_SCRATCH_BYTES <= CV_WEIGHT_OFFSET && CV_PCL_HIST_Y == 1920
 
 /* 0 off (no file, or the title not listed in mv_fg), 1 the file exists, 2 it starts with the word 'force': pc-lite even
    where the full canvas fits (a console check of the pc-lite passes against the full canvas, safe_try_activate) */
+#if CV_PC
+static int canvas_net_on(void);
+#endif
 static int canvas_pcl_flag(void)
 {
 #if CV_PC
-    if (!gv_mvfg_on()) return 0;
+    if (!gv_mvfg_on() || !canvas_net_on()) return 0;   /* the net off in gmv_flags: pc-lite would only copy B */
     FILE *f = fopen("/data/bb_probe/canvas_pcl", "r");
     if (!f) return 0;
     char w[16] = {0};
@@ -270,6 +273,15 @@ static void canvas_flags_io(void)
            (v & 15u) == 4u ? " = f2596069" : (v & 15u) == 12u ? " = 8dcd623 (e9231a0f)" : "");
         cv_gmv_flags_logged = v;
     }
+}
+#endif
+#if CV_PC
+/* the net flag of /data/bb_probe/gmv_flags, read now (safe_try_activate runs before the IO thread's first read) */
+static int canvas_net_on(void)
+{
+    cv_gmv_flags_t = 0;
+    canvas_flags_io();
+    return (__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u) != 0;
 }
 #endif
 static const uint8_t *cv_pend_order;
@@ -633,7 +645,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_PC
     if (g_cv_lite >= 3) {   /* pc-lite: the net order only */
-        if (!mvmode) {
+        if (!mvmode || !(__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u)) {   /* no vectors, or the net off */
             cv_mv_prev = 0;
             if (seq % CV_WINDOW == 0) lg("CANVAS: pc-lite: no game vectors this frame (depth %u): no generated frame\n", zread);
             return 0;
@@ -697,8 +709,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
         }
         uint32_t v = CV_720_COUNT, y = CV_HY_COUNT;
-        if (g_cv_lite == 3)   /* pc-lite Y + CoCg history: the _y (/ _720_y) variant of a pass that touches A */
-            for (y = 0; y < CV_HY_COUNT && !(cv_passy[y].of == i && cv_passy[y].m720 == (uint32_t)(g_cv_720 != 0)); ++y) {}
+        if (g_cv_lite == 3) {   /* pc-lite Y + CoCg history: every pass that touches A runs its _y variant; with 720p the
+                                   _720_y one where there is one (pc_out writes mid), else the 1080p _y one */
+            for (y = g_cv_720 ? 0u : CV_HY_COUNT; y < CV_HY_COUNT && !(cv_passy[y].of == i && cv_passy[y].m720); ++y) {}
+            if (y >= CV_HY_COUNT)
+                for (y = 0; y < CV_HY_COUNT && !(cv_passy[y].of == i && !cv_passy[y].m720); ++y) {}
+        }
         if (g_cv_720 && y == CV_HY_COUNT)
             for (v = 0; v < CV_720_COUNT && cv_720_of[v] != i; ++v) {}
         if (y < CV_HY_COUNT) {
