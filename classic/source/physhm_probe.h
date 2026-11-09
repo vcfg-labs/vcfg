@@ -630,22 +630,30 @@ static uint32_t ph_c_dcb(uint32_t *p0, uint64_t code, uint64_t pool, uint32_t po
 // submit on its render thread. g_flips grows at the START of the game's flip hook (main.c flip_inner_ex, on_sub),
 // BEFORE the original submit is called, so "right after the change" is inside the game's submit window. The marks main.c
 // sets after the original submit returns (g_rel_t, g_last_submit_enter_t) are declared after this header and are not
-// visible here. So: wait for g_flips to change, then PH_C_QUIET_US more; if it did not change again in that time, the
-// game's submit of that frame is over and its next one is about a frame of CPU work away. A change during the quiet time
-// starts the quiet time again. PH_C_FLIP_WAIT_US in all; without a quiet moment the submit goes anyway (logged).
+// visible here. 4 ms alone is not enough either (review C2c): in a frame-generation frame the hook may sleep after
+// g_flips++ (shq wait up to 40 ms, the pacer, pre_hold), submits, holds about half a frame and submits again.
+// So the moment needs all of: g_flips changed; PH_C_QUIET_US passed without another change; and no thread is inside a
+// submit hook - main.c g_in_submit_tid[] (declared before this header) is non-zero for a thread between
+// vcfg_in_submit_inc and _dec, which brackets flip_inner_ex in the SubmitAndFlip hooks and the original call in the
+// SubmitCommandBuffers hooks. A change of g_flips starts the quiet time again. PH_C_FLIP_WAIT_US in all; without a
+// moment the submit goes anyway (logged, with how often a thread was seen in a hook).
 #define PH_C_FLIP_WAIT_US 100000u
 #define PH_C_QUIET_US 4000u
 typedef struct {
     int seen, quiet;          /* a flip was seen; then PH_C_QUIET_US passed without another one */
     uint32_t f_from, f_flip;  /* g_flips at the start, at the last change seen */
     uint32_t again;           /* changes during a quiet time (each restarted it) */
+    uint32_t busy_seen;       /* polls after the quiet time that found a thread inside a submit hook */
+    int busy_last;            /* the last poll found one (a LIMIT end with a thread in a hook) */
     uint64_t t_flip, t_end;   /* us from the start: last change seen, end of the wait */
 } PhMoment;
-static PhMoment ph_c_moment(uint32_t (*flips)(void), uint64_t (*now)(void), void (*nap)(uint32_t us))
+static PhMoment ph_c_moment(uint32_t (*flips)(void), int (*in_hook)(void), uint64_t (*now)(void),
+                            void (*nap)(uint32_t us))
 {
     PhMoment m;
     m.seen = m.quiet = 0;
-    m.again = 0;
+    m.again = m.busy_seen = 0;
+    m.busy_last = 0;
     m.t_flip = 0;
     uint64_t t0 = now(), t;
     uint32_t last = flips();
@@ -658,8 +666,9 @@ static PhMoment ph_c_moment(uint32_t (*flips)(void), uint64_t (*now)(void), void
             last = m.f_flip = f;
             m.t_flip = t - t0;
         } else if (m.seen && t - t0 - m.t_flip >= PH_C_QUIET_US) {
-            m.quiet = 1;
-            break;
+            m.busy_last = in_hook() != 0;
+            if (!m.busy_last) { m.quiet = 1; break; }
+            m.busy_seen++;
         }
         nap(100);
     }
@@ -1082,18 +1091,28 @@ static uint64_t ph_ps4_now_us(void) { return sceKernelGetProcessTime(); }
 static int32_t vout_submit_dcb(uint32_t *mine, uint32_t n_dwords);
 // The moment of the submit: ph_c_moment (core, review C2b) on g_flips; the frame path is not touched.
 static uint32_t ph_ps4_flips(void) { return __atomic_load_n(&g_flips, __ATOMIC_ACQUIRE); }
+// Review C2c: any thread inside a submit hook (main.c g_in_submit_tid[], read atomically; our own thread is never in one
+// here, vout_submit_dcb comes after the wait).
+static int ph_ps4_in_hook(void)
+{
+    for (int i = 0; i < VCFG_TLS_SLOTS; i++)
+        if (__atomic_load_n(&g_in_submit_tid[i], __ATOMIC_ACQUIRE) != 0) return 1;
+    return 0;
+}
 static void ph_ps4_nap(uint32_t us) { sceKernelUsleep(us); }
 static int ph_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms)
 {
     char m[300];
-    PhMoment mo = ph_c_moment(ph_ps4_flips, ph_ps4_now_us, ph_ps4_nap);
+    PhMoment mo = ph_c_moment(ph_ps4_flips, ph_ps4_in_hook, ph_ps4_now_us, ph_ps4_nap);
     __asm__ volatile("mfence" ::: "memory");
     int32_t rc = vout_submit_dcb(dcb, ndw);
     snprintf(m, sizeof(m), "submit moment: %s; g_flips %u -> %u, last change at +%llu us, %u change(s) in a quiet time, "
-             "submit at +%llu us (quiet %u us, limit %u us; no post-submit mark is visible here), submit rc 0x%08x",
-             mo.quiet ? "QUIET after a flip" : (mo.seen ? "LIMIT, flips kept coming" : "LIMIT, NO flip"), mo.f_from,
-             mo.f_flip, (unsigned long long)mo.t_flip, mo.again, (unsigned long long)mo.t_end, PH_C_QUIET_US,
-             PH_C_FLIP_WAIT_US, (unsigned)rc);
+             "%u poll(s) saw a thread in a submit hook, submit at +%llu us (quiet %u us, limit %u us), submit rc 0x%08x",
+             mo.quiet ? "QUIET after a flip, no thread in a submit hook"
+                      : (!mo.seen ? "LIMIT, NO flip" : (mo.busy_last ? "LIMIT, a thread stayed in a submit hook"
+                                                                     : "LIMIT, flips kept coming")),
+             mo.f_from, mo.f_flip, (unsigned long long)mo.t_flip, mo.again, mo.busy_seen,
+             (unsigned long long)mo.t_end, PH_C_QUIET_US, PH_C_FLIP_WAIT_US, (unsigned)rc);
     ph_ps4_log(m);
     if (rc != 0) return rc == 1 ? -1 : (int)rc;
     uint64_t t0 = sceKernelGetProcessTime(), dl = t0 + (uint64_t)timeout_ms * 1000u;

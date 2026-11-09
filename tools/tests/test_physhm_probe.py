@@ -250,8 +250,10 @@ static void f_flush(const volatile void *va, uint64_t len) {
     if (va == va03 && va03) { ASSERT(len == sz_exp()); n_flush_pool++; if (n_gpu) flush_pool_after_gpu++; else flush_pool_before_gpu++; }
 }
 /* review C2b: a clock and a g_flips that changes at the given times (us); nap moves the clock */
-static uint64_t mo_t, mo_at[64]; static int mo_n;
-static void mo_reset(void) { mo_t = 0; mo_n = 0; }
+static uint64_t mo_t, mo_at[64], mo_b0[4], mo_b1[4]; static int mo_n, mo_nb, mo_busy_calls;
+static void mo_reset(void) { mo_t = 0; mo_n = 0; mo_nb = 0; mo_busy_calls = 0; }
+/* a fake g_in_submit_tid[] table: some thread is in a submit hook during [mo_b0, mo_b1) */
+static int mo_busy(void) { mo_busy_calls++; for (int i = 0; i < mo_nb; i++) if (mo_t >= mo_b0[i] && mo_t < mo_b1[i]) return 1; return 0; }
 static uint64_t mo_now(void) { mo_t += 3; return mo_t; }
 static void mo_nap(uint32_t us) { mo_t += us; }
 static uint32_t mo_flips(void) { uint32_t f = 500; for (int i = 0; i < mo_n; i++) if (mo_at[i] <= mo_t) f++; return f; }
@@ -805,30 +807,55 @@ int main(void) {
     /* ---- review C2b: the submit moment ---- */
     {   /* a flip at 10 ms, the next at 43 ms: submit 4 ms after the first, no second change */
         mo_reset(); mo_at[0] = 10000; mo_at[1] = 43000; mo_n = 2;
-        PhMoment m = ph_c_moment(mo_flips, mo_now, mo_nap);
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
         ASSERT(m.seen && m.quiet); ASSERT(m.f_from == 500 && m.f_flip == 501); ASSERT(m.again == 0);
         ASSERT(m.t_flip >= 10000 && m.t_flip < 10300); ASSERT(m.t_end >= 14000 && m.t_end < 14400);
         ASSERT(mo_flips() == 501);   /* the next flip is still ~29 ms away at the submit */
     }
     {   /* a second change 2 ms after the first (two flips close together): the quiet time starts again */
         mo_reset(); mo_at[0] = 10000; mo_at[1] = 12000; mo_at[2] = 45000; mo_n = 3;
-        PhMoment m = ph_c_moment(mo_flips, mo_now, mo_nap);
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
         ASSERT(m.quiet); ASSERT(m.again == 1); ASSERT(m.f_flip == 502);
         ASSERT(m.t_flip >= 12000 && m.t_flip < 12300); ASSERT(m.t_end >= 16000 && m.t_end < 16400);
     }
     {   /* no flip at all: give up at 100 ms */
         mo_reset(); mo_n = 0;
-        PhMoment m = ph_c_moment(mo_flips, mo_now, mo_nap);
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
         ASSERT(!m.seen && !m.quiet); ASSERT(m.t_end >= 100000 && m.t_end < 100400);
     }
     {   /* a change every 3 ms: never quiet, give up at 100 ms */
         mo_reset(); for (int i = 0; i < 40; i++) mo_at[i] = 1000 + 3000u * (uint64_t)i; mo_n = 40;
-        PhMoment m = ph_c_moment(mo_flips, mo_now, mo_nap);
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
         ASSERT(m.seen && !m.quiet); ASSERT(m.again >= 30); ASSERT(m.t_end >= 100000 && m.t_end < 100400);
+    }
+    {   /* review C2c: a frame-generation frame - the hook sleeps 20 ms after g_flips++ (shq), submits, holds; the moment
+           waits until no thread is in a submit hook */
+        mo_reset(); mo_at[0] = 10000; mo_at[1] = 43000; mo_n = 2; mo_b0[0] = 9990; mo_b1[0] = 30000; mo_nb = 1;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(m.quiet); ASSERT(m.busy_seen > 100); ASSERT(!m.busy_last); ASSERT(m.f_flip == 501);
+        ASSERT(m.t_end >= 30000 && m.t_end < 30400);
+        ASSERT(mo_flips() == 501);
+    }
+    {   /* C2c: one hook stay covers the whole FG frame (inc/dec bracket flip_inner_ex: sleep, submit, half-frame hold,
+           second submit): the moment comes only after it */
+        mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 10000; mo_b1[0] = 27000; mo_nb = 1;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(m.quiet); ASSERT(m.t_end >= 27000 && m.t_end < 27400);
+    }
+    {   /* C2c: a thread stays in a hook: the limit, logged as such */
+        mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 10000; mo_b1[0] = 500000; mo_nb = 1;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(m.seen && !m.quiet && m.busy_last); ASSERT(m.busy_seen > 500); ASSERT(m.t_end >= 100000 && m.t_end < 100400);
+    }
+    {   /* C2c: the table is not asked before a flip and the quiet time (a thread in a hook before the flip is the
+           game's previous frame) */
+        mo_reset(); mo_at[0] = 10000; mo_n = 1; mo_b0[0] = 0; mo_b1[0] = 9000; mo_nb = 1;
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
+        ASSERT(m.quiet); ASSERT(m.busy_seen == 0); ASSERT(mo_busy_calls == 1); ASSERT(m.t_end >= 14000 && m.t_end < 14400);
     }
     {   /* a flip in the last 4 ms of the limit: not quiet in time, the limit holds */
         mo_reset(); mo_at[0] = 98000; mo_n = 1;
-        PhMoment m = ph_c_moment(mo_flips, mo_now, mo_nap);
+        PhMoment m = ph_c_moment(mo_flips, mo_busy, mo_now, mo_nap);
         ASSERT(m.seen && !m.quiet); ASSERT(m.t_end >= 100000 && m.t_end < 100400);
     }
 
@@ -851,7 +878,11 @@ def static_checks():
     gpu = between(code, "static int ph_ps4_gpu_run(", "\n}\n")
     assert "vout_submit_dcb(dcb, ndw)" in gpu
     # review C2b: the submit moment comes from ph_c_moment (core, tested below) on g_flips, before the submit
-    assert gpu.find("ph_c_moment(ph_ps4_flips, ph_ps4_now_us, ph_ps4_nap)") >= 0
+    assert gpu.find("ph_c_moment(ph_ps4_flips, ph_ps4_in_hook, ph_ps4_now_us, ph_ps4_nap)") >= 0
+    hook = between(code, "static int ph_ps4_in_hook(", "\n}\n")
+    assert "__atomic_load_n(&g_in_submit_tid[i], __ATOMIC_ACQUIRE)" in hook and "VCFG_TLS_SLOTS" in hook
+    # g_in_submit_tid / VCFG_TLS_SLOTS are declared in main.c before debug_hooks.h (and so physhm_probe.h) is included
+    assert MAIN_C.find("static volatile int g_in_submit_tid[VCFG_TLS_SLOTS];") < MAIN_C.find('#include "debug_hooks.h"')
     assert gpu.find("ph_c_moment(") < gpu.find("vout_submit_dcb(dcb, ndw)")
     assert "__atomic_load_n(&g_flips, __ATOMIC_ACQUIRE)" in between(code, "static uint32_t ph_ps4_flips(", "\n")
     assert re.search(r"#define PH_C_FLIP_WAIT_US 100000u", CORE) and re.search(r"#define PH_C_QUIET_US 4000u", CORE)
