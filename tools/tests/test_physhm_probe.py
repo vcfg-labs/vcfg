@@ -58,7 +58,7 @@ FAKES = r"""
 #define MB 0x100000ll
 typedef struct {
     const char *flag;          /* NULL: no flag file */
-    int open_err, trunc_rc, map03_rc, map33_rc, unmap33_rc, corrupt;
+    int open_err, ok_from, trunc_rc, map03_rc, map33_rc, unmap33_rc, corrupt;
     int64_t trunc_charge, map_charge, touch_charge, dm_charge, noise;
     int fstat_rc, fstat_mode, unlink_fail_first, unlink_fail_all, keep;   /* keep: close does not give the flex back */
     int64_t fstat_size;
@@ -79,15 +79,24 @@ static int f_read_flag(char *body, int n) {
     if (!W.flag) return -1;
     int i = 0; for (; W.flag[i] && i < n - 1; i++) body[i] = W.flag[i]; body[i] = 0; return i;
 }
+/* every 629 call: anonymous (SHM_ANON = (char *)1), leading '/', name length, args 2-4 */
+typedef struct { int anon, slash, len; long flags, a3, a4; } Try;
+static Try tries[32]; static int ntries; static int anon_open;
 static long f_open(const char *name, long flags, long mode, long arg4, int *err) {
     n_calls++; n_open++; ev('O');
-    int i = 0; for (; name[i] && i < 63; i++) last_name[i] = name[i]; last_name[i] = 0;
-    ASSERT(flags == 0x0a02); ASSERT(mode == 0600); ASSERT(arg4 == 0x0c);
-    if (W.open_err) { *err = W.open_err; return -1; }
+    Try *t = &tries[ntries < 32 ? ntries++ : 31];
+    t->anon = name == (const char *)1; t->flags = flags; t->a3 = mode; t->a4 = arg4; t->slash = 0; t->len = 0;
+    if (!t->anon) {
+        int i = 0; for (; name[i] && i < 63; i++) last_name[i] = name[i]; last_name[i] = 0;
+        t->slash = name[0] == '/'; t->len = i;
+    }
+    if (W.open_err && n_open <= W.ok_from) { *err = W.open_err; return -1; }
+    anon_open = t->anon;
     *err = 0; fd_open = 1; return 7;
 }
 static long f_unlink(const char *name, int *err) {
     n_calls++; n_unlink++; ev('U');
+    ASSERT(name != (const char *)1); ASSERT(!anon_open);   /* an anonymous object has no name to unlink */
     int same = 1; for (int i = 0; name[i] || last_name[i]; i++) if (name[i] != last_name[i]) { same = 0; break; }
     ASSERT(same);
     if (W.unlink_fail_all || (W.unlink_fail_first && n_unlink == 1)) { *err = 2; return -1; }
@@ -172,6 +181,7 @@ static int has_line(const char *needle) {
 
 static void reset(World w) {
     W = w; flex_now = 200 * MB; dm_now = 40 * MB;
+    ntries = 0; anon_open = 0;
     n_calls = n_open = n_unlink = n_fstat = n_trunc = n_map = n_unmap = n_close = n_log = n_flag = 0;
     nseq = 0; seq[0] = 0;
     for (int i = 0; i < nbufs; i++) free(bufs[i]);
@@ -277,16 +287,59 @@ int main(void) {
 
     /* 5. failures */
     {
-        World w = z; w.flag = "CUSA05571"; w.open_err = 78; reset(w);   /* ENOSYS */
+        World w = z; w.flag = "CUSA05571"; w.open_err = 78; w.ok_from = 99; reset(w);   /* ENOSYS */
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "O")); ASSERT(g_ph_res.verdict == PH_V_NO_PHYSHM);
+        ASSERT(streq(seq, "OOOOOOOOOO")); ASSERT(g_ph_res.verdict == PH_V_NO_PHYSHM);
+        ASSERT(has_line("errno table:"));
+        /* the variants, in order (sources in physhm_probe.h) */
+        static const Try want[10] = {
+            { 0, 1, 0, 0x0a02, 0600, 0x0c },   /* PS5 10.01 exactly */
+            { 0, 1, 0, 0x0a02, 0600, 3 },      /* PS5 game-side type 3 */
+            { 0, 1, 0, 0x0a02, 0600, 0 },      /* PS5 system-side type 0 / 3-argument call */
+            { 0, 1, 0, 0x0202, 0600, 0x0c },   /* no O_EXCL */
+            { 0, 1, 0, 0x0202, 0600, 0 },
+            { 1, 0, 0, 0x0002, 0600, 0x0c },   /* FreeBSD SHM_ANON */
+            { 1, 0, 0, 0x0002, 0600, 0 },
+            { 0, 0, 0, 0x0a02, 0600, 0x0c },   /* no leading '/' */
+            { 0, 1, 0, 0x0a02, 0x0c, 0600 },   /* type third, mode fourth */
+            { 0, 1, 1, 0x0a02, 0600, 0x0c },   /* short name */
+        };
+        ASSERT(ntries == 10);
+        for (int k = 0; k < 10 && k < ntries; k++) {
+            ASSERT(tries[k].anon == want[k].anon); ASSERT(tries[k].flags == want[k].flags);
+            ASSERT(tries[k].a3 == want[k].a3); ASSERT(tries[k].a4 == want[k].a4);
+            if (!want[k].anon) ASSERT(tries[k].slash == want[k].slash);
+            if (!want[k].anon) ASSERT(want[k].len ? tries[k].len <= 8 : tries[k].len >= 12);
+        }
+        ASSERT(tries[0].len > 0 && tries[1].len > 0);
         ASSERT(has_line("errno 78")); ASSERT(has_line("RESULT NO-PHYSHM"));
         ASSERT(g_ph_res.ran == 1);
     }
     {
-        World w = z; w.flag = "CUSA05571"; w.open_err = 1; reset(w);    /* EPERM */
+        World w = z; w.flag = "CUSA05571"; w.open_err = 1; w.ok_from = 99; reset(w);    /* EPERM */
         drive("CUSA05571", 400);
-        ASSERT(streq(seq, "O")); ASSERT(has_line("RESULT NO-PHYSHM"));
+        ASSERT(streq(seq, "OOOOOOOOOO")); ASSERT(has_line("RESULT NO-PHYSHM"));
+    }
+    {   /* the console answer of the first variant (EINVAL), the third works: the old path goes on */
+        World w = z; w.flag = "CUSA05571"; w.open_err = 22; w.ok_from = 2; w.trunc_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OOOSUTMGgmC")); ASSERT(ntries == 3);
+        ASSERT(has_line("variant 3/10 OPENED"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+    }
+    {   /* anonymous object (variant 6): no unlink at all */
+        World w = z; w.flag = "CUSA05571"; w.open_err = 22; w.ok_from = 5; w.trunc_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OOOOOOSTMGgmC")); ASSERT(n_unlink == 0);
+        ASSERT(has_line("variant 6/10 OPENED"));
+        ASSERT(has_line("SHM_ANON"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
+    }
+    {   /* opened but fstat says it is a file: stop, no further variants, fd untouched */
+        World w = z; w.flag = "CUSA05571"; w.open_err = 22; w.ok_from = 1; w.fstat_mode = 0100644; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OOS")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
     }
     {
         World w = z; w.flag = "CUSA05571"; w.trunc_rc = (int)0x80020016; reset(w);
