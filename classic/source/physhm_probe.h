@@ -516,10 +516,14 @@ close_b:
                (long long)mf / 1024, (long long)md / 1024);
         if (r->gpu_rc == 0) ph_log(o, "VERDICT gpu_prot: 0x33 ACCEPTED by mmap (no GPU access was made)");
         else ph_log(o, "VERDICT gpu_prot: 0x33 REFUSED rc 0x%08x", (unsigned)r->gpu_rc);
-        if (bad || cf == 1 || cd == 1)
-            ph_log(o, "RESULT B-UNCLEAR (the game changed its memory during the probe, or a query failed: run again)");
-        else if (cf == 2 || cd == 2)
+        // Order mirrors stage A (ph_run result): a budget charge closes the path first, then a refused GPU prot
+        // (useless for canvas) wins over the success line, then noise, then success.
+        if (cf == 2 || cd == 2)
             ph_log(o, "RESULT B-GAME-PAYS (opening/mapping the creator's object charged the game: path closed)");
+        else if (r->gpu_rc)
+            ph_log(o, "RESULT B-GPU-PROT-REFUSED (the game did not pay, but mmap 0x33 was refused: no GPU path for canvas)");
+        else if (bad || cf == 1 || cd == 1)
+            ph_log(o, "RESULT B-UNCLEAR (the game changed its memory during the probe, or a query failed: run again)");
         else
             ph_log(o, "RESULT B-OTHER-PROCESS-PAYS (the creator's 2 MB did not show in the game's flex/DM)");
     }
