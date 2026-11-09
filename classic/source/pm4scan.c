@@ -79,6 +79,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->zdecomp = 0;
     f->t_start = f->clock ? f->clock(f->user) : 0;
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
+    f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
@@ -574,10 +575,15 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
         uint32_t h = p[0], avail = (uint32_t)(st[d].end - p), type = PKT_TYPE(h), n;
         f->cur_depth = (uint32_t)d;
         if (type == 2) { st[d].p++; f->dwords++; continue; }              // type-2 filler: one dword
-        if (type == 1) { f->abort = PM4_ABORT_BADPKT; break; }            // does not exist on GCN
         n = PKT_COUNT(h) + 2u;                                             // header + (count + 1) body dwords
         if (type == 3 && PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu) n = 1;   // 0xFFFF1000: 1-dword NOP
-        if (n > avail) { f->abort = PM4_ABORT_BADPKT; break; }           // packet runs past its buffer
+        if (type == 1 || n > avail) {                                      // type 1 does not exist on GCN; or the
+            if (f->trk_on) { f->abort = PM4_ABORT_BADPKT; break; }       // packet runs past its buffer. Tracking:
+            if (!f->badpkt) { f->bad_hdr = h; f->bad_at_dw = f->dwords; }  // a hidden write must stop the splice.
+            f->badpkt++;                                                   // Discovery: end this IB level only,
+            st[d].p = st[d].end;                                           // the rest of the frame is still walked
+            continue;
+        }
         if (d == 0 && !f->top_chained) { f->cur_top_off = (uint32_t)(p - dcb); f->cur_top_end = f->cur_top_off + n; }
         f->packets++;
         f->dwords += n;
@@ -685,6 +691,60 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
     if (f->clock) f->us += (uint32_t)(f->clock(f->user) - f->t_start);
     if (f->abort && !f->abort_at_dw) f->abort_at_dw = f->dwords;
     return f->abort;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+void pm4_defer_reset(pm4_defer_t *q) { q->n = 0; q->calls = 0; }
+
+int pm4_defer_call(pm4_defer_t *q, uint32_t count, void *const dcb[], const uint32_t *dcbSz)
+{
+    if (!count || count > PM4_DEFER_MAX - q->n || q->calls >= 0xFFFFu) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        q->p[q->n] = dcb[i]; q->bytes[q->n] = dcbSz[i];
+        q->call[q->n] = (uint16_t)q->calls; q->entry[q->n] = (uint16_t)i;
+        q->n++;
+    }
+    q->calls++;
+    return 1;
+}
+
+int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q)
+{
+    for (uint32_t k = 0; k < q->n && !f->abort; k++) {
+        if (k == 0 || q->call[k] != q->call[k - 1]) pm4_call_begin(f);
+        uint32_t sz = q->bytes[k];
+        if (!q->p[k] || (sz & 3u) || sz > (16u << 20)) { f->abort = PM4_ABORT_BADPKT; break; }
+        pm4_walk_entry(f, (const uint32_t *)q->p[k], sz / 4u, (int32_t)q->entry[k]);
+    }
+    q->n = 0; q->calls = 0;
+    return f->abort;
+}
+
+uint32_t pm4_top_count(const uint32_t *p, uint32_t ndw, uint32_t *ibs, uint32_t *draws)
+{
+    uint32_t i = 0, np = 0;
+    *ibs = *draws = 0;
+    while (i < ndw) {
+        uint32_t h = p[i], type = PKT_TYPE(h), n;
+        if (type == 2) { i++; continue; }
+        if (type == 1) break;
+        n = PKT_COUNT(h) + 2u;
+        if (type == 3 && PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu) n = 1;
+        if (n > ndw - i) break;
+        np++;
+        if (type == 3) {
+            switch (PKT_OP(h)) {
+            case OP_INDIRECT_BUFFER: (*ibs)++; break;
+            case OP_DRAW_INDIRECT: case OP_DRAW_INDEX_INDIRECT: case OP_DRAW_INDEX_2: case OP_DRAW_INDIRECT_MULTI:
+            case OP_DRAW_INDEX_AUTO: case OP_DRAW_INDEX_IMMD: case OP_DRAW_INDEX_MULTI_AUTO: case OP_DRAW_INDEX_OFFSET_2:
+            case OP_DRAW_INDEX_INDIRECT_MULTI: case OP_DRAW_INDIRECT_COUNT_MULTI: case OP_DRAW_INDEX_INDIRECT_COUNT_MULTI:
+                (*draws)++; break;
+            default: break;
+            }
+        }
+        i += n;
+    }
+    return np;
 }
 
 int pm4_rt_game_tsharp(const pm4_rt_t *r, uint32_t *tile, uint32_t *pitch)

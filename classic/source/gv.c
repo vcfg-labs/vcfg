@@ -171,8 +171,176 @@ static struct {
     uint64_t gpu_cap, gpu_gv, gpu_n;
     int wd_track_off, wd_gpu;
     uint32_t fast_entry, fast_sz, fast_end_idx, fast_dw0, fast_dw_end;
+    // scan frame (PM4_FULL alone): the submit calls' entries, walked at the flip (gvp_blind fix A, see gv_rewrite)
+    pm4_defer_t dq; int dq_off; uint32_t deferred;
 } R;
 static volatile uint32_t g_lock = 0;
+// ---- gvp late: diagnostics of the deferred scan walk (gvp_blind D). For the first GV_LATE_N scan frames of a run the
+// first top-level entry of the first deferred submit call is copied (at most GV_LATE_DW dwords, static buffers, no
+// stack) at the submit and again at the flip, before the deferred walk: dwords changed, top-level IB calls and draws
+// then and now, the whole walk's result. The IO thread logs "GVP late: ..." and writes scan_raw_<n>.txt (packet decode
+// of both copies). Submit thread: state 0 -> 1 (submit copy) -> 2 (flip copy + walk result); IO thread: 2 -> 0.
+#define GV_LATE_DW 1024u
+#define GV_LATE_N  3u
+static struct {
+    volatile int state;
+    uint32_t n;                                  // reports made in this run (submit thread)
+    const uint32_t *p; uint32_t ndw, cmp;        // the entry, its dwords, dwords copied / compared
+    uint64_t t_sub, t_flip;
+    uint32_t changed, ibs_s, ibs_f, draws_s, draws_f, walk_ibs, walk_draws, walk_dw, walk_us, badpkt, bad_hdr, abort;
+    uint32_t sub[GV_LATE_DW], flip[GV_LATE_DW];
+} g_late;
+
+static void late_submit(void *const dcb[], const uint32_t *dcbSz)
+{
+    if (__atomic_load_n(&g_late.state, __ATOMIC_ACQUIRE) != 0 || g_late.n >= GV_LATE_N || R.dq.calls != 1u) return;
+    uint32_t sz = dcbSz[0];
+    if (!dcb[0] || (sz & 3u) || !sz || sz > (16u << 20)) return;
+    uint32_t cmp = sz / 4u < GV_LATE_DW ? sz / 4u : GV_LATE_DW;
+    if (((uintptr_t)dcb[0] & 3u) || !pm4_readable(dcb[0], (size_t)cmp * 4u, NULL)) return;
+    g_late.p = (const uint32_t *)dcb[0]; g_late.ndw = sz / 4u; g_late.cmp = cmp;
+    memcpy(g_late.sub, dcb[0], (size_t)cmp * 4u);
+    g_late.t_sub = sceKernelGetProcessTime();
+    g_late.t_flip = 0;
+    g_late.state = 1;
+}
+static void late_flip(void)
+{
+    if (g_late.state != 1) return;
+    if (!pm4_readable(g_late.p, (size_t)g_late.cmp * 4u, NULL)) { g_late.state = 0; return; }
+    memcpy(g_late.flip, g_late.p, (size_t)g_late.cmp * 4u);
+    g_late.t_flip = sceKernelGetProcessTime();
+    uint32_t ch = 0;
+    for (uint32_t i = 0; i < g_late.cmp; i++) ch += g_late.sub[i] != g_late.flip[i];
+    g_late.changed = ch;
+    pm4_top_count(g_late.sub, g_late.cmp, &g_late.ibs_s, &g_late.draws_s);
+    pm4_top_count(g_late.flip, g_late.cmp, &g_late.ibs_f, &g_late.draws_f);
+}
+static void late_after(void)
+{
+    if (g_late.state != 1 || !g_late.t_flip) return;
+    g_late.walk_ibs = R.pf.ibs; g_late.walk_draws = R.pf.draws; g_late.walk_dw = R.pf.dwords; g_late.walk_us = R.pf.us;
+    g_late.badpkt = R.pf.badpkt; g_late.bad_hdr = R.pf.bad_hdr; g_late.abort = (uint32_t)R.pf.abort;
+    g_late.n++;
+    __atomic_store_n(&g_late.state, 2, __ATOMIC_RELEASE);
+}
+
+static const char *late_op_name(uint32_t op)
+{
+    switch (op) {
+    case 0x10: return "NOP"; case 0x12: return "CLEAR_STATE"; case 0x15: return "DISPATCH_DIRECT";
+    case 0x16: return "DISPATCH_INDIRECT"; case 0x22: return "COND_EXEC"; case 0x24: return "DRAW_INDIRECT";
+    case 0x25: return "DRAW_INDEX_INDIRECT"; case 0x26: return "INDEX_BASE"; case 0x27: return "DRAW_INDEX_2";
+    case 0x28: return "CONTEXT_CONTROL"; case 0x2A: return "INDEX_TYPE"; case 0x2C: return "DRAW_INDIRECT_MULTI";
+    case 0x2D: return "DRAW_INDEX_AUTO"; case 0x2E: return "DRAW_INDEX_IMMD"; case 0x2F: return "NUM_INSTANCES";
+    case 0x30: return "DRAW_INDEX_MULTI_AUTO"; case 0x33: return "INDIRECT_BUFFER_CONST"; case 0x35: return "DRAW_INDEX_OFFSET_2";
+    case 0x37: return "WRITE_DATA"; case 0x38: return "DRAW_INDEX_INDIRECT_MULTI"; case 0x3C: return "WAIT_REG_MEM";
+    case 0x3F: return "INDIRECT_BUFFER"; case 0x40: return "COPY_DATA"; case 0x42: return "PFP_SYNC_ME";
+    case 0x43: return "SURFACE_SYNC"; case 0x46: return "EVENT_WRITE"; case 0x47: return "EVENT_WRITE_EOP";
+    case 0x48: return "EVENT_WRITE_EOS"; case 0x49: return "RELEASE_MEM"; case 0x50: return "DMA_DATA";
+    case 0x58: return "ACQUIRE_MEM"; case 0x59: return "REWIND"; case 0x5F: return "LOAD_SH_REG";
+    case 0x60: return "LOAD_CONFIG_REG"; case 0x61: return "LOAD_CONTEXT_REG"; case 0x68: return "SET_CONFIG_REG";
+    case 0x69: return "SET_CONTEXT_REG"; case 0x73: return "SET_CONTEXT_REG_INDIRECT"; case 0x76: return "SET_SH_REG";
+    case 0x77: return "SET_SH_REG_OFFSET"; case 0x79: return "SET_UCONFIG_REG"; case 0x83: return "INCREMENT_DE_COUNTER";
+    case 0x84: return "WAIT_ON_CE_COUNTER"; case 0x86: return "WAIT_ON_DE_COUNTER_DIFF"; case 0x9C: return "DRAW_INDIRECT_COUNT_MULTI";
+    case 0x9D: return "DRAW_INDEX_INDIRECT_COUNT_MULTI";
+    default: return "?";
+    }
+}
+// one packet at p (avail dwords left) -> text; returns its length in dwords (>= 1, <= avail)
+static uint32_t late_decode(const uint32_t *p, uint32_t avail, char *o, size_t n)
+{
+    uint32_t h = p[0], type = h >> 30, cnt = ((h >> 16) & 0x3FFFu) + 2u, op = (h >> 8) & 0xFFu;
+    if (type == 2) { snprintf(o, n, "type2 filler"); return 1; }
+    if (type == 1) { snprintf(o, n, "type1 (does not exist on GCN)"); return 1; }
+    if (type == 0) {
+        snprintf(o, n, "type0 reg 0x%04x x%u%s", h & 0xFFFFu, cnt - 1u, cnt > avail ? " RUNS PAST THE BUFFER" : "");
+        return cnt > avail ? avail : cnt;
+    }
+    if (op == 0x10 && cnt == 0x3FFFu + 2u) { snprintf(o, n, "NOP (1 dword)"); return 1; }
+    if (cnt > avail) {
+        snprintf(o, n, "%s (op 0x%02x) %u dw: RUNS PAST THE BUFFER (%u dw left)", late_op_name(op), op, cnt, avail);
+        return avail;
+    }
+    const uint32_t *b = p + 1;
+    uint32_t nb = cnt - 1u;
+    switch (op) {
+    case 0x3F: case 0x33:
+        if (nb >= 3) {
+            snprintf(o, n, "%s %u dw: ib %010llx size %u dw%s", late_op_name(op), cnt,
+                     (unsigned long long)((uint64_t)(b[0] & ~3u) | ((uint64_t)(b[1] & 0xFFFFu) << 32)), b[2] & 0xFFFFFu,
+                     ((b[2] >> 20) & 1u) ? " CHAIN" : "");
+            return cnt;
+        }
+        break;
+    case 0x3C:
+        if (nb >= 6) {
+            snprintf(o, n, "WAIT_REG_MEM %u dw: func %u %s %s addr %010llx ref %08x mask %08x poll %u", cnt, b[0] & 7u,
+                     ((b[0] >> 4) & 1u) ? "memory" : "register", ((b[0] >> 8) & 1u) ? "pfp" : "me",
+                     (unsigned long long)((uint64_t)b[1] | ((uint64_t)(b[2] & 0xFFFFu) << 32)), b[3], b[4], b[5]);
+            return cnt;
+        }
+        break;
+    case 0x59:
+        snprintf(o, n, "REWIND %u dw: %08x", cnt, nb ? b[0] : 0u);
+        return cnt;
+    case 0x46: case 0x47: case 0x48: case 0x49:
+        snprintf(o, n, "%s %u dw: event 0x%02x", late_op_name(op), cnt, nb ? b[0] & 0x3Fu : 0u);
+        return cnt;
+    case 0x37: case 0x40:
+        if (nb >= 3) {
+            snprintf(o, n, "%s %u dw: ctl %08x dst %010llx", late_op_name(op), cnt, b[0],
+                     (unsigned long long)((uint64_t)b[1] | ((uint64_t)(b[2] & 0xFFFFu) << 32)));
+            return cnt;
+        }
+        break;
+    case 0x10:
+        if (nb) snprintf(o, n, "NOP %u dw: %08x", cnt, b[0]);
+        else snprintf(o, n, "NOP %u dw", cnt);
+        return cnt;
+    case 0x68: case 0x69: case 0x76: case 0x79:
+        snprintf(o, n, "%s %u dw: reg +0x%03x x%u", late_op_name(op), cnt, nb ? b[0] & 0xFFFFu : 0u, nb ? nb - 1u : 0u);
+        return cnt;
+    default:
+        break;
+    }
+    snprintf(o, n, "%s (op 0x%02x) %u dw", late_op_name(op), op, cnt);
+    return cnt;
+}
+static void late_dump(FILE *o, const char *what, const uint32_t *p, uint32_t ndw)
+{
+    char line[160];
+    fprintf(o, "--- %s\n", what);
+    for (uint32_t i = 0; i < ndw; ) {
+        uint32_t k = late_decode(p + i, ndw - i, line, sizeof(line));
+        fprintf(o, "%5u %08x %s\n", i, p[i], line);
+        i += k;
+    }
+}
+// IO thread: the report of a deferred scan walk (state 2), then free the buffers for the next one
+static void late_report(void)
+{
+    if (__atomic_load_n(&g_late.state, __ATOMIC_ACQUIRE) != 2) return;
+    uint32_t k = g_late.n - 1u;
+    lg("GVP late: changed %u dw, IBs %u->%u, draws %u->%u (top-level entry %u dw at %010llx, %u dw compared, submit->flip "
+       "%u us; deferred walk at the flip: %u IBs, %u draws, %u dw, %u us, bad packets %u (first %08x), abort %u) -> "
+       "scan_raw_%u.txt\n", g_late.changed, g_late.ibs_s, g_late.ibs_f, g_late.draws_s, g_late.draws_f, g_late.ndw,
+       (unsigned long long)(uintptr_t)g_late.p, g_late.cmp, (uint32_t)(g_late.t_flip - g_late.t_sub), g_late.walk_ibs,
+       g_late.walk_draws, g_late.walk_dw, g_late.walk_us, g_late.badpkt, g_late.bad_hdr, g_late.abort, k);
+    char path[96];
+    snprintf(path, sizeof(path), GV_DIR "/scan_raw_%u.txt", k);
+    FILE *o = fopen(path, "w");
+    if (o) {
+        fprintf(o, "title %s ver %s: top-level entry %010llx, %u dw (%u decoded), changed %u dw submit->flip (%u us)\n",
+                g_title, g_appver, (unsigned long long)(uintptr_t)g_late.p, g_late.ndw, g_late.cmp, g_late.changed,
+                (uint32_t)(g_late.t_flip - g_late.t_sub));
+        late_dump(o, "at the submit", g_late.sub, g_late.cmp);
+        late_dump(o, "at the flip", g_late.flip, g_late.cmp);
+        fclose(o);
+    }
+    __atomic_store_n(&g_late.state, 0, __ATOMIC_RELEASE);
+}
+// ---- gvp late end
 
 // IO <-> submit handshakes
 static volatile int g_scan_state = 0;      // 0 idle, 1 requested, 2 result ready in g_scan
@@ -906,6 +1074,8 @@ static void frame_begin(void)
     cfg_read(&R.cfg);
     R.begun = 1; R.incomplete = 0; R.vcaptured = 0; R.vaddr = 0; R.vcap_slot = -1; R.nval = 0; R.nfrag = 0;
     R.eof_vslot = R.eof_zslot = R.eof_hslot = -1; R.gflags = 0;
+    pm4_defer_reset(&R.dq); R.dq_off = 0;
+    if (g_late.state == 1) g_late.state = 0;     // the last scan frame ended without its deferred walk
     g_mcn = 0;                                   // memory-protection cache lives for one frame only
     int scan = g_scan_state == 1;
     int track = R.cfg.vel_on && !R.cfg.cap_fixed && !R.wd_track_off;
@@ -945,6 +1115,19 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (g_probe && g_pd_pend >= 0) npre = probe_prepend(od, os, oc, ocs, count, is_flip);
     nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
+    // Scan frame without tracking (discovery only, nothing spliced): the game may write the IB calls into a submitted
+    // top-level after the submit (CUSA08519: the 222-dw kick of the frame holds 0 IBs at the submit, 30-40 at the
+    // flip; gvp_blind/REPORT.txt). Keep only the pointers / sizes of the call now and walk them at the flip (or at
+    // gv_frame_end without a flip call), in order, before the flip call itself; the buffers are in flight on the GPU
+    // until then. Same walk, budget and checks as before, a few ms later on the same thread. Tracking frames unchanged.
+    if (R.mode == PM4_FULL) {
+        if (!is_flip && !R.dq_off) {
+            if (pm4_defer_call(&R.dq, count, dcb, dcbSz)) { R.deferred++; late_submit(dcb, dcbSz); goto out; }
+            R.dq_off = 1;                        // no room: what is kept, then this call, are walked now (as before)
+        }
+        if (R.dq.n) { late_flip(); pm4_defer_walk(&R.pf, &R.dq); }
+        if (R.pf.abort) { late_after(); R.incomplete = 1; goto out; }
+    }
     pm4_call_begin(&R.pf);
     int nosplice = (g_letters & GVL_NOSPLICE) != 0;
     int wrote[PM4_MAX_ENTRY];
@@ -980,6 +1163,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
             }
         }
     }
+    if (R.mode == PM4_FULL && is_flip) late_after();
     if (R.pf.abort) { R.incomplete = 1; goto out; }
     if (!(R.mode & PM4_TRACK)) goto out;
     {
@@ -1197,6 +1381,11 @@ void gv_frame_end(void)
 {
     if (!g_live) return;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return;
+    if (R.begun && R.mode == PM4_FULL && R.dq.n) {   // scan frame without a flip call (VideoOut flip): walk it now
+        if (!R.pf.abort && !g_freeze) { late_flip(); pm4_defer_walk(&R.pf, &R.dq); late_after(); }
+        pm4_defer_reset(&R.dq);
+        if (R.pf.abort) R.incomplete = 1;
+    }
     if (R.begun) {
         if (R.mode) {
             R.walked++;
@@ -1456,6 +1645,7 @@ static void write_scan_file(const pm4_frame_t *f, uint32_t n)
 
 static void process_scan(void)
 {
+    late_report();
     pm4_frame_t *f = &g_scan;
     S.scans++;
     S.last_scan_draws = f->draws;
@@ -1980,6 +2170,7 @@ static void mv_pick(void)
 
 static void probe_scan(void)
 {
+    late_report();
     pm4_frame_t *f = &g_scan;
     P.scans++;
     pm4_rank(f, g_dw, g_dh);
@@ -1990,6 +2181,9 @@ static void probe_scan(void)
        "%u targets (%u depth), decompress/copy draws %u, walk %u us, abort %d -> scan_%u.txt\n", P.scans, f->dwords, f->calls,
        f->entries, f->ibs, f->ib_unreadable, f->draws, f->dispatches, f->passes, f->nrt, nz, f->zdecomp, f->us, f->abort,
        P.scans % 8u);
+    if (f->badpkt)
+        lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,
+           f->badpkt, f->bad_hdr, f->bad_at_dw);
     if (f->draws < 16u && P.retries < 4u) {
         P.retries++;
         lg("GVP scan %u saw only %u draws in %u submit calls: the walker missed most of the frame (see GVP submits); "

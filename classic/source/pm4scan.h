@@ -152,6 +152,9 @@ typedef struct {
     uint32_t tables_read, rt_overflow, type0, depth_max, calls, entries, ce_entries;
     uint32_t zdecomp;           // draws with DB_RENDER_CONTROL copy / compress-disable bits and a depth target bound
     uint64_t t_start; uint32_t us; int abort; uint32_t abort_at_dw;   // us = CPU time spent walking this frame
+    // discovery walk (trk_on 0): a malformed packet (type 1 / runs past its buffer) ends only its IB level, counted
+    // here with the first bad header and the frame dword it was met at; a tracking walk still aborts (BADPKT)
+    uint32_t badpkt, bad_hdr, bad_at_dw;
     pm4_rt_t rt[PM4_MAX_RT]; uint32_t nrt;
     char marks[PM4_MAX_MARK][PM4_MAX_PASSNAME]; uint32_t nmark, cur_mark;
     pm4_track_t trk;
@@ -170,6 +173,21 @@ void pm4_call_begin(pm4_frame_t *f);
 // walk one top-level entry (entry = its index in the current call). Returns PM4_OK or an abort code; after an
 // abort the rest of the frame is not walked (results are marked incomplete).
 int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t entry);
+// deferred discovery walk (gvp_blind fix A): the top-level entries of a frame's submit calls, kept (pointers and sizes
+// only) and walked later, at the flip, when the game has finished writing them (IB calls written after the submit)
+#define PM4_DEFER_MAX 32
+typedef struct {
+    const void *p[PM4_DEFER_MAX]; uint32_t bytes[PM4_DEFER_MAX]; uint16_t call[PM4_DEFER_MAX], entry[PM4_DEFER_MAX];
+    uint32_t n, calls;
+} pm4_defer_t;
+void pm4_defer_reset(pm4_defer_t *q);
+// keep the entries of one submit call: 1 = kept, 0 = no room (nothing kept)
+int pm4_defer_call(pm4_defer_t *q, uint32_t count, void *const dcb[], const uint32_t *dcbSz);
+// walk the kept calls in order (pm4_call_begin per call, the same checks as a direct walk: NULL / unaligned / > 16 MB
+// entry = BADPKT), empty the list; returns f->abort
+int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q);
+// top level only, no IB followed, no state: INDIRECT_BUFFER packets and draws (diagnostics); returns packets
+uint32_t pm4_top_count(const uint32_t *p, uint32_t ndw, uint32_t *ibs, uint32_t *draws);
 // rank the table: sets rt[i].score for velocity (colour) and depth candidates, screen = display size
 void pm4_rank(pm4_frame_t *f, uint32_t screen_w, uint32_t screen_h);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);
