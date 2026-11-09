@@ -274,12 +274,14 @@ static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
 /* gv_wide (gv.h, flag file /data/bb_probe/gv_wide): for a wide target (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display,
    per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
-   gmv_splat, with the decode at CV_GWIDE; its check also fails zero vectors on a moving picture (gv_mvfg_check_wide)
-   and the canvas allows gv_mvfg_drop_limit() drops (each one moves gv to the next decode). Titles not listed: the
+   gmv_splat, with the decode at CV_GWIDE. Its check: as the standard one, plus zero vectors on a picture that moves
+   (gv_mvfg_check_wide) for 45 frames in a row drop it too, but only before the target earned 30 good checks (a fade,
+   a flash or a still scene never drops a proven target); a wide target allows gv_mvfg_drop_limit() drops (each one
+   moves gv to the next decode), a standard target 3 as before. Titles not listed: the
    code is not even copied, the order, the table and the check are the ones of 3121338. */
 #if defined(GV_HAS_WIDE) && defined(CV_W_COUNT)
 #define CV_WIDE 1
-static uint32_t cv_mv_wide, cv_mv_wpend;
+static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, cv_mv_zrun;
 #else
 #define CV_WIDE 0
 #endif
@@ -582,9 +584,15 @@ static void canvas_harvest(void)
 #if CV_MV_FG
     if (cv_mv_pend && reason == 0.f) {
 #if CV_WIDE
-        int r = cv_mv_wpend ? gv_mvfg_check_wide(canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS))),
-                                                 (const float *)(g_work + CV_O(GMV_STATS)))
-                            : canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+        int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+        if (cv_mv_wpend) {
+            if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
+            if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
+            else if (r < 0) cv_mv_zrun = 0;
+            else if (cv_mv_wgood < 30u && gv_mvfg_check_wide((const float *)(g_work + CV_O(GMV_STATS)))) {
+                if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; }   /* -> the drop below */
+            } else cv_mv_zrun = 0;
+        }
 #else
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
 #endif
@@ -595,13 +603,15 @@ static void canvas_harvest(void)
             if (++cv_mv_bad == 15u) {
                 cv_mv_bad = 0;
 #if CV_WIDE
-                if (cv_mv_wpend) gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad);
-                if (++cv_mv_drops >= gv_mvfg_drop_limit()) {
+                uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
+                if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
+                if (++cv_mv_drops >= lim) {
 #else
-                if (++cv_mv_drops >= 3u) {
+                const uint32_t lim = 3u;
+                if (++cv_mv_drops >= lim) {
 #endif
                     cv_mv_off = 1;
-                    lg("CANVAS: game vectors failed the check 3 times: FG without game vectors for this session\n");
+                    lg("CANVAS: game vectors failed the check %u times: FG without game vectors for this session\n", lim);
                 } else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
                 gv_mvfg_invalid();
             }
@@ -956,6 +966,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_mv_pend = mvmode; cv_mv_prev = mvmode;
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide;
+    cv_mv_wpgen = mgen;
 #endif
 #endif
 #if CV_DEPTH_FG

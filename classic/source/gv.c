@@ -299,7 +299,8 @@ static int g_mvfg_only_banned = 0;   // the last mvfg_pick found candidates, all
 // canvas dispatches gmv_splat_w instead of gmv_splat. A failed canvas check moves to the next decode of the same
 // address; after the last one the address is banned for MVFG_BAN_US like above. Tokens: dec=ax:ay:bx:by, walk=<ms>
 // (scan budget 10..40 ms). Without the flag none of this runs: g_gvwide 0, V.wide 0.
-static int g_gvwide = 0;
+static int g_gvwide = 0;      // listed in gv_wide: the GVW log (also with 'diag')
+static int g_gvwide_fg = 0;   // listed without 'diag': the wide gate takes targets for the frame
 static gvw_cfg_t g_gvwc;
 #define MVW_N 8
 static struct { uint64_t base; int hyp; } g_mvw[MVW_N];   // IO thread: current decode per address
@@ -683,11 +684,11 @@ int gv_load(void *(*alloc)(size_t, size_t, int))
 int gv_armed(void) { return g_armed; }
 
 // canvas build: the depth probe is armed only when /data/bb_probe/depth_probe exists and lists this title (or '*').
-// Tokens (spaces, commas or new lines): CUSAxxxxx | * | split (allow cutting inside a DCB entry at the alias point) |
+// Tokens (spaces, commas or new lines): CUSAxxxxx | * (unless star == 0) | split (allow cutting inside a DCB entry at the alias point) |
 // mv (dumps capture the game's velocity candidates instead of the depth) | mv=<hex address> (pin a candidate, up to 2).
 // No memory is taken here; the 4.6 MB ring + 384 KB of command memory come at the first dump (gv_io_tick).
 // 1 = the title (or '*') is listed in the file; *split set by the 'split' token. -1 = no file.
-static int list_has_title(const char *path, int *split, int *mv)
+static int list_has_title(const char *path, int *split, int *mv, int star)
 {
     int fd = sceKernelOpen(path, 0, 0);
     if (fd < 0) return -1;
@@ -704,7 +705,7 @@ static int list_has_title(const char *path, int *split, int *mv)
         char *e = p;
         while (*e && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r' && *e != '\n') e++;
         size_t len = (size_t)(e - p);
-        if (len == 1 && p[0] == '*') match = 1;
+        if (len == 1 && p[0] == '*') { if (star) match = 1; }
         else if (len == 5 && strncmp(p, "split", 5) == 0) { if (split) *split = 1; }
         else if (len == 2 && strncmp(p, "mv", 2) == 0) { if (mv) *mv = 1; }
         else if (len > 3 && strncmp(p, "mv=", 3) == 0) {
@@ -734,7 +735,7 @@ static int list_has_title(const char *path, int *split, int *mv)
 // title (state accepted, 16_16) go to g_gvwc
 static int mvw_load(void)
 {
-    int w = list_has_title(GV_DIR "/gv_wide", NULL, NULL);
+    int w = list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0);   // '*' would arm the scanner for every game
     if (w == 0) klog("[bb_probe] gv_wide file present, title %s not listed: standard game-vector gate\n", g_title);
     if (w != 1) return 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
@@ -760,7 +761,8 @@ static int mvw_load(void)
         text[k] = 0;
         gvw_profile(&g_gvwc, text);
     }
-    klog("[bb_probe] gv_wide: title %s listed (decode %s, profile %s, walk %u ms)\n", g_title,
+    klog("[bb_probe] gv_wide: title %s listed (%s, decode %s, profile %s, walk %u ms)\n", g_title,
+         g_gvwc.diag ? "diag: log only, the frame generator does not use wide targets" : "wide targets used",
          g_gvwc.forced ? "dec= token" : "hypotheses", g_gvwc.prof ? "accepted 16_16" : "none",
          g_gvwc.walk_ms ? g_gvwc.walk_ms : 10u);
     return 1;
@@ -772,18 +774,20 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
 {
     gv_read_title();
     int split = 0, mv = 0;
-    int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv);
-    int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL);
+    int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv, 1);
+    int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL, 1);
     int mvpin = 0;
-    int mvfg = list_has_title(GV_DIR "/mv_fg", NULL, &mvpin);   // 'mv=<hex>' tokens pin the target like in depth_probe
+    int mvfg = list_has_title(GV_DIR "/mv_fg", NULL, &mvpin, 1);   // 'mv=<hex>' tokens pin the target like in depth_probe
     if (diag == 0) klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title);
     if (zfg == 0) klog("[bb_probe] depth_fg file present, title %s not listed: FG without game depth\n", g_title);
     if (mvfg == 0) klog("[bb_probe] mv_fg file present, title %s not listed: FG without game vectors\n", g_title);
-    int wide = mvw_load();   // gv_wide also arms mv_fg (and with it depth_fg)
+    int wide = mvw_load();   // gv_wide also arms mv_fg (and with it depth_fg), except with 'diag' (scanner + log only)
+    int wide_fg = wide && !g_gvwc.diag;
     if (diag != 1 && zfg != 1 && mvfg != 1 && !wide) return 0;
     g_probe_diag = diag == 1;
-    g_mvfg = mvfg == 1 || wide;
+    g_mvfg = mvfg == 1 || wide_fg;
     g_gvwide = wide;
+    g_gvwide_fg = wide_fg;
     g_zfg = zfg == 1 || g_mvfg;
     g_gv_alloc = alloc;
     memset(&R, 0, sizeof(R));
@@ -798,7 +802,8 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
          g_zfg ? ", depth_fg (frame generator reads the game's depth)" : "",
          g_mv ? ", mv (dumps capture velocity candidates, no depth)" : "",
          g_mvfg ? ", mv_fg (frame generator uses the game's motion vectors)" : "",
-         g_gvwide ? ", gv_wide (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display, decode hypotheses)" : "");
+         g_gvwide_fg ? ", gv_wide (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display, decode hypotheses)" :
+         g_gvwide ? ", gv_wide diag (candidate log only)" : "");
     return 1;
 }
 
@@ -1786,7 +1791,7 @@ static int mvfg_pick_wide(uint64_t now)
         }
         const mv_cand_t *c = &g_mvc[b];
         gvw_dec_t h[GVW_MAXH];
-        int nh = gvw_hyps(&g_gvwc, c->d.fmt, c->d.num, c->cap.pitch, g_dw, g_dh, h, GVW_MAXH);
+        int nh = gvw_hyps(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, g_dw, g_dh, h, GVW_MAXH);
         int hi = mvw_hyp(c->base);
         if (hi >= nh || nh < 1) {   // every decode failed the canvas check: banned, the next candidate
             mvw_ban(c->base, now);
@@ -1819,14 +1824,20 @@ static int mvfg_pick_wide(uint64_t now)
 // gv_mvfg_invalid for a wide target: the next decode of this address (mvfg_pick_wide bans it after the last one)
 static void mvw_invalid(void)
 {
+    // the IO thread may be writing V (mvfg_pick_wide): copy the decode under the gen protocol, else no name
+    char name[sizeof(V.dec.name)];
+    uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
     uint64_t a = V.addr;
     int hyp = V.hyp, nh = V.nhyp;
+    memcpy(name, V.dec.name, sizeof(name));
+    name[sizeof(name) - 1u] = 0;
+    if ((g0 & 1u) || __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != g0) strcpy(name, "?");
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g_mvw_next_req, a, __ATOMIC_RELEASE);
     V.want_scan = 1;
-    lg("GVW decode %d/%d '%s' of %010llx failed the canvas check: %s (lost %u)\n", hyp + 1, nh, V.dec.name,
+    lg("GVW decode %d/%d '%s' of %010llx failed the canvas check: %s (lost %u)\n", hyp + 1, nh, name,
        (unsigned long long)a, hyp + 1 < nh ? "the next decode at the next scan" : "the last one, the address is banned",
        V.lost);
 }
@@ -1892,7 +1903,7 @@ static void mvfg_pick(void)
     }
     g_mvfg_only_banned = b < 0 && banned > 0;
     if (b < 0) {
-        if (g_gvwide && mvfg_pick_wide(now)) return;
+        if (g_gvwide_fg && mvfg_pick_wide(now)) return;
         lg("GVM no velocity target yet (FLOAT 16_16 %ux%u with score >= %d; %u failed the canvas check < %u s ago): FG "
            "without game vectors\n", g_dw, g_dh, MVFG_MIN_SCORE, banned, MVFG_BAN_US / 1000000u);
         return;
@@ -1948,7 +1959,7 @@ static void probe_scan(void)
         return;
     }
     P.retries = 0;
-    if (g_mv || g_mvfg) mv_collect(f);
+    if (g_mv || g_mvfg || g_gvwide) mv_collect(f);
     if (g_gvwide) mvw_scan_log(f);
     if (g_mvfg) mvfg_pick();
     int bz = -1, bd = -1;
@@ -2488,7 +2499,7 @@ int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen
     pm4_desc_t d = V.d; uint64_t a = V.addr; uint32_t w = V.w, h = V.h; float sc = V.scale;
     int vw = V.wide; gvw_dec_t dec = V.dec;
     if (__atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != g0) return 0;
-    if (g_gvwide && vw) return mvw_target(t, addr, bytes, gen, scale, d, a, w, h, g0, &dec);
+    if (g_gvwide_fg && vw) return mvw_target(t, addr, bytes, gen, scale, d, a, w, h, g0, &dec);
     if (w != 1920u || h != 1080u || d.fmt != 5u || d.num != 7u || d.depth) return 0;
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * 4u;
     if (!size || size > 0x4000000u) return 0;
@@ -2507,7 +2518,7 @@ int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen
 void gv_mvfg_invalid(void)
 {
     if (!g_mvfg || !V.ok) return;
-    if (g_gvwide && V.wide) { mvw_invalid(); return; }
+    if (g_gvwide_fg && V.wide) { mvw_invalid(); return; }
     uint64_t a = V.addr;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
@@ -2519,27 +2530,28 @@ void gv_mvfg_invalid(void)
 }
 
 // gv_wide (canvas): the decode of the target the last gv_mvfg_target returned, 1 = a wide target (gmv_splat_w)
-int gv_wide_on(void) { return g_gvwide; }
+int gv_wide_on(void) { return g_gvwide_fg; }
 int gv_mvfg_wide(float dec[4])
 {
-    if (!g_gvwide || !g_mvw_cur) return 0;
+    if (!g_gvwide_fg || !g_mvw_cur) return 0;
     for (int i = 0; i < 4; i++) dec[i] = g_mvw_dec[i];
     return 1;
 }
-// failed-check drops before the canvas turns the game vectors off for the session: 3 (more with gv_wide: the decodes)
+// failed-check drops before the canvas turns the game vectors off for the session, used by the canvas for a wide
+// target only (a standard target keeps 3): 3 + the decodes
 uint32_t gv_mvfg_drop_limit(void)
 {
-    return g_gvwide ? 3u + GVW_MAXH : 3u;
+    return g_gvwide_fg ? 3u + GVW_MAXH : 3u;
 }
-// canvas check of a wide target: zero vectors on a moving picture are a failure, not 'no evidence'
-int gv_mvfg_check_wide(int r, const float *st)
+// zero-vector test of a wide target (gvw_check): 1 = the picture moves, the vectors do not
+int gv_mvfg_check_wide(const float *st)
 {
-    return gvw_check(r, st);
+    return gvw_check(st);
 }
 void gv_mvfg_wide_note(uint32_t good, uint32_t neutral, uint32_t bad)
 {
-    if (!g_gvwide) return;
-    lg("GVW canvas check of %010llx decode %d/%d '%s' this window: good %u, no evidence %u, bad %u\n",
+    if (!g_gvwide_fg) return;
+    lg("GVW canvas check of %010llx decode %d/%d '%s' since the last PASSES line: good %u, no evidence %u, bad %u\n",
        (unsigned long long)V.addr, V.hyp + 1, V.nhyp, V.dec.name, good, neutral, bad);
 }
 

@@ -3,6 +3,7 @@
 int sscanf(const char *, const char *, ...);
 #include "gvwide.h"
 
+#define GVW_F_ALIASED 0x0020u   // PM4RT_ALIASED
 #define GVW_F_MSAA    0x0080u   // PM4RT_MSAA
 #define GVW_F_DISPLAY 0x0200u   // PM4RT_DISPLAY
 
@@ -14,7 +15,7 @@ int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_
     if (depth) return GVW_DEPTH;
     if (fmt != 5u) return GVW_FMT;                          // 16_16 only (2 x 16 bits, what gvc8 / the T# read)
     if (!gvw_num_ok(num)) return GVW_NUM;                   // UINT / SINT: image_load returns raw integers
-    if (flags & (GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
+    if (flags & (GVW_F_ALIASED | GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
     if (2u * w < dw || 2u * h < dh) return GVW_SMALL;       // below half the display size
     if (w > 2u * dw || h > 2u * dh) return GVW_BIG;
     if (score < GVW_MIN_SCORE) return GVW_SCORE;
@@ -31,7 +32,7 @@ const char *gvw_reason(int r)
     case GVW_SMALL: return "smaller than half the display";
     case GVW_BIG: return "larger than twice the display";
     case GVW_SCORE: return "score";
-    case GVW_FLAGS: return "MSAA / display buffer";
+    case GVW_FLAGS: return "ALIASED / MSAA / display buffer";
     default: return "?";
     }
 }
@@ -48,6 +49,7 @@ const char *gvw_std_reason(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t 
 
 static void gvw_set(gvw_dec_t *d, float ax, float ay, float bx, float by, const char *name)
 {
+    memset(d, 0, sizeof(*d));
     d->ax = ax; d->ay = ay; d->bx = bx; d->by = by;
     size_t n = strlen(name);
     if (n > sizeof(d->name) - 1u) n = sizeof(d->name) - 1u;
@@ -58,12 +60,13 @@ static void gvw_set(gvw_dec_t *d, float ax, float ay, float bx, float by, const 
 int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t dw, uint32_t dh,
              gvw_dec_t *out, int max)
 {
-    (void)pitch;
     if (max < 1) return 0;
     if (c && c->forced) { out[0] = c->force; return 1; }
     int n = 0;
     gvw_dec_t h[GVW_MAXH + 1];
-    if (c && c->prof && c->pfmt == fmt && c->pnum == num) h[n++] = c->pdec;   // the classic calibration of this title
+    memset(h, 0, sizeof(h));
+    if (c && c->prof && c->pfmt == fmt && c->pnum == num && (!c->ppitch || !pitch || c->ppitch == pitch))
+        h[n++] = c->pdec;   // the classic calibration of this title (same format, number type and CB pitch)
     float W = (float)dw, H = (float)dh;
     if (num == 7u) {                     // FLOAT: display px (CUSA08519 / CUSA03041), UV (CUSA00341 / CUSA00918), signs, NDC
         gvw_set(&h[n++], 1.f, 1.f, 0.f, 0.f, "px");
@@ -112,6 +115,7 @@ int gvw_token(gvw_cfg_t *c, const char *tok, uint32_t len)
         c->forced = 1;
         return 1;
     }
+    if (len == 4u && strncmp(tok, "diag", 4) == 0) { c->diag = 1; return 1; }
     if (len > 5u && strncmp(tok, "walk=", 5) == 0) {
         uint32_t ms = 0;
         for (uint32_t i = 5; i < len; i++) {
@@ -172,16 +176,13 @@ int gvw_target_ok(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32
     return size && size <= 0x4000000u;
 }
 
-int gvw_check(int r, const float *st)
+int gvw_check(const float *st)
 {
-    if (r != 0) return r;
-    float s0 = 0.f;
-    uint32_t moving = 0;
+    uint32_t moving = 0, differ = 0;
     for (uint32_t j = 0; j < 64u; ++j) {
         float e0 = st[4u * j + 1u], mag = st[4u * j + 2u];
-        s0 += e0;
+        if (e0 > .05f) differ++;
         if (mag >= .5f) moving++;
     }
-    if (moving < 8u && s0 > .03f * 64.f) return -1;
-    return 0;
+    return moving < 8u && differ >= 40u;
 }

@@ -18,29 +18,32 @@ typedef struct {
     int forced; gvw_dec_t force;                               // 'dec=ax:ay:bx:by' token
     int prof; uint32_t pfmt, pnum, ppitch; gvw_dec_t pdec;     // accepted classic profile (16_16, no swap / swizzle)
     uint32_t walk_ms;                                          // 'walk=<ms>' token: scan budget (0 = default)
+    int diag;                                                  // 'diag' token: the log only, no wide target in the frame
 } gvw_cfg_t;
 
 enum { GVW_OK = 0, GVW_DEPTH, GVW_FMT, GVW_NUM, GVW_SMALL, GVW_BIG, GVW_SCORE, GVW_FLAGS };
 
-// why the wide gate takes (GVW_OK) or refuses a colour target (flags: PM4RT_* bits; 0x80 MSAA, 0x200 display)
+// why the wide gate takes (GVW_OK) or refuses a colour target (flags: PM4RT_* bits; 0x20 ALIASED, 0x80 MSAA,
+// 0x200 display: an aliased target holds other data when the canvas reads it after the frame)
 int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
                  uint32_t dw, uint32_t dh);
 const char *gvw_reason(int r);
 // why the STANDARD gate (mvfg_pick) refuses it: diagnostics only ("" = it would take it)
 const char *gvw_std_reason(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, int score,
                            uint32_t dw, uint32_t dh, int min_score);
-// decode hypotheses for a candidate, best first; returns how many (1..max)
+// decode hypotheses for a candidate, best first; returns how many (1..max). The profile is used only for its
+// format, number type and CB pitch (pitch = the candidate's CB pitch; 0 = any)
 int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t dw, uint32_t dh,
              gvw_dec_t *out, int max);
-// one token of the flag file (not NUL terminated): 1 = understood ('dec=...', 'walk=...'), 0 = not ours
+// one token of the flag file (not NUL terminated): 1 = understood ('dec=...', 'walk=...', 'diag'), 0 = not ours
 int gvw_token(gvw_cfg_t *c, const char *tok, uint32_t len);
 // text of a classic profile: 1 = accepted 16_16 profile stored in c (pfmt / pnum / ppitch / pdec)
 int gvw_profile(gvw_cfg_t *c, const char *text);
 // the T# the canvas may read for a wide target: 16_16 UNORM / SNORM / FLOAT colour, 1/2 .. 2 x display, sane size
 int gvw_target_ok(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t pitch, uint32_t alloc_h,
                   uint32_t dw, uint32_t dh);
-// canvas check of a wide target on the 64 photometric cells of gmv_stats ({|A(x+fA)-B(x+fB)|, |A-B|, |v|, mask} x 64):
-// the standard verdict r (1 good, 0 no evidence, -1 bad), and when it has no evidence because fewer than 8 cells move
-// while the frames differ (mean |A-B| over the 64 cells > 0.03), -1: zero vectors on a moving picture (a target that
-// is not the camera's motion) must not stay accepted forever as 'no evidence'
-int gvw_check(int r, const float *st);
+// zero-vector test of a wide target on the 64 photometric cells of gmv_stats ({|A(x+fA)-B(x+fB)|, |A-B|, |v|, mask}
+// x 64): 1 = fewer than 8 cells move while at least 40 of the 64 cells differ by more than 0.05 between A and B (the
+// whole picture moves, the vectors say it does not). The canvas counts it only while the target has no 30 good
+// checks yet and drops the target after 45 such frames in a row (a fade or a flash on a proven target never does).
+int gvw_check(const float *st);
