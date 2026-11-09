@@ -861,13 +861,17 @@ static void *alloc_gv_dm(size_t len, size_t align, int type)
 //      (0 DirectMemory bytes).
 //   3. If FlexibleMemory is tight (< 24 MB free), fall back to a 50%-footprint 16-bit surface (half_sz = 4.25 MB
 //      at 1080p, g_pbuf_ycocg = 1) via alloc_flex_gpu (0 DirectMemory bytes).
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
 static void *alloc_pbuf_history(size_t surf_sz) __attribute__((unused));
 static void *alloc_pbuf_history(size_t surf_sz)
 {
     if (cusa04529_audio_fix() ||
-        ((strcmp(g_title_id, "CUSA44372") == 0 ||
+        ((VCFG_TITLE_IS(g_title_id, "CUSA44372") ||
           ((strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA11456") == 0) &&
-           surf_sz >= 0xE00000u)) &&
+           surf_sz >= 0xE00000u) ||
+          (VCFG_TITLE_IS(g_title_id, "CUSA11456") && surf_sz >= 0xE00000u)) &&   /* + the rest of its family */
          g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS))
         return NULL;
     if (g_pbuf && g_pbuf_sz > 0) return g_pbuf;
@@ -2093,7 +2097,10 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
             c->framegen = 0;
             c->mode = 0;
         }
-        if (raw_shave2_failed > 0 && strcmp(g_title_id, "CUSA06782") == 0) {
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
+        if (raw_shave2_failed > 0 && VCFG_TITLE_IS(g_title_id, "CUSA06782")) {
             if (raw_shave <= 0) raw_shave = 2;
             if (raw_reg <= 0)   raw_reg = 1;
         } else if (raw_shave2_failed > 0) {

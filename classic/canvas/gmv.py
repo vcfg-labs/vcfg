@@ -108,6 +108,61 @@ def gmv_splat(k, s):
             k.e(f'after_{tag}:')
 
 
+DW, DH = 1920, 1080   # display grid of the canvas (the quarter cells are 4x4 display px)
+
+
+def gmv_splat_w(k, s):
+    """gv_wide variant of gmv_splat (gv.h; dispatched instead of it only for a gv_wide target): the velocity target is
+    a 16_16 UNORM / SNORM / FLOAT of 1/2 .. 2 x the display size. The cell centre (display px) maps onto the target
+    by the T#'s own width / height (nearest texel), the value read through the T# (normalised for UNORM / SNORM) is
+    decoded per axis with gwide {ax, ay, bx, by}: v = a * raw + b in display px, current -> previous (B -> A), as
+    gvcal; the rest is gmv_splat."""
+    on, _, _, b = _setup(k, s)
+    i, x, y = _start(k, on)
+    t = k.desc(s['gtable'] + 32, 8)
+    wd = k.desc(s['gwide'])
+    ax, ay, bx, by = (k.cast('bitcast', k.v(f'extractelement <4 x i32> {wd},i32 {j}'), 'i32', 'float') for j in range(4))
+    t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
+    tw = k.op('add', k.op('and', t2, 16383), 1)
+    th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
+    px = k.op('add', k.op('shl', x, 2), 2)
+    py = k.op('add', k.op('shl', y, 2), 2)
+    # nearest texel under the display pixel centre: floor((p + 0.5) * size / display), clamped to the target
+    fx = k.fm(k.fa(k.cf(px), f(.5)), k.fm(k.cf(tw), f(1 / DW)))
+    fy = k.fm(k.fa(k.cf(py), f(.5)), k.fm(k.cf(th), f(1 / DH)))
+    tx = k.clip(k.cast('fptosi', k.fn('floor', fx), 'float', 'i32'), 0, k.op('sub', tw, 1))
+    ty = k.clip(k.cast('fptosi', k.fn('floor', fy), 'float', 'i32'), 0, k.op('sub', th, 1))
+    c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 3,i32 {tx},i32 {ty},<8 x i32> {t},i32 0,i32 0)')
+    vx = k.fa(k.fm(k.channel(c, 0), ax), bx)
+    vy = k.fa(k.fm(k.channel(c, 1), ay), by)
+    # NaN fails both compares -> no vector
+    ok = k.op('and', k.compare('olt', k.fn('fabs', vx), f(VMAX), 'float'),
+              k.compare('olt', k.fn('fabs', vy), f(VMAX), 'float'), 'i1')
+    dx = k.sel(ok, k.fm(vx, f(.25)), f(0))
+    dy = k.sel(ok, k.fm(vy, f(.25)), f(0))
+    _stf(k, b['gmv_vec'], k.op('shl', i, 1), dx)
+    _stf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), 1), dy)
+    z = k.clampf(k.read('depth_b', i), 0, 1)
+    zq = k.cast('fptosi', k.fm(z, f(16382)), 'float', 'i32')
+    key = k.op('or', k.op('shl', k.op('add', zq, 1), KEY_SHIFT), i)
+    mx = k.fa(k.cf(x), k.fm(dx, f(.5)))
+    my = k.fa(k.cf(y), k.fm(dy, f(.5)))
+    fx = k.cast('fptosi', k.fn('floor', k.clampf(mx, -8, QW + 8)), 'float', 'i32')
+    fy = k.cast('fptosi', k.fn('floor', k.clampf(my, -8, QH + 8)), 'float', 'i32')
+    for oy in (0, 1):
+        for ox in (0, 1):
+            ttx, tty = k.op('add', fx, ox), k.op('add', fy, oy)
+            inside = k.op('and', k.compare('ult', ttx, QW), k.compare('ult', tty, QH), 'i1')
+            tag = f'splat{oy}{ox}'
+            k.e(f'  br i1 {inside},label %{tag},label %after_{tag}')
+            k.e(f'{tag}:')
+            dst = k.op('add', k.op('mul', tty, QW), ttx)
+            k.v(f'call i32 @llvm.amdgcn.raw.buffer.atomic.umax.i32(i32 {key},<4 x i32> {b["gmv_key"]},'
+                f'i32 {k.op("shl", dst, 2)},i32 0,i32 0)')
+            k.e(f'  br label %after_{tag}')
+            k.e(f'after_{tag}:')
+
+
 def gmv_resolve(k, s):
     on, zuse, _, b = _setup(k, s)
     i, x, y = _start(k, on)
@@ -320,7 +375,7 @@ def gmv_gather(k, s):
 
 
 EMITTERS = {'gmv_clear': gmv_clear, 'gmv_splat': gmv_splat, 'gmv_resolve': gmv_resolve, 'gmv_post': gmv_post,
-            'gmv_gather': gmv_gather}
+            'gmv_gather': gmv_gather, 'gmv_splat_w': gmv_splat_w}
 PASSES = ('gmv_clear', 'gmv_splat', 'gmv_resolve', 'gmv_post', 'gmv_gather')
 # passes the runtime keeps in mv mode (by name, in schedule order), the gmv passes go after depth_near
 KEEP = ('box8', 'tiles32', 'hist32', 'cut_pause', 'hud', 'hud_anchor', 'depth_near')

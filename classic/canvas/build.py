@@ -408,10 +408,11 @@ def build(args):
         # after the depth descriptors (every other pass keeps its table offsets): gflags 16 B, velocity T# 32 B at +32,
         # V#s of gmv_key / gmv_vec / gmv_mask / gmv_stats at +64
         gtable=(table+31)&~31
-        table=gtable+144                      # + gflags2 (gmv_gather runtime flags) at +128
+        table=gtable+160                      # + gflags2 (gmv_gather runtime flags) at +128, gwide (gv_wide decode) at +144
         for s in steps:
             if s['kind'].startswith('gmv_'):
                 s['gtable']=gtable
+                s['gwide']=gtable+144
             if s['kind']=='gmv_gather':
                 s['mvflags']=gtable+128
         gmv=place_gmv(buffers,steps,work)
@@ -436,6 +437,9 @@ def build(args):
     # 720p variants (V720) of the passes that write the middle frame: compiled after every other pass, their code
     # follows the main code (CV_CODE_ALL_BYTES); CV_POOL_BYTES and every other pass keep their values
     variants=[dict(s,name=s['name']+'_720',of=i,m720=True) for i,s in enumerate(steps) if s['name'] in V720]
+    # gv_wide: gmv_splat_w (instead of gmv_splat for a gv_wide target) right after the main code, counted in it (the full
+    # canvas copies only the main code region; round64 keeps the pool and the depth offsets)
+    wvars=[dict(s,name='gmv_splat_w',kind='gmv_splat_w',of=i) for i,s in enumerate(steps) if s['name']=='gmv_splat']
     yvars=[]
     if args.pcnet:
         for i,s in enumerate(steps):
@@ -445,11 +449,11 @@ def build(args):
                     yvars.append(dict(s,name=s['name']+'_720_y',of=i,ay=True,m720=True))
     main_sizes=None
     v720_sizes=None
-    extra=[*variants,*yvars]
+    extra=[*wvars,*variants,*yvars]
     for i,step in [*enumerate(steps),*((len(steps)+j,v) for j,v in enumerate(extra))]:
-        if i==len(steps):
+        if i==len(steps)+len(wvars):
             main_sizes=sizes
-        if i==len(steps)+len(variants):
+        if i==len(steps)+len(wvars)+len(variants):
             v720_sizes=sizes
         ir=IR(buffers,idx)
         ir.mid720=step.get('m720',False)
@@ -549,6 +553,13 @@ def build(args):
         for step in variants:
             name=step['name']
             plan.append(f'    {{ "{name}", cv_{name}, {step["nwords"]*4}u, 0x{step["rsrc1"]:08x}u, 0x{step["rsrc2"]:08x}u, {step["gx"]}u, {step["gy"]}u, {step["code_offset"]}u }},')
+        plan+=['};']
+    if wvars:
+        plan+=[f'#define CV_GWIDE {gtable+144}u',f'#define CV_W_COUNT {len(wvars)}u',
+               'static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of; } cv_passw[] = {']
+        for step in wvars:
+            name=step['name']
+            plan.append(f'    {{ "{name}", cv_{name}, {step["nwords"]*4}u, 0x{step["rsrc1"]:08x}u, 0x{step["rsrc2"]:08x}u, {step["gx"]}u, {step["gy"]}u, {step["code_offset"]}u, {step["of"]}u }},')
         plan+=['};']
     if yvars:
         # pc-lite (g_cv_lite 3 / 4): the net order alone, its own compact scratch layout (place_pcl) and the Y + CoCg

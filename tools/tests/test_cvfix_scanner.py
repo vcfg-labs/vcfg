@@ -55,6 +55,7 @@ def fn(name: str, optional: bool = False) -> str:
 
 DECLS = between("#define PD_SLOTS", "// descriptors (same encodings")
 PSTRUCT = between("#define PD_DIR", "static const char *pdz_name")
+WIDE = between("// ---- gv_wide: IO thread", "// ---- gv_wide end") if "// ---- gv_wide: IO thread" in GV else ""
 
 HARNESS = r"""
 #include <stdint.h>
@@ -85,6 +86,7 @@ static char g_title[16] = "CUSA00000";
 static uint32_t g_dw = 1920, g_dh = 1080;
 static volatile int g_scan_state = 0;
 static pm4_frame_t g_scan;
+#include "gvwide.c"   /* gv_wide (gvwide.h): the V struct and the gv_wide block of gv.c */
 """
 
 SIM = r"""
@@ -296,7 +298,7 @@ def build_and_run(name: str, body: str) -> None:
 
 
 def main() -> None:
-    funcs = (fn("probe_pause_us", optional=True) + fn("mv_score") + fn("mv_collect") + fn("mvfg_pick"))
+    funcs = (fn("probe_pause_us", optional=True) + fn("mv_score") + fn("mv_collect") + WIDE + fn("mvfg_pick"))
     common = HARNESS + DECLS + PSTRUCT + funcs + fn("gv_zfg_invalid") + fn("gv_mvfg_invalid") + SIM + fn("probe_tick")
     failed = []
     for name, body in (("cvfix_scanner", common + CORE_MAIN),
