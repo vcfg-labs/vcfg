@@ -95,6 +95,8 @@ typedef struct {
     uint64_t drift_at;            /* from this time the game's flex is 32 MB lower (its own loading) */
     const char *go;               /* physhm-d.go text, NULL: no file */
     const char *ready_text;       /* raw ready text instead */
+    uint64_t va_low;              /* the 0x33 view starts this far past a 64 KB boundary (console: always 0x8000) */
+    uint32_t vq_prot03, vq_prot33;   /* VirtualQuery prot of the 0x03 / 0x33 view, 0 = 0x03 / 0x33 */
 } World;
 static World W;
 static uint64_t T;                /* fake process time, us */
@@ -109,7 +111,7 @@ static char go_text[16];
 static uint32_t cbeat_n;
 static void *raws[64]; static int nraw;
 static void ev(char c) { if (nseq < 63) seq[nseq++] = c; seq[nseq] = 0; }
-static void *aalloc(size_t n) { char *r = (char *)malloc(n + 0x10000); raws[nraw++] = r; return (void *)(((uintptr_t)r + 0xFFFF) & ~(uintptr_t)0xFFFF); }
+static void *aalloc(size_t n) { char *r = (char *)malloc(n + 0x20000); raws[nraw++] = r; return (void *)(((uintptr_t)r + 0xFFFF) & ~(uintptr_t)0xFFFF); }
 static int has_line(const char *s) { for (int i = 0; i < nlines; i++) if (strstr(lines[i], s)) return 1; return 0; }
 static int count_lines(const char *s) { int n = 0; for (int i = 0; i < nlines; i++) if (strstr(lines[i], s)) n++; return n; }
 static int creator_ready(void) {
@@ -144,7 +146,7 @@ static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
     ASSERT(prot == 0x33); ev('G');
     ASSERT(!alive03);   /* the CPU view is gone before the GPU view is mapped */
     if (W.map33_rc) return W.map33_rc;
-    n_map33++; va33 = aalloc((size_t)len); alive33 = 1; *va = va33;
+    n_map33++; va33 = (char *)aalloc((size_t)len) + W.va_low; alive33 = 1; *va = va33;
     flex_now -= W.map_charge;
     return 0;
 }
@@ -157,7 +159,20 @@ static int f_unmap(void *va, uint64_t len) {
 static int f_close(int fd) { n_calls++; n_close++; ev('C'); ASSERT(fd == 7); fd_open = 0; return 0; }
 static int64_t f_flex(void) { return flex_now - (W.drift_at && T >= W.drift_at ? 32 * (int64_t)MB : 0); }
 static int64_t f_dm(void) { return 0x41d4000; }
-static int f_vquery(const void *va, PhVq *q) { q->start = (uint64_t)(uintptr_t)va; q->end = q->start + W.pool; q->prot = 0x33; q->type = 3; q->committed = 1; return 0; }
+static int f_vquery(const void *va, PhVq *q) {
+    q->start = (uint64_t)(uintptr_t)va; q->end = q->start + W.pool; q->type = 3; q->committed = 1;
+    if (va == va03 && alive03) { ASSERT(!alive33); q->prot = W.vq_prot03 ? W.vq_prot03 : 0x03; }
+    else { ASSERT(va == va33 && alive33); q->prot = W.vq_prot33 ? W.vq_prot33 : 0x33; }
+    return 0;
+}
+static int abs_grid(const NpPlan *p, uint64_t va, uint64_t size) {   /* every group 64 KB-aligned by address, inside the view */
+    for (int g = 0; g < NP_NG; g++) {
+        if (!(p->mask >> g & 1)) continue;
+        if ((va + p->off[g]) & 0xFFFFu) return 0;
+        if (p->off[g] < p->adj || p->off[g] + p->bytes[g] > size) return 0;
+    }
+    return p->used <= size;
+}
 static int f_pid(void) { return 9139; }
 static void f_log(const char *l) { n_log++; if (nlines < 600) { int i = 0; for (; l[i] && i < 299; i++) lines[nlines][i] = l[i]; lines[nlines][i] = 0; nlines++; } }
 static int f_fstat(int fd, int64_t *size, int *mode) { ASSERT(fd == 7); *size = W.fstat_bad ? 3 : (int64_t)(W.pool / 0x4000u); *mode = 0110666; return 0; }
@@ -284,7 +299,7 @@ static uint64_t old_addr(uint32_t off)
 int main(void)
 {
     static const World z = { 0 };
-    World ok = z; ok.ready_delay = 300000; ok.pool = 32 * MB;
+    World ok = z; ok.ready_delay = 300000; ok.pool = 32 * MB; ok.va_low = 0x8000;   /* the console's view address */
     {   /* the creator .bin and its .sig for the D3 check */
         static const char tag[] = "....physhm-d.go....";
         for (int i = 0; i < 2048; i++) bin[i] = (uint8_t)(i * 7);
@@ -337,6 +352,25 @@ int main(void)
         static const uint64_t oddg[NP_NG] = { 0x123456, 0x54321, 0x234567, 0x1111, 0x2222 };   /* sizes off the grid */
         np_plan(&p, 8 * MB, oddg); ASSERT(p.mask == 31u); ASSERT(!overlap(&p));
         for (int g = 0; g < NP_NG; g++) ASSERT((p.off[g] & 0xFFFFu) == 0 && p.bytes[g] == oddg[g]);
+        /* np_plan_at: the 64 KB grid by absolute address (review B1: console views 203fe8000, 203ff8000, 2027e8000) */
+        static const uint64_t vas[5] = { 0x203fe8000ull, 0x203ff8000ull, 0x2027e8000ull, 0x200000000ull, 0x200000100ull };
+        static const uint64_t adjs[5] = { 0x8000, 0x8000, 0x8000, 0, 0xFF00 };
+        static const uint32_t want8k[6] = { 31u, 31u, 27u, 0u, 0u, 0u };   /* 8 MB - 32 KB: under the 8 MB history */
+        for (int v = 0; v < 5; v++) {
+            ASSERT(np_view_adj(vas[v]) == adjs[v]);
+            for (int k = 0; k < 6; k++) {
+                np_plan_at(&p, vas[v], sizes[k] * MB, GRP);
+                ASSERT(p.mask == (adjs[v] ? want8k[k] : want[k])); ASSERT(!overlap(&p));
+                ASSERT(abs_grid(&p, vas[v], sizes[k] * MB));
+                if (p.mask) { ASSERT(p.adj == adjs[v]); if (p.mask == 31u) ASSERT(p.used == adjs[v] + CV_POOL_BYTES); }
+                else ASSERT(p.used == 0 && p.adj == 0);
+            }
+        }
+        np_plan_at(&p, 0x203fe8000ull, CV_POOL_BYTES + 0x8000, GRP); ASSERT(p.mask == 31u && abs_grid(&p, 0x203fe8000ull, CV_POOL_BYTES + 0x8000));
+        np_plan_at(&p, 0x203fe8000ull, CV_POOL_BYTES + 0x7FFF, GRP); ASSERT(p.mask != 31u);   /* the skip is not free */
+        np_plan_at(&p, 0x203fe8000ull, 0x8000, GRP); ASSERT(p.mask == 0);                     /* nothing past the skip */
+        np_plan_at(&p, 0x203fe8000ull, 0x4000, GRP); ASSERT(p.mask == 0);                     /* view smaller than the skip */
+        np_plan_at(&p, 0x203fe8000ull, 8 * MB, oddg); ASSERT(p.mask == 31u && abs_grid(&p, 0x203fe8000ull, 8 * MB));
     }
 
     /* ---- 3. fit: pool + free game memory ---- */
@@ -401,6 +435,11 @@ int main(void)
         ASSERT(p && p->mask == 31u && sz == 32 * MB && va == (uint64_t)(uintptr_t)va33);
         ASSERT(sg == ((1u << NP_G_WEIGHTS) | (1u << NP_G_CODE)));
         ASSERT(stage_w == (uint8_t *)va33 + p->off[NP_G_WEIGHTS] && stage_c == (uint8_t *)va33 + p->off[NP_G_CODE]);
+        ASSERT(((uint64_t)(uintptr_t)va33 & 0xFFFFu) == 0x8000u);   /* the view as on the console */
+        ASSERT(p->adj == 0x8000u && abs_grid(p, va, sz));               /* every group on the 64 KB grid by address */
+        ASSERT(((uintptr_t)stage_w & 0xFFFFu) == 0 && ((uintptr_t)stage_c & 0xFFFFu) == 0);
+        ASSERT(has_line("(32 KB of the view unused)")); ASSERT(!has_line("NP-GPU-VA-BAD"));
+        ASSERT(has_line("VQ cpu (0x03 view)") && has_line("VQ gpu (0x33 view)"));
         ASSERT(has_line("NETPOOL READY title CUSA05571: pool 32 MB")); ASSERT(has_line("AUTOSTART SENT 2048 bytes"));
         ASSERT(has_line("CHARGE at open + map")); ASSERT(has_line("-> not the game")); ASSERT(has_line("written once on this thread"));
         ASSERT(has_line("group history (frame A 1080p)")); ASSERT(count_lines("-> POOL") == 5);
@@ -497,17 +536,37 @@ int main(void)
         w = ok; w.ready_text = "vcfg-phd 1\nsize 12345\n"; reset(w); run_until(3000000);
         ASSERT(st() == NP_FAILED && has_line("NP-BAD-READY") && n_open == 0);
         for (int k = 0; k < 5; k++) { ASSERT(n_send <= 1); }
+        /* P1: the 0x33 view without CPU read + write: nothing of ours touches it, all released */
+        w = ok; w.vq_prot33 = 0x30; reset(w); run_until(3000000);
+        ASSERT(st() == NP_FAILED && has_line("NP-NO-CPU-ACCESS") && n_stage == 0 && !alive33 && !alive03 && !fd_open);
+        ASSERT(done_written == 1 && attached_written == 0);
+        w = ok; w.vq_prot33 = 0x32; reset(w); run_until(3000000);   /* write only for the CPU: refused too */
+        ASSERT(st() == NP_FAILED && has_line("NP-NO-CPU-ACCESS") && n_stage == 0);
+        /* the short 0x03 view without CPU read + write: refused before the pattern read, the 0x33 view never mapped */
+        w = ok; w.vq_prot03 = 0x01; reset(w); run_until(3000000);
+        ASSERT(st() == NP_FAILED && has_line("NP-NO-CPU-ACCESS") && n_map33 == 0 && !alive03 && !fd_open && done_written == 1);
+        ASSERT(!has_line("creator pattern through"));
     }
-    {   /* pool sizes: 4 MB is given back, 8 MB = the history (nothing for the CPU to write), 16 MB = all but the history */
+    {   /* pool sizes, view at ...8000 as on the console: 4 and 8 MB are given back (8 MB - 32 KB is under the history),
+           16 MB = all but the history, 24 MB = all */
         World w = ok; w.pool = 4 * MB; reset(w); run_until(3000000);
         ASSERT(st() == NP_FAILED && has_line("NP-POOL-TOO-SMALL") && !alive33 && !fd_open && done_written == 1 && n_stage == 0);
         w = ok; w.pool = 8 * MB; reset(w); run_until(3000000);
-        ASSERT(st() == NP_READY && g_np.plan.mask == 4u && n_stage == 0 && g_np.staged == 0);
+        ASSERT(st() == NP_FAILED && has_line("NP-POOL-TOO-SMALL") && !alive33 && !fd_open && done_written == 1 && n_stage == 0);
         w = ok; w.pool = 16 * MB; reset(w); run_until(3000000);
         ASSERT(st() == NP_READY && g_np.plan.mask == 27u && n_stage == 1 && stage_w && stage_c);
+        ASSERT(abs_grid(&g_np.plan, (uint64_t)(uintptr_t)va33, 16 * MB));
         ASSERT(count_lines("-> game memory") == 1);
         w = ok; w.pool = 24 * MB; reset(w); run_until(3000000);
-        ASSERT(st() == NP_READY && g_np.plan.mask == 31u);
+        ASSERT(st() == NP_READY && g_np.plan.mask == 31u && abs_grid(&g_np.plan, (uint64_t)(uintptr_t)va33, 24 * MB));
+        /* a 64 KB-aligned view: nothing skipped, 8 MB = the history (nothing for the CPU to write) */
+        w = ok; w.va_low = 0; w.pool = 8 * MB; reset(w); run_until(3000000);
+        ASSERT(st() == NP_READY && g_np.plan.mask == 4u && g_np.plan.adj == 0 && n_stage == 0 && g_np.staged == 0);
+        ASSERT(has_line("(0 KB of the view unused)"));
+        w = ok; w.va_low = 0; reset(w); run_until(3000000);
+        ASSERT(st() == NP_READY && g_np.plan.mask == 31u && g_np.plan.adj == 0 && g_np.plan.off[NP_G_SCRATCH] == 0);
+        w = ok; w.va_low = 0x1000; reset(w); run_until(3000000);   /* any other page offset: the same rule */
+        ASSERT(st() == NP_READY && g_np.plan.adj == 0xF000 && abs_grid(&g_np.plan, (uint64_t)(uintptr_t)va33, 32 * MB));
     }
 
     /* ---- 6. cv_addr ---- */
@@ -530,6 +589,18 @@ int main(void)
             ASSERT(a >= pool + p.off[g] && a < pool + p.off[g] + p.bytes[g]); ASSERT(a - (pool + p.off[g]) == offs[i] - cv_np_start[g]);
         }
         ASSERT(cv_addr(4096u) == (uint64_t)(uintptr_t)g_work + 4096u);   /* scratch names: pool + CV_O(X) is the same address */
+        {   /* the console's view at ...8000: canvas_np_choose sets base = va + off[g]; every group address on the 64 KB grid */
+            NpPlan q; const uint64_t v8 = 0x203fe8000ull; np_plan_at(&q, v8, 32 * MB, GRP);
+            for (int g = 0; g < NP_NG; g++) g_cv_np_base[g] = v8 + q.off[g];
+            g_cv_np = q.mask;
+            static const uint32_t starts[NP_NG] = { 0u, CV_WEIGHT_OFFSET, CV_HISTORY_OFFSET, CV_CODE_OFFSET, CV_DEPTH_A_OFFSET };
+            for (int g = 0; g < NP_NG; g++) {
+                ASSERT((cv_addr(starts[g]) & 0xFFFFu) == 0);
+                ASSERT(cv_addr(starts[g]) >= v8 + 0x8000u && cv_addr(starts[g]) + q.bytes[g] <= v8 + 32 * MB);
+            }
+            for (int g = 0; g < NP_NG; g++) g_cv_np_base[g] = pool + p.off[g];
+            g_cv_np = p.mask;
+        }
         np_plan(&p, 16 * MB, GRP);   /* all but the history: the history block of its own */
         g_cv_np = p.mask; g_cv_hist = (void *)(uintptr_t)0x600000000ull;
         for (int g = 0; g < NP_NG; g++) g_cv_np_base[g] = pool + p.off[g];
@@ -595,6 +666,17 @@ def static_checks():
     assert "D-LATE-GAME-PAYS %u" not in PH_H and "RESULT D-LATE" not in PH_H
     verdict = between(PH_H, "static void ph_d_verdict(", "// Holding: heartbeat")
     assert "ph_d_cls(d->open_f" in verdict and "ph_d_cls(d->worst_f" not in verdict
+    # review fixes: the plan by absolute address, VQ before the CPU touches a view, the work gate, one service thread
+    opn = between(core, "static void np_open(", "/* Holding: heartbeat")
+    assert "np_plan_at(&n->plan, (uint64_t)(uintptr_t)n->vg, size, n->grp);" in opn and "np_plan(&n->plan" not in opn
+    assert "(g & (NP_ALIGN - 1u))" not in opn, "the view itself is never required on the 64 KB grid (console: ...8000)"
+    assert opn.count("np_vq_cpu_ok(") == 2
+    assert opn.find("np_vq_cpu_ok(o, va,") < opn.find("cache_flush(va, size)"), "VQ of the 0x03 view before its first read"
+    assert opn.find("np_vq_cpu_ok(o, n->vg,") < opn.find("x->stage(w, c)"), "VQ of the 0x33 view before the fill"
+    gate = MAIN_C[MAIN_C.rfind("\n", 0, MAIN_C.find('safe_refuse("NO WORK MEM")') - 500):MAIN_C.find('safe_refuse("NO WORK MEM")')]
+    assert "!(g_cv_np & CV_NP_SCRATCH)" in gate, "NO WORK MEM gate: not for the pool's scratch"
+    start = between(ps4, "static void np_start(void)", "// The frame-120 set-up")
+    assert "__atomic_exchange_n(&started, 1" in start, "np_start: one thread even if both flip hooks race"
     print("netpool static checks: passed")
 
 

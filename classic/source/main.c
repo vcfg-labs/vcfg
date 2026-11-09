@@ -3283,7 +3283,11 @@ static void safe_try_activate(uint32_t handle)
     // so late activation consumes 0 extra bytes of DirectMemory.
     size_t safe_flex_av = 0;
     int safe_fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&safe_flex_av);
-    if (!g_pre_work && dm_avail(0x10000) < WORK_SZ_8 &&
+    if (!g_pre_work &&
+#ifdef VCFG_NETPOOL
+        !(g_cv_np & CV_NP_SCRATCH) &&   // netpool: the work block is the pool's scratch group (np_fit checked the rest)
+#endif
+        dm_avail(0x10000) < WORK_SZ_8 &&
         safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u) {
         safe_refuse("NO WORK MEM");
         return;
@@ -3322,6 +3326,13 @@ static void safe_try_activate(uint32_t handle)
             g_work_garlic = 0;
         }
 #ifdef VCFG_NETPOOL
+        // NOHIST form (16 MB pool only): this 8 MB block is NOT seen by the memory valve (hibernate_work_dm,
+        // yield_early_dm_in_range and the step-2/4 gates all key on g_pre_work_phys, here -1 = the pool). Kept so on
+        // purpose: the plugin asks the creator for 32 MB (physhm-d.go "32", NOHIST never occurs then), the valve is
+        // shared by every title, and teaching it a second canvas block (release + re-allocation on recovery) is a
+        // change of its own, untested on the console. With a 16 MB pool (owner's go = "16") the game holds ~25 MB less
+        // than under the full DirectMemory canvas, but the valve cannot hand these 8 MB back to it; np_fit checked
+        // that the block fits before this layout was chosen.
         if (g_pre_work && g_cv_np && !(g_cv_np & CV_NP_HISTORY) && !g_cv_hist) {   // the history beside a 16 MB pool
             g_dm_no_flex = 1;
             g_cv_hist = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CODE_OFFSET - CV_HISTORY_OFFSET, 0x10000u, 3,

@@ -68,7 +68,8 @@ static int64_t np_arena_alloc(NpArena *a, uint64_t bytes, uint64_t align)
 typedef struct {
     uint32_t mask;                       /* bit g: group g lives in the pool */
     uint64_t off[NP_NG], bytes[NP_NG];   /* its offset in the pool */
-    uint64_t used;
+    uint64_t used;                       /* end of the last group, from the same origin as off[] */
+    uint64_t adj;                        /* np_plan_at: bytes skipped at the start of the view to reach the 64 KB grid */
 } NpPlan;
 
 /* Largest first, each group whole (a group is one allocation; one that does not fit stays in game memory):
@@ -80,6 +81,7 @@ static void np_plan(NpPlan *p, uint64_t pool, const uint64_t *grp)
     NpArena a;
     np_arena_init(&a, pool);
     p->mask = 0;
+    p->adj = 0;
     for (int g = 0; g < NP_NG; g++) p->off[g] = p->bytes[g] = 0;
     for (int k = 0; k < NP_NG; k++) {
         int g = k_np_order[k];
@@ -95,6 +97,24 @@ static void np_plan(NpPlan *p, uint64_t pool, const uint64_t *grp)
         a.used = 0;
     }
     p->used = a.used;
+}
+
+/* The view the kernel gives is NOT on the 64 KB grid: on the console the 0x33 view of the pool always ended in 0x8000
+   (203fe8000, 203ff8000, 2027e8000). The groups go on the grid by ABSOLUTE address: the first adj bytes of the view
+   (0 or up to 64 KB - 256) stay unused, the plan is made for size - adj, and every offset is from the view start
+   (off[g] = adj + offset in the aligned part), so va + off[g] is a 64 KB-aligned GPU address for every consumer.
+   A view at ...8000 costs 32 KB: 32 / 24 MB still hold all five groups, 16 MB all but the history, 8 MB nothing
+   (8 MB - 32 KB is under the 8 MB history) -> NP-POOL-TOO-SMALL. */
+static uint64_t np_view_adj(uint64_t va) { return (NP_ALIGN - (va & (NP_ALIGN - 1u))) & (NP_ALIGN - 1u); }
+static void np_plan_at(NpPlan *p, uint64_t va, uint64_t size, const uint64_t *grp)
+{
+    uint64_t adj = np_view_adj(va);
+    np_plan(p, size > adj ? size - adj : 0u, grp);
+    if (!p->mask) return;
+    for (int g = 0; g < NP_NG; g++)
+        if (p->mask & (1u << g)) p->off[g] += adj;
+    p->used += adj;
+    p->adj = adj;
 }
 
 /* ---- does the canvas fit: pool + free game memory ---- */
@@ -198,6 +218,20 @@ static void np_reset_state(void)
     g_np.fd = -1;
 }
 
+/* VirtualQuery of a view before the CPU touches it: logged; 0 only when the query answers and the view has no CPU read +
+   write (prot & 3 != 3) - then nothing of ours reads or writes it (a failed query proceeds, as variant 51). */
+static int np_vq_cpu_ok(const PhOps *o, const void *va, const char *tag)
+{
+    PhVq q;
+    q.start = q.end = 0;
+    q.prot = q.type = q.flex = q.direct = q.committed = 0;
+    int rc = o->vquery(va, &q);
+    ph_log(o, "VQ %s va %p -> rc 0x%08x range 0x%llx..0x%llx prot 0x%x type %d flexible %d direct %d committed %d", tag, va,
+           (unsigned)rc, (unsigned long long)q.start, (unsigned long long)q.end, q.prot, q.type, q.flex, q.direct,
+           q.committed);
+    return rc != 0 || (q.prot & 0x3) == 0x3;
+}
+
 static void np_end(const PhOps *o, const char *res, const char *why)
 {
     Np *n = &g_np;
@@ -288,6 +322,13 @@ static void np_open(const PhOps *o, const NpX *x, uint64_t size, uint64_t now)
         np_end(o, "NP-STOPPED", "mmap 0x03");
         return;
     }
+    if (!np_vq_cpu_ok(o, va, "cpu (0x03 view)")) {   /* before the first CPU read of the pool */
+        rc = o->unmap(va, size);
+        ph_log(o, "munmap(0x03 view) -> 0x%08x", (unsigned)rc);
+        o->write_text(NP_DIR "/physhm-d.done", "stopped\n");
+        np_end(o, "NP-NO-CPU-ACCESS", "VirtualQuery of the 0x03 view: no CPU read + write");
+        return;
+    }
     unsigned bad = 0;
     {
         volatile uint64_t *w = (volatile uint64_t *)va;
@@ -314,11 +355,15 @@ static void np_open(const PhOps *o, const NpX *x, uint64_t size, uint64_t now)
         return;
     }
     f[3] = o->flex_av(); m[3] = o->dm_av();
-    ph_vq(o, n->vg, "gpu");
+    if (!np_vq_cpu_ok(o, n->vg, "gpu (0x33 view)")) {   /* the weights and code are written through this view below */
+        o->write_text(NP_DIR "/physhm-d.done", "stopped\n");
+        np_end(o, "NP-NO-CPU-ACCESS", "VirtualQuery of the 0x33 view: no CPU read + write");
+        return;
+    }
     {
         uint64_t g = (uint64_t)(uintptr_t)n->vg;
-        if ((g & (NP_ALIGN - 1u)) || ((g + size - 1u) >> 48)) {
-            ph_log(o, "GPU view %p: not on the 64 KB grid or beyond 48 bits", n->vg);
+        if ((g & (NP_MIN_ALIGN - 1u)) || ((g + size - 1u) >> 48)) {   /* the 64 KB grid is np_plan_at's: by absolute address */
+            ph_log(o, "GPU view %p: not on the 256-byte grid or beyond 48 bits", n->vg);
             o->write_text(NP_DIR "/physhm-d.done", "stopped\n");
             np_end(o, "NP-GPU-VA-BAD", "address of the 0x33 view");
             return;
@@ -348,10 +393,16 @@ static void np_open(const PhOps *o, const NpX *x, uint64_t size, uint64_t now)
         o->write_text(NP_DIR "/physhm-d.attached", t);
     }
     np_beat(o, o->now_us());
-    np_plan(&n->plan, size, n->grp);
+    {
+        uint64_t adj = np_view_adj((uint64_t)(uintptr_t)n->vg);
+        np_plan_at(&n->plan, (uint64_t)(uintptr_t)n->vg, size, n->grp);
+        ph_log(o, "GPU view %p, %u MB: groups on the 64 KB grid from %p (%llu KB of the view unused), %llu bytes usable",
+               n->vg, mb, (void *)((uint8_t *)n->vg + adj), (unsigned long long)(adj / 1024u),
+               (unsigned long long)(adj < size ? size - adj : 0u));
+    }
     if (!n->plan.mask) {
         o->write_text(NP_DIR "/physhm-d.done", "too small\n");
-        np_end(o, "NP-POOL-TOO-SMALL", "neither the scratch nor the history group fits");
+        np_end(o, "NP-POOL-TOO-SMALL", "neither the scratch nor the history group fits the 64 KB-aligned part of the view");
         return;
     }
     /* CPU-written groups: written once, here, before any frame uses the pool (the frame path never writes them) */
@@ -502,7 +553,8 @@ static int np_hold_now(uint64_t now, uint64_t *t_first, int *over)
     return 1;
 }
 
-/* The canvas decision: the plan of a ready pool, else NULL. */
+/* The canvas decision: the plan of a ready pool, else NULL. *va is the view start; plan->off[] already counts the
+   np_plan_at skip, so va + off[g] is the group's 64 KB-aligned address. */
 static const NpPlan *np_ready_plan(uint64_t *va, uint64_t *size, uint32_t *staged)
 {
     Np *n = &g_np;
@@ -644,9 +696,8 @@ static void *np_thread(void *arg)
 // has no use for the pool.
 static void np_start(void)
 {
-    static int started = 0;
-    if (started || !g_np.on) return;
-    started = 1;
+    static int started = 0;   // both flip hooks call this; their first flips may run at once on two threads
+    if (!g_np.on || __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
     if (!g_canvas_mode) {
         g_np.on = 0;
         lg("netpool: listed, but this launch is not a canvas launch: the pool is not requested\n");
