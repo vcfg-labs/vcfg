@@ -449,8 +449,11 @@ int main(void)
 def check_sources() -> None:
     """Source checks: the boot decision in plugin_load and the 2.36 profile / arena-shave rule of the CUSA11456 family."""
     main_c = lv.MAIN_C
-    assert re.search(r"g_canvas_mode = m == 8 && !g_bench_enabled && !cv_classic_title\(\);", main_c), \
-        "plugin_load must keep CUSA13323 on the classic path (cv_classic_title)"
+    # netpool: classic unless /data/bb_probe/netpool lists the title (np_install; without netpool.h np_canvas stays 0)
+    assert re.search(r"int np_canvas = 0;[^\n]*\n#ifdef VCFG_NETPOOL\n\s*if \(m == 8 && !g_bench_enabled\) np_canvas = "
+                     r"np_install\(cv_classic_title\(\)\);\n#endif\n\s*g_canvas_mode = m == 8 && !g_bench_enabled && "
+                     r"\(!cv_classic_title\(\) \|\| np_canvas\);", main_c), \
+        "plugin_load must keep CUSA13323 on the classic path (cv_classic_title) unless netpool lists it"
     assert "canvas_lowmem_to_classic" not in main_c, "no generic classic fallback at frame 120 (variant B)"
     assert "g_canvas_mode && g_mem_tight) { safe_refuse" not in main_c, "tight alone decides nothing (litepool merge)"
     assert re.search(r'else if \(!g_cv_lite\) \{\s*g_cv_720 = 0;\s*safe_refuse\("CANVAS LOWMEM"\);\s*return;', main_c), \
