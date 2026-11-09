@@ -1,9 +1,10 @@
 // physhm probe, stage A: does the game process get physical shared memory (physhm_open, raw syscall 629) and which
 // budget pays for it. Off unless /data/bb_probe/physhm_probe lists this title (whole word, e.g. "CUSA05571").
 // Runs once on the plugin's io thread at the first wake with g_flips >= PH_FRAME (after the frame-120 setup), never on
-// the flip path. Takes 2 MB: physhm_open -> ftruncate -> mmap prot 0x03 (CPU writes/reads one word per 16 KB page) ->
-// a second mmap prot 0x33 (map, VirtualQuery, unmap only: no CPU or GPU access through it) -> munmap -> close ->
-// physhm_unlink. Flex and DirectMemory are logged after every step. Any refusal: free what was taken, stop.
+// the flip path. Takes 2 MB: physhm_open -> fstat check -> physhm_unlink -> ftruncate -> mmap prot 0x03 (CPU
+// writes/reads one word per 16 KB page) -> a second mmap prot 0x33 (map, VirtualQuery, unmap only: no CPU or GPU
+// access through it) -> munmap -> close (unlink again only if the first one was refused). Flex and DirectMemory are
+// logged after every step. Any refusal: free what was taken, stop.
 // Never: /dev/dmem*, fork, budget syscalls, GPU work, MAP_FIXED, anything on the game's own memory.
 // Output: /data/bb_probe/physhm-<TITLE>.txt (own file, like mem-<TITLE>.txt of memprobe.h).
 // The core below talks to the kernel only through PhOps, so tools/tests/test_physhm_probe.py runs it on a PC.
@@ -23,6 +24,9 @@
 #define PH_PAT 0x5643464750485331ull   /* "VCFGPHS1" ^ page index */
 #define PH_FULL 0x180000ll          /* a drop of >= 1.5 MB = the 2 MB object */
 #define PH_ZERO 0x40000ll           /* within +-256 KB = nothing */
+#define PH_S_IFMT 0170000
+#define PH_S_IFREG 0100000
+#define PH_S_IFDIR 0040000
 
 typedef struct {
     uint64_t start, end;
@@ -42,6 +46,7 @@ typedef struct {
     int (*vquery)(const void *va, PhVq *q);
     int (*pid)(void);
     void (*log)(const char *line);
+    int (*fstat_fd)(int fd, int64_t *size, int *mode);                    /* 0 or SCE error code */
 } PhOps;
 
 enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
@@ -119,9 +124,9 @@ static void ph_init(const PhOps *o, const char *title)
            g_ph_title, PH_FRAME);
 }
 
-static const char *const k_ph_step[10] = { "before", "after physhm_open", "after ftruncate", "after mmap 0x03",
+static const char *const k_ph_step[10] = { "before", "after physhm_open + unlink", "after ftruncate", "after mmap 0x03",
                                            "after CPU write", "after mmap 0x33", "after munmap 0x33",
-                                           "after munmap 0x03", "after close", "after physhm_unlink" };
+                                           "after munmap 0x03", "after close", "end" };
 
 static void ph_point(const PhOps *o, int k)
 {
@@ -181,6 +186,29 @@ static void ph_run(const PhOps *o, uint32_t flips)
         return;
     }
     int fd = (int)fdl;
+    // Review B1: 629 is known on PS4 only from emulator tables. Any fd >= 0 could be someone else's (a save file,
+    // our log): before ftruncate/mmap/close touch it, it must look like a new empty object, not a file or directory.
+    // Otherwise stop and leave the fd alone (no ftruncate, no close, no 630).
+    {
+        int64_t sz = -1;
+        int mode = 0;
+        int src = o->fstat_fd(fd, &sz, &mode);
+        ph_log(o, "fstat(fd %d) -> 0x%08x mode 0%o size %lld", fd, (unsigned)src, (unsigned)mode, (long long)sz);
+        int ft = mode & PH_S_IFMT;
+        if (src != 0 || sz != 0 || ft == PH_S_IFREG || ft == PH_S_IFDIR) {
+            ph_log(o, "RESULT NOT-PHYSHM-FD (syscall 629 returned %d, which is not a new empty physhm object: "
+                      "the probe stops and does not touch, truncate or close it)", fd);
+            return;
+        }
+    }
+    // Review B2: the name goes right away (an fd or a view keeps the object, as measured on PS5), so a crash on any
+    // later step leaves nothing named in the kernel. Refused: tried again after close.
+    int unlinked = 0;
+    {
+        long ur = o->sys_unlink(name, &err);
+        ph_log(o, "physhm_unlink (syscall 630) right after open -> %ld errno %d", ur, err);
+        unlinked = ur >= 0;
+    }
     ph_point(o, 1);
     const char *stop = 0;
     int left = 0;
@@ -228,8 +256,8 @@ unmap_cpu:
     ph_point(o, 7);
     if (rc) { left = 1; if (!stop) stop = "munmap 0x03"; }
     if (left) {
-        ph_log(o, "a view is left mapped: fd %d and name %s kept until the game exits (no close/unlink under a live view)",
-               fd, name);
+        ph_log(o, "a view is left mapped: fd %d kept until the game exits (no close under a live view); name %s",
+               fd, unlinked ? "already unlinked" : "STILL LINKED");
         ph_log(o, "RESULT STOPPED at %s", stop);
         return;
     }
@@ -237,16 +265,21 @@ close_out:
     rc = o->close_fd(fd);
     ph_log(o, "close(fd %d) -> 0x%08x", fd, (unsigned)rc);
     ph_point(o, 8);
-    rc = (int)o->sys_unlink(name, &err);
-    ph_log(o, "physhm_unlink (syscall 630) -> %d errno %d", rc, err);
+    if (!unlinked) {
+        long ur = o->sys_unlink(name, &err);
+        ph_log(o, "physhm_unlink (syscall 630) again after close -> %ld errno %d", ur, err);
+        unlinked = ur >= 0;
+    }
     ph_point(o, 9);
+    int freed;
     {
         int64_t df = r->flex[9] - r->flex[0], dd = r->dm[9] - r->dm[0];
-        int ok = r->flex[9] >= 0 && r->dm[9] >= 0 && ph_cls(-df) == 0 && ph_cls(-dd) == 0;
-        ph_log(o, "VERDICT freed: %s (flex %+lld KB, dm %+lld KB vs before)", ok ? "yes" : "no", (long long)df / 1024,
-               (long long)dd / 1024);
+        freed = r->flex[9] >= 0 && r->dm[9] >= 0 && ph_cls(-df) == 0 && ph_cls(-dd) == 0;
+        ph_log(o, "VERDICT freed: %s (flex %+lld KB, dm %+lld KB vs before; name %s)", freed ? "yes" : "no",
+               (long long)df / 1024, (long long)dd / 1024, unlinked ? "unlinked" : "STILL LINKED");
     }
-    if (stop) { ph_log(o, "RESULT STOPPED at %s", stop); return; }
+    const char *leak = !unlinked ? "the name could not be unlinked" : (!freed ? "flex/DM did not come back" : 0);
+    if (stop) { ph_log(o, "RESULT STOPPED at %s%s%s", stop, leak ? "; LEAK: " : "", leak ? leak : ""); return; }
     r->verdict = ph_verdict(r);
     {
         int64_t cf = r->flex[0] - r->flex[2], cd = r->dm[0] - r->dm[2];
@@ -259,10 +292,20 @@ close_out:
     }
     if (r->gpu_rc == 0) ph_log(o, "VERDICT gpu_prot: 0x33 ACCEPTED by mmap (no GPU access was made)");
     else ph_log(o, "VERDICT gpu_prot: 0x33 REFUSED rc 0x%08x", (unsigned)r->gpu_rc);
+    // Review B3: in stage A the game is creator and mapper at once. OK only means stage B is worth doing; what a
+    // mapping in ANOTHER process costs is answered by stage B alone.
     if (r->verdict == PH_V_MAPPER_PAYS) ph_log(o, "RESULT PATH-CLOSED (mapping physhm charges the game)");
     else if (r->gpu_rc) ph_log(o, "RESULT GPU-PROT-REFUSED");
     else if (r->verdict == PH_V_UNCLEAR) ph_log(o, "RESULT UNCLEAR (the game changed its memory during the probe: run again)");
-    else ph_log(o, "RESULT OK-FOR-STAGE-B (the mapping did not charge the game)");
+    else if (leak) ph_log(o, "RESULT LEAK (%s: no OK while the object may still be held; repeat the probe)", leak);
+    else if (r->verdict == PH_V_NOT_IN_GAME)
+        ph_log(o, "RESULT OK-FOR-STAGE-B nothing-visible (neither sizing nor mapping showed in the game's flex/DM; "
+                  "a pool the probe cannot see may still pay)");
+    else
+        ph_log(o, "RESULT OK-FOR-STAGE-B creator-paid (the game paid at ftruncate; stage A cannot tell what a mapping "
+                  "in another process costs)");
+    if (leak && (r->verdict == PH_V_MAPPER_PAYS || r->gpu_rc || r->verdict == PH_V_UNCLEAR))
+        ph_log(o, "RESULT LEAK (%s)", leak);
 }
 
 // Once: the first call with flips >= PH_FRAME.
@@ -326,6 +369,15 @@ static int ph_ps4_map(uint64_t len, int prot, int flags, int fd, void **va)
 }
 static int ph_ps4_unmap(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }
 static int ph_ps4_close(int fd) { return sceKernelClose(fd); }
+static int ph_ps4_fstat(int fd, int64_t *size, int *mode)
+{
+    union { OrbisKernelStat st; uint8_t raw[512]; } u;   // room to spare if the kernel struct is larger
+    memset(&u, 0, sizeof(u));
+    int rc = sceKernelFstat(fd, &u.st);
+    *size = rc == 0 ? (int64_t)u.st.st_size : -1;
+    *mode = rc == 0 ? (int)u.st.st_mode : 0;
+    return rc;
+}
 static int64_t ph_ps4_flex(void)
 {
     size_t v = mp_flex_av();
@@ -388,7 +440,8 @@ static void ph_ps4_log(const char *msg)
 }
 
 static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
-                                ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log };
+                                ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log,
+                                ph_ps4_fstat };
 
 // debug_hooks_install(), after mp_install(): reads the flag file only.
 static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }
