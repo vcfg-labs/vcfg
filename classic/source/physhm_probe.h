@@ -33,6 +33,11 @@ typedef struct {
     const char *src;
 } PhTry;
 #define PH_NTRY 10
+// Stage B: the creator (tools/physhm_creator/creator.c, a separate process) owns the object; handshake files.
+#define PH_B_NAME "/vcfg-phb"
+#define PH_B_PAT 0x5643464750484231ull   /* "VCFGPHB1" ^ page, written by the creator */
+#define PH_B_WAIT 3600u                  /* frames after PH_FRAME to wait for the ready file (~2 min at 30 fps) */
+#define PH_B_DIR "/data/bb_probe"
 #define PH_FD_SCAN 1024             /* fd numbers checked (read-only) before the sweep */
 static const PhTry k_ph_try[PH_NTRY] = {
     { 0, 0, 0, 0x0a02, 0600, 0x0c, "PS5 10.01 exact" },
@@ -76,6 +81,8 @@ typedef struct {
     void (*log)(const char *line);
     int (*fstat_fd)(int fd, int64_t *size, int *mode);                    /* 0 or SCE error code */
     int (*fd_used)(int fd);                                                /* read-only: 0 = no open fd there */
+    int (*read_text)(const char *path, char *buf, int n);                  /* stage B handshake: bytes, < 0 none */
+    int (*write_text)(const char *path, const char *text);
 } PhOps;
 
 enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
@@ -88,6 +95,8 @@ typedef struct {
 static int g_ph_on = 0;
 static PhResult g_ph_res;
 static char g_ph_title[16];
+static int g_ph_stage_b = 0;      // flag token "stage=b": open the creator's object instead of creating one
+static uint32_t g_ph_b_next = 0;  // next frame to look for the creator's ready file
 
 static void ph_reset_state(void)
 {
@@ -95,6 +104,8 @@ static void ph_reset_state(void)
     for (unsigned i = 0; i < sizeof(g_ph_res); i++) p[i] = 0;
     g_ph_on = 0;
     g_ph_title[0] = 0;
+    g_ph_stage_b = 0;
+    g_ph_b_next = 0;
 }
 
 static void ph_log(const PhOps *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -136,6 +147,21 @@ static int ph_listed(const char *body, const char *w)
     return 0;
 }
 
+// Whole token separated by blanks (start/end of text, space, tab, CR, LF): "stage=b", not "stage=bx".
+static int ph_blank(char c) { return c == 0 || c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+static int ph_token(const char *body, const char *w)
+{
+    int n = 0;
+    while (w[n]) n++;
+    for (int i = 0; body[i]; i++) {
+        if (i > 0 && !ph_blank(body[i - 1])) continue;
+        int j = 0;
+        while (j < n && body[i + j] == w[j]) j++;
+        if (j == n && ph_blank(body[i + n])) return 1;
+    }
+    return 0;
+}
+
 // Plugin load: one read of the flag file, nothing else. Off: no kernel call, no log line, ever.
 static void ph_init(const PhOps *o, const char *title)
 {
@@ -149,8 +175,13 @@ static void ph_init(const PhOps *o, const char *title)
     for (; title[i] && i < (int)sizeof(g_ph_title) - 1; i++) g_ph_title[i] = title[i];
     g_ph_title[i] = 0;
     g_ph_on = 1;
-    ph_log(o, "physhm probe armed: title %s, runs once at frame >= %u on the io thread (2 MB, prot 0x03 then 0x33)",
-           g_ph_title, PH_FRAME);
+    g_ph_stage_b = ph_token(body, "stage=b");
+    if (g_ph_stage_b)
+        ph_log(o, "physhm probe armed: title %s, stage B: from frame %u the io thread waits up to %u frames for the "
+                  "creator's ready file, then opens its object once", g_ph_title, PH_FRAME, PH_B_WAIT);
+    else
+        ph_log(o, "physhm probe armed: title %s, runs once at frame >= %u on the io thread (2 MB, prot 0x03 then 0x33)",
+               g_ph_title, PH_FRAME);
 }
 
 static const char *const k_ph_step[10] = { "before", "after physhm_open + unlink", "after ftruncate", "after mmap 0x03",
@@ -369,9 +400,152 @@ close_out:
 }
 
 // Once: the first call with flips >= PH_FRAME.
+static const char *const k_ph_b_step[6] = { "before", "after open + unlink", "after mmap 0x03",
+                                             "after reading all 128 pages", "after mmap 0x33", "after close" };
+static void ph_point_b(const PhOps *o, int k)
+{
+    PhResult *r = &g_ph_res;
+    r->flex[k] = o->flex_av();
+    r->dm[k] = o->dm_av();
+    ph_log(o, "STEP B%d %s: flex_av 0x%llx (%+lld KB vs before) dm_free 0x%llx (%+lld KB vs before)", k, k_ph_b_step[k],
+           (long long)r->flex[k], (long long)(r->flex[k] - r->flex[0]) / 1024, (long long)r->dm[k],
+           (long long)(r->dm[k] - r->dm[0]) / 1024);
+}
+
+// Stage B: open the creator's object by name (no O_CREAT), never size it; read its pattern; map 0x33; release.
+// Markers: physhm-b.attached once the name is unlinked here, physhm-b.done at the end (the creator then frees).
+static void ph_run_b(const PhOps *o, uint32_t flips)
+{
+    PhResult *r = &g_ph_res;
+    const char *att = PH_B_DIR "/physhm-b.attached", *done = PH_B_DIR "/physhm-b.done";
+    ph_log(o, "START stage B title %s frame %u: open %s (629 O_RDWR, mode 0, type 3), creator size 0x%x", g_ph_title,
+           flips, PH_B_NAME, PH_SIZE);
+    ph_point_b(o, 0);
+    static uint8_t used[PH_FD_SCAN];
+    int nused = 0;
+    for (int i = 0; i < PH_FD_SCAN; i++) { used[i] = (uint8_t)(o->fd_used(i) != 0); nused += used[i]; }
+    ph_log(o, "fd numbers 0..%d in use before open: %d", PH_FD_SCAN - 1, nused);
+    int err = 0;
+    long fdl = o->sys_open(PH_B_NAME, 0x2, 0, 3, &err);
+    ph_log(o, "physhm_open (syscall 629) %s O_RDWR 0 3 -> %ld errno %d", PH_B_NAME, fdl, err);
+    if (fdl < 0) {
+        o->write_text(done, "open refused\n");
+        ph_log(o, "RESULT B-OPEN-REFUSED errno %d (the game cannot open the creator's object by name)", err);
+        return;
+    }
+    int fd = (int)fdl;
+    {
+        int64_t sz = -1;
+        int mode = 0;
+        int src = o->fstat_fd(fd, &sz, &mode);
+        int ft = mode & PH_S_IFMT, was_free = fd >= 0 && fd < PH_FD_SCAN && !used[fd];
+        ph_log(o, "fstat(fd %d) -> 0x%08x mode 0%o size %lld; fd %s before open", fd, (unsigned)src, (unsigned)mode,
+               (long long)sz, was_free ? "was free" : "was IN USE");
+        if (src != 0 || sz != (int64_t)PH_SIZE || ft == PH_S_IFDIR || (ft == PH_S_IFREG && !was_free)) {
+            o->write_text(done, "not the creator's object\n");
+            ph_log(o, "RESULT NOT-PHYSHM-FD (fd %d is not the creator's 2 MB object: not touched, not closed)", fd);
+            return;
+        }
+    }
+    {
+        long ur = o->sys_unlink(PH_B_NAME, &err);
+        ph_log(o, "physhm_unlink (syscall 630) %s right after open -> %ld errno %d (ENOENT 2 = the creator was first)",
+               PH_B_NAME, ur, err);
+    }
+    o->write_text(att, "attached\n");
+    ph_point_b(o, 1);
+    void *va = 0;
+    int rc = o->map(PH_SIZE, PH_PROT_CPU, PH_MAP_SHARED, fd, &va);
+    ph_log(o, "mmap(NULL, 0x%x, prot 0x03, MAP_SHARED, fd %d, 0) -> 0x%08x va %p", PH_SIZE, fd, (unsigned)rc, va);
+    const char *stop = 0;
+    int left = 0;
+    if (rc || !va) { stop = "mmap 0x03"; va = 0; goto close_b; }
+    ph_point_b(o, 2);
+    {
+        volatile uint64_t *w = (volatile uint64_t *)va;
+        const unsigned pages = PH_SIZE / PH_PAGE, step = PH_PAGE / 8u;
+        unsigned bad = 0;
+        for (unsigned i = 0; i < pages; i++)
+            if (w[i * step] != (PH_B_PAT ^ i)) bad++;
+        ph_log(o, "creator pattern: %u words, %u wrong", pages, bad);
+        ph_point_b(o, 3);
+        if (bad) { r->mismatch = 1; stop = "pattern"; goto unmap_b; }
+    }
+    {
+        void *vg = 0;
+        rc = o->map(PH_SIZE, PH_PROT_GPU, PH_MAP_SHARED, fd, &vg);
+        ph_log(o, "mmap(NULL, 0x%x, prot 0x33, MAP_SHARED, fd %d, 0) -> 0x%08x va %p", PH_SIZE, fd, (unsigned)rc, vg);
+        r->gpu_rc = (rc || !vg) ? (rc ? rc : -1) : 0;
+        if (r->gpu_rc == 0) {
+            ph_point_b(o, 4);
+            ph_vq(o, vg, "gpu");
+            rc = o->unmap(vg, PH_SIZE);
+            ph_log(o, "munmap(0x33 view) -> 0x%08x", (unsigned)rc);
+            if (rc) { left = 1; stop = "munmap 0x33"; }
+        } else {
+            r->flex[4] = r->flex[3];
+            r->dm[4] = r->dm[3];
+        }
+    }
+unmap_b:
+    rc = o->unmap(va, PH_SIZE);
+    ph_log(o, "munmap(0x03 view) -> 0x%08x", (unsigned)rc);
+    if (rc) { left = 1; if (!stop) stop = "munmap 0x03"; }
+    if (left) {
+        o->write_text(done, "stopped\n");
+        ph_log(o, "a view is left mapped: fd %d kept until the game exits; RESULT B-STOPPED at %s", fd, stop);
+        return;
+    }
+close_b:
+    rc = o->close_fd(fd);
+    ph_log(o, "close(fd %d) -> 0x%08x", fd, (unsigned)rc);
+    ph_point_b(o, 5);
+    o->write_text(done, "done\n");
+    if (stop && r->mismatch) { ph_log(o, "RESULT B-NOT-SAME-OBJECT (the creator's pattern was not there)"); return; }
+    if (stop) { ph_log(o, "RESULT B-STOPPED at %s", stop); return; }
+    {
+        int64_t mf = 0, md = 0;
+        int bad = 0;
+        for (int k = 0; k <= 4; k++) {
+            if (r->flex[k] < 0 || r->dm[k] < 0) bad = 1;
+            if (r->flex[0] - r->flex[k] > mf) mf = r->flex[0] - r->flex[k];
+            if (r->dm[0] - r->dm[k] > md) md = r->dm[0] - r->dm[k];
+        }
+        int cf = ph_cls(mf), cd = ph_cls(md);
+        ph_log(o, "VERDICT B charge: game flex -%lld KB, game dm -%lld KB at most between open and the last mapping",
+               (long long)mf / 1024, (long long)md / 1024);
+        if (r->gpu_rc == 0) ph_log(o, "VERDICT gpu_prot: 0x33 ACCEPTED by mmap (no GPU access was made)");
+        else ph_log(o, "VERDICT gpu_prot: 0x33 REFUSED rc 0x%08x", (unsigned)r->gpu_rc);
+        if (bad || cf == 1 || cd == 1)
+            ph_log(o, "RESULT B-UNCLEAR (the game changed its memory during the probe, or a query failed: run again)");
+        else if (cf == 2 || cd == 2)
+            ph_log(o, "RESULT B-GAME-PAYS (opening/mapping the creator's object charged the game: path closed)");
+        else
+            ph_log(o, "RESULT B-OTHER-PROCESS-PAYS (the creator's 2 MB did not show in the game's flex/DM)");
+    }
+}
+
 static void ph_tick(const PhOps *o, uint32_t flips)
 {
     if (!g_ph_on || g_ph_res.ran || flips < PH_FRAME) return;
+    if (g_ph_stage_b) {
+        if (flips < g_ph_b_next) return;
+        g_ph_b_next = flips + 30u;   // about once a second
+        char rb[64];
+        int n = o->read_text(PH_B_DIR "/physhm-b.ready", rb, (int)sizeof(rb));
+        int ready = n >= 10 && rb[0] == 'v' && rb[1] == 'c' && rb[2] == 'f' && rb[3] == 'g' && rb[4] == '-' &&
+                    rb[5] == 'p' && rb[6] == 'h' && rb[7] == 'b' && rb[8] == ' ' && rb[9] == '1';
+        if (!ready) {
+            if (flips >= PH_FRAME + PH_B_WAIT) {
+                g_ph_res.ran = 1;
+                ph_log(o, "RESULT B-NO-CREATOR (no ready file from the creator by frame %u; nothing was taken)", flips);
+            }
+            return;
+        }
+        g_ph_res.ran = 1;
+        ph_run_b(o, flips);
+        return;
+    }
     g_ph_res.ran = 1;
     ph_run(o, flips);
 }
@@ -430,6 +604,23 @@ static int ph_ps4_map(uint64_t len, int prot, int flags, int fd, void **va)
 static int ph_ps4_unmap(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }
 static int ph_ps4_close(int fd) { return sceKernelClose(fd); }
 // 1 = an open fd has this number (fstat answers), 0 = EBADF (0x80020009), anything else counted as in use.
+static int ph_ps4_read_text(const char *path, char *buf, int n)
+{
+    int fd = sceKernelOpen(path, 0, 0);
+    if (fd < 0) return -1;
+    int got = (int)sceKernelRead(fd, buf, (size_t)(n - 1));
+    sceKernelClose(fd);
+    if (got >= 0) buf[got] = 0;
+    return got;
+}
+static int ph_ps4_write_text(const char *path, const char *text)
+{
+    int fd = sceKernelOpen(path, 0x601, 0666);
+    if (fd < 0) return fd;
+    sceKernelWrite(fd, text, strlen(text));
+    sceKernelClose(fd);
+    return 0;
+}
 static int ph_ps4_fd_used(int fd)
 {
     union { OrbisKernelStat st; uint8_t raw[512]; } u;
@@ -509,7 +700,7 @@ static void ph_ps4_log(const char *msg)
 
 static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
                                 ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log,
-                                ph_ps4_fstat, ph_ps4_fd_used };
+                                ph_ps4_fstat, ph_ps4_fd_used, ph_ps4_read_text, ph_ps4_write_text };
 
 // debug_hooks_install(), after mp_install(): reads the flag file only.
 static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }
