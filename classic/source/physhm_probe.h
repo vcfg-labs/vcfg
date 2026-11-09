@@ -15,9 +15,37 @@
 #define PH_FRAME 150u
 #define PH_SIZE 0x200000u
 #define PH_PAGE 0x4000u
-#define PH_OFLAGS 0x0a02            /* O_RDWR | O_CREAT | O_EXCL */
-#define PH_MODE 0600
-#define PH_ARG4 0x0c                /* the only value seen in an open source (PS5 10.01); meaning on PS4 unknown */
+#define PH_ANON ((const char *)1)   /* FreeBSD SHM_ANON: an anonymous object, no name */
+
+// Syscall 629 arguments tried in order, first that opens wins (CUSA05571 run 1 on 11.02: the PS5 set -> EINVAL, so
+// the call exists). Open sources only; no PS4 caller with arguments was found in open code (2026-11-09: GitHub code
+// search "physhm_open"/"sys_physhm_open" gives syscall tables and NID stubs only).
+//   PS5   = mihawk-99/PS5_MihawkOS native/pw_physical_shared.h:17,27@ee6f530 (GPL, idea only): physhm_open(name,
+//           O_CREAT|O_EXCL|O_RDWR, 0600, 0x0c), 4th = "type", unlink right after open.
+//   Sisr  = same project docs/PLAN.md:3990-3991@ee6f530: system object seen as type 3 by the game, type 0 by the system.
+//   FBSD  = freebsd/freebsd-src sys/kern/uipc_shm.c@59bc2f0 (stable/9, PS4 kernel base, BSD): sys_shm_open accepts
+//           O_RDONLY/O_RDWR + O_CREAT|O_EXCL|O_TRUNC only (:543-548), SHM_ANON = anonymous (:558), name must start
+//           with '/' (:571).
+//   hyp   = hypothesis, no source (asked for by the lead: argument order, name form).
+typedef struct {
+    int anon, noslash, shortname;
+    long flags, a3, a4;
+    const char *src;
+} PhTry;
+#define PH_NTRY 10
+#define PH_FD_SCAN 1024             /* fd numbers checked (read-only) before the sweep */
+static const PhTry k_ph_try[PH_NTRY] = {
+    { 0, 0, 0, 0x0a02, 0600, 0x0c, "PS5 10.01 exact" },
+    { 0, 0, 0, 0x0a02, 0600, 3, "PS5 Sisr game-side type 3" },
+    { 0, 0, 0, 0x0a02, 0600, 0, "PS5 Sisr system-side type 0 / 3-argument call" },
+    { 0, 0, 0, 0x0202, 0600, 0x0c, "FBSD flags without O_EXCL, PS5 type" },
+    { 0, 0, 0, 0x0202, 0600, 0, "FBSD flags without O_EXCL, type 0" },
+    { 1, 0, 0, 0x0002, 0600, 0x0c, "FBSD SHM_ANON, PS5 type" },
+    { 1, 0, 0, 0x0002, 0600, 0, "FBSD SHM_ANON, type 0" },
+    { 0, 1, 0, 0x0a02, 0600, 0x0c, "hyp: name without leading '/'" },
+    { 0, 0, 1, 0x0a02, 0600, 0x0c, "hyp: short name" },
+    { 0, 0, 0, 0x0a02, 0x0c, 0600, "hyp: type third, mode fourth" },   /* last: an unknown "type" 0x180 (review) */
+};
 #define PH_PROT_CPU 0x03
 #define PH_PROT_GPU 0x33
 #define PH_MAP_SHARED 0x1
@@ -47,6 +75,7 @@ typedef struct {
     int (*pid)(void);
     void (*log)(const char *line);
     int (*fstat_fd)(int fd, int64_t *size, int *mode);                    /* 0 or SCE error code */
+    int (*fd_used)(int fd);                                                /* read-only: 0 = no open fd there */
 } PhOps;
 
 enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
@@ -170,18 +199,44 @@ static int ph_verdict(const PhResult *r)
 static void ph_run(const PhOps *o, uint32_t flips)
 {
     PhResult *r = &g_ph_res;
-    char name[48];
+    char name[48], shown[48];
     int pid = o->pid();
-    ph_fmt(name, sizeof(name), "/vcfg-phprobe-%d", pid);
-    ph_log(o, "START title %s frame %u pid %d name %s size 0x%x oflags 0x%x mode 0%o arg4 0x%x", g_ph_title, flips, pid,
-           name, PH_SIZE, PH_OFLAGS, PH_MODE, PH_ARG4);
+    ph_log(o, "START title %s frame %u pid %d size 0x%x, up to %d syscall 629 variants", g_ph_title, flips, pid, PH_SIZE,
+           PH_NTRY);
     ph_point(o, 0);
-    int err = 0;
-    long fdl = o->sys_open(name, PH_OFLAGS, PH_MODE, PH_ARG4, &err);
-    ph_log(o, "physhm_open (syscall 629) -> %ld errno %d", fdl, err);
+    // Review B4: FreeBSD fstat of shared memory reports S_IFREG (uipc_shm.c:229@59bc2f0), so a real physhm may look
+    // like a file. Which fd numbers are taken is noted first (read-only); a S_IFREG answer is accepted only on a
+    // number that was free before the sweep.
+    static uint8_t used[PH_FD_SCAN];
+    int nused = 0;
+    for (int i = 0; i < PH_FD_SCAN; i++) { used[i] = (uint8_t)(o->fd_used(i) != 0); nused += used[i]; }
+    ph_log(o, "fd numbers 0..%d in use before the sweep: %d", PH_FD_SCAN - 1, nused);
+    int err = 0, errs[PH_NTRY], anon = 0;
+    long fdl = -1;
+    int k = 0;
+    for (; k < PH_NTRY; k++) {
+        const PhTry *t = &k_ph_try[k];
+        if (t->shortname) ph_fmt(name, sizeof(name), "/vph%d", pid % 100);
+        else ph_fmt(name, sizeof(name), "%svcfg-ph-%d-%d", t->noslash ? "" : "/", pid, k + 1);
+        const char *arg = t->anon ? PH_ANON : name;
+        ph_fmt(shown, sizeof(shown), "%s", t->anon ? "SHM_ANON" : name);
+        err = 0;
+        fdl = o->sys_open(arg, t->flags, t->a3, t->a4, &err);
+        errs[k] = fdl < 0 ? err : 0;
+        ph_log(o, "physhm_open (syscall 629) variant %d/%d %s: name %s args 0x%lx 0%lo 0x%lx -> %ld errno %d (%s)", k + 1,
+               PH_NTRY, fdl < 0 ? "refused" : "OPENED", shown, t->flags, t->a3, t->a4, fdl, err, t->src);
+        if (fdl >= 0) { anon = t->anon; break; }
+    }
     if (fdl < 0) {
+        char tab[160];
+        int n = 0;
+        for (int i = 0; i < PH_NTRY && n < (int)sizeof(tab) - 8; i++) {
+            ph_fmt(tab + n, (unsigned)(sizeof(tab) - (unsigned)n), "%s%d:%d", i ? " " : "", i + 1, errs[i]);
+            while (tab[n]) n++;
+        }
         r->verdict = PH_V_NO_PHYSHM;
-        ph_log(o, "VERDICT open: REFUSED errno %d: the game process cannot create physhm with these arguments", err);
+        ph_log(o, "errno table: %s", tab);
+        ph_log(o, "VERDICT open: REFUSED for all %d variants: the game process cannot create physhm with them", PH_NTRY);
         ph_log(o, "RESULT NO-PHYSHM (nothing was taken)");
         return;
     }
@@ -195,7 +250,9 @@ static void ph_run(const PhOps *o, uint32_t flips)
         int src = o->fstat_fd(fd, &sz, &mode);
         ph_log(o, "fstat(fd %d) -> 0x%08x mode 0%o size %lld", fd, (unsigned)src, (unsigned)mode, (long long)sz);
         int ft = mode & PH_S_IFMT;
-        if (src != 0 || sz != 0 || ft == PH_S_IFREG || ft == PH_S_IFDIR) {
+        int was_free = fd >= 0 && fd < PH_FD_SCAN && !used[fd];
+        ph_log(o, "fd %d %s", fd, was_free ? "was free before the sweep" : "was IN USE (or out of the scanned range) before the sweep");
+        if (src != 0 || sz != 0 || ft == PH_S_IFDIR || (ft == PH_S_IFREG && !was_free)) {
             ph_log(o, "RESULT NOT-PHYSHM-FD (syscall 629 returned %d, which is not a new empty physhm object: "
                       "the probe stops and does not touch, truncate or close it)", fd);
             return;
@@ -204,7 +261,10 @@ static void ph_run(const PhOps *o, uint32_t flips)
     // Review B2: the name goes right away (an fd or a view keeps the object, as measured on PS5), so a crash on any
     // later step leaves nothing named in the kernel. Refused: tried again after close.
     int unlinked = 0;
-    {
+    if (anon) {
+        unlinked = 1;
+        ph_log(o, "SHM_ANON object: no name, nothing to unlink");
+    } else {
         long ur = o->sys_unlink(name, &err);
         ph_log(o, "physhm_unlink (syscall 630) right after open -> %ld errno %d", ur, err);
         unlinked = ur >= 0;
@@ -369,6 +429,14 @@ static int ph_ps4_map(uint64_t len, int prot, int flags, int fd, void **va)
 }
 static int ph_ps4_unmap(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }
 static int ph_ps4_close(int fd) { return sceKernelClose(fd); }
+// 1 = an open fd has this number (fstat answers), 0 = EBADF (0x80020009), anything else counted as in use.
+static int ph_ps4_fd_used(int fd)
+{
+    union { OrbisKernelStat st; uint8_t raw[512]; } u;
+    memset(&u, 0, sizeof(u));
+    int rc = sceKernelFstat(fd, &u.st);
+    return rc == (int)0x80020009 ? 0 : 1;
+}
 static int ph_ps4_fstat(int fd, int64_t *size, int *mode)
 {
     union { OrbisKernelStat st; uint8_t raw[512]; } u;   // room to spare if the kernel struct is larger
@@ -441,7 +509,7 @@ static void ph_ps4_log(const char *msg)
 
 static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
                                 ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log,
-                                ph_ps4_fstat };
+                                ph_ps4_fstat, ph_ps4_fd_used };
 
 // debug_hooks_install(), after mp_install(): reads the flag file only.
 static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }
