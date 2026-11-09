@@ -233,7 +233,7 @@ int main(void) {
         ASSERT(has_line("VERDICT charge: CREATOR-PAYS-ONCE"));
         ASSERT(has_line("VERDICT gpu_prot: 0x33 ACCEPTED"));
         ASSERT(has_line("VERDICT freed: yes"));
-        ASSERT(has_line("/vcfg-phprobe-4242"));
+        ASSERT(has_line("/vcfg-ph-4242-1"));
         int c = n_calls;
         for (uint32_t f = PH_FRAME; f < 40000; f++) ph_tick(&OPS, f);
         ASSERT(n_calls == c);   /* once */
