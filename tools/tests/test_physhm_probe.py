@@ -23,6 +23,14 @@ as test_lowmem_valve.py) with PhOps pointing at fakes; raw syscalls 629/630 cann
    C-GPU-READ-FAIL, C-GPU-WRITE-FAIL, C-GPU-TIMEOUT / C-GPU-SUBMIT-FAIL (everything kept: the GPU may still write),
    C-GPU-PROT-REFUSED, C-NO-OWN-MEM, C-NOT-SAME-OBJECT, C-GAME-PAYS, C-NO-CREATOR, C-BAD-READY, C-OPEN-REFUSED.
 8. physhm_shader.h is what classic/gen_shaders.py makes of classic/physhm_shaders/phc.ll (when llc is configured).
+9. Stage D (flag token "stage=d", "autostart"): the pool "/vcfg-phd" is held for the session (maps 0x03 and 0x33 stay,
+   fd stays), attached (with the game pid) only after both maps, GPU check 1 at once and check 2 ~60 s later (persist
+   of check 1's data, new CPU fill, GPU read/write), heartbeat physhm-d.alive every ~1 s, flex/DM sample every ~10 s.
+   Mode keep -> D-KEEP-OK-NOT-GAME; mode early (the creator's ready file goes) -> D-EARLY-OK-NOT-GAME / -GAME-PAYS /
+   -LOST / -CREATOR-STAYED; check 2 failures; check 1 failure releases everything; GPU stuck holds everything; late
+   charge. Autostart: SHA-256 known vectors; the .bin is sent once when its .sig (size + sha256 prefix) matches and it is
+   a stage D creator, never while a creator's cbeat counts, after 2 s of a stale cbeat; refusals send nothing; a ready
+   file from an older session is spoiled before the send.
 """
 import json
 import pathlib
@@ -79,6 +87,18 @@ typedef struct {
     int64_t c_size;      /* ready file size (bytes); 0: stage B text */
     const char *c_ready; /* raw ready text instead (bad sizes) */
     int own_rc, gpu_mode; int64_t own_charge;   /* gpu_mode: 0 ok, 1 timeout, 2 submit error, 3 reads stale, 4 writes lost, 5 no safe moment */
+    /* stage D */
+    int d;               /* stage D world: D pattern, frame clock, D files */
+    int early;           /* the ready file says mode early */
+    int left_at;         /* the creator's ready file is gone from this frame (0: never) */
+    int left_pay;        /* from left_at the game's flex is 32 MB lower */
+    int left_lose;       /* at left_at the pool's contents are lost */
+    int late_pay_at;     /* from this frame the game's flex is 32 MB lower (0: never) */
+    int gpu2_mode;       /* gpu_mode for check 2 (0: as gpu_mode) */
+    int peer;            /* physhm-d.cbeat: 0 none, 1 stale, 2 a live creator */
+    int old_ready;       /* a stage D ready text from an older session lies there before ready_at */
+    int no_bin, no_sig, bin_n, send_rc, no_binbuf;
+    const char *sig;
 } World;
 static World W;
 static int64_t flex_now, dm_now;
@@ -94,9 +114,11 @@ static void *aalloc(size_t n) {   /* 16 KB aligned, freed at reset */
 static uint64_t sz_exp(void) { return W.c_size ? (uint64_t)W.c_size : 0x200000u; }
 static int fd_open = 0, maps_alive = 0;
 static char last_name[64];
-static char lines[200][256]; static int nlines;
+static char lines[400][256]; static int nlines;
 
 static void ev(char c) { if (nseq < 63) seq[nseq++] = c; seq[nseq] = 0; }
+static uint32_t cur_frame;
+static int left_now(void) { return W.left_at && cur_frame >= (uint32_t)W.left_at; }
 static int f_read_flag(char *body, int n) {
     n_flag++;
     if (!W.flag) return -1;
@@ -144,7 +166,8 @@ static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
             va03 = b; volatile uint32_t *d = (volatile uint32_t *)b;
             for (uint64_t i = 0; i < len / 4u; i++) d[i] = (uint32_t)(i * 2654435761u);
             volatile uint64_t *w = (volatile uint64_t *)b;
-            for (uint64_t i = 0; i < len / 0x4000u; i++) w[i * 2048] = W.creator_pattern ? (0x5643464750484331ull ^ i) : 0;
+            uint64_t pat = W.d ? 0x5643464750484431ull : 0x5643464750484331ull;
+            for (uint64_t i = 0; i < len / 0x4000u; i++) w[i * 2048] = W.creator_pattern ? (pat ^ i) : 0;
         } else {
             va33 = b; memcpy(b, va03, (size_t)len);
         }
@@ -180,7 +203,16 @@ static int f_close(int fd) {
     if (!W.keep) flex_now += W.trunc_charge; dm_now += W.dm_charge; return 0;
 }
 static int touched = 0;
+static int lost_done;
 static int64_t f_flex(void) {
+    if (W.d) {
+        if (W.left_lose && left_now() && !lost_done && va03) {
+            lost_done = 1; volatile uint32_t *q = (volatile uint32_t *)va03;
+            for (uint64_t i = 0; i < sz_exp() / 4u; i++) q[i] = 0;
+        }
+        int64_t v = flex_now - ((W.left_pay && left_now()) || (W.late_pay_at && cur_frame >= (uint32_t)W.late_pay_at) ? 32 * MB : 0);
+        return v - W.noise;
+    }
     /* first query after the pattern is written (word 0 no longer zero): charge the touch, corrupt if asked */
     if (va03 && !touched && ((volatile uint64_t *)va03)[0] != 0) {
         touched = 1; flex_now -= W.touch_charge;
@@ -208,12 +240,49 @@ static int f_fstat(int fd, int64_t *size, int *mode) {
 static int f_pid(void) { return 4242; }
 static void f_log(const char *line) {
     n_log++;
-    if (nlines < 200) { int i = 0; for (; line[i] && i < 255; i++) lines[nlines][i] = line[i]; lines[nlines][i] = 0; nlines++; }
+    if (nlines < 400) { int i = 0; for (; line[i] && i < 255; i++) lines[nlines][i] = line[i]; lines[nlines][i] = 0; nlines++; }
 }
 /* stage B handshake files */
-static uint32_t cur_frame; static int n_ready_reads;
+static int n_ready_reads;
 static char marks[8][64]; static int nmarks;
+static int ends_with(const char *p, const char *t) {
+    int a = 0, b = 0; while (p[a]) a++; while (t[b]) b++;
+    if (b > a) return 0;
+    for (int i = 0; i < b; i++) if (p[a - b + i] != t[i]) return 0;
+    return 1;
+}
+static int spoiled; static int n_cbeat_reads, n_sig_reads;
+static int put(char *buf, int n, const char *t) { int k = 0; for (; t[k] && k < n - 1; k++) buf[k] = t[k]; buf[k] = 0; return k; }
+static uint64_t f_now_us(void);
 static int f_read_text(const char *path, char *buf, int n) {
+    if (W.d) {
+        if (ends_with(path, "/physhm-d.cbeat")) {
+            n_cbeat_reads++;
+            if (W.peer == 1) return put(buf, n, "vcfg-phd-cbeat 1\npid 45\nbeat 5\n");
+            if (W.peer == 2) {
+                static char t[64]; uint64_t b = 100 + cur_frame / 30u; char d[24]; int k = 0, m = 0;
+                const char *h = "vcfg-phd-cbeat 1\npid 45\nbeat "; while (*h) t[m++] = *h++;
+                do { d[k++] = (char)('0' + b % 10u); b /= 10u; } while (b);
+                while (k) t[m++] = d[--k]; t[m++] = '\n'; t[m] = 0; return put(buf, n, t);
+            }
+            return -1;
+        }
+        if (ends_with(path, "/physhm_creator.sig")) { n_sig_reads++; return (W.no_sig || !W.sig) ? -1 : put(buf, n, W.sig); }
+        ASSERT(ends_with(path, "/physhm-d.ready"));
+        n_ready_reads++;
+        int real = W.ready_at && cur_frame >= (uint32_t)W.ready_at && !left_now();
+        if (!real) {
+            if (W.old_ready && !spoiled && !(W.ready_at && cur_frame >= (uint32_t)W.ready_at))
+                return put(buf, n, "vcfg-phd 1\nname /vcfg-phd\nsize 33554432\npid 45\nmode keep\n");
+            if (spoiled && !(W.ready_at && cur_frame >= (uint32_t)W.ready_at)) return put(buf, n, "stale\n");
+            return -1;
+        }
+        static char ct[128]; int m = 0; const char *h = "vcfg-phd 1\nname /vcfg-phd\nsize "; while (*h) ct[m++] = *h++;
+        char d[24]; int k = 0; uint64_t v = (uint64_t)W.c_size; do { d[k++] = (char)('0' + v % 10u); v /= 10u; } while (v);
+        while (k) ct[m++] = d[--k];
+        h = W.early ? "\npid 45\nmode early\n" : "\npid 45\nmode keep\n"; while (*h) ct[m++] = *h++; ct[m] = 0;
+        return put(buf, n, ct);
+    }
     n_ready_reads++;
     const char *want = (W.c_size || W.c_ready) ? "/data/bb_probe/physhm-c.ready" : "/data/bb_probe/physhm-b.ready";
     int i = 0; while (want[i] && path[i] == want[i]) i++;
@@ -231,19 +300,24 @@ static int f_read_text(const char *path, char *buf, int n) {
     }
     int k = 0; for (; t[k] && k < n - 1; k++) buf[k] = t[k]; buf[k] = 0; return k;
 }
+static int n_alive; static char alive_txt[96], attached_txt[64]; static uint32_t attached_frame;
 static int f_write_text(const char *path, const char *text) {
-    (void)text;
+    if (W.d && ends_with(path, "/physhm-d.alive")) { n_alive++; put(alive_txt, 96, text); return 0; }
+    if (W.d && ends_with(path, "/physhm-d.attached")) { put(attached_txt, 64, text); attached_frame = cur_frame; }
+    if (W.d && ends_with(path, "/physhm-d.ready")) { ASSERT(text[0] == 's'); spoiled = 1; ev('s'); return 0; }
     if (nmarks < 8) { int i = 0; for (; path[i] && i < 63; i++) marks[nmarks][i] = path[i]; marks[nmarks][i] = 0; nmarks++; }
     ev('w'); return 0;
 }
 /* stage C: own block, cache flush, and a GPU that executes the probe's DCB with the semantics of phc.ll */
-static void *own_va; static int n_own, n_own_free, n_gpu, n_flush_pool, flush_pool_before_gpu, flush_pool_after_gpu;
+static void *own_va, *binbuf; static int n_binbuf, n_binbuf_free; static int n_own, n_own_free, n_gpu, n_flush_pool, flush_pool_before_gpu, flush_pool_after_gpu;
 static int f_own_alloc(uint64_t len, void **va) {
+    if (len == PH_D_BIN_BUF) { n_binbuf++; if (W.no_binbuf) return (int)0x8002000c; binbuf = aalloc((size_t)len); *va = binbuf; return 0; }
     n_calls++; n_own++; ev('A'); ASSERT(len == PH_C_OWN);
     if (W.own_rc) return W.own_rc;
     own_va = aalloc((size_t)len); *va = own_va; flex_now -= W.own_charge; return 0;
 }
 static int f_own_free(void *va, uint64_t len) {
+    if (len == PH_D_BIN_BUF) { ASSERT(va == binbuf); n_binbuf_free++; return 0; }
     n_calls++; n_own_free++; ev('a'); ASSERT(va == own_va); ASSERT(len == PH_C_OWN); flex_now += W.own_charge; return 0;
 }
 static void f_flush(const volatile void *va, uint64_t len) {
@@ -258,7 +332,11 @@ static uint64_t mo_now(void) { mo_t += 3; return mo_t; }
 static void mo_nap(uint32_t us) { mo_t += us; }
 static uint32_t mo_flips(void) { uint32_t f = 500; for (int i = 0; i < mo_n; i++) if (mo_at[i] <= mo_t) f++; return f; }
 static uint64_t clock_us; static int n_now;
-static uint64_t f_now_us(void) { n_now++; clock_us += 1000u; return clock_us; }
+static uint64_t f_now_us(void) {
+    n_now++;
+    if (W.d) return (uint64_t)cur_frame * 33333u + (uint64_t)n_now;   /* stage D: ~30 fps frame clock */
+    clock_us += 1000u; return clock_us;
+}
 static uint64_t vs_base(const uint32_t *v) { return (uint64_t)v[0] | ((uint64_t)(v[1] & 0xFFFFu) << 32); }
 static int f_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms) {
     n_calls++; n_gpu++; ev('X');
@@ -296,29 +374,59 @@ static int f_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint
     ASSERT(vs_base(ud) == (uint64_t)(uintptr_t)va33); ASSERT(ud[2] == size); ASSERT(ud[3] == 0x00027FACu);
     ASSERT(vs_base(ud + 4) == (uint64_t)(uintptr_t)own_va + PH_C_O_OUT); ASSERT(ud[6] >= 64u + pages * 8u);
     ASSERT(ud[6] + PH_C_O_OUT <= PH_C_OWN);
-    if (W.gpu_mode == 2) return (int)0x80020003;
-    if (W.gpu_mode == 5) return 2;   /* review C2d: not submitted */
-    if (W.gpu_mode == 1) return 1;
+    int mode = (n_gpu == 2 && W.gpu2_mode) ? W.gpu2_mode : W.gpu_mode;
+    if (mode == 2) return (int)0x80020003;
+    if (mode == 5) return 2;   /* review C2d: not submitted */
+    if (mode == 1) return 1;
+    memcpy(va33, va03, (size_t)size);   /* the same memory under both views: what the CPU wrote is what the GPU reads */
     uint32_t *pool = (uint32_t *)(uintptr_t)vs_base(ud), *out = (uint32_t *)(uintptr_t)vs_base(ud + 4);
     for (uint32_t g = 0; g < gx; g++)
         for (uint32_t t = 0; t < 64u; t++) {
             uint32_t sum = 0, first = 0;
             for (uint32_t kk = 0; kk < 64u; kk++) {
                 uint32_t off = (g << 14) + t * 4u + kk * 256u;
-                uint32_t v = W.gpu_mode == 3 ? 0u : pool[off / 4u];
+                uint32_t v = mode == 3 ? 0u : pool[off / 4u];
                 sum += v; if (!kk) first = v;
             }
             out[0] += sum; out[1] += 1u;
             if (t < 2u) out[16u + 2u * g + t] = first;
         }
-    if (W.gpu_mode != 4)
+    if (mode != 4)
         for (uint32_t d = 0; d < (uint32_t)(size / 4u); d++) pool[d] = 0x50484332u ^ d;
     memcpy(va03, va33, (size_t)size);   /* the same memory under both views */
     *label = seq;
     return 0;
 }
+/* stage D (D3): the creator .bin on the console and the local send */
+static uint8_t g_bin[18000]; static int bin_tagged;
+static void make_bin(int tagged) {
+    for (int i = 0; i < 18000; i++) g_bin[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+    if (tagged) { const char *t = "/data/bb_probe/physhm-d.go"; for (int i = 0; i < 27; i++) g_bin[5000 + i] = (uint8_t)t[i]; }
+    bin_tagged = tagged;
+}
+static int n_bin_reads, n_send; static uint32_t send_frame;
+static int f_read_bin(const char *path, uint8_t *buf, int n) {
+    n_bin_reads++; ASSERT(ends_with(path, "/data/bb_probe/physhm_creator.bin")); ASSERT(n > 18000);
+    if (W.no_bin) return -1;
+    int m = W.bin_n ? W.bin_n : 18000; if (m > n) m = n;
+    for (int i = 0; i < m; i++) buf[i] = i < 18000 ? g_bin[i] : 0;
+    return m;
+}
+static int f_send_local(uint16_t port, const uint8_t *buf, int n, char *why, int whyn) {
+    n_send++; send_frame = cur_frame; ev('N');
+    ASSERT(port == 9090); ASSERT(n == 18000); int same = 1; for (int i = 0; i < n; i++) if (buf[i] != g_bin[i]) same = 0; ASSERT(same);
+    put(why, whyn, W.send_rc ? "connect (98) errno 61" : "sent");
+    return W.send_rc;
+}
 static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used,
-                           f_read_text, f_write_text, f_own_alloc, f_own_free, f_flush, f_gpu_run, f_now_us };
+                           f_read_text, f_write_text, f_own_alloc, f_own_free, f_flush, f_gpu_run, f_now_us, f_read_bin, f_send_local };
+#define SHA_GOOD "a93561c498be5865aaa350be81c9a0d8c3a3604dca43d26165f5d6aa0c5f8fe2"
+#define SHA_BAD "3496a4b7b5548726942556a34ca089d14d0f4b78bb4f21fc3438e7ef046b7efc"
+static int count_lines(const char *needle) {
+    int c = 0;
+    for (int k = 0; k < nlines; k++) { const char *h = lines[k]; for (int i = 0; h[i]; i++) { int j = 0; while (needle[j] && h[i + j] == needle[j]) j++; if (!needle[j]) { c++; break; } } }
+    return c;
+}
 
 static int has_line(const char *needle) {
     for (int k = 0; k < nlines; k++) {
@@ -340,6 +448,8 @@ static void reset(World w) {
     nbufs = 0; va03 = va33 = 0; fd_open = 0; maps_alive = 0; touched = 0; nlines = 0; last_name[0] = 0;
     for (int i = 0; i < naraw; i++) free(araw[i]);
     naraw = 0; own_va = 0; n_own = n_own_free = n_gpu = n_flush_pool = flush_pool_before_gpu = flush_pool_after_gpu = 0;
+    lost_done = 0; spoiled = 0; n_cbeat_reads = n_sig_reads = 0; n_alive = 0; alive_txt[0] = attached_txt[0] = 0; attached_frame = 0;
+    n_bin_reads = n_send = 0; send_frame = 0; n_now = 0; clock_us = 0; binbuf = 0; n_binbuf = n_binbuf_free = 0;
     ph_reset_state();
 }
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
@@ -887,6 +997,198 @@ int main(void) {
         ASSERT(m.seen && !m.quiet); ASSERT(m.t_end >= 100000 && m.t_end < 100400);
     }
 
+
+    /* ---- stage D ---- */
+    {   /* SHA-256 known vectors (FIPS 180-4 examples): one block, two blocks of padding, 1000 x 'a' */
+        uint8_t o[32]; static const uint8_t abc_want[4] = { 0xba, 0x78, 0x16, 0xbf };
+        ph_sha256((const uint8_t *)"abc", 3, o);
+        ASSERT(o[0] == abc_want[0] && o[1] == abc_want[1] && o[2] == abc_want[2] && o[3] == abc_want[3] && o[31] == 0xad);
+        ph_sha256((const uint8_t *)"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, o);
+        ASSERT(o[0] == 0x24 && o[1] == 0x8d && o[2] == 0x6a && o[3] == 0x61 && o[31] == 0xc1);
+        ph_sha256((const uint8_t *)"", 0, o);
+        ASSERT(o[0] == 0xe3 && o[1] == 0xb0 && o[31] == 0x55);
+    }
+    {   /* flag parsing: stage=d wins over c and b; autostart only with stage=d */
+        World w = z; w.flag = "CUSA05571 stage=c stage=d"; reset(w); ph_init(&OPS, "CUSA05571");
+        ASSERT(g_ph_stage_d == 1 && g_ph_stage_c == 0 && g_ph_stage_b == 0 && g_ph_d.autostart == 0);
+        w.flag = "CUSA05571 stage=d autostart"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_d.autostart == 1);
+        ASSERT(has_line("autostart"));
+        w.flag = "CUSA05571 stage=c autostart"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_stage_c == 1 && g_ph_d.autostart == 0);
+        w.flag = "CUSA05571 stage=dx"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_stage_d == 0);
+    }
+    World d0 = z; d0.flag = "CUSA05571 stage=d"; d0.d = 1; d0.ready_at = 300; d0.creator_pattern = 1; d0.c_size = 32 * MB;
+    d0.fstat_size = 2048; d0.fstat_mode = 0110666; d0.own_charge = 0x8000;
+    {   /* D1 keep: held for the session, check 1 at once, check 2 ~60 s later, heartbeat and samples */
+        reset(d0);
+        drive("CUSA05571", 300 + 2400);   /* 80 s after the ready file */
+        ASSERT(n_open == 1); ASSERT(streq(last_name, "/vcfg-phd")); ASSERT(n_trunc == 0);
+        ASSERT(maps_alive == 2); ASSERT(fd_open == 1); ASSERT(n_close == 0); ASSERT(n_unmap == 0);   /* held */
+        ASSERT(n_gpu == 2); ASSERT(n_own == 2 && n_own_free == 2);
+        ASSERT(mark_is(0, "/physhm-d.attached")); ASSERT(nmarks == 1);   /* never done */
+        ASSERT(streq(attached_txt, "attached\npid 4242\n")); ASSERT(attached_frame == 300);
+        ASSERT(has_line("check 1: GPU read: ") && has_line("check 1 OK"));
+        ASSERT(has_line("check 2: the pool still holds check 1's GPU pattern: 0 of 8388608 dwords wrong"));
+        ASSERT(has_line("check 2: GPU read: ") && has_line("check 2: GPU write: 0 of 8388608"));
+        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32")); ASSERT(count_lines("RESULT ") == 1);
+        ASSERT(n_alive >= 80 && n_alive <= 83); ASSERT(has_line("D SAMPLE +10 s")); ASSERT(count_lines("D SAMPLE") >= 7);
+        ASSERT(alive_txt[0] == 'v' && has_line("creator there") && !has_line("creator left"));
+        /* the pool now holds check 2's GPU pattern (the same memory under both views) */
+        volatile uint32_t *q = (volatile uint32_t *)va03; ASSERT(q[12345] == (0x50484332u ^ 12345u));
+    }
+    {   /* check 2 comes no earlier than ~60 s after check 1 */
+        reset(d0); drive("CUSA05571", 300 + 1790);
+        ASSERT(n_gpu == 1); ASSERT(!has_line("RESULT"));
+        for (uint32_t f = 2091; f < 2200; f++) { cur_frame = f; ph_tick(&OPS, f); }
+        ASSERT(n_gpu == 2); ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32"));
+    }
+    {   /* D2 early: the creator leaves after attach; the object stays valid and the game does not pay */
+        World w = d0; w.early = 1; w.left_at = 305; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("mode early")); ASSERT(has_line("creator left (ready file gone)"));
+        ASSERT(has_line("RESULT D-EARLY-OK-NOT-GAME 32")); ASSERT(maps_alive == 2 && fd_open == 1);
+        ASSERT(!has_line("WARNING"));
+    }
+    {   /* D2 early: the game pays once the creator is gone */
+        World w = d0; w.early = 1; w.left_at = 305; w.left_pay = 1; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("RESULT D-EARLY-GAME-PAYS 32")); ASSERT(has_line("-32768 KB vs before open"));
+    }
+    {   /* D2 early: the object's memory is lost when the creator leaves */
+        World w = d0; w.early = 1; w.left_at = 305; w.left_lose = 1; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("RESULT D-EARLY-LOST 32")); ASSERT(has_line("dwords wrong (first at dword 0) -> LOST"));
+    }
+    {   /* D2 early, but the creator never leaves: no early measurement */
+        World w = d0; w.early = 1; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("RESULT D-EARLY-CREATOR-STAYED 32"));
+    }
+    {   /* keep, but the creator released while the game runs: a warning, the game's views stay valid */
+        World w = d0; w.left_at = 900; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("WARNING: mode keep, but the creator released")); ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32"));
+    }
+    {   /* check 2 without a safe moment: nothing submitted, the data were kept */
+        World w = d0; w.gpu2_mode = 5; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("RESULT D-KEEP-NO-SAFE-MOMENT 32")); ASSERT(n_own_free == 2); ASSERT(maps_alive == 2);
+    }
+    {   /* check 2: the GPU reads stale data -> LOST (read) */
+        World w = d0; w.gpu2_mode = 3; reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(has_line("RESULT D-KEEP-LOST 32 (check 2 GPU-READ-FAIL)"));
+    }
+    {   /* check 2 stuck: everything kept */
+        World w = d0; w.gpu2_mode = 1; reset(w);
+        drive("CUSA05571", 300 + 2400);
+        ASSERT(has_line("RESULT D-KEEP-GPU-STUCK 32")); ASSERT(n_own_free == 1); ASSERT(maps_alive == 2); ASSERT(n_gpu == 2);
+    }
+    {   /* a charge that comes after check 2 */
+        World w = d0; w.late_pay_at = 2400; reset(w);
+        drive("CUSA05571", 300 + 2600);
+        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32")); ASSERT(has_line("RESULT D-LATE-GAME-PAYS 32"));
+        ASSERT(count_lines("D-LATE-GAME-PAYS") == 1);
+    }
+    {   /* check 1 stuck: held for the session (heartbeat goes on), no check 2 */
+        World w = d0; w.gpu_mode = 1; reset(w);
+        drive("CUSA05571", 300 + 2400);
+        ASSERT(has_line("RESULT D-GPU-STUCK at check 1")); ASSERT(n_gpu == 1); ASSERT(maps_alive == 2 && fd_open == 1);
+        ASSERT(n_alive > 70); ASSERT(nmarks == 1);
+    }
+    {   /* check 1 read fail: everything released, done, no heartbeat */
+        World w = d0; w.gpu_mode = 3; reset(w);
+        drive("CUSA05571", 300 + 2400);
+        ASSERT(has_line("RESULT D-GPU-READ-FAIL at check 1")); ASSERT(maps_alive == 0 && fd_open == 0);
+        ASSERT(mark_is(1, "/physhm-d.done")); ASSERT(n_alive == 1); ASSERT(n_gpu == 1);   /* one beat before check 1 only */
+    }
+    {   /* check 1 no safe moment: released too (the GPU got nothing) */
+        World w = d0; w.gpu_mode = 5; reset(w);
+        drive("CUSA05571", 300 + 400);
+        ASSERT(has_line("RESULT D-NO-SAFE-MOMENT at check 1")); ASSERT(maps_alive == 0 && fd_open == 0);
+    }
+    {   /* setup failures: attached is never written before both views */
+        World w = d0; w.map33_rc = (int)0x80020016; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(has_line("RESULT D-GPU-PROT-REFUSED")); ASSERT(mark_is(0, "/physhm-d.done")); ASSERT(nmarks == 1);
+        ASSERT(maps_alive == 0 && fd_open == 0); ASSERT(n_gpu == 0);
+        w = d0; w.creator_pattern = 0; reset(w); drive("CUSA05571", 400);
+        ASSERT(has_line("RESULT D-NOT-SAME-OBJECT")); ASSERT(maps_alive == 0 && fd_open == 0);
+        w = d0; w.open_err = 2; w.ok_from = 99; reset(w); drive("CUSA05571", 400);
+        ASSERT(has_line("RESULT D-OPEN-REFUSED")); ASSERT(mark_is(0, "/physhm-d.done"));
+        w = d0; w.fstat_size = 128; reset(w); drive("CUSA05571", 400);
+        ASSERT(has_line("RESULT NOT-PHYSHM-FD")); ASSERT(fd_open == 1); ASSERT(n_map == 0);
+        w = d0; w.own_rc = (int)0x8002000c; reset(w); drive("CUSA05571", 400);
+        ASSERT(has_line("RESULT D-NO-OWN-MEM at check 1")); ASSERT(maps_alive == 0 && fd_open == 0);
+    }
+    {   /* no creator: give up after PH_C_WAIT frames, nothing taken, no send without autostart */
+        World w = d0; w.ready_at = 0; reset(w);
+        drive("CUSA05571", PH_FRAME + PH_C_WAIT + 100);
+        ASSERT(n_calls == 0); ASSERT(has_line("RESULT D-NO-CREATOR")); ASSERT(n_send == 0); ASSERT(n_bin_reads == 0);
+    }
+    /* ---- D3 autostart ---- */
+    World a0 = d0; a0.flag = "CUSA05571 stage=d autostart"; a0.sig = "size 18000\nsha256 " SHA_GOOD "\n";
+    {   /* no creator alive: the checked .bin is sent once, then the creator's pool is held as in D1 */
+        make_bin(1); reset(a0);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(n_send == 1); ASSERT(send_frame == PH_FRAME); ASSERT(has_line("AUTOSTART SENT 18000 bytes to 127.0.0.1:9090"));
+        ASSERT(has_line("matches 64 hex digits")); ASSERT(spoiled); ASSERT(seq[0] == 's' && seq[1] == 'N');
+        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32")); ASSERT(n_binbuf == 1 && n_binbuf_free == 1);
+    }
+    {   /* no buffer for the .bin: refused, nothing read or sent */
+        World w = a0; w.no_binbuf = 1; make_bin(1); reset(w); drive("CUSA05571", 400);
+        ASSERT(n_send == 0 && n_bin_reads == 0); ASSERT(has_line("AUTOSTART REFUSED: no buffer"));
+    }
+    {   /* a 16-digit prefix is enough; upper case too */
+        World w = a0; static char sg[64]; const char *src = "size 18000\nsha256 " SHA_GOOD; int k = 0;
+        for (; src[k] && k < 18 + 16; k++) sg[k] = (src[k] >= 'a' && src[k] <= 'f' && k >= 18) ? (char)(src[k] - 32) : src[k];
+        sg[k] = 0; w.sig = sg; make_bin(1); reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(n_send == 1); ASSERT(has_line("matches 16 hex digits"));
+    }
+    {   /* a creator is alive (its cbeat counts): never sent, its pool is used */
+        World w = a0; w.peer = 2; make_bin(1); reset(w);
+        drive("CUSA05571", 300 + 2000);
+        ASSERT(n_send == 0); ASSERT(n_bin_reads == 0); ASSERT(has_line("a creator is alive")); ASSERT(!spoiled);
+        ASSERT(has_line("RESULT D-KEEP-OK-NOT-GAME 32"));
+    }
+    {   /* a stale cbeat (a dead creator's): sent after watching it for 2 s */
+        World w = a0; w.peer = 1; make_bin(1); reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(n_send == 1); ASSERT(send_frame >= PH_FRAME + 59 && send_frame <= PH_FRAME + 62); ASSERT(has_line("is stale"));
+    }
+    {   /* refusals: nothing is sent */
+        const char *sigs[5] = { "size 17999\nsha256 " SHA_GOOD "\n", "size 18000\nsha256 " SHA_BAD "\n",
+                                "size 18000\nsha256 0123456789abcde\n", "size 18000\n", "sha256 " SHA_GOOD "\n" };
+        const char *whys[5] = { "size differs", "sha256 differs", "no sha256 prefix", "no sha256 prefix", "size differs" };
+        for (int i = 0; i < 5; i++) {
+            World w = a0; w.sig = sigs[i]; make_bin(1); reset(w); drive("CUSA05571", 400);
+            ASSERT(n_send == 0); ASSERT(has_line("AUTOSTART REFUSED")); ASSERT(has_line(whys[i]));
+        }
+        World w = a0; w.sig = "size 18000\nsha256 " SHA_BAD "\n"; make_bin(0); reset(w); drive("CUSA05571", 400);
+        ASSERT(n_send == 0); ASSERT(has_line("not a stage D creator"));
+        w = a0; w.no_sig = 1; make_bin(1); reset(w); drive("CUSA05571", 400);
+        ASSERT(n_send == 0); ASSERT(has_line("no /data/bb_probe/physhm_creator.sig"));
+        w = a0; w.no_bin = 1; reset(w); drive("CUSA05571", 400);
+        ASSERT(n_send == 0); ASSERT(has_line("no /data/bb_probe/physhm_creator.bin"));
+        w = a0; w.bin_n = PH_D_BIN_MAX + 1; make_bin(1); reset(w); drive("CUSA05571", 400);
+        ASSERT(n_send == 0); ASSERT(has_line("size out of range"));
+    }
+    {   /* the send fails (the game cannot reach 9090): logged, never retried, the wait for a creator ends as usual */
+        World w = a0; w.send_rc = -2; w.ready_at = 0; make_bin(1); reset(w);
+        drive("CUSA05571", PH_FRAME + PH_C_WAIT + 100);
+        ASSERT(n_send == 1); ASSERT(has_line("AUTOSTART SEND FAILED rc -2 at connect (98) errno 61"));
+        ASSERT(has_line("RESULT D-NO-CREATOR")); ASSERT(n_open == 0);
+    }
+    {   /* a ready file of an older session is spoiled before the send, so the plugin waits for the new creator */
+        World w = a0; w.old_ready = 1; w.ready_at = 600; make_bin(1); reset(w);
+        drive("CUSA05571", 599);
+        ASSERT(n_open == 0); ASSERT(spoiled);
+        drive("CUSA05571", 700);
+        ASSERT(n_open == 1); ASSERT(attached_frame == 600);
+        World v = d0; v.old_ready = 1; v.ready_at = 600; reset(v);   /* without autostart nothing spoils it: the old text is read */
+        drive("CUSA05571", 200);
+        ASSERT(n_open == 1);
+    }
     if (g_fail) { printf("physhm probe tests: FAILED\n"); exit(1); }
     printf("physhm probe tests: all passed\n");
     return 0;
@@ -920,7 +1222,20 @@ def static_checks():
     own = between(code, "static int ph_ps4_own_alloc(", "\n}\n")
     assert "__atomic_add_fetch(&g_own_alloc" in own and "__atomic_sub_fetch(&g_own_alloc" in own and "g_own_alloc++" not in own
     assert "vout_submit_dcb" not in CORE and "gpu_run(" in CORE
-    assert CORE.count("o->gpu_run(") == 1, "one dispatch per run"
+    assert CORE.count("o->gpu_run(") == 2, "one dispatch per stage C run, one per stage D check"
+    assert between(CORE, "static int ph_d_gpu(", "\n}\n").count("o->gpu_run(") == 1
+    # stage D: the session pool is never unmapped while holding (only ph_d_release, before the hold, frees it)
+    hold = between(CORE, "static void ph_d_hold(", "\n}\n")
+    assert "unmap" not in hold and "close_fd" not in hold and "own_free" not in hold
+    # D3: one send, from ph_d_autostart only, after the checks; the send runs raw BSD socket syscalls only
+    assert CORE.count("o->send_local(") == 1 and "o->send_local(" in between(CORE, "static void ph_d_autostart_in(", "\n}\n")
+    send = between(code, "static int ph_ps4_send_local(", "\n}\n")
+    n6 = set(int(n) for n in re.findall(r"ph_syscall6\(\s*(\d+)", code))
+    assert n6 == {6, 92, 97, 98, 105, 118, 133, 134, 209}, n6
+    assert set(int(n) for n in re.findall(r"ph_syscall6\(\s*(\d+)", send)) == n6, "socket syscalls only in the send"
+    assert re.search(r"133, s, [^;]*0x20000\s*,\s*0, 0, &err\)", send) and "sa.addr[0] = 127; sa.addr[3] = 1;" in send
+    assert "sceNet" not in code and "socket(" not in code.replace("ph_ps4_send_local", ""), "no libSceNet / libkernel socket import"
+    assert "g_ph_stage_d ? PH_D_LINES : PH_LINES_MAX" in code
     assert "#include \"physhm_shader.h\"" in PH_H
     assert re.search(r"static int32_t vout_submit_dcb\(uint32_t \*mine, uint32_t n_dwords\)", MAIN_C)
     nums = set(int(n) for n in re.findall(r"ph_syscall\(\s*(\d+)", code))

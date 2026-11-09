@@ -14,6 +14,13 @@
 // plugin's own submit path (vout_submit_dcb = the original sceGnmSubmitCommandBuffers, as the decoupled-flip FG uses)
 // with the classic label fence (EOP write + CPU poll), see ph_run_c. Shader: classic/physhm_shaders/phc.ll, compiled by
 // classic/gen_shaders.py into physhm_shader.h (committed, like shaders.h).
+// Stage D (flag token "stage=d", wins over c and b; token "autostart" = D3): the creator's pool "/vcfg-phd" is held for
+// the whole game session. The plugin opens it, maps it 0x03 and 0x33, writes physhm-d.attached (with the game pid) only
+// then, runs the stage C GPU read/write once at once and once ~60 s later (same safe-moment rule), writes the heartbeat
+// physhm-d.alive every ~1 s and logs flex/DM every ~10 s from the io thread. Mode early (creator's go flag, D2): the
+// creator leaves right after attached; the plugin tells whether the object stays valid and who pays. D3: with
+// "autostart" the plugin reads /data/bb_probe/physhm_creator.bin (+ .sig: size and a sha256 prefix) and sends it once to
+// the GoldHEN BinLoader on 127.0.0.1:9090 from the io thread, unless a creator is alive (its physhm-d.cbeat counts).
 #include "physhm_shader.h"
 
 /* physhm core */
@@ -112,6 +119,10 @@ typedef struct {
     /* ... 2: not submitted (no safe moment, review C2d) */
     int (*gpu_run)(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label, uint32_t seq, uint32_t timeout_ms);
     uint64_t (*now_us)(void);   /* process time, for the length of the CPU passes over the pool (review C3) */
+    /* stage D (D3) */
+    int (*read_bin)(const char *path, uint8_t *buf, int n);   /* bytes read (whole file up to n), < 0: no file */
+    /* send n bytes to 127.0.0.1:port, then shutdown + close: 0 sent, < 0 refused at a step (why: which, errno) */
+    int (*send_local)(uint16_t port, const uint8_t *buf, int n, char *why, int whyn);
 } PhOps;
 
 enum { PH_V_NONE = 0, PH_V_NO_PHYSHM, PH_V_CREATOR_ONCE, PH_V_CREATOR_DM, PH_V_NOT_IN_GAME, PH_V_MAPPER_PAYS, PH_V_UNCLEAR };
@@ -127,6 +138,22 @@ static char g_ph_title[16];
 static int g_ph_stage_b = 0;      // flag token "stage=b": open the creator's object instead of creating one
 static uint32_t g_ph_b_next = 0;  // next frame to look for the creator's ready file
 static int g_ph_stage_c = 0;      // flag token "stage=c": the creator's 4..32 MB pool + one GPU read/write dispatch
+static int g_ph_stage_d = 0;      // flag token "stage=d": the pool for the whole session (D1/D2), "autostart" (D3)
+typedef struct {
+    int st;                       /* 0 start, 1 autostart: watching a creator's cbeat, 2 waiting for ready, 3 holding, 4 ended */
+    int autostart, early;
+    uint32_t f_start, next_poll;
+    int fd;
+    void *va, *vg;
+    uint64_t size;
+    uint64_t t_peer, t_beat, t_sample, t_check1, t_left, t_hold;
+    int64_t peer_beat;
+    uint32_t beat;
+    int gpu_stuck, creator_left, checked2, late;
+    int64_t f0, d0, worst_f, worst_d;   /* before open; largest drop seen while holding (up to check 2: the verdict) */
+    int qbad;
+} PhD;
+static PhD g_ph_d;
 
 static void ph_reset_state(void)
 {
@@ -137,6 +164,10 @@ static void ph_reset_state(void)
     g_ph_stage_b = 0;
     g_ph_b_next = 0;
     g_ph_stage_c = 0;
+    g_ph_stage_d = 0;
+    char *q = (char *)&g_ph_d;
+    for (unsigned i = 0; i < sizeof(g_ph_d); i++) q[i] = 0;
+    g_ph_d.fd = -1;
 }
 
 static void ph_log(const PhOps *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -206,9 +237,17 @@ static void ph_init(const PhOps *o, const char *title)
     for (; title[i] && i < (int)sizeof(g_ph_title) - 1; i++) g_ph_title[i] = title[i];
     g_ph_title[i] = 0;
     g_ph_on = 1;
-    g_ph_stage_c = ph_token(body, "stage=c");
-    g_ph_stage_b = !g_ph_stage_c && ph_token(body, "stage=b");
-    if (g_ph_stage_c)
+    g_ph_stage_d = ph_token(body, "stage=d");
+    g_ph_stage_c = !g_ph_stage_d && ph_token(body, "stage=c");
+    g_ph_stage_b = !g_ph_stage_d && !g_ph_stage_c && ph_token(body, "stage=b");
+    g_ph_d.autostart = g_ph_stage_d && ph_token(body, "autostart");
+    g_ph_d.fd = -1;
+    if (g_ph_stage_d)
+        ph_log(o, "physhm probe armed: title %s, stage D%s: from frame %u the io thread waits for the creator's pool, "
+                  "holds it for the whole session (GPU check at once and ~60 s later, heartbeat every ~1 s, flex/DM every "
+                  "~10 s)", g_ph_title, g_ph_d.autostart ? " + autostart (sends the creator to 127.0.0.1:9090 once)" : "",
+               PH_FRAME);
+    else if (g_ph_stage_c)
         ph_log(o, "physhm probe armed: title %s, stage C: from frame %u the io thread waits up to %u frames for the "
                   "creator's ready file, then opens its pool once, checks it on the CPU and runs one GPU read/write "
                   "dispatch", g_ph_title, PH_FRAME, PH_C_WAIT);
@@ -879,8 +918,518 @@ release:
     }
 }
 
+// ---- stage D ----
+#define PH_D_NAME "/vcfg-phd"
+#define PH_D_PAT 0x5643464750484431ull   /* "VCFGPHD1" ^ page, written by the creator */
+#define PH_D_FILL 0x44464C31u            /* the CPU fills the pool with PH_D_FILL ^ dword before check 2 */
+#define PH_D_BEAT_US 1000000ull          /* heartbeat physhm-d.alive, creator-left check */
+#define PH_D_SAMPLE_US 10000000ull       /* flex/DM line */
+#define PH_D_CHECK2_US 60000000ull       /* second GPU check after the first */
+#define PH_D_PEER_US 2000000ull          /* autostart: a live creator's cbeat changes within this time */
+#define PH_D_BIN_MAX 0x10000             /* creator .bin size limit (the stage C one is 18 KB) */
+#define PH_D_SHA_MIN 16                  /* hex digits of the sha256 prefix in the .sig file, at least */
+#define PH_D_PORT 9090
+#define PH_D_LINES 3000u                 /* log lines in stage D (a 10 s sample for 6 h is ~2200) */
+#define PH_D_DIR PH_B_DIR
+static const char *const k_ph_d_step[6] = { "before", "after open + unlink", "after mmap 0x03", "after the CPU check",
+                                            "after mmap 0x33", "after attached" };
+static void ph_point_d(const PhOps *o, int k)
+{
+    PhResult *r = &g_ph_res;
+    r->flex[k] = o->flex_av();
+    r->dm[k] = o->dm_av();
+    ph_log(o, "STEP D%d %s: flex_av 0x%llx (%+lld KB vs before) dm_free 0x%llx (%+lld KB vs before)", k, k_ph_d_step[k],
+           (long long)r->flex[k], (long long)(r->flex[k] - r->flex[0]) / 1024, (long long)r->dm[k],
+           (long long)(r->dm[k] - r->dm[0]) / 1024);
+}
+
+// SHA-256 (FIPS 180-4), own code: the autostart checks the creator .bin against the prefix in its .sig file.
+static const uint32_t k_ph_sha[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u };
+static uint32_t ph_ror(uint32_t x, int r) { return (x >> r) | (x << (32 - r)); }
+static void ph_sha_block(uint32_t *h, const uint8_t *p)
+{
+    uint32_t w[64], a[8];
+    for (int i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ph_ror(w[i - 15], 7) ^ ph_ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ph_ror(w[i - 2], 17) ^ ph_ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    for (int i = 0; i < 8; i++) a[i] = h[i];
+    for (int i = 0; i < 64; i++) {
+        uint32_t t1 = a[7] + (ph_ror(a[4], 6) ^ ph_ror(a[4], 11) ^ ph_ror(a[4], 25)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) +
+                      k_ph_sha[i] + w[i];
+        uint32_t t2 = (ph_ror(a[0], 2) ^ ph_ror(a[0], 13) ^ ph_ror(a[0], 22)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
+        a[7] = a[6]; a[6] = a[5]; a[5] = a[4]; a[4] = a[3] + t1; a[3] = a[2]; a[2] = a[1]; a[1] = a[0]; a[0] = t1 + t2;
+    }
+    for (int i = 0; i < 8; i++) h[i] += a[i];
+}
+static void ph_sha256(const uint8_t *m, uint32_t n, uint8_t *out)
+{
+    uint32_t h[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+    uint8_t t[128];
+    uint32_t i = 0;
+    for (; i + 64 <= n; i += 64) ph_sha_block(h, m + i);
+    uint32_t r = n - i, tl = r < 56 ? 64 : 128;
+    for (uint32_t k = 0; k < tl; k++) t[k] = 0;
+    for (uint32_t k = 0; k < r; k++) t[k] = m[i + k];
+    t[r] = 0x80;
+    uint64_t bits = (uint64_t)n * 8u;
+    for (int k = 0; k < 8; k++) t[tl - 1 - k] = (uint8_t)(bits >> (8 * k));
+    ph_sha_block(h, t);
+    if (tl == 128) ph_sha_block(h, t + 64);
+    for (int k = 0; k < 32; k++) out[k] = (uint8_t)(h[k / 4] >> (24 - 8 * (k % 4)));
+}
+// The decimal after "<key>" at a line start, or -1.
+static int64_t ph_field(const char *b, const char *key)
+{
+    for (int i = 0; b[i]; i++) {
+        if (i && b[i - 1] != '\n') continue;
+        int j = 0;
+        while (key[j] && b[i + j] == key[j]) j++;
+        if (key[j]) continue;
+        int64_t v = 0;
+        int nd = 0;
+        while (b[i + j] >= '0' && b[i + j] <= '9' && nd < 18) { v = v * 10 + (b[i + j] - '0'); j++; nd++; }
+        if (nd) return v;
+    }
+    return -1;
+}
+static int64_t ph_d_cbeat(const PhOps *o)
+{
+    char b[96];
+    if (o->read_text(PH_D_DIR "/physhm-d.cbeat", b, (int)sizeof(b)) < 0) return -1;
+    return ph_field(b, "beat ");
+}
+static int ph_hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : (c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1)); }
+
+// D3: read the creator .bin and its .sig ("size <bytes>\nsha256 <hex prefix, >= 16 digits>\n"), check both and that the
+// file is a stage D creator (it names physhm-d.go), then send it once to the BinLoader. Never twice per game process.
+// The buffer is a temporary own block (not a static array: 64 KB of .bss would sit in every game's memory for good).
+#define PH_D_BIN_BUF 0x14000u
+static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin)
+{
+    const char *why = 0;
+    char sig[160], m[96];
+    int n = o->read_bin(PH_D_DIR "/physhm_creator.bin", g_ph_d_bin, PH_D_BIN_MAX + 1);
+    int sn = o->read_text(PH_D_DIR "/physhm_creator.sig", sig, (int)sizeof(sig));
+    uint8_t dg[32];
+    int hex = 0, same = 1;
+    if (n < 0) why = "no /data/bb_probe/physhm_creator.bin";
+    else if (n > PH_D_BIN_MAX || n < 64) why = "creator .bin size out of range";
+    else if (sn < 0) why = "no /data/bb_probe/physhm_creator.sig";
+    if (!why) {
+        if (sn >= (int)sizeof(sig)) sn = (int)sizeof(sig) - 1;
+        sig[sn] = 0;
+        if (ph_field(sig, "size ") != n) why = "size differs from the .sig";
+    }
+    if (!why) {
+        ph_sha256(g_ph_d_bin, (uint32_t)n, dg);
+        const char *h = 0;
+        for (int i = 0; sig[i] && !h; i++)
+            if ((i == 0 || sig[i - 1] == '\n') && sig[i] == 's' && sig[i + 1] == 'h' && sig[i + 2] == 'a' && sig[i + 3] == '2' &&
+                sig[i + 4] == '5' && sig[i + 5] == '6' && sig[i + 6] == ' ')
+                h = sig + i + 7;
+        for (; h && hex < 64 && ph_hexv(h[hex]) >= 0; hex++)
+            if (ph_hexv(h[hex]) != ((dg[hex / 2] >> (hex % 2 ? 0 : 4)) & 15)) same = 0;
+        if (hex < PH_D_SHA_MIN) why = "no sha256 prefix of 16+ hex digits in the .sig";
+        else if (!same) why = "sha256 differs from the .sig";
+    }
+    if (!why) {
+        static const char tag[] = "physhm-d.go";
+        int found = 0;
+        for (int i = 0; i + 11 <= n && !found; i++) {
+            int j = 0;
+            while (j < 11 && g_ph_d_bin[i + j] == (uint8_t)tag[j]) j++;
+            found = j == 11;
+        }
+        if (!found) why = "the .bin is not a stage D creator (no physhm-d.go in it)";
+    }
+    if (why) {
+        ph_log(o, "AUTOSTART REFUSED: %s (nothing sent)", why);
+        return;
+    }
+    ph_log(o, "autostart: creator .bin %d bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x... matches %d hex digits of the .sig",
+           n, dg[0], dg[1], dg[2], dg[3], dg[4], dg[5], dg[6], dg[7], hex);
+    // a ready file of an older session must not be taken for the new creator's: spoil it before the send (the creator
+    // removes it on start and writes its own)
+    o->write_text(PH_D_DIR "/physhm-d.ready", "stale\n");
+    m[0] = 0;
+    int rc = o->send_local(PH_D_PORT, g_ph_d_bin, n, m, (int)sizeof(m));
+    if (rc == 0) ph_log(o, "AUTOSTART SENT %d bytes to 127.0.0.1:%d", n, PH_D_PORT);
+    else ph_log(o, "AUTOSTART SEND FAILED rc %d at %s (the game process may not reach 127.0.0.1:%d; nothing else tried)", rc,
+                m, PH_D_PORT);
+}
+static void ph_d_autostart(const PhOps *o)
+{
+    void *buf = 0;
+    int rc = o->own_alloc(PH_D_BIN_BUF, &buf);
+    if (rc || !buf) { ph_log(o, "AUTOSTART REFUSED: no buffer (0x%08x; nothing sent)", (unsigned)rc); return; }
+    ph_d_autostart_in(o, (uint8_t *)buf);
+    o->own_free(buf, PH_D_BIN_BUF);
+}
+
+// One GPU read/write check of the held pool (stage C dispatch and verification). Check 1 reads the creator's page
+// pattern; check 2 first verifies that the pool still holds check 1's GPU pattern (persist), then fills it with a new
+// CPU pattern so that its GPU write is told apart from check 1's. Returns 0 OK, 1 read fail, 2 write fail, 3 GPU stuck
+// (timeout / submit error: the own block is kept), 4 not submitted (no safe moment), 5 no own block.
+static int ph_d_gpu(const PhOps *o, int run, uint32_t *persist_bad)
+{
+    PhD *d = &g_ph_d;
+    const uint64_t size = d->size;
+    const uint32_t pages = (uint32_t)(size / PH_PAGE), mb = (uint32_t)(size >> 20), ndw_pool = (uint32_t)(size / 4u);
+    volatile uint32_t *dv = (volatile uint32_t *)d->va;
+    uint64_t t0 = o->now_us();
+    o->cache_flush(d->va, size);
+    uint32_t sum = 0;
+    if (run > 1) {   // one pass (a CPU read of 32 MB of physhm took ~1.5 s on the console): check, fill, sum of the fill
+        uint32_t bad = 0, first = 0;
+        for (uint32_t i = 0; i < ndw_pool; i++) {
+            if (dv[i] != (PH_C_NEW ^ i)) { if (!bad) first = i; bad++; }
+            dv[i] = PH_D_FILL ^ i;
+            sum += PH_D_FILL ^ i;
+        }
+        *persist_bad = bad;
+        ph_log(o, "check %d: the pool still holds check 1's GPU pattern: %u of %u dwords wrong (first at dword %u) -> %s",
+               run, bad, ndw_pool, first, bad ? "LOST" : "OK");
+        o->cache_flush(d->va, size);
+    } else {
+        for (uint32_t i = 0; i < ndw_pool; i++) sum += dv[i];
+    }
+    uint64_t t1 = o->now_us();
+    ph_log(o, "check %d: CPU passes before the GPU %llu us (sum of %u MB 0x%08x)", run, (unsigned long long)(t1 - t0), mb, sum);
+    void *own = 0;
+    int rc = o->own_alloc(PH_C_OWN, &own);
+    if (rc || !own || ((uint64_t)(uintptr_t)own & 0xFFu) || (((uint64_t)(uintptr_t)own + PH_C_OWN - 1u) >> 48)) {
+        if (!rc && own) o->own_free(own, PH_C_OWN);
+        ph_log(o, "check %d: own block 0x%x prot 0x33 -> 0x%08x: no GPU check", run, PH_C_OWN, (unsigned)rc);
+        return 5;
+    }
+    uint8_t *b = (uint8_t *)own;
+    for (uint32_t i = 0; i < PH_C_OWN; i++) b[i] = 0;
+    uint32_t *cd = (uint32_t *)(b + PH_C_O_CODE);
+    for (uint32_t i = 0; i < PHC_NWORDS; i++) cd[i] = phc_code[i];
+    volatile uint32_t *out = (volatile uint32_t *)(b + PH_C_O_OUT);
+    volatile uint32_t *label = (volatile uint32_t *)(b + PH_C_O_LABEL);
+    uint32_t *dcb = (uint32_t *)(b + PH_C_O_DCB);
+    uint32_t seq = PH_C_SEQ + (uint32_t)run;
+    uint32_t ndw = ph_c_dcb(dcb, (uint64_t)(uintptr_t)cd, (uint64_t)(uintptr_t)d->vg, (uint32_t)size,
+                            (uint64_t)(uintptr_t)out, 64u + pages * 8u, (uint64_t)(uintptr_t)label, seq);
+    o->cache_flush(d->va, size);
+    o->cache_flush(own, PH_C_OWN);
+    rc = o->gpu_run(dcb, ndw, label, seq, PH_C_GPU_MS);
+    ph_log(o, "check %d: GPU dispatch %u groups x 64 threads -> %s rc 0x%08x label 0x%08x", run, pages,
+           rc == 0 ? "done" : (rc == 1 ? "TIMEOUT" : (rc == 2 ? "NOT SUBMITTED (no safe moment)" : "SUBMIT FAILED")),
+           (unsigned)rc, *label);
+    if (rc == 2) { o->own_free(own, PH_C_OWN); return 4; }
+    if (rc) {
+        ph_log(o, "check %d: the GPU may still use the pool and the own block: both are kept for the session", run);
+        return 3;
+    }
+    o->cache_flush(own, PH_C_OWN);
+    o->cache_flush(d->va, size);
+    uint32_t copy_bad = 0, wbad = 0, first_bad = 0;
+    for (uint32_t i = 0; i < pages; i++) {
+        uint32_t lo, hi;
+        if (run == 1) { uint64_t want = PH_D_PAT ^ i; lo = (uint32_t)want; hi = (uint32_t)(want >> 32); }
+        else { lo = PH_D_FILL ^ (i * (PH_PAGE / 4u)); hi = PH_D_FILL ^ (i * (PH_PAGE / 4u) + 1u); }
+        if (out[16u + 2u * i] != lo || out[17u + 2u * i] != hi) copy_bad++;
+    }
+    int read_ok = out[0] == sum && out[1] == pages * 64u && !copy_bad;
+    ph_log(o, "check %d: GPU read: sum 0x%08x (CPU 0x%08x), threads %u of %u, page words wrong %u of %u -> %s", run, out[0],
+           sum, out[1], pages * 64u, copy_bad, pages, read_ok ? "OK" : "FAIL");
+    for (uint32_t i = 0; i < ndw_pool; i++)
+        if (dv[i] != (PH_C_NEW ^ i)) { if (!wbad) first_bad = i; wbad++; }
+    ph_log(o, "check %d: GPU write: %u of %u dwords wrong (first at dword %u) -> %s; CPU verify %llu us", run, wbad, ndw_pool,
+           first_bad, wbad ? "FAIL" : "OK", (unsigned long long)(o->now_us() - t1));
+    rc = o->own_free(own, PH_C_OWN);
+    if (rc) ph_log(o, "check %d: own block free -> 0x%08x", run, (unsigned)rc);
+    return !read_ok ? 1 : (wbad ? 2 : 0);
+}
+static const char *ph_d_gpu_name(int g)
+{
+    return g == 1 ? "GPU-READ-FAIL" : g == 2 ? "GPU-WRITE-FAIL" : g == 3 ? "GPU-STUCK" : g == 4 ? "NO-SAFE-MOMENT" : "NO-OWN-MEM";
+}
+
+// Release on a failure before the hold (the game runs on): views, fd, done marker (the creator then frees at once).
+static void ph_d_release(const PhOps *o, const char *res, const char *stop)
+{
+    PhD *d = &g_ph_d;
+    int rc, left = 0;
+    if (d->vg) { rc = o->unmap(d->vg, d->size); ph_log(o, "munmap(0x33 view) -> 0x%08x", (unsigned)rc); if (rc) left = 1; else d->vg = 0; }
+    if (d->va) { rc = o->unmap(d->va, d->size); ph_log(o, "munmap(0x03 view) -> 0x%08x", (unsigned)rc); if (rc) left = 1; else d->va = 0; }
+    if (!left && d->fd >= 0) { rc = o->close_fd(d->fd); ph_log(o, "close(fd %d) -> 0x%08x", d->fd, (unsigned)rc); d->fd = -1; }
+    o->write_text(PH_D_DIR "/physhm-d.done", "stopped\n");
+    ph_log(o, "RESULT %s at %s%s", res, stop, left ? " (a view is left mapped: fd kept until the game exits)" : "");
+    d->st = 4;
+}
+
+// The game heartbeat for the creator (mode keep): "beat N" grows by one per write.
+static void ph_d_beat(const PhOps *o, uint64_t now)
+{
+    PhD *d = &g_ph_d;
+    char t[80];
+    d->t_beat = now;
+    ph_fmt(t, sizeof(t), "vcfg-phd-alive 1\npid %d\nbeat %u\n", o->pid(), ++d->beat);
+    o->write_text(PH_D_DIR "/physhm-d.alive", t);
+}
+
+// Open, check, map, attach, GPU check 1. Success -> holding (st 3).
+static void ph_d_open(const PhOps *o, uint32_t flips, uint64_t size)
+{
+    PhD *d = &g_ph_d;
+    const uint32_t pages = (uint32_t)(size / PH_PAGE), mb = (uint32_t)(size >> 20);
+    d->size = size;
+    ph_log(o, "START stage D title %s frame %u: open %s (629 O_RDWR, mode 0, type 3), creator size 0x%llx (%u MB), mode %s",
+           g_ph_title, flips, PH_D_NAME, (unsigned long long)size, mb, d->early ? "early" : "keep");
+    ph_point_d(o, 0);
+    d->f0 = g_ph_res.flex[0];
+    d->d0 = g_ph_res.dm[0];
+    static uint8_t used[PH_FD_SCAN];
+    for (int i = 0; i < PH_FD_SCAN; i++) used[i] = (uint8_t)(o->fd_used(i) != 0);
+    int err = 0;
+    long fdl = o->sys_open(PH_D_NAME, 0x2, 0, 3, &err);
+    ph_log(o, "physhm_open (syscall 629) %s O_RDWR 0 3 -> %ld errno %d", PH_D_NAME, fdl, err);
+    if (fdl < 0) {
+        o->write_text(PH_D_DIR "/physhm-d.done", "open refused\n");
+        ph_log(o, "RESULT D-OPEN-REFUSED errno %d", err);
+        d->st = 4;
+        return;
+    }
+    int fd = (int)fdl;
+    {
+        int64_t sz = -1;
+        int mode = 0;
+        int src = o->fstat_fd(fd, &sz, &mode);
+        int ft = mode & PH_S_IFMT, was_free = fd >= 0 && fd < PH_FD_SCAN && !used[fd];
+        int sz_ok = sz == (int64_t)size || sz == (int64_t)pages;
+        ph_log(o, "fstat(fd %d) -> 0x%08x mode 0%o size %lld; fd %s before open", fd, (unsigned)src, (unsigned)mode,
+               (long long)sz, was_free ? "was free" : "was IN USE");
+        if (src != 0 || !sz_ok || ft == PH_S_IFDIR || (ft == PH_S_IFREG && !was_free)) {
+            o->write_text(PH_D_DIR "/physhm-d.done", "not the creator's object\n");
+            ph_log(o, "RESULT NOT-PHYSHM-FD (fd %d is not the creator's %u MB pool: not touched, not closed)", fd, mb);
+            d->st = 4;
+            return;
+        }
+    }
+    d->fd = fd;
+    {
+        long ur = o->sys_unlink(PH_D_NAME, &err);
+        ph_log(o, "physhm_unlink (syscall 630) %s right after open -> %ld errno %d", PH_D_NAME, ur, err);
+    }
+    ph_point_d(o, 1);
+    int rc = o->map(size, PH_PROT_CPU, PH_MAP_SHARED, fd, &d->va);
+    ph_log(o, "mmap 0x03 -> 0x%08x va %p", (unsigned)rc, d->va);
+    if (rc || !d->va) { d->va = 0; ph_d_release(o, "D-STOPPED", "mmap 0x03"); return; }
+    ph_point_d(o, 2);
+    {
+        volatile uint64_t *w = (volatile uint64_t *)d->va;
+        unsigned bad = 0;
+        o->cache_flush(d->va, size);
+        for (unsigned i = 0; i < pages; i++)
+            if (w[i * (PH_PAGE / 8u)] != (PH_D_PAT ^ i)) bad++;
+        ph_log(o, "creator pattern: %u pages, %u wrong", pages, bad);
+        ph_point_d(o, 3);
+        if (bad) { g_ph_res.mismatch = 1; ph_d_release(o, "D-NOT-SAME-OBJECT", "pattern"); return; }
+    }
+    rc = o->map(size, PH_PROT_GPU, PH_MAP_SHARED, fd, &d->vg);
+    ph_log(o, "mmap 0x33 -> 0x%08x va %p", (unsigned)rc, d->vg);
+    if (rc || !d->vg) { d->vg = 0; ph_d_release(o, "D-GPU-PROT-REFUSED", "mmap 0x33"); return; }
+    ph_point_d(o, 4);
+    ph_vq(o, d->vg, "gpu");
+    {
+        uint64_t g = (uint64_t)(uintptr_t)d->vg;
+        if ((g & 0xFFu) || ((g + size - 1u) >> 48)) { ph_d_release(o, "D-GPU-VA-BAD", "GPU VA"); return; }
+    }
+    {   // only now: the game holds its fd and both mappings; in mode early the creator leaves on this marker
+        char t[64];
+        ph_fmt(t, sizeof(t), "attached\npid %d\n", o->pid());
+        o->write_text(PH_D_DIR "/physhm-d.attached", t);
+    }
+    ph_point_d(o, 5);
+    uint64_t now = o->now_us();
+    d->t_hold = d->t_beat = d->t_sample = d->t_check1 = now;
+    d->beat = 0;
+    d->worst_f = d->worst_d = 0;
+    ph_d_beat(o, now);   // the first beat before check 1 (it may hold the io thread a few seconds)
+    uint32_t pb = 0;
+    int g = ph_d_gpu(o, 1, &pb);
+    if (g == 3) {
+        d->gpu_stuck = 1;
+        ph_log(o, "RESULT D-GPU-STUCK at check 1 (pool, views and the own block held for the session; no check 2)");
+    } else if (g) {
+        char res[32];
+        ph_fmt(res, sizeof(res), "D-%s", ph_d_gpu_name(g));
+        ph_d_release(o, res, "check 1");
+        return;
+    } else {
+        ph_log(o, "check 1 OK: the GPU read and wrote all %u MB; holding the pool (check 2 in ~%u s)", mb,
+               (unsigned)(PH_D_CHECK2_US / 1000000u));
+    }
+    d->t_check1 = o->now_us();
+    d->st = 3;
+}
+
+static int ph_d_cls(int64_t drop, uint64_t size)
+{
+    int64_t pays = (int64_t)(size / 2u) > PH_FULL ? (int64_t)(size / 2u) : PH_FULL;
+    return drop >= pays ? 2 : (drop <= PH_ZERO && drop >= -PH_ZERO ? 0 : 1);
+}
+
+static void ph_d_verdict(const PhOps *o, int g, uint32_t pb)
+{
+    PhD *d = &g_ph_d;
+    const char *mode = d->early ? "EARLY" : "KEEP";
+    uint32_t mb = (uint32_t)(d->size >> 20);
+    int cf = ph_d_cls(d->worst_f, d->size), cd = ph_d_cls(d->worst_d, d->size);
+    ph_log(o, "VERDICT D charge: game flex -%lld KB, game dm -%lld KB at most while holding (vs before open)%s; creator %s",
+           (long long)d->worst_f / 1024, (long long)d->worst_d / 1024, d->qbad ? ", a query failed" : "",
+           d->creator_left ? "left" : "still there");
+    if (d->early && !d->creator_left)
+        ph_log(o, "RESULT D-EARLY-CREATOR-STAYED %u (the creator did not leave: no early measurement)", mb);
+    else if (pb)
+        ph_log(o, "RESULT D-%s-LOST %u (the pool lost check 1's data: %u dwords changed%s)", mode, mb, pb,
+               d->early ? " after the creator left" : "");
+    else if (g == 1 || g == 2)
+        ph_log(o, "RESULT D-%s-LOST %u (check 2 %s)", mode, mb, ph_d_gpu_name(g));
+    else if (g)
+        ph_log(o, "RESULT D-%s-%s %u (check 2 could not run on the GPU; data kept)", mode, ph_d_gpu_name(g), mb);
+    else if (cf == 2 || cd == 2)
+        ph_log(o, "RESULT D-%s-GAME-PAYS %u (the pool is valid, but the game paid for it)", mode, mb);
+    else if (d->qbad || cf == 1 || cd == 1)
+        ph_log(o, "RESULT D-%s-UNCLEAR %u (valid; the game's flex/DM moved or a query failed)", mode, mb);
+    else
+        ph_log(o, "RESULT D-%s-OK-NOT-GAME %u (valid for GPU read/write after %s, not in the game's flex/DM)", mode, mb,
+               d->early ? "the creator left" : "60 s of holding");
+}
+
+// Holding: heartbeat, creator-left watch, samples, check 2. Nothing here frees the pool: the game exit does.
+static void ph_d_hold(const PhOps *o, uint64_t now)
+{
+    PhD *d = &g_ph_d;
+    if (now - d->t_beat >= PH_D_BEAT_US) {
+        ph_d_beat(o, now);
+        if (!d->creator_left) {
+            char rb[32];
+            int n = o->read_text(PH_D_DIR "/physhm-d.ready", rb, (int)sizeof(rb));
+            if (n < 10 || rb[0] != 'v') {
+                d->creator_left = 1;
+                d->t_left = now;
+                int64_t f = o->flex_av(), m = o->dm_av();
+                ph_log(o, "creator left (ready file gone) %llu ms after attach: flex_av 0x%llx (%+lld KB vs before open) "
+                          "dm_free 0x%llx (%+lld KB)", (unsigned long long)((now - d->t_hold) / 1000u), (long long)f,
+                       (long long)(f - d->f0) / 1024, (long long)m, (long long)(m - d->d0) / 1024);
+                if (!d->early) ph_log(o, "WARNING: mode keep, but the creator released while the game runs");
+            }
+        }
+    }
+    if (now - d->t_sample >= PH_D_SAMPLE_US) {
+        d->t_sample = now;
+        int64_t f = o->flex_av(), m = o->dm_av();
+        if (f < 0 || m < 0) d->qbad = 1;
+        else {
+            if (d->f0 - f > d->worst_f) d->worst_f = d->f0 - f;
+            if (d->d0 - m > d->worst_d) d->worst_d = d->d0 - m;
+        }
+        ph_log(o, "D SAMPLE +%llu s: flex_av 0x%llx (%+lld KB vs before open) dm_free 0x%llx (%+lld KB) creator %s beat %u",
+               (unsigned long long)((now - d->t_hold) / 1000000u), (long long)f, (long long)(f - d->f0) / 1024,
+               (long long)m, (long long)(m - d->d0) / 1024, d->creator_left ? "left" : "there", d->beat);
+        if (d->checked2 && !d->late && f >= 0 && m >= 0 &&
+            (ph_d_cls(d->f0 - f, d->size) == 2 || ph_d_cls(d->d0 - m, d->size) == 2)) {
+            d->late = 1;
+            ph_log(o, "RESULT D-LATE-GAME-PAYS %u (after check 2 the game's flex/DM fell by the pool size)",
+                   (uint32_t)(d->size >> 20));
+        }
+    }
+    if (!d->checked2 && !d->gpu_stuck && now - d->t_check1 >= PH_D_CHECK2_US) {
+        d->checked2 = 1;
+        ph_d_beat(o, now);   // a fresh heartbeat first: check 2 may hold the io thread a few seconds (CPU passes, moment, label)
+        uint32_t pb = 0;
+        int g = ph_d_gpu(o, 2, &pb);
+        if (g == 3) d->gpu_stuck = 1;
+        ph_d_verdict(o, g, pb);
+    }
+}
+
+static void ph_tick_d(const PhOps *o, uint32_t flips)
+{
+    PhD *d = &g_ph_d;
+    if (d->st == 4 || flips < PH_FRAME) return;
+    uint64_t now = o->now_us();
+    if (d->st == 0) {
+        d->f_start = d->next_poll = flips;
+        d->st = 2;
+        if (d->autostart) {
+            d->peer_beat = ph_d_cbeat(o);
+            if (d->peer_beat >= 0) {
+                ph_log(o, "autostart: physhm-d.cbeat beat %lld, watching it for %llu ms before any send", (long long)d->peer_beat,
+                       (unsigned long long)(PH_D_PEER_US / 1000u));
+                d->t_peer = now;
+                d->st = 1;
+                return;
+            }
+            ph_d_autostart(o);
+        }
+    }
+    if (d->st == 1) {
+        if (now - d->t_peer < PH_D_PEER_US) return;
+        int64_t b = ph_d_cbeat(o);
+        if (b >= 0 && b != d->peer_beat)
+            ph_log(o, "autostart: a creator is alive (cbeat %lld -> %lld): not sent", (long long)d->peer_beat, (long long)b);
+        else {
+            ph_log(o, "autostart: physhm-d.cbeat is stale (%lld -> %lld)", (long long)d->peer_beat, (long long)b);
+            ph_d_autostart(o);
+        }
+        d->st = 2;
+        d->next_poll = flips;
+    }
+    if (d->st == 2) {
+        if (flips < d->next_poll) return;
+        d->next_poll = flips + 30u;
+        char rb[160];
+        int n = o->read_text(PH_D_DIR "/physhm-d.ready", rb, (int)sizeof(rb));
+        static const char head[] = "vcfg-phd 1\n";
+        int ready = n >= 11;
+        for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
+        if (!ready) {
+            if (flips >= d->f_start + PH_C_WAIT) {
+                d->st = 4;
+                ph_log(o, "RESULT D-NO-CREATOR (no ready file from the creator by frame %u; nothing was taken)", flips);
+            }
+            return;
+        }
+        if (n >= (int)sizeof(rb)) n = (int)sizeof(rb) - 1;
+        rb[n] = 0;
+        uint64_t size = ph_c_ready_size(rb);
+        if (!size) {
+            d->st = 4;
+            o->write_text(PH_D_DIR "/physhm-d.done", "bad ready file\n");
+            ph_log(o, "RESULT D-BAD-READY (the ready file names no size of 4/8/16/24/32 MB; nothing was taken)");
+            return;
+        }
+        d->early = 0;
+        for (int i = 0; rb[i]; i++)
+            if ((i == 0 || rb[i - 1] == '\n') && rb[i] == 'm' && rb[i + 1] == 'o' && rb[i + 2] == 'd' && rb[i + 3] == 'e' &&
+                rb[i + 4] == ' ' && rb[i + 5] == 'e' && rb[i + 6] == 'a' && rb[i + 7] == 'r' && rb[i + 8] == 'l' && rb[i + 9] == 'y')
+                d->early = 1;
+        ph_d_open(o, flips, size);
+        return;
+    }
+    if (d->st == 3) ph_d_hold(o, now);
+}
+
 static void ph_tick(const PhOps *o, uint32_t flips)
 {
+    if (g_ph_on && g_ph_stage_d) { ph_tick_d(o, flips); return; }
     if (!g_ph_on || g_ph_res.ran || flips < PH_FRAME) return;
     if (g_ph_stage_c) {
         if (flips < g_ph_b_next) return;
@@ -945,6 +1494,33 @@ static long ph_syscall_raw(long n, long a1, long a2, long a3, long a4, int *err)
                          : "+a"(rax), "=q"(cf), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10)
                          :
                          : "rcx", "r8", "r9", "r11", "memory", "cc");
+    if (cf) { *err = (int)rax; return -1; }
+    *err = 0;
+    return rax;
+}
+
+// Stage D (D3) only: six arguments (sendto needs r8/r9). SIGSYS and SIGPIPE ignored around the call: an unknown
+// syscall gives ENOSYS, a write to a closed socket gives EPIPE; neither raises a signal the crash handler would take.
+static long ph_syscall6(long n, long a1, long a2, long a3, long a4, long a5, long a6, int *err)
+{
+    OrbisSigaction ign, old_sys, old_pipe;
+    memset(&ign, 0, sizeof(ign));
+    memset(&old_sys, 0, sizeof(old_sys));
+    memset(&old_pipe, 0, sizeof(old_pipe));
+    ign.sa_handler = (void (*)(int, void *, void *))(uintptr_t)1;   // SIG_IGN
+    int s1 = sigaction(12 /*SIGSYS*/, &ign, &old_sys) == 0;
+    int s2 = sigaction(13 /*SIGPIPE*/, &ign, &old_pipe) == 0;
+    long rax = n, rdi = a1, rsi = a2, rdx = a3;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    register long r9 __asm__("r9") = a6;
+    unsigned char cf = 0;
+    __asm__ __volatile__("syscall\n\tsetc %1"
+                         : "+a"(rax), "=q"(cf), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9)
+                         :
+                         : "rcx", "r11", "memory", "cc");
+    if (s2) sigaction(13, &old_pipe, NULL);
+    if (s1) sigaction(12, &old_sys, NULL);
     if (cf) { *err = (int)rax; return -1; }
     *err = 0;
     return rax;
@@ -1064,7 +1640,7 @@ static int ph_ps4_pid(void)
 static uint32_t g_ph_lines = 0;
 static void ph_ps4_log(const char *msg)
 {
-    if (g_in_crash || g_ph_lines >= PH_LINES_MAX) return;
+    if (g_in_crash || g_ph_lines >= (g_ph_stage_d ? PH_D_LINES : PH_LINES_MAX)) return;
     char line[400], path[64];
     uint64_t us = sceKernelGetProcessTime();
     int n = snprintf(line, sizeof(line), "%5llu.%03llu f:%u %s\n", (unsigned long long)(us / 1000000ull),
@@ -1139,10 +1715,67 @@ static int ph_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label,
     return 0;
 }
 
+// Stage D (D3): the whole file, read in a loop.
+static int ph_ps4_read_bin(const char *path, uint8_t *buf, int n)
+{
+    int fd = sceKernelOpen(path, 0, 0);
+    if (fd < 0) return -1;
+    int got = 0;
+    while (got < n) {
+        int r = (int)sceKernelRead(fd, buf + got, (size_t)(n - got));
+        if (r <= 0) break;
+        got += r;
+    }
+    sceKernelClose(fd);
+    return got;
+}
+// Stage D (D3): a plain TCP send to 127.0.0.1:port from the io thread, raw BSD syscalls (socket 97, fcntl 92,
+// connect 98, poll 209, getsockopt 118, setsockopt 105, sendto 133, shutdown 134, close 6) through ph_syscall6: no new
+// library import in the prx (a missing NID would stop the whole plugin from loading in every game), every refusal is an
+// errno in the log. Connect is non-blocking with a 2 s poll, sends have a 3 s timeout, MSG_NOSIGNAL; never a signal.
+static int ph_ps4_send_local(uint16_t port, const uint8_t *buf, int n, char *why, int whyn)
+{
+    int err = 0, rc = 0;
+    long s = ph_syscall6(97, 2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 0, 0, 0, 0, &err);
+    if (s < 0) { snprintf(why, (size_t)whyn, "socket (97) errno %d", err); return -1; }
+    struct { uint8_t len, family; uint8_t port[2]; uint8_t addr[4]; uint8_t zero[8]; } sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.len = 16; sa.family = 2;
+    sa.port[0] = (uint8_t)(port >> 8); sa.port[1] = (uint8_t)port;
+    sa.addr[0] = 127; sa.addr[3] = 1;
+    struct { int64_t sec, usec; } tv = { 3, 0 };
+    int one = 1;
+    ph_syscall6(105, s, 0xffff /*SOL_SOCKET*/, 0x1005 /*SO_SNDTIMEO*/, (long)(uintptr_t)&tv, (long)sizeof(tv), 0, &err);
+    ph_syscall6(105, s, 0xffff, 0x0800 /*SO_NOSIGPIPE*/, (long)(uintptr_t)&one, (long)sizeof(one), 0, &err);
+    long fl = ph_syscall6(92, s, 3 /*F_GETFL*/, 0, 0, 0, 0, &err);
+    if (fl >= 0) ph_syscall6(92, s, 4 /*F_SETFL*/, fl | 4 /*O_NONBLOCK*/, 0, 0, 0, &err);
+    long r = ph_syscall6(98, s, (long)(uintptr_t)&sa, 16, 0, 0, 0, &err);
+    if (r < 0 && err == 36 /*EINPROGRESS*/) {
+        struct { int fd; short events, revents; } pfd = { (int)s, 4 /*POLLOUT*/, 0 };
+        long pr = ph_syscall6(209, (long)(uintptr_t)&pfd, 1, 2000, 0, 0, 0, &err);
+        int soerr = 0, slen = (int)sizeof(soerr);
+        if (pr <= 0) { snprintf(why, (size_t)whyn, "connect (98) poll %ld errno %d", pr, err); rc = -2; }
+        else if (ph_syscall6(118, s, 0xffff, 0x1007 /*SO_ERROR*/, (long)(uintptr_t)&soerr, (long)(uintptr_t)&slen, 0, &err) < 0 || soerr) {
+            snprintf(why, (size_t)whyn, "connect (98) SO_ERROR %d errno %d", soerr, err); rc = -2;
+        }
+    } else if (r < 0) { snprintf(why, (size_t)whyn, "connect (98) errno %d", err); rc = -2; }
+    if (!rc && fl >= 0) ph_syscall6(92, s, 4, fl, 0, 0, 0, &err);
+    for (int off = 0; !rc && off < n;) {
+        long w = ph_syscall6(133, s, (long)(uintptr_t)(buf + off), n - off, 0x20000 /*MSG_NOSIGNAL*/, 0, 0, &err);
+        if (w <= 0) { snprintf(why, (size_t)whyn, "sendto (133) at byte %d errno %d", off, err); rc = -3; }
+        else off += (int)w;
+    }
+    if (!rc) ph_syscall6(134, s, 1 /*SHUT_WR*/, 0, 0, 0, 0, &err);
+    ph_syscall6(6, s, 0, 0, 0, 0, 0, &err);
+    if (!rc) snprintf(why, (size_t)whyn, "sent");
+    return rc;
+}
+
 static const PhOps g_ph_ops = { ph_ps4_read_flag, ph_ps4_open, ph_ps4_unlink, ph_ps4_ftrunc, ph_ps4_map, ph_ps4_unmap,
                                 ph_ps4_close, ph_ps4_flex, ph_ps4_dm, ph_ps4_vquery, ph_ps4_pid, ph_ps4_log,
                                 ph_ps4_fstat, ph_ps4_fd_used, ph_ps4_read_text, ph_ps4_write_text,
-                                ph_ps4_own_alloc, ph_ps4_own_free, ph_ps4_cache_flush, ph_ps4_gpu_run, ph_ps4_now_us };
+                                ph_ps4_own_alloc, ph_ps4_own_free, ph_ps4_cache_flush, ph_ps4_gpu_run, ph_ps4_now_us,
+                                ph_ps4_read_bin, ph_ps4_send_local };
 
 // debug_hooks_install(), after mp_install(): reads the flag file only.
 static void ph_install(void) { ph_init(&g_ph_ops, g_title_id); }
