@@ -221,6 +221,12 @@ static int pcl_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
     pcl_file_word="x"; CHECK(canvas_pcl_flag()==1);
     mvfg_mode=0; pcl_file_word="force"; CHECK(canvas_pcl_flag()==0);    /* title not in mv_fg */
     mvfg_mode=1; flags_have=0; CHECK(canvas_pcl_flag()==0);
+    /* the file is there, but the net is off in gmv_flags (4th field 0): no pc-lite */
+    flags_have=1; flags_n=4; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0; flags_file[3]=0; pcl_file_word="force";
+    CHECK(canvas_pcl_flag()==0);
+    flags_file[3]=1; CHECK(canvas_pcl_flag()==2);
+    flags_have=0; flags_n=3; pcl_file_word="";
+    simulated_us+=3000000u; canvas_flags_io();
     g_cv_lite=3; g_cv_flex=0; g_cv_720=0; g_ngame=2; g_pre_work_sz=CV_PCL_POOL_HY; cv_initialized_pool=0;
     CHECK(CV_PCL_SCRATCH_BYTES<=CV_WEIGHT_OFFSET && CV_PCL_RESET_OFFSET==0u);
     CHECK(CV_PCL_POOL_HY<CV_LITE_POOL_HIST &&CV_PCL_POOL_RING==CV_PCL_HIST && CV_PCL_POOL_HY>=CV_PCL_HIST+CV_PCL_HIST_BYTES);
@@ -260,20 +266,37 @@ static int pcl_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
     mvfg_mode=0;
     d=0; n=canvas_build(&d,b,mid,1920,8,2,202,33333,1,1,15,tail);
     CHECK(!n && !cv_pending_seq);
-    /* 720p: pc_out_720_y */
+    /* 720p: every pass that touches A in its Y + CoCg form: the _720_y variant where there is one (pc_out), else
+       the 1080p _y one (box8, pc_feat, retain_b do not write mid) */
     mvfg_mode=1; g_cv_720=1;
     d=0; n=canvas_build(&d,b,mid,1920,8,2,203,33333,1,1,15,tail);
-    CHECK(n && pass_code_at(d,n,CV_PC_WAIT,&a));   /* cold (seq gap): still the net order */
-    CHECK(a==code+cv_passy[yvar(cv_pc_order[CV_PC_WAIT],1)].offset);
+    CHECK(n && count_dispatch(d,n,&fc)==CV_PC_COUNT);   /* cold (seq gap): still the net order */
+    for (uint32_t k=0;k<CV_PC_COUNT;k++) {
+        uint32_t i=cv_pc_order[k]; int v=yvar(i,1), v0=yvar(i,0), w=-1;
+        for (uint32_t j=0;j<CV_720_COUNT;j++) if (cv_720_of[j]==i) w=(int)j;
+        uint64_t want=code+(v>=0 ? cv_passy[v].offset : v0>=0 ? cv_passy[v0].offset : w>=0 ? cv_pass720[w].offset : cv_pass[i].offset);
+        CHECK(pass_code_at(d,n,k,&a) && a==want);
+    }
+    CHECK(yvar(cv_pc_order[0],0)>=0 && yvar(cv_pc_order[CV_PC_WAIT],1)>=0);
     finish(203,3.f);
+    /* the net switched off in gmv_flags (4th field 0): pc-lite makes no frame (never a stream of cold copies) */
+    g_cv_720=0;
+    flags_have=1; flags_n=4; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0; flags_file[3]=0;
+    simulated_us+=3000000u; canvas_flags_io(); CHECK(!(cv_gmv_flags&16u));
+    d=0; n=canvas_build(&d,b,mid,1920,8,3,204,33333,1,1,15,tail);
+    CHECK(!n && !cv_pending_seq);
+    flags_have=0; flags_n=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags&16u);
+    d=0; n=canvas_build(&d,b,mid,1920,8,3,205,33333,1,1,15,tail);
+    CHECK(n);
+    finish(205,3.f);
     /* ring (4): A = the game's previous buffer, no retain_b, no Y variants */
     g_cv_720=0; g_cv_lite=4; g_pre_work_sz=CV_PCL_POOL_RING; g_ngame=3; g_buf[1]=0x127000000ull; g_buf[2]=b;
     static const uint32_t r3[6]={0,1,2,0,1,2};
     ring(r3,6);
-    d=0; n=canvas_build(&d,b,mid,1920,8,3,204,33333,1,1,15,tail);
-    t=(uint32_t *)(ctl+3*CV_SLOT_BYTES);
+    d=0; n=canvas_build(&d,b,mid,1920,8,0,206,33333,1,1,15,tail);
+    t=(uint32_t *)ctl;
     CHECK(n && count_dispatch(d,n,&fc)==CV_PC_COUNT-1u && fc==code+cv_pass[0].offset && ((t[1]>>20)&63u)==10u);
-    finish(204,0.f);
+    finish(206,0.f);
     g_cv_720=0; g_cv_lite=0; g_cv_flex=0; g_ngame=2; g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0; zfg_mode=0; mvfg_mode=0;
     return 0;
 }
