@@ -542,6 +542,25 @@ int main(void) {
         drive("CUSA05571", 2000);
         ASSERT(streq(seq, "OSw")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
     }
+    {   /* console 09.11: fstat counts the 2 MB object in 16 KB pages -> 128 is the creator's object (mode 0666) */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 128;
+        w.fstat_mode = 0110666; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGgmCw")); ASSERT(n_trunc == 0);
+        ASSERT(has_line("size unit: 16K pages")); ASSERT(has_line("RESULT B-OTHER-PROCESS-PAYS"));
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+    }
+    {   /* bytes still say so */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 0x200000; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(has_line("size unit: bytes")); ASSERT(has_line("RESULT B-OTHER-PROCESS-PAYS"));
+    }
+    {   /* 64 pages = 1 MB: neither unit matches -> not ours */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 64; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSw")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+        ASSERT(!has_line("size unit:"));
+    }
     {   /* pattern differs: stop, release, done */
         World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 0; w.fstat_size = 0x200000; reset(w);
         drive("CUSA05571", 2000);

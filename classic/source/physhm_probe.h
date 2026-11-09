@@ -15,6 +15,7 @@
 #define PH_FRAME 150u
 #define PH_SIZE 0x200000u
 #define PH_PAGE 0x4000u
+#define PH_SIZE_PAGES (PH_SIZE / PH_PAGE) /* 128: what fstat reports for the object when it counts 16 KB pages */
 #define PH_ANON ((const char *)1)   /* FreeBSD SHM_ANON: an anonymous object, no name */
 
 // Syscall 629 arguments tried in order, first that opens wins (CUSA05571 run 1 on 11.02: the PS5 set -> EINVAL, so
@@ -441,7 +442,14 @@ static void ph_run_b(const PhOps *o, uint32_t flips)
         int ft = mode & PH_S_IFMT, was_free = fd >= 0 && fd < PH_FD_SCAN && !used[fd];
         ph_log(o, "fstat(fd %d) -> 0x%08x mode 0%o size %lld; fd %s before open", fd, (unsigned)src, (unsigned)mode,
                (long long)sz, was_free ? "was free" : "was IN USE");
-        if (src != 0 || sz != (int64_t)PH_SIZE || ft == PH_S_IFDIR || (ft == PH_S_IFREG && !was_free)) {
+        // Console 09.11 (CUSA05571): fstat on the creator's 2 MB object reported size 128 = PH_SIZE / 16 KB, i.e. this
+        // object type counts its size in 16 KB pages, not bytes (stage A saw 0 before ftruncate either way). Both units
+        // name the same object; anything else is not ours.
+        int sz_ok = sz == (int64_t)PH_SIZE || sz == (int64_t)PH_SIZE_PAGES;
+        if (src == 0 && sz_ok)
+            ph_log(o, "size unit: %s (%lld == 0x%x %s)", sz == (int64_t)PH_SIZE ? "bytes" : "16K pages", (long long)sz,
+                   PH_SIZE, sz == (int64_t)PH_SIZE ? "bytes" : "/ 0x4000");
+        if (src != 0 || !sz_ok || ft == PH_S_IFDIR || (ft == PH_S_IFREG && !was_free)) {
             o->write_text(done, "not the creator's object\n");
             ph_log(o, "RESULT NOT-PHYSHM-FD (fd %d is not the creator's 2 MB object: not touched, not closed)", fd);
             return;
