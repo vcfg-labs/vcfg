@@ -272,6 +272,17 @@ static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 
 #endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
+/* gv_wide (gv.h, flag file /data/bb_probe/gv_wide): for a wide target (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display,
+   per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
+   gmv_splat, with the decode at CV_GWIDE; its check also fails zero vectors on a moving picture (gv_mvfg_check_wide)
+   and the canvas allows gv_mvfg_drop_limit() drops (each one moves gv to the next decode). Titles not listed: the
+   code is not even copied, the order, the table and the check are the ones of 3121338. */
+#if defined(GV_HAS_WIDE) && defined(CV_W_COUNT)
+#define CV_WIDE 1
+static uint32_t cv_mv_wide, cv_mv_wpend;
+#else
+#define CV_WIDE 0
+#endif
 
 /* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
 static int canvas_mv_check(const float *st)
@@ -472,6 +483,11 @@ static int canvas_setup(void)
         if (g_cv_lite >= 3)   /* the Y + CoCg history variants (after the 720p code) */
             for (uint32_t i = 0; i < CV_HY_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passy[i].offset, cv_passy[i].code, cv_passy[i].bytes);
+#if CV_WIDE
+        if (gv_wide_on())   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
+            for (uint32_t i = 0; i < CV_W_COUNT; ++i)
+                memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passw[i].offset, cv_passw[i].code, cv_passw[i].bytes);
+#endif
         CV_SFENCE();
         cv_initialized_pool = g_work;
         canvas_invalidate();
@@ -565,14 +581,25 @@ static void canvas_harvest(void)
     float reason = *(volatile float *)(g_work + CV_O(RESET));
 #if CV_MV_FG
     if (cv_mv_pend && reason == 0.f) {
+#if CV_WIDE
+        int r = cv_mv_wpend ? gv_mvfg_check_wide(canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS))),
+                                                 (const float *)(g_work + CV_O(GMV_STATS)))
+                            : canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+#else
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+#endif
         if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; }
         else if (r == 0) cv_mvn_neutral++;
         else {
             cv_mvn_bad++;
             if (++cv_mv_bad == 15u) {
                 cv_mv_bad = 0;
+#if CV_WIDE
+                if (cv_mv_wpend) gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad);
+                if (++cv_mv_drops >= gv_mvfg_drop_limit()) {
+#else
                 if (++cv_mv_drops >= 3u) {
+#endif
                     cv_mv_off = 1;
                     lg("CANVAS: game vectors failed the check 3 times: FG without game vectors for this session\n");
                 } else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
@@ -739,8 +766,18 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     float mscale = 1.f;
     uint32_t *gf = t + CV_GTABLE / 4u;
     gf[0] = gf[1] = gf[2] = gf[3] = 0;
+#if CV_WIDE
+    cv_mv_wide = 0;
+#endif
     if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
         mvmode = 1;
+#if CV_WIDE
+        {   /* gv_wide target: the decode for gmv_splat_w (flow = a * raw + b per axis) */
+            float wd[4];
+            cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
+            if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
+        }
+#endif
         gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
         gf[3] = g_hud_packed;   /* gmv_gather: v2.36 hud file rectangle / circle (8 px units), 0 = none */
 #ifdef CV_GFLAGS2
@@ -854,6 +891,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
         count--;
     }
+#if CV_WIDE
+    uint32_t wof = mvmode && cv_mv_wide ? cv_passw[0].of : 0xffffffffu;   /* gmv_splat -> gmv_splat_w */
+#endif
     for (uint32_t k = 0; k < count; ++k) {
         uint32_t i = order ? order[k] : k;
         if (k == wait) {
@@ -875,6 +915,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
         if (g_cv_720 && y == CV_HY_COUNT)
             for (v = 0; v < CV_720_COUNT && cv_720_of[v] != i; ++v) {}
+#if CV_WIDE
+        if (i == wof) {
+            SET_PASS(cv_passw[0].offset, cv_passw[0].r1, cv_passw[0].r2);
+            *p++ = PKT3(0x15, 4, 1); *p++ = cv_passw[0].gx; *p++ = cv_passw[0].gy; *p++ = 1; *p++ = 1;
+        } else
+#endif
         if (y < CV_HY_COUNT) {
             SET_PASS(cv_passy[y].offset, cv_passy[y].r1, cv_passy[y].r2);
             *p++ = PKT3(0x15, 4, 1); *p++ = cv_passy[y].gx; *p++ = cv_passy[y].gy; *p++ = 1; *p++ = 1;
@@ -908,6 +954,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_MV_FG
     cv_mv_pend = mvmode; cv_mv_prev = mvmode;
+#if CV_WIDE
+    cv_mv_wpend = mvmode && cv_mv_wide;
+#endif
 #endif
 #if CV_DEPTH_FG
     cv_zpend_read = zread; cv_zpend_slot = zslot; cv_zpend_gen = zgen;
