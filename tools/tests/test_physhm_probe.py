@@ -60,6 +60,7 @@ typedef struct {
     const char *flag;          /* NULL: no flag file */
     int open_err, ok_from, trunc_rc, map03_rc, map33_rc, unmap33_rc, corrupt;
     int64_t trunc_charge, map_charge, touch_charge, dm_charge, noise;
+    int fd7_used;   /* fd 7 (the number 629 returns here) was already open before the sweep */
     int fstat_rc, fstat_mode, unlink_fail_first, unlink_fail_all, keep;   /* keep: close does not give the flex back */
     int64_t fstat_size;
 } World;
@@ -156,6 +157,12 @@ static int f_vq(const void *va, PhVq *q) {
     q->start = (uint64_t)(uintptr_t)va; q->end = q->start + 0x200000u;
     q->prot = va == va33 ? 0x33 : 0x03; q->type = 3; q->flex = 0; q->direct = 0; q->committed = 1; return 0;
 }
+/* fd scan before the sweep: read-only, no kernel call counted, never after the first 629 */
+static int n_fdq, fdq_after_open;
+static int f_fd_used(int fd) {
+    n_fdq++; if (n_open) fdq_after_open = 1;
+    return fd < 3 || (fd == 7 && W.fd7_used);
+}
 static int f_fstat(int fd, int64_t *size, int *mode) {
     n_calls++; n_fstat++; ev('S'); ASSERT(fd == 7);
     *size = W.fstat_size; *mode = W.fstat_mode ? W.fstat_mode : 0;
@@ -166,7 +173,7 @@ static void f_log(const char *line) {
     n_log++;
     if (nlines < 200) { int i = 0; for (; line[i] && i < 255; i++) lines[nlines][i] = line[i]; lines[nlines][i] = 0; nlines++; }
 }
-static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat };
+static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used };
 
 static int has_line(const char *needle) {
     for (int k = 0; k < nlines; k++) {
@@ -181,7 +188,7 @@ static int has_line(const char *needle) {
 
 static void reset(World w) {
     W = w; flex_now = 200 * MB; dm_now = 40 * MB;
-    ntries = 0; anon_open = 0;
+    ntries = 0; anon_open = 0; n_fdq = 0; fdq_after_open = 0;
     n_calls = n_open = n_unlink = n_fstat = n_trunc = n_map = n_unmap = n_close = n_log = n_flag = 0;
     nseq = 0; seq[0] = 0;
     for (int i = 0; i < nbufs; i++) free(bufs[i]);
@@ -301,8 +308,8 @@ int main(void) {
             { 1, 0, 0, 0x0002, 0600, 0x0c },   /* FreeBSD SHM_ANON */
             { 1, 0, 0, 0x0002, 0600, 0 },
             { 0, 0, 0, 0x0a02, 0600, 0x0c },   /* no leading '/' */
-            { 0, 1, 0, 0x0a02, 0x0c, 0600 },   /* type third, mode fourth */
             { 0, 1, 1, 0x0a02, 0600, 0x0c },   /* short name */
+            { 0, 1, 0, 0x0a02, 0x0c, 0600 },   /* type third, mode fourth: last (review) */
         };
         ASSERT(ntries == 10);
         for (int k = 0; k < 10 && k < ntries; k++) {
@@ -337,7 +344,7 @@ int main(void) {
         ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
     }
     {   /* opened but fstat says it is a file: stop, no further variants, fd untouched */
-        World w = z; w.flag = "CUSA05571"; w.open_err = 22; w.ok_from = 1; w.fstat_mode = 0100644; reset(w);
+        World w = z; w.flag = "CUSA05571"; w.open_err = 22; w.ok_from = 1; w.fstat_mode = 0100644; w.fd7_used = 1; reset(w);
         drive("CUSA05571", 400);
         ASSERT(streq(seq, "OOS")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
     }
@@ -377,15 +384,32 @@ int main(void) {
     }
     /* review B1: the answer of 629 is checked with fstat before anything touches the fd */
     {
-        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0100644; reset(w);   /* a regular file */
+        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0100644; w.fd7_used = 1; reset(w);   /* a file already open */
         drive("CUSA05571", 400);
         ASSERT(streq(seq, "OS")); ASSERT(fd_open == 1);   /* no ftruncate, no close, no unlink */
         ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
     }
     {
-        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0040755; reset(w);   /* a directory */
+        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0040755; reset(w);   /* a directory, even on a free number */
         drive("CUSA05571", 400);
         ASSERT(streq(seq, "OS")); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    /* review B4: FreeBSD fstat of shared memory says S_IFREG (uipc_shm.c:229): S_IFREG size 0 is ours when its number
+       was free before the sweep */
+    {
+        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0100600; w.trunc_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OSUTMGgmC")); ASSERT(n_fdq > 0); ASSERT(fdq_after_open == 0);
+        ASSERT(has_line("was free before"));
+        ASSERT(has_line("RESULT OK-FOR-STAGE-B creator-paid"));
+    }
+    {
+        World w = z; w.flag = "CUSA05571"; w.fstat_mode = 0100600; w.fd7_used = 1; reset(w);
+        drive("CUSA05571", 400);
+        ASSERT(streq(seq, "OS")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    {   /* no flag: no fd scan either */
+        reset(z); drive("CUSA05571", 20000); ASSERT(n_fdq == 0);
     }
     {
         World w = z; w.flag = "CUSA05571"; w.fstat_size = 4096; reset(w);       /* not empty */
