@@ -60,6 +60,8 @@ typedef struct {
     const char *flag;          /* NULL: no flag file */
     int open_err, ok_from, trunc_rc, map03_rc, map33_rc, unmap33_rc, corrupt;
     int64_t trunc_charge, map_charge, touch_charge, dm_charge, noise;
+    int ready_at;   /* stage B: frame at which the creator's ready file appears (0: never) */
+    int creator_pattern;   /* stage B: the object holds the creator's pattern */
     int fd7_used;   /* fd 7 (the number 629 returns here) was already open before the sweep */
     int fstat_rc, fstat_mode, unlink_fail_first, unlink_fail_all, keep;   /* keep: close does not give the flex back */
     int64_t fstat_size;
@@ -117,7 +119,10 @@ static int f_map(uint64_t len, int prot, int flags, int fd, void **va) {
     if (prot == 0x33 && W.map33_rc) return W.map33_rc;
     if (prot == 0x33) ASSERT(va03 != 0);   /* 0x03 first */
     void *b = malloc(0x200000u); bufs[nbufs++] = b; *va = b;
-    if (prot == 0x03) { va03 = b; volatile uint64_t *w = (volatile uint64_t *)b; for (int i = 0; i < 128; i++) w[i * 2048] = 0; }
+    if (prot == 0x03) {
+        va03 = b; volatile uint64_t *w = (volatile uint64_t *)b;
+        for (int i = 0; i < 128; i++) w[i * 2048] = W.creator_pattern ? (0x5643464750484231ull ^ (uint64_t)i) : 0;
+    }
     else va33 = b;
     /* the 0x33 view gets a canary the probe must not touch */
     if (prot == 0x33) { volatile uint64_t *w = (volatile uint64_t *)b; for (int i = 0; i < 128; i++) w[i * 2048] = 0xCAFEull; }
@@ -173,7 +178,25 @@ static void f_log(const char *line) {
     n_log++;
     if (nlines < 200) { int i = 0; for (; line[i] && i < 255; i++) lines[nlines][i] = line[i]; lines[nlines][i] = 0; nlines++; }
 }
-static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used };
+/* stage B handshake files */
+static uint32_t cur_frame; static int n_ready_reads;
+static char marks[8][64]; static int nmarks;
+static int f_read_text(const char *path, char *buf, int n) {
+    n_ready_reads++;
+    const char *want = "/data/bb_probe/physhm-b.ready";
+    int i = 0; while (want[i] && path[i] == want[i]) i++;
+    ASSERT(!want[i] && !path[i]);
+    if (!W.ready_at || cur_frame < (uint32_t)W.ready_at) return -1;
+    const char *t = "vcfg-phb 1\nname /vcfg-phb\nsize 2097152\npid 77\n";
+    int k = 0; for (; t[k] && k < n - 1; k++) buf[k] = t[k]; buf[k] = 0; return k;
+}
+static int f_write_text(const char *path, const char *text) {
+    (void)text;
+    if (nmarks < 8) { int i = 0; for (; path[i] && i < 63; i++) marks[nmarks][i] = path[i]; marks[nmarks][i] = 0; nmarks++; }
+    ev('w'); return 0;
+}
+static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used,
+                           f_read_text, f_write_text };
 
 static int has_line(const char *needle) {
     for (int k = 0; k < nlines; k++) {
@@ -188,7 +211,7 @@ static int has_line(const char *needle) {
 
 static void reset(World w) {
     W = w; flex_now = 200 * MB; dm_now = 40 * MB;
-    ntries = 0; anon_open = 0; n_fdq = 0; fdq_after_open = 0;
+    ntries = 0; anon_open = 0; n_fdq = 0; fdq_after_open = 0; cur_frame = 0; n_ready_reads = 0; nmarks = 0;
     n_calls = n_open = n_unlink = n_fstat = n_trunc = n_map = n_unmap = n_close = n_log = n_flag = 0;
     nseq = 0; seq[0] = 0;
     for (int i = 0; i < nbufs; i++) free(bufs[i]);
@@ -200,7 +223,14 @@ static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b
 /* run init + ticks 0..last for title, return number of runs */
 static void drive(const char *title, uint32_t last) {
     ph_init(&OPS, title);
-    for (uint32_t f = 0; f <= last; f++) ph_tick(&OPS, f);
+    for (uint32_t f = 0; f <= last; f++) { cur_frame = f; ph_tick(&OPS, f); }
+}
+static int mark_is(int k, const char *tail) {
+    if (k >= nmarks) return 0;
+    const char *m = marks[k]; int n = 0, t = 0; while (m[n]) n++; while (tail[t]) t++;
+    if (t > n) return 0;
+    for (int i = 0; i < t; i++) if (m[n - t + i] != tail[i]) return 0;
+    return 1;
 }
 """
 
@@ -440,6 +470,63 @@ int main(void) {
         drive("CUSA05571", 400);
         ASSERT(has_line("VERDICT freed: no"));
         ASSERT(has_line("RESULT LEAK")); ASSERT(!has_line("RESULT OK-FOR-STAGE-B"));
+    }
+
+    /* ---- stage B: the object comes from another process (the creator), the game only opens it ---- */
+    {   /* flag parsing: stage=b only as a whole token next to a listed title */
+        World w = z; w.flag = "CUSA05571 stage=bx"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_on == 1); ASSERT(g_ph_stage_b == 0);
+        w.flag = "stage=b"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_on == 0);
+        w.flag = "CUSA05571 stage=b\n"; reset(w); ph_init(&OPS, "CUSA05571"); ASSERT(g_ph_on == 1); ASSERT(g_ph_stage_b == 1);
+        ASSERT(has_line("stage B"));
+    }
+    {   /* success: creator ready before frame 150, nothing charged to the game */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 0x200000;
+        w.fstat_mode = 0110600; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMGgmCw")); ASSERT(n_trunc == 0);
+        ASSERT(ntries == 1 && tries[0].flags == 0x2 && tries[0].a3 == 0 && tries[0].a4 == 3 && tries[0].slash == 1);
+        ASSERT(mark_is(0, "/physhm-b.attached")); ASSERT(mark_is(1, "/physhm-b.done"));
+        ASSERT(has_line("creator pattern: 128 words, 0 wrong"));
+        ASSERT(has_line("RESULT B-OTHER-PROCESS-PAYS"));
+        ASSERT(maps_alive == 0); ASSERT(fd_open == 0);
+        int c = n_calls; for (uint32_t f = 2000; f < 9000; f++) ph_tick(&OPS, f); ASSERT(n_calls == c);
+    }
+    {   /* the game pays when it maps or touches the creator's object */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 1; w.fstat_size = 0x200000;
+        w.map_charge = 2 * MB; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(has_line("RESULT B-GAME-PAYS"));
+        World v = w; v.map_charge = 0; v.touch_charge = 2 * MB; reset(v);
+        drive("CUSA05571", 2000);
+        ASSERT(has_line("RESULT B-GAME-PAYS"));
+    }
+    {   /* waits for the creator: no kernel call before ready, checks the file about once a second */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 900; w.creator_pattern = 1; w.fstat_size = 0x200000; reset(w);
+        ph_init(&OPS, "CUSA05571");
+        for (uint32_t f = 0; f < 900; f++) { cur_frame = f; ph_tick(&OPS, f); }
+        ASSERT(n_calls == 0); ASSERT(n_ready_reads > 10 && n_ready_reads < 40);
+        for (uint32_t f = 900; f < 1000; f++) { cur_frame = f; ph_tick(&OPS, f); }
+        ASSERT(has_line("RESULT B-OTHER-PROCESS-PAYS"));
+    }
+    {   /* no creator at all: give up once, nothing taken */
+        World w = z; w.flag = "CUSA05571 stage=b"; reset(w);
+        drive("CUSA05571", 12000);
+        ASSERT(n_calls == 0); ASSERT(has_line("RESULT B-NO-CREATOR")); ASSERT(g_ph_res.ran == 1);
+    }
+    {   /* open by name refused: done marker so the creator cleans up early */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.open_err = 2; w.ok_from = 99; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "Ow")); ASSERT(mark_is(0, "/physhm-b.done")); ASSERT(has_line("RESULT B-OPEN-REFUSED"));
+    }
+    {   /* wrong size: not the creator's object -> fd untouched, done marker */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.fstat_size = 0; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSw")); ASSERT(fd_open == 1); ASSERT(has_line("RESULT NOT-PHYSHM-FD"));
+    }
+    {   /* pattern differs: stop, release, done */
+        World w = z; w.flag = "CUSA05571 stage=b"; w.ready_at = 1; w.creator_pattern = 0; w.fstat_size = 0x200000; reset(w);
+        drive("CUSA05571", 2000);
+        ASSERT(streq(seq, "OSUwMmCw")); ASSERT(has_line("RESULT B-NOT-SAME-OBJECT")); ASSERT(maps_alive == 0);
     }
 
     if (g_fail) { printf("physhm probe tests: FAILED\n"); exit(1); }
