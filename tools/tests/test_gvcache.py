@@ -156,6 +156,7 @@ static void scan_z(uint64_t base)
     Z.gen++; Z.d.depth = 1; Z.d.fmt = 3; Z.d.num = 7; Z.d.pitch = 2048; Z.d.alloc_h = 1152; Z.d.tile = 0;
     Z.addr = base; Z.w = 1920; Z.h = 1080; Z.zrev = 1; Z.seeded = 0; Z.ok = 1; Z.gen++; Z.found++;
 }
+static int auto_game = 1;   /* every tick is also a scan that saw a game frame */
 static void session(const char *title, const char *ver, int mvfg, int zfg)
 {
     memset((void *)&V, 0, sizeof(V)); memset((void *)&Z, 0, sizeof(Z)); memset(&GC, 0, sizeof(GC));
@@ -164,11 +165,12 @@ static void session(const char *title, const char *ver, int mvfg, int zfg)
     g_gvc_req = 0; g_gvc_vgood = g_gvc_zgood = 0; g_gvc_vscore = g_gvc_vtok = 0;
     strcpy(g_title, title); strcpy(g_appver, ver);
     g_mvfg = mvfg; g_zfg = zfg; g_probe_idle = 0; sim_unmapped = 0;
-    g_gvc_game = 1;                                  /* the last scan saw a game frame (section 7: menu) */
+    auto_game = 1;                                   /* scans see game frames (section 7: menu) */
     sim_now += 1000000u;
     log_clear();
 }
-static void tick(void) { gvc_tick(sim_now); sim_now += 10000u; }
+/* auto_game: every tick is also a scan that saw a game frame (probe_scan counts g_gvc_game_n) */
+static void tick(void) { gvc_tick(sim_now); if (auto_game) g_gvc_game_n++; sim_now += 10000u; }
 static void goods(int nv, int nz) { for (int i = 0; i < nv; i++) gv_mvfg_good(); for (int i = 0; i < nz; i++) gv_zfg_good(); }
 static int vread(uint32_t t[8], uint64_t *a, uint32_t *b)
 {
@@ -329,7 +331,7 @@ int main(void)
     /* 7. failures outside the game (NP4: depth seeded at 5.11 s in the menu, implausible at 7.31 s) */
     fs_reset(); fs_put(F08519, good);
     session("CUSA08519", "01.32", 1, 1);
-    g_gvc_game = 0;                                  /* menu: the last scan had < 16 draws */
+    auto_game = 0;                                   /* menu: no scan with >= 16 draws */
     tick();
     ASSERT(V.seeded && Z.seeded && gv_mvfg_seeded() == 1);
     gv_zfg_invalid(); tick();                        /* no plausible frame since the seed, no game frame */
@@ -347,14 +349,37 @@ int main(void)
     goods(0, 1);                                     /* one plausible frame of this target since the seed */
     gv_zfg_invalid(); tick();
     ASSERT(GC.fails == 1 && strstr(fs_get(F08519), "fails 1\n"));
-    /* a game frame in the last scan: counted without evidence */
+    /* a game scan BEFORE the seed only: not counted; a game scan after the seed: counted without evidence */
     fs_put(F08519, good);
     session("CUSA08519", "01.32", 1, 1);
-    g_gvc_game = 1;
+    auto_game = 0;
+    g_gvc_game_n += 5;                               /* game frames seen before the seed */
     tick();
+    ASSERT(V.seeded);
     gv_mvfg_invalid(); tick();
-    ASSERT(GC.fails == 1 && seen("seeded velocity target failed the canvas check (1 of 2 in a row)"));
+    ASSERT(GC.fails == 0 && GC.v_unc == 1);
+    sim_now += 11000000u; tick();
+    ASSERT(V.seeded);
+    g_gvc_game_n++;                                  /* a scan with a game frame after the seed */
+    gv_mvfg_invalid(); tick();
+    ASSERT(GC.fails == 1 && GC.v_unc == 1 && seen("seeded velocity target failed the canvas check (1 of 2 in a row)"));
+    /* review B-G1: a wrong velocity address while the scanner stays blind in the game (no game scan ever, no
+       good check): at most 3 not-counted episodes, then they count and the file is dropped */
+    fs_put(F08519, good); fs_unlinks = 0;
+    session("CUSA08519", "01.32", 1, 0);
+    auto_game = 0;
+    int seeds = 0, episodes = 0;
+    for (int i = 0; i < 400 && fs_get(F08519); i++) {   /* 400 x 1 s */
+        tick();
+        if (V.ok && V.seeded) { seeds++; gv_mvfg_invalid(); tick(); episodes++; }
+        sim_now += 1000000u;
+    }
+    ASSERT(!fs_get(F08519) && fs_unlinks == 1 && GC.v_unc == 3 && episodes == 5 && seeds == 5);
+    ASSERT(seen("not counted (3 of 3 this session") && seen("gvcache dropped " F08519));
+    sim_now += 300000000u; tick(); tick();
+    ASSERT(!V.ok);                                   /* no seeding after the drop */
     /* the scanner picks a target: not seeded any more */
+    fs_put(F08519, good);
     session("CUSA08519", "01.32", 1, 1);
     tick();
     ASSERT(gv_mvfg_seeded() == 1);
@@ -363,8 +388,9 @@ int main(void)
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;   /* the old candidate gone: the scan picks another one */
     scan_v(0x8c5120000ull);
     ASSERT(gv_mvfg_seeded() == 0);
-    printf("7 outside the game (no good frame since the seed, no game frame in the last scan): not counted, seeded "
-           "again in 10 s; counted with one good frame or a game scan; gv_mvfg_seeded\n");
+    printf("7 outside the game (no good frame and no game scan since the seed): not counted, seeded again in 10 s, "
+           "at most 3 per session (blind scanner + wrong address: 3 + 2 episodes, file dropped); counted with one "
+           "good frame or a game scan after the seed; gv_mvfg_seeded\n");
     printf("test_gvcache: all checks passed\n");
     return 0;
 }

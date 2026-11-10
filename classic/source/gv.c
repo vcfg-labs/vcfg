@@ -480,10 +480,10 @@ static struct {
 #define GVC_REQ_Z_FAILED     8
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0;
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
-// the last scan of the frame generator saw a game frame (a complete walk with >= 16 draws); 0 = menu / loading /
-// a frame the walker missed. A seeded target that fails the canvas check counts as a failure of the cache only
-// with this set or after the canvas confirmed it at least once since the seed (gvc_failed)
-static volatile int g_gvc_game = 0;
+// scans of the frame generator that saw a game frame (a complete walk with >= 16 draws; not menu / loading / a frame
+// the walker missed), counted by probe_scan. A seeded target that fails the canvas check counts as a failure of the
+// cache when this grew since the seed or the canvas confirmed it at least once since the seed (gvc_failed)
+static volatile uint32_t g_gvc_game_n = 0;
 // Scanner pause (review item 5): a scan walks a whole frame on the game's submit thread (~7-10 ms). After
 // ZFG_EMPTY_FAST complete scans without the target the pause before the next one doubles from 2 s up to
 // ZFG_EMPTY_MAX_US (after a dropped target: 10 s, as before); a found target resets it. The cap stays at 10 s: in
@@ -2200,7 +2200,7 @@ static void probe_scan(void)
     if (f->badpkt)
         lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,
            f->badpkt, f->bad_hdr, f->bad_at_dw);
-    g_gvc_game = f->draws >= 16u;
+    if (f->draws >= 16u) g_gvc_game_n++;
     if (f->draws < 16u && P.retries < 4u) {
         P.retries++;
         lg("GVP scan %u saw only %u draws in %u submit calls: the walker missed most of the frame (see GVP submits); "
@@ -2528,6 +2528,7 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 #define GVC_FAIL_MAX   2u
 #define GVC_RETRY_US   10000000u
 #define GVC_UNREAD_MAX 30u
+#define GVC_UNCOUNTED_MAX 3u
 typedef struct { int ok; uint64_t addr; uint32_t fmt, num, w, h, pitch, alloch, tile; int score, zrev; char src[8]; } gvc_ent_t;
 static struct {
     int init, file;                               // init: the file was read; file: it holds this title + version
@@ -2538,6 +2539,8 @@ static struct {
     int vconf, zconf;
     uint64_t v_retry, z_retry;
     uint32_t v_unread, z_unread;
+    uint32_t vgame0, zgame0;                      // g_gvc_game_n at the seed
+    uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
 } GC;
 
 // value of 'key' in a line of 'key value' pairs (hex for hex != 0); 0 = missing / bad
@@ -2689,17 +2692,22 @@ static void gvc_failed(uint64_t now, int depth)
 {
     // Not a game frame (menu / loading): the canvas sees no evidence or implausible depth for a target that is
     // right in the game (CUSA08519 NP4: depth seeded at 5.11 s in the menu, 'implausible for 30 frames' at
-    // 7.31 s, the same address 90/90 in the game). Such a failure is not counted: neither a good check / plausible
-    // frame of this target since the seed nor a game frame in the last scan. Seeded again in GVC_RETRY_US. A wrong
-    // address in the game: the dropped target lets the scanner run (2 s pause), it sees the game frame, the next
-    // failure counts.
+    // 7.31 s, the same address 90/90 in the game). Such a failure is not counted when there was neither a good
+    // check / plausible frame of this target nor a scan with a game frame since the seed; seeded again in
+    // GVC_RETRY_US. At most GVC_UNCOUNTED_MAX of those per target kind and session (review B-G1: a wrong address
+    // while the scanner stays blind in the game would be re-seeded every 10 s for the whole session): the next
+    // ones count as usual. A wrong address in the game with a seeing scanner: the dropped target lets the scanner
+    // run (2 s pause), it sees a game frame after the next seed, that failure counts.
     uint32_t ev = depth ? __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE) - GC.zgood0
                         : __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - GC.vgood0;
-    if (!ev && !g_gvc_game) {
+    uint32_t game = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE) - (depth ? GC.zgame0 : GC.vgame0);
+    uint32_t *unc = depth ? &GC.z_unc : &GC.v_unc;
+    if (!ev && !game && *unc < GVC_UNCOUNTED_MAX) {
+        ++*unc;
         if (depth) GC.z_retry = now + GVC_RETRY_US; else GC.v_retry = now + GVC_RETRY_US;
-        lg("gvcache: seeded %s target failed the canvas check outside the game (no good frame since the seed, last "
-           "scan without a game frame): not counted (%u of %u), seeded again in %u s\n", depth ? "depth" : "velocity",
-           GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
+        lg("gvcache: seeded %s target failed the canvas check outside the game (no good frame and no game scan since "
+           "the seed): not counted (%u of %u this session; failures %u of %u), seeded again in %u s\n",
+           depth ? "depth" : "velocity", *unc, GVC_UNCOUNTED_MAX, GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
         return;
     }
     if (depth) GC.z_retry = now + MVFG_BAN_US; else GC.v_retry = now + MVFG_BAN_US;
@@ -2750,6 +2758,7 @@ static void gvc_seed_v(void)
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.found++; V.want_scan = 0;
     GC.vgen = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE); GC.vgood0 = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE); GC.vconf = 0;
+    GC.vgame0 = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE);
     lg("GVM target seeded from gvcache: velocity %010llx 16_16 FLOAT %ux%u pitch %u allocH %u tile %u (%s T#), stored "
        "score %d, scale %.3f: %s (title %s ver %s, found %u, lost %u)\n", (unsigned long long)GC.v.addr, GC.v.w, GC.v.h,
        GC.v.pitch, GC.v.alloch, GC.v.tile, GC.v.src[0] ? GC.v.src : "CB", GC.v.score, (double)scale, note, g_title,
@@ -2765,6 +2774,7 @@ static void gvc_seed_z(void)
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.found++; Z.want_scan = 0;
     GC.zgen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE); GC.zgood0 = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE); GC.zconf = 0;
+    GC.zgame0 = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE);
     lg("GVM target seeded from gvcache: depth %010llx %s %ux%u pitch %u allocH %u tile %u, %s Z (title %s ver %s, "
        "found %u, lost %u)\n", (unsigned long long)GC.z.addr, GC.z.fmt == 3u ? "Z32F" : "Z16", GC.z.w, GC.z.h,
        GC.z.pitch, GC.z.alloch, GC.z.tile, GC.z.zrev ? "reversed" : "normal", g_title, g_appver, Z.found, Z.lost);
