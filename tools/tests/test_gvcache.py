@@ -50,7 +50,7 @@ def fn(name: str) -> str:
 
 
 def one_line(name: str) -> str:
-    m = re.search(r"^void " + name + r"\(void\) \{.*\}\n", GV, re.M)
+    m = re.search(r"^(?:void|int) +" + name + r"\(void\) \{.*\}\n", GV, re.M)
     assert m, name
     return m.group(0)
 
@@ -164,6 +164,7 @@ static void session(const char *title, const char *ver, int mvfg, int zfg)
     g_gvc_req = 0; g_gvc_vgood = g_gvc_zgood = 0; g_gvc_vscore = g_gvc_vtok = 0;
     strcpy(g_title, title); strcpy(g_appver, ver);
     g_mvfg = mvfg; g_zfg = zfg; g_probe_idle = 0; sim_unmapped = 0;
+    g_gvc_game = 1;                                  /* the last scan saw a game frame (section 7: menu) */
     sim_now += 1000000u;
     log_clear();
 }
@@ -325,6 +326,45 @@ int main(void)
     session("CUSA08519", "01.32", 0, 0);
     fs_reads = 0; tick(); tick();
     ASSERT(fs_reads == 0 && !V.ok && !Z.ok && logn == 0);
+    /* 7. failures outside the game (NP4: depth seeded at 5.11 s in the menu, implausible at 7.31 s) */
+    fs_reset(); fs_put(F08519, good);
+    session("CUSA08519", "01.32", 1, 1);
+    g_gvc_game = 0;                                  /* menu: the last scan had < 16 draws */
+    tick();
+    ASSERT(V.seeded && Z.seeded && gv_mvfg_seeded() == 1);
+    gv_zfg_invalid(); tick();                        /* no plausible frame since the seed, no game frame */
+    ASSERT(!Z.ok && GC.fails == 0 && fs_writes == 0 && seen("seeded depth target failed the canvas check outside the game"));
+    gv_mvfg_invalid(); tick();
+    ASSERT(!V.ok && GC.fails == 0 && fs_writes == 0 && gv_mvfg_seeded() == 0);
+    sim_now += 5000000u; tick();
+    ASSERT(!V.ok && !Z.ok);
+    sim_now += 6000000u; tick();                     /* not counted: seeded again after 10 s, not 60 s */
+    ASSERT(V.seeded && Z.seeded);
+    gv_zfg_invalid(); tick();                        /* still the menu */
+    ASSERT(GC.fails == 0 && fs_get(F08519) && fs_unlinks == 0);
+    sim_now += 11000000u; tick();
+    ASSERT(Z.seeded);
+    goods(0, 1);                                     /* one plausible frame of this target since the seed */
+    gv_zfg_invalid(); tick();
+    ASSERT(GC.fails == 1 && strstr(fs_get(F08519), "fails 1\n"));
+    /* a game frame in the last scan: counted without evidence */
+    fs_put(F08519, good);
+    session("CUSA08519", "01.32", 1, 1);
+    g_gvc_game = 1;
+    tick();
+    gv_mvfg_invalid(); tick();
+    ASSERT(GC.fails == 1 && seen("seeded velocity target failed the canvas check (1 of 2 in a row)"));
+    /* the scanner picks a target: not seeded any more */
+    session("CUSA08519", "01.32", 1, 1);
+    tick();
+    ASSERT(gv_mvfg_seeded() == 1);
+    scan_v(AV);                                      /* the same address found by a scan: still the seeded one */
+    ASSERT(gv_mvfg_seeded() == 1);
+    memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;   /* the old candidate gone: the scan picks another one */
+    scan_v(0x8c5120000ull);
+    ASSERT(gv_mvfg_seeded() == 0);
+    printf("7 outside the game (no good frame since the seed, no game frame in the last scan): not counted, seeded "
+           "again in 10 s; counted with one good frame or a game scan; gv_mvfg_seeded\n");
     printf("test_gvcache: all checks passed\n");
     return 0;
 }
@@ -338,7 +378,7 @@ def main() -> None:
     block = between("// ---- gvcache: IO thread", "// ---- gvcache end")
     funcs = (fn("mk_t_target") + fn("mv_score") + fn("mv_collect") + wide + fn("mvfg_pick") + fn("mvw_target") +
              fn("gv_mvfg_target") + fn("gv_zfg_target") + fn("gv_mvfg_invalid") + fn("gv_zfg_invalid") +
-             one_line("gv_mvfg_good") + one_line("gv_zfg_good"))
+             one_line("gv_mvfg_good") + one_line("gv_zfg_good") + one_line("gv_mvfg_seeded"))
     body = HARNESS + decls + pstruct + funcs + block + MAIN
     OUT.mkdir(parents=True, exist_ok=True)
     src, bc = OUT / "gvcache.c", OUT / "gvcache.bc"

@@ -50,6 +50,8 @@ void gv_mvfg_invalid(void);
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible
 // frame of the game depth; after enough of them gv stores the target for the next start of the same CUSA + version
 void gv_mvfg_good(void);
+// 1 = the current velocity target was seeded from gvcache: a failed check of it does not use up a canvas drop
+int  gv_mvfg_seeded(void);
 void gv_zfg_good(void);
 // gv_wide (/data/bb_probe/gv_wide lists the title, default off): a 16_16 UNORM / SNORM / FLOAT target of 1/2 .. 2 x the
 // display size when the standard gate finds none. gv_mvfg_wide: 1 = the target of the last gv_mvfg_target is such a

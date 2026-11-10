@@ -175,16 +175,21 @@ static struct {
     pm4_defer_t dq; int dq_off; uint32_t deferred;
 } R;
 static volatile uint32_t g_lock = 0;
-// ---- gvp late: diagnostics of the deferred scan walk (gvp_blind D). For the first GV_LATE_N scan frames of a run the
-// first top-level entry of the first deferred submit call is copied (at most GV_LATE_DW dwords, static buffers, no
-// stack) at the submit and again at the flip, before the deferred walk: dwords changed, top-level IB calls and draws
-// then and now, the whole walk's result. The IO thread logs "GVP late: ..." and writes scan_raw_<n>.txt (packet decode
-// of both copies). Submit thread: state 0 -> 1 (submit copy) -> 2 (flip copy + walk result); IO thread: 2 -> 0.
+// ---- gvp late: diagnostics of the deferred scan walk (gvp_blind D). On every scan frame (until the quotas are full)
+// the first top-level entry of the first deferred submit call is copied (at most GV_LATE_DW dwords, static buffers,
+// no stack) at the submit and again at the flip, before the deferred walk: dwords changed, top-level IB calls and
+// draws then and now, the whole walk's result. Reported: the first GV_LATE_N game frames (the deferred walk saw > 16
+// draws; menu / loading frames are skipped, NP4: the first 3 scans were the menu, 0 IBs in both copies) and, after
+// the first game frame, GV_LATE_ZERO frames whose walk saw 0 IBs (for comparison). The IO thread logs "GVP late: ..."
+// and writes scan_raw_<n>.txt (packet decode of both copies, n = 0 .. GV_LATE_N + GV_LATE_ZERO - 1). Submit thread:
+// state 0 -> 1 (submit copy) -> 2 (flip copy + walk result, kept) or 0 (not kept); IO thread: 2 -> 0.
 #define GV_LATE_DW 1024u
 #define GV_LATE_N  3u
+#define GV_LATE_ZERO 2u
 static struct {
     volatile int state;
-    uint32_t n;                                  // reports made in this run (submit thread)
+    uint32_t n, n_game, n_zero;                  // reports made in this run: all, game frames, 0-IB frames (submit thread)
+    int game;                                    // the report being made is a game frame
     const uint32_t *p; uint32_t ndw, cmp;        // the entry, its dwords, dwords copied / compared
     uint64_t t_sub, t_flip;
     uint32_t changed, ibs_s, ibs_f, draws_s, draws_f, walk_ibs, walk_draws, walk_dw, walk_us, badpkt, bad_hdr, abort;
@@ -193,7 +198,8 @@ static struct {
 
 static void late_submit(void *const dcb[], const uint32_t *dcbSz)
 {
-    if (__atomic_load_n(&g_late.state, __ATOMIC_ACQUIRE) != 0 || g_late.n >= GV_LATE_N || R.dq.calls != 1u) return;
+    if (__atomic_load_n(&g_late.state, __ATOMIC_ACQUIRE) != 0 || R.dq.calls != 1u) return;
+    if (g_late.n_game >= GV_LATE_N && g_late.n_zero >= GV_LATE_ZERO) return;   // all reports made
     uint32_t sz = dcbSz[0];
     if (!dcb[0] || (sz & 3u) || !sz || sz > (16u << 20)) return;
     uint32_t cmp = sz / 4u < GV_LATE_DW ? sz / 4u : GV_LATE_DW;
@@ -221,6 +227,11 @@ static void late_after(void)
     if (g_late.state != 1 || !g_late.t_flip) return;
     g_late.walk_ibs = R.pf.ibs; g_late.walk_draws = R.pf.draws; g_late.walk_dw = R.pf.dwords; g_late.walk_us = R.pf.us;
     g_late.badpkt = R.pf.badpkt; g_late.bad_hdr = R.pf.bad_hdr; g_late.abort = (uint32_t)R.pf.abort;
+    int game = R.pf.draws > 16u;
+    int keep = game ? g_late.n_game < GV_LATE_N : (g_late.n_game > 0 && R.pf.ibs == 0 && g_late.n_zero < GV_LATE_ZERO);
+    if (!keep) { g_late.state = 0; return; }
+    if (game) g_late.n_game++; else g_late.n_zero++;
+    g_late.game = game;
     g_late.n++;
     __atomic_store_n(&g_late.state, 2, __ATOMIC_RELEASE);
 }
@@ -323,10 +334,11 @@ static void late_report(void)
     if (__atomic_load_n(&g_late.state, __ATOMIC_ACQUIRE) != 2) return;
     uint32_t k = g_late.n - 1u;
     lg("GVP late: changed %u dw, IBs %u->%u, draws %u->%u (top-level entry %u dw at %010llx, %u dw compared, submit->flip "
-       "%u us; deferred walk at the flip: %u IBs, %u draws, %u dw, %u us, bad packets %u (first %08x), abort %u) -> "
+       "%u us; deferred walk at the flip: %u IBs, %u draws, %u dw, %u us, bad packets %u (first %08x), abort %u; %s) -> "
        "scan_raw_%u.txt\n", g_late.changed, g_late.ibs_s, g_late.ibs_f, g_late.draws_s, g_late.draws_f, g_late.ndw,
        (unsigned long long)(uintptr_t)g_late.p, g_late.cmp, (uint32_t)(g_late.t_flip - g_late.t_sub), g_late.walk_ibs,
-       g_late.walk_draws, g_late.walk_dw, g_late.walk_us, g_late.badpkt, g_late.bad_hdr, g_late.abort, k);
+       g_late.walk_draws, g_late.walk_dw, g_late.walk_us, g_late.badpkt, g_late.bad_hdr, g_late.abort,
+       g_late.game ? "game frame" : "0 IBs after a game frame", k);
     char path[96];
     snprintf(path, sizeof(path), GV_DIR "/scan_raw_%u.txt", k);
     FILE *o = fopen(path, "w");
@@ -468,6 +480,10 @@ static struct {
 #define GVC_REQ_Z_FAILED     8
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0;
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
+// the last scan of the frame generator saw a game frame (a complete walk with >= 16 draws); 0 = menu / loading /
+// a frame the walker missed. A seeded target that fails the canvas check counts as a failure of the cache only
+// with this set or after the canvas confirmed it at least once since the seed (gvc_failed)
+static volatile int g_gvc_game = 0;
 // Scanner pause (review item 5): a scan walks a whole frame on the game's submit thread (~7-10 ms). After
 // ZFG_EMPTY_FAST complete scans without the target the pause before the next one doubles from 2 s up to
 // ZFG_EMPTY_MAX_US (after a dropped target: 10 s, as before); a found target resets it. The cap stays at 10 s: in
@@ -2184,6 +2200,7 @@ static void probe_scan(void)
     if (f->badpkt)
         lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,
            f->badpkt, f->bad_hdr, f->bad_at_dw);
+    g_gvc_game = f->draws >= 16u;
     if (f->draws < 16u && P.retries < 4u) {
         P.retries++;
         lg("GVP scan %u saw only %u draws in %u submit calls: the walker missed most of the frame (see GVP submits); "
@@ -2670,6 +2687,21 @@ static void gvc_load(void)
 // a seeded target failed the canvas check (gv_*_invalid already dropped it and banned the velocity address)
 static void gvc_failed(uint64_t now, int depth)
 {
+    // Not a game frame (menu / loading): the canvas sees no evidence or implausible depth for a target that is
+    // right in the game (CUSA08519 NP4: depth seeded at 5.11 s in the menu, 'implausible for 30 frames' at
+    // 7.31 s, the same address 90/90 in the game). Such a failure is not counted: neither a good check / plausible
+    // frame of this target since the seed nor a game frame in the last scan. Seeded again in GVC_RETRY_US. A wrong
+    // address in the game: the dropped target lets the scanner run (2 s pause), it sees the game frame, the next
+    // failure counts.
+    uint32_t ev = depth ? __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE) - GC.zgood0
+                        : __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - GC.vgood0;
+    if (!ev && !g_gvc_game) {
+        if (depth) GC.z_retry = now + GVC_RETRY_US; else GC.v_retry = now + GVC_RETRY_US;
+        lg("gvcache: seeded %s target failed the canvas check outside the game (no good frame since the seed, last "
+           "scan without a game frame): not counted (%u of %u), seeded again in %u s\n", depth ? "depth" : "velocity",
+           GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
+        return;
+    }
     if (depth) GC.z_retry = now + MVFG_BAN_US; else GC.v_retry = now + MVFG_BAN_US;
     if (!GC.file) return;
     GC.fails++;
@@ -3039,6 +3071,8 @@ void gv_zfg_invalid(void)
 // ---- mv_fg: the canvas reads the game's motion vectors (submit thread) ----
 int gv_mvfg_on(void) { return g_mvfg; }
 // gvcache: one good canvas check of the velocity target / one plausible frame of the game depth (IO thread counts)
+// 1 = the current velocity target came from gvcache (its failure is handled there, not a canvas drop)
+int gv_mvfg_seeded(void) { return g_mvfg && V.ok && V.seeded; }
 void gv_mvfg_good(void) { if (g_mvfg) __atomic_add_fetch(&g_gvc_vgood, 1u, __ATOMIC_RELAXED); }
 void gv_zfg_good(void) { if (g_zfg) __atomic_add_fetch(&g_gvc_zgood, 1u, __ATOMIC_RELAXED); }
 

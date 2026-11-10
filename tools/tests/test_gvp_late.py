@@ -49,12 +49,12 @@ extern int strcmp(const char *, const char *);
 extern char *strcpy(char *, const char *);
 /* in-memory files (under lli the process CRT's fopen and msvcrt's fclose do not mix) */
 typedef struct { char name[128]; char data[1 << 16]; size_t n; int used; } FILE;
-static FILE mem_files[4];
+static FILE mem_files[6];
 static FILE *fopen(const char *p, const char *m)
 {
     (void)m;
-    for (int i = 0; i < 4; i++) if (mem_files[i].used && !strcmp(mem_files[i].name, p)) { mem_files[i].n = 0; return &mem_files[i]; }
-    for (int i = 0; i < 4; i++) if (!mem_files[i].used) { mem_files[i].used = 1; strcpy(mem_files[i].name, p); mem_files[i].n = 0; return &mem_files[i]; }
+    for (int i = 0; i < 6; i++) if (mem_files[i].used && !strcmp(mem_files[i].name, p)) { mem_files[i].n = 0; return &mem_files[i]; }
+    for (int i = 0; i < 6; i++) if (!mem_files[i].used) { mem_files[i].used = 1; strcpy(mem_files[i].name, p); mem_files[i].n = 0; return &mem_files[i]; }
     return 0;
 }
 static int fprintf(FILE *f, const char *fmt, ...)
@@ -68,7 +68,7 @@ static int fprintf(FILE *f, const char *fmt, ...)
 static int fclose(FILE *f) { (void)f; return 0; }
 static const char *mem_file(const char *p)
 {
-    for (int i = 0; i < 4; i++) if (mem_files[i].used && !strcmp(mem_files[i].name, p)) return mem_files[i].data;
+    for (int i = 0; i < 6; i++) if (mem_files[i].used && !strcmp(mem_files[i].name, p)) return mem_files[i].data;
     return 0;
 }
 """,
@@ -268,41 +268,56 @@ int main(void)
     ASSERT(late_decode(pk, 3, line, sizeof(line)) == 1 && !strcmp(line, "type2 filler"));
     printf("C decode: IB / WAIT_REG_MEM / REWIND / RELEASE_MEM / runs past / 1-dword NOP / type 2\n");
 
-    /* the report of a scan frame whose IB calls were written after the submit */
+    /* menu frames first (NP4: the first 3 scans were the menu): not reported */
+    scan_frame(0);
+    ASSERT(g_late.state == 0 && g_late.n == 0);
+    scan_frame(5);                                       /* 15 draws, 5 IBs: not a game frame, not 0 IBs */
+    ASSERT(g_late.state == 0 && g_late.n == 0);
+    late_report();
+    ASSERT(logn == 0);
+    /* a game frame whose IB calls were written after the submit */
     scan_frame(30);
-    ASSERT(g_late.state == 2 && g_late.n == 1);
+    ASSERT(g_late.state == 2 && g_late.n == 1 && g_late.n_game == 1);
     late_report();
     ASSERT(g_late.state == 0);
     ASSERT(strstr(logbuf, "GVP late: changed 120 dw, IBs 0->30, draws 0->0 (top-level entry 222 dw at "));
     ASSERT(strstr(logbuf, "submit->flip 20000 us; deferred walk at the flip: 30 IBs, 90 draws, "));
-    ASSERT(strstr(logbuf, "-> scan_raw_0.txt"));
-    /* nothing written late: the same line says so */
+    ASSERT(strstr(logbuf, "abort 0; game frame) -> scan_raw_0.txt"));
+    /* after a game frame: a 0-IB frame is reported for comparison */
     logn = 0; logbuf[0] = 0;
     scan_frame(0);
     late_report();
-    ASSERT(strstr(logbuf, "GVP late: changed 0 dw, IBs 0->0, draws 0->0") && strstr(logbuf, "-> scan_raw_1.txt"));
-    scan_frame(5); late_report();
+    ASSERT(strstr(logbuf, "GVP late: changed 0 dw, IBs 0->0, draws 0->0") &&
+           strstr(logbuf, "0 IBs after a game frame) -> scan_raw_1.txt"));
+    scan_frame(5); ASSERT(g_late.state == 0);            /* neither */
+    scan_frame(10); late_report();                       /* 30 draws: game frames 2 and 3 */
+    scan_frame(10); late_report();
     logn = 0; logbuf[0] = 0;
-    scan_frame(5);                                       /* GV_LATE_N reached: no more copies */
-    ASSERT(g_late.state == 0 && g_late.n == 3);
+    scan_frame(10);                                      /* game quota full */
+    ASSERT(g_late.state == 0 && g_late.n_game == 3);
+    scan_frame(0); late_report();                        /* the second 0-IB frame */
+    ASSERT(strstr(logbuf, "-> scan_raw_4.txt") && g_late.n == 5 && g_late.n_zero == 2);
+    logn = 0; logbuf[0] = 0;
+    scan_frame(0); scan_frame(30);                       /* all reports made: no more copies */
+    ASSERT(g_late.state == 0 && g_late.n == 5);
     late_report();
     ASSERT(logn == 0);
     /* a frame that ends without the flip walk does not leave a half report */
-    g_late.n = 0;
+    g_late.n = g_late.n_game = g_late.n_zero = 0;
     frame(&R.pf, 0); pm4_defer_reset(&R.dq);
     void *dcb[1] = { top }; uint32_t sz[1] = { 222 * 4 };
     ASSERT(pm4_defer_call(&R.dq, 1, dcb, sz)); late_submit(dcb, sz);
     ASSERT(g_late.state == 1);
     late_after();                                        /* no flip copy: not published */
     ASSERT(g_late.state == 1);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 5; k++) {
         char pth[160];
         snprintf(pth, sizeof(pth), GV_DIR "/scan_raw_%d.txt", k);
         const char *t = mem_file(pth);
         ASSERT(t != 0);
         printf("=== %s\n%s=== end\n", pth, t);
     }
-    printf("C late report: copies at submit / flip, counts, walk result, scan_raw files, %u reports per run\n", GV_LATE_N);
+    printf("C late report: menu frames skipped, %u game frames + %u 0-IB frames after a game frame, scan_raw_0..4\n", GV_LATE_N, GV_LATE_ZERO);
     return 0;
 }
 """
@@ -354,7 +369,7 @@ def main() -> None:
     sub, flip = raw.split("--- at the flip")
     assert "--- at the submit" in sub and "WAIT_REG_MEM 7 dw: func 3 memory me" in sub and "INDIRECT_BUFFER" not in sub
     assert flip.count("INDIRECT_BUFFER 4 dw: ib ") == 30 and "NOP 2 dw: 00000000" in flip
-    assert "/data/bb_probe/scan_raw_1.txt" in files and "/data/bb_probe/scan_raw_2.txt" in files
+    assert all(f"/data/bb_probe/scan_raw_{k}.txt" in files for k in range(5))
     print("C scan_raw_0.txt: decode of the submit copy (no IB) and of the flip copy (30 INDIRECT_BUFFER)")
     static_checks()
     print("test_gvp_late: all checks passed")

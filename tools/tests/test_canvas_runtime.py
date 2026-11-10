@@ -98,6 +98,8 @@ static void gv_mvfg_invalid(void) { mvfg_invalid_calls++; mvfg_mode=0; }
 static int mvfg_good_calls=0, zfg_good_calls=0;   /* gvcache confirmations */
 static void gv_mvfg_good(void) { mvfg_good_calls++; }
 static void gv_zfg_good(void) { zfg_good_calls++; }
+static int mvfg_seeded=0;   /* gvcache: the target came from the cache */
+static int gv_mvfg_seeded(void) { return mvfg_seeded; }
 /* main.c state the lite pool reads (canvas_live.h: cv_addr, canvas_ring_a) */
 static int g_ngame=2, g_runtime_2buf=0, g_mbase=15, g_dm_no_flex=0;
 static char g_title_id[16]="CUSA00000";
@@ -479,6 +481,17 @@ int main(void) {
 #endif
         uint32_t *t5=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
         CHECK(t5[60]==1 && t5[61]==1 && t5[CV_GTABLE/4u]==0);
+        CHECK(cv_mv_drops==1);
+        /* a seeded (gvcache) target that fails: invalid as before, but no canvas drop used up (review GVP Zh1) */
+        mvfg_mode=1; mvfg_seeded=1;
+        for (unsigned f=0;f<16u;f++) {
+            for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
+            finish(seq,0.f);
+            seq++;
+            CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+        }
+        CHECK(mvfg_invalid_calls==2 && !mvfg_mode && cv_mv_drops==1 && !cv_mv_off);
+        mvfg_seeded=0;
         /* good check resets the counter */
         CHECK(canvas_mv_check(st)==-1);
         for (unsigned j=0;j<64u;j++) { st[4*j]=.02f; st[4*j+1]=.1f; }

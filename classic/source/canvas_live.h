@@ -692,17 +692,22 @@ static void canvas_harvest(void)
             cv_mvn_bad++;
             if (++cv_mv_bad == 15u) {
                 cv_mv_bad = 0;
+                /* a target seeded from gvcache: its failure is counted by gvcache (2 in a row drop the file), it
+                   does not use up one of the session's drops (review GVP Zh1) */
+                int seeded = gv_mvfg_seeded();
 #if CV_WIDE
                 uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
                 if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
-                if (++cv_mv_drops >= lim) {
+                if (!seeded && ++cv_mv_drops >= lim) {
 #else
                 const uint32_t lim = 3u;
-                if (++cv_mv_drops >= lim) {
+                if (!seeded && ++cv_mv_drops >= lim) {
 #endif
                     cv_mv_off = 1;
                     lg("CANVAS: game vectors failed the check %u times: FG without game vectors for this session\n", lim);
-                } else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
+                } else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
+                                      "drop (%u of %u used)\n", cv_mv_drops, lim);
+                else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
                 gv_mvfg_invalid();
             }
         }
