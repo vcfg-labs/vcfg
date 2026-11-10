@@ -33,8 +33,17 @@ const char *gvw_reason(int r)
     case GVW_BIG: return "larger than twice the display";
     case GVW_SCORE: return "score";
     case GVW_FLAGS: return "ALIASED / MSAA / display buffer";
+    case GVW_WRITER: return "writer unknown (T#-only), not display size / not sampled late";
     default: return "?";
     }
+}
+
+int gvw_unknown_ok(uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int late, uint32_t dw, uint32_t dh)
+{
+    int r = gvw_eligible(0, fmt, num, w, h, flags, GVW_MIN_SCORE, dw, dh);
+    if (r != GVW_OK) return r;
+    if (w != dw || h != dh || !(flags & 0x0100u) || !late) return GVW_WRITER;
+    return GVW_OK;
 }
 
 const char *gvw_std_reason(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, int score,
@@ -74,6 +83,7 @@ int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uin
         gvw_set(&h[n++], -1.f, -1.f, 0.f, 0.f, "-px");
         gvw_set(&h[n++], -W, -H, 0.f, 0.f, "-uv");
         gvw_set(&h[n++], -.5f * W, -.5f * H, 0.f, 0.f, "-ndc");
+        gvw_set(&h[n++], .5f * W, -.5f * H, 0.f, 0.f, "+ndc");   // NDC with y up: x * .5W, -y * .5H (mv_13323 5.4 B)
     } else if (num == 1u) {              // SNORM: |value| <= 1, so UV / NDC units only
         gvw_set(&h[n++], W, H, 0.f, 0.f, "uv");
         gvw_set(&h[n++], -W, -H, 0.f, 0.f, "-uv");
@@ -126,6 +136,37 @@ int gvw_token(gvw_cfg_t *c, const char *tok, uint32_t len)
         return 1;
     }
     return 0;
+}
+
+static int gvw_title_tok(const char *t, uint32_t len)
+{
+    return (len == 1u && t[0] == '*') || (len == 9u && strncmp(t, "CUSA", 4) == 0);
+}
+
+int gvw_tokens(gvw_cfg_t *c, const char *text, int (*match)(const char *tok, uint32_t len, void *u), void *u)
+{
+    int applied = 0;
+    for (const char *l = text; l && *l;) {
+        const char *le = l;
+        while (*le && *le != '\n') le++;
+        int titles = 0, mine = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (const char *p = l; p < le;) {
+                while (p < le && (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r')) p++;
+                const char *e = p;
+                while (e < le && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r') e++;
+                uint32_t n = (uint32_t)(e - p);
+                if (n) {
+                    if (pass == 0 && gvw_title_tok(p, n)) { titles = 1; mine |= match && match(p, n, u); }
+                    else if (pass == 1 && !gvw_title_tok(p, n)) applied += gvw_token(c, p, n);
+                }
+                p = e;
+            }
+            if (pass == 0 && titles && !mine) break;   // a line of other titles: its tokens are theirs
+        }
+        l = *le ? le + 1 : le;
+    }
+    return applied;
 }
 
 int gvw_profile(gvw_cfg_t *c, const char *text)
@@ -185,4 +226,11 @@ int gvw_check(const float *st)
         if (mag >= .5f) moving++;
     }
     return moving < 8u && differ >= 40u;
+}
+
+int gvw_moving(const float *st)
+{
+    uint32_t differ = 0;
+    for (uint32_t j = 0; j < 64u; ++j) differ += st[4u * j + 1u] > GVW_MOVE_E0;
+    return differ >= GVW_MOVE_CELLS;
 }

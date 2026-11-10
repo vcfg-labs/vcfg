@@ -90,6 +90,10 @@ typedef struct {
 #define PM4RT_WITHMRT     0x0400u  // written together with other colour targets (MRT)
 #define PM4RT_DECOMP      0x0800u  // depth probe: a draw ran with it bound as DB and DB_RENDER_CONTROL DEPTH/STENCIL_COPY or
                                    // DEPTH/STENCIL_COMPRESS_DISABLE set (HTILE decompress / depth copy pass)
+#define PM4RT_TSONLY      0x1000u  // entered from a T# only (tsharp_is_surface_candidate: no CB/DB write seen when it was
+                                   // added); its draws / zdraws 20 are placeholders for the ranking, wdraws / wzdraws are
+                                   // the real CB/DB writes (0 = never a render / depth target in this frame). Read by the
+                                   // alias rule (mark_alias_full), pm4_merge and the gv_wide writer-unknown gate
 
 typedef struct {
     uint64_t base, size;        // bytes
@@ -109,6 +113,8 @@ typedef struct {
     uint32_t samp_t[8];         // merged build: the first T# the game bound with this base address (valid if samp_draw)
     int32_t score;              // velocity / depth candidate score (pm4_rank)
     uint32_t decomp;            // depth probe: decompress / copy draws over it (see PM4RT_DECOMP)
+    uint32_t wdraws, wzdraws;   // real CB/DB draws (without the T#-only placeholders, see PM4RT_TSONLY)
+    uint32_t samp_last;         // the last draw / dispatch index (samp_draw numbering) that bound it as a texture (0 none)
 } pm4_rt_t;
 
 // what the frame tracker found for the tracked target in one submit call
@@ -132,7 +138,8 @@ typedef int      (*pm4_readable_fn)(const void *p, size_t n, void *user);   // 1
 typedef uint64_t (*pm4_clock_us_fn)(void *user);
 
 enum { PM4_FULL = 1, PM4_TRACK = 2 };
-enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3, PM4_ABORT_UNREADABLE = 4 };
+enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3, PM4_ABORT_UNREADABLE = 4,
+       PM4_ABORT_RESYNC = 5 };   // RESYNC: resumed walk, the frame no longer has the pass of the cursor (rs_mismatch)
 
 typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
@@ -150,6 +157,9 @@ typedef struct {
     // ---- per frame results ----
     uint32_t dwords, packets, ibs, ib_unreadable, draws, dispatches, passes, dma, loads, clear_state, tsharp_hits;
     uint32_t tables_read, rt_overflow, type0, depth_max, calls, entries, ce_entries;
+    uint32_t tables_us;         // CPU time inside descriptor-table reading (scan_user_data with a table pointer)
+    uint32_t mem_calls, mem_q, mem_gap, mem_us;   // filled by the caller (gv.c mem_ok): checks, system queries, gaps
+                                                  // cached by one query, us inside the queries (this walk / summed)
     uint32_t zdecomp;           // draws with DB_RENDER_CONTROL copy / compress-disable bits and a depth target bound
     uint64_t t_start; uint32_t us; int abort; uint32_t abort_at_dw;   // us = CPU time spent walking this frame
     // discovery walk (trk_on 0): a malformed packet (type 1 / runs past its buffer) ends only its IB level, counted
@@ -158,6 +168,23 @@ typedef struct {
     pm4_rt_t rt[PM4_MAX_RT]; uint32_t nrt;
     char marks[PM4_MAX_MARK][PM4_MAX_PASSNAME]; uint32_t nmark, cur_mark;
     pm4_track_t trk;
+    // ---- resumable discovery walk (gvwalk). A scan frame that hits budget_us is continued on later frames: the
+    // caller sets rs_on and the cursor (pm4_resume_cursor of the previous piece) before pm4_frame_begin. Up to the
+    // cursor the walk is 'writes only' (registers, CB/DB writes, passes, aliases, markers, IBs: no descriptor tables,
+    // no T# matching); from the event at the cursor on it is the normal discovery walk. The cursor is a
+    // position in the pass structure, not a dword offset: the rs_pass-th pass (target-set changes, as f->passes) with
+    // the target-set hash rs_set, rs_off events (draws + dispatches) after the pass's first event. A pass with fewer
+    // events this frame resumes at the next pass; another target set at that pass = the frame changed (rs_mismatch,
+    // abort PM4_ABORT_RESYNC); a frame that ends before it leaves rs_skip set ----
+    uint32_t rs_on, rs_pass, rs_off, rs_ev; uint64_t rs_set;   // configuration (kept by pm4_frame_begin)
+    uint32_t rs_skip, rs_mismatch;                      // still before the cursor / the frame changed
+    // tolerant resync (gvwalk round 2; NP11: the early passes of CUSA13323 split / merge from frame to frame, 5-7 vs
+    // 5-5, so the strict 'same pass number' rule restarted every scan): the cursor's pass is the one with its target
+    // set at the same pass number, or at another number within +-PM4_RS_PASS_WIN where the cursor's event index
+    // (rs_ev) comes within PM4_RS_SLACK events; RESYNC only past that window (rs_inpass = matched pass + 1)
+    uint32_t rs_drift, rs_inpass, rs_drifted;
+    uint32_t rs_ev0, rs_d0;                             // first event walked fully, draws before it
+    uint32_t pass_ev0;                                  // event index of the current pass's first event
     pm4_csregs_t entry_cs[PM4_MAX_ENTRY];   // game compute registers at the START of each entry of the current call
     // ---- internal ----
     uint64_t last_set;          // hash of the bound target set (pass counter)
@@ -188,6 +215,42 @@ int pm4_defer_call(pm4_defer_t *q, uint32_t count, void *const dcb[], const uint
 int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q);
 // top level only, no IB followed, no state: INDIRECT_BUFFER packets and draws (diagnostics); returns packets
 uint32_t pm4_top_count(const uint32_t *p, uint32_t ndw, uint32_t *ibs, uint32_t *draws);
+// resumable walk: the cursor just after the last event this frame walked (for the next piece's rs_*)
+void pm4_resume_cursor(const pm4_frame_t *f, uint32_t *pass, uint64_t *set, uint32_t *off);
+// merge the facts an earlier piece of the same frame collected (acc) into this piece (cur): rows matched by base +
+// descriptor; T# facts (samp_*, SAMPLED, T#-only rows, w / h refined from a T#) are added (pieces walk disjoint parts
+// fully), write facts are this piece's (it saw every CB / DB write from the frame start); rows only acc has are
+// appended; tables_read / us / badpkt summed. Frame-level counters stay cur's.
+void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc);
+// the policy of a resumable scan (the caller: gv.c frame_begin / gv_frame_end, submit thread). Per-frame cost stays the
+// scan budget (budget_us); between two pieces PM4_RS_GAP frames are not walked. Coverage is in draws walked fully.
+#define PM4_RS_PIECES   24u   // frames one scan may take (then the merged partial result is published)
+#define PM4_RS_RESTARTS 2u    // frame-structure changes that start the scan over before the partial result is published
+#define PM4_RS_GAP      1u    // frames skipped between two pieces
+#define PM4_RS_PASS_WIN 16u   // tolerant resync: passes around the cursor's pass number searched for its target set
+#define PM4_RS_SLACK    64u   // events past the cursor's event index before a lagging pass count starts the search
+enum { PM4_RS_ONE = 0,        // one frame (no budget hit, or not resumable): as before
+       PM4_RS_DONE,           // the pieces reached the end of the frame
+       PM4_RS_LIMIT,          // PM4_RS_PIECES frames, the end not reached
+       PM4_RS_STUCK,          // a piece spent its budget before the cursor (no progress)
+       PM4_RS_CHANGED,        // the frame structure changed PM4_RS_RESTARTS + 1 times
+       PM4_RS_OTHER };        // a piece ended with another abort (size, contended)
+typedef struct { uint32_t ev0, ev1, d0, d1, pass, us; } pm4_piece_t;   // events / draws walked fully, its own CPU time
+typedef struct {
+    int active;                       // the scan continues on a later frame (cursor below)
+    int again;                        // the next first piece is a restart of this scan (restarts kept)
+    uint32_t pieces, restarts, wait;  // pieces of this scan, restarts so far, frames to skip before the next piece
+    uint32_t pass, off, ev; uint64_t set; // the cursor (pm4_resume_cursor of the last piece; ev = next event index)
+    uint32_t drifts;                  // pieces that resumed through the tolerant resync
+    uint32_t covered, total;          // draws walked fully over all pieces / draws of the frame (the last piece)
+    int result;                       // PM4_RS_* of the published result
+    uint32_t npiece; pm4_piece_t piece[PM4_RS_PIECES];
+} pm4_resume_t;
+// before pm4_frame_begin of a scan frame: the cursor into cur (rs_on = 1 while a scan is in progress, else 0)
+void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur);
+// after the walk of a scan frame (cur): 1 = *acc holds the scan result (publish it; rs->result says why), 0 = the scan
+// continues on a later frame (*acc holds the merged result so far). acc must not be read by anyone else meanwhile.
+int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc);
 // rank the table: sets rt[i].score for velocity (colour) and depth candidates, screen = display size
 void pm4_rank(pm4_frame_t *f, uint32_t screen_w, uint32_t screen_h);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);

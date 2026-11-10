@@ -79,6 +79,9 @@ LIBC = r"""
 #include <stddef.h>
 #include <stdarg.h>
 extern int printf(const char *, ...);
+extern int _snprintf(char *, size_t, const char *, ...);
+#define snprintf _snprintf
+extern size_t strlen(const char *);
 extern int vprintf(const char *, va_list);
 extern int sscanf(const char *, const char *, ...);
 extern void *memset(void *, int, size_t);
@@ -124,7 +127,8 @@ int main(void)
     gvw_cfg_t c; memset(&c, 0, sizeof(c));
     gvw_dec_t h[GVW_MAXH];
     int n = gvw_hyps(&c, 5, 7, 1024, 1920, 1080, h, GVW_MAXH);
-    ASSERT(n == 5 && !strcmp(h[0].name, "px") && near(h[0].ax, 1) && near(h[0].ay, 1) && h[0].bx == 0 && h[0].by == 0);
+    ASSERT(n == 6 && !strcmp(h[0].name, "px") && near(h[0].ax, 1) && near(h[0].ay, 1) && h[0].bx == 0 && h[0].by == 0);
+    ASSERT(!strcmp(h[5].name, "+ndc") && near(h[5].ax, 960) && near(h[5].ay, -540) && h[5].bx == 0 && h[5].by == 0);   /* gvwalk */
     ASSERT(!strcmp(h[1].name, "uv") && near(h[1].ax, 1920) && near(h[1].ay, 1080));
     ASSERT(!strcmp(h[2].name, "-px") && near(h[2].ax, -1));
     n = gvw_hyps(&c, 5, 1, 1920, 1920, 1080, h, GVW_MAXH);
@@ -156,13 +160,13 @@ int main(void)
         "capture=track\nax=1938.5\nbx=0\nay=1086.3\nby=0.02802\nr2x=0.99\nr2y=0.98\n";
     ASSERT(gvw_profile(&c2, prof) == 1 && c2.prof && c2.pfmt == 5 && c2.pnum == 7 && c2.ppitch == 1920);
     n = gvw_hyps(&c2, 5, 7, 1920, 1920, 1080, h, GVW_MAXH);
-    ASSERT(n == 6 && !strcmp(h[0].name, "profile") && near(h[0].ax, 1938.5f) && near(h[0].by, .02802f) && !strcmp(h[1].name, "px"));
+    ASSERT(n == 7 && !strcmp(h[0].name, "profile") && near(h[0].ax, 1938.5f) && near(h[0].by, .02802f) && !strcmp(h[1].name, "px"));
     for (int k = 0; k < n; k++) {                                    /* review: no uninitialised bytes after the name */
         size_t l = strlen(h[k].name);
         for (size_t q = l; q < sizeof(h[k].name); q++) ASSERT(h[k].name[q] == 0);
     }
     n = gvw_hyps(&c2, 5, 7, 1024, 1920, 1080, h, GVW_MAXH);        /* review: profile of another pitch is not used */
-    ASSERT(n == 5 && !strcmp(h[0].name, "px"));
+    ASSERT(n == 6 && !strcmp(h[0].name, "px"));
     n = gvw_hyps(&c2, 5, 0, 1920, 1920, 1080, h, GVW_MAXH);        /* the profile is for FLOAT only */
     ASSERT(n == 2 && strcmp(h[0].name, "profile"));
     gvw_cfg_t c3; memset(&c3, 0, sizeof(c3));
@@ -218,6 +222,7 @@ static uint32_t g_dw = 1920, g_dh = 1080;
 static int g_gv_neo = 0;
 static uint32_t g_mcn = 0;
 static int mem_ok(uintptr_t a, size_t n, int prot) { (void)n; (void)prot; return ((a >> 28) & 1u) == 0; }
+#define mem_ok_canvas mem_ok
 static pm4_frame_t g_scan;
 """
 
@@ -288,7 +293,7 @@ static pm4_rt_t cand(uint64_t base, uint32_t w, uint32_t h, uint32_t num, uint32
 }
 static void scan(const pm4_rt_t *rt, uint32_t n)
 {
-    g_scan.nrt = n;
+    g_scan.nrt = n; g_scan.draws = 1000;   /* a game frame (gvwalk: GVW_GAME_DRAWS) */
     for (uint32_t i = 0; i < n; i++) g_scan.rt[i] = rt[i];
     P.scans++;
     mv_collect(&g_scan);
@@ -299,7 +304,7 @@ static void reset(int wide)
     memset(&P, 0, sizeof(P)); memset((void *)&V, 0, sizeof(V)); memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
-    g_mvfg = 1; g_zfg = 1; g_gvwide = wide; g_gvwide_fg = wide;
+    g_mvfg = 1; g_zfg = 1; g_gvwide = wide; g_gvwide_fg = wide; g_mvw_gaveup = 0; g_mvw_ndead = 0;
 }
 static int near(float a, float b) { float d = a - b; return d < 1e-3f && d > -1e-3f; }
 int main(void)
@@ -316,15 +321,15 @@ int main(void)
     /* gv_wide: taken with the first decode 'px'; the T# has the target's size, scale 1, the decode for the canvas */
     reset(1);
     scan(&half, 1);
-    ASSERT(V.ok && V.wide && V.addr == A && V.hyp == 0 && V.nhyp == 5 && !strcmp(V.dec.name, "px"));
+    ASSERT(V.ok && V.wide && V.addr == A && V.hyp == 0 && V.nhyp == 6 && !strcmp(V.dec.name, "px"));
     ASSERT(gv_mvfg_target(t, &ad, &by, &gen, &sc) == 1 && ad == A && sc == 1.f);
     ASSERT((t[2] & 0x3fffu) + 1u == 960u && ((t[2] >> 14) & 0x3fffu) + 1u == 540u && ((t[1] >> 20) & 63u) == 5u && ((t[1] >> 26) & 15u) == 7u);
     ASSERT(by == 960u * 544u * 4u);
     ASSERT(gv_mvfg_wide(dd) == 1 && near(dd[0], 1) && near(dd[1], 1) && dd[2] == 0 && dd[3] == 0);
     ASSERT(gv_mvfg_drop_limit() == 3u + GVW_MAXH);
-    /* failed canvas checks walk the decodes of the same address: px, uv, -px, -uv, -ndc; then a 60 s ban */
-    const char *want[5] = { "px", "uv", "-px", "-uv", "-ndc" };
-    for (int k = 1; k < 5; k++) {
+    /* failed canvas checks walk the decodes of the same address: px, uv, -px, -uv, -ndc, +ndc; then a 60 s ban */
+    const char *want[6] = { "px", "uv", "-px", "-uv", "-ndc", "+ndc" };
+    for (int k = 1; k < 6; k++) {
         gv_mvfg_invalid();
         ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0);
         sim_now += 2000000u;
@@ -332,21 +337,20 @@ int main(void)
         ASSERT(V.ok && V.wide && V.addr == A && V.hyp == k && !strcmp(V.dec.name, want[k]));
         ASSERT(gv_mvfg_target(t, &ad, &by, &gen, &sc) == 1 && gv_mvfg_wide(dd) == 1 && near(dd[0], V.dec.ax));
     }
-    ASSERT(V.lost == 4u && V.found == 5u);
+    ASSERT(V.lost == 5u && V.found == 6u);
     gv_mvfg_invalid();
     uint64_t t_ban = sim_now;
     sim_now += 2000000u;
     scan(&half, 1);
-    ASSERT(!V.ok && g_mvfg_only_banned);
-    sim_now = t_ban + 59000000u;
+    ASSERT(!V.ok && g_mvw_gaveup);   /* gvwalk round 2: every decode failed -> no game vectors this session */
+    sim_now = t_ban + 63000000u;
     scan(&half, 1);
-    ASSERT(!V.ok);
-    sim_now = t_ban + 63000000u;   /* banned at the scan after the failure (t_ban + 2 s) */
-    scan(&half, 1);
-    ASSERT(V.ok && V.wide && V.hyp == 0 && !strcmp(V.dec.name, "px"));   /* after the ban: from the first decode again */
+    ASSERT(!V.ok);                   /* (before: from the first decode again after the 60 s ban) */
 
-    /* a standard target (FLOAT display size, score >= 90) wins and runs the standard path (no wide pass) */
+    /* a standard target (FLOAT display size, score >= 90) of a title with a measured decode wins and runs the standard
+       path (no wide pass) */
     reset(1);
+    strcpy(g_title, "CUSA08519");
     pm4_rt_t both[2] = { half, cand(B, 1920, 1080, 7, 500) };
     scan(both, 2);
     ASSERT(V.ok && !V.wide && V.addr == B);
@@ -356,6 +360,11 @@ int main(void)
     sim_now += 2000000u;
     scan(both, 2);
     ASSERT(V.ok && V.wide && V.addr == A);
+    strcpy(g_title, "CUSA00000");
+    /* gvwalk: no measured decode for the title: the >= 90 candidate goes through the decode hypotheses (wide pass) */
+    reset(1);
+    scan(both, 2);
+    ASSERT(V.ok && V.wide && V.addr == B && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 6);
 
     /* dec= token: one decode only; UNORM: the two centre-0.5 decodes */
     reset(1);

@@ -103,6 +103,7 @@ static int g_gv_neo = 0;
 static uint32_t g_mcn = 0;
 static uint64_t sim_unmapped = 0;          /* this address is not GPU-readable */
 static int mem_ok(uintptr_t a, size_t n, int prot) { (void)n; (void)prot; return (uint64_t)a != sim_unmapped; }
+#define mem_ok_canvas mem_ok
 static pm4_frame_t g_scan;
 
 /* in-memory file system for gvc_fs_* */

@@ -96,6 +96,9 @@ HARN = r"""
 #include <string.h>
 #include "title_families.h"
 extern int printf(const char *, ...);
+extern int _snprintf(char *, size_t, const char *, ...);
+#define snprintf _snprintf
+extern size_t strlen(const char *);
 extern void exit(int);
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 """
@@ -189,7 +192,7 @@ int main(void)
 def part_gv():
     decls = between(GV, "#define PD_SLOTS", "// descriptors (same encodings")
     pstruct = between(GV, "#define PD_DIR", "static const char *pdz_name")
-    funcs = (between(GV, "static int list_has_title(", "// gv_wide: 1 = /data/bb_probe/gv_wide") +
+    funcs = (between(GV, "static int list_has_title(", "// the classic profile of the title (state accepted, 16_16) into g_gvwc") +
              fn(GV, "mv_score") + fn(GV, "mv_collect") +
              between(GV, "// ---- gv_wide: IO thread", "// ---- gv_wide end") + fn(GV, "mvfg_pick"))
     body = GV_MAIN.replace("@@DECLS@@", decls).replace("@@PSTRUCT@@", pstruct).replace("@@FUNCS@@", funcs)

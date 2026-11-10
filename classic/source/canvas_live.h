@@ -341,6 +341,43 @@ static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 
 #endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
+/* gvwalk round 2 (gv.h GV_HAS_TRUST): an unconfirmed velocity target runs in the shadow: the DCB is the net order
+   (the middle frame from the own flow, as without vectors) and, after screen_gather and before retain_b, box8 again
+   (a4 / b4: their bytes are reused by the net, box8 writes only within-frame buffers) and gmv_clear / splat(_w) /
+   resolve (gmv buffers and gmv_stats are placed outside every persistent buffer; resolve's other outputs,
+   corrected_flow / edge_guide4, are dead after screen_gather), so canvas_harvest still judges the decode. Moving
+   frames without a single good check accumulate (a quiet frame does not reset them, a good one does); at
+   GV_MV_QUIET_MAX the decode fails like 15 bad frames (wide: the next decode). pc-lite has no own flow: an unconfirmed
+   target is not used there at all. Without GV_HAS_TRUST (host harnesses) everything is trusted, as before. */
+#if defined(GV_HAS_TRUST)
+#define CV_TRUST 1
+static uint32_t cv_mv_spend, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
+static uint8_t cv_sh_order[CV_BASE_COUNT + 8u];
+/* the shadow order: base order without retain_b, then box8 and the gmv passes up to gmv_resolve, then retain_b */
+static int cv_shadow_build(void)
+{
+    if (cv_sh_ok) return cv_sh_ok > 0;
+    cv_sh_ok = (uint32_t)-1;
+    if (CV_BASE_COUNT < 2u || CV_BASE_COUNT - 1u != CV_RETAIN_PASS || cv_mv_order[0] != 0u) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i + 1u < CV_BASE_COUNT; ++i) cv_sh_order[n++] = (uint8_t)i;
+    cv_sh_order[n++] = cv_mv_order[0];                          /* box8: a4 / b4 again */
+    int got = 0;
+    for (uint32_t k = 0; k < CV_MV_COUNT && !got; ++k) {
+        uint8_t i = cv_mv_order[k];
+        if (i < CV_BASE_COUNT) continue;                         /* kept net passes: already ran */
+        if (n + 1u >= sizeof(cv_sh_order)) return 0;
+        cv_sh_order[n++] = i;
+        got = strcmp(cv_pass[i].name, "gmv_resolve") == 0;
+    }
+    if (!got) return 0;
+    cv_sh_order[n++] = (uint8_t)CV_RETAIN_PASS;
+    cv_sh_count = n; cv_sh_ok = 1;
+    return 1;
+}
+#else
+#define CV_TRUST 0
+#endif
 /* gv_wide (gv.h, flag file /data/bb_probe/gv_wide): for a wide target (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display,
    per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
    gmv_splat, with the decode at CV_GWIDE. Its check: as the standard one, plus zero vectors on a picture that moves
@@ -654,6 +691,8 @@ static void canvas_harvest(void)
     }
 #if CV_DEPTH_FG
     if (cv_zpend_read) {
+        static uint32_t zbad_gen = 0xffffffffu;   /* NP11: a new target inherited the bad count of the old one */
+        if (cv_zpend_gen != zbad_gen) { zbad_gen = cv_zpend_gen; cv_zbad = 0; }
         if (canvas_depth_plausible(cv_ptr(cv_zpend_slot))) {
             cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen; cv_zbad = 0;
             gv_zfg_good();   /* gvcache: confirmation */
@@ -685,6 +724,15 @@ static void canvas_harvest(void)
         }
 #else
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+#endif
+#if CV_TRUST
+        if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
+        if (r > 0) cv_mv_quiet = 0;
+        else if (r == 0 && cv_mv_spend && gv_mvfg_moving((const float *)(g_work + CV_O(GMV_STATS))) &&
+                 ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
+            lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
+            cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1;   /* -> the drop below (wide: the next decode) */
+        }
 #endif
         if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; gv_mvfg_good(); }   /* gvcache: confirmation */
         else if (r == 0) cv_mvn_neutral++;
@@ -742,6 +790,10 @@ static void canvas_harvest(void)
     if (cv_mvn_used || cv_mvn_bad)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
            cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_samples - cv_mvn_used, cv_samples);
+#if CV_TRUST
+    if (cv_mvn_shadow) gv_mvfg_window(cv_mvn_shadow, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mv_quiet);
+    cv_mvn_shadow = 0;
+#endif
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
 #if CV_PC
     if (cv_pcn_used || cv_pcn_noa)
@@ -875,8 +927,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     cv_mv_wide = 0;
 #endif
+    int shadow = 0;
     if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
         mvmode = 1;
+#if CV_TRUST
+        if (!gv_mvfg_trusted(mgen)) {   /* unconfirmed: the shadow (net frame + check), pc-lite: not used at all */
+            if (g_cv_lite >= 3 || !cv_shadow_build()) mvmode = 0;
+            else shadow = 1;
+        }
+    }
+    if (mvmode) {
+#endif
 #if CV_WIDE
         {   /* gv_wide target: the decode for gmv_splat_w (flow = a * raw + b per axis) */
             float wd[4];
@@ -900,7 +961,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         {
             uint32_t fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
             int vok = !cold && cv_pc_vseq && cv_pc_vseq + 1u == seq && cv_pc_vgen == mgen;
-            pcmode = (fl & 16u) && vok && zuse;
+            pcmode = !shadow && (fl & 16u) && vok && zuse;
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
             /* the 12 logits: three RGBA FP16 textures on the quarter grid (pc_l5 -> pc_out) */
@@ -912,22 +973,32 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + pb[0], pb[1]);
             }
             if (pcmode) cv_pcn_used++;
-            else if (fl & 16u) cv_pcn_noa++;
+            else if ((fl & 16u) && !shadow) cv_pcn_noa++;
             if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {
                 lg("CANVAS: pcnet vq %s (net flag %u, A vectors %s, depth A %s) seq=%u\n", pcmode ? "on" : "off",
                    (fl >> 4) & 1u, vok ? "valid" : "not valid", zuse ? "valid" : "not valid", seq);
                 cv_pc_logged = (uint32_t)pcmode;
             }
-            cv_pc_vseq = seq; cv_pc_vgen = mgen;     /* pc_vcopy runs in both mv orders */
+            cv_pc_vseq = shadow ? 0u : seq; cv_pc_vgen = mgen;     /* pc_vcopy runs in both mv orders (not the shadow) */
         }
 #endif
-        /* the gather's mask (weight of A) comes from gmv_resolve on the quarter grid */
-        canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
-        if (maddr != cv_mv_addr_log || !cv_mv_logged) {
-            lg("CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
+        /* the gather's mask (weight of A) comes from gmv_resolve on the quarter grid. Not in the shadow: slot 40 is the
+           net's 'mask' T# (lk_mix / screen_gather read it there; review of 10a2977: GMV_MASK overlaps net buffers);
+           gmv_resolve writes the gmv mask through its own V# at CV_GTABLE + 96, gmv_gather does not run */
+        if (!shadow) canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
+        if (maddr != cv_mv_addr_log || cv_mv_logged != 1u + (uint32_t)shadow) {
+            lg(shadow ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
+                        "middle frame from the own flow\n"
+                      : "CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
                (unsigned long long)maddr, mbytes, (double)mscale);
-            cv_mv_addr_log = maddr; cv_mv_logged = 1;
+            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
         }
+#if CV_TRUST
+        if (shadow) {
+            cv_mvn_shadow++;
+            if (cv_mv_prev) t[60] = t[61] = 1u;   /* the previous frame skipped the net: one real B, as below */
+        } else
+#endif
         cv_mvn_used++;
     } else if (cv_mv_prev) {
 #if CV_PC
@@ -986,7 +1057,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     count = CV_BASE_COUNT;   /* the gmv passes only in mv mode */
     if (mvmode) { order = cv_mv_order; count = CV_MV_COUNT; wait = CV_MV_WAIT; }
 #if CV_PC
-    if (mvmode && (pcmode || g_cv_lite >= 3)) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
+    if (mvmode && !shadow && (pcmode || g_cv_lite >= 3)) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
+#endif
+#if CV_TRUST
+    if (shadow) { order = cv_sh_order; count = cv_sh_count; wait = CV_WAIT_PASS; }
 #endif
 #endif
     if (ringm) {   /* retain_b (last in every order) copies B into the history: none in ring mode (2, 4) */
@@ -1059,7 +1133,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_dt = dt_us;
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_MV_FG
-    cv_mv_pend = mvmode; cv_mv_prev = mvmode;
+    cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
+#if CV_TRUST
+    cv_mv_spend = (uint32_t)shadow; cv_mv_pgen = mgen;
+#endif
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide;
     cv_mv_wpgen = mgen;

@@ -62,6 +62,9 @@ HARNESS = r"""
 #include <stddef.h>
 #include "pm4scan.h"
 extern int printf(const char *, ...);
+extern int _snprintf(char *, size_t, const char *, ...);
+#define snprintf _snprintf
+extern size_t strlen(const char *);
 extern void *memset(void *, int, size_t);
 extern void *memcpy(void *, const void *, size_t);
 extern int strcmp(const char *, const char *);
