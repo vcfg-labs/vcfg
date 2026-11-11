@@ -479,6 +479,10 @@ def build(args):
         # channel c"; the machine scheduler would regroup the loads and add a
         # full wait per loop, so they keep the emitted order when it fits.
         order=[['-enable-misched=0'],[]] if step['kind']=='conv' else [[],['-enable-misched=0']]
+        # speed3: the pcnet passes take the other schedule when it gives the pass more waves per SIMD (VGPR
+        # granule 4, 256 per lane: pc_out 56 -> 48 VGPRs = 4 -> 5 waves); same instructions, only their order
+        best=step['name'].startswith('pc_')
+        pick=None
         for flags in order:
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
             asm=subprocess.run([*cmd,'-filetype=asm',str(path),'-o','-'],capture_output=True,text=True,check=True).stdout
@@ -487,7 +491,13 @@ def build(args):
             ns=stat(asm,'TotalNumSgprs','NumSgprs')
             # resources() keeps one spare SGPR granule: at most 96 SGPRs.
             if nv<=64 and scratch==0 and ns<=96:
-                break
+                if not best:
+                    break
+                if pick is None or min(10,256//((nv+3)&~3))>min(10,256//((pick[1]+3)&~3)):
+                    pick=(flags,nv,scratch,ns,asm)
+        if best and pick is not None:
+            flags,nv,scratch,ns,asm=pick
+            cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
         assert nv<=64 and scratch==0 and ns<=96,(step['name'],nv,scratch,ns)
         r1,r2=resources(nv,ns,2,stat(asm,'LDSByteSize'),scratch,True)
         obj=subprocess.run([*cmd,'-filetype=obj',str(path),'-o','-'],capture_output=True,check=True).stdout

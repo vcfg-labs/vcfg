@@ -325,11 +325,11 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "pc_l1", cv_pc_l1, 5888u, 0x002c014bu, 0x00000184u, 2025u, 1u, 212480u },
     { "pc_pool", cv_pc_pool, 1792u, 0x002c0081u, 0x00000184u, 507u, 1u, 218368u },
     { "pc_d1", cv_pc_d1, 6912u, 0x002c0147u, 0x00000184u, 507u, 1u, 220160u },
-    { "pc_d2", cv_pc_d2, 9216u, 0x002c0189u, 0x00000184u, 507u, 1u, 227072u },
+    { "pc_d2", cv_pc_d2, 9216u, 0x002c0188u, 0x00000184u, 507u, 1u, 227072u },
     { "pc_d3", cv_pc_d3, 10752u, 0x002c0188u, 0x00000184u, 507u, 1u, 236288u },
     { "pc_l5a", cv_pc_l5a, 2304u, 0x002c0084u, 0x00000184u, 2025u, 1u, 247040u },
     { "pc_l5", cv_pc_l5, 7680u, 0x002c0106u, 0x00000184u, 2025u, 1u, 249344u },
-    { "pc_out", cv_pc_out, 2560u, 0x002c020du, 0x00000184u, 32400u, 1u, 257024u },
+    { "pc_out", cv_pc_out, 2560u, 0x002c030bu, 0x00000184u, 32400u, 1u, 257024u },
     { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 259584u },
 };
 #define CV_RETAIN_PASS 88u
@@ -339,7 +339,7 @@ static const uint8_t cv_720_of[] = { 87, 93, 106 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass720[] = {
     { "screen_gather_720", cv_screen_gather_720, 1792u, 0x002c0289u, 0x00000184u, 32400u, 1u, 261632u },
     { "gmv_gather_720", cv_gmv_gather_720, 3840u, 0x002c028fu, 0x00000184u, 32400u, 1u, 263424u },
-    { "pc_out_720", cv_pc_out_720, 2816u, 0x002c020du, 0x00000184u, 32400u, 1u, 267264u },
+    { "pc_out_720", cv_pc_out_720, 2816u, 0x002c030bu, 0x00000184u, 32400u, 1u, 267264u },
 };
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u
@@ -524,6 +524,6 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 270080u, 0u, 0u },
     { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 272384u, 88u, 0u },
     { "pc_feat_y", cv_pc_feat_y, 12032u, 0x002c030fu, 0x00040184u, 8100u, 1u, 272896u, 98u, 0u },
-    { "pc_out_y", cv_pc_out_y, 2816u, 0x002c028eu, 0x00000184u, 32400u, 1u, 284928u, 106u, 0u },
+    { "pc_out_y", cv_pc_out_y, 2816u, 0x002c0309u, 0x00000184u, 32400u, 1u, 284928u, 106u, 0u },
     { "pc_out_720_y", cv_pc_out_720_y, 3072u, 0x002c028cu, 0x00000184u, 32400u, 1u, 287744u, 106u, 1u },
 };
