@@ -181,14 +181,17 @@ static void test_p1_stage_only(void)
     uint32_t *leaf = (uint32_t *)(uintptr_t)leaf_a;
     tsh(leaf, VEL, 5, 7, 1920, 1080, 14);
 
+    /* Warm 4 frames of 1-entry submits so rolling entry window matches 1, then arm p1_guard */
+    void *dp = (void *)(uintptr_t)s0; uint32_t dsz = 8192u * 4u;
+    g_parm = 1;
+    for (int w = 0; w < 4; w++) { prof_submit(1, &dp, &dsz); prof_flip(); }
     memset(g_pseen, 0, sizeof(g_pseen));
     memset(g_sh, 0, sizeof(g_sh));
     g_pqn = g_pqi = 0;
-    g_pst8 = 1; g_round = 0; g_next = 0; g_parm = 1;
+    g_pst8 = 1; g_round = 0; g_next = 0;
     rd_max = 0; p1_prev = 0; p1_fail_at = 0; p1_guard = 1;
 
     /* Run through public prof_submit / prof_flip / prof_io_tick so d8b45d0's live re-reads fault or see 0xFFFFFFFF */
-    void *dp = (void *)(uintptr_t)s0; uint32_t dsz = 8192u * 4u;
     for (int step = 0; step < 4 && g_round == 0; step++) {
         prof_submit(1, &dp, &dsz);
         prof_flip();
@@ -266,6 +269,71 @@ static void test_p3_decoupled_vout_flips(void)
     ASSERT(strstr(st, "STATS frames 120, submit calls / frame 3..3") != NULL);
 }
 
+/* AUTH1 P4: fluctuating entry counts (4 vs 2 dip frames across multi-tick DCB capture) + g_pseen cleared per round */
+static uint64_t p4_a[4];
+static uint32_t p4_n[4];
+static uint64_t p4_ib;
+static uint32_t p4_ib_pad_off;
+static void p4_build(void)
+{
+    W = (uint32_t *)(mem + (52u << 20)); nw = 0;
+    bind_cb(OTHER, 12, 7, 1080);
+    for (int d = 0; d < 10; d++) draw();
+    p4_a[0] = BASE + (52u << 20); p4_n[0] = nw;
+
+    W = (uint32_t *)(mem + (53u << 20)); nw = 0;
+    bind_cb(OTHER, 12, 7, 1080);
+    for (int d = 0; d < 10; d++) draw();
+    p4_a[1] = BASE + (53u << 20); p4_n[1] = nw;
+
+    W = (uint32_t *)(mem + (54u << 20)); nw = 0;
+    bind_cb(VEL, 5, 7, 1088);
+    for (int d = 0; d < 20; d++) { uint64_t a = BASE + (16u << 20) + (uint64_t)d * 512u; sh1(0x00C, (uint32_t)a); sh1(0x00D, (uint32_t)(a >> 32)); draw(); }
+    p4_a[2] = BASE + (54u << 20); p4_n[2] = nw;
+
+    W = (uint32_t *)(mem + (56u << 20)); nw = 0;
+    bind_cb(OTHER + 0x1000000, 12, 7, 1080);
+    for (int d = 0; d < 20; d++) { uint64_t a = BASE + (16u << 20) + (uint64_t)(20 + d) * 512u; sh1(0x00C, (uint32_t)a); sh1(0x00D, (uint32_t)(a >> 32)); draw(); }
+    p4_ib_pad_off = nw;
+    for (int i = 0; i < 15; i++) W[nw++] = 0x80000000u;   /* NOP slots overwritten with 5 draws in round 1 */
+    p4_ib = BASE + (56u << 20); uint32_t p4_ib_n = nw;
+
+    W = (uint32_t *)(mem + (55u << 20)); nw = 0;
+    W[nw++] = PKT3(0x3F, 2); W[nw++] = (uint32_t)p4_ib; W[nw++] = (uint32_t)(p4_ib >> 32) & 0xFFFFu; W[nw++] = p4_ib_n;
+    p4_a[3] = BASE + (55u << 20); p4_n[3] = nw;
+}
+static void p4_frame(int ncalls)
+{
+    for (int c = 0; c < ncalls; c++) { void *p = (void *)(uintptr_t)p4_a[c]; uint32_t sz = p4_n[c] * 4u; prof_submit(1, &p, &sz); }
+    prof_flip();
+}
+static void test_p4_fluctuating_and_rounds(void)
+{
+    p4_build();
+    out_path = "@OUT@.p4";
+    g_pst8 = 0; g_pfd = -1; g_pbytes = 0; g_popen_t = 0;
+    g_round = 0; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
+    g_parm = 1;
+    /* Seed 4-frame window with 4 entries, then land on a 2-entry dip frame right as round 0 tries to start */
+    p4_frame(4); p4_frame(4); p4_frame(4); p4_frame(2);
+    rd_cost_us = 2000u;   /* 2 ms per slice: 4 DCBs cannot fit in one 5 ms tick, spanning across a 2-entry dip frame */
+    prof_io_tick("CUSA99999", "01.00", tnow); tnow += 20000;
+    int mutated = 0;
+    for (int step = 0; step < 120 && g_round < 2u; step++) {
+        if (g_round == 1u && !mutated) {
+            W = (uint32_t *)(uintptr_t)p4_ib; nw = p4_ib_pad_off;
+            for (int d = 0; d < 5; d++) draw();   /* ring-buffered IB updated in place from 20 to 25 draws */
+            mutated = 1;
+        }
+        p4_frame((step & 1) ? 2 : 4);
+        prof_io_tick("CUSA99999", "01.00", tnow);
+        tnow += 20000;
+    }
+    rd_cost_us = 0;
+    ASSERT(g_round == 2u && mutated == 1);
+    prof_end("p4 end");
+}
+
 int main(void)
 {
     mem = (uint8_t *)VirtualAlloc((void *)(uintptr_t)BASE, 64u << 20, 0x3000, 0x04);
@@ -298,7 +366,8 @@ int main(void)
     prof_end("test end");
     test_p2_wbuf_and_budget();
     test_p3_decoupled_vout_flips();
-    printf("AUTH1-P1/P2/P3 staging-only parse, 16KB write buffer, <=6ms budget & all flip paths OK; file closed\n");
+    test_p4_fluctuating_and_rounds();
+    printf("AUTH1-P1..P4 staging-only parse, 16KB wbuf, <=6ms budget, all flip paths & fluctuating rounds OK\n");
     return 0;
 }
 """
@@ -410,10 +479,9 @@ def main() -> None:
             kinds.setdefault((c["round"], c["kind"]), []).append(c)
     for rnd in range(3):
         assert len(kinds[(rnd, 0)]) == 3, rnd
+        assert len(kinds[(rnd, 1)]) == 1 and len(kinds[(rnd, 2)]) == 40, rnd   # AUTH1 P4: g_pseen cleared per round
         assert len(kinds.get((rnd, 3), [])) == 32, rnd
         assert all(not (c["flags"] & 1) for c in kinds[(rnd, 0)])
-    assert len(kinds[(0, 1)]) == 1 and len(kinds[(0, 2)]) == 40
-    assert (1, 1) not in kinds and (1, 2) not in kinds
     assert any(s.startswith("HEADER v1") for _, s in pr["text"]) and any(s.startswith("STATS frames") for _, s in pr["text"])
     assert pr["end"] and pr["end"][1] == "test end"
     p1_addrs = {c["addr"] for c in pr["chunks"] if c["addr"] >= 0x0883000000}
@@ -428,7 +496,18 @@ def main() -> None:
     assert len(p2_tgts) == 64, len(p2_tgts)
     assert {(c["call"], c["entry"]) for c in p2_tgts} == {(t, k) for t in (0, 1) for k in range(32)}
     assert sum(1 for _, s in pr2["text"] if s.startswith("TARGET ")) == 2
-    print("P2 parsed: 3 SUBMITS lists of 3 entries, DCB / IB / table / target chunks, P1 mid-unmap PROF_F_CUT valid")
+    pr4 = PR.parse(pathlib.Path(str(prof) + ".p4"))
+    assert not pr4["truncated"] and pr4["end"] and pr4["end"][1] == "p4 end"
+    assert len(pr4["submits"]) == 2 and all(len(s["entries"]) == 4 for s in pr4["submits"]), pr4["submits"]
+    for rnd, exp_draws in ((0, 60), (1, 65)):
+        r_dcb = [c for c in pr4["chunks"] if c["round"] == rnd and c["kind"] == 0]
+        r_ib = [c for c in pr4["chunks"] if c["round"] == rnd and c["kind"] == 1]
+        r_tb = [c for c in pr4["chunks"] if c["round"] == rnd and c["kind"] == 2]
+        assert len(r_dcb) == 4 and len(r_ib) == 1 and len(r_tb) == 40, (rnd, len(r_dcb), len(r_ib), len(r_tb))
+        r_out = host_replay(pr4, rnd, 0)
+        assert f"frame: 4 calls, 4 entries, 1 IBs (0 unreadable), {exp_draws} draws" in r_out, r_out
+        assert "0882000000 16_16  FLOAT 1920x1080" in r_out, r_out
+    print("P2/P4 parsed & replayed: 3 rounds w/ per-round IB+40 tables, fluctuating 4/2 frames -> 60 & 65 draws")
     # Filter out the P1 synthetic DCB at 0x0883000000 before replaying round 0
     pr["chunks"] = [c for c in pr["chunks"] if c["addr"] < 0x0883000000]
     out = host_replay(pr, 0, 0)

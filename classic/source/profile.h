@@ -7,9 +7,9 @@
 //
 // Threads: the game's submit / flip thread only appends (pointer, size) of its submit entries to a list and publishes
 // it at the flip (a few stores per entry, while a capture is armed) and counts per-frame statistics. Every read of
-// game memory for the capture, every parse and every file write is on the IO thread (prof_io_tick), one submit entry
-// per tick, taken from the latest published frame (a round's entries come from consecutive frames). No allocation:
-// a 16 KB static staging buffer, the file is written in pieces. Total cap PROF_CAP.
+// game memory for the capture, every parse (from g_stage only) and every file write is on the IO thread (prof_io_tick)
+// within PROF_BUDGET_US per tick, buffered in 16 KB blocks before sceKernelWrite. No dynamic allocation: 16 KB staging
+// + 16 KB write buffer. Total cap PROF_CAP.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

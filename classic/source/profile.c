@@ -43,9 +43,10 @@ void prof_close(int fd);
 // game thread
 static volatile int g_pon = 1;        // 0 = off (flag) / closed: nothing at all
 static volatile int g_parm = 0;       // a capture wants the entry lists
-static struct { prof_ent_t e[PROF_MAXE]; uint32_t n, calls, cut; uint64_t dw; } g_pc;
+static struct { prof_ent_t e[PROF_MAXE]; uint32_t n, ents, calls, cut; uint64_t dw; } g_pc;
 static struct { volatile uint32_t seq; prof_ent_t e[PROF_MAXE]; uint32_t n, calls, cut, frame; } g_pub;
 static volatile uint32_t g_pframe = 0, g_plk = 0, g_pcont = 0;   // g_plk: submits from several threads (try-lock)
+static volatile uint32_t g_phist[4];                             // recent per-frame entry counts (4-frame window)
 static struct { uint32_t frames, cmin, cmax, emax, hc[64], hdw[32]; uint64_t dwmin, dwmax, dwsum; } g_pst;
 
 void prof_submit(uint32_t count, void *const dcb[], const uint32_t *dcbSz)
@@ -53,6 +54,7 @@ void prof_submit(uint32_t count, void *const dcb[], const uint32_t *dcbSz)
     if (!g_pon || !dcb || !dcbSz) return;
     if (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) { g_pcont++; return; }   // never wait on the game thread
     g_pc.calls++;
+    g_pc.ents += count;
     for (uint32_t i = 0; i < count; i++) {
         g_pc.dw += dcbSz[i] / 4u;
         if (!g_parm) continue;
@@ -70,6 +72,8 @@ void prof_flip(void)
     if (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) { g_pcont++; return; }
     if (g_pc.calls) {   // statistics of this frame
         uint32_t c = g_pc.calls;
+        uint32_t en = g_pc.ents < PROF_MAXE ? g_pc.ents : PROF_MAXE;
+        __atomic_store_n(&g_phist[g_pframe & 3u], en, __ATOMIC_RELAXED);
         if (!g_pst.frames || c < g_pst.cmin) g_pst.cmin = c;
         if (c > g_pst.cmax) g_pst.cmax = c;
         if (g_pc.n > g_pst.emax) g_pst.emax = g_pc.n;
@@ -88,7 +92,7 @@ void prof_flip(void)
         __atomic_add_fetch(&g_pub.seq, 1u, __ATOMIC_ACQ_REL);
     }
     g_pframe++;
-    g_pc.n = 0; g_pc.calls = 0; g_pc.cut = 0; g_pc.dw = 0;
+    g_pc.n = 0; g_pc.ents = 0; g_pc.calls = 0; g_pc.cut = 0; g_pc.dw = 0;
     __atomic_store_n(&g_plk, 0u, __ATOMIC_RELEASE);
 }
 
@@ -105,7 +109,8 @@ static uint32_t g_pqn = 0, g_pqi = 0;
 static uint64_t g_pseen[2048];
 static struct { uint64_t a, bytes; char desc[112]; } g_ptg[PROF_TGT_N];
 static uint32_t g_ptgn = 0;
-static uint32_t g_round = 0, g_next = 0, g_rframe = ~0u, g_lastf = ~0u, g_tdone = 0, g_tblk = 0;
+static uint32_t g_round = 0, g_next = 0, g_rgoal = 0, g_rdcb = 0, g_rmiss = 0;
+static uint32_t g_rframe = ~0u, g_lastf = ~0u, g_tdone = 0, g_tblk = 0;
 static uint32_t g_sh[0x400];          // SH register shadow of the parse (user-data pointers are often split in 2 writes)
 static uint32_t g_stage[4096];        // 16 KB staging
 static uint8_t g_wbuf[PROF_WBUF_SZ];  // 16 KB write buffer before sceKernelWrite
@@ -167,7 +172,7 @@ void prof_target(uint64_t addr, uint64_t bytes, const char *desc)
     g_ptgn++;
 }
 
-static int prof_seen(uint64_t a)   // dedupe of IBs / tables per file
+static int prof_seen(uint64_t a)   // dedupe of IBs / tables per round
 {
     uint32_t h = (uint32_t)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 53);   // 11 bits
     for (int i = 0; i < 32; i++) {
@@ -323,6 +328,8 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         g_pst8 = 1;
         g_wlen = 0;
         g_wflush_t = now;
+        memset(g_pseen, 0, sizeof(g_pseen));
+        g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_tdone = 0; g_tblk = 0;
         prof_raw(PROF_MAGIC, 8);
         char t[160];
         snprintf(t, sizeof(t), "OPEN profile v1 title %s ver %s cap %u MB rounds %u", title, ver && ver[0] ? ver : "?",
@@ -334,33 +341,48 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
     if (g_round >= PROF_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); } return; }
     if (g_pgame < 64u || !g_prd) { g_parm = 0; return; }   // gameplay only (a game-size scan seen)
     g_parm = 1;
-    // the latest published frame
-    uint32_t s1 = __atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE);
-    if (s1 & 1u) return;
-    static prof_ent_t e[PROF_MAXE];
-    uint32_t n = g_pub.n, fr = g_pub.frame, cut = g_pub.cut;
-    if (n > PROF_MAXE) return;
-    memcpy(e, g_pub.e, n * sizeof(prof_ent_t));
-    if (__atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE) != s1 || !n) return;
-    if (fr == g_lastf) return;   // one step per new frame
-    g_lastf = fr;
-    if (g_next == 0 && g_pqn == 0 && g_tdone == 0 && g_tblk == 0) {   // a round starts: the entry list of this frame
+    if (g_rgoal == 0 || g_next < g_rgoal) {   // latest published frame for round start / DCB capture
+        uint32_t s1 = __atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) return;
+        static prof_ent_t e[PROF_MAXE];
+        uint32_t n = g_pub.n, fr = g_pub.frame, cut = g_pub.cut;
+        if (n > PROF_MAXE) return;
+        memcpy(e, g_pub.e, n * sizeof(prof_ent_t));
+        if (__atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE) != s1 || !n) return;
+        if (fr == g_lastf) return;
+        g_lastf = fr;
+        uint32_t wmax = n;
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t hk = __atomic_load_n(&g_phist[k], __ATOMIC_RELAXED);
+            if (hk > wmax) wmax = hk;
+        }
+        if (g_rgoal == 0) {   // wait up to 3 frames if this frame dipped below recent max
+            if (n < wmax && ++g_rmiss < 4u) return;
+            g_rmiss = 0;
+            g_rgoal = n;
+            g_rdcb = 0;
+            g_rframe = fr;
+            uint32_t len = 16u + n * 16u;
+            if (!prof_room(len)) { prof_end("cap reached"); return; }
+            prof_rec(PROF_R_SUBMITS, len);
+            uint32_t hd[4] = { g_round, fr, n, cut };
+            prof_raw(hd, 16);
+            prof_raw(e, n * 16u);
+            memset(g_sh, 0, sizeof(g_sh));
+        }
         g_rframe = fr;
-        uint32_t len = 16u + n * 16u;
-        if (!prof_room(len)) { prof_end("cap reached"); return; }
-        prof_rec(PROF_R_SUBMITS, len);
-        uint32_t hd[4] = { g_round, fr, n, cut };
-        prof_raw(hd, 16);
-        prof_raw(e, n * 16u);
-        memset(g_sh, 0, sizeof(g_sh));
-    }
-    g_rframe = fr;
-    if (g_pqi == 0 && g_tdone == 0 && g_tblk == 0 && g_next < n) {   // one submit entry of this frame
-        if (prof_now() - t0 >= PROF_BUDGET_US) return;
-        const prof_ent_t *x = &e[g_next];
-        prof_copy(x->a, x->bytes / 4u, PROF_K_DCB, x->call, x->entry, 0);
-        g_next++;
-        return;
+        if (n > g_rgoal) g_rgoal = n;
+        if (n <= g_next) {
+            if (++g_rmiss < 8u) return;
+            g_rgoal = g_next;
+        } else {
+            g_rmiss = 0;
+            while (g_next < n && prof_now() - t0 < PROF_BUDGET_US) {
+                const prof_ent_t *x = &e[g_next++];
+                if (prof_copy(x->a, x->bytes / 4u, PROF_K_DCB, x->call, x->entry, 0)) g_rdcb++;
+            }
+            if (g_next < g_rgoal) return;
+        }
     }
     while (g_pqi < g_pqn && prof_now() - t0 < PROF_BUDGET_US) {   // IBs and tables within shared tick budget
         uint32_t i = g_pqi++;
@@ -382,9 +404,10 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
     }
     if (g_tdone < g_ptgn) return;
     char s[96];
-    snprintf(s, sizeof(s), "ROUND %u done: %u entries, %u IBs / tables, %u targets, %u bytes so far", g_round, n, g_pqn,
-             g_ptgn, g_pbytes);
+    snprintf(s, sizeof(s), "ROUND %u done: %u entries, %u IBs / tables, %u targets, %u bytes so far", g_round, g_rdcb,
+             g_pqn, g_ptgn, g_pbytes);
     prof_text(s);
-    g_round++; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_tblk = 0;
+    memset(g_pseen, 0, sizeof(g_pseen));
+    g_round++; g_next = 0; g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_tblk = 0;
     if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); }
 }
