@@ -552,7 +552,7 @@ SPEED3_BASE = "8587523"  # work-gvcal-f4x f4x (prx 85875236-fb), before work-spe
 # buffer, the higher-occupancy schedule) and their variants; tools/pcnet_port/wide_check.py and f1q_check.py prove the
 # same bits (test_gv_pcw part C runs wide_check against d092dc3)
 SPEED3_PASSES = ("pc_cell", "pc_feat", "pc_out", "pc_vcopy", "pc_out_720", "pc_feat_y", "pc_out_y", "pc_out_720_y",
-                 "gmv_splat", "gmv_splat_w", "pc_d2", "depth_near")
+                 "gmv_splat", "gmv_splat_w", "pc_d2", "depth_near", "gmv_resolve")
 
 
 def speed3_delta(plan_cur: str, sh_cur: dict) -> tuple:

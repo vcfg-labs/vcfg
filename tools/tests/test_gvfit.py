@@ -584,8 +584,10 @@ def part_d() -> None:
     assert int(re.search(r"#define CV_GMV_STATS_BYTES (\d+)u", plan).group(1)) == 4 * floats == 3072
     assert "('gmv_stats',64*48)" in bld
     assert f"b1 = k.op('add', base, {b1})" in gmv and f"b2 = k.op('add', base, {b2})" in gmv
-    assert "own = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]" in gmv
-    assert gmv.index("own = [_ldf(") < gmv.index("k.store_vector('corrected_flow', i, [ax, ay, bx, by])")
+    # speed3: the own flow is loaded only in the 64 sample cells (own_l under on_grid, phi own), still before the store
+    assert "own_l = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]" in gmv
+    assert "k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')" in gmv
+    assert gmv.index("own_l = [_ldf(") < gmv.index("k.store_vector('corrected_flow', i, [ax, ay, bx, by])")
     print("D static: canvas hook in the shadow of a wide target, gmv_stats 3 x 64 x 4 floats (block 1 at 256, block 2 "
           "at 512), own flow read before gmv_resolve overwrites it, GV_FIT on in the plugin, drop limit + fit decodes")
 

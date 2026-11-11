@@ -211,7 +211,19 @@ def gmv_resolve(k, s):
     # the cell's own flow before this pass overwrites it (gmv_stats blocks 1-2 for gvfit): in the shadow the net order
     # wrote it for screen_gather; in mv order it is the previous frame's game flow (the CPU uses it only in the shadow)
     cf = k.vd('corrected_flow')
-    own = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]
+    # speed3: only the 64 sample cells read it (2 MB of loads per frame before), still before the store below
+    rx, ry = k.op('sub', x, 7), k.op('sub', y, 5)
+    sx, sy = k.op('udiv', rx, 59), k.op('udiv', ry, 33)
+    on_grid = k.op('and', k.compare('eq', k.op('urem', rx, 59), 0), k.compare('eq', k.op('urem', ry, 33), 0), 'i1')
+    on_grid = k.op('and', on_grid, k.op('and', k.compare('ult', rx, 8 * 59), k.compare('ult', ry, 8 * 33), 'i1'), 'i1')
+    k.e('  br label %own_pre')
+    k.e('own_pre:')
+    k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')
+    k.e('own_ld:')
+    own_l = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]
+    k.e('  br label %own_done')
+    k.e('own_done:')
+    own = [k.v(f'phi float [{v},%own_ld],[0.0,%own_pre]') for v in own_l]
     pax, pay = k.fa(k.cf(x), ax), k.fa(k.cf(y), ay)
     pbx, pby = k.fa(k.cf(x), bx), k.fa(k.cf(y), by)
 
@@ -239,10 +251,6 @@ def gmv_resolve(k, s):
         la = k.gray([k.channel(aa, c) for c in range(3)])
         k.store_vector('edge_guide4', i, [la, k.channel(bb, 3), m, f(0)])
     # photometric check on 64 fixed cells (x = 7 + 59 j, y = 5 + 33 j, as canvas_depth_plausible)
-    rx, ry = k.op('sub', x, 7), k.op('sub', y, 5)
-    sx, sy = k.op('udiv', rx, 59), k.op('udiv', ry, 33)
-    on_grid = k.op('and', k.compare('eq', k.op('urem', rx, 59), 0), k.compare('eq', k.op('urem', ry, 33), 0), 'i1')
-    on_grid = k.op('and', on_grid, k.op('and', k.compare('ult', rx, 8 * 59), k.compare('ult', ry, 8 * 33), 'i1'), 'i1')
     k.e(f'  br i1 {on_grid},label %stat,label %exit')
     k.e('stat:')
 

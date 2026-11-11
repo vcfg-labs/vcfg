@@ -153,6 +153,9 @@ class Kernels:
             self.run(n)
             if n.startswith('gmv_splat'):
                 out['gmv_vec'] = self.view(vo, '<u4', QH * QW * 2).copy()
+            if n == 'gmv_resolve':   # speed3: the photometric check / gvfit blocks and the mask too
+                out['gmv_stats'] = self.view(self.d['CV_GMV_STATS_OFFSET'], '<u4', self.d['CV_GMV_STATS_BYTES'] // 4).copy()
+                out['gmv_mask'] = self.view(self.d['CV_GMV_MASK_OFFSET'], '<u4', QH * QW).copy()
             if n == 'pc_nbr':
                 out['cellstat'] = self.view(pc['cellstat'][0], '<u4', QH * QW * 4).copy()
                 out['nbr'] = self.view(pc['nbr'][0], '<u2', QH * QW * 4).copy()
@@ -275,6 +278,7 @@ def main():
         ref = decoded_field(raw, *dec)
         s = KN.frame(sc, ref, 1., f1q)
         dd = diff(w, s)
+        dd.pop('gmv_stats', None)   # gvfit block 1 holds the raw (undecoded) texel value: differs by design here
         # vprev of the wide run == FP16(4 x gmv_splat_w's D) where gmv_splat_w has a vector (D != 0 or the decode is 0)
         D = w['gmv_vec'].view(np.float32).reshape(QH, QW, 2)
         vp = w['vprev'].view(np.float16).reshape(QH, QW, 2).astype(np.float32)

@@ -486,7 +486,7 @@ def build(args):
         order=[['-enable-misched=0'],[]] if step['kind']=='conv' else [[],['-enable-misched=0']]
         # speed3: the pcnet passes take the other schedule when it gives the pass more waves per SIMD (VGPR
         # granule 4, 256 per lane: pc_out 56 -> 48 VGPRs = 4 -> 5 waves); same instructions, only their order
-        best=step['name'].startswith('pc_')
+        best=step['name'].startswith('pc_') or step['name']=='gmv_resolve'
         pick=None
         for flags in order:
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
