@@ -195,7 +195,9 @@ def part_gv():
     funcs = (between(GV, "static int list_has_title(", "// the classic profile of the title (state accepted, 16_16) into g_gvwc") +
              fn(GV, "mv_score") + fn(GV, "mv_collect") +
              between(GV, "// ---- gv_wide: IO thread", "// ---- gv_wide end") + fn(GV, "mvfg_pick"))
-    body = GV_MAIN.replace("@@DECLS@@", decls).replace("@@PSTRUCT@@", pstruct).replace("@@FUNCS@@", funcs)
+    vn = ("#include \"vnotify.h\"   /* work-notify: gv.c queues events */\n"
+          "void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)k; (void)a; (void)b; }\n")
+    body = GV_MAIN.replace("@@DECLS@@", vn + decls).replace("@@PSTRUCT@@", pstruct).replace("@@FUNCS@@", funcs)
     print(run_c("fam_gv", body).strip())
 
 
