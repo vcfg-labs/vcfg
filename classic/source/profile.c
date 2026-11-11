@@ -235,7 +235,8 @@ static void prof_parse_chunk(prof_pstate_t *ps, const uint32_t *p, uint32_t n, u
     }
 }
 
-// copy ndw dwords at a into a CHUNK record via <= 16 KB slices; g_prd checked right before each slice, parsed from g_stage
+// copy ndw dwords at a into a CHUNK record via <= 16 KB slices; g_prd checked right before each slice, parsed from g_stage.
+// Flags: PROF_F_CHANGED if a g_prd-guarded post-slice sample differs from g_stage; PROF_F_CUT if capped or unmapped mid-copy
 static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t entry, int depth)
 {
     if (!g_prd || !ndw || (a & 3u)) return 0;
@@ -266,12 +267,29 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
             }
         }
         if (!cut_mid) {
-            if (kind == PROF_K_DCB || kind == PROF_K_IB)
-                prof_parse_chunk(&ps, g_stage, n, ndw - o - n);
-            else if (kind == PROF_K_TABLE && depth < 2 && o == 0) {   // one level of nested tables (EUD) from g_stage
-                for (uint32_t k = 0; k + 1u < n && k + 1u < 32u; k += 2u) {
-                    uint64_t ta = (uint64_t)g_stage[k] | ((uint64_t)g_stage[k + 1u] << 32);
-                    if (!(ta & 7u) && ta >= 0x100000ull && ta < (1ull << 47)) prof_push(ta, PROF_TBL_DW, PROF_K_TABLE, 2);
+#ifdef PROF_HOST
+            { extern void prof_host_mid(void); prof_host_mid(); }   // test hook: rewrite or unmap between copy and check
+#endif
+            if (!(flags & PROF_F_CHANGED)) {
+                if (!g_prd(src + o, (size_t)n * 4u))
+                    flags |= PROF_F_CHANGED;
+                else {
+                    const volatile uint32_t *vsrc = (const volatile uint32_t *)(src + o);
+                    uint32_t step = n > 16u ? (n + 15u) / 16u : 1u;
+                    for (uint32_t k = 0; k < n; k += step)
+                        if (vsrc[k] != g_stage[k]) { flags |= PROF_F_CHANGED; break; }
+                    if (!(flags & PROF_F_CHANGED) && vsrc[n - 1u] != g_stage[n - 1u])
+                        flags |= PROF_F_CHANGED;
+                }
+            }
+            if (!(flags & PROF_F_CHANGED)) {
+                if (kind == PROF_K_DCB || kind == PROF_K_IB)
+                    prof_parse_chunk(&ps, g_stage, n, ndw - o - n);
+                else if (kind == PROF_K_TABLE && depth < 2 && o == 0) {   // one level of nested tables (EUD) from g_stage
+                    for (uint32_t k = 0; k + 1u < n && k + 1u < 32u; k += 2u) {
+                        uint64_t ta = (uint64_t)g_stage[k] | ((uint64_t)g_stage[k + 1u] << 32);
+                        if (!(ta & 7u) && ta >= 0x100000ull && ta < (1ull << 47)) prof_push(ta, PROF_TBL_DW, PROF_K_TABLE, 2);
+                    }
                 }
             }
         }
