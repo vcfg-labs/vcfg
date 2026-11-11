@@ -154,7 +154,16 @@ def part_a() -> None:
     for p in ("pc_cell", "pc_feat", "pc_out", "pc_vcopy"):
         body = tgw.between(pc, f"def {p}(k, s):", "\n\n\n")
         assert "_setup(k, s, vel=True)" in body, p
-    assert pc.count("k.desc(s['gtable'] + 32, 8)") == 2 and pc.count("_img_load(k, t, ") == 3   # def + std + wide
+    # _vel: def + std + wide; speed4 _vel_n (pc_cell, several pixels under one F4 branch): plain + wide + std
+    assert pc.count("k.desc(s['gtable'] + 32, 8)") == 3 and pc.count("_img_load(k, t, ") == 6
+    for fn in ("_vel", "_vel_n"):
+        vb = tgw.between(pc, f"def {fn}(k, s, ", "\n\n\n")
+        assert "_texel(k, w, px, py)" in vb and "_clean1(k, k.fa(k.fm(k.channel(" in vb, fn
+        assert "_clean(k, k.channel(c, 0), scale)" in vb, fn
+    rest = pc
+    for fn in ("_vel", "_vel_n"):
+        rest = rest.replace(tgw.between(pc, f"def {fn}(k, s, ", "\n\n\n"), "")
+    assert rest.count("k.desc(s['gtable'] + 32, 8)") == 0, "the velocity T# is read only in _vel / _vel_n"
     print("pcw static: default pcnet with the decode, '0' = guard in pcmode, vprev dropped only then, flag re-read with "
           "f1q, ptable flags.z/.w only for cv_mv_wide, every pcnet vector read through _vel")
 
