@@ -77,6 +77,20 @@ uint32_t gvfit_usable(const float *st, uint64_t *mask)
     return n;
 }
 
+void gvfit_why(const float *st, uint32_t c[5])
+{
+    for (uint32_t j = 0; j < GVF_CELLS; j++) {
+        float e0 = st[4u * j + 1u];
+        const float *p = st + GVF_B1 + 4u * j;
+        float eo = st[GVF_B2 + 4u * j];
+        if (!finite_(e0) || !finite_(eo) || !finite_(p[0]) || !finite_(p[1]) || !finite_(p[2]) || !finite_(p[3])) c[0]++;
+        else if (fabs_(p[0]) > GVF_FMAX || fabs_(p[1]) > GVF_FMAX || fabs_(p[2]) > GVF_RAWMAX || fabs_(p[3]) > GVF_RAWMAX) c[1]++;
+        else if (!(e0 >= GVF_E0_MIN)) c[2]++;
+        else if (!(eo <= GVF_EOWN_K * e0)) c[3]++;
+        else c[4]++;
+    }
+}
+
 // k-th smallest of a[0..n) (quickselect, in place)
 static float kth(float *a, uint32_t n, uint32_t k)
 {

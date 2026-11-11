@@ -39,6 +39,10 @@ typedef struct {
 void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh);
 // usable cells of one gmv_stats frame (bit i = cell i); returns their number
 uint32_t gvfit_usable(const float *st, uint64_t *mask);
+// why the cells of one gmv_stats frame are (not) usable, the same tests in the same order as gvfit_usable (log only,
+// f1x): c[0] not finite, c[1] |own flow| > 160 px or |raw| > 1e6, c[2] still (e0 < 0.02), c[3] the own flow does not
+// explain the cell (eown > 0.5 e0), c[4] usable; adds to c
+void gvfit_why(const float *st, uint32_t c[5]);
 // one frame of gmv_stats (GVF_STATS_FLOATS floats). 1 = a new decision in *out (once; again only after
 // gvfit_exclude), 0 = none
 int gvfit_add(gvfit_t *f, const float *st, gvw_dec_t *out);
