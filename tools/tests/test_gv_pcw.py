@@ -77,6 +77,27 @@ int main(void) {
         if (ph==2u) CHECK(seen>=4u);   /* pcw 1: pcnet on the wide target again */
     }
     CHECK(seen>=10u && mvfg_invalid_calls==0);
+    /* R-GW2: pc-lite (no gather) on a gv_wide target: the native frame (return 0) as without vectors, not a cold copy
+       of B every frame; a standard target and pcw '1' still build */
+    g_cv_lite=3; g_cv_flex=0; g_cv_720=0; g_pre_work_sz=CV_PCL_POOL_HY; cv_initialized_pool=0;
+    for (unsigned ph=0;ph<4u;ph++) {
+        wide_tgt = ph==1u || ph==2u;
+        if (ph>=2u) {
+            flags_have=1; flags_n=3; flags_file[0]=1; flags_file[1]=0; flags_file[2]=1;
+            pcl_file_word = ph==2u ? "1" : "x";
+            simulated_us+=3000000u; canvas_flags_io(); flags_have=0;
+            CHECK(cv_pcw==(ph==2u ? 1u : 0u));
+        }
+        for (unsigned f=0;f<3u;f++,seq++) {
+            good_stats();
+            n=canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
+            if (ph==1u) { CHECK(n==0 && cv_mv_prev==0 && cv_pc_vseq==0); continue; }
+            CHECK(n);
+            finish(seq,0.f);
+        }
+    }
+    g_cv_lite=0; g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0;
+    printf("canvas pcw pc-lite: gv_wide target -> native frame (no cold copy of B), standard / pcw 1 build\n");
     printf("canvas pcw: standard target pcnet as before, gv_wide target gather + decode and no vprev, pcw 1 = old, "
            "no stale vprev after a wide frame (%u pcnet frames)\n", seen);
     return 0;
@@ -93,6 +114,10 @@ def part_a() -> None:
     io = tgw.between(live, "static void canvas_flags_io(void)", "#if CV_PC\n/* the net flag")
     assert io.index('"/data/bb_probe/f1q"') < io.index('"/data/bb_probe/pcw"'), "pcw re-read with gmv_flags / f1q (2 s)"
     assert "CANVAS: gv_wide target: pcnet off, gmv gather (decode" in live and "cv_pcw_glogged = (uint32_t)wguard;" in live
+    # R-GW2: the log not for the shadow's hypothesis, no 'no A' count on guarded frames, pc-lite native frame
+    assert "if (!shadow && (uint32_t)wguard != cv_pcw_glogged)" in live
+    assert "else if ((fl & 16u) && !shadow && !wguard) cv_pcn_noa++;" in live
+    assert "& 16u) || wguard) {   /* no vectors, the net off, gv_wide */" in live
     # cv_mv_wide: reset every frame before the target read, set only in mv mode
     b = tgw.between(live, "    int pcmode = 0;", "int vok =")
     assert b.index("cv_mv_wide = 0;") < b.index("gv_mvfg_target(") < b.index("cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);")
@@ -105,6 +130,9 @@ def part_b() -> None:
     import test_canvas_runtime as tcr
     pre = tgw.between(text, "pre=r'''", "'''\n    checks=")[len("pre=r'''"):]
     head = tgw.CANVAS_MAIN[:tgw.CANVAS_MAIN.index("int main(void) {")]
+    old = "static size_t cv_pool_need(void) { return CV_POOL_BYTES; }"
+    assert head.count(old) == 1
+    head = head.replace(old, "static size_t cv_pool_need(void) { return g_cv_lite == 3 ? CV_PCL_POOL_HY : CV_POOL_BYTES; }")
     code = tcr.macro('PKT3') + pre + tcr.DESC[tcr.DESC.index('static inline void make_t_ex'):
                                                tcr.DESC.index('static inline void fill_pcopy8_table')]
     code += tcr.macro('PASS_BARRIER') + tcr.macro('SET_PASS') + head + MAIN

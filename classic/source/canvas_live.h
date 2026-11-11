@@ -1006,6 +1006,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_MV_FG
     int pcmode = 0;
+    int wguard = 0;   /* gw2: gv_wide target -> no pcnet, the gather (decode); no vprev for the next frame; pc-lite: native */
     uint32_t mvmode = 0, mbytes = 0, mgen = 0;
     uint64_t maddr = 0;
     float mscale = 1.f;
@@ -1051,10 +1052,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         {
             uint32_t fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
             int vok = !cold && cv_pc_vseq && cv_pc_vseq + 1u == seq && cv_pc_vgen == mgen;
-            int wguard = 0;   /* gw2: gv_wide target -> no pcnet, the gather (decode); no vprev for the next frame */
 #ifdef CV_PCW
             wguard = cv_mv_wide && !__atomic_load_n(&cv_pcw, __ATOMIC_ACQUIRE);
-            if ((uint32_t)wguard != cv_pcw_glogged) {
+            if (!shadow && (uint32_t)wguard != cv_pcw_glogged) {   /* not for the shadow's hypothesis */
                 float *wd4 = (float *)(t + CV_GWIDE / 4u);
                 if (wguard)
                     lg("CANVAS: gv_wide target: pcnet off, gmv gather (decode x %.4f * raw %+.4f, y %.4f * raw %+.4f)\n",
@@ -1076,7 +1076,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + pb[0], pb[1]);
             }
             if (pcmode) cv_pcn_used++;
-            else if ((fl & 16u) && !shadow) cv_pcn_noa++;
+            else if ((fl & 16u) && !shadow && !wguard) cv_pcn_noa++;
             if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {
                 lg("CANVAS: pcnet vq %s (net flag %u, A vectors %s, depth A %s) seq=%u\n", pcmode ? "on" : "off",
                    (fl >> 4) & 1u, vok ? "valid" : "not valid", zuse ? "valid" : "not valid", seq);
@@ -1113,7 +1113,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_PC
     if (g_cv_lite >= 3) {   /* pc-lite: the net order only */
-        if (!mvmode || !(__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u)) {   /* no vectors, or the net off */
+        if (!mvmode || !(__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u) || wguard) {   /* no vectors, the net off, gv_wide */
             cv_mv_prev = 0;
             if (seq % CV_WINDOW == 0) lg("CANVAS: pc-lite: no game vectors this frame (depth %u): no generated frame\n", zread);
             return 0;
