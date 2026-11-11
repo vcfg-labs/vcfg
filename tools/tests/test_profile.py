@@ -59,18 +59,45 @@ int prof_flag_read(char *b, int cap) { (void)b; (void)cap; return -1; }
 static FILE *fo;
 static const char *out_path = "@OUT@";
 static uint32_t wr_calls = 0, wr_non16k = 0, last_u32 = 0;
-static size_t wr_bytes = 0;
-int prof_open_file(const char *path, const char *old) { (void)path; (void)old; fo = fopen(out_path, "wb"); return fo ? 3 : -1; }
+static size_t wr_bytes = 0, cap_len = 0;
+static uint8_t cap_buf[512u << 10];
+int prof_open_file(const char *path, const char *old) { (void)path; (void)old; cap_len = 0; fo = fopen(out_path, "wb"); return fo ? 3 : -1; }
 int prof_write(int fd, const void *p, size_t n)
 {
     (void)fd;
     wr_calls++;
     if (n != 16384u) wr_non16k++;
     wr_bytes += n;
+    if (cap_len + n <= sizeof(cap_buf)) { memcpy(cap_buf + cap_len, p, n); cap_len += n; }
     if (n >= 4u) memcpy(&last_u32, (const uint8_t *)p + n - 4u, 4u);
     return (int)fwrite(p, 1, n, fo);
 }
 void prof_close(int fd) { (void)fd; if (fo) fclose(fo); fo = 0; }
+
+static uint32_t chunk_flags_at(uint64_t want_a, uint32_t *out_ndw)
+{
+    prof_flush();
+    ASSERT(cap_len >= 8u && memcmp(cap_buf, "VCFGPRF1", 8) == 0);
+    size_t p = 8u;
+    while (p + 8u <= cap_len) {
+        uint32_t typ = 0, ln = 0;
+        memcpy(&typ, cap_buf + p, 4u);
+        memcpy(&ln, cap_buf + p + 4u, 4u);
+        p += 8u;
+        ASSERT(p + ln <= cap_len);
+        if (typ == 3u && ln >= 32u) {
+            uint64_t ca = 0; uint32_t ndw = 0, fl = 0;
+            memcpy(&ca, cap_buf + p, 8u);
+            memcpy(&ndw, cap_buf + p + 24u, 4u);
+            ASSERT(28u + ndw * 4u + 4u == ln);
+            memcpy(&fl, cap_buf + p + 28u + ndw * 4u, 4u);
+            if (ca == want_a) { if (out_ndw) *out_ndw = ndw; return fl; }
+        }
+        p += ln;
+    }
+    ASSERT(0 && "chunk not found");
+    return 0;
+}
 
 #define BASE 0x0880000000ull
 static uint8_t *mem;
@@ -79,7 +106,8 @@ static uint32_t rd_cost_us = 0;
 static int p1_guard = 0;
 static void *p1_prev = 0;
 static size_t p1_prev_sz = 0;
-static uint64_t p1_fail_at = 0;
+static uint64_t p1_fail_at = 0, p1_fail_end = 0;
+static uint32_t p1_fail_hit = 0, p1_after_fail = 0;
 static int r1_mode = 0;
 static uint32_t r1_slice = 0;
 static uint64_t r1_target_a = 0;
@@ -111,9 +139,13 @@ static int rd(const void *p, size_t n)
             host_noaccess(p1_prev, p1_prev_sz);
             p1_prev = 0;
         }
-        if (p1_fail_at && a == p1_fail_at) {
-            host_noaccess((void *)(uintptr_t)a, 16384u);
-            return 0;
+        if (p1_fail_at) {
+            if (p1_fail_hit && a > p1_fail_at && a < p1_fail_end) p1_after_fail++;
+            if (a == p1_fail_at) {
+                p1_fail_hit++;
+                host_noaccess((void *)(uintptr_t)a, 16384u);
+                return 0;
+            }
         }
         p1_prev = pg;
         p1_prev_sz = 16384u;
@@ -221,19 +253,25 @@ static void test_p1_stage_only(void)
     host_readwrite((void *)(uintptr_t)s0, 128u << 10);
     ASSERT(g_round == 1u && rd_max <= 16384u);
 
-    /* Mid-buffer unmap on 2nd 16 KB slice: sets PROF_F_CUT (flag 2), never touches unmapped tail, keeps framing valid */
+    /* AUTH1b R2: 3-slice (48 KB) DCB with middle 16 KB slice unmapped -> PROF_F_CUT, zeroed tail, no slice-2 read/parse */
     uint64_t m0 = BASE + (50u << 20);
     uint64_t m1 = m0 + 16384ull;
     uint32_t *md = (uint32_t *)(uintptr_t)m0;
-    for (uint32_t i = 0; i < 8192u; i++) md[i] = 0x80000000u;
+    for (uint32_t i = 0; i < 12288u; i++) md[i] = 0x80000000u;
+    md[8192] = PKT3(0x3F, 2); md[8193] = (uint32_t)ib2_a; md[8194] = (uint32_t)(ib2_a >> 32) & 0xFFFFu; md[8195] = 16u;
+    memset(g_pseen, 0, sizeof(g_pseen));
     g_pst8 = 1; g_round = 0; g_next = 0; g_pqn = g_pqi = 0; g_parm = 1;
-    p1_prev = 0; p1_fail_at = m1; p1_guard = 1;
-    void *mp = (void *)(uintptr_t)m0;
-    prof_submit(1, &mp, &dsz);
+    p1_prev = 0; p1_fail_at = m1; p1_fail_end = m0 + 49152ull; p1_fail_hit = 0; p1_after_fail = 0; p1_guard = 1;
+    void *mp = (void *)(uintptr_t)m0; uint32_t msz = 12288u * 4u;
+    prof_submit(1, &mp, &msz);
     prof_flip();
     prof_io_tick("CUSA99999", "01.00", tnow); tnow += 33333;
-    p1_guard = 0; p1_prev = 0; p1_fail_at = 0;
+    p1_guard = 0; p1_prev = 0; p1_fail_at = 0; p1_fail_end = 0;
     host_readwrite((void *)(uintptr_t)m0, 64u << 10);
+    uint32_t cut_ndw = 0;
+    uint32_t cut_flags = chunk_flags_at(m0, &cut_ndw);
+    ASSERT(g_round == 1u && p1_fail_hit == 1u && p1_after_fail == 0u && g_pqn == 0u);
+    ASSERT(cut_ndw == 12288u && cut_flags == PROF_F_CUT);
 }
 
 /* AUTH1 P2: 16 KB write buffer, g_tdone + block index progression, <= 6 ms unified tick budget incl. targets */
@@ -563,8 +601,9 @@ def main() -> None:
     assert pr["end"] and pr["end"][1] == "test end"
     p1_addrs = {c["addr"] for c in pr["chunks"] if c["addr"] >= 0x0883000000}
     assert {0x0883000000, 0x0883008000, 0x088300C000, 0x0883010000}.issubset(p1_addrs), p1_addrs
-    p1_cut = [c for c in pr["chunks"] if c["addr"] == 0x0883200000 and c["ndw"] == 8192]
-    assert p1_cut and (p1_cut[0]["flags"] & 2), "mid-copy unmap must set PROF_F_CUT and preserve framing"
+    p1_cut = [c for c in pr["chunks"] if c["addr"] == 0x0883200000]
+    assert len(p1_cut) == 1 and p1_cut[0]["ndw"] == 12288 and p1_cut[0]["flags"] == 2
+    assert p1_cut[0]["data"][:16384] == b"\x00\x00\x00\x80" * 4096 and p1_cut[0]["data"][16384:] == b"\x00" * 32768
     check_p1_static()
     check_p3_flip_paths()
     pr2 = PR.parse(pathlib.Path(str(prof) + ".p2"))
