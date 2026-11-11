@@ -461,20 +461,35 @@ def u(v: str) -> int:
     return int(v.rstrip("u"), 0)
 
 
+F1Q_PASSES = ("gmv_splat", "pc_vcopy")     # F1q: vector at the nearest depth sample (REPORT_F1Q)
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
     for name, words in sh_old.items():
-        assert sh_new.get(name) == words, f"shader {name} changed"
+        assert name in F1Q_PASSES or sh_new.get(name) == words, f"shader {name} changed"
     assert set(sh_new) - set(sh_old) == {"gmv_splat_w"}, set(sh_new) - set(sh_old)
     do, dn = defines(plan_old), defines(plan_new)
     for k, v in do.items():
         if k != "CV_CODE_ALL_BYTES":
             assert dn.get(k) == v, f"{k}: {v} -> {dn.get(k)}"
-    assert set(dn) - set(do) == {"CV_GWIDE", "CV_W_COUNT"}, set(dn) - set(do)
-    for b in ("static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[]",
-              "static const struct { uint32_t offset, bytes; } cv_buffer[]", "static const uint8_t cv_mv_order[]",
+    assert set(dn) - set(do) == {"CV_GWIDE", "CV_W_COUNT", "CV_F1Q"}, set(dn) - set(do)
+    # F1q (work-f1q): gmv_splat / pc_vcopy grew; the passes after them keep everything but the code offset
+    var = r'\{ "(\w+)", cv_\w+, (\d+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, (\d+)u, (\d+)u, (\d+)u(.*?)\}'
+    po = re.findall(var, block(plan_old, "cv_pass[]"))
+    pn = re.findall(var, block(plan_new, "cv_pass[]"))
+    assert [x[0] for x in po] == [x[0] for x in pn]
+    f1q, shift = 0, 0
+    for a, b in zip(po, pn):
+        assert int(b[6]) - int(a[6]) == shift, (a, b, shift)
+        if a[0] in F1Q_PASSES:
+            assert a[4:6] == b[4:6], (a, b)
+            f1q += int(b[1]) - int(a[1]); shift = f1q
+        else:
+            assert a[1:6] == b[1:6] and a[7] == b[7], (a, b)
+    for b in ("static const struct { uint32_t offset, bytes; } cv_buffer[]", "static const uint8_t cv_mv_order[]",
               "static const uint8_t cv_pc_order[]", "static const struct { uint32_t offset, bytes; } cv_buffer_pcl[]",
               "static const uint32_t cv_pc_buf[][2]", "static const uint32_t cv_pc_buf_pcl[][2]"):
         assert block(plan_old, b) == block(plan_new, b), b
@@ -486,14 +501,14 @@ def part_d_static() -> int:
     wbytes, woff = int(w[0][1]), int(w[0][6])
     assert len(vo) == len(vn) and vo
     for a, b in zip(vo, vn):
-        assert a[:6] == b[:6] and a[7] == b[7] and int(b[6]) - int(a[6]) == wbytes, (a, b)
+        assert a[:6] == b[:6] and a[7] == b[7] and int(b[6]) - int(a[6]) == wbytes + f1q, (a, b)
     main_end = max(int(x[6]) + int(x[1]) for x in re.findall(var, block(plan_new, "cv_pass[]")))
     assert woff == main_end, (woff, main_end)                       # right after the main code
     region = u(dn["CV_DEPTH_A_OFFSET"]) - u(dn["CV_CODE_OFFSET"])
     assert woff + wbytes <= region, (woff, wbytes, region)          # the full canvas code region has room for it
     r64 = lambda x: (x + 0xFFFF) & ~0xFFFF
     ca_o, ca_n, hy = u(do["CV_CODE_ALL_BYTES"]), u(dn["CV_CODE_ALL_BYTES"]), u(dn["CV_CODE_HY_BYTES"])
-    assert ca_n == ca_o + wbytes and r64(ca_n) == r64(ca_o) and r64(ca_n + hy) == r64(ca_o + hy)
+    assert ca_n == ca_o + wbytes + f1q and r64(ca_n) == r64(ca_o) and r64(ca_n + hy) == r64(ca_o + hy)
     assert u(dn["CV_GWIDE"]) == u(dn["CV_GFLAGS2"]) + 16 and u(dn["CV_GWIDE"]) + 16 <= u(dn["CV_PTABLE"])
     print(f"canvas plan / shaders: {len(sh_old)} binaries and all values of {BASE} unchanged; gmv_splat_w {wbytes} bytes at "
           f"{woff} (region {region}); flex / pc-lite code sizes equal after rounding")
