@@ -8,6 +8,7 @@
 #include "gv.h"
 #include "pm4scan.h"
 #include "vnotify.h"   // on-screen notifications: queued here, sent by main.c io_thread
+#include "scanlog.h"   // scan log: queued here, written by main.c io_thread
 #include "gvcal.h"
 #include "gvwide.h"
 #include "title_families.h"   // regional families: flag lists, profiles
@@ -2765,6 +2766,23 @@ static void mv_pick(void)
     }
 }
 
+// scan log (work-notify): every piece of every scan, where it stopped and why, and the last structure change
+static void walk_slog(const pm4_resume_t *rs)
+{
+    static const char *ab[] = { "end", "budget", "size", "bad packet", "unreadable IB", "resync (frame changed)", "?" };
+    for (uint32_t k = 0; k < rs->npiece; k++) {
+        const pm4_piece_t *q = &rs->piece[k];
+        int a = q->abort >= 0 && q->abort <= 5 ? q->abort : 6;
+        slog_printf("WALK scan %u piece %u: events %u..%u (+%u draws), pass %u, anchor call %u (%u calls not read), "
+                    "%u calls walked, %u dw, %u us, stop: %s", P.scans, k + 1u, q->ev0, q->ev1, q->d1 - q->d0, q->pass,
+                    q->call, q->skipped, q->calls, q->dw, q->us, ab[a]);
+    }
+    if (rs->chg_n)
+        slog_printf("WALK scan %u: frame structure changes %u (restarts %u): last at submit call %u, events before it %u "
+                    "then / %u now (cursor event %u)", P.scans, rs->chg_n, rs->restarts, rs->chg_call, rs->chg_old,
+                    rs->chg_new, rs->chg_ev);
+}
+
 // resumable walk (gvwalk): how the published scan was walked. One line per piece after the first (first 20 scans, then
 // every 10th) and a summary whenever the scan took more than one frame or restarted
 static void walk_log(const pm4_resume_t *rs)
@@ -2788,6 +2806,7 @@ static void walk_log(const pm4_resume_t *rs)
     gvw_note("walk scan %u: %u pieces, coverage %u/%u draws, %s, restarts %u, resynced %u, %u us total, %u us max\n",
              P.scans, rs->npiece, cov, rs->total, rs->result >= 0 && rs->result <= PM4_RS_OTHER ? why[rs->result] : "?",
              rs->restarts, rs->drifts, sum, maxus);
+    walk_slog(rs);
 }
 
 static void probe_scan(void)
@@ -2808,6 +2827,24 @@ static void probe_scan(void)
        "queries, descriptor tables %u us (%u read)\n", P.scans, f->us, f->mem_calls, f->mem_q, f->mem_gap, f->mem_us,
        f->tables_us, f->tables_read);
     walk_log(&g_scan_rs);
+    {   // scan log: the frame, its submit calls (events per call in the scan's first piece), where the walk stopped
+        char ev[160]; size_t o = 0;
+        const pm4_resume_t *rs = &g_scan_rs;
+        uint32_t nc = rs->npiece ? rs->ncall0 : (f->calls < PM4_CALL_LOG ? f->calls : PM4_CALL_LOG);
+        const uint32_t *ce = rs->npiece ? rs->call_ev0 : f->call_ev;
+        for (uint32_t c = 0; c < nc && o + 8u < sizeof(ev); c++) {
+            uint32_t e1 = c + 1u < nc ? ce[c + 1u] : (rs->npiece ? rs->piece[0].ev1 : f->draws + f->dispatches);
+            int k = snprintf(ev + o, sizeof(ev) - o, "%s%u", c ? " " : "", ce[c] == ~0u || e1 == ~0u ? 0u : e1 - ce[c]);
+            if (k <= 0) break;
+            o += (size_t)k;
+        }
+        ev[o < sizeof(ev) ? o : sizeof(ev) - 1u] = 0;
+        slog_printf("SCAN %u frame %u: %u submit calls, %u entries, %u IBs (%u unreadable), %u draws, %u dispatches, "
+                    "%u passes, %u targets, %u dw, abort %d at dw %u, bad packets %u, walk %u us, tables %u (%u us) | "
+                    "events per call: %s", P.scans, R.frames, f->calls, f->entries, f->ibs, f->ib_unreadable, f->draws,
+                    f->dispatches, f->passes, f->nrt, f->dwords, f->abort, f->abort_at_dw, f->badpkt, f->us,
+                    f->tables_read, f->tables_us, ev);
+    }
     if (g_gvscan && g_scan_rs.result == PM4_RS_STUCK) {   // work-notify: stays at 5 ms (the partial result is used)
         lg("GVS scan %u stuck at %u ms per piece (the part of the cursor's submit call before it takes the budget): "
            "partial result, the piece budget stays %u ms\n", P.scans, GVS_WALK_MS, GVS_WALK_MS);
@@ -3620,6 +3657,7 @@ static void gvw_flush(void)
         if (o && lost) fprintf(o, "(%u notes lost: queue full)\n", lost);
         if (!have) break;
         if (o) { int k = fprintf(o, "%s", line); if (k > 0) fsz += (size_t)k; }
+        slog_printf("gvw:%s", line);   // the scan log keeps them too (gvw-*.txt rotates at 48 KB)
     }
     if (o) fclose(o);
 }

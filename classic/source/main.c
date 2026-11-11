@@ -33,6 +33,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "fg_res.h"
 #include "gv.h"
 #include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
+#include "scanlog.h"   // persistent scan log /data/bb_probe/scan-<CUSA>.txt (queued anywhere, written by io_thread)
 #include "vov_glue.h"
 #include "menu_combo.h"
 #include "title_families.h"
@@ -335,6 +336,7 @@ static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through
 static volatile uint32_t g_lgw_lock;   // lg_write may run on the game's thread (sync window) and the io thread at once
 static void lg_write(const char *buf)
 {
+    slog_trace_line(buf);   // scanner / vectors / notify / inert lines (+ a timing burst per 10 s) to the scan log
     while (__atomic_exchange_n(&g_lgw_lock, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
     if (buf[0] == CC_QUIET_MARK) {   // quietlog: a periodic diagnostic line, probe.log only
         buf++;
@@ -4062,9 +4064,13 @@ static void *io_thread(void *arg)
             if (ik >= 0 && !vn_said && io_now - vn_ik_t >= 5000000ull) {
                 vn_said = 1;
                 vn_event_s((uint32_t)ik, strncmp(ir, "INERT: ", 7) == 0 ? ir + 7 : ir);
+                slog_printf("INERT held 5 s: '%s' | DM free 2M-aligned 0x%zx, 4K 0x%zx | framegen %d fg_off %d 60fps %d "
+                            "fmt_ok %d mbuf %d canvas %d", ir, dm_avail(0x200000), dm_avail(0x4000), g_cfg.framegen,
+                            g_fg_off, g_detected_60fps, g_fmt_supported, g_mbuf_state, g_canvas_mode);
             }
             char nm[160];
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
+            slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
         }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
         int inert_due = g_cc_iolazy ? (!inert_checked && io_now - io_t0 >= CC_IO_INERT_US) : (poll_n == 5000);

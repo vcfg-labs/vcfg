@@ -1096,6 +1096,8 @@ static void rs_piece(pm4_resume_t *rs, const pm4_frame_t *cur, uint32_t ev0, uin
     pm4_piece_t *k = &rs->piece[rs->npiece++];
     k->ev0 = ev0; k->ev1 = cur->draws + cur->dispatches; k->d0 = d0; k->d1 = cur->draws;
     k->pass = cur->rs_pass; k->us = cur->us;
+    k->call = cur->rs_xcall ? cur->rs_call : 0u; k->skipped = cur->xskipped; k->dw = cur->dwords; k->calls = cur->calls;
+    k->abort = cur->abort;
 }
 
 int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)

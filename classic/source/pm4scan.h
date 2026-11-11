@@ -262,7 +262,8 @@ enum { PM4_RS_ONE = 0,        // one frame (no budget hit, or not resumable): as
        PM4_RS_STUCK,          // a piece spent its budget before the cursor (no progress)
        PM4_RS_CHANGED,        // the frame structure changed PM4_RS_RESTARTS + 1 times
        PM4_RS_OTHER };        // a piece ended with another abort (size, contended)
-typedef struct { uint32_t ev0, ev1, d0, d1, pass, us; } pm4_piece_t;   // events / draws walked fully, its own CPU time
+typedef struct { uint32_t ev0, ev1, d0, d1, pass, us;   // events / draws walked fully, its own CPU time
+                 uint32_t call, skipped, dw, calls; int abort; } pm4_piece_t;   // scan log: anchor call, calls not read, dwords
 typedef struct {
     int active;                       // the scan continues on a later frame (cursor below)
     int again;                        // the next first piece is a restart of this scan (restarts kept)
