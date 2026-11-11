@@ -88,10 +88,20 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->rs_drift = f->rs_inpass = f->rs_drifted = 0;
     f->xskip_now = f->xskipped = f->tbl_dirty = 0; f->last_dset = 0;
     f->cs_fset_ok = 0; f->pcs_ok = 0; f->xinj = 0;
+    f->jumped = f->jump_dw = f->jump_try = 0; f->stop_entry = f->stop_off = f->stop_esz = f->stop_call = 0;
     f->cs_call = 0; f->cs_d = f->cs_disp = f->cs_pass = f->cs_pev0 = 0; f->cs_set = f->cs_dset = 0;
     f->tables_us = 0; f->mem_calls = f->mem_q = f->mem_gap = f->mem_us = 0;
     memset(f->seen_tbl, 0, sizeof(f->seen_tbl));
     f->ord_n = 0;
+}
+
+// jump resume: continue here (dword `at` of the current entry) with the counters of the stop point
+static void rs_jump_here(pm4_frame_t *f, uint32_t at)
+{
+    f->draws = f->rs_jd; f->dispatches = f->rs_jdisp; f->passes = f->rs_jpass; f->pass_ev0 = f->rs_jpev0;
+    f->last_set = f->rs_jset; f->last_dset = f->rs_jdset;
+    f->rs_skip = 0; f->jumped = 1; f->jump_dw = at;
+    f->rs_ev0 = f->draws + f->dispatches + 1u; f->rs_d0 = f->draws;
 }
 
 void pm4_call_begin(pm4_frame_t *f)
@@ -99,7 +109,10 @@ void pm4_call_begin(pm4_frame_t *f)
     f->calls++;
     uint32_t c = f->calls - 1u;
     f->xskip_now = 0; f->xinj = 0;
-    if (f->rs_skip && f->rs_xcall && f->rs_call) {   // call-anchored resume (see pm4scan.h rs_xcall)
+    if (f->rs_skip && f->rs_jump) {
+        if (c < f->rs_jcall) { f->xskip_now = 1; f->xskipped++; }
+        else if (c > f->rs_jcall) rs_jump_here(f, 0u);   // the cursor's entry was not in this frame's call: start here
+    } else if (f->rs_skip && f->rs_xcall && f->rs_call) {   // call-anchored resume (see pm4scan.h rs_xcall)
         if (c < f->rs_call) { f->xskip_now = 1; f->xskipped++; }
         else if (c == f->rs_call) {                  // the counters at this call's start in the cursor's frame
             f->draws = f->rs_cd; f->dispatches = f->rs_cdisp; f->passes = f->rs_cpass; f->pass_ev0 = f->rs_cpev0;
@@ -531,7 +544,7 @@ static void on_draw(pm4_frame_t *f)
     }
     int skip = rs_before(f, 1);
     if (f->abort) return;
-    if (skip && f->rs_xcall) return;   // call-anchored resume: the prefix keeps no facts (the earlier pieces have them)
+    if (skip && (f->rs_xcall || f->rs_jump)) return;   // call-anchored / jump resume: no facts before the cursor
     int ncb = 0;
     for (int i = 0; i < n; i++) ncb += t[i].slot < 8;
     for (int i = 0; i < n; i++) {
@@ -608,7 +621,7 @@ static void on_dma(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
     if (dst_sel != 0) return;                                    // 0 = DST_ADDR (memory); 1 = GDS
     uint64_t dst = (uint64_t)b[3] | ((uint64_t)(b[4] & 0xFFFFu) << 32);
     uint64_t nbytes = b[5] & 0x1FFFFFu;
-    if ((f->mode & PM4_FULL) && !(f->rs_skip && f->rs_xcall)) {
+    if ((f->mode & PM4_FULL) && !(f->rs_skip && (f->rs_xcall || f->rs_jump))) {
         for (uint32_t i = 0; i < f->nrt; i++) {
             pm4_rt_t *r = &f->rt[i];
             if (!ranges_overlap(r->base, r->size, dst, nbytes)) continue;
@@ -676,6 +689,11 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
     if (f->abort) return f->abort;
     f->entries++;
     if (f->xskip_now) return PM4_OK;   // call-anchored resume: a call before the cursor's, not read at all
+    int jump_entry = 0;
+    if (f->rs_skip && f->rs_jump && f->calls - 1u == f->rs_jcall) {
+        if ((uint32_t)entry < f->rs_jentry) { f->xskipped++; return PM4_OK; }   // an entry before the cursor's
+        jump_entry = 1;   // the cursor's entry (or the first one after it, when this call has fewer)
+    }
     f->cur_entry = entry;
     f->t_start = f->clock ? f->clock(f->user) : 0;   // t_start = start of THIS entry, f->us = time of earlier ones
     f->top_chained = 0;
@@ -688,6 +706,17 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
     int d = 0;
     uint32_t entry_ibs = 0;
     st[0].base = dcb; st[0].p = dcb; st[0].end = dcb + ndw;
+    if (jump_entry) {
+        uint32_t at = 0;
+        if ((uint32_t)entry == f->rs_jentry && f->rs_jdoff) {
+            uint64_t from = f->rs_jesz ? (uint64_t)f->rs_jdoff * ndw / f->rs_jesz : f->rs_jdoff;   // same relative place
+            at = from < ndw ? pm4_sync(dcb, ndw, (uint32_t)from, 1024u, 8u) : ~0u;
+            f->jump_try = 1;
+            if (at == ~0u) { f->abort = PM4_ABORT_BADPKT; f->abort_at_dw = f->dwords; return f->abort; }
+        }
+        rs_jump_here(f, at);
+        st[0].p = dcb + at;
+    }
     while (d >= 0) {
         if (st[d].p >= st[d].end) { d--; continue; }
         const uint32_t *p = st[d].p;
@@ -809,6 +838,10 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
     }
     if (f->clock) f->us += (uint32_t)(f->clock(f->user) - f->t_start);
     if (f->abort && !f->abort_at_dw) f->abort_at_dw = f->dwords;
+    if (f->abort) {   // the stop point (jump resume): this top-level entry and the packet the walk stopped at
+        f->stop_call = f->calls ? f->calls - 1u : 0u; f->stop_entry = entry >= 0 ? (uint32_t)entry : 0u;
+        f->stop_off = f->top_chained ? f->top_chain_off : f->cur_top_off; f->stop_esz = ndw;
+    }
     return f->abort;
 }
 
@@ -1030,6 +1063,53 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->zdecomp += acc->zdecomp; cur->dma += acc->dma; cur->badpkt += acc->badpkt;
 }
 
+// a known PM4 type-3 opcode (GCN / GNM command streams): the header chain of pm4_sync
+static int pm4_known_op(uint32_t op)
+{
+    switch (op) {
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1A:
+    case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
+    case 0x25: case 0x26: case 0x27: case 0x28: case 0x29: case 0x2A: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x37: case 0x38: case 0x39: case 0x3A:
+    case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: case 0x41: case 0x42: case 0x43: case 0x44:
+    case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x50: case 0x51:
+    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5D: case 0x5E: case 0x5F: case 0x60: case 0x61: case 0x63:
+    case 0x64: case 0x65: case 0x66: case 0x68: case 0x69: case 0x6A: case 0x6B: case 0x6D: case 0x6E: case 0x6F:
+    case 0x71: case 0x72: case 0x73: case 0x74: case 0x76: case 0x77: case 0x78: case 0x79: case 0x7A: case 0x7B:
+    case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85:
+    case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8C: case 0x8D: case 0x8E: case 0x9C:
+    case 0x9D: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5: case 0xA6: case 0xA7:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+uint32_t pm4_sync(const uint32_t *p, uint32_t ndw, uint32_t from, uint32_t window, uint32_t chain)
+{
+    for (uint32_t s = from; s < ndw && s - from < window; s++) {
+        uint32_t q = s, k = 0;
+        while (k < chain && q < ndw) {
+            uint32_t h = p[q];
+            if (PKT_TYPE(h) == 2u) { q++; k++; continue; }                   // filler
+            if (PKT_TYPE(h) != 3u || (h & 0xFCu) || !pm4_known_op(PKT_OP(h))) break;
+            uint32_t n = (PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu) ? 1u : PKT_COUNT(h) + 2u;
+            if (n > ndw - q) break;
+            q += n; k++;
+        }
+        if (k >= chain || (k > 0 && q == ndw)) return s;                     // the chain (or the buffer's end)
+    }
+    return ~0u;
+}
+
+void pm4_resume_policy_j(pm4_resume_t *rs, uint32_t jump) { rs->jump = jump; }
+static void rs_cursor_j(pm4_resume_t *rs, const pm4_frame_t *cur)
+{
+    rs->jcall = cur->stop_call; rs->jentry = cur->stop_entry; rs->jdoff = cur->stop_off; rs->jesz = cur->stop_esz;
+    rs->jd = cur->draws; rs->jdisp = cur->dispatches; rs->jpass = cur->passes; rs->jpev0 = cur->pass_ev0;
+    rs->jset = cur->last_set; rs->jdset = cur->last_dset;
+}
+
 void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur)
 {
     cur->rs_on = rs->active ? 1u : 0u;
@@ -1038,6 +1118,11 @@ void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur)
     cur->rs_call = rs->call; cur->rs_cd = rs->cd; cur->rs_cdisp = rs->cdisp; cur->rs_cpass = rs->cpass;
     cur->rs_cpev0 = rs->cpev0; cur->rs_cset = rs->cset; cur->rs_cdset = rs->cdset; cur->rs_dset = rs->dset;
     cur->rs_cfset = rs->cfset; cur->rs_cfdset = rs->cfdset;
+    cur->rs_jump = rs->active && rs->jump ? 1u : 0u;
+    if (cur->rs_jump) cur->rs_xcall = 0;   // the jump replaces the event-anchored call resume
+    cur->rs_jcall = rs->jcall; cur->rs_jentry = rs->jentry; cur->rs_jdoff = rs->jdoff; cur->rs_jesz = rs->jesz;
+    cur->rs_jd = rs->jd; cur->rs_jdisp = rs->jdisp; cur->rs_jpass = rs->jpass; cur->rs_jpev0 = rs->jpev0;
+    cur->rs_jset = rs->jset; cur->rs_jdset = rs->jdset;
 }
 
 static uint32_t rs_limit(const pm4_resume_t *rs)
@@ -1047,9 +1132,9 @@ static uint32_t rs_limit(const pm4_resume_t *rs)
 static uint32_t rs_gap(const pm4_resume_t *rs) { return rs->gap ? rs->gap : PM4_RS_GAP; }
 void pm4_resume_abort(pm4_resume_t *rs)
 {
-    uint32_t mp = rs->max_pieces, gp = rs->gap, xc = rs->xcall, wk = rs->weak, fn = rs->fine;
+    uint32_t mp = rs->max_pieces, gp = rs->gap, xc = rs->xcall, wk = rs->weak, fn = rs->fine, jp = rs->jump;
     memset(rs, 0, sizeof(*rs));
-    rs->max_pieces = mp; rs->gap = gp; rs->xcall = xc; rs->weak = wk; rs->fine = fn;
+    rs->max_pieces = mp; rs->gap = gp; rs->xcall = xc; rs->weak = wk; rs->fine = fn; rs->jump = jp;
 }
 void pm4_resume_policy(pm4_resume_t *rs, uint32_t max_pieces, uint32_t gap) { rs->max_pieces = max_pieces; rs->gap = gap; }
 void pm4_resume_policy_x(pm4_resume_t *rs, uint32_t xcall, uint32_t weak, uint32_t fine)
@@ -1096,7 +1181,8 @@ static void rs_piece(pm4_resume_t *rs, const pm4_frame_t *cur, uint32_t ev0, uin
     pm4_piece_t *k = &rs->piece[rs->npiece++];
     k->ev0 = ev0; k->ev1 = cur->draws + cur->dispatches; k->d0 = d0; k->d1 = cur->draws;
     k->pass = cur->rs_pass; k->us = cur->us;
-    k->call = cur->rs_xcall ? cur->rs_call : 0u; k->skipped = cur->xskipped; k->dw = cur->dwords; k->calls = cur->calls;
+    k->call = cur->rs_jump ? cur->rs_jcall : cur->rs_xcall ? cur->rs_call : 0u; k->skipped = cur->xskipped;
+    k->dw = cur->dwords; k->calls = cur->calls;
     k->abort = cur->abort;
 }
 
@@ -1115,13 +1201,23 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
         if (cur->abort != PM4_ABORT_TIME) { rs->result = PM4_RS_ONE; return 1; }
         rs->active = 1; rs->drifts = 0;
         pm4_resume_cursor(cur, &rs->pass, &rs->set, &rs->off);
-        rs_cursor_x(rs, cur);
+        rs_cursor_x(rs, cur); rs_cursor_j(rs, cur); rs->jumps = rs->nojump = 0;
         rs->ev = cur->draws + cur->dispatches + 1u;
         rs->wait = rs_gap(rs);
         return 0;
     }
     rs->pieces++;
     rs->xskipped = cur->xskipped;
+    if (cur->rs_jump) {   // round 2: jump resume (no event matching)
+        if (cur->jumped) rs->jumps++;
+        if (cur->rs_skip && !cur->abort) {   // the frame ended before the cursor's call / entry: its tail is walked
+            rs_piece(rs, cur, rs->ev, rs->jd);
+            rs->piece[rs->npiece ? rs->npiece - 1u : 0].d1 = rs->jd;
+            rs->active = 0; rs->result = PM4_RS_DONE; rs->wait = 0;
+            return 1;                                            // acc: the scan so far (complete up to its end)
+        }
+        if (cur->abort == PM4_ABORT_BADPKT && cur->jump_try && !cur->jumped) { rs->nojump++; }
+    }
     if (cur->rs_mismatch || (cur->rs_skip && !cur->abort)) {   // the pass of the cursor is gone: another frame
         rs_change_note(rs, cur, acc);
         rs->active = 0;
@@ -1133,13 +1229,13 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
     rs_piece(rs, cur, cur->rs_ev0, cur->rs_d0);
     rs->drifts += cur->rs_drifted;
     rs->covered += cur->draws - cur->rs_d0; rs->total = cur->draws;
-    if (cur->rs_xcall) pm4_merge_add(cur, acc); else pm4_merge(cur, acc);
+    if (cur->rs_xcall || cur->rs_jump) pm4_merge_add(cur, acc); else pm4_merge(cur, acc);
     memcpy(acc, cur, sizeof(*acc));
     int done = !cur->abort ? PM4_RS_DONE : cur->abort != PM4_ABORT_TIME ? PM4_RS_OTHER :
                rs->pieces >= rs_limit(rs) ? PM4_RS_LIMIT : -1;
     if (done >= 0) { rs->active = 0; rs->result = done; rs->wait = 0; return 1; }
     pm4_resume_cursor(cur, &rs->pass, &rs->set, &rs->off);
-    rs_cursor_x(rs, cur);
+    rs_cursor_x(rs, cur); rs_cursor_j(rs, cur);
     rs->ev = cur->draws + cur->dispatches + 1u;
     rs->wait = rs_gap(rs);
     return 0;

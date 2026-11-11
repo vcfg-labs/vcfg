@@ -1253,6 +1253,8 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
         g_gvwc.walk_ms = GVS_WALK_MS;
         pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
         pm4_resume_policy_x(&R.rs, 1u, 1u, 1u);   // work-notify: call-anchored resume, weak pass match, fine clock
+        pm4_resume_policy_j(&R.rs, 1u);           // round 2: jump resume (drift-proof, one-entry frames)
+        vn_event(VN_SEARCH, 0, 0);                // round 2: the 'searching' notification when the gv_scan search starts
     }
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_pd_split = split;
@@ -2248,7 +2250,10 @@ static void mv_collect(const pm4_frame_t *f)
         int full = !f->abort && f->draws >= GVW_GAME_DRAWS;
         if (full && (fresh || c->fscan != P.scans + 1u)) { c->wdraws = 0; c->late = 0; c->fscan = P.scans + 1u; }
         uint32_t real = (r->flags & PM4RT_TSONLY) ? r->wdraws : r->draws;   // T#-only rows: placeholders do not count
-        if (full && real > c->wdraws) c->wdraws = real;
+        // round 2 (gv_scan titles): a real CB writer seen in a partial game-size scan counts too (CUSA05571: the
+        // 16_16 960x540 target with its writer never reached TRY, every scan was partial -> 'writer unknown')
+        int game = g_gvscan && f->draws >= GVW_GAME_DRAWS;
+        if ((full || game) && real > c->wdraws) c->wdraws = real;
         if (full && r->samp_last && 2u * r->samp_last >= f->draws + f->dispatches) c->late = 1;   // read in the second half
         if (r->samp_ps > c->samp_ps) c->samp_ps = r->samp_ps;
         if (r->samp_cs > c->samp_cs) c->samp_cs = r->samp_cs;

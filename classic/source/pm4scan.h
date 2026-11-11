@@ -205,6 +205,17 @@ typedef struct {
     // the cursor's call (rs_cfset / rs_cfdset, 0 = unknown). A call-anchored piece whose call starts with another set
     // = another call at that index (a call inserted / dropped before it): rs_mismatch, the scan restarts as before
     uint64_t cs_fset, cs_fdset, rs_cfset, rs_cfdset; uint32_t cs_fset_ok, xinj;
+    // round 2 (wave 2: per-call draw counts drift by ~10 on CUSA00411, CUSA05571 is ONE 100-145k dw entry walked at
+    // 1-10 dw/us): rs_jump = jump resume. The cursor is the place the last piece stopped: (submit call, entry, dword
+    // offset, entry size) plus the counters there. A later piece does not read the calls / entries before it, and in
+    // that entry jumps to the same relative offset (scaled by the entry's new size), resynchronised to a packet start
+    // by a chain of valid PM4 headers (pm4_sync), then walks fully with the counters and the register shadow of the
+    // stop point. No event matching (drift-proof); the pieces are added (pm4_merge_add). A frame that ends before the
+    // cursor's call / entry = the frame is done (its tail is the part already walked)
+    uint32_t rs_jump, rs_jcall, rs_jentry, rs_jdoff, rs_jesz, rs_jd, rs_jdisp, rs_jpass, rs_jpev0;
+    uint64_t rs_jset, rs_jdset;
+    uint32_t jumped, jump_dw, jump_try;                 // this piece jumped (at dword jump_dw, after jump_try probes)
+    uint32_t stop_entry, stop_off, stop_esz, stop_call; // where this walk stopped (top-level entry, dword offset, size)
     // the call before (a piece that stops before the first draw of its call anchors there: its identity is known)
     uint32_t pcs_ok, pcs_call, pcs_d, pcs_disp, pcs_pass, pcs_pev0; uint64_t pcs_set, pcs_dset, pcs_fset;
     uint64_t last_dset;                                 // descriptor-only hash of the bound target set (no addresses)
@@ -228,7 +239,7 @@ void pm4_call_begin(pm4_frame_t *f);
 int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t entry);
 // deferred discovery walk (gvp_blind fix A): the top-level entries of a frame's submit calls, kept (pointers and sizes
 // only) and walked later, at the flip, when the game has finished writing them (IB calls written after the submit)
-#define PM4_DEFER_MAX 32
+#define PM4_DEFER_MAX 96   // round 2: CUSA00411 ~60 submit calls a frame (32 kept, the rest walked at submit)
 typedef struct {
     const void *p[PM4_DEFER_MAX]; uint32_t bytes[PM4_DEFER_MAX]; uint16_t call[PM4_DEFER_MAX], entry[PM4_DEFER_MAX];
     uint32_t n, calls;
@@ -274,6 +285,9 @@ typedef struct {
     int result;                       // PM4_RS_* of the published result
     uint32_t npiece; pm4_piece_t piece[PM4_RS_PIECES_MAX];
     uint32_t xcall, weak, fine;       // caller's policy (pm4_resume_policy_x, kept like max_pieces / gap): see rs_xcall
+    uint32_t jump;                    // round 2: jump resume (pm4_resume_policy_j), see rs_jump
+    uint32_t jcall, jentry, jdoff, jesz, jd, jdisp, jpass, jpev0; uint64_t jset, jdset;   // the stop point
+    uint32_t jumps, nojump;           // pieces that jumped / could not find a packet start (ended OTHER)
     uint32_t call, cd, cdisp, cpass, cpev0; uint64_t cset, cdset, dset;   // the cursor's call start (xcall) / dset (weak)
     uint64_t cfset, cfdset;           // the target set of the first draw of the cursor's call (identity check)
     uint32_t call_ev0[PM4_CALL_LOG], ncall0;   // events before each submit call in the scan's first piece (diagnostics)
@@ -290,6 +304,11 @@ void pm4_resume_abort(pm4_resume_t *rs);
 void pm4_resume_policy(pm4_resume_t *rs, uint32_t max_pieces, uint32_t gap);
 // work-notify: call-anchored resume (xcall), weak descriptor match (weak), fine budget clock (fine); 0 = as before
 void pm4_resume_policy_x(pm4_resume_t *rs, uint32_t xcall, uint32_t weak, uint32_t fine);
+// round 2: jump resume on / off (gv_scan titles), see rs_jump
+void pm4_resume_policy_j(pm4_resume_t *rs, uint32_t jump);
+// first packet start at or after dword `from` of a buffer of ndw dwords: a chain of `chain` valid type-3 headers
+// (reserved bits 0, a known opcode, the size inside the buffer); scans at most `window` dwords. ~0u = none
+uint32_t pm4_sync(const uint32_t *p, uint32_t ndw, uint32_t from, uint32_t window, uint32_t chain);
 // additive merge of a call-anchored piece (cur: facts from the cursor on; acc: facts before it): counts added, first /
 // last ordered, alias of an earlier row by a later write of another surface, ordinals recomputed in first-write order
 void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc);
