@@ -388,12 +388,18 @@ static int cv_shadow_build(void)
 #if defined(GV_HAS_WIDE) && defined(CV_W_COUNT)
 #define CV_WIDE 1
 static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, cv_mv_zrun;
+#if defined(GV_HAS_FIT)
+static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
+#endif
 #else
 #define CV_WIDE 0
 #endif
 
 /* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
-static int canvas_mv_check(const float *st)
+static int canvas_mv_check_k(const float *st, float k);
+static int canvas_mv_check(const float *st) { return canvas_mv_check_k(st, .75f); }
+/* k: the share of |A - B| the vectors must explain (.75; .5 for a px-scale wide decode, gv_mvfg_wide_strict) */
+static int canvas_mv_check_k(const float *st, float k)
 {
     float sv = 0.f, s0 = 0.f;
     uint32_t n = 0;
@@ -404,7 +410,7 @@ static int canvas_mv_check(const float *st)
         if (mag >= .5f && m > .25f && m < .75f) { sv += ev; s0 += e0; n++; }
     }
     if (n < 8u || s0 < .02f * (float)n) return 0;
-    return sv <= .75f * s0 ? 1 : -1;
+    return sv <= k * s0 ? 1 : -1;
 }
 #endif
 #ifndef CV_PC
@@ -746,6 +752,12 @@ static void canvas_harvest(void)
     if (cv_mv_pend && reason == 0.f) {
 #if CV_WIDE
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+#if CV_TRUST && defined(GV_HAS_FIT)
+        /* review R-GC1: the bad run belongs to one target generation (a decode the fit inserted does not inherit it);
+           a px-scale decode must explain more of the motion (a scale error passes 0.75) */
+        if (cv_mv_pgen != cv_mv_bgen) { cv_mv_bgen = cv_mv_pgen; cv_mv_bad = 0; }
+        if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k((const float *)(g_work + CV_O(GMV_STATS)), .5f);
+#endif
         if (cv_mv_wpend) {
             if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
             if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
@@ -792,7 +804,11 @@ static void canvas_harvest(void)
                 } else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
                                       "drop (%u of %u used)\n", cv_mv_drops, lim);
                 else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
+#if CV_TRUST && defined(GV_HAS_FIT)
+                gv_mvfg_invalid_gen(cv_mv_pgen);   /* the generation these checks judged; gv ignores a stale one */
+#else
                 gv_mvfg_invalid();
+#endif
             }
         }
     }
@@ -1179,6 +1195,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide;
     cv_mv_wpgen = mgen;
+#if defined(GV_HAS_FIT)
+    cv_mv_wpstrict = cv_mv_wpend && gv_mvfg_wide_strict();
+#endif
 #endif
 #endif
 #if CV_DEPTH_FG

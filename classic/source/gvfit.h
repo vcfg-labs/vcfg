@@ -2,8 +2,8 @@
 // one. Per axis  own flow = a * raw + b  over the 64 check cells of gmv_stats (gmv_resolve writes, in the shadow, the
 // cell's own flow B -> A, the raw value of the target at the B point of that flow and |A(x + own fA) - B(x + own fB)|
 // next to the photometric check), robust least squares over the last GVF_FR informative frames; the fit is snapped to
-// the nearest usual encoding (the walk list of gvw_hyps + display px x 2 / x 0.5) or, when none is near and both axes
-// are well determined, used as it is ('fit'). It only ORDERS the decodes: the snapped decode goes to the canvas check
+// the nearest usual encoding (the walk list of gvw_hyps + display px x 2 / x 0.5); a free 'fit' (the fitted numbers)
+// is compiled out (GVF_FREE_FIT 0, review R-GC1). It only ORDERS the decodes: the snapped decode goes to the canvas check
 // next (30 good checks, the same trust rules), the walk continues after it if it fails.
 // Pure C (no PS4 calls): runs in the plugin's IO thread and on a PC in tools/tests/test_gvfit.py.
 // Offline proof and thresholds: REPORT_GVCAL.txt; Python reference tools/gvcal_offline/gvfit_ref.py.

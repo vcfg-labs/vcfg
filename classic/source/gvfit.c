@@ -18,6 +18,11 @@
 #define GVF_SLOPE_TOL_Y .35f   // y slope tolerance when x matches and the y line is weaker
 #define GVF_FIT_R2    .90f     // both axes for a 'fit' decode
 #define GVF_FIT_BIT   31u
+// a free 'fit' decode (fitted numbers when no named decode is near): off. Its intercept b shifts every pixel, a scale
+// error passes the 0.75 canvas check, and a trusted one goes to gvcache (review R-GC1); only the named decodes snap
+#ifndef GVF_FREE_FIT
+#define GVF_FREE_FIT 0
+#endif
 
 static float fabs_(float x) { return x < 0.0f ? -x : x; }
 static double dabs_(double x) { return x < 0.0 ? -x : x; }
@@ -93,16 +98,31 @@ static float kth(float *a, uint32_t n, uint32_t k)
 static float g_tmp[GVF_NP];
 static uint8_t g_keep[GVF_NP];
 
-typedef struct { double n, sr, sf, srr, sff, srf; } gvf_sums_t;
-static void sums_fit(const gvf_sums_t *s, double *a, double *b, double *r2, double *vf, double *mr)
+// least squares over the kept points, two passes (means, then centred sums: |raw| ~1e5 with a small spread keeps its
+// precision). A degenerate raw (no spread) gives a = 0 AND R2 = 0 (review R-GC1: R2 of the slope was still reported).
+// Returns the number of kept points.
+static double fit_keep(const float *r, const float *fl, uint32_t n, const uint8_t *keep, double *a, double *b,
+                       double *r2, double *vf, double *mr)
 {
-    double m_r = s->sr / s->n, m_f = s->sf / s->n;
-    double vr = s->srr / s->n - m_r * m_r, v_f = s->sff / s->n - m_f * m_f, cv = s->srf / s->n - m_r * m_f;
-    if (vr <= 1e-12 * (1.0 + m_r * m_r)) { *a = 0.0; *b = m_f; }
-    else { *a = cv / vr; *b = m_f - *a * m_r; }
-    *r2 = (vr > 0.0 && v_f > 1e-9) ? cv * cv / (vr * v_f) : 0.0;
-    *vf = v_f > 0.0 ? v_f : 0.0;
+    double cnt = 0.0, m_r = 0.0, m_f = 0.0;
+    for (uint32_t i = 0; i < n; i++) if (keep[i]) { cnt++; m_r += r[i]; m_f += fl[i]; }
+    if (cnt < 2.0) return cnt;
+    m_r /= cnt; m_f /= cnt;
+    double vr = 0.0, v_f = 0.0, cv = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!keep[i]) continue;
+        double x = (double)r[i] - m_r, y = (double)fl[i] - m_f;
+        vr += x * x; v_f += y * y; cv += x * y;
+    }
+    vr /= cnt; v_f /= cnt; cv /= cnt;
+    if (vr <= 1e-12 * (1.0 + m_r * m_r)) { *a = 0.0; *b = m_f; *r2 = 0.0; }
+    else {
+        *a = cv / vr; *b = m_f - *a * m_r;
+        *r2 = v_f > 1e-9 ? cv * cv / (vr * v_f) : 0.0;
+    }
+    *vf = v_f;
     *mr = m_r;
+    return cnt;
 }
 
 uint32_t gvfit_line(const float *r, const float *fl, uint32_t n, float *a, float *b, float *r2, float *sd, float *mr)
@@ -119,14 +139,7 @@ uint32_t gvfit_line(const float *r, const float *fl, uint32_t n, float *a, float
     for (uint32_t i = 0; i < n; i++) g_keep[i] = fabs_(r[i] - medr) <= rmax;
     double da = 0.0, db = 0.0, dr2 = 0.0, dvf = 0.0, dmr = 0.0;
     for (int it = 0; it < 4; it++) {
-        gvf_sums_t s = { 0 };
-        for (uint32_t i = 0; i < n; i++) {
-            if (!g_keep[i]) continue;
-            double x = r[i], y = fl[i];
-            s.n++; s.sr += x; s.sf += y; s.srr += x * x; s.sff += y * y; s.srf += x * y;
-        }
-        if (s.n < 2.0) return 0;
-        sums_fit(&s, &da, &db, &dr2, &dvf, &dmr);
+        if (fit_keep(r, fl, n, g_keep, &da, &db, &dr2, &dvf, &dmr) < 2.0) return 0;
         if (it == 3) break;
         uint32_t k = 0;
         for (uint32_t i = 0; i < n; i++) if (g_keep[i]) g_tmp[k++] = (float)dabs_((double)fl[i] - (da * r[i] + db));
@@ -138,15 +151,6 @@ uint32_t gvfit_line(const float *r, const float *fl, uint32_t n, float *a, float
     }
     uint32_t nin = 0;
     for (uint32_t i = 0; i < n; i++) nin += g_keep[i];
-    // the statistics of the final inliers (the line of the last pass)
-    gvf_sums_t s = { 0 };
-    for (uint32_t i = 0; i < n; i++) {
-        if (!g_keep[i]) continue;
-        double x = r[i], y = fl[i];
-        s.n++; s.sr += x; s.sf += y; s.srr += x * x; s.sff += y * y; s.srf += x * y;
-    }
-    double ia, ib;
-    sums_fit(&s, &ia, &ib, &dr2, &dvf, &dmr);
     *a = (float)da; *b = (float)db; *r2 = (float)dr2; *sd = sqrt_((float)dvf); *mr = (float)dmr;
     return nin;
 }
@@ -179,7 +183,8 @@ static int evaluate(gvfit_t *f)
     if (f->nin[0] < GVF_MIN_PTS) return -1;
     f->detx = f->r2[0] >= GVF_R2_MIN && f->sd[0] >= GVF_STD_MIN && f->nin[0] * 2u >= n;
     f->dety = f->r2[1] >= GVF_R2_MIN && f->sd[1] >= GVF_STD_MIN && f->nin[1] * 2u >= n;
-    if (!f->detx) return -1;
+    if (!f->detx || f->a[0] == 0.0f) return -1;
+    if (f->a[1] == 0.0f) f->dety = 0;
     // x matches over every decode: an excluded one is not proposed, and not replaced by a 'fit' of the same numbers
     int mx[GVF_NH], nmx = 0;
     for (int i = 0; i < f->nh; i++)
@@ -197,10 +202,14 @@ static int evaluate(gvfit_t *f)
         for (int k = 0; k < nmx; k++)
             if (match1(f->a[1], f->b[1], f->mr[1], f->h[mx[k]].ay, f->h[mx[k]].by, GVF_SLOPE_TOL_Y)) { one = mx[k]; nl++; }
         if (nl == 1) return GVF_OK(one) ? one : -1;
+#if GVF_FREE_FIT
         if ((f->excl & (1u << GVF_FIT_BIT)) || f->r2[0] < GVF_FIT_R2 || f->r2[1] < GVF_FIT_R2 || f->nin[1] < GVF_MIN_PTS)
             return -1;
         dec_set(&f->fit, f->a[0], f->a[1], f->b[0], f->b[1], "fit");
         return GVF_NH;
+#else
+        return -1;   // no named decode near: the walk goes on (a free 'fit' is off, review R-GC1)
+#endif
     }
     return nmx == 1 && GVF_OK(mx[0]) ? mx[0] : -1;   // y not determined: only a unique x match
 #undef GVF_OK

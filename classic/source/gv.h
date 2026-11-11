@@ -79,6 +79,10 @@ int  gv_mvfg_trusted(uint32_t gen);
 // the shadow to gv (target generation gen); the IO thread fits the units and may put the fitted decode next in the walk
 #define GV_HAS_FIT 1
 void gv_mvfg_fit(const float *st, uint32_t gen);
+// the canvas check failed target generation gen (gv drops it on the IO thread, only if still current); 1 = the wide
+// decode is a px scale (px*2 / px/2): the canvas check asks for sv <= 0.5 s0 instead of 0.75
+void gv_mvfg_invalid_gen(uint32_t gen);
+int  gv_mvfg_wide_strict(void);
 int  gv_mvfg_moving(const float *st);
 void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t bad, uint32_t quiet);
 // canvas build, IO thread: 1 = the canvas cannot use a depth / velocity target now (FG off, canvas stopped), the

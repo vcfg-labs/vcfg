@@ -2215,6 +2215,23 @@ static int gvf_hyps(uint64_t base, gvw_dec_t *h, int nh, int max)
     return nh;
 }
 #define GVW_HMAX (GVW_MAXH + GVF_JUMPS)
+// one writer of V (review R-GC1): the canvas thread no longer drops the velocity target itself. gv_mvfg_invalid(_gen)
+// publishes the generation the failed checks judged (gen + 1, 0 = none); the IO thread (probe_tick -> mvinv_tick)
+// applies it only while that is still the current generation: a decode the fit inserted meanwhile is not failed by
+// the old decode's checks
+static volatile uint32_t g_mvinv_req = 0;
+static int g_mvinv_apply = 0;            // IO thread: gv_mvfg_invalid runs the drop itself
+static int g_mvw_strict = 0;             // submit thread: the last wide target's decode is a px scale (px*2, px/2)
+void gv_mvfg_invalid(void);
+static void mvinv_tick(void)
+{
+    uint32_t r = __atomic_exchange_n(&g_mvinv_req, 0u, __ATOMIC_ACQ_REL);
+    if (!r) return;
+    uint32_t gen = r - 1u, cur = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    if (V.ok && cur == gen) { g_mvinv_apply = 1; gv_mvfg_invalid(); g_mvinv_apply = 0; return; }
+    lg("GVM canvas check failure of target generation %u ignored: the target is %s generation %u now\n", gen,
+       V.ok ? "at" : "off, at", cur);
+}
 #else
 #define GVW_HMAX GVW_MAXH
 #endif
@@ -2472,6 +2489,13 @@ static void gvf_tick(void)
         if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
             gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
             g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
+            {   // back at an address tried before: the decodes before the current index failed there (with the fit's
+                // insertions), never proposed again (review R-GC1)
+                gvw_dec_t hh[GVW_HMAX];
+                int nh = gvw_hyps(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, g_dw, g_dh, hh, GVW_MAXH);
+                nh = gvf_hyps(V.addr, hh, nh, GVW_HMAX);
+                for (int i = 0; i < V.hyp && i < nh; i++) gvfit_exclude(&g_gvf, &hh[i]);
+            }
             lg("GVF fit of %010llx (16_16 %s %ux%u) started: own flow vs raw value on the 64 check cells of the shadow, "
                "%d snap decodes\n", (unsigned long long)V.addr, pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh);
         }
@@ -2845,6 +2869,9 @@ static uint64_t probe_pause_us(int want)
 static void probe_tick(void)
 {
     uint64_t now = sceKernelGetProcessTime();
+#if GV_FIT
+    mvinv_tick();   // the canvas check failed a target generation: dropped here (V has one writer)
+#endif
     // gv_wide: a failed decode moves to the next one of the same candidate at once (the candidates of earlier scans are
     // kept), not at the next scan (up to 10 s later)
     if (g_gvwide_fg && g_scan_state != 2 && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
@@ -3702,6 +3729,10 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     if (!mk_t_target(t, a, &d, w, h)) return 0;
     *addr = a; *bytes = (uint32_t)size; *gen = g0; *scale = 1.0f;
     g_mvw_dec[0] = dec->ax; g_mvw_dec[1] = dec->ay; g_mvw_dec[2] = dec->bx; g_mvw_dec[3] = dec->by;
+#if GV_FIT
+    g_mvw_strict = !strcmp(dec->name, "px*2") || !strcmp(dec->name, "-px*2") || !strcmp(dec->name, "px/2") ||
+                   !strcmp(dec->name, "-px/2");
+#endif
     g_mvw_cur = 1;
     return 1;
 }
@@ -3738,6 +3769,10 @@ int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen
 void gv_mvfg_invalid(void)
 {
     if (!g_mvfg || !V.ok) return;
+#if GV_FIT
+    // canvas thread: only a request; the IO thread drops the target (mvinv_tick), V has one writer
+    if (!g_mvinv_apply) { __atomic_store_n(&g_mvinv_req, __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) + 1u, __ATOMIC_RELEASE); return; }
+#endif
     if (g_gvwide_fg && V.wide && !V.seeded) { mvw_invalid(); return; }   // seeded: banned + counted by gvcache below
     uint64_t a = V.addr;
     if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
@@ -3757,6 +3792,27 @@ int gv_mvfg_wide(float dec[4])
     if (!g_gvwide_fg || !g_mvw_cur) return 0;
     for (int i = 0; i < 4; i++) dec[i] = g_mvw_dec[i];
     return 1;
+}
+// canvas thread: the failed checks of target generation gen (the one the canvas judged; a stale one is ignored)
+void gv_mvfg_invalid_gen(uint32_t gen)
+{
+#if GV_FIT
+    if (!g_mvfg) return;
+    __atomic_store_n(&g_mvinv_req, gen + 1u, __ATOMIC_RELEASE);
+#else
+    (void)gen;
+    gv_mvfg_invalid();
+#endif
+}
+// 1 = the wide target of the last gv_mvfg_target has a px-scale decode (px*2, -px*2, px/2, -px/2): a scale error passes
+// the 0.75 check, the canvas asks for sv <= 0.5 s0 there (review R-GC1)
+int gv_mvfg_wide_strict(void)
+{
+#if GV_FIT
+    return g_gvwide_fg && g_mvw_cur && g_mvw_strict;
+#else
+    return 0;
+#endif
 }
 // failed-check drops before the canvas turns the game vectors off for the session, used by the canvas for a wide
 // target only (a standard target keeps 3): 3 + the decodes

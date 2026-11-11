@@ -80,6 +80,7 @@ def frames(conv: str, n: int, seed: int, kind: str = "real", ymove: float = 9.0)
             "u-uv": np.round(np.clip((m / [W, H] + 1) / 2, 0, 1) * 65535) / 65535,
             "snorm-uv": np.round(np.clip(-m / [W, H], -1, 1) * 32767) / 32767,
             "noise": rng.normal(0, .01, (64, 2)), "const": np.full((64, 2), .25),
+            "huge": 100000.0 + 0.05 * (m / 40),
             "image": np.stack([np.sin(PX * .01 + t), np.cos(PY * .013 - t)], 1),
         }[conv]
         e0 = np.full(64, .1)
@@ -166,39 +167,37 @@ def same_dec(c, p):
 
 
 def part_a() -> None:
-    cases = [("px", 7, "px"), ("uv", 7, "uv"), ("-px", 7, "-px"), ("-uv", 7, "-uv"), ("-ndc", 7, "-ndc"),
-             ("+ndc", 7, "+ndc"), ("px*2", 7, "px*2"), ("fit", 7, "fit"), ("u-uv", 0, "u-uv"), ("snorm-uv", 1, "-uv")]
+    # 'y-down' = NDC with y down (not a named decode): x alone names '+ndc' while y is not determined; once the canvas
+    # fails it (excluded here) nothing else is named (a free 'fit' is off, review R-GC1)
+    cases = [("px", 7, ["px"]), ("uv", 7, ["uv"]), ("-px", 7, ["-px"]), ("-uv", 7, ["-uv"]), ("-ndc", 7, ["-ndc"]),
+             ("+ndc", 7, ["+ndc"]), ("px*2", 7, ["px*2"]), ("fit", 7, ["+ndc"]), ("u-uv", 0, ["u-uv"]),
+             ("snorm-uv", 1, ["-uv"])]
     lines = []
     for k, (conv, num, want) in enumerate(cases):
         fr = frames(conv, 160, 10 + k)
-        # NDC with y down: x alone names '+ndc' while y is not determined; the canvas would fail it (excluded here)
         excl = "+ndc" if conv == "fit" else "-"
         c, out = c_run(fr, num, excl)
         p = ref_run(fr, num, excl)
         same_dec(c, p)
-        assert c and c[-1][1][0] == want and len(c) <= 2, (conv, c, out[-400:])
-        if conv == "fit":
-            d = c[-1][1]
-            assert abs(d[1] - 960) < 50 and abs(d[2] - 540) < 30 and abs(d[3]) < 1 and abs(d[4]) < 1, d
-        lines.append(" -> ".join(f"{d[1][0]}@{d[0]}" for d in c) + f" ({conv})")
-    # no decision: still / fade frames, raw = noise / constant / the image
-    for conv, kind in (("-uv", "still"), ("-uv", "fade"), ("noise", "real"), ("const", "real"), ("image", "real")):
+        assert [d[1][0] for d in c] == want, (conv, c, out[-400:])
+        lines.append(" -> ".join(f"{d[1][0]}@{d[0]}" for d in c) + f" ({'y-down' if conv == 'fit' else conv})")
+    # no decision: still / fade frames, raw = noise / constant / the image / a huge raw with a tiny spread (degenerate:
+    # a = 0 must come with R2 = 0, review R-GC1)
+    for conv, kind in (("-uv", "still"), ("-uv", "fade"), ("noise", "real"), ("const", "real"), ("image", "real"),
+                       ("huge", "real")):
         fr = frames(conv, 200, 3, kind)
         c, _ = c_run(fr, 7)
         assert not c and not ref_run(fr, 7), (conv, kind, c)
-    # exclusion: px excluded -> no other decode fits; NDC y-down with weak y: '+ndc' first (unique x), excluded -> 'fit'
+    r = np.linspace(-20, 20, 200)
+    a, b, r2, n_in, sd, mr = G.robust_fit(100000.0 + 0.05 * (r / 40), r)
+    assert a == 0 and r2 == 0, (a, r2)
+    # exclusion: px excluded -> no other decode fits
     fr = frames("px", 200, 21)
     c, _ = c_run(fr, 7, "px")
     assert [d[1][0] for d in c] == ["px"], c
     same_dec(c, ref_run(fr, 7, "px"))
-    fr = frames("fit", 220, 22, ymove=.6)
-    c, out = c_run(fr, 7, "+ndc")
-    p = ref_run(fr, 7, "+ndc")
-    same_dec(c, p)
     print("A gvfit.c = Python reference; decisions " + ", ".join(lines) +
-          "; none on still / fade / noise / constant / image raw; exclusion: px only once, NDC y-down weak y -> " +
-          " -> ".join(d[1][0] for d in c))
-
+          "; none on still / fade / noise / constant / image / degenerate raw (a = 0, R2 = 0); px only once")
 
 # ---------------------------------------------------------------- B: order
 B_MAIN = r"""
@@ -307,13 +306,29 @@ int main(void)
     ASSERT(!gv_mvfg_trusted(V.gen));
     /* C2: the canvas fails '-uv' -> the next decode is 'px' (index 1), the fit never names '-uv' again */
     log_clear();
-    gv_mvfg_invalid();
-    ASSERT(!V.ok && g_mvw_next_req == AX);
+    gv_mvfg_invalid();                                   /* canvas thread: a request only, V untouched */
+    ASSERT(V.ok && g_mvinv_req == V.gen + 1u);
+    mvinv_tick();                                        /* IO thread applies it */
+    ASSERT(!V.ok && g_mvw_next_req == AX && !g_mvinv_req);
     mvfg_pick();
     ASSERT(V.ok && V.hyp == 1 && !strcmp(V.dec.name, "px") && V.nhyp == 6);
     ASSERT(g_gvf.excl != 0u);
     feed(60, 0, 40);
     ASSERT(!seen("the fit names decode '-uv'") && V.hyp == 1 && !strcmp(V.dec.name, "px"));
+    /* a failure of an older generation (the decode before the fit's jump) is ignored */
+    {
+        uint32_t g = V.gen, h = V.hyp;
+        log_clear();
+        gv_mvfg_invalid_gen(g - 2u);
+        mvinv_tick();
+        ASSERT(V.ok && V.gen == g && V.hyp == h && !g_mvw_next_req);
+        ASSERT(seen("GVM canvas check failure of target generation") && seen("ignored"));
+        gv_mvfg_invalid_gen(g);                          /* the current one is applied */
+        mvinv_tick();
+        ASSERT(!V.ok && g_mvw_next_req == AX);
+        mvfg_pick();
+        ASSERT(V.ok && V.hyp == h + 1);
+    }
     printf("C2 ok\n");
     /* C3: frames of another generation are dropped; a fit naming the current decode changes nothing */
     fsession(1);
@@ -337,6 +352,16 @@ int main(void)
     feed(40, 0, 0);
     ASSERT(g_gvf_seen == 0 && !strcmp(V.dec.name, "px"));
     printf("C4 ok\n");
+    /* C6: back at an address after the fit was elsewhere: the decodes before the current index (failed) are excluded */
+    fsession(1);
+    scan_rows(r1, 1);
+    gv_mvfg_invalid(); mvinv_tick(); mvfg_pick();           /* 'px' failed: now 'uv' (index 1) */
+    ASSERT(V.ok && V.hyp == 1 && !strcmp(V.dec.name, "uv"));
+    g_gvf_addr = 0x777ull;                                  /* the fit was at another address meanwhile */
+    log_clear();
+    feed(40, 1, 0);                                         /* raw in display px: would name 'px' */
+    ASSERT(seen("GVF fit of 1524c80000") && !seen("the fit names decode 'px'") && V.hyp == 1);
+    printf("C6 ok\n");
     return 0;
 }
 """
@@ -348,15 +373,182 @@ def part_c() -> None:
     assert '#include "gvwide.c"' in body and tgw.GLUE in body
     body = body.replace('#include "gvwide.c"', '#include "gvwide.c"\n#define GV_FIT 1\n#include "gvfit.c"', 1)
     glue = tgw.GLUE[:tgw.GLUE.index("int main(void)")]
-    body = body.replace(tgw.GLUE, glue + C_MAIN)
+    extra = tgw.GVC.fn("gv_mvfg_invalid_gen") + tgw.GVC.fn("gv_mvfg_wide_strict")
+    body = body.replace(tgw.GLUE, glue + extra + C_MAIN)
     out = run_c("gvfit_glue", body)
-    for k in ("C1 ok", "C2 ok", "C3 ok", "C4 ok"):
+    for k in ("C1 ok", "C2 ok", "C3 ok", "C4 ok", "C6 ok"):
         assert k in out, out[-3000:]
     n = re.search(r"GVF 1524c80000 decided: frames (\d+)", out).group(1)
     print(f"C gv.c glue: fit -> '-uv' at index 0 after {n} shadow frames (new generation, not a failure, the list keeps 6 decodes), "
           "'-uv' failing -> 'px' at index 1, never named again; other generation dropped; agreeing fit keeps the decode; "
           "no gv_wide / seeded: nothing")
 
+
+# ---------------------------------------------------------------- E: canvas (canvas_live.h, test_canvas_runtime harness)
+E_MAIN = r'''
+#define GV_HAS_WIDE 1
+static int wide_on = 1, wide_tgt = 1, wide_notes = 0;
+static float wide_dec[4] = { 1920.f, 1080.f, 0.f, 0.f };
+static int gv_wide_on(void) { return wide_on; }
+static int gv_mvfg_wide(float d[4]) { if (!wide_on || !wide_tgt || !mvfg_mode) return 0; memcpy(d, wide_dec, 16); return 1; }
+static uint32_t gv_mvfg_drop_limit(void) { return 12u; }
+static int gv_mvfg_check_wide(const float *st) { (void)st; return 0; }
+static void gv_mvfg_wide_note(uint32_t g, uint32_t n, uint32_t b) { (void)g; (void)n; (void)b; wide_notes++; }
+#define GV_HAS_TRUST 1
+#define GV_MV_QUIET_MAX 120u
+static int trusted = 0;
+static int gv_mvfg_trusted(uint32_t g) { (void)g; return trusted; }
+static int gv_mvfg_moving(const float *st) { (void)st; return 0; }
+static void gv_mvfg_window(uint32_t sh, uint32_t g, uint32_t n, uint32_t b, uint32_t q) { (void)sh; (void)g; (void)n; (void)b; (void)q; }
+#define GV_HAS_FIT 1
+static int fit_calls = 0, inv_calls = 0, strict = 0; static uint32_t fit_gen = 0, inv_gen = 0;
+static void gv_mvfg_fit(const float *st, uint32_t gen) { (void)st; fit_calls++; fit_gen = gen; }
+static void gv_mvfg_invalid_gen(uint32_t gen) { inv_calls++; inv_gen = gen; }
+static int gv_mvfg_wide_strict(void) { return strict && wide_tgt && mvfg_mode; }
+#include "canvas_live.h"
+#define CHECK(x) do { if (!(x)) { printf("gvfit canvas check line %d failed\n",__LINE__); return __LINE__; } } while (0)
+static size_t cv_pool_need(void) { return CV_POOL_BYTES; }
+static void finish(uint32_t seq, float reset) {
+    volatile uint64_t *t=(volatile uint64_t *)(cv_ctl+cv_pending_slot*CV_SLOT_BYTES+CV_STAMPS);
+    for (unsigned i=0;i<=CV_COUNT;i++) t[i]=1000u+100u*i;
+    t[CV_COUNT+1u]=t[CV_WAIT_PASS]+10u;
+    *(float *)(g_work+CV_RESET_OFFSET)=reset;
+    *cv_label=seq;
+}
+static void stats(float ev, float e0, float mag) {
+    float *st = (float *)(g_work+CV_GMV_STATS_OFFSET);
+    for (unsigned j=0;j<64u;j++) { st[4*j]=ev; st[4*j+1]=e0; st[4*j+2]=mag; st[4*j+3]=.5f; }
+}
+static uint32_t seq = 2, *d = 0, tail[64];
+static uint64_t b = 0x123400000ull, mid = 0x125000000ull;
+/* one frame: the stats judge the frame built before (harvest of the pending one) */
+static int frame(float ev, float e0, float mag) {
+    stats(ev, e0, mag);
+    if (!canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)) return 0;
+    finish(seq,0.f); seq++;
+    return 1;
+}
+int main(void) {
+    tail[0] = PKT3(0x10,63,0);
+    CHECK(canvas_build(&d,b,mid,1920,8,0,1,33333,1,1,15,tail)); finish(1,3.f);
+    zfg_mode=1; mvfg_mode=1; trusted=0; sim_mgen=4;
+    CHECK(frame(.05f,.1f,2.f));
+    /* E1: 10 bad frames of generation 4, then the fit's generation 6: its bad run starts at 0 */
+    for (int f = 0; f < 10; f++) CHECK(frame(.1f,.1f,2.f));
+    CHECK(inv_calls == 0 && cv_mv_bad >= 9u);
+    sim_mgen = 6;
+    for (int f = 0; f < 14; f++) CHECK(frame(.1f,.1f,2.f));
+    CHECK(inv_calls == 0);            /* gen 4 had 10 + 1 in flight, gen 6 has 13 now: no drop yet */
+    for (int f = 0; f < 4 && !inv_calls; f++) CHECK(frame(.1f,.1f,2.f));
+    CHECK(inv_calls == 1 && inv_gen == 6u);   /* the generation these checks judged */
+    CHECK(fit_calls > 20 && fit_gen == 6u);   /* shadow frames of the wide target went to gv with their generation */
+    /* E2: a px-scale decode: sv = 0.6 s0 passes 0.75 but not 0.5 */
+    mvfg_mode = 1; sim_mgen = 8; strict = 0;
+    uint32_t good0 = cv_mvn_good;
+    for (int f = 0; f < 6; f++) CHECK(frame(.06f,.1f,2.f));
+    CHECK(cv_mvn_good >= good0 + 5u);
+    strict = 1; sim_mgen = 10;
+    uint32_t bad0 = cv_mvn_bad; good0 = cv_mvn_good;
+    for (int f = 0; f < 6; f++) CHECK(frame(.06f,.1f,2.f));
+    CHECK(cv_mvn_bad >= bad0 + 5u && cv_mvn_good <= good0 + 1u);
+    for (int f = 0; f < 6; f++) CHECK(frame(.04f,.1f,2.f));   /* 0.4 s0: good under the strict check too */
+    CHECK(cv_mvn_good >= good0 + 5u);
+    /* E3: trusted: no frames to the fit */
+    trusted = 1; strict = 0; int fc = fit_calls;
+    for (int f = 0; f < 4; f++) CHECK(frame(.02f,.1f,2.f));
+    CHECK(fit_calls <= fc + 1);
+    printf("E canvas ok\n");
+    return 0;
+}
+'''
+
+
+def part_e() -> None:
+    tcr = load("test_canvas_runtime")
+    text = (HERE / "test_canvas_runtime.py").read_text(encoding="utf-8")
+    s0 = text.index("pre=r'''") + len("pre=r'''")
+    pre = text[s0:text.index("'''\n    checks=", s0)]
+    assert "*gen=4; *scale=1.f; return 1;" in pre
+    pre = pre.replace("*gen=4; *scale=1.f; return 1;", "*gen=sim_mgen; *scale=1.f; return 1;")
+    pre = pre.replace("static int mvfg_mode=0, mvfg_invalid_calls=0;", "static int mvfg_mode=0, mvfg_invalid_calls=0; static uint32_t sim_mgen=4;")
+    code = tcr.macro('PKT3') + pre + tcr.DESC[tcr.DESC.index('static inline void make_t_ex'):
+                                               tcr.DESC.index('static inline void fill_pcopy8_table')]
+    code += tcr.macro('PASS_BARRIER') + tcr.macro('SET_PASS') + E_MAIN
+    out = run_c("gvfit_canvas", code)
+    assert "E canvas ok" in out, out[-3000:]
+    print("E canvas: the bad run is per target generation (10 bad of gen 4 + 14 of gen 6: no drop; the drop names gen 6), "
+          "shadow frames to gv with their generation, a px-scale decode needs sv <= 0.5 s0, trusted: no fit frames")
+
+# ---------------------------------------------------------------- F: two threads on V
+F_MAIN = r"""
+extern uintptr_t _beginthreadex(void *, unsigned, unsigned (*)(void *), void *, unsigned, unsigned *);
+static volatile int io_stop = 0, io_done = 0; static volatile uint32_t io_picks = 0, io_rescans = 0;
+static pm4_rt_t frow[1];
+static unsigned io_fn(void *u)
+{
+    (void)u;
+    while (!io_stop) {
+        mvinv_tick();
+        if (__atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) { mvfg_pick(); io_picks++; }
+        gvf_tick();
+        if (!V.ok && !g_mvw_next_req) {                    /* a fresh walk (the IO thread owns V) */
+            memset(g_mvw, 0, sizeof(g_mvw)); memset(g_mvban, 0, sizeof(g_mvban)); memset(g_gvf_ord, 0, sizeof(g_gvf_ord));
+            g_mvw_ndead = 0; g_mvw_gaveup = 0; g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0; g_gvf_addr = 0;
+            if (logn > 30000u) log_clear();
+            scan_rows(frow, 1); io_rescans++;
+        }
+    }
+    io_done = 1;
+    return 0;
+}
+static int is_dec(const float *d)
+{
+    gvw_dec_t h[GVW_MAXH];
+    int n = gvw_hyps(0, 5u, 7u, 0u, 1920u, 1080u, h, GVW_MAXH);
+    for (int i = 0; i < n; i++) if (d[0] == h[i].ax && d[1] == h[i].ay && d[2] == h[i].bx && d[3] == h[i].by) return 1;
+    return 0;
+}
+int main(void)
+{
+    fsession(1);
+    frow[0] = tso(AX, 7, 1920, 1080, 960);
+    scan_rows(frow, 1);
+    _beginthreadex(0, 0, io_fn, 0, 0, 0);
+    uint32_t reads = 0, torn = 0, odd = 0, fails = 0, stale = 0;
+    for (uint32_t i = 0; i < 400000u && io_picks < 1500u; i++) {
+        uint32_t tt[8], b, gen; uint64_t a; float sc, dec[4];
+        if (gv_mvfg_target(tt, &a, &b, &gen, &sc) != 1) continue;
+        reads++;
+        odd += gen & 1u;
+        if (gv_mvfg_wide(dec) && !is_dec(dec)) torn++;
+        if (i % 5u == 0u) { gv_mvfg_invalid_gen(gen); fails++; }
+        else if (i % 11u == 0u) { gv_mvfg_invalid_gen(gen - 2u); stale++; }
+        else { mkframe((int)i, 0); gv_mvfg_fit(sst, gen); }
+    }
+    io_stop = 1;
+    while (!io_done) {}
+    printf("F reads %u picks %u rescans %u fails %u stale %u torn %u odd %u gen %u\n", reads, io_picks, io_rescans, fails,
+           stale, torn, odd, V.gen);
+    ASSERT(reads > 1000u && io_picks > 100u && torn == 0u && odd == 0u && !(V.gen & 1u));
+    printf("F ok\n");
+    return 0;
+}
+"""
+
+
+def part_f() -> None:
+    tgw = load("test_gv_walk")
+    body = tgw.glue_body()
+    body = body.replace('#include "gvwide.c"', '#include "gvwide.c"\n#define GV_FIT 1\n#include "gvfit.c"', 1)
+    glue = tgw.GLUE[:tgw.GLUE.index("int main(void)")]
+    cm = C_MAIN[:C_MAIN.index("int main(void)")]
+    extra = tgw.GVC.fn("gv_mvfg_invalid_gen") + tgw.GVC.fn("gv_mvfg_wide_strict") + tgw.GVC.fn("gv_mvfg_wide")
+    body = body.replace(tgw.GLUE, glue + extra + cm + F_MAIN)
+    body = body.replace('    printf("  lg: %s", line);\n', '')      # quiet: the IO thread logs thousands of lines
+    out = run_c("gvfit_threads", body)
+    assert "F ok" in out, out[-3000:]
+    print("F two threads: " + re.search(r"F reads .*", out).group(0) +
+          " - the canvas thread only publishes {gen} failures, the IO thread alone writes V: no torn decode, no odd gen")
 
 # ---------------------------------------------------------------- D: static
 def part_d() -> None:
@@ -372,6 +564,16 @@ def part_d() -> None:
     assert "#if !defined(GV_FIT) && defined(__PS4__)\n#define GV_FIT 1" in gv
     assert "if (g_gvwide_fg && g_scan_state != 2) gvf_tick();" in gv
     assert "return g_gvwide_fg ? 3u + GVW_HMAX : 3u;" in gv
+    # review R-GC1: one writer of V, bad run per generation, failure names its generation, strict px-scale check
+    k = gv.index("void gv_mvfg_invalid(void)\n{")
+    inv = gv[k:k + 900]
+    assert inv.index("if (!g_mvinv_apply) {") < inv.index("mvw_invalid();") < inv.index("__atomic_add_fetch(&V.gen")
+    assert "if (!g_mvinv_apply) { __atomic_store_n(&g_mvinv_req," in inv
+    assert "    mvinv_tick();   // the canvas check failed a target generation" in gv
+    assert "if (cv_mv_pgen != cv_mv_bgen) { cv_mv_bgen = cv_mv_pgen; cv_mv_bad = 0; }" in cl
+    assert "if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k((const float *)(g_work + CV_O(GMV_STATS)), .5f);" in cl
+    assert "gv_mvfg_invalid_gen(cv_mv_pgen);" in cl
+    assert "#define GVF_FREE_FIT 0" in (SRC / "gvfit.c").read_text(encoding="utf-8")
     floats = int(re.search(r"#define GVF_STATS_FLOATS (\d+)u", gh).group(1))
     b1 = int(re.search(r"#define GVF_B1 +(\d+)u", gh).group(1))
     b2 = int(re.search(r"#define GVF_B2 +(\d+)u", gh).group(1))
@@ -388,6 +590,8 @@ def main() -> None:
     part_a()
     part_b()
     part_c()
+    part_e()
+    part_f()
     part_d()
     print("test_gvfit: all parts passed")
 

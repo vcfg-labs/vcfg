@@ -19,6 +19,7 @@ STABLE = 2               # the same answer on this many informative frames in a 
 STABLE_FIT = 4           # ... for a 'fit' decode (no usual encoding near)
 SLOPE_TOL_Y = 0.35       # y slope tolerance when x matches and the y line is weaker
 FIT_R2 = 0.90            # both axes for a 'fit' decode
+FREE_FIT = False         # a free 'fit' decode is off (review R-GC1): only the named decodes snap
 
 
 def hyps(num, W=1920.0, H=1080.0):
@@ -77,7 +78,7 @@ def robust_fit(r, f):
     rr, ff = r[keep], f[keep]
     mr, mf = rr.mean(), ff.mean()
     vr = ((rr - mr) ** 2).mean(); vf = ((ff - mf) ** 2).mean(); cv = ((rr - mr) * (ff - mf)).mean()
-    r2 = cv * cv / (vr * vf) if vr > 0 and vf > 1e-9 else 0.0
+    r2 = cv * cv / (vr * vf) if vr > 1e-12 * (1 + mr * mr) and vf > 1e-9 else 0.0
     return a, b, r2, int(keep.sum()), float(np.sqrt(vf)), mr
 
 
@@ -125,8 +126,10 @@ class GvFit:
             return None
         detx = fx[2] >= R2_MIN and fx[4] >= STD_MIN and fx[3] * 2 >= len(P)
         dety = fy[2] >= R2_MIN and fy[4] >= STD_MIN and fy[3] * 2 >= len(P)
-        if not detx:
+        if not detx or fx[0] == 0:
             return None
+        if fy[0] == 0:
+            dety = False
 
         def match(ax_fit, b_fit, mr, ah, bh, tol=SLOPE_TOL):
             if ah == 0:
@@ -144,7 +147,7 @@ class GvFit:
             m = [h for h in mx if match(fy[0], fy[1], fy[5], h[2], h[4], SLOPE_TOL_Y)]
             if len(m) == 1:
                 return m[0][:5] if ok(m[0]) else None
-            if 'fit' in self.excluded or fx[2] < FIT_R2 or fy[2] < FIT_R2 or fy[3] < MIN_PTS:
+            if not FREE_FIT or 'fit' in self.excluded or fx[2] < FIT_R2 or fy[2] < FIT_R2 or fy[3] < MIN_PTS:
                 return None
             return ('fit', fx[0], fy[0], fx[1], fy[1])
         # y not determined: only a unique x match
