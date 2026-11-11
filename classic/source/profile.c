@@ -105,8 +105,8 @@ static int (*g_prd)(const void *p, size_t n) = NULL;
 static uint32_t g_pgame = 0;          // the largest game frame (draws) a scan saw
 static uint64_t g_popen_t = 0;
 static struct { uint64_t a; uint32_t ndw; uint8_t kind, depth; } g_pq[PROF_MAXP];
-static uint32_t g_pqn = 0, g_pqi = 0;
-static uint64_t g_pseen[2048];
+static uint32_t g_pqn = 0, g_pqi = 0, g_pqc = 0;   // g_pqc: the constant-buffer pass (v2 camera)
+static uint64_t g_pseen[PROF_SEEN];
 static struct { uint64_t a, bytes; char desc[112]; } g_ptg[PROF_TGT_N];
 static uint32_t g_ptgn = 0;
 static uint32_t g_round = 0, g_next = 0, g_rgoal = 0, g_rdcb = 0, g_rmiss = 0;
@@ -174,9 +174,9 @@ void prof_target(uint64_t addr, uint64_t bytes, const char *desc)
 
 static int prof_seen(uint64_t a)   // dedupe of IBs / tables per round
 {
-    uint32_t h = (uint32_t)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 53);   // 11 bits
+    uint32_t h = (uint32_t)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 51);   // 13 bits
     for (int i = 0; i < 32; i++) {
-        uint32_t j = (h + (uint32_t)i) & 2047u;
+        uint32_t j = (h + (uint32_t)i) & (PROF_SEEN - 1u);
         if (g_pseen[j] == a) return 1;
         if (!g_pseen[j]) { g_pseen[j] = a; return 0; }
     }
@@ -188,6 +188,27 @@ static void prof_push(uint64_t a, uint32_t ndw, int kind, int depth)
     if (prof_seen(a)) return;
     g_pq[g_pqn].a = a; g_pq[g_pqn].ndw = ndw; g_pq[g_pqn].kind = (uint8_t)kind; g_pq[g_pqn].depth = (uint8_t)depth;
     g_pqn++;
+}
+
+// v2 camera (CAMCB): a buffer resource V# of a constant buffer. Word 1 carries the stride in bits 16..29, so the old
+// "8-byte pointer < 2^47" test never took one. Accepted: type 0 (buffer), data format 1..14, no swizzle / tiling bits,
+// base_hi 16 bits, 64 .. 4096 bytes (num_records x stride, stride 0 = bytes): constant buffers, not vertex / index data.
+int prof_vsharp_cb(const uint32_t w[4], uint64_t *base, uint32_t *ndw)
+{
+    if ((w[3] >> 30) != 0u) return 0;                                   // TYPE: buffer
+    uint32_t dfmt = (w[3] >> 15) & 0xFu;
+    if (dfmt < 1u || dfmt > 14u) return 0;
+    if ((w[3] >> 23) & 1u) return 0;                                    // ADD_TID_ENABLE (bit 29 is MTYPE: GNM CBs set it,
+                                                                        // e.g. w3 0x20077fac, so the review's 0x49 mask is not used)
+    if (w[1] >> 30) return 0;                                           // cache swizzle / swizzle enable
+    for (int c = 0; c < 4; c++) { uint32_t sel = (w[3] >> (3 * c)) & 7u; if (sel == 2u || sel == 3u) return 0; }
+    uint64_t b = ((uint64_t)(w[1] & 0xFFFFu) << 32) | (w[0] & ~3u);
+    uint32_t stride = (w[1] >> 16) & 0x3FFFu;
+    uint64_t bytes = (uint64_t)w[2] * (stride ? stride : 1u);
+    if (bytes < 64u || bytes > 4096u || b < 0x100000ull || b >= (1ull << 47)) return 0;
+    *base = b;
+    *ndw = bytes > PROF_CB_DW * 4u ? PROF_CB_DW : (uint32_t)((bytes + 3u) >> 2);
+    return 1;
 }
 
 typedef struct {
@@ -209,11 +230,13 @@ static void prof_parse_chunk(prof_pstate_t *ps, const uint32_t *p, uint32_t n, u
             uint32_t op = P_OP(w);
             if (t == 3u && ((op >= 0x24u && op <= 0x2Eu) || op == 0x30u || op == 0x35u || op == 0x38u ||
                             op == 0x9Cu || op == 0x9Du || op == 0x15u || op == 0x16u)) {   // draw / dispatch
-                static const uint32_t ud[3] = { 0x00Cu, 0x04Cu, 0x240u };
-                for (int s = 0; s < 3; s++)
+                static const uint32_t ud[7] = { 0x00Cu, 0x04Cu, 0x08Cu, 0x0CCu, 0x10Cu, 0x14Cu, 0x240u };   // PS VS GS ES HS LS CS
+                for (int s = 0; s < 7; s++)
                     for (uint32_t k = 0; k + 1u < 16u; k++) {
                         uint64_t a = (uint64_t)g_sh[ud[s] + k] | ((uint64_t)g_sh[ud[s] + k + 1u] << 32);
                         if (!(a & 3u) && a >= 0x100000ull && a < (1ull << 47)) prof_push(a, PROF_TBL_DW, PROF_K_TABLE, ps->depth + 1);
+                        uint64_t cb; uint32_t cn;   // v2 camera: an inline constant-buffer V# in user data
+                        if (k + 3u < 16u && prof_vsharp_cb(&g_sh[ud[s] + k], &cb, &cn)) prof_push(cb, cn, PROF_K_TABLE, 3);
                     }
             }
             if (pn == 1u) continue;
@@ -227,7 +250,9 @@ static void prof_parse_chunk(prof_pstate_t *ps, const uint32_t *p, uint32_t n, u
             if (ps->idx < 3u) ps->ib[ps->idx] = w;
             if (ps->idx == 2u) {
                 uint64_t a = (uint64_t)(ps->ib[0] & ~3u) | ((uint64_t)(ps->ib[1] & 0xFFFFu) << 32);
-                prof_push(a, ps->ib[2] & 0xFFFFFu, PROF_K_IB, ps->depth + 1);
+                // v2 camera: a CHAIN IB (bit 20) continues the same level (as pm4scan.c), it does not nest
+                int chain = (int)((ps->ib[2] >> 20) & 1u);
+                prof_push(a, ps->ib[2] & 0xFFFFFu, PROF_K_IB, chain ? (ps->depth ? ps->depth : 1) : ps->depth + 1);
             }
         }
         ps->idx++;
@@ -285,10 +310,14 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
             if (!(flags & PROF_F_CHANGED)) {
                 if (kind == PROF_K_DCB || kind == PROF_K_IB)
                     prof_parse_chunk(&ps, g_stage, n, ndw - o - n);
-                else if (kind == PROF_K_TABLE && depth < 2 && o == 0) {   // one level of nested tables (EUD) from g_stage
+                else if (kind == PROF_K_TABLE && depth <= 2 && o == 0) {   // nested tables (EUD) + CB V# from g_stage
                     for (uint32_t k = 0; k + 1u < n && k + 1u < 32u; k += 2u) {
                         uint64_t ta = (uint64_t)g_stage[k] | ((uint64_t)g_stage[k + 1u] << 32);
-                        if (!(ta & 7u) && ta >= 0x100000ull && ta < (1ull << 47)) prof_push(ta, PROF_TBL_DW, PROF_K_TABLE, 2);
+                        if (!(ta & 7u) && ta >= 0x100000ull && ta < (1ull << 47)) prof_push(ta, PROF_TBL_DW, PROF_K_TABLE, depth + 1);
+                    }
+                    for (uint32_t k = 0; k + 3u < n; k += 4u) {   // v2 camera: constant-buffer V# in the table (depth 3: leaf)
+                        uint64_t cb; uint32_t cn;
+                        if (prof_vsharp_cb(&g_stage[k], &cb, &cn)) prof_push(cb, cn, PROF_K_TABLE, 3);
                     }
                 }
             }
@@ -363,6 +392,8 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         uint32_t s1 = __atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) return;
         static prof_ent_t e[PROF_MAXE];
+        if (g_rgoal) { g_lastf = g_pub.frame; goto latched; }   // v2 camera: entries latched at the round start (one
+                                                                // frame); frames published meanwhile count as seen
         uint32_t n = g_pub.n, fr = g_pub.frame, cut = g_pub.cut;
         if (n > PROF_MAXE) return;
         memcpy(e, g_pub.e, n * sizeof(prof_ent_t));
@@ -387,26 +418,31 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
             prof_raw(hd, 16);
             prof_raw(e, n * 16u);
             memset(g_sh, 0, sizeof(g_sh));
+            g_pqc = 0;
         }
-        g_rframe = fr;
-        if (n > g_rgoal) g_rgoal = n;
-        if (n <= g_next) {
-            if (++g_rmiss < 8u) return;
-            g_rgoal = g_next;
-        } else {
-            g_rmiss = 0;
-            while (g_next < n && prof_now() - t0 < PROF_BUDGET_US) {
-                const prof_ent_t *x = &e[g_next++];
-                if (prof_copy(x->a, x->bytes / 4u, PROF_K_DCB, x->call, x->entry, 0)) g_rdcb++;
-            }
-            if (g_next < g_rgoal) return;
+    latched:
+        while (g_next < g_rgoal && prof_now() - t0 < PROF_BUDGET_US) {
+            const prof_ent_t *x = &e[g_next++];
+            if (prof_copy(x->a, x->bytes / 4u, PROF_K_DCB, x->call, x->entry, 0)) g_rdcb++;
         }
+        if (g_next < g_rgoal) return;
     }
-    while (g_pqi < g_pqn && prof_now() - t0 < PROF_BUDGET_US) {   // IBs and tables within shared tick budget
-        uint32_t i = g_pqi++;
+    // v2 camera: constant buffers (depth 3, <= 2 KB) first, before ring buffers on the CPU side move on: whenever an IB /
+    // table queued some, they are copied before the next IB / table, all within the one tick budget
+    for (;;) {
+        while (g_pqc < g_pqn && prof_now() - t0 < PROF_BUDGET_US) {
+            uint32_t i = g_pqc++;
+            if (g_pq[i].depth != 3u || !g_pq[i].ndw) continue;
+            prof_copy(g_pq[i].a, g_pq[i].ndw, g_pq[i].kind, 0xFFFFu, 0xFFFFu, g_pq[i].depth);
+            g_pq[i].ndw = 0;   // done
+        }
+        if (g_pqc < g_pqn) return;                 // budget used up
+        while (g_pqi < g_pqn && g_pq[g_pqi].depth == 3u) g_pqi++;   // constant buffers: copied above
+        if (g_pqi >= g_pqn) break;
+        if (prof_now() - t0 >= PROF_BUDGET_US) return;
+        uint32_t i = g_pqi++;                      // one IB / table, then its constant buffers
         prof_copy(g_pq[i].a, g_pq[i].ndw, g_pq[i].kind, 0xFFFFu, 0xFFFFu, g_pq[i].depth);
     }
-    if (g_pqi < g_pqn) return;
     while (g_tdone < g_ptgn && prof_now() - t0 < PROF_BUDGET_US) {   // candidate target blocks within shared tick budget
         uint32_t t = g_tdone, k = g_tblk++;
         if (k == 0) {
@@ -426,7 +462,7 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
              g_pqn, g_ptgn, g_pbytes);
     prof_text(s);
     memset(g_pseen, 0, sizeof(g_pseen));
-    g_round++; g_next = 0; g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_tblk = 0;
+    g_round++; g_next = 0; g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_pqn = 0; g_pqi = 0; g_pqc = 0; g_tdone = 0; g_tblk = 0;
     if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); }
 }
 

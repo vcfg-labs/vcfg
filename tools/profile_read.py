@@ -11,6 +11,7 @@ records: REPORT_PAIRS.txt) and the full-resolution scenes of pairs_full (/data/b
   python tools/profile_read.py PROFILE.bin --dump DIR      write every chunk as DIR/<kind>_<addr>.bin
   python tools/profile_read.py PROFILE.bin --pairs DIR     v2: each motion pair as DIR/pair<i>.npz + colour / depth
                                                            previews (PPM / PGM, 160 x 90 grid)
+  python tools/profile_read.py PROFILE.bin --camera        camera ViewProj per round (tools/camfind.py): yaw / pitch / FOV
   python tools/profile_read.py PROFILE.bin --fit-mv        v2: fit the decode of every velocity candidate over the pairs
                                                            (tools/mvfit.py) and print the gv_wide / gvcache line
   python tools/profile_read.py pairs-<CUSA>-<ver>.bin [--scenes DIR]   pairs_full scenes: summary [+ DIR/scene<i>_{0,1}.ppm
@@ -38,8 +39,11 @@ def parse(path: pathlib.Path) -> dict:
         raise SystemExit(f"{path}: not a profile v1 / v2 or pairs file (magic {b[:8]!r})")
     p, out = 8, {"text": [], "submits": [], "chunks": [], "end": None, "truncated": False, "pairs": [], "scenes": [],
                  "version": 2 if b[:8] == MAGICS[1] else 1, "kind": "pairs" if b[:8] == PAIRS_MAGIC else "profile"}
+    rec = -1
     while p + 8 <= len(b):
         typ, ln = struct.unpack_from("<II", b, p)
+        rec += 1
+        foff = p
         p += 8
         if p + ln > len(b):
             out["truncated"] = True
@@ -62,7 +66,7 @@ def parse(path: pathlib.Path) -> dict:
             data = pay[28:28 + ndw * 4]
             flags = struct.unpack_from("<I", pay, 28 + ndw * 4)[0]
             out["chunks"].append({"addr": a, "kind": kind, "frame": fr, "round": rnd, "call": call, "entry": entry,
-                                  "ndw": ndw, "data": data, "flags": flags})
+                                  "ndw": ndw, "data": data, "flags": flags, "rec": rec, "foff": foff})
         elif typ == R_PAIR:
             try:
                 out["pairs"].append(mvfit().parse_pair(pay))
@@ -376,12 +380,17 @@ def main() -> None:
     ap.add_argument("--fit-mv", action="store_true")
     ap.add_argument("--with-pairs", help="pairs-<CUSA>-<ver>.bin: reference flow of --fit-mv from its full scenes")
     ap.add_argument("--scenes")
+    ap.add_argument("--camera", action="store_true", help="ViewProj per round from tables / constant buffers (camfind.py)")
     a = ap.parse_args()
     pr = parse(pathlib.Path(a.profile))
     summary(pr, a.text)
     print_pairs(pr)
     if a.pairs:
         dump_pairs(pr, pathlib.Path(a.pairs))
+    if a.camera:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import camfind
+        print("\n".join(camfind.report(pr)))
     if a.fit_mv:
         fit_mv(pr, parse(pathlib.Path(a.with_pairs))["scenes"] if a.with_pairs else None)
     if a.scenes:

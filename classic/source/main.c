@@ -34,6 +34,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "gv.h"
 #include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
 #include "scanlog.h"   // persistent scan log /data/bb_probe/scan-<CUSA>.txt (queued anywhere, written by io_thread)
+#include "profile_pairs.h"   // pp_pool_tail (motion pairs)
 #include "profile.h"   // one-run game profile /data/bb_probe/profile-<CUSA>-<ver>.bin (copies on io_thread)
 #include "vov_glue.h"
 #include "menu_combo.h"
@@ -4053,10 +4054,10 @@ static void *io_thread(void *arg)
                 static int np_told = 0;
                 uint64_t nva = 0, nsz = 0; uint32_t nst = 0;
                 const NpPlan *npl = np_told ? NULL : np_ready_plan(&nva, &nsz, &nst);
-                if (npl) {
-                    uint64_t at = (npl->used + 0xFFFFu) & ~(uint64_t)0xFFFFu;
+                if (npl) {   // pairs4 (review #3): the view is not 64 KB aligned: align the ABSOLUTE end of the canvas groups
+                    uint64_t tva = 0, tsz = 0;
                     np_told = 1;
-                    if (at < nsz) gv_pairs_set_pool((void *)(uintptr_t)(nva + at), nsz - at);
+                    if (pp_pool_tail(nva, nsz, npl->used, &tva, &tsz)) gv_pairs_set_pool((void *)(uintptr_t)tva, tsz);
                 }
             }
 #endif

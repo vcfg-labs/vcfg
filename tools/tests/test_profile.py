@@ -238,7 +238,7 @@ static void test_p1_stage_only(void)
     memset(g_pseen, 0, sizeof(g_pseen));
     memset(g_sh, 0, sizeof(g_sh));
     g_pqn = g_pqi = 0;
-    g_pst8 = 1; g_round = 0; g_next = 0;
+    g_pst8 = 1; g_round = 0; g_next = 0; g_rgoal = 0; g_pqc = 0;
     rd_max = 0; p1_prev = 0; p1_fail_at = 0; p1_guard = 1;
 
     /* Run through public prof_submit / prof_flip / prof_io_tick so d8b45d0's live re-reads fault or see 0xFFFFFFFF */
@@ -260,7 +260,7 @@ static void test_p1_stage_only(void)
     for (uint32_t i = 0; i < 12288u; i++) md[i] = 0x80000000u;
     md[8192] = PKT3(0x3F, 2); md[8193] = (uint32_t)ib2_a; md[8194] = (uint32_t)(ib2_a >> 32) & 0xFFFFu; md[8195] = 16u;
     memset(g_pseen, 0, sizeof(g_pseen));
-    g_pst8 = 1; g_round = 0; g_next = 0; g_pqn = g_pqi = 0; g_parm = 1;
+    g_pst8 = 1; g_round = 0; g_next = 0; g_rgoal = 0; g_pqc = 0; g_pqn = g_pqi = 0; g_parm = 1;
     p1_prev = 0; p1_fail_at = m1; p1_fail_end = m0 + 49152ull; p1_fail_hit = 0; p1_after_fail = 0; p1_guard = 1;
     void *mp = (void *)(uintptr_t)m0; uint32_t msz = 12288u * 4u;
     prof_submit(1, &mp, &msz);
@@ -279,7 +279,7 @@ static void test_p2_wbuf_and_budget(void)
 {
     out_path = "@OUT@.p2";
     g_pst8 = 0; g_pfd = -1; g_pbytes = 0; g_popen_t = 0;
-    g_round = 0; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0;
+    g_round = 0; g_next = 0; g_rgoal = 0; g_pqc = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0;
     memset(g_pseen, 0, sizeof(g_pseen));
     g_ptgn = 0;
     prof_target(VEL, 1920u * 1088u * 4u, "16_16 FLOAT 1920x1080 t0");
@@ -368,7 +368,7 @@ static void test_p4_fluctuating_and_rounds(void)
     p4_build();
     out_path = "@OUT@.p4";
     g_pst8 = 0; g_pfd = -1; g_pbytes = 0; g_popen_t = 0;
-    g_round = 0; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
+    g_round = 0; g_next = 0; g_rgoal = 0; g_pqc = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
     g_parm = 1;
     /* Seed 4-frame window with 4 entries, then land on a 2-entry dip frame right as round 0 tries to start */
     p4_frame(4); p4_frame(4); p4_frame(4); p4_frame(2);
@@ -395,7 +395,7 @@ static void test_r1_changed(void)
     /* 1) 2-round capture: round 0 call 0 rewritten mid-copy -> PROF_F_CHANGED; round 1 clean -> best_round == 1 */
     out_path = "@OUT@.r1";
     g_pst8 = 0; g_pfd = -1; g_pbytes = 0; g_popen_t = 0;
-    g_round = 0; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
+    g_round = 0; g_next = 0; g_rgoal = 0; g_pqc = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
     g_parm = 1;
     for (int w = 0; w < 4; w++) frame();
     uint32_t *e0 = (uint32_t *)(uintptr_t)ent_a[0];
@@ -419,7 +419,7 @@ static void test_r1_changed(void)
     /* 2) Multi-slice last-dword rewrite (dw 8191) skips torn parse; 3) unmap right after memcpy -> CHANGED */
     out_path = "@OUT@.r1x";
     g_pst8 = 0; g_pfd = -1; g_pbytes = 0; g_popen_t = 0;
-    g_round = 0; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
+    g_round = 0; g_next = 0; g_rgoal = 0; g_pqc = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_ptgn = 0;
     prof_io_tick("CUSA99999", "01.00", tnow); tnow += 20000;
     ASSERT(g_pst8 == 1);
 

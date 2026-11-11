@@ -210,10 +210,16 @@ static void emu_pcopy(const uint32_t *tb, uint32_t gx, uint32_t gy, uint32_t fra
             }
     }
 }
+/* pairs4 barrier order (review REVIEW_PAIRS3_CARBON #1 / #2): DB / CB meta flushes before the drain label, a CB/DB
+   ACQUIRE_MEM (0x86007FC0) over every game target before the first dispatch that reads it, an L2 0x80C40000 before
+   the dispatches and another one after the last dispatch and before the done label */
+static uint32_t emu_acq_cbdb = 0, emu_acq_l2 = 0;
 static void emulate(const uint32_t *p, uint32_t ndw, uint32_t frame)
 {
     uint64_t pgm = 0, tbl = 0;
     uint32_t i = 0;
+    int meta_db = 0, meta_cb = 0, drained = 0, l2_before = 0, l2_after = 0, ndisp = 0;
+    uint64_t acq[32]; uint32_t nacq = 0;
     emu_frags++;
     if (ndw > emu_maxdw) emu_maxdw = ndw;
     while (i < ndw) {
@@ -227,10 +233,21 @@ static void emulate(const uint32_t *p, uint32_t ndw, uint32_t frame)
             if (b[0] == 0x20C) pgm = ((uint64_t)b[1] << 8) | ((uint64_t)(b[2] & 0xFFu) << 40);
         } else if (op == 0x15) {
             ASSERT(tbl && pgm && n == 4);
+            ASSERT(drained && l2_before && !l2_after);
+            {   /* the target this dispatch reads was acquired (CB/DB action over its base) */
+                const uint32_t *tt = (const uint32_t *)(uintptr_t)tbl;
+                uint64_t ta = pgm == GVA(g_gpu_ + g_off_gvc8) ? t_base(tt) : t_base(tt + 8);
+                int hit = 0;
+                for (uint32_t q = 0; q < nacq; q++) hit |= acq[q] == ta;
+                ASSERT(hit);
+            }
+            ndisp++;
             if (pgm == GVA(g_gpu_ + g_off_gvc8)) { emu_gvc8((const uint32_t *)(uintptr_t)tbl, b[0], b[1], frame); emu_disp_gvc8++; }
             else { ASSERT(g_gp_off_pcopy && pgm == GVA(g_gpu_ + g_gp_off_pcopy)); emu_pcopy((const uint32_t *)(uintptr_t)tbl, b[0], b[1], frame); emu_disp_pcopy++; }
         } else if (op == 0x47) {
             ASSERT(n == 5 && b[0] == 0x528);
+            if ((b[2] >> 29) == 2u && !drained) { ASSERT(meta_db && meta_cb); drained = 1; }
+            else if ((b[2] >> 29) == 2u) ASSERT(ndisp && l2_after);   /* the done label: after the L2 write-back */
             uint64_t a = (uint64_t)b[1] | ((uint64_t)(b[2] & 0xFFFFu) << 32);
             chk_write((void *)(uintptr_t)a, 8);
             if ((b[2] >> 29) == 3u) *(volatile uint64_t *)(uintptr_t)a = tnow * 1000u + emu_labels;   /* "GPU ticks" */
@@ -241,10 +258,24 @@ static void emulate(const uint32_t *p, uint32_t ndw, uint32_t frame)
             uint64_t a = (uint64_t)b[1] | ((uint64_t)b[2] << 32);
             ASSERT((uint32_t)*(volatile uint64_t *)(uintptr_t)a == b[3]);   /* the label it waits for was written before */
             emu_waits++;
-        } else ASSERT(op == 0x46 || op == 0x58);
+        } else if (op == 0x46) {
+            if (b[0] == 0x2Cu) { ASSERT(!drained); meta_db = 1; }
+            if (b[0] == 0x2Eu) { ASSERT(!drained); meta_cb = 1; }
+        } else if (op == 0x58) {
+            ASSERT(n == 6);
+            if (b[0] == 0x86007FC0u) {
+                ASSERT(drained && !ndisp && nacq < 32);
+                acq[nacq++] = ((uint64_t)b[3] << 8) | ((uint64_t)(b[4] & 0xFFu) << 40);
+                emu_acq_cbdb++;
+            } else if (b[0] == 0x80C40000u) {
+                if (!ndisp) { ASSERT(drained); l2_before = 1; } else l2_after = 1;
+                emu_acq_l2++;
+            } else ASSERT(b[0] == 0x88400000u);
+        } else ASSERT(0 && "unexpected packet");
         i += 1u + n;
     }
     ASSERT(i == ndw);
+    ASSERT(drained && l2_before && l2_after && ndisp);
 }
 
 /* one game-size scan frame: depth, the two velocity candidates, a refused one, a display and a too-small target */
@@ -309,6 +340,8 @@ int main(void)
     ASSERT(maps == (@POOL@ ? 1u : 2u) + (strlen("@FULLFLAG@") ? 1u : 0u));   /* control [+ grids] [+ full] */
     ASSERT(GQ.rej[1] > 0);           /* the static start was probed and rejected */
     ASSERT(emu_waits == emu_frags && emu_labels == 4u * emu_frags);   /* ts0, drain, ts1, done */
+    ASSERT(emu_acq_l2 == 2u * emu_frags && emu_acq_cbdb >= emu_frags);
+    printf("E barriers: %u CB/DB acquires (one per distinct target), %u L2 actions (2 per fragment)\n", emu_acq_cbdb, emu_acq_l2);
     prof_end("glue end");
     printf("DRIVER OK\n");
     return 0;

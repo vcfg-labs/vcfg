@@ -64,7 +64,7 @@ int pp_motion(const uint8_t *y0, const uint8_t *y1, uint32_t w, uint32_t h, cons
 // repeat the even row's chroma, so only even rows are stored: lossless with respect to what the GPU wrote)
 void pp_ycocg_y_row(const uint32_t *pk, uint32_t w, uint8_t *y);         // w luma bytes
 void pp_ycocg_c_row(const uint32_t *pk, uint32_t w, uint8_t *cocg);      // (w / 2) x {Co, Cg}
-void pp_depth24_row(const uint32_t *f32, uint32_t w, uint8_t *out);      // the top 24 bits of each float, little-endian
+void pp_depth24_row(const uint32_t *fbits, uint32_t w, uint8_t *out);      // the top 24 bits of each float, little-endian
 
 // record layouts (little-endian, packed by construction: only 4 / 8-byte fields, 8-aligned)
 typedef struct {
@@ -90,3 +90,7 @@ typedef struct {
     uint32_t zw, zh, zfmt, colour_codec, depth_codec, pair_index;   // codec 1 = Y8 plane + CoCg 4:2:0 plane; 1 = f32 top 24 bits
 } pp_scene_hdr_t;                             // 80 bytes; then Y0, C0, Y1, C1, depth(T), zero pad to 4
 uint64_t pp_scene_bytes(uint32_t w, uint32_t h, uint32_t zw, uint32_t zh);   // payload size (header included, padded)
+// the free tail of a netpool view for the grids: va = the view (NOT 64 KB aligned on the console: 0x2014b4000), used = end
+// of the canvas groups FROM THE VIEW START (np_plan_at), size = the view. The tail starts at the next 64 KB-aligned
+// ABSOLUTE address. 0 = no room.
+int pp_pool_tail(uint64_t va, uint64_t size, uint64_t used, uint64_t *tail_va, uint64_t *tail_bytes);

@@ -155,6 +155,16 @@ int main(void)
         ASSERT(pp_scene_bytes(1920, 1080, 1920, 1080) == 80u + 2u * (1920u * 1080u + 960u * 540u * 2u) + 1920u * 1080u * 3u);
         ASSERT(pp_scene_bytes(3, 3, 1, 1) == ((80u + 2u * (9u + 1u * 2u * 2u) + 3u + 3u) & ~3u));
         printf("A4 codecs written, scene 1080p = %llu bytes\n", (unsigned long long)pp_scene_bytes(1920, 1080, 1920, 1080));
+    {   /* pairs4: netpool tail (review #3) with the console's CUSA13323 numbers: view 0x2014b4000 (not 64 KB aligned),
+           32 MB, canvas groups end 0x17bc000 from the view start -> 0x202c70000; the relative rounding gave 0x202c74000 */
+        uint64_t tv = 0, tb = 0;
+        ASSERT(pp_pool_tail(0x2014b4000ull, 32ull << 20, 0x17bc000ull, &tv, &tb));
+        ASSERT(tv == 0x202c70000ull && (tv & 0xFFFFu) == 0 && tb == 0x2014b4000ull + (32ull << 20) - 0x202c70000ull && tb >= 0x1d0000u);
+        uint64_t t2 = 0, b2 = 0;
+        ASSERT(!pp_pool_tail(0x2014b4000ull, 32ull << 20, 32ull << 20, &t2, &b2));
+        ASSERT(!pp_pool_tail(0x2014b4000ull, 0x17c0000ull, 0x17bc000ull, &t2, &b2) || t2 < 0x2014b4000ull + 0x17c0000ull);
+        printf("A5 netpool tail: 0x%llx, 0x%llx bytes (absolute 64 KB alignment)\n", (unsigned long long)tv, (unsigned long long)tb);
+    }
     }
     // B: profile v2 records
     prof_io_tick("CUSA99999", "01.00", tnow);

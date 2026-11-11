@@ -64,6 +64,7 @@ static int g_gpg_pool = 0;                                            // the gri
 void gv_pairs_set_pool(void *va, uint64_t bytes)
 {
     if (!g_gp_pool && va && bytes >= 0x10000u && !((uintptr_t)va & 0xFFFFu)) { g_gp_pool_sz = bytes; g_gp_pool = (uint8_t *)va; }
+    else if (!g_gp_pool) lg("PAIRS pool tail refused: va %p bytes 0x%llx (not 64 KB aligned / too small)\n", va, (unsigned long long)bytes);
 }
 // CPU lines of pool memory written back + invalidated (the pool is not coherent with the CPU caches, canvas_live.h
 // cv_np_fresh): before the CPU reads what the GPU wrote there, and once after the set-up
@@ -126,12 +127,16 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
     uint64_t l0 = GVA(&ctl[0]), l1 = GVA(&ctl[1]);
     uint32_t *p0 = p;
     p = ts_eop(p, &ctl[2]);
-    // wait for everything before this entry (the previous frame; the EOP flushes the CB / DB caches), CB / DB metadata once
+    // pairs4 (review REVIEW_PAIRS3_CARBON #1, checked against sid.h / our own recipes): event 0x28 of the EOP is
+    // BOTTOM_OF_PIPE_TS - a drain + label, NOT a cache flush. So the CB / DB metadata flushes go first, then the drain
+    // (all of the previous frame retired), then - below, per distinct target - the CB / DB ACQUIRE_MEM of emit_capture /
+    // canvas_live.h, and the L2 action 0x80C40000 our other fragments use before a pass reads CPU-written tables.
+    *p++ = PKT3(0x46, 1, 0); *p++ = 0x0000002Cu;                                       // FLUSH_AND_INV_DB_META
+    *p++ = PKT3(0x46, 1, 0); *p++ = 0x0000002Eu;                                       // FLUSH_AND_INV_CB_META
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;                                        // CS_PARTIAL_FLUSH
     *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)l0; *p++ = 0x40000000u | ((uint32_t)(l0 >> 32) & 0xFFFFu); *p++ = fs; *p++ = 0;
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13; *p++ = (uint32_t)l0; *p++ = (uint32_t)(l0 >> 32); *p++ = fs; *p++ = 0xFFFFFFFFu; *p++ = 0x0A;
-    *p++ = PKT3(0x46, 1, 0); *p++ = 0x0000002Cu;                                       // FLUSH_AND_INV_DB_META
-    *p++ = PKT3(0x46, 1, 0); *p++ = 0x0000002Eu;                                       // FLUSH_AND_INV_CB_META
+    uint64_t acq_a[PP_MAXCAP]; uint32_t nacq = 0;   // targets already acquired (.xy / .zw of one RGBA16: one action)
     uint32_t cm = 0, fm = 0;
     const gvp_cap_t *zc = NULL;
     pm4_desc_t cd = { 0u, sl->dfmt, 0u, sl->dpitch, g_dh, sl->dtile };              // the shown frame, display tiling
@@ -155,6 +160,15 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
         volatile uint32_t *st = (volatile uint32_t *)GVP_STAT(s, c);
         st[0] = st[1] = st[2] = st[3] = 0;
         mk_v(tb + 12, GVA(st), 16);
+        {   // CB0..7 + DB action over the target (emit_capture's / canvas_live.h's packet), once per distinct target
+            uint32_t q = 0;
+            while (q < nacq && acq_a[q] != a) q++;
+            if (q == nacq) {
+                acq_a[nacq++] = a;
+                *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (uint32_t)((size + 255u) >> 8); *p++ = 0;
+                *p++ = (uint32_t)(a >> 8); *p++ = (uint32_t)(a >> 40); *p++ = 0x0A;
+            }
+        }
         float sx = (float)(GP.grid.k * w) / 1920.0f, sy = (float)(GP.grid.k * h) / 1080.0f;
         tb[16] = mode; tb[17] = 0; memcpy(&tb[18], &sx, 4); memcpy(&tb[19], &sy, 4);
         cm |= 1u << c;
@@ -181,9 +195,7 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
             }
         }
     }
-    // pairs3: no per-target CB / DB ACQUIRE_MEM and no L2 write-back / invalidate (0x80C40000) any more: the drain
-    // EOP above (event 0x28 CACHE_FLUSH_AND_INV_TS) already wrote the CB / DB caches back into L2, which the texture
-    // path reads; the console showed 0.235 ms per HUNT frame and ~0.16 ms per KEEP capture with them
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A;   // L2 (tables)
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A;   // L1 / scalar inv
     uint64_t pgm = GVA(g_gpu_ + g_off_gvc8);
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;                              // NUM_THREAD 64,1,1
@@ -211,6 +223,9 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
         }
     }
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;                                        // our dispatches done
+    // pairs4 (review #2): gvc8 / pcopy8 store through L2 (GLC 0): write L2 back (and invalidate) BEFORE the done label,
+    // so the IO thread never reads the grids / scenes from memory behind a dirty L2. ACQUIRE_MEM waits for the action.
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A;
     p = ts_eop(p, &ctl[3]);
     *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)l1; *p++ = 0x40000000u | ((uint32_t)(l1 >> 32) & 0xFFFFu); *p++ = fs; *p++ = 0;
     if ((uint32_t)(p - p0) > GVP_FRAG_DW) return NULL;   // cannot happen (<= ~330 dw); never hand out an overrun
@@ -346,7 +361,8 @@ static void gvp_plan(int full, int hunt)
         int k = -1;
         for (int i = 0; i < GQ.nvc; i++) if (GQ.vc[i].base == V.addr) k = i;
         if (k < 0) {
-            k = GQ.nvc < 8 ? GQ.nvc++ : 7;
+            if (GQ.nvc < 8) k = GQ.nvc++;
+            else { k = 0; for (int i = 1; i < 8; i++) if (GQ.vc[i].score < GQ.vc[k].score) k = i; }
             memset(&GQ.vc[k], 0, sizeof(GQ.vc[k]));
             GQ.vc[k].base = V.addr; GQ.vc[k].d = V.d; GQ.vc[k].cap = V.d; GQ.vc[k].w = V.w; GQ.vc[k].h = V.h;
         }

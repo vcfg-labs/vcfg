@@ -192,10 +192,10 @@ void pp_ycocg_c_row(const uint32_t *pk, uint32_t w, uint8_t *cocg)
         cocg[2u * i] = (uint8_t)(v >> 16); cocg[2u * i + 1u] = (uint8_t)(v >> 24);
     }
 }
-void pp_depth24_row(const uint32_t *f32, uint32_t w, uint8_t *out)
+void pp_depth24_row(const uint32_t *fbits, uint32_t w, uint8_t *out)
 {
     for (uint32_t x = 0; x < w; x++) {
-        uint32_t v = f32[x];
+        uint32_t v = fbits[x];
         out[3u * x] = (uint8_t)(v >> 8); out[3u * x + 1u] = (uint8_t)(v >> 16); out[3u * x + 2u] = (uint8_t)(v >> 24);
     }
 }
@@ -205,4 +205,14 @@ uint64_t pp_scene_bytes(uint32_t w, uint32_t h, uint32_t zw, uint32_t zh)
     uint64_t col = (uint64_t)w * h + (uint64_t)(w / 2u) * ((h + 1u) / 2u) * 2u;
     uint64_t b = sizeof(pp_scene_hdr_t) + 2u * col + (uint64_t)zw * zh * 3u;
     return (b + 3u) & ~(uint64_t)3u;
+}
+
+int pp_pool_tail(uint64_t va, uint64_t size, uint64_t used, uint64_t *tail_va, uint64_t *tail_bytes)
+{
+    if (!va || used >= size) return 0;
+    uint64_t end = (va + used + 0xFFFFull) & ~0xFFFFull;
+    if (end < va + used || end >= va + size) return 0;
+    *tail_va = end;
+    *tail_bytes = va + size - end;
+    return 1;
 }

@@ -18,7 +18,10 @@
 #define PROF_CAP     (32u << 20)   // bytes per file (v2: +8 MB for <= 6 PAIR records of <= 1.3 MB, REPORT_PAIRS.txt)
 #define PROF_ROUNDS  3u            // capture rounds (each: every submit entry of a frame + what it references)
 #define PROF_MAXE    192u          // submit entries per frame recorded
-#define PROF_MAXP    768u          // IBs / descriptor tables queued per round (deduplicated)
+#define PROF_MAXP    4096u         // IBs / descriptor tables / constant buffers queued per round (deduplicated;
+                                   // v2 camera: 768 ran out in mid-frame on CUSA00207 / 00411 / 05571)
+#define PROF_CB_DW   512u          // dwords copied per constant buffer (V#, 64 .. 4096 B; 2 KB covers 784 .. 2048 B CBs)
+#define PROF_SEEN    8192u         // dedupe hash slots (13 bits)
 #define PROF_TBL_DW  128u          // dwords copied per descriptor table (as pm4scan reads)
 #define PROF_IB_MAX  (1u << 20)    // dwords: larger IBs are cut (flag 2)
 #define PROF_TGT_N      16u        // candidate targets sampled
@@ -28,7 +31,9 @@
 #define PROF_BUDGET_US  5000u      // total IO-thread budget per tick (<= 5 ms, incl. targets)
 
 enum { PROF_R_TEXT = 1, PROF_R_SUBMITS = 2, PROF_R_CHUNK = 3, PROF_R_END = 4, PROF_R_PAIR = 5 };
-enum { PROF_K_DCB = 0, PROF_K_IB = 1, PROF_K_TABLE = 2, PROF_K_TARGET = 3 };
+enum { PROF_K_DCB = 0, PROF_K_IB = 1, PROF_K_TABLE = 2, PROF_K_TARGET = 3 };   // a constant buffer is a TABLE chunk
+// constant buffer V# (SQ_BUF_RSRC) -> base and dwords to copy; 0 = not a 64 .. 4096-byte buffer (pure, host-tested)
+int prof_vsharp_cb(const uint32_t w[4], uint64_t *base, uint32_t *ndw);
 enum { PROF_F_CHANGED = 1, PROF_F_CUT = 2 };
 
 typedef struct { uint64_t a; uint32_t bytes; uint16_t call, entry; } prof_ent_t;
