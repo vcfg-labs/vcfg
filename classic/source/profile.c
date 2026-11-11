@@ -157,64 +157,95 @@ static void prof_push(uint64_t a, uint32_t ndw, int kind, int depth)
     g_pqn++;
 }
 
-// copy ndw dwords at a into a CHUNK record; returns 1 written. Flags: CHANGED when sampled dwords differ after the copy
-static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t entry)
+typedef struct {
+    uint32_t rem, idx, nb, t, op, sh_off, ib[3];
+    int depth, stop;
+} prof_pstate_t;
+
+// stream PM4 parse over copied g_stage slices only (never re-reads live game memory)
+static void prof_parse_chunk(prof_pstate_t *ps, const uint32_t *p, uint32_t n, uint32_t after)
 {
-    if (!g_prd || !ndw) return 0;
+    if (ps->stop) return;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w = p[i];
+        if (!ps->rem) {
+            uint32_t t = P_TYPE(w);
+            if (t == 2u) continue;
+            uint32_t pn = (t == 3u && P_OP(w) == 0x10u && P_COUNT(w) == 0x3FFFu) ? 1u : P_COUNT(w) + 2u;
+            if ((t != 3u && t != 0u) || pn > (n - i) + after) { ps->stop = 1; return; }
+            uint32_t op = P_OP(w);
+            if (t == 3u && ((op >= 0x24u && op <= 0x2Eu) || op == 0x30u || op == 0x35u || op == 0x38u ||
+                            op == 0x9Cu || op == 0x9Du || op == 0x15u || op == 0x16u)) {   // draw / dispatch
+                static const uint32_t ud[3] = { 0x00Cu, 0x04Cu, 0x240u };
+                for (int s = 0; s < 3; s++)
+                    for (uint32_t k = 0; k + 1u < 16u; k++) {
+                        uint64_t a = (uint64_t)g_sh[ud[s] + k] | ((uint64_t)g_sh[ud[s] + k + 1u] << 32);
+                        if (!(a & 3u) && a >= 0x100000ull && a < (1ull << 47)) prof_push(a, PROF_TBL_DW, PROF_K_TABLE, ps->depth + 1);
+                    }
+            }
+            if (pn == 1u) continue;
+            ps->t = t; ps->op = op; ps->nb = pn - 1u; ps->rem = pn - 1u; ps->idx = 0;
+            continue;
+        }
+        if (ps->t == 3u && ps->op == 0x76u && ps->nb >= 2u) {                       // SET_SH_REG
+            if (ps->idx == 0) ps->sh_off = w & 0xFFFFu;
+            else if (ps->sh_off + ps->idx - 1u < 0x400u) g_sh[ps->sh_off + ps->idx - 1u] = w;
+        } else if (ps->t == 3u && ps->op == 0x3Fu && ps->nb >= 3u && ps->depth < 2) {   // INDIRECT_BUFFER
+            if (ps->idx < 3u) ps->ib[ps->idx] = w;
+            if (ps->idx == 2u) {
+                uint64_t a = (uint64_t)(ps->ib[0] & ~3u) | ((uint64_t)(ps->ib[1] & 0xFFFFu) << 32);
+                prof_push(a, ps->ib[2] & 0xFFFFFu, PROF_K_IB, ps->depth + 1);
+            }
+        }
+        ps->idx++;
+        ps->rem--;
+    }
+}
+
+// copy ndw dwords at a into a CHUNK record via <= 16 KB slices; g_prd checked right before each slice, parsed from g_stage
+static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t entry, int depth)
+{
+    if (!g_prd || !ndw || (a & 3u)) return 0;
     uint32_t flags = 0;
     if (ndw > PROF_IB_MAX) { ndw = PROF_IB_MAX; flags |= PROF_F_CUT; }
-    if (!g_prd((const void *)(uintptr_t)a, (size_t)ndw * 4u)) return 0;
     if (!prof_room(ndw * 4u + 40u)) return 0;
+    const uint32_t *src = (const uint32_t *)(uintptr_t)a;
+    uint32_t n0 = ndw < 4096u ? ndw : 4096u;
+    if (!g_prd(src, (size_t)n0 * 4u)) return 0;
+    memcpy(g_stage, src, (size_t)n0 * 4u);
     prof_rec(PROF_R_CHUNK, 28u + ndw * 4u + 4u);
     struct { uint64_t a; uint32_t kind, frame, round; uint16_t call, entry; uint32_t ndw; } h =
         { a, (uint32_t)kind, g_rframe, g_round, call, entry, ndw };
     prof_raw(&h, 28);
-    const uint32_t *src = (const uint32_t *)(uintptr_t)a;
-    uint32_t samp[64], ns = 0, step = ndw / 64u ? ndw / 64u : 1u;
+    prof_pstate_t ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.depth = depth;
+    int cut_mid = 0;
     for (uint32_t o = 0; o < ndw; o += 4096u) {
         uint32_t n = ndw - o < 4096u ? ndw - o : 4096u;
-        memcpy(g_stage, src + o, n * 4u);
-        for (uint32_t k = 0; k < n; k++)
-            if (((o + k) % step) == 0 && ns < 64u) samp[ns++] = g_stage[k];
+        if (o > 0) {
+            if (!cut_mid && g_prd(src + o, (size_t)n * 4u))
+                memcpy(g_stage, src + o, (size_t)n * 4u);
+            else {
+                cut_mid = 1;
+                flags |= PROF_F_CUT;
+                memset(g_stage, 0, (size_t)n * 4u);
+            }
+        }
+        if (!cut_mid) {
+            if (kind == PROF_K_DCB || kind == PROF_K_IB)
+                prof_parse_chunk(&ps, g_stage, n, ndw - o - n);
+            else if (kind == PROF_K_TABLE && depth < 2 && o == 0) {   // one level of nested tables (EUD) from g_stage
+                for (uint32_t k = 0; k + 1u < n && k + 1u < 32u; k += 2u) {
+                    uint64_t ta = (uint64_t)g_stage[k] | ((uint64_t)g_stage[k + 1u] << 32);
+                    if (!(ta & 7u) && ta >= 0x100000ull && ta < (1ull << 47)) prof_push(ta, PROF_TBL_DW, PROF_K_TABLE, 2);
+                }
+            }
+        }
         prof_raw(g_stage, n * 4u);
     }
-#ifdef PROF_HOST
-    { extern void prof_host_mid(void); prof_host_mid(); }   // test: a rewrite between the copy and the check
-#endif
-    for (uint32_t k = 0, i = 0; k < ndw && i < ns; k += step, i++)   // the game rewrote it while we copied?
-        if (src[k] != samp[i]) { flags |= PROF_F_CHANGED; break; }
     prof_raw(&flags, 4);
     return 1;
-}
-
-// the IBs and descriptor tables a command buffer references (from the game memory, after its copy)
-static void prof_parse(const uint32_t *p, uint32_t ndw, int depth)
-{
-    for (uint32_t i = 0; i < ndw; ) {
-        uint32_t h = p[i], t = P_TYPE(h);
-        if (t == 2u) { i++; continue; }
-        uint32_t n = (t == 3u && P_OP(h) == 0x10u && P_COUNT(h) == 0x3FFFu) ? 1u : P_COUNT(h) + 2u;
-        if (t != 3u && t != 0u) break;
-        if (n > ndw - i) break;
-        const uint32_t *b = p + i + 1;
-        uint32_t nb = n - 1u, op = P_OP(h);
-        if (t == 3u && op == 0x76u && nb >= 2u) {                       // SET_SH_REG
-            uint32_t off = b[0] & 0xFFFFu;
-            for (uint32_t k = 0; k + 1u < nb && off + k < 0x400u; k++) g_sh[off + k] = b[1 + k];
-        } else if (t == 3u && op == 0x3Fu && nb >= 3u && depth < 2) {   // INDIRECT_BUFFER
-            uint64_t a = (uint64_t)(b[0] & ~3u) | ((uint64_t)(b[1] & 0xFFFFu) << 32);
-            prof_push(a, b[2] & 0xFFFFFu, PROF_K_IB, depth + 1);
-        } else if (t == 3u && ((op >= 0x24u && op <= 0x2Eu) || op == 0x30u || op == 0x35u || op == 0x38u ||
-                               op == 0x9Cu || op == 0x9Du || op == 0x15u || op == 0x16u)) {   // draw / dispatch
-            static const uint32_t ud[3] = { 0x00Cu, 0x04Cu, 0x240u };
-            for (int s = 0; s < 3; s++)
-                for (uint32_t k = 0; k + 1u < 16u; k++) {
-                    uint64_t a = (uint64_t)g_sh[ud[s] + k] | ((uint64_t)g_sh[ud[s] + k + 1u] << 32);
-                    if (!(a & 3u) && a >= 0x100000ull && a < (1ull << 47)) prof_push(a, PROF_TBL_DW, PROF_K_TABLE, depth + 1);
-                }
-        }
-        i += n;
-    }
 }
 
 static void prof_end(const char *why)
@@ -293,26 +324,14 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
     g_rframe = fr;
     if (g_next < n) {   // one submit entry of this frame (each entry from the frame current when it is copied)
         const prof_ent_t *x = &e[g_next];
-        uint32_t ndw = x->bytes / 4u;
-        if (prof_copy(x->a, ndw, PROF_K_DCB, x->call, x->entry) && g_prd((const void *)(uintptr_t)x->a, (size_t)ndw * 4u))
-            prof_parse((const uint32_t *)(uintptr_t)x->a, ndw > PROF_IB_MAX ? PROF_IB_MAX : ndw, 0);
+        prof_copy(x->a, x->bytes / 4u, PROF_K_DCB, x->call, x->entry, 0);
         g_next++;
         return;
     }
     uint64_t t0 = prof_now();
     while (g_pqi < g_pqn && prof_now() - t0 < 8000u) {   // IBs and tables, <= 8 ms of this thread per tick
         uint32_t i = g_pqi++;
-        if (prof_copy(g_pq[i].a, g_pq[i].ndw, g_pq[i].kind, 0xFFFFu, 0xFFFFu) && g_pq[i].kind == PROF_K_IB &&
-            g_prd((const void *)(uintptr_t)g_pq[i].a, (size_t)g_pq[i].ndw * 4u))
-            prof_parse((const uint32_t *)(uintptr_t)g_pq[i].a, g_pq[i].ndw, g_pq[i].depth);
-        else if (g_pq[i].kind == PROF_K_TABLE && g_pq[i].depth < 2) {   // one level of nested tables (EUD)
-            const uint32_t *tb = (const uint32_t *)(uintptr_t)g_pq[i].a;
-            if (g_prd(tb, 32u * 4u))
-                for (uint32_t k = 0; k + 1u < 32u; k += 2u) {
-                    uint64_t a = (uint64_t)tb[k] | ((uint64_t)tb[k + 1u] << 32);
-                    if (!(a & 7u) && a >= 0x100000ull && a < (1ull << 47)) prof_push(a, PROF_TBL_DW, PROF_K_TABLE, 2);
-                }
-        }
+        prof_copy(g_pq[i].a, g_pq[i].ndw, g_pq[i].kind, 0xFFFFu, 0xFFFFu, g_pq[i].depth);
     }
     if (g_pqi < g_pqn) return;
     for (uint32_t t = g_tdone; t < g_ptgn; t++) {   // raw blocks of the candidate targets (this frame's contents)
@@ -323,7 +342,7 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         for (uint32_t k = 0; k < PROF_TGT_BLK; k++) {
             uint64_t off = g_ptg[t].bytes / PROF_TGT_BLK * k;
             off &= ~(uint64_t)(PROF_TGT_BB - 1u);
-            prof_copy(g_ptg[t].a + off, PROF_TGT_BB / 4u, PROF_K_TARGET, (uint16_t)t, (uint16_t)k);
+            prof_copy(g_ptg[t].a + off, PROF_TGT_BB / 4u, PROF_K_TARGET, (uint16_t)t, (uint16_t)k, 0);
         }
     }
     char s[96];
