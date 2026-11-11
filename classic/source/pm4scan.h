@@ -216,6 +216,8 @@ typedef struct {
     uint64_t rs_jset, rs_jdset;
     uint32_t jumped, jump_dw, jump_try;                 // this piece jumped (at dword jump_dw, after jump_try probes)
     uint32_t stop_entry, stop_off, stop_esz, stop_call; // where this walk stopped (top-level entry, dword offset, size)
+    uint32_t stop_iboff, stop_ibsz;                     // ... and inside the first-level IB it was in (0 = top level)
+    uint32_t rs_jiboff, rs_jibsz, jump_ib;              // jump into that IB too (pending until the IB is entered)
     // the call before (a piece that stops before the first draw of its call anchors there: its identity is known)
     uint32_t pcs_ok, pcs_call, pcs_d, pcs_disp, pcs_pass, pcs_pev0; uint64_t pcs_set, pcs_dset, pcs_fset;
     uint64_t last_dset;                                 // descriptor-only hash of the bound target set (no addresses)
@@ -287,6 +289,8 @@ typedef struct {
     uint32_t xcall, weak, fine;       // caller's policy (pm4_resume_policy_x, kept like max_pieces / gap): see rs_xcall
     uint32_t jump;                    // round 2: jump resume (pm4_resume_policy_j), see rs_jump
     uint32_t jcall, jentry, jdoff, jesz, jd, jdisp, jpass, jpev0; uint64_t jset, jdset;   // the stop point
+    uint32_t jiboff, jibsz;           // ... inside its first-level IB (0 = top level)
+    uint32_t stuck_same;              // jump pieces that ended at the same stop point (no progress)
     uint32_t jumps, nojump;           // pieces that jumped / could not find a packet start (ended OTHER)
     uint32_t call, cd, cdisp, cpass, cpev0; uint64_t cset, cdset, dset;   // the cursor's call start (xcall) / dset (weak)
     uint64_t cfset, cfdset;           // the target set of the first draw of the cursor's call (identity check)
