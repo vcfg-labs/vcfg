@@ -26,6 +26,8 @@
 int  gv_load(void *(*alloc)(size_t len, size_t align, int type));
 // gpu_init: where the three shaders were copied (offsets from gpu base) and their RSRC words
 void gv_set_shaders(uint8_t *gpu, uint32_t off_gv8, uint32_t off_gvc8, uint32_t off_warp8g, uint32_t off_gvz8);
+// gpu_init: pcopy8 (same gpu base) for the motion pairs' full-resolution scenes (gvpairs.h, pairs_full)
+void gv_pairs_set_pcopy(uint32_t off, uint32_t rsrc1, uint32_t rsrc2);
 void gv_set_display(const uint64_t *bufs, int n, uint32_t w, uint32_t h);
 // mode 8 became active (flip 120): starts working. 0 = never.
 void gv_start(int mode8);

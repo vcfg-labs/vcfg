@@ -332,7 +332,7 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_tdone = 0; g_tblk = 0;
         prof_raw(PROF_MAGIC, 8);
         char t[160];
-        snprintf(t, sizeof(t), "OPEN profile v1 title %s ver %s cap %u MB rounds %u", title, ver && ver[0] ? ver : "?",
+        snprintf(t, sizeof(t), "OPEN profile v2 title %s ver %s cap %u MB rounds %u", title, ver && ver[0] ? ver : "?",
                  PROF_CAP >> 20, PROF_ROUNDS);
         prof_text(t);
     }
@@ -410,4 +410,26 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
     memset(g_pseen, 0, sizeof(g_pseen));
     g_round++; g_next = 0; g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_tblk = 0;
     if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v2: records of other modules (gvpairs.h), IO thread, synchronous open .. put .. close
+static uint32_t g_precl = 0;   // bytes still due in the open record
+int prof_rec_open(uint32_t type, uint32_t len)
+{
+    if (g_precl || (len & 3u) || !prof_room(len + 8u)) return 0;
+    prof_rec(type, len);
+    g_precl = len;
+    return 1;
+}
+void prof_rec_put(const void *p, uint32_t n)
+{
+    if (n > g_precl) n = g_precl;
+    prof_raw(p, n);
+    g_precl -= n;
+}
+void prof_rec_close(void)
+{
+    static const uint8_t z[256];
+    while (g_precl) { uint32_t n = g_precl < 256u ? g_precl : 256u; prof_raw(z, n); g_precl -= n; }
 }

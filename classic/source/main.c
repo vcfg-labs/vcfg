@@ -1199,6 +1199,7 @@ static void gpu_init(void)
                 gv_rsrc_gvc8[0] = GVC8_RSRC1; gv_rsrc_gvc8[1] = GVC8_RSRC2;
                 gv_rsrc_warp8g[0] = WARP8G_RSRC1; gv_rsrc_warp8g[1] = WARP8G_RSRC2;
                 gv_set_shaders((uint8_t *)addr, g_sh8_off[10], g_sh8_off[11], g_sh8_off[12], g_sh8_off[13]);
+                gv_pairs_set_pcopy(g_sh8_off[16], PCOPY8_RSRC1, PCOPY8_RSRC2);   // motion pairs, pairs_full
             }
         }
     }

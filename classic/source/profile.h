@@ -14,8 +14,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define PROF_MAGIC   "VCFGPRF1"
-#define PROF_CAP     (24u << 20)   // bytes per file
+#define PROF_MAGIC   "VCFGPRF2"   // v2 = v1 + PAIR records (gvpairs.h); readers accept both
+#define PROF_CAP     (32u << 20)   // bytes per file (v2: +8 MB for <= 6 PAIR records of <= 1.3 MB, REPORT_PAIRS.txt)
 #define PROF_ROUNDS  3u            // capture rounds (each: every submit entry of a frame + what it references)
 #define PROF_MAXE    192u          // submit entries per frame recorded
 #define PROF_MAXP    768u          // IBs / descriptor tables queued per round (deduplicated)
@@ -27,7 +27,7 @@
 #define PROF_WBUF_SZ    16384u     // write buffer before sceKernelWrite
 #define PROF_BUDGET_US  5000u      // total IO-thread budget per tick (<= 5 ms, incl. targets)
 
-enum { PROF_R_TEXT = 1, PROF_R_SUBMITS = 2, PROF_R_CHUNK = 3, PROF_R_END = 4 };
+enum { PROF_R_TEXT = 1, PROF_R_SUBMITS = 2, PROF_R_CHUNK = 3, PROF_R_END = 4, PROF_R_PAIR = 5 };
 enum { PROF_K_DCB = 0, PROF_K_IB = 1, PROF_K_TABLE = 2, PROF_K_TARGET = 3 };
 enum { PROF_F_CHANGED = 1, PROF_F_CUT = 2 };
 
@@ -46,3 +46,9 @@ int prof_enabled(void);
 void prof_set_readable(int (*fn)(const void *p, size_t n));
 // the statistics line (calls / dw per frame: min, max, histogram), for the header / STATS records
 size_t prof_stats(char *out, size_t cap);
+// v2: a record of another module (gvpairs.h PAIR), IO thread only, synchronous: prof_rec_open (1 = the file is open and
+// len + header fit under the cap; len a multiple of 4), prof_rec_put .. (exactly len bytes; more is dropped), close
+// (pads a short record with zeros so the file stays parseable)
+int prof_rec_open(uint32_t type, uint32_t len);
+void prof_rec_put(const void *p, uint32_t n);
+void prof_rec_close(void);

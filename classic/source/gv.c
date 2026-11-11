@@ -1333,6 +1333,8 @@ void gv_start(int mode8)
     lg("GV start: title %s version %s, profile %s/%s.ini\n", g_title, g_appver, GV_PROF_DIR, g_title);
 }
 
+#include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
+
 // ---------------------------------------------------------------------------------------------------------------
 // submit thread
 static void frame_begin(void)
@@ -1396,6 +1398,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     uint32_t nout = 0, npre = 0;
     if (!R.begun) frame_begin();
     if (g_probe && g_pd_pend >= 0) npre = probe_prepend(od, os, oc, ocs, count, is_flip);
+    if (g_probe && g_gp_pend >= 0) npre += gvp_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
     // Scan frame without tracking (discovery only, nothing spliced): the game may write the IB calls into a submitted
@@ -1704,6 +1707,7 @@ void gv_frame_end(void)
         }
         if (R.val && g_val_state == 1) g_val_state = 0;   // requested but nothing emitted this frame: retry
         if (g_probe && g_pd_cur >= 0) probe_frame_end();
+        if (g_probe) gvp_frame_end();   // motion pairs: claim this frame while a probe is armed
     }
     R.begun = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
@@ -2882,6 +2886,7 @@ static void probe_scan(void)
     }
     P.retries = 0;
     if (g_mv || g_mvfg || g_gvwide) mv_collect(f);
+    gvp_scan(f);   // motion pairs: velocity candidates + depth flags of game-size scans
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
     if (g_gvwide) mvw_scan_log(f);
     if (f->draws >= GVW_GAME_DRAWS) {   // profile: gameplay seen; candidate targets (16_16 / full-size depth) to sample
@@ -3692,6 +3697,7 @@ void gv_io_tick(void)
     if (g_probe) {
         // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
         if (g_live) { gvc_tick(sceKernelGetProcessTime()); probe_tick(); }
+        if (g_live) gvp_tick(sceKernelGetProcessTime());   // motion pairs (gvpairs.h): probes, PAIR records
         if (g_live && g_mvsearch) gvs_tick(sceKernelGetProcessTime());
         gvw_flush();
         return;
