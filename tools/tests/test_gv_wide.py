@@ -31,11 +31,11 @@ OUT = ROOT / "build" / "tests" / "gv_wide"
 BASE = "3121338"   # the merge the console build 3d21df9c comes from
 
 
-def git_show(path: str) -> str:
+def git_show(path: str, rev: str = BASE) -> str:
     # the base files come from git: this checkout, or VCFG_GIT_DIR when the tree is a 'git archive' export
     repo = os.environ.get("VCFG_GIT_DIR", str(ROOT))
-    r = subprocess.run(["git", "-C", repo, "show", f"{BASE}:{path}"], capture_output=True, text=True, encoding="utf-8")
-    assert r.returncode == 0, f"git show {BASE}:{path} in {repo} failed (an export? set VCFG_GIT_DIR): {r.stderr.strip()}"
+    r = subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, f"git show {rev}:{path} in {repo} failed (an export? set VCFG_GIT_DIR): {r.stderr.strip()}"
     return r.stdout
 
 
@@ -464,10 +464,38 @@ def u(v: str) -> int:
 F1Q_PASSES = ("gmv_splat", "pc_vcopy")     # F1q: vector at the nearest depth sample (REPORT_F1Q)
 
 
+GVCAL_BASE = "21c6b0a"   # work-f1q before gvcal (REPORT_GVCAL: gmv_stats 3 KB, gmv_resolve writes the gvfit cells)
+
+
+def gvcal_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """gvcal changed only gmv_resolve (code) and the plan values that follow from it: CV_GMV_STATS_BYTES 1024 -> 3072,
+    the pcnet / pc-lite buffers placed after gmv_stats + 2048, code offsets after gmv_resolve. Returns the GVCAL_BASE
+    files, on which the gv_wide / F1q invariants against 3121338 are checked."""
+    plan_b = git_show("classic/source/canvas_plan.h", GVCAL_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", GVCAL_BASE))
+    assert set(sh_b) == set(sh_cur) and [k for k in sh_b if sh_b[k] != sh_cur[k]] == ["gmv_resolve"]
+    db, dc = defines(plan_b), defines(plan_cur)
+    assert set(db) == set(dc)
+    grow = (len(sh_cur["gmv_resolve"].split(",")) - len(sh_b["gmv_resolve"].split(","))) * 4
+    for k in db:
+        if db[k] == dc[k]:
+            continue
+        if k == "CV_GMV_STATS_BYTES":
+            assert (u(db[k]), u(dc[k])) == (1024, 3072)
+        elif k == "CV_CODE_ALL_BYTES":
+            assert u(dc[k]) - u(db[k]) == grow, (k, grow)
+        else:
+            assert k.startswith(("CV_PC_", "CV_PCL_")) and u(dc[k]) - u(db[k]) == 2048, (k, db[k], dc[k])
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    if defines(plan_new).get("CV_GMV_STATS_BYTES") == "3072u":
+        plan_new, sh_new = gvcal_delta(plan_new, sh_new)
+        print(f"canvas plan / shaders vs {GVCAL_BASE}: only gmv_resolve and the gvfit stats layout changed (gvcal)")
     for name, words in sh_old.items():
         assert name in F1Q_PASSES or sh_new.get(name) == words, f"shader {name} changed"
     assert set(sh_new) - set(sh_old) == {"gmv_splat_w"}, set(sh_new) - set(sh_old)
