@@ -429,6 +429,13 @@ static int canvas_mv_check(const float *st)
 static volatile uint32_t cv_gmv_flags = CV_GMV_FLAGS_DEFAULT;
 static uint64_t cv_gmv_flags_t;
 static uint32_t cv_gmv_flags_logged = 0xffffffffu;
+#ifdef CV_ZIDX
+/* F1q (gflags2.y): gmv_splat / pc_vcopy read the game vector at the nearest of depth_near's 4 depth samples of the
+   quarter cell (zidx byte) instead of the cell centre (2, 2). File /data/bb_probe/f1q, re-read with gmv_flags every
+   2 s: '0' off, anything else or no file on. Only in mv mode (depth read this frame). */
+static volatile uint32_t cv_f1q = 1u;
+static uint32_t cv_f1q_logged = 0xffffffffu;
+#endif
 
 static void canvas_flags_io(void)
 {
@@ -459,6 +466,30 @@ static void canvas_flags_io(void)
            (v & 15u) == 4u ? " = f2596069" : (v & 15u) == 12u ? " = 8dcd623 (e9231a0f)" : "");
         cv_gmv_flags_logged = v;
     }
+#ifdef CV_ZIDX
+    {
+        uint32_t q = 1u;
+        int qfile = 0;
+        FILE *qf = fopen("/data/bb_probe/f1q", "r");
+        if (qf) {
+            char w[8] = {0};
+            if (fgets(w, sizeof(w), qf)) {
+                const char *c = w;
+                while (*c == ' ' || *c == '\t') c++;
+                if (*c == '0') q = 0u;
+            }
+            qfile = 1;
+            fclose(qf);
+        }
+        __atomic_store_n(&cv_f1q, q, __ATOMIC_RELEASE);
+        if (q != cv_f1q_logged) {
+            lg("CANVAS: f1q %s (%s): game vector at the %s\n", q ? "on" : "off",
+               qfile ? "from /data/bb_probe/f1q" : "default, no /data/bb_probe/f1q",
+               q ? "nearest depth sample of the quarter cell" : "quarter cell centre (2, 2)");
+            cv_f1q_logged = q;
+        }
+    }
+#endif
 }
 #endif
 #if CV_PC
@@ -902,6 +933,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     int zrev = 0;
     uint32_t *zf = t + CV_ZFLAGS / 4u;
     zf[0] = zf[1] = zf[2] = zf[3] = 0;
+#ifdef CV_ZIDX
+    /* F1q: depth_near's nearest-sample index (one byte per quarter cell), in the depth group after depth B */
+    make_v(t + CV_ZIDX / 4u, cv_addr(CV_ZIDX_OFFSET), CV_ZIDX_BYTES);
+#endif
     if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
         zread = 1;
         zuse = !cold && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
@@ -951,6 +986,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         {
             uint32_t *g2 = t + CV_GFLAGS2 / 4u;
             g2[0] = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE); g2[1] = g2[2] = g2[3] = 0;
+#ifdef CV_ZIDX
+            g2[1] = __atomic_load_n(&cv_f1q, __ATOMIC_ACQUIRE);   /* mv mode: zread, depth_near wrote zidx */
+#endif
         }
 #endif
         make_v(t + (CV_GTABLE + 64u) / 4u, pool + CV_O(GMV_KEY), CV_GMV_KEY_BYTES);

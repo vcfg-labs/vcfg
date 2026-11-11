@@ -75,6 +75,8 @@ class Kernels:
         t[(gt + 32) // 4] = TID['vel']
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
         t[d['CV_ZTEX'] // 4] = TID['z']
+        if self.man.get('zidx'):                               # F1q index buffer (gflags2.y = 0 here: vectors at (2, 2))
+            self.vsharp(self.man['zidx']['table'], self.man['zidx']['offset'], self.man['zidx']['bytes'])
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
         for j in range(3):

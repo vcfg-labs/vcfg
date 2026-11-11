@@ -446,6 +446,24 @@ int main(void) {
         flags_file[3]=2; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
         flags_have=0; flags_n=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));
 #endif
+#ifdef CV_ZIDX
+        /* F1q: the zidx V# (depth group after depth B, table gap between zflags and ztex); gflags2.y = /data/bb_probe/f1q
+           ('0' off, anything else or no file on), re-read with gmv_flags every 2 s */
+        CHECK(CV_ZIDX>=CV_ZFLAGS+16u && CV_ZIDX+16u<=CV_ZTEX && CV_ZIDX_OFFSET>=CV_DEPTH_B_OFFSET+CV_DEPTH_BYTES &&
+              CV_ZIDX_OFFSET+CV_ZIDX_BYTES<=CV_POOL_BYTES && CV_ZIDX_BYTES==480u*270u);
+        CHECK(((uint32_t *)ctl)[CV_ZIDX/4u]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_ZIDX_OFFSET) &&
+              ((uint32_t *)ctl)[CV_ZIDX/4u+2u]==CV_ZIDX_BYTES);
+        CHECK(cv_f1q==1u && ((uint32_t *)ctl)[CV_GFLAGS2/4u+1u]==1u);      /* no file: on */
+        flags_have=1; pcl_file_word="1"; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_f1q==1u);
+        pcl_file_word=" 0\n"; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_f1q==0u);
+        pcl_file_word=""; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_f1q==1u);       /* empty file: on */
+        pcl_file_word="0"; canvas_flags_io(); CHECK(cv_f1q==1u);                             /* < 2 s: not re-read */
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_f1q==0u);
+        pcl_file_word=""; flags_have=0;
+        cv_gmv_flags_t=0;
+        /* the gmv_flags read above saw the mocked file too: back to the defaults, f1q stays off for the next frame */
+        __atomic_store_n(&cv_gmv_flags, CV_GMV_FLAGS_DEFAULT, __ATOMIC_RELEASE);
+#endif
         CHECK(g[16]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_KEY_OFFSET) && g[18]==CV_GMV_KEY_BYTES);
         CHECK(g[28]==(uint32_t)((uint64_t)(uintptr_t)g_work+CV_GMV_STATS_OFFSET));
         CHECK(((uint32_t *)ctl)[40]==(uint32_t)(((uint64_t)(uintptr_t)g_work+CV_GMV_MASK_OFFSET)>>8));
@@ -474,7 +492,13 @@ int main(void) {
             finish(seq,0.f);
             seq++;
             CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+#ifdef CV_ZIDX
+            if (f==0u) CHECK(((uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES))[CV_GFLAGS2/4u+1u]==0u);   /* f1q off -> gflags2.y 0 */
+#endif
         }
+#ifdef CV_ZIDX
+        __atomic_store_n(&cv_f1q, 1u, __ATOMIC_RELEASE);
+#endif
         CHECK(mvfg_invalid_calls==1 && !mvfg_mode);
 #if CV_PC
         CHECK(cv_pc_vseq==0);                    /* back to the net: A's vectors are no longer valid */

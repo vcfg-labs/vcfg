@@ -23,7 +23,8 @@ pc_d1/2/3  (eighth)  d1 = DW + 1x1 12->16 + relu; e2 = e1 + DW(dil 2); e3 = e2 +
 pc_l5a     (quarter) g = relu(h1 + bilinear(u)) in place of h1
 pc_l5      (quarter) DW + 1x1 + relu, head 1x1 -> 12 logits (3 RGBA FP16 textures)
 pc_out     (full)    bilinear logits, softmax over the 12 candidates (SA, SB twice: nofull), blend -> mid
-pc_vcopy   (quarter) vprev = the game's vector at (4x + 2, 4y + 2), raw FP16 (A's vector next frame)
+pc_vcopy   (quarter) vprev = the game's vector at (4x + 2, 4y + 2) (F1q on: at the nearest depth sample), raw FP16
+                     (A's vector next frame)
 Activations cross FP16 storage (planar, 2 bytes), all arithmetic FP32. Weights are FP32 literals.
 Table (ptable, build.py): +0 flags (unused, 0), +32 / +64 / +96 logit T#s, +128 + 16 j V#s of PC_BUFFERS[j]."""
 import json
@@ -31,6 +32,7 @@ import struct
 from pathlib import Path
 from emit import f, QW, QH, QN
 from gmv import DECLS as GMV_DECLS, KEY_SHIFT, RINGS, VMAX
+from depth import f1q_sample
 
 FW, FH = 1920, 1080
 EW, EH = QW // 2, QH // 2
@@ -856,7 +858,8 @@ def pc_vcopy(k, s):
     game texel at scale 1): A's vector next frame"""
     scale = _setup(k, s)
     i, x, y = k.init(QW, QH)
-    vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), 2), k.op('add', k.op('shl', y, 2), 2), scale)
+    ox, oy = f1q_sample(k, s, i)            # F1q: the nearest depth sample of B's cell (A's next frame), else (2, 2)
+    vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), ox), k.op('add', k.op('shl', y, 2), oy), scale)
     d = _vdesc(k, s, 'vprev')
     b = k.op('shl', i, 2)
     _sth(k, d, b, vx)

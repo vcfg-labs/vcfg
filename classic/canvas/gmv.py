@@ -5,7 +5,8 @@ The runtime dispatches these four passes instead of the net, the LK chain, depth
 them). Otherwise they are never dispatched and the generated frame is the old one exactly.
 
 gmv_clear:   key buffer = 0.
-gmv_splat:   one lane per quarter cell s of B: the game's vector at the cell centre (display px, current -> previous,
+gmv_splat:   one lane per quarter cell s of B: the game's vector at the cell centre (F1q: at the nearest depth sample,
+             depth.f1q_sample; display px, current -> previous,
              i.e. B -> A, times the per-title scale) -> D in quarter cells, stored in gmv_vec; then B's cell is
              forward-splatted to the middle time (s + D / 2) on its 2x2 nearest cells with atomicMax on
              key = (near depth of s, 14 bits) << 18 | s: the nearest surface wins.
@@ -17,6 +18,7 @@ gmv_post:    zero_weight = 0 (it shares its bytes with a4, which gmv_resolve rea
 Table (built by build.py after the depth descriptors): gflags {on, depth A valid, scale (float bits), 0}, the
 velocity T#, V#s of gmv_key / gmv_vec / gmv_mask / gmv_stats (pool memory of the skipped passes)."""
 from emit import f, QW, QH, QN, q_sample
+from depth import f1q_sample
 
 DECLS = """declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>,i32,i32,i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.i32(i32,<4 x i32>,i32,i32,i32 immarg)
@@ -74,8 +76,9 @@ def gmv_splat(k, s):
     on, _, scale, b = _setup(k, s)
     i, x, y = _start(k, on)
     t = k.desc(s['gtable'] + 32, 8)
-    px = k.op('add', k.op('shl', x, 2), 2)
-    py = k.op('add', k.op('shl', y, 2), 2)
+    ox, oy = f1q_sample(k, s, i)
+    px = k.op('add', k.op('shl', x, 2), ox)
+    py = k.op('add', k.op('shl', y, 2), oy)
     c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 3,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
     vx, vy = k.channel(c, 0), k.channel(c, 1)
     # NaN fails both compares -> no vector
@@ -125,8 +128,9 @@ def gmv_splat_w(k, s):
     t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
     tw = k.op('add', k.op('and', t2, 16383), 1)
     th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
-    px = k.op('add', k.op('shl', x, 2), 2)
-    py = k.op('add', k.op('shl', y, 2), 2)
+    ox, oy = f1q_sample(k, s, i)
+    px = k.op('add', k.op('shl', x, 2), ox)
+    py = k.op('add', k.op('shl', y, 2), oy)
     # nearest texel under the display pixel centre: floor((p + 0.5) * size / display), clamped to the target
     fx = k.fm(k.fa(k.cf(px), f(.5)), k.fm(k.cf(tw), f(1 / DW)))
     fy = k.fm(k.fa(k.cf(py), f(.5)), k.fm(k.cf(th), f(1 / DH)))

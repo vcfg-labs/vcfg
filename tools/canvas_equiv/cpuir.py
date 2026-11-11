@@ -18,6 +18,8 @@ declare i32 @rt_ld16(i32,i32,i32,i32)
 declare i32 @rt_ld32(i32,i32,i32,i32)
 declare void @rt_st16(i32,i32,i32,i32,i32)
 declare void @rt_st32(i32,i32,i32,i32,i32)
+declare i32 @rt_ld8(i32,i32,i32,i32)
+declare void @rt_st8(i32,i32,i32,i32,i32)
 declare i32 @rt_sld(i32,i32,i32)
 declare void @rt_img_load(i32,i32,i32,i32,ptr)
 declare void @rt_img_sample(i32,float,float,i32,ptr)
@@ -61,6 +63,20 @@ define internal void @w.raw.buffer.store.i16(i16 %x,<4 x i32> %d,i32 %v,i32 %s,i
   %n = extractelement <4 x i32> %d,i32 2
   %z = zext i16 %x to i32
   call void @rt_st16(i32 %z,i32 %b,i32 %n,i32 %v,i32 %s)
+  ret void
+}
+define internal i8 @w.raw.buffer.load.i8(<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
+  %b = extractelement <4 x i32> %d,i32 0
+  %n = extractelement <4 x i32> %d,i32 2
+  %r = call i32 @rt_ld8(i32 %b,i32 %n,i32 %v,i32 %s)
+  %t = trunc i32 %r to i8
+  ret i8 %t
+}
+define internal void @w.raw.buffer.store.i8(i8 %x,<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
+  %b = extractelement <4 x i32> %d,i32 0
+  %n = extractelement <4 x i32> %d,i32 2
+  %z = zext i8 %x to i32
+  call void @rt_st8(i32 %z,i32 %b,i32 %n,i32 %v,i32 %s)
   ret void
 }
 define internal void @w.raw.buffer.store.f32(float %x,<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
@@ -157,7 +173,8 @@ KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', '
          'raw.buffer.store.v4f32', 's.buffer.load.i32', 's.buffer.load.f32', 's.buffer.load.v2f32',
          's.buffer.load.v4f32', 's.buffer.load.v8f32', 's.buffer.load.v16f32', 'image.load.2d.v4f32.i32',
          'image.sample.lz.2d.v4f32.f32', 'image.store.2d.v4f32.i32', 'fmad.ftz.f32', 'rcp.f32', 's.barrier',
-         'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.atomic.umax.i32'}
+         'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.atomic.umax.i32',
+         'raw.buffer.load.i8', 'raw.buffer.store.i8'}
 
 def lower(text, name):
     out = []

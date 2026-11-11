@@ -9,7 +9,7 @@
 #define CV_GUIDE_OFFSET 7755264u
 #define CV_HISTORY_OFFSET 15663104u
 #define CV_CODE_OFFSET 24051712u
-#define CV_POOL_BYTES 24838144u
+#define CV_POOL_BYTES 24969216u
 #define CV_WEIGHT_OFFSET 10813440u
 #define CV_WEIGHT_BYTES 4827520u
 #define CV_FLOW_OFFSET 9316352u
@@ -31,6 +31,9 @@
 #define CV_DEPTH_A_OFFSET 24313856u
 #define CV_DEPTH_B_OFFSET 24573184u
 #define CV_DEPTH_BYTES 259200u
+#define CV_ZIDX 2704u
+#define CV_ZIDX_OFFSET 24832512u
+#define CV_ZIDX_BYTES 129600u
 #define CV_MV_FG 1u
 #define CV_GTABLE 2752u
 #define CV_BASE_COUNT 89u
@@ -304,7 +307,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "lk_cost_h", cv_lk_cost_h, 512u, 0x002c0081u, 0x00000184u, 2025u, 2u, 150528u },
     { "lk_confidence", cv_lk_confidence, 768u, 0x002c0082u, 0x00000184u, 2025u, 1u, 151040u },
     { "lk_mix", cv_lk_mix, 1024u, 0x002c0185u, 0x00000184u, 2025u, 1u, 151808u },
-    { "depth_near", cv_depth_near, 512u, 0x002c00c1u, 0x00000184u, 2025u, 1u, 152832u },
+    { "depth_near", cv_depth_near, 512u, 0x002c00c2u, 0x00000184u, 2025u, 1u, 152832u },
     { "depth_mbs", cv_depth_mbs, 23296u, 0x002c020du, 0x00148184u, 30u, 17u, 153344u },
     { "zero_q", cv_zero_q, 6400u, 0x002c014au, 0x000b0184u, 60u, 34u, 176640u },
     { "screen_gather", cv_screen_gather, 1536u, 0x002c0289u, 0x00000184u, 32400u, 1u, 183040u },
@@ -341,7 +344,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of; } cv_passw[] = {
-    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c00c2u, 0x00000184u, 2025u, 1u, 257280u, 90u },
+    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 257280u, 90u },
 };
 #define CV_PCL_SCRATCH_BYTES 9371648u
 #define CV_PCL_RESET_OFFSET 0u

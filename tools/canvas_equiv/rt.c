@@ -59,6 +59,19 @@ __declspec(dllexport) void rt_st32(u32 v, u32 base, u32 size, u32 voff, u32 soff
     if (!ok(base, size, off, 4) || (off & 3)) return;
     *(u32 *)(g_pool + base + off) = v;
 }
+/* bytes (F1q zidx: buffer_load_ubyte / buffer_store_byte) */
+__declspec(dllexport) u32 rt_ld8(u32 base, u32 size, u32 voff, u32 soff)
+{
+    u32 off = voff + soff; g_loads++;
+    if (!ok(base, size, off, 1)) return 0;
+    return *(u8 *)(g_pool + base + off);
+}
+__declspec(dllexport) void rt_st8(u32 v, u32 base, u32 size, u32 voff, u32 soff)
+{
+    u32 off = voff + soff;
+    if (!ok(base, size, off, 1)) return;
+    *(u8 *)(g_pool + base + off) = (u8)v;
+}
 /* buffer atomic umax (lanes run one after another: plain read-modify-write), returns the old value */
 __declspec(dllexport) u32 rt_atomax(u32 v, u32 base, u32 size, u32 voff, u32 soff)
 {
