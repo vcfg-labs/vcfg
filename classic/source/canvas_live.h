@@ -342,10 +342,12 @@ static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
 /* gvwalk round 2 (gv.h GV_HAS_TRUST): an unconfirmed velocity target runs in the shadow: the DCB is the net order
-   (the middle frame from the own flow, as without vectors) and, after screen_gather and before retain_b, box8 again
-   (a4 / b4: their bytes are reused by the net, box8 writes only within-frame buffers) and gmv_clear / splat(_w) /
-   resolve (gmv buffers and gmv_stats are placed outside every persistent buffer; resolve's other outputs,
-   corrected_flow / edge_guide4, are dead after screen_gather), so canvas_harvest still judges the decode. Moving
+   (the middle frame from the own flow, as without vectors) and, after screen_gather and before retain_b, gmv_clear /
+   splat(_w) / resolve (gmv buffers and gmv_stats are placed outside every persistent buffer; resolve's other outputs,
+   corrected_flow / edge_guide4, are dead after screen_gather), so canvas_harvest still judges the decode. f4x: no
+   second box8 any more: a4 / b4 live until screen_gather (graph.py), and box8's other outputs (pool8 / lum4 / static4 /
+   changed8) share bytes with corrected_flow, the own flow gmv_resolve reads for gvfit (NP13: 56 of the 64 cells were
+   box8's data, gvfit never decided). Moving
    frames without a single good check accumulate (a quiet frame does not reset them, a good one does); at
    GV_MV_QUIET_MAX the decode fails like 15 bad frames (wide: the next decode). pc-lite has no own flow: an unconfirmed
    target is not used there at all. Without GV_HAS_TRUST (host harnesses) everything is trusted, as before. */
@@ -353,7 +355,8 @@ static uint64_t cv_mv_addr_log;
 #define CV_TRUST 1
 static uint32_t cv_mv_spend, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
 static uint8_t cv_sh_order[CV_BASE_COUNT + 8u];
-/* the shadow order: base order without retain_b, then box8 and the gmv passes up to gmv_resolve, then retain_b */
+/* the shadow order: base order without retain_b, then the gmv passes up to gmv_resolve (no box8: a4 / b4 still live,
+   f4x), then retain_b */
 static int cv_shadow_build(void)
 {
     if (cv_sh_ok) return cv_sh_ok > 0;
@@ -361,7 +364,6 @@ static int cv_shadow_build(void)
     if (CV_BASE_COUNT < 2u || CV_BASE_COUNT - 1u != CV_RETAIN_PASS || cv_mv_order[0] != 0u) return 0;
     uint32_t n = 0;
     for (uint32_t i = 0; i + 1u < CV_BASE_COUNT; ++i) cv_sh_order[n++] = (uint8_t)i;
-    cv_sh_order[n++] = cv_mv_order[0];                          /* box8: a4 / b4 again */
     int got = 0;
     for (uint32_t k = 0; k < CV_MV_COUNT && !got; ++k) {
         uint8_t i = cv_mv_order[k];

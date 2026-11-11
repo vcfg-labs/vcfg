@@ -142,6 +142,10 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
     step('zero_q','zero_q',[zcost,corrected,reset],[zweight,zev])
     step('screen_gather','gather',[corrected,masktex,protect]+([guide] if guide else [])+[zweight,reset],
          [],steady=steady,edge_history=edge_history)
+    # f4x: a4 / b4 (box8) live until screen_gather, so the shadow (canvas_live.h cv_shadow_build) runs gmv_resolve on
+    # them without a second box8, whose outputs (pool8 / lum4 / static4 / changed8) share bytes with corrected_flow, the
+    # own flow gmv_resolve reads for gvfit (NP13). The lifetime only: screen_gather's code and descriptors are unchanged.
+    buffers[a4].last=buffers[b4].last=buffers[corrected].last
     step('retain_b','retain',[],[])
     buffers[previous].first=0
     buffers[previous].last=len(steps)

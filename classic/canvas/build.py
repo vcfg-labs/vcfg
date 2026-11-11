@@ -340,22 +340,26 @@ def place_gmv(buffers,steps,work):
     live.update(('corrected_flow','zero_weight','edge_guide4','a4','b4','reset_flag','protect4'))
     live.update(GMV.GATHER_INPUTS)
     live&=set(buffers)
-    used=[(buffers[n].offset,buffers[n].offset+buffers[n].size) for n in live if buffers[n].offset<work]
+    # f4x: gmv_key may share bytes with zero_weight: gmv_key lives gmv_clear..gmv_resolve (mv order; pc_cell..pc_resolve
+    # in the pc order, which never touches zero_weight), zero_weight gmv_post..gmv_gather (mv order) and zero_q..
+    # screen_gather (net order and the shadow, before gmv_clear)
+    share={('gmv_key','zero_weight')}
+    used=[(n,buffers[n].offset,buffers[n].offset+buffers[n].size) for n in live if buffers[n].offset<work]
     out={}
     for n,b in sorted(GMV_SIZES,key=lambda v:-v[1]):      # first fit, largest first
         at=0
-        for lo,hi in sorted(used):
+        for lo,hi in sorted((lo,hi) for m,lo,hi in used if (n,m) not in share):
             if at+b<=lo:
                 break
             at=max(at,(hi+255)&~255)
         assert at+b<=work,('no room for the gmv buffers',n,at,b,work)
         out[n]=(at,b)
-        used.append((at,at+b))
+        used.append((n,at,at+b))
     out={n:out[n] for n,_ in GMV_SIZES}
     for n in live:
         o,e=buffers[n].offset,buffers[n].offset+buffers[n].size
         for g,(go,gb) in out.items():
-            assert e<=go or go+gb<=o,(n,g)
+            assert e<=go or go+gb<=o or (g,n) in share,(n,g)
     return out
 
 def build(args):

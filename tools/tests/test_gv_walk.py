@@ -28,7 +28,7 @@ R. round 2 (NP11) measurements: R1 the same resumable scan of a frame whose earl
    with the pm4scan.c of round 1 (strict pass number: restarts, partial) and now (tolerant resync: complete, the
    velocity writer found); R2 mem_ok of round 1 and now on a model frame (garbage user-data pointers): system queries.
 S. round 2 canvas (canvas_live.h, test_canvas_runtime harness): an unconfirmed target runs in the shadow (net order +
-   box8 / gmv_clear / gmv_splat(_w) / gmv_resolve + retain_b, no gather), the check still runs; 120 moving frames
+   gmv_clear / gmv_splat(_w) / gmv_resolve + retain_b (no second box8, f4x), no gather), the check still runs; 120 moving frames
    without a good check fail the decode (quiet frames do not reset); a trusted one uses the mv order as before.
 C8-C11 round 2: give-up after the last decode + gvcache 'vfails', notes for gvw-<CUSA>.txt; gv_mvfg_trusted; 'late'
    / writer from complete game scans only; gvcache depth 'fails' reset on a confirmation without a seed.
@@ -1065,7 +1065,7 @@ int main(void) {
     CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); seq++;
     CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); seq++;
     CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); seq++;   /* same slot again */
-    /* S1: unconfirmed target: the net order, then box8 + gmv_clear / splat / resolve, then retain_b; no gather */
+    /* S1: unconfirmed target: the net order, then gmv_clear / splat / resolve, then retain_b; no gather, no second box8 */
     mvfg_mode=1; stats(.05f, .1f, 2.f);
     n=canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
     uint32_t *t=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
@@ -1077,13 +1077,14 @@ int main(void) {
         for (uint32_t w = 40; w < 48u; w++) CHECK(t[w] == net_tab[w]);
     }
     CHECK(n && cv_sh_ok == 1 && cv_mvn_shadow == 1 && cv_mvn_used == 0 && cv_mv_spend == 1 && t[CV_PTABLE/4u] == 0);
-    CHECK(n_code(d, n) == cv_sh_count && cv_sh_count == CV_BASE_COUNT + 4u);
+    CHECK(n_code(d, n) == cv_sh_count && cv_sh_count == CV_BASE_COUNT + 3u);
     for (uint32_t k = 0; k < cv_sh_count; k++) { CHECK(code_at(d,n,k,&a) && a==code+cv_pass[cv_sh_order[k]].offset); }
-    CHECK(!strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT-1u]].name, "box8") &&
-          !strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT]].name, "gmv_clear") &&
-          !strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT+1u]].name, "gmv_splat") &&
-          !strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT+2u]].name, "gmv_resolve") &&
-          cv_sh_order[CV_BASE_COUNT+3u] == CV_RETAIN_PASS && cv_sh_order[CV_WAIT_PASS] == CV_WAIT_PASS);
+    CHECK(!strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT-2u]].name, "screen_gather") &&
+          !strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT-1u]].name, "gmv_clear") &&
+          !strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT]].name, "gmv_splat") &&
+          !strcmp(cv_pass[cv_sh_order[CV_BASE_COUNT+1u]].name, "gmv_resolve") &&
+          cv_sh_order[CV_BASE_COUNT+2u] == CV_RETAIN_PASS && cv_sh_order[CV_WAIT_PASS] == CV_WAIT_PASS);
+    for (uint32_t k = CV_BASE_COUNT - 1u; k < cv_sh_count; k++) CHECK(strcmp(cv_pass[cv_sh_order[k]].name, "box8"));
     for (uint32_t k = 0; k < cv_sh_count; k++) CHECK(strcmp(cv_pass[cv_sh_order[k]].name, "gmv_gather") &&
                                                       strcmp(cv_pass[cv_sh_order[k]].name, "gmv_post"));
     finish(seq,0.f); seq++;
@@ -1119,7 +1120,7 @@ int main(void) {
     /* S4: a wide target in the shadow: gmv_splat_w at gmv_splat's place */
     wide_tgt = 1;
     n=canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
-    CHECK(n && code_at(d,n,CV_BASE_COUNT+1u,&a) && a==code+cv_passw[0].offset);
+    CHECK(n && code_at(d,n,CV_BASE_COUNT,&a) && a==code+cv_passw[0].offset);   /* f4x: no box8 before it */
     finish(seq,0.f); seq++;
     /* S5: trusted: the mv / pcnet order as before (no net, gmv_gather) */
     trusted = 1; wide_tgt = 0;
@@ -1133,7 +1134,7 @@ int main(void) {
         finish(seq,0.f);
     }
     CHECK(cv_mvn_used == used0 + 3u);
-    printf("S canvas: unconfirmed target -> net order + box8 / gmv_clear / gmv_splat / gmv_resolve + retain_b (%u passes, "
+    printf("S canvas: unconfirmed target -> net order + gmv_clear / gmv_splat / gmv_resolve + retain_b (%u passes, "
            "no gather), check still runs; 120 moving frames without a good check fail the decode (quiet frames do not "
            "reset, a good one does, a still picture never); wide splat in the shadow; trusted -> mv order\n", cv_sh_count);
     return 0;

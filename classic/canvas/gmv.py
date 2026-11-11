@@ -16,7 +16,7 @@ gmv_resolve: one lane per middle cell m: winner s (no key: disocclusion, the far
              lk_mix writes it; 64 fixed sample cells write a photometric check for the CPU (gmv_stats block 0) and,
              for gvfit (classic/source/gvfit.h), the cell's own flow, the raw velocity value at its B point (block 1)
              and the own flow's photometric error (block 2).
-gmv_post:    zero_weight = 0 (it shares its bytes with a4, which gmv_resolve reads).
+gmv_post:    zero_weight = 0 (it shares its bytes with gmv_key, which gmv_resolve reads; f4x, before: with a4).
 Table (built by build.py after the depth descriptors): gflags {on, depth A valid, scale (float bits), 0}, the
 velocity T#, V#s of gmv_key / gmv_vec / gmv_mask / gmv_stats (pool memory of the skipped passes)."""
 from emit import f, QW, QH, QN, q_sample

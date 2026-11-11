@@ -527,11 +527,31 @@ def f4_delta(plan_cur: str, sh_cur: dict) -> tuple:
     print(f"canvas plan / shaders vs {F4_BASE}: only the code of {', '.join(changed)} changed (F4), memory sizes equal")
     return plan_b, sh_b
 
+F4X_BASE = "6d5ed00"    # work-gvcal-f4x before f4x (F4 + f1x)
+
+
+def f4x_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """f4x (graph.py: a4 / b4 live until screen_gather, the shadow has no second box8): only zero_weight moved, into the
+    bytes of gmv_key (build.py place_gmv: they share), the same 518400 bytes; no shader, no size, no other offset.
+    Returns the F4X_BASE files."""
+    plan_b = git_show("classic/source/canvas_plan.h", F4X_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", F4X_BASE))
+    assert sh_b == sh_cur, sorted(k for k in sh_b if sh_b[k] != sh_cur.get(k))
+    zb, zc = defines(plan_b)["CV_ZERO_WEIGHT_OFFSET"], defines(plan_cur)["CV_ZERO_WEIGHT_OFFSET"]
+    if zb != zc:
+        assert (zb, zc) == ("4644864u", "6718464u") and zc == defines(plan_cur)["CV_GMV_KEY_OFFSET"], (zb, zc)
+        undo = plan_cur.replace("#define CV_ZERO_WEIGHT_OFFSET 6718464u", "#define CV_ZERO_WEIGHT_OFFSET 4644864u")
+        undo = undo.replace("{ 6718464u, 518400u }, /* zero_weight */", "{ 4644864u, 518400u }, /* zero_weight */")
+        assert undo == plan_b
+        print(f"canvas plan / shaders vs {F4X_BASE}: only zero_weight moved {zb} -> {zc} (shares gmv_key, f4x)")
+    return plan_b, sh_b
+
 
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = f4x_delta(plan_new, sh_new)
     plan_new, sh_new = f4_delta(plan_new, sh_new)
     if defines(plan_new).get("CV_GMV_STATS_BYTES") == "3072u":
         plan_new, sh_new = gvcal_delta(plan_new, sh_new)

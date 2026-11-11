@@ -719,6 +719,68 @@ def part_g() -> None:
           "evaluation yet', the state at a failed decode, one skip note per reason; informative frames -> FIT '-uv'")
 
 
+# ---------------------------------------------------------------- D2: the shadow keeps the own flow (f4x)
+def shadow_order(cl: str, names: list, mv_order: list, base: int, retain: int) -> list:
+    """cv_shadow_build (canvas_live.h) in Python: the base order without retain_b, [box8 again if the source still
+    has it], the mv passes >= base up to gmv_resolve, retain_b"""
+    body = cl[cl.index("static int cv_shadow_build(void)"):]
+    body = body[:body.index("\n}\n")]
+    o = list(range(base - 1))
+    if re.search(r"cv_sh_order\[n\+\+\] = cv_mv_order\[0\];", body):
+        o.append(mv_order[0])
+    for i in mv_order:
+        if i < base:
+            continue
+        o.append(i)
+        if names[i] == "gmv_resolve":
+            break
+    return o + [retain]
+
+
+def part_d2() -> None:
+    cl = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    plan = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
+    sys.path.insert(0, str(ROOT / "classic" / "canvas"))
+    import graph  # noqa: E402
+    # build.py --thin-mid --stationary --edge-history --depth-fg --mv-fg --pcnet (names and buffers only)
+    _, steps = graph.make_graph((64, 72, 56, 40, 24), (4, 8, 8, 8, 8), steady=True, edge_history=True, depth={}, mv=True,
+                                pc=True)
+    tbl = plan[plan.index("cv_pass[]"):]
+    names = re.findall(r'\{ "(\w+)", cv_\w+,', tbl[:tbl.index("};")])
+    base = int(re.search(r"#define CV_BASE_COUNT (\d+)u", plan).group(1))
+    retain = int(re.search(r"#define CV_RETAIN_PASS (\d+)u", plan).group(1))
+    mv_order = [int(x) for x in re.search(r"cv_mv_order\[\] = \{([^}]*)\}", plan).group(1).split(",")]
+    assert [s["name"] for s in steps[:base]] == names[:base]
+    # the full layout: the first {offset, bytes} table of canvas_plan.h, one row per graph buffer
+    rows = {}
+    for o, b, n in re.findall(r"\{ (\d+)u, (\d+)u \}, /\* (\w+)", plan):
+        rows.setdefault(n, (int(o), int(b)))
+    for g in ("KEY", "VEC", "MASK", "STATS"):
+        rows["gmv_" + g.lower()] = (int(re.search(rf"#define CV_GMV_{g}_OFFSET (\d+)u", plan).group(1)),
+                                   int(re.search(rf"#define CV_GMV_{g}_BYTES (\d+)u", plan).group(1)))
+    writes = {s["name"]: list(s["outputs"]) for s in steps}
+    writes.update({"gmv_clear": ["gmv_key"], "gmv_splat": ["gmv_key", "gmv_vec"], "gmv_splat_w": ["gmv_key", "gmv_vec"]})
+    order = shadow_order(cl, names, mv_order, base, retain)
+    sg, gr = order.index(names.index("screen_gather")), order.index(names.index("gmv_resolve"))
+
+    def hit(a, b):
+        (oa, ba), (ob, bb) = rows[a], rows[b]
+        return oa < ob + bb and ob < oa + ba
+
+    # gmv_resolve reads the own flow (corrected_flow as screen_gather left it) and a4 / b4 of this frame: no pass of
+    # the shadow between screen_gather and gmv_resolve writes their bytes (NP13: box8's pool8 / lum4 / static4 /
+    # changed8 at 0 .. 1684 KB took 56 of the 64 check cells of corrected_flow)
+    bad = [(names[i], w, r) for i in order[sg + 1:gr] for w in writes.get(names[i], []) if w in rows
+           for r in ("corrected_flow", "a4", "b4") if w != r and hit(w, r)]
+    assert not bad, ("shadow passes overwrite what gmv_resolve reads", bad)
+    # a4 / b4 from box8 (pass 0) reach gmv_resolve: no base pass after box8 writes over them
+    last = [(s["name"], w, r) for s in steps[1:base - 1] for w in s["outputs"] for r in ("a4", "b4")
+            if w != r and hit(w, r)]
+    assert not last and "box8" not in [names[i] for i in order[sg + 1:gr]], last
+    print(f"D2 shadow order: {' / '.join(names[i] for i in order[sg:gr + 1])}: corrected_flow, a4, b4 untouched between "
+          "screen_gather and gmv_resolve (no second box8)")
+
+
 def main() -> None:
     part_a()
     part_b()
@@ -726,6 +788,7 @@ def main() -> None:
     part_e()
     part_f()
     part_d()
+    part_d2()
     part_g()
     print("test_gvfit: all parts passed")
 

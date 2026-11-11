@@ -21,7 +21,7 @@
 #define CV_GA4_OFFSET 0u
 #define CV_GB4_OFFSET 1036800u
 #define CV_CORRECTED_FLOW_OFFSET 0u
-#define CV_ZERO_WEIGHT_OFFSET 4644864u
+#define CV_ZERO_WEIGHT_OFFSET 6718464u
 #define CV_WAIT_PASS 87u
 #define CV_DEPTH_FG 1u
 #define CV_ZFLAGS 2688u
@@ -215,7 +215,7 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 3110400u, 259200u }, /* lk_confidence */
     { 0u, 2073600u }, /* corrected_flow */
     { 7755264u, 1036800u }, /* edge_guide4 */
-    { 4644864u, 518400u }, /* zero_weight */
+    { 6718464u, 518400u }, /* zero_weight */
     { 10813440u, 4827520u }, /* weights */
     { 24313856u, 259200u }, /* depth_a */
     { 24573184u, 259200u }, /* depth_b */
