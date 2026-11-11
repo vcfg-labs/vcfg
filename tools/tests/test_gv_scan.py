@@ -425,7 +425,8 @@ def part_d() -> None:
     pol = GV[GV.index("if (g_gvscan) {   // scan2"):]
     pol = pol[:pol.index("}")]
     assert "g_gvwc.walk_ms = GVS_WALK_MS;" in pol and "pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);" in pol
-    assert "if (g_gvscan && R.mode == PM4_FULL && R.rs.active && g_gvwc.walk_ms == GVS_WALK_MS) {" in GV
+    # work-notify: gv_scan pieces flat 5 ms with the call-anchored resume (test_gv_walk3 X5)
+    assert "if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;" in GV
     pp = GV[GV.index("static uint64_t probe_pause_us(int want)"):]
     pp = pp[:pp.index("\n}\n")]
     assert "if (g_gvscan) return" in pp and pp.rstrip().endswith("return every < ZFG_EMPTY_MAX_US && k < 8u ? every : ZFG_EMPTY_MAX_US;")

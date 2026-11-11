@@ -584,8 +584,8 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
 // gv_scan titles only (scan2, stutter): 5 ms per walk piece (10 ms again after a scan ended stuck), up to 48 pieces,
 // 4 frames between pieces, empty-scan pause up to 40 s (mv_fg / gv_wide titles: 10 ms, 24, 1, 10 s as before)
 #define GVS_WALK_MS     5u
-#define GVS_PIECES      48u
-#define GVS_GAP         4u
+#define GVS_PIECES      64u
+#define GVS_GAP         5u
 #define GVS_EMPTY_MAX_US 40000000u
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
 static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
@@ -1251,6 +1251,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
         g_gvwc.walk_ms = GVS_WALK_MS;
         pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
+        pm4_resume_policy_x(&R.rs, 1u, 1u, 1u);   // work-notify: call-anchored resume, weak pass match, fine clock
     }
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_pd_split = split;
@@ -1362,11 +1363,10 @@ static void frame_begin(void)
     // scan2 (gv_scan titles at 5 ms): a later piece first walks the prefix up to the cursor, ~6 us per event (NP14
     // pieces: +192 draws at #1012 .. +41 at #1545 in 10 ms, ~35 us per fully walked draw), so its budget is 5 ms plus
     // that estimate, at most 10 ms: early pieces stay short, late ones do not get stuck (a stuck scan -> 10 ms flat)
-    if (g_gvscan && R.mode == PM4_FULL && R.rs.active && g_gvwc.walk_ms == GVS_WALK_MS) {
-        uint32_t b = GVS_WALK_MS * 1000u + 6u * R.rs.ev;
-        R.pf.budget_us = b < 10000u ? b : 10000u;
-    }
-    R.pf.rs_on = 0;
+    // work-notify: gv_scan pieces stay at 5 ms (the prefix is one submit call long with the call-anchored resume; no
+    // '5 ms + 6 us per event' and no 10 ms after a stuck scan any more)
+    if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;
+    R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
     pm4_frame_begin(&R.pf);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
@@ -2808,11 +2808,10 @@ static void probe_scan(void)
        "queries, descriptor tables %u us (%u read)\n", P.scans, f->us, f->mem_calls, f->mem_q, f->mem_gap, f->mem_us,
        f->tables_us, f->tables_read);
     walk_log(&g_scan_rs);
-    if (g_gvscan && g_scan_rs.result == PM4_RS_STUCK && g_gvwc.walk_ms < 10u) {   // scan2: 5 ms did not pass the prefix
-        g_gvwc.walk_ms = 10u;
-        lg("GVS scan %u stuck at %u ms per piece (the part before the cursor takes the budget): 10 ms from now\n", P.scans,
-           GVS_WALK_MS);
-        gvw_note("SCAN walk stuck at %u ms per piece: 10 ms from now\n", GVS_WALK_MS);
+    if (g_gvscan && g_scan_rs.result == PM4_RS_STUCK) {   // work-notify: stays at 5 ms (the partial result is used)
+        lg("GVS scan %u stuck at %u ms per piece (the part of the cursor's submit call before it takes the budget): "
+           "partial result, the piece budget stays %u ms\n", P.scans, GVS_WALK_MS, GVS_WALK_MS);
+        gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stays %u ms\n", GVS_WALK_MS, GVS_WALK_MS);
     }
     if (f->badpkt)
         lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,

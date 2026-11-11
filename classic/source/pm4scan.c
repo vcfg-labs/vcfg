@@ -86,6 +86,9 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->last_set = 0; f->pending_tsharp = 0;
     f->rs_skip = f->rs_on ? 1u : 0u; f->rs_mismatch = 0; f->rs_ev0 = f->rs_d0 = 0; f->pass_ev0 = 0;
     f->rs_drift = f->rs_inpass = f->rs_drifted = 0;
+    f->xskip_now = f->xskipped = f->tbl_dirty = 0; f->last_dset = 0;
+    f->cs_fset_ok = 0; f->pcs_ok = 0; f->xinj = 0;
+    f->cs_call = 0; f->cs_d = f->cs_disp = f->cs_pass = f->cs_pev0 = 0; f->cs_set = f->cs_dset = 0;
     f->tables_us = 0; f->mem_calls = f->mem_q = f->mem_gap = f->mem_us = 0;
     memset(f->seen_tbl, 0, sizeof(f->seen_tbl));
     f->ord_n = 0;
@@ -94,6 +97,27 @@ void pm4_frame_begin(pm4_frame_t *f)
 void pm4_call_begin(pm4_frame_t *f)
 {
     f->calls++;
+    uint32_t c = f->calls - 1u;
+    f->xskip_now = 0; f->xinj = 0;
+    if (f->rs_skip && f->rs_xcall && f->rs_call) {   // call-anchored resume (see pm4scan.h rs_xcall)
+        if (c < f->rs_call) { f->xskip_now = 1; f->xskipped++; }
+        else if (c == f->rs_call) {                  // the counters at this call's start in the cursor's frame
+            f->draws = f->rs_cd; f->dispatches = f->rs_cdisp; f->passes = f->rs_cpass; f->pass_ev0 = f->rs_cpev0;
+            f->last_set = f->rs_cset; f->last_dset = f->rs_cdset;
+            // the cursor's pass began in an earlier call (it was the current pass at this call's start): already in it
+            if (f->rs_pass == f->rs_cpass) f->rs_inpass = f->rs_pass + 1u;
+            f->xinj = 1;
+        }
+    }
+    if (c < PM4_CALL_LOG) f->call_ev[c] = (f->xskip_now || f->xinj) ? ~0u : f->draws + f->dispatches;   // ~0u: unknown
+    if (!f->xskip_now) {
+        f->pcs_ok = f->cs_fset_ok && c > 0;
+        f->pcs_call = f->cs_call; f->pcs_d = f->cs_d; f->pcs_disp = f->cs_disp; f->pcs_pass = f->cs_pass;
+        f->pcs_pev0 = f->cs_pev0; f->pcs_set = f->cs_set; f->pcs_dset = f->cs_dset; f->pcs_fset = f->cs_fset;
+        f->cs_call = c; f->cs_d = f->draws; f->cs_disp = f->dispatches; f->cs_pass = f->passes; f->cs_pev0 = f->pass_ev0;
+        f->cs_set = f->last_set; f->cs_dset = f->last_dset;
+        f->cs_fset = f->cs_fdset = 0; f->cs_fset_ok = 0;
+    }
     // entry indices restart: a last write / alias found in an earlier call is now "before this call"
     if (f->trk.written) f->trk.lw_entry = -1;
     if (f->trk.aliased) f->trk.al_entry = -1;
@@ -375,6 +399,10 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
 static int tbl_seen(pm4_frame_t *f, uint64_t p)
 {
     uint32_t h = (uint32_t)((p >> 4) * 0x9E3779B1u) & 255u;
+    // work-notify (gv_scan titles, budget_fine): the low 8 bits of the product depend only on the low 8 bits of p >> 4,
+    // so tables 256 bytes apart land on 16 of the 256 slots and the set is 'full' after ~30 tables (later tables
+    // counted as seen and skipped); the high bits of a 64-bit product spread them
+    if (f->budget_fine) h = (uint32_t)(((p >> 3) * 0x9E3779B97F4A7C15ull) >> 56);
     for (int i = 0; i < 16; i++) {
         uint32_t j = (h + (uint32_t)i) & 255u;
         if (f->seen_tbl[j] == p) return 1;
@@ -407,7 +435,7 @@ static void scan_user_data(pm4_frame_t *f, const uint32_t *ud, int cs)
 {
     uint64_t t0 = 0;   // time of the first table this call reads (tables_us, the cost the budget mostly goes to)
     scan_user_data_(f, ud, cs, &t0);
-    if (t0) f->tables_us += (uint32_t)(f->clock(f->user) - t0);
+    if (t0) { f->tables_us += (uint32_t)(f->clock(f->user) - t0); if (f->budget_fine) f->tbl_dirty = 1; }
 }
 static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t *t0p)
 {
@@ -444,7 +472,9 @@ static int rs_before(pm4_frame_t *f, int is_draw)
 {
     if (!f->rs_skip) return 0;
     uint32_t ev = f->draws + f->dispatches;
-    if (!f->rs_inpass && f->last_set == f->rs_set) {
+    // rs_weak (gv_scan): the same targets at other addresses (a ping-pong pair), only at the exact pass number
+    int weak = f->rs_weak && f->rs_dset && f->last_set != f->rs_set && f->last_dset == f->rs_dset && f->passes == f->rs_pass;
+    if (!f->rs_inpass && (f->last_set == f->rs_set || weak)) {
         // a pass with the cursor's target set: the same pass number (as before), or within +-PM4_RS_PASS_WIN passes
         // when the cursor's event index lands within PM4_RS_SLACK events of where it was (passes split / merged earlier)
         uint32_t at = f->pass_ev0 + f->rs_off;
@@ -452,6 +482,7 @@ static int rs_before(pm4_frame_t *f, int is_draw)
         int near = f->rs_ev && at + PM4_RS_SLACK >= f->rs_ev && at <= f->rs_ev + PM4_RS_SLACK;
         int inwin = f->passes + PM4_RS_PASS_WIN >= f->rs_pass && f->passes <= f->rs_pass + PM4_RS_PASS_WIN;
         if (exact || (inwin && near)) f->rs_inpass = f->passes + 1u;   // +1: pass 0 (before the first draw) is valid
+        if (weak && f->rs_inpass) f->rs_drift = 1;
         if (!exact && f->rs_inpass) f->rs_drift = 1;
     }
     if (f->rs_inpass) {
@@ -483,12 +514,24 @@ static void on_draw(pm4_frame_t *f)
     tgt_t t[9];
     uint32_t zfunc = 0; int zon = 0;
     int n = bound_targets(f, t, &zfunc, &zon);
-    uint64_t set = 0x9E3779B97F4A7C15ull;
+    uint64_t set = 0x9E3779B97F4A7C15ull, dset = 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < n; i++) set = (set ^ (t[i].base + t[i].slot)) * 0x100000001B3ull;
+    for (int i = 0; i < n; i++)
+        dset = (dset ^ ((uint64_t)t[i].d.fmt | ((uint64_t)t[i].d.num << 5) | ((uint64_t)t[i].d.depth << 8) |
+                        ((uint64_t)t[i].slot << 9) | ((uint64_t)t[i].d.pitch << 16) | ((uint64_t)t[i].d.alloc_h << 32) |
+                        ((uint64_t)t[i].d.tile << 48))) * 0x100000001B3ull;
     int newpass = set != f->last_set;
-    if (newpass) { f->passes++; f->last_set = set; f->pass_ev0 = f->draws + f->dispatches; }
+    if (newpass) { f->passes++; f->last_set = set; f->last_dset = dset; f->pass_ev0 = f->draws + f->dispatches; }
+    if (!f->cs_fset_ok) {   // the first draw of this call: its identity (call-anchored resume)
+        f->cs_fset_ok = 1; f->cs_fset = set; f->cs_fdset = dset;
+        if (f->xinj && f->rs_cfset && set != f->rs_cfset) {   // strong: a ping-pong first target needs gap 5 parity
+            f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC;   // another call at the cursor's call index
+            return;
+        }
+    }
     int skip = rs_before(f, 1);
     if (f->abort) return;
+    if (skip && f->rs_xcall) return;   // call-anchored resume: the prefix keeps no facts (the earlier pieces have them)
     int ncb = 0;
     for (int i = 0; i < n; i++) ncb += t[i].slot < 8;
     for (int i = 0; i < n; i++) {
@@ -565,7 +608,7 @@ static void on_dma(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
     if (dst_sel != 0) return;                                    // 0 = DST_ADDR (memory); 1 = GDS
     uint64_t dst = (uint64_t)b[3] | ((uint64_t)(b[4] & 0xFFFFu) << 32);
     uint64_t nbytes = b[5] & 0x1FFFFFu;
-    if (f->mode & PM4_FULL) {
+    if ((f->mode & PM4_FULL) && !(f->rs_skip && f->rs_xcall)) {
         for (uint32_t i = 0; i < f->nrt; i++) {
             pm4_rt_t *r = &f->rt[i];
             if (!ranges_overlap(r->base, r->size, dst, nbytes)) continue;
@@ -620,7 +663,8 @@ static void on_marker(pm4_frame_t *f, const uint32_t *b, uint32_t nb, int color)
 static int budget_hit(pm4_frame_t *f)
 {
     if (f->dwords > f->max_dwords) { f->abort = PM4_ABORT_SIZE; return 1; }
-    if (f->clock && f->budget_us && (f->packets & 511u) == 0) {
+    if (f->clock && f->budget_us && ((f->packets & (f->budget_fine ? 63u : 511u)) == 0 || f->tbl_dirty)) {
+        f->tbl_dirty = 0;
         uint64_t now = f->clock(f->user);   // walking time of this frame = earlier entries + this one so far
         if (f->us + (now - f->t_start) > f->budget_us) { f->abort = PM4_ABORT_TIME; return 1; }
     }
@@ -631,6 +675,7 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
 {
     if (f->abort) return f->abort;
     f->entries++;
+    if (f->xskip_now) return PM4_OK;   // call-anchored resume: a call before the cursor's, not read at all
     f->cur_entry = entry;
     f->t_start = f->clock ? f->clock(f->user) : 0;   // t_start = start of THIS entry, f->us = time of earlier ones
     f->top_chained = 0;
@@ -873,10 +918,126 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
 }
 
+// work-notify: additive merge (see pm4scan.h). cur walked [cursor, end of the piece) fully and nothing before it, acc
+// holds [frame start, cursor): every count is the sum, first / last in order, flags united. A T#-only row keeps its
+// placeholders once (the larger of the two). ALIASED: cur's state for a row cur wrote (its writes are the latest);
+// an older row cur did not write is aliased when a surface cur wrote overlaps it (cur's writes are all later), as
+// mark_alias_full would have done in a walk of the whole frame. A T#-only row of cur (no write in cur) whose base an
+// earlier piece saw written (or under another descriptor) is that row's sampling: tsharp_match matches by base, so a
+// walk of the whole frame would have counted it there; its samp facts go to acc's row and cur's row is dropped.
+void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
+{
+    uint32_t n0 = cur->nrt;
+    int16_t fold[PM4_MAX_RT]; uint8_t gone[PM4_MAX_RT];
+    for (uint32_t j = 0; j < n0; j++) {
+        const pm4_rt_t *s = &cur->rt[j];
+        fold[j] = -1; gone[j] = 0;
+        if (!(s->flags & PM4RT_TSONLY) || s->wdraws || s->wzdraws) continue;
+        for (uint32_t i = 0; i < acc->nrt && fold[j] < 0; i++) {
+            const pm4_rt_t *a = &acc->rt[i];
+            if (a->base == s->base && a->draws && (a->wdraws || a->wzdraws || !pm4_desc_eq(&a->d, &s->d))) fold[j] = (int16_t)i;
+        }
+    }
+    for (uint32_t i = 0; i < acc->nrt; i++) {
+        const pm4_rt_t *a = &acc->rt[i];
+        pm4_rt_t *r = NULL;
+        for (uint32_t j = 0; j < n0 && !r; j++)
+            if (fold[j] < 0 && cur->rt[j].base == a->base && pm4_desc_eq(&cur->rt[j].d, &a->d)) r = &cur->rt[j];
+        if (!r) {
+            if (cur->nrt >= PM4_MAX_RT) { cur->rt_overflow++; continue; }
+            r = &cur->rt[cur->nrt++];
+            *r = *a;
+            r->flags &= ~PM4RT_ALIASED;
+            r->flags |= a->flags & PM4RT_ALIASED;
+        } else {
+            uint32_t pa = a->draws - a->wdraws, pr = r->draws - r->wdraws;          // T#-only placeholders
+            uint32_t za = a->zdraws - a->wzdraws, zr = r->zdraws - r->wzdraws;
+            uint32_t written_cur = r->wdraws + r->wzdraws;
+            r->draws = (pa > pr ? pa : pr) + a->wdraws + r->wdraws;
+            r->zdraws = (za > zr ? za : zr) + a->wzdraws + r->wzdraws;
+            r->wdraws += a->wdraws; r->wzdraws += a->wzdraws;
+            for (int k = 0; k < 8; k++) {
+                if (k == 6 && r->d.depth && (r->flags & PM4RT_TSONLY) && (a->flags & PM4RT_TSONLY)) {
+                    uint32_t x = a->zfunc[6], y = r->zfunc[6];   // both rows carry the 20 placeholder once
+                    r->zfunc[6] = x + y >= 20u ? x + y - 20u : x + y;
+                } else r->zfunc[k] += a->zfunc[k];
+            }
+            r->decomp += a->decomp;
+            r->slot_mask |= a->slot_mask;
+            uint32_t keep_alias = r->flags & PM4RT_ALIASED;
+            r->flags |= a->flags;
+            r->flags &= ~PM4RT_ALIASED;
+            r->flags |= written_cur ? keep_alias : (keep_alias | (a->flags & PM4RT_ALIASED));
+            if (a->first_draw <= r->first_draw) { r->first_draw = a->first_draw; r->first_pass = a->first_pass; r->mark = a->mark; }
+            if (!written_cur && !(r->wdraws + r->wzdraws)) { r->last_draw = a->last_draw; r->last_pass = a->last_pass; }
+            else if (a->last_draw > r->last_draw) { r->last_draw = a->last_draw; r->last_pass = a->last_pass; }
+            // (never written: last_draw is where the row was entered, acc's; tsharp_match does not move it later)
+            if (a->samp_draw && (!r->samp_draw || a->samp_draw < r->samp_draw)) {
+                r->samp_draw = a->samp_draw;
+                memcpy(r->samp_t, a->samp_t, sizeof(r->samp_t));
+            }
+            if (a->samp_last > r->samp_last) r->samp_last = a->samp_last;
+            r->samp_ps += a->samp_ps; r->samp_cs += a->samp_cs;
+            if (!written_cur) { r->w = a->w; r->h = a->h; }   // the size of its last write / its entry (acc's)
+            else if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
+            if (!written_cur) { r->clear_word[0] = a->clear_word[0]; r->clear_word[1] = a->clear_word[1]; }
+        }
+        for (uint32_t j = 0; j < n0; j++) {   // cur's T#-only sightings of this target: its sampling
+            if (fold[j] != (int16_t)i) continue;
+            const pm4_rt_t *s = &cur->rt[j];
+            if (s->samp_draw && (!r->samp_draw || s->samp_draw < r->samp_draw)) {
+                r->samp_draw = s->samp_draw;
+                memcpy(r->samp_t, s->samp_t, sizeof(r->samp_t));
+            }
+            if (s->samp_last > r->samp_last) r->samp_last = s->samp_last;
+            r->samp_ps += s->samp_ps; r->samp_cs += s->samp_cs;
+            r->flags |= s->flags & PM4RT_SAMPLED;
+            if (s->w && s->h && s->w <= r->d.pitch && s->h <= r->d.alloc_h && s->w <= r->w && s->h <= r->h &&
+                (s->w < r->w || s->h < r->h)) { r->w = s->w; r->h = s->h; }   // tsharp_match's refinement
+            gone[j] = 1;
+        }
+        // an older row that cur did not write: a surface cur wrote over its memory (later) aliases it
+        if (!(r->flags & PM4RT_ALIASED) && !(r->wdraws + r->wzdraws > a->wdraws + a->wzdraws))
+            for (uint32_t j = 0; j < n0; j++) {
+                const pm4_rt_t *w = &cur->rt[j];
+                if (w == r || !(w->wdraws + w->wzdraws)) continue;
+                if (ranges_overlap(w->base, w->size, r->base, r->size) && !same_surface(r, w->base, &w->d) &&
+                    w->first_draw >= a->last_draw)
+                    r->flags |= PM4RT_ALIASED;
+            }
+    }
+    {   // drop the folded rows (order kept)
+        uint32_t o = 0;
+        for (uint32_t j = 0; j < cur->nrt; j++) {
+            if (j < n0 && gone[j]) continue;
+            if (o != j) cur->rt[o] = cur->rt[j];
+            o++;
+        }
+        cur->nrt = o;
+    }
+    // ordinals: n-th distinct address of a descriptor in first-write order, as one walk of the frame numbers them
+    for (uint32_t i = 0; i < cur->nrt; i++) {
+        uint32_t o = 0;
+        for (uint32_t j = 0; j < cur->nrt; j++)
+            if (j != i && pm4_desc_eq(&cur->rt[j].d, &cur->rt[i].d) &&
+                (cur->rt[j].first_draw < cur->rt[i].first_draw || (cur->rt[j].first_draw == cur->rt[i].first_draw && j < i)))
+                o++;
+        cur->rt[i].ordinal = o;
+    }
+    cur->tables_read += acc->tables_read;
+    cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
+    cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
+    cur->zdecomp += acc->zdecomp; cur->dma += acc->dma; cur->badpkt += acc->badpkt;
+}
+
 void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur)
 {
     cur->rs_on = rs->active ? 1u : 0u;
     cur->rs_pass = rs->pass; cur->rs_set = rs->set; cur->rs_off = rs->off; cur->rs_ev = rs->ev;
+    cur->rs_xcall = rs->active && rs->xcall ? 1u : 0u; cur->rs_weak = rs->weak ? 1u : 0u; cur->budget_fine = rs->fine ? 1u : 0u;
+    cur->rs_call = rs->call; cur->rs_cd = rs->cd; cur->rs_cdisp = rs->cdisp; cur->rs_cpass = rs->cpass;
+    cur->rs_cpev0 = rs->cpev0; cur->rs_cset = rs->cset; cur->rs_cdset = rs->cdset; cur->rs_dset = rs->dset;
+    cur->rs_cfset = rs->cfset; cur->rs_cfdset = rs->cfdset;
 }
 
 static uint32_t rs_limit(const pm4_resume_t *rs)
@@ -886,11 +1047,48 @@ static uint32_t rs_limit(const pm4_resume_t *rs)
 static uint32_t rs_gap(const pm4_resume_t *rs) { return rs->gap ? rs->gap : PM4_RS_GAP; }
 void pm4_resume_abort(pm4_resume_t *rs)
 {
-    uint32_t mp = rs->max_pieces, gp = rs->gap;
+    uint32_t mp = rs->max_pieces, gp = rs->gap, xc = rs->xcall, wk = rs->weak, fn = rs->fine;
     memset(rs, 0, sizeof(*rs));
-    rs->max_pieces = mp; rs->gap = gp;
+    rs->max_pieces = mp; rs->gap = gp; rs->xcall = xc; rs->weak = wk; rs->fine = fn;
 }
 void pm4_resume_policy(pm4_resume_t *rs, uint32_t max_pieces, uint32_t gap) { rs->max_pieces = max_pieces; rs->gap = gap; }
+void pm4_resume_policy_x(pm4_resume_t *rs, uint32_t xcall, uint32_t weak, uint32_t fine)
+{
+    rs->xcall = xcall; rs->weak = weak; rs->fine = fine;
+}
+// the cursor's call start and descriptor set (xcall / weak), next to pm4_resume_cursor
+static void rs_cursor_x(pm4_resume_t *rs, const pm4_frame_t *cur)
+{
+    rs->dset = cur->last_dset;
+    if (!cur->cs_fset_ok && cur->pcs_ok) {   // stopped before the first draw of its call: anchor at the call before
+        rs->call = cur->pcs_call; rs->cd = cur->pcs_d; rs->cdisp = cur->pcs_disp; rs->cpass = cur->pcs_pass;
+        rs->cpev0 = cur->pcs_pev0; rs->cset = cur->pcs_set; rs->cdset = cur->pcs_dset; rs->cfset = cur->pcs_fset;
+        rs->cfdset = 0;
+        return;
+    }
+    rs->call = cur->cs_call; rs->cd = cur->cs_d; rs->cdisp = cur->cs_disp; rs->cpass = cur->cs_pass;
+    rs->cpev0 = cur->cs_pev0; rs->cset = cur->cs_set; rs->cdset = cur->cs_dset;
+    rs->cfset = cur->cs_fset_ok ? cur->cs_fset : 0; rs->cfdset = cur->cs_fset_ok ? cur->cs_fdset : 0;
+    if (!cur->cs_fset_ok) rs->call = 0;   // no call with a known identity: the prefix from the frame start (as scan2)
+}
+// a structure change (diagnostics): the first submit call whose start differs between acc (the published frame so far)
+// and cur, with the events of both there
+static void rs_change_note(pm4_resume_t *rs, const pm4_frame_t *cur, const pm4_frame_t *acc)
+{
+    rs->chg_n++;
+    rs->chg_call = ~0u; rs->chg_old = acc->draws + acc->dispatches; rs->chg_new = cur->draws + cur->dispatches;
+    rs->chg_ev = cur->rs_ev;
+    (void)acc;
+    uint32_t n = rs->ncall0 < cur->calls ? rs->ncall0 : cur->calls;   // against the scan's first piece (whole calls)
+    if (n > PM4_CALL_LOG) n = PM4_CALL_LOG;
+    for (uint32_t c = 0; c < n; c++)
+        if (cur->call_ev[c] != ~0u && rs->call_ev0[c] != cur->call_ev[c]) {
+            rs->chg_call = c; rs->chg_old = rs->call_ev0[c]; rs->chg_new = cur->call_ev[c];
+            return;
+        }
+    if (cur->rs_mismatch && cur->xskipped) { rs->chg_call = cur->rs_call; return; }   // another first target set there
+    if (rs->ncall0 != cur->calls) rs->chg_call = n;
+}
 
 static void rs_piece(pm4_resume_t *rs, const pm4_frame_t *cur, uint32_t ev0, uint32_t d0)
 {
@@ -904,6 +1102,8 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
 {
     if (!rs->active) {   // the first piece: a walk from the frame start (a new scan, or a restart)
         memcpy(acc, cur, sizeof(*acc));
+        rs->ncall0 = cur->calls < PM4_CALL_LOG ? cur->calls : PM4_CALL_LOG;
+        memcpy(rs->call_ev0, cur->call_ev, sizeof(rs->call_ev0));
         if (!rs->again) rs->restarts = 0;   // a new scan (not a restart of this one)
         rs->again = 0;
         rs->npiece = 0; rs->pieces = 1; rs->wait = 0;
@@ -913,12 +1113,15 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
         if (cur->abort != PM4_ABORT_TIME) { rs->result = PM4_RS_ONE; return 1; }
         rs->active = 1; rs->drifts = 0;
         pm4_resume_cursor(cur, &rs->pass, &rs->set, &rs->off);
+        rs_cursor_x(rs, cur);
         rs->ev = cur->draws + cur->dispatches + 1u;
         rs->wait = rs_gap(rs);
         return 0;
     }
     rs->pieces++;
+    rs->xskipped = cur->xskipped;
     if (cur->rs_mismatch || (cur->rs_skip && !cur->abort)) {   // the pass of the cursor is gone: another frame
+        rs_change_note(rs, cur, acc);
         rs->active = 0;
         if (rs->restarts < PM4_RS_RESTARTS) { rs->restarts++; rs->again = 1; rs->wait = rs_gap(rs); return 0; }
         rs->result = PM4_RS_CHANGED; rs->wait = 0;   // (above: start over from the frame start on a later frame)
@@ -928,12 +1131,13 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
     rs_piece(rs, cur, cur->rs_ev0, cur->rs_d0);
     rs->drifts += cur->rs_drifted;
     rs->covered += cur->draws - cur->rs_d0; rs->total = cur->draws;
-    pm4_merge(cur, acc);
+    if (cur->rs_xcall) pm4_merge_add(cur, acc); else pm4_merge(cur, acc);
     memcpy(acc, cur, sizeof(*acc));
     int done = !cur->abort ? PM4_RS_DONE : cur->abort != PM4_ABORT_TIME ? PM4_RS_OTHER :
                rs->pieces >= rs_limit(rs) ? PM4_RS_LIMIT : -1;
     if (done >= 0) { rs->active = 0; rs->result = done; rs->wait = 0; return 1; }
     pm4_resume_cursor(cur, &rs->pass, &rs->set, &rs->off);
+    rs_cursor_x(rs, cur);
     rs->ev = cur->draws + cur->dispatches + 1u;
     rs->wait = rs_gap(rs);
     return 0;

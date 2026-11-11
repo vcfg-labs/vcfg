@@ -184,6 +184,32 @@ typedef struct {
     // (rs_ev) comes within PM4_RS_SLACK events; RESYNC only past that window (rs_inpass = matched pass + 1)
     uint32_t rs_drift, rs_inpass, rs_drifted;
     uint32_t rs_ev0, rs_d0;                             // first event walked fully, draws before it
+    // work-notify (gv_scan titles only, pm4_resume_policy_x; 0 = everything as before):
+    // rs_xcall: call-anchored resume. The cursor also keeps the submit call it is in (rs_call) and the counters at that
+    //   call's start; a later piece does not read the calls before it at all (pm4_call_begin marks them skipped,
+    //   pm4_walk_entry returns at once), starts the cursor's call with those counters and the register shadow kept from
+    //   the last piece (the state at the same place of a frame of the same structure), and walks 'writes only' from the
+    //   call's start to the cursor. The prefix then keeps no facts (the earlier pieces have them): pm4_merge_add adds
+    //   the pieces instead of taking the write facts from the last one. CUSA00411 (~58 submit calls, ~600k dw a frame):
+    //   the prefix from the frame start alone took the 10 ms budget at ~1300 events (wave 1), now it is one call long.
+    // rs_weak: a pass whose target set differs from the cursor's only in addresses (descriptor hash rs_dset equal, a
+    //   ping-pong history / TAA pair) at the EXACT pass number also resumes (CUSA05571 wave 1: 16_16 960x540 pair at
+    //   two addresses, pieces 5 frames apart = other parity -> 'frame structure changed' every scan)
+    // budget_fine: the clock is read every 64 packets (512 before) and after every event that read descriptor tables
+    //   (CUSA05571: ~34 us per table, 12.9 ms pieces on a 10 ms budget)
+    uint32_t rs_xcall, rs_weak, budget_fine;            // configuration (pm4_resume_arm)
+    uint32_t rs_call, rs_cd, rs_cdisp, rs_cpass, rs_cpev0; uint64_t rs_cset, rs_cdset, rs_dset;   // cursor's call start
+    uint32_t cs_call, cs_d, cs_disp, cs_pass, cs_pev0; uint64_t cs_set, cs_dset;   // start of the call being walked
+    uint32_t xskip_now, xskipped, tbl_dirty;            // this call is skipped / calls skipped this frame / tables read
+    // the call's identity check: the target set of the first draw of the call being walked (cs_fset, cs_fdset) and of
+    // the cursor's call (rs_cfset / rs_cfdset, 0 = unknown). A call-anchored piece whose call starts with another set
+    // = another call at that index (a call inserted / dropped before it): rs_mismatch, the scan restarts as before
+    uint64_t cs_fset, cs_fdset, rs_cfset, rs_cfdset; uint32_t cs_fset_ok, xinj;
+    // the call before (a piece that stops before the first draw of its call anchors there: its identity is known)
+    uint32_t pcs_ok, pcs_call, pcs_d, pcs_disp, pcs_pass, pcs_pev0; uint64_t pcs_set, pcs_dset, pcs_fset;
+    uint64_t last_dset;                                 // descriptor-only hash of the bound target set (no addresses)
+#define PM4_CALL_LOG 64u
+    uint32_t call_ev[PM4_CALL_LOG];                     // events before each submit call (~0u = skipped), diagnostics
     uint32_t pass_ev0;                                  // event index of the current pass's first event
     pm4_csregs_t entry_cs[PM4_MAX_ENTRY];   // game compute registers at the START of each entry of the current call
     // ---- internal ----
@@ -227,7 +253,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc);
 #define PM4_RS_PIECES   24u   // frames one scan may take (then the merged partial result is published)
 #define PM4_RS_RESTARTS 2u    // frame-structure changes that start the scan over before the partial result is published
 #define PM4_RS_GAP      1u    // frames skipped between two pieces
-#define PM4_RS_PIECES_MAX 48u // room in pm4_resume_t.piece: a caller may raise the limit (gv_scan titles: max_pieces)
+#define PM4_RS_PIECES_MAX 64u // room in pm4_resume_t.piece: a caller may raise the limit (gv_scan titles: max_pieces)
 #define PM4_RS_PASS_WIN 16u   // tolerant resync: passes around the cursor's pass number searched for its target set
 #define PM4_RS_SLACK    64u   // events past the cursor's event index before a lagging pass count starts the search
 enum { PM4_RS_ONE = 0,        // one frame (no budget hit, or not resumable): as before
@@ -246,6 +272,14 @@ typedef struct {
     uint32_t covered, total;          // draws walked fully over all pieces / draws of the frame (the last piece)
     int result;                       // PM4_RS_* of the published result
     uint32_t npiece; pm4_piece_t piece[PM4_RS_PIECES_MAX];
+    uint32_t xcall, weak, fine;       // caller's policy (pm4_resume_policy_x, kept like max_pieces / gap): see rs_xcall
+    uint32_t call, cd, cdisp, cpass, cpev0; uint64_t cset, cdset, dset;   // the cursor's call start (xcall) / dset (weak)
+    uint64_t cfset, cfdset;           // the target set of the first draw of the cursor's call (identity check)
+    uint32_t call_ev0[PM4_CALL_LOG], ncall0;   // events before each submit call in the scan's first piece (diagnostics)
+    uint32_t xskipped;                // calls the last piece skipped
+    // the last structure change (diagnostics, scan log): events of the published frame and of the changed one at the
+    // first submit call whose start differs, that call (~0u = none known), the events at the cursor
+    uint32_t chg_call, chg_old, chg_new, chg_ev, chg_n;
     uint32_t max_pieces, gap;         // caller's policy (kept by pm4_resume_step / pm4_resume_abort): 0 = PM4_RS_PIECES /
                                       // PM4_RS_GAP; work-scan sets 48 / 4 for gv_scan titles only
 } pm4_resume_t;
@@ -253,6 +287,11 @@ typedef struct {
 void pm4_resume_abort(pm4_resume_t *rs);
 // the caller's policy: pieces per scan (capped at PM4_RS_PIECES_MAX) and frames between two pieces; 0 = the defaults
 void pm4_resume_policy(pm4_resume_t *rs, uint32_t max_pieces, uint32_t gap);
+// work-notify: call-anchored resume (xcall), weak descriptor match (weak), fine budget clock (fine); 0 = as before
+void pm4_resume_policy_x(pm4_resume_t *rs, uint32_t xcall, uint32_t weak, uint32_t fine);
+// additive merge of a call-anchored piece (cur: facts from the cursor on; acc: facts before it): counts added, first /
+// last ordered, alias of an earlier row by a later write of another surface, ordinals recomputed in first-write order
+void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc);
 // before pm4_frame_begin of a scan frame: the cursor into cur (rs_on = 1 while a scan is in progress, else 0)
 void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur);
 // after the walk of a scan frame (cur): 1 = *acc holds the scan result (publish it; rs->result says why), 0 = the scan

@@ -98,6 +98,12 @@ extern void exit(int);
 # ---------------------------------------------------------------------------------------------------------------
 UNIT = LIBC + r"""
 #include "gvwide.c"
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 static int near(float a, float b) { float d = a - b; return d < 1e-3f && d > -1e-3f; }
 int main(void)
 {
@@ -206,6 +212,7 @@ int main(void)
 """
 
 # ---------------------------------------------------------------------------------------------------------------
+VN_STUB = """#ifndef VN_STUB_DONE\n#define VN_STUB_DONE\n#include "vnotify.h"   /* work-notify: gv.c queues events */\nstatic int vn_ev_n[VN_KINDS];\nvoid vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }\n#endif\n"""
 HARNESS = LIBC + r"""
 #include "pm4scan.h"
 #include "gvwide.h"
@@ -424,14 +431,14 @@ def part_a() -> None:
 
 
 def part_b(gv_new: str) -> None:
-    out = run_c("gvwide_glue", HARNESS + '#include "gvwide.c"\n' + gv_parts(gv_new, True) + WIDE_MAIN)
+    out = run_c("gvwide_glue", HARNESS + '#include "gvwide.c"\n' + VN_STUB + gv_parts(gv_new, True) + WIDE_MAIN)
     print(out.strip().splitlines()[-1])
 
 
 def part_c(gv_new: str) -> None:
     gv_old = git_show("classic/source/gv.c")
     old = run_c("gvwide_equiv_old", HARNESS + gv_parts(gv_old, False) + DRIVER)
-    new = run_c("gvwide_equiv_new", HARNESS + '#include "gvwide.c"\n' + gv_parts(gv_new, True) + DRIVER, ["NEW"])
+    new = run_c("gvwide_equiv_new", HARNESS + '#include "gvwide.c"\n' + VN_STUB + gv_parts(gv_new, True) + DRIVER, ["NEW"])
     lo, ln = old.splitlines(), new.splitlines()
     assert len(lo) > 12000, len(lo)
     for i, (a, b) in enumerate(zip(lo, ln)):
@@ -866,7 +873,7 @@ def part_e(gv_new: str) -> None:
     assert "    if (g_gvwide) mvw_scan_log(f);\n" in ps, "probe_scan: mvw_scan_log only with the flag"
     assert ("if (g_probe && !track && !g_mv && g_gvwide && g_gvwc.walk_ms) R.pf.budget_us = g_gvwc.walk_ms * 1000u;"
             in gv_new), "walk=<ms>: the budget of a scan frame (the load-time value is overwritten every frame)"
-    out = run_c("gvwide_diag", HARNESS + '#include "gvwide.c"\n' + gv_parts(gv_new, True) + DIAG_MAIN)
+    out = run_c("gvwide_diag", HARNESS + '#include "gvwide.c"\n' + VN_STUB + gv_parts(gv_new, True) + DIAG_MAIN)
     log = between(out, "--- scan log", "--- end")
     lines = [x for x in log.splitlines() if "GVW scan 1 cand" in x]
     assert len(lines) == 4, log

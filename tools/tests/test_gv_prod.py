@@ -608,7 +608,8 @@ def part_c() -> None:
     assert "uint64_t seen_tbl[256];" in h
     gw = (SRC / "gvwide.c").read_text(encoding="utf-8")
     assert 'c->diag = 1' in gw or "c->diag" in gw, "'diag' still parsed"
-    assert "(f->packets & 511u) == 0" in (SRC / "pm4scan.c").read_text(encoding="utf-8")
+    # work-notify: 511 stays the default; 63 only with budget_fine (gv_scan titles)
+    assert "(f->packets & (f->budget_fine ? 63u : 511u)) == 0" in (SRC / "pm4scan.c").read_text(encoding="utf-8")
     sd = GV[GV.index("static void probe_start_dump(uint64_t now)"):]
     sd = sd[:sd.index("    sceKernelMkdir(PD_DIR, 0777);")]
     base_gv = git_show("classic/source/gv.c")
