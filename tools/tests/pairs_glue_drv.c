@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #define PROF_HOST 1
 #include "profile.c"
+void prof_host_mid(void) {}   // carbon-auth1 test hook (profile.c PROF_HOST)
 #include "profile_pairs.c"
 #include "pm4scan.h"
 #include "pm4scan.c"

@@ -77,7 +77,7 @@ void prof_close(int fd) { (void)fd; if (fo) fclose(fo); fo = 0; }
 static uint32_t chunk_flags_at(uint64_t want_a, uint32_t *out_ndw)
 {
     prof_flush();
-    ASSERT(cap_len >= 8u && memcmp(cap_buf, "VCFGPRF1", 8) == 0);
+    ASSERT(cap_len >= 8u && memcmp(cap_buf, PROF_MAGIC, 8) == 0);
     size_t p = 8u;
     while (p + 8u <= cap_len) {
         uint32_t typ = 0, ln = 0;

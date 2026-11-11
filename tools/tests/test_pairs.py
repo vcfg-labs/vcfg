@@ -52,6 +52,7 @@ DRIVER = r"""
 #define PROF_HOST 1
 #include "profile.c"
 #include "profile_pairs.c"
+void prof_host_mid(void) {}   // carbon-auth1 test hook (profile.c PROF_HOST)
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); fflush(stdout); exit(1); } } while (0)
 static uint64_t tnow = 1000000;
 uint64_t prof_now(void) { return tnow; }
