@@ -766,6 +766,10 @@ static void canvas_harvest(void)
             cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1;   /* -> the drop below (wide: the next decode) */
         }
 #endif
+#if CV_TRUST && CV_WIDE && defined(GV_HAS_FIT)
+        /* gvfit: the shadow frame's cells (own flow, raw value, own error: gmv_stats blocks 1-2) to gv's IO thread */
+        if (cv_mv_spend && cv_mv_wpend) gv_mvfg_fit((const float *)(g_work + CV_O(GMV_STATS)), cv_mv_wpgen);
+#endif
         if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; gv_mvfg_good(); }   /* gvcache: confirmation */
         else if (r == 0) cv_mvn_neutral++;
         else {

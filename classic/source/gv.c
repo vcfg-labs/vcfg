@@ -10,6 +10,15 @@
 #include "gvcal.h"
 #include "gvwide.h"
 #include "title_families.h"   // regional families: flag lists, profiles
+// gvfit (REPORT_GVCAL): the units of an unconfirmed gv_wide target from a regression on the canvas check cells. On in
+// the plugin; host harnesses that take pieces of gv.c define GV_FIT themselves (tools/tests/test_gvfit.py) or run
+// without it (the walk exactly as before)
+#if !defined(GV_FIT) && defined(__PS4__)
+#define GV_FIT 1
+#endif
+#if GV_FIT
+#include "gvfit.h"
+#endif
 
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // main.c (queued, IO thread writes)
 static int g_gv_neo = 0;
@@ -2178,6 +2187,37 @@ static void mv_collect(const pm4_frame_t *f)
 }
 
 // ---- gv_wide: IO thread (mvfg_pick when the standard gate found nothing, gv_mvfg_invalid of a wide target)
+#if GV_FIT
+// gvfit (gvfit.h): the canvas thread hands one gmv_stats frame of the shadow to the IO thread (one slot, dropped while
+// full); the IO thread fits the units of the current wide target's address and, when the fit names a decode other than
+// the current one, puts it at the current index of that address' decode list (GVF_JUMPS per address) and switches to
+// it at once. The canvas check stays the judge (30 good checks to trust, the usual failure rules).
+#define GVF_JUMPS 2
+static struct { volatile uint32_t full; uint32_t gen; float st[GVF_STATS_FLOATS]; } g_gvf_box;
+static gvfit_t g_gvf;
+static uint64_t g_gvf_addr; static uint32_t g_gvf_num = 99u, g_gvf_seen, g_gvf_inf_log;
+static struct { uint64_t base; int n; int at[GVF_JUMPS]; gvw_dec_t dec[GVF_JUMPS]; } g_gvf_ord[MVW_N];
+static int gvf_ord_find(uint64_t base)
+{
+    for (int i = 0; i < MVW_N; i++) if (g_gvf_ord[i].base == base && g_gvf_ord[i].n) return i;
+    return -1;
+}
+// the decode list of a candidate with the fit's insertions (gvfit_order at the index each was made at)
+static int gvf_hyps(uint64_t base, gvw_dec_t *h, int nh, int max)
+{
+    int j = gvf_ord_find(base);
+    if (j < 0) return nh;
+    for (int k = 0; k < g_gvf_ord[j].n; k++) {
+        gvw_dec_t o[GVW_MAXH + GVF_JUMPS];
+        nh = gvfit_order(h, nh, g_gvf_ord[j].at[k], &g_gvf_ord[j].dec[k], o, max);
+        memcpy(h, o, (size_t)nh * sizeof(h[0]));
+    }
+    return nh;
+}
+#define GVW_HMAX (GVW_MAXH + GVF_JUMPS)
+#else
+#define GVW_HMAX GVW_MAXH
+#endif
 // address -> index of its current decode (0 = none stored)
 static int mvw_hyp(uint64_t base)
 {
@@ -2212,6 +2252,10 @@ static int mvw_banned(uint64_t base, uint64_t now)
 static int mvfg_pick_wide(uint64_t now)
 {
     uint64_t nreq = __atomic_exchange_n(&g_mvw_next_req, 0ull, __ATOMIC_ACQ_REL);
+#if GV_FIT
+    // the failed decode (V.dec until the next pick) is never proposed by the fit again
+    if (nreq && nreq == g_gvf_addr && V.addr == nreq && V.wide) gvfit_exclude(&g_gvf, &V.dec);
+#endif
     if (nreq) mvw_set_hyp(nreq, mvw_hyp(nreq) + 1);
     if (g_mvw_gaveup) return 0;
     // a target seeded from gvcache with its stored decode stays until the canvas check fails (gvcache counts that)
@@ -2254,8 +2298,11 @@ static int mvfg_pick_wide(uint64_t now)
             return 0;
         }
         const mv_cand_t *c = &g_mvc[b];
-        gvw_dec_t h[GVW_MAXH];
+        gvw_dec_t h[GVW_HMAX];
         int nh = gvw_hyps(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, g_dw, g_dh, h, GVW_MAXH);
+#if GV_FIT
+        nh = gvf_hyps(c->base, h, nh, GVW_HMAX);   // the fit's decode at the index it was found at
+#endif
         int hi = mvw_hyp(c->base);
         if (hi >= nh || nh < 1) {   // every decode failed the canvas check: this candidate is done for the session
             mvw_ban(c->base, now);
@@ -2285,6 +2332,9 @@ static int mvfg_pick_wide(uint64_t now)
         }
         int same = V.ok && V.wide && V.hyp == hi && V.addr == c->base && V.d.pitch == c->cap.pitch &&
                    V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h;
+#if GV_FIT
+        same = same && !memcmp(&V.dec, &h[hi], sizeof(V.dec));   // the fit put another decode at this index
+#endif
         if (!same) {
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = 1.0f;
@@ -2368,6 +2418,83 @@ static void mvw_scan_log(const pm4_frame_t *f)
            (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->zdraws,
            ok ? "the canvas can read it (mv mode possible)" : "NOT 1920x1080 Z32F / Z16: no mv mode with this depth");
     } else lg("GVW scan %u: %u vector-like targets, no depth target\n", P.scans, n);
+}
+#if GV_FIT
+static void gvf_log(const char *what)
+{
+    const gvfit_t *f = &g_gvf;
+    lg("GVF %010llx %s: frames %u, informative %u, points %u | x = %.5g raw + %.4g, R2 %.3f, sd %.1f px, inliers %u | "
+       "y = %.5g raw + %.4g, R2 %.3f, sd %.1f px, inliers %u | %s%s\n", (unsigned long long)g_gvf_addr, what, g_gvf_seen,
+       f->inf, f->npts, (double)f->a[0], (double)f->b[0], (double)f->r2[0], (double)f->sd[0], f->nin[0], (double)f->a[1],
+       (double)f->b[1], (double)f->r2[1], (double)f->sd[1], f->nin[1], f->detx ? "x determined" : "x not determined",
+       f->dety ? ", y determined" : ", y not determined");
+}
+// a decision of the fit for the current wide target (IO thread, V stable: only this thread writes it besides V.ok)
+static void gvf_decided(const gvw_dec_t *d)
+{
+    uint64_t a = V.addr;
+    gvf_log("decided");
+    if (gvfit_same(d, &V.dec)) {
+        lg("GVF %010llx: the fit names the current decode %d/%d '%s': the canvas check goes on (%u good checks to trust)\n",
+           (unsigned long long)a, V.hyp + 1, V.nhyp, V.dec.name, GV_TRUST_GOOD);
+        gvw_note("FIT %010llx agrees with decode %d/%d '%s' (frames %u, informative %u)\n", (unsigned long long)a,
+                 V.hyp + 1, V.nhyp, V.dec.name, g_gvf_seen, g_gvf.inf);
+        return;
+    }
+    int j = gvf_ord_find(a);
+    for (int i = 0; i < MVW_N && j < 0; i++) if (!g_gvf_ord[i].n) j = i;
+    if (j < 0 || g_gvf_ord[j].n >= GVF_JUMPS) {
+        lg("GVF %010llx: the fit names '%s' but %s: the walk goes on\n", (unsigned long long)a, d->name,
+           j < 0 ? "no slot is free" : "this address had its jumps");
+        return;
+    }
+    g_gvf_ord[j].base = a;
+    g_gvf_ord[j].at[g_gvf_ord[j].n] = V.hyp;
+    g_gvf_ord[j].dec[g_gvf_ord[j].n] = *d;
+    g_gvf_ord[j].n++;
+    lg("GVF %010llx: the fit names decode '%s' (flow x = %.5g * raw + %.4g, y = %.5g * raw + %.4g): it goes to the canvas "
+       "check now, before decode %d/%d '%s' (not counted as a failure of that one)\n", (unsigned long long)a, d->name,
+       (double)d->ax, (double)d->bx, (double)d->ay, (double)d->by, V.hyp + 1, V.nhyp, V.dec.name);
+    gvw_note("FIT %010llx '%s' (ax %.5g ay %.5g bx %.4g by %.4g) after %u frames (%u informative), R2 %.2f/%.2f: next, "
+             "before '%s'\n", (unsigned long long)a, d->name, (double)d->ax, (double)d->ay, (double)d->bx, (double)d->by,
+             g_gvf_seen, g_gvf.inf, (double)g_gvf.r2[0], (double)g_gvf.r2[1], V.dec.name);
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.ok = 0;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    mvfg_pick_wide(sceKernelGetProcessTime());
+}
+// IO thread (probe_tick): the frame the canvas handed over, if it belongs to the current unconfirmed wide target
+static void gvf_tick(void)
+{
+    if (!__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
+    uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && !V.seeded && !g_mvw_gaveup) {
+        if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
+            gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
+            g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
+            lg("GVF fit of %010llx (16_16 %s %ux%u) started: own flow vs raw value on the 64 check cells of the shadow, "
+               "%d snap decodes\n", (unsigned long long)V.addr, pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh);
+        }
+        g_gvf_seen++;
+        gvw_dec_t d;
+        int r = gvfit_add(&g_gvf, g_gvf_box.st, &d);
+        if (r) gvf_decided(&d);
+        else if (!g_gvf.decided && g_gvf.inf >= g_gvf_inf_log + 30u) { g_gvf_inf_log = g_gvf.inf; gvf_log("pending"); }
+    }
+    __atomic_store_n(&g_gvf_box.full, 0u, __ATOMIC_RELEASE);
+}
+#endif
+// canvas thread (canvas_harvest): one gmv_stats frame of an unconfirmed wide target in the shadow, generation gen
+void gv_mvfg_fit(const float *st, uint32_t gen)
+{
+#if GV_FIT
+    if (!g_gvwide_fg || __atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
+    memcpy(g_gvf_box.st, st, sizeof(g_gvf_box.st));
+    g_gvf_box.gen = gen;
+    __atomic_store_n(&g_gvf_box.full, 1u, __ATOMIC_RELEASE);
+#else
+    (void)st; (void)gen;
+#endif
 }
 // ---- gv_wide end
 
@@ -2721,6 +2848,9 @@ static void probe_tick(void)
     // gv_wide: a failed decode moves to the next one of the same candidate at once (the candidates of earlier scans are
     // kept), not at the next scan (up to 10 s later)
     if (g_gvwide_fg && g_scan_state != 2 && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
+#if GV_FIT
+    if (g_gvwide_fg && g_scan_state != 2) gvf_tick();   // gvfit: the canvas' shadow frame (may switch the decode)
+#endif
     if (!P.t_stat) { P.t_stat = now; P.t_trig = now; }
     if (g_scan_state == 2) {
         g_scan_state = 0; probe_scan();
@@ -3632,7 +3762,11 @@ int gv_mvfg_wide(float dec[4])
 // target only (a standard target keeps 3): 3 + the decodes
 uint32_t gv_mvfg_drop_limit(void)
 {
+#ifdef GVW_HMAX
+    return g_gvwide_fg ? 3u + GVW_HMAX : 3u;   // + the decodes the fit may add (gvfit)
+#else
     return g_gvwide_fg ? 3u + GVW_MAXH : 3u;
+#endif
 }
 // zero-vector test of a wide target (gvw_check): 1 = the picture moves, the vectors do not
 int gv_mvfg_check_wide(const float *st)

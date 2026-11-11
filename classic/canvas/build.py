@@ -187,7 +187,7 @@ def check_disjoint(buffers,steps):
 
 def round64(size):return (size+0xffff)&~0xffff
 
-GMV_SIZES=(('gmv_key',270*480*4),('gmv_vec',270*480*8),('gmv_mask',270*480*4),('gmv_stats',64*16))
+GMV_SIZES=(('gmv_key',270*480*4),('gmv_vec',270*480*8),('gmv_mask',270*480*4),('gmv_stats',64*48))
 
 def mv_order(steps):
     """pass indices the runtime dispatches in mv mode: the kept passes in schedule order, the gmv passes after

@@ -13,7 +13,9 @@ gmv_splat:   one lane per quarter cell s of B: the game's vector at the cell cen
 gmv_resolve: one lane per middle cell m: winner s (no key: disocclusion, the farthest key on rings 1..4, else the cell
              itself; A only) -> corrected_flow = (D / 2, -D / 2) of s; mask (weight of A) 0.5, 1 at a disocclusion,
              0 where A shows something nearer at m + D / 2 (depth A) or the A sample leaves the frame; edge guide as
-             lk_mix writes it; 64 fixed sample cells write a photometric check for the CPU (gmv_stats).
+             lk_mix writes it; 64 fixed sample cells write a photometric check for the CPU (gmv_stats block 0) and,
+             for gvfit (classic/source/gvfit.h), the cell's own flow, the raw velocity value at its B point (block 1)
+             and the own flow's photometric error (block 2).
 gmv_post:    zero_weight = 0 (it shares its bytes with a4, which gmv_resolve reads).
 Table (built by build.py after the depth descriptors): gflags {on, depth A valid, scale (float bits), 0}, the
 velocity T#, V#s of gmv_key / gmv_vec / gmv_mask / gmv_stats (pool memory of the skipped passes)."""
@@ -201,6 +203,10 @@ def gmv_resolve(k, s):
     dy = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', src, 1), 1))
     ax, ay = k.fm(dx, f(.5)), k.fm(dy, f(.5))                     # middle -> A
     bx, by = k.fs(f(0), ax), k.fs(f(0), ay)                       # middle -> B
+    # the cell's own flow before this pass overwrites it (gmv_stats blocks 1-2 for gvfit): in the shadow the net order
+    # wrote it for screen_gather; in mv order it is the previous frame's game flow (the CPU uses it only in the shadow)
+    cf = k.vd('corrected_flow')
+    own = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]
     pax, pay = k.fa(k.cf(x), ax), k.fa(k.cf(y), ay)
     pbx, pby = k.fa(k.cf(x), bx), k.fa(k.cf(y), by)
 
@@ -245,6 +251,31 @@ def gmv_resolve(k, s):
     mag = k.v(f'call float @llvm.maxnum.f32(float {k.fn("fabs", dx)},float {k.fn("fabs", dy)})')
     for c, v in enumerate([mad(wa, wb), mad(aa, bb), mag, m]):
         _stf(k, b['gmv_stats'], k.op('add', base, c), v)
+    # gvfit (classic/source/gvfit.h): block 1 {own flow B -> A (display px), the raw velocity value at the B point of
+    # the own flow, read through the T# before any decode}, block 2 {|A(x + own fA) - B(x + own fB)|, 0, 0, 0}
+    ofx = k.fm(k.fs(own[0], own[2]), f(4))
+    ofy = k.fm(k.fs(own[1], own[3]), f(4))
+    oa = q_sample(k, 'a4', x, y, own[0], own[1], 7)
+    ob = q_sample(k, 'b4', x, y, own[2], own[3], 7)
+    t = k.desc(s['gtable'] + 32, 8)
+    t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
+    tw = k.op('add', k.op('and', t2, 16383), 1)
+    th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
+    # B point in display px (cell centre + own middle -> B), clamped first so the int conversion stays defined; the
+    # nearest texel as gmv_splat_w maps it (display size: the pixel itself)
+    bpx = k.clampf(k.fa(k.cf(k.op('add', k.op('shl', x, 2), 2)), k.fm(own[2], f(4))), -64, DW + 64)
+    bpy = k.clampf(k.fa(k.cf(k.op('add', k.op('shl', y, 2), 2)), k.fm(own[3], f(4))), -64, DH + 64)
+    tx = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(bpx, f(.5)), k.fm(k.cf(tw), f(1 / DW)))), 'float', 'i32'), 0,
+                k.op('sub', tw, 1))
+    ty = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(bpy, f(.5)), k.fm(k.cf(th), f(1 / DH)))), 'float', 'i32'), 0,
+                k.op('sub', th, 1))
+    raw = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 3,i32 {tx},i32 {ty},<8 x i32> {t},i32 0,i32 0)')
+    b1 = k.op('add', base, 256)
+    for c, v in enumerate([ofx, ofy, k.channel(raw, 0), k.channel(raw, 1)]):
+        _stf(k, b['gmv_stats'], k.op('add', b1, c), v)
+    b2 = k.op('add', base, 512)
+    for c, v in enumerate([mad(oa, ob), f(0), f(0), f(0)]):
+        _stf(k, b['gmv_stats'], k.op('add', b2, c), v)
 
 
 def gmv_post(k, s):
