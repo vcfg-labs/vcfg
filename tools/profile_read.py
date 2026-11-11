@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read a one-run game profile (/data/bb_probe/profile-<CUSA>-<ver>.bin, format v1: REPORT_NOTIFY.txt).
+"""Read a one-run game profile (/data/bb_probe/profile-<CUSA>-<ver>.bin, format v1: REPORT_NOTIFY.txt, v2 = v1 + PAIR
+records: REPORT_PAIRS.txt) and the full-resolution scenes of pairs_full (/data/bb_probe/pairs-<CUSA>-<ver>.bin).
 
   python tools/profile_read.py PROFILE.bin                 human summary (header, state, stats, rounds, chunks, targets)
   python tools/profile_read.py PROFILE.bin --text          + every TEXT line (scan log, gvw notes, notifications)
@@ -8,6 +9,12 @@
   python tools/profile_read.py PROFILE.bin --replay R --pieces BUDGET   + a gv_scan scan in pieces (jump resume) over
                                                            that frame with a model budget (us; 0.1 us per dword read)
   python tools/profile_read.py PROFILE.bin --dump DIR      write every chunk as DIR/<kind>_<addr>.bin
+  python tools/profile_read.py PROFILE.bin --pairs DIR     v2: each motion pair as DIR/pair<i>.npz + colour / depth
+                                                           previews (PPM / PGM, 160 x 90 grid)
+  python tools/profile_read.py PROFILE.bin --fit-mv        v2: fit the decode of every velocity candidate over the pairs
+                                                           (tools/mvfit.py) and print the gv_wide / gvcache line
+  python tools/profile_read.py pairs-<CUSA>-<ver>.bin [--scenes DIR]   pairs_full scenes: summary [+ DIR/scene<i>_{0,1}.ppm
+                                                           (RGB from YCoCg 4:2:0), DIR/scene<i>_depth.npy (float32)]
 The profile holds game command buffers: keep it private (it may hold console / account ids in the text lines).
 """
 import argparse
@@ -18,16 +25,19 @@ import subprocess
 import sys
 
 MAGIC = b"VCFGPRF1"
-R_TEXT, R_SUBMITS, R_CHUNK, R_END = 1, 2, 3, 4
+MAGICS = (b"VCFGPRF1", b"VCFGPRF2")
+PAIRS_MAGIC = b"VCFGPRS1"
+R_TEXT, R_SUBMITS, R_CHUNK, R_END, R_PAIR, R_SCENE = 1, 2, 3, 4, 5, 6
 KIND = {0: "dcb", 1: "ib", 2: "table", 3: "target"}
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def parse(path: pathlib.Path) -> dict:
     b = path.read_bytes()
-    if b[:8] != MAGIC:
-        raise SystemExit(f"{path}: not a profile v1 (magic {b[:8]!r})")
-    p, out = 8, {"text": [], "submits": [], "chunks": [], "end": None, "truncated": False}
+    if b[:8] not in MAGICS and b[:8] != PAIRS_MAGIC:
+        raise SystemExit(f"{path}: not a profile v1 / v2 or pairs file (magic {b[:8]!r})")
+    p, out = 8, {"text": [], "submits": [], "chunks": [], "end": None, "truncated": False, "pairs": [], "scenes": [],
+                 "version": 2 if b[:8] == MAGICS[1] else 1, "kind": "pairs" if b[:8] == PAIRS_MAGIC else "profile"}
     while p + 8 <= len(b):
         typ, ln = struct.unpack_from("<II", b, p)
         p += 8
@@ -53,12 +63,124 @@ def parse(path: pathlib.Path) -> dict:
             flags = struct.unpack_from("<I", pay, 28 + ndw * 4)[0]
             out["chunks"].append({"addr": a, "kind": kind, "frame": fr, "round": rnd, "call": call, "entry": entry,
                                   "ndw": ndw, "data": data, "flags": flags})
+        elif typ == R_PAIR:
+            try:
+                out["pairs"].append(mvfit().parse_pair(pay))
+            except (struct.error, ValueError):
+                out["bad_pairs"] = out.get("bad_pairs", 0) + 1   # short / damaged record (cap, crash)
+        elif typ == R_SCENE:
+            out["scenes"].append(parse_scene(pay))
     return out
+
+
+def mvfit():
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import mvfit as m   # numpy: only needed for v2 pairs
+    return m
+
+
+def parse_scene(pay: bytes) -> dict:
+    """pairs_full SCENE payload: pp_scene_hdr_t (80 bytes), Y0, CoCg0, Y1, CoCg1, depth of T (24 bits), pad."""
+    (idx, w, h, flags, f0, f1, t0, t1, mad, moving, g0, g1, zw, zh, zfmt, cc, dc, pi) = struct.unpack_from(
+        "<6I2Q4f6I", pay, 0)
+    yn, cn = w * h, (w // 2) * ((h + 1) // 2) * 2
+    o = 80
+    planes = []
+    for _ in range(2):
+        planes.append((pay[o:o + yn], pay[o + yn:o + yn + cn]))
+        o += yn + cn
+    depth = pay[o:o + zw * zh * 3] if dc == 1 else b""
+    return {"index": idx, "w": w, "h": h, "flags": flags, "frames": (f0, f1), "t": (t0, t1), "mad": mad,
+            "moving": moving, "gpu_ms": (g0, g1), "zw": zw, "zh": zh, "zfmt": zfmt, "colour_codec": cc,
+            "depth_codec": dc, "pair_index": pi, "planes": planes, "depth": depth}
+
+
+def scene_rgb(sc: dict, i: int):
+    """RGB uint8 (h, w, 3) of frame i (0 = T-1, 1 = T) of a scene: pcopy8 YCoCg decode."""
+    np = __import__("numpy")
+    w, h = sc["w"], sc["h"]
+    y = np.frombuffer(sc["planes"][i][0], np.uint8).reshape(h, w).astype(np.float32) / 255.0
+    c = np.frombuffer(sc["planes"][i][1], np.uint8).reshape((h + 1) // 2, w // 2, 2).astype(np.float32) / 255.0 - 0.5
+    c = c.repeat(2, 0)[:h].repeat(2, 1)
+    co, cg = c[..., 0], c[..., 1]
+    m = y - cg
+    rgb = np.stack([m + co, y + cg, m - co], -1)
+    return (np.clip(rgb, 0, 1) * 255 + 0.5).astype(np.uint8)
+
+
+def scene_depth(sc: dict):
+    """float32 (zh, zw) depth of T (the low 8 mantissa bits are zero)."""
+    np = __import__("numpy")
+    d = np.frombuffer(sc["depth"], np.uint8).reshape(sc["zh"], sc["zw"], 3).astype(np.uint32)
+    return ((d[..., 0] << 8) | (d[..., 1] << 16) | (d[..., 2] << 24)).view(np.float32)
+
+
+def write_pnm(path: pathlib.Path, a) -> None:
+    np = __import__("numpy")
+    a = np.ascontiguousarray(np.clip(a, 0, 255), np.uint8)
+    hdr = f"P{6 if a.ndim == 3 else 5}\n{a.shape[1]} {a.shape[0]}\n255\n".encode()
+    path.write_bytes(hdr + a.tobytes())
+
+
+def dump_pairs(pr: dict, d: pathlib.Path) -> None:
+    np = __import__("numpy")
+    m = mvfit()
+    d.mkdir(parents=True, exist_ok=True)
+    for p in pr["pairs"]:
+        arrs = {}
+        for j, c in enumerate(p["caps"]):
+            for f in (0, 1):
+                arrs[f"c{j}_k{c['kind']}_{c['addr']:010x}_f{f}"] = c["data"][f]
+            if c["kind"] == m.K_COLOUR:
+                for f in (0, 1):
+                    rgb = np.stack([(c["data"][f] >> s) & 0xFF for s in (0, 8, 16)], -1)
+                    write_pnm(d / f"pair{p['index']}_colour_{f}.ppm", rgb)
+            elif c["kind"] == m.K_DEPTH:
+                for f in (0, 1):
+                    z = c["data"][f][..., 1 if c["zrev"] else 0]
+                    lo, hi = float(np.nanmin(z)), float(np.nanmax(z))
+                    write_pnm(d / f"pair{p['index']}_depth_{f}.pgm", (z - lo) / (hi - lo + 1e-30) * 255)
+        np.savez_compressed(d / f"pair{p['index']}.npz", **arrs)
+    print(f"{len(pr['pairs'])} pairs -> {d}")
+
+
+def print_pairs(pr: dict) -> None:
+    for p in pr["pairs"]:
+        caps = ", ".join(f"{['colour', 'depth', 'vel.xy', 'vel.zw'][c['kind']]} fmt {c['fmt']} num {c['num']} "
+                         f"{c['w']}x{c['h']} @{c['addr']:010x}{'' if c['emitted'] == 3 else ' (emitted %d)' % c['emitted']}"
+                         for c in p["caps"])
+        print(f"pair {p['index']}: frames {p['frame0']},{p['frame1']} dt {(p['t1'] - p['t0']) / 1000:.1f} ms, grid "
+              f"{p['gw']}x{p['gh']}, mad {p['mad']:.2f} moving {p['moving']:.2f}, gpu {p['gpu_ms0']:.3f} + "
+              f"{p['gpu_ms1']:.3f} ms{', full scene' if p['flags'] & 1 else ''} | {caps}")
+    for s in pr["scenes"]:
+        print(f"scene {s['index']}: frames {s['frames'][0]},{s['frames'][1]} dt {(s['t'][1] - s['t'][0]) / 1000:.1f} ms, "
+              f"{s['w']}x{s['h']}, depth {s['zw']}x{s['zh']} fmt {s['zfmt']} flags {s['flags']}, mad {s['mad']:.2f}, "
+              f"gpu {s['gpu_ms'][0]:.3f} + {s['gpu_ms'][1]:.3f} ms")
+
+
+def fit_mv(pr: dict) -> None:
+    m = mvfit()
+    title = next((s.split()[4] for _, s in pr["text"] if s.startswith("OPEN profile")), "CUSA?????")
+    grids, res = m.fit_all(pr)
+    nv = [int(g["valid"].sum()) for g in grids]
+    print(f"--- fit-mv: {len(grids)} pairs with colour, reference-flow cells per pair {nv}")
+    if not res:
+        print("no velocity candidate in the pairs (vectorless title, or no 16_16 / 16_16_16_16 target seen)")
+    for r in res:
+        b, c = r["best"], r["best"]["meta"]
+        print(f"candidate {c['addr']:010x} {['', '', '.xy', '.zw'][c['kind']]} fmt {c['fmt']} num {c['num']} "
+              f"{c['w']}x{c['h']}: {'DECODE' if b['ok'] else 'no decode'} lag {b['lag']} swap {b['swap']} "
+              f"x = {b['ax']:.5g} * v + {b['bx']:.4g} ({b['name_x']}), y = {b['ay']:.5g} * v + {b['by']:.4g} "
+              f"({b['name_y']}) | inliers {b['inliers']:.2f} R2 {b['r2x']:.3f}/{b['r2y']:.3f} warp gain {b['gain']:.2f} "
+              f"(E0 {b['e0']:.2f} Edec {b['edec']:.2f} Eref {b['eref']:.2f}), {b['cells']} cells")
+        if b["ok"]:
+            for line in m.suggest(title, r):
+                print("   ", line)
 
 
 def summary(pr: dict, show_text: bool) -> None:
     for t, s in pr["text"]:
-        if s.startswith(("OPEN", "HEADER", "STATE", "STATS", "ROUND", "CAPTURE", "TARGET")) or show_text:
+        if s.startswith(("OPEN", "HEADER", "STATE", "STATS", "ROUND", "CAPTURE", "TARGET", "PAIR", "SCENE")) or show_text:
             print(f"{t / 1e6:9.2f} {s}")
     for sb in pr["submits"]:
         calls = len({e[2] for e in sb["entries"]})
@@ -250,9 +372,27 @@ def main() -> None:
     ap.add_argument("--replay", nargs="?", const=-1, type=int)
     ap.add_argument("--pieces", type=int, default=0)
     ap.add_argument("--dump")
+    ap.add_argument("--pairs")
+    ap.add_argument("--fit-mv", action="store_true")
+    ap.add_argument("--scenes")
     a = ap.parse_args()
     pr = parse(pathlib.Path(a.profile))
     summary(pr, a.text)
+    print_pairs(pr)
+    if a.pairs:
+        dump_pairs(pr, pathlib.Path(a.pairs))
+    if a.fit_mv:
+        fit_mv(pr)
+    if a.scenes:
+        np = __import__("numpy")
+        d = pathlib.Path(a.scenes)
+        d.mkdir(parents=True, exist_ok=True)
+        for s in pr["scenes"]:
+            for i in (0, 1):
+                write_pnm(d / f"scene{s['index']}_{i}.ppm", scene_rgb(s, i))
+            if s["depth_codec"] == 1:
+                np.save(d / f"scene{s['index']}_depth.npy", scene_depth(s))
+        print(f"{len(pr['scenes'])} scenes -> {d}")
     if a.dump:
         d = pathlib.Path(a.dump)
         d.mkdir(parents=True, exist_ok=True)
