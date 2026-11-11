@@ -444,14 +444,18 @@ static volatile uint32_t cv_f1q = 1u;
 static uint32_t cv_f1q_logged = 0xffffffffu;
 #endif
 #if CV_PC && CV_WIDE
-/* gw2: pcnet reads the game vector as raw * scale (pcnet.py _vel), without the per-axis decode {ax, ay, bx, by} of a
-   gv_wide target (CV_GWIDE, gmv_splat_w) and without the display px -> target size mapping. So on a gv_wide target
-   (cv_mv_wide) the frame takes cv_mv_order (the gmv gather, gmv_splat_w with the decode) instead of pcnet, and A's
-   vectors written there by pc_vcopy (same wrong read) are not kept for the next frame (cv_pc_vseq = 0). Standard
-   targets: unchanged. File /data/bb_probe/pcw, re-read with gmv_flags every 2 s: '1' = the old behaviour (pcnet on
-   wide targets too), anything else or no file = the guard on. Proper decode inside pcnet: F4. */
+/* gv_wide target (cv_mv_wide) and pcnet. F4: every game-vector read of pcnet (pcnet.py _vel: pc_cell, pc_feat, pc_out,
+   pc_vcopy -> vprev) decodes a gv_wide target itself as gmv_splat_w does: the display pixel maps to the target texel
+   by ptable flags.z / .w = size / display (FP32 bits, 0 on a standard target, canvas_build below) and v = a * raw + b
+   per axis from CV_GWIDE. So pcnet runs on gv_wide targets by default. File /data/bb_probe/pcw, re-read with gmv_flags
+   every 2 s (one log line per change):
+     no file / anything but '0' = pcnet on a gv_wide target too, with the decode (default since F4);
+     '0' = the gw2 guard: a gv_wide frame takes cv_mv_order (the gmv gather, gmv_splat_w), A's vectors of that frame
+           are not kept (cv_pc_vseq = 0), pc-lite (no gather) gives the native frame.
+   Standard targets: flags.z = 0, pcnet's reads are those of before F4 bit for bit (tools/pcnet_port/wide_check.py).
+   (gw2 / d092dc3 had the opposite default: no file = guard, '1' = pcnet with the raw read, without the decode.) */
 #define CV_PCW 1
-static volatile uint32_t cv_pcw = 0u;
+static volatile uint32_t cv_pcw = 1u;
 static uint32_t cv_pcw_logged = 0xffffffffu, cv_pcw_glogged;
 #endif
 
@@ -510,7 +514,7 @@ static void canvas_flags_io(void)
 #endif
 #ifdef CV_PCW
     {
-        uint32_t w = 0u;
+        uint32_t w = 1u;
         int wfile = 0;
         FILE *wf = fopen("/data/bb_probe/pcw", "r");
         if (wf) {
@@ -518,7 +522,7 @@ static void canvas_flags_io(void)
             if (fgets(c4, sizeof(c4), wf)) {
                 const char *c = c4;
                 while (*c == ' ' || *c == '\t') c++;
-                if (*c == '1') w = 1u;
+                if (*c == '0') w = 0u;   /* F4: '0' = the gw2 guard, anything else = pcnet with the decode */
             }
             wfile = 1;
             fclose(wf);
@@ -527,7 +531,8 @@ static void canvas_flags_io(void)
         if (w != cv_pcw_logged) {
             lg("CANVAS: pcw %s (%s): pcnet on a gv_wide target %s\n", w ? "1" : "0",
                wfile ? "from /data/bb_probe/pcw" : "default, no /data/bb_probe/pcw",
-               w ? "allowed (old behaviour)" : "off, gmv gather with the decode");
+               w ? "on with the decode (pcnet reads a * raw + b at the target texel)"
+                 : "off ('0': gw2 guard), gmv gather with the decode");
             cv_pcw_logged = w;
         }
     }
@@ -1006,7 +1011,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_MV_FG
     int pcmode = 0;
-    int wguard = 0;   /* gw2: gv_wide target -> no pcnet, the gather (decode); no vprev for the next frame; pc-lite: native */
+    int wguard = 0;   /* pcw '0' (gw2 guard): gv_wide target -> no pcnet, the gather (decode); no vprev next frame; pc-lite: native */
     uint32_t mvmode = 0, mbytes = 0, mgen = 0;
     uint64_t maddr = 0;
     float mscale = 1.f;
@@ -1060,13 +1065,21 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                     lg("CANVAS: gv_wide target: pcnet off, gmv gather (decode x %.4f * raw %+.4f, y %.4f * raw %+.4f)\n",
                        (double)wd4[0], (double)wd4[2], (double)wd4[1], (double)wd4[3]);
                 else
-                    lg("CANVAS: pcnet allowed again (%s)\n", cv_mv_wide ? "/data/bb_probe/pcw 1" : "standard target");
+                    lg("CANVAS: pcnet allowed again (%s)\n", cv_mv_wide ? "gv_wide target, pcw not '0': pcnet with the decode"
+                                                                    : "standard target");
                 cv_pcw_glogged = (uint32_t)wguard;
             }
 #endif
             pcmode = !shadow && !wguard && (fl & 16u) && vok && zuse;
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
+#if CV_WIDE
+            if (cv_mv_wide) {   /* F4: pcnet._vel decodes this frame: target size / display per axis (as gmv_splat_w) */
+                const uint32_t t2 = t[(CV_GTABLE + 32u) / 4u + 2u];
+                float sx = (float)((t2 & 16383u) + 1u) * (1.f / 1920.f), sy = (float)(((t2 >> 14) & 16383u) + 1u) * (1.f / 1080.f);
+                memcpy(&pf[2], &sx, 4); memcpy(&pf[3], &sy, 4);
+            }
+#endif
             /* the 12 logits: three RGBA FP16 textures on the quarter grid (pc_l5 -> pc_out) */
             canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + CV_O(PC_LG0), 480u, 270u, 480u, 12u);
             canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + CV_O(PC_LG1), 480u, 270u, 480u, 12u);

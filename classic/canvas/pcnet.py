@@ -26,7 +26,16 @@ pc_out     (full)    bilinear logits, softmax over the 12 candidates (SA, SB twi
 pc_vcopy   (quarter) vprev = the game's vector at (4x + 2, 4y + 2) (F1q on: at the nearest depth sample), raw FP16
                      (A's vector next frame)
 Activations cross FP16 storage (planar, 2 bytes), all arithmetic FP32. Weights are FP32 literals.
-Table (ptable, build.py): +0 flags (unused, 0), +32 / +64 / +96 logit T#s, +128 + 16 j V#s of PC_BUFFERS[j]."""
+Table (ptable, build.py): +0 flags {pcmode, candidate mask, sx, sy}, +32 / +64 / +96 logit T#s, +128 + 16 j V#s of
+PC_BUFFERS[j]. sx / sy (F4): 0 = standard target; on a gv_wide target (canvas_live.h cv_mv_wide, the one gmv_splat_w
+decodes) the FP32 bits of target size / display per axis.
+gv_wide (F4): every game-vector read (_vel: pc_cell, geometry in pc_feat / pc_out, pc_vcopy -> vprev, hence also
+va_pixel, pc_nbr and the A splat next frame) of a gv_wide frame maps the display pixel to the target's own texel as
+gmv_splat_w does (nearest: floor((p + .5) * sx), clamped to the T# size) and decodes per axis with gwide {ax, ay, bx,
+by}: v = a * raw + b (display px, B -> A), then the same clean at scale 1 (gmv_splat_w ignores the title scale; it
+zeroes |v| >= 1024 where the clean clamps, as on standard targets). A uniform branch per read (flags.z is a table
+constant, s_cbranch): with flags.z = 0 the old load and clean x scale run on the same values, bit for bit
+(tools/pcnet_port/wide_check.py)."""
 import json
 import struct
 from pathlib import Path
@@ -100,12 +109,32 @@ def _mn(k, a, b): return k.v(f'call float @llvm.minnum.f32(float {a},float {b})'
 def _relu(k, a): return _mx(k, a, f(0))
 
 
-def _setup(k, s):
+def _setup(k, s, vel=False):
     k.decls = DECLS
     g = k.desc(s['gtable'])
     zuse = k.v(f'extractelement <4 x i32> {g},i32 1')
     scale = k.cast('bitcast', k.v(f'extractelement <4 x i32> {g},i32 2'), 'i32', 'float')
+    if vel and 'gwide' in s:
+        _wide_setup(k, s, scale)
     return scale
+
+
+DW, DH = FW, FH         # display grid (gmv.DW / DH)
+
+
+def _wide_setup(k, s, scale):
+    """F4: the gv_wide parameters of this frame, all scalar (SGPRs, no VGPR held over the pass): ptable flags.z / .w =
+    size / display of the velocity T# per axis as FP32 bits (canvas_live.h computes them as gmv_splat_w does:
+    (float)w * (1.f / 1920)), 0 = not a gv_wide frame; the decode gwide {ax, ay, bx, by}; the last texel of the T#"""
+    pf = k.desc(s['ptable'])
+    sxb = k.v(f'extractelement <4 x i32> {pf},i32 2')
+    syb = k.v(f'extractelement <4 x i32> {pf},i32 3')
+    wd = k.desc(s['gwide'])
+    a = [k.cast('bitcast', k.v(f'extractelement <4 x i32> {wd},i32 {j}'), 'i32', 'float') for j in range(4)]
+    t2 = k.v(f'extractelement <8 x i32> {k.desc(s["gtable"] + 32, 8)},i32 2')
+    k.vw = dict(on=k.compare('ne', sxb, 0), ax=a[0], ay=a[1], bx=a[2], by=a[3],
+                sx=k.cast('bitcast', sxb, 'i32', 'float'), sy=k.cast('bitcast', syb, 'i32', 'float'),
+                hx=k.op('and', t2, 16383), hy=k.op('and', k.op('lshr', t2, 14), 16383), scale=scale)
 
 
 def _vdesc(k, s, name):
@@ -167,8 +196,42 @@ def _clean(k, v, scale):
 
 
 def _vel(k, s, px, py, scale):
-    c = _img_load(k, k.desc(s['gtable'] + 32, 8), px, py, 3)
-    return _clean(k, k.channel(c, 0), scale), _clean(k, k.channel(c, 1), scale)
+    w = getattr(k, 'vw', None)
+    if w is None:
+        c = _img_load(k, k.desc(s['gtable'] + 32, 8), px, py, 3)
+        return _clean(k, k.channel(c, 0), scale), _clean(k, k.channel(c, 1), scale)
+    # F4: uniform branch on ptable flags.z. Standard: the same load at (px, py) and clean x scale as without it.
+    # gv_wide: gmv_splat_w's texel (floor((p + .5) * size / display), clamped) and decode a * raw + b, clean x 1
+    k.blocks = getattr(k, 'blocks', 0) + 1
+    n = k.blocks
+    t = k.desc(s['gtable'] + 32, 8)
+    k.e(f'  br i1 {w["on"]},label %vw{n},label %vs{n}')
+    k.e(f'vw{n}:')
+    tx, ty = _texel(k, w, px, py)
+    cw = _img_load(k, t, tx, ty, 3)
+    wx = _clean1(k, k.fa(k.fm(k.channel(cw, 0), w['ax']), w['bx']))
+    wy = _clean1(k, k.fa(k.fm(k.channel(cw, 1), w['ay']), w['by']))
+    k.e(f'  br label %vj{n}')
+    k.e(f'vs{n}:')
+    c = _img_load(k, t, px, py, 3)
+    sx, sy = _clean(k, k.channel(c, 0), scale), _clean(k, k.channel(c, 1), scale)
+    k.e(f'  br label %vj{n}')
+    k.e(f'vj{n}:')
+    return (k.v(f'phi float [{wx},%vw{n}],[{sx},%vs{n}]'), k.v(f'phi float [{wy},%vw{n}],[{sy},%vs{n}]'))
+
+
+def _texel(k, w, px, py):
+    """gmv_splat_w's texel of display pixel p: floor((p + .5) * size / display) clamped to [0, size - 1]; trunc in place of
+    floor (equal after the clamp: only (-1, 0) differs and goes to 0 both ways)"""
+    fx = k.fm(k.fa(k.cf(px), f(.5)), w['sx'])
+    fy = k.fm(k.fa(k.cf(py), f(.5)), w['sy'])
+    return (k.clip(k.cast('fptosi', fx, 'float', 'i32'), 0, w['hx']),
+            k.clip(k.cast('fptosi', fy, 'float', 'i32'), 0, w['hy']))
+
+
+def _clean1(k, v):
+    """_clean at scale 1 (gv_wide: the decode gives display px; gmv_splat_w has no title scale)"""
+    return k.sel(k.compare('olt', k.fn('fabs', v), f(INF), 'float'), k.clampf(v, -1024, 1024), f(0))
 
 
 def _lz(k, z):
@@ -326,7 +389,7 @@ def stream(k, s, px, py, X, Y, g, sink):
 def _vprev(k, s, cell, scale):
     d = _vdesc(k, s, 'vprev')
     b = k.op('shl', cell, 2)
-    del scale                      # pc_vcopy stored the cleaned, scaled vector
+    del scale                      # pc_vcopy stored the cleaned, scaled (gv_wide: decoded) vector
     return _ldh(k, d, b), _ldh(k, d, k.op('add', b, 2))
 
 
@@ -392,7 +455,7 @@ def _reduce(k, vals, ops):
 
 
 def pc_cell(k, s):
-    scale = _setup(k, s)
+    scale = _setup(k, s, vel=True)
     px0, py, i = _tile(k, s)
 
     def body(it, a):
@@ -533,7 +596,7 @@ def pc_feat(k, s):
     through LDS; the leader lane of each cell adds the cell features (vq2z + zrel(cell max lz(zB), zN), zrel(lz(zAn),
     zN)) and runs l0 (qfeat2 order, then vq.zfeat_cb order), relu -> h0"""
     W = weights()
-    scale = _setup(k, s)
+    scale = _setup(k, s, vel=True)
     px0, py, i = _tile(k, s)
     cx, cy = k.op('lshr', px0, 2), k.op('lshr', py, 2)
     Y = k.cf(py)
@@ -781,7 +844,7 @@ CAND12 = ('WB1', 'WB2', 'WAB1', 'WAB2', 'WA1', 'A0', 'B0', 'SA', 'SB', 'SA', 'SB
 
 
 def pc_out(k, s):
-    scale = _setup(k, s)
+    scale = _setup(k, s, vel=True)
     _, x, y = k.init(FW, FH)
     reset = k.read('reset_flag', 0)
     paused = k.compare('une', reset, f(0), 'float')
@@ -855,8 +918,8 @@ def _hud_file(k, s, x, y):
 
 def pc_vcopy(k, s):
     """vprev = B's vector at the cell centre, cleaned (NaN / +-inf -> 0, clamp +-1024) and scaled, FP16 (exact for the FP16
-    game texel at scale 1): A's vector next frame"""
-    scale = _setup(k, s)
+    game texel at scale 1): A's vector next frame. gv_wide (F4): the decoded vector (_vel), as gmv_splat_w's D x 4"""
+    scale = _setup(k, s, vel=True)
     i, x, y = k.init(QW, QH)
     ox, oy = f1q_sample(k, s, i, x, y)            # F1q: the nearest depth sample of B's cell (A's next frame), else (2, 2)
     vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), ox), k.op('add', k.op('shl', y, 2), oy), scale)

@@ -426,7 +426,8 @@ def build(args):
         table=ptable+128+16*len(PC.PC_BUFFERS)
         for s in steps:
             if s['kind'].startswith('pc_'):
-                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags)
+                # F4: the passes that read the game vector decode a gv_wide target themselves (pcnet._vel, ptable flags.z)
+                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144)
             if s['kind']=='pc_vcopy':
                 s['f1q']=True
         pcb=place_pc(buffers,steps,work,gmv)

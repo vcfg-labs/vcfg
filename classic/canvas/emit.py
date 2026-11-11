@@ -235,7 +235,15 @@ class IR:
         acc=[f'%{tag}_a{j}' for j in range(len(initial))]
         for j,(name,value) in enumerate(zip(acc,initial)):
             self.e(f'  {name} = phi float [{value},%{tag}_pre],[%{tag}_b{j},%{tag}]')
+        mark=len(self.code)
+        blocks=getattr(self,'blocks',0)
         new=body(it,acc)
+        if getattr(self,'blocks',0)!=blocks:
+            # the body opened blocks of its own (pcnet._vel on a gv_wide build): the back edge leaves from a latch
+            self.e(f'  br label %{tag}_latch')
+            self.e(f'{tag}_latch:')
+            for j in range(mark-1-len(initial),mark):
+                self.code[j]=self.code[j].replace(f',%{tag}]',f',%{tag}_latch]')
         for j,val in enumerate(new):
             self.e(f'  %{tag}_b{j} = fadd float {val},0.0')
         self.e(f'  %{tag}_next = add i32 {it},1')

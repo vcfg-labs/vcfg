@@ -11,7 +11,8 @@ B. gv.c glue on the host (real mv_score / mv_collect / mvfg_pick / gv_mvfg_targe
 C. bit-equivalence without the flag: the same functions of gv.c at 3121338 (the build on the console) and of the
    working tree run the same 6000 random steps (scans with random targets, failed checks, target reads, time);
    the logs, the cached target and every T# / address / size / scale returned must be identical.
-D. canvas: every shader binary and every plan value of 3121338 is unchanged (only the offsets of the variant passes
+D. canvas (F4 first: against d092dc3 only the code of the pcnet kernels that read the game vector changed, memory
+   sizes equal; then on d092dc3's files:) every shader binary and every plan value of 3121338 is unchanged (only the offsets of the variant passes
    after the main code move, inside the same 64 KB rounding: pool, FlexibleMemory block and pc-lite sizes equal);
    gmv_splat_w fits the main code region; the real canvas_build dispatches gmv_splat_w and writes the decode only for
    a gv_wide target, and leaves the table, the code region and the order as before otherwise.
@@ -489,10 +490,49 @@ def gvcal_delta(plan_cur: str, sh_cur: dict) -> tuple:
     return plan_b, sh_b
 
 
+F4_BASE = "d092dc3"     # work-gvcal-f1w gw3 (prx d092dc37-gw3), before F4 (REPORT_F4)
+# F4: the pcnet kernels that read the game vector (pcnet._vel: uniform branch, gv_wide decode) and their variants
+F4_PASSES = ("pc_cell", "pc_feat", "pc_out", "pc_vcopy", "pc_out_720", "pc_feat_y", "pc_out_y", "pc_out_720_y")
+PASS_RE = r'\{ "(\w+)", cv_\w+, (\d+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, (\d+)u, (\d+)u, (\d+)u(.*?)\}'
+
+
+def f4_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """F4 changed only the code of F4_PASSES (sizes, rsrc1) and so the code offsets, CV_CODE_ALL_BYTES and
+    CV_CODE_HY_BYTES; every memory size stays equal after the 64 KB rounding, the main code still fits its region.
+    Returns the F4_BASE files, on which the older invariants are checked. (tools/pcnet_port/wide_check.py proves the
+    changed kernels compute the same bits on standard targets, test_gv_pcw part C runs it.)"""
+    plan_b = git_show("classic/source/canvas_plan.h", F4_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", F4_BASE))
+    assert set(sh_b) == set(sh_cur)
+    changed = sorted(k for k in sh_b if sh_b[k] != sh_cur[k])
+    assert set(changed) <= set(F4_PASSES), changed
+    db, dc = defines(plan_b), defines(plan_cur)
+    assert set(db) == set(dc)
+    for k in db:
+        assert db[k] == dc[k] or k in ("CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES"), (k, db[k], dc[k])
+    r64 = lambda x: (x + 0xFFFF) & ~0xFFFF   # noqa: E731
+    hb, hc = u(db["CV_CODE_HY_BYTES"]), u(dc["CV_CODE_HY_BYTES"])
+    ab, ac = u(db["CV_CODE_ALL_BYTES"]), u(dc["CV_CODE_ALL_BYTES"])
+    assert r64(ab) == r64(ac) and r64(ab + hb) == r64(ac + hc), (ab, ac, hb, hc)
+    for tab in ("cv_pass[]", "cv_pass720[]", "cv_passw[]", "cv_passy[]"):
+        pb, pc = re.findall(PASS_RE, block(plan_b, tab)), re.findall(PASS_RE, block(plan_cur, tab))
+        assert [x[0] for x in pb] == [x[0] for x in pc], tab
+        for x, y in zip(pb, pc):
+            assert x[3:6] == y[3:6] and x[7] == y[7], (x, y)
+            assert x[0] in F4_PASSES or x[1:3] == y[1:3], (x, y)
+    main_end = max(int(x[6]) + int(x[1]) for x in re.findall(PASS_RE, block(plan_cur, "cv_pass[]") + block(plan_cur, "cv_passw[]")))
+    assert main_end <= u(dc["CV_DEPTH_A_OFFSET"]) - u(dc["CV_CODE_OFFSET"]), main_end
+    strip = lambda s: re.sub(PASS_RE, "", re.sub(r"#define CV_CODE_(ALL|HY)_BYTES \d+u", "", s))   # noqa: E731
+    assert strip(plan_b) == strip(plan_cur)
+    print(f"canvas plan / shaders vs {F4_BASE}: only the code of {', '.join(changed)} changed (F4), memory sizes equal")
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = f4_delta(plan_new, sh_new)
     if defines(plan_new).get("CV_GMV_STATS_BYTES") == "3072u":
         plan_new, sh_new = gvcal_delta(plan_new, sh_new)
         print(f"canvas plan / shaders vs {GVCAL_BASE}: only gmv_resolve and the gvfit stats layout changed (gvcal)")
