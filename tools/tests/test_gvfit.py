@@ -16,6 +16,10 @@ C. gv.c glue (GV_FIT 1, the test_gv_walk / test_gvcache harness): a writer-unkno
    dropped; a fit that names the current decode changes nothing; a seeded target is not fitted; without gv_wide the
    box stays empty.
 D. static: the canvas hook, gmv_stats layout (gmv.py / canvas_plan.h / gvfit.h), drop limit, GV_FIT on in the plugin.
+G. f1x, the NP13 console condition: gv_probe_load on mv_fg 'CUSA08519 mv=08c2610000 / CUSA13323 / CUSA10249', no
+   gv_wide file -> default search; shadow frames reach the fit; while it cannot decide, the gvw journal gets 'GVF start',
+   state notes (cells by reason, box-full drops, skips), the state at a failed decode, one skip note per reason;
+   informative frames on the same flags -> FIT '-uv'. Fails on d092dc3 (no GVF note in the journal).
 """
 import importlib.util
 import json
@@ -586,6 +590,135 @@ def part_d() -> None:
           "at 512), own flow read before gmv_resolve overwrites it, GV_FIT on in the plugin, drop limit + fit decodes")
 
 
+# ---------------------------------------------------------------- G: the NP13 console condition (f1x)
+G_MAIN = r"""
+/* the flag files of the NP13 run, in memory: mv_fg with 13323 listed without a pin, no gv_wide / pcw / f1q file */
+static const char *gf_name[2]; static const char *gf_text[2];
+static int sceKernelOpen(const char *p, int a, int b)
+{
+    (void)a; (void)b;
+    for (int i = 0; i < 2; i++) if (gf_name[i] && !strcmp(gf_name[i], p)) return 10 + i;
+    return -1;
+}
+static long sceKernelRead(int fd, void *b, size_t n)
+{
+    const char *t = gf_text[fd - 10];
+    size_t k = strlen(t);
+    if (k > n) k = n;
+    memcpy(b, t, k);
+    return (long)k;
+}
+static int sceKernelClose(int fd) { (void)fd; return 0; }
+static void gv_read_title(void) {}
+#define klog lg
+typedef struct { int dummy; } FILE;   /* no measured profile files */
+static FILE *fopen(const char *p, const char *m) { (void)p; (void)m; return 0; }
+static size_t fread(void *b, size_t a, size_t n, FILE *f) { (void)b; (void)a; (void)n; (void)f; return 0; }
+static int fclose(FILE *f) { (void)f; return 0; }
+@PROBE@
+static int notes(const char *s)
+{
+    int n = 0;
+    for (uint32_t i = g_gvwn.tail; i != g_gvwn.head; i++) n += strstr(g_gvwn.line[i % GVW_NOTE_N], s) != 0;
+    return n;
+}
+static void notes_clear(void) { g_gvwn.head = g_gvwn.tail = g_gvwn.lost = 0; }
+static void dump_notes(void) { for (uint32_t i = g_gvwn.tail; i != g_gvwn.head; i++) printf("  note: %s", g_gvwn.line[i % GVW_NOTE_N]); }
+/* a console-like shadow frame the fit cannot use: the cells move (e0 0.1), the own flow does not explain them */
+static void mkbad(int t)
+{
+    mkframe(t, 0);
+    for (int j = 0; j < 64; j++) sst[GVF_B2 + 4 * j] = .09f;
+}
+int main(void)
+{
+    fs_reset();
+    fsession(1);
+    /* the decision of gv_probe_load on the NP13 files, not the flags set by hand */
+    g_mvfg = g_zfg = g_gvwide = g_gvwide_fg = g_mvsearch = 0;
+    gf_name[0] = GV_DIR "/mv_fg"; gf_text[0] = "CUSA08519 mv=08c2610000\nCUSA13323\nCUSA10249\n";
+    gf_name[1] = 0; gf_text[1] = 0;
+    strcpy(g_title, "CUSA13323");
+    ASSERT(probe_decide() == 1);
+    ASSERT(g_mvfg == 1 && g_gvwide == 1 && g_gvwide_fg == 1 && g_mvsearch == 1);
+    ASSERT(seen("searched by default"));
+#ifdef GVF_STATE_EVERY   /* f1x counters (the same test runs against the tree before f1x: it fails on the notes) */
+    g_gvf_skip_said = 0; memset(g_gvf_skip_n, 0, sizeof(g_gvf_skip_n)); g_gvf_busy = 0;
+#define SKIPN(i) g_gvf_skip_n[i]
+#else
+    static uint32_t no_skip[7] = { 3u, 0u, 3u, 0u, 0u, 2u, 0u };
+#define SKIPN(i) no_skip[i]
+#endif
+    pm4_rt_t r1[1] = { tso(AX, 7, 1920, 1080, 960) };
+    scan_rows(r1, 1);
+    ASSERT(V.ok && V.wide && !V.seeded && V.hyp == 0 && !strcmp(V.dec.name, "px"));
+    /* G1: shadow frames reach the fit; while it cannot decide, the journal says why (before f1x: nothing at all) */
+    notes_clear(); log_clear();
+    for (int t = 0; t < 90; t++) {
+        uint32_t tt[8], b, gen; uint64_t a; float sc;
+        ASSERT(gv_mvfg_target(tt, &a, &b, &gen, &sc) == 1);
+        mkbad(t);
+        gv_mvfg_fit(sst, gen);
+        gv_mvfg_fit(sst, gen);                       /* the box is full: dropped, counted */
+        gvf_tick();
+    }
+    dump_notes();
+    ASSERT(seen("GVF fit of 1524c80000 (16_16 FLOAT 1920x1080) started"));
+    ASSERT(notes("GVF start 1524c80000 16_16 FLOAT 1920x1080") == 1);
+    ASSERT(notes("GVF 1524c80000 first frame 'px': frames 1 inf 0 | cells ok 0 still 0 eown 64 big 0 nan 0") == 1);
+    ASSERT(notes("GVF 1524c80000 pending 'px': frames 90 inf 0 | cells ok 0 still 0 eown 5760 big 0 nan 0 | busy 90 skip 0") == 1);
+    ASSERT(notes("GVF 1524c80000 no evaluation yet (0 informative frames of 4)") == 2);
+    ASSERT(!notes("FIT ") && !g_gvf.decided);
+    printf("G1 ok\n");
+    /* G2: frames the IO thread does not fit: one log line + one note per reason */
+    notes_clear(); log_clear();
+    mkframe(0, 0);
+    for (int k = 0; k < 3; k++) { gv_mvfg_fit(sst, V.gen + 2u); gvf_tick(); }
+    ASSERT(notes("GVF skip: a frame of an older target generation (1524c80000)") == 1 && SKIPN(2) == 3u);
+    ASSERT(seen("GVF shadow frame not fitted: a frame of an older target generation (logged once per reason"));
+    V.seeded = 1;
+    for (int k = 0; k < 2; k++) { gv_mvfg_fit(sst, V.gen); gvf_tick(); }
+    ASSERT(notes("GVF skip: the target is seeded from gvcache") == 1 && SKIPN(5) == 2u);
+    V.seeded = 0;
+    g_gvwide_fg = 0; gv_mvfg_fit(sst, V.gen); gv_mvfg_fit(sst, V.gen); g_gvwide_fg = 1;
+    ASSERT(notes("GVF skip: the title is not searched with gv_wide decodes") == 1 && !g_gvf_box.full);
+    printf("G2 ok\n");
+    /* G3: 'px' fails at the fitted address: the fit's state goes to the journal with the failure */
+    notes_clear();
+    gv_mvfg_invalid(); mvinv_tick(); mvfg_pick();
+    ASSERT(notes("GVF 1524c80000 failed 'px': frames 90 inf 0") == 1);
+    ASSERT(V.ok && V.hyp == 1 && !strcmp(V.dec.name, "uv"));
+    /* G4: informative frames (raw -uv) on the same console flags: the fit decides and names '-uv' */
+    notes_clear(); log_clear();
+    feed(40, 0, 0);
+    dump_notes();
+    ASSERT(seen("the fit names decode '-uv'") && notes("FIT 1524c80000 '-uv'") == 1);
+    ASSERT(V.ok && V.hyp == 1 && !strcmp(V.dec.name, "-uv"));
+    printf("G ok\n");
+    return 0;
+}
+"""
+
+
+def part_g() -> None:
+    tgw = load("test_gv_walk")
+    prod = load("test_gv_prod")
+    body = tgw.glue_body()
+    body = body.replace('#include "gvwide.c"', '#include "gvwide.c"\n#define GV_FIT 1\n#include "gvfit.c"', 1)
+    glue = tgw.GLUE[:tgw.GLUE.index("int main(void)")]
+    cm = C_MAIN[:C_MAIN.index("int main(void)")]
+    extra = tgw.GVC.fn("gv_mvfg_invalid_gen") + tgw.GVC.fn("gv_mvfg_wide_strict")
+    probe = (tgw.GVC.fn("list_has_title") + tgw.GVC.fn("mvfg_own_pin") + tgw.GVC.fn("mvw_title_match") +
+             tgw.GVC.fn("mvw_profile_load") + tgw.GVC.fn("mvw_load") + prod.probe_decide())
+    body = body.replace(tgw.GLUE, glue + extra + cm + G_MAIN.replace("@PROBE@", probe))
+    out = run_c("gvfit_console", body)
+    for k in ("G1 ok", "G2 ok", "G ok"):
+        assert k in out, out[-4000:]
+    print("G NP13 console flags (mv_fg without pin, no gv_wide): gv_probe_load -> default search; shadow frames reach the "
+          "fit; while it cannot decide the gvw journal gets 'GVF start' / state (cells by reason, busy, skips) / 'no "
+          "evaluation yet', the state at a failed decode, one skip note per reason; informative frames -> FIT '-uv'")
+
+
 def main() -> None:
     part_a()
     part_b()
@@ -593,6 +726,7 @@ def main() -> None:
     part_e()
     part_f()
     part_d()
+    part_g()
     print("test_gvfit: all parts passed")
 
 

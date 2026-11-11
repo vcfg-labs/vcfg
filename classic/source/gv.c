@@ -2196,6 +2196,14 @@ static void mv_collect(const pm4_frame_t *f)
 static struct { volatile uint32_t full; uint32_t gen; float st[GVF_STATS_FLOATS]; } g_gvf_box;
 static gvfit_t g_gvf;
 static uint64_t g_gvf_addr; static uint32_t g_gvf_num = 99u, g_gvf_seen, g_gvf_inf_log;
+// f1x (NP13: no GVF line survived in the trace ring, no FIT in the journal): the fit's state goes to the gvw journal
+// too. g_gvf_why: cells of the fitted frames by gvfit_why (this address); g_gvf_busy: frames the canvas dropped while
+// the box was full; g_gvf_skip_*: frames the IO thread did not fit, by reason (one log line + note per reason, session)
+#define GVF_STATE_EVERY 90u
+#define GVF_STATE_NOTES 12u   // state notes per address in the journal (the log keeps every state line)
+static uint32_t g_gvf_why[5], g_gvf_skip_n[7], g_gvf_state_n;
+static volatile uint32_t g_gvf_busy, g_gvf_skip_said;
+static void gvf_state(const char *when);
 static struct { uint64_t base; int n; int at[GVF_JUMPS]; gvw_dec_t dec[GVF_JUMPS]; } g_gvf_ord[MVW_N];
 static int gvf_ord_find(uint64_t base)
 {
@@ -2271,7 +2279,7 @@ static int mvfg_pick_wide(uint64_t now)
     uint64_t nreq = __atomic_exchange_n(&g_mvw_next_req, 0ull, __ATOMIC_ACQ_REL);
 #if GV_FIT
     // the failed decode (V.dec until the next pick) is never proposed by the fit again
-    if (nreq && nreq == g_gvf_addr && V.addr == nreq && V.wide) gvfit_exclude(&g_gvf, &V.dec);
+    if (nreq && nreq == g_gvf_addr && V.addr == nreq && V.wide) { gvf_state("failed"); gvfit_exclude(&g_gvf, &V.dec); }
 #endif
     if (nreq) mvw_set_hyp(nreq, mvw_hyp(nreq) + 1);
     if (g_mvw_gaveup) return 0;
@@ -2481,14 +2489,61 @@ static void gvf_decided(const gvw_dec_t *d)
     mvfg_pick_wide(sceKernelGetProcessTime());
 }
 // IO thread (probe_tick): the frame the canvas handed over, if it belongs to the current unconfirmed wide target
+static const char *const g_gvf_skip_name[7] = {
+    "the title is not searched with gv_wide decodes (g_gvwide_fg 0)", "the target generation is changing",
+    "a frame of an older target generation", "no velocity target", "a standard (not gv_wide) target",
+    "the target is seeded from gvcache (its stored decode)", "the velocity search gave up this session" };
+// a frame of the shadow not fitted: counted, one line in the log and the journal per reason and session (f1x)
+static void gvf_skip(uint32_t why)
+{
+    __atomic_add_fetch(&g_gvf_skip_n[why], 1u, __ATOMIC_RELAXED);
+    if (__atomic_fetch_or(&g_gvf_skip_said, 1u << why, __ATOMIC_ACQ_REL) & (1u << why)) return;
+    lg("GVF shadow frame not fitted: %s (logged once per reason; target %010llx, decode '%s')\n", g_gvf_skip_name[why],
+       (unsigned long long)V.addr, V.wide ? V.dec.name : "standard");
+    gvw_note("GVF skip: %s (%010llx)\n", g_gvf_skip_name[why], (unsigned long long)V.addr);
+}
+// the fit's state in the log and the journal: the first fitted frame of an address, every GVF_STATE_EVERY frames, and
+// when a decode of the fitted address fails (f1x)
+static void gvf_state(const char *when)
+{
+    const gvfit_t *f = &g_gvf;
+    const uint32_t *c = g_gvf_why;
+    uint32_t sk = 0;
+    for (int i = 0; i < 7; i++) sk += __atomic_load_n(&g_gvf_skip_n[i], __ATOMIC_RELAXED);
+    lg("GVF %010llx state (%s, decode %d/%d '%s'): frames %u, informative %u | cells usable %u, still %u, own flow does not "
+       "explain %u, too big %u, not finite %u | canvas frames dropped (box full) %u, not fitted %u\n",
+       (unsigned long long)g_gvf_addr, when, V.hyp + 1, V.nhyp, V.dec.name, g_gvf_seen, f->inf, c[4], c[2], c[3], c[1],
+       c[0], __atomic_load_n(&g_gvf_busy, __ATOMIC_RELAXED), sk);
+    int note = strcmp(when, "pending") != 0 || g_gvf_state_n < GVF_STATE_NOTES;
+    if (note) g_gvf_state_n++;
+    if (note) gvw_note("GVF %010llx %s '%s': frames %u inf %u | cells ok %u still %u eown %u big %u nan %u | busy %u skip %u\n",
+             (unsigned long long)g_gvf_addr, when, V.dec.name, g_gvf_seen, f->inf, c[4], c[2], c[3], c[1], c[0],
+             __atomic_load_n(&g_gvf_busy, __ATOMIC_RELAXED), sk);
+    if (f->inf < 4u || !f->npts) {
+        if (note) gvw_note("GVF %010llx no evaluation yet (%u informative frames of 4)\n", (unsigned long long)g_gvf_addr, f->inf);
+        return;
+    }
+    gvf_log("state");
+    if (note) gvw_note("GVF %010llx x %.5g raw %+.4g R2 %.2f sd %.1f in %u | y %.5g raw %+.4g R2 %.2f sd %.1f in %u | pts %u %s%s\n",
+             (unsigned long long)g_gvf_addr, (double)f->a[0], (double)f->b[0], (double)f->r2[0], (double)f->sd[0],
+             f->nin[0], (double)f->a[1], (double)f->b[1], (double)f->r2[1], (double)f->sd[1], f->nin[1], f->npts,
+             f->detx ? "x det" : "x undet", f->dety ? ", y det" : ", y undet");
+}
 static void gvf_tick(void)
 {
     if (!__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
     uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    if (g0 & 1u) gvf_skip(1u);
+    else if (g0 != g_gvf_box.gen) gvf_skip(2u);
+    else if (!V.ok) gvf_skip(3u);
+    else if (!V.wide) gvf_skip(4u);
+    else if (V.seeded) gvf_skip(5u);
+    else if (g_mvw_gaveup) gvf_skip(6u);
     if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && !V.seeded && !g_mvw_gaveup) {
         if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
             gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
             g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
+            memset(g_gvf_why, 0, sizeof(g_gvf_why)); g_gvf_state_n = 0;
             {   // back at an address tried before: the decodes before the current index failed there (with the fit's
                 // insertions), never proposed again (review R-GC1)
                 gvw_dec_t hh[GVW_HMAX];
@@ -2498,10 +2553,15 @@ static void gvf_tick(void)
             }
             lg("GVF fit of %010llx (16_16 %s %ux%u) started: own flow vs raw value on the 64 check cells of the shadow, "
                "%d snap decodes\n", (unsigned long long)V.addr, pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh);
+            gvw_note("GVF start %010llx 16_16 %s %ux%u, %d snap decodes, at decode %d/%d '%s'\n", (unsigned long long)V.addr,
+                     pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh, V.hyp + 1, V.nhyp, V.dec.name);
         }
         g_gvf_seen++;
+        gvfit_why(g_gvf_box.st, g_gvf_why);
         gvw_dec_t d;
         int r = gvfit_add(&g_gvf, g_gvf_box.st, &d);
+        if (!r && (g_gvf_seen == 1u || g_gvf_seen % GVF_STATE_EVERY == 0u))
+            gvf_state(g_gvf_seen == 1u ? "first frame" : "pending");
         if (r) gvf_decided(&d);
         else if (!g_gvf.decided && g_gvf.inf >= g_gvf_inf_log + 30u) { g_gvf_inf_log = g_gvf.inf; gvf_log("pending"); }
     }
@@ -2512,7 +2572,8 @@ static void gvf_tick(void)
 void gv_mvfg_fit(const float *st, uint32_t gen)
 {
 #if GV_FIT
-    if (!g_gvwide_fg || __atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
+    if (!g_gvwide_fg) { gvf_skip(0u); return; }
+    if (__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) { __atomic_add_fetch(&g_gvf_busy, 1u, __ATOMIC_RELAXED); return; }
     memcpy(g_gvf_box.st, st, sizeof(g_gvf_box.st));
     g_gvf_box.gen = gen;
     __atomic_store_n(&g_gvf_box.full, 1u, __ATOMIC_RELEASE);
