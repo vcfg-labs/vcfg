@@ -7,10 +7,12 @@ B. gv.c gvs_* on the host (harness of test_gv_walk C): the give-up clock counts 
    while a target is trusted); the CPU budget; a give-up stops everything (no target, no depth, no seeding); a title
    searched without gv_scan (mv_fg default search) has no bounds; SUMMARY FOUND / NONE / cost / candidate lines with
    the failure reasons the canvas hands over; the candidates' decodes through the real mvfg_pick_wide / mvw_invalid.
-C. canvas_live.h on the host (harness of test_canvas_runtime / test_gv_walk S): with gv_zfg_mbs 1 the descriptor table
-   is word for word the one without GV_HAS_SCAN; with 0 only zflags.y (depth_mbs) is 0; the reason of a drop
-   (15 failed checks 1, moving without evidence 2, zero vectors 3) reaches gv before the drop, 0x100 when vectors go off.
-D. static: no shader / plan / pool change against the base (deeba8e): canvas/*.py, canvas_plan.h, canvas_shaders.h.
+C. canvas_live.h on the host (harness of test_canvas_runtime / test_gv_walk S): with gv_zfg_mbs 1 zflags.y = zuse as
+   without the flag; with 0 only zflags.y (depth_mbs) is 0, every other word of the net table equal; the reason of a
+   drop (15 failed checks 1, moving without evidence 2, zero vectors 3) reaches gv before the drop, 0x100 when vectors
+   go off.
+D. static: no shader / plan / pool change against the merged base (work-speed4 0498c11): canvas/*.py, canvas_plan.h,
+   canvas_shaders.h, shaders/, netpool.h.
 """
 import importlib.util
 import os
@@ -34,7 +36,7 @@ SRC = prod.SRC
 GV = prod.GV
 LLVM = prod.LLVM
 OUT = ROOT / "build" / "tests" / "gv_scan"
-BASE = "deeba8e"
+BASE = "0498c11"   # work-speed4 merged into work-scan (deeba8e + its bit-exact shader speedup); work-scan adds no shader code
 
 
 def run_c(name: str, body: str) -> str:
