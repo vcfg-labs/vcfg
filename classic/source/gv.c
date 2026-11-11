@@ -580,6 +580,12 @@ static int g_mvsearch = 0;
 static int g_gvscan = 0, g_scan_mbs = 1;
 static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
 #define GVS_STATUS_US 120000000u   // gv_scan: one status line in the journal per 2 min of search
+// gv_scan titles only (scan2, stutter): 5 ms per walk piece (10 ms again after a scan ended stuck), up to 48 pieces,
+// 4 frames between pieces, empty-scan pause up to 40 s (mv_fg / gv_wide titles: 10 ms, 24, 1, 10 s as before)
+#define GVS_WALK_MS     5u
+#define GVS_PIECES      48u
+#define GVS_GAP         4u
+#define GVS_EMPTY_MAX_US 40000000u
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
 static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
 static uint64_t g_scan_act_us = 0, g_scan_t_last = 0, g_scan_t_status = 0;   // IO thread: search time (not idle / gated)
@@ -1216,7 +1222,8 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
         mvw_profile_load();
         wide = 1;
         if (scan)
-            klog("[bb_probe] gv_scan: title %s searched (scan mode: wide targets, decode hypotheses, profile %s, walk 10 ms; "
+            klog("[bb_probe] gv_scan: title %s searched (scan mode: wide targets, decode hypotheses, profile %s, walk 5 ms "
+                 "per piece, 48 pieces, 4 frames apart, empty-scan pause up to 40 s; "
                  "gives up after %u min of search or %u ms of walk CPU; depth_mbs %s until vectors are trusted)\n", g_title,
                  g_gvwc.prof ? "accepted 16_16" : "none", g_scan_min, g_scan_cpu_ms,
                  zfg == 1 ? "with the game depth (depth_fg lists the title)" : "without the game depth");
@@ -1239,6 +1246,10 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
+    if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
+        g_gvwc.walk_ms = GVS_WALK_MS;
+        pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
+    }
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_pd_split = split;
     g_mv = diag == 1 && mv;
@@ -1321,6 +1332,8 @@ static void frame_begin(void)
     pm4_defer_reset(&R.dq); R.dq_off = 0;
     if (g_late.state == 1) g_late.state = 0;     // the last scan frame ended without its deferred walk
     g_mcw.n = 0;                                 // memory-protection cache lives for one frame only
+    // gv_scan: a scan in pieces stops at once when the search gave up or main gates it (FG inert / off, canvas stopped)
+    if (g_gvscan && g_scan_state == 1 && (g_scan_done || g_scan_blocked)) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
     int scan = g_scan_state == 1;
     if (scan && R.rs.wait) { R.rs.wait--; scan = 0; }   // resumable scan: frames between two pieces are not walked
     int track = R.cfg.vel_on && !R.cfg.cap_fixed && !R.wd_track_off;
@@ -1344,6 +1357,13 @@ static void frame_begin(void)
     // resumable walk (gvwalk): scan frames of the canvas build without tracking, only for a title whose game vectors are
     // searched (g_mvsearch: listed in gv_wide, or in mv_fg without its own mv= pin); a piece after the first walks
     // 'writes only' up to the cursor, then as usual (same budget per frame). Every other title walks one frame as before
+    // scan2 (gv_scan titles at 5 ms): a later piece first walks the prefix up to the cursor, ~6 us per event (NP14
+    // pieces: +192 draws at #1012 .. +41 at #1545 in 10 ms, ~35 us per fully walked draw), so its budget is 5 ms plus
+    // that estimate, at most 10 ms: early pieces stay short, late ones do not get stuck (a stuck scan -> 10 ms flat)
+    if (g_gvscan && R.mode == PM4_FULL && R.rs.active && g_gvwc.walk_ms == GVS_WALK_MS) {
+        uint32_t b = GVS_WALK_MS * 1000u + 6u * R.rs.ev;
+        R.pf.budget_us = b < 10000u ? b : 10000u;
+    }
     R.pf.rs_on = 0;
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
     pm4_frame_begin(&R.pf);
@@ -2784,6 +2804,12 @@ static void probe_scan(void)
        "queries, descriptor tables %u us (%u read)\n", P.scans, f->us, f->mem_calls, f->mem_q, f->mem_gap, f->mem_us,
        f->tables_us, f->tables_read);
     walk_log(&g_scan_rs);
+    if (g_gvscan && g_scan_rs.result == PM4_RS_STUCK && g_gvwc.walk_ms < 10u) {   // scan2: 5 ms did not pass the prefix
+        g_gvwc.walk_ms = 10u;
+        lg("GVS scan %u stuck at %u ms per piece (the part before the cursor takes the budget): 10 ms from now\n", P.scans,
+           GVS_WALK_MS);
+        gvw_note("SCAN walk stuck at %u ms per piece: 10 ms from now\n", GVS_WALK_MS);
+    }
     if (f->badpkt)
         lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,
            f->badpkt, f->bad_hdr, f->bad_at_dw);
@@ -3006,6 +3032,7 @@ static uint64_t probe_pause_us(int want)
     if (P.empty <= ZFG_EMPTY_FAST) return every;
     uint32_t k = P.empty - ZFG_EMPTY_FAST;
     if (k < 8u) every <<= k;
+    if (g_gvscan) return every < GVS_EMPTY_MAX_US && k < 8u ? every : GVS_EMPTY_MAX_US;   // scan2: up to 40 s
     return every < ZFG_EMPTY_MAX_US && k < 8u ? every : ZFG_EMPTY_MAX_US;
 }
 
@@ -3588,7 +3615,8 @@ static void gvs_tick(uint64_t now);   // below: SUMMARY lines of a searched titl
 void gv_io_tick(void)
 {
     if (g_probe) {
-        if (g_live) { probe_tick(); gvc_tick(sceKernelGetProcessTime()); }
+        // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
+        if (g_live) { gvc_tick(sceKernelGetProcessTime()); probe_tick(); }
         if (g_live && g_mvsearch) gvs_tick(sceKernelGetProcessTime());
         gvw_flush();
         return;
@@ -3832,22 +3860,27 @@ int gv_mvfg_trusted(uint32_t gen)
 {
     if (!g_mvfg) return 1;
     uint32_t good = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE);
-    if (gen != g_tr_gen) { g_tr_gen = gen; g_tr_good0 = good; g_tr_ok = 0; }
-    if (g_tr_ok) return 1;
+    // scan2 (review F3): g_tr_ok / g_tr_gen are read by the IO thread (gvs_trusted_now): atomic, ok cleared first
+    if (gen != __atomic_load_n(&g_tr_gen, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_tr_ok, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_tr_gen, gen, __ATOMIC_RELEASE);
+        g_tr_good0 = good;
+    }
+    if (__atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED)) return 1;
     if (V.seeded || mv_profile_known()) {   // measured profile / confirmed in a session before
-        g_tr_ok = 1;
+        __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
         if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();
         return 1;
     }
     if (good - g_tr_good0 >= GV_TRUST_GOOD) {
-        g_tr_ok = 1;
+        __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
         if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();
         lg("GVM game vectors %010llx confirmed in the shadow (%u good checks): they make the middle frame from now\n",
            (unsigned long long)V.addr, good - g_tr_good0);
         gvw_note("TRUSTED %010llx after %u good checks in the shadow: vectors make the middle frame\n",
                  (unsigned long long)V.addr, good - g_tr_good0);
     }
-    return g_tr_ok;
+    return __atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED);
 }
 int gv_mvfg_moving(const float *st) { return gvw_moving(st); }
 // one line per PASSES window while the target is unconfirmed (canvas thread; V read without the gen protocol: log only)
@@ -3888,7 +3921,9 @@ static double gvs_s(uint64_t us) { return (double)us / 1e6; }
 // a velocity target is trusted now (the canvas' gv_mvfg_trusted said yes for the current generation)
 static int gvs_trusted_now(void)
 {
-    return V.ok && g_tr_ok && g_tr_gen == __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    uint32_t tg = __atomic_load_n(&g_tr_gen, __ATOMIC_ACQUIRE);
+    return V.ok && __atomic_load_n(&g_tr_ok, __ATOMIC_ACQUIRE) && tg == __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) &&
+           tg == __atomic_load_n(&g_tr_gen, __ATOMIC_ACQUIRE);
 }
 static void gvs_cost(uint64_t now)
 {
@@ -3933,6 +3968,10 @@ static void gvs_tick(uint64_t now)
 {
     if (g_sum_found_req) { g_sum_found_req = 0; gvs_found(); }
     if (g_sum_said & 2) return;
+    // scan2 (review F4): vectors confirmed this session (FOUND) or stored in gvcache from an earlier one: never NONE,
+    // never the gv_scan stop (a fast turn dropping 15 checks must not switch confirmed vectors and depth off); losses
+    // and re-seeding are gvcache's business, as for mv_fg titles
+    if ((g_sum_said & 1) || GC.v.ok) return;
     const char *why = NULL;
     char wb[96];
     if (g_gvscan && !g_scan_done) {

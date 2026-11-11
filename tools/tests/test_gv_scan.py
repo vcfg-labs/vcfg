@@ -204,20 +204,40 @@ int main(void)
     ASSERT(gv_mvfg_trusted(gen) && gvs_trusted_now());
     io_for(300); g_scan_walk_us += 5000000u; io_for(5);   /* 5 min trusted, 5 s of walk: no bound */
     ASSERT(!g_scan_done && !jseen("NONE"));
-    g_sum_found_req = 1; io_for(1);
-    ASSERT(jseen("SUMMARY CUSA13323 ver 02.19 FOUND 1524c80000 'px' trusted 20.0 s after the first game scan"));
-    ASSERT(jseen("SUMMARY cand 1524c80000 16_16 FLOAT 1920x1080 score 80, writer unknown: decodes tried 1 of 6, failed 0"));
-    g_sum_found_req = 1; jclear(); io_for(1);
-    ASSERT(!jseen("FOUND"));
-    /* the trusted target is lost: the clock runs again from where it stopped (19 s used of 60) */
+    /* trusted, lost before the canvas confirmed it (no FOUND, nothing in gvcache): the clock goes on from 19 s of 60 */
     __atomic_add_fetch(&V.gen, 2u, __ATOMIC_ACQ_REL);
     ASSERT(!gvs_trusted_now());
     io_for(40);
     ASSERT(!g_scan_done);
     io_for(2);
     ASSERT(g_scan_done && jseen("NONE: no trusted vectors after 1 min of search (a candidate was still in the check)"));
-    printf("B3 trusted: no clock, no budget (5 min, 5 s walk); FOUND once ('trusted 20.0 s after the first game scan'); "
-           "lost: the clock goes on from 19 s\n");
+    printf("B3 trusted: no clock, no budget (5 min, 5 s walk); lost before confirmation: the clock goes on from 19 s\n");
+
+    /* B7 (review F4): FOUND said once; afterwards a drop (canvas vectors off, every decode failed, the clock, the budget)
+       never writes NONE and never stops the search: vectors / depth stay for gvcache to handle */
+    scan_state(1, 1, 500);
+    g_sum_t_game0 = sim_now;
+    scan_rows(r1, 2);
+    io_for(20);
+    ASSERT(gv_mvfg_target(t, &a, &b, &gen, &sc) == 1);
+    gv_mvfg_trusted(gen); goods(30);
+    ASSERT(gv_mvfg_trusted(gen));
+    g_sum_found_req = 1; io_for(1);
+    ASSERT(jseen("SUMMARY CUSA13323 ver 02.19 FOUND 1524c80000 'px' trusted 20.0 s after the first game scan"));
+    ASSERT(jseen("SUMMARY cand 1524c80000 16_16 FLOAT 1920x1080 score 80, writer unknown: decodes tried 1 of 6, failed 0"));
+    g_sum_found_req = 1; jclear(); io_for(1);
+    ASSERT(!jseen("FOUND"));
+    __atomic_add_fetch(&V.gen, 2u, __ATOMIC_ACQ_REL);   /* lost */
+    gv_mvfg_fail_why(0x101u); g_mvw_gaveup = 1; g_scan_walk_us += 9000000u;
+    io_for(600);
+    ASSERT(!g_scan_done && !jseen("NONE") && Z.ok);
+    /* a title whose target is stored in gvcache (earlier session): the same, also without FOUND this session */
+    scan_state(1, 1, 500);
+    GC.v.ok = 1; GC.v.addr = AX;
+    gv_mvfg_fail_why(0x101u); g_mvw_gaveup = 1; io_for(600);
+    ASSERT(!g_scan_done && !jseen("NONE"));
+    memset(&GC, 0, sizeof(GC));
+    printf("B7 after FOUND (or with a gvcache entry): no NONE, no stop on a later drop / give-up / clock / budget\n");
 
     /* B4: every decode of every candidate fails -> NONE with the reasons the canvas gave */
     scan_state(1, 8, 3000);
@@ -396,8 +416,32 @@ def part_d() -> None:
             assert k not in blk.replace("CV_MV_WHY", ""), f"{k} outside #if defined(GV_HAS_SCAN)"
     mc = (SRC / "main.c").read_text(encoding="utf-8")
     assert mc.count("gv_scan_gate(") == 1
+    gate = mc[mc.index("gv_scan_gate("):mc.index("gv_io_tick();", mc.index("gv_scan_gate("))]
+    for k in ("g_inert_reason[0]", "!g_cfg.framegen", "cv_stop_why", "g_mem_hibernating", "!g_work", "g_mbuf_state != 1",
+              "cv_fault != 0"):
+        assert k in gate, k
+    # scan2: the stutter policy only for gv_scan titles; mv_fg / gv_wide keep 10 ms / 24 pieces / gap 1 / 10 s
+    assert GV.count("pm4_resume_policy(") == 1 and "if (g_gvscan) {   // scan2" in GV
+    pol = GV[GV.index("if (g_gvscan) {   // scan2"):]
+    pol = pol[:pol.index("}")]
+    assert "g_gvwc.walk_ms = GVS_WALK_MS;" in pol and "pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);" in pol
+    assert "if (g_gvscan && R.mode == PM4_FULL && R.rs.active && g_gvwc.walk_ms == GVS_WALK_MS) {" in GV
+    pp = GV[GV.index("static uint64_t probe_pause_us(int want)"):]
+    pp = pp[:pp.index("\n}\n")]
+    assert "if (g_gvscan) return" in pp and pp.rstrip().endswith("return every < ZFG_EMPTY_MAX_US && k < 8u ? every : ZFG_EMPTY_MAX_US;")
+    fb = GV[GV.index("static void frame_begin(void)"):GV.index("static void cs_now(")]
+    assert "if (g_gvscan && g_scan_state == 1 && (g_scan_done || g_scan_blocked)) { pm4_resume_abort(&R.rs); g_scan_state = 0; }" in fb
+    io = GV[GV.index("void gv_io_tick(void)"):]
+    assert "if (g_live) { gvc_tick(sceKernelGetProcessTime()); probe_tick(); }" in io[:600]
+    h = (SRC / "pm4scan.h").read_text(encoding="utf-8")
+    assert "#define PM4_RS_PIECES   24u" in h and "#define PM4_RS_GAP      1u" in h and "piece[PM4_RS_PIECES_MAX]" in h
+    pc = (SRC / "pm4scan.c").read_text(encoding="utf-8")
+    assert "PM4_RS_GAP" not in pc[pc.index("int pm4_resume_step("):] and "rs_gap(rs)" in pc
+    assert "rs->max_pieces ? (rs->max_pieces < PM4_RS_PIECES_MAX ? rs->max_pieces : PM4_RS_PIECES_MAX) : PM4_RS_PIECES" in pc
     print(f"D static: canvas/*.py, canvas_plan.h, canvas_shaders.h, shaders/, netpool.h equal to {BASE} (no shader, VGPR, "
-          f"pool or plan change); canvas hooks only under GV_HAS_SCAN; one gate call in main.c")
+          f"pool or plan change); canvas hooks only under GV_HAS_SCAN; one gate call in main.c (inert, framegen, canvas "
+          f"stopped, hibernation, work pool, mbufs, fault); scan2 policy (5 ms, 48 pieces, gap 4, pause 40 s) only for "
+          f"gv_scan titles, defaults 24 / 1 / 10 s kept; in-flight scan aborted on give-up / gate; gvcache before probe_tick")
 
 
 def main() -> None:

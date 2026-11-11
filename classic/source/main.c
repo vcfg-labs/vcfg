@@ -4039,7 +4039,10 @@ static void *io_thread(void *arg)
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
             if (g_canvas_mode) gv_probe_idle(cv_fault == 1 || g_fg_off || (g_detected_60fps && g_cfg.fps_lock != 30));
             // gv_scan (gv.h): a scan-mode title makes no new scan while FG is inert / switched off or the canvas stopped
-            if (g_canvas_mode) gv_scan_gate(g_inert_reason[0] != 0 || !g_cfg.framegen || cv_stop_why != 0);
+            // scan2 (review F2): also while memory is hibernated (loading), the work pool is not there, the mid buffers
+            // are not ready or the canvas is faulted (native for the session, or a submit failure waiting for its retry)
+            if (g_canvas_mode) gv_scan_gate(g_inert_reason[0] != 0 || !g_cfg.framegen || cv_stop_why != 0 ||
+                                            g_mem_hibernating || !g_work || g_mbuf_state != 1 || cv_fault != 0);
             gv_io_tick();
         }
 #if CV_MV_FG && defined(CV_GFLAGS2)

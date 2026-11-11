@@ -879,9 +879,22 @@ void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur)
     cur->rs_pass = rs->pass; cur->rs_set = rs->set; cur->rs_off = rs->off; cur->rs_ev = rs->ev;
 }
 
+static uint32_t rs_limit(const pm4_resume_t *rs)
+{
+    return rs->max_pieces ? (rs->max_pieces < PM4_RS_PIECES_MAX ? rs->max_pieces : PM4_RS_PIECES_MAX) : PM4_RS_PIECES;
+}
+static uint32_t rs_gap(const pm4_resume_t *rs) { return rs->gap ? rs->gap : PM4_RS_GAP; }
+void pm4_resume_abort(pm4_resume_t *rs)
+{
+    uint32_t mp = rs->max_pieces, gp = rs->gap;
+    memset(rs, 0, sizeof(*rs));
+    rs->max_pieces = mp; rs->gap = gp;
+}
+void pm4_resume_policy(pm4_resume_t *rs, uint32_t max_pieces, uint32_t gap) { rs->max_pieces = max_pieces; rs->gap = gap; }
+
 static void rs_piece(pm4_resume_t *rs, const pm4_frame_t *cur, uint32_t ev0, uint32_t d0)
 {
-    if (rs->npiece >= PM4_RS_PIECES) return;
+    if (rs->npiece >= rs_limit(rs)) return;
     pm4_piece_t *k = &rs->piece[rs->npiece++];
     k->ev0 = ev0; k->ev1 = cur->draws + cur->dispatches; k->d0 = d0; k->d1 = cur->draws;
     k->pass = cur->rs_pass; k->us = cur->us;
@@ -901,13 +914,13 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
         rs->active = 1; rs->drifts = 0;
         pm4_resume_cursor(cur, &rs->pass, &rs->set, &rs->off);
         rs->ev = cur->draws + cur->dispatches + 1u;
-        rs->wait = PM4_RS_GAP;
+        rs->wait = rs_gap(rs);
         return 0;
     }
     rs->pieces++;
     if (cur->rs_mismatch || (cur->rs_skip && !cur->abort)) {   // the pass of the cursor is gone: another frame
         rs->active = 0;
-        if (rs->restarts < PM4_RS_RESTARTS) { rs->restarts++; rs->again = 1; rs->wait = PM4_RS_GAP; return 0; }
+        if (rs->restarts < PM4_RS_RESTARTS) { rs->restarts++; rs->again = 1; rs->wait = rs_gap(rs); return 0; }
         rs->result = PM4_RS_CHANGED; rs->wait = 0;   // (above: start over from the frame start on a later frame)
         return 1;                                              // acc: what the earlier pieces collected
     }
@@ -918,11 +931,11 @@ int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc)
     pm4_merge(cur, acc);
     memcpy(acc, cur, sizeof(*acc));
     int done = !cur->abort ? PM4_RS_DONE : cur->abort != PM4_ABORT_TIME ? PM4_RS_OTHER :
-               rs->pieces >= PM4_RS_PIECES ? PM4_RS_LIMIT : -1;
+               rs->pieces >= rs_limit(rs) ? PM4_RS_LIMIT : -1;
     if (done >= 0) { rs->active = 0; rs->result = done; rs->wait = 0; return 1; }
     pm4_resume_cursor(cur, &rs->pass, &rs->set, &rs->off);
     rs->ev = cur->draws + cur->dispatches + 1u;
-    rs->wait = PM4_RS_GAP;
+    rs->wait = rs_gap(rs);
     return 0;
 }
 

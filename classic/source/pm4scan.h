@@ -227,6 +227,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc);
 #define PM4_RS_PIECES   24u   // frames one scan may take (then the merged partial result is published)
 #define PM4_RS_RESTARTS 2u    // frame-structure changes that start the scan over before the partial result is published
 #define PM4_RS_GAP      1u    // frames skipped between two pieces
+#define PM4_RS_PIECES_MAX 48u // room in pm4_resume_t.piece: a caller may raise the limit (gv_scan titles: max_pieces)
 #define PM4_RS_PASS_WIN 16u   // tolerant resync: passes around the cursor's pass number searched for its target set
 #define PM4_RS_SLACK    64u   // events past the cursor's event index before a lagging pass count starts the search
 enum { PM4_RS_ONE = 0,        // one frame (no budget hit, or not resumable): as before
@@ -244,8 +245,14 @@ typedef struct {
     uint32_t drifts;                  // pieces that resumed through the tolerant resync
     uint32_t covered, total;          // draws walked fully over all pieces / draws of the frame (the last piece)
     int result;                       // PM4_RS_* of the published result
-    uint32_t npiece; pm4_piece_t piece[PM4_RS_PIECES];
+    uint32_t npiece; pm4_piece_t piece[PM4_RS_PIECES_MAX];
+    uint32_t max_pieces, gap;         // caller's policy (kept by pm4_resume_step / pm4_resume_abort): 0 = PM4_RS_PIECES /
+                                      // PM4_RS_GAP; work-scan sets 48 / 4 for gv_scan titles only
 } pm4_resume_t;
+// drop a scan in progress (nothing published; the policy fields are kept)
+void pm4_resume_abort(pm4_resume_t *rs);
+// the caller's policy: pieces per scan (capped at PM4_RS_PIECES_MAX) and frames between two pieces; 0 = the defaults
+void pm4_resume_policy(pm4_resume_t *rs, uint32_t max_pieces, uint32_t gap);
 // before pm4_frame_begin of a scan frame: the cursor into cur (rs_on = 1 while a scan is in progress, else 0)
 void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur);
 // after the walk of a scan frame (cur): 1 = *acc holds the scan result (publish it; rs->result says why), 0 = the scan

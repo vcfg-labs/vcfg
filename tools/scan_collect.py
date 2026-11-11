@@ -161,8 +161,9 @@ def parse_gvw(path, sessions):
                 cur.sum["none"] = m["why"]
             elif key == "sum_cost":
                 cur.sum["cost"] = m.groupdict()
-            elif key == "sum_cand":
-                cur.sum_cands.append(m.groupdict())
+            elif key == "sum_cand":   # one entry per address (a later SUMMARY block of the session replaces it)
+                d = m.groupdict()
+                cur.sum_cands = [c for c in cur.sum_cands if c["a"] != d["a"]] + [d]
             elif key == "status":
                 cur.sum["status"] = m["search"]
             break
