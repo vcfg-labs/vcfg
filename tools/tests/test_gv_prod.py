@@ -466,13 +466,14 @@ static char g_title[16] = "CUSA13323", g_appver[8] = "02.19";
 static uint64_t g_mv_pin[MV_MAX]; static int g_mv_npin = 0;
 static int g_mv_pin_hint = 0;
 static int g_probe_diag, g_mvfg, g_zfg, g_gvwide, g_gvwide_fg, g_mvsearch;
+static int g_gvscan, g_scan_mbs = 1; static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;   /* gv_scan (work-scan) */
 static gvw_cfg_t g_gvwc;
 /* in-memory flag files */
-static const char *fl_name[4]; static const char *fl_text[4];
+static const char *fl_name[5]; static const char *fl_text[5];   /* [4]: gv_scan (work-scan) */
 static int sceKernelOpen(const char *p, int a, int b)
 {
     (void)a; (void)b;
-    for (int i = 0; i < 4; i++) if (fl_name[i] && !strcmp(fl_name[i], p)) return 10 + i;
+    for (int i = 0; i < 5; i++) if (fl_name[i] && !strcmp(fl_name[i], p)) return 10 + i;
     return -1;
 }
 static long sceKernelRead(int fd, void *b, size_t n)
@@ -500,6 +501,7 @@ static void files(const char *mvfg, const char *wide, const char *zfg, const cha
     fl_name[1] = wide ? GV_DIR "/gv_wide" : 0; fl_text[1] = wide;
     fl_name[2] = zfg ? GV_DIR "/depth_fg" : 0; fl_text[2] = zfg;
     fl_name[3] = probe ? GV_DIR "/depth_probe" : 0; fl_text[3] = probe;
+    fl_name[4] = 0; fl_text[4] = 0;
     g_mv_npin = 0; g_mv_pin_hint = 0;
     g_probe_diag = g_mvfg = g_zfg = g_gvwide = g_gvwide_fg = g_mvsearch = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
@@ -569,7 +571,7 @@ def probe_decide() -> str:
 
 
 def part_b() -> None:
-    src = (FLAGS_HARNESS + fn("list_has_title") + fn("mvfg_own_pin") + fn("mvw_title_match") + fn("mvw_profile_load") +
+    src = (FLAGS_HARNESS + fn("list_has_title") + fn("mvfg_own_pin") + fn("mvw_title_match") + fn("mvw_profile_load") + fn("scan_load") +
            fn("mvw_load") + probe_decide() + FLAGS_MAIN)
     out = run("flags", src)
     lines = [x for x in out.splitlines() if x.startswith("  ") and ": armed" in x]

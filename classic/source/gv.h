@@ -88,6 +88,19 @@ void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t b
 // canvas build, IO thread: 1 = the canvas cannot use a depth / velocity target now (FG off, canvas stopped), the
 // scanner makes no frame-generator scans; 0 = scan again
 void gv_probe_idle(int idle);
+// gv_scan (/data/bb_probe/gv_scan, default off: without the file nothing changes). A title the file lists (or '*', or a
+// CUSA of its family) that mv_fg and gv_wide do not list is searched like an mv_fg title without a pin, with bounds:
+// no new scan while FG is inert / off or the canvas is stopped (gv_scan_gate, main.c IO thread); give up after
+// min=<minutes> of search without trusted vectors (default 8) or cpu=<ms> of scan-walk CPU (default 3000); after a
+// give-up no scans and no depth / velocity target for the rest of the session. Until a target is trusted the middle
+// frame is the one without flags: depth_mbs never gets the game's depth (gv_zfg_mbs 0) unless depth_fg lists the title.
+// Every searched title gets SUMMARY lines in /data/bb_probe/gvw-<CUSA>.txt (found / not, candidates, why each failed).
+// gv_mvfg_fail_why (canvas, right before gv_mvfg_invalid(_gen)): 1 failed checks, 2 moving without evidence, 3 zero
+// vectors on a moving picture; | 0x100 = the canvas turned game vectors off for the session.
+#define GV_HAS_SCAN 1
+int  gv_zfg_mbs(void);
+void gv_mvfg_fail_why(uint32_t why);
+void gv_scan_gate(int blocked);
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);

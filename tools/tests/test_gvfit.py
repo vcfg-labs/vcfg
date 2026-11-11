@@ -711,7 +711,7 @@ def part_g() -> None:
     cm = C_MAIN[:C_MAIN.index("int main(void)")]
     extra = tgw.GVC.fn("gv_mvfg_invalid_gen") + tgw.GVC.fn("gv_mvfg_wide_strict")
     probe = (tgw.GVC.fn("list_has_title") + tgw.GVC.fn("mvfg_own_pin") + tgw.GVC.fn("mvw_title_match") +
-             tgw.GVC.fn("mvw_profile_load") + tgw.GVC.fn("mvw_load") + prod.probe_decide())
+             tgw.GVC.fn("mvw_profile_load") + tgw.GVC.fn("scan_load") + tgw.GVC.fn("mvw_load") + prod.probe_decide())
     body = body.replace(tgw.GLUE, glue + extra + cm + G_MAIN.replace("@PROBE@", probe))
     out = run_c("gvfit_console", body)
     for k in ("G1 ok", "G2 ok", "G ok"):

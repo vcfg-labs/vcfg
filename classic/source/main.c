@@ -4038,6 +4038,8 @@ static void *io_thread(void *arg)
         if (g_inject_on == 8) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
             if (g_canvas_mode) gv_probe_idle(cv_fault == 1 || g_fg_off || (g_detected_60fps && g_cfg.fps_lock != 30));
+            // gv_scan (gv.h): a scan-mode title makes no new scan while FG is inert / switched off or the canvas stopped
+            if (g_canvas_mode) gv_scan_gate(g_inert_reason[0] != 0 || !g_cfg.framegen || cv_stop_why != 0);
             gv_io_tick();
         }
 #if CV_MV_FG && defined(CV_GFLAGS2)

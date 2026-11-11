@@ -331,6 +331,14 @@ static int canvas_depth_plausible(const uint8_t *buf)
    cells (gmv_stats), canvas_harvest compares |A(x+fA) - B(x+fB)| with |A - B| where the cells move; 15 failed frames
    in a row -> gv_mvfg_invalid (rescan), after 3 of those the title runs without vectors for the session. */
 static uint32_t cv_mv_pend, cv_mv_prev, cv_mv_bad, cv_mv_drops, cv_mv_off, cv_mv_logged;
+#if defined(GV_HAS_SCAN)
+/* gv_scan summary (gv.h): why the next drop of the velocity target happens (2 moving without evidence, 3 zero vectors;
+   0 = 15 failed checks); handed to gv right before gv_mvfg_invalid(_gen), with 0x100 when the vectors go off */
+static uint32_t cv_mv_why;
+#define CV_MV_WHY(w) (cv_mv_why = (w))
+#else
+#define CV_MV_WHY(w) ((void)0)
+#endif
 #if CV_PC
 /* pcnet vq (classic/canvas/pcnet.py): in mv mode with the net flag (gmv_flags 4th field, default on) the DCB
    dispatches cv_pc_order (box8 .. depth_near, gmv_clear / splat / resolve, pc_cell .. pc_out, pc_vcopy, retain)
@@ -805,7 +813,7 @@ static void canvas_harvest(void)
             if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
             else if (r < 0) cv_mv_zrun = 0;
             else if (cv_mv_wgood < 30u && gv_mvfg_check_wide((const float *)(g_work + CV_O(GMV_STATS)))) {
-                if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; }   /* -> the drop below */
+                if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }   /* -> the drop below */
             } else cv_mv_zrun = 0;
         }
 #else
@@ -817,7 +825,7 @@ static void canvas_harvest(void)
         else if (r == 0 && cv_mv_spend && gv_mvfg_moving((const float *)(g_work + CV_O(GMV_STATS))) &&
                  ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
             lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
-            cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1;   /* -> the drop below (wide: the next decode) */
+            cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);   /* -> the drop below (wide: the next decode) */
         }
 #endif
 #if CV_TRUST && CV_WIDE && defined(GV_HAS_FIT)
@@ -846,6 +854,10 @@ static void canvas_harvest(void)
                 } else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
                                       "drop (%u of %u used)\n", cv_mv_drops, lim);
                 else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
+#if defined(GV_HAS_SCAN)
+                gv_mvfg_fail_why((cv_mv_why ? cv_mv_why : 1u) | (cv_mv_off ? 0x100u : 0u));
+                cv_mv_why = 0;
+#endif
 #if CV_TRUST && defined(GV_HAS_FIT)
                 gv_mvfg_invalid_gen(cv_mv_pgen);   /* the generation these checks judged; gv ignores a stale one */
 #else
@@ -1003,6 +1015,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
                cv_addr(cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
         zf[0] = 1u; zf[1] = zuse; zf[2] = (uint32_t)(zrev != 0);
+#if defined(GV_HAS_SCAN)
+        if (!gv_zfg_mbs()) zf[1] = 0u;   /* gv_scan: depth_mbs exits (the net order's frame as without depth); the gmv
+                                            passes still get zuse (gf[1]) for the check of the vectors */
+#endif
         if (zaddr != cv_zaddr_log || !cv_zlogged) {
             lg("CANVAS: game depth %010llx (%u bytes, %s Z) -> depth_near + depth_mbs\n", (unsigned long long)zaddr, zbytes,
                zrev ? "reversed" : "normal");

@@ -575,6 +575,27 @@ static gvw_cfg_t g_gvwc;
 // without an mv= pin of its own (the default search, as if listed in gv_wide without tokens). Only these titles get the
 // resumable scan walk (review N1 of gvwalk: every other title walks a scan frame exactly as before)
 static int g_mvsearch = 0;
+// gv_scan (gv.h): searched because /data/bb_probe/gv_scan lists the title (mv_fg and gv_wide do not); its bounds
+// (min= minutes of search, cpu= ms of scan walk) and whether depth_mbs may read the game's depth (depth_fg lists it)
+static int g_gvscan = 0, g_scan_mbs = 1;
+static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
+#define GVS_STATUS_US 120000000u   // gv_scan: one status line in the journal per 2 min of search
+static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
+static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
+static uint64_t g_scan_act_us = 0, g_scan_t_last = 0, g_scan_t_status = 0;   // IO thread: search time (not idle / gated)
+static uint64_t g_scan_cpu_us = 0, g_scan_walk_seen = 0;   // IO thread: walk time while no target was trusted (budget)
+// SUMMARY lines of a searched title (g_mvsearch, IO thread): one per session when the vectors are confirmed and one when
+// the search gives up, with every candidate tried (decodes, failures by the canvas' reason)
+static uint64_t g_sum_t_game0 = 0;                         // the first scan that saw a game frame
+static volatile uint64_t g_sum_t_trust = 0;                // gv_mvfg_trusted said yes (canvas thread)
+static volatile uint32_t g_mv_why = 0;                     // gv_mvfg_fail_why -> gv_mvfg_invalid
+static volatile int g_mv_cvoff = 0;                        // the canvas turned game vectors off for the session
+static const char *g_sum_gaveup = "every decode of every candidate failed the canvas check";
+static uint32_t g_sum_cmax = 0; static int g_sum_said = 0;  // most 16_16 candidates of a scan; 1 FOUND, 2 NONE written
+#define GVS_N 8
+static struct { uint64_t base; uint32_t num, w, h; int score, unk; uint32_t tried, nh, why[4]; } g_sum[GVS_N];
+static uint32_t g_sum_n = 0;
+static volatile int g_sum_found_req = 0;                   // gvc_confirm: the velocity target was confirmed (FOUND)
 #define MVW_N 8
 static struct { uint64_t base; int hyp; } g_mvw[MVW_N];   // IO thread: current decode per address
 static volatile uint64_t g_mvw_next_req = 0;             // gv_mvfg_invalid -> mvfg_pick: next decode of this address
@@ -1142,6 +1163,31 @@ static int mvw_load(int dflt)
     return 1;
 }
 
+// gv_scan (gv.h): 1 = /data/bb_probe/gv_scan lists the title (or '*', or a CUSA of its family); tokens anywhere in the
+// file: min=<1..120> minutes of search, cpu=<100..60000> ms of scan-walk CPU before the search gives up
+static int scan_load(void)
+{
+    int s = list_has_title(GV_DIR "/gv_scan", NULL, NULL, 1, NULL);
+    if (s == 0) klog("[bb_probe] gv_scan file present, title %s not listed: no scan mode\n", g_title);
+    if (s != 1) return 0;
+    char b[256];
+    int fd = sceKernelOpen(GV_DIR "/gv_scan", 0, 0);
+    long n = fd >= 0 ? (long)sceKernelRead(fd, b, sizeof(b) - 1) : 0;
+    if (fd >= 0) sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    for (const char *p = b; *p; p++) {
+        if (p != b && p[-1] != ' ' && p[-1] != ',' && p[-1] != '\t' && p[-1] != '\r' && p[-1] != '\n') continue;
+        int mn = !strncmp(p, "min=", 4), cp = !strncmp(p, "cpu=", 4);
+        if (!mn && !cp) continue;
+        uint32_t v = 0, k = 0;
+        for (const char *q = p + 4; *q >= '0' && *q <= '9' && k < 6u; q++, k++) v = v * 10u + (uint32_t)(*q - '0');
+        if (mn && k && v >= 1u && v <= 120u) g_scan_min = v;
+        if (cp && k && v >= 100u && v <= 60000u) g_scan_cpu_ms = v;
+    }
+    return 1;
+}
+
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
@@ -1161,16 +1207,27 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     if (mvfg == 0) klog("[bb_probe] mv_fg file present, title %s not listed: FG without game vectors\n", g_title);
     // the default search (gvprod): listed in mv_fg without an mv= pin of its own = listed in gv_wide without tokens
     int dflt = mvfg == 1 && !mvfg_own_pin(GV_DIR "/mv_fg", mfam);
-    int wide = mvw_load(dflt);   // gv_wide also arms mv_fg (and with it depth_fg), except with 'diag' (scanner + log only)
-    if (!wide && dflt) {
+    // gv_scan (gv.h): the same search for a title mv_fg does not list, with bounds; gv_wide listing it decides instead
+    int scan = mvfg != 1 && scan_load();
+    int wide = mvw_load(dflt || scan);   // gv_wide also arms mv_fg (and with it depth_fg), except with 'diag' (scanner + log only)
+    if (wide) scan = 0;
+    if (!wide && (dflt || scan)) {
         memset(&g_gvwc, 0, sizeof(g_gvwc));
         mvw_profile_load();
         wide = 1;
-        klog("[bb_probe] gv_wide: title %s searched by default (listed in mv_fg without an mv= pin: wide targets used, "
-             "decode hypotheses, profile %s, walk 10 ms; pin mv=<address> in mv_fg for the standard gate)\n", g_title,
-             g_gvwc.prof ? "accepted 16_16" : "none");
+        if (scan)
+            klog("[bb_probe] gv_scan: title %s searched (scan mode: wide targets, decode hypotheses, profile %s, walk 10 ms; "
+                 "gives up after %u min of search or %u ms of walk CPU; depth_mbs %s until vectors are trusted)\n", g_title,
+                 g_gvwc.prof ? "accepted 16_16" : "none", g_scan_min, g_scan_cpu_ms,
+                 zfg == 1 ? "with the game depth (depth_fg lists the title)" : "without the game depth");
+        else
+            klog("[bb_probe] gv_wide: title %s searched by default (listed in mv_fg without an mv= pin: wide targets used, "
+                 "decode hypotheses, profile %s, walk 10 ms; pin mv=<address> in mv_fg for the standard gate)\n", g_title,
+                 g_gvwc.prof ? "accepted 16_16" : "none");
     }
     int wide_fg = wide && !g_gvwc.diag;
+    g_gvscan = scan;
+    g_scan_mbs = !scan || zfg == 1;
     if (diag != 1 && zfg != 1 && mvfg != 1 && !wide) return 0;
     g_probe_diag = diag == 1;
     g_mvfg = mvfg == 1 || wide_fg;
@@ -1597,6 +1654,7 @@ void gv_frame_end(void)
                    wn ? wsum / wn : 0u, R.walk_us_max, R.wd_hits);
             }
             if ((R.mode & PM4_FULL) && g_scan_state == 1) {
+                if (g_mvsearch) __atomic_add_fetch(&g_scan_walk_us, (uint64_t)R.pf.us, __ATOMIC_RELAXED);   // gv_scan budget
                 if (R.incomplete && !R.pf.abort) R.pf.abort = 99;   // contended / partial
                 R.pf.mem_calls = g_mc_calls - R.m0_calls; R.pf.mem_q = g_mq - R.m0_q;   // this frame's memory checks
                 R.pf.mem_gap = g_mq_gap - R.m0_gap; R.pf.mem_us = (uint32_t)(g_mq_us - R.m0_us);
@@ -2273,6 +2331,22 @@ static int mvw_banned(uint64_t base, uint64_t now)
     for (int i = 0; i < MVFG_BAN_N; i++) ban |= g_mvban[i].base == base && now < g_mvban[i].until;
     return ban;
 }
+// SUMMARY (IO thread): the candidates of this session, decodes tried and failures by reason
+static int gvs_slot(uint64_t base)
+{
+    for (uint32_t i = 0; i < g_sum_n; i++) if (g_sum[i].base == base) return (int)i;
+    if (g_sum_n >= GVS_N) return -1;
+    memset(&g_sum[g_sum_n], 0, sizeof(g_sum[0]));
+    g_sum[g_sum_n].base = base;
+    return (int)g_sum_n++;
+}
+static void gvs_try(uint64_t base, uint32_t num, uint32_t w, uint32_t h, int score, int unk, int nh)
+{
+    int i = gvs_slot(base);
+    if (i < 0) return;
+    g_sum[i].num = num; g_sum[i].w = w; g_sum[i].h = h; g_sum[i].score = score; g_sum[i].unk = unk;
+    g_sum[i].tried++; g_sum[i].nh = (uint32_t)nh;
+}
 // 1 = a wide target is cached (V.wide), 0 = none (FG without game vectors)
 static int mvfg_pick_wide(uint64_t now)
 {
@@ -2370,6 +2444,7 @@ static int mvfg_pick_wide(uint64_t now)
         V.want_scan = 0;
         g_mvfg_only_banned = 0;
         g_gvc_vscore = c->score; g_gvc_vtok = c->tok;   // gvcache: written with the confirmed decode
+        if (!same) gvs_try(c->base, c->d.num, c->w, c->h, c->score, !c->wdraws, nh);
         if (!same)
             gvw_note("TRY %010llx 16_16 %s %ux%u decode %d/%d '%s' (ax %.5g ay %.5g bx %.4g by %.4g), score %d, writer %s\n",
                      (unsigned long long)c->base, pm4_num_name(c->d.num), c->w, c->h, hi + 1, nh, h[hi].name,
@@ -2396,6 +2471,11 @@ static void mvw_invalid(void)
     memcpy(name, V.dec.name, sizeof(name));
     name[sizeof(name) - 1u] = 0;
     if ((g0 & 1u) || __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != g0) strcpy(name, "?");
+    {   // SUMMARY: this decode's failure by the canvas' reason (gv_mvfg_fail_why; 0 = not said)
+        uint32_t why = __atomic_exchange_n(&g_mv_why, 0u, __ATOMIC_ACQ_REL) & 0xffu;
+        int i = g_mvsearch ? gvs_slot(a) : -1;
+        if (i >= 0) g_sum[i].why[why < 4u ? why : 0u]++;
+    }
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
@@ -2708,6 +2788,7 @@ static void probe_scan(void)
         lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,
            f->badpkt, f->bad_hdr, f->bad_at_dw);
     if (f->draws >= GVW_GAME_DRAWS) g_gvc_game_n++;   // a game frame (NP11: a 36-draw menu counted as one)
+    if (f->draws >= GVW_GAME_DRAWS && !g_sum_t_game0) g_sum_t_game0 = sceKernelGetProcessTime();   // SUMMARY
     if (f->draws < 16u && P.retries < 4u) {
         P.retries++;
         lg("GVP scan %u saw only %u draws in %u submit calls: the walker missed most of the frame (see GVP submits); "
@@ -2717,6 +2798,7 @@ static void probe_scan(void)
     }
     P.retries = 0;
     if (g_mv || g_mvfg || g_gvwide) mv_collect(f);
+    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
     if (g_gvwide) mvw_scan_log(f);
     if (g_mvfg) mvfg_pick();
     int bz = -1, bd = -1;
@@ -2954,7 +3036,8 @@ static void probe_tick(void)
             }
         }
     }
-    if (!P.active && g_scan_state == 0 && (g_probe_diag || !g_probe_idle)) {
+    // gv_scan: no scans while main gates them (FG inert / off, canvas stopped) or after the search gave up
+    if (!P.active && g_scan_state == 0 && (g_probe_diag || (!g_probe_idle && !g_scan_done && !(g_gvscan && g_scan_blocked)))) {
         // diagnostics: a table every 10 s. depth_fg alone: scan until a target is found (every 2 s, then the doubling
         // pause of probe_pause_us), then only on request (invalid depth, at most every 10 s) or every 120 s (one full
         // walk of a frame, ~7-10 ms CPU). mv_fg: the same until the velocity target is cached too
@@ -3251,6 +3334,7 @@ static void gvc_load(void)
         lg("gvcache: the velocity search gave up in %u sessions of title %s ver %s: no game vectors (delete %s to try "
            "again)\n", GC.vfails, g_title, g_appver, GC.path);
         gvw_note("GIVE UP from gvcache: vfails %u\n", GC.vfails);
+        g_sum_gaveup = "gvcache: the search gave up in earlier sessions (vfails; delete the gvcache file to search again)";
     }
     lg("gvcache loaded %s: title %s ver %s, velocity %s%s%s%s, depth %s, fails %u/%u\n", GC.path, g_title, g_appver,
        GC.v.ok ? "yes" : "no", GC.v.ok && GC.v.dec ? " (gv_wide decode '" : "", GC.v.ok && GC.v.dec ? GC.v.dname : "",
@@ -3406,6 +3490,7 @@ static void gvc_confirm(void)
             if (GC.vfails) { GC.vfails = 0; dirty = 1; }
             gvw_note("CONFIRMED velocity %010llx%s%s%s, stored in gvcache\n", (unsigned long long)e.addr,
                      e.dec ? " decode '" : "", e.dec ? e.dname : "", e.dec ? "'" : "");
+            if (g_mvsearch) g_sum_found_req = 1;   // the FOUND SUMMARY (gvs_tick)
             if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile ||
                 GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0))
                 dirty = 1;
@@ -3444,7 +3529,7 @@ static void gvc_tick(uint64_t now)
     if (req & GVC_REQ_Z_UNREADABLE) gvc_unreadable(now, 1);
     if (req & GVC_REQ_V_GIVEUP) { GC.vfails++; gvc_store("velocity search gave up"); }
     gvc_confirm();
-    if (g_probe_idle || !GC.file) return;
+    if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
     if (g_mvfg && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
 }
@@ -3499,10 +3584,12 @@ static void gvw_flush(void)
     if (o) fclose(o);
 }
 
+static void gvs_tick(uint64_t now);   // below: SUMMARY lines of a searched title, gv_scan bounds
 void gv_io_tick(void)
 {
     if (g_probe) {
         if (g_live) { probe_tick(); gvc_tick(sceKernelGetProcessTime()); }
+        if (g_live && g_mvsearch) gvs_tick(sceKernelGetProcessTime());
         gvw_flush();
         return;
     }
@@ -3700,7 +3787,7 @@ int gv_zfg_on(void) { return g_zfg; }
 // depth). The GPU range is re-checked every 60 frames and whenever the address changes.
 int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen)
 {
-    if (!g_zfg) return 0;
+    if (!g_zfg || g_scan_done) return 0;   // gv_scan gave up: no depth read either
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
     if ((g0 & 1u) || !Z.ok) return 0;
     pm4_desc_t d = Z.d; uint64_t a = Z.addr; uint32_t w = Z.w, h = Z.h; int rev = Z.zrev;
@@ -3747,9 +3834,14 @@ int gv_mvfg_trusted(uint32_t gen)
     uint32_t good = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE);
     if (gen != g_tr_gen) { g_tr_gen = gen; g_tr_good0 = good; g_tr_ok = 0; }
     if (g_tr_ok) return 1;
-    if (V.seeded || mv_profile_known()) { g_tr_ok = 1; return 1; }   // measured profile / confirmed in a session before
+    if (V.seeded || mv_profile_known()) {   // measured profile / confirmed in a session before
+        g_tr_ok = 1;
+        if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();
+        return 1;
+    }
     if (good - g_tr_good0 >= GV_TRUST_GOOD) {
         g_tr_ok = 1;
+        if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();
         lg("GVM game vectors %010llx confirmed in the shadow (%u good checks): they make the middle frame from now\n",
            (unsigned long long)V.addr, good - g_tr_good0);
         gvw_note("TRUSTED %010llx after %u good checks in the shadow: vectors make the middle frame\n",
@@ -3772,6 +3864,120 @@ void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t b
 }
 void gv_mvfg_good(void) { if (g_mvfg) __atomic_add_fetch(&g_gvc_vgood, 1u, __ATOMIC_RELAXED); }
 void gv_zfg_good(void) { if (g_zfg) __atomic_add_fetch(&g_gvc_zgood, 1u, __ATOMIC_RELAXED); }
+
+// ---- gv_scan and the SUMMARY lines (gv.h GV_HAS_SCAN)
+// 0 = depth_mbs must not use the game's depth (a title armed by gv_scan only): the middle frame stays the one without
+// flags until the vectors are trusted (the mv orders do not run depth_mbs at all)
+int gv_zfg_mbs(void) { return g_scan_mbs; }
+// canvas thread, right before gv_mvfg_invalid(_gen): why the checks failed (gv.h); 0x100 = vectors off for the session
+void gv_mvfg_fail_why(uint32_t why)
+{
+    if (why & 0x100u) g_mv_cvoff = 1;
+    __atomic_store_n(&g_mv_why, why, __ATOMIC_RELEASE);
+}
+// main.c IO thread: 1 = FG inert / off or the canvas stopped: a gv_scan title makes no new scan, its search time stops
+void gv_scan_gate(int blocked)
+{
+    blocked = blocked != 0;
+    if (blocked == g_scan_blocked) return;
+    g_scan_blocked = blocked;
+    if (g_gvscan) lg("GVS scans %s\n", blocked ? "gated: FG inert / off or the canvas stopped (search time not counted)"
+                                             : "allowed again");
+}
+static double gvs_s(uint64_t us) { return (double)us / 1e6; }
+// a velocity target is trusted now (the canvas' gv_mvfg_trusted said yes for the current generation)
+static int gvs_trusted_now(void)
+{
+    return V.ok && g_tr_ok && g_tr_gen == __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+}
+static void gvs_cost(uint64_t now)
+{
+    uint64_t search = g_gvscan ? g_scan_act_us : g_sum_t_game0 && now > g_sum_t_game0 ? now - g_sum_t_game0 : 0;
+    gvw_note("SUMMARY cost: search %.0f s, walk CPU %.2f s (%.2f s untrusted), scans %u (game %u), depth %s, 16_16 seen %u, "
+             "tried %u\n", gvs_s(search), gvs_s(__atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)),
+             gvs_s(g_gvscan ? g_scan_cpu_us : __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)), P.scans,
+             __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE), Z.ok || ZC.ok ? "yes" : "no", g_sum_cmax, g_sum_n);
+}
+static void gvs_cands(void)
+{
+    for (uint32_t i = 0; i < g_sum_n; i++) {
+        const uint32_t *y = g_sum[i].why;
+        char sc[24];
+        if (g_sum[i].score < 0) snprintf(sc, sizeof(sc), "from gvcache");
+        else snprintf(sc, sizeof(sc), "score %d", g_sum[i].score);
+        gvw_note("SUMMARY cand %010llx 16_16 %s %ux%u %s, writer %s: decodes tried %u of %u, failed %u (checks %u, moving %u, "
+                 "zero %u, other %u)\n", (unsigned long long)g_sum[i].base, pm4_num_name(g_sum[i].num), g_sum[i].w,
+                 g_sum[i].h, sc, g_sum[i].unk ? "unknown" : "known", g_sum[i].tried, g_sum[i].nh,
+                 y[0] + y[1] + y[2] + y[3], y[1], y[2], y[3], y[0]);
+    }
+}
+// IO thread (gvs_tick after gvc_confirm): the velocity target was confirmed by the canvas (stored in gvcache): once per session
+static void gvs_found(void)
+{
+    if (g_sum_said & 1) return;
+    g_sum_said |= 1;
+    uint64_t now = sceKernelGetProcessTime(), tt = g_sum_t_trust ? g_sum_t_trust : now;
+    char ts[64];
+    if (V.seeded) snprintf(ts, sizeof(ts), "from gvcache (confirmed in an earlier session)");
+    else if (g_sum_t_game0 && tt >= g_sum_t_game0)
+        snprintf(ts, sizeof(ts), "trusted %.1f s after the first game scan", gvs_s(tt - g_sum_t_game0));
+    else snprintf(ts, sizeof(ts), "trusted before any game scan");
+    gvw_note("SUMMARY %s ver %s FOUND %010llx '%s' %s (at %.1f s)\n", g_title, g_appver, (unsigned long long)V.addr,
+             V.wide ? V.dec.name : "standard", ts, gvs_s(tt));
+    gvs_cost(now);
+    gvs_cands();
+}
+// IO thread (probe_tick) for every searched title: the give-up SUMMARY; gv_scan titles: search time, CPU budget, status
+// line every GVS_STATUS_US of search, and after a give-up no scans and no targets for the rest of the session
+static void gvs_tick(uint64_t now)
+{
+    if (g_sum_found_req) { g_sum_found_req = 0; gvs_found(); }
+    if (g_sum_said & 2) return;
+    const char *why = NULL;
+    char wb[96];
+    if (g_gvscan && !g_scan_done) {
+        int tnow = gvs_trusted_now();
+        uint64_t dt = g_scan_t_last && now > g_scan_t_last ? now - g_scan_t_last : 0;
+        uint64_t w = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
+        g_scan_t_last = now;
+        if (!tnow && !g_probe_idle && !g_scan_blocked) g_scan_act_us += dt;
+        if (!tnow && w > g_scan_walk_seen) g_scan_cpu_us += w - g_scan_walk_seen;
+        g_scan_walk_seen = w;
+        if (!tnow && g_scan_act_us >= (uint64_t)g_scan_min * 60000000u) {
+            snprintf(wb, sizeof(wb), "no trusted vectors after %u min of search (%s)", g_scan_min,
+                     V.ok ? "a candidate was still in the check" : "no candidate in the check");
+            why = wb;
+        } else if (!tnow && g_scan_cpu_us >= (uint64_t)g_scan_cpu_ms * 1000u) {
+            snprintf(wb, sizeof(wb), "scan-walk CPU budget %u ms used without trusted vectors", g_scan_cpu_ms);
+            why = wb;
+        } else if (!tnow && g_scan_act_us >= g_scan_t_status + GVS_STATUS_US) {
+            g_scan_t_status = g_scan_act_us;
+            char st[48];
+            if (V.ok) snprintf(st, sizeof(st), "testing %010llx '%s'", (unsigned long long)V.addr, V.wide ? V.dec.name : "std");
+            else snprintf(st, sizeof(st), "no candidate in the check");
+            gvw_note("SCAN status: search %.0f s of %u min, walk CPU %.2f of %.1f s, scans %u (game %u), %u tried, %s\n",
+                     gvs_s(g_scan_act_us), g_scan_min, gvs_s(g_scan_cpu_us), (double)g_scan_cpu_ms / 1000.0, P.scans,
+                     __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE), g_sum_n, st);
+        }
+    }
+    if (!why && g_mvw_gaveup) why = g_sum_gaveup;
+    if (!why && g_mv_cvoff) why = "the canvas turned game vectors off after repeated failed checks";
+    if (!why) return;
+    g_sum_said |= 2;
+    gvw_note("SUMMARY %s ver %s NONE: %s\n", g_title, g_appver, why);
+    gvs_cost(now);
+    gvs_cands();
+    if (!g_gvscan) return;
+    g_scan_done = 1;   // gv_*_target return 0 from now, gvcache seeds nothing, probe_tick schedules no scan
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.ok = 0;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    Z.ok = 0;
+    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    ZC.ok = 0;
+    lg("GVS gv_scan: the search is over (%s): no scans, no game depth or vectors for the rest of this session\n", why);
+}
 
 // gv_mvfg_target for a wide target (V copied under the gen protocol by the caller)
 static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale, pm4_desc_t d,
@@ -3802,7 +4008,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
 // GPU-readable (the canvas runs its own flow). The GPU range is re-checked every 60 frames and on a new address.
 int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale)
 {
-    if (!g_mvfg) return 0;
+    if (!g_mvfg || g_scan_done) return 0;
     if (g_gvwide) g_mvw_cur = 0;
     uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
     if ((g0 & 1u) || !V.ok) return 0;
