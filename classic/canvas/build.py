@@ -487,6 +487,9 @@ def build(args):
         # speed3: the pcnet passes take the other schedule when it gives the pass more waves per SIMD (VGPR
         # granule 4, 256 per lane: pc_out 56 -> 48 VGPRs = 4 -> 5 waves); same instructions, only their order
         best=step['name'].startswith('pc_') or step['name']=='gmv_resolve'
+        # waves per SIMD: VGPRs (granule 4, 256) and SGPRs (512 per SIMD, resources() allocates one spare granule of 8);
+        # a tie keeps the first schedule of 'order'
+        waves=lambda v,s_:min(10,256//((v+3)&~3),512//(((s_+7)//8+1)*8))
         pick=None
         for flags in order:
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
@@ -498,7 +501,7 @@ def build(args):
             if nv<=64 and scratch==0 and ns<=96:
                 if not best:
                     break
-                if pick is None or min(10,256//((nv+3)&~3))>min(10,256//((pick[1]+3)&~3)):
+                if pick is None or waves(nv,ns)>waves(pick[1],pick[3]):
                     pick=(flags,nv,scratch,ns,asm)
         if best and pick is not None:
             flags,nv,scratch,ns,asm=pick

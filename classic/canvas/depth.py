@@ -300,12 +300,12 @@ def f1q_sample(k, s, i, x, y, mode='compute'):
     """F1q: pixel offsets (ox, oy) inside quarter cell (x, y) where gmv_splat / gmv_splat_w / pc_vcopy read the game
     vector. Runtime flag gflags2.y != 0 (file /data/bb_probe/f1q, default on) and depth read this frame (zflags.x): the
     nearest of depth_near's 4 samples (1 | 3, 1 | 3) of the game's depth (the same texels and the same rule as
-    depth_near: reverse Z max, normal Z min, the first on a tie as torch argmax, a NaN sample never wins), recomputed
-    here so no index buffer is needed (the canvas pool sits at the boot reserve); else the cell centre (2, 2).
-    mode 'store' (gmv_splat / gmv_splat_w of a pcnet build, every lane of the wave active): also the 2-bit index of
-    the 16 cells i & ~15 .. i | 15 as one dword at the zidx V# (s['zidx'], table offset), OR-combined over the 16
-    lanes by ds_swizzle; mode 'load' (pc_vcopy): that index instead of the 4 depth texels (written by gmv_splat(_w)
-    earlier in the same frame, under the same flags). 32400 bytes, no depth read in pc_vcopy."""
+    depth_near: reverse Z max, normal Z min, the first on a tie as torch argmax, a NaN sample never wins); else the
+    cell centre (2, 2). mode 'compute' (builds without zidx): the 4 texels read here. mode 'load' (pcnet builds:
+    gmv_splat / gmv_splat_w / pc_vcopy): the 2-bit index depth_near stored this frame in the zidx buffer (s['zidx'],
+    V# table offset; 16 cells per dword, _f1q_store, only in mv frames) instead of the 4 depth texels. mode 'store'
+    (computes, then _f1q_store) is kept for a caller with every lane active; depth_near stores via _f1q_pick /
+    _f1q_store itself."""
     if not s.get('f1q'):
         return 2, 2
     g2 = k.desc(s['gtable'] + 128)
