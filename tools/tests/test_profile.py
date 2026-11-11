@@ -57,14 +57,25 @@ static uint64_t tnow = 1000000;
 uint64_t prof_now(void) { return tnow; }
 int prof_flag_read(char *b, int cap) { (void)b; (void)cap; return -1; }
 static FILE *fo;
-int prof_open_file(const char *path, const char *old) { (void)path; (void)old; fo = fopen("@OUT@", "wb"); return fo ? 3 : -1; }
-int prof_write(int fd, const void *p, size_t n) { (void)fd; return (int)fwrite(p, 1, n, fo); }
-void prof_close(int fd) { (void)fd; fclose(fo); fo = 0; }
+static const char *out_path = "@OUT@";
+static uint32_t wr_calls = 0, wr_non16k = 0;
+static size_t wr_bytes = 0;
+int prof_open_file(const char *path, const char *old) { (void)path; (void)old; fo = fopen(out_path, "wb"); return fo ? 3 : -1; }
+int prof_write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    wr_calls++;
+    if (n != 16384u) wr_non16k++;
+    wr_bytes += n;
+    return (int)fwrite(p, 1, n, fo);
+}
+void prof_close(int fd) { (void)fd; if (fo) fclose(fo); fo = 0; }
 void prof_host_mid(void) {}   /* link stub for d8b45d0 baseline */
 
 #define BASE 0x0880000000ull
 static uint8_t *mem;
 static size_t rd_max = 0;
+static uint32_t rd_cost_us = 0;
 static int p1_guard = 0;
 static void *p1_prev = 0;
 static size_t p1_prev_sz = 0;
@@ -74,6 +85,7 @@ static int rd(const void *p, size_t n)
 {
     uint64_t a = (uint64_t)(uintptr_t)p;
     if (n > rd_max) rd_max = n;
+    if (rd_cost_us) tnow += rd_cost_us;
     if (p1_guard) {
         ASSERT(n <= 16384u);
         if (p1_prev) {
@@ -203,6 +215,38 @@ static void test_p1_stage_only(void)
     host_readwrite((void *)(uintptr_t)m0, 64u << 10);
 }
 
+/* AUTH1 P2: 16 KB write buffer, g_tdone + block index progression, <= 6 ms unified tick budget incl. targets */
+static void test_p2_wbuf_and_budget(void)
+{
+    out_path = "@OUT@.p2";
+    g_pst8 = 0; g_pfd = -1; g_pbytes = 0; g_popen_t = 0;
+    g_round = 0; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0;
+    memset(g_pseen, 0, sizeof(g_pseen));
+    g_ptgn = 0;
+    prof_target(VEL, 1920u * 1088u * 4u, "16_16 FLOAT 1920x1080 t0");
+    prof_target(VEL + (4u << 20), 1920u * 1088u * 4u, "16_16 FLOAT 1920x1080 t1");
+    wr_calls = 0; wr_non16k = 0; wr_bytes = 0;
+    rd_cost_us = 450u;   /* 0.45 ms per slice/block read: 64 target blocks + 41 IBs/tables = ~48 ms total */
+    uint64_t max_tick_us = 0;
+    int ticks = 0;
+    for (; ticks < 80 && g_round < 1u; ticks++) {
+        frame();
+        uint64_t t_in = tnow;
+        prof_io_tick("CUSA99999", "01.00", tnow);
+        uint64_t dt = tnow - t_in;
+        if (dt > max_tick_us) max_tick_us = dt;
+        tnow += 20000;
+    }
+    rd_cost_us = 0;
+    ASSERT(g_round == 1u);
+    ASSERT(max_tick_us <= 6000u);   /* shared <= 4-6 ms budget obeyed across DCB, IB/tables, and targets */
+    ASSERT(ticks >= 8);             /* 64 target blocks + 41 IB/tables split across multiple ticks */
+    prof_end("p2 end");
+    ASSERT(wr_calls <= 16u && wr_non16k <= 1u);
+    printf("AUTH1-P2 wbuf calls=%u (non16k=%u, bytes=%zu), max_tick=%llu us across %d ticks\n",
+           wr_calls, wr_non16k, wr_bytes, (unsigned long long)max_tick_us, ticks);
+}
+
 int main(void)
 {
     mem = (uint8_t *)VirtualAlloc((void *)(uintptr_t)BASE, 64u << 20, 0x3000, 0x04);
@@ -220,7 +264,9 @@ int main(void)
     for (; f < 400 && g_round < PROF_ROUNDS; f++) { frame(); prof_io_tick("CUSA99999", "01.00", tnow); tnow += 33333; }
     ASSERT(g_round == PROF_ROUNDS && g_parm == 0);
     ASSERT(rd_max <= 16384u);
-    printf("P1 3 rounds captured in %d frames, %u bytes, %u IBs / tables queued in the last round, contended %u\n", f, g_pbytes, g_pqn, g_pcont);
+    ASSERT(wr_calls <= 24u && wr_non16k <= 2u);   /* AUTH1 P2: ~228 KB coalesced into 16 KB writes */
+    printf("P1 3 rounds captured in %d frames, %u bytes, %u writes, %u IBs / tables queued in the last round, contended %u\n",
+           f, g_pbytes, wr_calls, g_pqn, g_pcont);
     /* contended submit is dropped, not waited for */
     g_plk = 1; uint32_t c0 = g_pcont; void *p = (void *)(uintptr_t)ent_a[0]; uint32_t sz = 4; prof_submit(1, &p, &sz);
     ASSERT(g_pcont == c0 + 1); g_plk = 0;
@@ -231,7 +277,8 @@ int main(void)
     g_round = PROF_ROUNDS; g_parm = 0;
     char s[256]; prof_stats(s, sizeof(s)); prof_text(s);
     prof_end("test end");
-    printf("AUTH1-P1 staging-only parse, <=16KB g_prd slices, mid-copy unmap cut OK; file closed\n");
+    test_p2_wbuf_and_budget();
+    printf("AUTH1-P1/P2 staging-only parse, 16KB write buffer, target resume & <=6ms budget OK; file closed\n");
     return 0;
 }
 """
@@ -323,6 +370,12 @@ def main() -> None:
     p1_cut = [c for c in pr["chunks"] if c["addr"] == 0x0883200000 and c["ndw"] == 8192]
     assert p1_cut and (p1_cut[0]["flags"] & 2), "mid-copy unmap must set PROF_F_CUT and preserve framing"
     check_p1_static()
+    pr2 = PR.parse(pathlib.Path(str(prof) + ".p2"))
+    assert not pr2["truncated"] and pr2["end"] and pr2["end"][1] == "p2 end"
+    p2_tgts = [c for c in pr2["chunks"] if c["kind"] == 3]
+    assert len(p2_tgts) == 64, len(p2_tgts)
+    assert {(c["call"], c["entry"]) for c in p2_tgts} == {(t, k) for t in (0, 1) for k in range(32)}
+    assert sum(1 for _, s in pr2["text"] if s.startswith("TARGET ")) == 2
     print("P2 parsed: 3 SUBMITS lists of 3 entries, DCB / IB / table / target chunks, P1 mid-unmap PROF_F_CUT valid")
     # Filter out the P1 synthetic DCB at 0x0883000000 before replaying round 0
     pr["chunks"] = [c for c in pr["chunks"] if c["addr"] < 0x0883000000]

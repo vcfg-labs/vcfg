@@ -105,16 +105,44 @@ static uint32_t g_pqn = 0, g_pqi = 0;
 static uint64_t g_pseen[2048];
 static struct { uint64_t a, bytes; char desc[112]; } g_ptg[PROF_TGT_N];
 static uint32_t g_ptgn = 0;
-static uint32_t g_round = 0, g_next = 0, g_rframe = ~0u, g_lastf = ~0u, g_tdone = 0;
+static uint32_t g_round = 0, g_next = 0, g_rframe = ~0u, g_lastf = ~0u, g_tdone = 0, g_tblk = 0;
 static uint32_t g_sh[0x400];          // SH register shadow of the parse (user-data pointers are often split in 2 writes)
 static uint32_t g_stage[4096];        // 16 KB staging
+static uint8_t g_wbuf[PROF_WBUF_SZ];  // 16 KB write buffer before sceKernelWrite
+static uint32_t g_wlen = 0;
+static uint64_t g_wflush_t = 0;
 
 void prof_set_readable(int (*fn)(const void *p, size_t n)) { g_prd = fn; }
 int prof_enabled(void) { return g_pon && g_pst8 != 2; }
 void prof_game_frame(uint32_t draws) { if (draws > g_pgame) g_pgame = draws; }
 
 static int prof_room(uint32_t n) { return g_pst8 == 1 && g_pbytes + n + 64u <= PROF_CAP; }
-static void prof_raw(const void *p, uint32_t n) { if (g_pfd >= 0 && n) { prof_write(g_pfd, p, n); g_pbytes += n; } }
+static void prof_flush(void)
+{
+    if (g_pfd >= 0 && g_wlen) prof_write(g_pfd, g_wbuf, g_wlen);
+    g_wlen = 0;
+}
+static void prof_raw(const void *p, uint32_t n)
+{
+    if (g_pfd < 0 || !n) return;
+    g_pbytes += n;
+    const uint8_t *s = (const uint8_t *)p;
+    while (n) {
+        if (!g_wlen && n >= PROF_WBUF_SZ) {
+            prof_write(g_pfd, s, PROF_WBUF_SZ);
+            s += PROF_WBUF_SZ;
+            n -= PROF_WBUF_SZ;
+            continue;
+        }
+        uint32_t m = PROF_WBUF_SZ - g_wlen;
+        if (m > n) m = n;
+        memcpy(g_wbuf + g_wlen, s, m);
+        g_wlen += m;
+        s += m;
+        n -= m;
+        if (g_wlen == PROF_WBUF_SZ) prof_flush();
+    }
+}
 static void prof_rec(uint32_t type, uint32_t len) { uint32_t h[2] = { type, len }; prof_raw(h, 8); }
 
 static void prof_text_t(uint32_t type, const char *s)
@@ -256,6 +284,7 @@ static void prof_end(const char *why)
     prof_text(s);
     g_pbytes = 0;   // room for the END record
     prof_text_t(PROF_R_END, why);
+    prof_flush();
     prof_close(g_pfd); g_pfd = -1; g_pst8 = 2; g_parm = 0;
 }
 
@@ -274,6 +303,7 @@ size_t prof_stats(char *out, size_t cap)
 void prof_io_tick(const char *title, const char *ver, uint64_t now)
 {
     if (!g_pon || g_pst8 == 2) return;
+    uint64_t t0 = prof_now();
     if (g_pst8 == 0) {
         if (!title || !title[0] || !strncmp(title, "UNKNOWN", 7)) return;
         if (!g_popen_t) g_popen_t = now;
@@ -291,14 +321,17 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         g_pfd = prof_open_file(path, old);
         if (g_pfd < 0) { g_pon = 0; g_pst8 = 2; return; }
         g_pst8 = 1;
+        g_wlen = 0;
+        g_wflush_t = now;
         prof_raw(PROF_MAGIC, 8);
         char t[160];
         snprintf(t, sizeof(t), "OPEN profile v1 title %s ver %s cap %u MB rounds %u", title, ver && ver[0] ? ver : "?",
                  PROF_CAP >> 20, PROF_ROUNDS);
         prof_text(t);
     }
+    if (g_wlen && now - g_wflush_t >= 1000000ull) { prof_flush(); g_wflush_t = now; }
     if (g_pbytes + (1u << 20) > PROF_CAP) { prof_end("cap reached"); return; }
-    if (g_round >= PROF_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); } return; }
+    if (g_round >= PROF_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); } return; }
     if (g_pgame < 64u || !g_prd) { g_parm = 0; return; }   // gameplay only (a game-size scan seen)
     g_parm = 1;
     // the latest published frame
@@ -309,9 +342,9 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
     if (n > PROF_MAXE) return;
     memcpy(e, g_pub.e, n * sizeof(prof_ent_t));
     if (__atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE) != s1 || !n) return;
-    if (fr == g_lastf) return;   // one entry per new frame
+    if (fr == g_lastf) return;   // one step per new frame
     g_lastf = fr;
-    if (g_next == 0 && g_pqn == 0) {   // a round starts: the entry list of this frame
+    if (g_next == 0 && g_pqn == 0 && g_tdone == 0 && g_tblk == 0) {   // a round starts: the entry list of this frame
         g_rframe = fr;
         uint32_t len = 16u + n * 16u;
         if (!prof_room(len)) { prof_end("cap reached"); return; }
@@ -322,33 +355,36 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         memset(g_sh, 0, sizeof(g_sh));
     }
     g_rframe = fr;
-    if (g_next < n) {   // one submit entry of this frame (each entry from the frame current when it is copied)
+    if (g_pqi == 0 && g_tdone == 0 && g_tblk == 0 && g_next < n) {   // one submit entry of this frame
+        if (prof_now() - t0 >= PROF_BUDGET_US) return;
         const prof_ent_t *x = &e[g_next];
         prof_copy(x->a, x->bytes / 4u, PROF_K_DCB, x->call, x->entry, 0);
         g_next++;
         return;
     }
-    uint64_t t0 = prof_now();
-    while (g_pqi < g_pqn && prof_now() - t0 < 8000u) {   // IBs and tables, <= 8 ms of this thread per tick
+    while (g_pqi < g_pqn && prof_now() - t0 < PROF_BUDGET_US) {   // IBs and tables within shared tick budget
         uint32_t i = g_pqi++;
         prof_copy(g_pq[i].a, g_pq[i].ndw, g_pq[i].kind, 0xFFFFu, 0xFFFFu, g_pq[i].depth);
     }
     if (g_pqi < g_pqn) return;
-    for (uint32_t t = g_tdone; t < g_ptgn; t++) {   // raw blocks of the candidate targets (this frame's contents)
-        char d[160];
-        snprintf(d, sizeof(d), "TARGET %010llx bytes %llu round %u: %s", (unsigned long long)g_ptg[t].a,
-                 (unsigned long long)g_ptg[t].bytes, g_round, g_ptg[t].desc);
-        prof_text(d);
-        for (uint32_t k = 0; k < PROF_TGT_BLK; k++) {
-            uint64_t off = g_ptg[t].bytes / PROF_TGT_BLK * k;
-            off &= ~(uint64_t)(PROF_TGT_BB - 1u);
-            prof_copy(g_ptg[t].a + off, PROF_TGT_BB / 4u, PROF_K_TARGET, (uint16_t)t, (uint16_t)k, 0);
+    while (g_tdone < g_ptgn && prof_now() - t0 < PROF_BUDGET_US) {   // candidate target blocks within shared tick budget
+        uint32_t t = g_tdone, k = g_tblk++;
+        if (k == 0) {
+            char d[160];
+            snprintf(d, sizeof(d), "TARGET %010llx bytes %llu round %u: %s", (unsigned long long)g_ptg[t].a,
+                     (unsigned long long)g_ptg[t].bytes, g_round, g_ptg[t].desc);
+            prof_text(d);
         }
+        uint64_t off = g_ptg[t].bytes / PROF_TGT_BLK * k;
+        off &= ~(uint64_t)(PROF_TGT_BB - 1u);
+        prof_copy(g_ptg[t].a + off, PROF_TGT_BB / 4u, PROF_K_TARGET, (uint16_t)t, (uint16_t)k, 0);
+        if (g_tblk >= PROF_TGT_BLK) { g_tdone++; g_tblk = 0; }
     }
+    if (g_tdone < g_ptgn) return;
     char s[96];
     snprintf(s, sizeof(s), "ROUND %u done: %u entries, %u IBs / tables, %u targets, %u bytes so far", g_round, n, g_pqn,
              g_ptgn, g_pbytes);
     prof_text(s);
-    g_round++; g_next = 0; g_pqn = 0; g_pqi = 0;
-    if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); }
+    g_round++; g_next = 0; g_pqn = 0; g_pqi = 0; g_tdone = 0; g_tblk = 0;
+    if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); }
 }

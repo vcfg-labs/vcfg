@@ -21,9 +21,11 @@
 #define PROF_MAXP    768u          // IBs / descriptor tables queued per round (deduplicated)
 #define PROF_TBL_DW  128u          // dwords copied per descriptor table (as pm4scan reads)
 #define PROF_IB_MAX  (1u << 20)    // dwords: larger IBs are cut (flag 2)
-#define PROF_TGT_N   16u           // candidate targets sampled
-#define PROF_TGT_BLK 32u           // raw blocks per target
-#define PROF_TGT_BB  2048u         // bytes per block
+#define PROF_TGT_N      16u        // candidate targets sampled
+#define PROF_TGT_BLK    32u        // raw blocks per target
+#define PROF_TGT_BB     2048u      // bytes per block
+#define PROF_WBUF_SZ    16384u     // write buffer before sceKernelWrite
+#define PROF_BUDGET_US  5000u      // total IO-thread budget per tick (<= 5 ms, incl. targets)
 
 enum { PROF_R_TEXT = 1, PROF_R_SUBMITS = 2, PROF_R_CHUNK = 3, PROF_R_END = 4 };
 enum { PROF_K_DCB = 0, PROF_K_IB = 1, PROF_K_TABLE = 2, PROF_K_TARGET = 3 };
