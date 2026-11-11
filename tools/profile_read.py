@@ -158,10 +158,10 @@ def print_pairs(pr: dict) -> None:
               f"gpu {s['gpu_ms'][0]:.3f} + {s['gpu_ms'][1]:.3f} ms")
 
 
-def fit_mv(pr: dict) -> None:
+def fit_mv(pr: dict, scenes: list | None = None) -> None:
     m = mvfit()
     title = next((s.split()[4] for _, s in pr["text"] if s.startswith("OPEN profile")), "CUSA?????")
-    grids, res = m.fit_all(pr)
+    grids, res = m.fit_all(pr, scenes)
     nv = [int(g["valid"].sum()) for g in grids]
     print(f"--- fit-mv: {len(grids)} pairs with colour, reference-flow cells per pair {nv}")
     if not res:
@@ -374,6 +374,7 @@ def main() -> None:
     ap.add_argument("--dump")
     ap.add_argument("--pairs")
     ap.add_argument("--fit-mv", action="store_true")
+    ap.add_argument("--with-pairs", help="pairs-<CUSA>-<ver>.bin: reference flow of --fit-mv from its full scenes")
     ap.add_argument("--scenes")
     a = ap.parse_args()
     pr = parse(pathlib.Path(a.profile))
@@ -382,7 +383,7 @@ def main() -> None:
     if a.pairs:
         dump_pairs(pr, pathlib.Path(a.pairs))
     if a.fit_mv:
-        fit_mv(pr)
+        fit_mv(pr, parse(pathlib.Path(a.with_pairs))["scenes"] if a.with_pairs else None)
     if a.scenes:
         np = __import__("numpy")
         d = pathlib.Path(a.scenes)

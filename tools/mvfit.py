@@ -224,15 +224,29 @@ def canon(a: float, disp: int, tgt: int, axis: str) -> str:
     return f"{a:.4g}"
 
 
-def pair_grids(pr: dict) -> list[dict]:
-    """Per pair: luma, reference flow (display px), cell size."""
+def scene_luma_grid(sc: dict, i: int, gw: int, gh: int) -> np.ndarray:
+    """box mean of a full-resolution scene's Y plane over each grid cell (no aliasing, unlike the point-sampled grid)"""
+    w, h = sc["w"], sc["h"]
+    y = np.frombuffer(sc["planes"][i][0], np.uint8).reshape(h, w).astype(np.float32)
+    cw, ch = w // gw, h // gh
+    return y[:gh * ch, :gw * cw].reshape(gh, ch, gw, cw).mean((1, 3))
+
+
+def pair_grids(pr: dict, scenes: list | None = None) -> list[dict]:
+    """Per pair: luma, reference flow (display px), cell size. scenes (pairs_full, same frames): the reference flow comes
+    from the box-averaged full-resolution luma instead of the point-sampled colour grid (fine textures alias there)."""
     out = []
+    by = {s["frames"]: s for s in (scenes or [])}
     for p in pr["pairs"]:
         col = next((c for c in p["caps"] if c["kind"] == K_COLOUR and c["emitted"] == 3), None)
         if col is None:
             continue
         y0, y1 = luma(col["data"][0]), luma(col["data"][1])
-        fx, fy, valid = ref_flow(y0, y1)
+        sc = by.get((p["frame0"], p["frame1"]))
+        if sc is not None and sc["w"] == p["disp_w"] and sc["h"] == p["disp_h"]:
+            fx, fy, valid = ref_flow(scene_luma_grid(sc, 0, p["gw"], p["gh"]), scene_luma_grid(sc, 1, p["gw"], p["gh"]))
+        else:
+            fx, fy, valid = ref_flow(y0, y1)
         sx, sy = p["disp_w"] / p["gw"], p["disp_h"] / p["gh"]
         out.append({"pair": p, "y0": y0, "y1": y1, "fx": fx * sx, "fy": fy * sy, "valid": valid, "sx": sx, "sy": sy})
     return out
@@ -312,8 +326,8 @@ def fit_candidate(grids: list[dict], key, seed: int = 1) -> list[dict]:
     return res
 
 
-def fit_all(pr: dict) -> tuple[list[dict], list[tuple]]:
-    grids = pair_grids(pr)
+def fit_all(pr: dict, scenes: list | None = None) -> tuple[list[dict], list[tuple]]:
+    grids = pair_grids(pr, scenes)
     keys = []
     for p in pr["pairs"]:
         for c in p["caps"]:

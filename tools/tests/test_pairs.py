@@ -444,13 +444,40 @@ def part_d() -> None:
     print("D gv.c hooks:\n  " + "\n  ".join(h.strip() for h in hooks))
     assert len(hooks) == 5, hooks
     d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", BASE, "--", "classic/shaders", "classic/canvas",
-                        "classic/source/shaders.h", "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
+                        "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
                         "classic/source/canvas_live.h", "classic/source/net_shaders.h", "classic/source/netpool.h"],
                        capture_output=True, text=True, check=True).stdout.strip()
     assert d == "", d
     m = (SRC / "main.c").read_text(encoding="utf-8")
-    assert m.count("gv_pairs_set_pcopy(") == 1
-    print(f"D no shader / canvas / pool file changed against {BASE}; main.c: one gv_pairs_set_pcopy call")
+    assert m.count("gv_pairs_set_pcopy(") == 1 and m.count("gv_pairs_set_pool(") == 1
+    # pairs3: shaders.h may differ from the base ONLY in the gvc8 array (regenerated from the committed gvc8.ll: the
+    # shipped one predated mode 4, so every raw velocity capture of 6fcfd661 stored nothing)
+    old = subprocess.run(["git", "-C", str(ROOT), "show", f"{BASE}:classic/source/shaders.h"], capture_output=True, text=True,
+                         check=True).stdout
+    new = (SRC / "shaders.h").read_text(encoding="utf-8")
+    arr = lambda t: dict(re.findall(r"static const uint32_t (\w+)_code\[\d*\]\s*=\s*\{([^}]*)\}", t))   # noqa: E731
+    ao, an = arr(old), arr(new)
+    changed = sorted(k for k in set(ao) | set(an) if ao.get(k) != an.get(k))
+    assert changed == ["gvc8"], changed
+    strip = lambda t: re.sub(r"static const uint32_t gvc8_code\[\d*\]\s*=\s*\{[^}]*\}", "", t)   # noqa: E731
+    assert strip(old) == strip(new)
+    # guard: the arrays the pairs rely on equal a fresh compile of their .ll (when the llc of config.json is there)
+    llc = pathlib.Path(CFG.get("llc_gfx700", ""))
+    if llc.exists():
+        tmp = OUT / "shcheck"
+        tmp.mkdir(parents=True, exist_ok=True)
+        for f in tmp.glob("*"):
+            f.unlink()
+        for nm in ("gvc8", "pcopy8"):
+            (tmp / f"{nm}.ll").write_bytes((ROOT / "classic" / "shaders" / f"{nm}.ll").read_bytes())
+        subprocess.run([sys.executable, "-I", str(ROOT / "classic" / "gen_shaders.py"), str(llc), str(tmp), str(tmp / "sh.h")],
+                       check=True, capture_output=True, text=True)
+        fresh = arr((tmp / "sh.h").read_text(encoding="utf-8"))
+        for nm in ("gvc8", "pcopy8"):
+            w1 = re.findall(r"0x[0-9A-Fa-f]+", fresh[nm]); w2 = re.findall(r"0x[0-9A-Fa-f]+", an[nm])
+            assert [int(x, 16) for x in w1] == [int(x, 16) for x in w2], f"shaders.h {nm} is not the compile of {nm}.ll"
+        print("D shaders.h gvc8 / pcopy8 = a fresh compile of gvc8.ll / pcopy8.ll")
+    print(f"D no canvas / pool file changed against {BASE}; shaders.h: only gvc8; main.c: pcopy + pool hooks")
 
 
 def cut_fn(src: str, head: str) -> str:
@@ -469,8 +496,9 @@ def part_e() -> None:
     helpers = "".join(cut_fn(gv, h) for h in ("static void mk_v(", "static int mk_t_target(", "static uint32_t *ts_eop("))
     drv = (HERE / "pairs_glue_drv.c").read_text(encoding="utf-8").replace("@GVHELPERS@", helpers)
 
-    def go(name: str, frames: int, skip: int, full: str) -> str:
+    def go(name: str, frames: int, skip: int, full: str, pool: int = 0) -> str:
         body = drv.replace("@FRAMES@", str(frames)).replace("@SKIP@", str(skip)).replace("@FULLFLAG@", full)
+        body = body.replace("@POOL@", str(pool))
         for f in ("glue_profile.bin", "glue_pairs.bin"):
             if (OUT / f).exists():
                 (OUT / f).unlink()
@@ -478,7 +506,7 @@ def part_e() -> None:
         m = re.search(r"probes (\d+) kept.*fragments (\d+) .*gvc8 dispatches (\d+)", out)
         k = re.search(r"\(keep (\d+),", out)
         nfr, ndis, keeps = int(m.group(2)), int(m.group(3)), int(k.group(1))
-        assert ndis == (nfr - 2 * keeps) + 5 * 2 * keeps, (nfr, ndis, keeps)   # hunt: 1 dispatch, keep: 5 (1 refused)
+        assert ndis == (nfr - 2 * keeps) + 6 * 2 * keeps, (nfr, ndis, keeps)   # hunt: 1 dispatch, keep: 6 (1 refused)
         print("\n".join(ln for ln in out.splitlines() if ln.startswith(("E ", "  lg: PAIRS", "  lg: PAIR "))))
         return out
 
@@ -489,6 +517,7 @@ def part_e() -> None:
             assert p["frame1"] == p["frame0"] + 1 and abs((p["t1"] - p["t0"]) - 33333) < 2 and p["gw"] == 160 and p["gh"] == 90
             kinds = [(c["kind"], c["addr"], c["emitted"]) for c in p["caps"]]
             assert kinds[0][0] == MF.K_COLOUR and kinds[1] == (MF.K_DEPTH, 0x1100000000, 3), kinds
+            assert kinds[2] == (MF.K_VXY, 0x1B00000000, 3), kinds   # gv's own target first (positive control)
             assert (MF.K_VXY, 0x1200000000, 3) in kinds and (MF.K_VXY, 0x1400000000, 3) in kinds and                 (MF.K_VZW, 0x1400000000, 3) in kinds and (MF.K_VXY, 0x1900000000, 0) in kinds, kinds
             assert all(a != 0x0900000000 and a != 0x1A00000000 for k, a, _ in kinds if k >= MF.K_VXY)   # display / small
             assert p["gpu_ms0"] > 0 and p["mad"] >= 2.0 and p["moving"] >= 0.25
@@ -498,6 +527,8 @@ def part_e() -> None:
         _, res = MF.fit_all(pr)
         by = {r["key"]: r["best"] for r in res}
         a, z = by[(0x1200000000, MF.K_VXY)], by[(0x1400000000, MF.K_VZW)]
+        ctl = by[(0x1B00000000, MF.K_VXY)]
+        assert ctl["ok"] and ctl["name_x"] == "-uv" and ctl["name_y"] == "-uv", ctl   # positive control: -uv
         print(f"E fit on the emulated session: 16_16 {a['ok']} lag {a['lag']} {a['name_x']} {a['name_y']} gain {a['gain']:.2f}; "
               f".zw {z['ok']} swap {z['swap']} {z['name_x']} {z['name_y']}; .xy HDR {by[(0x1400000000, MF.K_VXY)]['ok']}")
         assert a["ok"] and a["lag"] == 0 and a["name_x"] == "+uv" and a["name_y"] == "+uv"
@@ -505,10 +536,12 @@ def part_e() -> None:
         assert not by[(0x1400000000, MF.K_VXY)]["ok"] and (0x1900000000, MF.K_VXY) not in by
         return pr
 
-    out = go("glue_grid", 2100, 0, "")
+    out = go("glue_grid", 2100, 0, "", 1)
+    assert "grids 0x1d0000 in the netpool tail" in out, "the grids must go to the pool when there is one"
     assert "pairs_full off" in out and not (OUT / "glue_pairs.bin").exists()
     check_profile(0)
     out = go("glue_skip", 2400, 7, "")
+    assert "grids 0x1d0000 FlexibleMemory" in out
     m = re.search(r"fail emit (\d+)", out)
     assert m and int(m.group(1)) > 0, "a frame without a submit call must abort its probe"
     check_profile(0)

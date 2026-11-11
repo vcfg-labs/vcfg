@@ -74,6 +74,7 @@ static int sceKernelMunmap(void *a, size_t len)
 static int g_gv_neo = 0;
 static struct { uint32_t frames; } R;
 static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; } S;
+static struct { volatile int ok; pm4_desc_t d; uint64_t addr; uint32_t w, h; } V;   /* gv's own (trusted) target */
 static uint64_t g_disp[8]; static int g_ndisp = 2;
 static uint32_t g_dw = 1920, g_dh = 1080;
 static volatile uint32_t g_pd_flip_idx = 0, g_pd_dpitch = 1920, g_pd_dtile = 13, g_pd_dfmt = 10, g_pd_rate = 1000;
@@ -110,9 +111,11 @@ static uint16_t f2h(float f)
 #define A_VEL  0x1200000000ull   /* 16_16 FLOAT 960x540, uv current -> previous */
 #define A_RGBA 0x1400000000ull   /* 16_16_16_16 FLOAT: xy HDR junk, zw = (-Fy / 540, Fx / 960) */
 #define A_Z    0x1100000000ull
+#define A_CTL  0x1B00000000ull   /* gv's trusted target, never in a scan: 16_16 FLOAT 1920x1080, -uv (positive control) */
 static uint32_t surf_raw(uint64_t a, uint32_t n, int x, int y, uint32_t ch[4])   /* the 4 channel bit patterns */
 {
     double fx = vx_of(n), fy = vy_of(n);   /* colour(n, p) = colour(n - 1, p + v): flow current -> previous = +v */
+    if (a == A_CTL) { ch[0] = f2h((float)(-fx / 1920)); ch[1] = f2h((float)(-fy / 1080)); ch[2] = ch[3] = 0; return 1; }
     if (a == A_VEL) { ch[0] = f2h((float)(fx / 1920)); ch[1] = f2h((float)(fy / 1080)); ch[2] = ch[3] = 0; return 1; }
     if (a == A_RGBA) {
         ch[0] = f2h((float)(1.0 + 0.001 * x)); ch[1] = f2h((float)(2.0 + 0.002 * y));
@@ -128,7 +131,8 @@ static uint8_t *blk_lo, *blk_hi;   /* every GPU write must land inside our block
 static void chk_write(const void *p, size_t n)
 {
     const uint8_t *b = (const uint8_t *)p;
-    int ok = (g_gpm && b >= g_gpm && b + n <= g_gpm + g_gpm_sz) || (g_gpf && b >= g_gpf && b + n <= g_gpf + g_gpf_sz);
+    int ok = (g_gpm && b >= g_gpm && b + n <= g_gpm + g_gpm_sz) || (g_gpf && b >= g_gpf && b + n <= g_gpf + g_gpf_sz) ||
+             (g_gpg && b >= g_gpg && b + n <= g_gpg + g_gpg_sz);
     if (!ok) printf("write outside our blocks: %p + %zu\n", p, n);
     ASSERT(ok);
 }
@@ -291,13 +295,18 @@ int main(void)
     prof_io_tick("CUSA99999", "01.00", tnow);
     ASSERT(prof_enabled());
     flag_pairs = "n=5"; flag_full = "@FULLFLAG@";
+    V.ok = 1; V.addr = A_CTL; V.d = (pm4_desc_t){ 0, 5, 7, 1920, 1080, 14 }; V.w = 1920; V.h = 1080;
+    static uint8_t *poolraw; poolraw = (uint8_t *)malloc((4u << 20) + 0x10000);
+    if (@POOL@) gv_pairs_set_pool((void *)(((uintptr_t)poolraw + 0xFFFFu) & ~(uintptr_t)0xFFFFu), 4u << 20);
     gv_pairs_set_pcopy(0xA000, 0x333, 0x444);
     run(@FRAMES@, @SKIP@);
     printf("E probes %u kept %u scenes %u rej static %u cut %u flat %u local %u fail emit %u gap %u timeouts %u nomem %u | "
            "fragments %u (max %u dw), gvc8 dispatches %u, pcopy8 %u, waits %u, labels %u, maps %u unmaps %u, off %d stuck %d\n",
            GQ.probes, GQ.kept, GQ.scenes, GQ.rej[1], GQ.rej[2], GQ.rej[3], GQ.rej[4], GQ.fail_emit, GQ.fail_gap, GQ.timeouts,
            GQ.nomem, emu_frags, emu_maxdw, emu_disp_gvc8, emu_disp_pcopy, emu_waits, emu_labels, maps, unmaps, GQ.off, GQ.stuck);
-    ASSERT(GQ.kept == 5 && !GQ.stuck && !GQ.timeouts && GQ.off == 1 && maps == unmaps && !g_gpm && !g_gpf);
+    ASSERT(GQ.kept == 5 && !GQ.stuck && !GQ.timeouts && GQ.off == 1 && maps == unmaps && !g_gpm && !g_gpf && !g_gpg);
+    ASSERT(g_gpg_pool == (@POOL@));
+    ASSERT(maps == (@POOL@ ? 1u : 2u) + (strlen("@FULLFLAG@") ? 1u : 0u));   /* control [+ grids] [+ full] */
     ASSERT(GQ.rej[1] > 0);           /* the static start was probed and rejected */
     ASSERT(emu_waits == emu_frags && emu_labels == 4u * emu_frags);   /* ts0, drain, ts1, done */
     prof_end("glue end");

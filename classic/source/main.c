@@ -4048,6 +4048,16 @@ static void *io_thread(void *arg)
             // are not ready or the canvas is faulted (native for the session, or a submit failure waiting for its retry)
             if (g_canvas_mode) gv_scan_gate(g_inert_reason[0] != 0 || !g_cfg.framegen || cv_stop_why != 0 ||
                                             g_mem_hibernating || !g_work || g_mbuf_state != 1 || cv_fault != 0);
+            {   // motion pairs: the netpool's free tail (after the canvas groups) for their grids, 0 game memory
+                static int np_told = 0;
+                uint64_t nva = 0, nsz = 0; uint32_t nst = 0;
+                const NpPlan *npl = np_told ? NULL : np_ready_plan(&nva, &nsz, &nst);
+                if (npl) {
+                    uint64_t at = (npl->used + 0xFFFFu) & ~(uint64_t)0xFFFFu;
+                    np_told = 1;
+                    if (at < nsz) gv_pairs_set_pool((void *)(uintptr_t)(nva + at), nsz - at);
+                }
+            }
             gv_io_tick();
         }
 #if CV_MV_FG && defined(CV_GFLAGS2)

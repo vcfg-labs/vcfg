@@ -22,7 +22,8 @@
 #define GVP_STAT(s, c) (g_gpm + 0x100u + ((uint32_t)(s) * 16u + (uint32_t)(c)) * 16u)
 #define GVP_TAB(s, c)  (g_gpm + 0x1000u + ((uint32_t)(s) * 16u + (uint32_t)(c)) * 0x80u)  // c 12 / 13: full colour / depth
 #define GVP_FRAG(s)    (g_gpm + 0x3000u + (uint32_t)(s) * 0x1000u)
-#define GVP_GRID(s)    (g_gpm + 0x10000u + (uint32_t)(s) * GP.grid.slot_bytes)
+#define GVP_GRID(s)    (g_gpg + (uint32_t)(s) * GP.grid.slot_bytes)
+#define GVP_CTL_SZ     0x10000u
 #define GVP_FRAG_DW    1024u
 #define GVP_FULL_W     1920u
 #define GVP_FULL_H     1088u
@@ -52,8 +53,34 @@ static struct {
 static gvp_slot_t GPS[2];
 static int g_gp_pend = -1, g_gp_next = 0;              // submit thread
 static uint32_t g_gp_fs = 0;
-static uint8_t *g_gpm = NULL, *g_gpf = NULL;           // grid block, full block (FlexibleMemory, CPU + GPU)
-static size_t g_gpm_sz = 0, g_gpf_sz = 0;
+// control (labels, tables, fragments: FlexibleMemory, CPU-coherent), grids (the netpool tail when there is one, else
+// FlexibleMemory), full block (FlexibleMemory). pairs3: the grids live apart from the control block so a title with
+// little FlexibleMemory but a netpool (CUSA13323: 3 MB free) still gets pairs, at 0 bytes of game memory for the grids.
+static uint8_t *g_gpm = NULL, *g_gpg = NULL, *g_gpf = NULL;
+static size_t g_gpm_sz = 0, g_gpg_sz = 0, g_gpf_sz = 0;
+static uint8_t *g_gp_pool = NULL; static uint64_t g_gp_pool_sz = 0;   // free tail of the netpool (main.c, once)
+static int g_gpg_pool = 0;                                            // the grids are in the pool: clflush before reads
+
+void gv_pairs_set_pool(void *va, uint64_t bytes)
+{
+    if (!g_gp_pool && va && bytes >= 0x10000u && !((uintptr_t)va & 0xFFFFu)) { g_gp_pool_sz = bytes; g_gp_pool = (uint8_t *)va; }
+}
+// CPU lines of pool memory written back + invalidated (the pool is not coherent with the CPU caches, canvas_live.h
+// cv_np_fresh): before the CPU reads what the GPU wrote there, and once after the set-up
+static void gvp_fresh(const volatile void *p, size_t bytes)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!g_gpg_pool || !bytes) return;
+    const volatile char *c = (const volatile char *)p;
+    for (size_t i = 0; i < bytes + 63u; i += 64u) {
+        const volatile char *q = c + (i < bytes ? i : bytes - 1u);
+        __asm__ volatile("clflush (%0)" :: "r"(q) : "memory");
+    }
+    __asm__ volatile("mfence" ::: "memory");
+#else
+    (void)p; (void)bytes;
+#endif
+}
 static uint32_t g_gp_off_pcopy = 0, g_gp_rsrc_pcopy[2];
 
 void gv_pairs_set_pcopy(uint32_t off, uint32_t rsrc1, uint32_t rsrc2)
@@ -85,12 +112,6 @@ static void gvp_frame_end(void)
     g_gp_next = s + 1;
 }
 
-static uint32_t *gvp_acquire(uint32_t *p, uint64_t a, uint64_t size)
-{   // CB0..7 + DB action over the target (as emit_capture)
-    *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (uint32_t)((size + 255u) >> 8); *p++ = 0;
-    *p++ = (uint32_t)(a >> 8); *p++ = (uint32_t)(a >> 40); *p++ = 0x0A;
-    return p;
-}
 static uint64_t gvp_size(const pm4_desc_t *d)
 {
     return (uint64_t)d->pitch * d->alloc_h * (d->depth ? (d->fmt == 1 ? 2u : 4u) : pm4_cb_bpp(d->fmt));
@@ -105,7 +126,7 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
     uint64_t l0 = GVA(&ctl[0]), l1 = GVA(&ctl[1]);
     uint32_t *p0 = p;
     p = ts_eop(p, &ctl[2]);
-    // wait for everything before this entry (the previous frame), flush the CB / DB metadata caches once
+    // wait for everything before this entry (the previous frame; the EOP flushes the CB / DB caches), CB / DB metadata once
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;                                        // CS_PARTIAL_FLUSH
     *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)l0; *p++ = 0x40000000u | ((uint32_t)(l0 >> 32) & 0xFFFFu); *p++ = fs; *p++ = 0;
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13; *p++ = (uint32_t)l0; *p++ = (uint32_t)(l0 >> 32); *p++ = fs; *p++ = 0xFFFFFFFFu; *p++ = 0x0A;
@@ -136,7 +157,6 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
         mk_v(tb + 12, GVA(st), 16);
         float sx = (float)(GP.grid.k * w) / 1920.0f, sy = (float)(GP.grid.k * h) / 1080.0f;
         tb[16] = mode; tb[17] = 0; memcpy(&tb[18], &sx, 4); memcpy(&tb[19], &sy, 4);
-        p = gvp_acquire(p, a, size);
         cm |= 1u << c;
         if (k->kind == PP_K_DEPTH) zc = k;
     }
@@ -161,7 +181,9 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
             }
         }
     }
-    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A;
+    // pairs3: no per-target CB / DB ACQUIRE_MEM and no L2 write-back / invalidate (0x80C40000) any more: the drain
+    // EOP above (event 0x28 CACHE_FLUSH_AND_INV_TS) already wrote the CB / DB caches back into L2, which the texture
+    // path reads; the console showed 0.235 ms per HUNT frame and ~0.16 ms per KEEP capture with them
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A;   // L1 / scalar inv
     uint64_t pgm = GVA(g_gpu_ + g_off_gvc8);
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;                              // NUM_THREAD 64,1,1
@@ -319,6 +341,16 @@ static void gvp_plan(int full, int hunt)
         c->kind = PP_K_DEPTH; c->bpc = 8; c->j = j8++; c->d = S.zcap; c->a = S.zaddr; c->w = S.zw; c->h = S.zh;
         c->zrev = (uint32_t)S.zrev;
         for (int i = 0; i < GQ.nzf; i++) if (GQ.zf[i].base == S.zaddr) c->rtflags = GQ.zf[i].flags;
+    }
+    if (V.ok && V.addr && !V.d.depth && (V.d.fmt == 5u || V.d.fmt == 12u)) {   // gv's own velocity target first
+        int k = -1;
+        for (int i = 0; i < GQ.nvc; i++) if (GQ.vc[i].base == V.addr) k = i;
+        if (k < 0) {
+            k = GQ.nvc < 8 ? GQ.nvc++ : 7;
+            memset(&GQ.vc[k], 0, sizeof(GQ.vc[k]));
+            GQ.vc[k].base = V.addr; GQ.vc[k].d = V.d; GQ.vc[k].cap = V.d; GQ.vc[k].w = V.w; GQ.vc[k].h = V.h;
+        }
+        GQ.vc[k].score = 100000;   // ranked first
     }
     int ord[8], m = GQ.nvc;
     for (int i = 0; i < m; i++) ord[i] = i;
@@ -538,6 +570,8 @@ static void gvp_summary(const char *when)
 static void gvp_free_all(void)
 {
     if (g_gpf) { sceKernelMunmap(g_gpf, g_gpf_sz); g_gpf = NULL; }
+    if (g_gpg && !g_gpg_pool) sceKernelMunmap(g_gpg, g_gpg_sz);   // the pool part stays (bump arena, lives with the game)
+    g_gpg = NULL;
     if (g_gpm) { sceKernelMunmap(g_gpm, g_gpm_sz); g_gpm = NULL; }
 }
 
@@ -563,6 +597,7 @@ static void gvp_eval(uint64_t now)
     GQ.gpu_ticks[kp] += (c0[3] > c0[2] ? c0[3] - c0[2] : 0) + (c1[3] > c1[2] ? c1[3] - c1[2] : 0); GQ.gpu_n[kp] += 2;
     if (GPS[1].frame != GPS[0].frame + 1u || !(GPS[0].cmask & GPS[1].cmask & 1u)) { GQ.fail_gap++; gvp_reset_slots(); return; }
     const pp_grid_t *g = &GP.grid;
+    gvp_fresh(GVP_GRID(0), 2u * g->slot_bytes);   // pool: drop stale CPU lines before reading what the GPU wrote
     pp_luma((const uint32_t *)gvp_cells(0, &GP.cap[0]), 480u, g->gw, g->gh, GQ.y0);
     pp_luma((const uint32_t *)gvp_cells(1, &GP.cap[0]), 480u, g->gw, g->gh, GQ.y1);
     pp_motion_t mo;
@@ -655,11 +690,20 @@ static void gvp_tick(uint64_t now)
     GQ.keep_next = 0;
     GQ.keeps += (uint32_t)keep;
     if (!g_gpm) {
-        g_gpm_sz = (0x10000u + 2u * GP.grid.slot_bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
-        g_gpm = (uint8_t *)gvp_map(g_gpm_sz, 16u << 20, "grid block");
+        size_t gsz = (2u * GP.grid.slot_bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
+        int pool = g_gp_pool && g_gp_pool_sz >= gsz;
+        g_gpm_sz = GVP_CTL_SZ;
+        g_gpm = (uint8_t *)gvp_map(g_gpm_sz, pool ? 2u << 20 : 16u << 20, "control block");
         if (!g_gpm) { GQ.nomem++; GQ.off = 1; return; }
-        char t[120];
-        snprintf(t, sizeof(t), "PAIRS grid block: 0x%zx bytes FlexibleMemory (CPU + GPU), 0 DirectMemory", g_gpm_sz);
+        if (pool) { g_gpg = g_gp_pool; g_gpg_sz = gsz; g_gpg_pool = 1; gvp_fresh(g_gpg, gsz); }
+        else {
+            g_gpg_sz = gsz;
+            g_gpg = (uint8_t *)gvp_map(g_gpg_sz, 16u << 20, "grid block");
+            if (!g_gpg) { sceKernelMunmap(g_gpm, g_gpm_sz); g_gpm = NULL; GQ.nomem++; GQ.off = 1; return; }
+        }
+        char t[200];
+        snprintf(t, sizeof(t), "PAIRS memory: control 0x%zx FlexibleMemory, grids 0x%zx %s, 0 DirectMemory", g_gpm_sz, g_gpg_sz,
+                 pool ? "in the netpool tail (0 game memory)" : "FlexibleMemory");
         gvp_say(t);
     }
     if (full && !g_gpf) {
