@@ -1,0 +1,66 @@
+// vnotify.h - short on-screen notifications for basic debugging ("VCFG: ИЩУ ВЕКТОРЫ" / "VCFG: НАШЁЛ ВЕКТОРЫ").
+// Any thread (the game's submit / flip thread too) only queues an event: vn_event / vn_event_s take a try-lock, copy at
+// most VN_LEN bytes and return; nothing blocks, a contended or full queue drops the event (counted). The IO thread
+// (main.c io_thread) sends at most one message per VN_GAP_US with vn_io_tick -> sceKernelSendNotificationRequest; the
+// game's render / flip thread never calls the system. Flag: /data/bb_probe/notify containing "off" = nothing is sent
+// (default on). The texts (UTF-8, Russian) are only in vnotify.c.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+enum {
+    VN_INERT_LOWMEM = 0, VN_INERT_FORMAT, VN_INERT_60, VN_INERT_RES, VN_INERT_OTHER,   // FG inert (once per kind)
+    VN_CACHE,            // vectors seeded from gvcache (their check starts)
+    VN_SEARCH,           // the first game-frame scan of a searched title
+    VN_WALK_STUCK,       // the scan walker cannot get through the frame: the budget ends before the cursor
+    VN_WALK_CHANGED,     // ... the frame structure keeps changing
+    VN_CAND,             // a candidate goes to the canvas check (a = width, b = height); at most every VN_CAND_GAP_US
+    VN_TRUST,            // vectors trusted: they make the middle frame
+    VN_CONF,             // vectors confirmed and stored in gvcache
+    VN_LOST,             // trusted vectors failed the check: own flow again
+    VN_NONE_TIME,        // gave up: no trusted vectors after a minutes
+    VN_NONE_CPU,         // gave up: scan-walk CPU budget used
+    VN_NONE_DEC,         // gave up: every decode of every candidate failed
+    VN_NONE_OFF,         // gave up: the canvas switched game vectors off
+    VN_NONE_CACHE,       // gave up at load: gvcache says vectors failed in earlier sessions
+    VN_KINDS
+};
+
+#define VN_N           8u          // queued messages
+#define VN_LEN         160u        // bytes per message incl. NUL (OrbisNotificationRequest.message is 1024)
+#define VN_MAX_CHARS   80u         // characters (UTF-8 code points) per message
+#define VN_GAP_US      3000000ull  // between two messages on screen
+#define VN_CAND_GAP_US 15000000ull // VN_CAND at most this often
+#define VN_LOST_GAP_US 15000000ull
+
+typedef struct {
+    volatile uint32_t lock;
+    uint32_t head, tail, lost, sent;
+    uint64_t next_ok;               // consumer: no message before this time
+    uint64_t kind_t[VN_KINDS];      // producer: last time this kind was queued (0 = never)
+    uint32_t once;                  // producer: kinds that are said once per session (bit = kind)
+    char last[VN_LEN];              // consumer: the last message sent (duplicates dropped)
+    char msg[VN_N][VN_LEN];
+} vn_queue_t;
+
+// pure queue logic (host-tested, tools/tests/test_vnotify.py)
+// push one formatted message of kind (min_gap_us: per-kind throttle, 0 = none; once: at most once per session).
+// Returns 1 queued, 0 dropped (off / contended / full / duplicate / throttled / said already)
+int vn_q_push(vn_queue_t *q, uint32_t kind, const char *text, uint64_t now, uint64_t min_gap_us, int once);
+// consumer: 1 = *out holds the next message to send now (rate limit VN_GAP_US), 0 = nothing due
+int vn_q_pop(vn_queue_t *q, uint64_t now, char *out, size_t cap);
+// copy at most cap - 1 bytes and at most VN_MAX_CHARS code points without cutting a UTF-8 sequence
+size_t vn_copy_utf8(char *dst, size_t cap, const char *src);
+uint32_t vn_utf8_chars(const char *s);
+// the message text of an event (prefix "VCFG: "), a / b / s as the kind wants them; returns the length
+size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, const char *s);
+
+// plugin API
+void vn_event(uint32_t kind, uint32_t a, uint32_t b);
+void vn_event_s(uint32_t kind, const char *s);
+// FG inert reason (main.c g_inert_reason) -> the event kind (VN_INERT_*), -1 = not inert
+int vn_inert_kind(const char *reason);
+// IO thread: the flag at the first call; sends at most one message. Returns 1 with the text in *sent (for the logs)
+int vn_io_tick(uint64_t now, char *sent, size_t cap);
+int vn_enabled(void);
+uint32_t vn_lost(void);

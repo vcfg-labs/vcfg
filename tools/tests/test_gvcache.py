@@ -133,6 +133,12 @@ static int gvc_fs_read(const char *path, char *b, int cap)
 static int gvc_fs_write(const char *path, const char *text) { fs_writes++; fs_put(path, text); return 1; }
 static void gvc_fs_unlink(const char *path) { fs_unlinks++; int i = fs_find(path); if (i >= 0) fs_used[i] = 0; }
 #include "gvwide.c"
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 """
 
 MAIN = r"""

@@ -492,6 +492,12 @@ static int gv_same_title(const char *a, const char *b)   /* a regional family: C
     return (!strcmp(a, "CUSA13323") && !strcmp(b, "CUSA13324")) || (!strcmp(a, "CUSA13324") && !strcmp(b, "CUSA13323"));
 }
 #include "gvwide.c"
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 """
 
 FLAGS_MAIN = r"""

@@ -110,6 +110,12 @@ extern int fclose(void *);
 extern int atoi(const char *);
 extern void exit(int);
 #include "gvwide.c"
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 #include "gvfit.c"
 static float st[GVF_STATS_FLOATS], rd[64 * 12];
 int main(int argc, char **argv)
@@ -211,6 +217,12 @@ extern int printf(const char *, ...);
 extern void exit(int);
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 #include "gvwide.c"
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 #include "gvfit.c"
 static void names(const gvw_dec_t *h, int n, char *o) { o[0] = 0; for (int i = 0; i < n; i++) { strcat(o, h[i].name); strcat(o, " "); } }
 int main(void)

@@ -90,6 +90,12 @@ static uint32_t g_dw = 1920, g_dh = 1080;
 static volatile int g_scan_state = 0;
 static pm4_frame_t g_scan;
 #include "gvwide.c"   /* gv_wide (gvwide.h): the V struct and the gv_wide block of gv.c */
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 """
 
 SIM = r"""

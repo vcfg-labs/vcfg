@@ -373,6 +373,12 @@ extern int strncmp(const char *, const char *, size_t);
 extern size_t strlen(const char *);
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 #include "gvwide.c"
+#ifndef VN_STUB_DONE
+#define VN_STUB_DONE
+#include "vnotify.h"   /* work-notify: gv.c queues events */
+static int vn_ev_n[VN_KINDS];
+void vn_event(uint32_t k, uint32_t a, uint32_t b) { (void)a; (void)b; if (k < VN_KINDS) vn_ev_n[k]++; }
+#endif
 static int near(float a, float b) { float d = a - b; return d < 1e-3f && d > -1e-3f; }
 static const char *me = "CUSA13323";
 static int match(const char *t, uint32_t len, void *u)

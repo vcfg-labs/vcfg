@@ -32,6 +32,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "fg8_table.h"
 #include "fg_res.h"
 #include "gv.h"
+#include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
 #include "vov_glue.h"
 #include "menu_combo.h"
 #include "title_families.h"
@@ -4050,6 +4051,21 @@ static void *io_thread(void *arg)
 #endif
         poll_n++;
         uint64_t io_now = sceKernelGetProcessTime();
+        {   // notify: FG inert -> one message per reason kind; queued messages go out from this thread only (never the
+            // game's render / flip thread), at most one per 3 s (vnotify.h)
+            char ir[sizeof(g_inert_reason)];
+            memcpy(ir, g_inert_reason, sizeof(ir)); ir[sizeof(ir) - 1u] = 0;
+            // said once the same reason held for 5 s (NO MBUF / HDR-FMT can be set for a moment at start and cleared)
+            static int vn_ik = -1, vn_said = 0; static uint64_t vn_ik_t = 0;
+            int ik = vn_inert_kind(ir);
+            if (ik != vn_ik) { vn_ik = ik; vn_ik_t = io_now; vn_said = 0; }
+            if (ik >= 0 && !vn_said && io_now - vn_ik_t >= 5000000ull) {
+                vn_said = 1;
+                vn_event_s((uint32_t)ik, strncmp(ir, "INERT: ", 7) == 0 ? ir + 7 : ir);
+            }
+            char nm[160];
+            if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
+        }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
         int inert_due = g_cc_iolazy ? (!inert_checked && io_now - io_t0 >= CC_IO_INERT_US) : (poll_n == 5000);
         int cfg_due = g_cc_iolazy ? (io_now - cfg_t >= CC_IO_CFG_US) : ((poll_n % 250) == 0);
