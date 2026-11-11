@@ -858,7 +858,7 @@ def pc_vcopy(k, s):
     game texel at scale 1): A's vector next frame"""
     scale = _setup(k, s)
     i, x, y = k.init(QW, QH)
-    ox, oy = f1q_sample(k, s, i)            # F1q: the nearest depth sample of B's cell (A's next frame), else (2, 2)
+    ox, oy = f1q_sample(k, s, i, x, y)            # F1q: the nearest depth sample of B's cell (A's next frame), else (2, 2)
     vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), ox), k.op('add', k.op('shl', y, 2), oy), scale)
     d = _vdesc(k, s, 'vprev')
     b = k.op('shl', i, 2)

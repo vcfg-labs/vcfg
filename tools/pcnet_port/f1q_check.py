@@ -1,13 +1,13 @@
 """F1q: the generated depth_near / gmv_splat / gmv_splat_w / pc_vcopy kernels on the CPU (tools/canvas_equiv lowering,
 console descriptors) against halo.py's quarter_nearest (the torch reference of the F1q study) on real triplets.
 
-Per triplet (B's game vector vB and reverse-Z depth zB): depth_near (zidx + depth_b), gmv_clear, gmv_splat (gmv_vec =
-D = v / 4, scale 1), gmv_splat_w (gwide 1 0 1 0: raw = display px), pc_vcopy (vprev FP16), with gflags2.y = 1 (F1q on)
-and = 0 (off). Checked bit-exact:
-  on:  zidx == argmax of the 4 samples, gmv_vec / gmv_splat_w's gmv_vec == quarter_nearest(vB, zB) / 4 (VMAX rule),
+Per triplet (B's game vector vB and reverse-Z depth zB): depth_near (depth_b), gmv_clear, gmv_splat (gmv_vec = D =
+v / 4, scale 1), gmv_splat_w (gwide 1 0 1 0: raw = display px), pc_vcopy (vprev FP16), with gflags2.y = 1 (F1q on) and
+= 0 (off). The kernels pick the nearest depth sample themselves (depth.f1q_sample, from the depth T#). Bit-exact:
+  on:  gmv_vec of gmv_splat and of gmv_splat_w == quarter_nearest(vB, zB) / 4 (VMAX rule),
        vprev == FP16(clean(quarter_nearest(vB, zB)))
-  off: the same against vB at (2, 2) (the build before F1q)
-  both: depth_b == near_cells(zB); once: normal Z (1 - zB, zflags.z 0) -> zidx = first minimum
+  off: the same against vB at (2, 2) (the build before F1q); noz: on, but zflags.x = 0 (no depth this frame) -> (2, 2)
+  both: depth_b == near_cells(zB); once: normal Z (1 - zB, zflags.z 0) against quarter_nearest(vB, -(1 - zB))
 Usage: f1q_check.py GEN_DIR WORK_DIR HALO_DIR [--val N] [--fast N] [--out JSON]"""
 import ctypes, json, re, sys
 from pathlib import Path
@@ -64,9 +64,6 @@ class Kernels:
         t[d['CV_GWIDE'] // 4:d['CV_GWIDE'] // 4 + 4] = np.array([1, 1, 0, 0], np.float32).view(np.uint32)
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
         t[d['CV_ZTEX'] // 4] = TID['z']
-        z = man['zidx']
-        assert z['table'] == d['CV_ZIDX'] and z['offset'] == d['CV_ZIDX_OFFSET']
-        self.vsharp(z['table'], z['offset'], z['bytes'])
         for j, (o, b) in enumerate(man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
 
@@ -87,21 +84,20 @@ class Kernels:
         assert self.lib.rt_run(self.kern[name], *self.grid[name], 0) == 0, name
         assert self.oob.value == before, (name, self.oob.value - before)
 
-    def frame(self, vB, zB, on):
-        """vB (2, H, W) float32, zB (H, W) float32 (reverse Z); on = gflags2.y"""
+    def frame(self, vB, zB, on, zread=1):
+        """vB (2, H, W) float32, zB (H, W) float32 (reverse Z); on = gflags2.y; zread = zflags.x"""
         self.keep = []
         d = self.d
         self.table[(d['CV_GTABLE'] + 128) // 4:(d['CV_GTABLE'] + 128) // 4 + 4] = [4, int(on), 0, 0]
+        self.table[d['CV_ZFLAGS'] // 4] = zread
         v4 = np.zeros((FH, FW, 4), np.float32); v4[..., 0] = vB[0]; v4[..., 1] = vB[1]
         z4 = np.zeros((FH, FW, 4), np.float32); z4[..., 0] = zB
         self.tex('vel', v4)
         self.tex('z', z4)
         self.pool[:] = 0xFF                               # nothing read that this frame did not write
         self.view(self.buf['reset_flag'][0], '<f4', 3)[:] = 0
-        z = self.man['zidx']
         out = {}
         self.run('depth_near')
-        out['zidx'] = self.view(z['offset'], np.uint8, QH * QW).reshape(QH, QW).copy()
         out['depth_b'] = self.view(self.buf['depth_b'][0], '<f2', QH * QW).reshape(QH, QW).astype(np.float32)
         vo = d['CV_GMV_VEC_OFFSET']
         for n in ('gmv_splat', 'gmv_splat_w'):
@@ -137,8 +133,6 @@ def main():
         vB, zB = t['vB'].float(), t['zB'].float()
         vq = halo.quarter_nearest(vB, zB)                                       # (2, QH, QW), torch / CUDA
         v22 = vB[:, 2::4, 2::4]
-        zs = torch.stack([zB[sy::4, sx::4] for sx, sy in halo.SAMPLES])
-        jref = zs.argmax(0).to(torch.uint8).cpu().numpy()
         vBn, zBn = vB.cpu().numpy().astype(np.float32), zB.cpu().numpy().astype(np.float32)
 
         def d_ref(v):          # gmv_splat: D = v * scale / 4, 0 where |v| >= VMAX (NaN fails too)
@@ -151,11 +145,8 @@ def main():
             return v.cpu().numpy().astype(np.float32).astype(np.float16)
         row = dict(src=f'{kind}:{t["id"]}', vmed=float(t['vmed']),
                    changed=float(((vq - v22).norm(dim=0) > 1).float().mean()))
-        for on, vr in ((1, vq), (0, v22)):
-            sh = K.frame(vBn, zBn, on)
-            tag = 'on' if on else 'off'
-            row[f'{tag}_zidx_eq'] = bool(np.array_equal(sh['zidx'], jref))
-            row[f'{tag}_zidx_ne'] = int((sh['zidx'] != jref).sum())
+        for tag, on, zread, vr in (('on', 1, 1, vq), ('off', 0, 1, v22), ('noz', 1, 0, v22)):
+            sh = K.frame(vBn, zBn, on, zread)
             dr = d_ref(vr)
             for n in ('gmv_splat', 'gmv_splat_w'):
                 row[f'{tag}_{n}_eq'] = bool(np.array_equal(sh[n].view(np.uint32), dr.view(np.uint32)))
@@ -163,17 +154,18 @@ def main():
             pr = p_ref(vr)
             row[f'{tag}_vcopy_eq'] = bool(np.array_equal(sh['vprev'].view(np.uint16), pr.view(np.uint16)))
             row[f'{tag}_vcopy_ne'] = int((sh['vprev'].view(np.uint16) != pr.view(np.uint16)).any(0).sum())
-            zr = C.near_cells(zB).cpu().numpy().astype(np.float16).astype(np.float32)
-            row[f'{tag}_depth_eq'] = bool(np.array_equal(sh['depth_b'], zr))
+            if zread:
+                zr = C.near_cells(zB).cpu().numpy().astype(np.float16).astype(np.float32)
+                row[f'{tag}_depth_eq'] = bool(np.array_equal(sh['depth_b'], zr))
         if not rows:           # normal Z once: depth 1 - zB, zflags.z = 0 -> nearest = the first minimum
             zn = (1 - zB)
             K.table[d_zf := K.d['CV_ZFLAGS'] // 4 + 2] = 0
             sh = K.frame(vBn, zn.cpu().numpy().astype(np.float32), 1)
             K.table[d_zf] = 1
-            jn = torch.stack([zn[sy::4, sx::4] for sx, sy in halo.SAMPLES]).argmin(0).to(torch.uint8).cpu().numpy()
-            row['normalz_zidx_eq'] = bool(np.array_equal(sh['zidx'], jn))
-            row['normalz_vcopy_eq'] = bool(np.array_equal(
-                sh['vprev'].view(np.uint16), p_ref(halo.quarter_nearest(vB, -zn)).view(np.uint16)))
+            vn = halo.quarter_nearest(vB, -zn)
+            row['normalz_vcopy_eq'] = bool(np.array_equal(sh['vprev'].view(np.uint16), p_ref(vn).view(np.uint16)))
+            row['normalz_gmv_splat_eq'] = bool(np.array_equal(sh['gmv_splat'].view(np.uint32), d_ref(vn).view(np.uint32)))
+            row['normalz_differs'] = float(((vn - vq).norm(dim=0) > 0).float().mean())
         rows.append(row)
         print(json.dumps(row), flush=True)
         del t

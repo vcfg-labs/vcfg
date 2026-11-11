@@ -44,44 +44,6 @@ def depth_near(k, s):
     near = k.sel(k.compare('ne', rev, 0), mx, k.fs(f(1), mn))
     near = k.clampf(near, 0, 1)     # NaN / garbage -> [0, 1]
     k.store('depth_b', i, near)
-    if s.get('zidx') is not None:
-        # F1q: index j of the nearest sample (first on a tie, as torch argmax; a NaN sample never wins) as one byte per
-        # cell into the zidx buffer; gmv_splat / pc_vcopy read the game vector at that sample instead of (2, 2)
-        _decls(k)
-        isrev = k.compare('ne', rev, 0)
-        best, idx = f(float('-inf')), '0'
-        for j, v in enumerate(vals):
-            key = k.sel(isrev, v, k.fs(f(0), v))         # bigger = nearer in both conventions
-            if j:
-                idx = k.sel(k.compare('ogt', key, best, 'float'), j, idx, 'i32')
-            best = k.v(f'call float @llvm.maxnum.f32(float {best},float {key})')
-        b = k.cast('trunc', idx, 'i32', 'i8')
-        k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i8(i8 {b},<4 x i32> {k.desc(s["zidx"])},i32 {i},i32 0,i32 0)')
-
-
-ZIDX_DECLS = """declare i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32>,i32,i32,i32 immarg)
-declare void @llvm.amdgcn.raw.buffer.store.i8(i8,<4 x i32>,i32,i32,i32 immarg)
-"""
-
-
-def _decls(k):
-    if ZIDX_DECLS not in getattr(k, 'decls', ''):
-        k.decls = getattr(k, 'decls', '') + ZIDX_DECLS
-
-
-def f1q_sample(k, s, i):
-    """F1q: pixel offsets (ox, oy) inside quarter cell i where the game vector is read. Runtime flag gflags2.y != 0 (file
-    /data/bb_probe/f1q, default on; the runtime sets it only in mv mode, where depth_near ran this frame): the nearest of
-    depth_near's 4 depth samples (1 | 3, 1 | 3) from the zidx byte; 0: the cell centre (2, 2) as before."""
-    if s.get('zidx') is None:
-        return 2, 2
-    _decls(k)
-    on = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 1'), 0)
-    j = k.cast('zext', k.v(f'call i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> {k.desc(s["zidx"])},i32 {i},i32 0,i32 0)'),
-               'i8', 'i32')
-    ox = k.op('or', k.op('and', k.op('shl', j, 1), 2), 1)     # j & 1 -> x 3, else 1
-    oy = k.op('or', k.op('and', j, 2), 1)                      # j & 2 -> y 3, else 1
-    return k.sel(on, ox, 2, 'i32'), k.sel(on, oy, 2, 'i32')
 
 
 def depth_mbs(k, s):
@@ -324,6 +286,42 @@ def depth_mbs(k, s):
         k.store('zero_cost4', k.op('add', pos, QN), k.fm(k.fa(k.fa(dd[0], dd[1]), dd[2]), f(1 / 3)))
         k.e(f'  br label %after_{tag}')
         k.e(f'after_{tag}:')
+
+
+def f1q_sample(k, s, i, x, y):
+    """F1q: pixel offsets (ox, oy) inside quarter cell (x, y) where gmv_splat / gmv_splat_w / pc_vcopy read the game
+    vector. Runtime flag gflags2.y != 0 (file /data/bb_probe/f1q, default on) and depth read this frame (zflags.x): the
+    nearest of depth_near's 4 samples (1 | 3, 1 | 3) of the game's depth (the same texels and the same rule as
+    depth_near: reverse Z max, normal Z min, the first on a tie as torch argmax, a NaN sample never wins), recomputed
+    here so no index buffer is needed (the canvas pool sits at the boot reserve); else the cell centre (2, 2)."""
+    if not s.get('f1q'):
+        return 2, 2
+    del i
+    g2 = k.desc(s['gtable'] + 128)
+    zf = k.desc(s['zflags'])
+    on = k.op('and', k.compare('ne', k.v(f'extractelement <4 x i32> {g2},i32 1'), 0),
+              k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 0'), 0), 'i1')
+    k.e(f'  br i1 {on},label %f1q,label %f1q_off')
+    k.e('f1q:')
+    rev = k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 2'), 0)
+    t = k.desc(s['ztex'], 8)
+    best, idx = f(float('-inf')), '0'
+    for j, (ox, oy) in enumerate(((1, 1), (3, 1), (1, 3), (3, 3))):
+        px = k.op('add', k.op('shl', x, 2), ox)
+        py = k.op('add', k.op('shl', y, 2), oy)
+        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
+        v = k.channel(c, 0)
+        key = k.sel(rev, v, k.fs(f(0), v))               # bigger = nearer in both conventions
+        if j:
+            idx = k.sel(k.compare('ogt', key, best, 'float'), j, idx, 'i32')
+        best = k.v(f'call float @llvm.maxnum.f32(float {best},float {key})')
+    nx = k.op('or', k.op('and', k.op('shl', idx, 1), 2), 1)     # j & 1 -> x 3, else 1
+    ny = k.op('or', k.op('and', idx, 2), 1)                      # j & 2 -> y 3, else 1
+    k.e('  br label %f1q_join')
+    k.e('f1q_off:')
+    k.e('  br label %f1q_join')
+    k.e('f1q_join:')
+    return k.v(f'phi i32 [{nx},%f1q],[2,%f1q_off]'), k.v(f'phi i32 [{ny},%f1q],[2,%f1q_off]')
 
 
 EMITTERS = {'depth_near': depth_near, 'depth_mbs': depth_mbs}

@@ -76,7 +76,7 @@ def gmv_splat(k, s):
     on, _, scale, b = _setup(k, s)
     i, x, y = _start(k, on)
     t = k.desc(s['gtable'] + 32, 8)
-    ox, oy = f1q_sample(k, s, i)
+    ox, oy = f1q_sample(k, s, i, x, y)
     px = k.op('add', k.op('shl', x, 2), ox)
     py = k.op('add', k.op('shl', y, 2), oy)
     c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 3,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
@@ -128,7 +128,7 @@ def gmv_splat_w(k, s):
     t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
     tw = k.op('add', k.op('and', t2, 16383), 1)
     th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
-    ox, oy = f1q_sample(k, s, i)
+    ox, oy = f1q_sample(k, s, i, x, y)
     px = k.op('add', k.op('shl', x, 2), ox)
     py = k.op('add', k.op('shl', y, 2), oy)
     # nearest texel under the display pixel centre: floor((p + 0.5) * size / display), clamped to the target
