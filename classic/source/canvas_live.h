@@ -443,6 +443,17 @@ static uint32_t cv_gmv_flags_logged = 0xffffffffu;
 static volatile uint32_t cv_f1q = 1u;
 static uint32_t cv_f1q_logged = 0xffffffffu;
 #endif
+#if CV_PC && CV_WIDE
+/* gw2: pcnet reads the game vector as raw * scale (pcnet.py _vel), without the per-axis decode {ax, ay, bx, by} of a
+   gv_wide target (CV_GWIDE, gmv_splat_w) and without the display px -> target size mapping. So on a gv_wide target
+   (cv_mv_wide) the frame takes cv_mv_order (the gmv gather, gmv_splat_w with the decode) instead of pcnet, and A's
+   vectors written there by pc_vcopy (same wrong read) are not kept for the next frame (cv_pc_vseq = 0). Standard
+   targets: unchanged. File /data/bb_probe/pcw, re-read with gmv_flags every 2 s: '1' = the old behaviour (pcnet on
+   wide targets too), anything else or no file = the guard on. Proper decode inside pcnet: F4. */
+#define CV_PCW 1
+static volatile uint32_t cv_pcw = 0u;
+static uint32_t cv_pcw_logged = 0xffffffffu, cv_pcw_glogged;
+#endif
 
 static void canvas_flags_io(void)
 {
@@ -494,6 +505,30 @@ static void canvas_flags_io(void)
                qfile ? "from /data/bb_probe/f1q" : "default, no /data/bb_probe/f1q",
                q ? "nearest depth sample of the quarter cell" : "quarter cell centre (2, 2)");
             cv_f1q_logged = q;
+        }
+    }
+#endif
+#ifdef CV_PCW
+    {
+        uint32_t w = 0u;
+        int wfile = 0;
+        FILE *wf = fopen("/data/bb_probe/pcw", "r");
+        if (wf) {
+            char c4[8] = {0};
+            if (fgets(c4, sizeof(c4), wf)) {
+                const char *c = c4;
+                while (*c == ' ' || *c == '\t') c++;
+                if (*c == '1') w = 1u;
+            }
+            wfile = 1;
+            fclose(wf);
+        }
+        __atomic_store_n(&cv_pcw, w, __ATOMIC_RELEASE);
+        if (w != cv_pcw_logged) {
+            lg("CANVAS: pcw %s (%s): pcnet on a gv_wide target %s\n", w ? "1" : "0",
+               wfile ? "from /data/bb_probe/pcw" : "default, no /data/bb_probe/pcw",
+               w ? "allowed (old behaviour)" : "off, gmv gather with the decode");
+            cv_pcw_logged = w;
         }
     }
 #endif
@@ -1016,7 +1051,20 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         {
             uint32_t fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
             int vok = !cold && cv_pc_vseq && cv_pc_vseq + 1u == seq && cv_pc_vgen == mgen;
-            pcmode = !shadow && (fl & 16u) && vok && zuse;
+            int wguard = 0;   /* gw2: gv_wide target -> no pcnet, the gather (decode); no vprev for the next frame */
+#ifdef CV_PCW
+            wguard = cv_mv_wide && !__atomic_load_n(&cv_pcw, __ATOMIC_ACQUIRE);
+            if ((uint32_t)wguard != cv_pcw_glogged) {
+                float *wd4 = (float *)(t + CV_GWIDE / 4u);
+                if (wguard)
+                    lg("CANVAS: gv_wide target: pcnet off, gmv gather (decode x %.4f * raw %+.4f, y %.4f * raw %+.4f)\n",
+                       (double)wd4[0], (double)wd4[2], (double)wd4[1], (double)wd4[3]);
+                else
+                    lg("CANVAS: pcnet allowed again (%s)\n", cv_mv_wide ? "/data/bb_probe/pcw 1" : "standard target");
+                cv_pcw_glogged = (uint32_t)wguard;
+            }
+#endif
+            pcmode = !shadow && !wguard && (fl & 16u) && vok && zuse;
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
             /* the 12 logits: three RGBA FP16 textures on the quarter grid (pc_l5 -> pc_out) */
@@ -1034,7 +1082,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                    (fl >> 4) & 1u, vok ? "valid" : "not valid", zuse ? "valid" : "not valid", seq);
                 cv_pc_logged = (uint32_t)pcmode;
             }
-            cv_pc_vseq = shadow ? 0u : seq; cv_pc_vgen = mgen;     /* pc_vcopy runs in both mv orders (not the shadow) */
+            cv_pc_vseq = shadow || wguard ? 0u : seq; cv_pc_vgen = mgen;   /* pc_vcopy runs in both mv orders (not the shadow) */
         }
 #endif
         /* the gather's mask (weight of A) comes from gmv_resolve on the quarter grid. Not in the shadow: slot 40 is the
