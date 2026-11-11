@@ -76,14 +76,18 @@ def gmv_clear(k, s):
 
 
 def _start_f1q(k, s, on):
-    """_start, then the F1q sample; with a zidx buffer (pcnet builds) the index depth_near stored this frame"""
+    """_start, then the F1q sample; with a zidx buffer (pcnet builds) the index depth_near stored this frame.
+    speed4: B's near depth of the cell (depth_b, the splat key) is loaded first: it does not depend on the F1q index or
+    the vector, so it no longer costs a memory round trip of its own after them (same value, read before the f1q
+    branch; only the load moved). Returns i, x, y, (ox, oy), the depth_b value"""
     i, x, y = _start(k, on)
-    return i, x, y, f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute')
+    zb = k.read('depth_b', i)
+    return i, x, y, f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute'), zb
 
 
 def gmv_splat(k, s):
     on, _, scale, b = _setup(k, s)
-    i, x, y, (ox, oy) = _start_f1q(k, s, on)
+    i, x, y, (ox, oy), zb = _start_f1q(k, s, on)
     t = k.desc(s['gtable'] + 32, 8)
     px = k.op('add', k.op('shl', x, 2), ox)
     py = k.op('add', k.op('shl', y, 2), oy)
@@ -97,7 +101,7 @@ def gmv_splat(k, s):
     dy = k.sel(ok, k.fm(vy, q), f(0))
     _stf(k, b['gmv_vec'], k.op('shl', i, 1), dx)
     _stf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), 1), dy)
-    z = k.clampf(k.read('depth_b', i), 0, 1)
+    z = k.clampf(zb, 0, 1)
     zq = k.cast('fptosi', k.fm(z, f(16382)), 'float', 'i32')
     key = k.op('or', k.op('shl', k.op('add', zq, 1), KEY_SHIFT), i)
     mx = k.fa(k.cf(x), k.fm(dx, f(.5)))
@@ -129,7 +133,7 @@ def gmv_splat_w(k, s):
     decoded per axis with gwide {ax, ay, bx, by}: v = a * raw + b in display px, current -> previous (B -> A), as
     gvcal; the rest is gmv_splat."""
     on, _, _, b = _setup(k, s)
-    i, x, y, (ox, oy) = _start_f1q(k, s, on)
+    i, x, y, (ox, oy), zb = _start_f1q(k, s, on)
     t = k.desc(s['gtable'] + 32, 8)
     wd = k.desc(s['gwide'])
     ax, ay, bx, by = (k.cast('bitcast', k.v(f'extractelement <4 x i32> {wd},i32 {j}'), 'i32', 'float') for j in range(4))
@@ -153,7 +157,7 @@ def gmv_splat_w(k, s):
     dy = k.sel(ok, k.fm(vy, f(.25)), f(0))
     _stf(k, b['gmv_vec'], k.op('shl', i, 1), dx)
     _stf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), 1), dy)
-    z = k.clampf(k.read('depth_b', i), 0, 1)
+    z = k.clampf(zb, 0, 1)
     zq = k.cast('fptosi', k.fm(z, f(16382)), 'float', 'i32')
     key = k.op('or', k.op('shl', k.op('add', zq, 1), KEY_SHIFT), i)
     mx = k.fa(k.cf(x), k.fm(dx, f(.5)))
