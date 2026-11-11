@@ -1,5 +1,6 @@
 // scanlog.c - see scanlog.h
 #include "scanlog.h"
+#include "profile.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -197,6 +198,9 @@ void slog_io_tick(const char *title, const char *appver, uint64_t now)
         }
         slog_write(o, (size_t)k);
         g_sl_bytes += (uint32_t)k;
+#ifndef SLOG_HOST
+        prof_text(o);   // the one-run profile keeps the scan log lines too
+#endif
     }
 }
 int slog_enabled(void) { return g_sl_state != 2; }

@@ -125,6 +125,8 @@ void gv_frame_end(void);
 void gv_slot_stats(uint32_t slot);
 // IO thread, every 2 ms
 void gv_io_tick(void);
+// work-notify: the app version read at load ('' = not known)
+const char *gv_appver(void);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);
 // shader code / RSRC of the new passes (from shaders.h, set by main.c)

@@ -34,6 +34,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "gv.h"
 #include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
 #include "scanlog.h"   // persistent scan log /data/bb_probe/scan-<CUSA>.txt (queued anywhere, written by io_thread)
+#include "profile.h"   // one-run game profile /data/bb_probe/profile-<CUSA>-<ver>.bin (copies on io_thread)
 #include "vov_glue.h"
 #include "menu_combo.h"
 #include "title_families.h"
@@ -4071,6 +4072,41 @@ static void *io_thread(void *arg)
             char nm[160];
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
+            prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
+            static int prof_hdr = 0; static uint64_t prof_state_t = 0;
+            if (prof_enabled() && g_flips >= 120u && (!prof_hdr || io_now - prof_state_t >= 60000000ull)) {
+                prof_state_t = io_now;
+                char h[384];
+                size_t flex = 0;
+                ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex);
+                OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
+                sceKernelGetSystemSwVersion(&sw);
+                char fl[96]; size_t fo = 0;
+                static const char *fn[] = { "mv_fg", "depth_fg", "gv_wide", "gv_scan", "netpool", "notify", "scanlog",
+                                            "canvas_10bit", "gmv_flags", "depth_probe" };
+                for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
+                    char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
+                    OrbisKernelStat st;
+                    if (sceKernelStat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
+                        int k = snprintf(fl + fo, sizeof(fl) - fo, "%s%s", fo ? "," : "", fn[i]); if (k > 0) fo += (size_t)k;
+                    }
+                }
+                fl[fo] = 0;
+                int np_on = 0;
+#ifdef VCFG_NETPOOL
+                np_on = g_np.on;
+#endif
+                snprintf(h, sizeof(h), "%s v1: title %s ver %s fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
+                         "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
+                         "64K 0x%zx, flexible free 0x%zx | flags %s", prof_hdr ? "STATE" : "HEADER", g_title_id, gv_appver(),
+                         sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(), g_attr.format, g_attr.tilingMode, g_bw,
+                         g_bh, g_attr.pitchInPixel, g_flips, g_detected_60fps, g_inert_reason, g_canvas_mode, np_on,
+                         g_cfg.framegen, sceKernelGetDirectMemorySize(), dm_avail(0x200000), dm_avail(0x10000), flex,
+                         fo ? fl : "none");
+                prof_text(h);
+                char st2[256]; prof_stats(st2, sizeof(st2)); prof_text(st2);
+                prof_hdr = 1;
+            }
         }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
         int inert_due = g_cc_iolazy ? (!inert_checked && io_now - io_t0 >= CC_IO_INERT_US) : (poll_n == 5000);

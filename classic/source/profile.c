@@ -1,0 +1,335 @@
+// profile.c - see profile.h. Format v1 (little-endian), REPORT_NOTIFY.txt "profile format v1":
+//   file    = "VCFGPRF1" record*
+//   record  = u32 type, u32 len (payload bytes, a multiple of 4), payload
+//   TEXT    = u64 t_us, char text[len - 8] (NUL padded)
+//   SUBMITS = u32 round, u32 frame, u32 n, u32 cut, n x { u64 addr, u32 bytes, u16 call, u16 entry }
+//   CHUNK   = u64 addr, u32 kind, u32 frame, u32 round, u16 call, u16 entry, u32 ndw, u32 data[ndw], u32 flags
+//   END     = u64 t_us, char reason[]
+#include "profile.h"
+#include <string.h>
+#include <stdio.h>
+#ifndef PROF_HOST
+#include "plugin_common.h"
+static uint64_t prof_now(void) { return sceKernelGetProcessTime(); }
+#define PROF_DIR "/data/bb_probe"
+static int prof_flag_read(char *b, int cap)
+{
+    int n = -1, fd = sceKernelOpen(PROF_DIR "/profile", 0, 0);
+    if (fd >= 0) { n = (int)sceKernelRead(fd, b, (size_t)cap); sceKernelClose(fd); }
+    return n;
+}
+static int prof_open_file(const char *path, const char *old)
+{
+    sceKernelUnlink(old);
+    rename(path, old);
+    return sceKernelOpen(path, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+}
+static int prof_write(int fd, const void *p, size_t n) { return (int)sceKernelWrite(fd, p, n); }
+static void prof_close(int fd) { sceKernelClose(fd); }
+#else
+uint64_t prof_now(void);
+int prof_flag_read(char *b, int cap);
+int prof_open_file(const char *path, const char *old);
+int prof_write(int fd, const void *p, size_t n);
+void prof_close(int fd);
+#define PROF_DIR "/data/bb_probe"
+#endif
+
+#define P_TYPE(h)  ((h) >> 30)
+#define P_COUNT(h) (((h) >> 16) & 0x3FFFu)
+#define P_OP(h)    (((h) >> 8) & 0xFFu)
+
+// ---------------------------------------------------------------------------------------------------------------
+// game thread
+static volatile int g_pon = 1;        // 0 = off (flag) / closed: nothing at all
+static volatile int g_parm = 0;       // a capture wants the entry lists
+static struct { prof_ent_t e[PROF_MAXE]; uint32_t n, calls, cut; uint64_t dw; } g_pc;
+static struct { volatile uint32_t seq; prof_ent_t e[PROF_MAXE]; uint32_t n, calls, cut, frame; } g_pub;
+static volatile uint32_t g_pframe = 0, g_plk = 0, g_pcont = 0;   // g_plk: submits from several threads (try-lock)
+static struct { uint32_t frames, cmin, cmax, emax, hc[64], hdw[32]; uint64_t dwmin, dwmax, dwsum; } g_pst;
+
+void prof_submit(uint32_t count, void *const dcb[], const uint32_t *dcbSz)
+{
+    if (!g_pon || !dcb || !dcbSz) return;
+    if (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) { g_pcont++; return; }   // never wait on the game thread
+    g_pc.calls++;
+    for (uint32_t i = 0; i < count; i++) {
+        g_pc.dw += dcbSz[i] / 4u;
+        if (!g_parm) continue;
+        if (g_pc.n < PROF_MAXE) {
+            prof_ent_t *e = &g_pc.e[g_pc.n++];
+            e->a = (uint64_t)(uintptr_t)dcb[i]; e->bytes = dcbSz[i]; e->call = (uint16_t)(g_pc.calls - 1u); e->entry = (uint16_t)i;
+        } else g_pc.cut++;
+    }
+    __atomic_store_n(&g_plk, 0u, __ATOMIC_RELEASE);
+}
+
+void prof_flip(void)
+{
+    if (!g_pon) return;
+    if (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) { g_pcont++; return; }
+    if (g_pc.calls) {   // statistics of this frame
+        uint32_t c = g_pc.calls;
+        if (!g_pst.frames || c < g_pst.cmin) g_pst.cmin = c;
+        if (c > g_pst.cmax) g_pst.cmax = c;
+        if (g_pc.n > g_pst.emax) g_pst.emax = g_pc.n;
+        g_pst.hc[c < 63u ? c : 63u]++;
+        uint32_t lg = 0; uint64_t d = g_pc.dw; while (d > 1u && lg < 31u) { d >>= 1; lg++; }
+        g_pst.hdw[lg]++;
+        if (!g_pst.frames || g_pc.dw < g_pst.dwmin) g_pst.dwmin = g_pc.dw;
+        if (g_pc.dw > g_pst.dwmax) g_pst.dwmax = g_pc.dw;
+        g_pst.dwsum += g_pc.dw;
+        g_pst.frames++;
+    }
+    if (g_parm && g_pc.n) {   // publish (seqlock: odd while writing)
+        __atomic_add_fetch(&g_pub.seq, 1u, __ATOMIC_ACQ_REL);
+        memcpy(g_pub.e, g_pc.e, g_pc.n * sizeof(prof_ent_t));
+        g_pub.n = g_pc.n; g_pub.calls = g_pc.calls; g_pub.cut = g_pc.cut; g_pub.frame = g_pframe;
+        __atomic_add_fetch(&g_pub.seq, 1u, __ATOMIC_ACQ_REL);
+    }
+    g_pframe++;
+    g_pc.n = 0; g_pc.calls = 0; g_pc.cut = 0; g_pc.dw = 0;
+    __atomic_store_n(&g_plk, 0u, __ATOMIC_RELEASE);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// IO thread
+static int g_pst8 = 0;                // 0 not open, 1 open, 2 off / closed
+static int g_pfd = -1;
+static uint32_t g_pbytes = 0;
+static int (*g_prd)(const void *p, size_t n) = NULL;
+static uint32_t g_pgame = 0;          // the largest game frame (draws) a scan saw
+static uint64_t g_popen_t = 0;
+static struct { uint64_t a; uint32_t ndw; uint8_t kind, depth; } g_pq[PROF_MAXP];
+static uint32_t g_pqn = 0, g_pqi = 0;
+static uint64_t g_pseen[2048];
+static struct { uint64_t a, bytes; char desc[112]; } g_ptg[PROF_TGT_N];
+static uint32_t g_ptgn = 0;
+static uint32_t g_round = 0, g_next = 0, g_rframe = ~0u, g_lastf = ~0u, g_tdone = 0;
+static uint32_t g_sh[0x400];          // SH register shadow of the parse (user-data pointers are often split in 2 writes)
+static uint32_t g_stage[4096];        // 16 KB staging
+
+void prof_set_readable(int (*fn)(const void *p, size_t n)) { g_prd = fn; }
+int prof_enabled(void) { return g_pon && g_pst8 != 2; }
+void prof_game_frame(uint32_t draws) { if (draws > g_pgame) g_pgame = draws; }
+
+static int prof_room(uint32_t n) { return g_pst8 == 1 && g_pbytes + n + 64u <= PROF_CAP; }
+static void prof_raw(const void *p, uint32_t n) { if (g_pfd >= 0 && n) { prof_write(g_pfd, p, n); g_pbytes += n; } }
+static void prof_rec(uint32_t type, uint32_t len) { uint32_t h[2] = { type, len }; prof_raw(h, 8); }
+
+static void prof_text_t(uint32_t type, const char *s)
+{
+    size_t n = strlen(s), pad = (4u - ((n + 8u) & 3u)) & 3u;
+    if (!prof_room((uint32_t)(n + 24u))) return;
+    uint64_t t = prof_now();
+    prof_rec(type, (uint32_t)(8u + n + pad));
+    prof_raw(&t, 8); prof_raw(s, (uint32_t)n);
+    static const char z[4] = { 0, 0, 0, 0 };
+    prof_raw(z, (uint32_t)pad);
+}
+void prof_text(const char *line) { if (line && line[0]) prof_text_t(PROF_R_TEXT, line); }
+
+void prof_target(uint64_t addr, uint64_t bytes, const char *desc)
+{
+    if (!addr || !bytes) return;
+    for (uint32_t i = 0; i < g_ptgn; i++) if (g_ptg[i].a == addr) return;
+    if (g_ptgn >= PROF_TGT_N) return;
+    g_ptg[g_ptgn].a = addr; g_ptg[g_ptgn].bytes = bytes;
+    snprintf(g_ptg[g_ptgn].desc, sizeof(g_ptg[0].desc), "%s", desc ? desc : "");
+    g_ptgn++;
+}
+
+static int prof_seen(uint64_t a)   // dedupe of IBs / tables per file
+{
+    uint32_t h = (uint32_t)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 53);   // 11 bits
+    for (int i = 0; i < 32; i++) {
+        uint32_t j = (h + (uint32_t)i) & 2047u;
+        if (g_pseen[j] == a) return 1;
+        if (!g_pseen[j]) { g_pseen[j] = a; return 0; }
+    }
+    return 1;   // full: treat as seen (bounded)
+}
+static void prof_push(uint64_t a, uint32_t ndw, int kind, int depth)
+{
+    if (!a || (a & 3u) || a < 0x100000ull || a >= (1ull << 47) || !ndw || g_pqn >= PROF_MAXP) return;
+    if (prof_seen(a)) return;
+    g_pq[g_pqn].a = a; g_pq[g_pqn].ndw = ndw; g_pq[g_pqn].kind = (uint8_t)kind; g_pq[g_pqn].depth = (uint8_t)depth;
+    g_pqn++;
+}
+
+// copy ndw dwords at a into a CHUNK record; returns 1 written. Flags: CHANGED when sampled dwords differ after the copy
+static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t entry)
+{
+    if (!g_prd || !ndw) return 0;
+    uint32_t flags = 0;
+    if (ndw > PROF_IB_MAX) { ndw = PROF_IB_MAX; flags |= PROF_F_CUT; }
+    if (!g_prd((const void *)(uintptr_t)a, (size_t)ndw * 4u)) return 0;
+    if (!prof_room(ndw * 4u + 40u)) return 0;
+    prof_rec(PROF_R_CHUNK, 28u + ndw * 4u + 4u);
+    struct { uint64_t a; uint32_t kind, frame, round; uint16_t call, entry; uint32_t ndw; } h =
+        { a, (uint32_t)kind, g_rframe, g_round, call, entry, ndw };
+    prof_raw(&h, 28);
+    const uint32_t *src = (const uint32_t *)(uintptr_t)a;
+    uint32_t samp[64], ns = 0, step = ndw / 64u ? ndw / 64u : 1u;
+    for (uint32_t o = 0; o < ndw; o += 4096u) {
+        uint32_t n = ndw - o < 4096u ? ndw - o : 4096u;
+        memcpy(g_stage, src + o, n * 4u);
+        for (uint32_t k = 0; k < n; k++)
+            if (((o + k) % step) == 0 && ns < 64u) samp[ns++] = g_stage[k];
+        prof_raw(g_stage, n * 4u);
+    }
+#ifdef PROF_HOST
+    { extern void prof_host_mid(void); prof_host_mid(); }   // test: a rewrite between the copy and the check
+#endif
+    for (uint32_t k = 0, i = 0; k < ndw && i < ns; k += step, i++)   // the game rewrote it while we copied?
+        if (src[k] != samp[i]) { flags |= PROF_F_CHANGED; break; }
+    prof_raw(&flags, 4);
+    return 1;
+}
+
+// the IBs and descriptor tables a command buffer references (from the game memory, after its copy)
+static void prof_parse(const uint32_t *p, uint32_t ndw, int depth)
+{
+    for (uint32_t i = 0; i < ndw; ) {
+        uint32_t h = p[i], t = P_TYPE(h);
+        if (t == 2u) { i++; continue; }
+        uint32_t n = (t == 3u && P_OP(h) == 0x10u && P_COUNT(h) == 0x3FFFu) ? 1u : P_COUNT(h) + 2u;
+        if (t != 3u && t != 0u) break;
+        if (n > ndw - i) break;
+        const uint32_t *b = p + i + 1;
+        uint32_t nb = n - 1u, op = P_OP(h);
+        if (t == 3u && op == 0x76u && nb >= 2u) {                       // SET_SH_REG
+            uint32_t off = b[0] & 0xFFFFu;
+            for (uint32_t k = 0; k + 1u < nb && off + k < 0x400u; k++) g_sh[off + k] = b[1 + k];
+        } else if (t == 3u && op == 0x3Fu && nb >= 3u && depth < 2) {   // INDIRECT_BUFFER
+            uint64_t a = (uint64_t)(b[0] & ~3u) | ((uint64_t)(b[1] & 0xFFFFu) << 32);
+            prof_push(a, b[2] & 0xFFFFFu, PROF_K_IB, depth + 1);
+        } else if (t == 3u && ((op >= 0x24u && op <= 0x2Eu) || op == 0x30u || op == 0x35u || op == 0x38u ||
+                               op == 0x9Cu || op == 0x9Du || op == 0x15u || op == 0x16u)) {   // draw / dispatch
+            static const uint32_t ud[3] = { 0x00Cu, 0x04Cu, 0x240u };
+            for (int s = 0; s < 3; s++)
+                for (uint32_t k = 0; k + 1u < 16u; k++) {
+                    uint64_t a = (uint64_t)g_sh[ud[s] + k] | ((uint64_t)g_sh[ud[s] + k + 1u] << 32);
+                    if (!(a & 3u) && a >= 0x100000ull && a < (1ull << 47)) prof_push(a, PROF_TBL_DW, PROF_K_TABLE, depth + 1);
+                }
+        }
+        i += n;
+    }
+}
+
+static void prof_end(const char *why)
+{
+    if (g_pst8 != 1) return;
+    char s[160];
+    prof_stats(s, sizeof(s));
+    prof_text(s);
+    g_pbytes = 0;   // room for the END record
+    prof_text_t(PROF_R_END, why);
+    prof_close(g_pfd); g_pfd = -1; g_pst8 = 2; g_parm = 0;
+}
+
+size_t prof_stats(char *out, size_t cap)
+{
+    int k = snprintf(out, cap, "STATS frames %u, submit calls / frame %u..%u, entries recorded max %u, contended %u, dw / "
+                     "frame %llu..%llu (avg %llu) | calls hist:", g_pst.frames, g_pst.cmin, g_pst.cmax, g_pst.emax, g_pcont,
+                     (unsigned long long)g_pst.dwmin, (unsigned long long)g_pst.dwmax,
+                     (unsigned long long)(g_pst.frames ? g_pst.dwsum / g_pst.frames : 0));
+    size_t o = k > 0 ? (size_t)k : 0;
+    for (uint32_t c = 0; c < 64u && o + 12u < cap; c++)
+        if (g_pst.hc[c]) { k = snprintf(out + o, cap - o, " %u:%u", c, g_pst.hc[c]); if (k > 0) o += (size_t)k; }
+    return o;
+}
+
+void prof_io_tick(const char *title, const char *ver, uint64_t now)
+{
+    if (!g_pon || g_pst8 == 2) return;
+    if (g_pst8 == 0) {
+        if (!title || !title[0] || !strncmp(title, "UNKNOWN", 7)) return;
+        if (!g_popen_t) g_popen_t = now;
+        if ((!ver || !ver[0]) && now - g_popen_t < 30000000ull) return;   // the version from gv (30 s at most)
+        char b[32];
+        int n = prof_flag_read(b, (int)sizeof(b) - 1);
+        if (n > 0) {
+            b[n] = 0;
+            for (int i = 0; b[i]; i++) if (b[i] >= 'A' && b[i] <= 'Z') b[i] = (char)(b[i] - 'A' + 'a');
+            if (strstr(b, "off")) { g_pon = 0; g_pst8 = 2; return; }
+        }
+        char path[112], old[120];
+        snprintf(path, sizeof(path), PROF_DIR "/profile-%s-%s.bin", title, ver && ver[0] ? ver : "unknown");
+        snprintf(old, sizeof(old), PROF_DIR "/profile-%s-%s.old.bin", title, ver && ver[0] ? ver : "unknown");
+        g_pfd = prof_open_file(path, old);
+        if (g_pfd < 0) { g_pon = 0; g_pst8 = 2; return; }
+        g_pst8 = 1;
+        prof_raw(PROF_MAGIC, 8);
+        char t[160];
+        snprintf(t, sizeof(t), "OPEN profile v1 title %s ver %s cap %u MB rounds %u", title, ver && ver[0] ? ver : "?",
+                 PROF_CAP >> 20, PROF_ROUNDS);
+        prof_text(t);
+    }
+    if (g_pbytes + (1u << 20) > PROF_CAP) { prof_end("cap reached"); return; }
+    if (g_round >= PROF_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); } return; }
+    if (g_pgame < 64u || !g_prd) { g_parm = 0; return; }   // gameplay only (a game-size scan seen)
+    g_parm = 1;
+    // the latest published frame
+    uint32_t s1 = __atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return;
+    static prof_ent_t e[PROF_MAXE];
+    uint32_t n = g_pub.n, fr = g_pub.frame, cut = g_pub.cut;
+    if (n > PROF_MAXE) return;
+    memcpy(e, g_pub.e, n * sizeof(prof_ent_t));
+    if (__atomic_load_n(&g_pub.seq, __ATOMIC_ACQUIRE) != s1 || !n) return;
+    if (fr == g_lastf) return;   // one entry per new frame
+    g_lastf = fr;
+    if (g_next == 0 && g_pqn == 0) {   // a round starts: the entry list of this frame
+        g_rframe = fr;
+        uint32_t len = 16u + n * 16u;
+        if (!prof_room(len)) { prof_end("cap reached"); return; }
+        prof_rec(PROF_R_SUBMITS, len);
+        uint32_t hd[4] = { g_round, fr, n, cut };
+        prof_raw(hd, 16);
+        prof_raw(e, n * 16u);
+        memset(g_sh, 0, sizeof(g_sh));
+    }
+    g_rframe = fr;
+    if (g_next < n) {   // one submit entry of this frame (each entry from the frame current when it is copied)
+        const prof_ent_t *x = &e[g_next];
+        uint32_t ndw = x->bytes / 4u;
+        if (prof_copy(x->a, ndw, PROF_K_DCB, x->call, x->entry) && g_prd((const void *)(uintptr_t)x->a, (size_t)ndw * 4u))
+            prof_parse((const uint32_t *)(uintptr_t)x->a, ndw > PROF_IB_MAX ? PROF_IB_MAX : ndw, 0);
+        g_next++;
+        return;
+    }
+    uint64_t t0 = prof_now();
+    while (g_pqi < g_pqn && prof_now() - t0 < 8000u) {   // IBs and tables, <= 8 ms of this thread per tick
+        uint32_t i = g_pqi++;
+        if (prof_copy(g_pq[i].a, g_pq[i].ndw, g_pq[i].kind, 0xFFFFu, 0xFFFFu) && g_pq[i].kind == PROF_K_IB &&
+            g_prd((const void *)(uintptr_t)g_pq[i].a, (size_t)g_pq[i].ndw * 4u))
+            prof_parse((const uint32_t *)(uintptr_t)g_pq[i].a, g_pq[i].ndw, g_pq[i].depth);
+        else if (g_pq[i].kind == PROF_K_TABLE && g_pq[i].depth < 2) {   // one level of nested tables (EUD)
+            const uint32_t *tb = (const uint32_t *)(uintptr_t)g_pq[i].a;
+            if (g_prd(tb, 32u * 4u))
+                for (uint32_t k = 0; k + 1u < 32u; k += 2u) {
+                    uint64_t a = (uint64_t)tb[k] | ((uint64_t)tb[k + 1u] << 32);
+                    if (!(a & 7u) && a >= 0x100000ull && a < (1ull << 47)) prof_push(a, PROF_TBL_DW, PROF_K_TABLE, 2);
+                }
+        }
+    }
+    if (g_pqi < g_pqn) return;
+    for (uint32_t t = g_tdone; t < g_ptgn; t++) {   // raw blocks of the candidate targets (this frame's contents)
+        char d[160];
+        snprintf(d, sizeof(d), "TARGET %010llx bytes %llu round %u: %s", (unsigned long long)g_ptg[t].a,
+                 (unsigned long long)g_ptg[t].bytes, g_round, g_ptg[t].desc);
+        prof_text(d);
+        for (uint32_t k = 0; k < PROF_TGT_BLK; k++) {
+            uint64_t off = g_ptg[t].bytes / PROF_TGT_BLK * k;
+            off &= ~(uint64_t)(PROF_TGT_BB - 1u);
+            prof_copy(g_ptg[t].a + off, PROF_TGT_BB / 4u, PROF_K_TARGET, (uint16_t)t, (uint16_t)k);
+        }
+    }
+    char s[96];
+    snprintf(s, sizeof(s), "ROUND %u done: %u entries, %u IBs / tables, %u targets, %u bytes so far", g_round, n, g_pqn,
+             g_ptgn, g_pbytes);
+    prof_text(s);
+    g_round++; g_next = 0; g_pqn = 0; g_pqi = 0;
+    if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); }
+}

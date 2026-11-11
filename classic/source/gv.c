@@ -9,6 +9,7 @@
 #include "pm4scan.h"
 #include "vnotify.h"   // on-screen notifications: queued here, sent by main.c io_thread
 #include "scanlog.h"   // scan log: queued here, written by main.c io_thread
+#include "profile.h"   // one-run game profile: entry lists here (game thread), copies on the IO thread
 #include "gvcal.h"
 #include "gvwide.h"
 #include "title_families.h"   // regional families: flag lists, profiles
@@ -202,6 +203,9 @@ static int mem_ok(uintptr_t a, size_t n, int32_t need) { return mem_okc(&g_mcw, 
 // the canvas target checks (gv_zfg_target / gv_mvfg_target / mvw_target): their own cache, emptied for each check
 static int mem_ok_canvas(uintptr_t a, size_t n, int32_t need) { g_mcc.n = 0; return mem_okc(&g_mcc, a, n, need); }
 static int pm4_readable(const void *p, size_t n, void *u) { (void)u; return mem_ok((uintptr_t)p, n, PROT_CPU_READ); }
+static mcache_t g_mcp;   // profile copies (IO thread)
+static int prof_rd(const void *p, size_t n) { g_mcp.n = 0; return mem_okc(&g_mcp, (uintptr_t)p, n, PROT_CPU_READ); }
+const char *gv_appver(void) { return g_appver; }
 static uint64_t pm4_clock(void *u) { (void)u; return sceKernelGetProcessTime(); }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1257,6 +1261,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
         vn_event(VN_SEARCH, 0, 0);                // round 2: the 'searching' notification when the gv_scan search starts
     }
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
+    prof_set_readable(prof_rd);   // profile copies (IO thread): their own VirtualQuery cache
     g_pd_split = split;
     g_mv = diag == 1 && mv;
     g_probe = 1;
@@ -1385,6 +1390,7 @@ static void cs_now(pm4_csregs_t *o)
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,
                     void **od, uint32_t *os, void **oc, uint32_t *ocs, int is_flip)
 {
+    if (count && dcb && dcbSz) prof_submit(count, dcb, dcbSz);   // profile: (pointer, size) per entry, statistics
     if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }
     uint32_t nout = 0, npre = 0;
@@ -1656,6 +1662,7 @@ uint32_t *gv_emit_after_gv8(uint32_t *p, uint32_t seq, uint32_t slot)
 
 void gv_frame_end(void)
 {
+    prof_flip();   // profile: publish this frame's entry list (a capture is armed), per-frame statistics
     if (!g_live) return;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return;
     if (R.begun && R.mode == PM4_FULL && R.dq.n) {   // scan frame without a flip call (VideoOut flip): walk it now
@@ -2877,6 +2884,18 @@ static void probe_scan(void)
     if (g_mv || g_mvfg || g_gvwide) mv_collect(f);
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
     if (g_gvwide) mvw_scan_log(f);
+    if (f->draws >= GVW_GAME_DRAWS) {   // profile: gameplay seen; candidate targets (16_16 / full-size depth) to sample
+        prof_game_frame(f->draws);
+        for (uint32_t i = 0; i < f->nrt; i++) {
+            const pm4_rt_t *r = &f->rt[i];
+            if (!((r->d.depth && r->w >= 640u) || (!r->d.depth && r->d.fmt == 5u && r->w >= 480u))) continue;
+            char d[112];
+            snprintf(d, sizeof(d), "%s %s %ux%u pitch %u allocH %u tile %u bpp %u draws %u flags %04x score %d",
+                     pm4_fmt_name(r->d.depth, r->d.fmt), pm4_num_name(r->d.num), r->w, r->h, r->d.pitch, r->d.alloc_h,
+                     r->d.tile, r->bpp, r->draws, r->flags, r->score);
+            prof_target(r->base, r->size, d);
+        }
+    }
     if (g_mvfg) mvfg_pick();
     int bz = -1, bd = -1;
     for (uint32_t i = 0; i < f->nrt; i++) {
