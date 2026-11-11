@@ -223,6 +223,30 @@ def _vel(k, s, px, py, scale):
     return (k.v(f'phi float [{wx},%vw{n}],[{sx},%vs{n}]'), k.v(f'phi float [{wy},%vw{n}],[{sy},%vs{n}]'))
 
 
+def _vel_n(k, s, pts, scale):
+    """_vel at several pixels with ONE uniform F4 branch: every load of a side is issued before the first use (one
+    memory round trip for all of them). Per pixel exactly _vel's arithmetic (same load, same decode / clean)."""
+    w = getattr(k, 'vw', None)
+    t = k.desc(s['gtable'] + 32, 8)
+    if w is None:
+        cs = [_img_load(k, t, px, py, 3) for px, py in pts]
+        return [(_clean(k, k.channel(c, 0), scale), _clean(k, k.channel(c, 1), scale)) for c in cs]
+    k.blocks = getattr(k, 'blocks', 0) + 1
+    n = k.blocks
+    k.e(f'  br i1 {w["on"]},label %vw{n},label %vs{n}')
+    k.e(f'vw{n}:')
+    cws = [_img_load(k, t, *_texel(k, w, px, py), 3) for px, py in pts]
+    ws = [(_clean1(k, k.fa(k.fm(k.channel(c, 0), w['ax']), w['bx'])),
+           _clean1(k, k.fa(k.fm(k.channel(c, 1), w['ay']), w['by']))) for c in cws]
+    k.e(f'  br label %vj{n}')
+    k.e(f'vs{n}:')
+    css = [_img_load(k, t, px, py, 3) for px, py in pts]
+    ss = [(_clean(k, k.channel(c, 0), scale), _clean(k, k.channel(c, 1), scale)) for c in css]
+    k.e(f'  br label %vj{n}')
+    k.e(f'vj{n}:')
+    return [tuple(k.v(f'phi float [{wv[j]},%vw{n}],[{sv[j]},%vs{n}]') for j in range(2)) for wv, sv in zip(ws, ss)]
+
+
 def _texel(k, w, px, py):
     """gmv_splat_w's texel of display pixel p: floor((p + .5) * size / display) clamped to [0, size - 1]; trunc in place of
     floor (equal after the clamp: only (-1, 0) differs and goes to 0 both ways)"""
@@ -494,19 +518,22 @@ def _reduce(k, vals, ops):
 
 
 def pc_cell(k, s):
+    """speed4: the 4 pixels of the lane's row unrolled (was k.accumulate: a loop with one memory round trip per pixel):
+    the 4 depth loads, the 4 game-vector loads (_vel_n: one uniform F4 branch for all 4) and the gmv_key load are
+    issued together, one wait. Same values and the same order of operations as the loop (acc = (acc op v) + 0.0 per
+    pixel, as accumulate's back edge), so bit for bit"""
     scale = _setup(k, s, vel=True)
     px0, py, i = _tile(k, s)
-
-    def body(it, a):
-        px = k.op('add', px0, it)
-        zr = _zfull(k, s, px, py)          # before _vel: its load is not held behind _vel's branch (F4)
-        vx, vy = _vel(k, s, px, py, scale)
-        z = _lz(k, zr)
-        return [k.fa(a[0], vx), k.fa(a[1], vy), _mx(k, a[2], z)]
-    r = k.accumulate('px', 4, [f(0), f(0), f(-1e30)], body)
-    sx, sy, zc = _reduce(k, r, ['add', 'add', 'max'])
     kd = k.desc(s['gtable'] + 64)
     key = k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {kd},i32 {k.op("shl", i, 2)},i32 0,i32 0)')
+    pxs = [k.op('add', px0, it) for it in range(4)]
+    zrs = [_zfull(k, s, px, py) for px in pxs]
+    vel = _vel_n(k, s, [(px, py) for px in pxs], scale)
+    a = [f(0), f(0), f(-1e30)]
+    for zr, (vx, vy) in zip(zrs, vel):
+        z = _lz(k, zr)
+        a = [k.v(f'fadd float {v},0.0') for v in (k.fa(a[0], vx), k.fa(a[1], vy), _mx(k, a[2], z))]
+    sx, sy, zc = _reduce(k, a, ['add', 'add', 'max'])
     hole = k.sel(k.compare('eq', key, 0), f(1), f(0))
     d = _vdesc(k, s, 'cellstat')
     b = k.op('shl', i, 4)
