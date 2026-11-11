@@ -4074,7 +4074,8 @@ static void *io_thread(void *arg)
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
             prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
             static int prof_hdr = 0; static uint64_t prof_state_t = 0;
-            if (prof_enabled() && g_flips >= 120u && (!prof_hdr || io_now - prof_state_t >= 60000000ull)) {
+            uint32_t prof_flips = g_flips + g_vo_submit_flips;
+            if (prof_enabled() && prof_flips >= 120u && (!prof_hdr || io_now - prof_state_t >= 60000000ull)) {
                 prof_state_t = io_now;
                 char h[384];
                 size_t flex = 0;
@@ -4100,7 +4101,7 @@ static void *io_thread(void *arg)
                          "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
                          "64K 0x%zx, flexible free 0x%zx | flags %s", prof_hdr ? "STATE" : "HEADER", g_title_id, gv_appver(),
                          sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(), g_attr.format, g_attr.tilingMode, g_bw,
-                         g_bh, g_attr.pitchInPixel, g_flips, g_detected_60fps, g_inert_reason, g_canvas_mode, np_on,
+                         g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps, g_inert_reason, g_canvas_mode, np_on,
                          g_cfg.framegen, sceKernelGetDirectMemorySize(), dm_avail(0x200000), dm_avail(0x10000), flex,
                          fo ? fl : "none");
                 prof_text(h);
@@ -5968,6 +5969,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         g_vo_last_submit_enter_t = vo_t_hib;
         lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
         int32_t vr_hib = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+        prof_flip();
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr_hib;
     }
@@ -6178,6 +6180,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     g_vo_last_submit_enter_t = vo_t_fb;
     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_fb, 0ull);
     int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+    prof_flip();
     if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
     return vr;
 }

@@ -247,6 +247,25 @@ static void test_p2_wbuf_and_budget(void)
            wr_calls, wr_non16k, wr_bytes, (unsigned long long)max_tick_us, ticks);
 }
 
+/* AUTH1 P3: decoupled SubmitCommandBuffers + non-injected VideoOutSubmitFlip frame boundaries, zero game-thread I/O */
+static void test_p3_decoupled_vout_flips(void)
+{
+    memset(&g_pst, 0, sizeof(g_pst));
+    memset(&g_pc, 0, sizeof(g_pc));
+    memset(&g_pub, 0, sizeof(g_pub));
+    g_pon = 1; g_parm = 0; g_pframe = 0; g_plk = 0;
+    uint32_t w0 = wr_calls;
+    for (int f = 0; f < 120; f++) {
+        for (int c = 0; c < 3; c++) { void *p = (void *)(uintptr_t)ent_a[c]; uint32_t sz = ent_n[c] * 4u; prof_submit(1, &p, &sz); }
+        prof_flip();   /* called on non-injected sceVideoOutSubmitFlip */
+    }
+    ASSERT(wr_calls == w0 && g_pub.seq == 0u);   /* zero I/O and zero publish memcpy when disarmed */
+    ASSERT(g_pst.frames == 120u && g_pst.cmin == 3u && g_pst.cmax == 3u);
+    char st[256];
+    prof_stats(st, sizeof(st));
+    ASSERT(strstr(st, "STATS frames 120, submit calls / frame 3..3") != NULL);
+}
+
 int main(void)
 {
     mem = (uint8_t *)VirtualAlloc((void *)(uintptr_t)BASE, 64u << 20, 0x3000, 0x04);
@@ -278,7 +297,8 @@ int main(void)
     char s[256]; prof_stats(s, sizeof(s)); prof_text(s);
     prof_end("test end");
     test_p2_wbuf_and_budget();
-    printf("AUTH1-P1/P2 staging-only parse, 16KB write buffer, target resume & <=6ms budget OK; file closed\n");
+    test_p3_decoupled_vout_flips();
+    printf("AUTH1-P1/P2/P3 staging-only parse, 16KB write buffer, <=6ms budget & all flip paths OK; file closed\n");
     return 0;
 }
 """
@@ -343,6 +363,37 @@ def check_p1_static() -> None:
     assert "(const uint32_t *)(uintptr_t)g_pq" not in prof_c, "live IB/table parse still present"
 
 
+def check_p3_flip_paths() -> None:
+    main_c = (SRC / "main.c").read_text(encoding="utf-8")
+    gv_c = (SRC / "gv.c").read_text(encoding="utf-8")
+    prof_c = (SRC / "profile.c").read_text(encoding="utf-8")
+    fe = gv_c[gv_c.index("void gv_frame_end(void)"):]
+    fe = fe[:fe.index("\n}\n") + 3]
+    assert "prof_flip();" in fe[:fe.index("if (!g_live)")], "gv_frame_end must call prof_flip before early returns"
+    for fn in ("sceGnmSubmitAndFlipCommandBuffers_hook", "sceGnmSubmitAndFlipCommandBuffersForWorkload_hook"):
+        body = main_c[main_c.index(f"int32_t {fn}("):]
+        body = body[:body.index("\n}\n") + 3]
+        assert "gv_frame_end();" in body, f"{fn} missing gv_frame_end"
+    vout = main_c[main_c.index("int32_t sceVideoOutSubmitFlip_hook("):]
+    vout = vout[:vout.index("\n}\n") + 3]
+    rets = [m.group(1).strip() for m in re.finditer(r"\breturn\s+([^;]+);", vout)]
+    assert rets == ["vr", "vr_hib", "vr1", "vr"], f"unexpected sceVideoOutSubmitFlip_hook returns: {rets}"
+    passthru = vout[:vout.index("gv_note_submit")]
+    assert "prof_flip()" not in passthru and "gv_frame_end()" not in passthru, "nested/blank pass-through must not flip"
+    hib = vout[vout.index("if (on_sub_hibernation_gate"):vout.index("return vr_hib;")]
+    assert "prof_flip();" in hib and "gv_frame_end()" not in hib, "hibernated VideoOutSubmitFlip missing cheap prof_flip"
+    inj = vout[vout.index("if (n > 0)"):vout.index("return vr1;")]
+    assert "gv_frame_end();" in inj, "injected VideoOutSubmitFlip missing gv_frame_end"
+    fb = vout[vout.rindex("#endif"):vout.rindex("return vr;")]
+    assert "prof_flip();" in fb and "gv_frame_end()" not in fb, "non-injected VideoOutSubmitFlip missing cheap prof_flip"
+    io = main_c[main_c.index("static void *io_thread(void *arg)"):]
+    io = io[:io.index("\nstatic ", 10)]
+    hdr_blk = io[io.index("prof_io_tick("):io.index("prof_hdr = 1;")]
+    assert "g_vo_submit_flips" in hdr_blk, "io_thread HEADER/STATE gate must count g_vo_submit_flips"
+    gt = prof_c[prof_c.index("void prof_submit("):prof_c.index("// IO thread")]
+    assert "sceKernel" not in gt and "prof_write" not in gt and "prof_copy" not in gt and "prof_parse" not in gt
+
+
 def main() -> None:
     prof = OUT / "profile-CUSA99999-01.00.bin"
     OUT.mkdir(parents=True, exist_ok=True)
@@ -370,6 +421,7 @@ def main() -> None:
     p1_cut = [c for c in pr["chunks"] if c["addr"] == 0x0883200000 and c["ndw"] == 8192]
     assert p1_cut and (p1_cut[0]["flags"] & 2), "mid-copy unmap must set PROF_F_CUT and preserve framing"
     check_p1_static()
+    check_p3_flip_paths()
     pr2 = PR.parse(pathlib.Path(str(prof) + ".p2"))
     assert not pr2["truncated"] and pr2["end"] and pr2["end"][1] == "p2 end"
     p2_tgts = [c for c in pr2["chunks"] if c["kind"] == 3]
