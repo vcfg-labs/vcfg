@@ -304,7 +304,14 @@ def _reset_gate(k, w, h, label='work'):
 
 def geometry(k, s, px, py, X, Y, vA, scale):
     """sample positions of pixel p: q1 = p - .5 vB(p), q2 = p - .5 vB(n1), b1 = q1 + vB(n1), b2 = q2 + vB(n2),
-    a1 = p + .5 vA, d / e = 4 x the bilinear corrected_flow (B splat: A at p + d, B at p - d; A splat: A at p - e)"""
+    a1 = p + .5 vA, d / e = 4 x the bilinear corrected_flow (B splat: A at p + d, B at p - d; A splat: A at p - e).
+    vq2: A's vector (va_pixel, 4 vprev loads) first: its loads do not depend on the game vector chain and must not
+    wait behind the uniform branches of the three _vel reads (each closes a basic block; the loads after them were
+    one more memory round trip since F4). Same values, only the order of independent loads. Not in the pc-lite _y
+    variants (pc_feat_y spills with it: 64 VGPRs + scratch)."""
+    early = va_bilinear() and not getattr(k, 'ay', False)
+    if early:
+        vA = va_pixel(k, s, px, py, scale)
     vx, vy = _vel(k, s, px, py, scale)
     q1x, q1y = k.fs(X, k.fm(vx, f(.5))), k.fs(Y, k.fm(vy, f(.5)))
     n1x, n1y = _near(k, q1x, FW), _near(k, q1y, FH)
@@ -312,7 +319,7 @@ def geometry(k, s, px, py, X, Y, vA, scale):
     q2x, q2y = k.fs(X, k.fm(v1x, f(.5))), k.fs(Y, k.fm(v1y, f(.5)))
     n2x, n2y = _near(k, q2x, FW), _near(k, q2y, FH)
     v2x, v2y = _vel(k, s, n2x, n2y, scale)
-    if va_bilinear():
+    if va_bilinear() and not early:
         vA = va_pixel(k, s, px, py, scale)
     g = dict(q1=(q1x, q1y), q2=(q2x, q2y), n1=(n1x, n1y), n2=(n2x, n2y), b1=(k.fa(q1x, v1x), k.fa(q1y, v1y)),
              b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)), a1=(k.fa(X, k.fm(vA[0], f(.5))), k.fa(Y, k.fm(vA[1], f(.5)))))
@@ -489,8 +496,9 @@ def pc_cell(k, s):
 
     def body(it, a):
         px = k.op('add', px0, it)
+        zr = _zfull(k, s, px, py)          # before _vel: its load is not held behind _vel's branch (F4)
         vx, vy = _vel(k, s, px, py, scale)
-        z = _lz(k, _zfull(k, s, px, py))
+        z = _lz(k, zr)
         return [k.fa(a[0], vx), k.fa(a[1], vy), _mx(k, a[2], z)]
     r = k.accumulate('px', 4, [f(0), f(0), f(-1e30)], body)
     sx, sy, zc = _reduce(k, r, ['add', 'add', 'max'])
