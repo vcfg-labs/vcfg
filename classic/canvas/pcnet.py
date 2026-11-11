@@ -74,6 +74,9 @@ PC_BUFFERS = (
     ('h1', QN * 2 * 12, False),        # h1, then g in place
     ('e0', EN * 2 * 12, False), ('e1', EN * 2 * 16, False), ('e2', EN * 2 * 16, False), ('u', EN * 2 * 12, False),
     ('lg0', QN * 8, False), ('lg1', QN * 8, False), ('lg2', QN * 8, False),   # logits as RGBA16F textures
+    # F1q index of B's cells, 2 bits per cell, 16 cells per dword (depth.f1q_sample: gmv_splat / gmv_splat_w write it,
+    # pc_vcopy reads it instead of the 4 depth texels); last, so every other buffer keeps its V# and its place
+    ('zidx', QN // 16 * 4, True),
 )
 # planar FP16 tensors: name -> [(buffer, first channel, channels)], cells
 TENSORS = {'h0': ([('h0a', 0, 4), ('h0b', 4, 8)], QN), 'h1': ([('h1', 0, 12)], QN), 'e0': ([('e0', 0, 12)], EN),
@@ -86,7 +89,7 @@ USES = {'pc_cell': ('cellstat', 'gmv_key'), 'pc_splat': ('vprev', 'gmv_key'),
         'pc_nbr': ('vprev', 'cellstat', 'nbr'), 'pc_feat': ('vprev', 'cellstat', 'nbr', 'corrected_flow', 'h0a', 'h0b'), 'pc_l1': ('h0a', 'h0b', 'h1'),
         'pc_pool': ('h1', 'e0'), 'pc_d1': ('e0', 'e1'), 'pc_d2': ('e1', 'e2'), 'pc_d3': ('e2', 'u'),
         'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'lg0', 'lg1', 'lg2'),
-        'pc_out': ('vprev', 'corrected_flow', 'lg0', 'lg1', 'lg2'), 'pc_vcopy': ('vprev',)}
+        'pc_out': ('vprev', 'corrected_flow', 'lg0', 'lg1', 'lg2'), 'pc_vcopy': ('vprev', 'zidx')}
 
 _W = None
 
@@ -977,7 +980,9 @@ def pc_vcopy(k, s):
     game texel at scale 1): A's vector next frame. gv_wide (F4): the decoded vector (_vel), as gmv_splat_w's D x 4"""
     scale = _setup(k, s, vel=True)
     i, x, y = k.init(QW, QH)
-    ox, oy = f1q_sample(k, s, i, x, y)            # F1q: the nearest depth sample of B's cell (A's next frame), else (2, 2)
+    # F1q: the nearest depth sample of B's cell (A's next frame), else (2, 2); with a zidx buffer the index gmv_splat
+    # (_w) stored this frame (same texels, same rule) instead of 4 more depth reads
+    ox, oy = f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute')
     vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), ox), k.op('add', k.op('shl', y, 2), oy), scale)
     d = _vdesc(k, s, 'vprev')
     b = k.op('shl', i, 2)

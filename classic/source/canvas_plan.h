@@ -2,7 +2,7 @@
 #pragma once
 #include "canvas_shaders.h"
 #define CV_COUNT 108u
-#define CV_TABLE_BYTES 3248u
+#define CV_TABLE_BYTES 3264u
 #define CV_BUFFER_BASE 480u
 #define CV_STEADY_ANCHOR 1u
 #define CV_EDGE_HISTORY 1u
@@ -62,6 +62,7 @@ static const uint8_t cv_mv_order[] = { 0, 1, 2, 3, 4, 84, 89, 90, 91, 92, 93, 10
 #define CV_PC_LG0_OFFSET 2073600u
 #define CV_PC_LG1_OFFSET 6223872u
 #define CV_PC_LG2_OFFSET 7260672u
+#define CV_PC_ZIDX_OFFSET 10749952u
 #define CV_PC_VPREV_BYTES 518400u
 #define CV_PC_CELLSTAT_BYTES 2073600u
 #define CV_PC_NBR_BYTES 1036800u
@@ -75,8 +76,9 @@ static const uint8_t cv_mv_order[] = { 0, 1, 2, 3, 4, 84, 89, 90, 91, 92, 93, 10
 #define CV_PC_LG0_BYTES 1036800u
 #define CV_PC_LG1_BYTES 1036800u
 #define CV_PC_LG2_BYTES 1036800u
-#define CV_PC_NBUF 13u
-static const uint32_t cv_pc_buf[][2] = { { 9316352u, 518400u }, { 3113472u, 2073600u }, { 5187072u, 1036800u }, { 2073600u, 1036800u }, { 6223872u, 2073600u }, { 3113472u, 3110400u }, { 6223872u, 777600u }, { 2073600u, 1036800u }, { 6223872u, 1036800u }, { 2073600u, 777600u }, { 2073600u, 1036800u }, { 6223872u, 1036800u }, { 7260672u, 1036800u } };
+#define CV_PC_ZIDX_BYTES 32400u
+#define CV_PC_NBUF 14u
+static const uint32_t cv_pc_buf[][2] = { { 9316352u, 518400u }, { 3113472u, 2073600u }, { 5187072u, 1036800u }, { 2073600u, 1036800u }, { 6223872u, 2073600u }, { 3113472u, 3110400u }, { 6223872u, 777600u }, { 2073600u, 1036800u }, { 6223872u, 1036800u }, { 2073600u, 777600u }, { 2073600u, 1036800u }, { 6223872u, 1036800u }, { 7260672u, 1036800u }, { 10749952u, 32400u } };
 #define CV_PC_COUNT 24u
 #define CV_PC_WAIT 21u
 static const uint8_t cv_pc_order[] = { 0, 1, 2, 3, 4, 84, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 88 };
@@ -328,21 +330,21 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "pc_l5a", cv_pc_l5a, 2304u, 0x002c0084u, 0x00000184u, 2025u, 1u, 247040u },
     { "pc_l5", cv_pc_l5, 7680u, 0x002c0106u, 0x00000184u, 2025u, 1u, 249344u },
     { "pc_out", cv_pc_out, 2560u, 0x002c020du, 0x00000184u, 32400u, 1u, 257024u },
-    { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0142u, 0x00000184u, 2025u, 1u, 259584u },
+    { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 259584u },
 };
 #define CV_RETAIN_PASS 88u
 #define CV_720_COUNT 3u
-#define CV_CODE_ALL_BYTES 269824u
+#define CV_CODE_ALL_BYTES 270080u
 static const uint8_t cv_720_of[] = { 87, 93, 106 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass720[] = {
-    { "screen_gather_720", cv_screen_gather_720, 1792u, 0x002c0289u, 0x00000184u, 32400u, 1u, 261376u },
-    { "gmv_gather_720", cv_gmv_gather_720, 3840u, 0x002c028fu, 0x00000184u, 32400u, 1u, 263168u },
-    { "pc_out_720", cv_pc_out_720, 2816u, 0x002c020du, 0x00000184u, 32400u, 1u, 267008u },
+    { "screen_gather_720", cv_screen_gather_720, 1792u, 0x002c0289u, 0x00000184u, 32400u, 1u, 261632u },
+    { "gmv_gather_720", cv_gmv_gather_720, 3840u, 0x002c028fu, 0x00000184u, 32400u, 1u, 263424u },
+    { "pc_out_720", cv_pc_out_720, 2816u, 0x002c020du, 0x00000184u, 32400u, 1u, 267264u },
 };
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of; } cv_passw[] = {
-    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c0142u, 0x00000184u, 2025u, 1u, 260352u, 90u },
+    { "gmv_splat_w", cv_gmv_splat_w, 1280u, 0x002c0142u, 0x00000184u, 2025u, 1u, 260352u, 90u },
 };
 #define CV_PCL_SCRATCH_BYTES 9371648u
 #define CV_PCL_RESET_OFFSET 0u
@@ -373,6 +375,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
 #define CV_PCL_PC_LG0_OFFSET 6224384u
 #define CV_PCL_PC_LG1_OFFSET 7261184u
 #define CV_PCL_PC_LG2_OFFSET 8297984u
+#define CV_PCL_PC_ZIDX_OFFSET 9334784u
 /* pc-lite V#s: bytes 0 = not touched by the net order (no records) */
 static const struct { uint32_t offset, bytes; } cv_buffer_pcl[] = {
     { 1040384u, 777600u }, /* pool8 */
@@ -514,13 +517,13 @@ static const struct { uint32_t offset, bytes; } cv_buffer_pcl[] = {
     { 24313856u, 259200u }, /* depth_a (cv_addr: after the pc-lite scratch) */
     { 24573184u, 259200u }, /* depth_b (cv_addr: after the pc-lite scratch) */
 };
-static const uint32_t cv_pc_buf_pcl[][2] = { { 3328u, 518400u }, { 1040384u, 2073600u }, { 3113984u, 1036800u }, { 8297984u, 1036800u }, { 6224384u, 2073600u }, { 1040384u, 3110400u }, { 7261184u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 6224384u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 8297984u, 1036800u } };
+static const uint32_t cv_pc_buf_pcl[][2] = { { 3328u, 518400u }, { 1040384u, 2073600u }, { 3113984u, 1036800u }, { 8297984u, 1036800u }, { 6224384u, 2073600u }, { 1040384u, 3110400u }, { 7261184u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 6224384u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 8297984u, 1036800u }, { 9334784u, 32400u } };
 #define CV_HY_COUNT 5u
 #define CV_CODE_HY_BYTES 20736u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of, m720; } cv_passy[] = {
-    { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 269824u, 0u, 0u },
-    { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 272128u, 88u, 0u },
-    { "pc_feat_y", cv_pc_feat_y, 12032u, 0x002c030fu, 0x00040184u, 8100u, 1u, 272640u, 98u, 0u },
-    { "pc_out_y", cv_pc_out_y, 2816u, 0x002c028eu, 0x00000184u, 32400u, 1u, 284672u, 106u, 0u },
-    { "pc_out_720_y", cv_pc_out_720_y, 3072u, 0x002c028cu, 0x00000184u, 32400u, 1u, 287488u, 106u, 1u },
+    { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 270080u, 0u, 0u },
+    { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 272384u, 88u, 0u },
+    { "pc_feat_y", cv_pc_feat_y, 12032u, 0x002c030fu, 0x00040184u, 8100u, 1u, 272896u, 98u, 0u },
+    { "pc_out_y", cv_pc_out_y, 2816u, 0x002c028eu, 0x00000184u, 32400u, 1u, 284928u, 106u, 0u },
+    { "pc_out_720_y", cv_pc_out_720_y, 3072u, 0x002c028cu, 0x00000184u, 32400u, 1u, 287744u, 106u, 1u },
 };

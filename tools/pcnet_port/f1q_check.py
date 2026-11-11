@@ -81,7 +81,8 @@ class Kernels:
 
     def run(self, name):
         before = self.oob.value
-        assert self.lib.rt_run(self.kern[name], *self.grid[name], 0) == 0, name
+        fib = int(name.startswith('gmv_splat'))          # ds_swizzle (zidx store, speed3): lanes as fibers
+        assert self.lib.rt_run(self.kern[name], *self.grid[name], fib) == 0, name
         assert self.oob.value == before, (name, self.oob.value - before)
 
     def frame(self, vB, zB, on, zread=1):

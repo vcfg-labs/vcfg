@@ -288,21 +288,48 @@ def depth_mbs(k, s):
         k.e(f'after_{tag}:')
 
 
-def f1q_sample(k, s, i, x, y):
+def f1q_sample(k, s, i, x, y, mode='compute'):
     """F1q: pixel offsets (ox, oy) inside quarter cell (x, y) where gmv_splat / gmv_splat_w / pc_vcopy read the game
     vector. Runtime flag gflags2.y != 0 (file /data/bb_probe/f1q, default on) and depth read this frame (zflags.x): the
     nearest of depth_near's 4 samples (1 | 3, 1 | 3) of the game's depth (the same texels and the same rule as
     depth_near: reverse Z max, normal Z min, the first on a tie as torch argmax, a NaN sample never wins), recomputed
-    here so no index buffer is needed (the canvas pool sits at the boot reserve); else the cell centre (2, 2)."""
+    here so no index buffer is needed (the canvas pool sits at the boot reserve); else the cell centre (2, 2).
+    mode 'store' (gmv_splat / gmv_splat_w of a pcnet build, every lane of the wave active): also the 2-bit index of
+    the 16 cells i & ~15 .. i | 15 as one dword at the zidx V# (s['zidx'], table offset), OR-combined over the 16
+    lanes by ds_swizzle; mode 'load' (pc_vcopy): that index instead of the 4 depth texels (written by gmv_splat(_w)
+    earlier in the same frame, under the same flags). 32400 bytes, no depth read in pc_vcopy."""
     if not s.get('f1q'):
         return 2, 2
-    del i
     g2 = k.desc(s['gtable'] + 128)
     zf = k.desc(s['zflags'])
     on = k.op('and', k.compare('ne', k.v(f'extractelement <4 x i32> {g2},i32 1'), 0),
               k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 0'), 0), 'i1')
     k.e(f'  br i1 {on},label %f1q,label %f1q_off')
     k.e('f1q:')
+    sh = k.op('shl', k.op('and', i, 15), 1)
+    word = k.op('shl', k.op('lshr', i, 4), 2)
+    if mode == 'load':
+        zd = k.desc(s['zidx'])
+        w = k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {zd},i32 {word},i32 0,i32 0)')
+        idx = k.op('and', k.op('lshr', w, sh), 3)
+    else:
+        idx = _f1q_index(k, s, x, y, zf)
+    if mode == 'store':
+        w = k.op('shl', idx, sh)
+        for m in (1, 2, 4, 8):          # bit-mask swizzle, xor m inside the 32-lane half: OR of the 16-lane group
+            w = k.op('or', w, k.v(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {w},i32 {0x1f | (m << 10)})'))
+        zd = k.desc(s['zidx'])
+        k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {w},<4 x i32> {zd},i32 {word},i32 0,i32 0)')
+    nx = k.op('or', k.op('and', k.op('shl', idx, 1), 2), 1)     # j & 1 -> x 3, else 1
+    ny = k.op('or', k.op('and', idx, 2), 1)                      # j & 2 -> y 3, else 1
+    k.e('  br label %f1q_join')
+    k.e('f1q_off:')
+    k.e('  br label %f1q_join')
+    k.e('f1q_join:')
+    return k.v(f'phi i32 [{nx},%f1q],[2,%f1q_off]'), k.v(f'phi i32 [{ny},%f1q],[2,%f1q_off]')
+
+
+def _f1q_index(k, s, x, y, zf):
     rev = k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 2'), 0)
     t = k.desc(s['ztex'], 8)
     best, idx = f(float('-inf')), '0'
@@ -315,13 +342,7 @@ def f1q_sample(k, s, i, x, y):
         if j:
             idx = k.sel(k.compare('ogt', key, best, 'float'), j, idx, 'i32')
         best = k.v(f'call float @llvm.maxnum.f32(float {best},float {key})')
-    nx = k.op('or', k.op('and', k.op('shl', idx, 1), 2), 1)     # j & 1 -> x 3, else 1
-    ny = k.op('or', k.op('and', idx, 2), 1)                      # j & 2 -> y 3, else 1
-    k.e('  br label %f1q_join')
-    k.e('f1q_off:')
-    k.e('  br label %f1q_join')
-    k.e('f1q_join:')
-    return k.v(f'phi i32 [{nx},%f1q],[2,%f1q_off]'), k.v(f'phi i32 [{ny},%f1q],[2,%f1q_off]')
+    return idx
 
 
 EMITTERS = {'depth_near': depth_near, 'depth_mbs': depth_mbs}

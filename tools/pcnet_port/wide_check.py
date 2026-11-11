@@ -37,7 +37,7 @@ EXTRA = ['gmv_splat_w', 'pc_out_720', 'pc_feat_y', 'pc_out_y', 'pc_out_720_y', '
 TID = dict(a=1, b=2, mid=3, corrected=4, vel=5, z=6, lg0=7, lg1=8, lg2=9, a4=10, b4=11, history=12)
 BASE_OF = {'gmv_splat_w': 'gmv_splat', 'pc_out_720': 'pc_out', 'pc_feat_y': 'pc_feat', 'pc_out_y': 'pc_out',
            'pc_out_720_y': 'pc_out'}
-FIBERS = ('pc_cell', 'pc_feat', 'pc_feat_y')        # LDS + barriers: lanes as fibers
+FIBERS = ('pc_cell', 'pc_feat', 'pc_feat_y', 'gmv_splat', 'gmv_splat_w')   # LDS + barriers / ds_swizzle: lanes as fibers
 
 
 class Kernels:

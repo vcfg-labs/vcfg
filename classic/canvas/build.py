@@ -231,7 +231,7 @@ def _uses(steps,order,extra):
             use(n,k)
     return span
 
-GMV_USES={'gmv_clear':('gmv_key',),'gmv_splat':('gmv_key','gmv_vec'),
+GMV_USES={'gmv_clear':('gmv_key',),'gmv_splat':('gmv_key','gmv_vec','zidx'),
           'gmv_resolve':('gmv_key','gmv_vec','gmv_mask','gmv_stats','corrected_flow','edge_guide4','a4','b4','reset_flag'),
           'gmv_post':('zero_weight',),'gmv_gather':GMV.GATHER_INPUTS+('gmv_mask','a4','b4')}
 
@@ -250,7 +250,8 @@ def place_pc(buffers,steps,work,gmv):
     uses=dict(GMV_USES); uses.update(PC.USES)
     span=_uses(steps,porder,uses)
     gspan=_uses(steps,mv_order(steps),uses)
-    order=sorted(PC.PC_BUFFERS,key=lambda v:(not v[2],-v[1]))
+    # zidx (the F1q index, speed3) last: every buffer placed before it keeps its bytes
+    order=sorted(PC.PC_BUFFERS,key=lambda v:(v[0]=='zidx',not v[2],-v[1]))
     def fixed_busy(name,keep,lo_,hi_):
         busy=[]
         for k in offs:
@@ -310,7 +311,7 @@ def place_pcl(buffers,steps,gmv,pcb):
     persistent|={'reset_flag','gmv_stats','vprev'}
     first=['reset_flag','gmv_stats','vprev']
     order=first+sorted((n for n in names if n in persistent and n not in first),key=lambda n:(-sizes[n],n))
-    order+=sorted((n for n in names if n not in persistent),key=lambda n:(-sizes[n],n))
+    order+=sorted((n for n in names if n not in persistent),key=lambda n:(n=='zidx',-sizes[n],n))
     out={}
     for n in order:
         b=sizes[n]
@@ -434,6 +435,9 @@ def build(args):
                 s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144)
             if s['kind']=='pc_vcopy':
                 s['f1q']=True
+            if s['kind'] in ('pc_vcopy','gmv_splat'):
+                # speed3: the F1q index buffer (gmv_splat(_w) stores, pc_vcopy loads; depth.f1q_sample)
+                s['zidx']=ptable+128+16*[n for n,_,_ in PC.PC_BUFFERS].index('zidx')
         pcb=place_pc(buffers,steps,work,gmv)
         pcl,pcl_scratch=place_pcl(buffers,steps,gmv,pcb)
         assert pcl_scratch<=work,(pcl_scratch,work)

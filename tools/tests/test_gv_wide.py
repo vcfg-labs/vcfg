@@ -600,7 +600,7 @@ def speed3_delta(plan_cur: str, sh_cur: dict) -> tuple:
     def strip(s):
         s = re.sub(PASS_RE, "", re.sub(r"#define CV_(CODE_ALL|CODE_HY|TABLE)_BYTES \d+u", "", s))
         s = re.sub(r"#define CV_PC_NBUF \d+u", "", s)
-        s = re.sub(r"#define CV_PCL?_PC_ZIDX_(OFFSET|BYTES) \d+u\n", "", s)
+        s = re.sub(r"#define CV_(PC|PCL_PC)_ZIDX_(OFFSET|BYTES) \d+u\n", "", s)
         return re.sub(r", \{ \d+u, 32400u \}(?= \};)", "", s)
     assert strip(plan_b) == strip(plan_cur)
     print(f"canvas plan / shaders vs {SPEED3_BASE}: only the code of {', '.join(changed)} changed (speed3)"
