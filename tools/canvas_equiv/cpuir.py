@@ -26,6 +26,7 @@ declare void @rt_img_sample(i32,float,float,i32,ptr)
 declare void @rt_img_store(float,float,float,float,i32,i32,i32,i32)
 declare void @rt_barrier()
 declare i32 @rt_atomax(i32,i32,i32,i32,i32)
+declare i32 @rt_swizzle(i32,i32)
 define internal i16 @w.raw.buffer.load.i16(<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
   %b = extractelement <4 x i32> %d,i32 0
   %n = extractelement <4 x i32> %d,i32 2
@@ -148,6 +149,10 @@ define internal float @w.rcp.f32(float %x) #9 {
   %r = fdiv float 1.0,%x
   ret float %r
 }
+define internal i32 @w.ds.swizzle(i32 %v,i32 %p) #9 {
+  %r = call i32 @rt_swizzle(i32 %v,i32 %p)
+  ret i32 %r
+}
 define internal void @w.s.barrier() #9 {
   call void @rt_barrier()
   ret void
@@ -174,7 +179,7 @@ KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', '
          's.buffer.load.v4f32', 's.buffer.load.v8f32', 's.buffer.load.v16f32', 'image.load.2d.v4f32.i32',
          'image.sample.lz.2d.v4f32.f32', 'image.store.2d.v4f32.i32', 'fmad.ftz.f32', 'rcp.f32', 's.barrier',
          'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.atomic.umax.i32',
-         'raw.buffer.load.i8', 'raw.buffer.store.i8'}
+         'raw.buffer.load.i8', 'raw.buffer.store.i8', 'ds.swizzle'}
 
 def lower(text, name):
     out = []

@@ -50,7 +50,9 @@ class Graph:
         self.lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
         self.lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
         self.kernels = {n: ctypes.cast(getattr(self.lib, 'k_' + n), ctypes.c_void_p).value for n in names}
-        self.barrier = {n: '@llvm.amdgcn.s.barrier()' in (self.build / 'ir' / f'{n}.ll').read_text().split('define')[1]
+        # lanes as fibers: barriers, and ds_swizzle (speed3: pc_feat's reduction, the F1q index in gmv_splat(_w))
+        self.barrier = {n: any(c in (self.build / 'ir' / f'{n}.ll').read_text().split('define')[1]
+                               for c in ('@llvm.amdgcn.s.barrier()', '@llvm.amdgcn.ds.swizzle('))
                         for n in names}
         self.buffers = self.man['buffers']
         self.pool_bytes = self.man['work_bytes'] + self.man['weight_bytes']

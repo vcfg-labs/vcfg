@@ -26,6 +26,7 @@ DECLS = """declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>,i32,i32,i32 im
 declare void @llvm.amdgcn.raw.buffer.store.i32(i32,<4 x i32>,i32,i32,i32 immarg)
 declare i32 @llvm.amdgcn.raw.buffer.atomic.umax.i32(i32,<4 x i32>,i32,i32,i32 immarg)
 declare i32 @llvm.umin.i32(i32,i32)
+declare i32 @llvm.amdgcn.ds.swizzle(i32,i32 immarg)
 """
 KEY_SHIFT = 18
 RINGS = 4

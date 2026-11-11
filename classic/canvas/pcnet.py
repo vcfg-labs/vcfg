@@ -409,15 +409,21 @@ TW, TH = 64, 4          # one wave = 64 x 4 pixels = 16 cells x 1 row of cells; 
 TGX = FW // TW
 
 
-def _tile(k, s):
+def _tile(k, s, swz=False):
     """lane l: cell column l % 16 of the tile, pixel row l // 16 of that cell; the lane walks the 4 pixels of its row.
-    Returns (pixel x of the row start, pixel y, cell index)"""
+    swz (pc_feat): cell column (l & 7) | (l >> 5) << 3, pixel row (l >> 3) & 3, so the 4 row lanes of a cell are
+    L, L ^ 8, L ^ 16, L ^ 24 inside one 32-lane half (ds_swizzle reach; _swz_reduce). The wave covers the same 64 x 4
+    pixels either way. Returns (pixel x of the row start, pixel y, cell index)"""
     k.gx, k.gy = TGX * (FH // TH), 1
     reset = k.read('reset_flag', 0)
     k.e(f'  br i1 {k.compare("oeq", reset, f(0), "float")},label %work,label %exit')
     k.e('work:')
     tx, ty = k.op('urem', '%gx', TGX), k.op('udiv', '%gx', TGX)
-    c, r = k.op('and', '%tid', 15), k.op('lshr', '%tid', 4)
+    if swz:
+        c = k.op('or', k.op('and', '%tid', 7), k.op('shl', k.op('lshr', '%tid', 5), 3))
+        r = k.op('and', k.op('lshr', '%tid', 3), 3)
+    else:
+        c, r = k.op('and', '%tid', 15), k.op('lshr', '%tid', 4)
     cx = k.op('add', k.op('shl', tx, 4), c)
     px0 = k.op('shl', cx, 2)
     py = k.op('add', k.op('shl', ty, 2), r)
@@ -445,6 +451,29 @@ def _reduce_finish(k, ops):
         for d in (0, 16, 32, 48):
             v = k.lds_load(k.op('add', '%tid', 64 * j + d))
             acc = v if acc is None else (k.fa(acc, v) if op == 'add' else _mx(k, acc, v))
+        out.append(acc)
+    return out
+
+
+# ds_swizzle bit-mask mode inside each 32-lane half: lane j reads lane ((j & 31) | 0) ^ m
+SWZ_XOR = {m: 0x1f | (m << 10) for m in (8, 16, 24)}
+
+
+def _swz(k, v, m):
+    b = k.cast('bitcast', v, 'float', 'i32')
+    return k.cast('bitcast', k.v(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {b},i32 {SWZ_XOR[m]})'), 'i32', 'float')
+
+
+def _swz_reduce(k, vals, ops):
+    """the swizzled _tile's per-cell reduction in registers, no LDS: the leader lane L (row 0, L & 24 == 0) gets
+    ((v(L) op v(L ^ 8)) op v(L ^ 16)) op v(L ^ 24) = rows 0, 1, 2, 3 in the order of _reduce_finish (bit for bit); the
+    other lanes get values nobody reads. Every lane of the wave must be active (uniform code)."""
+    out = []
+    for v, op in zip(vals, ops):
+        acc = v
+        for m in (8, 16, 24):
+            w = _swz(k, v, m)
+            acc = k.fa(acc, w) if op == 'add' else _mx(k, acc, w)
         out.append(acc)
     return out
 
@@ -597,7 +626,7 @@ def pc_feat(k, s):
     zN)) and runs l0 (qfeat2 order, then vq.zfeat_cb order), relu -> h0"""
     W = weights()
     scale = _setup(k, s, vel=True)
-    px0, py, i = _tile(k, s)
+    px0, py, i = _tile(k, s, swz=True)
     cx, cy = k.op('lshr', px0, 2), k.op('lshr', py, 2)
     Y = k.cf(py)
     vAc = None if va_bilinear() else _vprev(k, s, i, scale)     # vq2: per-pixel bilinear in geometry
@@ -657,7 +686,23 @@ def pc_feat(k, s):
                 held[n] = c
         stream(k, s, px, py, X, Y, g, sink)
         return out
-    _lds_put(k, k.accumulate('pxc', npx, [f(0)] * 17, body_c), 0)
+    # per-cell sums without the NS x 64 float LDS staging of _reduce_finish (7936 B per wave with vq2z: 8 waves per CU
+    # by LDS): swizzle reduction in registers (_swz_reduce, same additions in the same order), then the leader lanes
+    # park the NS cell sums in LDS (16 cells x NS floats) until the leader tail reads them (registers are at the 64
+    # limit in the depth loop). Unconditional stores: the other lanes write the same slots of a second, never read
+    # copy, so the sums cannot sink into a leader branch and hold 3 swizzle results per value at once; one base address
+    # + immediate offsets. 2 x 16 x NS floats = 3968 B with vq2z: 16 waves per CU, as the 64 VGPRs allow.
+    NS = 26 + (5 if zfeat() else 0)
+    lead = k.compare('eq', k.op('and', '%tid', 24), 0)
+    slot = k.op('or', k.op('and', '%tid', 7), k.op('shl', k.op('lshr', '%tid', 5), 3))
+    base = k.op('add', slot, k.op('mul', k.v(f'call i32 @llvm.umin.i32(i32 {k.op("and", "%tid", 24)},i32 1)'), 16 * NS))
+    k.lds = True
+    k.lds_floats = 32 * NS
+
+    def park(j0, vals):
+        for j, v in enumerate(_swz_reduce(k, vals, ['add'] * len(vals))):
+            k.lds_store(k.op('add', base, 16 * (j0 + j)), v)
+    park(0, k.accumulate('pxc', npx, [f(0)] * 17, body_c))
     ZF = zfeat()
     nd = _vdesc(k, s, 'nbr')
     zN = _ldh(k, nd, k.op('add', k.op('shl', i, 3), 6)) if ZF else None
@@ -680,8 +725,11 @@ def pc_feat(k, s):
                 out.append(k.fa(a[9 + j], zrel(zz, zN)))
         return out
     NZP = 5 if ZF else 0
-    _lds_put(k, k.accumulate('pxz', npx, [f(0)] * (9 + NZP), body_z), 17)
-    S = _reduce_finish(k, ['add'] * (26 + NZP))
+    park(17, k.accumulate('pxz', npx, [f(0)] * (9 + NZP), body_z))
+    assert 26 + NZP == NS
+    k.e(f'  br i1 {lead},label %red_lead,label %exit')
+    k.e('red_lead:')
+    S = [k.lds_load(k.op('add', slot, 16 * j)) for j in range(NS)]
     # leader lane: per-cell features, l0
     w0, b0 = W['l0.weight'], W['l0.bias']
     acc = [lit(b0[o]) for o in range(NC)]

@@ -547,10 +547,72 @@ def f4x_delta(plan_cur: str, sh_cur: dict) -> tuple:
     return plan_b, sh_b
 
 
+SPEED3_BASE = "8587523"  # work-gvcal-f4x f4x (prx 85875236-fb), before work-speed3 (REPORT_SPEED.txt)
+# speed3: kernels whose code changed (pc_feat swizzle reduction, independent loads before F4's branches, the F1q index
+# buffer, the higher-occupancy schedule) and their variants; tools/pcnet_port/wide_check.py and f1q_check.py prove the
+# same bits (test_gv_pcw part C runs wide_check against d092dc3)
+SPEED3_PASSES = ("pc_cell", "pc_feat", "pc_out", "pc_vcopy", "pc_out_720", "pc_feat_y", "pc_out_y", "pc_out_720_y",
+                 "gmv_splat", "gmv_splat_w", "pc_d2")
+
+
+def speed3_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """speed3 changed only the code of SPEED3_PASSES (sizes, rsrc1 / rsrc2: VGPRs and pc_feat's LDS) and so the code
+    offsets, CV_CODE_ALL_BYTES / CV_CODE_HY_BYTES, plus the zidx pcnet buffer (the F1q index, 32400 bytes, placed
+    last: CV_PC_ZIDX_*, CV_PCL_PC_ZIDX_OFFSET, one more cv_pc_buf / cv_pc_buf_pcl entry, CV_PC_NBUF + 1, CV_TABLE_BYTES
+    + 16). Every memory size (pool, pc-lite scratch) stays equal, every other buffer keeps its bytes, the main code still
+    fits its region. Returns the SPEED3_BASE files."""
+    plan_b = git_show("classic/source/canvas_plan.h", SPEED3_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", SPEED3_BASE))
+    if plan_b == plan_cur and sh_b == sh_cur:
+        return plan_b, sh_b
+    assert set(sh_b) == set(sh_cur)
+    changed = sorted(k for k in sh_b if sh_b[k] != sh_cur[k])
+    assert set(changed) <= set(SPEED3_PASSES), changed
+    db, dc = defines(plan_b), defines(plan_cur)
+    zidx = {"CV_PC_ZIDX_OFFSET", "CV_PC_ZIDX_BYTES", "CV_PCL_PC_ZIDX_OFFSET"}
+    added = set(dc) - set(db)
+    assert added in (set(), zidx) and not set(db) - set(dc), (added, set(db) - set(dc))
+    nz = int(bool(added))
+    if nz:
+        assert u(dc["CV_PC_ZIDX_BYTES"]) == 270 * 480 // 16 * 4
+    for k in db:
+        if db[k] == dc[k]:
+            continue
+        if k == "CV_TABLE_BYTES":
+            assert u(dc[k]) - u(db[k]) == 16 * nz, (k, db[k], dc[k])
+        elif k == "CV_PC_NBUF":
+            assert u(dc[k]) - u(db[k]) == nz, (k, db[k], dc[k])
+        else:
+            assert k in ("CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES"), (k, db[k], dc[k])
+    r64 = lambda x: (x + 0xFFFF) & ~0xFFFF   # noqa: E731
+    hb, hc = u(db["CV_CODE_HY_BYTES"]), u(dc["CV_CODE_HY_BYTES"])
+    ab, ac = u(db["CV_CODE_ALL_BYTES"]), u(dc["CV_CODE_ALL_BYTES"])
+    assert r64(ab) == r64(ac) and r64(ab + hb) == r64(ac + hc), (ab, ac, hb, hc)
+    for tab in ("cv_pass[]", "cv_pass720[]", "cv_passw[]", "cv_passy[]"):
+        pb, pc = re.findall(PASS_RE, block(plan_b, tab)), re.findall(PASS_RE, block(plan_cur, tab))
+        assert [x[0] for x in pb] == [x[0] for x in pc], tab
+        for x, y in zip(pb, pc):
+            assert x[4:6] == y[4:6] and x[7] == y[7], (x, y)
+            assert x[0] in SPEED3_PASSES or x[1:4] == y[1:4], (x, y)
+    main_end = max(int(x[6]) + int(x[1]) for x in re.findall(PASS_RE, block(plan_cur, "cv_pass[]") + block(plan_cur, "cv_passw[]")))
+    assert main_end <= u(dc["CV_DEPTH_A_OFFSET"]) - u(dc["CV_CODE_OFFSET"]), main_end
+
+    def strip(s):
+        s = re.sub(PASS_RE, "", re.sub(r"#define CV_(CODE_ALL|CODE_HY|TABLE)_BYTES \d+u", "", s))
+        s = re.sub(r"#define CV_PC_NBUF \d+u", "", s)
+        s = re.sub(r"#define CV_PCL?_PC_ZIDX_(OFFSET|BYTES) \d+u\n", "", s)
+        return re.sub(r", \{ \d+u, 32400u \}(?= \};)", "", s)
+    assert strip(plan_b) == strip(plan_cur)
+    print(f"canvas plan / shaders vs {SPEED3_BASE}: only the code of {', '.join(changed)} changed (speed3)"
+          f"{', + the zidx buffer' if nz else ''}, memory sizes equal")
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = speed3_delta(plan_new, sh_new)
     plan_new, sh_new = f4x_delta(plan_new, sh_new)
     plan_new, sh_new = f4_delta(plan_new, sh_new)
     if defines(plan_new).get("CV_GMV_STATS_BYTES") == "3072u":

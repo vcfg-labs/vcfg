@@ -210,6 +210,23 @@ __declspec(dllexport) void rt_barrier(void)
     g_state[g_lane] = BARRIER;
     pSwitch(g_main);
 }
+/* ds_swizzle_b32 (bit-mask mode only: offset bit 15 clear; and / or / xor masks inside each 32-lane half): every lane
+   of the wave must take part (fiber mode); a lane that reads a lane which did not reach the same swizzle, or a quad
+   pattern, counts as out of bounds (fail closed) */
+static u32 g_xchg[64], g_swz_n[64];
+__declspec(dllexport) u32 rt_swizzle(u32 v, u32 pat)
+{
+    if (!g_main || (pat & 0x8000u)) { g_oob++; return 0; }
+    int me = g_lane;
+    g_xchg[me] = v;
+    u32 n = ++g_swz_n[me];
+    rt_barrier();
+    u32 j = (u32)me & 31u, src = ((u32)me & 32u) | ((((j & (pat & 31u)) | ((pat >> 5) & 31u)) ^ ((pat >> 10) & 31u)) & 31u);
+    u32 r = g_xchg[src];
+    if (g_swz_n[src] != n) g_oob++;
+    rt_barrier();
+    return r;
+}
 static u32 mxcsr_get(void) { u32 v; __asm__ volatile("stmxcsr %0" : "=m"(v)); return v; }
 static void mxcsr_set(u32 v) { __asm__ volatile("ldmxcsr %0" : : "m"(v)); }
 
