@@ -76,18 +76,9 @@ def gmv_clear(k, s):
 
 
 def _start_f1q(k, s, on):
-    """_start with F1q first: with a zidx buffer (pcnet builds) the F1q index is computed and stored before the
-    reset / on gate, since pc_vcopy (no gate) reads it in every frame of either mv order"""
-    if not s.get('zidx'):
-        i, x, y = _start(k, on)
-        return i, x, y, f1q_sample(k, s, i, x, y)
-    i, x, y = k.init(QW, QH, 1, label='zstart')
-    oxy = f1q_sample(k, s, i, x, y, 'store')
-    reset = k.read('reset_flag', 0)
-    good = k.op('and', k.compare('ne', on, 0), k.compare('oeq', reset, f(0), 'float'), 'i1')
-    k.e(f'  br i1 {good},label %work,label %exit')
-    k.e('work:')
-    return i, x, y, oxy
+    """_start, then the F1q sample; with a zidx buffer (pcnet builds) the index depth_near stored this frame"""
+    i, x, y = _start(k, on)
+    return i, x, y, f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute')
 
 
 def gmv_splat(k, s):

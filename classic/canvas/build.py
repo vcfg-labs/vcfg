@@ -231,7 +231,7 @@ def _uses(steps,order,extra):
             use(n,k)
     return span
 
-GMV_USES={'gmv_clear':('gmv_key',),'gmv_splat':('gmv_key','gmv_vec','zidx'),
+GMV_USES={'depth_near':('zidx',),'gmv_clear':('gmv_key',),'gmv_splat':('gmv_key','gmv_vec','zidx'),
           'gmv_resolve':('gmv_key','gmv_vec','gmv_mask','gmv_stats','corrected_flow','edge_guide4','a4','b4','reset_flag'),
           'gmv_post':('zero_weight',),'gmv_gather':GMV.GATHER_INPUTS+('gmv_mask','a4','b4')}
 
@@ -435,10 +435,15 @@ def build(args):
                 s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144)
             if s['kind']=='pc_vcopy':
                 s['f1q']=True
-            if s['kind'] in ('pc_vcopy','gmv_splat'):
-                # speed3: the F1q index buffer (gmv_splat(_w) stores, pc_vcopy loads; depth.f1q_sample)
+            if s['kind'] in ('pc_vcopy','gmv_splat','depth_near'):
+                # speed3: the F1q index buffer (depth_near stores in mv frames, gmv_splat(_w) / pc_vcopy load;
+                # depth.f1q_sample)
                 s['zidx']=ptable+128+16*[n for n,_,_ in PC.PC_BUFFERS].index('zidx')
+                s.setdefault('gtable',gtable)
         pcb=place_pc(buffers,steps,work,gmv)
+        # depth_near writes zidx in every mv frame, the shadow too (base order, net buffers live): only past every graph buffer
+        gend=max(v.offset+v.size for k_,v in buffers.items() if v.offset<work)
+        assert pcb['zidx'][0]>=gend and pcb['zidx'][0]+pcb['zidx'][1]<=work,('zidx inside the graph buffers',pcb['zidx'],gend)
         pcl,pcl_scratch=place_pcl(buffers,steps,gmv,pcb)
         assert pcl_scratch<=work,(pcl_scratch,work)
     assert table<=4096

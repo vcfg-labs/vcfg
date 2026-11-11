@@ -44,6 +44,14 @@ def depth_near(k, s):
     near = k.sel(k.compare('ne', rev, 0), mx, k.fs(f(1), mn))
     near = k.clampf(near, 0, 1)     # NaN / garbage -> [0, 1]
     k.store('depth_b', i, near)
+    if s.get('zidx'):
+        # speed3: the F1q index of these 4 texels for gmv_splat(_w) / pc_vcopy (zidx, f1q_sample 'load'), only in mv
+        # frames (gtable flags.x: the zidx V# is set in that frame); zidx lies in bytes no buffer of any order uses
+        # before pc_vcopy (the work tail after the graph buffers; pc-lite: placed last)
+        gon = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 0'), 0)
+        k.e(f'  br i1 {gon},label %zpack,label %exit')
+        k.e('zpack:')
+        _f1q_store(k, s, i, _f1q_pick(k, k.compare('ne', rev, 0), vals))
 
 
 def depth_mbs(k, s):
@@ -315,11 +323,7 @@ def f1q_sample(k, s, i, x, y, mode='compute'):
     else:
         idx = _f1q_index(k, s, x, y, zf)
     if mode == 'store':
-        w = k.op('shl', idx, sh)
-        for m in (1, 2, 4, 8):          # bit-mask swizzle, xor m inside the 32-lane half: OR of the 16-lane group
-            w = k.op('or', w, k.v(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {w},i32 {0x1f | (m << 10)})'))
-        zd = k.desc(s['zidx'])
-        k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {w},<4 x i32> {zd},i32 {word},i32 0,i32 0)')
+        _f1q_store(k, s, i, idx)
     nx = k.op('or', k.op('and', k.op('shl', idx, 1), 2), 1)     # j & 1 -> x 3, else 1
     ny = k.op('or', k.op('and', idx, 2), 1)                      # j & 2 -> y 3, else 1
     k.e('  br label %f1q_join')
@@ -332,17 +336,33 @@ def f1q_sample(k, s, i, x, y, mode='compute'):
 def _f1q_index(k, s, x, y, zf):
     rev = k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 2'), 0)
     t = k.desc(s['ztex'], 8)
-    best, idx = f(float('-inf')), '0'
-    for j, (ox, oy) in enumerate(((1, 1), (3, 1), (1, 3), (3, 3))):
+    vals = []
+    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
         px = k.op('add', k.op('shl', x, 2), ox)
         py = k.op('add', k.op('shl', y, 2), oy)
         c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
-        v = k.channel(c, 0)
+        vals.append(k.channel(c, 0))
+    return _f1q_pick(k, rev, vals)
+
+
+def _f1q_pick(k, rev, vals):
+    """index of the nearest of the 4 samples: reverse Z max, normal Z min, the first on a tie, NaN never wins"""
+    best, idx = f(float('-inf')), '0'
+    for j, v in enumerate(vals):
         key = k.sel(rev, v, k.fs(f(0), v))               # bigger = nearer in both conventions
         if j:
             idx = k.sel(k.compare('ogt', key, best, 'float'), j, idx, 'i32')
         best = k.v(f'call float @llvm.maxnum.f32(float {best},float {key})')
     return idx
+
+
+def _f1q_store(k, s, i, idx):
+    """2 bits per cell, cells i & ~15 .. i | 15 in one dword at the zidx V# (every lane of the wave active)"""
+    w = k.op('shl', idx, k.op('shl', k.op('and', i, 15), 1))
+    for m in (1, 2, 4, 8):          # bit-mask swizzle, xor m inside the 32-lane half: OR of the 16-lane group
+        w = k.op('or', w, k.v(f'call i32 @llvm.amdgcn.ds.swizzle(i32 {w},i32 {0x1f | (m << 10)})'))
+    zd = k.desc(s['zidx'])
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {w},<4 x i32> {zd},i32 {k.op("shl", k.op("lshr", i, 4), 2)},i32 0,i32 0)')
 
 
 EMITTERS = {'depth_near': depth_near, 'depth_mbs': depth_mbs}

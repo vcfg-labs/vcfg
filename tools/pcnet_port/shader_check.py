@@ -104,7 +104,7 @@ class Kernels:
     def run(self, name):
         s = self.steps[name]
         before = self.oob.value
-        fib = 1 if name in ('pc_cell', 'pc_feat', 'gmv_splat') else 0   # LDS + barriers / ds_swizzle: lanes as fibers
+        fib = 1 if name in ('pc_cell', 'pc_feat', 'gmv_splat', 'depth_near') else 0   # LDS + barriers / ds_swizzle: lanes as fibers
         assert self.lib.rt_run(self.kern[name], s['gx'], s['gy'], fib) == 0, name
         assert self.oob.value == before, (name, self.oob.value - before)
 
