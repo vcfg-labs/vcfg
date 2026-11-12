@@ -28,7 +28,7 @@ typedef struct {
     int32_t  score;
     uint8_t  stage, ud_slot, kind;
     uint16_t tbl_dw, min_draws;
-    uint8_t  vp_known, pair_checked, layout, zmode, cam_rel;
+    uint8_t  vp_known, pair_checked, layout, zmode, cam_rel, prefer_gpu;
     uint32_t off_dw, vp_empty, vp_miss, cuts;
     int32_t  prev_dw;
     cam_trust_t tr;
@@ -41,11 +41,12 @@ typedef struct {
     uint32_t dfmt, dpitch, dtile;
 } gvcam_slot_t;
 
-// Dynamically mapped scratch + 80x45 capture grids (0 bytes of .bss when cam_cb is off)
+// Dynamically mapped scratch + 80x45 capture grids + game-thread frame-T CB snapshots (0 bytes of .bss when off)
 typedef struct {
     uint8_t     col[GVCAM_COL_BLK];
     uint8_t     pad_c[0x1800];
     uint8_t     depth[GVCAM_DEPTH_BLK];
+    uint8_t     cb_cpu[2][PM4_MAX_CAM_WATCH][4096] __attribute__((aligned(16)));
     uint8_t     y0_u8[GVCAM_GW * GVCAM_GH];
     uint8_t     y1_u8[GVCAM_GW * GVCAM_GH];
     float       yf0[240 * 136];
@@ -71,7 +72,10 @@ static struct {
     pm4_cam_watch_t watch[PM4_MAX_CAM_WATCH];
     uint64_t slot_va[2][PM4_MAX_CAM_WATCH];
     uint32_t slot_bytes[2][PM4_MAX_CAM_WATCH];
-    uint32_t slot_cb_bytes[2][PM4_MAX_CAM_WATCH];
+    uint32_t slot_cpu_bytes[2][PM4_MAX_CAM_WATCH];
+    uint32_t slot_gpu_bytes[2][PM4_MAX_CAM_WATCH];
+    uint32_t slot_cpu_mask[2];
+    uint32_t slot_gpu_mask[2];
     uint32_t slot_cb_mask[2];
     uint32_t last_probe_frame, probes, evals, watch_walks, watch_us_max;
     uint64_t watch_us_sum, gpu_ticks;
@@ -299,10 +303,56 @@ static void gvcam_defer_submit(uint32_t count, void *dcb[], uint32_t *dcbSz)
     pm4_defer_call(&g_gcg->dq, count, dcb, dcbSz);
 }
 
-// Submit thread (at gv_frame_end under g_lock): resolve live ring-buffer VAs for captured slot s (0 or 1)
+// Streaming CPU snapshot of <= 4 KB CB on the game thread at SubmitAndFlip(T): ~1-4 us on WB_ONION, ~5-15 us est.
+// on WC_GARLIC via SSE4.1 movntdqa. Captures exact frame-T CPU constants before frame-(T+1) CPU work overwrites them.
+static void gvcam_cpu_copy(void *dst, const void *src, uint32_t bytes)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if ((((uintptr_t)src | (uintptr_t)dst) & 15u) == 0u && bytes >= 16u) {
+        const char *s = (const char *)src;
+        char *d = (char *)dst;
+        uint32_t n16 = bytes & ~15u;
+        __asm__ volatile("mfence" ::: "memory");
+        for (uint32_t i = 0; i < n16; i += 16u) {
+            __asm__ volatile(
+                "movntdqa (%1), %%xmm0\n\t"
+                "movdqa %%xmm0, (%0)\n\t"
+                :: "r"(d + i), "r"(s + i) : "xmm0", "memory");
+        }
+        if (n16 < bytes) memcpy(d + n16, s + n16, bytes - n16);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
+
+// Snapshot watched CBs on CPU synchronously at gv_frame_end(T) (before frame T+1 CPU updates run)
+static void gvcam_snap_cpu_slot(int s)
+{
+    if (!g_gcg || s < 0 || s > 1) return;
+    GCAM.slot_cpu_mask[s] = 0;
+    int nw = GCAM.nwatch;
+    for (int w = 0; w < nw && w < PM4_MAX_CAM_WATCH; w++) {
+        uint64_t va = GCAM.slot_va[s][w];
+        uint32_t bytes = GCAM.slot_bytes[s][w];
+        uint32_t copy_b = (bytes + 3u) & ~3u;
+        if (copy_b > 4096u) copy_b = 4096u;
+        if (va < 0x100000ull || va >= (1ull << 47) || (va & 3ull) || copy_b < 64u) continue;
+        if (!mem_ok((uintptr_t)va, (size_t)copy_b, PROT_CPU_READ)) continue;
+        gvcam_cpu_copy(g_gcg->cb_cpu[s][w], (const void *)(uintptr_t)va, copy_b);
+        GCAM.slot_cpu_bytes[s][w] = copy_b;
+        GCAM.slot_cpu_mask[s] |= 1u << w;
+    }
+    GCAM.slot_cb_mask[s] = GCAM.slot_cpu_mask[s];
+}
+
+// Submit thread (at gv_frame_end under g_lock): resolve live ring-buffer VAs + CPU-snapshot CBs for slot s (0 or 1)
 static void gvcam_resolve_slot(int s)
 {
     if (s < 0 || s > 1) return;
+    GCAM.slot_cpu_mask[s] = 0;
+    GCAM.slot_gpu_mask[s] = 0;
+    GCAM.slot_cb_mask[s] = 0;
     int nw = GCAM.nwatch;
     for (int w = 0; w < nw; w++) {
         int ci = GCAM.watch_idx[w];
@@ -310,7 +360,11 @@ static void gvcam_resolve_slot(int s)
         GCAM.slot_va[s][w] = c ? c->base : 0;
         GCAM.slot_bytes[s][w] = c ? c->bytes : 0;
     }
-    if (!g_gcg || !__atomic_load_n(&GCAM.need_watch, __ATOMIC_ACQUIRE) || nw <= 0 || g_gcg->dq.n == 0) return;
+    if (!g_gcg) return;
+    if (!__atomic_load_n(&GCAM.need_watch, __ATOMIC_ACQUIRE) || nw <= 0 || g_gcg->dq.n == 0) {
+        gvcam_snap_cpu_slot(s);
+        return;
+    }
 
     pm4_frame_t *pf = &g_gcg->pf;
     memset(pf, 0, sizeof(*pf));
@@ -350,14 +404,15 @@ static void gvcam_resolve_slot(int s)
             }
         }
     }
+    gvcam_snap_cpu_slot(s);
 }
 
-// Emit race-free GPU DMA_DATA copies of watched CBs into our FlexibleMemory block GVCAM_CB(s, w)
+// Emit GPU DMA_DATA fallback copies of watched CBs into GVCAM_CB(s, w) (for !PROT_CPU_READ / GPU-written CBs)
 static uint32_t *gvcam_emit_dma(uint32_t *p, int s)
 {
     if (!g_camcb || !g_gcm || s < 0 || s > 1) return p;
     if (GP.want > 0 && GP.hunt) return p;   // skip stage-1 HUNT probes of gvpairs; capture on KEEP probes
-    GCAM.slot_cb_mask[s] = 0;
+    GCAM.slot_gpu_mask[s] = 0;
     int nw = GCAM.nwatch, flushed = 0;
     for (int w = 0; w < nw && w < PM4_MAX_CAM_WATCH; w++) {
         uint64_t va = GCAM.slot_va[s][w];
@@ -382,9 +437,10 @@ static uint32_t *gvcam_emit_dma(uint32_t *p, int s)
         *p++ = (uint32_t)dst;
         *p++ = (uint32_t)(dst >> 32) & 0xFFFFu;
         *p++ = 0x40000000u | (copy_b & 0x1FFFFFu);            // RAW_WAIT=1
-        GCAM.slot_cb_bytes[s][w] = copy_b;
-        GCAM.slot_cb_mask[s] |= 1u << w;
+        GCAM.slot_gpu_bytes[s][w] = copy_b;
+        GCAM.slot_gpu_mask[s] |= 1u << w;
     }
+    GCAM.slot_cb_mask[s] = GCAM.slot_cpu_mask[s] | GCAM.slot_gpu_mask[s];
     return p;
 }
 
@@ -558,7 +614,9 @@ static void gvcam_eval_grids(const uint8_t *y0_u8, const uint8_t *y1_u8,
         memcpy(g_gcg->zbuf + (size_t)r * gw * 2u, depth_480 + (size_t)r * 480u * 2u, (size_t)gw * 8u);
     }
 
-    uint32_t both_mask = GCAM.slot_cb_mask[0] & GCAM.slot_cb_mask[1];
+    uint32_t both_cpu = GCAM.slot_cpu_mask[0] & GCAM.slot_cpu_mask[1];
+    uint32_t both_gpu = GCAM.slot_gpu_mask[0] & GCAM.slot_gpu_mask[1];
+    uint32_t both_mask = both_cpu | both_gpu;
     if (!both_mask) return;
     GCAM.evals++;
     int need_rebuild = 0;
@@ -568,14 +626,31 @@ static void gvcam_eval_grids(const uint8_t *y0_u8, const uint8_t *y1_u8,
         int ci = GCAM.watch_idx[w];
         if (ci < 0 || ci >= GCAM.ncand) continue;
         gvcam_cand_t *c = &GCAM.cand[ci];
-        const uint32_t *w0 = (const uint32_t *)GVCAM_CB(0, w);
-        const uint32_t *w1 = (const uint32_t *)GVCAM_CB(1, w);
-        uint32_t ndw0 = GCAM.slot_cb_bytes[0][w] / 4u;
-        uint32_t ndw1 = GCAM.slot_cb_bytes[1][w] / 4u;
+        int have_cpu = (int)((both_cpu >> w) & 1u);
+        int have_gpu = (int)((both_gpu >> w) & 1u);
+        int use_gpu = (!have_cpu) || (c->prefer_gpu && have_gpu);
+        const uint32_t *w0 = use_gpu ? (const uint32_t *)GVCAM_CB(0, w) : (const uint32_t *)g_gcg->cb_cpu[0][w];
+        const uint32_t *w1 = use_gpu ? (const uint32_t *)GVCAM_CB(1, w) : (const uint32_t *)g_gcg->cb_cpu[1][w];
+        uint32_t ndw0 = (use_gpu ? GCAM.slot_gpu_bytes[0][w] : GCAM.slot_cpu_bytes[0][w]) / 4u;
+        uint32_t ndw1 = (use_gpu ? GCAM.slot_gpu_bytes[1][w] : GCAM.slot_cpu_bytes[1][w]) / 4u;
 
         if (!c->vp_known) {
             cam_vp_t hits[CAM_MAX_HITS];
             int nh = cam_detect_vp(w1, ndw1, hits, CAM_MAX_HITS);
+            if (nh <= 0 && !use_gpu && have_gpu) {
+                // GPU-written CB/SRT not populated on CPU at frame_end(T): fall back to L2-flushed DMA_DATA copy
+                const uint32_t *gw1 = (const uint32_t *)GVCAM_CB(1, w);
+                uint32_t gndw1 = GCAM.slot_gpu_bytes[1][w] / 4u;
+                nh = cam_detect_vp(gw1, gndw1, hits, CAM_MAX_HITS);
+                if (nh > 0) {
+                    c->prefer_gpu = 1u;
+                    use_gpu = 1;
+                    w0 = (const uint32_t *)GVCAM_CB(0, w);
+                    w1 = gw1;
+                    ndw0 = GCAM.slot_gpu_bytes[0][w] / 4u;
+                    ndw1 = gndw1;
+                }
+            }
             if (nh <= 0) {
                 c->vp_empty++;
                 if (c->vp_empty >= 4u) { c->dead = 1; need_rebuild = 1; }
@@ -693,6 +768,7 @@ static void gvcam_eval_grids(const uint8_t *y0_u8, const uint8_t *y1_u8,
                      c->tr.good, CAM_TRUST_TARGET);
             gvcam_say(t);
         } else if (step == -2) {
+            if (!c->prefer_gpu && have_gpu) c->prefer_gpu = 1u;
             char t[220];
             snprintf(t, sizeof(t),
                      "GVCAM RESET #%d %010llx: %u consecutive bad checks -> shadow 0/%u",
