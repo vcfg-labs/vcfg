@@ -592,6 +592,9 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
 #define GVS_PIECES      64u
 #define GVS_GAP         5u
 #define GVS_EMPTY_MAX_US 40000000u
+#define GV_SCAN_ONLY_GAMES     2u   // step-5 scan-only: complete gameplay scans (>= GVW_GAME_DRAWS) before stopping
+#define GV_SCAN_ONLY_MAX_SCANS 12u  // step-5 scan-only: cap when the game stays on low-draw menus
+static volatile int g_scan_only = 0;                       // 0 off, 1 active (0 bytes DirectMemory), 2 finished
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
 static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
 static uint64_t g_scan_act_us = 0, g_scan_t_last = 0, g_scan_t_status = 0;   // IO thread: search time (not idle / gated)
@@ -1660,10 +1663,23 @@ uint32_t *gv_emit_after_gv8(uint32_t *p, uint32_t seq, uint32_t slot)
     return p;
 }
 
+static void gv_frame_end_walk(void);
+
 void gv_frame_end(void)
 {
     prof_flip();   // profile: publish this frame's entry list (a capture is armed), per-frame statistics
     if (!g_live) return;
+    gv_frame_end_walk();
+}
+
+void gv_scan_only_flip(void)
+{
+    if (!g_live || g_scan_only != 1) return;
+    gv_frame_end_walk();
+}
+
+static void gv_frame_end_walk(void)
+{
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return;
     if (R.begun && R.mode == PM4_FULL && R.dq.n) {   // scan frame without a flip call (VideoOut flip): walk it now
         if (!R.pf.abort && !g_freeze) { late_flip(); pm4_defer_walk(&R.pf, &R.dq); late_after(); }
@@ -2868,7 +2884,7 @@ static void probe_scan(void)
     if (f->draws >= GVW_GAME_DRAWS) g_gvc_game_n++;   // a game frame (NP11: a 36-draw menu counted as one)
     if (f->draws >= GVW_GAME_DRAWS && !g_sum_t_game0) {
         g_sum_t_game0 = sceKernelGetProcessTime();   // SUMMARY
-        if (g_mvsearch && !V.seeded && !g_scan_done && !(g_sum_said & 1)) vn_event(VN_SEARCH, 0, 0);   // notify
+        if (!g_scan_only && g_mvsearch && !V.seeded && !g_scan_done && !(g_sum_said & 1)) vn_event(VN_SEARCH, 0, 0);   // notify
     }
     if (g_mvsearch && !(g_sum_said & 1) && !g_scan_done && f->draws >= GVW_GAME_DRAWS &&
         (g_scan_rs.result == PM4_RS_STUCK || g_scan_rs.result == PM4_RS_CHANGED))   // notify, once per session
@@ -3049,6 +3065,7 @@ static void probe_drain(uint64_t now)
 
 static void probe_start_dump(uint64_t now)
 {
+    if (g_scan_only || !g_gpu_) return;
     if (P.active) { lg("GVP dump already running\n"); return; }
     if (!S.cfg.depth_on) { lg("GVP dump: no depth target yet (wait for the 'GVP depth target' line, then trigger again)\n"); return; }
     if (g_mv) {
@@ -3121,6 +3138,16 @@ static void probe_tick(void)
     if (!P.t_stat) { P.t_stat = now; P.t_trig = now; }
     if (g_scan_state == 2) {
         g_scan_state = 0; probe_scan();
+        if (g_scan_state == 0 && g_scan_only == 1 &&
+            (g_gvc_game_n >= GV_SCAN_ONLY_GAMES || P.scans >= GV_SCAN_ONLY_MAX_SCANS)) {
+            g_sum_said |= 2;
+            g_scan_done = 1;
+            g_scan_only = 2;
+            lg("GVS scan-only done: %u game scans (%u total), %u 16_16 candidates, walk CPU %.2f s, 0 bytes DirectMemory -> stopped\n",
+               g_gvc_game_n, P.scans, g_sum_cmax, (double)__atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED) / 1e6);
+            gvw_note("SUMMARY %s SCAN-ONLY DONE: %u game scans (%u total), depth %s, 16_16 seen %u, 0 bytes DirectMemory\n",
+                     g_title, g_gvc_game_n, P.scans, Z.ok ? "yes" : "no", g_sum_cmax);
+        }
         if (g_scan_state == 0 && !g_probe_diag) {   // a complete scan (not a walker retry): count it if it found nothing
             if (Z.ok && (!g_mvfg || V.ok || g_mvw_gaveup)) P.empty = 0;
             else if (Z.ok && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
@@ -3139,8 +3166,8 @@ static void probe_tick(void)
         // pause of probe_pause_us), then only on request (invalid depth, at most every 10 s) or every 120 s (one full
         // walk of a frame, ~7-10 ms CPU). mv_fg: the same until the velocity target is cached too
         int want = Z.want_scan || (g_mvfg && V.want_scan);
-        uint64_t every = g_probe_diag ? PD_TABLE_US : (!Z.ok || (g_mvfg && !V.ok && !g_mvw_gaveup)) ? probe_pause_us(want)
-                                                    : ZFG_REFRESH_US;
+        uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US
+                       : (!Z.ok || (g_mvfg && !V.ok && !g_mvw_gaveup)) ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
     }
     if (now - P.t_stat > 4000000u) {
@@ -3621,7 +3648,7 @@ static void gvc_confirm(void)
 }
 static void gvc_tick(uint64_t now)
 {
-    if ((!g_zfg && !g_mvfg) || !g_appver[0]) return;
+    if (g_scan_only || (!g_zfg && !g_mvfg) || !g_appver[0]) return;
     if (!GC.init) { GC.init = 1; gvc_load(); }
     uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
@@ -3692,6 +3719,7 @@ void gv_io_tick(void)
     if (g_probe) {
         // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
         if (g_live) { gvc_tick(sceKernelGetProcessTime()); probe_tick(); }
+        if (g_scan_only == 2) g_live = 0;
         if (g_live && g_mvsearch) gvs_tick(sceKernelGetProcessTime());
         gvw_flush();
         return;
@@ -4043,6 +4071,7 @@ static void gvs_found(void)
 // line every GVS_STATUS_US of search, and after a give-up no scans and no targets for the rest of the session
 static void gvs_tick(uint64_t now)
 {
+    if (g_scan_only) return;
     if (g_sum_found_req) { g_sum_found_req = 0; gvs_found(); }
     if (g_sum_said & 2) return;
     // scan2 (review F4): vectors confirmed this session (FOUND) or stored in gvcache from an earlier one: never NONE,
@@ -4231,4 +4260,46 @@ void gv_probe_idle(int idle)
     g_probe_idle = idle;
     if (!idle) P.empty = 0;
     lg("GVP frame-generator scans %s\n", idle ? "paused: the canvas does not run (FG off or canvas stopped)" : "resumed");
+}
+
+int gv_switch_to_classic(void *(*alloc)(size_t, size_t, int))
+{
+    g_probe = 0; g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
+    g_mvfg = 0; g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0;
+    g_zfg = 0; g_gvscan = 0; g_scan_only = 0;
+    g_probe_idle = 0; g_scan_blocked = 0; g_scan_done = 0;
+    g_armed = 0; g_started = 0; g_live = 0;
+    return gv_load(alloc);
+}
+
+int gv_scan_only_on(void) { return g_scan_only == 1; }
+
+void gv_scan_only_start(void)
+{
+    if (g_scan_only) return;
+    g_gv_alloc = NULL;   // step-5 scan-only: strictly 0 bytes of DirectMemory and FlexibleMemory
+    if (!strcmp(g_title, "UNKNOWN")) gv_read_title();
+    memset(&S, 0, sizeof(S));
+    memset(&P, 0, sizeof(P));
+    S.st = ST_OFF;
+    g_gvc_game_n = 0; g_sum_cmax = 0; g_sum_said = 0; g_scan_walk_us = 0;
+    g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
+    g_mvfg = 0; g_gvwide_fg = 0; g_zfg = 0;
+    g_gvwide = 1; g_mvsearch &= 0; g_mvsearch |= 1; g_gvscan = 1;
+    g_probe_idle = 0; g_scan_blocked = 0; g_scan_done = 0;
+    memset(&R, 0, sizeof(R));
+    R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
+    R.pf.budget_us = GVS_WALK_MS * 1000u; R.pf.max_dwords = 8u << 20;
+    g_gvwc.walk_ms = GVS_WALK_MS;
+    R.rs.max_pieces = GVS_PIECES; R.rs.gap = GVS_GAP;
+    R.rs.xcall = 1u; R.rs.weak = 1u; R.rs.fine = 1u; R.rs.jump = 1u;
+    g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
+    prof_set_readable(prof_rd);
+    g_probe = 1; g_armed = 1; g_started = 1;
+    P.t_scan = sceKernelGetProcessTime();
+    g_scan_state = 1;
+    g_scan_only = 1;
+    g_live = 1;
+    lg("GVS scan-only start: title %s ver %s (PM4 walk + profile without canvas, 0 bytes DirectMemory, max %u game scans)\n",
+       g_title, g_appver, GV_SCAN_ONLY_GAMES);
 }
