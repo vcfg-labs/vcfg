@@ -8,6 +8,7 @@
 #pragma once
 #include <stdio.h>
 #include <string.h>
+#include "vcfg_build.h"
 
 #define VCFG_TSTR2(x) #x
 #define VCFG_TSTR(x) VCFG_TSTR2(x)
@@ -62,8 +63,9 @@ static void vcfg_trace_flush(void)
     if (!f) return;
     OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
     int swr = sceKernelGetSystemSwVersion(&sw);
-    fprintf(f, "VCFG trace\nversion: %s\nengine: %s\ntitle: %s\nfirmware: %s\n",
-            VCFG_TRACE_VERSION, VCFG_ENGINE, g_title_id, swr == 0 ? sw.VersionString : "?");
+    fprintf(f, "VCFG trace git=%s boot=%08x\nversion: %s\nengine: %s\ntitle: %s\nfirmware: %s\n",
+            VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), VCFG_TRACE_VERSION, VCFG_ENGINE, g_title_id,
+            swr == 0 ? sw.VersionString : "?");
     g_tr_hdr_off = ftell(f);
     vcfg_trace_counts(f);
     fprintf(f, "---- first lines ----\n");

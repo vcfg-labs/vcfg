@@ -239,7 +239,7 @@ def expected_lines():
 
 def parse_trace(body: str):
     ls = body.split("\n")
-    assert ls[0] == "VCFG trace" and ls[2] == "engine: classic" and ls[3] == "title: CUSA18723", ls[:6]
+    assert re.match(r"^VCFG trace git=\S+ boot=[0-9a-f]{8}$", ls[0]) and ls[2] == "engine: classic" and ls[3] == "title: CUSA18723", ls[:6]
     total = int(ls[5].split(":", 1)[1].strip())
     secs = int(ls[6].split(":", 1)[1].strip())
     assert ls[7] == "---- first lines ----"
@@ -260,9 +260,9 @@ def line_index(row: str) -> int:
     return int(m.group(1)) if m.group(1) else 2700
 
 
-def render_today(total, secs, head, tail, skipped, firmware="13.508.001"):
-    s = "VCFG trace\nversion: 2.34\nengine: classic\ntitle: CUSA18723\nfirmware: %s\nlog lines: %u\nseconds since start: %u\n" % (
-        firmware, total, secs)
+def render_today(total, secs, head, tail, skipped, firmware="13.508.001", hdr0="VCFG trace"):
+    s = "%s\nversion: 2.34\nengine: classic\ntitle: CUSA18723\nfirmware: %s\nlog lines: %u\nseconds since start: %u\n" % (
+        hdr0, firmware, total, secs)
     s += "---- first lines ----\n" + "".join(h + "\n" for h in head)
     if skipped is not None:
         s += "---- last lines (%u skipped before) ----\n" % skipped + "".join(t + "\n" for t in tail)
@@ -343,8 +343,10 @@ class FlightRecorderLite(unittest.TestCase):
     def test_today_format_is_unchanged(self):
         snaps, _ = self.runs[0]
         self.check_structure(snaps, 200)
+        hdr0s = {body.split("\n", 1)[0] for _, body in snaps}
+        self.assertEqual(len(hdr0s), 1)
         for at, body in snaps:
-            self.assertEqual(body, render_today(*parse_trace(body)), at)
+            self.assertEqual(body, render_today(*parse_trace(body), hdr0=body.split("\n", 1)[0]), at)
 
     def test_lite_same_structure(self):
         snaps, _ = self.runs[1]

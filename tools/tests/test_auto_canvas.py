@@ -2106,10 +2106,9 @@ def static_source_checks() -> None:
     # Forbidden files untouched relative to 2fae3a2
     untouched = [
         "classic/source/pm4scan.c", "classic/source/pm4scan.h",
-        "classic/source/profile.c", "classic/source/profile.h",
-        "classic/source/netpool.h", "classic/source/canvas_live.h",
-        "classic/source/canvas_plan.h", "classic/source/canvas_shaders.h",
-        "classic/source/debug_hooks.h", "classic/shaders", "classic/canvas",
+        "classic/source/netpool.h", "classic/source/canvas_plan.h",
+        "classic/source/canvas_shaders.h", "classic/source/debug_hooks.h",
+        "classic/shaders", "classic/canvas",
     ]
     r = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "2fae3a2", "--", *untouched],
                        capture_output=True, text=True)

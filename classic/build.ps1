@@ -7,6 +7,8 @@ $tc = $cfg.openorbis_toolchain
 $sdk = $cfg.goldhen_sdk
 $ll = $cfg.llvm_bin
 $ver = (Get-Content (Join-Path $root 'VERSION') -First 1) -replace '[^0-9.]', ''
+$gitSha = try { (& git -C $root rev-parse --short=7 HEAD 2>$null).Trim() } catch { '' }
+if (-not $gitSha) { $gitSha = 'unknown' }
 $folder = if ($Bench) { 'classic-bench' } elseif ($Test -eq 0) { 'classic' } else { "classic-test$Test" }
 $out = Join-Path $root "build/$folder"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
@@ -26,8 +28,8 @@ if ($Bench) { Run $cfg.python @('-I', "$PSScriptRoot/bench/build_id.py", $out) }
 $flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-funwind-tables', "-ffile-prefix-map=$root=.", '-isysroot', $tc,
     '-isystem', "$tc/include", "-I$sdk/include", "-I$PSScriptRoot/source", "-I$root/overlay",
     '-Wno-c99-designator', '-D_BSD_SOURCE=1', '-D__BSD_VISIBLE=1', '-D__PS4__=1', '-DOO=1',
-    '-D__OPENORBIS__=1', '-D__OOPS4__=1', '-D__FINAL__=1', '-D__USE_PRINTF__', "-DVCFG_VER=$ver", "-DVCFG_2BUF_TEST=$Test",
-    "-DVCFG_BENCH=$([int][bool]$Bench)", "-I$out")
+    '-D__OPENORBIS__=1', '-D__OOPS4__=1', '-D__FINAL__=1', '-D__USE_PRINTF__', "-DVCFG_VER=$ver", "-DVCFG_GIT_SHA=$gitSha",
+    "-DVCFG_2BUF_TEST=$Test", "-DVCFG_BENCH=$([int][bool]$Bench)", "-I$out")
 $objects = @()
 $sources = @(Get-ChildItem "$PSScriptRoot/source/*.c") + @(Get-Item "$root/overlay/vov.c")
 foreach ($src in $sources) {

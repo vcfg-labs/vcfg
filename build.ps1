@@ -33,6 +33,9 @@ $inc = @('-isysroot', $tc, '-isystem', "$tc\include", "-I$sdk\include", "-I$src\
 $def = @('-D_BSD_SOURCE=1', '-D__BSD_VISIBLE=1', '-D__PS4__=1', '-DOO=1', '-D__OPENORBIS__=1', '-D__OOPS4__=1', '-D__FINAL__=1', '-D__USE_PRINTF__')
 foreach ($d in $Defs) { $def += "-D$d" }
 $def += "-DVCFG_VER=$((Get-Content (Join-Path $root 'VERSION') -Raw).Trim())"   # shown in the trace / bug report
+$gitSha = try { (& git -C $root rev-parse --short=7 HEAD 2>$null).Trim() } catch { '' }
+if (-not $gitSha) { $gitSha = 'unknown' }
+$def += "-DVCFG_GIT_SHA=$gitSha"
 $flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-funwind-tables', "-ffile-prefix-map=$root=.", '-Wno-c99-designator', '-Werror=format')
 $objs = @()
 $srcs = @(Get-ChildItem "$src\common\*.c") + @(Get-ChildItem "$src\source\*.c")

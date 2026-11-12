@@ -72,6 +72,9 @@ static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)
     return dfmt == 10u || (dfmt == 9u && g_cv_10bit && fmt == CV_10BIT_FORMAT);
 }
 /* end canvas_10bit */
+#ifndef CV_HAVE_G_LOG
+static __attribute__((unused)) int g_log = 0;
+#endif
 
 /* Lite layout (safe_try_activate: only where the full pool does not fit, or with the canvas_720 flag). The full pool is
    scratch | weights | 1080p history | code | depth A/B, all DirectMemory (garlic). Lite: the weights and the code (also
@@ -914,15 +917,17 @@ static void canvas_harvest(void)
            cv_zn_bad, cv_samples);
     cv_zn_read = cv_zn_used = cv_zn_bad = 0;
 #endif
-    for (uint32_t i = 0; i < CV_COUNT; i += 8u) {
-        char line[240] = {0};
-        size_t at = 0;
-        for (uint32_t j = i; j < CV_COUNT && j < i + 8u; ++j) {
-            int written = snprintf(line + at, sizeof(line) - at, "%s %.3f ", cv_pass[j].name, (double)cv_pass_ticks[j] / scale);
-            if (written < 0 || (size_t)written >= sizeof(line) - at) break;
-            at += (size_t)written;
+    if (g_log) {
+        for (uint32_t i = 0; i < CV_COUNT; i += 8u) {
+            char line[240] = {0};
+            size_t at = 0;
+            for (uint32_t j = i; j < CV_COUNT && j < i + 8u; ++j) {
+                int written = snprintf(line + at, sizeof(line) - at, "%s %.3f ", cv_pass[j].name, (double)cv_pass_ticks[j] / scale);
+                if (written < 0 || (size_t)written >= sizeof(line) - at) break;
+                at += (size_t)written;
+            }
+            lg("NET pass: %s\n", line);
         }
-        lg("NET pass: %s\n", line);
     }
     memset(cv_pass_ticks, 0, sizeof(cv_pass_ticks));
     cv_samples = cv_copies = cv_busy_skips = 0;

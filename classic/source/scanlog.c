@@ -1,6 +1,7 @@
 // scanlog.c - see scanlog.h
 #include "scanlog.h"
 #include "profile.h"
+#include "../../overlay/vcfg_build.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -155,9 +156,10 @@ static void slog_open(const char *title, const char *appver)
     g_sl_fd = slog_host_open(path, old);
 #endif
     if (g_sl_fd < 0) { g_sl_state = 2; return; }
-    char h[200];
-    int k = snprintf(h, sizeof(h), "---- session: title %s ver %s (scan log: walk pieces, submit calls, candidates, "
-                     "notifications, FG state; cap %u KB)\n", title, appver && appver[0] ? appver : "?", SLOG_CAP >> 10);
+    char h[240];
+    int k = snprintf(h, sizeof(h), "---- session: title %s ver %s git %s boot %08x (scan log: walk pieces, submit calls, "
+                     "candidates, notifications, FG state; cap %u KB)\n", title, appver && appver[0] ? appver : "?",
+                     VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), SLOG_CAP >> 10);
     if (k > 0) { slog_write(h, (size_t)k); g_sl_bytes += (uint32_t)k; }
     g_sl_state = 1;
 }

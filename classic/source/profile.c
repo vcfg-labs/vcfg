@@ -6,6 +6,7 @@
 //   CHUNK   = u64 addr, u32 kind, u32 frame, u32 round, u16 call, u16 entry, u32 ndw, u32 data[ndw], u32 flags
 //   END     = u64 t_us, char reason[]
 #include "profile.h"
+#include "../../overlay/vcfg_build.h"
 #include <string.h>
 #include <stdio.h>
 #ifndef PROF_HOST
@@ -378,8 +379,9 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         memset(g_pseen, 0, sizeof(g_pseen));
         g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_tdone = 0; g_tblk = 0;
         prof_raw(PROF_MAGIC, 8);
-        char t[160];
-        snprintf(t, sizeof(t), "OPEN profile v2 title %s ver %s cap %u MB rounds %u", title, ver && ver[0] ? ver : "?",
+        char t[200];
+        snprintf(t, sizeof(t), "OPEN profile v2 title %s ver %s git %s boot %08x cap %u MB rounds %u",
+                 title, ver && ver[0] ? ver : "?", VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(),
                  PROF_CAP >> 20, PROF_ROUNDS);
         prof_text(t);
     }

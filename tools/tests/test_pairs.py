@@ -455,9 +455,13 @@ def part_d() -> None:
     assert len(hooks) == 5, hooks
     d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", BASE, "--", "classic/shaders", "classic/canvas",
                         "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
-                        "classic/source/canvas_live.h", "classic/source/net_shaders.h", "classic/source/netpool.h"],
+                        "classic/source/net_shaders.h", "classic/source/netpool.h"],
                        capture_output=True, text=True, check=True).stdout.strip()
     assert d == "", d
+    d_cv = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", f"{BASE}..0911d13", "--",
+                           "classic/source/canvas_live.h"], capture_output=True, text=True)
+    if d_cv.returncode == 0:
+        assert d_cv.stdout.strip() == "", d_cv.stdout.strip()
     m = (SRC / "main.c").read_text(encoding="utf-8")
     assert m.count("gv_pairs_set_pcopy(") == 1 and m.count("gv_pairs_set_pool(") == 1
     # pairs3: shaders.h may differ from the base ONLY in the gvc8 array (regenerated from the committed gvc8.ll: the

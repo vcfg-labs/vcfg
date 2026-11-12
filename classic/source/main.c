@@ -1722,6 +1722,7 @@ static int post_mid_only(void)
     return g_mid_only;
 }
 
+#define CV_HAVE_G_LOG 1
 #include "canvas_live.h"
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
 // One 1080p scanout (2 MB aligned) + pool (64 KB aligned) + control + base must fit the canvas boot reserve.
@@ -4339,13 +4340,13 @@ static void *io_thread(void *arg)
 #ifdef VCFG_NETPOOL
                 np_on = g_np.on;
 #endif
-                snprintf(h, sizeof(h), "%s v1: title %s ver %s fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
+                snprintf(h, sizeof(h), "%s v1: title %s ver %s git %s boot %08x fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
                          "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
                          "64K 0x%zx, flexible free 0x%zx | flags %s", prof_hdr ? "STATE" : "HEADER", g_title_id, gv_appver(),
-                         sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(), g_attr.format, g_attr.tilingMode, g_bw,
-                         g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps, g_inert_reason, g_canvas_mode, np_on,
-                         g_cfg.framegen, sceKernelGetDirectMemorySize(), dm_avail(0x200000), dm_avail(0x10000), flex,
-                         fo ? fl : "none");
+                         VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(),
+                         g_attr.format, g_attr.tilingMode, g_bw, g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps,
+                         g_inert_reason, g_canvas_mode, np_on, g_cfg.framegen, sceKernelGetDirectMemorySize(),
+                         dm_avail(0x200000), dm_avail(0x10000), flex, fo ? fl : "none");
                 prof_text(h);
                 char st2[256]; prof_stats(st2, sizeof(st2)); prof_text(st2);
                 prof_hdr = 1;
