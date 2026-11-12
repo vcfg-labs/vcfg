@@ -22,6 +22,7 @@ extern double floor(double);
 #define GVW_GAME_DRAWS 128u
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 #define GVA(ptr) ((uint64_t)(uintptr_t)(ptr))
+#define gvw_note(...) ((void)0)   /* gv.c macro (logfix VERDICT/SUMMARY in gvpairs.h); host glue: no-op */
 
 /* ---- host stand-ins for the platform and for gv.c's own state */
 static uint64_t tnow = 1000000;
