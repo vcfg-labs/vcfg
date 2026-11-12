@@ -671,15 +671,38 @@ static int g_ladder_native60 __attribute__((unused)) = 0;
 static int g_ladder_60to30_logged __attribute__((unused)) = 0;
 #define LATE60_MIN_30_WINS    16    // 16 x ~0.5 s windows = >= 8.0 s continuous class-30 streak
 #define LATE60_GOOD_FG_FRAMES 600u  // good FG frames before clearing late60-<CUSA>.strike
+#define LATE60_ALLOC_QUIET_US 8000000ull   // >= 8.0 s without game DM/BatchMap allocations
+#define LATE60_WAIT_LOG_US    30000000ull  // periodic 30 s counter while game keeps allocating
 static int g_late60_flag __attribute__((unused)) = 0;
 static volatile int g_late60_done __attribute__((unused)) = 0;
 static volatile int g_late60_req __attribute__((unused)) = 0;
 static volatile int g_late60_active __attribute__((unused)) = 0;
+static volatile int g_late60_np_hold __attribute__((unused)) = 0;
+static volatile int g_late60_in_own __attribute__((unused)) = 0;
+static volatile uint64_t g_late60_last_alloc_us __attribute__((unused)) = 0;
+static volatile uint32_t g_late60_alloc_cnt __attribute__((unused)) = 0;
+static int g_late60_wait_logged __attribute__((unused)) = 0;
+static uint32_t g_late60_wait_checks __attribute__((unused)) = 0;
+static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
+#ifndef LATE60_NOW_US
+#ifdef TEX_ICON_SYSTEM
+#define LATE60_NOW_US() sceKernelGetProcessTime()
+#else
+#define LATE60_NOW_US() 0ull
+#endif
+#endif
+static inline int late60_alloc_quiet_now(void)
+{
+    uint64_t last = __atomic_load_n(&g_late60_last_alloc_us, __ATOMIC_ACQUIRE);
+    if (!last) return 1;
+    uint64_t now = LATE60_NOW_US();
+    return now >= last && (now - last) >= LATE60_ALLOC_QUIET_US;
+}
 static char g_cv_fail_tag[32] __attribute__((unused)) = "";
 static size_t g_cv_fail_need __attribute__((unused)) = 0;
 static size_t g_cv_fail_free __attribute__((unused)) = 0;
@@ -811,6 +834,17 @@ static void release_early_gpu(void)
 static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
+
+// ---- late60 game-allocation quiescence recorder ----
+static inline void late60_note_game_alloc(void)
+{
+    if (!g_late60_flag || __atomic_load_n(&g_late60_in_own, __ATOMIC_ACQUIRE) > 0) return;
+    __atomic_add_fetch(&g_late60_alloc_cnt, 1u, __ATOMIC_RELAXED);
+    uint64_t t = LATE60_NOW_US();
+    __atomic_store_n(&g_late60_last_alloc_us, t ? t : 1ull, __ATOMIC_RELEASE);
+}
+#undef LATE60_NOTE_GAME_ALLOC
+#define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
 
 #include "debug_hooks.h"
 
@@ -3386,8 +3420,8 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_fmt_supported) { char w[24]; snprintf(w, sizeof(w), "FMT 0x%x", g_attr.format); safe_refuse(w); return; }
     if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
-        safe_refuse("MEM HIBERNATING");
+        (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
+        safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
         return;
     }
     if (g_auto_canvas && g_canvas_mode && g_detected_60fps) {
@@ -5160,14 +5194,40 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                                    n, rfps, g_title_id);
                             }
                         } else if (g_late60_30_wins >= LATE60_MIN_30_WINS &&
-                                   !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
-                                   __atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
-                            __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
-                            g_ladder_60to30_logged = 1;
-                            lg("LADDER: 60->30 sustained >=8s at flip %u (%.1f fps, wins=%d, title %s) -> starting late canvas ladder\n",
-                               n, rfps, g_late60_30_wins, g_title_id);
-                            STAGE("LADDER: 60->30 sustained >=8s at flip %u (%.1f fps, wins=%d) -> starting late canvas ladder",
-                                  n, rfps, g_late60_30_wins);
+                                   !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
+                            if (late60_alloc_quiet_now()) {
+                                if (__atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
+                                    __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
+                                    g_ladder_60to30_logged = 1;
+                                    lg("LADDER: 60->30 sustained >=8s at flip %u (%.1f fps, wins=%d, title %s) -> starting late canvas ladder\n",
+                                       n, rfps, g_late60_30_wins, g_title_id);
+                                    STAGE("LADDER: 60->30 sustained >=8s at flip %u (%.1f fps, wins=%d) -> starting late canvas ladder",
+                                          n, rfps, g_late60_30_wins);
+                                }
+                            } else {
+                                g_late60_wait_checks++;
+                                uint64_t now_us = LATE60_NOW_US();
+                                if (now_us < g_late60_wait_t_us) g_late60_wait_t_us = now_us;
+                                int periodic = g_late60_wait_logged &&
+                                               (now_us - g_late60_wait_t_us) >= LATE60_WAIT_LOG_US;
+                                if (!g_late60_wait_logged || periodic) {
+                                    uint64_t last_us = __atomic_load_n(&g_late60_last_alloc_us, __ATOMIC_ACQUIRE);
+                                    unsigned long long ago_ms = (unsigned long long)((now_us >= last_us) ? (now_us - last_us) / 1000ull : 0ull);
+                                    uint32_t acnt = __atomic_load_n(&g_late60_alloc_cnt, __ATOMIC_RELAXED);
+                                    g_late60_wait_t_us = now_us;
+                                    if (!g_late60_wait_logged) {
+                                        g_late60_wait_logged = 1;
+                                        lg("late60 wait: game allocating (last %llu ms ago, allocs=%u, flip=%u, wins=%d, title %s)\n",
+                                           ago_ms, (unsigned)acnt, n, g_late60_30_wins, g_title_id);
+                                        STAGE("late60 wait: game allocating (last %llu ms ago)", ago_ms);
+                                    } else {
+                                        lg("late60 wait: game allocating (last %llu ms ago, allocs=%u, wait_wins=%u, flip=%u, wins=%d)\n",
+                                           ago_ms, (unsigned)acnt, (unsigned)g_late60_wait_checks, n, g_late60_30_wins);
+                                        STAGE("late60 wait: game allocating (last %llu ms ago, allocs=%u, wait_wins=%u)",
+                                              ago_ms, (unsigned)acnt, (unsigned)g_late60_wait_checks);
+                                    }
+                                }
+                            }
                         }
                     } else if (g_ladder_native60 && !g_ladder_60to30_logged) {
                         g_ladder_60to30_logged = 1;
@@ -5374,15 +5434,27 @@ static int __attribute__((unused)) late60_strike_read(void)
     return 1;
 }
 
-static void __attribute__((unused)) late60_strike_write(void)
+static int __attribute__((unused)) late60_strike_write(void)
 {
     char p[96], b[64];
     late60_strike_path(p, sizeof(p));
     int n = snprintf(b, sizeof(b), "late60\n");
+    size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0) return;
-    if (n > 0) sceKernelWrite(fd, b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u);
-    sceKernelClose(fd);
+    if (fd < 0 || !len) {
+        if (fd >= 0) sceKernelClose(fd);
+        STAGE("late60 strike_write_fail: open %s failed (fd=%d) -> aborting late start", p, fd);
+        return 0;
+    }
+    long wr = (long)sceKernelWrite(fd, b, len);
+    int cr = sceKernelClose(fd);
+    if (wr != (long)len || cr < 0) {
+        sceKernelUnlink(p);
+        STAGE("late60 strike_write_fail: write %s failed (wr=%ld/%zu close=%d) -> aborting late start",
+              p, wr, len, cr);
+        return 0;
+    }
+    return 1;
 }
 
 static void __attribute__((unused)) late60_strike_clear(void)
@@ -5422,7 +5494,9 @@ static void ladder_enter_scan_only(void)
     canvas_close();
     g_inject_on = 0;
     if (!gv_scan_only_on()) gv_scan_only_start();
+    if (g_late60_flag) __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     LADDER_IO_START();
+    if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
 }
 
 static void ladder_safe_refuse_scan_only(void)
@@ -5594,6 +5668,7 @@ static void ladder_finish_frame120(uint32_t handle)
 // decoupled sceVideoOutSubmitFlip games.
 static void vout_fg_ctx_init(uint32_t handle, int from_vout)
 {
+    if (g_late60_flag) __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     g_inject_on = read_mode_raw();
     FILE *tf = fopen(LOG_DIR "/inject", "r");
     if (tf) {
@@ -5622,16 +5697,16 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
     if (g_safe && !g_safe_done) {
         if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
+            (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
-            safe_refuse("MEM HIBERNATING");
+            safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
         } else if (g_inject_on == 8) safe_try_activate(handle);
         else safe_refuse("MODE");
     } else if (!g_safe && !g_safe_done && g_mbuf_state != 1 && g_inject_on == 8 && g_ngame >= 2) {
         if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
+            (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
-            safe_refuse("MEM HIBERNATING");
+            safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
         } else {
             safe_try_activate(handle);
         }
@@ -5639,6 +5714,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_auto_np_waiting) {
         g_auto_np_waiting = 0;
         g_inject_on = 0;
+        if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
         return;
     }
     memcpy(safe_reason, g_inert_reason, sizeof(safe_reason));
@@ -5666,14 +5742,50 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     LADDER_CALL(ladder_safe_refuse_scan_only());
     if (from_vout) g_vout_fg_inited = 1;
     save_adapt_ini();
+    if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
 }
 
 static void late60_flip_step(uint32_t handle, int from_vout)
 {
+#ifdef VCFG_NETPOOL
+    if (!__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_late60_np_hold, __ATOMIC_ACQUIRE)) {
+        if (NP_HOLD()) return;
+        if (__atomic_exchange_n(&g_late60_np_hold, 0, __ATOMIC_ACQ_REL) == 1) {
+            g_np_deferred = 0;
+            __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     int req = __atomic_exchange_n(&g_late60_req, 0, __ATOMIC_ACQ_REL);
-    if (!req && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return;
+    if (!req) return;
     while (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
-    if (req) {
+    __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
+    int first = !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);
+#ifdef VCFG_NETPOOL
+    int hold = NP_HOLD();
+#else
+    int hold = 0;
+#endif
+    if (!hold && !__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED)) {
+        if (!late60_strike_write()) {
+            if (!first) {
+                g_detected_60fps = 1;
+                snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                g_safe_done = 1;
+                g_ladder_native60 = 1;
+                if (from_vout) g_vout_fg_inited = 1;
+                g_np_deferred = 0;
+                ladder_enter_scan_only();
+                __atomic_store_n(&g_late60_active, 0, __ATOMIC_RELEASE);
+            }
+            goto out;
+        }
+        __atomic_store_n(&g_late60_fg_good, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+        STAGE("late60: armed crash guard " LOG_DIR "/late60-%s.strike before activation", g_title_id);
+    }
+    if (first) {
         __atomic_store_n(&g_late60_active, 1, __ATOMIC_RELEASE);
         g_detected_60fps = 0;
         g_inert_reason[0] = 0;
@@ -5682,26 +5794,20 @@ static void late60_flip_step(uint32_t handle, int from_vout)
         g_last_disk_hash = 0;
         if (from_vout) g_vout_fg_inited = 0;
         gv_scan_only_stop(alloc_gv_dm);
-    } else if (!__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
-        return;
     }
 #ifdef VCFG_NETPOOL
-    g_np_deferred = NP_HOLD();
+    g_np_deferred = hold;
     if (g_np_deferred) {
-        __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
-        return;
+        __atomic_store_n(&g_late60_np_hold, 1, __ATOMIC_RELEASE);
+        goto out;
     }
 #endif
-    if (!__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED)) {
-        late60_strike_write();
-        __atomic_store_n(&g_late60_fg_good, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
-        STAGE("late60: armed crash guard " LOG_DIR "/late60-%s.strike before activation", g_title_id);
-    }
     vout_fg_ctx_init(handle, from_vout);
 #ifdef VCFG_NETPOOL
-    if (!g_np_deferred) {
+    if (g_np_deferred) {
+        __atomic_store_n(&g_late60_np_hold, 1, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_late60_np_hold, 0, __ATOMIC_RELEASE);
         if (g_inject_on != 8 || !mbufs_ready(handle)) {
             if (__atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1)
                 late60_strike_clear();
@@ -5715,6 +5821,8 @@ static void late60_flip_step(uint32_t handle, int from_vout)
     }
     __atomic_store_n(&g_late60_active, 0, __ATOMIC_RELEASE);
 #endif
+out:
+    __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
 }
 
@@ -7843,6 +7951,13 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         g_late60_done = 0;
         g_late60_req = 0;
         g_late60_active = 0;
+        g_late60_np_hold = 0;
+        g_late60_in_own = 0;
+        g_late60_last_alloc_us = 0;
+        g_late60_alloc_cnt = 0;
+        g_late60_wait_logged = 0;
+        g_late60_wait_checks = 0;
+        g_late60_wait_t_us = 0;
         g_late60_30_wins = 0;
         g_late60_strike_armed = 0;
         g_late60_fg_good = 0;

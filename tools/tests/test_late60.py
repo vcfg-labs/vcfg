@@ -211,7 +211,7 @@ static void vn_host_send(const char *m) {{ (void)m; }}
 typedef struct {{ uint32_t width, height, pitchInPixel, tilingMode, format; }} VoAttr;
 typedef struct {{
     int framegen, mode, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, overlay,
-        menu_opacity, below30, shallow_queue, shave_mode, reg_mode, present_copy, pace_order, vout_path;
+        menu_opacity, below30, shallow_queue, shave_mode, reg_mode, present_copy, pace_order, vout_path, audio_fix;
 }} fg_config_t;
 
 /* Thread-safe virtual FS for host tests */
@@ -255,8 +255,13 @@ static vfile_t *vfs_find(const char *path) {{
     return r;
 }}
 
+static int g_fail_strike_open = 0;
+static int g_fail_strike_write = 0;
+
 static int sceKernelOpen(const char *p, int flags, int mode) {{
     (void)mode;
+    if (g_fail_strike_open && (flags & 0x200 /*O_CREAT*/) && strstr(p, "late60-") && strstr(p, ".strike"))
+        return -13;
     vfs_acq();
     vfile_t *f = NULL;
     for (int i = 0; i < 32; i++) if (g_vfs[i].used && strcmp(g_vfs[i].path, p) == 0) {{ f = &g_vfs[i]; break; }}
@@ -281,6 +286,14 @@ static long sceKernelRead(int fd, void *buf, size_t cap) {{
 static long sceKernelWrite(int fd, const void *buf, size_t n) {{
     vfs_acq();
     if (fd < 10 || fd >= 42 || !g_vfs[fd - 10].used) {{ vfs_rel(); return -1; }}
+    if (g_fail_strike_write == 1 && strstr(g_vfs[fd - 10].path, "late60-") && strstr(g_vfs[fd - 10].path, ".strike")) {{
+        vfs_rel();
+        return -28;
+    }}
+    if (g_fail_strike_write == 2 && strstr(g_vfs[fd - 10].path, "late60-") && strstr(g_vfs[fd - 10].path, ".strike") && n > 2u) {{
+        vfs_rel();
+        return 2L;
+    }}
     size_t k = n < sizeof(g_vfs[fd - 10].data) - 1u ? n : sizeof(g_vfs[fd - 10].data) - 1u;
     memcpy(g_vfs[fd - 10].data, buf, k);
     g_vfs[fd - 10].data[k] = 0;
@@ -290,14 +303,27 @@ static long sceKernelWrite(int fd, const void *buf, size_t n) {{
 static int sceKernelClose(int fd) {{ (void)fd; return 0; }}
 static int sceKernelUnlink(const char *p) {{ vfs_del(p); return 0; }}
 static int g_real_usleep = 0;
+static int g_count_io_gate_spin = 0;
+static int g_flip_gate_acqs = 0;
+static volatile uint32_t *g_io_gate_ptr = NULL;
 static void sceKernelUsleep(unsigned us) {{
+    if (g_count_io_gate_spin && g_io_gate_ptr) {{
+        g_flip_gate_acqs++;
+        __atomic_store_n(g_io_gate_ptr, 0u, __ATOMIC_RELEASE);
+    }}
     if (g_real_usleep) usleep(us);
     else __atomic_add_fetch(&g_sim_now, (uint64_t)us, __ATOMIC_RELAXED);
 }}
 static uint64_t sceKernelGetProcessTime(void) {{ return __atomic_load_n(&g_sim_now, __ATOMIC_RELAXED); }}
+#define LATE60_NOW_US() sceKernelGetProcessTime()
 
-/* Redirect fopen(LOG_DIR "/inject", "r") to not read host filesystem */
-static FILE *late60_fopen(const char *p, const char *m) {{ (void)p; (void)m; return NULL; }}
+/* Redirect fopen(LOG_DIR "/inject", "r") to not read host filesystem; optional hook simulates libc heap alloc */
+static void (*g_test_lib_alloc_cb)(void) = NULL;
+static FILE *late60_fopen(const char *p, const char *m) {{
+    (void)p; (void)m;
+    if (g_test_lib_alloc_cb) g_test_lib_alloc_cb();
+    return NULL;
+}}
 #define fopen late60_fopen
 
 /* Simulated memory + VideoOut state */
@@ -490,6 +516,7 @@ static void canvas_np_report(size_t one, int nm) {{ (void)one; (void)nm; }}
 
 static void np_start(void) {{
     g_np_starts++;
+    if (g_test_lib_alloc_cb) g_test_lib_alloc_cb();   /* simulate scePthreadCreate stack alloc inside libkernel */
     if (g_np.st == NP_OFF) g_np.st = NP_WAIT;
 }}
 #define NP_HOLD_US 3000000ull
@@ -528,6 +555,7 @@ static int safe_one_group(uint32_t h, void *const *ext, int nm, int base, int32_
 }}
 static int32_t sim_RegisterBuffers(int32_t h, int32_t start, void *const *addrs, int32_t num, const VoAttr *attr) {{
     (void)h; (void)addrs; (void)attr;
+    if (g_test_lib_alloc_cb) g_test_lib_alloc_cb();
     char sp[96];
     snprintf(sp, sizeof(sp), LOG_DIR "/late60-%s.strike", g_title_id);
     g_reg_saw_strike = (vfs_find(sp) != NULL);
@@ -638,6 +666,11 @@ static int sim_io_try_body(void) {{
 static void reset_session(const char *title, uint32_t fmt, uint32_t dfmt, size_t dm_free, int classic_boot) {{
     memset(&g_vn, 0, sizeof(g_vn));
     g_vn_state = 1;
+    g_fail_strike_open = 0;
+    g_fail_strike_write = 0;
+    g_count_io_gate_spin = 0;
+    g_flip_gate_acqs = 0;
+    g_io_gate_ptr = &g_io_gate;
     g_logn = 0; g_logbuf[0] = 0; g_stage_lines = 0;
     snprintf(g_title_id, sizeof(g_title_id), "%s", title);
     g_inert_reason[0] = 0;
@@ -714,8 +747,11 @@ def test_0_symbols_present(root: pathlib.Path) -> None:
     gv_h = (root / "classic" / "source" / "gv.h").read_text(encoding="utf-8")
     gv_c = (root / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
     for sym in ("LATE60_FILE", "late60_decide", "late60_read_flag", "late60_flip_step",
-                "g_late60_flag", "g_late60_done", "g_late60_req", "g_late60_active", "g_io_gate"):
+                "g_late60_flag", "g_late60_done", "g_late60_req", "g_late60_active", "g_io_gate",
+                "g_late60_in_own", "g_late60_wait_logged"):
         assert sym in main_c, f"main.c missing late60 symbol: {sym}"
+    assert "Detour_sceKernelMapFlexibleMemory" not in main_c, "main.c must not install new MapFlexibleMemory detour hook"
+    assert "Detour_sceKernelMapNamedFlexibleMemory" not in main_c, "main.c must not install new MapNamedFlexibleMemory detour hook"
     assert "gv_scan_only_stop" in gv_h, "gv.h missing gv_scan_only_stop declaration"
     assert "void gv_scan_only_stop(" in gv_c, "gv.c missing gv_scan_only_stop implementation"
 
@@ -1355,14 +1391,592 @@ int main(void) {{
     assert "SUITE3_OK" in out
 
 
+def test_4_late60c_items_1_to_3(root: pathlib.Path, tmpdir: pathlib.Path) -> None:
+    main_c = (root / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+    hooks_h = (root / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
+    c_prefix, _ = build_common_harness(root)
+
+    hooks_decls = between(hooks_h, "#define SHAVE_MAX ", "// ---- Lock-free API flight ring buffer")
+    alloc_hook_fn = extract_fn(hooks_h, r"^int32_t sceKernelAllocateDirectMemory_hook\(")
+    main_alloc_hook_fn = extract_fn(hooks_h, r"^int32_t sceKernelAllocateMainDirectMemory_hook\(")
+    valve_fn = extract_fn(hooks_h, r"^static void valve_hibernate_and_drain_gpu\(void\)\n\{")
+    batch_slice = between(hooks_h, "typedef struct {\n    void *start;",
+                          "static Detour Detour_sceKernelVirtualQuery;")
+
+    has_late60c_alloc = "// ---- late60 game-allocation quiescence" in main_c
+    late60c_alloc_slice = (
+        between(main_c, "// ---- late60 game-allocation quiescence", '#include "debug_hooks.h"')
+        if has_late60c_alloc else ""
+    )
+
+    c_src = c_prefix + f"""
+/* Extra kernel / hook plumbing so real AllocateDirectMemory_hook, BatchMap_hook & FlexMap hooks compile and run */
+typedef struct {{ void *StubPtr; void *FunctionPtr; void *HookPtr; }} Late60Detour;
+#define Detour Late60Detour
+static int g_vcfg_hook_installs = 0;
+static void *vcfg_hook_install(Detour *d, uint64_t fn_ptr, void *hk, const char *name) {{
+    (void)name;
+    d->FunctionPtr = (void *)(uintptr_t)fn_ptr;
+    d->HookPtr = hk;
+    d->StubPtr = (void *)(uintptr_t)fn_ptr;
+    g_vcfg_hook_installs++;
+    return d->StubPtr;
+}}
+static void Detour_RestoreFunction(Detour *d) {{
+    if (d) {{ d->HookPtr = NULL; d->StubPtr = NULL; }}
+}}
+static int scePthreadGetthreadid(void) {{ return 2001; }}
+static int g_in_batch_tids[16];
+static int tid_guard_active(volatile int *arr, int tid) {{
+    for (int i = 0; i < 16; i++) if (arr[i] == tid) return 1;
+    return 0;
+}}
+static int tid_guard_enter(volatile int *arr, int tid) {{
+    for (int i = 0; i < 16; i++) if (arr[i] == 0) {{ arr[i] = tid; return i; }}
+    return -1;
+}}
+static void tid_guard_leave(volatile int *arr, int slot) {{
+    if (slot >= 0 && slot < 16) arr[slot] = 0;
+}}
+typedef struct {{
+    void *unk01, *unk02;
+    off_t offset;
+    int prot, unk04, unk05;
+    unsigned isFlexibleMemory : 1, isDirectMemory : 1, isStack : 1, isPooledMemory : 1, isCommitted : 1;
+    char name[32];
+}} OrbisKernelVirtualQueryInfo;
+static int32_t sceKernelVirtualQuery(const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize) {{
+    (void)addr; (void)flags; (void)info; (void)infoSize;
+    return -1;
+}}
+static void api_ring_push(const char *fmt, ...) {{ (void)fmt; }}
+
+static int32_t sim_sceKernelAllocateDirectMemory(long s, long e, size_t len, size_t align, int type, long *phys) {{
+    (void)s; (void)e; (void)align; (void)type;
+    if (len == 0 || dm_avail(align) < len) return (int32_t)0x80020023u;
+    if (phys) *phys = 0x20000000L;
+    return 0;
+}}
+static int32_t sim_sceKernelBatchMap(void *entries, int numEntries, int *numOut, int flags) {{
+    (void)entries; (void)flags;
+    if (numOut) *numOut = numEntries;
+    return 0;
+}}
+static int32_t sim_sceKernelBatchMap2(void *entries, int numEntries, int *numOut, int flags) {{
+    return sim_sceKernelBatchMap(entries, numEntries, numOut, flags);
+}}
+static int g_fail_game_flex_map = 0;
+static int32_t sim_sceKernelMapFlexibleMemory(void **addr, size_t len, int32_t prot, int flags) {{
+    (void)prot; (void)flags;
+    if (g_fail_game_flex_map || len == 0 || (g_sim_flex_free - g_sim_flex_used) < len) return (int32_t)0x8002000Cu;
+    if (addr) *addr = (void *)(uintptr_t)0x3300000000ULL;
+    return 0;
+}}
+static int32_t sim_sceKernelMapNamedFlexibleMemory(void **addr, size_t len, int32_t prot, int32_t flags, const char *name) {{
+    (void)name;
+    return sim_sceKernelMapFlexibleMemory(addr, len, prot, (int)flags);
+}}
+static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int32_t prot, int flags) {{
+    return sim_sceKernelMapFlexibleMemory(addr, len, prot, flags);
+}}
+static int32_t sceKernelMapNamedFlexibleMemory(void **addr, size_t len, int32_t prot, int32_t flags, const char *name) {{
+    return sim_sceKernelMapNamedFlexibleMemory(addr, len, prot, flags, name);
+}}
+
+/* Globals/stubs referenced by real AllocateDirectMemory_hook & handle_game_batch_map */
+static volatile int g_own_alloc = 0;
+static int g_gpu_state = 0;
+static volatile uint32_t g_mem_hibernate_count = 0;
+static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
+    (void)s; (void)e;
+    if (start_out) *start_out = 0;
+    return dm_avail(align);
+}}
+static void claim_late_pre_mem_8mb(long s, long e) {{ (void)s; (void)e; }}
+static int yield_early_dm_in_range(long s, long e, size_t a) {{ (void)s; (void)e; (void)a; return 0; }}
+static int relocate_early_mem_outside(long s, long e) {{ (void)s; (void)e; return 0; }}
+static void shrink_early_mem_to(size_t keep) {{ (void)keep; }}
+static void a10249_log_budget(const char *t) {{ (void)t; }}
+static void record_shave_entry(long p, size_t rl, size_t ol, int t) {{ (void)p; (void)rl; (void)ol; (void)t; }}
+static int32_t map_shaved_flex_tail(void *w, size_t t, long c, int p, int ty, uintptr_t vs, uintptr_t ve, long ap) {{
+    (void)w; (void)t; (void)c; (void)p; (void)ty; (void)vs; (void)ve; (void)ap; return -1;
+}}
+static int32_t map_flex_at_va(void *w, size_t l, int p) {{ (void)w; (void)l; (void)p; return -1; }}
+static void record_flex_vmap_ex(void *v, size_t l, long p, int pr, int t, uintptr_t vs, uintptr_t ve, long ap) {{
+    (void)v; (void)l; (void)p; (void)pr; (void)t; (void)vs; (void)ve; (void)ap;
+}}
+static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int bp, int dp) {{
+    (void)s; (void)e; (void)len; (void)align; (void)type; (void)phys; (void)bp; (void)dp;
+    return (int32_t)0x80020023u;
+}}
+
+#define g_mem_hibernating g_hooks_dup_mem_hibernating
+#define g_shave_n g_hooks_dup_shave_n
+#define g_mem_tight g_hooks_dup_mem_tight
+#define g_cv_boot_reserve_n g_hooks_dup_cv_boot_reserve_n
+#define g_avail_reserve_n g_hooks_dup_avail_reserve_n
+#define g_cv_reserve_off g_hooks_dup_cv_reserve_off
+#define cusa10249_audio_fix hooks_dup_cusa10249_audio_fix
+#define is_cusa06782 hooks_dup_is_cusa06782
+{hooks_decls}
+#undef is_cusa06782
+#undef cusa10249_audio_fix
+#undef g_cv_reserve_off
+#undef g_avail_reserve_n
+#undef g_cv_boot_reserve_n
+#undef g_mem_tight
+#undef g_shave_n
+#undef g_mem_hibernating
+
+{late60c_alloc_slice}
+
+{valve_fn}
+static int hibernate_work_dm(long s, long e, size_t eff_align) {{
+    if (!g_pre_work || g_pre_work_phys < 0) return 0;
+    (void)s; (void)e; (void)eff_align;
+    valve_hibernate_and_drain_gpu();
+    return 1;
+}}
+{alloc_hook_fn}
+{main_alloc_hook_fn}
+{batch_slice}
+
+static void sim_internal_lib_alloc(void) {{
+    void *va = NULL;
+    (void)sceKernelMapFlexibleMemory(&va, 0x4000u, 0x3, 0);
+    (void)sceKernelMapNamedFlexibleMemory(&va, 0x10000u, 0x3, 0, "ScePthreadStack");
+    OrbisBatchMapEntry be;
+    memset(&be, 0, sizeof(be));
+    be.length = 0x4000u;
+    be.protection = 0x33u;
+    be.operation = 3; /* simulate libkernel/libSceVideoOut internal BatchMap(MAP_FLEXIBLE) */
+    int out_n = 0;
+    g_batch_map_hooked = 1;
+    (void)sceKernelBatchMap_hook(&be, 1, &out_n, 0);
+}}
+
+static void reset_suite4(const char *title, uint32_t fmt, uint32_t dfmt, size_t dm_free, int classic_boot) {{
+    g_vcfg_hook_installs = 0;
+    g_fail_game_flex_map = 0;
+    g_test_lib_alloc_cb = NULL;
+#if {1 if has_late60c_alloc else 0}
+    g_late60_last_alloc_us = 0;
+    g_late60_alloc_cnt = 0;
+    g_late60_wait_logged = 0;
+    g_late60_wait_checks = 0;
+    g_late60_wait_t_us = 0;
+    g_late60_np_hold = 0;
+    g_late60_in_own = 0;
+#endif
+    reset_session(title, fmt, dfmt, dm_free, classic_boot);
+}}
+
+#define CHECK_C(cond, item_id, msg) do {{ \\
+    if (!(cond)) {{ \\
+        fprintf(stderr, "FAIL [LATE60c-%d] line %d: %s\\n", (item_id), __LINE__, (msg)); \\
+        return 0; \\
+    }} \\
+}} while (0)
+
+/* LATE60c Item 1: native60/scan-only holds 0 DM bytes so g_mem_hibernating is always 0;
+ * existing game DM / BatchMap(op==3) hooks (AllocateDirectMemory ok/fail, AllocateMainDirectMemory,
+ * BatchMap / BatchMap2 op==3 MAP_FLEXIBLE) must hold off late60 until >= 8.0 s since the last
+ * game allocation, including right before safe_try_activate, with ZERO new detour hooks installed. */
+static int check_late60c_item1_game_alloc_quiescence(void) {{
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    CHECK_C(g_late60_flag == 1 && g_vcfg_hook_installs == 0, 1, "expected 0 new detour hooks even when g_late60_flag == 1");
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    CHECK_C(g_inject_on == 0 && g_ladder_native60 == 1 && g_sim_scan_only == 1, 1, "expected native60/scan-only at f:120");
+    CHECK_C(g_pre_mem == NULL && g_pre_work == NULL && g_mem_hibernating == 0, 1, "expected 0 plugin DM bytes in scan-only");
+
+    /* 1a: 30 fps loading screen lasting 12.0 s (24 x 0.5 s windows > 8 s) while the game allocates
+     * via DirectMemory (success + failed 0x80020023 probe), MainDirectMemory, BatchMap(op=3), and BatchMap2(op=3).
+     * Note g_mem_hibernating stays 0 throughout because g_pre_mem == NULL and g_pre_work == NULL! */
+    for (int w = 1; w <= 24; w++) {{
+        if (w == 4) {{
+            long phys = 0;
+            int32_t r = sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x400000u, 0x200000u, 3, &phys);
+            CHECK_C(r == 0 && g_mem_hibernating == 0, 1, "expected r==0 and g_mem_hibernating==0 in scan-only");
+        }} else if (w == 10) {{
+            /* Failed game allocation (0x80020023): exercises valve path with 0 plugin DM -> g_mem_hibernating STILL 0! */
+            long phys = 0;
+            int32_t r = sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x80000000ull, 0x200000u, 3, &phys);
+            CHECK_C((uint32_t)r == 0x80020023u && g_mem_hibernating == 0, 1, "expected 0x80020023 and g_mem_hibernating==0");
+        }} else if (w == 14) {{
+            OrbisBatchMapEntry be;
+            memset(&be, 0, sizeof(be));
+            be.length = 0x10000u;
+            be.protection = 0x33u;
+            be.operation = 3; /* MAP_FLEXIBLE */
+            int out_n = 0;
+            g_batch_map_hooked = 1;
+            sceKernelBatchMap_hook(&be, 1, &out_n, 0);
+        }} else if (w == 18) {{
+            long phys = 0;
+            sceKernelAllocateMainDirectMemory_hook(0x100000u, 0x10000u, 0, &phys);
+        }} else if (w == 22) {{
+            OrbisBatchMapEntry be2;
+            memset(&be2, 0, sizeof(be2));
+            be2.length = 0x40000u;
+            be2.protection = 0x33u;
+            be2.operation = 3; /* MAP_FLEXIBLE via BatchMap2 */
+            int out_n = 0;
+            g_batch_map2_hooked = 1;
+            sceKernelBatchMap2_hook(&be2, 1, &out_n, 0);
+        }}
+        g_flips += 15u;
+        sim_tick_win(g_flips, 300u, 1u);
+        sim_gnm_flip_hook(1u);
+        CHECK_C(g_late60_req == 0 && g_late60_done == 0 && g_inject_on == 0 && g_reg_calls == 0,
+                1, "late60 activated mid-loading (< 8 s since last game memory allocation)!");
+    }}
+
+    /* 1b: Loading allocations stopped before w=22 tick (w=22,23,24 = 3 x 0.5 s = 1.5 s elapsed at w=24).
+     * Next 12 windows (1.5 s + 6.0 s = 7.5 s < 8.0 s) with PRT BatchMap(op=0) remaps MUST NOT trigger,
+     * and PRT op=0 MUST NOT starve activation once 8.0 s is reached on the 13th window! */
+    for (int w = 1; w <= 12; w++) {{
+        OrbisBatchMapEntry prt;
+        memset(&prt, 0, sizeof(prt));
+        prt.length = 0x10000u;
+        prt.protection = 0x33u;
+        prt.operation = 0; /* MAP_DIRECT (PRT tile remap inside existing arena) */
+        int out_n = 0;
+        g_batch_map_hooked = 1;
+        sceKernelBatchMap_hook(&prt, 1, &out_n, 0);
+
+        g_flips += 15u;
+        sim_tick_win(g_flips, 300u, 1u);
+        sim_gnm_flip_hook(1u);
+        CHECK_C(g_late60_req == 0 && g_late60_done == 0 && g_inject_on == 0,
+                1, "late60 triggered before full 8.0 s elapsed after last game allocation");
+    }}
+    /* Window +13 brings elapsed time since w=22 game allocation to 16 x 0.5 s = 8.0 s -> MUST trigger & activate! */
+    g_flips += 15u;
+    sim_tick_win(g_flips, 300u, 1u);
+    CHECK_C(g_late60_req == 1 && g_late60_done == 1, 1, "late60 failed to trigger once >= 8.0 s elapsed without game allocs");
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_inject_on == 8 && g_reg_calls == 1, 1, "expected canvas activation after >= 8.0 s alloc quiescence");
+
+    /* 1c: Game allocates right BEFORE safe_try_activate (after g_late60_req = 1 was armed) -> MUST refuse with 0 DM bytes! */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_sim_now += 10000000ull;
+    sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    CHECK_C(g_late60_req == 1, 1, "expected g_late60_req == 1 before pre-activate alloc race");
+    {{
+        long phys = 0;
+        sceKernelAllocateMainDirectMemory_hook(0x100000u, 0x10000u, 0, &phys);
+    }}
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_inject_on == 0 && g_reg_calls == 0 && g_sim_dm_used == 0 && g_sim_scan_only == 1 &&
+            vfs_find(LOG_DIR "/late60-CUSA09171.strike") == NULL,
+            1, "safe_try_activate failed to refuse when game allocated right before activation");
+    return 1;
+}}
+
+/* LATE60c Item 2: Failed strike write (fd < 0 or failed/short write) must emit STAGE 'late60 strike_write_fail'
+ * and MUST NOT start late60 (0 DM bytes, 0 RegisterBuffers, stays native + scan-only). */
+static int check_late60c_item2_strike_write_fail(void) {{
+    /* 2a: sceKernelOpen fails (fd < 0) */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_vout_flip_hook(120u, 1u);
+    CHECK_C(g_inject_on == 0 && g_vout_fg_inited == 1 && g_sim_scan_only == 1, 2, "expected vout native60/scan-only at f:120");
+
+    g_sim_now += 10000000ull;
+    sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    CHECK_C(g_late60_req == 1, 2, "expected g_late60_req == 1");
+    g_fail_strike_open = 1;
+    g_flips++;
+    sim_vout_flip_hook(g_flips, 1u);
+    CHECK_C(strstr(g_logbuf, "STAGE:") != NULL && strstr(g_logbuf, "late60 strike_write_fail") != NULL,
+            2, "missing STAGE line 'late60 strike_write_fail' when strike open returns fd < 0");
+    CHECK_C(g_inject_on == 0 && g_reg_calls == 0 && g_sim_dm_used == 0 && g_late60_strike_armed == 0 &&
+            g_vout_fg_inited == 1 && g_sim_scan_only == 1,
+            2, "late60 started despite failed strike open (fd < 0)!");
+    /* Subsequent vout flip must ALSO stay native + scan-only and NOT accidentally enter vout_fg_ctx_init! */
+    g_flips++;
+    sim_vout_flip_hook(g_flips, 1u);
+    CHECK_C(g_inject_on == 0 && g_reg_calls == 0 && g_sim_dm_used == 0,
+            2, "subsequent flip entered vout_fg_ctx_init after strike_write_fail");
+
+    /* 2b: sceKernelWrite fails / short write */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_sim_now += 10000000ull;
+    sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    g_fail_strike_write = 1;
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(strstr(g_logbuf, "late60 strike_write_fail") != NULL,
+            2, "missing STAGE line 'late60 strike_write_fail' when sceKernelWrite fails");
+    CHECK_C(g_inject_on == 0 && g_reg_calls == 0 && g_sim_dm_used == 0 &&
+            vfs_find(LOG_DIR "/late60-CUSA09171.strike") == NULL,
+            2, "late60 started or left partial .strike file after failed sceKernelWrite");
+    return 1;
+}}
+
+/* LATE60c Item 3: During netpool hold (up to 6 s), flip thread must NOT take g_io_gate on every frame;
+ * take g_io_gate ONLY when g_late60_req is actually set. */
+static int check_late60c_item3_no_io_gate_during_netpool_hold(void) {{
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x01800000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+
+    g_sim_now += 10000000ull;
+    sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    CHECK_C(g_late60_req == 1, 3, "expected initial g_late60_req == 1");
+
+    /* Initial req frame: g_late60_req IS 1 -> flip thread MUST take g_io_gate once and arm Step 2 netpool hold */
+    g_count_io_gate_spin = 1;
+    g_flip_gate_acqs = 0;
+    __atomic_store_n(&g_io_gate, 1u, __ATOMIC_RELEASE);   /* simulate io_thread holding g_io_gate */
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_flip_gate_acqs == 1, 3, "expected flip thread to take g_io_gate when g_late60_req == 1");
+    CHECK_C(g_np.on == 1 && g_np_deferred == 1 && g_late60_active == 1 && g_late60_req == 0,
+            3, "expected Step 2 netpool hold armed with g_late60_req == 0");
+
+    /* Run 120 flip frames during netpool hold (~2.0 s < NP_HOLD_US, g_late60_req == 0):
+     * flip thread MUST take g_io_gate ZERO times! */
+    g_flip_gate_acqs = 0;
+    for (int f = 0; f < 120; f++) {{
+        __atomic_store_n(&g_io_gate, 1u, __ATOMIC_RELEASE);   /* io_thread busy polling netpool */
+        g_sim_now += 16667ull;
+        g_flips++;
+        sim_gnm_flip_hook(1u);
+    }}
+    __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+    CHECK_C(g_flip_gate_acqs == 0,
+            3, "flip thread acquired g_io_gate during netpool hold frames while g_late60_req == 0!");
+
+    /* External netpool becomes ready -> next flip finishes hold, takes g_io_gate once, and activates Step 2! */
+    g_np.st = NP_READY;
+    g_np.size = 0x2000000u;
+    g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
+    __atomic_store_n(&g_io_gate, 1u, __ATOMIC_RELEASE);
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    g_count_io_gate_spin = 0;
+    CHECK_C(g_flip_gate_acqs == 1 && g_inject_on == 8 && g_cv_np != 0 && g_late60_active == 0,
+            3, "failed to resume and activate Step 2 netpool after hold finished");
+    return 1;
+}}
+
+static int count_substr_c(const char *hay, const char *needle) {{
+    int n = 0;
+    size_t k = strlen(needle);
+    if (!k) return 0;
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {{ n++; p += k; }}
+    return n;
+}}
+
+/* LATE60d BLOCK-1a: when game continuously allocates every < 8 s in 30 fps, emit STAGE
+ * "late60 wait: game allocating (last N ms ago)" once at >= 16 wins and a counter every 30 s. */
+static int check_late60d_block1a_wait_log(void) {{
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+
+    /* Allocate every 3.0 s (every 6 windows of 0.5 s) so quiet window never reaches 8.0 s */
+    for (int w = 1; w <= 15; w++) {{
+        if ((w % 6) == 1) {{
+            long phys = 0;
+            sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x100000u, 0x10000u, 3, &phys);
+        }}
+        g_flips += 15u;
+        sim_tick_win(g_flips, 300u, 1u);
+    }}
+    CHECK_C(count_substr_c(g_logbuf, "STAGE: late60 wait: game allocating (last ") == 0,
+            4, "logged late60 wait before 16 sustained 30 fps windows");
+
+    /* Window 16: must log initial STAGE once ("late60 wait: game allocating (last N ms ago)") */
+    g_flips += 15u;
+    sim_tick_win(g_flips, 300u, 1u);
+    CHECK_C(count_substr_c(g_logbuf, "STAGE: late60 wait: game allocating (last ") == 1 &&
+            strstr(g_logbuf, "ms ago)") != NULL,
+            4, "missing initial STAGE 'late60 wait: game allocating (last N ms ago)' at window 16");
+
+    /* Next 59 windows (+29.5 s < 30.0 s) with continuous allocations: 0 extra STAGE lines */
+    for (int w = 1; w <= 59; w++) {{
+        if ((w % 6) == 0) {{
+            long phys = 0;
+            sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x100000u, 0x10000u, 3, &phys);
+        }}
+        g_flips += 15u;
+        sim_tick_win(g_flips, 300u, 1u);
+    }}
+    CHECK_C(count_substr_c(g_logbuf, "STAGE: late60 wait: game allocating (last ") == 1,
+            4, "spammed STAGE wait lines before 30 s interval elapsed");
+
+    /* Window +60 (+30.0 s since initial wait log): periodic 30 s counter MUST fire once */
+    g_flips += 15u;
+    sim_tick_win(g_flips, 300u, 1u);
+    CHECK_C(count_substr_c(g_logbuf, "STAGE: late60 wait: game allocating (last ") == 2 &&
+            strstr(g_logbuf, "wait_wins=61") != NULL && strstr(g_logbuf, "allocs=") != NULL,
+            4, "missing 30 s periodic counter STAGE line with allocs and wait_wins");
+
+    /* Stop game allocations -> after >= 8.0 s quiet, late60 must still activate cleanly */
+    for (int w = 1; w <= 16; w++) {{
+        g_flips += 15u;
+        sim_tick_win(g_flips, 300u, 1u);
+        sim_gnm_flip_hook(1u);
+    }}
+    CHECK_C(g_inject_on == 8 && g_reg_calls == 1, 4, "failed to activate once game stopped allocating after wait logs");
+    return 1;
+}}
+
+/* LATE60d BLOCK-1b: internal libc/libkernel memory calls during fopen / np_start / RegisterBuffers
+ * inside late60_flip_step + vout_fg_ctx_init MUST NOT self-sabotage Step 2 (< 6 s NP_HOLD < 8 s)
+ * with 'GAME ALLOCATING', while real external game DM/BatchMap allocations during NP_HOLD MUST abort. */
+static int check_late60d_block1b_no_self_sabotage(void) {{
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x01800000ull, 0);
+    g_test_lib_alloc_cb = sim_internal_lib_alloc;   /* active on every fopen, np_start, RegisterBuffers */
+
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    CHECK_C(g_late60_in_own == 0 && g_late60_last_alloc_us == 0, 5, "f:120 vout_fg_ctx_init poisoned g_late60_last_alloc_us");
+
+    g_sim_now += 10000000ull;
+    sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    CHECK_C(g_late60_req == 1, 5, "expected g_late60_req == 1");
+
+    /* Pass 1: vout_fg_ctx_init calls fopen + np_auto_step2_defer -> np_start -> sim_internal_lib_alloc */
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_np.on == 1 && g_np_deferred == 1 && g_late60_np_hold == 1 && g_late60_in_own == 0,
+            5, "expected Step 2 NP_HOLD armed with g_late60_in_own == 0");
+    CHECK_C(g_late60_last_alloc_us == 0, 5, "own fopen/np_start allocations stamped g_late60_last_alloc_us!");
+
+    /* NP_HOLD lasts only 1.0 s (< 6 s < 8 s), then pool becomes ready -> Pass 2 MUST succeed (no self-sabotage!) */
+    for (int f = 0; f < 60; f++) {{
+        g_sim_now += 16667ull;
+        g_flips++;
+        sim_gnm_flip_hook(1u);
+    }}
+    g_np.st = NP_READY;
+    g_np.size = 0x2000000u;
+    g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_inject_on == 8 && g_cv_np != 0 && g_late60_in_own == 0 &&
+            strstr(g_inert_reason, "GAME ALLOCATING") == NULL,
+            5, "Step 2 self-sabotaged with GAME ALLOCATING after < 8 s NP_HOLD!");
+
+    /* Converse check: if the GAME allocates DM/BatchMap DURING NP_HOLD (g_late60_in_own == 0), Pass 2 MUST refuse! */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x01800000ull, 0);
+    g_test_lib_alloc_cb = sim_internal_lib_alloc;
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_sim_now += 10000000ull;
+    sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_late60_np_hold == 1 && g_late60_in_own == 0, 5, "expected NP_HOLD armed");
+    {{
+        long phys = 0;
+        g_sim_now += 500000ull;
+        sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x200000u, 0x200000u, 3, &phys);
+    }}
+    g_np.st = NP_READY;
+    g_np.size = 0x2000000u;
+    g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
+    g_sim_now += 500000ull;
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_inject_on == 0 && g_cv_np == 0 && g_late60_in_own == 0 &&
+            strstr(g_inert_reason, "GAME ALLOCATING") != NULL &&
+            vfs_find(LOG_DIR "/late60-CUSA09171.strike") == NULL,
+            5, "external game allocation during NP_HOLD failed to abort Step 2 with GAME ALLOCATING");
+    g_test_lib_alloc_cb = NULL;
+    return 1;
+}}
+
+/* Bitwise no-flag equivalence check: without /data/bb_probe/late60, 0 extra hooks, 0 alloc timestamps, 0 extra STAGE lines */
+static int check_late60c_no_flag_equivalence(void) {{
+    vfs_clear();
+    reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    CHECK_C(g_late60_flag == 0 && g_vcfg_hook_installs == 0, 0, "installed extra hooks when late60 flag is absent");
+    long phys = 0;
+    sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x400000u, 0x200000u, 3, &phys);
+    OrbisBatchMapEntry be;
+    memset(&be, 0, sizeof(be));
+    be.length = 0x10000u;
+    be.protection = 0x33u;
+    be.operation = 3;
+    int out_n = 0;
+    g_batch_map_hooked = 1;
+    sceKernelBatchMap_hook(&be, 1, &out_n, 0);
+#if {1 if has_late60c_alloc else 0}
+    CHECK_C(g_late60_last_alloc_us == 0 && g_late60_alloc_cnt == 0, 0, "recorded game alloc when g_late60_flag == 0");
+#endif
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    int stages_at_120 = g_stage_lines;
+    for (int w = 0; w < 24; w++) {{
+        g_flips += 15u;
+        sim_tick_win(g_flips, 300u, 1u);
+        sim_gnm_flip_hook(1u);
+    }}
+    CHECK_C(g_stage_lines == stages_at_120 && g_inject_on == 0 && g_late60_req == 0 && g_late60_done == 0,
+            0, "behavior without late60 flag diverged from 0f99b03");
+    return 1;
+}}
+
+int main(void) {{
+    int ok1 = check_late60c_item1_game_alloc_quiescence();
+    if (ok1) printf("PASS [LATE60c-1]\\n");
+    int ok2 = check_late60c_item2_strike_write_fail();
+    if (ok2) printf("PASS [LATE60c-2]\\n");
+    int ok3 = check_late60c_item3_no_io_gate_during_netpool_hold();
+    if (ok3) printf("PASS [LATE60c-3]\\n");
+    int ok4 = check_late60d_block1a_wait_log();
+    if (ok4) printf("PASS [LATE60d-1a]\\n");
+    int ok5 = check_late60d_block1b_no_self_sabotage();
+    if (ok5) printf("PASS [LATE60d-1b]\\n");
+    int ok0 = check_late60c_no_flag_equivalence();
+    if (ok0) printf("PASS [LATE60c-noflag]\\n");
+    if (!(ok1 && ok2 && ok3 && ok4 && ok5 && ok0)) return 1;
+    printf("SUITE4_OK\\n");
+    return 0;
+}}
+"""
+    out = run_c(root, tmpdir, "test_late60_suite4_late60c", c_src)
+    assert "SUITE4_OK" in out
+
+
 def main() -> None:
     test_0_symbols_present(ROOT)
     with tempfile.TemporaryDirectory(prefix="vcfg_late60_") as td:
         tmpdir = pathlib.Path(td)
+        test_4_late60c_items_1_to_3(ROOT, tmpdir)
         test_3_late60b_items_1_to_4(ROOT, tmpdir)
         test_1_late60_ladder_and_guards(ROOT, tmpdir)
         test_2_gv_scan_only_stop_real_gvc(ROOT, tmpdir)
-    print("test_late60: all 4 suites passed")
+    print("test_late60: all 5 suites passed")
 
 
 if __name__ == "__main__":

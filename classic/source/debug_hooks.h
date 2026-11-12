@@ -46,6 +46,9 @@ static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (
 #ifndef PH_CALL
 #define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
 #endif   // PH_CALL
+#ifndef LATE60_NOTE_GAME_ALLOC
+#define LATE60_NOTE_GAME_ALLOC() do { } while (0)   // host replay harnesses without late60 state
+#endif
 static volatile uint32_t g_dbg_releases __attribute__((unused));
 static volatile uint32_t g_dbg_batch_maps __attribute__((unused));
 static volatile uint32_t g_dbg_batch_fail __attribute__((unused));
@@ -1282,6 +1285,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                s, e, real_len, align, type, phys);
         if (sr == 0 && phys) {
+            LATE60_NOTE_GAME_ALLOC();
             record_shave_entry(*phys, real_len, len, type);
             g_af_preshave_len = len;
             g_mem_tight = 1;
@@ -1447,6 +1451,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         g_shave_last_probe_tid = -1;
     }
     if (!g_own_alloc) {
+        LATE60_NOTE_GAME_ALLOC();
         if (r != 0) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
         void *caller = __builtin_return_address(0);
@@ -1730,6 +1735,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
                             a10249_log_budget("after_arenas");
                         return 0;
                     }
+                    LATE60_NOTE_GAME_ALLOC();
                     int32_t rf = map_shaved_flex_tail(want_va, tail_part, shave_cut, prot, se->type,
                                                       (uintptr_t)(*addr), (uintptr_t)(*addr) + len, dmStart);
                     if (rf == 0) {
@@ -1773,6 +1779,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
                                         req_end > g_pre_mem_phys && dmStart < g_pre_mem_phys + (long)g_pre_size);
                 if (se->real_len == 0 || overlaps_pre_mem) {
                     flush_map_run();
+                    LATE60_NOTE_GAME_ALLOC();
                     int32_t rf = map_flex_aligned(addr, orig_addr_in, len, prot, flags, maxPageSize);
                     if (rf == 0 && *addr) {
                         g_shave_tail_mapped = 1;
@@ -1800,6 +1807,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
             long shave_end = se->phys + (long)se->orig_len;
             if (dmStart >= shave_cut && req_end <= shave_end) {
                 flush_map_run();
+                LATE60_NOTE_GAME_ALLOC();
                 int32_t rf = map_flex_aligned(addr, orig_addr_in, len, prot, flags, maxPageSize);
                 if (rf == 0 && *addr) {
                     g_shave_tail_mapped = 1;
@@ -2218,6 +2226,13 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
     tid_guard_leave(g_in_batch_tids, slot);
 
     if (!g_own_alloc) {
+        int has_flex_op = has_shave_hit;
+        if (!has_flex_op && ent && numEntries > 0 && numEntries <= 4096) {
+            for (int bi = 0; bi < numEntries; bi++) {
+                if (ent[bi].operation == 3 /*MAP_FLEXIBLE*/) { has_flex_op = 1; break; }
+            }
+        }
+        if (has_flex_op) LATE60_NOTE_GAME_ALLOC();
         if (r != 0) __atomic_add_fetch(&g_dbg_batch_fail, 1u, __ATOMIC_RELAXED);
         uint32_t bcnt = __atomic_add_fetch(&g_dbg_batch_maps, 1u, __ATOMIC_RELAXED);
         int n_done = numOut ? *numOut : total_done;
