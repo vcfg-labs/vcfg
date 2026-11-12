@@ -580,7 +580,7 @@ static void canvas_mv_gate_io_tick(uint64_t now)
         return;
     }
     uint32_t stop_why = __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED);
-    uint32_t fault = (uint32_t)cv_fault;
+    uint32_t fault = (uint32_t)__atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE);
     uint32_t hib = (uint32_t)__atomic_load_n(&g_mem_hibernating, __ATOMIC_RELAXED);
     uint32_t seq = __atomic_load_n(&cv_mvg_seq, __ATOMIC_ACQUIRE);
     uint32_t zread = __atomic_load_n(&cv_mvg_zread, __ATOMIC_RELAXED);
@@ -704,12 +704,12 @@ static void canvas_retry_check(void)
     uint32_t ps = cv_pending_seq;
     if (!ps || (cv_label && *cv_label == ps)) {
         cv_retries++;
-        cv_fault = 0;
+        __atomic_store_n(&cv_fault, 0, __ATOMIC_RELEASE);
         canvas_invalidate();
         lg("CANVAS: retry %u/%u after the submit failure (the failed canvas frame finished on the GPU)\n", cv_retries,
            CV_RETRY_MAX);
     } else {
-        cv_fault = 1;
+        __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
         lg("CANVAS: no retry after the submit failure (the failed canvas frame seq %u never finished on the GPU): native "
            "only for this session\n", ps);
     }
@@ -729,15 +729,15 @@ static int canvas_ctl_alloc(void)
 
 static int canvas_setup(void)
 {
-    if (cv_fault == 2) canvas_retry_check();
-    if (cv_fault) return 0;
+    if (__atomic_load_n(&cv_fault, __ATOMIC_RELAXED) == 2) canvas_retry_check();
+    if (__atomic_load_n(&cv_fault, __ATOMIC_RELAXED)) return 0;
     if (!g_work || g_work != g_pre_work || g_pre_work_sz != cv_pool_need() || (g_cv_lite && g_cv_lite < 3 && !g_cv_flex)) {
         canvas_stop_note(3u, 0);
         return 0;
     }
     if (g_pre_size + g_gpu_sz + cv_pool_need() + CV_CTL_BYTES > CV_LIMIT) {
         lg("CANVAS: allocation exceeds budget, native only\n");
-        cv_fault = 1;
+        __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
         return 0;
     }
     if (!cv_ctl) {
@@ -746,7 +746,7 @@ static int canvas_setup(void)
         g_dm_no_flex = 0;
         if (!cv_ctl) {
             lg("CANVAS: no descriptor memory, native only\n");
-            cv_fault = 1;
+            __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
             return 0;
         }
         memset(cv_ctl, 0, CV_CTL_BYTES);
@@ -1291,7 +1291,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (ringm) {   /* retain_b (last in every order) copies B into the history: none in ring mode (2, 4) */
         if ((order ? order[count - 1u] : count - 1u) != CV_RETAIN_PASS) {
             lg("CANVAS: lite ring: the last pass is not retain_b, native only\n");
-            cv_fault = 1;
+            __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
             return 0;
         }
         count--;
@@ -1305,7 +1305,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);
             if (status != 0) {
                 lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)status);
-                cv_fault = 1;
+                __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
                 return 0;
             }
             p += 7;
@@ -1396,19 +1396,20 @@ static void canvas_submit_error(int32_t status)
     errs++;
     /* An ambiguous API failure can leave work in the ring. Keep its allocation. A retry (canvas_retry_check) only
        after the failed canvas frame finished on the GPU, at most CV_RETRY_MAX times per session. */
-    if (cv_fault == 1) {   /* already native for the session: the log at most every 300 failures */
+    int fcur = __atomic_load_n(&cv_fault, __ATOMIC_RELAXED);
+    if (fcur == 1) {   /* already native for the session: the log at most every 300 failures */
         if (errs % 300u == 1u) lg("CANVAS: submit failed 0x%08x, native only (%u failures)\n", (unsigned)status, errs);
-    } else if (cv_fault == 2) {   /* another failure while the retry waits: wait again, quietly */
+    } else if (fcur == 2) {   /* another failure while the retry waits: wait again, quietly */
         cv_fault_t = sceKernelGetProcessTime();
     } else if (cv_retries < CV_RETRY_MAX) {
         lg("CANVAS: submit failed 0x%08x, native until a retry in %u s (if the canvas frame finishes on the GPU)\n",
            (unsigned)status, (unsigned)(2u << cv_retries));
-        cv_fault = 2;
         cv_fault_t = sceKernelGetProcessTime();
+        __atomic_store_n(&cv_fault, 2, __ATOMIC_RELEASE);
     } else {
         lg("CANVAS: submit failed 0x%08x, native only\n", (unsigned)status);
         lg("CANVAS: no retry after the submit failure (%u retries used): native only for this session\n", cv_retries);
-        cv_fault = 1;
+        __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
     }
     canvas_invalidate();
 }

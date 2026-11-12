@@ -2960,9 +2960,10 @@ static void probe_scan(void)
         lg("GVP: no depth target in this frame (menu / loading?)\n");
         // depth_fg: after a pause / menu / map the walker often sees only the flip; the depth target found before is
         // re-armed from the cache (the canvas plausibility check drops it again if it is wrong)
-        if (g_zfg && !Z.ok && ZC.ok) {
+        if (g_zfg && !__atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && ZC.ok) {
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-            Z.d = ZC.d; Z.addr = ZC.addr; Z.w = ZC.w; Z.h = ZC.h; Z.zrev = ZC.zrev; Z.seeded = 0; Z.ok = 1;
+            Z.d = ZC.d; Z.addr = ZC.addr; Z.w = ZC.w; Z.h = ZC.h; Z.zrev = ZC.zrev; Z.seeded = 0;
+            __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
             Z.found++; Z.want_scan = 0; ZC.reuse++;
             lg("GVZ depth target re-armed from the cache (not in this frame): %010llx %ux%u pitch %u tile %u, %s Z, "
@@ -2989,11 +2990,12 @@ static void probe_scan(void)
     cfg_publish(&S.cfg);
     if (g_zfg) {
         int ok = S.depth_ok && !(z->flags & PM4RT_MSAA);
-        int same = Z.ok && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
+        int same = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
                    Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
         if (!same) {
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-            Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0; Z.ok = ok;
+            Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0;
+            __atomic_store_n(&Z.ok, ok, __ATOMIC_RELEASE);
             __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
             Z.found++;
         }
@@ -3530,15 +3532,15 @@ static void gvc_unreadable(uint64_t now, int depth)
 {
     uint32_t *nu = depth ? &GC.z_unread : &GC.v_unread;
     if (depth) {
-        if (!Z.ok || !Z.seeded) return;
+        if (!__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || !Z.seeded) return;
         __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-        Z.ok = 0; Z.seeded = 0;
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
         __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
         GC.z_retry = now + GVC_RETRY_US;
     } else {
-        if (!V.ok || !V.seeded) return;
+        if (!__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) || !V.seeded) return;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-        V.ok = 0; V.seeded = 0;
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         GC.v_retry = now + GVC_RETRY_US;
     }
@@ -3598,7 +3600,8 @@ static void gvc_seed_z(void)
     memset(&d, 0, sizeof(d));
     d.depth = 1; d.fmt = GC.z.fmt; d.num = GC.z.num; d.pitch = GC.z.pitch; d.alloc_h = GC.z.alloch; d.tile = GC.z.tile;
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-    Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.ok = 1;
+    Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1;
+    __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.found++; Z.want_scan = 0;
     GC.zgen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE); GC.zgood0 = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE); GC.zconf = 0;
@@ -3948,9 +3951,9 @@ int gv_zfg_on(void) { return g_zfg; }
 // depth). The GPU range is re-checked every 60 frames and whenever the address changes.
 int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen)
 {
-    if (!g_zfg || g_scan_done) return 0;   // gv_scan gave up: no depth read either
+    if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-    if ((g0 & 1u) || !Z.ok) return 0;
+    if ((g0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
     pm4_desc_t d = Z.d; uint64_t a = Z.addr; uint32_t w = Z.w, h = Z.h; int rev = Z.zrev;
     if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0) return 0;
     if (w != 1920u || h != 1080u || (d.fmt != 3u && d.fmt != 1u)) return 0;    // Z32F or Z16 on the canvas grid
@@ -3973,10 +3976,10 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 // the canvas saw invalid depth for a while: drop the target and scan again (IO thread, at most every 10 s)
 void gv_zfg_invalid(void)
 {
-    if (!g_zfg || !Z.ok) return;
+    if (!g_zfg || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
     if (Z.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-    Z.ok = 0; Z.lost++;
+    __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.lost++;
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.want_scan = 1;
     lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", Z.lost);
@@ -4201,12 +4204,12 @@ static void gvs_tick(uint64_t now)
     }
     gvs_verdict_flush("GIVE_UP", why);
     if (!g_gvscan) return;
-    g_scan_done = 1;   // gv_*_target return 0 from now, gvcache seeds nothing, probe_tick schedules no scan
+    __atomic_store_n(&g_scan_done, 1, __ATOMIC_RELEASE);   // gv_*_target return 0 from now, gvcache seeds nothing, probe_tick schedules no scan
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    V.ok = 0;
+    __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-    Z.ok = 0;
+    __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     ZC.ok = 0;
     lg("GVS gv_scan: the search is over (%s): no scans, no game depth or vectors for the rest of this session\n", why);
@@ -4350,14 +4353,21 @@ void gv_probe_idle(int idle)
 
 void gv_mv_gate_diag(uint32_t *zw, uint32_t *zh, uint32_t *zfmt, int *zok, uint32_t *vw, uint32_t *vh, int *vok)
 {
-    int zo = (!g_scan_done && Z.ok) ? 1 : 0;
-    int vo = (!g_scan_done && V.ok) ? 1 : 0;
-    if (zw) *zw = zo ? Z.w : 0u;
-    if (zh) *zh = zo ? Z.h : 0u;
-    if (zfmt) *zfmt = zo ? Z.d.fmt : 0u;
+    int done = __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE);
+    uint32_t zg0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+    int zo = (!done && !(zg0 & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) ? 1 : 0;
+    uint32_t zw0 = zo ? Z.w : 0u, zh0 = zo ? Z.h : 0u, zf0 = zo ? Z.d.fmt : 0u;
+    if (zo && __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != zg0) { zo = 0; zw0 = zh0 = zf0 = 0u; }
+    uint32_t vg0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    int vo = (!done && !(vg0 & 1u) && __atomic_load_n(&V.ok, __ATOMIC_ACQUIRE)) ? 1 : 0;
+    uint32_t vw0 = vo ? V.w : 0u, vh0 = vo ? V.h : 0u;
+    if (vo && __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != vg0) { vo = 0; vw0 = vh0 = 0u; }
+    if (zw) *zw = zw0;
+    if (zh) *zh = zh0;
+    if (zfmt) *zfmt = zf0;
     if (zok) *zok = zo;
-    if (vw) *vw = vo ? V.w : 0u;
-    if (vh) *vh = vo ? V.h : 0u;
+    if (vw) *vw = vw0;
+    if (vh) *vh = vh0;
     if (vok) *vok = vo;
 }
 
