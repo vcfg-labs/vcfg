@@ -543,6 +543,17 @@ static inline void z_write_end(uint32_t odd_g)
 {
     __atomic_store_n(&Z.gen, odd_g + 1u, __ATOMIC_RELEASE);
 }
+// DEPTHFIX-b (review D2): the canvas reports a proven target implausible for CV_Z_STALE frames (gv_zfg_stale) for the
+// target generation it read; while that holds (same generation) the search is not LOCKED: a slow depth rescan
+// (g_search_slow, ZFG_RESCAN_US, vectors kept) may replace it with a depth that has z-tested draws (z_evidence). The
+// target itself is dropped only after CV_Z_BAD_PROVEN frames. The canvas ends it after CV_Z_FRESH plausible in a row.
+static volatile int g_zst_on = 0;
+static volatile uint32_t g_zst_gen = 0;
+static int z_stale_now(void)
+{
+    return __atomic_load_n(&g_zst_on, __ATOMIC_ACQUIRE) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_zst_gen, __ATOMIC_ACQUIRE) == __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+}
 // mv_fg: the frame generator uses the game's motion vectors (gv_mvfg_target) for the titles /data/bb_probe/mv_fg lists
 // (or '*'); it also arms depth_fg (the middle flow needs the depth). The scanner collects the 16_16 candidates
 // (mv_collect) and caches the best FLOAT one of display size; the decode comes from the title's measured profile.
@@ -2459,10 +2470,11 @@ static void taa_scan(pm4_frame_t *f)
         g_taa_found++;
         if (a->vel != g_taa_vel || h != g_taa_hist || g_taa_found <= 1u || !(g_taa_found & 31u))
             lg("GV TAA pass: scan %u, %s event %u (%u events), vel=%010llx %s FLOAT %ux%u hist=%010llx (%s) depth=%010llx "
-               "cur=%010llx%s\n", P.scans, a->cs ? "CS" : "PS", a->ev, ev, (unsigned long long)a->vel,
+               "cur=%010llx%s%s\n", P.scans, a->cs ? "CS" : "PS", a->ev, ev, (unsigned long long)a->vel,
                a->vel_fmt == 5u ? "16_16" : "32_32", a->vel_w, a->vel_h, (unsigned long long)h,
                a->how[a->ok - 1] == 1u ? "written later" : a->how[a->ok - 1] == 2u ? "ping-pong" : "CS pair",
-               (unsigned long long)a->depth, (unsigned long long)a->cur, g_taa_boost ? " | boost" : " | shadow");
+               (unsigned long long)a->depth, (unsigned long long)a->cur, g_taa_boost ? " | boost" : " | shadow",
+               a->depth ? " | depth choice: this depth first (also in shadow)" : "");
         g_taa_vel = a->vel; g_taa_hist = h;
         if (a->depth) g_taa_depth = a->depth;   // depthfix: z_pick prefers the depth target the TAA pass reads
         return;
@@ -3486,10 +3498,10 @@ static void probe_tick(void)
         // diagnostics: a table every 10 s. depth_fg alone: scan until a target is found (every 2 s, then the doubling
         // pause of probe_pause_us), then only on request (invalid depth, at most every 10 s) or every 120 s (one full
         // walk of a frame, ~7-10 ms CPU). mv_fg: the same until the velocity target is cached too
-        int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) ||
+        int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) || z_stale_now() ||
                    (g_mvfg && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && V.want_scan);
         uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US : g_cam_only_scan ? GVS_CAM_ONLY_US
-                       : (!Z.ok || (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
+                       : (!Z.ok || z_stale_now() || (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
     }
@@ -4129,7 +4141,7 @@ static int z_pick(const pm4_frame_t *f)
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
         if (g_taa_depth && z->base == g_taa_depth && z->w >= 640u && !(z->flags & PM4RT_MSAA)) bt = (int)i;
-        if (z->w >= 640u && z->h >= 360u && g_dw && g_dh) {
+        if (z->w >= 640u && z->h >= 360u && g_dw && g_dh && !(z->flags & PM4RT_MSAA)) {   // D1: MSAA not capturable
             uint64_t x = (uint64_t)z->w * g_dh, y = (uint64_t)z->h * g_dw;
             if ((x > y ? x - y : y - x) * 5u <= y && z_tested(z) > bg_zt) { bg = (int)i; bg_zt = z_tested(z); }
         }
@@ -4294,6 +4306,7 @@ static int mv_confirmed_holding(void)
         uint32_t zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         if ((zg & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
         if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
+        if (z_stale_now()) return 0;   // DEPTHFIX-b: proven depth implausible for 90 frames -> slow depth rescan
     }
     if (__atomic_load_n(&V.c_gen, __ATOMIC_ACQUIRE) != vg) return 0;
     if (GC.vconf && GC.vgen == vg) return 1;
@@ -4307,6 +4320,7 @@ static int cam_confirmed_holding(void)
         uint32_t zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         if ((zg & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
         if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
+        if (z_stale_now()) return 0;   // DEPTHFIX-b
     }
     return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
 }
@@ -4386,6 +4400,12 @@ static void searchmode_tick(uint64_t now)
     if (cur && g_zfg && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !Z.seeded && Z.mem_addr == Z.addr && !Z.mem_good)
         gv_zfg_invalid();
     int want = !P.active && (mv_confirmed_holding() || cam_confirmed_holding());
+    if (!want && cur && z_stale_now()) {   // DEPTHFIX-b: slow depth rescan (10 s, short walk), the vectors are kept
+        __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+        lg("GVZ proven depth %010llx implausible while LOCKED: slow depth rescan, the target stays until another depth "
+           "with z-tested draws is seen (or %u s)\n", (unsigned long long)Z.addr, 30u);
+    }
     if (want && !cur) searchmode_set_locked(1);
     else if (!want && cur) searchmode_set_locked(0);
 }
@@ -4664,6 +4684,16 @@ void gv_zfg_invalid(void)
     z_write_end(g + 1u);
     if (seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
     lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", lost);
+}
+// DEPTHFIX-b: the canvas / IO thread: the proven target of generation gen is implausible for CV_Z_STALE frames (on)
+// or plausible again for CV_Z_FRESH (off). Only the current generation counts (z_stale_now).
+void gv_zfg_stale(uint32_t gen, int on)
+{
+    if (!g_zfg) return;
+    __atomic_store_n(&g_zst_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_zst_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    lg("GVZ proven depth %s (target generation %u)\n", on ? "implausible for 90 frames: depth rescan allowed"
+                                                        : "plausible again: rescan request ended", gen);
 }
 
 // ---- mv_fg: the canvas reads the game's motion vectors (submit thread) ----

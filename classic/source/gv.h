@@ -47,6 +47,7 @@ int  gv_cam_load(void *(*alloc)(size_t len, size_t align, int type));
 int  gv_zfg_on(void);
 int  gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen);
 void gv_zfg_invalid(void);
+void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames
 // mv_fg (canvas build): /data/bb_probe/mv_fg lists the title (it also arms depth_fg). gv_mvfg_target fills the T# of
 // the cached game velocity target (1920x1080 16_16 FLOAT) and its decode scale (value x scale = display px current ->
 // previous), or returns 0 = the canvas runs its own flow. gv_mvfg_invalid: the canvas check failed, rescan.

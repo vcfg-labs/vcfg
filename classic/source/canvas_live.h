@@ -482,7 +482,10 @@ static int canvas_depth_plausible(const uint8_t *buf)
 #define CV_Z_BAD_NEW 30u
 #define CV_Z_PROVEN 30u
 #define CV_Z_BAD_PROVEN 900u
+#define CV_Z_STALE 90u
+#define CV_Z_FRESH 30u
 static uint32_t cv_zgood_gen, cv_zbad_gen = 0xffffffffu;
+static uint32_t cv_zstale, cv_zfresh, cv_zstale_gen = 0xffffffffu;
 static uint32_t cv_zcheck(int plausible, uint32_t gen)
 {
     if (gen != cv_zbad_gen) { cv_zbad_gen = gen; cv_zbad = 0; cv_zgood_gen = 0; }   /* NP11: per target generation */
@@ -495,6 +498,20 @@ static uint32_t cv_zcheck(int plausible, uint32_t gen)
     if (++cv_zbad < lim) return 0;
     cv_zbad = 0;
     return lim;
+}
+/* DEPTHFIX-b: after cv_zcheck of the same frame. +1: the proven target is implausible for CV_Z_STALE frames in a row
+   (gv_zfg_stale on: the search may rescan depth while LOCKED); -1: CV_Z_FRESH plausible in a row ended it; 0 nothing.
+   At most one change per CV_Z_FRESH / CV_Z_STALE frames (no flapping). */
+static int cv_zstale_step(int plausible, uint32_t gen)
+{
+    if (gen != cv_zstale_gen) { cv_zstale_gen = gen; cv_zstale = 0; cv_zfresh = 0; }   /* gv: another generation */
+    if (plausible) {
+        if (cv_zstale && ++cv_zfresh >= CV_Z_FRESH) { cv_zstale = 0; cv_zfresh = 0; return -1; }
+        return 0;
+    }
+    cv_zfresh = 0;
+    if (!cv_zstale && cv_zgood_gen >= CV_Z_PROVEN && cv_zbad >= CV_Z_STALE) { cv_zstale = 1; return 1; }
+    return 0;
 }
 #endif
 #ifndef CV_MV_FG
@@ -1230,6 +1247,8 @@ static void canvas_harvest(void)
             cv_zn_bad++;
         }
         uint32_t zrun = cv_zcheck(zpl, cv_zpend_gen);
+        int zst = zrun ? 0 : cv_zstale_step(zpl, cv_zpend_gen);
+        if (zst) gv_zfg_stale(cv_zpend_gen, zst > 0);
         if (zrun) {
             lg("CANVAS: game depth implausible for %u frames%s: FG without depth until gv finds the target again\n", zrun,
                zrun > CV_Z_BAD_NEW ? " (a proven target)" : "");

@@ -15,6 +15,8 @@ zp_rearm, gv_zfg_target / gv_zfg_invalid, mv_confirmed_holding) and the real can
  D. CUSA08519: two counted failures of the seeded depth in a long loading screen drop the depth entry only; the
     velocity entry and the file stay (before: 'gvcache dropped ... seeded targets failed the canvas check 2 times').
     A seeded depth that was plausible for 30 frames since the seed: the failure is not counted.
+ F. DEPTHFIX-b: a proven target implausible for 90 frames (level change while LOCKED) allows a slow depth rescan
+    (mv_confirmed_holding 0, target kept); 30 plausible frames or another generation end it; MSAA geometry not picked.
  E. CUSA08519: a seeded depth failing in each of its 12 menu seeds (one per 10 s, 120 s) is never counted; the file,
     the velocity and the depth stay, LOCK holds once gameplay starts (before: file dropped at the 5th failure).
 """
@@ -43,9 +45,10 @@ def cl_fn(name: str) -> str:
 
 
 def cl_defines() -> str:
-    out = [ln for ln in CL.splitlines() if re.match(r"#define CV_Z_(BAD_NEW|PROVEN|BAD_PROVEN)\b", ln)]
-    assert len(out) == 3, "CV_Z_* hysteresis constants not in canvas_live.h"
-    return "\n".join(out) + "\nstatic uint32_t cv_zbad, cv_zgood_gen, cv_zbad_gen = 0xffffffffu;\n"
+    out = [ln for ln in CL.splitlines() if re.match(r"#define CV_Z_(BAD_NEW|PROVEN|BAD_PROVEN|STALE|FRESH)\b", ln)]
+    assert len(out) == 5, "CV_Z_* hysteresis / stale constants not in canvas_live.h (DEPTHFIX-b not applied)"
+    return ("\n".join(out) + "\nstatic uint32_t cv_zbad, cv_zgood_gen, cv_zbad_gen = 0xffffffffu;\n"
+            "static uint32_t cv_zstale, cv_zfresh, cv_zstale_gen = 0xffffffffu;\n")
 
 
 MAIN = r"""
@@ -131,6 +134,10 @@ int main(void)
     zrt(f, 0x8eb1d0000ull, 2048, 0, 0, 200, 0, 90);
     zrt(f, 0x8d05f0000ull, 2048, 0, 0, 0, 380, 80);                 /* < 4x: the score decides as before */
     ASSERT(z_pick(f) == 0);
+    memset(f, 0, sizeof(*f));                                          /* D1: an MSAA geometry pass is not capturable */
+    zrt(f, 0x8eb1d0000ull, 2048, 0, 0, 20, 0, 90);
+    pm4_rt_t *ms = zrt(f, 0x8d05f0000ull, 2048, 0, 0, 0, 380, 80); ms->flags |= PM4RT_MSAA;
+    ASSERT(z_pick(f) == 0);
     printf("C pick: TAA-read depth first; geometry pass over a 20-draw copy pass; otherwise the score as before\n");
 
     /* D. gvcache: depth failures do not drop the velocity entry */
@@ -184,6 +191,33 @@ int main(void)
     ASSERT(ZP.ok && ZP.addr == 0x8a2710000ull && ZP.zrev == 1 && seen("GVZ depth target 08a2710000 proven"));
     printf("E CUSA08519 loading replay: %d menu failures of the seeded depth not counted, file + velocity kept, "
            "LOCK holds once gameplay starts\n", episodes);
+    /* F. DEPTHFIX-b (review D2): a proven target implausible while LOCKED (level change) */
+    for (int i = 0; i < 40; i++) { cv_zcheck(1, 8u); ASSERT(cv_zstale_step(1, 8u) == 0); }
+    int ev = 0, evat = 0;
+    for (int i = 1; i <= 120; i++) { ASSERT(cv_zcheck(0, 8u) == 0); int e = cv_zstale_step(0, 8u); if (e) { ev = e; evat = i; } }
+    ASSERT(ev == 1 && evat == 90);                   /* stale after 90, once (not each frame) */
+    for (int i = 1; i <= 29; i++) { cv_zcheck(1, 8u); ASSERT(cv_zstale_step(1, 8u) == 0); }
+    cv_zcheck(0, 8u); ASSERT(cv_zstale_step(0, 8u) == 0);   /* a bad frame restarts the fresh run, still stale */
+    for (int i = 1; i <= 30; i++) { cv_zcheck(1, 8u); int e = cv_zstale_step(1, 8u); ASSERT(i < 30 ? e == 0 : e == -1); }
+    for (int i = 0; i < 89; i++) { cv_zcheck(0, 10u); ASSERT(cv_zstale_step(0, 10u) == 0); }   /* new gen: never stale */
+    tg_reset_fs(); fs_put(F08519, both);
+    session("CUSA08519", "01.32");
+    tick(1);
+    __atomic_store_n(&V.c_gen, V.gen, __ATOMIC_RELEASE);
+    V.c_good0 = g_gvc_vgood;
+    for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
+    tick(1);
+    ASSERT(mv_confirmed_holding() == 1 && !z_stale_now());
+    gv_zfg_stale(Z.gen, 1);
+    ASSERT(z_stale_now() && Z.ok && mv_confirmed_holding() == 0);   /* unlock: depth rescan; the target is kept */
+    ASSERT(seen("GVZ proven depth implausible for 90 frames"));
+    gv_zfg_stale(Z.gen, 0);
+    ASSERT(!z_stale_now() && mv_confirmed_holding() == 1);           /* plausible again: LOCKED again */
+    gv_zfg_stale(Z.gen, 1);
+    Z.gen += 2u;                                     /* the rescan cached another depth with z-tested draws */
+    ASSERT(!z_stale_now() && mv_confirmed_holding() == 1);
+    printf("F stale: proven target implausible 90 frames -> rescan allowed (target kept), 30 plausible end it; "
+           "another generation clears it; MSAA geometry pass not picked\n");
     printf("test_depthflap: all checks passed\n");
     return 0;
 }
@@ -200,11 +234,11 @@ def main() -> None:
     dfix = tg.GV[s:tg.GV.index("// ---- depthfix end", s)]
     funcs = (tg.fn("mk_t_target") + tg.fn("mv_score") + tg.fn("mv_collect") + wide + tg.fn("mvfg_pick") +
              tg.fn("mvw_target") + tg.fn("gv_mvfg_target") + tg.fn("gv_zfg_target") + tg.fn("gv_mvfg_invalid") +
-             tg.fn("gv_zfg_invalid") + tg.one_line("gv_mvfg_good") + tg.one_line("gv_zfg_good") +
+             tg.fn("gv_zfg_invalid") + tg.fn("gv_zfg_stale") + tg.one_line("gv_mvfg_good") + tg.one_line("gv_zfg_good") +
              tg.one_line("gv_mvfg_seeded"))
     harness = tg.HARNESS + "\nstatic void tg_reset_fs(void) { fs_reset(); }\n"
     body = (harness + decls + pstruct + funcs + block + dfix + tg.fn("mv_confirmed_holding") + cl_defines() +
-            cl_fn("cv_zcheck") + MAIN)
+            cl_fn("cv_zcheck") + cl_fn("cv_zstale_step") + MAIN)
     OUT.mkdir(parents=True, exist_ok=True)
     src, bc = OUT / "depthflap.c", OUT / "depthflap.bc"
     src.write_text(body, encoding="utf-8")
