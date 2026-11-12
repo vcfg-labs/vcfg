@@ -2136,6 +2136,11 @@ def static_source_checks() -> None:
                            capture_output=True, text=True)
         if p.returncode == 0:
             changed &= set(p.stdout.split())
+        # work-night3 merges carbon-cam1 (7f2590b), which owns the pm4scan.c / pm4scan.h camera-CB changes (cam_on=0
+        # parity with 0911d13 is checked by test_cam_cb part D)
+        if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "7f2590b", "HEAD"],
+                          capture_output=True).returncode == 0:
+            changed -= {"classic/source/pm4scan.c", "classic/source/pm4scan.h"}
         assert not changed, f"forbidden files modified since 2fae3a2:\n{sorted(changed)}"
 
 

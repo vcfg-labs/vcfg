@@ -1641,6 +1641,15 @@ def part_f() -> None:
              "classic/source/canvas_live.h", "classic/source/net_shaders.h", "classic/source/netpool.h"],
             capture_output=True, text=True, check=True
         ).stdout.strip()
+        # work-night3 merges this line into work-night2 (e82ce57, owns canvas_live.h from auto-canvas/logfix): a file
+        # counts as touched by cam_cb only when it differs from BOTH 0911d13 and the night base
+        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "e82ce57^{commit}"],
+                                capture_output=True).returncode == 0:
+            d = subprocess.run(
+                ["git", "-C", str(ROOT), "diff", "--stat", "e82ce57", "--",
+                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
+                capture_output=True, text=True, check=True
+            ).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available
