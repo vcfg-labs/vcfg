@@ -5246,6 +5246,7 @@ static size_t ladder_ours_dm(void)
 
 static void ladder_enter_scan_only(void)
 {
+    if (g_mbuf_state == 1) return;
     release_early_dump();
     release_early_mem();
     release_early_work();
@@ -5384,19 +5385,24 @@ static void ladder_finish_frame120(uint32_t handle)
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
     } else if (g_ladder_classic_boot && !fg_live && !g_fg_off && !g_safe_never && g_adapt_early_crashes < 2) {
-        ladder_enter_scan_only();
-        if (g_detected_60fps) {
-            g_ladder_native60 = 1;
-            g_ladder_60to30_logged = 0;
+        if (!g_detected_60fps && g_mbuf_state != 1) {
+            ladder_enter_scan_only();
+            const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native + scan-only",
+                     cw[0] ? cw : "NO MBUF");
+            step = 5;
+            tag = "classic_refused";
+            why = why_buf;
+        } else if (g_detected_60fps) {
             step = 5;
             tag = "native_60fps";
-            why = "classic boot saw ~60 fps -> native + scan-only";
+            why = "classic boot saw ~60 fps -> native";
             vn_event(VN_LADDER_NATIVE_60, 0, 0);
             g_ladder_notified = 1;
             g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
         } else {
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
-            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native + scan-only",
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native",
                      cw[0] ? cw : "NO MBUF");
             step = 5;
             tag = "classic_refused";
