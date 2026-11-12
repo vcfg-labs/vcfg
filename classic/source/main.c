@@ -2444,6 +2444,8 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/gridmix_%s", g_title_id);
     sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
+    sceKernelUnlink(p);
     // If config-<TITLE>.ini has manual_mode=1 saved from an older version's 05 DEV Advisor after a crash on that old
     // version, reset manual_mode to 0 so the new plugin version uses its clean verified defaults while preserving all
     // user visual preferences (framegen, preset, sharpness, enhance, overlay, menu_combo).
