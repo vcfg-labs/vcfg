@@ -21,7 +21,7 @@
 #define GVCAM_WAIT_US     1500000u
 #define GVCAM_MAX_CAND    8
 #define GVCAM_PERIOD_HUNT 30u        // capture 2 consecutive frames every 30 frames while untrusted (~1 s at 30 fps)
-#define GVCAM_PERIOD_OK   120u       // health-check every 120 frames once 30/30 trusted (~4 s at 30 fps)
+// Stage 1 retires and unmaps memory once 30/30 trusted; periodic post-30/30 health checks belong to Stage 2.
 #define GVCAM_UNMAP_DELAY 4u         // minimum completed flips after the last GPU-retired fragment before munmap
 #define GVCAM_CPU_MAX_BYTES 8192u    // max cumulative synchronous CPU CB copy per frame in cached WB_ONION memory
 
@@ -103,7 +103,7 @@ static volatile uint32_t g_cam_plan_i = 0, g_cam_plan_ver = 0;
 static struct {
     volatile int want;               // standalone 2-frame 80x45 probe slots still to emit
     volatile int done;               // 1 after 30/30 trusted or g_scan_done / g_scan_only (memory unmapped)
-    int      off, stuck, nomem, cache_checked, notified, trusted_any, trusted_idx;
+    int      off, stuck, nomem, cache_checked, notified, trusted_any;
     uint32_t unmaps;
     int      ncand, nwatch, need_watch;
     int      slot_nwatch[2][2];
@@ -179,7 +179,6 @@ static void gvcam_load_with_probe(void)
     if (g_scan_only) { g_camcb = 0; return; }
     g_camcb = (gvcam_read_flag() == CAM_MODE_SHADOW) ? 1 : 0;
     if (g_camcb) {
-        GCAM.trusted_idx = -1;
         klog("[bb_probe] cam_cb: title %s shadow observation armed (Stage 1: displayed image untouched)\n", g_title);
     }
 }
@@ -198,7 +197,6 @@ int gv_cam_load(void *(*alloc)(size_t, size_t, int))
     gv_read_title();
     if (cam_flag_decide(b, g_title, gvcam_same_title) != CAM_MODE_SHADOW) return 0;
     g_camcb = 1;
-    GCAM.trusted_idx = -1;
     g_gv_alloc = alloc;
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable;
@@ -328,6 +326,7 @@ static void gvcam_plan_read(gvcam_plan_t *o)
         *o = g_cam_plans[i];
         if (__atomic_load_n(&g_cam_plan_i, __ATOMIC_ACQUIRE) == i && o->ver == g_cam_plans[i].ver) return;
     }
+    memset(o, 0, sizeof(*o));
 }
 
 // Lock-free depth snapshot via cfg_read (g_cfgs[2]) or Z.gen seqlock: never reads S.* directly
@@ -1020,7 +1019,6 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
 
         if (c->tr.trusted && !was_trusted) {
             GCAM.trusted_any = 1;
-            GCAM.trusted_idx = ci;
             need_rebuild = 1;
             if (!GCAM.notified) {
                 GCAM.notified = 1;
@@ -1055,16 +1053,13 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                      c->tr.good, CAM_TRUST_TARGET);
             gvcam_say(t);
         } else if (step == -2) {
+            // Untrusted candidate failed 3 consecutive checks before 30/30 (Stage 1 unmaps once 30/30 trusted)
             if (!use_gpu && !c->prefer_gpu) c->prefer_gpu = 1u;
             char t[220];
             snprintf(t, sizeof(t),
                      "GVCAM RESET #%d %010llx: %u consecutive bad checks -> shadow 0/%u",
                      ci, (unsigned long long)c->base, CAM_BAD_RESET, CAM_TRUST_TARGET);
             gvcam_say(t);
-            if (GCAM.trusted_idx == ci) {
-                GCAM.trusted_idx = -1;
-                GCAM.trusted_any = 0;
-            }
             if (c->seeded && g_gvc_cam[0]) {
                 g_gvc_cam[0] = 0;
                 g_gvc_cam_dirty = 1;
@@ -1221,9 +1216,8 @@ static void gvcam_tick(uint64_t now, int gc_ready)
         __atomic_load_n(&GPS[0].st, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&GPS[1].st, __ATOMIC_ACQUIRE) != 0)
         return;
 
-    uint32_t period = GCAM.trusted_any ? GVCAM_PERIOD_OK : GVCAM_PERIOD_HUNT;
     uint32_t cur_frame = R.frames;
-    if (GCAM.last_probe_frame && (uint32_t)(cur_frame - GCAM.last_probe_frame) < period) return;
+    if (GCAM.last_probe_frame && (uint32_t)(cur_frame - GCAM.last_probe_frame) < GVCAM_PERIOD_HUNT) return;
 
     if (!gvcam_ensure_mem()) return;
     GCAM.probes++;
