@@ -667,6 +667,8 @@ static int g_auto_np_tried __attribute__((unused)) = 0;
 static int g_auto_np_waiting __attribute__((unused)) = 0;
 static int g_ladder_notified __attribute__((unused)) = 0;
 static int g_ladder_inert_ik __attribute__((unused)) = -1;
+static int g_ladder_native60 __attribute__((unused)) = 0;
+static int g_ladder_60to30_logged __attribute__((unused)) = 0;
 static char g_cv_fail_tag[32] __attribute__((unused)) = "";
 static size_t g_cv_fail_need __attribute__((unused)) = 0;
 static size_t g_cv_fail_free __attribute__((unused)) = 0;
@@ -5098,7 +5100,13 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
             static int lock60_logged;
             if (g_detected_60fps && n > INJECT_AFTER_FLIPS && low_fps_wins >= 2) {
-                if (fg_auto_reenable_allowed(g_cfg.fps_lock)) {
+                if (g_inject_on == 0) {
+                    if (g_ladder_native60 && !g_ladder_60to30_logged) {
+                        g_ladder_60to30_logged = 1;
+                        lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s) after native_60fps exit; late canvas start disabled\n",
+                           n, rfps, g_title_id);
+                    }
+                } else if (fg_auto_reenable_allowed(g_cfg.fps_lock)) {
                     g_detected_60fps = 0;
                     g_inert_reason[0] = 0;
                     if (g_known_game && !g_menu_open) { g_cfg.framegen = 1; g_fg_off = 0; }
@@ -5229,6 +5237,32 @@ static size_t ladder_ours_dm(void)
     return b;
 }
 
+#ifndef LADDER_IO_START
+#define LADDER_IO_START() io_start()
+#endif
+
+static void ladder_enter_scan_only(void)
+{
+    release_early_dump();
+    release_early_mem();
+    release_early_work();
+    release_early_gpu();
+    release_pbuf();
+    canvas_lite_drop();
+    canvas_close();
+    g_inject_on = 0;
+    if (!gv_scan_only_on()) gv_scan_only_start();
+    LADDER_IO_START();
+}
+
+static void ladder_safe_refuse_scan_only(void)
+{
+    if (!g_auto_canvas || g_bench_enabled || g_adapt_early_crashes >= 2 || g_fg_off) return;
+    if (g_inject_on >= 1 && g_inject_on <= 7) return;
+    if (strcmp(g_inert_reason, "INERT: SAFE MODE") == 0) return;
+    if (g_safe && !g_safe_active) ladder_enter_scan_only();
+}
+
 #undef LADDER_CALL
 #define LADDER_CALL(x) x
 static void ladder_finish_frame120(uint32_t handle)
@@ -5292,29 +5326,18 @@ static void ladder_finish_frame120(uint32_t handle)
         g_ladder_inert_ik = -1;
     } else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && g_detected_60fps &&
                (g_canvas_mode || g_fg_off || !mbufs_ready(handle))) {
-        release_early_mem();
-        release_early_work();
-        release_early_gpu();
-        release_pbuf();
-        canvas_lite_drop();
-        canvas_close();
-        g_inject_on = 0;
+        ladder_enter_scan_only();
+        g_ladder_native60 = 1;
+        g_ladder_60to30_logged = 0;
         step = 5;
         tag = "native_60fps";
-        why = "game already ~60 fps -> native";
+        why = "game already ~60 fps -> native + scan-only";
         vn_event(VN_LADDER_NATIVE_60, 0, 0);
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
     } else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && !fg_live && !g_detected_60fps &&
                !g_fg_off && !g_safe_never && strcmp(g_inert_reason, "INERT: SAFE MODE") != 0) {
-        release_early_mem();
-        release_early_work();
-        release_early_gpu();
-        release_pbuf();
-        canvas_lite_drop();
-        canvas_close();
-        g_inject_on = 0;
-        gv_scan_only_start();
+        ladder_enter_scan_only();
         if (g_ladder_wrote_memo) {
             const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
             step = 4;
@@ -5358,16 +5381,19 @@ static void ladder_finish_frame120(uint32_t handle)
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
     } else if (g_ladder_classic_boot && !fg_live && !g_fg_off && !g_safe_never && g_adapt_early_crashes < 2) {
+        ladder_enter_scan_only();
         if (g_detected_60fps) {
+            g_ladder_native60 = 1;
+            g_ladder_60to30_logged = 0;
             step = 5;
             tag = "native_60fps";
-            why = "classic boot saw ~60 fps -> native";
+            why = "classic boot saw ~60 fps -> native + scan-only";
             vn_event(VN_LADDER_NATIVE_60, 0, 0);
             g_ladder_notified = 1;
             g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
         } else {
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
-            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native",
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native + scan-only",
                      cw[0] ? cw : "NO MBUF");
             step = 5;
             tag = "classic_refused";
@@ -5446,6 +5472,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     gv_set_display(g_buf, g_nbuf, g_bw, g_bh);
     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh) && !g_detected_60fps);
     LADDER_CALL(ladder_finish_frame120(handle));
+    LADDER_CALL(ladder_safe_refuse_scan_only());
     if (from_vout) g_vout_fg_inited = 1;
     save_adapt_ini();
 }

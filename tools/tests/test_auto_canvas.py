@@ -467,9 +467,11 @@ static int g_sim_gv_loads = 0;
 static void s14_decide(int m) {{ (void)m; g_sim_s14_decides++; }}
 static int gv_load(void *(*alloc)(size_t, size_t, int)) {{ (void)alloc; g_sim_gv_loads++; return 0; }}
 static int g_sim_scan_only_starts = 0;
+static int g_sim_io_starts = 0;
 void gv_scan_only_start(void) {{ g_sim_scan_only_starts++; }}
 int gv_scan_only_on(void) {{ return g_sim_scan_only_starts > 0; }}
 void gv_scan_only_flip(void) {{}}
+#define LADDER_IO_START() do {{ if (!g_sim_io_starts) g_sim_io_starts = 1; }} while (0)
 
 static char g_lg_history[131072];
 static size_t g_lg_len = 0;
@@ -973,9 +975,10 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
     g_ladder_canvas_boot = 0; g_ladder_classic_boot = 0; g_ladder_memo_boot = 0; g_ladder_wrote_memo = 0;
     g_ladder_memo_line[0] = 0;
     g_auto_np_tried = 0; g_auto_np_waiting = 0; g_ladder_notified = 0; g_ladder_inert_ik = -1;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0;
     g_cv_fail_tag[0] = 0; g_cv_fail_need = 0; g_cv_fail_free = 0; g_cv_fail_short = 0; g_cv_short_10th_mb = 0;
     g_sim_s14_decides = 0; g_sim_gv_loads = 0;
-    g_sim_scan_only_starts = 0;
+    g_sim_scan_only_starts = 0; g_sim_io_starts = 0;
     g_flips = 0; g_vo_submit_flips = 0;
     g_bw = 1920; g_bh = 1080; g_pitch = 1920;
     g_attr.format = 0x80000000u; g_attr.tilingMode = 0; g_t_dfmt = 10u;
@@ -1210,6 +1213,7 @@ static int run_frame120_flow_mode(int m_inject) {{
                 else g_inert_reason[0] = 0;
                 if (g_safe && !g_safe_active && safe_reason[0]) memcpy(g_inert_reason, safe_reason, sizeof(g_inert_reason));
                 ladder_finish_frame120(1);
+                ladder_safe_refuse_scan_only();
                 break;
             }}
         }}
@@ -1564,7 +1568,7 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
 
-        // 5b: 60 fps native -> stays 0-byte DM WITHOUT scan-only or classic-.auto, suppresses duplicate 5 s inert toast
+        // 5b: 60 fps native -> stays 0-byte DM + 0-byte Flex WITH scan-only + bb_io, without classic-.auto, suppresses duplicate 5 s inert toast
         int ti = find_trace("CUSA08519_0x128000000");
         vfs_clear();
         reset_launch(k_traces[ti].dm, k_traces[ti].low, "CUSA00999", 0);
@@ -1574,7 +1578,7 @@ int main(int argc, char **argv) {{
         run_frame120_flow();
         ASSERT(g_safe_active == 0 && g_cv_10bit == 0 && g_inject_on == 0);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA00999.auto") == NULL);
-        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 0);
+        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1 && g_sim_io_starts == 1);
         ASSERT(strstr(g_lg_history, "LADDER step 5 (native_60fps):") != NULL && strstr(g_lg_history, "60fps=1") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "60 к/с") != NULL);
 
