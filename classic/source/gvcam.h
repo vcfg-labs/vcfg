@@ -358,7 +358,7 @@ static uint32_t *gvcam_emit_dma(uint32_t *p, int s)
     if (!g_camcb || !g_gcm || s < 0 || s > 1) return p;
     if (GP.want > 0 && GP.hunt) return p;   // skip stage-1 HUNT probes of gvpairs; capture on KEEP probes
     GCAM.slot_cb_mask[s] = 0;
-    int nw = GCAM.nwatch;
+    int nw = GCAM.nwatch, flushed = 0;
     for (int w = 0; w < nw && w < PM4_MAX_CAM_WATCH; w++) {
         uint64_t va = GCAM.slot_va[s][w];
         uint32_t bytes = GCAM.slot_bytes[s][w];
@@ -366,6 +366,12 @@ static uint32_t *gvcam_emit_dma(uint32_t *p, int s)
         if (copy_b > 4096u) copy_b = 4096u;
         if (va < 0x100000ull || va >= (1ull << 47) || (va & 3ull) || copy_b < 64u) continue;
         if (!mem_ok((uintptr_t)va, (size_t)copy_b, PROT_GPU_READ)) continue;
+        if (!flushed) {
+            // Proven L2 write-back + K$/L1 invalidate (gvpairs.h:204-205) before DMA_DATA SRC_SEL=0 reads DRAM
+            *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1u; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
+            *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1u; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
+            flushed = 1;
+        }
         uint8_t *dst_ptr = GVCAM_CB(s, w);
         memset(dst_ptr, 0, copy_b);
         uint64_t dst = GVA(dst_ptr);
