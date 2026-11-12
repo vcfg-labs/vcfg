@@ -596,6 +596,7 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
 #define GVS_GAP         5u
 #define GVS_EMPTY_MAX_US 40000000u
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
+static volatile int g_scan_only = 0;                       // 0 off, 1 active (0 bytes DirectMemory / FlexibleMemory), 2 finished
 static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
 static uint64_t g_scan_act_us = 0, g_scan_t_last = 0, g_scan_t_status = 0;   // IO thread: search time (not idle / gated)
 static uint64_t g_scan_cpu_us = 0, g_scan_walk_seen = 0;   // IO thread: walk time while no target was trusted (budget)
@@ -1339,6 +1340,7 @@ void gv_start(int mode8)
 }
 
 #define GVCAM_HOOK 1
+static int gvcam_active(void);
 static int gvcam_busy(void);
 static void gvcam_pair_plan(int hunt);
 static void gvcam_pair_claim(int s);
@@ -1390,7 +1392,7 @@ static void frame_begin(void)
     if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
-    R.pf.cam_on = (uint32_t)g_camcb;
+    R.pf.cam_on = (uint32_t)gvcam_active();
     if (g_camcb) gvcam_frame_begin();
     pm4_frame_begin(&R.pf);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
@@ -3662,7 +3664,7 @@ static void gvc_tick(uint64_t now)
     if (req & GVC_REQ_Z_UNREADABLE) gvc_unreadable(now, 1);
     if (req & GVC_REQ_V_GIVEUP) { GC.vfails++; gvc_store("velocity search gave up"); }
     gvc_confirm();
-    if (g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
+    if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
     if (g_mvfg && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
@@ -3727,8 +3729,8 @@ void gv_io_tick(void)
         // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
         if (g_live) { gvc_tick(sceKernelGetProcessTime()); probe_tick(); }
         if (g_live) gvp_tick(sceKernelGetProcessTime());   // motion pairs (gvpairs.h): probes, PAIR records
-        if (g_live && g_camcb) gvcam_tick(sceKernelGetProcessTime(), GC.init);
         if (g_live && g_mvsearch) gvs_tick(sceKernelGetProcessTime());
+        if (g_live && g_camcb) gvcam_tick(sceKernelGetProcessTime(), GC.init);
         gvw_flush();
         return;
     }
