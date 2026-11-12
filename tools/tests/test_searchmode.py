@@ -1,32 +1,50 @@
 #!/usr/bin/env python3
-"""SEARCHMODE regression & integration tests:
-  T1. SEARCH mode budgets (25 ms piece walk, gap 1, 15 s gv_scan CPU cap, 1s/2s/4s scan pauses, 5 s writer-unknown
-      pause) and removal of the 24/64 piece limit (an 80-piece heavy frame walks to PM4_RS_DONE 'complete').
+"""SEARCHMODE + SEARCHMODE-b regression & integration tests:
+  T1. SEARCH mode budgets (25 ms piece walk, gap 1, 15 s CPU cap, 1s/2s/4s scan pauses, 5 s writer-unknown pause)
+      and removal of the 24/64 piece limit (an 80-piece heavy frame walks to PM4_RS_DONE 'complete').
   T2. SEARCH -> LOCKED on confirmed vectors (all scanners off: walk, gvp, pairs, profile, cam; zero scans across +200 s
       covering the CUSA13323 86 s -> 192 s span), LOCKED -> SEARCH on target loss with KEEPVEC 10 s retry, and back to
       LOCKED on re-confirmation.
   T3. Camera survival after velocity GIVE_UP (CUSA05571 scenario): depth kept alive + 2.5 s cam-only scans while cam_cb
       searches; LOCKED + deferred GVCAM unmap when camera confirms; full gv_scan stop if cam_cb gives up (6 zero-CB
       game scans).
-  T4. Static checks: main.c !gv_search_locked() gates, untouched gvcam.h / pm4scan.*, 7-bit ASCII clean.
+  T4. Static checks: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, untouched gvcam.h / pm4scan.*, ASCII.
+  T5. SEARCHMODE-b review fixes (all verified to fail on 95dda1a via --verify-base-fails):
+      R1: Universal CPU/time search bound on non-gv_scan paths (mv_fg default / gv_wide) + slow 120 s / 10 ms fallback
+          after velocity give-up (g_mv_cvoff / g_mvw_gaveup / budget).
+      R4: Mid-frame SEARCH -> LOCKED resets R.begun = 0 (and R.mode = 0).
+      R5: 10 s retry of confirmed target (vc_retry_ready / gvc_seed_v) resets V.mem_addr = 0 and re-checks readability.
+      R6: Atomic gv_zfg_invalid across submit + IO threads (seqlock CAS, no odd Z.gen leak or double Z.lost++).
+      R3: Camera-trusted LOCKED unlocks for rare 10 s slow depth rescan when Z.ok is lost, then re-locks on restore.
 """
+import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
+ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
 SRC = ROOT / "classic" / "source"
-OUT = ROOT / "build" / "tests" / "searchmode"
+OUT = pathlib.Path(os.environ.get("VCFG_TEST_OUT", str(ROOT / "build" / "tests" / "searchmode"))).resolve()
 
 
-def find_cc() -> list[str]:
+def find_toolchain():
+    cfg_p = ROOT / "config.json"
+    if (sys.platform == "win32" or "--lli" in sys.argv) and cfg_p.exists():
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        llvm = pathlib.Path(cfg["llvm_bin"])
+        return ("win_lli", str(llvm / "clang.exe"), str(llvm / "lli.exe"))
     for c in ("clang", "gcc", "cc"):
         p = shutil.which(c)
         if p:
-            return [p]
+            return ("native_cc", p, None)
+    if cfg_p.exists():
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        llvm = pathlib.Path(cfg["llvm_bin"])
+        return ("win_lli", str(llvm / "clang.exe"), str(llvm / "lli.exe"))
     raise RuntimeError("no host C compiler found")
 
 
@@ -71,7 +89,9 @@ DRIVER_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
+#if defined(SM_PTHREAD)
+#include <pthread.h>
+#endif
 
 #define VN_HOST 1
 #define SLOG_HOST 1
@@ -111,6 +131,24 @@ void prof_host_mid(void) {}
 #include "pm4scan.c"
 #include "gvcal.c"
 #include "gvwide.c"
+#include "camcb.c"
+#define fabs_   gvf_fabs_
+#define dabs_   gvf_dabs_
+#define sqrt_   gvf_sqrt_
+#define finite_ gvf_finite_
+#define dec_set gvf_dec_set
+#define kth     gvf_kth
+#define g_tmp   gvf_tmp
+#define g_keep  gvf_keep
+#include "gvfit.c"
+#undef fabs_
+#undef dabs_
+#undef sqrt_
+#undef finite_
+#undef dec_set
+#undef kth
+#undef g_tmp
+#undef g_keep
 
 static char g_cur_title[16] = "CUSA13323";
 static char g_cur_ver[8] = "02.19";
@@ -188,44 +226,105 @@ int32_t sceKernelUnlink(const char *p) {
 }
 int64_t sceKernelWrite(int32_t fd, const void *b, size_t n) { (void)fd; (void)b; return (int64_t)n; }
 
+// Pure ISO-C FlexibleMemory + DirectMemory simulation (0 sys/mman.h, 0 windows.h: portable to Windows lli & POSIX)
 static size_t g_flex_avail = 64u << 20;
+static void *g_map_raw[128], *g_map_al[128];
+static size_t g_map_sz[128];
+static uint32_t g_nmaps = 0;
+
 int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = g_flex_avail; return 0; }
 int32_t sceKernelMapFlexibleMemory(void **a, size_t len, int prot, int flags) {
     (void)prot; (void)flags;
-    void *p = mmap((void *)0x0900000000ull, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return -1;
-    *a = p;
-    return 0;
+    for (uint32_t i = 0; i < 128u; i++) {
+        if (i == g_nmaps || !g_map_al[i]) {
+            void *r = calloc(1, len + 0x10000u);
+            if (!r) return -1;
+            void *al = (void *)(((uintptr_t)r + 0xFFFFu) & ~(uintptr_t)0xFFFFu);
+            g_map_raw[i] = r; g_map_al[i] = al; g_map_sz[i] = len;
+            if (i == g_nmaps) g_nmaps++;
+            *a = al;
+            return 0;
+        }
+    }
+    return -1;
 }
 int32_t sceKernelMunmap(void *a, size_t len) {
-    if (a && len) munmap(a, len);
+    (void)len;
+    for (uint32_t i = 0; i < g_nmaps; i++) {
+        if (g_map_al[i] == a) {
+            free(g_map_raw[i]);
+            g_map_raw[i] = NULL; g_map_al[i] = NULL; g_map_sz[i] = 0;
+            return 0;
+        }
+    }
     return 0;
 }
 
-static uintptr_t g_vq_lo = 0, g_vq_hi = 0;
+// Simulated 40-bit GPU RT addresses (never CPU-dereferenced) + host PM4 DCB buffers (CPU-dereferenced)
+#define SIM_GPU_BASE  0x1100000000ull
+#define SIM_Z_ADDR    (SIM_GPU_BASE + (8ull  << 20))
+#define SIM_VEL_ADDR  (SIM_GPU_BASE + (20ull << 20))
+#define SIM_HALF_ADDR (SIM_GPU_BASE + (32ull << 20))
+#define SIM_COL_ADDR  (SIM_GPU_BASE + (40ull << 20))
+#define SIM_DISP0     (SIM_GPU_BASE + (56ull << 20))
+#define SIM_DISP1     (SIM_GPU_BASE + (68ull << 20))
+#define SIM_GPU_STUB  ((uint8_t *)(uintptr_t)0x0700000000ull)
+
+static int g_vel_mapped = 1, g_z_mapped = 1;
+static uintptr_t g_host_lo1 = 0, g_host_hi1 = 0;
+static uintptr_t g_host_lo2 = 0, g_host_hi2 = 0;
+
+static int addr_mapped_check(uintptr_t a, uintptr_t *out_s, uintptr_t *out_e, int *out_direct) {
+    if (a >= SIM_VEL_ADDR && a < SIM_VEL_ADDR + (12ull << 20)) {
+        if (!g_vel_mapped) return 0;
+        *out_s = SIM_VEL_ADDR; *out_e = SIM_VEL_ADDR + (12ull << 20); *out_direct = 1; return 1;
+    }
+    if (a >= SIM_Z_ADDR && a < SIM_Z_ADDR + (12ull << 20)) {
+        if (!g_z_mapped) return 0;
+        *out_s = SIM_Z_ADDR; *out_e = SIM_Z_ADDR + (12ull << 20); *out_direct = 1; return 1;
+    }
+    if (a >= SIM_GPU_BASE && a < SIM_GPU_BASE + (96ull << 20)) {
+        *out_s = a & ~0xFFFFull; *out_e = (a & ~0xFFFFull) + 0x1000000ull; *out_direct = 1; return 1;
+    }
+    if (a >= 0x0700000000ull && a < 0x0701000000ull) {
+        *out_s = 0x0700000000ull; *out_e = 0x0701000000ull; *out_direct = 1; return 1;
+    }
+    if (g_host_lo1 && a >= g_host_lo1 && a < g_host_hi1) {
+        *out_s = g_host_lo1; *out_e = g_host_hi1; *out_direct = 0; return 1;
+    }
+    if (g_host_lo2 && a >= g_host_lo2 && a < g_host_hi2) {
+        *out_s = g_host_lo2; *out_e = g_host_hi2; *out_direct = 0; return 1;
+    }
+    for (uint32_t i = 0; i < g_nmaps; i++) {
+        uintptr_t b = (uintptr_t)g_map_al[i];
+        if (b && a >= b && a < b + g_map_sz[i]) {
+            *out_s = b; *out_e = b + g_map_sz[i]; *out_direct = 0; return 1;
+        }
+    }
+    return 0;
+}
+
 int32_t sceKernelVirtualQuery(const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize) {
     (void)flags; (void)infoSize;
-    uintptr_t a = (uintptr_t)addr;
-    if ((a >= g_vq_lo && a < g_vq_hi) || (a >= 0x0900000000ull && a < 0x0980000000ull)) {
-        memset(info, 0, sizeof(*info));
-        info->unk01 = (void *)(a & ~0xFFFFull);
-        info->unk02 = (void *)((a & ~0xFFFFull) + 0x1000000ull);
-        info->unk04 = 0x33;
-        info->isCommitted = 1;
-        info->isDirectMemory = 1;
-        return 0;
-    }
-    return -1;
+    uintptr_t s = 0, e = 0; int direct = 0;
+    if (!addr_mapped_check((uintptr_t)addr, &s, &e, &direct)) return -1;
+    memset(info, 0, sizeof(*info));
+    info->unk01 = (void *)s;
+    info->unk02 = (void *)e;
+    info->unk04 = 0x33;
+    info->unk05 = direct ? 3 : 0;
+    info->isCommitted = 1;
+    info->isDirectMemory = direct ? 1u : 0u;
+    info->isFlexibleMemory = direct ? 0u : 1u;
+    return 0;
 }
 int32_t sceKernelQueryMemoryProtection(void *addr, void **start, void **end, int32_t *prot) {
-    uintptr_t a = (uintptr_t)addr;
-    if ((a >= g_vq_lo && a < g_vq_hi) || (a >= 0x0900000000ull && a < 0x0980000000ull)) {
-        if (start) *start = (void *)(a & ~0xFFFFull);
-        if (end) *end = (void *)((a & ~0xFFFFull) + 0x1000000ull);
-        if (prot) *prot = 0x33;
-        return 0;
-    }
-    return -1;
+    uintptr_t s = 0, e = 0; int direct = 0;
+    if (!addr_mapped_check((uintptr_t)addr, &s, &e, &direct)) return -1;
+    if (start) *start = (void *)s;
+    if (end) *end = (void *)e;
+    if (prot) *prot = 0x33;
+    return 0;
 }
 
 static char g_bb_dir[512];
@@ -244,6 +343,7 @@ static int host_rename(const char *src, const char *dst) {
     char s[640], d[640];
     map_bb_path(src, s, sizeof(s));
     map_bb_path(dst, d, sizeof(d));
+    (void)remove(d);   // Windows msvcrt rename() fails with EEXIST unless dst is removed first
     int r = rename(s, d);
     if (r == 0 && strncmp(dst, "/data/bb_probe/", 15) == 0) {
         FILE *f = fopen(d, "rb");
@@ -260,6 +360,7 @@ static int host_rename(const char *src, const char *dst) {
 
 static char g_log[131072];
 static size_t g_log_len = 0;
+static volatile uint32_t g_lg_lock = 0;
 static void log_clear(void) { g_log_len = 0; g_log[0] = 0; }
 static int log_seen(const char *s) { return strstr(g_log, s) != NULL; }
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -270,11 +371,13 @@ void lg(const char *fmt, ...) {
     va_end(ap);
     if (k <= 0) return;
     size_t n = (size_t)k < sizeof(b) ? (size_t)k : sizeof(b) - 1u;
+    while (__atomic_exchange_n(&g_lg_lock, 1u, __ATOMIC_ACQUIRE)) {}
     if (g_log_len + n + 1u < sizeof(g_log)) {
         memcpy(g_log + g_log_len, b, n);
         g_log_len += n;
         g_log[g_log_len] = 0;
     }
+    __atomic_store_n(&g_lg_lock, 0u, __ATOMIC_RELEASE);
 }
 
 uint32_t gv_rsrc_gvc8[2] = { 0x111u, 0x222u };
@@ -302,10 +405,16 @@ volatile int g_gv_cal_winner = -1, g_gv_cal_locked = 0;
 #define PKT3_RAW(op, cnt) ((3u << 30) | ((((uint32_t)(cnt)) & 0x3FFFu) << 16) | ((uint32_t)(op) << 8))
 
 static size_t g_notes_file_off = 0;
-static size_t gvw_file_size(void) {
+static FILE *open_gvw_file(void) {
     char p[640];
     snprintf(p, sizeof(p), "%s/gvw-CUSA13323.txt", g_bb_dir);
     FILE *f = fopen(p, "rb");
+    if (f) return f;
+    snprintf(p, sizeof(p), "%s/gvw-%s.txt", g_bb_dir, g_cur_title);
+    return fopen(p, "rb");
+}
+static size_t gvw_file_size(void) {
+    FILE *f = open_gvw_file();
     if (!f) return 0;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
@@ -318,9 +427,7 @@ static void notes_clear(void) {
 }
 static int note_seen(const char *s) {
     gvw_flush();
-    char p[640];
-    snprintf(p, sizeof(p), "%s/gvw-CUSA13323.txt", g_bb_dir);
-    FILE *f = fopen(p, "rb");
+    FILE *f = open_gvw_file();
     if (!f) return 0;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
@@ -337,8 +444,8 @@ static int note_seen(const char *s) {
 
 static void *test_gv_alloc(size_t len, size_t align, int type) {
     (void)align; (void)type;
-    void *p = mmap((void *)0x0920000000ull, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+    void *p = NULL;
+    return sceKernelMapFlexibleMemory(&p, len, 0, 0) == 0 ? p : NULL;
 }
 
 static void emit_ctx(uint32_t *dcb, uint32_t *n, uint32_t off, uint32_t v) {
@@ -387,7 +494,11 @@ static void emit_tsharp_sample(uint32_t *dcb, uint32_t *n, uint32_t sh_off, uint
 }
 
 static void reset_runtime(const char *title, const char *ver, const char *gvscan_txt, const char *gvwide_txt,
-                          const char *cam_txt, uint8_t *gpu_stub) {
+                          const char *cam_txt) {
+    if (g_gcm || g_gcg) {
+        GCAM.emitted_any = 0;
+        gvcam_free_mem("test reset");
+    }
     if (g_scan_only) gv_scan_only_stop(NULL);
     else {
         g_scan_only = 1;
@@ -403,6 +514,7 @@ static void reset_runtime(const char *title, const char *ver, const char *gvscan
     g_gvc_req = 0; g_gvc_vgood = 0; g_gvc_zgood = 0;
     g_search_locked = 0; g_mv_done = 0; g_cam_only_scan = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
+    g_vel_mapped = 1; g_z_mapped = 1;
     g_ps_frames = 0;
     memset((void *)g_ps_calls, 0, sizeof(g_ps_calls));
     memset((void *)g_ps_dw, 0, sizeof(g_ps_dw));
@@ -421,8 +533,8 @@ static void reset_runtime(const char *title, const char *ver, const char *gvscan
     fs_set(GV_DIR "/profile", "*\n");
 
     ASSERT(gv_probe_load(test_gv_alloc) == 1);
-    uint64_t disp[2] = { g_vq_lo + (56u << 20), g_vq_lo + (68u << 20) };
-    gv_set_shaders(gpu_stub, 256u, 512u, 768u, 1024u);
+    uint64_t disp[2] = { SIM_DISP0, SIM_DISP1 };
+    gv_set_shaders(SIM_GPU_STUB, 256u, 512u, 768u, 1024u);
     gv_set_display(disp, 2, 1920u, 1080u);
     gv_start(1);
     g_pd_dpitch = 1920u; g_pd_dtile = 14u; g_pd_dfmt = 10u; g_pd_rate = 1000u;
@@ -430,27 +542,306 @@ static void reset_runtime(const char *title, const char *ver, const char *gvscan
     notes_clear();
 }
 
+#if defined(SM_PTHREAD)
+static volatile int g_r6_go = 0;
+static void *r6_worker(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_r6_go, __ATOMIC_ACQUIRE)) {}
+    gv_zfg_invalid();
+    return NULL;
+}
+#endif
+
+static void run_t5_r1(uint32_t *cam_dcb, uint32_t cam_ndw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+
+    // R1a: non-gv_scan searched title (gv_wide / mv_fg default) gives up via g_mv_cvoff -> slow 120 s / 10 ms mode
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    ASSERT(g_gvscan == 0 && g_mvsearch == 1 && g_mvfg == 1 && g_zfg == 1);
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1 && !V.ok && P.scans == 1u);
+
+    gv_mvfg_fail_why(0x101u);   // canvas turned game vectors off (g_mv_cvoff = 1, g_mvw_gaveup = 0)
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(g_mv_done == 1 && g_scan_done == 0 && Z.ok == 1);
+    ASSERT(probe_pause_us(0) == 2000000u && probe_pause_us(1) == ZFG_RESCAN_US);   // slow pauses, NOT 1s/2s!
+
+    // Across +60 s with Z.ok == 1, ZERO new scans are scheduled (refresh is 120 s ZFG_REFRESH_US, NOT ~1 s!)
+    for (int s = 0; s < 60; s++) {
+        g_now += 1000000ull;
+        gv_io_tick();
+        ASSERT(g_scan_state == 0);
+    }
+    // Past 120 s (+65 s -> 125 s), the slow depth refresh arms with 10 ms / 24-piece non-search budget (NOT 25 ms!)
+    g_now += 65000000ull;
+    gv_io_tick();
+    ASSERT(g_scan_state == 1);
+    frame_begin();
+    ASSERT(R.pf.budget_us == 10000u && R.rs.max_pieces == PM4_RS_PIECES);
+    R.begun = 0; g_scan_state = 0; pm4_resume_abort(&R.rs);
+
+    // R1b: non-gv_scan searched title (mv_fg default / gv_wide) also obeys the universal walk-CPU / time search cap
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    ASSERT(g_gvscan == 0 && g_mvsearch == 1 && g_mvfg == 1);
+    g_scan_walk_us += (uint64_t)g_scan_cpu_ms * 1000ull + 500000ull;
+    g_now += 20000u;
+    gv_io_tick();
+    ASSERT(g_mv_done == 1 && g_scan_done == 0);
+    ASSERT(note_seen("SUMMARY CUSA13323 ver 02.19 NONE: scan-walk CPU budget 15000 ms"));
+}
+
+static void run_t5_r4(uint32_t **calls, uint32_t *call_dw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+
+    reset_runtime("CUSA13323", "02.19", "*\n", NULL, NULL);
+    g_scan_state = 1;
+    for (int c = 0; c < 80; c++) {
+        void *dcbs[1] = { calls[c] };
+        uint32_t szs[1] = { call_dw[c] * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, c == 79 ? 1 : 0);
+    }
+    gv_frame_end();
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1 && V.ok == 1 && gv_search_locked() == 0);
+    g_now += 10000u;
+    gv_io_tick();   // let gvc_tick latch V.gen
+    for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
+
+    // Begin a new frame on the submit thread (is_flip = 0 -> R.begun == 1 mid-frame) right before bb_io locks!
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { calls[0] };
+        uint32_t szs[1] = { call_dw[0] * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 0);
+    }
+    ASSERT(R.begun == 1);
+    g_now += 20000u;
+    gv_io_tick();
+    ASSERT(gv_search_locked() == 1);
+    ASSERT(R.begun == 0 && R.mode == 0 && R.dq.n == 0);
+}
+
+static void run_t5_r5(uint32_t **calls, uint32_t *call_dw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    uint32_t tdesc[8], tbytes = 0, vgen = 0;
+    uint64_t vaddr_out = 0;
+    float vscale = 0.0f;
+
+    reset_runtime("CUSA13323", "02.19", "*\n", NULL, NULL);
+    g_scan_state = 1;
+    for (int c = 0; c < 80; c++) {
+        void *dcbs[1] = { calls[c] };
+        uint32_t szs[1] = { call_dw[c] * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, c == 79 ? 1 : 0);
+    }
+    gv_frame_end();
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
+    ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1);
+    ASSERT(V.mem_addr == SIM_VEL_ADDR && V.mem_good == 1);
+
+    // Earn 30 good checks and drop BEFORE gvc_confirm writes gvcache, exercising vc_retry_ready directly
+    for (int i = 0; i < 30; i++) gv_mvfg_good();
+    gv_mvfg_invalid_gen(vgen);
+    g_now += 10000u;
+    probe_tick();
+    ASSERT(!V.ok && V.c_pend == 1 && V.c_gvc == 0);
+
+    // Unmap SIM_VEL_ADDR during the 10 s cooldown: vc_retry_ready must clear V.mem_addr = 0 and reject on frame 1!
+    g_vel_mapped = 0;
+    g_now += 10500000ull;
+    probe_tick();
+    ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
+    ASSERT(V.mem_addr == 0);
+    ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 0);
+    g_vel_mapped = 1;
+    for (int f = 0; f < 59; f++) (void)gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale);
+    ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1);
+}
+
+static void run_t5_r6(uint32_t *cam_dcb, uint32_t cam_ndw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    uint32_t tdesc[8], zbytes = 0, zgen = 0;
+    uint64_t zaddr_out = 0;
+    int zrev_out = 0;
+
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1 && (Z.gen & 1u) == 0);
+    ASSERT(gv_zfg_target(tdesc, &zaddr_out, &zbytes, &zrev_out, &zgen) == 1);
+
+    // Unmap Z, trigger unreadable on submit thread, then IO searchmode_tick + submit gv_zfg_invalid back-to-back:
+    // exactly 1 drop (Z.lost == +1, Z.gen == +2 even), and when Z is remapped & rescanned at the same address,
+    // Z.mem_addr is reset to 0 so stale !Z.mem_good does not poison holding checks!
+    g_z_mapped = 0;
+    Z.mem_frames = 60u;
+    ASSERT(gv_zfg_target(tdesc, &zaddr_out, &zbytes, &zrev_out, &zgen) == 0);
+    ASSERT(Z.mem_addr == SIM_Z_ADDR && Z.mem_good == 0);
+
+    uint32_t g_before = Z.gen, lost_before = Z.lost;
+    g_search_locked = 1;
+    searchmode_tick(g_now);   // IO thread calls gv_zfg_invalid()
+    gv_zfg_invalid();         // submit thread calls gv_zfg_invalid() concurrently / right after
+    ASSERT(Z.ok == 0 && (Z.gen & 1u) == 0 && Z.gen == g_before + 2u && Z.lost == lost_before + 1u);
+
+    g_z_mapped = 1;
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1 && Z.mem_addr == 0);   // fresh Z cache entry cleared stale Z.mem_addr / !Z.mem_good!
+
+#if defined(SM_PTHREAD)
+    // Real 2-thread race stress on POSIX hosts: 500 rounds of simultaneous submit + IO gv_zfg_invalid()
+    for (int it = 0; it < 500; it++) {
+        Z.ok = 1;
+        Z.seeded = 0;
+        uint32_t g0 = Z.gen, l0 = Z.lost;
+        ASSERT((g0 & 1u) == 0);
+        __atomic_store_n(&g_r6_go, 0, __ATOMIC_RELEASE);
+        pthread_t th;
+        ASSERT(pthread_create(&th, NULL, r6_worker, NULL) == 0);
+        __atomic_store_n(&g_r6_go, 1, __ATOMIC_RELEASE);
+        gv_zfg_invalid();
+        pthread_join(th, NULL);
+        ASSERT(Z.ok == 0 && (Z.gen & 1u) == 0 && Z.gen == g0 + 2u && Z.lost == l0 + 1u);
+    }
+#endif
+}
+
+static void run_t5_r3(uint32_t *cam_dcb, uint32_t cam_ndw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+
+    // Enter LOCKED via trusted camera after velocity give-up (with depth_fg active: g_scan_mbs == 1 or gv_scan)
+    reset_runtime("CUSA05571", "01.00", "* min=1\n", NULL, "* shadow\n");
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1);
+
+    GCAM.ncand = 1; GCAM.cand[0].used = 1;
+    g_scan_t_last = g_now;
+    g_now += 65000000ull;
+    gv_io_tick();
+    ASSERT(g_mv_done == 1 && g_cam_only_scan == 1);
+
+    GCAM.trusted_any = 1;
+    g_now += 20000u;
+    gv_io_tick();
+    ASSERT(gv_search_locked() == 1);
+
+    // Lose depth in camera-trusted LOCKED: must unlock to rare slow depth rescan (10 s gap, <= 10 ms walk) and re-lock!
+    P.t_scan = g_now;
+    gv_zfg_invalid();
+    ASSERT(Z.ok == 0);
+    g_now += 3000000ull;   // +3 s (< 10 s ZFG_RESCAN_US): unlocked, waiting for 10 s rescan pause (no fast 1s/2s scan!)
+    gv_io_tick();
+    ASSERT(gv_search_locked() == 0 && g_scan_state == 0);
+
+    g_now += 8000000ull;   // +11 s (> 10 s ZFG_RESCAN_US): rare depth rescan arms!
+    gv_io_tick();
+    ASSERT(g_scan_state == 1);
+    frame_begin();
+    ASSERT(R.pf.budget_us <= 10000u && R.rs.max_pieces == PM4_RS_PIECES);
+    R.begun = 0;
+
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1 && gv_search_locked() == 1);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
-    size_t arena_sz = 96u << 20;
-    uint8_t *arena = (uint8_t *)mmap((void *)0x0880000000ull, arena_sz, PROT_READ | PROT_WRITE,
-                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    ASSERT(arena != MAP_FAILED && (uintptr_t)arena < (1ull << 47));
-    g_vq_lo = (uintptr_t)arena;
-    g_vq_hi = g_vq_lo + arena_sz;
-    uint8_t *gpu_stub = arena + (84u << 20);
+    const char *only = argc > 2 ? argv[2] : NULL;
 
-    uint64_t z_addr    = g_vq_lo + (8u << 20);
-    uint64_t vel_addr  = g_vq_lo + (20u << 20);
-    uint64_t half_addr = g_vq_lo + (32u << 20);
-    uint64_t col_addr  = g_vq_lo + (40u << 20);
+    size_t pool_words = 256u * 1024u;
+    uint32_t *dcb_pool = (uint32_t *)calloc(pool_words, sizeof(uint32_t));
+    uint32_t *cam_dcb  = (uint32_t *)calloc(4096u, sizeof(uint32_t));
+    ASSERT(dcb_pool != NULL && cam_dcb != NULL);
+    g_host_lo1 = (uintptr_t)dcb_pool; g_host_hi1 = g_host_lo1 + pool_words * sizeof(uint32_t);
+    g_host_lo2 = (uintptr_t)cam_dcb;  g_host_hi2 = g_host_lo2 + 4096u * sizeof(uint32_t);
+
+    // Build 80 submit calls (each 66 draws = 5280 draws total): > 24 and > 64 pieces!
+    uint32_t *calls[80];
+    uint32_t call_dw[80];
+    uint32_t off = 0;
+    for (int c = 0; c < 80; c++) {
+        calls[c] = dcb_pool + off;
+        uint32_t n = 0;
+        if (c == 0) {
+            emit_depth(calls[c], &n, SIM_Z_ADDR);
+            emit_cb0(calls[c], &n, SIM_VEL_ADDR, 1920u, 1080u, 5u, 7u);
+        } else if (c == 40) {
+            emit_cb0(calls[c], &n, SIM_HALF_ADDR, 960u, 540u, 5u, 7u);
+        } else if (c == 79) {
+            emit_cb0(calls[c], &n, SIM_COL_ADDR, 1920u, 1080u, 10u, 4u);
+            emit_tsharp_sample(calls[c], &n, 0x00Cu, SIM_VEL_ADDR, 1920u, 1080u);
+            emit_tsharp_sample(calls[c], &n, 0x014u, SIM_HALF_ADDR, 960u, 540u);
+        }
+        emit_draws(calls[c], &n, 66);
+        call_dw[c] = n;
+        off += (n + 15u) & ~15u;
+    }
+
+    uint32_t cam_ndw = 0;
+    emit_depth(cam_dcb, &cam_ndw, SIM_Z_ADDR);
+    emit_draws(cam_dcb, &cam_ndw, 130);
+    emit_cb0(cam_dcb, &cam_ndw, SIM_COL_ADDR, 1920u, 1080u, 10u, 4u);
+    emit_draws(cam_dcb, &cam_ndw, 10);
+
+    if (only) {
+        if (strcmp(only, "R1") == 0) run_t5_r1(cam_dcb, cam_ndw);
+        else if (strcmp(only, "R4") == 0) run_t5_r4(calls, call_dw);
+        else if (strcmp(only, "R5") == 0) run_t5_r5(calls, call_dw);
+        else if (strcmp(only, "R6") == 0) run_t5_r6(cam_dcb, cam_ndw);
+        else if (strcmp(only, "R3") == 0) run_t5_r3(cam_dcb, cam_ndw);
+        else ASSERT(0 && "unknown subtest");
+        free(cam_dcb); free(dcb_pool);
+        return 0;
+    }
 
     void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
 
     // =========================================================================
     // T1: SEARCH budgets + removal of 24/64 piece limit (80-piece heavy frame)
     // =========================================================================
-    reset_runtime("CUSA13323", "02.19", "*\n", NULL, "* shadow\n", gpu_stub);
+    reset_runtime("CUSA13323", "02.19", "*\n", NULL, "* shadow\n");
     ASSERT(g_mvsearch == 1 && g_gvscan == 1 && gv_search_locked() == 0);
     ASSERT(g_scan_cpu_ms == 15000u);
     ASSERT(R.rs.gap == GVS_SEARCH_GAP && R.rs.max_pieces == PM4_RS_PIECES_MAX);
@@ -460,40 +851,17 @@ int main(int argc, char **argv) {
     P.empty = 0;
 
     // Explicit walk=18 in gv_wide (!g_gvscan) stays honored while default gets 25 ms
-    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323 walk=18\n", NULL, gpu_stub);
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323 walk=18\n", NULL);
     g_scan_state = 1;
     frame_begin();
     ASSERT(R.pf.budget_us == 18000u);
     R.begun = 0; g_scan_state = 0; pm4_resume_abort(&R.rs);
 
-    reset_runtime("CUSA13323", "02.19", "* min=1 cpu=60000\n", NULL, "* shadow\n", gpu_stub);
+    reset_runtime("CUSA13323", "02.19", "* min=1 cpu=60000\n", NULL, "* shadow\n");
     g_scan_state = 1;
     frame_begin();
     ASSERT(R.pf.budget_us == 25000u);
     R.begun = 0; pm4_resume_abort(&R.rs);
-
-    // Build 80 submit calls (each 4 draws = 320 draws total): > 24 and > 64 pieces!
-    uint32_t *calls[80];
-    uint32_t call_dw[80];
-    uint32_t *dcb_pool = (uint32_t *)(arena + (1u << 20));
-    uint32_t off = 0;
-    for (int c = 0; c < 80; c++) {
-        calls[c] = dcb_pool + off;
-        uint32_t n = 0;
-        if (c == 0) {
-            emit_depth(calls[c], &n, z_addr);
-            emit_cb0(calls[c], &n, vel_addr, 1920u, 1080u, 5u, 7u);
-        } else if (c == 40) {
-            emit_cb0(calls[c], &n, half_addr, 960u, 540u, 5u, 7u);
-        } else if (c == 79) {
-            emit_cb0(calls[c], &n, col_addr, 1920u, 1080u, 10u, 4u);
-            emit_tsharp_sample(calls[c], &n, 0x00Cu, vel_addr, 1920u, 1080u);
-            emit_tsharp_sample(calls[c], &n, 0x014u, half_addr, 960u, 540u);
-        }
-        emit_draws(calls[c], &n, 66);
-        call_dw[c] = n;
-        off += (n + 15u) & ~15u;
-    }
 
     // Arm scan #1 and make every 64 packets exceed the 25 ms fine budget so the 80-call frame takes > 70 pieces
     g_scan_state = 1;
@@ -517,8 +885,8 @@ int main(int argc, char **argv) {
     ASSERT(g_scan_rs.pieces >= 70u);   // well past old 24 and 64 piece limits!
     ASSERT(g_scan.draws == 80u * 66u);
     ASSERT(log_seen("complete") && !log_seen("piece limit"));
-    ASSERT(Z.ok == 1 && Z.addr == z_addr);
-    ASSERT(V.ok == 1 && V.addr == vel_addr);
+    ASSERT(Z.ok == 1 && Z.addr == SIM_Z_ADDR);
+    ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
     printf("T1 SEARCH budgets (25 ms, gap 1, 1s/2s/4s, cpu 15 s) + 80-piece frame completed (%u pieces, %u draws, 0 piece limit)\n",
            g_scan_rs.pieces, g_scan.draws);
 
@@ -529,14 +897,12 @@ int main(int argc, char **argv) {
     uint64_t vaddr_out = 0, zaddr_out = 0;
     float vscale = 0.0f;
     int zrev_out = 0;
-    ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1 && vaddr_out == vel_addr);
-    ASSERT(gv_zfg_target(tdesc, &zaddr_out, &zbytes, &zrev_out, &zgen) == 1 && zaddr_out == z_addr);
+    ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1 && vaddr_out == SIM_VEL_ADDR);
+    ASSERT(gv_zfg_target(tdesc, &zaddr_out, &zbytes, &zrev_out, &zgen) == 1 && zaddr_out == SIM_Z_ADDR);
 
-    // Let gvc_tick observe V.gen = 2 before canvas checks accumulate (as on PS4 where bb_io ticks every 10 ms)
     g_now += 10000u;
     gv_io_tick();
 
-    // Arm fake pending scanner/pair/cam/gvfit work right before confirmation to prove LOCKED cleans it all up
     g_scan_state = 1;
     GP.want = 2;
     GCAM.want = 2;
@@ -560,8 +926,6 @@ int main(int argc, char **argv) {
     ASSERT(g_gvf_box.full == 0u);
 #endif
 
-    // Simulate +200 s (covering CUSA13323 86 s -> 192 s) across 300 frames while LOCKED:
-    // ZERO new scans, ZERO walks, ZERO submit stats, ZERO gvfit boxes, ZERO pairs/cam/profile activity!
     uint32_t scans_at_lock = P.scans;
     uint32_t walked_at_lock = R.walked;
     uint32_t cam_probes_at_lock = GCAM.probes;
@@ -597,25 +961,22 @@ int main(int argc, char **argv) {
 #endif
     ASSERT(!log_seen("GVP scan ") && !note_seen("walk scan "));
 
-    // Drop confirmed vectors -> LOCKED -> SEARCH, KEEPVEC holds off 960x540 decoy and retries vel_addr at +10 s
     gv_mvfg_invalid_gen(vgen);
     g_now += 20000u;
     gv_io_tick();
     ASSERT(gv_search_locked() == 0);
     ASSERT(log_seen("GVS LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)"));
     ASSERT(note_seen("LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)"));
-    ASSERT(g_scan_state == 1);   // immediately re-armed on transition to SEARCH!
-    ASSERT(!V.ok || V.addr != half_addr);
+    ASSERT(g_scan_state == 1);
+    ASSERT(!V.ok || V.addr != SIM_HALF_ADDR);
 
-    // At +5 s (< 10 s KEEPVEC retry), 960x540 decoy is still held back
     g_now += 5000000ull;
     mvfg_pick();
     ASSERT(!V.ok);
 
-    // At +10.5 s, KEEPVEC / gvcache retries vel_addr ahead of 960x540; 30 good checks -> SEARCH -> LOCKED again!
     g_now += 5500000ull;
     gv_io_tick();
-    ASSERT(V.ok && V.addr == vel_addr);
+    ASSERT(V.ok && V.addr == SIM_VEL_ADDR);
     ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1);
     for (int i = 0; i < 30; i++) gv_mvfg_good();
     log_clear();
@@ -630,18 +991,9 @@ int main(int argc, char **argv) {
     // =========================================================================
     // T3a: Velocity GIVE_UP keeps depth + 2.5 s cam-only scans; camera confirm -> LOCKED + free
     // =========================================================================
-    reset_runtime("CUSA05571", "01.00", "* min=1\n", NULL, "* shadow\n", gpu_stub);
+    reset_runtime("CUSA05571", "01.00", "* min=1\n", NULL, "* shadow\n");
     ASSERT(g_gvscan == 1 && g_scan_mbs == 0 && g_camcb == 1);
 
-    // Build a simple 1-call gameplay frame with depth + colour (0 velocity RTs)
-    uint32_t *cam_dcb = (uint32_t *)(arena + (2u << 20));
-    uint32_t cam_ndw = 0;
-    emit_depth(cam_dcb, &cam_ndw, z_addr);
-    emit_draws(cam_dcb, &cam_ndw, 130);
-    emit_cb0(cam_dcb, &cam_ndw, col_addr, 1920u, 1080u, 10u, 4u);
-    emit_draws(cam_dcb, &cam_ndw, 10);
-
-    // Run 1 gameplay scan so Z.ok == 1, then allocate GVCAM memory and seed 1 camera candidate
     g_scan_state = 1;
     {
         void *dcbs[1] = { cam_dcb };
@@ -651,24 +1003,22 @@ int main(int argc, char **argv) {
     }
     g_now += 10000u;
     gv_io_tick();
-    ASSERT(Z.ok == 1 && Z.addr == z_addr && P.scans == 1u);
+    ASSERT(Z.ok == 1 && Z.addr == SIM_Z_ADDR && P.scans == 1u);
     ASSERT(gvcam_ensure_mem() == 1 && g_gcm != NULL && g_gcg != NULL);
     GCAM.ncand = 1;
     GCAM.cand[0].used = 1;
 
-    // Trigger velocity time-limit GIVE_UP while cam_cb is still searching (!GCAM.trusted_any)
     g_scan_t_last = g_now;
     g_now += 65000000ull;
     gv_io_tick();
 
     ASSERT(g_mv_done == 1 && !V.ok);
-    ASSERT(g_scan_done == 0 && Z.ok == 1);          // depth & gvcam kept alive for camera!
+    ASSERT(g_scan_done == 0 && Z.ok == 1);
     ASSERT(g_cam_only_scan == 1 && gvcam_active() == 1 && g_gcm != NULL);
     ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 0);
-    ASSERT(gv_zfg_target(tdesc, &zaddr_out, &zbytes, &zrev_out, &zgen) == 0); // g_scan_mbs == 0
+    ASSERT(gv_zfg_target(tdesc, &zaddr_out, &zbytes, &zrev_out, &zgen) == 0);
     ASSERT(log_seen("keeping depth alive, cam-only scan every 2.5 s"));
 
-    // Verify 2.5 s cam-only scan cadence (not armed at +1.5 s, armed at +2.6 s with 10 ms walk budget)
     P.t_scan = g_now;
     g_scan_state = 0;
     g_now += 1500000ull;
@@ -681,7 +1031,6 @@ int main(int argc, char **argv) {
     ASSERT(R.pf.budget_us == GVS_CAM_WALK_US);
     R.begun = 0; g_scan_state = 0;
 
-    // Camera confirms -> transitions SEARCH -> LOCKED, stores gvcache, frees GVCAM after 4 flips!
     GCAM.emitted_any = 1;
     GCAM.last_emit_frame = R.frames;
     GCAM.trusted_any = 1;
@@ -709,7 +1058,7 @@ int main(int argc, char **argv) {
     // =========================================================================
     // T3b: Velocity GIVE_UP + cam_cb finds 0 camera CBs in 6 game scans -> full gv_scan stop
     // =========================================================================
-    reset_runtime("CUSA05571", "01.00", "* min=1\n", NULL, "* shadow\n", gpu_stub);
+    reset_runtime("CUSA05571", "01.00", "* min=1\n", NULL, "* shadow\n");
     g_scan_state = 1;
     {
         void *dcbs[1] = { cam_dcb };
@@ -741,10 +1090,36 @@ int main(int argc, char **argv) {
     ASSERT(log_seen("GVS gv_scan: the search is over"));
     printf("T3b velocity GIVE_UP + 6 zero-CB cam-only game scans -> deferred gv_scan stop + Z cleared: OK\n");
 
-    munmap(arena, arena_sz);
+    // =========================================================================
+    // T5: SEARCHMODE-b fixes (R1, R4, R5, R6, R3)
+    // =========================================================================
+    run_t5_r1(cam_dcb, cam_ndw);
+    printf("T5_R1 non-gv_scan CPU/time bound + slow 120 s / 10 ms fallback after give-up: OK\n");
+    run_t5_r4(calls, call_dw);
+    printf("T5_R4 mid-frame SEARCH -> LOCKED resets R.begun = 0: OK\n");
+    run_t5_r5(calls, call_dw);
+    printf("T5_R5 vc_retry_ready resets V.mem_addr = 0 and re-queries readability immediately: OK\n");
+    run_t5_r6(cam_dcb, cam_ndw);
+    printf("T5_R6 atomic gv_zfg_invalid + Z seqlock / Z.mem_addr reset (submit + IO race-free): OK\n");
+    run_t5_r3(cam_dcb, cam_ndw);
+    printf("T5_R3 camera-trusted LOCKED unlocks for rare 10 s slow depth rescan on Z loss and re-locks: OK\n");
+
+    free(cam_dcb);
+    free(dcb_pool);
     return 0;
 }
 """
+
+
+def cut_fn(src: str, head: str) -> str:
+    i = src.index(head)
+    j = src.index("{", i)
+    d = 0
+    for k in range(j, len(src)):
+        d += (src[k] == "{") - (src[k] == "}")
+        if d == 0:
+            return src[i:k + 1]
+    raise RuntimeError(f"cut_fn: {head}")
 
 
 def static_checks() -> None:
@@ -763,12 +1138,15 @@ def static_checks() -> None:
     assert "SEARCH -> LOCKED: scanners off (walk, gvp, pairs, profile, cam)" in gv_c
     assert "LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)" in gv_c
 
+    zinv = cut_fn(gv_c, "void gv_zfg_invalid(void)\n{")
+    assert "Z.lost++" not in zinv, "non-atomic Z.lost++ in gv_zfg_invalid"
+    assert "__atomic_compare_exchange" in zinv or "__atomic_exchange_n" in zinv, "non-atomic Z claim in gv_zfg_invalid"
+
     for fn in ("gv.c", "main.c", "gvcam.h", "pm4scan.c", "pm4scan.h"):
         b = (SRC / fn).read_bytes()
         bad = [i for i, x in enumerate(b) if x >= 128]
         assert not bad, f"{fn} has non-ASCII bytes at {bad[:5]}"
 
-    # Ensure gvcam.h and pm4scan.* are completely untouched vs 3299672 / a684a7e
     chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "3299672^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
@@ -778,32 +1156,73 @@ def static_checks() -> None:
         ).stdout.strip()
         assert d == "", f"forbidden camera/pm4scan diff vs 3299672: {d}"
 
-    print("T4 static: main.c !gv_search_locked() gates, transition logs, 7-bit ASCII, 0 gvcam.h/pm4scan.* diffs: OK")
+    print("T4 static: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, 7-bit ASCII, 0 gvcam.h/pm4scan.* diffs: OK")
+
+
+def build_driver():
+    OUT.mkdir(parents=True, exist_ok=True)
+    inc = OUT / "inc"
+    inc.mkdir(parents=True, exist_ok=True)
+    (inc / "Common.h").write_text(COMMON_H, encoding="utf-8")
+    c_file = OUT / "driver.c"
+    c_file.write_text(DRIVER_C, encoding="utf-8")
+
+    mode, cc, lli = find_toolchain()
+    if mode == "win_lli":
+        bc_file = OUT / "driver.bc"
+        subprocess.run(
+            [cc, "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w", "-DGV_FIT=1",
+             "-I", str(inc), "-I", str(SRC), "-I", str(ROOT / "overlay"),
+             "-emit-llvm", "-c", str(c_file), "-o", str(bc_file)],
+            check=True, timeout=40
+        )
+        return (mode, lli, bc_file)
+    bin_file = OUT / ("driver.exe" if os.name == "nt" else "driver")
+    pth = ["-DSM_PTHREAD=1", "-pthread"] if os.name != "nt" else []
+    subprocess.run(
+        [cc, "-O1", "-g", "-fno-builtin", "-w", "-DGV_FIT=1", *pth,
+         "-I", str(inc), "-I", str(SRC), "-I", str(ROOT / "overlay"),
+         str(c_file), "-o", str(bin_file)],
+        check=True, timeout=40
+    )
+    return (mode, None, bin_file)
+
+
+def invoke_driver(built, bb: pathlib.Path, subtest: str | None = None):
+    mode, lli, target = built
+    args = [str(bb)] + ([subtest] if subtest else [])
+    if mode == "win_lli":
+        return subprocess.run([lli, "--dlopen=msvcrt.dll", str(target), *args],
+                              capture_output=True, text=True, timeout=45)
+    return subprocess.run([str(target), *args], capture_output=True, text=True, timeout=45)
+
+
+def verify_base_fails() -> None:
+    built = build_driver()
+    passed = []
+    for sub in ("R1", "R4", "R5", "R6", "R3"):
+        bb = OUT / f"bb_{sub}"
+        bb.mkdir(parents=True, exist_ok=True)
+        r = invoke_driver(built, bb, sub)
+        if r.returncode == 0:
+            passed.append(sub)
+        else:
+            tail = (r.stdout or "").strip().splitlines()
+            why = tail[-1] if tail else f"rc={r.returncode}"
+            print(f"  95dda1a check {sub}: failed as expected ({why})")
+    assert not passed, f"Subtests unexpectedly passed on 95dda1a: {passed}"
+    print("verify_base_fails: ALL 5 subtests (R1, R4, R5, R6, R3) failed on 95dda1a as required")
 
 
 def main() -> None:
     try:
-        OUT.mkdir(parents=True, exist_ok=True)
-        inc = OUT / "inc"
-        inc.mkdir(parents=True, exist_ok=True)
-        (inc / "Common.h").write_text(COMMON_H, encoding="utf-8")
-        c_file = OUT / "driver.c"
-        bin_file = OUT / "driver"
-        c_file.write_text(DRIVER_C, encoding="utf-8")
-
-        cc = find_cc()
-        subprocess.run(
-            cc + [
-                "-O1", "-g", "-DGV_FIT=1",
-                "-I", str(inc), "-I", str(SRC), "-I", str(ROOT / "overlay"),
-                str(c_file), str(SRC / "gvfit.c"), str(SRC / "camcb.c"),
-                "-o", str(bin_file),
-            ],
-            check=True
-        )
+        if "--verify-base-fails" in sys.argv:
+            verify_base_fails()
+            return
+        built = build_driver()
         bb = OUT / "bb_probe"
         bb.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run([str(bin_file), str(bb)], capture_output=True, text=True)
+        r = invoke_driver(built, bb)
         if r.stdout:
             print(r.stdout, end="")
         if r.returncode != 0:
