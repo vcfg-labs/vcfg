@@ -116,6 +116,7 @@ static void cfg_read(gv_cfg_t *o)
 // CPU-readable / GPU-readable checks (sceKernelVirtualQuery + sceKernelQueryMemoryProtection, cached for one frame)
 #define PROT_CPU_READ 0x01
 #define PROT_GPU_READ 0x10
+#define MEM_WB_ONION  0x100
 // gvwalk: NP11 scan 1 walked 17065 dw in 4814 us (~280 ns per dword): the walk tries every pointer-looking pair of user
 // data as a descriptor table, an unmapped one cost a system call each time and was cached as 4 bytes only, so the
 // 64-entry round-robin cache thrashed. Now: VQ_FIND_NEXT (flags 1) also returns the gap up to the next mapping, cached
@@ -182,6 +183,11 @@ static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int32_t need)
                     !(!vq.isDirectMemory && !vq.isFlexibleMemory &&
                       strncmp(vq.name, "anon:", 5) == 0 && !(vq.unk04 & PROT_GPU_READ)))
                    ? (int32_t)vq.unk04 : 0;
+#if defined(__PS4__) || defined(__OPENORBIS__) || defined(GV_VQ_HAS_MEMTYPE)
+            if (prot && (!vq.isDirectMemory || vq.unk05 == 0)) prot |= 0x100 /*MEM_WB_ONION*/;
+#else
+            if (prot && !vq.isDirectMemory) prot |= 0x100 /*MEM_WB_ONION*/;
+#endif
         } else if ((tq = sceKernelGetProcessTime(), vr = sceKernelQueryMemoryProtection((void *)cur, &s, &en, &prot),
                     g_mq_us += sceKernelGetProcessTime() - tq, vr != 0) ||
                    (uintptr_t)s > cur || (uintptr_t)en <= cur) {

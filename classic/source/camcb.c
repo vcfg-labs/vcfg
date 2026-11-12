@@ -607,11 +607,13 @@ static float cam_bilerp(const float *img, uint32_t w, uint32_t h, float x, float
 static float cam_patch_sad_int(const float *y0, const float *y1, uint32_t w,
                                int cx, int cy, int ix, int iy)
 {
+    const float *r1 = y1 + (uint32_t)(cy - 2) * w + (uint32_t)(cx - 2);
+    const float *r0 = y0 + (uint32_t)(cy + iy - 2) * w + (uint32_t)(cx + ix - 2);
     float s = 0.0f;
-    for (int oy = -2; oy <= 2; oy++) {
-        const float *r1 = y1 + (uint32_t)(cy + oy) * w + (uint32_t)(cx - 2);
-        const float *r0 = y0 + (uint32_t)(cy + iy + oy) * w + (uint32_t)(cx + ix - 2);
-        for (int k = 0; k < 5; k++) s += cam_fabsf(r1[k] - r0[k]);
+    for (int oy = 0; oy < 5; oy++, r1 += w, r0 += w) {
+        s += __builtin_fabsf(r1[0] - r0[0]) + __builtin_fabsf(r1[1] - r0[1]) +
+             __builtin_fabsf(r1[2] - r0[2]) + __builtin_fabsf(r1[3] - r0[3]) +
+             __builtin_fabsf(r1[4] - r0[4]);
     }
     return s * (1.0f / 25.0f);
 }
@@ -619,12 +621,34 @@ static float cam_patch_sad_int(const float *y0, const float *y1, uint32_t w,
 static float cam_patch_sad(const float *y0, const float *y1, uint32_t w, uint32_t h,
                            int cx, int cy, float dx, float dy)
 {
+    // Precompute bilinear weights once per 5x5 patch and unroll X taps so -O0 PS4 builds emit 0 inner calls
+    float sx = (float)(cx - 2) + dx, sy = (float)(cy - 2) + dy;
+    if (sx >= 0.0f && sy >= 0.0f) {
+        uint32_t ix = (uint32_t)sx, iy = (uint32_t)sy;
+        if (ix + 5u < w && iy + 5u < h) {
+            float fx = sx - (float)ix, fy = sy - (float)iy;
+            float w00 = (1.0f - fx) * (1.0f - fy), w10 = fx * (1.0f - fy);
+            float w01 = (1.0f - fx) * fy,          w11 = fx * fy;
+            const float *r1 = y1 + (uint32_t)(cy - 2) * w + (uint32_t)(cx - 2);
+            const float *r0 = y0 + iy * w + ix;
+            float s = 0.0f;
+            for (int oy = 0; oy < 5; oy++, r1 += w, r0 += w) {
+                const float *rn = r0 + w;
+                s += __builtin_fabsf(r1[0] - (r0[0] * w00 + r0[1] * w10 + rn[0] * w01 + rn[1] * w11)) +
+                     __builtin_fabsf(r1[1] - (r0[1] * w00 + r0[2] * w10 + rn[1] * w01 + rn[2] * w11)) +
+                     __builtin_fabsf(r1[2] - (r0[2] * w00 + r0[3] * w10 + rn[2] * w01 + rn[3] * w11)) +
+                     __builtin_fabsf(r1[3] - (r0[3] * w00 + r0[4] * w10 + rn[3] * w01 + rn[4] * w11)) +
+                     __builtin_fabsf(r1[4] - (r0[4] * w00 + r0[5] * w10 + rn[4] * w01 + rn[5] * w11));
+            }
+            return s * (1.0f / 25.0f);
+        }
+    }
     float s = 0.0f;
     for (int oy = -2; oy <= 2; oy++) {
         for (int ox = -2; ox <= 2; ox++) {
             float a = y1[(uint32_t)(cy + oy) * w + (uint32_t)(cx + ox)];
             float b = cam_bilerp(y0, w, h, (float)(cx + ox) + dx, (float)(cy + oy) + dy);
-            s += cam_fabsf(a - b);
+            s += __builtin_fabsf(a - b);
         }
     }
     return s * (1.0f / 25.0f);
@@ -706,7 +730,7 @@ void cam_eval_grid(const cam_hom_t *hom,
     uint32_t margin_y = gh >= 20u ? (gh / 10u) : 2u;
     if (margin_x < 3u) margin_x = 3u;
     if (margin_y < 3u) margin_y = 3u;
-    uint32_t stride_xy = (gw * gh > 4800u || (!ref_vx && gw * gh >= 2400u)) ? 2u : 1u;
+    uint32_t stride_xy = (!ref_vx && gw * gh > 16000u) ? 4u : ((gw * gh > 4800u || (!ref_vx && gw * gh >= 2400u)) ? 2u : 1u);
 
     double sum_s0 = 0.0, sum_sv = 0.0, sum_sref = 0.0, sum_mag = 0.0;
     uint32_t n_tex = 0, n_mov = 0, n_match = 0;
