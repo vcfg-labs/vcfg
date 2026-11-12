@@ -48,18 +48,36 @@ DECIDE = r"""
 #define MB 0x100000ull
 static const uint64_t GRP[NP_NG] = { CV_WEIGHT_OFFSET, CV_HISTORY_OFFSET - CV_WEIGHT_OFFSET, CV_CODE_OFFSET - CV_HISTORY_OFFSET,
                                      CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, CV_POOL_BYTES - CV_DEPTH_A_OFFSET };
-/* canvas_np_choose without the kernel: np_fit, then (poolbig) np_fit_scan */
-static int decide(const NpPlan *p, const NpFitIn *in, uint64_t size, uint64_t one, uint64_t *at)
+/* canvas_np_choose without the kernel: np_fit, then (poolbig) np_fit_scan + the claim against the pool tail */
+static int decide(const NpPlan *p, const NpFitIn *in, uint64_t va, uint64_t size, uint64_t one, uint64_t *at, int *a2m)
 {
     int f = np_fit(p, in);
-    *at = 0;
+    *at = 0; *a2m = 0;
 #ifdef NP_SCAN_MARGIN
-    if (f == NP_FIT_NONE) { f = np_fit_scan(p, in, size, one); if (f == NP_FIT_SCAN) *at = np_scan_at(p, size, one); }
+    if (f == NP_FIT_NONE) {
+        f = np_fit_scan(p, in, va, size, one);
+        if (f == NP_FIT_SCAN) {
+            *at = np_scan_at(p, va, size, one, a2m);
+            if (!np_scan_claim(*at + np_scan_bytes(one))) { f = NP_FIT_NONE; *at = 0; }
+        }
+    }
 #else
-    (void)size; (void)one;
+    (void)va; (void)size; (void)one;
 #endif
     return f;
 }
+#ifdef NP_SCAN_MARGIN
+/* io thread: the tail given to gv_pairs_set_pool (pairs grids at its start, cam_cb grids at start + gvp_resv, both only
+   inside [tva, tva + tsz): gvpairs.h:736, gvcam.h:224): never over the groups, never over the scanout */
+static int tail_ok(const NpPlan *p, uint64_t va, uint64_t size, uint64_t at, uint64_t sb)
+{
+    uint64_t tva = 0, tsz = 0, from = np_tail_from(p->used);
+    if (!pp_pool_tail(va, size, from, &tva, &tsz)) return 1;
+    int ok = tva >= va + p->used && tva + tsz <= va + size && !(tva & 0xFFFFull);
+    if (at) ok &= tva >= va + at + sb || tva + tsz <= va + at;
+    return ok;
+}
+#endif
 static void fill(NpFitIn *in, uint64_t dm64, uint64_t dmbig, uint64_t flex, int res)
 {
     memset(in, 0, sizeof(*in));
@@ -77,12 +95,15 @@ int main(void)
         { "CUSA10249", 0x20051c000ull, 0x800000, 0x800000, 0x500000, 0 } };
     const uint64_t one = 0x7f8000;   /* safe_surface_stride of the 1080p titles (trace: scanout 0x7f8000) */
     for (int i = 0; i < 5; i++) {
-        NpPlan p; NpFitIn in; uint64_t at;
+        NpPlan p; NpFitIn in; uint64_t at; int a2m = 0;
+#ifdef NP_SCAN_MARGIN
+        g_np_tail_st = 0; g_np_scan_end = 0;
+#endif
         np_plan_at(&p, C[i].va, 32 * MB, GRP);
         fill(&in, C[i].dm64, C[i].dmbig, C[i].flex, C[i].res);
-        int f = decide(&p, &in, 32 * MB, one, &at);
-        printf("CASE %s mask 0x%x used 0x%llx fit %d at 0x%llx\n", C[i].t, p.mask, (unsigned long long)p.used, f,
-               (unsigned long long)at);
+        int f = decide(&p, &in, C[i].va, 32 * MB, one, &at, &a2m);
+        printf("CASE %s mask 0x%x used 0x%llx fit %d at 0x%llx (va 0x%llx, 2 MB aligned %d)\n", C[i].t, p.mask,
+               (unsigned long long)p.used, f, (unsigned long long)at, (unsigned long long)(C[i].va + at), a2m);
         if (i < 4) { ASSERT(p.mask == NP_ALL); ASSERT(f == NP_FIT_ALL); ASSERT(at == 0); }
         else {
             ASSERT(p.mask == NP_ALL); ASSERT(p.used == 0x4000 + CV_POOL_BYTES);   /* the trace: 24854528 bytes placed */
@@ -90,6 +111,25 @@ int main(void)
             ASSERT(f == 4);                                                  /* NP_FIT_SCAN */
             ASSERT(at >= p.used); ASSERT(((C[i].va + at) & 0xFFFFull) == 0); ASSERT(at + 0x800000 <= 32 * MB);
             for (int g = 0; g < NP_NG; g++) ASSERT(p.off[g] + p.bytes[g] <= at);
+#ifdef NP_SCAN_MARGIN
+            /* 0x20051c000 + 0x17b4000 = 0x201cd0000 -> 2 MB grid 0x201e00000, + 8 MB = 0x202600000 > view end
+               0x20251c000: no 2 MB room, 64 KB placement at 0x201cd0000 */
+            ASSERT(a2m == 0 && C[i].va + at == 0x201cd0000ull);
+            ASSERT(tail_ok(&p, C[i].va, 32 * MB, at, np_scan_bytes(one)));
+            uint64_t tva = 0, tsz = 0;
+            ASSERT(pp_pool_tail(C[i].va, 32 * MB, np_tail_from(p.used), &tva, &tsz));
+            printf("  tail after the scanout: 0x%llx, 0x%llx bytes\n", (unsigned long long)tva, (unsigned long long)tsz);
+            ASSERT(tva == 0x2024d0000ull && tsz == 0x4c000ull);
+            /* tail first (io thread before frame 120): no scanout into the pool */
+            g_np_tail_st = 0; ASSERT(np_tail_from(p.used) == p.used);
+            uint64_t at2; int a;
+            ASSERT(decide(&p, &in, C[i].va, 32 * MB, one, &at2, &a) == NP_FIT_NONE && at2 == 0);
+            /* a view with 2 MB room after the groups: the scanout 2 MB-aligned */
+            NpPlan q; g_np_tail_st = 0; np_plan_at(&q, 0x200000000ull, 32 * MB, GRP);
+            ASSERT(decide(&q, &in, 0x200000000ull, 32 * MB, one, &at2, &a) == 4 && a == 1 &&
+                   ((0x200000000ull + at2) & 0x1FFFFFull) == 0 && at2 >= q.used);
+            ASSERT(tail_ok(&q, 0x200000000ull, 32 * MB, at2, np_scan_bytes(one)));
+#endif
         }
     }
 #ifdef NP_SCAN_MARGIN
@@ -102,16 +142,18 @@ int main(void)
     for (int s = 0; s < 7; s++) for (int v = 0; v < 4; v++) for (int a = 0; a < 9; a++) for (int b = 0; b < 9; b++)
     for (int x = 0; x < 3; x++) for (int r = 0; r < 2; r++) for (int o = 0; o < 3; o++) {
         uint64_t ones[3] = { 0x7f8000, 0x800000, 0x3fc000 };
-        NpPlan p; NpFitIn in; uint64_t at;
+        NpPlan p; NpFitIn in; uint64_t at; int a2m;
+        g_np_tail_st = 0; g_np_scan_end = 0;
         np_plan_at(&p, vas[v], sizes[s], GRP);
         fill(&in, dms[a], dms[b], flexs[x], r);
-        int old = np_fit(&p, &in), f = decide(&p, &in, sizes[s], ones[o], &at);
+        int old = np_fit(&p, &in), f = decide(&p, &in, vas[v], sizes[s], ones[o], &at, &a2m);
+        ASSERT(tail_ok(&p, vas[v], sizes[s], at, f == NP_FIT_SCAN ? np_scan_bytes(ones[o]) : 0));
         n++;
         if (old != NP_FIT_NONE) { ASSERT(f == old); ASSERT(at == 0); continue; }
         if (f == NP_FIT_NONE) continue;
         nscan++;
         ASSERT(f == NP_FIT_SCAN); ASSERT(p.mask == NP_ALL); ASSERT(!r); ASSERT(dms[a] >= 0x40000 + 0x400000);
-        ASSERT(((vas[v] + at) & 0xFFFFull) == 0); ASSERT(at >= p.used);
+        ASSERT(((vas[v] + at) & (a2m ? 0x1FFFFFull : 0xFFFFull)) == 0); ASSERT(at >= p.used);
         ASSERT(at + ((ones[o] + 0xFFFF) & ~0xFFFFull) <= sizes[s]);
     }
     printf("grid: %ld inputs, %ld NP_FIT_SCAN, the rest as np_fit\n", n, nscan);
@@ -123,12 +165,17 @@ int main(void)
 """
 
 
+def pp_tail_src():
+    pp = (tn.SRC / "profile_pairs.c").read_text(encoding="utf-8")
+    return "static " + tn.between(pp, "int pp_pool_tail(", "\n}\n") + "\n}\n"
+
+
 def run_decision(rev):
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     llvm = pathlib.Path(cfg["llvm_bin"])
     out = pathlib.Path(tempfile.mkdtemp(prefix="poolbig_test_"))
     src = out / "t.c"
-    src.write_text(tn.PRELUDE + tn.PH_SHADER_H.replace("#pragma once", "") + tn.PH_CORE + tn.CV_DEFS + np_core_at(rev) + DECIDE,
+    src.write_text(tn.PRELUDE + tn.PH_SHADER_H.replace("#pragma once", "") + tn.PH_CORE + tn.CV_DEFS + pp_tail_src() + np_core_at(rev) + DECIDE,
                    encoding="utf-8")
     bc = out / "t.bc"
     subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-Wall", "-Wextra", "-Werror",
@@ -156,7 +203,17 @@ def static_checks():
     assert "int og = g_np_mem ? 0 : safe_one_group(" in act, "no one-group re-registration of the game's buffers"
     ref = tn.between(act, "if (r1 < 0 && g_np_mem) {", 'if (r1 < 0) { g_attr = game_attr; canvas_lite_drop(); safe_refuse("REGISTER FAILED")')
     assert 'ladder_memo_classic_step4("CANVAS LOWMEM")' in ref and 'safe_refuse("CANVAS LOWMEM")' in ref
-    assert "np_scan_refused_write(r1);" in ref
+    assert "int glob = np_scan_refused_write(r1);" in ref
+    wr = tn.between(m, "static int np_scan_refused_write(int32_t rc)", "\n}\n")
+    assert "int glob = rc == NP_SCAN_RC_MEMTYPE;" in wr and "#define NP_SCAN_RC_MEMTYPE ((int32_t)0x80290013)" in m, \
+        "the global marker only for the memory-type refusal"
+    assert "if (r1 >= 0 && g_np_mem)" in act and "ACCEPTED by VideoOut" in act, "a success line after RegisterBuffers"
+    assert "memset(" not in blk, "no CPU clear of the pool scanout on the flip thread"
+    assert 'vcfg_in_family(g_title_id, "CUSA02299")' in choose, "no pool scanout on one-group titles"
+    assert "np_scan_claim(" in choose
+    io = m[m.find("motion pairs: the netpool's free tail"):]
+    io = io[:io.find("gv_io_tick();")]
+    assert "uint64_t from = np_tail_from(npl->used);" in io and "pp_pool_tail(nva, nsz, from," in io, "the tail after the scanout"
     assert m.count("g_mbuf_state == 1 && g_pre_mem == NULL && !g_np_mem") == 1
     assert m.count("g_mbuf_state == 1 && !g_pre_mem && !g_np_mem") == 1
     drop = tn.between(m, "static void canvas_np_drop(void)", "#endif")

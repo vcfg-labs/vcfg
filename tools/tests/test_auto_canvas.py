@@ -728,11 +728,12 @@ int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int pr
 // VideoOut stubs
 static uint32_t g_vo_slots = 1u;
 static int g_sim_vo_refuse_pool = 0;               // poolbig: 1 = VideoOut refuses a buffer inside the sim pool
+static int32_t g_sim_vo_refuse_rc = (int32_t)0x80290013;   // with this code (0x80290013: the memory type)
 static uint64_t g_sim_pool_lo = 0, g_sim_pool_hi = 0;
 static int32_t raw_sceVideoOutRegisterBuffers(int32_t h, int32_t s, void *const *a, int32_t n, const VoAttr *attr) {{
     (void)h; (void)s; (void)a; (void)n; (void)attr;
     if (g_sim_vo_refuse_pool && a && n > 0 && (uint64_t)(uintptr_t)a[0] >= g_sim_pool_lo &&
-        (uint64_t)(uintptr_t)a[0] < g_sim_pool_hi) return (int32_t)0x80290013;
+        (uint64_t)(uintptr_t)a[0] < g_sim_pool_hi) return g_sim_vo_refuse_rc;
     for (int sl = 0; sl < 4; sl++) if (!(g_vo_slots & (1u << sl))) {{ g_vo_slots |= 1u << sl; return sl; }}
     return -1;
 }}
@@ -979,7 +980,7 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
     g_vq_on = 0; g_runtime_2buf = 0; g_pcopy_avail = 0; g_pcopy_on = 0; g_pcopy_k = 2; g_nmid = 0;
     cv_ctl = NULL; cv_ctl_phys = 0; g_cv_flex = NULL; g_cv_lite = 0; g_cv_720 = 0;
     g_cv_np = 0; g_cv_np_staged = 0; g_np_work = 0; g_cv_hist = NULL; g_cv_hist_sz = 0; g_cv_hist_phys = 0;
-    g_cv_np_scan = 0; g_np_mem = 0;   // poolbig
+    g_cv_np_scan = 0; g_np_mem = 0; g_np_tail_st = 0; g_np_scan_end = 0;   // poolbig
     g_np_inst_done = 0; g_np_inst_forced = 0; g_np_started_once = 0;
     g_np_hold_t0 = 0; g_np_hold_over = 0; g_np_deferred = 0;
     g_auto_canvas = 0; g_auto_10bit_used = 0;
@@ -1601,6 +1602,19 @@ int main(int argc, char **argv) {{
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
         ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
+
+        // 5a-2t (poolbig review #4): another refusal code is this title's own: per-title marker, no global marker
+        vfs_clear();
+        g_sim_vo_refuse_rc = (int32_t)0x80290001;
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        passes = run_frame120_flow();
+        ASSERT(passes == 1 && g_safe_active == 0 && g_np_mem == 0);
+        ASSERT(vfs_get("/data/bb_probe/netpool_scan.refused") == NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool_scan-CUSA10249.refused") != NULL);
+        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0);
+        g_sim_vo_refuse_rc = (int32_t)0x80290013;
         g_sim_vo_refuse_pool = 0;
 
         // 5a-2 (F1 + F2 + F4): CUSA10249 Base PS4 WITH pool present (np_mode == 1), VideoOut known to refuse the pool
