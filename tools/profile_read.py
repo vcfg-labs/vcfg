@@ -12,6 +12,9 @@ records: REPORT_PAIRS.txt) and the full-resolution scenes of pairs_full (/data/b
   python tools/profile_read.py PROFILE.bin --pairs DIR     v2: each motion pair as DIR/pair<i>.npz + colour / depth
                                                            previews (PPM / PGM, 160 x 90 grid)
   python tools/profile_read.py PROFILE.bin --camera        camera ViewProj per round (tools/camfind.py): yaw / pitch / FOV
+  python tools/profile_read.py PROFILE.bin --replay R --taa   + the TAA resolve pass detector (pm4_taa_*) over the whole
+                                                           walk: every signature event, the confirmed one (IBs and tables
+                                                           of round R only: ring IBs of other rounds hold other commands)
   python tools/profile_read.py PROFILE.bin --fit-mv        v2: fit the decode of every velocity candidate over the pairs
                                                            (tools/mvfit.py) and print the gv_wide / gvcache line
   python tools/profile_read.py pairs-<CUSA>-<ver>.bin [--scenes DIR]   pairs_full scenes: summary [+ DIR/scene<i>_{0,1}.ppm
@@ -228,7 +231,7 @@ def round_entries(pr: dict, rnd: int) -> list[dict]:
     return [pick[k] for k in sorted(pick)]
 
 
-def replay_file(pr: dict, rnd: int, out: pathlib.Path) -> int:
+def replay_file(pr: dict, rnd: int, out: pathlib.Path, own: bool = False) -> int:
     """chunks of round rnd (+ IB / table chunks of any round when missing) and the DCB entry order -> replay blob"""
     # DCB entries of the round, one per (call, entry) record; never stored in mem[addr] (ring VAs repeat per frame)
     ents = round_entries(pr, rnd)
@@ -237,6 +240,8 @@ def replay_file(pr: dict, rnd: int, out: pathlib.Path) -> int:
     for c in sorted(pr["chunks"], key=lambda c: c["round"] != rnd):
         if c["kind"] in (1, 2):
             a, d = c["addr"], c["data"]
+            if own and c["round"] != rnd:
+                continue
             if a not in mem or len(d) > len(mem[a]):
                 mem[a] = d
     # 64 KB aligned regions for VirtualAlloc across both mem (IBs / tables) and all DCB entry spans
@@ -371,6 +376,22 @@ int main(int argc, char **argv)
 """
 
 
+TAA_PRINT_C = r"""
+static void taa_print(pm4_frame_t *f)
+{
+    int b = pm4_taa_finalize(f);
+    printf("TAA records %u (dropped %u), confirmed best %d\n", f->ntaa, f->taa_drop, b);
+    for (uint32_t i = 0; i < f->ntaa; i++) {
+        const pm4_taa_t *a = &f->taa[i];
+        printf("  %s ev %u %s vel=%010llx %s %ux%u hist=%010llx/%u %010llx/%u depth=%010llx cur=%010llx hits %u\n",
+               a->ok ? "TAA " : "cand", a->ev, a->cs ? "CS" : "PS", (unsigned long long)a->vel,
+               a->vel_fmt == 5 ? "16_16" : "32_32", a->vel_w, a->vel_h, (unsigned long long)a->hist[0], a->how[0],
+               (unsigned long long)a->hist[1], a->how[1], (unsigned long long)a->depth, (unsigned long long)a->cur, a->hits);
+    }
+}
+"""
+
+
 POSIX_REPLAY_SHIM = r"""
 #include <sys/mman.h>
 static void *VirtualAlloc(void *addr, size_t sz, unsigned long type, unsigned long prot)
@@ -382,17 +403,21 @@ static void *VirtualAlloc(void *addr, size_t sz, unsigned long type, unsigned lo
 """
 
 
-def replay(pr: dict, rnd: int, budget: int, out_dir: pathlib.Path | None = None) -> str:
+def replay(pr: dict, rnd: int, budget: int, out_dir: pathlib.Path | None = None, taa: bool = False) -> str:
     import shutil
     cfg_path = ROOT / "config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
     llvm = pathlib.Path(cfg["llvm_bin"]) if "llvm_bin" in cfg else None
     out = out_dir if out_dir is not None else (ROOT / "build" / "profile_replay")
     out.mkdir(parents=True, exist_ok=True)
-    n = replay_file(pr, rnd, out / "replay.bin")
+    n = replay_file(pr, rnd, out / "replay.bin", own=taa)
     if not n:
         raise SystemExit(f"round {rnd}: no DCB entries")
-    code = REPLAY_C.replace("atoi(argv[2])", "strtoul(argv[2], 0, 10)").replace(
+    code = REPLAY_C if not taa else REPLAY_C.replace("    walk(&f);\n    printf(\"whole walk:\\n\");\n    table(&f);\n",
+                                                     "    f.taa_on = 1;\n    walk(&f);\n    printf(\"whole walk:\\n\");\n"
+                                                     "    table(&f);\n    taa_print(&f);\n    f.taa_on = 0;\n").replace(
+        "int main(int argc, char **argv)", TAA_PRINT_C + "int main(int argc, char **argv)")
+    code = code.replace("atoi(argv[2])", "strtoul(argv[2], 0, 10)").replace(
         "extern void exit(int);", "extern void exit(int);\nextern unsigned long strtoul(const char *, char **, int);")
     src = out / "replay.c"
     if sys.platform == "win32" and llvm is not None and (llvm / "clang.exe").exists():
@@ -429,6 +454,7 @@ def main() -> None:
     ap.add_argument("--fit-mv", action="store_true")
     ap.add_argument("--with-pairs", help="pairs-<CUSA>-<ver>.bin: reference flow of --fit-mv from its full scenes")
     ap.add_argument("--scenes")
+    ap.add_argument("--taa", action="store_true", help="with --replay: the TAA resolve pass detector")
     ap.add_argument("--camera", action="store_true", help="ViewProj per round from tables / constant buffers (camfind.py)")
     a = ap.parse_args()
     pr = parse(pathlib.Path(a.profile))
@@ -463,7 +489,7 @@ def main() -> None:
     if a.replay is not None:
         rnd = best_round(pr) if a.replay < 0 else a.replay
         print(f"--- replay of round {rnd}")
-        sys.stdout.write(replay(pr, rnd, a.pieces))
+        sys.stdout.write(replay(pr, rnd, a.pieces, taa=a.taa))
 
 
 if __name__ == "__main__":

@@ -187,6 +187,25 @@ enum { PM4_FULL = 1, PM4_TRACK = 2 };
 enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3, PM4_ABORT_UNREADABLE = 4,
        PM4_ABORT_RESYNC = 5 };   // RESYNC: resumed walk, the frame no longer has the pass of the cursor (rs_mismatch)
 
+// ---- TAA resolve pass detector (gv_taa; gv.c sets taa_on only during the velocity SEARCH, 0 = no work at all) ----
+// A draw / dispatch whose user data and descriptor tables hold, among the screen-size 2D T#s: a 2-channel float
+// texture (16_16 / 32_32 FLOAT = the velocity buffer), a depth texture (32 FLOAT), and >= 2 colour textures of which
+// one is the history (not written yet this frame and written later in it = copied for the next frame; or the PS writes
+// the same format elsewhere = ping-pong; or a CS binds two not-yet-written colour textures of one descriptor = in/out
+// pair). A PS must write 1..2 colour targets and no depth (a G-buffer draw reads its material tables, not a history).
+// The reads are what the tables hold, not what the shader samples: the confirm-by-content still decides.
+#define PM4_MAX_TAA    8u     // signature events kept per scan frame (distinct velocity / history pairs)
+#define PM4_TAA_EVT    12u    // screen-size T#s remembered per event
+typedef struct { uint64_t base; uint16_t dfmt, nfmt, w, h; } pm4_taa_tex_t;
+typedef struct {
+    uint64_t vel, depth, cur;   // velocity T# (2-channel float), depth T#, a colour read already written this frame
+    uint64_t hist[2];           // history candidates (0 none)
+    uint8_t  how[2];            // 1 written later this frame (pending until pm4_taa_finalize), 2 PS ping-pong, 3 CS pair
+    uint8_t  cs, ok;            // ok: some history confirmed (pm4_taa_finalize); hist[ok - 1] is the one
+    uint16_t vel_fmt, vel_num, vel_w, vel_h;
+    uint32_t ev, ev_d, hits;    // first event (draws + dispatches), draws before it, events with this velocity / history
+} pm4_taa_t;
+
 #define PM4_MAX_ZOP    32u
 #define PM4_MAX_CSCOPY 16u
 typedef struct { uint64_t base; uint32_t pitch, fmt, ndec; uint8_t has_c, end_c; } pm4_zop_t;
@@ -292,6 +311,11 @@ typedef struct {
     // CAMFIX (pm4_rank): the depth target the camera bindings are ranked against (the display-shaped depth with the most
     // z-draws: the geometry pass), and the descriptor + ordinal gvcam anchors its watch to. cam_main_ok 0 = none.
     int cam_main_ok; uint64_t cam_main_base; pm4_desc_t cam_main_desc; uint32_t cam_main_ord, cam_main_zdraws;
+    // ---- TAA resolve pass detector (see pm4_taa_t). Configuration: taa_on, taa_sw / taa_sh (display size, 0 = 1920 x
+    // 1080), kept by pm4_frame_begin. taa_in / taa_ev: the T#s of the event being scanned; taa: this frame's records ----
+    uint32_t taa_on, taa_sw, taa_sh, taa_in, taa_nev, ntaa, taa_drop;
+    pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
+    pm4_taa_t taa[PM4_MAX_TAA];
 } pm4_frame_t;
 
 void pm4_frame_begin(pm4_frame_t *f);
@@ -384,6 +408,9 @@ void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur);
 int pm4_resume_step(pm4_resume_t *rs, pm4_frame_t *cur, pm4_frame_t *acc);
 // rank the table: sets rt[i].score for velocity (colour) and depth candidates, screen = display size
 void pm4_rank(pm4_frame_t *f, uint32_t screen_w, uint32_t screen_h);
+// TAA detector: confirm the 'written later' histories against the frame's targets (after the walk / the merge of the
+// pieces); returns the index of the best confirmed record (the velocity with the most confirmed events, then the largest) or -1
+int pm4_taa_finalize(pm4_frame_t *f);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);
 const char *pm4_num_name(uint32_t num);
 int pm4_desc_eq(const pm4_desc_t *a, const pm4_desc_t *b);

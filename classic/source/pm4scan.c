@@ -69,6 +69,11 @@ static void save_cs(const pm4_frame_t *f, pm4_csregs_t *o)
     o->known = f->cs_seen;
 }
 
+// TAA detector: per-frame summary of descriptor tables (taa_table)
+#define TAA_TC_N   256u
+#define TAA_TC_TEX 4u
+typedef struct { uint64_t p; uint32_t n; pm4_taa_tex_t tex[TAA_TC_TEX]; } taa_tc_t;
+static taa_tc_t taa_tc[TAA_TC_N];
 void pm4_frame_begin(pm4_frame_t *f)
 {
     // keep configuration and the register shadow, clear the per-frame part
@@ -96,6 +101,8 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->ord_n = 0;
     f->nzop = 0; f->ncscopy = 0;
     f->ncam_cb = 0; f->ncam_z = 0; f->ncam_tbl = 0; f->watch_done = 0;
+    f->taa_in = f->taa_nev = f->ntaa = f->taa_drop = 0;
+    if (f->taa_on) memset(taa_tc, 0, sizeof(taa_tc));
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
         f->cam_watch[w].found = 0;
         f->cam_watch[w].resolved_base = 0;
@@ -317,6 +324,183 @@ static void track_alias(pm4_frame_t *f, uint64_t b, uint64_t s)
 
 // Check if a T# descriptor is a single-mip 2D velocity or depth surface that can be discovered directly from
 // shader user data (e.g., compute-written velocity buffers or surfaces bound without a prior CB/DB draw).
+// ---- TAA resolve pass detector (pm4scan.h, pm4_taa_t). Only with f->taa_on (gv.c: velocity SEARCH): the T#s an event
+// binds are classified while its user data / tables are scanned (taa_note, from tsharp_match), the event itself is
+// judged once they are all in (taa_event), the 'written later' histories at the end of the frame (pm4_taa_finalize) ----
+#define TAA_VEL   1u
+#define TAA_DEPTH 2u
+#define TAA_COLOR 3u
+static uint32_t taa_class(uint32_t dfmt, uint32_t nfmt)
+{
+    if ((dfmt == 5u || dfmt == 11u) && nfmt == 7u) return TAA_VEL;          // 16_16 / 32_32 FLOAT
+    if ((dfmt == 4u || dfmt == 22u) && nfmt == 7u) return TAA_DEPTH;        // 32 FLOAT (Z32F read as a texture)
+    if (dfmt == 12u || dfmt == 10u || dfmt == 6u || dfmt == 7u || dfmt == 9u || dfmt == 13u || dfmt == 14u)
+        return TAA_COLOR;                                                  // RGBA16, RGBA8, R11G11B10, RGB10A2, RGBA32
+    return 0u;
+}
+static void taa_note(pm4_frame_t *f, const uint32_t *t, uint64_t base)
+{
+    if ((t[3] >> 28) != 9u) return;                                        // 2D only
+    uint32_t dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
+    if (!taa_class(dfmt, nfmt)) return;
+    uint32_t w = (t[2] & 0x3FFFu) + 1u, h = ((t[2] >> 14) & 0x3FFFu) + 1u;
+    uint32_t sw = f->taa_sw ? f->taa_sw : 1920u, sh = f->taa_sh ? f->taa_sh : 1080u;
+    if (w * 2u < sw || h * 2u < sh || w > 2u * sw || h > 2u * sh) return;   // 1/2 .. 2 x the display
+    for (uint32_t i = 0; i < f->taa_nev; i++) if (f->taa_ev[i].base == base) return;
+    if (f->taa_nev >= PM4_TAA_EVT) return;
+    pm4_taa_tex_t *x = &f->taa_ev[f->taa_nev++];
+    x->base = base; x->dfmt = (uint16_t)dfmt; x->nfmt = (uint16_t)nfmt; x->w = (uint16_t)w; x->h = (uint16_t)h;
+}
+static int taa_written(const pm4_frame_t *f, uint64_t b)   // a CB / DB write of it was walked already this frame
+{
+    for (uint32_t i = 0; i < f->nrt; i++)
+        if (f->rt[i].base == b && (f->rt[i].wdraws || f->rt[i].wzdraws)) return 1;
+    return 0;
+}
+// Descriptor tables of the event: the scanner reads a table once per frame (tbl_seen) and stops reading new ones when
+// its set is full (~230 tables: the late post-process passes of CUSA13323 are never read), so the detector keeps its
+// own summary per table (the screen-size T#s of the table and of the tables its first 16 slots point to), read once
+// per frame and replayed for every event that binds it. Only post-process events read it (a CS, or a draw writing 1..2
+// colour targets and no depth). Module-global (one walking frame with taa_on at a time: gv.c's scan frame).
+static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb);
+static void taa_tex_add(pm4_frame_t *f, taa_tc_t *e, const uint32_t *t)
+{
+    uint32_t type = t[3] >> 28, dfmt = (t[1] >> 20) & 0x3Fu;
+    if (type != 9u || !dfmt) return;
+    uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
+    if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
+    uint32_t n0 = f->taa_nev;
+    taa_note(f, t, base);
+    if (e && f->taa_nev > n0 && e->n < TAA_TC_TEX) e->tex[e->n++] = f->taa_ev[f->taa_nev - 1u];
+    else if (e && f->taa_nev == n0 && e->n < TAA_TC_TEX) {   // already noted by this event: still part of the table
+        for (uint32_t i = 0; i < f->taa_nev; i++)
+            if (f->taa_ev[i].base == base) {
+                int dup = 0;
+                for (uint32_t k = 0; k < e->n; k++) dup |= e->tex[k].base == base;
+                if (!dup) e->tex[e->n++] = f->taa_ev[i];
+            }
+    }
+}
+static void taa_table(pm4_frame_t *f, uint64_t p)
+{
+    uint32_t h = (uint32_t)(((p >> 3) * 0x9E3779B97F4A7C15ull) >> 56), slot = TAA_TC_N;
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t j = (h + i) & (TAA_TC_N - 1u);
+        if (taa_tc[j].p == p) {   // read before this frame: replay its T#s
+            for (uint32_t k = 0; k < taa_tc[j].n; k++) {
+                const pm4_taa_tex_t *x = &taa_tc[j].tex[k];
+                int dup = 0;
+                for (uint32_t m = 0; m < f->taa_nev; m++) dup |= f->taa_ev[m].base == x->base;
+                if (!dup && f->taa_nev < PM4_TAA_EVT) f->taa_ev[f->taa_nev++] = *x;
+            }
+            return;
+        }
+        if (!taa_tc[j].p) { slot = j; break; }
+    }
+    taa_tc_t *e = slot < TAA_TC_N ? &taa_tc[slot] : NULL;   // full: read it without keeping the summary
+    if (e) { e->p = p; e->n = 0; }
+    const uint32_t *tb = (const uint32_t *)(uintptr_t)p;
+    uint32_t max_dw = readable_table_dwords(f, tb);
+    for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) taa_tex_add(f, e, tb + j);
+    for (uint32_t j = 0; j + 2u <= max_dw && j < 32u; j += 2u) {
+        uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
+        if ((p2 & 7u) || p2 < 0x100000u || p2 >= (1ull << 47) || p2 == p) continue;
+        const uint32_t *tb2 = (const uint32_t *)(uintptr_t)p2;
+        uint32_t max_dw2 = readable_table_dwords(f, tb2);
+        for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) taa_tex_add(f, e, tb2 + k);
+    }
+}
+// t / n: the draw's bound targets (NULL / 0 for a dispatch)
+static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
+{
+    uint32_t nev = f->taa_nev;
+    f->taa_nev = 0; f->taa_in = 0;
+    if (nev < 4u) return;                                                  // velocity + depth + 2 colour at least
+    int cout = 0, zout = 0;
+    for (int i = 0; i < n; i++) { if (t[i].slot < 8u) cout++; else zout++; }
+    if (!cs && (zout || cout < 1 || cout > 2)) return;                     // a resolve writes 1..2 colour, no depth
+    int vi = -1, zi = -1, ncol = 0, pre[PM4_TAA_EVT], out[PM4_TAA_EVT];
+    for (uint32_t i = 0; i < nev; i++) {
+        const pm4_taa_tex_t *x = &f->taa_ev[i];
+        uint32_t k = taa_class(x->dfmt, x->nfmt);
+        out[i] = 0;
+        for (int j = 0; j < n; j++) out[i] |= t[j].base == x->base;
+        pre[i] = taa_written(f, x->base);
+        if (k == TAA_VEL && !out[i]) {   // the largest one (the full-size buffer before its half-size copies)
+            if (vi < 0 || (uint32_t)x->w * x->h > (uint32_t)f->taa_ev[vi].w * f->taa_ev[vi].h) vi = (int)i;
+        } else if (k == TAA_DEPTH && zi < 0) zi = (int)i;
+        else if (k == TAA_COLOR) ncol++;
+    }
+    if (vi < 0 || zi < 0 || ncol < 2) return;
+    uint64_t hist[2] = { 0, 0 }, cur = 0; uint8_t how[2] = { 0, 0 }; int nh = 0;
+    for (uint32_t i = 0; i < nev && nh < 2; i++) {
+        const pm4_taa_tex_t *x = &f->taa_ev[i];
+        if (taa_class(x->dfmt, x->nfmt) != TAA_COLOR || out[i]) continue;
+        if (pre[i]) { if (!cur) cur = x->base; continue; }
+        uint8_t k = 1u;                                                    // pending: must be written later
+        for (int j = 0; j < n && !cs; j++)
+            if (t[j].slot < 8u && t[j].base != x->base && t[j].d.fmt == x->dfmt) k = 2u;
+        for (uint32_t j = 0; j < nev && cs; j++) {
+            const pm4_taa_tex_t *y = &f->taa_ev[j];
+            if (j != i && !pre[j] && y->dfmt == x->dfmt && y->w == x->w && y->h == x->h) k = 3u;
+        }
+        hist[nh] = x->base; how[nh] = k; nh++;
+    }
+    if (!nh) return;
+    const pm4_taa_tex_t *v = &f->taa_ev[vi];
+    for (uint32_t r = 0; r < f->ntaa; r++) {
+        pm4_taa_t *a = &f->taa[r];
+        if (a->vel == v->base && a->hist[0] == hist[0]) { a->hits++; return; }
+    }
+    if (f->ntaa >= PM4_MAX_TAA) { f->taa_drop++; return; }
+    pm4_taa_t *a = &f->taa[f->ntaa++];
+    memset(a, 0, sizeof(*a));
+    a->vel = v->base; a->depth = f->taa_ev[zi].base; a->cur = cur;
+    a->hist[0] = hist[0]; a->hist[1] = hist[1]; a->how[0] = how[0]; a->how[1] = how[1];
+    a->cs = (uint8_t)cs; a->vel_fmt = v->dfmt; a->vel_num = v->nfmt; a->vel_w = v->w; a->vel_h = v->h;
+    a->ev = f->draws + f->dispatches; a->ev_d = f->draws - (cs ? 0u : 1u); a->hits = 1u;
+}
+int pm4_taa_finalize(pm4_frame_t *f)
+{
+    int best = -1;
+    for (uint32_t r = 0; r < f->ntaa; r++) {
+        pm4_taa_t *a = &f->taa[r];
+        a->ok = 0;
+        for (int k = 0; k < 2 && !a->ok; k++) {
+            if (!a->hist[k]) continue;
+            if (a->how[k] >= 2u) { a->ok = (uint8_t)(k + 1); break; }
+            for (uint32_t i = 0; i < f->nrt; i++) {   // written after the event (a copy of the resolve for the next frame)
+                const pm4_rt_t *x = &f->rt[i];
+                if (x->base == a->hist[k] && (x->wdraws || x->wzdraws) && x->last_draw > a->ev_d) { a->ok = (uint8_t)(k + 1); break; }
+            }
+        }
+    }
+    uint32_t bh = 0;   // the velocity most confirmed events read (summed over its histories), then the largest one
+    for (uint32_t r = 0; r < f->ntaa; r++) {
+        const pm4_taa_t *a = &f->taa[r];
+        if (!a->ok) continue;
+        uint32_t h = 0;
+        for (uint32_t q = 0; q < f->ntaa; q++) if (f->taa[q].ok && f->taa[q].vel == a->vel) h += f->taa[q].hits;
+        if (best < 0 || h > bh ||
+            (h == bh && (uint32_t)a->vel_w * a->vel_h > (uint32_t)f->taa[best].vel_w * f->taa[best].vel_h)) {
+            best = (int)r; bh = h;
+        }
+    }
+    return best;
+}
+static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the records of the earlier pieces too
+{
+    for (uint32_t r = 0; r < acc->ntaa; r++) {
+        const pm4_taa_t *b = &acc->taa[r];
+        uint32_t j = 0;
+        while (j < cur->ntaa && !(cur->taa[j].vel == b->vel && cur->taa[j].hist[0] == b->hist[0])) j++;
+        if (j < cur->ntaa) { cur->taa[j].hits += b->hits; continue; }
+        if (cur->ntaa >= PM4_MAX_TAA) { cur->taa_drop++; continue; }
+        cur->taa[cur->ntaa++] = *b;
+    }
+    cur->taa_drop += acc->taa_drop;
+}
+
 static int tsharp_is_surface_candidate(const uint32_t *t, uint64_t base, tgt_t *out)
 {
     uint32_t type = t[3] >> 28, dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
@@ -368,6 +552,7 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
     // (shadPS4 AmdGpu::Image), so they must not take part in the address compare
     uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
+    if (f->taa_in) taa_note(f, t, base);
     int matched = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         pm4_rt_t *r = &f->rt[i];
@@ -752,6 +937,7 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
     for (int i = 0; i + 2 <= 16; i++) {
         uint64_t p = (uint64_t)ud[i] | ((uint64_t)ud[i + 1] << 32);
         if ((p & 3u) || p < 0x100000u || p >= (1ull << 47)) continue;
+        if (f->taa_in) taa_table(f, p);
         if (f->tables_read >= 4096 || tbl_seen(f, p)) {
             if (cam) cam_credit_tbl(f, p, stage, zslot, ev_id);
             continue;
@@ -950,6 +1136,11 @@ static void on_draw(pm4_frame_t *f)
         }
         zop_sync_rt(f, 0);
         if (!skip) {
+            if (f->taa_on) {   // TAA detector: post-process draws only (1..2 colour targets, no depth write)
+                int co = 0, zo = 0;
+                for (int i = 0; i < n; i++) { if (t[i].slot < 8u) co++; else zo++; }
+                f->taa_in = co >= 1 && co <= 2 && !zo; f->taa_nev = 0;
+            }
             if (f->cam_on) {
                 scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, zslot);
                 scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, zslot);
@@ -957,6 +1148,7 @@ static void on_draw(pm4_frame_t *f)
                 scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, -1);
                 scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, -1);
             }
+            if (f->taa_in) taa_event(f, t, n, 0);
         }
     }
 }
@@ -969,7 +1161,9 @@ static void on_dispatch(pm4_frame_t *f)
     if (f->mode & PM4_FULL) {
         uint32_t th0 = f->tsharp_hits;
         uint32_t ev_id = f->draws + f->dispatches;
+        if (f->taa_on) { f->taa_in = 1; f->taa_nev = 0; }
         scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
+        if (f->taa_in) taa_event(f, NULL, 0, 1);
         if (f->cam_on && f->tsharp_hits > th0) {
             for (uint32_t i = 0; i < f->ncam_cb; i++) {
                 if (f->cam_cb[i].last_ev == ev_id && (f->cam_cb[i].flags & PM4_CAMF_CS)) {
@@ -1371,6 +1565,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
         if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
     }
     cam_merge_pieces(cur, acc);
+    if (acc->ntaa || acc->taa_drop) taa_merge(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
@@ -1488,6 +1683,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
         cur->rt[i].ordinal = o;
     }
     cam_merge_pieces(cur, acc);
+    if (acc->ntaa || acc->taa_drop) taa_merge(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;

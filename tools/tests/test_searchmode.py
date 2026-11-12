@@ -1285,13 +1285,23 @@ def static_checks() -> None:
     chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "a09149c^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "a09149c", "--",
-             "classic/source/gvcam.h", "classic/source/pm4scan.c", "classic/source/pm4scan.h"],
+            ["git", "-C", str(ROOT), "diff", "--name-only", "a09149c", "--", "classic/source/gvcam.h"],
             capture_output=True, text=True, check=True
         ).stdout.strip()
-        assert d == "", f"forbidden camera/pm4scan diff vs a09149c (camfix): {d}"
+        assert d == "", f"forbidden camera diff vs a09149c (camfix): {d}"
+        # opus-taa: pm4scan.* get the TAA detector, insertions only (its taa_on 0 walk is bit-identical to 3217df0:
+        # tools/tests/test_taa.py A9); nothing else in pm4scan.* changed since a09149c
+        ns = subprocess.run(
+            ["git", "-C", str(ROOT), "diff", "--numstat", "a09149c", "--",
+             "classic/source/pm4scan.c", "classic/source/pm4scan.h"],
+            capture_output=True, text=True, check=True
+        ).stdout.split()
+        assert all(ns[i + 1] == "0" for i in range(0, len(ns), 3)), f"pm4scan.* lines removed vs a09149c: {ns}"
+        assert not ns or "pm4_taa_finalize" in (SRC / "pm4scan.h").read_text(encoding="utf-8"), \
+            "pm4scan.* diff vs a09149c without the TAA detector"
 
-    print("T4 static: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, 7-bit ASCII, 0 gvcam.h/pm4scan.* diffs: OK")
+    print("T4 static: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, 7-bit ASCII, 0 gvcam.h diffs, "
+          "pm4scan.* insertions only (TAA detector): OK")
 
 
 def build_driver():

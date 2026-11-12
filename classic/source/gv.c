@@ -496,9 +496,14 @@ static int gv_same_title(const char *a, const char *b)
 }
 typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zdraws, flags, samp_ps, samp_cs, slots,
                  seen, scan, tok; int score;
-                 uint32_t wdraws, late, fdraws, fscan; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
+                 uint32_t wdraws, late, fdraws, fscan, taa; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
                                                                 // sampled late; most draws of a scan frame that saw it
 static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
+// TAA resolve pass detector (taa_scan, before mv_score): see there
+#define GV_TAA_SKIP_SCANS 24u
+static int g_taa_boost = 0, g_taa_skip = 0;            // gv_taa file present / its 'skip' token (gv_probe_load)
+static uint64_t g_taa_vel = 0, g_taa_hist = 0;          // IO thread: velocity / history of the last confirmed pass
+static uint32_t g_taa_found = 0, g_taa_none = 0, g_taa_cand = 0, g_taa_said_none = 0, g_taa_skip_req = 0;
 static struct { int n; mv_cand_t c[MV_MAX]; } MVD;            // frozen at dump start (published by g_pd_want)
 static int g_probe = 0;                         // armed for this title by the depth_probe file
 static int g_pd_split = 0;                      // 'split' token: allow cutting inside a DCB entry
@@ -1336,6 +1341,8 @@ static void gvs_init_walk(int notify)
 }
 
 static void gvcam_load_with_probe(void);
+static void taa_reset(void);
+static void taa_load(void);
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
@@ -1385,6 +1392,8 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_mvsearch = wide;   // gv_wide listed (also 'diag') or the default search: the resumable scan walk
     g_zfg = zfg == 1 || g_mvfg;
     g_gv_alloc = alloc;
+    taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
+    taa_load();
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
@@ -1526,6 +1535,11 @@ static void frame_begin(void)
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
     R.pf.cam_on = (uint32_t)gvcam_active();
+    // TAA detector (taa_scan): scan walks of the velocity SEARCH only; nothing once LOCKED, after the vector search
+    // ended (g_mv_done) or in the cam-only scans
+    R.pf.taa_on = R.mode == PM4_FULL && g_probe && (g_mvfg || g_gvwide) && !g_cam_only_scan &&
+                  !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
+    R.pf.taa_sw = g_dw; R.pf.taa_sh = g_dh;
     if (g_camcb) gvcam_frame_begin();
     pm4_frame_begin(&R.pf);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
@@ -2389,6 +2403,67 @@ static const char *mv_decode(uint32_t num)
     return num == 7 ? "half" : num == 0 ? "unorm16" : num == 1 ? "snorm16" : num == 5 ? "sint16" : "uint16";
 }
 
+// ---- TAA resolve pass detector (pm4scan.h pm4_taa_t; stage 1, shadow by default). During the velocity SEARCH the scan
+// walk recognises the pass that reads the current colour, a history colour, depth and a 2-channel float screen-size
+// texture (the velocity buffer); probe_scan logs it ('GV TAA pass' / 'GV TAA none after N frames'). Behaviour changes
+// only with /data/bb_probe/gv_taa present: its velocity texture goes first among the candidates (the canvas check still
+// decides); with the token 'skip' a title with no TAA pass in GV_TAA_SKIP_SCANS complete game scans (and no vectors
+// found / cached) ends the vector search at once and goes to the camera / depth path (gvs_tick, as a give-up).
+static void taa_reset(void)
+{
+    g_taa_vel = g_taa_hist = 0;
+    g_taa_found = g_taa_none = g_taa_cand = g_taa_said_none = g_taa_skip_req = 0;
+}
+static void taa_load(void)
+{
+    char b[128];
+    int fd = sceKernelOpen(GV_DIR "/gv_taa", 0, 0);
+    if (fd < 0) { g_taa_boost = g_taa_skip = 0; return; }
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    g_taa_boost = 1;
+    g_taa_skip = 0;
+    for (const char *q = b; *q; q++)
+        if ((q == b || q[-1] == ' ' || q[-1] == ',' || q[-1] == '\t' || q[-1] == '\n' || q[-1] == '\r') && !strncmp(q, "skip", 4))
+            g_taa_skip = 1;
+    klog("[bb_probe] gv_taa: the velocity texture of a TAA resolve pass goes first among the candidates%s\n",
+         g_taa_skip ? "; no TAA pass in " "24" " complete game scans -> camera / depth path (skip)" : "");
+}
+// probe_scan (IO thread), after the walk / merge of the pieces
+static void taa_scan(pm4_frame_t *f)
+{
+    if (!f->taa_on && !f->ntaa) return;   // the detector did not run on this scan (LOCKED, cam-only, after a give-up)
+    int b = pm4_taa_finalize(f);
+    for (uint32_t i = 0; i < f->ntaa; i++) g_taa_cand += !f->taa[i].ok;
+    if (b >= 0) {
+        const pm4_taa_t *a = &f->taa[b];
+        uint64_t h = a->hist[a->ok - 1];
+        uint32_t ev = 0;
+        for (uint32_t i = 0; i < f->ntaa; i++) if (f->taa[i].ok && f->taa[i].vel == a->vel) ev += f->taa[i].hits;
+        g_taa_found++;
+        if (a->vel != g_taa_vel || h != g_taa_hist || g_taa_found <= 1u || !(g_taa_found & 31u))
+            lg("GV TAA pass: scan %u, %s event %u (%u events), vel=%010llx %s FLOAT %ux%u hist=%010llx (%s) depth=%010llx "
+               "cur=%010llx%s\n", P.scans, a->cs ? "CS" : "PS", a->ev, ev, (unsigned long long)a->vel,
+               a->vel_fmt == 5u ? "16_16" : "32_32", a->vel_w, a->vel_h, (unsigned long long)h,
+               a->how[a->ok - 1] == 1u ? "written later" : a->how[a->ok - 1] == 2u ? "ping-pong" : "CS pair",
+               (unsigned long long)a->depth, (unsigned long long)a->cur, g_taa_boost ? " | boost" : " | shadow");
+        g_taa_vel = a->vel; g_taa_hist = h;
+        return;
+    }
+    // a complete game-size scan without a confirmed pass
+    if (f->draws < GVW_GAME_DRAWS || f->abort || g_scan_rs.result > 1) return;
+    g_taa_none++;
+    if (g_taa_found || g_taa_none < GV_TAA_SKIP_SCANS || g_taa_said_none) return;
+    g_taa_said_none = 1;
+    lg("GV TAA none after %u frames (complete game scans; %u unconfirmed signature events)%s\n", g_taa_none, g_taa_cand,
+       g_taa_skip ? (gvc_has_v() ? " | skip: not taken, vectors in gvcache"
+                                 : " | skip: velocity search ends, camera / depth path") : " | shadow");
+    // gvs_tick takes it as a give-up, except with vectors trusted / confirmed this session (it returns before)
+    if (g_taa_skip && !gvc_has_v()) g_taa_skip_req = 1;
+}
+
 static int mv_score(const mv_cand_t *c)
 {
     int s = c->d.num == 7 ? 30 : c->d.num == 1 ? 20 : c->d.num == 0 ? 15 : 0;
@@ -2398,6 +2473,7 @@ static int mv_score(const mv_cand_t *c)
     if (c->w >= g_dw && c->h >= g_dh) s += 10;
     if (c->flags & PM4RT_ALIASED) s -= 30;
     for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base && !g_mv_pin_hint) s += 1000 - 100 * i;
+    if (g_taa_boost && c->taa) s += 900;   // gv_taa: read by the TAA resolve pass (below an exact pin)
     return s;
 }
 
@@ -2454,16 +2530,17 @@ static void mv_collect(const pm4_frame_t *f)
         if (r->samp_cs > c->samp_cs) c->samp_cs = r->samp_cs;
         c->seen++; c->scan = P.scans;
         if (f->draws > c->fdraws) c->fdraws = f->draws;
+        if (g_taa_vel && c->base == g_taa_vel) c->taa = 1;   // read by a confirmed TAA pass (sticky)
     }
     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *c = &g_mvc[k];
         lg("GVP mv cand %d: %010llx 16_16 %s %ux%u pitch %u allocH %u tile %u (capture T#: %s pitch %u tile %u) | draws %u "
-           "zdraws %u slots %03x flags %04x sampled ps %u cs %u | ord %u seen %u last scan %u | score %d%s%s\n", k,
+           "zdraws %u slots %03x flags %04x sampled ps %u cs %u | ord %u seen %u last scan %u | score %d%s%s%s\n", k,
            (unsigned long long)c->base, pm4_num_name(c->d.num), c->w, c->h, c->d.pitch, c->d.alloc_h, c->d.tile,
            c->tok ? "game" : "CB", c->cap.pitch, c->cap.tile, c->draws, c->zdraws, c->slots, c->flags, c->samp_ps,
            c->samp_cs, c->ord, c->seen, c->scan, c->score, g_gvwide && !c->wdraws ? " | writer unknown (T#-only)" : "",
-           g_gvwide && c->late ? " | sampled late" : "");
+           g_gvwide && c->late ? " | sampled late" : "", g_taa_boost && c->taa ? " | TAA velocity" : "");
     }
 }
 
@@ -2601,7 +2678,8 @@ static int mvfg_pick_wide(uint64_t now)
         }
         // writer unknown: only when no candidate with a known writer scores >= 90, a new address at most every
         // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (the next decode of the same address is not a new one)
-        if (u >= 0 && (b < 0 || (g_mvc[b].score < MVFG_MIN_SCORE && g_mvc[u].score > g_mvc[b].score))) {
+        if (u >= 0 && (b < 0 || (g_mvc[b].score < MVFG_MIN_SCORE && g_mvc[u].score > g_mvc[b].score) ||
+                       (g_taa_boost && g_mvc[u].taa && !g_mvc[b].taa))) {
             const mv_cand_t *x = &g_mvc[u];
             if (x->base == g_mvw_unk_addr) b = u;
             else if (g_mvw_unk_n < GVW_UNK_MAX && now >= g_mvw_unk_next) {
@@ -3095,6 +3173,7 @@ static void probe_scan(void)
         return;
     }
     P.retries = 0;
+    taa_scan(f);
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);
     if (!g_cam_only_scan) gvp_scan(f);   // motion pairs: velocity candidates + depth flags of game-size scans
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
@@ -4745,6 +4824,7 @@ static void gvs_tick(uint64_t now)
     }
     if (!why && g_mvw_gaveup) why = g_sum_gaveup;
     if (!why && g_mv_cvoff) { why = "the canvas turned game vectors off after repeated failed checks"; vk = VN_NONE_OFF; }
+    if (!why && g_taa_skip_req) { why = "no TAA resolve pass in 24 complete game scans (gv_taa skip)"; vk = VN_NONE_DEC; }
     if (!why) return;
     g_sum_said |= 2;
     vn_event(vk, g_scan_min, 0);
@@ -4952,6 +5032,7 @@ void gv_scan_only_start(void)
     S.st = ST_OFF;
     g_gvc_game_n = 0; g_sum_cmax = 0; g_sum_said = 0; g_scan_walk_us = 0;
     g_zero_cand_scans = 0; g_verdict_req = 0;
+    taa_reset();
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
     g_mvfg = 0; g_gvwide_fg = 0; g_zfg = 0;
     g_gvwide = 1; g_mvsearch &= 0; g_mvsearch |= 1; g_gvscan = 1;
