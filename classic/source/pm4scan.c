@@ -642,8 +642,8 @@ static void cscopy_add(pm4_frame_t *f, uint64_t a, uint64_t b, uint64_t bytes)
 static void vsharp_collect(cs_vbuf_t *vb, uint32_t *nvb, uint32_t cap, const uint32_t *v)
 {
     if ((v[0] & 0xFFu) != 0u || (v[3] >> 30) != 0u) return;
-    uint32_t dfmt = (v[3] >> 15) & 0xFu;
-    if (dfmt == 0u || dfmt == 15u) return;
+    uint32_t dfmt = (v[3] >> 15) & 0xFu, nfmt = (v[3] >> 12) & 7u;
+    if (dfmt == 0u || dfmt == 15u || nfmt == 7u) return;   // raw copy V# uses integer nfmt, not FLOAT (7)
     uint64_t base = (uint64_t)v[0] | ((uint64_t)(v[1] & 0xFFFu) << 32);
     if (base < 0x100000ull || base >= (1ull << 44)) return;
     uint32_t stride = (v[1] >> 16) & 0x3FFFu;
@@ -1734,6 +1734,7 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
                 pm4_rt_t *dst = &f->rt[j];
                 if (dst->d.depth && dst->base == db && (dst->flags & PM4RT_TSONLY) && !dst->wdraws &&
                     (dst->flags & PM4RT_SAMPLED) && !(dst->flags & PM4RT_ALIASED) &&
+                    dst->d.tile < 8u && dst->d.tile == src->d.tile &&
                     dst->d.fmt == src->d.fmt && dst->d.num == src->d.num && dst->d.pitch == src->d.pitch &&
                     bytes >= dst->size) {
                     dst->flags |= PM4RT_ZCOPY;
