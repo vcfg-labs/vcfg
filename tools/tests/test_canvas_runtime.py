@@ -106,6 +106,10 @@ static char g_title_id[16]="CUSA00000";
 extern char *strstr(const char *,const char *);
 extern size_t strlen(const char *);
 static size_t fread(void *b,size_t s,size_t n,FILE *f) { (void)b;(void)s;(void)n;(void)f; return 0; }
+#define SEEK_SET 0
+#define SEEK_END 2
+static int fseek(FILE *f,long o,int w) { (void)f;(void)o;(void)w; return 0; }
+static long ftell(FILE *f) { (void)f; return 0; }
 static uint32_t g_flip_ring_hist[8], g_flip_ring_cnt=0;
 static uint64_t g_buf[16];
 static size_t cv_pool_need(void);

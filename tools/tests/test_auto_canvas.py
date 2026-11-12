@@ -2142,6 +2142,13 @@ def static_source_checks() -> None:
         if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "7f2590b", "HEAD"],
                           capture_output=True).returncode == 0:
             changed -= {"classic/source/pm4scan.c", "classic/source/pm4scan.h"}
+        # work-night5 merges carbon-c2port (fcc31cd), which owns the canvas generator / plan / shader-table changes
+        # (C2 nonvec mode, vq2zf bit-exactness is checked by test_c2port part 3)
+        if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "fcc31cd", "HEAD"],
+                          capture_output=True).returncode == 0:
+            changed = {c for c in changed if not (c.startswith("classic/canvas/") or c in (
+                "classic/source/canvas_plan.h", "classic/source/canvas_shaders.h", "classic/source/canvas_live.h",
+                "classic/source/shaders.h"))}
         assert not changed, f"forbidden files modified since 2fae3a2:\n{sorted(changed)}"
 
 
