@@ -8,6 +8,10 @@ typedef unsigned int u32;
 typedef unsigned short u16;
 typedef unsigned char u8;
 typedef unsigned long long u64;
+#ifndef _WIN32
+#define __declspec(x)
+#define __stdcall
+#endif
 
 int _fltused = 0;
 __declspec(dllexport) u8 *g_pool;
@@ -183,8 +187,50 @@ typedef int (__stdcall *ConvertFiberToThread_t)(void);
 typedef void *(__stdcall *CreateFiber_t)(u64, void (__stdcall *)(void *), void *);
 typedef void (__stdcall *SwitchToFiber_t)(void *);
 typedef void (__stdcall *DeleteFiber_t)(void *);
+#if !defined(_WIN32) && defined(__aarch64__)
+struct a64_ctx { u64 r[22]; };
+static struct a64_ctx g_a64_main, g_a64_fib[64], *g_a64_cur;
+static u8 g_a64_stk[64][65536] __attribute__((aligned(16)));
+static u32 g_a64_used;
+__attribute__((naked)) static void a64_tramp(void)
+{ __asm__ volatile("mov x0, x20\n\tbr x19\n"); }
+__attribute__((naked, noinline)) void a64_ctx_sw(struct a64_ctx *from, struct a64_ctx *to)
+{
+    __asm__ volatile(
+        "stp x19, x20, [x0, #0]\n\tstp x21, x22, [x0, #16]\n\t"
+        "stp x23, x24, [x0, #32]\n\tstp x25, x26, [x0, #48]\n\t"
+        "stp x27, x28, [x0, #64]\n\tstp x29, x30, [x0, #80]\n\t"
+        "mov x9, sp\n\tstr x9, [x0, #96]\n\t"
+        "stp d8, d9, [x0, #104]\n\tstp d10, d11, [x0, #120]\n\t"
+        "stp d12, d13, [x0, #136]\n\tstp d14, d15, [x0, #152]\n\t"
+        "ldp x19, x20, [x1, #0]\n\tldp x21, x22, [x1, #16]\n\t"
+        "ldp x23, x24, [x1, #32]\n\tldp x25, x26, [x1, #48]\n\t"
+        "ldp x27, x28, [x1, #64]\n\tldp x29, x30, [x1, #80]\n\t"
+        "ldr x9, [x1, #96]\n\tmov sp, x9\n\t"
+        "ldp d8, d9, [x1, #104]\n\tldp d10, d11, [x1, #120]\n\t"
+        "ldp d12, d13, [x1, #136]\n\tldp d14, d15, [x1, #152]\n\t"
+        "ret\n");
+}
+static void *a64_convert(void *p) { (void)p; g_a64_used = 0; g_a64_cur = &g_a64_main; return &g_a64_main; }
+static int a64_back(void) { g_a64_used = 0; g_a64_cur = 0; return 1; }
+static void *a64_create(u64 sz, void (*proc)(void *), void *arg)
+{
+    (void)sz;
+    u32 i = g_a64_used++;
+    struct a64_ctx *c = &g_a64_fib[i];
+    memset(c, 0, sizeof(*c));
+    c->r[0] = (u64)proc; c->r[1] = (u64)arg;
+    c->r[11] = (u64)a64_tramp; c->r[12] = (u64)(g_a64_stk[i] + sizeof(g_a64_stk[i]) - 16);
+    return c;
+}
+static void a64_switch(void *to) { struct a64_ctx *prev = g_a64_cur; g_a64_cur = (struct a64_ctx *)to; a64_ctx_sw(prev, g_a64_cur); }
+static void a64_delete(void *f) { (void)f; }
+static ConvertThreadToFiber_t pConvert = a64_convert; static ConvertFiberToThread_t pBack = a64_back;
+static CreateFiber_t pCreate = a64_create; static SwitchToFiber_t pSwitch = a64_switch; static DeleteFiber_t pDelete = a64_delete;
+#else
 static ConvertThreadToFiber_t pConvert; static ConvertFiberToThread_t pBack;
 static CreateFiber_t pCreate; static SwitchToFiber_t pSwitch; static DeleteFiber_t pDelete;
+#endif
 __declspec(dllexport) void rt_fiber_api(void *a, void *b, void *c, void *d, void *e)
 { pConvert = a; pBack = b; pCreate = c; pSwitch = d; pDelete = e; }
 
@@ -227,14 +273,30 @@ __declspec(dllexport) u32 rt_swizzle(u32 v, u32 pat)
     rt_barrier();
     return r;
 }
-static u32 mxcsr_get(void) { u32 v; __asm__ volatile("stmxcsr %0" : "=m"(v)); return v; }
-static void mxcsr_set(u32 v) { __asm__ volatile("ldmxcsr %0" : : "m"(v)); }
+#if defined(__aarch64__)
+static u64 fpstate_save_ftz(void)
+{
+    u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+    u64 n = (v & ~(3ull << 22)) | (1ull << 24);   /* FZ + round to nearest: gfx700 FLOAT_MODE 0xc0 */
+    __asm__ volatile("msr fpcr, %0" :: "r"(n));
+    return v;
+}
+static void fpstate_restore(u64 v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+#else
+static u64 fpstate_save_ftz(void)
+{
+    u32 v; __asm__ volatile("stmxcsr %0" : "=m"(v));
+    u32 n = (v & ~0x6000u) | 0x8040u;             /* FTZ + DAZ, round to nearest: gfx700 FLOAT_MODE 0xc0 */
+    __asm__ volatile("ldmxcsr %0" : : "m"(n));
+    return v;
+}
+static void fpstate_restore(u64 v) { u32 m = (u32)v; __asm__ volatile("ldmxcsr %0" : : "m"(m)); }
+#endif
 
 /* returns 0, or -1 when lanes disagree about a barrier */
 __declspec(dllexport) int rt_run(kernel_t k, u32 ngx, u32 ngy, int fibers)
 {
-    u32 saved = mxcsr_get();
-    mxcsr_set((saved & ~0x6000u) | 0x8040u);   /* FTZ + DAZ, round to nearest: gfx700 FLOAT_MODE 0xc0 */
+    u64 saved = fpstate_save_ftz();
     int status = 0;
     g_kernel = k;
     if (fibers) {
@@ -274,6 +336,6 @@ __declspec(dllexport) int rt_run(kernel_t k, u32 ngx, u32 ngy, int fibers)
         for (u32 i = 0; i < 64; i++) if (!status) pDelete(g_fiber[i]);
         pBack(); g_main = 0;
     }
-    mxcsr_set(saved);
+    fpstate_restore(saved);
     return status;
 }

@@ -244,6 +244,14 @@ static uint64_t cv_addr(uint32_t off)
     return pool + CV_WEIGHT_OFFSET + (off - CV_DEPTH_A_OFFSET);
 }
 static uint8_t *cv_ptr(uint32_t off) { return (uint8_t *)(uintptr_t)cv_addr(off); }
+#if CV_PC
+_Static_assert(CV_WEIGHT_OFFSET + CV_PC_WB_VQ_OFFSET + CV_PC_WB_BYTES <= CV_HISTORY_OFFSET, "pcnet vq weights fit weight group");
+_Static_assert(sizeof(pc_wb_vq) == CV_PC_WB_BYTES, "pcnet vq packed weights");
+static inline uint64_t cv_pc_wb_addr(uint32_t wboff)
+{
+    return g_cv_lite >= 3 ? cv_addr(CV_CODE_OFFSET + CV_PC_WB_PCL_OFFSET) : cv_addr(CV_WEIGHT_OFFSET + wboff);
+}
+#endif
 
 /* lite ring: the game buffer index of A (the real frame flipped before B) when the last flips rotate over 3 or 4
    distinct buffers in turn and the ring is not a 2-buffer one; -1 otherwise */
@@ -753,8 +761,12 @@ static int canvas_setup(void)
     }
     if (cv_initialized_pool != g_work) {
         /* netpool: weights / code in the pool were written once by the netpool thread and stay there */
-        if (g_cv_lite < 3 && !(g_cv_np_staged & CV_NP_WEIGHTS))
+        if (g_cv_lite < 3 && !(g_cv_np_staged & CV_NP_WEIGHTS)) {
             memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);   /* pc-lite: no RIFE pass */
+#if CV_PC
+            memcpy(cv_ptr(CV_WEIGHT_OFFSET + CV_PC_WB_VQ_OFFSET), pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+        }
         if (!(g_cv_np_staged & CV_NP_CODE)) {
         for (uint32_t i = 0; i < CV_COUNT; ++i) {
             memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
@@ -762,9 +774,13 @@ static int canvas_setup(void)
         if (g_cv_lite)   /* the 720p passes: only the FlexibleMemory code block (or the pc-lite pool) has room for them */
             for (uint32_t i = 0; i < CV_720_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass720[i].offset, cv_pass720[i].code, cv_pass720[i].bytes);
-        if (g_cv_lite >= 3)   /* the Y + CoCg history variants (after the 720p code) */
+        if (g_cv_lite >= 3) {   /* the Y + CoCg history variants (after the 720p code) */
             for (uint32_t i = 0; i < CV_HY_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passy[i].offset, cv_passy[i].code, cv_passy[i].bytes);
+#if CV_PC
+            memcpy(cv_ptr(CV_CODE_OFFSET) + CV_PC_WB_PCL_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+        }
 #if CV_WIDE
         if (gv_wide_on())   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
             for (uint32_t i = 0; i < CV_W_COUNT; ++i)
@@ -1197,6 +1213,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 const uint32_t *pb = g_cv_lite >= 3 ? cv_pc_buf_pcl[j] : cv_pc_buf[j];
                 make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + pb[0], pb[1]);
             }
+            make_v(t + CV_PC_WB / 4u, cv_pc_wb_addr(CV_PC_WB_VQ_OFFSET), CV_PC_WB_BYTES);
             if (pcmode) cv_pcn_used++;
             else if ((fl & 16u) && !shadow && !wguard) cv_pcn_noa++;
             if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {

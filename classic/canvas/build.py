@@ -41,9 +41,15 @@ sys.path.insert(0,str(HERE.parent))
 from gen_shaders import text_words,stat,resources
 
 def load_weights(checkpoint):
+    if Path(checkpoint).suffix=='.npz':
+        z=np.load(checkpoint)
+        return {k.replace('__','.').removeprefix('module.'):z[k] for k in z.files}
     import torch
     loaded=torch.load(checkpoint,map_location='cpu',weights_only=True)
     return {key.removeprefix('module.'):value for key,value in loaded.get('sd',loaded).items()}
+
+def _as_np(v):
+    return v.numpy() if hasattr(v,'numpy') else np.asarray(v)
 
 def architecture(weights):
     widths=[]
@@ -76,7 +82,7 @@ def pack_torch(buffers,steps,loaded,full_last_head):
         if step['kind']!='conv':
             continue
         key=step['key']
-        weight=loaded[key+'.weight'].numpy()
+        weight=_as_np(loaded[key+'.weight'])
         ci=step.get('input_channels',buffers[step['inputs'][0]].shape[0])
         co=buffers[step['outputs'][0]].shape[0]
         if full_last_head and key=='block4.lastconv.0':
@@ -87,18 +93,53 @@ def pack_torch(buffers,steps,loaded,full_last_head):
             weight=weight[:co]
         tap=4 if step['deconv'] else 3
         assert weight.shape==(co,ci,tap,tap),(key,weight.shape,ci,co)
-        bias=loaded[key+'.bias'].numpy()[:co]
+        bias=_as_np(loaded[key+'.bias'])[:co]
         assert bias.shape==(co,),(key,bias.shape,co)
         step['weight']=put(key+'.weight',weight)
         step['bias']=put(key+'.bias',bias)
         if step['skip']:
             beta=key.removesuffix('.conv')+'.beta'
-            value=loaded[beta].numpy()
+            value=_as_np(loaded[beta])
             assert value.shape==(1,co,1,1),(beta,value.shape,co)
             step['beta']=put(beta,value)
     unexpected=set(loaded)-set(offsets)
     assert all(key.startswith(('teacher.','caltime.')) for key in unexpected),unexpected
     return np.concatenate(chunks)
+
+def repack32_already(buffers,steps,raw):
+    from emit import conv_plan,conv_dims
+    total=0
+    def adv(n_u16):
+        nonlocal total
+        at=total
+        total+=n_u16
+        total+=(-total)%32
+        return at
+    small={}
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        co=conv_dims(buffers,step)[3]
+        for key in ('bias','beta'):
+            if key in step:
+                old=step[key]
+                if old not in small:
+                    small[old]=adv(co)
+                step[key]=small[old]
+    large={}
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        ci,_,_,co,_,_=conv_dims(buffers,step)
+        kk=16 if step['deconv'] else 9
+        plan=conv_plan(buffers,step)
+        old=step.pop('weight')
+        key=(old,plan['M'],plan['phases'])
+        if key not in large:
+            large[key]=adv(co*ci*kk*2)*2
+        step['w32']=large[key]
+    assert total==len(raw),(total,len(raw))
+    return raw
 
 def pack_raw(steps,checkpoint,buffers,full_last_head):
     raw=np.fromfile(checkpoint,dtype='<u2') if Path(checkpoint).suffix=='.fp16' else np.array([int(x,16) for x in re.findall(r'0x[0-9a-fA-F]+',Path(checkpoint).read_text())],dtype='<u2')
@@ -122,8 +163,9 @@ def pack_raw(steps,checkpoint,buffers,full_last_head):
         if step['skip']:
             beta=key.removesuffix('.conv')+'.beta'
             step['beta']=put_n(beta,co)
-    assert total==len(raw),(total,len(raw))
-    return raw
+    if total!=len(raw):
+        return repack32_already(buffers,steps,raw),True
+    return raw,False
 
 def repack32(buffers,steps,blob):
     """Convolution weights become FP32 in the scalar-load order of emit.conv_plan.
@@ -391,8 +433,17 @@ def build(args):
     work=allocate(buffers)
     check_disjoint(buffers,steps)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
-    weights=pack_raw(steps,args.weights,buffers,full_last_head) if packed else pack_torch(buffers,steps,loaded,full_last_head)
-    weights=repack32(buffers,steps,weights)
+    if packed:
+        weights,already=pack_raw(steps,args.weights,buffers,full_last_head)
+        if not already:
+            weights=repack32(buffers,steps,weights)
+    else:
+        weights=repack32(buffers,steps,pack_torch(buffers,steps,loaded,full_last_head))
+    if args.pack_only:
+        args.out.parent.mkdir(parents=True,exist_ok=True)
+        weights.tofile(args.out)
+        print(f'packed {weights.nbytes} bytes -> {args.out}',flush=True)
+        return
     buffers['weights']=Buffer('weights',(1,1,len(weights)),2,0,len(steps),work)
     if depth is not None:
         # after the weights: every other pass keeps its descriptor index (byte-identical code); placed after the
@@ -426,13 +477,14 @@ def build(args):
         gmv=place_gmv(buffers,steps,work)
     pcb=None
     if args.pcnet:
-        # after gflags2: flags 16 B, the 3 logit T#s at +32, V#s of PC_BUFFERS at +128
+        # after gflags2: flags 16 B, the 3 logit T#s at +32, V#s of PC_BUFFERS at +128, V# of pc_wb after them
         ptable=(table+31)&~31
-        table=ptable+128+16*len(PC.PC_BUFFERS)
+        pcwb=ptable+128+16*len(PC.PC_BUFFERS)
+        table=pcwb+16
         for s in steps:
             if s['kind'].startswith('pc_'):
                 # F4: the passes that read the game vector decode a gv_wide target themselves (pcnet._vel, ptable flags.z)
-                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144)
+                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb)
             if s['kind']=='pc_vcopy':
                 s['f1q']=True
             if s['kind'] in ('pc_vcopy','gmv_splat','depth_near'):
@@ -524,6 +576,16 @@ def build(args):
     history=round64(work+weights.nbytes)
     code=history+round64(1920*1088*4)
     pool=code+round64(sizes)
+    if args.pcnet:
+        wb_vq=PC.pack_pc_wb()
+        assert wb_vq.nbytes==PC.PC_WB_BYTES
+        pc_wb_vq_off=(weights.nbytes+255)&~255
+        assert work+pc_wb_vq_off+PC.PC_WB_BYTES<=history,(pc_wb_vq_off,PC.PC_WB_BYTES,history-work)
+        pc_wb_pcl_off=(all_sizes+255)&~255
+        shader_lines.append('static const uint32_t pc_wb_vq[] = {')
+        shader_lines.extend('    '+','.join(f'0x{int(v):08x}' for v in wb_vq[j:j+8])+',' for j in range(0,len(wb_vq),8))
+        shader_lines.append('};')
+        wb_vq.tofile(out/'pc_wb_vq.bin')
     if depth is not None:
         zbytes=(270*480*2+255)&~255
         buffers['depth_a'].offset=pool
@@ -554,7 +616,9 @@ def build(args):
              f'#define CV_MV_WAIT {mv_order(steps).index(next(i for i,s in enumerate(steps) if s["kind"]=="gmv_gather"))}u',
              'static const uint8_t cv_mv_order[] = { '+', '.join(str(i) for i in mv_order(steps))+' };']
             if gmv is not None else []),
-          *([f'#define CV_PC 1u',f'#define CV_PTABLE {ptable}u',
+          *([f'#define CV_PC 1u',f'#define CV_PTABLE {ptable}u',f'#define CV_PC_WB {pcwb}u',
+             f'#define CV_PC_WB_BYTES {PC.PC_WB_BYTES}u',f'#define CV_PC_WB_VQ_OFFSET {pc_wb_vq_off}u',
+             f'#define CV_PC_WB_PCL_OFFSET {pc_wb_pcl_off}u',
              *[f'#define CV_PC_{n.upper()}_OFFSET {o}u' for n,(o,_) in pcb.items()],
              *[f'#define CV_PC_{n.upper()}_BYTES {b}u' for n,(_,b) in pcb.items()],
              f'#define CV_PC_NBUF {len(pcb)}u',
@@ -601,6 +665,7 @@ def build(args):
         named={'RESET':'reset_flag','HUD':'protect4','A4':'a4','B4':'b4','GA4':'ga4','GB4':'gb4',
                'CORRECTED_FLOW':'corrected_flow','ZERO_WEIGHT':'zero_weight','GUIDE':'edge_guide4','FLOW':'flowtex',
                'MASK':'masktex','GMV_KEY':'gmv_key','GMV_VEC':'gmv_vec','GMV_MASK':'gmv_mask','GMV_STATS':'gmv_stats'}
+        hy_bytes=(pc_wb_pcl_off+PC.PC_WB_BYTES-v720_sizes) if args.pcnet else (all_sizes-v720_sizes)
         plan+=[f'#define CV_PCL_SCRATCH_BYTES {pcl_scratch}u',
                *[f'#define CV_PCL_{k}_OFFSET {po(n)}u' for k,n in named.items()],
                *[f'#define CV_PCL_PC_{n.upper()}_OFFSET {pcl[n][0]}u' for n in pcb],
@@ -614,7 +679,7 @@ def build(args):
             else:
                 plan.append(f'    {{ 0u, 0u }}, /* {n} */')
         plan+=['};','static const uint32_t cv_pc_buf_pcl[][2] = { '+', '.join(f'{{ {pcl[n][0]}u, {pcl[n][1]}u }}' for n in pcb)+' };',
-               f'#define CV_HY_COUNT {len(yvars)}u',f'#define CV_CODE_HY_BYTES {all_sizes-v720_sizes}u',
+               f'#define CV_HY_COUNT {len(yvars)}u',f'#define CV_CODE_HY_BYTES {hy_bytes}u',
                'static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of, m720; } cv_passy[] = {']
         for step in yvars:
             name=step['name']
@@ -637,9 +702,10 @@ def build(args):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--llc',type=Path,required=True)
+    p.add_argument('--llc',type=Path,default=Path('llc-22'))
     p.add_argument('--weights',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--pack-only',action='store_true',help='repack weights to --out (.fp16) without compiling shaders')
     p.add_argument('--thin-mid',action='store_true',help='shape of packed review20 weights')
     p.add_argument('--stationary',action='store_true',help='anchor a confirmed stationary layer in the gather')
     p.add_argument('--edge-history',action='store_true',help='full-resolution edge guide and stationary history')

@@ -42,15 +42,17 @@ FIBERS = ('pc_cell', 'pc_feat', 'pc_feat_y', 'gmv_splat', 'gmv_splat_w', 'depth_
 
 class Kernels:
     def __init__(self, gen, work):
+        self.gen = Path(gen)
         self.man = json.loads((gen / 'manifest.json').read_text())
         plan = (gen / 'canvas_plan.h').read_text()
         self.d = {k: int(v) for k, v in re.findall(r'#define (CV_\w+) (\d+)u', plan)}
         names = MAIN + EXTRA
         dll = cpuir.build_dll(gen / 'ir', names, work, linker(work.parent))
         lib = self.lib = ctypes.CDLL(str(dll))
-        k32 = ctypes.windll.kernel32
-        lib.rt_fiber_api(*[ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
-                           ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')])
+        if cpuir.WIN:
+            k32 = ctypes.windll.kernel32
+            lib.rt_fiber_api(*[ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
+                               ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')])
         lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
         lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
         self.kern = {n: ctypes.cast(getattr(lib, 'k_' + n), ctypes.c_void_p).value for n in names}
@@ -94,6 +96,8 @@ class Kernels:
         t[d['CV_ZTEX'] // 4] = TID['z']
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
+        if 'CV_PC_WB' in d:
+            self.vsharp(d['CV_PC_WB'], d['CV_WEIGHT_OFFSET'] + d['CV_PC_WB_VQ_OFFSET'], d['CV_PC_WB_BYTES'])
         for j in range(3):
             t[(pt + 32 * (j + 1)) // 4] = TID[f'lg{j}']
         for n in ('a', 'b', 'mid', 'corrected', 'a4', 'b4', 'history'):
@@ -129,6 +133,10 @@ class Kernels:
         self.keep = []
         self.layout(scale, f1q, wide)
         self.pool[:] = 0
+        if 'CV_PC_WB' in self.d:
+            wb = (self.gen / 'pc_wb_vq.bin').read_bytes()
+            wo = self.d['CV_WEIGHT_OFFSET'] + self.d['CV_PC_WB_VQ_OFFSET']
+            self.pool[wo:wo + len(wb)] = np.frombuffer(wb, np.uint8)
         bufs, pc = self.man['buffers'], self.man['pc_buffers']
         self.tex('a', sc['A'], 0)
         self.tex('b', sc['B'], 0)
@@ -168,11 +176,15 @@ class Kernels:
         mid7 = self.tex('mid', np.zeros((720, 1280, 4), np.float32), 1)
         self.run('pc_out_720')
         out['mid720'] = mid7.view(np.uint32).copy()
-        # pc-lite Y + CoCg: A as Y (channel 0) + CoCg (history, 960x540); the logits of the main chain
+        # pc-lite Y + CoCg: A as Y (channel 0) + CoCg (history, 960x540); cellstat + nbr + the logits of the main chain
+        self.view(pc['cellstat'][0], '<u4', QH * QW * 4)[:] = out['cellstat']
+        self.view(pc['nbr'][0], '<u2', QH * QW * 4)[:] = out['nbr']
         self.tex('a', sc['Y'], 1)
         self.run('pc_feat_y')
         out['h0_y'] = np.concatenate([self.view(pc['h0a'][0], '<u2', 4 * QH * QW),
                                       self.view(pc['h0b'][0], '<u2', 8 * QH * QW)])
+        for j in range(3):
+            self.view(pc[f'lg{j}'][0], '<u2', QH * QW * 4)[:] = out['logits'][j * QH * QW * 4:(j + 1) * QH * QW * 4]
         midy = self.tex('mid', np.zeros((FH, FW, 4), np.float32), 1)
         self.run('pc_out_y')
         out['mid_y'] = midy.view(np.uint32).copy()

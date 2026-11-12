@@ -2837,7 +2837,12 @@ static void canvas_lite_drop(void)
 // 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
 {
-    if (weights) memcpy(weights, cv_weights, CV_WEIGHT_BYTES);
+    if (weights) {
+        memcpy(weights, cv_weights, CV_WEIGHT_BYTES);
+#if CV_PC
+        memcpy(weights + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+    }
     if (code) {
         for (uint32_t i = 0; i < CV_COUNT; ++i) memcpy(code + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
 #if CV_WIDE
