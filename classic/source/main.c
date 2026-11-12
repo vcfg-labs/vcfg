@@ -669,6 +669,11 @@ static int g_ladder_notified __attribute__((unused)) = 0;
 static int g_ladder_inert_ik __attribute__((unused)) = -1;
 static int g_ladder_native60 __attribute__((unused)) = 0;
 static int g_ladder_60to30_logged __attribute__((unused)) = 0;
+static int g_late60_flag __attribute__((unused)) = 0;
+static int g_late60_done __attribute__((unused)) = 0;
+static int g_late60_req __attribute__((unused)) = 0;
+static int g_late60_active __attribute__((unused)) = 0;
+static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static char g_cv_fail_tag[32] __attribute__((unused)) = "";
 static size_t g_cv_fail_need __attribute__((unused)) = 0;
 static size_t g_cv_fail_free __attribute__((unused)) = 0;
@@ -3241,6 +3246,8 @@ static int np_auto_step2_defer(void)
         return 0;
     }
     g_auto_np_tried = 1;
+    g_np_hold_t0 = 0;
+    g_np_hold_over = 0;
     np_auto_arm(0);
     np_start();
     g_safe_done = 0;
@@ -3327,6 +3334,15 @@ static void ladder_memo_classic_step4(const char *why)
 {
     uint32_t fmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     if (!g_cv_fail_tag[0]) snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", why ? why : "CANVAS LOWMEM");
+    if (g_late60_active) {
+        STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> skipping classic-%s.auto, staying native + scan-only",
+              g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id);
+        lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> no classic memo on late start\n",
+           g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short);
+        canvas_lite_drop();
+        safe_refuse(why ? why : "CANVAS LOWMEM");
+        return;
+    }
     classic_memo_write(g_cv_fail_tag, fmt);
     g_ladder_wrote_memo = 1;
     STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto for next launch, refusing canvas this launch",
@@ -4252,6 +4268,7 @@ static void *io_thread(void *arg)
         sceKernelUsleep(cc_io_sleep_us(g_cc_iolazy, busy || g_cfg.game_vectors));   // 2 ms; iolazy 10 ms while idle
         g_cc_io_wakes++;
         busy = 0;
+        if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
         if (g_lgq_r != g_lgq_w) { lg_drain(); busy = 1; }
         if (g_log) {   // FTRACE: 15 records per line, each at least 6 real frames old (the monitor has completed it)
             uint32_t w = __atomic_load_n(&g_ft_w, __ATOMIC_ACQUIRE);
@@ -4332,7 +4349,7 @@ static void *io_thread(void *arg)
                 sceKernelGetSystemSwVersion(&sw);
                 char fl[96]; size_t fo = 0;
                 static const char *fn[] = { "mv_fg", "depth_fg", "gv_wide", "gv_scan", "netpool", "notify", "scanlog",
-                                            "canvas_10bit", "gmv_flags", "depth_probe" };
+                                            "canvas_10bit", "gmv_flags", "depth_probe", "late60" };
                 for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
                     char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
                     OrbisKernelStat st;
@@ -4403,6 +4420,7 @@ static void *io_thread(void *arg)
             lg("dump written: dump_prev/cur/mid.rgba (960x1080 RGBA8, left half of the screen) + dump_field.bin at frame %u\n", (unsigned)g_dump_frame);
             g_dump_frame = 0xFFFFFFFFu;
         }
+        __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
     }
     return NULL;
 }
@@ -5102,9 +5120,29 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                 rate_class = cls;
             }
             static int lock60_logged;
+            if (g_late60_active && !g_detected_60fps && cls == 60 && g_game_flip_rate <= 0) {
+                g_detected_60fps = 1;
+                snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+            }
             if (g_detected_60fps && n > INJECT_AFTER_FLIPS && low_fps_wins >= 2) {
                 if (g_inject_on == 0) {
-                    if (g_ladder_native60 && !g_ladder_60to30_logged) {
+                    if (g_late60_flag && g_auto_canvas && !g_bench_enabled && g_ladder_canvas_boot &&
+                        !g_ladder_classic_boot && g_canvas_mode && g_ladder_native60 && !g_late60_done &&
+                        g_mbuf_state == 0 && !g_safe_active && g_adapt_early_crashes < 2) {
+                        if (fg_auto_reenable_allowed(g_cfg.fps_lock)) {
+                            g_late60_done = 1;
+                            g_late60_req = 1;
+                            g_ladder_60to30_logged = 1;
+                            lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s) -> starting late canvas ladder\n",
+                               n, rfps, g_title_id);
+                            STAGE("LADDER: 60->30 seen at flip %u (%.1f fps) -> starting late canvas ladder", n, rfps);
+                        } else if (!lock60_logged) {
+                            lock60_logged = 1;
+                            g_ladder_60to30_logged = 1;
+                            lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s), fps_lock=60 -> late canvas stays off\n",
+                               n, rfps, g_title_id);
+                        }
+                    } else if (g_ladder_native60 && !g_ladder_60to30_logged) {
                         g_ladder_60to30_logged = 1;
                         lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s) after native_60fps exit; late canvas start disabled\n",
                            n, rfps, g_title_id);
@@ -5226,6 +5264,74 @@ static int auto_canvas_read_flag(void)
     return auto_canvas_decide(buf);
 }
 
+#define LATE60_FILE LOG_DIR "/late60"
+
+static int late60_ci_eq(const char *s, size_t n, const char *lit)
+{
+    size_t i = 0;
+    while (i < n && lit[i]) {
+        char a = s[i], b = lit[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (a != b) return 0;
+        i++;
+    }
+    return i == n && lit[i] == 0;
+}
+
+static int late60_title_match(const char *s, size_t n, const char *title)
+{
+    if (!title || !title[0]) return 0;
+    size_t i = 0;
+    while (i < n && title[i] == s[i]) i++;
+    if (i == n && title[i] == 0) return 1;
+#ifdef VCFG_TITLE_FAMILIES
+    if (n == 9u && s[0] == 'C' && s[1] == 'U' && s[2] == 'S' && s[3] == 'A') {
+        char id[10];
+        memcpy(id, s, 9u);
+        id[9] = 0;
+        return strcmp(vcfg_title_family(id), vcfg_title_family(title)) == 0;
+    }
+#endif
+    return 0;
+}
+
+// Late canvas start (/data/bb_probe/late60): absent (NULL) -> 0; '0' or 'off' -> 0;
+// empty/comment-only, '1', '*', 'on', 'all', or matching CUSAxxxxx (exact or family) -> 1.
+static int __attribute__((unused)) late60_decide(const char *txt, const char *title)
+{
+    if (!txt) return 0;
+    int any = 0;
+    for (const char *p = txt; *p;) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == '#' || *p == ';') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '#' && *p != ';') p++;
+        size_t n = (size_t)(p - s);
+        if (late60_ci_eq(s, n, "0") || late60_ci_eq(s, n, "off")) return 0;
+        if (late60_ci_eq(s, n, "1") || late60_ci_eq(s, n, "*") || late60_ci_eq(s, n, "on") || late60_ci_eq(s, n, "all"))
+            return 1;
+        if (late60_title_match(s, n, title)) return 1;
+        any = 1;
+    }
+    return !any;
+}
+
+static int __attribute__((unused)) late60_read_flag(void)
+{
+    char buf[256];
+    int fd = sceKernelOpen(LATE60_FILE, 0, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    buf[n] = 0;
+    return late60_decide(buf, g_title_id);
+}
+
 static size_t ladder_ours_dm(void)
 {
     size_t b = 0;
@@ -5332,7 +5438,7 @@ static void ladder_finish_frame120(uint32_t handle)
                (g_canvas_mode || g_fg_off || !mbufs_ready(handle))) {
         ladder_enter_scan_only();
         g_ladder_native60 = 1;
-        g_ladder_60to30_logged = 0;
+        g_ladder_60to30_logged = g_late60_done;
         step = 5;
         tag = "native_60fps";
         why = "game already ~60 fps -> native + scan-only";
@@ -5371,14 +5477,20 @@ static void ladder_finish_frame120(uint32_t handle)
             else if (!fg_res_supported(g_bw, g_bh)) cf = "CANVAS RES";
             step = 5;
             tag = "scan_only";
-            if (strstr(cf, "RES")) {
+            if (g_cv_fail_short > 0u) {
+                snprintf(why_buf, sizeof(why_buf),
+                         "FG impossible (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only",
+                         cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+                         g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt);
+                vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
+            } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
                          "FG impossible (%s: %ux%u, %s) -> native + scan-only", cf, g_bw, g_bh, cw);
                 vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);
             } else {
                 snprintf(why_buf, sizeof(why_buf),
                          "FG impossible (%s: fmt=0x%x, %s) -> native + scan-only", cf, fmt, cw);
-                vn_event_full(VN_LADDER_SCAN_ONLY, 0u, fmt, cf);
+                vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
             }
         }
         why = why_buf;
@@ -5435,10 +5547,10 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
         fclose(tf);
     }
     flush_map_run();
-    if (g_dbg_hooks) { crash_load_modules(); crash_handlers_install(); }
+    if (!g_late60_active && g_dbg_hooks) { crash_load_modules(); crash_handlers_install(); }
     cfg_reload_from_disk(1);
     char safe_reason[sizeof(g_inert_reason)];
-    if (g_safe_early) {
+    if (!g_late60_active && g_safe_early) {
         safe_marker(2);
         char cpath[64];
         snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
@@ -5484,6 +5596,46 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     LADDER_CALL(ladder_safe_refuse_scan_only());
     if (from_vout) g_vout_fg_inited = 1;
     save_adapt_ini();
+}
+
+static void late60_flip_step(uint32_t handle, int from_vout)
+{
+    int gate_held = 0;
+    if (g_late60_req) {
+        g_late60_req = 0;
+        g_late60_active = 1;
+        g_detected_60fps = 0;
+        g_inert_reason[0] = 0;
+        g_safe_done = 0;
+        g_ladder_native60 = 0;
+        g_last_disk_hash = 0;
+        if (from_vout) g_vout_fg_inited = 0;
+        while (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
+        gate_held = 1;
+        gv_scan_only_stop(alloc_gv_dm);
+    }
+    if (!g_late60_active) {
+        if (gate_held) __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+#ifdef VCFG_NETPOOL
+    g_np_deferred = NP_HOLD();
+    if (g_np_deferred) {
+        if (gate_held) __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+#endif
+    if (!gate_held) {
+        while (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
+        gate_held = 1;
+    }
+    vout_fg_ctx_init(handle, from_vout);
+    __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+#ifdef VCFG_NETPOOL
+    if (!g_np_deferred) g_late60_active = 0;
+#else
+    g_late60_active = 0;
+#endif
 }
 
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
@@ -5539,15 +5691,16 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 #ifdef VCFG_NETPOOL
     // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
     // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
-    if (g_flips == INJECT_AFTER_FLIPS || g_np_deferred) {
+    if ((g_flips == INJECT_AFTER_FLIPS || g_np_deferred) && !g_late60_active) {
         g_np_deferred = NP_HOLD();
         if (!g_np_deferred) vout_fg_ctx_init(handle, 0);
     }
 #else
-    if (g_flips == INJECT_AFTER_FLIPS) {
+    if (g_flips == INJECT_AFTER_FLIPS && !g_late60_active) {
         vout_fg_ctx_init(handle, 0);
     }
 #endif
+    if (g_late60_req || g_late60_active) late60_flip_step(handle, 0);
 
     if (on_sub_hibernation_gate(g_flips)) {
         g_prev2_idx = g_prev_idx;
@@ -6444,14 +6597,15 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 
 #if INJECT
-    if ((vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
-         (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS))
+    if (((vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
+          (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) && !g_late60_active)
 #ifdef VCFG_NETPOOL
         && !NP_HOLD()   // netpool: wait (bounded) for a pending pool; the next frames come back here
 #endif
         ) {
         vout_fg_ctx_init((uint32_t)handle, 1);
     }
+    if (g_late60_req || g_late60_active) late60_flip_step((uint32_t)handle, 1);
 
     if (on_sub_hibernation_gate(vf + g_flips)) {
         g_prev2_idx = g_prev_idx;
@@ -7585,6 +7739,12 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
                   has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
+        g_late60_done = 0;
+        g_late60_req = 0;
+        g_late60_active = 0;
+        g_late60_flag = (g_auto_canvas && m == 8 && !g_bench_enabled && g_canvas_mode) ? late60_read_flag() : 0;
+        if (g_late60_flag)
+            STAGE("late60: late canvas ladder enabled for %s (" LATE60_FILE ")", g_title_id);
         if (g_canvas_mode) {
             g_safe = 1;
             g_vq_on = 0;

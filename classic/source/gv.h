@@ -113,6 +113,7 @@ void gv_scan_gate(int blocked);
 void gv_scan_only_start(void);
 int  gv_scan_only_on(void);
 void gv_scan_only_flip(void);
+void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type));
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
