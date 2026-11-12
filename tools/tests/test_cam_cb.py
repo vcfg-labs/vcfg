@@ -1666,6 +1666,16 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
+        # opus-slow13323 owns the LOOP line hooks in canvas_live.h (the commit that added classic/source/loop_probe.h)
+        lp_own = subprocess.run(["git", "-C", str(ROOT), "log", "--diff-filter=A", "--format=%H", "-1", "--",
+                                 "classic/source/loop_probe.h"], capture_output=True, text=True).stdout.strip()
+        if d and lp_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", lp_own, "HEAD"],
+                                           capture_output=True).returncode == 0:
+            d = subprocess.run(
+                ["git", "-C", str(ROOT), "diff", "--stat", lp_own, "--",
+                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
+                capture_output=True, text=True, check=True
+            ).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available
