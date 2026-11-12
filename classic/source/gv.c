@@ -4633,6 +4633,8 @@ static void gvs_found(void)
 // R7 (IO thread, gvs_tick): a title with vectors FOUND this session or a gvcache entry never gives up; its search
 // after a loss is accounted like the give-up bound (walk CPU g_scan_cpu_ms, search time g_scan_min) and, once over the
 // cap, switches to the default slow budgets (g_search_slow) without clearing targets or gvcache
+// R8: counted whenever the search is not LOCKED, trusted vectors or not (trusted vectors without a capturable depth
+// target never lock and would scan for depth at 25 ms all session); only the slow flag, never a give-up
 static void gvs_slow_tick(uint64_t now)
 {
 #ifdef GVCAM_MAX_CAND
@@ -4643,7 +4645,7 @@ static void gvs_slow_tick(uint64_t now)
     uint64_t w = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
     uint64_t dt = g_slow_t_last && now > g_slow_t_last ? now - g_slow_t_last : 0;
     g_slow_t_last = now;
-    int count = on && !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !gvs_trusted_now() &&
+    int count = on && !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED);
     if (count) {
         if (!g_probe_idle && !g_scan_blocked) g_slow_act_us += dt;

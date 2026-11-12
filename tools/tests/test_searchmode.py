@@ -19,6 +19,8 @@
       R7: A title with vectors FOUND this session / in gvcache, then lost for good, obeys the walk-CPU / time cap: after it
           default slow budgets (10 ms, 24 pieces, 2 s pauses), no give-up; re-LOCK resets the cap (fails on 65677c1:
           `--verify-base-fails R7` with VCFG_TEST_ROOT at a 65677c1 tree).
+      R8: Trusted vectors but no capturable depth target (never LOCKED) also obey the cap -> slow depth search, vectors
+          kept (fails on 1908585).
 """
 import json
 import os
@@ -812,6 +814,54 @@ static void run_t5_r7(uint32_t *cam_dcb, uint32_t cam_ndw) {
     ASSERT(log_seen("GVS SEARCH slow: walk-CPU cap") && probe_pause_us(0) == 2000000u && g_mv_done == 0);
 }
 
+static void run_t5_r8(uint32_t *cam_dcb, uint32_t cam_ndw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+
+    // R8: vectors FOUND and trusted, but no capturable depth target -> never LOCKED; the search (depth scans) must
+    // still obey the cap: slow budgets after it, trusted vectors kept (no give-up)
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    ASSERT(g_gvscan == 0 && g_mvsearch == 1 && g_mvfg == 1 && g_zfg == 1);
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(P.scans == 1u);
+    {   // depth target lost for good (not capturable), vectors trusted by the canvas
+        uint32_t zg = z_write_begin();
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
+        z_write_end(zg);
+    }
+    g_sum_said |= 1;
+    V.addr = SIM_VEL_ADDR;
+    __atomic_store_n(&V.ok, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tr_gen, V.gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(gvs_trusted_now() == 1 && gv_search_locked() == 0 && !Z.ok);
+    P.empty = 0;
+    ASSERT(probe_pause_us(1) == GVS_SEARCH_RESCAN_US);   // fast depth search while unlocked
+    r7_budget(GVS_SEARCH_WALK_US, PM4_RS_PIECES_MAX);
+
+    g_scan_walk_us += (uint64_t)g_scan_cpu_ms * 1000ull + 500000ull;
+    g_now += 20000u;
+    gv_io_tick();
+    g_now += 20000u;
+    gv_io_tick();
+    ASSERT(log_seen("GVS SEARCH slow: walk-CPU cap"));
+    ASSERT(gvs_trusted_now() == 1 && V.ok == 1 && g_mv_done == 0 && !note_seen("NONE:"));   // vectors kept
+    P.empty = 0;
+    ASSERT(probe_pause_us(1) == ZFG_RESCAN_US && probe_pause_us(0) == 2000000u);
+    r7_budget(10000u, PM4_RS_PIECES);
+    __atomic_store_n(&g_tr_ok, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
+}
+
 static void run_t5_r3(uint32_t *cam_dcb, uint32_t cam_ndw) {
     void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
 
@@ -911,6 +961,7 @@ int main(int argc, char **argv) {
         else if (strcmp(only, "R6") == 0) run_t5_r6(cam_dcb, cam_ndw);
         else if (strcmp(only, "R3") == 0) run_t5_r3(cam_dcb, cam_ndw);
         else if (strcmp(only, "R7") == 0) run_t5_r7(cam_dcb, cam_ndw);
+        else if (strcmp(only, "R8") == 0) run_t5_r8(cam_dcb, cam_ndw);
         else ASSERT(0 && "unknown subtest");
         free(cam_dcb); free(dcb_pool);
         return 0;
@@ -1185,6 +1236,8 @@ int main(int argc, char **argv) {
     printf("T5_R3 camera-trusted LOCKED unlocks for rare 10 s slow depth rescan on Z loss and re-locks: OK\n");
     run_t5_r7(cam_dcb, cam_ndw);
     printf("T5_R7 found/gvcache title after permanent loss: CPU cap -> slow 10 ms / 24 pieces / 2 s, re-LOCK resets: OK\n");
+    run_t5_r8(cam_dcb, cam_ndw);
+    printf("T5_R8 trusted vectors without a depth target (never LOCKED): CPU cap -> slow depth search, vectors kept: OK\n");
 
     free(cam_dcb);
     free(dcb_pool);
@@ -1295,7 +1348,7 @@ def verify_base_fails() -> None:
             print(f"  base check {sub}: failed as expected ({why})")
     assert not passed, f"Subtests unexpectedly passed on the base: {passed}"
     print(f"verify_base_fails: ALL {len(subs)} subtests ({', '.join(subs)}) failed on the base as required "
-          "(R1-R6: 95dda1a, R7: 65677c1)")
+          "(R1-R6: 95dda1a, R7: 65677c1, R8: 1908585)")
 
 
 def main() -> None:
