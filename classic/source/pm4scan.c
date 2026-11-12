@@ -822,8 +822,13 @@ static void on_draw(pm4_frame_t *f)
                 if (f->rt[i].d.depth && f->rt[i].base == ((uint64_t)zb << 8)) { f->rt[i].flags |= PM4RT_DECOMP; f->rt[i].decomp++; }
         }
         if (!skip) {
-            scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, zslot);
-            scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, zslot);
+            if (f->cam_on) {
+                scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, zslot);
+                scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, zslot);
+            } else {
+                scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, -1);
+                scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, -1);
+            }
         }
     }
 }

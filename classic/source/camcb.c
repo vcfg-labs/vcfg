@@ -118,7 +118,7 @@ static int cam_tok_eq(const char *s, uint32_t n, const char *lit)
 int cam_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn)
 {
     if (!text) return CAM_MODE_OFF;
-    int tok_idx = 0, wild = 0, matched = 0, saw_cusa = 0, saw_shadow = 0;
+    int wild = 0, matched = 0, saw_cusa = 0, saw_shadow = 0;
     for (const char *p = text; *p;) {
         while (*p && cam_is_sep(*p)) p++;
         if (*p == '#') {
@@ -129,9 +129,8 @@ int cam_flag_decide(const char *text, const char *title, cam_same_title_fn same_
         const char *s = p;
         while (*p && !cam_is_sep(*p) && *p != '#') p++;
         uint32_t n = (uint32_t)(p - s);
-        if (tok_idx == 0 && (cam_tok_eq(s, n, "0") || cam_tok_eq(s, n, "off")))
+        if (cam_tok_eq(s, n, "0") || cam_tok_eq(s, n, "off"))
             return CAM_MODE_OFF;
-        tok_idx++;
         if (cam_tok_eq(s, n, "*") || cam_tok_eq(s, n, "1") || cam_tok_eq(s, n, "all")) {
             wild = 1;
             continue;

@@ -3404,11 +3404,11 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
 static void gvc_store(const char *why)
 {
     char text[512];
-    if (!GC.v.ok && !GC.z.ok && !GC.vfails && !g_gvc_cam[0]) return;
+    if (!GC.v.ok && !GC.z.ok && !GC.vfails && !(g_camcb && g_gvc_cam[0])) return;
     int ok = gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails);
     size_t k = strlen(text);
     if (ok && GC.vfails) { ok = snprintf(text + k, sizeof(text) - k, "vfails %u\n", GC.vfails) < (int)(sizeof(text) - k); k = strlen(text); }
-    if (ok && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
+    if (ok && g_camcb && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
     if (!ok || !gvc_fs_write(GC.path, text)) {
         lg("gvcache store FAILED %s (%s)\n", GC.path, why);
         return;
@@ -3424,7 +3424,7 @@ static void gvc_drop(const char *why)
     if (GC.file) gvc_fs_unlink(GC.path);
     lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
-    g_gvc_cam[0] = 0;
+    if (g_camcb) g_gvc_cam[0] = 0;
     GC.file = 0; GC.fails = 0;
 }
 static void gvc_load(void)
@@ -3435,10 +3435,10 @@ static void gvc_load(void)
     if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
     const char *why = "";
     uint64_t vf = 0;
-    g_gvc_cam[0] = 0;
+    if (g_camcb) g_gvc_cam[0] = 0;
     for (const char *l = text; *l; ) {
         if (!strncmp(l, "vfails ", 7)) gvc_kv(l, "vfails", 0, &vf);
-        else if (!strncmp(l, "cam ", 4)) {
+        else if (g_camcb && !strncmp(l, "cam ", 4)) {
             size_t cl = 0;
             while (l[cl] && l[cl] != '\n' && l[cl] != '\r' && cl + 1u < sizeof(g_gvc_cam)) { g_gvc_cam[cl] = l[cl]; cl++; }
             g_gvc_cam[cl] = 0;
@@ -3448,8 +3448,9 @@ static void gvc_load(void)
     }
     GC.vfails = vf > 99u ? 99u : (uint32_t)vf;
     if (!gvc_parse(text, g_title, g_appver, &GC.v, &GC.z, &GC.fails, &why) &&
-        !((GC.vfails || g_gvc_cam[0]) && strcmp(why, "no usable entry") == 0)) {
-        GC.vfails = 0; g_gvc_cam[0] = 0;
+        !((GC.vfails || (g_camcb && g_gvc_cam[0])) && strcmp(why, "no usable entry") == 0)) {
+        GC.vfails = 0;
+        if (g_camcb) g_gvc_cam[0] = 0;
         memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z)); GC.fails = 0;
         lg("gvcache %s not used: %s (running %s ver %s); replaced when a target is confirmed\n", GC.path, why, g_title,
            g_appver);
