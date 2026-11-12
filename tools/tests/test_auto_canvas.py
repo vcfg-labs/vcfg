@@ -2130,12 +2130,13 @@ def static_source_checks() -> None:
                        capture_output=True, text=True)
     if r.returncode == 0:
         changed = set(r.stdout.split())
-        # work-night merges work-pairs (tip 0911d13, which owns the profile.c / profile.h changes): a file counts as
-        # touched by this line only when it differs from BOTH 2fae3a2 and the pairs tip
-        p = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "0911d13", "--", *untouched],
-                           capture_output=True, text=True)
-        if p.returncode == 0:
-            changed &= set(p.stdout.split())
+        # work-night / work-night2 merge work-pairs (0911d13) and carbon-z411 (2b0853e / e82ce57, pm4scan.{c,h}):
+        # a file counts as touched here only when it differs from 2fae3a2 and those merged base tips
+        for base_tip in ("0911d13", "e82ce57"):
+            p = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", base_tip, "--", *untouched],
+                               capture_output=True, text=True)
+            if p.returncode == 0:
+                changed &= set(p.stdout.split())
         assert not changed, f"forbidden files modified since 2fae3a2:\n{sorted(changed)}"
 
 
