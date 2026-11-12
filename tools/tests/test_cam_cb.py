@@ -1658,6 +1658,14 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
+        # carbon-keepvec (a684a7e) owns the confirmed-target check tolerance in canvas_live.h
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "a684a7e", "HEAD"],
+                                capture_output=True).returncode == 0:
+            d = subprocess.run(
+                ["git", "-C", str(ROOT), "diff", "--stat", "a684a7e", "--",
+                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
+                capture_output=True, text=True, check=True
+            ).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available

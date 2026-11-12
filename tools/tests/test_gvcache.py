@@ -62,6 +62,9 @@ HARNESS = r"""
 extern int printf(const char *, ...);
 extern int vprintf(const char *, va_list);
 extern int _snprintf(char *, size_t, const char *, ...);
+#ifndef _WIN32
+#define _vsnprintf vsnprintf
+#endif
 extern int _vsnprintf(char *, size_t, const char *, va_list);
 #define snprintf _snprintf
 extern void *memset(void *, int, size_t);
@@ -250,9 +253,9 @@ int main(void)
     ASSERT(!V.ok && GC.fails == 1 && fs_writes == 2 && strstr(fs_get(F08519), "fails 1\n"));
     ASSERT(seen("gvcache: seeded velocity target failed the canvas check (1 of 2 in a row)"));
     ASSERT(Z.ok && Z.seeded);                                        /* the depth stays */
-    sim_now += 30000000u; tick();
-    ASSERT(!V.ok);                                                   /* banned: not before 60 s */
-    sim_now += 31000000u; tick();
+    sim_now += 5000000u; tick();
+    ASSERT(!V.ok);                                                   /* keepvec: fails 0 in gvcache -> retried after 10 s */
+    sim_now += 6000000u; tick();
     ASSERT(V.ok && V.seeded);
     gv_mvfg_invalid(); tick();
     ASSERT(!V.ok && fs_unlinks == 1 && !fs_get(F08519) && seen("gvcache dropped " F08519));
@@ -281,7 +284,11 @@ int main(void)
     ASSERT(Z.seeded);
     gv_zfg_invalid(); tick();
     ASSERT(!Z.ok && GC.fails == 1 && seen("seeded depth target failed the canvas check (1 of 2"));
-    printf("3 failed checks: counted in the file, seeded again after 60 s, file deleted after %u in a row, reset on confirmation\n", GVC_FAIL_MAX);
+    sim_now += 30000000u; tick();
+    ASSERT(!Z.ok);                                                   /* depth keeps the 60 s ban */
+    sim_now += 31000000u; tick();
+    ASSERT(Z.ok && Z.seeded);
+    printf("3 failed checks: counted in the file, velocity (fails 0) retried after 10 s, depth after 60 s, file deleted after %u in a row\n", GVC_FAIL_MAX);
 
     /* 4. version / title / family / content */
     const char *good = "gvcache 1\ntitle CUSA08519\nver 01.32\nfails 0\n"

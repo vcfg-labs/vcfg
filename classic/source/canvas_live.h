@@ -610,6 +610,12 @@ static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale d
 #else
 #define CV_WIDE 0
 #endif
+#if CV_TRUST && defined(GV_HAS_KEEPVEC)
+#define CV_KEEPVEC 1
+static uint32_t cv_mv_kgen = 0xffffffffu, cv_mv_bad_win = 0u, cv_mv_win_bad = 0u;
+#else
+#define CV_KEEPVEC 0
+#endif
 
 /* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
 static int canvas_mv_check_k(const float *st, float k);
@@ -1244,6 +1250,9 @@ static void canvas_harvest(void)
             cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);   /* -> the drop below (wide: the next decode) */
         }
 #endif
+#if CV_KEEPVEC
+        if (cv_mv_pgen != cv_mv_kgen) { cv_mv_kgen = cv_mv_pgen; cv_mv_bad_win = 0u; cv_mv_win_bad = 0u; }
+#endif
 #if CV_TRUST && CV_WIDE && defined(GV_HAS_FIT)
         /* gvfit: the shadow frame's cells (own flow, raw value, own error: gmv_stats blocks 1-2) to gv's IO thread */
         if (cv_mv_spend && cv_mv_wpend) gv_mvfg_fit((const float *)(g_work + CV_O(GMV_STATS)), cv_mv_wpgen);
@@ -1254,31 +1263,63 @@ static void canvas_harvest(void)
             cv_mvn_bad++;
             if (++cv_mv_bad == 15u) {
                 cv_mv_bad = 0;
-                /* a target seeded from gvcache: its failure is counted by gvcache (2 in a row drop the file), it
-                   does not use up one of the session's drops (review GVP Zh1) */
-                int seeded = gv_mvfg_seeded();
-#if CV_WIDE
-                uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
-                if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
-                if (!seeded && ++cv_mv_drops >= lim) {
+#if CV_KEEPVEC
+                int confirmed = gv_mvfg_confirmed(cv_mv_pgen);
+                if (confirmed) {
+                    if (cv_mvn_good >= cv_mvn_bad) {
+                        if (cv_mv_wpend) gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad);
+                        lg("CANVAS: confirmed game vectors kept on 15-frame check (good %u >= bad %u)\n",
+                           cv_mvn_good, cv_mvn_bad);
+                        CV_MV_WHY(0u);
+                    } else if (cv_mv_win_bad) {
+                        CV_MV_WHY(0u);
+                    } else if (++cv_mv_bad_win < 2u) {
+                        cv_mv_win_bad = 1u;
+                        if (cv_mv_wpend) gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad);
+                        lg("CANVAS: confirmed game vectors kept after 1 bad window (good %u < bad %u)\n",
+                           cv_mvn_good, cv_mvn_bad);
+                        CV_MV_WHY(0u);
+                    } else {
+                        cv_mv_bad_win = 0u;
+                        cv_mv_win_bad = 0u;
+                        confirmed = -1;
+                    }
+                }
+                if (!confirmed || confirmed < 0) {
+                    int seeded = gv_mvfg_seeded();
+                    int kdrop = confirmed < 0;
+                    int nodrop = seeded || kdrop;
 #else
-                const uint32_t lim = 3u;
-                if (!seeded && ++cv_mv_drops >= lim) {
+                {
+                    int seeded = gv_mvfg_seeded();
+                    int kdrop = 0;
+                    int nodrop = seeded;
 #endif
-                    cv_mv_off = 1;
-                    lg("CANVAS: game vectors failed the check %u times: FG without game vectors for this session\n", lim);
-                } else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
-                                      "drop (%u of %u used)\n", cv_mv_drops, lim);
-                else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
+#if CV_WIDE
+                    uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
+                    if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
+                    if (!nodrop && ++cv_mv_drops >= lim) {
+#else
+                    const uint32_t lim = 3u;
+                    if (!nodrop && ++cv_mv_drops >= lim) {
+#endif
+                        cv_mv_off = 1;
+                        lg("CANVAS: game vectors failed the check %u times: FG without game vectors for this session\n", lim);
+                    } else if (kdrop) lg("CANVAS: confirmed game vectors failed 2 bad windows: own flow, not counted as a "
+                                         "drop (%u of %u used)\n", cv_mv_drops, lim);
+                    else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
+                                        "drop (%u of %u used)\n", cv_mv_drops, lim);
+                    else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
 #if defined(GV_HAS_SCAN)
-                gv_mvfg_fail_why((cv_mv_why ? cv_mv_why : 1u) | (cv_mv_off ? 0x100u : 0u));
-                cv_mv_why = 0;
+                    gv_mvfg_fail_why((cv_mv_why ? cv_mv_why : 1u) | (cv_mv_off ? 0x100u : 0u));
+                    cv_mv_why = 0;
 #endif
 #if CV_TRUST && defined(GV_HAS_FIT)
-                gv_mvfg_invalid_gen(cv_mv_pgen);   /* the generation these checks judged; gv ignores a stale one */
+                    gv_mvfg_invalid_gen(cv_mv_pgen);   /* the generation these checks judged; gv ignores a stale one */
 #else
-                gv_mvfg_invalid();
+                    gv_mvfg_invalid();
 #endif
+                }
             }
         }
     }
@@ -1315,6 +1356,10 @@ static void canvas_harvest(void)
 #if CV_TRUST
     if (cv_mvn_shadow) gv_mvfg_window(cv_mvn_shadow, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mv_quiet);
     cv_mvn_shadow = 0;
+#endif
+#if CV_KEEPVEC
+    if (cv_mvn_good > 0u && cv_mvn_good >= cv_mvn_bad) cv_mv_bad_win = 0u;
+    cv_mv_win_bad = 0u;
 #endif
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
 #if CV_PC
