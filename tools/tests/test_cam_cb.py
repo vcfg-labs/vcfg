@@ -1666,11 +1666,11 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # opus-depthfix (54758c8) owns the depth drop hysteresis (cv_zcheck) in canvas_live.h
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "54758c8", "HEAD"],
+        # opus-depthfix (54758c8, DEPTHFIX-b 8030091) owns the depth drop hysteresis (cv_zcheck, cv_zstale_step) in canvas_live.h
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "8030091", "HEAD"],
                                 capture_output=True).returncode == 0:
             d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "54758c8", "--",
+                ["git", "-C", str(ROOT), "diff", "--stat", "8030091", "--",
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
