@@ -635,6 +635,11 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 15000u;
 #define GVS_CAM_WALK_US        10000u
 static volatile int g_search_locked = 0;
 static volatile int g_mv_done = 0;
+// R7: a title whose vectors were FOUND this session or stored in gvcache never gives up, but once its search after a
+// loss used the walk-CPU / time cap it falls back to the default slow budgets (g_search_slow: no 25 ms pieces, no
+// 1024-piece extension, slow pauses); reset when vectors / camera are trusted again (SEARCH -> LOCKED)
+static volatile int g_search_slow = 0;
+static uint64_t g_slow_cpu_us = 0, g_slow_act_us = 0, g_slow_walk_seen = 0, g_slow_t_last = 0;
 static volatile int g_cam_only_scan = 0;
 static uint64_t g_cam_only_t_last = 0, g_cam_only_us = 0;
 static uint32_t g_cam_only_zero = 0;
@@ -1515,7 +1520,7 @@ static void frame_begin(void)
     if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;
     if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
         if (g_cam_only_scan) R.pf.budget_us = GVS_CAM_WALK_US;
-        else if (!__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED))
+        else if (!__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
             R.pf.budget_us = !g_gvscan && g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : GVS_SEARCH_WALK_US;
     }
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
@@ -1869,6 +1874,7 @@ static void gv_frame_end_walk(void)
                     R.scan_us_sum += R.pf.us;
                     if (R.pf.us > R.scan_us_max) R.scan_us_max = R.pf.us;
                     if (R.rs.active && !g_scan_only && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) &&
+                        !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) &&
                         !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) &&
                         R.rs.pieces >= PM4_RS_PIECES_MAX - 1u && R.scan_pieces < GVS_SEARCH_MAX_PIECES)
                         R.rs.pieces = PM4_RS_PIECES_MAX - 2u;
@@ -2600,7 +2606,8 @@ static int mvfg_pick_wide(uint64_t now)
             if (x->base == g_mvw_unk_addr) b = u;
             else if (g_mvw_unk_n < GVW_UNK_MAX && now >= g_mvw_unk_next) {
                 uint64_t unk_gap = (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) ||
-                                    __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)) ? GVW_UNK_GAP_US : GVS_SEARCH_UNK_GAP_US;
+                                    __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) ||
+                                    __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED)) ? GVW_UNK_GAP_US : GVS_SEARCH_UNK_GAP_US;
                 g_mvw_unk_addr = x->base; g_mvw_unk_n++; g_mvw_unk_next = now + unk_gap;
                 lg("GVW writer unknown (T#-only, sampled late) %010llx 16_16 %s %ux%u, score %d: to the canvas check "
                    "(trial %u of %u this session; no known-writer candidate with score >= %d)\n", (unsigned long long)x->base,
@@ -3329,6 +3336,7 @@ static uint64_t probe_pause_us(int want)
 {
     int fast_search = g_mvsearch && !g_scan_only && !g_cam_only_scan &&
                       !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) &&
+                      !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) &&
                       !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
     uint64_t every = fast_search ? (want ? GVS_SEARCH_RESCAN_US : GVS_SEARCH_BASE_US)
                                  : (want ? ZFG_RESCAN_US : 2000000u);
@@ -4125,6 +4133,9 @@ static void searchmode_set_locked(int locked)
         g_cam_only_scan = 0;
         while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
         __atomic_store_n(&g_search_locked, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);   // R7: a new search after a later loss is fast again
+        g_slow_cpu_us = 0; g_slow_act_us = 0;
+        g_slow_walk_seen = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
         if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
         R.begun = 0; R.mode = 0; R.incomplete = 0; R.val = 0;
         if (g_pd_cur >= 0) { __atomic_store_n(&g_pd[g_pd_cur].st, 0, __ATOMIC_RELEASE); g_pd_cur = -1; }
@@ -4151,7 +4162,7 @@ static void searchmode_set_locked(int locked)
         gvs_prof_flush();
         return;
     }
-    int mv_done = __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);
+    int mv_done = __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) || __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED);
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     __atomic_store_n(&g_search_locked, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GPS[0].st, 0, __ATOMIC_RELEASE);
@@ -4619,6 +4630,44 @@ static void gvs_found(void)
     gvs_cands();
     gvs_prof_flush();
 }
+// R7 (IO thread, gvs_tick): a title with vectors FOUND this session or a gvcache entry never gives up; its search
+// after a loss is accounted like the give-up bound (walk CPU g_scan_cpu_ms, search time g_scan_min) and, once over the
+// cap, switches to the default slow budgets (g_search_slow) without clearing targets or gvcache
+static void gvs_slow_tick(uint64_t now)
+{
+#ifdef GVCAM_MAX_CAND
+    int on = (g_gvscan || (g_mvsearch && g_mvfg)) && !g_scan_done && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE);
+#else
+    int on = g_gvscan && !g_scan_done;
+#endif
+    uint64_t w = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
+    uint64_t dt = g_slow_t_last && now > g_slow_t_last ? now - g_slow_t_last : 0;
+    g_slow_t_last = now;
+    int count = on && !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !gvs_trusted_now() &&
+                !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED);
+    if (count) {
+        if (!g_probe_idle && !g_scan_blocked) g_slow_act_us += dt;
+        if (w > g_slow_walk_seen) g_slow_cpu_us += w - g_slow_walk_seen;
+    }
+    g_slow_walk_seen = w;
+    if (!count) return;
+    int cpu = g_slow_cpu_us >= (uint64_t)g_scan_cpu_ms * 1000u;
+    if (!cpu && g_slow_act_us < (uint64_t)g_scan_min * 60000000u) return;
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
+    if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+    if (g_mvsearch) {
+        if (g_gvscan) pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
+        else pm4_resume_policy(&R.rs, PM4_RS_PIECES, PM4_RS_GAP);
+    }
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    P.t_scan = now;
+    lg("GVS SEARCH slow: %s after a loss of known vectors (walk CPU %.2f s, search %.0f s): default slow budgets until "
+       "vectors or camera are trusted again (targets and gvcache kept)\n", cpu ? "walk-CPU cap" : "time cap",
+       gvs_s(g_slow_cpu_us), gvs_s(g_slow_act_us));
+    gvw_note("SEARCH slow: %s used after a loss of known vectors, default slow budgets until LOCKED again\n",
+             cpu ? "walk-CPU cap" : "time cap");
+}
 // IO thread (probe_tick) for every searched title: the give-up SUMMARY; gv_scan titles: search time, CPU budget, status
 // line every GVS_STATUS_US of search, and after a give-up no scans and no targets for the rest of the session
 static void gvs_tick(uint64_t now)
@@ -4641,7 +4690,7 @@ static void gvs_tick(uint64_t now)
     // scan2 (review F4): vectors confirmed this session (FOUND) or stored in gvcache from an earlier one: never NONE,
     // never the gv_scan stop (a fast turn dropping 15 checks must not switch confirmed vectors and depth off); losses
     // and re-seeding are gvcache's business, as for mv_fg titles
-    if ((g_sum_said & 1) || GC.v.ok) return;
+    if ((g_sum_said & 1) || GC.v.ok) { gvs_slow_tick(now); return; }
 #ifdef GVCAM_MAX_CAND
     if (__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) || V.c_ok || V.c_pend) {
         g_scan_t_last = now;
@@ -4906,6 +4955,7 @@ void gv_scan_only_start(void)
     g_gvwide = 1; g_mvsearch &= 0; g_mvsearch |= 1; g_gvscan = 1;
     g_probe_idle = 0; g_scan_blocked = 0; g_scan_done = 0;
     g_search_locked = 0; g_mv_done = 0; g_cam_only_scan = 0;
+    g_search_slow = 0; g_slow_cpu_us = 0; g_slow_act_us = 0; g_slow_walk_seen = 0; g_slow_t_last = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
@@ -4938,6 +4988,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     if (g_pd_mem < 0) g_pd_mem = 0;
     g_scan_state = 0; g_scan_done = 0; g_scan_blocked = 0; g_probe_idle = 0;
     g_search_locked = 0; g_mv_done = 0; g_cam_only_scan = 0;
+    g_search_slow = 0; g_slow_cpu_us = 0; g_slow_act_us = 0; g_slow_walk_seen = 0; g_slow_t_last = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
     {
         uint32_t zg = (Z.gen | 1u);

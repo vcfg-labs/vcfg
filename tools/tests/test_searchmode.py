@@ -16,6 +16,9 @@
       R5: 10 s retry of confirmed target (vc_retry_ready / gvc_seed_v) resets V.mem_addr = 0 and re-checks readability.
       R6: Atomic gv_zfg_invalid across submit + IO threads (seqlock CAS, no odd Z.gen leak or double Z.lost++).
       R3: Camera-trusted LOCKED unlocks for rare 10 s slow depth rescan when Z.ok is lost, then re-locks on restore.
+      R7: A title with vectors FOUND this session / in gvcache, then lost for good, obeys the walk-CPU / time cap: after it
+          default slow budgets (10 ms, 24 pieces, 2 s pauses), no give-up; re-LOCK resets the cap (fails on 65677c1:
+          `--verify-base-fails R7` with VCFG_TEST_ROOT at a 65677c1 tree).
 """
 import json
 import os
@@ -733,6 +736,82 @@ static void run_t5_r6(uint32_t *cam_dcb, uint32_t cam_ndw) {
 #endif
 }
 
+static void r7_budget(uint32_t want_us, uint32_t want_pieces) {
+    g_scan_state = 1;
+    frame_begin();
+    ASSERT(R.pf.budget_us == want_us && R.rs.max_pieces == want_pieces);
+    R.begun = 0; g_scan_state = 0; pm4_resume_abort(&R.rs);
+}
+
+static void run_t5_r7(uint32_t *cam_dcb, uint32_t cam_ndw) {
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+
+    // R7: a title whose vectors were FOUND this session (or are in gvcache) and then lost for good (menus, other
+    // modes) must not keep the 25 ms / 1024-piece / 1 s search uncapped: after the walk-CPU cap -> default slow budgets
+    // (no give-up, targets kept); re-LOCK resets the cap so a later loss gets its fast window again
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    ASSERT(g_gvscan == 0 && g_mvsearch == 1 && g_mvfg == 1 && g_zfg == 1);
+    g_scan_state = 1;
+    {
+        void *dcbs[1] = { cam_dcb };
+        uint32_t szs[1] = { cam_ndw * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+        gv_frame_end();
+    }
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(Z.ok == 1 && !V.ok && P.scans == 1u);
+    g_sum_said |= 1;   // FOUND earlier this session, now lost for good (no candidate, no trusted target)
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(gv_search_locked() == 0 && g_mv_done == 0);
+    P.empty = 0;
+    ASSERT(probe_pause_us(0) == GVS_SEARCH_BASE_US);   // the search after the loss starts fast
+    r7_budget(GVS_SEARCH_WALK_US, PM4_RS_PIECES_MAX);
+
+    // walk CPU past the cap (15 s): no give-up (g_mv_done 0, Z kept, no NONE summary), but slow budgets from now on
+    g_scan_walk_us += (uint64_t)g_scan_cpu_ms * 1000ull + 500000ull;
+    g_now += 20000u;
+    gv_io_tick();
+    g_now += 20000u;
+    gv_io_tick();
+    ASSERT(g_mv_done == 0 && g_scan_done == 0 && Z.ok == 1);
+    ASSERT(!note_seen("NONE:"));
+    ASSERT(log_seen("GVS SEARCH slow: walk-CPU cap"));
+    P.empty = 0;
+    ASSERT(probe_pause_us(0) == 2000000u && probe_pause_us(1) == ZFG_RESCAN_US);   // NOT 1 s / 2 s
+    ASSERT(R.rs.max_pieces == PM4_RS_PIECES && R.rs.gap == PM4_RS_GAP);           // NOT 1024 / gap 1
+    r7_budget(10000u, PM4_RS_PIECES);                                              // NOT 25 ms
+    // +60 s of further search: every scan that arms walks 10 ms pieces, never 25 ms
+    for (int s = 0; s < 60; s++) {
+        g_now += 1000000ull;
+        gv_io_tick();
+        if (g_scan_state == 1) r7_budget(10000u, PM4_RS_PIECES);
+    }
+    ASSERT(g_mv_done == 0 && Z.ok == 1);
+
+    // vectors trusted again -> LOCKED resets the cap; the next loss searches fast again, until its own cap
+    searchmode_set_locked(1);
+    ASSERT(gv_search_locked() == 1);
+    searchmode_set_locked(0);
+    ASSERT(gv_search_locked() == 0);
+    ASSERT(R.rs.max_pieces == PM4_RS_PIECES_MAX && R.rs.gap == GVS_SEARCH_GAP);
+    P.empty = 0;
+    ASSERT(probe_pause_us(0) == GVS_SEARCH_BASE_US);
+    r7_budget(GVS_SEARCH_WALK_US, PM4_RS_PIECES_MAX);
+    log_clear();
+    g_scan_walk_us += (uint64_t)g_scan_cpu_ms * 500ull;   // half the cap: still fast
+    g_now += 20000u;
+    gv_io_tick();
+    P.empty = 0;
+    ASSERT(probe_pause_us(0) == GVS_SEARCH_BASE_US && !log_seen("GVS SEARCH slow"));
+    g_scan_walk_us += (uint64_t)g_scan_cpu_ms * 600ull;   // over the cap of this new search
+    g_now += 20000u;
+    gv_io_tick();
+    P.empty = 0;
+    ASSERT(log_seen("GVS SEARCH slow: walk-CPU cap") && probe_pause_us(0) == 2000000u && g_mv_done == 0);
+}
+
 static void run_t5_r3(uint32_t *cam_dcb, uint32_t cam_ndw) {
     void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
 
@@ -831,6 +910,7 @@ int main(int argc, char **argv) {
         else if (strcmp(only, "R5") == 0) run_t5_r5(calls, call_dw);
         else if (strcmp(only, "R6") == 0) run_t5_r6(cam_dcb, cam_ndw);
         else if (strcmp(only, "R3") == 0) run_t5_r3(cam_dcb, cam_ndw);
+        else if (strcmp(only, "R7") == 0) run_t5_r7(cam_dcb, cam_ndw);
         else ASSERT(0 && "unknown subtest");
         free(cam_dcb); free(dcb_pool);
         return 0;
@@ -1103,6 +1183,8 @@ int main(int argc, char **argv) {
     printf("T5_R6 atomic gv_zfg_invalid + Z seqlock / Z.mem_addr reset (submit + IO race-free): OK\n");
     run_t5_r3(cam_dcb, cam_ndw);
     printf("T5_R3 camera-trusted LOCKED unlocks for rare 10 s slow depth rescan on Z loss and re-locks: OK\n");
+    run_t5_r7(cam_dcb, cam_ndw);
+    printf("T5_R7 found/gvcache title after permanent loss: CPU cap -> slow 10 ms / 24 pieces / 2 s, re-LOCK resets: OK\n");
 
     free(cam_dcb);
     free(dcb_pool);
@@ -1147,14 +1229,14 @@ def static_checks() -> None:
         bad = [i for i, x in enumerate(b) if x >= 128]
         assert not bad, f"{fn} has non-ASCII bytes at {bad[:5]}"
 
-    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "3299672^{commit}"], capture_output=True)
+    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "a09149c^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "3299672", "--",
+            ["git", "-C", str(ROOT), "diff", "--name-only", "a09149c", "--",
              "classic/source/gvcam.h", "classic/source/pm4scan.c", "classic/source/pm4scan.h"],
             capture_output=True, text=True, check=True
         ).stdout.strip()
-        assert d == "", f"forbidden camera/pm4scan diff vs 3299672: {d}"
+        assert d == "", f"forbidden camera/pm4scan diff vs a09149c (camfix): {d}"
 
     print("T4 static: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, 7-bit ASCII, 0 gvcam.h/pm4scan.* diffs: OK")
 
@@ -1200,7 +1282,8 @@ def invoke_driver(built, bb: pathlib.Path, subtest: str | None = None):
 def verify_base_fails() -> None:
     built = build_driver()
     passed = []
-    for sub in ("R1", "R4", "R5", "R6", "R3"):
+    subs = [x for x in sys.argv[1:] if not x.startswith("-")] or ["R1", "R4", "R5", "R6", "R3"]
+    for sub in subs:
         bb = OUT / f"bb_{sub}"
         bb.mkdir(parents=True, exist_ok=True)
         r = invoke_driver(built, bb, sub)
@@ -1209,9 +1292,10 @@ def verify_base_fails() -> None:
         else:
             tail = (r.stdout or "").strip().splitlines()
             why = tail[-1] if tail else f"rc={r.returncode}"
-            print(f"  95dda1a check {sub}: failed as expected ({why})")
-    assert not passed, f"Subtests unexpectedly passed on 95dda1a: {passed}"
-    print("verify_base_fails: ALL 5 subtests (R1, R4, R5, R6, R3) failed on 95dda1a as required")
+            print(f"  base check {sub}: failed as expected ({why})")
+    assert not passed, f"Subtests unexpectedly passed on the base: {passed}"
+    print(f"verify_base_fails: ALL {len(subs)} subtests ({', '.join(subs)}) failed on the base as required "
+          "(R1-R6: 95dda1a, R7: 65677c1)")
 
 
 def main() -> None:
