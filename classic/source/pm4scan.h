@@ -151,6 +151,7 @@ typedef struct {
 #define PM4_CAMF_CS      0x0010u  // bound in CS user data
 #define PM4_CAMF_CSTAA   0x0020u  // bound in a CS dispatch that sampled a scene / depth T#
 #define PM4_CAMF_MAINZ   0x0040u  // shared by >= 50% of z-draws of the main depth target
+#define PM4_CAMF_RING    0x0080u  // one binding seen at several addresses (ring-allocated / per-draw CB or EUD table)
 
 typedef struct {
     uint64_t base;                    // GPU virtual address (4-byte aligned)
@@ -288,6 +289,9 @@ typedef struct {
     uint32_t ncam_watch; pm4_cam_watch_t cam_watch[PM4_MAX_CAM_WATCH];
     uint64_t cam_z_base[PM4_CAM_ZSLOTS]; uint32_t ncam_z;
     uint64_t cam_tbl_ptr[PM4_CAM_TBL_CACHE]; uint64_t cam_tbl_mask[PM4_CAM_TBL_CACHE]; uint32_t ncam_tbl;
+    // CAMFIX (pm4_rank): the depth target the camera bindings are ranked against (the display-shaped depth with the most
+    // z-draws: the geometry pass), and the descriptor + ordinal gvcam anchors its watch to. cam_main_ok 0 = none.
+    int cam_main_ok; uint64_t cam_main_base; pm4_desc_t cam_main_desc; uint32_t cam_main_ord, cam_main_zdraws;
 } pm4_frame_t;
 
 void pm4_frame_begin(pm4_frame_t *f);
