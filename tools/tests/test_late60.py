@@ -1,0 +1,1009 @@
+#!/usr/bin/env python3
+"""LATE60 regression suite (host-compiled against real C slices of main.c, gv.c, vnotify.c).
+
+Verifies late canvas ladder activation on sustained 60->30 fps drop (/data/bb_probe/late60):
+1. Flag gating: missing /data/bb_probe/late60, '0', 'off', or unlisted CUSA preserves byte-for-byte
+   native_60fps behavior (0 extra boot STAGE lines, 0 DM bytes, logs 'late canvas start disabled').
+   Empty file, '1', '*', 'on', exact CUSA09171, or regional family enables late60.
+2. Sustained 60->30 transition (low_fps_wins >= 2; 1-window dip ignored) on CUSA09171 (fmt 0x88000000,
+   no per-game config so g_fg_off==1 after frame 120): stops scan-only under g_io_gate, runs the exact
+   frame-120 vout_fg_ctx_init -> safe_try_activate path, activates Step 3 canvas_10bit in a separate
+   top-index VideoOut group (base=15), clears g_fg_off, and sets g_inject_on=8.
+3. Step 2 netpool deferral (CANVAS LOWMEM -> np_auto_step2_defer -> NP_HOLD -> netpool) on both
+   SubmitAndFlip and decoupled VideoOutSubmitFlip paths, plus 30->60 bounce-back during NP_HOLD.
+4. Late canvas failure (CANVAS LOWMEM without pool, CANVAS HDR PQ): skips Step 4 (never writes
+   classic-<CUSA>.auto, never switches to classic), returns to Step 5 native + scan-only with 0 DM bytes.
+5. Guards: bb_io g_io_gate trylock exclusion, single-shot re-entrancy guard across 30->60->30 menu trips
+   (zero UnregisterBuffers / second RegisterBuffers), fps_lock=60 honored, and classic boot (CUSA10249
+   cv_classic_title / classic-<CUSA>.auto, g_mbuf_state==1) 100% untouched.
+6. Real gv.c gv_scan_only_stop(): resets active (1) and finished (2, g_scan_done=1) scan-only states under
+   g_lock and restores gv_probe_load(alloc) for both unlisted and searched titles.
+"""
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def load_cfg(root: pathlib.Path) -> tuple[pathlib.Path | None, bool]:
+    cand = root / "config.json"
+    if cand.exists():
+        cfg = json.loads(cand.read_text(encoding="utf-8"))
+        llvm = pathlib.Path(cfg["llvm_bin"]) if "llvm_bin" in cfg else None
+        use_win = sys.platform == "win32" and llvm is not None and (llvm / "clang.exe").exists()
+        return llvm, use_win
+    return None, False
+
+
+def host_cc() -> str:
+    for c in ("clang", "cc", "gcc"):
+        p = shutil.which(c)
+        if p:
+            return p
+    raise AssertionError("no host C compiler found")
+
+
+def run_c(root: pathlib.Path, tmpdir: pathlib.Path, name: str, c_src: str,
+          extra_defs: list[str] | None = None) -> str:
+    llvm, use_win = load_cfg(root)
+    extra_defs = extra_defs or []
+    inc_dirs = [root / "classic" / "source", root / "overlay"]
+    src_p = tmpdir / f"{name}.c"
+    src_p.write_text(c_src, encoding="utf-8")
+    incs: list[str] = []
+    for d in inc_dirs:
+        incs.extend(["-I", str(d)])
+    if use_win and llvm is not None:
+        bc = tmpdir / f"{name}.bc"
+        subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
+                        *extra_defs, *incs, "-emit-llvm", "-c", str(src_p), "-o", str(bc)], check=True)
+        r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(bc)],
+                           capture_output=True, text=True)
+    else:
+        exe = tmpdir / name
+        flags = ["-fno-pie", "-no-pie", "-fsigned-char"] if sys.platform.startswith("linux") else ["-fsigned-char"]
+        subprocess.run([host_cc(), *flags, "-O1", "-fno-builtin", "-w", *extra_defs, *incs,
+                        str(src_p), "-lm", "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout[-4000:] + "\n" + r.stderr[-4000:] + "\n")
+        raise AssertionError(f"{name} failed with exit {r.returncode}")
+    return r.stdout
+
+
+def between(src: str, a: str, b: str) -> str:
+    s = src.find(a)
+    assert s >= 0, f"missing start marker: {a!r}"
+    e = src.find(b, s)
+    assert e > s, f"missing end marker: {b!r}"
+    return src[s:e]
+
+
+def extract_fn(src: str, pattern: str) -> str:
+    m = re.search(pattern, src, re.M)
+    assert m, f"function pattern not found: {pattern}"
+    pos = src.index("{", m.start())
+    depth, end = 1, pos + 1
+    while depth:
+        depth += (src[end] == "{") - (src[end] == "}")
+        end += 1
+    return src[m.start():end] + "\n"
+
+
+def test_0_symbols_present(root: pathlib.Path) -> None:
+    main_c = (root / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+    gv_h = (root / "classic" / "source" / "gv.h").read_text(encoding="utf-8")
+    gv_c = (root / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
+    for sym in ("LATE60_FILE", "late60_decide", "late60_read_flag", "late60_flip_step",
+                "g_late60_flag", "g_late60_done", "g_late60_req", "g_late60_active", "g_io_gate"):
+        assert sym in main_c, f"main.c missing late60 symbol: {sym}"
+    assert "gv_scan_only_stop" in gv_h, "gv.h missing gv_scan_only_stop declaration"
+    assert "void gv_scan_only_stop(" in gv_c, "gv.c missing gv_scan_only_stop implementation"
+
+
+def test_1_late60_ladder_and_guards(root: pathlib.Path, tmpdir: pathlib.Path) -> None:
+    main_c = (root / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+    cv_h = (root / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
+
+    ladder_vars = between(main_c, "#define S14_KEEP", "#ifndef LADDER_CALL")
+    np_step2_slice = between(main_c, "#ifdef VCFG_NETPOOL\nstatic int np_pool_present(void)",
+                             "static void ladder_record_cv_shortfall(")
+    safe_slice = between(main_c, "static void ladder_record_cv_shortfall(",
+                         "static uint64_t g_pace_next = 0;")
+    cfg_reload_fn = extract_fn(main_c, r"^static void cfg_reload_from_disk\(int force\)\n\{")
+    tick_60 = between(main_c, "// 1.4: Auto-detect 60 fps games during warmup",
+                      "        g_fps_win_t = now;")
+    ladder_part = between(main_c, "#define AUTO_CANVAS_FILE ",
+                          "// Shared FG context initializer")
+    vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
+    late60_fn = extract_fn(main_c, r"^static void late60_flip_step\(uint32_t handle, int from_vout\)\n\{")
+    gnm_hook_slice = between(main_c, "#ifdef VCFG_NETPOOL\n    // netpool: the frame-120 set-up",
+                             "    if (on_sub_hibernation_gate(g_flips))")
+    vout_hook_slice = between(main_c, "    if (((vf == INJECT_AFTER_FLIPS",
+                              "    if (on_sub_hibernation_gate(vf + g_flips))")
+    io_gate_enter = between(main_c, "        g_cc_io_wakes++;\n        busy = 0;\n",
+                            "        if (g_lgq_r != g_lgq_w)")
+    boot_late60 = between(main_c, "        if (m == 8 && !g_bench_enabled && !g_canvas_mode)",
+                          "        if (g_canvas_mode) {")
+    cv_decide_slice = between(cv_h, "#define CV_10BIT_FILE ", "/* end canvas_10bit */")
+
+    # Verify io_thread releases g_io_gate at the bottom of the loop and lists "late60" in HEADER flags
+    io_fn = extract_fn(main_c, r"^static void \*io_thread\(void \*arg\)\n\{")
+    assert "__atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);" in io_fn, "io_thread missing g_io_gate release"
+    assert '"late60"' in io_fn, 'io_thread HEADER flags list missing "late60"'
+
+    c_src = f"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include "title_families.h"
+#include "pace_policy.h"
+#include "canvas_plan.h"
+#define VN_HOST 1
+static int g_vn_flag_mode = 0;
+static uint64_t g_sim_now = 1000000ull;
+static uint64_t vn_now(void) {{ return g_sim_now; }}
+static int vn_host_flag(char *b, int cap) {{ (void)b; (void)cap; return g_vn_flag_mode; }}
+static void vn_host_send(const char *m) {{ (void)m; }}
+#include "vnotify.c"
+
+#define VCFG_NETPOOL 1
+#define NP_DIR "/data/bb_probe"
+#define LOG_DIR "/data/bb_probe"
+#define INJECT_AFTER_FLIPS 120u
+#define VOV_NBUF 2u
+#define GNM_T6_ALT_TILE_MODE_NEO (1u << 24)
+#define GVL_ON 1u
+#define GPU_SZ      0x70000u
+#define GPU_SZ_BASE 0x50000u
+#define WORK_SZ_8   0x1200000u
+#define CV_POOL_BYTES      0x2080000u
+#define CV_CTL_BYTES       0x10000u
+#define CV_LIMIT           0x3200000u
+#define CV_LITE_FLEX_BYTES 0x700000u
+#define CV_LITE_FLEX_MARGIN 0x1000000u
+#define CV_LITE_POOL_RING  0x11C0000u
+#define CV_LITE_POOL_HIST  0x19C0000u
+#define CV_720_SURFACE     0x384000u
+#define CV_CODE_OFFSET     0x1FA0000u
+#define CV_HISTORY_OFFSET  0x17A0000u
+#define CV_NP_SCRATCH      1u
+#define CV_NP_HISTORY      2u
+
+#define ASSERT(c) do {{ if (!(c)) {{ fprintf(stderr, "ASSERT FAILED line %d: %s\\n", __LINE__, #c); exit(1); }} }} while (0)
+
+typedef struct {{ uint32_t width, height, pitchInPixel, tilingMode, format; }} VoAttr;
+typedef struct {{
+    int framegen, mode, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, overlay,
+        menu_opacity, below30, shallow_queue, shave_mode, reg_mode, present_copy, pace_order, vout_path;
+}} fg_config_t;
+
+/* Virtual FS for host tests */
+typedef struct {{ char path[128]; char data[512]; int used; }} vfile_t;
+static vfile_t g_vfs[24];
+static int g_memo_writes = 0;
+
+static void vfs_clear(void) {{ memset(g_vfs, 0, sizeof(g_vfs)); g_memo_writes = 0; }}
+static void vfs_set(const char *path, const char *data) {{
+    for (int i = 0; i < 24; i++) {{
+        if (g_vfs[i].used && strcmp(g_vfs[i].path, path) == 0) {{
+            snprintf(g_vfs[i].data, sizeof(g_vfs[i].data), "%s", data ? data : "");
+            return;
+        }}
+    }}
+    for (int i = 0; i < 24; i++) {{
+        if (!g_vfs[i].used) {{
+            g_vfs[i].used = 1;
+            snprintf(g_vfs[i].path, sizeof(g_vfs[i].path), "%s", path);
+            snprintf(g_vfs[i].data, sizeof(g_vfs[i].data), "%s", data ? data : "");
+            return;
+        }}
+    }}
+    ASSERT(0 && "vfs full");
+}}
+static void vfs_del(const char *path) {{
+    for (int i = 0; i < 24; i++) if (g_vfs[i].used && strcmp(g_vfs[i].path, path) == 0) g_vfs[i].used = 0;
+}}
+static vfile_t *vfs_find(const char *path) {{
+    for (int i = 0; i < 24; i++) if (g_vfs[i].used && strcmp(g_vfs[i].path, path) == 0) return &g_vfs[i];
+    return NULL;
+}}
+
+static int sceKernelOpen(const char *p, int flags, int mode) {{
+    (void)mode;
+    vfile_t *f = vfs_find(p);
+    if (flags & 0x200 /*O_CREAT*/) {{
+        if (strstr(p, "classic-") && strstr(p, ".auto")) g_memo_writes++;
+        vfs_set(p, "");
+        f = vfs_find(p);
+    }}
+    return f ? (int)(f - g_vfs) + 10 : -1;
+}}
+static long sceKernelRead(int fd, void *buf, size_t cap) {{
+    if (fd < 10 || fd >= 34 || !g_vfs[fd - 10].used) return -1;
+    size_t n = strlen(g_vfs[fd - 10].data);
+    if (n > cap) n = cap;
+    memcpy(buf, g_vfs[fd - 10].data, n);
+    return (long)n;
+}}
+static long sceKernelWrite(int fd, const void *buf, size_t n) {{
+    if (fd < 10 || fd >= 34 || !g_vfs[fd - 10].used) return -1;
+    size_t k = n < sizeof(g_vfs[fd - 10].data) - 1u ? n : sizeof(g_vfs[fd - 10].data) - 1u;
+    memcpy(g_vfs[fd - 10].data, buf, k);
+    g_vfs[fd - 10].data[k] = 0;
+    return (long)k;
+}}
+static int sceKernelClose(int fd) {{ (void)fd; return 0; }}
+static int sceKernelUnlink(const char *p) {{ vfs_del(p); return 0; }}
+static void sceKernelUsleep(unsigned us) {{ g_sim_now += us; }}
+static uint64_t sceKernelGetProcessTime(void) {{ return g_sim_now; }}
+
+/* Redirect fopen(LOG_DIR "/inject", "r") to not read host filesystem */
+static FILE *late60_fopen(const char *p, const char *m) {{ (void)p; (void)m; return NULL; }}
+#define fopen late60_fopen
+
+/* Simulated memory + VideoOut state */
+static size_t g_sim_dm_total = 0x140000000ull;
+static size_t g_sim_dm_free  = 0x010000000ull;
+static size_t g_sim_flex_free = 0x04000000ull;
+static size_t g_sim_dm_used = 0, g_sim_flex_used = 0;
+static uint8_t g_arena[0x4000000];
+static size_t g_arena_off = 0;
+
+static size_t sceKernelGetDirectMemorySize(void) {{ return g_sim_dm_total; }}
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out) {{ *out = g_sim_flex_free; return 0; }}
+static int sceKernelIsNeoMode(void) {{ return 0; }}
+static size_t dm_avail(size_t align) {{
+    (void)align;
+    return g_sim_dm_free > g_sim_dm_used ? (g_sim_dm_free - g_sim_dm_used) : 0u;
+}}
+
+static char g_logbuf[65536];
+static size_t g_logn = 0;
+static int g_stage_lines = 0;
+static void lg(const char *fmt, ...) {{
+    char b[512]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+    size_t k = strlen(b);
+    if (g_logn + k + 1 < sizeof(g_logbuf)) {{ memcpy(g_logbuf + g_logn, b, k); g_logn += k; g_logbuf[g_logn] = 0; }}
+}}
+#define STAGE(fmt, ...) do {{ g_stage_lines++; lg("STAGE: " fmt "\\n", ##__VA_ARGS__); }} while (0)
+
+{cv_decide_slice}
+
+/* Engine globals matching main.c */
+static fg_config_t g_cfg, g_menu_edit;
+static char g_title_id[16] = "CUSA09171";
+static char g_inert_reason[80] = "";
+static int g_inject_on = 8, g_canvas_mode = 1, g_fg_off = 0, g_detected_60fps = 0, g_bench_enabled = 0;
+static int g_safe = 1, g_safe_done = 0, g_safe_never = 0, g_safe_early = 0, g_safe_active = 0;
+static int g_adapt_early_crashes = 0, g_known_game = 0, g_menu_open = 0, g_dbg_hooks = 0;
+static int g_mbuf_state = 0, g_ngame = 3, g_nbuf = 3, g_game_idx_hi = 3, g_work_garlic = 1, g_runtime_2buf = 0;
+static int g_is_neo = 0, g_vout_fg_inited = 0, g_fmt_supported = 1, g_game_flip_rate = 0;
+static uint32_t g_flips = 0, g_vo_submit_flips = 0;
+static uint32_t g_t_is_neo = 0, g_t_dfmt = 10u, g_bw = 1920u, g_bh = 1080u, g_pitch = 1920u;
+static int32_t g_tile_override = -1, g_tile_sweep = 0;
+static uint64_t g_buf[16];
+static int g_mbase = 0, g_nmid = 0, g_pcopy_avail = 0, g_pcopy_k = 1;
+static int32_t g_ext_attr_slot = -1;
+static int g_ext_nm = 0;
+static void *g_ext_va[8];
+static VoAttr g_attr = {{ 1920u, 1080u, 1920u, 0u, 0x80000000u }}, g_ext_attr;
+static uint32_t g_osd_real_fps_x10 = 0, g_last_disk_hash = 0, g_dbg_alloc_fail = 0, g_dbg_allocs = 0;
+static uint32_t g_avail_reserve_n = 0, g_cv_boot_reserve_n = 0;
+static int g_mem_tight = 0, g_shave_n = 0, g_cv_reserve_off = 0, g_dm_no_flex = 0;
+static int g_cv_lite = 0, g_cv_720 = 0;
+static uint32_t g_cv_np = 0;
+static uint64_t g_cv_np_base[4];
+static int g_np_work = 0, g_np_deferred = 0;
+static uint64_t g_np_hold_t0 = 0;
+static int g_np_hold_over = 0;
+static int g_opt_phase = 0, g_opt_early = 0, g_opt_marker = 0;
+static int g_opt_notex = 0, g_opt_notpg = 0, g_opt_noanc = 0, g_opt_notp = 0, g_opt_nomf = 0, g_opt_nofgk = 0;
+static void *g_dump_mem = 0;
+static uint32_t g_dump_req = 0, g_dump_frame = 0;
+static uint32_t g_gv_letters_base = 0;
+
+typedef struct {{ volatile int st; int on, forced; size_t size; char title[16]; uint64_t base; }} np_state_t;
+enum {{ NP_OFF = 0, NP_WAIT = 1, NP_READY = 2, NP_FAIL = 3 }};
+static np_state_t g_np;
+
+{ladder_vars}
+
+static void *g_dump_buf = 0, *g_pre_mem = 0, *g_pre_work = 0, *g_gpu = 0, *g_pre_gpu = 0, *g_pbuf = 0;
+static void *cv_ctl = 0, *g_cv_flex = 0, *g_cv_hist = 0;
+static long g_dump_phys = -1, g_pre_mem_phys = -1, g_pre_work_phys = -1, g_gpu_phys = -1, g_pre_gpu_phys = -1;
+static long g_pbuf_phys = -1, cv_ctl_phys = -1, g_cv_hist_phys = -1;
+static size_t g_dump_sz = 0, g_pre_size = 0, g_pre_work_sz = 0, g_gpu_sz = 0, g_pbuf_sz = 0, g_cv_hist_sz = 0;
+
+static int g_sim_scan_only = 0, g_sim_scan_stops = 0, g_sim_stop_saw_gate = 0, g_sim_vout_saw_gate = 0;
+static int g_sim_io_starts = 0, g_sim_gv_starts = 0, g_sim_mon_starts = 0, g_sim_gv_armed = 0;
+static int g_reg_calls = 0, g_unreg_calls = 0, g_last_reg_base = -1, g_last_reg_nm = 0, g_np_starts = 0;
+
+static void *sim_bump(size_t sz) {{
+    size_t al = (sz + 0xFFFu) & ~(size_t)0xFFFu;
+    if (g_arena_off + al > sizeof(g_arena)) g_arena_off = 0;
+    void *p = g_arena + g_arena_off;
+    g_arena_off += al;
+    return p;
+}}
+static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, long *phys_out) {{
+    (void)s; (void)e; (void)align; (void)type;
+    if (dm_avail(align) < len) return NULL;
+    g_sim_dm_used += len;
+    if (phys_out) *phys_out = (long)(0x10000000ull + g_sim_dm_used);
+    return sim_bump(len);
+}}
+static void *alloc_mbufs(size_t need) {{
+    return alloc_dm_range(0, (long)g_sim_dm_total, need, 0x200000u, 3, &g_pre_mem_phys);
+}}
+static void *alloc_flex_gpu(size_t len, size_t align) {{
+    (void)align;
+    if (g_sim_flex_free - g_sim_flex_used < len) return NULL;
+    g_sim_flex_used += len;
+    return sim_bump(len);
+}}
+static void *alloc_work_early(size_t wsz, int type) {{
+    return alloc_dm_range(0, (long)g_sim_dm_total, wsz, 0x10000u, type, &g_pre_work_phys);
+}}
+static void *alloc_gv_dm(size_t len, size_t align, int type) {{
+    long ph = -1;
+    return alloc_dm_range(0, (long)g_sim_dm_total, len, align, type, &ph);
+}}
+static void free_dm_block(void **va, long *ph, size_t *sz, const char *tag) {{
+    (void)tag;
+    if (*va && *sz) {{
+        if (*ph >= 0) {{ if (g_sim_dm_used >= *sz) g_sim_dm_used -= *sz; }}
+        else {{ if (g_sim_flex_used >= *sz) g_sim_flex_used -= *sz; }}
+    }}
+    *va = NULL; *ph = -1; *sz = 0;
+}}
+static void release_early_dump(void) {{ free_dm_block(&g_dump_buf, &g_dump_phys, &g_dump_sz, "dump"); }}
+static void release_early_mem(void) {{ free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "mem"); }}
+static void release_early_work(void) {{
+    if (g_np_work) {{ g_pre_work = NULL; g_pre_work_sz = 0; g_pre_work_phys = -1; g_np_work = 0; return; }}
+    free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "work");
+}}
+static void release_early_gpu(void) {{
+    free_dm_block(&g_pre_gpu, &g_pre_gpu_phys, &g_pre_gpu_sz_dummy, "gpu");
+}}
+"""
+    # Fix g_pre_gpu_sz -> g_gpu_sz in release_early_gpu helper cleanly:
+    c_src = c_src.replace(
+        'free_dm_block(&g_pre_gpu, &g_pre_gpu_phys, &g_pre_gpu_sz_dummy, "gpu");',
+        'if (g_pre_gpu) free_dm_block(&g_pre_gpu, &g_pre_gpu_phys, &g_gpu_sz, "pre_gpu");\n'
+        '    if (g_gpu) free_dm_block(&g_gpu, &g_gpu_phys, &g_gpu_sz, "gpu");'
+    )
+    c_src += f"""
+static void release_pbuf(void) {{ free_dm_block(&g_pbuf, &g_pbuf_phys, &g_pbuf_sz, "pbuf"); }}
+static void shrink_early_mem_to_ex(size_t keep, int why) {{ (void)keep; (void)why; }}
+static size_t total_shaved_bytes(void) {{ return 0; }}
+static void canvas_lite_drop(void) {{
+    if (g_cv_flex) {{
+        if (g_sim_flex_used >= CV_LITE_FLEX_BYTES) g_sim_flex_used -= CV_LITE_FLEX_BYTES;
+        g_cv_flex = NULL;
+    }}
+    g_cv_lite = 0;
+}}
+static void canvas_work_free(const char *tag) {{ release_early_work(); (void)tag; }}
+static int canvas_ctl_alloc(void) {{
+    size_t sz = CV_CTL_BYTES;
+    cv_ctl = alloc_dm_range(0, (long)g_sim_dm_total, sz, 0x10000u, 3, &cv_ctl_phys);
+    return cv_ctl != NULL;
+}}
+static void canvas_close(void) {{
+    if (cv_ctl) {{ size_t sz = CV_CTL_BYTES; free_dm_block(&cv_ctl, &cv_ctl_phys, &sz, "ctl"); }}
+    g_cv_np = 0;
+}}
+static int canvas_ring_listed(void) {{ return 0; }}
+static int canvas_720_flag(void) {{ return 0; }}
+static int canvas_pcl_flag(void) {{ return 0; }}
+static size_t safe_surface_stride(void) {{ return 0x7F8000u; }}
+static size_t cv_pool_need(void) {{
+    if (g_cv_lite == 1) return CV_LITE_POOL_RING;
+    if (g_cv_lite == 2) return CV_LITE_POOL_HIST;
+    return CV_POOL_BYTES;
+}}
+static int canvas_dm_fits(size_t one, size_t pool) {{
+    size_t scan = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    size_t need = scan + pool + CV_CTL_BYTES + (g_sim_gv_armed ? GPU_SZ : GPU_SZ_BASE) + 0x400000u;
+    return dm_avail(0x200000u) >= need;
+}}
+static int canvas_lite_choose(size_t one, int force_pcl) {{
+    (void)force_pcl;
+    if (g_sim_flex_free - g_sim_flex_used < CV_LITE_FLEX_BYTES + CV_LITE_FLEX_MARGIN) return 0;
+    return canvas_dm_fits(one, CV_LITE_POOL_HIST) ? 2 : 0;
+}}
+static int canvas_np_choose(size_t one) {{
+    (void)one;
+    if (g_np.st != NP_READY || g_np.size < 0x2000000u) return 0;
+    size_t scan = 0x800000u;
+    if (dm_avail(0x200000u) < scan + CV_CTL_BYTES + GPU_SZ_BASE + 0x400000u) return 0;
+    g_cv_np = CV_NP_SCRATCH | CV_NP_HISTORY;
+    g_cv_np_base[0] = g_np.base;
+    return 1;
+}}
+static void canvas_np_report(size_t one, int nm) {{ (void)one; (void)nm; }}
+
+static int np_strike_read(void) {{
+    char p[96]; snprintf(p, sizeof(p), NP_DIR "/netpool-%s.nopool", g_title_id);
+    return vfs_find(p) != NULL;
+}}
+static void np_start(void) {{
+    g_np_starts++;
+    if (g_np.st == NP_OFF) g_np.st = NP_WAIT;
+}}
+#define NP_HOLD_US 3000000ull
+static int NP_HOLD(void) {{
+    if (!g_np.on) return 0;
+    if (g_np.st == NP_READY || g_np.st == NP_FAIL || g_np_hold_over) return 0;
+    if (!g_np_hold_t0) g_np_hold_t0 = g_sim_now;
+    if (g_sim_now - g_np_hold_t0 >= NP_HOLD_US) {{ g_np_hold_over = 1; return 0; }}
+    return 1;
+}}
+
+static int gv_armed(void) {{ return g_sim_gv_armed; }}
+static int gv_scan_only_on(void) {{ return g_sim_scan_only == 1; }}
+static void gv_scan_only_start(void) {{ if (!g_sim_scan_only) g_sim_scan_only = 1; }}
+static void gv_scan_only_stop(void *(*alloc)(size_t, size_t, int)) {{
+    (void)alloc;
+    g_sim_stop_saw_gate = (__atomic_load_n(&g_io_gate, __ATOMIC_ACQUIRE) == 1u);
+    g_sim_scan_stops++;
+    g_sim_scan_only = 0;
+}}
+static void gv_set_letters(uint32_t l) {{ (void)l; }}
+static void gv_set_display(const uint64_t *b, int n, uint32_t w, uint32_t h) {{ (void)b; (void)n; (void)w; (void)h; }}
+static void gv_start(int on) {{ if (on) g_sim_gv_starts++; }}
+static void io_start(void) {{ g_sim_io_starts++; }}
+static void mon_start(void) {{ g_sim_mon_starts++; io_start(); }}
+#define LADDER_IO_START() io_start()
+#define LADDER_CALL(x) x
+
+static int mbufs_ready(uint32_t h) {{ (void)h; return g_mbuf_state == 1; }}
+static int fg_res_supported(uint32_t w, uint32_t h) {{ return w == 1920u && h == 1080u; }}
+static int cusa10249_audio_fix(void) {{ return strcmp(g_title_id, "CUSA10249") == 0; }}
+static int is_cusa06782(void) {{ return strcmp(g_title_id, "CUSA06782") == 0; }}
+static void on_register_buffers_2buf(int ng, size_t one) {{ (void)ng; (void)one; }}
+static int safe_one_group(uint32_t h, void *const *ext, int nm, int base, int32_t *slot) {{
+    (void)h; (void)ext; (void)nm; (void)base; (void)slot; return 0;
+}}
+static int32_t sim_RegisterBuffers(int32_t h, int32_t start, void *const *addrs, int32_t num, const VoAttr *attr) {{
+    (void)h; (void)addrs; (void)attr;
+    g_reg_calls++;
+    g_last_reg_base = start;
+    g_last_reg_nm = num;
+    return 1;
+}}
+static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx) {{ (void)h; (void)idx; g_unreg_calls++; return 0; }}
+static int32_t sim_SetFlipRate(int32_t h, int32_t rate) {{ (void)h; (void)rate; return 0; }}
+#define HOOK_CONTINUE(fn, type, ...) sim_##fn(__VA_ARGS__)
+#define sim_sceVideoOutRegisterBuffers sim_RegisterBuffers
+#define sim_sceVideoOutSetFlipRate sim_SetFlipRate
+
+static int read_mode_raw(void) {{ return 8; }}
+static void flush_map_run(void) {{
+    if (g_late60_active) g_sim_vout_saw_gate = (__atomic_load_n(&g_io_gate, __ATOMIC_ACQUIRE) == 1u);
+}}
+static void crash_load_modules(void) {{ ASSERT(!g_late60_active); }}
+static void crash_handlers_install(void) {{ ASSERT(!g_late60_active); }}
+static void safe_marker(int st) {{ (void)st; ASSERT(!g_late60_active); }}
+static void tile_load(void) {{}}
+static void save_adapt_ini(void) {{}}
+static void safe_refuse(const char *why) {{
+    snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why);
+    g_safe_done = 1;
+    g_safe_active = 0;
+    g_inject_on = 0;
+    release_early_mem();
+    release_early_work();
+    release_early_gpu();
+}}
+
+static void cfg_defaults(fg_config_t *c) {{
+    memset(c, 0, sizeof(*c));
+    c->framegen = (g_known_game && !g_detected_60fps) ? 1 : 0;
+    c->mode = 8;
+    c->sharpness = 50;
+    c->hud_protect = 1;
+    c->game_vectors = 1;
+    c->menu_opacity = 80;
+}}
+static int parse_ini_file(const char *path, fg_config_t *c, uint32_t *hash_io) {{
+    vfile_t *f = vfs_find(path);
+    if (!f) return 0;
+    if (hash_io) *hash_io ^= (uint32_t)strlen(f->data) + 17u;
+    if (strstr(f->data, "framegen=0")) c->framegen = 0;
+    if (strstr(f->data, "framegen=1")) c->framegen = 1;
+    if (strstr(f->data, "fps_lock=60")) c->fps_lock = 60;
+    return 1;
+}}
+static int file_flags_ex(uint32_t *h) {{ (void)h; return -1; }}
+static void apply_adapt_ini(fg_config_t *c, uint32_t *h) {{ (void)c; (void)h; }}
+static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
+    (void)reason;
+    g_cfg = *c;
+    g_fg_off = !c->framegen;
+}}
+
+{cfg_reload_fn}
+{np_step2_slice}
+{safe_slice}
+{ladder_part}
+{vout_fn}
+{late60_fn}
+
+static void sim_tick_win(uint32_t n, uint32_t sm_rfps, uint32_t handle) {{
+    double rfps = (double)sm_rfps / 10.0;
+    uint64_t now = g_sim_now, g_fps_win_t = 0;
+    (void)g_fps_win_t;
+    {{
+{tick_60}
+        g_fps_win_t = now;
+    }}
+}}
+
+static void sim_gnm_flip_hook(uint32_t handle) {{
+    int on_sub_hibernation_gate_dummy = 0; (void)on_sub_hibernation_gate_dummy;
+#define on_sub_hibernation_gate(x) 0
+{gnm_hook_slice}
+    if (on_sub_hibernation_gate(g_flips)) {{}}
+#undef on_sub_hibernation_gate
+}}
+
+static void sim_vout_flip_hook(uint32_t vf, int32_t handle) {{
+#define on_sub_hibernation_gate(x) 0
+{vout_hook_slice}
+    if (on_sub_hibernation_gate(vf + g_flips)) {{}}
+#undef on_sub_hibernation_gate
+}}
+
+static int sim_io_try_body(void) {{
+    int busy = 0, g_lgq_r = 0, g_lgq_w = 0, g_cc_io_wakes = 0;
+    (void)busy; (void)g_lgq_r; (void)g_lgq_w; (void)g_cc_io_wakes;
+    for (int iter = 0; iter < 1; iter++) {{
+{io_gate_enter}
+        __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+        return 1;
+    }}
+    return 0;
+}}
+
+static void reset_session(const char *title, uint32_t fmt, uint32_t dfmt, size_t dm_free, int classic_boot) {{
+    memset(&g_vn, 0, sizeof(g_vn));
+    g_vn_state = 1;
+    g_logn = 0; g_logbuf[0] = 0; g_stage_lines = 0;
+    snprintf(g_title_id, sizeof(g_title_id), "%s", title);
+    g_inert_reason[0] = 0;
+    g_sim_dm_free = dm_free;
+    g_sim_dm_used = 0;
+    g_sim_flex_used = 0;
+    g_inject_on = 8;
+    g_canvas_mode = classic_boot ? 0 : 1;
+    g_fg_off = 0;
+    g_detected_60fps = 0;
+    g_bench_enabled = 0;
+    g_safe = classic_boot ? 0 : 1;
+    g_safe_done = 0; g_safe_never = 0; g_safe_early = classic_boot ? 0 : 1; g_safe_active = 0;
+    g_adapt_early_crashes = 0;
+    g_known_game = classic_boot ? 1 : vcfg_is_verified_family(title);
+    g_menu_open = 0; g_dbg_hooks = 1;
+    g_mbuf_state = classic_boot ? 1 : 0;
+    g_ngame = 3; g_nbuf = classic_boot ? 6 : 3; g_game_idx_hi = 3;
+    g_buf[0] = 0x100000; g_buf[1] = 0x900000; g_buf[2] = 0x1100000;
+    for (int i = 3; i < 16; i++) g_buf[i] = 0;
+    g_is_neo = 0; g_vout_fg_inited = 0; g_fmt_supported = 1; g_game_flip_rate = 0;
+    g_flips = 0; g_vo_submit_flips = 0;
+    g_t_dfmt = dfmt; g_bw = 1920u; g_bh = 1080u; g_pitch = 1920u;
+    g_attr.format = fmt; g_cv_scanout_fmt = fmt; g_cv_10bit = 0;
+    g_auto_canvas = auto_canvas_read_flag();
+    g_auto_10bit_used = 0;
+    g_ladder_canvas_boot = classic_boot ? 0 : 1;
+    g_ladder_classic_boot = classic_boot ? 1 : 0;
+    g_ladder_memo_boot = 0; g_ladder_wrote_memo = 0; g_ladder_memo_line[0] = 0;
+    g_auto_np_tried = 0; g_auto_np_waiting = 0;
+    g_ladder_notified = 0; g_ladder_inert_ik = -1;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0;
+    g_late60_flag = 0; g_late60_done = 0; g_late60_req = 0; g_late60_active = 0; g_io_gate = 0;
+    g_cv_lite = 0; g_cv_720 = 0; g_cv_np = 0; g_np_work = 0; g_np_deferred = 0;
+    g_np_hold_t0 = 0; g_np_hold_over = 0;
+    memset(&g_np, 0, sizeof(g_np));
+    g_pre_mem = NULL; g_pre_work = NULL; g_gpu = NULL; g_pre_gpu = NULL; g_pbuf = NULL;
+    cv_ctl = NULL; g_cv_flex = NULL; g_cv_hist = NULL;
+    g_pre_size = g_pre_work_sz = g_gpu_sz = g_pbuf_sz = g_cv_hist_sz = 0;
+    g_sim_scan_only = 0; g_sim_scan_stops = 0; g_sim_stop_saw_gate = 0; g_sim_vout_saw_gate = 0;
+    g_sim_io_starts = 0; g_sim_gv_starts = 0; g_sim_mon_starts = 0; g_sim_gv_armed = 0;
+    g_reg_calls = 0; g_unreg_calls = 0; g_last_reg_base = -1; g_last_reg_nm = 0; g_np_starts = 0;
+    g_last_disk_hash = 0;
+    cfg_defaults(&g_cfg);
+
+    /* Execute real plugin_load late60 flag read snippet */
+    int m = 8, has_memo = 0;
+    (void)has_memo;
+    int stages_before = g_stage_lines;
+    {{
+{boot_late60}
+    }}
+    if (!vfs_find(LATE60_FILE) && !classic_boot) {{
+        ASSERT(g_stage_lines == stages_before);   /* 0 extra STAGE lines when flag file is absent */
+    }}
+}}
+
+int main(void) {{
+    /* 1. Flag token parser (late60_decide) */
+    ASSERT(late60_decide(NULL, "CUSA09171") == 0);
+    ASSERT(late60_decide("", "CUSA09171") == 1);
+    ASSERT(late60_decide("   # comment only\\n  ; second comment\\n", "CUSA09171") == 1);
+    ASSERT(late60_decide("0\\n", "CUSA09171") == 0);
+    ASSERT(late60_decide("off\\n", "CUSA09171") == 0);
+    ASSERT(late60_decide("OFF # disabled\\n", "CUSA09171") == 0);
+    ASSERT(late60_decide("1\\n", "CUSA09171") == 1);
+    ASSERT(late60_decide("*\\n", "CUSA09171") == 1);
+    ASSERT(late60_decide("on\\n", "CUSA09171") == 1);
+    ASSERT(late60_decide("CUSA00411 CUSA10249\\n", "CUSA09171") == 0);
+    ASSERT(late60_decide("CUSA00411, CUSA09171\\n", "CUSA09171") == 1);
+    ASSERT(late60_decide("CUSA08532\\n", "CUSA08519") == 1);   /* regional family match */
+
+    /* 2. Default (no /data/bb_probe/late60): 60->30 stays native_60fps byte-for-byte */
+    vfs_clear();
+    reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);
+    ASSERT(g_late60_flag == 0);
+    g_flips = 100; sim_tick_win(100, 599u, 1u);
+    ASSERT(g_detected_60fps == 1);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    ASSERT(g_inject_on == 0 && g_ladder_native60 == 1 && g_sim_scan_only == 1 && g_sim_dm_used == 0);
+    g_flips = 200; sim_tick_win(200, 327u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 240; sim_tick_win(240, 327u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_inject_on == 0 && g_reg_calls == 0 && g_sim_scan_stops == 0 && g_sim_dm_used == 0);
+    ASSERT(strstr(g_logbuf, "late canvas start disabled") != NULL);
+
+    /* 3. CUSA09171 with /data/bb_probe/late60: 59.9 fps menu -> 1-win dip ignored -> sustained 32.7 fps -> Step 3 canvas_10bit */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "CUSA09171\\n");
+    reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);
+    ASSERT(g_late60_flag == 1);
+    g_flips = 100; sim_tick_win(100, 599u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    ASSERT(g_inject_on == 0 && g_fg_off == 1 && g_cfg.framegen == 0 && g_ladder_native60 == 1);
+    /* Simulate scan-only having ALREADY finished 2 scans in the menu (g_scan_only == 2) */
+    g_sim_scan_only = 2;
+
+    /* Transient 1-window dip to 32.7 fps then back to 59.9 fps: must NOT fire */
+    g_flips = 160; sim_tick_win(160, 327u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_req == 0 && g_late60_done == 0 && g_inject_on == 0);
+    g_flips = 220; sim_tick_win(220, 599u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_req == 0 && g_late60_done == 0);
+
+    /* Sustained 2-window drop to 32.7 fps -> fires late canvas ladder! */
+    g_flips = 260; sim_tick_win(260, 327u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_req == 0 && g_inject_on == 0);
+    g_flips = 300; sim_tick_win(300, 327u, 1u);
+    ASSERT(g_late60_req == 1 && g_late60_done == 1);
+    sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_req == 0 && g_late60_active == 0);
+    ASSERT(g_sim_scan_stops == 1 && g_sim_stop_saw_gate == 1 && g_sim_vout_saw_gate == 1);
+    ASSERT(g_sim_scan_only == 0);
+    ASSERT(g_inject_on == 8 && g_safe_active == 1 && g_mbuf_state == 1);
+    ASSERT(g_cfg.framegen == 1 && g_fg_off == 0 && g_detected_60fps == 0);
+    ASSERT(g_reg_calls == 1 && g_last_reg_base == 15 && g_last_reg_nm == 1 && g_unreg_calls == 0);
+    ASSERT(strstr(g_logbuf, "starting late canvas ladder") != NULL);
+    ASSERT(strstr(g_logbuf, "LADDER step 3 (canvas_10bit)") != NULL);
+
+    /* Re-entrancy & 30 -> 60 -> 30 menu round-trip: never unregisters or re-runs ladder */
+    g_flips = 400; sim_tick_win(400, 599u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 440; sim_tick_win(440, 327u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 480; sim_tick_win(480, 327u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_reg_calls == 1 && g_unreg_calls == 0 && g_sim_scan_stops == 1 && g_inject_on == 8 && g_mbuf_state == 1);
+
+    /* 4. Step 2 auto netpool deferral on decoupled VideoOutSubmitFlip path */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "*\\n");
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_session("CUSA09171", 0x80000000u, 10u, 0x01800000ull /* 24 MB DM: fits 8MB display+ctl+gpu with pool, not full 32MB pool */, 0);
+    g_flips = 0;
+    g_vo_submit_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_vo_submit_flips = 120; sim_vout_flip_hook(120, 1);
+    ASSERT(g_inject_on == 0 && g_vout_fg_inited == 1 && g_ladder_native60 == 1);
+    /* Advance clock past NP_HOLD_US to prove np_auto_step2_defer resets g_np_hold_t0 for late60 */
+    g_sim_now += 10000000ull;
+    g_vo_submit_flips = 160; sim_tick_win(160, 300u, 1u); sim_vout_flip_hook(160, 1);
+    g_vo_submit_flips = 200; sim_tick_win(200, 300u, 1u); sim_vout_flip_hook(200, 1);
+    /* First try saw CANVAS LOWMEM -> armed netpool and deferred */
+    ASSERT(g_np.on == 1 && g_np_starts == 1 && g_np_deferred == 1 && g_late60_active == 1 && g_inject_on == 0 && g_reg_calls == 0);
+    /* Next vout flip while pool still NP_WAIT: stays deferred, zero duplicate vout_fg_ctx_init calls */
+    g_sim_now += 500000ull;
+    g_vo_submit_flips = 201; sim_vout_flip_hook(201, 1);
+    ASSERT(g_np_deferred == 1 && g_late60_active == 1 && g_reg_calls == 0);
+    /* Pool becomes ready -> next vout flip completes Step 2 netpool activation! */
+    g_np.st = NP_READY; g_np.size = 0x2000000u; g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
+    g_vo_submit_flips = 202; sim_vout_flip_hook(202, 1);
+    ASSERT(g_np_deferred == 0 && g_late60_active == 0 && g_vout_fg_inited == 1);
+    ASSERT(g_inject_on == 8 && g_cv_np != 0 && g_reg_calls == 1 && g_last_reg_base == 15);
+    ASSERT(strstr(g_logbuf, "LADDER step 2 (netpool)") != NULL);
+
+    /* 5. 30 -> 60 bounce-back during NP_HOLD deferral refuses 60FPS NATIVE without writing classic-.auto */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "1");
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_session("CUSA09171", 0x80000000u, 10u, 0x01800000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_flips = 160; sim_tick_win(160, 300u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 200; sim_tick_win(200, 300u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_active == 1 && g_np_deferred == 1);
+    /* Bounce back to 60 fps while waiting on NP_HOLD */
+    g_flips = 260; sim_tick_win(260, 600u, 1u);
+    ASSERT(g_detected_60fps == 1);
+    g_np.st = NP_READY; g_np.size = 0x2000000u; g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
+    sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_active == 0 && g_inject_on == 0 && g_reg_calls == 0 && g_memo_writes == 0);
+    ASSERT(g_sim_scan_only == 1 && g_sim_dm_used == 0);
+
+    /* 6. Late canvas failure (CANVAS LOWMEM without pool & CANVAS HDR PQ): NO classic-.auto, Step 5 scan-only */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "");   /* empty file = enabled for all */
+    reset_session("CUSA09171", 0x80000000u, 10u, 0x00400000ull /* 4 MB DM, no pool */, 0);
+    g_sim_flex_free = 0;         /* lite also impossible */
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_flips = 160; sim_tick_win(160, 300u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 200; sim_tick_win(200, 300u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_inject_on == 0 && g_reg_calls == 0 && g_memo_writes == 0 && g_ladder_wrote_memo == 0);
+    ASSERT(vfs_find(LOG_DIR "/classic-CUSA09171.auto") == NULL);
+    ASSERT(g_sim_scan_only == 1 && g_sim_dm_used == 0 && g_sim_flex_used == 0);
+    ASSERT(strstr(g_logbuf, "LADDER step 5 (scan_only)") != NULL);
+    {{
+        char nm[160] = {{0}};
+        g_sim_now += 4000000ull;
+        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then verify VN_LADDER_SCAN_ONLY carries shortfall MB */
+        ASSERT(vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1);
+        g_sim_now += 4000000ull;
+        ASSERT(vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1);
+        ASSERT(strstr(nm, "VCFG: мало памяти (-") != NULL);
+    }}
+    g_sim_flex_free = 0x04000000ull;
+
+    /* Same for HDR PQ (0x88740000) late failure: no classic-.auto */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "1");
+    reset_session("CUSA09171", 0x88740000u, 9u, 0x10000000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_flips = 160; sim_tick_win(160, 300u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 200; sim_tick_win(200, 300u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_inject_on == 0 && g_memo_writes == 0 && vfs_find(LOG_DIR "/classic-CUSA09171.auto") == NULL);
+    ASSERT(strstr(g_logbuf, "LADDER step 5 (scan_only)") != NULL);
+
+    /* 7. fps_lock=60 honored & classic boot (CUSA10249, g_mbuf_state==1) 100% untouched */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "1");
+    vfs_set(LOG_DIR "/config.ini", "fps_lock=60\\n");
+    reset_session("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    g_flips = 160; sim_tick_win(160, 300u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 200; sim_tick_win(200, 300u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_req == 0 && g_inject_on == 0 && g_reg_calls == 0);
+
+    /* Classic boot (CUSA10249 without netpool: g_ladder_classic_boot=1, g_canvas_mode=0, g_mbuf_state=1) */
+    vfs_clear();
+    vfs_set(LATE60_FILE, "1");
+    reset_session("CUSA10249", 0x80000000u, 10u, 0x10000000ull, 1 /* classic_boot */);
+    g_pre_mem = sim_bump(0x800000u); g_pre_mem_phys = 0x20000000L; g_pre_size = 0x800000u; g_sim_dm_used = 0x800000u;
+    g_flips = 100; sim_tick_win(100, 600u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    ASSERT(g_inject_on == 8 && g_mbuf_state == 1 && g_pre_mem != NULL && g_sim_scan_only == 0);
+    g_flips = 160; sim_tick_win(160, 300u, 1u); sim_gnm_flip_hook(1u);
+    g_flips = 200; sim_tick_win(200, 300u, 1u); sim_gnm_flip_hook(1u);
+    ASSERT(g_late60_req == 0 && g_late60_done == 0 && g_reg_calls == 0 && g_unreg_calls == 0);
+    ASSERT(g_detected_60fps == 0 && g_fg_off == 0 && g_sim_gv_starts >= 1 && g_pre_mem != NULL);
+
+    /* 8. bb_io g_io_gate trylock exclusion */
+    __atomic_store_n(&g_io_gate, 1u, __ATOMIC_RELEASE);
+    ASSERT(sim_io_try_body() == 0);   /* io_thread skipped tick while late60 holds gate */
+    ASSERT(__atomic_load_n(&g_io_gate, __ATOMIC_ACQUIRE) == 1u);
+    __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+    ASSERT(sim_io_try_body() == 1);   /* io_thread runs normally once gate is released */
+    ASSERT(__atomic_load_n(&g_io_gate, __ATOMIC_ACQUIRE) == 0u);
+
+    printf("SUITE1_OK\\n");
+    return 0;
+}}
+"""
+    out = run_c(root, tmpdir, "test_late60_suite1", c_src)
+    assert "SUITE1_OK" in out
+
+
+def test_2_gv_scan_only_stop_real_gvc(root: pathlib.Path, tmpdir: pathlib.Path) -> None:
+    gv_dir = tmpdir / "bb_probe"
+    (gv_dir / "profiles").mkdir(parents=True, exist_ok=True)
+    gv_c = (root / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
+    gv_mod = gv_c.replace('#include <Common.h>', '// host test')
+    gv_mod = gv_mod.replace('#define GV_DIR      "/data/bb_probe"',
+                            f'#define GV_DIR      "{gv_dir.as_posix()}"')
+    gv_p = tmpdir / "gv_late60_host.inc"
+    gv_p.write_text(gv_mod, encoding="utf-8")
+
+    c_src = f"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#define ASSERT(c) do {{ if (!(c)) {{ fprintf(stderr, "ASSERT FAILED line %d: %s\\n", __LINE__, #c); exit(1); }} }} while (0)
+
+typedef struct {{ void *unk01; void *unk02; uint64_t offset; int32_t prot; int32_t unk04; unsigned isFlexibleMemory : 1; unsigned isDirectMemory : 1; unsigned isStack : 1; unsigned isPooledMemory : 1; unsigned isCommitted : 1; char name[32]; }} OrbisKernelVirtualQueryInfo;
+typedef struct {{ uint32_t mode; }} OrbisKernelStat;
+struct proc_info {{ char titleid[16]; char version[8]; }};
+
+static uint64_t g_now_us = 1000000ull;
+static char g_cur_title[16] = "CUSA09171";
+static size_t g_alloc_bytes = 0;
+
+static int sys_sdk_proc_info(struct proc_info *pi) {{
+    memset(pi, 0, sizeof(*pi));
+    snprintf(pi->titleid, sizeof(pi->titleid), "%s", g_cur_title);
+    snprintf(pi->version, sizeof(pi->version), "01.00");
+    return 0;
+}}
+static uint64_t sceKernelGetProcessTime(void) {{ return g_now_us; }}
+static int sceKernelIsNeoMode(void) {{ return 0; }}
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out) {{ *out = 0x4000000u; return 0; }}
+static int sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int flags) {{
+    (void)prot; (void)flags;
+    *addr = calloc(1, len);
+    return *addr ? 0 : -1;
+}}
+static int sceKernelMunmap(void *addr, size_t len) {{ (void)len; free(addr); return 0; }}
+static long sceKernelWrite(int fd, const void *b, size_t n) {{ (void)fd; (void)b; return (long)n; }}
+static int sceKernelVirtualQuery(const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize) {{
+    (void)flags; (void)infoSize;
+    uintptr_t a = (uintptr_t)addr;
+    if (a < 0x100000u) return -1;
+    memset(info, 0, sizeof(*info));
+    info->unk01 = (void *)(a & ~(uintptr_t)0xFFFu);
+    info->unk02 = (void *)((a & ~(uintptr_t)0xFFFu) + 0x100000u);
+    info->unk04 = 0x13;
+    info->isCommitted = 1;
+    return 0;
+}}
+static int sceKernelQueryMemoryProtection(void *addr, void **start, void **end, int32_t *prot) {{
+    uintptr_t a = (uintptr_t)addr;
+    if (a < 0x100000u) return -1;
+    *start = (void *)(a & ~(uintptr_t)0xFFFu);
+    *end = (void *)((a & ~(uintptr_t)0xFFFu) + 0x100000u);
+    *prot = 0x13;
+    return 0;
+}}
+static int sceKernelOpen(const char *p, int flags, int mode) {{
+    (void)flags; (void)mode;
+    if (strstr(p, "param.sfo")) return -1;
+    return open(p, O_RDONLY);
+}}
+static long sceKernelRead(int fd, void *b, size_t n) {{ return (long)read(fd, b, n); }}
+static int sceKernelClose(int fd) {{ return close(fd); }}
+static int sceKernelUnlink(const char *p) {{ remove(p); return 0; }}
+static int sceKernelMkdir(const char *p, int m) {{ (void)p; (void)m; return 0; }}
+static int sceKernelStat(const char *p, OrbisKernelStat *st) {{
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    fclose(f);
+    if (st) st->mode = 1;
+    return 0;
+}}
+static int sceSystemServiceGetAppIdOfBigApp(void) {{ return 1; }}
+static int sceApplicationGetAppPackageInfoForCoredump(int app, char *tid, size_t tsz, char *ver, size_t vsz, void *u) {{
+    (void)app; (void)u;
+    snprintf(tid, tsz, "%s", g_cur_title);
+    snprintf(ver, vsz, "01.00");
+    return 0;
+}}
+static void klog(const char *fmt, ...) {{ (void)fmt; }}
+void lg(const char *fmt, ...) {{ (void)fmt; }}
+void vn_event(uint32_t k, uint32_t a, uint32_t b) {{ (void)k; (void)a; (void)b; }}
+void vn_event_s(uint32_t k, const char *s) {{ (void)k; (void)s; }}
+void slog_printf(const char *fmt, ...) {{ (void)fmt; }}
+int  slog_enabled(void) {{ return 0; }}
+volatile int g_gv_cal_winner = -1, g_gv_cal_locked = 0;
+
+#include "pm4scan.c"
+#include "gvcal.c"
+#include "gvwide.c"
+#define PROF_HOST 1
+#include "profile.c"
+#include "profile_pairs.c"
+void prof_host_mid(void) {{}}
+uint64_t prof_now(void) {{ return g_now_us; }}
+int prof_flag_read(char *b, int cap) {{ (void)b; (void)cap; return -1; }}
+int prof_open_file(const char *path, const char *old) {{ (void)path; (void)old; return -1; }}
+int prof_write(int fd, const void *p, size_t n) {{ (void)fd; (void)p; return (int)n; }}
+void prof_close(int fd) {{ (void)fd; }}
+
+static void *host_gv_alloc(size_t len, size_t align, int type) {{
+    (void)align; (void)type;
+    g_alloc_bytes += len;
+    void *p = calloc(1, len);
+    return p;
+}}
+
+#define prof_write gv_prof_write_ini
+#include "{gv_p.as_posix()}"
+
+int main(void) {{
+    uint64_t disp[3] = {{ 0x20000000ull, 0x20800000ull, 0x21000000ull }};
+    gv_set_display(disp, 3, 1920, 1080);
+
+    /* Case A: Unlisted title runs scan-only to completion (g_scan_only == 2, g_scan_done == 1), then stops */
+    gv_scan_only_start();
+    ASSERT(gv_scan_only_on() == 1 && gv_armed() == 1 && g_alloc_bytes == 0);
+    /* Simulate finished scan-only state as after GV_SCAN_ONLY_GAMES complete scans */
+    g_scan_only = 2;
+    g_scan_done = 1;
+    g_sum_said = 2;
+    g_live = 0;
+    g_mvc_n = 2;
+    g_sum_n = 2;
+
+    gv_scan_only_stop(host_gv_alloc);
+    ASSERT(g_scan_only == 0 && gv_scan_only_on() == 0);
+    ASSERT(g_scan_done == 0 && g_sum_said == 0 && g_mvc_n == 0 && g_sum_n == 0);
+    ASSERT(g_started == 0 && g_live == 0);
+    ASSERT(gv_armed() == 0);   /* unlisted title -> GPU_SZ_BASE, not GPU_SZ */
+    ASSERT(g_alloc_bytes == 0);
+
+    /* Case B: Title listed in gv_scan (CUSA09171) stops scan-only and arms live canvas MV/Z search */
+    {{
+        FILE *f = fopen(GV_DIR "/gv_scan", "wb");
+        ASSERT(f != NULL);
+        fputs("*\\n", f);
+        fclose(f);
+    }}
+    gv_scan_only_start();
+    g_scan_only = 2;
+    g_scan_done = 1;
+    g_sum_said = 2;
+    g_live = 0;
+
+    gv_scan_only_stop(host_gv_alloc);
+    ASSERT(g_scan_only == 0 && g_scan_done == 0 && g_sum_said == 0);
+    ASSERT(gv_armed() == 1 && gv_mvfg_on() == 1 && gv_zfg_on() == 1);
+    ASSERT(g_gv_alloc == host_gv_alloc && g_alloc_bytes == 0);
+
+    /* Start live probe + set shaders as vout_fg_ctx_init + gpu_init do */
+    static uint8_t fake_gpu[0x80000];
+    gv_start(1);
+    gv_set_shaders(fake_gpu, 0x1000u, 0x2000u, 0x3000u, 0x4000u);
+    ASSERT(g_started == 1 && g_live == 1);
+
+    printf("SUITE2_OK\\n");
+    return 0;
+}}
+"""
+    out = run_c(root, tmpdir, "test_late60_suite2", c_src)
+    assert "SUITE2_OK" in out
+
+
+def main() -> None:
+    test_0_symbols_present(ROOT)
+    with tempfile.TemporaryDirectory(prefix="vcfg_late60_") as td:
+        tmpdir = pathlib.Path(td)
+        test_1_late60_ladder_and_guards(ROOT, tmpdir)
+        test_2_gv_scan_only_stop_real_gvc(ROOT, tmpdir)
+    print("test_late60: all 3 suites passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -1303,8 +1303,9 @@ static volatile int g_started = 0;
 void gv_set_shaders(uint8_t *gpu, uint32_t o_gv8, uint32_t o_gvc8, uint32_t o_warp8g, uint32_t o_gvz8)
 {
     g_gpu_ = gpu; gv_off_gv8 = o_gv8; g_off_gvc8 = o_gvc8; gv_off_warp8g = o_warp8g; g_off_gvz8 = o_gvz8;
-    if (g_probe) { if (g_started && g_gpu_ && g_off_gvc8) g_live = 1; return; }   // probe: memory only on a dump
-    if (g_started && (g_letters & GVL_ON) && g_gpu_ && g_off_gvc8 && gv_off_gv8 && gv_off_warp8g && gv_ensure_mem()) g_live = 1;
+    if (g_probe) { if (g_started && g_gpu_ && g_off_gvc8) __atomic_store_n(&g_live, 1, __ATOMIC_RELEASE); return; }   // probe: memory only on a dump
+    if (g_started && (g_letters & GVL_ON) && g_gpu_ && g_off_gvc8 && gv_off_gv8 && gv_off_warp8g && gv_ensure_mem())
+        __atomic_store_n(&g_live, 1, __ATOMIC_RELEASE);
 }
 void gv_set_display(const uint64_t *bufs, int n, uint32_t w, uint32_t h)
 {
@@ -4438,4 +4439,49 @@ void gv_scan_only_start(void)
     g_live = 1;
     lg("GVS scan-only start: title %s ver %s (PM4 walk + profile without canvas, 0 bytes DirectMemory, max %u game scans)\n",
        g_title, g_appver, GV_SCAN_ONLY_GAMES);
+}
+
+void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
+{
+    if (!g_scan_only) return;
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    __atomic_store_n(&g_live, 0, __ATOMIC_RELEASE);
+    g_scan_only = 0;
+    g_started = 0;
+    g_probe = 0;
+    g_armed = 0;
+    g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
+    g_mvfg = 0; g_zfg = 0;
+    g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0; g_gvscan = 0; g_scan_mbs = 1;
+    g_gv_alloc = NULL;
+    if (g_pd_mem < 0) g_pd_mem = 0;
+    g_scan_state = 0; g_scan_done = 0; g_scan_blocked = 0; g_probe_idle = 0;
+    {
+        uint32_t zg = (Z.gen | 1u);
+        __atomic_store_n(&Z.gen, zg, __ATOMIC_RELEASE);
+        memset(&Z, 0, sizeof(Z));
+        __atomic_store_n(&Z.gen, zg + 1u, __ATOMIC_RELEASE);
+        uint32_t vg = (V.gen | 1u);
+        __atomic_store_n(&V.gen, vg, __ATOMIC_RELEASE);
+        memset(&V, 0, sizeof(V));
+        __atomic_store_n(&V.gen, vg + 1u, __ATOMIC_RELEASE);
+    }
+    memset(&ZC, 0, sizeof(ZC));
+    memset(&P, 0, sizeof(P));
+    memset(&S, 0, sizeof(S));
+    S.st = ST_OFF;
+    memset(&R, 0, sizeof(R));
+    g_mvc_n = 0;
+    g_sum_n = 0; memset(g_sum, 0, sizeof(g_sum));
+    g_sum_cmax = 0; g_sum_said = 0; g_sum_found_req = 0;
+    g_verdict_req = 0; g_zero_cand_scans = 0; g_gvc_game_n = 0;
+    g_scan_walk_us = 0; g_scan_act_us = 0; g_scan_t_last = 0; g_scan_t_status = 0;
+    g_scan_cpu_us = 0; g_scan_walk_seen = 0; g_sum_t_game0 = 0; g_sum_t_trust = 0;
+    memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
+    memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0;
+    g_mvw_ndead = 0; g_mvw_gaveup = 0; g_mv_cvoff = 0;
+    g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    lg("GVS scan-only stop: title %s -> restoring live canvas probe state\n", g_title);
+    if (alloc) gv_probe_load(alloc);
 }

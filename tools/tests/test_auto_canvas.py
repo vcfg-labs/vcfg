@@ -2130,12 +2130,13 @@ def static_source_checks() -> None:
                        capture_output=True, text=True)
     if r.returncode == 0:
         changed = set(r.stdout.split())
-        # work-night merges work-pairs (tip 0911d13, which owns the profile.c / profile.h changes): a file counts as
-        # touched by this line only when it differs from BOTH 2fae3a2 and the pairs tip
-        p = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "0911d13", "--", *untouched],
-                           capture_output=True, text=True)
-        if p.returncode == 0:
-            changed &= set(p.stdout.split())
+        # work-night / work-night2 merge work-pairs (0911d13) and carbon-z411 (2b0853e / e82ce57, pm4scan.{c,h}):
+        # a file counts as touched here only when it differs from 2fae3a2 and those merged base tips
+        for base_tip in ("0911d13", "e82ce57"):
+            p = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", base_tip, "--", *untouched],
+                               capture_output=True, text=True)
+            if p.returncode == 0:
+                changed &= set(p.stdout.split())
         # work-night3 merges carbon-cam1 (7f2590b), which owns the pm4scan.c / pm4scan.h camera-CB changes (cam_on=0
         # parity with 0911d13 is checked by test_cam_cb part D)
         if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "7f2590b", "HEAD"],
