@@ -58,6 +58,9 @@ typedef struct {
     uint8_t         pair_checked[PM4_MAX_CAM_WATCH];
     uint8_t         prefer_gpu[PM4_MAX_CAM_WATCH];
     pm4_cam_watch_t watch[PM4_MAX_CAM_WATCH];
+    int             camz_ok;         // CAMFIX: watch anchor = geometry-pass depth from pm4_rank (cam_main_*), else gv depth
+    pm4_desc_t      camz_desc;
+    uint32_t        camz_ord;
 } gvcam_plan_t;
 
 typedef struct {
@@ -125,6 +128,12 @@ static struct {
     uint32_t gpu_n;
     uint64_t t_arm, t_last_scan;
     gvcam_cand_t cand[GVCAM_MAX_CAND];
+    // CAMFIX: geometry-pass depth of the last game scan (watch anchor) + the periodic state line
+    int        camz_ok;
+    pm4_desc_t camz_desc;
+    uint32_t   camz_ord, camz_zdraws, scans_seen;
+    uint64_t   camz_base, t_state;
+    int        said_final;
 } GCAM;
 
 static void gvcam_say(const char *s)
@@ -433,6 +442,9 @@ static void gvcam_rebuild_watch(void)
     }
     pl.nwatch = nw;
     pl.need_watch = need_w;
+    pl.camz_ok = GCAM.camz_ok;
+    pl.camz_desc = GCAM.camz_desc;
+    pl.camz_ord = GCAM.camz_ord;
     gvcam_plan_publish(&pl);
 }
 
@@ -440,6 +452,14 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
 {
     if (!gvcam_active() || f->draws < GVW_GAME_DRAWS) return;
     uint32_t added = 0;
+    GCAM.scans_seen++;
+    if (f->cam_main_ok) {
+        GCAM.camz_ok = 1;
+        GCAM.camz_desc = f->cam_main_desc;
+        GCAM.camz_ord = f->cam_main_ord;
+        GCAM.camz_base = f->cam_main_base;
+        GCAM.camz_zdraws = f->cam_main_zdraws;
+    }
     for (uint32_t i = 0; i < f->ncam_cb; i++) {
         const pm4_cam_cb_t *sc = &f->cam_cb[i];
         if (sc->score < 40) continue;
@@ -495,12 +515,12 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
         char t[280];
         const pm4_cam_cb_t *top = &f->cam_cb[0];
         snprintf(t, sizeof(t),
-                 "GVCAM scan %u: %u CB cands (pool %d, watched %d) | top %010llx %uB %s:%u:%u %s zdraws %u cs_taa %u score %d",
+                 "GVCAM scan %u: %u CB cands (pool %d, watched %d) | top %010llx %uB %s:%u:%u %s%s zdraws %u/%u cs_taa %u score %d",
                  scan_idx, f->ncam_cb, GCAM.ncand, GCAM.nwatch,
                  (unsigned long long)top->base, top->bytes,
                  cam_stage_name(top->stage), (unsigned)top->ud_slot, (unsigned)top->tbl_dw,
-                 (top->flags & PM4_CAMF_SRT) ? "srt" : "vsharp",
-                 top->zdraws, top->cs_taa, top->score);
+                 (top->flags & PM4_CAMF_SRT) ? "srt" : "vsharp", (top->flags & PM4_CAMF_RING) ? " ring" : "",
+                 top->zdraws, f->cam_main_zdraws, top->cs_taa, top->score);
         gvcam_say(t);
     }
 }
@@ -619,6 +639,11 @@ static void gvcam_resolve_slot(int bank, int s)
     pf->trk_on = zs.ok ? 1 : 0;
     pf->trk_desc = zs.zd;
     pf->trk_ordinal = zs.zord;
+    if (pl.camz_ok) {   // CAMFIX: resolve the bindings on geometry-pass draws (the gv depth can be a copy / lighting pass)
+        pf->trk_on = 1;
+        pf->trk_desc = pl.camz_desc;
+        pf->trk_ordinal = pl.camz_ord;
+    }
     pf->ncam_watch = (uint32_t)nw;
     for (int w = 0; w < nw; w++) pf->cam_watch[w] = pl.watch[w];
 
@@ -1183,9 +1208,68 @@ static void gvcam_pre_probe_tick(uint64_t now, uint64_t *t_scan_io)
         *t_scan_io = now;
 }
 
+// CAMFIX: one compact state line per ~10 s while cam_cb runs, plus one final line when it stops, so a beta log always
+// says how far the camera search got (candidates, watched, probes / evaluations, best x/30) and why it does not trust yet
+#define GVCAM_STATE_US 10000000u
+static void gvcam_state_line(uint64_t now, int final)
+{
+    if (final) {
+        if (GCAM.said_final) return;
+        GCAM.said_final = 1;
+    } else if (GCAM.t_state && now - GCAM.t_state < GVCAM_STATE_US) {
+        return;
+    }
+    GCAM.t_state = now;
+    int best = -1, nvp = 0, ndead = 0;
+    uint32_t neutral = 0, cuts = 0;
+    for (int i = 0; i < GCAM.ncand; i++) {
+        const gvcam_cand_t *c = &GCAM.cand[i];
+        if (!c->used) continue;
+        if (c->dead) ndead++;
+        if (c->vp_known) nvp++;
+        neutral += c->tr.neutral;
+        cuts += c->cuts;
+        if (best < 0 || c->tr.good > GCAM.cand[best].tr.good ||
+            (c->tr.good == GCAM.cand[best].tr.good && c->vp_known > GCAM.cand[best].vp_known))
+            best = i;
+    }
+    gvcam_zsnap_t zs;
+    int depth = gvcam_depth_snap(&zs);
+    const char *why;
+    if (GCAM.trusted_any) why = "trusted 30/30";
+    else if (GCAM.off) why = GCAM.nomem ? "off: FlexibleMemory below cpu block + 16 MB margin" : "off";
+    else if (GCAM.stuck) why = "stopped: probe fragment did not retire";
+    else if (g_scan_only) why = "off: scan-only";
+    else if (g_scan_done) why = "stopped: velocity search over (scan_done), depth and scans gone";
+    else if (!GCAM.scans_seen) why = "waiting: no game scan (>= 128 draws) yet";
+    else if (!GCAM.ncand) why = "no CB bound on the geometry pass / CS TAA";
+    else if (!depth) why = "waiting: no depth target";
+    else if (!GCAM.probes && !GCAM.evals) why = "waiting: no probe armed yet";
+    else if (!GCAM.evals) why = "waiting: no CB snapshot pair evaluated";
+    else if (!nvp) why = "no ViewProj in the watched CBs";
+    else if (best >= 0 && GCAM.cand[best].tr.good == 0u && neutral > 0u) why = "matrix found: no informative motion yet";
+    else why = "shadow: counting good checks";
+    const gvcam_cand_t *b = best >= 0 ? &GCAM.cand[best] : NULL;
+    char t[300];
+    snprintf(t, sizeof(t),
+             "GVCAM state%s: %s | scans %u, cands %d (vp %d, dead %d), watched %d | probes %u, evals %u, walks %u | "
+             "best #%d %010llx %s:%u:%u %u/%u (bad %u, neutral %u, cuts %u) | geo z %010llx %u zdraws, depth %d",
+             final ? " (final)" : "", why, GCAM.scans_seen, GCAM.ncand, nvp, ndead, GCAM.nwatch, GCAM.probes, GCAM.evals,
+             GCAM.watch_walks, best, b ? (unsigned long long)b->base : 0ull, b ? cam_stage_name(b->stage) : "-",
+             b ? (unsigned)b->ud_slot : 0u, b ? (unsigned)b->tbl_dw : 0u, b ? b->tr.good : 0u, CAM_TRUST_TARGET,
+             b ? b->tr.bad : 0u, neutral, cuts, (unsigned long long)GCAM.camz_base, GCAM.camz_zdraws, depth);
+    gvcam_say(t);
+}
+
 static void gvcam_tick(uint64_t now, int gc_ready)
 {
-    if (!g_camcb || GCAM.off || GCAM.stuck) return;
+    if (!g_camcb) return;
+    if (GCAM.off || GCAM.stuck || g_scan_only || g_scan_done || GCAM.trusted_any ||
+        __atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE))
+        gvcam_state_line(now, 1);
+    else
+        gvcam_state_line(now, 0);
+    if (GCAM.off || GCAM.stuck) return;
     if (g_scan_only || g_scan_done || GCAM.trusted_any || __atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&GCAM.done, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&GCAM.want, 0, __ATOMIC_RELEASE);

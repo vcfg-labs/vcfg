@@ -511,6 +511,22 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
             return (int)i;
         }
     }
+    // CAMFIX: ring-allocated / per-draw CBs and EUD tables (a fresh address every draw at the same binding: CUSA00207
+    // VS ud 2 tables, CUSA05571 ud 2 / ud 12 in wave4) are one binding, as gvcam keys its candidates. Credit the binding
+    // (kind, stage, ud_slot, tbl_dw; a V# also by size) so it can reach the >= 50 % main-depth share and does not fill
+    // the 64-entry pool with 1-draw copies (wave4 replays: pool full after ~60 of 1080 / 1195 draws, 0 ranked).
+    for (uint32_t i = 0; i < f->ncam_cb; i++) {
+        pm4_cam_cb_t *c = &f->cam_cb[i];
+        if (!(c->flags & kind_flag) || c->stage != stage || c->ud_slot != ud_slot || c->tbl_dw != tbl_dw) continue;
+        if (kind_flag == PM4_CAMF_VSHARP) {
+            if (c->bytes != bytes) continue;
+        } else if (bytes < c->bytes && bytes >= 64u) {
+            c->bytes = bytes;   // SRT: the smallest readable span of the binding (the watch checks exp_bytes readable)
+        }
+        c->flags |= PM4_CAMF_RING;
+        cam_touch_slot(f, i, stage_flag, zslot, ev_id);
+        return (int)i;
+    }
     uint32_t idx = f->ncam_cb;
     if (idx >= PM4_MAX_CAM_CB) {
         // Evict an old 1-draw per-object CB so global/late CS TAA camera CBs are never starved
@@ -521,6 +537,20 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
                 evict = (int)i;
                 break;
             }
+        }
+        // CAMFIX: a pool full of small early-pass CBs (wave4 CUSA05571: 64 shadow-map per-object V#s of 2..9 draws by draw
+        // 61 of 1195) must not lock out the geometry pass: evict the smallest idle one (<= 8 draws, untouched for 32 events)
+        for (uint32_t j = 0; evict < 0 && j < PM4_MAX_CAM_CB; j++) {
+            const pm4_cam_cb_t *d = &f->cam_cb[j];
+            if (d->zd_total > 8u || d->cs_disps != 0u || d->last_ev + 32u > ev_id) continue;
+            uint32_t k = j;   // the smallest (then the oldest) idle entry from here on
+            for (uint32_t m = j + 1u; m < PM4_MAX_CAM_CB; m++) {
+                const pm4_cam_cb_t *e = &f->cam_cb[m];
+                if (e->zd_total > 8u || e->cs_disps != 0u || e->last_ev + 32u > ev_id) continue;
+                if (e->zd_total < f->cam_cb[k].zd_total ||
+                    (e->zd_total == f->cam_cb[k].zd_total && e->last_ev < f->cam_cb[k].last_ev)) k = m;
+            }
+            evict = (int)k;
         }
         if (evict < 0) return -1;
         idx = (uint32_t)evict;
@@ -1813,12 +1843,34 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
     }
     if (bz < 0) bz = bd;
+    // CAMFIX: rank against the geometry pass, i.e. the display-shaped depth with the most z-draws, not the highest gv score
+    // (wave4 CUSA00207: score picked 08eb1d0000, 20 z-test draws of a copy pass, over 08d05f0000 with 405 z-draws, so the
+    // camera bindings of the geometry pass had a 0 % share and the watch was anchored to the 20-draw pass)
+    int bg = -1;
+    uint32_t bg_zd = 0;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (!z->d.depth || z->w < 640u || z->h < 360u) continue;
+        if (sw && sh) {   // display aspect within 20 % (excludes square shadow maps / cube faces)
+            uint64_t a = (uint64_t)z->w * sh, b = (uint64_t)z->h * sw;
+            if ((a > b ? a - b : b - a) * 5u > b) continue;
+        }
+        uint32_t zd = (z->flags & PM4RT_TSONLY) ? z->wzdraws : z->zdraws;
+        if (bg < 0 || zd > bg_zd || (zd == bg_zd && z->score > f->rt[bg].score)) { bg = (int)i; bg_zd = zd; }
+    }
+    if (bg >= 0 && bg_zd > 0u) bz = bg;
     int main_zslot = -1;
     uint32_t main_zdraws = 0;
+    f->cam_main_ok = 0;
     if (bz >= 0) {
         main_zdraws = (f->rt[bz].flags & PM4RT_TSONLY) ? f->rt[bz].wzdraws : f->rt[bz].zdraws;
         for (uint32_t s = 0; s < f->ncam_z; s++)
             if (f->cam_z_base[s] == f->rt[bz].base) { main_zslot = (int)s; break; }
+        f->cam_main_ok = 1;
+        f->cam_main_base = f->rt[bz].base;
+        f->cam_main_desc = f->rt[bz].d;
+        f->cam_main_ord = f->rt[bz].ordinal;
+        f->cam_main_zdraws = main_zdraws;
     }
 
     uint32_t nkeep = 0;
@@ -1834,19 +1886,25 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         if (overlap) continue;
 
         int mainz_ok = (main_zdraws > 0u && c.zdraws * 2u >= main_zdraws);
+        // CAMFIX: engines with several shader layouts split the geometry pass between bindings (wave4 CUSA05571: the
+        // matrix V# at VS ud 4 is in 109 of 457 z-draws, 24 %): more than a fifth of the pass still qualifies, ranked lower
+        int part_ok = !mainz_ok && main_zdraws > 0u && c.zdraws * 5u > main_zdraws;
         int cs_ok = (c.cs_taa > 0u) || (c.cs_disps > 0u && (c.flags & PM4_CAMF_VSHARP));
-        if (!mainz_ok && !cs_ok) continue;
+        if (!mainz_ok && !part_ok && !cs_ok) continue;
 
         int32_t sc = 0;
         if (mainz_ok) {
             c.flags |= PM4_CAMF_MAINZ;
             sc += 100;
             if (c.zdraws * 4u >= main_zdraws * 3u) sc += 20;
+        } else if (part_ok) {
+            sc += 60;
         }
         if (c.flags & PM4_CAMF_CSTAA) sc += 70;
         else if (c.cs_disps > 0u) sc += 25;
         if (c.flags & PM4_CAMF_VSHARP) sc += 30;
         if (c.bytes >= 128u && c.bytes <= 1024u) sc += 10;
+        if (c.flags & PM4_CAMF_RING) sc -= 10;   // CAMFIX: a stable-address CB wins a tie (per-object decoys are rings)
         c.score = sc;
         f->cam_cb[nkeep++] = c;
     }
