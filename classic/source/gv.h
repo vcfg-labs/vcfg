@@ -81,6 +81,9 @@ void gv_mvfg_wide_note(uint32_t good, uint32_t neutral, uint32_t bad);
 #define GV_MV_QUIET_MAX 120u   // moving frames without one good check that fail an unconfirmed decode (~4 s of motion)
 #endif
 int  gv_mvfg_trusted(uint32_t gen);
+// keepvec: 1 = generation gen was confirmed this session (>= 30 good checks) or seeded from gvcache with fails == 0
+#define GV_HAS_KEEPVEC 1
+int  gv_mvfg_confirmed(uint32_t gen);
 // gvfit (REPORT_GVCAL): the canvas hands each gmv_stats frame (blocks 0-2, gvfit.h) of an unconfirmed wide target in
 // the shadow to gv (target generation gen); the IO thread fits the units and may put the fitted decode next in the walk
 #define GV_HAS_FIT 1

@@ -539,6 +539,11 @@ static struct {
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
     int wide, hyp, nhyp; gvw_dec_t dec;                      // gv_wide target: decode hypothesis hyp of nhyp
     int seeded;                                              // the target came from gvcache (IO thread writes)
+    volatile int conf;                                       // confirmed this session or seeded from gvcache (fails 0)
+    volatile uint32_t c_gen; uint32_t c_good0;               // generation + g_gvc_vgood baseline for 30-good check
+    int c_ok, c_pend, c_gvc, c_wide, c_hyp, c_nhyp;          // saved confirmed target for 10 s retry ahead of others
+    uint32_t c_drops; uint64_t c_addr, c_until;
+    pm4_desc_t c_d; uint32_t c_w, c_h; float c_scale; gvw_dec_t c_dec;
 } V;
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt, see '---- gvcache'): requests of the submit thread / canvas for the IO
 // thread (GVC_REQ_*), good canvas checks of the velocity target and plausible frames of the depth target (counters),
@@ -568,9 +573,10 @@ static volatile int g_probe_idle = 0;
 // mv_fg (review item 6): an address the canvas check failed (gv_mvfg_invalid, submit thread -> g_mvban_req) is not
 // picked again for MVFG_BAN_US (IO thread table). Candidates of earlier scans stay eligible: in CUSA08519 the target is
 // found again only from the cached candidate (trace_p3c.txt:282-283, "seen 1 last scan 195", "found 2, lost 1").
-#define MVFG_BAN_N  4
-#define MVFG_BAN_US 60000000u
-static volatile uint64_t g_mvban_req = 0;
+#define MVFG_BAN_N    4
+#define MVFG_BAN_US   60000000u
+#define MVFG_RETRY_US 10000000u
+static volatile uint64_t g_mvban_req = 0, g_mvban_until = 0;
 static struct { uint64_t base, until; } g_mvban[MVFG_BAN_N];
 static int g_mvfg_only_banned = 0;   // the last mvfg_pick found candidates, all of them banned
 // gv_wide (/data/bb_probe/gv_wide lists the title or '*', default off; it also arms mv_fg and depth_fg): when the gate
@@ -605,6 +611,66 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
 #define GV_SCAN_ONLY_MAX_SCANS 12u  // step-5 scan-only: cap when the game stays on low-draw menus
 static volatile int g_scan_only = 0;                       // 0 off, 1 active (0 bytes DirectMemory / FlexibleMemory), 2 finished
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
+static void vc_save(void)
+{
+    V.c_ok = 1; V.c_addr = V.addr; V.c_d = V.d; V.c_w = V.w; V.c_h = V.h; V.c_scale = V.scale;
+    V.c_wide = V.wide; V.c_hyp = V.hyp; V.c_nhyp = V.nhyp; V.c_dec = V.dec;
+}
+static void vc_arm(int conf)
+{
+    V.c_pend = 0;
+    V.c_good0 = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&V.conf, conf, __ATOMIC_RELEASE);
+    __atomic_store_n(&V.c_gen, __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    if (conf) {
+        if (!V.c_ok || V.c_addr != V.addr || V.c_wide != V.wide) V.c_drops = 0;
+        vc_save();
+    }
+}
+static int vc_confirmed_gen(uint32_t gen)
+{
+    if (!g_mvfg || !__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) || (gen & 1u)) return 0;
+    if (__atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != gen) return 0;
+    if (__atomic_load_n(&V.c_gen, __ATOMIC_ACQUIRE) != gen) return 0;
+    if (__atomic_load_n(&V.conf, __ATOMIC_ACQUIRE)) return 1;
+    return __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - V.c_good0 >= 30u;
+}
+static uint32_t vc_on_invalid(uint64_t now)
+{
+    uint32_t g = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    int earned = !(g & 1u) && __atomic_load_n(&V.c_gen, __ATOMIC_ACQUIRE) == g &&
+                 __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - V.c_good0 >= 30u;
+    if (earned) { __atomic_store_n(&V.conf, 1, __ATOMIC_RELEASE); V.c_drops = 0; }
+    if (!vc_confirmed_gen(g)) return 0;
+    vc_save();
+    if (V.c_drops >= 1u) {
+        V.c_drops = 0; V.c_ok = 0; V.c_pend = 0;
+        __atomic_store_n(&V.conf, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (!V.seeded) V.c_drops = 1u;
+    V.c_pend = 1; V.c_until = now + MVFG_RETRY_US;
+    return MVFG_RETRY_US;
+}
+static int vc_retry_ready(uint64_t now)
+{
+    if (!g_mvfg || !V.c_pend || !V.c_ok || V.ok || g_probe_idle || g_scan_done) return 0;
+    if (V.c_gvc || now < V.c_until) return -1;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.d = V.c_d; V.addr = V.c_addr; V.w = V.c_w; V.h = V.c_h; V.scale = V.c_scale;
+    V.wide = V.c_wide; V.hyp = V.c_hyp; V.nhyp = V.c_nhyp; V.dec = V.c_dec;
+    V.seeded = 0; V.ok = 1;
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.found++; V.want_scan = 0; g_mvfg_only_banned = 0;
+    vc_arm(1);
+    if (__atomic_load_n(&g_mvban_req, __ATOMIC_ACQUIRE) == V.addr) {
+        __atomic_store_n(&g_mvban_req, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_mvban_until, 0ull, __ATOMIC_RELEASE);
+    }
+    lg("GVM confirmed velocity target %010llx retried after %u s (found %u, lost %u)\n",
+       (unsigned long long)V.addr, MVFG_RETRY_US / 1000000u, V.found, V.lost);
+    return 1;
+}
 static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
 static uint64_t g_scan_act_us = 0, g_scan_t_last = 0, g_scan_t_status = 0;   // IO thread: search time (not idle / gated)
 static uint64_t g_scan_cpu_us = 0, g_scan_walk_seen = 0;   // IO thread: walk time while no target was trusted (budget)
@@ -2447,8 +2513,10 @@ static int mvfg_pick_wide(uint64_t now)
 #endif
     if (nreq) mvw_set_hyp(nreq, mvw_hyp(nreq) + 1);
     if (g_mvw_gaveup) return 0;
-    // a target seeded from gvcache with its stored decode stays until the canvas check fails (gvcache counts that)
-    if (V.ok && V.wide && V.seeded) { V.want_scan = 0; g_mvfg_only_banned = 0; return 1; }
+    // a target seeded from gvcache or confirmed this session stays until the canvas check drops it
+    if (V.ok && V.wide && (V.seeded || vc_confirmed_gen(__atomic_load_n(&V.gen, __ATOMIC_ACQUIRE)))) {
+        V.want_scan = 0; g_mvfg_only_banned = 0; return 1;
+    }
     for (int tries = 0; tries < MV_NC; tries++) {
         int b = -1, u = -1;
         uint32_t banned = 0, small = 0;
@@ -2528,8 +2596,9 @@ static int mvfg_pick_wide(uint64_t now)
         if (!same) {
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = 1.0f;
-            V.wide = 1; V.hyp = hi; V.nhyp = nh; V.dec = h[hi]; V.seeded = 0; V.ok = 1;
+            V.wide = 1; V.hyp = hi; V.nhyp = nh; V.dec = h[hi]; V.seeded = 0; V.c_gvc = 0; V.ok = 1;
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+            vc_arm(0);
             V.found++;
         }
         V.want_scan = 0;
@@ -2762,12 +2831,22 @@ static void mvfg_pick(void)
     uint64_t now = sceKernelGetProcessTime();
     uint64_t req = __atomic_exchange_n(&g_mvban_req, 0ull, __ATOMIC_ACQ_REL);
     if (req) {
+        uint64_t until = __atomic_exchange_n(&g_mvban_until, 0ull, __ATOMIC_ACQ_REL);
         int j = 0;
         for (int i = 0; i < MVFG_BAN_N; i++) {
             if (g_mvban[i].base == req) { j = i; break; }
             if (g_mvban[i].until < g_mvban[j].until) j = i;
         }
-        g_mvban[j].base = req; g_mvban[j].until = now + MVFG_BAN_US;
+        g_mvban[j].base = req; g_mvban[j].until = until ? until : now + MVFG_BAN_US;
+    }
+    int cr = vc_retry_ready(now);
+    if (cr != 0) {
+        if (cr < 0) {
+            g_mvfg_only_banned = 1;
+            lg("GVM confirmed velocity target %010llx waiting for 10 s retry: skipping other candidates\n",
+               (unsigned long long)V.c_addr);
+        }
+        return;
     }
     // gv_wide without a measured decode for this title: every candidate (also a standard >= 90 one) goes through the
     // decode hypotheses and the zero-vector test of the wide gate; the standard gate would assume display px and keep
@@ -2807,8 +2886,9 @@ static void mvfg_pick(void)
     int same = V.ok && !V.wide && V.addr == c->base && V.d.pitch == c->cap.pitch && V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h;
     if (!same) {
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-        V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = scale; V.wide = 0; V.seeded = 0; V.ok = 1;
+        V.d = c->cap; V.addr = c->base; V.w = c->w; V.h = c->h; V.scale = scale; V.wide = 0; V.seeded = 0; V.c_gvc = 0; V.ok = 1;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        vc_arm(0);
         V.found++;
         vn_event(VN_CAND, c->w, c->h);   // notify: at most every 15 s
     }
@@ -3180,6 +3260,7 @@ static void probe_tick(void)
 #if GV_FIT
     mvinv_tick();   // the canvas check failed a target generation: dropped here (V has one writer)
 #endif
+    if (V.c_pend && !V.c_gvc && now >= V.c_until) (void)vc_retry_ready(now);
     // gv_wide: a failed decode moves to the next one of the same candidate at once (the candidates of earlier scans are
     // kept), not at the next scan (up to 10 s later)
     if (g_gvwide_fg && g_scan_state != 2 && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
@@ -3323,6 +3404,7 @@ static struct {
     uint32_t v_unread, z_unread;
     uint32_t vgame0, zgame0;                      // g_gvc_game_n at the seed
     uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
+    int v_f0;                                     // velocity came from gvcache with fails == 0 or was confirmed this session
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
 
@@ -3482,7 +3564,8 @@ static void gvc_drop(const char *why)
     lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
     if (g_camcb) g_gvc_cam[0] = 0;
-    GC.file = 0; GC.fails = 0;
+    GC.file = 0; GC.fails = 0; GC.v_f0 = 0;
+    V.c_gvc = 0; V.c_pend = 0; V.c_ok = 0; V.c_drops = 0;
 }
 static void gvc_load(void)
 {
@@ -3514,6 +3597,7 @@ static void gvc_load(void)
         return;
     }
     GC.file = 1;
+    GC.v_f0 = GC.v.ok && GC.fails == 0;
     if (GC.vfails >= GVC_FAIL_MAX && g_mvfg) {
         g_mvw_gaveup = 1;
         lg("gvcache: the velocity search gave up in %u sessions of title %s ver %s: no game vectors (delete %s to try "
@@ -3543,13 +3627,16 @@ static void gvc_failed(uint64_t now, int depth)
     uint32_t *unc = depth ? &GC.z_unc : &GC.v_unc;
     if (!ev && !game && *unc < GVC_UNCOUNTED_MAX) {
         ++*unc;
-        if (depth) GC.z_retry = now + GVC_RETRY_US; else GC.v_retry = now + GVC_RETRY_US;
+        if (depth) GC.z_retry = now + GVC_RETRY_US;
+        else { GC.v_retry = now + GVC_RETRY_US; if (GC.v_f0) V.c_until = GC.v_retry; }
         lg("gvcache: seeded %s target failed the canvas check outside the game (no good frame and no game scan since "
            "the seed): not counted (%u of %u this session; failures %u of %u), seeded again in %u s\n",
            depth ? "depth" : "velocity", *unc, GVC_UNCOUNTED_MAX, GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
         return;
     }
-    if (depth) GC.z_retry = now + MVFG_BAN_US; else GC.v_retry = now + MVFG_BAN_US;
+    uint32_t retry_us = (!depth && GC.v_f0) ? GVC_RETRY_US : MVFG_BAN_US;
+    if (depth) GC.z_retry = now + retry_us;
+    else { GC.v_retry = now + retry_us; if (GC.v_f0) { V.c_drops = 1u; V.c_until = GC.v_retry; } }
     if (!GC.file) return;
     GC.fails++;
     if (GC.fails >= GVC_FAIL_MAX) {
@@ -3559,7 +3646,7 @@ static void gvc_failed(uint64_t now, int depth)
         return;
     }
     lg("gvcache: seeded %s target failed the canvas check (%u of %u in a row): seeded again in %u s\n",
-       depth ? "depth" : "velocity", GC.fails, GVC_FAIL_MAX, MVFG_BAN_US / 1000000u);
+       depth ? "depth" : "velocity", GC.fails, GVC_FAIL_MAX, retry_us / 1000000u);
     gvc_store("failure count");
 }
 // a seeded target is not GPU-readable (not mapped yet / any more): unseed it, the scanner runs as usual
@@ -3576,6 +3663,8 @@ static void gvc_unreadable(uint64_t now, int depth)
         if (!__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) || !V.seeded) return;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0;
+        __atomic_store_n(&V.conf, 0, __ATOMIC_RELEASE); V.c_pend = 0;
+        if (GC.v_unread + 1u >= GVC_UNREAD_MAX) V.c_gvc = 0;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         GC.v_retry = now + GVC_RETRY_US;
     }
@@ -3604,8 +3693,13 @@ static void gvc_seed_v(void)
         memset(&V.dec, 0, sizeof(V.dec));
         V.dec.ax = GC.v.dx[0]; V.dec.ay = GC.v.dx[1]; V.dec.bx = GC.v.dx[2]; V.dec.by = GC.v.dx[3];
         memcpy(V.dec.name, GC.v.dname, sizeof(V.dec.name) - 1u);
-        V.seeded = 1; V.ok = 1;
+        V.seeded = 1; V.c_gvc = 1; V.ok = 1;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        vc_arm(GC.v_f0);
+        if (__atomic_load_n(&g_mvban_req, __ATOMIC_ACQUIRE) == V.addr) {
+            __atomic_store_n(&g_mvban_req, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_mvban_until, 0ull, __ATOMIC_RELEASE);
+        }
         V.found++; V.want_scan = 0;
         GC.vgen = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE); GC.vgood0 = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE);
         GC.vconf = 0; GC.vgame0 = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE);
@@ -3618,8 +3712,13 @@ static void gvc_seed_v(void)
         return;
     }
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = scale; V.wide = 0; V.seeded = 1; V.ok = 1;
+    V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = scale; V.wide = 0; V.seeded = 1; V.c_gvc = 1; V.ok = 1;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    vc_arm(GC.v_f0);
+    if (__atomic_load_n(&g_mvban_req, __ATOMIC_ACQUIRE) == V.addr) {
+        __atomic_store_n(&g_mvban_req, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_mvban_until, 0ull, __ATOMIC_RELEASE);
+    }
     V.found++; V.want_scan = 0;
     GC.vgen = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE); GC.vgood0 = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE); GC.vconf = 0;
     GC.vgame0 = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE);
@@ -3685,6 +3784,7 @@ static void gvc_confirm(void)
                 GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0))
                 dirty = 1;
             GC.v = e;
+            GC.v_f0 = 1; V.c_drops = 0; vc_save(); __atomic_store_n(&V.conf, 1, __ATOMIC_RELEASE);
         }
     }
     if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= GVC_CONFIRM) {
@@ -3711,6 +3811,7 @@ static void gvc_confirm(void)
     }
     if (reset && GC.fails) { GC.fails = 0; dirty = 1; }
     if (dirty) gvc_store("confirmed by the canvas");
+    if (GC.vconf && GC.v.ok && GC.file) V.c_gvc = 1;
 }
 static void gvc_tick(uint64_t now)
 {
@@ -4074,6 +4175,10 @@ void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t b
 }
 void gv_mvfg_good(void) { if (g_mvfg) __atomic_add_fetch(&g_gvc_vgood, 1u, __ATOMIC_RELAXED); }
 void gv_zfg_good(void) { if (g_zfg) __atomic_add_fetch(&g_gvc_zgood, 1u, __ATOMIC_RELAXED); }
+int gv_mvfg_confirmed(uint32_t gen)
+{
+    return vc_confirmed_gen(gen);
+}
 
 // ---- gv_scan and the SUMMARY lines (gv.h GV_HAS_SCAN)
 // 0 = depth_mbs must not use the game's depth (a title armed by gv_scan only): the middle frame stays the one without
@@ -4316,16 +4421,19 @@ void gv_mvfg_invalid(void)
     if (!g_mvinv_apply) { __atomic_store_n(&g_mvinv_req, __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) + 1u, __ATOMIC_RELEASE); return; }
 #endif
     if (g_vn_trust_addr && g_vn_trust_addr == V.addr) { g_vn_trust_addr = 0; vn_event(VN_LOST, 0, 0); }   // notify
-    if (g_gvwide_fg && V.wide && !V.seeded) { mvw_invalid(); return; }   // seeded: banned + counted by gvcache below
+    uint32_t ban_us = vc_on_invalid(sceKernelGetProcessTime());
+    if (!ban_us && g_gvwide_fg && V.wide && !V.seeded) { mvw_invalid(); return; }   // seeded: banned + counted by gvcache below
+    if (!ban_us) ban_us = MVFG_BAN_US;
     uint64_t a = V.addr;
-    if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
+    if (V.seeded || V.c_gvc) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_FAILED, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_mvban_req, a, __ATOMIC_RELEASE);   // mvfg_pick skips it for MVFG_BAN_US
+    __atomic_store_n(&g_mvban_until, ban_us == MVFG_RETRY_US ? V.c_until : 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mvban_req, a, __ATOMIC_RELEASE);
     V.want_scan = 1;
     lg("GVM game vectors failed the canvas check: target %010llx dropped (not picked again for %u s), rescan (lost %u)\n",
-       (unsigned long long)a, MVFG_BAN_US / 1000000u, V.lost);
+       (unsigned long long)a, ban_us / 1000000u, V.lost);
 }
 
 // gv_wide (canvas): the decode of the target the last gv_mvfg_target returned, 1 = a wide target (gmv_splat_w)
