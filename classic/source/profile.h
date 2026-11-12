@@ -43,6 +43,7 @@ void prof_submit(uint32_t count, void *const dcb[], const uint32_t *dcbSz);
 void prof_flip(void);
 // IO thread
 void prof_text(const char *line);                       // a log / header line (TEXT record), when the file is open
+void prof_flush_now(void);                              // immediate checkpoint flush of buffered records (IO thread)
 void prof_game_frame(uint32_t draws);                   // gv: a scan saw a game frame of this many draws
 void prof_target(uint64_t addr, uint64_t bytes, const char *desc);   // gv: a candidate target to sample
 void prof_io_tick(const char *title, const char *ver, uint64_t now);

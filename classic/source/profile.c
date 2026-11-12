@@ -353,6 +353,17 @@ size_t prof_stats(char *out, size_t cap)
     return o;
 }
 
+static volatile int g_pflush_req = 0;
+
+void prof_flush_now(void)
+{
+    __atomic_store_n(&g_pflush_req, 1, __ATOMIC_RELEASE);
+    if (g_pst8 == 1 && g_pfd >= 0 && g_wlen) {
+        prof_flush();
+        g_wflush_t = prof_now();
+    }
+}
+
 void prof_io_tick(const char *title, const char *ver, uint64_t now)
 {
     if (!g_pon || g_pst8 == 2) return;
@@ -385,7 +396,8 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
                  PROF_CAP >> 20, PROF_ROUNDS);
         prof_text(t);
     }
-    if (g_wlen && now - g_wflush_t >= 1000000ull) { prof_flush(); g_wflush_t = now; }
+    int freq = __atomic_exchange_n(&g_pflush_req, 0, __ATOMIC_ACQ_REL);
+    if (g_wlen && (freq || now - g_wflush_t >= 1000000ull)) { prof_flush(); g_wflush_t = now; }
     if (g_pbytes + (1u << 20) > PROF_CAP) { prof_end("cap reached"); return; }
     if (g_round >= PROF_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); } return; }
     if (g_pgame < 64u || !g_prd) { g_parm = 0; return; }   // gameplay only (a game-size scan seen)

@@ -612,6 +612,9 @@ static uint32_t g_sum_cmax = 0; static int g_sum_said = 0;  // most 16_16 candid
 static struct { uint64_t base; uint32_t num, w, h; int score, unk; uint32_t tried, nh, why[4]; } g_sum[GVS_N];
 static uint32_t g_sum_n = 0;
 static volatile int g_sum_found_req = 0;                   // gvc_confirm: the velocity target was confirmed (FOUND)
+static uint32_t g_zero_cand_scans = 0;                     // consecutive complete game scans with 0 16_16 candidates
+static volatile uint32_t g_verdict_req = 0;                // early checkpoint flush: 1 V+Z, 2 3x0-cand, 4 give-up
+static int gvc_has_v(void);
 #define MVW_N 8
 static struct { uint64_t base; int hyp; } g_mvw[MVW_N];   // IO thread: current decode per address
 static volatile uint64_t g_mvw_next_req = 0;             // gv_mvfg_invalid -> mvfg_pick: next decode of this address
@@ -1206,6 +1209,8 @@ static int scan_load(void)
 
 static void gvs_init_walk(int notify)
 {
+    g_zero_cand_scans = 0;
+    g_verdict_req = 0;
     if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
         g_gvwc.walk_ms = GVS_WALK_MS;
         pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
@@ -2481,6 +2486,7 @@ static int mvfg_pick_wide(uint64_t now)
                 continue;
             }
             g_mvw_gaveup = 1;
+            __atomic_or_fetch(&g_verdict_req, 4u, __ATOMIC_ACQ_REL);
             __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_GIVEUP, __ATOMIC_ACQ_REL);
             lg("GVW %010llx: all %d decodes failed the canvas check (%u candidates tried): no game vectors for the rest of "
                "this session (own flow), counted in gvcache\n", (unsigned long long)c->base, nh, g_mvw_ndead);
@@ -2909,6 +2915,14 @@ static void probe_scan(void)
     if (g_mv || g_mvfg || g_gvwide) mv_collect(f);
     gvp_scan(f);   // motion pairs: velocity candidates + depth flags of game-size scans
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
+    if (!g_scan_only && !g_probe_diag && f->draws >= GVW_GAME_DRAWS && !f->abort && g_scan_rs.result <= 1) {
+        if (g_mvc_n == 0 && g_sum_cmax == 0 && !V.ok && !gvc_has_v()) {
+            if (++g_zero_cand_scans == 3u && !(g_sum_said & 11))
+                __atomic_or_fetch(&g_verdict_req, 2u, __ATOMIC_ACQ_REL);
+        } else {
+            g_zero_cand_scans = 0;
+        }
+    }
     if (g_gvwide) mvw_scan_log(f);
     if (f->draws >= GVW_GAME_DRAWS) {   // profile: gameplay seen; candidate targets (16_16 / full-size depth) to sample
         prof_game_frame(f->draws);
@@ -3282,6 +3296,7 @@ static struct {
     uint32_t vgame0, zgame0;                      // g_gvc_game_n at the seed
     uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
 } GC;
+static int gvc_has_v(void) { return GC.v.ok; }
 
 // value of 'key' in a line of 'key value' pairs (hex for hex != 0); 0 = missing / bad
 static int gvc_kv(const char *line, const char *key, int hex, uint64_t *out)
@@ -3652,6 +3667,10 @@ static void gvc_confirm(void)
             GC.z = e;
         }
     }
+    if (g_mvfg && GC.vconf && GC.v.ok && (!g_zfg || (GC.zconf && GC.z.ok)) && !(g_sum_said & 4)) {
+        g_sum_found_req = 1;
+        __atomic_or_fetch(&g_verdict_req, 1u, __ATOMIC_ACQ_REL);
+    }
     if (reset && GC.fails) { GC.fails = 0; dirty = 1; }
     if (dirty) gvc_store("confirmed by the canvas");
 }
@@ -3731,7 +3750,7 @@ void gv_io_tick(void)
         // motion pairs (gvpairs.h): probes, PAIR records; never in scan-only (it allocates grids, scan-only is 0 bytes)
         if (g_live && !g_scan_only) gvp_tick(sceKernelGetProcessTime());
         if (g_scan_only == 2) g_live = 0;
-        if (g_live && g_mvsearch) gvs_tick(sceKernelGetProcessTime());
+        if (g_live && (g_mvsearch || g_sum_found_req || g_verdict_req)) gvs_tick(sceKernelGetProcessTime());
         gvw_flush();
         return;
     }
@@ -4041,25 +4060,52 @@ static int gvs_trusted_now(void)
     return V.ok && __atomic_load_n(&g_tr_ok, __ATOMIC_ACQUIRE) && tg == __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) &&
            tg == __atomic_load_n(&g_tr_gen, __ATOMIC_ACQUIRE);
 }
+static void gvs_prof_line(const char *s)
+{
+#ifdef PROF_MAGIC
+    prof_text(s);
+#else
+    (void)s;
+#endif
+}
+static void gvs_prof_flush(void)
+{
+#ifdef PROF_MAGIC
+    prof_flush_now();
+#endif
+}
+static void gvs_verdict_flush(const char *kind, const char *detail)
+{
+    char vb[GVW_NOTE_LEN];
+    snprintf(vb, sizeof(vb), "VERDICT %s ver %s %s: %s", g_title, g_appver, kind, detail);
+    lg("%s\n", vb);
+    gvs_prof_line(vb);
+    gvs_prof_flush();
+}
 static void gvs_cost(uint64_t now)
 {
     uint64_t search = g_gvscan ? g_scan_act_us : g_sum_t_game0 && now > g_sum_t_game0 ? now - g_sum_t_game0 : 0;
-    gvw_note("SUMMARY cost: search %.0f s, walk CPU %.2f s (%.2f s untrusted), scans %u (game %u), depth %s, 16_16 seen %u, "
-             "tried %u\n", gvs_s(search), gvs_s(__atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)),
+    char sb[GVW_NOTE_LEN];
+    snprintf(sb, sizeof(sb), "SUMMARY cost: search %.0f s, walk CPU %.2f s (%.2f s untrusted), scans %u (game %u), depth %s, "
+             "16_16 seen %u, tried %u", gvs_s(search), gvs_s(__atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)),
              gvs_s(g_gvscan ? g_scan_cpu_us : __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)), P.scans,
              __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE), Z.ok || ZC.ok ? "yes" : "no", g_sum_cmax, g_sum_n);
+    gvw_note("%s\n", sb);
+    gvs_prof_line(sb);
 }
 static void gvs_cands(void)
 {
     for (uint32_t i = 0; i < g_sum_n; i++) {
         const uint32_t *y = g_sum[i].why;
-        char sc[24];
+        char sc[24], sb[GVW_NOTE_LEN];
         if (g_sum[i].score < 0) snprintf(sc, sizeof(sc), "from gvcache");
         else snprintf(sc, sizeof(sc), "score %d", g_sum[i].score);
-        gvw_note("SUMMARY cand %010llx 16_16 %s %ux%u %s, writer %s: decodes tried %u of %u, failed %u (checks %u, moving %u, "
-                 "zero %u, other %u)\n", (unsigned long long)g_sum[i].base, pm4_num_name(g_sum[i].num), g_sum[i].w,
-                 g_sum[i].h, sc, g_sum[i].unk ? "unknown" : "known", g_sum[i].tried, g_sum[i].nh,
+        snprintf(sb, sizeof(sb), "SUMMARY cand %010llx 16_16 %s %ux%u %s, writer %s: decodes tried %u of %u, failed %u "
+                 "(checks %u, moving %u, zero %u, other %u)", (unsigned long long)g_sum[i].base, pm4_num_name(g_sum[i].num),
+                 g_sum[i].w, g_sum[i].h, sc, g_sum[i].unk ? "unknown" : "known", g_sum[i].tried, g_sum[i].nh,
                  y[0] + y[1] + y[2] + y[3], y[1], y[2], y[3], y[0]);
+        gvw_note("%s\n", sb);
+        gvs_prof_line(sb);
     }
 }
 // IO thread (gvs_tick after gvc_confirm): the velocity target was confirmed by the canvas (stored in gvcache): once per session
@@ -4068,27 +4114,50 @@ static void gvs_found(void)
     if (g_sum_said & 1) return;
     g_sum_said |= 1;
     uint64_t now = sceKernelGetProcessTime(), tt = g_sum_t_trust ? g_sum_t_trust : now;
-    char ts[64];
+    char ts[64], sb[GVW_NOTE_LEN];
     if (V.seeded) snprintf(ts, sizeof(ts), "from gvcache (confirmed in an earlier session)");
     else if (g_sum_t_game0 && tt >= g_sum_t_game0)
         snprintf(ts, sizeof(ts), "trusted %.1f s after the first game scan", gvs_s(tt - g_sum_t_game0));
     else snprintf(ts, sizeof(ts), "trusted before any game scan");
-    gvw_note("SUMMARY %s ver %s FOUND %010llx '%s' %s (at %.1f s)\n", g_title, g_appver, (unsigned long long)V.addr,
-             V.wide ? V.dec.name : "standard", ts, gvs_s(tt));
+    snprintf(sb, sizeof(sb), "SUMMARY %s ver %s FOUND %010llx '%s' %s (at %.1f s)", g_title, g_appver,
+             (unsigned long long)V.addr, V.wide ? V.dec.name : "standard", ts, gvs_s(tt));
+    gvw_note("%s\n", sb);
+    gvs_prof_line(sb);
     gvs_cost(now);
     gvs_cands();
+    gvs_prof_flush();
 }
 // IO thread (probe_tick) for every searched title: the give-up SUMMARY; gv_scan titles: search time, CPU budget, status
 // line every GVS_STATUS_US of search, and after a give-up no scans and no targets for the rest of the session
 static void gvs_tick(uint64_t now)
 {
     if (g_scan_only) return;
+    uint32_t vreq = __atomic_exchange_n(&g_verdict_req, 0u, __ATOMIC_ACQ_REL);
     if (g_sum_found_req) { g_sum_found_req = 0; gvs_found(); }
+    if ((vreq & 1u) && !(g_sum_said & 4)) {
+        g_sum_said |= 4;
+        char vd[112];
+        snprintf(vd, sizeof(vd), "v=%010llx z=%010llx",
+                 (unsigned long long)(GC.v.ok ? GC.v.addr : V.addr),
+                 (unsigned long long)(GC.z.ok ? GC.z.addr : Z.addr));
+        gvs_verdict_flush("CONFIRMED_VZ", vd);
+    }
     if (g_sum_said & 2) return;
     // scan2 (review F4): vectors confirmed this session (FOUND) or stored in gvcache from an earlier one: never NONE,
     // never the gv_scan stop (a fast turn dropping 15 checks must not switch confirmed vectors and depth off); losses
     // and re-seeding are gvcache's business, as for mv_fg titles
     if ((g_sum_said & 1) || GC.v.ok) return;
+    if ((vreq & 2u) && !(g_sum_said & 8)) {
+        g_sum_said |= 8;
+        char sb[GVW_NOTE_LEN], vd[96];
+        snprintf(vd, sizeof(vd), "0 velocity candidates in %u complete game scans", g_zero_cand_scans);
+        snprintf(sb, sizeof(sb), "SUMMARY %s ver %s NONE: %s", g_title, g_appver, vd);
+        gvw_note("%s\n", sb);
+        gvs_prof_line(sb);
+        gvs_cost(now);
+        gvs_cands();
+        gvs_verdict_flush("ZERO_CAND_3SCANS", vd);
+    }
     const char *why = NULL;
     char wb[96];
     uint32_t vk = VN_NONE_DEC;   // notify: the give-up reason
@@ -4122,9 +4191,15 @@ static void gvs_tick(uint64_t now)
     if (!why) return;
     g_sum_said |= 2;
     vn_event(vk, g_scan_min, 0);
-    gvw_note("SUMMARY %s ver %s NONE: %s\n", g_title, g_appver, why);
-    gvs_cost(now);
-    gvs_cands();
+    if (!(g_sum_said & 8)) {
+        char sb[GVW_NOTE_LEN];
+        snprintf(sb, sizeof(sb), "SUMMARY %s ver %s NONE: %s", g_title, g_appver, why);
+        gvw_note("%s\n", sb);
+        gvs_prof_line(sb);
+        gvs_cost(now);
+        gvs_cands();
+    }
+    gvs_verdict_flush("GIVE_UP", why);
     if (!g_gvscan) return;
     g_scan_done = 1;   // gv_*_target return 0 from now, gvcache seeds nothing, probe_tick schedules no scan
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
@@ -4297,6 +4372,7 @@ void gv_scan_only_start(void)
     memset(&P, 0, sizeof(P));
     S.st = ST_OFF;
     g_gvc_game_n = 0; g_sum_cmax = 0; g_sum_said = 0; g_scan_walk_us = 0;
+    g_zero_cand_scans = 0; g_verdict_req = 0;
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
     g_mvfg = 0; g_gvwide_fg = 0; g_zfg = 0;
     g_gvwide = 1; g_mvsearch &= 0; g_mvsearch |= 1; g_gvscan = 1;

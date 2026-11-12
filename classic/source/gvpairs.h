@@ -674,6 +674,17 @@ static void gvp_tick(uint64_t now)
         gvp_fclose("END done");
         gvp_free_all();
         GQ.off = 1;
+        {
+            char vb[160];
+            snprintf(vb, sizeof(vb), "SUMMARY %s ver %s PAIRS_DONE: kept %u/%u scenes %u/%u probes %u",
+                     g_title, g_appver, GQ.kept, GQ.cfg.n, GQ.scenes, GQ.cfg.full ? GQ.cfg.scenes : 0u, GQ.probes);
+            gvw_note("%s\n", vb);
+            gvp_say(vb);
+            snprintf(vb, sizeof(vb), "VERDICT %s ver %s PAIRS_DONE: kept %u/%u scenes %u/%u",
+                     g_title, g_appver, GQ.kept, GQ.cfg.n, GQ.scenes, GQ.cfg.full ? GQ.cfg.scenes : 0u);
+            gvp_say(vb);
+            prof_flush_now();
+        }
         return;
     }
     if (__atomic_load_n(&GP.want, __ATOMIC_ACQUIRE) > 0) {   // armed: emitted in time or dropped
