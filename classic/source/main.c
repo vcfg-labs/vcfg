@@ -608,6 +608,7 @@ static int g_safe = 0;            // 1: the title is not verified, observe first
 static int g_safe_active = 0;     // 1: the late set-up succeeded, FG may run
 static int g_safe_early = 0;      // 1: this start takes its memory early (state 1)
 static int g_safe_never = 0;      // 1: state 2, never touch the game
+static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not reach frame 120 (boot marker)
 static long g_low_sub2mb_end = 0x200000L; // end of initial partially-used sub-2MB region at boot
 
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)
@@ -2622,6 +2623,68 @@ static uint32_t game_idx_end(void)
     return (uint32_t)e;
 }
 
+/* scanout_share core */
+// scanout_share (/data/bb_probe/scanout_share, default off): a canvas start with the netpool armed takes the 2.36 display
+// reserve in plugin_load, before the game's arenas: one 8 MB 2 MB-aligned WC_GARLIC DirectMemory block, the top of the
+// pool first (plugin_load "early display memory try 3", the size 2.36 takes on CUSA10249 / stream_3buf titles).
+// At frame 120 the netpool fit then sees a display reserve (have_reserve): game DirectMemory only for control + base,
+// the scanout is ours and in game memory (VideoOut refuses a pool scanout, 0x80290013), no pool scanout is tried.
+// Not taken: flag off, not canvas, netpool not armed, bench, a reserve already held, the 2.36 late-alloc profiles
+// (shave_mode 2, or 1 with reg_mode 2: claim_late_pre_mem_8mb is their reserve), or the previous start did not reach
+// frame 120 (boot marker). The 2.36 boot valves give the block back to the game when its own allocation fails.
+#define SS_RESERVE 0x800000u
+#define SS_FILE "/data/bb_probe/scanout_share"
+static int ss_flag_text(const char *t)   // the file's text: on unless its first non-blank character is '0'
+{
+    if (!t) return 0;
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    return *t != '0';
+}
+static int ss_want(int flag, int canvas, int np_on, int bench, int shave_mode, int reg_mode, int prev_fail, int have_pre)
+{
+    if (!flag || !canvas || !np_on || bench || prev_fail || have_pre) return 0;
+    if (shave_mode == 2 || (shave_mode == 1 && reg_mode == 2)) return 0;
+    return 1;
+}
+/* end scanout_share core */
+static int ss_flag_read(void)
+{
+    FILE *f = fopen(SS_FILE, "r");
+    if (!f) return 0;
+    char w[16] = {0};
+    if (!fgets(w, sizeof(w), f)) w[0] = 0;
+    fclose(f);
+    return ss_flag_text(w);
+}
+static void ss_take_reserve(void)
+{
+    size_t dm_sz = sceKernelGetDirectMemorySize();
+    long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
+    long hi_s = top_e > (long)SS_RESERVE ? (top_e - (long)SS_RESERVE) : 0;
+    for (int hi = (hi_s > 0 ? 1 : 0); hi >= 0 && !g_pre_mem; hi--) {
+        long phys = 0; void *addr = NULL;
+        long s = hi ? hi_s : 0;
+        long e = hi ? top_e : (long)dm_sz;
+        g_own_alloc++;
+        int r = sceKernelAllocateDirectMemory(s, e, SS_RESERVE, 0x200000, 3 /*WC_GARLIC*/, &phys);
+        if (r == 0) {
+            r = sceKernelMapDirectMemory(&addr, SS_RESERVE, 0x33, 0, phys, 0x200000);
+            if (r != 0 || !addr) sceKernelReleaseDirectMemory(phys, SS_RESERVE);
+        }
+        g_own_alloc--;
+        if (r == 0 && addr) {
+            memset(addr, 0, SS_RESERVE);
+            g_pre_mem = addr;
+            g_pre_size = SS_RESERVE;
+            g_pre_mem_phys = phys;
+            g_ss_held = 1;
+        }
+        STAGE("scanout_share: early display reserve (%s): len=0x%x align=0x200000 type=3 range=0x%lx..0x%lx r=0x%08x "
+              "phys=0x%lx%s; free DirectMemory after: 64K 0x%zx 2M 0x%zx", hi ? "top" : "full", SS_RESERVE, s, e,
+              (unsigned)r, g_pre_mem ? phys : 0L, g_pre_mem ? " ok" : "", dm_avail(0x10000u), dm_avail(0x200000u));
+    }
+}
+
 static int mbufs_ready(uint32_t handle)
 {
     (void)handle;
@@ -3583,6 +3646,10 @@ static void safe_try_activate(uint32_t handle)
            "reserve answers 8 MB %u canvas %u, scanout dfmt %u\n", g_flips, dm_avail(0x10000), dm_avail(0x200000),
            0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ, g_pre_size, g_mem_tight, g_shave_n, total_shaved_bytes(),
            g_avail_reserve_n, g_cv_boot_reserve_n, g_t_dfmt);
+    if (g_canvas_mode && g_ss_held)
+        lg("scanout_share at frame %u: display reserve %s (0x%zx at phys 0x%lx since plugin_load), game DirectMemory free "
+           "64K 0x%zx 2M 0x%zx\n", g_flips, g_pre_mem ? "held" : "given back to the game by a valve", g_pre_size,
+           g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
     if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && !g_detected_60fps &&
         !g_is_neo && g_bw == 1920u && g_bh == 1080u &&
@@ -8072,6 +8139,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
             //   state 2: passive native observation only (g_safe=1, g_safe_never=1, m=0)
             int st = safe_state_read();
             if (safe_marker(0)) {
+                g_ss_prev_fail = 1;
                 safe_marker(2);
                 st = (st < 2) ? (st + 1) : 2;
                 safe_state_write(st);
@@ -8183,6 +8251,22 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         if (late_alloc) {
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
+        }
+        {
+            int ss_flag = (m == 8 && !g_bench_enabled && g_canvas_mode) ? ss_flag_read() : 0;
+            int ss_np = 0;
+#ifdef VCFG_NETPOOL
+            ss_np = g_np.on;
+#endif
+            if (ss_flag) {
+                int want = ss_want(ss_flag, g_canvas_mode, ss_np, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode,
+                                   g_ss_prev_fail, g_pre_mem != NULL);
+                STAGE("scanout_share: flag on (%s), canvas %d, netpool %d, shave_mode %d reg_mode %d, previous start %s -> %s",
+                      SS_FILE, g_canvas_mode, ss_np, g_cfg.shave_mode, g_cfg.reg_mode,
+                      g_ss_prev_fail ? "did not reach frame 120" : "ok",
+                      want ? "taking the 8 MB display reserve now" : "no early reserve");
+                if (want) ss_take_reserve();
+            }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
         if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); }   // diagnostics / cam_cb observation

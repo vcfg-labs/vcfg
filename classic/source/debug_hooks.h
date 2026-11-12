@@ -72,6 +72,9 @@ static int g_shave_type = 0, g_shave_tail_mapped = 0, g_mem_tight = 0;
 #define CV_BOOT_RESERVE 0x2000000u
 static uint32_t g_cv_boot_reserve_n = 0;   // AvailableDirectMemorySize answers cut by CV_BOOT_RESERVE
 static uint32_t g_avail_reserve_n = 0;     // AvailableDirectMemorySize answers cut by the 8 MB reserve
+// scanout_share (main.c "scanout_share core"): 1 once plugin_load took the 8 MB display reserve of a canvas start
+// (g_pre_mem). The canvas boot reserve below then reports only the rest of the canvas budget.
+static int g_ss_held = 0;
 // 1 once the frame-120 check ran (safe_try_activate / safe mode given up): no canvas reserve after that.
 #define CV_RESERVE_OFF_FLAG 1
 static int g_cv_reserve_off __attribute__((unused)) = 0;
@@ -1024,13 +1027,14 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
         // Only while the canvas activation is pending (g_cv_reserve_off: frame-120 check done) and, like the 8 MB branch
         // (>= 16 MB), only on an answer >= CV_BOOT_RESERVE + 16 MB: a smaller or fragmented range is answered unchanged
         // and frame 120 decides.
-        if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && cv_boot_reserve_title()) {
+        if ((!g_pre_mem || g_ss_held) && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && cv_boot_reserve_title()) {
             if (g_cv_reserve_off || *sizeOut < CV_BOOT_RESERVE + 0x1000000u) return r;
             size_t dm_sz = sceKernelGetDirectMemorySize();
             size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
             if (out_lo + out_hi < CV_BOOT_RESERVE) {
-                size_t keep = CV_BOOT_RESERVE;
+                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported
+                size_t keep = CV_BOOT_RESERVE - ((g_ss_held && g_pre_mem) ? g_pre_size : 0u);
                 if (align > 0x4000u && !(align & (align - 1u))) keep = (keep + align - 1u) & ~(align - 1u);
                 size_t was = *sizeOut;
                 *sizeOut = was > keep ? was - keep : 0;
