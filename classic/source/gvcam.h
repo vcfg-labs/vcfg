@@ -554,6 +554,7 @@ static void gvcam_resolve_slot(int bank, int s)
 
     pm4_frame_begin(pf);
     pm4_defer_walk(pf, &g_gcg->dq);
+    __atomic_add_fetch(&g_scan_walk_us, (uint64_t)pf->us, __ATOMIC_RELAXED);
     GCAM.watch_walks++;
     GCAM.watch_us_sum += pf->us;
     if (pf->us > GCAM.watch_us_max) GCAM.watch_us_max = pf->us;

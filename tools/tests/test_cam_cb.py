@@ -788,7 +788,31 @@ int main(void) {
     ASSERT(fw.cam_watch[0].resolved_base == va_ring_new && fw.cam_watch[0].resolved_bytes == 512u);
     ASSERT(fw.draws < 205u);   // stopped immediately on the first matching main-DB z-draw
 
-    printf("D pm4scan: cam_on=0 -> 0 work; cam_on=1 -> main CB 80/100 zdraws #1 (score=%d), CS TAA + SRT, piece merge, watch_only ring VA: OK\n",
+    // 5. CAM1b 1.1: !cam_on preserves 0911d13 PS -> VS table scan order at tables_read == 4095
+    memset(eud_shadow, 0, sizeof(eud_shadow));
+    memset(eud_main, 0, sizeof(eud_main));
+    uint64_t va_vs_z = 0x1A10000000ull, va_ps_z = 0x1A20000000ull;
+    mk_tsharp_z(eud_shadow + 8, va_vs_z, 1920, 1080);   // VS EUD table
+    mk_tsharp_z(eud_main + 8, va_ps_z, 1920, 1080);     // PS EUD table
+    p = cmd1;
+    p = emit_db(p, va_vs_z, 1920, 1080, 1);
+    *p++ = PKT3(0x2D, 1); *p++ = 3u;
+    p = emit_db(p, va_ps_z, 1920, 1080, 1);
+    p = emit_sh_ptr(p, SH_USER_DATA_VS_0, 2, (uint64_t)(uintptr_t)eud_shadow);
+    p = emit_sh_ptr(p, SH_USER_DATA_PS_0, 2, (uint64_t)(uintptr_t)eud_main);
+    *p++ = PKT3(0x2D, 1); *p++ = 3u;
+    uint32_t ndw_ord = (uint32_t)(p - cmd1);
+    static pm4_frame_t fo0, fo1;
+    memset(&fo0, 0, sizeof(fo0));
+    fo0.mode = PM4_FULL; fo0.readable = host_rd; fo0.clock = host_clk; fo0.budget_us = 100000; fo0.max_dwords = 1u << 20; fo0.cam_on = 0;
+    pm4_frame_begin(&fo0); fo0.tables_read = 4095u; pm4_call_begin(&fo0); pm4_walk_entry(&fo0, cmd1, ndw_ord, 0);
+    ASSERT(fo0.tables_read == 4096u && fo0.tsharp_hits == 1u && fo0.rt[1].samp_ps == 1u);
+    memset(&fo1, 0, sizeof(fo1));
+    fo1.mode = PM4_FULL; fo1.readable = host_rd; fo1.clock = host_clk; fo1.budget_us = 100000; fo1.max_dwords = 1u << 20; fo1.cam_on = 1;
+    pm4_frame_begin(&fo1); fo1.tables_read = 4095u; pm4_call_begin(&fo1); pm4_walk_entry(&fo1, cmd1, ndw_ord, 0);
+    ASSERT(fo1.tables_read == 4096u && fo1.tsharp_hits == 1u && fo1.rt[1].samp_ps == 0u);
+
+    printf("D pm4scan: cam_on=0 -> PS->VS 0911d13 parity + 0 cam work; cam_on=1 -> main CB 80/100 zdraws #1 (score=%d), CS TAA + SRT, watch_only: OK\n",
            f1.cam_cb[0].score);
     printf("DRIVER OK\n");
     return 0;
@@ -804,6 +828,9 @@ int main(void) {
 def part_e() -> None:
     gv_src = (SRC / "gv.c").read_text(encoding="utf-8")
     helpers = "".join(cut_fn(gv_src, h) for h in ("static void mk_v(", "static int mk_t_target(", "static uint32_t *ts_eop("))
+    c0 = gv_src.index("typedef struct {\n    uint32_t ver;")
+    c1 = gv_src.index("// ---------------------------------------------------------------------------------------------------------------", c0)
+    cfg_slice = gv_src[c0:c1]
     i0 = gv_src.index("#define GVC_CONFIRM")
     i1 = gv_src.index("// ---- gvcache end", i0)
     gvc_slice = gv_src[i0:i1]
@@ -842,6 +869,7 @@ void prof_host_mid(void) {}
 #include "gv.h"
 
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED %d: %s\n", __LINE__, #c); fflush(stdout); exit(1); } } while (0)
+#define PROT_CPU_READ 0x01
 #define PROT_GPU_READ 0x10
 #define GV_DIR "/data/bb_probe"
 #define GVW_GAME_DRAWS 128u
@@ -850,7 +878,7 @@ void prof_host_mid(void) {}
 #define PKT3(op, nb, st) (0xC0000000u | (((uint32_t)(nb) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 #define GVA(ptr) ((uint64_t)(uintptr_t)(ptr))
 
-static uint64_t tnow = 1000000;
+static uint64_t tnow = 1000000, walk_clk_inc = 0;
 uint64_t prof_now(void) { return tnow; }
 uint64_t vn_now(void) { return tnow; }
 static uint64_t sceKernelGetProcessTime(void) { return tnow; }
@@ -902,11 +930,12 @@ static int sceKernelIsNeoMode(void) { return 0; }
 
 static size_t flex_free = 400u << 20;
 static uint32_t maps = 0, unmaps = 0, direct_maps = 0;
-static void *map_raw[16], *map_al[16];
-static size_t map_sz[16];
+static void *map_raw[64], *map_al[64];
+static size_t map_sz[64];
 int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = flex_free; return 0; }
 static int32_t sceKernelMapFlexibleMemory(void **a, size_t len, int prot, int flags) {
     (void)prot; (void)flags;
+    ASSERT(maps < 64u);
     void *r = calloc(1, len + 0x10000);
     if (!r) return -1;
     void *al = (void *)(((uintptr_t)r + 0xFFFFu) & ~(uintptr_t)0xFFFFu);
@@ -921,11 +950,15 @@ static int sceKernelMunmap(void *a, size_t len) {
     return -1;
 }
 
+@CFGSLICE@
+static volatile uint32_t g_lock = 0;
 static int g_gv_neo = 0, g_probe = 0, g_armed = 0, g_probe_diag = 0;
 static int g_zfg = 0, g_mvfg = 0, g_gvwide_fg = 0, g_mvsearch = 0, g_gvscan = 0;
-static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0, g_scan_done = 0;
+static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0;
+static volatile int g_scan_blocked = 0, g_scan_done = 0, g_scan_only = 0;
+static volatile uint64_t g_scan_walk_us = 0;
 static const char *g_sum_gaveup = NULL;
-static volatile int g_probe_idle = 0, g_scan_blocked = 0;
+static volatile int g_probe_idle = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
 static char g_gvc_cam[160];
 #define GVC_REQ_V_UNREADABLE 1
@@ -935,8 +968,8 @@ static char g_gvc_cam[160];
 #define GVC_REQ_V_GIVEUP    16
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0, g_gvc_game_n = 0;
 static void *(*g_gv_alloc)(size_t, size_t, int) = NULL;
-static struct { uint32_t frames; pm4_frame_t pf; } R;
-static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; struct { uint32_t zord; } cfg; } S;
+static struct { uint32_t frames; pm4_frame_t pf; gv_cfg_t cfg; } R;
+static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; gv_cfg_t cfg; } S;
 typedef struct { float ax, ay, bx, by; char name[12]; } dec_stub_t;
 static struct { volatile uint32_t gen; volatile int ok; int seeded, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost; int want_scan; float scale; dec_stub_t dec; } V;
 static struct { volatile uint32_t gen; volatile int ok; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost; } Z;
@@ -953,10 +986,13 @@ static int gvw_target_ok(int a, uint32_t f, uint32_t nm, uint32_t w, uint32_t h,
     (void)a;(void)f;(void)nm;(void)w;(void)h;(void)p;(void)ah;(void)dw;(void)dh; return 1;
 }
 
-static uint32_t ring_cb[4][128];
+static uint32_t ring_cb[4][128] __attribute__((aligned(16)));
+static uint32_t gpu_only_cb[128] __attribute__((aligned(16)));
 static uint32_t game_eud[32];
 static uint32_t game_dcb[512];
 static uint64_t bad_va = 0x1999000000ull;
+static uint8_t *test_pool_ptr = NULL; static size_t test_pool_sz = 0;
+static int clobber_prev_cb_on_t1 = 1;
 static int in_ebuf(const void *p, size_t n, const void *b, size_t bsz) {
     uintptr_t a = (uintptr_t)p, s = (uintptr_t)b;
     return a >= s && n <= bsz && a - s <= bsz - n;
@@ -967,13 +1003,18 @@ static int pm4_readable(const void *p, size_t n, void *user) {
     if (in_ebuf(p, n, ring_cb, sizeof(ring_cb)) ||
         in_ebuf(p, n, game_eud, sizeof(game_eud)) ||
         in_ebuf(p, n, game_dcb, sizeof(game_dcb))) return 1;
+    if (test_pool_ptr && in_ebuf(p, n, test_pool_ptr, test_pool_sz)) return 1;
     for (uint32_t i = 0; i < maps; i++)
         if (map_al[i] && in_ebuf(p, n, map_al[i], map_sz[i])) return 1;
     return 0;
 }
 static int prof_rd(const void *p, size_t n) { return pm4_readable(p, n, NULL); }
-static uint64_t pm4_clock(void *user) { (void)user; return tnow; }
-static int mem_ok(uintptr_t a, size_t n, int32_t need) { (void)n; (void)need; return a >= 0x100000u && (uint64_t)a != bad_va; }
+static uint64_t pm4_clock(void *user) { (void)user; tnow += walk_clk_inc; return tnow; }
+static int mem_ok(uintptr_t a, size_t n, int32_t need) {
+    if (a < 0x100000u || (uint64_t)a == bad_va) return 0;
+    if ((need & PROT_CPU_READ) && in_ebuf((const void *)a, n, gpu_only_cb, sizeof(gpu_only_cb))) return 0;
+    return 1;
+}
 
 // In-memory gvcache file store
 static char gvc_file_buf[1024];
@@ -991,9 +1032,11 @@ static void gvc_fs_unlink(const char *p) { (void)p; gvc_file_buf[0] = 0; gvc_has
 @GVCSLICE@
 @GVHELPERS@
 #define GVCAM_HOOK 1
+static int gvcam_active(void);
+static int gvcam_busy(void);
 static void gvcam_pair_plan(int hunt);
 static void gvcam_pair_claim(int s);
-static uint32_t *gvcam_emit_dma(uint32_t *p, int s);
+static uint32_t *gvcam_emit_dma(uint32_t *p, int bank, int s);
 static void gvcam_on_pair(uint64_t now);
 #include "gvpairs.h"
 #include "gvcam.h"
@@ -1001,6 +1044,7 @@ static void gvcam_on_pair(uint64_t now);
 // Emulated game camera ring-buffer CB + EUD + minimal PM4 command buffer per frame
 static float mats_all[40][16];
 static int corrupt_scene = 0;
+static uint64_t z_sim_addr = 0x1100000000ull;
 
 static uint32_t build_game_frame_pm4(uint32_t fidx) {
     uint32_t *cb = ring_cb[fidx & 3u];
@@ -1013,7 +1057,7 @@ static uint32_t build_game_frame_pm4(uint32_t fidx) {
     game_eud[11] = 0x20077facu;                              // bit-29 set!
 
     uint32_t *p = game_dcb;
-    uint64_t zva = S.zaddr;
+    uint64_t zva = z_sim_addr;
     *p++ = PKT3(0x69, 2, 0); *p++ = CTX_DB_Z_INFO;       *p++ = 3u | (2u << 20);
     *p++ = PKT3(0x69, 2, 0); *p++ = CTX_DB_Z_READ_BASE;  *p++ = (uint32_t)(zva >> 8);
     *p++ = PKT3(0x69, 2, 0); *p++ = CTX_DB_Z_WRITE_BASE; *p++ = (uint32_t)(zva >> 8);
@@ -1050,11 +1094,12 @@ static void sample_colour_px(uint32_t frame, const cam_hom_t *h_to_0, double px,
 
 static void chk_own_write(void *p, size_t n) {
     uintptr_t a = (uintptr_t)p;
+    if (g_gp_pool && a >= (uintptr_t)g_gp_pool && a + n <= (uintptr_t)g_gp_pool + (size_t)g_gp_pool_sz) return;
     for (uint32_t i = 0; i < maps; i++) {
         uintptr_t b = (uintptr_t)map_al[i];
         if (b && a >= b && a + n <= b + map_sz[i]) return;
     }
-    ASSERT(0 && "GPU write outside our FlexibleMemory blocks!");
+    ASSERT(0 && "GPU write outside our FlexibleMemory / netpool blocks!");
 }
 
 static uint32_t dma_packets = 0, gvc8_dispatches = 0, frags_run = 0;
@@ -1103,7 +1148,7 @@ static void emu_gvc8(const uint32_t *tb, uint32_t gx, uint32_t gy, uint32_t fram
 
 static void emulate_pm4(const uint32_t *p, uint32_t ndw, uint32_t frame) {
     uint64_t pgm = 0, tbl = 0;
-    int drained = 0;
+    int drained = 0, l2_wb = 0, k_inv = 0;
     frags_run++;
     for (uint32_t i = 0; i < ndw; ) {
         uint32_t h = p[i];
@@ -1111,14 +1156,19 @@ static void emulate_pm4(const uint32_t *p, uint32_t ndw, uint32_t frame) {
         uint32_t n = ((h >> 16) & 0x3FFFu) + 1u, op = (h >> 8) & 0xFFu;
         ASSERT(i + 1u + n <= ndw);
         const uint32_t *b = p + i + 1;
-        if (op == 0x50) {   // PACKET3_DMA_DATA: race-free GPU copy into GVCAM_CB(s, w)
-            ASSERT(n == 6u && drained);
+        if (op == 0x58) {   // PACKET3_ACQUIRE_MEM
+            ASSERT(n == 6u);
+            if (drained && b[0] == 0x80C40000u) l2_wb = 1;
+            if (drained && b[0] == 0x88400000u) k_inv = 1;
+        } else if (op == 0x50) {   // PACKET3_DMA_DATA: L2 WB + K$/L1 inv MUST precede source read (CAM1b #2)
+            ASSERT(n == 6u && drained && l2_wb && k_inv);
             ASSERT(b[0] == 0x80000000u && (b[5] & 0x40000000u));   // CP_SYNC=1, RAW_WAIT=1
             uint64_t src = (uint64_t)b[1] | ((uint64_t)(b[2] & 0xFFFFu) << 32);
             uint64_t dst = (uint64_t)b[3] | ((uint64_t)(b[4] & 0xFFFFu) << 32);
             uint32_t sz = b[5] & 0x1FFFFFu;
             ASSERT(sz >= 64u && sz <= 4096u && src != bad_va);
-            ASSERT(g_gcm && dst >= GVA(GVCAM_CB(0, 0)) && dst + sz <= GVA(GVCAM_CB(1, PM4_MAX_CAM_WATCH - 1)) + 0x1000u);
+            ASSERT(g_gcm && dst >= GVA(GVCAM_CB(0, 0, 0)) &&
+                   dst + sz <= GVA(GVCAM_CB(1, 1, PM4_MAX_CAM_WATCH - 1)) + 0x1000u);
             chk_own_write((void *)(uintptr_t)dst, sz);
             memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, sz);
             dma_packets++;
@@ -1146,6 +1196,11 @@ static void step_frame(uint32_t n) {
     tnow += 33333;
     R.frames = n;
     gvcam_frame_begin();
+    // CAM1b #3: simulate CPU overwriting frame (n-1)'s CB BEFORE frame n's first submit (T+1 prepend)!
+    if (clobber_prev_cb_on_t1 && n > 0u) {
+        uint32_t *prev_cb = ring_cb[(n - 1u) & 3u];
+        for (int i = 0; i < 128; i++) prev_cb[i] = 0xdeadbeefu;
+    }
     uint32_t ndw = build_game_frame_pm4(n);
     void *dcb[1] = { game_dcb };
     uint32_t dcb_sz[1] = { ndw * 4u };
@@ -1162,14 +1217,20 @@ static void step_frame(uint32_t n) {
         uint32_t k = gvcam_prepend(od + npre, os + npre, oc + npre, ocs + npre, 1 + npre, 0);
         if (k) { emulate_pm4((const uint32_t *)od[npre], os[npre] / 4u, GCS[s].frame); npre += k; }
     }
+    // Game frame n's GPU CS writes gpu_only_cb AFTER our prepended T+1 fragment drained frame (n-1)
+    memcpy(gpu_only_cb, ring_cb[n & 3u], 512);
     if (g_probe && g_camcb) gvcam_defer_submit(1, dcb, dcb_sz);
     g_pd_flip_idx = n & 1u;
+    walk_clk_inc = 50u;
     if (g_probe) gvp_frame_end();
     if (g_probe && g_camcb) gvcam_frame_end();
+    walk_clk_inc = 0u;
 
     gvc_tick(tnow);
     gvp_tick(tnow);
     if (g_camcb) gvcam_tick(tnow, GC.init);
+    // CAM1b #4: mutual exclusion check -- GP.want and GCAM.want must NEVER be armed simultaneously
+    ASSERT(!(GP.want > 0 && GCAM.want > 0));
     gvc_tick(tnow);
     char sent[160];
     vn_io_tick(tnow + 10000000ull, sent, sizeof(sent));
@@ -1179,27 +1240,85 @@ int main(void) {
     FILE *mf = fopen("@OUT@/e_mats.bin", "rb"); ASSERT(mf != NULL);
     ASSERT(fread(mats_all, 4, 40 * 16, mf) == 40 * 16); fclose(mf);
     for (int i = 0; i < 8; i++) g_disp[i] = 0x0900000000ull + (uint64_t)i * 0x1000000u;
-    S.depth_ok = 1; S.zcap = (pm4_desc_t){ 1, 3, 7, 1920, 1088, 2 }; S.zd = S.zcap;
-    S.zaddr = 0x1100000000ull; S.zw = 1920; S.zh = 1080; S.zrev = 1; S.cfg.zord = 0;
 
-    // 1. Flag absent / "0" / "off" / other title -> 0 work, 0 memory, 0 logs, 0 packets
-    flag_cam = NULL;      ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
-    flag_cam = "0\n";     ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
-    flag_cam = "off\n";   ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
+    // 1. CAM1b #1: Flag absent / "0" / "off" / "* off" / "CUSA00207 off" -> OFF; gvcache ignores 'cam ' when g_camcb == 0
+    flag_cam = NULL;            ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
+    flag_cam = "0\n";           ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
+    flag_cam = "off\n";         ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
+    flag_cam = "* off\n";       ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
+    flag_cam = "CUSA00207 off"; ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
     flag_cam = "CUSA00001 shadow\n"; ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0 && log_lines == 0);
+    ASSERT(cam_flag_decide("1 0\n", "CUSA00207", gvcam_same_title) == CAM_MODE_OFF);
     ASSERT(cam_flag_decide("* active\n", "CUSA00207", gvcam_same_title) == CAM_MODE_SHADOW);
 
-    // 2. Arm standalone Stage-1 shadow mode + 1 KEEP pair from gvpairs
-    flag_cam = "CUSA00207 active\n";   // 'active' token clamped to Stage-1 shadow!
+    // Verify gvc_load / gvc_store do NOT touch 'cam ' lines when g_camcb == 0
+    snprintf(gvc_file_buf, sizeof(gvc_file_buf),
+             "gvcache 1\ntitle CUSA00207\nver 01.09\nfails 0\n"
+             "z 1100000000 fmt 3 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 2 zrev 1\n"
+             "cam 08c8d62430 bytes 512 st vs ud 2 dw 8 kind 0 lay 0 z 2 off 16 prev -1 sc 200\n");
+    gvc_has_file = 1;
+    snprintf(g_gvc_cam, sizeof(g_gvc_cam), "UNTOUCHED");
+    gvc_load();
+    ASSERT(strcmp(g_gvc_cam, "UNTOUCHED") == 0 && GC.z.ok == 1);
+    gvc_store("off-parity");
+    ASSERT(strstr(gvc_file_buf, "\ncam ") == NULL && strcmp(g_gvc_cam, "UNTOUCHED") == 0);
+    g_gvc_cam[0] = 0; gvc_has_file = 0; gvc_file_buf[0] = 0; memset(&GC, 0, sizeof(GC)); log_lines = 0;
+
+    // 2. CAM1b #5: g_scan_only gate (0 bytes FlexibleMemory)
+    flag_cam = "CUSA00207 active\n";
+    g_scan_only = 1;
+    ASSERT(gv_cam_load(NULL) == 0 && g_camcb == 0 && maps == 0);
+    g_scan_only = 0;
+
+    // Arm standalone Stage-1 shadow mode + 1 KEEP pair from gvpairs
     flag_pairs = "n=1 gap=1 hunt=50";
     ASSERT(gv_cam_load(NULL) == 1 && g_camcb == 1 && g_probe == 1 && g_zfg == 0 && g_mvfg == 0);
 
-    // Feed scan result with 1 valid ring-buffered camera CB + 1 unmapped bad_va CB (must be refused by mem_ok!)
+    // CAM1b #5: 16 MB FlexibleMemory margin refusal vs netpool tail acceptance + !g_gpu_ / !g_off_gvc8 gates
+    flex_free = 8u << 20;   // 8 MB < 16 MB required without netpool tail
+    ASSERT(gvcam_ensure_mem() == 0 && maps == 0 && GCAM.nomem == 1);
+    GCAM.off = 0; GCAM.nomem = 0;
+    void *pool_raw = calloc(1, (6u << 20) + 0x10000u);
+    uint8_t *pool_al = (uint8_t *)(((uintptr_t)pool_raw + 0xFFFFu) & ~(uintptr_t)0xFFFFu);
+    test_pool_ptr = pool_al; test_pool_sz = 6u << 20;
+    gv_pairs_set_pool(pool_al, 6u << 20);
+    ASSERT(gvcam_ensure_mem() == 1 && maps == 1 && g_gcg_pool == 1);
+    uint32_t dummy_frag[64];
+    gvcam_slot_t dummy_sl; memset(&dummy_sl, 0, sizeof(dummy_sl));
+    dummy_sl.dfmt = 10u; dummy_sl.caddr = g_disp[0]; dummy_sl.dpitch = 1920u; dummy_sl.dtile = 13u;
+    uint8_t *saved_gpu = g_gpu_; g_gpu_ = NULL;
+    ASSERT(gvcam_emit_probe(dummy_frag, 0, &dummy_sl) == NULL);
+    g_gpu_ = saved_gpu; g_off_gvc8 = 0u;
+    ASSERT(gvcam_emit_probe(dummy_frag, 0, &dummy_sl) == NULL);
+    g_off_gvc8 = 0x9000u;
+    gvcam_free_mem("pool-test");
+    ASSERT(g_gcm == NULL && g_gcg == NULL && unmaps == 1u);
+    GCAM.done = 0; GCAM.unmaps = 0; g_gp_pool = NULL; g_gp_pool_sz = 0; test_pool_ptr = NULL; test_pool_sz = 0; free(pool_raw);
+    flex_free = 400u << 20;
+
+    // CAM1b #4: Keep S completely zeroed! Verify Z.gen seqlock + cfg_publish/cfg_read depth snapshot
+    memset(&S, 0, sizeof(S));
+    gvcam_zsnap_t zs;
+    Z.d = (pm4_desc_t){ 1, 3, 7, 1920, 1088, 2 }; Z.addr = z_sim_addr; Z.w = 1920; Z.h = 1080; Z.zrev = 1; Z.ok = 1;
+    Z.gen = 3u;   // odd = writer active -> must reject
+    ASSERT(gvcam_depth_snap(&zs) == 0);
+    Z.gen = 4u;   // even = stable -> must accept
+    ASSERT(gvcam_depth_snap(&zs) == 1 && zs.zaddr == z_sim_addr && zs.zrev == 1);
+    memset(&Z, 0, sizeof(Z));
+    gv_cfg_t pub_cfg;
+    memset(&pub_cfg, 0, sizeof(pub_cfg));
+    pub_cfg.depth_on = 1; pub_cfg.zcap = (pm4_desc_t){ 1, 3, 7, 1920, 1088, 2 }; pub_cfg.zd = pub_cfg.zcap;
+    pub_cfg.zaddr = z_sim_addr; pub_cfg.zw = 1920; pub_cfg.zh = 1080; pub_cfg.zrev = 1; pub_cfg.zord = 0;
+    cfg_publish(&pub_cfg);
+    ASSERT(S.depth_ok == 0 && S.zaddr == 0);   // S.* stays zeroed for the entire run!
+
+    // 3. Feed scan result with 1 valid ring-buffered camera CB + 1 unmapped bad_va CB (refused by mem_ok)
     build_game_frame_pm4(1);
     static pm4_frame_t sc;
     memset(&sc, 0, sizeof(sc));
     sc.draws = 400;
-    sc.nrt = 1; sc.rt[0].base = S.zaddr; sc.rt[0].d = S.zcap; sc.rt[0].w = 1920; sc.rt[0].h = 1080;
+    sc.nrt = 1; sc.rt[0].base = z_sim_addr; sc.rt[0].d = pub_cfg.zcap; sc.rt[0].w = 1920; sc.rt[0].h = 1080;
+    sc.rt[0].zfunc[4] = 80;
     sc.ncam_cb = 2;
     sc.cam_cb[0] = (pm4_cam_cb_t){
         .base = GVA(ring_cb[1]), .bytes = 512, .flags = PM4_CAMF_MAINZ | PM4_CAMF_VSHARP | PM4_CAMF_VS,
@@ -1213,23 +1332,19 @@ int main(void) {
     gvcam_scan(&sc, 1);
     ASSERT(GCAM.ncand == 2 && GCAM.nwatch == 2);
 
-    // Run frames until 30/30 confirmation (both gvpairs KEEP and periodic 80x45 probes evaluate!)
+    // Run frames until 30/30 confirmation (with CPU clobbering prev frame's CB at T+1 start!)
     uint32_t f = 1;
     for (; f <= 1300 && !GCAM.trusted_any; f++) step_frame(f);
     ASSERT(GCAM.trusted_any == 1 && GCAM.notified == 1 && direct_maps == 0);
     ASSERT(g_zfg == 0 && g_mvfg == 0);   // displayed image NEVER touched in Stage 1!
     ASSERT(dma_packets >= 60u && GCAM.watch_walks > 0u);
+    ASSERT(g_scan_walk_us > 0u && g_scan_walk_us == GCAM.watch_us_sum);   // CAM1b #6: 800 us walk charged!
+    ASSERT(GCAM.done == 1 && g_gcm == NULL && g_gcg == NULL && GCAM.unmaps == 1u);   // CAM1b #5: munmap on 30/30!
     ASSERT(vn_count == 1 && gvc_has_file == 1 && strstr(gvc_file_buf, "\ncam ") != NULL);
-    printf("E1 confirmed at frame %u: evals=%u dma=%u watch_walks=%u vn='%s'\n",
-           f, GCAM.evals, dma_packets, GCAM.watch_walks, last_vn);
+    printf("E1 confirmed at frame %u (T+1 clobber immune, S=0, L2 flushed, munmapped): evals=%u dma=%u walk_us=%llu vn='%s'\n",
+           f, GCAM.evals, dma_packets, (unsigned long long)g_scan_walk_us, last_vn);
 
-    // 3. 15 consecutive bad checks reset trust to 0/30 and drop seeded flag
-    corrupt_scene = 1;
-    for (int k = 0; k < 2000 && GCAM.trusted_any; k++, f++) step_frame(f);
-    ASSERT(GCAM.trusted_any == 0 && strstr(last_reset, "GVCAM RESET") != NULL);
-    corrupt_scene = 0;
-
-    // 4. Next-session gvcache seeding round-trip: rewrite clean cache entry and re-init GC + GCAM
+    // 4. Next-session gvcache seeding + 4-bad shadow reset (CAM_BAD_RESET) + g_scan_done munmap + !PROT_CPU_READ GPU fallback
     cam_cache_ent_t ce = { 1, GVA(ring_cb[0]), 512, CAM_STAGE_VS, 2, 8, CAM_KIND_VSHARP, CAM_LAYOUT_ROW, CAM_Z_INF_REV, 16, -1, 200 };
     char cline[160];
     ASSERT(cam_cache_format(&ce, cline, sizeof(cline)));
@@ -1243,11 +1358,35 @@ int main(void) {
     gvcam_tick(tnow, GC.init);
     ASSERT(GCAM.ncand == 1 && GCAM.cand[0].seeded == 1 && GCAM.cand[0].off_dw == 16 && strstr(last_seed, "GVCAM seeded from gvcache") != NULL);
 
-    printf("E2 15-bad reset + next-session gvcache seed ('%s') + 0 DirectMemory: OK\n", cline);
+    // Corrupt scene -> CAM_BAD_RESET (15 consecutive bad checks) resets seeded candidate and unmaps when g_scan_done = 1
+    corrupt_scene = 1;
+    for (int k = 0; k < 1000 && GCAM.cand[0].seeded; k++, f++) step_frame(f);
+    ASSERT(GCAM.cand[0].seeded == 0 && strstr(last_reset, "GVCAM RESET") != NULL);
+    ASSERT(g_gcm != NULL && g_gcg != NULL);
+    g_scan_done = 1;
+    gvcam_tick(tnow + 2000000ull, GC.init);
+    ASSERT(g_gcm == NULL && g_gcg == NULL && gvcam_active() == 0);   // CAM1b #5: munmap on g_scan_done!
+    g_scan_done = 0;
+    corrupt_scene = 0;
+
+    // Verify !PROT_CPU_READ GPU-written CB falls back to L2-flushed DMA_DATA automatically
+    memset(&GCAM, 0, sizeof(GCAM));
+    GCAM.trusted_idx = -1;
+    clobber_prev_cb_on_t1 = 0;
+    sc.ncam_cb = 1;
+    sc.cam_cb[0] = (pm4_cam_cb_t){
+        .base = GVA(gpu_only_cb), .bytes = 512, .flags = PM4_CAMF_CSTAA | PM4_CAMF_VSHARP | PM4_CAMF_CS,
+        .cs_taa = 1, .score = 180, .stage = CAM_STAGE_CS, .ud_slot = 0, .tbl_dw = 0xFFFFu
+    };
+    gvcam_scan(&sc, 2);
+    for (int k = 0; k < 70 && GCAM.cand[0].tr.good == 0u; k++, f++) step_frame(f);
+    ASSERT(GCAM.cand[0].vp_known == 1 && GCAM.cand[0].tr.good >= 1u);
+
+    printf("E2 gvcache seed + bad-check reset + g_scan_done munmap + !PROT_CPU_READ DMA_DATA fallback: OK\n");
     printf("DRIVER OK\n");
     return 0;
 }
-""".replace("@GVCSLICE@", gvc_slice).replace("@GVHELPERS@", helpers)
+""".replace("@CFGSLICE@", cfg_slice).replace("@GVCSLICE@", gvc_slice).replace("@GVHELPERS@", helpers)
 
     out = run_c("part_e", drv)
     assert "VCFG: \u043d\u0430\u0448\u0451\u043b \u043a\u0430\u043c\u0435\u0440\u0443" in out, out
@@ -1293,6 +1432,17 @@ def part_f() -> None:
         undef = subprocess.run([nm_bin, "-u", str(obj)], capture_output=True, text=True, check=True).stdout
         for bad_sym in ("sqrt", "atan", "asin", "acos", "sin", "cos", "fabs", "hypot"):
             assert not re.search(rf"\b{bad_sym}f?\b", undef), f"libm symbol in camcb.o: {undef}"
+        # CAM1b 1.2: verify GCAM + gvcam.h static .bss footprint is < 4 KB (no 550 KB yf0/yf1/zbuf .bss bloat)
+        pe_bin = OUT / "part_e.bin"
+        if pe_bin.exists():
+            syms = subprocess.run([nm_bin, "-S", str(pe_bin)], capture_output=True, text=True, check=True).stdout
+            for line in syms.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[3] in ("GCAM", "GCS", "g_cam_plans"):
+                    sz = int(parts[1], 16)
+                    assert sz < 4096, f"{parts[3]} .bss too large: {sz} bytes"
+        gvcam_txt = (SRC / "gvcam.h").read_text(encoding="utf-8")
+        assert not re.search(r"\bS\.", "\n".join(x for x in gvcam_txt.splitlines() if not x.strip().startswith("//"))), "direct S.* read in gvcam.h"
 
     print("F static: 7-bit ASCII clean, VN_CAM present, 0 canvas/shader/netpool diffs vs 0911d13, 0 libm symbols: OK")
 
