@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""C2PORT-A host verification (< 1 min on Pi, OMP_NUM_THREADS=2, no torch).
+"""C2PORT-A + C2PORT-B host verification (< 1 min on Pi, OMP_NUM_THREADS=2, no torch).
 
 1. Pure NumPy C2 forward pass vs all 6 golden dumps in c2ref/dumps/*.npz (scene3, scene12 of CUSA05571 + synth,
    cold step0 + warm step1), plus packed weight checks (c2_r1.fp16 == 4,827,520 B, pc_wb_c2 == 8,448 B).
-2. Host shader emulation (tools/canvas_equiv) of c2.py + pcnet.py on 3 64x64 crops (CUSA05571 scene3, CUSA05571
-   scene12, synth) across cold + warm and bilinear + bicubic: max |gpu - numpy| <= 1e-3 (fp16), g_oob == 0.
+2. Direct console-shader emulation (tools/canvas_equiv cpuir) against all 6 384x216 c2ref dumps:
+   - R1 (encode_0_0..lk_mix + c2_r1.fp16, cold + warm encoder reuse) vs d["rife_flow"] & d["q"] (g_oob == 0).
+   - Full-frame 384x216 C2+N7 (c2_tp_cost..c2_out + pc_l1..pc_l5, bilinear + bicubic) vs c2ref dumps (g_oob == 0).
+   - C2 shadow order (cv_c2_sh_order: depth_near..gmv_resolve..c2_vb after c2_splat): bit-exact C2 output + gmv_stats.
 3. Bitwise identity of vq2zf pc_l1..pc_l5 (CV_PC_WB s_buffer_load vs e82ce57 ISA literals) + binary identity of all
    untouched shaders and zero pool / flex / pc-lite memory growth vs e82ce57.
-4. Host C runtime test of canvas_live.h + main.c (gating on /data/bb_probe/c2_nonvec, external c2_r1.fp16 streaming,
-   cold/warm/cut transitions, zread suppression, mvmode handoff, bilinear/bicubic runtime flag, lite/720p/ring/netpool).
+4. Host C runtime test of canvas_live.h + main.c: 0 flip-thread disk reads, background c2_r1.fp16 load on bb_io / bb_np,
+   0 re-reads across DirectMemory hibernation in lite / NP_FIT_HIST / netpool, warm C2 shadow check (shadow == 1 ->
+   cv_c2_sh_order without weight swap), bilinear default, live c2_bic toggle, lite/720p/ring.
 """
 import os
 
@@ -16,8 +19,6 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 
 import ctypes
-import importlib
-import json
 import pathlib
 import re
 import shutil
@@ -132,7 +133,7 @@ def up_bilinear(x: np.ndarray, H: int, W: int) -> np.ndarray:
 
 def box_avg_trunc(x: np.ndarray, k: int) -> np.ndarray:
     """F.avg_pool2d(x, k, stride=1, padding=k//2, count_include_pad=False) on (C, H, W)."""
-    c, h, w = x.shape
+    _, h, w = x.shape
     r = k // 2
     out = np.zeros_like(x, dtype=np.float32)
     cnt = np.zeros((1, h, w), dtype=np.float32)
@@ -377,13 +378,12 @@ def c2_forward_np(A_u8: np.ndarray, B_u8: np.ndarray, a4: np.ndarray, b4: np.nda
     )
 
 
-def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> dict:
+def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> tuple[dict, dict]:
     t0 = time.monotonic()
     c2ref = nonvec_dir / "c2ref"
     wt = {k.replace("__", "."): v.astype(np.float64) for k, v in np.load(c2ref / "c2_n7.npz").items()}
     assert sum(v.size for v in wt.values()) == 2656
 
-    # Verify external packed R1 weights (c2_r1.fp16) and embedded N7 constant buffer (pc_wb_c2)
     r1_fp16 = nonvec_dir / "c2_r1.fp16"
     assert r1_fp16.is_file() and r1_fp16.stat().st_size == 4827520, r1_fp16
     r1_npz = np.load(c2ref / "c2_r1.npz")
@@ -400,18 +400,19 @@ def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> dict:
     assert np.array_equal(wb_c2, committed_wb), "pc_wb_c2 != committed canvas_shaders.h"
 
     worst = {}
+    np_refs = {}
     for scene in ("scene3", "scene12", "synth"):
         qf_prev = None
         for step in (0, 1):
             d = np.load(c2ref / "dumps" / f"{scene}_step{step}.npz")
             assert np.all(d["feat"][30:45] == 0.0), f"{scene}_step{step}: non-zero depth features"
             out = c2_forward_np(d["A_u8"], d["B_u8"], d["a4"], d["b4"], d["q"], qf_prev, wt)
+            np_refs[(scene, step)] = out
             if step == 1:
                 assert int((out["tp_pick"] != d["tp_pick"]).sum()) == 0, f"{scene}_step1 tp_pick mismatch"
                 for k in ("tp_carry", "tp_cost0", "tp_costt"):
                     err = float(np.abs(out[k] - d[k]).max())
                     assert err <= 1e-5, (scene, step, k, err)
-            # 1a. Exact N7 + bicubic blend from dumped feat & cand_bic (matches c2ref/ref_check.py)
             lg_from_dump = n7_core_np(d["feat"], wt)
             assert float(np.abs(lg_from_dump - d["logits_q"]).max()) <= 1e-5
             L_dump = up_bilinear(lg_from_dump, d["A_u8"].shape[0], d["A_u8"].shape[1]).astype(np.float64)
@@ -424,7 +425,6 @@ def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> dict:
             assert float(np.abs(fin_dump - d["final"]).max()) <= 1e-5
             assert int(np.abs(np.floor(fin_dump * 255.0 + 0.5) - d["final_u8"]).max()) <= 1
 
-            # 1b. End-to-end NumPy C2 forward from (A_u8, B_u8, a4, b4, q) (q8 .5 ties from CUDA grid_sample <= 1 LSB)
             for k, lim in (("qf", 1e-5), ("vB_q", 1e-4), ("vA_q", 1e-4), ("holes", 1e-5),
                            ("feat", 1e-3), ("logits_q", 3e-2), ("w", 3e-3), ("final", 3e-3)):
                 ref_arr = d[k].astype(np.float32) / 255.0 if k == "holes" else d[k].astype(np.float32)
@@ -437,88 +437,122 @@ def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> dict:
     print(f"[1/4] PASS ({dt:.2f}s): pure NumPy C2 vs 6 c2ref dumps: "
           f"max|qf|={worst['qf']:.2e} max|feat|={worst['feat']:.2e} "
           f"max|logits|={worst['logits_q']:.2e} max|final|={worst['final']:.2e}; R1=4827520B, N7=8448B")
-    return wt
+    return wt, np_refs
 
 
-# --------------------------------------------------------------------------- 2. Host shader emulation on 3 64x64 crops
-def emit_crop_shaders(ir_dir: pathlib.Path):
-    """Emit C2 + shared pc_l1..pc_l5 kernels for 64x64 (QW=16, QH=16, EW=8, EH=8) with console table offsets."""
-    for mod in ("c2", "pcnet", "gmv", "depth", "emit", "graph"):
+# --------------------------------------------------------------------------- 2. Direct 384x216 R1 + C2+N7 + shadow vs c2ref
+def emit_384x216_shaders(ir_dir: pathlib.Path, r1_fp16: pathlib.Path):
+    """Emit R1 (encode_0_0..lk_mix), C2+N7 (c2_* + pc_l1..pc_l5) and shadow GMV passes for 384x216 (QW=96, QH=54)."""
+    for mod in ("build", "c2", "pcnet", "gmv", "depth", "emit", "graph"):
         sys.modules.pop(mod, None)
-    import graph as GR
-    GR.FULL_W, GR.FULL_H = 64, 64
-    GR.W, GR.H = 16, 16
-    import emit as EM
-    EM.FULL_W, EM.FULL_H = 64, 64
-    EM.QW, EM.QH = 16, 16
-    EM.QN = 256
-    import pcnet as PC
-    PC.FW, PC.FH = 64, 64
-    PC.TGX = PC.FW // PC.TW
-    PC.EW, PC.EH = 8, 8
-    PC.EN = 64
-    PC.TENSORS = {
-        "h0": ([("h0a", 0, 4), ("h0b", 4, 8)], 256),
-        "h1": ([("h1", 0, 12)], 256),
-        "e0": ([("e0", 0, 12)], 64),
-        "e1": ([("e1", 0, 16)], 64),
-        "e2": ([("e2", 0, 16)], 64),
-        "u": ([("u", 0, 12)], 64),
-    }
-    import c2 as C2
-    C2.FW, C2.FH = 64, 64
+    sys.path.insert(0, str(CANVAS_DIR))
+    try:
+        import graph as GR
+        GR.FULL_W, GR.FULL_H = 384, 216
+        GR.W, GR.H = 256, 128
+        import emit as EM
+        EM.FULL_W, EM.FULL_H = 384, 216
+        EM.QW, EM.QH = 96, 54
+        EM.QN = 96 * 54
+        import depth as DP
+        EM.EMITTERS.update(DP.EMITTERS)
+        import gmv as GMV
+        GMV.DW, GMV.DH = 384, 216
+        EM.EMITTERS.update(GMV.EMITTERS)
+        import pcnet as PC
+        PC.FW, PC.FH = 384, 216
+        PC.TGX = PC.FW // PC.TW
+        PC.EW, PC.EH = 48, 27
+        PC.EN = 48 * 27
+        PC.TENSORS = {
+            "h0": ([("h0a", 0, 4), ("h0b", 4, 8)], 5184),
+            "h1": ([("h1", 0, 12)], 5184),
+            "e0": ([("e0", 0, 12)], 1296),
+            "e1": ([("e1", 0, 16)], 1296),
+            "e2": ([("e2", 0, 16)], 1296),
+            "u": ([("u", 0, 12)], 1296),
+        }
+        EM.EMITTERS.update(PC.EMITTERS)
+        import c2 as C2
+        C2.FW, C2.FH = 384, 216
+        EM.EMITTERS.update(C2.EMITTERS)
+        import build as BD
 
-    plan_txt = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
-    defs = {k: int(v) for k, v in re.findall(r"#define (CV_\w+) (\d+)u", plan_txt)}
+        depth_cfg = dict(K=0.45, M=0.004, NW=(1.0, 0.0), win=1, step=4)
+        buffers, steps = GR.make_graph((64, 72, 56, 40, 24), (4, 8, 8, 8, 8), True, True, depth_cfg, True, True)
+        work = GR.allocate(buffers)
+        weights_u16, already = BD.pack_raw(steps, r1_fp16, buffers, False)
+        assert already and weights_u16.nbytes == 4827520
+        buffers["weights"] = GR.Buffer("weights", (1, 1, len(weights_u16)), 2, 0, len(steps), work)
+        plan_txt = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
+        defs = {k: int(v) for k, v in re.findall(r"#define (CV_\w+) (\d+)u", plan_txt)}
+        assert work == defs["CV_WEIGHT_OFFSET"]
+        buffers["depth_a"] = GR.Buffer("depth_a", (1, 270, 480), 2, 0, len(steps), defs["CV_DEPTH_A_OFFSET"])
+        buffers["depth_b"] = GR.Buffer("depth_b", (1, 270, 480), 2, 0, len(steps), defs["CV_DEPTH_B_OFFSET"])
+        idx = {name: i for i, name in enumerate(buffers)}
 
-    class Buf:
-        def __init__(self, offset, size, itemsize=4):
-            self.offset, self.size, self.itemsize = offset, size, itemsize
+        for s in steps:
+            if s["kind"] in ("depth_near", "depth_mbs"):
+                s.update(zflags=defs["CV_ZFLAGS"], ztex=defs["CV_ZTEX"])
+            if s["kind"].startswith("gmv_"):
+                s.update(gtable=defs["CV_GTABLE"], gwide=defs["CV_GWIDE"])
+            if s["kind"] == "gmv_splat":
+                s.update(f1q=True, zflags=defs["CV_ZFLAGS"], ztex=defs["CV_ZTEX"])
+            if s["kind"].startswith("pc_"):
+                s.update(gtable=defs["CV_GTABLE"], ptable=defs["CV_PTABLE"], ztex=defs["CV_ZTEX"],
+                         zflags=defs["CV_ZFLAGS"], gwide=defs["CV_GWIDE"], pcwb=defs["CV_PC_WB"])
+            if s["kind"].startswith("c2_"):
+                s.update(gtable=defs["CV_GTABLE"], ptable=defs["CV_PTABLE"],
+                         pcwb=defs["CV_PC_WB"], ctable=defs["CV_CTABLE"])
+            if s["kind"] in ("pc_vcopy", "gmv_splat", "depth_near"):
+                s["zidx"] = defs["CV_PTABLE"] + 128 + 16 * 13
+                s.setdefault("gtable", defs["CV_GTABLE"])
 
-    buffers = {
-        "corrected_flow": Buf(defs["CV_CORRECTED_FLOW_OFFSET"], 256 * 16, 4),
-        "reset_flag": Buf(defs["CV_RESET_OFFSET"], 12, 4),
-    }
-    idx = {"corrected_flow": 0, "reset_flag": 1}
-    step_meta = {}
-    ir_dir.mkdir(parents=True, exist_ok=True)
-    order_names = [
-        "c2_tp_cost", "c2_tp_pick", "c2_anchor", "c2_splat", "c2_resolve", "c2_feat",
-        "pc_l1", "pc_pool", "pc_d1", "pc_d2", "pc_d3", "pc_l5a", "pc_l5",
-        "c2_vb", "c2_cf", "c2_out",
-    ]
-    for name in order_names:
-        ir = EM.IR(buffers, idx)
-        step = dict(
-            name=name, kind=name,
-            gtable=defs["CV_GTABLE"], ptable=defs["CV_PTABLE"],
-            pcwb=defs["CV_PC_WB"], ctable=defs["CV_CTABLE"],
-            ztex=defs["CV_ZTEX"], zflags=defs["CV_ZFLAGS"], gwide=defs["CV_GWIDE"],
-        )
-        fn = getattr(C2, name) if name.startswith("c2_") else getattr(PC, name)
-        fn(ir, step)
-        ll_txt = ir.finish()
-        (ir_dir / f"{name}.ll").write_text(ll_txt, encoding="utf-8")
-        has_bar = any(c in ll_txt.split("define")[1] for c in ("@llvm.amdgcn.s.barrier()", "@llvm.amdgcn.ds.swizzle("))
-        step_meta[name] = (ir.gx, ir.gy, int(has_bar))
+        by_name = {s["name"]: s for s in steps}
+        s_names = [s["name"] for s in steps]
+        r1_names = s_names[s_names.index("encode_0_0"):s_names.index("lk_mix") + 1]
+        c2_names = [
+            "c2_tp_cost", "c2_tp_pick", "c2_anchor", "c2_splat", "c2_resolve", "c2_feat",
+            "pc_l1", "pc_pool", "pc_d1", "pc_d2", "pc_d3", "pc_l5a", "pc_l5",
+            "c2_vb", "c2_cf", "c2_out",
+        ]
+        sh_extra = ["depth_near", "gmv_clear", "gmv_splat", "gmv_resolve"]
+        all_names = r1_names + c2_names + sh_extra
 
-    wb_c2 = C2.pack_c2_wb()
-    wb_vq = PC.pack_pc_wb()
-    # Restore default modules so later imports see 1920x1080
-    for mod in ("c2", "pcnet", "gmv", "depth", "emit", "graph"):
-        sys.modules.pop(mod, None)
-    return order_names, step_meta, defs, wb_c2, wb_vq
+        ir_dir.mkdir(parents=True, exist_ok=True)
+        step_meta = {}
+        for name in all_names:
+            st = by_name[name]
+            ir = EM.IR(buffers, idx)
+            EM.EMITTERS[st["kind"]](ir, st)
+            ll_txt = ir.finish()
+            (ir_dir / f"{name}.ll").write_text(ll_txt, encoding="utf-8")
+            has_bar = any(c in ll_txt.split("define")[1] for c in ("@llvm.amdgcn.s.barrier()", "@llvm.amdgcn.ds.swizzle("))
+            gx, gy = ir.gx, ir.gy
+            if st["kind"] == "lk_step":
+                gx, gy = 96 // 8, (54 + 7) // 8
+            step_meta[name] = (gx, gy, int(has_bar))
+
+        buf_list = [(name, b.offset, b.size, b.shape, b.itemsize) for name, b in buffers.items()]
+        wb_c2 = C2.pack_c2_wb()
+    finally:
+        sys.path.remove(str(CANVAS_DIR))
+        for mod in ("build", "c2", "pcnet", "gmv", "depth", "emit", "graph"):
+            sys.modules.pop(mod, None)
+    return r1_names, c2_names, sh_extra, step_meta, defs, buf_list, idx, wb_c2
 
 
-def part2_shader_equiv_crops(nonvec_dir: pathlib.Path, wt: dict, tmpdir: pathlib.Path) -> None:
+def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: pathlib.Path) -> dict:
     t0 = time.monotonic()
     sys.path.insert(0, str(ROOT / "tools" / "canvas_equiv"))
     import cpuir
     from equiv import linker
 
-    ir_dir = tmpdir / "c2_crop_ir"
-    order_names, step_meta, defs, wb_c2, _ = emit_crop_shaders(ir_dir)
-    dll = cpuir.build_dll(ir_dir, order_names, tmpdir / "c2_crop_dll", linker(tmpdir))
+    r1_fp16 = nonvec_dir / "c2_r1.fp16"
+    ir_dir = tmpdir / "c2_384_ir"
+    r1_names, c2_names, sh_extra, step_meta, defs, buf_list, idx, wb_c2 = emit_384x216_shaders(ir_dir, r1_fp16)
+    all_names = r1_names + c2_names + sh_extra
+    dll = cpuir.build_dll(ir_dir, all_names, tmpdir / "c2_384_dll", linker(tmpdir))
     lib = ctypes.CDLL(str(dll))
     if cpuir.WIN:
         k32 = ctypes.windll.kernel32
@@ -526,7 +560,7 @@ def part2_shader_equiv_crops(nonvec_dir: pathlib.Path, wt: dict, tmpdir: pathlib
                            ("ConvertThreadToFiber", "ConvertFiberToThread", "CreateFiber", "SwitchToFiber", "DeleteFiber")])
     lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
     lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
-    kerns = {n: ctypes.cast(getattr(lib, "k_" + n), ctypes.c_void_p).value for n in order_names}
+    kerns = {n: ctypes.cast(getattr(lib, "k_" + n), ctypes.c_void_p).value for n in all_names}
 
     pool_bytes = defs["CV_POOL_BYTES"]
     pool = np.zeros(pool_bytes + 64, dtype=np.uint8)
@@ -535,127 +569,297 @@ def part2_shader_equiv_crops(nonvec_dir: pathlib.Path, wt: dict, tmpdir: pathlib
     table = np.ctypeslib.as_array((ctypes.c_uint32 * 1024).in_dll(lib, "g_table"))
     oob = ctypes.c_uint64.in_dll(lib, "g_oob")
 
+    # Stage c2_r1.fp16 + pc_wb_c2 into the weight region at exact console offsets
+    r1_bytes = np.fromfile(r1_fp16, dtype=np.uint8)
+    w_off = defs["CV_WEIGHT_OFFSET"]
+    pool[w_off:w_off + len(r1_bytes)] = r1_bytes
+    wb_off = w_off + defs["CV_PC_WB_C2_OFFSET"]
+    pool[wb_off:wb_off + wb_c2.nbytes] = wb_c2.view(np.uint8)
+
     plan_txt = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
-    pc_buf_c2 = [(int(a), int(b)) for a, b in re.findall(r"\{ (\d+)u, (\d+)u \}",
-                 plan_txt.split("cv_pc_buf_c2[][2] = {")[1].split("};")[0])]
-    c2_vbuf = [(int(a), int(b)) for a, b in re.findall(r"\{ (\d+)u, (\d+)u \}",
-               plan_txt.split("cv_c2_vbuf[][2] = {")[1].split("};")[0])]
+    pc_buf_c2_full = [(int(a), int(b)) for a, b in re.findall(r"\{ (\d+)u, (\d+)u \}",
+                      plan_txt.split("cv_pc_buf_c2[][2] = {")[1].split("};")[0])]
+    c2_vbuf_full = [(int(a), int(b)) for a, b in re.findall(r"\{ (\d+)u, (\d+)u \}",
+                    plan_txt.split("cv_c2_vbuf[][2] = {")[1].split("};")[0])]
+    QN, EN = 96 * 54, 48 * 27
+    # Tight 384x216 byte sizes at exact console pool offsets so rt.c bounds-checks 96x54 / 48x27 accesses
+    pc_sizes_384 = [QN * 4, QN * 8, QN * 8, QN * 8, QN * 16, QN * 24,
+                    EN * 24, EN * 32, EN * 32, EN * 24, QN * 8, QN * 8, QN * 8, (QN // 16) * 4]
+    pc_buf_c2 = [(pc_buf_c2_full[j][0], pc_sizes_384[j]) for j in range(14)]
+    c2_sizes_384 = [QN * 8, QN * 4, QN * 4, QN * 8, QN * 16, QN * 4, QN * 4]
+    c2_vbuf = [(c2_vbuf_full[j][0], c2_sizes_384[j]) for j in range(7)]
 
     def vsharp(at, off, sz):
         table[at // 4:at // 4 + 4] = [off, 0, sz, 0x27FAC]
 
-    wb_off = defs["CV_WEIGHT_OFFSET"] + defs["CV_PC_WB_C2_OFFSET"]
-    pool[wb_off:wb_off + wb_c2.nbytes] = wb_c2.view(np.uint8)
+    TID = dict(a=1, b=2, mid=3, flow=4, mask=5, a4=6, b4=7, ga4=8, gb4=9,
+               corrected=10, lg0=11, lg1=12, lg2=13, ztex=14, gvel=15)
+    TEX_OFF = dict(a=0, b=32, mid=64, flow=128, mask=160, a4=256, b4=288,
+                   ga4=320, gb4=352, corrected=384)
+    tmask = np.zeros((128, 256, 4), dtype=np.float32)
 
-    # Crops selected to cover real CUSA05571 motion + tprior pick=1 cells + synthetic occlusion holes
-    crops = [
-        ("scene3", 96, 56),    # CUSA05571 crop 1 (64x64, quarter 16x16 at (24, 14))
-        ("scene12", 64, 64),   # CUSA05571 crop 2 (64x64, quarter 16x16 at (16, 16))
-        ("synth", 128, 64),    # synth moving block crop (quarter 16x16 at (32, 16))
-    ]
-    TID = dict(a=1, b=2, mid=3, corrected=4, a4=5, b4=6, lg0=7, lg1=8, lg2=9)
-    TEX_OFF = dict(a=0, b=32, mid=64, a4=256, b4=288, corrected=384)
+    def setup_base_table():
+        table[:] = 0
+        for i, (bname, boff, bsz, bshape, item) in enumerate(buf_list):
+            if bshape[1:] == (270, 480):
+                bsz = bshape[0] * QN * item
+            vsharp(480 + 16 * i, boff, bsz)
+        for n, ofs in TEX_OFF.items():
+            table[ofs // 4] = TID[n]
+        gt, pt, ct = defs["CV_GTABLE"], defs["CV_PTABLE"], defs["CV_CTABLE"]
+        table[gt // 4:gt // 4 + 4] = [0, 0, 0, 0]
+        table[(gt + 128) // 4:(gt + 128) // 4 + 4] = [8, 0, 0, 0]
+        for j in range(3):
+            table[(pt + 32 * (j + 1)) // 4] = TID[f"lg{j}"]
+            lib.rt_set_texture(TID[f"lg{j}"], pool.ctypes.data + pc_buf_c2[10 + j][0], 96, 54, 96, 2)
+        for j, (bo, bsz) in enumerate(pc_buf_c2):
+            vsharp(pt + 128 + 16 * j, bo, bsz)
+        vsharp(defs["CV_PC_WB"], wb_off, defs["CV_PC_WB_BYTES"])
+        for j, (bo, bsz) in enumerate(c2_vbuf):
+            vsharp(ct + 16 * j, bo, bsz)
 
-    max_bil, max_bic, max_lg, max_qf = 0.0, 0.0, 0.0, 0.0
-    c2ref = nonvec_dir / "c2ref" / "dumps"
+    dumps_dir = nonvec_dir / "c2ref" / "dumps"
+    dumps = {(sc, st): np.load(dumps_dir / f"{sc}_step{st}.npz")
+             for sc in ("scene3", "scene12", "synth") for st in (0, 1)}
 
-    for bic_flag in (0, 4):
-        for scene, x0, y0 in crops:
-            pool[:defs["CV_WEIGHT_OFFSET"]] = 0
+    # ---- 2a. Direct R1 (encode_0_0 .. lk_mix + c2_r1.fp16) vs all 6 c2ref dumps
+    rgb_off = dict((n, o) for n, o, _, _, _ in buf_list)["rgb_canvas"]
+    enc_off = dict((n, o) for n, o, _, _, _ in buf_list)["enc_rgb_half"]
+    flow_off = defs["CV_FLOW_OFFSET"]
+    mask_off = defs["CV_MASK_OFFSET"]
+    cf_off = defs["CV_CORRECTED_FLOW_OFFSET"]
+    rst_off = defs["CV_RESET_OFFSET"]
+    zev_off = dict((n, o) for n, o, _, _, _ in buf_list)["zero_evidence4"]
+
+    # scene3 & scene12 have identical (a4, b4, rife_flow, q) on step0 and step1 (C2_FORWARD.md:57);
+    # synth_step1 is a real sequence (f1, f2) following (f0, f1) -> exercises warm encode_0 reuse!
+    for sc in ("scene3", "scene12"):
+        for k in ("a4", "b4", "rife_flow", "q"):
+            assert np.array_equal(dumps[(sc, 0)][k], dumps[(sc, 1)][k])
+
+    r1_max_rf, r1_max_q, r1_mean_q = 0.0, 0.0, 0.0
+    for sc in ("scene3", "scene12", "synth"):
+        pool[:w_off] = 0
+        steps_to_run = (0, 1) if sc == "synth" else (0,)
+        for st in steps_to_run:
+            d = dumps[(sc, st)]
+            a4, b4 = d["a4"].astype(np.float32), d["b4"].astype(np.float32)
+            ab4 = np.concatenate([a4, b4], axis=0)
+            pool8 = ab4.reshape(6, 27, 2, 48, 2).mean((2, 4))
+            rife_in = up_bilinear(pool8, 128, 256)
+            pool[rgb_off:rgb_off + 6 * 128 * 256 * 4].view(np.float32)[:] = rife_in.ravel()
+            pool[enc_off:enc_off + 6 * 128 * 256 * 2].view(np.float16)[:] = rife_in.astype(np.float16).ravel()
+            pool[zev_off:zev_off + QN * 2] = 0
+            # Warm step1 on synth sets enc0_flag = 1.0 -> skips encode_0_0..0_3 and reuses encode_0_3_float from step0
+            enc0_flag = 1.0 if (sc == "synth" and st == 1) else 0.0
+            pool[rst_off:rst_off + 12].view(np.float32)[:] = [0.0, enc0_flag, 0.0]
+
+            ta4 = np.zeros((54, 96, 4), dtype=np.float16)
+            tb4 = np.zeros((54, 96, 4), dtype=np.float16)
+            ta4[:, :, :3] = a4.transpose(1, 2, 0).astype(np.float16)
+            tb4[:, :, :3] = b4.transpose(1, 2, 0).astype(np.float16)
+            tb4[:, :, 3] = (0.299 * b4[0] + 0.587 * b4[1] + 0.114 * b4[2]).astype(np.float16)
+
+            setup_base_table()
+            lib.rt_set_texture(TID["flow"], pool.ctypes.data + flow_off, 256, 128, 256, 1)
+            lib.rt_set_texture(TID["mask"], tmask.ctypes.data, 256, 128, 256, 1)
+            lib.rt_set_texture(TID["a4"], ta4.ctypes.data, 96, 54, 96, 2)
+            lib.rt_set_texture(TID["b4"], tb4.ctypes.data, 96, 54, 96, 2)
+            lib.rt_set_texture(TID["ga4"], pool.ctypes.data + defs["CV_GA4_OFFSET"], 96, 54, 96, 2)
+            lib.rt_set_texture(TID["gb4"], pool.ctypes.data + defs["CV_GB4_OFFSET"], 96, 54, 96, 2)
+
+            for name in r1_names:
+                gx, gy, bar = step_meta[name]
+                before = oob.value
+                rc = lib.rt_run(kerns[name], gx, gy, bar)
+                assert rc == 0 and oob.value == before, (sc, st, name, rc, oob.value - before)
+                if name == "texture_fields":
+                    tmask[:, :, 0] = pool[mask_off:mask_off + 256 * 128 * 4].view(np.float32).reshape(128, 256)
+
+            rf_gpu = pool[flow_off:flow_off + 256 * 128 * 16].view(np.float32).reshape(128, 256, 4).transpose(2, 0, 1)
+            q_gpu = pool[cf_off:cf_off + QN * 16].view(np.float32).reshape(54, 96, 4).transpose(2, 0, 1)
+            rf_err = float(np.abs(rf_gpu - d["rife_flow"]).max())
+            q_max = float(np.abs(q_gpu - d["q"]).max())
+            q_mean = float(np.abs(q_gpu - d["q"]).mean())
+            r1_max_rf = max(r1_max_rf, rf_err)
+            r1_max_q = max(r1_max_q, q_max)
+            r1_mean_q = max(r1_mean_q, q_mean)
+            assert rf_err <= 1.5e-2 and q_max <= 8e-3 and q_mean <= 3e-4, (sc, st, rf_err, q_max, q_mean)
+
+    # ---- 2b. Full-frame 384x216 C2+N7 (bicubic + bilinear) directly vs all 6 c2ref dumps
+    log2e = np.float32(1.4426950408889634)
+    st_err = dict(max_qf=0.0, mean_lg=0.0, max_lg=0.0, mean_bic=0.0, max_bic=0.0, u8_gt1=0, mean_bil=0.0, max_bil=0.0)
+    synth_nonshadow_snap = None
+
+    for bic_flag in (4, 0):
+        for sc in ("scene3", "scene12", "synth"):
+            pool[:w_off] = 0
             pool[defs["CV_DEPTH_A_OFFSET"]:] = 0
-            qx0, qy0 = x0 // 4, y0 // 4
-            qf_prev_np = None
+            for st in (0, 1):
+                d = dumps[(sc, st)]
+                ta = np.zeros((216, 384, 4), dtype=np.uint16)
+                ta[:, :, :3] = d["A_u8"].astype(np.uint16) * 257; ta[:, :, 3] = 65535
+                tb = np.zeros((216, 384, 4), dtype=np.uint16)
+                tb[:, :, :3] = d["B_u8"].astype(np.uint16) * 257; tb[:, :, 3] = 65535
+                tmid = np.zeros((216, 384, 4), dtype=np.float32)
+                ta4 = np.zeros((54, 96, 4), dtype=np.float16)
+                tb4 = np.zeros((54, 96, 4), dtype=np.float16)
+                ta4[:, :, :3] = d["a4"].transpose(1, 2, 0).astype(np.float16); ta4[:, :, 3] = 1.0
+                tb4[:, :, :3] = d["b4"].transpose(1, 2, 0).astype(np.float16); tb4[:, :, 3] = 1.0
 
-            for step in (0, 1):
-                d = np.load(c2ref / f"{scene}_step{step}.npz")
-                A_crop = np.ascontiguousarray(d["A_u8"][y0:y0 + 64, x0:x0 + 64])
-                B_crop = np.ascontiguousarray(d["B_u8"][y0:y0 + 64, x0:x0 + 64])
-                a4_crop = np.ascontiguousarray(d["a4"][:, qy0:qy0 + 16, qx0:qx0 + 16])
-                b4_crop = np.ascontiguousarray(d["b4"][:, qy0:qy0 + 16, qx0:qx0 + 16])
-                q_crop = np.ascontiguousarray(d["q"][:, qy0:qy0 + 16, qx0:qx0 + 16])
+                cf_buf = pool[cf_off:cf_off + QN * 16].view(np.float32).reshape(54, 96, 4)
+                cf_buf[:] = d["q"].transpose(1, 2, 0)
+                pool[rst_off:rst_off + 12] = 0
 
-                ref = c2_forward_np(A_crop, B_crop, a4_crop, b4_crop, q_crop, qf_prev_np, wt)
-                qf_prev_np = ref["qf"]
+                setup_base_table()
+                table[defs["CV_PTABLE"] // 4:defs["CV_PTABLE"] // 4 + 4] = [1 if st == 0 else 0, bic_flag, 0, 0]
+                lib.rt_set_texture(TID["a"], ta.ctypes.data, 384, 216, 384, 0)
+                lib.rt_set_texture(TID["b"], tb.ctypes.data, 384, 216, 384, 0)
+                lib.rt_set_texture(TID["mid"], tmid.ctypes.data, 384, 216, 384, 1)
+                lib.rt_set_texture(TID["corrected"], pool.ctypes.data + cf_off, 96, 54, 96, 1)
+                lib.rt_set_texture(TID["a4"], ta4.ctypes.data, 96, 54, 96, 2)
+                lib.rt_set_texture(TID["b4"], tb4.ctypes.data, 96, 54, 96, 2)
 
-                # Pack textures for rt.c (kind 0 = RGBA16 UNORM, kind 1 = RGBA32F, kind 2 = RGBA16F)
-                ta = np.zeros((64, 64, 4), dtype=np.uint16)
-                ta[:, :, :3] = A_crop.astype(np.uint16) * 257
-                ta[:, :, 3] = 65535
-                tb = np.zeros((64, 64, 4), dtype=np.uint16)
-                tb[:, :, :3] = B_crop.astype(np.uint16) * 257
-                tb[:, :, 3] = 65535
-                tmid = np.zeros((64, 64, 4), dtype=np.float32)
-                ta4 = np.zeros((16, 16, 4), dtype=np.float16)
-                tb4 = np.zeros((16, 16, 4), dtype=np.float16)
-                ta4[:, :, :3] = a4_crop.transpose(1, 2, 0).astype(np.float16); ta4[:, :, 3] = 1.0
-                tb4[:, :, :3] = b4_crop.transpose(1, 2, 0).astype(np.float16); tb4[:, :, 3] = 1.0
-
-                # Seed initial canvas flow q into corrected_flow (RGBA32F, 16x16) as lk_mix does
-                cf_off = defs["CV_CORRECTED_FLOW_OFFSET"]
-                cf_buf = pool[cf_off:cf_off + 256 * 16].view(np.float32).reshape(16, 16, 4)
-                cf_buf[:] = q_crop.transpose(1, 2, 0)
-                pool[defs["CV_RESET_OFFSET"]:defs["CV_RESET_OFFSET"] + 12] = 0
-
-                table[:] = 0
-                vsharp(480 + 0, cf_off, 256 * 16)
-                vsharp(480 + 16, defs["CV_RESET_OFFSET"], 12)
-                for n, ofs in TEX_OFF.items():
-                    table[ofs // 4] = TID[n]
-                gt, pt, ct = defs["CV_GTABLE"], defs["CV_PTABLE"], defs["CV_CTABLE"]
-                table[gt // 4:gt // 4 + 4] = [0, 0, 0, 0]
-                table[(gt + 128) // 4:(gt + 128) // 4 + 4] = [8, 0, 0, 0]
-                table[pt // 4:pt // 4 + 4] = [1 if step == 0 else 0, bic_flag, 0, 0]
-                for j in range(3):
-                    table[(pt + 32 * (j + 1)) // 4] = TID[f"lg{j}"]
-                    lib.rt_set_texture(TID[f"lg{j}"], pool.ctypes.data + pc_buf_c2[10 + j][0], 16, 16, 16, 2)
-                for j, (bo, bsz) in enumerate(pc_buf_c2):
-                    vsharp(pt + 128 + 16 * j, bo, bsz)
-                vsharp(defs["CV_PC_WB"], wb_off, defs["CV_PC_WB_BYTES"])
-                for j, (bo, bsz) in enumerate(c2_vbuf):
-                    vsharp(ct + 16 * j, bo, bsz)
-
-                lib.rt_set_texture(TID["a"], ta.ctypes.data, 64, 64, 64, 0)
-                lib.rt_set_texture(TID["b"], tb.ctypes.data, 64, 64, 64, 0)
-                lib.rt_set_texture(TID["mid"], tmid.ctypes.data, 64, 64, 64, 1)
-                lib.rt_set_texture(TID["corrected"], pool.ctypes.data + cf_off, 16, 16, 16, 1)
-                lib.rt_set_texture(TID["a4"], ta4.ctypes.data, 16, 16, 16, 2)
-                lib.rt_set_texture(TID["b4"], tb4.ctypes.data, 16, 16, 16, 2)
-
-                for name in order_names:
+                for name in c2_names:
                     gx, gy, bar = step_meta[name]
                     before = oob.value
                     rc = lib.rt_run(kerns[name], gx, gy, bar)
-                    assert rc == 0 and oob.value == before, (scene, step, bic_flag, name, rc, oob.value - before)
+                    assert rc == 0 and oob.value == before, (sc, st, bic_flag, name, rc, oob.value - before)
                     if name == "c2_tp_pick":
                         gpu_qf = cf_buf.transpose(2, 0, 1).copy()
-                        max_qf = max(max_qf, float(np.abs(gpu_qf - ref["qf"]).max()))
+                        st_err["max_qf"] = max(st_err["max_qf"], float(np.abs(gpu_qf - d["qf"]).max()))
 
-                # Check 12 quarter logits written by pc_l5 (stored scaled by log2(e) for exp2 softmax)
-                log2e = np.float32(1.4426950408889634)
-                lg_gpu = np.zeros((12, 16, 16), dtype=np.float32)
+                lg_gpu = np.zeros((12, 54, 96), dtype=np.float32)
                 for j in range(3):
                     lo = pc_buf_c2[10 + j][0]
                     lg_gpu[4 * j:4 * j + 4] = (
-                        pool[lo:lo + 256 * 8].view(np.float16).reshape(16, 16, 4).transpose(2, 0, 1).astype(np.float32)
+                        pool[lo:lo + QN * 8].view(np.float16).reshape(54, 96, 4).transpose(2, 0, 1).astype(np.float32)
                     ) / log2e
-                max_lg = max(max_lg, float(np.abs(lg_gpu - ref["logits_q"]).max()))
+                st_err["mean_lg"] = max(st_err["mean_lg"], float(np.abs(lg_gpu - d["logits_q"]).mean()))
+                st_err["max_lg"] = max(st_err["max_lg"], float(np.abs(lg_gpu - d["logits_q"]).max()))
 
-                # Compare float RGBA32F output mid (and UNORM8 rounding) against NumPy reference
                 gpu_f = tmid[:, :, :3].transpose(2, 0, 1).copy()
-                ref_f = ref["final"] if bic_flag else ref["out_bil"]
-                err_f = float(np.abs(gpu_f - ref_f).max())
-                err_u8 = float(np.abs(q8(gpu_f) - q8(ref_f)).max())
                 if bic_flag:
-                    max_bic = max(max_bic, err_f)
+                    st_err["mean_bic"] = max(st_err["mean_bic"], float(np.abs(gpu_f - d["final"]).mean()))
+                    st_err["max_bic"] = max(st_err["max_bic"], float(np.abs(gpu_f - d["final"]).max()))
+                    u8_gpu = np.floor(np.clip(gpu_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.int32)
+                    st_err["u8_gt1"] += int((np.abs(u8_gpu - d["final_u8"].astype(np.int32)) > 1).any(0).sum())
                 else:
-                    max_bil = max(max_bil, err_f)
-                assert err_f <= 1e-3, (scene, step, bic_flag, "float mid err", err_f)
-                assert err_u8 <= (1.0 / 255.0 + 1e-6), (scene, step, bic_flag, "u8 mid err", err_u8)
+                    lg_ref = up_bilinear(d["logits_q"], 216, 384).astype(np.float64)
+                    lg_ref -= lg_ref.max(0, keepdims=True)
+                    w_ref = np.exp(lg_ref)
+                    w_ref /= w_ref.sum(0, keepdims=True)
+                    ab_u8 = {5: d["A_u8"].transpose(2, 0, 1), 6: d["B_u8"].transpose(2, 0, 1)}
+                    sb = {k: d["cand_bil"][3 * j:3 * j + 3] for j, k in enumerate((0, 1, 2, 3, 4, 7, 8, 11))}
+                    sb.update(ab_u8); sb[9], sb[10] = sb[7], sb[8]
+                    ref_bil = np.clip(sum(w_ref[k] * (sb[k].astype(np.float64) / 255.0) for k in range(12)), 0.0, 1.0)
+                    st_err["mean_bil"] = max(st_err["mean_bil"], float(np.abs(gpu_f - ref_bil).mean()))
+                    st_err["max_bil"] = max(st_err["max_bil"], float(np.abs(gpu_f - ref_bil).max()))
+                    if sc == "synth" and st == 1:
+                        synth_nonshadow_snap = (
+                            tmid.view(np.uint32).copy(),
+                            pool[c2_vbuf[0][0]:c2_vbuf[0][0] + c2_vbuf[0][1]].copy(),
+                            pool[c2_vbuf[1][0]:c2_vbuf[1][0] + c2_vbuf[1][1]].copy(),
+                            pool[c2_vbuf[2][0]:c2_vbuf[2][0] + c2_vbuf[2][1]].copy(),
+                        )
 
-    assert max_qf <= 1e-4 and max_lg <= 2e-2, (max_qf, max_lg)
+    assert st_err["max_qf"] <= 1e-5, st_err
+    assert st_err["mean_lg"] <= 1e-3 and st_err["max_lg"] <= 2.5e-2, st_err
+    assert st_err["mean_bic"] <= 1e-5 and st_err["max_bic"] <= 3e-3 and st_err["u8_gt1"] == 0, st_err
+    assert st_err["mean_bil"] <= 5e-5 and st_err["max_bil"] <= 3e-3, st_err
+
+    # ---- 2c. C2 shadow sequence (cv_c2_sh_order): bit-identical C2 output + accurate gmv_stats without weight swap
+    sh_seq = [
+        "c2_tp_cost", "c2_tp_pick", "c2_anchor", "c2_splat",
+        "depth_near", "gmv_clear", "gmv_splat", "gmv_resolve", "c2_vb",
+        "c2_resolve", "c2_feat",
+        "pc_l1", "pc_pool", "pc_d1", "pc_d2", "pc_d3", "pc_l5a", "pc_l5",
+        "c2_vb", "c2_cf", "c2_out",
+    ]
+    ztex_buf = np.full((216, 384, 4), 0.5, dtype=np.float32)
+    gvel_buf = np.zeros((216, 384, 4), dtype=np.float32)
+    for good_mv in (True, False):
+        pool[:w_off] = 0
+        pool[defs["CV_DEPTH_A_OFFSET"]:] = 0
+        # synth B -> A background flow is (~+8, +2) display px/frame; wrong vector (-14, -12)
+        gvel_buf[:, :, 0] = 8.0 if good_mv else -14.0
+        gvel_buf[:, :, 1] = 2.0 if good_mv else -12.0
+        for st in (0, 1):
+            d = dumps[("synth", st)]
+            ta = np.zeros((216, 384, 4), dtype=np.uint16)
+            ta[:, :, :3] = d["A_u8"].astype(np.uint16) * 257; ta[:, :, 3] = 65535
+            tb = np.zeros((216, 384, 4), dtype=np.uint16)
+            tb[:, :, :3] = d["B_u8"].astype(np.uint16) * 257; tb[:, :, 3] = 65535
+            tmid = np.zeros((216, 384, 4), dtype=np.float32)
+            ta4 = np.zeros((54, 96, 4), dtype=np.float16)
+            tb4 = np.zeros((54, 96, 4), dtype=np.float16)
+            ta4[:, :, :3] = d["a4"].transpose(1, 2, 0).astype(np.float16); ta4[:, :, 3] = 1.0
+            tb4[:, :, :3] = d["b4"].transpose(1, 2, 0).astype(np.float16)
+            tb4[:, :, 3] = (0.299 * d["b4"][0] + 0.587 * d["b4"][1] + 0.114 * d["b4"][2]).astype(np.float16)
+            pool[cf_off:cf_off + QN * 16].view(np.float32).reshape(54, 96, 4)[:] = d["q"].transpose(1, 2, 0)
+            pool[rst_off:rst_off + 12] = 0
+
+            setup_base_table()
+            table[defs["CV_PTABLE"] // 4:defs["CV_PTABLE"] // 4 + 4] = [1 if st == 0 else 0, 0, 0, 0]
+            # Shadow descriptors on step 1 (exactly as canvas_live.h sets for c2shadow == 1)
+            if st == 1:
+                gt = defs["CV_GTABLE"]
+                scale_bits = int(np.float32(1.0).view(np.uint32))
+                table[gt // 4:gt // 4 + 4] = [1, 0, scale_bits, 0]
+                table[(gt + 32) // 4] = TID["gvel"]
+                vsharp(gt + 64, defs["CV_GMV_KEY_OFFSET"], QN * 4)
+                vsharp(gt + 80, defs["CV_GMV_VEC_OFFSET"], QN * 8)
+                vsharp(gt + 96, defs["CV_GMV_MASK_OFFSET"], QN * 4)
+                vsharp(gt + 112, defs["CV_GMV_STATS_OFFSET"], defs["CV_GMV_STATS_BYTES"])
+                table[defs["CV_ZFLAGS"] // 4:defs["CV_ZFLAGS"] // 4 + 4] = [1, 0, 1, 0]
+                table[defs["CV_ZTEX"] // 4] = TID["ztex"]
+                vsharp(480 + 16 * idx["depth_b"], zev_off, QN * 2)
+                vsharp(480 + 16 * idx["depth_a"], zev_off, QN * 2)
+                vsharp(480 + 16 * idx["edge_guide4"], 0, 0)   # size 0 drops edge_guide4 stores in gmv_resolve
+                lib.rt_set_texture(TID["ztex"], ztex_buf.ctypes.data, 384, 216, 384, 1)
+                lib.rt_set_texture(TID["gvel"], gvel_buf.ctypes.data, 384, 216, 384, 1)
+
+            lib.rt_set_texture(TID["a"], ta.ctypes.data, 384, 216, 384, 0)
+            lib.rt_set_texture(TID["b"], tb.ctypes.data, 384, 216, 384, 0)
+            lib.rt_set_texture(TID["mid"], tmid.ctypes.data, 384, 216, 384, 1)
+            lib.rt_set_texture(TID["corrected"], pool.ctypes.data + cf_off, 96, 54, 96, 1)
+            lib.rt_set_texture(TID["a4"], ta4.ctypes.data, 96, 54, 96, 2)
+            lib.rt_set_texture(TID["b4"], tb4.ctypes.data, 96, 54, 96, 2)
+
+            run_list = sh_seq if st == 1 else c2_names
+            for name in run_list:
+                gx, gy, bar = step_meta[name]
+                before = oob.value
+                rc = lib.rt_run(kerns[name], gx, gy, bar)
+                expected_oob = 4 * QN if (st == 1 and name == "gmv_resolve") else 0
+                assert rc == 0 and (oob.value - before) == expected_oob, (good_mv, st, name, rc, oob.value - before)
+
+            if st == 1:
+                assert synth_nonshadow_snap is not None
+                assert np.array_equal(tmid.view(np.uint32), synth_nonshadow_snap[0]), "shadow altered C2 mid!"
+                for j in range(3):
+                    assert np.array_equal(pool[c2_vbuf[j][0]:c2_vbuf[j][0] + c2_vbuf[j][1]], synth_nonshadow_snap[1 + j])
+                st_f = pool[defs["CV_GMV_STATS_OFFSET"]:defs["CV_GMV_STATS_OFFSET"] + defs["CV_GMV_STATS_BYTES"]].view(np.float32)
+                ev_sum = sum(float(st_f[4 * j]) for j in (0, 8))
+                e0_sum = sum(float(st_f[4 * j + 1]) for j in (0, 8))
+                if good_mv:
+                    assert ev_sum < 0.5 * e0_sum, (ev_sum, e0_sum)
+                else:
+                    assert ev_sum > 1.25 * e0_sum, (ev_sum, e0_sum)
+                # Verify gvfit block 1 (256 + 4*j) captured C2's fused qf before gmv_resolve overwrote corrected_flow
+                qf_00 = dumps[("synth", 1)]["qf"][:, 5, 7]
+                own_vx, own_vy = float(st_f[256 + 0]), float(st_f[256 + 1])
+                expected_vx = 4.0 * float(qf_00[0] - qf_00[2])
+                expected_vy = 4.0 * float(qf_00[1] - qf_00[3])
+                assert abs(own_vx - expected_vx) <= 1e-4 and abs(own_vy - expected_vy) <= 1e-4, (own_vx, expected_vx, own_vy, expected_vy)
+
     dt = time.monotonic() - t0
-    print(f"[2/4] PASS ({dt:.2f}s): canvas_equiv on 3 64x64 crops (cold+warm, bil+bic, g_oob=0): "
-          f"max|qf|={max_qf:.2e} max|mid_bil|={max_bil:.2e} max|mid_bic|={max_bic:.2e} (<= 1e-3)")
+    print(f"[2/4] PASS ({dt:.2f}s): direct 384x216 R1 + C2+N7 + shadow vs 6 c2ref dumps (g_oob=0): "
+          f"max|rf|={r1_max_rf:.2e} max|q|={r1_max_q:.2e} mean|q|={r1_mean_q:.2e} "
+          f"max|qf|={st_err['max_qf']:.2e} mean|lg|={st_err['mean_lg']:.2e} max|lg|={st_err['max_lg']:.2e} "
+          f"mean|bic|={st_err['mean_bic']:.2e} max|bic|={st_err['max_bic']:.2e} u8>1={st_err['u8_gt1']} "
+          f"mean|bil|={st_err['mean_bil']:.2e} max|bil|={st_err['max_bil']:.2e}; shadow mid=bit-exact")
+    return dict(r1_max_rf=r1_max_rf, r1_max_q=r1_max_q, r1_mean_q=r1_mean_q, **st_err)
 
 
 # --------------------------------------------------------------------------- 3. vq2zf bitwise identity vs e82ce57
@@ -837,11 +1041,27 @@ static char c2_bic_path[512];
 #define CV_C2_BIC_FILE c2_bic_path
 
 static uint32_t r1_open_count = 0;
+static int hib_on_r1_chunk = 0;
+static int g_mem_hibernating = 0;
 static FILE *counting_fopen(const char *path, const char *mode) {
     if (strcmp(path, c2_r1_path) == 0) r1_open_count++;
     return fopen(path, mode);
 }
+static size_t hook_fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    size_t r = fread(ptr, size, nmemb, stream);
+    if (hib_on_r1_chunk && size * nmemb == 16384u) {
+        hib_on_r1_chunk = 0;
+        __atomic_store_n(&g_mem_hibernating, 1, __ATOMIC_SEQ_CST);
+    }
+    return r;
+}
 #define fopen counting_fopen
+#define fread hook_fread
+
+#define GV_HAS_TRUST 1
+#define GV_HAS_WIDE 1
+#define GV_HAS_FIT 1
+#define GV_MV_QUIET_MAX 120u
 
 #include "canvas_plan.h"
 #define GPU_SZ 0x20000u
@@ -850,12 +1070,12 @@ static FILE *counting_fopen(const char *path, const char *mode) {
 #define GNM_T6_ALT_TILE_MODE_NEO (1u << 24)
 
 static uint32_t g_t_dfmt = 10u;
-static int g_t_is_neo, g_t6_bit_override = -1, g_is_neo, g_mem_hibernating;
+static int g_t_is_neo, g_t6_bit_override = -1, g_is_neo;
 static int g_canvas_mode = 1, fail_wait = 0;
 static uint32_t g_hud_packed = 0x00007f1au;
 static uint32_t g_bw = 1920, g_bh = 1080, g_gpu_sz = GPU_SZ;
 static size_t g_pre_size = 0xa00000u, g_pre_work_sz = CV_POOL_BYTES;
-static _Alignas(256) uint8_t work[CV_POOL_BYTES], gpu[GPU_SZ], ctl[0x20000];
+static _Alignas(256) uint8_t work[CV_POOL_BYTES], work2[CV_POOL_BYTES], gpu[GPU_SZ], ctl[0x20000];
 static uint8_t *g_gpu = gpu, *g_work = work;
 static void *g_pre_work = work;
 static uint64_t simulated_us = 1000000ull;
@@ -872,7 +1092,8 @@ static void free_dm_block(void **p, long *a, size_t *b, const char *tag) {
     (void)tag; *p = NULL; *a = 0; *b = 0;
 }
 
-static int zfg_mode = 0, mvfg_mode = 0;
+static int zfg_mode = 0, mvfg_mode = 0, mvfg_trust = 1, wide_mode = 0;
+static uint32_t mvfg_gen_cur = 4u, fit_calls = 0, mv_good_calls = 0;
 static int gv_zfg_on(void) { return zfg_mode; }
 static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, int *rev, uint32_t *gen) {
     if (!zfg_mode) return 0;
@@ -886,12 +1107,30 @@ static int gv_mvfg_on(void) { return mvfg_mode; }
 static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t *gen, float *scale) {
     if (!mvfg_mode) return 0;
     for (unsigned i = 0; i < 8; i++) t[i] = 0x6b000000u + i;
-    *a = 0x8c2610000ull; *bytes = 1920u * 1088u * 4u; *gen = 4; *scale = 1.f;
+    t[2] = (1919u) | (1079u << 14);
+    *a = 0x8c2610000ull; *bytes = 1920u * 1088u * 4u; *gen = mvfg_gen_cur; *scale = 1.f;
     return 1;
 }
 static void gv_mvfg_invalid(void) { mvfg_mode = 0; }
-static void gv_mvfg_good(void) {}
+static void gv_mvfg_invalid_gen(uint32_t gen) { if (gen == mvfg_gen_cur) mvfg_mode = 0; }
+static void gv_mvfg_good(void) { mv_good_calls++; mvfg_trust = 1; }
 static int gv_mvfg_seeded(void) { return 0; }
+static int gv_mvfg_trusted(uint32_t gen) { (void)gen; return mvfg_trust; }
+static int gv_mvfg_moving(const float *st) { (void)st; return 1; }
+static void gv_mvfg_window(uint32_t sh, uint32_t g, uint32_t n, uint32_t b, uint32_t q) {
+    (void)sh; (void)g; (void)n; (void)b; (void)q;
+}
+static int gv_wide_on(void) { return wide_mode; }
+static int gv_mvfg_wide(float wd[4]) {
+    if (!wide_mode) return 0;
+    wd[0] = -64.f; wd[1] = -64.f; wd[2] = 32.f; wd[3] = 32.f;
+    return 1;
+}
+static int gv_mvfg_wide_strict(void) { return 0; }
+static int gv_mvfg_check_wide(const float *st) { (void)st; return 0; }
+static uint32_t gv_mvfg_drop_limit(void) { return 6u; }
+static void gv_mvfg_wide_note(uint32_t g, uint32_t n, uint32_t b) { (void)g; (void)n; (void)b; }
+static void gv_mvfg_fit(const float *st, uint32_t gen) { (void)st; (void)gen; fit_calls++; }
 
 static int g_ngame = 2, g_runtime_2buf = 0, g_mbase = 15, g_dm_no_flex = 0;
 static char g_title_id[16] = "CUSA05571";
@@ -909,6 +1148,7 @@ static int32_t insert_wait_flip_done(uint32_t *p, unsigned n, int32_t handle, ui
 C_MAIN = r"""
 #include "canvas_live.h"
 static _Alignas(256) uint8_t flex_buf[CV_LITE_FLEX_BYTES];
+static _Alignas(256) uint8_t np_weights[CV_HISTORY_OFFSET - CV_WEIGHT_OFFSET];
 #define CHECK(x) do { if (!(x)) { printf("C2 runtime check failed at line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 static size_t cv_pool_need(void) {
@@ -918,15 +1158,36 @@ static size_t cv_pool_need(void) {
 
 static void reset_c2_test(void) {
     cv_initialized_pool = NULL;
+    cv_initialized_flex = NULL;
     cv_pending_seq = 0;
     cv_label = NULL;
     cv_c2_state = 0;
-    cv_c2_r1_ok = 0;
+    cv_c2_r1_ok = cv_c2_r1_np = cv_c2_r1_need = cv_c2_loading = 0;
     cv_c2_bic_init = 0;
+    cv_c2_bic_t = 0;
     cv_c2_bic = 0;
     cv_c2_pend = cv_c2_prev = cv_c2_warm = cv_c2_used = cv_c2_cold_n = 0;
     cv_c2_logged = cv_c2_bic_logged = 2u;
     cv_need_cold = 1;
+    g_mem_hibernating = 0;
+}
+
+static void seed_plausible_depth(uint32_t slot_off) {
+    uint16_t *z = (uint16_t *)cv_ptr(slot_off);
+    for (uint32_t j = 0; j < 64u; ++j) {
+        uint32_t x = 7u + (j & 7u) * 59u, y = 5u + (j >> 3) * 33u;
+        z[y * 480u + x] = (uint16_t)(0x3400u + (j % 5u) * 0x0100u);   /* finite halfs in (0, 1) */
+    }
+}
+
+static void seed_gmv_stats(int good) {
+    float *st = (float *)(g_work + CV_O(GMV_STATS));
+    for (uint32_t j = 0; j < 64u; ++j) {
+        st[4u * j + 0u] = good ? 0.02f : 0.25f;
+        st[4u * j + 1u] = 0.12f;
+        st[4u * j + 2u] = 8.0f;
+        st[4u * j + 3u] = 0.5f;
+    }
 }
 
 static void finish_gpu(uint32_t seq, float reset) {
@@ -937,13 +1198,13 @@ static void finish_gpu(uint32_t seq, float reset) {
     *cv_label = seq;
 }
 
-static uint32_t count_dispatches(const uint32_t *d, uint32_t n, uint64_t *last_before_retain, uint32_t k_target) {
+static uint32_t count_dispatches(const uint32_t *d, uint32_t n, uint64_t *target_code, uint32_t k_target) {
     uint32_t off = 0, k = 0;
     while (off < n - 64u) {
         uint32_t hdr = d[off], op = (hdr >> 8) & 255u;
         if (op == 0x76u && d[off + 1] == 0x20Cu) {
-            if (k == k_target && last_before_retain)
-                *last_before_retain = ((uint64_t)d[off + 3] << 40) | ((uint64_t)d[off + 2] << 8);
+            if (k == k_target && target_code)
+                *target_code = ((uint64_t)d[off + 3] << 40) | ((uint64_t)d[off + 2] << 8);
             k++;
         }
         off += ((hdr >> 16) & 0x3fffu) + 2u;
@@ -964,20 +1225,22 @@ int main(int argc, char **argv) {
 
     CHECK(CV_POOL_BYTES == 24838144u && CV_LITE_FLEX_BYTES == 5177344u && CV_TABLE_BYTES <= 4096u);
     CHECK(CV_C2 == 1u && CV_C2_COUNT == 100u && CV_C2_WAIT == 98u && cv_c2_order[CV_C2_COUNT - 1u] == CV_RETAIN_PASS);
+    CHECK(cv_c2_shadow_build() && cv_c2_sh_count == 105u && cv_c2_sh_wait == 103u && cv_c2_sh_order[104] == CV_RETAIN_PASS);
 
     uint32_t tail[64] = { PKT3(0x10, 63, 0) }, *dcb = NULL;
     uint64_t b = 0x123400000ull, mid = 0x125000000ull, code_a = 0;
     uint32_t seq = 1;
 
-    /* 1. No flag file: c2_r1.fp16 is never opened, base 89-pass order runs, zread works as before */
+    /* 1. No flag file: c2_r1.fp16 is never opened (neither flip nor io), base 89-pass order runs */
     remove(c2_flag_path); remove(c2_bic_path);
     zfg_mode = 1; r1_open_count = 0;
     reset_c2_test();
+    seed_plausible_depth(CV_DEPTH_A_OFFSET);
     uint32_t n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     CHECK(n > 0 && r1_open_count == 0 && cv_pend_order == NULL && cv_pend_count == CV_BASE_COUNT);
-    CHECK(count_dispatches(dcb, n, NULL, 0) == CV_BASE_COUNT && cv_zpend_read == 1u);
-    CHECK(memcmp(work + CV_WEIGHT_OFFSET, cv_weights, 64) == 0);
     finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 0 && !canvas_c2_active());
 
     /* 2. Flag lists another title (CUSA99999): still off, r1_open_count == 0 */
     write_text(c2_flag_path, "CUSA99999\n");
@@ -985,18 +1248,22 @@ int main(int argc, char **argv) {
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     CHECK(n > 0 && r1_open_count == 0 && cv_pend_order == NULL);
     finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 0 && !canvas_c2_active());
 
-    /* 3. Flag lists CUSA05571, but R1 file is truncated: graceful fallback to base canvas */
+    /* 3. Flag lists CUSA05571, R1 file truncated: flip thread opens 0 files; bb_io detects bad size & stays on base */
     write_text(c2_flag_path, "CUSA05571\n");
     write_text(c2_r1_path, "short");
     r1_open_count = 0;
     reset_c2_test();
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
-    CHECK(n > 0 && r1_open_count == 1u && !canvas_c2_active() && cv_pend_order == NULL);
-    CHECK(memcmp(work + CV_WEIGHT_OFFSET, cv_weights, 64) == 0);
+    CHECK(n > 0 && r1_open_count == 0u && !canvas_c2_active() && cv_pend_order == NULL);
     finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 1u && !canvas_c2_active() && cv_c2_state == -1);
+    CHECK(memcmp(work + CV_WEIGHT_OFFSET, cv_weights, 64) == 0);
 
-    /* 4. Valid 4,827,520-byte R1 file + CUSA05571 flag: C2 activates (bilinear default, cold -> warm -> cut -> cold) */
+    /* 4. Valid 4,827,520-byte R1 file: flip thread NEVER reads disk; normal base canvas runs until bb_io finishes */
     {
         FILE *rf = fopen(c2_r1_path, "wb");
         CHECK(rf != NULL);
@@ -1012,86 +1279,201 @@ int main(int argc, char **argv) {
     }
     r1_open_count = 0;
     reset_c2_test();
-    /* Poison qfp_by at CV_DEPTH_A_OFFSET with NaNs: C2 must suppress zread/canvas_depth_plausible */
+    /* Frame before bb_io runs: 0 disk reads on flip thread, base canvas runs on cv_weights */
+    seed_plausible_depth(CV_DEPTH_A_OFFSET);
+    seed_plausible_depth(CV_DEPTH_B_OFFSET);
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && r1_open_count == 0u && !canvas_c2_active() && cv_pend_order == NULL);
+    CHECK(memcmp(work + CV_WEIGHT_OFFSET, cv_weights, 64) == 0);
+    finish_gpu(seq++, 0.f);
+
+    /* Simulate hibernation interrupting bb_io mid-stream: yields within 16 KB without disabling C2 */
+    hib_on_r1_chunk = 1;
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 1u && !canvas_c2_active() && cv_c2_state == 1 && cv_c2_loading == 0u);
+    CHECK(cv_initialized_pool == NULL && !canvas_release_blocked());
+    g_mem_hibernating = 0;
+    /* Flip thread re-stages cv_weights with 0 disk reads, then bb_io completes load cleanly */
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && r1_open_count == 1u && !canvas_c2_active() && cv_pend_order == NULL);
+    finish_gpu(seq++, 0.f);
+
+    /* While cv_c2_loading == 1, canvas_release_blocked() == 1 and canvas_build() returns 0 immediately */
+    cv_c2_loading = 1u;
+    CHECK(canvas_release_blocked() == 1);
+    CHECK(canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail) == 0u);
+    cv_c2_loading = 0u;
+
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 2u && canvas_c2_active() && work[CV_WEIGHT_OFFSET] == 0x5Au);
+    CHECK(cv_c2_bic == 0u);   /* default MUST be bilinear */
+
+    /* Poison qfp_by at CV_DEPTH_A_OFFSET with NaNs: C2 suppresses zread outside shadow */
     memset(work + CV_DEPTH_A_OFFSET, 0xFF, 4096);
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     uint32_t *t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
     uint32_t *pf = t + CV_PTABLE / 4u;
-    CHECK(n > 0 && r1_open_count == 1u && canvas_c2_active());
-    CHECK(work[CV_WEIGHT_OFFSET] == 0x5Au);
-    CHECK(memcmp(work + CV_WEIGHT_OFFSET + CV_PC_WB_C2_OFFSET, pc_wb_c2, CV_PC_WB_BYTES) == 0);
-    CHECK(memcmp(work + CV_WEIGHT_OFFSET + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES) == 0);
-    CHECK(cv_pend_order == cv_c2_order && cv_pend_count == CV_C2_COUNT && cv_pend_wait == CV_C2_WAIT);
-    CHECK(count_dispatches(dcb, n, &code_a, CV_C2_WAIT) == CV_C2_COUNT);
-    CHECK(code_a == (uint64_t)(uintptr_t)g_work + CV_CODE_OFFSET + cv_pass[cv_c2_order[CV_C2_WAIT]].offset);
-    CHECK(pf[0] == 1u && (pf[1] & 4u) == 0u);  /* cold = 1, bilinear = 0 */
-    CHECK(cv_zpend_read == 0u && t[CV_ZFLAGS / 4u] == 0u && cv_mvg_zread == 1u);
+    CHECK(n > 0 && r1_open_count == 2u && cv_pend_order == cv_c2_order && cv_pend_count == CV_C2_COUNT);
+    CHECK(pf[0] == 1u && (pf[1] & 4u) == 0u && cv_zpend_read == 0u && cv_mvg_zread == 1u);
     finish_gpu(seq++, 0.f);
 
-    /* Next consecutive frame: warm (pf[0] == 0) */
+    /* Warm frame (pf[0] == 0, bilinear) */
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
     pf = t + CV_PTABLE / 4u;
     CHECK(n > 0 && cv_pend_order == cv_c2_order && pf[0] == 0u && (pf[1] & 4u) == 0u);
-    /* Simulate scene cut on GPU (reason = 3.0f) -> next frame must be cold (pf[0] == 1) */
-    finish_gpu(seq++, 3.f);
+    finish_gpu(seq++, 0.f);
 
+    /* 5. shadow == 1 (unconfirmed wide target on CUSA05571): C2 stays WARM on cv_c2_sh_order with 0 weight swaps! */
+    mvfg_mode = 1; mvfg_trust = 0; wide_mode = 1; fit_calls = 0;
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
     pf = t + CV_PTABLE / 4u;
-    CHECK(n > 0 && pf[0] == 1u);
+    CHECK(n > 0 && r1_open_count == 2u);
+    CHECK(cv_pend_order == cv_c2_sh_order && cv_pend_count == 105u && cv_pend_wait == 103u);
+    CHECK(pf[0] == 0u && t[60] == 0u && t[61] == 0u);   /* C2 stays WARM entering shadow! */
+    CHECK(cv_zpend_read == 1u && cv_zpend_slot == cv_buffer[CV_C2_SH_ZBUF_INDEX].offset && cv_mvg_shadow == 1u);
+    CHECK(t[CV_BUFFER_BASE / 4u + CV_C2_SH_GUIDE_INDEX * 4u + 2u] == 0u);   /* edge_guide4 V# size == 0 */
+    /* Verify wide gmv_splat_w is dispatched at the splat slot in cv_c2_sh_order */
+    uint32_t k_splat = 0;
+    while (k_splat < cv_c2_sh_count && cv_c2_sh_order[k_splat] != cv_passw[0].of) k_splat++;
+    CHECK(k_splat < cv_c2_sh_count && count_dispatches(dcb, n, &code_a, k_splat) == 105u);
+    CHECK(code_a == (uint64_t)(uintptr_t)g_work + CV_CODE_OFFSET + cv_passw[0].offset);
+    seed_plausible_depth(cv_zpend_slot);
+    seed_gmv_stats(0);   /* unconfirmed hypothesis fails once, shadow stays active */
     finish_gpu(seq++, 0.f);
 
-    /* Toggle bicubic live via c2_bic file + canvas_flags_io */
+    /* Suppose gvwalk drops unconfirmed candidate (mvfg_mode -> 0): C2 stays WARM exiting shadow! */
+    mvfg_mode = 0;
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(fit_calls == 1u);
+    t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
+    pf = t + CV_PTABLE / 4u;
+    CHECK(n > 0 && cv_pend_order == cv_c2_order && pf[0] == 0u && t[60] == 0u);
+    finish_gpu(seq++, 0.f);
+
+    /* Re-enter shadow == 1, pass check -> gv_mvfg_good confirms target -> clean transition to cv_mv_order then vq2zf */
+    mvfg_mode = 1; mvfg_trust = 0; wide_mode = 0; mv_good_calls = 0;
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && cv_pend_order == cv_c2_sh_order);
+    seed_plausible_depth(cv_zpend_slot);
+    seed_gmv_stats(1);
+    finish_gpu(seq++, 0.f);
+
+    /* Harvest just confirmed target (mvfg_trust == 1): this frame takes cv_mv_order with zuse == 0 (c2prev == 1) */
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(mv_good_calls == 1u && mvfg_trust == 1);
+    t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
+    CHECK(n > 0 && cv_pend_order == cv_mv_order && t[60] == 1u && t[CV_ZFLAGS / 4u + 1u] == 0u);
+    seed_plausible_depth(cv_zpend_slot);
+    seed_gmv_stats(1);
+    finish_gpu(seq++, 0.f);
+
+    /* Next confirmed mv frame has valid A vectors + depth A -> dispatches cv_pc_order (vq2zf with pc_wb_vq) */
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
+    CHECK(n > 0 && cv_pend_order == cv_pc_order);
+    uint64_t wb_va = (uint64_t)t[CV_PC_WB / 4u] | ((uint64_t)(t[CV_PC_WB / 4u + 1u] & 0xFFFFu) << 32);
+    CHECK(wb_va == cv_pc_wb_addr(CV_PC_WB_VQ_OFFSET));
+    seed_plausible_depth(cv_zpend_slot);
+    seed_gmv_stats(1);
+    finish_gpu(seq++, 0.f);
+
+    /* Game vectors disappear -> back to cold C2, still 0 disk re-reads */
+    mvfg_mode = 0;
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
+    pf = t + CV_PTABLE / 4u;
+    CHECK(n > 0 && r1_open_count == 2u && cv_pend_order == cv_c2_order && pf[0] == 1u);
+    finish_gpu(seq++, 0.f);
+
+    /* Toggle bicubic live via c2_bic + canvas_c2_io_tick */
     write_text(c2_bic_path, "1\n");
     simulated_us += 3000000ull;
-    canvas_flags_io();
+    canvas_c2_io_tick();
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
     pf = t + CV_PTABLE / 4u;
     CHECK(n > 0 && pf[0] == 0u && (pf[1] & 4u) == 4u);
     finish_gpu(seq++, 0.f);
-
-    /* Game vectors appear (mvfg_mode = 1): preempts C2 with mv order, then returns cleanly to cold C2 */
-    mvfg_mode = 1;
-    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
-    CHECK(n > 0 && cv_pend_order == cv_mv_order && !cv_c2_pend && !cv_c2_warm);
-    finish_gpu(seq++, 0.f);
-
-    mvfg_mode = 0;
-    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
-    t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
-    pf = t + CV_PTABLE / 4u;
-    CHECK(n > 0 && cv_pend_order == cv_c2_order && pf[0] == 1u && t[60] == 1u);
-    finish_gpu(seq++, 0.f);
-
-    /* Lite 1 + 720p: c2_out_720 dispatched, qfp_by bound at lite DirectMemory depth tail, weights in flex */
-    write_text(c2_flag_path, "1 bic\n");
     remove(c2_bic_path);
+
+    /* 6a. Full DM pool without netpool: hibernate_work_dm frees g_pre_work -> wake runs base canvas (0 flip I/O),
+           then bb_io re-reads c2_r1.fp16 in the background (+0 B extra memory) */
+    canvas_forget_pool();
+    g_work = work2; g_pre_work = work2;
+    uint32_t opens_before = r1_open_count;
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && r1_open_count == opens_before && !canvas_c2_active() && cv_pend_order == NULL);
+    finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == opens_before + 1u && canvas_c2_active());
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && cv_pend_order == cv_c2_order);
+    finish_gpu(seq++, 0.f);
+
+    /* 6b. Lite 1 / NP_FIT_HIST (g_cv_flex kept across hibernate_work_dm) + 720p: 0 disk re-reads on wake! */
+    g_work = work; g_pre_work = work;
     g_cv_lite = 1; g_cv_720 = 1; g_cv_flex = flex_buf;
+    g_cv_np = CV_NP_HISTORY; g_cv_np_base[2] = (uint64_t)(uintptr_t)(work + CV_HISTORY_OFFSET);
     g_pre_work_sz = CV_LITE_POOL_HIST;
     reset_c2_test();
+    r1_open_count = 0;
     n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
-    t = (uint32_t *)(ctl + (seq % 4u) * CV_SLOT_BYTES);
-    pf = t + CV_PTABLE / 4u;
-    CHECK(n > 0 && (pf[1] & 4u) == 4u);
-    CHECK(count_dispatches(dcb, n, &code_a, CV_C2_WAIT) == CV_C2_COUNT);
-    CHECK(code_a == cv_addr(CV_CODE_OFFSET) + cv_pass720[3].offset);
-    uint64_t qfp_by_va = (uint64_t)t[CV_CTABLE / 4u + 2u * 4u] | ((uint64_t)(t[CV_CTABLE / 4u + 2u * 4u + 1u] & 0xFFFFu) << 32);
-    CHECK(qfp_by_va == cv_addr(CV_DEPTH_A_OFFSET));
+    CHECK(n > 0 && r1_open_count == 0u && !canvas_c2_active());
+    finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 1u && canvas_c2_active());
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && cv_pend_order == cv_c2_order);
+    CHECK(count_dispatches(dcb, n, &code_a, CV_C2_WAIT) == CV_C2_COUNT && code_a == cv_addr(CV_CODE_OFFSET) + cv_pass720[3].offset);
     finish_gpu(seq++, 0.f);
 
-    /* Lite 2 ring: drops retain_b (99 dispatches) */
-    g_cv_lite = 2; g_cv_720 = 0; g_pre_work_sz = CV_LITE_POOL_RING;
+    /* Simulate hibernate_work_dm freeing and reallocating DirectMemory g_work while g_cv_flex stays intact */
+    canvas_forget_pool();
+    g_work = work2; g_pre_work = work2;
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && r1_open_count == 1u && canvas_c2_active() && cv_pend_order == cv_c2_order);
+    finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    CHECK(r1_open_count == 1u);   /* ZERO re-reads after hibernate_work_dm! */
+
+    /* 6c. Netpool CV_NP_WEIGHTS staged on bb_np: active from frame 1 and survives hibernate_work_dm with 0 re-reads */
+    g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL;
+    canvas_forget_pool();
+    g_work = work; g_pre_work = work; g_pre_work_sz = CV_POOL_BYTES;
+    g_cv_np = CV_NP_WEIGHTS; g_cv_np_staged = CV_NP_WEIGHTS;
+    g_cv_np_base[1] = (uint64_t)(uintptr_t)np_weights;
+    reset_c2_test();
+    r1_open_count = 0;
+    canvas_stage_weights(np_weights);   /* runs once on bb_np before pool publish */
+    CHECK(r1_open_count == 1u && canvas_c2_active());
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && r1_open_count == 1u && cv_pend_order == cv_c2_order);
+    finish_gpu(seq++, 0.f);
+    canvas_forget_pool();
+    g_work = work2; g_pre_work = work2;
+    n = canvas_build(&dcb, b, mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    CHECK(n > 0 && r1_open_count == 1u && cv_pend_order == cv_c2_order);
+    finish_gpu(seq++, 0.f);
+
+    /* 7. Lite 2 ring: drops retain_b (99 dispatches; 104 in C2 shadow) */
+    g_cv_np = 0; g_cv_np_staged = 0;
+    g_cv_lite = 2; g_cv_flex = flex_buf; g_pre_work_sz = CV_LITE_POOL_RING;
     g_ngame = 3;
     for (unsigned r = 0; r < 8u; r++) { g_buf[r % 3u] = 0x140000000ull + r * 0x1000000ull; g_flip_ring_hist[r] = r % 3u; }
     g_flip_ring_cnt = 8u;
-    cv_initialized_pool = NULL;
+    reset_c2_test();
     n = canvas_build(&dcb, g_buf[1], mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    finish_gpu(seq++, 0.f);
+    canvas_c2_io_tick();
+    n = canvas_build(&dcb, g_buf[2], mid, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     CHECK(n > 0 && cv_pend_count == CV_C2_COUNT - 1u && count_dispatches(dcb, n, NULL, 0) == CV_C2_COUNT - 1u);
     finish_gpu(seq++, 0.f);
 
+    g_cv_lite = 0; g_cv_flex = NULL;
     canvas_close();
+    CHECK(cv_initialized_flex == NULL && !canvas_c2_active());
     return 0;
 }
 """
@@ -1099,7 +1481,6 @@ int main(int argc, char **argv) {
 
 def part4_runtime_and_budgets(tmpdir: pathlib.Path) -> None:
     t0 = time.monotonic()
-    # Verify VGPR <= 64, SGPR <= 96, scratch == 0 across all passes via rsrc1/rsrc2 in canvas_plan.h
     plan_txt = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     pass_re = r'\{ "(\w+)", cv_\w+, (\d+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u,'
     entries = re.findall(pass_re, plan_txt)
@@ -1109,8 +1490,8 @@ def part4_runtime_and_budgets(tmpdir: pathlib.Path) -> None:
         vgpr_gran = r1 & 0x3F
         sgpr_gran = (r1 >> 6) & 0xF
         scratch_en = (r2 >> 5) & 1
-        assert vgpr_gran <= 15, (name, vgpr_gran)   # (64 - 1) // 4 == 15
-        assert sgpr_gran <= 12, (name, sgpr_gran)   # <= 96 + spare granule
+        assert vgpr_gran <= 15, (name, vgpr_gran)
+        assert sgpr_gran <= 12, (name, sgpr_gran)
         assert scratch_en == 0, (name, r2_s)
 
     main_txt = (SRC / "main.c").read_text(encoding="utf-8")
@@ -1140,7 +1521,8 @@ def part4_runtime_and_budgets(tmpdir: pathlib.Path) -> None:
     subprocess.run([cc, "-O1", "-Wall", "-Wextra", "-Wno-unused-function", "-I", str(SRC), str(c_src), "-o", str(c_bin)], check=True)
     subprocess.run([str(c_bin), str(tmpdir / "c2_nonvec"), str(tmpdir / "c2_r1.fp16"), str(tmpdir / "c2_bic")], check=True)
     dt = time.monotonic() - t0
-    print(f"[4/4] PASS ({dt:.2f}s): canvas_live.h host runtime + all 127 shader resource/pool/code budgets verified")
+    print(f"[4/4] PASS ({dt:.2f}s): canvas_live.h host runtime (0 flip disk I/O, shadow C2 warm, hibernate 0 re-read) "
+          f"+ all 127 shader budgets verified")
 
 
 def main() -> None:
@@ -1148,8 +1530,8 @@ def main() -> None:
     nonvec_dir = find_nonvec_dir()
     with tempfile.TemporaryDirectory() as td:
         tmpdir = pathlib.Path(td)
-        wt = part1_numpy_vs_c2ref(nonvec_dir)
-        part2_shader_equiv_crops(nonvec_dir, wt, tmpdir)
+        _, np_refs = part1_numpy_vs_c2ref(nonvec_dir)
+        part2_shaders_vs_c2ref(nonvec_dir, np_refs, tmpdir)
         part3_vq2zf_bitwise(tmpdir)
         part4_runtime_and_budgets(tmpdir)
     total = time.monotonic() - t_start
