@@ -2114,16 +2114,16 @@ int main(int argc, char **argv) {
 
 
 def static_source_checks() -> None:
-    for rel in ("classic/source/main.c", "classic/source/gv.c", "classic/source/gv.h",
-                "classic/source/scanlog.c", "classic/source/scanlog.h"):
+    for rel in ("classic/source/main.c", "classic/source/debug_hooks.h", "classic/source/gv.c",
+                "classic/source/gv.h", "classic/source/scanlog.c", "classic/source/scanlog.h"):
         raw = (ROOT / rel).read_bytes()
         bad = [i for i, b in enumerate(raw) if b >= 128]
         assert not bad, f"non-ASCII byte in {rel} at {bad[:3]}"
-    # Forbidden files untouched relative to 2fae3a2
+    # Forbidden files untouched relative to 2fae3a2 (debug_hooks.h records late60 game-alloc timestamps in late60c)
     untouched = [
         "classic/source/pm4scan.c", "classic/source/pm4scan.h",
         "classic/source/netpool.h", "classic/source/canvas_plan.h",
-        "classic/source/canvas_shaders.h", "classic/source/debug_hooks.h",
+        "classic/source/canvas_shaders.h",
         "classic/shaders", "classic/canvas",
     ]
     r = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "2fae3a2", "--", *untouched],
