@@ -131,7 +131,7 @@ static struct {
     // CAMFIX: geometry-pass depth of the last game scan (watch anchor) + the periodic state line
     int        camz_ok;
     pm4_desc_t camz_desc;
-    uint32_t   camz_ord, camz_zdraws, scans_seen;
+    uint32_t   camz_ord, camz_zdraws, scans_seen, camz_miss;
     uint64_t   camz_base, t_state;
     int        said_final;
 } GCAM;
@@ -400,6 +400,33 @@ static int gvcam_cand_prio(const gvcam_cand_t *c)
     return p;
 }
 
+// CAMFIX review (1): the watch walk follows the geometry-pass depth only when the gv depth is there too. Without a gv
+// depth the walk ran with trk_on = 0 before CAMFIX (it walks through bad / unreadable packets instead of aborting), so
+// that case keeps trk_on = 0 and the old anchor (zs.*): CS watches still resolve, VS / PS wait for the depth as before.
+static void gvcam_trk_pick(int zs_ok, const pm4_desc_t *zd, uint32_t zord, int camz_ok, const pm4_desc_t *cd,
+                           uint32_t cord, int *trk_on, pm4_desc_t *td, uint32_t *tord)
+{
+    *trk_on = zs_ok ? 1 : 0;
+    *td = *zd;
+    *tord = zord;
+    if (zs_ok && camz_ok) {
+        *td = *cd;
+        *tord = cord;
+    }
+}
+
+// CAMFIX review (2): the geometry-depth anchor is refreshed by every game scan that has one and expires after
+// GVCAM_CAMZ_EXPIRE game scans in a row without it (back to the gv depth anchor), so a stale anchor cannot keep the
+// watches from matching for the rest of the session. Returns the new camz_ok.
+#define GVCAM_CAMZ_EXPIRE 3u
+static int gvcam_camz_age(int camz_ok, int scan_has_geo, uint32_t *miss)
+{
+    if (scan_has_geo) { *miss = 0; return 1; }
+    if (!camz_ok) return 0;
+    if (++*miss >= GVCAM_CAMZ_EXPIRE) { *miss = 0; return 0; }
+    return 1;
+}
+
 static void gvcam_rebuild_watch(void)
 {
     int ord[GVCAM_MAX_CAND], m = 0;
@@ -453,8 +480,14 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
     if (!gvcam_active() || f->draws < GVW_GAME_DRAWS) return;
     uint32_t added = 0;
     GCAM.scans_seen++;
+    int was_camz = GCAM.camz_ok;
+    GCAM.camz_ok = gvcam_camz_age(GCAM.camz_ok, f->cam_main_ok, &GCAM.camz_miss);
+    if (was_camz && !GCAM.camz_ok) {
+        GCAM.camz_base = 0;
+        GCAM.camz_zdraws = 0;
+        gvcam_say("GVCAM geometry depth anchor expired (no geometry depth in 3 game scans): watch back on the gv depth");
+    }
     if (f->cam_main_ok) {
-        GCAM.camz_ok = 1;
         GCAM.camz_desc = f->cam_main_desc;
         GCAM.camz_ord = f->cam_main_ord;
         GCAM.camz_base = f->cam_main_base;
@@ -636,14 +669,9 @@ static void gvcam_resolve_slot(int bank, int s)
     pf->budget_us = 800u;
     pf->budget_fine = 1u;
     pf->max_dwords = 8u << 20;
-    pf->trk_on = zs.ok ? 1 : 0;
-    pf->trk_desc = zs.zd;
-    pf->trk_ordinal = zs.zord;
-    if (pl.camz_ok) {   // CAMFIX: resolve the bindings on geometry-pass draws (the gv depth can be a copy / lighting pass)
-        pf->trk_on = 1;
-        pf->trk_desc = pl.camz_desc;
-        pf->trk_ordinal = pl.camz_ord;
-    }
+    // CAMFIX: resolve the bindings on geometry-pass draws (the gv depth can be a copy / lighting pass), only with a gv depth
+    gvcam_trk_pick(zs.ok, &zs.zd, zs.zord, pl.camz_ok, &pl.camz_desc, pl.camz_ord, &pf->trk_on, &pf->trk_desc,
+                   &pf->trk_ordinal);
     pf->ncam_watch = (uint32_t)nw;
     for (int w = 0; w < nw; w++) pf->cam_watch[w] = pl.watch[w];
 

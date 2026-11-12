@@ -12,6 +12,9 @@ G2. pm4scan on a frame shaped like the wave4 replays: a square shadow pass with 
     tables, pool locked by the shadow pass). After: the ud 2 ring is ranked #0 with MAINZ + RING, the ud 4 ring
     qualifies at 30 %, the geometry depth is reported as cam_main_*, and a watch_only walk anchored to that depth
     resolves the first geometry table, in which cam_detect_vp finds the ViewProj at +0xf0.
+G4. Review fixes: (1) gvcam_trk_pick anchors to the geometry depth only with a gv depth; without one the watch walk
+    keeps trk_on = 0 and walks through a malformed packet (before: forced trk_on = 1 -> PM4_ABORT_BADPKT). (2)
+    gvcam_camz_age refreshes the anchor on each scan with a geometry depth and expires it after 3 scans without.
 G3. gvcam.h: one compact 'GVCAM state' line per 10 s (+ one final line) and the watch anchored to the geometry depth.
 """
 import importlib.util
@@ -245,11 +248,71 @@ def part_g2() -> None:
     print([x for x in out.splitlines() if x.startswith("G2 ")][0])
 
 
+G4_MAIN = r"""
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+#define PKT3(op, nb) (0xC0000000u | (((uint32_t)(nb) - 1u) << 16) | ((uint32_t)(op) << 8))
+static uint32_t cmd[64];
+static int host_rd(const void *p, size_t len, void *user) {
+    (void)user; uintptr_t a = (uintptr_t)p, s = (uintptr_t)cmd;
+    return a >= s && len <= sizeof(cmd) && a - s <= sizeof(cmd) - len;
+}
+static uint64_t fake_us = 1000;
+static uint64_t host_clk(void *user) { (void)user; return fake_us++; }
+static int walk(int trk_on, pm4_desc_t d, uint32_t ord, uint32_t ndw) {
+    static pm4_frame_t fw;
+    memset(&fw, 0, sizeof(fw));
+    fw.readable = host_rd; fw.clock = host_clk; fw.mode = PM4_TRACK; fw.watch_only = 1; fw.budget_us = 100000;
+    fw.max_dwords = 1u << 20; fw.trk_on = trk_on; fw.trk_desc = d; fw.trk_ordinal = ord;
+    pm4_frame_begin(&fw); pm4_call_begin(&fw); pm4_walk_entry(&fw, cmd, ndw, 0);
+    return fw.abort;
+}
+int main(void) {
+    pm4_desc_t gvz = { 1, 3, 7, 2048, 1080, 0 }, geo = { 1, 3, 7, 2048, 1152, 0 }, none = { 0, 0, 0, 0, 0, 0 }, td;
+    uint32_t tord = 9; int trk = -1;
+    // (1) anchor choice
+    gvcam_trk_pick(1, &gvz, 0, 1, &geo, 2, &trk, &td, &tord);
+    ASSERT(trk == 1 && td.alloc_h == 1152 && tord == 2);                 // gv depth + geometry depth -> geometry
+    gvcam_trk_pick(1, &gvz, 1, 0, &geo, 2, &trk, &td, &tord);
+    ASSERT(trk == 1 && td.alloc_h == 1080 && tord == 1);                 // no geometry anchor -> gv depth (old)
+    gvcam_trk_pick(0, &none, 0, 1, &geo, 2, &trk, &td, &tord);
+    ASSERT(trk == 0 && td.alloc_h == 0 && tord == 0);                    // no gv depth -> trk_on 0 as before CAMFIX
+    // a malformed packet (type 1): trk_on 0 walks through it, the forced trk_on 1 of 3dd4078 aborted the watch walk
+    uint32_t n = 0;
+    cmd[n++] = 0x40000000u;                                              // type-1 header (does not exist on GCN)
+    cmd[n++] = PKT3(0x10, 1); cmd[n++] = 0;                              // NOP after it
+    ASSERT(walk(trk, td, tord, n) == PM4_OK);
+    ASSERT(walk(1, geo, 2, n) == PM4_ABORT_BADPKT);
+    // (2) anchor ageing: refresh on a scan with a geometry depth, expire after 3 scans in a row without it
+    uint32_t miss = 0; int ok = 0;
+    ok = gvcam_camz_age(ok, 0, &miss); ASSERT(ok == 0 && miss == 0);       // never anchored: stays off
+    ok = gvcam_camz_age(ok, 1, &miss); ASSERT(ok == 1 && miss == 0);
+    ok = gvcam_camz_age(ok, 0, &miss); ASSERT(ok == 1 && miss == 1);
+    ok = gvcam_camz_age(ok, 1, &miss); ASSERT(ok == 1 && miss == 0);       // refreshed: the miss count restarts
+    ok = gvcam_camz_age(ok, 0, &miss); ok = gvcam_camz_age(ok, 0, &miss); ASSERT(ok == 1 && miss == 2);
+    ok = gvcam_camz_age(ok, 0, &miss); ASSERT(ok == 0 && miss == 0);       // 3rd scan without: expired
+    ok = gvcam_camz_age(ok, 0, &miss); ASSERT(ok == 0 && miss == 0);
+    ok = gvcam_camz_age(ok, 1, &miss); ASSERT(ok == 1);                    // re-anchors when the depth is back
+    printf("G4 review fixes: no gv depth -> trk_on 0, walks through bad packet (forced anchor aborted); anchor expires after 3 scans: OK\n");
+    printf("DRIVER OK\n");
+    return 0;
+}
+"""
+
+
+def part_g4() -> None:
+    s = (SRC / "gvcam.h").read_text(encoding="utf-8")
+    helpers = "#define GVCAM_CAMZ_EXPIRE 3u\n" + T.cut_fn(s, "static void gvcam_trk_pick(") + T.cut_fn(s, "static int gvcam_camz_age(")
+    drv = INC + '#include "pm4scan.h"\n#include "pm4scan.c"\n' + helpers
+    out = T.run_c("camfix_g4", drv + G4_MAIN)
+    print([x for x in out.splitlines() if x.startswith("G4 ")][0])
+
+
 def part_g3() -> None:
     s = (SRC / "gvcam.h").read_text(encoding="utf-8")
     assert "#define GVCAM_STATE_US 10000000u" in s and '"GVCAM state%s: %s' in s, "periodic GVCAM state line missing"
     assert "gvcam_state_line(now, 1)" in s and "gvcam_state_line(now, 0)" in s
-    assert "pf->trk_desc = pl.camz_desc;" in s, "watch not anchored to the geometry depth"
+    assert "gvcam_trk_pick(zs.ok, &zs.zd, zs.zord, pl.camz_ok, &pl.camz_desc" in s, "watch not anchored via gvcam_trk_pick"
+    assert "GCAM.camz_ok = gvcam_camz_age(GCAM.camz_ok, f->cam_main_ok, &GCAM.camz_miss);" in s, "anchor not aged per scan"
     s.encode("ascii")
     print("G3 gvcam: 'GVCAM state' every 10 s + final line, watch anchored to the geometry depth: OK")
 
@@ -258,6 +321,7 @@ def main() -> None:
     part_g1()
     part_g2()
     part_g3()
+    part_g4()
     print("test_camfix: OK")
 
 
