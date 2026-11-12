@@ -1729,6 +1729,9 @@ def main() -> None:
         + "static unsigned g_t_dfmt = 10;\n"
         + "static int canvas_release_blocked(void) { return 0; }\n"
         + "static void canvas_forget_pool(void) {}\n"
+        + "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
+        + "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"
+        + "static int ss_on_refuse(const char *w) { (void)w; return 0; }\n"
         + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
         + "\n"
         + LIVE_TENBIT   # canvas_10bit gate (cv_dfmt_ok) used by safe_try_activate

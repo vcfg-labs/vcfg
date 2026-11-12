@@ -608,6 +608,12 @@ static int g_safe = 0;            // 1: the title is not verified, observe first
 static int g_safe_active = 0;     // 1: the late set-up succeeded, FG may run
 static int g_safe_early = 0;      // 1: this start takes its memory early (state 1)
 static int g_safe_never = 0;      // 1: state 2, never touch the game
+static int g_ss_held;             // scanout_share: defined in debug_hooks.h (= 0), used by release_early_mem
+static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not reach frame 120 (boot marker)
+static int g_ss_enabled = 0;      // scanout_share: /data/bb_probe/scanout_share not '0' (read in plugin_load)
+static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load (a reserved start)
+static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
+static int g_ss_refused = -1;     // scanout_share: the frame-120 refusal step ran (-1 not yet, 1 wrote .early)
 static long g_low_sub2mb_end = 0x200000L; // end of initial partially-used sub-2MB region at boot
 
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)
@@ -790,6 +796,10 @@ static void release_early_mem(void)
     g_np_mem = 0;
 #endif
     free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "display");
+    if (!g_pre_mem && g_ss_held) {
+        g_ss_held = 0;
+        STAGE("scanout_share: the early display reserve was given back (valve or refusal)");
+    }
     s14_reserve_now(0, "released");
     if (g_mbuf_state == 1) reset_mbuf_on_early_release();
     if (g_mbuf_state == 1) g_mbuf_state = -1;
@@ -2622,6 +2632,143 @@ static uint32_t game_idx_end(void)
     return (uint32_t)e;
 }
 
+/* scanout_share core */
+// scanout_share (/data/bb_probe/scanout_share: on without the file, "0" in it = off): a canvas start takes the 2.36
+// display reserve in plugin_load, before the game's arenas: one 8 MB 2 MB-aligned WC_GARLIC DirectMemory block, the top
+// of the pool first (plugin_load "early display memory try 3", the size 2.36 takes on CUSA10249 / stream_3buf titles),
+// ONLY when /data/bb_probe/scanout-<title>.early exists. That memo is learned: a canvas start whose frame-120 set-up had
+// the whole canvas in the netpool and was refused CANVAS LOWMEM only for the scanout (np_fit none / pool scanout refused
+// 0x80290013) writes it instead of classic-<title>.auto and .nopool. A reserved start that is refused again, or that
+// does not reach frame 120, deletes it and leaves classic-<title>.auto (+ .nopool) as before scanout_share.
+// At frame 120 the netpool fit then sees a display reserve (have_reserve): game DirectMemory only for control + base,
+// the scanout is ours and in game memory (VideoOut refuses a pool scanout, 0x80290013), no pool scanout is tried.
+// Not taken: flag off, not canvas, netpool not armed, bench, a reserve already held, the 2.36 late-alloc profiles
+// (shave_mode 2, or 1 with reg_mode 2: claim_late_pre_mem_8mb is their reserve), or the previous start did not reach
+// frame 120 (boot marker). The 2.36 boot valves give the block back to the game when its own allocation fails.
+#define SS_RESERVE 0x800000u
+#define SS_FILE "/data/bb_probe/scanout_share"
+static int ss_flag_text(const char *t)   // the file's text: on unless its first non-blank character is '0'; NULL = no file
+{
+    if (!t) return 1;
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    return *t != '0';
+}
+static int ss_want(int flag, int canvas, int np_on, int bench, int shave_mode, int reg_mode, int prev_fail, int have_pre)
+{
+    if (!flag || !canvas || !np_on || bench || prev_fail || have_pre) return 0;
+    if (shave_mode == 2 || (shave_mode == 1 && reg_mode == 2)) return 0;
+    return 1;
+}
+#define SS_MEMO_STEPS 1   /* scanout-<title>.early lifecycle (SCANOUT-b) */
+enum { SS_NONE = 0, SS_TAKE, SS_DROP_CLASSIC, SS_WRITE_EARLY, SS_DROP };
+/* plugin_load: memo = scanout-<title>.early exists, prev_fail = the previous start did not reach frame 120 */
+static int ss_boot_step(int enabled, int memo, int prev_fail)
+{
+    if (!enabled || !memo) return SS_NONE;
+    return prev_fail ? SS_DROP_CLASSIC : SS_TAKE;
+}
+/* frame-120 refusal: memo_boot = this start had the memo, scan_short = only the scanout was missing, lowmem = the
+   refusal is CANVAS LOWMEM */
+static int ss_refuse_step(int enabled, int canvas, int memo_boot, int scan_short, int lowmem)
+{
+    if (!enabled || !canvas) return SS_NONE;
+    if (memo_boot) return SS_DROP;
+    return scan_short && lowmem ? SS_WRITE_EARLY : SS_NONE;
+}
+/* end scanout_share core */
+static int ss_flag_read(void)
+{
+    char w[16];
+    int fd = sceKernelOpen(SS_FILE, 0, 0);
+    if (fd < 0) return ss_flag_text(NULL);
+    long n = (long)sceKernelRead(fd, w, sizeof(w) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    w[n] = 0;
+    return ss_flag_text(w);
+}
+static void ss_memo_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.early", g_title_id); }
+static int ss_memo_read(void)
+{
+    char p[64];
+    ss_memo_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+static void ss_memo_write(const char *line)
+{
+    char p[64];
+    ss_memo_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, line, strlen(line));
+    sceKernelClose(fd);
+}
+static void ss_memo_drop(void)
+{
+    char p[64];
+    ss_memo_path(p, sizeof(p));
+    sceKernelUnlink(p);
+}
+/* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
+   .nopool for this refusal) */
+static int ss_on_refuse(const char *why)
+{
+    if (g_ss_refused >= 0) return g_ss_refused;
+    g_ss_refused = 0;
+    int lowmem = why && strstr(why, "LOWMEM") != NULL;
+    int st = ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, lowmem);
+    if (st == SS_DROP) {
+        ss_memo_drop();
+        STAGE("scanout_share: the reserved start was refused at frame %u (%s, reserve %s) -> " LOG_DIR "/scanout-%s.early "
+              "deleted, classic memo / .nopool as before", g_flips, why ? why : "?",
+              g_ss_held ? "held" : "not taken or given back", g_title_id);
+    } else if (st == SS_WRITE_EARLY) {
+        char line[128];
+        snprintf(line, sizeof(line), "%s: the pool held the canvas, the scanout did not fit (free 64K 0x%zx 2M 0x%zx)\n",
+                 why, dm_avail(0x10000u), dm_avail(0x200000u));
+        ss_memo_write(line);
+        g_ss_refused = 1;
+        STAGE("scanout_share: frame %u refused %s only for the scanout (the pool held every group) -> wrote " LOG_DIR
+              "/scanout-%s.early: the next start takes the 8 MB display reserve in plugin_load; no classic memo, no "
+              ".nopool this time", g_flips, why, g_title_id);
+    } else if (g_ss_enabled && g_canvas_mode) {
+        STAGE("scanout_share: frame %u refusal %s is not a scanout shortfall (pool held every group %d) -> nothing to learn",
+              g_flips, why ? why : "?", g_ss_scan_short);
+    }
+    return g_ss_refused;
+}
+static void ss_take_reserve(void)
+{
+    size_t dm_sz = sceKernelGetDirectMemorySize();
+    long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
+    long hi_s = top_e > (long)SS_RESERVE ? (top_e - (long)SS_RESERVE) : 0;
+    for (int hi = (hi_s > 0 ? 1 : 0); hi >= 0 && !g_pre_mem; hi--) {
+        long phys = 0; void *addr = NULL;
+        long s = hi ? hi_s : 0;
+        long e = hi ? top_e : (long)dm_sz;
+        g_own_alloc++;
+        int r = sceKernelAllocateDirectMemory(s, e, SS_RESERVE, 0x200000, 3 /*WC_GARLIC*/, &phys);
+        if (r == 0) {
+            r = sceKernelMapDirectMemory(&addr, SS_RESERVE, 0x33, 0, phys, 0x200000);
+            if (r != 0 || !addr) sceKernelReleaseDirectMemory(phys, SS_RESERVE);
+        }
+        g_own_alloc--;
+        if (r == 0 && addr) {
+            memset(addr, 0, SS_RESERVE);
+            g_pre_mem = addr;
+            g_pre_size = SS_RESERVE;
+            g_pre_mem_phys = phys;
+            g_ss_held = 1;
+        }
+        STAGE("scanout_share: early display reserve (%s): len=0x%x align=0x200000 type=3 range=0x%lx..0x%lx r=0x%08x "
+              "phys=0x%lx%s; free DirectMemory after: 64K 0x%zx 2M 0x%zx", hi ? "top" : "full", SS_RESERVE, s, e,
+              (unsigned)r, g_pre_mem ? phys : 0L, g_pre_mem ? " ok" : "", dm_avail(0x10000u), dm_avail(0x200000u));
+    }
+}
+
 static int mbufs_ready(uint32_t handle)
 {
     (void)handle;
@@ -2773,6 +2920,7 @@ static void safe_refuse(const char *why)
     snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why);
     STAGE("safe mode frame %u: refused (%s) -> the game stays native", g_flips, why);
     lg("safe mode: refused at frame %u (%s)\n", g_flips, why);
+    int ss_early = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ? 0 : ss_on_refuse(why);
     release_early_mem();
     release_early_work();
     release_early_gpu();
@@ -2781,7 +2929,7 @@ static void safe_refuse(const char *why)
     if (g_np.on) {
         np_logf("NETPOOL the frame-%u set-up refused frame generation (%s): no canvas in this launch", g_flips, why);
         if ((g_np.forced || g_auto_np_tried) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-            strcmp(why, "60FPS NATIVE") != 0) {   // remember pool failure (.nopool)
+            strcmp(why, "60FPS NATIVE") != 0 && !ss_early) {   // remember pool failure (.nopool)
             np_strike_write(why);
             np_logf("NETPOOL %s (%s): " LOG_DIR "/netpool-%s.nopool written, the next launches skip retrying netpool "
                     "until that file is deleted", g_title_id, g_np.forced ? "classic-by-default" : "auto step 2", g_title_id);
@@ -3070,6 +3218,7 @@ static int canvas_np_choose(size_t one)
         in.flex_margin = CV_LITE_FLEX_MARGIN;
         in.have_reserve = g_pre_mem && g_pre_size >= one;
         form = np_fit(pl, &in);
+        g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
         if (form == NP_FIT_NONE && !np_scan_refused()) {   // poolbig: the scanout into the pool too (np_fit_scan)
             form = np_fit_scan(pl, &in, va, size, one);
             if (form == NP_FIT_SCAN && vcfg_in_family(g_title_id, "CUSA02299")) {
@@ -3539,6 +3688,13 @@ static void ladder_memo_classic_step4(const char *why)
         safe_refuse(why ? why : "CANVAS LOWMEM");
         return;
     }
+    if (ss_on_refuse(why ? why : "CANVAS LOWMEM")) {
+        STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> scanout-%s.early instead of classic-%s.auto",
+              g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id, g_title_id);
+        canvas_lite_drop();
+        safe_refuse(why ? why : "CANVAS LOWMEM");
+        return;
+    }
     classic_memo_write(g_cv_fail_tag, fmt);
     g_ladder_wrote_memo = 1;
     STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto for next launch, refusing canvas this launch",
@@ -3583,6 +3739,10 @@ static void safe_try_activate(uint32_t handle)
            "reserve answers 8 MB %u canvas %u, scanout dfmt %u\n", g_flips, dm_avail(0x10000), dm_avail(0x200000),
            0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ, g_pre_size, g_mem_tight, g_shave_n, total_shaved_bytes(),
            g_avail_reserve_n, g_cv_boot_reserve_n, g_t_dfmt);
+    if (g_canvas_mode && g_ss_held)
+        lg("scanout_share at frame %u: display reserve %s (0x%zx at phys 0x%lx since plugin_load), game DirectMemory free "
+           "64K 0x%zx 2M 0x%zx\n", g_flips, g_pre_mem ? "held" : "given back to the game by a valve", g_pre_size,
+           g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
     if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && !g_detected_60fps &&
         !g_is_neo && g_bw == 1920u && g_bh == 1080u &&
@@ -3896,6 +4056,9 @@ static void safe_try_activate(uint32_t handle)
     on_register_buffers_2buf(g_ngame, one);
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), (int32_t)handle, 0);
     g_safe_active = 1;
+    if (g_canvas_mode && g_ss_memo_boot)
+        STAGE("scanout_share: the reserved start is active at frame %u (reserve %s) -> scanout-%s.early kept", g_flips,
+              g_ss_held ? "held, the scanout" : "not used", g_title_id);
     g_inert_reason[0] = 0;
     STAGE("safe mode activated at frame %u: nm=%d base=%d game flip rate was %d, SetFlipRate(0)=0x%08x", g_flips, nm, base,
           (int)g_game_flip_rate, (unsigned)rr);
@@ -8072,6 +8235,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
             //   state 2: passive native observation only (g_safe=1, g_safe_never=1, m=0)
             int st = safe_state_read();
             if (safe_marker(0)) {
+                g_ss_prev_fail = 1;
                 safe_marker(2);
                 st = (st < 2) ? (st + 1) : 2;
                 safe_state_write(st);
@@ -8103,6 +8267,29 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         g_ladder_memo_boot = 0;
         g_ladder_wrote_memo = 0;
         g_ladder_memo_line[0] = 0;
+        if (m == 8 && !g_bench_enabled) {
+            g_ss_enabled = ss_flag_read();
+            int memo = g_ss_enabled ? ss_memo_read() : 0;
+            int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
+            if (st == SS_DROP_CLASSIC) {
+                ss_memo_drop();
+                snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "SCANOUT_SHARE BOOT FAIL");
+                classic_memo_write(g_cv_fail_tag, 0);
+#ifdef VCFG_NETPOOL
+                np_strike_write("SCANOUT_SHARE BOOT FAIL");
+#endif
+                g_cv_fail_tag[0] = 0;
+                STAGE("scanout_share: the reserved start did not reach frame %d -> scanout-%s.early deleted, classic-%s.auto "
+                      "and netpool-%s.nopool written (classic from this start)", INJECT_AFTER_FLIPS, g_title_id, g_title_id,
+                      g_title_id);
+            } else if (st == SS_TAKE) {
+                g_ss_memo_boot = 1;
+                STAGE("scanout_share: " LOG_DIR "/scanout-%s.early present -> this start tries the early display reserve",
+                      g_title_id);
+            } else if (!g_ss_enabled) {
+                STAGE("scanout_share: off (" SS_FILE " says 0)");
+            }
+        }
         int np_canvas = 0;   // netpool: a listed classic-by-default title starts as a canvas title (netpool.h np_install)
 #ifdef VCFG_NETPOOL
         if (m == 8 && !g_bench_enabled) np_canvas = np_install(cv_classic_title());
@@ -8183,6 +8370,19 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         if (late_alloc) {
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
+        }
+        {
+            int ss_flag = (m == 8 && !g_bench_enabled && g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0;
+            int ss_np = 1;   // the memo is the pool's evidence (it may be armed only at frame 120, auto step 2)
+            if (ss_flag) {
+                int want = ss_want(ss_flag, g_canvas_mode, ss_np, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode,
+                                   g_ss_prev_fail, g_pre_mem != NULL);
+                STAGE("scanout_share: memo + flag on (%s), canvas %d, netpool %d, shave_mode %d reg_mode %d, previous start %s -> %s",
+                      SS_FILE, g_canvas_mode, ss_np, g_cfg.shave_mode, g_cfg.reg_mode,
+                      g_ss_prev_fail ? "did not reach frame 120" : "ok",
+                      want ? "taking the 8 MB display reserve now" : "no early reserve");
+                if (want) ss_take_reserve();
+            }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
         if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); }   // diagnostics / cam_cb observation
