@@ -657,7 +657,11 @@ static volatile int g_s14_state __attribute__((unused)) = 0;
 static size_t g_s14_tail_extra __attribute__((unused)) = 0, g_s14_flex_before __attribute__((unused)) = 0;
 static int g_auto_canvas __attribute__((unused)) = 0;
 static int g_auto_10bit_used __attribute__((unused)) = 0;
-static int g_auto_step4_classic __attribute__((unused)) = 0;
+static int g_ladder_canvas_boot __attribute__((unused)) = 0;
+static int g_ladder_classic_boot __attribute__((unused)) = 0;
+static int g_ladder_memo_boot __attribute__((unused)) = 0;
+static int g_ladder_wrote_memo __attribute__((unused)) = 0;
+static char g_ladder_memo_line[160] __attribute__((unused)) = "";
 static int g_auto_np_tried __attribute__((unused)) = 0;
 static int g_auto_np_waiting __attribute__((unused)) = 0;
 static int g_ladder_notified __attribute__((unused)) = 0;
@@ -667,6 +671,9 @@ static size_t g_cv_fail_need __attribute__((unused)) = 0;
 static size_t g_cv_fail_free __attribute__((unused)) = 0;
 static size_t g_cv_fail_short __attribute__((unused)) = 0;
 static uint32_t g_cv_short_10th_mb __attribute__((unused)) = 0;
+#ifndef LADDER_CALL
+#define LADDER_CALL(x) do { } while (0)   // ladder section not included (host harness)
+#endif
 // Every path that shrinks or drops the display reserve reports here: below S14_KEEP shave14 is back to one buffer.
 static void s14_reserve_now(size_t sz, const char *why)
 {
@@ -3213,7 +3220,6 @@ static void np_auto_arm(int forced)
     size_t i = 0;
     for (; i + 1u < sizeof(g_np.title) && g_title_id[i]; i++) g_np.title[i] = g_title_id[i];
     g_np.title[i] = 0;
-    if (g_ph_on && g_ph_stage_d) g_ph_on = 0;
 }
 
 static int np_auto_step2_defer(void)
@@ -3265,36 +3271,71 @@ static void ladder_record_cv_shortfall(size_t one, const char *why)
     if (sh && !g_cv_short_10th_mb) g_cv_short_10th_mb = 1u;
 }
 
-static void ladder_enter_classic_step4(const char *why)
+#ifdef LOG_DIR
+static void classic_memo_path(char *out, size_t cap)
 {
-#ifdef VCFG_NETPOOL
-    canvas_np_drop();
-    if (g_np.on) {
-        np_logf("NETPOOL frame-%u canvas failed (%s): falling back to step 4 classic 2.36", g_flips, why);
-        if (g_np.forced || g_auto_np_tried) {
-            np_strike_write(why);
-            np_logf("NETPOOL %s (%s): " LOG_DIR "/netpool-%s.nopool written, the next launches skip retrying netpool "
-                    "until that file is deleted", g_title_id, g_np.forced ? "forced" : "auto step 2", g_title_id);
-        }
+    snprintf(out, cap, LOG_DIR "/classic-%s.auto", g_title_id);
+}
+
+static int classic_memo_read(char *out, size_t cap)
+{
+    char p[96];
+    classic_memo_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) {
+        if (out && cap) out[0] = 0;
+        return 0;
     }
+    char b[160];
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = 0;
+    if (out && cap) snprintf(out, cap, "%s", b);
+    return 1;
+}
+
+static void classic_memo_write(const char *why, uint32_t fmt)
+{
+    char p[96], line[192];
+    classic_memo_path(p, sizeof(p));
+    int n = snprintf(line, sizeof(line),
+                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB) fmt=0x%08x %ux%u neo=%d\n",
+                     why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_bw, g_bh, (int)g_is_neo);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1u);
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd >= 0) {
+        sceKernelWrite(fd, line, (size_t)n);
+        sceKernelClose(fd);
+    }
+}
+#else
+static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
 #endif
+
+static void ladder_memo_classic_step4(const char *why)
+{
+    uint32_t fmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    if (!g_cv_fail_tag[0]) snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", why ? why : "CANVAS LOWMEM");
+    classic_memo_write(g_cv_fail_tag, fmt);
+    g_ladder_wrote_memo = 1;
+    STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto for next launch, refusing canvas this launch",
+          g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id);
+    lg("safe mode: frame %u canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> wrote classic-%s.auto (classic from next launch)\n",
+       g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short, g_title_id);
     canvas_lite_drop();
-    g_cv_720 = 0;
-    g_canvas_mode = 0;
-    g_auto_step4_classic = 1;
-    STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> step 4 trying classic 2.36",
-          g_flips, why, g_cv_fail_short);
-    lg("safe mode: frame %u canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> step 4 classic 2.36 fallback\n",
-       g_flips, why, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short);
+    safe_refuse(why ? why : "CANVAS LOWMEM");
 }
 
 // Called once on the game's flip thread at frame INJECT_AFTER_FLIPS, after the config was read.
 static void safe_try_activate(uint32_t handle)
 {
-    int had_pre_mem = (g_pre_mem != NULL), had_pre_gpu = (g_pre_gpu != NULL);
     g_safe_done = 1;
     if (!g_auto_np_tried) g_auto_10bit_used = 0;
-    g_auto_step4_classic = 0;
+    g_ladder_wrote_memo = 0;
     g_cv_fail_tag[0] = 0;
     g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0;
     g_cv_short_10th_mb = 0;
@@ -3328,12 +3369,16 @@ static void safe_try_activate(uint32_t handle)
     }
 #endif
     if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
-        if (!g_auto_canvas) { safe_refuse("CANVAS FORMAT"); return; }
+        if (!g_auto_canvas || !g_ladder_canvas_boot || !fg_res_supported(g_bw, g_bh) || g_ngame < 2 || g_ngame > 8) {
+            safe_refuse("CANVAS FORMAT");
+            return;
+        }
         const char *fwhy = (g_cv_scanout_fmt == 0x88740000u || g_attr.format == 0x88740000u) ? "CANVAS HDR PQ" :
                            g_is_neo ? "CANVAS NEO" :
                            (g_bw != 1920u || g_bh != 1080u) ? "CANVAS RES" : "CANVAS FORMAT";
         snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", fwhy);
-        ladder_enter_classic_step4(fwhy);
+        ladder_memo_classic_step4(fwhy);
+        return;
     }
     if (g_canvas_mode && g_t_dfmt == 9u)
         STAGE("safe mode frame %u: canvas on the 2_10_10_10 scanout fmt=0x%x (canvas_10bit)", g_flips, g_attr.format);
@@ -3365,9 +3410,11 @@ static void safe_try_activate(uint32_t handle)
                 g_cv_720 = 0;
                 return;
 #endif
-            } else if (!g_cv_lite && g_auto_canvas) {
+            } else if (!g_cv_lite && g_auto_canvas && g_ladder_canvas_boot) {
+                g_cv_720 = 0;
                 ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
-                ladder_enter_classic_step4("CANVAS LOWMEM");
+                ladder_memo_classic_step4("CANVAS LOWMEM");
+                return;
             } else if (!g_cv_lite) {
                 g_cv_720 = 0;
                 safe_refuse("CANVAS LOWMEM");
@@ -3377,7 +3424,6 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
-classic_step4_entry:;
     size_t one = safe_surface_stride();
     if (!one) { safe_refuse("SURFACE SIZE"); return; }
     if (g_cv_720) one = CV_720_SURFACE;
@@ -3405,10 +3451,13 @@ classic_step4_entry:;
     int avail_idx = free_end - free_base;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
     if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + cv_pool_need() + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
-        if (!g_auto_canvas) { safe_refuse("CANVAS DISPLAY BUDGET"); return; }
-        ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS DISPLAY BUDGET");
-        ladder_enter_classic_step4("CANVAS DISPLAY BUDGET");
-        goto classic_step4_entry;
+        if (g_auto_canvas && g_ladder_canvas_boot) {
+            ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS DISPLAY BUDGET");
+            ladder_memo_classic_step4("CANVAS DISPLAY BUDGET");
+            return;
+        }
+        safe_refuse("CANVAS DISPLAY BUDGET");
+        return;
     }
     if (want > avail_idx) want = avail_idx;
     if (want < 1) { safe_refuse("NO INDICES"); return; }
@@ -3432,8 +3481,11 @@ classic_step4_entry:;
         if (m) nm = n;
     }
     if (!m) {
-        if (g_auto_canvas && g_canvas_mode && !g_cv_fail_tag[0])
-            ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
+        if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
+            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
+            ladder_memo_classic_step4("NO DISPLAY MEM");
+            return;
+        }
         safe_refuse("NO DISPLAY MEM");
         return;
     }
@@ -3447,10 +3499,15 @@ classic_step4_entry:;
 #endif
         dm_avail(0x10000) < WORK_SZ_8 &&
         safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u) {
+        if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
+            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(safe_surface_stride(), "NO WORK MEM");
+            ladder_memo_classic_step4("NO WORK MEM");
+            return;
+        }
         safe_refuse("NO WORK MEM");
         return;
     }
-    g_gpu_sz = (gv_armed() || g_auto_step4_classic) ? GPU_SZ : GPU_SZ_BASE;
+    g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
     if (!g_pre_gpu && stream_3buf) {
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
         g_pre_gpu_phys = -1;
@@ -3460,7 +3517,15 @@ classic_step4_entry:;
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
         g_pre_gpu_phys = -1;
     }
-    if (!g_pre_gpu) { safe_refuse("NO GPU MEM"); return; }
+    if (!g_pre_gpu) {
+        if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
+            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(safe_surface_stride(), "NO GPU MEM");
+            ladder_memo_classic_step4("NO GPU MEM");
+            return;
+        }
+        safe_refuse("NO GPU MEM");
+        return;
+    }
     if (g_canvas_mode && !g_pre_work) {
 #ifdef VCFG_NETPOOL
         if (g_cv_np & CV_NP_SCRATCH) {   // netpool: the pool's scratch group is the work block (nothing of the game's)
@@ -3512,12 +3577,10 @@ classic_step4_entry:;
         if (!g_pre_work) {
             lg("canvas: pool 0x%zx (lite %d) or control not in DirectMemory (free 0x%zx), FlexibleMemory block %p\n",
                cv_pool_need(), g_cv_lite, dm_avail(0x10000u), g_cv_flex);
-            if (g_auto_canvas) {
-                if (!had_pre_mem) release_early_mem();
-                if (!had_pre_gpu) release_early_gpu();
+            if (g_auto_canvas && g_ladder_canvas_boot) {
                 ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS POOL");
-                ladder_enter_classic_step4("CANVAS POOL");
-                goto classic_step4_entry;
+                ladder_memo_classic_step4("CANVAS POOL");
+                return;
             }
             canvas_lite_drop();
             safe_refuse("CANVAS POOL");
@@ -5149,9 +5212,13 @@ static size_t ladder_ours_dm(void)
     return b;
 }
 
+#undef LADDER_CALL
+#define LADDER_CALL(x) x
 static void ladder_finish_frame120(uint32_t handle)
 {
     if (!g_auto_canvas || g_bench_enabled) return;
+    if (!g_ladder_canvas_boot && !g_ladder_classic_boot) return;
+    if (g_inject_on >= 1 && g_inject_on <= 7) return;
     size_t flex_av = 0;
     ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
     unsigned pool_mb = 0;
@@ -5165,7 +5232,7 @@ static void ladder_finish_frame120(uint32_t handle)
     int step = 0;
     const char *tag = "unknown";
     const char *why = "";
-    char why_buf[192];
+    char why_buf[224];
     why_buf[0] = 0;
     if (fg_live && g_canvas_mode) {
         int tb10 = (g_auto_10bit_used || g_t_dfmt == 9u);
@@ -5188,30 +5255,26 @@ static void ladder_finish_frame120(uint32_t handle)
         }
         g_ladder_notified = 1;
         g_ladder_inert_ik = -1;
-    } else if (fg_live && !g_canvas_mode) {
-        const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS REFUSED";
+    } else if (fg_live && !g_canvas_mode && g_ladder_classic_boot) {
         step = 4;
         tag = "classic_236";
-        if (g_cv_fail_short > 0u) {
-            snprintf(why_buf, sizeof(why_buf),
-                     "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic 2.36",
-                     cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt);
-            vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
-        } else if (strstr(cf, "RES")) {
-            snprintf(why_buf, sizeof(why_buf),
-                     "canvas failed (%s: %ux%u fmt=0x%x) -> classic 2.36", cf, g_bw, g_bh, fmt);
-            vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, cf);
+        if (g_ladder_memo_boot) {
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (memo: %.140s)", g_ladder_memo_line);
+            vn_event_full(VN_LADDER_CLASSIC, 1u, fmt, "PLUGIN_LOAD");
         } else {
-            snprintf(why_buf, sizeof(why_buf),
-                     "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic 2.36",
-                     cf, fmt, g_bw, g_bh, (int)g_is_neo);
-            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
+            int strike = 0;
+#ifdef VCFG_NETPOOL
+            strike = np_strike_read();
+#endif
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (cv_classic_title%s)",
+                     strike ? ", .nopool" : ", no pool");
+            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
         }
         why = why_buf;
         g_ladder_notified = 1;
         g_ladder_inert_ik = -1;
-    } else if (g_detected_60fps && (g_canvas_mode || g_fg_off || !mbufs_ready(handle))) {
+    } else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && g_detected_60fps &&
+               (g_canvas_mode || g_fg_off || !mbufs_ready(handle))) {
         release_early_mem();
         release_early_work();
         release_early_gpu();
@@ -5225,7 +5288,8 @@ static void ladder_finish_frame120(uint32_t handle)
         vn_event(VN_LADDER_NATIVE_60, 0, 0);
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
-    } else if (!fg_live && !g_detected_60fps && !g_fg_off && !g_safe_never) {
+    } else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && !fg_live && !g_detected_60fps &&
+               !g_fg_off && !g_safe_never && strcmp(g_inert_reason, "INERT: SAFE MODE") != 0) {
         release_early_mem();
         release_early_work();
         release_early_gpu();
@@ -5233,33 +5297,65 @@ static void ladder_finish_frame120(uint32_t handle)
         canvas_lite_drop();
         canvas_close();
         g_inject_on = 0;
-        const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
-        if (!cw[0]) cw = "LOWMEM";
-        const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : cw;
-        if (fmt == 0x88740000u && !g_cv_fail_short) cf = "CANVAS HDR PQ";
-        else if (!g_fmt_supported) cf = "CANVAS FORMAT";
-        else if (!fg_res_supported(g_bw, g_bh)) cf = "CANVAS RES";
         gv_scan_only_start();
-        step = 5;
-        tag = "scan_only";
-        if (g_cv_fail_short > 0u) {
-            snprintf(why_buf, sizeof(why_buf),
-                     "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB), classic failed (%s) -> native + scan-only",
-                     cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, cw);
-            vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
-        } else if (strstr(cf, "RES")) {
-            snprintf(why_buf, sizeof(why_buf),
-                     "canvas failed (%s: %ux%u), classic failed (%s) -> native + scan-only", cf, g_bw, g_bh, cw);
-            vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);
+        if (g_ladder_wrote_memo) {
+            const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
+            step = 4;
+            tag = "classic_memo";
+            if (g_cv_fail_short > 0u) {
+                snprintf(why_buf, sizeof(why_buf),
+                         "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch",
+                         cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+                         g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id);
+                vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
+            } else if (strstr(cf, "RES")) {
+                snprintf(why_buf, sizeof(why_buf),
+                         "canvas failed (%s: %ux%u fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch",
+                         cf, g_bw, g_bh, fmt, g_title_id);
+                vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, cf);
+            } else {
+                snprintf(why_buf, sizeof(why_buf),
+                         "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic-%s.auto written; native + scan-only this launch",
+                         cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id);
+                vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
+            }
         } else {
-            snprintf(why_buf, sizeof(why_buf),
-                     "canvas failed (%s: fmt=0x%x), classic failed (%s) -> native + scan-only", cf, fmt, cw);
-            vn_event_full(VN_LADDER_SCAN_ONLY, 0u, fmt, cf);
+            const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
+            if (!cw[0]) cw = "REFUSED";
+            const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : cw;
+            if (!g_fmt_supported) cf = "CANVAS FORMAT";
+            else if (!fg_res_supported(g_bw, g_bh)) cf = "CANVAS RES";
+            step = 5;
+            tag = "scan_only";
+            if (strstr(cf, "RES")) {
+                snprintf(why_buf, sizeof(why_buf),
+                         "FG impossible (%s: %ux%u, %s) -> native + scan-only", cf, g_bw, g_bh, cw);
+                vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);
+            } else {
+                snprintf(why_buf, sizeof(why_buf),
+                         "FG impossible (%s: fmt=0x%x, %s) -> native + scan-only", cf, fmt, cw);
+                vn_event_full(VN_LADDER_SCAN_ONLY, 0u, fmt, cf);
+            }
         }
         why = why_buf;
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
+    } else if (g_ladder_classic_boot && !fg_live && !g_fg_off && !g_safe_never && g_adapt_early_crashes < 2) {
+        if (g_detected_60fps) {
+            step = 5;
+            tag = "native_60fps";
+            why = "classic boot saw ~60 fps -> native";
+            vn_event(VN_LADDER_NATIVE_60, 0, 0);
+            g_ladder_notified = 1;
+            g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
+        } else {
+            const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native",
+                     cw[0] ? cw : "NO MBUF");
+            step = 5;
+            tag = "classic_refused";
+            why = why_buf;
+        }
     } else {
         return;
     }
@@ -5330,10 +5426,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
     if (g_inject_on >= 6 && mbufs_ready(handle)) mon_start();
-    if (g_auto_step4_classic) gv_switch_to_classic(alloc_gv_dm);
     gv_set_display(g_buf, g_nbuf, g_bw, g_bh);
     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh) && !g_detected_60fps);
-    ladder_finish_frame120(handle);
+    LADDER_CALL(ladder_finish_frame120(handle));
     if (from_vout) g_vout_fg_inited = 1;
     save_adapt_ini();
 }
@@ -7395,17 +7490,48 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         }
         g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();
         STAGE("auto_canvas=%d (%s)", g_auto_canvas, g_auto_canvas ? "automatic 5-step ladder" : "off via " AUTO_CANVAS_FILE);
+        g_ladder_canvas_boot = 0;
+        g_ladder_classic_boot = 0;
+        g_ladder_memo_boot = 0;
+        g_ladder_wrote_memo = 0;
+        g_ladder_memo_line[0] = 0;
         int np_canvas = 0;   // netpool: a listed classic-by-default title starts as a canvas title (netpool.h np_install)
 #ifdef VCFG_NETPOOL
         if (m == 8 && !g_bench_enabled) np_canvas = np_install(cv_classic_title());
 #endif
         g_canvas_mode = m == 8 && !g_bench_enabled && (!cv_classic_title() || np_canvas);
-        if (g_auto_canvas && m == 8 && !g_bench_enabled && !g_canvas_mode) {
+        int cls_title = cv_classic_title();
+        int np_armed = 0;
+#ifdef VCFG_NETPOOL
+        if (m == 8 && !g_bench_enabled && !np_canvas && g_auto_canvas && cls_title &&
+            np_pool_present() && !np_strike_read()) {
+            np_auto_arm(1);
+            np_canvas = 1;
             g_canvas_mode = 1;
-            STAGE("auto_canvas: %s starts on canvas ladder from step 1 (cv_classic_title deferred to step 4)", g_title_id);
+            STAGE("auto_canvas: %s (cv_classic_title) -> pool present & no .nopool, starting on canvas with forced netpool",
+                  g_title_id);
+        }
+        np_armed = g_np.on;
+#endif
+        int has_memo = (g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed)
+                       ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line))
+                       : 0;
+        if (has_memo) g_canvas_mode = 0;
+        if (g_auto_canvas && m == 8 && !g_bench_enabled) {
+            if (g_canvas_mode) {
+                g_ladder_canvas_boot = 1;
+            } else {
+                g_ladder_classic_boot = 1;
+                g_ladder_memo_boot = has_memo;
+                if (has_memo) {
+                    STAGE("auto_canvas: %s has " LOG_DIR "/classic-%s.auto (%s) -> starting classic from plugin_load",
+                          g_title_id, g_title_id, g_ladder_memo_line);
+                }
+            }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
-            STAGE("canvas: title %s stays on classic frame generation (2.36 path: the canvas does not fit its memory)", g_title_id);
+            STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
+                  has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
         if (g_canvas_mode) {
             g_safe = 1;
             g_vq_on = 0;

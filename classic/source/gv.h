@@ -101,8 +101,6 @@ void gv_probe_idle(int idle);
 int  gv_zfg_mbs(void);
 void gv_mvfg_fail_why(uint32_t why);
 void gv_scan_gate(int blocked);
-// frame-120 ladder step 4 (canvas failed all steps -> classic 2.36 fallback): reset canvas probe flags and arm classic gv
-int  gv_switch_to_classic(void *(*alloc)(size_t len, size_t align, int type));
 // frame-120 ladder step 5 (native <=30 fps when FG was refused): PM4 walk + profile without canvas, 0 bytes DirectMemory,
 // stops after GV_SCAN_ONLY_GAMES complete game scans
 void gv_scan_only_start(void);

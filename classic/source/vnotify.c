@@ -130,19 +130,23 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         snprintf(t, sizeof(t), "VCFG: формат 10-бит (0x88000000) — канва включена автоматически");
         break;
     case VN_LADDER_CLASSIC:
-        if (s && (strstr(s, "LOWMEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
-            if (a > 0u) snprintf(t, sizeof(t), "VCFG: канве не хватило %u.%u МБ — включена классика 2.36", a / 10u, a % 10u);
-            else snprintf(t, sizeof(t), "VCFG: канве не хватило памяти — включена классика 2.36");
+        if (s && strstr(s, "PLUGIN_LOAD")) {
+            snprintf(t, sizeof(t), a ? "VCFG: включена классика 2.36 (по памятке прошлого запуска)"
+                                     : "VCFG: включена классика 2.36");
+        } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
+                         strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
+            if (a > 0u) snprintf(t, sizeof(t), "VCFG: канве не хватило %u.%u МБ — со следующего запуска классика", a / 10u, a % 10u);
+            else snprintf(t, sizeof(t), "VCFG: канве не хватило памяти — со следующего запуска классика");
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: формат HDR PQ (0x%08x) — канва нельзя, классика 2.36", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), "VCFG: формат HDR PQ (0x%08x) — со следующего запуска классика", b ? b : 0x88740000u);
         } else if (s && strstr(s, "NEO")) {
-            snprintf(t, sizeof(t), "VCFG: консоль PS4 Pro — канва 1080p нельзя, классика 2.36");
+            snprintf(t, sizeof(t), "VCFG: консоль PS4 Pro — со следующего запуска классика");
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
-            snprintf(t, sizeof(t), "VCFG: разрешение %ux%u — канва нельзя, классика 2.36", a, b);
+            snprintf(t, sizeof(t), "VCFG: разрешение %ux%u — со следующего запуска классика", a, b);
         } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT"))) {
-            snprintf(t, sizeof(t), "VCFG: формат 0x%08x — канва нельзя, включена классика 2.36", b);
+            snprintf(t, sizeof(t), "VCFG: формат 0x%08x — со следующего запуска классика", b);
         } else {
-            snprintf(t, sizeof(t), "VCFG: канва не встала (%s) — включена классика 2.36", vn_reason_ru(s));
+            snprintf(t, sizeof(t), "VCFG: канва не встала (%s) — со следующего запуска классика", vn_reason_ru(s));
         }
         break;
     case VN_LADDER_NATIVE_60:

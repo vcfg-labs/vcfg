@@ -110,13 +110,17 @@ int main(void)
     {
         char lt[VN_LEN];
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "17.2 МБ") && strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "17.2 МБ") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "CANVAS NEO");
-        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 3840, 2160, "CANVAS RES");
-        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "PLUGIN_LOAD");
+        ASSERT(strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 1, 0x80000000u, "PLUGIN_LOAD");
+        ASSERT(strstr(lt, "классика 2.36") && strstr(lt, "памятке") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0, "CANVAS LOWMEM");
         ASSERT(strstr(lt, "мало памяти") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 190, 0x88000000u, "CANVAS LOWMEM");

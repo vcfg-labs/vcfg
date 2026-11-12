@@ -102,13 +102,17 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     fam_h = (ROOT / "overlay" / "title_families.h").read_text(encoding="utf-8")
     traces = json.loads((HERE / "real_traces.json").read_text(encoding="utf-8"))
 
-    # Require the AUTH2 symbols in main.c, vnotify.h, gv.h (fails cleanly on 2fae3a2)
-    for req in ("auto_canvas_decide", "ladder_enter_classic_step4", "ladder_finish_frame120", "np_auto_step2_defer"):
-        assert req in main_c, f"AUTH2 missing {req} in main.c"
+    # Require the AUTH2b symbols in main.c, vnotify.h, gv.h and ensure removed B1 symbols are gone
+    for req in ("auto_canvas_decide", "classic_memo_read", "classic_memo_write", "ladder_memo_classic_step4",
+                "ladder_finish_frame120", "np_auto_step2_defer"):
+        assert req in main_c, f"AUTH2b missing {req} in main.c"
     vn_h = (SRC / "vnotify.h").read_text(encoding="utf-8")
     gv_h = (SRC / "gv.h").read_text(encoding="utf-8")
-    assert "VN_LADDER_SCAN_ONLY" in vn_h and "vn_event_full" in vn_h, "AUTH2 missing ladder vnotify API in vnotify.h"
-    assert "gv_scan_only_start" in gv_h and "gv_switch_to_classic" in gv_h, "AUTH2 missing ladder gv API in gv.h"
+    gv_c = (SRC / "gv.c").read_text(encoding="utf-8")
+    assert "VN_LADDER_SCAN_ONLY" in vn_h and "vn_event_full" in vn_h, "AUTH2b missing ladder vnotify API in vnotify.h"
+    assert "gv_scan_only_start" in gv_h, "AUTH2b missing gv_scan_only_start in gv.h"
+    for gone in ("ladder_enter_classic_step4", "classic_step4_entry", "g_auto_step4_classic", "gv_switch_to_classic"):
+        assert gone not in main_c and gone not in gv_h and gone not in gv_c, f"forbidden symbol {gone} still present"
 
     fam_clean = fam_h.replace("#pragma once", "").replace("#include <string.h>", "")
     ph_core = between(ph_h, "/* physhm core */", "/* end physhm core */")
@@ -131,6 +135,8 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     alloc_part2 = "static size_t cv_pool_need(void);\n" + between(main_c, "static size_t dm_avail(size_t align)", "static void gpu_init(void)")
     alloc_mbufs_fn = between(main_c, "static void *alloc_mbufs(size_t total)", "// End of the game's own display indices")
     mbufs_ready_fn = between(main_c, "static int mbufs_ready(uint32_t handle)", "static size_t safe_surface_stride(void);")
+    reg_2buf_fn = between(main_c, "static void on_register_buffers_2buf(int count, size_t surf_sz)",
+                          "static void on_flip_2buf_track(")
     safe_refuse_fn = (
         "static int g_safe_state_writes = 0;\n"
         "static void safe_state_write(int st) { (void)st; g_safe_state_writes++; }\n"
@@ -443,7 +449,8 @@ static int g_ngame = 2, g_game_idx_hi = 2, g_detected_60fps = 0, g_fmt_supported
 static uint64_t g_buf[16];
 static int g_mbase = 16, g_nbuf = 2, g_pcopy_avail = 0, g_pcopy_k = 2, g_nmid = 0;
 static volatile int g_pcopy_on = 0;
-static int g_vq_on = 0, g_runtime_2buf = 0;
+static int g_vq_on = 0, g_runtime_2buf = 0, g_status_hooked = 1;
+static int g_t_prev_half16 = 0, g_pcopy_dst_half16 = 0, g_pcopy_ycocg_mode = 0;
 static int g_canvas_mode = 1, g_is_neo = 0;
 static unsigned g_t_dfmt = 10;
 static char g_inert_reason[64];
@@ -455,12 +462,10 @@ static inline void reset_mbuf_on_early_release(void) {{
 
 static int fg_res_supported(uint32_t w, uint32_t h) {{ return w >= 640 && h >= 360; }}
 static int gv_armed(void) {{ return 0; }}
-static int g_sim_gv_classic_switches = 0;
-int gv_switch_to_classic(void *(*alloc)(size_t, size_t, int)) {{
-    (void)alloc;
-    g_sim_gv_classic_switches++;
-    return 0;
-}}
+static int g_sim_s14_decides = 0;
+static int g_sim_gv_loads = 0;
+static void s14_decide(int m) {{ (void)m; g_sim_s14_decides++; }}
+static int gv_load(void *(*alloc)(size_t, size_t, int)) {{ (void)alloc; g_sim_gv_loads++; return 0; }}
 static int g_sim_scan_only_starts = 0;
 void gv_scan_only_start(void) {{ g_sim_scan_only_starts++; }}
 int gv_scan_only_on(void) {{ return g_sim_scan_only_starts > 0; }}
@@ -864,16 +869,8 @@ static void canvas_close(void) {{
     free_dm_block(&ctl, &cv_ctl_phys, &bytes, "canvas control");
     cv_ctl = NULL;
 }}
-static void on_register_buffers_2buf(int count, size_t surf_sz) {{
-    if (g_canvas_mode) {{
-        g_runtime_2buf = count == 2;
-        g_pcopy_avail = g_pcopy_on = g_vq_on = 0;
-        return;
-    }}
-    if (count == 2 && !g_pcopy_avail && g_cfg.present_copy != 2) {{
-        if (alloc_pbuf_history(surf_sz)) g_pcopy_avail = 1;
-    }}
-}}
+static void canvas_invalidate(void) {{}}
+{reg_2buf_fn}
 
 {safe_act_part}
 {ladder_part}
@@ -898,7 +895,7 @@ static void set_tid(const char *tid) {{
     g_known_game = vcfg_is_verified_family(tid);
 }}
 
-static void reset_launch(size_t dm_sz, size_t pre_occ, const char *tid, int np_mode) {{
+static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int np_mode, int m_boot, int early_crashes) {{
     #undef memset
     memset(g_sim_dm, 0, sizeof(g_sim_dm));
     memset(g_sim_flex, 0, sizeof(g_sim_flex));
@@ -957,22 +954,29 @@ static void reset_launch(size_t dm_sz, size_t pre_occ, const char *tid, int np_m
         g_cfg.shave_mode = 2;
     }}
 
+    g_adapt_early_crashes = early_crashes;
     g_fg_off = 0; g_safe = 1; g_safe_early = 0; g_safe_done = 0; g_safe_active = 0; g_safe_never = 0;
     g_safe_state_writes = 0;
-    g_inject_on = 8; g_mbuf_state = 0; g_gpu_state = 0;
+    g_mbuf_state = 0; g_gpu_state = 0;
     g_pre_mem = NULL; g_pre_size = 0; g_pre_mem_phys = 0;
     g_pre_work = NULL; g_pre_work_sz = 0; g_pre_work_phys = 0; g_work = NULL; g_work_garlic = 0;
     g_pre_gpu = NULL; g_pre_gpu_phys = 0; g_gpu = NULL; g_gpu_sz = GPU_SZ_BASE;
-    g_pbuf = NULL; g_pbuf_sz = 0; g_pbuf_phys = 0;
+    g_pbuf = NULL; g_pbuf_sz = 0; g_pbuf_phys = 0; g_pbuf_ycocg = 0; g_pbuf_valid = 0;
+    g_pbuf_last_seq = 0; g_pbuf_prev_va = 0; g_flip_ring_cnt = 0; g_pbuf_skip_logged = 0;
+    g_s14_on = 0; g_s14_pbuf_logged = 0; g_s14_state = 0; g_s14_tail_extra = 0; g_s14_flex_before = 0;
+    g_vq_on = 0; g_runtime_2buf = 0; g_pcopy_avail = 0; g_pcopy_on = 0; g_pcopy_k = 2; g_nmid = 0;
     cv_ctl = NULL; cv_ctl_phys = 0; g_cv_flex = NULL; g_cv_lite = 0; g_cv_720 = 0;
     g_cv_np = 0; g_cv_np_staged = 0; g_np_work = 0; g_cv_hist = NULL; g_cv_hist_sz = 0; g_cv_hist_phys = 0;
     g_np_inst_done = 0; g_np_inst_forced = 0; g_np_started_once = 0;
     g_np_hold_t0 = 0; g_np_hold_over = 0; g_np_deferred = 0;
-    g_auto_canvas = 0; g_auto_10bit_used = 0; g_auto_step4_classic = 0;
+    g_auto_canvas = 0; g_auto_10bit_used = 0;
+    g_ladder_canvas_boot = 0; g_ladder_classic_boot = 0; g_ladder_memo_boot = 0; g_ladder_wrote_memo = 0;
+    g_ladder_memo_line[0] = 0;
     g_auto_np_tried = 0; g_auto_np_waiting = 0; g_ladder_notified = 0; g_ladder_inert_ik = -1;
     g_cv_fail_tag[0] = 0; g_cv_fail_need = 0; g_cv_fail_free = 0; g_cv_fail_short = 0; g_cv_short_10th_mb = 0;
-    g_sim_gv_classic_switches = 0;
+    g_sim_s14_decides = 0; g_sim_gv_loads = 0;
     g_sim_scan_only_starts = 0;
+    g_flips = 0; g_vo_submit_flips = 0;
     g_bw = 1920; g_bh = 1080; g_pitch = 1920;
     g_attr.format = 0x80000000u; g_attr.tilingMode = 0; g_t_dfmt = 10u;
     g_cv_10bit = 0; g_cv_scanout_fmt = 0x80000000u;
@@ -989,7 +993,9 @@ static void reset_launch(size_t dm_sz, size_t pre_occ, const char *tid, int np_m
     else vfs_del(NP_DIR "/physhm_creator.bin");
 
     // Execute real plugin_load boot decision
-    int m = 8;
+    int m = (g_adapt_early_crashes >= 2) ? 0 : m_boot;
+    g_inject_on = m;
+    g_safe = (m == 0) ? 1 : ((g_cfg.reg_mode == 2) ? 1 : 0);
 {boot_snip}
     if (g_canvas_mode) {{
         g_safe = 1;
@@ -997,12 +1003,16 @@ static void reset_launch(size_t dm_sz, size_t pre_occ, const char *tid, int np_m
         const char *tb = vfs_get(CV_10BIT_FILE);
         g_cv_10bit = cv_10bit_decide(tb, g_title_id);
     }} else {{
-        g_safe = (g_cfg.reg_mode == 2) ? 1 : 0;
+        s14_decide(m);
+        if (m == 8) gv_load(alloc_gv_dm);
     }}
+    int stream_3buf_early = (vcfg_in_family(g_title_id, "CUSA09311") ||
+                             vcfg_in_family(g_title_id, "CUSA18534") ||
+                             vcfg_in_family(g_title_id, "CUSA10123"));
     int late_alloc = g_canvas_mode || (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2));
-    if (!late_alloc) {{
+    if ((m == 4 || m >= 6) && !late_alloc) {{
         const size_t try_sz[3] = {{ 0x2000000u, 0x1000000u, 0x800000u }};
-        int start_ti = (cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
+        int start_ti = (stream_3buf_early || cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
         long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
         for (int ti = start_ti; ti < 3 && !g_pre_mem; ti++) {{
             size_t total = try_sz[ti];
@@ -1019,16 +1029,98 @@ static void reset_launch(size_t dm_sz, size_t pre_occ, const char *tid, int np_m
                 if (r == 0 && addr) {{ g_pre_mem = addr; g_pre_size = total; g_pre_mem_phys = phys; }}
             }}
         }}
-        if (!cusa10249_audio_fix() && !is_cusa06782()) {{
-            if (g_low_sub2mb_end > 0)
-                g_pre_gpu = alloc_dm_range(0, g_low_sub2mb_end, g_gpu_sz, g_gpu_sz, 0, &g_pre_gpu_phys);
-            if (!g_pre_gpu && g_pre_mem && g_pre_mem_phys >= 0x200000LL)
-                g_pre_gpu = alloc_dm_range(g_pre_mem_phys - 0x200000LL, g_pre_mem_phys, g_gpu_sz, g_gpu_sz, 0, &g_pre_gpu_phys);
-            if (!g_pre_gpu) g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
+    }}
+    if (m >= 1 && m <= 8 && !late_alloc && !cusa10249_audio_fix() && !is_cusa06782()) {{
+        if (g_low_sub2mb_end > 0)
+            g_pre_gpu = alloc_dm_range(0, g_low_sub2mb_end, g_gpu_sz, g_gpu_sz, 0, &g_pre_gpu_phys);
+        if (!g_pre_gpu && g_pre_mem && g_pre_mem_phys >= 0x200000LL)
+            g_pre_gpu = alloc_dm_range(g_pre_mem_phys - 0x200000LL, g_pre_mem_phys, g_gpu_sz, g_gpu_sz, 0, &g_pre_gpu_phys);
+        if (!g_pre_gpu) g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
+        if (m >= 6) {{
             g_pre_work = alloc_work_early(WORK_SZ_8, 3);
             g_work_garlic = (g_pre_work != NULL && g_pre_work_phys >= 0);
             if (!g_pre_work) g_pre_work = alloc_work_early(WORK_SZ_8, 0);
         }}
+    }}
+}}
+
+static void reset_launch(size_t dm_sz, size_t pre_occ, const char *tid, int np_mode) {{
+    reset_launch_ex(dm_sz, pre_occ, tid, np_mode, 8, 0);
+}}
+
+static void sim_register_buffers_op(const char *trace_key, int start_idx, int num_buf, uint32_t bw, uint32_t bh, uint32_t pitch) {{
+    cusa10249_apply_deferred_tail_if_needed();
+    int is_aux = (start_idx > 0 && g_bw > 0 && (bw != g_bw || bh != g_bh));
+    int overlapped = (!is_aux && start_idx > 0 && start_idx < 14 && g_mbuf_state == 1 &&
+                      start_idx < g_nbuf && start_idx + num_buf > g_mbase);
+    if (!is_aux) {{
+        g_bw = bw; g_bh = bh; g_pitch = pitch;
+        if (start_idx == 0) g_game_idx_hi = 0;
+        if (start_idx + num_buf > g_game_idx_hi) g_game_idx_hi = start_idx + num_buf;
+        if (start_idx == 0 && num_buf >= 2 && num_buf <= 8) g_ngame = num_buf;
+    }}
+    for (int bi = 0; !is_aux && bi < num_buf && start_idx + bi < 16; bi++) {{
+        g_buf[start_idx + bi] = 0x100000000ULL + (uint64_t)(start_idx + bi) * 0x800000ULL;
+        if (g_mbuf_state != 1 && start_idx + bi + 1 > g_nbuf) g_nbuf = start_idx + bi + 1;
+    }}
+    if (overlapped && g_ext_nm >= 1) {{
+        g_ngame = (strcmp(g_title_id, "CUSA07820") == 0 && start_idx > 0 && num_buf >= 2 && num_buf <= 8) ? num_buf : g_game_idx_hi;
+        if (g_ngame > 2) {{
+            g_pcopy_avail = 0;
+            if (g_ext_nm > 3) g_ext_nm = 3;
+            g_nmid = g_ext_nm;
+        }}
+        int base = 16 - g_ext_nm;
+        if (base >= g_game_idx_hi) {{
+            g_mbase = base;
+            for (int bi = 0; bi < g_ext_nm; bi++) g_buf[base + bi] = 0x881200000ULL + (uint64_t)bi * 0x800000ULL;
+            g_nbuf = base + g_ext_nm;
+            g_mbuf_state = 1;
+        }} else {{
+            g_mbuf_state = -1;
+        }}
+        return;
+    }}
+    if (trace_key && (strcmp(trace_key, "CUSA13323_0x13ca00000") == 0 || strcmp(trace_key, "CUSA11456_0x13ca00000") == 0) && start_idx == 0)
+        g_sim_flex_avail = (g_pbuf != NULL && g_pbuf_phys < 0) ? 0x500000u : 0x1520000u;
+    if (start_idx == 0 && num_buf >= 2 && num_buf <= 8) {{
+        size_t calc = (size_t)g_pitch * (size_t)((g_bh + 63u) & ~63u) * 4u;
+        size_t one = (calc + 0x7FFFFu) & ~(size_t)0x7FFFFu;
+        if (!one) one = 0x800000u;
+        if (!g_safe && g_cfg.reg_mode != 2) {{
+            if (g_ngame == 2 && g_status_hooked && g_cfg.present_copy != 2) g_vq_on = 1;
+            int want_pcopy = (g_cfg.present_copy == 1) || (g_cfg.present_copy == 0 && g_ngame == 2);
+            int hi_res = (g_bw > 1920u || g_bh > 1080u);
+            int stream_3buf = (!want_pcopy &&
+                               ((!g_known_game && g_dbg_allocs >= 32u) ||
+                                vcfg_in_family(g_title_id, "CUSA09311") ||
+                                vcfg_in_family(g_title_id, "CUSA18534") ||
+                                vcfg_in_family(g_title_id, "CUSA10123")));
+            int cap_extra = want_pcopy
+                ? ((vcfg_in_family(g_title_id, "CUSA11456") || vcfg_in_family(g_title_id, "CUSA10454") ||
+                    vcfg_in_family(g_title_id, "CUSA01967") || vcfg_in_family(g_title_id, "CUSA02636") || is_cusa06782())
+                   ? 1 : ((!g_known_game && g_dbg_allocs >= 32u) ? 2 : (hi_res ? 4 : 6)))
+                : (stream_3buf ? 1 : ((hi_res || !g_known_game) ? 2 : 3));
+            int max_extra = 16 - g_ngame;
+            if (max_extra > cap_extra) max_extra = cap_extra;
+            if (g_pre_mem && g_mbuf_state == 0) {{
+                int nm = (int)(g_pre_size / one);
+                if (nm > max_extra) nm = max_extra;
+                if (nm >= 1) {{
+                    size_t used_pre = (one * (size_t)nm + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+                    if (used_pre < 0x800000u) used_pre = 0x800000u;
+                    if (used_pre > 0 && used_pre < g_pre_size) shrink_early_mem_to_ex(used_pre, 0);
+                    int base = (g_cfg.reg_mode == 1 && g_game_idx_hi > g_ngame && 16 - nm >= g_ngame) ? (16 - nm) : g_ngame;
+                    g_ext_nm = nm;
+                    g_mbase = base;
+                    for (int bi = 0; bi < nm && base + bi < 16; bi++) g_buf[base + bi] = 0x881200000ULL + (uint64_t)bi * one;
+                    g_nbuf = base + nm;
+                    g_nmid = nm < 3 ? nm : 3;
+                    g_mbuf_state = 1;
+                }}
+            }}
+        }}
+        on_register_buffers_2buf(g_ngame, calc ? calc : one);
     }}
 }}
 
@@ -1053,24 +1145,7 @@ static void replay_trace_idx(int idx) {{
                 id_len[e->id] = 0;
             }}
         }} else if (e->op == 3) {{
-            cusa10249_apply_deferred_tail_if_needed();
-            int is_aux = (e->id > 0 && g_bw > 0 && ((uint32_t)e->len != g_bw || (uint32_t)e->align != g_bh));
-            if (!is_aux) {{
-                g_bw = (uint32_t)e->len; g_bh = (uint32_t)e->align; g_pitch = (uint32_t)e->s;
-                if (e->id == 0) g_game_idx_hi = 0;
-                if (e->id + e->type > g_game_idx_hi) g_game_idx_hi = e->id + e->type;
-                if (e->id == 0 && e->type >= 2 && e->type <= 8) g_ngame = e->type;
-            }}
-            if ((strcmp(ts->key, "CUSA13323_0x13ca00000") == 0 || strcmp(ts->key, "CUSA11456_0x13ca00000") == 0) && e->id == 0)
-                g_sim_flex_avail = (g_pbuf != NULL && g_pbuf_phys < 0) ? 0x500000u : 0x1520000u;
-            if (!g_safe && g_pre_mem && g_mbuf_state == 0 && e->id == 0 && e->type >= 2 && e->type <= 8 && g_cfg.reg_mode != 2) {{
-                size_t one = 0x800000u;
-                int nm = (int)(g_pre_size / one);
-                if (nm >= 1) {{
-                    int base = (g_cfg.reg_mode == 1 && g_game_idx_hi > g_ngame && 16 - nm >= g_ngame) ? (16 - nm) : g_ngame;
-                    g_mbase = base; g_nbuf = base + nm; g_nmid = nm < 3 ? nm : 3; g_mbuf_state = 1;
-                }}
-            }}
+            sim_register_buffers_op(ts->key, e->id, e->type, (uint32_t)e->len, (uint32_t)e->align, (uint32_t)e->s);
         }} else if (e->op == 1) {{
             long p = 0; void *va = NULL;
             ASSERT(sceKernelAllocateDirectMemory(e->s, e->e, e->len, e->align, e->type, &p) == 0);
@@ -1090,13 +1165,13 @@ static int find_trace(const char *key) {{
     return -1;
 }}
 
-static int run_frame120_flow(void) {{
+static int run_frame120_flow_mode(int m_inject) {{
     g_lg_len = 0; g_lg_history[0] = 0;
     // Boot IO tick opens scanlog + profile files before frame 120 (matching real io_thread)
     slog_io_tick(g_title_id, NULL, g_sim_now);
     prof_io_tick(g_title_id, "01.00", g_sim_now);
 
-    // Flip 1: start netpool ONLY if forced via manual /data/bb_probe/netpool
+    // Flip 1: start netpool if armed at plugin_load (manual /data/bb_probe/netpool or F1 cv_classic_title forced pool)
     NP_CALL(np_start());
     if (g_np_started_once) sim_np_advance();
 
@@ -1107,9 +1182,17 @@ static int run_frame120_flow(void) {{
             g_np_deferred = NP_HOLD();
             if (!g_np_deferred) {{
                 passes++;
-                g_inject_on = 8;
-                if (g_safe && !g_safe_done) safe_try_activate(1);
-                else if (!g_safe && !g_safe_done && g_mbuf_state != 1) safe_try_activate(1);
+                g_inject_on = (g_adapt_early_crashes >= 2) ? 0 : m_inject;
+                if (g_safe && g_safe_never) {{
+                    g_safe_done = 1;
+                    snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP");
+                }}
+                if (g_safe && !g_safe_done) {{
+                    if (g_inject_on == 8) safe_try_activate(1);
+                    else safe_refuse("MODE");
+                }} else if (!g_safe && !g_safe_done && g_mbuf_state != 1 && g_inject_on == 8 && g_ngame >= 2) {{
+                    safe_try_activate(1);
+                }}
                 if (g_auto_np_waiting) {{
                     g_auto_np_waiting = 0;
                     g_inject_on = 0;
@@ -1117,10 +1200,15 @@ static int run_frame120_flow(void) {{
                     g_flips++;
                     continue;
                 }}
+                char safe_reason[sizeof(g_inert_reason)];
+                memcpy(safe_reason, g_inert_reason, sizeof(safe_reason));
                 if (g_safe && !g_safe_active) g_inject_on = 0;
-                if (g_inject_on == 8 && mbufs_ready(1) && !g_detected_60fps) g_inert_reason[0] = 0;
-                else if (!g_inert_reason[0] && !mbufs_ready(1)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO MBUF (%d)", g_nbuf);
-                if (g_auto_step4_classic) gv_switch_to_classic(alloc_gv_dm);
+                if (!g_fmt_supported) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: HDR/FMT 0x%x", g_attr.format);
+                else if (!fg_res_supported(g_bw, g_bh)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: RES %ux%u", g_bw, g_bh);
+                else if (!mbufs_ready(1)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO MBUF (%d)", g_nbuf);
+                else if (g_detected_60fps && g_fg_off) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                else g_inert_reason[0] = 0;
+                if (g_safe && !g_safe_active && safe_reason[0]) memcpy(g_inert_reason, safe_reason, sizeof(g_inert_reason));
                 ladder_finish_frame120(1);
                 break;
             }}
@@ -1135,6 +1223,10 @@ static int run_frame120_flow(void) {{
     prof_io_tick(g_title_id, "01.00", g_sim_now);
     host_io_flush_files();
     return passes;
+}}
+
+static int run_frame120_flow(void) {{
+    return run_frame120_flow_mode(8);
 }}
 
 int main(int argc, char **argv) {{
@@ -1153,14 +1245,14 @@ int main(int argc, char **argv) {{
     ASSERT(auto_canvas_decide("  OFF\\n") == 0);
     ASSERT(auto_canvas_decide("mode = off ; disable ladder\\n") == 0);
 
-    // ---- Step 1: Canvas in game memory (full & lite) + cv_classic_title starts on canvas from Step 1 ----
+    // ---- Step 1: Canvas in game memory (full & lite) ----
     {{
         int ti = find_trace("CUSA08519_0x128000000");
         reset_launch(k_traces[ti].dm, k_traces[ti].low, k_traces[ti].tid, 1); // creator present, still must NOT start netpool on roomy title
         replay_trace_idx(ti);
         int passes = run_frame120_flow();
         ASSERT(passes == 1 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_lite == 0);
-        ASSERT(g_np.on == 0 && g_np_started_once == 0 && g_cv_np == 0 && g_sim_gv_classic_switches == 0);
+        ASSERT(g_np.on == 0 && g_np_started_once == 0 && g_cv_np == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 1 (canvas_full):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "VCFG: канва") != NULL);
 
@@ -1175,22 +1267,10 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 1 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_lite == 1 && g_np.on == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 1 (canvas_lite):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "компактная") != NULL);
-
-        // cv_classic_title (CUSA13323) with roomy game memory (e.g. 64 MB free): starts on canvas Step 1, NOT classic!
-        vfs_clear();
-        reset_launch(0x13ca00000ULL, 0ULL, "CUSA13323", 0);
-        ASSERT(g_canvas_mode == 1 && g_np.on == 0);
-        g_own_alloc++;
-        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x13ca00000LL, 0x13ca00000ULL - 0x4000000ULL, 0x200000u, 3, &gp) == 0);
-        g_own_alloc--;
-        g_sim_dm[0].ours = 0;
-        passes = run_frame120_flow();
-        ASSERT(passes == 1 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_lite == 0);
-        ASSERT(strstr(g_lg_history, "LADDER step 1 (canvas_full):") != NULL);
-        printf("STEP1 OK: full & lite canvas in game memory; cv_classic_title starts on canvas ladder from Step 1\\n");
+        printf("STEP1 OK: full & lite canvas in game memory without starting external netpool\\n");
     }}
 
-    // ---- Step 2: LOWMEM -> automatic netpool + .nopool strike memory + 0-flip skip when creator absent ----
+    // ---- Step 2: LOWMEM -> automatic netpool + F1 cv_classic_title forced pool + .nopool / classic-.auto ----
     {{
         // 2a: 16 MB free (CUSA00207): LOWMEM for game-memory canvas -> defers at frame 120, activates 32 MB netpool on frame 121!
         vfs_clear();
@@ -1203,18 +1283,19 @@ int main(int argc, char **argv) {{
         int passes = run_frame120_flow();
         ASSERT(passes == 2 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_np == 31u && g_auto_np_tried == 1);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA00207.nopool") == NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA00207.auto") == NULL);
         ASSERT(strstr(g_lg_history, "LADDER step 2 (netpool):") != NULL && strstr(g_lg_history, "pool=32MB") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "внешний пул") != NULL);
 
-        // 2b: Real trace CUSA13323_0x13ca00000 (cv_classic_title, no manual netpool flag) with 32 MB pool ready:
-        // starts on canvas Step 1, sees 1.81 MB free (short 17.2 MB), defers to Step 2 netpool, activates 32 MB netpool!
+        // 2b (F1): Real trace CUSA13323_0x13ca00000 (cv_classic_title) WITH pool present & no .nopool:
+        // starts on canvas with forced netpool at plugin_load, starts pool at flip 1, activates 32 MB netpool!
         int t13323 = find_trace("CUSA13323_0x13ca00000");
         vfs_clear();
         reset_launch(k_traces[t13323].dm, k_traces[t13323].low, "CUSA13323", 1);
-        ASSERT(g_canvas_mode == 1 && g_np.on == 0); // Step 1 checked first before starting netpool!
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_ladder_canvas_boot == 1);
         replay_trace_idx(t13323);
         passes = run_frame120_flow();
-        ASSERT(passes == 2 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_np == 31u);
+        ASSERT(passes == 1 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_np == 31u);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA13323.nopool") == NULL);
         ASSERT(strstr(g_lg_history, "LADDER step 2 (netpool):") != NULL);
 
@@ -1227,9 +1308,10 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 2 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_np == 31u);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA00341.nopool") == NULL);
 
-        // 2d: Creator present, pool fails (np_mode == 2) on CUSA00207 (16 MB free):
-        // writes .nopool AND falls through on the SAME launch to Step 4 Classic 2.36 with exact MB shortfall!
-        // Launch 2 skips netpool (passes == 1, g_np_started_once == 0), checks Step 1, and activates Step 4 Classic 2.36!
+        // 2d (F2): Creator present, pool fails (np_mode == 2) on CUSA00207 (16 MB free):
+        // Launch 1 writes .nopool + classic-CUSA00207.auto, refuses canvas (0 DM + scan-only this launch),
+        // sends "VCFG: канве не хватило 11.1 МБ — со следующего запуска классика";
+        // Launch 2 reads classic-CUSA00207.auto and starts Classic 2.36 from plugin_load!
         vfs_clear();
         reset_launch(0x120000000ULL, 0ULL, "CUSA00207", 2);
         g_own_alloc++;
@@ -1237,21 +1319,26 @@ int main(int argc, char **argv) {{
         g_own_alloc--;
         g_sim_dm[0].ours = 0;
         passes = run_frame120_flow();
-        ASSERT(passes == 2 && g_safe_active == 1 && g_canvas_mode == 0 && g_sim_gv_classic_switches == 1);
+        ASSERT(passes == 2 && g_safe_active == 0 && sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA00207.nopool") != NULL);
-        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL && strstr(g_lg_history, "11.1MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 11.1 МБ") != NULL && strstr(g_vn_sent[0], "классика 2.36") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA00207.auto") != NULL);
+        ASSERT(strstr(vfs_get("/data/bb_probe/classic-CUSA00207.auto"), "11.1MB") != NULL);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "11.1MB") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 11.1 МБ") != NULL &&
+               strstr(g_vn_sent[0], "со следующего запуска классика") != NULL);
 
+        // Launch 2 of CUSA00207: starts classic from plugin_load (early g_pre_mem, s14_decide, gv_load, RegisterBuffers classic)
         reset_launch(0x120000000ULL, 0ULL, "CUSA00207", 2);
-        g_own_alloc++;
-        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x1000000ULL, 0x200000u, 3, &gp) == 0);
-        g_own_alloc--;
-        g_sim_dm[0].ours = 0;
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_ladder_memo_boot == 1);
+        ASSERT(g_sim_s14_decides == 1 && g_sim_gv_loads == 1 && g_pre_mem != NULL);
+        sim_register_buffers_op(NULL, 0, 3, 1920, 1080, 1920);
         passes = run_frame120_flow();
-        ASSERT(passes == 1 && g_np_started_once == 0 && g_auto_np_tried == 0 && g_safe_active == 1 && g_canvas_mode == 0);
+        ASSERT(passes == 1 && g_np_started_once == 0 && g_mbuf_state == 1 && g_inject_on == 8 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "включена классика 2.36") != NULL);
 
-        // 2e: 8 MB free (< 12 MB scanout margin): even with 32 MB pool -> NP_FIT_NONE -> writes .nopool,
-        // Step 4 Classic 2.36 ALSO fails (NO DISPLAY MEM, 0 safe_state_write!), enters Step 5 scan-only (0 bytes DM)!
+        // 2e: 8 MB free (< 12 MB scanout margin): even with 32 MB pool -> NP_FIT_NONE -> writes .nopool + classic-.auto,
+        // Launch 1 refuses canvas (0 bytes DM, 0 safe_state_write, scan-only); Launch 2 starts classic from plugin_load!
         vfs_clear();
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         g_own_alloc++;
@@ -1260,19 +1347,16 @@ int main(int argc, char **argv) {{
         g_sim_dm[0].ours = 0;
         passes = run_frame120_flow();
         ASSERT(passes == 2 && g_safe_active == 0 && vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA07820.auto") != NULL);
         ASSERT(g_safe_state_writes == 0 && sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 5 (scan_only):") != NULL && strstr(g_lg_history, "19.1MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "-19.1 МБ") != NULL && strstr(g_vn_sent[0], "ищу векторы") != NULL);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "19.1MB") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 19.1 МБ") != NULL &&
+               strstr(g_vn_sent[0], "со следующего запуска классика") != NULL);
 
-        // Launch 2 with .nopool present skips netpool (passes == 1)
+        // Launch 2 of CUSA07820: reads classic-CUSA07820.auto -> starts classic from plugin_load (skips netpool)
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
-        g_own_alloc++;
-        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
-        g_own_alloc--;
-        g_sim_dm[0].ours = 0;
-        passes = run_frame120_flow();
-        ASSERT(passes == 1 && g_np_started_once == 0 && g_auto_np_tried == 0 && g_sim_scan_only_starts == 1);
-        printf("STEP2 OK: LOWMEM -> auto netpool (incl. CUSA13323), .nopool strike persistence, 0-flip skip\\n");
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_np.on == 0 && g_pre_mem != NULL);
+        printf("STEP2 OK: LOWMEM -> auto netpool, F1 forced pool on CUSA13323, .nopool + classic-.auto persistence\\n");
     }}
 
     // ---- Step 3: 0x88000000 (2_10_10_10) at ~30 fps -> auto canvas_10bit (game mem & netpool); PQ/HDR 0x88740000 -> NO ----
@@ -1288,10 +1372,10 @@ int main(int argc, char **argv) {{
         ASSERT(strstr(g_lg_history, "LADDER step 3 (canvas_10bit):") != NULL && strstr(g_lg_history, "0x88000000") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "10-бит (0x88000000)") != NULL);
 
-        // 3b: CUSA10249 with 16 MB free + 0x88000000 + 32 MB pool -> Step 3 enables 10-bit, Step 2 places canvas in netpool!
+        // 3b: CUSA10249 with 16 MB free + 0x88000000 + 32 MB pool -> F1 starts on canvas + forced pool, Step 3 enables 10-bit!
         vfs_clear();
         reset_launch(0x137200000ULL, 0ULL, "CUSA10249", 1);
-        ASSERT(g_canvas_mode == 1 && g_pre_mem == NULL);
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_pre_mem == NULL);
         off_t gp10 = 0;
         g_own_alloc++;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x137200000LL, 0x137200000ULL - 0x1000000ULL, 0x200000u, 3, &gp10) == 0);
@@ -1299,100 +1383,188 @@ int main(int argc, char **argv) {{
         g_sim_dm[0].ours = 0;
         g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
         int passes = run_frame120_flow();
-        ASSERT(passes == 2 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_np == 31u && g_cv_10bit == 1);
+        ASSERT(passes == 1 && g_safe_active == 1 && g_canvas_mode == 1 && g_cv_np == 31u && g_cv_10bit == 1);
         ASSERT(strstr(g_lg_history, "LADDER step 2 (netpool_10bit):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "10-бит") != NULL && strstr(g_vn_sent[0], "внешний пул") != NULL);
 
-        // 3c: 0x88740000 PQ/HDR10 at ~30 fps with roomy memory -> MUST BE REFUSED by canvas (g_cv_10bit == 0)
-        // and fall back to Step 4 Classic 2.36 with exact format reason (0x88740000)!
+        // 3c (F2): 0x88740000 PQ/HDR10 at ~30 fps -> MUST BE REFUSED by canvas (g_cv_10bit == 0),
+        // writes classic-CUSA08519.auto (CANVAS HDR PQ), 0 DM + scan-only this launch, Launch 2 starts classic from plugin_load!
         vfs_clear();
         reset_launch(k_traces[ti].dm, k_traces[ti].low, k_traces[ti].tid, 0);
         replay_trace_idx(ti);
         g_attr.format = 0x88740000u; g_cv_scanout_fmt = 0x88740000u; g_t_dfmt = 9u;
         run_frame120_flow();
-        ASSERT(g_safe_active == 1 && g_canvas_mode == 0 && g_cv_10bit == 0 && g_sim_gv_classic_switches == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL && strstr(g_lg_history, "CANVAS HDR PQ: fmt=0x88740000") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "HDR PQ (0x88740000)") != NULL && strstr(g_vn_sent[0], "классика 2.36") != NULL);
+        ASSERT(g_safe_active == 0 && g_cv_10bit == 0 && sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA08519.auto") != NULL);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "CANVAS HDR PQ") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "HDR PQ (0x88740000)") != NULL &&
+               strstr(g_vn_sent[0], "со следующего запуска классика") != NULL);
 
-        // 3d: 0x88740000 PQ/HDR10 at ~30 fps with 8 MB free (Classic also impossible) -> Step 5 scan-only (0 DM) with HDR PQ reason!
-        vfs_clear();
-        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 0);
-        g_own_alloc++;
-        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp10) == 0);
-        g_own_alloc--;
-        g_sim_dm[0].ours = 0;
+        // Launch 2 of CUSA08519 with classic-CUSA08519.auto: starts classic from plugin_load!
+        reset_launch(k_traces[ti].dm, k_traces[ti].low, k_traces[ti].tid, 0);
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_ladder_memo_boot == 1 && g_pre_mem != NULL);
+        replay_trace_idx(ti);
         g_attr.format = 0x88740000u; g_cv_scanout_fmt = 0x88740000u; g_t_dfmt = 9u;
         run_frame120_flow();
-        ASSERT(g_safe_active == 0 && g_cv_10bit == 0 && sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 5 (scan_only):") != NULL && strstr(g_lg_history, "CANVAS HDR PQ: fmt=0x88740000") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "HDR PQ (0x88740000)") != NULL && strstr(g_vn_sent[0], "ищу векторы") != NULL);
-        printf("STEP3 OK: 0x88000000 (~30 fps) -> canvas_10bit; 0x88740000 PQ/HDR10 -> refused by canvas with exact reason\\n");
+        ASSERT(g_mbuf_state == 1 && g_inject_on == 8 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+
+        // 3d: Unsupported scanout format (g_fmt_supported == 0, e.g. 0x81000000) -> NO classic-.auto written, Step 5 scan-only (0 DM)!
+        vfs_clear();
+        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 0);
+        g_attr.format = 0x81000000u; g_cv_scanout_fmt = 0x81000000u; g_fmt_supported = 0;
+        run_frame120_flow();
+        ASSERT(g_safe_active == 0 && vfs_get("/data/bb_probe/classic-CUSA07820.auto") == NULL);
+        ASSERT(sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
+        ASSERT(strstr(g_lg_history, "LADDER step 5 (scan_only):") != NULL);
+        printf("STEP3 OK: 0x88000000 (~30 fps) -> canvas_10bit; 0x88740000 PQ/HDR10 -> memo + classic next launch\\n");
     }}
 
-    // ---- Step 4: Classic 2.36 ONLY when all canvas steps fail, with exact reason in log + notification ----
+    // ---- Step 4 (F1 + F2 + F4): Classic 2.36 from plugin_load (4a, 4b, 4c, and 4d 2-buffer via memo) ----
     {{
         int t13323 = find_trace("CUSA13323_0x13ca00000");
         int t00341 = find_trace("CUSA00341_0x120000000");
         int t10249_pro = find_trace("CUSA10249_0x15f200000");
 
-        // 4a: CUSA13323_0x13ca00000 without external pool (np_mode == 0):
-        // starts on canvas ladder at plugin_load, fails Step 1 (short 0x1130000 = 17.2 MB), skips Step 2 in 0 flips (no .nopool),
-        // and activates Step 4 Classic 2.36 on the VERY FIRST LAUNCH!
+        // 4a (F1 + F4): CUSA13323_0x13ca00000 without external pool (np_mode == 0):
+        // starts Classic 2.36 FROM plugin_load on Launch 1 (s14_decide, gv_load, early allocations, RegisterBuffers relocation)!
         vfs_clear();
         reset_launch(k_traces[t13323].dm, k_traces[t13323].low, "CUSA13323", 0);
-        ASSERT(g_canvas_mode == 1);
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_ladder_memo_boot == 0);
+        ASSERT(g_sim_s14_decides == 1 && g_sim_gv_loads == 1);
         replay_trace_idx(t13323);
         int passes = run_frame120_flow();
         ASSERT(passes == 1 && g_np_started_once == 0 && vfs_get("/data/bb_probe/netpool-CUSA13323.nopool") == NULL);
         ASSERT(g_safe_active == 1 && g_canvas_mode == 0 && g_mbase == 15 && g_nbuf == 16 && g_work_garlic == 1);
-        ASSERT(g_sim_gv_classic_switches == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL && strstr(g_lg_history, "short=0x1140000 17.3MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 17.3 МБ") != NULL && strstr(g_vn_sent[0], "классика 2.36") != NULL);
+        ASSERT(g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL &&
+               strstr(g_lg_history, "classic 2.36 from plugin_load") != NULL);
 
-        // 4b: CUSA00341_0x120000000 without external pool (np_mode == 0, 14 MB free):
-        // canvas fails (short 13.1 MB), no .nopool written, Step 4 Classic 2.36 activates cleanly!
+        // 4b (F2): CUSA00341_0x120000000 without external pool (np_mode == 0, 14 MB free):
+        // Launch 1 writes classic-CUSA00341.auto (short 13.1 MB), 0 DM + scan-only this launch;
+        // Launch 2 starts Classic 2.36 FROM plugin_load with full early allocations & 0 game alloc failures!
         vfs_clear();
         reset_launch(k_traces[t00341].dm, k_traces[t00341].low, k_traces[t00341].tid, 0);
+        ASSERT(g_canvas_mode == 1 && g_ladder_canvas_boot == 1);
         replay_trace_idx(t00341);
         passes = run_frame120_flow();
-        ASSERT(passes == 1 && g_np_started_once == 0 && vfs_get("/data/bb_probe/netpool-CUSA00341.nopool") == NULL);
-        ASSERT(g_safe_active == 1 && g_canvas_mode == 0 && g_sim_gv_classic_switches == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL && strstr(g_lg_history, "13.1MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 13.1 МБ") != NULL);
+        ASSERT(passes == 1 && g_safe_active == 0 && sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA00341.nopool") == NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA00341.auto") != NULL);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "13.1MB") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 13.1 МБ") != NULL &&
+               strstr(g_vn_sent[0], "со следующего запуска классика") != NULL);
 
-        // 4c: CUSA10249_0x15f200000 (PS4 Pro, g_is_neo == 1):
-        // refuses canvas with CANVAS NEO, activates Step 4 Classic 2.36 with PS4 Pro reason!
+        reset_launch(k_traces[t00341].dm, k_traces[t00341].low, k_traces[t00341].tid, 0);
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_ladder_memo_boot == 1);
+        ASSERT(g_sim_s14_decides == 1 && g_sim_gv_loads == 1 && g_pre_mem != NULL);
+        replay_trace_idx(t00341);
+        ASSERT(g_dbg_alloc_fail == 0 && g_mbuf_state == 1);
+        passes = run_frame120_flow();
+        ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+
+        // 4c (F1 + F4): CUSA10249_0x15f200000 (PS4 Pro, g_is_neo == 1):
+        // With np_mode == 0: starts Classic 2.36 FROM plugin_load on Launch 1!
+        // With np_mode == 1: Launch 1 sees CANVAS NEO -> writes .nopool + classic-CUSA10249.auto -> Launch 2 starts plugin_load classic!
         vfs_clear();
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
-        ASSERT(g_canvas_mode == 1 && g_is_neo == 1);
+        ASSERT(g_canvas_mode == 0 && g_is_neo == 1 && g_ladder_classic_boot == 1 && g_pre_mem != NULL);
         replay_trace_idx(t10249_pro);
         passes = run_frame120_flow();
-        ASSERT(passes == 1 && g_safe_active == 1 && g_canvas_mode == 0 && g_sim_gv_classic_switches == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL && strstr(g_lg_history, "CANVAS NEO") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "PS4 Pro") != NULL && strstr(g_vn_sent[0], "классика 2.36") != NULL);
-        printf("STEP4 OK: Classic 2.36 activates ONLY after all canvas steps fail, with exact MB/format/Pro reason\\n");
+        ASSERT(passes == 1 && g_mbuf_state == 1 && g_inject_on == 8 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+
+        vfs_clear();
+        reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_is_neo == 1);
+        replay_trace_idx(t10249_pro);
+        run_frame120_flow();
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "PS4 Pro") != NULL &&
+               strstr(g_vn_sent[0], "со следующего запуска классика") != NULL);
+        reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_pre_mem != NULL);
+        replay_trace_idx(t10249_pro);
+        run_frame120_flow();
+        ASSERT(g_mbuf_state == 1 && g_inject_on == 8 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+
+        // 4d (F4): 2-buffer game (ngame=2, CUSA99222) through the Step-4 memo path:
+        // Launch 1 starts on canvas (vq_on=0), fails LOWMEM -> writes classic-CUSA99222.auto, 0 DM + scan-only;
+        // Launch 2 reads classic-CUSA99222.auto -> starts classic from plugin_load (s14_decide, gv_load, early mem),
+        // RegisterBuffers(0, 2) takes classic branch -> sets g_vq_on=1, g_runtime_2buf=1, g_pcopy_avail=1, g_pbuf in Flex (0 DM)!
+        vfs_clear();
+        reset_launch(0x120000000ULL, 0ULL, "CUSA99222", 0);
+        ASSERT(g_canvas_mode == 1 && g_safe == 1 && g_vq_on == 0);
+        sim_register_buffers_op(NULL, 0, 2, 1920, 1080, 1920);
+        ASSERT(g_vq_on == 0 && g_pbuf == NULL);
+        long gp2 = 0;
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x1000000ULL, 0x200000u, 3, &gp2) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        run_frame120_flow();
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA99222.auto") != NULL);
+        ASSERT(sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
+
+        // Launch 2 of 2-buffer CUSA99222: classic from plugin_load -> vq_on == 1 at RegisterBuffers!
+        reset_launch(0x120000000ULL, 0ULL, "CUSA99222", 0);
+        ASSERT(g_canvas_mode == 0 && g_safe == 0 && g_ladder_classic_boot == 1 && g_ladder_memo_boot == 1);
+        ASSERT(g_sim_s14_decides == 1 && g_sim_gv_loads == 1 && g_pre_mem != NULL);
+        sim_register_buffers_op(NULL, 0, 2, 1920, 1080, 1920);
+        ASSERT(g_vq_on == 1 && g_runtime_2buf == 1 && g_mbuf_state == 1);
+        ASSERT(g_pcopy_avail == 1 && g_pbuf != NULL && g_pbuf_phys == -1);
+        run_frame120_flow();
+        ASSERT(g_inject_on == 8 && g_vq_on == 1 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+        printf("STEP4 OK: plugin_load Classic 2.36 (4a, 4b, 4c) + 2-buffer vq_on=1 via classic-.auto memo (4d)\\n");
     }}
 
-    // ---- Step 5 & Step 6: CUSA10249 Base PS4 (0 pre-shave -> scan-only) + 60 fps native + scanlog/profile ----
+    // ---- Step 5 & Step 6 (F1 + F3 + F4): CUSA10249 Base PS4 plugin_load classic + 60 fps + mode 6 / adapt-crash ----
     {{
         int t10249 = find_trace("CUSA10249_0x137200000");
-        // 5a: CUSA10249 Base PS4 (0x88000000, 10 MB free at frame 120 without touching game layout/pre-shave):
-        // Step 3 enables 10-bit; Steps 1 & 2 fail (< 12 MB scanout margin); Step 4 Classic refuses without stealing
-        // last 10 MB or writing safe-CUSA10249.state; Step 5 starts scan-only (0 bytes DM)!
+
+        // 5a-1 (F1 + F4): CUSA10249 Base PS4 on first launch with no pool & no memo (np_mode == 0):
+        // MUST start Classic 2.36 FROM plugin_load (early 8 MB g_pre_mem, Variant C 6 MB shave, classic FG), NEVER scan-only!
         vfs_clear();
-        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
-        ASSERT(g_canvas_mode == 1 && g_pre_mem == NULL);
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 0);
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_pre_mem != NULL && g_pre_size == 0x800000u);
+        ASSERT(g_sim_s14_decides == 1 && g_sim_gv_loads == 1);
         replay_trace_idx(t10249);
-        ASSERT(g_pre_mem == NULL && g_shave_n == 1 && total_shaved_bytes() == 0x600000ULL);
+        ASSERT(g_dbg_alloc_fail == 0 && g_mbuf_state == 1 && g_shave_n == 1);
         g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
         int passes = run_frame120_flow();
-        ASSERT(passes == 2 && g_safe_active == 0 && g_auto_10bit_used == 1 && g_safe_state_writes == 0);
-        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
-        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
-        ASSERT(strstr(g_lg_history, "LADDER step 5 (scan_only):") != NULL && strstr(g_lg_history, "24.0MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "-24.0 МБ") != NULL && strstr(g_vn_sent[0], "ищу векторы") != NULL);
+        ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
 
-        // 5b: 60 fps native -> stays 0-byte DM WITHOUT scan-only, suppresses duplicate 5 s inert toast
+        // 5a-2 (F1 + F2 + F4): CUSA10249 Base PS4 WITH pool present (np_mode == 1):
+        // Launch 1 tries forced pool (10 MB free < 12 MB margin -> fails), writes .nopool + classic-CUSA10249.auto;
+        // Launch 2 starts Classic 2.36 FROM plugin_load (early 8 MB g_pre_mem, classic FG, 0 scan-only)!
+        vfs_clear();
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_pre_mem == NULL);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        passes = run_frame120_flow();
+        ASSERT(passes == 1 && g_safe_active == 0 && g_safe_state_writes == 0);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
+        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "24.0MB") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "не хватило 24.0 МБ") != NULL &&
+               strstr(g_vn_sent[0], "со следующего запуска классика") != NULL);
+
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_pre_mem != NULL && g_pre_size == 0x800000u);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        passes = run_frame120_flow();
+        ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
+        ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
+
+        // 5b: 60 fps native -> stays 0-byte DM WITHOUT scan-only or classic-.auto, suppresses duplicate 5 s inert toast
         int ti = find_trace("CUSA08519_0x128000000");
         vfs_clear();
         reset_launch(k_traces[ti].dm, k_traces[ti].low, "CUSA00999", 0);
@@ -1401,13 +1573,50 @@ int main(int argc, char **argv) {{
         g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
         run_frame120_flow();
         ASSERT(g_safe_active == 0 && g_cv_10bit == 0 && g_inject_on == 0);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA00999.auto") == NULL);
         ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 5 (native_60fps):") != NULL && strstr(g_lg_history, "60fps=1") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "60 к/с") != NULL);
 
         int ik = vn_inert_kind(g_inert_reason);
         ASSERT(ik == g_ladder_inert_ik && g_ladder_notified == 1);
-        printf("STEP5A_6 OK: CUSA10249 0-preshave scan-only + 60 fps native + scanlog + profile + vnotify verified\\n");
+
+        // 5c (F3 + F4): Mode-6 title (m_boot=6, g_inject_on=6) MUST keep its FG untouched (g_pre_mem, g_pre_work,
+        // g_pre_gpu, g_mbuf_state=1, g_inject_on=6) and NEVER run scan-only or ladder step 5!
+        vfs_clear();
+        reset_launch_ex(k_traces[ti].dm, k_traces[ti].low, "CUSA08519", 0, 6, 0);
+        ASSERT(g_canvas_mode == 0 && g_ladder_canvas_boot == 0 && g_ladder_classic_boot == 0);
+        ASSERT(g_pre_mem != NULL && g_pre_work != NULL && g_pre_gpu != NULL);
+        replay_trace_idx(ti);
+        ASSERT(g_mbuf_state == 1);
+        run_frame120_flow_mode(6);
+        ASSERT(g_inject_on == 6 && g_mbuf_state == 1 && g_pre_mem != NULL && g_pre_work != NULL && g_pre_gpu != NULL);
+        ASSERT(g_sim_scan_only_starts == 0 && g_vn_sent_n == 0 && strstr(g_lg_history, "LADDER step") == NULL);
+
+        // Also check /data/bb_probe/inject='6' override at frame 120 on a mode-8 canvas boot: no scan-only!
+        vfs_clear();
+        reset_launch_ex(k_traces[ti].dm, k_traces[ti].low, "CUSA08519", 0, 8, 0);
+        replay_trace_idx(ti);
+        run_frame120_flow_mode(6);
+        ASSERT(g_sim_scan_only_starts == 0 && strstr(g_lg_history, "LADDER step") == NULL);
+
+        // 5d (F3): Adapt-crash protected title (g_adapt_early_crashes >= 2 -> mode 0) MUST NOT run scan-only!
+        vfs_clear();
+        reset_launch_ex(k_traces[ti].dm, k_traces[ti].low, "CUSA08519", 0, 8, 2);
+        ASSERT(g_canvas_mode == 0 && g_ladder_canvas_boot == 0 && g_ladder_classic_boot == 0 && g_pre_mem == NULL);
+        replay_trace_idx(ti);
+        run_frame120_flow_mode(0);
+        ASSERT(g_inject_on == 0 && g_sim_scan_only_starts == 0 && g_vn_sent_n == 0);
+
+        // Even if g_adapt_early_crashes became 2 after a canvas boot, F3 blocks step 5 scan-only!
+        vfs_clear();
+        reset_launch_ex(k_traces[ti].dm, k_traces[ti].low, "CUSA08519", 0, 8, 0);
+        replay_trace_idx(ti);
+        g_adapt_early_crashes = 2;
+        run_frame120_flow_mode(0);
+        ASSERT(g_inject_on == 0 && g_sim_scan_only_starts == 0 && g_vn_sent_n == 0);
+
+        printf("STEP5_6 OK: CUSA10249 plugin_load classic + 60 fps native + mode 6 FG untouched + adapt-crash protected\\n");
     }}
 
     // ---- Step 7: Kill-switch /data/bb_probe/auto_canvas = 'off' + manual flags + 109/109 real_traces invariance ----
@@ -1450,21 +1659,21 @@ int main(int argc, char **argv) {{
         ASSERT(g_safe_active == 1 && g_cv_10bit == 1);
         vfs_del(CV_10BIT_FILE);
 
-        // With auto_canvas=off: LOWMEM refuses CANVAS LOWMEM without auto-netpool, Classic fallback, or scan-only
+        // With auto_canvas=off: LOWMEM refuses CANVAS LOWMEM without auto-netpool, classic-.auto memo, or scan-only
         reset_launch(k_traces[t00341].dm, k_traces[t00341].low, k_traces[t00341].tid, 1);
         replay_trace_idx(t00341);
         run_frame120_flow();
         ASSERT(g_safe_active == 0 && g_canvas_mode == 1 && g_np_started_once == 0 && g_sim_scan_only_starts == 0);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA00341.auto") == NULL);
 
-        // Replay all 109/109 real_traces.json boots under BOTH auto_canvas=off AND auto_canvas=on:
-        // verify 109/109 succeed with zero new game allocation failures, non-classic titles have identical layout,
-        // and cv_classic_title has >= free DirectMemory during boot + clean ladder outcome at frame 120!
+        // Replay all 109/109 real_traces.json boots under BOTH auto_canvas=off AND auto_canvas=on (np_mode == 0):
+        // verify 109/109 have IDENTICAL boot memory layout (including CUSA13323 & CUSA10249 via F1!),
+        // zero new game allocation failures, and clean ladder outcome at frame 120!
         ASSERT(k_ntraces >= 109);
         for (int i = 0; i < k_ntraces; i++) {{
             vfs_clear();
             vfs_put(AUTO_CANVAS_FILE, "off\\n");
             reset_launch(k_traces[i].dm, k_traces[i].low, k_traces[i].tid, 0);
-            int was_cls = cv_classic_title();
             replay_trace_idx(i);
             uint32_t fail_off = g_dbg_alloc_fail;
             size_t dm64_off = dm_avail(0x10000u), dm2m_off = dm_avail(0x200000u);
@@ -1472,20 +1681,17 @@ int main(int argc, char **argv) {{
 
             vfs_clear();
             reset_launch(k_traces[i].dm, k_traces[i].low, k_traces[i].tid, 0);
-            ASSERT(g_canvas_mode == 1); // Every title starts on the canvas ladder from Step 1!
+            ASSERT(g_canvas_mode == cm_off);
             replay_trace_idx(i);
-            ASSERT(g_dbg_alloc_fail == fail_off);
-            ASSERT(dm_avail(0x10000u) >= dm64_off && dm_avail(0x200000u) >= dm2m_off);
-            if (!was_cls) {{
-                ASSERT(g_canvas_mode == cm_off && g_shave_n == sh_off);
-                ASSERT(dm_avail(0x10000u) == dm64_off && dm_avail(0x200000u) == dm2m_off);
-            }}
+            ASSERT(g_dbg_alloc_fail == fail_off && g_shave_n == sh_off);
+            ASSERT(dm_avail(0x10000u) == dm64_off && dm_avail(0x200000u) == dm2m_off);
             run_frame120_flow();
             ASSERT(strstr(g_lg_history, "LADDER step ") != NULL);
-            if (!g_safe_active) ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0);
+            if (!g_safe_active && g_mbuf_state != 1)
+                ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0);
         }}
         host_io_reset_test();
-        printf("STEP7 OK: auto_canvas=off kill-switch, manual flags, and %d/%d real_traces.json verified\\n",
+        printf("STEP7 OK: auto_canvas=off kill-switch, manual flags, and %d/%d real_traces.json bit-exact boot layout verified\\n",
                k_ntraces, k_ntraces);
     }}
     return 0;
@@ -1517,7 +1723,7 @@ int main(int argc, char **argv) {{
     assert any("LADDER step 5 (native_60fps):" in t and "DM free 64K=0x" in t for _, t in pr["text"]), pr["text"]
 
     slog_c13323 = (slog_dir / "scan-CUSA13323.txt").read_text(encoding="utf-8")
-    assert "LADDER step 4 (classic_236):" in slog_c13323 and "CANVAS" in slog_c13323, slog_c13323
+    assert "LADDER step 4 (classic_236):" in slog_c13323 and "classic 2.36 from plugin_load" in slog_c13323, slog_c13323
     pr_c13323 = PR.parse(prof_dir / "profile-CUSA13323-01.00.bin")
     assert any("LADDER step 4 (classic_236):" in t for _, t in pr_c13323["text"]), pr_c13323["text"]
     return out
@@ -1527,7 +1733,7 @@ def build_scanonly_harness(tmpdir: pathlib.Path) -> str:
     """Compile the real gv.c + pm4scan.c + gvcal.c + gvwide.c + profile.c + scanlog.c + vnotify.c on the host
     and verify:
       (a) Stay-on-canvas when game vectors are not found (gv_mvfg_target returns 0 -> own pixel-flow net);
-      (b) gv_switch_to_classic cleanly resets canvas scanner flags for Step 4;
+      (b) probe_start_dump (gv.c:3068) is gated strictly on g_scan_only (bit-exact when g_scan_only == 0);
       (c) Step 5 scan-only mode: 0-byte DirectMemory, 3-round profile capture, and stop after 2 game scans.
     """
     inc = tmpdir / "inc"
@@ -1772,9 +1978,7 @@ int main(int argc, char **argv) {
     uint32_t tdesc[8]; uint64_t taddr = 0; uint32_t tbytes = 0, tgen = 0; float tscale = 0.0f;
     ASSERT(g_scan_done == 1 && gv_mvfg_target(tdesc, &taddr, &tbytes, &tgen, &tscale) == 0);
 
-    // (b) Verify gv_switch_to_classic resets canvas scanner state cleanly and arms Classic gv for Step 4
-    ASSERT(gv_switch_to_classic(forbid_alloc) == 1 && gv_armed() == 1);
-    ASSERT(g_probe == 0 && g_mvfg == 0 && g_gvscan == 0 && g_scan_done == 0);
+    // (b) Verify probe_start_dump (gv.c:3068) is gated strictly on g_scan_only (0 alloc calls in scan-only)
     g_gv_alloc_calls = 0;
 
     // (c) Verify Step 5 scan-only mode: 0-byte DirectMemory, 3-round profile, stops after 2 game scans

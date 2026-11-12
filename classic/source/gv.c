@@ -1204,6 +1204,17 @@ static int scan_load(void)
     return 1;
 }
 
+static void gvs_init_walk(int notify)
+{
+    if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
+        g_gvwc.walk_ms = GVS_WALK_MS;
+        pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
+        pm4_resume_policy_x(&R.rs, 1u, 1u, 1u);   // work-notify: call-anchored resume, weak pass match, fine clock
+        pm4_resume_policy_j(&R.rs, 1u);           // round 2: jump resume (drift-proof, one-entry frames)
+        if (notify) vn_event(VN_SEARCH, 0, 0);    // round 2: the 'searching' notification when the gv_scan search starts
+    }
+}
+
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
@@ -1256,13 +1267,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
-    if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
-        g_gvwc.walk_ms = GVS_WALK_MS;
-        pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
-        pm4_resume_policy_x(&R.rs, 1u, 1u, 1u);   // work-notify: call-anchored resume, weak pass match, fine clock
-        pm4_resume_policy_j(&R.rs, 1u);           // round 2: jump resume (drift-proof, one-entry frames)
-        vn_event(VN_SEARCH, 0, 0);                // round 2: the 'searching' notification when the gv_scan search starts
-    }
+    gvs_init_walk(1);
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     prof_set_readable(prof_rd);   // profile copies (IO thread): their own VirtualQuery cache
     g_pd_split = split;
@@ -3065,7 +3070,6 @@ static void probe_drain(uint64_t now)
 
 static void probe_start_dump(uint64_t now)
 {
-    if (g_scan_only || !g_gpu_) return;
     if (P.active) { lg("GVP dump already running\n"); return; }
     if (!S.cfg.depth_on) { lg("GVP dump: no depth target yet (wait for the 'GVP depth target' line, then trigger again)\n"); return; }
     if (g_mv) {
@@ -3179,7 +3183,7 @@ static void probe_tick(void)
            "(%.0f dw) | SubmitAndFlipForWorkload %.2f (%.0f dw) | VideoOutSubmitFlip %u\n", fr, c[0] / nf, w[0] / nf, c[1] / nf,
            w[1] / nf, c[2] / nf, w[2] / nf, c[3] / nf, w[3] / nf, c[4]);
     }
-    if (now - P.t_trig > 250000u) {
+    if (!g_scan_only && now - P.t_trig > 250000u) {
         P.t_trig = now;
         int fd = sceKernelOpen(PD_TRIGGER, 0, 0);
         if (fd >= 0) {
@@ -4262,16 +4266,6 @@ void gv_probe_idle(int idle)
     lg("GVP frame-generator scans %s\n", idle ? "paused: the canvas does not run (FG off or canvas stopped)" : "resumed");
 }
 
-int gv_switch_to_classic(void *(*alloc)(size_t, size_t, int))
-{
-    g_probe = 0; g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
-    g_mvfg = 0; g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0;
-    g_zfg = 0; g_gvscan = 0; g_scan_only = 0;
-    g_probe_idle = 0; g_scan_blocked = 0; g_scan_done = 0;
-    g_armed = 0; g_started = 0; g_live = 0;
-    return gv_load(alloc);
-}
-
 int gv_scan_only_on(void) { return g_scan_only == 1; }
 
 void gv_scan_only_start(void)
@@ -4290,9 +4284,7 @@ void gv_scan_only_start(void)
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
     R.pf.budget_us = GVS_WALK_MS * 1000u; R.pf.max_dwords = 8u << 20;
-    g_gvwc.walk_ms = GVS_WALK_MS;
-    R.rs.max_pieces = GVS_PIECES; R.rs.gap = GVS_GAP;
-    R.rs.xcall = 1u; R.rs.weak = 1u; R.rs.fine = 1u; R.rs.jump = 1u;
+    gvs_init_walk(0);
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     prof_set_readable(prof_rd);
     g_probe = 1; g_armed = 1; g_started = 1;
