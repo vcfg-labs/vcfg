@@ -417,6 +417,9 @@ static uint8_t *cv_initialized_pool;
 static void *cv_initialized_flex;
 static volatile uint32_t *cv_label;
 static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
+/* LOOP line (loop_probe.h): submit time of the canvas frame cv_lp_sub_seq, and the last window's canvas GPU time */
+static volatile uint64_t cv_lp_sub_t;
+static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
 static uint32_t cv_last_dt, cv_last_handle;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
@@ -1387,6 +1390,7 @@ static void canvas_harvest(void)
     double scale = (double)cv_rate * cv_samples;
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
+    __atomic_store_n(&cv_lp_canvas_us, (uint32_t)(total * 1000.0), __ATOMIC_RELAXED);
     lg("PASSES ms: mode %s canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u pool %s gpu_busy_skips %u\n",
        canvas_mode_name(), total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
        (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies,
@@ -1904,6 +1908,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (!c2mode) cv_c2_warm = 0u;
 #endif
     cv_cpu = sceKernelGetProcessTime();
+    __atomic_store_n(&cv_lp_sub_t, cv_cpu, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv_lp_sub_seq, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
     *out = start;
     return (uint32_t)(p - start);

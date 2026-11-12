@@ -1795,6 +1795,8 @@ static int post_mid_only(void)
 
 #define CV_HAVE_G_LOG 1
 #include "canvas_live.h"
+#include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
+static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
 // One 1080p scanout (2 MB aligned) + pool (64 KB aligned) + control + base must fit the canvas boot reserve.
 _Static_assert(0x800000u + ((CV_POOL_BYTES + 0xFFFFu) & ~0xFFFFu) + CV_CTL_BYTES + GPU_SZ <= CV_BOOT_RESERVE,
@@ -4913,6 +4915,17 @@ static void *mon_thread(void *arg)
             if (woke_vb) cc_mon_vblank_latency(vs.processTime);
         }
         __atomic_store_n(&g_cur_pending_flips, (uint32_t)(fs.flipPendingNum > 0 ? fs.flipPendingNum : 0), __ATOMIC_RELEASE);
+        {   // LOOP: canvas frame finished on the GPU (seen within one monitor period)
+            static uint32_t lp_seen;
+            uint32_t sq = __atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE);
+            volatile uint32_t *lb = cv_label;
+            if (sq && sq != lp_seen && lb && *lb == sq) {
+                uint64_t st = __atomic_load_n(&cv_lp_sub_t, __ATOMIC_RELAXED);
+                lp_seen = sq;
+                if (__atomic_load_n(&cv_lp_sub_seq, __ATOMIC_ACQUIRE) == sq)
+                    lp_on_done(&g_lp, st, sceKernelGetProcessTime(), __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
+            }
+        }
         __atomic_store_n(&g_cur_gcq, (uint32_t)(fs.gcQueueNum > 0 ? fs.gcQueueNum : 0), __ATOMIC_RELEASE);
         if (fs.flipPendingNum > pend_max) pend_max = fs.flipPendingNum;
         if (fs.gcQueueNum > gcq_max) gcq_max = fs.gcQueueNum;
@@ -4985,6 +4998,8 @@ static void *mon_thread(void *arg)
                 ft_mid_nv = 0;
             }
             if (fs.currentBuffer >= 0 && !IS_MID(fs.currentBuffer)) g_last_real_buf = fs.currentBuffer;
+            if (fs.currentBuffer >= 0 && IS_MID(fs.currentBuffer) && (last_buf < 0 || !IS_MID(last_buf) || fs.currentBuffer != last_buf))
+                lp_on_mid(&g_lp, fs.processTime);   // LOOP: a generated frame came on screen
             last_count = fs.count;
             last_t = fs.processTime;
             last_buf = fs.currentBuffer;
@@ -5065,6 +5080,12 @@ static void *mon_thread(void *arg)
             }
             vq_report();
             cc_window_log(vs.processTime - win_t);
+            if (g_lp.frames || g_lp.drops) {   // LOOP line, same 2 s window as CADENCE
+                char lpb[384];
+                lp_format(lpb, sizeof(lpb), &g_lp, __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
+                lgd("%s", lpb);
+                lp_window_reset(&g_lp);
+            }
             {
                 static uint32_t stall_last_flips = 0, stall_win_cnt = 0;
                 uint32_t cur_flips = g_flips + g_vo_submit_flips;
