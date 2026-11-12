@@ -524,6 +524,19 @@ static struct {
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
     int seeded;                                              // the target came from gvcache (IO thread writes)
 } Z;
+static inline uint32_t z_write_begin(void)
+{
+    uint32_t g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+    for (;;) {
+        while (g & 1u) g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+        if (__atomic_compare_exchange_n(&Z.gen, &g, g + 1u, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return g + 1u;
+    }
+}
+static inline void z_write_end(uint32_t odd_g)
+{
+    __atomic_store_n(&Z.gen, odd_g + 1u, __ATOMIC_RELEASE);
+}
 // mv_fg: the frame generator uses the game's motion vectors (gv_mvfg_target) for the titles /data/bb_probe/mv_fg lists
 // (or '*'); it also arms depth_fg (the middle flow needs the depth). The scanner collects the 16_16 candidates
 // (mv_collect) and caches the best FLOAT one of display size; the decode comes from the title's measured profile.
@@ -677,6 +690,7 @@ static int vc_retry_ready(uint64_t now)
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.d = V.c_d; V.addr = V.c_addr; V.w = V.c_w; V.h = V.c_h; V.scale = V.c_scale;
     V.wide = V.c_wide; V.hyp = V.c_hyp; V.nhyp = V.c_nhyp; V.dec = V.c_dec;
+    V.mem_addr = 0; V.mem_frames = 0; V.mem_good = 0;
     V.seeded = 0; V.ok = 1;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.found++; V.want_scan = 0; g_mvfg_only_banned = 0;
@@ -1499,9 +1513,11 @@ static void frame_begin(void)
     // work-notify: gv_scan pieces stay at 5 ms (the prefix is one submit call long with the call-anchored resume; no
     // '5 ms + 6 us per event' and no 10 ms after a stuck scan any more)
     if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;
-    if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED))
-        R.pf.budget_us = g_cam_only_scan ? GVS_CAM_WALK_US :
-                         (!g_gvscan && g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : GVS_SEARCH_WALK_US);
+    if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
+        if (g_cam_only_scan) R.pf.budget_us = GVS_CAM_WALK_US;
+        else if (!__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED))
+            R.pf.budget_us = !g_gvscan && g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : GVS_SEARCH_WALK_US;
+    }
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
     R.pf.cam_on = (uint32_t)gvcam_active();
@@ -1852,7 +1868,8 @@ static void gv_frame_end_walk(void)
                     R.scan_pieces++;
                     R.scan_us_sum += R.pf.us;
                     if (R.pf.us > R.scan_us_max) R.scan_us_max = R.pf.us;
-                    if (R.rs.active && !g_scan_only && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) &&
+                    if (R.rs.active && !g_scan_only && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) &&
+                        !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) &&
                         R.rs.pieces >= PM4_RS_PIECES_MAX - 1u && R.scan_pieces < GVS_SEARCH_MAX_PIECES)
                         R.rs.pieces = PM4_RS_PIECES_MAX - 2u;
                 }
@@ -2582,7 +2599,8 @@ static int mvfg_pick_wide(uint64_t now)
             const mv_cand_t *x = &g_mvc[u];
             if (x->base == g_mvw_unk_addr) b = u;
             else if (g_mvw_unk_n < GVW_UNK_MAX && now >= g_mvw_unk_next) {
-                uint64_t unk_gap = __atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) ? GVW_UNK_GAP_US : GVS_SEARCH_UNK_GAP_US;
+                uint64_t unk_gap = (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) ||
+                                    __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)) ? GVW_UNK_GAP_US : GVS_SEARCH_UNK_GAP_US;
                 g_mvw_unk_addr = x->base; g_mvw_unk_n++; g_mvw_unk_next = now + unk_gap;
                 lg("GVW writer unknown (T#-only, sampled late) %010llx 16_16 %s %ux%u, score %d: to the canvas check "
                    "(trial %u of %u this session; no known-writer candidate with score >= %d)\n", (unsigned long long)x->base,
@@ -3119,11 +3137,12 @@ static void probe_scan(void)
         // depth_fg: after a pause / menu / map the walker often sees only the flip; the depth target found before is
         // re-armed from the cache (the canvas plausibility check drops it again if it is wrong)
         if (g_zfg && !__atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && ZC.ok) {
-            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            uint32_t zg = z_write_begin();
             Z.d = ZC.d; Z.addr = ZC.addr; Z.w = ZC.w; Z.h = ZC.h; Z.zrev = ZC.zrev; Z.seeded = 0;
+            Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
             __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-            Z.found++; Z.want_scan = 0; ZC.reuse++;
+            z_write_end(zg);
+            Z.found++; __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE); ZC.reuse++;
             lg("GVZ depth target re-armed from the cache (not in this frame): %010llx %ux%u pitch %u tile %u, %s Z, "
                "seen in scan %u (found %u, lost %u, cache uses %u)\n", (unsigned long long)ZC.addr, ZC.w, ZC.h, ZC.d.pitch,
                ZC.d.tile, ZC.zrev ? "reversed" : "normal", ZC.scan, Z.found, Z.lost, ZC.reuse);
@@ -3155,13 +3174,14 @@ static void probe_scan(void)
         int same = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
                    Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
         if (!same) {
-            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            uint32_t zg = z_write_begin();
             Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0;
+            Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
             __atomic_store_n(&Z.ok, ok, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+            z_write_end(zg);
             Z.found++;
         }
-        Z.want_scan = 0;
+        __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
         if (ok) { ZC.d = S.zcap; ZC.addr = z->base; ZC.w = z->w; ZC.h = z->h; ZC.zrev = S.zrev; ZC.scan = P.scans; ZC.ok = 1; }
         lg("GVZ depth target %s: %010llx %s %ux%u pitch %u tile %u, %s Z, ok %d (found %u, lost %u)\n",
            same ? "confirmed" : "cached", (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h,
@@ -3307,7 +3327,9 @@ static void probe_start_dump(uint64_t now)
 // otherwise 2 s (10 s after a dropped target), doubling after ZFG_EMPTY_FAST empty scans, at most ZFG_EMPTY_MAX_US
 static uint64_t probe_pause_us(int want)
 {
-    int fast_search = g_mvsearch && !g_scan_only && !g_cam_only_scan && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
+    int fast_search = g_mvsearch && !g_scan_only && !g_cam_only_scan &&
+                      !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) &&
+                      !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
     uint64_t every = fast_search ? (want ? GVS_SEARCH_RESCAN_US : GVS_SEARCH_BASE_US)
                                  : (want ? ZFG_RESCAN_US : 2000000u);
     if (P.empty <= ZFG_EMPTY_FAST) return every;
@@ -3349,7 +3371,8 @@ static void probe_tick(void)
             else if (Z.ok && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
             else if (P.empty < 64u) {
                 P.empty++;
-                int want = Z.want_scan || (g_mvfg && V.want_scan);
+                int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) ||
+                           (g_mvfg && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && V.want_scan);
                 if (P.empty > ZFG_EMPTY_FAST && P.empty <= ZFG_EMPTY_FAST + 3u)   // while the pause grows
                     lg("GVP no %s target in %u scans: next scan in %u s\n", !Z.ok ? "depth" : "velocity", P.empty,
                        (unsigned)(probe_pause_us(want) / 1000000u));
@@ -3362,9 +3385,11 @@ static void probe_tick(void)
         // diagnostics: a table every 10 s. depth_fg alone: scan until a target is found (every 2 s, then the doubling
         // pause of probe_pause_us), then only on request (invalid depth, at most every 10 s) or every 120 s (one full
         // walk of a frame, ~7-10 ms CPU). mv_fg: the same until the velocity target is cached too
-        int want = Z.want_scan || (g_mvfg && V.want_scan);
+        int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) ||
+                   (g_mvfg && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && V.want_scan);
         uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US : g_cam_only_scan ? GVS_CAM_ONLY_US
-                       : (!Z.ok || (g_mvfg && !V.ok && !g_mvw_gaveup)) ? probe_pause_us(want) : ZFG_REFRESH_US;
+                       : (!Z.ok || (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
+                       ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
     }
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && now - P.t_stat > 4000000u) {
@@ -3745,9 +3770,15 @@ static void gvc_unreadable(uint64_t now, int depth)
     uint32_t *nu = depth ? &GC.z_unread : &GC.v_unread;
     if (depth) {
         if (!__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || !Z.seeded) return;
+#ifdef PD_SLOTS
+        uint32_t zg = z_write_begin();
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
+        z_write_end(zg);
+#else
         __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
         __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+#endif
         GC.z_retry = now + GVC_RETRY_US;
     } else {
         if (!__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) || !V.seeded) return;
@@ -3782,6 +3813,9 @@ static void gvc_seed_v(void)
         memset(&V.dec, 0, sizeof(V.dec));
         V.dec.ax = GC.v.dx[0]; V.dec.ay = GC.v.dx[1]; V.dec.bx = GC.v.dx[2]; V.dec.by = GC.v.dx[3];
         memcpy(V.dec.name, GC.v.dname, sizeof(V.dec.name) - 1u);
+#ifdef PD_SLOTS
+        V.mem_addr = 0; V.mem_frames = 0; V.mem_good = 0;
+#endif
         V.seeded = 1; V.ok = 1;
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         gvc_v_seeded_ok(GC.v_f0);
@@ -3797,7 +3831,11 @@ static void gvc_seed_v(void)
         return;
     }
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = scale; V.wide = 0; V.seeded = 1; V.ok = 1;
+    V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = scale; V.wide = 0;
+#ifdef PD_SLOTS
+    V.mem_addr = 0; V.mem_frames = 0; V.mem_good = 0;
+#endif
+    V.seeded = 1; V.ok = 1;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     gvc_v_seeded_ok(GC.v_f0);
     V.found++; V.want_scan = 0;
@@ -3814,11 +3852,19 @@ static void gvc_seed_z(void)
     pm4_desc_t d;
     memset(&d, 0, sizeof(d));
     d.depth = 1; d.fmt = GC.z.fmt; d.num = GC.z.num; d.pitch = GC.z.pitch; d.alloc_h = GC.z.alloch; d.tile = GC.z.tile;
+#ifdef PD_SLOTS
+    uint32_t zg = z_write_begin();
+    Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1;
+    Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
+    __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
+    z_write_end(zg);
+#else
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1;
     __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-    Z.found++; Z.want_scan = 0;
+#endif
+    Z.found++; __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
     GC.zgen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE); GC.zgood0 = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE); GC.zconf = 0;
     GC.zgame0 = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE);
     lg("GVM target seeded from gvcache: depth %010llx %s %ux%u pitch %u allocH %u tile %u, %s Z (title %s ver %s, "
@@ -3979,19 +4025,21 @@ static void gvs_finish_scan_stop(const char *why)
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    uint32_t zg = z_write_begin();
     __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
+    z_write_end(zg);
     ZC.ok = 0;
     lg("GVS gv_scan: the search is over (%s): no scans, no game depth or vectors for the rest of this session\n", why);
 }
 
 static void gvs_cam_giveup(uint64_t now, const char *why)
 {
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+    if (g_mvsearch) pm4_resume_policy(&R.rs, PM4_RS_PIECES, PM4_RS_GAP);
+    __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (cam_searching_now()) {
-        while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-        if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
-        __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
         g_cam_only_scan = 1;
         g_cam_only_t_last = now;
         g_cam_only_us = 0;
@@ -4001,8 +4049,12 @@ static void gvs_cam_giveup(uint64_t now, const char *why)
         gvw_note("CAM-ONLY after velocity give-up: scan every 2.5 s while cam_cb searches\n");
         return;
     }
-    if (g_gvscan && !(g_camcb && GCAM.trusted_any))
+    if (g_gvscan && !(g_camcb && GCAM.trusted_any)) {
         gvs_finish_scan_stop(why);
+        return;
+    }
+    if (Z.ok && !P.t_scan) P.t_scan = now;
+    lg("GVS velocity search ended (%s): slow depth refresh mode\n", why);
 }
 
 static void gvs_cam_only_tick(uint64_t now)
@@ -4028,7 +4080,9 @@ static void gvs_cam_only_tick(uint64_t now)
         } else {
             while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
             if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+            if (g_mvsearch) pm4_resume_policy(&R.rs, PM4_RS_PIECES, PM4_RS_GAP);
             __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+            if (Z.ok && !P.t_scan) P.t_scan = now;
         }
     }
 }
@@ -4052,6 +4106,11 @@ static int mv_confirmed_holding(void)
 static int cam_confirmed_holding(void)
 {
     if (!g_camcb || !GCAM.trusted_any) return 0;
+    if (g_zfg && !g_scan_done) {
+        uint32_t zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+        if ((zg & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
+        if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
+    }
     return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
 }
 
@@ -4067,6 +4126,8 @@ static void searchmode_set_locked(int locked)
         while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
         __atomic_store_n(&g_search_locked, 1, __ATOMIC_RELEASE);
         if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+        R.begun = 0; R.mode = 0; R.incomplete = 0; R.val = 0;
+        if (g_pd_cur >= 0) { __atomic_store_n(&g_pd[g_pd_cur].st, 0, __ATOMIC_RELEASE); g_pd_cur = -1; }
         pm4_defer_reset(&R.dq);
         g_late.state = 0;
         __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE);
@@ -4090,6 +4151,7 @@ static void searchmode_set_locked(int locked)
         gvs_prof_flush();
         return;
     }
+    int mv_done = __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     __atomic_store_n(&g_search_locked, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GPS[0].st, 0, __ATOMIC_RELEASE);
@@ -4097,9 +4159,9 @@ static void searchmode_set_locked(int locked)
     __atomic_store_n(&GCS[0].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GCS[1].st, 0, __ATOMIC_RELEASE);
     if (!g_scan_only && g_mvsearch)
-        pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+        pm4_resume_policy(&R.rs, mv_done ? PM4_RS_PIECES : PM4_RS_PIECES_MAX, mv_done ? PM4_RS_GAP : GVS_SEARCH_GAP);
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
-    P.t_scan = 0;
+    if (!mv_done && !__atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE)) P.t_scan = 0;
     P.empty = 0;
     g_scan_t_last = sceKernelGetProcessTime();
     lg("GVS LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)\n");
@@ -4120,7 +4182,7 @@ static void searchmode_tick(uint64_t now)
         gv_mvfg_invalid();
 #endif
     }
-    if (cur && g_zfg && Z.ok && !Z.seeded && Z.mem_addr == Z.addr && !Z.mem_good)
+    if (cur && g_zfg && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !Z.seeded && Z.mem_addr == Z.addr && !Z.mem_good)
         gv_zfg_invalid();
     int want = !P.active && (mv_confirmed_holding() || cam_confirmed_holding());
     if (want && !cur) searchmode_set_locked(1);
@@ -4146,8 +4208,10 @@ void gv_io_tick(void)
             }
             if (!locked || P.active) probe_tick();
         }
-        // motion pairs (gvpairs.h): probes, PAIR records; never in scan-only, cam-only or LOCKED
-        if (g_live && !g_scan_only && !g_cam_only_scan && !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) gvp_tick(io_now);
+        // motion pairs (gvpairs.h): probes, PAIR records; never in scan-only, cam-only, post-giveup or LOCKED
+        if (g_live && !g_scan_only && !g_cam_only_scan && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE))
+            gvp_tick(io_now);
         // cam_cb: inert in scan-only (gvcam_active() = 0); when LOCKED, runs only while freeing GVCAM memory
         if (g_live && g_camcb && (!__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) ||
             ((g_gcm || g_gcg) && (GCAM.trusted_any || g_scan_done || g_scan_only || __atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE)))))
@@ -4378,16 +4442,27 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     return 1;
 }
 
-// the canvas saw invalid depth for a while: drop the target and scan again (IO thread, at most every 10 s)
+// the canvas / IO thread saw invalid depth: atomically drop the target and schedule rescan (at most every 10 s)
 void gv_zfg_invalid(void)
 {
-    if (!g_zfg || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
-    if (Z.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
-    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.lost++;
-    __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
-    Z.want_scan = 1;
-    lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", Z.lost);
+    if (!g_zfg) return;
+    uint32_t g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+    for (;;) {
+        while (g & 1u) g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
+        if (__atomic_compare_exchange_n(&Z.gen, &g, g + 1u, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    if (!__atomic_exchange_n(&Z.ok, 0, __ATOMIC_ACQ_REL)) {
+        z_write_end(g + 1u);
+        return;
+    }
+    int seeded = Z.seeded;
+    uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+    z_write_end(g + 1u);
+    if (seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
+    lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", lost);
 }
 
 // ---- mv_fg: the canvas reads the game's motion vectors (submit thread) ----
@@ -4496,11 +4571,16 @@ static void gvs_verdict_flush(const char *kind, const char *detail)
 }
 static void gvs_cost(uint64_t now)
 {
-    uint64_t search = g_gvscan ? g_scan_act_us : g_sum_t_game0 && now > g_sum_t_game0 ? now - g_sum_t_game0 : 0;
+#ifdef GVCAM_MAX_CAND
+    int bounded = g_gvscan || (g_mvsearch && g_mvfg);
+#else
+    int bounded = g_gvscan;
+#endif
+    uint64_t search = bounded ? g_scan_act_us : (g_sum_t_game0 && now > g_sum_t_game0 ? now - g_sum_t_game0 : 0);
     char sb[GVW_NOTE_LEN];
     snprintf(sb, sizeof(sb), "SUMMARY cost: search %.0f s, walk CPU %.2f s (%.2f s untrusted), scans %u (game %u), depth %s, "
              "16_16 seen %u, tried %u", gvs_s(search), gvs_s(__atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)),
-             gvs_s(g_gvscan ? g_scan_cpu_us : __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)), P.scans,
+             gvs_s(bounded ? g_scan_cpu_us : __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED)), P.scans,
              __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE), Z.ok || ZC.ok ? "yes" : "no", g_sum_cmax, g_sum_n);
     gvw_note("%s\n", sb);
     gvs_prof_line(sb);
@@ -4582,7 +4662,12 @@ static void gvs_tick(uint64_t now)
     const char *why = NULL;
     char wb[96];
     uint32_t vk = VN_NONE_DEC;   // notify: the give-up reason
-    if (g_gvscan && !g_scan_done) {
+#ifdef GVCAM_MAX_CAND
+    int bound_on = (g_gvscan || (g_mvsearch && g_mvfg)) && !g_scan_done && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE);
+#else
+    int bound_on = g_gvscan && !g_scan_done;
+#endif
+    if (bound_on) {
         int tnow = gvs_trusted_now();
         uint64_t dt = g_scan_t_last && now > g_scan_t_last ? now - g_scan_t_last : 0;
         uint64_t w = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
@@ -4875,6 +4960,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_verdict_req = 0; g_zero_cand_scans = 0; g_gvc_game_n = 0;
     g_scan_walk_us = 0; g_scan_act_us = 0; g_scan_t_last = 0; g_scan_t_status = 0;
     g_scan_cpu_us = 0; g_scan_walk_seen = 0; g_sum_t_game0 = 0; g_sum_t_trust = 0;
+    g_scan_min = 8u; g_scan_cpu_ms = 15000u;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0;
     g_mvw_ndead = 0; g_mvw_gaveup = 0; g_mv_cvoff = 0;
