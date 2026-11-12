@@ -94,6 +94,12 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->tables_us = 0; f->mem_calls = f->mem_q = f->mem_gap = f->mem_us = 0;
     memset(f->seen_tbl, 0, sizeof(f->seen_tbl));
     f->ord_n = 0;
+    f->ncam_cb = 0; f->ncam_z = 0; f->ncam_tbl = 0; f->watch_done = 0;
+    for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
+        f->cam_watch[w].found = 0;
+        f->cam_watch[w].resolved_base = 0;
+        f->cam_watch[w].resolved_bytes = 0;
+    }
 }
 
 // jump resume: continue here (dword `at` of the current entry) with the counters of the stop point
@@ -439,42 +445,251 @@ static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb)
     return 0;
 }
 
+// 4-dword V# constant buffer check (64..4096 B). Rejects ADD_TID_ENABLE (bit 23 of w[3]) ONLY;
+// bit 29 (MTYPE, set by GNM in e.g. 0x20077fac) is NOT filtered.
+static int pm4_vsharp_cb(const uint32_t *w, uint64_t *base_out, uint32_t *bytes_out)
+{
+    if ((w[3] >> 30) != 0u) return 0;
+    uint32_t dfmt = (w[3] >> 15) & 0xFu;
+    if (dfmt == 0u || dfmt == 15u) return 0;
+    if ((w[3] >> 23) & 1u) return 0;
+    if ((w[1] >> 30) != 0u) return 0;
+    for (int c = 0; c < 4; c++) {
+        uint32_t sel = (w[3] >> (3 * c)) & 7u;
+        if (sel == 2u || sel == 3u) return 0;
+    }
+    uint64_t base = ((uint64_t)(w[1] & 0xFFFFu) << 32) | (uint64_t)(w[0] & ~3u);
+    uint32_t stride = (w[1] >> 16) & 0x3FFFu;
+    uint64_t bytes = (uint64_t)w[2] * (stride ? (uint64_t)stride : 1ull);
+    if (bytes < 64ull || bytes > 4096ull || base < 0x100000ull || base >= (1ull << 47)) return 0;
+    *base_out = base;
+    *bytes_out = (uint32_t)bytes;
+    return 1;
+}
+
+static int cam_zslot_for(pm4_frame_t *f, uint64_t zbase)
+{
+    if (!zbase) return -1;
+    for (uint32_t i = 0; i < f->ncam_z; i++)
+        if (f->cam_z_base[i] == zbase) return (int)i;
+    if (f->ncam_z >= PM4_CAM_ZSLOTS) return -1;
+    uint32_t s = f->ncam_z++;
+    f->cam_z_base[s] = zbase;
+    return (int)s;
+}
+
+static void cam_touch_slot(pm4_frame_t *f, uint32_t idx, uint32_t stage_flag, int zslot, uint32_t ev_id)
+{
+    if (idx >= f->ncam_cb) return;
+    pm4_cam_cb_t *c = &f->cam_cb[idx];
+    c->flags |= stage_flag;
+    if (c->last_ev == ev_id) return;
+    c->last_ev = ev_id;
+    if (stage_flag == PM4_CAMF_CS) {
+        c->cs_disps++;
+    } else if (zslot >= 0 && zslot < PM4_CAM_ZSLOTS) {
+        if (c->zd_by_z[zslot] < 0xFFFFu) c->zd_by_z[zslot]++;
+        c->zd_total++;
+    }
+}
+
+static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t kind_flag,
+                         uint8_t stage, uint8_t ud_slot, uint16_t tbl_dw, int zslot, uint32_t ev_id)
+{
+    uint32_t stage_flag = (stage == 0u) ? PM4_CAMF_VS : (stage == 1u) ? PM4_CAMF_PS : PM4_CAMF_CS;
+    for (uint32_t i = 0; i < f->ncam_cb; i++) {
+        if (f->cam_cb[i].base == base && (f->cam_cb[i].flags & kind_flag)) {
+            if (bytes > f->cam_cb[i].bytes && bytes <= 4096u) f->cam_cb[i].bytes = bytes;
+            if (stage == 0u && f->cam_cb[i].stage != 0u) {
+                f->cam_cb[i].stage = 0u;
+                f->cam_cb[i].ud_slot = ud_slot;
+                f->cam_cb[i].tbl_dw = tbl_dw;
+            }
+            cam_touch_slot(f, i, stage_flag, zslot, ev_id);
+            return (int)i;
+        }
+    }
+    uint32_t idx = f->ncam_cb;
+    if (idx >= PM4_MAX_CAM_CB) {
+        // Evict an old 1-draw per-object CB so global/late CS TAA camera CBs are never starved
+        int evict = -1;
+        for (uint32_t i = 0; i < PM4_MAX_CAM_CB; i++) {
+            const pm4_cam_cb_t *c = &f->cam_cb[i];
+            if (c->zd_total <= 1u && c->cs_disps == 0u && f->draws > c->first_draw + 3u) {
+                evict = (int)i;
+                break;
+            }
+        }
+        if (evict < 0) return -1;
+        idx = (uint32_t)evict;
+        for (uint32_t m = 0; m < f->ncam_tbl; m++) f->cam_tbl_mask[m] &= ~(1ull << idx);
+    } else {
+        f->ncam_cb++;
+    }
+    pm4_cam_cb_t *c = &f->cam_cb[idx];
+    memset(c, 0, sizeof(*c));
+    c->base = base;
+    c->bytes = bytes;
+    c->flags = kind_flag | stage_flag;
+    c->stage = stage;
+    c->ud_slot = ud_slot;
+    c->tbl_dw = tbl_dw;
+    c->first_draw = f->draws;
+    cam_touch_slot(f, idx, stage_flag, zslot, ev_id);
+    return (int)idx;
+}
+
+static void cam_tbl_bind(pm4_frame_t *f, uint64_t tbl_ptr, int cb_idx)
+{
+    if (cb_idx < 0 || cb_idx >= 64) return;
+    for (uint32_t m = 0; m < f->ncam_tbl; m++) {
+        if (f->cam_tbl_ptr[m] == tbl_ptr) {
+            f->cam_tbl_mask[m] |= (1ull << cb_idx);
+            return;
+        }
+    }
+    if (f->ncam_tbl < PM4_CAM_TBL_CACHE) {
+        uint32_t m = f->ncam_tbl++;
+        f->cam_tbl_ptr[m] = tbl_ptr;
+        f->cam_tbl_mask[m] = (1ull << cb_idx);
+    }
+}
+
+static void cam_credit_tbl(pm4_frame_t *f, uint64_t tbl_ptr, uint8_t stage, int zslot, uint32_t ev_id)
+{
+    uint32_t stage_flag = (stage == 0u) ? PM4_CAMF_VS : (stage == 1u) ? PM4_CAMF_PS : PM4_CAMF_CS;
+    for (uint32_t m = 0; m < f->ncam_tbl; m++) {
+        if (f->cam_tbl_ptr[m] != tbl_ptr) continue;
+        uint64_t mask = f->cam_tbl_mask[m];
+        for (uint32_t idx = 0; mask && idx < f->ncam_cb; idx++) {
+            if (mask & (1ull << idx)) {
+                mask &= ~(1ull << idx);
+                cam_touch_slot(f, idx, stage_flag, zslot, ev_id);
+            }
+        }
+        return;
+    }
+}
+
+static void cam_watch_step(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
+{
+    for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
+        pm4_cam_watch_t *cw = &f->cam_watch[w];
+        if (cw->stage != stage || cw->found >= 1u) continue;
+        if (stage == 2u && f->draws < cw->min_draws) continue;
+        uint32_t s = cw->ud_slot;
+        if (cw->kind == 0u) {   // V# constant buffer
+            if (cw->tbl_dw == 0xFFFFu) {
+                if (s + 4u > 16u) continue;
+                uint64_t b = 0; uint32_t sz = 0;
+                if (pm4_vsharp_cb(ud + s, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes)) {
+                    cw->resolved_base = b; cw->resolved_bytes = sz; cw->found = 1u;
+                }
+            } else if (s + 2u <= 16u && f->readable) {
+                uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
+                if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
+                const uint32_t *vp = (const uint32_t *)(uintptr_t)(p + (uint64_t)cw->tbl_dw * 4u);
+                if (!f->readable(vp, 16u, f->user)) continue;
+                uint64_t b = 0; uint32_t sz = 0;
+                if (pm4_vsharp_cb(vp, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes)) {
+                    cw->resolved_base = b; cw->resolved_bytes = sz; cw->found = 1u;
+                }
+            }
+        } else {                // direct 2-dword SRT pointer
+            if (s + 2u > 16u || !f->readable) continue;
+            uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
+            uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 512u;
+            if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
+            if (f->readable((const void *)(uintptr_t)p, sz, f->user)) {
+                cw->resolved_base = p; cw->resolved_bytes = sz; cw->found = 1u;
+            }
+        }
+    }
+    if (f->watch_only && f->ncam_watch) {
+        int done = 1;
+        for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++)
+            if (!f->cam_watch[w].found) { done = 0; break; }
+        f->watch_done = done;
+    }
+}
+
 // 16 user-data dwords of a shader stage: inline T# (8 dwords) or a pointer (2 dwords) to a table of descriptors.
 // GNM puts small resource sets inline in user SGPRs and larger ones behind a pointer (Gnm::InputUsageSlot
 // kShaderInputUsageImmResource / kShaderInputUsagePtrResourceTable / ExtendedUserData). We do not know the shader's
 // input usage table, so both readings are tried; inside EUD tables, descriptors are 2-dword (8-byte) aligned because
 // 64-bit pointers occupy 2 dwords before 8-dword T# descriptors.
-static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t *t0p);
-static void scan_user_data(pm4_frame_t *f, const uint32_t *ud, int cs)
+static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, int zslot, uint64_t *t0p);
+static void scan_user_data(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, int zslot)
 {
     uint64_t t0 = 0;   // time of the first table this call reads (tables_us, the cost the budget mostly goes to)
-    scan_user_data_(f, ud, cs, &t0);
+    scan_user_data_(f, ud, stage, zslot, &t0);
     if (t0) { f->tables_us += (uint32_t)(f->clock(f->user) - t0); if (f->budget_fine) f->tbl_dirty = 1; }
 }
-static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t *t0p)
+static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, int zslot, uint64_t *t0p)
 {
 #define t0 (*t0p)
+    int cs = (stage == 2u);
+    int cam = f->cam_on && (zslot >= 0 || cs);
+    uint32_t ev_id = f->draws + f->dispatches;
     for (int i = 0; i + 8 <= 16; i++) tsharp_match(f, ud + i, cs);
+    if (cam) {
+        for (int i = 0; i + 4 <= 16; i++) {
+            uint64_t cb_base = 0; uint32_t cb_bytes = 0;
+            if (pm4_vsharp_cb(ud + i, &cb_base, &cb_bytes))
+                cam_record_cb(f, cb_base, cb_bytes, PM4_CAMF_VSHARP, stage, (uint8_t)i, 0xFFFFu, zslot, ev_id);
+        }
+    }
     for (int i = 0; i + 2 <= 16; i++) {
         uint64_t p = (uint64_t)ud[i] | ((uint64_t)ud[i + 1] << 32);
         if ((p & 3u) || p < 0x100000u || p >= (1ull << 47)) continue;
-        if (f->tables_read >= 4096 || tbl_seen(f, p)) continue;
+        if (f->tables_read >= 4096 || tbl_seen(f, p)) {
+            if (cam) cam_credit_tbl(f, p, stage, zslot, ev_id);
+            continue;
+        }
         const uint32_t *tb = (const uint32_t *)(uintptr_t)p;
         if (!t0 && f->clock) t0 = f->clock(f->user);
         uint32_t max_dw = readable_table_dwords(f, tb);
         if (!max_dw) continue;
         f->tables_read++;
         for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) tsharp_match(f, tb + j, cs);
+        if (cam) {
+            for (uint32_t j = 0; j + 4u <= max_dw; j += 2u) {
+                uint64_t cb_base = 0; uint32_t cb_bytes = 0;
+                if (pm4_vsharp_cb(tb + j, &cb_base, &cb_bytes)) {
+                    int cbi = cam_record_cb(f, cb_base, cb_bytes, PM4_CAMF_VSHARP, stage, (uint8_t)i, (uint16_t)j, zslot, ev_id);
+                    cam_tbl_bind(f, p, cbi);
+                }
+            }
+            if (max_dw >= 16u) {
+                uint32_t srt_sz = max_dw * 4u;
+                if (srt_sz > 2048u) srt_sz = 2048u;
+                int srti = cam_record_cb(f, p, srt_sz, PM4_CAMF_SRT, stage, (uint8_t)i, 0xFFFFu, zslot, ev_id);
+                cam_tbl_bind(f, p, srti);
+            }
+        }
         // Support 1 level of nested EUD -> ResourceTable pointer indirection in the first 16 EUD slots
         for (uint32_t j = 0; j + 2u <= max_dw && j < 32u; j += 2u) {
             uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
             if ((p2 & 7u) || p2 < 0x100000u || p2 >= (1ull << 47)) continue;
-            if (f->tables_read >= 4096 || tbl_seen(f, p2)) continue;
+            if (f->tables_read >= 4096 || tbl_seen(f, p2)) {
+                if (cam) cam_credit_tbl(f, p2, stage, zslot, ev_id);
+                continue;
+            }
             const uint32_t *tb2 = (const uint32_t *)(uintptr_t)p2;
             uint32_t max_dw2 = readable_table_dwords(f, tb2);
             if (!max_dw2) continue;
             f->tables_read++;
             for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) tsharp_match(f, tb2 + k, cs);
+            if (cam) {
+                for (uint32_t k = 0; k + 4u <= max_dw2; k += 2u) {
+                    uint64_t cb_base = 0; uint32_t cb_bytes = 0;
+                    if (pm4_vsharp_cb(tb2 + k, &cb_base, &cb_bytes)) {
+                        int cbi = cam_record_cb(f, cb_base, cb_bytes, PM4_CAMF_VSHARP, stage, (uint8_t)i, 0xFFFEu, zslot, ev_id);
+                        cam_tbl_bind(f, p, cbi);
+                        cam_tbl_bind(f, p2, cbi);
+                    }
+                }
+            }
         }
     }
 }
@@ -546,9 +761,10 @@ static void on_draw(pm4_frame_t *f)
     int skip = rs_before(f, 1);
     if (f->abort) return;
     if (skip && (f->rs_xcall || f->rs_jump)) return;   // call-anchored / jump resume: no facts before the cursor
-    int ncb = 0;
+    int ncb = 0, zslot = -1, trk_hit = 0;
     for (int i = 0; i < n; i++) ncb += t[i].slot < 8;
     for (int i = 0; i < n; i++) {
+        if (f->cam_on && (f->mode & PM4_FULL) && zon && t[i].d.depth) zslot = cam_zslot_for(f, t[i].base);
         if (f->mode & PM4_FULL) {
             if (newpass) mark_alias_full(f, t[i].base, t[i].size, &t[i].d);
             pm4_rt_t *r = find_rt(f, &t[i], 1);
@@ -584,11 +800,16 @@ static void on_draw(pm4_frame_t *f)
                     if (!k->w || (t[i].w >= 320u && t[i].h >= 180u)) { k->w = t[i].w; k->h = t[i].h; }
                     k->lw_entry = f->cur_entry;
                     k->lw_end = f->top_chained ? 0xFFFFFFFFu : f->cur_top_end;   // after a chain: no cut inside
+                    if (zon) trk_hit = 1;
                     continue;
                 }
             }
             track_alias(f, t[i].base, t[i].size);
         }
+    }
+    if (f->ncam_watch && trk_hit) {
+        cam_watch_step(f, 0u, f->sh + SH_USER_DATA_VS_0);
+        cam_watch_step(f, 1u, f->sh + SH_USER_DATA_PS_0);
     }
     if (f->mode & PM4_FULL) {
         // HTILE decompress / depth copy (GFX7 DB_RENDER_CONTROL: bit 2 DEPTH_COPY, 3 STENCIL_COPY,
@@ -601,8 +822,8 @@ static void on_draw(pm4_frame_t *f)
                 if (f->rt[i].d.depth && f->rt[i].base == ((uint64_t)zb << 8)) { f->rt[i].flags |= PM4RT_DECOMP; f->rt[i].decomp++; }
         }
         if (!skip) {
-            scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 0);
-            scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0);
+            scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, zslot);
+            scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, zslot);
         }
     }
 }
@@ -610,8 +831,21 @@ static void on_draw(pm4_frame_t *f)
 static void on_dispatch(pm4_frame_t *f)
 {
     f->dispatches++;
+    if (f->ncam_watch) cam_watch_step(f, 2u, f->sh + SH_COMPUTE_USER_DATA_0);
     if (rs_before(f, 0)) return;   // resumable walk: before the cursor (or the frame changed)
-    if (f->mode & PM4_FULL) scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 1);
+    if (f->mode & PM4_FULL) {
+        uint32_t th0 = f->tsharp_hits;
+        uint32_t ev_id = f->draws + f->dispatches;
+        scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
+        if (f->cam_on && f->tsharp_hits > th0) {
+            for (uint32_t i = 0; i < f->ncam_cb; i++) {
+                if (f->cam_cb[i].last_ev == ev_id && (f->cam_cb[i].flags & PM4_CAMF_CS)) {
+                    f->cam_cb[i].cs_taa++;
+                    f->cam_cb[i].flags |= PM4_CAMF_CSTAA;
+                }
+            }
+        }
+    }
 }
 
 static void on_dma(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
@@ -842,7 +1076,7 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
         default:
             break;
         }
-        if (f->abort) break;
+        if (f->abort || f->watch_done) break;
     }
     if (f->clock) f->us += (uint32_t)(f->clock(f->user) - f->t_start);
     if (f->abort && !f->abort_at_dw) f->abort_at_dw = f->dwords;
@@ -873,7 +1107,7 @@ int pm4_defer_call(pm4_defer_t *q, uint32_t count, void *const dcb[], const uint
 
 int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q)
 {
-    for (uint32_t k = 0; k < q->n && !f->abort; k++) {
+    for (uint32_t k = 0; k < q->n && !f->abort && !f->watch_done; k++) {
         if (k == 0 || q->call[k] != q->call[k - 1]) pm4_call_begin(f);
         uint32_t sz = q->bytes[k];
         if (!q->p[k] || (sz & 3u) || sz > (16u << 20)) { f->abort = PM4_ABORT_BADPKT; break; }
@@ -908,6 +1142,52 @@ uint32_t pm4_top_count(const uint32_t *p, uint32_t ndw, uint32_t *ibs, uint32_t 
         i += n;
     }
     return np;
+}
+
+static void cam_merge_pieces(pm4_frame_t *cur, const pm4_frame_t *acc)
+{
+    if (!cur->cam_on && !acc->cam_on) return;
+    int zmap[PM4_CAM_ZSLOTS];
+    for (uint32_t s = 0; s < PM4_CAM_ZSLOTS; s++)
+        zmap[s] = (s < acc->ncam_z) ? cam_zslot_for(cur, acc->cam_z_base[s]) : -1;
+
+    uint32_t n0 = cur->ncam_cb;
+    for (uint32_t i = 0; i < acc->ncam_cb; i++) {
+        const pm4_cam_cb_t *a = &acc->cam_cb[i];
+        uint32_t akind = a->flags & (PM4_CAMF_VSHARP | PM4_CAMF_SRT);
+        pm4_cam_cb_t *r = NULL;
+        for (uint32_t j = 0; j < n0 && !r; j++)
+            if (cur->cam_cb[j].base == a->base && (cur->cam_cb[j].flags & akind)) r = &cur->cam_cb[j];
+        // Ring-buffered CB/SRT across multi-piece scans: match shared bindings by (kind, stage, ud_slot, tbl_dw, bytes)
+        if (!r && (a->zd_total >= 4u || a->cs_disps > 0u)) {
+            for (uint32_t j = 0; j < n0 && !r; j++) {
+                pm4_cam_cb_t *c = &cur->cam_cb[j];
+                if ((c->flags & akind) && c->stage == a->stage && c->ud_slot == a->ud_slot &&
+                    c->tbl_dw == a->tbl_dw && c->bytes == a->bytes && (c->zd_total >= 4u || c->cs_disps > 0u))
+                    r = c;
+            }
+        }
+        if (!r) {
+            if (cur->ncam_cb >= PM4_MAX_CAM_CB) continue;
+            r = &cur->cam_cb[cur->ncam_cb++];
+            *r = *a;
+            memset(r->zd_by_z, 0, sizeof(r->zd_by_z));
+            for (uint32_t s = 0; s < acc->ncam_z && s < PM4_CAM_ZSLOTS; s++)
+                if (zmap[s] >= 0) r->zd_by_z[zmap[s]] = a->zd_by_z[s];
+            continue;
+        }
+        r->flags |= a->flags;
+        if (a->bytes > r->bytes && a->bytes <= 4096u) r->bytes = a->bytes;
+        r->zd_total += a->zd_total;
+        r->cs_disps += a->cs_disps;
+        r->cs_taa += a->cs_taa;
+        if (a->first_draw < r->first_draw) r->first_draw = a->first_draw;
+        for (uint32_t s = 0; s < acc->ncam_z && s < PM4_CAM_ZSLOTS; s++) {
+            if (zmap[s] < 0) continue;
+            uint32_t sum = (uint32_t)r->zd_by_z[zmap[s]] + (uint32_t)a->zd_by_z[s];
+            r->zd_by_z[zmap[s]] = sum > 0xFFFFu ? 0xFFFFu : (uint16_t)sum;
+        }
+    }
 }
 
 void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
@@ -957,6 +1237,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
         r->flags |= a->flags & PM4RT_SAMPLED;
         if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
     }
+    cam_merge_pieces(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
@@ -1068,6 +1349,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
                 o++;
         cur->rt[i].ordinal = o;
     }
+    cam_merge_pieces(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
@@ -1354,4 +1636,67 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         }
         r->score = s;
     }
+
+    // ---- Camera constant-buffer / SRT candidate filtering & ranking ----
+    if (!f->cam_on) { f->ncam_cb = 0; return; }
+    int bz = -1, bd = -1;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (!z->d.depth) continue;
+        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
+        if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
+    }
+    if (bz < 0) bz = bd;
+    int main_zslot = -1;
+    uint32_t main_zdraws = 0;
+    if (bz >= 0) {
+        main_zdraws = (f->rt[bz].flags & PM4RT_TSONLY) ? f->rt[bz].wzdraws : f->rt[bz].zdraws;
+        for (uint32_t s = 0; s < f->ncam_z; s++)
+            if (f->cam_z_base[s] == f->rt[bz].base) { main_zslot = (int)s; break; }
+    }
+
+    uint32_t nkeep = 0;
+    for (uint32_t i = 0; i < f->ncam_cb; i++) {
+        pm4_cam_cb_t c = f->cam_cb[i];
+        c.zdraws = (main_zslot >= 0) ? c.zd_by_z[main_zslot] : 0u;
+        c.flags &= ~PM4_CAMF_MAINZ;
+        int overlap = 0;
+        for (uint32_t d = 0; d < f->ndisplay && !overlap; d++)
+            if (ranges_overlap(f->display[d], 1u, c.base, c.bytes)) overlap = 1;
+        for (uint32_t r = 0; r < f->nrt && !overlap; r++)
+            if (f->rt[r].draws && ranges_overlap(f->rt[r].base, f->rt[r].size, c.base, c.bytes)) overlap = 1;
+        if (overlap) continue;
+
+        int mainz_ok = (main_zdraws > 0u && c.zdraws * 2u >= main_zdraws);
+        int cs_ok = (c.cs_taa > 0u) || (c.cs_disps > 0u && (c.flags & PM4_CAMF_VSHARP));
+        if (!mainz_ok && !cs_ok) continue;
+
+        int32_t sc = 0;
+        if (mainz_ok) {
+            c.flags |= PM4_CAMF_MAINZ;
+            sc += 100;
+            if (c.zdraws * 4u >= main_zdraws * 3u) sc += 20;
+        }
+        if (c.flags & PM4_CAMF_CSTAA) sc += 70;
+        else if (c.cs_disps > 0u) sc += 25;
+        if (c.flags & PM4_CAMF_VSHARP) sc += 30;
+        if (c.bytes >= 128u && c.bytes <= 1024u) sc += 10;
+        c.score = sc;
+        f->cam_cb[nkeep++] = c;
+    }
+    for (uint32_t i = 1; i < nkeep; i++) {
+        pm4_cam_cb_t cur = f->cam_cb[i];
+        uint32_t j = i;
+        while (j > 0) {
+            const pm4_cam_cb_t *prev = &f->cam_cb[j - 1u];
+            int better = (cur.score > prev->score) ||
+                         (cur.score == prev->score && cur.zdraws > prev->zdraws) ||
+                         (cur.score == prev->score && cur.zdraws == prev->zdraws && cur.cs_taa > prev->cs_taa);
+            if (!better) break;
+            f->cam_cb[j] = f->cam_cb[j - 1u];
+            j--;
+        }
+        f->cam_cb[j] = cur;
+    }
+    f->ncam_cb = nkeep > PM4_CAM_OUT_MAX ? PM4_CAM_OUT_MAX : nkeep;
 }

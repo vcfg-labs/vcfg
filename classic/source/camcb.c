@@ -1,0 +1,898 @@
+// Camera constant-buffer (CB / SRT) observation, ViewProj detection, double-precision homography reprojection,
+// sparse-grid photometric trust evaluation, and gvcache 'cam' entry formatting/parsing.
+// Pure C (7-bit ASCII, no libm / stdlib / Orbis SDK dependencies; plugin builds without -O, see gvfit.c).
+// License: MIT / project own code.
+#include "camcb.h"
+#include <stdio.h>
+#include <string.h>
+
+#define CAM_PI 3.14159265358979323846
+#define CAM_RAD2DEG (180.0 / CAM_PI)
+
+static inline float cam_fabsf(float x) { return x < 0.0f ? -x : x; }
+static inline double cam_fabs(double x) { return x < 0.0 ? -x : x; }
+static inline int cam_iabs(int x) { return x < 0 ? -x : x; }
+
+static inline int cam_isfinite_f(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline int cam_isfinite_d(double x)
+{
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7FF0000000000000ull) != 0x7FF0000000000000ull;
+}
+
+static float cam_sqrtf(float x)
+{
+    if (!(x > 0.0f)) return 0.0f;
+    uint32_t u;
+    float y;
+    memcpy(&u, &x, sizeof(u));
+    u = 0x1FBD1DF5u + (u >> 1);
+    memcpy(&y, &u, sizeof(y));
+    for (int i = 0; i < 4; i++) y = 0.5f * (y + x / y);
+    return y;
+}
+
+static double cam_sqrt(double x)
+{
+    if (!(x > 0.0)) return 0.0;
+    uint64_t u;
+    double y;
+    memcpy(&u, &x, sizeof(u));
+    u = 0x1FF7A3BEA91D9B1Bull + (u >> 1);
+    memcpy(&y, &u, sizeof(y));
+    for (int i = 0; i < 6; i++) y = 0.5 * (y + x / y);
+    return y;
+}
+
+static double cam_atan_pos(double t)
+{
+    int inv = 0, oct = 0;
+    if (t > 1.0) { t = 1.0 / t; inv = 1; }
+    if (t > 0.41421356237309505) {
+        t = (t - 1.0) / (t + 1.0);
+        oct = 1;
+    }
+    double t2 = t * t;
+    double r = t * (1.0 - t2 * ((1.0 / 3.0) - t2 * ((1.0 / 5.0) - t2 * ((1.0 / 7.0) -
+               t2 * ((1.0 / 9.0) - t2 * ((1.0 / 11.0) - t2 * (1.0 / 13.0)))))));
+    if (oct) r += 0.25 * CAM_PI;
+    if (inv) r = 0.5 * CAM_PI - r;
+    return r;
+}
+
+static double cam_atan2(double y, double x)
+{
+    if (x == 0.0 && y == 0.0) return 0.0;
+    double ay = cam_fabs(y), ax = cam_fabs(x);
+    double a = (ax > 0.0) ? cam_atan_pos(ay / ax) : (0.5 * CAM_PI);
+    if (x < 0.0) a = CAM_PI - a;
+    return y < 0.0 ? -a : a;
+}
+
+static double cam_asin(double x)
+{
+    if (x >= 1.0) return 0.5 * CAM_PI;
+    if (x <= -1.0) return -0.5 * CAM_PI;
+    return cam_atan2(x, cam_sqrt(1.0 - x * x));
+}
+
+static double cam_acos(double x)
+{
+    if (x >= 1.0) return 0.0;
+    if (x <= -1.0) return CAM_PI;
+    return cam_atan2(cam_sqrt(1.0 - x * x), x);
+}
+
+static inline int cam_round_i(float x)
+{
+    return x >= 0.0f ? (int)(x + 0.5f) : -(int)(-x + 0.5f);
+}
+
+static int cam_is_sep(char c)
+{
+    return c == ' ' || c == ',' || c == '\t' || c == '\r' || c == '\n' || c == ';';
+}
+
+static char cam_tolower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static int cam_tok_eq(const char *s, uint32_t n, const char *lit)
+{
+    uint32_t k = 0;
+    while (lit[k]) {
+        if (k >= n || cam_tolower(s[k]) != lit[k]) return 0;
+        k++;
+    }
+    return k == n;
+}
+
+int cam_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn)
+{
+    if (!text) return CAM_MODE_OFF;
+    int tok_idx = 0, wild = 0, matched = 0, saw_cusa = 0, saw_shadow = 0;
+    for (const char *p = text; *p;) {
+        while (*p && cam_is_sep(*p)) p++;
+        if (*p == '#') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (!*p) break;
+        const char *s = p;
+        while (*p && !cam_is_sep(*p) && *p != '#') p++;
+        uint32_t n = (uint32_t)(p - s);
+        if (tok_idx == 0 && (cam_tok_eq(s, n, "0") || cam_tok_eq(s, n, "off")))
+            return CAM_MODE_OFF;
+        tok_idx++;
+        if (cam_tok_eq(s, n, "*") || cam_tok_eq(s, n, "1") || cam_tok_eq(s, n, "all")) {
+            wild = 1;
+            continue;
+        }
+        if (cam_tok_eq(s, n, "shadow") || cam_tok_eq(s, n, "active")) {
+            saw_shadow = 1;
+            continue;
+        }
+        if (n == 9u && s[0] == 'C' && s[1] == 'U' && s[2] == 'S' && s[3] == 'A')
+            saw_cusa = 1;
+        if (title && title[0]) {
+            if (same_fn) {
+                if (same_fn(s, n, title)) matched = 1;
+            } else {
+                uint32_t i = 0;
+                while (i < n && title[i] == s[i]) i++;
+                if (i == n && title[i] == 0) matched = 1;
+            }
+        }
+    }
+    if (wild || matched) return CAM_MODE_SHADOW;
+    if (!saw_cusa && saw_shadow) return CAM_MODE_SHADOW;
+    return CAM_MODE_OFF;
+}
+
+int cam_vsharp_cb(const uint32_t w[4], uint64_t *base_out, uint32_t *bytes_out, uint32_t *copy_out)
+{
+    if (!w) return 0;
+    if ((w[3] >> 30) != 0u) return 0;              // SQ_IMG_RSRC_WORD3 type == 0 (buffer V#, not T#)
+    uint32_t dfmt = (w[3] >> 15) & 0xFu;
+    if (dfmt == 0u || dfmt == 15u) return 0;       // valid buffer data format 1..14
+    if ((w[3] >> 23) & 1u) return 0;               // reject ADD_TID_ENABLE (scratch); keep bit 29 MTYPE (e.g. 0x20077fac)
+    if ((w[1] >> 30) != 0u) return 0;              // SWIZZLE_ENABLE == 0
+    for (int c = 0; c < 4; c++) {
+        uint32_t sel = (w[3] >> (3 * c)) & 7u;
+        if (sel == 2u || sel == 3u) return 0;
+    }
+    uint64_t base = ((uint64_t)(w[1] & 0xFFFFu) << 32) | (uint64_t)(w[0] & ~3u);
+    uint32_t stride = (w[1] >> 16) & 0x3FFFu;
+    uint64_t bytes = (uint64_t)w[2] * (stride ? (uint64_t)stride : 1ull);
+    if (bytes < 64ull || bytes > 4096ull || base < 0x100000ull || base >= (1ull << 47)) return 0;
+    uint32_t cb = (uint32_t)((bytes + 3ull) & ~3ull);
+    if (cb > 4096u) cb = 4096u;
+    if (base_out) *base_out = base;
+    if (bytes_out) *bytes_out = (uint32_t)bytes;
+    if (copy_out) *copy_out = cb;
+    return 1;
+}
+
+static inline float cam_u2f(uint32_t u)
+{
+    float v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+static int cam_aspect_ok(double r)
+{
+    static const double aspects[4] = { 16.0 / 9.0, 16.0 / 10.0, 4.0 / 3.0, 21.0 / 9.0 };
+    for (int k = 0; k < 4; k++) {
+        if (cam_fabs(r - aspects[k]) <= 0.02 * aspects[k]) return 1;
+    }
+    return 0;
+}
+
+static int cam_check_matrix(const double m[16], uint32_t off_dw, uint8_t layout, cam_vp_t *out)
+{
+    for (int i = 0; i < 16; i++) {
+        if (!cam_isfinite_d(m[i])) return 0;
+    }
+    double f0 = m[12], f1 = m[13], f2 = m[14];
+    double nf2 = f0 * f0 + f1 * f1 + f2 * f2;
+    if (!(nf2 >= 0.970225 && nf2 <= 1.030225)) return 0;   // ||f|| in [0.985, 1.015]
+    double nf = cam_sqrt(nf2);
+    double inv_nf = 1.0 / nf, inv_nf2 = 1.0 / nf2;
+    double fh0 = f0 * inv_nf, fh1 = f1 * inv_nf, fh2 = f2 * inv_nf;
+
+    // Subpixel TAA jitter: c_x' = c_x + jx_s * c_w, c_y' = c_y + jy_s * c_w.
+    // Subtract jx_s * M[3,:] and jy_s * M[3,:] across ALL 4 columns (including M[0,3], M[1,3]).
+    double jx_s = (m[0] * f0 + m[1] * f1 + m[2] * f2) * inv_nf2;
+    double jy_s = (m[4] * f0 + m[5] * f1 + m[6] * f2) * inv_nf2;
+    double jx = jx_s * nf, jy = jy_s * nf;
+
+    double mu[16];
+    for (int c = 0; c < 4; c++) {
+        mu[0 + c]  = m[0 + c] - jx_s * m[12 + c];
+        mu[4 + c]  = m[4 + c] - jy_s * m[12 + c];
+        mu[8 + c]  = m[8 + c];
+        mu[12 + c] = m[12 + c];
+    }
+
+    double xp0 = mu[0], xp1 = mu[1], xp2 = mu[2];
+    double yp0 = mu[4], yp1 = mu[5], yp2 = mu[6];
+    double fx = cam_sqrt(xp0 * xp0 + xp1 * xp1 + xp2 * xp2);
+    double fy = cam_sqrt(yp0 * yp0 + yp1 * yp1 + yp2 * yp2);
+    if (!(fx >= 0.3 && fx <= 6.0 && fy >= 0.3 && fy <= 10.0)) return 0;
+    if (cam_fabs(jx) > 0.05 * fx || cam_fabs(jy) > 0.05 * fy) return 0;
+
+    double cos_xy = cam_fabs(xp0 * yp0 + xp1 * yp1 + xp2 * yp2) / (fx * fy);
+    if (cos_xy > 0.015) return 0;
+
+    double aspect = fy / fx;
+    if (!cam_aspect_ok(aspect)) return 0;
+
+    double z0 = m[8], z1 = m[9], z2 = m[10];
+    double nz = cam_sqrt(z0 * z0 + z1 * z1 + z2 * z2);
+    double za = 0.0, zb = 0.0;
+    uint8_t zmode = CAM_Z_STD;
+    if (nz > 1e-4) {
+        double zn0 = z0 / nz, zn1 = z1 / nz, zn2 = z2 / nz;
+        double cx = zn1 * fh2 - zn2 * fh1;
+        double cy = zn2 * fh0 - zn0 * fh2;
+        double cz = zn0 * fh1 - zn1 * fh0;
+        if (cam_sqrt(cx * cx + cy * cy + cz * cz) > 0.01) return 0;
+        za = (z0 * f0 + z1 * f1 + z2 * f2) * inv_nf2;
+        zb = m[11] - za * m[15];
+        if (cam_fabs(zb) < 1e-5) return 0;
+        if (za > 0.85 && zb < -1e-5) {
+            zmode = CAM_Z_STD;
+        } else if (za < 0.05 && za > -0.25 && zb > 1e-5) {
+            zmode = CAM_Z_REV;
+        } else {
+            return 0;
+        }
+    } else {
+        za = 0.0;
+        zb = m[11];
+        if (!(zb > 1e-4)) return 0;
+        zmode = CAM_Z_INF_REV;
+    }
+
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->off_dw = off_dw;
+        out->prev_dw = -1;
+        out->layout = layout;
+        out->zmode = zmode;
+        out->cam_rel = (cam_fabs(mu[3]) < 1e-3 && cam_fabs(mu[7]) < 1e-3 && cam_fabs(mu[15]) < 1e-3) ? 1u : 0u;
+        memcpy(out->m_raw, m, sizeof(out->m_raw));
+        memcpy(out->m_unjit, mu, sizeof(out->m_unjit));
+        out->fx = fx;
+        out->fy = fy;
+        out->aspect = aspect;
+        out->jx = jx;
+        out->jy = jy;
+        out->za = za;
+        out->zb = zb;
+        out->fwd[0] = fh0;
+        out->fwd[1] = fh1;
+        out->fwd[2] = fh2;
+        double cl_y = fh1 < -1.0 ? -1.0 : (fh1 > 1.0 ? 1.0 : fh1);
+        out->yaw_deg = cam_atan2(fh0, fh2) * CAM_RAD2DEG;
+        out->pitch_deg = cam_asin(cl_y) * CAM_RAD2DEG;
+    }
+    return 1;
+}
+
+int cam_extract_vp_at(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, cam_vp_t *out)
+{
+    if (!words || off_dw + 16u > ndw || layout > CAM_LAYOUT_COL) return 0;
+    double m[16];
+    if (layout == CAM_LAYOUT_ROW) {
+        for (int i = 0; i < 16; i++) m[i] = (double)cam_u2f(words[off_dw + (uint32_t)i]);
+    } else {
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++)
+                m[r * 4 + c] = (double)cam_u2f(words[off_dw + (uint32_t)(c * 4 + r)]);
+    }
+    return cam_check_matrix(m, off_dw, layout, out);
+}
+
+static int cam_compatible_pair(const cam_vp_t *a, const cam_vp_t *b)
+{
+    if (a->layout != b->layout || a->zmode != b->zmode) return 0;
+    if (cam_fabs(a->fx - b->fx) > 0.02 * a->fx || cam_fabs(a->fy - b->fy) > 0.02 * a->fy) return 0;
+    if (cam_fabs(a->zb - b->zb) > 0.05 * cam_fabs(a->zb)) return 0;
+    double dotf = a->fwd[0] * b->fwd[0] + a->fwd[1] * b->fwd[1] + a->fwd[2] * b->fwd[2];
+    return dotf >= 0.8191520442889918;   // cos(35 deg)
+}
+
+int cam_detect_vp(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out)
+{
+    if (!words || ndw < 16u || !out || max_out <= 0) return 0;
+    int n = 0;
+    uint32_t lim = ndw - 16u;
+    for (uint8_t layout = 0; layout <= 1u; layout++) {
+        for (uint32_t i = 0; i <= lim; i++) {
+            double f0, f1, f2;
+            if (layout == CAM_LAYOUT_ROW) {
+                f0 = (double)cam_u2f(words[i + 12u]);
+                f1 = (double)cam_u2f(words[i + 13u]);
+                f2 = (double)cam_u2f(words[i + 14u]);
+            } else {
+                f0 = (double)cam_u2f(words[i + 3u]);
+                f1 = (double)cam_u2f(words[i + 7u]);
+                f2 = (double)cam_u2f(words[i + 11u]);
+            }
+            double nf2 = f0 * f0 + f1 * f1 + f2 * f2;
+            if (!(nf2 >= 0.970225 && nf2 <= 1.030225)) continue;
+            cam_vp_t vp;
+            if (!cam_extract_vp_at(words, ndw, i, layout, &vp)) continue;
+            if (vp.cam_rel) {
+                // Check for a finite world-space camera translation vector (x, y, z) in the CB before/around the matrix
+                for (uint32_t k = 0; k + 4u <= ndw; k += 4u) {
+                    if (k >= i && k < i + 16u) continue;
+                    double vx = (double)cam_u2f(words[k + 0u]);
+                    double vy = (double)cam_u2f(words[k + 1u]);
+                    double vz = (double)cam_u2f(words[k + 2u]);
+                    double vw = (double)cam_u2f(words[k + 3u]);
+                    if (!cam_isfinite_d(vx) || !cam_isfinite_d(vy) || !cam_isfinite_d(vz) || !cam_isfinite_d(vw)) continue;
+                    double mag2 = vx * vx + vy * vy + vz * vz;
+                    if (mag2 > 1.0 && mag2 < 1e12 && (cam_fabs(vw) < 1e-5 || cam_fabs(vw - 1.0) < 1e-5)) {
+                        vp.has_cpos = 1u;
+                        vp.cpos_dw = k;
+                        break;
+                    }
+                }
+            }
+            if (n < max_out) out[n++] = vp;
+        }
+    }
+    // Link intra-CB Curr/Prev candidates (preferring adjacent +-16 dword slots)
+    for (int a = 0; a < n; a++) {
+        int best = -1;
+        uint32_t best_dist = 0xFFFFFFFFu;
+        for (int b = 0; b < n; b++) {
+            if (a == b) continue;
+            uint32_t da = out[a].off_dw, db = out[b].off_dw;
+            uint32_t dist = da > db ? (da - db) : (db - da);
+            if (dist < 16u || dist > 64u) continue;
+            if (!cam_compatible_pair(&out[a], &out[b])) continue;
+            uint32_t prio = (dist == 16u) ? 0u : dist;
+            if (prio < best_dist) {
+                best_dist = prio;
+                best = b;
+            }
+        }
+        if (best >= 0) out[a].prev_dw = (int32_t)out[best].off_dw;
+    }
+    return n;
+}
+
+static double cam_mat_max_diff(const double a[16], const double b[16])
+{
+    double md = 0.0;
+    for (int i = 0; i < 16; i++) {
+        double d = cam_fabs(a[i] - b[i]);
+        if (d > md) md = d;
+    }
+    return md;
+}
+
+int cam_resolve_pair_order(const uint32_t *words_t0, uint32_t ndw0,
+                           const uint32_t *words_t1, uint32_t ndw1,
+                           uint32_t hit_dw, uint8_t layout,
+                           uint32_t *curr_dw_out, int32_t *prev_dw_out)
+{
+    if (curr_dw_out) *curr_dw_out = hit_dw;
+    if (prev_dw_out) *prev_dw_out = -1;
+    if (!words_t0 || !words_t1) return 0;
+
+    cam_vp_t t0_hit, t1_hit;
+    int t0_ok = cam_extract_vp_at(words_t0, ndw0, hit_dw, layout, &t0_hit);
+    if (!cam_extract_vp_at(words_t1, ndw1, hit_dw, layout, &t1_hit)) return 0;
+
+    // Check +-16 and +-32 dword neighbours in T1 for an exact match to T0[hit_dw] (or vice versa, like CUSA00207 0x180/0x1c0)
+    static const int32_t offs[4] = { 16, -16, 32, -32 };
+    for (int k = 0; k < 4; k++) {
+        int32_t cand_i = (int32_t)hit_dw + offs[k];
+        if (cand_i < 0 || (uint32_t)cand_i + 16u > ndw1) continue;
+        cam_vp_t t1_nb;
+        if (!cam_extract_vp_at(words_t1, ndw1, (uint32_t)cand_i, layout, &t1_nb)) continue;
+        if (!cam_compatible_pair(&t1_hit, &t1_nb)) continue;
+        // Case 1: hit_dw is Curr, cand_i is Prev -> T1[cand_i] == T0[hit_dw] (when camera moved between T0 and T1)
+        if (t0_ok) {
+            double d_curr_prev = cam_mat_max_diff(t1_nb.m_unjit, t0_hit.m_unjit);
+            double d_self      = cam_mat_max_diff(t1_hit.m_unjit, t0_hit.m_unjit);
+            if (d_curr_prev < 1e-3 && d_self > 2e-3) {
+                if (curr_dw_out) *curr_dw_out = hit_dw;
+                if (prev_dw_out) *prev_dw_out = cand_i;
+                return 1;
+            }
+        }
+        // Case 2: hit_dw is Prev, cand_i is Curr -> T1[hit_dw] == T0[cand_i] (e.g. Prev at 0x180, Curr at 0x1c0)
+        if ((uint32_t)cand_i + 16u <= ndw0) {
+            cam_vp_t t0_nb;
+            if (cam_extract_vp_at(words_t0, ndw0, (uint32_t)cand_i, layout, &t0_nb)) {
+                double d_prev_curr = cam_mat_max_diff(t1_hit.m_unjit, t0_nb.m_unjit);
+                double d_nb_self   = cam_mat_max_diff(t1_nb.m_unjit, t0_nb.m_unjit);
+                if (d_prev_curr < 1e-3 && d_nb_self > 2e-3) {
+                    if (curr_dw_out) *curr_dw_out = (uint32_t)cand_i;
+                    if (prev_dw_out) *prev_dw_out = (int32_t)hit_dw;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int cam_inv4x4(const double m[16], double inv[16])
+{
+    double a[4][8];
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            a[r][c] = m[r * 4 + c];
+            a[r][c + 4] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 4; col++) {
+        int piv = col;
+        double best = cam_fabs(a[col][col]);
+        for (int r = col + 1; r < 4; r++) {
+            double v = cam_fabs(a[r][col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (!(best > 1e-12)) return 0;
+        if (piv != col) {
+            for (int k = 0; k < 8; k++) {
+                double tmp = a[col][k];
+                a[col][k] = a[piv][k];
+                a[piv][k] = tmp;
+            }
+        }
+        double inv_d = 1.0 / a[col][col];
+        for (int k = 0; k < 8; k++) a[col][k] *= inv_d;
+        for (int r = 0; r < 4; r++) {
+            if (r == col) continue;
+            double f = a[r][col];
+            if (f == 0.0) continue;
+            for (int k = 0; k < 8; k++) a[r][k] -= f * a[col][k];
+        }
+    }
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            double v = a[r][c + 4];
+            if (!cam_isfinite_d(v)) return 0;
+            inv[r * 4 + c] = v;
+        }
+    }
+    return 1;
+}
+
+static void cam_camera_center(const cam_vp_t *vp, double c_out[3], int *valid)
+{
+    if (vp->cam_rel) {
+        c_out[0] = c_out[1] = c_out[2] = 0.0;
+        *valid = 0;
+        return;
+    }
+    // Rows 0, 1, 3 of m_unjit satisfy R_k . C_world + m_unjit[k, 3] = 0 -> solve 3x3 orthogonal system:
+    // u0 = mu[0,:3]/fx, u1 = mu[1,:3]/fy, u2 = mu[3,:3]/nf form an orthonormal triad!
+    double nf = cam_sqrt(vp->m_unjit[12] * vp->m_unjit[12] +
+                         vp->m_unjit[13] * vp->m_unjit[13] +
+                         vp->m_unjit[14] * vp->m_unjit[14]);
+    double u0[3] = { vp->m_unjit[0] / vp->fx, vp->m_unjit[1] / vp->fx, vp->m_unjit[2] / vp->fx };
+    double u1[3] = { vp->m_unjit[4] / vp->fy, vp->m_unjit[5] / vp->fy, vp->m_unjit[6] / vp->fy };
+    double u2[3] = { vp->m_unjit[12] / nf,    vp->m_unjit[13] / nf,    vp->m_unjit[14] / nf };
+    double d0 = -vp->m_unjit[3] / vp->fx;
+    double d1 = -vp->m_unjit[7] / vp->fy;
+    double d2 = -vp->m_unjit[15] / nf;
+    for (int i = 0; i < 3; i++)
+        c_out[i] = u0[i] * d0 + u1[i] * d1 + u2[i] * d2;
+    *valid = 1;
+}
+
+int cam_homography(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, cam_hom_t *out)
+{
+    if (!out) return CAM_HOM_BAD;
+    memset(out, 0, sizeof(*out));
+    if (!prev_vp || !curr_vp) { out->status = CAM_HOM_BAD; return CAM_HOM_BAD; }
+    if (prev_vp->layout != curr_vp->layout || prev_vp->zmode != curr_vp->zmode) {
+        out->status = CAM_HOM_CUT;
+        return CAM_HOM_CUT;
+    }
+    if (cam_fabs(prev_vp->fx - curr_vp->fx) > 0.05 * curr_vp->fx ||
+        cam_fabs(prev_vp->fy - curr_vp->fy) > 0.05 * curr_vp->fy) {
+        out->status = CAM_HOM_CUT;
+        return CAM_HOM_CUT;
+    }
+
+    double dotf = prev_vp->fwd[0] * curr_vp->fwd[0] +
+                  prev_vp->fwd[1] * curr_vp->fwd[1] +
+                  prev_vp->fwd[2] * curr_vp->fwd[2];
+    if (dotf > 1.0) dotf = 1.0;
+    if (dotf < -1.0) dotf = -1.0;
+    double ang_fwd = cam_acos(dotf) * CAM_RAD2DEG;
+
+    // Check camera roll jump around the forward axis too
+    double up_p[3] = { prev_vp->m_unjit[4] / prev_vp->fy, prev_vp->m_unjit[5] / prev_vp->fy, prev_vp->m_unjit[6] / prev_vp->fy };
+    double up_c[3] = { curr_vp->m_unjit[4] / curr_vp->fy, curr_vp->m_unjit[5] / curr_vp->fy, curr_vp->m_unjit[6] / curr_vp->fy };
+    double dotu = up_p[0] * up_c[0] + up_p[1] * up_c[1] + up_p[2] * up_c[2];
+    if (dotu > 1.0) dotu = 1.0;
+    if (dotu < -1.0) dotu = -1.0;
+    double ang_up = cam_acos(dotu) * CAM_RAD2DEG;
+    out->ang_deg = ang_fwd > ang_up ? ang_fwd : ang_up;
+    if (out->ang_deg > 35.0) {
+        out->status = CAM_HOM_CUT;
+        return CAM_HOM_CUT;
+    }
+
+    int cp_ok = 0, cc_ok = 0;
+    double cp[3], cc[3];
+    cam_camera_center(prev_vp, cp, &cp_ok);
+    cam_camera_center(curr_vp, cc, &cc_ok);
+    if (cp_ok && cc_ok) {
+        double dx = cc[0] - cp[0], dy = cc[1] - cp[1], dz = cc[2] - cp[2];
+        out->trans_norm = cam_sqrt(dx * dx + dy * dy + dz * dz);
+        double near_est = cam_fabs(curr_vp->zb) / (cam_fabs(curr_vp->za) > 0.5 ? cam_fabs(curr_vp->za) : 1.0);
+        if (near_est < 0.01) near_est = 0.01;
+        // Teleport / camera cut if translation in a single 33 ms frame exceeds 500x near plane (e.g. > 50 m for near=0.1 m)
+        if (out->trans_norm > 500.0 * near_est && out->trans_norm > 50.0) {
+            out->status = CAM_HOM_CUT;
+            return CAM_HOM_CUT;
+        }
+    }
+
+    double inv_curr[16];
+    if (!cam_inv4x4(curr_vp->m_unjit, inv_curr)) {
+        out->status = CAM_HOM_BAD;
+        return CAM_HOM_BAD;
+    }
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            double s = 0.0;
+            for (int k = 0; k < 4; k++) s += prev_vp->m_unjit[r * 4 + k] * inv_curr[k * 4 + c];
+            out->h[r * 4 + c] = s;
+        }
+    }
+    out->status = CAM_HOM_OK;
+    return CAM_HOM_OK;
+}
+
+int cam_reproj_px(const cam_hom_t *hom, double px, double py, double z_hw,
+                  uint32_t disp_w, uint32_t disp_h, float *vx_out, float *vy_out)
+{
+    if (!hom || hom->status != CAM_HOM_OK || !disp_w || !disp_h) return 0;
+    double dw = (double)disp_w, dh = (double)disp_h;
+    double x_ndc = (2.0 * px) / dw - 1.0;
+    double y_ndc = 1.0 - (2.0 * py) / dh;
+    const double *h = hom->h;
+    double qx = h[0]  * x_ndc + h[1]  * y_ndc + h[2]  * z_hw + h[3];
+    double qy = h[4]  * x_ndc + h[5]  * y_ndc + h[6]  * z_hw + h[7];
+    double qw = h[12] * x_ndc + h[13] * y_ndc + h[14] * z_hw + h[15];
+    if (!(qw > 1e-6) || !cam_isfinite_d(qx) || !cam_isfinite_d(qy) || !cam_isfinite_d(qw)) return 0;
+    double inv_w = 1.0 / qw;
+    double px_prev = (qx * inv_w + 1.0) * (0.5 * dw);
+    double py_prev = (1.0 - qy * inv_w) * (0.5 * dh);
+    double vx = px_prev - px;
+    double vy = py_prev - py;
+    if (!cam_isfinite_d(vx) || !cam_isfinite_d(vy) || cam_fabs(vx) > 1024.0 || cam_fabs(vy) > 1024.0) return 0;
+    if (vx_out) *vx_out = (float)vx;
+    if (vy_out) *vy_out = (float)vy;
+    return 1;
+}
+
+static float cam_bilerp(const float *img, uint32_t w, uint32_t h, float x, float y)
+{
+    if (x < 0.0f) x = 0.0f;
+    if (y < 0.0f) y = 0.0f;
+    float xm = (float)(w - 1u), ym = (float)(h - 1u);
+    if (x > xm) x = xm;
+    if (y > ym) y = ym;
+    uint32_t x0 = (uint32_t)x, y0 = (uint32_t)y;
+    uint32_t x1 = x0 + 1u < w ? x0 + 1u : x0;
+    uint32_t y1 = y0 + 1u < h ? y0 + 1u : y0;
+    float fx = x - (float)x0, fy = y - (float)y0;
+    float v00 = img[y0 * w + x0], v10 = img[y0 * w + x1];
+    float v01 = img[y1 * w + x0], v11 = img[y1 * w + x1];
+    return (v00 * (1.0f - fx) + v10 * fx) * (1.0f - fy) +
+           (v01 * (1.0f - fx) + v11 * fx) * fy;
+}
+
+static float cam_patch_sad_int(const float *y0, const float *y1, uint32_t w,
+                               int cx, int cy, int ix, int iy)
+{
+    float s = 0.0f;
+    for (int oy = -2; oy <= 2; oy++) {
+        const float *r1 = y1 + (uint32_t)(cy + oy) * w + (uint32_t)(cx - 2);
+        const float *r0 = y0 + (uint32_t)(cy + iy + oy) * w + (uint32_t)(cx + ix - 2);
+        for (int k = 0; k < 5; k++) s += cam_fabsf(r1[k] - r0[k]);
+    }
+    return s * (1.0f / 25.0f);
+}
+
+static float cam_patch_sad(const float *y0, const float *y1, uint32_t w, uint32_t h,
+                           int cx, int cy, float dx, float dy)
+{
+    float s = 0.0f;
+    for (int oy = -2; oy <= 2; oy++) {
+        for (int ox = -2; ox <= 2; ox++) {
+            float a = y1[(uint32_t)(cy + oy) * w + (uint32_t)(cx + ox)];
+            float b = cam_bilerp(y0, w, h, (float)(cx + ox) + dx, (float)(cy + oy) + dy);
+            s += cam_fabsf(a - b);
+        }
+    }
+    return s * (1.0f / 25.0f);
+}
+
+// Fast coarse-to-fine integer + sub-cell 5x5 block match on the sparse grid (io_thread only, < 0.4 ms at -O0)
+static void cam_local_flow(const float *y0, const float *y1, uint32_t w, uint32_t h,
+                           int cx, int cy, float seed_dx, float seed_dy,
+                           float *best_dx, float *best_dy, float *best_err)
+{
+    int best_ix = 0, best_iy = 0;
+    float bcost = cam_patch_sad_int(y0, y1, w, cx, cy, 0, 0);
+    // Coarse 2-step 3x3 integer search over [-4..4]^2
+    for (int iy = -4; iy <= 4; iy += 2) {
+        for (int ix = -4; ix <= 4; ix += 2) {
+            if (ix == 0 && iy == 0) continue;
+            if (cx + ix < 2 || cx + ix >= (int)w - 2 || cy + iy < 2 || cy + iy >= (int)h - 2) continue;
+            float c = cam_patch_sad_int(y0, y1, w, cx, cy, ix, iy);
+            if (c < bcost) { bcost = c; best_ix = ix; best_iy = iy; }
+        }
+    }
+    // Fine 1-step 3x3 integer search around coarse winner
+    int cix = best_ix, ciy = best_iy;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            if (ox == 0 && oy == 0) continue;
+            int tx = cix + ox, ty = ciy + oy;
+            if (cx + tx < 2 || cx + tx >= (int)w - 2 || cy + ty < 2 || cy + ty >= (int)h - 2) continue;
+            float c = cam_patch_sad_int(y0, y1, w, cx, cy, tx, ty);
+            if (c < bcost) { bcost = c; best_ix = tx; best_iy = ty; }
+        }
+    }
+    // Also check 3x3 integer neighbourhood around seed_dx/seed_dy when large rotation shifts > 4 grid cells
+    int sx0 = cam_round_i(seed_dx), sy0 = cam_round_i(seed_dy);
+    if (cam_iabs(sx0 - best_ix) > 1 || cam_iabs(sy0 - best_iy) > 1) {
+        for (int oy = -1; oy <= 1; oy++) {
+            for (int ox = -1; ox <= 1; ox++) {
+                int tx = sx0 + ox, ty = sy0 + oy;
+                if (cx + tx < 2 || cx + tx >= (int)w - 2 || cy + ty < 2 || cy + ty >= (int)h - 2) continue;
+                float c = cam_patch_sad_int(y0, y1, w, cx, cy, tx, ty);
+                if (c < bcost) { bcost = c; best_ix = tx; best_iy = ty; }
+            }
+        }
+    }
+    float bx = (float)best_ix, by = (float)best_iy;
+    // Half-cell diamond refinement
+    static const float hx[4] = { -0.5f, 0.5f, 0.0f, 0.0f };
+    static const float hy[4] = { 0.0f, 0.0f, -0.5f, 0.5f };
+    for (int it = 0; it < 2; it++) {
+        float step = it == 0 ? 1.0f : 0.5f;
+        for (int d = 0; d < 4; d++) {
+            float tx = bx + hx[d] * step, ty = by + hy[d] * step;
+            float c = cam_patch_sad(y0, y1, w, h, cx, cy, tx, ty);
+            if (c + 1e-4f < bcost) { bcost = c; bx = tx; by = ty; }
+        }
+    }
+    *best_dx = bx;
+    *best_dy = by;
+    *best_err = bcost;
+}
+
+void cam_eval_grid(const cam_hom_t *hom,
+                   const float *y0, const float *y1,
+                   const float *depth, uint32_t depth_stride, int z_rev,
+                   uint32_t gw, uint32_t gh, uint32_t disp_w, uint32_t disp_h,
+                   const float *ref_vx, const float *ref_vy,
+                   cam_eval_t *ev)
+{
+    if (!ev) return;
+    memset(ev, 0, sizeof(*ev));
+    if (!hom || hom->status != CAM_HOM_OK || !y0 || !y1 || !depth || gw < 8u || gh < 8u || !disp_w || !disp_h)
+        return;
+
+    double step_x = (double)disp_w / (double)gw;
+    double step_y = (double)disp_h / (double)gh;
+    float inv_sx = (float)((double)gw / (double)disp_w);
+    float inv_sy = (float)((double)gh / (double)disp_h);
+    uint32_t margin_x = gw >= 32u ? (gw / 16u) : 2u;
+    uint32_t margin_y = gh >= 20u ? (gh / 10u) : 2u;
+    if (margin_x < 3u) margin_x = 3u;
+    if (margin_y < 3u) margin_y = 3u;
+    uint32_t stride_xy = (gw * gh > 4800u || (!ref_vx && gw * gh >= 2400u)) ? 2u : 1u;
+
+    double sum_s0 = 0.0, sum_sv = 0.0, sum_sref = 0.0, sum_mag = 0.0;
+    uint32_t n_tex = 0, n_mov = 0, n_match = 0;
+
+    for (uint32_t cy = margin_y; cy + margin_y < gh; cy += stride_xy) {
+        for (uint32_t cx = margin_x; cx + margin_x < gw; cx += stride_xy) {
+            uint32_t idx = cy * gw + cx;
+            // Local gradient texture check on 3x3 neighbourhood in y1
+            float gx = cam_fabsf(y1[idx + 1u] - y1[idx - 1u]);
+            float gy = cam_fabsf(y1[idx + gw] - y1[idx - gw]);
+            if (gx + gy < 6.0f) continue;
+
+            const float *dp = depth + (size_t)idx * (depth_stride ? depth_stride : 1u);
+            float z_hw = (depth_stride >= 2u) ? (z_rev ? dp[1] : dp[0]) : dp[0];
+            if (!cam_isfinite_f(z_hw) || z_hw <= 1e-6f || z_hw >= 0.999999f) continue;   // skip sky / clear plane
+
+            double px = ((double)cx + 0.5) * step_x;
+            double py = ((double)cy + 0.5) * step_y;
+            float vx = 0.0f, vy = 0.0f;
+            if (!cam_reproj_px(hom, px, py, (double)z_hw, disp_w, disp_h, &vx, &vy)) continue;
+
+            float dcx = vx * inv_sx, dcy = vy * inv_sy;
+            if ((float)cx + dcx < 2.0f || (float)cx + dcx > (float)(gw - 3u) ||
+                (float)cy + dcy < 2.0f || (float)cy + dcy > (float)(gh - 3u))
+                continue;   // leaves frame border (disocclusion at screen edge)
+
+            n_tex++;
+            float mag = cam_sqrtf(vx * vx + vy * vy);
+            float rdx = 0.0f, rdy = 0.0f, e_ref = 0.0f;
+            if (ref_vx && ref_vy) {
+                rdx = ref_vx[idx] * inv_sx;
+                rdy = ref_vy[idx] * inv_sy;
+                e_ref = cam_patch_sad(y0, y1, gw, gh, (int)cx, (int)cy, rdx, rdy);
+            } else {
+                cam_local_flow(y0, y1, gw, gh, (int)cx, (int)cy, dcx, dcy, &rdx, &rdy, &e_ref);
+            }
+            float rmag = cam_sqrtf((rdx * (float)step_x) * (rdx * (float)step_x) +
+                                   (rdy * (float)step_y) * (rdy * (float)step_y));
+            if (mag < 0.75f && rmag < 0.75f) continue;
+
+            float e0 = cam_patch_sad_int(y0, y1, gw, (int)cx, (int)cy, 0, 0);
+            float ev_c = cam_patch_sad(y0, y1, gw, gh, (int)cx, (int)cy, dcx, dcy);
+
+            n_mov++;
+            sum_s0 += (double)e0;
+            sum_sv += (double)ev_c;
+            sum_sref += (double)e_ref;
+            sum_mag += (double)mag;
+
+            // Cell matches reference flow if v_cam reduces zero-motion error AND is within photometric tolerance of ref flow
+            float tol = 1.75f + 0.12f * e0;
+            if (ev_c + 0.25f < e0 && ev_c <= e_ref + tol)
+                n_match++;
+        }
+    }
+
+    ev->n_tex = n_tex;
+    ev->n_mov = n_mov;
+    ev->n_match = n_match;
+    if (n_mov > 0) {
+        ev->s0 = (float)(sum_s0 / (double)n_mov);
+        ev->sv = (float)(sum_sv / (double)n_mov);
+        ev->sref = (float)(sum_sref / (double)n_mov);
+        ev->sv_s0 = ev->s0 > 1e-3f ? (ev->sv / ev->s0) : 1.0f;
+        ev->match_frac = (float)n_match / (float)n_mov;
+        ev->mean_mag = (float)(sum_mag / (double)n_mov);
+    } else {
+        ev->sv_s0 = 1.0f;
+    }
+    ev->informative = (n_mov >= 20u && ev->mean_mag >= 1.0f && ev->s0 >= 3.0f) ? 1 : 0;
+}
+
+int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev)
+{
+    if (!tr || !ev) return 0;
+    tr->checks++;
+    if (!ev->informative) {
+        tr->neutral++;
+        return 0;
+    }
+    if (ev->sv_s0 <= 0.75f && ev->match_frac >= 0.55f) {
+        tr->bad = 0;
+        if (tr->good < CAM_TRUST_TARGET) tr->good++;
+        if (tr->good >= CAM_TRUST_TARGET) tr->trusted = 1u;
+        return 1;
+    }
+    if (ev->sv_s0 > 1.08f || (ev->sv_s0 > 0.95f && ev->match_frac < 0.25f)) {
+        tr->bad++;
+        if (tr->bad >= CAM_BAD_RESET) {
+            tr->good = 0;
+            tr->bad = 0;
+            tr->trusted = 0;
+            return -2;
+        }
+        return -1;
+    }
+    tr->neutral++;
+    return 0;
+}
+
+const char *cam_zmode_name(uint8_t zmode)
+{
+    switch (zmode) {
+    case CAM_Z_STD:     return "std";
+    case CAM_Z_REV:     return "rev";
+    case CAM_Z_INF_REV: return "inf";
+    default:            return "?";
+    }
+}
+
+const char *cam_layout_name(uint8_t layout)
+{
+    return layout == CAM_LAYOUT_COL ? "col" : "row";
+}
+
+const char *cam_stage_name(uint8_t stage)
+{
+    switch (stage) {
+    case CAM_STAGE_VS: return "vs";
+    case CAM_STAGE_PS: return "ps";
+    case CAM_STAGE_CS: return "cs";
+    default:           return "vs";
+    }
+}
+
+const char *cam_kind_name(uint8_t kind)
+{
+    return kind == CAM_KIND_SRT ? "srt" : "vsharp";
+}
+
+int cam_cache_format(const cam_cache_ent_t *e, char *buf, size_t cap)
+{
+    if (!e || !e->ok || !buf || cap < 96u) return 0;
+    if (e->bytes < 64u || e->bytes > 4096u || e->addr < 0x100000ull || e->addr >= (1ull << 47)) return 0;
+    if (e->off_dw + 16u > e->bytes / 4u) return 0;
+    int n = snprintf(buf, cap,
+                     "cam %010llx sz %u bind %s:%u:%u kind %s off %u prev %d layout %s zmode %s score %d",
+                     (unsigned long long)e->addr, e->bytes,
+                     cam_stage_name(e->stage), (unsigned)e->ud_slot, (unsigned)e->tbl_dw,
+                     cam_kind_name(e->kind), e->off_dw, (int)e->prev_dw,
+                     cam_layout_name(e->layout), cam_zmode_name(e->zmode), (int)e->score);
+    return (n > 0 && (size_t)n < cap) ? 1 : 0;
+}
+
+int cam_cache_parse(const char *line, cam_cache_ent_t *out)
+{
+    if (!line || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    unsigned long long addr = 0;
+    unsigned bytes = 0, ud = 0, tdw = 0, off_dw = 0;
+    int prev_dw = -1, score = 0;
+    char stg[8] = { 0 }, knd[12] = { 0 }, lay[8] = { 0 }, zm[8] = { 0 };
+    if (sscanf(line, "cam %llx sz %u bind %7[^:]:%u:%u kind %11s off %u prev %d layout %7s zmode %7s score %d",
+               &addr, &bytes, stg, &ud, &tdw, knd, &off_dw, &prev_dw, lay, zm, &score) != 11)
+        return 0;
+    if (addr < 0x100000ull || addr >= (1ull << 47) || (addr & 3ull)) return 0;
+    if (bytes < 64u || bytes > 4096u || ud > 15u || (tdw > 256u && tdw != 0xFFFFu)) return 0;
+    if (off_dw + 16u > bytes / 4u) return 0;
+    if (prev_dw != -1 && (prev_dw < 0 || (uint32_t)prev_dw + 16u > bytes / 4u)) return 0;
+
+    if (!strcmp(stg, "vs")) out->stage = CAM_STAGE_VS;
+    else if (!strcmp(stg, "ps")) out->stage = CAM_STAGE_PS;
+    else if (!strcmp(stg, "cs")) out->stage = CAM_STAGE_CS;
+    else return 0;
+
+    if (!strcmp(knd, "vsharp")) out->kind = CAM_KIND_VSHARP;
+    else if (!strcmp(knd, "srt")) out->kind = CAM_KIND_SRT;
+    else return 0;
+
+    if (!strcmp(lay, "row")) out->layout = CAM_LAYOUT_ROW;
+    else if (!strcmp(lay, "col")) out->layout = CAM_LAYOUT_COL;
+    else return 0;
+
+    if (!strcmp(zm, "std")) out->zmode = CAM_Z_STD;
+    else if (!strcmp(zm, "rev")) out->zmode = CAM_Z_REV;
+    else if (!strcmp(zm, "inf")) out->zmode = CAM_Z_INF_REV;
+    else return 0;
+
+    out->addr = (uint64_t)addr;
+    out->bytes = bytes;
+    out->ud_slot = (uint8_t)ud;
+    out->tbl_dw = (uint16_t)tdw;
+    out->off_dw = off_dw;
+    out->prev_dw = (int32_t)prev_dw;
+    out->score = (int32_t)score;
+    out->ok = 1;
+    return 1;
+}
