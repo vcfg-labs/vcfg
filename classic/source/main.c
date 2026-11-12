@@ -2827,6 +2827,7 @@ static void canvas_lite_drop(void)
     g_cv_flex = NULL;
     g_cv_lite = 0;
     g_cv_720 = 0;
+    if (g_canvas_mode) canvas_forget_pool();
 #ifdef VCFG_NETPOOL
     canvas_np_drop();
 #endif
@@ -4297,6 +4298,9 @@ static void *io_thread(void *arg)
         }
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
+#endif
+#if defined(CV_LITE) && CV_C2
+        if (g_canvas_mode) canvas_c2_io_tick();
 #endif
 #if CV_MV_FG
         if (g_canvas_mode && gv_mvfg_on()) canvas_mv_gate_io_tick(sceKernelGetProcessTime());
