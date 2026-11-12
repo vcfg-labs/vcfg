@@ -103,6 +103,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_NONE_DEC:      snprintf(t, sizeof(t), "VCFG: векторы не найдены — ни один вариант не подошёл"); break;
     case VN_NONE_OFF:      snprintf(t, sizeof(t), "VCFG: векторы выключены — проверки не проходят"); break;
     case VN_NONE_CACHE:    snprintf(t, sizeof(t), "VCFG: векторы не ищу — не подошли в прошлых запусках"); break;
+    case VN_CAM:           snprintf(t, sizeof(t), "VCFG: нашёл камеру"); break;
     default: break;
     }
     return vn_copy_utf8(out, cap, t);
@@ -124,7 +125,7 @@ static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        (k >= VN_NONE_TIME && k <= VN_NONE_CACHE); }
+                                        k == VN_CAM || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 
 static void vn_put(uint32_t kind, uint32_t a, uint32_t b, const char *s)

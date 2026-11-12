@@ -7094,7 +7094,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
                   g_cfg.shave_mode, g_cfg.reg_mode);
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
-        if (m == 8 && g_canvas_mode) gv_probe_load(alloc_gv_dm);   // diagnostics only: needs /data/bb_probe/depth_probe
+        if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); }   // diagnostics / cam_cb observation
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

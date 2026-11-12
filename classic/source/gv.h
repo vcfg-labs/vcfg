@@ -39,6 +39,8 @@ int  gv_armed(void);
 // file /data/bb_probe/depth_dump_now). Armed only if /data/bb_probe/depth_probe lists this title or '*'; never
 // changes the generated frame. Returns 1 if armed (gv_armed() is then 1 too).
 int  gv_probe_load(void *(*alloc)(size_t len, size_t align, int type));
+// cam_cb Stage 1 (/data/bb_probe/cam_cb): standalone camera constant-buffer observation (never changes the displayed frame)
+int  gv_cam_load(void *(*alloc)(size_t len, size_t align, int type));
 // depth_fg (canvas build): /data/bb_probe/depth_fg lists the title. gv_zfg_target fills the T# of the cached game depth
 // target (1920x1080 Z32F / Z16) and returns 1, or 0 = run the frame generator without depth. gv_zfg_invalid: the
 // canvas found the depth invalid: drop it and rescan.

@@ -108,6 +108,9 @@ static void gvp_frame_end(void)
     sl->t_end = sceKernelGetProcessTime();
     sl->dfmt = g_pd_dfmt; sl->dpitch = g_pd_dpitch; sl->dtile = g_pd_dtile;
     sl->cmask = sl->fmask = 0; sl->fs = 0;
+#ifdef GVCAM_HOOK
+    gvcam_pair_claim(s);
+#endif
     __atomic_store_n(&sl->st, 1, __ATOMIC_RELEASE);
     g_gp_pend = s;
     g_gp_next = s + 1;
@@ -136,6 +139,9 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;                                        // CS_PARTIAL_FLUSH
     *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)l0; *p++ = 0x40000000u | ((uint32_t)(l0 >> 32) & 0xFFFFu); *p++ = fs; *p++ = 0;
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13; *p++ = (uint32_t)l0; *p++ = (uint32_t)(l0 >> 32); *p++ = fs; *p++ = 0xFFFFFFFFu; *p++ = 0x0A;
+#ifdef GVCAM_HOOK
+    p = gvcam_emit_dma(p, s);
+#endif
     uint64_t acq_a[PP_MAXCAP]; uint32_t nacq = 0;   // targets already acquired (.xy / .zw of one RGBA16: one action)
     uint32_t cm = 0, fm = 0;
     const gvp_cap_t *zc = NULL;
@@ -383,6 +389,9 @@ static void gvp_plan(int full, int hunt)
         }
     }
     GP.ncap = n;
+#ifdef GVCAM_HOOK
+    gvcam_pair_plan(hunt);
+#endif
 }
 
 // ---- full scene writer: pp_scene_hdr_t, Y0, C0, Y1, C1, depth (24 bits), pad; streamed from the full block
@@ -620,6 +629,9 @@ static void gvp_eval(uint64_t now)
     int why = pp_motion(GQ.y0, GQ.y1, g->gw, g->gh, &GQ.cfg, &mo);
     if (why != PP_OK) { GQ.rej[why]++; GQ.keep_fail += !GP.hunt; gvp_reset_slots(); return; }
     if (GP.hunt) { GQ.keep_next = 1; gvp_reset_slots(); return; }   // stage 2 on the next frames
+#ifdef GVCAM_HOOK
+    gvcam_on_pair(now);
+#endif
     int want_pair = GQ.kept < GQ.cfg.n && (!GQ.t_keep || now - GQ.t_keep >= (uint64_t)GQ.cfg.gap_s * 1000000u);
     int full_due = GQ.cfg.full && !GQ.fw_on && GQ.scenes < GQ.cfg.scenes &&
                    (!GQ.t_scene || now - GQ.t_scene >= (uint64_t)GQ.cfg.gap_s * 1000000u);

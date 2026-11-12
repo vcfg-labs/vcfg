@@ -23,6 +23,7 @@ enum {
     VN_NONE_DEC,         // gave up: every decode of every candidate failed
     VN_NONE_OFF,         // gave up: the canvas switched game vectors off
     VN_NONE_CACHE,       // gave up at load: gvcache says vectors failed in earlier sessions
+    VN_CAM,              // cam_cb: camera ViewProj confirmed in the shadow (30/30 good checks)
     VN_KINDS
 };
 
