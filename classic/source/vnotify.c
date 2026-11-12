@@ -13,6 +13,21 @@ int vn_host_flag(char *b, int cap);
 
 // ---------------------------------------------------------------------------------------------------------------
 // pure part
+_Static_assert(VN_KINDS <= 32, "vn_queue_t.once bitmask fits in uint32_t");
+
+static const char *vn_reason_ru(const char *s)
+{
+    if (!s || !s[0]) return "нет условий";
+    if (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") || strstr(s, "GPU MEM") ||
+        strstr(s, "POOL") || strstr(s, "BUDGET"))
+        return "мало памяти";
+    if (strstr(s, "HDR") || strstr(s, "PQ") || strstr(s, "8874")) return "HDR PQ";
+    if (strstr(s, "NEO")) return "PS4 Pro";
+    if (strstr(s, "RES")) return "разрешение";
+    if (strstr(s, "FORMAT") || strstr(s, "FMT")) return "формат кадра";
+    return "нет условий";
+}
+
 uint32_t vn_utf8_chars(const char *s)
 {
     uint32_t n = 0;
@@ -103,6 +118,50 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_NONE_DEC:      snprintf(t, sizeof(t), "VCFG: векторы не найдены — ни один вариант не подошёл"); break;
     case VN_NONE_OFF:      snprintf(t, sizeof(t), "VCFG: векторы выключены — проверки не проходят"); break;
     case VN_NONE_CACHE:    snprintf(t, sizeof(t), "VCFG: векторы не ищу — не подошли в прошлых запусках"); break;
+    case VN_LADDER_CV_GAME:
+        snprintf(t, sizeof(t), a ? "VCFG: канва (компактная) включена в памяти игры"
+                                 : "VCFG: канва включена в памяти игры");
+        break;
+    case VN_LADDER_CV_POOL:
+        snprintf(t, sizeof(t), a == 10u ? "VCFG: канва 10-бит включена через внешний пул"
+                                        : "VCFG: в памяти игры тесно — канва через внешний пул");
+        break;
+    case VN_LADDER_CV_10BIT:
+        snprintf(t, sizeof(t), "VCFG: формат 10-бит (0x88000000) — канва включена автоматически");
+        break;
+    case VN_LADDER_CLASSIC:
+        if (s && (strstr(s, "LOWMEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
+            if (a > 0u) snprintf(t, sizeof(t), "VCFG: канве не хватило %u.%u МБ — включена классика 2.36", a / 10u, a % 10u);
+            else snprintf(t, sizeof(t), "VCFG: канве не хватило памяти — включена классика 2.36");
+        } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
+            snprintf(t, sizeof(t), "VCFG: формат HDR PQ (0x%08x) — канва нельзя, классика 2.36", b ? b : 0x88740000u);
+        } else if (s && strstr(s, "NEO")) {
+            snprintf(t, sizeof(t), "VCFG: консоль PS4 Pro — канва 1080p нельзя, классика 2.36");
+        } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
+            snprintf(t, sizeof(t), "VCFG: разрешение %ux%u — канва нельзя, классика 2.36", a, b);
+        } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT"))) {
+            snprintf(t, sizeof(t), "VCFG: формат 0x%08x — канва нельзя, включена классика 2.36", b);
+        } else {
+            snprintf(t, sizeof(t), "VCFG: канва не встала (%s) — включена классика 2.36", vn_reason_ru(s));
+        }
+        break;
+    case VN_LADDER_NATIVE_60:
+        snprintf(t, sizeof(t), "VCFG: игра уже идёт в 60 к/с — генерация не нужна");
+        break;
+    case VN_LADDER_SCAN_ONLY:
+        if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
+                  strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET")) && a > 0u) {
+            snprintf(t, sizeof(t), "VCFG: мало памяти (-%u.%u МБ) — игра нативно, ищу векторы", a / 10u, a % 10u);
+        } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
+            snprintf(t, sizeof(t), "VCFG: формат HDR PQ (0x%08x) — без генерации, ищу векторы", b ? b : 0x88740000u);
+        } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
+            snprintf(t, sizeof(t), "VCFG: разрешение %ux%u — без генерации, ищу векторы", a, b);
+        } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT")) && b > 0u) {
+            snprintf(t, sizeof(t), "VCFG: формат кадра 0x%08x — без генерации, ищу векторы", b);
+        } else {
+            snprintf(t, sizeof(t), "VCFG: без генерации (%s) — игра не тронута, ищу векторы", vn_reason_ru(s));
+        }
+        break;
     default: break;
     }
     return vn_copy_utf8(out, cap, t);
@@ -124,7 +183,8 @@ static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        (k >= VN_NONE_TIME && k <= VN_NONE_CACHE); }
+                                        (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 
 static void vn_put(uint32_t kind, uint32_t a, uint32_t b, const char *s)
@@ -136,6 +196,7 @@ static void vn_put(uint32_t kind, uint32_t a, uint32_t b, const char *s)
 }
 void vn_event(uint32_t kind, uint32_t a, uint32_t b) { vn_put(kind, a, b, NULL); }
 void vn_event_s(uint32_t kind, const char *s) { vn_put(kind, 0, 0, s); }
+void vn_event_full(uint32_t kind, uint32_t a, uint32_t b, const char *s) { vn_put(kind, a, b, s); }
 
 static int vn_flag_off(void)
 {

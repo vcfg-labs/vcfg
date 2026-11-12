@@ -12,13 +12,17 @@ D. static: file I/O only in slog_io_tick, called only from main.c io_thread; gv.
 import json
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+CFG_PATH = ROOT / "config.json"
+cfg = json.loads(CFG_PATH.read_text(encoding="utf-8")) if CFG_PATH.exists() else {}
 SRC = ROOT / "classic" / "source"
-LLVM = pathlib.Path(cfg["llvm_bin"])
+LLVM = pathlib.Path(cfg["llvm_bin"]) if "llvm_bin" in cfg else None
+USE_WIN_LLI = sys.platform == "win32" and LLVM is not None and (LLVM / "clang.exe").exists()
 OUT = ROOT / "build" / "tests" / "scanlog"
 
 MAIN = r"""
@@ -59,6 +63,7 @@ int main(void)
     uint64_t win = 0;
     ASSERT(slog_want("GVW scan 5", now_us, &win) && slog_want("\x01GVP x", now_us, &win) && slog_want("notify: VCFG", now_us, &win));
     ASSERT(slog_want("gvcache: seeded", now_us, &win) && slog_want("INERT: x", now_us, &win) && !slog_want("STAT gnm", now_us, &win));
+    ASSERT(slog_want("LADDER step 1 (canvas_game): ok", now_us, &win));
     ASSERT(slog_want("NET pass: a", now_us, &win) && slog_want("CANVAS: b", now_us + 100000, &win));
     ASSERT(!slog_want("PASSES ms: c", now_us + 400000, &win) && !slog_want("NET pass: d", now_us + 9000000, &win));
     ASSERT(slog_want("\x01PASSES ms: e", now_us + 10000000, &win));
@@ -88,11 +93,19 @@ int main(void)
 
 def run() -> str:
     OUT.mkdir(parents=True, exist_ok=True)
-    src, bc = OUT / "sl.c", OUT / "sl.bc"
+    src = OUT / "sl.c"
     src.write_text(MAIN, encoding="utf-8")
-    subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w",
-                    "-I", str(SRC), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
-    r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True)
+    if USE_WIN_LLI:
+        bc = OUT / "sl.bc"
+        subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w",
+                        "-I", str(SRC), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+        r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True)
+    else:
+        exe = OUT / "sl"
+        cc = shutil.which("clang") or shutil.which("cc")
+        assert cc, "no host C compiler found"
+        subprocess.run([cc, "-O0", "-fno-builtin", "-w", "-I", str(SRC), str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
     if r.returncode != 0:
         print(r.stdout[-6000:])
         print(r.stderr[-3000:])

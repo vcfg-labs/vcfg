@@ -23,6 +23,12 @@ enum {
     VN_NONE_DEC,         // gave up: every decode of every candidate failed
     VN_NONE_OFF,         // gave up: the canvas switched game vectors off
     VN_NONE_CACHE,       // gave up at load: gvcache says vectors failed in earlier sessions
+    VN_LADDER_CV_GAME,   // frame-120 ladder step 1: canvas in game memory (a = lite mode, 0 = full)
+    VN_LADDER_CV_POOL,   // frame-120 ladder step 2: canvas via external netpool (a = 10 when 10-bit)
+    VN_LADDER_CV_10BIT,  // frame-120 ladder step 3: 2_10_10_10 (0x88000000) ~30 fps auto-enabled canvas_10bit
+    VN_LADDER_CLASSIC,   // frame-120 ladder step 4: classic 2.36 fallback (a = shortfall*10 MB or w, b = fmt or h, s = reason)
+    VN_LADDER_NATIVE_60, // frame-120 ladder step 5: native 60 fps, FG not needed
+    VN_LADDER_SCAN_ONLY, // frame-120 ladder step 5: <=30 fps native + PM4/profile scan-only (a = shortfall*10 or w, b = fmt or h, s = reason)
     VN_KINDS
 };
 
@@ -58,6 +64,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
 // plugin API
 void vn_event(uint32_t kind, uint32_t a, uint32_t b);
 void vn_event_s(uint32_t kind, const char *s);
+void vn_event_full(uint32_t kind, uint32_t a, uint32_t b, const char *s);
 // FG inert reason (main.c g_inert_reason) -> the event kind (VN_INERT_*), -1 = not inert
 int vn_inert_kind(const char *reason);
 // IO thread: the flag at the first call; sends at most one message. Returns 1 with the text in *sent (for the logs)
