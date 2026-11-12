@@ -42,6 +42,7 @@
 #define CTX_PA_CL_VPORT_YOFFSET 0x112
 #define CTX_DB_DEPTH_CONTROL    0x200
 #define CTX_CB_COLOR_CONTROL    0x202
+#define CTX_PA_SC_MODE_CNTL_0   0x292   // bit 1: VPORT_SCISSOR_ENABLE
 #define CTX_CB_COLOR0_BASE      0x318   // + 15 * n for target n (0x3C bytes per target)
 #define CB_STRIDE 15
 #define CB_BASE   0
@@ -94,6 +95,8 @@ typedef struct {
                                    // added); its draws / zdraws 20 are placeholders for the ranking, wdraws / wzdraws are
                                    // the real CB/DB writes (0 = never a render / depth target in this frame). Read by the
                                    // alias rule (mark_alias_full), pm4_merge and the gv_wide writer-unknown gate
+#define PM4RT_HTILE_DIRTY 0x2000u  // compressed HTILE DB writes ran after the last HTILE decompress on this surface
+#define PM4RT_ZCOPY       0x4000u  // T#-only depth surface populated by a CS raw V# buffer copy from a DB depth target
 
 typedef struct {
     uint64_t base, size;        // bytes
@@ -140,6 +143,11 @@ typedef uint64_t (*pm4_clock_us_fn)(void *user);
 enum { PM4_FULL = 1, PM4_TRACK = 2 };
 enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3, PM4_ABORT_UNREADABLE = 4,
        PM4_ABORT_RESYNC = 5 };   // RESYNC: resumed walk, the frame no longer has the pass of the cursor (rs_mismatch)
+
+#define PM4_MAX_ZOP    32u
+#define PM4_MAX_CSCOPY 16u
+typedef struct { uint64_t base; uint32_t pitch, fmt, ndec; uint8_t has_c, end_c; } pm4_zop_t;
+typedef struct { uint64_t a, b, bytes; } pm4_cscopy_t;
 
 typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
@@ -231,6 +239,8 @@ typedef struct {
     uint64_t seen_tbl[256];     // descriptor tables already scanned this frame (open addressing, 0 = empty)
     uint32_t ord_n; uint64_t ord_addr[8];   // distinct addresses seen with the tracked descriptor
     int32_t  cur_entry; uint32_t cur_top_off; uint32_t cur_depth;
+    pm4_zop_t zop[PM4_MAX_ZOP]; uint32_t nzop;
+    pm4_cscopy_t cscopy[PM4_MAX_CSCOPY]; uint32_t ncscopy;
 } pm4_frame_t;
 
 void pm4_frame_begin(pm4_frame_t *f);

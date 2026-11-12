@@ -94,6 +94,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->tables_us = 0; f->mem_calls = f->mem_q = f->mem_gap = f->mem_us = 0;
     memset(f->seen_tbl, 0, sizeof(f->seen_tbl));
     f->ord_n = 0;
+    f->nzop = 0; f->ncscopy = 0;
 }
 
 // jump resume: continue here (dword `at` of the current entry) with the counters of the stop point
@@ -171,6 +172,7 @@ static void active_area(const pm4_frame_t *f, uint32_t pitch, uint32_t ah, uint3
                             CTX_PA_SC_VPORT_SCISSOR_0_BR };
     uint32_t mw = pitch, mh = ah;
     for (int i = 0; i < 4; i++) {
+        if (i == 3 && !(f->ctx[CTX_PA_SC_MODE_CNTL_0] & 2u)) continue;   // VPORT_SCISSOR_ENABLE (PA_SC_MODE_CNTL_0 bit 1)
         uint32_t v = f->ctx[r[i]], x = br_x(v), y = br_y(v);
         if (x >= 8 && x < mw) mw = x;   // scissors that are "wide open" (0x4000) are clamped to the surface
         if (y >= 8 && y < mh) mh = y;
@@ -444,6 +446,81 @@ static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb)
 // kShaderInputUsageImmResource / kShaderInputUsagePtrResourceTable / ExtendedUserData). We do not know the shader's
 // input usage table, so both readings are tried; inside EUD tables, descriptors are 2-dword (8-byte) aligned because
 // 64-bit pointers occupy 2 dwords before 8-dword T# descriptors.
+typedef struct { uint64_t base, bytes; } cs_vbuf_t;
+
+static void cscopy_add(pm4_frame_t *f, uint64_t a, uint64_t b, uint64_t bytes)
+{
+    if (a == b) return;
+    for (uint32_t i = 0; i < f->ncscopy; i++)
+        if (f->cscopy[i].bytes == bytes &&
+            ((f->cscopy[i].a == a && f->cscopy[i].b == b) || (f->cscopy[i].a == b && f->cscopy[i].b == a)))
+            return;
+    if (f->ncscopy < PM4_MAX_CSCOPY) {
+        f->cscopy[f->ncscopy].a = a;
+        f->cscopy[f->ncscopy].b = b;
+        f->cscopy[f->ncscopy].bytes = bytes;
+        f->ncscopy++;
+    }
+}
+
+// Recognise a 256B-aligned GCN7 V# buffer descriptor (SQ_BUF_RSRC_WORD0..3) covering a surface-sized byte range.
+// On PS4 GNM, word 1 bits 11:0 hold BASE_ADDRESS_HI (44-bit GPU VA) while bits 15:12 hold Gnm::Buffer metadata.
+static void vsharp_collect(cs_vbuf_t *vb, uint32_t *nvb, uint32_t cap, const uint32_t *v)
+{
+    if ((v[0] & 0xFFu) != 0u || (v[3] >> 30) != 0u) return;
+    uint32_t dfmt = (v[3] >> 15) & 0xFu;
+    if (dfmt == 0u || dfmt == 15u) return;
+    uint64_t base = (uint64_t)v[0] | ((uint64_t)(v[1] & 0xFFFu) << 32);
+    if (base < 0x100000ull || base >= (1ull << 44)) return;
+    uint32_t stride = (v[1] >> 16) & 0x3FFFu;
+    if (!(stride == 0u || stride == 1u || stride == 2u || stride == 4u || stride == 8u || stride == 16u)) return;
+    uint64_t bytes = stride ? (uint64_t)stride * v[2] : (uint64_t)v[2];
+    if (bytes < 640ull * 360ull * 2ull || bytes > (64ull << 20)) return;
+    for (uint32_t i = 0; i < *nvb; i++)
+        if (vb[i].base == base && vb[i].bytes == bytes) return;
+    if (*nvb < cap) { vb[*nvb].base = base; vb[*nvb].bytes = bytes; (*nvb)++; }
+}
+
+static void zop_record(pm4_frame_t *f, uint64_t base, uint32_t pitch, uint32_t fmt, int is_decomp)
+{
+    uint32_t k = 0;
+    for (; k < f->nzop; k++) {
+        if (f->zop[k].base == base && f->zop[k].fmt == fmt &&
+            (!f->zop[k].pitch || !pitch || f->zop[k].pitch == pitch)) {
+            if (!f->zop[k].pitch && pitch) f->zop[k].pitch = pitch;
+            break;
+        }
+    }
+    if (k == f->nzop) {
+        if (f->nzop >= PM4_MAX_ZOP) return;
+        k = f->nzop++;
+        memset(&f->zop[k], 0, sizeof(f->zop[k]));
+        f->zop[k].base = base; f->zop[k].pitch = pitch; f->zop[k].fmt = fmt;
+    }
+    if (is_decomp) { f->zop[k].ndec++; f->zop[k].end_c = 0; }
+    else { f->zop[k].has_c = 1; f->zop[k].end_c = 1; }
+}
+
+static void zop_sync_rt(pm4_frame_t *f, int include_tsonly)
+{
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        pm4_rt_t *r = &f->rt[i];
+        if (!r->d.depth || (!include_tsonly && !r->wdraws)) continue;
+        for (uint32_t k = 0; k < f->nzop; k++) {
+            if (f->zop[k].base == r->base && f->zop[k].fmt == r->d.fmt &&
+                (!f->zop[k].pitch || f->zop[k].pitch == r->d.pitch)) {
+                if (f->zop[k].ndec && r->wdraws) {
+                    r->flags |= PM4RT_DECOMP;
+                    if (f->zop[k].ndec > r->decomp) r->decomp = f->zop[k].ndec;
+                }
+                if (f->zop[k].ndec && f->zop[k].end_c) r->flags |= PM4RT_HTILE_DIRTY;
+                else r->flags &= ~PM4RT_HTILE_DIRTY;
+                break;
+            }
+        }
+    }
+}
+
 static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t *t0p);
 static void scan_user_data(pm4_frame_t *f, const uint32_t *ud, int cs)
 {
@@ -454,7 +531,10 @@ static void scan_user_data(pm4_frame_t *f, const uint32_t *ud, int cs)
 static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t *t0p)
 {
 #define t0 (*t0p)
+    cs_vbuf_t vb[16];
+    uint32_t nvb = 0;
     for (int i = 0; i + 8 <= 16; i++) tsharp_match(f, ud + i, cs);
+    if (cs) for (int i = 0; i + 4 <= 16; i++) vsharp_collect(vb, &nvb, 16u, ud + i);
     for (int i = 0; i + 2 <= 16; i++) {
         uint64_t p = (uint64_t)ud[i] | ((uint64_t)ud[i + 1] << 32);
         if ((p & 3u) || p < 0x100000u || p >= (1ull << 47)) continue;
@@ -465,6 +545,7 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t
         if (!max_dw) continue;
         f->tables_read++;
         for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) tsharp_match(f, tb + j, cs);
+        if (cs) for (uint32_t j = 0; j + 4u <= max_dw; j += 2u) vsharp_collect(vb, &nvb, 16u, tb + j);
         // Support 1 level of nested EUD -> ResourceTable pointer indirection in the first 16 EUD slots
         for (uint32_t j = 0; j + 2u <= max_dw && j < 32u; j += 2u) {
             uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
@@ -475,7 +556,14 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, int cs, uint64_t
             if (!max_dw2) continue;
             f->tables_read++;
             for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) tsharp_match(f, tb2 + k, cs);
+            if (cs) for (uint32_t k = 0; k + 4u <= max_dw2; k += 2u) vsharp_collect(vb, &nvb, 16u, tb2 + k);
         }
+    }
+    if (cs && nvb >= 2u) {
+        for (uint32_t u = 0; u < nvb; u++)
+            for (uint32_t w = u + 1u; w < nvb; w++)
+                if (vb[u].base != vb[w].base && vb[u].bytes == vb[w].bytes)
+                    cscopy_add(f, vb[u].base, vb[w].base, vb[u].bytes);
     }
 }
 #undef t0
@@ -560,13 +648,18 @@ static void on_draw(pm4_frame_t *f)
                 r->last_draw = f->draws; r->last_pass = f->passes;
                 if (!r->w || (t[i].w >= 320u && t[i].h >= 180u &&
                               !((r->flags & PM4RT_SAMPLED) && r->w < t[i].w) &&
-                              !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t[i].w == r->d.pitch))) {
+                              !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t[i].w == r->d.pitch) &&
+                              !(r->wdraws > 64u && (uint64_t)t[i].w * t[i].h * 2u < (uint64_t)r->w * r->h))) {
                     r->w = t[i].w; r->h = t[i].h;
                 }
                 r->slot_mask |= 1u << t[i].slot;
                 r->flags |= t[i].flags;
                 if (ncb > 1 && t[i].slot < 8) r->flags |= PM4RT_WITHMRT;
-                if (t[i].d.depth) r->zfunc[zfunc]++;
+                if (t[i].d.depth) {
+                    r->zfunc[zfunc]++;
+                    if ((t[i].flags & PM4RT_COMPRESSED) && !(f->ctx[CTX_DB_RENDER_CONTROL] & 0x6Cu))
+                        zop_record(f, t[i].base, t[i].d.pitch, t[i].d.fmt, 0);
+                }
                 r->clear_word[0] = t[i].clr[0]; r->clear_word[1] = t[i].clr[1];
                 r->flags &= ~PM4RT_ALIASED;      // written again: the alias (if any) was before this epoch
             }
@@ -595,11 +688,16 @@ static void on_draw(pm4_frame_t *f)
         // 5 STENCIL_COMPRESS_DISABLE, 6 DEPTH_COMPRESS_DISABLE). Such a pass may not write Z, so it is matched
         // against the targets already in the table by the bound DB_Z_WRITE_BASE.
         uint32_t rc = f->ctx[CTX_DB_RENDER_CONTROL], zb = f->ctx[CTX_DB_Z_WRITE_BASE];
-        if ((rc & 0x6Cu) && zb && (f->ctx[CTX_DB_Z_INFO] & 3u)) {
+        uint32_t zi = f->ctx[CTX_DB_Z_INFO];
+        if ((rc & 0x6Cu) && zb && (zi & 3u)) {
+            uint32_t ds = f->ctx[CTX_DB_DEPTH_SIZE];
+            uint32_t zp = ds ? (((ds & 0x7FFu) + 1u) * 8u) : 0u;
             f->zdecomp++;
+            zop_record(f, (uint64_t)zb << 8, zp, zi & 3u, 1);
             for (uint32_t i = 0; i < f->nrt; i++)
                 if (f->rt[i].d.depth && f->rt[i].base == ((uint64_t)zb << 8)) { f->rt[i].flags |= PM4RT_DECOMP; f->rt[i].decomp++; }
         }
+        zop_sync_rt(f, 0);
         if (!skip) {
             scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 0);
             scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0);
@@ -960,6 +1058,8 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
+    for (uint32_t i = 0; i < acc->ncscopy; i++)
+        cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
 }
 
 // work-notify: additive merge (see pm4scan.h). cur walked [cursor, end of the piece) fully and nothing before it, acc
@@ -996,7 +1096,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
         } else {
             uint32_t pa = a->draws - a->wdraws, pr = r->draws - r->wdraws;          // T#-only placeholders
             uint32_t za = a->zdraws - a->wzdraws, zr = r->zdraws - r->wzdraws;
-            uint32_t written_cur = r->wdraws + r->wzdraws;
+            uint32_t written_cur = r->wdraws + r->wzdraws, cw = r->wdraws;
             r->draws = (pa > pr ? pa : pr) + a->wdraws + r->wdraws;
             r->zdraws = (za > zr ? za : zr) + a->wzdraws + r->wzdraws;
             r->wdraws += a->wdraws; r->wzdraws += a->wzdraws;
@@ -1024,6 +1124,9 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
             r->samp_ps += a->samp_ps; r->samp_cs += a->samp_cs;
             if (!written_cur) { r->w = a->w; r->h = a->h; }   // the size of its last write / its entry (acc's)
             else if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
+            else if (r->wdraws > 64u && cw <= 64u && (uint64_t)r->w * r->h * 2u < (uint64_t)a->w * a->h) {
+                r->w = a->w; r->h = a->h;
+            }
             if (!written_cur) { r->clear_word[0] = a->clear_word[0]; r->clear_word[1] = a->clear_word[1]; }
         }
         for (uint32_t j = 0; j < n0; j++) {   // cur's T#-only sightings of this target: its sampling
@@ -1072,6 +1175,34 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
     cur->zdecomp += acc->zdecomp; cur->dma += acc->dma; cur->badpkt += acc->badpkt;
+    {
+        pm4_zop_t orig[PM4_MAX_ZOP];
+        uint32_t norig = cur->nzop;
+        memcpy(orig, cur->zop, norig * sizeof(orig[0]));
+        memcpy(cur->zop, acc->zop, acc->nzop * sizeof(orig[0]));
+        cur->nzop = acc->nzop;
+        for (uint32_t i = 0; i < norig; i++) {
+            uint32_t k = 0;
+            for (; k < cur->nzop; k++) {
+                if (cur->zop[k].base == orig[i].base && cur->zop[k].fmt == orig[i].fmt &&
+                    (!cur->zop[k].pitch || !orig[i].pitch || cur->zop[k].pitch == orig[i].pitch)) {
+                    if (!cur->zop[k].pitch && orig[i].pitch) cur->zop[k].pitch = orig[i].pitch;
+                    break;
+                }
+            }
+            if (k == cur->nzop) {
+                if (cur->nzop >= PM4_MAX_ZOP) continue;
+                cur->zop[cur->nzop++] = orig[i];
+            } else {
+                cur->zop[k].ndec += orig[i].ndec;
+                cur->zop[k].has_c |= orig[i].has_c;
+                if (orig[i].ndec || orig[i].has_c) cur->zop[k].end_c = orig[i].end_c;
+            }
+        }
+        zop_sync_rt(cur, 0);
+    }
+    for (uint32_t i = 0; i < acc->ncscopy; i++)
+        cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
 }
 
 // a known PM4 type-3 opcode (GCN / GNM command streams): the header chain of pm4_sync
@@ -1298,6 +1429,33 @@ static int ar_match(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh)
 
 void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
 {
+    zop_sync_rt(f, 1);
+    for (uint32_t c = 0; c < f->ncscopy; c++) {
+        uint64_t a = f->cscopy[c].a, b = f->cscopy[c].b, bytes = f->cscopy[c].bytes;
+        for (int dir = 0; dir < 2; dir++) {
+            uint64_t sb = dir ? b : a, db = dir ? a : b;
+            const pm4_rt_t *src = NULL;
+            for (uint32_t i = 0; i < f->nrt; i++) {
+                const pm4_rt_t *r = &f->rt[i];
+                if (r->d.depth && r->base == sb && r->wdraws > 0 && !(r->flags & PM4RT_MSAA) && r->size == bytes) {
+                    src = r;
+                    break;
+                }
+            }
+            if (!src) continue;
+            for (uint32_t j = 0; j < f->nrt; j++) {
+                pm4_rt_t *dst = &f->rt[j];
+                if (dst->d.depth && dst->base == db && (dst->flags & PM4RT_TSONLY) && !dst->wdraws &&
+                    (dst->flags & PM4RT_SAMPLED) && !(dst->flags & PM4RT_ALIASED) &&
+                    dst->d.fmt == src->d.fmt && dst->d.num == src->d.num && dst->d.pitch == src->d.pitch &&
+                    bytes >= dst->size) {
+                    dst->flags |= PM4RT_ZCOPY;
+                    if (src->zfunc[1] + src->zfunc[3] + src->zfunc[4] + src->zfunc[6] > 0u)
+                        memcpy(dst->zfunc, src->zfunc, sizeof(dst->zfunc));
+                }
+            }
+        }
+    }
     uint32_t tot = f->draws ? f->draws : 1u;
     uint32_t z_w = 0, z_h = 0, z_best_draws = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
@@ -1331,7 +1489,9 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
             if (r->draws >= 50) s += 20; else if (r->draws >= 10) s += 10;
             if (r->flags & PM4RT_SAMPLED) s += 10;
             if (r->flags & PM4RT_MSAA) s -= 50;
-            if (r->first_draw * 2u > tot) s -= 10;                      // depth of a late pass (shadow / UI)
+            if (!(r->flags & PM4RT_ZCOPY) && r->first_draw * 2u > tot) s -= 10;   // depth of a late pass (shadow / UI)
+            if (r->flags & PM4RT_ZCOPY) s += 15;                        // clean CS copy of DB depth sampled as T#
+            if (r->flags & PM4RT_HTILE_DIRTY) s -= 15;                  // HTILE re-dirtied after last decompress
         } else {
             if (r->flags & PM4RT_DISPLAY) { r->score = -1000; continue; }
             if (r->nch == 2) s += 40;
