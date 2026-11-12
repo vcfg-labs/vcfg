@@ -22,6 +22,7 @@
 #define GVCAM_MAX_CAND    8
 #define GVCAM_PERIOD_HUNT 30u        // capture 2 consecutive frames every 30 frames while untrusted (~1 s at 30 fps)
 #define GVCAM_PERIOD_OK   120u       // health-check every 120 frames once 30/30 trusted (~4 s at 30 fps)
+#define GVCAM_UNMAP_DELAY 4u         // minimum completed flips after the last GPU-retired fragment before munmap
 
 typedef struct {
     int      used, dead, seeded;
@@ -103,6 +104,8 @@ static struct {
     uint32_t slot_gpu_mask[2][2];
     uint32_t slot_cb_mask[2][2];
     uint32_t last_probe_frame, probes, evals, watch_walks, watch_us_max;
+    uint32_t emit_fs[2], last_emit_frame;
+    uint8_t  emitted_any, gpu_ready;
     uint64_t watch_us_sum, gpu_ticks;
     uint32_t gpu_n;
     uint64_t t_arm, t_last_scan;
@@ -235,19 +238,40 @@ static int gvcam_ensure_mem(void)
     return 1;
 }
 
+static int gvcam_gpu_labels_done(void)
+{
+    if (GCAM.stuck || GQ.stuck) return 0;
+    if (!g_gcm) return 1;
+    for (int s = 0; s < 2; s++) {
+        if (!GCAM.emit_fs[s]) continue;
+        volatile uint64_t *ctl = (volatile uint64_t *)GVCAM_CTL(s);
+        if ((uint32_t)ctl[1] != GCAM.emit_fs[s]) return 0;
+    }
+    return 1;
+}
+
 static void gvcam_free_mem(const char *why)
 {
     __atomic_store_n(&GCAM.done, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&GCAM.want, 0, __ATOMIC_RELEASE);
     if (!g_gcm && !g_gcg) return;
-    // Wait until any in-flight standalone or gvpairs probe has completely retired before unmapping
-    if (g_gcm_pend >= 0 || __atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) != 0 ||
-        __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE) != 0 ||
-        __atomic_load_n(&GP.want, __ATOMIC_ACQUIRE) > 0 || g_gp_pend >= 0 ||
-        __atomic_load_n(&GPS[0].st, __ATOMIC_ACQUIRE) != 0 ||
-        __atomic_load_n(&GPS[1].st, __ATOMIC_ACQUIRE) != 0)
-        return;
+    if (GCAM.stuck || GQ.stuck) return;
+    // Check all pending/in-flight slots, GPU EOP labels, and N-frame retirement delay INSIDE g_lock
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    int labels_ok = gvcam_gpu_labels_done();
+    int slots_idle = (!GCAM.stuck && !GQ.stuck &&
+                      g_gcm_pend < 0 &&
+                      __atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) == 0 &&
+                      __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE) == 0 &&
+                      g_gp_pend < 0 &&
+                      __atomic_load_n(&GPS[0].st, __ATOMIC_ACQUIRE) == 0 &&
+                      __atomic_load_n(&GPS[1].st, __ATOMIC_ACQUIRE) == 0);
+    if (slots_idle && labels_ok) GCAM.gpu_ready = 1u;
+    int delay_ok = !GCAM.emitted_any || ((uint32_t)(R.frames - GCAM.last_emit_frame) >= GVCAM_UNMAP_DELAY);
+    if (!slots_idle || !labels_ok || !delay_ok || (!g_gcm && !g_gcg)) {
+        __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+        return;
+    }
     uint8_t *m = g_gcm;
     size_t ms = g_gcm_sz;
     gvcam_data_t *d = g_gcg;
@@ -257,6 +281,8 @@ static void gvcam_free_mem(const char *why)
     g_gcg = NULL;
     g_gcg_pool = 0;
     g_gcm_pend = -1;
+    GCAM.emit_fs[0] = GCAM.emit_fs[1] = 0;
+    GCAM.emitted_any = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (d && !dp) sceKernelMunmap(d, ds);
     if (m) sceKernelMunmap(m, ms);
@@ -601,6 +627,11 @@ static uint32_t *gvcam_emit_dma(uint32_t *p, int bank, int s)
         GCAM.slot_gpu_bytes[bank][s][w] = copy_b;
         GCAM.slot_gpu_mask[bank][s] |= 1u << w;
     }
+    if (GCAM.slot_gpu_mask[bank][s]) {
+        GCAM.last_emit_frame = R.frames;
+        GCAM.emitted_any = 1u;
+        GCAM.gpu_ready = 0u;
+    }
     GCAM.slot_cb_mask[bank][s] = GCAM.slot_cpu_mask[bank][s] | GCAM.slot_gpu_mask[bank][s];
     return p;
 }
@@ -621,7 +652,12 @@ static void gvcam_pair_claim(int s)
 // Standalone periodic 80x45 probe: submit-thread claim + PM4 fragment emit
 static void gvcam_frame_end(void)
 {
-    if (__atomic_load_n(&GCAM.want, __ATOMIC_ACQUIRE) <= 0) {
+    if (!gvcam_active() || __atomic_load_n(&GCAM.want, __ATOMIC_ACQUIRE) <= 0) {
+        if (g_gcm_pend >= 0) {
+            __atomic_store_n(&GCS[g_gcm_pend].st, 3, __ATOMIC_RELEASE);
+            g_gcm_pend = -1;
+        }
+        __atomic_store_n(&GCAM.want, 0, __ATOMIC_RELEASE);
         if (g_gcg) pm4_defer_reset(&g_gcg->dq);
         return;
     }
@@ -659,12 +695,15 @@ static void gvcam_frame_end(void)
 
 static uint32_t *gvcam_emit_probe(uint32_t *p, int s, gvcam_slot_t *sl)
 {
-    if (!g_gcm || !g_gcg || !g_gpu_ || !g_off_gvc8 || (sl->dfmt != 9u && sl->dfmt != 10u) || !sl->caddr) return NULL;
+    if (!gvcam_active() || !g_gcm || !g_gcg || !g_gpu_ || !g_off_gvc8 ||
+        (sl->dfmt != 9u && sl->dfmt != 10u) || !sl->caddr)
+        return NULL;
     if (s == 1 && (!sl->z.ok || !sl->z.zaddr)) return NULL;
 
     volatile uint64_t *ctl = (volatile uint64_t *)GVCAM_CTL(s);
     uint32_t fs = ++g_gcm_fs;
     if (!fs) fs = ++g_gcm_fs;
+    GCAM.emit_fs[s] = 0;
     ctl[0] = 0; ctl[1] = 0;
     uint64_t l0 = GVA(&ctl[0]), l1 = GVA(&ctl[1]);
     uint32_t *p0 = p;
@@ -747,9 +786,15 @@ static uint32_t gvcam_prepend(void **od, uint32_t *os, void **oc, uint32_t *ocs,
     g_gcm_pend = -1;
     gvcam_slot_t *sl = &GCS[s];
     uint32_t n = 0;
-    if (g_gcm && count + 1u <= (is_flip ? GV_MAXE - 1u : GV_MAXE)) {
+    if (g_gcm && gvcam_active() && count + 1u <= (is_flip ? GV_MAXE - 1u : GV_MAXE)) {
         uint32_t *p0 = (uint32_t *)GVCAM_FRAG(s), *p = gvcam_emit_probe(p0, s, sl);
-        if (p) { od[0] = p0; os[0] = (uint32_t)(p - p0) * 4u; oc[0] = NULL; ocs[0] = 0; n = 1u; }
+        if (p) {
+            od[0] = p0; os[0] = (uint32_t)(p - p0) * 4u; oc[0] = NULL; ocs[0] = 0; n = 1u;
+            GCAM.emit_fs[s] = sl->fs;
+            GCAM.last_emit_frame = R.frames;
+            GCAM.emitted_any = 1u;
+            GCAM.gpu_ready = 0u;
+        }
     }
     __atomic_store_n(&sl->st, n ? 2 : 3, __ATOMIC_RELEASE);
     if (n) {
@@ -1034,8 +1079,11 @@ static void gvcam_eval_standalone(uint64_t now)
     gvcam_eval_grids(GVCAM_BANK_PROBE, g_gcg->y0_u8, g_gcg->y1_u8, (const float *)g_gcg->depth,
                      GCS[1].z.zrev, GVCAM_GW, GVCAM_GH, "probe");
     gvcam_reset_slots();
-    if (GCAM.trusted_any || g_scan_done || g_scan_only)
+    if (GCAM.trusted_any || g_scan_done || g_scan_only) {
+        __atomic_store_n(&GCAM.done, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&GCAM.want, 0, __ATOMIC_RELEASE);
         gvcam_free_mem(GCAM.trusted_any ? "trusted 30/30" : (g_scan_only ? "scan-only" : "scan_done"));
+    }
 }
 
 static void gvcam_seed_from_cache(int gc_ready)
@@ -1087,6 +1135,8 @@ static void gvcam_tick(uint64_t now, int gc_ready)
 {
     if (!g_camcb || GCAM.off || GCAM.stuck) return;
     if (g_scan_only || g_scan_done || GCAM.trusted_any || __atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&GCAM.done, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&GCAM.want, 0, __ATOMIC_RELEASE);
         if (__atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) || __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE)) {
             gvcam_eval_standalone(now);
             if (__atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) || __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE)) return;
