@@ -292,14 +292,52 @@ int main(void) {{
 
     /* 1b: safe_refuse exit when g_ladder_canvas_boot == 0 (e.g. classic boot / non-canvas safe_refuse with inject==0) */
     sim_scan_only = 0; sim_io_starts = 0; logn = 0; logbuf[0] = 0;
-    g_detected_60fps = 0; g_inert_reason[0] = 0;
+    g_vout_fg_inited = 0; g_detected_60fps = 0; g_inert_reason[0] = 0;
     g_auto_canvas = 1; g_ladder_canvas_boot = 0; g_ladder_classic_boot = 0; g_ladder_notified = 0;
-    g_canvas_mode = 0; g_inject_on = 8; g_safe = 1; g_safe_done = 0; g_safe_active = 0;
+    g_canvas_mode = 0; g_mbuf_state = 0; g_inject_on = 8; g_safe = 1; g_safe_done = 0; g_safe_active = 0;
     g_pre_mem = (void *)0x3000; g_pre_mem_phys = 0x3000; g_pre_size = 0x800000; sim_dm_held = 0x800000;
     sim_refuse_case = 1;
     vout_fg_ctx_init(1, 0);
     ASSERT(g_inject_on == 0 && sim_dm_held == 0 && sim_flex_held == 0);
     ASSERT({1 if has_sr_helper else 0} && sim_scan_only == 1 && sim_io_starts >= 1);
+
+    /* 1d: g_ladder_classic_boot + g_mbuf_state==1 + g_detected_60fps==1 -> registered g_pre_mem stays intact,
+       g_inject_on stays 8 (no scan-only, no UnregisterBuffers hazard), and on 60->30 drop classic 2.36 activates */
+    sim_scan_only = 0; sim_io_starts = 0; sim_gv_starts = 0; sim_mon_starts = 0;
+    sim_refuse_case = 0; logn = 0; logbuf[0] = 0;
+    g_vout_fg_inited = 0; g_detected_60fps = 0; g_inert_reason[0] = 0;
+    g_auto_canvas = 1; g_ladder_canvas_boot = 0; g_ladder_classic_boot = 1;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_ladder_notified = 0;
+    g_canvas_mode = 0; g_mbuf_state = 1; g_inject_on = 8; g_known_game = 1;
+    g_safe = 0; g_safe_done = 0; g_safe_active = 0;
+    g_pre_mem = (void *)0x4000; g_pre_mem_phys = 0x4000; g_pre_size = 0x1800000; sim_dm_held = 0x1800000;
+    g_pre_work = (void *)0x5000; g_pre_work_phys = 0x5000; g_pre_work_sz = 0x220000; sim_dm_held += 0x220000;
+    g_gpu = (void *)0x6000; g_gpu_phys = 0x6000; g_gpu_sz = 0x20000; sim_dm_held += 0x20000;
+    sim_tick_rate(90, 600, 600);
+    ASSERT(g_detected_60fps == 1 && g_mbuf_state == 1 && g_ladder_classic_boot == 1);
+    vout_fg_ctx_init(1, 0);
+    ASSERT(g_pre_mem != NULL && g_pre_work != NULL && g_gpu != NULL && sim_dm_held == 0x1A40000);
+    ASSERT(g_inject_on == 8 && g_mbuf_state == 1 && sim_scan_only == 0 && g_ladder_native60 == 0);
+    ASSERT(strstr(logbuf, "classic boot saw ~60 fps -> native") != NULL);
+    /* Direct guard check: ladder_enter_scan_only() must immediately return when g_mbuf_state == 1 */
+    ladder_enter_scan_only();
+    ASSERT(g_pre_mem != NULL && g_inject_on == 8 && sim_scan_only == 0 && sim_dm_held == 0x1A40000);
+    /* Menu 60 -> gameplay 30 fps drop: classic 2.36 FG auto-enables */
+    sim_tick_rate(130, 300, 300);
+    sim_tick_rate(131, 300, 300);
+    ASSERT(g_detected_60fps == 0 && sim_gv_starts == 1);
+    ASSERT(strstr(logbuf, "FrameGen auto-enabled") != NULL && strstr(logbuf, "late canvas start disabled") == NULL);
+
+    /* 1e: classic boot refused with !g_detected_60fps && g_mbuf_state != 1 -> releases memory + enters scan-only */
+    sim_scan_only = 0; sim_io_starts = 0; logn = 0; logbuf[0] = 0;
+    g_vout_fg_inited = 0; g_detected_60fps = 0; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO MBUF");
+    g_auto_canvas = 1; g_ladder_canvas_boot = 0; g_ladder_classic_boot = 1; g_ladder_notified = 0;
+    g_canvas_mode = 0; g_mbuf_state = -1; g_inject_on = 8; g_safe = 0; g_safe_done = 0; g_safe_active = 0;
+    g_pre_mem = (void *)0x7000; g_pre_mem_phys = 0x7000; g_pre_size = 0x800000; sim_dm_held = 0x800000;
+    g_pre_work = 0; g_pre_work_phys = 0; g_pre_work_sz = 0;
+    g_gpu = 0; g_gpu_phys = 0; g_gpu_sz = 0;
+    vout_fg_ctx_init(1, 0);
+    ASSERT(g_inject_on == 0 && sim_dm_held == 0 && sim_scan_only == 1 && sim_io_starts >= 1);
     printf("1 ok\\n");
     return 0;
 }}
@@ -314,9 +352,13 @@ int main(void) {{
 def test_2_mv_gate_idle_reason(root: pathlib.Path, tmpdir: pathlib.Path) -> None:
     gv_h = (root / "classic" / "source" / "gv.h").read_text(encoding="utf-8")
     gv_c = (root / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
+    cv_h = (root / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
     assert "GV_HAS_MV_GATE" in gv_h and "gv_mv_gate_diag" in gv_c, "missing GV_HAS_MV_GATE / gv_mv_gate_diag"
     zfg_fn = extract_fn(gv_c, r"^int gv_zfg_target\([^\n]+\)\n\{")
     diag_fn = extract_fn(gv_c, r"^void gv_mv_gate_diag\([^\n]+\)\n\{")
+    cv_tick_fn = extract_fn(cv_h, r"^static void canvas_mv_gate_io_tick\([^\n]+\)\n\{")
+    assert "__atomic_load_n(&Z.ok" in diag_fn, "MV_GATE must read Z.ok via __atomic_load_n"
+    assert "__atomic_load_n(&cv_fault" in cv_tick_fn, "MV_GATE must read cv_fault via __atomic_load_n"
 
     prof_bin = tmpdir / "profile_mvgate.bin"
     c_src = f"""
@@ -473,10 +515,20 @@ int main(void) {{
     sim_us += 2100000ull;
     canvas_mv_gate_io_tick(sim_us);
     slog_io_tick("CUSA00411", "01.38", sim_us);
-    prof_flush_now();
-    if (pfo) fflush(pfo);
     ASSERT(count_sub(scan_file, "MV_GATE") == 2);
     ASSERT(strstr(scan_file, "cv_stop_why=2(scanout pitch changed)") != 0);
+
+    /* Reason changes to cv_fault via atomic store/load */
+    __atomic_store_n(&cv_stop_why, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+    canvas_mv_gate_io_tick(sim_us);
+    sim_us += 2100000ull;
+    canvas_mv_gate_io_tick(sim_us);
+    slog_io_tick("CUSA00411", "01.38", sim_us);
+    prof_flush_now();
+    if (pfo) fflush(pfo);
+    ASSERT(count_sub(scan_file, "MV_GATE") == 3);
+    ASSERT(strstr(scan_file, "reason=cv_fault") != 0);
     printf("2 ok\\n");
     return 0;
 }}
@@ -486,7 +538,11 @@ int main(void) {{
     PR = load_profile_read(root)
     pr = PR.parse(prof_bin)
     mv_lines = [t for _, t in pr["text"] if "MV_GATE" in t]
-    assert len(mv_lines) == 2 and any("z=1024x1080" in t and "zread=0" in t for t in mv_lines), mv_lines
+    assert (
+        len(mv_lines) == 3
+        and any("z=1024x1080" in t and "zread=0" in t for t in mv_lines)
+        and any("reason=cv_fault" in t for t in mv_lines)
+    ), mv_lines
 
 
 # ----------------------------------------------------------------------------------------------------------

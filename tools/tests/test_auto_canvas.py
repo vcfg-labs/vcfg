@@ -1568,6 +1568,18 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
 
+        // 5a2 (LOGFIXb): classic boot (memo / cv_classic_title) with g_mbuf_state==1 and 60 fps menu at frame 120:
+        // registered g_pre_mem MUST NOT be freed without UnregisterBuffers, g_inject_on stays 8, no scan-only.
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        replay_trace_idx(t10249);
+        ASSERT(g_ladder_classic_boot == 1 && g_mbuf_state == 1 && g_pre_mem != NULL);
+        g_detected_60fps = 1;
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        run_frame120_flow();
+        ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && ladder_ours_dm() == 0x800000u);
+        ASSERT(g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0 && g_ladder_native60 == 0);
+        ASSERT(strstr(g_lg_history, "classic boot saw ~60 fps -> native") != NULL);
+
         // 5b: 60 fps native -> stays 0-byte DM + 0-byte Flex WITH scan-only + bb_io, without classic-.auto, suppresses duplicate 5 s inert toast
         int ti = find_trace("CUSA08519_0x128000000");
         vfs_clear();
