@@ -222,29 +222,33 @@ static int gvcam_ensure_mem(void)
     g_gcm_sz = (sizeof(gvcam_cpu_t) + 0xFFFFu) & ~(size_t)0xFFFFu;
     g_gcg_sz = (sizeof(gvcam_gpu_t) + 0xFFFFu) & ~(size_t)0xFFFFu;
     int pool = g_gp_pool && g_gp_pool_sz >= gvp_resv + g_gcg_sz;
-    g_gcm = (uint8_t *)gvp_map(g_gcm_sz, pool ? (2u << 20) : ((16u << 20) + g_gcg_sz), "cam_cb cpu");
-    if (!g_gcm) {
+    // R1: map into locals and publish g_gcm/g_gcc/g_gcg together under g_lock; the game thread (gvcam_frame_begin,
+    // defer_submit) reads g_gcc under g_lock, so it never sees a half-mapped set or a block that is about to be unmapped.
+    uint8_t *m = (uint8_t *)gvp_map(g_gcm_sz, 16u << 20, "cam_cb cpu");   // R2: >= 16 MB margin in both modes
+    if (!m) {
         GCAM.nomem++;
         GCAM.off = 1;
         return 0;
     }
-    g_gcc = (gvcam_cpu_t *)g_gcm;
+    gvcam_gpu_t *d;
     if (pool) {
-        g_gcg = (gvcam_gpu_t *)(g_gp_pool + gvp_resv);
-        g_gcg_pool = 1;
-        gvcam_fresh(g_gcg, g_gcg_sz);
+        d = (gvcam_gpu_t *)(g_gp_pool + gvp_resv);
+        gvcam_fresh(d, g_gcg_sz);
     } else {
-        g_gcg = (gvcam_gpu_t *)gvp_map(g_gcg_sz, 16u << 20, "cam_cb gpu");
-        if (!g_gcg) {
-            sceKernelMunmap(g_gcm, g_gcm_sz);
-            g_gcm = NULL;
-            g_gcc = NULL;
+        d = (gvcam_gpu_t *)gvp_map(g_gcg_sz, 16u << 20, "cam_cb gpu");
+        if (!d) {
+            sceKernelMunmap(m, g_gcm_sz);   // never published: no other thread can hold it
             GCAM.nomem++;
             GCAM.off = 1;
             return 0;
         }
-        g_gcg_pool = 0;
     }
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    g_gcg_pool = pool;
+    g_gcg = d;
+    g_gcc = (gvcam_cpu_t *)m;
+    g_gcm = m;
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     char t[220];
     snprintf(t, sizeof(t), "GVCAM memory: cpu 0x%zx WB_ONION FlexibleMemory, gpu 0x%zx %s, 0 DirectMemory",
              g_gcm_sz, g_gcg_sz, pool ? "in the netpool tail (0 game memory)" : "FlexibleMemory (>= 16 MB margin)");

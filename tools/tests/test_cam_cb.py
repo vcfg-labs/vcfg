@@ -939,12 +939,15 @@ static int sceKernelIsNeoMode(void) { return 0; }
 
 static size_t flex_free = 400u << 20;
 static uint32_t maps = 0, unmaps = 0, direct_maps = 0;
+static int map_fail_at = -1;   // R1 test: fail the Nth FlexibleMemory map
+static void (*map_hook)(void) = NULL;   // R1 test: sees what is published at the moment of the failing map
 static void *map_raw[64], *map_al[64];
 static size_t map_sz[64];
 int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = flex_free; return 0; }
 static int32_t sceKernelMapFlexibleMemory(void **a, size_t len, int prot, int flags) {
     (void)prot; (void)flags;
     ASSERT(maps < 64u);
+    if ((int)maps == map_fail_at) { if (map_hook) map_hook(); return -1; }
     void *r = calloc(1, len + 0x10000);
     if (!r) return -1;
     void *al = (void *)(((uintptr_t)r + 0xFFFFu) & ~(uintptr_t)0xFFFFu);
@@ -1308,6 +1311,9 @@ static void step_frame(uint32_t n) {
     vn_io_tick(tnow + 10000000ull, sent, sizeof(sent));
 }
 
+static int r1_seen = 0;
+static void r1_seen_hook(void) { if (g_gcm || g_gcc || g_gcg) r1_seen = 1; }
+
 int main(void) {
     FILE *mf = fopen("@OUT@/e_mats.bin", "rb"); ASSERT(mf != NULL);
     ASSERT(fread(mats_all, 4, 40 * 16, mf) == 40 * 16); fclose(mf);
@@ -1350,11 +1356,25 @@ int main(void) {
     flex_free = 8u << 20;   // 8 MB < 16 MB required without netpool tail
     ASSERT(gvcam_ensure_mem() == 0 && maps == 0 && GCAM.nomem == 1);
     GCAM.off = 0; GCAM.nomem = 0;
+    map_hook = r1_seen_hook;
+    // R1: second map (GPU grids, no netpool) fails -> the first block is unmapped and NO pointer is ever published
+    flex_free = 400u << 20; map_fail_at = 1;
+    ASSERT(gvcam_ensure_mem() == 0 && maps == 1 && unmaps == 1 && GCAM.nomem == 1 && GCAM.off == 1);
+    ASSERT(g_gcm == NULL && g_gcc == NULL && g_gcg == NULL && g_gcg_pool == 0 && g_lock == 0u);
+    ASSERT(r1_seen == 0);   // nothing was visible to the game thread while the GPU block was being mapped
+    map_hook = NULL;
+    map_fail_at = -1; maps = 0; unmaps = 0; map_al[0] = 0; GCAM.off = 0; GCAM.nomem = 0;
+    flex_free = 8u << 20;
     void *pool_raw = calloc(1, (6u << 20) + 0x10000u);
     uint8_t *pool_al = (uint8_t *)(((uintptr_t)pool_raw + 0xFFFFu) & ~(uintptr_t)0xFFFFu);
     test_pool_ptr = pool_al; test_pool_sz = 6u << 20;
     gv_pairs_set_pool(pool_al, 6u << 20);
-    ASSERT(gvcam_ensure_mem() == 1 && maps == 1 && g_gcg_pool == 1);
+    // R2: the CPU block keeps the same >= 16 MB FlexibleMemory margin with the netpool tail too
+    ASSERT(gvcam_ensure_mem() == 0 && maps == 0 && GCAM.nomem == 1 && g_gcm == NULL && g_gcg == NULL);
+    GCAM.off = 0; GCAM.nomem = 0;
+    flex_free = 400u << 20;
+    ASSERT(gvcam_ensure_mem() == 1 && maps == 1 && g_gcg_pool == 1 && g_lock == 0u);
+    flex_free = 8u << 20;
     // CAM1c #2: GPU grids ONLY in netpool tail; ALL CPU structures strictly in cached WB_ONION FlexibleMemory (map_al[0])
     ASSERT(g_gcc != NULL && (void *)g_gcc == (void *)g_gcm && g_gcg_sz == 0x50000u);
     ASSERT((uint8_t *)g_gcg >= pool_al && (uint8_t *)g_gcg + g_gcg_sz <= pool_al + (6u << 20));
