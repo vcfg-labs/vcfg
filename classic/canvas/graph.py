@@ -172,7 +172,10 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
         # places them in pool bytes the mv-mode orders do not use)
         assert mv
         from pcnet import PASSES as PC_PASSES
+        from c2 import PASSES as C2_PASSES
         for name in PC_PASSES:
+            step(name,name,[],[])
+        for name in C2_PASSES:
             step(name,name,[],[])
     return buffers,steps
 

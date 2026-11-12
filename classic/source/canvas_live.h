@@ -244,6 +244,156 @@ static uint64_t cv_addr(uint32_t off)
     return pool + CV_WEIGHT_OFFSET + (off - CV_DEPTH_A_OFFSET);
 }
 static uint8_t *cv_ptr(uint32_t off) { return (uint8_t *)(uintptr_t)cv_addr(off); }
+#if CV_PC
+_Static_assert(CV_WEIGHT_OFFSET + CV_PC_WB_VQ_OFFSET + CV_PC_WB_BYTES <= CV_HISTORY_OFFSET, "pcnet vq weights fit weight group");
+_Static_assert(sizeof(pc_wb_vq) == CV_PC_WB_BYTES, "pcnet vq packed weights");
+static inline uint64_t cv_pc_wb_addr(uint32_t wboff)
+{
+    return g_cv_lite >= 3 ? cv_addr(CV_CODE_OFFSET + CV_PC_WB_PCL_OFFSET) : cv_addr(CV_WEIGHT_OFFSET + wboff);
+}
+#endif
+#ifndef CV_C2
+#define CV_C2 0u
+#endif
+#if CV_C2
+#ifndef CV_C2_FILE
+#define CV_C2_FILE "/data/bb_probe/c2_nonvec"
+#endif
+#ifndef CV_C2_R1_FILE
+#define CV_C2_R1_FILE "/data/bb_probe/c2_r1.fp16"
+#endif
+#ifndef CV_C2_BIC_FILE
+#define CV_C2_BIC_FILE "/data/bb_probe/c2_bic"
+#endif
+_Static_assert(CV_WEIGHT_OFFSET + CV_PC_WB_C2_OFFSET + CV_PC_WB_BYTES <= CV_HISTORY_OFFSET, "c2 n7 weights fit weight group");
+_Static_assert(sizeof(pc_wb_c2) == CV_PC_WB_BYTES, "c2 n7 packed weights");
+static int cv_c2_state;   /* 0 unread, -1 off, 1 enabled by c2_nonvec */
+static uint32_t cv_c2_r1_ok, cv_c2_r1_np, cv_c2_r1_need, cv_c2_loading, cv_c2_bic_init;
+static uint64_t cv_c2_bic_t;
+static volatile uint32_t cv_c2_bic;
+static uint32_t cv_c2_pend, cv_c2_prev, cv_c2_warm, cv_c2_used, cv_c2_cold_n, cv_c2_logged = 2u, cv_c2_bic_logged = 2u;
+
+static uint32_t canvas_c2_read_bic(uint32_t def)
+{
+    FILE *bf = fopen(CV_C2_BIC_FILE, "r");
+    if (!bf) return def;
+    char w[8] = {0};
+    uint32_t r = 1u;
+    if (fgets(w, sizeof(w), bf)) {
+        const char *c = w;
+        while (*c == ' ' || *c == '\t') c++;
+        if (*c == '0') r = 0u;
+    }
+    fclose(bf);
+    return r;
+}
+
+static void canvas_c2_init(void)
+{
+    if (__atomic_load_n(&cv_c2_state, __ATOMIC_ACQUIRE)) return;
+    FILE *f = fopen(CV_C2_FILE, "r");
+    if (!f) { __atomic_store_n(&cv_c2_state, -1, __ATOMIC_RELEASE); return; }
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = 0;
+    int any = 0, on = 0;
+    uint32_t bic = 0u;
+    for (const char *p = buf; *p;) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        uint32_t len = (uint32_t)(p - s);
+        if ((len == 3u && s[0] == 'b' && s[1] == 'i' && s[2] == 'c') ||
+            (len == 4u && s[0] == 'b' && s[1] == 'i' && s[2] == 'c' && s[3] == 'o')) { bic = 1u; continue; }
+        if (len == 3u && s[0] == 'b' && s[1] == 'i' && s[2] == 'l') { bic = 0u; continue; }
+        if (!any && len == 1u && s[0] == '0') { __atomic_store_n(&cv_c2_state, -1, __ATOMIC_RELEASE); return; }
+        if (len == 1u && (s[0] == '1' || s[0] == '*')) on = 1;
+        else if (cv_title_token(s, len, g_title_id)) on = 1;
+        any = 1;
+    }
+    if (!any) on = 1;
+    if (!on) { __atomic_store_n(&cv_c2_state, -1, __ATOMIC_RELEASE); return; }
+    cv_c2_bic_init = bic;
+    __atomic_store_n(&cv_c2_bic, canvas_c2_read_bic(bic), __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_c2_state, 1, __ATOMIC_RELEASE);
+}
+
+static inline int canvas_c2_active(void)
+{
+    if (g_cv_np_staged & CV_NP_WEIGHTS) return __atomic_load_n(&cv_c2_r1_np, __ATOMIC_ACQUIRE) != 0u;
+    return __atomic_load_n(&cv_c2_r1_ok, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static int canvas_c2_stream_r1(FILE *rf, uint8_t *dst, size_t *got_out, int check_hib)
+{
+    size_t got = 0;
+    uint8_t chunk[16384];
+    while (got < CV_WEIGHT_BYTES) {
+        if (check_hib && __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
+            if (got_out) *got_out = got;
+            return -1;
+        }
+        size_t want = CV_WEIGHT_BYTES - got;
+        if (want > sizeof(chunk)) want = sizeof(chunk);
+        size_t r = fread(chunk, 1, want, rf);
+        if (!r) break;
+        memcpy(dst + got, chunk, r);
+        got += r;
+    }
+    uint8_t extra = 0;
+    if (got == CV_WEIGHT_BYTES && fread(&extra, 1, 1, rf) != 0) got = CV_WEIGHT_BYTES + 1u;
+    if (got_out) *got_out = got;
+    return got == CV_WEIGHT_BYTES ? 1 : 0;
+}
+#endif
+
+/* flip thread (canvas_setup): copy embedded base weights from .rodata with 0 disk I/O; bb_io streams c2_r1.fp16 later */
+static void canvas_stage_base_weights(uint8_t *dst)
+{
+    memcpy(dst, cv_weights, CV_WEIGHT_BYTES);
+#if CV_PC
+    memcpy(dst + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+#if CV_C2
+    memcpy(dst + CV_PC_WB_C2_OFFSET, pc_wb_c2, CV_PC_WB_BYTES);
+    __atomic_store_n(&cv_c2_r1_ok, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&cv_c2_state, __ATOMIC_ACQUIRE) >= 0)
+        __atomic_store_n(&cv_c2_r1_need, 1u, __ATOMIC_RELEASE);
+#endif
+}
+
+/* netpool background thread (bb_np, main.c canvas_np_stage): stage weights once before the pool is published */
+static __attribute__((unused)) void canvas_stage_weights(uint8_t *dst)
+{
+#if CV_C2
+    canvas_c2_init();
+    if (__atomic_load_n(&cv_c2_state, __ATOMIC_ACQUIRE) > 0) {
+        FILE *rf = fopen(CV_C2_R1_FILE, "rb");
+        size_t got = 0;
+        int ok = rf && (canvas_c2_stream_r1(rf, dst, &got, 0) == 1);
+        if (rf) fclose(rf);
+        if (ok) {
+            memcpy(dst + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+            memcpy(dst + CV_PC_WB_C2_OFFSET, pc_wb_c2, CV_PC_WB_BYTES);
+            __atomic_store_n(&cv_c2_r1_np, 1u, __ATOMIC_RELEASE);
+            lg("CANVAS: c2_nonvec weights loaded on netpool thread: R1 %u bytes from %s + N7 %u bytes (out=%s)\n",
+               CV_WEIGHT_BYTES, CV_C2_R1_FILE, CV_PC_WB_BYTES,
+               __atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? "bicubic" : "bilinear");
+            return;
+        }
+        lg("CANVAS: c2_nonvec disabled: %s missing or wrong size (%zu != %u), staying on base canvas\n",
+           CV_C2_R1_FILE, got, CV_WEIGHT_BYTES);
+        __atomic_store_n(&cv_c2_r1_np, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&cv_c2_state, -1, __ATOMIC_RELEASE);
+    }
+#endif
+    memcpy(dst, cv_weights, CV_WEIGHT_BYTES);
+#if CV_PC
+    memcpy(dst + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+}
 
 /* lite ring: the game buffer index of A (the real frame flipped before B) when the last flips rotate over 3 or 4
    distinct buffers in turn and the ring is not a 2-buffer one; -1 otherwise */
@@ -264,6 +414,7 @@ static int canvas_ring_a(uint32_t b_index)
 static uint8_t *cv_ctl;
 static long cv_ctl_phys;
 static uint8_t *cv_initialized_pool;
+static void *cv_initialized_flex;
 static volatile uint32_t *cv_label;
 static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
 static uint32_t cv_last_dt, cv_last_handle;
@@ -362,6 +513,10 @@ static uint64_t cv_mv_addr_log;
    frames without a single good check accumulate (a quiet frame does not reset them, a good one does); at
    GV_MV_QUIET_MAX the decode fails like 15 bad frames (wide: the next decode). pc-lite has no own flow: an unconfirmed
    target is not used there at all. Without GV_HAS_TRUST (host harnesses) everything is trusted, as before. */
+#if CV_C2
+#define CV_C2_SH_ZBUF_INDEX 125u    /* zero_evidence4 (259 200 B, dead in C2): depth_near scratch in C2 shadow */
+#define CV_C2_SH_GUIDE_INDEX 133u   /* edge_guide4 (shares bytes with c2:key_b/key_a): V# size 0 in C2 shadow */
+#endif
 #if defined(GV_HAS_TRUST)
 #define CV_TRUST 1
 static uint32_t cv_mv_spend, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
@@ -388,6 +543,54 @@ static int cv_shadow_build(void)
     cv_sh_count = n; cv_sh_ok = 1;
     return 1;
 }
+#if CV_C2
+/* C2 shadow order: C2 keeps running warm on c2_r1.fp16 + pc_wb_c2; right after c2_splat (which saved qf to qfp_* while
+   qf, a4 and b4 are still intact), depth_near .. gmv_resolve judge the unconfirmed game vectors into gmv_stats, and
+   c2_vb restores cellstat (vB_q) from qfp_* before c2_resolve .. c2_out finish the C2 midpoint. */
+static uint32_t cv_c2_sh_count, cv_c2_sh_wait, cv_c2_sh_ok;
+static uint8_t cv_c2_sh_order[CV_C2_COUNT + 8u];
+static int cv_c2_shadow_build(void)
+{
+    if (cv_c2_sh_ok) return (int)cv_c2_sh_ok > 0;
+    cv_c2_sh_ok = (uint32_t)-1;
+    if (CV_C2_COUNT < 4u || cv_c2_order[CV_C2_COUNT - 1u] != CV_RETAIN_PASS) return 0;
+    if (CV_C2_SH_ZBUF_INDEX >= sizeof(cv_buffer) / sizeof(cv_buffer[0]) ||
+        cv_buffer[CV_C2_SH_ZBUF_INDEX].bytes != CV_DEPTH_BYTES ||
+        CV_C2_SH_GUIDE_INDEX >= sizeof(cv_buffer) / sizeof(cv_buffer[0]) ||
+        cv_buffer[CV_C2_SH_GUIDE_INDEX].offset != CV_GUIDE_OFFSET)
+        return 0;
+    uint32_t splat = CV_COUNT, vb = CV_COUNT;
+    for (uint32_t i = 0; i < CV_COUNT; ++i) {
+        if (strcmp(cv_pass[i].name, "c2_splat") == 0) splat = i;
+        else if (strcmp(cv_pass[i].name, "c2_vb") == 0) vb = i;
+    }
+    if (splat >= CV_COUNT || vb >= CV_COUNT) return 0;
+    uint32_t n = 0, ins = 0;
+    for (uint32_t k = 0; k < CV_C2_COUNT; ++k) {
+        if (n >= sizeof(cv_c2_sh_order)) return 0;
+        uint8_t p = cv_c2_order[k];
+        if (k == CV_C2_WAIT) cv_c2_sh_wait = n;
+        cv_c2_sh_order[n++] = p;
+        if (p == splat && !ins) {
+            int take = 0, got = 0;
+            for (uint32_t m = 0; m < CV_MV_COUNT && !got; ++m) {
+                uint8_t g = cv_mv_order[m];
+                if (strcmp(cv_pass[g].name, "depth_near") == 0) take = 1;
+                if (!take) continue;
+                if (n + 2u >= sizeof(cv_c2_sh_order)) return 0;
+                cv_c2_sh_order[n++] = g;
+                got = strcmp(cv_pass[g].name, "gmv_resolve") == 0;
+            }
+            if (!got) return 0;
+            cv_c2_sh_order[n++] = (uint8_t)vb;
+            ins = 1;
+        }
+    }
+    if (!ins || n > CV_COUNT) return 0;
+    cv_c2_sh_count = n; cv_c2_sh_ok = 1u;
+    return 1;
+}
+#endif
 #else
 #define CV_TRUST 0
 #endif
@@ -647,23 +850,142 @@ static uint32_t cv_pend_count = CV_COUNT, cv_pend_wait = CV_WAIT_PASS;
 static int canvas_release_blocked(void)
 {
     if (!g_canvas_mode) return 0;
-    if (__atomic_load_n(&cv_busy, __ATOMIC_ACQUIRE)) return 1;
+#if CV_C2
+    if (__atomic_load_n(&cv_c2_loading, __ATOMIC_SEQ_CST)) return 1;
+#endif
+    if (__atomic_load_n(&cv_busy, __ATOMIC_SEQ_CST)) return 1;
     uint32_t seq = __atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE);
     return seq && cv_label && *cv_label != seq;
 }
 
 static void canvas_invalidate(void)
 {
+#if CV_C2
+    cv_c2_warm = 0u;
+#endif
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
 }
 
 static void canvas_forget_pool(void)
 {
-    cv_initialized_pool = NULL;
+    __atomic_store_n(&cv_initialized_pool, NULL, __ATOMIC_RELEASE);
+    if (!g_cv_flex) cv_initialized_flex = NULL;
+#if CV_C2
+    if (!(g_cv_np_staged & CV_NP_WEIGHTS) && !(g_cv_lite && g_cv_lite < 3 && g_cv_flex && cv_initialized_flex == g_cv_flex)) {
+        __atomic_store_n(&cv_c2_r1_ok, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
+    }
+#endif
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
     cv_label = NULL;
     canvas_invalidate();
 }
+
+#if CV_C2
+/* IO thread (bb_io): stream c2_r1.fp16 into the already-allocated weight region off the flip thread, and poll c2_bic.
+   Until ready, C2 stays off and the normal canvas path runs on cv_weights. */
+static __attribute__((unused)) void canvas_c2_io_tick(void)
+{
+    if (__atomic_load_n(&cv_c2_r1_need, __ATOMIC_ACQUIRE) && !(g_cv_np_staged & CV_NP_WEIGHTS)) {
+        canvas_c2_init();
+        if (__atomic_load_n(&cv_c2_state, __ATOMIC_ACQUIRE) <= 0) {
+            __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) == 1 ||
+            !__atomic_load_n(&cv_initialized_pool, __ATOMIC_ACQUIRE))
+            return;
+        FILE *rf = fopen(CV_C2_R1_FILE, "rb");
+        long fsz = -1L;
+        if (rf) {
+            if (fseek(rf, 0, SEEK_END) == 0) fsz = ftell(rf);
+            if (fsz == (long)CV_WEIGHT_BYTES && fseek(rf, 0, SEEK_SET) != 0) fsz = -1L;
+        }
+        if (fsz != (long)CV_WEIGHT_BYTES) {
+            if (rf) fclose(rf);
+            lg("CANVAS: c2_nonvec disabled: %s missing or wrong size (%ld != %u), staying on base canvas\n",
+               CV_C2_R1_FILE, fsz, CV_WEIGHT_BYTES);
+            __atomic_store_n(&cv_c2_r1_ok, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_state, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&cv_c2_loading, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_SEQ_CST) ||
+            !__atomic_load_n(&cv_initialized_pool, __ATOMIC_SEQ_CST) ||
+            !__atomic_load_n(&cv_c2_r1_need, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&cv_c2_loading, 0u, __ATOMIC_RELEASE);
+            fclose(rf);
+            return;
+        }
+        int drained = 0;
+        for (uint32_t w = 0; w < 500u; ++w) {
+            if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ||
+                !__atomic_load_n(&cv_initialized_pool, __ATOMIC_ACQUIRE))
+                break;
+            if (!__atomic_load_n(&cv_busy, __ATOMIC_SEQ_CST)) {
+                uint32_t ps = __atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE);
+                if (!ps || !cv_label || *cv_label == ps) { drained = 1; break; }
+            }
+            sceKernelUsleep(200);
+        }
+        if (!drained) {
+            __atomic_store_n(&cv_c2_loading, 0u, __ATOMIC_RELEASE);
+            fclose(rf);
+            return;
+        }
+        uint8_t *dst = cv_ptr(CV_WEIGHT_OFFSET);
+        size_t got = 0;
+        int rc = canvas_c2_stream_r1(rf, dst, &got, 1);
+        fclose(rf);
+        if (rc < 0) {   /* hibernation requested mid-stream: yield within 16 KB and re-stage on wake */
+            cv_initialized_flex = NULL;
+            __atomic_store_n(&cv_initialized_pool, NULL, __ATOMIC_RELEASE);
+            canvas_invalidate();
+            __atomic_store_n(&cv_c2_loading, 0u, __ATOMIC_SEQ_CST);
+            return;
+        }
+        if (rc > 0) {
+            memcpy(dst + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+            memcpy(dst + CV_PC_WB_C2_OFFSET, pc_wb_c2, CV_PC_WB_BYTES);
+            CV_SFENCE();
+            canvas_invalidate();
+            __atomic_store_n(&cv_c2_r1_ok, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_loading, 0u, __ATOMIC_RELEASE);
+            lg("CANVAS: c2_nonvec weights loaded on io thread: R1 %u bytes from %s + N7 %u bytes (out=%s)\n",
+               CV_WEIGHT_BYTES, CV_C2_R1_FILE, CV_PC_WB_BYTES,
+               __atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? "bicubic" : "bilinear");
+        } else {
+            memcpy(dst, cv_weights, CV_WEIGHT_BYTES);
+#if CV_PC
+            memcpy(dst + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+            CV_SFENCE();
+            canvas_invalidate();
+            __atomic_store_n(&cv_c2_r1_ok, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_state, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&cv_c2_loading, 0u, __ATOMIC_RELEASE);
+            lg("CANVAS: c2_nonvec disabled: %s short or altered read (%zu != %u), staying on base canvas\n",
+               CV_C2_R1_FILE, got, CV_WEIGHT_BYTES);
+        }
+    }
+    if (canvas_c2_active()) {
+        uint64_t now = sceKernelGetProcessTime();
+        if (!cv_c2_bic_t || now - cv_c2_bic_t >= 2000000u) {
+            cv_c2_bic_t = now;
+            uint32_t bic = canvas_c2_read_bic(cv_c2_bic_init);
+            __atomic_store_n(&cv_c2_bic, bic, __ATOMIC_RELEASE);
+            if (bic != cv_c2_bic_logged) {
+                lg("CANVAS: c2_nonvec candidate fetch: %s\n", bic ? "bicubic" : "bilinear");
+                cv_c2_bic_logged = bic;
+            }
+        }
+    }
+}
+#endif
 
 static void canvas_close(void)
 {
@@ -751,28 +1073,35 @@ static int canvas_setup(void)
         }
         memset(cv_ctl, 0, CV_CTL_BYTES);
     }
-    if (cv_initialized_pool != g_work) {
-        /* netpool: weights / code in the pool were written once by the netpool thread and stay there */
-        if (g_cv_lite < 3 && !(g_cv_np_staged & CV_NP_WEIGHTS))
-            memcpy(cv_ptr(CV_WEIGHT_OFFSET), cv_weights, CV_WEIGHT_BYTES);   /* pc-lite: no RIFE pass */
-        if (!(g_cv_np_staged & CV_NP_CODE)) {
+    if (__atomic_load_n(&cv_initialized_pool, __ATOMIC_ACQUIRE) != g_work) {
+        int flex_kept = g_cv_lite && g_cv_lite < 3 && g_cv_flex && cv_initialized_flex == g_cv_flex;
+        /* netpool: weights / code in the pool were written once by the netpool thread and stay there;
+           lite: weights / code in g_cv_flex survive DirectMemory hibernation without a disk re-read */
+        if (g_cv_lite < 3 && !(g_cv_np_staged & CV_NP_WEIGHTS) && !flex_kept)
+            canvas_stage_base_weights(cv_ptr(CV_WEIGHT_OFFSET));   /* pc-lite: no RIFE pass; R1 loads on bb_io */
+        if (!(g_cv_np_staged & CV_NP_CODE) && !flex_kept) {
         for (uint32_t i = 0; i < CV_COUNT; ++i) {
             memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
         }
         if (g_cv_lite)   /* the 720p passes: only the FlexibleMemory code block (or the pc-lite pool) has room for them */
             for (uint32_t i = 0; i < CV_720_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass720[i].offset, cv_pass720[i].code, cv_pass720[i].bytes);
-        if (g_cv_lite >= 3)   /* the Y + CoCg history variants (after the 720p code) */
+        if (g_cv_lite >= 3) {   /* the Y + CoCg history variants (after the 720p code) */
             for (uint32_t i = 0; i < CV_HY_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passy[i].offset, cv_passy[i].code, cv_passy[i].bytes);
+#if CV_PC
+            memcpy(cv_ptr(CV_CODE_OFFSET) + CV_PC_WB_PCL_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
+#endif
+        }
 #if CV_WIDE
         if (gv_wide_on())   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
             for (uint32_t i = 0; i < CV_W_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passw[i].offset, cv_passw[i].code, cv_passw[i].bytes);
 #endif
         }
+        if (g_cv_lite && g_cv_lite < 3) cv_initialized_flex = g_cv_flex;
         CV_SFENCE();
-        cv_initialized_pool = g_work;
+        __atomic_store_n(&cv_initialized_pool, g_work, __ATOMIC_RELEASE);
         canvas_invalidate();
         lg("CANVAS: live 1080p midpoint, %u passes, direct=%zu bytes (pool %u, scanout %zu, control %u, base %u)\n",
            CV_COUNT, g_pre_size + g_gpu_sz + cv_pool_need() + CV_CTL_BYTES, (unsigned)cv_pool_need(),
@@ -880,6 +1209,10 @@ static void canvas_harvest(void)
 #endif
     cv_np_fresh(g_work + CV_O(RESET), 4u);
     float reason = *(volatile float *)(g_work + CV_O(RESET));
+#if CV_C2
+    cv_c2_warm = (cv_c2_pend && reason == 0.f) ? 1u : 0u;
+    cv_c2_pend = 0u;
+#endif
 #if CV_MV_FG
     if (cv_mv_pend) cv_np_fresh(g_work + CV_O(GMV_STATS), CV_GMV_STATS_BYTES);
     if (cv_mv_pend && reason == 0.f) {
@@ -991,6 +1324,13 @@ static void canvas_harvest(void)
     cv_pcn_used = cv_pcn_noa = 0;
 #endif
 #endif
+#if CV_C2
+    if (cv_c2_used)
+        lg("CANVAS: c2_nonvec made %u frames (%u cold, out=%s, c2_out %.3f ms) of %u\n",
+           cv_c2_used, cv_c2_cold_n, __atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? "bicubic" : "bilinear",
+           (double)cv_pass_ticks[cv_c2_order[CV_C2_WAIT]] / scale, cv_samples);
+    cv_c2_used = cv_c2_cold_n = 0;
+#endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
         lg("CANVAS: game depth %u frames read, %u used by depth_mbs, %u implausible (of %u)\n", cv_zn_read, cv_zn_used,
@@ -1031,6 +1371,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         cv_stop_why = 0;
     }
     canvas_harvest();
+#if CV_C2
+    if (__atomic_load_n(&cv_c2_loading, __ATOMIC_SEQ_CST)) return 0;
+#endif
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
         if (++cv_busy_run == 90u)
@@ -1094,8 +1437,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint32_t *zf = t + CV_ZFLAGS / 4u;
     zf[0] = zf[1] = zf[2] = zf[3] = 0;
     if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
+        uint32_t c2prev = 0u;
+#if CV_C2
+        c2prev = cv_c2_prev;
+#endif
         zread = 1;
-        zuse = !cold && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
+        zuse = !cold && !c2prev && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
                cv_addr(cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
@@ -1129,7 +1476,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         mvmode = 1;
 #if CV_TRUST
         if (!gv_mvfg_trusted(mgen)) {   /* unconfirmed: the shadow (net frame + check), pc-lite: not used at all */
-            if (g_cv_lite >= 3 || !cv_shadow_build()) mvmode = 0;
+            int sh_ok = g_cv_lite < 3 && (
+#if CV_C2
+                canvas_c2_active() ? cv_c2_shadow_build() :
+#endif
+                cv_shadow_build());
+            if (!sh_ok) mvmode = 0;
             else shadow = 1;
         }
 #endif
@@ -1197,6 +1549,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 const uint32_t *pb = g_cv_lite >= 3 ? cv_pc_buf_pcl[j] : cv_pc_buf[j];
                 make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + pb[0], pb[1]);
             }
+            make_v(t + CV_PC_WB / 4u, cv_pc_wb_addr(CV_PC_WB_VQ_OFFSET), CV_PC_WB_BYTES);
             if (pcmode) cv_pcn_used++;
             else if ((fl & 16u) && !shadow && !wguard) cv_pcn_noa++;
             if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {
@@ -1243,6 +1596,77 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         if (!pcmode) t[60] = t[61] = 1u;   /* cold: pc_out copies B; pc_vcopy, depth_near, retain_b set up the next frame */
     }
 #endif
+#if CV_C2
+    int c2mode = 0, c2shadow = 0;
+    {
+        uint32_t mv_confirmed = 0u;
+#if CV_MV_FG
+        mv_confirmed = mvmode && !shadow;
+        c2shadow = mvmode && shadow;
+#endif
+        c2mode = !mv_confirmed && g_cv_lite < 3 && canvas_c2_active();
+    }
+    if (c2mode) {
+#if CV_DEPTH_FG
+        if (c2shadow) {
+            /* C2 shadow: qfp_by occupies [CV_DEPTH_A_OFFSET..CV_POOL_BYTES), so depth_near writes game depth B into
+               unused zero_evidence4 (259 200 B == CV_DEPTH_BYTES) for gmv_splat(_w) and canvas_harvest; zuse is 0
+               (no depth A), edge_guide4 V# size is 0 so gmv_resolve does not touch c2:key_b/key_a. */
+            uint32_t zsh_off = cv_buffer[CV_C2_SH_ZBUF_INDEX].offset;
+            cv_zn_used -= zuse;
+            zuse = 0u; zslot = zsh_off;
+            zf[1] = 0u;
+            make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zsh_off), CV_DEPTH_BYTES);
+            make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u, cv_addr(zsh_off), CV_DEPTH_BYTES);
+            make_v(t + CV_BUFFER_BASE / 4u + CV_C2_SH_GUIDE_INDEX * 4u, pool, 0u);
+        } else if (zread) {   /* C2 uses flat Z0=0.5 and stores persistent qfp_by in [CV_DEPTH_A_OFFSET..CV_POOL_BYTES) */
+            cv_zn_read--; cv_zn_used -= zuse;
+            zread = 0u; zuse = 0u;
+            zf[0] = zf[1] = 0u;
+        }
+#endif
+        uint32_t fl = 0u;
+#if CV_MV_FG
+        if (c2shadow) {
+            gf[1] = 0u;
+#ifdef CV_GFLAGS2
+            fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
+#endif
+        } else {
+            gf[0] = gf[1] = gf[2] = 0u; gf[3] = g_hud_packed;
+#ifdef CV_GFLAGS2
+            fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
+            { uint32_t *g2 = t + CV_GFLAGS2 / 4u; g2[0] = fl; g2[1] = g2[2] = g2[3] = 0u; }
+#endif
+        }
+#endif
+        int c2_cold = t[60] || !cv_c2_warm;
+        uint32_t *pf = t + CV_PTABLE / 4u;
+        pf[0] = (uint32_t)c2_cold;
+        pf[1] = ((fl >> 5) & 3u) | (__atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? 4u : 0u);
+        pf[2] = pf[3] = 0u;
+        canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + cv_pc_buf_c2[10][0], 480u, 270u, 480u, 12u);
+        canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + cv_pc_buf_c2[11][0], 480u, 270u, 480u, 12u);
+        canvas_float_texture(t + (CV_PTABLE + 96u) / 4u, pool + cv_pc_buf_c2[12][0], 480u, 270u, 480u, 12u);
+        for (uint32_t j = 0; j < CV_PC_NBUF; ++j)
+            make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + cv_pc_buf_c2[j][0], cv_pc_buf_c2[j][1]);
+        make_v(t + CV_PC_WB / 4u, cv_pc_wb_addr(CV_PC_WB_C2_OFFSET), CV_PC_WB_BYTES);
+        for (uint32_t j = 0; j < CV_C2_NVBUF; ++j)
+            make_v(t + CV_CTABLE / 4u + j * 4u, cv_addr(cv_c2_vbuf[j][0]), cv_c2_vbuf[j][1]);
+        cv_c2_used++;
+        if (c2_cold) cv_c2_cold_n++;
+        if (cv_c2_logged != 1u) {
+            lg("CANVAS: c2_nonvec order active (out=%s) seq=%u\n", (pf[1] & 4u) ? "bicubic" : "bilinear", seq);
+            cv_c2_logged = 1u;
+        }
+    } else if (cv_c2_prev) {
+        t[60] = t[61] = 1u;
+        if (cv_c2_logged == 1u) {
+            lg("CANVAS: c2_nonvec paused seq=%u\n", seq);
+            cv_c2_logged = 0u;
+        }
+    }
+#endif
 
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint64_t label = (uint64_t)(uintptr_t)(slotb + 0x900u);
@@ -1287,6 +1711,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_TRUST
     if (shadow) { order = cv_sh_order; count = cv_sh_count; wait = CV_WAIT_PASS; }
 #endif
+#endif
+#if CV_C2
+    if (c2mode) {
+        order = cv_c2_order; count = CV_C2_COUNT; wait = CV_C2_WAIT;
+#if CV_MV_FG && CV_TRUST
+        if (c2shadow) { order = cv_c2_sh_order; count = cv_c2_sh_count; wait = cv_c2_sh_wait; }
+#endif
+    }
 #endif
     if (ringm) {   /* retain_b (last in every order) copies B into the history: none in ring mode (2, 4) */
         if ((order ? order[count - 1u] : count - 1u) != CV_RETAIN_PASS) {
@@ -1372,7 +1804,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_DEPTH_FG
     cv_zpend_read = zread; cv_zpend_slot = zslot; cv_zpend_gen = zgen;
+#if CV_C2
+    if (zread && !c2mode) cv_zpar ^= 1u;
+#else
     if (zread) cv_zpar ^= 1u;   /* this frame's B depth is the next frame's A */
+#endif
+#endif
+#if CV_C2
+    cv_c2_pend = (uint32_t)c2mode; cv_c2_prev = (uint32_t)c2mode;
+    if (!c2mode) cv_c2_warm = 0u;
 #endif
     cv_cpu = sceKernelGetProcessTime();
     __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
@@ -1384,9 +1824,9 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
                              uint32_t slot, uint32_t seq, uint32_t dt_us, uint32_t route,
                              int32_t handle, uint32_t mid_index, const uint32_t *tail)
 {
-    if (__atomic_exchange_n(&cv_busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_exchange_n(&cv_busy, 1, __ATOMIC_SEQ_CST)) return 0;
     uint32_t n = canvas_build_locked(out, B, mid, pitch, tile, slot, seq, dt_us, route, handle, mid_index, tail);
-    __atomic_store_n(&cv_busy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_busy, 0, __ATOMIC_SEQ_CST);
     return n;
 }
 

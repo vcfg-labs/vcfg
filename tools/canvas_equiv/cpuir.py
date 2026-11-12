@@ -5,13 +5,18 @@ the address spaces and the amdgcn intrinsics are replaced: the intrinsics
 become small IR wrappers that call the bounds-checked runtime in rt.c.
 A construct this lowering does not know fails the build (fail closed).
 """
+import os
 import re
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LLVM = Path('C:/vcfg-work/toolchain_22_1_8_codex/llvm/bin')
 HERE = Path(__file__).resolve().parent
+WIN = os.name == 'nt'
+CLANG = str(LLVM / 'clang.exe') if WIN else (shutil.which('clang-22') or shutil.which('clang') or 'clang')
+TRIPLE = 'x86_64-pc-windows-msvc' if WIN else subprocess.run([CLANG, '-dumpmachine'], capture_output=True, text=True, check=True).stdout.strip()
 
 PRELUDE = r'''
 declare i32 @rt_ld16(i32,i32,i32,i32)
@@ -104,6 +109,26 @@ define internal void @w.raw.buffer.store.v4f32(<4 x float> %x,<4 x i32> %d,i32 %
   call void @rt_st32(i32 %x3,i32 %b,i32 %n,i32 %v3,i32 %s)
   ret void
 }
+define internal <2 x i32> @w.raw.buffer.load.v2i32(<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
+  %b = extractelement <4 x i32> %d,i32 0
+  %n = extractelement <4 x i32> %d,i32 2
+  %v1 = add i32 %v,4
+  %x0 = call i32 @rt_ld32(i32 %b,i32 %n,i32 %v,i32 %s)
+  %x1 = call i32 @rt_ld32(i32 %b,i32 %n,i32 %v1,i32 %s)
+  %p0 = insertelement <2 x i32> poison,i32 %x0,i32 0
+  %p1 = insertelement <2 x i32> %p0,i32 %x1,i32 1
+  ret <2 x i32> %p1
+}
+define internal void @w.raw.buffer.store.v2i32(<2 x i32> %x,<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
+  %b = extractelement <4 x i32> %d,i32 0
+  %n = extractelement <4 x i32> %d,i32 2
+  %x0 = extractelement <2 x i32> %x,i32 0
+  %x1 = extractelement <2 x i32> %x,i32 1
+  %v1 = add i32 %v,4
+  call void @rt_st32(i32 %x0,i32 %b,i32 %n,i32 %v,i32 %s)
+  call void @rt_st32(i32 %x1,i32 %b,i32 %n,i32 %v1,i32 %s)
+  ret void
+}
 define internal i32 @w.s.buffer.load.i32(<4 x i32> %d,i32 %o,i32 %c) #9 {
   %b = extractelement <4 x i32> %d,i32 0
   %n = extractelement <4 x i32> %d,i32 2
@@ -178,7 +203,8 @@ KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', '
          'raw.buffer.store.v4f32', 's.buffer.load.i32', 's.buffer.load.f32', 's.buffer.load.v2f32',
          's.buffer.load.v4f32', 's.buffer.load.v8f32', 's.buffer.load.v16f32', 'image.load.2d.v4f32.i32',
          'image.sample.lz.2d.v4f32.f32', 'image.store.2d.v4f32.i32', 'fmad.ftz.f32', 'rcp.f32', 's.barrier',
-         'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.atomic.umax.i32',
+         'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.load.v2i32', 'raw.buffer.store.v2i32',
+         'raw.buffer.atomic.umax.i32',
          'raw.buffer.load.i8', 'raw.buffer.store.i8', 'ds.swizzle'}
 
 def lower(text, name):
@@ -189,7 +215,8 @@ def lower(text, name):
         if line.startswith('declare') and '@llvm.amdgcn.' in line:
             continue
         if line.startswith('attributes #0'):
-            out.append('attributes #0 = { nounwind "no-stack-arg-probe" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }')
+            out.append('attributes #0 = { nounwind ' + ('"no-stack-arg-probe" ' if WIN else '') +
+                       '"denormal-fp-math-f32"="preserve-sign,preserve-sign" }')
             continue
         if line.startswith('@norms'):
             m = re.match(r'@norms = internal addrspace\(3\) global \[(\d+) x float\] undef', line)
@@ -198,7 +225,8 @@ def lower(text, name):
             continue
         if line.startswith('define amdgpu_cs void @main('):
             assert line == 'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {', line
-            out.append(f'define dllexport void @k_{name}(ptr %tbl, i32 %gx, i32 %gy, i32 %tid) #0 {{')
+            exp = 'dllexport ' if WIN else ''
+            out.append(f'define {exp}void @k_{name}(ptr %tbl, i32 %gx, i32 %gy, i32 %tid) #0 {{')
             continue
         for used in re.findall(r'@llvm\.amdgcn\.([\w.]+)\(', line):
             if used not in KNOWN:
@@ -208,14 +236,16 @@ def lower(text, name):
         if 'addrspace' in line or 'amdgpu' in line:
             raise ValueError(f'{name}: unsupported construct: {line}')
         out.append(line)
-    return 'target triple = "x86_64-pc-windows-msvc"\n' + '\n'.join(out) + '\n' + PRELUDE.replace('@@VECTOR_LOADS@@', vector_loads())
+    return f'target triple = "{TRIPLE}"\n' + '\n'.join(out) + '\n' + PRELUDE.replace('@@VECTOR_LOADS@@', vector_loads())
 
 def clang(args):
-    subprocess.run([str(LLVM / 'clang.exe'), '--target=x86_64-pc-windows-msvc', '-O2', '-msse4.1', '-mf16c',
+    isa = ('-msse4.1', '-mf16c') if 'x86_64' in TRIPLE else ()
+    pic = () if WIN else ('-fPIC',)
+    subprocess.run([CLANG, f'--target={TRIPLE}', '-O2', *isa, *pic,
                     '-fno-builtin', '-ffp-contract=off', '-Wno-override-module', *args], check=True, capture_output=True, text=True)
 
-def build_dll(ir_dir, names, out, linker, jobs=3):
-    """Lower each named kernel, compile and link them with rt.c into out/kernels.dll."""
+def build_dll(ir_dir, names, out, linker, jobs=2):
+    """Lower each named kernel, compile and link them with rt.c into out/kernels.dll (.so on POSIX)."""
     out.mkdir(parents=True, exist_ok=True)
     def one(name):
         src = out / f'{name}.ll'
@@ -224,7 +254,11 @@ def build_dll(ir_dir, names, out, linker, jobs=3):
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(one, names))
     clang(['-ffreestanding', '-c', str(HERE / 'rt.c'), '-o', str(out / 'rt.obj')])
-    dll = out / 'kernels.dll'
-    subprocess.run([str(linker), '/dll', '/noentry', '/nodefaultlib', f'/out:{dll}',
-                    str(out / 'rt.obj'), *[str(out / f'{n}.obj') for n in names]], check=True)
+    objs = [str(out / 'rt.obj'), *[str(out / f'{n}.obj') for n in names]]
+    if WIN:
+        dll = out / 'kernels.dll'
+        subprocess.run([str(linker), '/dll', '/noentry', '/nodefaultlib', f'/out:{dll}', *objs], check=True)
+    else:
+        dll = out / 'kernels.so'
+        subprocess.run([CLANG, f'--target={TRIPLE}', '-shared', '-Wl,-Bsymbolic', '-nostdlib', '-o', str(dll), *objs], check=True)
     return dll

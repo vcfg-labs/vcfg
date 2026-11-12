@@ -48,6 +48,8 @@ EW, EH = QW // 2, QH // 2
 EN = EW * EH
 DECLS = GMV_DECLS + """declare float @llvm.rint.f32(float)
 declare float @llvm.log2.f32(float)
+declare <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32>,i32,i32,i32 immarg)
+declare void @llvm.amdgcn.raw.buffer.store.v2i32(<2 x i32>,<4 x i32>,i32,i32,i32 immarg)
 """
 # A's per-pixel vector for WA1 / a1: 'vq' nearest cell (blocky: squares on the console), 'vq2' bilinear between the
 # cell centres (tools/pcnet_port/vq.py VARIANT); the quarter features use the cell values in both
@@ -99,6 +101,56 @@ def weights():
     if _W is None:
         _W = json.loads(WEIGHTS.read_text())
     return _W
+
+
+PC_WB_SPEC = (
+    ('l1.dw.bias', 'b', 12, 1), ('l1.dw.weight', 'dw', 12, 9),
+    ('l1.pw.bias', 'b', 12, 1), ('l1.pw.weight', 'pw', 12, 12),
+    ('d1.dw.bias', 'b', 12, 1), ('d1.dw.weight', 'dw', 12, 9),
+    ('d1.pw.bias', 'b', 16, 1), ('d1.pw.weight', 'pw', 16, 12),
+    ('d2.dw.bias', 'b', 16, 1), ('d2.dw.weight', 'dw', 16, 9),
+    ('d2.pw.bias', 'b', 16, 1), ('d2.pw.weight', 'pw', 16, 16),
+    ('d3.dw.bias', 'b', 16, 1), ('d3.dw.weight', 'dw', 16, 9),
+    ('d3.pw.bias', 'b', 16, 1), ('d3.pw.weight', 'pw', 16, 16),
+    ('up.bias', 'b', 12, 1), ('up.weight', 'pw', 12, 16),
+    ('l5.dw.bias', 'b', 12, 1), ('l5.dw.weight', 'dw', 12, 9),
+    ('l5.pw.bias', 'b', 12, 1), ('l5.pw.weight', 'pw', 12, 12),
+    ('head.bias', 'b', 12, 1), ('head.weight', 'pw', 12, 12),
+)
+
+
+def _wb_layout():
+    offs, at = {}, 0
+    for key, _, cout, cols in PC_WB_SPEC:
+        offs[key] = at
+        at += 4 * cout * cols
+    return offs, (at + 255) & ~255
+
+
+PC_WB_OFFS, PC_WB_BYTES = _wb_layout()
+
+
+def pack_pc_wb(W=None):
+    """Pack l1..head weights as FP32 uint32 words matching PC_WB_OFFS (shared by vq2zf and C2)."""
+    import numpy as np
+    if W is None:
+        W = weights()
+    buf = np.zeros(PC_WB_BYTES // 4, dtype='<f4')
+    for key, kind, cout, cols in PC_WB_SPEC:
+        raw = W[key] if key in W else W[key.replace('.', '__')]
+        a = np.asarray(raw, dtype='<f4')
+        if kind == 'b':
+            assert a.shape == (cout,), (key, a.shape)
+            flat = a
+        elif kind == 'dw':
+            assert a.shape == (cout, 1, 3, 3), (key, a.shape)
+            flat = a[:, 0].reshape(cout, 9).T.reshape(-1)
+        else:
+            assert a.shape == (cout, cols, 1, 1), (key, a.shape)
+            flat = a[:, :, 0, 0].T.reshape(-1)
+        i0 = PC_WB_OFFS[key] // 4
+        buf[i0:i0 + len(flat)] = flat
+    return buf.view('<u4')
 
 
 def lit(v):
@@ -179,6 +231,50 @@ def act_ld(k, s, name, c, i):
 def act_st(k, s, name, c, i, value):
     buf, base = _tloc(name, c)
     _sth(k, _vdesc(k, s, buf), k.op('shl', k.op('add', i, base), 1), value)
+
+
+def _ld4h(k, d, byte):
+    v = k.v(f'call <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32> {d},i32 {byte},i32 0,i32 0)')
+    w0 = k.v(f'extractelement <2 x i32> {v},i32 0')
+    w1 = k.v(f'extractelement <2 x i32> {v},i32 1')
+    h16 = (k.cast('trunc', w0, 'i32', 'i16'), k.cast('trunc', k.op('lshr', w0, 16), 'i32', 'i16'),
+           k.cast('trunc', w1, 'i32', 'i16'), k.cast('trunc', k.op('lshr', w1, 16), 'i32', 'i16'))
+    return [k.cast('fpext', k.cast('bitcast', h, 'i16', 'half'), 'half', 'float') for h in h16]
+
+
+def _st4h(k, d, byte, vals):
+    u = [k.cast('zext', k.cast('bitcast', k.cast('fptrunc', v, 'float', 'half'), 'half', 'i16'), 'i16', 'i32')
+         for v in vals]
+    w0 = k.op('or', u[0], k.op('shl', u[1], 16))
+    w1 = k.op('or', u[2], k.op('shl', u[3], 16))
+    p0 = k.v(f'insertelement <2 x i32> poison,i32 {w0},i32 0')
+    p1 = k.v(f'insertelement <2 x i32> {p0},i32 {w1},i32 1')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.v2i32(<2 x i32> {p1},<4 x i32> {d},i32 {byte},i32 0,i32 0)')
+
+
+def act_ld_vec(k, s, name, chans, i):
+    if name == 'h0':
+        return [act_ld(k, s, name, c, i) for c in range(chans)]
+    (buf, c0, cnt), = TENSORS[name][0]
+    n = TENSORS[name][1]
+    assert c0 == 0 and cnt == chans and chans % 4 == 0
+    d = _vdesc(k, s, buf)
+    out = []
+    for g in range(chans // 4):
+        off = k.op('shl', k.op('add', i, g * n), 3)
+        out.extend(_ld4h(k, d, off))
+    return out
+
+
+def act_st_vec(k, s, name, i, vals):
+    (buf, c0, cnt), = TENSORS[name][0]
+    n = TENSORS[name][1]
+    chans = len(vals)
+    assert c0 == 0 and cnt == chans and chans % 4 == 0
+    d = _vdesc(k, s, buf)
+    for g in range(chans // 4):
+        off = k.op('shl', k.op('add', i, g * n), 3)
+        _st4h(k, d, off, vals[4 * g:4 * g + 4])
 
 
 def _img_load(k, t, x, y, mask=15):
@@ -820,49 +916,81 @@ def _q8h(k, c):
     return k.fm(k.fn('floor', k.fa(k.fm(c, f(255)), f(.5))), f(1 / 255))
 
 
-def _dw(k, s, name, chans, x, y, w, h, dil, wt, bias):
+def _wb_ld(k, s, off, n):
+    assert n % 4 == 0
+    d = k.desc(s['pcwb'])
+    out = []
+    for g in range(0, n, 4):
+        o = off if g == 0 else (off + 4 * g if isinstance(off, int) else k.op('add', off, 4 * g))
+        vec = k.v(f'call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> {d},i32 {o},i32 0)')
+        out.extend(k.v(f'extractelement <4 x float> {vec},i32 {j}') for j in range(4))
+    return out
+
+
+def _loop(k, tag, count, initial, body):
+    k.e(f'  br label %{tag}_pre')
+    k.e(f'{tag}_pre:')
+    k.e(f'  br label %{tag}')
+    k.e(f'{tag}:')
+    it = f'%{tag}_i'
+    k.e(f'  {it} = phi i32 [0,%{tag}_pre],[%{tag}_next,%{tag}]')
+    acc = [f'%{tag}_a{j}' for j in range(len(initial))]
+    phi_idx = []
+    for j, (name, value) in enumerate(zip(acc, initial)):
+        phi_idx.append(len(k.code))
+        k.e(f'  {name} = phi float [{value},%{tag}_pre],[%{tag}_b{j},%{tag}]')
+    new = body(it, acc)
+    for j, idx in enumerate(phi_idx):
+        k.code[idx] = k.code[idx].replace(f'%{tag}_b{j}', new[j])
+    k.e(f'  %{tag}_next = add i32 {it},1')
+    more = k.compare('ult', f'%{tag}_next', count)
+    k.e(f'  br i1 {more},label %{tag},label %{tag}_done')
+    k.e(f'{tag}_done:')
+    return new
+
+
+def _dw(k, s, name, chans, x, y, w, h, dil, layer):
     """depthwise 3x3 (zero padding, dilation dil) of every channel -> list"""
-    out = []
-    taps = []
-    for ky in range(3):
-        for kx in range(3):
-            dx, dy = dil * (kx - 1), dil * (ky - 1)
-            taps.append((ky * 3 + kx, _inside(k, x, y, dx, dy, w, h), _cell(k, x, y, dx, dy, w, h)))
-    for c in range(chans):
-        acc = lit(bias[c])
-        for t, inside, n in taps:
-            v = k.sel(inside, act_ld(k, s, name, c, n), f(0))
-            acc = k.fa(acc, k.fm(v, lit(wt[c][0][t // 3][t % 3])))
-        out.append(acc)
-    return out
+    init = _wb_ld(k, s, PC_WB_OFFS[f'{layer}.dw.bias'], chans)
+    w0 = PC_WB_OFFS[f'{layer}.dw.weight']
+
+    def step(t, acc):
+        kx, ky = k.op('urem', t, 3), k.op('udiv', t, 3)
+        dx = k.op('mul', k.op('sub', kx, 1), dil)
+        dy = k.op('mul', k.op('sub', ky, 1), dil)
+        inside = _inside(k, x, y, dx, dy, w, h)
+        n = _cell(k, x, y, dx, dy, w, h)
+        ld = act_ld_vec(k, s, name, chans, n)
+        wt = _wb_ld(k, s, k.op('add', k.op('mul', t, 4 * chans), w0), chans)
+        return [k.fa(acc[c], k.fm(k.sel(inside, ld[c], f(0)), wt[c])) for c in range(chans)]
+
+    return _loop(k, f'dw_{layer}', 9, init, step)
 
 
-def _pw(k, xs, wt, bias, relu=True):
-    out = []
-    for o in range(len(bias)):
-        acc = lit(bias[o])
-        for c, v in enumerate(xs):
-            acc = k.fa(acc, k.fm(v, lit(wt[o][c][0][0])))
-        out.append(_relu(k, acc) if relu else acc)
-    return out
+def _pw(k, s, xs, wkey, bkey, cout, relu=True):
+    acc = _wb_ld(k, s, PC_WB_OFFS[bkey], cout)
+    w0 = PC_WB_OFFS[wkey]
+    for c, v in enumerate(xs):
+        wc = _wb_ld(k, s, w0 + 4 * cout * c, cout)
+        acc = [k.fa(acc[o], k.fm(v, wc[o])) for o in range(cout)]
+    return [_relu(k, a) if relu else a for a in acc]
 
 
-def _block(k, s, src, dst, layer, w, h, cin, dil, residual=False, up=None):
-    W = weights()
+def _block(k, s, src, dst, layer, w, h, cin, cout, dil, residual=False, up=None):
     i, x, y = _reset_gate(k, w, h)
-    d = _dw(k, s, src, cin, x, y, w, h, dil, W[f'{layer}.dw.weight'], W[f'{layer}.dw.bias'])
-    o = _pw(k, d, W[f'{layer}.pw.weight'], W[f'{layer}.pw.bias'])
+    d = _dw(k, s, src, cin, x, y, w, h, dil, layer)
+    o = _pw(k, s, d, f'{layer}.pw.weight', f'{layer}.pw.bias', cout)
     if residual:
-        o = [k.fa(act_ld(k, s, src, c, i), v) for c, v in enumerate(o)]
+        rv = act_ld_vec(k, s, src, cout, i)
+        o = [k.fa(rv[c], v) for c, v in enumerate(o)]
     if up is not None:
-        o = _pw(k, o, W['up.weight'], W['up.bias'], relu=False)
-    for c, v in enumerate(o):
-        act_st(k, s, dst, c, i, v)
+        o = _pw(k, s, o, 'up.weight', 'up.bias', NC, relu=False)
+    act_st_vec(k, s, dst, i, o)
 
 
 def pc_l1(k, s):
     _setup(k, s)
-    _block(k, s, 'h0', 'h1', 'l1', QW, QH, NC, 1)
+    _block(k, s, 'h0', 'h1', 'l1', QW, QH, NC, NC, 1)
 
 
 def pc_pool(k, s):
@@ -870,27 +998,26 @@ def pc_pool(k, s):
     i, x, y = _reset_gate(k, EW, EH)
     taps = [k.op('add', k.op('mul', k.op('add', k.op('shl', y, 1), dy), QW), k.op('add', k.op('shl', x, 1), dx))
             for dy in (0, 1) for dx in (0, 1)]
-    for c in range(NC):
-        acc = None
-        for t in taps:
-            v = act_ld(k, s, 'h1', c, t)
-            acc = v if acc is None else k.fa(acc, v)
-        act_st(k, s, 'e0', c, i, k.fm(acc, f(.25)))
+    dh, de = _vdesc(k, s, 'h1'), _vdesc(k, s, 'e0')
+    for g in range(NC // 4):
+        tv = [_ld4h(k, dh, k.op('shl', k.op('add', t, g * QN), 3)) for t in taps]
+        out = [k.fm(k.fa(k.fa(k.fa(tv[0][c], tv[1][c]), tv[2][c]), tv[3][c]), f(.25)) for c in range(4)]
+        _st4h(k, de, k.op('shl', k.op('add', i, g * EN), 3), out)
 
 
 def pc_d1(k, s):
     _setup(k, s)
-    _block(k, s, 'e0', 'e1', 'd1', EW, EH, NC, 1)
+    _block(k, s, 'e0', 'e1', 'd1', EW, EH, NC, 16, 1)
 
 
 def pc_d2(k, s):
     _setup(k, s)
-    _block(k, s, 'e1', 'e2', 'd2', EW, EH, 16, 2, residual=True)
+    _block(k, s, 'e1', 'e2', 'd2', EW, EH, 16, 16, 2, residual=True)
 
 
 def pc_d3(k, s):
     _setup(k, s)
-    _block(k, s, 'e2', 'u', 'd3', EW, EH, 16, 4, residual=True, up=True)
+    _block(k, s, 'e2', 'u', 'd3', EW, EH, 16, 16, 4, residual=True, up=True)
 
 
 def pc_l5a(k, s):
@@ -906,23 +1033,29 @@ def pc_l5a(k, s):
     fy = k.sel(oddy, f(.25), f(.75))
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     cells = [_cell(k, x0, y0, dx, dy, EW, EH) for dy in (0, 1) for dx in (0, 1)]
-    for c in range(NC):
-        v = [act_ld(k, s, 'u', c, n) for n in cells]
-        up = k.fa(k.fm(gy, k.fa(k.fm(gx, v[0]), k.fm(fx, v[1]))), k.fm(fy, k.fa(k.fm(gx, v[2]), k.fm(fx, v[3]))))
-        act_st(k, s, 'h1', c, i, _relu(k, k.fa(act_ld(k, s, 'h1', c, i), up)))
+    du, dh = _vdesc(k, s, 'u'), _vdesc(k, s, 'h1')
+    for g in range(NC // 4):
+        uv = [_ld4h(k, du, k.op('shl', k.op('add', n, g * EN), 3)) for n in cells]
+        ho = k.op('shl', k.op('add', i, g * QN), 3)
+        hv = _ld4h(k, dh, ho)
+        out = []
+        for c in range(4):
+            up = k.fa(k.fm(gy, k.fa(k.fm(gx, uv[0][c]), k.fm(fx, uv[1][c]))),
+                      k.fm(fy, k.fa(k.fm(gx, uv[2][c]), k.fm(fx, uv[3][c]))))
+            out.append(_relu(k, k.fa(hv[c], up)))
+        _st4h(k, dh, ho, out)
 
 
 def pc_l5(k, s):
-    W = weights()
     _setup(k, s)
     i, x, y = _reset_gate(k, QW, QH)
-    d = _dw(k, s, 'h1', NC, x, y, QW, QH, 1, W['l5.dw.weight'], W['l5.dw.bias'])
-    o = _pw(k, d, W['l5.pw.weight'], W['l5.pw.bias'])
-    L = _pw(k, o, W['head.weight'], W['head.bias'], relu=False)
+    d = _dw(k, s, 'h1', NC, x, y, QW, QH, 1, 'l5')
+    o = _pw(k, s, d, 'l5.pw.weight', 'l5.pw.bias', NC)
+    L = _pw(k, s, o, 'head.weight', 'head.bias', NC, relu=False)
+    off = k.op('shl', i, 3)
     for t in range(3):
         dsc = _vdesc(k, s, f'lg{t}')
-        for c in range(4):
-            _sth(k, dsc, k.op('add', k.op('shl', i, 3), 2 * c), k.fm(L[4 * t + c], f(LOG2E)))
+        _st4h(k, dsc, off, [k.fm(L[4 * t + c], f(LOG2E)) for c in range(4)])
 
 
 # candidate of each of the 12 net channels (nofull: SA1 = SA, SB1 = SB)

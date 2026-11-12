@@ -2840,6 +2840,7 @@ static void canvas_lite_drop(void)
     g_cv_flex = NULL;
     g_cv_lite = 0;
     g_cv_720 = 0;
+    if (g_canvas_mode) canvas_forget_pool();
 #ifdef VCFG_NETPOOL
     canvas_np_drop();
 #endif
@@ -2850,7 +2851,7 @@ static void canvas_lite_drop(void)
 // 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
 {
-    if (weights) memcpy(weights, cv_weights, CV_WEIGHT_BYTES);
+    if (weights) canvas_stage_weights(weights);
     if (code) {
         for (uint32_t i = 0; i < CV_COUNT; ++i) memcpy(code + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
 #if CV_WIDE
@@ -2869,6 +2870,9 @@ static int canvas_np_stats(char *buf, int n)
     uint64_t mx = __atomic_exchange_n(&cv_np_gpu_max, 0ull, __ATOMIC_RELAXED);
     uint32_t rate = cv_rate;   // GPU counter ticks per ms, measured by canvas_harvest in its first 90-frame window
     const char *net = "own flow net";
+#if CV_C2
+    if (cv_c2_prev) net = __atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? "c2 nonvec (bicubic)" : "c2 nonvec (bilinear)";
+#endif
 #if CV_MV_FG
     if (cv_mv_prev) net = "game vectors, gather";
 #if CV_PC
@@ -4324,6 +4328,9 @@ static void *io_thread(void *arg)
         }
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
+#endif
+#if defined(CV_LITE) && CV_C2
+        if (g_canvas_mode) canvas_c2_io_tick();
 #endif
 #if CV_MV_FG
         if (g_canvas_mode && gv_mvfg_on()) canvas_mv_gate_io_tick(sceKernelGetProcessTime());

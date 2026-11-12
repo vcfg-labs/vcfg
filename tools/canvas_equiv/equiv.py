@@ -27,6 +27,8 @@ FLAGS = 240
 TEXTURES = {'a': 0, 'b': 32}
 
 def linker(work):
+    if not cpuir.WIN:
+        return None
     work.mkdir(parents=True, exist_ok=True)
     tool = work / "lld-link.exe"
     if not tool.exists():
@@ -43,10 +45,11 @@ class Graph:
         names = [s['name'] for s in self.steps]
         dll = cpuir.build_dll(self.build / 'ir', names, Path(work), linker(Path(work).parent))
         self.lib = ctypes.CDLL(str(dll))
-        k32 = ctypes.windll.kernel32
-        api = [ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
-               ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')]
-        self.lib.rt_fiber_api(*api)
+        if cpuir.WIN:
+            k32 = ctypes.windll.kernel32
+            api = [ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
+                   ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')]
+            self.lib.rt_fiber_api(*api)
         self.lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
         self.lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
         self.kernels = {n: ctypes.cast(getattr(self.lib, 'k_' + n), ctypes.c_void_p).value for n in names}

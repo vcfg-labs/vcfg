@@ -35,14 +35,16 @@ TID = dict(a=1, b=2, mid=3, corrected=4, vel=5, z=6, lg0=7, lg1=8, lg2=9, a4=10,
 
 class Kernels:
     def __init__(self, gen, work):
+        self.gen = Path(gen)
         self.man = json.loads((gen / 'manifest.json').read_text())
         plan = (gen / 'canvas_plan.h').read_text()
         self.d = {k: int(v) for k, v in re.findall(r'#define (CV_\w+) (\d+)u', plan)}
         dll = cpuir.build_dll(gen / 'ir', NAMES, work, linker(work.parent))
         lib = self.lib = ctypes.CDLL(str(dll))
-        k32 = ctypes.windll.kernel32
-        lib.rt_fiber_api(*[ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
-                           ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')])
+        if cpuir.WIN:
+            k32 = ctypes.windll.kernel32
+            lib.rt_fiber_api(*[ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in
+                               ('ConvertThreadToFiber', 'ConvertFiberToThread', 'CreateFiber', 'SwitchToFiber', 'DeleteFiber')])
         lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
         lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
         self.kern = {n: ctypes.cast(getattr(lib, 'k_' + n), ctypes.c_void_p).value for n in NAMES}
@@ -77,6 +79,8 @@ class Kernels:
         t[d['CV_ZTEX'] // 4] = TID['z']
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
+        if 'CV_PC_WB' in d:
+            self.vsharp(d['CV_PC_WB'], d['CV_WEIGHT_OFFSET'] + d['CV_PC_WB_VQ_OFFSET'], d['CV_PC_WB_BYTES'])
         for j in range(3):
             t[(pt + 32 * (j + 1)) // 4] = TID[f'lg{j}']
         for n in ('a', 'b', 'mid', 'corrected', 'a4', 'b4'):
@@ -130,6 +134,10 @@ class Kernels:
             self.pool[:self.man['work_bytes']] = 0xFF
             for o, v in saved:
                 self.pool[o:o + len(v)] = v
+        if 'CV_PC_WB' in self.d:
+            wb = (self.gen / 'pc_wb_vq.bin').read_bytes()
+            wo = self.d['CV_WEIGHT_OFFSET'] + self.d['CV_PC_WB_VQ_OFFSET']
+            self.pool[wo:wo + len(wb)] = np.frombuffer(wb, np.uint8)
         self.view(bufs['reset_flag']['offset'], '<f4', 3)[:] = 0
         # depth_near for A into depth_a (depth_b's descriptor pointed at depth_a), then for B
         ia, oa, sa = self.bidx['depth_a']
