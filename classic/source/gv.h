@@ -105,6 +105,11 @@ void gv_probe_idle(int idle);
 int  gv_zfg_mbs(void);
 void gv_mvfg_fail_why(uint32_t why);
 void gv_scan_gate(int blocked);
+// frame-120 ladder step 5 (native <=30 fps when FG was refused): PM4 walk + profile without canvas, 0 bytes DirectMemory,
+// stops after GV_SCAN_ONLY_GAMES complete game scans
+void gv_scan_only_start(void);
+int  gv_scan_only_on(void);
+void gv_scan_only_flip(void);
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);

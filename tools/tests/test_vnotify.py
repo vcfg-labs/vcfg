@@ -12,13 +12,17 @@ D. static: the system call (NotifyStatic / sceKernelSendNotificationRequest) is 
 import json
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+CFG_PATH = ROOT / "config.json"
+cfg = json.loads(CFG_PATH.read_text(encoding="utf-8")) if CFG_PATH.exists() else {}
 SRC = ROOT / "classic" / "source"
-LLVM = pathlib.Path(cfg["llvm_bin"])
+LLVM = pathlib.Path(cfg["llvm_bin"]) if "llvm_bin" in cfg else None
+USE_WIN_LLI = sys.platform == "win32" and LLVM is not None and (LLVM / "clang.exe").exists()
 OUT = ROOT / "build" / "tests" / "vnotify"
 
 MAIN = r"""
@@ -103,6 +107,32 @@ int main(void)
     ASSERT(vn_inert_kind("60FPS NATIVE (FG OFF)") == VN_INERT_60);
     ASSERT(vn_inert_kind("INERT: RES 1280x720") == VN_INERT_RES);
     ASSERT(vn_inert_kind("INERT: NO GNM FLIP") == VN_INERT_OTHER);
+    {
+        char lt[VN_LEN];
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
+        ASSERT(strstr(lt, "17.2 МБ") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "CANVAS NEO");
+        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 3840, 2160, "CANVAS RES");
+        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "PLUGIN_LOAD");
+        ASSERT(strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 1, 0x80000000u, "PLUGIN_LOAD");
+        ASSERT(strstr(lt, "классика 2.36") && strstr(lt, "памятке") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0, "CANVAS LOWMEM");
+        ASSERT(strstr(lt, "мало памяти") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 190, 0x88000000u, "CANVAS LOWMEM");
+        ASSERT(strstr(lt, "19.0 МБ") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ");
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_CV_POOL, 10, 0, 0);
+        ASSERT(strstr(lt, "10-бит") && strstr(lt, "пул"));
+        vn_format(lt, sizeof(lt), VN_LADDER_CV_10BIT, 0, 0, 0);
+        ASSERT(strstr(lt, "0x88000000") && vn_utf8_chars(lt) <= 80);
+        ASSERT(vn_once(VN_LADDER_CV_GAME) && vn_once(VN_LADDER_CLASSIC) && vn_once(VN_LADDER_SCAN_ONLY));
+    }
     printf("B every text 'VCFG: ...', valid UTF-8, <= 80 characters; cut on a character boundary; inert reasons mapped\n");
 
     /* C: flag off */
@@ -126,11 +156,19 @@ int main(void)
 
 def run() -> str:
     OUT.mkdir(parents=True, exist_ok=True)
-    src, bc = OUT / "vn.c", OUT / "vn.bc"
+    src = OUT / "vn.c"
     src.write_text(MAIN, encoding="utf-8")
-    subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w",
-                    "-I", str(SRC), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
-    r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True)
+    if USE_WIN_LLI:
+        bc = OUT / "vn.bc"
+        subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w",
+                        "-I", str(SRC), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+        r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True)
+    else:
+        exe = OUT / "vn"
+        cc = shutil.which("clang") or shutil.which("cc")
+        assert cc, "no host C compiler found"
+        subprocess.run([cc, "-O0", "-fno-builtin", "-w", "-I", str(SRC), str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True)
     out = r.stdout.decode("utf-8", "replace")
     if r.returncode != 0:
         print(out[-6000:])
