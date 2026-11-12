@@ -2837,12 +2837,7 @@ static void canvas_lite_drop(void)
 // 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
 {
-    if (weights) {
-        memcpy(weights, cv_weights, CV_WEIGHT_BYTES);
-#if CV_PC
-        memcpy(weights + CV_PC_WB_VQ_OFFSET, pc_wb_vq, CV_PC_WB_BYTES);
-#endif
-    }
+    if (weights) canvas_stage_weights(weights);
     if (code) {
         for (uint32_t i = 0; i < CV_COUNT; ++i) memcpy(code + cv_pass[i].offset, cv_pass[i].code, cv_pass[i].bytes);
 #if CV_WIDE
@@ -2861,6 +2856,9 @@ static int canvas_np_stats(char *buf, int n)
     uint64_t mx = __atomic_exchange_n(&cv_np_gpu_max, 0ull, __ATOMIC_RELAXED);
     uint32_t rate = cv_rate;   // GPU counter ticks per ms, measured by canvas_harvest in its first 90-frame window
     const char *net = "own flow net";
+#if CV_C2
+    if (cv_c2_prev) net = __atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? "c2 nonvec (bicubic)" : "c2 nonvec (bilinear)";
+#endif
 #if CV_MV_FG
     if (cv_mv_prev) net = "game vectors, gather";
 #if CV_PC

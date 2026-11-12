@@ -615,10 +615,51 @@ def speed3_delta(plan_cur: str, sh_cur: dict) -> tuple:
     return plan_b, sh_b
 
 
+C2PORT_BASE = "e82ce57"  # work-night2, before C2PORT-A (pc_wb V# constant buffer + C2 non-vector passes)
+C2PORT_WB_PASSES = ("pc_l1", "pc_pool", "pc_d1", "pc_d2", "pc_d3", "pc_l5a", "pc_l5")
+C2PORT_NEW_SHADERS = {"c2_tp_cost", "c2_tp_pick", "c2_anchor", "c2_splat", "c2_resolve",
+                      "c2_feat", "c2_vb", "c2_cf", "c2_out", "c2_out_720"}
+C2PORT_NEW_DEFS = {"CV_PC_WB", "CV_PC_WB_BYTES", "CV_PC_WB_VQ_OFFSET", "CV_PC_WB_PCL_OFFSET",
+                   "CV_C2", "CV_CTABLE", "CV_PC_WB_C2_OFFSET", "CV_C2_NVBUF", "CV_C2_COUNT", "CV_C2_WAIT"}
+
+
+def c2port_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """c2port moved pc_l1..pc_l5 weights to CV_PC_WB V# and appended the C2 non-vector passes (gated on c2_nonvec).
+    Every non-C2/non-WB shader binary, CV_POOL_BYTES, CV_LITE_FLEX_BYTES and CV_PCL_* stay equal."""
+    plan_b = git_show("classic/source/canvas_plan.h", C2PORT_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", C2PORT_BASE))
+    if plan_b == plan_cur and sh_b == sh_cur:
+        return plan_b, sh_b
+    assert set(sh_cur) - set(sh_b) == C2PORT_NEW_SHADERS and not (set(sh_b) - set(sh_cur)), set(sh_cur) ^ set(sh_b)
+    changed = sorted(k for k in sh_b if sh_b[k] != sh_cur[k])
+    assert set(changed) == set(C2PORT_WB_PASSES), changed
+    db, dc = defines(plan_b), defines(plan_cur)
+    assert set(dc) - set(db) == C2PORT_NEW_DEFS and not (set(db) - set(dc)), (set(dc) - set(db), set(db) - set(dc))
+    for k in db:
+        if db[k] == dc[k]:
+            continue
+        assert k in ("CV_COUNT", "CV_TABLE_BYTES", "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES"), (k, db[k], dc[k])
+    assert u(dc["CV_TABLE_BYTES"]) <= 4096, dc["CV_TABLE_BYTES"]
+    r64 = lambda x: (x + 0xFFFF) & ~0xFFFF   # noqa: E731
+    hb, hc = u(db["CV_CODE_HY_BYTES"]), u(dc["CV_CODE_HY_BYTES"])
+    ab, ac = u(db["CV_CODE_ALL_BYTES"]), u(dc["CV_CODE_ALL_BYTES"])
+    assert r64(ab) == r64(ac) and r64(ab + hb) == r64(ac + hc), (ab, ac, hb, hc)
+    main_end = max(int(x[6]) + int(x[1]) for x in re.findall(PASS_RE, block(plan_cur, "cv_pass[]") + block(plan_cur, "cv_passw[]")))
+    assert main_end <= u(dc["CV_DEPTH_A_OFFSET"]) - u(dc["CV_CODE_OFFSET"]), main_end
+    for b in ("static const struct { uint32_t offset, bytes; } cv_buffer[]", "static const uint8_t cv_mv_order[]",
+              "static const uint8_t cv_pc_order[]", "static const struct { uint32_t offset, bytes; } cv_buffer_pcl[]",
+              "static const uint32_t cv_pc_buf[][2]", "static const uint32_t cv_pc_buf_pcl[][2]"):
+        assert block(plan_b, b) == block(plan_cur, b), b
+    print(f"canvas plan / shaders vs {C2PORT_BASE}: only {', '.join(changed)} + {len(C2PORT_NEW_SHADERS)} c2 shaders added, "
+          f"main code {main_end} <= {u(dc['CV_DEPTH_A_OFFSET']) - u(dc['CV_CODE_OFFSET'])}, pool {dc['CV_POOL_BYTES']} equal")
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = c2port_delta(plan_new, sh_new)
     plan_new, sh_new = speed3_delta(plan_new, sh_new)
     plan_new, sh_new = f4x_delta(plan_new, sh_new)
     plan_new, sh_new = f4_delta(plan_new, sh_new)
