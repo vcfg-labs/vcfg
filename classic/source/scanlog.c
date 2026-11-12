@@ -65,7 +65,7 @@ int slog_want(const char *s, uint64_t now, uint64_t *win)
     if (!s) return 0;
     if (s[0] == '\x01') s++;   // CC_QUIET_MARK (periodic diagnostic line)
     static const char *always[] = { "GV", "gvcache", "notify:", "inert", "safe mode", "INERT", "NETPOOL", "canvas stop",
-                                    "CANVAS stop", "SUMMARY", "LADDER" };
+                                    "CANVAS stop", "SUMMARY", "LADDER", "MV_GATE" };
     for (size_t i = 0; i < sizeof(always) / sizeof(always[0]); i++) if (starts(s, always[i])) return 1;
     static const char *timing[] = { "CANVAS", "PASSES", "NET pass", "HOOK ms", "LATENCY", "CADENCE" };
     for (size_t i = 0; i < sizeof(timing) / sizeof(timing[0]); i++)
@@ -109,7 +109,8 @@ void slog_trace_line(const char *line)
     int want;
     if (__atomic_exchange_n(&g_sl_winlock, 1u, __ATOMIC_ACQUIRE)) {   // the burst clock: try once, never wait
         const char *s = line[0] == '\x01' ? line + 1 : line;
-        want = strncmp(s, "GV", 2) == 0 || strncmp(s, "notify:", 7) == 0 || strncmp(s, "LADDER", 6) == 0;
+        want = strncmp(s, "GV", 2) == 0 || strncmp(s, "notify:", 7) == 0 || strncmp(s, "LADDER", 6) == 0 ||
+               strncmp(s, "MV_GATE", 7) == 0;
     } else {
         want = slog_want(line, now, &g_sl_win);
         __atomic_store_n(&g_sl_winlock, 0u, __ATOMIC_RELEASE);
@@ -200,7 +201,7 @@ void slog_io_tick(const char *title, const char *appver, uint64_t now)
         }
         slog_write(o, (size_t)k);
         g_sl_bytes += (uint32_t)k;
-#ifndef SLOG_HOST
+#if !defined(SLOG_HOST) || defined(SLOG_WITH_PROF)
         prof_text(o);   // the one-run profile keeps the scan log lines too
 #endif
     }

@@ -561,6 +561,86 @@ static int canvas_net_on(void)
     return (__atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE) & 16u) != 0;
 }
 #endif
+#if CV_MV_FG
+static volatile uint32_t cv_mvg_zread = 0, cv_mvg_shadow = 0, cv_mvg_mvmode = 0, cv_mvg_vtgt = 0, cv_mvg_seq = 0;
+#if defined(GV_HAS_MV_GATE)
+static uint64_t cv_mvg_cand_sig = 0, cv_mvg_last_sig = 0, cv_mvg_cand_t0 = 0, cv_mvg_act_t0 = 0;
+static void canvas_mv_gate_reset(void)
+{
+    cv_mvg_cand_sig = cv_mvg_last_sig = cv_mvg_cand_t0 = cv_mvg_act_t0 = 0;
+    cv_mvg_zread = cv_mvg_shadow = cv_mvg_mvmode = cv_mvg_vtgt = cv_mvg_seq = 0;
+}
+static const char *canvas_stop_name(uint32_t why);
+/* IO thread: log MV_GATE to scan-*.txt + profile when vector checking is idle > 2 s and the idle reason changed */
+static void canvas_mv_gate_io_tick(uint64_t now)
+{
+    if (!g_canvas_mode || !gv_mvfg_on() || g_inject_on != 8) {
+        cv_mvg_cand_sig = 0;
+        cv_mvg_cand_t0 = 0;
+        return;
+    }
+    uint32_t stop_why = __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED);
+    uint32_t fault = (uint32_t)cv_fault;
+    uint32_t hib = (uint32_t)__atomic_load_n(&g_mem_hibernating, __ATOMIC_RELAXED);
+    uint32_t seq = __atomic_load_n(&cv_mvg_seq, __ATOMIC_ACQUIRE);
+    uint32_t zread = __atomic_load_n(&cv_mvg_zread, __ATOMIC_RELAXED);
+    uint32_t shadow = __atomic_load_n(&cv_mvg_shadow, __ATOMIC_RELAXED);
+    uint32_t mvmode = __atomic_load_n(&cv_mvg_mvmode, __ATOMIC_RELAXED);
+    uint32_t vtgt = __atomic_load_n(&cv_mvg_vtgt, __ATOMIC_RELAXED);
+    uint32_t mv_off = __atomic_load_n(&cv_mv_off, __ATOMIC_RELAXED);
+    uint32_t zw = 0, zh = 0, zfmt = 0, vw = 0, vh = 0;
+    int zok = 0, vok = 0;
+    gv_mv_gate_diag(&zw, &zh, &zfmt, &zok, &vw, &vh, &vok);
+    uint32_t reason = 0;
+    const char *rname = "active";
+    if (stop_why) { reason = 1u; rname = "cv_stop"; }
+    else if (fault) { reason = 2u; rname = "cv_fault"; }
+    else if (hib) { reason = 3u; rname = "hibernating"; }
+    else if (!seq) { reason = 4u; rname = "no_canvas_frame"; }
+    else if (shadow || mvmode) { reason = 0u; }
+    else if (!zread) {
+        if (!gv_zfg_on()) { reason = 5u; rname = "zfg_off"; }
+        else if (!zok) { reason = 6u; rname = "zread=0(no_z)"; }
+        else if (zw != 1920u || zh != 1080u) { reason = 7u; rname = "zread=0(z_size)"; }
+        else { reason = 8u; rname = "zread=0(z_fmt_or_mem)"; }
+    } else if (mv_off) { reason = 9u; rname = "cv_mv_off"; }
+    else if (!vok) { reason = 10u; rname = "no_mv_cand"; }
+    else if (!vtgt) { reason = 11u; rname = "mv_target_rejected"; }
+    else if (g_cv_lite >= 3) { reason = 12u; rname = "shadow=0(pcl)"; }
+    else { reason = 13u; rname = "shadow=0(no_build)"; }
+    if (!reason) {
+        cv_mvg_cand_sig = 0;
+        cv_mvg_cand_t0 = 0;
+        if (!cv_mvg_act_t0) cv_mvg_act_t0 = now;
+        else if (now > cv_mvg_act_t0 && now - cv_mvg_act_t0 > 2000000ull) cv_mvg_last_sig = 0;
+        return;
+    }
+    cv_mvg_act_t0 = 0;
+    uint64_t sig = ((uint64_t)reason << 56) | ((uint64_t)(stop_why & 0xFu) << 52) | ((uint64_t)(zread & 1u) << 51) |
+                   ((uint64_t)(shadow & 1u) << 50) | ((uint64_t)(mv_off & 1u) << 49) |
+                   ((uint64_t)(zw & 0x3FFFu) << 35) | ((uint64_t)(zh & 0x3FFFu) << 21) |
+                   ((uint64_t)(vw & 0x3FFFu) << 7) | (uint64_t)((vh >> 4) & 0x7Fu);
+    if (sig != cv_mvg_cand_sig) {
+        cv_mvg_cand_sig = sig;
+        cv_mvg_cand_t0 = now;
+        return;
+    }
+    if (!cv_mvg_cand_t0 || now <= cv_mvg_cand_t0 || now - cv_mvg_cand_t0 <= 2000000ull || sig == cv_mvg_last_sig) return;
+    cv_mvg_last_sig = sig;
+    {
+        char mb[240];
+        snprintf(mb, sizeof(mb),
+                 "MV_GATE: idle %.1fs reason=%s zread=%u z=%ux%u(fmt=%u,ok=%d) v=%ux%u(ok=%d) shadow=%u(lite=%d,mv_off=%u) cv_stop_why=%u(%s)",
+                 (double)(now - cv_mvg_cand_t0) / 1e6, rname, zread, zw, zh, zfmt, zok, vw, vh, vok, shadow, g_cv_lite,
+                 mv_off, stop_why, stop_why ? canvas_stop_name(stop_why) : "running");
+        lg("%s\n", mb);
+#if defined(PROF_MAGIC)
+        if (!slog_enabled()) prof_text(mb);
+#endif
+    }
+}
+#endif
+#endif
 static const uint8_t *cv_pend_order;
 static uint32_t cv_pend_count = CV_COUNT, cv_pend_wait = CV_WAIT_PASS;
 
@@ -1043,17 +1123,23 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     cv_mv_wide = 0;
 #endif
-    int shadow = 0;
+    int shadow = 0, vtgt = 0;
     if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
+        vtgt = 1;
         mvmode = 1;
 #if CV_TRUST
         if (!gv_mvfg_trusted(mgen)) {   /* unconfirmed: the shadow (net frame + check), pc-lite: not used at all */
             if (g_cv_lite >= 3 || !cv_shadow_build()) mvmode = 0;
             else shadow = 1;
         }
-    }
-    if (mvmode) {
 #endif
+    }
+    __atomic_store_n(&cv_mvg_zread, zread, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv_mvg_shadow, (uint32_t)shadow, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv_mvg_mvmode, mvmode, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv_mvg_vtgt, (uint32_t)vtgt, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&cv_mvg_seq, 1u, __ATOMIC_RELEASE);
+    if (mvmode) {
 #if CV_WIDE
         {   /* gv_wide target: the decode for gmv_splat_w (flow = a * raw + b per axis) */
             float wd[4];

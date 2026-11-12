@@ -4295,6 +4295,9 @@ static void *io_thread(void *arg)
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
 #endif
+#if CV_MV_FG
+        if (g_canvas_mode && gv_mvfg_on()) canvas_mv_gate_io_tick(sceKernelGetProcessTime());
+#endif
         poll_n++;
         uint64_t io_now = sceKernelGetProcessTime();
         {   // notify: FG inert -> one message per reason kind; queued messages go out from this thread only (never the

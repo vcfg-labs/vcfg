@@ -4273,6 +4273,19 @@ void gv_probe_idle(int idle)
     lg("GVP frame-generator scans %s\n", idle ? "paused: the canvas does not run (FG off or canvas stopped)" : "resumed");
 }
 
+void gv_mv_gate_diag(uint32_t *zw, uint32_t *zh, uint32_t *zfmt, int *zok, uint32_t *vw, uint32_t *vh, int *vok)
+{
+    int zo = (!g_scan_done && Z.ok) ? 1 : 0;
+    int vo = (!g_scan_done && V.ok) ? 1 : 0;
+    if (zw) *zw = zo ? Z.w : 0u;
+    if (zh) *zh = zo ? Z.h : 0u;
+    if (zfmt) *zfmt = zo ? Z.d.fmt : 0u;
+    if (zok) *zok = zo;
+    if (vw) *vw = vo ? V.w : 0u;
+    if (vh) *vh = vo ? V.h : 0u;
+    if (vok) *vok = vo;
+}
+
 int gv_scan_only_on(void) { return g_scan_only == 1; }
 
 void gv_scan_only_start(void)

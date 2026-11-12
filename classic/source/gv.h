@@ -92,6 +92,9 @@ void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t b
 // canvas build, IO thread: 1 = the canvas cannot use a depth / velocity target now (FG off, canvas stopped), the
 // scanner makes no frame-generator scans; 0 = scan again
 void gv_probe_idle(int idle);
+// IO thread diagnostic snapshot for MV_GATE (read-only; never alters gate decisions)
+#define GV_HAS_MV_GATE 1
+void gv_mv_gate_diag(uint32_t *zw, uint32_t *zh, uint32_t *zfmt, int *zok, uint32_t *vw, uint32_t *vh, int *vok);
 // gv_scan (/data/bb_probe/gv_scan, default off: without the file nothing changes). A title the file lists (or '*', or a
 // CUSA of its family) that mv_fg and gv_wide do not list is searched like an mv_fg title without a pin, with bounds:
 // no new scan while FG is inert / off or the canvas is stopped (gv_scan_gate, main.c IO thread); give up after
