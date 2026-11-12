@@ -217,23 +217,34 @@ def best_round(pr: dict) -> int:
     return max(score, key=score.get) if score else 0
 
 
+def round_entries(pr: dict, rnd: int) -> list[dict]:
+    """DCB entries of round rnd ordered by (call, entry) record index without collapsing shared ring VAs."""
+    pick = {}
+    for idx, c in enumerate(pr["chunks"]):
+        if c["kind"] == 0 and c["round"] == rnd and not (c["flags"] & 1):
+            key = (c["call"], c["entry"])
+            if key not in pick:
+                pick[key] = dict(c, chunk_index=idx)
+    return [pick[k] for k in sorted(pick)]
+
+
 def replay_file(pr: dict, rnd: int, out: pathlib.Path) -> int:
     """chunks of round rnd (+ IB / table chunks of any round when missing) and the DCB entry order -> replay blob"""
-    # DCB entries of the round, one per (call, entry); a copy the game rewrote meanwhile (CHANGED) is left out
-    pick = {}
-    for c in pr["chunks"]:
-        if c["kind"] == 0 and c["round"] == rnd and not (c["flags"] & 1):
-            pick.setdefault((c["call"], c["entry"]), c)
-    ents = [pick[k] for k in sorted(pick)]
-    # memory: IBs / tables of any round (the round's own first), then the picked DCB entries on top
+    # DCB entries of the round, one per (call, entry) record; never stored in mem[addr] (ring VAs repeat per frame)
+    ents = round_entries(pr, rnd)
+    # memory: IBs / tables only (the round's own first; keep largest span if two captures share a base address)
     mem = {}
     for c in sorted(pr["chunks"], key=lambda c: c["round"] != rnd):
-        if c["kind"] in (1, 2) and c["addr"] not in mem:
-            mem[c["addr"]] = c["data"]
+        if c["kind"] in (1, 2):
+            a, d = c["addr"], c["data"]
+            if a not in mem or len(d) > len(mem[a]):
+                mem[a] = d
+    # 64 KB aligned regions for VirtualAlloc across both mem (IBs / tables) and all DCB entry spans
+    spans = [(a & ~0xFFFF, (a + len(d) + 0xFFFF) & ~0xFFFF) for a, d in mem.items()]
     for c in ents:
-        mem[c["addr"]] = c["data"]
-    # 64 KB aligned regions for VirtualAlloc
-    rng = sorted(((a & ~0xFFFF, (a + len(d) + 0xFFFF) & ~0xFFFF) for a, d in mem.items()))
+        sz = max(len(c["data"]), c["ndw"] * 4)
+        spans.append((c["addr"] & ~0xFFFF, (c["addr"] + sz + 0xFFFF) & ~0xFFFF))
+    rng = sorted(spans)
     reg = []
     for s, e in rng:
         if reg and s <= reg[-1][1]:
@@ -248,7 +259,8 @@ def replay_file(pr: dict, rnd: int, out: pathlib.Path) -> int:
         blob += struct.pack("<QI", a, len(d) // 4) + d
     blob += struct.pack("<I", len(ents))
     for c in ents:
-        blob += struct.pack("<QIHH", c["addr"], c["ndw"], c["call"], c["entry"])
+        d = c["data"]
+        blob += struct.pack("<QIIHH", c["addr"], c["ndw"], len(d), c["call"], c["entry"]) + d
     out.write_bytes(bytes(blob))
     return len(ents)
 
@@ -274,13 +286,15 @@ static uint64_t mclock(void *u) { (void)u; return clk++ + (cf ? cf->dwords / 10u
 static uint8_t *blob; static size_t bp = 0;
 static uint32_t u32(void) { uint32_t v; memcpy(&v, blob + bp, 4); bp += 4; return v; }
 static uint64_t u64(void) { uint64_t v; memcpy(&v, blob + bp, 8); bp += 8; return v; }
-static uint64_t ea[8192]; static uint32_t en[8192]; static uint16_t ec[8192], ee[8192]; static uint32_t ne = 0;
+static uint64_t ea[8192]; static uint32_t en[8192], eb[8192]; static const uint8_t *ed[8192];
+static uint16_t ec[8192], ee[8192]; static uint32_t ne = 0;
 static void walk(pm4_frame_t *f)
 {
     pm4_frame_begin(f);
     int prev = -1;
     for (uint32_t i = 0; i < ne && !f->abort; i++) {
         if ((int)ec[i] != prev) { pm4_call_begin(f); prev = ec[i]; }
+        if (eb[i]) memcpy((void *)(uintptr_t)ea[i], ed[i], eb[i]);
         pm4_walk_entry(f, (const uint32_t *)(uintptr_t)ea[i], en[i], (int32_t)ee[i]);
     }
 }
@@ -317,8 +331,17 @@ int main(int argc, char **argv)
     }
     uint32_t nm = u32();
     for (uint32_t i = 0; i < nm; i++) { uint64_t a = u64(); uint32_t nd = u32(); memcpy((void *)(uintptr_t)a, blob + bp, nd * 4u); bp += nd * 4u; }
-    ne = u32();
-    for (uint32_t i = 0; i < ne && i < 8192u; i++) { ea[i] = u64(); en[i] = u32(); uint32_t ce = u32(); ec[i] = (uint16_t)ce; ee[i] = (uint16_t)(ce >> 16); }
+    uint32_t ne_raw = u32();
+    ne = ne_raw < 8192u ? ne_raw : 8192u;
+    for (uint32_t i = 0; i < ne_raw; i++) {
+        uint64_t a = u64(); uint32_t nd = u32(), nb = u32(), ce = u32();
+        if (i < 8192u) {
+            ea[i] = a; en[i] = nd; eb[i] = nb;
+            ec[i] = (uint16_t)ce; ee[i] = (uint16_t)(ce >> 16);
+            ed[i] = blob + bp;
+        }
+        bp += nb;
+    }
     static pm4_frame_t f, acc;
     f.mode = PM4_FULL; f.readable = readable; f.clock = mclock; f.max_dwords = 1u << 26; f.budget_fine = 1; cf = &f;
     walk(&f);
@@ -348,22 +371,48 @@ int main(int argc, char **argv)
 """
 
 
-def replay(pr: dict, rnd: int, budget: int) -> str:
-    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-    llvm = pathlib.Path(cfg["llvm_bin"])
-    out = ROOT / "build" / "profile_replay"
+POSIX_REPLAY_SHIM = r"""
+#include <sys/mman.h>
+static void *VirtualAlloc(void *addr, size_t sz, unsigned long type, unsigned long prot)
+{
+    (void)type; (void)prot;
+    void *p = mmap(addr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return p == MAP_FAILED ? 0 : p;
+}
+"""
+
+
+def replay(pr: dict, rnd: int, budget: int, out_dir: pathlib.Path | None = None) -> str:
+    import shutil
+    cfg_path = ROOT / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    llvm = pathlib.Path(cfg["llvm_bin"]) if "llvm_bin" in cfg else None
+    out = out_dir if out_dir is not None else (ROOT / "build" / "profile_replay")
     out.mkdir(parents=True, exist_ok=True)
     n = replay_file(pr, rnd, out / "replay.bin")
     if not n:
         raise SystemExit(f"round {rnd}: no DCB entries")
-    src, bc = out / "replay.c", out / "replay.bc"
-    src.write_text(REPLAY_C.replace("atoi(argv[2])", "strtoul(argv[2], 0, 10)").replace(
-        "extern void exit(int);", "extern void exit(int);\nextern unsigned long strtoul(const char *, char **, int);"),
-        encoding="utf-8")
-    subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
-                    "-I", str(ROOT / "classic" / "source"), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
-    r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(bc),
-                        str(out / "replay.bin"), str(budget)], capture_output=True, text=True)
+    code = REPLAY_C.replace("atoi(argv[2])", "strtoul(argv[2], 0, 10)").replace(
+        "extern void exit(int);", "extern void exit(int);\nextern unsigned long strtoul(const char *, char **, int);")
+    src = out / "replay.c"
+    if sys.platform == "win32" and llvm is not None and (llvm / "clang.exe").exists():
+        bc = out / "replay.bc"
+        src.write_text(code, encoding="utf-8")
+        subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
+                        "-I", str(ROOT / "classic" / "source"), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+        r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(bc),
+                            str(out / "replay.bin"), str(budget)], capture_output=True, text=True)
+    else:
+        cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+        if not cc:
+            raise SystemExit("no host C compiler found for replay")
+        exe = out / ("replay.exe" if sys.platform == "win32" else "replay")
+        src.write_text(code if sys.platform == "win32" else code.replace(
+            "__declspec(dllimport) void *__stdcall VirtualAlloc(void *, size_t, unsigned long, unsigned long);",
+            POSIX_REPLAY_SHIM), encoding="utf-8")
+        subprocess.run([cc, "-O1", "-fno-builtin", "-w", "-I", str(ROOT / "classic" / "source"),
+                        str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe), str(out / "replay.bin"), str(budget)], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"replay: exit {r.returncode}\n{r.stdout[-4000:]}\n{r.stderr[-2000:]}")
     return r.stdout
@@ -406,8 +455,11 @@ def main() -> None:
     if a.dump:
         d = pathlib.Path(a.dump)
         d.mkdir(parents=True, exist_ok=True)
-        for c in pr["chunks"]:
-            (d / f"r{c['round']}_{KIND.get(c['kind'], '?')}_{c['addr']:010x}.bin").write_bytes(c["data"])
+        for idx, c in enumerate(pr["chunks"]):
+            p = d / f"r{c['round']}_{KIND.get(c['kind'], '?')}_{c['addr']:010x}.bin"
+            if p.exists():
+                p = d / f"r{c['round']}_{KIND.get(c['kind'], '?')}_{c['addr']:010x}_{idx}.bin"
+            p.write_bytes(c["data"])
     if a.replay is not None:
         rnd = best_round(pr) if a.replay < 0 else a.replay
         print(f"--- replay of round {rnd}")
