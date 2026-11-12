@@ -1859,6 +1859,12 @@ int64_t sceKernelRead(int32_t fd, void *b, size_t n) { (void)fd; (void)b; (void)
 int32_t sceKernelClose(int32_t fd) { (void)fd; return 0; }
 int32_t sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 int32_t sceKernelUnlink(const char *p) { (void)p; return 0; }
+// motion pairs (gvpairs.h, merged from work-pairs): FlexibleMemory grids; scan-only must never map any
+static int g_flex_map_calls = 0;
+int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = 0; return 0; }
+int32_t sceKernelMapFlexibleMemory(void **a, size_t len, int prot, int flags) { (void)a; (void)len; (void)prot; (void)flags; g_flex_map_calls++; return -1; }
+int32_t sceKernelMunmap(void *a, size_t len) { (void)a; (void)len; return 0; }
+int64_t sceKernelWrite(int32_t fd, const void *b, size_t n) { (void)fd; (void)b; return (int64_t)n; }
 
 static uintptr_t g_vq_lo = 0, g_vq_hi = 0;
 int32_t sceKernelVirtualQuery(const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize) {
@@ -1911,6 +1917,7 @@ volatile int g_gv_cal_winner = -1, g_gv_cal_locked = 0;
 #define prof_write host_prof_io_write
 #include "profile.c"
 #undef prof_write
+#include "profile_pairs.c"   // motion pairs (work-pairs): gvpairs.h in gv.c calls pp_*
 
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); fflush(stdout); exit(1); } } while (0)
 
@@ -2042,7 +2049,7 @@ int main(int argc, char **argv) {
     // After 2 gameplay scans, scan-only MUST stop completely!
     ASSERT(g_gvc_game_n == 2 && P.scans == 2);
     ASSERT(gv_scan_only_on() == 0 && g_live == 0 && g_scan_done == 1 && g_scan_only == 2);
-    ASSERT(g_gv_alloc_calls == 0);
+    ASSERT(g_gv_alloc_calls == 0 && g_flex_map_calls == 0);
     ASSERT(strstr(g_so_log, "GVS scan-only done: 2 game scans") != NULL);
 
     uint32_t walked_at_stop = R.walked;
@@ -2058,7 +2065,7 @@ int main(int argc, char **argv) {
             prof_io_tick("CUSA99999", "01.00", g_now);
         }
     }
-    ASSERT(R.walked == walked_at_stop && P.scans == 2 && g_gv_alloc_calls == 0);
+    ASSERT(R.walked == walked_at_stop && P.scans == 2 && g_gv_alloc_calls == 0 && g_flex_map_calls == 0);
 
     prof_flush();
     if (g_prof_fp) { fclose(g_prof_fp); g_prof_fp = NULL; }
@@ -2107,7 +2114,14 @@ def static_source_checks() -> None:
     r = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "2fae3a2", "--", *untouched],
                        capture_output=True, text=True)
     if r.returncode == 0:
-        assert not r.stdout.strip(), f"forbidden files modified since 2fae3a2:\n{r.stdout}"
+        changed = set(r.stdout.split())
+        # work-night merges work-pairs (tip 0911d13, which owns the profile.c / profile.h changes): a file counts as
+        # touched by this line only when it differs from BOTH 2fae3a2 and the pairs tip
+        p = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "0911d13", "--", *untouched],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            changed &= set(p.stdout.split())
+        assert not changed, f"forbidden files modified since 2fae3a2:\n{sorted(changed)}"
 
 
 def main() -> None:
