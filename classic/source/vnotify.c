@@ -166,6 +166,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
             snprintf(t, sizeof(t), "VCFG: без генерации (%s) — игра не тронута, ищу векторы", vn_reason_ru(s));
         }
         break;
+    case VN_CAM:           snprintf(t, sizeof(t), "VCFG: нашёл камеру"); break;
     default: break;
     }
     return vn_copy_utf8(out, cap, t);
@@ -187,7 +188,7 @@ static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        k == VN_CAM || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 

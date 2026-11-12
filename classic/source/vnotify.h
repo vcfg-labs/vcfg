@@ -29,6 +29,7 @@ enum {
     VN_LADDER_CLASSIC,   // frame-120 ladder step 4: classic 2.36 fallback (a = shortfall*10 MB or w, b = fmt or h, s = reason)
     VN_LADDER_NATIVE_60, // frame-120 ladder step 5: native 60 fps, FG not needed
     VN_LADDER_SCAN_ONLY, // frame-120 ladder step 5: <=30 fps native + PM4/profile scan-only (a = shortfall*10 or w, b = fmt or h, s = reason)
+    VN_CAM,              // cam_cb: camera ViewProj confirmed in the shadow (30/30 good checks)
     VN_KINDS
 };
 

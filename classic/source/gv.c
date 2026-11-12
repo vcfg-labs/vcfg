@@ -12,6 +12,7 @@
 #include "profile.h"   // one-run game profile: entry lists here (game thread), copies on the IO thread
 #include "gvcal.h"
 #include "gvwide.h"
+#include "camcb.h"
 #include "title_families.h"   // regional families: flag lists, profiles
 // gvfit (REPORT_GVCAL): the units of an unconfirmed gv_wide target from a regression on the canvas check cells. On in
 // the plugin; host harnesses that take pieces of gv.c define GV_FIT themselves (tools/tests/test_gvfit.py) or run
@@ -115,6 +116,7 @@ static void cfg_read(gv_cfg_t *o)
 // CPU-readable / GPU-readable checks (sceKernelVirtualQuery + sceKernelQueryMemoryProtection, cached for one frame)
 #define PROT_CPU_READ 0x01
 #define PROT_GPU_READ 0x10
+#define MEM_WB_ONION  0x100
 // gvwalk: NP11 scan 1 walked 17065 dw in 4814 us (~280 ns per dword): the walk tries every pointer-looking pair of user
 // data as a descriptor table, an unmapped one cost a system call each time and was cached as 4 bytes only, so the
 // 64-entry round-robin cache thrashed. Now: VQ_FIND_NEXT (flags 1) also returns the gap up to the next mapping, cached
@@ -181,6 +183,11 @@ static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int32_t need)
                     !(!vq.isDirectMemory && !vq.isFlexibleMemory &&
                       strncmp(vq.name, "anon:", 5) == 0 && !(vq.unk04 & PROT_GPU_READ)))
                    ? (int32_t)vq.unk04 : 0;
+#if defined(__PS4__) || defined(__OPENORBIS__) || defined(GV_VQ_HAS_MEMTYPE)
+            if (prot && (!vq.isDirectMemory || vq.unk05 == 0)) prot |= 0x100 /*MEM_WB_ONION*/;
+#else
+            if (prot && !vq.isDirectMemory) prot |= 0x100 /*MEM_WB_ONION*/;
+#endif
         } else if ((tq = sceKernelGetProcessTime(), vr = sceKernelQueryMemoryProtection((void *)cur, &s, &en, &prot),
                     g_mq_us += sceKernelGetProcessTime() - tq, vr != 0) ||
                    (uintptr_t)s > cur || (uintptr_t)en <= cur) {
@@ -543,6 +550,8 @@ static struct {
 #define GVC_REQ_V_GIVEUP    16   // every decode of the velocity target failed this session (gvwalk round 2)
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0;
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
+static int g_camcb = 0, g_gvc_cam_dirty = 0;
+static char g_gvc_cam[160];
 // scans of the frame generator that saw a game frame (a complete walk with >= 16 draws; not menu / loading / a frame
 // the walker missed), counted by probe_scan. A seeded target that fails the canvas check counts as a failure of the
 // cache when this grew since the seed or the canvas confirmed it at least once since the seed (gvc_failed)
@@ -594,7 +603,7 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 3000u;
 #define GVS_EMPTY_MAX_US 40000000u
 #define GV_SCAN_ONLY_GAMES     2u   // step-5 scan-only: complete gameplay scans (>= GVW_GAME_DRAWS) before stopping
 #define GV_SCAN_ONLY_MAX_SCANS 12u  // step-5 scan-only: cap when the game stays on low-draw menus
-static volatile int g_scan_only = 0;                       // 0 off, 1 active (0 bytes DirectMemory), 2 finished
+static volatile int g_scan_only = 0;                       // 0 off, 1 active (0 bytes DirectMemory / FlexibleMemory), 2 finished
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
 static volatile uint64_t g_scan_walk_us = 0;               // submit thread: walk time of all scan frames (searched titles)
 static uint64_t g_scan_act_us = 0, g_scan_t_last = 0, g_scan_t_status = 0;   // IO thread: search time (not idle / gated)
@@ -1220,6 +1229,7 @@ static void gvs_init_walk(int notify)
     }
 }
 
+static void gvcam_load_with_probe(void);
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
@@ -1285,6 +1295,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
          g_mvfg ? ", mv_fg (frame generator uses the game's motion vectors)" : "",
          g_gvwide_fg ? ", gv_wide (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display, decode hypotheses)" :
          g_gvwide ? ", gv_wide diag (candidate log only)" : "");
+    gvcam_load_with_probe();
     return 1;
 }
 
@@ -1346,7 +1357,15 @@ void gv_start(int mode8)
     lg("GV start: title %s version %s, profile %s/%s.ini\n", g_title, g_appver, GV_PROF_DIR, g_title);
 }
 
+#define GVCAM_HOOK 1
+static int gvcam_active(void);
+static int gvcam_busy(void);
+static void gvcam_pair_plan(int hunt);
+static void gvcam_pair_claim(int s);
+static uint32_t *gvcam_emit_dma(uint32_t *p, int bank, int s);
+static void gvcam_on_pair(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
+#include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 
 // ---------------------------------------------------------------------------------------------------------------
 // submit thread
@@ -1391,6 +1410,8 @@ static void frame_begin(void)
     if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
+    R.pf.cam_on = (uint32_t)gvcam_active();
+    if (g_camcb) gvcam_frame_begin();
     pm4_frame_begin(&R.pf);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
     R.frames++;
@@ -1412,6 +1433,8 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (!R.begun) frame_begin();
     if (g_probe && g_pd_pend >= 0) npre = probe_prepend(od, os, oc, ocs, count, is_flip);
     if (g_probe && g_gp_pend >= 0) npre += gvp_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
+    if (g_camcb && g_gcm_pend >= 0) npre += gvcam_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
+    if (g_camcb) gvcam_defer_submit(count, dcb, dcbSz);
     nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
     // Scan frame without tracking (discovery only, nothing spliced): the game may write the IB calls into a submitted
@@ -1734,6 +1757,7 @@ static void gv_frame_end_walk(void)
         if (R.val && g_val_state == 1) g_val_state = 0;   // requested but nothing emitted this frame: retry
         if (g_probe && g_pd_cur >= 0) probe_frame_end();
         if (g_probe) gvp_frame_end();   // motion pairs: claim this frame while a probe is armed
+        if (g_camcb) gvcam_frame_end();
     }
     R.begun = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
@@ -3009,6 +3033,7 @@ static void probe_scan(void)
        pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->d.pitch, z->d.tile, S.zcap.pitch, S.zcap.tile, z->ordinal,
        S.zrev ? "reversed" : "normal", S.depth_ok ? "" : " (format / MSAA not capturable)",
        (z->flags & PM4RT_COMPRESSED) && !z->decomp ? " (HTILE on, no decompress pass seen: values may be stale where compressed)" : "");
+    if (g_camcb) gvcam_scan(f, P.scans);
 }
 
 static double pd_ms(uint64_t ticks)
@@ -3435,10 +3460,11 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
 static void gvc_store(const char *why)
 {
     char text[512];
-    if (!GC.v.ok && !GC.z.ok && !GC.vfails) return;
+    if (!GC.v.ok && !GC.z.ok && !GC.vfails && !(g_camcb && g_gvc_cam[0])) return;
     int ok = gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails);
     size_t k = strlen(text);
-    if (ok && GC.vfails) ok = snprintf(text + k, sizeof(text) - k, "vfails %u\n", GC.vfails) < (int)(sizeof(text) - k);
+    if (ok && GC.vfails) { ok = snprintf(text + k, sizeof(text) - k, "vfails %u\n", GC.vfails) < (int)(sizeof(text) - k); k = strlen(text); }
+    if (ok && g_camcb && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
     if (!ok || !gvc_fs_write(GC.path, text)) {
         lg("gvcache store FAILED %s (%s)\n", GC.path, why);
         return;
@@ -3454,6 +3480,7 @@ static void gvc_drop(const char *why)
     if (GC.file) gvc_fs_unlink(GC.path);
     lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
+    if (g_camcb) g_gvc_cam[0] = 0;
     GC.file = 0; GC.fails = 0;
 }
 static void gvc_load(void)
@@ -3464,15 +3491,22 @@ static void gvc_load(void)
     if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
     const char *why = "";
     uint64_t vf = 0;
+    if (g_camcb) g_gvc_cam[0] = 0;
     for (const char *l = text; *l; ) {
         if (!strncmp(l, "vfails ", 7)) gvc_kv(l, "vfails", 0, &vf);
+        else if (g_camcb && !strncmp(l, "cam ", 4)) {
+            size_t cl = 0;
+            while (l[cl] && l[cl] != '\n' && l[cl] != '\r' && cl + 1u < sizeof(g_gvc_cam)) { g_gvc_cam[cl] = l[cl]; cl++; }
+            g_gvc_cam[cl] = 0;
+        }
         while (*l && *l != '\n') l++;
         if (*l) l++;
     }
     GC.vfails = vf > 99u ? 99u : (uint32_t)vf;
     if (!gvc_parse(text, g_title, g_appver, &GC.v, &GC.z, &GC.fails, &why) &&
-        !(GC.vfails && strcmp(why, "no usable entry") == 0)) {
+        !((GC.vfails || (g_camcb && g_gvc_cam[0])) && strcmp(why, "no usable entry") == 0)) {
         GC.vfails = 0;
+        if (g_camcb) g_gvc_cam[0] = 0;
         memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z)); GC.fails = 0;
         lg("gvcache %s not used: %s (running %s ver %s); replaced when a target is confirmed\n", GC.path, why, g_title,
            g_appver);
@@ -3679,7 +3713,7 @@ static void gvc_confirm(void)
 }
 static void gvc_tick(uint64_t now)
 {
-    if (g_scan_only || (!g_zfg && !g_mvfg) || !g_appver[0]) return;
+    if (g_scan_only || (!g_zfg && !g_mvfg && !g_camcb) || !g_appver[0]) return;
     if (!GC.init) { GC.init = 1; gvc_load(); }
     uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
@@ -3688,6 +3722,7 @@ static void gvc_tick(uint64_t now)
     if (req & GVC_REQ_Z_UNREADABLE) gvc_unreadable(now, 1);
     if (req & GVC_REQ_V_GIVEUP) { GC.vfails++; gvc_store("velocity search gave up"); }
     gvc_confirm();
+    if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
     if (g_mvfg && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
@@ -3748,10 +3783,13 @@ static void gvs_tick(uint64_t now);   // below: SUMMARY lines of a searched titl
 void gv_io_tick(void)
 {
     if (g_probe) {
+        if (g_live && g_camcb) gvcam_pre_probe_tick(sceKernelGetProcessTime(), &P.t_scan);
         // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
         if (g_live) { gvc_tick(sceKernelGetProcessTime()); probe_tick(); }
         // motion pairs (gvpairs.h): probes, PAIR records; never in scan-only (it allocates grids, scan-only is 0 bytes)
         if (g_live && !g_scan_only) gvp_tick(sceKernelGetProcessTime());
+        // cam_cb: inert in scan-only (gvcam_active() = 0); the tick only releases its memory, so it runs before g_live = 0
+        if (g_live && g_camcb) gvcam_tick(sceKernelGetProcessTime(), GC.init);
         if (g_scan_only == 2) g_live = 0;
         if (g_live && (g_mvsearch || g_sum_found_req || g_verdict_req)) gvs_tick(sceKernelGetProcessTime());
         gvw_flush();

@@ -1,0 +1,167 @@
+// Camera constant-buffer (CB / SRT) observation, ViewProj detection, double-precision homography reprojection,
+// sparse-grid photometric trust evaluation, and gvcache 'cam' entry formatting/parsing.
+// Pure C (7-bit ASCII, no Orbis SDK dependencies) so host tests compile it directly alongside the plugin build.
+// License: MIT / project own code.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+enum {
+    CAM_MODE_OFF    = 0,
+    CAM_MODE_SHADOW = 1,   // Stage 1: observation only, displayed image is NEVER modified
+};
+
+enum {
+    CAM_LAYOUT_ROW = 0,    // M[r][c] stored at words[off + 4*r + c]
+    CAM_LAYOUT_COL = 1,    // M[r][c] stored transposed at words[off + 4*c + r]
+};
+
+enum {
+    CAM_Z_STD     = 0,     // standard [0, 1] depth: near -> 0, far -> 1 (A > 0.5, B < 0)
+    CAM_Z_REV     = 1,     // finite reversed [1, 0] depth: near -> 1, far -> 0 (|A| > 1e-4, A < 0.5, B > 0)
+    CAM_Z_INF_REV = 2,     // infinite reversed [1, 0] depth: z_hw = B / w (|z_row[:3]| <= 1e-4, B > 0)
+};
+
+enum {
+    CAM_KIND_VSHARP = 0,   // 4-dword V# buffer descriptor (64..4096 B)
+    CAM_KIND_SRT    = 1,   // 2-dword user-SGPR shader resource / constant table pointer (64..2048 B)
+};
+
+enum {
+    CAM_STAGE_VS = 0,
+    CAM_STAGE_PS = 1,
+    CAM_STAGE_CS = 2,
+};
+
+enum {
+    CAM_HOM_OK  = 1,
+    CAM_HOM_BAD = 0,
+    CAM_HOM_CUT = -1,      // camera cut / FOV jump / singular matrix: skip frame cleanly
+};
+
+#define CAM_TRUST_TARGET 30u
+#define CAM_BAD_RESET    15u
+#define CAM_MAX_HITS     16
+
+typedef int (*cam_same_title_fn)(const char *tok, uint32_t tok_len, const char *title);
+
+typedef struct {
+    uint32_t off_dw;       // dword offset of this 4x4 matrix inside the CB
+    int32_t  prev_dw;      // dword offset of paired matrix in the same CB (-1 if none)
+    uint8_t  layout;       // CAM_LAYOUT_ROW or CAM_LAYOUT_COL
+    uint8_t  zmode;        // CAM_Z_STD, CAM_Z_REV, CAM_Z_INF_REV
+    uint8_t  cam_rel;      // 1 if translation column of M[:,3] (except z near) is ~0 (camera-relative ViewProj)
+    uint8_t  has_cpos;     // 1 if a plausible world camera position vector was found in the same CB
+    uint32_t cpos_dw;      // dword offset of 3-float (-C_world or C_world) candidate when has_cpos == 1
+    double   m_raw[16];    // mathematical row-major M (c = M * X)
+    double   m_unjit[16];  // subpixel TAA jitter removed from full rows 0 and 1
+    double   fx, fy;       // focal scales (hfov = 2 * atan(1 / fx))
+    double   aspect;       // fy / fx
+    double   jx, jy;       // NDC subpixel jitter removed from rows 0 and 1
+    double   za, zb;       // z_hw = za + zb / w_clip
+    double   fwd[3];       // unit camera forward vector in world space
+    double   yaw_deg;      // atan2(fwd[0], fwd[2]) in degrees
+    double   pitch_deg;    // asin(fwd[1]) in degrees
+} cam_vp_t;
+
+typedef struct {
+    double  h[16];         // 4x4 clip-space homography H = M_prev_unjit * inv(M_curr_unjit)
+    double  ang_deg;       // 3D rotation angle between prev and curr forward/up basis (degrees)
+    double  trans_norm;    // world camera translation magnitude (0 when CamRel without world pos)
+    int     status;        // CAM_HOM_OK, CAM_HOM_BAD, or CAM_HOM_CUT
+} cam_hom_t;
+
+typedef struct {
+    uint32_t n_tex;        // interior textured cells evaluated
+    uint32_t n_mov;        // cells with |v_cam| >= 0.75 px (or |v_ref| >= 0.75 px)
+    uint32_t n_match;      // moving cells where v_cam matches/beats pixel flow in warp error
+    float    s0;           // mean zero-motion |I1(x) - I0(x)| on moving textured cells (0..255 luma)
+    float    sv;           // mean camera-warped |I1(x) - I0(x + v_cam)| on moving textured cells
+    float    sref;         // mean pixel-flow |I1(x) - I0(x + v_ref)| on moving textured cells
+    float    sv_s0;        // sv / max(s0, 1e-3)
+    float    match_frac;   // n_match / max(n_mov, 1)
+    float    mean_mag;     // mean |v_cam| in display pixels over moving cells
+    int      informative;  // 1 if enough textured motion to judge camera trust
+} cam_eval_t;
+
+typedef struct {
+    uint32_t good;         // 0..CAM_TRUST_TARGET (30)
+    uint32_t bad;          // consecutive bad checks (15 resets good -> 0)
+    uint32_t neutral;      // non-informative / static checks
+    uint32_t checks;       // total checks run on this candidate
+    uint8_t  trusted;      // 1 once good reached CAM_TRUST_TARGET
+    uint8_t  notified;     // 1 once VN_CAM notification was queued
+} cam_trust_t;
+
+typedef struct {
+    int      ok;
+    uint64_t addr;         // last observed GPU VA (hint for static CBs)
+    uint32_t bytes;        // CB size in bytes (64..4096)
+    uint8_t  stage;        // CAM_STAGE_VS / PS / CS
+    uint8_t  ud_slot;      // user-SGPR index 0..14
+    uint16_t tbl_dw;       // dword offset inside EUD table, or 0xFFFF for inline V# / direct SRT
+    uint8_t  kind;         // CAM_KIND_VSHARP or CAM_KIND_SRT
+    uint8_t  layout;       // CAM_LAYOUT_ROW or CAM_LAYOUT_COL
+    uint8_t  zmode;        // CAM_Z_STD / CAM_Z_REV / CAM_Z_INF_REV
+    uint32_t off_dw;       // Curr matrix dword offset
+    int32_t  prev_dw;      // Prev matrix dword offset in same CB, or -1 if 2-frame (T-1, T)
+    int32_t  score;        // scanner ranking score
+} cam_cache_ent_t;
+
+// Decide Stage-1 mode from /data/bb_probe/cam_cb contents (NULL = absent -> CAM_MODE_OFF).
+// Recognises "* shadow", "*", "1", "all", or per-title "CUSAxxxxx [shadow]"; "0" / "off" -> CAM_MODE_OFF.
+// Stage 1 never activates image modification: any "active" token is clamped to CAM_MODE_SHADOW.
+int cam_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn);
+
+// 4-dword GCN V# constant buffer check (64..4096 B). Rejects ADD_TID_ENABLE (bit 23 of w[3]) ONLY;
+// does NOT filter bit 29 (MTYPE, set in e.g. 0x20077fac by GNM).
+int cam_vsharp_cb(const uint32_t w[4], uint64_t *base_out, uint32_t *bytes_out, uint32_t *copy_out);
+
+// Scan a constant buffer / SRT (ndw 32-bit words) for perspective ViewProj matrices at 4-byte steps.
+// Returns total valid matrices written to out[0 .. max_out-1].
+int cam_detect_vp(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out);
+
+// Resolve intra-CB (Curr, Prev) order using two consecutive frame snapshots words_t0 (T-1) and words_t1 (T):
+// sets *curr_dw_out and *prev_dw_out if an adjacent matrix at T equals Curr at T-1; returns 1 if paired in one CB.
+int cam_resolve_pair_order(const uint32_t *words_t0, uint32_t ndw0,
+                           const uint32_t *words_t1, uint32_t ndw1,
+                           uint32_t hit_dw, uint8_t layout,
+                           uint32_t *curr_dw_out, int32_t *prev_dw_out);
+
+// Extract a single ViewProj at a known dword offset and layout; returns 1 if valid perspective ViewProj.
+int cam_extract_vp_at(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, cam_vp_t *out);
+
+// Build double-precision unjittered clip homography H = M_prev_unjit * inv(M_curr_unjit).
+// Rejects singular matrices, FOV jumps (> 5%), layout/zmode changes, or camera cuts (> 35 deg) with CAM_HOM_CUT/BAD.
+int cam_homography(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, cam_hom_t *out);
+
+// Reproject one pixel center (px, py) in [0, disp_w) x [0, disp_h) with hardware depth z_hw in [0, 1]
+// from current frame T to previous frame T-1: *vx_out = px_prev - px, *vy_out = py_prev - py.
+// Returns 1 if w_prev > 1e-6 and finite, 0 otherwise.
+int cam_reproj_px(const cam_hom_t *hom, double px, double py, double z_hw,
+                  uint32_t disp_w, uint32_t disp_h, float *vx_out, float *vy_out);
+
+// Evaluate v_cam on a sparse luma + depth grid (gw x gh covering disp_w x disp_h):
+//   y0, y1: gw * gh luma in [0..255] (frame T-1 and frame T)
+//   depth2: gw * gh * 2 floats {d0, d1} per cell from gvc8 mode 1 (d0 = min_z, d1 = max_z), or gw * gh * 1 if depth_stride == 1
+//   z_rev:  1 if reversed-Z (foreground depth is max = d1), 0 if standard-Z (foreground depth is min = d0)
+//   ref_vx, ref_vy: optional external pixel flow (in display px, B -> A) of length gw * gh; NULL computes local patch flow on CPU.
+void cam_eval_grid(const cam_hom_t *hom,
+                   const float *y0, const float *y1,
+                   const float *depth, uint32_t depth_stride, int z_rev,
+                   uint32_t gw, uint32_t gh, uint32_t disp_w, uint32_t disp_h,
+                   const float *ref_vx, const float *ref_vy,
+                   cam_eval_t *ev);
+
+// Advance shadow -> good N/30 state machine from one evaluation; returns:
+//   1 = good check, 0 = neutral/uninformative, -1 = bad check, -2 = 15 consecutive bad checks (candidate reset/drop).
+int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev);
+
+// gvcache 'cam ...' line helpers (1 = valid line parsed / formatted, 0 = invalid).
+int cam_cache_parse(const char *line, cam_cache_ent_t *out);
+int cam_cache_format(const cam_cache_ent_t *e, char *buf, size_t cap);
+
+const char *cam_zmode_name(uint8_t zmode);
+const char *cam_layout_name(uint8_t layout);
+const char *cam_stage_name(uint8_t stage);
+const char *cam_kind_name(uint8_t kind);

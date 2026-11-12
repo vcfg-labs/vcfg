@@ -137,6 +137,48 @@ typedef struct {
     uint32_t ord_seen;          // distinct addresses with the tracked descriptor this frame
 } pm4_track_t;
 
+// ---- camera constant-buffer / SRT discovery & live binding watch (cam_cb) ----
+#define PM4_MAX_CAM_CB     64   // internal pool per scan frame; pm4_rank compacts & sorts top <= 16
+#define PM4_CAM_OUT_MAX    16   // max ranked camera CB candidates kept after pm4_rank
+#define PM4_CAM_ZSLOTS      8   // distinct depth RT bases tracked per frame for main-depth zdraw share
+#define PM4_CAM_TBL_CACHE  32   // shared EUD/SRT tables cached so seen_tbl skips still credit zdraws in O(1)
+#define PM4_MAX_CAM_WATCH   4   // watched bindings resolved during PM4_TRACK on capture frames
+
+#define PM4_CAMF_VSHARP  0x0001u  // 4-dword V# constant buffer (64..4096 B, bit 29 MTYPE allowed, ADD_TID rejected)
+#define PM4_CAMF_SRT     0x0002u  // 2-dword user-SGPR shader resource / constant table pointer (64..2048 B)
+#define PM4_CAMF_VS      0x0004u  // bound in VS user data
+#define PM4_CAMF_PS      0x0008u  // bound in PS user data
+#define PM4_CAMF_CS      0x0010u  // bound in CS user data
+#define PM4_CAMF_CSTAA   0x0020u  // bound in a CS dispatch that sampled a scene / depth T#
+#define PM4_CAMF_MAINZ   0x0040u  // shared by >= 50% of z-draws of the main depth target
+
+typedef struct {
+    uint64_t base;                    // GPU virtual address (4-byte aligned)
+    uint32_t bytes;                   // byte size (64..4096 for V#, 64..2048 for SRT)
+    uint32_t flags;                   // PM4_CAMF_*
+    uint32_t zdraws;                  // z-draws on the main depth target (finalized in pm4_rank)
+    uint32_t zd_total;                // z-draws across any depth target
+    uint32_t cs_disps, cs_taa;        // CS dispatches, CS dispatches sampling scene/depth T#
+    int32_t  score;                   // camera CB ranking score (finalized in pm4_rank)
+    uint8_t  stage;                   // primary binding stage: 0 VS, 1 PS, 2 CS
+    uint8_t  ud_slot;                 // user-SGPR index 0..14
+    uint16_t tbl_dw;                  // 0xFFFF = inline V# / direct SRT, else dword offset inside EUD table
+    uint32_t first_draw, last_ev;
+    uint16_t zd_by_z[PM4_CAM_ZSLOTS]; // z-draws per depth target slot (cam_z_base[])
+} pm4_cam_cb_t;
+
+typedef struct {
+    uint8_t  stage;                   // 0 VS, 1 PS, 2 CS
+    uint8_t  ud_slot;                 // 0..14
+    uint8_t  kind;                    // 0 V#, 1 SRT
+    uint8_t  found;                   // 1 once resolved in this frame
+    uint16_t tbl_dw;                  // 0xFFFF = inline V# / direct SRT, else EUD dword offset
+    uint16_t min_draws;               // minimum f->draws before CS watch matches (avoids early pre-Z compute)
+    uint32_t exp_bytes;               // expected CB size (bytes)
+    uint64_t resolved_base;           // live GPU VA resolved on this frame
+    uint32_t resolved_bytes;          // live CB size resolved on this frame
+} pm4_cam_watch_t;
+
 typedef int      (*pm4_readable_fn)(const void *p, size_t n, void *user);   // 1: [p, p+n) is CPU-readable
 typedef uint64_t (*pm4_clock_us_fn)(void *user);
 
@@ -156,7 +198,7 @@ typedef struct {
     uint32_t budget_us;         // walk time per frame (all calls), then abort
     uint32_t max_dwords;        // total dwords per frame
     uint64_t display[8]; uint32_t ndisplay;  // display buffer addresses (excluded from candidates)
-    pm4_desc_t trk_desc; uint32_t trk_ordinal; int trk_on;   // tracked target
+    pm4_desc_t trk_desc; uint32_t trk_ordinal; int trk_on, cam_on, watch_only, watch_done;   // tracked target + cam_cb gates
     // ---- register shadow (current state while walking). Kept across frames: the hardware keeps register state
     // between submits too, and a game may bind a target once and draw into it in the next frame's first call ----
     uint32_t ctx[0x400], sh[0x400];
@@ -241,6 +283,11 @@ typedef struct {
     int32_t  cur_entry; uint32_t cur_top_off; uint32_t cur_depth;
     pm4_zop_t zop[PM4_MAX_ZOP]; uint32_t nzop;
     pm4_cscopy_t cscopy[PM4_MAX_CSCOPY]; uint32_t ncscopy;
+    // ---- camera CB discovery (PM4_FULL) & live binding resolution (PM4_TRACK) ----
+    pm4_cam_cb_t cam_cb[PM4_MAX_CAM_CB]; uint32_t ncam_cb;
+    uint32_t ncam_watch; pm4_cam_watch_t cam_watch[PM4_MAX_CAM_WATCH];
+    uint64_t cam_z_base[PM4_CAM_ZSLOTS]; uint32_t ncam_z;
+    uint64_t cam_tbl_ptr[PM4_CAM_TBL_CACHE]; uint64_t cam_tbl_mask[PM4_CAM_TBL_CACHE]; uint32_t ncam_tbl;
 } pm4_frame_t;
 
 void pm4_frame_begin(pm4_frame_t *f);
