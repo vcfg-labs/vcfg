@@ -2955,6 +2955,15 @@ static uint64_t np_tail_from(uint64_t used)
     }
     return used;
 }
+/* The io thread offers the tail only after the frame-120 canvas decision ran (g_np.decided), or once the title is not
+   on the canvas path at all (not canvas mode, or scan-only started after a refusal that never reached the decision):
+   g_inject_on == 8 is set before vout_fg_ctx_init reaches canvas_np_choose, so an offer at that moment would always
+   win and the pool scanout would never be tried. Titles without a pool scanout get the same tail as before, later by
+   the time from g_inject_on == 8 to the decision (the same frame-120 set-up). */
+static int np_tail_may_offer(int canvas_mode, int decided, int scan_only)
+{
+    return !canvas_mode || decided || scan_only;
+}
 /* end poolbig core */
 
 // poolbig: VideoOut refused a scanout in the pool. Global marker (every title keeps the scanout in game memory) only
@@ -4522,7 +4531,8 @@ static void *io_thread(void *arg)
             {   // motion pairs: the netpool's free tail (after the canvas groups) for their grids, 0 game memory
                 static int np_told = 0;
                 uint64_t nva = 0, nsz = 0; uint32_t nst = 0;
-                const NpPlan *npl = np_told ? NULL : np_ready_plan(&nva, &nsz, &nst);
+                const NpPlan *npl = np_told || !np_tail_may_offer(g_canvas_mode, __atomic_load_n(&g_np.decided, __ATOMIC_ACQUIRE),
+                                                                  gv_scan_only_on()) ? NULL : np_ready_plan(&nva, &nsz, &nst);
                 if (npl) {   // pairs4 (review #3): the view is not 64 KB aligned: align the ABSOLUTE end of the canvas groups
                     uint64_t tva = 0, tsz = 0;
                     np_told = 1;

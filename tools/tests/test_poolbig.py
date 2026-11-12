@@ -120,7 +120,19 @@ int main(void)
             ASSERT(pp_pool_tail(C[i].va, 32 * MB, np_tail_from(p.used), &tva, &tsz));
             printf("  tail after the scanout: 0x%llx, 0x%llx bytes\n", (unsigned long long)tva, (unsigned long long)tsz);
             ASSERT(tva == 0x2024d0000ull && tsz == 0x4c000ull);
-            /* tail first (io thread before frame 120): no scanout into the pool */
+            /* io thread order (review 4158d96): offers before the decision wait; after it the tail follows the scanout */
+            g_np_tail_st = 0; g_np_scan_end = 0;
+            {
+                int decided = 0, told = 0; uint64_t got = 0, at3; int a3;
+                for (int tick = 0; tick < 5; tick++)   /* g_inject_on == 8 already, canvas mode, decision still running */
+                    if (!told && np_tail_may_offer(1, decided, 0)) { told = 1; got = np_tail_from(p.used); }
+                ASSERT(!told);
+                ASSERT(decide(&p, &in, C[i].va, 32 * MB, one, &at3, &a3) == 4); decided = 1;
+                if (!told && np_tail_may_offer(1, decided, 0)) { told = 1; got = np_tail_from(p.used); }
+                ASSERT(told && got == at3 + np_scan_bytes(one));
+                ASSERT(np_tail_may_offer(0, 0, 0) && np_tail_may_offer(1, 0, 1));   /* not canvas / scan-only: at once */
+            }
+            /* tail first (a decision after the offer, e.g. a late retry): no scanout into the pool */
             g_np_tail_st = 0; ASSERT(np_tail_from(p.used) == p.used);
             uint64_t at2; int a;
             ASSERT(decide(&p, &in, C[i].va, 32 * MB, one, &at2, &a) == NP_FIT_NONE && at2 == 0);
@@ -213,6 +225,7 @@ def static_checks():
     assert "np_scan_claim(" in choose
     io = m[m.find("motion pairs: the netpool's free tail"):]
     io = io[:io.find("gv_io_tick();")]
+    assert "!np_tail_may_offer(g_canvas_mode, __atomic_load_n(&g_np.decided, __ATOMIC_ACQUIRE)," in io, "tail after the decision"
     assert "uint64_t from = np_tail_from(npl->used);" in io and "pp_pool_tail(nva, nsz, from," in io, "the tail after the scanout"
     assert m.count("g_mbuf_state == 1 && g_pre_mem == NULL && !g_np_mem") == 1
     assert m.count("g_mbuf_state == 1 && !g_pre_mem && !g_np_mem") == 1
