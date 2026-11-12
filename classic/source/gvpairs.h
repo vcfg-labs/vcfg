@@ -140,7 +140,7 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
     *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)l0; *p++ = 0x40000000u | ((uint32_t)(l0 >> 32) & 0xFFFFu); *p++ = fs; *p++ = 0;
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13; *p++ = (uint32_t)l0; *p++ = (uint32_t)(l0 >> 32); *p++ = fs; *p++ = 0xFFFFFFFFu; *p++ = 0x0A;
 #ifdef GVCAM_HOOK
-    p = gvcam_emit_dma(p, s);
+    p = gvcam_emit_dma(p, 0, s);
 #endif
     uint64_t acq_a[PP_MAXCAP]; uint32_t nacq = 0;   // targets already acquired (.xy / .zw of one RGBA16: one action)
     uint32_t cm = 0, fm = 0;
@@ -709,6 +709,9 @@ static void gvp_tick(uint64_t now)
     if (g_probe_idle || (g_gvscan && g_scan_blocked) || !GQ.last_game || (g_pd_dfmt != 9u && g_pd_dfmt != 10u) ||
         g_pd_dpitch < g_dw || !g_off_gvc8 || !g_gpu_)
         return;
+#ifdef GVCAM_HOOK
+    if (gvcam_busy()) return;
+#endif
     int pair_due = GQ.kept < GQ.cfg.n && (!GQ.t_keep || now - GQ.t_keep >= (uint64_t)GQ.cfg.gap_s * 1000000u);
     int full_due = GQ.cfg.full && !GQ.fw_on && GQ.scenes < GQ.cfg.scenes &&
                    (!GQ.t_scene || now - GQ.t_scene >= (uint64_t)GQ.cfg.gap_s * 1000000u);

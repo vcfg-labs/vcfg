@@ -1339,9 +1339,10 @@ void gv_start(int mode8)
 }
 
 #define GVCAM_HOOK 1
+static int gvcam_busy(void);
 static void gvcam_pair_plan(int hunt);
 static void gvcam_pair_claim(int s);
-static uint32_t *gvcam_emit_dma(uint32_t *p, int s);
+static uint32_t *gvcam_emit_dma(uint32_t *p, int bank, int s);
 static void gvcam_on_pair(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
