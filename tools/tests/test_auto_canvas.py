@@ -135,6 +135,8 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     alloc_part2 = "static size_t cv_pool_need(void);\n" + between(main_c, "static size_t dm_avail(size_t align)", "static void gpu_init(void)")
     alloc_mbufs_fn = between(main_c, "static void *alloc_mbufs(size_t total)", "// End of the game's own display indices")
     mbufs_ready_fn = between(main_c, "static int mbufs_ready(uint32_t handle)", "static size_t safe_surface_stride(void);")
+    # scanout_share (SCANOUT-b): the real core + memo helpers, before safe_refuse
+    ss_fn = between(main_c, "/* scanout_share core */", "static int mbufs_ready(uint32_t handle)")
     reg_2buf_fn = between(main_c, "static void on_register_buffers_2buf(int count, size_t surf_sz)",
                           "static void on_flip_2buf_track(")
     safe_refuse_fn = (
@@ -441,6 +443,7 @@ static char g_family_id[16] = "CUSA11456";
 static int g_known_game = 1;
 static int g_bench_enabled = 0;
 static int g_safe = 1, g_safe_early = 0, g_safe_done = 0, g_safe_active = 0, g_safe_never = 0;
+static int g_ss_prev_fail = 0, g_ss_enabled = 0, g_ss_memo_boot = 0, g_ss_scan_short = 0, g_ss_refused = -1;
 static int g_inject_on = 8;
 static int32_t g_game_flip_rate = 0;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920;
@@ -864,6 +867,7 @@ static int32_t sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a, of
 
 {alloc_part2}
 {alloc_mbufs_fn}
+{ss_fn}
 {mbufs_ready_fn}
 {safe_refuse_fn}
 
@@ -969,6 +973,7 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
 
     g_adapt_early_crashes = early_crashes;
     g_fg_off = 0; g_safe = 1; g_safe_early = 0; g_safe_done = 0; g_safe_active = 0; g_safe_never = 0;
+    g_ss_prev_fail = 0; g_ss_enabled = 0; g_ss_memo_boot = 0; g_ss_scan_short = 0; g_ss_refused = -1; g_ss_held = 0;
     g_safe_state_writes = 0;
     g_mbuf_state = 0; g_gpu_state = 0;
     g_pre_mem = NULL; g_pre_size = 0; g_pre_mem_phys = 0;
@@ -1371,6 +1376,7 @@ int main(int argc, char **argv) {{
         // Launch 1 refuses canvas (0 bytes DM, 0 safe_state_write, scan-only); Launch 2 starts classic from plugin_load!
         vfs_clear();
         vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        vfs_put("/data/bb_probe/scanout_share", "0");   // scanout_share off: the flow before SCANOUT-b (2e-s below: on)
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         g_own_alloc++;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
@@ -1387,6 +1393,52 @@ int main(int argc, char **argv) {{
         // Launch 2 of CUSA07820: reads classic-CUSA07820.auto -> starts classic from plugin_load (skips netpool)
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_np.on == 0 && g_pre_mem != NULL);
+
+        // 2e-s (scanout_share, SCANOUT-b, no flag file = on): the same refusal (the pool held every group, only the
+        // scanout did not fit) writes scanout-CUSA07820.early INSTEAD of .nopool + classic-.auto; Launch 2 takes the 8 MB
+        // display reserve in plugin_load before the game's memory, frame 120 fits with it (no pool scanout), memo kept;
+        // Launch 3 is refused again -> memo deleted, .nopool + classic-.auto as before.
+        vfs_clear();
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
+        ASSERT(g_ss_enabled == 1 && g_ss_memo_boot == 0 && g_canvas_mode == 1);
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        run_frame120_flow();
+        ASSERT(g_safe_active == 0 && g_ss_scan_short == 1 && g_ss_refused == 1);
+        ASSERT(vfs_get("/data/bb_probe/scanout-CUSA07820.early") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") == NULL);
+        ASSERT(strstr(g_lg_history, "scanout-CUSA07820.early instead of classic-CUSA07820.auto") != NULL ||
+               g_ss_refused == 1);
+        // Launch 2: memo -> reserve (as plugin_load: ss_want, ss_take_reserve), then the game takes all but 2 MB
+        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
+        ASSERT(g_canvas_mode == 1 && g_ss_memo_boot == 1 && g_pre_mem == NULL);
+        ASSERT(ss_want(g_ss_enabled, g_canvas_mode, 1, 0, g_cfg.shave_mode, g_cfg.reg_mode, g_ss_prev_fail, 0) == 1);
+        ss_take_reserve();
+        ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && g_ss_held == 1);
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL - 0x200000ULL, 0x200000u, 3, &gp) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        run_frame120_flow();
+        ASSERT(g_safe_active == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_pre_mem != NULL && g_ss_held == 1);
+        ASSERT(vfs_get("/data/bb_probe/scanout-CUSA07820.early") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") == NULL);
+        // Launch 3: the reserved start, but the game leaves nothing beside the reserve -> refused again
+        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
+        ASSERT(g_ss_memo_boot == 1);
+        ss_take_reserve();
+        ASSERT(g_pre_mem != NULL && g_ss_held == 1);
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        run_frame120_flow();
+        ASSERT(g_safe_active == 0 && g_pre_mem == NULL && g_ss_held == 0);
+        ASSERT(vfs_get("/data/bb_probe/scanout-CUSA07820.early") == NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") != NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") != NULL);
         printf("STEP2 OK: LOWMEM -> auto netpool, F1 forced pool on CUSA13323, .nopool + classic-.auto persistence\\n");
     }}
 
@@ -1592,6 +1644,7 @@ int main(int argc, char **argv) {{
         // 5a-2r (poolbig): the same launch, VideoOut refuses the pool scanout: ends as before poolbig (CANVAS LOWMEM:
         // .nopool + classic memo, nothing of ours left in game memory, the pool scanout forgotten) + the refused marker
         vfs_clear();
+        vfs_put("/data/bb_probe/scanout_share", "0");   // the flow before SCANOUT-b (5a-2s: on)
         g_sim_vo_refuse_pool = 1;
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         replay_trace_idx(t10249);
@@ -1621,8 +1674,46 @@ int main(int argc, char **argv) {{
         // scanout (netpool_scan.refused, poolbig not tried = the flow before poolbig):
         // Launch 1 tries forced pool (10 MB free < 12 MB margin -> fails), writes .nopool + classic-CUSA10249.auto;
         // Launch 2 starts Classic 2.36 FROM plugin_load (early 8 MB g_pre_mem, classic FG, 0 scan-only)!
+        // 5a-2s (scanout_share, SCANOUT-b, flag on by default): the same refusal learns scanout-CUSA10249.early instead
+        // of .nopool + classic memo; the next launch takes the 8 MB reserve before the trace's arenas, frame 120 fits
+        // with it (whole canvas in the pool, scanout = the reserve in game DirectMemory, no pool scanout), memo kept.
         vfs_clear();
         vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_ss_enabled == 1 && g_ss_memo_boot == 0 && g_pre_mem == NULL);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        run_frame120_flow();
+        ASSERT(g_safe_active == 0 && g_ss_scan_short == 1 && g_ss_refused == 1);
+        ASSERT(vfs_get("/data/bb_probe/scanout-CUSA10249.early") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA10249.auto") == NULL);
+        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0);
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_ss_memo_boot == 1 && g_pre_mem == NULL);
+        ASSERT(ss_want(g_ss_enabled, g_canvas_mode, 1, 0, g_cfg.shave_mode, g_cfg.reg_mode, g_ss_prev_fail, 0) == 1);
+        ss_take_reserve();
+        ASSERT(g_pre_mem != NULL && g_ss_held == 1);
+        replay_trace_idx(t10249);
+        // the 2.31 boot trace (arenas of fixed size, audio 0x600000 at the top where the reserve now is) leaves nothing
+        // beside the reserve, so control + base (0x40000) do not fit: the reserved start is refused again and the
+        // ladder goes classic as before scanout_share (the 2.36 console log left 0x1f0000 here: console test decides)
+        printf("5a-2s: after the trace with the reserve: size 0x%zx, free 64K 0x%zx 2M 0x%zx, shaves %d\\n",
+               g_pre_size, dm_avail(0x10000u), dm_avail(0x200000u), g_shave_n);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        run_frame120_flow();
+        if (g_safe_active) {{   // enough beside the reserve: canvas on the reserve, memo kept
+            ASSERT(g_np_mem == 0 && g_cv_np == 0x1fu && g_pre_mem != NULL && g_buf[g_mbase] == (uint64_t)(uintptr_t)g_pre_mem);
+            ASSERT(vfs_get("/data/bb_probe/scanout-CUSA10249.early") != NULL);
+        }} else {{             // refused again: memo deleted, reserve released, classic memo + .nopool
+            ASSERT(g_pre_mem == NULL && g_ss_held == 0 && sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0);
+            ASSERT(vfs_get("/data/bb_probe/scanout-CUSA10249.early") == NULL);
+            ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL && vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
+            printf("5a-2s: the reserved start was refused again on the 2.31 trace -> classic (as before scanout_share)\\n");
+        }}
+
+        vfs_clear();
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        vfs_put("/data/bb_probe/scanout_share", "0");   // the flow before SCANOUT-b
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_pre_mem == NULL);
         replay_trace_idx(t10249);

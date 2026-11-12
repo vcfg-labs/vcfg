@@ -2,16 +2,19 @@
 """scanout_share (main.c "scanout_share core", plugin_load, debug_hooks.h canvas boot reserve).
 
 The generated-frame scanout of a netpool canvas must be in game DirectMemory (VideoOut refused the pool scanout with
-0x80290013 on CUSA10249, wave5 trace 18.72 s). With /data/bb_probe/scanout_share a canvas start with the netpool armed
+0x80290013 on CUSA10249, wave5 trace 18.72 s). With scanout-<title>.early learned (scanout_share not "0") a canvas start
 takes the 2.36 display reserve (8 MB, 2 MB aligned, WC_GARLIC, top of DirectMemory) in plugin_load, before the game's
 arenas, as classic 2.36 does (boot-CUSA10249.prev.txt: pre_mem 0x800000 @0x136a00000, RegisterBuffers extended 3 -> 4).
 
 1. Decision (clang -> lli): ss_flag_text / ss_want truth table; on the console numbers of CUSA10249 the netpool fit
    goes NP_FIT_NONE (13.11: free 0x800000, no reserve; then the refused pool scanout) -> NP_FIT_ALL with the reserve
    (2.36 numbers at frame 120: free 64K 0x1f0000 beside the held 8 MB), and never takes a pool scanout with a reserve.
-2. Flag off = the old code: the debug hook's canvas boot reserve reduces to the 571903c expression when g_ss_held is 0,
-   the plugin_load block allocates nothing unless the flag reads on, and nothing else in main.c changed.
-SS_REV=<rev> runs 1 against that revision (571903c: fails, no scanout_share core).
+2. SCANOUT-b memo lifecycle (ss_boot_step / ss_refuse_step, files modelled): refusal only for the scanout ->
+   scanout-<title>.early (no classic memo, no .nopool) -> reserved start -> success keeps the memo / refused again ->
+   memo deleted + classic memo + .nopool / no frame 120 -> next start deletes it, classic memo + .nopool. "0" = off.
+3. Source guards: the reserve only with the memo, the learning before .nopool and the classic memo, g_ss_held reset on
+   release, the flag read with sceKernelOpen; the debug hook reduces to the 571903c expression when g_ss_held is 0.
+SS_REV=<rev> runs 1 + 2 against that revision (571903c: no core; 4e2a6fc: no memo steps -> both FAIL).
 """
 import os
 import subprocess
@@ -43,7 +46,7 @@ int main(void)
 #else
     /* flag file text */
     ASSERT(ss_flag_text("") == 1); ASSERT(ss_flag_text("1\n") == 1); ASSERT(ss_flag_text("all") == 1);
-    ASSERT(ss_flag_text("0") == 0); ASSERT(ss_flag_text(" \r\n0\n") == 0); ASSERT(ss_flag_text(NULL) == 0);
+    ASSERT(ss_flag_text("0") == 0); ASSERT(ss_flag_text(" \r\n0\n") == 0);
     /* who takes the reserve: only flag + canvas + netpool, no bench, no reserve yet, no failed start, not late alloc */
     ASSERT(ss_want(1, 1, 1, 0, 0, 0, 0, 0) == 1);   /* CUSA10249: shave_mode 0 reg_mode 0 (boot-CUSA10249.txt line 1) */
     ASSERT(ss_want(1, 1, 1, 0, 3, 0, 0, 0) == 1);
@@ -83,6 +86,57 @@ int main(void)
     /* the reserve fits the 1080p scanout (have_reserve = g_pre_mem && g_pre_size >= one, one = 0x7f8000) */
     ASSERT(SS_RESERVE >= 0x7f8000);
 #endif
+#ifndef SS_MEMO_STEPS
+    ASSERT(!"no scanout-<title>.early memo steps (SCANOUT-b)");
+#else
+    ASSERT(ss_flag_text(NULL) == 1);   /* no file: on (gated by the memo) */
+    {
+        /* files of one title: memo = scanout-<t>.early, classic = classic-<t>.auto, nopool = netpool-<t>.nopool */
+        int memo = 0, classic = 0, nopool = 0, reserve = 0;
+        /* the launch: boot step; reached = got to frame 120; refused / why_lowmem / short = its frame-120 outcome */
+#define LAUNCH(EN, REACHED, REFUSED, LOWMEM, SHORT) do { \
+            int prev = !last_reached, st = ss_boot_step(EN, memo, prev), memo_boot = 0; reserve = 0; \
+            if (st == SS_DROP_CLASSIC) { memo = 0; classic = 1; nopool = 1; } \
+            else if (st == SS_TAKE) { memo_boot = 1; reserve = ss_want(1, 1, 1, 0, 0, 0, prev, 0); } \
+            last_reached = (REACHED); \
+            if ((REACHED) && (REFUSED)) { \
+                int r = ss_refuse_step(EN, 1, memo_boot, SHORT, LOWMEM); \
+                if (r == SS_DROP) memo = 0; \
+                if (r == SS_WRITE_EARLY) memo = 1; else { classic = 1; nopool = 1; } \
+            } \
+        } while (0)
+        int last_reached = 1;
+        /* 1: 13.11 CUSA10249 - the pool held everything, the scanout did not fit, LOWMEM */
+        LAUNCH(1, 1, 1, 1, 1);
+        ASSERT(memo == 1 && classic == 0 && nopool == 0 && reserve == 0);
+        /* 2: the reserved start works: memo kept, reserve taken */
+        LAUNCH(1, 1, 0, 0, 0);
+        ASSERT(memo == 1 && classic == 0 && nopool == 0 && reserve == 1);
+        LAUNCH(1, 1, 0, 0, 0);
+        ASSERT(memo == 1 && classic == 0 && reserve == 1);
+        /* 3: the reserved start is refused again: memo deleted, classic as before */
+        LAUNCH(1, 1, 1, 1, 0);
+        ASSERT(memo == 0 && classic == 1 && nopool == 1);
+        /* 4: crash before frame 120 with the memo: the next start deletes it and goes classic, no reserve */
+        memo = 1; classic = 0; nopool = 0; last_reached = 1;
+        LAUNCH(1, 0, 0, 0, 0);                         /* the reserved start dies before frame 120 */
+        ASSERT(memo == 1 && reserve == 1);
+        LAUNCH(1, 1, 0, 0, 0);                         /* next start */
+        ASSERT(memo == 0 && classic == 1 && nopool == 1 && reserve == 0);
+        /* 5: a refusal that is not the scanout (pool did not hold every group / not LOWMEM): as before */
+        memo = 0; classic = 0; nopool = 0; last_reached = 1;
+        LAUNCH(1, 1, 1, 1, 0); ASSERT(memo == 0 && classic == 1);
+        memo = 0; classic = 0; nopool = 0;
+        LAUNCH(1, 1, 1, 0, 1); ASSERT(memo == 0 && classic == 1);
+        /* 6: "0" in the flag file: nothing learned, no reserve even with a memo left behind */
+        memo = 0; classic = 0; nopool = 0;
+        LAUNCH(0, 1, 1, 1, 1); ASSERT(memo == 0 && classic == 1);
+        memo = 1; classic = 0;
+        LAUNCH(0, 1, 0, 0, 0); ASSERT(reserve == 0 && memo == 1);
+        ASSERT(ss_refuse_step(1, 0, 0, 1, 1) == SS_NONE);   /* not canvas */
+        printf("memo lifecycle: passed\n");
+    }
+#endif
     printf(g_fail ? "scanout_share decision: FAILED\n" : "scanout_share decision: passed\n");
     return g_fail;
 }
@@ -115,25 +169,28 @@ def run_decision(rev):
     return r.returncode
 
 
-def strip_ss(text):
-    """main.c minus every scanout_share addition: must equal the base revision"""
-    s = text.find("/* scanout_share core */")
-    e = text.find("static int mbufs_ready(uint32_t handle)", s)
-    text = text[:s] + text[e:]
-    text = text.replace("                g_ss_prev_fail = 1;\n", "")
-    text = text.replace("static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not reach frame 120 (boot marker)\n", "")
-    a = text.find("        {\n            int ss_flag = ")
-    b = text.find("                if (want) ss_take_reserve();\n            }\n        }\n", a)
-    text = text[:a] + text[b + len("                if (want) ss_take_reserve();\n            }\n        }\n"):]
-    a = text.find("    if (g_canvas_mode && g_ss_held)\n")
-    b = text.find("#ifdef CV_10BIT_FORMAT", a)
-    return text[:a] + text[b:]
-
-
 def static_checks():
     m = tn.MAIN_C
-    base_m = tp.show(BASE, "classic/source/main.c")
-    assert strip_ss(m) == base_m, "main.c: only the scanout_share lines differ from " + BASE
+    # SCANOUT-b: the reserve is taken only with the learned memo
+    blk0 = tn.between(m, "        {\n            int ss_flag = ", "if (want) ss_take_reserve();")
+    assert "g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0" in blk0, "reserve only with scanout-<title>.early"
+    pl0 = m[m.find("s32 attr_public plugin_load("):]
+    assert 0 < pl0.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)") < pl0.find("np_install(cv_classic_title())"), \
+        "a crashed reserved start goes classic before the netpool / canvas choice"
+    assert pl0.find("g_ss_prev_fail = 1;") < pl0.find("ss_boot_step("), "boot marker first"
+    rf = tn.between(m, "static void safe_refuse(const char *why)", "\n}\n")
+    assert rf.find("ss_on_refuse(why)") < rf.find("release_early_mem();"), "learn before the reserve is released"
+    assert "strcmp(why, \"60FPS NATIVE\") != 0 && !ss_early) {" in rf, "no .nopool when .early was written"
+    ld = tn.between(m, "static void ladder_memo_classic_step4(const char *why)", "\n}\n")
+    assert 0 < ld.find("if (ss_on_refuse(") < ld.find("classic_memo_write(g_cv_fail_tag, fmt);"), ".early before classic"
+    ch = tn.between(m, "static int canvas_np_choose(size_t one)", "// Once per launch, after the activation")
+    assert "g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;" in ch
+    assert ch.find("form = np_fit(pl, &in);") < ch.find("g_ss_scan_short =") < ch.find("np_fit_scan(")
+    rel = tn.between(m, "static void release_early_mem(void)", "static void canvas_work_free(")
+    assert "g_ss_held = 0;" in rel, "a released reserve is no longer held"
+    rd = tn.between(m, "static int ss_flag_read(void)", "static void ss_memo_path(")
+    assert "sceKernelOpen(SS_FILE, 0, 0)" in rd and "fopen" not in rd
+    assert "g_safe_active = 1;\n    if (g_canvas_mode && g_ss_memo_boot)" in m, "success line keeps the memo"
     h = (tn.SRC / "debug_hooks.h").read_text(encoding="utf-8")
     base_h = tp.show(BASE, "classic/source/debug_hooks.h")
     # with g_ss_held == 0 the hook is the base expression
@@ -148,7 +205,7 @@ def static_checks():
     assert off == base_h, "debug_hooks.h: with g_ss_held 0 the base code"
     assert h.count("g_ss_held = 1") == 0 and m.count("g_ss_held = 1;") == 1, "set only after the reserve was mapped"
     blk = tn.between(m, "        {\n            int ss_flag = ", "if (want) ss_take_reserve();")
-    assert "(m == 8 && !g_bench_enabled && g_canvas_mode) ? ss_flag_read() : 0" in blk and "if (ss_flag) {" in blk
+    assert "(m == 8 && !g_bench_enabled && g_canvas_mode && g_ss_memo_boot)" in blk and "if (ss_flag) {" in blk
     pl = m[m.find("s32 attr_public plugin_load("):]
     assert pl.find("ss_take_reserve();") > pl.find("dev override: late_alloc active") > 0
     assert pl.find("ss_take_reserve();") < pl.find("early display memory try"), "before the classic early block"
