@@ -727,8 +727,12 @@ int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int pr
 
 // VideoOut stubs
 static uint32_t g_vo_slots = 1u;
+static int g_sim_vo_refuse_pool = 0;               // poolbig: 1 = VideoOut refuses a buffer inside the sim pool
+static uint64_t g_sim_pool_lo = 0, g_sim_pool_hi = 0;
 static int32_t raw_sceVideoOutRegisterBuffers(int32_t h, int32_t s, void *const *a, int32_t n, const VoAttr *attr) {{
     (void)h; (void)s; (void)a; (void)n; (void)attr;
+    if (g_sim_vo_refuse_pool && a && n > 0 && (uint64_t)(uintptr_t)a[0] >= g_sim_pool_lo &&
+        (uint64_t)(uintptr_t)a[0] < g_sim_pool_hi) return (int32_t)0x80290013;
     for (int sl = 0; sl < 4; sl++) if (!(g_vo_slots & (1u << sl))) {{ g_vo_slots |= 1u << sl; return sl; }}
     return -1;
 }}
@@ -769,6 +773,8 @@ static int g_checked_rel_hooked = 1;
 {lite_defs}
 {live_tenbit}
 {cv_np_state}
+static uint64_t g_cv_np_scan;   // poolbig (main.c state block; canvas_live.h has none)
+static int g_np_mem;
 
 static uint8_t *cv_ctl = NULL;
 static long cv_ctl_phys = 0;
@@ -791,6 +797,7 @@ static int g_np_hold_over = 0;
 static int g_np_deferred = 0;
 static int g_sim_np_mode = 0; // 0: absent, 1: 32 MB pool ready, 2: creator present -> pool fails
 static uint64_t g_sim_pool_va = 0x500000000ULL;
+static uint8_t *g_sim_pool_mem = NULL;   // poolbig: the scanout in the pool is written (cleared) by the CPU
 
 static void np_logf(const char *fmt, ...) {{ (void)fmt; }}
 static int ph_ps4_read_text(const char *path, char *buf, int cap) {{
@@ -820,6 +827,9 @@ static void sim_np_advance(void) {{
     if (!g_np_started_once) return;
     if (g_sim_np_mode == 1) {{
         g_np.size = 32u * 0x100000ull;
+        if (!g_sim_pool_mem) g_sim_pool_mem = (uint8_t *)malloc(33u * 0x100000u);
+        g_sim_pool_va = ((uint64_t)(uintptr_t)g_sim_pool_mem + 0xFFFFull) & ~0xFFFFull;
+        g_sim_pool_lo = g_sim_pool_va; g_sim_pool_hi = g_sim_pool_va + 0x8000ull + g_np.size;
         g_np.vg = (void *)(uintptr_t)(g_sim_pool_va + 0x8000ull);
         np_plan_at(&g_np.plan, (uint64_t)(uintptr_t)g_np.vg, g_np.size, g_np.grp);
         g_np.staged = (1u << NP_G_WEIGHTS) | (1u << NP_G_CODE);
@@ -969,6 +979,7 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
     g_vq_on = 0; g_runtime_2buf = 0; g_pcopy_avail = 0; g_pcopy_on = 0; g_pcopy_k = 2; g_nmid = 0;
     cv_ctl = NULL; cv_ctl_phys = 0; g_cv_flex = NULL; g_cv_lite = 0; g_cv_720 = 0;
     g_cv_np = 0; g_cv_np_staged = 0; g_np_work = 0; g_cv_hist = NULL; g_cv_hist_sz = 0; g_cv_hist_phys = 0;
+    g_cv_np_scan = 0; g_np_mem = 0;   // poolbig
     g_np_inst_done = 0; g_np_inst_forced = 0; g_np_started_once = 0;
     g_np_hold_t0 = 0; g_np_hold_over = 0; g_np_deferred = 0;
     g_auto_canvas = 0; g_auto_10bit_used = 0;
@@ -1341,9 +1352,24 @@ int main(int argc, char **argv) {{
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "включена классика 2.36") != NULL);
 
-        // 2e: 8 MB free (< 12 MB scanout margin): even with 32 MB pool -> NP_FIT_NONE -> writes .nopool + classic-.auto,
+        // 2e-p (poolbig): 8 MB free (< 12 MB scanout margin) with the 32 MB pool: np_fit NONE -> NP_FIT_SCAN, the scanout
+        // goes into the pool, the canvas runs on Launch 1 (game DirectMemory: control + base only), no memo, no .nopool
+        vfs_clear();
+        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        passes = run_frame120_flow();
+        ASSERT(passes == 2 && g_safe_active == 1 && g_np_mem == 1 && g_cv_np == 0x1fu && g_pre_mem == NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") == NULL);
+        ASSERT(ladder_ours_dm() <= 0x40000u && sim_ours_in_kernel() <= 0x40000u && g_sim_scan_only_starts == 0);
+
+        // 2e: the same with VideoOut known to refuse a pool scanout (netpool_scan.refused, poolbig not tried = the flow
+        // before poolbig): even with 32 MB pool -> NP_FIT_NONE -> writes .nopool + classic-.auto,
         // Launch 1 refuses canvas (0 bytes DM, 0 safe_state_write, scan-only); Launch 2 starts classic from plugin_load!
         vfs_clear();
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         g_own_alloc++;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
@@ -1543,16 +1569,52 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
 
-        // 5a-2 (F1 + F2 + F4): CUSA10249 Base PS4 WITH pool present (np_mode == 1):
-        // Launch 1 tries forced pool (10 MB free < 12 MB margin -> fails), writes .nopool + classic-CUSA10249.auto;
-        // Launch 2 starts Classic 2.36 FROM plugin_load (early 8 MB g_pre_mem, classic FG, 0 scan-only)!
+        // 5a-2p (poolbig): CUSA10249 Base PS4 WITH pool present: scanout + the 4 MB margin do not fit the game's free
+        // DirectMemory (np_fit NONE) -> NP_FIT_SCAN: the scanout goes into the pool, the canvas runs; game DirectMemory
+        // holds only control + base, no .nopool, no classic memo, nothing of ours in g_pre_mem.
         vfs_clear();
+        g_sim_vo_refuse_pool = 0;
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_pre_mem == NULL);
         replay_trace_idx(t10249);
         g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
         passes = run_frame120_flow();
-        ASSERT(passes == 1 && g_safe_active == 0 && g_safe_state_writes == 0);
+        ASSERT(g_safe_active == 1 && g_np_mem == 1 && g_cv_np == 0x1fu && g_pre_mem == NULL && g_mbuf_state == 1);
+        ASSERT(g_cv_np_scan >= (uint64_t)(uintptr_t)g_np.vg + g_np.plan.used && (g_cv_np_scan & 0xFFFFull) == 0 &&
+               g_cv_np_scan + 0x800000ull <= (uint64_t)(uintptr_t)g_np.vg + g_np.size);
+        ASSERT(g_buf[g_mbase] == g_cv_np_scan);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") == NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") == NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool_scan.refused") == NULL);
+        ASSERT(ladder_ours_dm() <= 0x40000u && sim_ours_in_kernel() <= 0x40000u && g_sim_scan_only_starts == 0);
+
+        // 5a-2r (poolbig): the same launch, VideoOut refuses the pool scanout: ends as before poolbig (CANVAS LOWMEM:
+        // .nopool + classic memo, nothing of ours left in game memory, the pool scanout forgotten) + the refused marker
+        vfs_clear();
+        g_sim_vo_refuse_pool = 1;
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        passes = run_frame120_flow();
+        ASSERT(passes == 1 && g_safe_active == 0 && g_np_mem == 0 && g_cv_np_scan == 0 && g_cv_np == 0);
+        ASSERT(vfs_get("/data/bb_probe/netpool_scan.refused") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
+        ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
+        g_sim_vo_refuse_pool = 0;
+
+        // 5a-2 (F1 + F2 + F4): CUSA10249 Base PS4 WITH pool present (np_mode == 1), VideoOut known to refuse the pool
+        // scanout (netpool_scan.refused, poolbig not tried = the flow before poolbig):
+        // Launch 1 tries forced pool (10 MB free < 12 MB margin -> fails), writes .nopool + classic-CUSA10249.auto;
+        // Launch 2 starts Classic 2.36 FROM plugin_load (early 8 MB g_pre_mem, classic FG, 0 scan-only)!
+        vfs_clear();
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_pre_mem == NULL);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        passes = run_frame120_flow();
+        ASSERT(passes == 1 && g_safe_active == 0 && g_safe_state_writes == 0 && g_np_mem == 0);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
         ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);

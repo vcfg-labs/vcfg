@@ -476,6 +476,8 @@ static int g_np_work;
 static void *g_cv_hist;
 static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
+static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
+static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
 #endif
 static size_t cv_pool_need(void);
 #define WORK_SZ   0x220000u
@@ -780,6 +782,12 @@ static void release_early_dump(void)
 static void release_early_mem(void)
 {
     if (canvas_release_blocked()) return;
+#ifdef VCFG_NP_STATE_DEFINED
+    if (g_np_mem)   // poolbig: the scanout is in the netpool (never g_pre_mem), not ours to unmap or release: forgotten
+        STAGE("memory valve: display is the netpool scanout (0x%llx): forgotten, nothing unmapped or released",
+              (unsigned long long)g_cv_np_scan);
+    g_np_mem = 0;
+#endif
     free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "display");
     s14_reserve_now(0, "released");
     if (g_mbuf_state == 1) reset_mbuf_on_early_release();
@@ -808,6 +816,7 @@ static void canvas_np_drop(void)
     if (g_cv_hist) free_dm_block(&g_cv_hist, &g_cv_hist_phys, &g_cv_hist_sz, "canvas history (netpool layout)");
     g_cv_hist = NULL; g_cv_hist_sz = 0;
     g_cv_np = 0; g_cv_np_staged = 0;
+    g_cv_np_scan = 0; g_np_mem = 0;   // poolbig: the pool scanout is forgotten with the layout (the pool stays mapped)
 }
 #endif
 static void release_early_work(void)
@@ -1087,7 +1096,11 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
     if (!__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) return 0;
     uint32_t hib_flip = __atomic_load_n(&g_hibernated_at_flip, __ATOMIC_ACQUIRE);
     if (cur_flips < hib_flip + 180u) return 0;
+#ifdef VCFG_NP_STATE_DEFINED
+    if (g_mbuf_state == 1 && g_pre_mem == NULL && !g_np_mem) {   // poolbig: a scanout in the pool is not g_pre_mem
+#else
     if (g_mbuf_state == 1 && g_pre_mem == NULL) {
+#endif
         g_mbuf_state = -1;
     }
     if (g_mbuf_state < 0) return 0;
@@ -2611,7 +2624,11 @@ static uint32_t game_idx_end(void)
 static int mbufs_ready(uint32_t handle)
 {
     (void)handle;
+#ifdef VCFG_NP_STATE_DEFINED
+    if (g_mbuf_state == 1 && !g_pre_mem && !g_np_mem) {   // poolbig: a scanout in the pool is not g_pre_mem
+#else
     if (g_mbuf_state == 1 && !g_pre_mem) {
+#endif
         g_mbuf_state = -1;
         g_pcopy_avail = (g_pbuf != NULL) ? 1 : 0;
         g_pcopy_on = 0;
@@ -2881,6 +2898,49 @@ static void canvas_lite_drop(void)
 }
 
 #ifdef VCFG_NETPOOL
+/* poolbig core */
+/* NP_FIT_SCAN: asked only where np_fit (netpool.h, unchanged) said NP_FIT_NONE, for a pool that holds all five groups,
+   when no display reserve holds the scanout (CUSA10249 at frame 120: 8 MB free = the 8 MB scanout, so scanout + the
+   4 MB margin of the one-buffer rule does not fit). The generated-frame scanout goes into the pool too, after the
+   groups, on the 64 KB grid by absolute address; game DirectMemory then holds only control + base, and the 4 MB margin
+   stays the game's. np_scan_at: offset of the scanout from the view start, 0 = no room. `one` = the surface size. */
+#define NP_FIT_SCAN 4
+_Static_assert(NP_FIT_HIST == 3, "NP_FIT_SCAN follows the forms of np_fit");
+#define NP_SCAN_MARGIN 0x400000ull
+static uint64_t np_scan_at(const NpPlan *p, uint64_t size, uint64_t one)
+{
+    if (p->mask != NP_ALL || !one || p->used < p->adj || p->used > size) return 0;
+    uint64_t at = p->adj + ((p->used - p->adj + NP_ALIGN - 1u) & ~(NP_ALIGN - 1u));
+    uint64_t need = (one + NP_ALIGN - 1u) & ~(NP_ALIGN - 1u);
+    if (at < p->used || at > size || need > size - at) return 0;
+    return at;
+}
+static int np_fit_scan(const NpPlan *p, const NpFitIn *in, uint64_t size, uint64_t one)
+{
+    if (in->have_reserve || !np_scan_at(p, size, one)) return NP_FIT_NONE;
+    return in->dm_64k >= in->own + NP_SCAN_MARGIN ? NP_FIT_SCAN : NP_FIT_NONE;
+}
+/* end poolbig core */
+
+// poolbig: VideoOut refused a scanout in the pool once (any title): the next decisions keep the scanout in game memory
+#define NP_SCAN_REFUSED LOG_DIR "/netpool_scan.refused"
+static int np_scan_refused(void)
+{
+    int fd = sceKernelOpen(NP_SCAN_REFUSED, 0, 0666);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+static void np_scan_refused_write(int32_t rc)
+{
+    char b[96];
+    int n = snprintf(b, sizeof(b), "RegisterBuffers 0x%08x title %s\n", (unsigned)rc, g_title_id);
+    int fd = sceKernelOpen(NP_SCAN_REFUSED, 0x601, 0666);
+    if (fd < 0) return;
+    if (n > 0) sceKernelWrite(fd, b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u);
+    sceKernelClose(fd);
+}
+
 // netpool thread, once, before the pool is published: the CPU-written groups. The main passes and gmv_splat_w; the
 // 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
@@ -2933,6 +2993,7 @@ static int canvas_np_choose(size_t one)
     uint32_t staged = 0;
     const NpPlan *pl = one ? np_ready_plan(&va, &size, &staged) : NULL;
     int form = NP_FIT_NONE;
+    g_cv_np_scan = 0;
     if (!pl) {
         int st = __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE);
         np_logf("NETPOOL canvas decision at frame %u WITHOUT the pool (%s): game memory as before", g_flips,
@@ -2953,6 +3014,21 @@ static int canvas_np_choose(size_t one)
         in.flex_margin = CV_LITE_FLEX_MARGIN;
         in.have_reserve = g_pre_mem && g_pre_size >= one;
         form = np_fit(pl, &in);
+        if (form == NP_FIT_NONE && !np_scan_refused()) {   // poolbig: the scanout into the pool too (np_fit_scan)
+            form = np_fit_scan(pl, &in, size, one);
+            if (form == NP_FIT_SCAN) {
+                uint64_t at = np_scan_at(pl, size, one);
+                g_cv_np_scan = va + at;
+                np_logf("NETPOOL POOLBIG at frame %u: game DirectMemory free 0x%llx (2 MB blocks 0x%llx) < scanout 0x%llx + "
+                        "margin 0x%llx + own 0x%llx -> scanout 0x%llx into the pool at +0x%llx (va 0x%llx, groups end +0x%llx, "
+                        "pool 0x%llx, left 0x%llx); game DirectMemory now own 0x%llx + margin 0x%llx, FlexibleMemory 0x%llx",
+                        g_flips, (unsigned long long)in.dm_64k, (unsigned long long)in.dm_big, (unsigned long long)in.scan,
+                        (unsigned long long)NP_SCAN_MARGIN, (unsigned long long)in.own, (unsigned long long)one,
+                        (unsigned long long)at, (unsigned long long)g_cv_np_scan, (unsigned long long)pl->used,
+                        (unsigned long long)size, (unsigned long long)(size - at - ((one + NP_ALIGN - 1u) & ~(NP_ALIGN - 1u))),
+                        (unsigned long long)in.own, (unsigned long long)NP_SCAN_MARGIN, (unsigned long long)in.flex);
+            }
+        }
         np_logf("NETPOOL canvas decision at frame %u: pool %u MB (groups 0x%02x), game DirectMemory free 0x%llx (2 MB blocks "
                 "0x%llx), display reserve %s, FlexibleMemory 0x%llx, scanout 0x%llx -> %s", g_flips, (unsigned)(size >> 20),
                 pl->mask, (unsigned long long)in.dm_64k, (unsigned long long)in.dm_big, in.have_reserve ? "holds the scanout" : "none",
@@ -2960,6 +3036,7 @@ static int canvas_np_choose(size_t one)
                 form == NP_FIT_ALL ? "the whole canvas pool in the netpool" :
                 form == NP_FIT_NOHIST ? "all but the history in the netpool, the history in game DirectMemory" :
                 form == NP_FIT_HIST ? "the history in the netpool, the rest as the lite canvas" :
+                form == NP_FIT_SCAN ? "the whole canvas pool AND the scanout in the netpool (poolbig)" :
                 "does not fit even with the pool: game memory as before");
         if (form != NP_FIT_NONE) {
             for (int g = 0; g < NP_NG; g++) g_cv_np_base[g] = (pl->mask & (1u << g)) ? va + pl->off[g] : 0;
@@ -2994,9 +3071,10 @@ static void canvas_np_report(size_t one, int nm)
     np_logf("NETPOOL LAYOUT title %s: pool %u MB, canvas %s; %s", g_title_id,
             __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? (unsigned)(g_np.size >> 20) : 0u, canvas_mode_name(),
             g_cv_lite >= 3 ? "pc-lite layout in game memory" : g);
-    np_logf("NETPOOL LAYOUT totals: %.2f MB of the canvas in the pool, %.2f MB in game memory; besides, always game "
-            "DirectMemory: scanout %d x 0x%zx, control 0x%x, base 0x%x", (double)in_pool / 1048576.0, (double)in_game / 1048576.0,
-            nm, one, CV_CTL_BYTES, (unsigned)g_gpu_sz);
+    np_logf("NETPOOL LAYOUT totals: %.2f MB of the canvas in the pool, %.2f MB in game memory; besides, %s: "
+            "scanout %d x 0x%zx%s, control 0x%x, base 0x%x", (double)in_pool / 1048576.0, (double)in_game / 1048576.0,
+            g_np_mem ? "poolbig" : "always game DirectMemory", nm, one, g_np_mem ? " IN THE POOL" : "", CV_CTL_BYTES,
+            (unsigned)g_gpu_sz);
 #if CV_PC
     int net_on = canvas_net_on();
 #else
@@ -3538,7 +3616,18 @@ static void safe_try_activate(uint32_t handle)
     // Allocate display buffers (m) FIRST before g_pre_gpu / g_pre_work so our 2MB-aligned scanout allocation never
     // competes with GPU/work buffers (which can fall back to FlexibleMemory via alloc_flex_gpu).
     uint8_t *m = NULL; int nm = 0;
-    if (g_pre_mem && g_pre_size >= one) {
+#ifdef VCFG_NETPOOL
+    if (g_canvas_mode && g_cv_np_scan && !g_pre_mem) {   // poolbig: the scanout is in the pool (NP_FIT_SCAN), one buffer
+        uint64_t t0 = sceKernelGetProcessTime();
+        m = (uint8_t *)(uintptr_t)g_cv_np_scan;
+        memset(m, 0, one);   // the pool holds the creator's pattern: a black first flip, as alloc_mbufs
+        nm = 1;
+        g_np_mem = 1;
+        np_logf("NETPOOL POOLBIG scanout %p (0x%zx bytes) cleared on the CPU in %llu us", (void *)m, one,
+                (unsigned long long)(sceKernelGetProcessTime() - t0));
+    }
+#endif
+    if (!m && g_pre_mem && g_pre_size >= one) {
         nm = (int)(g_pre_size / one);
         if (nm > want) nm = want;
         size_t used_pre = (one * (size_t)nm + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
@@ -3682,7 +3771,11 @@ static void safe_try_activate(uint32_t handle)
     // attributes only for the RegisterBuffers below and g_ext_attr, the game's are restored right after
     VoAttr game_attr = g_attr;
     if (g_cv_720) { g_attr.width = 1280u; g_attr.height = 720u; g_attr.pitchInPixel = 1280u; g_attr.tilingMode = 1u; }
+#ifdef VCFG_NETPOOL
+    int og = g_np_mem ? 0 : safe_one_group(handle, ext, nm, base, &r1);   // poolbig: the pool scanout never joins the game's group
+#else
     int og = safe_one_group(handle, ext, nm, base, &r1);   // 0: separate group below, 1: one group, 2: ours at base already
+#endif
     int one_grp = (og == 1);
     if (one_grp) {
         base = g_ngame;
@@ -3698,6 +3791,18 @@ static void safe_try_activate(uint32_t handle)
         }
         STAGE("safe mode RegisterBuffers (late group at %d, %d x 0x%zx) = 0x%08x", base, nm, one, (unsigned)r1);
     }
+#ifdef VCFG_NETPOOL
+    if (r1 < 0 && g_np_mem) {   // poolbig: VideoOut does not take the pool as a display buffer: as before poolbig
+        g_attr = game_attr;
+        np_scan_refused_write(r1);
+        np_logf("NETPOOL POOLBIG RegisterBuffers of the pool scanout = 0x%08x: refused by VideoOut, " NP_SCAN_REFUSED
+                " written (scanout in game memory from now on), this launch ends as CANVAS LOWMEM", (unsigned)r1);
+        ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
+        if (g_auto_canvas && g_ladder_canvas_boot) { ladder_memo_classic_step4("CANVAS LOWMEM"); return; }
+        safe_refuse("CANVAS LOWMEM");
+        return;
+    }
+#endif
     if (r1 < 0) { g_attr = game_attr; canvas_lite_drop(); safe_refuse("REGISTER FAILED"); return; }
     g_ext_attr_slot = one_grp ? -1 : r1;   // -1: ours share the game's group (never unregistered on their own)
     g_ext_nm = nm <= 8 ? nm : 8;
