@@ -671,15 +671,34 @@ static int g_ladder_native60 __attribute__((unused)) = 0;
 static int g_ladder_60to30_logged __attribute__((unused)) = 0;
 #define LATE60_MIN_30_WINS    16    // 16 x ~0.5 s windows = >= 8.0 s continuous class-30 streak
 #define LATE60_GOOD_FG_FRAMES 600u  // good FG frames before clearing late60-<CUSA>.strike
+#define LATE60_ALLOC_QUIET_US 8000000ull  // >= 8.0 s without game DM/Flex allocations
 static int g_late60_flag __attribute__((unused)) = 0;
 static volatile int g_late60_done __attribute__((unused)) = 0;
 static volatile int g_late60_req __attribute__((unused)) = 0;
 static volatile int g_late60_active __attribute__((unused)) = 0;
+static volatile int g_late60_np_hold __attribute__((unused)) = 0;
+static volatile int g_late60_in_own __attribute__((unused)) = 0;
+static volatile int g_late60_io_tid __attribute__((unused)) = -1;
+static volatile uint64_t g_late60_last_alloc_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
+#ifndef LATE60_NOW_US
+#ifdef TEX_ICON_SYSTEM
+#define LATE60_NOW_US() sceKernelGetProcessTime()
+#else
+#define LATE60_NOW_US() 0ull
+#endif
+#endif
+static inline int late60_alloc_quiet_now(void)
+{
+    uint64_t last = __atomic_load_n(&g_late60_last_alloc_us, __ATOMIC_ACQUIRE);
+    if (!last) return 1;
+    uint64_t now = LATE60_NOW_US();
+    return now >= last && (now - last) >= LATE60_ALLOC_QUIET_US;
+}
 static char g_cv_fail_tag[32] __attribute__((unused)) = "";
 static size_t g_cv_fail_need __attribute__((unused)) = 0;
 static size_t g_cv_fail_free __attribute__((unused)) = 0;
@@ -812,7 +831,103 @@ static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
+// ---- late60 game-allocation quiescence recorder ----
+static inline void late60_note_game_alloc(void)
+{
+    if (!g_late60_flag || __atomic_load_n(&g_late60_in_own, __ATOMIC_ACQUIRE) > 0) return;
+    int io_tid = __atomic_load_n(&g_late60_io_tid, __ATOMIC_RELAXED);
+    if (io_tid >= 0 && scePthreadGetthreadid() == io_tid) return;
+    uint64_t t = sceKernelGetProcessTime();
+    __atomic_store_n(&g_late60_last_alloc_us, t ? t : 1ull, __ATOMIC_RELEASE);
+}
+#define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
+
 #include "debug_hooks.h"
+
+// ---- late60 FlexibleMemory allocation hooks (installed only when g_late60_flag == 1) ----
+static Detour Detour_sceKernelMapFlexibleMemory __attribute__((unused));
+static Detour Detour_sceKernelMapNamedFlexibleMemory __attribute__((unused));
+static int g_late60_flex_hooked __attribute__((unused)) = 0;
+static int g_late60_nflex_hooked __attribute__((unused)) = 0;
+static uintptr_t g_late60_own_lo __attribute__((unused)) = 0;
+static uintptr_t g_late60_own_hi __attribute__((unused)) = 0;
+static volatile int g_in_flex_tids[16];
+
+static inline int late60_is_own_caller(void *caller)
+{
+    uintptr_t c = (uintptr_t)caller;
+    return g_late60_own_lo && c >= g_late60_own_lo && c < g_late60_own_hi;
+}
+
+int32_t sceKernelMapFlexibleMemory_hook(void **addr, size_t len, int32_t prot, int flags);
+int32_t sceKernelMapFlexibleMemory_hook(void **addr, size_t len, int32_t prot, int flags)
+{
+    void *caller = __builtin_return_address(0);
+    int tid = scePthreadGetthreadid();
+    if (g_own_alloc > 0 || __atomic_load_n(&g_late60_in_own, __ATOMIC_ACQUIRE) > 0 ||
+        late60_is_own_caller(caller) || tid_guard_active((int *)g_in_flex_tids, tid)) {
+        return HOOK_CONTINUE(sceKernelMapFlexibleMemory,
+                             int32_t (*)(void **, size_t, int32_t, int),
+                             addr, len, prot, flags);
+    }
+    int slot = tid_guard_enter((int *)g_in_flex_tids, tid);
+    int32_t r = HOOK_CONTINUE(sceKernelMapFlexibleMemory,
+                              int32_t (*)(void **, size_t, int32_t, int),
+                              addr, len, prot, flags);
+    tid_guard_leave((int *)g_in_flex_tids, slot);
+    late60_note_game_alloc();
+    return r;
+}
+
+int32_t sceKernelMapNamedFlexibleMemory_hook(void **addr, size_t len, int32_t prot, int32_t flags, const char *name);
+int32_t sceKernelMapNamedFlexibleMemory_hook(void **addr, size_t len, int32_t prot, int32_t flags, const char *name)
+{
+    void *caller = __builtin_return_address(0);
+    int tid = scePthreadGetthreadid();
+    if (g_own_alloc > 0 || __atomic_load_n(&g_late60_in_own, __ATOMIC_ACQUIRE) > 0 ||
+        late60_is_own_caller(caller) || tid_guard_active((int *)g_in_flex_tids, tid)) {
+        return HOOK_CONTINUE(sceKernelMapNamedFlexibleMemory,
+                             int32_t (*)(void **, size_t, int32_t, int32_t, const char *),
+                             addr, len, prot, flags, name);
+    }
+    int slot = tid_guard_enter((int *)g_in_flex_tids, tid);
+    int32_t r = HOOK_CONTINUE(sceKernelMapNamedFlexibleMemory,
+                              int32_t (*)(void **, size_t, int32_t, int32_t, const char *),
+                              addr, len, prot, flags, name);
+    tid_guard_leave((int *)g_in_flex_tids, slot);
+    late60_note_game_alloc();
+    return r;
+}
+
+static void late60_flex_hooks_install(void)
+{
+    OrbisKernelVirtualQueryInfo vq;
+    memset(&vq, 0, sizeof(vq));
+    if (sceKernelVirtualQuery((const void *)(uintptr_t)&late60_flex_hooks_install, 0, &vq, sizeof(vq)) == 0) {
+        g_late60_own_lo = (uintptr_t)vq.unk01;
+        g_late60_own_hi = (uintptr_t)vq.unk02;
+    }
+    if (!g_late60_flex_hooked &&
+        vcfg_hook_install(&Detour_sceKernelMapFlexibleMemory,
+                          (uint64_t)(uintptr_t)&sceKernelMapFlexibleMemory,
+                          (void *)&sceKernelMapFlexibleMemory_hook, "sceKernelMapFlexibleMemory"))
+        g_late60_flex_hooked = 1;
+    if (!g_late60_nflex_hooked &&
+        vcfg_hook_install(&Detour_sceKernelMapNamedFlexibleMemory,
+                          (uint64_t)(uintptr_t)&sceKernelMapNamedFlexibleMemory,
+                          (void *)&sceKernelMapNamedFlexibleMemory_hook, "sceKernelMapNamedFlexibleMemory"))
+        g_late60_nflex_hooked = 1;
+}
+
+static void late60_flex_hooks_remove(void)
+{
+    if (g_late60_nflex_hooked) { Detour_RestoreFunction(&Detour_sceKernelMapNamedFlexibleMemory); g_late60_nflex_hooked = 0; }
+    if (g_late60_flex_hooked) { Detour_RestoreFunction(&Detour_sceKernelMapFlexibleMemory); g_late60_flex_hooked = 0; }
+}
+#ifndef LATE60_FLEX_INSTALL
+#define LATE60_FLEX_INSTALL() late60_flex_hooks_install()
+#endif
+// ---- end late60 FlexibleMemory allocation hooks ----
 
 // Largest free direct-memory range for an alignment, for the logs: a refused allocation is a refused request (length,
 // alignment, type), not proof that no memory is left. OpenOrbis declares this call with by-value outputs, hence the cast.
@@ -3382,8 +3497,8 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_fmt_supported) { char w[24]; snprintf(w, sizeof(w), "FMT 0x%x", g_attr.format); safe_refuse(w); return; }
     if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
-        safe_refuse("MEM HIBERNATING");
+        (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
+        safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
         return;
     }
     if (g_auto_canvas && g_canvas_mode && g_detected_60fps) {
@@ -4274,6 +4389,7 @@ static void cfg_save_game_ini(void)
 static void *io_thread(void *arg)
 {
     (void)arg;
+    if (g_late60_flag) __atomic_store_n(&g_late60_io_tid, scePthreadGetthreadid(), __ATOMIC_RELEASE);
     unsigned poll_n = 0;
     int no_flip_logged = 0, inert_checked = 0, busy = 1;
     uint64_t io_t0 = sceKernelGetProcessTime(), cfg_t = io_t0, cpu_t = io_t0;
@@ -5154,6 +5270,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                             }
                         } else if (g_late60_30_wins >= LATE60_MIN_30_WINS &&
                                    !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
+                                   late60_alloc_quiet_now() &&
                                    __atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
                             __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
                             g_ladder_60to30_logged = 1;
@@ -5367,15 +5484,27 @@ static int __attribute__((unused)) late60_strike_read(void)
     return 1;
 }
 
-static void __attribute__((unused)) late60_strike_write(void)
+static int __attribute__((unused)) late60_strike_write(void)
 {
     char p[96], b[64];
     late60_strike_path(p, sizeof(p));
     int n = snprintf(b, sizeof(b), "late60\n");
+    size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0) return;
-    if (n > 0) sceKernelWrite(fd, b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u);
-    sceKernelClose(fd);
+    if (fd < 0 || !len) {
+        if (fd >= 0) sceKernelClose(fd);
+        STAGE("late60 strike_write_fail: open %s failed (fd=%d) -> aborting late start", p, fd);
+        return 0;
+    }
+    long wr = (long)sceKernelWrite(fd, b, len);
+    int cr = sceKernelClose(fd);
+    if (wr != (long)len || cr < 0) {
+        sceKernelUnlink(p);
+        STAGE("late60 strike_write_fail: write %s failed (wr=%ld/%zu close=%d) -> aborting late start",
+              p, wr, len, cr);
+        return 0;
+    }
+    return 1;
 }
 
 static void __attribute__((unused)) late60_strike_clear(void)
@@ -5415,7 +5544,9 @@ static void ladder_enter_scan_only(void)
     canvas_close();
     g_inject_on = 0;
     if (!gv_scan_only_on()) gv_scan_only_start();
+    if (g_late60_flag) __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     LADDER_IO_START();
+    if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
 }
 
 static void ladder_safe_refuse_scan_only(void)
@@ -5615,16 +5746,16 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
     if (g_safe && !g_safe_done) {
         if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
+            (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
-            safe_refuse("MEM HIBERNATING");
+            safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
         } else if (g_inject_on == 8) safe_try_activate(handle);
         else safe_refuse("MODE");
     } else if (!g_safe && !g_safe_done && g_mbuf_state != 1 && g_inject_on == 8 && g_ngame >= 2) {
         if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
+            (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
-            safe_refuse("MEM HIBERNATING");
+            safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
         } else {
             safe_try_activate(handle);
         }
@@ -5663,10 +5794,45 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
 
 static void late60_flip_step(uint32_t handle, int from_vout)
 {
+#ifdef VCFG_NETPOOL
+    if (!__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_late60_np_hold, __ATOMIC_ACQUIRE)) {
+        if (NP_HOLD()) return;
+        if (__atomic_exchange_n(&g_late60_np_hold, 0, __ATOMIC_ACQ_REL) == 1) {
+            g_np_deferred = 0;
+            __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     int req = __atomic_exchange_n(&g_late60_req, 0, __ATOMIC_ACQ_REL);
-    if (!req && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return;
+    if (!req) return;
     while (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
-    if (req) {
+    int first = !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);
+#ifdef VCFG_NETPOOL
+    int hold = NP_HOLD();
+#else
+    int hold = 0;
+#endif
+    if (!hold && !__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED)) {
+        if (!late60_strike_write()) {
+            if (!first) {
+                g_detected_60fps = 1;
+                snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                g_safe_done = 1;
+                g_ladder_native60 = 1;
+                if (from_vout) g_vout_fg_inited = 1;
+                g_np_deferred = 0;
+                ladder_enter_scan_only();
+                __atomic_store_n(&g_late60_active, 0, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&g_late60_fg_good, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+        STAGE("late60: armed crash guard " LOG_DIR "/late60-%s.strike before activation", g_title_id);
+    }
+    if (first) {
         __atomic_store_n(&g_late60_active, 1, __ATOMIC_RELEASE);
         g_detected_60fps = 0;
         g_inert_reason[0] = 0;
@@ -5675,26 +5841,21 @@ static void late60_flip_step(uint32_t handle, int from_vout)
         g_last_disk_hash = 0;
         if (from_vout) g_vout_fg_inited = 0;
         gv_scan_only_stop(alloc_gv_dm);
-    } else if (!__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
-        return;
     }
 #ifdef VCFG_NETPOOL
-    g_np_deferred = NP_HOLD();
+    g_np_deferred = hold;
     if (g_np_deferred) {
+        __atomic_store_n(&g_late60_np_hold, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
         return;
     }
 #endif
-    if (!__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED)) {
-        late60_strike_write();
-        __atomic_store_n(&g_late60_fg_good, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
-        STAGE("late60: armed crash guard " LOG_DIR "/late60-%s.strike before activation", g_title_id);
-    }
     vout_fg_ctx_init(handle, from_vout);
 #ifdef VCFG_NETPOOL
-    if (!g_np_deferred) {
+    if (g_np_deferred) {
+        __atomic_store_n(&g_late60_np_hold, 1, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_late60_np_hold, 0, __ATOMIC_RELEASE);
         if (g_inject_on != 8 || !mbufs_ready(handle)) {
             if (__atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1)
                 late60_strike_clear();
@@ -7836,6 +7997,10 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         g_late60_done = 0;
         g_late60_req = 0;
         g_late60_active = 0;
+        g_late60_np_hold = 0;
+        g_late60_in_own = 0;
+        g_late60_io_tid = -1;
+        g_late60_last_alloc_us = 0;
         g_late60_30_wins = 0;
         g_late60_strike_armed = 0;
         g_late60_fg_good = 0;
@@ -7845,6 +8010,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
             STAGE("late60: disabled for %s (" LOG_DIR "/late60-%s.strike exists: previous late activation did not complete %u FG frames)",
                   g_title_id, g_title_id, (unsigned)LATE60_GOOD_FG_FRAMES);
         } else if (g_late60_flag) {
+            LATE60_FLEX_INSTALL();
             STAGE("late60: late canvas ladder enabled for %s (" LATE60_FILE ")", g_title_id);
         }
         if (g_canvas_mode) {
@@ -8007,6 +8173,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
 #endif
     if (g_status_hooked) UNHOOK(sceVideoOutGetFlipStatus);
     release_pbuf();
+    late60_flex_hooks_remove();
     debug_hooks_remove();
 #if VCFG_2BUF_TEST
     if (g_tb_hooks) {
