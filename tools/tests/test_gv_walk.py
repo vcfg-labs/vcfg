@@ -1206,11 +1206,13 @@ def part_d() -> None:
     ps = GV[GV.index("static void probe_scan(void)"):]
     ps = ps[:ps.index("\n}\n")]
     assert "if (f->draws >= GVW_GAME_DRAWS) g_gvc_game_n++;" in ps
-    assert "if (z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6])" in ps and "else if (Z.ok && Z.addr == z->base) S.zrev = Z.zrev;" in ps
+    assert "S.zrev = z_rev_of(z);" in ps   # depthfix: decided per address (ZR, Z, ZC, ZP, gvcache), not from ALWAYS-only
+    zr = GV[GV.index("static int z_rev_of(const pm4_rt_t *z)\n{"):]
+    assert "if (Z.ok && Z.addr == a) return Z.zrev;" in zr[:zr.index("\n}\n")]
     assert 'lg("GVP scan %u cost: walk %u us, %u memory checks, %u system queries' in ps
     assert "gvw_flush();" in GV[GV.index("void gv_io_tick(void)"):]
     cl = (SRC / "canvas_live.h").read_text(encoding="utf-8")
-    assert "if (cv_zpend_gen != zbad_gen) { zbad_gen = cv_zpend_gen; cv_zbad = 0; }" in cl
+    assert "if (gen != cv_zbad_gen) { cv_zbad_gen = gen; cv_zbad = 0; cv_zgood_gen = 0; }" in cl
     print("D gv.c glue: resume only on scan-only frames of a searched title (g_mvsearch), gap / dump frames skipped, "
           "result published with g_scan_rs, walk lines before the retry; gv_wide tokens per line; round 2: next decode "
           "without a scan, no velocity scans after a give-up, game scan >= 128 draws, Z direction kept when not seen, "

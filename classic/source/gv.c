@@ -503,6 +503,7 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 #define GV_TAA_SKIP_SCANS 24u
 static int g_taa_boost = 0, g_taa_skip = 0;            // gv_taa file present / its 'skip' token (gv_probe_load)
 static uint64_t g_taa_vel = 0, g_taa_hist = 0;          // IO thread: velocity / history of the last confirmed pass
+static uint64_t g_taa_depth = 0;                        // depthfix: depth the last confirmed TAA pass reads (0 = none)
 static uint32_t g_taa_found = 0, g_taa_none = 0, g_taa_cand = 0, g_taa_said_none = 0, g_taa_skip_req = 0;
 static struct { int n; mv_cand_t c[MV_MAX]; } MVD;            // frozen at dump start (published by g_pd_want)
 static int g_probe = 0;                         // armed for this title by the depth_probe file
@@ -550,6 +551,15 @@ static inline void z_write_end(uint32_t odd_g)
 static int g_mvfg = 0;
 // depth_fg: the last capturable depth target a scan found (IO thread), re-armed when a later scan sees none
 static struct { int ok; pm4_desc_t d; uint64_t addr; uint32_t w, h, scan, reuse; int zrev; } ZC;
+// depthfix (wave5, 13.11): reversed Z is decided per address from the z-tested draws of all scans (ZR), once with
+// confidence (ZREV_SURE draws on one side), never from a frame that wrote the target only with ALWAYS / EQUAL / NEVER
+// (a menu clear / copy: before, such a frame defaulted to 'normal Z' and that went into gvcache). ZP: the depth target
+// the canvas found plausible for GVC_CONFIRM frames in one generation this session (log line + Z direction fallback).
+#define ZREV_SURE 16u
+#define ZR_N 4
+static struct { uint64_t addr; uint32_t rev, fwd; } ZR[ZR_N];
+static uint32_t g_zr_next = 0;
+static struct { int ok; pm4_desc_t d; uint64_t addr; uint32_t w, h; int zrev; uint32_t gen, good0; } ZP;
 static struct {
     volatile uint32_t gen;
     volatile int ok, want_scan;
@@ -2409,9 +2419,13 @@ static const char *mv_decode(uint32_t num)
 // only with /data/bb_probe/gv_taa present: its velocity texture goes first among the candidates (the canvas check still
 // decides); with the token 'skip' a title with no TAA pass in GV_TAA_SKIP_SCANS complete game scans (and no vectors
 // found / cached) ends the vector search at once and goes to the camera / depth path (gvs_tick, as a give-up).
+static int z_evidence(const pm4_rt_t *z);
+static int z_rev_of(const pm4_rt_t *z);
+static int z_pick(const pm4_frame_t *f);
+static void zp_tick(void);
 static void taa_reset(void)
 {
-    g_taa_vel = g_taa_hist = 0;
+    g_taa_vel = g_taa_hist = 0; g_taa_depth = 0;
     g_taa_found = g_taa_none = g_taa_cand = g_taa_said_none = g_taa_skip_req = 0;
 }
 static void taa_load(void)
@@ -2450,6 +2464,7 @@ static void taa_scan(pm4_frame_t *f)
                a->how[a->ok - 1] == 1u ? "written later" : a->how[a->ok - 1] == 2u ? "ping-pong" : "CS pair",
                (unsigned long long)a->depth, (unsigned long long)a->cur, g_taa_boost ? " | boost" : " | shadow");
         g_taa_vel = a->vel; g_taa_hist = h;
+        if (a->depth) g_taa_depth = a->depth;   // depthfix: z_pick prefers the depth target the TAA pass reads
         return;
     }
     // a complete game-size scan without a confirmed pass
@@ -3199,7 +3214,6 @@ static void probe_scan(void)
         }
     }
     if (!g_mv_done && g_mvfg) mvfg_pick();
-    int bz = -1, bd = -1;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
@@ -3214,10 +3228,8 @@ static void probe_scan(void)
            (z->flags & PM4RT_ALIASED) ? "ALIASED " : "", (z->flags & PM4RT_ZCLEAR) ? "ZCLEAR " : "",
            (z->flags & PM4RT_MSAA) ? "MSAA " : "", (z->flags & PM4RT_DISPLAY) ? "DISPLAY " : "", z->decomp,
            z->samp_ps, z->samp_cs, z->samp_draw, z->ordinal, z->score);
-        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
-        if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
     }
-    if (bz < 0) bz = bd;
+    int bz = z_pick(f);   // depthfix: TAA-read depth first, then the geometry pass / score
     if (bz < 0) {
         lg("GVP: no depth target in this frame (menu / loading?)\n");
         // depth_fg: after a pause / menu / map the walker often sees only the flip; the depth target found before is
@@ -3244,18 +3256,20 @@ static void probe_scan(void)
     S.zd = z->d; S.zcap = z->d; S.zaddr = z->base; S.zw = z->w; S.zh = z->h;
     uint32_t tt, tp;
     if (pm4_rt_game_tsharp(z, &tt, &tp)) { S.zcap.tile = tt; S.zcap.pitch = tp; }
-    // reversed Z from the depth tests of this frame; a frame that wrote the target only with ALWAYS / EQUAL / NEVER
-    // (NP11 menu: one draw, ALWAYS) does not tell: keep what is known for this address (cached target, seed)
-    if (z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6])
-        S.zrev = z->zfunc[4] + z->zfunc[6] > z->zfunc[1] + z->zfunc[3];
-    else if (Z.ok && Z.addr == z->base) S.zrev = Z.zrev;
-    else if (ZC.ok && ZC.addr == z->base) S.zrev = ZC.zrev;
-    else S.zrev = 0;
+    // reversed Z: decided per address with confidence (z_rev_of); a frame that wrote the target only with ALWAYS /
+    // EQUAL / NEVER (NP11 menu: one draw, ALWAYS) does not tell: what is known for this address (ZR, cache, gvcache)
+    S.zrev = z_rev_of(z);
     S.cfg.vel_on = 0; S.cfg.apply = S.cfg.warp = 0;
     S.cfg.depth_on = S.depth_ok; S.cfg.zd = S.zd; S.cfg.zcap = S.zcap; S.cfg.zaddr = S.zaddr; S.cfg.zw = S.zw; S.cfg.zh = S.zh;
     S.cfg.zrev = S.zrev; S.cfg.zord = z->ordinal;
     cfg_publish(&S.cfg);
-    if (g_zfg) {
+    if (g_zfg && !z_evidence(z)) {
+        // depthfix: no z-tested draw on the target in this frame (menu / loading clear or copy): it is not taken and does
+        // not replace the current target (wave5 CUSA13323: armed every 2 s in the menu, dropped by the canvas 1 s later,
+        // 24 times; 15203f8000 'always 1' replaced the seeded 1504a08000 at 7.77 s)
+        lg("GVZ depth target %010llx not taken: no z-tested draw in this frame (clear / copy only: menu or loading)%s\n",
+           (unsigned long long)z->base, __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) ? "; the current target stays" : "");
+    } else if (g_zfg) {
         int ok = S.depth_ok && !(z->flags & PM4RT_MSAA);
         int same = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
                    Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
@@ -3581,6 +3595,7 @@ static struct {
     uint32_t v_unread, z_unread;
     uint32_t vgame0, zgame0;                      // g_gvc_game_n at the seed
     uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
+    uint32_t zfails;                              // depthfix: seeded depth failures in a row (session; apart from fails)
     int v_f0;                                     // velocity came from gvcache with fails == 0 or was confirmed this session
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
@@ -3827,7 +3842,10 @@ static void gvc_failed(uint64_t now, int depth)
                         : __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - GC.vgood0;
     uint32_t game = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE) - (depth ? GC.zgame0 : GC.vgame0);
     uint32_t *unc = depth ? &GC.z_unc : &GC.v_unc;
-    if (!ev && !game && *unc < GVC_UNCOUNTED_MAX) {
+    // depthfix: for depth without the cap (wave5 CUSA08519: 120 s of loading, the 4th and 5th menu failures were
+    // counted and deleted the file at 108 s). A depth failure cannot drop the velocity entry any more, and a wrong
+    // seeded depth does not keep the scanner from replacing it with a target seen in a game frame.
+    if (!ev && !game && (depth || *unc < GVC_UNCOUNTED_MAX)) {
         ++*unc;
         if (depth) GC.z_retry = now + GVC_RETRY_US;
         else { GC.v_retry = now + GVC_RETRY_US; if (GC.v_f0) gvc_v_retry_sync(0, GC.v_retry); }
@@ -3840,6 +3858,26 @@ static void gvc_failed(uint64_t now, int depth)
     if (depth) GC.z_retry = now + retry_us;
     else { GC.v_retry = now + retry_us; if (GC.v_f0) gvc_v_retry_sync(1, GC.v_retry); }
     if (!GC.file) return;
+    if (depth) {
+        // depthfix: depth is judged apart from the vectors (wave5 CUSA08519: two depth failures in a 120 s loading
+        // screen deleted the file at 108 s, the confirmed velocity entry with it). A depth target the canvas found
+        // plausible for GVC_CONFIRM frames since the seed is the right address; its failure is not counted at all.
+        if (ev >= GVC_CONFIRM) {
+            lg("gvcache: seeded depth target was plausible for %u frames since the seed: failure not counted, seeded "
+               "again in %u s\n", ev, retry_us / 1000000u);
+            return;
+        }
+        if (++GC.zfails >= GVC_FAIL_MAX) {
+            lg("gvcache: seeded depth target failed the canvas check %u times in a row: the depth entry is dropped, "
+               "the velocity entry stays\n", GC.zfails);
+            memset(&GC.z, 0, sizeof(GC.z)); GC.zfails = 0;
+            gvc_store("depth entry dropped");
+            return;
+        }
+        lg("gvcache: seeded depth target failed the canvas check (%u of %u in a row, depth only): seeded again in %u s\n",
+           GC.zfails, GVC_FAIL_MAX, retry_us / 1000000u);
+        return;
+    }
     GC.fails++;
     if (GC.fails >= GVC_FAIL_MAX) {
         char why[96];
@@ -4009,6 +4047,7 @@ static void gvc_confirm(void)
         e.alloch = Z.d.alloc_h; e.tile = Z.d.tile; e.zrev = Z.zrev != 0;
         e.ok = gvc_ent_ok(&e, 1);
         if (e.ok) {
+            GC.zfails = 0;   // depthfix: depth failures are counted apart ('fails' of older files is still reset here)
             if (Z.seeded) {
                 lg("gvcache: seeded depth target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
                 reset = 1;
@@ -4044,6 +4083,77 @@ static void gvc_tick(uint64_t now)
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
 }
 // ---- gvcache end
+
+// ---- depthfix: depth target choice (IO thread, probe_scan)
+// z-tested draws (LESS / LEQUAL / GREATER / GEQUAL) or a CS depth copy: the game wrote this depth with geometry in the
+// scanned frame. A target written only by ALWAYS / EQUAL / NEVER (a clear / copy of a menu or loading frame: CUSA13323
+// 1504a08000 'draws 1 always 1' for 52 s in the menu) tells neither that it is the scene depth nor its Z direction.
+static uint32_t z_tested(const pm4_rt_t *z) { return z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6]; }
+static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0; }
+// reversed Z of address a: decided once with confidence from the summed z-tested draws of every scan (ZR); a frame
+// without z-tested draws keeps what is known (ZR, the current target, the scanner cache, gvcache), else normal
+static int z_rev_of(const pm4_rt_t *z)
+{
+    uint64_t a = z->base;
+    int k = -1;
+    for (int i = 0; i < ZR_N; i++) if (ZR[i].addr == a) k = i;
+    uint32_t rv = z->zfunc[4] + z->zfunc[6], fw = z->zfunc[1] + z->zfunc[3];
+    if (rv + fw) {
+        if (k < 0) { k = (int)(g_zr_next++ % ZR_N); ZR[k].addr = a; ZR[k].rev = ZR[k].fwd = 0; }
+        int sure = ZR[k].rev >= ZREV_SURE || ZR[k].fwd >= ZREV_SURE;
+        int was = ZR[k].rev > ZR[k].fwd;
+        if (!sure) { ZR[k].rev += rv; ZR[k].fwd += fw; }
+        else if ((rv > fw) != was && (was ? fw : rv) >= 4u * (was ? ZR[k].rev : ZR[k].fwd)) {   // overwhelming opposite
+            ZR[k].rev = rv; ZR[k].fwd = fw;
+        }
+        return ZR[k].rev > ZR[k].fwd;
+    }
+    if (k >= 0 && ZR[k].rev != ZR[k].fwd) return ZR[k].rev > ZR[k].fwd;
+    if (Z.ok && Z.addr == a) return Z.zrev;
+    if (ZC.ok && ZC.addr == a) return ZC.zrev;
+    if (ZP.ok && ZP.addr == a) return ZP.zrev;
+    if (GC.z.ok && GC.z.addr == a) return GC.z.zrev;
+    return 0;
+}
+// depth target of a scan frame: the depth the confirmed TAA resolve pass reads (when in this frame, display size), else
+// the display-shaped geometry pass (most z-tested draws, as CAMFIX in pm4scan.c) when it has 4x the z-tested draws of
+// the best scored one (wave4/5 CUSA00207: score took 08eb1d0000, 20 GEQUAL draws of a copy pass, over 08d05f0000 with
+// 380-493 LEQUAL draws; the canvas dropped it 12 times), else the best score >= 50, else the most z-draws. -1 = none.
+static int z_pick(const pm4_frame_t *f)
+{
+    int bz = -1, bd = -1, bt = -1, bg = -1;
+    uint32_t bg_zt = 0;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (!z->d.depth) continue;
+        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
+        if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
+        if (g_taa_depth && z->base == g_taa_depth && z->w >= 640u && !(z->flags & PM4RT_MSAA)) bt = (int)i;
+        if (z->w >= 640u && z->h >= 360u && g_dw && g_dh) {
+            uint64_t x = (uint64_t)z->w * g_dh, y = (uint64_t)z->h * g_dw;
+            if ((x > y ? x - y : y - x) * 5u <= y && z_tested(z) > bg_zt) { bg = (int)i; bg_zt = z_tested(z); }
+        }
+    }
+    if (bt >= 0) return bt;
+    if (bz < 0) bz = bd;
+    if (bg >= 0 && bz >= 0 && bg != bz && bg_zt >= 4u * z_tested(&f->rt[bz]) && bg_zt >= 16u) return bg;
+    return bz;
+}
+// the proven depth target (ZP): the current target after GVC_CONFIRM plausible canvas frames in one generation
+static void zp_tick(void)
+{
+    if (!g_zfg) return;
+    uint32_t g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE), good = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE);
+    if ((g & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
+    if (ZP.gen != g) { ZP.gen = g; ZP.good0 = good; return; }
+    if (good - ZP.good0 < GVC_CONFIRM) return;
+    if (!ZP.ok || ZP.addr != Z.addr || ZP.zrev != Z.zrev)
+        lg("GVZ depth target %010llx proven: %u plausible canvas frames (%s Z)\n", (unsigned long long)Z.addr,
+           good - ZP.good0, Z.zrev ? "reversed" : "normal");
+    ZP.ok = 1; ZP.d = Z.d; ZP.addr = Z.addr; ZP.w = Z.w; ZP.h = Z.h; ZP.zrev = Z.zrev;
+}
+// ---- depthfix end
+
 
 // /data/bb_probe/gvw-<CUSA>.txt: append the queued notes (IO thread)
 static void gvw_flush(void)
@@ -4264,6 +4374,7 @@ static void searchmode_tick(uint64_t now)
 {
     (void)now;
     if (g_scan_only) return;
+    zp_tick();
     int cur = __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE);
     if (cur && g_mvfg && V.ok && !V.seeded && V.mem_addr == V.addr && !V.mem_good) {
 #if GV_FIT

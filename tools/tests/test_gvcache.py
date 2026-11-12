@@ -274,7 +274,7 @@ int main(void)
     ASSERT(V.seeded && !Z.ok && GC.fails == 1);
     goods(30, 0); tick();
     ASSERT(GC.fails == 0 && strstr(fs_get(F08519), "fails 0\n") && strstr(fs_get(F08519), "score 1080 src CB"));
-    /* depth failure counts too */
+    /* depth failure counts too, apart from the velocity (depthfix: GC.zfails; never drops the velocity entry) */
     session("CUSA08519", "01.32", 1, 1);
     tick();
     scan_z(AZ); tick(); goods(0, 30); tick();                                /* depth confirmed by a scan: added to the file */
@@ -283,7 +283,7 @@ int main(void)
     tick();
     ASSERT(Z.seeded);
     gv_zfg_invalid(); tick();
-    ASSERT(!Z.ok && GC.fails == 1 && seen("seeded depth target failed the canvas check (1 of 2"));
+    ASSERT(!Z.ok && GC.fails == 0 && GC.zfails == 1 && seen("seeded depth target failed the canvas check (1 of 2 in a row, depth only)"));
     sim_now += 30000000u; tick();
     ASSERT(!Z.ok);                                                   /* depth keeps the 60 s ban */
     sim_now += 31000000u; tick();
@@ -362,7 +362,7 @@ int main(void)
     ASSERT(Z.seeded);
     goods(0, 1);                                     /* one plausible frame of this target since the seed */
     gv_zfg_invalid(); tick();
-    ASSERT(GC.fails == 1 && strstr(fs_get(F08519), "fails 1\n"));
+    ASSERT(GC.fails == 0 && GC.zfails == 1 && strstr(fs_get(F08519), "fails 0\n"));   /* depthfix: depth apart */
     /* a game scan BEFORE the seed only: not counted; a game scan after the seed: counted without evidence */
     fs_put(F08519, good);
     session("CUSA08519", "01.32", 1, 1);

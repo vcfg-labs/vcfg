@@ -471,6 +471,31 @@ static int canvas_depth_plausible(const uint8_t *buf)
     }
     return nz >= 8u && nd >= 3u;
 }
+
+/* depthfix (wave5, 13.11): hysteresis of the depth drop. Before, 30 implausible frames in a row (1 s) dropped any
+   target: a menu / loading / fade where the game clears its depth (CUSA13323 1504a08000 'always 1' in the menu,
+   CUSA08519 120 s of loading) dropped it again and again (24 times in 60 s), and the vectors could not be checked
+   meanwhile. A target generation with CV_Z_PROVEN plausible frames is the game's depth: an implausible run means the
+   game does not draw 3D now; it is dropped only after CV_Z_BAD_PROVEN frames in a row (FG uses no depth meanwhile:
+   cv_zok_seq needs the previous frame plausible). A new / seeded target still drops after CV_Z_BAD_NEW.
+   Returns the run length that drops the target (gv_zfg_invalid), 0 = keep. */
+#define CV_Z_BAD_NEW 30u
+#define CV_Z_PROVEN 30u
+#define CV_Z_BAD_PROVEN 900u
+static uint32_t cv_zgood_gen, cv_zbad_gen = 0xffffffffu;
+static uint32_t cv_zcheck(int plausible, uint32_t gen)
+{
+    if (gen != cv_zbad_gen) { cv_zbad_gen = gen; cv_zbad = 0; cv_zgood_gen = 0; }   /* NP11: per target generation */
+    if (plausible) {
+        cv_zbad = 0;
+        if (cv_zgood_gen < 0xffffffffu) cv_zgood_gen++;
+        return 0;
+    }
+    uint32_t lim = cv_zgood_gen >= CV_Z_PROVEN ? CV_Z_BAD_PROVEN : CV_Z_BAD_NEW;
+    if (++cv_zbad < lim) return 0;
+    cv_zbad = 0;
+    return lim;
+}
 #endif
 #ifndef CV_MV_FG
 #define CV_MV_FG 0u
@@ -1197,18 +1222,18 @@ static void canvas_harvest(void)
     }
 #if CV_DEPTH_FG
     if (cv_zpend_read) {
-        static uint32_t zbad_gen = 0xffffffffu;   /* NP11: a new target inherited the bad count of the old one */
-        if (cv_zpend_gen != zbad_gen) { zbad_gen = cv_zpend_gen; cv_zbad = 0; }
-        if (canvas_depth_plausible(cv_ptr(cv_zpend_slot))) {
-            cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen; cv_zbad = 0;
+        int zpl = canvas_depth_plausible(cv_ptr(cv_zpend_slot));
+        if (zpl) {
+            cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen;
             gv_zfg_good();   /* gvcache: confirmation */
         } else {
             cv_zn_bad++;
-            if (++cv_zbad == 30u) {
-                lg("CANVAS: game depth implausible for 30 frames: FG without depth until gv finds the target again\n");
-                gv_zfg_invalid();
-                cv_zbad = 0;
-            }
+        }
+        uint32_t zrun = cv_zcheck(zpl, cv_zpend_gen);
+        if (zrun) {
+            lg("CANVAS: game depth implausible for %u frames%s: FG without depth until gv finds the target again\n", zrun,
+               zrun > CV_Z_BAD_NEW ? " (a proven target)" : "");
+            gv_zfg_invalid();
         }
         cv_zpend_read = 0;
     }
