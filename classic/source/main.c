@@ -32,6 +32,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "fg8_table.h"
 #include "fg_res.h"
 #include "gv.h"
+int gv_search_locked(void);
 #include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
 #include "scanlog.h"   // persistent scan log /data/bb_probe/scan-<CUSA>.txt (queued anywhere, written by io_thread)
 #include "profile_pairs.h"   // pp_pool_tail (motion pairs)
@@ -4391,41 +4392,43 @@ static void *io_thread(void *arg)
             char nm[160];
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
-            prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
-            static int prof_hdr = 0; static uint64_t prof_state_t = 0;
-            uint32_t prof_flips = g_flips + g_vo_submit_flips;
-            if (prof_enabled() && prof_flips >= 120u && (!prof_hdr || io_now - prof_state_t >= 60000000ull)) {
-                prof_state_t = io_now;
-                char h[384];
-                size_t flex = 0;
-                ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex);
-                OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
-                sceKernelGetSystemSwVersion(&sw);
-                char fl[96]; size_t fo = 0;
-                static const char *fn[] = { "mv_fg", "depth_fg", "gv_wide", "gv_scan", "netpool", "notify", "scanlog",
-                                            "canvas_10bit", "gmv_flags", "depth_probe", "late60" };
-                for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
-                    char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
-                    OrbisKernelStat st;
-                    if (sceKernelStat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
-                        int k = snprintf(fl + fo, sizeof(fl) - fo, "%s%s", fo ? "," : "", fn[i]); if (k > 0) fo += (size_t)k;
+            if (!gv_search_locked()) {
+                prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
+                static int prof_hdr = 0; static uint64_t prof_state_t = 0;
+                uint32_t prof_flips = g_flips + g_vo_submit_flips;
+                if (prof_enabled() && prof_flips >= 120u && (!prof_hdr || io_now - prof_state_t >= 60000000ull)) {
+                    prof_state_t = io_now;
+                    char h[384];
+                    size_t flex = 0;
+                    ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex);
+                    OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
+                    sceKernelGetSystemSwVersion(&sw);
+                    char fl[96]; size_t fo = 0;
+                    static const char *fn[] = { "mv_fg", "depth_fg", "gv_wide", "gv_scan", "netpool", "notify", "scanlog",
+                                                "canvas_10bit", "gmv_flags", "depth_probe", "late60" };
+                    for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
+                        char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
+                        OrbisKernelStat st;
+                        if (sceKernelStat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
+                            int k = snprintf(fl + fo, sizeof(fl) - fo, "%s%s", fo ? "," : "", fn[i]); if (k > 0) fo += (size_t)k;
+                        }
                     }
-                }
-                fl[fo] = 0;
-                int np_on = 0;
+                    fl[fo] = 0;
+                    int np_on = 0;
 #ifdef VCFG_NETPOOL
-                np_on = g_np.on;
+                    np_on = g_np.on;
 #endif
-                snprintf(h, sizeof(h), "%s v1: title %s ver %s git %s boot %08x fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
-                         "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
-                         "64K 0x%zx, flexible free 0x%zx | flags %s", prof_hdr ? "STATE" : "HEADER", g_title_id, gv_appver(),
-                         VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(),
-                         g_attr.format, g_attr.tilingMode, g_bw, g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps,
-                         g_inert_reason, g_canvas_mode, np_on, g_cfg.framegen, sceKernelGetDirectMemorySize(),
-                         dm_avail(0x200000), dm_avail(0x10000), flex, fo ? fl : "none");
-                prof_text(h);
-                char st2[256]; prof_stats(st2, sizeof(st2)); prof_text(st2);
-                prof_hdr = 1;
+                    snprintf(h, sizeof(h), "%s v1: title %s ver %s git %s boot %08x fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
+                             "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
+                             "64K 0x%zx, flexible free 0x%zx | flags %s", prof_hdr ? "STATE" : "HEADER", g_title_id, gv_appver(),
+                             VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(),
+                             g_attr.format, g_attr.tilingMode, g_bw, g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps,
+                             g_inert_reason, g_canvas_mode, np_on, g_cfg.framegen, sceKernelGetDirectMemorySize(),
+                             dm_avail(0x200000), dm_avail(0x10000), flex, fo ? fl : "none");
+                    prof_text(h);
+                    char st2[256]; prof_stats(st2, sizeof(st2)); prof_text(st2);
+                    prof_hdr = 1;
+                }
             }
         }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
@@ -6822,7 +6825,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         g_vo_last_submit_enter_t = vo_t_hib;
         lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
         int32_t vr_hib = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
-        prof_flip();
+        if (!gv_search_locked()) prof_flip();
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr_hib;
     }
@@ -7034,7 +7037,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     g_vo_last_submit_enter_t = vo_t_fb;
     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_fb, 0ull);
     int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
-    prof_flip();
+    if (!gv_search_locked()) prof_flip();
     if (gv_scan_only_on()) gv_scan_only_flip();
     if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
     return vr;
