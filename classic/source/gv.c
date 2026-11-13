@@ -3213,6 +3213,7 @@ static void probe_scan(void)
     }
     P.retries = 0;
     taa_scan(f);
+    GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);
     if (!g_cam_only_scan) gvp_scan(f);   // motion pairs: velocity candidates + depth flags of game-size scans
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
