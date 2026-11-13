@@ -506,6 +506,7 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 // taa2: boost ON by default (no gv_taa file, or a file without 'off'); 'off' token = shadow only; 'skip' opt-in
 static int g_taa_boost = 1, g_taa_skip = 0;            // gv_taa tokens 'off' / 'skip' (gv_probe_load)
 static uint64_t g_taa_src = 0;                          // IO thread: geometry velocity the TAA velocity is made from
+static uint32_t g_taa_skip_vscan = 0;                   // taa2-b: last scan count gvs_tick saw a target in the check
 static uint64_t g_taa_vel = 0, g_taa_hist = 0;          // IO thread: velocity / history of the last confirmed pass
 static uint64_t g_taa_depth = 0;                        // depthfix: depth the last confirmed TAA pass reads (0 = none)
 static uint32_t g_taa_found = 0, g_taa_none = 0, g_taa_cand = 0, g_taa_said_none = 0, g_taa_skip_req = 0;
@@ -2460,7 +2461,7 @@ static void taa_reset(void)
 {
     g_taa_vel = g_taa_hist = 0; g_taa_depth = 0;
     g_taa_found = g_taa_none = g_taa_cand = g_taa_said_none = g_taa_skip_req = 0;
-    g_taa_src = 0;
+    g_taa_src = 0; g_taa_skip_vscan = 0;
 }
 static void taa_load(void)
 {
@@ -2500,16 +2501,19 @@ static void taa_scan(pm4_frame_t *f)
                a->vel_fmt == 5u ? "16_16" : "32_32", a->vel_w, a->vel_h, (unsigned long long)h,
                a->how[a->ok - 1] == 1u ? "written later" : a->how[a->ok - 1] == 2u ? "ping-pong" : "CS pair",
                (unsigned long long)a->depth, (unsigned long long)a->cur, g_taa_boost ? " | boost" : " | shadow",
-               a->depth ? " | depth choice: this depth first (also in shadow)" : "");
+               a->depth && g_taa_boost ? " | depth choice: this depth first" : "");
         g_taa_vel = a->vel; g_taa_hist = h;
         {   // taa2: the TAA velocity is composed by one draw from a geometry velocity (>= 8 depth-tested draws wrote
             // it): that one goes first, the composed one right after (CUSA13801 wave5b: TAA reads 094c688000, made
             // from 0932328000 + depth + the previous composed one; 0932328000 is the one the canvas trusted)
             uint64_t src = 0;
-            for (uint32_t i = 0; i < f->ntaa_src && !src; i++) {
+            uint32_t sz = 0;   // taa2-b (Z2 / Z3): of every input, the one with the most depth-tested writes this frame
+            for (uint32_t i = 0; i < f->ntaa_src; i++) {
                 if (f->taa_src[i][0] != a->vel) continue;
                 for (uint32_t r = 0; r < f->nrt; r++)
-                    if (f->rt[r].base == f->taa_src[i][1] && !f->rt[r].d.depth && f->rt[r].wzdraws >= 8u) src = f->taa_src[i][1];
+                    if (f->rt[r].base == f->taa_src[i][1] && !f->rt[r].d.depth && f->rt[r].wzdraws >= 8u && f->rt[r].wzdraws > sz) {
+                        src = f->taa_src[i][1]; sz = f->rt[r].wzdraws;
+                    }
             }
             if (src != g_taa_src)
                 lg("GV TAA velocity source: %010llx (geometry velocity, goes first) -> %010llx (the TAA pass reads it)\n",
@@ -2602,6 +2606,7 @@ static void mv_collect(const pm4_frame_t *f)
         if (f->draws > c->fdraws) c->fdraws = f->draws;
         if (g_taa_vel && c->base == g_taa_vel && c->taa != 2u) c->taa = 1;   // read by a confirmed TAA pass (sticky)
         if (g_taa_src && c->base == g_taa_src) c->taa = 2u;                   // taa2: its geometry source (sticky)
+        else if (g_taa_src && c->taa == 2u) c->taa = 0;   // taa2-b: an older source, replaced by another one
     }
     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
     for (int k = 0; k < g_mvc_n; k++) {
@@ -2739,7 +2744,7 @@ static int mvfg_pick_wide(uint64_t now)
             const mv_cand_t *c = &g_mvc[k];
             int r = gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, g_dw, g_dh);
             // writer unknown (T#-only): display size, sampled late (gvw_unknown_ok); the canvas check judges it
-            if (r == GVW_OK && !c->wdraws && !c->taa) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, g_dw, g_dh);
+            if (r == GVW_OK && !c->wdraws && !(g_taa_boost && c->taa)) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, g_dw, g_dh);
             if (r != GVW_OK) continue;
             if (c->fdraws < GVW_GAME_DRAWS) { small++; continue; }   // seen only in small frames (menu / loading)
             if (mvw_dead(c->base)) continue;                     // all its decodes failed this session
@@ -2789,7 +2794,7 @@ static int mvfg_pick_wide(uint64_t now)
                 const mv_cand_t *o = &g_mvc[k];
                 if (o->base == c->base || mvw_dead(o->base)) continue;
                 int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
-                if (r == GVW_OK && !o->wdraws && !o->taa) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+                if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
                 other = r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS;
             }
             if (other && g_mvw_ndead < MVW_DEAD_N) {
@@ -4185,7 +4190,7 @@ static int z_pick(const pm4_frame_t *f)
         if (!z->d.depth) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
-        if (g_taa_depth && z->base == g_taa_depth && z->w >= 640u && !(z->flags & PM4RT_MSAA)) bt = (int)i;
+        if (g_taa_boost && g_taa_depth && z->base == g_taa_depth && z->w >= 640u && !(z->flags & PM4RT_MSAA)) bt = (int)i;   // taa2-b R1
         if (z->w >= 640u && z->h >= 360u && g_dw && g_dh && !(z->flags & PM4RT_MSAA)) {   // D1: MSAA not capturable
             uint64_t x = (uint64_t)z->w * g_dh, y = (uint64_t)z->h * g_dw;
             if ((x > y ? x - y : y - x) * 5u <= y && z_tested(z) > bg_zt) { bg = (int)i; bg_zt = z_tested(z); }
@@ -5017,7 +5022,8 @@ static void gvs_tick(uint64_t now)
     if (!why && g_mv_cvoff) { why = "the canvas turned game vectors off after repeated failed checks"; vk = VN_NONE_OFF; }
     // taa2 (review T2): never drops a target in the check, a pin or a target trusted now (< 30 good checks: no c_ok /
     // FOUND yet); the request waits until the candidate in the check fails, then the search ends
-    if (!why && g_taa_skip_req && !V.ok && !g_mv_npin && !gvs_trusted_now()) {
+    if (V.ok) g_taa_skip_vscan = P.scans;   // taa2-b: the skip waits for a scan (and its pick) after the check ends
+    if (!why && g_taa_skip_req && !V.ok && !g_mv_npin && !gvs_trusted_now() && P.scans > g_taa_skip_vscan) {
         why = "no TAA resolve pass in 24 complete game scans (gv_taa skip)"; vk = VN_NONE_DEC;
     }
     if (!why) return;

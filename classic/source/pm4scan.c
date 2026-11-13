@@ -416,6 +416,8 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
     for (uint32_t j = 0; j + 2u <= max_dw && j < 32u; j += 2u) {
         uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
         if ((p2 & 7u) || p2 < 0x100000u || p2 >= (1ull << 47) || p2 == p) continue;
+        if (f->taa_tbl_miss >= PM4_TAA_TBL_MAX) break;   // taa2-b (Z1): nested tables count against the budget too
+        f->taa_tbl_miss++;
         const uint32_t *tb2 = (const uint32_t *)(uintptr_t)p2;
         uint32_t max_dw2 = readable_table_dwords(f, tb2);
         for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) taa_tex_add(f, e, tb2 + k);
@@ -438,14 +440,15 @@ static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
     }
     // taa2: a draw writing one 2-channel FLOAT target from a 2-channel FLOAT one written earlier this frame (a
     // composed / dilated velocity made from the geometry velocity): remember the pair for gv.c (taa_scan)
+    // taa2-b: every 2-channel FLOAT input (Z3: not only the first); whether it was written this frame by geometry is
+    // judged on the merged table in gv.c taa_scan (Z2: its writes may be in an earlier piece of the walk)
     if (!cs && n == 1 && t[0].slot < 8u && (t[0].d.fmt == 5u || t[0].d.fmt == 11u) && t[0].d.num == 7u) {
         for (uint32_t i = 0; i < nev && f->ntaa_src < 4u; i++) {
             const pm4_taa_tex_t *x = &f->taa_ev[i];
-            if (taa_class(x->dfmt, x->nfmt) != TAA_VEL || x->base == t[0].base || !taa_written(f, x->base)) continue;
+            if (taa_class(x->dfmt, x->nfmt) != TAA_VEL || x->base == t[0].base) continue;
             uint32_t j = 0;
-            while (j < f->ntaa_src && f->taa_src[j][0] != t[0].base) j++;
+            while (j < f->ntaa_src && !(f->taa_src[j][0] == t[0].base && f->taa_src[j][1] == x->base)) j++;
             if (j == f->ntaa_src) { f->taa_src[j][0] = t[0].base; f->taa_src[j][1] = x->base; f->ntaa_src++; }
-            break;
         }
     }
     if (nev < 4u) return;                                                  // velocity + depth + 2 colour at least
@@ -539,7 +542,7 @@ static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the
     cur->taa_drop += acc->taa_drop;
     for (uint32_t j = 0; j < acc->ntaa_src; j++) {   // taa2: producer links of the earlier pieces
         uint32_t k = 0;
-        while (k < cur->ntaa_src && cur->taa_src[k][0] != acc->taa_src[j][0]) k++;
+        while (k < cur->ntaa_src && !(cur->taa_src[k][0] == acc->taa_src[j][0] && cur->taa_src[k][1] == acc->taa_src[j][1])) k++;
         if (k == cur->ntaa_src && cur->ntaa_src < 4u) {
             cur->taa_src[k][0] = acc->taa_src[j][0]; cur->taa_src[k][1] = acc->taa_src[j][1]; cur->ntaa_src++;
         }
@@ -999,7 +1002,10 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
     for (int i = 0; i + 2 <= 16; i++) {
         uint64_t p = (uint64_t)ud[i] | ((uint64_t)ud[i + 1] << 32);
         if ((p & 3u) || p < 0x100000u || p >= (1ull << 47)) continue;
-        if (f->taa_in) taa_table(f, p);
+        if (f->taa_in) {   // taa2-b (Z1): its table time counts in tables_us / tbl_dirty (budget_fine clock)
+            if (!t0 && f->clock) t0 = f->clock(f->user);
+            taa_table(f, p);
+        }
         if (f->tables_read >= 4096 || tbl_seen(f, p)) {
             if (cam) cam_credit_tbl(f, p, stage, zslot, ev_id);
             continue;

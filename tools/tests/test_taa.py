@@ -43,6 +43,7 @@ ROOT = HERE.parents[1]
 SRC = ROOT / "classic" / "source"
 BASE = "3217df0"
 NIGHT = "2bf78a3"   # taa2: the tests B3 (no file) and B7 fail on it
+TAA2 = "52676e5"    # taa2-b: B4 (no scan after the check) and B8 (off) fail on it
 OUT = ROOT / "build" / "tests" / "taa"
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 LLVM = pathlib.Path(cfg["llvm_bin"])
@@ -303,6 +304,26 @@ int main(int argc, char **argv)
         ASSERT((r2 - r1) - (r1 - r0) <= 32u);   /* the post-process events' tables only, once per frame */
     }
     printf("A9 taa_on 1: target tables identical to taa_on 0 on all 8 frames\n");
+    {   /* A10 taa2-b: a compose draw (one 16_16 FLOAT out) binding two 2-channel FLOAT inputs, one of them not written in
+           this walk (Z2: its writer may be in an earlier piece), records both links (Z3); nested tables count (Z1) */
+        ncmd = 0; ntbl = 0; memset(tbl, 0, sizeof(tbl));
+        cbs(0xFu); bind_cb(0, VEL, 5, 7); db(Z, 1);
+        uint32_t z0[2] = { 0, 0 }; sh(0x00C, z0, 2);
+        for (int d = 0; d < 20; d++) draw();
+        db(Z, 0);
+        tx_t in[3] = { { COC, 5, 7, 1920, 1080 }, { VEL, 5, 7, 1920, 1080 }, { Z, 4, 7, 1920, 1080 } };
+        uint32_t *ti = table(in, 3);
+        uint32_t *nest = &tbl[ntbl]; ntbl += 64;   /* a table of 16 pointers to the input table */
+        for (int k = 0; k < 16; k++) { uint64_t a = (uint64_t)(uintptr_t)ti; nest[2 * k] = (uint32_t)a; nest[2 * k + 1] = (uint32_t)(a >> 32); }
+        cbs(0xFu); bind_cb(0, OUT, 5, 7); ud_ptr(0x00C, nest); draw();
+        walk(&F, 1);
+        printf("A10 compose draw: %u producer links (%010llx <- %010llx, %010llx), detector tables read %u\n", F.ntaa_src,
+               (unsigned long long)F.taa_src[0][0], (unsigned long long)F.taa_src[0][1],
+               (unsigned long long)(F.ntaa_src > 1 ? F.taa_src[1][1] : 0ull), F.taa_tbl_miss);
+        ASSERT(F.ntaa_src == 2 && F.taa_src[0][0] == OUT && F.taa_src[1][0] == OUT);
+        ASSERT((F.taa_src[0][1] == COC && F.taa_src[1][1] == VEL) || (F.taa_src[0][1] == VEL && F.taa_src[1][1] == COC));
+        ASSERT(F.taa_tbl_miss >= 2u);
+    }
 #endif
     return 0;
 }
@@ -377,6 +398,31 @@ static uint32_t build_frame(uint32_t *dcb, uint32_t *tb, int taa, int decoy)
 }
 /* taa2 B7 (CUSA13801 wave5b shape): geometry velocity SIM_VEL_ADDR (20 depth-tested draws), one draw composes T_DEC
    (16_16 FLOAT) from it + depth, the TAA resolve reads the composed one (+ colour, history, depth), copy to history */
+/* taa2-b B8: TAA resolve reads colour, history, depth and a 16_16 FLOAT 960x540 nobody writes as a target */
+static uint32_t build_half(uint32_t *dcb, uint32_t *tb)
+{
+    uint32_t n = 0;
+    emit_depth(dcb, &n, SIM_Z_ADDR);
+    emit_cb0(dcb, &n, T_COL, 1920u, 1080u, 10u, 0u);
+    emit_draws(dcb, &n, 130);
+    emit_ctx(dcb, &n, 0x010u, 0u); emit_ctx(dcb, &n, 0x200u, 0u);
+    memset(tb, 0, 1024);
+    tsh8(tb, T_COL, 10u, 0u);
+    tsh8(tb + 16, T_HIST, 10u, 0u);
+    tsh8(tb + 32, SIM_Z_ADDR, 4u, 7u);
+    tsh8(tb + 48, SIM_VEL_ADDR, 5u, 7u);
+    tb[48 + 2] = (960u - 1u) | ((540u - 1u) << 14); tb[48 + 4] = (1024u - 1u) << 13;
+    emit_cb0(dcb, &n, T_OUT, 1920u, 1080u, 10u, 0u);
+    emit_ud_ptr(dcb, &n, tb);
+    emit_draws(dcb, &n, 1);
+    tsh8(tb + 80, T_OUT, 10u, 0u);
+    emit_cb0(dcb, &n, T_HIST, 1920u, 1080u, 10u, 0u);
+    emit_ud_ptr(dcb, &n, tb + 80);
+    emit_draws(dcb, &n, 1);
+    uint64_t z = 0;
+    dcb[n++] = PKT3_RAW(0x76, 2); dcb[n++] = 0x00Cu; dcb[n++] = (uint32_t)z; dcb[n++] = (uint32_t)(z >> 32);
+    return n;
+}
 static uint32_t build_prod(uint32_t *dcb, uint32_t *tb)
 {
     uint32_t n = 0;
@@ -451,6 +497,8 @@ int main(int argc, char **argv) {
     uint32_t nd_dec = build_frame(dcb3, tb3, 1, 1);
     uint32_t *dcb4 = pool + 24576u, *tb4 = pool + 33536u;
     uint32_t nd_prod = build_prod(dcb4, tb4);
+    uint32_t *dcb5 = pool + 28672u, *tb5 = pool + 33792u;
+    uint32_t nd_half = build_half(dcb5, tb5);
 
     if (!strcmp(only, "B1")) {
 #ifdef TAA_NEW
@@ -487,9 +535,11 @@ int main(int argc, char **argv) {
         g_mv_npin = 1; g_now += 100000u; gv_io_tick();
         int done_pin = (int)g_mv_done;     /* pinned: no skip */
         g_mv_npin = 0; g_now += 100000u; gv_io_tick();
-        printf("B4 skip: with a target in the check mv_done %d, pinned %d, then mv_done %d\n", done_check, done_pin,
-               (int)g_mv_done);
-        ASSERT(done_check == 0 && done_pin == 0 && g_mv_done == 1);
+        int done_noscan = (int)g_mv_done;  /* taa2-b: no scan (no pick of a next candidate) since the check ended */
+        P.scans++; g_now += 100000u; gv_io_tick();
+        printf("B4 skip: with a target in the check mv_done %d, pinned %d, before the next scan %d, then mv_done %d\n",
+               done_check, done_pin, done_noscan, (int)g_mv_done);
+        ASSERT(done_check == 0 && done_pin == 0 && done_noscan == 0 && g_mv_done == 1);
 #endif
         decisions("B4"); dump_log("B4");
     } else if (!strcmp(only, "B5")) {   /* gv_taa skip, TAA title */
@@ -497,6 +547,11 @@ int main(int argc, char **argv) {
         reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
         scans(dcb, nd_taa, 30);
         decisions("B5"); dump_log("B5");
+    } else if (!strcmp(only, "B8")) {   /* taa2-b R1: 'off', a half-res TAA velocity seen only through a T# */
+        g_taa_txt = "off\n";
+        reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
+        scans(dcb5, nd_half, 2);
+        decisions("B8"); dump_log("B8");
     } else if (!strcmp(only, "B7")) {   /* TAA velocity composed from a geometry velocity (both trees, gv_taa '1') */
         g_taa_txt = "1\n";
         reset_runtime("CUSA13801", "01.06", "* min=30\n", NULL, NULL);
@@ -621,6 +676,18 @@ def part_b() -> None:
     d3, _ = split(gv_run(night, "B3on"), "B3on")
     print(f"B3 no gv_taa file on {NIGHT}: {d3}")
     assert "V.addr 1101c80000" in d3, d3   # before taa2: no file = shadow, the decoy
+    t2 = gv_driver(tree_at(TAA2), True, sm, "gv_taa2")    # taa2-b remarks (52676e5)
+    d8, l8 = split(gv_run(new, "B8"), "B8")
+    o8, _ = split(gv_run(t2, "B8"), "B8")
+    print(f"B8 'off', half-res TAA velocity seen only through a T#: {d8}")
+    print(f"B8 on {TAA2}: {o8}")
+    assert "V.ok 0" in d8 and "V.ok 1" in o8, (d8, o8)
+    assert not any("depth choice" in x for x in l8)
+    try:
+        gv_run(t2, "B4")
+        raise AssertionError(f"B4 passes on {TAA2}: the skip should fire there before the next scan")
+    except SystemExit:
+        print(f"B4 on {TAA2}: fails as required (the skip fires before the next scan)")
 
 
 def main() -> None:
