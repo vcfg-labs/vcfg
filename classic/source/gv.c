@@ -670,8 +670,12 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 15000u;
 #define GVS_SEARCH_EMPTY_MAX   4000000u
 #define GVS_SEARCH_UNK_GAP_US  5000000u
 #define GVS_CAM_ONLY_US        2500000u
-#define GVS_CAM_WALK_US        10000u
+#define GVS_CAM_WALK_US        5000u
+#define GVS_SLOW_FRAME_DT_US   28000u
+#define GVS_30FPS_WALK_US      8000u
 static volatile int g_search_locked = 0;
+static volatile uint32_t g_flip_dt_us = 0;
+static uint64_t g_flip_t_prev = 0;
 static volatile int g_mv_done = 0;
 // R7: a title whose vectors were FOUND this session or stored in gvcache never gives up, but once its search after a
 // loss used the walk-CPU / time cap it falls back to the default slow budgets (g_search_slow: no 25 ms pieces, no
@@ -1091,6 +1095,12 @@ void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt,
     if (!g_probe) return;
     g_pd_flip_idx = index; g_pd_dpitch = pitch; g_pd_dtile = tile; g_pd_dfmt = dfmt;
     if (ticks_per_ms) g_pd_rate = ticks_per_ms;
+    uint64_t t_now = sceKernelGetProcessTime();
+    if (g_flip_t_prev && t_now > g_flip_t_prev) {
+        uint64_t dt = t_now - g_flip_t_prev;
+        if (dt <= 250000ull) __atomic_store_n(&g_flip_dt_us, (uint32_t)dt, __ATOMIC_RELAXED);
+    }
+    g_flip_t_prev = t_now;
     if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     __atomic_add_fetch(&g_ps_frames, 1u, __ATOMIC_RELAXED);
 }
@@ -1570,6 +1580,12 @@ static void frame_begin(void)
         if (g_cam_only_scan) R.pf.budget_us = GVS_CAM_WALK_US;
         else if (!__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
             R.pf.budget_us = !g_gvscan && g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : GVS_SEARCH_WALK_US;
+        uint32_t fdt = __atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED);
+        if (fdt >= GVS_SLOW_FRAME_DT_US && !(!g_gvscan && g_gvwc.walk_ms)) {
+            uint32_t cap_us = (g_cam_only_scan || __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
+                            ? GVS_CAM_WALK_US : GVS_30FPS_WALK_US;
+            if (R.pf.budget_us > cap_us) R.pf.budget_us = cap_us;
+        }
     }
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
@@ -3562,6 +3578,7 @@ static void probe_tick(void)
                        : (g_cam_only_scan || cam_need) ? GVS_CAM_ONLY_US
                        : (!Z.ok || z_stale_now() || (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
+        if (g_cam_only_scan && g_camcb && GCAM.scans_seen >= 2u && GCAM.ncand >= 4) every = ZFG_RESCAN_US;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
     }
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && now - P.t_stat > 4000000u) {
@@ -4302,12 +4319,14 @@ static void gvs_finish_scan_stop(const char *why)
 
 static void gvs_cam_giveup(uint64_t now, const char *why)
 {
+    int cam_on = cam_searching_now();
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
-    if (g_mvsearch) pm4_resume_policy(&R.rs, PM4_RS_PIECES, PM4_RS_GAP);
+    if (g_mvsearch)
+        pm4_resume_policy(&R.rs, cam_on ? PM4_RS_PIECES_MAX : PM4_RS_PIECES, cam_on ? 3u : PM4_RS_GAP);
     __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
-    if (cam_searching_now()) {
+    if (cam_on) {
         g_cam_only_scan = 1;
         g_cam_only_t_last = now;
         g_cam_only_us = 0;
@@ -4994,6 +5013,14 @@ static void gvs_tick(uint64_t now)
         gvs_cost(now);
         gvs_cands();
         gvs_verdict_flush("ZERO_CAND_3SCANS", vd);
+        if (g_mvsearch && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) && !V.ok && !g_mv_npin && !g_taa_found) {
+            while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+            __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
+            if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+            pm4_resume_policy(&R.rs, g_gvscan ? GVS_PIECES : PM4_RS_PIECES, g_gvscan ? GVS_GAP : PM4_RS_GAP);
+            __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+            P.t_scan = now;
+        }
     }
     const char *why = NULL;
     char wb[96];
@@ -5249,6 +5276,7 @@ void gv_scan_only_start(void)
     g_gvwide = 1; g_mvsearch &= 0; g_mvsearch |= 1; g_gvscan = 1;
     g_probe_idle = 0; g_scan_blocked = 0; g_scan_done = 0;
     g_search_locked = 0; g_mv_done = 0; g_cam_only_scan = 0;
+    g_flip_dt_us = 0; g_flip_t_prev = 0;
     g_search_slow = 0; g_slow_cpu_us = 0; g_slow_act_us = 0; g_slow_walk_seen = 0; g_slow_t_last = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
     memset(&R, 0, sizeof(R));
@@ -5282,6 +5310,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     if (g_pd_mem < 0) g_pd_mem = 0;
     g_scan_state = 0; g_scan_done = 0; g_scan_blocked = 0; g_probe_idle = 0;
     g_search_locked = 0; g_mv_done = 0; g_cam_only_scan = 0;
+    g_flip_dt_us = 0; g_flip_t_prev = 0;
     g_search_slow = 0; g_slow_cpu_us = 0; g_slow_act_us = 0; g_slow_walk_seen = 0; g_slow_t_last = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
     {

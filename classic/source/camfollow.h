@@ -10,7 +10,7 @@
 // Without the flag nothing here runs: g_cammv == 0 and every hook returns at once (0 memory, 0 work, 0 logs).
 // Pure 7-bit ASCII. License: MIT / project own code.
 
-#define CF_WALK_US 600u
+#define CF_WALK_US 2000u
 
 typedef struct {
     pm4_frame_t pf;
@@ -160,6 +160,9 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     if (w < 0) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; return 0; }
     uint64_t va = CF.va_ovr ? CF.va_ovr : pl.base[w];
     uint32_t bytes = pl.bytes[w];
+    uint8_t nalt = 0;
+    uint64_t alt_va[PM4_CAM_ALT_MAX];
+    uint32_t alt_bytes[PM4_CAM_ALT_MAX];
     // CAMNET-b Z1: a static-address binding (need_watch 0 after 3 equal addresses) is re-resolved every 30 captures
     // (and every capture once it moved): a level change / reallocation must not leave us on a stale, frozen matrix
     int walk = pl.need_watch || CF.va_ovr || (++CF.rewalk % 30u) == 0u;
@@ -189,6 +192,9 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         if (!pf->cam_watch[0].found) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; CF.ok = 0; return 0; }
         va = pf->cam_watch[0].resolved_base;
         bytes = pf->cam_watch[0].resolved_bytes;
+        nalt = pf->cam_watch[0].nalt;
+        if (nalt > PM4_CAM_ALT_MAX) nalt = PM4_CAM_ALT_MAX;
+        for (uint8_t a = 0; a < nalt; a++) { alt_va[a] = pf->cam_watch[0].alt_base[a]; alt_bytes[a] = pf->cam_watch[0].alt_bytes[a]; }
         if (!pl.need_watch && va != pl.base[w] && va != CF.va_ovr) { CF.va_ovr = va; CF.moved++; }
         pm4_defer_reset(&g_cfm->dq);   // this frame's list is spent (CAMNET-b Z2)
     }
@@ -197,7 +203,8 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     uint32_t ndw = ((bytes + 3u) & ~3u) / 4u;
     if (ndw > 1024u) ndw = 1024u;
     uint8_t layout = pl.layout[w];   // CAMSPLIT-b S2: from the published plan
-    int srt_full = pl.watch[w].kind == CAM_KIND_SRT && !(layout & CAM_LAYOUT_SPLIT) && pd < 0 && ndw >= 16u;
+    int srt_full = (pl.watch[w].kind == CAM_KIND_SRT || ((pl.flags[w] & PM4_CAMF_RING) && ndw <= 512u)) &&
+                   !(layout & CAM_LAYOUT_SPLIT) && pd < 0 && ndw >= 16u;
     int pair = pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= ndw && (uint32_t)pd + 16u <= 1024u;
     float cfx = GCAM.cand[ci].fx, cfy = GCAM.cand[ci].fy;
     uint8_t czm = GCAM.cand[ci].zmode;
@@ -205,7 +212,31 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     int ok = va >= 0x100000ull && va < (1ull << 47) && !(va & 3ull);
     if (ok && srt_full) {
         ok = mem_ok((uintptr_t)va, (size_t)ndw * 4u, PROT_CPU_READ | MEM_WB_ONION);
-        if (ok) memcpy(words, (const void *)(uintptr_t)va, (size_t)ndw * 4u);
+        if (ok) {
+            memcpy(words, (const void *)(uintptr_t)va, (size_t)ndw * 4u);
+            if (nalt > 0u && cfx > 0.f) {
+                uint32_t tod = od; uint8_t tlay = layout; cam_vp_t tvp;
+                int want_w = !GCAM.cand[ci].cam_rel;
+                int best_q = 0;
+                if (cam_refind_at(words, ndw, cfx, cfy, czm, &tod, &tlay))
+                    best_q = (!want_w || (cam_extract_vp_at(words, ndw, tod, tlay, &tvp) && !tvp.cam_rel)) ? 2 : 1;
+                for (uint8_t a = 0; best_q < 2 && a < nalt; a++) {
+                    uint32_t andw = ((alt_bytes[a] + 3u) & ~3u) / 4u;
+                    if (andw > 1024u) andw = 1024u;
+                    if (alt_va[a] < 0x100000ull || alt_va[a] >= (1ull << 47) || (alt_va[a] & 3ull) || andw < 16u) continue;
+                    if (!mem_ok((uintptr_t)alt_va[a], (size_t)andw * 4u, PROT_CPU_READ | MEM_WB_ONION)) continue;
+                    const uint32_t *aw = (const uint32_t *)(uintptr_t)alt_va[a];
+                    if (cam_refind_at(aw, andw, cfx, cfy, czm, &tod, &tlay)) {
+                        int qa = (!want_w || (cam_extract_vp_at(aw, andw, tod, tlay, &tvp) && !tvp.cam_rel)) ? 2 : 1;
+                        if (qa > best_q) {
+                            memcpy(words, aw, (size_t)andw * 4u);
+                            ndw = andw;
+                            best_q = qa;
+                        }
+                    }
+                }
+            }
+        }
     } else if (ok) {
         ok = od + 16u <= ndw && od + 16u <= 1024u &&
              mem_ok((uintptr_t)(va + (uint64_t)od * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION) &&

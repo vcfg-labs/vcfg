@@ -153,7 +153,9 @@ typedef struct {
 #define PM4_CAMF_CSTAA   0x0020u  // bound in a CS dispatch that sampled a scene / depth T#
 #define PM4_CAMF_MAINZ   0x0040u  // shared by >= 50% of z-draws of the main depth target
 #define PM4_CAMF_RING    0x0080u  // one binding seen at several addresses (ring-allocated / per-draw CB or EUD table)
+#define PM4_CAMF_EUDTBL  0x0100u  // CAMLIVE2: SRT block already contains >= 2 V#/T# descriptors (resource table, rank below V# CBs)
 #define PM4_CAM_NESTED   0x8000u  // camtrust: tbl_dw flag: the CB is the block a 2-dword pointer at table dword (tbl_dw & 0x7FFF) points to
+#define PM4_CAM_ALT_MAX  15u      // CAMLIVE2: extra distinct live VAs kept per watched binding across a multi-shader pass
 
 typedef struct {
     uint64_t base;                    // GPU virtual address (4-byte aligned)
@@ -175,11 +177,15 @@ typedef struct {
     uint8_t  ud_slot;                 // 0..14
     uint8_t  kind;                    // 0 V#, 1 SRT
     uint8_t  found;                   // 1 once resolved in this frame
+    uint8_t  nalt;                    // CAMLIVE2: distinct later VAs seen on this pass (0..max_alt)
+    uint8_t  max_alt;                 // CAMLIVE2: extra distinct VAs to collect before watch_done (0 = stop on first)
     uint16_t tbl_dw;                  // 0xFFFF = inline V# / direct SRT, else EUD dword offset
     uint16_t min_draws;               // minimum f->draws before CS watch matches (avoids early pre-Z compute)
     uint32_t exp_bytes;               // expected CB size (bytes)
     uint64_t resolved_base;           // live GPU VA resolved on this frame
     uint32_t resolved_bytes;          // live CB size resolved on this frame
+    uint32_t alt_bytes[PM4_CAM_ALT_MAX];
+    uint64_t alt_base[PM4_CAM_ALT_MAX];
 } pm4_cam_watch_t;
 
 typedef int      (*pm4_readable_fn)(const void *p, size_t n, void *user);   // 1: [p, p+n) is CPU-readable

@@ -108,6 +108,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     if (f->taa_on) memset(taa_tc, 0, sizeof(taa_tc));
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
         f->cam_watch[w].found = 0;
+        f->cam_watch[w].nalt = 0;
         f->cam_watch[w].resolved_base = 0;
         f->cam_watch[w].resolved_bytes = 0;
     }
@@ -739,6 +740,16 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
                          uint8_t stage, uint8_t ud_slot, uint16_t tbl_dw, int zslot, uint32_t ev_id)
 {
     uint32_t stage_flag = (stage == 0u) ? PM4_CAMF_VS : (stage == 1u) ? PM4_CAMF_PS : PM4_CAMF_CS;
+    uint32_t same_skip = 0;
+    for (uint32_t i = 0; i < f->ncam_cb; i++) {
+        pm4_cam_cb_t *c = &f->cam_cb[i];
+        if (c->base != base || !(c->flags & kind_flag)) continue;
+        if (stage == 0u && c->stage == 0u && c->ud_slot != ud_slot && c->tbl_dw == 0xFFFFu && tbl_dw == 0xFFFFu) {
+            same_skip = 1;
+            break;
+        }
+    }
+    if (!same_skip)
     for (uint32_t i = 0; i < f->ncam_cb; i++) {
         if (f->cam_cb[i].base == base && (f->cam_cb[i].flags & kind_flag)) {
             if (bytes > f->cam_cb[i].bytes && bytes <= 4096u) f->cam_cb[i].bytes = bytes;
@@ -749,6 +760,16 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
             }
             cam_touch_slot(f, i, stage_flag, zslot, ev_id);
             return (int)i;
+        }
+    }
+    if (same_skip) {
+        for (uint32_t i = 0; i < f->ncam_cb; i++) {
+            pm4_cam_cb_t *c = &f->cam_cb[i];
+            if (c->base == base && (c->flags & kind_flag) && c->stage == stage && c->ud_slot == ud_slot && c->tbl_dw == tbl_dw) {
+                if (bytes > c->bytes && bytes <= 4096u) c->bytes = bytes;
+                cam_touch_slot(f, i, stage_flag, zslot, ev_id);
+                return (int)i;
+            }
         }
     }
     // CAMFIX: ring-allocated / per-draw CBs and EUD tables (a fresh address every draw at the same binding: CUSA00207
@@ -773,6 +794,10 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
         int evict = -1;
         for (uint32_t i = 0; i < PM4_MAX_CAM_CB; i++) {
             const pm4_cam_cb_t *c = &f->cam_cb[i];
+            if ((c->flags & PM4_CAMF_CSTAA) == 0u && zslot >= 0 && c->zd_total == 0u && c->cs_disps <= 1u && c->last_ev + 32u <= ev_id) {
+                evict = (int)i;
+                break;
+            }
             if (c->zd_total <= 1u && c->cs_disps == 0u && f->draws > c->first_draw + 3u) {
                 evict = (int)i;
                 break;
@@ -792,6 +817,23 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
             }
             evict = (int)k;
         }
+        // CAMLIVE2: if all 64 slots hold early-pass/shadow/compute CBs (e.g. CUSA00207 40+ shadow + CS bindings),
+        // evict the smallest entry (< 16 zdraws) untouched for >= 64 events, or an idle 1-dispatch non-TAA CS V#
+        for (uint32_t j = 0; evict < 0 && j < PM4_MAX_CAM_CB; j++) {
+            const pm4_cam_cb_t *d = &f->cam_cb[j];
+            int idle_cs = (zslot >= 0 && d->zd_total == 0u && d->cs_disps <= 1u && d->last_ev + 4u <= ev_id);
+            if ((d->flags & PM4_CAMF_CSTAA) || (!idle_cs && (d->zd_total >= 16u || d->last_ev + 64u > ev_id))) continue;
+            uint32_t k = j;
+            for (uint32_t m = j + 1u; m < PM4_MAX_CAM_CB; m++) {
+                const pm4_cam_cb_t *e = &f->cam_cb[m];
+                int e_cs = (zslot >= 0 && e->zd_total == 0u && e->cs_disps <= 1u && e->last_ev + 4u <= ev_id);
+                if ((e->flags & PM4_CAMF_CSTAA) || (!e_cs && (e->zd_total >= 16u || e->last_ev + 64u > ev_id))) continue;
+                if (e->zd_total < f->cam_cb[k].zd_total ||
+                    (e->zd_total == f->cam_cb[k].zd_total && e->last_ev < f->cam_cb[k].last_ev)) k = m;
+            }
+            evict = (int)k;
+        }
+        if (evict >= 0 && zslot < 0 && f->cam_cb[evict].zd_total > 1u) evict = -1;
         if (evict < 0) return -1;
         idx = (uint32_t)evict;
         for (uint32_t m = 0; m < f->ncam_tbl; m++) f->cam_tbl_mask[m] &= ~(1ull << idx);
@@ -881,8 +923,84 @@ static void cam_credit_tbl(pm4_frame_t *f, uint64_t tbl_ptr, uint8_t stage, int 
     }
 }
 
+static void cam_watch_hit(pm4_cam_watch_t *cw, uint64_t b, uint32_t sz)
+{
+    if (!cw->found) {
+        cw->resolved_base = b;
+        cw->resolved_bytes = sz;
+        cw->found = 1u;
+        return;
+    }
+    uint8_t lim = cw->max_alt <= PM4_CAM_ALT_MAX ? cw->max_alt : PM4_CAM_ALT_MAX;
+    if (cw->resolved_base == b || cw->nalt >= lim) return;
+    for (uint32_t i = 0; i < cw->nalt; i++)
+        if (cw->alt_base[i] == b) return;
+    cw->alt_base[cw->nalt] = b;
+    cw->alt_bytes[cw->nalt] = sz;
+    cw->nalt++;
+}
+
+static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
+{
+    int use_v2 = 0;
+    for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++)
+        if (f->cam_watch[w].max_alt > 0u || f->cam_watch[w].kind != 0u) { use_v2 = 1; break; }
+    if (!use_v2) return 0;
+    for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
+        pm4_cam_watch_t *cw = &f->cam_watch[w];
+        uint8_t lim = cw->max_alt <= PM4_CAM_ALT_MAX ? cw->max_alt : PM4_CAM_ALT_MAX;
+        if (cw->stage != stage || (cw->found >= 1u && cw->nalt >= lim)) continue;
+        if (stage == 2u && f->draws < cw->min_draws) continue;
+        uint32_t s = cw->ud_slot;
+        if (cw->kind == 0u) {
+            if (cw->tbl_dw == 0xFFFFu) {
+                if (s + 4u > 16u) continue;
+                uint64_t b = 0; uint32_t sz = 0;
+                if (pm4_vsharp_cb(ud + s, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes))
+                    cam_watch_hit(cw, b, sz);
+            } else if (s + 2u <= 16u && f->readable) {
+                uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
+                if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
+                const uint32_t *vp = (const uint32_t *)(uintptr_t)(p + (uint64_t)cw->tbl_dw * 4u);
+                if (!f->readable(vp, 16u, f->user)) continue;
+                uint64_t b = 0; uint32_t sz = 0;
+                if (pm4_vsharp_cb(vp, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes))
+                    cam_watch_hit(cw, b, sz);
+            }
+        } else if (cw->tbl_dw != 0xFFFFu && (cw->tbl_dw & PM4_CAM_NESTED)) {
+            if (s + 2u > 16u || !f->readable) continue;
+            uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
+            if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
+            const uint32_t *tp = (const uint32_t *)(uintptr_t)(p + (uint64_t)(cw->tbl_dw & ~PM4_CAM_NESTED) * 4u);
+            if (!f->readable(tp, 8u, f->user)) continue;
+            uint64_t p2 = (uint64_t)tp[0] | ((uint64_t)tp[1] << 32);
+            uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 256u;
+            if ((p2 & 15u) || p2 < 0x10000000ull || p2 >= (1ull << 47)) continue;
+            if (f->readable((const void *)(uintptr_t)p2, sz, f->user))
+                cam_watch_hit(cw, p2, sz);
+        } else {
+            if (s + 2u > 16u || !f->readable) continue;
+            uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
+            uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 512u;
+            if ((p & 15u) || p < 0x10000000ull || p >= (1ull << 47)) continue;
+            if (f->readable((const void *)(uintptr_t)p, sz, f->user))
+                cam_watch_hit(cw, p, sz);
+        }
+    }
+    if (f->watch_only && f->ncam_watch) {
+        int done = 1;
+        for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
+            uint8_t lim = f->cam_watch[w].max_alt <= PM4_CAM_ALT_MAX ? f->cam_watch[w].max_alt : PM4_CAM_ALT_MAX;
+            if (!f->cam_watch[w].found || f->cam_watch[w].nalt < lim) { done = 0; break; }
+        }
+        f->watch_done = done;
+    }
+    return 1;
+}
+
 static void cam_watch_step(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
 {
+    if (cam_watch_step_v2(f, stage, ud)) return;
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
         pm4_cam_watch_t *cw = &f->cam_watch[w];
         if (cw->stage != stage || cw->found >= 1u) continue;
@@ -1055,20 +1173,25 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
         uint32_t max_dw = readable_table_dwords(f, tb);
         if (!max_dw) continue;
         f->tables_read++;
+        uint32_t th_tb0 = f->tsharp_hits;
         for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) tsharp_match(f, tb + j, cs);
         if (cs) for (uint32_t j = 0; j + 4u <= max_dw; j += 2u) vsharp_collect(vb, &nvb, 16u, tb + j);
         if (cam) {
+            uint32_t nvsh = 0;
             for (uint32_t j = 0; j + 4u <= max_dw; j += 2u) {
                 uint64_t cb_base = 0; uint32_t cb_bytes = 0;
                 if (pm4_vsharp_cb(tb + j, &cb_base, &cb_bytes)) {
+                    nvsh++;
                     int cbi = cam_record_cb(f, cb_base, cb_bytes, PM4_CAMF_VSHARP, stage, (uint8_t)i, (uint16_t)j, zslot, ev_id);
                     cam_tbl_bind(f, p, cbi);
                 }
             }
+            if (!(p & 15u) && p >= 0x10000000ull)
             if (max_dw >= 16u) {
                 uint32_t srt_sz = max_dw * 4u;
                 if (srt_sz > 2048u) srt_sz = 2048u;
                 int srti = cam_record_cb(f, p, srt_sz, PM4_CAMF_SRT, stage, (uint8_t)i, 0xFFFFu, zslot, ev_id);
+                if (srti >= 0 && nvsh + (f->tsharp_hits - th_tb0) >= 2u) f->cam_cb[srti].flags |= PM4_CAMF_EUDTBL;
                 cam_tbl_bind(f, p, srti);
             }
         }
@@ -1084,12 +1207,15 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
             uint32_t max_dw2 = readable_table_dwords(f, tb2);
             if (!max_dw2) continue;
             f->tables_read++;
+            uint32_t th_tb2 = f->tsharp_hits;
+            uint32_t nvsh2 = 0;
             for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) tsharp_match(f, tb2 + k, cs);
             if (cs) for (uint32_t k = 0; k + 4u <= max_dw2; k += 2u) vsharp_collect(vb, &nvb, 16u, tb2 + k);
             if (cam) {
                 for (uint32_t k = 0; k + 4u <= max_dw2; k += 2u) {
                     uint64_t cb_base = 0; uint32_t cb_bytes = 0;
                     if (pm4_vsharp_cb(tb2 + k, &cb_base, &cb_bytes)) {
+                        nvsh2++;
                         int cbi = cam_record_cb(f, cb_base, cb_bytes, PM4_CAMF_VSHARP, stage, (uint8_t)i, 0xFFFEu, zslot, ev_id);
                         cam_tbl_bind(f, p, cbi);
                         cam_tbl_bind(f, p2, cbi);
@@ -1099,12 +1225,14 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
             // camtrust: the pointed-to block itself as a constant-table candidate (CUSA00207: a pointer in the EUD table
             // whose block holds the ViewProj at +0x0, 70 references a round): binding = the table dword of the pointer,
             // tbl_dw = PM4_CAM_NESTED | j (cam_watch_step reads the pointer there on the live frame)
+            if (!(p2 & 15u) && p2 >= 0x10000000ull)
             if (cam && max_dw2 >= 16u) {
                 uint32_t nsz = max_dw2 * 4u;
                 if (nsz > 1024u) nsz = 1024u;
                 int nbi = cam_record_cb(f, p2, nsz, PM4_CAMF_SRT, stage, (uint8_t)i, (uint16_t)(PM4_CAM_NESTED | j), zslot, ev_id);
                 cam_tbl_bind(f, p, nbi);
                 cam_tbl_bind(f, p2, nbi);   // CAMTRUST-b T1: a shared p2 seen again (tbl_seen) credits the block too
+                if (nbi >= 0 && nvsh2 + (f->tsharp_hits - th_tb2) >= 2u) f->cam_cb[nbi].flags |= PM4_CAMF_EUDTBL;
             }
         }
     }
@@ -1234,6 +1362,15 @@ static void on_draw(pm4_frame_t *f)
             track_alias(f, t[i].base, t[i].size);
         }
     }
+    if (f->cam_on && (f->mode & PM4_FULL) && zon && zslot < 0) {
+        // Z-prepass engines shade with Z_ENABLE=1, Z_WRITE_ENABLE=0 against DB_Z_READ_BASE / DB_Z_WRITE_BASE
+        uint32_t zr = f->ctx[CTX_DB_Z_READ_BASE] ? f->ctx[CTX_DB_Z_READ_BASE] : f->ctx[CTX_DB_Z_WRITE_BASE];
+        if (zr) zslot = cam_zslot_for(f, (uint64_t)zr << 8);
+    }
+    if (f->ncam_watch && !trk_hit && zon && f->trk_on && f->trk.written) {
+        uint32_t zr = f->ctx[CTX_DB_Z_READ_BASE] ? f->ctx[CTX_DB_Z_READ_BASE] : f->ctx[CTX_DB_Z_WRITE_BASE];
+        if (((uint64_t)zr << 8) == f->trk.addr) trk_hit = 1;
+    }
     if (f->ncam_watch && trk_hit) {
         cam_watch_step(f, 0u, f->sh + SH_USER_DATA_VS_0);
         cam_watch_step(f, 1u, f->sh + SH_USER_DATA_PS_0);
@@ -1284,6 +1421,7 @@ static void on_dispatch(pm4_frame_t *f)
         if (f->taa_in) taa_event(f, NULL, 0, 1);
         if (f->cam_on && f->tsharp_hits > th0) {
             for (uint32_t i = 0; i < f->ncam_cb; i++) {
+                if ((f->cam_cb[i].flags & PM4_CAMF_EUDTBL) || f->cam_cb[i].base < 0x10000000ull || (f->cam_cb[i].base & 15ull)) continue;
                 if (f->cam_cb[i].last_ev == ev_id && (f->cam_cb[i].flags & PM4_CAMF_CS)) {
                     f->cam_cb[i].cs_taa++;
                     f->cam_cb[i].flags |= PM4_CAMF_CSTAA;
@@ -1425,6 +1563,14 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
             uint32_t reg = h & 0xFFFFu;
             if (reg >= 0xA000u && reg < 0xA400u) set_regs(f->ctx, reg - 0xA000u, b, nb);
             else if (reg >= 0x2C00u && reg < 0x3000u) set_regs(f->sh, reg - 0x2C00u, b, nb);
+            continue;
+        }
+        if (PKT_OP(h) == 0x60u && (f->cam_on || f->ncam_watch)) {   // IT_LOAD_CONTEXT_REG (0x60)
+            on_load_regs(f, f->ctx, b, nb, 0);
+            continue;
+        }
+        if (PKT_OP(h) == 0x61u && (f->cam_on || f->ncam_watch)) {   // IT_LOAD_SH_REG_INDEX (0x61): GNM loads VS/PS user SGPRs via 0x61!
+            on_load_regs(f, f->sh, b, nb, 1);
             continue;
         }
         switch (PKT_OP(h)) {
@@ -2205,6 +2351,8 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         int part_ok = !mainz_ok && main_zdraws > 0u && c.zdraws * 5u > main_zdraws;
         // CAMLIVE: geometry passes split across >= 3 shader layouts (CUSA05571 vs:4 256B = 14..18 %, CUSA00207 vs:2 SRT = 14 %)
         if (!mainz_ok && !part_ok && main_zdraws > 0u && c.zdraws >= 16u && c.zdraws * 10u >= main_zdraws) part_ok = 1;
+        // CAMLIVE2: V# camera CBs on multi-layout engines down to 5% of main-Z draws (CUSA00207 vs:4 416B V# = 34/619 = 5.5 %)
+        if (!mainz_ok && !part_ok && main_zdraws > 0u && c.zdraws >= 16u && (c.flags & PM4_CAMF_VSHARP) && c.zdraws * 20u >= main_zdraws) part_ok = 1;
         int cs_ok = (c.cs_taa > 0u) || (c.cs_disps > 0u && (c.flags & PM4_CAMF_VSHARP));
         if (!mainz_ok && !part_ok && !cs_ok) continue;
 
@@ -2221,6 +2369,7 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         if (c.flags & PM4_CAMF_VSHARP) sc += 30;
         if (c.bytes >= 128u && c.bytes <= 1024u) sc += 10;
         if (c.flags & PM4_CAMF_RING) sc -= 10;   // CAMFIX: a stable-address CB wins a tie (per-object decoys are rings)
+        if (c.flags & PM4_CAMF_EUDTBL) sc -= 45; // CAMLIVE2: descriptor table full of V#/T#s ranks below V# camera CBs
         c.score = sc;
         f->cam_cb[nkeep++] = c;
     }
