@@ -133,8 +133,14 @@ def title_lines(title: str, t: dict) -> list:
                     todo.append(f"velocity {c['addr']} {c['fmt']} {c['w']}x{c['h']} is ~0 while the camera moves: not a motion "
                                 f"target (or cleared before the end of the frame)")
                 if c["kind"] == "vel_bf16" and c.get("nonzero", 0) > 0.2:
-                    todo.append(f"32_32 {c['addr']} {c['w']}x{c['h']} carries motion (p95 {c.get('mag_p95', 0):.3g}): "
-                                f"allow 32_32 in the candidate format filter and fit its decode")
+                    f32 = fits.get(c["addr"])
+                    if f32 and f32["ok"]:
+                        todo.append(f"32_32 {c['addr']} {c['w']}x{c['h']} fits the colour motion (decode {f32['decode']}): "
+                                    f"a real vector target, allow it in the candidate format filter")
+                    else:
+                        todo.append(f"32_32 {c['addr']} {c['w']}x{c['h']} is non-zero (p95 {c.get('mag_p95', 0):.3g}) but "
+                                    f"no decode fits the colour motion: likely not vectors (a Hi-Z depth pyramid looks "
+                                    f"like this); compare its PNG with the depth previews")
             if len(dz) >= 2:
                 ch = [c for c in dz if c.get("chosen")]
                 ot = [c for c in dz if not c.get("chosen")]
