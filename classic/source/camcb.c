@@ -288,8 +288,14 @@ static int cam_check_matrix(const double m[16], uint32_t off_dw, uint8_t layout,
     return 1;
 }
 
+static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, double vp[16]);
 int cam_extract_vp_at(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, cam_vp_t *out)
 {
+    if (words && (layout & CAM_LAYOUT_SPLIT)) {   // camsplit: WorldViewProj * World^-1
+        double vp[16];
+        if (!cam_split_vp(words, ndw, off_dw, layout, vp)) return 0;
+        return cam_check_matrix(vp, off_dw, layout, out);
+    }
     if (!words || off_dw + 16u > ndw || layout > CAM_LAYOUT_COL) return 0;
     double m[16];
     if (layout == CAM_LAYOUT_ROW) {
@@ -843,6 +849,7 @@ const char *cam_zmode_name(uint8_t zmode)
 
 const char *cam_layout_name(uint8_t layout)
 {
+    if (layout & CAM_LAYOUT_SPLIT) return (layout & CAM_LAYOUT_SPLIT_COL) ? "splitc" : "splitr";
     return layout == CAM_LAYOUT_COL ? "col" : "row";
 }
 
@@ -864,6 +871,7 @@ const char *cam_kind_name(uint8_t kind)
 int cam_cache_format(const cam_cache_ent_t *e, char *buf, size_t cap)
 {
     if (!e || !e->ok || !buf || cap < 96u) return 0;
+    if (e->layout & CAM_LAYOUT_SPLIT) return 0;   // camsplit: a per-object buffer is found again each session
     if (e->bytes < 64u || e->bytes > 4096u || e->addr < 0x100000ull || e->addr >= (1ull << 47)) return 0;
     if (e->off_dw + 16u > e->bytes / 4u) return 0;
     int n = snprintf(buf, cap,
@@ -1076,4 +1084,81 @@ int cam_refind(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t n
     *off_dw = hits[best].off_dw;
     *layout = hits[best].layout;
     return 1;
+}
+
+// ---- camsplit -------------------------------------------------------------------------------------------------------
+static void cam_read16(const uint32_t *w, uint32_t off, int col, double m[16])
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            m[r * 4 + c] = (double)cam_u2f(w[off + (uint32_t)(col ? c * 4 + r : r * 4 + c)]);
+}
+
+// affine World (last row 0 0 0 1, invertible 3x3) -> its inverse
+static int cam_affine_inv(const double w[16], double o[16])
+{
+    for (int i = 0; i < 16; i++) if (!cam_isfinite_d(w[i])) return 0;
+    if (cam_fabs(w[12]) > 1e-5 || cam_fabs(w[13]) > 1e-5 || cam_fabs(w[14]) > 1e-5 || cam_fabs(w[15] - 1.0) > 1e-5) return 0;
+    double a = w[0], b = w[1], c = w[2], d = w[4], e = w[5], f = w[6], g = w[8], h = w[9], k = w[10];
+    double det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
+    if (!(cam_fabs(det) > 1e-9)) return 0;
+    double id = 1.0 / det;
+    double r[9] = { (e * k - f * h) * id, (c * h - b * k) * id, (b * f - c * e) * id,
+                    (f * g - d * k) * id, (a * k - c * g) * id, (c * d - a * f) * id,
+                    (d * h - e * g) * id, (b * g - a * h) * id, (a * e - b * d) * id };
+    // identity World: nothing to derive (the matrix is a plain ViewProj or a projection)
+    if (cam_fabs(a - 1.0) < 1e-6 && cam_fabs(e - 1.0) < 1e-6 && cam_fabs(k - 1.0) < 1e-6 && cam_fabs(b) < 1e-6 &&
+        cam_fabs(c) < 1e-6 && cam_fabs(d) < 1e-6 && cam_fabs(f) < 1e-6 && cam_fabs(g) < 1e-6 && cam_fabs(h) < 1e-6)
+        return 0;
+    for (int i = 0; i < 3; i++) {
+        o[i * 4 + 0] = r[i * 3 + 0]; o[i * 4 + 1] = r[i * 3 + 1]; o[i * 4 + 2] = r[i * 3 + 2];
+        o[i * 4 + 3] = -(r[i * 3 + 0] * w[3] + r[i * 3 + 1] * w[7] + r[i * 3 + 2] * w[11]);
+    }
+    o[12] = o[13] = o[14] = 0.0; o[15] = 1.0;
+    return 1;
+}
+
+static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, double vp[16])
+{
+    int k = CAM_SPLIT_K(layout), col = (layout & CAM_LAYOUT_SPLIT_COL) ? 1 : 0;
+    if (!k) return 0;
+    int64_t woff = (int64_t)off_dw + 4 * (int64_t)k;
+    if (off_dw + 16u > ndw || woff < 0 || (uint64_t)woff + 16u > ndw) return 0;
+    double m[16], w[16], wi[16];
+    cam_read16(words, off_dw, col, m);
+    cam_read16(words, (uint32_t)woff, col, w);
+    if (!cam_affine_inv(w, wi)) return 0;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            double s = 0.0;
+            for (int q = 0; q < 4; q++) s += m[r * 4 + q] * wi[q * 4 + c];
+            vp[r * 4 + c] = s;
+        }
+    return 1;
+}
+
+int cam_detect_vp_split(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out)
+{
+    if (!words || ndw < 32u || !out || max_out <= 0) return 0;
+    int n = 0;
+    for (int col = 0; col <= 1 && n < max_out; col++) {
+        for (uint32_t i = 0; i + 16u <= ndw && n < max_out; i += 4u) {
+            // a projective row (w = f . x + t): row 3 of a WorldViewProj, any scale, not affine
+            double m[16];
+            cam_read16(words, i, col, m);
+            double s2 = m[12] * m[12] + m[13] * m[13] + m[14] * m[14];
+            if (!(s2 > 1e-6 && s2 < 1e6)) continue;
+            for (int k = -31; k <= 31 && n < max_out; k++) {
+                if (!k) continue;
+                uint8_t lay = (uint8_t)(CAM_LAYOUT_SPLIT | (col ? CAM_LAYOUT_SPLIT_COL : 0u) | ((uint32_t)k & 0x3Fu));
+                double vp[16];
+                if (!cam_split_vp(words, ndw, i, lay, vp)) continue;
+                cam_vp_t v;
+                if (!cam_check_matrix(vp, i, lay, &v) || v.cam_rel) continue;
+                out[n++] = v;
+                break;
+            }
+        }
+    }
+    return n;
 }

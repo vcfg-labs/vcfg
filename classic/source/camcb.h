@@ -11,6 +11,12 @@ enum {
     CAM_MODE_SHADOW = 1,   // Stage 1: observation only, displayed image is NEVER modified
 };
 
+// camsplit: a per-object constant buffer (CUSA00411: World +0x0, WorldView +0x40, WorldViewProj +0x80, column-major)
+// has no ViewProj, but ViewProj = WorldViewProj * World^-1. A split layout byte: CAM_LAYOUT_SPLIT | column-major bit |
+// k (signed 6 bits): the WorldViewProj at off_dw, the affine World at off_dw + 4 k dwords, both in the same layout.
+#define CAM_LAYOUT_SPLIT     0x80u
+#define CAM_LAYOUT_SPLIT_COL 0x40u
+#define CAM_SPLIT_K(l)       ((int)((l) & 0x3Fu) - (((l) & 0x20u) ? 64 : 0))
 enum {
     CAM_LAYOUT_ROW = 0,    // M[r][c] stored at words[off + 4*r + c]
     CAM_LAYOUT_COL = 1,    // M[r][c] stored transposed at words[off + 4*c + r]
@@ -214,3 +220,12 @@ int      cam_pick_hit(const cam_vp_t *hits, int n, int z_rev);
 // camera-relative when a world one exists. 1 + *off_dw / *layout, else 0.
 int      cam_refind(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t ndw1, double fx, double fy,
                     uint8_t zmode, uint32_t *off_dw, uint8_t *layout);
+
+// ---- camsplit (CAMSPLIT_OPUS.md) --------------------------------------------------------------------------------------
+// ViewProj hits derived as WorldViewProj * World^-1 inside one buffer (layout = CAM_LAYOUT_SPLIT | ...): a projective
+// matrix with an affine, non-identity World within +-31 x 4 dwords whose product passes every ViewProj check and is not
+// camera-relative. A rigid object's WorldViewProj also passes cam_detect_vp (as an object-relative 'camera': the
+// CUSA00411 trap), so gvcam prefers these hits when there are any. A per-view buffer (View next to ViewProj) gives
+// the projection alone (camera-relative): refused, so single-ViewProj buffers give 0 hits. cam_extract_vp_at reads
+// split layouts too. Returns the number of hits (0..max_out).
+int cam_detect_vp_split(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out);

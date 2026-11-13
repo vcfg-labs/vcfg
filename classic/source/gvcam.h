@@ -25,6 +25,11 @@
 #define GVCAM_UNMAP_DELAY 4u         // minimum completed flips after the last GPU-retired fragment before munmap
 #define GVCAM_CPU_MAX_BYTES 8192u    // max cumulative synchronous CPU CB copy per frame in cached WB_ONION memory
 
+// camsplit: gv.c turns the derived ViewProj on with cam_mv (GVCAM_SPLIT_ON() = g_cammv); host harnesses: off
+#ifndef GVCAM_SPLIT_ON
+#define GVCAM_SPLIT_ON() 0
+#endif
+
 typedef struct {
     int      used, dead, seeded;
     uint64_t base;
@@ -137,6 +142,7 @@ static struct {
     int        said_final;
     cam_ban_t  ban;                  // camtrust: empty checks per binding across pool evictions
     uint32_t   moved, banned_skips;
+    uint32_t   split_found;          // camsplit: ViewProj derived from a per-object buffer
 } GCAM;
 
 static void gvcam_say(const char *s)
@@ -657,7 +663,15 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
             int32_t pd = pl->prev_dw[w];
             int has_pair = (pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= cb_ndw);
             uint32_t need_b = has_pair ? 128u : 64u;
+            // camsplit: a derived ViewProj (WorldViewProj * World^-1) also needs the World block of this buffer
+            int sci = pl->watch_idx[w];
+            uint8_t slay = (sci >= 0 && sci < GVCAM_MAX_CAND) ? GCAM.cand[sci].layout : 0u;
+            int64_t swd = (slay & CAM_LAYOUT_SPLIT) ? (int64_t)od + 4 * (int64_t)CAM_SPLIT_K(slay) : -1;
+            int has_w = swd >= 0 && (uint64_t)swd + 16u <= cb_ndw;
+            if ((slay & CAM_LAYOUT_SPLIT) && !has_w) continue;
+            if (has_w) need_b += 64u;
             if (cpu_used + need_b > GVCAM_CPU_MAX_BYTES) continue;
+            if (has_w && !mem_ok((uintptr_t)(va + (uint64_t)swd * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION)) continue;
             if (!mem_ok((uintptr_t)(va + (uint64_t)od * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION)) continue;
             if (has_pair && !mem_ok((uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION))
                 continue;
@@ -673,6 +687,10 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
                 memcpy(dst + (uint32_t)pd * 4u, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
             }
             memcpy(dst + od * 4u, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
+            if (has_w) {
+                memcpy(dst + (uint64_t)swd * 4u, (const void *)(uintptr_t)(va + (uint64_t)swd * 4ull), 64u);
+                if ((uint32_t)swd + 16u > end_dw) end_dw = (uint32_t)swd + 16u;
+            }
             GCAM.slot_cpu_bytes[bank][s][w] = end_dw * 4u;
             GCAM.slot_cpu_copied[bank][s][w] = need_b;
             GCAM.slot_cpu_mask[bank][s] |= 1u << w;
@@ -1044,6 +1062,11 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                     ndw1 = gndw1;
                 }
             }
+            if (GVCAM_SPLIT_ON()) {   // camsplit: per-object buffer, ViewProj = WorldViewProj * World^-1 (preferred)
+                cam_vp_t sh[CAM_MAX_HITS];
+                int ns = cam_detect_vp_split(w1, ndw1, sh, CAM_MAX_HITS);
+                if (ns > 0) { memcpy(hits, sh, (size_t)ns * sizeof(sh[0])); nh = ns; GCAM.split_found++; }
+            }
             if (nh <= 0) {
                 if (!use_gpu && !c->prefer_gpu) {
                     c->prefer_gpu = 1u;
@@ -1099,7 +1122,8 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
             // camtrust: the matrix moved inside a per-draw / per-shader buffer: same intrinsics elsewhere in both copies
             uint32_t moff = 0;
             uint8_t mlay = 0;
-            if (c->fx > 0.f && cam_refind(w0, ndw0, w1, ndw1, c->fx, c->fy, c->zmode, &moff, &mlay)) {
+            if (c->fx > 0.f && !(c->layout & CAM_LAYOUT_SPLIT) &&
+                cam_refind(w0, ndw0, w1, ndw1, c->fx, c->fy, c->zmode, &moff, &mlay)) {
                 gvcam_moved(c, moff, mlay);
                 need_rebuild = 1;
             }
