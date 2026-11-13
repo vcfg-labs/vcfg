@@ -197,7 +197,7 @@ enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3,
 // The reads are what the tables hold, not what the shader samples: the confirm-by-content still decides.
 #define PM4_MAX_TAA    8u     // signature events kept per scan frame (distinct velocity / history pairs)
 #define PM4_TAA_EVT    12u    // screen-size T#s remembered per event
-#define PM4_TAA_TBL_MAX 192u  // taa2 (review T1): new descriptor tables the detector reads per walk (piece)
+#define PM4_TAA_TBL_MAX 768u   // taa2-b: tables (with nested) the detector reads per walk piece; frames seen: 330..714
 typedef struct { uint64_t base; uint16_t dfmt, nfmt, w, h; } pm4_taa_tex_t;
 typedef struct {
     uint64_t vel, depth, cur;   // velocity T# (2-channel float), depth T#, a colour read already written this frame

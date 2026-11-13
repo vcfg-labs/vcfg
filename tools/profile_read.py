@@ -380,7 +380,7 @@ TAA_PRINT_C = r"""
 static void taa_print(pm4_frame_t *f)
 {
     int b = pm4_taa_finalize(f);
-    printf("TAA records %u (dropped %u), confirmed best %d, depth pyramid 32_32 levels %u\n", f->ntaa, f->taa_drop, b, f->ntaa_pyr);
+    printf("TAA records %u (dropped %u), confirmed best %d, depth pyramid 32_32 levels %u, detector tables read %u\n", f->ntaa, f->taa_drop, b, f->ntaa_pyr, f->taa_tbl_miss);
     for (uint32_t i = 0; i < f->ntaa_src; i++)
         printf("  velocity producer: %010llx made from %010llx\n", (unsigned long long)f->taa_src[i][0],
                (unsigned long long)f->taa_src[i][1]);
