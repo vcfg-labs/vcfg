@@ -129,6 +129,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type));
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
 // flip hooks, before gv_frame_end: the flipped display index, scanout pitch / tile index / data format, GPU ticks per ms
 void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms);
+void gv_note_flip_dt(uint64_t t_now);
 // both submit hooks: walk the game's entries and possibly insert our fragments. Returns the new entry count
 // (arrays od/os/oc/ocs filled, max GV_MAXE) or 0 = pass the game's arrays unchanged.
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,

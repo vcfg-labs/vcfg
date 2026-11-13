@@ -319,7 +319,7 @@ static const char *late_op_name(uint32_t op)
     case 0x43: return "SURFACE_SYNC"; case 0x46: return "EVENT_WRITE"; case 0x47: return "EVENT_WRITE_EOP";
     case 0x48: return "EVENT_WRITE_EOS"; case 0x49: return "RELEASE_MEM"; case 0x50: return "DMA_DATA";
     case 0x58: return "ACQUIRE_MEM"; case 0x59: return "REWIND"; case 0x5F: return "LOAD_SH_REG";
-    case 0x60: return "LOAD_CONFIG_REG"; case 0x61: return "LOAD_CONTEXT_REG"; case 0x68: return "SET_CONFIG_REG";
+    case 0x60: return "LOAD_CONFIG_REG"; case 0x61: return "LOAD_CONTEXT_REG"; case 0x63: return "LOAD_SH_REG_INDEX"; case 0x68: return "SET_CONFIG_REG";
     case 0x69: return "SET_CONTEXT_REG"; case 0x73: return "SET_CONTEXT_REG_INDIRECT"; case 0x76: return "SET_SH_REG";
     case 0x77: return "SET_SH_REG_OFFSET"; case 0x79: return "SET_UCONFIG_REG"; case 0x83: return "INCREMENT_DE_COUNTER";
     case 0x84: return "WAIT_ON_CE_COUNTER"; case 0x86: return "WAIT_ON_DE_COUNTER_DIFF"; case 0x9C: return "DRAW_INDIRECT_COUNT_MULTI";
@@ -767,7 +767,10 @@ static struct { uint64_t base; uint32_t num, w, h; int score, unk; uint32_t trie
 static uint32_t g_sum_n = 0;
 static volatile int g_sum_found_req = 0;                   // gvc_confirm: the velocity target was confirmed (FOUND)
 static uint32_t g_zero_cand_scans = 0;                     // consecutive complete game scans with 0 16_16 candidates
-static volatile uint32_t g_verdict_req = 0;                // early checkpoint flush: 1 V+Z, 2 3x0-cand, 4 give-up
+static uint32_t g_zero_cand_gp = 0;                        // CAMLIVE2-b: 0-cand game scans after proven gameplay depth
+static int g_zero_slow = 0;                                // g_search_slow came from 3x0-cand (cleared on gameplay entry)
+static uint64_t g_zero_slow_z = 0;                         // depth address when g_zero_slow armed
+static volatile uint32_t g_verdict_req = 0;                // early checkpoint flush: 1 V+Z, 2 3x0-cand, 4 give-up, 8 slow
 static int gvc_has_v(void);
 #define MVW_N 8
 static struct { uint64_t base; int hyp; } g_mvw[MVW_N];   // IO thread: current decode per address
@@ -1090,17 +1093,22 @@ void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz)
     __atomic_add_fetch(&g_ps_dw[kind], dw, __ATOMIC_RELAXED);
 }
 
+void gv_note_flip_dt(uint64_t t_now)
+{
+    if (!g_probe || !t_now) return;
+    uint64_t prev = __atomic_exchange_n(&g_flip_t_prev, t_now, __ATOMIC_RELAXED);
+    if (prev && t_now > prev) {
+        uint64_t dt = t_now - prev;
+        if (dt <= 250000ull) __atomic_store_n(&g_flip_dt_us, (uint32_t)dt, __ATOMIC_RELAXED);
+    }
+}
+
 void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms)
 {
     if (!g_probe) return;
     g_pd_flip_idx = index; g_pd_dpitch = pitch; g_pd_dtile = tile; g_pd_dfmt = dfmt;
     if (ticks_per_ms) g_pd_rate = ticks_per_ms;
-    uint64_t t_now = sceKernelGetProcessTime();
-    if (g_flip_t_prev && t_now > g_flip_t_prev) {
-        uint64_t dt = t_now - g_flip_t_prev;
-        if (dt <= 250000ull) __atomic_store_n(&g_flip_dt_us, (uint32_t)dt, __ATOMIC_RELAXED);
-    }
-    g_flip_t_prev = t_now;
+    gv_note_flip_dt(sceKernelGetProcessTime());
     if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     __atomic_add_fetch(&g_ps_frames, 1u, __ATOMIC_RELAXED);
 }
@@ -1371,6 +1379,7 @@ static int scan_load(void)
 static void gvs_init_walk(int notify)
 {
     g_zero_cand_scans = 0;
+    g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0;
     g_verdict_req = 0;
     if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
         g_gvwc.walk_ms = GVS_WALK_MS;
@@ -3280,9 +3289,24 @@ static void probe_scan(void)
         if (g_mvc_n == 0 && g_sum_cmax == 0 && !V.ok && !gvc_has_v()) {
             if (++g_zero_cand_scans == 3u && !(g_sum_said & 11))
                 __atomic_or_fetch(&g_verdict_req, 2u, __ATOMIC_ACQ_REL);
+            int gp_ok = !g_zfg || (ZP.ok && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ZP.addr == Z.addr && !z_stale_now());
+            if (gp_ok) {
+                if (++g_zero_cand_gp == 3u)
+                    __atomic_or_fetch(&g_verdict_req, 8u, __ATOMIC_ACQ_REL);
+            } else {
+                g_zero_cand_gp = 0;
+            }
         } else {
             g_zero_cand_scans = 0;
+            g_zero_cand_gp = 0;
         }
+    }
+    if (g_zero_slow && g_mvc_n > 0) {
+        g_zero_slow = 0; g_zero_cand_gp = 0;
+        while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+        __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);
+        if (g_mvsearch && !g_scan_only) pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+        __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     }
     if (g_gvwide) mvw_scan_log(f);
     if (!g_cam_only_scan && f->draws >= GVW_GAME_DRAWS) {   // profile: gameplay seen; candidate targets (16_16 / full-size depth) to sample
@@ -3364,6 +3388,13 @@ static void probe_scan(void)
             __atomic_store_n(&Z.ok, ok, __ATOMIC_RELEASE);
             z_write_end(zg);
             Z.found++;
+            if (g_zero_slow && ok && z->base != g_zero_slow_z) {
+                g_zero_slow = 0; g_zero_cand_gp = 0;
+                while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+                __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);
+                if (g_mvsearch && !g_scan_only) pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+                __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+            }
         }
         __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
         if (ok) { ZC.d = S.zcap; ZC.addr = z->base; ZC.w = z->w; ZC.h = z->h; ZC.zrev = S.zrev; ZC.scan = P.scans; ZC.ok = 1; }
@@ -4418,6 +4449,7 @@ static void searchmode_set_locked(int locked)
         while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
         __atomic_store_n(&g_search_locked, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);   // R7: a new search after a later loss is fast again
+        g_zero_slow = 0; g_zero_cand_gp = 0; g_zero_slow_z = 0;
         g_slow_cpu_us = 0; g_slow_act_us = 0;
         g_slow_walk_seen = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
         if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
@@ -4959,6 +4991,7 @@ static void gvs_slow_tick(uint64_t now)
     if (!count) return;
     int cpu = g_slow_cpu_us >= (uint64_t)g_scan_cpu_ms * 1000u;
     if (!cpu && g_slow_act_us < (uint64_t)g_scan_min * 60000000u) return;
+    g_zero_slow = 0;
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
     if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
@@ -5013,14 +5046,21 @@ static void gvs_tick(uint64_t now)
         gvs_cost(now);
         gvs_cands();
         gvs_verdict_flush("ZERO_CAND_3SCANS", vd);
-        if (g_mvsearch && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) && !V.ok && !g_mv_npin && !g_taa_found) {
-            while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-            __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
-            if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
-            pm4_resume_policy(&R.rs, g_gvscan ? GVS_PIECES : PM4_RS_PIECES, g_gvscan ? GVS_GAP : PM4_RS_GAP);
-            __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
-            P.t_scan = now;
-        }
+    }
+    if ((vreq & 8u) && g_mvsearch && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) && !V.ok && !g_mv_npin && !g_taa_found) {
+        int cam_on = 0;
+#ifdef GVCAM_MAX_CAND
+        cam_on = cam_searching_now();
+#endif
+        g_zero_slow = 1;
+        g_zero_slow_z = Z.addr;
+        while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+        __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
+        if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+        pm4_resume_policy(&R.rs, cam_on ? PM4_RS_PIECES_MAX : (g_gvscan ? GVS_PIECES : PM4_RS_PIECES),
+                          cam_on ? 3u : (g_gvscan ? GVS_GAP : PM4_RS_GAP));
+        __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+        P.t_scan = now;
     }
     const char *why = NULL;
     char wb[96];
@@ -5269,7 +5309,7 @@ void gv_scan_only_start(void)
     memset(&P, 0, sizeof(P));
     S.st = ST_OFF;
     g_gvc_game_n = 0; g_sum_cmax = 0; g_sum_said = 0; g_scan_walk_us = 0;
-    g_zero_cand_scans = 0; g_verdict_req = 0;
+    g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_verdict_req = 0;
     taa_reset();
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
     g_mvfg = 0; g_gvwide_fg = 0; g_zfg = 0;
@@ -5331,7 +5371,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_mvc_n = 0;
     g_sum_n = 0; memset(g_sum, 0, sizeof(g_sum));
     g_sum_cmax = 0; g_sum_said = 0; g_sum_found_req = 0;
-    g_verdict_req = 0; g_zero_cand_scans = 0; g_gvc_game_n = 0;
+    g_verdict_req = 0; g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_gvc_game_n = 0;
     g_scan_walk_us = 0; g_scan_act_us = 0; g_scan_t_last = 0; g_scan_t_status = 0;
     g_scan_cpu_us = 0; g_scan_walk_seen = 0; g_sum_t_game0 = 0; g_sum_t_trust = 0;
     g_scan_min = 8u; g_scan_cpu_ms = 15000u;

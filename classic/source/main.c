@@ -7220,6 +7220,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         g_vo_last_submit_enter_t = vo_t_hib;
         lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
         int32_t vr_hib = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+        gv_note_flip_dt(t_hook_in);
         if (!gv_search_locked()) prof_flip();
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr_hib;
@@ -7421,6 +7422,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 } else if (second_flip) {
                     g_rel_t = sceKernelGetProcessTime();
                 }
+                gv_note_flip_dt(t_hook_in);
                 gv_frame_end();
                 if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
                 return vr1;
@@ -7432,6 +7434,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     g_vo_last_submit_enter_t = vo_t_fb;
     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_fb, 0ull);
     int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+    gv_note_flip_dt(t_hook_in);
     if (!gv_search_locked()) prof_flip();
     if (gv_scan_only_on()) gv_scan_only_flip();
     gv_cam_mv_flip();   // CAMNET-b Z2: no gv_frame_end on this path

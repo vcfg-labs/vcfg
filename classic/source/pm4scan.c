@@ -16,6 +16,7 @@ enum {
     OP_INDIRECT_BUFFER_CONST = 0x33, OP_DRAW_INDEX_OFFSET_2 = 0x35, OP_DRAW_INDEX_INDIRECT_MULTI = 0x38,
     OP_INDIRECT_BUFFER = 0x3F, OP_DMA_DATA = 0x50, OP_LOAD_SH_REG = 0x5F, OP_LOAD_CONFIG_REG = 0x60,
     OP_LOAD_CONTEXT_REG = 0x61, OP_SET_CONTEXT_REG = 0x69, OP_SET_CONTEXT_REG_INDIRECT = 0x73, OP_SET_SH_REG = 0x76,
+    OP_LOAD_SH_REG_INDEX = 0x63,
     OP_DRAW_INDIRECT_COUNT_MULTI = 0x9C, OP_DRAW_INDEX_INDIRECT_COUNT_MULTI = 0x9D,
 };
 // GNM driver payloads in NOP packets (shadPS4 PM4CmdNop::PayloadType)
@@ -1478,6 +1479,36 @@ static void on_load_regs(pm4_frame_t *f, uint32_t *regs, const uint32_t *b, uint
     }
 }
 
+static void on_load_sh_index(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
+{
+    f->loads++;
+    // AMD CIK PM4 0x63 = LOAD_SH_REG_INDEX: b[0]&1 INDEX (1 = SH_REG_BASE indirect -> unshadowed),
+    // b[2] bit 31 DATA_FORMAT (1 = OFFSET contiguous at base, 0 = OFFSET_AND_SIZE at base + off*4)
+    if (nb < 4 || !f->readable || (b[0] & 1u)) return;
+    uint64_t base = (uint64_t)(b[0] & ~3u) | ((uint64_t)(b[1] & 0xFFFFu) << 32);
+    if ((base & 3u) || base < 0x100000ull || base >= (1ull << 47)) return;
+    uint32_t df = b[2] >> 31;
+    if (df) {
+        uint32_t off = b[2] & 0xFFFFu, cnt = b[3] & 0x3FFFu;
+        if (!cnt || cnt > 0x400u || off + cnt > 0x400u) return;
+        const uint32_t *src = (const uint32_t *)(uintptr_t)base;
+        if (!f->readable(src, (size_t)cnt * 4u, f->user)) return;
+        set_regs(f->sh, off, src, cnt);
+        for (int i = 0; i < PM4_NCS; i++)
+            if (pm4_cs_reg_idx[i] >= off && pm4_cs_reg_idx[i] < off + cnt) f->cs_seen |= 1u << i;
+        return;
+    }
+    for (uint32_t k = 2; k + 1 < nb; k += 2) {
+        uint32_t off = b[k] & 0xFFFFu, cnt = b[k + 1] & 0x3FFFu;
+        if (!cnt || cnt > 0x400u || off + cnt > 0x400u) continue;
+        const uint32_t *src = (const uint32_t *)(uintptr_t)(base + (uint64_t)off * 4u);
+        if (!f->readable(src, (size_t)cnt * 4u, f->user)) continue;
+        set_regs(f->sh, off, src, cnt);
+        for (int i = 0; i < PM4_NCS; i++)
+            if (pm4_cs_reg_idx[i] >= off && pm4_cs_reg_idx[i] < off + cnt) f->cs_seen |= 1u << i;
+    }
+}
+
 static void on_marker(pm4_frame_t *f, const uint32_t *b, uint32_t nb, int color)
 {
     if (!(f->mode & PM4_FULL) || f->nmark >= PM4_MAX_MARK) return;
@@ -1565,14 +1596,6 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
             else if (reg >= 0x2C00u && reg < 0x3000u) set_regs(f->sh, reg - 0x2C00u, b, nb);
             continue;
         }
-        if (PKT_OP(h) == 0x60u && (f->cam_on || f->ncam_watch)) {   // IT_LOAD_CONTEXT_REG (0x60)
-            on_load_regs(f, f->ctx, b, nb, 0);
-            continue;
-        }
-        if (PKT_OP(h) == 0x61u && (f->cam_on || f->ncam_watch)) {   // IT_LOAD_SH_REG_INDEX (0x61): GNM loads VS/PS user SGPRs via 0x61!
-            on_load_regs(f, f->sh, b, nb, 1);
-            continue;
-        }
         switch (PKT_OP(h)) {
         case OP_SET_CONTEXT_REG:
             if (nb >= 2) set_regs(f->ctx, b[0] & 0xFFFFu, b + 1, nb - 1);
@@ -1602,6 +1625,9 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
             break;
         case OP_LOAD_SH_REG:
             on_load_regs(f, f->sh, b, nb, 1);
+            break;
+        case OP_LOAD_SH_REG_INDEX:
+            on_load_sh_index(f, b, nb);
             break;
         case OP_LOAD_CONFIG_REG: case OP_SET_CONTEXT_REG_INDIRECT:
             f->loads++;                    // state loaded from memory: our shadow may be wrong (logged)

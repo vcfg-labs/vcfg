@@ -419,7 +419,7 @@ static void gvcam_note_empty(gvcam_cand_t *c)
 static void gvcam_moved(gvcam_cand_t *c, uint32_t off_dw, uint8_t layout)
 {
     if (c->off_dw != off_dw || c->layout != layout) {
-        if (!c->tr.trusted) { c->tr.good = 0; c->tr.bad = 0; }
+        if (!c->tr.trusted) { c->tr.good = 0; c->tr.bad = 0; c->resets = 0; }
         c->off_dw = off_dw;
         c->layout = layout;
     }
@@ -575,7 +575,16 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
         }
         if (ranked && !open) {
             cam_ban_clear(&GCAM.ban);
+            for (int k = 0; k < GCAM.ncand; k++) if (GCAM.cand[k].used) GCAM.cand[k].vp_empty = 0;
             gvcam_say("GVCAM every ranked binding failed >= 4 checks: ban list cleared, all are watched again");
+        }
+        for (int k = 0; k < GCAM.ncand; k++) {
+            gvcam_cand_t *ck = &GCAM.cand[k];
+            if (ck->used && ck->dead &&
+                !cam_ban_is(&GCAM.ban, cam_bind_key(ck->stage, ck->kind, ck->ud_slot, ck->tbl_dw, ck->bytes))) {
+                ck->dead = 0; ck->vp_empty = 0; ck->unseen = 0; ck->resets = 0; ck->prefer_gpu = 0;
+                if (!ck->tr.trusted) memset(&ck->tr, 0, sizeof(ck->tr));
+            }
         }
     }
     for (uint32_t i = 0; i < f->ncam_cb; i++) {
@@ -616,11 +625,16 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
             GCAM.cand[idx].base = sc->base;
             added++;
         } else {
-            if (GCAM.cand[idx].base == sc->base) {
-                if (GCAM.cand[idx].same_va_n < 16u) GCAM.cand[idx].same_va_n++;
+            gvcam_cand_t *ce = &GCAM.cand[idx];
+            if (ce->dead) {
+                ce->dead = 0; ce->vp_empty = 0; ce->unseen = 0; ce->resets = 0; ce->prefer_gpu = 0;
+                if (!ce->tr.trusted) memset(&ce->tr, 0, sizeof(ce->tr));
+            }
+            if (ce->base == sc->base) {
+                if (ce->same_va_n < 16u) ce->same_va_n++;
             } else {
-                GCAM.cand[idx].base = sc->base;
-                GCAM.cand[idx].same_va_n = 0;
+                ce->base = sc->base;
+                ce->same_va_n = 0;
             }
         }
         gvcam_cand_t *c = &GCAM.cand[idx];
@@ -1156,6 +1170,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
             c->vp_known = 1u;
             c->vp_empty = 0;
             c->vp_miss = 0;
+            c->resets = 0;
             c->off_dw = cdw;
             c->prev_dw = pdw;
             c->layout = hits[best].layout;
@@ -1224,6 +1239,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                       gw, gh, g_dw, g_dh, NULL, NULL, &ev);
         int was_trusted = c->tr.trusted;
         int step = cam_trust_step(&c->tr, &ev);
+        if (step > 0) c->resets = 0;
 
         if (ev.informative && (!was_trusted || step < 0 || (c->tr.checks % 30u) == 0u)) {
             char t[300];
