@@ -727,6 +727,7 @@ static int gv_mvfg_check_wide(const float *st) {
     return m < 8u && d >= 40u;
 }
 static void gv_mvfg_wide_note(uint32_t g, uint32_t n, uint32_t b) { (void)g; (void)n; (void)b; wide_notes++; }
+static void gv_zfg_stale(uint32_t gen, int on) { (void)gen; (void)on; }   /* DEPTHFIX-b (night8) */
 #include "canvas_live.h"
 #define CHECK(x) do { if (!(x)) { printf("canvas gv_wide check line %d failed\n",__LINE__); return __LINE__; } } while (0)
 static size_t cv_pool_need(void) { return CV_POOL_BYTES; }

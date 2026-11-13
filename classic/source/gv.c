@@ -5020,7 +5020,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     g_mvw_dec[0] = dec->ax; g_mvw_dec[1] = dec->ay; g_mvw_dec[2] = dec->bx; g_mvw_dec[3] = dec->by;
 #if GV_FIT
     g_mvw_strict = !strcmp(dec->name, "px*2") || !strcmp(dec->name, "-px*2") || !strcmp(dec->name, "px/2") ||
-                   !strcmp(dec->name, "-px/2");
+                   !strcmp(dec->name, "-px/2") || !strcmp(dec->name, "px*s") || !strcmp(dec->name, "-px*s");   // mv32-b
 #endif
     g_mvw_cur = 1;
     return 1;
@@ -5100,7 +5100,7 @@ void gv_mvfg_invalid_gen(uint32_t gen)
     gv_mvfg_invalid();
 #endif
 }
-// 1 = the wide target of the last gv_mvfg_target has a px-scale decode (px*2, -px*2, px/2, -px/2): a scale error passes
+// 1 = the wide target of the last gv_mvfg_target has a px-scale decode (px*2, -px*2, px/2, -px/2, px*s, -px*s): a scale error passes
 // the 0.75 check, the canvas asks for sv <= 0.5 s0 there (review R-GC1)
 int gv_mvfg_wide_strict(void)
 {

@@ -180,8 +180,13 @@ int main(int argc, char **argv) {
     uint32_t nd = build_frame(dcb, tb, !strcmp(only, "TAA"));
     reset_runtime("CUSA10249", "01.09", "* min=30\n", NULL, NULL);
     scans(dcb, nd, 3);
-    printf("DECIDE %s: V.ok %d V.addr %010llx wide %d dec '%s' ax %.2f ncand %d", only, (int)V.ok, (unsigned long long)V.addr,
-           (int)V.wide, V.dec.name, (double)V.dec.ax, g_mvc_n);
+    int strict = -1;
+    {   /* MV32-b: a px-scale decode of the own grid gets the strict 0.5 check (gv_mvfg_wide_strict) */
+        uint32_t tt[8], by = 0, gen = 0; uint64_t ad = 0; float sc = 0.f;
+        if (V.ok && gv_mvfg_target(tt, &ad, &by, &gen, &sc)) strict = gv_mvfg_wide_strict();
+    }
+    printf("DECIDE %s: V.ok %d V.addr %010llx wide %d dec '%s' ax %.2f strict %d ncand %d", only, (int)V.ok,
+           (unsigned long long)V.addr, (int)V.wide, V.dec.name, (double)V.dec.ax, strict, g_mvc_n);
     for (int k = 0; k < g_mvc_n; k++) printf(" [%010llx fmt %u %ux%u %d]", (unsigned long long)g_mvc[k].base, g_mvc[k].d.fmt,
                                              g_mvc[k].w, g_mvc[k].h, g_mvc[k].score);
     printf("\nLOG-BEGIN %s\n%s\nLOG-END %s\n", only, g_log, only);
@@ -200,7 +205,7 @@ def main() -> None:
     base = TAA.gv_driver(TAA.base_tree(), False, sm)
     dn, ln = TAA.split(TAA.gv_run(new, "TAA"), "TAA")
     print("C3 new, 32_32 velocity read by TAA: " + dn)
-    assert "V.ok 1 V.addr 1101400000 wide 1 dec 'px*s' ax 2.00" in dn, dn
+    assert "V.ok 1 V.addr 1101400000 wide 1 dec 'px*s' ax 2.00 strict 1" in dn, dn   # MV32-b: strict 0.5 check
     assert any("GVP mv cand 0: 1101400000 32_32 FLOAT 960x540" in x for x in ln)
     assert any("GV TAA pass:" in x and "32_32 FLOAT 960x540" in x for x in ln)
     dp, lp = TAA.split(TAA.gv_run(new, "PYR"), "PYR")
