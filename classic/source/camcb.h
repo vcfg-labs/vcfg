@@ -165,3 +165,52 @@ const char *cam_zmode_name(uint8_t zmode);
 const char *cam_layout_name(uint8_t layout);
 const char *cam_stage_name(uint8_t stage);
 const char *cam_kind_name(uint8_t kind);
+
+// ---- cam_mv (camnet): camera-derived motion for the canvas vector path -----------------------------------------------
+// Flag /data/bb_probe/cam_mv (needs cam_cb armed as well): no file / "0" / "off" -> 0 (bit-identical: no memory, no
+// pass, no log); "*" / "1" / "all" / "on" -> every title; otherwise the CUSA ids listed (spaces, commas, new lines).
+int cam_mv_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn);
+
+enum {
+    CAM_MV_OK     = 0,
+    CAM_MV_BAD    = 1,     // singular / missing matrix
+    CAM_MV_CUT    = 2,     // camera cut, FOV jump, layout / Z mode change, > 35 deg rotation, teleport
+    CAM_MV_CAMREL = 3,     // camera-relative ViewProj (no world translation): not supported (fallback)
+};
+
+// The 16 floats xcam8 reads (row-major H, clip_A ~ H * [x_ndc, y_ndc, z_hw, 1] of a frame-B pixel): cam_homography
+// (double, TAA jitter removed from both matrices) scaled by 1 / max|h| before the rounding to float (the scale of a
+// homogeneous map is free). Returns CAM_MV_*; ang_deg (optional) = rotation between the two frames.
+int cam_mv_table(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, float h[16], double *ang_deg);
+
+// ---- camtrust (CAMTRUST_OPUS.md): keep the live camera search moving -------------------------------------------------
+// The 8-entry gvcam candidate pool is refilled by every scan (16 ranked bindings): a binding whose watched copies never
+// hold a ViewProj was evicted before its 4 empty checks and came back fresh, so it held a watch slot forever while the
+// binding with the camera waited outside the top 4. The ban list counts empty checks per binding key across evictions.
+#define CAM_BAN_MAX   32
+#define CAM_BAN_EMPTY 4u
+#define CAM_BAN_AGE   40u      // CAMTRUST-b T2: a ban expires after 40 game scans without a new empty check (~100 s)
+typedef struct {
+    uint32_t key[CAM_BAN_MAX];
+    uint8_t  empty[CAM_BAN_MAX];
+    uint32_t at[CAM_BAN_MAX];        // game-scan stamp of the last empty check (cam_ban_tick)
+    uint32_t n, clears, now, expired;
+} cam_ban_t;
+// binding key: stage (2 bits), kind (1), user-data slot (4), table dword (16 = 0xFFFF inline), size / 64 (6)
+uint32_t cam_bind_key(uint8_t stage, uint8_t kind, uint8_t ud_slot, uint16_t tbl_dw, uint32_t bytes);
+// add empty checks of a binding; returns its total (saturates at 255; the oldest key is reused when full)
+uint32_t cam_ban_add(cam_ban_t *b, uint32_t key, uint32_t add);
+int      cam_ban_is(const cam_ban_t *b, uint32_t key);          // total >= CAM_BAN_EMPTY
+void     cam_ban_forget(cam_ban_t *b, uint32_t key);            // the binding held a ViewProj after all
+void     cam_ban_clear(cam_ban_t *b);
+// one game scan: advance the stamp, drop bans older than CAM_BAN_AGE scans (a camera binding banned in menus / loading
+// gets its chance in gameplay again); returns how many expired
+uint32_t cam_ban_tick(cam_ban_t *b);
+// the hit of one copy gvcam takes: Z mode as the scene's depth +100, in-buffer previous matrix +40, a camera-relative
+// matrix (no world translation: rotation only, useless for cam_mv) -60, earlier in the buffer first
+int      cam_pick_hit(const cam_vp_t *hits, int n, int z_rev);
+// the matrix moved inside a per-draw / per-shader buffer (CUSA00207: +0x0 in one dispatch, +0x1b0 in the next): a
+// ViewProj with the same intrinsics (fx, fy +- 2 %) and Z mode at one offset of BOTH copies (frames T-1 and T), not
+// camera-relative when a world one exists. 1 + *off_dw / *layout, else 0.
+int      cam_refind(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t ndw1, double fx, double fy,
+                    uint8_t zmode, uint32_t *off_dw, uint8_t *layout);

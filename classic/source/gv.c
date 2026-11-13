@@ -598,6 +598,10 @@ static struct {
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0;
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
+// camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
+// g_cammv_conf = the canvas check confirmed them (good >= bad): only then the camera counts for SEARCH -> LOCKED
+static int g_cammv = 0;
+static volatile int g_cammv_conf = 0;
 static char g_gvc_cam[160];
 // scans of the frame generator that saw a game frame (a complete walk with >= 16 draws; not menu / loading / a frame
 // the walker missed), counted by probe_scan. A seeded target that fails the canvas check counts as a failure of the
@@ -1509,6 +1513,7 @@ static int evp_hold_lock(void);
 static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
+#include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
 
 // ---------------------------------------------------------------------------------------------------------------
 // submit thread
@@ -1587,7 +1592,10 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
         evp_submit(count, dcb, dcbSz);    // evidence pack, part A rounds only (one flag test otherwise)
     }
     if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) return 0;
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
+        if (g_cammv) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
+        return 0;
+    }
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }
     uint32_t nout = 0, npre = 0;
     if (!R.begun) frame_begin();
@@ -1595,6 +1603,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (g_probe && g_gp_pend >= 0) npre += gvp_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     if (g_camcb && g_gcm_pend >= 0) npre += gvcam_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     if (g_camcb) gvcam_defer_submit(count, dcb, dcbSz);
+    if (g_cammv) camfol_defer_locked(count, dcb, dcbSz);   // camnet: the follow's list of this frame
     nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
     // Scan frame without tracking (discovery only, nothing spliced): the game may write the IB calls into a submitted
@@ -1868,6 +1877,7 @@ void gv_frame_end(void)
         evp_flip();    // evidence pack, part A rounds only
     }
     if (!g_live) return;
+    if (g_cammv) camfol_frame_end();   // camnet: the follow's command buffer list of this frame is spent
     gv_frame_end_walk();
 }
 
@@ -4329,6 +4339,7 @@ static int mv_confirmed_holding(void)
 static int cam_confirmed_holding(void)
 {
     if (!g_camcb || !GCAM.trusted_any) return 0;
+    if (g_cammv && !__atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE)) return 0;   // camnet: the canvas check first
     if (g_zfg && !g_scan_done) {
         uint32_t zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         if ((zg & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
@@ -4454,6 +4465,7 @@ void gv_io_tick(void)
             ((g_gcm || g_gcg) && (GCAM.trusted_any || g_scan_done || g_scan_only || __atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE)))))
             gvcam_tick(io_now, GC.init);
         if (g_live && g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
+        if (g_cammv) camfol_io_tick(io_now);
         if (g_scan_only == 2) g_live = 0;
         if (g_live && (g_mvsearch || g_sum_found_req || g_verdict_req || g_cam_only_scan)) gvs_tick(io_now);
         if (g_live) searchmode_tick(io_now);
@@ -5259,4 +5271,28 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     lg("GVS scan-only stop: title %s -> restoring live canvas probe state\n", g_title);
     if (alloc) gv_probe_load(alloc);
+}
+
+// ---- camnet (cam_mv): the canvas side of the camera follow (gvcam.h) ----
+// CAMNET-b Z2: a VideoOut flip that ends without gv_frame_end (FG skipped this frame): the follow's list is spent too
+void gv_cam_mv_flip(void)
+{
+    if (g_cammv) camfol_frame_end();
+}
+
+// F1: captures in a row whose camera matrix bytes did not change (a still camera or a stale CB)
+uint32_t gv_cam_mv_static(void)
+{
+    return g_cammv ? CF.same_n : 0u;
+}
+
+int gv_cam_mv_on(void) { return g_cammv; }
+
+void gv_cam_mv_confirm(int on)
+{
+    if (!g_cammv) return;
+    int was = __atomic_exchange_n(&g_cammv_conf, on ? 1 : 0, __ATOMIC_ACQ_REL);
+    if (was != (on ? 1 : 0))
+        lg("GVCAM cam_mv: canvas check %s the camera vectors\n", on ? "confirmed (good >= bad): the camera counts for LOCKED"
+                                                                    : "no longer confirms");
 }

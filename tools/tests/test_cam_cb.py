@@ -1692,6 +1692,16 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
+        # opus-camnet owns the cam_mv paths (canvas_live.h, shaders.h, xcam8.ll): its latest commit on camfollow.h / xcam8.ll
+        cn_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--", "classic/shaders/xcam8.ll",
+                                 "classic/source/camfollow.h"], capture_output=True, text=True).stdout.strip()
+        if d and cn_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", cn_own, "HEAD"],
+                                           capture_output=True).returncode == 0:
+            d = subprocess.run(
+                ["git", "-C", str(ROOT), "diff", "--stat", cn_own, "--",
+                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
+                capture_output=True, text=True, check=True
+            ).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available

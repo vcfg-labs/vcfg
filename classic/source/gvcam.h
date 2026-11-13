@@ -35,6 +35,7 @@ typedef struct {
     uint8_t  vp_known, pair_checked, layout, zmode, cam_rel, prefer_gpu;
     uint32_t off_dw, vp_empty, vp_miss, cuts;
     int32_t  prev_dw;
+    float    fx, fy;                 // camtrust: intrinsics of the found ViewProj (cam_refind after a move)
     cam_trust_t tr;
 } gvcam_cand_t;
 
@@ -134,6 +135,8 @@ static struct {
     uint32_t   camz_ord, camz_zdraws, scans_seen, camz_miss;
     uint64_t   camz_base, t_state;
     int        said_final;
+    cam_ban_t  ban;                  // camtrust: empty checks per binding across pool evictions
+    uint32_t   moved, banned_skips;
 } GCAM;
 
 static void gvcam_say(const char *s)
@@ -389,6 +392,30 @@ static int gvcam_busy(void)
                        __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE) != 0);
 }
 
+// camtrust: a watched copy of this binding held no ViewProj: count it for the binding (survives pool evictions, so a
+// binding that never holds the camera cannot come back fresh every scan and keep its watch slot), dead after 4
+static void gvcam_note_empty(gvcam_cand_t *c)
+{
+    c->vp_empty++;
+    cam_ban_add(&GCAM.ban, cam_bind_key(c->stage, c->kind, c->ud_slot, c->tbl_dw, c->bytes), 1u);
+    if (c->vp_empty >= CAM_BAN_EMPTY) c->dead = 1;
+}
+
+// camtrust: the matrix of this binding was found again at another offset (cam_refind). The good checks were earned by
+// the matrix at the old offset: an untrusted candidate starts its count over (review CAMTRUST C1); a trusted one keeps
+// 30/30 (the canvas check of cam_mv still judges every frame it gives)
+static void gvcam_moved(gvcam_cand_t *c, uint32_t off_dw, uint8_t layout)
+{
+    if (c->off_dw != off_dw || c->layout != layout) {
+        if (!c->tr.trusted) { c->tr.good = 0; c->tr.bad = 0; }
+        c->off_dw = off_dw;
+        c->layout = layout;
+    }
+    c->prev_dw = -1;
+    c->pair_checked = 1u;
+    GCAM.moved++;
+}
+
 static int gvcam_cand_prio(const gvcam_cand_t *c)
 {
     if (!c->used) return -1000000;
@@ -396,6 +423,7 @@ static int gvcam_cand_prio(const gvcam_cand_t *c)
     if (c->tr.trusted) p += 10000;
     else if (c->seeded) p += 2000;
     else if (c->vp_known) p += 500 + (int)c->tr.good * 20;
+    if (!c->vp_known) p -= 60 * (int)(c->vp_empty < 8u ? c->vp_empty : 8u);   // camtrust: rotate the watch slots
     if (c->dead) p -= 50000;
     return p;
 }
@@ -438,6 +466,8 @@ static void gvcam_rebuild_watch(void)
         for (int i = 0; i < GCAM.ncand; i++) {
             if (GCAM.cand[i].used) { GCAM.cand[i].dead = 0; GCAM.cand[i].vp_empty = 0; ord[m++] = i; }
         }
+        cam_ban_clear(&GCAM.ban);   // CAMTRUST-b T2: un-dead all = the bans start over too
+        gvcam_say("GVCAM every candidate dead: all watched again, ban list cleared");
     }
     for (int i = 1; i < m; i++) {
         for (int k = i; k > 0 && gvcam_cand_prio(&GCAM.cand[ord[k]]) > gvcam_cand_prio(&GCAM.cand[ord[k - 1]]); k--) {
@@ -493,10 +523,40 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
         GCAM.camz_base = f->cam_main_base;
         GCAM.camz_zdraws = f->cam_main_zdraws;
     }
+    {   // camtrust: every binding this scan offers is banned (no ViewProj in >= 4 checks): start the ban list over
+        // CAMTRUST-b T2: bans expire after CAM_BAN_AGE game scans; a binding with a matrix that 60 checks never
+        // confirmed (a static false camera, 0 good) does not count as open, so it cannot keep the bans forever
+        if (cam_ban_tick(&GCAM.ban)) gvcam_say("GVCAM ban expired: the binding is watched again");
+        uint32_t open = 0, ranked = 0;
+        for (uint32_t i = 0; i < f->ncam_cb; i++) {
+            const pm4_cam_cb_t *sc = &f->cam_cb[i];
+            if (sc->score < 40) continue;
+            ranked++;
+            uint8_t sk = (sc->flags & PM4_CAMF_SRT) ? CAM_KIND_SRT : CAM_KIND_VSHARP;
+            if (cam_ban_is(&GCAM.ban, cam_bind_key(sc->stage, sk, sc->ud_slot, sc->tbl_dw, sc->bytes))) continue;
+            int stale = 0;
+            for (int k = 0; k < GCAM.ncand; k++) {
+                const gvcam_cand_t *c = &GCAM.cand[k];
+                if (c->used && c->stage == sc->stage && c->ud_slot == sc->ud_slot && c->tbl_dw == sc->tbl_dw &&
+                    c->kind == sk && c->bytes == sc->bytes && c->vp_known && !c->tr.trusted && c->tr.good == 0u &&
+                    c->tr.checks >= 60u)
+                    stale = 1;
+            }
+            open += !stale;
+        }
+        if (ranked && !open) {
+            cam_ban_clear(&GCAM.ban);
+            gvcam_say("GVCAM every ranked binding failed >= 4 checks: ban list cleared, all are watched again");
+        }
+    }
     for (uint32_t i = 0; i < f->ncam_cb; i++) {
         const pm4_cam_cb_t *sc = &f->cam_cb[i];
         if (sc->score < 40) continue;
         uint8_t kind = (sc->flags & PM4_CAMF_SRT) ? CAM_KIND_SRT : CAM_KIND_VSHARP;
+        if (cam_ban_is(&GCAM.ban, cam_bind_key(sc->stage, kind, sc->ud_slot, sc->tbl_dw, sc->bytes))) {
+            GCAM.banned_skips++;
+            continue;
+        }
         int idx = -1;
         for (int k = 0; k < GCAM.ncand; k++) {
             const gvcam_cand_t *c = &GCAM.cand[k];
@@ -990,16 +1050,12 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                     need_rebuild = 1;
                     continue;
                 }
-                c->vp_empty++;
-                if (c->vp_empty >= 4u) { c->dead = 1; need_rebuild = 1; }
+                gvcam_note_empty(c);   // camtrust: ban count + the next binding gets the slot
+                need_rebuild = 1;
                 continue;
             }
-            int best = 0, best_p = -1000;
-            for (int h = 0; h < nh; h++) {
-                int z_ok = z_rev ? (hits[h].zmode != CAM_Z_STD) : (hits[h].zmode == CAM_Z_STD);
-                int p = (z_ok ? 100 : 0) + (hits[h].prev_dw >= 0 ? 40 : 0) - (int)(hits[h].off_dw / 16u);
-                if (p > best_p) { best_p = p; best = h; }
-            }
+            int best = cam_pick_hit(hits, nh, z_rev);   // camtrust: a world matrix before a camera-relative one
+            cam_ban_forget(&GCAM.ban, cam_bind_key(c->stage, c->kind, c->ud_slot, c->tbl_dw, c->bytes));
             uint32_t cdw = hits[best].off_dw;
             int32_t pdw = hits[best].prev_dw;
             if (pdw < 0) {
@@ -1015,6 +1071,8 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
             c->layout = hits[best].layout;
             c->zmode = hits[best].zmode;
             c->cam_rel = hits[best].cam_rel;
+            c->fx = (float)hits[best].fx;
+            c->fy = (float)hits[best].fy;
             need_rebuild = 1;
             char t[280];
             snprintf(t, sizeof(t),
@@ -1036,6 +1094,16 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         }
 
         cam_vp_t prev_vp, curr_vp;
+        if (!cam_extract_vp_at(w1, ndw1, c->off_dw, c->layout, &curr_vp) ||
+            (c->prev_dw < 0 && !cam_extract_vp_at(w0, ndw0, c->off_dw, c->layout, &prev_vp))) {
+            // camtrust: the matrix moved inside a per-draw / per-shader buffer: same intrinsics elsewhere in both copies
+            uint32_t moff = 0;
+            uint8_t mlay = 0;
+            if (c->fx > 0.f && cam_refind(w0, ndw0, w1, ndw1, c->fx, c->fy, c->zmode, &moff, &mlay)) {
+                gvcam_moved(c, moff, mlay);
+                need_rebuild = 1;
+            }
+        }
         if (!cam_extract_vp_at(w1, ndw1, c->off_dw, c->layout, &curr_vp)) {
             if (++c->vp_miss >= 4u) { c->vp_known = 0; c->pair_checked = 0; need_rebuild = 1; }
             continue;
@@ -1278,14 +1346,16 @@ static void gvcam_state_line(uint64_t now, int final)
     else if (best >= 0 && GCAM.cand[best].tr.good == 0u && neutral > 0u) why = "matrix found: no informative motion yet";
     else why = "shadow: counting good checks";
     const gvcam_cand_t *b = best >= 0 ? &GCAM.cand[best] : NULL;
-    char t[300];
+    char t[360];
     snprintf(t, sizeof(t),
              "GVCAM state%s: %s | scans %u, cands %d (vp %d, dead %d), watched %d | probes %u, evals %u, walks %u | "
-             "best #%d %010llx %s:%u:%u %u/%u (bad %u, neutral %u, cuts %u) | geo z %010llx %u zdraws, depth %d",
+             "best #%d %010llx %s:%u:%u %u/%u (bad %u, neutral %u, cuts %u) | geo z %010llx %u zdraws, depth %d | "
+             "banned %u (skips %u, clears %u), moved %u",
              final ? " (final)" : "", why, GCAM.scans_seen, GCAM.ncand, nvp, ndead, GCAM.nwatch, GCAM.probes, GCAM.evals,
              GCAM.watch_walks, best, b ? (unsigned long long)b->base : 0ull, b ? cam_stage_name(b->stage) : "-",
              b ? (unsigned)b->ud_slot : 0u, b ? (unsigned)b->tbl_dw : 0u, b ? b->tr.good : 0u, CAM_TRUST_TARGET,
-             b ? b->tr.bad : 0u, neutral, cuts, (unsigned long long)GCAM.camz_base, GCAM.camz_zdraws, depth);
+             b ? b->tr.bad : 0u, neutral, cuts, (unsigned long long)GCAM.camz_base, GCAM.camz_zdraws, depth, GCAM.ban.n,
+             GCAM.banned_skips, GCAM.ban.clears, GCAM.moved);
     gvcam_say(t);
 }
 

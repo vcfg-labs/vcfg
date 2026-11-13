@@ -139,6 +139,11 @@ def build(llc,sdir,out):
         aligned=sum(((sizes[n]*4+255)&~255) for n in used)
         print(f'shader region: 0x8000 + 0x{aligned:x} = 0x{0x8000+aligned:x} (limit 0x1C000)')
         if 0x8000+aligned>0x1C000: raise SystemExit(f'FATAL: shaders end at 0x{0x8000+aligned:x} > DCB8_OFF 0x1C000')
+        # camnet: xcam8 goes after them (main.c gpu_init, only with /data/bb_probe/cam_mv)
+        if 'xcam8' in sizes:
+            aligned+=(sizes['xcam8']*4+255)&~255
+            print(f'shader region + xcam8: 0x8000 + 0x{aligned:x} = 0x{0x8000+aligned:x} (limit 0x1C000)')
+            if 0x8000+aligned>0x1C000: raise SystemExit(f'FATAL: xcam8 ends at 0x{0x8000+aligned:x} > DCB8_OFF 0x1C000')
     # Build completely before replacing a previously valid output header.
     tmp=out.with_name(out.name+'.tmp')
     tmp.write_text('\n'.join(lines)+'\n');tmp.replace(out)

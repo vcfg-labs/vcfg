@@ -838,6 +838,18 @@ static void cam_watch_step(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
                     cw->resolved_base = b; cw->resolved_bytes = sz; cw->found = 1u;
                 }
             }
+        } else if (cw->tbl_dw != 0xFFFFu && (cw->tbl_dw & PM4_CAM_NESTED)) {   // camtrust: pointer at table dword
+            if (s + 2u > 16u || !f->readable) continue;
+            uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
+            if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
+            const uint32_t *tp = (const uint32_t *)(uintptr_t)(p + (uint64_t)(cw->tbl_dw & ~PM4_CAM_NESTED) * 4u);
+            if (!f->readable(tp, 8u, f->user)) continue;
+            uint64_t p2 = (uint64_t)tp[0] | ((uint64_t)tp[1] << 32);
+            uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 256u;
+            if ((p2 & 7u) || p2 < 0x100000ull || p2 >= (1ull << 47)) continue;
+            if (f->readable((const void *)(uintptr_t)p2, sz, f->user)) {
+                cw->resolved_base = p2; cw->resolved_bytes = sz; cw->found = 1u;
+            }
         } else {                // direct 2-dword SRT pointer
             if (s + 2u > 16u || !f->readable) continue;
             uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
@@ -1013,6 +1025,16 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
                         cam_tbl_bind(f, p2, cbi);
                     }
                 }
+            }
+            // camtrust: the pointed-to block itself as a constant-table candidate (CUSA00207: a pointer in the EUD table
+            // whose block holds the ViewProj at +0x0, 70 references a round): binding = the table dword of the pointer,
+            // tbl_dw = PM4_CAM_NESTED | j (cam_watch_step reads the pointer there on the live frame)
+            if (cam && max_dw2 >= 16u) {
+                uint32_t nsz = max_dw2 * 4u;
+                if (nsz > 1024u) nsz = 1024u;
+                int nbi = cam_record_cb(f, p2, nsz, PM4_CAMF_SRT, stage, (uint8_t)i, (uint16_t)(PM4_CAM_NESTED | j), zslot, ev_id);
+                cam_tbl_bind(f, p, nbi);
+                cam_tbl_bind(f, p2, nbi);   // CAMTRUST-b T1: a shared p2 seen again (tbl_seen) credits the block too
             }
         }
     }

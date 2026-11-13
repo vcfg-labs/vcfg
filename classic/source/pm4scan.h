@@ -152,6 +152,7 @@ typedef struct {
 #define PM4_CAMF_CSTAA   0x0020u  // bound in a CS dispatch that sampled a scene / depth T#
 #define PM4_CAMF_MAINZ   0x0040u  // shared by >= 50% of z-draws of the main depth target
 #define PM4_CAMF_RING    0x0080u  // one binding seen at several addresses (ring-allocated / per-draw CB or EUD table)
+#define PM4_CAM_NESTED   0x8000u  // camtrust: tbl_dw flag: the CB is the block a 2-dword pointer at table dword (tbl_dw & 0x7FFF) points to
 
 typedef struct {
     uint64_t base;                    // GPU virtual address (4-byte aligned)

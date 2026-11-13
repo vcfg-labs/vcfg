@@ -16,7 +16,36 @@
 #endif
 _Static_assert(CV_TABLE_BYTES <= CV_STAMPS, "canvas descriptor region");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp region");
-_Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u) * 4u <= CV_SLOT_BYTES, "canvas DCB region");
+_Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 48u) * 4u <= CV_SLOT_BYTES, "canvas DCB region (+ cam_mv)");
+
+/* camnet (cam_mv, CAMNET_OPUS.md): main.c defines CV_CAMMV 1. With /data/bb_probe/cam_mv off (gv_cam_mv_on() == 0)
+   none of the cam_mv code below runs: no memory, no dispatch, no table bytes, the DCB is the one of 768fdb1. On: a game
+   without a velocity target and with its depth read this frame gets camera vectors when gv gives the camera of frames
+   A and B (gv_cam_mv_capture: the trusted camera CB, H = M_A * M_B^-1 with the jitter removed): xcam8 writes a 480x270
+   16_16 FLOAT target (FlexibleMemory, 506 KB) right after the depth flush, and that target goes into the game-vector
+   T# slot as a gv_wide target of 1/4 the display size with the decode 1 * raw + 0 (gmv_splat_w, pcnet._vel: the per-cell
+   choice between the vector and the own flow is the gmv / pcnet path's own photometric choice). Shadow (net frame on
+   screen, gmv check in the tail) until the canvas check confirms the camera (CV_CAM_CONF good checks and good >= bad);
+   a confirmed camera falls back to the shadow when bad > good in a window or after 15 bad checks in a row. */
+#ifndef CV_CAMMV
+#define CV_CAMMV 0
+#endif
+#if CV_CAMMV
+#define CV_CAM_TAB 0xE00u                 /* xcam8 table in the slot page, after the canvas table */
+#define CV_CAM_STAMP 0x1F00u              /* 2 GPU timestamps around xcam8 */
+#define CV_CAM_BYTES (480u * 270u * 4u)
+#define CV_CAM_GEN 0xCA4D0001u            /* the camera stream's vector generation (pcnet A vectors, harvest) */
+#define CV_CAM_CONF 30u
+_Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
+_Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_CAM_STAMP && CV_CAM_STAMP + 16u <= CV_DCB, "cam_mv stamps");
+static void *cv_cam_buf;
+static int cv_cam_state;                  /* 0 not tried, 1 ready, -1 off for the session */
+static uint32_t cv_cam_pend, cv_cam_conf, cv_cam_good, cv_cam_bad, cv_cam_neutral, cv_cam_run, cv_cam_logged;
+static uint32_t cv_cam_wgood, cv_cam_wbad, cv_cam_wneutral, cv_cam_used, cv_cam_shadow_n, cv_cam_frames, cv_cam_tn;
+static uint64_t cv_cam_ticks;
+static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: the pending camera frame was a shadow frame */   /* CAMNET-b: confirmed -> shadow drops (backoff), frozen-vector checks */
+#define CV_CAM_MAX_DROPS 5u                 /* the 5th drop turns cam_mv off for the session */
+#endif
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
 /* canvas_10bit: the canvas on the 2_10_10_10 scanout 0x88000000 (T# dfmt 9). Every pass reads and writes the game's
@@ -1089,6 +1118,118 @@ static void canvas_retry_check(void)
 }
 
 /* the control block (descriptor tables, DCBs, labels): DirectMemory only, allocated with the pool at frame 120 */
+#if CV_CAMMV
+/* CAMNET-b Z3: a drop from confirmed back to the shadow; the CV_CAM_MAX_DROPS-th turns cam_mv off for the session */
+static void canvas_cam_dropped(void)
+{
+    if (++cv_cam_drops >= CV_CAM_MAX_DROPS && cv_cam_state > 0) {
+        cv_cam_state = -1;
+        lg("CANVAS: cam_mv dropped %u times: off for this session (own flow)\n", cv_cam_drops);
+    }
+}
+
+static int canvas_cam_ready(void)
+{
+    if (cv_cam_state) return cv_cam_state > 0;
+    cv_cam_state = -1;
+    if (!g_xcam_off) { lg("CANVAS: cam_mv: xcam8 not placed: off\n"); return 0; }
+    size_t fa = 0;
+    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0 || fa < CV_CAM_BYTES + (16u << 20)) {
+        lg("CANVAS: cam_mv: FlexibleMemory free 0x%zx < 0x%x + 16 MB kept for the game: off\n", fa, CV_CAM_BYTES);
+        return 0;
+    }
+    cv_cam_buf = alloc_flex_gpu(CV_CAM_BYTES, 0x10000u);
+    if (!cv_cam_buf) { lg("CANVAS: cam_mv: FlexibleMemory map failed: off\n"); return 0; }
+    memset(cv_cam_buf, 0, CV_CAM_BYTES);
+    cv_cam_state = 1;
+    lg("CANVAS: cam_mv ready: 480x270 camera vector target %p (0x%x bytes FlexibleMemory, 0 DirectMemory)\n", cv_cam_buf,
+       CV_CAM_BYTES);
+    return 1;
+}
+
+/* harvest of a camera frame: r = canvas_mv_check (1 good, 0 no evidence, -1 bad); the camera's own trust, never the
+   game-vector state (gv_mvfg_*) */
+/* CAMNET-b Z1 / F1: frozen camera vectors (a stale CB at an old address: the matrix bytes never change, H = I, v = 0)
+   while the camera really pans. Only on a shadow frame (the net's own flow is in gmv_stats block 1) and only when gv
+   says the matrix bytes were identical for CV_CAM_STATIC_N captures: every check cell |v| < 0.5 px, and the own flow
+   of the changing cells (zero-motion error > .03, >= 24 of 64) is one coherent global motion: median |own| >= 2 px
+   and the resultant of their unit vectors >= 0.8. Grass / water under a still camera changes too, but its own flow
+   is small or points every way: not frozen (review F1). */
+#define CV_CAM_STATIC_N 8u
+static float cv_sqrtf(float x)   /* no libm in the plugin: bit-hack start + 4 Newton steps (rel. error < 1e-6) */
+{
+    if (!(x > 0.f)) return 0.f;
+    union { float f; uint32_t u; } v = { x };
+    v.u = 0x1fbd1df5u + (v.u >> 1);
+    float r = v.f;
+    for (int k = 0; k < 4; ++k) r = .5f * (r + x / r);
+    return r;
+}
+static int canvas_cam_frozen(const float *st)
+{
+    float mags[64], ux = 0.f, uy = 0.f;
+    uint32_t moving = 0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        float e0 = st[4u * j + 1u], mag = st[4u * j + 2u];
+        if (!(mag >= 0.f && mag < .5f)) return 0;
+        if (!(e0 > .03f)) continue;
+        float ox = st[256u + 4u * j], oy = st[256u + 4u * j + 1u];
+        float n2 = ox * ox + oy * oy;
+        if (!(n2 >= 0.f && n2 < 1e8f)) continue;
+        float n = n2 > 0.f ? cv_sqrtf(n2) : 0.f;
+        mags[moving++] = n;
+        if (n > 0.f) { ux += ox / n; uy += oy / n; }
+    }
+    if (moving < 24u) return 0;
+    for (uint32_t a = 1; a < moving; ++a)   /* insertion sort, 64 at most */
+        for (uint32_t b = a; b > 0 && mags[b] < mags[b - 1u]; --b) { float t = mags[b]; mags[b] = mags[b - 1u]; mags[b - 1u] = t; }
+    float med = mags[moving / 2u];
+    float res = cv_sqrtf(ux * ux + uy * uy) / (float)moving;
+    return med >= 2.f && res >= .8f;
+}
+
+static void canvas_cam_judge(int r)
+{
+    if (r > 0) { cv_cam_good++; cv_cam_wgood++; cv_cam_run = 0; }
+    else if (r < 0) { cv_cam_bad++; cv_cam_wbad++; cv_cam_run++; }
+    else { cv_cam_neutral++; cv_cam_wneutral++; }
+    uint32_t was = cv_cam_conf;
+    if (!cv_cam_conf) {
+        /* CAMNET-b Z3: each drop doubles the good checks a new confirmation needs (30, 60, 120, 240) */
+        uint32_t need = CV_CAM_CONF << (cv_cam_drops < 3u ? cv_cam_drops : 3u);
+        if (cv_cam_good >= need && cv_cam_good >= cv_cam_bad) cv_cam_conf = 1;
+    } else if (cv_cam_run >= 15u) {
+        cv_cam_conf = 0;
+    }
+    if (was != cv_cam_conf) {
+        lg("CANVAS: cam_mv camera vectors %s (check good %u, no evidence %u, bad %u%s)\n",
+           cv_cam_conf ? "CONFIRMED: used for the generated frame" : "dropped back to the shadow", cv_cam_good, cv_cam_neutral,
+           cv_cam_bad, cv_cam_run >= 15u ? ", 15 bad in a row" : "");
+        cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = 0;
+        gv_cam_mv_confirm((int)cv_cam_conf);
+        if (!cv_cam_conf) canvas_cam_dropped();
+    }
+}
+
+/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window goes back to the shadow;
+   CAMNET-b Z3: a confirmed camera that gave no camera frame in the whole window (the follow died, no capture, no
+   depth) is no longer confirmed either: gv must not hold LOCKED on it */
+static void canvas_cam_window(int frames)
+{
+    if (cv_cam_conf && (!frames || cv_cam_wbad > cv_cam_wgood)) {
+        cv_cam_conf = 0;
+        if (frames)
+            lg("CANVAS: cam_mv camera vectors dropped back to the shadow (window good %u < bad %u)\n", cv_cam_wgood, cv_cam_wbad);
+        else
+            lg("CANVAS: cam_mv no camera frame in a whole window: the camera is no longer confirmed\n");
+        cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = 0;
+        gv_cam_mv_confirm(0);
+        if (frames) canvas_cam_dropped();
+    }
+    cv_cam_wgood = cv_cam_wbad = cv_cam_wneutral = 0;
+}
+#endif
+
 static int canvas_ctl_alloc(void)
 {
     if (!cv_ctl) {
@@ -1145,7 +1286,11 @@ static int canvas_setup(void)
 #endif
         }
 #if CV_WIDE
-        if (gv_wide_on())   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
+        if (gv_wide_on()
+#if CV_CAMMV
+            || gv_cam_mv_on()   /* cam_mv: the camera target is read by gmv_splat_w */
+#endif
+            )   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
             for (uint32_t i = 0; i < CV_W_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passw[i].offset, cv_passw[i].code, cv_passw[i].bytes);
 #endif
@@ -1268,6 +1413,23 @@ static void canvas_harvest(void)
 #endif
 #if CV_MV_FG
     if (cv_mv_pend) cv_np_fresh(g_work + CV_O(GMV_STATS), CV_GMV_STATS_BYTES);
+#if CV_CAMMV
+    if (cv_cam_pend) {   /* a camera frame: its own trust (canvas_cam_judge), none of the game-vector state below */
+        if (reason == 0.f) {
+            const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
+            int r = canvas_mv_check(cst);
+            if (r == 0 && cv_cam_spend && gv_cam_mv_static() >= CV_CAM_STATIC_N && canvas_cam_frozen(cst)) {
+                r = -1; cv_cam_frozen++;   /* CAMNET-b Z1 / F1 */
+            }
+            canvas_cam_judge(r);
+        }
+        volatile uint64_t *cs = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_CAM_STAMP);
+        if (cs[1] > cs[0]) { cv_cam_ticks += cs[1] - cs[0]; cv_cam_tn++; }
+        cs[0] = cs[1] = 0;
+        cv_cam_pend = 0;
+        cv_mv_pend = 0;
+    }
+#endif
     if (cv_mv_pend && reason == 0.f) {
 #if CV_WIDE
         int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
@@ -1424,6 +1586,20 @@ static void canvas_harvest(void)
            (double)cv_pass_ticks[cv_c2_order[CV_C2_WAIT]] / scale, cv_samples);
     cv_c2_used = cv_c2_cold_n = 0;
 #endif
+#if CV_CAMMV
+    if (cv_cam_frames) {
+        lg("CANVAS: cam_mv camera frames %u (used %u, shadow %u), xcam8 %.3f ms, confirmed %u (check good %u, no evidence %u, "
+           "bad %u in the window)\n", cv_cam_frames, cv_cam_used, cv_cam_shadow_n,
+           cv_cam_tn && cv_rate ? (double)cv_cam_ticks / ((double)cv_rate * cv_cam_tn) : 0.0, cv_cam_conf, cv_cam_wgood,
+           cv_cam_wneutral, cv_cam_wbad);
+        if (cv_cam_frozen) lg("CANVAS: cam_mv %u frozen-vector checks (image moves, |v| < 0.5)\n", cv_cam_frozen);
+        canvas_cam_window(1);
+    } else if (cv_cam_conf) {
+        canvas_cam_window(0);
+    }
+    cv_cam_frozen = 0;
+    cv_cam_frames = cv_cam_used = cv_cam_shadow_n = 0; cv_cam_ticks = 0; cv_cam_tn = 0;
+#endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
         lg("CANVAS: game depth %u frames read, %u used by depth_mbs, %u implausible (of %u)\n", cv_zn_read, cv_zn_used,
@@ -1579,6 +1755,32 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
 #endif
     }
+    int cammode = 0;
+#if CV_CAMMV
+    float camh[16];
+    if (!vtgt && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && zread) {
+        cammode = 1;
+        vtgt = 1;
+        mvmode = 1;
+        maddr = (uint64_t)(uintptr_t)cv_cam_buf; mbytes = CV_CAM_BYTES; mgen = CV_CAM_GEN; mscale = 1.f;
+        canvas_float_texture(t + (CV_GTABLE + 32u) / 4u, maddr, 480u, 270u, 480u, 5u);   /* 16_16 FLOAT */
+        cv_cam_frames++;
+#if CV_TRUST
+        /* F1: a confirmed camera whose matrix bytes have not changed for CV_CAM_STATIC_N captures gets a shadow frame
+           every 15th frame: the net's own flow is then there to tell a still camera from a stale CB */
+        int probe = cv_cam_conf && gv_cam_mv_static() >= CV_CAM_STATIC_N && (seq % 15u) == 0u;
+        if (!cv_cam_conf || probe) {   /* not confirmed: the shadow (net frame + check), as unconfirmed game vectors */
+            int sh_ok =
+#if CV_C2
+                canvas_c2_active() ? cv_c2_shadow_build() :
+#endif
+                cv_shadow_build();
+            if (!sh_ok) { cammode = 0; mvmode = 0; vtgt = 0; }
+            else shadow = 1;
+        }
+#endif
+    }
+#endif
     __atomic_store_n(&cv_mvg_zread, zread, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_mvg_shadow, (uint32_t)shadow, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_mvg_mvmode, mvmode, __ATOMIC_RELAXED);
@@ -1588,7 +1790,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
         {   /* gv_wide target: the decode for gmv_splat_w (flow = a * raw + b per axis) */
             float wd[4];
-            cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
+            if (cammode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }   /* cam_mv: v = 1 * raw + 0 */
+            else cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
             if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
         }
 #endif
@@ -1657,6 +1860,16 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
            net's 'mask' T# (lk_mix / screen_gather read it there; review of 10a2977: GMV_MASK overlaps net buffers);
            gmv_resolve writes the gmv mask through its own V# at CV_GTABLE + 96, gmv_gather does not run */
         if (!shadow) canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
+#if CV_CAMMV
+        if (cammode) {
+            if (cv_cam_logged != 1u + (uint32_t)shadow)
+                lg(shadow ? "CANVAS: cam_mv camera vectors NOT confirmed yet: checked in the shadow, the middle frame from "
+                            "the own flow\n"
+                          : "CANVAS: cam_mv camera vectors -> the game-vector passes (gmv / pcnet) instead of the own flow\n");
+            cv_cam_logged = 1u + (uint32_t)shadow;
+            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
+        } else
+#endif
         if (maddr != cv_mv_addr_log || cv_mv_logged != 1u + (uint32_t)shadow) {
             lg(shadow ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
                         "middle frame from the own flow\n"
@@ -1666,11 +1879,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
 #if CV_TRUST
         if (shadow) {
-            cv_mvn_shadow++;
+            if (!cammode) cv_mvn_shadow++;
+#if CV_CAMMV
+            else cv_cam_shadow_n++;
+#endif
             if (cv_mv_prev) t[60] = t[61] = 1u;   /* the previous frame skipped the net: one real B, as below */
         } else
 #endif
-        cv_mvn_used++;
+        if (!cammode) cv_mvn_used++;
+#if CV_CAMMV
+        else cv_cam_used++;
+#endif
     } else if (cv_mv_prev) {
 #if CV_PC
         cv_pc_vseq = 0;
@@ -1781,7 +2000,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     }
 #endif
 #if CV_MV_FG
-    if (mvmode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
+    if (mvmode && !cammode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (mbytes + 255u) >> 8; *p++ = 0;
         *p++ = (uint32_t)(maddr >> 8); *p++ = (uint32_t)(maddr >> 40); *p++ = 0x0au;
     }
@@ -1789,6 +2008,24 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
+#if CV_CAMMV && CV_MV_FG
+    if (cammode) {   /* xcam8: the camera vectors of this frame (its own table; the canvas table is set right after) */
+        uint32_t *ct = (uint32_t *)(page + CV_CAM_TAB);
+        memcpy(ct, t + CV_ZTEX / 4u, 32u);                 /* T# of the game's depth (gv_zfg_target) */
+        make_v(ct + 8, maddr, CV_CAM_BYTES);
+        ct[12] = (uint32_t)(zrev != 0); ct[13] = ct[14] = ct[15] = 0;
+        memcpy(ct + 16, camh, sizeof(camh));
+        uint64_t ctab = (uint64_t)(uintptr_t)ct, cpg = (uint64_t)(uintptr_t)(g_gpu + g_xcam_off);
+        uint64_t cts = (uint64_t)(uintptr_t)(page + CV_CAM_STAMP);
+        p = canvas_stamp(p, cts, 1, 0);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ctab; *p++ = (uint32_t)(ctab >> 32);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(cpg >> 8); *p++ = (uint32_t)(cpg >> 40);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = XCAM8_RSRC1; *p++ = XCAM8_RSRC2;
+        *p++ = PKT3(0x15, 4, 1); *p++ = 60u; *p++ = 34u; *p++ = 1; *p++ = 1;
+        PASS_BARRIER();
+        p = canvas_stamp(p, cts + 8u, 1, 0);
+    }
+#endif
     uint64_t table = (uint64_t)(uintptr_t)t;
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
     p = canvas_stamp(p, ts, 1, 0);
@@ -1887,8 +2124,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_TRUST
     cv_mv_spend = (uint32_t)shadow; cv_mv_pgen = mgen;
 #endif
+#if CV_CAMMV
+    cv_cam_pend = (uint32_t)cammode;
+    cv_cam_spend = (uint32_t)(cammode && shadow);
+#endif
 #if CV_WIDE
-    cv_mv_wpend = mvmode && cv_mv_wide;
+    cv_mv_wpend = mvmode && cv_mv_wide && !cammode;   /* cam_mv: no gv_wide calibration / fit of the camera target */
     cv_mv_wpgen = mgen;
 #if defined(GV_HAS_FIT)
     cv_mv_wpstrict = cv_mv_wpend && gv_mvfg_wide_strict();
