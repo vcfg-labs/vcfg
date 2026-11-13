@@ -1101,14 +1101,17 @@ static int cam_affine_inv(const double w[16], double o[16])
     if (cam_fabs(w[12]) > 1e-5 || cam_fabs(w[13]) > 1e-5 || cam_fabs(w[14]) > 1e-5 || cam_fabs(w[15] - 1.0) > 1e-5) return 0;
     double a = w[0], b = w[1], c = w[2], d = w[4], e = w[5], f = w[6], g = w[8], h = w[9], k = w[10];
     double det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
-    if (!(cam_fabs(det) > 1e-9)) return 0;
+    // CAMSPLIT-b: relative test (a tiny-scale World is fine): |det| against the product of the row lengths
+    double n0 = cam_sqrt(a * a + b * b + c * c), n1 = cam_sqrt(d * d + e * e + f * f), n2 = cam_sqrt(g * g + h * h + k * k);
+    if (!(n0 > 0.0 && n1 > 0.0 && n2 > 0.0) || !(cam_fabs(det) > 1e-6 * n0 * n1 * n2)) return 0;
     double id = 1.0 / det;
     double r[9] = { (e * k - f * h) * id, (c * h - b * k) * id, (b * f - c * e) * id,
                     (f * g - d * k) * id, (a * k - c * g) * id, (c * d - a * f) * id,
                     (d * h - e * g) * id, (b * g - a * h) * id, (a * e - b * d) * id };
-    // identity World: nothing to derive (the matrix is a plain ViewProj or a projection)
+    // identity World (R = I and t = 0): nothing to derive. CAMSPLIT-b S1: an unrotated object (R = I, t != 0) is fine
     if (cam_fabs(a - 1.0) < 1e-6 && cam_fabs(e - 1.0) < 1e-6 && cam_fabs(k - 1.0) < 1e-6 && cam_fabs(b) < 1e-6 &&
-        cam_fabs(c) < 1e-6 && cam_fabs(d) < 1e-6 && cam_fabs(f) < 1e-6 && cam_fabs(g) < 1e-6 && cam_fabs(h) < 1e-6)
+        cam_fabs(c) < 1e-6 && cam_fabs(d) < 1e-6 && cam_fabs(f) < 1e-6 && cam_fabs(g) < 1e-6 && cam_fabs(h) < 1e-6 &&
+        cam_fabs(w[3]) < 1e-6 && cam_fabs(w[7]) < 1e-6 && cam_fabs(w[11]) < 1e-6)
         return 0;
     for (int i = 0; i < 3; i++) {
         o[i * 4 + 0] = r[i * 3 + 0]; o[i * 4 + 1] = r[i * 3 + 1]; o[i * 4 + 2] = r[i * 3 + 2];
@@ -1161,4 +1164,11 @@ int cam_detect_vp_split(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int 
         }
     }
     return n;
+}
+
+int cam_split_prefer(int per_draw, const cam_vp_t *plain, int np)
+{
+    if (per_draw) return 1;
+    for (int i = 0; i < np; i++) if (!plain[i].cam_rel) return 0;
+    return 1;
 }

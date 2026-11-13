@@ -229,3 +229,8 @@ int      cam_refind(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint3
 // the projection alone (camera-relative): refused, so single-ViewProj buffers give 0 hits. cam_extract_vp_at reads
 // split layouts too. Returns the number of hits (0..max_out).
 int cam_detect_vp_split(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out);
+// CAMSPLIT-b R1: whether split hits replace the plain ones of a buffer. A per-draw / ring buffer (a fresh address per
+// draw: per-object constants) -> yes, its plain 'ViewProj' is an object's WorldViewProj. A global buffer with a plain,
+// not camera-relative ViewProj keeps it: next to a rigid InvView / PrevView / LightView the product WVP * W^-1 is a
+// false P * V^2 that passes every check. Otherwise (no plain world ViewProj) -> yes.
+int cam_split_prefer(int per_draw, const cam_vp_t *plain, int np);

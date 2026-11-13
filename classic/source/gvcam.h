@@ -63,6 +63,7 @@ typedef struct {
     uint8_t         vp_known[PM4_MAX_CAM_WATCH];
     uint8_t         pair_checked[PM4_MAX_CAM_WATCH];
     uint8_t         prefer_gpu[PM4_MAX_CAM_WATCH];
+    uint8_t         layout[PM4_MAX_CAM_WATCH];   // CAMSPLIT-b S2: the submit thread reads the layout from the plan
     pm4_cam_watch_t watch[PM4_MAX_CAM_WATCH];
     int             camz_ok;         // CAMFIX: watch anchor = geometry-pass depth from pm4_rank (cam_main_*), else gv depth
     pm4_desc_t      camz_desc;
@@ -495,6 +496,7 @@ static void gvcam_rebuild_watch(void)
         pl.vp_known[w] = c->vp_known;
         pl.pair_checked[w] = c->pair_checked;
         pl.prefer_gpu[w] = c->prefer_gpu;
+        pl.layout[w] = c->layout;
         pl.watch[w].stage = c->stage;
         pl.watch[w].ud_slot = c->ud_slot;
         pl.watch[w].kind = c->kind;
@@ -664,8 +666,7 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
             int has_pair = (pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= cb_ndw);
             uint32_t need_b = has_pair ? 128u : 64u;
             // camsplit: a derived ViewProj (WorldViewProj * World^-1) also needs the World block of this buffer
-            int sci = pl->watch_idx[w];
-            uint8_t slay = (sci >= 0 && sci < GVCAM_MAX_CAND) ? GCAM.cand[sci].layout : 0u;
+            uint8_t slay = pl->layout[w];
             int64_t swd = (slay & CAM_LAYOUT_SPLIT) ? (int64_t)od + 4 * (int64_t)CAM_SPLIT_K(slay) : -1;
             int has_w = swd >= 0 && (uint64_t)swd + 16u <= cb_ndw;
             if ((slay & CAM_LAYOUT_SPLIT) && !has_w) continue;
@@ -1065,7 +1066,11 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
             if (GVCAM_SPLIT_ON()) {   // camsplit: per-object buffer, ViewProj = WorldViewProj * World^-1 (preferred)
                 cam_vp_t sh[CAM_MAX_HITS];
                 int ns = cam_detect_vp_split(w1, ndw1, sh, CAM_MAX_HITS);
-                if (ns > 0) { memcpy(hits, sh, (size_t)ns * sizeof(sh[0])); nh = ns; GCAM.split_found++; }
+                // CAMSPLIT-b R1: replace the plain hits only in a per-draw / ring buffer or when none is a world ViewProj
+                int per_draw = (c->flags & PM4_CAMF_RING) || c->same_va_n < 3u;
+                if (ns > 0 && cam_split_prefer(per_draw, hits, nh > 0 ? nh : 0)) {
+                    memcpy(hits, sh, (size_t)ns * sizeof(sh[0])); nh = ns; GCAM.split_found++;
+                }
             }
             if (nh <= 0) {
                 if (!use_gpu && !c->prefer_gpu) {

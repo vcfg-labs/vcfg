@@ -192,7 +192,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         memcpy(words + od, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
         if (pair) memcpy(words + pd, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
     }
-    uint8_t layout = GCAM.cand[ci].layout;
+    uint8_t layout = pl.layout[w];   // CAMSPLIT-b S2: from the published plan
     if (ok && (layout & CAM_LAYOUT_SPLIT)) {   // camsplit: the World block of the per-object buffer too
         int64_t wd = (int64_t)od + 4 * (int64_t)CAM_SPLIT_K(layout);
         ok = wd >= 0 && (uint64_t)wd + 16u <= ndw && (uint64_t)wd + 16u <= 1024u &&
