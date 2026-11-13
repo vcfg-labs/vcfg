@@ -972,3 +972,86 @@ int cam_mv_table(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, float h[16], 
     for (int i = 0; i < 16; i++) h[i] = (float)(hom.h[i] / m);
     return CAM_MV_OK;
 }
+
+// ---- camtrust ---------------------------------------------------------------------------------------------------------
+uint32_t cam_bind_key(uint8_t stage, uint8_t kind, uint8_t ud_slot, uint16_t tbl_dw, uint32_t bytes)
+{
+    uint32_t sz = bytes / 64u;
+    if (sz > 63u) sz = 63u;
+    return ((uint32_t)(stage & 3u) << 30) | ((uint32_t)(kind & 1u) << 29) | ((uint32_t)(ud_slot & 15u) << 25) |
+           ((uint32_t)tbl_dw << 6) | sz;
+}
+
+uint32_t cam_ban_add(cam_ban_t *b, uint32_t key, uint32_t add)
+{
+    if (!b) return 0;
+    uint32_t i = 0;
+    while (i < b->n && b->key[i] != key) i++;
+    if (i == b->n) {
+        if (b->n < CAM_BAN_MAX) b->n++;
+        else {   // full: drop the entry with the fewest empty checks (a binding that keeps failing stays banned)
+            uint32_t lo = 0;
+            for (uint32_t k = 1; k < CAM_BAN_MAX; k++) if (b->empty[k] < b->empty[lo]) lo = k;
+            i = lo;
+        }
+        b->key[i] = key;
+        b->empty[i] = 0;
+    }
+    uint32_t t = (uint32_t)b->empty[i] + add;
+    b->empty[i] = (uint8_t)(t > 255u ? 255u : t);
+    return b->empty[i];
+}
+
+int cam_ban_is(const cam_ban_t *b, uint32_t key)
+{
+    if (!b) return 0;
+    for (uint32_t i = 0; i < b->n; i++) if (b->key[i] == key) return b->empty[i] >= CAM_BAN_EMPTY;
+    return 0;
+}
+
+void cam_ban_forget(cam_ban_t *b, uint32_t key)
+{
+    if (!b) return;
+    for (uint32_t i = 0; i < b->n; i++)
+        if (b->key[i] == key) { b->key[i] = b->key[b->n - 1u]; b->empty[i] = b->empty[b->n - 1u]; b->n--; return; }
+}
+
+void cam_ban_clear(cam_ban_t *b)
+{
+    if (!b) return;
+    b->n = 0;
+    b->clears++;
+}
+
+int cam_pick_hit(const cam_vp_t *hits, int n, int z_rev)
+{
+    int best = 0, best_p = -1000000;
+    for (int h = 0; h < n; h++) {
+        int z_ok = z_rev ? (hits[h].zmode != CAM_Z_STD) : (hits[h].zmode == CAM_Z_STD);
+        int p = (z_ok ? 100 : 0) + (hits[h].prev_dw >= 0 ? 40 : 0) - (hits[h].cam_rel ? 60 : 0) - (int)(hits[h].off_dw / 16u);
+        if (p > best_p) { best_p = p; best = h; }
+    }
+    return best;
+}
+
+int cam_refind(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t ndw1, double fx, double fy,
+               uint8_t zmode, uint32_t *off_dw, uint8_t *layout)
+{
+    if (!w0 || !w1 || !off_dw || !layout || !(fx > 0.0) || !(fy > 0.0)) return 0;
+    cam_vp_t hits[CAM_MAX_HITS];
+    int nh = cam_detect_vp(w1, ndw1, hits, CAM_MAX_HITS);
+    int best = -1, best_p = -1000000;
+    for (int h = 0; h < nh; h++) {
+        if (hits[h].zmode != zmode) continue;
+        if (cam_fabs(hits[h].fx - fx) > 0.02 * fx || cam_fabs(hits[h].fy - fy) > 0.02 * fy) continue;
+        cam_vp_t p0;
+        if (!cam_extract_vp_at(w0, ndw0, hits[h].off_dw, hits[h].layout, &p0)) continue;
+        if (p0.zmode != zmode || cam_fabs(p0.fx - fx) > 0.02 * fx) continue;
+        int p = (hits[h].cam_rel ? -60 : 0) - (int)(hits[h].off_dw / 16u);
+        if (p > best_p) { best_p = p; best = h; }
+    }
+    if (best < 0) return 0;
+    *off_dw = hits[best].off_dw;
+    *layout = hits[best].layout;
+    return 1;
+}

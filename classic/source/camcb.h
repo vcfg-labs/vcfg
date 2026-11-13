@@ -182,3 +182,30 @@ enum {
 // (double, TAA jitter removed from both matrices) scaled by 1 / max|h| before the rounding to float (the scale of a
 // homogeneous map is free). Returns CAM_MV_*; ang_deg (optional) = rotation between the two frames.
 int cam_mv_table(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, float h[16], double *ang_deg);
+
+// ---- camtrust (CAMTRUST_OPUS.md): keep the live camera search moving -------------------------------------------------
+// The 8-entry gvcam candidate pool is refilled by every scan (16 ranked bindings): a binding whose watched copies never
+// hold a ViewProj was evicted before its 4 empty checks and came back fresh, so it held a watch slot forever while the
+// binding with the camera waited outside the top 4. The ban list counts empty checks per binding key across evictions.
+#define CAM_BAN_MAX   32
+#define CAM_BAN_EMPTY 4u
+typedef struct {
+    uint32_t key[CAM_BAN_MAX];
+    uint8_t  empty[CAM_BAN_MAX];
+    uint32_t n, clears;
+} cam_ban_t;
+// binding key: stage (2 bits), kind (1), user-data slot (4), table dword (16 = 0xFFFF inline), size / 64 (6)
+uint32_t cam_bind_key(uint8_t stage, uint8_t kind, uint8_t ud_slot, uint16_t tbl_dw, uint32_t bytes);
+// add empty checks of a binding; returns its total (saturates at 255; the oldest key is reused when full)
+uint32_t cam_ban_add(cam_ban_t *b, uint32_t key, uint32_t add);
+int      cam_ban_is(const cam_ban_t *b, uint32_t key);          // total >= CAM_BAN_EMPTY
+void     cam_ban_forget(cam_ban_t *b, uint32_t key);            // the binding held a ViewProj after all
+void     cam_ban_clear(cam_ban_t *b);
+// the hit of one copy gvcam takes: Z mode as the scene's depth +100, in-buffer previous matrix +40, a camera-relative
+// matrix (no world translation: rotation only, useless for cam_mv) -60, earlier in the buffer first
+int      cam_pick_hit(const cam_vp_t *hits, int n, int z_rev);
+// the matrix moved inside a per-draw / per-shader buffer (CUSA00207: +0x0 in one dispatch, +0x1b0 in the next): a
+// ViewProj with the same intrinsics (fx, fy +- 2 %) and Z mode at one offset of BOTH copies (frames T-1 and T), not
+// camera-relative when a world one exists. 1 + *off_dw / *layout, else 0.
+int      cam_refind(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t ndw1, double fx, double fy,
+                    uint8_t zmode, uint32_t *off_dw, uint8_t *layout);
