@@ -442,6 +442,8 @@ static int gvcam_cand_prio(const gvcam_cand_t *c)
 {
     if (!c->used) return -1000000;
     int p = c->score;
+    // CAMLIVE: cam_mv can only follow CPU-readable VS / PS bindings; rank geometry-pass VS / PS ahead of CS TAA ties
+    if (GVCAM_SPLIT_ON() && c->stage != CAM_STAGE_CS && !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) p += 25;
     if (c->tr.trusted) p += 10000;
     else if (c->seeded) p += 2000;
     else if (c->vp_known) p += 500 + (int)c->tr.good * 20;
@@ -675,7 +677,7 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
         if (va < 0x100000ull || va >= (1ull << 47) || (va & 3ull) || cb_b < 64u) continue;
         uint8_t *dst = g_gcc->cb_cpu[bank][s][w];
         uint32_t cb_ndw = cb_b / 4u;
-        if (pl->vp_known[w] && pl->off_dw[w] + 16u <= cb_ndw) {
+        if (pl->vp_known[w] && pl->watch[w].kind != CAM_KIND_SRT && pl->off_dw[w] + 16u <= cb_ndw) {
             uint32_t od = pl->off_dw[w];
             int32_t pd = pl->prev_dw[w];
             int has_pair = (pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= cb_ndw);
@@ -1320,6 +1322,8 @@ static void gvcam_seed_from_cache(int gc_ready)
     if (!g_gvc_cam[0]) return;
     cam_cache_ent_t ce;
     if (!cam_cache_parse(g_gvc_cam, &ce)) return;
+    // CAMLIVE: cam_mv cannot follow CS bindings; ignore a cached CS entry when cam_mv is armed so VS / PS is found
+    if (GVCAM_SPLIT_ON() && ce.stage == CAM_STAGE_CS) return;
     int idx = 0;
     if (GCAM.ncand < GVCAM_MAX_CAND) idx = GCAM.ncand++;
     gvcam_cand_t *c = &GCAM.cand[idx];

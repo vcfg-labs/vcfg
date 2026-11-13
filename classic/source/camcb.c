@@ -168,7 +168,7 @@ int cam_vsharp_cb(const uint32_t w[4], uint64_t *base_out, uint32_t *bytes_out, 
         uint32_t sel = (w[3] >> (3 * c)) & 7u;
         if (sel == 2u || sel == 3u) return 0;
     }
-    uint64_t base = ((uint64_t)(w[1] & 0xFFFFu) << 32) | (uint64_t)(w[0] & ~3u);
+    uint64_t base = ((uint64_t)(w[1] & 0xFFFu) << 32) | (uint64_t)(w[0] & ~3u);   // CAMLIVE: 44-bit GNM buffer VA (w1[15:12] MTYPE)
     uint32_t stride = (w[1] >> 16) & 0x3FFFu;
     uint64_t bytes = (uint64_t)w[2] * (stride ? (uint64_t)stride : 1ull);
     if (bytes < 64ull || bytes > 4096ull || base < 0x100000ull || base >= (1ull << 47)) return 0;
@@ -1203,4 +1203,11 @@ int cam_refind2(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t 
     *off0 = o0;
     *layout = l1;
     return 1;
+}
+
+int cam_refind_at(const uint32_t *w, uint32_t ndw, double fx, double fy, uint8_t zmode, uint32_t *off_dw,
+                  uint8_t *layout)
+{
+    if (!w || !off_dw || !layout || !(fx > 0.0) || !(fy > 0.0)) return 0;
+    return cam_refind_one(w, ndw, fx, fy, zmode, -1, off_dw, layout);
 }

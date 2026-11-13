@@ -142,6 +142,7 @@ typedef struct {
 #define PM4_CAM_OUT_MAX    16   // max ranked camera CB candidates kept after pm4_rank
 #define PM4_CAM_ZSLOTS      8   // distinct depth RT bases tracked per frame for main-depth zdraw share
 #define PM4_CAM_TBL_CACHE  32   // shared EUD/SRT tables cached so seen_tbl skips still credit zdraws in O(1)
+#define PM4_CAM_TBL_EXT   256   // CAMLIVE: overflow table cache matching seen_tbl[256] (CUSA00207 > 32 early shadow tables)
 #define PM4_MAX_CAM_WATCH   4   // watched bindings resolved during PM4_TRACK on capture frames
 
 #define PM4_CAMF_VSHARP  0x0001u  // 4-dword V# constant buffer (64..4096 B, bit 29 MTYPE allowed, ADD_TID rejected)
@@ -309,6 +310,7 @@ typedef struct {
     uint32_t ncam_watch; pm4_cam_watch_t cam_watch[PM4_MAX_CAM_WATCH];
     uint64_t cam_z_base[PM4_CAM_ZSLOTS]; uint32_t ncam_z;
     uint64_t cam_tbl_ptr[PM4_CAM_TBL_CACHE]; uint64_t cam_tbl_mask[PM4_CAM_TBL_CACHE]; uint32_t ncam_tbl;
+    uint64_t cam_tbl_ext_ptr[PM4_CAM_TBL_EXT]; uint64_t cam_tbl_ext_mask[PM4_CAM_TBL_EXT]; uint32_t ncam_tbl_ext;
     // CAMFIX (pm4_rank): the depth target the camera bindings are ranked against (the display-shaped depth with the most
     // z-draws: the geometry pass), and the descriptor + ordinal gvcam anchors its watch to. cam_main_ok 0 = none.
     int cam_main_ok; uint64_t cam_main_base; pm4_desc_t cam_main_desc; uint32_t cam_main_ord, cam_main_zdraws;

@@ -239,3 +239,7 @@ int cam_split_prefer(int per_draw, const cam_vp_t *plain, int np);
 // best hit (same intrinsics +-2 %, same Z mode, a world matrix before a camera-relative one) in each copy, same layout.
 int cam_refind2(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t ndw1, double fx, double fy,
                 uint8_t zmode, uint32_t *off1, uint32_t *off0, uint8_t *layout);
+// CAMLIVE: locate the camera in one SRT copy (same intrinsics +-2 %, same Z mode, world matrix before camera-relative)
+// for cam_mv live capture when the draw the watch met on frame T puts ViewProj at another offset than the published one.
+int cam_refind_at(const uint32_t *w, uint32_t ndw, double fx, double fy, uint8_t zmode, uint32_t *off_dw,
+                  uint8_t *layout);
