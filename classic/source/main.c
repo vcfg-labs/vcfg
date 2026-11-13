@@ -4656,9 +4656,45 @@ static void cfg_save_game_ini(void)
     lg("config saved to %s\n", path);
 }
 
+// the profile's HEADER / STATE line (and the evidence pack's snapshot, gv_evpack_bind): build, display, ladder, memory,
+// flags. IO thread.
+static size_t prof_state_line(char *h, size_t cap, const char *kind)
+{
+    uint32_t prof_flips = g_flips + g_vo_submit_flips;
+    size_t flex = 0;
+    ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex);
+    OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
+    sceKernelGetSystemSwVersion(&sw);
+    char fl[128]; size_t fo = 0;
+    static const char *fn[] = { "mv_fg", "depth_fg", "gv_wide", "gv_scan", "netpool", "notify", "scanlog",
+                                "canvas_10bit", "gmv_flags", "depth_probe", "late60", "cam_cb", "evpack" };
+    for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
+        char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
+        OrbisKernelStat st;
+        if (sceKernelStat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
+            int k = snprintf(fl + fo, sizeof(fl) - fo, "%s%s", fo ? "," : "", fn[i]); if (k > 0) fo += (size_t)k;
+        }
+    }
+    fl[fo] = 0;
+    int np_on = 0;
+#ifdef VCFG_NETPOOL
+    np_on = g_np.on;
+#endif
+    int n = snprintf(h, cap, "%s v1: title %s ver %s git %s boot %08x fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
+                     "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
+                     "64K 0x%zx, flexible free 0x%zx | flags %s", kind, g_title_id, gv_appver(),
+                     VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(),
+                     g_attr.format, g_attr.tilingMode, g_bw, g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps,
+                     g_inert_reason, g_canvas_mode, np_on, g_cfg.framegen, sceKernelGetDirectMemorySize(),
+                     dm_avail(0x200000), dm_avail(0x10000), flex, fo ? fl : "none");
+    return n > 0 ? (size_t)n : 0;
+}
+static size_t evp_state_line(char *out, size_t cap) { return prof_state_line(out, cap, "SNAP state"); }
+
 static void *io_thread(void *arg)
 {
     (void)arg;
+    gv_evpack_bind(evr_ops(), evp_state_line);   // evidence pack (evpack.h): writer + main's state line
     unsigned poll_n = 0;
     int no_flip_logged = 0, inert_checked = 0, busy = 1;
     uint64_t io_t0 = sceKernelGetProcessTime(), cfg_t = io_t0, cpu_t = io_t0;
@@ -4753,32 +4789,7 @@ static void *io_thread(void *arg)
                 if (prof_enabled() && prof_flips >= 120u && (!prof_hdr || io_now - prof_state_t >= 60000000ull)) {
                     prof_state_t = io_now;
                     char h[384];
-                    size_t flex = 0;
-                    ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex);
-                    OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
-                    sceKernelGetSystemSwVersion(&sw);
-                    char fl[96]; size_t fo = 0;
-                    static const char *fn[] = { "mv_fg", "depth_fg", "gv_wide", "gv_scan", "netpool", "notify", "scanlog",
-                                                "canvas_10bit", "gmv_flags", "depth_probe", "late60" };
-                    for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
-                        char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
-                        OrbisKernelStat st;
-                        if (sceKernelStat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
-                            int k = snprintf(fl + fo, sizeof(fl) - fo, "%s%s", fo ? "," : "", fn[i]); if (k > 0) fo += (size_t)k;
-                        }
-                    }
-                    fl[fo] = 0;
-                    int np_on = 0;
-#ifdef VCFG_NETPOOL
-                    np_on = g_np.on;
-#endif
-                    snprintf(h, sizeof(h), "%s v1: title %s ver %s git %s boot %08x fw %s plugin %s neo %d display fmt 0x%x tiling %u %ux%u pitch %u "
-                             "| frames %u 60fps %d inert '%s' canvas %d netpool %d framegen %d | DM total 0x%zx free 2M 0x%zx "
-                             "64K 0x%zx, flexible free 0x%zx | flags %s", prof_hdr ? "STATE" : "HEADER", g_title_id, gv_appver(),
-                             VCFG_BUILD_SHA, (unsigned)vcfg_boot_nonce(), sw.VersionString, VCFG_TRACE_VERSION, sceKernelIsNeoMode(),
-                             g_attr.format, g_attr.tilingMode, g_bw, g_bh, g_attr.pitchInPixel, prof_flips, g_detected_60fps,
-                             g_inert_reason, g_canvas_mode, np_on, g_cfg.framegen, sceKernelGetDirectMemorySize(),
-                             dm_avail(0x200000), dm_avail(0x10000), flex, fo ? fl : "none");
+                    prof_state_line(h, sizeof(h), prof_hdr ? "STATE" : "HEADER");
                     prof_text(h);
                     char st2[256]; prof_stats(st2, sizeof(st2)); prof_text(st2);
                     prof_hdr = 1;

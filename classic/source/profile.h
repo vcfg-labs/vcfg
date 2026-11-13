@@ -30,7 +30,8 @@
 #define PROF_WBUF_SZ    16384u     // write buffer before sceKernelWrite
 #define PROF_BUDGET_US  5000u      // total IO-thread budget per tick (<= 5 ms, incl. targets)
 
-enum { PROF_R_TEXT = 1, PROF_R_SUBMITS = 2, PROF_R_CHUNK = 3, PROF_R_END = 4, PROF_R_PAIR = 5 };
+enum { PROF_R_TEXT = 1, PROF_R_SUBMITS = 2, PROF_R_CHUNK = 3, PROF_R_END = 4, PROF_R_PAIR = 5,
+       PROF_R_SAME = 7 };   // SAME (evpack only): CHUNK header (28 B) + u32 FNV-1a hash + u32 flags, data = an earlier CHUNK
 enum { PROF_K_DCB = 0, PROF_K_IB = 1, PROF_K_TABLE = 2, PROF_K_TARGET = 3 };   // a constant buffer is a TABLE chunk
 // constant buffer V# (SQ_BUF_RSRC) -> base and dwords to copy; 0 = not a 64 .. 4096-byte buffer (pure, host-tested)
 int prof_vsharp_cb(const uint32_t w[4], uint64_t *base, uint32_t *ndw);

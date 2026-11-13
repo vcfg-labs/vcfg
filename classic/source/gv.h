@@ -6,6 +6,7 @@
 // Design and test plan: docs/VELOCITY_RU.md.
 #pragma once
 #include <stdint.h>
+#include "evpack.h"
 
 #define GV_MAXE 24          // DCB entries we hand to the driver per submit call (game's + ours)
 
@@ -26,6 +27,9 @@
 int  gv_load(void *(*alloc)(size_t len, size_t align, int type));
 // gpu_init: where the three shaders were copied (offsets from gpu base) and their RSRC words
 void gv_set_shaders(uint8_t *gpu, uint32_t off_gv8, uint32_t off_gvc8, uint32_t off_warp8g, uint32_t off_gvz8);
+// io thread start: the evidence pack's writer (evr_ops(), evpack_rounds.c) and main's state line (ladder, memory,
+// display, flags) for its snapshots; without it the pack is off (gvevpack.h)
+void gv_evpack_bind(const evp_ops_t *ops, size_t (*state)(char *out, size_t cap));
 // gpu_init: pcopy8 (same gpu base) for the motion pairs' full-resolution scenes (gvpairs.h, pairs_full)
 void gv_pairs_set_pcopy(uint32_t off, uint32_t rsrc1, uint32_t rsrc2);
 // main.c IO thread, once the netpool is READY: its free tail (after the canvas groups) for the pairs' grids

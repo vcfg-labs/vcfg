@@ -36,13 +36,30 @@ void prof_close(int fd);
 #define PROF_DIR "/data/bb_probe"
 #endif
 
+// A second instance of this writer (evpack_rounds.c: the evidence pack, evpack.h) includes this file with PROF_I_EVR
+// and its own public names: own file / cap / rounds (runtime), memory attached only while it runs (FlexibleMemory), and a
+// cross-round dedupe of unchanged chunks (SAME records). Every knob defaults to the profile: built alone this file is the
+// profile exactly as before.
+#ifndef PROF_I_CAP
+#define PROF_I_CAP    PROF_CAP
+#endif
+#ifndef PROF_I_ROUNDS
+#define PROF_I_ROUNDS PROF_ROUNDS
+#endif
+#ifndef PROF_I_MAGIC
+#define PROF_I_MAGIC  PROF_MAGIC
+#endif
+#ifndef PROF_I_PON0
+#define PROF_I_PON0   1
+#endif
+
 #define P_TYPE(h)  ((h) >> 30)
 #define P_COUNT(h) (((h) >> 16) & 0x3FFFu)
 #define P_OP(h)    (((h) >> 8) & 0xFFu)
 
 // ---------------------------------------------------------------------------------------------------------------
 // game thread
-static volatile int g_pon = 1;        // 0 = off (flag) / closed: nothing at all
+static volatile int g_pon = PROF_I_PON0;   // 0 = off (flag) / closed: nothing at all
 static volatile int g_parm = 0;       // a capture wants the entry lists
 static struct { prof_ent_t e[PROF_MAXE]; uint32_t n, ents, calls, cut; uint64_t dw; } g_pc;
 static struct { volatile uint32_t seq; prof_ent_t e[PROF_MAXE]; uint32_t n, calls, cut, frame; } g_pub;
@@ -105,15 +122,30 @@ static uint32_t g_pbytes = 0;
 static int (*g_prd)(const void *p, size_t n) = NULL;
 static uint32_t g_pgame = 0;          // the largest game frame (draws) a scan saw
 static uint64_t g_popen_t = 0;
+#ifdef PROF_I_EVR
+// evpack: the large tables live in a block mapped only while the pack runs (prof_i_attach); NULL = no rounds
+static struct { uint64_t a; uint32_t ndw; uint8_t kind, depth; } *g_pq = NULL;
+#else
 static struct { uint64_t a; uint32_t ndw; uint8_t kind, depth; } g_pq[PROF_MAXP];
+#endif
 static uint32_t g_pqn = 0, g_pqi = 0, g_pqc = 0;   // g_pqc: the constant-buffer pass (v2 camera)
+#ifdef PROF_I_EVR
+static uint64_t *g_pseen = NULL;
+#else
 static uint64_t g_pseen[PROF_SEEN];
+#endif
 static struct { uint64_t a, bytes; char desc[112]; } g_ptg[PROF_TGT_N];
 static uint32_t g_ptgn = 0;
 static uint32_t g_round = 0, g_next = 0, g_rgoal = 0, g_rdcb = 0, g_rmiss = 0;
 static uint32_t g_rframe = ~0u, g_lastf = ~0u, g_tdone = 0, g_tblk = 0;
+#ifdef PROF_I_EVR
+static uint32_t *g_sh = NULL, *g_stage = NULL;
+#define PROF_I_DD 4096u               // cross-round dedupe slots: {addr, ndw, hash} of single-slice chunks already written
+static struct { uint64_t a; uint32_t ndw, hash; } *g_pdd = NULL;
+#else
 static uint32_t g_sh[0x400];          // SH register shadow of the parse (user-data pointers are often split in 2 writes)
 static uint32_t g_stage[4096];        // 16 KB staging
+#endif
 static uint8_t g_wbuf[PROF_WBUF_SZ];  // 16 KB write buffer before sceKernelWrite
 static uint32_t g_wlen = 0;
 static uint64_t g_wflush_t = 0;
@@ -122,7 +154,7 @@ void prof_set_readable(int (*fn)(const void *p, size_t n)) { g_prd = fn; }
 int prof_enabled(void) { return g_pon && g_pst8 != 2; }
 void prof_game_frame(uint32_t draws) { if (draws > g_pgame) g_pgame = draws; }
 
-static int prof_room(uint32_t n) { return g_pst8 == 1 && g_pbytes + n + 64u <= PROF_CAP; }
+static int prof_room(uint32_t n) { return g_pst8 == 1 && g_pbytes + n + 64u <= PROF_I_CAP; }
 static void prof_flush(void)
 {
     if (g_pfd >= 0 && g_wlen) prof_write(g_pfd, g_wbuf, g_wlen);
@@ -261,6 +293,50 @@ static void prof_parse_chunk(prof_pstate_t *ps, const uint32_t *p, uint32_t n, u
     }
 }
 
+#ifdef PROF_I_EVR
+// FNV-1a over 32-bit words, continued from h (2166136261 to start; tools/evpack_read.py computes the same over a
+// CHUNK's data)
+static uint32_t prof_i_hash(uint32_t h, const uint32_t *w, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+// the hash of a chunk larger than one slice, read in place (each slice g_prd-checked first; only hashed, never
+// parsed); 0 = a slice is not readable (no dedupe)
+static uint32_t prof_i_hash_live(const uint32_t *src, uint32_t ndw)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t o = 0; o < ndw; o += 4096u) {
+        uint32_t n = ndw - o < 4096u ? ndw - o : 4096u;
+        if (!g_prd(src + o, (size_t)n * 4u)) return 0;
+        const volatile uint32_t *v = (const volatile uint32_t *)(src + o);
+        for (uint32_t i = 0; i < n; i++) h = (h ^ v[i]) * 16777619u;
+    }
+    return h ? h : 1u;
+}
+static uint32_t prof_i_slot(uint64_t a, uint32_t ndw, int put)
+{
+    uint32_t j0 = (uint32_t)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 52) & (PROF_I_DD - 1u);
+    for (uint32_t i = 0; i < 16u; i++) {
+        uint32_t j = (j0 + i) & (PROF_I_DD - 1u);
+        if ((g_pdd[j].a == a && g_pdd[j].ndw == ndw) || (put && !g_pdd[j].a)) return j;
+    }
+    return ~0u;   // not there / full
+}
+// 1 = the same (address, size, content) was written in full before: a SAME record now
+static int prof_i_dd_find(uint64_t a, uint32_t ndw, uint32_t hsh)
+{
+    uint32_t j = prof_i_slot(a, ndw, 0);
+    return hsh && j != ~0u && g_pdd[j].hash == hsh;
+}
+static void prof_i_dd_put(uint64_t a, uint32_t ndw, uint32_t hsh)
+{
+    uint32_t j = prof_i_slot(a, ndw, 1);
+    if (j == ~0u) return;
+    g_pdd[j].a = a; g_pdd[j].ndw = ndw; g_pdd[j].hash = hsh;
+}
+#endif
+
 // copy ndw dwords at a into a CHUNK record via <= 16 KB slices; g_prd checked right before each slice, parsed from g_stage.
 // Flags: PROF_F_CHANGED if a g_prd-guarded post-slice sample differs from g_stage; PROF_F_CUT if capped or unmapped mid-copy
 static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t entry, int depth)
@@ -269,11 +345,26 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
     uint32_t flags = 0;
     if (ndw > PROF_IB_MAX) { ndw = PROF_IB_MAX; flags |= PROF_F_CUT; }
     if (!prof_room(ndw * 4u + 40u)) return 0;
+#ifdef PROF_I_EVR
+    if (g_pbytes + ndw * 4u + 40u + PROF_I_RESERVE > PROF_I_CAP) return 0;   // evpack: the previews' room stays free
+#endif
     const uint32_t *src = (const uint32_t *)(uintptr_t)a;
     uint32_t n0 = ndw < 4096u ? ndw : 4096u;
     if (!g_prd(src, (size_t)n0 * 4u)) return 0;
     memcpy(g_stage, src, (size_t)n0 * 4u);
-    prof_rec(PROF_R_CHUNK, 28u + ndw * 4u + 4u);
+    int same = 0;
+    uint32_t hsh = 0, hw = 2166136261u;
+#ifdef PROF_I_EVR
+    // evpack: a chunk whose address, size and content were already written in full in an earlier round becomes a
+    // 36-byte SAME record (the reader takes the data from that CHUNK); it is still copied slice by slice and parsed
+    // for what it references. One slice: hashed from g_stage; larger: hashed in place first (reads only)
+    if (g_pdd) {
+        hsh = ndw <= 4096u ? prof_i_hash(2166136261u, g_stage, ndw) : prof_i_hash_live(src, ndw);
+        same = prof_i_dd_find(a, ndw, hsh);
+    }
+#endif
+    if (same) prof_rec(PROF_R_SAME, 36u);
+    else prof_rec(PROF_R_CHUNK, 28u + ndw * 4u + 4u);
     struct { uint64_t a; uint32_t kind, frame, round; uint16_t call, entry; uint32_t ndw; } h =
         { a, (uint32_t)kind, g_rframe, g_round, call, entry, ndw };
     prof_raw(&h, 28);
@@ -323,8 +414,17 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
                 }
             }
         }
-        prof_raw(g_stage, n * 4u);
+        if (!same) {
+            prof_raw(g_stage, n * 4u);
+#ifdef PROF_I_EVR
+            if (g_pdd) hw = prof_i_hash(hw, g_stage, n);
+#endif
+        }
     }
+#ifdef PROF_I_EVR
+    if (!same && g_pdd) prof_i_dd_put(a, ndw, hw);   // the hash of what was written (the reader's)
+#endif
+    if (same) prof_raw(&hsh, 4);
     prof_raw(&flags, 4);
     return 1;
 }
@@ -368,6 +468,10 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
 {
     if (!g_pon || g_pst8 == 2) return;
     uint64_t t0 = prof_now();
+#ifdef PROF_I_EVR
+    (void)title; (void)ver;
+    if (g_pst8 == 0) return;   // opened by prof_i_open only
+#else
     if (g_pst8 == 0) {
         if (!title || !title[0] || !strncmp(title, "UNKNOWN", 7)) return;
         if (!g_popen_t) g_popen_t = now;
@@ -387,7 +491,7 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
         g_pst8 = 1;
         g_wlen = 0;
         g_wflush_t = now;
-        memset(g_pseen, 0, sizeof(g_pseen));
+        memset(g_pseen, 0, PROF_SEEN * sizeof(g_pseen[0]));
         g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_tdone = 0; g_tblk = 0;
         prof_raw(PROF_MAGIC, 8);
         char t[200];
@@ -396,10 +500,23 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
                  PROF_CAP >> 20, PROF_ROUNDS);
         prof_text(t);
     }
+#endif
     int freq = __atomic_exchange_n(&g_pflush_req, 0, __ATOMIC_ACQ_REL);
     if (g_wlen && (freq || now - g_wflush_t >= 1000000ull)) { prof_flush(); g_wflush_t = now; }
+#ifdef PROF_I_EVR
+    if (!g_pq) return;   // no memory attached: text and records only
+    if (g_round < PROF_I_ROUNDS && g_pbytes + PROF_I_RESERVE > PROF_I_CAP) {   // room kept for the previews
+        char t[160];
+        snprintf(t, sizeof(t), "ROUNDS stopped at round %u: %u bytes + %u kept for the previews > cap %u", g_round,
+                 g_pbytes, (unsigned)PROF_I_RESERVE, (unsigned)PROF_I_CAP);
+        prof_text(t);
+        g_round = PROF_I_ROUNDS;
+        g_parm = 1;   // 'CAPTURE done' below
+    }
+#else
     if (g_pbytes + (1u << 20) > PROF_CAP) { prof_end("cap reached"); return; }
-    if (g_round >= PROF_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); } return; }
+#endif
+    if (g_round >= PROF_I_ROUNDS) { if (g_parm) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); } return; }
     if (g_pgame < 64u || !g_prd) { g_parm = 0; return; }   // gameplay only (a game-size scan seen)
     g_parm = 1;
     if (g_rgoal == 0 || g_next < g_rgoal) {   // latest published frame for round start / DCB capture
@@ -431,7 +548,7 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
             uint32_t hd[4] = { g_round, fr, n, cut };
             prof_raw(hd, 16);
             prof_raw(e, n * 16u);
-            memset(g_sh, 0, sizeof(g_sh));
+            memset(g_sh, 0, 0x400u * sizeof(g_sh[0]));
             g_pqc = 0;
         }
     latched:
@@ -475,9 +592,9 @@ void prof_io_tick(const char *title, const char *ver, uint64_t now)
     snprintf(s, sizeof(s), "ROUND %u done: %u entries, %u IBs / tables, %u targets, %u bytes so far", g_round, g_rdcb,
              g_pqn, g_ptgn, g_pbytes);
     prof_text(s);
-    memset(g_pseen, 0, sizeof(g_pseen));
+    memset(g_pseen, 0, PROF_SEEN * sizeof(g_pseen[0]));
     g_round++; g_next = 0; g_rgoal = 0; g_rdcb = 0; g_rmiss = 0; g_pqn = 0; g_pqi = 0; g_pqc = 0; g_tdone = 0; g_tblk = 0;
-    if (g_round >= PROF_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); }
+    if (g_round >= PROF_I_ROUNDS) { g_parm = 0; prof_text("CAPTURE done"); prof_flush(); }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -501,3 +618,68 @@ void prof_rec_close(void)
     static const uint8_t z[256];
     while (g_precl) { uint32_t n = g_precl < 256u ? g_precl : 256u; prof_raw(z, n); g_precl -= n; }
 }
+
+#ifdef PROF_I_EVR
+// ---------------------------------------------------------------------------------------------------------------
+// evpack instance API (evpack_rounds.c). IO thread only, except prof_i_quiesce's wait for the game thread's try-lock.
+size_t prof_i_mem_need(void)
+{
+    return (size_t)PROF_MAXP * sizeof(g_pq[0]) + (size_t)PROF_SEEN * 8u + 0x400u * 4u + 4096u * 4u +
+           (size_t)PROF_I_DD * sizeof(g_pdd[0]);
+}
+// blk: prof_i_mem_need() bytes (zeroed here), NULL = detach (rounds off). Only while the game thread is quiet (g_pon 0).
+void prof_i_attach(void *blk)
+{
+    if (!blk) { g_pq = NULL; g_pseen = NULL; g_sh = NULL; g_stage = NULL; g_pdd = NULL; return; }
+    uint8_t *b = (uint8_t *)blk;
+    memset(b, 0, prof_i_mem_need());
+    g_pq = (void *)b;                      b += (size_t)PROF_MAXP * sizeof(g_pq[0]);
+    g_pseen = (uint64_t *)(void *)b;       b += (size_t)PROF_SEEN * 8u;
+    g_sh = (uint32_t *)(void *)b;          b += 0x400u * 4u;
+    g_stage = (uint32_t *)(void *)b;       b += 4096u * 4u;
+    g_pdd = (void *)b;
+}
+// the game thread stops touching this instance: g_pon 0, then the try-lock is taken once (held for microseconds by a
+// submit / flip in progress) and released
+void prof_i_quiesce(void)
+{
+    __atomic_store_n(&g_pon, 0, __ATOMIC_RELEASE);
+    g_parm = 0;
+    while (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) {}
+    __atomic_store_n(&g_plk, 0u, __ATOMIC_RELEASE);
+}
+// a new file: every capture state reset (rounds, queues, targets, statistics), magic + OPEN line; 1 = open
+int prof_i_open(const char *path, const char *old, const char *open_line)
+{
+    prof_i_quiesce();
+    if (g_pfd >= 0) { prof_flush(); prof_close(g_pfd); g_pfd = -1; }
+    g_pst8 = 0; g_pbytes = 0; g_wlen = 0; g_precl = 0;
+    g_pqn = g_pqi = g_pqc = 0; g_ptgn = 0;
+    g_round = g_next = g_rgoal = g_rdcb = g_rmiss = 0; g_rframe = ~0u; g_lastf = ~0u; g_tdone = g_tblk = 0;
+    g_pgame = 0; g_pcont = 0;
+    memset(&g_pst, 0, sizeof(g_pst));
+    memset((void *)g_phist, 0, sizeof(g_phist));
+    __atomic_store_n(&g_pub.seq, 0u, __ATOMIC_RELEASE);
+    g_pc.n = g_pc.ents = g_pc.calls = g_pc.cut = 0; g_pc.dw = 0;
+    if (g_pseen) memset(g_pseen, 0, PROF_SEEN * sizeof(g_pseen[0]));
+    if (g_pdd) memset(g_pdd, 0, PROF_I_DD * sizeof(g_pdd[0]));
+    g_pfd = prof_open_file(path, old);
+    if (g_pfd < 0) { g_pst8 = 2; return 0; }
+    g_pst8 = 1;
+    g_wflush_t = prof_now();
+    prof_raw(PROF_I_MAGIC, 8);
+    if (open_line && open_line[0]) prof_text(open_line);
+    prof_flush();
+    __atomic_store_n(&g_pon, 1, __ATOMIC_RELEASE);   // the game thread may publish entry lists again
+    return 1;
+}
+void prof_i_close(const char *why)
+{
+    prof_i_quiesce();
+    prof_end(why);
+}
+int prof_i_is_open(void) { return g_pst8 == 1 && g_pfd >= 0; }
+int prof_i_rounds_done(void) { return g_round >= PROF_I_ROUNDS; }
+uint32_t prof_i_round(void) { return g_round; }
+uint32_t prof_i_bytes(void) { return g_pbytes; }
+#endif
