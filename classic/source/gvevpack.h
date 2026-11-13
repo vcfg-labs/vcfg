@@ -35,15 +35,22 @@ static void evp_say(const char *s)
 }
 
 static void evp_marker_path(char *p, size_t n) { snprintf(p, n, GV_DIR "/evpack-%s.done", g_title); }
-static int evp_marker_read(char *b, int cap)
+// EVPACK-b (review M1): the whole file, in 512-byte pieces (it grows with every build); bits as evp_mscan_t.has
+static uint32_t evp_marker_read(void)
 {
-    char p[96];
+    char p[96], b[512];
     evp_marker_path(p, sizeof(p));
-    int fd = sceKernelOpen(p, 0, 0), n = -1;
-    if (fd >= 0) { n = (int)sceKernelRead(fd, b, (size_t)cap - 1u); sceKernelClose(fd); }
-    if (n < 0) n = 0;
-    b[n] = 0;
-    return n;
+    evp_mscan_t m;
+    memset(&m, 0, sizeof(m));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    for (int k = 0; k < 4096; k++) {   // <= 2 MB: a marker file is a few lines per build
+        long n = (long)sceKernelRead(fd, b, sizeof(b));
+        if (n <= 0) break;
+        evp_mscan_feed(&m, b, (size_t)n, VCFG_BUILD_SHA);
+    }
+    sceKernelClose(fd);
+    return evp_mscan_end(&m, VCFG_BUILD_SHA);
 }
 static void evp_marker_add(char phase)
 {
@@ -281,15 +288,15 @@ static void evp_tick(uint64_t now)
         if (fd >= 0) { n = (int)sceKernelRead(fd, b, sizeof(b) - 1u); sceKernelClose(fd); }
         if (n >= 0) b[n] = 0;
         evp_cfg_parse(&EVC, n >= 0 ? b : NULL);
-        char m[1024];
-        evp_marker_read(m, (int)sizeof(m));
-        int as = !EVC.again && (evp_marker_has(m, 'a', VCFG_BUILD_SHA) || evp_marker_has(m, 'A', VCFG_BUILD_SHA));
-        int bs = !EVC.again && (evp_marker_has(m, 'b', VCFG_BUILD_SHA) || evp_marker_has(m, 'B', VCFG_BUILD_SHA));
+        uint32_t mh = evp_marker_read();
+        int as = !EVC.again && (mh & 3u);
+        int bs = !EVC.again && (mh & 12u);
+        if (EVC.again) lg("EVPACK %s: 'again' (dev only): the marker incl. the crash lines a / b is ignored\n", g_title);
         evp_init(&EVP, EVC.on, as, bs);
         g_evo->set_readable(prof_rd);
         GE.cam = evp_cam_record;
         lg("EVPACK %s: %s%s%s rounds %u\n", g_title, EVC.on ? "on" : "off (flag)",
-           as ? (evp_marker_has(m, 'A', VCFG_BUILD_SHA) ? ", part A written by this build" :
+           as ? ((mh & 2u) ? ", part A written by this build" :
                  ", part A was interrupted in an earlier launch (not repeated)") : "",
            bs ? ", part B already done or attempted" : "", EVC.rounds);
         if (evp_quiet(&EVP)) return;

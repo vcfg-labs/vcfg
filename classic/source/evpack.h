@@ -21,7 +21,9 @@
 // rounds' tables (~230 KB) are FlexibleMemory mapped only while part A runs and only with >= 4 MB more free, else the
 // rounds are skipped with a line. Nothing while LOCKED: the LOCK is held back (<= 15 s, once per title and build) until
 // the post-lock part is captured; after both parts (or with both marker lines) the plugin does no evpack work at all.
-// Flag /data/bb_probe/evpack: absent = on; 'off' = off; 'rounds=N' (1..8, default 4); 'again' = ignore the marker.
+// Flag /data/bb_probe/evpack: absent = ON (the pack is on by default in every build that has it; list it in the release
+// notes); 'off' = off; 'rounds=N' (1..8, default 4); 'again' = ignore the marker - DEV ONLY: it also ignores the 'a' / 'b'
+// crash lines, so a part that crashed the game runs (and may crash) again on every launch.
 // This header is the pure part (no PS4 calls; host-tested by tools/tests/test_evpack.py) + the writer interface.
 #pragma once
 #include <stdint.h>
@@ -87,6 +89,32 @@ static inline int evp_marker_line(char *out, size_t cap, char phase, const char 
     for (const char *s = ver && ver[0] ? ver : "?"; *s && o + 2u < cap; s++) out[o++] = *s;
     out[o++] = '\n'; out[o] = 0;
     return (int)o;
+}
+
+// EVPACK-b (review M1): the marker file grows by up to 4 lines per build; it is scanned line by line in pieces of any
+// size (no fixed buffer: a line of this build anywhere in the file is found). has: 1 'a', 2 'A', 4 'b', 8 'B'
+typedef struct { char line[96]; uint32_t n, has; int over; } evp_mscan_t;
+static inline void evp_mscan_line(evp_mscan_t *m, const char *sha)
+{
+    m->line[m->n] = 0;
+    if (!m->over) {
+        static const char ph[4] = { 'a', 'A', 'b', 'B' };
+        for (int i = 0; i < 4; i++) if (evp_marker_has(m->line, ph[i], sha)) m->has |= 1u << i;
+    }
+    m->n = 0; m->over = 0;
+}
+static inline void evp_mscan_feed(evp_mscan_t *m, const char *p, size_t n, const char *sha)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == '\n') { evp_mscan_line(m, sha); continue; }
+        if (m->n + 1u < sizeof(m->line)) m->line[m->n++] = p[i];
+        else m->over = 1;   // longer than any marker line: never matches
+    }
+}
+static inline uint32_t evp_mscan_end(evp_mscan_t *m, const char *sha)
+{
+    if (m->n) evp_mscan_line(m, sha);
+    return m->has;
 }
 
 // ---- the state machine (IO thread). States and what the glue does on each action (gvevpack.h).

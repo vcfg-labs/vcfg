@@ -123,7 +123,24 @@ int main(void)
     char l[64];
     ASSERT(evp_marker_line(l, sizeof(l), 'A', "768fdb1", "01.32") == 16 && !strcmp(l, "A 768fdb1 01.32\n"));
     ASSERT(evp_marker_has(l, 'A', "768fdb1"));
-    printf("A1 flag + marker: OK\n");
+    {   /* EVPACK-b (review M1): a marker of many builds, read in odd-size pieces; this build's line at the end */
+        static char big[8192]; size_t o = 0;
+        for (int b = 0; b < 120; b++) o += (size_t)snprintf(big + o, sizeof(big) - o, "a %07x 01.32\nA %07x 01.32\n", b, b);
+        size_t at = o;
+        o += (size_t)snprintf(big + o, sizeof(big) - o, "a 768fdb1 01.32\nB 768fdb1 01.3");   /* no final newline */
+        ASSERT(at > 3000);
+        for (size_t piece = 1; piece < 600; piece += 37) {
+            evp_mscan_t ms; memset(&ms, 0, sizeof(ms));
+            for (size_t i = 0; i < o; i += piece) evp_mscan_feed(&ms, big + i, o - i < piece ? o - i : piece, "768fdb1");
+            ASSERT(evp_mscan_end(&ms, "768fdb1") == (1u | 8u));
+        }
+        evp_mscan_t ms; memset(&ms, 0, sizeof(ms));
+        char lng[300]; memset(lng, 'x', sizeof(lng)); memcpy(lng + 200, "\nb 768fdb1 01.32", 16);
+        evp_mscan_feed(&ms, "A 768fdb1", 9, "768fdb1"); evp_mscan_feed(&ms, lng, 200, "768fdb1");   /* 'A ...' + 200 x: too long */
+        evp_mscan_feed(&ms, lng + 200, 16, "768fdb1");
+        ASSERT(evp_mscan_end(&ms, "768fdb1") == 4u);
+    }
+    printf("A1 flag + marker (also a 3 KB marker of 120 builds read in pieces of 1..600 bytes): OK\n");
 
     /* once per title and build: both parts marked -> OFF, and nothing for any input */
     evp_init(&E, 1, 1, 1); ASSERT(E.st == EVP_OFF && evp_quiet(&E));
@@ -492,6 +509,8 @@ def part_d() -> None:
     assert io.index("evp_tick(io_now)") < io.index("searchmode_tick(io_now)"), "evp_tick must run before searchmode"
     st = cut_fn(gv, "static void searchmode_tick(uint64_t now)\n{")
     assert "if (want && !cur) { if (!evp_hold_lock()) searchmode_set_locked(1); }" in st
+    ps = gv[gv.index("    taa_scan(f);\n"):]
+    assert ps.index("GE.taa_vel = g_taa_vel;") < ps.index("gvp_scan(f)"), "GE.taa_* of this scan before gvp_scan (M2)"
     rw = cut_fn(gv, "uint32_t gv_rewrite(")
     m = re.search(r"if \(!__atomic_load_n\(&g_search_locked, __ATOMIC_RELAXED\) && count && dcb && dcbSz\) \{\s*"
                   r"prof_submit\(count, dcb, dcbSz\);[^\n]*\n\s*evp_submit\(count, dcb, dcbSz\);", rw)
@@ -515,10 +534,135 @@ def part_d() -> None:
           "marker before open, FlexibleMemory with margin (0 DirectMemory), main binds, 32_32 / TAA / other depth planned: OK")
 
 
+LOCKUAF = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include "gv.h"
+#include "pm4scan.h"
+#include "profile.h"
+extern void exit(int);
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); fflush(stdout); exit(1); } } while (0)
+#define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
+#define GVA(ptr) ((uint64_t)(uintptr_t)(ptr))
+#define PROT_GPU_READ 0x10
+#define GVW_GAME_DRAWS 128u
+static uint64_t tnow = 1000000;
+uint64_t pm4_clock(void *u) { (void)u; return tnow; }
+static uint64_t sceKernelGetProcessTime(void) { return tnow; }
+void lg(const char *fmt, ...) { char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a); printf("  lg: %s", b); }
+static void gvw_note(const char *fmt, ...) { (void)fmt; }
+static int sceKernelOpen(const char *p, int f, int m) { (void)p; (void)f; (void)m; return -1; }
+static int64_t sceKernelRead(int fd, void *b, size_t n) { (void)fd; (void)b; (void)n; return -1; }
+static int64_t sceKernelWrite(int fd, const void *b, size_t n) { (void)fd; (void)b; return (int64_t)n; }
+static int sceKernelClose(int fd) { (void)fd; return 0; }
+static int sceKernelUnlink(const char *p) { (void)p; return 0; }
+int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = 400u << 20; return 0; }
+static uint32_t maps = 0, unmaps = 0;
+static int32_t sceKernelMapFlexibleMemory(void **a, size_t len, int prot, int flags) {
+    (void)prot; (void)flags;
+    void *r = calloc(1, len + 0x10000);
+    *a = (void *)(((uintptr_t)r + 0xFFFFu) & ~(uintptr_t)0xFFFFu);
+    maps++;
+    return 0;
+}
+static int sceKernelMunmap(void *a, size_t len) { (void)a; (void)len; unmaps++; return 0; }   /* not freed: the 'GPU' still writes */
+int prof_enabled(void) { return 0; }
+void prof_text(const char *s) { (void)s; }
+void prof_flush_now(void) {}
+int prof_rec_open(uint32_t t, uint32_t l) { (void)t; (void)l; return 0; }
+void prof_rec_put(const void *p, uint32_t n) { (void)p; (void)n; }
+void prof_rec_close(void) {}
+static struct { uint32_t frames; } R;
+static struct { int depth_ok; pm4_desc_t zcap; uint64_t zaddr; uint32_t zw, zh; int zrev; } S;
+static struct { volatile int ok; uint64_t addr; pm4_desc_t d; uint32_t w, h; } V;
+static uint64_t g_disp[8]; static int g_ndisp = 2;
+static uint32_t g_dw = 1920, g_dh = 1080;
+static volatile uint32_t g_pd_flip_idx = 0, g_pd_dpitch = 1920, g_pd_dtile = 13, g_pd_dfmt = 10, g_pd_rate = 1000;
+static uint8_t g_gpu_buf[64]; static uint8_t *g_gpu_ = g_gpu_buf; static uint32_t g_off_gvc8 = 16;
+uint32_t gv_rsrc_gvc8[2] = { 1, 2 };
+static char g_title[16] = "CUSA99999", g_appver[8] = "01.00";
+static volatile int g_probe_idle = 0, g_gvscan = 0, g_scan_blocked = 0;
+static int gv_same_title(const char *a, const char *b) { return strcmp(a, b) == 0; }
+static int mem_ok(uintptr_t a, size_t n, int32_t need) { (void)a; (void)n; (void)need; return 1; }
+static void mk_v(uint32_t *v, uint64_t a, uint32_t nbytes) { v[0] = (uint32_t)a; v[1] = (uint32_t)(a >> 32); v[2] = nbytes; v[3] = 0; }
+static int mk_t_target(uint32_t *t, uint64_t a, const pm4_desc_t *d, uint32_t w, uint32_t h)
+{ (void)d; memset(t, 0, 32); t[0] = (uint32_t)(a >> 8); t[2] = w | (h << 14); return 1; }
+static uint32_t *ts_eop(uint32_t *p, volatile uint64_t *slot) { (void)slot; *p++ = 0x80000000u; return p; }
+#include "profile_pairs.c"
+#include "gvpairs.h"
+
+int main(void)
+{
+    static uint8_t disp[1920 * 1080 * 4 / 16];
+    g_disp[0] = g_disp[1] = (uint64_t)(uintptr_t)disp;
+    {   /* EVPACK-b (review M2): the TAA textures of this scan, the largest view, a ping-pong history kept */
+        static pm4_frame_t f; memset(&f, 0, sizeof(f));
+        f.draws = 500; f.nrt = 3;
+        f.rt[0].base = 0x0941000000ull; f.rt[0].w = 1920; f.rt[0].h = 1080; f.rt[0].d.fmt = 5; f.rt[0].d.num = 7;
+        f.rt[1].base = 0x0941000000ull; f.rt[1].w = 240;  f.rt[1].h = 135;  f.rt[1].d.fmt = 5;   /* a mip of it */
+        f.rt[2].base = 0x0942000000ull; f.rt[2].w = 1920; f.rt[2].h = 1080; f.rt[2].d.fmt = 12; f.rt[2].d.num = 7;
+        GE.taa_vel = 0x0941000000ull; GE.taa_hist = 0x0942000000ull;
+        gvp_scan(&f);
+        ASSERT(GQ.tx[0].base == 0x0941000000ull && GQ.tx[0].w == 1920 && GQ.tx[1].base == 0x0942000000ull);
+        f.rt[0].w = 240; f.rt[0].h = 135; f.rt[1].w = 1920; f.rt[1].h = 1080;   /* order swapped: still the large one */
+        gvp_scan(&f);
+        ASSERT(GQ.tx[0].w == 1920);
+        GE.taa_hist = 0x0943000000ull;   /* ping-pong: this scan's history is the other buffer */
+        GE.req = 2; pp_grid(3, &GP.grid); gvp_plan(0, 0);
+        int hist = 0;
+        for (uint32_t c = 0; c < GP.ncap; c++) if (GP.cap[c].kind == PP_K_RGBA && GP.cap[c].a == 0x0942000000ull) hist = 1;
+        ASSERT(hist);
+        GE.req = 0; GE.taa_vel = GE.taa_hist = 0;
+        printf("E M2: TAA velocity = the 1920x1080 view (240x135 mip ignored), ping-pong history kept in the plan\n");
+    }
+    /* the profile's pairs are done (memory freed); part B of the pack asks for a shot */
+    GQ.done = 1; GQ.off = 1; GQ.last_game = 1;
+    static const evp_ops_t w0;
+    GE.w = &w0; GE.req = 2;
+    gvp_tick(tnow);
+    ASSERT(g_gpm && GP.want == 2 && maps >= 1);
+    /* submit thread: frame 1 claims slot 0, its next submit call emits our fragment in front of the game's */
+    R.frames = 1; gvp_frame_end();
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    ASSERT(gvp_prepend(od, os, oc, ocs, 1, 0) == 1 && GPS[0].st == 2 && GPS[0].fs);
+    uint32_t fs0 = GPS[0].fs;
+    /* the GPU has not written the done label yet. The pack's shot times out: evp_close_part -> gvp_ev_release */
+    ASSERT(gvp_ev_release() == 0 && unmaps == 0);
+    /* the same IO tick: the hold is gone, searchmode_set_locked(1) clears the pairs state (gv.c) */
+    __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE); g_gp_pend = -1;
+    __atomic_store_n(&GPS[0].st, 0, __ATOMIC_RELEASE); __atomic_store_n(&GPS[1].st, 0, __ATOMIC_RELEASE);
+    /* ~2 ms later, the next evp_tick retries the release: the fragment is still in flight on the GPU */
+    tnow += 2000;
+    int r = gvp_ev_release();
+    printf("E after LOCK zeroed the slots, fragment in flight: release %d, unmaps %u\n", r, unmaps);
+    ASSERT(r == 0 && unmaps == 0);   /* 0955510: unmapped here under the GPU's gvc8 / EOP writes */
+    /* the GPU writes the done label: now the memory may go */
+    ((volatile uint64_t *)GVP_CTL(0))[1] = fs0;
+    ASSERT(gvp_ev_release() == 1 && unmaps >= 1 && !g_gpm);
+    printf("E done label seen: released, unmaps %u\n", unmaps);
+    printf("LOCKUAF OK\n");
+    return 0;
+}
+"""
+
+
+def part_e() -> None:
+    out = run_c("lockuaf", LOCKUAF.replace("#include \"pm4scan.h\"", "#include \"pm4scan.h\"\n#include \"pm4scan.c\""))
+    print(out.strip())
+    assert "LOCKUAF OK" in out
+    print("E review B1: a preview fragment in flight when LOCK clears the slot states is never unmapped before its "
+          "done label: OK")
+
+
 def main() -> None:
     part_a()
     part_b_c()
     part_d()
+    part_e()
     print("test_evpack: all checks passed")
 
 
