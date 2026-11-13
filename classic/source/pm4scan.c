@@ -1008,6 +1008,7 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
                 if (nsz > 1024u) nsz = 1024u;
                 int nbi = cam_record_cb(f, p2, nsz, PM4_CAMF_SRT, stage, (uint8_t)i, (uint16_t)(PM4_CAM_NESTED | j), zslot, ev_id);
                 cam_tbl_bind(f, p, nbi);
+                cam_tbl_bind(f, p2, nbi);   // CAMTRUST-b T1: a shared p2 seen again (tbl_seen) credits the block too
             }
         }
     }

@@ -26,7 +26,8 @@ A_MAIN = r"""
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 static void put_vp(uint32_t *w, uint32_t off, double fx, double fy, double yaw, int camrel, double near_)
 {
-    double cy = cos(yaw), sy = sin(yaw);
+    double t = yaw, sy = yaw, cy = 1.0, tc = 1.0;   /* series: no libm (the host build links without -lm) */
+    for (int i = 1; i < 12; i++) { t *= -yaw * yaw / ((2 * i) * (2 * i + 1)); sy += t; tc *= -yaw * yaw / ((2 * i - 1) * (2 * i)); cy += tc; }
     double V[16] = { cy, 0, -sy, 0,  0, 1, 0, 0,  sy, 0, cy, 0,  0, 0, 0, 1 };
     if (!camrel) { V[3] = -12.5; V[7] = -3.25; V[11] = 40.0; }
     double P[16] = { fx, 0, 0, 0,  0, fy, 0, 0,  0, 0, 0, near_,  0, 0, 1, 0 };
@@ -73,7 +74,29 @@ int main(void)
     ASSERT(!cam_refind(w0, 256, w1, 256, 0.974278, 1.732050, hits[best].zmode, &off, &lay));   /* another camera FOV */
     memset(w0, 0, sizeof(w0));
     ASSERT(!cam_refind(w0, 256, w1, 256, 1.427989, 2.538648, hits[best].zmode, &off, &lay));   /* only in one copy */
-    printf("A keys, ban list (4 empties, forget, full, clear), world before camera-relative, refind of a moved matrix: OK\n");
+    put_vp(w0, 108, 1.427989, 2.284790, 0.30, 0, 0.05);   /* CAMTRUST-b: the old copy has another fy (16:10) */
+    ASSERT(!cam_refind(w0, 256, w1, 256, 1.427989, 2.538648, hits[best].zmode, &off, &lay));
+    /* CAMTRUST-b T2: a ban expires after CAM_BAN_AGE scans without a new empty check */
+    memset(&b, 0, sizeof(b));
+    cam_ban_add(&b, k1, 4);
+    for (uint32_t s = 0; s < CAM_BAN_AGE; s++) ASSERT(cam_ban_tick(&b) == 0);
+    ASSERT(cam_ban_is(&b, k1));
+    cam_ban_add(&b, k2, 4);
+    ASSERT(cam_ban_tick(&b) == 1 && !cam_ban_is(&b, k1) && cam_ban_is(&b, k2) && b.expired == 1);
+    /* CAMTRUST-b T1: a nested-block binding (0x8000 | dword) survives gvcache */
+    {
+        cam_cache_ent_t e, g;
+        memset(&e, 0, sizeof(e));
+        e.ok = 1; e.addr = 0x08caca63b0ull; e.bytes = 512; e.stage = CAM_STAGE_VS; e.ud_slot = 2; e.tbl_dw = 0x8008u;
+        e.kind = CAM_KIND_SRT; e.layout = CAM_LAYOUT_ROW; e.zmode = CAM_Z_STD; e.off_dw = 0; e.prev_dw = -1; e.score = 120;
+        char line[160];
+        ASSERT(cam_cache_format(&e, line, sizeof(line)));
+        ASSERT(cam_cache_parse(line, &g) && g.tbl_dw == 0x8008u && g.kind == CAM_KIND_SRT);
+        e.tbl_dw = 0x8040u;                      /* past the 32 dwords pm4scan follows: refused */
+        ASSERT(cam_cache_format(&e, line, sizeof(line)) && !cam_cache_parse(line, &g));
+    }
+    printf("A keys, ban list (4 empties, forget, full, clear, expiry), world before camera-relative, refind of a moved matrix "
+           "(fx and fy), nested binding in gvcache: OK\n");
     printf("DRIVER OK\n");
     return 0;
 }
@@ -168,6 +191,26 @@ int main(void)
     for (int i = 0; i < nsaid; i++) cleared |= strstr(said[i], "ban list cleared") != 0;
     ASSERT(cleared && GCAM.ncand > 0);
     printf("B no binding holds a camera: ban list cleared %u times, the search goes on\n", GCAM.ban.clears);
+    /* CAMTRUST-b T2: 15 bindings banned (menus / loading), the 16th has a false static matrix nobody confirms
+       (vp_known, 0 good after 60 checks): it does not keep the bans, the list is cleared on the next scan */
+    memset(&GCAM, 0, sizeof(GCAM));
+    make_scan(0);
+    for (int i = 0; i < NB; i++) {
+        const pm4_cam_cb_t *c = &f.cam_cb[i];
+        if (c->tbl_dw != 3) cam_ban_add(&GCAM.ban, cam_bind_key(c->stage, CAM_KIND_VSHARP, c->ud_slot, c->tbl_dw, c->bytes), 4u);
+    }
+    gvcam_scan(&f, 11u);
+    ASSERT(GCAM.ban.clears == 0);             /* binding 3 is open: no clear yet */
+    for (int k = 0; k < GCAM.ncand; k++)
+        if (GCAM.cand[k].tbl_dw == 3) { GCAM.cand[k].vp_known = 1; GCAM.cand[k].tr.checks = 60; GCAM.cand[k].tr.good = 0; }
+    gvcam_scan(&f, 12u);
+    ASSERT(GCAM.ban.clears == 1 && GCAM.ban.n == 0);
+    /* all candidates dead -> rebuild un-deads them and the bans start over */
+    cam_ban_add(&GCAM.ban, 77u, 4u);
+    for (int k = 0; k < GCAM.ncand; k++) GCAM.cand[k].dead = 1;
+    gvcam_rebuild_watch();
+    ASSERT(GCAM.ban.n == 0 && GCAM.ban.clears == 2);
+    printf("B a static false matrix does not keep the bans; all dead -> bans cleared\n");
     printf("DRIVER OK\n");
     return 0;
 }
@@ -193,9 +236,19 @@ def part_b() -> None:
             print(x)
 
 
+def part_c() -> None:
+    pm = (SRC / "pm4scan.c").read_text(encoding="utf-8")
+    i = pm.index("(uint16_t)(PM4_CAM_NESTED | j), zslot, ev_id);")
+    blk = pm[i:i + 200]
+    assert "cam_tbl_bind(f, p, nbi);" in blk and "cam_tbl_bind(f, p2, nbi);" in blk, \
+        "the nested block must be credited through p2 too (a shared p2 under per-draw EUD tables)"
+    print("C static: the nested block is bound to its EUD table and to its own pointer (credited on repeats)")
+
+
 def main() -> None:
     part_a()
     part_b()
+    part_c()
     print("test_camtrust: OK")
 
 

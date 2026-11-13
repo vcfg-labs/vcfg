@@ -466,6 +466,8 @@ static void gvcam_rebuild_watch(void)
         for (int i = 0; i < GCAM.ncand; i++) {
             if (GCAM.cand[i].used) { GCAM.cand[i].dead = 0; GCAM.cand[i].vp_empty = 0; ord[m++] = i; }
         }
+        cam_ban_clear(&GCAM.ban);   // CAMTRUST-b T2: un-dead all = the bans start over too
+        gvcam_say("GVCAM every candidate dead: all watched again, ban list cleared");
     }
     for (int i = 1; i < m; i++) {
         for (int k = i; k > 0 && gvcam_cand_prio(&GCAM.cand[ord[k]]) > gvcam_cand_prio(&GCAM.cand[ord[k - 1]]); k--) {
@@ -522,13 +524,25 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
         GCAM.camz_zdraws = f->cam_main_zdraws;
     }
     {   // camtrust: every binding this scan offers is banned (no ViewProj in >= 4 checks): start the ban list over
+        // CAMTRUST-b T2: bans expire after CAM_BAN_AGE game scans; a binding with a matrix that 60 checks never
+        // confirmed (a static false camera, 0 good) does not count as open, so it cannot keep the bans forever
+        if (cam_ban_tick(&GCAM.ban)) gvcam_say("GVCAM ban expired: the binding is watched again");
         uint32_t open = 0, ranked = 0;
         for (uint32_t i = 0; i < f->ncam_cb; i++) {
             const pm4_cam_cb_t *sc = &f->cam_cb[i];
             if (sc->score < 40) continue;
             ranked++;
-            open += !cam_ban_is(&GCAM.ban, cam_bind_key(sc->stage, (sc->flags & PM4_CAMF_SRT) ? CAM_KIND_SRT : CAM_KIND_VSHARP,
-                                                        sc->ud_slot, sc->tbl_dw, sc->bytes));
+            uint8_t sk = (sc->flags & PM4_CAMF_SRT) ? CAM_KIND_SRT : CAM_KIND_VSHARP;
+            if (cam_ban_is(&GCAM.ban, cam_bind_key(sc->stage, sk, sc->ud_slot, sc->tbl_dw, sc->bytes))) continue;
+            int stale = 0;
+            for (int k = 0; k < GCAM.ncand; k++) {
+                const gvcam_cand_t *c = &GCAM.cand[k];
+                if (c->used && c->stage == sc->stage && c->ud_slot == sc->ud_slot && c->tbl_dw == sc->tbl_dw &&
+                    c->kind == sk && c->bytes == sc->bytes && c->vp_known && !c->tr.trusted && c->tr.good == 0u &&
+                    c->tr.checks >= 60u)
+                    stale = 1;
+            }
+            open += !stale;
         }
         if (ranked && !open) {
             cam_ban_clear(&GCAM.ban);

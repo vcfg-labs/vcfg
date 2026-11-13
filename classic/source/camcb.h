@@ -189,10 +189,12 @@ int cam_mv_table(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, float h[16], 
 // binding with the camera waited outside the top 4. The ban list counts empty checks per binding key across evictions.
 #define CAM_BAN_MAX   32
 #define CAM_BAN_EMPTY 4u
+#define CAM_BAN_AGE   40u      // CAMTRUST-b T2: a ban expires after 40 game scans without a new empty check (~100 s)
 typedef struct {
     uint32_t key[CAM_BAN_MAX];
     uint8_t  empty[CAM_BAN_MAX];
-    uint32_t n, clears;
+    uint32_t at[CAM_BAN_MAX];        // game-scan stamp of the last empty check (cam_ban_tick)
+    uint32_t n, clears, now, expired;
 } cam_ban_t;
 // binding key: stage (2 bits), kind (1), user-data slot (4), table dword (16 = 0xFFFF inline), size / 64 (6)
 uint32_t cam_bind_key(uint8_t stage, uint8_t kind, uint8_t ud_slot, uint16_t tbl_dw, uint32_t bytes);
@@ -201,6 +203,9 @@ uint32_t cam_ban_add(cam_ban_t *b, uint32_t key, uint32_t add);
 int      cam_ban_is(const cam_ban_t *b, uint32_t key);          // total >= CAM_BAN_EMPTY
 void     cam_ban_forget(cam_ban_t *b, uint32_t key);            // the binding held a ViewProj after all
 void     cam_ban_clear(cam_ban_t *b);
+// one game scan: advance the stamp, drop bans older than CAM_BAN_AGE scans (a camera binding banned in menus / loading
+// gets its chance in gameplay again); returns how many expired
+uint32_t cam_ban_tick(cam_ban_t *b);
 // the hit of one copy gvcam takes: Z mode as the scene's depth +100, in-buffer previous matrix +40, a camera-relative
 // matrix (no world translation: rotation only, useless for cam_mv) -60, earlier in the buffer first
 int      cam_pick_hit(const cam_vp_t *hits, int n, int z_rev);
