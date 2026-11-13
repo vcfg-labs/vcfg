@@ -5258,6 +5258,12 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
 }
 
 // ---- camnet (cam_mv): the canvas side of the camera follow (gvcam.h) ----
+// CAMNET-b Z2: a VideoOut flip that ends without gv_frame_end (FG skipped this frame): the follow's list is spent too
+void gv_cam_mv_flip(void)
+{
+    if (g_cammv) camfol_frame_end();
+}
+
 int gv_cam_mv_on(void) { return g_cammv; }
 
 void gv_cam_mv_confirm(int on)

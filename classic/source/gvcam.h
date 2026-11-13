@@ -401,6 +401,21 @@ static void gvcam_note_empty(gvcam_cand_t *c)
     if (c->vp_empty >= CAM_BAN_EMPTY) c->dead = 1;
 }
 
+// camtrust: the matrix of this binding was found again at another offset (cam_refind). The good checks were earned by
+// the matrix at the old offset: an untrusted candidate starts its count over (review CAMTRUST C1); a trusted one keeps
+// 30/30 (the canvas check of cam_mv still judges every frame it gives)
+static void gvcam_moved(gvcam_cand_t *c, uint32_t off_dw, uint8_t layout)
+{
+    if (c->off_dw != off_dw || c->layout != layout) {
+        if (!c->tr.trusted) { c->tr.good = 0; c->tr.bad = 0; }
+        c->off_dw = off_dw;
+        c->layout = layout;
+    }
+    c->prev_dw = -1;
+    c->pair_checked = 1u;
+    GCAM.moved++;
+}
+
 static int gvcam_cand_prio(const gvcam_cand_t *c)
 {
     if (!c->used) return -1000000;
@@ -1071,11 +1086,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
             uint32_t moff = 0;
             uint8_t mlay = 0;
             if (c->fx > 0.f && cam_refind(w0, ndw0, w1, ndw1, c->fx, c->fy, c->zmode, &moff, &mlay)) {
-                c->off_dw = moff;
-                c->layout = mlay;
-                c->prev_dw = -1;
-                c->pair_checked = 1u;
-                GCAM.moved++;
+                gvcam_moved(c, moff, mlay);
                 need_rebuild = 1;
             }
         }

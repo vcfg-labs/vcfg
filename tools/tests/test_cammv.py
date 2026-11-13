@@ -20,6 +20,7 @@
 """
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -28,18 +29,58 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SRC = ROOT / "classic" / "source"
-LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"]) \
+    if (ROOT / "config.json").exists() else pathlib.Path("/usr/bin")
 OUT = ROOT / "build" / "tests" / "cammv"
 BASE_SHA = "768fdb1"
 sys.path.insert(0, str(HERE))
 import test_keepvec as KV   # noqa: E402  (harness text and gv.c slices)
 
 
+POSIX_VA = r"""
+#include <sys/mman.h>
+static void *VirtualAlloc(void *addr, size_t sz, unsigned long type, unsigned long prot)
+{
+    (void)type; (void)prot;
+    void *p = mmap(addr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return p == MAP_FAILED ? 0 : p;
+}
+#define VirtualAlloc VirtualAlloc
+"""
+
+
+def run_native(name: str, code: str, extra_ll: str, inc: list, defines) -> str:
+    """not Windows: the host clang builds an executable (the camvec .ll without a target triple), mmap for VirtualAlloc"""
+    import shutil
+    cc = shutil.which("clang")
+    if not cc:
+        print(f"SKIP {name}: no clang on this host")
+        return "SKIP"
+    code = code.replace("extern void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);", POSIX_VA)
+    src, exe = OUT / f"{name}.c", OUT / f"{name}.bin"
+    src.write_text(code, encoding="utf-8")
+    files = [str(src)]
+    if extra_ll:
+        ll = OUT / f"{name}_extra.ll"
+        ll.write_text("\n".join(l for l in extra_ll.splitlines() if not l.startswith("target triple")), encoding="utf-8")
+        files.append(str(ll))
+    subprocess.run([cc, "-O0", "-fno-builtin", "-w", *inc, *[f"-D{d}" for d in defines], *files, "-o", str(exe), "-lm"],
+                   check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-4000:])
+        print(r.stderr[-3000:])
+    assert r.returncode == 0, f"{name} failed with exit {r.returncode}"
+    return r.stdout
+
+
 def run_c(name: str, code: str, extra_ll: str = "", inc_first: pathlib.Path = None, defines=()) -> str:
     OUT.mkdir(parents=True, exist_ok=True)
     src, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
-    src.write_text(code, encoding="utf-8")
     inc = (["-I", str(inc_first)] if inc_first else []) + ["-I", str(SRC)]
+    if os.name != "nt":
+        return run_native(name, code, extra_ll, inc, defines)
+    src.write_text(code, encoding="utf-8")
     subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w", *inc,
                     *[f"-D{d}" for d in defines], "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
     cmd = [str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll"]
@@ -287,7 +328,8 @@ static void frame(int kind, float reset, const char *tag)
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
-        if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        if (kind == 2) { st[4 * j] = 0.05f; st[4 * j + 1] = 0.05f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }   /* frozen */
+        else if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
         else if (kind == 0) { st[4 * j] = 0.0f; st[4 * j + 1] = 0.0f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }
         else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
     }
@@ -398,6 +440,36 @@ int main(void)
     ASSERT(cv_pend_order != cv_sh_order && cv_pend_order != cv_pc_order && cv_pend_order != cv_mv_order);
     printf("C cam_mv on: xcam8 + table + 480x270 FLOAT target in the game-vector slot (decode 1, 0); shadow -> confirmed "
            "after 30 good (gv told), pcnet on A's camera vectors, 15 bad -> shadow (gv told), no capture -> own flow\n");
+    /* ---- CAMNET-b ---- */
+    cam_cap_ok = 1;
+    frames(58, 1, "b_back");                 /* after one drop a new confirmation needs 60 good checks (cam_sh2 was 1) */
+    ASSERT(!cv_cam_conf);
+    frames(1, 1, "b_back");
+    ASSERT(cv_cam_conf && cam_conf_last == 1);
+    log_clear();
+    frames(15, 2, "b_frozen");               /* Z1: |v| < 0.5 everywhere while the image moves: bad, 15 -> shadow */
+    ASSERT(!cv_cam_conf && cam_conf_last == 0 && cv_cam_drops == 2u);
+    frames(119, 1, "b_back2");               /* 120 after the 2nd drop */
+    ASSERT(!cv_cam_conf);
+    frames(1, 1, "b_back2");
+    ASSERT(cv_cam_conf);
+    cam_cap_ok = 0; log_clear();             /* Z3a: no camera frame for a whole window -> no longer confirmed */
+    int calls = cam_conf_calls;
+    frames(200, 1, "b_nocam");
+    ASSERT(!cv_cam_conf && cam_conf_last == 0 && cam_conf_calls == calls + 1 && seen("no camera frame in a whole window"));
+    ASSERT(cv_cam_drops == 2u);
+    cam_cap_ok = 1;
+    for (int k = 0; k < 3; k++) {            /* Z3b: drops 3, 4, 5 (240 good each) -> off for the session */
+        frames(240, 1, "b_cycle");
+        ASSERT(cv_cam_conf);
+        frames(15, -1, "b_cycle");
+        ASSERT(!cv_cam_conf);
+    }
+    ASSERT(cv_cam_drops == 5u && cv_cam_state == -1 && seen("off for this session"));
+    frame(1, 0.f, "b_off");
+    ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)((uint64_t)(uintptr_t)(g_gpu + g_xcam_off) >> 8)));
+    printf("C CAMNET-b: re-confirm needs 60 / 120 / 240 good, frozen vectors -> bad -> shadow, a confirmed camera without "
+           "camera frames for a window is unconfirmed (gv told), the 5th drop turns cam_mv off\n");
 #endif
     return 0;
 }
@@ -435,6 +507,9 @@ def part_c() -> None:
     base = run_c("cammv_c_base", harness(False), inc_first=base_dir, defines=("MODE_ON=0",))
     off = run_c("cammv_c_off", harness(True), defines=("MODE_ON=0",))
     on = run_c("cammv_c_on", harness(True), defines=("MODE_ON=1",))
+    if "SKIP" in (base, off, on):
+        print("C SKIP: no host compiler")
+        return
     fb = [l for l in base.splitlines() if l.startswith("F ")]
     fo = [l for l in off.splitlines() if l.startswith("F ")]
     assert len(fb) == len(fo) > 80, (len(fb), len(fo))
@@ -456,7 +531,7 @@ static volatile int g_cammv_conf;
 static struct { int trusted_any; } GCAM;
 static struct { volatile uint32_t gen; volatile int ok; uint64_t addr, mem_addr; int mem_good; } Z;
 static int z_stale_now(void) { return 0; }
-%s
+@FNS@
 int main(void)
 {
     g_camcb = 1; GCAM.trusted_any = 1; g_zfg = 1; Z.gen = 2; Z.ok = 1; Z.addr = 1; Z.mem_addr = 2; g_mvfg = 1; g_mv_done = 1;
@@ -481,14 +556,73 @@ def part_d() -> None:
     while depth:
         depth += (gv[pos] == "{") - (gv[pos] == "}")
         pos += 1
-    out = run_c("cammv_d", PRE + D_MAIN % gv[m.start():pos])
+    out = run_c("cammv_d", PRE + D_MAIN.replace("@FNS@", gv[m.start():pos]))
     print(out, end="")
+
+
+E_MAIN = r"""
+#include <stdio.h>
+#include "pm4scan.c"
+static int g_cammv = 1, g_lock_dummy;
+static volatile uint32_t g_lock;
+static volatile int g_cammv_conf = 1;
+typedef struct { pm4_frame_t pf; pm4_defer_t dq; } camfol_mem_t;
+static camfol_mem_t mem, *g_cfm = &mem;
+static struct { int dead, said_dead; } CF;
+static char lastlog[256];
+static void lg(const char *f, ...) { strncpy(lastlog, f, 255); }
+static void gvcam_say(const char *s) { (void)s; }
+static int camfol_on(void) { return !CF.dead; }
+@FNS@
+int main(void)
+{
+    static uint32_t cmd[4][8];
+    void *d[3] = { cmd[0], cmd[1], cmd[2] };
+    uint32_t sz[3] = { 32, 32, 32 };
+    for (int i = 0; i < 200; i++) {          /* 200 submits without a frame end (FG skipped): the list stays bounded */
+        cmd[3][0] = (uint32_t)i;
+        camfol_defer_locked(3, d, sz);
+        ASSERT(mem.dq.n <= PM4_DEFER_MAX && mem.dq.n >= 3u);
+    }
+    camfol_die("test");
+    ASSERT(CF.dead && g_cammv_conf == 0 && strstr(lastlog, "no longer counts for LOCKED"));
+    printf("E follow: the command buffer list stays <= %u entries without frame ends, a dead follow clears the LOCKED vote\n",
+           PM4_DEFER_MAX);
+    return 0;
+}
+"""
+
+
+def cut(src: str, head: str) -> str:
+    i = src.index(head)
+    j = src.index("{", i)
+    d = 0
+    for k in range(j, len(src)):
+        d += (src[k] == "{") - (src[k] == "}")
+        if d == 0:
+            return src[i:k + 1] + "\n"
+    raise RuntimeError(head)
+
+
+def part_e() -> None:
+    cf = (SRC / "camfollow.h").read_text(encoding="utf-8")
+    fns = cut(cf, "static void camfol_die(") + cut(cf, "static void camfol_defer_locked(")
+    out = run_c("cammv_e", PRE + "#include <string.h>\n#include <stdarg.h>\n" + E_MAIN.replace("@FNS@", fns))
+    print(out, end="")
+    main_c = (SRC / "main.c").read_text(encoding="utf-8")
+    vo = main_c[main_c.index("int32_t sceVideoOutSubmitFlip_hook("):]
+    vo = vo[:vo.index("\n}\n")]
+    tail = vo[vo.rindex("int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip"):]
+    assert "gv_cam_mv_flip();" in tail, "the flip without gv_frame_end must end the follow's frame"
+    assert "(++CF.rewalk % 30u) == 0u" in cf and "CF.va_ovr" in cf, "periodic re-resolve of a static camera CB"
+    print("E static: the FG-skipped VideoOut flip ends the follow's frame; a static camera CB is re-resolved every 30 captures")
 
 
 def main() -> None:
     part_ab()
     part_c()
     part_d()
+    part_e()
     print("test_cammv: all checks passed")
 
 

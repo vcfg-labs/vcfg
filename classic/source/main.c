@@ -7423,6 +7423,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
     if (!gv_search_locked()) prof_flip();
     if (gv_scan_only_on()) gv_scan_only_flip();
+    gv_cam_mv_flip();   // CAMNET-b Z2: no gv_frame_end on this path
     if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
     return vr;
 }

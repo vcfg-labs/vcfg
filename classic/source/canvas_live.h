@@ -43,6 +43,8 @@ static int cv_cam_state;                  /* 0 not tried, 1 ready, -1 off for th
 static uint32_t cv_cam_pend, cv_cam_conf, cv_cam_good, cv_cam_bad, cv_cam_neutral, cv_cam_run, cv_cam_logged;
 static uint32_t cv_cam_wgood, cv_cam_wbad, cv_cam_wneutral, cv_cam_used, cv_cam_shadow_n, cv_cam_frames, cv_cam_tn;
 static uint64_t cv_cam_ticks;
+static uint32_t cv_cam_drops, cv_cam_frozen;   /* CAMNET-b: confirmed -> shadow drops (backoff), frozen-vector checks */
+#define CV_CAM_MAX_DROPS 5u                 /* the 5th drop turns cam_mv off for the session */
 #endif
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
@@ -1117,6 +1119,15 @@ static void canvas_retry_check(void)
 
 /* the control block (descriptor tables, DCBs, labels): DirectMemory only, allocated with the pool at frame 120 */
 #if CV_CAMMV
+/* CAMNET-b Z3: a drop from confirmed back to the shadow; the CV_CAM_MAX_DROPS-th turns cam_mv off for the session */
+static void canvas_cam_dropped(void)
+{
+    if (++cv_cam_drops >= CV_CAM_MAX_DROPS && cv_cam_state > 0) {
+        cv_cam_state = -1;
+        lg("CANVAS: cam_mv dropped %u times: off for this session (own flow)\n", cv_cam_drops);
+    }
+}
+
 static int canvas_cam_ready(void)
 {
     if (cv_cam_state) return cv_cam_state > 0;
@@ -1138,6 +1149,21 @@ static int canvas_cam_ready(void)
 
 /* harvest of a camera frame: r = canvas_mv_check (1 good, 0 no evidence, -1 bad); the camera's own trust, never the
    game-vector state (gv_mvfg_*) */
+/* CAMNET-b Z1: frozen camera vectors (a stale CB / matrix: H = I, v = 0) while the image moves: every check cell has
+   |v| < 0.5 px, so canvas_mv_check says 'no evidence', but >= 24 of the 64 cells change without motion (zero-motion
+   error > .03). That is a bad check for the camera (the own flow of a still camera is quiet: no cell over .03 in most) */
+static int canvas_cam_frozen(const float *st)
+{
+    uint32_t small = 0, moving = 0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        float e0 = st[4u * j + 1u], mag = st[4u * j + 2u];
+        if (!(mag >= 0.f && mag < .5f)) return 0;
+        small++;
+        if (e0 > .03f) moving++;
+    }
+    return small == 64u && moving >= 24u;
+}
+
 static void canvas_cam_judge(int r)
 {
     if (r > 0) { cv_cam_good++; cv_cam_wgood++; cv_cam_run = 0; }
@@ -1145,7 +1171,9 @@ static void canvas_cam_judge(int r)
     else { cv_cam_neutral++; cv_cam_wneutral++; }
     uint32_t was = cv_cam_conf;
     if (!cv_cam_conf) {
-        if (cv_cam_good >= CV_CAM_CONF && cv_cam_good >= cv_cam_bad) cv_cam_conf = 1;
+        /* CAMNET-b Z3: each drop doubles the good checks a new confirmation needs (30, 60, 120, 240) */
+        uint32_t need = CV_CAM_CONF << (cv_cam_drops < 3u ? cv_cam_drops : 3u);
+        if (cv_cam_good >= need && cv_cam_good >= cv_cam_bad) cv_cam_conf = 1;
     } else if (cv_cam_run >= 15u) {
         cv_cam_conf = 0;
     }
@@ -1155,17 +1183,24 @@ static void canvas_cam_judge(int r)
            cv_cam_bad, cv_cam_run >= 15u ? ", 15 bad in a row" : "");
         cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = 0;
         gv_cam_mv_confirm((int)cv_cam_conf);
+        if (!cv_cam_conf) canvas_cam_dropped();
     }
 }
 
-/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window goes back to the shadow */
-static void canvas_cam_window(void)
+/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window goes back to the shadow;
+   CAMNET-b Z3: a confirmed camera that gave no camera frame in the whole window (the follow died, no capture, no
+   depth) is no longer confirmed either: gv must not hold LOCKED on it */
+static void canvas_cam_window(int frames)
 {
-    if (cv_cam_conf && cv_cam_wbad > cv_cam_wgood) {
+    if (cv_cam_conf && (!frames || cv_cam_wbad > cv_cam_wgood)) {
         cv_cam_conf = 0;
-        lg("CANVAS: cam_mv camera vectors dropped back to the shadow (window good %u < bad %u)\n", cv_cam_wgood, cv_cam_wbad);
+        if (frames)
+            lg("CANVAS: cam_mv camera vectors dropped back to the shadow (window good %u < bad %u)\n", cv_cam_wgood, cv_cam_wbad);
+        else
+            lg("CANVAS: cam_mv no camera frame in a whole window: the camera is no longer confirmed\n");
         cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = 0;
         gv_cam_mv_confirm(0);
+        if (frames) canvas_cam_dropped();
     }
     cv_cam_wgood = cv_cam_wbad = cv_cam_wneutral = 0;
 }
@@ -1356,7 +1391,12 @@ static void canvas_harvest(void)
     if (cv_mv_pend) cv_np_fresh(g_work + CV_O(GMV_STATS), CV_GMV_STATS_BYTES);
 #if CV_CAMMV
     if (cv_cam_pend) {   /* a camera frame: its own trust (canvas_cam_judge), none of the game-vector state below */
-        if (reason == 0.f) canvas_cam_judge(canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS))));
+        if (reason == 0.f) {
+            const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
+            int r = canvas_mv_check(cst);
+            if (r == 0 && canvas_cam_frozen(cst)) { r = -1; cv_cam_frozen++; }   /* CAMNET-b Z1 */
+            canvas_cam_judge(r);
+        }
         volatile uint64_t *cs = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_CAM_STAMP);
         if (cs[1] > cs[0]) { cv_cam_ticks += cs[1] - cs[0]; cv_cam_tn++; }
         cs[0] = cs[1] = 0;
@@ -1526,8 +1566,12 @@ static void canvas_harvest(void)
            "bad %u in the window)\n", cv_cam_frames, cv_cam_used, cv_cam_shadow_n,
            cv_cam_tn && cv_rate ? (double)cv_cam_ticks / ((double)cv_rate * cv_cam_tn) : 0.0, cv_cam_conf, cv_cam_wgood,
            cv_cam_wneutral, cv_cam_wbad);
-        canvas_cam_window();
+        if (cv_cam_frozen) lg("CANVAS: cam_mv %u frozen-vector checks (image moves, |v| < 0.5)\n", cv_cam_frozen);
+        canvas_cam_window(1);
+    } else if (cv_cam_conf) {
+        canvas_cam_window(0);
     }
+    cv_cam_frozen = 0;
     cv_cam_frames = cv_cam_used = cv_cam_shadow_n = 0; cv_cam_ticks = 0; cv_cam_tn = 0;
 #endif
 #if CV_DEPTH_FG

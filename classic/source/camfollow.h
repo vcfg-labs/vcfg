@@ -25,6 +25,8 @@ static struct {
     int      ok, dead, said_dead, said_on;
     cam_vp_t vp;                     // the current matrix of the last capture (canvas frame seq)
     uint64_t t_log;
+    uint64_t va_ovr;                 // CAMNET-b Z1: the CB of a static-address binding moved (re-resolved by the walk)
+    uint32_t rewalk, moved;
 } CF;
 
 // plugin load (after gv_probe_load / gv_cam_load): the flag, once
@@ -49,6 +51,9 @@ void gv_cam_mv_load(void)
 static void camfol_die(const char *why)
 {
     CF.dead = 1;
+    // CAMNET-b Z3: a dead follow gives no camera frames: the camera must stop counting for LOCKED now
+    if (__atomic_exchange_n(&g_cammv_conf, 0, __ATOMIC_ACQ_REL))
+        lg("GVCAM cam_mv: follow off, the camera no longer counts for LOCKED\n");
     if (!CF.said_dead) {
         CF.said_dead = 1;
         char t[200];
@@ -67,6 +72,9 @@ static int camfol_on(void)
 static void camfol_defer_locked(uint32_t count, void *dcb[], uint32_t *dcbSz)
 {
     if (!g_cammv || !g_cfm || !camfol_on() || !count || !dcb || !dcbSz) return;
+    // CAMNET-b Z2: frames that end without gv_frame_end (FG skipped) must not pile up old command buffers: a full
+    // list starts over with this call (the newest submits are the ones the next canvas frame needs)
+    if (g_cfm->dq.n + count > PM4_DEFER_MAX) pm4_defer_reset(&g_cfm->dq);
     pm4_defer_call(&g_cfm->dq, count, dcb, dcbSz);
 }
 
@@ -109,9 +117,10 @@ static void camfol_io_tick(uint64_t now)
         CF.t_log = now;
         char t[300];
         snprintf(t, sizeof(t), "GVCAM cam_mv follow: frames %u used %u | walks %u (%u us avg, %u max) not found %u, "
-                 "no copy %u, no prev %u, cuts %u, camrel %u, bad %u, busy %u | canvas confirmed %d",
+                 "no copy %u, no prev %u, cuts %u, camrel %u, bad %u, busy %u, CB moved %u | canvas confirmed %d",
                  CF.frames, CF.used, CF.walks, CF.walks ? CF.walk_us_sum / CF.walks : 0u, CF.walk_us_max, CF.notfound,
-                 CF.nocopy, CF.noprev, CF.cuts, CF.camrel, CF.bad, CF.busy, __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE));
+                 CF.nocopy, CF.noprev, CF.cuts, CF.camrel, CF.bad, CF.busy, CF.moved,
+                 __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE));
         gvcam_say(t);
     }
 }
@@ -135,9 +144,13 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         camfol_die("the camera CB is GPU-written / compute / not CPU-readable");
         return 0;
     }
-    uint64_t va = pl.base[w];
+    uint64_t va = CF.va_ovr ? CF.va_ovr : pl.base[w];
     uint32_t bytes = pl.bytes[w];
-    if (pl.need_watch) {
+    // CAMNET-b Z1: a static-address binding (need_watch 0 after 3 equal addresses) is re-resolved every 30 captures
+    // (and every capture once it moved): a level change / reallocation must not leave us on a stale, frozen matrix
+    int walk = pl.need_watch || CF.va_ovr || (++CF.rewalk % 30u) == 0u;
+    if (walk && !pl.need_watch && !g_cfm->dq.n) walk = 0;
+    if (walk) {
         if (!g_cfm->dq.n) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; return 0; }
         gvcam_zsnap_t zs;
         gvcam_depth_snap(&zs);
@@ -162,6 +175,8 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         if (!pf->cam_watch[0].found) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; CF.ok = 0; return 0; }
         va = pf->cam_watch[0].resolved_base;
         bytes = pf->cam_watch[0].resolved_bytes;
+        if (!pl.need_watch && va != pl.base[w] && va != CF.va_ovr) { CF.va_ovr = va; CF.moved++; }
+        pm4_defer_reset(&g_cfm->dq);   // this frame's list is spent (CAMNET-b Z2)
     }
     uint32_t od = pl.off_dw[w];
     int32_t pd = pl.prev_dw[w];

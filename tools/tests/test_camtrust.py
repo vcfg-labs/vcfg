@@ -133,6 +133,19 @@ static int run(int scans, int probes_per_scan)
 }
 int main(void)
 {
+    {   /* review C1: a moved matrix restarts the good-check count of an untrusted candidate */
+        static gvcam_cand_t c;
+        memset(&c, 0, sizeof(c));
+        c.off_dw = 0; c.layout = 0; c.tr.good = 12; c.tr.bad = 2;
+        gvcam_moved(&c, 0, 0);                       /* same place: the count stays */
+        ASSERT(c.tr.good == 12 && c.prev_dw == -1);
+        gvcam_moved(&c, 108, 0);                     /* another offset: from 0 */
+        ASSERT(c.off_dw == 108 && c.tr.good == 0 && c.tr.bad == 0);
+        c.tr.good = 30; c.tr.trusted = 1;
+        gvcam_moved(&c, 4, 1);                       /* trusted: keeps 30/30 (the canvas check judges every frame) */
+        ASSERT(c.off_dw == 4 && c.layout == 1 && c.tr.good == 30);
+        printf("B moved matrix: an untrusted count restarts at another offset, kept at the same one / when trusted\n");
+    }
     int n = run(20, 2);   /* wave6b CUSA05571: a scan every 2.5 s, a probe every ~1 s */
     ASSERT(n > 0 && n <= 12);
     int dead = 0;
@@ -169,7 +182,7 @@ def part_a() -> None:
 def part_b() -> None:
     g = (SRC / "gvcam.h").read_text(encoding="utf-8")
     head = g[g.index("#define GVCAM_CTL_SZ"):g.index("static void gvcam_say(")]
-    fns = "".join(T.cut_fn(g, h) for h in ("static void gvcam_plan_publish(", "static void gvcam_note_empty(",
+    fns = "".join(T.cut_fn(g, h) for h in ("static void gvcam_plan_publish(", "static void gvcam_note_empty(", "static void gvcam_moved(",
                                             "static int gvcam_cand_prio(", "static int gvcam_camz_age(",
                                             "static void gvcam_rebuild_watch(", "static void gvcam_scan("))
     drv = (INC + '#include "pm4scan.h"\n#include "pm4scan.c"\n#include "camcb.c"\n' + B_PRE + head +
