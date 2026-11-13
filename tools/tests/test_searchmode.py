@@ -1288,11 +1288,11 @@ def static_checks() -> None:
             ["git", "-C", str(ROOT), "diff", "--name-only", "a09149c", "--", "classic/source/gvcam.h"],
             capture_output=True, text=True, check=True
         ).stdout.strip()
-        # opus-camtrust owns its gvcam.h changes (ban list, watch rotation, moved matrix): its latest commit on gvcam.h
-        ct_own = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--grep=^camtrust", "--",
-                                 "classic/source/gvcam.h"], capture_output=True, text=True).stdout.strip()
-        if d and ct_own:
-            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", ct_own, "--", "classic/source/gvcam.h"],
+        # opus-camtrust owns its gvcam.h changes (ban list, watch rotation, moved matrix, gvcam_moved): pinned baseline
+        # 37276c6 (CAMTRUST review C2: an explicit sha, as a09149c for camfix)
+        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "37276c6^{commit}"],
+                                capture_output=True).returncode == 0:
+            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "37276c6", "--", "classic/source/gvcam.h"],
                                capture_output=True, text=True, check=True).stdout.strip()
         assert d == "", f"forbidden camera diff vs a09149c (camfix): {d}"
         # opus-taa: pm4scan.* get the TAA detector, insertions only (its taa_on 0 walk is bit-identical to 3217df0:
