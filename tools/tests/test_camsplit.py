@@ -108,6 +108,36 @@ int main(void)
     cam_vp_t o;
     ASSERT(!cam_extract_vp_at(t0, 48, 32u, (uint8_t)(CAM_LAYOUT_SPLIT | CAM_LAYOUT_SPLIT_COL | 20u), &o));   /* World past the end */
     printf("C synthetic: scaled / rotated Worlds, row + column, standard + reversed Z -> P * V; View + ViewProj buffer: no split hit; gvcache refuses split\n");
+    {   /* CAMSPLIT-b */
+        double V[16], P[16] = { 1.4, 0, 0, 0,  0, 2.48889, 0, 0,  0, 0, 0, 0.1,  0, 0, 1, 0 }, VP[16];
+        double cpos[3] = { 1520.0, -33.0, 8800.0 };
+        rot_y(0.7, 1.0, cpos, V); mul(P, V, VP);
+        static uint32_t buf[64];
+        /* S1: an unrotated object (World R = I, t != 0) and a tiny-scale World are Worlds, not 'identity' */
+        double tw[3] = { 1500.0, -30.0, 8840.0 }, W[16], WV[16], WVP[16];
+        rot_y(0.0, 1.0, tw, W); mul(V, W, WV); mul(P, WV, WVP);
+        memset(buf, 0, sizeof(buf)); put(buf, 0, W, 1); put(buf, 16, WV, 1); put(buf, 32, WVP, 1);
+        ASSERT(cam_detect_vp_split(buf, 64, h, CAM_MAX_HITS) >= 1);
+        rot_y(0.4, 1e-3, tw, W); mul(V, W, WV); mul(P, WV, WVP);
+        memset(buf, 0, sizeof(buf)); put(buf, 0, W, 1); put(buf, 16, WV, 1); put(buf, 32, WVP, 1);
+        ASSERT(cam_detect_vp_split(buf, 64, h, CAM_MAX_HITS) >= 1);
+        /* R1: a global buffer {ViewProj, InvView}: the split product ViewProj * InvView^-1 = P * V^2 passes the checks,
+           but a buffer with a plain world ViewProj keeps it unless it is per-draw */
+        double IV[16], cneg[3] = { 0, 0, 0 };
+        rot_y(-0.7, 1.0, cneg, IV);                    /* the rotation part of V^-1 */
+        { double t[3] = { 0, 0, 0 }; for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) t[r] -= IV[r * 4 + k] * V[k * 4 + 3]; for (int r = 0; r < 3; r++) IV[r * 4 + 3] = t[r]; }
+        double chk[16]; mul(V, IV, chk);
+        ASSERT(dabs(chk[0] - 1) < 1e-9 && dabs(chk[3]) < 1e-6 && dabs(chk[11]) < 1e-6);
+        memset(buf, 0, sizeof(buf)); put(buf, 0, VP, 0); put(buf, 16, IV, 0);
+        cam_vp_t ph[CAM_MAX_HITS];
+        int np = cam_detect_vp(buf, 64, ph, CAM_MAX_HITS);
+        int ns = cam_detect_vp_split(buf, 64, h, CAM_MAX_HITS);
+        ASSERT(np >= 1 && !ph[0].cam_rel && ns >= 1);   /* the false P * V^2 is there ... */
+        ASSERT(!cam_split_prefer(0, ph, np));          /* ... a global buffer keeps its plain ViewProj */
+        ASSERT(cam_split_prefer(1, ph, np));           /* a per-draw buffer takes the derived camera */
+        ASSERT(cam_split_prefer(0, ph, 0));            /* no plain hit at all */
+        printf("C CAMSPLIT-b: unrotated and tiny-scale Worlds derive; {ViewProj, InvView} keeps the plain ViewProj unless per-draw\n");
+    }
     printf("DRIVER OK\n");
     return 0;
 }
@@ -129,6 +159,8 @@ def main() -> None:
     assert "#ifndef GVCAM_SPLIT_ON\n#define GVCAM_SPLIT_ON() 0\n#endif" in g
     assert "#define GVCAM_SPLIT_ON() (g_cammv)" in gv and gv.index("#define GVCAM_SPLIT_ON()") < gv.index('#include "gvcam.h"')
     assert "if (GVCAM_SPLIT_ON()) {" in g and "!(c->layout & CAM_LAYOUT_SPLIT) &&" in g
+    assert "cam_split_prefer(per_draw, hits" in g and "uint8_t slay = pl->layout[w];" in g, "R1 / S2 wiring"
+    assert "uint8_t layout = pl.layout[w];" in (SRC / "camfollow.h").read_text(encoding="utf-8"), "S2 camfollow"
     print("D static: the derived camera runs only with cam_mv (GVCAM_SPLIT_ON), never refound as a plain matrix")
     print("test_camsplit: OK")
 
