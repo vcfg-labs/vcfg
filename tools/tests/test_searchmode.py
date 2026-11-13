@@ -1289,10 +1289,10 @@ def static_checks() -> None:
             capture_output=True, text=True, check=True
         ).stdout.strip()
         # opus-camtrust owns its gvcam.h changes (ban list + expiry, watch rotation, moved matrix, gvcam_moved; camsplit derived camera): pinned baseline
-        # 8d01370 (camlive2-b pinned baseline, as 62f3d8e / 75d835 / a09149c)
-        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "8d01370^{commit}"],
+        # d137098 (camlive3 pinned baseline, as 8d01370 / 62f3d8e / 75d835 / a09149c)
+        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "d137098^{commit}"],
                                 capture_output=True).returncode == 0:
-            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "8d01370", "--", "classic/source/gvcam.h"],
+            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "d137098", "--", "classic/source/gvcam.h"],
                                capture_output=True, text=True, check=True).stdout.strip()
         assert d == "", f"forbidden camera diff vs a09149c (camfix): {d}"
         # opus-taa: pm4scan.* get the TAA detector, insertions only (its taa_on 0 walk is bit-identical to 3217df0:
