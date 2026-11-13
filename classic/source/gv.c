@@ -1515,6 +1515,7 @@ static void evp_flip(void);
 static int evp_hold_lock(void);
 static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
+#define GVCAM_SPLIT_ON() (g_cammv)   // camsplit: derived ViewProj only with /data/bb_probe/cam_mv
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
 
