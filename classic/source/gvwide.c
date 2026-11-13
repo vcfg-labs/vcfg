@@ -8,13 +8,21 @@ int sscanf(const char *, const char *, ...);
 #define GVW_F_DISPLAY 0x0200u   // PM4RT_DISPLAY
 
 static int gvw_num_ok(uint32_t num) { return num == 7u || num == 1u || num == 0u; }   // FLOAT, SNORM, UNORM
+// mv32: 32_32 FLOAT (2 x 32-bit float) too: the canvas reads every wide target through the game-format T#
+// (image_load returns floats), mapped by the T#'s own width / height (gmv_splat_w, pcnet._vel, gmv_stats)
+uint32_t gvw_bpp(uint32_t fmt, uint32_t num)
+{
+    if (fmt == 5u && gvw_num_ok(num)) return 4u;
+    if (fmt == 11u && num == 7u) return 8u;
+    return 0u;
+}
 
 int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
                  uint32_t dw, uint32_t dh)
 {
     if (depth) return GVW_DEPTH;
-    if (fmt != 5u) return GVW_FMT;                          // 16_16 only (2 x 16 bits, what gvc8 / the T# read)
-    if (!gvw_num_ok(num)) return GVW_NUM;                   // UINT / SINT: image_load returns raw integers
+    if (fmt != 5u && fmt != 11u) return GVW_FMT;            // 16_16, or 32_32 (mv32)
+    if (!gvw_bpp(fmt, num)) return GVW_NUM;                 // UINT / SINT: raw integers; 32_32 FLOAT only
     if (flags & (GVW_F_ALIASED | GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
     if (2u * w < dw || 2u * h < dh) return GVW_SMALL;       // below half the display size
     if (w > 2u * dw || h > 2u * dh) return GVW_BIG;
@@ -96,6 +104,29 @@ int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uin
     if (n > max) n = max;
     for (int i = 0; i < n; i++) out[i] = h[i];
     return n;
+}
+
+int gvw_hyps_sz(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t tw, uint32_t th, uint32_t dw,
+                uint32_t dh, gvw_dec_t *out, int max)
+{
+    gvw_dec_t h[GVW_MAXH + 2];
+    int n = gvw_hyps(c, fmt, num, pitch, dw, dh, h, GVW_MAXH);
+    if (n < 1 || num != 7u || !tw || !th || (tw == dw && th == dh) || (c && c->forced)) {
+        if (n > max) n = max;
+        for (int i = 0; i < n; i++) out[i] = h[i];
+        return n;
+    }
+    int at = c && c->prof && h[0].name[0] == 'p' && h[0].name[1] == 'r' ? 1 : 0;   // after the profile, if any
+    gvw_dec_t o[GVW_MAXH + 2];
+    int m = 0;
+    for (int i = 0; i < at; i++) o[m++] = h[i];
+    float sx = (float)dw / (float)tw, sy = (float)dh / (float)th;
+    gvw_set(&o[m++], sx, sy, 0.f, 0.f, "px*s");
+    gvw_set(&o[m++], -sx, -sy, 0.f, 0.f, "-px*s");
+    for (int i = at; i < n; i++) o[m++] = h[i];
+    if (m > max) m = max;
+    for (int i = 0; i < m; i++) out[i] = o[i];
+    return m;
 }
 
 static int gvw_parse_float(const char *s, const char *e, float *v)
@@ -210,10 +241,10 @@ int gvw_profile(gvw_cfg_t *c, const char *text)
 int gvw_target_ok(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t pitch, uint32_t alloc_h,
                   uint32_t dw, uint32_t dh)
 {
-    if (depth || fmt != 5u || !gvw_num_ok(num)) return 0;
+    if (depth || !gvw_bpp(fmt, num)) return 0;
     if (!w || !h || 2u * w < dw || 2u * h < dh || w > 2u * dw || h > 2u * dh) return 0;
     if (pitch < w || alloc_h < h) return 0;
-    uint64_t size = (uint64_t)pitch * alloc_h * 4u;
+    uint64_t size = (uint64_t)pitch * alloc_h * gvw_bpp(fmt, num);
     return size && size <= 0x4000000u;
 }
 

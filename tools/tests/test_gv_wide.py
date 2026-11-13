@@ -326,18 +326,19 @@ int main(void)
     scan(&half, 1);
     ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0 && gv_mvfg_drop_limit() == 3u);
 
-    /* gv_wide: taken with the first decode 'px'; the T# has the target's size, scale 1, the decode for the canvas */
+    /* gv_wide: taken with the first decode 'px*s' (mv32: pixels of the half-res grid, x2); the T# has the target's
+       size, scale 1, the decode for the canvas */
     reset(1);
     scan(&half, 1);
-    ASSERT(V.ok && V.wide && V.addr == A && V.hyp == 0 && V.nhyp == 6 && !strcmp(V.dec.name, "px"));
+    ASSERT(V.ok && V.wide && V.addr == A && V.hyp == 0 && V.nhyp == 8 && !strcmp(V.dec.name, "px*s"));
     ASSERT(gv_mvfg_target(t, &ad, &by, &gen, &sc) == 1 && ad == A && sc == 1.f);
     ASSERT((t[2] & 0x3fffu) + 1u == 960u && ((t[2] >> 14) & 0x3fffu) + 1u == 540u && ((t[1] >> 20) & 63u) == 5u && ((t[1] >> 26) & 15u) == 7u);
     ASSERT(by == 960u * 544u * 4u);
-    ASSERT(gv_mvfg_wide(dd) == 1 && near(dd[0], 1) && near(dd[1], 1) && dd[2] == 0 && dd[3] == 0);
+    ASSERT(gv_mvfg_wide(dd) == 1 && near(dd[0], 2) && near(dd[1], 2) && dd[2] == 0 && dd[3] == 0);
     ASSERT(gv_mvfg_drop_limit() == 3u + GVW_MAXH);
-    /* failed canvas checks walk the decodes of the same address: px, uv, -px, -uv, -ndc, +ndc; then a 60 s ban */
-    const char *want[6] = { "px", "uv", "-px", "-uv", "-ndc", "+ndc" };
-    for (int k = 1; k < 6; k++) {
+    /* failed canvas checks walk the decodes of the same address: px*s, -px*s (mv32), px, uv, -px, -uv, -ndc, +ndc */
+    const char *want[8] = { "px*s", "-px*s", "px", "uv", "-px", "-uv", "-ndc", "+ndc" };
+    for (int k = 1; k < 8; k++) {
         gv_mvfg_invalid();
         ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0);
         sim_now += 2000000u;
@@ -345,7 +346,7 @@ int main(void)
         ASSERT(V.ok && V.wide && V.addr == A && V.hyp == k && !strcmp(V.dec.name, want[k]));
         ASSERT(gv_mvfg_target(t, &ad, &by, &gen, &sc) == 1 && gv_mvfg_wide(dd) == 1 && near(dd[0], V.dec.ax));
     }
-    ASSERT(V.lost == 5u && V.found == 6u);
+    ASSERT(V.lost == 7u && V.found == 8u);
     gv_mvfg_invalid();
     uint64_t t_ban = sim_now;
     sim_now += 2000000u;

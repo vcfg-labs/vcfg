@@ -314,6 +314,9 @@ typedef struct {
     // ---- TAA resolve pass detector (see pm4_taa_t). Configuration: taa_on, taa_sw / taa_sh (display size, 0 = 1920 x
     // 1080), kept by pm4_frame_begin. taa_in / taa_ev: the T#s of the event being scanned; taa: this frame's records ----
     uint32_t taa_on, taa_sw, taa_sh, taa_in, taa_nev, ntaa, taa_drop;
+    // mv32: 32_32 FLOAT T#s of the event being scanned (any size) and the 32_32 surfaces of this frame a depth pyramid
+    // builds (an event binding a depth texture and >= 2 32_32 FLOAT levels: (min, max) depth, not velocity)
+    uint32_t taa_n3232, ntaa_pyr; uint64_t taa_pyr[4], taa_b32[4];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
 } pm4_frame_t;

@@ -9,7 +9,7 @@
 #pragma once
 #include <stdint.h>
 
-#define GVW_MAXH      7       // decode hypotheses per candidate (profile + 6 FLOAT encodings)
+#define GVW_MAXH      9       // decode hypotheses per candidate (profile + 2 half-res px + 6 FLOAT encodings)
 #define GVW_MIN_SCORE 40      // mv_score of a candidate (the standard gate: 90)
 
 typedef struct { float ax, ay, bx, by; char name[12]; } gvw_dec_t;
@@ -48,6 +48,12 @@ const char *gvw_std_reason(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t 
 // format, number type and CB pitch (pitch = the candidate's CB pitch; 0 = any)
 int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t dw, uint32_t dh,
              gvw_dec_t *out, int max);
+// mv32: the same for a target of tw x th: a FLOAT target that is not display size first tries pixels of its own grid
+// ('px*s' / '-px*s': display / target per axis, e.g. x2 at half resolution); UV / NDC need no scale (as gvw_hyps)
+int gvw_hyps_sz(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t tw, uint32_t th, uint32_t dw,
+                uint32_t dh, gvw_dec_t *out, int max);
+// mv32: the bytes per pixel of a wide target format (16_16: 4, 32_32 FLOAT: 8; 0 = not one)
+uint32_t gvw_bpp(uint32_t fmt, uint32_t num);
 // one token of the flag file (not NUL terminated): 1 = understood ('dec=...', 'walk=...', 'diag'), 0 = not ours
 int gvw_token(gvw_cfg_t *c, const char *tok, uint32_t len);
 // the whole flag file: tokens of a line apply only when the line names this title (match(tok, len, u) = 1: the exact

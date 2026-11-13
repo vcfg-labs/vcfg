@@ -102,6 +102,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->nzop = 0; f->ncscopy = 0;
     f->ncam_cb = 0; f->ncam_z = 0; f->ncam_tbl = 0; f->watch_done = 0;
     f->taa_in = f->taa_nev = f->ntaa = f->taa_drop = 0;
+    f->taa_n3232 = f->ntaa_pyr = 0;
     if (f->taa_on) memset(taa_tc, 0, sizeof(taa_tc));
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
         f->cam_watch[w].found = 0;
@@ -343,6 +344,11 @@ static void taa_note(pm4_frame_t *f, const uint32_t *t, uint64_t base)
     if ((t[3] >> 28) != 9u) return;                                        // 2D only
     uint32_t dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
     if (!taa_class(dfmt, nfmt)) return;
+    if (dfmt == 11u) {   // mv32: distinct 32_32 FLOAT surfaces of the event, any size (depth pyramid levels, taa_event)
+        uint32_t j = 0;
+        while (j < f->taa_n3232 && j < 4u && f->taa_b32[j] != base) j++;
+        if (j == f->taa_n3232 && j < 4u) f->taa_b32[f->taa_n3232++] = base;
+    }
     uint32_t w = (t[2] & 0x3FFFu) + 1u, h = ((t[2] >> 14) & 0x3FFFu) + 1u;
     uint32_t sw = f->taa_sw ? f->taa_sw : 1920u, sh = f->taa_sh ? f->taa_sh : 1080u;
     if (w * 2u < sw || h * 2u < sh || w > 2u * sw || h > 2u * sh) return;   // 1/2 .. 2 x the display
@@ -413,8 +419,18 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
 // t / n: the draw's bound targets (NULL / 0 for a dispatch)
 static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
 {
-    uint32_t nev = f->taa_nev;
-    f->taa_nev = 0; f->taa_in = 0;
+    uint32_t nev = f->taa_nev, n32 = f->taa_n3232;
+    f->taa_nev = 0; f->taa_in = 0; f->taa_n3232 = 0;
+    if (n32 >= 2u) {   // mv32: depth + several 32_32 FLOAT levels = a (min, max) depth pyramid (CUSA10249 wave5)
+        int z = 0;
+        for (uint32_t i = 0; i < nev; i++) z |= taa_class(f->taa_ev[i].dfmt, f->taa_ev[i].nfmt) == TAA_DEPTH;
+        for (uint32_t i = 0; i < nev && z; i++) {
+            if (f->taa_ev[i].dfmt != 11u) continue;
+            uint32_t j = 0;
+            while (j < f->ntaa_pyr && f->taa_pyr[j] != f->taa_ev[i].base) j++;
+            if (j == f->ntaa_pyr && f->ntaa_pyr < 4u) f->taa_pyr[f->ntaa_pyr++] = f->taa_ev[i].base;
+        }
+    }
     if (nev < 4u) return;                                                  // velocity + depth + 2 colour at least
     int cout = 0, zout = 0;
     for (int i = 0; i < n; i++) { if (t[i].slot < 8u) cout++; else zout++; }
@@ -426,8 +442,10 @@ static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
         out[i] = 0;
         for (int j = 0; j < n; j++) out[i] |= t[j].base == x->base;
         pre[i] = taa_written(f, x->base);
-        if (k == TAA_VEL && !out[i]) {   // the largest one (the full-size buffer before its half-size copies)
-            if (vi < 0 || (uint32_t)x->w * x->h > (uint32_t)f->taa_ev[vi].w * f->taa_ev[vi].h) vi = (int)i;
+        if (k == TAA_VEL && !out[i]) {   // 16_16 before 32_32 (mv32), then the largest (full size before its half copies)
+            const pm4_taa_tex_t *v = vi < 0 ? 0 : &f->taa_ev[vi];
+            if (!v || (x->dfmt == 5u && v->dfmt != 5u) ||
+                (x->dfmt == v->dfmt && (uint32_t)x->w * x->h > (uint32_t)v->w * v->h)) vi = (int)i;
         } else if (k == TAA_DEPTH && zi < 0) zi = (int)i;
         else if (k == TAA_COLOR) ncol++;
     }
@@ -466,6 +484,9 @@ int pm4_taa_finalize(pm4_frame_t *f)
     for (uint32_t r = 0; r < f->ntaa; r++) {
         pm4_taa_t *a = &f->taa[r];
         a->ok = 0;
+        int pyr = 0;   // mv32: a 32_32 level of a depth pyramid this frame
+        for (uint32_t j = 0; j < f->ntaa_pyr; j++) pyr |= f->taa_pyr[j] == a->vel;
+        if (pyr && a->vel_fmt == 11u) continue;
         for (int k = 0; k < 2 && !a->ok; k++) {
             if (!a->hist[k]) continue;
             if (a->how[k] >= 2u) { a->ok = (uint8_t)(k + 1); break; }
@@ -499,6 +520,11 @@ static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the
         cur->taa[cur->ntaa++] = *b;
     }
     cur->taa_drop += acc->taa_drop;
+    for (uint32_t j = 0; j < acc->ntaa_pyr; j++) {
+        uint32_t k = 0;
+        while (k < cur->ntaa_pyr && cur->taa_pyr[k] != acc->taa_pyr[j]) k++;
+        if (k == cur->ntaa_pyr && cur->ntaa_pyr < 4u) cur->taa_pyr[cur->ntaa_pyr++] = acc->taa_pyr[j];
+    }
 }
 
 static int tsharp_is_surface_candidate(const uint32_t *t, uint64_t base, tgt_t *out)
@@ -1139,7 +1165,7 @@ static void on_draw(pm4_frame_t *f)
             if (f->taa_on) {   // TAA detector: post-process draws only (1..2 colour targets, no depth write)
                 int co = 0, zo = 0;
                 for (int i = 0; i < n; i++) { if (t[i].slot < 8u) co++; else zo++; }
-                f->taa_in = co >= 1 && co <= 2 && !zo; f->taa_nev = 0;
+                f->taa_in = co >= 1 && co <= 2 && !zo; f->taa_nev = 0; f->taa_n3232 = 0;
             }
             if (f->cam_on) {
                 scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, zslot);
@@ -1161,7 +1187,7 @@ static void on_dispatch(pm4_frame_t *f)
     if (f->mode & PM4_FULL) {
         uint32_t th0 = f->tsharp_hits;
         uint32_t ev_id = f->draws + f->dispatches;
-        if (f->taa_on) { f->taa_in = 1; f->taa_nev = 0; }
+        if (f->taa_on) { f->taa_in = 1; f->taa_nev = 0; f->taa_n3232 = 0; }
         scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
         if (f->taa_in) taa_event(f, NULL, 0, 1);
         if (f->cam_on && f->tsharp_hits > th0) {
@@ -1565,7 +1591,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
         if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
     }
     cam_merge_pieces(cur, acc);
-    if (acc->ntaa || acc->taa_drop) taa_merge(cur, acc);
+    if (acc->ntaa || acc->taa_drop || acc->ntaa_pyr) taa_merge(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
@@ -1683,7 +1709,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
         cur->rt[i].ordinal = o;
     }
     cam_merge_pieces(cur, acc);
-    if (acc->ntaa || acc->taa_drop) taa_merge(cur, acc);
+    if (acc->ntaa || acc->taa_drop || acc->ntaa_pyr) taa_merge(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;

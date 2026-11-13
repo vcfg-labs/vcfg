@@ -2509,7 +2509,9 @@ static void mv_collect(const pm4_frame_t *f)
 {
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
-        if (r->d.depth || r->d.fmt != 5u || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
+        if (r->d.depth || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
+        // mv32: a 2 x 32-bit FLOAT target only when a confirmed TAA resolve pass reads it (taa_scan); 16_16 as before
+        if (r->d.fmt != 5u && !(r->d.fmt == 11u && r->d.num == 7u && g_taa_vel && r->base == g_taa_vel)) continue;
         if (r->w < g_dw / 2u || r->h < g_dh / 2u) continue;
         int j = -1;
         for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == r->base) { j = k; break; }
@@ -2562,10 +2564,10 @@ static void mv_collect(const pm4_frame_t *f)
     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *c = &g_mvc[k];
-        lg("GVP mv cand %d: %010llx 16_16 %s %ux%u pitch %u allocH %u tile %u (capture T#: %s pitch %u tile %u) | draws %u "
+        lg("GVP mv cand %d: %010llx %s %s %ux%u pitch %u allocH %u tile %u (capture T#: %s pitch %u tile %u) | draws %u "
            "zdraws %u slots %03x flags %04x sampled ps %u cs %u | ord %u seen %u last scan %u | score %d%s%s%s\n", k,
-           (unsigned long long)c->base, pm4_num_name(c->d.num), c->w, c->h, c->d.pitch, c->d.alloc_h, c->d.tile,
-           c->tok ? "game" : "CB", c->cap.pitch, c->cap.tile, c->draws, c->zdraws, c->slots, c->flags, c->samp_ps,
+           (unsigned long long)c->base, c->d.fmt == 11u ? "32_32" : "16_16", pm4_num_name(c->d.num), c->w, c->h, c->d.pitch,
+           c->d.alloc_h, c->d.tile, c->tok ? "game" : "CB", c->cap.pitch, c->cap.tile, c->draws, c->zdraws, c->slots, c->flags, c->samp_ps,
            c->samp_cs, c->ord, c->seen, c->scan, c->score, g_gvwide && !c->wdraws ? " | writer unknown (T#-only)" : "",
            g_gvwide && c->late ? " | sampled late" : "", g_taa_boost && c->taa ? " | TAA velocity" : "");
     }
@@ -2695,7 +2697,7 @@ static int mvfg_pick_wide(uint64_t now)
             const mv_cand_t *c = &g_mvc[k];
             int r = gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, g_dw, g_dh);
             // writer unknown (T#-only): display size, sampled late (gvw_unknown_ok); the canvas check judges it
-            if (r == GVW_OK && !c->wdraws) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, g_dw, g_dh);
+            if (r == GVW_OK && !c->wdraws && !c->taa) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, g_dw, g_dh);
             if (r != GVW_OK) continue;
             if (c->fdraws < GVW_GAME_DRAWS) { small++; continue; }   // seen only in small frames (menu / loading)
             if (mvw_dead(c->base)) continue;                     // all its decodes failed this session
@@ -2731,7 +2733,7 @@ static int mvfg_pick_wide(uint64_t now)
         }
         const mv_cand_t *c = &g_mvc[b];
         gvw_dec_t h[GVW_HMAX];
-        int nh = gvw_hyps(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, g_dw, g_dh, h, GVW_MAXH);
+        int nh = gvw_hyps_sz(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH);
 #if GV_FIT
         nh = gvf_hyps(c->base, h, nh, GVW_HMAX);   // the fit's decode at the index it was found at
 #endif
@@ -2745,7 +2747,7 @@ static int mvfg_pick_wide(uint64_t now)
                 const mv_cand_t *o = &g_mvc[k];
                 if (o->base == c->base || mvw_dead(o->base)) continue;
                 int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
-                if (r == GVW_OK && !o->wdraws) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+                if (r == GVW_OK && !o->wdraws && !o->taa) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
                 other = r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS;
             }
             if (other && g_mvw_ndead < MVW_DEAD_N) {
@@ -2963,7 +2965,7 @@ static void gvf_tick(void)
             {   // back at an address tried before: the decodes before the current index failed there (with the fit's
                 // insertions), never proposed again (review R-GC1)
                 gvw_dec_t hh[GVW_HMAX];
-                int nh = gvw_hyps(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, g_dw, g_dh, hh, GVW_MAXH);
+                int nh = gvw_hyps_sz(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH);
                 nh = gvf_hyps(V.addr, hh, nh, GVW_HMAX);
                 for (int i = 0; i < V.hyp && i < nh; i++) gvfit_exclude(&g_gvf, &hh[i]);
             }
@@ -5004,7 +5006,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
                       uint64_t a, uint32_t w, uint32_t h, uint32_t g0, const gvw_dec_t *dec)
 {
     if (!gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, g_dw, g_dh)) return 0;
-    uint64_t size = (uint64_t)d.pitch * d.alloc_h * 4u;
+    uint64_t size = (uint64_t)d.pitch * d.alloc_h * gvw_bpp(d.fmt, d.num);   // mv32: 8 bytes for 32_32
     if (V.mem_addr != a || ++V.mem_frames >= 60u) {
         V.mem_good = mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ);
         V.mem_addr = a; V.mem_frames = 0;
