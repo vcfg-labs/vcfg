@@ -39,6 +39,7 @@ typedef struct {
     uint16_t tbl_dw, min_draws;
     uint8_t  vp_known, pair_checked, layout, zmode, cam_rel, prefer_gpu;
     uint32_t off_dw, vp_empty, vp_miss, cuts;
+    uint32_t unseen;                 // CAMLIVE: probes of this watched binding without a snapshot pair
     int32_t  prev_dw;
     float    fx, fy;                 // camtrust: intrinsics of the found ViewProj (cam_refind after a move)
     cam_trust_t tr;
@@ -144,6 +145,7 @@ static struct {
     cam_ban_t  ban;                  // camtrust: empty checks per binding across pool evictions
     uint32_t   moved, banned_skips;
     uint32_t   split_found;          // camsplit: ViewProj derived from a per-object buffer
+    uint32_t   unseen_checks;        // CAMLIVE: empty checks from probes without a snapshot pair
 } GCAM;
 
 static void gvcam_say(const char *s)
@@ -423,10 +425,25 @@ static void gvcam_moved(gvcam_cand_t *c, uint32_t off_dw, uint8_t layout)
     GCAM.moved++;
 }
 
+// CAMLIVE: a watched binding that gives no CB copy in both frames of a probe (not resolved on the live frame, not
+// readable, no GPU copy) was skipped silently: no empty check, no ban, it kept its watch slot for the whole session
+// (wave7: CUSA05571 probes 498 / evaluations 26, CUSA00207 2435 / 36). 4 such probes count as one empty check.
+#define GVCAM_UNSEEN_MAX 4u
+static void gvcam_note_unseen(gvcam_cand_t *c)
+{
+    if (++c->unseen >= GVCAM_UNSEEN_MAX) {
+        c->unseen = 0;
+        GCAM.unseen_checks++;
+        gvcam_note_empty(c);
+    }
+}
+
 static int gvcam_cand_prio(const gvcam_cand_t *c)
 {
     if (!c->used) return -1000000;
     int p = c->score;
+    // CAMLIVE: cam_mv can only follow CPU-readable VS / PS bindings; rank geometry-pass VS / PS ahead of CS TAA ties
+    if (GVCAM_SPLIT_ON() && c->stage != CAM_STAGE_CS && !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) p += 25;
     if (c->tr.trusted) p += 10000;
     else if (c->seeded) p += 2000;
     else if (c->vp_known) p += 500 + (int)c->tr.good * 20;
@@ -660,7 +677,7 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
         if (va < 0x100000ull || va >= (1ull << 47) || (va & 3ull) || cb_b < 64u) continue;
         uint8_t *dst = g_gcc->cb_cpu[bank][s][w];
         uint32_t cb_ndw = cb_b / 4u;
-        if (pl->vp_known[w] && pl->off_dw[w] + 16u <= cb_ndw) {
+        if (pl->vp_known[w] && pl->watch[w].kind != CAM_KIND_SRT && pl->off_dw[w] + 16u <= cb_ndw) {
             uint32_t od = pl->off_dw[w];
             int32_t pd = pl->prev_dw[w];
             int has_pair = (pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= cb_ndw);
@@ -1027,6 +1044,14 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
     uint32_t both_cpu = GCAM.slot_cpu_mask[bank][0] & GCAM.slot_cpu_mask[bank][1];
     uint32_t both_gpu = GCAM.slot_gpu_mask[bank][0] & GCAM.slot_gpu_mask[bank][1];
     uint32_t both_mask = both_cpu | both_gpu;
+    for (int w = 0; w < nw && w < PM4_MAX_CAM_WATCH; w++) {   // CAMLIVE: watched, but no copy in both frames
+        if ((both_mask >> w) & 1u) continue;
+        int ui = GCAM.slot_watch_idx[bank][1][w];
+        if (ui != GCAM.slot_watch_idx[bank][0][w] || ui < 0 || ui >= GCAM.ncand || !GCAM.cand[ui].used) continue;
+        if (GCAM.cand[ui].vp_known) continue;   // a found matrix keeps its slot (vp_miss handles it)
+        gvcam_note_unseen(&GCAM.cand[ui]);
+        need_rebuild = 1;
+    }
     if (!both_mask) {
         if (need_rebuild) gvcam_rebuild_watch();
         return;
@@ -1122,14 +1147,17 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         }
 
         cam_vp_t prev_vp, curr_vp;
+        uint32_t poff = c->off_dw;   // CAMLIVE: the offset of the camera in frame T-1's copy (refind2)
         if (!cam_extract_vp_at(w1, ndw1, c->off_dw, c->layout, &curr_vp) ||
             (c->prev_dw < 0 && !cam_extract_vp_at(w0, ndw0, c->off_dw, c->layout, &prev_vp))) {
-            // camtrust: the matrix moved inside a per-draw / per-shader buffer: same intrinsics elsewhere in both copies
-            uint32_t moff = 0;
+            // camtrust / CAMLIVE: the matrix moved inside a per-draw / per-shader buffer, maybe to another offset in
+            // each frame's copy: same intrinsics in both copies
+            uint32_t moff = 0, moff0 = 0;
             uint8_t mlay = 0;
             if (c->fx > 0.f && !(c->layout & CAM_LAYOUT_SPLIT) &&
-                cam_refind(w0, ndw0, w1, ndw1, c->fx, c->fy, c->zmode, &moff, &mlay)) {
+                cam_refind2(w0, ndw0, w1, ndw1, c->fx, c->fy, c->zmode, &moff, &moff0, &mlay)) {
                 gvcam_moved(c, moff, mlay);
+                poff = moff0;
                 need_rebuild = 1;
             }
         }
@@ -1141,7 +1169,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         if (c->prev_dw >= 0 && c->pair_checked)
             have_prev = cam_extract_vp_at(w1, ndw1, (uint32_t)c->prev_dw, c->layout, &prev_vp);
         if (!have_prev)
-            have_prev = cam_extract_vp_at(w0, ndw0, c->off_dw, c->layout, &prev_vp);
+            have_prev = cam_extract_vp_at(w0, ndw0, poff, c->layout, &prev_vp);
         if (!have_prev) {
             if (++c->vp_miss >= 4u) { c->vp_known = 0; c->pair_checked = 0; need_rebuild = 1; }
             continue;
@@ -1294,6 +1322,8 @@ static void gvcam_seed_from_cache(int gc_ready)
     if (!g_gvc_cam[0]) return;
     cam_cache_ent_t ce;
     if (!cam_cache_parse(g_gvc_cam, &ce)) return;
+    // CAMLIVE: cam_mv cannot follow CS bindings; ignore a cached CS entry when cam_mv is armed so VS / PS is found
+    if (GVCAM_SPLIT_ON() && ce.stage == CAM_STAGE_CS) return;
     int idx = 0;
     if (GCAM.ncand < GVCAM_MAX_CAND) idx = GCAM.ncand++;
     gvcam_cand_t *c = &GCAM.cand[idx];

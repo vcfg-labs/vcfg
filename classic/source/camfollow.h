@@ -48,6 +48,12 @@ void gv_cam_mv_load(void)
     if (g_cammv)
         klog("[bb_probe] cam_mv: title %s camera-derived motion for the canvas armed (counts after the canvas check)\n",
              g_title);
+    if (g_cammv && !g_zfg) {   // CAMLIVE: the depth target for xcam8 without depth_fg (depth_mbs stays off)
+        g_zfg = 1;
+        g_zfg_cam = 1;
+        klog("[bb_probe] cam_mv: title %s not in depth_fg / mv_fg: the depth target is read for cam_mv only "
+             "(depth_mbs off)\n", g_title);
+    }
 }
 
 static void camfol_die(const char *why)
@@ -134,18 +140,24 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { CF.busy++; return 0; }
     gvcam_plan_t pl;
     gvcam_plan_read(&pl);
-    int w = -1, ci = -1;
+    int w = -1, ci = -1, w_gpu = -1;
     for (int k = 0; k < pl.nwatch && k < PM4_MAX_CAM_WATCH; k++) {
         int c = pl.watch_idx[k];
         // the trusted candidate: tr.trusted / layout are set once on the IO thread and never change after 30/30
-        if (c >= 0 && c < GVCAM_MAX_CAND && GCAM.cand[c].tr.trusted && pl.vp_known[k]) { w = k; ci = c; break; }
+        if (c >= 0 && c < GVCAM_MAX_CAND && GCAM.cand[c].tr.trusted && pl.vp_known[k]) {
+            if ((pl.flags[k] & PM4_CAMF_CS) || pl.watch[k].stage == CAM_STAGE_CS || pl.prefer_gpu[k]) {
+                if (w_gpu < 0) w_gpu = k;
+                continue;
+            }
+            w = k; ci = c; break;
+        }
     }
-    if (w < 0) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; return 0; }
-    if ((pl.flags[w] & PM4_CAMF_CS) || pl.watch[w].stage == CAM_STAGE_CS || pl.prefer_gpu[w]) {
+    if (w < 0 && w_gpu >= 0) {
         __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
         camfol_die("the camera CB is GPU-written / compute / not CPU-readable");
         return 0;
     }
+    if (w < 0) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; return 0; }
     uint64_t va = CF.va_ovr ? CF.va_ovr : pl.base[w];
     uint32_t bytes = pl.bytes[w];
     // CAMNET-b Z1: a static-address binding (need_watch 0 after 3 equal addresses) is re-resolved every 30 captures
@@ -183,16 +195,26 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     uint32_t od = pl.off_dw[w];
     int32_t pd = pl.prev_dw[w];
     uint32_t ndw = ((bytes + 3u) & ~3u) / 4u;
+    if (ndw > 1024u) ndw = 1024u;
+    uint8_t layout = pl.layout[w];   // CAMSPLIT-b S2: from the published plan
+    int srt_full = pl.watch[w].kind == CAM_KIND_SRT && !(layout & CAM_LAYOUT_SPLIT) && pd < 0 && ndw >= 16u;
     int pair = pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= ndw && (uint32_t)pd + 16u <= 1024u;
+    float cfx = GCAM.cand[ci].fx, cfy = GCAM.cand[ci].fy;
+    uint8_t czm = GCAM.cand[ci].zmode;
     uint32_t words[1024];
-    int ok = od + 16u <= ndw && od + 16u <= 1024u && va >= 0x100000ull && va < (1ull << 47) && !(va & 3ull) &&
+    int ok = va >= 0x100000ull && va < (1ull << 47) && !(va & 3ull);
+    if (ok && srt_full) {
+        ok = mem_ok((uintptr_t)va, (size_t)ndw * 4u, PROT_CPU_READ | MEM_WB_ONION);
+        if (ok) memcpy(words, (const void *)(uintptr_t)va, (size_t)ndw * 4u);
+    } else if (ok) {
+        ok = od + 16u <= ndw && od + 16u <= 1024u &&
              mem_ok((uintptr_t)(va + (uint64_t)od * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION) &&
              (!pair || mem_ok((uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION));
-    if (ok) {
-        memcpy(words + od, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
-        if (pair) memcpy(words + pd, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
+        if (ok) {
+            memcpy(words + od, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
+            if (pair) memcpy(words + pd, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
+        }
     }
-    uint8_t layout = pl.layout[w];   // CAMSPLIT-b S2: from the published plan
     if (ok && (layout & CAM_LAYOUT_SPLIT)) {   // camsplit: the World block of the per-object buffer too
         int64_t wd = (int64_t)od + 4 * (int64_t)CAM_SPLIT_K(layout);
         ok = wd >= 0 && (uint64_t)wd + 16u <= ndw && (uint64_t)wd + 16u <= 1024u &&
@@ -202,10 +224,17 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (!ok) { CF.nocopy++; CF.ok = 0; return 0; }
     CF.frames++;
+    cam_vp_t cur, prev;
+    int cur_ok = od + 16u <= (srt_full ? ndw : 1024u) && cam_extract_vp_at(words, srt_full ? ndw : 1024u, od, layout, &cur);
+    if (cur_ok && srt_full && cfx > 0.f &&
+        (cur.zmode != czm || cur.cam_rel || cur.fx < 0.98 * cfx || cur.fx > 1.02 * cfx ||
+         cur.fy < 0.98 * cfy || cur.fy > 1.02 * cfy))
+        cur_ok = 0;
+    if (!cur_ok && srt_full && cfx > 0.f && cam_refind_at(words, ndw, cfx, cfy, czm, &od, &layout))
+        cur_ok = cam_extract_vp_at(words, ndw, od, layout, &cur);
+    if (!cur_ok) { CF.bad++; CF.ok = 0; return 0; }
     if (!memcmp(CF.last_words, words + od, 64u)) { if (CF.same_n < 1000000u) CF.same_n++; }
     else { CF.same_n = 0; memcpy(CF.last_words, words + od, 64u); }
-    cam_vp_t cur, prev;
-    if (!cam_extract_vp_at(words, 1024u, od, layout, &cur)) { CF.bad++; CF.ok = 0; return 0; }
     int have_prev = 0;
     if (pair) have_prev = cam_extract_vp_at(words, 1024u, (uint32_t)pd, layout, &prev);
     else if (CF.ok && CF.seq + 1u == seq) { prev = CF.vp; have_prev = 1; }

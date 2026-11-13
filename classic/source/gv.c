@@ -604,6 +604,9 @@ static int g_camcb = 0, g_gvc_cam_dirty = 0;
 // camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
 // g_cammv_conf = the canvas check confirmed them (good >= bad): only then the camera counts for SEARCH -> LOCKED
 static int g_cammv = 0;
+// CAMLIVE: cam_mv reads the scanner's depth target itself (xcam8); without depth_fg / mv_fg the target is armed for
+// cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
+static int g_zfg_cam = 0;
 static volatile int g_cammv_conf = 0;
 static char g_gvc_cam[160];
 // scans of the frame generator that saw a game frame (a complete walk with >= 16 draws; not menu / loading / a frame
@@ -3189,6 +3192,8 @@ static void walk_log(const pm4_resume_t *rs)
     walk_slog(rs);
 }
 
+static int evp_wants_scan(void);
+
 static void probe_scan(void)
 {
     late_report();
@@ -3253,7 +3258,7 @@ static void probe_scan(void)
     taa_scan(f);
     GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);
-    if (!g_cam_only_scan) gvp_scan(f);   // motion pairs: velocity candidates + depth flags of game-size scans
+    if (!g_cam_only_scan || evp_wants_scan()) gvp_scan(f);   // motion pairs: velocity candidates + depth flags (evpack too)
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
     if (!g_scan_only && !g_probe_diag && !g_mv_done && f->draws >= GVW_GAME_DRAWS && !f->abort && g_scan_rs.result <= 1) {
         if (g_mvc_n == 0 && g_sum_cmax == 0 && !V.ok && !gvc_has_v()) {
@@ -3551,7 +3556,10 @@ static void probe_tick(void)
         // walk of a frame, ~7-10 ms CPU). mv_fg: the same until the velocity target is cached too
         int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) || z_stale_now() ||
                    (g_mvfg && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && V.want_scan);
-        uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US : g_cam_only_scan ? GVS_CAM_ONLY_US
+        int cam_need = g_zfg_cam && g_camcb && !GCAM.off && !GCAM.stuck && !GCAM.trusted_any &&
+                       !__atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE) && (!GCAM.scans_seen || !GCAM.ncand);
+        uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US
+                       : (g_cam_only_scan || cam_need) ? GVS_CAM_ONLY_US
                        : (!Z.ok || z_stale_now() || (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
@@ -4696,7 +4704,8 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 {
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
 #ifdef GVCAM_MAX_CAND
-    if (g_gvscan && !g_scan_mbs && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;
+    if (g_gvscan && !g_scan_mbs && !g_cammv && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;   // CAMLIVE
+    if (g_zfg_cam && CF.dead) return 0;   // CAMLIVE: cam_mv follow off without depth_fg -> stop reading depth
 #endif
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
     if ((g0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
@@ -4810,7 +4819,7 @@ int gv_mvfg_confirmed(uint32_t gen)
 // ---- gv_scan and the SUMMARY lines (gv.h GV_HAS_SCAN)
 // 0 = depth_mbs must not use the game's depth (a title armed by gv_scan only): the middle frame stays the one without
 // flags until the vectors are trusted (the mv orders do not run depth_mbs at all)
-int gv_zfg_mbs(void) { return g_scan_mbs; }
+int gv_zfg_mbs(void) { return g_scan_mbs && !g_zfg_cam; }
 // canvas thread, right before gv_mvfg_invalid(_gen): why the checks failed (gv.h); 0x100 = vectors off for the session
 void gv_mvfg_fail_why(uint32_t why)
 {
@@ -5267,7 +5276,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_probe = 0;
     g_armed = 0;
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
-    g_mvfg = 0; g_zfg = 0;
+    g_mvfg = 0; g_zfg = 0; g_zfg_cam = 0;
     g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0; g_gvscan = 0; g_scan_mbs = 1;
     g_gv_alloc = NULL;
     if (g_pd_mem < 0) g_pd_mem = 0;

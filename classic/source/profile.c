@@ -235,7 +235,7 @@ int prof_vsharp_cb(const uint32_t w[4], uint64_t *base, uint32_t *ndw)
                                                                         // e.g. w3 0x20077fac, so the review's 0x49 mask is not used)
     if (w[1] >> 30) return 0;                                           // cache swizzle / swizzle enable
     for (int c = 0; c < 4; c++) { uint32_t sel = (w[3] >> (3 * c)) & 7u; if (sel == 2u || sel == 3u) return 0; }
-    uint64_t b = ((uint64_t)(w[1] & 0xFFFFu) << 32) | (w[0] & ~3u);
+    uint64_t b = ((uint64_t)(w[1] & 0xFFFu) << 32) | (w[0] & ~3u);   // CAMLIVE: 44-bit GNM buffer VA (w1[15:12] MTYPE)
     uint32_t stride = (w[1] >> 16) & 0x3FFFu;
     uint64_t bytes = (uint64_t)w[2] * (stride ? stride : 1u);
     if (bytes < 64u || bytes > 4096u || b < 0x100000ull || b >= (1ull << 47)) return 0;

@@ -101,6 +101,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->ord_n = 0;
     f->nzop = 0; f->ncscopy = 0;
     f->ncam_cb = 0; f->ncam_z = 0; f->ncam_tbl = 0; f->watch_done = 0;
+    f->ncam_tbl_ext = 0;
     f->taa_in = f->taa_nev = f->ntaa = f->taa_drop = 0;
     f->taa_n3232 = f->ntaa_pyr = 0;
     f->ntaa_src = f->taa_tbl_miss = 0;
@@ -699,6 +700,7 @@ static int pm4_vsharp_cb(const uint32_t *w, uint64_t *base_out, uint32_t *bytes_
         if (sel == 2u || sel == 3u) return 0;
     }
     uint64_t base = ((uint64_t)(w[1] & 0xFFFFu) << 32) | (uint64_t)(w[0] & ~3u);
+    base &= (1ull << 44) - 1ull;   // CAMLIVE: GNM Gnm::Buffer stores MTYPE/RO in w1[15:12]; GPU VA is 44-bit
     uint32_t stride = (w[1] >> 16) & 0x3FFFu;
     uint64_t bytes = (uint64_t)w[2] * (stride ? (uint64_t)stride : 1ull);
     if (bytes < 64ull || bytes > 4096ull || base < 0x100000ull || base >= (1ull << 47)) return 0;
@@ -793,6 +795,7 @@ static int cam_record_cb(pm4_frame_t *f, uint64_t base, uint32_t bytes, uint32_t
         if (evict < 0) return -1;
         idx = (uint32_t)evict;
         for (uint32_t m = 0; m < f->ncam_tbl; m++) f->cam_tbl_mask[m] &= ~(1ull << idx);
+        for (uint32_t m = 0; m < f->ncam_tbl_ext; m++) f->cam_tbl_ext_mask[m] &= ~(1ull << idx);
     } else {
         f->ncam_cb++;
     }
@@ -822,6 +825,18 @@ static void cam_tbl_bind(pm4_frame_t *f, uint64_t tbl_ptr, int cb_idx)
         uint32_t m = f->ncam_tbl++;
         f->cam_tbl_ptr[m] = tbl_ptr;
         f->cam_tbl_mask[m] = (1ull << cb_idx);
+        return;
+    }
+    for (uint32_t m = 0; m < f->ncam_tbl_ext; m++) {
+        if (f->cam_tbl_ext_ptr[m] == tbl_ptr) {
+            f->cam_tbl_ext_mask[m] |= (1ull << cb_idx);
+            return;
+        }
+    }
+    if (f->ncam_tbl_ext < PM4_CAM_TBL_EXT) {
+        uint32_t m = f->ncam_tbl_ext++;
+        f->cam_tbl_ext_ptr[m] = tbl_ptr;
+        f->cam_tbl_ext_mask[m] = (1ull << cb_idx);
     }
 }
 
@@ -838,6 +853,31 @@ static void cam_credit_tbl(pm4_frame_t *f, uint64_t tbl_ptr, uint8_t stage, int 
             }
         }
         return;
+    }
+    for (uint32_t m = 0; m < f->ncam_tbl_ext; m++) {
+        if (f->cam_tbl_ext_ptr[m] != tbl_ptr) continue;
+        uint64_t mask = f->cam_tbl_ext_mask[m];
+        for (uint32_t idx = 0; mask && idx < f->ncam_cb; idx++) {
+            if (mask & (1ull << idx)) {
+                mask &= ~(1ull << idx);
+                cam_touch_slot(f, idx, stage_flag, zslot, ev_id);
+            }
+        }
+        return;
+    }
+    // CAMLIVE: seen_tbl[256] full (CUSA00207: 208 shadow EUD tables saturate open-addressing before geometry draws, so
+    // every new geometry ring SRT gets tbl_seen==1 without ever entering cam_tbl_ext): match tbl_ptr against f->sh user
+    // data for this stage and credit any already-discovered direct ring SRT binding of that (stage, ud_slot).
+    const uint32_t *ud = f->sh + (stage == 0u ? SH_USER_DATA_VS_0 : stage == 1u ? SH_USER_DATA_PS_0 : SH_COMPUTE_USER_DATA_0);
+    for (uint32_t s = 0; s + 2u <= 16u; s++) {
+        if (((uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32)) != tbl_ptr) continue;
+        for (uint32_t idx = 0; idx < f->ncam_cb; idx++) {
+            const pm4_cam_cb_t *c = &f->cam_cb[idx];
+            if ((c->flags & (PM4_CAMF_SRT | PM4_CAMF_RING)) == (PM4_CAMF_SRT | PM4_CAMF_RING) &&
+                c->stage == stage && c->ud_slot == s && c->tbl_dw == 0xFFFFu)
+                cam_touch_slot(f, idx, stage_flag, zslot, ev_id);
+        }
+        break;
     }
 }
 
@@ -2163,6 +2203,8 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         // CAMFIX: engines with several shader layouts split the geometry pass between bindings (wave4 CUSA05571: the
         // matrix V# at VS ud 4 is in 109 of 457 z-draws, 24 %): more than a fifth of the pass still qualifies, ranked lower
         int part_ok = !mainz_ok && main_zdraws > 0u && c.zdraws * 5u > main_zdraws;
+        // CAMLIVE: geometry passes split across >= 3 shader layouts (CUSA05571 vs:4 256B = 14..18 %, CUSA00207 vs:2 SRT = 14 %)
+        if (!mainz_ok && !part_ok && main_zdraws > 0u && c.zdraws >= 16u && c.zdraws * 10u >= main_zdraws) part_ok = 1;
         int cs_ok = (c.cs_taa > 0u) || (c.cs_disps > 0u && (c.flags & PM4_CAMF_VSHARP));
         if (!mainz_ok && !part_ok && !cs_ok) continue;
 

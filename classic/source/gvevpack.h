@@ -27,6 +27,7 @@ static void evp_flip(void)
     if (__atomic_load_n(&g_evp_hot, __ATOMIC_RELAXED)) g_evo->flip();
 }
 static int evp_hold_lock(void) { return g_evp_hold; }
+static int evp_wants_scan(void) { return g_evo && (!g_evp_init || !evp_quiet(&EVP)); }
 
 static void evp_say(const char *s)
 {
@@ -310,7 +311,7 @@ static void evp_tick(uint64_t now)
     in.gameplay = evp_gameplay(now);
     in.want_lock = !locked && !P.active && (mv_confirmed_holding() || cam_confirmed_holding());
     in.verdict_fail = __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) || g_mvw_gaveup || (g_sum_said & 8u);
-    in.rounds_done = !g_evp_blk || g_evo->rounds_done();
+    in.rounds_done = g_evp_blk ? g_evo->rounds_done() : (EVP.st == EVP_A);   // CAMLIVE: open_part('A') maps g_evp_blk below
     if (GE.result) { g_evp_prev = GE.result; GE.result = 0; if (g_evo->is_open()) g_evo->flush(); }   // crash-safe
     in.preview = g_evp_prev;
     uint32_t a = evp_step(&EVP, &in);
