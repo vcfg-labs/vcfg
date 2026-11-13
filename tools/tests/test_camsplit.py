@@ -65,8 +65,8 @@ int main(void)
     double dmax = 0;
     for (int i = 1; i < 3; i++) for (int k = 0; k < 16; k++) { double d = dabs(vs[i].m_unjit[k] - vs[0].m_unjit[k]); if (d > dmax) dmax = d; }
     ASSERT(dmax < 1e-3);
-    printf("A CUSA00411: 3 objects -> one camera (max diff %.2e), yaw %.2f pitch %.2f hfov %.2f inf-rev; plain detector yaw %.1f / %.1f / %.1f\n",
-           dmax, vs[0].yaw_deg, vs[0].pitch_deg, 2 * 57.29577951 * 0.69, yaw_plain[0], yaw_plain[1], yaw_plain[2]);
+    printf("A CUSA00411: 3 objects -> one camera (max diff %.2e), yaw %.2f pitch %.2f fx %.4f inf-rev; plain detector yaw %.1f / %.1f / %.1f\n",
+           dmax, vs[0].yaw_deg, vs[0].pitch_deg, vs[0].fx, yaw_plain[0], yaw_plain[1], yaw_plain[2]);
     /* B: single-ViewProj buffers: nothing derived */
     cam_vp_t h[CAM_MAX_HITS];
     ASSERT(cam_detect_vp_split(cb00207, sizeof(cb00207) / 4, h, CAM_MAX_HITS) == 0);
