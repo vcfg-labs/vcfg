@@ -445,8 +445,9 @@ static int gvcam_cand_prio(const gvcam_cand_t *c)
 {
     if (!c->used) return -1000000;
     int p = c->score;
-    // CAMLIVE: cam_mv can only follow CPU-readable VS / PS bindings; rank geometry-pass VS / PS ahead of CS TAA ties
-    if (GVCAM_SPLIT_ON() && c->stage != CAM_STAGE_CS && !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) p += 25;
+    // CAMLIVE: cam_mv can only follow CPU-readable VS / PS bindings; also rank real geometry-pass VS / PS (>= 16 zdraws)
+    // ahead of single-draw CS TAA decoys (CUSA05571: vs:4 zdraws 66 score 90 vs 8x ps:14 cs_taa zdraws 1..3 score 110)
+    if ((GVCAM_SPLIT_ON() || c->zdraws >= 16u) && c->stage != CAM_STAGE_CS && !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) p += 25;
     if (c->tr.trusted) p += 10000;
     else if (c->seeded) p += 2000;
     else if (c->vp_known) p += 500 + (int)c->tr.good * 20;
@@ -491,7 +492,12 @@ static void gvcam_rebuild_watch(void)
     // If every candidate exhausted empty checks, un-dead them once so periodic rescans can retry
     if (m == 0) {
         for (int i = 0; i < GCAM.ncand; i++) {
-            if (GCAM.cand[i].used) { GCAM.cand[i].dead = 0; GCAM.cand[i].vp_empty = 0; ord[m++] = i; }
+            gvcam_cand_t *ck = &GCAM.cand[i];
+            if (ck->used) {
+                ck->dead = 0; ck->vp_empty = 0; ck->unseen = 0; ck->resets = 0; ck->prefer_gpu = 0;
+                if (!ck->tr.trusted) memset(&ck->tr, 0, sizeof(ck->tr));
+                ord[m++] = i;
+            }
         }
         cam_ban_clear(&GCAM.ban);   // CAMTRUST-b T2: un-dead all = the bans start over too
         gvcam_say("GVCAM every candidate dead: all watched again, ban list cleared");
@@ -611,7 +617,9 @@ static void gvcam_scan(const pm4_frame_t *f, uint32_t scan_idx)
                 int worst = 0;
                 for (int k = 1; k < GVCAM_MAX_CAND; k++)
                     if (gvcam_cand_prio(&GCAM.cand[k]) < gvcam_cand_prio(&GCAM.cand[worst])) worst = k;
-                if (sc->score <= gvcam_cand_prio(&GCAM.cand[worst])) continue;
+                int sc_prio = sc->score + (((GVCAM_SPLIT_ON() || sc->zdraws >= 16u) &&
+                                            sc->stage != CAM_STAGE_CS && !(sc->flags & PM4_CAMF_CS)) ? 25 : 0);
+                if (sc_prio <= gvcam_cand_prio(&GCAM.cand[worst])) continue;
                 idx = worst;
             }
             memset(&GCAM.cand[idx], 0, sizeof(GCAM.cand[idx]));
@@ -1149,7 +1157,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                 }
             }
             if (nh <= 0) {
-                if (!use_gpu && !c->prefer_gpu) {
+                if (!use_gpu && !c->prefer_gpu && !(c->flags & PM4_CAMF_RING)) {
                     c->prefer_gpu = 1u;
                     need_rebuild = 1;
                     continue;
@@ -1288,9 +1296,9 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                      c->tr.good, CAM_TRUST_TARGET);
             gvcam_say(t);
         } else if (step == -2) {
-            // Untrusted candidate failed 3 consecutive checks before 30/30 (Stage 1 unmaps once 30/30 trusted)
+            // Untrusted candidate failed 15 consecutive checks before 30/30 (Stage 1 unmaps once 30/30 trusted)
             int was_seeded = c->seeded;
-            if (!use_gpu && !c->prefer_gpu) c->prefer_gpu = 1u;
+            if (!use_gpu && !c->prefer_gpu && !(c->flags & PM4_CAMF_RING)) c->prefer_gpu = 1u;
             char t[220];
             snprintf(t, sizeof(t),
                      "GVCAM RESET #%d %010llx: %u consecutive bad checks -> shadow 0/%u",

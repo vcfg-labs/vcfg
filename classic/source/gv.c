@@ -672,7 +672,7 @@ static uint32_t g_scan_min = 8u, g_scan_cpu_ms = 15000u;
 #define GVS_CAM_ONLY_US        2500000u
 #define GVS_CAM_WALK_US        5000u
 #define GVS_SLOW_FRAME_DT_US   28000u
-#define GVS_30FPS_WALK_US      8000u
+#define GVS_30FPS_WALK_US      5000u
 static volatile int g_search_locked = 0;
 static volatile uint32_t g_flip_dt_us = 0;
 static uint64_t g_flip_t_prev = 0;
@@ -1099,7 +1099,11 @@ void gv_note_flip_dt(uint64_t t_now)
     uint64_t prev = __atomic_exchange_n(&g_flip_t_prev, t_now, __ATOMIC_RELAXED);
     if (prev && t_now > prev) {
         uint64_t dt = t_now - prev;
-        if (dt <= 250000ull) __atomic_store_n(&g_flip_dt_us, (uint32_t)dt, __ATOMIC_RELAXED);
+        if (dt <= 250000ull) {
+            uint32_t old = __atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED), next = (uint32_t)dt;
+            if (old) next = next >= old ? ((old + next) >> 1) : (uint32_t)(((uint64_t)old * 7ull + next) >> 3);
+            __atomic_store_n(&g_flip_dt_us, next, __ATOMIC_RELAXED);
+        }
     }
 }
 
@@ -3291,7 +3295,7 @@ static void probe_scan(void)
                 __atomic_or_fetch(&g_verdict_req, 2u, __ATOMIC_ACQ_REL);
             int gp_ok = !g_zfg || (ZP.ok && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ZP.addr == Z.addr && !z_stale_now());
             if (gp_ok) {
-                if (++g_zero_cand_gp == 3u)
+                if (++g_zero_cand_gp >= 3u && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
                     __atomic_or_fetch(&g_verdict_req, 8u, __ATOMIC_ACQ_REL);
             } else {
                 g_zero_cand_gp = 0;
@@ -5047,7 +5051,8 @@ static void gvs_tick(uint64_t now)
         gvs_cands();
         gvs_verdict_flush("ZERO_CAND_3SCANS", vd);
     }
-    if ((vreq & 8u) && g_mvsearch && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) && !V.ok && !g_mv_npin && !g_taa_found) {
+    if ((vreq & 8u) && g_mvsearch && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) && !V.ok &&
+        !(g_mv_npin && !g_mv_pin_hint) && !g_taa_found) {
         int cam_on = 0;
 #ifdef GVCAM_MAX_CAND
         cam_on = cam_searching_now();
@@ -5100,7 +5105,7 @@ static void gvs_tick(uint64_t now)
     // taa2 (review T2): never drops a target in the check, a pin or a target trusted now (< 30 good checks: no c_ok /
     // FOUND yet); the request waits until the candidate in the check fails, then the search ends
     if (V.ok) g_taa_skip_vscan = P.scans;   // taa2-b: the skip waits for a scan (and its pick) after the check ends
-    if (!why && g_taa_skip_req && !V.ok && !g_mv_npin && !gvs_trusted_now() && P.scans > g_taa_skip_vscan) {
+    if (!why && g_taa_skip_req && !V.ok && !(g_mv_npin && !g_mv_pin_hint) && !gvs_trusted_now() && P.scans > g_taa_skip_vscan) {
         why = "no TAA resolve pass in 24 complete game scans (gv_taa skip)"; vk = VN_NONE_DEC;
     }
     if (!why) return;

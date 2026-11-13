@@ -93,6 +93,7 @@ typedef struct {
 typedef struct {
     uint32_t good;         // 0..CAM_TRUST_TARGET (30)
     uint32_t bad;          // consecutive bad checks (15 resets good -> 0)
+    uint32_t bad_total;    // cumulative bad checks since last reset (must stay <= 20% of good+bad_total)
     uint32_t neutral;      // non-informative / static checks
     uint32_t checks;       // total checks run on this candidate
     uint8_t  trusted;      // 1 once good reached CAM_TRUST_TARGET
