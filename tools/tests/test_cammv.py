@@ -219,6 +219,7 @@ def camvec_module() -> str:
     b = ll.index("; ---- camvec end")
     body = ll[a:b].replace("internal ", "").replace(" alwaysinline", "")
     return ('target triple = "x86_64-pc-windows-msvc"\n' + body +
+            "\ndefine float @rcp(float %x) {\n  %r = fdiv float 1.0, %x\n  ret float %r\n}\n"
             "\ndefine void @camvec_host(ptr %h, float %px, float %py, float %z, ptr %out) {\n"
             "  %hv = load <16 x float>, ptr %h, align 4\n"
             "  %v = call <2 x float> @camvec(<16 x float> %hv, float %px, float %py, float %z)\n"

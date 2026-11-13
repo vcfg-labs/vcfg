@@ -17,6 +17,13 @@ declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <
 declare void @llvm.amdgcn.raw.buffer.store.i32(i32, <4 x i32>, i32, i32, i32 immarg)
 declare <2 x half> @llvm.amdgcn.cvt.pkrtz(float, float)
 declare float @llvm.maxnum.f32(float, float)
+declare float @llvm.amdgcn.rcp.f32(float)
+
+; 1 / x (v_rcp_f32, 1 ulp; x > 1e-7 where the result is used; the host test defines it as an exact division)
+define internal float @rcp(float %x) alwaysinline {
+  %r = call float @llvm.amdgcn.rcp.f32(float %x)
+  ret float %r
+}
 
 ; ---- camvec begin (target independent: tools/tests/test_cammv.py runs this function on the host)
 ; display pixel centre (px, py) of frame B with depth z -> vector B -> A in display px; NaN when clip_A.w <= 1e-7
@@ -56,7 +63,7 @@ define internal <2 x float> @camvec(<16 x float> %h, float %px, float %py, float
   %wb1 = fadd float %wa2, %h15
   %cw = fadd float %wb0, %wb1
   %ok = fcmp ogt float %cw, 0x3E7AD7F2A0000000
-  %rw = fdiv arcp afn float 1.0, %cw
+  %rw = call float @rcp(float %cw)
   %xa = fmul float %cx, %rw
   %ya = fmul float %cy, %rw
   %dx = fsub float %xa, %xn
