@@ -153,3 +153,15 @@ extern uint32_t gv_rsrc_gv8[2], gv_rsrc_gvc8[2], gv_rsrc_warp8g[2];
 extern uint32_t gv_off_gv8, gv_off_warp8g;
 extern volatile int g_gv_cal_winner;
 extern volatile int g_gv_cal_locked;
+
+// camnet (cam_mv, CAMNET_OPUS.md): /data/bb_probe/cam_mv with cam_cb. gv_cam_mv_on: armed this session (0 = every
+// cam_mv path of the canvas is skipped). gv_cam_mv_capture (submit thread, canvas build of frame seq): 1 and the xcam8
+// table H when the trusted camera CB gave M_T and M_{T-1} (in-buffer pair or the previous capture) and they passed
+// camcb.c cam_mv_table. gv_cam_mv_confirm: the canvas check verdict (good >= bad); the camera counts for SEARCH -> LOCKED
+// only while it is 1.
+#define GV_HAS_CAMMV 1
+void gv_cam_mv_load(void);   // plugin load, after gv_probe_load / gv_cam_load
+int  gv_cam_mv_on(void);
+int  gv_cam_mv_capture(uint32_t seq, float h[16]);
+void gv_cam_mv_confirm(int on);
+

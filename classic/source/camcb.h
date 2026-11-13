@@ -165,3 +165,20 @@ const char *cam_zmode_name(uint8_t zmode);
 const char *cam_layout_name(uint8_t layout);
 const char *cam_stage_name(uint8_t stage);
 const char *cam_kind_name(uint8_t kind);
+
+// ---- cam_mv (camnet): camera-derived motion for the canvas vector path -----------------------------------------------
+// Flag /data/bb_probe/cam_mv (needs cam_cb armed as well): no file / "0" / "off" -> 0 (bit-identical: no memory, no
+// pass, no log); "*" / "1" / "all" / "on" -> every title; otherwise the CUSA ids listed (spaces, commas, new lines).
+int cam_mv_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn);
+
+enum {
+    CAM_MV_OK     = 0,
+    CAM_MV_BAD    = 1,     // singular / missing matrix
+    CAM_MV_CUT    = 2,     // camera cut, FOV jump, layout / Z mode change, > 35 deg rotation, teleport
+    CAM_MV_CAMREL = 3,     // camera-relative ViewProj (no world translation): not supported (fallback)
+};
+
+// The 16 floats xcam8 reads (row-major H, clip_A ~ H * [x_ndc, y_ndc, z_hw, 1] of a frame-B pixel): cam_homography
+// (double, TAA jitter removed from both matrices) scaled by 1 / max|h| before the rounding to float (the scale of a
+// homogeneous map is free). Returns CAM_MV_*; ang_deg (optional) = rotation between the two frames.
+int cam_mv_table(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, float h[16], double *ang_deg);

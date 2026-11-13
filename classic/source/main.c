@@ -489,7 +489,8 @@ _Static_assert(DCB8_OFF + 4 * DCB8_SZ <= GPU_SZ, "mode 8 DCB areas do not fit GP
 
 #define MON_OFF 0xE00u
 static volatile uint32_t *g_mon = NULL;
-static uint32_t g_sh8_off[17];         // code offsets in g_gpu: 0..9 pyr8..mf8, 10..13 gv8..gvz8, 14 rcas8, 15 osd8, 16 pcopy8
+static uint32_t g_sh8_off[17];
+static uint32_t g_xcam_off = 0;   // camnet: xcam8 (cam_mv) code offset in g_gpu, 0 = not placed (cam_mv off)         // code offsets in g_gpu: 0..9 pyr8..mf8, 10..13 gv8..gvz8, 14 rcas8, 15 osd8, 16 pcopy8
 #define STATS_OFF 0x960u
 #define CUT_BLOCKS 5600u
 static uint32_t g_st_n = 0, g_st_cut_max = 0, g_st_cuts = 0, g_st_fgf = 0, g_st_fades = 0;
@@ -1291,6 +1292,15 @@ static void gpu_init(void)
                 gv_rsrc_warp8g[0] = WARP8G_RSRC1; gv_rsrc_warp8g[1] = WARP8G_RSRC2;
                 gv_set_shaders((uint8_t *)addr, g_sh8_off[10], g_sh8_off[11], g_sh8_off[12], g_sh8_off[13]);
                 gv_pairs_set_pcopy(g_sh8_off[16], PCOPY8_RSRC1, PCOPY8_RSRC2);   // motion pairs, pairs_full
+                if (gv_cam_mv_on()) {   // camnet: xcam8 after the velocity shaders, only with /data/bb_probe/cam_mv
+                    if (off + XCAM8_NWORDS * 4 <= DCB8_OFF) {
+                        memcpy((uint8_t *)addr + off, xcam8_code, XCAM8_NWORDS * 4);
+                        g_xcam_off = off;
+                        off = (off + XCAM8_NWORDS * 4 + 0xFFu) & ~0xFFu;
+                    }
+                    lg("gpu_init: cam_mv shader %s, end 0x%x (limit 0x%x)\n", g_xcam_off ? "ok" : "DOES NOT FIT: cam_mv off",
+                       off, DCB8_OFF);
+                }
             }
         }
     }
@@ -1794,6 +1804,7 @@ static int post_mid_only(void)
 }
 
 #define CV_HAVE_G_LOG 1
+#define CV_CAMMV 1   // camnet: cam_mv paths compiled in (inert unless gv_cam_mv_on())
 #include "canvas_live.h"
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 static lp_t g_lp;
@@ -8406,7 +8417,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
-        if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); }   // diagnostics / cam_cb observation
+        if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); }   // diagnostics / cam_cb observation
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

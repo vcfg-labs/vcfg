@@ -919,3 +919,56 @@ int cam_cache_parse(const char *line, cam_cache_ent_t *out)
     out->ok = 1;
     return 1;
 }
+
+// ---- cam_mv (camnet) ------------------------------------------------------------------------------------------------
+int cam_mv_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn)
+{
+    if (!text) return 0;
+    int wild = 0, matched = 0;
+    for (const char *p = text; *p;) {
+        while (*p && cam_is_sep(*p)) p++;
+        if (*p == '#') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (!*p) break;
+        const char *s = p;
+        while (*p && !cam_is_sep(*p) && *p != '#') p++;
+        uint32_t n = (uint32_t)(p - s);
+        if (cam_tok_eq(s, n, "0") || cam_tok_eq(s, n, "off")) return 0;
+        if (cam_tok_eq(s, n, "*") || cam_tok_eq(s, n, "1") || cam_tok_eq(s, n, "all") || cam_tok_eq(s, n, "on")) {
+            wild = 1;
+            continue;
+        }
+        if (title && title[0]) {
+            if (same_fn) {
+                if (same_fn(s, n, title)) matched = 1;
+            } else {
+                uint32_t i = 0;
+                while (i < n && title[i] == s[i]) i++;
+                if (i == n && title[i] == 0) matched = 1;
+            }
+        }
+    }
+    return wild || matched;
+}
+
+int cam_mv_table(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, float h[16], double *ang_deg)
+{
+    if (ang_deg) *ang_deg = 0.0;
+    if (!prev_vp || !curr_vp || !h) return CAM_MV_BAD;
+    if (prev_vp->cam_rel || curr_vp->cam_rel) return CAM_MV_CAMREL;
+    cam_hom_t hom;
+    int st = cam_homography(prev_vp, curr_vp, &hom);
+    if (ang_deg) *ang_deg = hom.ang_deg;
+    if (st == CAM_HOM_CUT) return CAM_MV_CUT;
+    if (st != CAM_HOM_OK) return CAM_MV_BAD;
+    double m = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (!cam_isfinite_d(hom.h[i])) return CAM_MV_BAD;
+        if (cam_fabs(hom.h[i]) > m) m = cam_fabs(hom.h[i]);
+    }
+    if (!(m > 1e-30)) return CAM_MV_BAD;
+    for (int i = 0; i < 16; i++) h[i] = (float)(hom.h[i] / m);
+    return CAM_MV_OK;
+}
