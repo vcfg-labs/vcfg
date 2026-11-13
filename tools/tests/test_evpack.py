@@ -594,68 +594,117 @@ static int mk_t_target(uint32_t *t, uint64_t a, const pm4_desc_t *d, uint32_t w,
 static uint32_t *ts_eop(uint32_t *p, volatile uint64_t *slot) { (void)slot; *p++ = 0x80000000u; return p; }
 #include "profile_pairs.c"
 #include "gvpairs.h"
+"""
 
-int main(void)
+# EVPACK-c: each scenario is its own program over the same harness (compile-isolated: one can run against any commit)
+SETUP = r"""
+static uint8_t disp[1920 * 1080 * 4 / 16];
+static const evp_ops_t w0;
+static void *od[GV_MAXE]; static uint32_t os[GV_MAXE]; static void *oc[GV_MAXE]; static uint32_t ocs[GV_MAXE];
+/* the profile's pairs are done (memory freed); the pack asks for a shot: armed, claimed, emitted, label not yet written */
+static uint32_t shot_in_flight(void)
 {
-    static uint8_t disp[1920 * 1080 * 4 / 16];
     g_disp[0] = g_disp[1] = (uint64_t)(uintptr_t)disp;
-    {   /* EVPACK-b (review M2): the TAA textures of this scan, the largest view, a ping-pong history kept */
-        static pm4_frame_t f; memset(&f, 0, sizeof(f));
-        f.draws = 500; f.nrt = 3;
-        f.rt[0].base = 0x0941000000ull; f.rt[0].w = 1920; f.rt[0].h = 1080; f.rt[0].d.fmt = 5; f.rt[0].d.num = 7;
-        f.rt[1].base = 0x0941000000ull; f.rt[1].w = 240;  f.rt[1].h = 135;  f.rt[1].d.fmt = 5;   /* a mip of it */
-        f.rt[2].base = 0x0942000000ull; f.rt[2].w = 1920; f.rt[2].h = 1080; f.rt[2].d.fmt = 12; f.rt[2].d.num = 7;
-        GE.taa_vel = 0x0941000000ull; GE.taa_hist = 0x0942000000ull;
-        gvp_scan(&f);
-        ASSERT(GQ.tx[0].base == 0x0941000000ull && GQ.tx[0].w == 1920 && GQ.tx[1].base == 0x0942000000ull);
-        f.rt[0].w = 240; f.rt[0].h = 135; f.rt[1].w = 1920; f.rt[1].h = 1080;   /* order swapped: still the large one */
-        gvp_scan(&f);
-        ASSERT(GQ.tx[0].w == 1920);
-        GE.taa_hist = 0x0943000000ull;   /* ping-pong: this scan's history is the other buffer */
-        GE.req = 2; pp_grid(3, &GP.grid); gvp_plan(0, 0);
-        int hist = 0;
-        for (uint32_t c = 0; c < GP.ncap; c++) if (GP.cap[c].kind == PP_K_RGBA && GP.cap[c].a == 0x0942000000ull) hist = 1;
-        ASSERT(hist);
-        GE.req = 0; GE.taa_vel = GE.taa_hist = 0;
-        printf("E M2: TAA velocity = the 1920x1080 view (240x135 mip ignored), ping-pong history kept in the plan\n");
-    }
-    /* the profile's pairs are done (memory freed); part B of the pack asks for a shot */
     GQ.done = 1; GQ.off = 1; GQ.last_game = 1;
-    static const evp_ops_t w0;
     GE.w = &w0; GE.req = 2;
     gvp_tick(tnow);
     ASSERT(g_gpm && GP.want == 2 && maps >= 1);
-    /* submit thread: frame 1 claims slot 0, its next submit call emits our fragment in front of the game's */
     R.frames = 1; gvp_frame_end();
-    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
     ASSERT(gvp_prepend(od, os, oc, ocs, 1, 0) == 1 && GPS[0].st == 2 && GPS[0].fs);
-    uint32_t fs0 = GPS[0].fs;
-    /* the GPU has not written the done label yet. The pack's shot times out: evp_close_part -> gvp_ev_release */
-    ASSERT(gvp_ev_release() == 0 && unmaps == 0);
-    /* the same IO tick: the hold is gone, searchmode_set_locked(1) clears the pairs state (gv.c) */
+    return GPS[0].fs;
+}
+static void lock_clears(void)   /* gv.c searchmode_set_locked(1) */
+{
     __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE); g_gp_pend = -1;
     __atomic_store_n(&GPS[0].st, 0, __ATOMIC_RELEASE); __atomic_store_n(&GPS[1].st, 0, __ATOMIC_RELEASE);
-    /* ~2 ms later, the next evp_tick retries the release: the fragment is still in flight on the GPU */
+}
+"""
+
+MAIN_M2 = r"""
+int main(void)
+{   /* review M2 + EVPACK-c: the TAA textures of this scan, the largest view, a ping-pong history kept, a stale one not */
+    static pm4_frame_t f; memset(&f, 0, sizeof(f));
+    f.draws = 500; f.nrt = 3;
+    f.rt[0].base = 0x0941000000ull; f.rt[0].w = 1920; f.rt[0].h = 1080; f.rt[0].d.fmt = 5; f.rt[0].d.num = 7;
+    f.rt[1].base = 0x0941000000ull; f.rt[1].w = 240;  f.rt[1].h = 135;  f.rt[1].d.fmt = 5;   /* a mip of it */
+    f.rt[2].base = 0x0942000000ull; f.rt[2].w = 1920; f.rt[2].h = 1080; f.rt[2].d.fmt = 12; f.rt[2].d.num = 7;
+    GE.taa_vel = 0x0941000000ull; GE.taa_hist = 0x0942000000ull;
+    gvp_scan(&f);
+    ASSERT(GQ.tx[0].base == 0x0941000000ull && GQ.tx[0].w == 1920 && GQ.tx[1].base == 0x0942000000ull);
+    f.rt[0].w = 240; f.rt[0].h = 135; f.rt[1].w = 1920; f.rt[1].h = 1080;   /* order swapped: still the large one */
+    gvp_scan(&f);
+    ASSERT(GQ.tx[0].w == 1920);
+    GE.taa_hist = 0x0943000000ull;   /* ping-pong: this scan's history is the other buffer */
+    GE.req = 2; pp_grid(3, &GP.grid); gvp_plan(0, 0);
+    int hist = 0, vel = 0;
+    for (uint32_t c = 0; c < GP.ncap; c++) if (GP.cap[c].kind == PP_K_RGBA && GP.cap[c].a == 0x0942000000ull) hist = 1;
+    ASSERT(hist);
+    /* two game scans without those textures (the TAA pass moved on): their previews are stale, not planned */
+    f.nrt = 0; gvp_scan(&f); gvp_scan(&f);
+    gvp_plan(0, 0); hist = vel = 0;
+    for (uint32_t c = 0; c < GP.ncap; c++) { hist |= GP.cap[c].score == 7001; vel |= GP.cap[c].score == 7000; }   /* TAA captures (ordinary candidates stay) */
+    ASSERT(!hist && !vel);
+    printf("M2 OK: TAA velocity = the 1920x1080 view (240x135 mip ignored), ping-pong history kept, stale TAA dropped\n");
+    return 0;
+}
+"""
+
+MAIN_B1 = r"""
+int main(void)
+{   /* review B1: LOCK clears the slot states while the shot's fragment runs; nothing is unmapped before its label */
+    uint32_t fs0 = shot_in_flight();
+    ASSERT(gvp_ev_release() == 0 && unmaps == 0);   /* the shot times out: evp_close_part */
+    lock_clears();
     tnow += 2000;
-    int r = gvp_ev_release();
-    printf("E after LOCK zeroed the slots, fragment in flight: release %d, unmaps %u\n", r, unmaps);
+    int r = gvp_ev_release();   /* the next evp_tick */
+    printf("B1 after LOCK zeroed the slots, fragment in flight: release %d, unmaps %u\n", r, unmaps);
     ASSERT(r == 0 && unmaps == 0);   /* 0955510: unmapped here under the GPU's gvc8 / EOP writes */
-    /* the GPU writes the done label: now the memory may go */
-    ((volatile uint64_t *)GVP_CTL(0))[1] = fs0;
+    ((volatile uint64_t *)GVP_CTL(0))[1] = fs0;   /* the GPU writes the done label */
     ASSERT(gvp_ev_release() == 1 && unmaps >= 1 && !g_gpm);
-    printf("E done label seen: released, unmaps %u\n", unmaps);
-    printf("LOCKUAF OK\n");
+    printf("B1 OK: released only after the done label\n");
+    return 0;
+}
+"""
+
+MAIN_F = r"""
+int main(void)
+{   /* EVPACK-c: after LOCK -> SEARCH a new probe must not claim (and forget) a slot whose old fragment still runs */
+    uint32_t fs0 = shot_in_flight();
+    lock_clears();                              /* LOCK, then LOCKED -> SEARCH clears them again */
+    GE.req = 2; tnow += 300000;
+    gvp_tick(tnow);                             /* a new shot is armed on the same memory */
+    ASSERT(GP.want == 2);
+    R.frames = 50; gvp_frame_end();             /* claim of slot 0 at the next frame end */
+    R.frames = 51; gvp_frame_end();             /* ... whose probe never emitted (no submit call between) */
+    int r = gvp_ev_release();
+    printf("F claim after unlock, old fragment in flight: slot st %d fs %s, release %d, unmaps %u\n", GPS[0].st,
+           GPS[0].fs == fs0 ? "kept" : "lost", r, unmaps);
+    ASSERT(GPS[0].fs == fs0 && r == 0 && unmaps == 0);   /* 0f74265: fs zeroed by the claim -> unmapped in flight */
+    ((volatile uint64_t *)GVP_CTL(0))[1] = fs0;
+    ASSERT(gvp_ev_release() == 1 && unmaps >= 1);
+    printf("F OK: the slot is not claimed before its label; released after it\n");
     return 0;
 }
 """
 
 
+def harness(main_c: str) -> str:
+    return (LOCKUAF + SETUP + main_c).replace("#include \"pm4scan.h\"", "#include \"pm4scan.h\"\n#include \"pm4scan.c\"")
+
+
 def part_e() -> None:
-    out = run_c("lockuaf", LOCKUAF.replace("#include \"pm4scan.h\"", "#include \"pm4scan.h\"\n#include \"pm4scan.c\""))
-    print(out.strip())
-    assert "LOCKUAF OK" in out
-    print("E review B1: a preview fragment in flight when LOCK clears the slot states is never unmapped before its "
-          "done label: OK")
+    for name, m, tag in (("e_m2", MAIN_M2, "M2 OK"), ("e_b1", MAIN_B1, "B1 OK")):
+        out = run_c(name, harness(m))
+        print("\n".join(x for x in out.strip().splitlines() if not x.startswith("  lg:")))
+        assert tag in out
+    print("E review B1 / M2: OK")
+
+
+def part_f() -> None:
+    out = run_c("f_claim", harness(MAIN_F))
+    print("\n".join(x for x in out.strip().splitlines() if not x.startswith("  lg:")))
+    assert "F OK" in out
+    print("F re-review: a claim after unlock waits for the old fragment's label: OK")
 
 
 def main() -> None:
@@ -663,6 +712,7 @@ def main() -> None:
     part_b_c()
     part_d()
     part_e()
+    part_f()
     print("test_evpack: all checks passed")
 
 

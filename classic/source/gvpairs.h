@@ -109,6 +109,12 @@ static void gvp_frame_end(void)
     int s = g_gp_next;
     if (s > 1 || __atomic_load_n(&GPS[s].st, __ATOMIC_ACQUIRE) != 0) { __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE); return; }
     gvp_slot_t *sl = &GPS[s];
+    // EVPACK-c (re-review): a fragment emitted before a LOCK (its state cleared by searchmode_set_locked) may still run on
+    // the GPU: the slot is claimed again only after its done label, else this probe is dropped (the IO thread re-arms)
+    if (sl->fs && g_gpm && (uint32_t)((volatile uint64_t *)GVP_CTL(s))[1] != sl->fs) {
+        __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE);
+        return;
+    }
     uint32_t fi = g_pd_flip_idx;
     sl->frame = R.frames; sl->fidx = fi; sl->caddr = fi < (uint32_t)g_ndisp ? g_disp[fi] : 0;
     sl->t_end = sceKernelGetProcessTime();
@@ -280,8 +286,9 @@ static struct {
     struct { uint64_t base; uint32_t flags; } zf[8];
     int nzf;
     // evpack: depth targets with descriptors (the other depth), 32_32 candidates, the TAA pass's velocity / history
-    struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, draws, flags; } zx[8], v32[4], tx[2];
+    struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, draws, flags, seen; } zx[8], v32[4], tx[2];
     int nzx, nv32;
+    uint32_t gscans;                                   // EVPACK-c: game-size scans seen (tx[].seen = the scan of its match)
     int done;                                          // the pairs of the profile are done (memory freed once)
     // full scene writer (pairs file)
     int ffd, fopen_tried, fw_on, fw_phase;
@@ -332,6 +339,7 @@ static void gvp_scan(const pm4_frame_t *f)
     GQ.last_game = f->draws >= GVW_GAME_DRAWS;
     if (!GQ.last_game) return;
     GQ.nzf = 0; GQ.nzx = 0; GQ.nv32 = 0;
+    GQ.gscans++;
     int txn[2] = { 0, 0 };   // EVPACK-b (review M2): matched in this scan; the largest view of the address wins
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
@@ -342,6 +350,7 @@ static void gvp_scan(const pm4_frame_t *f)
             if (r->w < 320u || r->h < 180u) continue;       // not a mip / tile view of it
             if (txn[t] && (uint64_t)r->w * r->h <= (uint64_t)GQ.tx[t].w * GQ.tx[t].h) continue;
             txn[t] = 1;
+            GQ.tx[t].seen = GQ.gscans;
             GQ.tx[t].base = r->base; GQ.tx[t].d = r->d; GQ.tx[t].cap = r->d; GQ.tx[t].w = r->w; GQ.tx[t].h = r->h;
             GQ.tx[t].draws = r->draws; GQ.tx[t].flags = r->flags;
             if (pm4_rt_game_tsharp(r, &tt, &tp)) { GQ.tx[t].cap.tile = tt; GQ.tx[t].cap.pitch = tp; }
@@ -427,7 +436,9 @@ static void gvp_plan_ev(uint32_t j4, uint32_t j8)
         c->w = GQ.zx[bz].w; c->h = GQ.zx[bz].h; c->rtflags = GQ.zx[bz].flags; c->score = -1;   // -1: not the chosen one
     }
     for (int t = 0; t < 2; t++) {   // TAA velocity (16_16 / 16_16_16_16 raw, 32_32 bf16), history (RGBA8)
-        if (!GQ.tx[t].base) continue;   // the last game scan's match (a ping-pong history keeps the buffer it saw)
+        // EVPACK-c: only a match of the last two game scans of a TAA pass that is still picked (a ping-pong history
+        // alternates between two buffers from scan to scan); an older one is a stale preview
+        if (!GQ.tx[t].base || !(t ? GE.taa_hist : GE.taa_vel) || GQ.gscans - GQ.tx[t].seen > 1u) continue;
         uint32_t f = GQ.tx[t].d.fmt, kind = t ? PP_K_RGBA : f == 11u ? PP_K_V32 : PP_K_VXY;
         if (!t && f != 5u && f != 11u && f != 12u) kind = PP_K_RGBA;
         if (gvp_has(GQ.tx[t].base, kind)) continue;
@@ -712,6 +723,7 @@ static void gvp_summary(const char *when)
 
 static void gvp_free_all(void)
 {
+    GPS[0].fs = 0; GPS[1].fs = 0;   // EVPACK-c: called only with both labels seen (gvp_gpu_idle / gvp_eval): nothing in flight
     if (g_gpf) { sceKernelMunmap(g_gpf, g_gpf_sz); g_gpf = NULL; }
     if (g_gpg && !g_gpg_pool) sceKernelMunmap(g_gpg, g_gpg_sz);   // the pool part stays (bump arena, lives with the game)
     g_gpg = NULL;
