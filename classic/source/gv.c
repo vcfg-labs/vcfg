@@ -601,6 +601,9 @@ static int g_camcb = 0, g_gvc_cam_dirty = 0;
 // camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
 // g_cammv_conf = the canvas check confirmed them (good >= bad): only then the camera counts for SEARCH -> LOCKED
 static int g_cammv = 0;
+// CAMLIVE: cam_mv reads the scanner's depth target itself (xcam8); without depth_fg / mv_fg the target is armed for
+// cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
+static int g_zfg_cam = 0;
 static volatile int g_cammv_conf = 0;
 static char g_gvc_cam[160];
 // scans of the frame generator that saw a game frame (a complete walk with >= 16 draws; not menu / loading / a frame
@@ -4669,7 +4672,7 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 {
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
 #ifdef GVCAM_MAX_CAND
-    if (g_gvscan && !g_scan_mbs && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;
+    if (g_gvscan && !g_scan_mbs && !g_cammv && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;   // CAMLIVE
 #endif
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
     if ((g0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
@@ -4783,7 +4786,7 @@ int gv_mvfg_confirmed(uint32_t gen)
 // ---- gv_scan and the SUMMARY lines (gv.h GV_HAS_SCAN)
 // 0 = depth_mbs must not use the game's depth (a title armed by gv_scan only): the middle frame stays the one without
 // flags until the vectors are trusted (the mv orders do not run depth_mbs at all)
-int gv_zfg_mbs(void) { return g_scan_mbs; }
+int gv_zfg_mbs(void) { return g_scan_mbs && !g_zfg_cam; }
 // canvas thread, right before gv_mvfg_invalid(_gen): why the checks failed (gv.h); 0x100 = vectors off for the session
 void gv_mvfg_fail_why(uint32_t why)
 {

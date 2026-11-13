@@ -48,6 +48,12 @@ void gv_cam_mv_load(void)
     if (g_cammv)
         klog("[bb_probe] cam_mv: title %s camera-derived motion for the canvas armed (counts after the canvas check)\n",
              g_title);
+    if (g_cammv && !g_zfg) {   // CAMLIVE: the depth target for xcam8 without depth_fg (depth_mbs stays off)
+        g_zfg = 1;
+        g_zfg_cam = 1;
+        klog("[bb_probe] cam_mv: title %s not in depth_fg / mv_fg: the depth target is read for cam_mv only "
+             "(depth_mbs off)\n", g_title);
+    }
 }
 
 static void camfol_die(const char *why)

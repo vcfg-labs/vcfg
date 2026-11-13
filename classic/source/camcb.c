@@ -1172,3 +1172,35 @@ int cam_split_prefer(int per_draw, const cam_vp_t *plain, int np)
     for (int i = 0; i < np; i++) if (!plain[i].cam_rel) return 0;
     return 1;
 }
+
+static int cam_refind_one(const uint32_t *w, uint32_t ndw, double fx, double fy, uint8_t zmode, int lay_want,
+                          uint32_t *off, uint8_t *lay)
+{
+    cam_vp_t hits[CAM_MAX_HITS];
+    int nh = cam_detect_vp(w, ndw, hits, CAM_MAX_HITS);
+    int best = -1, best_p = -1000000;
+    for (int h = 0; h < nh; h++) {
+        if (hits[h].zmode != zmode || (lay_want >= 0 && hits[h].layout != (uint8_t)lay_want)) continue;
+        if (cam_fabs(hits[h].fx - fx) > 0.02 * fx || cam_fabs(hits[h].fy - fy) > 0.02 * fy) continue;
+        int p = (hits[h].cam_rel ? -60 : 0) - (int)(hits[h].off_dw / 16u);
+        if (p > best_p) { best_p = p; best = h; }
+    }
+    if (best < 0) return 0;
+    *off = hits[best].off_dw;
+    *lay = hits[best].layout;
+    return 1;
+}
+
+int cam_refind2(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t ndw1, double fx, double fy,
+                uint8_t zmode, uint32_t *off1, uint32_t *off0, uint8_t *layout)
+{
+    if (!w0 || !w1 || !off1 || !off0 || !layout || !(fx > 0.0) || !(fy > 0.0)) return 0;
+    uint32_t o1 = 0, o0 = 0;
+    uint8_t l1 = 0, l0 = 0;
+    if (!cam_refind_one(w1, ndw1, fx, fy, zmode, -1, &o1, &l1)) return 0;
+    if (!cam_refind_one(w0, ndw0, fx, fy, zmode, (int)l1, &o0, &l0)) return 0;
+    *off1 = o1;
+    *off0 = o0;
+    *layout = l1;
+    return 1;
+}
