@@ -103,6 +103,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->ncam_cb = 0; f->ncam_z = 0; f->ncam_tbl = 0; f->watch_done = 0;
     f->taa_in = f->taa_nev = f->ntaa = f->taa_drop = 0;
     f->taa_n3232 = f->ntaa_pyr = 0;
+    f->ntaa_src = f->taa_tbl_miss = 0;
     if (f->taa_on) memset(taa_tc, 0, sizeof(taa_tc));
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
         f->cam_watch[w].found = 0;
@@ -403,8 +404,12 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
         }
         if (!taa_tc[j].p) { slot = j; break; }
     }
-    taa_tc_t *e = slot < TAA_TC_N ? &taa_tc[slot] : NULL;   // full: read it without keeping the summary
-    if (e) { e->p = p; e->n = 0; }
+    // taa2 (review T1): a full summary or the walk's table budget used up: nothing more is read (a table already
+    // summarised still replays above); before, every miss of a full summary re-read up to 17 tables
+    if (slot >= TAA_TC_N || f->taa_tbl_miss >= PM4_TAA_TBL_MAX) return;
+    f->taa_tbl_miss++;
+    taa_tc_t *e = &taa_tc[slot];
+    e->p = p; e->n = 0;
     const uint32_t *tb = (const uint32_t *)(uintptr_t)p;
     uint32_t max_dw = readable_table_dwords(f, tb);
     for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) taa_tex_add(f, e, tb + j);
@@ -429,6 +434,18 @@ static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
             uint32_t j = 0;
             while (j < f->ntaa_pyr && f->taa_pyr[j] != f->taa_ev[i].base) j++;
             if (j == f->ntaa_pyr && f->ntaa_pyr < 4u) f->taa_pyr[f->ntaa_pyr++] = f->taa_ev[i].base;
+        }
+    }
+    // taa2: a draw writing one 2-channel FLOAT target from a 2-channel FLOAT one written earlier this frame (a
+    // composed / dilated velocity made from the geometry velocity): remember the pair for gv.c (taa_scan)
+    if (!cs && n == 1 && t[0].slot < 8u && (t[0].d.fmt == 5u || t[0].d.fmt == 11u) && t[0].d.num == 7u) {
+        for (uint32_t i = 0; i < nev && f->ntaa_src < 4u; i++) {
+            const pm4_taa_tex_t *x = &f->taa_ev[i];
+            if (taa_class(x->dfmt, x->nfmt) != TAA_VEL || x->base == t[0].base || !taa_written(f, x->base)) continue;
+            uint32_t j = 0;
+            while (j < f->ntaa_src && f->taa_src[j][0] != t[0].base) j++;
+            if (j == f->ntaa_src) { f->taa_src[j][0] = t[0].base; f->taa_src[j][1] = x->base; f->ntaa_src++; }
+            break;
         }
     }
     if (nev < 4u) return;                                                  // velocity + depth + 2 colour at least
@@ -520,6 +537,13 @@ static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the
         cur->taa[cur->ntaa++] = *b;
     }
     cur->taa_drop += acc->taa_drop;
+    for (uint32_t j = 0; j < acc->ntaa_src; j++) {   // taa2: producer links of the earlier pieces
+        uint32_t k = 0;
+        while (k < cur->ntaa_src && cur->taa_src[k][0] != acc->taa_src[j][0]) k++;
+        if (k == cur->ntaa_src && cur->ntaa_src < 4u) {
+            cur->taa_src[k][0] = acc->taa_src[j][0]; cur->taa_src[k][1] = acc->taa_src[j][1]; cur->ntaa_src++;
+        }
+    }
     for (uint32_t j = 0; j < acc->ntaa_pyr; j++) {
         uint32_t k = 0;
         while (k < cur->ntaa_pyr && cur->taa_pyr[k] != acc->taa_pyr[j]) k++;
@@ -1613,7 +1637,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
         if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
     }
     cam_merge_pieces(cur, acc);
-    if (acc->ntaa || acc->taa_drop || acc->ntaa_pyr) taa_merge(cur, acc);
+    if (acc->ntaa || acc->taa_drop || acc->ntaa_pyr || acc->ntaa_src) taa_merge(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
@@ -1731,7 +1755,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
         cur->rt[i].ordinal = o;
     }
     cam_merge_pieces(cur, acc);
-    if (acc->ntaa || acc->taa_drop || acc->ntaa_pyr) taa_merge(cur, acc);
+    if (acc->ntaa || acc->taa_drop || acc->ntaa_pyr || acc->ntaa_src) taa_merge(cur, acc);
     cur->tables_read += acc->tables_read;
     cur->tsharp_hits += acc->tsharp_hits; cur->us += acc->us; cur->tables_us += acc->tables_us;
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;

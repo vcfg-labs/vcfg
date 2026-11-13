@@ -197,6 +197,7 @@ enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3,
 // The reads are what the tables hold, not what the shader samples: the confirm-by-content still decides.
 #define PM4_MAX_TAA    8u     // signature events kept per scan frame (distinct velocity / history pairs)
 #define PM4_TAA_EVT    12u    // screen-size T#s remembered per event
+#define PM4_TAA_TBL_MAX 192u  // taa2 (review T1): new descriptor tables the detector reads per walk (piece)
 typedef struct { uint64_t base; uint16_t dfmt, nfmt, w, h; } pm4_taa_tex_t;
 typedef struct {
     uint64_t vel, depth, cur;   // velocity T# (2-channel float), depth T#, a colour read already written this frame
@@ -318,6 +319,11 @@ typedef struct {
     // mv32: 32_32 FLOAT T#s of the event being scanned (any size) and the 32_32 surfaces of this frame a depth pyramid
     // builds (an event binding a depth texture and >= 2 32_32 FLOAT levels: (min, max) depth, not velocity)
     uint32_t taa_n3232, ntaa_pyr; uint64_t taa_pyr[4], taa_b32[4];
+    // taa2: velocity producers: a post-process draw writing one 2-channel FLOAT target (taa_src[i][0]) from another
+    // one written earlier this frame (taa_src[i][1]): CUSA13801 composes 094c688000 (the TAA reads it) from the
+    // geometry velocity 0932328000 + depth + the previous frame's composed one. taa_tbl_miss: tables the detector
+    // read this walk (bounded by PM4_TAA_TBL_MAX)
+    uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
 } pm4_frame_t;

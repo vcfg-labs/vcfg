@@ -22,6 +22,10 @@ B. gv.c on the host (test_searchmode's driver: in-memory files, simulated memory
    B3 gv_taa present: the TAA velocity (+900) goes before a higher-scoring decoy 16_16 (base / flag off: the decoy)
    B4 gv_taa 'skip', look-alike title: after 24 complete game scans the velocity search ends (give-up -> g_mv_done)
    B5 gv_taa 'skip', TAA title: no skip; B6 LOCKED: taa_on 0 (no detector work), SEARCH: taa_on 1
+taa2 (opus-taa2): boost is ON without a gv_taa file ('off' token = shadow; B1-B3off run with 'off' and must equal the
+   base 3217df0 without a file); B3 default (no file): the TAA velocity wins; B4 'skip' waits while a target is in the
+   check (V.ok) or pinned, then ends the search (review T2); B7 the TAA velocity composed by one draw from a geometry
+   velocity: the geometry one goes first (CUSA13801 wave5b), fails on 2bf78a3 (the composed one first)
 """
 import importlib.util
 import io
@@ -38,9 +42,26 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SRC = ROOT / "classic" / "source"
 BASE = "3217df0"
+NIGHT = "2bf78a3"   # taa2: the tests B3 (no file) and B7 fail on it
 OUT = ROOT / "build" / "tests" / "taa"
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 LLVM = pathlib.Path(cfg["llvm_bin"])
+
+
+def tree_at(rev: str) -> pathlib.Path:
+    """git archive of rev (classic/source, overlay) under OUT/tree_<rev>"""
+    d = OUT / f"tree_{rev}"
+    if (d / "classic" / "source" / "gv.c").exists():
+        return d
+    d.mkdir(parents=True, exist_ok=True)
+    tar = subprocess.run(["git", "-C", str(ROOT), "archive", rev, "classic/source", "overlay"], capture_output=True,
+                         check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+        try:
+            t.extractall(d, filter="data")
+        except TypeError:   # Python < 3.12
+            t.extractall(d)
+    return d
 
 
 def base_tree() -> pathlib.Path:
@@ -354,6 +375,38 @@ static uint32_t build_frame(uint32_t *dcb, uint32_t *tb, int taa, int decoy)
     dcb[n++] = PKT3_RAW(0x76, 2); dcb[n++] = 0x00Cu; dcb[n++] = (uint32_t)z; dcb[n++] = (uint32_t)(z >> 32);
     return n;
 }
+/* taa2 B7 (CUSA13801 wave5b shape): geometry velocity SIM_VEL_ADDR (20 depth-tested draws), one draw composes T_DEC
+   (16_16 FLOAT) from it + depth, the TAA resolve reads the composed one (+ colour, history, depth), copy to history */
+static uint32_t build_prod(uint32_t *dcb, uint32_t *tb)
+{
+    uint32_t n = 0;
+    emit_depth(dcb, &n, SIM_Z_ADDR);
+    emit_cb0(dcb, &n, T_COL, 1920u, 1080u, 10u, 0u);
+    emit_draws(dcb, &n, 130);
+    emit_cb0(dcb, &n, SIM_VEL_ADDR, 1920u, 1080u, 5u, 7u);
+    emit_draws(dcb, &n, 20);
+    emit_ctx(dcb, &n, 0x010u, 0u); emit_ctx(dcb, &n, 0x200u, 0u);
+    memset(tb, 0, 1024);
+    tsh8(tb + 128, SIM_VEL_ADDR, 5u, 7u);
+    tsh8(tb + 144, SIM_Z_ADDR, 4u, 7u);
+    emit_cb0(dcb, &n, T_DEC, 1920u, 1080u, 5u, 7u);
+    emit_ud_ptr(dcb, &n, tb + 128);
+    emit_draws(dcb, &n, 1);
+    tsh8(tb, T_COL, 10u, 0u);
+    tsh8(tb + 16, T_HIST, 10u, 0u);
+    tsh8(tb + 32, SIM_Z_ADDR, 4u, 7u);
+    tsh8(tb + 48, T_DEC, 5u, 7u);
+    emit_cb0(dcb, &n, T_OUT, 1920u, 1080u, 10u, 0u);
+    emit_ud_ptr(dcb, &n, tb);
+    emit_draws(dcb, &n, 1);
+    tsh8(tb + 80, T_OUT, 10u, 0u);
+    emit_cb0(dcb, &n, T_HIST, 1920u, 1080u, 10u, 0u);
+    emit_ud_ptr(dcb, &n, tb + 80);
+    emit_draws(dcb, &n, 1);
+    uint64_t z = 0;
+    dcb[n++] = PKT3_RAW(0x76, 2); dcb[n++] = 0x00Cu; dcb[n++] = (uint32_t)z; dcb[n++] = (uint32_t)(z >> 32);
+    return n;
+}
 static void scans(uint32_t *dcb, uint32_t ndw, int k)
 {
     void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
@@ -396,21 +449,31 @@ int main(int argc, char **argv) {
     uint32_t nd_dof = build_frame(dcb2, tb2, 0, 0);
     uint32_t *dcb3 = pool + 16384u, *tb3 = pool + 33280u;
     uint32_t nd_dec = build_frame(dcb3, tb3, 1, 1);
+    uint32_t *dcb4 = pool + 24576u, *tb4 = pool + 33536u;
+    uint32_t nd_prod = build_prod(dcb4, tb4);
 
-    if (!strcmp(only, "B1")) {   /* flag off, TAA title */
+    if (!strcmp(only, "B1")) {
+#ifdef TAA_NEW
+        g_taa_txt = "off\n";   /* taa2: shadow only (boost is on without a file) */
+#endif   /* flag off, TAA title */
         reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
         scans(dcb, nd_taa, 3);
         decisions("B1"); dump_log("B1");
-    } else if (!strcmp(only, "B2")) {   /* flag off, look-alike title */
+    } else if (!strcmp(only, "B2")) {
+#ifdef TAA_NEW
+        g_taa_txt = "off\n";   /* taa2: shadow only (boost is on without a file) */
+#endif   /* flag off, look-alike title */
         reset_runtime("CUSA00411", "01.38", "* min=30\n", NULL, NULL);
         scans(dcb2, nd_dof, 26);
         decisions("B2"); dump_log("B2");
-    } else if (!strcmp(only, "B3off")) {   /* decoy, flag off */
+    } else if (!strcmp(only, "B3off")) {
+#ifdef TAA_NEW
+        g_taa_txt = "off\n";   /* taa2: shadow only (boost is on without a file) */
+#endif   /* decoy, flag off */
         reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
         scans(dcb3, nd_dec, 2);
         decisions("B3off"); dump_log("B3off");
-    } else if (!strcmp(only, "B3on")) {   /* decoy, gv_taa present */
-        g_taa_txt = "1\n";
+    } else if (!strcmp(only, "B3on")) {   /* decoy, no gv_taa file: taa2 boost on by default */
         reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
         scans(dcb3, nd_dec, 2);
         decisions("B3on"); dump_log("B3on");
@@ -418,12 +481,27 @@ int main(int argc, char **argv) {
         g_taa_txt = "skip\n";
         reset_runtime("CUSA00411", "01.38", "* min=30\n", NULL, NULL);
         scans(dcb2, nd_dof, 30);
+#ifdef TAA_NEW
+        int done_check = (int)g_mv_done;   /* taa2 (T2): a target in the check is never dropped by skip */
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
+        g_mv_npin = 1; g_now += 100000u; gv_io_tick();
+        int done_pin = (int)g_mv_done;     /* pinned: no skip */
+        g_mv_npin = 0; g_now += 100000u; gv_io_tick();
+        printf("B4 skip: with a target in the check mv_done %d, pinned %d, then mv_done %d\n", done_check, done_pin,
+               (int)g_mv_done);
+        ASSERT(done_check == 0 && done_pin == 0 && g_mv_done == 1);
+#endif
         decisions("B4"); dump_log("B4");
     } else if (!strcmp(only, "B5")) {   /* gv_taa skip, TAA title */
         g_taa_txt = "skip\n";
         reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
         scans(dcb, nd_taa, 30);
         decisions("B5"); dump_log("B5");
+    } else if (!strcmp(only, "B7")) {   /* TAA velocity composed from a geometry velocity (both trees, gv_taa '1') */
+        g_taa_txt = "1\n";
+        reset_runtime("CUSA13801", "01.06", "* min=30\n", NULL, NULL);
+        scans(dcb4, nd_prod, 2);
+        decisions("B7"); dump_log("B7");
     } else if (!strcmp(only, "B6")) {   /* taa_on only in SEARCH scan walks */
 #ifdef TAA_NEW
         reset_runtime("CUSA13323", "02.19", "* min=30\n", NULL, NULL);
@@ -445,7 +523,7 @@ int main(int argc, char **argv) {
 """
 
 
-def gv_driver(tree: pathlib.Path, new: bool, sm) -> tuple:
+def gv_driver(tree: pathlib.Path, new: bool, sm, name: str | None = None) -> tuple:
     drv = sm.DRIVER_C
     cut = drv.index("static void run_t5_r1(")
     pre = drv[:cut]
@@ -454,7 +532,7 @@ def gv_driver(tree: pathlib.Path, new: bool, sm) -> tuple:
     pre = pre.replace(hook, hook + '\n    if (g_taa_txt) fs_set(GV_DIR "/gv_taa", g_taa_txt);\n    g_taa_txt = NULL;')
     pre = pre.replace("static void reset_runtime(", "static const char *g_taa_txt = NULL;\nstatic void reset_runtime(", 1)
     body = pre + GV_MAIN
-    name = "gv_new" if new else "gv_base"
+    name = name or ("gv_new" if new else "gv_base")
     d = OUT / name
     inc = d / "inc"
     inc.mkdir(parents=True, exist_ok=True)
@@ -517,12 +595,13 @@ def part_b() -> None:
         if sub == "B3off":
             assert "V.addr 1101c80000" in dn, dn   # the decoy (higher score) is picked
     dn, ln = split(gv_run(new, "B3on"), "B3on")
-    print(f"B3 gv_taa present: {dn}")
+    print(f"B3 no gv_taa file (taa2: boost on by default): {dn}")
     assert "V.addr 1101400000" in dn, "the TAA velocity was not picked first"
     assert any("TAA velocity" in x for x in ln)
     dn, ln = split(gv_run(new, "B4"), "B4")
     print(f"B4 gv_taa skip, look-alike title: {dn}")
     assert "mv_done 1" in dn and any("no TAA resolve pass in 24 complete game scans (gv_taa skip)" in x for x in ln)
+    print("    " + [x for x in gv_run(new, "B4").splitlines() if x.startswith("B4 skip:")][0])
     assert any("GV TAA none after 24 frames" in x and "skip: velocity search ends" in x for x in ln)
     for x in ln:
         if "GV TAA none" in x or "velocity search ended" in x:
@@ -531,6 +610,17 @@ def part_b() -> None:
     print(f"B5 gv_taa skip, TAA title: {dn}")
     assert "mv_done 0" in dn and not any("GV TAA none" in x for x in ln)
     print(gv_run(new, "B6").strip())
+    dn, ln = split(gv_run(new, "B7"), "B7")
+    night = gv_driver(tree_at(NIGHT), True, sm, "gv_night")   # the console build before taa2
+    db, _ = split(gv_run(night, "B7"), "B7")
+    print(f"B7 composed TAA velocity: {dn}")
+    print(f"B7 on {NIGHT}: {db}")
+    assert "V.addr 1101400000" in dn and any("GV TAA velocity source: 1101400000" in x for x in ln), dn
+    assert any("TAA velocity source" in x for x in ln)
+    assert "V.addr 1101c80000" in db, db   # before taa2: the composed one (boosted) first
+    d3, _ = split(gv_run(night, "B3on"), "B3on")
+    print(f"B3 no gv_taa file on {NIGHT}: {d3}")
+    assert "V.addr 1101c80000" in d3, d3   # before taa2: no file = shadow, the decoy
 
 
 def main() -> None:

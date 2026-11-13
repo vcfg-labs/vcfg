@@ -381,6 +381,9 @@ static void taa_print(pm4_frame_t *f)
 {
     int b = pm4_taa_finalize(f);
     printf("TAA records %u (dropped %u), confirmed best %d, depth pyramid 32_32 levels %u\n", f->ntaa, f->taa_drop, b, f->ntaa_pyr);
+    for (uint32_t i = 0; i < f->ntaa_src; i++)
+        printf("  velocity producer: %010llx made from %010llx\n", (unsigned long long)f->taa_src[i][0],
+               (unsigned long long)f->taa_src[i][1]);
     for (uint32_t i = 0; i < f->ntaa; i++) {
         const pm4_taa_t *a = &f->taa[i];
         printf("  %s ev %u %s vel=%010llx %s %ux%u hist=%010llx/%u %010llx/%u depth=%010llx cur=%010llx hits %u\n",
