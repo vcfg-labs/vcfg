@@ -51,6 +51,12 @@ static struct {
     pp_grid_t grid;
 } GP;                                                  // the plan: IO writes it only while want == 0, both slots free
 static gvp_slot_t GPS[2];
+// evpack (gvevpack.h): an evidence probe. req 1 = part A (motion hunt, then KEEP), 2 = a shot (KEEP at once, the first
+// completed pair is kept even without camera motion). The pair goes to the pack's writer, not to the profile; the plan
+// adds the other depth, TAA velocity / history and 32_32 candidates. result: 0 pending, 1 written, -1 impossible.
+static struct { volatile int req; int result; const evp_ops_t *w; uint32_t still;
+                uint64_t taa_vel, taa_hist, taa_depth;   // the TAA detector's pick (gvevpack.h sets them)
+                void (*cam)(const evp_ops_t *w, uint32_t frame0, uint32_t frame1); } GE;   // camera buffers (gvevpack.h)
 static int g_gp_pend = -1, g_gp_next = 0;              // submit thread
 static uint32_t g_gp_fs = 0;
 // control (labels, tables, fragments: FlexibleMemory, CPU-coherent), grids (the netpool tail when there is one, else
@@ -152,7 +158,8 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
         pm4_desc_t d = k->kind == PP_K_COLOUR ? cd : k->d;
         uint64_t a = k->kind == PP_K_COLOUR ? sl->caddr : k->a;
         uint32_t w = k->kind == PP_K_COLOUR ? g_dw : k->w, h = k->kind == PP_K_COLOUR ? g_dh : k->h;
-        uint32_t mode = k->kind == PP_K_COLOUR ? 3u : k->kind == PP_K_DEPTH ? 1u : 4u;
+        uint32_t mode = (k->kind == PP_K_COLOUR || k->kind == PP_K_RGBA) ? 3u : k->kind == PP_K_DEPTH ? 1u : 4u;
+        if (k->kind == PP_K_V32) { if (d.fmt != 11u) continue; d.fmt = 12u; }   // 8 bytes per texel either way
         if (k->kind == PP_K_COLOUR && (sl->dfmt != 9u && sl->dfmt != 10u)) continue;
         uint64_t size = gvp_size(&d);
         if (!a || !size || !mem_ok((uintptr_t)a, (size_t)size, PROT_GPU_READ)) continue;   // never point the GPU at a hole
@@ -161,6 +168,7 @@ static uint32_t *gvp_emit(uint32_t *p, int s, gvp_slot_t *sl)
             if (!mk_t_target(tb, a, &r, w, h)) continue;
             tb[1] = (tb[1] & ~(0xFu << 26)) | (4u << 26);
             if (k->kind == PP_K_VZW) tb[3] = (tb[3] & ~0xFFFu) | 6u | (7u << 3) | (4u << 6) | (5u << 9);
+            if (k->kind == PP_K_V32) tb[3] = (tb[3] & ~0xFFFu) | 5u | (7u << 3) | (4u << 6) | (6u << 9);   // hi(x), hi(y)
         } else if (!mk_t_target(tb, a, &d, w, h)) continue;
         mk_v(tb + 8, GVA(GVP_GRID(s) + pp_cap_off(&GP.grid, k->bpc, k->j)), pp_cap_bytes(&GP.grid, k->bpc, k->j));
         volatile uint32_t *st = (volatile uint32_t *)GVP_STAT(s, c);
@@ -270,6 +278,10 @@ static struct {
     int nvc;
     struct { uint64_t base; uint32_t flags; } zf[8];
     int nzf;
+    // evpack: depth targets with descriptors (the other depth), 32_32 candidates, the TAA pass's velocity / history
+    struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, draws, flags; } zx[8], v32[4], tx[2];
+    int nzx, nv32;
+    int done;                                          // the pairs of the profile are done (memory freed once)
     // full scene writer (pairs file)
     int ffd, fopen_tried, fw_on, fw_phase;
     uint32_t fw_row, fw_w, fw_h, fw_zw, fw_zh, fw_zp, fw_stage_n;
@@ -318,12 +330,34 @@ static void gvp_scan(const pm4_frame_t *f)
 {
     GQ.last_game = f->draws >= GVW_GAME_DRAWS;
     if (!GQ.last_game) return;
-    GQ.nzf = 0;
+    GQ.nzf = 0; GQ.nzx = 0; GQ.nv32 = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
+        uint32_t tt, tp;
+        for (int t = 0; t < 2; t++) {   // evpack: the TAA pass's velocity (t 0) / history (t 1), any colour format
+            uint64_t want = t ? GE.taa_hist : GE.taa_vel;
+            if (!want || r->base != want || r->d.depth || (r->flags & PM4RT_MSAA)) continue;
+            GQ.tx[t].base = r->base; GQ.tx[t].d = r->d; GQ.tx[t].cap = r->d; GQ.tx[t].w = r->w; GQ.tx[t].h = r->h;
+            GQ.tx[t].draws = r->draws; GQ.tx[t].flags = r->flags;
+            if (pm4_rt_game_tsharp(r, &tt, &tp)) { GQ.tx[t].cap.tile = tt; GQ.tx[t].cap.pitch = tp; }
+        }
         if (r->d.depth) {
             if (GQ.nzf < 8) { GQ.zf[GQ.nzf].base = r->base; GQ.zf[GQ.nzf].flags = r->flags; GQ.nzf++; }
+            if (GQ.nzx < 8 && (r->d.fmt == 1u || r->d.fmt == 3u) && !(r->flags & PM4RT_MSAA) &&
+                r->w >= g_dw / 2u && r->h >= g_dh / 2u && r->w <= 2u * g_dw && r->h <= 2u * g_dh) {
+                int j = GQ.nzx++;
+                GQ.zx[j].base = r->base; GQ.zx[j].d = r->d; GQ.zx[j].cap = r->d; GQ.zx[j].w = r->w; GQ.zx[j].h = r->h;
+                GQ.zx[j].draws = r->draws; GQ.zx[j].flags = r->flags;
+                if (pm4_rt_game_tsharp(r, &tt, &tp)) { GQ.zx[j].cap.tile = tt; GQ.zx[j].cap.pitch = tp; }
+            }
             continue;
+        }
+        if (r->d.fmt == 11u && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) && GQ.nv32 < 4 &&   // evpack: 32_32 velocity
+            r->w >= g_dw / 2u && r->h >= g_dh / 2u && r->w <= 2u * g_dw && r->h <= 2u * g_dh) {
+            int j = GQ.nv32++;
+            GQ.v32[j].base = r->base; GQ.v32[j].d = r->d; GQ.v32[j].cap = r->d; GQ.v32[j].w = r->w; GQ.v32[j].h = r->h;
+            GQ.v32[j].draws = r->draws; GQ.v32[j].flags = r->flags;
+            if (pm4_rt_game_tsharp(r, &tt, &tp)) { GQ.v32[j].cap.tile = tt; GQ.v32[j].cap.pitch = tp; }
         }
         if ((r->d.fmt != 5u && r->d.fmt != 12u) || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
         if (r->w < g_dw / 2u || r->h < g_dh / 2u || r->w > 2u * g_dw || r->h > 2u * g_dh) continue;
@@ -337,7 +371,6 @@ static void gvp_scan(const pm4_frame_t *f)
             GQ.vc[j].base = r->base;
             GQ.vc[j].score = -100000;
         }
-        uint32_t tt, tp;
         if (fresh || r->draws > GQ.vc[j].draws) {
             GQ.vc[j].d = r->d; GQ.vc[j].cap = r->d; GQ.vc[j].w = r->w; GQ.vc[j].h = r->h; GQ.vc[j].draws = r->draws;
             if (pm4_rt_game_tsharp(r, &tt, &tp)) { GQ.vc[j].cap.tile = tt; GQ.vc[j].cap.pitch = tp; }
@@ -348,6 +381,68 @@ static void gvp_scan(const pm4_frame_t *f)
 }
 
 static int gvp_rank(int k) { return GQ.vc[k].score + (GQ.vc[k].d.fmt == 5u ? 40 : 0); }
+
+// evpack: after the usual plan (colour, the chosen depth, velocity candidates by rank) add what an engineer needs to
+// check the decisions: the other full-size depth (the TAA pass's, else the one with most draws), the TAA pass's
+// velocity and history, the 32_32 candidates; a velocity candidate of the usual plan gives way when the 4-byte slots
+// are full (the chosen velocity target stays: it is first)
+static int gvp_has(uint64_t a, uint32_t kind)
+{
+    for (uint32_t c = 0; c < GP.ncap; c++) if (GP.cap[c].a == a && GP.cap[c].kind == kind) return 1;
+    return 0;
+}
+static int gvp_slot4(uint32_t *j4)
+{
+    if (GP.ncap >= PP_MAXCAP) return -1;
+    if (*j4 < GP.grid.n4max) return (int)(*j4)++;
+    for (int c = (int)GP.ncap - 1; c > 1; c--) {   // drop the last velocity capture (lowest rank) that is not V
+        gvp_cap_t *k = &GP.cap[c];
+        if ((k->kind == PP_K_VXY || k->kind == PP_K_VZW) && !(V.ok && k->a == V.addr)) {
+            uint32_t j = k->j;
+            for (uint32_t m = (uint32_t)c; m + 1u < GP.ncap; m++) GP.cap[m] = GP.cap[m + 1u];
+            GP.ncap--;
+            return (int)j;
+        }
+    }
+    return -1;
+}
+static void gvp_plan_ev(uint32_t j4, uint32_t j8)
+{
+    // the other depth (bpc 8)
+    int bz = -1;
+    for (int i = 0; i < GQ.nzx; i++) {
+        if (GQ.zx[i].base == S.zaddr) continue;
+        if (GE.taa_depth && GQ.zx[i].base == GE.taa_depth) { bz = i; break; }
+        if (bz < 0 || GQ.zx[i].draws > GQ.zx[bz].draws) bz = i;
+    }
+    if (bz >= 0 && j8 < GP.grid.per_block && GP.ncap < PP_MAXCAP) {
+        gvp_cap_t *c = &GP.cap[GP.ncap++];
+        memset(c, 0, sizeof(*c));
+        c->kind = PP_K_DEPTH; c->bpc = 8; c->j = j8++; c->d = GQ.zx[bz].cap; c->a = GQ.zx[bz].base;
+        c->w = GQ.zx[bz].w; c->h = GQ.zx[bz].h; c->rtflags = GQ.zx[bz].flags; c->score = -1;   // -1: not the chosen one
+    }
+    for (int t = 0; t < 2; t++) {   // TAA velocity (16_16 / 16_16_16_16 raw, 32_32 bf16), history (RGBA8)
+        if (!GQ.tx[t].base || GQ.tx[t].base != (t ? GE.taa_hist : GE.taa_vel)) continue;
+        uint32_t f = GQ.tx[t].d.fmt, kind = t ? PP_K_RGBA : f == 11u ? PP_K_V32 : PP_K_VXY;
+        if (!t && f != 5u && f != 11u && f != 12u) kind = PP_K_RGBA;
+        if (gvp_has(GQ.tx[t].base, kind)) continue;
+        int j = gvp_slot4(&j4);
+        if (j < 0) break;
+        gvp_cap_t *c = &GP.cap[GP.ncap++];
+        memset(c, 0, sizeof(*c));
+        c->kind = kind; c->bpc = 4; c->j = (uint32_t)j; c->d = GQ.tx[t].cap; c->a = GQ.tx[t].base;
+        c->w = GQ.tx[t].w; c->h = GQ.tx[t].h; c->rtflags = GQ.tx[t].flags; c->score = 7000 + t;   // 7000 vel, 7001 hist
+    }
+    for (int i = 0; i < GQ.nv32; i++) {
+        if (gvp_has(GQ.v32[i].base, PP_K_V32)) continue;
+        int j = gvp_slot4(&j4);
+        if (j < 0) break;
+        gvp_cap_t *c = &GP.cap[GP.ncap++];
+        memset(c, 0, sizeof(*c));
+        c->kind = PP_K_V32; c->bpc = 4; c->j = (uint32_t)j; c->d = GQ.v32[i].cap; c->a = GQ.v32[i].base;
+        c->w = GQ.v32[i].w; c->h = GQ.v32[i].h; c->rtflags = GQ.v32[i].flags; c->score = 0;
+    }
+}
 
 static void gvp_plan(int full, int hunt)
 {
@@ -389,6 +484,7 @@ static void gvp_plan(int full, int hunt)
         }
     }
     GP.ncap = n;
+    if (GE.req && !hunt) gvp_plan_ev(j4, j8);
 #ifdef GVCAM_HOOK
     gvcam_pair_plan(hunt);
 #endif
@@ -525,7 +621,10 @@ static void gvp_reset_slots(void)
 // one capture's grid of slot s as rows (stride 480 cells)
 static const uint8_t *gvp_cells(int s, const gvp_cap_t *c) { return GVP_GRID(s) + pp_cap_off(&GP.grid, c->bpc, c->j); }
 
-static void gvp_write_pair(const pp_motion_t *mo, int with_scene)
+static void gvp_write_pair_to(const pp_motion_t *mo, int with_scene, const evp_ops_t *ev);
+static void gvp_write_pair(const pp_motion_t *mo, int with_scene) { gvp_write_pair_to(mo, with_scene, NULL); }
+// ev: the evidence pack's writer (the pair goes there, flags 2 = evpack, 4 = no camera motion), NULL = the profile
+static void gvp_write_pair_to(const pp_motion_t *mo, int with_scene, const evp_ops_t *ev)
 {
     const pp_grid_t *g = &GP.grid;
     uint32_t len = (uint32_t)sizeof(pp_pair_hdr_t);
@@ -539,22 +638,31 @@ static void gvp_write_pair(const pp_motion_t *mo, int with_scene)
         const gvp_cap_t *k = &GP.cap[c];
         int e = snprintf(t + o, sizeof(t) - (size_t)o, " %s%s %ux%u%s",
                          k->kind == PP_K_COLOUR ? "colour" : k->kind == PP_K_DEPTH ? pm4_fmt_name(1, k->d.fmt) : pm4_fmt_name(0, k->d.fmt),
-                         k->kind == PP_K_VZW ? ".zw" : k->kind == PP_K_VXY ? ".xy" : "", k->w, k->h,
+                         k->kind == PP_K_VZW ? ".zw" : k->kind == PP_K_VXY ? ".xy" : k->kind == PP_K_V32 ? ".bf16" :
+                         k->kind == PP_K_RGBA ? ".rgba8" : "", k->w, k->h,
                          ((GPS[0].cmask & GPS[1].cmask) >> c) & 1u ? "" : "(missing)");
         if (e > 0) o += e;
     }
-    if (!prof_rec_open(PROF_R_PAIR, len)) { gvp_say("PAIRS: profile closed or full: pair not written"); return; }
+    int (*ro)(uint32_t, uint32_t) = ev ? ev->rec_open : prof_rec_open;
+    void (*rp)(const void *, uint32_t) = ev ? ev->rec_put : prof_rec_put;
+    void (*rc)(void) = ev ? ev->rec_close : prof_rec_close;
+    if (!ro(PROF_R_PAIR, len)) {
+        gvp_say(ev ? "EVPACK: the pack is closed or full: pair not written" : "PAIRS: profile closed or full: pair not written");
+        if (ev) GE.result = -1;
+        return;
+    }
     pp_pair_hdr_t ph;
     memset(&ph, 0, sizeof(ph));
     ph.index = GQ.index; ph.gw = g->gw; ph.gh = g->gh; ph.k = g->k;
     ph.frame0 = GPS[0].frame; ph.frame1 = GPS[1].frame; ph.flags = with_scene ? 1u : 0u; ph.ncap = GP.ncap;
+    if (ev) ph.flags |= 2u | (mo->why != PP_OK ? 4u : 0u);
     ph.t0_us = GPS[0].t_end; ph.t1_us = GPS[1].t_end;
     ph.mad = mo->mad; ph.moving = mo->moving; ph.ystd0 = mo->ystd0; ph.ystd1 = mo->ystd1;
     volatile uint64_t *c0 = (volatile uint64_t *)GVP_CTL(0), *c1 = (volatile uint64_t *)GVP_CTL(1);
     ph.gpu_ms0 = c0[3] > c0[2] ? (float)gvp_ms(c0[3] - c0[2]) : -1.0f;
     ph.gpu_ms1 = c1[3] > c1[2] ? (float)gvp_ms(c1[3] - c1[2]) : -1.0f;
     ph.disp_w = g_dw; ph.disp_h = g_dh;
-    prof_rec_put(&ph, sizeof(ph));
+    rp(&ph, sizeof(ph));
     for (uint32_t c = 0; c < GP.ncap; c++) {
         const gvp_cap_t *k = &GP.cap[c];
         pp_cap_hdr_t ch;
@@ -566,14 +674,19 @@ static void gvp_write_pair(const pp_motion_t *mo, int with_scene)
         ch.w = k->w; ch.h = k->h; ch.rtflags = k->rtflags; ch.score = k->score; ch.zrev = k->zrev;
         ch.emitted = ((GPS[0].cmask >> c) & 1u) | (((GPS[1].cmask >> c) & 1u) << 1);
         ch.nz0 = ((volatile uint32_t *)GVP_STAT(0, c))[1]; ch.nz1 = ((volatile uint32_t *)GVP_STAT(1, c))[1];
-        prof_rec_put(&ch, sizeof(ch));
+        rp(&ch, sizeof(ch));
     }
     for (uint32_t c = 0; c < GP.ncap; c++)
         for (int s = 0; s < 2; s++) {
             const uint8_t *b = gvp_cells(s, &GP.cap[c]);
-            for (uint32_t r = 0; r < g->gh; r++) prof_rec_put(b + (size_t)r * 480u * GP.cap[c].bpc, g->gw * GP.cap[c].bpc);
+            for (uint32_t r = 0; r < g->gh; r++) rp(b + (size_t)r * 480u * GP.cap[c].bpc, g->gw * GP.cap[c].bpc);
         }
-    prof_rec_close();
+    rc();
+    if (ev) {
+        ev->text(t);
+        GE.result = 1;
+        return;
+    }
     gvp_say(t);
     GQ.kept++;
     GQ.index++;
@@ -627,11 +740,21 @@ static void gvp_eval(uint64_t now)
     pp_luma((const uint32_t *)gvp_cells(1, &GP.cap[0]), 480u, g->gw, g->gh, GQ.y1);
     pp_motion_t mo;
     int why = pp_motion(GQ.y0, GQ.y1, g->gw, g->gh, &GQ.cfg, &mo);
-    if (why != PP_OK) { GQ.rej[why]++; GQ.keep_fail += !GP.hunt; gvp_reset_slots(); return; }
+    int ev = GE.req && GE.w && !GP.hunt && GP.ncap && (why == PP_OK || GE.req == 2);   // evpack: this KEEP probe is its pair
+    if (why != PP_OK && !ev) { GQ.rej[why]++; GQ.keep_fail += !GP.hunt; GE.still += GE.req != 0; gvp_reset_slots(); return; }
     if (GP.hunt) { GQ.keep_next = 1; gvp_reset_slots(); return; }   // stage 2 on the next frames
 #ifdef GVCAM_HOOK
     gvcam_on_pair(now);
 #endif
+    if (ev) {
+        mo.why = why;
+        gvp_write_pair_to(&mo, 0, GE.w);
+        if (GE.result > 0 && GE.cam) GE.cam(GE.w, GPS[0].frame, GPS[1].frame);
+        GE.req = 0;
+        gvp_reset_slots();
+        if (GQ.off || GQ.done) gvp_free_all();   // the pairs were off / done: the evidence probe's memory goes now
+        return;
+    }
     int want_pair = GQ.kept < GQ.cfg.n && (!GQ.t_keep || now - GQ.t_keep >= (uint64_t)GQ.cfg.gap_s * 1000000u);
     int full_due = GQ.cfg.full && !GQ.fw_on && GQ.scenes < GQ.cfg.scenes &&
                    (!GQ.t_scene || now - GQ.t_scene >= (uint64_t)GQ.cfg.gap_s * 1000000u);
@@ -647,6 +770,27 @@ static void gvp_eval(uint64_t now)
     if (scene) GQ.t_scene = now;
     if (want_pair) { gvp_write_pair(&mo, scene); GQ.t_keep = now; }
     gvp_reset_slots();
+}
+
+// evpack: the evidence request is withdrawn (part closed / timed out). Memory mapped only for it (pairs off / done) is
+// freed once no fragment is in flight; 1 = nothing left to free
+static int gvp_ev_release(void)
+{
+    GE.req = 0;
+    if (!(GQ.off || GQ.done) || GQ.stuck || !(g_gpm || g_gpg || g_gpf)) return 1;
+    if (__atomic_load_n(&GP.want, __ATOMIC_ACQUIRE) > 0 || g_gp_pend >= 0) {
+        __atomic_store_n(&GP.want, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    int st0 = __atomic_load_n(&GPS[0].st, __ATOMIC_ACQUIRE), st1 = __atomic_load_n(&GPS[1].st, __ATOMIC_ACQUIRE);
+    if (st0 == 1 || st1 == 1) return 0;   // claimed by the submit thread
+    if (st0 == 2 || st1 == 2) {           // emitted: free only after the GPU is done with them
+        volatile uint64_t *c0 = (volatile uint64_t *)GVP_CTL(0), *c1 = (volatile uint64_t *)GVP_CTL(1);
+        if ((st0 == 2 && (uint32_t)c0[1] != GPS[0].fs) || (st1 == 2 && (uint32_t)c1[1] != GPS[1].fs)) return 0;
+    }
+    gvp_reset_slots();
+    gvp_free_all();
+    return 1;
 }
 
 static void gvp_init(void)
@@ -672,20 +816,24 @@ static void gvp_init(void)
 // gv_io_tick (IO thread, g_live)
 static void gvp_tick(uint64_t now)
 {
-    if (GQ.off || GQ.stuck) return;
-    if (!prof_enabled()) return;   // pairs live in the profile
+    int ev = GE.req != 0;          // evpack: an evidence probe runs even with the pairs off / done / the profile off
+    if (GQ.stuck) { if (ev) { GE.result = -1; GE.req = 0; } return; }
+    if (GQ.off && !ev) return;
+    if (!ev && !prof_enabled()) return;   // pairs live in the profile
     if (!GQ.init) gvp_init();
-    if (GQ.off) return;
+    if (GQ.off && !ev) return;
+    if (!ev && GQ.done) return;
     if (!GQ.t_sum) GQ.t_sum = now;
     if (now - GQ.t_sum >= GVP_SUM_US && GQ.probes) { GQ.t_sum = now; gvp_summary("state"); }
     if (GQ.fw_on) gvp_fw_tick();
     int fdone = !GQ.cfg.full || GQ.scenes >= GQ.cfg.scenes;
-    if (GQ.kept >= GQ.cfg.n && fdone && !GQ.fw_on && __atomic_load_n(&GP.want, __ATOMIC_ACQUIRE) == 0 &&
+    if (!ev && GQ.kept >= GQ.cfg.n && fdone && !GQ.fw_on && __atomic_load_n(&GP.want, __ATOMIC_ACQUIRE) == 0 &&
         __atomic_load_n(&GPS[0].st, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&GPS[1].st, __ATOMIC_ACQUIRE) == 0) {
         gvp_summary("done");
         gvp_fclose("END done");
         gvp_free_all();
         GQ.off = 1;
+        GQ.done = 1;
         {
             char vb[160];
             snprintf(vb, sizeof(vb), "SUMMARY %s ver %s PAIRS_DONE: kept %u/%u scenes %u/%u probes %u",
@@ -712,10 +860,11 @@ static void gvp_tick(uint64_t now)
         return;
     }
     if (g_gp_pend >= 0) return;   // a cancelled claim the submit thread has not dropped yet
-    if (GQ.probes >= GQ.cfg.probes) {
+    if (!ev && GQ.probes >= GQ.cfg.probes) {
         if (GQ.probes == GQ.cfg.probes) { GQ.probes++; gvp_summary("probe limit"); }
         return;
     }
+    if (ev && (!g_off_gvc8 || !g_gpu_)) { GE.result = -1; GE.req = 0; return; }   // no capture shader: no preview
     // gates: the canvas uses targets (FG on, not inert / stopped), the last scan was a game frame, a shown 8-bit frame
     if (g_probe_idle || (g_gvscan && g_scan_blocked) || !GQ.last_game || (g_pd_dfmt != 9u && g_pd_dfmt != 10u) ||
         g_pd_dpitch < g_dw || !g_off_gvc8 || !g_gpu_)
@@ -723,12 +872,13 @@ static void gvp_tick(uint64_t now)
 #ifdef GVCAM_HOOK
     if (gvcam_busy()) return;
 #endif
-    int pair_due = GQ.kept < GQ.cfg.n && (!GQ.t_keep || now - GQ.t_keep >= (uint64_t)GQ.cfg.gap_s * 1000000u);
-    int full_due = GQ.cfg.full && !GQ.fw_on && GQ.scenes < GQ.cfg.scenes &&
+    int pair_due = ev || (GQ.kept < GQ.cfg.n && (!GQ.t_keep || now - GQ.t_keep >= (uint64_t)GQ.cfg.gap_s * 1000000u));
+    int full_due = !ev && GQ.cfg.full && !GQ.fw_on && GQ.scenes < GQ.cfg.scenes &&
                    (!GQ.t_scene || now - GQ.t_scene >= (uint64_t)GQ.cfg.gap_s * 1000000u);
     if (!pair_due && !full_due) return;
-    int keep = GQ.keep_next, full = keep && full_due;
-    if (!keep && GQ.t_probe && now - GQ.t_probe < (uint64_t)GQ.cfg.hunt_ms * 1000u) return;
+    int keep = GQ.keep_next || GE.req == 2, full = keep && full_due;
+    uint32_t hunt_us = ev ? 250000u : GQ.cfg.hunt_ms * 1000u;   // evpack: a probe every 0.25 s while its pair is due
+    if (!keep && GQ.t_probe && now - GQ.t_probe < (uint64_t)hunt_us) return;
     GQ.keep_next = 0;
     GQ.keeps += (uint32_t)keep;
     if (!g_gpm) {
@@ -736,12 +886,12 @@ static void gvp_tick(uint64_t now)
         int pool = g_gp_pool && g_gp_pool_sz >= gsz;
         g_gpm_sz = GVP_CTL_SZ;
         g_gpm = (uint8_t *)gvp_map(g_gpm_sz, pool ? 2u << 20 : 16u << 20, "control block");
-        if (!g_gpm) { GQ.nomem++; GQ.off = 1; return; }
+        if (!g_gpm) { GQ.nomem++; GQ.off = 1; if (ev) { GE.result = -1; GE.req = 0; } return; }
         if (pool) { g_gpg = g_gp_pool; g_gpg_sz = gsz; g_gpg_pool = 1; gvp_fresh(g_gpg, gsz); }
         else {
             g_gpg_sz = gsz;
             g_gpg = (uint8_t *)gvp_map(g_gpg_sz, 16u << 20, "grid block");
-            if (!g_gpg) { sceKernelMunmap(g_gpm, g_gpm_sz); g_gpm = NULL; GQ.nomem++; GQ.off = 1; return; }
+            if (!g_gpg) { sceKernelMunmap(g_gpm, g_gpm_sz); g_gpm = NULL; GQ.nomem++; GQ.off = 1; if (ev) { GE.result = -1; GE.req = 0; } return; }
         }
         char t[200];
         snprintf(t, sizeof(t), "PAIRS memory: control 0x%zx FlexibleMemory, grids 0x%zx %s, 0 DirectMemory", g_gpm_sz, g_gpg_sz,

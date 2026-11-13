@@ -10,6 +10,8 @@
 #include "vnotify.h"   // on-screen notifications: queued here, sent by main.c io_thread
 #include "scanlog.h"   // scan log: queued here, written by main.c io_thread
 #include "profile.h"   // one-run game profile: entry lists here (game thread), copies on the IO thread
+#include "evpack.h"    // evidence pack once per title and build (gvevpack.h): the state machine + writer interface
+#include "../../overlay/vcfg_build.h"
 #include "gvcal.h"
 #include "gvwide.h"
 #include "camcb.h"
@@ -1501,6 +1503,10 @@ static void gvcam_pair_plan(int hunt);
 static void gvcam_pair_claim(int s);
 static uint32_t *gvcam_emit_dma(uint32_t *p, int bank, int s);
 static void gvcam_on_pair(uint64_t now);
+static void evp_submit(uint32_t count, void *const dcb[], const uint32_t *dcbSz);   // gvevpack.h
+static void evp_flip(void);
+static int evp_hold_lock(void);
+static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 
@@ -1576,8 +1582,10 @@ static void cs_now(pm4_csregs_t *o)
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,
                     void **od, uint32_t *os, void **oc, uint32_t *ocs, int is_flip)
 {
-    if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && count && dcb && dcbSz)
+    if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && count && dcb && dcbSz) {
         prof_submit(count, dcb, dcbSz);   // profile: (pointer, size) per entry, statistics
+        evp_submit(count, dcb, dcbSz);    // evidence pack, part A rounds only (one flag test otherwise)
+    }
     if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
     if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }
@@ -1855,8 +1863,10 @@ static void gv_frame_end_walk(void);
 
 void gv_frame_end(void)
 {
-    if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
         prof_flip();   // profile: publish this frame's entry list (a capture is armed), per-frame statistics
+        evp_flip();    // evidence pack, part A rounds only
+    }
     if (!g_live) return;
     gv_frame_end_walk();
 }
@@ -4325,6 +4335,8 @@ static int cam_confirmed_holding(void)
     return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
 }
 
+#include "gvevpack.h"   // evidence pack glue: uses the statics above, holds the LOCK while a part is captured
+
 int gv_search_locked(void)
 {
     return __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE);
@@ -4406,7 +4418,7 @@ static void searchmode_tick(uint64_t now)
         lg("GVZ proven depth %010llx implausible while LOCKED: slow depth rescan, the target stays until another depth "
            "with z-tested draws is seen (or %u s)\n", (unsigned long long)Z.addr, 30u);
     }
-    if (want && !cur) searchmode_set_locked(1);
+    if (want && !cur) { if (!evp_hold_lock()) searchmode_set_locked(1); }   // evpack: <= 15 s once per title / build
     else if (!want && cur) searchmode_set_locked(0);
 }
 
@@ -4414,6 +4426,7 @@ void gv_io_tick(void)
 {
     if (g_probe) {
         uint64_t io_now = sceKernelGetProcessTime();
+        if (g_live) evp_tick(io_now);   // evidence pack (gvevpack.h): before searchmode, which it may hold
         int locked = __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE);
         if (g_live && !locked && g_camcb) gvcam_pre_probe_tick(io_now, &P.t_scan);
 #if GV_FIT

@@ -16,7 +16,9 @@
 #define PP_R_SCENE 6u                 // full-resolution scene (pp_scene_hdr_t + planes)
 #define PP_MAXCAP  12u                // grid captures per frame (colour + depth + <= 8 velocity + spare)
 #define PP_MAXVEL  8u                 // velocity captures per frame (a 4-channel target takes 2: .xy, .zw)
-enum { PP_K_COLOUR = 0, PP_K_DEPTH = 1, PP_K_VXY = 2, PP_K_VZW = 3 };
+enum { PP_K_COLOUR = 0, PP_K_DEPTH = 1, PP_K_VXY = 2, PP_K_VZW = 3,
+       PP_K_V32 = 4,    // evpack: a 32_32 target read as 16_16_16_16 UINT, .y / .w = the high halves of x / y (bfloat16)
+       PP_K_RGBA = 5 }; // evpack: a game colour target (TAA history), centre sample clamped to [0, 1] as RGBA8
 
 typedef struct {
     int on;              // grid pairs (flag /data/bb_probe/pairs: absent = on while the profile is on; "off" = off)
