@@ -1692,8 +1692,8 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # opus-camnet owns the cam_mv paths in canvas_live.h (the commit that added classic/source/camfollow.h)
-        cn_own = subprocess.run(["git", "-C", str(ROOT), "log", "--diff-filter=A", "--format=%H", "-1", "--",
+        # opus-camnet owns the cam_mv paths (canvas_live.h, shaders.h, xcam8.ll): its latest commit on camfollow.h / xcam8.ll
+        cn_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--", "classic/shaders/xcam8.ll",
                                  "classic/source/camfollow.h"], capture_output=True, text=True).stdout.strip()
         if d and cn_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", cn_own, "HEAD"],
                                            capture_output=True).returncode == 0:
