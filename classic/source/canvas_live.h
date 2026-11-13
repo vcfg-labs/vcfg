@@ -43,7 +43,7 @@ static int cv_cam_state;                  /* 0 not tried, 1 ready, -1 off for th
 static uint32_t cv_cam_pend, cv_cam_conf, cv_cam_good, cv_cam_bad, cv_cam_neutral, cv_cam_run, cv_cam_logged;
 static uint32_t cv_cam_wgood, cv_cam_wbad, cv_cam_wneutral, cv_cam_used, cv_cam_shadow_n, cv_cam_frames, cv_cam_tn;
 static uint64_t cv_cam_ticks;
-static uint32_t cv_cam_drops, cv_cam_frozen;   /* CAMNET-b: confirmed -> shadow drops (backoff), frozen-vector checks */
+static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: the pending camera frame was a shadow frame */   /* CAMNET-b: confirmed -> shadow drops (backoff), frozen-vector checks */
 #define CV_CAM_MAX_DROPS 5u                 /* the 5th drop turns cam_mv off for the session */
 #endif
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
@@ -1149,19 +1149,43 @@ static int canvas_cam_ready(void)
 
 /* harvest of a camera frame: r = canvas_mv_check (1 good, 0 no evidence, -1 bad); the camera's own trust, never the
    game-vector state (gv_mvfg_*) */
-/* CAMNET-b Z1: frozen camera vectors (a stale CB / matrix: H = I, v = 0) while the image moves: every check cell has
-   |v| < 0.5 px, so canvas_mv_check says 'no evidence', but >= 24 of the 64 cells change without motion (zero-motion
-   error > .03). That is a bad check for the camera (the own flow of a still camera is quiet: no cell over .03 in most) */
+/* CAMNET-b Z1 / F1: frozen camera vectors (a stale CB at an old address: the matrix bytes never change, H = I, v = 0)
+   while the camera really pans. Only on a shadow frame (the net's own flow is in gmv_stats block 1) and only when gv
+   says the matrix bytes were identical for CV_CAM_STATIC_N captures: every check cell |v| < 0.5 px, and the own flow
+   of the changing cells (zero-motion error > .03, >= 24 of 64) is one coherent global motion: median |own| >= 2 px
+   and the resultant of their unit vectors >= 0.8. Grass / water under a still camera changes too, but its own flow
+   is small or points every way: not frozen (review F1). */
+#define CV_CAM_STATIC_N 8u
+static float cv_sqrtf(float x)   /* no libm in the plugin: bit-hack start + 4 Newton steps (rel. error < 1e-6) */
+{
+    if (!(x > 0.f)) return 0.f;
+    union { float f; uint32_t u; } v = { x };
+    v.u = 0x1fbd1df5u + (v.u >> 1);
+    float r = v.f;
+    for (int k = 0; k < 4; ++k) r = .5f * (r + x / r);
+    return r;
+}
 static int canvas_cam_frozen(const float *st)
 {
-    uint32_t small = 0, moving = 0;
+    float mags[64], ux = 0.f, uy = 0.f;
+    uint32_t moving = 0;
     for (uint32_t j = 0; j < 64u; ++j) {
         float e0 = st[4u * j + 1u], mag = st[4u * j + 2u];
         if (!(mag >= 0.f && mag < .5f)) return 0;
-        small++;
-        if (e0 > .03f) moving++;
+        if (!(e0 > .03f)) continue;
+        float ox = st[256u + 4u * j], oy = st[256u + 4u * j + 1u];
+        float n2 = ox * ox + oy * oy;
+        if (!(n2 >= 0.f && n2 < 1e8f)) continue;
+        float n = n2 > 0.f ? cv_sqrtf(n2) : 0.f;
+        mags[moving++] = n;
+        if (n > 0.f) { ux += ox / n; uy += oy / n; }
     }
-    return small == 64u && moving >= 24u;
+    if (moving < 24u) return 0;
+    for (uint32_t a = 1; a < moving; ++a)   /* insertion sort, 64 at most */
+        for (uint32_t b = a; b > 0 && mags[b] < mags[b - 1u]; --b) { float t = mags[b]; mags[b] = mags[b - 1u]; mags[b - 1u] = t; }
+    float med = mags[moving / 2u];
+    float res = cv_sqrtf(ux * ux + uy * uy) / (float)moving;
+    return med >= 2.f && res >= .8f;
 }
 
 static void canvas_cam_judge(int r)
@@ -1394,7 +1418,9 @@ static void canvas_harvest(void)
         if (reason == 0.f) {
             const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
             int r = canvas_mv_check(cst);
-            if (r == 0 && canvas_cam_frozen(cst)) { r = -1; cv_cam_frozen++; }   /* CAMNET-b Z1 */
+            if (r == 0 && cv_cam_spend && gv_cam_mv_static() >= CV_CAM_STATIC_N && canvas_cam_frozen(cst)) {
+                r = -1; cv_cam_frozen++;   /* CAMNET-b Z1 / F1 */
+            }
             canvas_cam_judge(r);
         }
         volatile uint64_t *cs = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_CAM_STAMP);
@@ -1740,7 +1766,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         canvas_float_texture(t + (CV_GTABLE + 32u) / 4u, maddr, 480u, 270u, 480u, 5u);   /* 16_16 FLOAT */
         cv_cam_frames++;
 #if CV_TRUST
-        if (!cv_cam_conf) {   /* not confirmed: the shadow (net frame + check), as unconfirmed game vectors */
+        /* F1: a confirmed camera whose matrix bytes have not changed for CV_CAM_STATIC_N captures gets a shadow frame
+           every 15th frame: the net's own flow is then there to tell a still camera from a stale CB */
+        int probe = cv_cam_conf && gv_cam_mv_static() >= CV_CAM_STATIC_N && (seq % 15u) == 0u;
+        if (!cv_cam_conf || probe) {   /* not confirmed: the shadow (net frame + check), as unconfirmed game vectors */
             int sh_ok =
 #if CV_C2
                 canvas_c2_active() ? cv_c2_shadow_build() :
@@ -2097,6 +2126,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_CAMMV
     cv_cam_pend = (uint32_t)cammode;
+    cv_cam_spend = (uint32_t)(cammode && shadow);
 #endif
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide && !cammode;   /* cam_mv: no gv_wide calibration / fit of the camera target */

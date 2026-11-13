@@ -27,6 +27,8 @@ static struct {
     uint64_t t_log;
     uint64_t va_ovr;                 // CAMNET-b Z1: the CB of a static-address binding moved (re-resolved by the walk)
     uint32_t rewalk, moved;
+    uint32_t same_n;                 // F1: captures in a row with the current matrix bytes unchanged
+    uint32_t last_words[16];
 } CF;
 
 // plugin load (after gv_probe_load / gv_cam_load): the flag, once
@@ -194,6 +196,8 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (!ok) { CF.nocopy++; CF.ok = 0; return 0; }
     CF.frames++;
+    if (!memcmp(CF.last_words, words + od, 64u)) { if (CF.same_n < 1000000u) CF.same_n++; }
+    else { CF.same_n = 0; memcpy(CF.last_words, words + od, 64u); }
     cam_vp_t cur, prev;
     if (!cam_extract_vp_at(words, 1024u, od, layout, &cur)) { CF.bad++; CF.ok = 0; return 0; }
     int have_prev = 0;

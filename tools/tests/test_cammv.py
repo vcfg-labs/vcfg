@@ -289,6 +289,11 @@ C_STUBS = r"""
 static int cam_on = 0, cam_cap_ok = 0, cam_conf_calls = 0, cam_conf_last = -1, cam_caps = 0;
 static float cam_h[16];
 int gv_cam_mv_on(void) { return cam_on; }
+static uint32_t cam_static = 0;   /* F1: captures with unchanged matrix bytes */
+static int own_mode = 0;          /* gmv_stats block 1 own flow: 0 none, 1 animation (small, every way), 2 pan (8, 0) */
+uint32_t gv_cam_mv_static(void) { return cam_static; }
+static float cv_sinf(float x) { while (x > 3.14159265f) x -= 6.2831853f; float t = x, s = x; for (int i = 1; i < 10; i++) { t *= -x * x / (float)((2 * i) * (2 * i + 1)); s += t; } return s; }
+static float cv_cosf(float x) { return cv_sinf(x + 1.5707963f); }
 int gv_cam_mv_capture(uint32_t seq, float h[16]) { (void)seq; cam_caps++; if (!cam_cap_ok) return 0; memcpy(h, cam_h, 64); return 1; }
 void gv_cam_mv_confirm(int on) { cam_conf_calls++; cam_conf_last = on; }
 static uint32_t g_xcam_off = 0x1B800u;
@@ -332,6 +337,10 @@ static void frame(int kind, float reset, const char *tag)
         else if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
         else if (kind == 0) { st[4 * j] = 0.0f; st[4 * j + 1] = 0.0f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }
         else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        float ox = 0.f, oy = 0.f;
+        if (own_mode == 1) { float a = (float)j * 2.399963f; ox = 3.f * cv_cosf(a); oy = 3.f * cv_sinf(a); }   /* every way */
+        else if (own_mode == 2) { ox = 8.f + 0.3f * (float)(j % 3); oy = 0.2f * (float)(j % 5) - 0.4f; }      /* one pan */
+        st[256 + 4 * j] = ox; st[256 + 4 * j + 1] = oy;
     }
     *(float *)(g_work + CV_RESET_OFFSET) = reset;
     *cv_label = seq;
@@ -447,8 +456,20 @@ int main(void)
     frames(1, 1, "b_back");
     ASSERT(cv_cam_conf && cam_conf_last == 1);
     log_clear();
-    frames(15, 2, "b_frozen");               /* Z1: |v| < 0.5 everywhere while the image moves: bad, 15 -> shadow */
-    ASSERT(!cv_cam_conf && cam_conf_last == 0 && cv_cam_drops == 2u);
+    /* F1: a still camera (matrix bytes unchanged) over animated cells (grass / water: own flow small and every way):
+       shadow probes every 15th frame, never a frozen verdict, stays confirmed */
+    cam_static = 100; own_mode = 1;
+    frames(200, 2, "f1_still");
+    ASSERT(cv_cam_conf && cv_cam_drops == 1u && !seen("frozen-vector checks"));
+    /* the matrix changes (a real camera), the image pans: no frozen verdict either */
+    cam_static = 0; own_mode = 2;
+    frames(100, 2, "f1_live");
+    ASSERT(cv_cam_conf && !seen("frozen-vector checks"));
+    /* Z1: a frozen matrix while the own flow shows one coherent pan: bad -> shadow */
+    cam_static = 100; own_mode = 2;
+    for (int i = 0; i < 400 && cv_cam_conf; i++) frame(2, 0.f, "b_frozen");
+    ASSERT(!cv_cam_conf && cam_conf_last == 0 && cv_cam_drops == 2u && seen("frozen-vector checks"));
+    cam_static = 0; own_mode = 0;
     frames(119, 1, "b_back2");               /* 120 after the 2nd drop */
     ASSERT(!cv_cam_conf);
     frames(1, 1, "b_back2");

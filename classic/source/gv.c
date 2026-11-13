@@ -5264,6 +5264,12 @@ void gv_cam_mv_flip(void)
     if (g_cammv) camfol_frame_end();
 }
 
+// F1: captures in a row whose camera matrix bytes did not change (a still camera or a stale CB)
+uint32_t gv_cam_mv_static(void)
+{
+    return g_cammv ? CF.same_n : 0u;
+}
+
 int gv_cam_mv_on(void) { return g_cammv; }
 
 void gv_cam_mv_confirm(int on)
