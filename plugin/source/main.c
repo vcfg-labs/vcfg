@@ -72,6 +72,7 @@ static int a22_runtime_title(void)
 }
 static int g_known_game = 0;
 static int g_is_game_proc = 0; // safe default: 0 until verified as CUSAxxxxx
+static int g_hooks_installed = 0;
 static volatile fg_config_t g_cfg = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0 };
 static fg_config_t g_cfg_buf[2]   = {
     { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0 },
@@ -1323,6 +1324,13 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
 }
 
 // ---- INI config + inject reader / writer ----
+static int is_strict_cusa_id(const char *s)
+{
+    if (!s || strncmp(s, "CUSA", 4) != 0 || s[9] != 0) return 0;
+    for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
 static void init_title_id(void)
 {
     static int done = 0;
@@ -1330,7 +1338,8 @@ static void init_title_id(void)
     done = 1;
     struct proc_info pi;
     memset(&pi, 0, sizeof(pi));
-    if (sys_sdk_proc_info(&pi) == 0 && pi.titleid[0]) {
+    int pi_ok = (sys_sdk_proc_info(&pi) == 0 && pi.titleid[0] != 0);
+    if (pi_ok) {
         int ok = 1;
         for (int i = 0; i < 15 && pi.titleid[i]; i++) {
             char c = pi.titleid[i];
@@ -1338,10 +1347,11 @@ static void init_title_id(void)
         }
         if (ok) { memcpy(g_title_id, pi.titleid, 15); g_title_id[15] = 0; }
     }
-    // 1.4: Only attach to actual console game titles (CUSAxxxxx); never hook SceShellUI / NPXS* / Remote Play host
-    g_is_game_proc = (strncmp(g_title_id, "CUSA", 4) == 0 &&
+    // 1.4: Only attach to actual 9-char CUSA[0-9]{5} game processes; never hook SceShellUI / NPXS* / VCFG* / Remote Play host
+    g_is_game_proc = (pi_ok && is_strict_cusa_id(g_title_id) &&
                       strstr(pi.name, "SceShell") == NULL &&
-                      strstr(pi.name, "RemotePlay") == NULL);
+                      strstr(pi.name, "RemotePlay") == NULL &&
+                      strstr(pi.name, "SceSys") == NULL);
     for (size_t i = 0; i < sizeof(g_builtin_profiles) / sizeof(g_builtin_profiles[0]); i++) {
         if (strcmp(g_title_id, g_builtin_profiles[i].title_id) == 0) {
             g_prof = g_builtin_profiles[i];
@@ -3289,6 +3299,75 @@ int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
     return rc;
 }
 
+static int vcfg_va_readable(uintptr_t va, size_t len)
+{
+    if (va < 0x10000u) return 0;
+    OrbisKernelVirtualQueryInfo vq;
+    memset(&vq, 0, sizeof(vq));
+    if (sceKernelVirtualQuery((const void *)va, 0, &vq, sizeof(vq)) != 0) return 0;
+    if ((uintptr_t)vq.unk02 < va + len) return 0;
+    return (vq.unk04 & 1) != 0;
+}
+
+static int vcfg_fn_already_hooked(const void *fn)
+{
+    uintptr_t va = (uintptr_t)fn;
+    if (!vcfg_va_readable(va, 14)) return 0;
+    const uint8_t *p = (const uint8_t *)va;
+    if (p[0] == 0xFFu && p[1] == 0x25u) {
+        int32_t disp32 = 0;
+        memcpy(&disp32, p + 2, 4);
+        if (disp32 == 0) return 1;
+        uintptr_t got_va = (uintptr_t)((intptr_t)(va + 6u) + (intptr_t)disp32);
+        if (!vcfg_va_readable(got_va, 8)) return 0;
+        uintptr_t dst = 0;
+        memcpy(&dst, (const void *)got_va, 8);
+        if (!vcfg_va_readable(dst, 14)) return 0;
+        p = (const uint8_t *)dst;
+    }
+    if (p[0] == 0x48u && p[1] == 0xB8u && p[10] == 0xFFu && p[11] == 0xE0u) return 1;
+    if (p[0] == 0xE9u) return 1;
+    if (p[0] == 0xFFu && p[1] == 0x25u) {
+        uint32_t zero = 1u;
+        memcpy(&zero, p + 2, 4);
+        if (zero == 0u) return 1;
+    }
+    return 0;
+}
+
+static int vcfg_other_module_loaded(uintptr_t self_pc)
+{
+    OrbisKernelModule list[256];
+    size_t actual = 0;
+    if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) return 0;
+    for (size_t i = 0; i < actual && i < 256; i++) {
+        OrbisKernelModuleInfo mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.size = sizeof(mi);
+        if (sceKernelGetModuleInfo(list[i], &mi) != 0) continue;
+        uintptr_t b0 = (uintptr_t)mi.segmentInfo[0].address;
+        uintptr_t e0 = b0 + mi.segmentInfo[0].size;
+        if (self_pc >= b0 && self_pc < e0) return 0;
+        if (strncmp(mi.name, "vcfg", 4) == 0 || strncmp(mi.name, "bb_probe", 8) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int vcfg_required_syms_ok(void)
+{
+    return vcfg_va_readable((uintptr_t)sceGnmSubmitAndFlipCommandBuffers, 14) &&
+           vcfg_va_readable((uintptr_t)sceVideoOutRegisterBuffers, 14);
+}
+
+static int vcfg_is_turned_off(void)
+{
+    int fd = sceKernelOpen(LOG_DIR "/vcfg_off", 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+
 s32 attr_public plugin_load(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
@@ -3297,6 +3376,19 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     init_title_id();
     if (!g_is_game_proc) {
         klog("[bb_probe] inert: process title_id='%s' is not a CUSA game -> skipping hooks and allocations\n", g_title_id);
+        return 0;
+    }
+    if (vcfg_is_turned_off()) {
+        klog("[bb_probe] inert: " LOG_DIR "/vcfg_off present for '%s' -> skipping hooks\n", g_title_id);
+        return 0;
+    }
+    if (!vcfg_required_syms_ok()) {
+        klog("[bb_probe] inert: required Gnm/VideoOut symbols unreadable in '%s' -> skipping hooks\n", g_title_id);
+        return 0;
+    }
+    if (vcfg_other_module_loaded((uintptr_t)&plugin_load) ||
+        vcfg_fn_already_hooked((const void *)(uintptr_t)sceGnmSubmitAndFlipCommandBuffers)) {
+        klog("[bb_probe] inert: VCFG already active in '%s' -> skipping duplicate load\n", g_title_id);
         return 0;
     }
     if (a22_runtime_title())
@@ -3361,6 +3453,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     HOOK32(sceVideoOutRegisterBuffers);
     HOOK32(sceVideoOutSetFlipRate);
     HOOK32(sceVideoOutSubmitFlip);
+    g_hooks_installed = 1;
     {
         int ff = file_flags();
         if (ff > 0 && (ff & 128)) g_diag_hooks = 1;
@@ -3394,7 +3487,8 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
 s32 attr_public plugin_unload(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
-    if (!g_is_game_proc) return 0;
+    if (!g_is_game_proc || !g_hooks_installed) return 0;
+    g_hooks_installed = 0;
     UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutSetFlipRate);

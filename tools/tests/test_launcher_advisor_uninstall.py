@@ -435,7 +435,7 @@ static unsigned char *stbi_load(const char *p, int *w, int *h, int *ch, int req)
 #define rename test_rename
 #define opendir test_opendir
 
-#define VCFG_VERSION "2.37-beta2"
+#define VCFG_VERSION "{(ROOT / 'VERSION').read_text(encoding='utf-8').strip()}"
 static uint32_t fnv1a_buf(const void *data, size_t len)
 {{
     const uint8_t *p = (const uint8_t *)data;
@@ -1601,9 +1601,11 @@ def test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h:
 
 def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarness) -> None:
     """Verify:
-    1. Experimental games default to fg=1 and [default] maps vcfg_classic51.prx for any game;
-       switching an experimental game OFF writes an empty [CUSAxxxxx] section to block [default].
-    2. BETA: send logs builds a valid Deflate .zip excluding pairs-*.bin and .old/.prev,
+    1. Experimental installed games default to fg=1 and get explicit [CUSAxxxxx] sections;
+       [default] is NEVER written (GoldHEN loads [default] into non-games AND on top of [CUSAxxxxx]),
+       and any stale beta2 VCFG line inside [default] triggers plugin_state()==2 and is stripped cleanly.
+    2. Switching an installed game OFF removes its [CUSAxxxxx] section without leaving empty headers.
+    3. BETA: send logs builds a valid Deflate .zip excluding pairs-*.bin and .old/.prev,
        and tools/telemetry_server/vcfg_server.py accepts & stores the binary .zip per console_id.
     """
     import io
@@ -1619,13 +1621,34 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert g_exp.s.fg == 1, "Experimental games must default to fg=1 in open beta"
         h.lib.harness_do_install(ctypes.byref(sb.app))
         ini_on = (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
-        assert "[default]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n" in ini_on, ini_on
-        assert "[CUSA91234]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n" in ini_on, ini_on
+        assert "[default]" not in ini_on, f"[default] must never be written by VCFG:\n{ini_on}"
+        assert ini_on.count("[CUSA91234]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n") == 1, ini_on
+        assert ini_on.count("[CUSA08519]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n") == 1, ini_on
+        assert h.lib.harness_plugin_state() == 1
 
-        # Turn CUSA91234 off -> empty [CUSA91234] section blocks [default]
+        # Simulate leftover beta2 [default] with vcfg_classic51.prx -> plugin_state() must report 2 (NEEDS UPDATE)
+        # and ini_update / do_install must strip it and drop empty [default], while keeping foreign [default] lines.
+        (sb.goldhen / "plugins.ini").write_text(
+            ini_on + "[default]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n",
+            encoding="utf-8",
+        )
+        assert h.lib.harness_plugin_state() == 2, "Stale VCFG in [default] must trigger plugin_state()==2"
+        migrated = h.ini_update(sb.app, (sb.goldhen / "plugins.ini").read_text(encoding="utf-8"), 1)
+        assert "[default]" not in migrated, f"Empty stale [default] was not dropped:\n{migrated}"
+        assert migrated.count("[CUSA91234]\n") == 1, migrated
+
+        foreign_def = h.ini_update(
+            sb.app,
+            migrated + "[default]\n/data/GoldHEN/plugins/GoldHEN_cheat.prx\n/data/GoldHEN/plugins/vcfg_classic51.prx\n",
+            1,
+        )
+        assert "[default]\n/data/GoldHEN/plugins/GoldHEN_cheat.prx\n" in foreign_def, foreign_def
+        assert "GoldHEN_cheat.prx\n/data/GoldHEN/plugins/vcfg" not in foreign_def, foreign_def
+
+        # Turn CUSA91234 off -> its section is omitted cleanly (no empty [CUSA91234] header)
         g_exp.s.fg = 0
-        out_off = h.ini_update(sb.app, ini_on, 1)
-        assert "[CUSA91234]\n[" in out_off or out_off.endswith("[CUSA91234]\n"), out_off
+        out_off = h.ini_update(sb.app, migrated, 1)
+        assert "[CUSA91234]" not in out_off, out_off
 
         # Populate /data/bb_probe with valid beta logs AND excluded files
         sb.write_cfg("scan-CUSA08519.txt", "scan line " * 120 + "\n")
@@ -1657,7 +1680,7 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert ndiag.value >= 7, ndiag.value
         assert csv_buf.value == b"CUSA08519,CUSA91234", csv_buf.value
         zname = name_buf.value.decode("utf-8")
-        assert zname.startswith("vcfg_a1b2c3d4_") and zname.endswith("_v2.37-beta2_CUSA08519-CUSA91234.zip"), zname
+        assert zname.startswith("vcfg_a1b2c3d4_") and zname.endswith("_v2.37-beta3_CUSA08519-CUSA91234.zip"), zname
 
         zip_bytes = (sb.root / "data" / "test_beta.zip").read_bytes()
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
@@ -1687,7 +1710,7 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
                     "X-VCFG-Kind": "beta_logs",
                     "X-VCFG-Console": "a1b2c3d4",
                     "X-VCFG-Titles": "CUSA08519,CUSA91234",
-                    "X-VCFG-Version": "2.37-beta2",
+                    "X-VCFG-Version": "2.37-beta3",
                     "X-VCFG-Filename": zname,
                 },
                 method="POST",

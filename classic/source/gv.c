@@ -1318,17 +1318,19 @@ static int mvfg_own_pin(const char *path, int fam_only)
     return 0;
 }
 
-// the classic profile of the title (state accepted, 16_16) into g_gvwc
+// the classic profile of the title (state accepted, 16_16) into g_gvwc (raw kernel IO: runs inside plugin_load)
 static void mvw_profile_load(void)
 {
     char path[96], text[2048];
     snprintf(path, sizeof(path), GV_PROF_DIR "/%s.ini", g_title);
-    FILE *f = fopen(path, "r");
-    if (f) {
-        size_t k = fread(text, 1, sizeof(text) - 1, f);
-        fclose(f);
-        text[k] = 0;
-        gvw_profile(&g_gvwc, text);
+    int fd = sceKernelOpen(path, 0, 0);
+    if (fd >= 0) {
+        long n = (long)sceKernelRead(fd, text, sizeof(text) - 1);
+        sceKernelClose(fd);
+        if (n > 0) {
+            text[n] = 0;
+            gvw_profile(&g_gvwc, text);
+        }
     }
 }
 

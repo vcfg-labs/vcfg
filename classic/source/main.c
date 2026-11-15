@@ -83,7 +83,8 @@ typedef struct {
 
 static char g_title_id[16] = "UNKNOWN";
 static int g_known_game = 0;
-static int g_is_game_proc = 1;
+static int g_is_game_proc = 0;
+static int g_hooks_installed = 0;
 static volatile fg_config_t g_cfg = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
 static fg_config_t g_menu_edit    = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
 static volatile uint32_t g_mem_hibernate_count = 0;
@@ -2068,6 +2069,13 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
 }
 
 // ---- INI config + inject reader / writer ----
+static int is_strict_cusa_id(const char *s)
+{
+    if (!s || strncmp(s, "CUSA", 4) != 0 || s[9] != 0) return 0;
+    for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
 static void init_title_id(void)
 {
     static int done = 0;
@@ -2075,7 +2083,8 @@ static void init_title_id(void)
     done = 1;
     struct proc_info pi;
     memset(&pi, 0, sizeof(pi));
-    if (sys_sdk_proc_info(&pi) == 0 && pi.titleid[0]) {
+    int pi_ok = (sys_sdk_proc_info(&pi) == 0 && pi.titleid[0] != 0);
+    if (pi_ok) {
         int ok = 1;
         for (int i = 0; i < 15 && pi.titleid[i]; i++) {
             char c = pi.titleid[i];
@@ -2084,8 +2093,11 @@ static void init_title_id(void)
         if (ok) { memcpy(g_title_id, pi.titleid, 15); g_title_id[15] = 0; }
     }
     g_known_game = vcfg_is_verified_family(g_title_id);
-    // 1.4: Only attach to actual PS4 game titles (CUSAxxxxx); never hook SceShellUI / NPXS* / Remote Play host
-    g_is_game_proc = (strncmp(g_title_id, "CUSA", 4) == 0);
+    // Strict game filter: attach ONLY to verified 9-char CUSA[0-9]{5} game processes; never SceShell*/NPXS*/VCFG*/RemotePlay
+    g_is_game_proc = (pi_ok && is_strict_cusa_id(g_title_id) &&
+                      strstr(pi.name, "SceShell") == NULL &&
+                      strstr(pi.name, "RemotePlay") == NULL &&
+                      strstr(pi.name, "SceSys") == NULL);
 }
 
 static uint32_t fnv1a_bytes(uint32_t h, const void *data, size_t n)
@@ -8232,41 +8244,121 @@ int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
     return r;
 }
 
-static int ini_skips_classic_default(const char *tid)
+static int vcfg_va_readable(uintptr_t va, size_t len)
+{
+    if (va < 0x10000u) return 0;
+    OrbisKernelVirtualQueryInfo vq;
+    memset(&vq, 0, sizeof(vq));
+    if (sceKernelVirtualQuery((const void *)va, 0, &vq, sizeof(vq)) != 0) return 0;
+    if ((uintptr_t)vq.unk02 < va + len) return 0;
+    return (vq.unk04 & 1) != 0;
+}
+
+static int vcfg_fn_already_hooked(const void *fn)
+{
+    uintptr_t va = (uintptr_t)fn;
+    if (!vcfg_va_readable(va, 14)) return 0;
+    const uint8_t *p = (const uint8_t *)va;
+    // If fn points to an unpatched PLT stub (FF 25 disp32, disp32 != 0), chase its GOT target.
+    if (p[0] == 0xFFu && p[1] == 0x25u) {
+        int32_t disp32 = 0;
+        memcpy(&disp32, p + 2, 4);
+        if (disp32 == 0) return 1; // Detour_WriteJump64 (FF 25 00 00 00 00 <imm64>)
+        uintptr_t got_va = (uintptr_t)((intptr_t)(va + 6u) + (intptr_t)disp32);
+        if (!vcfg_va_readable(got_va, 8)) return 0;
+        uintptr_t dst = 0;
+        memcpy(&dst, (const void *)got_va, 8);
+        if (!vcfg_va_readable(dst, 14)) return 0;
+        p = (const uint8_t *)dst;
+    }
+    // VCFG pi14 jump: 48 B8 <imm64> FF E0 90 90 (vcfg_write_pi14_jump)
+    if (p[0] == 0x48u && p[1] == 0xB8u && p[10] == 0xFFu && p[11] == 0xE0u) return 1;
+    // 5-byte rel32 jump (E9) or 14-byte Jump64 (FF 25 00 00 00 00)
+    if (p[0] == 0xE9u) return 1;
+    if (p[0] == 0xFFu && p[1] == 0x25u) {
+        uint32_t zero = 1u;
+        memcpy(&zero, p + 2, 4);
+        if (zero == 0u) return 1;
+    }
+    return 0;
+}
+
+static int vcfg_other_module_loaded(uintptr_t self_pc)
+{
+    OrbisKernelModule list[256];
+    size_t actual = 0;
+    if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) return 0;
+    for (size_t i = 0; i < actual && i < 256; i++) {
+        OrbisKernelModuleInfo mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.size = sizeof(mi);
+        if (sceKernelGetModuleInfo(list[i], &mi) != 0) continue;
+        uintptr_t b0 = (uintptr_t)mi.segmentInfo[0].address;
+        uintptr_t e0 = b0 + mi.segmentInfo[0].size;
+        if (self_pc >= b0 && self_pc < e0) return 0; // reached our own PRX first
+        if (strncmp(mi.name, "vcfg", 4) == 0 || strncmp(mi.name, "bb_probe", 8) == 0)
+            return 1; // another VCFG PRX was loaded before us in this process
+    }
+    return 0;
+}
+
+static int vcfg_required_syms_ok(void)
+{
+    return vcfg_va_readable((uintptr_t)sceGnmSubmitAndFlipCommandBuffers, 14) &&
+           vcfg_va_readable((uintptr_t)sceGnmSubmitAndFlipCommandBuffersForWorkload, 14) &&
+           vcfg_va_readable((uintptr_t)sceVideoOutRegisterBuffers, 14);
+}
+
+static int vcfg_is_turned_off(void)
+{
+    int fd = sceKernelOpen(LOG_DIR "/vcfg_off", 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+
+// Defensive fallback in case a user manually adds [default] -> vcfg_classic in plugins.ini via FTP
+// while [CUSAxxxxx] explicitly maps the non-classic vcfg16 engine: stream-scan without size limits.
+static int ini_overrides_with_new_engine(const char *tid)
 {
     if (!tid || !tid[0]) return 0;
     int fd = sceKernelOpen("/data/GoldHEN/plugins.ini", 0, 0);
     if (fd < 0) return 0;
-    static char ibuf[16384];
-    ssize_t n = sceKernelRead(fd, ibuf, sizeof(ibuf) - 1);
-    sceKernelClose(fd);
-    if (n <= 0) return 0;
-    ibuf[n] = 0;
     char hdr[24];
     snprintf(hdr, sizeof(hdr), "[%s]", tid);
     size_t hlen = strlen(hdr);
-    int found_sec = 0, has_classic = 0, in_sec = 0;
-    for (const char *p = ibuf; *p; ) {
-        size_t L = strcspn(p, "\r\n");
-        const char *s = p;
-        while (L > 0 && (*s == ' ' || *s == '\t')) { s++; L--; }
-        while (L > 0 && (s[L - 1] == ' ' || s[L - 1] == '\t')) L--;
-        if (L > 0 && *s != ';' && *s != '#') {
-            if (*s == '[') {
-                in_sec = (L == hlen && memcmp(s, hdr, hlen) == 0);
-                if (in_sec) found_sec = 1;
-            } else if (in_sec) {
-                char line[160];
-                size_t cl = L < sizeof(line) - 1 ? L : sizeof(line) - 1;
-                memcpy(line, s, cl);
-                line[cl] = 0;
-                if (strstr(line, "vcfg_classic") || strstr(line, "vcfg_alt")) has_classic = 1;
+    int in_sec = 0, has_vcfg_new = 0, has_classic = 0;
+    char chunk[4096], line[256];
+    size_t llen = 0;
+    for (;;) {
+        long n = (long)sceKernelRead(fd, chunk, sizeof(chunk));
+        int eof = (n <= 0);
+        size_t lim = eof ? 1u : (size_t)n;
+        for (size_t i = 0; i < lim; i++) {
+            char ch = eof ? '\n' : chunk[i];
+            if (ch == '\r' || ch == '\n') {
+                const char *s = line;
+                size_t L = llen;
+                while (L > 0 && (*s == ' ' || *s == '\t')) { s++; L--; }
+                while (L > 0 && (s[L - 1] == ' ' || s[L - 1] == '\t')) L--;
+                if (L > 0 && *s != ';' && *s != '#') {
+                    if (*s == '[') {
+                        in_sec = (L == hlen && memcmp(s, hdr, hlen) == 0);
+                    } else if (in_sec) {
+                        line[llen < sizeof(line) - 1 ? llen : sizeof(line) - 1] = 0;
+                        if (strstr(s, "vcfg_classic") || strstr(s, "vcfg_alt")) has_classic = 1;
+                        else if (strstr(s, "vcfg")) has_vcfg_new = 1;
+                    }
+                }
+                llen = 0;
+            } else if (llen + 1u < sizeof(line)) {
+                line[llen++] = ch;
             }
         }
-        p += strcspn(p, "\r\n");
-        while (*p == '\r' || *p == '\n') p++;
+        if (eof) break;
     }
-    return found_sec && !has_classic;
+    sceKernelClose(fd);
+    return has_vcfg_new && !has_classic;
 }
 
 s32 attr_public plugin_load(s32 argc, const char *argv[])
@@ -8279,16 +8371,23 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         klog("[bb_probe] inert: process title_id='%s' is not a CUSA game -> skipping hooks and allocations\n", g_title_id);
         return 0;
     }
-    if (ini_skips_classic_default(g_title_id)) {
-        klog("[bb_probe] inert: plugins.ini [%s] overrides [default] without classic engine -> skipping\n", g_title_id);
+    if (vcfg_is_turned_off()) {
+        klog("[bb_probe] inert: " LOG_DIR "/vcfg_off present for '%s' -> skipping hooks\n", g_title_id);
         return 0;
     }
-    {
-        const uint8_t *fp = (const uint8_t *)(uintptr_t)sceGnmSubmitAndFlipCommandBuffersForWorkload;
-        if (fp && (fp[0] == 0xE9u || (fp[0] == 0xFFu && fp[1] == 0x25u))) {
-            klog("[bb_probe] inert: SubmitAndFlip already hooked in title '%s' -> skipping duplicate load\n", g_title_id);
-            return 0;
-        }
+    if (!vcfg_required_syms_ok()) {
+        klog("[bb_probe] inert: required Gnm/VideoOut symbols unreadable in '%s' -> skipping hooks\n", g_title_id);
+        return 0;
+    }
+    if (vcfg_other_module_loaded((uintptr_t)&plugin_load) ||
+        vcfg_fn_already_hooked((const void *)(uintptr_t)sceGnmSubmitAndFlipCommandBuffersForWorkload) ||
+        vcfg_fn_already_hooked((const void *)(uintptr_t)sceGnmSubmitAndFlipCommandBuffers)) {
+        klog("[bb_probe] inert: VCFG already active in '%s' -> skipping duplicate load\n", g_title_id);
+        return 0;
+    }
+    if (ini_overrides_with_new_engine(g_title_id)) {
+        klog("[bb_probe] inert: plugins.ini [%s] selects non-classic VCFG engine -> skipping\n", g_title_id);
+        return 0;
     }
     g_is_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_t_is_neo = (uint32_t)g_is_neo;
@@ -8446,14 +8545,15 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         if (g_canvas_mode) {
             g_safe = 1;
             g_vq_on = 0;
-            // canvas_10bit (canvas_live.h): may the canvas run on a 2_10_10_10 scanout? Decided once here.
+            // canvas_10bit (canvas_live.h): may the canvas run on a 2_10_10_10 scanout? Decided once here (raw kernel IO: stdio inside plugin_load can fault).
             char txt[256] = {0};
-            FILE *tf = fopen(CV_10BIT_FILE, "r");
-            int have_tf = tf != NULL;
-            if (tf) {
-                size_t at = 0;
-                while (at + 1u < sizeof(txt) && fgets(txt + at, (int)(sizeof(txt) - at), tf)) at = strlen(txt);
-                fclose(tf);
+            int tfd = sceKernelOpen(CV_10BIT_FILE, 0, 0);
+            int have_tf = tfd >= 0;
+            if (tfd >= 0) {
+                long tn = (long)sceKernelRead(tfd, txt, sizeof(txt) - 1u);
+                sceKernelClose(tfd);
+                if (tn < 0) tn = 0;
+                txt[tn] = 0;
             }
             g_cv_10bit = cv_10bit_decide(have_tf ? txt : NULL, g_title_id);
             STAGE("canvas: 2_10_10_10 scanout %s for %s (%s)", g_cv_10bit ? "allowed" : "not allowed", g_title_id,
@@ -8594,6 +8694,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     HOOK32(sceVideoOutRegisterBuffers);
     HOOK32(sceVideoOutSetFlipRate);
     HOOK32(sceVideoOutSubmitFlip);
+    g_hooks_installed = 1;
     STAGE("hooks installed");
     {
         int ff = file_flags();
@@ -8610,7 +8711,8 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
 s32 attr_public plugin_unload(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
-    if (!g_is_game_proc) return 0;
+    if (!g_is_game_proc || !g_hooks_installed) return 0;
+    g_hooks_installed = 0;
 #if VCFG_BENCH
     if (!g_bench_enabled) return 0;  // bootstrap may have returned without installing hooks
 #endif

@@ -1234,21 +1234,28 @@ static void do_apply_advice(App *a)
     addlog(a, a->status);
 }
 
-// ---- plugins.ini: point our titles at our files; keep foreign lines; [default] loads classic across any title ----
-// Verified titles always get their plugin. Experimental titles are enabled by default; when switched off in the UI,
-// an empty [CUSAxxxxx] section overrides [default] (and classic plugin_load also checks plugins.ini).
-typedef struct { char id[12]; const char *prx; int keep_empty; } Map;
+// ---- plugins.ini: point each installed/verified CUSAxxxxx at its own section; never use [default]; keep foreign lines ----
+// GoldHEN loads [default] into EVERY launched process AND in addition to [CUSAxxxxx] (causing double PRX loads / non-game crashes).
+// Instead, VCFG maps every verified + installed CUSAxxxxx title explicitly and strips any stale VCFG entry from [default].
+static int is_cusa_id(const char *s)
+{
+    if (!s || strncmp(s, "CUSA", 4) != 0 || s[9] != 0) return 0;
+    for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+typedef struct { char id[12]; const char *prx; } Map;
 static Map g_map[MAPMAX]; static int g_nmap;
 static void build_map(const App *a)
 {
     g_nmap = 0;
-    for (int t = 0; t < NSUP; t++) {
+    for (int t = 0; t < NSUP && g_nmap < MAPMAX; t++) {
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx; m->keep_empty = 1;
+        m->prx = (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
         const char *id = k_vcfg_title_aliases[ai].id;
+        if (!is_cusa_id(id)) continue;
         const Supported *sup = sup_for_title(id);
         if (!sup) continue;
         int dup = 0;
@@ -1257,21 +1264,30 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx; m->keep_empty = 1;
+        m->prx = (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
-        const Game *g = &a->games[i]; if (!g->experimental) continue;
+        const Game *g = &a->games[i];
+        if (!is_cusa_id(g->id)) continue;
         int dup = 0;
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = g->s.fg ? prx_of(game_engine(g)) : NULL; m->keep_empty = !g->s.fg;
+        m->prx = (!g->testing && g->s.fg) ? prx_of(game_engine(g)) : NULL;
     }
 }
 static int ours(const char *l) { return strstr(l, PLUG "vcfg") || strstr(l, PLUG "bb_probe"); }
 static int map_of(const char *hdr)
 {
-    for (int t = 0; t < g_nmap; t++) { char h[24]; snprintf(h, sizeof(h), "[%s]", g_map[t].id); if (!strncmp(hdr, h, strlen(h))) return t; }
+    for (int t = 0; t < g_nmap; t++) {
+        char h[24]; snprintf(h, sizeof(h), "[%s]", g_map[t].id);
+        size_t hl = strlen(h);
+        if (!strncmp(hdr, h, hl)) {
+            const char *r = hdr + hl;
+            while (*r == ' ' || *r == '\t') r++;
+            if (!*r || *r == ';' || *r == '#') return t;
+        }
+    }
     return -1;
 }
 typedef struct { char *o; size_t n, cap; int bad; } Out;
@@ -1291,8 +1307,8 @@ static void emit(Out *w, const char *s)
 }
 static void emit_new(Out *w, int t)
 {
-    char b[128]; if (!g_map[t].prx && !g_map[t].keep_empty) return;
-    if (g_map[t].prx) snprintf(b, sizeof(b), "[%s]\n" PLUG "%s\n", g_map[t].id, g_map[t].prx); else snprintf(b, sizeof(b), "[%s]\n", g_map[t].id);
+    char b[128]; if (!g_map[t].prx) return;
+    snprintf(b, sizeof(b), "[%s]\n" PLUG "%s\n", g_map[t].id, g_map[t].prx);
     emit(w, b);
 }
 typedef struct { char hdr[512]; char body[8192]; size_t bn; int have, cur, is_def, had_ours; } Section;
@@ -1300,18 +1316,17 @@ static void sec_add(Section *s, const char *line)
 {
     size_t l = strlen(line); if (s->bn + l + 1 < sizeof(s->body)) { memcpy(s->body + s->bn, line, l); s->bn += l; s->body[s->bn++] = '\n'; }
 }
-// Writes the buffered section: header + kept lines (+ our line); dropped when it ended up empty and may go.
-static void sec_flush(Out *w, Section *s, int install, int *done, int *def_written)
+// Writes the buffered section: header + kept foreign lines (+ our line for enabled CUSAxxxxx); drops empty VCFG sections and stale [default].
+static void sec_flush(Out *w, Section *s, int install, int *done)
 {
     if (s->have) {
         if (s->is_def) {
-            if (install && !*def_written) { sec_add(s, PLUG "vcfg_classic51.prx"); *def_written = 1; }
-            int drop_empty = (!install && s->had_ours) || (install && *def_written && s->bn == 0);
+            int drop_empty = s->had_ours;
             if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
         } else {
-            int dup = s->cur >= 0 && done[s->cur];   // already written before [default]
+            int dup = s->cur >= 0 && done[s->cur];
             if (s->cur >= 0 && install && g_map[s->cur].prx && !dup) { char b[96]; snprintf(b, sizeof(b), PLUG "%s", g_map[s->cur].prx); sec_add(s, b); }
-            int drop_empty = (s->cur >= 0) ? (!install || dup || !g_map[s->cur].keep_empty) : s->had_ours;
+            int drop_empty = (s->cur >= 0) ? 1 : s->had_ours;
             if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
             if (s->cur >= 0) done[s->cur] = 1;
         }
@@ -1323,14 +1338,14 @@ static char *ini_update(const char *old, int install, size_t *outn)
     size_t cap = strlen(old) + (size_t)MAPMAX * 96 + 65536;
     Out w = { malloc(cap), 0, cap, 0 }; if (!w.o) return NULL;
     static Section sec; memset(&sec, 0, sizeof(sec)); sec.cur = -1;
-    static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0, def_written = 0; char line[512];
+    static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0; char line[512];
     for (const char *p = old; *p; ) {
         size_t L = strcspn(p, "\r\n"); if (L >= sizeof(line)) L = sizeof(line) - 1;
         memcpy(line, p, L); line[L] = 0; p += strcspn(p, "\r\n"); while (*p == '\r' || *p == '\n') p++;
         char *s = line; while (*s == ' ' || *s == '\t') s++;
         if (!*s) continue;
         if (*s == '[') {
-            sec_flush(&w, &sec, install, done, &def_written);
+            sec_flush(&w, &sec, install, done);
             int is_def = !strncmp(s, "[default]", 9);
             if (install && is_def && !defaults_seen) {
                 defaults_seen = 1;
@@ -1343,10 +1358,9 @@ static char *ini_update(const char *old, int install, size_t *outn)
         if (!sec.have) { emit(&w, line); emit(&w, "\n"); continue; }
         sec_add(&sec, line);
     }
-    sec_flush(&w, &sec, install, done, &def_written);
+    sec_flush(&w, &sec, install, done);
     if (install) {
         for (int t = 0; t < g_nmap; t++) if (!done[t]) emit_new(&w, t);
-        if (!def_written) emit(&w, "[default]\n" PLUG "vcfg_classic51.prx\n");
     }
     if (w.bad) { free(w.o); return NULL; }
     w.o[w.n] = 0; *outn = w.n; return w.o;
@@ -1356,14 +1370,21 @@ static void addlog(App *a, const char *msg)
     if (a->nlog == 6) { memmove(a->log[0], a->log[1], sizeof(a->log[0]) * 5); a->nlog = 5; }
     snprintf(a->log[a->nlog++], sizeof(a->log[0]), "%s", msg); vlog("%s\n", msg);
 }
-static int ini_has_default_classic(const char *ini)
+static int ini_has_ours_in_default(const char *ini)
 {
     if (!ini) return 0;
-    const char *d = strstr(ini, "[default]");
-    if (!d) return 0;
-    const char *next = strchr(d + 9, '[');
-    const char *hit = strstr(d + 9, PLUG "vcfg_classic51.prx");
-    return hit && (!next || hit < next);
+    int in_def = 0;
+    for (const char *p = ini; *p; ) {
+        size_t L = strcspn(p, "\r\n");
+        char line[256];
+        size_t cl = L < sizeof(line) - 1 ? L : sizeof(line) - 1;
+        memcpy(line, p, cl); line[cl] = 0;
+        const char *s = line; while (*s == ' ' || *s == '\t') s++;
+        if (*s == '[') in_def = !strncmp(s, "[default]", 9);
+        else if (in_def && *s && *s != ';' && *s != '#' && ours(s)) return 1;
+        p += L; while (*p == '\r' || *p == '\n') p++;
+    }
+    return 0;
 }
 static int plugin_state(void)
 {
@@ -1377,7 +1398,7 @@ static int plugin_state(void)
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
-    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !ini_has_default_classic((char *)ini))) st = 2;
+    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !strstr((char *)ini, PLUG "vcfg_classic51.prx") || ini_has_ours_in_default((char *)ini))) st = 2;
     free(ini);
     return st;
 }
@@ -1539,6 +1560,7 @@ static uint64_t exp_sig(const App *a)
 {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < a->ngames; i++) {
+        for (const char *c = a->games[i].id; *c; c++) { h ^= (uint64_t)(unsigned char)*c; h *= 1099511628211ull; }
         h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
         h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
     }
@@ -2535,16 +2557,20 @@ int main(void)
         load_meta(g);
         if (!g->installed) a->ngames--;
     }
-    // Every other installed game is listed as experimental (switched off until the user turns it on).
-    for (int r = 0; r < NROOT; r++) {
-    char ap[48]; snprintf(ap, sizeof(ap), "%s/user/app", k_roots[r]);
+    // Every installed CUSAxxxxx game (internal, external HDD, or disc appmeta) is discovered and mapped explicitly by section.
+    static const char *const k_extra_meta[] = { "/user/appmeta", "/user/appmeta/external" };
+    for (int r = 0; r < NROOT + 2; r++) {
+    char ap[64];
+    if (r < NROOT) snprintf(ap, sizeof(ap), "%s/user/app", k_roots[r]);
+    else snprintf(ap, sizeof(ap), "%s", k_extra_meta[r - NROOT]);
     DIR *dir = opendir(ap);
-    ScanRoot *sr = &g_scan[r];
+    ScanRoot dummy_sr; memset(&dummy_sr, 0, sizeof(dummy_sr));
+    ScanRoot *sr = (r < NROOT) ? &g_scan[r] : &dummy_sr;
     if (dir) {
         struct dirent *e;
         sr->listed = 1;
         while ((e = readdir(dir))) {
-            if (strncmp(e->d_name, "CUSA", 4) || strlen(e->d_name) != 9) continue;
+            if (!is_cusa_id(e->d_name)) continue;
             sr->found++;
             int known = 0; for (int i = 0; i < a->ngames; i++) if (!strcmp(a->games[i].id, e->d_name)) known = 1;
             if (known) { sr->known++; continue; }
