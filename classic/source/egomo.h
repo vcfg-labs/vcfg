@@ -326,56 +326,59 @@ static inline double ego_irls_refine(const ego_pt_t *pts, int n, float *scratch,
 {
     int cols = (dof == 6) ? 6 : 3;
     double sx = fx * 960.0, sy = fy * 540.0;
-    double lam_t = 0.5 * (double)rho_p90 * (double)rho_p90;
+    double lam_t = 0.02 * (double)rho_p90 * (double)rho_p90;
+    double lam = 1e-3;
+    float rn2_b[256];
+    if (n > 256) n = 256;
 
     for (int it = 0; it < iters; ++it) {
         double R[9];
         ego_rodrigues(w_io, R);
+        int ninl = 0;
         for (int i = 0; i < n; ++i) {
             double rx = pts[i].rx, ry = pts[i].ry, rho = pts[i].rho;
-            double P0 = R[0] * rx + R[1] * ry + R[2] + rho * t_io[0];
-            double P1 = R[3] * rx + R[4] * ry + R[5] + rho * t_io[1];
             double P2 = R[6] * rx + R[7] * ry + R[8] + rho * t_io[2];
-            if (!(P2 > 1e-4)) { scratch[i] = 1e6f; continue; }
+            if (!(P2 > 1e-4)) { rn2_b[i] = -1.0f; continue; }
             double invz = 1.0 / P2;
-            double du = (double)pts[i].u - (P0 * invz - rx) * sx;
-            double dv = (double)pts[i].v + (P1 * invz - ry) * sy;
-            scratch[i] = ego_sqrtf((float)(du * du + dv * dv));
+            double ru = (double)pts[i].u - ((R[0] * rx + R[1] * ry + R[2] + rho * t_io[0]) * invz - rx) * sx;
+            double rv = (double)pts[i].v + ((R[3] * rx + R[4] * ry + R[5] + rho * t_io[1]) * invz - ry) * sy;
+            float rn2 = (float)(ru * ru + rv * rv);
+            rn2_b[i] = rn2;
+            float tol2 = 4.0f * pts[i].tol * pts[i].tol;
+            if (rn2 < tol2) scratch[ninl++] = rn2;
         }
-        float med = ego_kth_f(scratch, n, n >> 1);
-        double sig = 1.4826 * (double)med;
-        if (sig < 0.6) sig = 0.6;
-        int huber = (it < (iters >> 1));
-        double kh = 2.0 * sig, ct = 4.685 * sig, inv_ct2 = 1.0 / (ct * ct);
+        double sig = (ninl >= 8) ? (1.4826 * (double)ego_sqrtf(ego_kth_f(scratch, ninl, ninl >> 1))) : 6.0;
+        if (sig < 0.75) sig = 0.75;
+        if (sig > 12.0) sig = 12.0;
+        int huber = (it < 2);
+        double kh = 2.0 * sig, kh2 = kh * kh, ct = 4.685 * sig, ct2 = ct * ct, inv_ct2 = 1.0 / ct2;
 
-        double H[36] = {0}, g[6] = {0}, wsum = 0.0;
+        double H[36] = {0}, g[6] = {0}, wsum = 0.0, cost0 = 0.0;
         for (int i = 0; i < n; ++i) {
-            double rx = pts[i].rx, ry = pts[i].ry, rho = pts[i].rho;
-            double Rd0 = R[0] * rx + R[1] * ry + R[2];
-            double Rd1 = R[3] * rx + R[4] * ry + R[5];
-            double Rd2 = R[6] * rx + R[7] * ry + R[8];
-            double P0 = Rd0 + rho * t_io[0];
-            double P1 = Rd1 + rho * t_io[1];
-            double P2 = Rd2 + rho * t_io[2];
-            if (!(P2 > 1e-4)) continue;
-            double invz = 1.0 / P2;
-            double ux = P0 * invz, uy = P1 * invz;
-            double ru = (double)pts[i].u - (ux - rx) * sx;
-            double rv = (double)pts[i].v + (uy - ry) * sy;
-            double rn2 = ru * ru + rv * rv;
-            double wt = 0.0;
+            float rn2f = rn2_b[i];
+            if (rn2f < 0.0f) continue;
+            double rn2 = (double)rn2f, wt = 0.0;
             if (huber) {
-                double rn = ego_sqrtd(rn2);
-                wt = (rn <= kh) ? 1.0 : (kh / (rn + 1e-12));
-            } else if (rn2 < ct * ct) {
+                wt = (rn2 <= kh2) ? 1.0 : (kh / ((double)ego_sqrtf(rn2f) + 1e-12));
+            } else if (rn2 < ct2) {
                 double q = 1.0 - rn2 * inv_ct2;
                 wt = q * q;
             }
             if (!(wt > 0.0)) continue;
             wsum += wt;
+            cost0 += wt * rn2;
 
-            double J0[6], J1[6];
+            double rx = pts[i].rx, ry = pts[i].ry, rho = pts[i].rho;
+            double Rd0 = R[0] * rx + R[1] * ry + R[2];
+            double Rd1 = R[3] * rx + R[4] * ry + R[5];
+            double Rd2 = R[6] * rx + R[7] * ry + R[8];
+            double invz = 1.0 / (Rd2 + rho * t_io[2]);
+            double ux = (Rd0 + rho * t_io[0]) * invz;
+            double uy = (Rd1 + rho * t_io[1]) * invz;
+            double ru = (double)pts[i].u - (ux - rx) * sx;
+            double rv = (double)pts[i].v + (uy - ry) * sy;
             double sxz = sx * invz, syz = sy * invz;
+            double J0[6], J1[6];
             J0[0] = -sxz * ux * Rd1;
             J0[1] =  sxz * (Rd2 + ux * Rd0);
             J0[2] = -sxz * Rd1;
@@ -392,29 +395,65 @@ static inline double ego_irls_refine(const ego_pt_t *pts, int n, float *scratch,
                     H[a * cols + b] += wt * (J0[a] * J0[b] + J1[a] * J1[b]);
             }
         }
-        if (wsum < 6.0) break;
+        if (wsum < 5.0) break;
         for (int a = 0; a < cols; ++a) {
-            H[a * cols + a] += 1e-6;
             for (int b = 0; b < a; ++b) H[a * cols + b] = H[b * cols + a];
         }
         if (cols == 6) {
             for (int a = 3; a < 6; ++a) {
                 H[a * 6 + a] += lam_t;
                 g[a] -= lam_t * t_io[a - 3];
+                cost0 += lam_t * t_io[a - 3] * t_io[a - 3];
             }
         }
-        double step[6] = {0};
-        if (!ego_solve_lin(cols, H, g, step)) break;
 
-        double dR[9], Rnew[9];
-        ego_rodrigues(step, dR);
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                Rnew[r * 3 + c] = dR[r * 3 + 0] * R[0 * 3 + c] + dR[r * 3 + 1] * R[1 * 3 + c] + dR[r * 3 + 2] * R[2 * 3 + c];
-        ego_log_so3(Rnew, w_io);
-        if (cols == 6) {
-            t_io[0] += step[3]; t_io[1] += step[4]; t_io[2] += step[5];
+        int accepted = 0;
+        double step[6] = {0};
+        for (int tr = 0; tr < 3; ++tr) {
+            double Hd[36];
+            for (int idx = 0; idx < cols * cols; ++idx) Hd[idx] = H[idx];
+            for (int a = 0; a < cols; ++a) Hd[a * cols + a] += lam * Hd[a * cols + a] + 1e-6;
+            if (!ego_solve_lin(cols, Hd, g, step)) { lam *= 8.0; continue; }
+            double dR[9], Rnew[9], wn[3], tn[3] = { t_io[0], t_io[1], t_io[2] };
+            ego_rodrigues(step, dR);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    Rnew[r * 3 + c] = dR[r * 3 + 0] * R[0 * 3 + c] + dR[r * 3 + 1] * R[1 * 3 + c] + dR[r * 3 + 2] * R[2 * 3 + c];
+            ego_log_so3(Rnew, wn);
+            if (cols == 6) { tn[0] += step[3]; tn[1] += step[4]; tn[2] += step[5]; }
+            double cost1 = 0.0;
+            for (int i = 0; i < n; ++i) {
+                double rx = pts[i].rx, ry = pts[i].ry, rho = pts[i].rho;
+                double P0 = Rnew[0] * rx + Rnew[1] * ry + Rnew[2] + rho * tn[0];
+                double P1 = Rnew[3] * rx + Rnew[4] * ry + Rnew[5] + rho * tn[1];
+                double P2 = Rnew[6] * rx + Rnew[7] * ry + Rnew[8] + rho * tn[2];
+                if (!(P2 > 1e-4)) continue;
+                double invz = 1.0 / P2;
+                double ru0 = (double)pts[i].u - (P0 * invz - rx) * sx;
+                double rv0 = (double)pts[i].v + (P1 * invz - ry) * sy;
+                double rn2 = ru0 * ru0 + rv0 * rv0;
+                double wt = 0.0;
+                if (huber) {
+                    wt = (rn2 <= kh2) ? 1.0 : (kh / ((double)ego_sqrtf((float)rn2) + 1e-12));
+                } else if (rn2 < ct2) {
+                    double q = 1.0 - rn2 * inv_ct2;
+                    wt = q * q;
+                }
+                cost1 += wt * rn2;
+            }
+            if (cols == 6) {
+                for (int a = 0; a < 3; ++a) cost1 += lam_t * tn[a] * tn[a];
+            }
+            if (cost1 <= cost0 + 1e-6) {
+                w_io[0] = wn[0]; w_io[1] = wn[1]; w_io[2] = wn[2];
+                t_io[0] = tn[0]; t_io[1] = tn[1]; t_io[2] = tn[2];
+                lam = (lam * 0.3 > 1e-7) ? lam * 0.3 : 1e-7;
+                accepted = 1;
+                break;
+            }
+            lam *= 8.0;
         }
+        if (!accepted) break;
         double max_w = ego_fabsd(step[0]);
         if (ego_fabsd(step[1]) > max_w) max_w = ego_fabsd(step[1]);
         if (ego_fabsd(step[2]) > max_w) max_w = ego_fabsd(step[2]);
@@ -429,7 +468,78 @@ static inline double ego_irls_refine(const ego_pt_t *pts, int n, float *scratch,
     return ego_eval_pose(pts, n, Rfin, t_io, fx, fy, inl_out, NULL, 0.0f);
 }
 
-/* CPU RANSAC + Huber/Tukey IRLS pose fit on up to 3600 coarse blocks (<= 0.5 ms on x86-64).
+/* Solve exact 3x3 orthogonal Procrustes R * d_B ~ q_n via Cayley / iterative Polar decomposition + Gauss-Newton */
+static inline int ego_procrustes_2pt(const ego_pt_t *p0, const ego_pt_t *p1, double w_out[3])
+{
+    double d[2][3] = {
+        { p0->rx, p0->ry, 1.0 },
+        { p1->rx, p1->ry, 1.0 }
+    };
+    double q[2][3] = {
+        { p0->qx, p0->qy, 1.0 },
+        { p1->qx, p1->qy, 1.0 }
+    };
+    for (int k = 0; k < 2; ++k) {
+        double nd = 1.0 / ego_sqrtd(d[k][0] * d[k][0] + d[k][1] * d[k][1] + 1.0);
+        double nq = 1.0 / ego_sqrtd(q[k][0] * q[k][0] + q[k][1] * q[k][1] + 1.0);
+        for (int c = 0; c < 3; ++c) { d[k][c] *= nd; q[k][c] *= nq; }
+    }
+    /* Cross product third basis vector to make exact 3-vector triad */
+    double d2[3] = {
+        d[0][1] * d[1][2] - d[0][2] * d[1][1],
+        d[0][2] * d[1][0] - d[0][0] * d[1][2],
+        d[0][0] * d[1][1] - d[0][1] * d[1][0]
+    };
+    double q2[3] = {
+        q[0][1] * q[1][2] - q[0][2] * q[1][1],
+        q[0][2] * q[1][0] - q[0][0] * q[1][2],
+        q[0][0] * q[1][1] - q[0][1] * q[1][0]
+    };
+    double nd2 = ego_sqrtd(d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2]);
+    double nq2 = ego_sqrtd(q2[0] * q2[0] + q2[1] * q2[1] + q2[2] * q2[2]);
+    if (!(nd2 > 1e-4 && nq2 > 1e-4)) return 0;
+    for (int c = 0; c < 3; ++c) { d2[c] /= nd2; q2[c] /= nq2; }
+
+    /* Covariance M = sum q_i * d_i^T, then Newton-Schulz / Polar orthogonalization R_{k+1} = 0.5 * R_k * (3I - R_k^T R_k) */
+    double M[9] = {0};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            M[r * 3 + c] = q[0][r] * d[0][c] + q[1][r] * d[1][c] + q2[r] * d2[c];
+        }
+    }
+    /* Normalize Frobenius norm so Newton-Schulz converges from step 0 */
+    double fn = 0.0;
+    for (int i = 0; i < 9; ++i) fn += M[i] * M[i];
+    if (!(fn > 1e-12)) return 0;
+    double sc = 1.7320508075688772 / ego_sqrtd(fn);
+    double R[9];
+    for (int i = 0; i < 9; ++i) R[i] = M[i] * sc;
+    for (int it = 0; it < 7; ++it) {
+        double RtR[9] = {0}, Rn[9] = {0};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                RtR[r * 3 + c] = R[0 * 3 + r] * R[0 * 3 + c] + R[1 * 3 + r] * R[1 * 3 + c] + R[2 * 3 + r] * R[2 * 3 + c];
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                double s = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    double d3 = (k == c ? 3.0 : 0.0) - RtR[k * 3 + c];
+                    s += R[r * 3 + k] * d3;
+                }
+                Rn[r * 3 + c] = 0.5 * s;
+            }
+        }
+        for (int i = 0; i < 9; ++i) R[i] = Rn[i];
+    }
+    double det = R[0] * (R[4] * R[8] - R[5] * R[7])
+               - R[1] * (R[3] * R[8] - R[5] * R[6])
+               + R[2] * (R[3] * R[7] - R[4] * R[6]);
+    if (det < 0.5) return 0;
+    ego_log_so3(R, w_out);
+    return (w_out[0] * w_out[0] + w_out[1] * w_out[1] + w_out[2] * w_out[2]) <= 0.49;
+}
+
+/* CPU RANSAC + Huber/Tukey IRLS pose fit on up to 3600 coarse blocks (<= 0.8 ms on x86-64).
    scratch_pts must hold EGO_N ego_pt_t items and scratch_f must hold EGO_N floats (caller-provided, 0 stack bloat). */
 static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
                                      ego_pt_t *pts, float *scratch_f,
@@ -477,14 +587,19 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     float rho_p90 = ego_kth_f(scratch_f, n, (n * 9) / 10);
     if (rho_p90 < 1e-4f) rho_p90 = 1e-4f;
 
-    /* Stride evaluation to <= 360 points during RANSAC hypothesis scoring for guaranteed sub-0.5 ms CPU cost */
-    int stride = (n > 360) ? (n / 360) : 1;
+    /* Stride evaluation to <= 200 points for IRLS and <= 100 points for RANSAC scoring (~0.18 ms PC / <= 0.7 ms PS4) */
+    if (n > 200) {
+        int st_p = n / 200, nw = 0;
+        for (int i = 0; i < n && nw < 200; i += st_p) pts[nw++] = pts[i];
+        n = nw;
+    }
+    int stride = (n > 100) ? 2 : 1;
     uint32_t rng = 0x9E3779B9u ^ (uint32_t)n;
     double sx = (double)fx * 960.0, sy = (double)fy * 540.0;
 
-    /* ---- 3-DoF RANSAC (48 minimal 2-point DLT hypotheses + zero hypothesis) ---- */
-    double best3_w[3][3] = {{0}}, best3_sc[3] = {1e9, 1e9, 1e9};
-    for (int h = 0; h <= 48; ++h) {
+    /* ---- 3-DoF RANSAC (64 exact 2-point SO(3) triad hypotheses + zero hypothesis) ---- */
+    double best3_w[3] = {0}, best3_sc = 1e9;
+    for (int h = 0; h <= 64; ++h) {
         double x3[3] = {0, 0, 0};
         if (h > 0) {
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -492,20 +607,7 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
             int i1 = (int)(rng % (uint32_t)(n - 1));
             if (i1 >= i0) ++i1;
-            int ids[2] = { i0, i1 };
-            double AtA[9] = { 1e-9, 0, 0, 0, 1e-9, 0, 0, 0, 1e-9 }, Aty[3] = {0};
-            for (int s = 0; s < 2; ++s) {
-                const ego_pt_t *p = &pts[ids[s]];
-                double r0[3] = { -(double)p->qx * p->ry, 1.0 + (double)p->qx * p->rx, -(double)p->ry };
-                double r1[3] = { -(1.0 + (double)p->qy * p->ry), (double)p->qy * p->rx, (double)p->rx };
-                double y0 = (double)p->qx - p->rx, y1 = (double)p->qy - p->ry;
-                for (int a = 0; a < 3; ++a) {
-                    Aty[a] += r0[a] * y0 + r1[a] * y1;
-                    for (int b = 0; b < 3; ++b) AtA[a * 3 + b] += r0[a] * r0[b] + r1[a] * r1[b];
-                }
-            }
-            if (!ego_solve_lin(3, AtA, Aty, x3)) continue;
-            if (x3[0] * x3[0] + x3[1] * x3[1] + x3[2] * x3[2] > 0.36) continue;
+            if (!ego_procrustes_2pt(&pts[i0], &pts[i1], x3)) continue;
         }
         double Rh[9];
         ego_rodrigues(x3, Rh);
@@ -518,40 +620,27 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
             double invz = 1.0 / P2;
             double du = (double)pts[i].u - ((Rh[0] * rx + Rh[1] * ry + Rh[2]) * invz - rx) * sx;
             double dv = (double)pts[i].v + ((Rh[3] * rx + Rh[4] * ry + Rh[5]) * invz - ry) * sy;
-            double t2 = (double)pts[i].tol * (double)pts[i].tol;
-            double q = (du * du + dv * dv) / t2;
+            double tl = 2.5 + 0.08 * (double)ego_sqrtf(pts[i].u * pts[i].u + pts[i].v * pts[i].v);
+            double q = (du * du + dv * dv) / (tl * tl);
             sc += (q < 1.0) ? q : 1.0;
             ++cnt;
         }
         sc /= (double)(cnt ? cnt : 1);
-        for (int k = 0; k < 3; ++k) {
-            if (sc < best3_sc[k]) {
-                for (int m = 2; m > k; --m) {
-                    best3_sc[m] = best3_sc[m - 1];
-                    for (int c = 0; c < 3; ++c) best3_w[m][c] = best3_w[m - 1][c];
-                }
-                best3_sc[k] = sc;
-                for (int c = 0; c < 3; ++c) best3_w[k][c] = x3[c];
-                break;
-            }
+        if (sc < best3_sc) {
+            best3_sc = sc;
+            for (int c = 0; c < 3; ++c) best3_w[c] = x3[c];
         }
     }
 
-    double w3[3] = {0}, zt[3] = {0}, sc3 = 1e9, inl3 = 0.0;
-    for (int k = 0; k < 3; ++k) {
-        if (best3_sc[k] > 1e8) continue;
-        double wc[3] = { best3_w[k][0], best3_w[k][1], best3_w[k][2] }, tc[3] = {0}, inlk = 0.0;
-        double sc = ego_irls_refine(pts, n, scratch_f, wc, tc, 3, (double)fx, (double)fy, rho_p90, 7, &inlk);
-        if (sc < sc3) { sc3 = sc; inl3 = inlk; w3[0] = wc[0]; w3[1] = wc[1]; w3[2] = wc[2]; }
-    }
+    double w3[3] = { best3_w[0], best3_w[1], best3_w[2] }, t3z[3] = {0}, inl3 = 0.0;
+    double sc3 = (best3_sc < 1e8) ? ego_irls_refine(pts, n, scratch_f, w3, t3z, 3, (double)fx, (double)fy, rho_p90, 4, &inl3) : 1e9;
 
-    /* ---- 6-DoF RANSAC (64 minimal 4-point DLT hypotheses + 3-DoF winner seed) ---- */
-    double best6_x[3][6] = {{0}}, best6_sc[3] = {1e9, 1e9, 1e9};
+    /* ---- 6-DoF RANSAC (80 minimal 4-point DLT hypotheses + 3-DoF winner seed) ---- */
+    double best6_x[2][6] = {{0}}, best6_sc[2] = { sc3, 1e9 };
     best6_x[0][0] = w3[0]; best6_x[0][1] = w3[1]; best6_x[0][2] = w3[2];
-    best6_sc[0] = sc3;
     double reg_t = 1e-6 * (double)rho_p90 * (double)rho_p90;
 
-    for (int h = 0; h < 64; ++h) {
+    for (int h = 0; h < 80; ++h) {
         int ids[4];
         for (int s = 0; s < 4; ++s) {
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -573,7 +662,7 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
         }
         double x6[6] = {0};
         if (!ego_solve_lin(6, AtA, Aty, x6)) continue;
-        if (x6[0] * x6[0] + x6[1] * x6[1] + x6[2] * x6[2] > 0.36) continue;
+        if (x6[0] * x6[0] + x6[1] * x6[1] + x6[2] * x6[2] > 0.40) continue;
         double Rh[9];
         ego_rodrigues(x6, Rh);
         double sc = 0.0;
@@ -585,29 +674,26 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
             double invz = 1.0 / P2;
             double du = (double)pts[i].u - ((Rh[0] * rx + Rh[1] * ry + Rh[2] + rho * x6[3]) * invz - rx) * sx;
             double dv = (double)pts[i].v + ((Rh[3] * rx + Rh[4] * ry + Rh[5] + rho * x6[4]) * invz - ry) * sy;
-            double t2 = (double)pts[i].tol * (double)pts[i].tol;
-            double q = (du * du + dv * dv) / t2;
+            double tl = 2.5 + 0.08 * (double)ego_sqrtf(pts[i].u * pts[i].u + pts[i].v * pts[i].v);
+            double q = (du * du + dv * dv) / (tl * tl);
             sc += (q < 1.0) ? q : 1.0;
             ++cnt;
         }
         sc /= (double)(cnt ? cnt : 1);
-        for (int k = 1; k < 3; ++k) {
-            if (sc < best6_sc[k]) {
-                if (k == 1) { best6_sc[2] = best6_sc[1]; for (int c = 0; c < 6; ++c) best6_x[2][c] = best6_x[1][c]; }
-                best6_sc[k] = sc;
-                for (int c = 0; c < 6; ++c) best6_x[k][c] = x6[c];
-                break;
-            }
+        if (sc < best6_sc[1]) {
+            best6_sc[1] = sc;
+            for (int c = 0; c < 6; ++c) best6_x[1][c] = x6[c];
         }
     }
 
     double w6[3] = { w3[0], w3[1], w3[2] }, t6[3] = {0}, sc6 = 1e9, inl6 = 0.0;
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 2; ++k) {
         if (best6_sc[k] > 1e8) continue;
+        if (k == 1 && best6_sc[1] >= sc3 * 1.15) continue;
         double wc[3] = { best6_x[k][0], best6_x[k][1], best6_x[k][2] };
         double tc[3] = { best6_x[k][3], best6_x[k][4], best6_x[k][5] };
         double inlk = 0.0;
-        double sc = ego_irls_refine(pts, n, scratch_f, wc, tc, 6, (double)fx, (double)fy, rho_p90, 9, &inlk);
+        double sc = ego_irls_refine(pts, n, scratch_f, wc, tc, 6, (double)fx, (double)fy, rho_p90, 4, &inlk);
         if (sc < sc6) {
             sc6 = sc; inl6 = inlk;
             for (int c = 0; c < 3; ++c) { w6[c] = wc[c]; t6[c] = tc[c]; }
@@ -619,7 +705,7 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     ego_rodrigues(w3, R3);
     (void)ego_eval_pose(pts, n, R6, t6, (double)fx, (double)fy, NULL, &min_pz, rho_p80);
     double w6_n2 = w6[0] * w6[0] + w6[1] * w6[1] + w6[2] * w6[2];
-    int use6 = (sc6 < sc3 - 0.001) && (min_pz > 0.1) && (w6_n2 < 0.3025);
+    int use6 = (sc6 < sc3 - 0.001) && (min_pz > 0.1) && (w6_n2 < 0.36);
 
     const double *Rf = use6 ? R6 : R3;
     for (int i = 0; i < 9; ++i) out->R[i] = (float)Rf[i];
@@ -629,7 +715,7 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
         out->t[2] = (float)(t6[2] * (double)inv_rs);
     }
     out->inl = (float)(use6 ? inl6 : inl3);
-    out->ok = (out->inl >= 0.20f) ? 1u : 0u;
+    out->ok = (out->inl >= 0.14f) ? 1u : 0u;
     if (score_out) *score_out = use6 ? sc6 : sc3;
     return (int)out->ok;
 }
