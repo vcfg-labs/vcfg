@@ -11,7 +11,7 @@ $env:OO_PS4_TOOLCHAIN = $tc; $env:DOTNET_ROLL_FORWARD = 'Major'
 $pkgTool = Join-Path $tc 'bin\windows\PkgTool.Core.exe'
 $out = Join-Path $repo 'build\launcher'; $stage = Join-Path $out 'pkgroot'
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force "$stage\sce_sys\about", "$stage\sce_module", "$stage\plugins", "$stage\assets\fonts" | Out-Null
+New-Item -ItemType Directory -Force "$stage\sce_sys\about", "$stage\sce_module", "$stage\plugins", "$stage\bb_probe", "$stage\assets\fonts" | Out-Null
 function Run($exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "Failed: $exe ($LASTEXITCODE)" } }
 
 # 1. App executable (ui.c / app.c are the same files the PC preview renders).
@@ -35,6 +35,7 @@ if (-not (Test-Path $classic)) { throw "Build the classic engine first (classic/
 Copy-Item $prx "$stage\plugins\vcfg16.prx"
 Copy-Item $classic "$stage\plugins\vcfg_classic51.prx"
 Copy-Item $classic "$stage\plugins\vcfg_alt_16.prx"
+Copy-Item "$PSScriptRoot\assets\bb_probe\*" "$stage\bb_probe\"
 Copy-Item "$PSScriptRoot\assets\fonts\*" "$stage\assets\fonts\"
 
 # 3. System files from the OpenOrbis samples; our own icon.
@@ -58,6 +59,7 @@ foreach ($e in $entries) { Run $pkgTool @('sfo_setentry', $sfo, $e[0], '--type',
 # 5. gp4 project and package.
 $files = @('eboot.bin', 'sce_sys/param.sfo', 'sce_sys/icon0.png', 'sce_sys/about/right.sprx', 'sce_module/libc.prx', 'sce_module/libSceFios2.prx',
     'plugins/vcfg16.prx', 'plugins/vcfg_classic51.prx', 'plugins/vcfg_alt_16.prx')
+$files += Get-ChildItem "$stage\bb_probe" | ForEach-Object { "bb_probe/$($_.Name)" }
 $files += Get-ChildItem "$stage\assets\fonts" | ForEach-Object { "assets/fonts/$($_.Name)" }
 $fileXml = ($files | ForEach-Object { "  <file targ_path=""$_"" orig_path=""$_"" />" }) -join "`n"
 $gp4 = @"
@@ -69,7 +71,7 @@ $gp4 = @"
  <files img_no="0">
 $fileXml
  </files>
- <rootdir><dir targ_name="sce_sys"><dir targ_name="about" /></dir><dir targ_name="sce_module" /><dir targ_name="plugins" /><dir targ_name="assets"><dir targ_name="fonts" /></dir></rootdir>
+ <rootdir><dir targ_name="sce_sys"><dir targ_name="about" /></dir><dir targ_name="sce_module" /><dir targ_name="plugins" /><dir targ_name="bb_probe" /><dir targ_name="assets"><dir targ_name="fonts" /></dir></rootdir>
 </psproject>
 "@
 [IO.File]::WriteAllText("$stage\pkg.gp4", $gp4, [Text.UTF8Encoding]::new($false))

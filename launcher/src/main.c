@@ -104,6 +104,10 @@ static const Supported k_sup[] = {
 };
 #define NSUP (int)(sizeof(k_sup) / sizeof(k_sup[0]))
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
+static const char *const k_bb_kit[] = {
+    "physhm_creator.bin", "physhm_creator.sig", "physhm-d.go",
+    "netpool", "mv_fg", "depth_fg", "hud_CUSA08519", "debug_log"
+};
 // Double-buffered titles that run best with 2-BUFFER present copy + virtual flip queue: AUTO = 2-BUFFER.
 static int auto_2buf(const char *id)
 {
@@ -1378,6 +1382,80 @@ static int do_ini(App *a, int install)
 static int clean_dir(const char *dir, const char *const *prefixes, int np, const char *suffix);
 static uint64_t exp_sig(const App *a);
 static uint64_t g_exp_written;
+static int check_binloader(void)
+{
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9090);
+    if (inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr) != 1) return -1;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+    int rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
+    int ok = 0;
+    if (rc == 0) {
+        ok = 1;
+    } else if (errno == EINPROGRESS) {
+        fd_set wfds; FD_ZERO(&wfds); FD_SET(s, &wfds);
+        struct timeval tv = { 0, 200000 };
+        if (select(s + 1, NULL, &wfds, NULL, &tv) > 0) {
+            int so_err = -1; socklen_t slen = sizeof(so_err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) ok = 1;
+        }
+    }
+    close(s);
+    vlog("binloader 127.0.0.1:9090 -> %s\n", ok ? "open" : "closed");
+    return ok ? 1 : -1;
+}
+static int is_bb_kit_file(const char *name)
+{
+    if (!name || !name[0]) return 0;
+    for (int i = 0; i < (int)(sizeof(k_bb_kit) / sizeof(k_bb_kit[0])); i++)
+        if (!strcmp(name, k_bb_kit[i])) return 1;
+    return 0;
+}
+static void sync_bb_kit(App *a)
+{
+    sceKernelMkdir(CFGDIR, 0777);
+    int copied = 0, kept = 0, failed = 0;
+    for (int i = 0; i < (int)(sizeof(k_bb_kit) / sizeof(k_bb_kit[0])); i++) {
+        char src[96], dst[96], m[96]; size_t n1 = 0, n2 = 0;
+        snprintf(src, sizeof(src), "/app0/bb_probe/%s", k_bb_kit[i]);
+        snprintf(dst, sizeof(dst), CFGDIR "/%s", k_bb_kit[i]);
+        unsigned char *sb = read_all(src, &n1);
+        if (!sb) {
+            snprintf(m, sizeof(m), "MISSING IN PACKAGE: bb_probe/%s", k_bb_kit[i]);
+            addlog(a, m);
+            failed++;
+            continue;
+        }
+        unsigned char *db = read_all(dst, &n2);
+        if (db && n1 == n2 && memcmp(sb, db, n1) == 0) {
+            free(sb); free(db);
+            kept++;
+            continue;
+        }
+        free(db);
+        int rc = write_verified(dst, sb, n1);
+        free(sb);
+        if (rc) {
+            snprintf(m, sizeof(m), "CANNOT WRITE bb_probe/%s", k_bb_kit[i]);
+            addlog(a, m);
+            failed++;
+        } else {
+            copied++;
+        }
+    }
+    if (copied > 0 || failed > 0) {
+        char m[96];
+        snprintf(m, sizeof(m), "BB_PROBE KIT: %d WRITTEN, %d UNCHANGED%s", copied, kept, failed ? ", ERRORS!" : "");
+        addlog(a, m);
+    } else {
+        vlog("bb_probe kit: all %d files up to date\n", kept);
+    }
+}
 static void do_install(App *a)
 {
     set_off(0);
@@ -1393,6 +1471,7 @@ static void do_install(App *a)
         snprintf(m, sizeof(m), rc ? "CANNOT WRITE %s" : "COPIED %s (%zu KB)", k_files[i], n / 1024); addlog(a, m);
         if (rc) return;
     }
+    sync_bb_kit(a);
     // Clear stale self-adapt / safe-watchdog / legacy experiment files from previous plugin versions on install/update:
     static const char *const stale_pfx[] = {
         "adapt-", "safe-", "state-", "vcfg_ver_", "tile_",
@@ -1408,10 +1487,12 @@ static void do_install(App *a)
         a->games[i].buf_sel = BUF_AUTO;
         memset(&a->games[i].dev, 0, sizeof(a->games[i].dev));
     }
+    a->debug_log = file_exists(CFGDIR "/debug_log");
     save_settings(a);
     do_ini(a, 1);
     g_exp_written = exp_sig(a);
     a->plugin_state = plugin_state();
+    a->binloader_state = check_binloader();
 }
 
 // Delete every VCFG file except logs: the plugins.ini mapping, plugin binaries, settings, adapt/safe/tile/markers. The app stays off until Cross.
@@ -1424,6 +1505,14 @@ static int is_vcfg_log_file(const char *name)
     if (!strncmp(name, "trace-", 6) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
     if (!strncmp(name, "crash-", 6) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
     if (!strncmp(name, "voutrace-", 9) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
+    if (!strncmp(name, "netpool-", 8)) return 1;
+    if (!strncmp(name, "classic-", 8)) return 1;
+    if (!strncmp(name, "physhm-creator", 14)) return 1;
+    if (!strncmp(name, "scan-", 5)) return 1;
+    if (!strncmp(name, "gvw-", 4)) return 1;
+    if (!strncmp(name, "gvcache-", 8)) return 1;
+    if (!strncmp(name, "evpack-", 7)) return 1;
+    if (!strncmp(name, "profile-", 8)) return 1;
     if (!strncmp(name, "discovery", 9)) return 1;
     if (!strcmp(name, "telemetry.ini")) return 1;
     return 0;
@@ -1431,6 +1520,7 @@ static int is_vcfg_log_file(const char *name)
 static int clean_dir(const char *dir, const char *const *prefixes, int np, const char *suffix)
 {
     DIR *d = opendir(dir); if (!d) return 0; int n = 0; struct dirent *e;
+    int keep_kit = !strcmp(dir, CFGDIR);
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
         int hit = (np <= 0);
@@ -1438,6 +1528,7 @@ static int clean_dir(const char *dir, const char *const *prefixes, int np, const
         if (hit && suffix) { size_t l = strlen(e->d_name), q = strlen(suffix); if (l < q || strcmp(e->d_name + l - q, suffix)) hit = 0; }
         if (!hit) continue;
         if (is_vcfg_log_file(e->d_name)) continue;
+        if (keep_kit && is_bb_kit_file(e->d_name)) continue;
         char p[192]; snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
         if (remove(p) == 0) {
             n++;
@@ -1464,7 +1555,7 @@ static void do_clean(App *a)
     set_off(1);
     a->turned_off = 1;
     snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
-    a->debug_log = 0;
+    a->debug_log = file_exists(CFGDIR "/debug_log");
     a->defaults = SETTINGS_DEFAULT;
     a->overlay_pos = 4;
     a->overlay_opacity = 80;
@@ -2107,6 +2198,7 @@ int main(void)
     for (int i = 1; i < a->ngames; i++) for (int j = i; j > 0 && RANK(a->games[j]) > RANK(a->games[j - 1]); j--) {
         Game t = a->games[j]; a->games[j] = a->games[j - 1]; a->games[j - 1] = t;
     }
+    sync_bb_kit(a);
     load_settings(a);
     a->debug_log = file_exists(CFGDIR "/debug_log");
     g_exp_written = exp_sig(a);
@@ -2122,6 +2214,7 @@ int main(void)
     } else {
         remap_if_changed(a);
     }
+    a->binloader_state = check_binloader();
     check_auto_send_crashes(a);
 
     if (video_init()) { vlog("video init failed\n"); quit(); }
@@ -2130,12 +2223,17 @@ int main(void)
     vlog("pad=%d uid=%d\n", pad, uid);
 
     uint32_t *back = malloc((size_t)W * H * 4); Canvas c = { back, W, H, W };
-    uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
+    uint32_t prev = 0; uint64_t hold_t = 0, last_t = sceKernelGetProcessTime(); int redraw = 1;
     for (;;) {
         OrbisPadData d; memset(&d, 0, sizeof(d));
         uint32_t btn = (pad >= 0 && scePadReadState(pad, &d) == 0 && d.connected) ? d.buttons : 0;
         uint32_t edge = btn & ~prev;
         uint64_t now = sceKernelGetProcessTime();
+        if (now > last_t && now - last_t > 1000000ULL) {
+            int bl = check_binloader();
+            if (bl != a->binloader_state) { a->binloader_state = bl; redraw = 1; }
+        }
+        last_t = now;
         uint32_t dirs = btn & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT);
         if (edge & dirs) hold_t = now + 380000;
         else if (dirs && now > hold_t) { edge |= dirs; hold_t = now + 110000; }   // key repeat

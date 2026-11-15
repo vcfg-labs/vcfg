@@ -124,6 +124,20 @@ static int draw_header(Canvas *c, App *a)
         fill_round(c, M, by, bw, bh, 10, RED);
         draw_button(c, BTN_CROSS, M + 26, by + bh / 2, 22, YEL);
         draw_text(c, &f->mono, M + 52, by + 28, "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE", CREAM, 1);
+        if (a->binloader_state != 0) {
+            const char *bl = a->binloader_state > 0 ? "BinLoader: включён" : "BinLoader: ВЫКЛЮЧЕН — включите в настройках GoldHEN";
+            int blw = text_width(&f->mono, bl, 1);
+            draw_text(c, &f->mono, M + bw - 20 - blw, by + 28, bl, a->binloader_state > 0 ? CREAM : YEL, 1);
+        }
+    } else if (a->binloader_state != 0) {
+        int by = bottom + 8, bh = 40, bw = c->w - 2 * M;
+        if (a->binloader_state < 0) {
+            fill_round(c, M, by, bw, bh, 10, RED);
+            draw_text(c, &f->mono, M + 24, by + 28, "BinLoader: ВЫКЛЮЧЕН — включите в настройках GoldHEN", CREAM, 1);
+        } else {
+            fill_round(c, M, by, bw, bh, 10, BLUE);
+            draw_text(c, &f->mono, M + 24, by + 28, "BinLoader: включён", INK, 1);
+        }
     }
     return bottom;
 }

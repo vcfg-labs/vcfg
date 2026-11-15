@@ -132,6 +132,7 @@ typedef struct {
     int dirty;
     int clean_armed;                                     // Install tab: R2 pressed once, a second R2 deletes every VCFG file
     int turned_off;                                      // 1 while /data/bb_probe/vcfg_off exists (VCFG disabled until Cross on 04 PLUGIN)
+    int binloader_state;                                 // 0 unknown, 1 port 9090 open, -1 port 9090 closed
     Fonts *f;
 } App;
 
