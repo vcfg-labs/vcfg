@@ -1805,6 +1805,7 @@ static int post_mid_only(void)
 
 #define CV_HAVE_G_LOG 1
 #define CV_CAMMV 1   // camnet: cam_mv paths compiled in (inert unless gv_cam_mv_on())
+#define CV_EGOMO 1   // egomo: colour + Z32F ego-motion paths compiled in (inert unless gv_egomo_on())
 #include "canvas_live.h"
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 static lp_t g_lp;
@@ -8432,7 +8433,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
-        if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); }   // diagnostics / cam_cb observation
+        if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); }   // diagnostics / cam_cb / egomo
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

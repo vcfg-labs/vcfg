@@ -16,7 +16,7 @@
 #endif
 _Static_assert(CV_TABLE_BYTES <= CV_STAMPS, "canvas descriptor region");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp region");
-_Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 48u) * 4u <= CV_SLOT_BYTES, "canvas DCB region (+ cam_mv)");
+_Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_SLOT_BYTES, "canvas DCB region (+ cam_mv / egomo)");
 
 /* camnet (cam_mv, CAMNET_OPUS.md): main.c defines CV_CAMMV 1. With /data/bb_probe/cam_mv off (gv_cam_mv_on() == 0)
    none of the cam_mv code below runs: no memory, no dispatch, no table bytes, the DCB is the one of 768fdb1. On: a game
@@ -45,6 +45,34 @@ static uint32_t cv_cam_wgood, cv_cam_wbad, cv_cam_wneutral, cv_cam_used, cv_cam_
 static uint64_t cv_cam_ticks;
 static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: the pending camera frame was a shadow frame */   /* CAMNET-b: confirmed -> shadow drops (backoff), frozen-vector checks */
 #define CV_CAM_MAX_DROPS 5u                 /* the 5th drop turns cam_mv off for the session */
+#endif
+#ifndef CV_EGOMO
+#define CV_EGOMO 0
+#endif
+#if CV_EGOMO
+/* egomo (/data/bb_probe/egomo): colour + real Z32F camera ego-motion without ViewProj search. Off by default
+   (gv_egomo_on() == 0): 0 memory, 0 dispatches, 0 table bytes, bit-for-bit identical to e76c369. On: 5 GCN passes
+   (egomo_pyr, egomo_bm, egomo_solve, egomo_vec, egomo_ref) write a refined 480x270 16_16 FLOAT motion target in one
+   1.5 MB FlexibleMemory arena (0 B DirectMemory) and bind it to the game-vector slot with gv_wide decode 1 * raw + 0.
+   Shadow until 30 good checks with bad <= 20% (4*bad <= good); 15 bad in a row or window bad > 20% -> shadow again. */
+#define CV_EGO_TAB 0xE00u                   /* egomo 256 B table in the slot page (never runs on the same frame as cam_mv) */
+#define CV_EGO_STAMP 0x1F10u                /* 2 GPU timestamps around the 5 egomo passes */
+#define CV_EGO_VEC_BYTES (480u * 270u * 4u)
+#define CV_EGO_BUF_BYTES 0x180000u          /* 1.5 MB FlexibleMemory arena (vectors + pyramids + samples + pose + code) */
+#define CV_EGO_CODE_OFF  0x170000u          /* 64 KB aligned tail inside cv_ego_buf for the 5 egomo shaders (14.5 KB) */
+#define CV_EGO_SAMP_BYTES (3600u * 16u)
+#define CV_EGO_GEN 0xE60D0001u
+#define CV_EGO_CONF 30u
+#define CV_EGO_MAX_DROPS 5u
+_Static_assert(CV_TABLE_BYTES <= CV_EGO_TAB && CV_EGO_TAB + 256u <= CV_STAMPS, "egomo table");
+_Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_EGO_STAMP && CV_EGO_STAMP + 16u <= CV_DCB, "egomo stamps");
+static void *cv_ego_buf;
+static int cv_ego_state;                    /* 0 not tried, 1 ready, -1 off for the session */
+static uint32_t cv_ego_off[5];
+static uint32_t cv_ego_pend, cv_ego_spend, cv_ego_spar, cv_ego_pseq;
+static uint32_t cv_ego_conf, cv_ego_good, cv_ego_bad, cv_ego_neutral, cv_ego_run, cv_ego_logged, cv_ego_drops;
+static uint32_t cv_ego_wgood, cv_ego_wbad, cv_ego_wneutral, cv_ego_used, cv_ego_shadow_n, cv_ego_frames, cv_ego_tn;
+static uint64_t cv_ego_ticks;
 #endif
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
@@ -1230,6 +1258,98 @@ static void canvas_cam_window(int frames)
 }
 #endif
 
+#if CV_EGOMO
+static void canvas_ego_dropped(void)
+{
+    if (++cv_ego_drops >= CV_EGO_MAX_DROPS && cv_ego_state > 0) {
+        cv_ego_state = -1;
+        lg("CANVAS: egomo dropped %u times: off for this session (own flow)\n", cv_ego_drops);
+    }
+}
+
+static int canvas_ego_ready(void)
+{
+    if (cv_ego_state) return cv_ego_state > 0;
+    cv_ego_state = -1;
+    size_t fa = 0;
+    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0 || fa < CV_EGO_BUF_BYTES + (16u << 20)) {
+        lg("CANVAS: egomo: FlexibleMemory free 0x%zx < 0x%x + 16 MB kept for the game: off\n", fa, CV_EGO_BUF_BYTES);
+        return 0;
+    }
+    cv_ego_buf = alloc_flex_gpu(CV_EGO_BUF_BYTES, 0x10000u);
+    if (!cv_ego_buf) { lg("CANVAS: egomo: FlexibleMemory map failed: off\n"); return 0; }
+    memset(cv_ego_buf, 0, CV_EGO_BUF_BYTES);
+    static const struct { const uint32_t *code; uint32_t bytes; } sh[5] = {
+        { egomo_pyr_code,   (uint32_t)sizeof(egomo_pyr_code)   },
+        { egomo_bm_code,    (uint32_t)sizeof(egomo_bm_code)    },
+        { egomo_solve_code, (uint32_t)sizeof(egomo_solve_code) },
+        { egomo_vec_code,   (uint32_t)sizeof(egomo_vec_code)   },
+        { egomo_ref_code,   (uint32_t)sizeof(egomo_ref_code)   },
+    };
+    uint32_t off = CV_EGO_CODE_OFF;
+    for (uint32_t i = 0; i < 5u; ++i) {
+        off = (off + 255u) & ~255u;
+        if (off + sh[i].bytes > CV_EGO_BUF_BYTES) {
+            lg("CANVAS: egomo: shader slice overflow: off\n");
+            return 0;
+        }
+        cv_ego_off[i] = off;
+        memcpy((uint8_t *)cv_ego_buf + off, sh[i].code, sh[i].bytes);
+        off += sh[i].bytes;
+    }
+    CV_SFENCE();
+    cv_ego_state = 1;
+    lg("CANVAS: egomo ready: 480x270 ego-motion arena %p (0x%x bytes FlexibleMemory, code 0x%x B, 0 DirectMemory)\n",
+       cv_ego_buf, CV_EGO_BUF_BYTES, off - CV_EGO_CODE_OFF);
+    return 1;
+}
+
+static void canvas_ego_judge(int r)
+{
+    if (r > 0) { cv_ego_good++; cv_ego_wgood++; cv_ego_run = 0; }
+    else if (r < 0) { cv_ego_bad++; cv_ego_wbad++; cv_ego_run++; }
+    else { cv_ego_neutral++; cv_ego_wneutral++; }
+    uint32_t was = cv_ego_conf;
+    if (!cv_ego_conf) {
+        uint32_t need = CV_EGO_CONF << (cv_ego_drops < 3u ? cv_ego_drops : 3u);
+        if (cv_ego_good >= need) {
+            if (cv_ego_bad * 4u <= cv_ego_good) {   /* bad / (good + bad) <= 20% */
+                cv_ego_conf = 1;
+            } else {
+                lg("CANVAS: egomo shadow window rejected (good %u, bad %u > 20%%): staying in shadow\n",
+                   cv_ego_good, cv_ego_bad);
+                cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+            }
+        }
+    } else if (cv_ego_run >= 15u) {
+        cv_ego_conf = 0;
+    }
+    if (was != cv_ego_conf) {
+        lg("CANVAS: egomo vectors %s (check good %u, no evidence %u, bad %u%s)\n",
+           cv_ego_conf ? "CONFIRMED (bad <= 20%): used for the generated frame" : "dropped back to the shadow",
+           cv_ego_good, cv_ego_neutral, cv_ego_bad, cv_ego_run >= 15u ? ", 15 bad in a row" : "");
+        cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+        gv_egomo_confirm((int)cv_ego_conf);
+        if (!cv_ego_conf) canvas_ego_dropped();
+    }
+}
+
+static void canvas_ego_window(int frames)
+{
+    if (cv_ego_conf && (!frames || cv_ego_wbad * 4u > cv_ego_wgood)) {
+        cv_ego_conf = 0;
+        if (frames)
+            lg("CANVAS: egomo vectors dropped back to the shadow (window good %u, bad %u > 20%%)\n", cv_ego_wgood, cv_ego_wbad);
+        else
+            lg("CANVAS: egomo no frame in a whole window: no longer confirmed\n");
+        cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+        gv_egomo_confirm(0);
+        if (frames) canvas_ego_dropped();
+    }
+    cv_ego_wgood = cv_ego_wbad = cv_ego_wneutral = 0;
+}
+#endif
+
 static int canvas_ctl_alloc(void)
 {
     if (!cv_ctl) {
@@ -1289,6 +1409,9 @@ static int canvas_setup(void)
         if (gv_wide_on()
 #if CV_CAMMV
             || gv_cam_mv_on()   /* cam_mv: the camera target is read by gmv_splat_w */
+#endif
+#if CV_EGOMO
+            || gv_egomo_on()    /* egomo: the 480x270 ego-motion target is read by gmv_splat_w */
 #endif
             )   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
             for (uint32_t i = 0; i < CV_W_COUNT; ++i)
@@ -1427,6 +1550,23 @@ static void canvas_harvest(void)
         if (cs[1] > cs[0]) { cv_cam_ticks += cs[1] - cs[0]; cv_cam_tn++; }
         cs[0] = cs[1] = 0;
         cv_cam_pend = 0;
+        cv_mv_pend = 0;
+    }
+#endif
+#if CV_EGOMO
+    if (cv_ego_pend) {   /* an egomo frame: its own trust (canvas_ego_judge), none of the game-vector state below */
+        if (reason == 0.f) {
+            const uint8_t *es = (const uint8_t *)cv_ego_buf + ((cv_ego_spar ^ 1u) ? 0x158000u : 0x148000u);
+            cv_np_fresh(es, CV_EGO_SAMP_BYTES);
+            gv_egomo_submit_samples(es, cv_ego_pseq);
+            const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
+            int r = canvas_mv_check(cst);
+            canvas_ego_judge(r);
+        }
+        volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
+        if (es[1] > es[0]) { cv_ego_ticks += es[1] - es[0]; cv_ego_tn++; }
+        es[0] = es[1] = 0;
+        cv_ego_pend = 0;
         cv_mv_pend = 0;
     }
 #endif
@@ -1599,6 +1739,18 @@ static void canvas_harvest(void)
     }
     cv_cam_frozen = 0;
     cv_cam_frames = cv_cam_used = cv_cam_shadow_n = 0; cv_cam_ticks = 0; cv_cam_tn = 0;
+#endif
+#if CV_EGOMO
+    if (cv_ego_frames) {
+        lg("CANVAS: egomo frames %u (used %u, shadow %u), egomo %.3f ms, confirmed %u (check good %u, no evidence %u, "
+           "bad %u in the window)\n", cv_ego_frames, cv_ego_used, cv_ego_shadow_n,
+           cv_ego_tn && cv_rate ? (double)cv_ego_ticks / ((double)cv_rate * cv_ego_tn) : 0.0, cv_ego_conf, cv_ego_wgood,
+           cv_ego_wneutral, cv_ego_wbad);
+        canvas_ego_window(1);
+    } else if (cv_ego_conf) {
+        canvas_ego_window(0);
+    }
+    cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0; cv_ego_ticks = 0; cv_ego_tn = 0;
 #endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
@@ -1781,6 +1933,28 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
     }
 #endif
+    int egomode = 0;
+#if CV_EGOMO
+    if (!vtgt && !cammode && !cold && g_cv_lite < 3 && gv_egomo_on() && zread && canvas_ego_ready()) {
+        egomode = 1;
+        vtgt = 1;
+        mvmode = 1;
+        maddr = (uint64_t)(uintptr_t)cv_ego_buf; mbytes = CV_EGO_VEC_BYTES; mgen = CV_EGO_GEN; mscale = 1.f;
+        canvas_float_texture(t + (CV_GTABLE + 32u) / 4u, maddr, 480u, 270u, 480u, 5u);   /* 16_16 FLOAT */
+        cv_ego_frames++;
+#if CV_TRUST
+        if (!cv_ego_conf) {   /* not confirmed: the shadow (net frame + check), as unconfirmed game vectors */
+            int sh_ok =
+#if CV_C2
+                canvas_c2_active() ? cv_c2_shadow_build() :
+#endif
+                cv_shadow_build();
+            if (!sh_ok) { egomode = 0; mvmode = 0; vtgt = 0; cv_ego_frames--; }
+            else shadow = 1;
+        }
+#endif
+    }
+#endif
     __atomic_store_n(&cv_mvg_zread, zread, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_mvg_shadow, (uint32_t)shadow, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_mvg_mvmode, mvmode, __ATOMIC_RELAXED);
@@ -1790,7 +1964,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
         {   /* gv_wide target: the decode for gmv_splat_w (flow = a * raw + b per axis) */
             float wd[4];
-            if (cammode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }   /* cam_mv: v = 1 * raw + 0 */
+            if (cammode || egomode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }   /* cam_mv / egomo: v = 1 * raw + 0 */
             else cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
             if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
         }
@@ -1870,6 +2044,16 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
         } else
 #endif
+#if CV_EGOMO
+        if (egomode) {
+            if (cv_ego_logged != 1u + (uint32_t)shadow)
+                lg(shadow ? "CANVAS: egomo vectors NOT confirmed yet: checked in the shadow, the middle frame from "
+                            "the own flow\n"
+                          : "CANVAS: egomo vectors -> the game-vector passes (gmv / pcnet) instead of the own flow\n");
+            cv_ego_logged = 1u + (uint32_t)shadow;
+            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
+        } else
+#endif
         if (maddr != cv_mv_addr_log || cv_mv_logged != 1u + (uint32_t)shadow) {
             lg(shadow ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
                         "middle frame from the own flow\n"
@@ -1879,16 +2063,22 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
 #if CV_TRUST
         if (shadow) {
-            if (!cammode) cv_mvn_shadow++;
+            if (!cammode && !egomode) cv_mvn_shadow++;
 #if CV_CAMMV
-            else cv_cam_shadow_n++;
+            else if (cammode) cv_cam_shadow_n++;
+#endif
+#if CV_EGOMO
+            else if (egomode) cv_ego_shadow_n++;
 #endif
             if (cv_mv_prev) t[60] = t[61] = 1u;   /* the previous frame skipped the net: one real B, as below */
         } else
 #endif
-        if (!cammode) cv_mvn_used++;
+        if (!cammode && !egomode) cv_mvn_used++;
 #if CV_CAMMV
-        else cv_cam_used++;
+        else if (cammode) cv_cam_used++;
+#endif
+#if CV_EGOMO
+        else if (egomode) cv_ego_used++;
 #endif
     } else if (cv_mv_prev) {
 #if CV_PC
@@ -2000,7 +2190,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     }
 #endif
 #if CV_MV_FG
-    if (mvmode && !cammode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
+    if (mvmode && !cammode && !egomode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (mbytes + 255u) >> 8; *p++ = 0;
         *p++ = (uint32_t)(maddr >> 8); *p++ = (uint32_t)(maddr >> 40); *p++ = 0x0au;
     }
@@ -2024,6 +2214,46 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         *p++ = PKT3(0x15, 4, 1); *p++ = 60u; *p++ = 34u; *p++ = 1; *p++ = 1;
         PASS_BARRIER();
         p = canvas_stamp(p, cts + 8u, 1, 0);
+    }
+#endif
+#if CV_EGOMO && CV_MV_FG
+    if (egomode) {   /* egomo: 5 GCN passes (pyr -> bm -> solve -> vec -> ref) write maddr (480x270 16_16 FLOAT) */
+        uint32_t *et = (uint32_t *)(page + CV_EGO_TAB);
+        uint64_t ebase = (uint64_t)(uintptr_t)cv_ego_buf;
+        float efx = 1.303225f, efy = 2.316845f;
+        gv_egomo_fx_fy(&efx, &efy);
+        memcpy(et + 0,  t + 0, 32u);                                                      /* +0x00 T# A */
+        memcpy(et + 8,  t + 8, 32u);                                                      /* +0x20 T# B */
+        memcpy(et + 16, t + CV_ZTEX / 4u, 32u);                                           /* +0x40 T# Z */
+        memcpy(et + 24, t + 56, 16u);                                                     /* +0x60 S# normalized */
+        et[28] = (uint32_t)(zrev != 0); et[29] = seq;
+        memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {zrev, seq, fx, fy} */
+        make_v(et + 32, ebase + 0x100000u, 480u * 270u);                                  /* +0x80 V# A4_y */
+        make_v(et + 36, ebase + 0x120000u, 480u * 270u);                                  /* +0x90 V# B4_y */
+        make_v(et + 40, ebase + 0x140000u, 120u * 68u);                                   /* +0xA0 V# A16_y */
+        make_v(et + 44, ebase + 0x144000u, 120u * 68u);                                   /* +0xB0 V# B16_y */
+        make_v(et + 48, ebase + (cv_ego_spar ? 0x158000u : 0x148000u), CV_EGO_SAMP_BYTES);/* +0xC0 V# ego_samp */
+        make_v(et + 52, ebase + 0x168000u, 64u);                                          /* +0xD0 V# ego_pose */
+        make_v(et + 56, ebase + 0x080000u, CV_EGO_VEC_BYTES);                             /* +0xE0 V# ego_vec_raw */
+        make_v(et + 60, maddr, CV_EGO_VEC_BYTES);                                         /* +0xF0 V# ego_vec_out */
+        static const struct { uint32_t r1, r2, gx, gy; } ep[5] = {
+            { EGOMO_PYR_RSRC1,   EGOMO_PYR_RSRC2,   30u, 34u },
+            { EGOMO_BM_RSRC1,    EGOMO_BM_RSRC2,    80u, 45u },
+            { EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2,  1u,  1u },
+            { EGOMO_VEC_RSRC1,   EGOMO_VEC_RSRC2,   60u, 34u },
+            { EGOMO_REF_RSRC1,   EGOMO_REF_RSRC2,   60u, 34u },
+        };
+        uint64_t etab = (uint64_t)(uintptr_t)et, ets = (uint64_t)(uintptr_t)(page + CV_EGO_STAMP);
+        p = canvas_stamp(p, ets, 1, 0);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)etab; *p++ = (uint32_t)(etab >> 32);
+        for (uint32_t ei = 0; ei < 5u; ++ei) {
+            uint64_t epg = ebase + cv_ego_off[ei];
+            *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(epg >> 8); *p++ = (uint32_t)(epg >> 40);
+            *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = ep[ei].r1; *p++ = ep[ei].r2;
+            *p++ = PKT3(0x15, 4, 1); *p++ = ep[ei].gx; *p++ = ep[ei].gy; *p++ = 1; *p++ = 1;
+            PASS_BARRIER();
+        }
+        p = canvas_stamp(p, ets + 8u, 1, 0);
     }
 #endif
     uint64_t table = (uint64_t)(uintptr_t)t;
@@ -2128,8 +2358,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_cam_pend = (uint32_t)cammode;
     cv_cam_spend = (uint32_t)(cammode && shadow);
 #endif
+#if CV_EGOMO
+    cv_ego_pend = (uint32_t)egomode;
+    cv_ego_spend = (uint32_t)(egomode && shadow);
+    if (egomode) { cv_ego_pseq = seq; cv_ego_spar ^= 1u; }
+#endif
 #if CV_WIDE
-    cv_mv_wpend = mvmode && cv_mv_wide && !cammode;   /* cam_mv: no gv_wide calibration / fit of the camera target */
+    cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode;   /* cam_mv / egomo: no gv_wide calibration / fit */
     cv_mv_wpgen = mgen;
 #if defined(GV_HAS_FIT)
     cv_mv_wpstrict = cv_mv_wpend && gv_mvfg_wide_strict();

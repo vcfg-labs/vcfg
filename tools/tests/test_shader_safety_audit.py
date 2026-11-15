@@ -2,7 +2,7 @@
 """
 R19 Static & Numerical Shader Safety Audit Suite (v2.33)
 ========================================================
-Verifies four invariant classes across all 28 GCN (gfx700 / Bonaire) LLVM IR
+Verifies four invariant classes across all 33 GCN (gfx700 / Bonaire) LLVM IR
 compute shaders in `classic/shaders/*.ll` and their host descriptor tables in
 `classic/source/fg8_table.h`, `classic/source/shaders.h`, and `classic/source/gv.c`:
 
@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 28 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2."""
-        self.assertEqual(len(self.ll_files), 28, "Expected all 28 .ll shader files in classic/shaders/ (camnet: xcam8)")
+        """Scan all 33 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2."""
+        self.assertEqual(len(self.ll_files), 33, "Expected all 33 .ll shader files in classic/shaders/ (camnet + egomo)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -108,7 +108,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
                 if "llvm.exp2.f32(" in code_part and not code_part.startswith("declare"):
                     exp2_sites.append((name, lineno, code_part))
 
-        # Total counts across all 28 shaders
+        # Total counts across all 33 shaders
         self.assertEqual(len(fdiv_sites), 29, f"Unexpected fdiv count: {len(fdiv_sites)}")
         self.assertEqual(len(sqrt_sites), 4, f"Unexpected sqrt count: {len(sqrt_sites)}")
         self.assertEqual(len(exp2_sites), 3, f"Unexpected exp2 count: {len(exp2_sites)}")
@@ -701,7 +701,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
 
     def test_4a_gcn_gfx700_registers_lds_scratch_and_code_region_budget(self):
         """
-        Verify VGPR <= 64, SGPR <= 104, LDS <= 32768, Scratch == 0 across all 28 shaders
+        Verify VGPR <= 64, SGPR <= 104, LDS <= 32768, Scratch == 0 across all 33 shaders
         in classic/source/shaders.h, and verify the 17-shader Mode 8 code region budget.
         """
         rsrc1_map = {
@@ -717,7 +717,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 28, f"Expected 28 shaders in shaders.h (camnet: xcam8), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 33, f"Expected 33 shaders in shaders.h (camnet + egomo), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",
@@ -750,10 +750,12 @@ class TestShaderSafetyAudit(unittest.TestCase):
             self.assertLessEqual(lds_bytes, 32768, f"Shader {name} LDS={lds_bytes} > 32768")
             # 4. User SGPRs: all 18 Mode 8 shaders use 2 user SGPRs (64-bit %tbl pointer);
             #    legacy Mode 1-7 shaders use <= 16 user SGPRs.
-            if name in mode8_shaders:
-                self.assertEqual(user_sgpr, 2, f"Mode 8 shader {name} USER_SGPR={user_sgpr} != 2")
+            if name in mode8_shaders or name.startswith("egomo_"):
+                self.assertEqual(user_sgpr, 2, f"Shader {name} USER_SGPR={user_sgpr} != 2")
             else:
                 self.assertLessEqual(user_sgpr, 16, f"Legacy shader {name} USER_SGPR={user_sgpr} > 16")
+            if name.startswith("egomo_"):
+                self.assertLessEqual(vgprs, 24, f"EGOMO shader {name} VGPRs={vgprs} > 24")
             self.assertEqual(tgid_x_en, 1, f"Shader {name} TGID_X_EN != 1")
             self.assertGreater(nw, 0)
 

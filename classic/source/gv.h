@@ -172,3 +172,12 @@ void gv_cam_mv_flip(void);   // a flip without gv_frame_end (FG skipped): end of
 int  gv_cam_mv_capture(uint32_t seq, float h[16]);
 void gv_cam_mv_confirm(int on);
 
+// egomo (/data/bb_probe/egomo, default off): camera ego-motion from colour + Z32F depth without ViewProj search
+#define GV_HAS_EGOMO 1
+int  gv_egomo_load(void *(*alloc)(size_t len, size_t align, int type));
+int  gv_egomo_on(void);
+void gv_egomo_fx_fy(float *fx, float *fy);
+void gv_egomo_submit_samples(const void *samp3600, uint32_t seq);
+void gv_egomo_confirm(int on);
+
+
