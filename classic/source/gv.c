@@ -5516,8 +5516,10 @@ int gv_egomo_load(void *(*alloc)(size_t len, size_t align, int type))
         g_zfg = 1;
         g_zfg_cam = 1;   // depth target armed for egomo only; gv_zfg_mbs() == 0 so depth_mbs squares path stays off
     }
-    klog("[bb_probe] egomo: title %s ver %s armed (hfov %.1f deg %s, depth_mbs off, 0 DirectMemory)\n",
-         g_title, g_appver, (double)hfov, g_ego_pinned ? "pinned" : "auto");
+    // no %f here: called from plugin_load, where a float vararg makes libc use aligned SSE stores on a stack that is
+    // not 16-byte aligned (SIGBUS in libSceLibcInternal, beta4 CUSA00207) -> integer tenths only
+    klog("[bb_probe] egomo: title %s ver %s armed (hfov %d.%d deg %s, depth_mbs off, 0 DirectMemory)\n",
+         g_title, g_appver, (int)hfov, (int)(hfov * 10.0f) % 10, g_ego_pinned ? "pinned" : "auto");
     return 1;
 }
 
