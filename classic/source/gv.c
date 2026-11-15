@@ -608,6 +608,9 @@ static int g_cammv = 0;
 // cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
 static int g_zfg_cam = 0;
 static volatile int g_cammv_conf = 0;
+static int g_egomo = 0;
+static volatile int g_egomo_conf = 0;
+static void egomo_io_tick(uint64_t now);
 static char g_gvc_cam[160];
 // scans of the frame generator that saw a game frame (a complete walk with >= 16 draws; not menu / loading / a frame
 // the walker missed), counted by probe_scan. A seeded target that fails the canvas check counts as a failure of the
@@ -4373,7 +4376,7 @@ static void gvs_cam_giveup(uint64_t now, const char *why)
         gvw_note("CAM-ONLY after velocity give-up: scan every 2.5 s while cam_cb searches\n");
         return;
     }
-    if (g_gvscan && !(g_camcb && GCAM.trusted_any)) {
+    if (g_gvscan && !g_egomo && !(g_camcb && GCAM.trusted_any)) {
         gvs_finish_scan_stop(why);
         return;
     }
@@ -4399,7 +4402,7 @@ static void gvs_cam_only_tick(uint64_t now)
         __atomic_store_n(&GCAM.want, 0, __ATOMIC_RELEASE);
         lg("GVS cam-only search ended (%s)\n", cwhy);
         gvw_note("CAM-ONLY ended: %s\n", cwhy);
-        if (g_gvscan) {
+        if (g_gvscan && !g_egomo) {
             gvs_finish_scan_stop(cwhy);
         } else {
             while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
@@ -4437,6 +4440,18 @@ static int cam_confirmed_holding(void)
         if ((zg & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
         if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
         if (z_stale_now()) return 0;   // DEPTHFIX-b
+    }
+    return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
+}
+
+static int egomo_confirmed_holding(void)
+{
+    if (!g_egomo || !__atomic_load_n(&g_egomo_conf, __ATOMIC_ACQUIRE)) return 0;
+    if (g_zfg && !g_scan_done) {
+        uint32_t zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+        if ((zg & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
+        if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
+        if (z_stale_now()) return 0;
     }
     return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
 }
@@ -4518,7 +4533,7 @@ static void searchmode_tick(uint64_t now)
     }
     if (cur && g_zfg && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !Z.seeded && Z.mem_addr == Z.addr && !Z.mem_good)
         gv_zfg_invalid();
-    int want = !P.active && (mv_confirmed_holding() || cam_confirmed_holding());
+    int want = !P.active && (mv_confirmed_holding() || cam_confirmed_holding() || egomo_confirmed_holding());
     if (!want && cur && z_stale_now()) {   // DEPTHFIX-b: slow depth rescan (10 s, short walk), the vectors are kept
         __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
@@ -4559,6 +4574,7 @@ void gv_io_tick(void)
             gvcam_tick(io_now, GC.init);
         if (g_live && g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
         if (g_cammv) camfol_io_tick(io_now);
+        if (g_egomo) egomo_io_tick(io_now);
         if (g_scan_only == 2) g_live = 0;
         if (g_live && (g_mvsearch || g_sum_found_req || g_verdict_req || g_cam_only_scan)) gvs_tick(io_now);
         if (g_live) searchmode_tick(io_now);
@@ -4761,8 +4777,10 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 {
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
 #ifdef GVCAM_MAX_CAND
-    if (g_gvscan && !g_scan_mbs && !g_cammv && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;   // CAMLIVE
-    if (g_zfg_cam && CF.dead) return 0;   // CAMLIVE: cam_mv follow off without depth_fg -> stop reading depth
+    if (!g_egomo) {
+        if (g_gvscan && !g_scan_mbs && !g_cammv && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;   // CAMLIVE
+        if (g_zfg_cam && CF.dead) return 0;   // CAMLIVE: cam_mv follow off without depth_fg -> stop reading depth
+    }
 #endif
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
     if ((g0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
@@ -5319,7 +5337,7 @@ void gv_scan_only_start(void)
     g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_verdict_req = 0;
     taa_reset();
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
-    g_mvfg = 0; g_gvwide_fg = 0; g_zfg = 0;
+    g_mvfg = 0; g_gvwide_fg = 0; g_zfg = 0; g_egomo = 0; g_egomo_conf = 0;
     g_gvwide = 1; g_mvsearch &= 0; g_mvsearch |= 1; g_gvscan = 1;
     g_probe_idle = 0; g_scan_blocked = 0; g_scan_done = 0;
     g_search_locked = 0; g_mv_done = 0; g_cam_only_scan = 0;
@@ -5351,7 +5369,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_probe = 0;
     g_armed = 0;
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
-    g_mvfg = 0; g_zfg = 0; g_zfg_cam = 0;
+    g_mvfg = 0; g_zfg = 0; g_zfg_cam = 0; g_egomo = 0; g_egomo_conf = 0;
     g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0; g_gvscan = 0; g_scan_mbs = 1;
     g_gv_alloc = NULL;
     if (g_pd_mem < 0) g_pd_mem = 0;
@@ -5388,7 +5406,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     lg("GVS scan-only stop: title %s -> restoring live canvas probe state\n", g_title);
-    if (alloc) gv_probe_load(alloc);
+    if (alloc) { gv_probe_load(alloc); gv_egomo_load(alloc); }
 }
 
 // ---- camnet (cam_mv): the canvas side of the camera follow (gvcam.h) ----
@@ -5414,3 +5432,177 @@ void gv_cam_mv_confirm(int on)
         lg("GVCAM cam_mv: canvas check %s the camera vectors\n", on ? "confirmed (good >= bad): the camera counts for LOCKED"
                                                                     : "no longer confirms");
 }
+
+// ---- egomo (/data/bb_probe/egomo, default off): colour + Z32F camera ego-motion without ViewProj search ----
+#include "egomo.h"
+
+typedef struct {
+    volatile uint32_t state;   // 0 empty, 1 writing (submit), 2 ready (IO)
+    uint32_t seq;
+    ego_samp_t samp[EGO_N];
+    ego_pt_t   pts[EGO_N];
+    float      scratch[EGO_N];
+} egomo_io_mem_t;
+
+static egomo_io_mem_t *g_egm = NULL;
+static size_t g_egm_sz = 0;
+static int g_egm_nomem = 0;
+static int g_ego_pinned = 0;
+static float g_ego_hfov = 75.0f;
+static volatile uint32_t g_ego_fx_bits = 0x3FA69C53u;   // 1.303225f (hfov 75 deg)
+static volatile uint32_t g_ego_fy_bits = 0x401447C0u;   // 2.316845f (hfov 75 deg, 16:9)
+static struct {
+    uint32_t fits, ok_n, us_sum, us_max, fov_wins[5];
+    double   inl_sum;
+    uint64_t t_log;
+} EGO_IO;
+
+static void egomo_publish_hfov(float hfov)
+{
+    float fx = 1.303225f, fy = 2.316845f;
+    ego_fx_fy_from_hfov(hfov, &fx, &fy);
+    uint32_t bx, by;
+    memcpy(&bx, &fx, 4);
+    memcpy(&by, &fy, 4);
+    g_ego_hfov = hfov;
+    __atomic_store_n(&g_ego_fx_bits, bx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ego_fy_bits, by, __ATOMIC_RELEASE);
+}
+
+int gv_egomo_on(void) { return g_egomo; }
+
+void gv_egomo_fx_fy(float *fx, float *fy)
+{
+    uint32_t bx = __atomic_load_n(&g_ego_fx_bits, __ATOMIC_ACQUIRE);
+    uint32_t by = __atomic_load_n(&g_ego_fy_bits, __ATOMIC_ACQUIRE);
+    memcpy(fx, &bx, 4);
+    memcpy(fy, &by, 4);
+}
+
+int gv_egomo_load(void *(*alloc)(size_t len, size_t align, int type))
+{
+    if (g_scan_only) return 0;   // scan-only promises 0 bytes of FlexibleMemory and DirectMemory
+    if (g_egomo) return 1;
+    int fd = sceKernelOpen(GV_DIR "/egomo", 0, 0);
+    if (fd < 0) return 0;        // no /data/bb_probe/egomo: 0 work, 0 memory, 0 logs
+    char b[256];
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    if (!strcmp(g_title, "UNKNOWN")) gv_read_title();
+    // '*', '1', 'on', 'all' or listed CUSAxxxxx (with regional family, optional hfov=<deg>) -> on; empty / absent / '0' / 'off' -> off
+    float hfov = 75.0f;
+    int pinned = 0;
+    if (!egomo_flag_decide(b, g_title, gv_same_title, &hfov, &pinned)) return 0;
+
+    g_egomo = 1;
+    g_ego_pinned = pinned;
+    egomo_publish_hfov(hfov);
+
+    if (!g_probe) {
+        g_gv_alloc = alloc;
+        memset(&R, 0, sizeof(R));
+        R.pf.readable = pm4_readable;
+        R.pf.clock = pm4_clock;
+        R.pf.budget_us = 10000u;
+        R.pf.max_dwords = 8u << 20;
+        g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
+        prof_set_readable(prof_rd);
+        g_probe = 1;
+        g_armed = 1;
+    }
+    if (!g_zfg) {
+        g_zfg = 1;
+        g_zfg_cam = 1;   // depth target armed for egomo only; gv_zfg_mbs() == 0 so depth_mbs squares path stays off
+    }
+    klog("[bb_probe] egomo: title %s ver %s armed (hfov %.1f deg %s, depth_mbs off, 0 DirectMemory)\n",
+         g_title, g_appver, (double)hfov, g_ego_pinned ? "pinned" : "auto");
+    return 1;
+}
+
+void gv_egomo_submit_samples(const void *samp3600, uint32_t seq)
+{
+    if (!g_egomo || !samp3600) return;
+    egomo_io_mem_t *m = __atomic_load_n(&g_egm, __ATOMIC_ACQUIRE);
+    if (!m) return;
+    uint32_t exp = 0u;
+    if (!__atomic_compare_exchange_n(&m->state, &exp, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    m->seq = seq;
+    memcpy(m->samp, samp3600, EGO_SAMP_BYTES);
+    __atomic_store_n(&m->state, 2u, __ATOMIC_RELEASE);
+}
+
+static void egomo_io_tick(uint64_t now)
+{
+    if (!g_egomo || g_scan_only) return;
+    egomo_io_mem_t *m = __atomic_load_n(&g_egm, __ATOMIC_ACQUIRE);
+    if (!m && !g_egm_nomem) {
+        g_egm_sz = (sizeof(egomo_io_mem_t) + 0xFFFFu) & ~(size_t)0xFFFFu;
+        egomo_io_mem_t *p = (egomo_io_mem_t *)gvp_map(g_egm_sz, 16u << 20, "egomo io");
+        if (!p) { g_egm_nomem = 1; return; }
+        memset(p, 0, g_egm_sz);
+        __atomic_store_n(&g_egm, p, __ATOMIC_RELEASE);
+        m = p;
+    }
+    if (!m) return;
+    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) == 2u) {
+        uint64_t t0 = sceKernelGetProcessTime();
+        float fx = 1.303225f, fy = 2.316845f;
+        gv_egomo_fx_fy(&fx, &fy);
+        ego_pose_t pose;
+        double sc0 = 1.0;
+        int ok = egomo_fit_pose_cpu(m->samp, fx, fy, m->pts, m->scratch, &pose, &sc0);
+        if (!g_ego_pinned && ok && pose.inl >= 0.35f) {
+            float rot2 = (pose.R[1] - pose.R[3]) * (pose.R[1] - pose.R[3]) +
+                         (pose.R[2] - pose.R[6]) * (pose.R[2] - pose.R[6]) +
+                         (pose.R[5] - pose.R[7]) * (pose.R[5] - pose.R[7]);
+            if (rot2 >= 1e-4f && (EGO_IO.fits & 7u) == 0u) {
+                static const float cands[5] = { 55.0f, 70.0f, 80.0f, 91.5f, 104.0f };
+                int best_k = -1;
+                double best_sc = sc0 - 0.008;
+                for (int k = 0; k < 5; ++k) {
+                    float cfx = 1.f, cfy = 1.f;
+                    ego_fx_fy_from_hfov(cands[k], &cfx, &cfy);
+                    ego_pose_t cp;
+                    double cs = 1.0;
+                    if (egomo_fit_pose_cpu(m->samp, cfx, cfy, m->pts, m->scratch, &cp, &cs) && cs < best_sc) {
+                        best_sc = cs;
+                        best_k = k;
+                    }
+                }
+                if (best_k >= 0 && ++EGO_IO.fov_wins[best_k] >= 6u) {
+                    float nh = 0.75f * g_ego_hfov + 0.25f * cands[best_k];
+                    egomo_publish_hfov(nh);
+                    memset(EGO_IO.fov_wins, 0, sizeof(EGO_IO.fov_wins));
+                }
+            }
+        }
+        uint32_t dt = (uint32_t)(sceKernelGetProcessTime() - t0);
+        EGO_IO.fits++;
+        if (ok) { EGO_IO.ok_n++; EGO_IO.inl_sum += (double)pose.inl; }
+        EGO_IO.us_sum += dt;
+        if (dt > EGO_IO.us_max) EGO_IO.us_max = dt;
+        __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    }
+    if (!EGO_IO.t_log) EGO_IO.t_log = now;
+    if (EGO_IO.fits && now - EGO_IO.t_log >= 10000000ull) {
+        EGO_IO.t_log = now;
+        lg("EGOMO io: fits %u (ok %u, inl %.2f), cpu %.2f ms (max %.2f ms), hfov %.1f deg%s\n",
+           EGO_IO.fits, EGO_IO.ok_n, EGO_IO.ok_n ? EGO_IO.inl_sum / (double)EGO_IO.ok_n : 0.0,
+           (double)EGO_IO.us_sum / (1000.0 * (double)EGO_IO.fits), (double)EGO_IO.us_max / 1000.0,
+           (double)g_ego_hfov, g_ego_pinned ? " (pinned)" : "");
+        EGO_IO.fits = EGO_IO.ok_n = EGO_IO.us_sum = EGO_IO.us_max = 0;
+        EGO_IO.inl_sum = 0.0;
+    }
+}
+
+void gv_egomo_confirm(int on)
+{
+    if (!g_egomo) return;
+    int was = __atomic_exchange_n(&g_egomo_conf, on ? 1 : 0, __ATOMIC_ACQ_REL);
+    if (was != (on ? 1 : 0))
+        lg("EGOMO: canvas check %s the ego-motion vectors\n",
+           on ? "confirmed (good >= 4*bad, bad <= 20%): egomo counts for LOCKED" : "no longer confirms");
+}
+

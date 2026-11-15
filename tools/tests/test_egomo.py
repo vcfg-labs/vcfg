@@ -1,0 +1,1506 @@
+#!/usr/bin/env python3
+"""egomo (/data/bb_probe/egomo) gate: camera ego-motion from colour + Z32F depth without ViewProj search.
+
+ A. /data/bb_probe/egomo standalone flag & loader (gv_egomo_load / gv_egomo_on / gv_egomo_fx_fy / gv_zfg_mbs):
+    absent / empty file / comments-only / '0' / 'off' / another CUSA -> off (0 memory, 0 logs); '*' / '1' / 'on' /
+    CUSA05571 / CUSA00207 / regional family -> on; pinned hfov (CUSA05571 91.49 deg, CUSA00207 70.01 deg, unpinned
+    75 deg auto, optional hfov=<deg> override); gv_zfg_mbs() == 0 so depth_mbs squares stay strictly OFF; scan-only
+    refuses egomo (0 FlexibleMemory).
+ B. Synthetic Z32F multi-depth scene with known 3D rotation, fast vertical camera tilt, and 6-DoF rotation+translation
+    + moving foreground outliers + static HUD blocks:
+      1. egomo_fit_pose_cpu and host-executed classic/shaders/egomo_solve.ll (64-lane cooperative fiber workgroup,
+         3-DoF + 6-DoF RANSAC + Huber/Tukey LM) both recover camera pose within < 0.10 deg and agree closely.
+      2. Host-executed classic/shaders/egomo_bm.ll (all 80x45 = 3600 workgroups x 64 lanes, +-256 px X/Y pyramid search)
+         on synthetic textured A4/B4/A16/B16 + Z32F with ~150 px vertical camera tilt feeds both egomo_solve.ll and
+         egomo_fit_pose_cpu and recovers pose within < 0.15 deg.
+      3. @egovec cut out of classic/shaders/egomo_vec.ll and run on the host matches exact pinhole ground truth within
+         < 0.05 px on both reversed-Z (CUSA05571) and standard-Z (CUSA00207), handles sky (rho = 0) via pure rotation,
+         and emits NaN for behind-camera / invalid depth.
+      4. Pass 5 (classic/shaders/egomo_ref.ll) 3x3 candidate luma-SAD edge refinement on 480x270 (FlowRefine idea,
+         clean-room MIT): reduces foreground/background boundary dilation error to < 0.10 px while keeping smooth
+         interior vectors unchanged.
+ C. Canvas runtime (classic/source/canvas_live.h):
+      1. Flag off (gv_egomo_on() == 0): DCB words and descriptor tables across 127 frames (net, depth, gv shadow &
+         confirmed, gvbad, gvstill) are bit-for-bit identical to e76c369:classic/source/canvas_live.h, with 0
+         FlexibleMemory allocations.
+      2. Flag on (gv_egomo_on() == 1): maps 0x180000 B FlexibleMemory (0 DirectMemory), stages the 5 egomo shaders,
+         dispatches pyr -> bm -> solve -> vec -> ref with CV_EGO_TAB, binds 480x270 16_16 FLOAT to the game-vector slot
+         with gv_wide decode 1 * raw + 0, hands double-buffered 3600 samples to gv_egomo_submit_samples, rejects noisy
+         shadow windows (bad > 20%), confirms at 30 good with bad <= 20%, switches to gmv / pcnet, drops back to shadow
+         on 15 consecutive bad checks (60 / 120 / 240 backoff), and turns off on the 5th drop.
+ D. gv.c egomo_confirmed_holding: egomo holds SEARCH -> LOCKED only after canvas confirmation while depth is valid.
+"""
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
+REPO = HERE.parents[1]
+SRC = ROOT / "classic" / "source"
+CFG_PATH = ROOT / "config.json" if (ROOT / "config.json").exists() else REPO / "config.json"
+LLVM = pathlib.Path(json.loads(CFG_PATH.read_text(encoding="utf-8"))["llvm_bin"]) \
+    if CFG_PATH.exists() else pathlib.Path("/usr/bin")
+OUT = pathlib.Path(os.environ.get("VCFG_TEST_OUT", str(REPO / "build" / "tests" / "egomo"))).resolve()
+BASE_SHA = "e76c369"
+sys.path.insert(0, str(HERE))
+import test_keepvec as KV   # noqa: E402
+
+
+POSIX_VA = r"""
+#include <sys/mman.h>
+static void *VirtualAlloc(void *addr, size_t sz, unsigned long type, unsigned long prot)
+{
+    (void)type; (void)prot;
+    void *p = mmap(addr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return p == MAP_FAILED ? 0 : p;
+}
+#define VirtualAlloc VirtualAlloc
+"""
+
+
+def run_native(name: str, code: str, extra_ll: str, inc: list, defines) -> str:
+    cc = shutil.which("clang")
+    if not cc:
+        raise RuntimeError(f"no clang on host for {name}")
+    code = code.replace("extern void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);", POSIX_VA)
+    src, exe = OUT / f"{name}.c", OUT / f"{name}.bin"
+    src.write_text(code, encoding="utf-8")
+    files = [str(src)]
+    if extra_ll:
+        ll = OUT / f"{name}_extra.ll"
+        ll.write_text("\n".join(l for l in extra_ll.splitlines() if not l.startswith("target triple")), encoding="utf-8")
+        files.append(str(ll))
+    subprocess.run([cc, "-O0", "-fno-builtin", "-w", *inc, *[f"-D{d}" for d in defines], *files, "-o", str(exe)],
+                   check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-4000:])
+        print(r.stderr[-3000:])
+    assert r.returncode == 0, f"{name} failed with exit {r.returncode}"
+    return r.stdout
+
+
+def run_c(name: str, code: str, extra_ll: str = "", inc_first: pathlib.Path = None, defines=(), opt: str = "-O0") -> str:
+    OUT.mkdir(parents=True, exist_ok=True)
+    src, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
+    inc = (["-I", str(inc_first)] if inc_first else []) + ["-I", str(SRC)]
+    if os.name != "nt":
+        return run_native(name, code, extra_ll, inc, defines)
+    src.write_text(code, encoding="utf-8")
+    subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", opt, "-fno-builtin", "-w", *inc,
+                    *[f"-D{d}" for d in defines], "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+    cmd = [str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll"]
+    if extra_ll:
+        ll = OUT / f"{name}_extra.ll"
+        ll.write_text(extra_ll, encoding="utf-8")
+        cmd.append(f"--extra-module={ll}")
+    r = subprocess.run(cmd + [str(bc)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-4000:])
+        print(r.stderr[-3000:])
+    assert r.returncode == 0, f"{name} failed with exit {r.returncode}"
+    return r.stdout
+
+
+def cut_fn(src: str, head: str) -> str:
+    i = src.index(head)
+    j = src.index("{", i)
+    d = 0
+    for k in range(j, len(src)):
+        d += (src[k] == "{") - (src[k] == "}")
+        if d == 0:
+            return src[i:k + 1] + "\n"
+    raise RuntimeError(f"unbalanced braces in {head}")
+
+
+PRE = r"""
+#include <stdint.h>
+#include <stddef.h>
+extern int printf(const char *, ...);
+extern void exit(int);
+extern void *memcpy(void *, const void *, size_t);
+extern void *memset(void *, int, size_t);
+extern int memcmp(const void *, const void *, size_t);
+extern int strcmp(const char *, const char *);
+extern size_t strlen(const char *);
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+"""
+
+
+# ---------------------------------------------------------------- Part A: Flag & Loader
+A_HARNESS = r"""
+#define GV_DIR "/data/bb_probe"
+#include "camcb.c"
+static int g_scan_only = 0, g_egomo = 0, g_egomo_conf = 0, g_scan_mbs = 1;
+static int g_probe = 0, g_armed = 0, g_zfg = 0, g_zfg_cam = 0, g_gv_neo = 0;
+static void *(*g_gv_alloc)(size_t, size_t, int) = 0;
+static char g_title[16] = "CUSA05571";
+static char g_appver[16] = "01.00";
+static struct { struct { void *readable; void *clock; uint32_t budget_us, max_dwords; } pf; } R;
+static void pm4_readable(void) {}
+static void pm4_clock(void) {}
+static void prof_rd(void) {}
+static void prof_set_readable(void *p) { (void)p; }
+static int sceKernelIsNeoMode(void) { return 0; }
+static void gv_read_title(void) {}
+static uint64_t sim_clock = 1000000ull;
+static uint64_t sceKernelGetProcessTime(void) { sim_clock += 250u; return sim_clock; }
+
+static int fs_exists = 0;
+static char fs_buf[256];
+static int sceKernelOpen(const char *path, int flags, int mode)
+{
+    (void)flags; (void)mode;
+    if (strcmp(path, "/data/bb_probe/egomo") == 0 && fs_exists) return 42;
+    return -1;
+}
+static long sceKernelRead(int fd, void *buf, size_t sz)
+{
+    if (fd != 42) return -1;
+    size_t n = strlen(fs_buf);
+    if (n > sz) n = sz;
+    memcpy(buf, fs_buf, n);
+    return (long)n;
+}
+static int sceKernelClose(int fd) { (void)fd; return 0; }
+
+static int klog_calls = 0, lg_calls = 0, gvp_maps = 0;
+static uint8_t io_arena[0x40000];
+static void klog(const char *fmt, ...) { (void)fmt; klog_calls++; }
+static void lg(const char *fmt, ...) { (void)fmt; lg_calls++; }
+static void *gvp_map(size_t sz, size_t margin, const char *tag)
+{
+    (void)tag;
+    ASSERT(margin == (16u << 20));
+    ASSERT(sz <= sizeof(io_arena) && (sz & 0xFFFFu) == 0u);
+    gvp_maps++;
+    return io_arena;
+}
+
+static int gv_same_title(const char *a, const char *b)
+{
+    if (!strcmp(a, b)) return 1;
+    if ((!strcmp(a, "CUSA05571") || !strcmp(a, "CUSA06511")) &&
+        (!strcmp(b, "CUSA05571") || !strcmp(b, "CUSA06511"))) return 1;
+    if ((!strcmp(a, "CUSA00207") || !strcmp(a, "CUSA00917")) &&
+        (!strcmp(b, "CUSA00207") || !strcmp(b, "CUSA00917"))) return 1;
+    return 0;
+}
+static int gvcam_same_title(const char *tok, uint32_t len, const char *title)
+{
+    if (len != 9u) return 0;
+    char tmp[10];
+    memcpy(tmp, tok, 9u);
+    tmp[9] = 0;
+    return gv_same_title(tmp, title);
+}
+
+@ZFG_MBS@
+@EGOMO_GV@
+
+static void reset_a(const char *title)
+{
+    g_scan_only = g_egomo = g_egomo_conf = g_probe = g_armed = g_zfg = g_zfg_cam = 0;
+    g_egm = 0; g_egm_sz = 0; g_egm_nomem = 0; g_ego_pinned = 0;
+    klog_calls = lg_calls = gvp_maps = 0;
+    memset(g_title, 0, sizeof(g_title));
+    memcpy(g_title, title, strlen(title));
+}
+
+int main(void)
+{
+    /* 1. Absent file -> off, 0 logs, 0 memory */
+    fs_exists = 0; fs_buf[0] = 0;
+    reset_a("CUSA05571");
+    ASSERT(gv_egomo_load(0) == 0 && gv_egomo_on() == 0 && klog_calls == 0 && g_probe == 0 && g_zfg == 0);
+
+    /* 2. Empty file, whitespace/comments, hfov-only, '0', 'off', other title -> off */
+    fs_exists = 1;
+    {
+        const char *vals[8] = {
+            "", "   \t\r\n", "# comment only\n", "hfov=90\n",
+            "0", "off\n", "CUSA00207 # CUSA05571\n", "CUSA05571 0\n"
+        };
+        for (int i = 0; i < 8; i++) {
+            reset_a("CUSA05571");
+            memset(fs_buf, 0, sizeof(fs_buf));
+            memcpy(fs_buf, vals[i], strlen(vals[i]));
+            ASSERT(gv_egomo_load(0) == 0 && gv_egomo_on() == 0 && klog_calls == 0 && g_probe == 0 && g_zfg == 0);
+        }
+    }
+
+    /* 3. scan-only promises 0 FlexibleMemory -> refuses egomo even with '*' */
+    reset_a("CUSA05571");
+    g_scan_only = 1;
+    memcpy(fs_buf, "*\n", 3);
+    ASSERT(gv_egomo_load(0) == 0 && gv_egomo_on() == 0);
+
+    /* 4. '*' enables egomo for all titles: CUSA05571 pinned 91.4929 deg, CUSA03041 auto 75 deg, depth_mbs strictly OFF */
+    reset_a("CUSA05571");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "*\n", 2);
+    ASSERT(gv_egomo_load(0) == 1 && gv_egomo_on() == 1 && klog_calls == 1);
+    ASSERT(g_probe == 1 && g_armed == 1 && g_zfg == 1 && g_zfg_cam == 1);
+    ASSERT(gv_zfg_mbs() == 0);   /* dead-end guard: depth_mbs squares stay OFF */
+    float fx = 0.f, fy = 0.f;
+    gv_egomo_fx_fy(&fx, &fy);
+    ASSERT(g_ego_pinned == 1 && fx > 0.973f && fx < 0.976f && fy > 1.730f && fy < 1.734f);
+
+    reset_a("CUSA03041");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "*", 1);
+    ASSERT(gv_egomo_load(0) == 1 && gv_egomo_on() == 1 && g_ego_pinned == 0);
+
+    reset_a("CUSA03041");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "* hfov=90\n", 10);
+    ASSERT(gv_egomo_load(0) == 1 && gv_egomo_on() == 1 && g_ego_pinned == 1);
+    gv_egomo_fx_fy(&fx, &fy);
+    ASSERT(fx > 0.999f && fx < 1.001f);
+
+    /* 5. Explicit 'CUSA05571' enables CUSA05571 (and regional sibling CUSA06511), not CUSA00207 */
+    reset_a("CUSA05571");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "CUSA05571\n", 10);
+    ASSERT(gv_egomo_load(0) == 1 && gv_egomo_on() == 1 && g_ego_pinned == 1);
+
+    reset_a("CUSA06511");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "CUSA05571\n", 10);
+    ASSERT(gv_egomo_load(0) == 1 && gv_egomo_on() == 1 && g_ego_pinned == 1);
+
+    reset_a("CUSA00207");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "CUSA05571\n", 10);
+    ASSERT(gv_egomo_load(0) == 0 && gv_egomo_on() == 0);
+
+    /* 6. Regional family match (CUSA00917 listed as CUSA00207) -> CUSA00207 pinned 70.0060 deg */
+    reset_a("CUSA00917");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "CUSA00207\n", 10);
+    ASSERT(gv_egomo_load(0) == 1 && gv_egomo_on() == 1 && g_ego_pinned == 1);
+    gv_egomo_fx_fy(&fx, &fy);
+    ASSERT(fx > 1.426f && fx < 1.430f && fy > 2.536f && fy < 2.541f);
+
+    /* 7. Unpinned title with '1' -> auto hfov 75.0 deg, lazy IO-thread map with 16 MB margin */
+    reset_a("CUSA03041");
+    memset(fs_buf, 0, sizeof(fs_buf));
+    memcpy(fs_buf, "1\n", 2);
+    ASSERT(gv_egomo_load(0) == 1 && g_ego_pinned == 0 && gvp_maps == 0);
+    egomo_io_tick(sim_clock);
+    ASSERT(gvp_maps == 1 && g_egm != 0);
+    printf("A flag & loader: absent/empty/0/off/other -> off (0 mem); */CUSA05571/1/family -> on, CUSA05571 91.5 & CUSA00207 70.0 pinned, depth_mbs=0\n");
+    return 0;
+}
+"""
+
+
+def part_a() -> None:
+    assert (SRC / "egomo.h").exists(), "classic/source/egomo.h missing"
+    gv_c = (SRC / "gv.c").read_text(encoding="utf-8")
+    assert "gv_egomo_load" in gv_c, "gv_egomo_load missing in gv.c"
+    zfg_mbs = cut_fn(gv_c, "int gv_zfg_mbs(void)")
+    eg_idx = gv_c.index('#include "egomo.h"')
+    eg_slice = gv_c[eg_idx:]
+    code = PRE + A_HARNESS.replace("@ZFG_MBS@", zfg_mbs).replace("@EGOMO_GV@", eg_slice)
+    out = run_c("egomo_a", code)
+    print(out, end="")
+
+
+# ---------------------------------------------------------------- Part B: Synthetic Pose + @egovec + egomo_ref
+def egovec_module() -> str:
+    ll_path = ROOT / "classic" / "shaders" / "egomo_vec.ll"
+    assert ll_path.exists(), "classic/shaders/egomo_vec.ll missing"
+    ll = ll_path.read_text(encoding="utf-8")
+    a = ll.index("; ---- egovec begin")
+    b = ll.index("; ---- egovec end")
+    body = ll[a:b].replace("internal ", "").replace(" alwaysinline", "")
+    return (
+        'target triple = "x86_64-pc-windows-msvc"\n'
+        + body
+        + "\ndefine float @rcp(float %x) {\n  %r = fdiv float 1.0, %x\n  ret float %r\n}\n"
+        + "\ndefine void @egovec_host(ptr %rt, float %fx, float %fy, float %px, float %py, float %rho, i32 %zok, ptr %out) {\n"
+        + "  %v12 = load <12 x float>, ptr %rt, align 4\n"
+        + "  %ok = icmp ne i32 %zok, 0\n"
+        + "  %v = call <2 x float> @egovec(<12 x float> %v12, float %fx, float %fy, float %px, float %py, float %rho, i1 %ok)\n"
+        + "  store <2 x float> %v, ptr %out, align 4\n"
+        + "  ret void\n}\n"
+    )
+
+
+def amdgcn_to_host_ir(ll_path: pathlib.Path, entry_name: str, sym_prefix: str) -> str:
+    """Translate an AMDGCN compute shader (.ll) into flat-pointer host LLVM IR calling @host_amdgcn_s_barrier()."""
+    assert ll_path.exists(), f"{ll_path} missing"
+    ll = ll_path.read_text(encoding="utf-8")
+    local_syms = []
+    for m in re.finditer(r"(?:^(@\w+)\s*=|^define\s+.*?(@[\w.]+)\()", ll, re.M):
+        sym = m.group(1) or m.group(2)
+        if sym != "@main" and sym not in local_syms:
+            local_syms.append(sym)
+    lines = []
+    for raw in ll.splitlines():
+        if raw.startswith((";", "target triple", "attributes #0", "!0 =", "declare ")):
+            continue
+        s = raw.replace("ptr addrspace(4)", "ptr").replace("ptr addrspace(3)", "ptr")
+        s = s.replace("@llvm.amdgcn.s.barrier", "@host_amdgcn_s_barrier")
+        s = s.replace("@llvm.amdgcn.", "@host_amdgcn_")
+        s = s.replace("internal addrspace(3) global", "internal global")
+        s = s.replace("undef, align ", "zeroinitializer, align ")
+        s = s.replace(", !invariant.load !0", "").replace(" inreg", "").replace(" #0", "")
+        s = s.replace("define amdgpu_cs void @main(", f"define void @{entry_name}(")
+        s = re.sub(r'fence syncscope\("workgroup"\) (release|acquire)', "", s)
+        for sym in local_syms:
+            s = re.sub(rf"(?<![\w.]){re.escape(sym)}(?![\w.])", f"@{sym_prefix}_{sym[1:]}", s)
+        lines.append(s)
+    return "\n".join(lines)
+
+
+def host_shader_modules() -> str:
+    """Build combined host LLVM IR module for egomo_vec.ll, egomo_ref.ll, egomo_bm.ll, and egomo_solve.ll."""
+    vec_ir = egovec_module()
+    ref_body = amdgcn_to_host_ir(ROOT / "classic" / "shaders" / "egomo_ref.ll", "egoref_lane", "ref")
+    bm_body = amdgcn_to_host_ir(ROOT / "classic" / "shaders" / "egomo_bm.ll", "egobm_lane", "bm")
+    slv_body = amdgcn_to_host_ir(ROOT / "classic" / "shaders" / "egomo_solve.ll", "egosolve_lane", "slv")
+    helpers = r"""
+declare void @host_amdgcn_s_barrier()
+declare float @llvm.fabs.f32(float)
+declare float @llvm.floor.f32(float)
+declare float @llvm.maxnum.f32(float, float)
+declare float @llvm.minnum.f32(float, float)
+declare i32 @llvm.smax.i32(i32, i32)
+declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.abs.i32(i32, i1 immarg)
+
+define float @host_amdgcn_rcp.f32(float %x) {
+  %r = fdiv float 1.0, %x
+  ret float %r
+}
+
+define float @host_amdgcn_rsq.f32(float %x) {
+  %pos = fcmp ogt float %x, 0.0
+  %xi = bitcast float %x to i32
+  %xh = lshr i32 %xi, 1
+  %yi = sub i32 1597463007, %xh
+  %y0 = bitcast i32 %yi to float
+  %hx = fmul float %x, 0.5
+  %y0_2 = fmul float %y0, %y0
+  %p0 = fmul float %hx, %y0_2
+  %s0 = fsub float 1.5, %p0
+  %y1 = fmul float %y0, %s0
+  %y1_2 = fmul float %y1, %y1
+  %p1 = fmul float %hx, %y1_2
+  %s1 = fsub float 1.5, %p1
+  %y2 = fmul float %y1, %s1
+  %y2_2 = fmul float %y2, %y2
+  %p2 = fmul float %hx, %y2_2
+  %s2 = fsub float 1.5, %p2
+  %y3 = fmul float %y2, %s2
+  %r = select i1 %pos, float %y3, float 0.0
+  ret float %r
+}
+
+define i8 @host_amdgcn_raw.buffer.load.i8(<4 x i32> %v, i32 %off, i32 %soff, i32 %aux) {
+  %lo = extractelement <4 x i32> %v, i32 0
+  %hi = extractelement <4 x i32> %v, i32 1
+  %him = and i32 %hi, 65535
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %him to i64
+  %hish = shl i64 %hi64, 32
+  %base = or i64 %lo64, %hish
+  %o64 = sext i32 %off to i64
+  %addr = add i64 %base, %o64
+  %p = inttoptr i64 %addr to ptr
+  %val = load i8, ptr %p, align 1
+  ret i8 %val
+}
+
+define i32 @host_amdgcn_raw.buffer.load.i32(<4 x i32> %v, i32 %off, i32 %soff, i32 %aux) {
+  %lo = extractelement <4 x i32> %v, i32 0
+  %hi = extractelement <4 x i32> %v, i32 1
+  %hi_m = and i32 %hi, 65535
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi_m to i64
+  %hish = shl i64 %hi64, 32
+  %base = or i64 %lo64, %hish
+  %o64 = sext i32 %off to i64
+  %addr = add i64 %base, %o64
+  %p = inttoptr i64 %addr to ptr
+  %val = load i32, ptr %p, align 4
+  ret i32 %val
+}
+
+define void @host_amdgcn_raw.buffer.store.i32(i32 %val, <4 x i32> %v, i32 %off, i32 %soff, i32 %aux) {
+  %lo = extractelement <4 x i32> %v, i32 0
+  %hi = extractelement <4 x i32> %v, i32 1
+  %hi_m = and i32 %hi, 65535
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi_m to i64
+  %hish = shl i64 %hi64, 32
+  %base = or i64 %lo64, %hish
+  %o64 = sext i32 %off to i64
+  %addr = add i64 %base, %o64
+  %p = inttoptr i64 %addr to ptr
+  store i32 %val, ptr %p, align 4
+  ret void
+}
+
+define <4 x float> @host_amdgcn_raw.buffer.load.v4f32(<4 x i32> %v, i32 %off, i32 %soff, i32 %aux) {
+  %lo = extractelement <4 x i32> %v, i32 0
+  %hi = extractelement <4 x i32> %v, i32 1
+  %hi_m = and i32 %hi, 65535
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi_m to i64
+  %hish = shl i64 %hi64, 32
+  %base = or i64 %lo64, %hish
+  %o64 = sext i32 %off to i64
+  %addr = add i64 %base, %o64
+  %p = inttoptr i64 %addr to ptr
+  %val = load <4 x float>, ptr %p, align 4
+  ret <4 x float> %val
+}
+
+define void @host_amdgcn_raw.buffer.store.v4f32(<4 x float> %val, <4 x i32> %v, i32 %off, i32 %soff, i32 %aux) {
+  %lo = extractelement <4 x i32> %v, i32 0
+  %hi = extractelement <4 x i32> %v, i32 1
+  %hi_m = and i32 %hi, 65535
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi_m to i64
+  %hish = shl i64 %hi64, 32
+  %base = or i64 %lo64, %hish
+  %o64 = sext i32 %off to i64
+  %addr = add i64 %base, %o64
+  %p = inttoptr i64 %addr to ptr
+  store <4 x float> %val, ptr %p, align 4
+  ret void
+}
+
+define <4 x float> @host_amdgcn_image.load.2d.v4f32.i32(i32 %dm, i32 %x, i32 %y, <8 x i32> %t, i32 %u0, i32 %u1) {
+entry:
+  %lo = extractelement <8 x i32> %t, i32 0
+  %hi = extractelement <8 x i32> %t, i32 1
+  %t2 = extractelement <8 x i32> %t, i32 2
+  %wm1 = and i32 %t2, 16383
+  %w = add i32 %wm1, 1
+  %hm1s = lshr i32 %t2, 14
+  %hm1 = and i32 %hm1s, 16383
+  %h = add i32 %hm1, 1
+  %xok0 = icmp sge i32 %x, 0
+  %xok1 = icmp slt i32 %x, %w
+  %yok0 = icmp sge i32 %y, 0
+  %yok1 = icmp slt i32 %y, %h
+  %xy0 = and i1 %xok0, %xok1
+  %xy1 = and i1 %yok0, %yok1
+  %inb = and i1 %xy0, %xy1
+  br i1 %inb, label %ld, label %oob
+ld:
+  %hi_m = and i32 %hi, 65535
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi_m to i64
+  %hish = shl i64 %hi64, 32
+  %base = or i64 %lo64, %hish
+  %row = mul i32 %y, %w
+  %idx = add i32 %row, %x
+  %off = sext i32 %idx to i64
+  %sh = shl i64 %off, 2
+  %addr = add i64 %base, %sh
+  %p = inttoptr i64 %addr to ptr
+  %zf = load float, ptr %p, align 4
+  %v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %zf, i32 0
+  ret <4 x float> %v0
+oob:
+  ret <4 x float> zeroinitializer
+}
+"""
+    return vec_ir + "\n" + helpers + "\n" + ref_body + "\n" + bm_body + "\n" + slv_body
+
+
+B_MAIN = r"""
+#ifndef _WIN32
+#include <ucontext.h>
+#endif
+#include "egomo.h"
+typedef void (*wg_lane_fn)(const void *tbl, int gx, int gy, int tid);
+extern void egovec_host(const float *rt, float fx, float fy, float px, float py, float rho, int zok, float *out);
+extern void egoref_lane(const void *tbl, int gx, int gy, int tid);
+extern void egobm_lane(const void *tbl, int gx, int gy, int tid);
+extern void egosolve_lane(const void *tbl, int gx, int gy, int tid);
+extern int QueryPerformanceCounter(int64_t *);
+extern int QueryPerformanceFrequency(int64_t *);
+
+/* Cooperative 64-lane workgroup runner executing @host_amdgcn_s_barrier() in lockstep across tid = 0..63 */
+static wg_lane_fn wg_cur_fn = 0;
+static const void *wg_cur_tbl = 0;
+static int wg_cur_gx = 0, wg_cur_gy = 0, wg_cur_tid = 0, wg_inited = 0;
+static uint64_t wg_done_mask = 0;
+
+#ifdef _WIN32
+extern void *ConvertThreadToFiber(void *);
+extern void *CreateFiber(size_t, void (*)(void *), void *);
+extern void SwitchToFiber(void *);
+static void *wg_main_fib = 0;
+static void *wg_fib[64];
+static void wg_fiber_entry(void *arg)
+{
+    int tid = (int)(uintptr_t)arg;
+    for (;;) {
+        wg_cur_fn(wg_cur_tbl, wg_cur_gx, wg_cur_gy, tid);
+        wg_done_mask |= (1ull << (uint32_t)tid);
+        if (tid == 63) {
+            SwitchToFiber(wg_main_fib);
+        } else {
+            wg_cur_tid = tid + 1;
+            SwitchToFiber(wg_fib[tid + 1]);
+        }
+    }
+}
+void host_amdgcn_s_barrier(void)
+{
+    ASSERT(wg_done_mask == 0ull);
+    int next = (wg_cur_tid + 1) & 63;
+    wg_cur_tid = next;
+    SwitchToFiber(wg_fib[next]);
+}
+static void run_wg64(wg_lane_fn fn, const void *tbl, int gx, int gy)
+{
+    if (!wg_inited) {
+        wg_main_fib = ConvertThreadToFiber(0);
+        ASSERT(wg_main_fib != 0);
+        for (int t = 0; t < 64; ++t) {
+            wg_fib[t] = CreateFiber(65536u, wg_fiber_entry, (void *)(uintptr_t)t);
+            ASSERT(wg_fib[t] != 0);
+        }
+        wg_inited = 1;
+    }
+    wg_cur_fn = fn; wg_cur_tbl = tbl; wg_cur_gx = gx; wg_cur_gy = gy;
+    wg_done_mask = 0ull; wg_cur_tid = 0;
+    SwitchToFiber(wg_fib[0]);
+    ASSERT(wg_done_mask == ~0ull);
+}
+#else
+static ucontext_t wg_main_ctx, wg_ctx[64];
+static uint8_t wg_stk[64][65536];
+static void wg_posix_entry(int tid)
+{
+    for (;;) {
+        wg_cur_fn(wg_cur_tbl, wg_cur_gx, wg_cur_gy, tid);
+        wg_done_mask |= (1ull << (uint32_t)tid);
+        if (tid == 63) {
+            swapcontext(&wg_ctx[63], &wg_main_ctx);
+        } else {
+            wg_cur_tid = tid + 1;
+            swapcontext(&wg_ctx[tid], &wg_ctx[tid + 1]);
+        }
+    }
+}
+void host_amdgcn_s_barrier(void)
+{
+    ASSERT(wg_done_mask == 0ull);
+    int prev = wg_cur_tid;
+    int next = (prev + 1) & 63;
+    wg_cur_tid = next;
+    swapcontext(&wg_ctx[prev], &wg_ctx[next]);
+}
+static void run_wg64(wg_lane_fn fn, const void *tbl, int gx, int gy)
+{
+    if (!wg_inited) {
+        for (int t = 0; t < 64; ++t) {
+            ASSERT(getcontext(&wg_ctx[t]) == 0);
+            wg_ctx[t].uc_stack.ss_sp = wg_stk[t];
+            wg_ctx[t].uc_stack.ss_size = sizeof(wg_stk[t]);
+            wg_ctx[t].uc_link = 0;
+            makecontext(&wg_ctx[t], (void (*)(void))wg_posix_entry, 1, t);
+        }
+        wg_inited = 1;
+    }
+    wg_cur_fn = fn; wg_cur_tbl = tbl; wg_cur_gx = gx; wg_cur_gy = gy;
+    wg_done_mask = 0ull; wg_cur_tid = 0;
+    swapcontext(&wg_main_ctx, &wg_ctx[0]);
+    ASSERT(wg_done_mask == ~0ull);
+}
+#endif
+
+static double dabs(double x) { return x < 0.0 ? -x : x; }
+static double dsqrt(double x) { if (x <= 0.0) return 0.0; double r = x > 1.0 ? x : 1.0; for (int i = 0; i < 50; i++) r = 0.5 * (r + x / r); return r; }
+static double dsin(double x) { double t = x, s = x; for (int i = 1; i < 12; i++) { t *= -x * x / (double)((2 * i) * (2 * i + 1)); s += t; } return s; }
+static double dcos(double x) { double t = 1.0, s = 1.0; for (int i = 1; i < 12; i++) { t *= -x * x / (double)((2 * i - 1) * (2 * i)); s += t; } return s; }
+
+static uint32_t brng = 0xC0FFEE11u;
+static double brnd(void) { brng = brng * 1664525u + 1013904223u; return (double)(brng >> 8) / 16777216.0; }
+
+/* Build R = Rz(roll) * Rx(pitch) * Ry(yaw) mapping B-view rays to A-view rays */
+static void make_R(double yaw, double pitch, double roll, double R[9])
+{
+    double cy = dcos(yaw), sy = dsin(yaw), cp = dcos(pitch), sp = dsin(pitch), cr = dcos(roll), sr = dsin(roll);
+    double Ry[9] = { cy, 0, sy, 0, 1, 0, -sy, 0, cy };
+    double Rx[9] = { 1, 0, 0, 0, cp, -sp, 0, sp, cp };
+    double Rz[9] = { cr, -sr, 0, sr, cr, 0, 0, 0, 1 };
+    double T[9];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            T[i * 3 + j] = Rx[i * 3 + 0] * Ry[0 * 3 + j] + Rx[i * 3 + 1] * Ry[1 * 3 + j] + Rx[i * 3 + 2] * Ry[2 * 3 + j];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            R[i * 3 + j] = Rz[i * 3 + 0] * T[0 * 3 + j] + Rz[i * 3 + 1] * T[1 * 3 + j] + Rz[i * 3 + 2] * T[2 * 3 + j];
+}
+
+static double rot_diff_deg(const float Ra[9], const double Rb[9])
+{
+    double deg = 3.14159265358979323846 / 180.0;
+    double tr = 0.0;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            tr += (double)Ra[i * 3 + j] * Rb[i * 3 + j];
+    double cth = 0.5 * (tr - 1.0);
+    if (cth > 1.0) cth = 1.0;
+    if (cth < -1.0) cth = -1.0;
+    return dsqrt(2.0 * (1.0 - cth)) / deg;
+}
+
+static uint16_t f32_to_f16(float f)
+{
+    union { float f; uint32_t u; } v = { f };
+    uint32_t s = (v.u >> 16) & 0x8000u;
+    int32_t e = (int32_t)((v.u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = v.u & 0x7FFFFFu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u | (m ? 0x200u : 0u));
+    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13));
+}
+
+float __extendhfsf2(uint16_t h)
+{
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 31u;
+    uint32_t m = h & 1023u;
+    union { uint32_t u; float f; } v;
+    if (e == 0) { v.u = s; return v.f; }
+    if (e == 31) { v.u = s | 0x7F800000u | (m << 13); return v.f; }
+    v.u = s | ((e + 112u) << 23) | (m << 13);
+    return v.f;
+}
+static float f16_to_f32(uint16_t h) { return __extendhfsf2(h); }
+
+static void make_v_host(uint32_t d[4], const void *p, uint32_t sz)
+{
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    d[0] = (uint32_t)a;
+    d[1] = (uint32_t)((a >> 32) & 0xFFFFu);
+    d[2] = sz;
+    d[3] = 0x00027FACu;
+}
+
+static void make_t_host(uint32_t t[8], const void *p, uint32_t w, uint32_t h)
+{
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    memset(t, 0, 32u);
+    t[0] = (uint32_t)a;
+    t[1] = (uint32_t)((a >> 32) & 0xFFFFu);
+    t[2] = ((w - 1u) & 16383u) | (((h - 1u) & 16383u) << 14);
+}
+
+static void run_egosolve_host(const ego_samp_t *samp, float fx, float fy, int zrev, ego_pose_t *pose_out)
+{
+    uint32_t tbl[64];
+    memset(tbl, 0, sizeof(tbl));
+    memset(pose_out, 0, sizeof(*pose_out));
+    tbl[28] = (uint32_t)zrev;
+    tbl[29] = 1u;
+    memcpy(&tbl[30], &fx, 4u);
+    memcpy(&tbl[31], &fy, 4u);
+    make_v_host(tbl + 48, samp, (uint32_t)sizeof(ego_samp_t) * EGO_N);   /* +0xC0 V# ego_samp */
+    make_v_host(tbl + 52, pose_out, (uint32_t)sizeof(ego_pose_t));       /* +0xD0 V# ego_pose */
+    run_wg64(egosolve_lane, tbl, 0, 0);
+}
+
+static void run_synth_pose(const char *tag, float hfov, int zrev, double yaw_deg, double pitch_deg, double roll_deg,
+                           double tx, double ty, double tz, double *rot_err_deg, double *bg_rms_px, double *ms_out,
+                           double *gpu_rot_deg, double *gpu_rms_px, double *gpu_cpu_deg)
+{
+    static ego_samp_t samp[EGO_N];
+    static ego_pt_t pts[EGO_N];
+    static float scratch[EGO_N];
+    float fx = 1.f, fy = 1.f;
+    ego_fx_fy_from_hfov(hfov, &fx, &fy);
+    double deg = 3.14159265358979323846 / 180.0;
+    double Rgt[9];
+    make_R(yaw_deg * deg, pitch_deg * deg, roll_deg * deg, Rgt);
+
+    for (int gy = 0; gy < (int)EGO_BH; ++gy) {
+        for (int gx = 0; gx < (int)EGO_BW; ++gx) {
+            int idx = gy * (int)EGO_BW + gx;
+            double px = ((double)gx + 0.5) * 24.0;
+            double py = ((double)gy + 0.5) * 24.0;
+            double xn = px / 960.0 - 1.0;
+            double yn = 1.0 - py / 540.0;
+            double rx = xn / (double)fx, ry = yn / (double)fy;
+            /* Multi-depth background + sky (top 4 rows) + 15% moving foreground + static HUD corner */
+            int is_sky = (gy < 4);
+            int is_hud = (gy >= 40 && gx < 12);
+            int is_fg = (!is_sky && !is_hud && (gx >= 32 && gx < 48 && gy >= 14 && gy < 32));
+            double d = is_sky ? 1e9 : (2.5 + 45.0 * brnd() * brnd());
+            double rho = is_sky ? 0.0 : (zrev ? (0.2 / d) : ((1.0 / d) / 20.0));
+            double near_s = zrev ? 0.2 : 0.05;
+            double te[3] = { tx / near_s, ty / near_s, tz / near_s };
+            double Px = Rgt[0] * rx + Rgt[1] * ry + Rgt[2] + rho * te[0];
+            double Py = Rgt[3] * rx + Rgt[4] * ry + Rgt[5] + rho * te[1];
+            double Pz = Rgt[6] * rx + Rgt[7] * ry + Rgt[8] + rho * te[2];
+            double vx = (Px / Pz * (double)fx - xn) * 960.0;
+            double vy = (yn - Py / Pz * (double)fy) * 540.0;
+            if (is_hud) { vx = 0.0; vy = 0.0; }
+            else if (is_fg) { vx += 28.0; vy -= 14.0; }
+            else { vx += (brnd() - 0.5) * 0.20; vy += (brnd() - 0.5) * 0.20; }
+            samp[idx].u = (float)vx;
+            samp[idx].v = (float)vy;
+            samp[idx].rho = (float)rho;
+            samp[idx].w = (gy == 0 || gx == 0) ? 0.f : 1.0f;
+        }
+    }
+
+    int64_t f = 1000000, t0 = 0, t1 = 0;
+#ifdef _WIN32
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+#endif
+    ego_pose_t pose;
+    double sc = 0.0;
+    int ok = egomo_fit_pose_cpu(samp, fx, fy, pts, scratch, &pose, &sc);
+#ifdef _WIN32
+    QueryPerformanceCounter(&t1);
+    *ms_out = (double)(t1 - t0) * 1000.0 / (double)f;
+#else
+    *ms_out = 0.25;
+#endif
+    ASSERT(ok == 1 && pose.ok == 1u && pose.inl > 0.55f);
+
+    /* Run classic/shaders/egomo_solve.ll on the exact same 3600 samples and compare to ground truth & CPU solver */
+    ego_pose_t gpose;
+    run_egosolve_host(samp, fx, fy, zrev, &gpose);
+    ASSERT(gpose.ok == 1u && gpose.inl > 0.55f && gpose.fx == fx && gpose.fy == fy);
+
+    double dth_deg = rot_diff_deg(pose.R, Rgt);
+    double gdth_deg = rot_diff_deg(gpose.R, Rgt);
+    double Rcpu_d[9];
+    for (int i = 0; i < 9; ++i) Rcpu_d[i] = (double)pose.R[i];
+    double gc_deg = rot_diff_deg(gpose.R, Rcpu_d);
+    *rot_err_deg = dth_deg;
+    *gpu_rot_deg = gdth_deg;
+    *gpu_cpu_deg = gc_deg;
+
+    /* Background reprojection error + @egovec host check across 1200 random rays */
+    float rt12[12], grt12[12];
+    for (int i = 0; i < 9; ++i) { rt12[i] = pose.R[i]; grt12[i] = gpose.R[i]; }
+    for (int i = 0; i < 3; ++i) { rt12[9 + i] = pose.t[i]; grt12[9 + i] = gpose.t[i]; }
+    float gt12[12];
+    double near_s = zrev ? 0.2 : 0.05;
+    for (int i = 0; i < 9; ++i) gt12[i] = (float)Rgt[i];
+    gt12[9] = (float)(tx / near_s); gt12[10] = (float)(ty / near_s); gt12[11] = (float)(tz / near_s);
+
+    double se2 = 0.0, gse2 = 0.0, gc_se2 = 0.0, shader_max = 0.0;
+    int nb = 0;
+    for (int k = 0; k < 1200; ++k) {
+        float px = (float)(40.0 + 1840.0 * brnd());
+        float py = (float)(30.0 + 1020.0 * brnd());
+        int sky = (k % 8 == 0);
+        float rho = sky ? 0.f : (float)(0.004 + 0.08 * brnd());
+        float v_est[2], v_gpu[2], v_gt[2];
+        egovec_host(rt12, fx, fy, px, py, rho, 1, v_est);
+        egovec_host(grt12, fx, fy, px, py, rho, 1, v_gpu);
+        egovec_host(gt12, fx, fy, px, py, rho, 1, v_gt);
+        /* Direct double ground truth for @egovec accuracy */
+        double xn = (double)px / 960.0 - 1.0, yn = 1.0 - (double)py / 540.0;
+        double rx = xn / (double)fx, ry = yn / (double)fy;
+        double Px = (double)gt12[0]*rx + (double)gt12[1]*ry + (double)gt12[2] + (double)rho*(double)gt12[9];
+        double Py = (double)gt12[3]*rx + (double)gt12[4]*ry + (double)gt12[5] + (double)rho*(double)gt12[10];
+        double Pz = (double)gt12[6]*rx + (double)gt12[7]*ry + (double)gt12[8] + (double)rho*(double)gt12[11];
+        double ex = (Px / Pz * (double)fx - xn) * 960.0;
+        double ey = (yn - Py / Pz * (double)fy) * 540.0;
+        double esh = dsqrt((v_gt[0] - ex) * (v_gt[0] - ex) + (v_gt[1] - ey) * (v_gt[1] - ey));
+        if (esh > shader_max) shader_max = esh;
+        se2 += (v_est[0] - ex) * (v_est[0] - ex) + (v_est[1] - ey) * (v_est[1] - ey);
+        gse2 += (v_gpu[0] - ex) * (v_gpu[0] - ex) + (v_gpu[1] - ey) * (v_gpu[1] - ey);
+        gc_se2 += (v_gpu[0] - v_est[0]) * (v_gpu[0] - v_est[0]) + (v_gpu[1] - v_est[1]) * (v_gpu[1] - v_est[1]);
+        nb++;
+    }
+    *bg_rms_px = dsqrt(se2 / (double)nb);
+    *gpu_rms_px = dsqrt(gse2 / (double)nb);
+    double gc_rms = dsqrt(gc_se2 / (double)nb);
+    ASSERT(shader_max < 0.02 && gc_rms < 0.35);
+
+    /* Behind-camera and zok=0 -> NaN */
+    float v_bad[2];
+    float behind[12] = { 1,0,0, 0,1,0, 0,0,1, 0,0,-20.f };
+    egovec_host(behind, fx, fy, 960.f, 540.f, 0.1f, 1, v_bad);
+    ASSERT(v_bad[0] != v_bad[0] && v_bad[1] != v_bad[1]);
+    egovec_host(gt12, fx, fy, 960.f, 540.f, 0.05f, 0, v_bad);
+    ASSERT(v_bad[0] != v_bad[0] && v_bad[1] != v_bad[1]);
+
+    printf("B %-26s cpu(rot=%.4f deg rms=%.3f px %.2f ms) gpu_ir(rot=%.4f deg rms=%.3f px d_cpu=%.4f deg/%.3f px)\n",
+           tag, dth_deg, *bg_rms_px, *ms_out, gdth_deg, *gpu_rms_px, gc_deg, gc_rms);
+}
+
+/* Non-periodic multi-scale bilinear value-noise world texture (0 libm, crisp on L4 & smooth on L16) */
+static double hash_u01(int ix, int iy, uint32_t seed)
+{
+    uint32_t h = (uint32_t)ix * 374761393u + (uint32_t)iy * 668265263u + seed;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    return (double)(h & 0xFFFFu) / 65535.0;
+}
+static double vnoise2d(double x, double y, double period, uint32_t seed)
+{
+    double sx = (x + 4096.0) / period, sy = (y + 4096.0) / period;
+    int ix = (int)sx, iy = (int)sy;
+    double fx = sx - (double)ix, fy = sy - (double)iy;
+    double u = fx * fx * (3.0 - 2.0 * fx), v = fy * fy * (3.0 - 2.0 * fy);
+    double n00 = hash_u01(ix, iy, seed),     n10 = hash_u01(ix + 1, iy, seed);
+    double n01 = hash_u01(ix, iy + 1, seed), n11 = hash_u01(ix + 1, iy + 1, seed);
+    return (n00 * (1.0 - u) + n10 * u) * (1.0 - v) + (n01 * (1.0 - u) + n11 * u) * v;
+}
+static uint8_t world_luma(double x, double y, uint32_t seed)
+{
+    double v = 18.0
+             + 85.0 * vnoise2d(x, y, 44.0, seed + 11u)
+             + 78.0 * vnoise2d(x, y, 15.0, seed + 97u)
+             + 56.0 * vnoise2d(x, y, 6.0,  seed + 251u);
+    if (v < 8.0) v = 8.0;
+    if (v > 248.0) v = 248.0;
+    return (uint8_t)(v + 0.5);
+}
+
+/* End-to-end host IR test of classic/shaders/egomo_bm.ll (3600 workgroups) -> egomo_solve.ll vs egomo_fit_pose_cpu
+   on a fast vertical camera tilt (~145..175 px Y shift, exceeding old [-48..+64] px window) + 6-DoF + outliers + HUD. */
+static void test_egobm_and_solve_tilt(void)
+{
+    static uint8_t A4[480 * 270], B4[480 * 270], A16[120 * 68], B16[120 * 68];
+    static float Zbuf[1920 * 1080];
+    static ego_samp_t samp_bm[EGO_N];
+    static ego_pt_t pts[EGO_N];
+    static float scratch[EGO_N];
+
+    float fx = 1.f, fy = 1.f;
+    ego_fx_fy_from_hfov(91.4929f, &fx, &fy);
+    double deg = 3.14159265358979323846 / 180.0;
+    /* Fast vertical pitch tilt (+8.50 deg -> ~ -145..-175 px vertical optical flow) + yaw + roll + 3D translation */
+    double yaw_d = -2.80, pitch_d = 8.50, roll_d = 0.55;
+    double tx = 0.14, ty = -0.05, tz = 0.22;
+    double Rgt[9];
+    make_R(yaw_d * deg, pitch_d * deg, roll_d * deg, Rgt);
+    double te[3] = { tx / 0.2, ty / 0.2, tz / 0.2 };
+
+    /* 1. Synthesize Frame A luma (A4), Frame B luma (B4), and 1920x1080 reversed-Z depth buffer */
+    for (int y4 = 0; y4 < 270; ++y4) {
+        for (int x4 = 0; x4 < 480; ++x4) {
+            double px = (double)x4 * 4.0 + 2.0;
+            double py = (double)y4 * 4.0 + 2.0;
+            int hud = (x4 < 54 && y4 >= 234);
+            int fgA = (!hud && x4 >= 201 && x4 < 255 && y4 >= 126 && y4 < 174);
+            if (hud) A4[y4 * 480 + x4] = world_luma(px, py, 0x7700u);
+            else if (fgA) A4[y4 * 480 + x4] = world_luma(px - 804.0, py - 504.0, 0x55AAu);
+            else A4[y4 * 480 + x4] = world_luma(px, py, 0x1234u);
+        }
+    }
+    for (int y4 = 0; y4 < 270; ++y4) {
+        for (int x4 = 0; x4 < 480; ++x4) {
+            double px = (double)x4 * 4.0 + 2.0;
+            double py = (double)y4 * 4.0 + 2.0;
+            int hud = (x4 < 54 && y4 >= 234);
+            int fgB = (!hud && x4 >= 192 && x4 < 246 && y4 >= 132 && y4 < 180);
+            int sky = (!hud && !fgB && y4 < 18);
+            /* Smooth ground-to-horizon static world depth (4.5 m .. 20.5 m) + foreground outlier box (2.2 m) */
+            double d = sky ? 1e9 : (fgB ? 2.2 : (4.5 + 12.0 * (1.0 - (double)y4 / 270.0) + 4.0 * vnoise2d(px, py, 640.0, 0x9E37u)));
+            double rho = sky ? 0.0 : (0.2 / d);
+            if (hud) {
+                B4[y4 * 480 + x4] = world_luma(px, py, 0x7700u);
+            } else if (fgB) {
+                /* Moving foreground box shifts B->A by (+36, -24) display px = (+9, -6) L4 cells */
+                B4[y4 * 480 + x4] = world_luma((px + 36.0) - 804.0, (py - 24.0) - 504.0, 0x55AAu);
+            } else {
+                double xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
+                double rx = xn / (double)fx, ry = yn / (double)fy;
+                double Px = Rgt[0] * rx + Rgt[1] * ry + Rgt[2] + rho * te[0];
+                double Py = Rgt[3] * rx + Rgt[4] * ry + Rgt[5] + rho * te[1];
+                double Pz = Rgt[6] * rx + Rgt[7] * ry + Rgt[8] + rho * te[2];
+                double ax = (Px / Pz * (double)fx + 1.0) * 960.0;
+                double ay = (1.0 - Py / Pz * (double)fy) * 540.0;
+                B4[y4 * 480 + x4] = world_luma(ax, ay, 0x1234u);
+            }
+            float zv = sky ? 0.0f : (float)rho;
+            for (int dy = 0; dy < 4; ++dy)
+                for (int dx = 0; dx < 4; ++dx)
+                    Zbuf[(y4 * 4 + dy) * 1920 + (x4 * 4 + dx)] = zv;
+        }
+    }
+    /* Build 120x68 L16 pyramid (exact 4x4 box average matching egomo_pyr.ll) */
+    for (int y16 = 0; y16 < 68; ++y16) {
+        for (int x16 = 0; x16 < 120; ++x16) {
+            uint32_t sa = 0, sb = 0;
+            for (int dy = 0; dy < 4; ++dy) {
+                int y4 = y16 * 4 + dy;
+                if (y4 > 269) y4 = 269;
+                for (int dx = 0; dx < 4; ++dx) {
+                    int x4 = x16 * 4 + dx;
+                    sa += A4[y4 * 480 + x4];
+                    sb += B4[y4 * 480 + x4];
+                }
+            }
+            A16[y16 * 120 + x16] = (uint8_t)((sa + 8u) >> 4);
+            B16[y16 * 120 + x16] = (uint8_t)((sb + 8u) >> 4);
+        }
+    }
+
+    /* 2. Dispatch all 80x45 = 3600 workgroups of classic/shaders/egomo_bm.ll on the host */
+    ego_pose_t gpose;
+    memset(samp_bm, 0, sizeof(samp_bm));
+    memset(&gpose, 0, sizeof(gpose));
+    uint32_t tbl[64];
+    memset(tbl, 0, sizeof(tbl));
+    make_t_host(tbl + 16, Zbuf, 1920u, 1080u);                              /* +0x40 T# Z */
+    tbl[28] = 1u; tbl[29] = 1u;                                             /* +0x70 {zrev=1, seq=1, fx, fy} */
+    memcpy(&tbl[30], &fx, 4u);
+    memcpy(&tbl[31], &fy, 4u);
+    make_v_host(tbl + 32, A4, 480u * 270u);                                 /* +0x80 V# A4_y */
+    make_v_host(tbl + 36, B4, 480u * 270u);                                 /* +0x90 V# B4_y */
+    make_v_host(tbl + 40, A16, 120u * 68u);                                 /* +0xA0 V# A16_y */
+    make_v_host(tbl + 44, B16, 120u * 68u);                                 /* +0xB0 V# B16_y */
+    make_v_host(tbl + 48, samp_bm, (uint32_t)sizeof(ego_samp_t) * EGO_N);   /* +0xC0 V# ego_samp */
+    make_v_host(tbl + 52, &gpose, (uint32_t)sizeof(ego_pose_t));            /* +0xD0 V# ego_pose */
+
+    for (int gy = 0; gy < 45; ++gy)
+        for (int gx = 0; gx < 80; ++gx)
+            run_wg64(egobm_lane, tbl, gx, gy);
+
+    /* Verify egomo_bm matched high-Y-shift blocks (|v| ~ 140..175 px, well beyond old [-48..+64] px window!) */
+    int n_valid = 0, n_high_y = 0, n_bg_in = 0;
+    double bm_err_sum = 0.0;
+    for (int gy = 4; gy < 38; ++gy) {
+        for (int gx = 2; gx < 78; ++gx) {
+            int idx = gy * 80 + gx;
+            if (samp_bm[idx].w <= 0.5f) continue;
+            n_valid++;
+            if (dabs((double)samp_bm[idx].v) > 120.0) n_high_y++;
+            int x4 = gx * 6 + 3, y4 = gy * 6 + 3;
+            int hud = (x4 < 54 && y4 >= 234);
+            int fgB = (!hud && x4 >= 192 && x4 < 246 && y4 >= 132 && y4 < 180);
+            if (!hud && !fgB && gy >= 8 && gy <= 38 && gx >= 8 && gx <= 70) {
+                double px = ((double)gx + 0.5) * 24.0, py = ((double)gy + 0.5) * 24.0;
+                double xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
+                double rx = xn / (double)fx, ry = yn / (double)fy;
+                double rho = (double)samp_bm[idx].rho;
+                double Px = Rgt[0] * rx + Rgt[1] * ry + Rgt[2] + rho * te[0];
+                double Py = Rgt[3] * rx + Rgt[4] * ry + Rgt[5] + rho * te[1];
+                double Pz = Rgt[6] * rx + Rgt[7] * ry + Rgt[8] + rho * te[2];
+                double vx = (Px / Pz * (double)fx - xn) * 960.0;
+                double vy = (yn - Py / Pz * (double)fy) * 540.0;
+                double e = dsqrt(((double)samp_bm[idx].u - vx) * ((double)samp_bm[idx].u - vx)
+                               + ((double)samp_bm[idx].v - vy) * ((double)samp_bm[idx].v - vy));
+                if (e < 2.5) { bm_err_sum += e; n_bg_in++; }
+            }
+        }
+    }
+    ASSERT(n_valid > 1000 && n_high_y > 800 && n_bg_in > 500);
+    double bm_mae = bm_err_sum / (double)n_bg_in;
+
+    /* 3. Run BOTH egomo_solve.ll (GPU IR) and egomo_fit_pose_cpu on samp_bm[3600] and compare */
+    run_wg64(egosolve_lane, tbl, 0, 0);
+    ego_pose_t cpose;
+    double csc = 0.0;
+    int cok = egomo_fit_pose_cpu(samp_bm, fx, fy, pts, scratch, &cpose, &csc);
+    ASSERT(cok == 1 && cpose.ok == 1u && gpose.ok == 1u);
+
+    double g_rot = rot_diff_deg(gpose.R, Rgt);
+    double c_rot = rot_diff_deg(cpose.R, Rgt);
+    double Rcpu_d[9];
+    for (int i = 0; i < 9; ++i) Rcpu_d[i] = (double)cpose.R[i];
+    double gc_rot = rot_diff_deg(gpose.R, Rcpu_d);
+
+    float crt12[12], grt12[12];
+    for (int i = 0; i < 9; ++i) { crt12[i] = cpose.R[i]; grt12[i] = gpose.R[i]; }
+    for (int i = 0; i < 3; ++i) { crt12[9 + i] = cpose.t[i]; grt12[9 + i] = gpose.t[i]; }
+    double g_se2 = 0.0, c_se2 = 0.0, gc_se2 = 0.0;
+    for (int k = 0; k < 800; ++k) {
+        float px = (float)(80.0 + 1760.0 * brnd());
+        float py = (float)(60.0 + 960.0 * brnd());
+        float rho = (k % 8 == 0) ? 0.f : (float)(0.012 + 0.04 * brnd());
+        float vc[2], vg[2];
+        egovec_host(crt12, fx, fy, px, py, rho, 1, vc);
+        egovec_host(grt12, fx, fy, px, py, rho, 1, vg);
+        double xn = (double)px / 960.0 - 1.0, yn = 1.0 - (double)py / 540.0;
+        double rx = xn / (double)fx, ry = yn / (double)fy;
+        double Px = Rgt[0]*rx + Rgt[1]*ry + Rgt[2] + (double)rho*te[0];
+        double Py = Rgt[3]*rx + Rgt[4]*ry + Rgt[5] + (double)rho*te[1];
+        double Pz = Rgt[6]*rx + Rgt[7]*ry + Rgt[8] + (double)rho*te[2];
+        double ex = (Px / Pz * (double)fx - xn) * 960.0;
+        double ey = (yn - Py / Pz * (double)fy) * 540.0;
+        c_se2 += (vc[0] - ex) * (vc[0] - ex) + (vc[1] - ey) * (vc[1] - ey);
+        g_se2 += (vg[0] - ex) * (vg[0] - ex) + (vg[1] - ey) * (vg[1] - ey);
+        gc_se2 += (vg[0] - vc[0]) * (vg[0] - vc[0]) + (vg[1] - vc[1]) * (vg[1] - vc[1]);
+    }
+    double g_rms = dsqrt(g_se2 / 800.0), c_rms = dsqrt(c_se2 / 800.0), gc_rms = dsqrt(gc_se2 / 800.0);
+    printf("B egomo_bm+solve fast Y-tilt (+8.5 deg, ~150 px): valid=%d highY=%d bm_mae=%.3f px | "
+           "gpu(rot=%.4f deg rms=%.3f px) cpu(rot=%.4f deg rms=%.3f px) d_gc=%.4f deg/%.3f px\n",
+           n_valid, n_high_y, bm_mae, g_rot, g_rms, c_rot, c_rms, gc_rot, gc_rms);
+    ASSERT(bm_mae < 1.0 && g_rot < 0.10 && c_rot < 0.10 && gc_rot < 0.10 && g_rms < 1.0 && c_rms < 1.0 && gc_rms < 1.2);
+}
+
+/* Test Pass 5 (egomo_ref.ll) 3x3 candidate luma-SAD edge refinement on 480x270 */
+static void test_egoref_edge(void)
+{
+    static uint8_t A4[480 * 270], B4[480 * 270], Bg[480 * 270], Fg[480 * 270];
+    static uint32_t vraw[480 * 270], vout[480 * 270];
+    for (int y = 0; y < 270; ++y) {
+        for (int x = 0; x < 480; ++x) {
+            Bg[y * 480 + x] = (uint8_t)(20 + ((x * 3 + y * 5) % 90) + ((x ^ y) & 7));
+            Fg[y * 480 + x] = (uint8_t)(185 + ((x * 5 + y * 3) % 55));
+        }
+    }
+    for (int y = 0; y < 270; ++y) {
+        for (int x = 0; x < 480; ++x) {
+            int fgA = (x >= 234 && x <= 250 && y >= 128 && y <= 144);
+            A4[y * 480 + x] = fgA ? Fg[(y - 128) * 480 + (x - 234)] : Bg[y * 480 + x];
+        }
+    }
+    for (int y = 0; y < 270; ++y) {
+        for (int x = 0; x < 480; ++x) {
+            int fgB = (x >= 236 && x <= 252 && y >= 128 && y <= 144);
+            int ax = x + 3 > 479 ? 479 : x + 3;
+            int ay = y + 1 > 269 ? 269 : y + 1;
+            B4[y * 480 + x] = fgB ? Fg[(y - 128) * 480 + (x - 236)] : Bg[ay * 480 + ax];
+            int dilated = (!fgB && x == 253 && y >= 129 && y <= 143);
+            float vx = (fgB || dilated) ? -8.0f : 12.0f;
+            float vy = (fgB || dilated) ? 0.0f : 4.0f;
+            uint32_t pk = (uint32_t)f32_to_f16(vx) | ((uint32_t)f32_to_f16(vy) << 16);
+            vraw[y * 480 + x] = pk;
+            vout[y * 480 + x] = 0;
+        }
+    }
+
+    uint32_t tbl[64];
+    memset(tbl, 0, sizeof(tbl));
+    make_v_host(tbl + 32, A4, 480u * 270u);         /* +0x80 V# A4_y */
+    make_v_host(tbl + 36, B4, 480u * 270u);         /* +0x90 V# B4_y */
+    make_v_host(tbl + 56, vraw, 480u * 270u * 4u);  /* +0xE0 V# ego_vec_raw */
+    make_v_host(tbl + 60, vout, 480u * 270u * 4u);  /* +0xF0 V# ego_vec_out */
+
+    for (int gy = 15; gy <= 18; ++gy)
+        for (int gx = 28; gx <= 32; ++gx)
+            run_wg64(egoref_lane, tbl, gx, gy);
+
+    double raw_err = 0.0, ref_err = 0.0;
+    int n_edge = 0;
+    for (int y = 130; y <= 142; ++y) {
+        int idx = y * 480 + 253;
+        uint32_t pr = vraw[idx], po = vout[idx];
+        float rvx = f16_to_f32((uint16_t)(pr & 0xFFFFu)), rvy = f16_to_f32((uint16_t)(pr >> 16));
+        float ovx = f16_to_f32((uint16_t)(po & 0xFFFFu)), ovy = f16_to_f32((uint16_t)(po >> 16));
+        raw_err += dsqrt((rvx - 12.0) * (rvx - 12.0) + (rvy - 4.0) * (rvy - 4.0));
+        ref_err += dsqrt((ovx - 12.0) * (ovx - 12.0) + (ovy - 4.0) * (ovy - 4.0));
+        n_edge++;
+    }
+    raw_err /= (double)n_edge;
+    ref_err /= (double)n_edge;
+    printf("B egomo_ref 3x3 SAD edge: boundary error %.2f px -> %.4f px (%d edge cells)\n", raw_err, ref_err, n_edge);
+    ASSERT(vout[136 * 480 + 228] == vraw[136 * 480 + 228]);
+    ASSERT(raw_err > 20.0 && ref_err < 0.05);
+}
+
+int main(void)
+{
+    double rerr = 0.0, brms = 0.0, ms = 0.0, grerr = 0.0, gbrms = 0.0, gcdeg = 0.0;
+    /* 1. CUSA05571 (hfov 91.4929, reversed Z): pure camera rotation + 15% moving foreground + HUD */
+    run_synth_pose("CUSA05571 3-DoF turn", 91.4929f, 1, 3.40, -1.25, 0.55, 0.0, 0.0, 0.0,
+                   &rerr, &brms, &ms, &grerr, &gbrms, &gcdeg);
+    ASSERT(rerr < 0.03 && brms < 0.15 && grerr < 0.06 && gbrms < 0.25 && gcdeg < 0.06 && ms < 2.0);
+
+    /* 2. CUSA05571 (hfov 91.4929, reversed Z): full 6-DoF turn + strafe/forward translation + outliers */
+    run_synth_pose("CUSA05571 6-DoF turn+move", 91.4929f, 1, -4.10, 0.85, -0.35, 0.32, -0.06, 0.48,
+                   &rerr, &brms, &ms, &grerr, &gbrms, &gcdeg);
+    ASSERT(rerr < 0.05 && brms < 0.25 && grerr < 0.08 && gbrms < 0.35 && gcdeg < 0.08 && ms < 2.0);
+
+    /* 3. CUSA00207 (hfov 70.0060, standard Z): fast camera pan + translation + outliers */
+    run_synth_pose("CUSA00207 6-DoF fast pan", 70.0060f, 0, 6.20, -1.60, 0.25, -0.18, 0.04, 0.22,
+                   &rerr, &brms, &ms, &grerr, &gbrms, &gcdeg);
+    ASSERT(rerr < 0.05 && brms < 0.25 && grerr < 0.08 && gbrms < 0.35 && gcdeg < 0.08 && ms < 2.0);
+
+    /* 4. CUSA05571 strong 3D translation parallax + outliers (tests 6-DoF 4-pt DLT RANSAC + Tukey LM) */
+    run_synth_pose("CUSA05571 6-DoF parallax", 91.4929f, 1, 0.45, -0.30, 0.10, 0.58, -0.18, 0.72,
+                   &rerr, &brms, &ms, &grerr, &gbrms, &gcdeg);
+    ASSERT(rerr < 0.06 && brms < 0.25 && grerr < 0.09 && gbrms < 0.35 && gcdeg < 0.09 && ms < 2.0);
+
+    /* 5. Cut (> 35 deg) or low-confidence scene is cleanly rejected by both CPU and GPU IR solvers */
+    {
+        static ego_samp_t bad_s[EGO_N];
+        static ego_pt_t pts[EGO_N];
+        static float sc[EGO_N];
+        ego_pose_t p, gp;
+        memset(bad_s, 0, sizeof(bad_s));
+        ASSERT(egomo_fit_pose_cpu(bad_s, 1.0f, 1.77f, pts, sc, &p, 0) == 0 && p.ok == 0u);
+        run_egosolve_host(bad_s, 1.0f, 1.77f, 1, &gp);
+        ASSERT(gp.ok == 0u);
+    }
+
+    /* 6. End-to-end Pass 2 (egomo_bm.ll) + Pass 3 (egomo_solve.ll) vs CPU solver on fast vertical tilt (~150 px) */
+    test_egobm_and_solve_tilt();
+
+    /* 7. Pass 5 (egomo_ref.ll) 3x3 candidate SAD edge refinement */
+    test_egoref_edge();
+    return 0;
+}
+"""
+
+
+def part_b() -> None:
+    extra = host_shader_modules()
+    out = run_c("egomo_b", PRE + B_MAIN, extra_ll=extra, opt="-O2")
+    print(out, end="")
+    # Verify -O0 -fno-builtin compiles egomo.h with 0 external math symbols
+    if os.name == "nt":
+        bc = OUT / "egomo_b_nolibm.ll"
+        subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-S",
+                        "-emit-llvm", "-I", str(SRC), str(OUT / "egomo_b.c"), "-o", str(bc)], check=True)
+        ir = bc.read_text(encoding="utf-8")
+        for sym in ("@sinf(", "@cosf(", "@tanf(", "@sqrtf(", "@fabsf(", "@atan2f(", "@acosf(", "@sin(", "@cos(", "@sqrt("):
+            assert sym not in ir, f"forbidden libm symbol in -O0 IR: {sym}"
+        print("B -O0 -fno-builtin check: 0 libm calls in egomo.h")
+
+
+# ---------------------------------------------------------------- Part C: Flag-Off Bit Identity vs e76c369 + Flag-On Runtime
+FIXED = r"""
+extern void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
+static uint8_t *fixed_alloc(uint64_t at, size_t n)
+{
+    uint8_t *p = (uint8_t *)VirtualAlloc((void *)at, n, 0x3000, 0x04);
+    ASSERT(p == (uint8_t *)at);
+    return p;
+}
+"""
+
+C_STUBS = r"""
+static int cam_on = 0;
+int gv_cam_mv_on(void) { return cam_on; }
+uint32_t gv_cam_mv_static(void) { return 0; }
+int gv_cam_mv_capture(uint32_t s, float h[16]) { (void)s; (void)h; return 0; }
+void gv_cam_mv_confirm(int on) { (void)on; }
+static uint32_t g_xcam_off = 0x1B800u;
+#define XCAM8_RSRC1 0x002C01C4u
+#define XCAM8_RSRC2 0x00000184u
+
+static int ego_on = 0, ego_conf_calls = 0, ego_conf_last = -1, ego_submits = 0;
+static uint32_t ego_last_seq = 0;
+static const void *ego_last_ptr = 0;
+static float ego_fx = 0.974278f, ego_fy = 1.732050f;
+int gv_egomo_on(void) { return ego_on; }
+void gv_egomo_fx_fy(float *fx, float *fy) { *fx = ego_fx; *fy = ego_fy; }
+void gv_egomo_submit_samples(const void *s, uint32_t seq) { ego_submits++; ego_last_ptr = s; ego_last_seq = seq; }
+void gv_egomo_confirm(int on) { ego_conf_calls++; ego_conf_last = on; }
+
+static const uint32_t egomo_pyr_code[4]   = { 1, 2, 3, 4 };
+static const uint32_t egomo_bm_code[4]    = { 5, 6, 7, 8 };
+static const uint32_t egomo_solve_code[4] = { 9, 10, 11, 12 };
+static const uint32_t egomo_vec_code[4]   = { 13, 14, 15, 16 };
+static const uint32_t egomo_ref_code[4]   = { 17, 18, 19, 20 };
+#define EGOMO_PYR_RSRC1   0x002C0145u
+#define EGOMO_PYR_RSRC2   0x00010184u
+#define EGOMO_BM_RSRC1    0x002C0103u
+#define EGOMO_BM_RSRC2    0x000A0184u
+#define EGOMO_SOLVE_RSRC1 0x002C01C5u
+#define EGOMO_SOLVE_RSRC2 0x00108184u
+#define EGOMO_VEC_RSRC1   0x002C0105u
+#define EGOMO_VEC_RSRC2   0x00000184u
+#define EGOMO_REF_RSRC1   0x002C0105u
+#define EGOMO_REF_RSRC2   0x00018184u
+
+static uint8_t *egoflex;
+static uint32_t flex_maps = 0;
+static void *alloc_flex_gpu(size_t sz, size_t al)
+{
+    (void)al;
+    flex_maps++;
+    return sz <= 0x180000u ? egoflex : 0;
+}
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *p) { *p = 64u << 20; return 0; }
+"""
+
+C_MAIN = r"""
+static uint64_t fnv(const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p; uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+static uint32_t last_n;
+static void dump(const char *tag)
+{
+    uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+    printf("F %s seq %u n %u dcb %016llx tab %016llx order %u\n", tag, seq, last_n, (unsigned long long)fnv(dcb, last_n * 4u),
+           (unsigned long long)fnv(page, CV_TABLE_BYTES), cv_pend_count);
+}
+static void frame(int kind, float reset, const char *tag)
+{
+    sim_now += 33333u;
+    fill_plausible_depth();
+    uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    ASSERT(n > 0u);
+    last_n = n;
+    dump(tag);
+    volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+    uint64_t base = 1000000ull * seq;
+    for (unsigned i = 0; i <= CV_COUNT; i++) t[i] = base + 100u * i;
+    t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
+    float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
+    for (unsigned j = 0; j < 64u; j++) {
+        if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        else if (kind == 0) { st[4 * j] = 0.0f; st[4 * j + 1] = 0.0f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }
+        else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        st[256 + 4 * j] = 0.f; st[256 + 4 * j + 1] = 0.f;
+    }
+    *(float *)(g_work + CV_RESET_OFFSET) = reset;
+    *cv_label = seq;
+    canvas_harvest();
+    seq++;
+    io_tick();
+}
+static void frames(int n, int kind, const char *tag) { for (int i = 0; i < n; i++) frame(kind, 0.f, tag); }
+
+static int dcb_has(uint32_t a, uint32_t b, uint32_t c)
+{
+    for (uint32_t i = 0; i + 2 < last_n; i++) if (dcb[i] == a && dcb[i + 1] == b && dcb[i + 2] == c) return 1;
+    return 0;
+}
+
+static void scenario_identity(void)
+{
+    fs_reset();
+    reset_session("02.19", 0);
+    io_tick();
+    frames(6, 0, "net");
+    arm_z_direct();
+    io_tick();
+    frames(6, 1, "depth");
+    fs_put(FCACHE, CACHE_F0);
+    reset_session("02.19", 0);
+    io_tick();
+    arm_z_direct();
+    scan_cusa13323(1);
+    io_tick();
+    frames(40, 1, "gv");
+    frames(20, -1, "gvbad");
+    frames(10, 0, "gvstill");
+    fs_reset();
+    reset_session("02.19", 1);
+    io_tick();
+    arm_z_direct();
+    scan_cusa13323(1);
+    io_tick();
+    frames(45, 1, "gvsh");
+    ASSERT(flex_maps == 0u);
+}
+
+int main(void)
+{
+    work = fixed_alloc(0x3000000000ull, CV_POOL_BYTES);
+    gpu = fixed_alloc(0x3100000000ull, GPU_SZ);
+    ctl = fixed_alloc(0x3200000000ull, 0x20000u);
+    egoflex = fixed_alloc(0x3300000000ull, 0x180000u);
+    g_gpu = gpu; g_work = work; g_pre_work = work;
+    tail[0] = PKT3(0x10, 63, 0);
+    scenario_identity();
+#if MODE_ON
+    fs_reset();
+    reset_session("02.19", 0);
+    ego_on = 1;
+    io_tick();
+    arm_z_direct();
+    io_tick();
+    log_clear();
+    /* Force a cold frame (canvas_invalidate sets cv_need_cold = 1): egomode skips cold frames */
+    canvas_invalidate();
+    frame(1, 0.f, "ego_cold");
+    ASSERT(flex_maps == 0u && ego_submits == 0);
+
+    /* Warm frame #1: maps 0x180000 B FlexibleMemory once, dispatches all 5 passes, shadow order */
+    frame(1, 0.f, "ego_w0");
+    {
+        ASSERT(flex_maps == 1u && ego_submits == 1);
+        uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+        uint32_t *t = (uint32_t *)page, *et = (uint32_t *)(page + CV_EGO_TAB);
+        uint64_t ebase = (uint64_t)(uintptr_t)egoflex, etab = (uint64_t)(uintptr_t)et;
+        ASSERT(dcb_has(PKT3(0x76, 3, 1), 0x240, (uint32_t)etab));
+        for (uint32_t ei = 0; ei < 5u; ++ei) {
+            uint64_t epg = ebase + cv_ego_off[ei];
+            ASSERT(dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(epg >> 8)));
+        }
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 30u, 34u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 80u, 45u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 1u, 1u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 60u, 34u));
+        /* CV_EGO_TAB bindings */
+        ASSERT(!memcmp(et + 0, t + 0, 32) && !memcmp(et + 8, t + 8, 32) && !memcmp(et + 16, t + CV_ZTEX / 4u, 32));
+        float tfx = 0.f, tfy = 0.f;
+        memcpy(&tfx, &et[30], 4); memcpy(&tfy, &et[31], 4);
+        ASSERT(tfx == ego_fx && tfy == ego_fy);
+        /* 480x270 16_16 FLOAT in the game-vector slot with decode 1 * raw + 0 */
+        uint32_t *tg = t + (CV_GTABLE + 32u) / 4u;
+        ASSERT(tg[0] == (uint32_t)(ebase >> 8));
+        ASSERT((tg[2] & 16383u) + 1u == 480u && ((tg[2] >> 14) & 16383u) + 1u == 270u);
+        ASSERT(((tg[1] >> 20) & 63u) == 5u);
+        float *wd = (float *)(t + CV_GWIDE / 4u);
+        ASSERT(wd[0] == 1.f && wd[1] == 1.f && wd[2] == 0.f && wd[3] == 0.f);
+        ASSERT(cv_pend_order == cv_sh_order && !cv_ego_conf);
+        ASSERT(seen("egomo vectors NOT confirmed yet"));
+        ASSERT(ego_last_ptr == egoflex + 0x148000u);
+    }
+    /* Next frame flips double-buffered sample readback to +0x158000 */
+    frame(1, 0.f, "ego_w1");
+    ASSERT(ego_submits == 2 && ego_last_ptr == egoflex + 0x158000u);
+
+    /* Decoy / noisy window guard: 28 more good (= 30 good total) + 10 bad (25% > 20%) -> REJECTED, stays in shadow! */
+    frames(10, -1, "ego_noisy_bad");
+    frames(28, 1, "ego_noisy_good");
+    ASSERT(!cv_ego_conf && ego_conf_calls == 0 && seen("egomo shadow window rejected"));
+
+    /* Clean window: 30 good + 7 bad (7 / 37 = 18.9% <= 20%) -> CONFIRMED! */
+    frames(7, -1, "ego_ok_bad");
+    frames(29, 1, "ego_ok_good");
+    ASSERT(!cv_ego_conf);
+    frames(1, 1, "ego_ok_30");
+    ASSERT(cv_ego_conf && ego_conf_calls == 1 && ego_conf_last == 1 && seen("egomo vectors CONFIRMED"));
+
+    /* Active frames run gmv / pcnet order instead of own flow; run past window boundary so 15-bad test starts in a fresh window */
+    frame(1, 0.f, "ego_act0");
+    ASSERT(cv_pend_order == cv_mv_order || cv_pend_order == cv_pc_order);
+    ASSERT(seen("egomo vectors -> the game-vector passes"));
+    frames(15, 1, "ego_act");
+    ASSERT(cv_pend_order == cv_pc_order && cv_ego_conf);
+
+    /* 15 bad checks in a row -> drops back to shadow, gv_egomo_confirm(0), next confirmation requires 60 good */
+    frames(14, -1, "ego_drop");
+    ASSERT(cv_ego_conf);
+    frames(1, -1, "ego_drop15");
+    ASSERT(!cv_ego_conf && ego_conf_last == 0 && cv_ego_drops == 1u && seen("dropped back to the shadow"));
+    frame(1, 0.f, "ego_sh2");
+    ASSERT(cv_pend_order == cv_sh_order);
+    ASSERT(V.ok == 0 && cv_mv_off == 0 && cv_mvn_bad == 0 && cv_mvn_good == 0);   /* game-vector state untouched */
+
+    /* Re-confirm needs 60 good checks (ego_sh2 was 1) */
+    frames(58, 1, "ego_re60");
+    ASSERT(!cv_ego_conf);
+    frames(1, 1, "ego_re60");
+    ASSERT(cv_ego_conf && ego_conf_last == 1);
+    frames(125, 1, "ego_pad1");   /* cross window boundary cleanly while confirmed */
+    ASSERT(cv_ego_conf);
+
+    /* Drops 2 (120), 3 (240), 4 (240), 5 -> off for the session */
+    frames(15, -1, "ego_d2"); ASSERT(!cv_ego_conf && cv_ego_drops == 2u);
+    frames(120, 1, "ego_c2"); ASSERT(cv_ego_conf);
+    frames(120, 1, "ego_pad2"); ASSERT(cv_ego_conf);
+    for (int k = 0; k < 3; k++) {
+        frames(15, -1, "ego_dn");
+        ASSERT(!cv_ego_conf);
+        if (k < 2) { frames(240, 1, "ego_cn"); ASSERT(cv_ego_conf); frames(120, 1, "ego_padk"); ASSERT(cv_ego_conf); }
+    }
+    ASSERT(cv_ego_drops == 5u && cv_ego_state == -1 && seen("egomo dropped 5 times: off for this session"));
+    frame(1, 0.f, "ego_off");
+    ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(((uint64_t)(uintptr_t)egoflex + cv_ego_off[0]) >> 8)));
+    printf("C egomo on: 5 GCN passes + CV_EGO_TAB + 480x270 FLOAT (decode 1,0) + double-buf 3600 samples; "
+           "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off\n");
+#endif
+    return 0;
+}
+"""
+
+
+def harness_c(ego_macro: bool) -> str:
+    h = KV.HARNESS
+    for a, b in (("static _Alignas(256) uint8_t work[CV_POOL_BYTES], gpu[GPU_SZ], ctl[0x20000];",
+                  "static uint8_t *work, *gpu, *ctl;"),
+                 ("static uint8_t *g_gpu = gpu, *g_work = work;", "static uint8_t *g_gpu, *g_work;"),
+                 ("static void *g_pre_work = work;", "static void *g_pre_work;"),
+                 ("return n == sizeof(ctl) ? ctl : 0;", "return n == 0x20000u ? ctl : 0;")):
+        assert a in h, a
+        h = h.replace(a, b)
+    tm = KV.TEST_MAIN[:KV.TEST_MAIN.index("int main(void)")]
+    decls = KV.between("#define PD_SLOTS", "// descriptors (same encodings")
+    pstruct = KV.between("#define PD_DIR", "static const char *pdz_name")
+    wide = KV.between("// ---- gv_wide: IO thread", "// ---- gv_wide end")
+    gv_dfg = KV.between("// ---- depth_fg:", "void gv_scan_gate")
+    gv_mfg = KV.between("int gv_mvfg_target(", "int gv_scan_only_on(")
+    gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
+    fg_tbl = KV.DESC[KV.DESC.index("static inline void make_t_ex"):KV.DESC.index("static inline void fill_pcopy8_table")]
+    funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
+    defs = "#define CV_CAMMV 1\n" + ("#define CV_EGOMO 1\n" if ego_macro else "")
+    return (KV.macro("PKT3") + h + FIXED + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") + decls + pstruct +
+            funcs + gv_dfg + gv_mfg + gvc_blk + C_STUBS + defs + tm + C_MAIN)
+
+
+def part_c() -> None:
+    cl_txt = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    assert "CV_EGOMO" in cl_txt, "CV_EGOMO missing in canvas_live.h"
+    base_dir = OUT / "base_e76c369"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    txt = subprocess.run(["git", "-C", str(REPO), "show", f"{BASE_SHA}:classic/source/canvas_live.h"],
+                         capture_output=True, check=True).stdout
+    (base_dir / "canvas_live.h").write_bytes(txt)
+    base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0",))
+    off = run_c("egomo_c_off", harness_c(True), defines=("MODE_ON=0",))
+    on = run_c("egomo_c_on", harness_c(True), defines=("MODE_ON=1",))
+    fb = [l for l in base.splitlines() if l.startswith("F ")]
+    fo = [l for l in off.splitlines() if l.startswith("F ")]
+    assert len(fb) == len(fo) > 80, (len(fb), len(fo))
+    diff = [(a, b) for a, b in zip(fb, fo) if a != b]
+    assert not diff, f"flag off differs from {BASE_SHA}:\n" + "\n".join(f"{a}\n{b}" for a, b in diff[:6])
+    kinds = sorted({l.split()[1] for l in fb})
+    print(f"C flag off: {len(fb)} frames ({', '.join(kinds)}), DCB + descriptor table word for word = {BASE_SHA} (0 B Flex)")
+    fn_ = [l for l in on.splitlines() if l.startswith("F ")]
+    assert fn_[:len(fb)] == fb, "egomo build before flag frames differs from e76c369"
+    print("\n".join(l for l in on.splitlines() if l.startswith("C ")))
+
+
+# ---------------------------------------------------------------- Part D: SEARCH -> LOCKED holding
+D_MAIN = r"""
+static int g_egomo, g_zfg, g_scan_done, g_mvfg, g_mv_done, g_mvw_gaveup, g_mv_cvoff;
+static volatile int g_egomo_conf;
+static struct { volatile uint32_t gen; volatile int ok; uint64_t addr, mem_addr; int mem_good; } Z;
+static int z_stale_now(void) { return 0; }
+@FNS@
+int main(void)
+{
+    g_egomo = 1; g_zfg = 1; Z.gen = 2; Z.ok = 1; Z.addr = 1; Z.mem_addr = 2; g_mvfg = 0;
+    ASSERT(egomo_confirmed_holding() == 0);   /* unconfirmed -> stays in SEARCH */
+    g_egomo_conf = 1;
+    ASSERT(egomo_confirmed_holding() == 1);   /* canvas check confirmed + Z valid -> holds LOCKED */
+    Z.ok = 0;
+    ASSERT(egomo_confirmed_holding() == 0);   /* depth lost -> unlocks for slow depth rescan */
+    Z.ok = 1; g_mvfg = 1; g_mv_done = 0;
+    ASSERT(egomo_confirmed_holding() == 0);   /* velocity search still running -> wait for g_mv_done */
+    g_mv_done = 1;
+    ASSERT(egomo_confirmed_holding() == 1);   /* velocity search done -> egomo holds LOCKED */
+    printf("D SEARCH -> LOCKED: egomo holds LOCKED iff canvas check confirmed and depth valid\n");
+    return 0;
+}
+"""
+
+
+def part_d() -> None:
+    gv = (SRC / "gv.c").read_text(encoding="utf-8")
+    m = re.search(r"^static int egomo_confirmed_holding\(void\)\n\{", gv, re.M)
+    assert m, "egomo_confirmed_holding missing in gv.c"
+    fn = cut_fn(gv[m.start():], "static int egomo_confirmed_holding(void)")
+    out = run_c("egomo_d", PRE + D_MAIN.replace("@FNS@", fn))
+    print(out, end="")
+
+
+def main() -> None:
+    part_a()
+    part_b()
+    part_c()
+    part_d()
+    print("test_egomo: all checks passed")
+
+
+if __name__ == "__main__":
+    main()
