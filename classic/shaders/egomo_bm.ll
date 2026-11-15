@@ -2,8 +2,8 @@
 ; tgid_y=1
 ; EGOMO pass 2 (egomo_bm): coarse-to-fine 80x45 static-world block matching + Z32F depth & texture gating.
 ; Dispatch (80, 45) groups of 64 lanes (1 group = 1 block of 24x24 display px = 6x6 L4 cells).
-; Stage 1: 256-offset coarse search on L16 (120x68, +-256 x +-64 display px) using zero-mean 3x3 SAD + non-adjacent
-;          second-peak uniqueness ratio.
+; Stage 1: 1024-offset coarse search on L16 (120x68, [-240..+256] x [-240..+256] display px; [-248..+264] px after L4)
+;          with 34x34 LDS tile preload, zero-mean 3x3 SAD, and non-adjacent second-peak uniqueness ratio.
 ; Stage 2: 5x5 quarter-cell refinement on L4 (480x270, 6x6 block MAE) + 1D parabolic sub-pixel interpolation.
 ; Stage 3: 2x2 game depth (T# Z) nearest/range check -> writes ego_samp_t {u, v, rho, w} to V# ego_samp.
 ; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch / 0 int-div.
@@ -23,7 +23,8 @@ declare i32 @llvm.smin.i32(i32, i32)
 declare i32 @llvm.abs.i32(i32, i1 immarg)
 
 @b16z = internal addrspace(3) global [12 x float] undef, align 16
-@csad = internal addrspace(3) global [256 x float] undef, align 16
+@a16t = internal addrspace(3) global [1224 x float] undef, align 16
+@csad = internal addrspace(3) global [1024 x float] undef, align 16
 @r_s  = internal addrspace(3) global [64 x float] undef, align 16
 @r_k  = internal addrspace(3) global [64 x i32] undef, align 16
 @b4b  = internal addrspace(3) global [48 x float] undef, align 16
@@ -96,7 +97,7 @@ entry:
   %c3 = and i32 %tid, 3
   %ok3 = icmp ult i32 %c3, 3
   %ld_b16 = and i1 %in11, %ok3
-  br i1 %ld_b16, label %do_b16, label %sync_b16
+  br i1 %ld_b16, label %do_b16, label %pre_a16
 do_b16:
   %r3 = lshr i32 %tid, 2
   %dx3 = add i32 %c3, -1
@@ -106,7 +107,37 @@ do_b16:
   %bv16 = call float @ld_u8(<4 x i32> %vb16, i32 %bx16, i32 %by16, i32 120, i32 67, i32 119)
   %pb16s = getelementptr [12 x float], ptr addrspace(3) @b16z, i32 0, i32 %tid
   store float %bv16, ptr addrspace(3) %pb16s, align 4
-  br label %sync_b16
+  br label %pre_a16
+
+pre_a16:
+  ; Coalesced 64-lane preload of 34x34 A16 search tile (ox, oy in [-16..+17]) into @a16t (stride 36)
+  br label %a16_loop
+a16_loop:
+  %li = phi i32 [ 0, %pre_a16 ], [ %lin, %a16_nx ]
+  %li64 = shl i32 %li, 6
+  %tidx = add i32 %li64, %tid
+  %in_tile = icmp ult i32 %tidx, 1156
+  br i1 %in_tile, label %do_a16, label %a16_nx
+do_a16:
+  ; ty = (tidx * 1928) >> 16 is exact tidx / 34 for all tidx in [0..1155] (0 int-div)
+  %ymul = mul i32 %tidx, 1928
+  %ty16 = lshr i32 %ymul, 16
+  %ty34 = mul i32 %ty16, 34
+  %tx16 = sub i32 %tidx, %ty34
+  %ox16 = add i32 %tx16, -16
+  %oy16 = add i32 %ty16, -16
+  %ax16p = add i32 %x16, %ox16
+  %ay16p = add i32 %y16, %oy16
+  %av16p = call float @ld_u8(<4 x i32> %va16, i32 %ax16p, i32 %ay16p, i32 120, i32 67, i32 119)
+  %ty36 = mul i32 %ty16, 36
+  %toff = add i32 %ty36, %tx16
+  %pa16t = getelementptr [1224 x float], ptr addrspace(3) @a16t, i32 0, i32 %toff
+  store float %av16p, ptr addrspace(3) %pa16t, align 4
+  br label %a16_nx
+a16_nx:
+  %lin = add i32 %li, 1
+  %lmore = icmp ult i32 %lin, 19
+  br i1 %lmore, label %a16_loop, label %sync_b16
 
 sync_b16:
   fence syncscope("workgroup") release
@@ -149,20 +180,20 @@ sync_zm:
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
 
-  ; 4 passes x 64 lanes = 256 coarse candidates: dx in [-15..16], dy in [-3..4]
+  ; 16 passes x 64 lanes = 1024 coarse candidates: dx in [-15..16], dy in [-15..16] ([-240..+256] px in X & Y)
   br label %cpass
 cpass:
   %ps = phi i32 [ 0, %sync_zm ], [ %psn, %cpass_end ]
   %lbs = phi float [ 1000.0, %sync_zm ], [ %lbsn, %cpass_end ]
-  %lbk = phi i32 [ 111, %sync_zm ], [ %lbkn, %cpass_end ]
+  %lbk = phi i32 [ 495, %sync_zm ], [ %lbkn, %cpass_end ]
   %ps64 = shl i32 %ps, 6
   %k = add i32 %ps64, %tid
   %kx = and i32 %k, 31
   %ky = lshr i32 %k, 5
   %dx = add i32 %kx, -15
-  %dy = add i32 %ky, -3
-  %cx16 = add i32 %x16, %dx
-  %cy16 = add i32 %y16, %dy
+  %dy = add i32 %ky, -15
+  %tbase0 = mul i32 %ky, 36
+  %tbase = add i32 %tbase0, %kx
   br label %amean_loop
 amean_loop:
   %ai = phi i32 [ 0, %cpass ], [ %ain, %amean_loop ]
@@ -170,11 +201,11 @@ amean_loop:
   %ac3 = and i32 %ai, 3
   %ar3 = lshr i32 %ai, 2
   %aok = icmp ult i32 %ac3, 3
-  %adx = add i32 %ac3, -1
-  %ady = add i32 %ar3, -1
-  %ax = add i32 %cx16, %adx
-  %ay = add i32 %cy16, %ady
-  %av = call float @ld_u8(<4 x i32> %va16, i32 %ax, i32 %ay, i32 120, i32 67, i32 119)
+  %ar36 = mul i32 %ar3, 36
+  %aoff0 = add i32 %tbase, %ar36
+  %aoff = add i32 %aoff0, %ac3
+  %pat1 = getelementptr [1224 x float], ptr addrspace(3) @a16t, i32 0, i32 %aoff
+  %av = load float, ptr addrspace(3) %pat1, align 4
   %avs = select i1 %aok, float %av, float 0.0
   %asumn = fadd float %asum, %avs
   %ain = add i32 %ai, 1
@@ -189,11 +220,11 @@ asad_loop:
   %bc3 = and i32 %bi, 3
   %br3 = lshr i32 %bi, 2
   %bok = icmp ult i32 %bc3, 3
-  %bdx = add i32 %bc3, -1
-  %bdy = add i32 %br3, -1
-  %bx = add i32 %cx16, %bdx
-  %by = add i32 %cy16, %bdy
-  %av2 = call float @ld_u8(<4 x i32> %va16, i32 %bx, i32 %by, i32 120, i32 67, i32 119)
+  %br36 = mul i32 %br3, 36
+  %boff0 = add i32 %tbase, %br36
+  %boff1 = add i32 %boff0, %bc3
+  %pat2 = getelementptr [1224 x float], ptr addrspace(3) @a16t, i32 0, i32 %boff1
+  %av2 = load float, ptr addrspace(3) %pat2, align 4
   %azm = fsub float %av2, %amean
   %pbz = getelementptr [12 x float], ptr addrspace(3) @b16z, i32 0, i32 %bi
   %bzm = load float, ptr addrspace(3) %pbz, align 4
@@ -213,13 +244,13 @@ cpass_end:
   %pen = fmul float %mdf, 0x3F50624DE0000000
   %pen2 = fmul float %pen, 0.25
   %ctot = fadd float %cs_n, %pen2
-  %pcs = getelementptr [256 x float], ptr addrspace(3) @csad, i32 0, i32 %k
+  %pcs = getelementptr [1024 x float], ptr addrspace(3) @csad, i32 0, i32 %k
   store float %cs_n, ptr addrspace(3) %pcs, align 4
   %cwin = fcmp olt float %ctot, %lbs
   %lbsn = select i1 %cwin, float %ctot, float %lbs
   %lbkn = select i1 %cwin, i32 %k, i32 %lbk
   %psn = add i32 %ps, 1
-  %pmore = icmp ult i32 %psn, 4
+  %pmore = icmp ult i32 %psn, 16
   br i1 %pmore, label %cpass, label %creduce
 
 creduce:
@@ -236,7 +267,7 @@ pick_c1:
 r1loop:
   %ri = phi i32 [ 0, %pick_c1 ], [ %rin, %r1loop ]
   %bs1 = phi float [ 1000.0, %pick_c1 ], [ %bs1n, %r1loop ]
-  %bk1 = phi i32 [ 111, %pick_c1 ], [ %bk1n, %r1loop ]
+  %bk1 = phi i32 [ 495, %pick_c1 ], [ %bk1n, %r1loop ]
   %prsi = getelementptr [64 x float], ptr addrspace(3) @r_s, i32 0, i32 %ri
   %prki = getelementptr [64 x i32], ptr addrspace(3) @r_k, i32 0, i32 %ri
   %rv = load float, ptr addrspace(3) %prsi, align 4
@@ -250,7 +281,7 @@ r1loop:
 st_c1:
   %pw0 = getelementptr [4 x i32], ptr addrspace(3) @win, i32 0, i32 0
   store i32 %bk1n, ptr addrspace(3) %pw0, align 4
-  %pcs1 = getelementptr [256 x float], ptr addrspace(3) @csad, i32 0, i32 %bk1n
+  %pcs1 = getelementptr [1024 x float], ptr addrspace(3) @csad, i32 0, i32 %bk1n
   %raw_s1 = load float, ptr addrspace(3) %pcs1, align 4
   %pwf0 = getelementptr [4 x float], ptr addrspace(3) @winf, i32 0, i32 0
   store float %raw_s1, ptr addrspace(3) %pwf0, align 4
@@ -281,12 +312,12 @@ s2loop:
   %farx = icmp ugt i32 %addx, 1
   %fary = icmp ugt i32 %addy, 1
   %far = or i1 %farx, %fary
-  %pqcs = getelementptr [256 x float], ptr addrspace(3) @csad, i32 0, i32 %qk
+  %pqcs = getelementptr [1024 x float], ptr addrspace(3) @csad, i32 0, i32 %qk
   %qs = load float, ptr addrspace(3) %pqcs, align 4
   %qsel = select i1 %far, float %qs, float 1000.0
   %ls2n = call float @llvm.minnum.f32(float %ls2, float %qsel)
   %qn = add i32 %q, 1
-  %qmore = icmp ult i32 %qn, 4
+  %qmore = icmp ult i32 %qn, 16
   br i1 %qmore, label %s2loop, label %s2red
 
 s2red:
@@ -316,7 +347,7 @@ sync_ld6:
 
   ; Fine 5x5 quarter-cell refinement around (vx0, vy0)
   %dx1 = add i32 %k1x, -15
-  %dy1 = add i32 %k1y, -3
+  %dy1 = add i32 %k1y, -15
   %vx0 = shl i32 %dx1, 2
   %vy0 = shl i32 %dy1, 2
   %in40 = icmp ult i32 %tid, 40

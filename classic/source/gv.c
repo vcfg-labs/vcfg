@@ -5489,21 +5489,13 @@ int gv_egomo_load(void *(*alloc)(size_t len, size_t align, int type))
     if (n < 0) n = 0;
     b[n] = 0;
     if (!strcmp(g_title, "UNKNOWN")) gv_read_title();
-    // Empty file (touch /data/bb_probe/egomo), '*', '1', 'on', 'all' or listed CUSAxxxxx (with regional family) -> on
-    int empty = 1;
-    for (int i = 0; i < n; i++) {
-        char c = b[i];
-        if (c == '#') { while (i < n && b[i] != '\n') i++; continue; }
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != ',' && c != ';') { empty = 0; break; }
-    }
-    int on = empty ? 1 : cam_mv_flag_decide(b, g_title, gvcam_same_title);
-    if (!on) return 0;
+    // '*', '1', 'on', 'all' or listed CUSAxxxxx (with regional family, optional hfov=<deg>) -> on; empty / absent / '0' / 'off' -> off
+    float hfov = 75.0f;
+    int pinned = 0;
+    if (!egomo_flag_decide(b, g_title, gv_same_title, &hfov, &pinned)) return 0;
 
     g_egomo = 1;
-    g_ego_pinned = 0;
-    float hfov = 75.0f;
-    if (gv_same_title(g_title, "CUSA05571")) { hfov = 91.4929f; g_ego_pinned = 1; }
-    else if (gv_same_title(g_title, "CUSA00207")) { hfov = 70.0060f; g_ego_pinned = 1; }
+    g_ego_pinned = pinned;
     egomo_publish_hfov(hfov);
 
     if (!g_probe) {

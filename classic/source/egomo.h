@@ -157,9 +157,9 @@ static inline float egomo_default_hfov(const char *title, int (*same_fn)(const c
 }
 
 /* Parse /data/bb_probe/egomo:
-   - NULL -> 0 (file absent: off)
-   - "0" or "off" -> 0
-   - empty / whitespace / comments only, or "1" / "*" / "all" / "on" -> 1
+   - NULL or empty / whitespace / comments only -> 0 (off)
+   - "0" or "off" -> 0 (off)
+   - "1" / "*" / "all" / "on" -> 1 (on for every title)
    - CUSAxxxxx tokens -> 1 if matching title (or regional family via same_fn)
    - optional "hfov=<deg>" token sets *hfov_out (35..135 deg) and *hfov_fixed = 1 */
 static inline int egomo_flag_decide(const char *text, const char *title,
@@ -172,7 +172,7 @@ static inline int egomo_flag_decide(const char *text, const char *title,
     if (hfov_fixed && def_fov > 0.0f) *hfov_fixed = 1;
     if (!text) return 0;
 
-    int seen_target = 0, match = 0, global_on = 0;
+    int match = 0, global_on = 0;
     const char *p = text;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';' || *p == '\r' || *p == '\n') ++p;
@@ -202,10 +202,9 @@ static inline int egomo_flag_decide(const char *text, const char *title,
             }
             continue;
         }
-        if (!seen_target && ((n == 1u && s[0] == '0') ||
-            (n == 3u && (s[0] | 32) == 'o' && (s[1] | 32) == 'f' && (s[2] | 32) == 'f')))
+        if ((n == 1u && s[0] == '0') ||
+            (n == 3u && (s[0] | 32) == 'o' && (s[1] | 32) == 'f' && (s[2] | 32) == 'f'))
             return 0;
-        seen_target = 1;
         if ((n == 1u && (s[0] == '1' || s[0] == '*')) ||
             (n == 2u && (s[0] | 32) == 'o' && (s[1] | 32) == 'n') ||
             (n == 3u && (s[0] | 32) == 'a' && (s[1] | 32) == 'l' && (s[2] | 32) == 'l')) {
@@ -221,7 +220,6 @@ static inline int egomo_flag_decide(const char *text, const char *title,
                 match = 1;
         }
     }
-    if (!seen_target) return 1;   /* empty file -> enabled for every title */
     return global_on || match;
 }
 
@@ -354,19 +352,29 @@ static inline double ego_irls_refine(const ego_pt_t *pts, int n, float *scratch,
         double kh = 2.0 * sig, kh2 = kh * kh, ct = 4.685 * sig, ct2 = ct * ct, inv_ct2 = 1.0 / ct2;
 
         double H[36] = {0}, g[6] = {0}, wsum = 0.0, cost0 = 0.0;
+        double c_ceil = huber ? (2.0 * kh2) : (ct2 * (1.0 / 6.0));
         for (int i = 0; i < n; ++i) {
             float rn2f = rn2_b[i];
-            if (rn2f < 0.0f) continue;
+            if (rn2f < 0.0f) { cost0 += c_ceil; continue; }
             double rn2 = (double)rn2f, wt = 0.0;
             if (huber) {
-                wt = (rn2 <= kh2) ? 1.0 : (kh / ((double)ego_sqrtf(rn2f) + 1e-12));
+                if (rn2 <= kh2) {
+                    wt = 1.0;
+                    cost0 += 0.5 * rn2;
+                } else {
+                    double r = (double)ego_sqrtf(rn2f);
+                    wt = kh / (r + 1e-12);
+                    cost0 += kh * (r - 0.5 * kh);
+                }
             } else if (rn2 < ct2) {
                 double q = 1.0 - rn2 * inv_ct2;
                 wt = q * q;
+                cost0 += (ct2 * (1.0 / 6.0)) * (1.0 - q * q * q);
+            } else {
+                cost0 += ct2 * (1.0 / 6.0);
             }
             if (!(wt > 0.0)) continue;
             wsum += wt;
-            cost0 += wt * rn2;
 
             double rx = pts[i].rx, ry = pts[i].ry, rho = pts[i].rho;
             double Rd0 = R[0] * rx + R[1] * ry + R[2];
@@ -403,7 +411,7 @@ static inline double ego_irls_refine(const ego_pt_t *pts, int n, float *scratch,
             for (int a = 3; a < 6; ++a) {
                 H[a * 6 + a] += lam_t;
                 g[a] -= lam_t * t_io[a - 3];
-                cost0 += lam_t * t_io[a - 3] * t_io[a - 3];
+                cost0 += 0.5 * lam_t * t_io[a - 3] * t_io[a - 3];
             }
         }
 
@@ -427,22 +435,23 @@ static inline double ego_irls_refine(const ego_pt_t *pts, int n, float *scratch,
                 double P0 = Rnew[0] * rx + Rnew[1] * ry + Rnew[2] + rho * tn[0];
                 double P1 = Rnew[3] * rx + Rnew[4] * ry + Rnew[5] + rho * tn[1];
                 double P2 = Rnew[6] * rx + Rnew[7] * ry + Rnew[8] + rho * tn[2];
-                if (!(P2 > 1e-4)) continue;
+                if (!(P2 > 1e-4)) { cost1 += c_ceil; continue; }
                 double invz = 1.0 / P2;
                 double ru0 = (double)pts[i].u - (P0 * invz - rx) * sx;
                 double rv0 = (double)pts[i].v + (P1 * invz - ry) * sy;
                 double rn2 = ru0 * ru0 + rv0 * rv0;
-                double wt = 0.0;
                 if (huber) {
-                    wt = (rn2 <= kh2) ? 1.0 : (kh / ((double)ego_sqrtf((float)rn2) + 1e-12));
+                    if (rn2 <= kh2) cost1 += 0.5 * rn2;
+                    else cost1 += kh * ((double)ego_sqrtf((float)rn2) - 0.5 * kh);
                 } else if (rn2 < ct2) {
                     double q = 1.0 - rn2 * inv_ct2;
-                    wt = q * q;
+                    cost1 += (ct2 * (1.0 / 6.0)) * (1.0 - q * q * q);
+                } else {
+                    cost1 += ct2 * (1.0 / 6.0);
                 }
-                cost1 += wt * rn2;
             }
             if (cols == 6) {
-                for (int a = 0; a < 3; ++a) cost1 += lam_t * tn[a] * tn[a];
+                for (int a = 0; a < 3; ++a) cost1 += 0.5 * lam_t * tn[a] * tn[a];
             }
             if (cost1 <= cost0 + 1e-6) {
                 w_io[0] = wn[0]; w_io[1] = wn[1]; w_io[2] = wn[2];
@@ -551,9 +560,17 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     if (score_out) *score_out = 1.0;
     if (!(fx > 0.1f && fy > 0.1f)) return 0;
 
+    uint32_t n_val = 0u, n_mov = 0u;
+    for (uint32_t idx = 0; idx < EGO_N; ++idx) {
+        float w = samp[idx].w;
+        if (w > 0.5f) ++n_val;
+        if (w > 1.02f) ++n_mov;
+    }
+    float wmin = (n_mov >= 32u && (n_mov << 2) >= n_val) ? 1.006f : 0.0f;
+
     int n = 0, npos = 0;
     for (uint32_t idx = 0; idx < EGO_N; ++idx) {
-        if (!(samp[idx].w > 0.0f)) continue;
+        if (!(samp[idx].w > wmin)) continue;
         float u = samp[idx].u, v = samp[idx].v, r = samp[idx].rho;
         if (!(u > -600.0f && u < 600.0f && v > -600.0f && v < 600.0f && r >= 0.0f && r < 10.0f)) continue;
         uint32_t ix = idx % EGO_BW, iy = idx / EGO_BW;

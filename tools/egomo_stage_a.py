@@ -518,14 +518,21 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         wd = pathlib.Path(td)
         lib = build_c_solver(wd)
-        r5571 = eval_5571_1080p(lib, args.scan_dir, wd)
-        r207 = eval_grid_160x90(lib, args.scan_dir, "CUSA00207", 70.0060, False, evpack_only=False)
-        r207_ev = eval_grid_160x90(lib, args.scan_dir, "CUSA00207", 70.0060, False, evpack_only=True)
-        summarize("CUSA05571 1080p (wave3 + c2console)", r5571, "net")
-        summarize("CUSA00207 160x90 (all waves)", r207, "flow")
-        summarize("CUSA00207 160x90 (evpack wave8..10)", r207_ev, "flow")
-        if args.json_out:
-            args.json_out.write_text(json.dumps({"c05571_1080p": r5571, "c00207_grid": r207, "c00207_evpack": r207_ev}, indent=2))
+        try:
+            r5571 = eval_5571_1080p(lib, args.scan_dir, wd)
+            r207 = eval_grid_160x90(lib, args.scan_dir, "CUSA00207", 70.0060, False, evpack_only=False)
+            r207_ev = eval_grid_160x90(lib, args.scan_dir, "CUSA00207", 70.0060, False, evpack_only=True)
+            summarize("CUSA05571 1080p (wave3 + c2console)", r5571, "net")
+            summarize("CUSA00207 160x90 (all waves)", r207, "flow")
+            summarize("CUSA00207 160x90 (evpack wave8..10)", r207_ev, "flow")
+            if args.json_out:
+                args.json_out.write_text(json.dumps({"c05571_1080p": r5571, "c00207_grid": r207, "c00207_evpack": r207_ev}, indent=2))
+        finally:
+            if os.name == "nt" and getattr(lib, "_handle", None):
+                k32 = ctypes.WinDLL("kernel32")
+                k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+                k32.FreeLibrary(ctypes.c_void_p(lib._handle))
+            del lib
 
 
 if __name__ == "__main__":
