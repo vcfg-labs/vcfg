@@ -45,15 +45,16 @@ Copy-Item "$sample\sce_module\libc.prx", "$sample\sce_module\libSceFios2.prx" "$
 Copy-Item "$sample\sce_sys\about\right.sprx" "$stage\sce_sys\about\"
 Copy-Item "$PSScriptRoot\assets\icon0.png" "$stage\sce_sys\icon0.png"
 
-# 4. param.sfo (same title id as the 1.x installer, so this installs as an update).
+# 4. param.sfo (same title id as the 1.x installer, so this installs as an update; SFO APP_VER/VERSION max 8 bytes XX.YY).
+$sfoVer = if ($Version -match '^(\d+\.\d+)') { $Matches[1] } else { '2.37' }
 $contentId = 'IV0000-VCFG00001_00-VCFGINSTALLER000'
 $sfo = "$stage\sce_sys\param.sfo"
 Run $pkgTool @('sfo_new', $sfo)
 $entries = @(
-    @('APP_TYPE', 'Integer', '4', '1'), @('APP_VER', 'Utf8', '8', $Version), @('ATTRIBUTE', 'Integer', '4', '0'),
+    @('APP_TYPE', 'Integer', '4', '1'), @('APP_VER', 'Utf8', '8', $sfoVer), @('ATTRIBUTE', 'Integer', '4', '0'),
     @('CATEGORY', 'Utf8', '4', 'gd'), @('CONTENT_ID', 'Utf8', '48', $contentId), @('DOWNLOAD_DATA_SIZE', 'Integer', '4', '0'),
     @('SYSTEM_VER', 'Integer', '4', '0'), @('TITLE', 'Utf8', '128', 'VCFG'),
-    @('TITLE_ID', 'Utf8', '12', 'VCFG00001'), @('VERSION', 'Utf8', '8', $Version))
+    @('TITLE_ID', 'Utf8', '12', 'VCFG00001'), @('VERSION', 'Utf8', '8', $sfoVer))
 foreach ($e in $entries) { Run $pkgTool @('sfo_setentry', $sfo, $e[0], '--type', $e[1], '--maxsize', $e[2], '--value', $e[3]) }
 
 # 5. gp4 project and package.

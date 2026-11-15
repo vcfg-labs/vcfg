@@ -106,7 +106,7 @@ static const Supported k_sup[] = {
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
 static const char *const k_bb_kit[] = {
     "physhm_creator.bin", "physhm_creator.sig", "physhm-d.go",
-    "netpool", "mv_fg", "depth_fg", "hud_CUSA08519", "debug_log"
+    "netpool", "gv_scan", "cam_cb", "mv_fg", "depth_fg", "hud_CUSA08519", "debug_log"
 };
 // Double-buffered titles that run best with 2-BUFFER present copy + virtual flip queue: AUTO = 2-BUFFER.
 static int auto_2buf(const char *id)
@@ -1009,7 +1009,7 @@ static void load_settings(App *a)
     }
     free(bf);
     for (int i = 0; i < a->ngames; i++) {
-        Game *g = &a->games[i]; g->s = a->defaults; if (g->testing || g->experimental) g->s.fg = 0;
+        Game *g = &a->games[i]; g->s = a->defaults; if (g->testing) g->s.fg = 0;
         memset(&g->dev, 0, sizeof(g->dev));
         if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) g->dev.manual_mode = 1;
         int shave2_failed = 0;
@@ -1043,7 +1043,7 @@ static void load_settings(App *a)
             unsigned char *b = read_all(path, &n);
             if (b) {
                 const char *s = (const char *)b;
-                g->s = (Settings){ ini_int(s, "framegen", g->experimental ? 0 : 1), ini_int(s, "preset", 0), ini_int(s, "sharpness", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0),
+                g->s = (Settings){ ini_int(s, "framegen", a->defaults.fg), ini_int(s, "preset", 0), ini_int(s, "sharpness", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0),
                                    ini_int(s, "below30", 0) != 0, ini_int(s, "shallow_queue", 0) != 0 };   // absent = plugin default
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
@@ -1234,9 +1234,9 @@ static void do_apply_advice(App *a)
     addlog(a, a->status);
 }
 
-// ---- plugins.ini: point our titles at our files; keep foreign lines; [default] stays last ----
-// Verified titles always get their plugin. Experimental titles get the selected engine only while switched on;
-// switched off, their section is dropped when nothing else is left in it (an empty section would block [default]).
+// ---- plugins.ini: point our titles at our files; keep foreign lines; [default] loads classic across any title ----
+// Verified titles always get their plugin. Experimental titles are enabled by default; when switched off in the UI,
+// an empty [CUSAxxxxx] section overrides [default] (and classic plugin_load also checks plugins.ini).
 typedef struct { char id[12]; const char *prx; int keep_empty; } Map;
 static Map g_map[MAPMAX]; static int g_nmap;
 static void build_map(const App *a)
@@ -1245,7 +1245,7 @@ static void build_map(const App *a)
     for (int t = 0; t < NSUP; t++) {
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = k_sup[t].testing ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx; m->keep_empty = 1;
+        m->prx = (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx; m->keep_empty = 1;
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
         const char *id = k_vcfg_title_aliases[ai].id;
@@ -1257,7 +1257,7 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = sup->testing ? NULL : g ? prx_of(game_engine(g)) : sup->prx; m->keep_empty = 1;
+        m->prx = (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx; m->keep_empty = 1;
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
         const Game *g = &a->games[i]; if (!g->experimental) continue;
@@ -1265,7 +1265,7 @@ static void build_map(const App *a)
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = g->s.fg ? prx_of(game_engine(g)) : NULL; m->keep_empty = 0;
+        m->prx = g->s.fg ? prx_of(game_engine(g)) : NULL; m->keep_empty = !g->s.fg;
     }
 }
 static int ours(const char *l) { return strstr(l, PLUG "vcfg") || strstr(l, PLUG "bb_probe"); }
@@ -1295,49 +1295,59 @@ static void emit_new(Out *w, int t)
     if (g_map[t].prx) snprintf(b, sizeof(b), "[%s]\n" PLUG "%s\n", g_map[t].id, g_map[t].prx); else snprintf(b, sizeof(b), "[%s]\n", g_map[t].id);
     emit(w, b);
 }
-typedef struct { char hdr[512]; char body[8192]; size_t bn; int have, cur, had_ours; } Section;
+typedef struct { char hdr[512]; char body[8192]; size_t bn; int have, cur, is_def, had_ours; } Section;
 static void sec_add(Section *s, const char *line)
 {
     size_t l = strlen(line); if (s->bn + l + 1 < sizeof(s->body)) { memcpy(s->body + s->bn, line, l); s->bn += l; s->body[s->bn++] = '\n'; }
 }
 // Writes the buffered section: header + kept lines (+ our line); dropped when it ended up empty and may go.
-static void sec_flush(Out *w, Section *s, int install, int *done)
+static void sec_flush(Out *w, Section *s, int install, int *done, int *def_written)
 {
     if (s->have) {
-        int dup = s->cur >= 0 && done[s->cur];   // already written before [default]
-        if (s->cur >= 0 && install && g_map[s->cur].prx && !dup) { char b[96]; snprintf(b, sizeof(b), PLUG "%s", g_map[s->cur].prx); sec_add(s, b); }
-        int drop_empty = (s->cur >= 0) ? (!install || dup || !g_map[s->cur].keep_empty) : s->had_ours;
-        if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
-        if (s->cur >= 0) done[s->cur] = 1;
+        if (s->is_def) {
+            if (install && !*def_written) { sec_add(s, PLUG "vcfg_classic51.prx"); *def_written = 1; }
+            int drop_empty = (!install && s->had_ours) || (install && *def_written && s->bn == 0);
+            if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
+        } else {
+            int dup = s->cur >= 0 && done[s->cur];   // already written before [default]
+            if (s->cur >= 0 && install && g_map[s->cur].prx && !dup) { char b[96]; snprintf(b, sizeof(b), PLUG "%s", g_map[s->cur].prx); sec_add(s, b); }
+            int drop_empty = (s->cur >= 0) ? (!install || dup || !g_map[s->cur].keep_empty) : s->had_ours;
+            if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
+            if (s->cur >= 0) done[s->cur] = 1;
+        }
     }
-    s->have = 0; s->bn = 0; s->cur = -1; s->had_ours = 0;
+    s->have = 0; s->bn = 0; s->cur = -1; s->is_def = 0; s->had_ours = 0;
 }
 static char *ini_update(const char *old, int install, size_t *outn)
 {
     size_t cap = strlen(old) + (size_t)MAPMAX * 96 + 65536;
     Out w = { malloc(cap), 0, cap, 0 }; if (!w.o) return NULL;
     static Section sec; memset(&sec, 0, sizeof(sec)); sec.cur = -1;
-    static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0; char line[512];
+    static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0, def_written = 0; char line[512];
     for (const char *p = old; *p; ) {
         size_t L = strcspn(p, "\r\n"); if (L >= sizeof(line)) L = sizeof(line) - 1;
         memcpy(line, p, L); line[L] = 0; p += strcspn(p, "\r\n"); while (*p == '\r' || *p == '\n') p++;
         char *s = line; while (*s == ' ' || *s == '\t') s++;
         if (!*s) continue;
         if (*s == '[') {
-            sec_flush(&w, &sec, install, done);
-            if (install && !strncmp(s, "[default]", 9) && !defaults_seen) {
+            sec_flush(&w, &sec, install, done, &def_written);
+            int is_def = !strncmp(s, "[default]", 9);
+            if (install && is_def && !defaults_seen) {
                 defaults_seen = 1;
                 for (int t = 0; t < g_nmap; t++) if (!done[t]) { emit_new(&w, t); done[t] = 1; }
             }
-            snprintf(sec.hdr, sizeof(sec.hdr), "%s", line); sec.have = 1; sec.cur = map_of(s);
+            snprintf(sec.hdr, sizeof(sec.hdr), "%s", line); sec.have = 1; sec.cur = is_def ? -1 : map_of(s); sec.is_def = is_def;
             continue;
         }
         if (ours(s)) { sec.had_ours = 1; continue; }
         if (!sec.have) { emit(&w, line); emit(&w, "\n"); continue; }
         sec_add(&sec, line);
     }
-    sec_flush(&w, &sec, install, done);
-    if (install) for (int t = 0; t < g_nmap; t++) if (!done[t]) emit_new(&w, t);
+    sec_flush(&w, &sec, install, done, &def_written);
+    if (install) {
+        for (int t = 0; t < g_nmap; t++) if (!done[t]) emit_new(&w, t);
+        if (!def_written) emit(&w, "[default]\n" PLUG "vcfg_classic51.prx\n");
+    }
     if (w.bad) { free(w.o); return NULL; }
     w.o[w.n] = 0; *outn = w.n; return w.o;
 }
@@ -1345,6 +1355,15 @@ static void addlog(App *a, const char *msg)
 {
     if (a->nlog == 6) { memmove(a->log[0], a->log[1], sizeof(a->log[0]) * 5); a->nlog = 5; }
     snprintf(a->log[a->nlog++], sizeof(a->log[0]), "%s", msg); vlog("%s\n", msg);
+}
+static int ini_has_default_classic(const char *ini)
+{
+    if (!ini) return 0;
+    const char *d = strstr(ini, "[default]");
+    if (!d) return 0;
+    const char *next = strchr(d + 9, '[');
+    const char *hit = strstr(d + 9, PLUG "vcfg_classic51.prx");
+    return hit && (!next || hit < next);
 }
 static int plugin_state(void)
 {
@@ -1358,7 +1377,7 @@ static int plugin_state(void)
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
-    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx"))) st = 2;
+    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !ini_has_default_classic((char *)ini))) st = 2;
     free(ini);
     return st;
 }
@@ -1382,40 +1401,6 @@ static int do_ini(App *a, int install)
 static int clean_dir(const char *dir, const char *const *prefixes, int np, const char *suffix);
 static uint64_t exp_sig(const App *a);
 static uint64_t g_exp_written;
-static int check_binloader(void)
-{
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(9090);
-    if (inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr) != 1) return -1;
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return -1;
-    int fl = fcntl(s, F_GETFL, 0);
-    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
-    int rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
-    int ok = 0;
-    if (rc == 0) {
-        ok = 1;
-    } else if (errno == EINPROGRESS) {
-        fd_set wfds; FD_ZERO(&wfds); FD_SET(s, &wfds);
-        struct timeval tv = { 0, 200000 };
-        if (select(s + 1, NULL, &wfds, NULL, &tv) > 0) {
-            int so_err = -1; socklen_t slen = sizeof(so_err);
-            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) ok = 1;
-        }
-    }
-    close(s);
-    vlog("binloader 127.0.0.1:9090 -> %s\n", ok ? "open" : "closed");
-    return ok ? 1 : -1;
-}
-static int is_bb_kit_file(const char *name)
-{
-    if (!name || !name[0]) return 0;
-    for (int i = 0; i < (int)(sizeof(k_bb_kit) / sizeof(k_bb_kit[0])); i++)
-        if (!strcmp(name, k_bb_kit[i])) return 1;
-    return 0;
-}
 static void sync_bb_kit(App *a)
 {
     sceKernelMkdir(CFGDIR, 0777);
@@ -1492,43 +1477,18 @@ static void do_install(App *a)
     do_ini(a, 1);
     g_exp_written = exp_sig(a);
     a->plugin_state = plugin_state();
-    a->binloader_state = check_binloader();
 }
 
-// Delete every VCFG file except logs: the plugins.ini mapping, plugin binaries, settings, adapt/safe/tile/markers. The app stays off until Cross.
-static int is_vcfg_log_file(const char *name)
-{
-    if (!name || !name[0]) return 0;
-    size_t l = strlen(name);
-    if (l >= 4 && !strcmp(name + l - 4, ".log")) return 1;
-    if (!strncmp(name, "boot-", 5) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
-    if (!strncmp(name, "trace-", 6) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
-    if (!strncmp(name, "crash-", 6) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
-    if (!strncmp(name, "voutrace-", 9) && l >= 4 && !strcmp(name + l - 4, ".txt")) return 1;
-    if (!strncmp(name, "netpool-", 8)) return 1;
-    if (!strncmp(name, "classic-", 8)) return 1;
-    if (!strncmp(name, "physhm-creator", 14)) return 1;
-    if (!strncmp(name, "scan-", 5)) return 1;
-    if (!strncmp(name, "gvw-", 4)) return 1;
-    if (!strncmp(name, "gvcache-", 8)) return 1;
-    if (!strncmp(name, "evpack-", 7)) return 1;
-    if (!strncmp(name, "profile-", 8)) return 1;
-    if (!strncmp(name, "discovery", 9)) return 1;
-    if (!strcmp(name, "telemetry.ini")) return 1;
-    return 0;
-}
+// Delete every VCFG file (plugins.ini mapping, plugin binaries, and EVERYTHING in /data/bb_probe). The app stays off until Cross.
 static int clean_dir(const char *dir, const char *const *prefixes, int np, const char *suffix)
 {
     DIR *d = opendir(dir); if (!d) return 0; int n = 0; struct dirent *e;
-    int keep_kit = !strcmp(dir, CFGDIR);
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
         int hit = (np <= 0);
         for (int i = 0; i < np; i++) if (!strncmp(e->d_name, prefixes[i], strlen(prefixes[i]))) hit = 1;
         if (hit && suffix) { size_t l = strlen(e->d_name), q = strlen(suffix); if (l < q || strcmp(e->d_name + l - q, suffix)) hit = 0; }
         if (!hit) continue;
-        if (is_vcfg_log_file(e->d_name)) continue;
-        if (keep_kit && is_bb_kit_file(e->d_name)) continue;
         char p[192]; snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
         if (remove(p) == 0) {
             n++;
@@ -1555,7 +1515,7 @@ static void do_clean(App *a)
     set_off(1);
     a->turned_off = 1;
     snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
-    a->debug_log = file_exists(CFGDIR "/debug_log");
+    a->debug_log = 0;
     a->defaults = SETTINGS_DEFAULT;
     a->overlay_pos = 4;
     a->overlay_opacity = 80;
@@ -1567,19 +1527,19 @@ static void do_clean(App *a)
         g->buf_sel = BUF_AUTO;
         memset(&g->dev, 0, sizeof(g->dev));
         g->s = a->defaults;
-        if (g->testing || g->experimental) g->s.fg = 0;
+        if (g->testing) g->s.fg = 0;
         refresh_dev_status(g);
     }
-    char m[96]; snprintf(m, sizeof(m), "WIPED %d PLUGINS + %d FILES (LOGS KEPT) & RESET RAM.", np, nc); addlog(a, m);
+    char m[96]; snprintf(m, sizeof(m), "WIPED %d PLUGINS + %d FILES & RESET RAM.", np, nc); addlog(a, m);
     a->plugin_state = plugin_state();
 }
 
-// Experimental titles live in plugins.ini only while switched on: rewrite it when a switch changed.
+// Per-title fg switches and engine choices change plugins.ini: rewrite it when a switch changed.
 static uint64_t exp_sig(const App *a)
 {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < a->ngames; i++) {
-        if (a->games[i].experimental) { h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull; }
+        h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
         h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
     }
     return h;
@@ -1718,8 +1678,10 @@ static uint32_t fnv1a_buf(const void *data, size_t len)
     return h ? h : 1u;
 }
 
-static int net_send_report(const char *host, int port, const char *title_id, const char *kind,
-                           const char *body, size_t len, char *id_out, size_t id_cap)
+static int net_send_payload(const char *host, int port, const char *title_id, const char *kind,
+                            const char *ctype, const char *cid, const char *fname,
+                            const void *body, size_t len, size_t max_bytes,
+                            int io_timeout_sec, char *id_out, size_t id_cap)
 {
     if (id_out && id_cap) id_out[0] = 0;
     if (!host || !host[0] || !body || !len) return -1;
@@ -1727,12 +1689,18 @@ static int net_send_report(const char *host, int port, const char *title_id, con
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
+#if defined(__PS4__) || defined(__FreeBSD__) || defined(__APPLE__)
+    sa.sin_len = sizeof(sa);
+#endif
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -2;
 
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -3;
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+#endif
 
     // Non-blocking connect with 2.5s timeout so offline VPS never freezes the UI
     int fl = fcntl(s, F_GETFL, 0);
@@ -1747,31 +1715,46 @@ static int net_send_report(const char *host, int port, const char *title_id, con
         if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) { close(s); return -6; }
     }
     if (fl >= 0) fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
-    struct timeval tv_io = { 3, 0 };
+    struct timeval tv_io = { io_timeout_sec > 0 ? io_timeout_sec : 3, 0 };
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv_io, sizeof(tv_io));
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv_io, sizeof(tv_io));
 
-    size_t send_len = len > (500u << 10) ? (500u << 10) : len;
-    char hdr[512];
+    size_t send_len = (max_bytes > 0 && len > max_bytes) ? max_bytes : len;
+    char extra[384] = "";
+    size_t ex = 0;
+    if (cid && cid[0]) ex += (size_t)snprintf(extra + ex, sizeof(extra) - ex, "X-VCFG-Console: %s\r\n", cid);
+    if (fname && fname[0] && ex < sizeof(extra))
+        ex += (size_t)snprintf(extra + ex, sizeof(extra) - ex, "X-VCFG-Filename: %s\r\n", fname);
+    char hdr[896];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "POST /api/v1/report HTTP/1.1\r\n"
                         "Host: %s:%d\r\n"
                         "User-Agent: VCFG-PS4/%s\r\n"
-                        "Content-Type: text/plain; charset=utf-8\r\n"
+                        "Content-Type: %s\r\n"
                         "X-VCFG-Title: %s\r\n"
+                        "X-VCFG-Titles: %s\r\n"
                         "X-VCFG-Kind: %s\r\n"
                         "X-VCFG-Version: %s\r\n"
+                        "%s"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n\r\n",
                         host, port, VCFG_VERSION,
+                        (ctype && ctype[0]) ? ctype : "text/plain; charset=utf-8",
+                        (title_id && title_id[0]) ? title_id : "GLOBAL",
                         (title_id && title_id[0]) ? title_id : "GLOBAL",
                         (kind && kind[0]) ? kind : "manual",
-                        VCFG_VERSION, send_len);
-    if (send(s, hdr, (size_t)hlen, 0) != hlen) { close(s); return -7; }
+                        VCFG_VERSION, extra, send_len);
+    if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { close(s); return -7; }
+    int sflags = 0;
+#ifdef MSG_NOSIGNAL
+    sflags |= MSG_NOSIGNAL;
+#endif
+    if (send(s, hdr, (size_t)hlen, sflags) != hlen) { close(s); return -7; }
+    const uint8_t *bp = (const uint8_t *)body;
     size_t off = 0;
     while (off < send_len) {
-        size_t chunk = send_len - off > 16384 ? 16384 : send_len - off;
-        ssize_t nw = send(s, body + off, chunk, 0);
+        size_t chunk = send_len - off > 32768 ? 32768 : send_len - off;
+        ssize_t nw = send(s, bp + off, chunk, sflags);
         if (nw <= 0) { close(s); return -8; }
         off += (size_t)nw;
     }
@@ -1793,6 +1776,13 @@ static int net_send_report(const char *host, int port, const char *title_id, con
         id_out[k] = 0;
     }
     return 0;
+}
+
+static int net_send_report(const char *host, int port, const char *title_id, const char *kind,
+                           const char *body, size_t len, char *id_out, size_t id_cap)
+{
+    return net_send_payload(host, port, title_id, kind, "text/plain; charset=utf-8",
+                            NULL, NULL, body, len, 500u << 10, 3, id_out, id_cap);
 }
 
 static void check_auto_send_crashes(App *a)
@@ -2001,6 +1991,392 @@ static void do_report(App *a)
         snprintf(a->status, sizeof(a->status), "SAVED /DATA/VCFG_REPORT.TXT (SET host IN telemetry.ini FOR VPS UPLOAD)");
     }
     free(r.b);
+}
+
+static void present(const uint32_t *px);
+
+// ---- BETA: one-button PKZIP packer (CRC-32 + RFC 1951 fixed-Huffman Deflate) & VPS uploader ----
+static uint32_t zip_crc32(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(c & 1u));
+    }
+    return ~c;
+}
+typedef struct { uint8_t *out; size_t cap, pos; uint64_t bitbuf; int bitcnt, bad; } DefBits;
+static void db_put(DefBits *d, uint32_t code, int nbits)
+{
+    if (d->bad) return;
+    d->bitbuf |= ((uint64_t)code << d->bitcnt);
+    d->bitcnt += nbits;
+    while (d->bitcnt >= 8) {
+        if (d->pos >= d->cap) { d->bad = 1; return; }
+        d->out[d->pos++] = (uint8_t)(d->bitbuf & 0xFFu);
+        d->bitbuf >>= 8;
+        d->bitcnt -= 8;
+    }
+}
+static uint32_t db_rev(uint32_t v, int n)
+{
+    uint32_t r = 0;
+    for (int i = 0; i < n; i++) { r = (r << 1) | (v & 1u); v >>= 1; }
+    return r;
+}
+static void db_litlen(DefBits *d, int sym)
+{
+    if (sym <= 143) db_put(d, db_rev((uint32_t)(0x30 + sym), 8), 8);
+    else if (sym <= 255) db_put(d, db_rev((uint32_t)(0x190 + (sym - 144)), 9), 9);
+    else if (sym <= 279) db_put(d, db_rev((uint32_t)(sym - 256), 7), 7);
+    else db_put(d, db_rev((uint32_t)(0xC0 + (sym - 280)), 8), 8);
+}
+static void db_match(DefBits *d, int len, int dist)
+{
+    static const int lbase[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static const int lextra[29]= {0,0,0,0,0,0,0,0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,  4,  5,  5,  5,  5,  0};
+    static const int dbase[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static const int dextra[30]= {0,0,0,0,1,1,2, 2, 3, 3, 4, 4, 5, 5,  6,  6,  7,  7,  8,  8,   9,   9,  10,  10,  11,  11,  12,   12,   13,   13};
+    int lc = 28;
+    for (int i = 0; i < 28; i++) if (len < lbase[i + 1]) { lc = i; break; }
+    db_litlen(d, 257 + lc);
+    if (lextra[lc]) db_put(d, (uint32_t)(len - lbase[lc]), lextra[lc]);
+    int dc = 29;
+    for (int i = 0; i < 29; i++) if (dist < dbase[i + 1]) { dc = i; break; }
+    db_put(d, db_rev((uint32_t)dc, 5), 5);
+    if (dextra[dc]) db_put(d, (uint32_t)(dist - dbase[dc]), dextra[dc]);
+}
+static size_t zip_deflate_fixed(const uint8_t *in, size_t n, uint8_t *out, size_t out_cap)
+{
+    if (!n || out_cap < 8) return 0;
+    int32_t *ht = (int32_t *)malloc(32768u * sizeof(int32_t));
+    if (!ht) return 0;
+    for (size_t i = 0; i < 32768u; i++) ht[i] = -1;
+    DefBits d = { out, out_cap, 0, 0, 0, 0 };
+    db_put(&d, 1u, 1);   // BFINAL=1
+    db_put(&d, 1u, 2);   // BTYPE=01 (fixed Huffman)
+    size_t i = 0;
+    while (i < n && !d.bad) {
+        int best_len = 0, best_dist = 0;
+        if (i + 3 <= n) {
+            uint32_t hv = ((uint32_t)in[i] * 2654435761u ^ ((uint32_t)in[i + 1] << 8) ^ (uint32_t)in[i + 2]) & 32767u;
+            int32_t p = ht[hv];
+            ht[hv] = (int32_t)i;
+            if (p >= 0 && i - (size_t)p <= 32768u) {
+                size_t mp = (size_t)p, maxl = n - i < 258u ? n - i : 258u, l = 0;
+                while (l < maxl && in[mp + l] == in[i + l]) l++;
+                if (l >= 4 || (l == 3 && i - mp <= 4096u)) { best_len = (int)l; best_dist = (int)(i - mp); }
+            }
+        }
+        if (best_len >= 3) {
+            db_match(&d, best_len, best_dist);
+            for (int k = 1; k < best_len && i + (size_t)k + 3 <= n; k++) {
+                size_t j = i + (size_t)k;
+                uint32_t hv = ((uint32_t)in[j] * 2654435761u ^ ((uint32_t)in[j + 1] << 8) ^ (uint32_t)in[j + 2]) & 32767u;
+                ht[hv] = (int32_t)j;
+            }
+            i += (size_t)best_len;
+        } else {
+            db_litlen(&d, in[i++]);
+        }
+    }
+    db_litlen(&d, 256);  // end of block
+    if (d.bitcnt > 0) db_put(&d, 0u, 8 - d.bitcnt);
+    free(ht);
+    return d.bad ? 0 : d.pos;
+}
+typedef struct { char name[96]; uint16_t method; uint32_t crc, comp_sz, raw_sz, lhdr_off; } ZipEnt;
+typedef struct { uint8_t *buf; size_t len, cap; ZipEnt ent[320]; int nent, bad; uint16_t dos_t, dos_d; } ZipPkg;
+static int zp_grow(ZipPkg *z, size_t add)
+{
+    if (z->bad) return -1;
+    if (z->len + add <= z->cap) return 0;
+    size_t nc = z->cap ? z->cap * 2 : (256u << 10);
+    while (nc < z->len + add) nc *= 2;
+    if (nc > (48u << 20)) { z->bad = 1; return -1; }
+    uint8_t *nb = (uint8_t *)realloc(z->buf, nc);
+    if (!nb) { z->bad = 1; return -1; }
+    z->buf = nb; z->cap = nc; return 0;
+}
+static void zp_u16(ZipPkg *z, uint16_t v) { if (!zp_grow(z, 2)) { z->buf[z->len++] = (uint8_t)v; z->buf[z->len++] = (uint8_t)(v >> 8); } }
+static void zp_u32(ZipPkg *z, uint32_t v) { if (!zp_grow(z, 4)) { for (int i = 0; i < 4; i++) z->buf[z->len++] = (uint8_t)(v >> (i * 8)); } }
+static void zp_bytes(ZipPkg *z, const void *p, size_t n) { if (n && !zp_grow(z, n)) { memcpy(z->buf + z->len, p, n); z->len += n; } }
+static int zp_add(ZipPkg *z, const char *name, const uint8_t *data, size_t n)
+{
+    if (z->bad || z->nent >= 320 || !name || !name[0] || n > (24u << 20)) return -1;
+    size_t nlen = strlen(name);
+    if (nlen >= sizeof(z->ent[0].name)) return -1;
+    uint32_t crc = zip_crc32(data, n);
+    uint16_t method = 0;
+    uint8_t *cbuf = NULL;
+    size_t csz = n;
+    if (n >= 48) {
+        cbuf = (uint8_t *)malloc(n);
+        if (cbuf) {
+            size_t dsz = zip_deflate_fixed(data, n, cbuf, n - 1);
+            if (dsz > 0 && dsz < n) { method = 8; csz = dsz; }
+        }
+    }
+    ZipEnt *e = &z->ent[z->nent++];
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    e->method = method; e->crc = crc; e->comp_sz = (uint32_t)csz; e->raw_sz = (uint32_t)n; e->lhdr_off = (uint32_t)z->len;
+    zp_u32(z, 0x04034B50u); zp_u16(z, 20); zp_u16(z, 0); zp_u16(z, method);
+    zp_u16(z, z->dos_t); zp_u16(z, z->dos_d);
+    zp_u32(z, crc); zp_u32(z, (uint32_t)csz); zp_u32(z, (uint32_t)n);
+    zp_u16(z, (uint16_t)nlen); zp_u16(z, 0);
+    zp_bytes(z, name, nlen);
+    zp_bytes(z, method == 8 ? cbuf : data, csz);
+    free(cbuf);
+    return z->bad ? -1 : 0;
+}
+static int zp_finish(ZipPkg *z)
+{
+    uint32_t cd_off = (uint32_t)z->len;
+    for (int i = 0; i < z->nent; i++) {
+        const ZipEnt *e = &z->ent[i];
+        size_t nlen = strlen(e->name);
+        zp_u32(z, 0x02014B50u); zp_u16(z, 20); zp_u16(z, 20); zp_u16(z, 0); zp_u16(z, e->method);
+        zp_u16(z, z->dos_t); zp_u16(z, z->dos_d);
+        zp_u32(z, e->crc); zp_u32(z, e->comp_sz); zp_u32(z, e->raw_sz);
+        zp_u16(z, (uint16_t)nlen); zp_u16(z, 0); zp_u16(z, 0); zp_u16(z, 0); zp_u16(z, 0);
+        zp_u32(z, 0); zp_u32(z, e->lhdr_off);
+        zp_bytes(z, e->name, nlen);
+    }
+    uint32_t cd_sz = (uint32_t)z->len - cd_off;
+    zp_u32(z, 0x06054B50u); zp_u16(z, 0); zp_u16(z, 0);
+    zp_u16(z, (uint16_t)z->nent); zp_u16(z, (uint16_t)z->nent);
+    zp_u32(z, cd_sz); zp_u32(z, cd_off); zp_u16(z, 0);
+    return z->bad ? -1 : 0;
+}
+static int is_beta_pack_file(const char *name, int *is_diag)
+{
+    if (is_diag) *is_diag = 0;
+    if (!name || !name[0] || name[0] == '.') return 0;
+    if (!strncmp(name, "pairs-", 6)) return 0;
+    if (strstr(name, ".old") || strstr(name, ".prev") || strstr(name, ".bak") || strstr(name, ".vcfg_tmp")) return 0;
+    if (!strcmp(name, "physhm_creator.bin") || !strcmp(name, "physhm_creator.sig") || !strcmp(name, "physhm-d.go") ||
+        !strcmp(name, "vcfg_off") || !strcmp(name, "telemetry.ini") || !strcmp(name, "sent_crashes.ini") ||
+        !strcmp(name, "vcfg_launcher.ini") || !strcmp(name, "vcfg_engines.ini") || !strcmp(name, "vcfg_buffers.ini")) return 0;
+    size_t l = strlen(name);
+    int ends_txt = (l >= 4 && !strcmp(name + l - 4, ".txt"));
+    int ends_log = (l >= 4 && !strcmp(name + l - 4, ".log"));
+    int ends_bin = (l >= 4 && !strcmp(name + l - 4, ".bin"));
+    if (ends_txt || ends_log ||
+        !strncmp(name, "scan-", 5) || !strncmp(name, "scan_", 5) ||
+        !strncmp(name, "trace-", 6) || !strncmp(name, "boot-", 5) || !strncmp(name, "crash-", 6) ||
+        !strncmp(name, "netpool-", 8) || !strncmp(name, "gvcache-", 8) || !strncmp(name, "gvw-", 4) ||
+        !strncmp(name, "classic-", 8) || !strncmp(name, "voutrace-", 9) || !strncmp(name, "discovery", 9) ||
+        (!strncmp(name, "evpack-", 7) && (ends_bin || (l >= 5 && !strcmp(name + l - 5, ".done")))) ||
+        (!strncmp(name, "profile-", 8) && ends_bin)) {
+        if (is_diag) *is_diag = 1;
+        return 1;
+    }
+    if (!strncmp(name, "config-", 7) || !strncmp(name, "adapt-", 6) || !strncmp(name, "safe-", 5)) return 1;
+    return 0;
+}
+static void extract_cusa_from_str(const char *s, char ids[][12], int *nids, int max_ids)
+{
+    if (!s || !nids) return;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == 'C' && s[i + 1] == 'U' && s[i + 2] == 'S' && s[i + 3] == 'A') {
+            int ok = 1;
+            for (int d = 4; d < 9; d++) if (s[i + d] < '0' || s[i + d] > '9') { ok = 0; break; }
+            if (ok && (s[i + 9] < '0' || s[i + 9] > '9')) {
+                char id[12]; memcpy(id, s + i, 9); id[9] = 0;
+                int dup = 0;
+                for (int k = 0; k < *nids; k++) if (!strcmp(ids[k], id)) { dup = 1; break; }
+                if (!dup && *nids < max_ids) snprintf(ids[(*nids)++], 12, "%s", id);
+                i += 8;
+            }
+        }
+    }
+}
+static void get_anon_console_id(char *out, size_t cap)
+{
+    size_t n = 0;
+    unsigned char *raw = read_all("/data/vcfg_cid", &n);
+    if (raw && n >= 8) {
+        int ok = 1;
+        for (int i = 0; i < 8; i++) {
+            char ch = (char)raw[i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) { ok = 0; break; }
+        }
+        if (ok) {
+            for (int i = 0; i < 8 && (size_t)(i + 1) < cap; i++)
+                out[i] = (raw[i] >= 'A' && raw[i] <= 'F') ? (char)(raw[i] + 32) : (char)raw[i];
+            out[8 < cap ? 8 : cap - 1] = 0;
+            free(raw);
+            return;
+        }
+    }
+    free(raw);
+    uint8_t seed[32];
+    memset(seed, 0, sizeof(seed));
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) { ssize_t r = read(fd, seed, 16); (void)r; close(fd); }
+    uint64_t t1 = (uint64_t)time(NULL);
+#ifdef __PS4__
+    uint64_t t2 = sceKernelGetProcessTime();
+#else
+    uint64_t t2 = (uint64_t)(uintptr_t)&seed;
+#endif
+    memcpy(seed + 16, &t1, 8);
+    memcpy(seed + 24, &t2, 8);
+    uint32_t h1 = fnv1a_buf(seed, 32);
+    uint32_t h2 = zip_crc32(seed, 32) ^ 0xA5C35A3Cu;
+    snprintf(out, cap, "%04x%04x", (unsigned)(h1 & 0xFFFFu), (unsigned)(h2 & 0xFFFFu));
+    char line[16];
+    snprintf(line, sizeof(line), "%s\n", out);
+    write_all("/data/vcfg_cid", line, strlen(line));
+}
+static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
+                          ZipPkg *zp, int *out_diag_files, char *titles_csv, size_t csv_cap,
+                          char *archive_name, size_t name_cap)
+{
+    memset(zp, 0, sizeof(*zp));
+    if (out_diag_files) *out_diag_files = 0;
+    if (titles_csv && csv_cap) titles_csv[0] = 0;
+    if (archive_name && name_cap) archive_name[0] = 0;
+
+    time_t now = time(NULL);
+    struct tm gmt; memset(&gmt, 0, sizeof(gmt));
+    gmtime_r(&now, &gmt);
+    int yr = gmt.tm_year + 1900;
+    if (yr < 1980) yr = 2026;
+    zp->dos_t = (uint16_t)(((gmt.tm_hour & 31) << 11) | ((gmt.tm_min & 63) << 5) | ((gmt.tm_sec / 2) & 31));
+    zp->dos_d = (uint16_t)((((yr - 1980) & 127) << 9) | (((gmt.tm_mon + 1) & 15) << 5) | (gmt.tm_mday & 31));
+
+    DIR *d = opendir(cfgdir);
+    if (!d) return -1;
+    char names[256][96];
+    int nfiles = 0, ndiag = 0;
+    char ids[64][12];
+    int nids = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nfiles < 256) {
+        int diag = 0;
+        if (!is_beta_pack_file(e->d_name, &diag)) continue;
+        char fp[256]; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, e->d_name);
+        DIR *sub = opendir(fp);
+        if (sub) { closedir(sub); continue; }
+        snprintf(names[nfiles++], sizeof(names[0]), "%s", e->d_name);
+        if (diag) {
+            ndiag++;
+            extract_cusa_from_str(e->d_name, ids, &nids, 64);
+        }
+    }
+    closedir(d);
+    if (out_diag_files) *out_diag_files = ndiag;
+    if (ndiag == 0) return -2;
+
+    for (int i = 1; i < nfiles; i++) for (int j = i; j > 0 && strcmp(names[j], names[j - 1]) < 0; j--) {
+        char tmp[96]; memcpy(tmp, names[j], sizeof(tmp)); memcpy(names[j], names[j - 1], sizeof(tmp)); memcpy(names[j - 1], tmp, sizeof(tmp));
+    }
+    for (int i = 0; i < nfiles && nids < 64; i++) {
+        if (!strcmp(names[i], "probe.log")) {
+            char fp[256]; size_t fn = 0; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, names[i]);
+            unsigned char *fb = read_all(fp, &fn);
+            if (fb) { extract_cusa_from_str((const char *)fb, ids, &nids, 64); free(fb); }
+        }
+    }
+    for (int i = 1; i < nids; i++) for (int j = i; j > 0 && strcmp(ids[j], ids[j - 1]) < 0; j--) {
+        char tmp[12]; memcpy(tmp, ids[j], sizeof(tmp)); memcpy(ids[j], ids[j - 1], sizeof(tmp)); memcpy(ids[j - 1], tmp, sizeof(tmp));
+    }
+
+    char csv[512] = "";
+    size_t cl = 0;
+    for (int i = 0; i < nids; i++) {
+        if (cl + 12 < sizeof(csv))
+            cl += (size_t)snprintf(csv + cl, sizeof(csv) - cl, "%s%s", i ? "," : "", ids[i]);
+    }
+    if (!csv[0]) snprintf(csv, sizeof(csv), "NONE");
+    if (titles_csv && csv_cap) snprintf(titles_csv, csv_cap, "%s", csv);
+
+    char slug[48] = "";
+    if (nids == 0) snprintf(slug, sizeof(slug), "NOCUSA");
+    else if (nids == 1) snprintf(slug, sizeof(slug), "%s", ids[0]);
+    else if (nids == 2) snprintf(slug, sizeof(slug), "%s-%s", ids[0], ids[1]);
+    else snprintf(slug, sizeof(slug), "%s+%d", ids[0], nids - 1);
+
+    char ts[32];
+    snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d%02d%02d",
+             yr, gmt.tm_mon + 1, gmt.tm_mday, gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
+    if (archive_name && name_cap)
+        snprintf(archive_name, name_cap, "vcfg_%s_%s_v%s_%s.zip", cid, ts, VCFG_VERSION, slug);
+
+    Buf mf = { (char *)malloc(32768), 0, 32768 };
+    if (!mf.b) return -3;
+    bprintf(&mf, "vcfg_beta_manifest=1\nversion=%s\nconsole_id=%s\nutc=%04d-%02d-%02dT%02d:%02d:%02dZ\nepoch=%lld\nfirmware=%s\ntitles=%s\nfiles_count=%d\n\n[files]\n",
+            VCFG_VERSION, cid, yr, gmt.tm_mon + 1, gmt.tm_mday, gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
+            (long long)now, (fw && fw[0]) ? fw : "?", csv, nfiles);
+    for (int i = 0; i < nfiles; i++) bprintf(&mf, "%s\n", names[i]);
+    zp_add(zp, "manifest.txt", (const uint8_t *)mf.b, mf.n);
+    free(mf.b);
+
+    for (int i = 0; i < nfiles && !zp->bad; i++) {
+        char fp[256]; size_t fn = 0;
+        snprintf(fp, sizeof(fp), "%s/%s", cfgdir, names[i]);
+        unsigned char *fb = read_all(fp, &fn);
+        if (!fb) continue;
+        size_t cap_fn = fn > (16u << 20) ? (16u << 20) : fn;
+        zp_add(zp, names[i], fb, cap_fn);
+        free(fb);
+    }
+    if (zp_finish(zp) != 0 || zp->bad || !zp->buf || !zp->len) { free(zp->buf); zp->buf = NULL; return -4; }
+    return 0;
+}
+static void do_beta_send(App *a, Canvas *c, uint32_t *back)
+{
+    const char *host = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
+    int port = a->telemetry_port > 0 ? a->telemetry_port : 8765;
+    a->beta_state = 0;
+    snprintf(a->beta_msg, sizeof(a->beta_msg), "PACKING...");
+    snprintf(a->status, sizeof(a->status), "PACKING & SENDING /DATA/BB_PROBE LOGS TO VPS...");
+    if (c && back) { app_draw(c, a); present(back); }
+
+    char cid[16] = "00000000";
+    get_anon_console_id(cid, sizeof(cid));
+    OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
+    int swr = sceKernelGetSystemSwVersion(&sw);
+
+    ZipPkg zp;
+    int ndiag = 0;
+    char csv[512] = "", zname[128] = "";
+    int brc = build_beta_zip(CFGDIR, cid, swr == 0 ? sw.VersionString : "?", &zp, &ndiag, csv, sizeof(csv), zname, sizeof(zname));
+    if (brc == -2 || ndiag == 0) {
+        a->beta_state = -1;
+        snprintf(a->beta_msg, sizeof(a->beta_msg), "NO LOGS YET");
+        snprintf(a->status, sizeof(a->status), "SEND ERROR: NO LOGS IN /DATA/BB_PROBE YET - PLAY A GAME FIRST.");
+        addlog(a, a->status);
+        return;
+    }
+    if (brc != 0 || !zp.buf) {
+        a->beta_state = -1;
+        snprintf(a->beta_msg, sizeof(a->beta_msg), "PACK ERR %d", brc);
+        snprintf(a->status, sizeof(a->status), "SEND ERROR: CANNOT PACK ARCHIVE (ERR %d)", brc);
+        addlog(a, a->status);
+        return;
+    }
+
+    char rep_id[16] = "";
+    int nrc = net_send_payload(host, port, csv, "beta_logs", "application/zip",
+                               cid, zname, zp.buf, zp.len, 48u << 20, 20, rep_id, sizeof(rep_id));
+    size_t kb = (zp.len + 1023u) / 1024u;
+    int packed_n = zp.nent > 0 ? zp.nent - 1 : ndiag;
+    free(zp.buf);
+
+    if (nrc == 0) {
+        a->beta_state = 1;
+        snprintf(a->beta_msg, sizeof(a->beta_msg), "ID #%s (%zu KB)", rep_id[0] ? rep_id : "OK", kb);
+        snprintf(a->status, sizeof(a->status), "SENT OK (#%s) - %d FILES (%zu KB), CONSOLE %s",
+                 rep_id[0] ? rep_id : "OK", packed_n, kb, cid);
+        addlog(a, a->status);
+    } else {
+        a->beta_state = -1;
+        snprintf(a->beta_msg, sizeof(a->beta_msg), "NET ERR %d", nrc);
+        snprintf(a->status, sizeof(a->status), "SEND ERROR (ERR %d) - CHECK PS4 INTERNET OR VPS %s:%d", nrc, host, port);
+        addlog(a, a->status);
+    }
 }
 
 // ---- video ----
@@ -2214,7 +2590,6 @@ int main(void)
     } else {
         remap_if_changed(a);
     }
-    a->binloader_state = check_binloader();
     check_auto_send_crashes(a);
 
     if (video_init()) { vlog("video init failed\n"); quit(); }
@@ -2223,17 +2598,12 @@ int main(void)
     vlog("pad=%d uid=%d\n", pad, uid);
 
     uint32_t *back = malloc((size_t)W * H * 4); Canvas c = { back, W, H, W };
-    uint32_t prev = 0; uint64_t hold_t = 0, last_t = sceKernelGetProcessTime(); int redraw = 1;
+    uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
     for (;;) {
         OrbisPadData d; memset(&d, 0, sizeof(d));
         uint32_t btn = (pad >= 0 && scePadReadState(pad, &d) == 0 && d.connected) ? d.buttons : 0;
         uint32_t edge = btn & ~prev;
         uint64_t now = sceKernelGetProcessTime();
-        if (now > last_t && now - last_t > 1000000ULL) {
-            int bl = check_binloader();
-            if (bl != a->binloader_state) { a->binloader_state = bl; redraw = 1; }
-        }
-        last_t = now;
         uint32_t dirs = btn & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT);
         if (edge & dirs) hold_t = now + 380000;
         else if (dirs && now > hold_t) { edge |= dirs; hold_t = now + 110000; }   // key repeat
@@ -2250,6 +2620,7 @@ int main(void)
             else if (act == ACT_APPLY_ADVICE) do_apply_advice(a);
             else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); }
             else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
+            else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
             else if (act == ACT_SAVE_EXIT) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
                 snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");

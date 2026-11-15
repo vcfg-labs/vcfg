@@ -110,34 +110,20 @@ static int draw_header(Canvas *c, App *a)
     if (a->version[0]) { char v[24] = "V"; cat(v, a->version); draw_text(c, &f->mono, M + lw + 56 + 34, bottom - 82, v, th.dim, 1); }
     draw_text(c, &f->mono, M + lw + 56 + 34, bottom - 46, "VIBE CODED", th.ink, 1);
     draw_text(c, &f->mono, M + lw + 56 + 34, bottom - 10, "FRAME GENERATOR", th.ink, 1);
-    static const char *tabs[TAB_COUNT] = { "01 GAMES", "02 DEFAULTS", "03 OVERLAY", "04 PLUGIN", "05 DEV" };
+    static const char *tabs[TAB_COUNT] = { "01 GAMES", "02 DEFAULTS", "03 OVERLAY", "04 PLUGIN", "05 DEV", "06 BETA" };
     int x = c->w - M;
     for (int i = TAB_COUNT - 1; i >= 0; i--) {
         int w = text_width(&f->mono, tabs[i], 1);
         x -= w;
         if (i == a->tab) { fill_rect(c, x - 14, bottom - 40, w + 28, 50, th.tab_bg); draw_text(c, &f->mono, x, bottom - 6, tabs[i], th.tab_fg, 1); }
         else draw_text(c, &f->mono, x, bottom - 6, tabs[i], th.ink, 1);
-        x -= 44;
+        x -= 32;
     }
     if (a->turned_off) {
         int by = bottom + 8, bh = 40, bw = c->w - 2 * M;
         fill_round(c, M, by, bw, bh, 10, RED);
         draw_button(c, BTN_CROSS, M + 26, by + bh / 2, 22, YEL);
         draw_text(c, &f->mono, M + 52, by + 28, "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE", CREAM, 1);
-        if (a->binloader_state != 0) {
-            const char *bl = a->binloader_state > 0 ? "BinLoader: включён" : "BinLoader: ВЫКЛЮЧЕН — включите в настройках GoldHEN";
-            int blw = text_width(&f->mono, bl, 1);
-            draw_text(c, &f->mono, M + bw - 20 - blw, by + 28, bl, a->binloader_state > 0 ? CREAM : YEL, 1);
-        }
-    } else if (a->binloader_state != 0) {
-        int by = bottom + 8, bh = 40, bw = c->w - 2 * M;
-        if (a->binloader_state < 0) {
-            fill_round(c, M, by, bw, bh, 10, RED);
-            draw_text(c, &f->mono, M + 24, by + 28, "BinLoader: ВЫКЛЮЧЕН — включите в настройках GoldHEN", CREAM, 1);
-        } else {
-            fill_round(c, M, by, bw, bh, 10, BLUE);
-            draw_text(c, &f->mono, M + 24, by + 28, "BinLoader: включён", INK, 1);
-        }
     }
     return bottom;
 }
@@ -511,9 +497,50 @@ static void draw_install(Canvas *c, App *a, int top)
     draw_text(c, &f->title, M, ly, "The app installs and updates the plugin automatically on startup. Cross repeats that if needed.", th.ink, 0);
     draw_text(c, &f->title, M, ly + 50, "Triangle: toggle full boot/API debug log. L2: toggle automatic network crash report upload to VPS.", th.ink, 0);
     draw_text(c, &f->title, M, ly + 100, "Circle: save /data/vcfg_report.txt and upload it to VPS (shows a 6-character #ID on screen).", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 150, "R2 twice / Square: uninstall VCFG (plugins, settings; logs kept) from this console.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 150, "R2 twice / Square: uninstall VCFG and wipe all files in /data/bb_probe.", th.ink, 0);
     for (int i = 0; i < a->nlog; i++) draw_text(c, &f->mono, M, ly + 212 + i * 40, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->dark_theme ? YEL : INK, 1);
+}
+
+// ---- beta tab: one-button /data/bb_probe log archive upload ----
+static void draw_beta(Canvas *c, App *a, int top)
+{
+    Theme th = theme_of(a);
+    Fonts *f = a->f;
+    int y = top + 58, w = c->w - 2 * M, gap = 24;
+    int bw = 820, sw = w - bw - gap;
+
+    fill_round(c, M, y, bw, 230, 22, YEL);
+    draw_button(c, BTN_CROSS, M + 36, y + 52, 34, INK);
+    draw_text(c, &f->mono, M + 84, y + 62, "PRESS CROSS TO PACK & UPLOAD", INK, 1);
+    Face *bt_face = text_width(&f->logo, "BETA: SEND LOGS", -6) <= bw - 60 ? &f->logo : &f->title;
+    draw_text_clip(c, bt_face, M + 30, y + 188, bw - 60, "BETA: SEND LOGS", INK, -4);
+
+    int sx = M + bw + gap;
+    uint32_t sbg = a->beta_state > 0 ? BLUE : (a->beta_state < 0 ? RED : th.panel);
+    uint32_t sfg = a->beta_state != 0 ? (a->beta_state > 0 ? INK : CREAM) : th.ink;
+    fill_round(c, sx, y, sw, 230, 22, sbg);
+    if (a->beta_state == 0) dashed_rect(c, sx, y, sw, 230, 4, 14, th.div);
+    draw_text(c, &f->mono, sx + 30, y + 56, "UPLOAD STATUS", sfg, 1);
+    const char *big_st = a->beta_state > 0 ? "SENT OK" : (a->beta_state < 0 ? "ERROR" : "READY");
+    Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
+    draw_text_clip(c, sf, sx + 30, y + 170, sw - 60, big_st, sfg, -6);
+
+    char ep[96] = "VPS: ";
+    const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
+    cat(ep, thost);
+    char pb[16]; itoa_(a->telemetry_port > 0 ? a->telemetry_port : 8765, pb);
+    cat(ep, ":"); cat(ep, pb);
+    if (a->beta_msg[0]) { cat(ep, "  |  "); cat(ep, a->beta_msg); }
+    draw_text_clip(c, &f->mono, sx + 30, y + 212, sw - 60, ep, a->beta_state != 0 ? sfg : th.dim, 0);
+
+    int ly = y + 292;
+    draw_text(c, &f->title, M, ly, "Packs /data/bb_probe logs into a single .zip archive and sends it directly to the beta server.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 50, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, profile-*.bin + CUSA IDs.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 100, "Excludes: pairs-*.bin, .old / .prev backups, and any personal data (uses an anonymous console hash).", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 150, "Shortcut: press L2 on 01 GAMES or CROSS here after closing a tested game.", th.ink, 0);
+    for (int i = 0; i < a->nlog; i++) draw_text(c, &f->mono, M, ly + 212 + i * 40, a->log[i], th.dim, 1);
+    if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);
 }
 
 // ---- developer compatibility tab & expandable crash advisor ----
@@ -814,8 +841,8 @@ void app_draw(Canvas *c, App *a)
     int top = draw_header(c, a);
     if (a->tab == TAB_GAMES && !a->detail) {
         draw_games(c, a, top);
-        Hint h[] = { { BTN_LR, "BROWSE" }, { BTN_CROSS, "TOGGLE" }, { BTN_TRIANGLE, "SETTINGS" }, { BTN_SQUARE, "LAUNCH GAME" } };
-        draw_footer(c, a, h, 4);
+        Hint h[] = { { BTN_LR, "BROWSE" }, { BTN_CROSS, "TOGGLE" }, { BTN_TRIANGLE, "SETTINGS" }, { BTN_SQUARE, "LAUNCH GAME" }, { BTN_L2, "BETA: SEND LOGS" } };
+        draw_footer(c, a, h, 5);
     } else if (a->tab == TAB_GAMES) {
         Game *g = &a->games[a->sel];
         char head[64] = "SETTINGS / "; cat(head, g->id);
@@ -858,6 +885,10 @@ void app_draw(Canvas *c, App *a)
         draw_dev(c, a, top);
         Hint h[] = { { BTN_LR, "CHANGE" }, { BTN_CIRCLE, a->dev_expand ? "BACK" : "ADVISOR" }, { BTN_R2, "APPLY FIX" }, { BTN_TRIANGLE, "RESET" }, { BTN_CROSS, "SAVE" }, { BTN_SQUARE, "LAUNCH" } };
         draw_footer(c, a, h, 6);
+    } else if (a->tab == TAB_BETA) {
+        draw_beta(c, a, top);
+        Hint h[] = { { BTN_CROSS, "BETA: SEND LOGS" }, { BTN_LR, "TABS (L1/R1)" } };
+        draw_footer(c, a, h, 2);
     } else {
         draw_install(c, a, top);
         Hint h[] = { { BTN_CROSS, "INSTALL" }, { BTN_SQUARE, "TURN OFF" }, { BTN_R2, "WIPE ALL" }, { BTN_TRIANGLE, "DEBUG LOG" }, { BTN_L2, "NET SEND" }, { BTN_CIRCLE, "REPORT" } };
@@ -915,7 +946,12 @@ int app_input(App *a, uint32_t b)
         if (b & PAD_RIGHT && a->sel + 1 < a->ngames) a->sel++;
         if (b & PAD_CROSS && a->ngames && a->games[a->sel].installed) { a->games[a->sel].s.fg = !a->games[a->sel].s.fg; a->dirty = 1; }
         if (b & PAD_TRIANGLE && a->ngames) { a->detail = 1; a->row = 0; }
+        if (b & PAD_L2) { a->tab = TAB_BETA; return ACT_BETA_SEND; }
         if (b & PAD_SQUARE) return a->ngames ? ACT_LAUNCH : ACT_SAVE_EXIT;
+        return ACT_NONE;
+    }
+    if (a->tab == TAB_BETA) {
+        if (b & PAD_CROSS) return ACT_BETA_SEND;
         return ACT_NONE;
     }
     Settings *s = a->tab == TAB_GAMES ? &a->games[a->sel].s : &a->defaults;
@@ -1013,7 +1049,7 @@ int app_input(App *a, uint32_t b)
     if (a->tab == TAB_OVERLAY && a->row == 3 && (b & PAD_CROSS)) { a->rec = 1; a->rec_prev = a->rec_peak = 0; set_msg(a, ""); }
     if (b & PAD_CIRCLE) { a->detail = 0; return ACT_SAVE; }
     if (a->tab == TAB_DEFAULTS && (b & PAD_CROSS)) {
-        for (int i = 0; i < a->ngames; i++) if (!a->games[i].testing && !a->games[i].experimental) a->games[i].s = a->defaults;
+        for (int i = 0; i < a->ngames; i++) if (!a->games[i].testing) a->games[i].s = a->defaults;
         a->dirty = 1;
     }
     return ACT_NONE;

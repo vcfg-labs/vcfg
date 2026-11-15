@@ -45,7 +45,8 @@ TAB_DEFAULTS = 1
 TAB_OVERLAY = 2
 TAB_INSTALL = 3
 TAB_DEV = 4
-TAB_COUNT = 5
+TAB_BETA = 5
+TAB_COUNT = 6
 
 ACT_NONE = 0
 ACT_SAVE_EXIT = 1
@@ -59,6 +60,7 @@ ACT_RESET_DEV = 8
 ACT_LAUNCH = 9
 ACT_APPLY_ADVICE = 10
 ACT_TELEMETRY_TOGGLE = 11
+ACT_BETA_SEND = 12
 
 DIAG_NONE = 0
 DIAG_OK = 1
@@ -171,6 +173,8 @@ class App(ctypes.Structure):
         ("dirty", ctypes.c_int),
         ("clean_armed", ctypes.c_int),
         ("turned_off", ctypes.c_int),
+        ("beta_state", ctypes.c_int),
+        ("beta_msg", ctypes.c_char * 96),
         ("f", ctypes.c_void_p),
     ]
 
@@ -181,9 +185,10 @@ def _find_clang() -> str:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             llvm_bin = cfg.get("llvm_bin")
             if llvm_bin:
-                cand = Path(llvm_bin) / "clang"
-                if cand.exists():
-                    return str(cand)
+                for name in ("clang.exe", "clang"):
+                    cand = Path(llvm_bin) / name
+                    if cand.exists():
+                        return str(cand)
     found = shutil.which("clang")
     if not found:
         raise RuntimeError("clang not found")
@@ -206,6 +211,12 @@ def _extract_launcher_core_c() -> str:
         raise RuntimeError("Failed to slice summarize block from launcher/src/main.c")
     summarize_slice = src[sum_start:sum_end]
 
+    beta_start = src.find("// ---- BETA: one-button PKZIP packer", e_idx)
+    beta_end = src.find("static void do_beta_send(", beta_start)
+    if beta_start < 0 or beta_end < 0:
+        raise RuntimeError("Failed to slice BETA zip packer block from launcher/src/main.c")
+    beta_slice = src[beta_start:beta_end]
+
     startup_start = src.find("    load_settings(a);\n    a->debug_log = file_exists(")
     startup_end = src.find("    check_auto_send_crashes(a);", startup_start)
     if startup_start < 0 or startup_end < 0:
@@ -224,19 +235,69 @@ def _extract_launcher_core_c() -> str:
         .replace('#include "../../overlay/menu_combo.h"', "")
     )
     return f"""
-#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <stdarg.h>
-#include <dirent.h>
 #include <errno.h>
-#include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+typedef ptrdiff_t ssize_t;
+#define harness_mkdir(p) _mkdir(p)
+static struct tm *gmtime_r(const time_t *t, struct tm *out)
+{{
+    gmtime_s(out, t);
+    return out;
+}}
+struct dirent {{ char d_name[260]; }};
+typedef struct {{ intptr_t h; struct _finddata_t fd; int first; struct dirent ent; }} DIR;
+static DIR *win_opendir(const char *path)
+{{
+    char pat[1024];
+    snprintf(pat, sizeof(pat), "%s/*", path);
+    DIR *d = (DIR *)calloc(1, sizeof(DIR));
+    if (!d) return NULL;
+    d->h = _findfirst(pat, &d->fd);
+    if (d->h == -1) {{ free(d); return NULL; }}
+    d->first = 1;
+    return d;
+}}
+static struct dirent *readdir(DIR *d)
+{{
+    if (!d) return NULL;
+    if (d->first) d->first = 0;
+    else if (_findnext(d->h, &d->fd) != 0) return NULL;
+    snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", d->fd.name);
+    return &d->ent;
+}}
+static int closedir(DIR *d)
+{{
+    if (!d) return -1;
+    _findclose(d->h);
+    free(d);
+    return 0;
+}}
+#define host_raw_opendir win_opendir
+#define host_raw_rmdir   _rmdir
+#define open  _open
+#define read  _read
+#define close _close
+#define strdup _strdup
+#define HARNESS_EXPORT __declspec(dllexport)
+#else
+#include <dirent.h>
+#include <unistd.h>
+#define harness_mkdir(p) mkdir((p), 0777)
+#define host_raw_opendir opendir
+#define host_raw_rmdir   rmdir
+#define HARNESS_EXPORT
+#endif
 
 #include "{APP_H.as_posix()}"
 #include "{(ROOT / 'overlay' / 'menu_combo.h').as_posix()}"
@@ -293,13 +354,14 @@ static void test_mkdir_p(const char *path)
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", path);
     for (char *p = tmp + 1; *p; p++) {{
-        if (*p == '/') {{
+        if (*p == '/' || *p == '\\\\') {{
+            char ch = *p;
             *p = 0;
-            mkdir(tmp, 0777);
-            *p = '/';
+            harness_mkdir(tmp);
+            *p = ch;
         }}
     }}
-    mkdir(tmp, 0777);
+    harness_mkdir(tmp);
 }}
 
 static FILE *test_fopen(const char *path, const char *mode)
@@ -333,19 +395,24 @@ static int test_rmdir(const char *path)
         snprintf(g_outside_removed, sizeof(g_outside_removed), "%s", path);
     }}
     char buf[1024];
-    return rmdir(test_map_path(path, buf, sizeof(buf)));
+    return host_raw_rmdir(test_map_path(path, buf, sizeof(buf)));
 }}
 
 static int test_rename(const char *oldp, const char *newp)
 {{
     char b1[1024], b2[1024];
-    return rename(test_map_path(oldp, b1, sizeof(b1)), test_map_path(newp, b2, sizeof(b2)));
+    const char *m1 = test_map_path(oldp, b1, sizeof(b1));
+    const char *m2 = test_map_path(newp, b2, sizeof(b2));
+#ifdef _WIN32
+    remove(m2);
+#endif
+    return rename(m1, m2);
 }}
 
 static DIR *test_opendir(const char *path)
 {{
     char buf[1024];
-    return opendir(test_map_path(path, buf, sizeof(buf)));
+    return host_raw_opendir(test_map_path(path, buf, sizeof(buf)));
 }}
 
 static int sceKernelMkdir(const char *path, int mode)
@@ -368,12 +435,23 @@ static unsigned char *stbi_load(const char *p, int *w, int *h, int *ch, int req)
 #define rename test_rename
 #define opendir test_opendir
 
+#define VCFG_VERSION "2.37-beta2"
+static uint32_t fnv1a_buf(const void *data, size_t len)
+{{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * 16777619u;
+    return h ? h : 1u;
+}}
+
 {core_slice}
 
 {summarize_slice}
 
+{beta_slice}
+
 static char g_sum_buf[4096];
-const char *harness_summarize(const char *id, const char *which, const char *t)
+HARNESS_EXPORT const char *harness_summarize(const char *id, const char *which, const char *t)
 {{
     g_sum_buf[0] = 0;
     Buf r = {{ g_sum_buf, 0, sizeof(g_sum_buf) }};
@@ -381,16 +459,28 @@ const char *harness_summarize(const char *id, const char *which, const char *t)
     return g_sum_buf;
 }}
 
+HARNESS_EXPORT int harness_build_beta_zip(const char *cid, const char *out_zip_path, int *out_diag, char *csv_out, size_t csv_cap, char *name_out, size_t name_cap)
+{{
+    ZipPkg zp;
+    int rc = build_beta_zip(CFGDIR, cid, "11.00", &zp, out_diag, csv_out, csv_cap, name_out, name_cap);
+    if (rc != 0) return rc;
+    int wrc = write_all(out_zip_path, zp.buf, zp.len);
+    free(zp.buf);
+    return wrc ? -99 : 0;
+}}
+
+HARNESS_EXPORT void harness_sync_bb_kit(App *a) {{ sync_bb_kit(a); }}
+
 static void do_debug_toggle(App *a) {{ (void)a; }}
 static void do_telemetry_toggle(App *a) {{ (void)a; }}
 static void do_report(App *a) {{ (void)a; }}
 
-void harness_startup(App *a)
+HARNESS_EXPORT void harness_startup(App *a)
 {{
 {startup_slice}
 }}
 
-void harness_dispatch_act(App *a, int act)
+HARNESS_EXPORT void harness_dispatch_act(App *a, int act)
 {{
 {act_slice}
 }}
@@ -403,7 +493,7 @@ void harness_dispatch_act(App *a, int act)
 
 static Fonts g_test_fonts;
 
-const char *harness_draw_screen(App *a, int tab, int detail, int dev_expand)
+HARNESS_EXPORT const char *harness_draw_screen(App *a, int tab, int detail, int dev_expand)
 {{
     g_test_fonts.logo.px = 124;
     g_test_fonts.title.px = 37;
@@ -421,18 +511,18 @@ const char *harness_draw_screen(App *a, int tab, int detail, int dev_expand)
     return g_drawn_texts;
 }}
 
-void harness_set_root(const char *root)
+HARNESS_EXPORT void harness_set_root(const char *root)
 {{
     snprintf(g_test_root, sizeof(g_test_root), "%s", root ? root : "");
     g_outside_removed[0] = 0;
 }}
 
-const char *harness_outside_removed(void)
+HARNESS_EXPORT const char *harness_outside_removed(void)
 {{
     return g_outside_removed;
 }}
 
-void harness_init_app(App *a)
+HARNESS_EXPORT void harness_init_app(App *a)
 {{
     memset(a, 0, sizeof(*a));
     a->defaults = SETTINGS_DEFAULT;
@@ -455,7 +545,7 @@ void harness_init_app(App *a)
     }}
 }}
 
-int harness_add_game(App *a, const char *id, int experimental)
+HARNESS_EXPORT int harness_add_game(App *a, const char *id, int experimental)
 {{
     for (int i = 0; i < a->ngames; i++) {{
         if (!strcmp(a->games[i].id, id)) {{
@@ -475,31 +565,31 @@ int harness_add_game(App *a, const char *id, int experimental)
     g->experimental = sup ? 0 : experimental;
     g->installed = 1;
     g->s = a->defaults;
-    if (g->testing || g->experimental) g->s.fg = 0;
+    if (g->testing) g->s.fg = 0;
     a->sel = idx;
     return idx;
 }}
 
-void harness_refresh_dev_status(Game *g) {{ refresh_dev_status(g); }}
-void harness_load_settings(App *a) {{ load_settings(a); }}
-void harness_save_settings(App *a) {{ save_settings(a); }}
-void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
-void harness_do_reset_dev(App *a) {{ do_reset_dev(a); }}
-void harness_do_install(App *a) {{ do_install(a); }}
-void harness_do_clean(App *a) {{ do_clean(a); }}
-int  harness_do_ini(App *a, int install) {{ return do_ini(a, install); }}
-int  harness_plugin_state(void) {{ return plugin_state(); }}
-int  harness_is_off(void) {{ return is_off(); }}
-void harness_set_off(int on) {{ set_off(on); }}
+HARNESS_EXPORT void harness_refresh_dev_status(Game *g) {{ refresh_dev_status(g); }}
+HARNESS_EXPORT void harness_load_settings(App *a) {{ load_settings(a); }}
+HARNESS_EXPORT void harness_save_settings(App *a) {{ save_settings(a); }}
+HARNESS_EXPORT void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
+HARNESS_EXPORT void harness_do_reset_dev(App *a) {{ do_reset_dev(a); }}
+HARNESS_EXPORT void harness_do_install(App *a) {{ do_install(a); }}
+HARNESS_EXPORT void harness_do_clean(App *a) {{ do_clean(a); }}
+HARNESS_EXPORT int  harness_do_ini(App *a, int install) {{ return do_ini(a, install); }}
+HARNESS_EXPORT int  harness_plugin_state(void) {{ return plugin_state(); }}
+HARNESS_EXPORT int  harness_is_off(void) {{ return is_off(); }}
+HARNESS_EXPORT void harness_set_off(int on) {{ set_off(on); }}
 
-char *harness_ini_update(App *a, const char *old_ini, int install)
+HARNESS_EXPORT char *harness_ini_update(App *a, const char *old_ini, int install)
 {{
     build_map(a);
     size_t outn = 0;
     return ini_update(old_ini, install, &outn);
 }}
 
-void harness_free(void *p) {{ free(p); }}
+HARNESS_EXPORT void harness_free(void *p) {{ free(p); }}
 """
 
 
@@ -507,13 +597,17 @@ class LauncherHarness:
     def __init__(self) -> None:
         self._build_dir = tempfile.TemporaryDirectory(prefix="vcfg_launcher_lib_")
         c_path = Path(self._build_dir.name) / "launcher_harness.c"
-        so_path = Path(self._build_dir.name) / "liblauncher_harness.so"
+        ext = ".dll" if os.name == "nt" else ".so"
+        so_path = Path(self._build_dir.name) / f"liblauncher_harness{ext}"
         c_path.write_text(_extract_launcher_core_c(), encoding="utf-8")
         clang = _find_clang()
-        subprocess.run(
-            [clang, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-variable", str(c_path), "-o", str(so_path)],
-            check=True,
-        )
+        cmd = [clang, "-shared", "-O2", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-variable"]
+        if os.name == "nt":
+            cmd += ["--target=x86_64-pc-windows-msvc", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_DEPRECATE"]
+        else:
+            cmd += ["-fPIC"]
+        cmd += [str(c_path), "-o", str(so_path)]
+        subprocess.run(cmd, check=True)
         self.lib = ctypes.CDLL(str(so_path))
         self.lib.harness_set_root.argtypes = [ctypes.c_char_p]
         self.lib.harness_set_root.restype = None
@@ -557,6 +651,18 @@ class LauncherHarness:
         self.lib.harness_free.restype = None
         self.lib.harness_summarize.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
         self.lib.harness_summarize.restype = ctypes.c_char_p
+        self.lib.harness_build_beta_zip.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        self.lib.harness_build_beta_zip.restype = ctypes.c_int
+        self.lib.harness_sync_bb_kit.argtypes = [ctypes.POINTER(App)]
+        self.lib.harness_sync_bb_kit.restype = None
 
     def summarize(self, title_id: str, which: str, trace_text: str) -> str:
         raw = self.lib.harness_summarize(
@@ -569,6 +675,11 @@ class LauncherHarness:
         return raw.decode("utf-8", errors="replace") if raw else ""
 
     def close(self) -> None:
+        if os.name == "nt" and getattr(self, "lib", None) is not None:
+            import _ctypes
+
+            _ctypes.FreeLibrary(self.lib._handle)
+            self.lib = None
         self._build_dir.cleanup()
 
     def ini_update(self, app: App, old_ini: str, install: int) -> str:
@@ -589,8 +700,12 @@ class Sandbox:
         (self.root / "data" / "bb_probe").mkdir(parents=True, exist_ok=True)
         (self.root / "data" / "GoldHEN" / "plugins").mkdir(parents=True, exist_ok=True)
         (self.root / "app0" / "plugins").mkdir(parents=True, exist_ok=True)
+        (self.root / "app0" / "bb_probe").mkdir(parents=True, exist_ok=True)
         for prx in ("vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx"):
             (self.root / "app0" / "plugins" / prx).write_bytes(f"ELF_{prx}".encode("utf-8"))
+        for kit in (ROOT / "launcher" / "assets" / "bb_probe").iterdir():
+            if kit.is_file():
+                (self.root / "app0" / "bb_probe" / kit.name).write_bytes(kit.read_bytes())
         self.h.lib.harness_set_root(str(self.root).encode("utf-8"))
         self.app = App()
         self.h.lib.harness_init_app(ctypes.byref(self.app))
@@ -1126,8 +1241,8 @@ def test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h: Launche
         for rel in non_log_files:
             sb.write_cfg(rel, "vcfg_data=1\n")
 
-        # 4. Populate log files that MUST be preserved
-        kept_logs = [
+        # 4. Populate log & kit files in /data/bb_probe that R2x2 MUST ALSO WIPE (owner requirement #6)
+        bb_probe_logs_and_kit = [
             "boot-CUSA06548.txt",
             "boot-CUSA06548.prev.txt",
             "trace-CUSA06548.txt",
@@ -1138,14 +1253,23 @@ def test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h: Launche
             "probe.log",
             "probe.prev.log",
             "telemetry.ini",
+            "netpool",
+            "gv_scan",
+            "cam_cb",
+            "mv_fg",
+            "depth_fg",
+            "physhm_creator.bin",
+            "physhm_creator.sig",
+            "physhm-d.go",
+            "hud_CUSA08519",
         ]
-        for rel in kept_logs:
+        for rel in bb_probe_logs_and_kit:
             sb.write_cfg(rel, f"LOG_CONTENT_{rel}\n")
         (sb.root / "data" / "vcfg_launcher.log").write_text("launcher log\n", encoding="utf-8")
         (sb.root / "data" / "vcfg_report.txt").write_text("report log\n", encoding="utf-8")
         (sb.root / "data" / "foreign_app.dat").write_text("keep me\n", encoding="utf-8")
 
-        # Run uninstall
+        # Run uninstall (R2 twice)
         h.lib.harness_do_clean(ctypes.byref(sb.app))
 
         # Verify nothing outside /data or /app0 was touched
@@ -1170,15 +1294,15 @@ def test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h: Launche
         assert "[CUSA06548]\n/data/GoldHEN/plugins/game_patch.prx\n" in cleaned_ini, cleaned_ini
         assert "[CUSA99999]\n/data/GoldHEN/plugins/AFR.prx\n" in cleaned_ini, cleaned_ini
 
-        # Verify all non-log VCFG files and subdirectories are gone
-        for rel in non_log_files:
-            assert not (sb.cfgdir / rel).exists(), f"Non-log VCFG file {rel} was not deleted"
+        # Verify EVERYTHING in /data/bb_probe (non-logs, logs, kit, subdirs) was wiped, leaving only vcfg_off!
+        for rel in non_log_files + bb_probe_logs_and_kit:
+            assert not (sb.cfgdir / rel).exists(), f"File in /data/bb_probe was not wiped by R2x2: {rel}"
         assert not (sb.cfgdir / "profiles").exists(), "profiles/ directory was not removed"
         assert not (sb.cfgdir / "bench_CUSA06548_1").exists(), "bench_CUSA06548_1/ directory was not removed"
+        remaining = [p.name for p in sb.cfgdir.iterdir()]
+        assert remaining == ["vcfg_off"], f"Expected only vcfg_off in /data/bb_probe after R2x2, got {remaining}"
 
-        # Verify ALL logs are preserved!
-        for rel in kept_logs:
-            assert (sb.cfgdir / rel).exists(), f"Log file {rel} was deleted by uninstall!"
+        # Verify files outside /data/bb_probe are untouched
         assert (sb.root / "data" / "vcfg_launcher.log").exists(), "vcfg_launcher.log was deleted!"
         assert (sb.root / "data" / "vcfg_report.txt").exists(), "vcfg_report.txt was deleted!"
 
@@ -1186,6 +1310,22 @@ def test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h: Launche
         assert h.lib.harness_plugin_state() == 0
         assert h.lib.harness_is_off() == 1
         assert g1.dev.manual_mode == 0
+
+        # Verify sync_bb_kit at next launcher startup restores all 10 kit files automatically!
+        h.lib.harness_sync_bb_kit(ctypes.byref(sb.app))
+        for kit_name in (
+            "physhm_creator.bin",
+            "physhm_creator.sig",
+            "physhm-d.go",
+            "netpool",
+            "gv_scan",
+            "cam_cb",
+            "mv_fg",
+            "depth_fg",
+            "hud_CUSA08519",
+            "debug_log",
+        ):
+            assert (sb.cfgdir / kit_name).exists(), f"sync_bb_kit did not restore {kit_name} on next launch"
 
 
 def test_turned_off_banner_and_no_save_while_off(h: LauncherHarness) -> None:
@@ -1459,6 +1599,112 @@ def test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h:
     assert "reason? 0.05 options effective: framegen=on(inert: 60 fps game)" in out_inert, out_inert
 
 
+def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarness) -> None:
+    """Verify:
+    1. Experimental games default to fg=1 and [default] maps vcfg_classic51.prx for any game;
+       switching an experimental game OFF writes an empty [CUSAxxxxx] section to block [default].
+    2. BETA: send logs builds a valid Deflate .zip excluding pairs-*.bin and .old/.prev,
+       and tools/telemetry_server/vcfg_server.py accepts & stores the binary .zip per console_id.
+    """
+    import io
+    import threading
+    import urllib.request
+    import zipfile
+
+    sys.path.insert(0, str(ROOT / "tools" / "telemetry_server"))
+    import vcfg_server  # type: ignore
+
+    with Sandbox(h) as sb:
+        g_exp = sb.select_game("CUSA91234", experimental=True)
+        assert g_exp.s.fg == 1, "Experimental games must default to fg=1 in open beta"
+        h.lib.harness_do_install(ctypes.byref(sb.app))
+        ini_on = (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
+        assert "[default]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n" in ini_on, ini_on
+        assert "[CUSA91234]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n" in ini_on, ini_on
+
+        # Turn CUSA91234 off -> empty [CUSA91234] section blocks [default]
+        g_exp.s.fg = 0
+        out_off = h.ini_update(sb.app, ini_on, 1)
+        assert "[CUSA91234]\n[" in out_off or out_off.endswith("[CUSA91234]\n"), out_off
+
+        # Populate /data/bb_probe with valid beta logs AND excluded files
+        sb.write_cfg("scan-CUSA08519.txt", "scan line " * 120 + "\n")
+        sb.write_cfg("trace-CUSA91234.txt", "trace line " * 80 + "\n")
+        sb.write_cfg("boot-CUSA91234.txt", "boot stage\n")
+        sb.write_cfg("netpool-CUSA08519.txt", "netpool ok\n")
+        sb.write_cfg("gvcache-CUSA08519.txt", "cam slot=3\n")
+        sb.write_cfg("evpack-CUSA91234-01.00-a.bin", b"\x56\x43\x46\x47" * 512)
+        sb.write_cfg("profile-CUSA91234-01.00.bin", b"\x01\x02\x03\x04" * 256)
+        # Excluded files:
+        sb.write_cfg("pairs-CUSA91234-01.00.bin", b"\xFF" * 1024)
+        sb.write_cfg("trace-CUSA91234.prev.txt", "prev trace\n")
+        sb.write_cfg("scan-CUSA08519.old.txt", "old scan\n")
+        sb.write_cfg("probe.prev.log", "prev log\n")
+
+        ndiag = ctypes.c_int(0)
+        csv_buf = ctypes.create_string_buffer(256)
+        name_buf = ctypes.create_string_buffer(128)
+        rc = h.lib.harness_build_beta_zip(
+            b"a1b2c3d4",
+            b"/data/test_beta.zip",
+            ctypes.byref(ndiag),
+            csv_buf,
+            256,
+            name_buf,
+            128,
+        )
+        assert rc == 0, f"build_beta_zip failed: rc={rc}"
+        assert ndiag.value >= 7, ndiag.value
+        assert csv_buf.value == b"CUSA08519,CUSA91234", csv_buf.value
+        zname = name_buf.value.decode("utf-8")
+        assert zname.startswith("vcfg_a1b2c3d4_") and zname.endswith("_v2.37-beta2_CUSA08519-CUSA91234.zip"), zname
+
+        zip_bytes = (sb.root / "data" / "test_beta.zip").read_bytes()
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            assert zf.testzip() is None, "CRC / Deflate stream check failed in Python zipfile!"
+            members = set(zf.namelist())
+            assert "manifest.txt" in members
+            assert "scan-CUSA08519.txt" in members
+            assert "evpack-CUSA91234-01.00-a.bin" in members
+            assert "profile-CUSA91234-01.00.bin" in members
+            assert not any(m.startswith("pairs-") for m in members), members
+            assert not any(".old" in m or ".prev" in m for m in members), members
+            assert zf.read("scan-CUSA08519.txt").decode("utf-8").startswith("scan line ")
+
+        # HTTP POST round-trip to vcfg_server.py
+        srv_dir = sb.root / "vps_reports"
+        srv_dir.mkdir(parents=True, exist_ok=True)
+        srv = vcfg_server.ThreadedHTTPServer(("127.0.0.1", 0), vcfg_server.TelemetryHandler, data_dir=str(srv_dir))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/report",
+                data=zip_bytes,
+                headers={
+                    "Content-Type": "application/zip",
+                    "X-VCFG-Kind": "beta_logs",
+                    "X-VCFG-Console": "a1b2c3d4",
+                    "X-VCFG-Titles": "CUSA08519,CUSA91234",
+                    "X-VCFG-Version": "2.37-beta2",
+                    "X-VCFG-Filename": zname,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp_body = resp.read().decode("utf-8")
+                assert resp.status == 200 and "OK #" in resp_body, resp_body
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        saved_zips = list((srv_dir / "beta" / "a1b2c3d4").glob("*.zip"))
+        assert len(saved_zips) == 1, saved_zips
+        assert saved_zips[0].read_bytes() == zip_bytes
+        assert (saved_zips[0].parent / (saved_zips[0].name + ".meta.txt")).exists()
+
+
 def main() -> int:
     h = LauncherHarness()
     try:
@@ -1478,6 +1724,7 @@ def main() -> int:
         test_advisor_quietlog_without_cadence_does_not_claim_healthy(h)
         test_summarize_strips_trailing_spaces_on_tracelite_header(h)
         test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h)
+        test_default_mapping_all_games_and_beta_zip_server_roundtrip(h)
     finally:
         h.close()
     print("OK: launcher test harness checks passed")

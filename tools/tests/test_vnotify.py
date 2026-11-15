@@ -67,7 +67,7 @@ int main(void)
     now_us += 1; ASSERT(tick() == 1 && nsent == 2);
     now_us += 3000000; ASSERT(tick() == 1 && nsent == 3);
     now_us += 3000000; ASSERT(tick() == 0);     /* empty */
-    ASSERT(strstr(sent[0], "ИЩУ ВЕКТОРЫ") && strstr(sent[1], "960x540") && strstr(sent[2], "НАШЁЛ ВЕКТОРЫ"));
+    ASSERT(strstr(sent[0], "searching for motion vectors") && strstr(sent[1], "960x540") && strstr(sent[2], "FOUND vectors"));
     vn_event(VN_TRUST, 0, 0);                   /* the same text as the last sent: dropped */
     ASSERT(g_vn.head == g_vn.tail);
     now_us += 15000000; vn_event(VN_CAND, 1920, 1080);   /* 15 s later: allowed */
@@ -110,25 +110,25 @@ int main(void)
     {
         char lt[VN_LEN];
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "17.2 МБ") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "17.2 MB") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "CANVAS NEO");
-        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 3840, 2160, "CANVAS RES");
-        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "со следующего запуска классика") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "PLUGIN_LOAD");
-        ASSERT(strstr(lt, "классика 2.36") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "classic 2.36") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 1, 0x80000000u, "PLUGIN_LOAD");
-        ASSERT(strstr(lt, "классика 2.36") && strstr(lt, "памятке") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "classic 2.36") && strstr(lt, "saved from last run") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "мало памяти") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "low memory") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 190, 0x88000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "19.0 МБ") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "19.0 MB") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "ищу векторы") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CV_POOL, 10, 0, 0);
-        ASSERT(strstr(lt, "10-бит") && strstr(lt, "пул"));
+        ASSERT(strstr(lt, "10-bit") && strstr(lt, "pool"));
         vn_format(lt, sizeof(lt), VN_LADDER_CV_10BIT, 0, 0, 0);
         ASSERT(strstr(lt, "0x88000000") && vn_utf8_chars(lt) <= 80);
         ASSERT(vn_once(VN_LADDER_CV_GAME) && vn_once(VN_LADDER_CLASSIC) && vn_once(VN_LADDER_SCAN_ONLY));

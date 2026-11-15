@@ -9,7 +9,7 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 // Buffer strategy per game (independent of Engine): AUTO = 2-buffer present copy when the game registers 2 buffers,
 // 2-BUFFER = force present copy + virtual flip queue (two_buffer=1, present_copy=1), STANDARD = force standard mid buffers (present_copy=2).
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
-enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_COUNT };
+enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
 enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT };
 
 // preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1)
@@ -132,11 +132,12 @@ typedef struct {
     int dirty;
     int clean_armed;                                     // Install tab: R2 pressed once, a second R2 deletes every VCFG file
     int turned_off;                                      // 1 while /data/bb_probe/vcfg_off exists (VCFG disabled until Cross on 04 PLUGIN)
-    int binloader_state;                                 // 0 unknown, 1 port 9090 open, -1 port 9090 closed
+    int beta_state;                                      // 0 idle, 1 sent OK, -1 send error
+    char beta_msg[96];                                   // last BETA: send logs status line
     Fonts *f;
 } App;
 
-enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE };
+enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
        PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };

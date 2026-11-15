@@ -17,7 +17,7 @@ D. pm4scan camera CB discovery: cam_on=0 does 0 work; cam_on=1 ranks main-DB >=5
 E. Stage-1 runtime glue (gvcam.h + gvpairs.h + vnotify.c + gv.c gvcache): flag absent/off = 0 work, 0 memory, 0 PM4,
    0 logs; 'active' clamped to shadow (displayed image untouched); race-free GPU DMA_DATA (PKT3 0x50) into FlexibleMemory
    (0 DirectMemory); watch_only ring-VA tracking; both gvpairs KEEP and 80x45 standalone probes -> 30/30 confirmation ->
-   VN_CAM ('VCFG: \u043d\u0430\u0448\u0451\u043b \u043a\u0430\u043c\u0435\u0440\u0443') -> gvcache 'cam ...' persistence and next-session seeding -> 15-bad reset.
+   VN_CAM ('VCFG: camera found') -> gvcache 'cam ...' persistence and next-session seeding -> 15-bad reset.
 F. Static checks: canvas / shader / netpool files untouched vs base 0911d13, 7-bit ASCII, and 0 libm undefined symbols.
 """
 import importlib.util
@@ -1610,7 +1610,7 @@ int main(void) {
 """.replace("@CFGSLICE@", cfg_slice).replace("@MEMSLICE@", mem_slice).replace("@GVCSLICE@", gvc_slice).replace("@GVHELPERS@", helpers).replace("@CONTENDED_PLAN@", contended_plan_fn)
 
     out = run_c("part_e", drv, opt="-O0")
-    assert "VCFG: \u043d\u0430\u0448\u0451\u043b \u043a\u0430\u043c\u0435\u0440\u0443" in out, out
+    assert "VCFG: camera found" in out, out
     for ln in out.splitlines():
         if ln.startswith(("E1 ", "E2 ", "E3 ")):
             print(ln)
@@ -1629,7 +1629,7 @@ def part_f() -> None:
         assert not bad, f"{fn} has non-ASCII bytes at {bad[:5]}"
 
     vn_c = (SRC / "vnotify.c").read_text(encoding="utf-8")
-    assert "VN_CAM" in vn_c and "VCFG: \u043d\u0430\u0448\u0451\u043b \u043a\u0430\u043c\u0435\u0440\u0443" in vn_c
+    assert "VN_CAM" in vn_c and "VCFG: camera found" in vn_c
 
     # Verify zero canvas / shader / netpool changes vs base 0911d13 when git history has BASE
     chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{BASE}^{{commit}}"], capture_output=True)

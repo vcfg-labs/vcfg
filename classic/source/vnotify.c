@@ -1,4 +1,4 @@
-// vnotify.c - see vnotify.h. This file is UTF-8 (the Russian texts below); everything else here is ASCII.
+// vnotify.c - see vnotify.h. English on-screen notifications; pure ASCII (UTF-8 safe truncation kept in vn_copy_utf8).
 #include "vnotify.h"
 #include <string.h>
 #include <stdio.h>
@@ -15,17 +15,17 @@ int vn_host_flag(char *b, int cap);
 // pure part
 _Static_assert(VN_KINDS <= 32, "vn_queue_t.once bitmask fits in uint32_t");
 
-static const char *vn_reason_ru(const char *s)
+static const char *vn_reason_en(const char *s)
 {
-    if (!s || !s[0]) return "нет условий";
+    if (!s || !s[0]) return "unsupported";
     if (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") || strstr(s, "GPU MEM") ||
         strstr(s, "POOL") || strstr(s, "BUDGET"))
-        return "мало памяти";
+        return "low memory";
     if (strstr(s, "HDR") || strstr(s, "PQ") || strstr(s, "8874")) return "HDR PQ";
     if (strstr(s, "NEO")) return "PS4 Pro";
-    if (strstr(s, "RES")) return "разрешение";
-    if (strstr(s, "FORMAT") || strstr(s, "FMT")) return "формат кадра";
-    return "нет условий";
+    if (strstr(s, "RES")) return "resolution";
+    if (strstr(s, "FORMAT") || strstr(s, "FMT")) return "frame format";
+    return "unsupported";
 }
 
 uint32_t vn_utf8_chars(const char *s)
@@ -100,73 +100,73 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     char t[VN_LEN];
     t[0] = 0;
     switch (kind) {
-    case VN_INERT_LOWMEM:  snprintf(t, sizeof(t), "VCFG: ФГ выключен — мало памяти"); break;
-    case VN_INERT_FORMAT:  snprintf(t, sizeof(t), "VCFG: ФГ выключен — формат кадра не поддерживается"); break;
-    case VN_INERT_60:      snprintf(t, sizeof(t), "VCFG: ФГ выключен — игра уже идёт в 60 fps"); break;
-    case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: ФГ выключен — разрешение не поддерживается"); break;
-    case VN_INERT_OTHER:   snprintf(t, sizeof(t), "VCFG: ФГ выключен (%.40s)", s ? s : "?"); break;
-    case VN_CACHE:         snprintf(t, sizeof(t), "VCFG: векторы из кэша — проверяю"); break;
-    case VN_SEARCH:        snprintf(t, sizeof(t), "VCFG: ИЩУ ВЕКТОРЫ"); break;
-    case VN_WALK_STUCK:    snprintf(t, sizeof(t), "VCFG: сканер не проходит кадр — не хватает времени"); break;
-    case VN_WALK_CHANGED:  snprintf(t, sizeof(t), "VCFG: сканер не проходит кадр — кадр всё время меняется"); break;
-    case VN_CAND:          snprintf(t, sizeof(t), "VCFG: проверяю кандидата %ux%u", a, b); break;
-    case VN_TRUST:         snprintf(t, sizeof(t), "VCFG: НАШЁЛ ВЕКТОРЫ — включаю"); break;
-    case VN_CONF:          snprintf(t, sizeof(t), "VCFG: векторы подтверждены и сохранены"); break;
-    case VN_LOST:          snprintf(t, sizeof(t), "VCFG: векторы потеряны — снова свой поток"); break;
-    case VN_NONE_TIME:     snprintf(t, sizeof(t), "VCFG: векторы не найдены за %u мин", a); break;
-    case VN_NONE_CPU:      snprintf(t, sizeof(t), "VCFG: векторы не найдены — кончился лимит CPU сканера"); break;
-    case VN_NONE_DEC:      snprintf(t, sizeof(t), "VCFG: векторы не найдены — ни один вариант не подошёл"); break;
-    case VN_NONE_OFF:      snprintf(t, sizeof(t), "VCFG: векторы выключены — проверки не проходят"); break;
-    case VN_NONE_CACHE:    snprintf(t, sizeof(t), "VCFG: векторы не ищу — не подошли в прошлых запусках"); break;
+    case VN_INERT_LOWMEM:  snprintf(t, sizeof(t), "VCFG: FG off - low memory"); break;
+    case VN_INERT_FORMAT:  snprintf(t, sizeof(t), "VCFG: FG off - unsupported frame format"); break;
+    case VN_INERT_60:      snprintf(t, sizeof(t), "VCFG: FG off - already running at 60 fps"); break;
+    case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: FG off - unsupported resolution"); break;
+    case VN_INERT_OTHER:   snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?"); break;
+    case VN_CACHE:         snprintf(t, sizeof(t), "VCFG: cached vectors - verifying..."); break;
+    case VN_SEARCH:        snprintf(t, sizeof(t), "VCFG: searching for motion vectors..."); break;
+    case VN_WALK_STUCK:    snprintf(t, sizeof(t), "VCFG: scanner budget tight - frame incomplete"); break;
+    case VN_WALK_CHANGED:  snprintf(t, sizeof(t), "VCFG: scanner retrying - frame layout changing"); break;
+    case VN_CAND:          snprintf(t, sizeof(t), "VCFG: testing candidate %ux%u", a, b); break;
+    case VN_TRUST:         snprintf(t, sizeof(t), "VCFG: FOUND vectors - enabling"); break;
+    case VN_CONF:          snprintf(t, sizeof(t), "VCFG: vectors confirmed and saved"); break;
+    case VN_LOST:          snprintf(t, sizeof(t), "VCFG: vectors lost - using optical flow"); break;
+    case VN_NONE_TIME:     snprintf(t, sizeof(t), "VCFG: no vectors found in %u min", a); break;
+    case VN_NONE_CPU:      snprintf(t, sizeof(t), "VCFG: no vectors found - scanner CPU limit reached"); break;
+    case VN_NONE_DEC:      snprintf(t, sizeof(t), "VCFG: no vectors found - no candidate matched"); break;
+    case VN_NONE_OFF:      snprintf(t, sizeof(t), "VCFG: vectors disabled - validation failed"); break;
+    case VN_NONE_CACHE:    snprintf(t, sizeof(t), "VCFG: skipping search - none found previously"); break;
     case VN_LADDER_CV_GAME:
-        snprintf(t, sizeof(t), a ? "VCFG: канва (компактная) включена в памяти игры"
-                                 : "VCFG: канва включена в памяти игры");
+        snprintf(t, sizeof(t), a ? "VCFG: canvas (lite) active in game memory"
+                                 : "VCFG: canvas active in game memory");
         break;
     case VN_LADDER_CV_POOL:
-        snprintf(t, sizeof(t), a == 10u ? "VCFG: канва 10-бит включена через внешний пул"
-                                        : "VCFG: в памяти игры тесно — канва через внешний пул");
+        snprintf(t, sizeof(t), a == 10u ? "VCFG: 10-bit canvas active via external pool"
+                                        : "VCFG: game memory tight - canvas via external pool");
         break;
     case VN_LADDER_CV_10BIT:
-        snprintf(t, sizeof(t), "VCFG: формат 10-бит (0x88000000) — канва включена автоматически");
+        snprintf(t, sizeof(t), "VCFG: 10-bit format (0x88000000) - canvas enabled");
         break;
     case VN_LADDER_CLASSIC:
         if (s && strstr(s, "PLUGIN_LOAD")) {
-            snprintf(t, sizeof(t), a ? "VCFG: включена классика 2.36 (по памятке прошлого запуска)"
-                                     : "VCFG: включена классика 2.36");
+            snprintf(t, sizeof(t), a ? "VCFG: classic 2.36 active (saved from last run)"
+                                     : "VCFG: classic 2.36 active");
         } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
                          strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
-            if (a > 0u) snprintf(t, sizeof(t), "VCFG: канве не хватило %u.%u МБ — со следующего запуска классика", a / 10u, a % 10u);
-            else snprintf(t, sizeof(t), "VCFG: канве не хватило памяти — со следующего запуска классика");
+            if (a > 0u) snprintf(t, sizeof(t), "VCFG: canvas short %u.%u MB - classic next launch", a / 10u, a % 10u);
+            else snprintf(t, sizeof(t), "VCFG: canvas low memory - classic next launch");
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: формат HDR PQ (0x%08x) — со следующего запуска классика", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - classic next launch", b ? b : 0x88740000u);
         } else if (s && strstr(s, "NEO")) {
-            snprintf(t, sizeof(t), "VCFG: консоль PS4 Pro — со следующего запуска классика");
+            snprintf(t, sizeof(t), "VCFG: PS4 Pro - classic next launch");
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
-            snprintf(t, sizeof(t), "VCFG: разрешение %ux%u — со следующего запуска классика", a, b);
+            snprintf(t, sizeof(t), "VCFG: %ux%u - classic next launch", a, b);
         } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT"))) {
-            snprintf(t, sizeof(t), "VCFG: формат 0x%08x — со следующего запуска классика", b);
+            snprintf(t, sizeof(t), "VCFG: format 0x%08x - classic next launch", b);
         } else {
-            snprintf(t, sizeof(t), "VCFG: канва не встала (%s) — со следующего запуска классика", vn_reason_ru(s));
+            snprintf(t, sizeof(t), "VCFG: canvas off (%s) - classic next launch", vn_reason_en(s));
         }
         break;
     case VN_LADDER_NATIVE_60:
-        snprintf(t, sizeof(t), "VCFG: игра уже идёт в 60 к/с — генерация не нужна");
+        snprintf(t, sizeof(t), "VCFG: already 60 fps - FG not needed");
         break;
     case VN_LADDER_SCAN_ONLY:
         if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
                   strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET")) && a > 0u) {
-            snprintf(t, sizeof(t), "VCFG: мало памяти (-%u.%u МБ) — игра нативно, ищу векторы", a / 10u, a % 10u);
+            snprintf(t, sizeof(t), "VCFG: low memory (-%u.%u MB) - native, scanning vectors", a / 10u, a % 10u);
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: формат HDR PQ (0x%08x) — без генерации, ищу векторы", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - FG off, scanning vectors", b ? b : 0x88740000u);
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
-            snprintf(t, sizeof(t), "VCFG: разрешение %ux%u — без генерации, ищу векторы", a, b);
+            snprintf(t, sizeof(t), "VCFG: %ux%u - FG off, scanning vectors", a, b);
         } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT")) && b > 0u) {
-            snprintf(t, sizeof(t), "VCFG: формат кадра 0x%08x — без генерации, ищу векторы", b);
+            snprintf(t, sizeof(t), "VCFG: format 0x%08x - FG off, scanning vectors", b);
         } else {
-            snprintf(t, sizeof(t), "VCFG: без генерации (%s) — игра не тронута, ищу векторы", vn_reason_ru(s));
+            snprintf(t, sizeof(t), "VCFG: FG off (%s) - native, scanning vectors", vn_reason_en(s));
         }
         break;
-    case VN_CAM:           snprintf(t, sizeof(t), "VCFG: нашёл камеру"); break;
+    case VN_CAM:           snprintf(t, sizeof(t), "VCFG: camera found"); break;
     default: break;
     }
     return vn_copy_utf8(out, cap, t);

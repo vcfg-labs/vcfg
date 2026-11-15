@@ -8232,6 +8232,43 @@ int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
     return r;
 }
 
+static int ini_skips_classic_default(const char *tid)
+{
+    if (!tid || !tid[0]) return 0;
+    int fd = sceKernelOpen("/data/GoldHEN/plugins.ini", 0, 0);
+    if (fd < 0) return 0;
+    static char ibuf[16384];
+    ssize_t n = sceKernelRead(fd, ibuf, sizeof(ibuf) - 1);
+    sceKernelClose(fd);
+    if (n <= 0) return 0;
+    ibuf[n] = 0;
+    char hdr[24];
+    snprintf(hdr, sizeof(hdr), "[%s]", tid);
+    size_t hlen = strlen(hdr);
+    int found_sec = 0, has_classic = 0, in_sec = 0;
+    for (const char *p = ibuf; *p; ) {
+        size_t L = strcspn(p, "\r\n");
+        const char *s = p;
+        while (L > 0 && (*s == ' ' || *s == '\t')) { s++; L--; }
+        while (L > 0 && (s[L - 1] == ' ' || s[L - 1] == '\t')) L--;
+        if (L > 0 && *s != ';' && *s != '#') {
+            if (*s == '[') {
+                in_sec = (L == hlen && memcmp(s, hdr, hlen) == 0);
+                if (in_sec) found_sec = 1;
+            } else if (in_sec) {
+                char line[160];
+                size_t cl = L < sizeof(line) - 1 ? L : sizeof(line) - 1;
+                memcpy(line, s, cl);
+                line[cl] = 0;
+                if (strstr(line, "vcfg_classic") || strstr(line, "vcfg_alt")) has_classic = 1;
+            }
+        }
+        p += strcspn(p, "\r\n");
+        while (*p == '\r' || *p == '\n') p++;
+    }
+    return found_sec && !has_classic;
+}
+
 s32 attr_public plugin_load(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
@@ -8241,6 +8278,17 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     if (!g_is_game_proc) {
         klog("[bb_probe] inert: process title_id='%s' is not a CUSA game -> skipping hooks and allocations\n", g_title_id);
         return 0;
+    }
+    if (ini_skips_classic_default(g_title_id)) {
+        klog("[bb_probe] inert: plugins.ini [%s] overrides [default] without classic engine -> skipping\n", g_title_id);
+        return 0;
+    }
+    {
+        const uint8_t *fp = (const uint8_t *)(uintptr_t)sceGnmSubmitAndFlipCommandBuffersForWorkload;
+        if (fp && (fp[0] == 0xE9u || (fp[0] == 0xFFu && fp[1] == 0x25u))) {
+            klog("[bb_probe] inert: SubmitAndFlip already hooked in title '%s' -> skipping duplicate load\n", g_title_id);
+            return 0;
+        }
     }
     g_is_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_t_is_neo = (uint32_t)g_is_neo;

@@ -6,7 +6,7 @@ $cfg = Get-Content (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
 $tc = $cfg.openorbis_toolchain
 $sdk = $cfg.goldhen_sdk
 $ll = $cfg.llvm_bin
-$ver = (Get-Content (Join-Path $root 'VERSION') -First 1) -replace '[^0-9.]', ''
+$ver = (Get-Content (Join-Path $root 'VERSION') -First 1).Trim() -replace '[^0-9A-Za-z._-]', ''
 $gitSha = try { (& git -C $root rev-parse --short=7 HEAD 2>$null).Trim() } catch { '' }
 if (-not $gitSha) { $gitSha = 'unknown' }
 $folder = if ($Bench) { 'classic-bench' } elseif ($Test -eq 0) { 'classic' } else { "classic-test$Test" }

@@ -433,6 +433,7 @@ static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t 
 
 static int gv_zfg_on(void) {{ return g_zfg; }}
 static void gv_zfg_invalid(void) {{}}
+static void gv_zfg_stale(uint32_t gen, int on) {{ (void)gen; (void)on; }}
 static void gv_zfg_good(void) {{}}
 static int gv_mvfg_on(void) {{ return g_mvfg; }}
 static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t *gen, float *scale) {{
@@ -560,7 +561,7 @@ def test_3_early_verdict_checkpoints(root: pathlib.Path, tmpdir: pathlib.Path) -
     gvs_block = between(gv_c, "// ---- gv_scan and the SUMMARY lines", "// gv_mvfg_target for a wide target")
     probe_zero_snip = between(gv_c, "    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;",
                               "    if (g_gvwide) mvw_scan_log(f);")
-    gvp_done_snip = between(gvp_h, "    if (GQ.kept >= GQ.cfg.n && fdone && !GQ.fw_on",
+    gvp_done_snip = between(gvp_h, "    if (!ev && GQ.kept >= GQ.cfg.n && fdone && !GQ.fw_on",
                             "    if (__atomic_load_n(&GP.want, __ATOMIC_ACQUIRE) > 0)")
 
     p_a = tmpdir / "prof_a.bin"
@@ -645,7 +646,11 @@ static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t 
     return 1;
 }}
 {gvc_block}
-static volatile uint32_t g_tr_gen = 0, g_tr_ok = 0;
+static volatile uint32_t g_tr_gen = 0, g_tr_ok = 0, g_lock = 0;
+static int g_scan_state = 0;
+static struct {{ pm4_resume_t rs; }} R;
+void pm4_resume_abort(pm4_resume_t *r) {{ (void)r; }}
+void pm4_resume_policy(pm4_resume_t *r, uint32_t p, uint32_t g) {{ (void)r; (void)p; (void)g; }}
 {gvs_block}
 
 static void sim_probe_zero_check(pm4_frame_t *f) {{
@@ -655,13 +660,14 @@ static void sim_probe_zero_check(pm4_frame_t *f) {{
 /* Minimal PAIRS done context using real gvp_tick done block */
 static struct {{ volatile int want; uint32_t ncap, full, hunt; pp_grid_t grid; }} GP;
 static struct {{ volatile int st; }} GPS[2];
-static struct {{ pp_cfg_t cfg; int off, stuck, init, fw_on; uint32_t kept, scenes, probes; }} GQ;
+static struct {{ pp_cfg_t cfg; int off, done, stuck, init, fw_on; uint32_t kept, scenes, probes; }} GQ;
 static void gvp_say(const char *s) {{ prof_text(s); }}
 static void gvp_summary(const char *tag) {{ char b[96]; snprintf(b, sizeof(b), "PAIRS summary (%s): kept %u", tag, GQ.kept); gvp_say(b); }}
 static void gvp_fclose(const char *w) {{ (void)w; }}
 static void gvp_free_all(void) {{}}
+static int gvp_gpu_idle(void) {{ return 1; }}
 static void sim_gvp_done_tick(void) {{
-    int fdone = !GQ.cfg.full || GQ.scenes >= GQ.cfg.scenes;
+    int ev = 0, fdone = !GQ.cfg.full || GQ.scenes >= GQ.cfg.scenes;
 {gvp_done_snip}
 }}
 
@@ -906,6 +912,7 @@ static void lg(const char *fmt, ...) {{
 static int gv_zfg_on(void) {{ return 0; }}
 static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *b, int *r, uint32_t *g) {{ (void)t;(void)a;(void)b;(void)r;(void)g; return 0; }}
 static void gv_zfg_invalid(void) {{}}
+static void gv_zfg_stale(uint32_t gen, int on) {{ (void)gen; (void)on; }}
 static void gv_zfg_good(void) {{}}
 static int gv_mvfg_on(void) {{ return 0; }}
 static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *b, uint32_t *g, float *s) {{ (void)t;(void)a;(void)b;(void)g;(void)s; return 0; }}
