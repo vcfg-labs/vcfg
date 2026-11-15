@@ -106,7 +106,7 @@ static const Supported k_sup[] = {
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
 static const char *const k_bb_kit[] = {
     "physhm_creator.bin", "physhm_creator.sig", "physhm-d.go",
-    "netpool", "gv_scan", "cam_cb", "mv_fg", "depth_fg", "hud_CUSA08519", "debug_log"
+    "netpool", "gv_scan", "cam_cb", "egomo", "mv_fg", "depth_fg", "hud_CUSA08519", "debug_log"
 };
 // Double-buffered titles that run best with 2-BUFFER present copy + virtual flip queue: AUTO = 2-BUFFER.
 static int auto_2buf(const char *id)

@@ -42,6 +42,9 @@ def test_no_stdio_in_plugin_load() -> None:
     mvw_prof = extract_between(gv_c, "static void mvw_profile_load(void)", "static int mvw_load(")
     for bad in ("fopen(", "fgets(", "fread(", "fclose("):
         assert bad not in mvw_prof, f"Forbidden stdio call {bad} found inside gv.c mvw_profile_load()!"
+    egomo_ld = extract_between(gv_c, "int gv_egomo_load(", "void gv_egomo_submit_samples(")
+    for bad in ("fopen(", "fgets(", "fread(", "fclose("):
+        assert bad not in egomo_ld, f"Forbidden stdio call {bad} found inside gv.c gv_egomo_load()!"
     # Verify g_is_game_proc defaults to 0 and plugin_unload checks g_hooks_installed
     assert "static int g_is_game_proc = 0;" in main_c
     punload = main_c[main_c.index("s32 attr_public plugin_unload("):]
