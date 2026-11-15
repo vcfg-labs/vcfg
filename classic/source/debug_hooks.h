@@ -298,12 +298,12 @@ static int g_crash_nmods = 0;
 
 static void crash_load_modules(void)
 {
-    OrbisKernelModule list[256];
+    static OrbisKernelModule list[256];
+    static OrbisKernelModuleInfo mi;
     size_t actual = 0;
     if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) return;
     g_crash_nmods = 0;
     for (size_t i = 0; i < actual && i < 256; i++) {
-        OrbisKernelModuleInfo mi;
         memset(&mi, 0, sizeof(mi));
         mi.size = sizeof(mi);
         if (sceKernelGetModuleInfo(list[i], &mi) == 0) {

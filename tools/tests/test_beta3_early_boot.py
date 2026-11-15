@@ -33,21 +33,30 @@ def extract_between(src: str, start_marker: str, end_marker: str) -> str:
     return src[i:j]
 
 
+LOAD_SIG = "s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load("
+UNLOAD_SIG = "s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload("
+
+
 def test_no_stdio_in_plugin_load() -> None:
     main_c = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+    pmain_c = (ROOT / "plugin" / "source" / "main.c").read_text(encoding="utf-8")
     gv_c = (ROOT / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
-    pload = extract_between(main_c, "s32 attr_public plugin_load(", "s32 attr_public plugin_unload(")
-    for bad in ("fopen(", "fgets(", "fread(", "fclose("):
+    assert LOAD_SIG in main_c and UNLOAD_SIG in main_c, "classic plugin_load/unload missing force_align_arg_pointer"
+    assert LOAD_SIG in pmain_c and UNLOAD_SIG in pmain_c, "plugin plugin_load/unload missing force_align_arg_pointer"
+    assert "-mstackrealign" in (ROOT / "classic" / "build.ps1").read_text(encoding="utf-8")
+    assert "-mstackrealign" in (ROOT / "build.ps1").read_text(encoding="utf-8")
+    pload = extract_between(main_c, LOAD_SIG, UNLOAD_SIG)
+    for bad in ("fopen(", "fgets(", "fread(", "fclose(", "sscanf("):
         assert bad not in pload, f"Forbidden stdio call {bad} found inside classic plugin_load()!"
     mvw_prof = extract_between(gv_c, "static void mvw_profile_load(void)", "static int mvw_load(")
-    for bad in ("fopen(", "fgets(", "fread(", "fclose("):
+    for bad in ("fopen(", "fgets(", "fread(", "fclose(", "sscanf("):
         assert bad not in mvw_prof, f"Forbidden stdio call {bad} found inside gv.c mvw_profile_load()!"
     egomo_ld = extract_between(gv_c, "int gv_egomo_load(", "void gv_egomo_submit_samples(")
-    for bad in ("fopen(", "fgets(", "fread(", "fclose("):
+    for bad in ("fopen(", "fgets(", "fread(", "fclose(", "sscanf("):
         assert bad not in egomo_ld, f"Forbidden stdio call {bad} found inside gv.c gv_egomo_load()!"
     # Verify g_is_game_proc defaults to 0 and plugin_unload checks g_hooks_installed
     assert "static int g_is_game_proc = 0;" in main_c
-    punload = main_c[main_c.index("s32 attr_public plugin_unload("):]
+    punload = main_c[main_c.index(UNLOAD_SIG):]
     assert "!g_hooks_installed" in punload
 
 
@@ -55,9 +64,18 @@ def test_native_early_boot_guards() -> None:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     clang = Path(cfg["llvm_bin"]) / ("clang.exe" if sys.platform == "win32" else "clang")
     main_c = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+    pmain_c = (ROOT / "plugin" / "source" / "main.c").read_text(encoding="utf-8")
+    gv_c = (ROOT / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
+    gvw_c = (ROOT / "classic" / "source" / "gvwide.c").read_text(encoding="utf-8")
 
     cusa_fn = extract_between(main_c, "static int is_strict_cusa_id(", "static void init_title_id(")
-    guards_fn = extract_between(main_c, "static int vcfg_va_readable(", "s32 attr_public plugin_load(")
+    guards_fn = extract_between(main_c, "static int vcfg_va_readable(", LOAD_SIG)
+    ini_kv_fn = extract_between(main_c, "static int ini_parse_kv_int(", "static int parse_ini_file_ex(")
+    pini_kv_fn = extract_between(pmain_c, "static int ini_parse_kv_int(", "static void init_title_id(")
+    gv_kv_fn = extract_between(gv_c, "static int gv_parse_kv_uint(", "static int gv_ini_check(")
+    assert ini_kv_fn == pini_kv_fn, "ini_parse_kv_int must stay identical between classic and plugin"
+    gvw_body = "\n".join(l for l in gvw_c.splitlines() if not l.strip().startswith("int sscanf("))
+    assert "sscanf(" not in gvw_body, "gvwide.c must not call sscanf"
 
     c_src = f"""
 #include <stdint.h>
@@ -154,6 +172,8 @@ static void (*sceVideoOutRegisterBuffers)(void) = NULL;
 
 {cusa_fn}
 {guards_fn}
+{ini_kv_fn}
+{gv_kv_fn}
 
 int main(void)
 {{
@@ -162,6 +182,17 @@ int main(void)
     if (is_strict_cusa_id("UNKNOWN") || is_strict_cusa_id("NPXS20001") ||
         is_strict_cusa_id("VCFG00001") || is_strict_cusa_id("CUSA1234") ||
         is_strict_cusa_id("CUSA123456") || is_strict_cusa_id("CUSA12A45")) return 11;
+
+    /* 1b. Hand-written INI key=int / key=uint parsers */
+    char kbuf[32] = {{0}};
+    int iv = 0;
+    unsigned uv = 0;
+    if (!ini_parse_kv_int("  gv_conv = -1 ", kbuf, sizeof(kbuf), &iv) || strcmp(kbuf, "gv_conv") != 0 || iv != -1) return 12;
+    if (!ini_parse_kv_int("sharpness=40", kbuf, sizeof(kbuf), &iv) || strcmp(kbuf, "sharpness") != 0 || iv != 40) return 13;
+    if (ini_parse_kv_int("=10", kbuf, sizeof(kbuf), &iv) || ini_parse_kv_int("mode=abc", kbuf, sizeof(kbuf), &iv)) return 14;
+    if (!gv_parse_kv_uint("mode = 8", "mode", &uv) || uv != 8u) return 15;
+    if (!gv_parse_kv_uint("game_vectors=1", "game_vectors", &uv) || uv != 1u) return 16;
+    if (gv_parse_kv_uint("mode=-1", "mode", &uv) || gv_parse_kv_uint("mode_extra=8", "mode", &uv)) return 17;
 
     /* 2. Prologue hook detection: pi14 (48 B8 <imm64> FF E0 90 90), E9, Jump64, PLT->GOT->pi14, unpatched */
     g_readable_lo = (uintptr_t)g_sym_buf;
@@ -250,9 +281,105 @@ int main(void)
         print(res.stdout.strip())
 
 
+FORBIDDEN_EARLY_SYMS = (
+    "fopen", "fread", "fgets", "fclose", "fprintf", "fputs", "fflush", "fseek", "ftell",
+    "sscanf", "fscanf", "vsscanf", "strtod", "strtof",
+)
+
+
+def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
+    assert elf_path.exists(), f"Missing built ELF for binary early-boot audit: {elf_path}"
+    out = subprocess.check_output([str(objdump), "-d", "--no-show-raw-insn", str(elf_path)], text=True)
+    funcs: dict[str, list[str]] = {}
+    addr_to_key: dict[int, str] = {}
+    cur_key: str | None = None
+    for line in out.splitlines():
+        m = re.match(r"^([0-9a-f]+)\s+<([^>]+)>:", line)
+        if m:
+            addr = int(m.group(1), 16)
+            fn = m.group(2)
+            cur_key = f"{fn}@{addr:x}"
+            funcs[cur_key] = []
+            addr_to_key[addr] = cur_key
+        elif cur_key is not None:
+            funcs[cur_key].append(line)
+
+    for entry_fn in ("plugin_load", "plugin_unload"):
+        matches = [k for k in funcs if k.startswith(entry_fn + "@")]
+        assert len(matches) == 1, f"{elf_path.name}: expected 1 {entry_fn}, found {matches}"
+        prolog = "\n".join(funcs[matches[0]][:10])
+        assert re.search(r"\bandq?\s+\$-(?:0x10|16),\s*%rsp\b", prolog), (
+            f"{elf_path.name}: {entry_fn} prologue missing 16-byte stack realignment (and $-16, %rsp):\n{prolog}"
+        )
+
+    pl_key = [k for k in funcs if k.startswith("plugin_load@")][0]
+    seen = {pl_key}
+    queue = [pl_key]
+    while queue:
+        fk = queue.pop(0)
+        for ins in funcs[fk]:
+            mc = re.search(r"\bcallq?\s+(?:0x)?([0-9a-f]+)\s+<([^>]+)>", ins)
+            if not mc:
+                continue
+            caddr = int(mc.group(1), 16)
+            cname = mc.group(2)
+            if cname.endswith("@plt"):
+                base = cname[:-4]
+                for ik in (k for k in funcs if k.startswith(base + "@")):
+                    if ik not in seen:
+                        seen.add(ik)
+                        queue.append(ik)
+            if caddr in addr_to_key and addr_to_key[caddr] not in seen:
+                seen.add(addr_to_key[caddr])
+                queue.append(addr_to_key[caddr])
+
+    max_frame = 0
+    for fk in sorted(seen):
+        body = funcs[fk]
+        for idx, ins in enumerate(body):
+            ms = re.search(r"\bsubq?\s+\$(0x[0-9a-f]+|\d+),\s*%rsp\b", ins)
+            if ms:
+                sz = int(ms.group(1), 0)
+                if sz > max_frame:
+                    max_frame = sz
+                assert sz <= 1024, (
+                    f"{elf_path.name}: stack frame {sz} B > 1024 B in {fk} reachable from plugin_load ({ins.strip()})"
+                )
+            mc = re.search(r"\bcallq?\s+(?:0x)?([0-9a-f]+)\s+<([^>]+)>", ins)
+            if not mc:
+                continue
+            cal = mc.group(2)
+            cal_base = cal[:-4] if cal.endswith("@plt") else cal.split("+")[0]
+            assert cal_base not in FORBIDDEN_EARLY_SYMS, (
+                f"{elf_path.name}: forbidden libc call {cal} in {fk} reachable from plugin_load"
+            )
+            for back in range(idx - 1, max(-1, idx - 16), -1):
+                prev = body[back]
+                if re.search(r"\b(callq?|j[a-z]+|retq?)\b", prev) or re.match(r"^\s*[0-9a-f]+:\s*$", prev):
+                    break
+                ma = re.search(r"\bmovb\s+\$(0x[0-9a-f]+|\d+),\s*%al\b", prev)
+                if ma:
+                    imm = int(ma.group(1), 0)
+                    assert imm == 0, (
+                        f"{elf_path.name}: float vararg call (AL={imm}) to {cal} in {fk}: {prev.strip()} -> {ins.strip()}"
+                    )
+                    break
+                if re.search(r",\s*%(al|ax|eax|rax)\b", prev):
+                    break
+    print(f"OK: {elf_path.name} early-boot ELF audit ({len(seen)} funcs, max frame {max_frame} B, and $-16,%rsp verified)")
+
+
+def test_elf_early_boot_graph() -> None:
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    objdump = Path(cfg["llvm_bin"]) / ("llvm-objdump.exe" if sys.platform == "win32" else "llvm-objdump")
+    for rel in ("build/classic/vcfg_classic.elf", "build/vcfg/vcfg.elf"):
+        inspect_elf_early_boot(ROOT / rel, objdump)
+
+
 def main() -> int:
     test_no_stdio_in_plugin_load()
     test_native_early_boot_guards()
+    test_elf_early_boot_graph()
     return 0
 
 

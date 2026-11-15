@@ -1680,8 +1680,9 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert rc == 0, f"build_beta_zip failed: rc={rc}"
         assert ndiag.value >= 7, ndiag.value
         assert csv_buf.value == b"CUSA08519,CUSA91234", csv_buf.value
+        cur_ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         zname = name_buf.value.decode("utf-8")
-        assert zname.startswith("vcfg_a1b2c3d4_") and zname.endswith("_v2.37-beta4_CUSA08519-CUSA91234.zip"), zname
+        assert zname.startswith("vcfg_a1b2c3d4_") and zname.endswith(f"_v{cur_ver}_CUSA08519-CUSA91234.zip"), zname
 
         zip_bytes = (sb.root / "data" / "test_beta.zip").read_bytes()
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
@@ -1711,7 +1712,7 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
                     "X-VCFG-Kind": "beta_logs",
                     "X-VCFG-Console": "a1b2c3d4",
                     "X-VCFG-Titles": "CUSA08519,CUSA91234",
-                    "X-VCFG-Version": "2.37-beta4",
+                    "X-VCFG-Version": cur_ver,
                     "X-VCFG-Filename": zname,
                 },
                 method="POST",

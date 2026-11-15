@@ -131,12 +131,41 @@ int gvw_hyps_sz(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, 
 
 static int gvw_parse_float(const char *s, const char *e, float *v)
 {
-    char b[24];
-    size_t n = (size_t)(e - s);
-    if (!n || n >= sizeof(b)) return 0;
-    memcpy(b, s, n); b[n] = 0;
-    char extra = 0;
-    return sscanf(b, "%f%c", v, &extra) == 1;
+    while (s < e && (*s == ' ' || *s == '\t')) s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
+    if (s >= e) return 0;
+    int neg = 0;
+    if (*s == '-' || *s == '+') { neg = (*s == '-'); s++; }
+    double m = 0.0, frac = 0.1;
+    int dot = 0, digits = 0;
+    for (; s < e; s++) {
+        if (*s == '.' && !dot) { dot = 1; continue; }
+        if (*s >= '0' && *s <= '9') {
+            digits = 1;
+            if (!dot) m = m * 10.0 + (double)(*s - '0');
+            else { m += (double)(*s - '0') * frac; frac *= 0.1; }
+        } else if (*s == 'e' || *s == 'E') {
+            if (!digits) return 0;
+            s++;
+            int eneg = 0, expv = 0, edig = 0;
+            if (s < e && (*s == '-' || *s == '+')) { eneg = (*s == '-'); s++; }
+            for (; s < e; s++) {
+                if (*s < '0' || *s > '9' || expv > 300) return 0;
+                expv = expv * 10 + (*s - '0');
+                edig = 1;
+            }
+            if (!edig) return 0;
+            double p10 = 1.0, b10 = 10.0;
+            for (int k = expv; k > 0; k >>= 1, b10 *= b10) if (k & 1) p10 *= b10;
+            m = eneg ? (m / p10) : (m * p10);
+            break;
+        } else {
+            return 0;
+        }
+    }
+    if (!digits) return 0;
+    *v = (float)(neg ? -m : m);
+    return 1;
 }
 
 int gvw_token(gvw_cfg_t *c, const char *tok, uint32_t len)
@@ -200,6 +229,22 @@ int gvw_tokens(gvw_cfg_t *c, const char *text, int (*match)(const char *tok, uin
     return applied;
 }
 
+static int gvw_parse_uint(const char *s, unsigned *out)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return 0;
+    uint64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (uint64_t)(*s - '0');
+        if (v > 0xFFFFFFFFull) return 0;
+        s++;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++;
+    if (*s != 0) return 0;
+    *out = (unsigned)v;
+    return 1;
+}
+
 int gvw_profile(gvw_cfg_t *c, const char *text)
 {
     char st[16] = "";
@@ -216,18 +261,24 @@ int gvw_profile(gvw_cfg_t *c, const char *text)
         memcpy(line, p, n); line[n] = 0;
         p = *e ? e + 1 : e;
         if (line[0] == ';') continue;
-        if (sscanf(line, "version=%u", &u) == 1) ver = u;
-        else if (sscanf(line, "state=%15s", st) == 1) {}
-        else if (sscanf(line, "vel_depth=%u", &u) == 1) depth = u;
-        else if (sscanf(line, "vel_fmt=%u", &u) == 1) fmt = u;
-        else if (sscanf(line, "vel_num=%u", &u) == 1) num = u;
-        else if (sscanf(line, "vel_pitch=%u", &u) == 1) pitch = u;
-        else if (sscanf(line, "vel_swz=%u", &u) == 1) swz = u;
-        else if (sscanf(line, "swap_xy=%u", &u) == 1) swap = u;
-        else if (sscanf(line, "ax=%f", &x) == 1) { ax = x; oka++; }
-        else if (sscanf(line, "ay=%f", &x) == 1) { ay = x; oka++; }
-        else if (sscanf(line, "bx=%f", &x) == 1) bx = x;
-        else if (sscanf(line, "by=%f", &x) == 1) by = x;
+        if (!strncmp(line, "version=", 8) && gvw_parse_uint(line + 8, &u)) ver = u;
+        else if (!strncmp(line, "state=", 6)) {
+            const char *s = line + 6;
+            while (*s == ' ' || *s == '\t') s++;
+            size_t k = 0;
+            while (s[k] && s[k] != ' ' && s[k] != '\t' && s[k] != '\r' && k < sizeof(st) - 1u) { st[k] = s[k]; k++; }
+            st[k] = 0;
+        }
+        else if (!strncmp(line, "vel_depth=", 10) && gvw_parse_uint(line + 10, &u)) depth = u;
+        else if (!strncmp(line, "vel_fmt=", 8) && gvw_parse_uint(line + 8, &u)) fmt = u;
+        else if (!strncmp(line, "vel_num=", 8) && gvw_parse_uint(line + 8, &u)) num = u;
+        else if (!strncmp(line, "vel_pitch=", 10) && gvw_parse_uint(line + 10, &u)) pitch = u;
+        else if (!strncmp(line, "vel_swz=", 8) && gvw_parse_uint(line + 8, &u)) swz = u;
+        else if (!strncmp(line, "swap_xy=", 8) && gvw_parse_uint(line + 8, &u)) swap = u;
+        else if (!strncmp(line, "ax=", 3) && gvw_parse_float(line + 3, line + strlen(line), &x)) { ax = x; oka++; }
+        else if (!strncmp(line, "ay=", 3) && gvw_parse_float(line + 3, line + strlen(line), &x)) { ay = x; oka++; }
+        else if (!strncmp(line, "bx=", 3) && gvw_parse_float(line + 3, line + strlen(line), &x)) bx = x;
+        else if (!strncmp(line, "by=", 3) && gvw_parse_float(line + 3, line + strlen(line), &x)) by = x;
     }
     // only what the wide pass can decode: accepted, 16_16 colour, x / y in channels 0 / 1 (no .zw, no swap)
     if (ver != 1u || strcmp(st, "accepted") != 0 || oka < 2 || depth || fmt != 5u || !gvw_num_ok(num) || swz || swap)

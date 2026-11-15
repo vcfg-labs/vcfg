@@ -129,7 +129,9 @@ static void vcfg_trace(const char *line)
         g_tr_started = now;
     }
     char t[TRACE_W];
-    snprintf(t, sizeof(t), "%7.2f %s", (double)(now - g_tr_started) / 1e6, line);
+    uint64_t dt_us = now >= g_tr_started ? (now - g_tr_started) : 0ull;
+    uint64_t cs = (dt_us + 5000ull) / 10000ull;
+    snprintf(t, sizeof(t), "%4llu.%02llu %s", (unsigned long long)(cs / 100ull), (unsigned long long)(cs % 100ull), line);
     size_t l = strlen(t); if (!l || t[l - 1] != '\n') { if (l >= TRACE_W - 1) l = TRACE_W - 2; t[l] = '\n'; t[l + 1] = 0; }
     g_tr_total++;
     if (g_tr_nhead < TRACE_HEAD) memcpy(g_tr_head[g_tr_nhead++], t, TRACE_W);

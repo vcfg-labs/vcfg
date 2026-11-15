@@ -60,19 +60,20 @@ static void mp_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void mp_log(const char *fmt, ...)
 {
     if (!g_mp_on || g_in_crash) return;
-    char buf[400], line[460], path[64];
+    char buf[340];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     uint64_t us = sceKernelGetProcessTime();
-    int n = snprintf(line, sizeof(line), "%5llu.%03llu f:%u s:%u %s\n", (unsigned long long)(us / 1000000ull),
-                     (unsigned long long)(us / 1000ull % 1000ull), g_flips, g_mp_seq, buf);
-    if (n <= 0) return;
-    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
     int got = 0;
     for (int sp = 0; sp < 50000; sp++)
         if (!__atomic_exchange_n(&g_mp_lock, 1u, __ATOMIC_ACQUIRE)) { got = 1; break; }
+    static char line[460], path[64];
+    int n = snprintf(line, sizeof(line), "%5llu.%03llu f:%u s:%u %s\n", (unsigned long long)(us / 1000000ull),
+                     (unsigned long long)(us / 1000ull % 1000ull), g_flips, g_mp_seq, buf);
+    if (n <= 0) { if (got) __atomic_store_n(&g_mp_lock, 0u, __ATOMIC_RELEASE); return; }
+    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
     uint32_t cur = __atomic_fetch_add(&g_mp_lines, 1u, __ATOMIC_ACQ_REL);
     if (cur < MP_LINES_MAX) {
         snprintf(path, sizeof(path), LOG_DIR "/mem-%s.txt", g_title_id);

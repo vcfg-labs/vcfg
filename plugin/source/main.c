@@ -256,6 +256,18 @@ static int lgq_trylock(void)
 }
 static void lgq_unlock(void) { __atomic_store_n(&g_lgq_lock, 0u, __ATOMIC_RELEASE); }
 
+static void lg_enq_or_klog(const char *buf)
+{
+    if (g_lg_async) {
+        if (lgq_trylock()) {
+            if (g_lgq_w - g_lgq_r < LGQ_N) { memcpy(g_lgq[g_lgq_w % LGQ_N], buf, 384); g_lgq_w++; } else g_lgq_drop++;
+            lgq_unlock();
+        } else g_lgq_drop++;
+        return;
+    }
+    klog("[bb_probe] %s", buf);
+}
+
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void lg(const char *fmt, ...)
 {
@@ -264,16 +276,7 @@ void lg(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    int io_tid = __atomic_load_n(&g_lg_io_owner_tid, __ATOMIC_ACQUIRE);
-    if (io_tid != 0 && scePthreadGetthreadid() == io_tid) { lg_write(buf); return; }
-    if (g_lg_async) {
-        if (lgq_trylock()) {
-            if (g_lgq_w - g_lgq_r < LGQ_N) { memcpy(g_lgq[g_lgq_w % LGQ_N], buf, sizeof(buf)); g_lgq_w++; } else g_lgq_drop++;
-            lgq_unlock();
-        } else g_lgq_drop++;
-        return;
-    }
-    klog("[bb_probe] %s", buf);
+    lg_enq_or_klog(buf);
 }
 
 static void lg_drain(void)
@@ -1331,6 +1334,33 @@ static int is_strict_cusa_id(const char *s)
     return 1;
 }
 
+static int ini_parse_kv_int(const char *s, char *key, size_t key_cap, int *val_out)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    size_t k = 0;
+    while (*s && *s != '=' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') {
+        if (k + 1u < key_cap) key[k++] = *s;
+        s++;
+    }
+    key[k] = 0;
+    if (k == 0) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '=') return 0;
+    s++;
+    while (*s == ' ' || *s == '\t') s++;
+    int neg = 0;
+    if (*s == '-' || *s == '+') { neg = (*s == '-'); s++; }
+    if (*s < '0' || *s > '9') return 0;
+    int64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        if (v > 0x7FFFFFFFLL) v = 0x7FFFFFFFLL;
+        s++;
+    }
+    *val_out = (int)(neg ? -v : v);
+    return 1;
+}
+
 static void init_title_id(void)
 {
     static int done = 0;
@@ -1373,12 +1403,15 @@ static void init_title_id(void)
                     char *eol = p;
                     while (*eol && *eol != '\r' && *eol != '\n') eol++;
                     char sv = *eol; *eol = 0;
+                    char key[32] = {0};
                     int v = 0;
-                    if (sscanf(p, "fg_default=%d", &v) == 1) g_prof.fg_default = (v != 0);
-                    else if (sscanf(p, "max_mid_bufs=%d", &v) == 1 && v >= 1 && v <= 3) g_prof.max_mid_bufs = v;
-                    else if (sscanf(p, "high_mem_alloc=%d", &v) == 1) g_prof.high_mem_alloc = (v != 0);
-                    else if (sscanf(p, "late_mbuf_reg=%d", &v) == 1) g_prof.late_mbuf_reg = (v != 0);
-                    else if (sscanf(p, "target_fps=%d", &v) == 1) g_prof.target_fps = v;
+                    if (ini_parse_kv_int(p, key, sizeof(key), &v)) {
+                        if (strcmp(key, "fg_default") == 0) g_prof.fg_default = (v != 0);
+                        else if (strcmp(key, "max_mid_bufs") == 0 && v >= 1 && v <= 3) g_prof.max_mid_bufs = v;
+                        else if (strcmp(key, "high_mem_alloc") == 0) g_prof.high_mem_alloc = (v != 0);
+                        else if (strcmp(key, "late_mbuf_reg") == 0) g_prof.late_mbuf_reg = (v != 0);
+                        else if (strcmp(key, "target_fps") == 0) g_prof.target_fps = v;
+                    }
                     if (!sv) break;
                     p = eol + 1;
                 }
@@ -1400,7 +1433,22 @@ static void crash_guard_check_on_load(void)
         long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1);
         sceKernelClose(fd);
         if (n > 0) {
-            sscanf(buf, "boot_pending=%d\nfail_count=%d", &pending, &fails);
+            char *p = buf;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+                if (!*p) break;
+                char *eol = p;
+                while (*eol && *eol != '\r' && *eol != '\n') eol++;
+                char sv = *eol; *eol = 0;
+                char key[32] = {0};
+                int v = 0;
+                if (ini_parse_kv_int(p, key, sizeof(key), &v)) {
+                    if (strcmp(key, "boot_pending") == 0) pending = v;
+                    else if (strcmp(key, "fail_count") == 0) fails = v;
+                }
+                if (!sv) break;
+                p = eol + 1;
+            }
         }
     }
     if (pending) {
@@ -1457,7 +1505,7 @@ static int parse_ini_file(const char *path, fg_config_t *c, uint32_t *hash_io)
 {
     int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
     if (fd < 0) return 0;
-    char buf[1024];
+    static char buf[1024];
     long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1);
     sceKernelClose(fd);
     if (n <= 0) return 0;
@@ -1474,7 +1522,7 @@ static int parse_ini_file(const char *path, fg_config_t *c, uint32_t *hash_io)
         if (*p != ';' && *p != '#' && *p != '[') {
             char key[32] = {0};
             int val = 0;
-            if (sscanf(p, "%31[^= \t] = %d", key, &val) == 2 || sscanf(p, "%31[^= \t]=%d", key, &val) == 2) {
+            if (ini_parse_kv_int(p, key, sizeof(key), &val)) {
                 if (strcmp(key, "framegen") == 0) c->framegen = (val != 0);
                 else if (strcmp(key, "mode") == 0 && val >= 0 && val <= 8) c->mode = val;
                 else if (strcmp(key, "preset") == 0 && val >= 0 && val <= 2) c->preset = val;
@@ -2020,6 +2068,7 @@ static void *io_thread(void *arg)
             lg("dump written: dump_prev/cur/mid.rgba (960x1080 RGBA8, left half of the screen) + dump_field.bin at frame %u\n", (unsigned)g_dump_frame);
             g_dump_frame = 0xFFFFFFFFu;
         }
+        if (g_lgq_r != g_lgq_w) lg_drain();
     }
     return NULL;
 }
@@ -3337,11 +3386,11 @@ static int vcfg_fn_already_hooked(const void *fn)
 
 static int vcfg_other_module_loaded(uintptr_t self_pc)
 {
-    OrbisKernelModule list[256];
+    static OrbisKernelModule list[256];
+    static OrbisKernelModuleInfo mi;
     size_t actual = 0;
     if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) return 0;
     for (size_t i = 0; i < actual && i < 256; i++) {
-        OrbisKernelModuleInfo mi;
         memset(&mi, 0, sizeof(mi));
         mi.size = sizeof(mi);
         if (sceKernelGetModuleInfo(list[i], &mi) != 0) continue;
@@ -3368,7 +3417,7 @@ static int vcfg_is_turned_off(void)
     return 1;
 }
 
-s32 attr_public plugin_load(s32 argc, const char *argv[])
+s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
@@ -3484,7 +3533,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     return 0;
 }
 
-s32 attr_public plugin_unload(s32 argc, const char *argv[])
+s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
     if (!g_is_game_proc || !g_hooks_installed) return 0;

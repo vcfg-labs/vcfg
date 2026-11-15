@@ -2202,11 +2202,38 @@ static void cfg_defaults(fg_config_t *c)
     cfg_apply_title_defaults(c);
 }
 
+static int ini_parse_kv_int(const char *s, char *key, size_t key_cap, int *val_out)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    size_t k = 0;
+    while (*s && *s != '=' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') {
+        if (k + 1u < key_cap) key[k++] = *s;
+        s++;
+    }
+    key[k] = 0;
+    if (k == 0) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '=') return 0;
+    s++;
+    while (*s == ' ' || *s == '\t') s++;
+    int neg = 0;
+    if (*s == '-' || *s == '+') { neg = (*s == '-'); s++; }
+    if (*s < '0' || *s > '9') return 0;
+    int64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        if (v > 0x7FFFFFFFLL) v = 0x7FFFFFFFLL;
+        s++;
+    }
+    *val_out = (int)(neg ? -v : v);
+    return 1;
+}
+
 static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io, int is_adapt)
 {
     int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
     if (fd < 0) return 0;
-    char buf[1024];
+    static char buf[1024];
     long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1);
     sceKernelClose(fd);
     if (n <= 0) return 0;
@@ -2226,7 +2253,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
         if (*p != ';' && *p != '#' && *p != '[') {
             char key[32] = {0};
             int val = 0;
-            if (sscanf(p, "%31[^= \t] = %d", key, &val) == 2 || sscanf(p, "%31[^= \t]=%d", key, &val) == 2) {
+            if (ini_parse_kv_int(p, key, sizeof(key), &val)) {
                 if (strcmp(key, "framegen") == 0) c->framegen = (val != 0);
                 else if (strcmp(key, "mode") == 0 && val >= 0 && val <= 8) c->mode = val;
                 else if (strcmp(key, "preset") == 0 && val >= 0 && val <= 2) c->preset = val;
@@ -2550,7 +2577,7 @@ static void check_title_version_upgrade(void)
     snprintf(p, sizeof(p), LOG_DIR "/config-%s.ini", g_title_id);
     int cfd = sceKernelOpen(p, 0 /*O_RDONLY*/, 0);
     if (cfd >= 0) {
-        char cbuf[1024];
+        static char cbuf[1024];
         long cn = (long)sceKernelRead(cfd, cbuf, sizeof(cbuf) - 1);
         sceKernelClose(cfd);
         if (cn > 0) {
@@ -8286,11 +8313,11 @@ static int vcfg_fn_already_hooked(const void *fn)
 
 static int vcfg_other_module_loaded(uintptr_t self_pc)
 {
-    OrbisKernelModule list[256];
+    static OrbisKernelModule list[256];
+    static OrbisKernelModuleInfo mi;
     size_t actual = 0;
     if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) return 0;
     for (size_t i = 0; i < actual && i < 256; i++) {
-        OrbisKernelModuleInfo mi;
         memset(&mi, 0, sizeof(mi));
         mi.size = sizeof(mi);
         if (sceKernelGetModuleInfo(list[i], &mi) != 0) continue;
@@ -8329,7 +8356,7 @@ static int ini_overrides_with_new_engine(const char *tid)
     snprintf(hdr, sizeof(hdr), "[%s]", tid);
     size_t hlen = strlen(hdr);
     int in_sec = 0, has_vcfg_new = 0, has_classic = 0;
-    char chunk[4096], line[256];
+    static char chunk[4096], line[256];
     size_t llen = 0;
     for (;;) {
         long n = (long)sceKernelRead(fd, chunk, sizeof(chunk));
@@ -8362,7 +8389,7 @@ static int ini_overrides_with_new_engine(const char *tid)
     return has_vcfg_new && !has_classic;
 }
 
-s32 attr_public plugin_load(s32 argc, const char *argv[])
+s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
@@ -8709,7 +8736,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     return 0;
 }
 
-s32 attr_public plugin_unload(s32 argc, const char *argv[])
+s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
     if (!g_is_game_proc || !g_hooks_installed) return 0;

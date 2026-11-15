@@ -1121,11 +1121,31 @@ void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+static int gv_parse_kv_uint(const char *s, const char *key, unsigned *out)
+{
+    size_t klen = strlen(key);
+    if (strncmp(s, key, klen) != 0) return 0;
+    s += klen;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '=') return 0;
+    s++;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return 0;
+    uint64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (uint64_t)(*s - '0');
+        if (v > 0xFFFFFFFFull) return 0;
+        s++;
+    }
+    *out = (unsigned)v;
+    return 1;
+}
+
 static int gv_ini_check(const char *path, int *mode_io, int *gv_io)
 {
     int fd = sceKernelOpen(path, 0, 0);
     if (fd < 0) return 0;
-    char buf[1024];
+    static char buf[1024];
     long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1);
     sceKernelClose(fd);
     if (n <= 0) return 0;
@@ -1140,8 +1160,8 @@ static int gv_ini_check(const char *path, int *mode_io, int *gv_io)
         *eol = 0;
         if (*p != ';' && *p != '#' && *p != '[') {
             unsigned v = 0;
-            if (sscanf(p, "mode = %u", &v) == 1 || sscanf(p, "mode=%u", &v) == 1) *mode_io = (int)v;
-            else if (sscanf(p, "game_vectors = %u", &v) == 1 || sscanf(p, "game_vectors=%u", &v) == 1) *gv_io = (v != 0);
+            if (gv_parse_kv_uint(p, "mode", &v)) *mode_io = (int)v;
+            else if (gv_parse_kv_uint(p, "game_vectors", &v)) *gv_io = (v != 0);
         }
         if (!saved) break;
         p = eol + 1;
@@ -1324,7 +1344,8 @@ static int mvfg_own_pin(const char *path, int fam_only)
 // the classic profile of the title (state accepted, 16_16) into g_gvwc (raw kernel IO: runs inside plugin_load)
 static void mvw_profile_load(void)
 {
-    char path[96], text[2048];
+    char path[96];
+    static char text[2048];
     snprintf(path, sizeof(path), GV_PROF_DIR "/%s.ini", g_title);
     int fd = sceKernelOpen(path, 0, 0);
     if (fd >= 0) {
