@@ -16,9 +16,9 @@ __attribute__((target("sse4.1")))
 static void pm4_snap(uint32_t *dst, const uint32_t *src, uint32_t dw)
 {
     __m128i tmp[(PM4_TBL_DW * 4u + 32u) / 16u];
+    if (dw > PM4_TBL_DW) dw = PM4_TBL_DW;
     uintptr_t a = (uintptr_t)src, s0 = a & ~(uintptr_t)15u, e0 = (a + (uintptr_t)dw * 4u + 15u) & ~(uintptr_t)15u;
     uint32_t n = (uint32_t)((e0 - s0) / 16u);
-    if (dw > PM4_TBL_DW) dw = PM4_TBL_DW;
     if (n > sizeof(tmp) / sizeof(tmp[0])) n = (uint32_t)(sizeof(tmp) / sizeof(tmp[0]));
     for (uint32_t i = 0; i < n; i++) tmp[i] = _mm_stream_load_si128((__m128i *)(s0 + (uintptr_t)i * 16u));
     memcpy(dst, (const uint8_t *)tmp + (a - s0), (size_t)dw * 4u);
