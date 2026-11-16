@@ -703,18 +703,24 @@ static void make_t_host(uint32_t t[8], const void *p, uint32_t w, uint32_t h)
     t[2] = ((w - 1u) & 16383u) | (((h - 1u) & 16383u) << 14);
 }
 
+static uint8_t pose_scratch_g[0x2800];
 static void run_egosolve_host(const ego_samp_t *samp, float fx, float fy, int zrev, ego_pose_t *pose_out)
 {
     uint32_t tbl[64];
     memset(tbl, 0, sizeof(tbl));
+    memset(pose_scratch_g, 0, sizeof(pose_scratch_g));
     memset(pose_out, 0, sizeof(*pose_out));
     tbl[28] = (uint32_t)zrev;
     tbl[29] = 1u;
     memcpy(&tbl[30], &fx, 4u);
     memcpy(&tbl[31], &fy, 4u);
     make_v_host(tbl + 48, samp, (uint32_t)sizeof(ego_samp_t) * EGO_N);   /* +0xC0 V# ego_samp */
-    make_v_host(tbl + 52, pose_out, (uint32_t)sizeof(ego_pose_t));       /* +0xD0 V# ego_pose */
-    run_wg64(egosolve_lane, tbl, 0, 0);
+    make_v_host(tbl + 52, pose_scratch_g, 0x2800u);                      /* +0xD0 V# ego_pose (+10 KB scratch) */
+    for (int gx = 0; gx < 17; ++gx)
+        run_wg64(egosolve_lane, tbl, gx, 0);
+    for (int gy = 0; gy < 2; ++gy)
+        run_wg64(egosolve_lane, tbl, 0, gy);
+    memcpy(pose_out, pose_scratch_g, sizeof(*pose_out));
 }
 
 static void run_synth_pose(const char *tag, float hfov, int zrev, double yaw_deg, double pitch_deg, double roll_deg,
@@ -876,7 +882,7 @@ static uint8_t world_luma(double x, double y, uint32_t seed)
    on a fast vertical camera tilt (~145..175 px Y shift, exceeding old [-48..+64] px window) + 6-DoF + outliers + HUD. */
 static void test_egobm_and_solve_tilt(void)
 {
-    static uint8_t A4[480 * 270], B4[480 * 270], A16[120 * 68], B16[120 * 68];
+    static uint8_t A4[480 * 270], B4[480 * 270], A16[0x3100], B16[0x3100];
     static float Zbuf[1920 * 1080];
     static ego_samp_t samp_bm[EGO_N];
     static ego_pt_t pts[EGO_N];
@@ -935,7 +941,7 @@ static void test_egobm_and_solve_tilt(void)
                     Zbuf[(y4 * 4 + dy) * 1920 + (x4 * 4 + dx)] = zv;
         }
     }
-    /* Build 120x68 L16 pyramid (exact 4x4 box average matching egomo_pyr.ll) */
+    /* Build 120x68 L16 + 60x34 L32 (+0x2000) pyramid (exact match to egomo_pyr.ll) */
     for (int y16 = 0; y16 < 68; ++y16) {
         for (int x16 = 0; x16 < 120; ++x16) {
             uint32_t sa = 0, sb = 0;
@@ -952,8 +958,18 @@ static void test_egobm_and_solve_tilt(void)
             B16[y16 * 120 + x16] = (uint8_t)((sb + 8u) >> 4);
         }
     }
+    uint16_t *A32 = (uint16_t *)(A16 + 0x2000), *B32 = (uint16_t *)(B16 + 0x2000);
+    for (int y32 = 0; y32 < 34; ++y32) {
+        for (int x32 = 0; x32 < 60; ++x32) {
+            int y0 = y32 * 2, x0 = x32 * 2;
+            A32[y32 * 60 + x32] = (uint16_t)(A16[y0 * 120 + x0] + A16[y0 * 120 + x0 + 1] +
+                                             A16[(y0 + 1) * 120 + x0] + A16[(y0 + 1) * 120 + x0 + 1]);
+            B32[y32 * 60 + x32] = (uint16_t)(B16[y0 * 120 + x0] + B16[y0 * 120 + x0 + 1] +
+                                             B16[(y0 + 1) * 120 + x0] + B16[(y0 + 1) * 120 + x0 + 1]);
+        }
+    }
 
-    /* 2. Dispatch all 80x45 = 3600 workgroups of classic/shaders/egomo_bm.ll on the host */
+    /* 2. Dispatch all 40x23 = 920 2x2-quad workgroups of classic/shaders/egomo_bm.ll on the host */
     ego_pose_t gpose;
     memset(samp_bm, 0, sizeof(samp_bm));
     memset(&gpose, 0, sizeof(gpose));
@@ -965,13 +981,13 @@ static void test_egobm_and_solve_tilt(void)
     memcpy(&tbl[31], &fy, 4u);
     make_v_host(tbl + 32, A4, 480u * 270u);                                 /* +0x80 V# A4_y */
     make_v_host(tbl + 36, B4, 480u * 270u);                                 /* +0x90 V# B4_y */
-    make_v_host(tbl + 40, A16, 120u * 68u);                                 /* +0xA0 V# A16_y */
-    make_v_host(tbl + 44, B16, 120u * 68u);                                 /* +0xB0 V# B16_y */
+    make_v_host(tbl + 40, A16, 0x3100u);                                    /* +0xA0 V# A16_y (+L32@0x2000) */
+    make_v_host(tbl + 44, B16, 0x3100u);                                    /* +0xB0 V# B16_y (+L32@0x2000) */
     make_v_host(tbl + 48, samp_bm, (uint32_t)sizeof(ego_samp_t) * EGO_N);   /* +0xC0 V# ego_samp */
     make_v_host(tbl + 52, &gpose, (uint32_t)sizeof(ego_pose_t));            /* +0xD0 V# ego_pose */
 
-    for (int gy = 0; gy < 45; ++gy)
-        for (int gx = 0; gx < 80; ++gx)
+    for (int gy = 0; gy < 23; ++gy)
+        for (int gx = 0; gx < 40; ++gx)
             run_wg64(egobm_lane, tbl, gx, gy);
 
     /* Verify egomo_bm matched high-Y-shift blocks (|v| ~ 140..175 px, well beyond old [-48..+64] px window!) */
@@ -1005,8 +1021,8 @@ static void test_egobm_and_solve_tilt(void)
     ASSERT(n_valid > 1000 && n_high_y > 800 && n_bg_in > 500);
     double bm_mae = bm_err_sum / (double)n_bg_in;
 
-    /* 3. Run BOTH egomo_solve.ll (GPU IR) and egomo_fit_pose_cpu on samp_bm[3600] and compare */
-    run_wg64(egosolve_lane, tbl, 0, 0);
+    /* 3. Run BOTH egomo_solve.ll (GPU IR, 16-group map + 1-group reduce) and egomo_fit_pose_cpu on samp_bm[3600] and compare */
+    run_egosolve_host(samp_bm, fx, fy, 1, &gpose);
     ego_pose_t cpose;
     double csc = 0.0;
     int cok = egomo_fit_pose_cpu(samp_bm, fx, fy, pts, scratch, &cpose, &csc);
@@ -1203,12 +1219,12 @@ static const uint32_t egomo_bm_code[4]    = { 5, 6, 7, 8 };
 static const uint32_t egomo_solve_code[4] = { 9, 10, 11, 12 };
 static const uint32_t egomo_vec_code[4]   = { 13, 14, 15, 16 };
 static const uint32_t egomo_ref_code[4]   = { 17, 18, 19, 20 };
-#define EGOMO_PYR_RSRC1   0x002C0145u
-#define EGOMO_PYR_RSRC2   0x00010184u
-#define EGOMO_BM_RSRC1    0x002C0103u
-#define EGOMO_BM_RSRC2    0x000A0184u
-#define EGOMO_SOLVE_RSRC1 0x002C01C5u
-#define EGOMO_SOLVE_RSRC2 0x00108184u
+#define EGOMO_PYR_RSRC1   0x002C0105u
+#define EGOMO_PYR_RSRC2   0x00018184u
+#define EGOMO_BM_RSRC1    0x002C0185u
+#define EGOMO_BM_RSRC2    0x00080184u
+#define EGOMO_SOLVE_RSRC1 0x002C0145u
+#define EGOMO_SOLVE_RSRC2 0x000A0184u
 #define EGOMO_VEC_RSRC1   0x002C0105u
 #define EGOMO_VEC_RSRC2   0x00000184u
 #define EGOMO_REF_RSRC1   0x002C0105u
@@ -1335,8 +1351,9 @@ int main(void)
             ASSERT(dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(epg >> 8)));
         }
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 30u, 34u));
-        ASSERT(dcb_has(PKT3(0x15, 4, 1), 80u, 45u));
-        ASSERT(dcb_has(PKT3(0x15, 4, 1), 1u, 1u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 40u, 23u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 1u, 2u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 60u, 34u));
         /* CV_EGO_TAB bindings */
         ASSERT(!memcmp(et + 0, t + 0, 32) && !memcmp(et + 8, t + 8, 32) && !memcmp(et + 16, t + CV_ZTEX / 4u, 32));

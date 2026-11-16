@@ -2230,28 +2230,29 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {zrev, seq, fx, fy} */
         make_v(et + 32, ebase + 0x100000u, 480u * 270u);                                  /* +0x80 V# A4_y */
         make_v(et + 36, ebase + 0x120000u, 480u * 270u);                                  /* +0x90 V# B4_y */
-        make_v(et + 40, ebase + 0x140000u, 120u * 68u);                                   /* +0xA0 V# A16_y */
-        make_v(et + 44, ebase + 0x144000u, 120u * 68u);                                   /* +0xB0 V# B16_y */
+        make_v(et + 40, ebase + 0x140000u, 0x3100u);                                       /* +0xA0 V# A16_y (+L32@0x2000) */
+        make_v(et + 44, ebase + 0x144000u, 0x3100u);                                       /* +0xB0 V# B16_y (+L32@0x2000) */
         make_v(et + 48, ebase + (cv_ego_spar ? 0x158000u : 0x148000u), CV_EGO_SAMP_BYTES);/* +0xC0 V# ego_samp */
-        make_v(et + 52, ebase + 0x168000u, 64u);                                          /* +0xD0 V# ego_pose */
+        make_v(et + 52, ebase + 0x168000u, 0x2800u);                                      /* +0xD0 V# ego_pose (+10 KB scratch) */
         make_v(et + 56, ebase + 0x080000u, CV_EGO_VEC_BYTES);                             /* +0xE0 V# ego_vec_raw */
         make_v(et + 60, maddr, CV_EGO_VEC_BYTES);                                         /* +0xF0 V# ego_vec_out */
-        static const struct { uint32_t r1, r2, gx, gy; } ep[5] = {
-            { EGOMO_PYR_RSRC1,   EGOMO_PYR_RSRC2,   30u, 34u },
-            { EGOMO_BM_RSRC1,    EGOMO_BM_RSRC2,    80u, 45u },
-            { EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2,  1u,  1u },
-            { EGOMO_VEC_RSRC1,   EGOMO_VEC_RSRC2,   60u, 34u },
-            { EGOMO_REF_RSRC1,   EGOMO_REF_RSRC2,   60u, 34u },
+        static const struct { uint8_t sh; uint32_t r1, r2, gx, gy; } ep[6] = {
+            { 0u, EGOMO_PYR_RSRC1,   EGOMO_PYR_RSRC2,   30u, 34u },
+            { 1u, EGOMO_BM_RSRC1,    EGOMO_BM_RSRC2,    40u, 23u },
+            { 2u, EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2, 17u,  1u },
+            { 2u, EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2,  1u,  2u },
+            { 3u, EGOMO_VEC_RSRC1,   EGOMO_VEC_RSRC2,   60u, 34u },
+            { 4u, EGOMO_REF_RSRC1,   EGOMO_REF_RSRC2,   60u, 34u },
         };
         uint64_t etab = (uint64_t)(uintptr_t)et, ets = (uint64_t)(uintptr_t)(page + CV_EGO_STAMP);
         p = canvas_stamp(p, ets, 1, 0);
         *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)etab; *p++ = (uint32_t)(etab >> 32);
-        for (uint32_t ei = 0; ei < 5u; ++ei) {
-            uint64_t epg = ebase + cv_ego_off[ei];
+        for (uint32_t ei = 0; ei < 6u; ++ei) {
+            uint64_t epg = ebase + cv_ego_off[ep[ei].sh];
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(epg >> 8); *p++ = (uint32_t)(epg >> 40);
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = ep[ei].r1; *p++ = ep[ei].r2;
             *p++ = PKT3(0x15, 4, 1); *p++ = ep[ei].gx; *p++ = ep[ei].gy; *p++ = 1; *p++ = 1;
-            PASS_BARRIER();
+            if (ei < 5u) PASS_BARRIER();   /* post-egomo_ref barrier omitted: maddr is read only after box8..gmv_clear barriers */
         }
         p = canvas_stamp(p, ets + 8u, 1, 0);
     }
