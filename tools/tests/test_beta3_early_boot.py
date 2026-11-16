@@ -274,10 +274,18 @@ int main(void)
     with tempfile.TemporaryDirectory(prefix="vcfg_beta3_boot_") as td:
         td_path = Path(td)
         c_file = td_path / "test_boot.c"
-        exe_file = td_path / ("test_boot.exe" if sys.platform == "win32" else "test_boot")
         c_file.write_text(c_src, encoding="utf-8")
-        subprocess.run([str(clang), "-O2", "-Wall", "-Wextra", "-Werror", str(c_file), "-o", str(exe_file)], check=True)
-        res = subprocess.run([str(exe_file)], capture_output=True, text=True, check=True)
+        lli = Path(cfg["llvm_bin"]) / ("lli.exe" if sys.platform == "win32" else "lli")
+        if sys.platform == "win32" and lli.exists():
+            bc_file = td_path / "test_boot.bc"
+            subprocess.run([str(clang), "--target=x86_64-pc-windows-msvc", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-emit-llvm", "-c", str(c_file), "-o", str(bc_file)], check=True)
+            res = subprocess.run([str(lli), "--dlopen=msvcrt.dll", str(bc_file)],
+                                 capture_output=True, text=True, check=True)
+        else:
+            exe_file = td_path / ("test_boot.exe" if sys.platform == "win32" else "test_boot")
+            subprocess.run([str(clang), "-O2", "-Wall", "-Wextra", "-Werror", str(c_file), "-o", str(exe_file)], check=True)
+            res = subprocess.run([str(exe_file)], capture_output=True, text=True, check=True)
         print(res.stdout.strip())
 
 

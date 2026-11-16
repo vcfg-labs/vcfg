@@ -652,10 +652,351 @@ static int run_stuck_escalation_check(void) {
     return 0;
 }
 
+static void reset_sim_state(void) {
+    if (g_scan_only) gv_scan_only_stop(NULL);
+    else { g_scan_only = 1; gv_scan_only_stop(NULL); }
+    memset(&GC, 0, sizeof(GC));
+    memset(&GCAM, 0, sizeof(GCAM));
+    memset(GCS, 0, sizeof(GCS));
+    memset(&GP, 0, sizeof(GP));
+    memset(GPS, 0, sizeof(GPS));
+    memset(&GQ, 0, sizeof(GQ));
+    g_camcb = 0; g_gvc_cam[0] = 0; g_gvc_cam_dirty = 0;
+    g_gvc_req = 0; g_gvc_vgood = 0; g_gvc_zgood = 0;
+    g_log_len = 0; g_log[0] = 0;
+    g_synth_pkt_us = 0;
+}
+
+static void emit_pass_1920(uint32_t *p, uint32_t *n, uint64_t z_addr, uint64_t cb_addr, uint32_t fmt, uint32_t num, int ndraws) {
+    if (z_addr) {
+        p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x010u; p[(*n)++] = 3u;
+        p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x014u; p[(*n)++] = (uint32_t)(z_addr >> 8);
+        p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x016u; p[(*n)++] = (1920u / 8u - 1u) | ((1088u / 8u - 1u) << 11);
+        p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x200u; p[(*n)++] = 2u | 4u | (6u << 4);
+    } else {
+        p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x200u; p[(*n)++] = 0u;
+    }
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x202u; p[(*n)++] = 1u << 4;
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x08Eu; p[(*n)++] = 0xFu;
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x318u; p[(*n)++] = (uint32_t)(cb_addr >> 8);
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x319u; p[(*n)++] = 1920u / 8u - 1u;
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x31Au; p[(*n)++] = 1920u * 1088u / 64u - 1u;
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x31Cu; p[(*n)++] = (fmt << 2) | (num << 8);
+    p[(*n)++] = PKT3_H(0x69, 1); p[(*n)++] = 0x31Du; p[(*n)++] = 14u;
+    for (int d = 0; d < ndraws; d++) { p[(*n)++] = PKT3_H(0x2D, 1); p[(*n)++] = 3u; p[(*n)++] = 2u; }
+}
+
+static void emit_chain_ib(uint32_t *p, uint32_t *n, uint64_t target_va, uint32_t target_dw) {
+    p[(*n)++] = PKT3_H(0x3F, 2);
+    p[(*n)++] = (uint32_t)(target_va & ~3ull);
+    p[(*n)++] = (uint32_t)((target_va >> 32) & 0xFFFFu);
+    p[(*n)++] = (target_dw & 0xFFFFFu) | (1u << 20);
+}
+
+static int run_chain_change_check(void) {
+    reset_sim_state();
+    strcpy(g_cur_title, "CUSA99992");
+    strcpy(g_cur_ver, "01.00");
+    fs_init();
+    fs_set("/data/bb_probe/gv_scan", "CUSA99992\n");
+    g_flex_avail = 64u << 20;
+
+    uint64_t arena_a = 0x1300000000ull, arena_b = 0x1600000000ull;
+    if (!map_fixed_rw(arena_a, 0x100000u) || !map_fixed_rw(arena_b, 0x100000u)) {
+        fprintf(stderr, "map_fixed_rw failed for chain_change\n");
+        return 1;
+    }
+    uint32_t *dcb = (uint32_t *)(uintptr_t)arena_a;
+    uint32_t *ch1_a = (uint32_t *)(uintptr_t)(arena_a + 0x10000u);
+    uint32_t *ch2_a = (uint32_t *)(uintptr_t)(arena_a + 0x20000u);
+    uint32_t *ch1_b = (uint32_t *)(uintptr_t)arena_b;
+    uint64_t unmapped_va = 0x1900000000ull;
+
+    /* Valid chain A: dcb -> ch1_a (140 Z draws) -> ch2_a (80 vel draws + sample) */
+    uint32_t n_dcb_a = 0, n1_a = 0, n2_a = 0;
+    emit_pass_1920(ch1_a, &n1_a, 0x1504000000ull, 0x1508000000ull, 10u, 0u, 140);
+    emit_pass_1920(ch2_a, &n2_a, 0x1504000000ull, 0x1510000000ull, 5u, 7u, 80);
+    uint32_t tsh[8]; memset(tsh, 0, sizeof(tsh));
+    tsh[0] = (uint32_t)(0x1510000000ull >> 8);
+    tsh[1] = (uint32_t)((0x1510000000ull >> 40) & 0x3Fu) | (5u << 20) | (7u << 26);
+    tsh[2] = (1920u - 1u) | ((1080u - 1u) << 14);
+    tsh[3] = (14u << 20) | (9u << 28);
+    tsh[4] = (1920u - 1u) << 13;
+    ch2_a[n2_a++] = PKT3_H(0x69, 1); ch2_a[n2_a++] = 0x318u; ch2_a[n2_a++] = (uint32_t)(0x1514000000ull >> 8);
+    ch2_a[n2_a++] = PKT3_H(0x69, 1); ch2_a[n2_a++] = 0x31Cu; ch2_a[n2_a++] = (10u << 2) | (0u << 8);
+    ch2_a[n2_a++] = PKT3_H(0x76, 8); ch2_a[n2_a++] = 0x00Cu;
+    for (int k = 0; k < 8; k++) ch2_a[n2_a++] = tsh[k];
+    ch2_a[n2_a++] = PKT3_H(0x2D, 1); ch2_a[n2_a++] = 3u; ch2_a[n2_a++] = 2u;
+    emit_chain_ib(ch1_a, &n1_a, (uint64_t)(uintptr_t)ch2_a, n2_a);
+
+    /* Changed chain B on piece 2: points to arena_b with cyclic self-chain + unmapped IB + bogus 0x1522000000 vel target */
+    uint32_t n1_b = 0;
+    for (int k = 0; k < 120; k++) { ch1_b[n1_b++] = PKT3_H(0x10, 0); ch1_b[n1_b++] = 0u; }
+    emit_pass_1920(ch1_b, &n1_b, 0x1504000000ull, 0x1522000000ull, 5u, 7u, 80);
+    ch1_b[n1_b++] = PKT3_H(0x3F, 2);
+    ch1_b[n1_b++] = (uint32_t)unmapped_va;
+    ch1_b[n1_b++] = (uint32_t)(unmapped_va >> 32);
+    ch1_b[n1_b++] = 64u;
+    emit_chain_ib(ch1_b, &n1_b, (uint64_t)(uintptr_t)ch1_b, n1_b + 4u);
+
+    g_nreg = 2;
+    g_reg[0][0] = arena_a; g_reg[0][1] = 0x100000u;
+    g_reg[1][0] = arena_b; g_reg[1][1] = 0x100000u;
+    g_nrt_reg = 1;
+    g_rt_reg[0][0] = 0x1500000000ull; g_rt_reg[0][1] = 0x30000000ull;
+
+    uint64_t disp[2] = { 0x0700000000ull, 0x0700800000ull };
+    gv_set_display(disp, 2, 1920, 1080);
+    gv_probe_load(dummy_alloc_dm);
+    gv_set_shaders((uint8_t *)(uintptr_t)0x0701000000ull, 0x1000u, 0x2000u, 0x3000u, 0x4000u);
+    gv_start(1);
+
+    g_synth_pkt_us = 6000u;
+    int swapped_once = 0, saw_restart = 0;
+    for (uint32_t fr = 0; fr < 160u; fr++) {
+        n_dcb_a = 0;
+        if (R.rs.active && R.rs.wait == 0u && !swapped_once) {
+            swapped_once = 1;
+            emit_chain_ib(dcb, &n_dcb_a, (uint64_t)(uintptr_t)ch1_b, n1_b);
+        } else {
+            emit_chain_ib(dcb, &n_dcb_a, (uint64_t)(uintptr_t)ch1_a, n1_a);
+        }
+        void *dcbs[1] = { dcb }, *ccbs[1] = { NULL }, *od[8], *oc[8];
+        uint32_t dsz[1] = { n_dcb_a * 4u }, csz[1] = { 0 }, os[8], ocs[8];
+        g_in_walk_clk = 1;
+        (void)gv_rewrite(1u, dcbs, dsz, ccbs, csz, od, os, oc, ocs, 1);
+        gv_frame_flip(fr % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_in_walk_clk = 0;
+        if (R.rs.restarts > 0u) saw_restart = 1;
+        g_now += 33333ull;
+        gv_io_tick();
+        if (V.ok && Z.ok) break;
+    }
+    if (!swapped_once || !saw_restart || !V.ok || V.addr != 0x1510000000ull || !Z.ok) {
+        fprintf(stderr, "chain_change failed: swapped=%d restart=%d V.ok=%d V.addr=%llx Z.ok=%d\n",
+                swapped_once, saw_restart, (int)V.ok, (unsigned long long)V.addr, (int)Z.ok);
+        return 1;
+    }
+    for (int k = 0; k < g_mvc_n; k++) {
+        if (g_mvc[k].base == 0x1522000000ull) {
+            fprintf(stderr, "chain_change leaked bogus target from discarded changed chain!\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_perm_stuck_cap_check(void) {
+#if defined(GVS_STUCK_BOOST_MAX)
+    reset_sim_state();
+    strcpy(g_cur_title, "CUSA99993");
+    strcpy(g_cur_ver, "01.00");
+    fs_init();
+    fs_set("/data/bb_probe/mv_fg", "CUSA99993\n");
+    fs_set("/data/bb_probe/depth_fg", "CUSA99993\n");
+    g_flex_avail = 64u << 20;
+
+    size_t words = 65536u;
+    uint32_t *dcb = (uint32_t *)calloc(words, sizeof(uint32_t));
+    g_nreg = 1;
+    g_reg[0][0] = (uint64_t)(uintptr_t)dcb;
+    g_reg[0][1] = words * sizeof(uint32_t);
+    g_nrt_reg = 1;
+    g_rt_reg[0][0] = 0x1500000000ull;
+    g_rt_reg[0][1] = 0x20000000ull;
+
+    /* First verify <16-draw boot scans do NOT trigger stuck escalation */
+    uint32_t n_boot = 0;
+    emit_pass_1920(dcb, &n_boot, 0x1504000000ull, 0x1508000000ull, 10u, 0u, 8);
+    for (int k = 0; k < 600; k++) { dcb[n_boot++] = PKT3_H(0x10, 0); dcb[n_boot++] = 0u; }
+
+    uint64_t disp[2] = { 0x0700000000ull, 0x0700800000ull };
+    gv_set_display(disp, 2, 1920, 1080);
+    gv_probe_load(dummy_alloc_dm);
+    gv_set_shaders((uint8_t *)(uintptr_t)0x0701000000ull, 0x1000u, 0x2000u, 0x3000u, 0x4000u);
+    gv_start(1);
+    for (uint32_t w = 0; w < 4u; w++) {
+        gv_frame_flip(w % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_now += 33333ull;
+    }
+
+    g_synth_pkt_us = 30000u; /* > 25000 us -> permanently stuck even at 25 ms */
+    for (uint32_t fr = 0; fr < 12u; fr++) {
+        void *dcbs[1] = { dcb }, *ccbs[1] = { NULL }, *od[8], *oc[8];
+        uint32_t dsz[1] = { n_boot * 4u }, csz[1] = { 0 }, os[8], ocs[8];
+        g_in_walk_clk = 1;
+        (void)gv_rewrite(1u, dcbs, dsz, ccbs, csz, od, os, oc, ocs, 1);
+        gv_frame_flip(fr % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_in_walk_clk = 0;
+        g_now += 33333ull;
+        gv_io_tick();
+    }
+    if (g_walk_stuck_boost != 0u || g_walk_stuck_total != 0u) {
+        fprintf(stderr, "boot <16 draws scan escalated stuck boost: boost=%u total=%u\n",
+                g_walk_stuck_boost, g_walk_stuck_total);
+        return 1;
+    }
+
+    /* Now run a real >=16-draw game frame that permanently hits PM4_RS_STUCK even at 25 ms */
+    uint32_t n = 0;
+    emit_pass_1920(dcb, &n, 0x1504000000ull, 0x1508000000ull, 10u, 0u, 700);
+    /* Also verify CUSA00207 depth flap (g_zero_slow=1 + PM4_RS_STUCK on new depth) does NOT boost that scan! */
+    g_zero_slow = 1;
+    g_zero_slow_z = 0x1500000000ull;
+    __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
+    for (uint32_t fr = 0; fr < 8u && g_zero_slow; fr++) {
+        void *dcbs[1] = { dcb }, *ccbs[1] = { NULL }, *od[8], *oc[8];
+        uint32_t dsz[1] = { n * 4u }, csz[1] = { 0 }, os[8], ocs[8];
+        g_in_walk_clk = 1;
+        (void)gv_rewrite(1u, dcbs, dsz, ccbs, csz, od, os, oc, ocs, 1);
+        gv_frame_flip(fr % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_in_walk_clk = 0;
+        g_now += 33333ull;
+        gv_io_tick();
+    }
+    if (g_zero_slow != 0 || g_walk_stuck_boost != 0u) {
+        fprintf(stderr, "g_zero_slow depth flap unexpectedly armed stuck boost: zero_slow=%d boost=%u\n",
+                g_zero_slow, g_walk_stuck_boost);
+        return 1;
+    }
+
+    uint32_t boosted_frames = 0, prev_boost_fr = ~0u, min_gap = ~0u;
+    for (uint32_t fr = 0; fr < 900u; fr++) {
+        void *dcbs[1] = { dcb }, *ccbs[1] = { NULL }, *od[8], *oc[8];
+        uint32_t dsz[1] = { n * 4u }, csz[1] = { 0 }, os[8], ocs[8];
+        g_last_scan_budget_us = 0;
+        g_in_walk_clk = 1;
+        (void)gv_rewrite(1u, dcbs, dsz, ccbs, csz, od, os, oc, ocs, 1);
+        gv_frame_flip(fr % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_in_walk_clk = 0;
+        if (g_last_scan_budget_us > 5000u) {
+            boosted_frames++;
+            if (prev_boost_fr != ~0u && fr - prev_boost_fr < min_gap) min_gap = fr - prev_boost_fr;
+            prev_boost_fr = fr;
+        }
+        g_now += 33333ull;
+        gv_io_tick();
+    }
+    if (boosted_frames == 0u || boosted_frames > GVS_STUCK_BOOST_MAX || min_gap < GVS_STUCK_MIN_FR ||
+        !g_walk_stuck_capped || strstr(g_log, "stuck-piece budget boost limit") == NULL) {
+        fprintf(stderr, "perm_stuck_cap failed: boosted=%u max=%u min_gap=%u capped=%u\n",
+                boosted_frames, (unsigned)GVS_STUCK_BOOST_MAX, min_gap, g_walk_stuck_capped);
+        return 1;
+    }
+    free(dcb);
+#endif
+    return 0;
+}
+
+static int run_bad_pin_fallback_check(void) {
+    reset_sim_state();
+    strcpy(g_cur_title, "CUSA99994");
+    strcpy(g_cur_ver, "01.00");
+    fs_init();
+    fs_set("/data/bb_probe/mv_fg", "CUSA99994 mv=0x1599990000\n");
+    fs_set("/data/bb_probe/depth_fg", "CUSA99994\n");
+    fs_set("/data/bb_probe/cam_cb", "* shadow\n");
+    g_flex_avail = 8u << 20;
+
+    size_t words = 32768u;
+    uint32_t *dcb = (uint32_t *)calloc(words, sizeof(uint32_t));
+    g_nreg = 1;
+    g_reg[0][0] = (uint64_t)(uintptr_t)dcb;
+    g_reg[0][1] = words * sizeof(uint32_t);
+    g_nrt_reg = 1;
+    g_rt_reg[0][0] = 0x1500000000ull;
+    g_rt_reg[0][1] = 0x20000000ull;
+
+    /* First verify GVCAM turns off on a >=128-draw bz<0 (no-depth) scan when flex < 16 MB */
+    uint32_t n_noz = 0;
+    emit_pass_1920(dcb, &n_noz, 0ull, 0x1508000000ull, 10u, 0u, 150);
+
+    uint64_t disp[2] = { 0x0700000000ull, 0x0700800000ull };
+    gv_set_display(disp, 2, 1920, 1080);
+    gv_probe_load(dummy_alloc_dm);
+    gv_cam_load(dummy_alloc_dm);
+    gv_set_shaders((uint8_t *)(uintptr_t)0x0701000000ull, 0x1000u, 0x2000u, 0x3000u, 0x4000u);
+    gv_start(1);
+    g_scan_cpu_ms = 200u;
+
+    for (uint32_t fr = 0; fr < 4u; fr++) {
+        void *dcbs[1] = { dcb }, *ccbs[1] = { NULL }, *od[8], *oc[8];
+        uint32_t dsz[1] = { n_noz * 4u }, csz[1] = { 0 }, os[8], ocs[8];
+        g_in_walk_clk = 1;
+        (void)gv_rewrite(1u, dcbs, dsz, ccbs, csz, od, os, oc, ocs, 1);
+        gv_frame_flip(fr % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_in_walk_clk = 0;
+        g_now += 33333ull;
+        gv_io_tick();
+    }
+    if (!GCAM.off || GCAM.nomem == 0) {
+        fprintf(stderr, "bz<0 low-flex did not shut off GVCAM: off=%d nomem=%d\n", GCAM.off, GCAM.nomem);
+        return 1;
+    }
+
+    uint32_t n = 0;
+    emit_pass_1920(dcb, &n, 0x1504000000ull, 0x1508000000ull, 10u, 0u, 140);
+    emit_pass_1920(dcb, &n, 0x1504000000ull, 0x1510000000ull, 5u, 7u, 80);
+    uint32_t tsh[8]; memset(tsh, 0, sizeof(tsh));
+    tsh[0] = (uint32_t)(0x1510000000ull >> 8);
+    tsh[1] = (uint32_t)((0x1510000000ull >> 40) & 0x3Fu) | (5u << 20) | (7u << 26);
+    tsh[2] = (1920u - 1u) | ((1080u - 1u) << 14);
+    tsh[3] = (14u << 20) | (9u << 28);
+    tsh[4] = (1920u - 1u) << 13;
+    dcb[n++] = PKT3_H(0x69, 1); dcb[n++] = 0x318u; dcb[n++] = (uint32_t)(0x1514000000ull >> 8);
+    dcb[n++] = PKT3_H(0x69, 1); dcb[n++] = 0x31Cu; dcb[n++] = (10u << 2) | (0u << 8);
+    dcb[n++] = PKT3_H(0x76, 8); dcb[n++] = 0x00Cu;
+    for (int k = 0; k < 8; k++) dcb[n++] = tsh[k];
+    dcb[n++] = PKT3_H(0x2D, 1); dcb[n++] = 3u; dcb[n++] = 2u;
+
+    g_synth_pkt_us = 8000u;
+    int saw_pin_bound_hold = 0;
+    for (uint32_t fr = 0; fr < 200u; fr++) {
+        void *dcbs[1] = { dcb }, *ccbs[1] = { NULL }, *od[8], *oc[8];
+        uint32_t dsz[1] = { n * 4u }, csz[1] = { 0 }, os[8], ocs[8];
+        g_in_walk_clk = 1;
+        (void)gv_rewrite(1u, dcbs, dsz, ccbs, csz, od, os, oc, ocs, 1);
+        gv_frame_flip(fr % 2u, 1920u, 0u, 0u, 1000u);
+        gv_frame_end();
+        g_in_walk_clk = 0;
+        g_now += 2100000ull;
+        gv_io_tick();
+        if (g_mvc_n > 0 && !V.ok && g_mv_npin > 0) saw_pin_bound_hold = 1;
+        if (V.ok && g_mvsearch == 1) break;
+    }
+    if (!saw_pin_bound_hold || g_scan_walk_us == 0ull || g_mv_npin != 0 || !g_mvsearch ||
+        !V.ok || V.addr != 0x1510000000ull || strstr(g_log, "pin invalidated for this session") == NULL) {
+        fprintf(stderr, "bad_pin_fallback failed: hold=%d walk_us=%llu npin=%d mvsearch=%d V.ok=%d V.addr=%llx\n",
+                saw_pin_bound_hold, (unsigned long long)g_scan_walk_us, g_mv_npin, g_mvsearch,
+                (int)V.ok, (unsigned long long)V.addr);
+        return 1;
+    }
+    free(dcb);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--stuck-escalation") == 0) {
         snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argc >= 3 ? argv[2] : ".");
         return run_stuck_escalation_check();
+    }
+    if (argc >= 2 && strcmp(argv[1], "--chain-change") == 0) {
+        snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argc >= 3 ? argv[2] : ".");
+        return run_chain_change_check();
+    }
+    if (argc >= 2 && strcmp(argv[1], "--perm-stuck") == 0) {
+        snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argc >= 3 ? argv[2] : ".");
+        return run_perm_stuck_cap_check();
+    }
+    if (argc >= 2 && strcmp(argv[1], "--bad-pin") == 0) {
+        snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argc >= 3 ? argv[2] : ".");
+        return run_bad_pin_fallback_check();
     }
     if (argc < 8) {
         fprintf(stderr, "usage: driver <bb_dir> <blob> <flags_tsv> <title> <ver> <flex_mb> <modern_cam> [max_frames]\n");
@@ -857,15 +1198,21 @@ def main() -> int:
                 assert res[key] == n9_08519[key], f"CUSA08519 ({run_lbl}) {key} mismatch: {res[key]} vs {n9_08519[key]}"
             assert res["frames"] <= 60, f"CUSA08519 ({run_lbl}) took too many frames: {res['frames']}"
 
-        # 3. Verify piece-budget escalation on PM4_RS_STUCK (non-jump pass-anchored walk at 30 fps)
+        # 3. Verify piece-budget escalation on PM4_RS_STUCK + review edge cases (a, b, c)
         mode, lli, target = drv_head
-        bb_esc = OUT / "bb_stuck_esc"
-        bb_esc.mkdir(parents=True, exist_ok=True)
-        cmd = ([lli, "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(target), "--stuck-escalation", str(bb_esc)]
-               if mode == "win_lli" else [str(target), "--stuck-escalation", str(bb_esc)])
-        r_esc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        assert r_esc.returncode == 0, f"stuck escalation check failed:\n{r_esc.stderr}"
-        print("Stuck-walk piece budget escalation (5 ms -> 12 ms -> DONE): OK")
+        for flag, desc in (
+            ("--stuck-escalation", "Stuck-walk piece budget escalation (5 ms -> 12 ms -> DONE): OK"),
+            ("--chain-change", "Case (a) Chain change mid-walk (no loop / no foreign memory / clean restart): OK"),
+            ("--perm-stuck", "Case (b) Permanent STUCK (<=8 boosted frames, >=16-frame spacing, <16-draw boot ignored): OK"),
+            ("--bad-pin", "Case (c) Invalid mv= pin bounded + invalidated -> normal search (+ bz<0 low-flex GVCAM off): OK"),
+        ):
+            bb_sub = OUT / f"bb_{flag.lstrip('-')}"
+            bb_sub.mkdir(parents=True, exist_ok=True)
+            cmd = ([lli, "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(target), flag, str(bb_sub)]
+                   if mode == "win_lli" else [str(target), flag, str(bb_sub)])
+            r_sub = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            assert r_sub.returncode == 0, f"{flag} failed:\n{r_sub.stderr}\n{r_sub.stdout}"
+            print(desc)
 
         print("test_regress_profile_walk: ALL CHECKS PASSED")
         return 0
