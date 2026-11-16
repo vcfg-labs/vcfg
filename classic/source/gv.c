@@ -692,6 +692,12 @@ static uint32_t g_cam_only_zero = 0;
 #define GV_SCAN_ONLY_MAX_SCANS 12u  // step-5 scan-only: cap when the game stays on low-draw menus
 static volatile int g_scan_only = 0;                       // 0 off, 1 active (0 bytes DirectMemory / FlexibleMemory), 2 finished
 static volatile int g_scan_blocked = 0, g_scan_done = 0;   // gated by main (FG inert / off, canvas stopped); gave up
+static uint32_t g_walk_stuck_boost = 0;                    // piece-budget escalation after PM4_RS_STUCK in SEARCH
+static uint32_t g_last_scan_budget_us = 0;
+static int gv_resumable_walk(void)
+{
+    return g_mvsearch || (!g_probe_diag && (g_mvfg || g_zfg));
+}
 static void vc_save(void)
 {
     V.c_ok = 1; V.c_addr = V.addr; V.c_d = V.d; V.c_w = V.w; V.c_h = V.h; V.c_scale = V.scale;
@@ -1411,6 +1417,7 @@ static void gvs_init_walk(int notify)
     g_zero_cand_scans = 0;
     g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0;
     g_verdict_req = 0;
+    g_walk_stuck_boost = 0;
     if (g_gvscan) {   // scan2 (stutter): shorter, rarer pieces for gv_scan titles only
         g_gvwc.walk_ms = GVS_WALK_MS;
         pm4_resume_policy(&R.rs, GVS_PIECES, GVS_GAP);
@@ -1420,6 +1427,10 @@ static void gvs_init_walk(int notify)
     }
     if (notify && !g_scan_only && g_mvsearch)
         pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+    if (!g_mvsearch && gv_resumable_walk()) {
+        pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+        R.rs.xcall = 1u; R.rs.weak = 1u; R.rs.fine = 1u; R.rs.jump = 1u;
+    }
 }
 
 static void gvcam_load_with_probe(void);
@@ -1626,8 +1637,26 @@ static void frame_begin(void)
             if (R.pf.budget_us > cap_us) R.pf.budget_us = cap_us;
         }
     }
+    if (R.mode == PM4_FULL && g_probe && !g_mvsearch && gv_resumable_walk() && !g_scan_only &&
+        !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
+        if (!R.rs.jump) {
+            pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+            R.rs.xcall = 1u; R.rs.weak = 1u; R.rs.fine = 1u; R.rs.jump = 1u;
+        }
+        uint32_t fdt2 = __atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED);
+        if (fdt2 >= GVS_SLOW_FRAME_DT_US && R.pf.budget_us > GVS_30FPS_WALK_US)
+            R.pf.budget_us = GVS_30FPS_WALK_US;
+    }
+    if (R.mode == PM4_FULL && g_probe && gv_resumable_walk() && g_walk_stuck_boost &&
+        !g_scan_only && !g_cam_only_scan &&
+        !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
+        uint32_t esc = g_walk_stuck_boost >= 2u ? GVS_SEARCH_WALK_US : 12000u;
+        if (R.pf.budget_us < esc) R.pf.budget_us = esc;
+    }
+    if (R.mode == PM4_FULL) g_last_scan_budget_us = R.pf.budget_us;
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
-    if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);
+    if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) pm4_resume_arm(&R.rs, &R.pf);
     R.pf.cam_on = (uint32_t)gvcam_active();
     // TAA detector (taa_scan): scan walks of the velocity SEARCH only; nothing once LOCKED, after the vector search
     // ended (g_mv_done) or in the cam-only scans
@@ -1985,7 +2014,7 @@ static void gv_frame_end_walk(void)
                 // and continued after PM4_RS_GAP frames from its cursor, until the end of the frame, PM4_RS_PIECES
                 // frames, no progress or a changed frame structure; then the merged result is published
                 int publish = 1;
-                if (R.mode == PM4_FULL && g_probe && g_mvsearch) {
+                if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) {
                     if (!R.rs.active) { R.scan_pieces = 0; R.scan_us_sum = 0; R.scan_us_max = 0; }
                     R.scan_pieces++;
                     R.scan_us_sum += R.pf.us;
@@ -1996,10 +2025,10 @@ static void gv_frame_end_walk(void)
                         R.rs.pieces >= PM4_RS_PIECES_MAX - 1u && R.scan_pieces < GVS_SEARCH_MAX_PIECES)
                         R.rs.pieces = PM4_RS_PIECES_MAX - 2u;
                 }
-                if (R.mode == PM4_FULL && g_probe && g_mvsearch) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);
+                if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);
                 else { memcpy(&g_scan, &R.pf, sizeof(g_scan)); memset(&R.rs, 0, sizeof(R.rs)); }
                 if (publish) {
-                    if (R.mode == PM4_FULL && g_probe && g_mvsearch && R.scan_pieces) R.rs.pieces = R.scan_pieces;
+                    if (R.mode == PM4_FULL && g_probe && gv_resumable_walk() && R.scan_pieces) R.rs.pieces = R.scan_pieces;
                     g_scan_rs = R.rs;
                     __atomic_store_n(&g_scan_state, 2, __ATOMIC_RELEASE);
                 }
@@ -3285,11 +3314,21 @@ static void probe_scan(void)
                     f->dispatches, f->passes, f->nrt, f->dwords, f->abort, f->abort_at_dw, f->badpkt, f->us,
                     f->tables_read, f->tables_us, ev);
     }
+    if (gv_resumable_walk()) {
+        if (g_scan_rs.result == PM4_RS_STUCK) {
+            if (g_walk_stuck_boost < 2u) g_walk_stuck_boost++;
+        } else {
+            g_walk_stuck_boost = 0;
+        }
+    }
     if (g_gvscan && g_scan_rs.result == PM4_RS_STUCK) {   // work-notify: partial result is used
-        uint32_t wms = g_scan_only ? GVS_WALK_MS : (g_cam_only_scan ? GVS_CAM_WALK_US / 1000u : GVS_SEARCH_WALK_US / 1000u);
+        uint32_t wms = g_last_scan_budget_us ? (g_last_scan_budget_us + 500u) / 1000u
+                     : (g_scan_only ? GVS_WALK_MS : (g_cam_only_scan ? GVS_CAM_WALK_US / 1000u : GVS_SEARCH_WALK_US / 1000u));
+        uint32_t nms = (!g_scan_only && !g_cam_only_scan && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
+                     ? (g_walk_stuck_boost >= 2u ? GVS_SEARCH_WALK_US / 1000u : 12u) : wms;
         lg("GVS scan %u stuck at %u ms per piece (the part of the cursor's submit call before it takes the budget): "
-           "partial result, the piece budget stays %u ms\n", P.scans, wms, wms);
-        gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stays %u ms\n", wms, wms);
+           "partial result, next piece budget %u ms\n", P.scans, wms, nms);
+        gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, next %u ms\n", wms, nms);
     }
     if (f->badpkt)
         lg("GVP scan %u: %u malformed packets skipped (first header %08x at dw %u): only their IB level ended\n", P.scans,
@@ -3383,6 +3422,7 @@ static void probe_scan(void)
                "seen in scan %u (found %u, lost %u, cache uses %u)\n", (unsigned long long)ZC.addr, ZC.w, ZC.h, ZC.d.pitch,
                ZC.d.tile, ZC.zrev ? "reversed" : "normal", ZC.scan, Z.found, Z.lost, ZC.reuse);
         }
+        if (g_camcb) gvcam_scan(f, P.scans);
         if (g_cam_only_scan && f->draws >= GVW_GAME_DRAWS && !f->abort && g_scan_rs.result <= 1) {
             if (GCAM.ncand == 0 && f->ncam_cb == 0) g_cam_only_zero++;
             else g_cam_only_zero = 0;
@@ -4492,6 +4532,7 @@ static void searchmode_set_locked(int locked)
         __atomic_store_n(&g_search_locked, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);   // R7: a new search after a later loss is fast again
         g_zero_slow = 0; g_zero_cand_gp = 0; g_zero_slow_z = 0;
+        g_walk_stuck_boost = 0;
         g_slow_cpu_us = 0; g_slow_act_us = 0;
         g_slow_walk_seen = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
         if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
@@ -4527,7 +4568,7 @@ static void searchmode_set_locked(int locked)
     __atomic_store_n(&GPS[1].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GCS[0].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GCS[1].st, 0, __ATOMIC_RELEASE);
-    if (!g_scan_only && g_mvsearch)
+    if (!g_scan_only && gv_resumable_walk())
         pm4_resume_policy(&R.rs, mv_done ? PM4_RS_PIECES : PM4_RS_PIECES_MAX, mv_done ? PM4_RS_GAP : GVS_SEARCH_GAP);
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (!mv_done && !__atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE)) P.t_scan = 0;
@@ -5365,6 +5406,7 @@ void gv_scan_only_start(void)
     g_flip_dt_us = 0; g_flip_t_prev = 0;
     g_search_slow = 0; g_slow_cpu_us = 0; g_slow_act_us = 0; g_slow_walk_seen = 0; g_slow_t_last = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
+    g_walk_stuck_boost = 0; g_last_scan_budget_us = 0;
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.clock = pm4_clock;
     R.pf.budget_us = GVS_WALK_MS * 1000u; R.pf.max_dwords = 8u << 20;
@@ -5399,6 +5441,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_flip_dt_us = 0; g_flip_t_prev = 0;
     g_search_slow = 0; g_slow_cpu_us = 0; g_slow_act_us = 0; g_slow_walk_seen = 0; g_slow_t_last = 0;
     g_cam_only_t_last = 0; g_cam_only_us = 0; g_cam_only_zero = 0;
+    g_walk_stuck_boost = 0; g_last_scan_budget_us = 0;
     {
         uint32_t zg = (Z.gen | 1u);
         __atomic_store_n(&Z.gen, zg, __ATOMIC_RELEASE);
