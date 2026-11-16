@@ -1883,6 +1883,9 @@ def harness_c(ego_macro: bool) -> str:
 def part_c() -> None:
     cl_txt = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     assert "CV_EGOMO" in cl_txt, "CV_EGOMO missing in canvas_live.h"
+    # flex fallback (netpool scratch): raw vectors / pyramids stay at the arena's own +0x080000.., never at +0 (ego_vec_out)
+    assert "uint64_t esrc = ego_garlic ? pool : ebase + 0x080000u;" in cl_txt, "egomo flex fallback aliases ego_vec_out"
+    assert "0x080000u + 0x0C4000u + 0x3100u" not in cl_txt and 0x080000 + 0x0C4000 + 0x3100 <= 0x148000, "egomo fallback overruns ego_samp"
     base_dir = OUT / "base_e76c369"
     base_dir.mkdir(parents=True, exist_ok=True)
     txt = subprocess.run(["git", "-C", str(REPO), "show", f"{BASE_SHA}:classic/source/canvas_live.h"],
