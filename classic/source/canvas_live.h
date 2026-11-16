@@ -2230,15 +2230,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {zrev, seq, fx, fy} */
         make_v(et + 32, ebase + 0x100000u, 480u * 270u);                                  /* +0x80 V# A4_y */
         make_v(et + 36, ebase + 0x120000u, 480u * 270u);                                  /* +0x90 V# B4_y */
-        make_v(et + 40, ebase + 0x140000u, 120u * 68u);                                   /* +0xA0 V# A16_y */
-        make_v(et + 44, ebase + 0x144000u, 120u * 68u);                                   /* +0xB0 V# B16_y */
+        make_v(et + 40, ebase + 0x140000u, 0x3100u);                                       /* +0xA0 V# A16_y (+L32@0x2000) */
+        make_v(et + 44, ebase + 0x144000u, 0x3100u);                                       /* +0xB0 V# B16_y (+L32@0x2000) */
         make_v(et + 48, ebase + (cv_ego_spar ? 0x158000u : 0x148000u), CV_EGO_SAMP_BYTES);/* +0xC0 V# ego_samp */
         make_v(et + 52, ebase + 0x168000u, 64u);                                          /* +0xD0 V# ego_pose */
         make_v(et + 56, ebase + 0x080000u, CV_EGO_VEC_BYTES);                             /* +0xE0 V# ego_vec_raw */
         make_v(et + 60, maddr, CV_EGO_VEC_BYTES);                                         /* +0xF0 V# ego_vec_out */
         static const struct { uint32_t r1, r2, gx, gy; } ep[5] = {
             { EGOMO_PYR_RSRC1,   EGOMO_PYR_RSRC2,   30u, 34u },
-            { EGOMO_BM_RSRC1,    EGOMO_BM_RSRC2,    80u, 45u },
+            { EGOMO_BM_RSRC1,    EGOMO_BM_RSRC2,    40u, 23u },
             { EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2,  1u,  1u },
             { EGOMO_VEC_RSRC1,   EGOMO_VEC_RSRC2,   60u, 34u },
             { EGOMO_REF_RSRC1,   EGOMO_REF_RSRC2,   60u, 34u },
