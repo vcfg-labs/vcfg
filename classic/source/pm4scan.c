@@ -3,6 +3,26 @@
 // stops at f->max_dwords or f->budget_us. Nothing here writes to game memory.
 #include "pm4scan.h"
 #include <string.h>
+#include <emmintrin.h>
+#include <smmintrin.h>
+
+// One read of a game table into local memory. Descriptor tables may live in write-combined GPU memory, where every
+// CPU load is an uncached bus read (~0.1 us on the console): the matchers below read each dword of a 128-dword table
+// many times (T#, V#, constant buffers, nested pointers), which cost ~87 us per table in CUSA13323 (2379 tables =
+// 207 ms a scan). MOVNTDQA fetches a whole 64-byte line of such memory at once; on ordinary memory it is a plain load.
+// The 16-byte rounding of both ends stays inside the pages the caller checked (page size is a multiple of 16).
+#define PM4_TBL_DW 128u
+__attribute__((target("sse4.1")))
+static void pm4_snap(uint32_t *dst, const uint32_t *src, uint32_t dw)
+{
+    __m128i tmp[(PM4_TBL_DW * 4u + 32u) / 16u];
+    uintptr_t a = (uintptr_t)src, s0 = a & ~(uintptr_t)15u, e0 = (a + (uintptr_t)dw * 4u + 15u) & ~(uintptr_t)15u;
+    uint32_t n = (uint32_t)((e0 - s0) / 16u);
+    if (dw > PM4_TBL_DW) dw = PM4_TBL_DW;
+    if (n > sizeof(tmp) / sizeof(tmp[0])) n = (uint32_t)(sizeof(tmp) / sizeof(tmp[0]));
+    for (uint32_t i = 0; i < n; i++) tmp[i] = _mm_stream_load_si128((__m128i *)(s0 + (uintptr_t)i * 16u));
+    memcpy(dst, (const uint8_t *)tmp + (a - s0), (size_t)dw * 4u);
+}
 
 #define PKT_TYPE(h)   ((h) >> 30)
 #define PKT_COUNT(h)  (((h) >> 16) & 0x3FFFu)
@@ -421,6 +441,8 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
     e->p = p; e->n = 0;
     const uint32_t *tb = (const uint32_t *)(uintptr_t)p;
     uint32_t max_dw = readable_table_dwords(f, tb);
+    uint32_t tl[PM4_TBL_DW];
+    if (max_dw) { pm4_snap(tl, tb, max_dw); tb = tl; }
     for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) taa_tex_add(f, e, tb + j);
     for (uint32_t j = 0; j + 2u <= max_dw && j < 32u; j += 2u) {
         uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
@@ -429,6 +451,8 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
         f->taa_tbl_miss++;
         const uint32_t *tb2 = (const uint32_t *)(uintptr_t)p2;
         uint32_t max_dw2 = readable_table_dwords(f, tb2);
+        uint32_t tl2[PM4_TBL_DW];
+        if (max_dw2) { pm4_snap(tl2, tb2, max_dw2); tb2 = tl2; }
         for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) taa_tex_add(f, e, tb2 + k);
     }
 }
@@ -1179,6 +1203,8 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
         if (!t0 && f->clock) t0 = f->clock(f->user);
         uint32_t max_dw = readable_table_dwords(f, tb);
         if (!max_dw) continue;
+        uint32_t tl[PM4_TBL_DW];
+        pm4_snap(tl, tb, max_dw); tb = tl;   // one read of the game's table; everything below works on the copy
         f->tables_read++;
         uint32_t th_tb0 = f->tsharp_hits;
         for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) tsharp_match(f, tb + j, cs);
@@ -1213,6 +1239,8 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
             const uint32_t *tb2 = (const uint32_t *)(uintptr_t)p2;
             uint32_t max_dw2 = readable_table_dwords(f, tb2);
             if (!max_dw2) continue;
+            uint32_t tl2[PM4_TBL_DW];
+            pm4_snap(tl2, tb2, max_dw2); tb2 = tl2;
             f->tables_read++;
             uint32_t th_tb2 = f->tsharp_hits;
             uint32_t nvsh2 = 0;

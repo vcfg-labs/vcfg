@@ -34,7 +34,10 @@ $objects = @()
 $sources = @(Get-ChildItem "$PSScriptRoot/source/*.c") + @(Get-Item "$root/overlay/vov.c")
 foreach ($src in $sources) {
     $obj = "$out/$($src.BaseName).o"
-    Run "$ll/clang.exe" ($flags + @('-c', $src.FullName, '-o', $obj))
+    # pm4scan.c alone is optimized: a pure parser of the game's command stream (no hooks, no shared state), and the
+    # unoptimized walk was the reason a discovery scan took 220-320 ms of frame time (40-50 pieces of 5 ms).
+    $fileFlags = if ($src.BaseName -eq 'pm4scan') { @('-O2', '-fno-strict-aliasing') } else { @() }
+    Run "$ll/clang.exe" ($flags + $fileFlags + @('-c', $src.FullName, '-o', $obj))
     $objects += $obj
 }
 Run "$ll/ld.lld.exe" (@("$sdk/build/crtprx.o") + $objects + @('-o', "$out/vcfg_classic.elf", '-m', 'elf_x86_64',
