@@ -1418,8 +1418,13 @@ static void gvs_init_walk(int notify)
         pm4_resume_policy_j(&R.rs, 1u);           // round 2: jump resume (drift-proof, one-entry frames)
         if (notify) vn_event(VN_SEARCH, 0, 0);    // round 2: the 'searching' notification when the gv_scan search starts
     }
-    if (notify && !g_scan_only && g_mvsearch)
+    if (notify && !g_scan_only && g_mvsearch) {
         pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+        if (!g_gvscan) {
+            pm4_resume_policy_x(&R.rs, 1u, 1u, 1u);
+            pm4_resume_policy_j(&R.rs, 1u);
+        }
+    }
 }
 
 static void gvcam_load_with_probe(void);
@@ -1471,8 +1476,8 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_mvfg = mvfg == 1 || wide_fg;
     g_gvwide = wide;
     g_gvwide_fg = wide_fg;
-    g_mvsearch = wide;   // gv_wide listed (also 'diag') or the default search: the resumable scan walk
     g_zfg = zfg == 1 || g_mvfg;
+    g_mvsearch = wide || g_zfg;   // resumable scan walk for every FG probe (gv_wide, mv_fg pins, depth_fg)
     g_gv_alloc = alloc;
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
@@ -3351,7 +3356,34 @@ static void probe_scan(void)
             prof_target(r->base, r->size, d);
         }
     }
-    if (!g_mv_done && g_mvfg) mvfg_pick();
+    if (!g_mv_done && g_mvfg) {
+        mvfg_pick();
+        if (g_mv_npin > 0 && !g_mv_pin_hint) {
+            int pin_seen = 0;
+            for (int p = 0; p < g_mv_npin && !pin_seen; p++)
+                for (int k = 0; k < g_mvc_n; k++)
+                    if (g_mvc[k].base == g_mv_pin[p]) { pin_seen = 1; break; }
+            if (!V.ok) {
+                if (!f->abort && f->draws >= GVW_GAME_DRAWS && !pin_seen && !g_gvwide_fg) {
+                    lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): falling back to gv_wide\n",
+                       (unsigned long long)g_mv_pin[0], P.scans, f->draws, g_mvc_n);
+                    memset(&g_gvwc, 0, sizeof(g_gvwc));
+                    mvw_profile_load();
+                    g_gvwide = 1;
+                    g_gvwide_fg = 1;
+                    mvw_scan_log(f);
+                    mvfg_pick();
+                } else {
+                    lg("GVM mv= pin %010llx not active after scan %u (%s, %u draws, dw %u, pin_seen %d, 16_16 cands %d)\n",
+                       (unsigned long long)g_mv_pin[0], P.scans, f->abort ? "walk aborted" : (f->draws < GVW_GAME_DRAWS ? "menu/short" : "no match"),
+                       f->draws, f->dwords, pin_seen, g_mvc_n);
+                }
+            } else if (!pin_seen && !f->abort && f->draws >= GVW_GAME_DRAWS) {
+                lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws); picked %010llx instead\n",
+                   (unsigned long long)g_mv_pin[0], P.scans, f->draws, (unsigned long long)V.addr);
+            }
+        }
+    }
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
