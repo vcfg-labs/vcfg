@@ -357,7 +357,8 @@ static void reset_full_session(const char *title, const char *ver)
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvban_until = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0; g_gvc_ban_addr = 0;
-    g_mvw_ndead = 0; g_mvw_gaveup = 0; g_mv_cvoff = 0;
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+    g_mvw_gaveup = 0; g_mv_cvoff = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
     memset(&g_gvf, 0, sizeof(g_gvf)); memset((void *)&g_gvf_box, 0, sizeof(g_gvf_box));
@@ -547,12 +548,14 @@ static void step_physical_frame(int moving, int local_flicker_only, uint64_t com
     }}
 
     *(float *)(work + CV_RESET_OFFSET) = 0.f;
+    *((float *)(work + CV_RESET_OFFSET) + 2) = moving ? 0.08f : 0.f;
     *cv_label = seq;
     canvas_harvest();
     seq++;
 
     // IO tick runs every frame (~33 ms; real bb_io ticks every 10 ms)
     if (g_mvinv_req) mvinv_tick();
+    if (g_gvwide_fg && mvw_all_banned_retry_tick() && g_mvc_n > 0) mvfg_pick();
     if (g_gvwide_fg && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
     if (g_gvwide_fg) gvf_tick();
     gvc_tick(sim_now);
@@ -606,15 +609,25 @@ int main(void)
            (unsigned long long)switch_frame, (unsigned long long)confirm_frame);
 
     /* =========================================================================
-       2. Next-boot gvcache replay: fresh CUSA13801 session loads gvcache-CUSA13801.txt,
-          seeds 094ce80000 '-ndc' immediately, and keeps 0932328000 in g_mvw_dead!
+       2. Next-boot gvcache replay + 3-session ban TTL expiry (review item 1 / 2b):
+          - Session +1 loads gvcache-CUSA13801.txt (ban 3 -> 2): 094ce80000 '-ndc' seeded, 0932328000 pre-banned
+          - Session +2 (ban 2 -> 1): 0932328000 still pre-banned
+          - Session +3 (ban 1 -> expired!): 0932328000 no longer banned and removed from gvcache!
        ========================================================================= */
     reset_full_session("{b8['title']}", "{b8['ver']}");
     gvc_tick(sim_now);
     ASSERT(V.ok && V.seeded && V.wide && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc"));
     ASSERT(Z.ok && Z.seeded && Z.addr == B8_Z);
-    ASSERT(mvw_dead(B8_SRC) == 1);
-    printf("2 CUSA13801 next-boot gvcache replay: 094ce80000 '-ndc' seeded immediately, 0932328000 pre-banned\\n");
+    ASSERT(mvw_dead(B8_SRC) == 1 && strstr(fs_get(FCACHE_13801), "ban 0932328000 2") != 0);
+
+    reset_full_session("{b8['title']}", "{b8['ver']}");
+    gvc_tick(sim_now);
+    ASSERT(mvw_dead(B8_SRC) == 1 && strstr(fs_get(FCACHE_13801), "ban 0932328000 1") != 0);
+
+    reset_full_session("{b8['title']}", "{b8['ver']}");
+    gvc_tick(sim_now);
+    ASSERT(mvw_dead(B8_SRC) == 0 && strstr(fs_get(FCACHE_13801), "ban ") == 0);
+    printf("2 CUSA13801 next-boot gvcache replay: 094ce80000 '-ndc' seeded immediately, 0932328000 ban expired after 3 sessions\\n");
 
     /* =========================================================================
        3. Static-scene non-ban guard (owner addendum c):
@@ -662,6 +675,57 @@ int main(void)
     ASSERT(b7_conf > 0u && V.ok && V.addr == {b7['taa_vel']}ull && !strcmp(V.dec.name, "-ndc"));
     printf("4 beta7run CUSA13801 replay: 094ce80000 '-ndc' confirmed at frame %llu without regression\\n",
            (unsigned long long)b7_conf);
+
+    /* =========================================================================
+       6. Review item 1 (2b):
+          a) When all candidates in gvcache are banned (+ vfails >= GVC_FAIL_MAX), GVC_FAIL_MAX does NOT permanently
+             lock out vector search, and scanning clears all gvcache bans to restart search instead of g_mvw_gaveup!
+          b) In the current session, if all candidates get banned, 66 s of static frames do NOT retry, then 60 s of
+             real motion triggers one retry round and confirms 094ce80000 '-ndc'!
+       ========================================================================= */
+    fs_reset();
+    fs_put(FCACHE_13801,
+           "gvcache 1\\n"
+           "title {b8['title']}\\n"
+           "ver {b8['ver']}\\n"
+           "vfails 2\\n"
+           "ban 0932328000 3\\n"
+           "ban 094ce80000 3\\n");
+    reset_full_session("{b8['title']}", "{b8['ver']}");
+    gvc_tick(sim_now);
+    ASSERT(!g_mvw_gaveup && GC.vfails == 0u && GC.nban == 2u);
+    feed_b8_scans();
+    gvc_tick(sim_now);
+    ASSERT(!g_mvw_gaveup && V.ok && V.addr == B8_SRC && GC.nban == 0u && !fs_get(FCACHE_13801));
+
+    fs_reset();
+    reset_full_session("{b8['title']}", "{b8['ver']}");
+    gvc_tick(sim_now);
+    feed_b8_scans();
+    // Make BOTH eligible candidates fail all decodes on real motion (scene transition / mismatch)
+    for (uint32_t f = 0; f < 600u && !g_mvw_gaveup; ++f) {{
+        sim_now += 33333ull;
+        step_physical_frame(1, 0, 0xDEAD000000ull, f);
+    }}
+    ASSERT(g_mvw_gaveup == 1 && g_mvw_retry_pend == 1 && !g_mvw_retry_done && !V.ok);
+    ASSERT(GC.nban == 2u && GC.vfails == 0u);
+    // 66.7 s of standing still (moving == 0) must NOT advance real-motion timer or clear bans
+    for (uint32_t f = 0; f < 2000u; ++f) {{
+        sim_now += 33333ull;
+        step_physical_frame(0, 0, B8_COMP, 1000u + f);
+    }}
+    ASSERT(g_mvw_gaveup == 1 && g_mvw_retry_pend == 1 && !V.ok);
+    // 60 s of real motion (~1801 frames at 33.333 ms) triggers ONE retry round and confirms B8_COMP '-ndc'!
+    uint64_t retry_conf = 0;
+    for (uint32_t f = 0; f < 2300u; ++f) {{
+        sim_now += 33333ull;
+        step_physical_frame(1, 0, B8_COMP, 4000u + f);
+        if (!retry_conf && GC.vconf && GC.v.ok && GC.v.addr == B8_COMP) retry_conf = f + 1u;
+    }}
+    ASSERT(g_mvw_retry_done == 1 && !g_mvw_gaveup && retry_conf > 1800u);
+    ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && !cv_mv_off);
+    printf("6 ban recovery (2b): all-banned gvcache + vfails 2 cleared on scan; in-session all-banned retried after 60 s real motion -> confirmed at +%llu frames\\n",
+           (unsigned long long)retry_conf);
     return 0;
 }}
 """
@@ -775,6 +839,47 @@ static void run_cusa08519_replay(void) {{
     ASSERT(V.ok == 1 && !V.wide && V.addr == V_PIN && gv_mvfg_trusted(V.gen) == 1);
     printf("5 beta8run CUSA08519 replay: 1-call 21-IB frame walked in %u pieces (%d frames) -> Z=%010llx + pinned V=%010llx found & trusted while static\\n",
            g_scan_rs.pieces, frames_run, (unsigned long long)Z.addr, (unsigned long long)V.addr);
+
+    // 7. Review item 5 (2a): pinned mv_fg auto-gv_wide fallback safety:
+    //    - gv_wide_possible() == 1 for own-pinned mv_fg title so canvas_setup stages gmv_splat_w upfront
+    //    - If gmv_splat_w was NOT staged (gv_wide_code_ready(0)), 8 absent scans log & fall back to standard search (g_gvwide_fg == 0)
+    //    - If gmv_splat_w WAS staged (gv_wide_code_ready(1)), 8 absent scans safely enable g_gvwide_fg == 1 and pick wide 960x540 V!
+    const uint64_t V_WIDE = 0x08c2800000ull;
+    for (int i = 14; i < 21; ++i) {{
+        uint32_t k = 0;
+        emit_depth(ibs[i], &k, Z_MAIN);
+        emit_cb0(ibs[i], &k, V_WIDE, 960u, 540u, 5u, 7u);
+        emit_tsharp_sample(ibs[i], &k, 0x00Cu, V_WIDE, 960u, 540u);
+        emit_draws(ibs[i], &k, 25);
+        ib_dw[i] = k;
+        dcb[i * 4 + 3] = k;
+    }}
+    for (int staged = 0; staged <= 1; ++staged) {{
+        g_mvfg_txt = "{c85['pin_line'].strip()}\\n";
+        reset_runtime("{c85['title']}", "{c85['ver']}", NULL, NULL, NULL);
+        ASSERT(gv_wide_possible() == 1 && g_gvwide_fg == 0);
+        gv_wide_code_ready(staged);
+        g_flip_dt_us = 16667u;
+        for (int sc = 0; sc < 8; ++sc) {{
+            g_scan_state = 1;
+            g_now += 2100000ull;
+            void *dcbs[1] = {{ dcb }};
+            uint32_t szs[1] = {{ n * 4u }};
+            gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+            gv_frame_end();
+            ASSERT(g_scan_state == 2 && g_scan_rs.result <= 1);
+            g_now += 10000ull;
+            gv_io_tick();
+        }}
+        if (!staged) {{
+            ASSERT(g_mv_npin == 0u && g_gvwide_fg == 0 && !V.ok);
+            ASSERT(log_seen("gmv_splat_w code slot not staged, falling back to standard search without gv_wide"));
+        }} else {{
+            ASSERT(g_mv_npin == 0u && g_gvwide_fg == 1 && V.ok && V.wide && V.addr == V_WIDE);
+        }}
+    }}
+    printf("7 pin fallback guard (2a): unstaged slot stays standard (g_gvwide_fg=0); staged slot switches to gv_wide & picks 960x540 %010llx\\n",
+           (unsigned long long)V_WIDE);
     free(dcb);
 }}
 
@@ -832,7 +937,7 @@ def main() -> None:
     bb_dir.mkdir(parents=True, exist_ok=True)
     out2 = run_lli("gvsel_08519_walk", c85_src, [inc, SRC, ROOT / "overlay"], ["GV_FIT=1"], [str(bb_dir)])
     print(out2, end="")
-    print("test_gvsel_replay: ALL 5 REAL-LOG REPLAYS PASSED")
+    print("test_gvsel_replay: ALL 7 REAL-LOG & REVIEW REPLAYS PASSED")
 
 
 if __name__ == "__main__":

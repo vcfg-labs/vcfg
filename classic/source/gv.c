@@ -1498,6 +1498,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_mvsearch = wide;   // gv_wide listed (also 'diag') or the default search: the resumable scan walk
     g_zfg = zfg == 1 || g_mvfg;
     g_gv_alloc = alloc;
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
     memset(&R, 0, sizeof(R));
@@ -2896,7 +2897,7 @@ static int mvw_all_banned_retry_tick(void)
 // 1 = a wide target is cached (V.wide), 0 = none (FG without game vectors)
 static int mvfg_pick_wide(uint64_t now)
 {
-    if (g_mvw_ndead == 0u && !g_mvw_gaveup) { g_mvw_retry_pend = 0; g_mvw_retry_done = 0; g_mvw_dead_gvc = 0; }
+    if (!g_mvw_gaveup) g_mvw_retry_pend = 0;
     (void)mvw_all_banned_retry_tick();
     uint64_t nreq = __atomic_exchange_n(&g_mvw_next_req, 0ull, __ATOMIC_ACQ_REL);
 #if GV_FIT

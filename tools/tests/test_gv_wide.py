@@ -716,9 +716,14 @@ def part_d_static() -> int:
 
 CANVAS_MAIN = r"""
 #define GV_HAS_WIDE 1
-static int wide_on = 0, wide_tgt = 0, wide_notes = 0;
+#define GV_HAS_WIDE_POSSIBLE 1
+static int wide_on = 0, wide_poss = 0, wide_ready_state = -1, wide_tgt = 0, wide_notes = 0;
 static float wide_dec[4] = { 1920.f, 1080.f, 0.f, 0.f };
 static int gv_wide_on(void) { return wide_on; }
+#define gv_wide_possible test_gv_wide_possible
+#define gv_wide_code_ready test_gv_wide_code_ready
+static int test_gv_wide_possible(void) { return wide_poss; }
+static void test_gv_wide_code_ready(int r) { wide_ready_state = r; }
 static int gv_mvfg_wide(float d[4]) { if (!wide_on || !wide_tgt || !mvfg_mode) return 0; memcpy(d, wide_dec, 16); return 1; }
 static uint32_t gv_mvfg_drop_limit(void) { return wide_on ? 9u : 3u; }
 static int gv_mvfg_check_wide(const float *st) {
@@ -777,10 +782,27 @@ int main(void) {
         finish(seq,0.f);
     }
     CHECK(work[CV_CODE_OFFSET+cv_passw[0].offset]==0xAB && work[CV_CODE_OFFSET+cv_passw[0].offset+cv_passw[0].bytes-1u]==0xAB);
-    /* listed, standard target (gv_mvfg_wide 0): still gmv_splat */
-    wide_on=1; cv_initialized_pool=0;
+    CHECK(wide_ready_state==0);
+    /* review item 5 (2a): runtime auto-wide when gmv_splat_w was NOT staged at startup must refuse wide dispatch and
+       NEVER overwrite live shader memory while GPU may execute it */
+    wide_on=1; wide_tgt=1;
     n=canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
     uint32_t *t=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
+    CHECK(n && t[CV_GTABLE/4u]==0 && cv_pend_order==0 && (!splat_code(d,n,t,&a) || a!=code+cv_passw[0].offset));
+    CHECK(work[CV_CODE_OFFSET+cv_passw[0].offset]==0xAB && work[CV_CODE_OFFSET+cv_passw[0].offset+cv_passw[0].bytes-1u]==0xAB);
+    finish(seq,0.f); seq++;
+    /* pinned mv_fg title (gv_wide_possible()==1, wide_on==0 at startup): stages gmv_splat_w upfront so later runtime
+       auto-transition to gv_wide dispatches staged code without touching live shader memory */
+    wide_on=0; wide_tgt=0; wide_poss=1; cv_initialized_pool=0;
+    n=canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
+    t=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
+    CHECK(n && wide_ready_state==1 && *(uint32_t *)(code+cv_passw[0].offset)==cv_passw[0].code[0]);
+    CHECK(splat_code(d,n,t,&a) && a==code+cv_pass[cv_passw[0].of].offset);
+    finish(seq,0.f); seq++;
+    /* listed, standard target (gv_mvfg_wide 0): still gmv_splat (no cv_initialized_pool reset needed!) */
+    wide_on=1;
+    n=canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail);
+    t=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
     CHECK(n && splat_code(d,n,t,&a) && a==code+cv_pass[cv_passw[0].of].offset);
     CHECK(*(uint32_t *)(code+cv_passw[0].offset)==cv_passw[0].code[0]);   /* copied with the pool for a listed title */
     finish(seq,0.f); seq++;
