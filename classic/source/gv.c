@@ -5474,6 +5474,7 @@ static volatile uint32_t g_ego_fx_bits = 0x3FA69C53u;   // 1.303225f (hfov 75 de
 static volatile uint32_t g_ego_fy_bits = 0x401447C0u;   // 2.316845f (hfov 75 deg, 16:9)
 static struct {
     uint32_t fits, ok_n, us_sum, us_max, fov_wins[5];
+    volatile uint32_t w_fits, w_us_sum, w_us_max;
     double   inl_sum;
     uint64_t t_log;
 } EGO_IO;
@@ -5606,6 +5607,12 @@ static void egomo_io_tick(uint64_t now)
         if (ok) { EGO_IO.ok_n++; EGO_IO.inl_sum += (double)pose.inl; }
         EGO_IO.us_sum += dt;
         if (dt > EGO_IO.us_max) EGO_IO.us_max = dt;
+        __atomic_fetch_add(&EGO_IO.w_fits, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&EGO_IO.w_us_sum, dt, __ATOMIC_RELAXED);
+        {
+            uint32_t cm = __atomic_load_n(&EGO_IO.w_us_max, __ATOMIC_RELAXED);
+            while (dt > cm && !__atomic_compare_exchange_n(&EGO_IO.w_us_max, &cm, dt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        }
         __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
     }
     if (!EGO_IO.t_log) EGO_IO.t_log = now;
@@ -5627,5 +5634,15 @@ void gv_egomo_confirm(int on)
     if (was != (on ? 1 : 0))
         lg("EGOMO: canvas check %s the ego-motion vectors\n",
            on ? "confirmed (good >= 4*bad, bad <= 20%): egomo counts for LOCKED" : "no longer confirms");
+}
+
+void gv_egomo_cpu_stats(uint32_t *us_sum, uint32_t *us_max, uint32_t *fits)
+{
+    uint32_t n = __atomic_exchange_n(&EGO_IO.w_fits, 0u, __ATOMIC_RELAXED);
+    uint32_t s = __atomic_exchange_n(&EGO_IO.w_us_sum, 0u, __ATOMIC_RELAXED);
+    uint32_t m = __atomic_exchange_n(&EGO_IO.w_us_max, 0u, __ATOMIC_RELAXED);
+    if (fits) *fits = n;
+    if (us_sum) *us_sum = s;
+    if (us_max) *us_max = m;
 }
 

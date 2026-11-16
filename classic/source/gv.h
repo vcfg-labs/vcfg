@@ -179,5 +179,6 @@ int  gv_egomo_on(void);
 void gv_egomo_fx_fy(float *fx, float *fy);
 void gv_egomo_submit_samples(const void *samp3600, uint32_t seq);
 void gv_egomo_confirm(int on);
+void gv_egomo_cpu_stats(uint32_t *us_sum, uint32_t *us_max, uint32_t *fits);
 
 

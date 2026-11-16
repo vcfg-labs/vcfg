@@ -1214,6 +1214,7 @@ int gv_egomo_on(void) { return ego_on; }
 void gv_egomo_fx_fy(float *fx, float *fy) { *fx = ego_fx; *fy = ego_fy; }
 void gv_egomo_submit_samples(const void *s, uint32_t seq) { ego_submits++; ego_last_ptr = s; ego_last_seq = seq; }
 void gv_egomo_confirm(int on) { ego_conf_calls++; ego_conf_last = on; }
+void gv_egomo_cpu_stats(uint32_t *s, uint32_t *m, uint32_t *n) { if (s) *s = 4500u; if (m) *m = 620u; if (n) *n = 10u; }
 
 static const uint32_t egomo_pyr_code[4]   = { 1, 2, 3, 4 };
 static const uint32_t egomo_bm_code[4]    = { 5, 6, 7, 8 };
@@ -1268,6 +1269,23 @@ static void frame(int kind, float reset, const char *tag)
     uint64_t base = 1000000ull * seq;
     for (unsigned i = 0; i <= CV_COUNT; i++) t[i] = base + 100u * i;
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
+#if CV_EGOMO
+    if (cv_ego_pend) {
+        volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
+        es[0] = base - 2000u;
+        if (cv_ego_pprobe) {
+            uint64_t c = es[0];
+            const uint32_t dp[6] = { 100u, 500u, 250u, 300u, 90u, 160u };
+            for (unsigned ei = 0; ei < 6u; ei++) {
+                c += dp[ei]; es[2u + 2u * ei] = c;
+                if (ei < 5u) { c += 40u; es[3u + 2u * ei] = c; }
+            }
+            es[1] = c;
+        } else {
+            es[1] = es[0] + 1600u;
+        }
+    }
+#endif
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
         if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
@@ -1410,7 +1428,7 @@ int main(void)
     frames(1, 1, "ego_re60");
     ASSERT(cv_ego_conf && ego_conf_last == 1);
     frames(125, 1, "ego_pad1");   /* cross window boundary cleanly while confirmed */
-    ASSERT(cv_ego_conf);
+    ASSERT(cv_ego_conf && seen("EGOMO pass: pyr ") && seen(" bar ") && seen(" cpu 0.45 (max 0.62, fits 10)"));
 
     /* Drops 2 (120), 3 (240), 4 (240), 5 -> off for the session */
     frames(15, -1, "ego_d2"); ASSERT(!cv_ego_conf && cv_ego_drops == 2u);

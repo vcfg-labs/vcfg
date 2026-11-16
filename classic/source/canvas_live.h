@@ -56,7 +56,9 @@ static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: th
    1.5 MB FlexibleMemory arena (0 B DirectMemory) and bind it to the game-vector slot with gv_wide decode 1 * raw + 0.
    Shadow until 30 good checks with bad <= 20% (4*bad <= good); 15 bad in a row or window bad > 20% -> shadow again. */
 #define CV_EGO_TAB 0xE00u                   /* egomo 256 B table in the slot page (never runs on the same frame as cam_mv) */
-#define CV_EGO_STAMP 0x1F10u                /* 2 GPU timestamps around the 5 egomo passes */
+#define CV_EGO_STAMP 0x1F10u                /* GPU timestamps: [0..1] total, [2..13] sampled per-pass & barrier stamps */
+#define CV_EGO_NSTAMPS 14u
+#define CV_EGO_PROBE_MASK 7u                /* sample per-pass GPU stamps 1-in-8 egomo frames (~11/window, negligible cost) */
 #define CV_EGO_VEC_BYTES (480u * 270u * 4u)
 #define CV_EGO_BUF_BYTES 0x180000u          /* 1.5 MB FlexibleMemory arena (vectors + pyramids + samples + pose + code) */
 #define CV_EGO_CODE_OFF  0x170000u          /* 64 KB aligned tail inside cv_ego_buf for the 5 egomo shaders (14.5 KB) */
@@ -65,14 +67,15 @@ static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: th
 #define CV_EGO_CONF 30u
 #define CV_EGO_MAX_DROPS 5u
 _Static_assert(CV_TABLE_BYTES <= CV_EGO_TAB && CV_EGO_TAB + 256u <= CV_STAMPS, "egomo table");
-_Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_EGO_STAMP && CV_EGO_STAMP + 16u <= CV_DCB, "egomo stamps");
+_Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_EGO_STAMP && CV_EGO_STAMP + CV_EGO_NSTAMPS * 8u <= CV_DCB, "egomo stamps");
+_Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 256u) * 4u <= CV_SLOT_BYTES, "egomo probed DCB");
 static void *cv_ego_buf;
 static int cv_ego_state;                    /* 0 not tried, 1 ready, -1 off for the session */
 static uint32_t cv_ego_off[5];
-static uint32_t cv_ego_pend, cv_ego_spend, cv_ego_spar, cv_ego_pseq;
+static uint32_t cv_ego_pend, cv_ego_spend, cv_ego_spar, cv_ego_pseq, cv_ego_pprobe, cv_ego_pn;
 static uint32_t cv_ego_conf, cv_ego_good, cv_ego_bad, cv_ego_neutral, cv_ego_run, cv_ego_logged, cv_ego_drops;
 static uint32_t cv_ego_wgood, cv_ego_wbad, cv_ego_wneutral, cv_ego_used, cv_ego_shadow_n, cv_ego_frames, cv_ego_tn;
-static uint64_t cv_ego_ticks;
+static uint64_t cv_ego_ticks, cv_ego_pticks[6], cv_ego_bticks;
 #endif
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
@@ -1564,9 +1567,21 @@ static void canvas_harvest(void)
             canvas_ego_judge(r);
         }
         volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
-        if (es[1] > es[0]) { cv_ego_ticks += es[1] - es[0]; cv_ego_tn++; }
-        es[0] = es[1] = 0;
-        cv_ego_pend = 0;
+        if (es[1] > es[0]) {
+            cv_ego_ticks += es[1] - es[0];
+            cv_ego_tn++;
+            if (cv_ego_pprobe) {
+                uint64_t cur = es[0];
+                for (uint32_t ei = 0u; ei < 6u; ++ei) {
+                    uint64_t tp = es[2u + 2u * ei], tb = es[3u + 2u * ei];
+                    if (tp >= cur) { cv_ego_pticks[ei] += tp - cur; cur = tp; }
+                    if (tb >= cur) { cv_ego_bticks += tb - cur; cur = tb; }
+                }
+                cv_ego_pn++;
+            }
+        }
+        for (uint32_t si = 0u; si < CV_EGO_NSTAMPS; ++si) es[si] = 0u;
+        cv_ego_pend = cv_ego_pprobe = 0u;
         cv_mv_pend = 0;
     }
 #endif
@@ -1746,11 +1761,24 @@ static void canvas_harvest(void)
            "bad %u in the window)\n", cv_ego_frames, cv_ego_used, cv_ego_shadow_n,
            cv_ego_tn && cv_rate ? (double)cv_ego_ticks / ((double)cv_rate * cv_ego_tn) : 0.0, cv_ego_conf, cv_ego_wgood,
            cv_ego_wneutral, cv_ego_wbad);
+        {
+            uint32_t cpu_us = 0u, cpu_max = 0u, cpu_n = 0u;
+            gv_egomo_cpu_stats(&cpu_us, &cpu_max, &cpu_n);
+            double ps = (cv_ego_pn && cv_rate) ? 1.0 / ((double)cv_rate * (double)cv_ego_pn) : 0.0;
+            lg("EGOMO pass: pyr %.3f bm %.3f solve1 %.3f solve2 %.3f ref %.3f vec %.3f bar %.3f cpu %.2f (max %.2f, fits %u)\n",
+               ps * (double)cv_ego_pticks[0], ps * (double)cv_ego_pticks[1],
+               ps * (double)cv_ego_pticks[2], ps * (double)cv_ego_pticks[3],
+               ps * (double)cv_ego_pticks[5], ps * (double)cv_ego_pticks[4],
+               ps * (double)cv_ego_bticks,
+               cpu_n ? (double)cpu_us / (1000.0 * (double)cpu_n) : 0.0,
+               (double)cpu_max / 1000.0, cpu_n);
+        }
         canvas_ego_window(1);
     } else if (cv_ego_conf) {
         canvas_ego_window(0);
     }
     cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0; cv_ego_ticks = 0; cv_ego_tn = 0;
+    memset(cv_ego_pticks, 0, sizeof(cv_ego_pticks)); cv_ego_bticks = 0; cv_ego_pn = 0;
 #endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
@@ -2245,6 +2273,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             { 4u, EGOMO_REF_RSRC1,   EGOMO_REF_RSRC2,   60u, 34u },
         };
         uint64_t etab = (uint64_t)(uintptr_t)et, ets = (uint64_t)(uintptr_t)(page + CV_EGO_STAMP);
+        uint32_t eprobe = (uint32_t)((cv_ego_frames & CV_EGO_PROBE_MASK) == 1u);
+        memset(page + CV_EGO_STAMP, 0, CV_EGO_NSTAMPS * 8u);
         p = canvas_stamp(p, ets, 1, 0);
         *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)etab; *p++ = (uint32_t)(etab >> 32);
         for (uint32_t ei = 0; ei < 6u; ++ei) {
@@ -2252,9 +2282,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(epg >> 8); *p++ = (uint32_t)(epg >> 40);
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = ep[ei].r1; *p++ = ep[ei].r2;
             *p++ = PKT3(0x15, 4, 1); *p++ = ep[ei].gx; *p++ = ep[ei].gy; *p++ = 1; *p++ = 1;
-            if (ei < 5u) PASS_BARRIER();   /* post-egomo_ref barrier omitted: maddr is read only after box8..gmv_clear barriers */
+            if (eprobe) p = canvas_stamp(p, ets + (2u + 2u * ei) * 8u, 1, 0);
+            if (ei < 5u) {
+                PASS_BARRIER();   /* post-egomo_ref barrier omitted: maddr is read only after box8..gmv_clear barriers */
+                if (eprobe) p = canvas_stamp(p, ets + (3u + 2u * ei) * 8u, 1, 0);
+            }
         }
         p = canvas_stamp(p, ets + 8u, 1, 0);
+        cv_ego_pprobe = eprobe;
     }
 #endif
     uint64_t table = (uint64_t)(uintptr_t)t;
@@ -2363,6 +2398,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_ego_pend = (uint32_t)egomode;
     cv_ego_spend = (uint32_t)(egomode && shadow);
     if (egomode) { cv_ego_pseq = seq; cv_ego_spar ^= 1u; }
+    else cv_ego_pprobe = 0u;
 #endif
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode;   /* cam_mv / egomo: no gv_wide calibration / fit */
