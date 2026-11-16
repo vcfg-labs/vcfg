@@ -101,6 +101,8 @@ void gv_mvfg_fit(const float *st, uint32_t gen);
 void gv_mvfg_invalid_gen(uint32_t gen);
 int  gv_mvfg_wide_strict(void);
 int  gv_mvfg_moving(const float *st);
+#define GV_HAS_NOTE_MOTION 1
+void gv_mvfg_note_motion(uint32_t dt_us);
 void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t bad, uint32_t quiet);
 // canvas build, IO thread: 1 = the canvas cannot use a depth / velocity target now (FG off, canvas stopped), the
 // scanner makes no frame-generator scans; 0 = scan again

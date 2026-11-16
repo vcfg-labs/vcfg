@@ -479,7 +479,7 @@ static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
 /* LOOP line (loop_probe.h): submit time of the canvas frame cv_lp_sub_seq, and the last window's canvas GPU time */
 static volatile uint64_t cv_lp_sub_t;
 static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
-static uint32_t cv_last_dt, cv_last_handle;
+static uint32_t cv_last_dt, cv_pending_dt, cv_last_handle;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
 static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;   /* cv_fault: 1 native for the session, 2 submit
@@ -1588,8 +1588,12 @@ static void canvas_harvest(void)
         cv_zpend_read = 0;
     }
 #endif
-    cv_np_fresh(g_work + CV_O(RESET), 4u);
+    cv_np_fresh(g_work + CV_O(RESET), 12u);
     float reason = *(volatile float *)(g_work + CV_O(RESET));
+#if CV_EDGE_HISTORY && defined(GV_HAS_NOTE_MOTION)
+    if (reason == 0.f && *((const volatile float *)(g_work + CV_O(RESET)) + 2) >= .02f)
+        gv_mvfg_note_motion(cv_pending_dt);
+#endif
 #if CV_C2
     cv_c2_warm = (cv_c2_pend && reason == 0.f) ? 1u : 0u;
     cv_c2_pend = 0u;
@@ -2537,6 +2541,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_handle = (uint32_t)handle;
     cv_last_dfmt = dfmt;
     cv_last_dt = dt_us;
+    cv_pending_dt = dt_us;
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_MV_FG
     cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
