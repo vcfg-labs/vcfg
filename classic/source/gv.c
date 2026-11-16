@@ -567,6 +567,7 @@ static int z_stale_now(void)
 static int g_mvfg = 0;
 // depth_fg: the last capturable depth target a scan found (IO thread), re-armed when a later scan sees none
 static struct { int ok; pm4_desc_t d; uint64_t addr; uint32_t w, h, scan, reuse; int zrev; } ZC;
+static uint64_t g_zsw_addr = 0; static uint32_t g_zsw_n = 0, g_zsw_gen = 0;
 // depthfix (wave5, 13.11): reversed Z is decided per address from the z-tested draws of all scans (ZR), once with
 // confidence (ZREV_SURE draws on one side), never from a frame that wrote the target only with ALWAYS / EQUAL / NEVER
 // (a menu clear / copy: before, such a frame defaulted to 'normal Z' and that went into gvcache). ZP: the depth target
@@ -1506,6 +1507,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_mvsearch = wide;   // gv_wide listed (also 'diag') or the default search: the resumable scan walk
     g_zfg = zfg == 1 || g_mvfg;
     g_gv_alloc = alloc;
+    g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
@@ -3596,6 +3598,7 @@ static void probe_scan(void)
     }
     int bz = z_pick(f);   // depthfix: TAA-read depth first, then the geometry pass / score
     if (bz < 0) {
+        if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0; }
         lg("GVP: no depth target in this frame (menu / loading?)\n");
         // depth_fg: after a pause / menu / map the walker often sees only the flip; the depth target found before is
         // re-armed from the cache (the canvas plausibility check drops it again if it is wrong)
@@ -3633,6 +3636,7 @@ static void probe_scan(void)
     S.cfg.zrev = S.zrev; S.cfg.zord = z->ordinal;
     cfg_publish(&S.cfg);
     if (g_zfg && !z_evidence(z)) {
+        if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0; }
         // depthfix: no z-tested draw on the target in this frame (menu / loading clear or copy): it is not taken and does
         // not replace the current target (wave5 CUSA13323: armed every 2 s in the menu, dropped by the canvas 1 s later,
         // 24 times; 15203f8000 'always 1' replaced the seeded 1504a08000 at 7.77 s)
@@ -3648,21 +3652,23 @@ static void probe_scan(void)
         // pick made from a partial walk, so egomo never started. Rules: only a complete walk of a game frame may
         // replace it; a target the canvas cannot use (not 1920x1080) never replaces one it can; and while the current
         // target is still z-tested in the frame (or was proven by the canvas) two complete scans in a row must agree.
-        static uint64_t zsw_addr; static uint32_t zsw_n;
-        int cur_ok = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED);
+        uint32_t zg_cur = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+        int cur_ok = !(zg_cur & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE);
         int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
-        int new_use = z->w == 1920u && z->h == 1080u, cur_use = cur_ok && Z.w == 1920u && Z.h == 1080u;
+        int new_use = ok && z->w == 1920u && z->h == 1080u && (S.zcap.fmt == 3u || S.zcap.fmt == 1u);
+        int cur_use = cur_ok && Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u);
         const char *zkeep = NULL;
-        if (same) { zsw_addr = 0; zsw_n = 0; }
-        else if (cur_ok) {
+        if (same) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = zg_cur; }
+        else if (cur_use || (cur_ok && !new_use)) {
             int cur_here = 0;
             for (uint32_t i = 0; i < f->nrt; i++)
                 cur_here |= f->rt[i].d.depth && f->rt[i].base == Z.addr && z_tested(&f->rt[i]) > 0u;
             if (!zfull) zkeep = "seen in a partial or small scan";
-            else if (cur_use && !new_use) zkeep = "not 1920x1080 (the canvas cannot read it)";
+            else if (cur_use && !new_use) { g_zsw_addr = 0; g_zsw_n = 0; zkeep = "not 1920x1080 (the canvas cannot read it)"; }
             else if (cur_here || (ZP.ok && ZP.addr == Z.addr)) {
-                if (zsw_addr != z->base) { zsw_addr = z->base; zsw_n = 1u; } else zsw_n++;
-                if (zsw_n < 2u) zkeep = "the first complete scan that prefers it (two in a row replace a working target)";
+                if (g_zsw_addr != z->base || g_zsw_gen != zg_cur) { g_zsw_addr = z->base; g_zsw_gen = zg_cur; g_zsw_n = 1u; }
+                else g_zsw_n++;
+                if (g_zsw_n < 2u) zkeep = "the first complete scan that prefers it (two in a row replace a working target)";
             }
         } else if (!zfull && !new_use && ((ZP.ok && ZP.w == 1920u && ZP.h == 1080u) || (ZC.ok && ZC.w == 1920u && ZC.h == 1080u))) {
             zkeep = "not 1920x1080, seen in a partial or small scan";
@@ -3674,7 +3680,7 @@ static void probe_scan(void)
             __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
         } else {
         if (!same) {
-            zsw_addr = 0; zsw_n = 0;
+            g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
             uint32_t zg = z_write_begin();
             Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0;
             Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
@@ -4931,8 +4937,13 @@ static void searchmode_tick(uint64_t now)
         gv_mvfg_invalid();
 #endif
     }
-    if (cur && g_zfg && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !Z.seeded && Z.mem_addr == Z.addr && !Z.mem_good)
-        gv_zfg_invalid();
+    if (g_zfg) {
+        uint32_t zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+        if (!(zg & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !Z.seeded &&
+            __atomic_load_n(&Z.mem_addr, __ATOMIC_ACQUIRE) == Z.addr && !__atomic_load_n(&Z.mem_good, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) == zg)
+            gv_zfg_invalid();
+    }
     int want = !P.active && !g_mvw_retry_pend && (mv_confirmed_holding() || cam_confirmed_holding() || egomo_confirmed_holding());
     if (!want && cur && z_stale_now()) {   // DEPTHFIX-b: slow depth rescan (10 s, short walk), the vectors are kept
         __atomic_store_n(&g_search_slow, 1, __ATOMIC_RELEASE);
@@ -5190,8 +5201,9 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * (d.fmt == 1u ? 2u : 4u);
     if (!size || size > 0x4000000u) return 0;
     if (Z.mem_addr != a || ++Z.mem_frames >= 60u) {
-        Z.mem_good = mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ);
-        Z.mem_addr = a; Z.mem_frames = 0;
+        __atomic_store_n(&Z.mem_good, mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ), __ATOMIC_RELAXED);
+        __atomic_store_n(&Z.mem_addr, a, __ATOMIC_RELEASE);
+        Z.mem_frames = 0;
     }
     if (!Z.mem_good) {
         if (Z.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_UNREADABLE, __ATOMIC_ACQ_REL);   // gvcache: unseed
@@ -5778,6 +5790,7 @@ void gv_scan_only_start(void)
     memset(&P, 0, sizeof(P));
     S.st = ST_OFF;
     g_gvc_game_n = 0; g_sum_cmax = 0; g_sum_said = 0; g_scan_walk_us = 0;
+    g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
     g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_verdict_req = 0;
     taa_reset();
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
@@ -5840,6 +5853,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
         __atomic_store_n(&V.gen, vg + 1u, __ATOMIC_RELEASE);
     }
     memset(&ZC, 0, sizeof(ZC));
+    g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
     memset(&P, 0, sizeof(P));
     memset(&S, 0, sizeof(S));
     S.st = ST_OFF;
