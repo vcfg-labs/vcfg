@@ -344,9 +344,10 @@ def amdgcn_to_host_ir(ll_path: pathlib.Path, entry_name: str, sym_prefix: str) -
             local_syms.append(sym)
     lines = []
     for raw in ll.splitlines():
-        if raw.startswith((";", "target triple", "attributes #0", "!0 =", "declare ")):
+        if raw.startswith((";", "target triple", "attributes #0", "!", "declare ")):
             continue
         s = raw.replace("ptr addrspace(4)", "ptr").replace("ptr addrspace(3)", "ptr")
+        s = re.sub(r",\s*!llvm\.loop\s*!\d+", "", s)
         s = s.replace("@llvm.amdgcn.s.barrier", "@host_amdgcn_s_barrier")
         s = s.replace("@llvm.amdgcn.", "@host_amdgcn_")
         s = s.replace("internal addrspace(3) global", "internal global")
@@ -1221,10 +1222,10 @@ static const uint32_t egomo_vec_code[4]   = { 13, 14, 15, 16 };
 static const uint32_t egomo_ref_code[4]   = { 17, 18, 19, 20 };
 #define EGOMO_PYR_RSRC1   0x002C0105u
 #define EGOMO_PYR_RSRC2   0x00018184u
-#define EGOMO_BM_RSRC1    0x002C0185u
-#define EGOMO_BM_RSRC2    0x00080184u
+#define EGOMO_BM_RSRC1    0x002C0105u
+#define EGOMO_BM_RSRC2    0x000F0184u
 #define EGOMO_SOLVE_RSRC1 0x002C0145u
-#define EGOMO_SOLVE_RSRC2 0x000A0184u
+#define EGOMO_SOLVE_RSRC2 0x000C0184u
 #define EGOMO_VEC_RSRC1   0x002C0105u
 #define EGOMO_VEC_RSRC2   0x00000184u
 #define EGOMO_REF_RSRC1   0x002C0105u

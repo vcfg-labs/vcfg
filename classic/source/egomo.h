@@ -331,8 +331,8 @@ static inline double ego_irls_refine_R(const ego_pt_t *pts, int n, float *scratc
     double sx = fx * 960.0, sy = fy * 540.0;
     double lam_t = 0.02 * (double)rho_p90 * (double)rho_p90;
     double lam = 1e-3;
-    float rn2_b[128], ru_b[128], rv_b[128], ux_b[128], uy_b[128], iz_b[128];
-    if (n > 128) n = 128;
+    float rn2_b[200], ru_b[200], rv_b[200], ux_b[200], uy_b[200], iz_b[200];
+    if (n > 200) n = 200;
 
     for (int it = 0; it < iters; ++it) {
         double r0 = R[0], r1 = R[1], r2 = R[2], r3 = R[3], r4 = R[4], r5 = R[5], r6 = R[6], r7 = R[7], r8 = R[8];
@@ -361,7 +361,9 @@ static inline double ego_irls_refine_R(const ego_pt_t *pts, int n, float *scratc
         double sig = (ninl >= 8) ? (1.4826 * (double)ego_sqrtf(ego_kth_f(scratch, ninl, ninl >> 1))) : 6.0;
         if (sig < 0.75) sig = 0.75;
         if (sig > 12.0) sig = 12.0;
-        int huber = (it == 0);
+        /* Adaptive 2-Huber schedule: use 2nd Huber step when basin is still wide (sig > 1.5 px),
+           else enter redescending Tukey immediately so 15% moving foreground is zero-weighted across 3 Tukey steps! */
+        int huber = (it == 0) || (it == 1 && sig > 1.5);
         double kh = 2.0 * sig, kh2 = kh * kh, ct = 4.685 * sig, ct2 = ct * ct, inv_ct2 = 1.0 / ct2;
 
         double H[36] = {0}, g[6] = {0}, wsum = 0.0, cost0 = 0.0;
@@ -513,40 +515,40 @@ static inline double ego_irls_refine_R(const ego_pt_t *pts, int n, float *scratc
     return ego_eval_pose(pts, n, R, t_io, fx, fy, inl_out, NULL, 0.0f);
 }
 
-/* Closed-form exact 2-ray SO(3) orthonormal triad R = [q0, q1, q2] * [d0, d1, d2]^T (0 iterations) */
-static inline int ego_triad_2pt(const ego_pt_t *p0, const ego_pt_t *p1, float R[9])
+/* Closed-form exact 2-ray SO(3) orthonormal triad R = [q0, q1, q2] * [d0, d1, d2]^T (double precision, 0 iterations) */
+static inline int ego_triad_2pt(const ego_pt_t *p0, const ego_pt_t *p1, double R[9])
 {
-    float d0x = p0->rx, d0y = p0->ry;
-    float id0 = 1.0f / ego_sqrtf(d0x * d0x + d0y * d0y + 1.0f);
-    d0x *= id0; d0y *= id0; float d0z = id0;
+    double d0x = p0->rx, d0y = p0->ry;
+    double id0 = 1.0 / ego_sqrtd(d0x * d0x + d0y * d0y + 1.0);
+    d0x *= id0; d0y *= id0; double d0z = id0;
 
-    float b1x = p1->rx, b1y = p1->ry;
-    float d2x = d0y - d0z * b1y;
-    float d2y = d0z * b1x - d0x;
-    float d2z = d0x * b1y - d0y * b1x;
-    float n2d = d2x * d2x + d2y * d2y + d2z * d2z;
-    if (!(n2d > 1e-4f)) return 0;
-    float id2 = 1.0f / ego_sqrtf(n2d);
+    double b1x = p1->rx, b1y = p1->ry;
+    double d2x = d0y - d0z * b1y;
+    double d2y = d0z * b1x - d0x;
+    double d2z = d0x * b1y - d0y * b1x;
+    double n2d = d2x * d2x + d2y * d2y + d2z * d2z;
+    if (!(n2d > 1e-4)) return 0;
+    double id2 = 1.0 / ego_sqrtd(n2d);
     d2x *= id2; d2y *= id2; d2z *= id2;
-    float d1x = d2y * d0z - d2z * d0y;
-    float d1y = d2z * d0x - d2x * d0z;
-    float d1z = d2x * d0y - d2y * d0x;
+    double d1x = d2y * d0z - d2z * d0y;
+    double d1y = d2z * d0x - d2x * d0z;
+    double d1z = d2x * d0y - d2y * d0x;
 
-    float q0x = p0->qx, q0y = p0->qy;
-    float iq0 = 1.0f / ego_sqrtf(q0x * q0x + q0y * q0y + 1.0f);
-    q0x *= iq0; q0y *= iq0; float q0z = iq0;
+    double q0x = p0->qx, q0y = p0->qy;
+    double iq0 = 1.0 / ego_sqrtd(q0x * q0x + q0y * q0y + 1.0);
+    q0x *= iq0; q0y *= iq0; double q0z = iq0;
 
-    float a1x = p1->qx, a1y = p1->qy;
-    float q2x = q0y - q0z * a1y;
-    float q2y = q0z * a1x - q0x;
-    float q2z = q0x * a1y - q0y * a1x;
-    float n2q = q2x * q2x + q2y * q2y + q2z * q2z;
-    if (!(n2q > 1e-4f)) return 0;
-    float iq2 = 1.0f / ego_sqrtf(n2q);
+    double a1x = p1->qx, a1y = p1->qy;
+    double q2x = q0y - q0z * a1y;
+    double q2y = q0z * a1x - q0x;
+    double q2z = q0x * a1y - q0y * a1x;
+    double n2q = q2x * q2x + q2y * q2y + q2z * q2z;
+    if (!(n2q > 1e-4)) return 0;
+    double iq2 = 1.0 / ego_sqrtd(n2q);
     q2x *= iq2; q2y *= iq2; q2z *= iq2;
-    float q1x = q2y * q0z - q2z * q0y;
-    float q1y = q2z * q0x - q2x * q0z;
-    float q1z = q2x * q0y - q2y * q0x;
+    double q1x = q2y * q0z - q2z * q0y;
+    double q1y = q2z * q0x - q2x * q0z;
+    double q1z = q2x * q0y - q2y * q0x;
 
     R[0] = q0x * d0x + q1x * d1x + q2x * d2x;
     R[1] = q0x * d0y + q1x * d1y + q2x * d2y;
@@ -557,8 +559,8 @@ static inline int ego_triad_2pt(const ego_pt_t *p0, const ego_pt_t *p1, float R[
     R[6] = q0z * d0x + q1z * d1x + q2z * d2x;
     R[7] = q0z * d0y + q1z * d1y + q2z * d2y;
     R[8] = q0z * d0z + q1z * d1z + q2z * d2z;
-    float tr = R[0] + R[4] + R[8];
-    return (R[8] > 0.72f && tr > 2.2f);
+    double tr = R[0] + R[4] + R[8];
+    return (R[8] > 0.72 && tr > 2.2);
 }
 
 /* CPU RANSAC + Huber/Tukey IRLS pose fit on up to 3600 coarse blocks (< 0.8 ms on PS4 Jaguar -O0).
@@ -575,73 +577,54 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     if (score_out) *score_out = 1.0;
     if (!(fx > 0.1f && fy > 0.1f)) return 0;
 
-    /* Stride-6 pre-count across 3600 blocks (600 samples vs 3600) */
+    /* Single fast integer pass over 3600 blocks collects all valid block indices, then takes <= 200 evenly spaced points */
+    uint16_t vidx[EGO_N];
     uint32_t n_val = 0u, n_mov = 0u;
-    for (uint32_t idx = 0; idx < EGO_N; idx += 6u) {
+    for (uint32_t idx = 0; idx < EGO_N; ++idx) {
         float w = samp[idx].w;
-        if (w > 0.5f) ++n_val;
-        if (w > 1.02f) ++n_mov;
-    }
-    if (n_val < 3u) {
-        n_val = n_mov = 0u;
-        for (uint32_t idx = 0; idx < EGO_N; ++idx) {
-            float w = samp[idx].w;
-            if (w > 0.5f) ++n_val;
+        if (w > 0.5f) {
+            vidx[n_val++] = (uint16_t)idx;
             if (w > 1.02f) ++n_mov;
         }
+    }
+    if (n_val < 16u) return 0;
+    int filter_mov = (n_mov >= 32u && (n_mov << 2) >= n_val);
+    if (filter_mov) {
+        uint32_t nw_v = 0u;
+        for (uint32_t k = 0; k < n_val; ++k) {
+            uint32_t idx = vidx[k];
+            if (samp[idx].w > 1.006f) vidx[nw_v++] = (uint16_t)idx;
+        }
+        n_val = nw_v;
         if (n_val < 16u) return 0;
     }
-    float wmin = (n_mov >= ((n_val > 600u) ? 32u : 6u) && (n_mov << 2) >= n_val) ? 1.006f : 0.0f;
 
-    /* Spatially uniform 96-strip collection (at most 96 points across 80x45 screen, 0 per-point divisions) */
     float inv_fx = 1.0f / fx, inv_fy = 1.0f / fy;
+    uint32_t target_n = (n_val > 200u) ? 200u : n_val;
     int n = 0, npos = 0;
-    for (uint32_t st = 0u; st < 96u; ++st) {
-        uint32_t base = (st * EGO_N) / 96u;
-        uint32_t end  = ((st + 1u) * EGO_N) / 96u;
-        for (uint32_t idx = base; idx < end; ++idx) {
-            if (!(samp[idx].w > wmin)) continue;
-            float u = samp[idx].u, v = samp[idx].v, r = samp[idx].rho;
-            if (!(u > -600.0f && u < 600.0f && v > -600.0f && v < 600.0f && r >= 0.0f && r < 10.0f)) continue;
-            uint32_t iy = idx / EGO_BW, ix = idx - iy * EGO_BW;
-            float px = (float)ix * 24.0f + 12.0f;
-            float py = (float)iy * 24.0f + 12.0f;
-            float xn = px * (2.0f / 1920.0f) - 1.0f;
-            float yn = 1.0f - py * (2.0f / 1080.0f);
-            float xan = (px + u) * (2.0f / 1920.0f) - 1.0f;
-            float yan = 1.0f - (py + v) * (2.0f / 1080.0f);
-            pts[n].rx = xn * inv_fx;
-            pts[n].ry = yn * inv_fy;
-            pts[n].qx = xan * inv_fx;
-            pts[n].qy = yan * inv_fy;
-            pts[n].u = u;
-            pts[n].v = v;
-            pts[n].rho = r;
-            pts[n].mag = ego_sqrtf(u * u + v * v);
-            if (r > 1e-7f) scratch_f[npos++] = r;
-            ++n;
-            break;
-        }
+    for (uint32_t k = 0; k < target_n; ++k) {
+        uint32_t idx = vidx[(k * n_val) / target_n];
+        float u = samp[idx].u, v = samp[idx].v, r = samp[idx].rho;
+        if (!(u > -600.0f && u < 600.0f && v > -600.0f && v < 600.0f && r >= 0.0f && r < 10.0f)) continue;
+        uint32_t iy = idx / EGO_BW, ix = idx - iy * EGO_BW;
+        float px = (float)ix * 24.0f + 12.0f;
+        float py = (float)iy * 24.0f + 12.0f;
+        float xn = px * (2.0f / 1920.0f) - 1.0f;
+        float yn = 1.0f - py * (2.0f / 1080.0f);
+        float xan = (px + u) * (2.0f / 1920.0f) - 1.0f;
+        float yan = 1.0f - (py + v) * (2.0f / 1080.0f);
+        pts[n].rx = xn * inv_fx;
+        pts[n].ry = yn * inv_fy;
+        pts[n].qx = xan * inv_fx;
+        pts[n].qy = yan * inv_fy;
+        pts[n].u = u;
+        pts[n].v = v;
+        pts[n].rho = r;
+        pts[n].mag = ego_sqrtf(u * u + v * v);
+        if (r > 1e-7f) scratch_f[npos++] = r;
+        ++n;
     }
-    if (n < 16) {
-        n = npos = 0;
-        for (uint32_t idx = 0; idx < EGO_N && n < 96; ++idx) {
-            if (!(samp[idx].w > wmin)) continue;
-            float u = samp[idx].u, v = samp[idx].v, r = samp[idx].rho;
-            if (!(u > -600.0f && u < 600.0f && v > -600.0f && v < 600.0f && r >= 0.0f && r < 10.0f)) continue;
-            uint32_t iy = idx / EGO_BW, ix = idx - iy * EGO_BW;
-            float px = (float)ix * 24.0f + 12.0f, py = (float)iy * 24.0f + 12.0f;
-            pts[n].rx = (px * (2.0f / 1920.0f) - 1.0f) * inv_fx;
-            pts[n].ry = (1.0f - py * (2.0f / 1080.0f)) * inv_fy;
-            pts[n].qx = ((px + u) * (2.0f / 1920.0f) - 1.0f) * inv_fx;
-            pts[n].qy = (1.0f - (py + v) * (2.0f / 1080.0f)) * inv_fy;
-            pts[n].u = u; pts[n].v = v; pts[n].rho = r;
-            pts[n].mag = ego_sqrtf(u * u + v * v);
-            if (r > 1e-7f) scratch_f[npos++] = r;
-            ++n;
-        }
-        if (n < 16) return 0;
-    }
+    if (n < 16) return 0;
 
     float rho_scale = (npos >= 8) ? ego_kth_f(scratch_f, npos, (npos * 3) >> 2) : 1.0f;
     if (rho_scale < 1e-6f) rho_scale = 1e-6f;
@@ -654,9 +637,9 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     float rho_p90 = ego_kth_f(scratch_f, n, (n * 9) / 10);
     if (rho_p90 < 1e-4f) rho_p90 = 1e-4f;
 
-    /* Precompute RANSAC inverse squared tolerance on the <= 48 scoring subset (0 sqrt/div inside RANSAC loops) */
-    int stride = (n > 48) ? 2 : 1;
-    float itl2_s[96];
+    /* Precompute RANSAC inverse squared tolerance on the <= 64 scoring subset (0 sqrt/div inside RANSAC loops) */
+    int stride = (n > 128) ? 3 : ((n > 64) ? 2 : 1);
+    float itl2_s[200];
     int n_sc = 0;
     for (int i = 0; i < n; i += stride) {
         float tl = 2.5f + 0.08f * pts[i].mag;
@@ -667,47 +650,50 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     uint32_t rng = 0x9E3779B9u ^ (uint32_t)n;
     float sxf = fx * 960.0f, syf = fy * 540.0f;
 
-    /* ---- 3-DoF RANSAC (28 closed-form 2-point SO(3) triad hypotheses + identity) ---- */
+    /* ---- 3-DoF RANSAC (64 closed-form 2-point SO(3) triad hypotheses + identity) ---- */
     double R3[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
     float best3_sc = 1e9f;
-    for (int h = 0; h <= 28; ++h) {
-        float Rh[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    for (int h = 0; h <= 64; ++h) {
+        double Rhd[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
         if (h > 0) {
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
             int i0 = (int)(rng % (uint32_t)n);
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
             int i1 = (int)(rng % (uint32_t)(n - 1));
             if (i1 >= i0) ++i1;
-            if (!ego_triad_2pt(&pts[i0], &pts[i1], Rh)) continue;
+            if (!ego_triad_2pt(&pts[i0], &pts[i1], Rhd)) continue;
         }
+        float r0 = (float)Rhd[0], r1 = (float)Rhd[1], r2 = (float)Rhd[2];
+        float r3 = (float)Rhd[3], r4 = (float)Rhd[4], r5 = (float)Rhd[5];
+        float r6 = (float)Rhd[6], r7 = (float)Rhd[7], r8 = (float)Rhd[8];
         float sc = 0.0f;
         for (int i = 0; i < n; i += stride) {
             float rx = pts[i].rx, ry = pts[i].ry;
-            float P2 = Rh[6] * rx + Rh[7] * ry + Rh[8];
+            float P2 = r6 * rx + r7 * ry + r8;
             if (!(P2 > 1e-3f)) { sc += 1.0f; continue; }
             float invz = 1.0f / P2;
-            float du = pts[i].u - ((Rh[0] * rx + Rh[1] * ry + Rh[2]) * invz - rx) * sxf;
-            float dv = pts[i].v + ((Rh[3] * rx + Rh[4] * ry + Rh[5]) * invz - ry) * syf;
+            float du = pts[i].u - ((r0 * rx + r1 * ry + r2) * invz - rx) * sxf;
+            float dv = pts[i].v + ((r3 * rx + r4 * ry + r5) * invz - ry) * syf;
             float q = (du * du + dv * dv) * itl2_s[i];
             sc += (q < 1.0f) ? q : 1.0f;
         }
         sc *= inv_nsc;
         if (sc < best3_sc) {
             best3_sc = sc;
-            for (int c = 0; c < 9; ++c) R3[c] = (double)Rh[c];
+            for (int c = 0; c < 9; ++c) R3[c] = Rhd[c];
         }
     }
 
     double t3z[3] = {0}, inl3 = 0.0;
-    double sc3 = (best3_sc < 1e8f) ? ego_irls_refine_R(pts, n, scratch_f, R3, t3z, 3, (double)fx, (double)fy, rho_p90, 3, &inl3) : 1e9;
+    double sc3 = (best3_sc < 1e8f) ? ego_irls_refine_R(pts, n, scratch_f, R3, t3z, 3, (double)fx, (double)fy, rho_p90, 4, &inl3) : 1e9;
 
-    /* ---- 6-DoF RANSAC (32 minimal 4-point DLT hypotheses, symmetric upper-triangle build) ---- */
+    /* ---- 6-DoF RANSAC (64 minimal 4-point DLT hypotheses, symmetric upper-triangle build) ---- */
     double best6_R[9], best6_t[3] = {0};
     for (int c = 0; c < 9; ++c) best6_R[c] = R3[c];
     float best6_dlt_sc = 1e9f;
     double reg_t = 1e-6 * (double)rho_p90 * (double)rho_p90;
 
-    /* Score the 3-DoF winner under the exact same RANSAC metric to pick the single best 6-DoF seed */
+    /* Score the 3-DoF winner under the exact same RANSAC metric */
     float sc3_ransac = 0.0f;
     for (int i = 0; i < n; i += stride) {
         float rx = pts[i].rx, ry = pts[i].ry;
@@ -721,7 +707,7 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
     }
     sc3_ransac *= inv_nsc;
 
-    for (int h = 0; h < 32; ++h) {
+    for (int h = 0; h < 64; ++h) {
         double AtA[36] = {0}, Aty[6] = {0};
         AtA[0] = AtA[7] = AtA[14] = 1e-9;
         AtA[21] = AtA[28] = AtA[35] = reg_t;
@@ -789,21 +775,32 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
         }
     }
 
+    /* Refine R3 in 6-DoF AND (when competitive) refine best6_R in 6-DoF, keeping the better refined 6-DoF pose */
     double R6[9], t6[3] = {0}, inl6 = 0.0;
-    if (best6_dlt_sc < sc3_ransac) {
-        for (int c = 0; c < 9; ++c) R6[c] = best6_R[c];
-        t6[0] = best6_t[0]; t6[1] = best6_t[1]; t6[2] = best6_t[2];
-    } else {
-        for (int c = 0; c < 9; ++c) R6[c] = R3[c];
-    }
-    double sc6 = (sc3 < 1e8 || best6_dlt_sc < 1e8f)
-                 ? ego_irls_refine_R(pts, n, scratch_f, R6, t6, 6, (double)fx, (double)fy, rho_p90, 3, &inl6)
+    for (int c = 0; c < 9; ++c) R6[c] = R3[c];
+    double sc6 = (sc3 < 1e8)
+                 ? ego_irls_refine_R(pts, n, scratch_f, R6, t6, 6, (double)fx, (double)fy, rho_p90, 4, &inl6)
                  : 1e9;
+    if (best6_dlt_sc < sc3_ransac * 1.15f) {
+        double R6b[9], t6b[3] = { best6_t[0], best6_t[1], best6_t[2] }, inl6b = 0.0;
+        for (int c = 0; c < 9; ++c) R6b[c] = best6_R[c];
+        double sc6b = ego_irls_refine_R(pts, n, scratch_f, R6b, t6b, 6, (double)fx, (double)fy, rho_p90, 4, &inl6b);
+        if (sc6b < sc6) {
+            double mpzb = 1.0;
+            (void)ego_eval_pose(pts, n, R6b, t6b, (double)fx, (double)fy, NULL, &mpzb, rho_p80);
+            if (mpzb > 0.1 && (R6b[0] + R6b[4] + R6b[8]) > 2.30) {
+                for (int c = 0; c < 9; ++c) R6[c] = R6b[c];
+                t6[0] = t6b[0]; t6[1] = t6b[1]; t6[2] = t6b[2];
+                sc6 = sc6b; inl6 = inl6b;
+            }
+        }
+    }
 
     double min_pz = 1.0;
     (void)ego_eval_pose(pts, n, R6, t6, (double)fx, (double)fy, NULL, &min_pz, rho_p80);
     double tr6 = R6[0] + R6[4] + R6[8];
-    int use6 = (sc6 < sc3 - 0.001) && (min_pz > 0.1) && (tr6 > 2.30);
+    /* Complexity guard matching egomo_solve.ll (0.002 avoids 3-DoF + noise overfitting without blocking small translations) */
+    int use6 = (sc6 < sc3 - 0.002) && (min_pz > 0.1) && (tr6 > 2.30);
 
     const double *Rf = use6 ? R6 : R3;
     for (int i = 0; i < 9; ++i) out->R[i] = (float)Rf[i];
