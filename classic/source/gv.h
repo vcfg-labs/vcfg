@@ -70,7 +70,10 @@ void gv_zfg_good(void);
 // gmv_splat_w; 0 = standard target (gmv_splat, scale). Without the flag or with its 'diag' token (log only):
 // gv_wide_on 0, gv_mvfg_wide 0, drop limit 3.
 #define GV_HAS_WIDE 1
+#define GV_HAS_WIDE_POSSIBLE 1
 int  gv_wide_on(void);
+int  gv_wide_possible(void);
+void gv_wide_code_ready(int ready);
 int  gv_mvfg_wide(float dec[4]);
 uint32_t gv_mvfg_drop_limit(void);
 int  gv_mvfg_check_wide(const float *st);

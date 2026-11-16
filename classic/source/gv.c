@@ -648,6 +648,7 @@ static int g_mvfg_only_banned = 0;   // the last mvfg_pick found candidates, all
 // the log-only meaning of 147eb9b (the frame generator does not take wide targets).
 static int g_gvwide = 0;      // listed in gv_wide (or searched by default): the GVW log (also with 'diag')
 static int g_gvwide_fg = 0;   // listed without 'diag': the wide gate takes targets for the frame
+static volatile int g_gvwide_code_ok = -1;  // -1 before canvas_setup, 1 gmv_splat_w staged, 0 code slot empty (no runtime rewrite)
 static gvw_cfg_t g_gvwc;
 // the game's motion vectors are searched for this title (gvprod): listed in gv_wide (also with 'diag'), or listed in mv_fg
 // without an mv= pin of its own (the default search, as if listed in gv_wide without tokens). Only these titles get the
@@ -3486,20 +3487,26 @@ static void probe_scan(void)
                 if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && !pin_seen && !g_gvwide_fg &&
                     g_pin_absent_scans >= GVS_PIN_ABSENT_MAX) {
                     uint64_t p0 = g_mv_pin[0];
+                    int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
                     g_mv_npin = 0; g_mv_pin_hint = 0; g_pin_absent_scans = 0;
-                    lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): falling back to gv_wide\n",
-                       (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
-                    memset(&g_gvwc, 0, sizeof(g_gvwc));
-                    mvw_profile_load();
-                    g_gvwide = 1;
-                    g_gvwide_fg = 1;
+                    if (wcode) {
+                        lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): falling back to gv_wide\n",
+                           (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
+                        memset(&g_gvwc, 0, sizeof(g_gvwc));
+                        mvw_profile_load();
+                        g_gvwide = 1;
+                        g_gvwide_fg = 1;
+                    } else {
+                        lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): gmv_splat_w code slot not staged, falling back to standard search without gv_wide\n",
+                           (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
+                    }
                     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
                     g_mvsearch = 1;
                     if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
                     pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
                     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
                     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
-                    mvw_scan_log(f);
+                    if (g_gvwide) mvw_scan_log(f);
                     mvfg_pick();
                 } else {
                     lg("GVM mv= pin %010llx not active after scan %u (%s, %u draws, dw %u, pin_seen %d, 16_16 cands %d)\n",
@@ -5360,21 +5367,25 @@ static void gvs_tick(uint64_t now)
         }
         if (why && !g_mvsearch && g_mvfg && g_mv_npin > 0 && !g_mv_pin_hint) {
             uint64_t p0 = g_mv_pin[0];
-            g_mv_npin = 0; g_mv_pin_hint = 0;
+            int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
+            g_mv_npin = 0; g_mv_pin_hint = 0; g_pin_absent_scans = 0;
             g_scan_act_us = 0; g_scan_cpu_us = 0; g_scan_t_status = 0;
             g_walk_stuck_boost = 0; g_walk_stuck_ev = 0;
-            memset(&g_gvwc, 0, sizeof(g_gvwc));
-            mvw_profile_load();
-            g_gvwide = 1; g_gvwide_fg = 1;
+            if (wcode) {
+                memset(&g_gvwc, 0, sizeof(g_gvwc));
+                mvw_profile_load();
+                g_gvwide = 1; g_gvwide_fg = 1;
+            }
             while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
             g_mvsearch = 1;
             if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
             pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
             __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
             P.empty = 0; P.t_scan = 0;
-            lg("GVM pinned velocity %010llx not found within bound (%s): pin invalidated for this session, falling back to normal search\n",
-               (unsigned long long)p0, why);
-            gvw_note("PIN %010llx invalid for this session (%s): normal search\n", (unsigned long long)p0, why);
+            lg("GVM pinned velocity %010llx not found within bound (%s): pin invalidated for this session, falling back to %s\n",
+               (unsigned long long)p0, why, wcode ? "normal search" : "standard search without gv_wide (code slot empty)");
+            gvw_note("PIN %010llx invalid for this session (%s): %s\n", (unsigned long long)p0, why,
+                     wcode ? "normal search" : "standard search without gv_wide");
             if (g_mvc_n > 0) {
                 for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
                 mvfg_pick();
@@ -5505,6 +5516,8 @@ void gv_mvfg_invalid(void)
 
 // gv_wide (canvas): the decode of the target the last gv_mvfg_target returned, 1 = a wide target (gmv_splat_w)
 int gv_wide_on(void) { return g_gvwide_fg; }
+int gv_wide_possible(void) { return g_gvwide_fg || (g_mvfg && g_mv_npin > 0 && !g_mv_pin_hint && !g_gvwc.diag); }
+void gv_wide_code_ready(int ready) { __atomic_store_n(&g_gvwide_code_ok, ready < 0 ? -1 : (ready ? 1 : 0), __ATOMIC_RELEASE); }
 int gv_mvfg_wide(float dec[4])
 {
     if (!g_gvwide_fg || !g_mvw_cur) return 0;
@@ -5636,7 +5649,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_probe_diag = 0; g_mv = 0; g_pd_split = 0;
     g_mvfg = 0; g_zfg = 0; g_zfg_cam = 0; g_egomo = 0; g_egomo_conf = 0;
     g_mv_npin = 0; g_mv_pin_hint = 0;
-    g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0; g_gvscan = 0; g_scan_mbs = 1;
+    g_gvwide = 0; g_gvwide_fg = 0; g_gvwide_code_ok = -1; g_mvsearch = 0; g_gvscan = 0; g_scan_mbs = 1;
     g_gv_alloc = NULL;
     if (g_pd_mem < 0) g_pd_mem = 0;
     g_scan_state = 0; g_scan_done = 0; g_scan_blocked = 0; g_probe_idle = 0;

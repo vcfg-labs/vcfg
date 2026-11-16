@@ -708,6 +708,7 @@ static int cv_c2_shadow_build(void)
 #if defined(GV_HAS_WIDE) && defined(CV_W_COUNT)
 #define CV_WIDE 1
 static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, cv_mv_zrun;
+static uint32_t cv_passw_staged, cv_passw_flex_staged, cv_passw_warned;
 static uint64_t cv_mv_paddr, cv_mv_drop_addr;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
@@ -998,7 +999,18 @@ static void canvas_invalidate(void)
 static void canvas_forget_pool(void)
 {
     __atomic_store_n(&cv_initialized_pool, NULL, __ATOMIC_RELEASE);
-    if (!g_cv_flex) cv_initialized_flex = NULL;
+    if (!g_cv_flex) {
+        cv_initialized_flex = NULL;
+#if CV_WIDE
+        cv_passw_flex_staged = 0u;
+#endif
+    }
+#if CV_WIDE
+    cv_passw_staged = 0u;
+#if defined(GV_HAS_WIDE_POSSIBLE)
+    gv_wide_code_ready(-1);
+#endif
+#endif
 #if CV_C2
     if (!(g_cv_np_staged & CV_NP_WEIGHTS) && !(g_cv_lite && g_cv_lite < 3 && g_cv_flex && cv_initialized_flex == g_cv_flex)) {
         __atomic_store_n(&cv_c2_r1_ok, 0u, __ATOMIC_RELEASE);
@@ -1437,18 +1449,35 @@ static int canvas_setup(void)
 #endif
         }
 #if CV_WIDE
+        uint32_t wst = 0u;
         if (gv_wide_on()
+#if defined(GV_HAS_WIDE_POSSIBLE)
+            || gv_wide_possible()   /* pinned mv_fg: stage gmv_splat_w upfront in case pin falls back to gv_wide */
+#endif
 #if CV_CAMMV
             || gv_cam_mv_on()   /* cam_mv: the camera target is read by gmv_splat_w */
 #endif
 #if CV_EGOMO
             || gv_egomo_on()    /* egomo: the 480x270 ego-motion target is read by gmv_splat_w */
 #endif
-            )   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
+            ) {   /* gmv_splat_w: right after the main code, inside its 64 KB rounding (every layout) */
             for (uint32_t i = 0; i < CV_W_COUNT; ++i)
                 memcpy(cv_ptr(CV_CODE_OFFSET) + cv_passw[i].offset, cv_passw[i].code, cv_passw[i].bytes);
+            wst = 1u;
+        }
+        cv_passw_staged = wst;
+        if (g_cv_lite && g_cv_lite < 3) cv_passw_flex_staged = wst;
 #endif
         }
+#if CV_WIDE
+        else {
+            cv_passw_staged = (g_cv_np_staged & CV_NP_CODE) ? 1u : cv_passw_flex_staged;
+        }
+        cv_passw_warned = 0u;
+#if defined(GV_HAS_WIDE_POSSIBLE)
+        gv_wide_code_ready((int)cv_passw_staged);
+#endif
+#endif
         if (g_cv_lite && g_cv_lite < 3) cv_initialized_flex = g_cv_flex;
         CV_SFENCE();
         __atomic_store_n(&cv_initialized_pool, g_work, __ATOMIC_RELEASE);
@@ -2102,15 +2131,31 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     __atomic_store_n(&cv_mvg_mvmode, mvmode, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_mvg_vtgt, (uint32_t)vtgt, __ATOMIC_RELAXED);
     __atomic_add_fetch(&cv_mvg_seq, 1u, __ATOMIC_RELEASE);
-    if (mvmode) {
 #if CV_WIDE
-        {   /* gv_wide target: the decode for gmv_splat_w (flow = a * raw + b per axis) */
-            float wd[4];
-            if (cammode || egomode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }   /* cam_mv / egomo: v = 1 * raw + 0 */
-            else cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
-            if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
-        }
+    if (mvmode) {
+        float wd[4];
+        if (cammode || egomode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }   /* cam_mv / egomo: v = 1 * raw + 0 */
+        else cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
+        if (cv_mv_wide && !cv_passw_staged) {
+            if (!cv_passw_warned) {
+                cv_passw_warned = 1u;
+                lg("CANVAS: gmv_splat_w code slot was not staged at startup: refusing wide dispatch (own flow)\n");
+            }
+            cv_mv_wide = 0u; mvmode = 0u; vtgt = 0; shadow = 0;
+#if CV_CAMMV
+            cammode = 0;
 #endif
+#if CV_EGOMO
+            egomode = 0;
+#endif
+            __atomic_store_n(&cv_mvg_shadow, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&cv_mvg_mvmode, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&cv_mvg_vtgt, 0u, __ATOMIC_RELAXED);
+        }
+        if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
+    }
+#endif
+    if (mvmode) {
         gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
         gf[3] = g_hud_packed;   /* gmv_gather: v2.36 hud file rectangle / circle (8 px units), 0 = none */
 #ifdef CV_GFLAGS2
