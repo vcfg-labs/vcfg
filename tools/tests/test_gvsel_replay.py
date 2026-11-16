@@ -749,7 +749,7 @@ static void run_cusa08519_replay(void) {{
 
     g_mvfg_txt = "{c85['pin_line'].strip()}\\n";
     reset_runtime("{c85['title']}", "{c85['ver']}", NULL, NULL, NULL);
-    ASSERT(g_mvfg == 1 && g_zfg == 1 && g_gvwide == 0 && g_mvsearch == 1);
+    ASSERT(g_mvfg == 1 && g_zfg == 1 && g_gvwide == 0 && g_mvsearch == 0 && gv_resumable_walk() == 1);
 
     // Simulate 30 fps frame cadence (33.3 ms -> 5 ms piece budget) + clock step so piece 1 aborts inside shadow IBs!
     g_flip_dt_us = 33333u;
