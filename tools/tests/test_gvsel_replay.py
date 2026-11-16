@@ -561,6 +561,59 @@ static void step_physical_frame(int moving, int local_flicker_only, uint64_t com
     gvc_tick(sim_now);
 }}
 
+/* Moving-without-evidence shadow frame (36-draw scene / video / overlay where velocity target stays 0):
+   mode 1: 48 moving cells with coherent own flow (trips subpx@15*ev_mul, zrun@45*ev_mul, quiet@120*ev_mul)
+   mode 2: 48 changing cells without coherent own flow (trips zrun@45*ev_mul and quiet@120*ev_mul, not subpx)
+   mode 3: 24 moderately moving cells (e0=0.035, <40 cells >0.05: trips quiet@120*ev_mul only) */
+static void step_noev_frame(int mode, uint32_t fidx)
+{{
+    fill_plausible_depth();
+    uint32_t *dcb_out = 0;
+    uint32_t n = canvas_build(&dcb_out, B_ADDR, MID_ADDR, 1920u, 8u, seq % 4u, seq, 33333u, 1u, 1, 15u, tail);
+    ASSERT(n > 0u);
+
+    uint8_t *page = ctl + cv_pending_slot * CV_SLOT_BYTES;
+    volatile uint64_t *ts = (volatile uint64_t *)(page + CV_STAMPS);
+    uint64_t base_t = 1000000ull * seq;
+    for (unsigned i = 0; i <= CV_COUNT; ++i) ts[i] = base_t + 100u * i;
+    ts[CV_COUNT + 1u] = ts[CV_WAIT_PASS] + 10u;
+
+    float *st = (float *)(work + CV_GMV_STATS_OFFSET);
+    float fx_v = 4.5f + (float)(fidx % 5u) * 0.4f;
+    float fy_v = -2.8f;
+    unsigned nmov = (mode == 3) ? 24u : 48u;
+    float e0_mov = (mode == 3) ? 0.035f : 0.12f;
+    float eown_mov = (mode == 1) ? 0.025f : e0_mov;
+
+    for (unsigned j = 0; j < 64u; ++j) {{
+        int mv = j < nmov;
+        float e0 = mv ? e0_mov : 0.004f;
+        st[4u * j + 0u] = e0;
+        st[4u * j + 1u] = e0;
+        st[4u * j + 2u] = 0.f;   /* bound velocity buffer not written: decoded magnitude 0 */
+        st[4u * j + 3u] = 0.5f;
+        st[256u + 4u * j + 0u] = mv ? fx_v : 0.f;
+        st[256u + 4u * j + 1u] = mv ? fy_v : 0.f;
+        st[256u + 4u * j + 2u] = 0.f;
+        st[256u + 4u * j + 3u] = 0.f;
+        st[512u + 4u * j + 0u] = mv ? eown_mov : 0.003f;
+        st[512u + 4u * j + 1u] = 0.f;
+        st[512u + 4u * j + 2u] = 0.f;
+        st[512u + 4u * j + 3u] = 0.f;
+    }}
+
+    *(float *)(work + CV_RESET_OFFSET) = 0.f;
+    *((float *)(work + CV_RESET_OFFSET) + 2) = 0.08f;
+    *cv_label = seq;
+    canvas_harvest();
+    seq++;
+
+    if (g_mvinv_req) mvinv_tick();
+    if (g_gvwide_fg && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
+    if (g_gvwide_fg) gvf_tick();
+    gvc_tick(sim_now);
+}}
+
 int main(void)
 {{
     tail[0] = PKT3(0x10, 63, 0);
@@ -726,6 +779,57 @@ int main(void)
     ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && !cv_mv_off);
     printf("6 ban recovery (2b): all-banned gvcache + vfails 2 cleared on scan; in-session all-banned retried after 60 s real motion -> confirmed at +%llu frames\\n",
            (unsigned long long)retry_conf);
+
+    /* =========================================================================
+       8. scan2 review (b) evkeep:
+          - With 0 good checks (cv_mv_wgood == 0, ev_mul == 1): 60 frames of "moving without evidence"
+            fail as before (subpx drops at frame 15, zrun drops at frame 45, quiet drops at frame 120).
+          - With 9 good checks (cv_mv_wgood == 9 >= 3, ev_mul == 8): 60 frames of "moving without evidence"
+            (both subpx+zrun and zrun-only, plus 150 quiet frames) do NOT drop the decode, and resuming
+            normal motion confirms the decode at 30 good checks.
+       ========================================================================= */
+    for (int mode = 1; mode <= 3; ++mode) {{
+        uint32_t nframes = (mode == 3) ? 120u : 60u;
+        uint32_t want_drop = (mode == 1) ? 15u : (mode == 2 ? 45u : 120u);
+
+        /* 0 good checks -> drops at want_drop (<= 60 for subpx & zrun, 120 for quiet) */
+        fs_reset();
+        reset_full_session("{b7['title']}", "{b7['ver']}");
+        gvc_tick(sim_now);
+        feed_b7_scans();
+        ASSERT(V.ok && V.wide && V.addr == B8_COMP && cv_mv_wgood == 0u && V.lost == 0u);
+        uint32_t drop_at = 0u;
+        for (uint32_t f = 1u; f <= nframes + 2u; ++f) {{
+            sim_now += 33333ull;
+            step_noev_frame(mode, f);
+            if (V.lost > 0u) {{ drop_at = f; break; }}
+        }}
+        ASSERT(drop_at == want_drop && V.lost == 1u);
+
+        /* 9 good checks on '-ndc' -> survives 60 frames (150 frames for quiet) with 0 drops, then confirms! */
+        fs_reset();
+        reset_full_session("{b7['title']}", "{b7['ver']}");
+        gvc_tick(sim_now);
+        feed_b7_scans();
+        for (uint32_t f = 0u; f < 40u && !(V.ok && !strcmp(V.dec.name, "-ndc") && cv_mv_wgood == 9u); ++f) {{
+            sim_now += 33333ull;
+            step_physical_frame(1, 0, B8_COMP, 7000u + f);
+        }}
+        ASSERT(V.ok && V.wide && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && cv_mv_wgood == 9u);
+        uint32_t lost0 = V.lost, gen0 = V.gen;
+        uint32_t survive_n = (mode == 3) ? 150u : 60u;
+        for (uint32_t f = 0u; f < survive_n; ++f) {{
+            sim_now += 33333ull;
+            step_noev_frame(mode, 7100u + f);
+        }}
+        ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && V.gen == gen0 && V.lost == lost0 && cv_mv_wgood == 9u);
+        for (uint32_t f = 0u; f < 30u && !GC.vconf; ++f) {{
+            sim_now += 33333ull;
+            step_physical_frame(1, 0, B8_COMP, 7300u + f);
+        }}
+        ASSERT(GC.vconf == 1 && V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc"));
+    }}
+    printf("8 evkeep (b): 0 good drops at 15/45/120 frames; 9 good survives 60 subpx/zrun & 150 quiet frames -> confirms '-ndc'\\n");
     return 0;
 }}
 """
@@ -760,8 +864,19 @@ def build_cusa08519_walk_c(traces: dict) -> str:
         "if (a >= 0x08a0000000ull && a < 0x08e0000000ull) { *out_s = a & ~0xFFFFull; *out_e = (a & ~0xFFFFull) + 0x2000000ull; *out_direct = 1; return 1; }\n    if (a >= 0x0700000000ull && a < 0x0701000000ull) {",
     )
     hook = 'fs_set(GV_DIR "/profile", "*\\n");'
-    pre = pre.replace(hook, hook + '\n    if (g_mvfg_txt) fs_set(GV_DIR "/mv_fg", g_mvfg_txt);\n    g_mvfg_txt = NULL;')
-    pre = pre.replace("static void reset_runtime(", "static const char *g_mvfg_txt = NULL;\nstatic void reset_runtime(", 1)
+    pre = pre.replace(
+        hook,
+        hook
+        + '\n    if (g_mvfg_txt) fs_set(GV_DIR "/mv_fg", g_mvfg_txt);'
+        + '\n    if (g_depthfg_txt) fs_set(GV_DIR "/depth_fg", g_depthfg_txt);'
+        + '\n    if (g_depthprobe_txt) fs_set(GV_DIR "/depth_probe", g_depthprobe_txt);'
+        + '\n    g_mvfg_txt = NULL; g_depthfg_txt = NULL; g_depthprobe_txt = NULL;',
+    )
+    pre = pre.replace(
+        "static void reset_runtime(",
+        "static const char *g_mvfg_txt = NULL, *g_depthfg_txt = NULL, *g_depthprobe_txt = NULL;\nstatic void reset_runtime(",
+        1,
+    )
 
     body = f"""
 static void run_cusa08519_replay(void) {{
@@ -883,38 +998,474 @@ static void run_cusa08519_replay(void) {{
     free(dcb);
 }}
 
+static void emit_depth_wh(uint32_t *dcb, uint32_t *n, uint64_t zva, uint32_t w, uint32_t h) {{
+    uint32_t ah = (h + 7u) & ~7u;
+    emit_ctx(dcb, n, CTX_DB_Z_INFO, 3u | (2u << 20));
+    emit_ctx(dcb, n, CTX_DB_Z_READ_BASE, (uint32_t)(zva >> 8));
+    emit_ctx(dcb, n, CTX_DB_Z_WRITE_BASE, (uint32_t)(zva >> 8));
+    emit_ctx(dcb, n, CTX_DB_DEPTH_SIZE, ((w / 8u - 1u) & 0x7FFu) | (((ah / 8u) - 1u) << 11));
+    emit_ctx(dcb, n, CTX_DB_DEPTH_SIZE + 1u, (w * ah) / 64u - 1u);
+    emit_ctx(dcb, n, CTX_PA_SC_SCREEN_SCISSOR_BR, w | (h << 16));
+    emit_ctx(dcb, n, CTX_DB_DEPTH_CONTROL, (1u << 1) | (1u << 2) | (4u << 4));
+}}
+
+static void run_one_scan_dcb(uint32_t *dcb, uint32_t ndw, uint64_t pkt_step) {{
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    void *dcbs[1] = {{ dcb }};
+    uint32_t szs[1] = {{ ndw * 4u }};
+    g_scan_state = 1;
+    g_now += 2500000ull;
+    g_clock_step_per_pkt = pkt_step;
+    gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+    gv_frame_end();
+    g_clock_step_per_pkt = 0;
+    if (g_scan_state == 1) {{
+        /* Force structure change on next frame so partial scan publishes immediately with PM4_RS_CHANGED */
+        uint32_t short_dcb[64];
+        uint32_t sn = 0;
+        emit_depth_wh(short_dcb, &sn, 0x08a2710000ull, 1920u, 1080u);
+        emit_draws(short_dcb, &sn, 10);
+        void *s_dcbs[1] = {{ short_dcb }};
+        uint32_t s_szs[1] = {{ sn * 4u }};
+        for (int f = 0; f < 8 && g_scan_state == 1; ++f) {{
+            g_now += 33333ull;
+            gv_rewrite(1u, s_dcbs, s_szs, NULL, NULL, od, os, oc, ocs, 1);
+            gv_frame_end();
+        }}
+    }}
+    ASSERT(g_scan_state == 2);
+    g_now += 10000ull;
+    gv_io_tick();
+}}
+
+static void run_scan2_review_cases(void) {{
+    const uint64_t Z_A    = 0x08a2710000ull;
+    const uint64_t Z_B    = 0x08a3800000ull;
+    const uint64_t Z_HALF = 0x08a5000000ull;
+    const uint64_t Z_SHAD = 0x08c0a30000ull;
+    const uint64_t V_PIN  = 0x08c2610000ull;
+    const uint64_t V_STD  = 0x08c3100000ull;
+
+    size_t words = 64u * 1024u;
+    uint32_t *dcb = (uint32_t *)calloc(words, sizeof(uint32_t));
+    ASSERT(dcb != NULL);
+    g_host_lo1 = (uintptr_t)dcb;
+    g_host_hi1 = g_host_lo1 + words * sizeof(uint32_t);
+
+    /* -------------------------------------------------------------------------
+       (a) zkeep:
+         - Z.ok == 0: 1920x1080 depth Z_A is taken immediately on first scan;
+         - working 1920x1080 Z_A is NOT replaced by 960x540 Z_HALF in a 36-draw frame;
+         - working Z_A (still z-tested in frame) is NOT replaced on 1st complete scan preferring Z_B,
+           IS replaced on 2nd consecutive complete scan preferring Z_B;
+         - when Z.ok == 0 again (dropped), new depth is taken immediately on 1st scan;
+         - unusable 2048x2048 first depth is immediately replaced by usable 1920x1080 depth even on a partial scan;
+         - freed/unmapped depth in SEARCH mode (!g_search_locked) is dropped by searchmode_tick so new depth is taken.
+       ------------------------------------------------------------------------- */
+    g_depthfg_txt = "CUSA13323\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(!Z.ok);
+
+    /* 1. Z.ok == 0 -> Z_A taken immediately */
+    uint32_t n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 120);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.w == 1920u && Z.h == 1080u && Z.found == 1u);
+
+    /* 2. 36-draw frame writing 960x540 Z_HALF -> Z_A kept */
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 36);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.w == 1920u && Z.h == 1080u && Z.found == 1u);
+
+    /* 3. Complete game frame where Z_A is still z-tested (30 draws) and Z_B has 150 draws:
+          1st complete scan -> Z_A kept; 2nd consecutive complete scan -> Z_B replaces Z_A */
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 30);
+    emit_depth_wh(dcb, &n, Z_B, 1920u, 1080u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.found == 1u);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_B && Z.w == 1920u && Z.h == 1080u && Z.found == 2u);
+
+    /* 4. Z.ok == 0 -> Z_A taken immediately on single scan */
+    gv_zfg_invalid();
+    ASSERT(Z.ok == 0);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 120);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.found == 3u);
+
+    /* 5. Unusable 2048x2048 first depth does NOT block usable 1920x1080 depth on a partial scan */
+    g_depthfg_txt = "CUSA00207\\n";
+    reset_runtime("CUSA00207", "01.09", NULL, NULL, NULL);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_SHAD, 2048u, 2048u);
+    emit_draws(dcb, &n, 80);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_SHAD && Z.w == 2048u);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 300);
+    run_one_scan_dcb(dcb, n, 150u);   /* aborts mid-frame -> partial scan */
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.w == 1920u && Z.h == 1080u);
+
+    /* 6. Unmapped depth in SEARCH mode (!g_search_locked) is invalidated by searchmode_tick */
+    g_depthfg_txt = "CUSA13323\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    n = 0;
+    emit_depth_wh(dcb, &n, SIM_Z_ADDR, 1920u, 1080u);
+    emit_draws(dcb, &n, 120);
+    run_one_scan_dcb(dcb, n, 0);
+    uint32_t tdesc[8], zbytes = 0, zgen = 0; uint64_t zout = 0; int zrev = 0;
+    ASSERT(gv_zfg_target(tdesc, &zout, &zbytes, &zrev, &zgen) == 1 && !gv_search_locked());
+    g_z_mapped = 0;
+    Z.mem_frames = 60u;
+    ASSERT(gv_zfg_target(tdesc, &zout, &zbytes, &zrev, &zgen) == 0);
+    g_now += 10000ull;
+    gv_io_tick();
+    ASSERT(Z.ok == 0 && Z.want_scan == 1);
+    printf("9 zkeep (a): 1920x1080 kept vs 36-draw 960x540 & 1 complete scan, switches on 2nd; Z.ok=0/unusable/unmapped replace at once\\n");
+
+    /* -------------------------------------------------------------------------
+       (c) softban:
+         - CUSA08519 own mv= pin dropped before 30 good checks: banned at +5 s, returns at +10.1 s (NOT 60 s).
+         - Unpinned standard candidate dropped before 30 good checks: still banned at +10.1 s, returns after +60 s.
+       ------------------------------------------------------------------------- */
+    g_mvfg_txt = "CUSA08519 mv=08c2610000\\n";
+    reset_runtime("CUSA08519", "01.32", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 1 && g_mv_pin[0] == V_PIN && !g_mv_pin_hint);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_cb0(dcb, &n, V_PIN, 1920u, 1080u, 5u, 7u);
+    emit_tsharp_sample(dcb, &n, 0x00Cu, V_PIN, 1920u, 1080u);
+    emit_draws(dcb, &n, 120);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 1 && V.addr == V_PIN && V.found == 1u);
+
+    uint64_t t_drop = g_now;
+    gv_mvfg_invalid_gen(V.gen);
+    g_now += 1000ull;
+    gv_io_tick();
+    ASSERT(V.ok == 0 && V.lost == 1u);
+
+    /* +5 s after drop: still banned */
+    g_now = t_drop + 2500000ull;   /* run_one_scan_dcb adds +2.5 s -> scan at t_drop + 5.0 s */
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 0);
+
+    /* +10.2 s after drop (< 60 s): own pin comes back! */
+    g_now = t_drop + 7700000ull;   /* +2.5 s in helper -> scan at t_drop + 10.2 s */
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 1 && V.addr == V_PIN && V.found == 2u);
+
+    /* Unpinned candidate on CUSA08519 (mv_fg with gv_wide 'diag': standard gate without own pin) */
+    g_mvfg_txt = "CUSA08519\\n";
+    reset_runtime("CUSA08519", "01.32", NULL, "CUSA08519 diag\\n", NULL);
+    ASSERT(g_mvfg == 1 && g_gvwide_fg == 0 && g_mv_npin == 0);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_cb0(dcb, &n, V_STD, 1920u, 1080u, 5u, 7u);
+    emit_tsharp_sample(dcb, &n, 0x00Cu, V_STD, 1920u, 1080u);
+    emit_draws(dcb, &n, 120);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 1 && V.addr == V_STD);
+    t_drop = g_now;
+    gv_mvfg_invalid_gen(V.gen);
+    g_now += 1000ull;
+    gv_io_tick();
+    ASSERT(V.ok == 0);
+    g_now = t_drop + 2500000ull;   /* +5.0 s: consumes ban request -> banned for 60 s */
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 0);
+    g_now = t_drop + 7700000ull;   /* +10.2 s: unpinned candidate is STILL banned */
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 0);
+    g_now = t_drop + 63500000ull;  /* +66.0 s (> 5 s + 60 s): 60 s ban expired -> picked again */
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(V.ok == 1 && V.addr == V_STD);
+    printf("10 softban (c): own mv= pin banned at +5 s, returns at +10.2 s (unpinned stays banned until +60 s)\\n");
+
+    /* -------------------------------------------------------------------------
+       (d) pinscope:
+         - File "CUSA08519 mv=08c2610000\\n":
+           * unlisted title (CUSA13323, both standalone and armed via depth_fg): g_mv_npin == 0;
+           * CUSA08519: g_mv_npin == 1, g_mv_pin[0] == 0x08c2610000, g_mv_pin_hint == 0.
+         - File "CUSA08519 mv=08c2610000\\nCUSA13323\\n":
+           * CUSA13323: g_mv_npin == 0, searched by default (g_gvwide_fg == 1);
+           * CUSA11456 (family sibling of CUSA13323): g_mv_npin == 0, g_mv_pin_hint == 0;
+           * CUSA13323 + depth_probe="CUSA13323\\n": g_mv_npin == 0;
+           * CUSA13323 + depth_probe="CUSA13323 mv=1524c80000\\n": g_mv_npin == 1 (0x1524c80000 only);
+           * CUSA03041 (family sibling of CUSA08519): g_mv_npin == 1, g_mv_pin_hint == 1;
+           * CUSA08519: g_mv_npin == 1, g_mv_pin[0] == 0x08c2610000, g_mv_pin_hint == 0.
+       ------------------------------------------------------------------------- */
+    g_scan_only = 1; gv_scan_only_stop(NULL);
+    strcpy(g_cur_title, "CUSA13323"); strcpy(g_cur_ver, "02.19");
+    fs_clear();
+    fs_set(GV_DIR "/mv_fg", "CUSA08519 mv=08c2610000\\n");
+    ASSERT(gv_probe_load(test_gv_alloc) == 0 && g_mv_npin == 0 && g_mv_pin_hint == 0);
+
+    g_mvfg_txt = "CUSA08519 mv=08c2610000\\n";
+    g_depthfg_txt = "CUSA13323\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 0 && g_mv_pin_hint == 0 && g_zfg == 1 && g_mvfg == 0);
+
+    g_mvfg_txt = "CUSA08519 mv=08c2610000\\n";
+    reset_runtime("CUSA08519", "01.32", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 1 && g_mv_pin[0] == V_PIN && g_mv_pin_hint == 0 && g_gvwide == 0);
+
+    const char *MV_TWO = "CUSA08519 mv=08c2610000\\nCUSA13323\\n";
+    g_mvfg_txt = MV_TWO;
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 0 && g_mv_pin_hint == 0 && g_gvwide_fg == 1 && g_mvsearch == 1);
+
+    g_mvfg_txt = MV_TWO;
+    reset_runtime("CUSA11456", "01.00", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 0 && g_mv_pin_hint == 0 && g_gvwide_fg == 1 && g_mvsearch == 1);
+
+    g_mvfg_txt = MV_TWO;
+    g_depthprobe_txt = "CUSA13323\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(g_probe_diag == 1 && g_mv_npin == 0 && g_mv_pin_hint == 0);
+
+    g_mvfg_txt = MV_TWO;
+    g_depthprobe_txt = "CUSA13323 mv=1524c80000\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(g_probe_diag == 1 && g_mv_npin == 1 && g_mv_pin[0] == 0x1524c80000ull && g_mv_pin_hint == 0);
+
+    g_mvfg_txt = MV_TWO;
+    reset_runtime("CUSA03041", "01.00", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 1 && g_mv_pin[0] == V_PIN && g_mv_pin_hint == 1 && g_gvwide_fg == 1);
+
+    g_mvfg_txt = MV_TWO;
+    reset_runtime("CUSA08519", "01.32", NULL, NULL, NULL);
+    ASSERT(g_mv_npin == 1 && g_mv_pin[0] == V_PIN && g_mv_pin_hint == 0 && g_gvwide == 0);
+    printf("11 pinscope (d): unlisted/CUSA13323/family-CUSA11456 get g_mv_npin=0; CUSA08519 keeps own pin, CUSA03041 gets hint\\n");
+
+    free(dcb);
+}}
+
 int main(int argc, char **argv) {{
     if (argc > 1) snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
     run_cusa08519_replay();
+    run_scan2_review_cases();
     return 0;
 }}
 """
     return SM.COMMON_H, pre + body
 
 
-def run_lli(name: str, src_code: str, inc_dirs: list[pathlib.Path], defines: list[str], args: list[str] = ()) -> str:
-    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-    llvm = pathlib.Path(cfg["llvm_bin"])
+def build_pm4_snap_c(direct_read: bool = False) -> str:
+    pm4_c = (SRC / "pm4scan.c").read_text(encoding="utf-8")
+    if direct_read:
+        old_fn = pm4_c[pm4_c.index("static void pm4_snap("):pm4_c.index("\n}\n", pm4_c.index("static void pm4_snap(")) + 3]
+        pm4_c = pm4_c.replace(
+            old_fn,
+            "static void pm4_snap(uint32_t *dst, const uint32_t *src, uint32_t dw)\n{\n"
+            "    if (dw > PM4_TBL_DW) dw = PM4_TBL_DW;\n"
+            "    for (uint32_t i = 0; i < dw; ++i) dst[i] = src[i];\n"
+            "}\n",
+            1,
+        )
+    return r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *, size_t, unsigned long, unsigned long);
+__declspec(dllimport) int __stdcall VirtualProtect(void *, size_t, unsigned long, unsigned long *);
+__declspec(dllimport) int __stdcall VirtualFree(void *, size_t, unsigned long);
+static uint8_t *alloc_guarded_16k(uintptr_t *out_end) {
+    uint8_t *p = (uint8_t *)VirtualAlloc(NULL, 0x8000u, 0x3000u, 0x04u);
+    if (!p) return NULL;
+    unsigned long oldp = 0;
+    if (!VirtualProtect(p + 0x4000u, 0x4000u, 0x01u /* PAGE_NOACCESS */, &oldp)) return NULL;
+    *out_end = (uintptr_t)(p + 0x4000u);
+    return p;
+}
+static void free_guarded_16k(uint8_t *p) { VirtualFree(p, 0, 0x8000u); }
+#else
+#include <sys/mman.h>
+static uint8_t *alloc_guarded_16k(uintptr_t *out_end) {
+    uint8_t *p = (uint8_t *)mmap(NULL, 0x8000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (mprotect(p + 0x4000u, 0x4000u, PROT_NONE) != 0) return NULL;
+    *out_end = (uintptr_t)(p + 0x4000u);
+    return p;
+}
+static void free_guarded_16k(uint8_t *p) { munmap(p, 0x8000u); }
+#endif
+
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); fflush(stdout); exit(1); } } while (0)
+#define PKT3_H(op, nb) (0xC0000000u | (((uint32_t)(nb) - 1u) << 16) | ((uint32_t)(op) << 8))
+
+#include "pm4scan.h"
+""" + pm4_c + r"""
+
+static uintptr_t g_page_lo = 0, g_page_end = 0;
+static uintptr_t g_cmd_lo = 0, g_cmd_end = 0;
+static uint32_t g_oob_queries = 0;
+static uint64_t g_fake_clk = 1000u;
+
+static int snap_rd(const void *p, size_t len, void *u) {
+    (void)u;
+    uintptr_t a = (uintptr_t)p;
+    if (a >= g_page_lo && a < g_page_end) {
+        if (len > g_page_end - a) { g_oob_queries++; return 0; }
+        return 1;
+    }
+    if (a >= g_page_end && a < g_page_end + 0x4000u) { g_oob_queries++; return 0; }
+    if (a >= g_cmd_lo && len <= g_cmd_end - g_cmd_lo && a - g_cmd_lo <= g_cmd_end - g_cmd_lo - len) return 1;
+    return 0;
+}
+static uint64_t snap_clk(void *u) { (void)u; return ++g_fake_clk; }
+
+static void mk_tsharp_tex(uint32_t t[8], uint64_t va, uint32_t w, uint32_t h, uint32_t dfmt, uint32_t nfmt, uint32_t tile) {
+    memset(t, 0, 32u);
+    t[0] = (uint32_t)(va >> 8);
+    t[1] = ((uint32_t)(va >> 40) & 0x3Fu) | (dfmt << 20) | (nfmt << 26);
+    t[2] = (w - 1u) | ((h - 1u) << 14);
+    t[3] = (9u << 28) | ((tile & 0x1Fu) << 20);
+    t[4] = (w - 1u) << 13;
+}
+static void mk_vsharp_cb(uint32_t v[4], uint64_t va, uint32_t bytes) {
+    v[0] = (uint32_t)va;
+    v[1] = ((uint32_t)(va >> 32) & 0xFFFFu) | (16u << 16);
+    v[2] = bytes / 16u;
+    v[3] = 0x20077facu;
+}
+
+int main(void) {
+    uintptr_t page_end = 0;
+    uint8_t *page = alloc_guarded_16k(&page_end);
+    ASSERT(page != NULL && (page_end & 0x3FFFu) == 0u);
+    g_page_lo = (uintptr_t)page;
+    g_page_end = page_end;
+
+    uint32_t cmd[512];
+    g_cmd_lo = (uintptr_t)cmd;
+    g_cmd_end = (uintptr_t)(cmd + 512);
+
+    /* Test offsets from end of readable 16 KB page (next page is hardware PAGE_NOACCESS / PROT_NONE):
+       8 and 32 dwords (exact 8/32 checks) plus 8B-aligned non-16B-aligned 10 dwords (8-dw check, p&15==8)
+       and 34 dwords (32-dw check, p&15==8). */
+    const uint32_t dws[4] = { 8u, 32u, 10u, 34u };
+    for (int ci = 0; ci < 4; ++ci) {
+        uint32_t ndw = dws[ci];
+        memset(page, 0, 0x4000u);
+        uint32_t *tb = (uint32_t *)(page_end - (size_t)ndw * 4u);
+
+        mk_tsharp_tex(tb + 0, 0x08c2610000ull, 1920u, 1080u, 5u, 7u, 14u);   /* 16_16 FLOAT velocity */
+        if (ndw >= 32u) {
+            mk_tsharp_tex(tb + 8, 0x08a2710000ull, 1920u, 1080u, 4u, 7u, 2u);    /* Z32F depth */
+            mk_vsharp_cb(tb + 16, 0x1800002000ull, 512u);                        /* V# camera CB */
+            mk_tsharp_tex(tb + 24, 0x08c4370000ull, 1920u, 1080u, 12u, 7u, 14u); /* RGBA16F right up to page_end-4! */
+        }
+
+        /* Count direct scalar tsharp_match hits on the checked table prefix (8 or 32 dwords) */
+        static pm4_frame_t fd;
+        memset(&fd, 0, sizeof(fd));
+        fd.mode = PM4_FULL; fd.readable = snap_rd; fd.clock = snap_clk;
+        fd.budget_us = 100000u; fd.max_dwords = 1u << 20;
+        pm4_frame_begin(&fd);
+        uint32_t checked = readable_table_dwords(&fd, tb);
+        ASSERT(checked == ndw);
+        for (uint32_t j = 0; j + 8u <= checked; j += 2u) tsharp_match(&fd, tb + j, 0);
+        uint32_t direct_hits = fd.tsharp_hits;
+        ASSERT(direct_hits == (ndw >= 32u ? 3u : 1u));
+
+        /* Build PM4 stream binding tb as PS + CS user-data table and issuing draw + CS dispatch */
+        uint32_t *p = cmd;
+        uint64_t tva = (uint64_t)(uintptr_t)tb;
+        uint32_t ah = 1088u;
+        *p++ = PKT3_H(0x69, 2); *p++ = CTX_DB_Z_INFO; *p++ = 3u | (2u << 20);
+        *p++ = PKT3_H(0x69, 2); *p++ = CTX_DB_Z_READ_BASE; *p++ = (uint32_t)(0x08a2710000ull >> 8);
+        *p++ = PKT3_H(0x69, 2); *p++ = CTX_DB_Z_WRITE_BASE; *p++ = (uint32_t)(0x08a2710000ull >> 8);
+        *p++ = PKT3_H(0x69, 3); *p++ = CTX_DB_DEPTH_SIZE;
+        *p++ = (1920u / 8u - 1u) | ((ah / 8u - 1u) << 11); *p++ = (1920u * ah) / 64u - 1u;
+        *p++ = PKT3_H(0x69, 2); *p++ = CTX_PA_SC_SCREEN_SCISSOR_BR; *p++ = 1920u | (1080u << 16);
+        *p++ = PKT3_H(0x69, 2); *p++ = CTX_DB_DEPTH_CONTROL; *p++ = 0x6u;
+        *p++ = PKT3_H(0x76, 3); *p++ = SH_USER_DATA_PS_0 + 2u; *p++ = (uint32_t)tva; *p++ = (uint32_t)(tva >> 32);
+        *p++ = PKT3_H(0x2D, 1); *p++ = 3u;
+        *p++ = PKT3_H(0x76, 4); *p++ = SH_COMPUTE_NUM_THREAD_X; *p++ = 8u; *p++ = 8u; *p++ = 1u;
+        *p++ = PKT3_H(0x76, 3); *p++ = SH_COMPUTE_USER_DATA_0 + 2u; *p++ = (uint32_t)tva; *p++ = (uint32_t)(tva >> 32);
+        *p++ = PKT3_H(0x15, 4); *p++ = 240u; *p++ = 135u; *p++ = 1u; *p++ = 1u;
+
+        static pm4_frame_t f;
+        memset(&f, 0, sizeof(f));
+        f.mode = PM4_FULL; f.readable = snap_rd; f.clock = snap_clk;
+        f.budget_us = 100000u; f.max_dwords = 1u << 20;
+        f.cam_on = 1; f.taa_on = 1;
+        pm4_frame_begin(&f); pm4_call_begin(&f);
+        pm4_walk_entry(&f, cmd, (uint32_t)(p - cmd), 0);
+        pm4_rank(&f, 1920u, 1080u);
+
+        ASSERT(f.abort == PM4_OK && f.tables_read == 1u);
+        ASSERT(f.tsharp_hits == direct_hits);
+        printf("SNAP dw=%u checked=%u hits=%u nrt=%u ncam=%u rt0=%010llx\n",
+               ndw, checked, f.tsharp_hits, f.nrt, f.ncam_cb, (unsigned long long)f.rt[0].base);
+    }
+    free_guarded_16k(page);
+    return 0;
+}
+"""
+
+
+def run_lli(
+    name: str,
+    src_code: str,
+    inc_dirs: list[pathlib.Path],
+    defines: list[str],
+    args: list[str] = (),
+    opt: str = "-O1",
+    extra_cflags: list[str] = (),
+) -> str:
     OUT.mkdir(parents=True, exist_ok=True)
     src = OUT / f"{name}.c"
-    bc = OUT / f"{name}.bc"
     src.write_text(src_code, encoding="utf-8")
-    cmd = [
-        str(llvm / "clang.exe"),
-        "--target=x86_64-pc-windows-msvc",
-        "-O1",
-        "-fno-builtin",
-        "-w",
-        *[f"-D{d}" for d in defines],
-        *[x for d in inc_dirs for x in ("-I", str(d))],
-        "-emit-llvm",
-        "-c",
-        str(src),
-        "-o",
-        str(bc),
-    ]
-    subprocess.run(cmd, check=True, timeout=300)
-    r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bc), *args], capture_output=True, text=True, timeout=300)
+    if os.name != "nt":
+        import shutil as _sh
+        cc = _sh.which("clang") or _sh.which("cc")
+        exe = OUT / f"{name}.bin"
+        subprocess.run(
+            [cc, opt, *extra_cflags, "-fno-builtin", "-w",
+             *[f"-D{d}" for d in defines], *[x for d in inc_dirs for x in ("-I", str(d))],
+             str(src), "-o", str(exe)],
+            check=True, timeout=300,
+        )
+        r = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=300)
+    else:
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        llvm = pathlib.Path(cfg["llvm_bin"])
+        bc = OUT / f"{name}.bc"
+        cmd = [
+            str(llvm / "clang.exe"),
+            "--target=x86_64-pc-windows-msvc",
+            opt,
+            *extra_cflags,
+            "-fno-builtin",
+            "-w",
+            *[f"-D{d}" for d in defines],
+            *[x for d in inc_dirs for x in ("-I", str(d))],
+            "-emit-llvm",
+            "-c",
+            str(src),
+            "-o",
+            str(bc),
+        ]
+        subprocess.run(cmd, check=True, timeout=300)
+        r = subprocess.run(
+            [str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(bc), *args],
+            capture_output=True, text=True, timeout=300,
+        )
     if r.returncode != 0:
         print(r.stdout[-4000:])
         print(r.stderr[-3000:])
@@ -937,7 +1488,12 @@ def main() -> None:
     bb_dir.mkdir(parents=True, exist_ok=True)
     out2 = run_lli("gvsel_08519_walk", c85_src, [inc, SRC, ROOT / "overlay"], ["GV_FIT=1"], [str(bb_dir)])
     print(out2, end="")
-    print("test_gvsel_replay: ALL 7 REAL-LOG & REVIEW REPLAYS PASSED")
+
+    out_snap = run_lli("gvsel_pm4_snap_o2", build_pm4_snap_c(False), [SRC], [], opt="-O2", extra_cflags=["-fno-strict-aliasing"])
+    out_direct = run_lli("gvsel_pm4_snap_direct", build_pm4_snap_c(True), [SRC], [], opt="-O0")
+    assert out_snap == out_direct and "SNAP dw=8 " in out_snap and "SNAP dw=32 " in out_snap, (out_snap, out_direct)
+    print("12 pm4_snap (e): -O2 MOVNTDQA at 8 & 32 dwords (+ 8B-aligned 10 & 34) before PAGE_NOACCESS guard page == direct read")
+    print("test_gvsel_replay: ALL 12 REAL-LOG & REVIEW REPLAYS PASSED")
 
 
 if __name__ == "__main__":
