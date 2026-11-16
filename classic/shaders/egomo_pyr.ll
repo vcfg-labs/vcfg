@@ -1,8 +1,8 @@
 ; user_sgprs=2
 ; tgid_y=1
-; EGOMO pass 1 (egomo_pyr): anti-aliased 480x270 (L4) and 120x68 (L16) u8 luma pyramids of frames A (T-1) and B (T).
-; Dispatch (30, 34) groups of 64 lanes. Each group covers 16x8 L4 cells (64x32 display px) and 4x2 L16 cells.
-; Each L4 cell averages all 16 display pixels via 2x2 hardware bilinear taps on T# A / T# B with S# (normalised UV).
+; EGOMO pass 1 (egomo_pyr): anti-aliased 480x270 (L4), 120x68 (L16) u8 and 60x34 (L32) u16 luma pyramids of A and B.
+; Dispatch (30, 34) groups of 64 lanes. Each group covers 16x8 L4 cells (64x32 display px), 4x2 L16 cells, and 2x1 L32 cells.
+; L32 (60x34 u16 sums of 2x2 L16 cells in [0..1020]) is packed at +0x2000 inside V# A16_y / B16_y when size >= 0x3100.
 ; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch.
 ; table (CV_EGO_TAB): +0x00 T# A, +0x20 T# B, +0x60 S#, +0x80 V# A4_y, +0x90 V# B4_y, +0xA0 V# A16_y, +0xB0 V# B16_y
 target triple = "amdgcn--"
@@ -66,7 +66,7 @@ define internal i32 @u8q(float %v) alwaysinline {
 }
 
 define internal void @pyr_plane(<8 x i32> %t, <4 x i32> %sm, <4 x i32> %v4, <4 x i32> %v16,
-                                i32 %gx, i32 %gy, i32 %tid) alwaysinline {
+                                i32 %gx, i32 %gy, i32 %tid, i1 %sync_end) alwaysinline {
 entry:
   %tx = and i32 %tid, 7
   %ty = lshr i32 %tid, 3
@@ -171,7 +171,7 @@ sync16:
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
   %in2 = icmp ult i32 %tid, 2
-  br i1 %in2, label %st16, label %done
+  br i1 %in2, label %st16, label %chk_sync_end
 st16:
   %u0i = shl i32 %tid, 2
   %u1i = or i32 %u0i, 1
@@ -197,11 +197,45 @@ st16:
   %gx4 = shl i32 %gx, 2
   %off16 = add i32 %row16, %gx4
   call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk16, <4 x i32> %v16, i32 %off16, i32 0, i32 0)
-  br label %done
-done:
+  %is_t0 = icmp eq i32 %tid, 0
+  %v16_sz = extractelement <4 x i32> %v16, i32 2
+  %has32 = icmp uge i32 %v16_sz, 12544
+  %do32 = and i1 %is_t0, %has32
+  br i1 %do32, label %st32, label %chk_sync_end
+
+st32:
+  %pu4 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 4
+  %pu5 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 5
+  %pu6 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 6
+  %pu7 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 7
+  %b4 = load i32, ptr addrspace(3) %pu4, align 4
+  %b5 = load i32, ptr addrspace(3) %pu5, align 4
+  %b6 = load i32, ptr addrspace(3) %pu6, align 4
+  %b7 = load i32, ptr addrspace(3) %pu7, align 4
+  %s32_0a = add i32 %b0, %b1
+  %s32_0b = add i32 %b4, %b5
+  %s32_0 = add i32 %s32_0a, %s32_0b
+  %s32_1a = add i32 %b2, %b3
+  %s32_1b = add i32 %b6, %b7
+  %s32_1 = add i32 %s32_1a, %s32_1b
+  %s32_1sh = shl i32 %s32_1, 16
+  %pk32 = or i32 %s32_0, %s32_1sh
+  %row32 = mul i32 %gy, 60
+  %gx2 = shl i32 %gx, 1
+  %idx32 = add i32 %row32, %gx2
+  %off32_rel = shl i32 %idx32, 1
+  %off32 = add i32 %off32_rel, 8192
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk32, <4 x i32> %v16, i32 %off32, i32 0, i32 0)
+  br label %chk_sync_end
+
+chk_sync_end:
+  br i1 %sync_end, label %do_sync_end, label %done
+do_sync_end:
   fence syncscope("workgroup") release
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
+  br label %done
+done:
   ret void
 }
 
@@ -220,8 +254,8 @@ entry:
   %va16 = load <4 x i32>, ptr addrspace(4) %pa16, align 16, !invariant.load !0
   %pb16 = getelementptr i8, ptr addrspace(4) %tbl, i64 176
   %vb16 = load <4 x i32>, ptr addrspace(4) %pb16, align 16, !invariant.load !0
-  call void @pyr_plane(<8 x i32> %ta, <4 x i32> %sm, <4 x i32> %va4, <4 x i32> %va16, i32 %gx, i32 %gy, i32 %tid)
-  call void @pyr_plane(<8 x i32> %tb, <4 x i32> %sm, <4 x i32> %vb4, <4 x i32> %vb16, i32 %gx, i32 %gy, i32 %tid)
+  call void @pyr_plane(<8 x i32> %ta, <4 x i32> %sm, <4 x i32> %va4, <4 x i32> %va16, i32 %gx, i32 %gy, i32 %tid, i1 true)
+  call void @pyr_plane(<8 x i32> %tb, <4 x i32> %sm, <4 x i32> %vb4, <4 x i32> %vb16, i32 %gx, i32 %gy, i32 %tid, i1 false)
   ret void
 }
 
