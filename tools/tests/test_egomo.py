@@ -1446,8 +1446,10 @@ int main(void)
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 1u, 2u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 60u, 34u));
-        /* CV_EGO_TAB bindings */
+        /* CV_EGO_TAB bindings (transient pyramids & ego_vec_raw placed in WB_GARLIC work pool, 0 B extra DirectMemory) */
         ASSERT(!memcmp(et + 0, t + 0, 32) && !memcmp(et + 8, t + 8, 32) && !memcmp(et + 16, t + CV_ZTEX / 4u, 32));
+        uint64_t wbase = (uint64_t)(uintptr_t)work;
+        ASSERT(et[32] == (uint32_t)(wbase + 0x080000u) && et[56] == (uint32_t)wbase && et[48] == (uint32_t)(ebase + 0x148000u));
         float tfx = 0.f, tfy = 0.f;
         memcpy(&tfx, &et[30], 4); memcpy(&tfy, &et[31], 4);
         ASSERT(tfx == ego_fx && tfy == ego_fy);

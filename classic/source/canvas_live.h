@@ -2254,16 +2254,18 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         memcpy(et + 8,  t + 8, 32u);                                                      /* +0x20 T# B */
         memcpy(et + 16, t + CV_ZTEX / 4u, 32u);                                           /* +0x40 T# Z */
         memcpy(et + 24, t + 56, 16u);                                                     /* +0x60 S# normalized */
+        _Static_assert(0x0C8000u <= CV_HUD_OFFSET && 0x0C8000u <= CV_A4_OFFSET && 0x0C8000u <= CV_GMV_VEC_OFFSET, "egomo garlic scratch");
+        uint64_t esrc = (pool && !(g_cv_np & CV_NP_SCRATCH)) ? pool : ebase;              /* transient pyramids & raw vectors in WB_GARLIC scratch (0 B extra DM) */
         uint32_t ego_warm = (!cold && cv_ego_pseq != 0u && seq == cv_ego_pseq + 1u) ? 0u : 4u;
         et[28] = (uint32_t)(zrev != 0) | ego_warm; et[29] = seq;
-        memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {zrev, seq, fx, fy} */
-        make_v(et + 32, ebase + 0x100000u, 480u * 270u);                                  /* +0x80 V# A4_y */
-        make_v(et + 36, ebase + 0x120000u, 480u * 270u);                                  /* +0x90 V# B4_y */
-        make_v(et + 40, ebase + 0x140000u, 0x3100u);                                       /* +0xA0 V# A16_y (+L32@0x2000) */
-        make_v(et + 44, ebase + 0x144000u, 0x3100u);                                       /* +0xB0 V# B16_y (+L32@0x2000) */
+        memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {flags, seq, fx, fy} */
+        make_v(et + 32, esrc + 0x080000u, 480u * 270u);                                   /* +0x80 V# A4_y */
+        make_v(et + 36, esrc + 0x0A0000u, 480u * 270u);                                   /* +0x90 V# B4_y */
+        make_v(et + 40, esrc + 0x0C0000u, 0x3100u);                                       /* +0xA0 V# A16_y */
+        make_v(et + 44, esrc + 0x0C4000u, 0x3100u);                                       /* +0xB0 V# B16_y */
         make_v(et + 48, ebase + (cv_ego_spar ? 0x158000u : 0x148000u), CV_EGO_SAMP_BYTES);/* +0xC0 V# ego_samp */
         make_v(et + 52, ebase + 0x168000u, 0x2800u);                                      /* +0xD0 V# ego_pose (+10 KB scratch) */
-        make_v(et + 56, ebase + 0x080000u, CV_EGO_VEC_BYTES);                             /* +0xE0 V# ego_vec_raw */
+        make_v(et + 56, esrc + 0x000000u, CV_EGO_VEC_BYTES);                              /* +0xE0 V# ego_vec_raw */
         make_v(et + 60, maddr, CV_EGO_VEC_BYTES);                                         /* +0xF0 V# ego_vec_out */
         static const struct { uint8_t sh; uint32_t r1, r2, gx, gy; } ep[6] = {
             { 0u, EGOMO_PYR_RSRC1,   EGOMO_PYR_RSRC2,   30u, 34u },
