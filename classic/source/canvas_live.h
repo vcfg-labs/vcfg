@@ -1627,8 +1627,8 @@ static void canvas_harvest(void)
                     }
                 } else {
                     cv_mv_sbad++;
-                    if (cv_mv_sbad >= 20u && cv_mv_sbad > cv_mv_sgood && cv_mv_bad < 14u)
-                        cv_mv_bad = 14u;   /* noisy partial-axis match (bad > good over >= 20 bad frames): fail now */
+                    if (cv_mv_sbad >= 30u && cv_mv_sbad >= 2u * cv_mv_sgood && cv_mv_bad < 14u)
+                        cv_mv_bad = 14u;   /* unconfirmed decode with >= 67% bad over >= 30 bad frames: fail now */
                 }
             }
 #endif
