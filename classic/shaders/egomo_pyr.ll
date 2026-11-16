@@ -1,9 +1,8 @@
 ; user_sgprs=2
 ; tgid_y=1
-; EGOMO pass 1 (egomo_pyr): fused dual-plane anti-aliased 480x270 (L4), 120x68 (L16) u8 and 60x34 (L32) u16 luma pyramids.
-; Dispatch (30, 34) groups of 64 lanes. Fuses A and B pyramid reduction across all 64 lanes using 2 workgroup barriers
-; instead of 5: all 64 lanes pack L4 dwords (0..31 -> A4, 32..63 -> B4), 16 lanes reduce L16, and 4 lanes emit L16+L32.
-; L32 (60x34 u16 sums of 2x2 L16 cells in [0..1020]) is packed at +0x2000 inside V# A16_y / B16_y when size >= 0x3100.
+; EGOMO pass 1 (egomo_pyr): fused dual-plane anti-aliased 480x270 (L4) and 120x68 (L16) u8 luma pyramids.
+; Dispatch (30, 34) groups of 64 lanes. Fuses A and B pyramid reduction across all 64 lanes using 2 workgroup barriers:
+; all 64 lanes pack L4 dwords (0..31 -> A4, 32..63 -> B4), 16 lanes reduce L16, and 4 lanes emit L16 dwords.
 ; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch, <= 24 VGPRs.
 ; table (CV_EGO_TAB): +0x00 T# A, +0x20 T# B, +0x60 S#, +0x80 V# A4_y, +0x90 V# B4_y, +0xA0 V# A16_y, +0xB0 V# B16_y
 target triple = "amdgcn--"
@@ -251,49 +250,9 @@ st16:
   br i1 %is_b16, label %st16_b, label %st16_a
 st16_a:
   call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk16, <4 x i32> %va16, i32 %off16, i32 0, i32 0)
-  br label %st16_after
+  br label %done
 st16_b:
   call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk16, <4 x i32> %vb16, i32 %off16, i32 0, i32 0)
-  br label %st16_after
-st16_after:
-  %is_row0 = icmp eq i32 %row_s, 0
-  %v16_sz = extractelement <4 x i32> %va16, i32 2
-  %has32 = icmp uge i32 %v16_sz, 12544
-  %do32 = and i1 %is_row0, %has32
-  br i1 %do32, label %st32, label %done
-
-st32:
-  %u4i = add i32 %u0i, 4
-  %u5i = add i32 %u0i, 5
-  %u6i = add i32 %u0i, 6
-  %u7i = add i32 %u0i, 7
-  %pu4 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u4i
-  %pu5 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u5i
-  %pu6 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u6i
-  %pu7 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u7i
-  %b4 = load i32, ptr addrspace(3) %pu4, align 4
-  %b5 = load i32, ptr addrspace(3) %pu5, align 4
-  %b6 = load i32, ptr addrspace(3) %pu6, align 4
-  %b7 = load i32, ptr addrspace(3) %pu7, align 4
-  %s32_0a = add i32 %b0, %b1
-  %s32_0b = add i32 %b4, %b5
-  %s32_0 = add i32 %s32_0a, %s32_0b
-  %s32_1a = add i32 %b2, %b3
-  %s32_1b = add i32 %b6, %b7
-  %s32_1 = add i32 %s32_1a, %s32_1b
-  %s32_1sh = shl i32 %s32_1, 16
-  %pk32 = or i32 %s32_0, %s32_1sh
-  %row32 = mul i32 %gy, 60
-  %gx2 = shl i32 %gx, 1
-  %idx32 = add i32 %row32, %gx2
-  %off32_rel = shl i32 %idx32, 1
-  %off32 = add i32 %off32_rel, 8192
-  br i1 %is_b16, label %st32_b, label %st32_a
-st32_a:
-  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk32, <4 x i32> %va16, i32 %off32, i32 0, i32 0)
-  br label %done
-st32_b:
-  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk32, <4 x i32> %vb16, i32 %off32, i32 0, i32 0)
   br label %done
 
 done:

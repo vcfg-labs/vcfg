@@ -2,10 +2,10 @@
 ; tgid_y=1
 ; EGOMO pass 5 (egomo_ref): quarter-grid (480x270) 3x3 candidate luma-SAD edge refinement (FlowRefine idea from
 ; VEYRA_CARBON.md, clean-room MIT implementation). Dispatch (60, 34) groups of 64 lanes.
-; Preloads the 10x10 tile of B4_y and ego_vec_raw into LDS; on cells where all 3x3 neighbour candidates agree within
-; 0.25 px, copies the centre vector with zero global A4_y reads; at edges, picks the 3x3 neighbour vector with minimum
-; 3x3 bilinear A4_y vs B4_y luma SAD (centre candidate biased by -0.004 per tap).
-; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch.
+; Preloads the 10x10 tile of B4_y and ego_vec_raw into LDS; on smooth camera-motion cells where all 3x3 neighbour
+; candidates agree within 1.5 px, copies the centre vector with zero global A4_y reads; at depth edges, picks the 3x3
+; neighbour vector with minimum 3x3 bilinear A4_y vs B4_y luma SAD (centre candidate biased by -0.004 per tap).
+; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch, <= 24 VGPRs.
 ; table (CV_EGO_TAB): +0x80 V# A4_y, +0x90 V# B4_y, +0xE0 V# ego_vec_raw, +0xF0 V# ego_vec_out
 target triple = "amdgcn--"
 declare i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32>, i32, i32, i32 immarg)
@@ -29,8 +29,12 @@ define internal float @ld_a4_u8(<4 x i32> %va4, i32 %x, i32 %y) alwaysinline {
   %yc = call i32 @llvm.smin.i32(i32 %yc0, i32 269)
   %row = mul i32 %yc, 480
   %off = add i32 %row, %xc
-  %b = call i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> %va4, i32 %off, i32 0, i32 0)
-  %u = zext i8 %b to i32
+  %al = and i32 %off, -4
+  %rem = and i32 %off, 3
+  %sh = shl i32 %rem, 3
+  %dw = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va4, i32 %al, i32 0, i32 0)
+  %bs = lshr i32 %dw, %sh
+  %u = and i32 %bs, 255
   %f = uitofp i32 %u to float
   %n = fmul float %f, 0x3F70101020000000
   ret float %n
@@ -96,16 +100,13 @@ ld:
   %y0 = add i32 %gy8, -1
   %xr = add i32 %x0, %tx16
   %yr = add i32 %y0, %ty10
+  %fn = call float @ld_a4_u8(<4 x i32> %vb4, i32 %xr, i32 %yr)
   %xc0 = call i32 @llvm.smax.i32(i32 %xr, i32 0)
   %xc = call i32 @llvm.smin.i32(i32 %xc0, i32 479)
   %yc0 = call i32 @llvm.smax.i32(i32 %yr, i32 0)
   %yc = call i32 @llvm.smin.i32(i32 %yc0, i32 269)
   %row = mul i32 %yc, 480
   %off = add i32 %row, %xc
-  %b = call i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> %vb4, i32 %off, i32 0, i32 0)
-  %u = zext i8 %b to i32
-  %f = uitofp i32 %u to float
-  %fn = fmul float %f, 0x3F70101020000000
   %off4 = shl i32 %off, 2
   %vp = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vraw, i32 %off4, i32 0, i32 0)
   %pb = getelementptr [160 x float], ptr addrspace(3) @btile, i32 0, i32 %idx
@@ -200,7 +201,7 @@ dloop:
   br i1 %dmore, label %dloop, label %dcheck
 
 dcheck:
-  %need_ref = fcmp oge float %mxn, 0.25
+  %need_ref = fcmp oge float %mxn, 1.5
   br i1 %need_ref, label %refine, label %store_out
 
 refine:
