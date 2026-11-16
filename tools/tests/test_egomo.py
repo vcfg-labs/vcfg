@@ -1233,13 +1233,14 @@ static const uint32_t egomo_ref_code[4]   = { 17, 18, 19, 20 };
 
 static uint8_t *egoflex;
 static uint32_t flex_maps = 0;
+static size_t flex_avail = 64u << 20;
 static void *alloc_flex_gpu(size_t sz, size_t al)
 {
     (void)al;
     flex_maps++;
     return sz <= 0x180000u ? egoflex : 0;
 }
-static int32_t sceKernelAvailableFlexibleMemorySize(size_t *p) { *p = 64u << 20; return 0; }
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *p) { *p = flex_avail; return 0; }
 """
 
 C_MAIN = r"""
@@ -1423,9 +1424,126 @@ int main(void)
     }
     ASSERT(cv_ego_drops == 5u && cv_ego_state == -1 && seen("egomo dropped 5 times: off for this session"));
     frame(1, 0.f, "ego_off");
+    ASSERT(seen("CANVAS: egomo off: dropped 5 times this session"));
     ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(((uint64_t)(uintptr_t)egoflex + cv_ego_off[0]) >> 8)));
+
+    /* Refusal log checks: no depth, FlexibleMemory unavailable, cold frame */
+    fs_reset();
+    reset_session("02.19", 0);
+    cv_ego_buf = 0; cv_ego_state = 0; cv_ego_drops = 0; cv_ego_conf = 0; cv_ego_logged = 0;
+    cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+    cv_ego_wgood = cv_ego_wbad = cv_ego_wneutral = cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0;
+    cv_ego_why_logged = cv_ego_conf_seq = cv_ego_coex_seq0 = cv_ego_last_src = cv_ego_coex_conf = 0;
+    cv_ego_coex_addr = 0;
+    log_clear();
+    frame(0, 0.f, "ego_noz");
+    ASSERT(seen("CANVAS: egomo off: no depth target yet"));
+    arm_z_direct();
+    io_tick();
+    log_clear();
+    flex_avail = 0x300000u;   /* < 1.5 MB + 16 MB kept for game (CUSA13323 case) */
+    frame(0, 0.f, "ego_nomem");
+    ASSERT(seen("FlexibleMemory free 0x300000") && seen("CANVAS: egomo off: FlexibleMemory unavailable"));
+    flex_avail = 64u << 20;
+
+    /* Coexistence with unconfirmed game vectors + clean handoff egomo <-> confirmed game vectors */
+    fs_reset();
+    reset_session("02.19", 1);   /* pin '-uv' so AV_MAIN starts unconfirmed in shadow */
+    cv_ego_buf = 0; cv_ego_state = 0; cv_ego_drops = 0; cv_ego_conf = 0; cv_ego_logged = 0;
+    cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+    cv_ego_wgood = cv_ego_wbad = cv_ego_wneutral = cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0;
+    cv_ego_why_logged = cv_ego_conf_seq = cv_ego_coex_seq0 = cv_ego_last_src = cv_ego_coex_conf = 0;
+    cv_ego_coex_addr = 0;
+    flex_maps = 0; ego_submits = 0; ego_conf_calls = 0; ego_conf_last = -1;
+    arm_z_direct();
+    scan_cusa13323(1);   /* depth + unconfirmed AV_MAIN discovered on the SAME scan (CUSA13801 beta8 case) */
+    io_tick();
+    ASSERT(V.ok == 1 && !gv_mvfg_trusted(V.gen));
+    log_clear();
+    canvas_invalidate();
+    frame(0, 0.f, "ego_coex_cold");
+    ASSERT(seen("CANVAS: egomo off: cold frame") && flex_maps == 0u);
+
+    /* Warm frame #1 with unconfirmed AV_MAIN: egomo activates immediately (not blocked by unconfirmed vtgt!) */
+    frame(1, 0.f, "ego_coex0");
+    ASSERT(flex_maps == 1u && ego_submits == 1 && seen("egomo active while game vectors"));
+    /* Verify post-egomo_ref PASS_BARRIER before ets+8 stamp */
+    {
+        uint64_t ref_pg = (uint64_t)(uintptr_t)egoflex + cv_ego_off[4];
+        int found_ref_bar = 0;
+        for (uint32_t i = 0; i + 10 < last_n; i++) {
+            if (dcb[i] == PKT3(0x76, 3, 1) && dcb[i + 1] == 0x20C && dcb[i + 2] == (uint32_t)(ref_pg >> 8)) {
+                /* dispatch PKT3(0x15,4,1) at i+8..i+12, followed immediately by PASS_BARRIER PKT3(0x46,1,0) */
+                if (i + 14 < last_n && dcb[i + 13] == PKT3(0x46, 1, 0)) found_ref_bar = 1;
+            }
+        }
+        ASSERT(found_ref_bar == 1);
+    }
+    /* Run 15 more good egomo frames (completes first 16-frame shadow slice -> 16 good checks), then 16 neutral gv frames,
+       then 14 good egomo frames -> egomo reaches 30 good checks and CONFIRMS while AV_MAIN is still unconfirmed! */
+    frames(15, 1, "ego_coex_s0");
+    ASSERT(!cv_ego_conf && ego_submits == 16);
+    frames(16, 0, "gv_coex_s0");   /* static / uninformative slice on AV_MAIN so AV_MAIN stays unconfirmed */
+    ASSERT(!cv_ego_conf && !gv_mvfg_trusted(V.gen) && ego_submits == 16);
+    frames(14, 1, "ego_coex_s1");
+    ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
+
+    /* Now egomo is CONFIRMED while AV_MAIN is still unconfirmed: egomo builds the midpoint frame (mv/pcnet)! */
+    frame(1, 0.f, "ego_coex_act0");
+    ASSERT(cv_pend_order == cv_mv_order);   /* first frame after switch runs gmv_gather (vok=0), not stale vprev */
+    frame(1, 0.f, "ego_coex_act1");
+    ASSERT(cv_pend_order == cv_pc_order);   /* second consecutive egomo frame runs pcnet */
+
+    /* Advance to the 32-frame shadow slice [96..127] so unconfirmed AV_MAIN can confirm and take over! */
+    frames(94, 1, "ego_coex_act94");
+    ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
+    /* Dirty 480x270 egomo targets + pose right before switching egomo -> game vectors */
+    memset(egoflex, 0x5Au, CV_EGO_VEC_BYTES);
+    memset(egoflex + 0x080000u, 0xA5u, CV_EGO_VEC_BYTES);
+    memset(egoflex + 0x168000u, 0x77u, 64u);
+    /* Frame 96 transitions from active egomo -> shadow AV_MAIN (1 warm-up copy-B frame, clears 480x270 targets!) */
+    frame(1, 1.f, "gv_slice_warm");
+    {
+        uint32_t dirty = 0;
+        for (uint32_t k = 0; k < CV_EGO_VEC_BYTES; k += 4096u)
+            dirty |= egoflex[k] | egoflex[0x080000u + k];
+        for (uint32_t k = 0; k < 64u; k++) dirty |= egoflex[0x168000u + k];
+        ASSERT(dirty == 0u);   /* 480x270 ego_vec_out + ego_vec_raw + ego_pose cleared! */
+        ASSERT(*(uint32_t *)(egoflex + cv_ego_off[0]) == 1u);   /* compiled shader slice untouched! */
+    }
+    /* Next 30 frames in the 32-frame slice earn 30 good checks for AV_MAIN -> AV_MAIN becomes TRUSTED! */
+    log_clear();
+    frames(30, 1, "gv_slice_30");
+    ASSERT(gv_mvfg_trusted(V.gen) == 1);
+
+    /* Next frame: egomo yields to confirmed AV_MAIN, logs reason, runs cv_mv_order first (vprev reset), then pcnet */
+    {
+        int subs_before = ego_submits;
+        frame(1, 0.f, "gv_confirmed0");
+        ASSERT(ego_submits == subs_before && seen("CANVAS: egomo off: yielding to confirmed game vectors"));
+        uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+        uint32_t *tg = (uint32_t *)page + (CV_GTABLE + 32u) / 4u;
+        ASSERT(tg[0] == (uint32_t)(AV_MAIN >> 8));
+        ASSERT(cv_pend_order == cv_mv_order);   /* vok == 0 across source boundary */
+        frame(1, 0.f, "gv_confirmed1");
+        ASSERT(ego_submits == subs_before && cv_pend_order == cv_pc_order);
+    }
+
+    /* If game vectors later drop for the session (cv_mv_off), egomo immediately resumes cleanly with vprev reset */
+    cv_mv_off = 1;
+    memset(egoflex, 0x33u, 256u);
+    {
+        int subs_before = ego_submits;
+        frame(1, 0.f, "ego_resume0");
+        ASSERT(ego_submits == subs_before + 1);
+        ASSERT(egoflex[0] == 0u && cv_pend_order == cv_mv_order);
+        frame(1, 0.f, "ego_resume1");
+        ASSERT(ego_submits == subs_before + 2 && cv_pend_order == cv_pc_order);
+    }
+
     printf("C egomo on: 5 GCN passes + CV_EGO_TAB + 480x270 FLOAT (decode 1,0) + double-buf 3600 samples; "
-           "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off\n");
+           "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off; "
+           "coexists with unconfirmed gv, yields cleanly to confirmed gv & clears 480x270 targets\n");
 #endif
     return 0;
 }

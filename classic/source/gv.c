@@ -3854,6 +3854,10 @@ static int gvc_ban_del(uint64_t a)
     GC.nban = w;
     return (int)chg;
 }
+#ifndef GVC_REQ_V_BAN
+#define GVC_REQ_V_BAN 32
+static volatile uint64_t g_gvc_ban_addr = 0;
+#endif
 #ifdef MVW_DEAD_N
 static void gvc_ban_sync_dead(void)
 {
