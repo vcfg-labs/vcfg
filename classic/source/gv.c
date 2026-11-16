@@ -598,7 +598,9 @@ static struct {
 #define GVC_REQ_V_FAILED     4
 #define GVC_REQ_Z_FAILED     8
 #define GVC_REQ_V_GIVEUP    16   // every decode of the velocity target failed this session (gvwalk round 2)
+#define GVC_REQ_V_BAN       32   // a gv_wide candidate failed all its decodes on real motion: store in gvcache ban list
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0;
+static volatile uint64_t g_gvc_ban_addr = 0;
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
 // camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
@@ -776,7 +778,8 @@ static uint64_t g_zero_slow_z = 0;                         // depth address when
 static volatile uint32_t g_verdict_req = 0;                // early checkpoint flush: 1 V+Z, 2 3x0-cand, 4 give-up, 8 slow
 static int gvc_has_v(void);
 #define MVW_N 8
-static struct { uint64_t base; int hyp; } g_mvw[MVW_N];   // IO thread: current decode per address
+#define MVW_BAN_MOV_MIN 24u   // minimum real moving frames across a candidate's decodes before session / gvcache ban
+static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
 static volatile uint64_t g_mvw_next_req = 0;             // gv_mvfg_invalid -> mvfg_pick: next decode of this address
 // gv_wide, candidates whose writer no scan saw (gvw_unknown_ok): a new one goes to the canvas check at most every
 // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (IO thread)
@@ -2747,13 +2750,45 @@ static int mvw_hyp(uint64_t base)
     for (int i = 0; i < MVW_N; i++) if (g_mvw[i].base == base) return g_mvw[i].hyp;
     return 0;
 }
-static void mvw_set_hyp(uint64_t base, int hyp)
+static int mvw_slot(uint64_t base)
 {
     int j = -1;
     for (int i = 0; i < MVW_N && j < 0; i++) if (g_mvw[i].base == base) j = i;
-    for (int i = 0; i < MVW_N && j < 0; i++) if (!g_mvw[i].base || !g_mvw[i].hyp) j = i;
+    for (int i = 0; i < MVW_N && j < 0; i++) if (!g_mvw[i].base || (!g_mvw[i].hyp && !g_mvw[i].mov_seen)) j = i;
     if (j < 0) j = (int)((base >> 16) % MVW_N);
-    g_mvw[j].base = base; g_mvw[j].hyp = hyp;
+    if (g_mvw[j].base != base) { memset(&g_mvw[j], 0, sizeof(g_mvw[0])); g_mvw[j].base = base; }
+    return j;
+}
+static void mvw_set_hyp(uint64_t base, int hyp)
+{
+    int j = mvw_slot(base);
+    g_mvw[j].hyp = hyp;
+}
+static void mvw_add_mov(uint64_t base, uint32_t mov)
+{
+    int j = mvw_slot(base);
+    g_mvw[j].mov_seen = 1;
+    g_mvw[j].mov = g_mvw[j].mov + mov < g_mvw[j].mov ? 0xffffffffu : g_mvw[j].mov + mov;
+}
+static int mvw_mov_ok(uint64_t base, uint32_t *mov_out)
+{
+    for (int i = 0; i < MVW_N; i++) {
+        if (g_mvw[i].base == base) {
+            if (mov_out) *mov_out = g_mvw[i].mov;
+            return !g_mvw[i].mov_seen || g_mvw[i].mov >= MVW_BAN_MOV_MIN;
+        }
+    }
+    if (mov_out) *mov_out = 0u;
+    return 1;
+}
+static void mvw_reset_cand(uint64_t base)
+{
+    for (int i = 0; i < MVW_N; i++)
+        if (g_mvw[i].base == base) { g_mvw[i].hyp = 0; g_mvw[i].mov = 0; g_mvw[i].mov_seen = 0; }
+#if GV_FIT
+    for (int i = 0; i < MVW_N; i++) if (g_gvf_ord[i].base == base) g_gvf_ord[i].n = 0;
+    if (g_gvf_addr == base) g_gvf_addr = 0;
+#endif
 }
 // the same ban as mvfg_pick's (MVFG_BAN_US)
 static void mvw_ban(uint64_t base, uint64_t now)
@@ -2822,11 +2857,13 @@ static int mvfg_pick_wide(uint64_t now)
                        (g_taa_boost && g_mvc[u].taa && !g_mvc[b].taa))) {
             const mv_cand_t *x = &g_mvc[u];
             if (x->base == g_mvw_unk_addr) b = u;
-            else if (g_mvw_unk_n < GVW_UNK_MAX && now >= g_mvw_unk_next) {
+            else if ((g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && x->taa)) && now >= g_mvw_unk_next) {
                 uint64_t unk_gap = (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) ||
                                     __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) ||
                                     __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED)) ? GVW_UNK_GAP_US : GVS_SEARCH_UNK_GAP_US;
-                g_mvw_unk_addr = x->base; g_mvw_unk_n++; g_mvw_unk_next = now + unk_gap;
+                g_mvw_unk_addr = x->base;
+                if (g_mvw_unk_n < GVW_UNK_MAX) g_mvw_unk_n++;
+                g_mvw_unk_next = now + unk_gap;
                 lg("GVW writer unknown (T#-only, sampled late) %010llx 16_16 %s %ux%u, score %d: to the canvas check "
                    "(trial %u of %u this session; no known-writer candidate with score >= %d)\n", (unsigned long long)x->base,
                    pm4_num_name(x->d.num), x->w, x->h, x->score, g_mvw_unk_n, GVW_UNK_MAX, MVFG_MIN_SCORE);
@@ -2849,17 +2886,32 @@ static int mvfg_pick_wide(uint64_t now)
         nh = gvf_hyps(c->base, h, nh, GVW_HMAX);   // the fit's decode at the index it was found at
 #endif
         int hi = mvw_hyp(c->base);
-        if (hi >= nh || nh < 1) {   // every decode failed the canvas check: this candidate is done for the session
+        if (hi >= nh || nh < 1) {   // every decode failed the canvas check: ban only if tested on real motion
+            uint32_t cmov = 0u;
+            int mov_ok = nh < 1 || mvw_mov_ok(c->base, &cmov);
             mvw_ban(c->base, now);
-            mvw_set_hyp(c->base, 0);
-            if (g_mvw_ndead < MVW_DEAD_N) g_mvw_dead[g_mvw_ndead++] = c->base;
+            mvw_reset_cand(c->base);
+            if (!mov_ok) {
+                lg("GVW %010llx: %d decodes dropped with only %u moving frames (< %u, static scene): temporary pause, "
+                   "not banned for the session\n", (unsigned long long)c->base, nh, cmov, MVW_BAN_MOV_MIN);
+                gvw_note("STATIC %010llx: %d decodes dropped with %u moving frames (< %u): temporary pause, not banned\n",
+                         (unsigned long long)c->base, nh, cmov, MVW_BAN_MOV_MIN);
+                continue;
+            }
+            if (!mvw_dead(c->base) && g_mvw_ndead < MVW_DEAD_N) g_mvw_dead[g_mvw_ndead++] = c->base;
+            g_mvw_unk_next = 0;   // advance immediately to the next candidate without a writer-unknown pause
+            if (nh >= 1) {
+                g_gvc_ban_addr = c->base;
+                __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_BAN, __ATOMIC_ACQ_REL);
+            }
             int other = 0;   // another eligible candidate (known writer, or writer unknown with its own rules)?
             for (int k = 0; k < g_mvc_n && !other; k++) {
                 const mv_cand_t *o = &g_mvc[k];
                 if (o->base == c->base || mvw_dead(o->base)) continue;
                 int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
                 if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
-                other = r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS;
+                int unk_ok = o->wdraws || o->base == g_mvw_unk_addr || g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa);
+                other = r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok;
             }
             if (other && g_mvw_ndead < MVW_DEAD_N) {
                 lg("GVW %010llx: all %d decodes failed the canvas check: the next candidate\n", (unsigned long long)c->base, nh);
@@ -2920,8 +2972,10 @@ static void mvw_invalid(void)
     memcpy(name, V.dec.name, sizeof(name));
     name[sizeof(name) - 1u] = 0;
     if ((g0 & 1u) || __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != g0) strcpy(name, "?");
-    {   // SUMMARY: this decode's failure by the canvas' reason (gv_mvfg_fail_why; 0 = not said)
-        uint32_t why = __atomic_exchange_n(&g_mv_why, 0u, __ATOMIC_ACQ_REL) & 0xffu;
+    {   // SUMMARY + motion guard: this decode's failure reason & moving-frame count from the canvas (gv_mvfg_fail_why)
+        uint32_t fwhy = __atomic_exchange_n(&g_mv_why, 0u, __ATOMIC_ACQ_REL);
+        uint32_t why = fwhy & 0xffu;
+        if (fwhy & 0x8000u) mvw_add_mov(a, fwhy >> 16);
         int i = g_mvsearch ? gvs_slot(a) : -1;
         if (i >= 0) g_sum[i].why[why < 4u ? why : 0u]++;
     }
@@ -2931,7 +2985,7 @@ static void mvw_invalid(void)
     __atomic_store_n(&g_mvw_next_req, a, __ATOMIC_RELEASE);
     V.want_scan = 1;
     lg("GVW decode %d/%d '%s' of %010llx failed the canvas check: %s (lost %u)\n", hyp + 1, nh, name,
-       (unsigned long long)a, hyp + 1 < nh ? "the next decode now" : "the last one: no game vectors this session",
+       (unsigned long long)a, hyp + 1 < nh ? "the next decode now" : "the last decode of this candidate",
        V.lost);
     gvw_note("FAIL %010llx decode %d/%d '%s' (lost %u)\n", (unsigned long long)a, hyp + 1, nh, name, V.lost);
 }
@@ -3778,8 +3832,37 @@ static struct {
     uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
     uint32_t zfails;                              // depthfix: seeded depth failures in a row (session; apart from fails)
     int v_f0;                                     // velocity came from gvcache with fails == 0 or was confirmed this session
+    uint64_t ban[8];                              // candidate addresses whose decodes all failed on real motion
+    uint32_t nban;
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
+static int gvc_ban_add(uint64_t a)
+{
+    if (!a || (a & 0xFFu) || a >= (1ull << 40)) return 0;
+    for (uint32_t i = 0; i < GC.nban && i < 8u; i++) if (GC.ban[i] == a) return 0;
+    if (GC.nban >= 8u) return 0;
+    GC.ban[GC.nban++] = a;
+    return 1;
+}
+static int gvc_ban_del(uint64_t a)
+{
+    uint32_t w = 0, chg = 0;
+    for (uint32_t i = 0; i < GC.nban && i < 8u; i++) {
+        if (GC.ban[i] == a) chg = 1;
+        else GC.ban[w++] = GC.ban[i];
+    }
+    GC.nban = w;
+    return (int)chg;
+}
+#ifdef MVW_DEAD_N
+static void gvc_ban_sync_dead(void)
+{
+    for (uint32_t i = 0; i < GC.nban && i < 8u; i++)
+        if (!mvw_dead(GC.ban[i]) && g_mvw_ndead < MVW_DEAD_N) g_mvw_dead[g_mvw_ndead++] = GC.ban[i];
+}
+#else
+static void gvc_ban_sync_dead(void) {}
+#endif
 #ifdef MVFG_BAN_N
 static void gvc_v_drop_clear(void) { V.c_gvc = 0; V.c_pend = 0; V.c_ok = 0; V.c_drops = 0; }
 static void gvc_v_retry_sync(int counted, uint64_t retry) { if (counted) V.c_drops = 1u; V.c_until = retry; }
@@ -3940,11 +4023,15 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
 }
 static void gvc_store(const char *why)
 {
-    char text[512];
-    if (!GC.v.ok && !GC.z.ok && !GC.vfails && !(g_camcb && g_gvc_cam[0])) return;
+    char text[640];
+    if (!GC.v.ok && !GC.z.ok && !GC.vfails && !GC.nban && !(g_camcb && g_gvc_cam[0])) return;
     int ok = gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails);
     size_t k = strlen(text);
     if (ok && GC.vfails) { ok = snprintf(text + k, sizeof(text) - k, "vfails %u\n", GC.vfails) < (int)(sizeof(text) - k); k = strlen(text); }
+    for (uint32_t i = 0; ok && i < GC.nban && i < 8u; i++) {
+        ok = snprintf(text + k, sizeof(text) - k, "ban %010llx\n", (unsigned long long)GC.ban[i]) < (int)(sizeof(text) - k);
+        k = strlen(text);
+    }
     if (ok && g_camcb && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
     if (!ok || !gvc_fs_write(GC.path, text)) {
         lg("gvcache store FAILED %s (%s)\n", GC.path, why);
@@ -3962,20 +4049,23 @@ static void gvc_drop(const char *why)
     lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
     if (g_camcb) g_gvc_cam[0] = 0;
-    GC.file = 0; GC.fails = 0; GC.v_f0 = 0;
+    GC.file = 0; GC.fails = 0; GC.v_f0 = 0; GC.nban = 0;
     gvc_v_drop_clear();
 }
 static void gvc_load(void)
 {
-    char text[512];
+    char text[640];
     snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
     int n = gvc_fs_read(GC.path, text, (int)sizeof(text));
     if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
     const char *why = "";
     uint64_t vf = 0;
+    GC.nban = 0;
     if (g_camcb) g_gvc_cam[0] = 0;
     for (const char *l = text; *l; ) {
+        uint64_t ba = 0;
         if (!strncmp(l, "vfails ", 7)) gvc_kv(l, "vfails", 0, &vf);
+        else if (!strncmp(l, "ban ", 4) && gvc_kv(l, "ban", 1, &ba)) (void)gvc_ban_add(ba);
         else if (g_camcb && !strncmp(l, "cam ", 4)) {
             size_t cl = 0;
             while (l[cl] && l[cl] != '\n' && l[cl] != '\r' && cl + 1u < sizeof(g_gvc_cam)) { g_gvc_cam[cl] = l[cl]; cl++; }
@@ -3986,8 +4076,8 @@ static void gvc_load(void)
     }
     GC.vfails = vf > 99u ? 99u : (uint32_t)vf;
     if (!gvc_parse(text, g_title, g_appver, &GC.v, &GC.z, &GC.fails, &why) &&
-        !((GC.vfails || (g_camcb && g_gvc_cam[0])) && strcmp(why, "no usable entry") == 0)) {
-        GC.vfails = 0;
+        !((GC.vfails || GC.nban || (g_camcb && g_gvc_cam[0])) && strcmp(why, "no usable entry") == 0)) {
+        GC.vfails = 0; GC.nban = 0;
         if (g_camcb) g_gvc_cam[0] = 0;
         memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z)); GC.fails = 0;
         lg("gvcache %s not used: %s (running %s ver %s); replaced when a target is confirmed\n", GC.path, why, g_title,
@@ -3996,6 +4086,8 @@ static void gvc_load(void)
     }
     GC.file = 1;
     GC.v_f0 = GC.v.ok && GC.fails == 0;
+    if (GC.v.ok) (void)gvc_ban_del(GC.v.addr);
+    if (g_mvfg) gvc_ban_sync_dead();
     if (GC.vfails >= GVC_FAIL_MAX && g_mvfg) {
         g_mvw_gaveup = 1;
         lg("gvcache: the velocity search gave up in %u sessions of title %s ver %s: no game vectors (delete %s to try "
@@ -4209,6 +4301,7 @@ static void gvc_confirm(void)
                 reset = 1;
             } else if (GC.v.ok && GC.v.addr == e.addr) reset = 1;   // the cached target found again and confirmed
             if (GC.vfails) { GC.vfails = 0; dirty = 1; }
+            if (gvc_ban_del(e.addr)) dirty = 1;
             gvw_note("CONFIRMED velocity %010llx%s%s%s, stored in gvcache\n", (unsigned long long)e.addr,
                      e.dec ? " decode '" : "", e.dec ? e.dname : "", e.dec ? "'" : "");
             if (g_mvsearch) g_sum_found_req = 1;   // the FOUND SUMMARY (gvs_tick)
@@ -4256,6 +4349,10 @@ static void gvc_tick(uint64_t now)
     if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
     if (req & GVC_REQ_V_UNREADABLE) gvc_unreadable(now, 0);
     if (req & GVC_REQ_Z_UNREADABLE) gvc_unreadable(now, 1);
+    if (req & GVC_REQ_V_BAN) {
+        uint64_t ba = __atomic_load_n(&g_gvc_ban_addr, __ATOMIC_ACQUIRE);
+        if ((!GC.v.ok || GC.v.addr != ba) && gvc_ban_add(ba)) gvc_store("candidate banned");
+    }
     if (req & GVC_REQ_V_GIVEUP) { GC.vfails++; gvc_store("velocity search gave up"); }
     gvc_confirm();
     if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
@@ -5454,7 +5551,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_scan_cpu_us = 0; g_scan_walk_seen = 0; g_sum_t_game0 = 0; g_sum_t_trust = 0;
     g_scan_min = 8u; g_scan_cpu_ms = 15000u;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
-    memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0;
+    memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0; g_gvc_ban_addr = 0;
     g_mvw_ndead = 0; g_mvw_gaveup = 0; g_mv_cvoff = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);

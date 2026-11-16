@@ -706,8 +706,27 @@ static int cv_c2_shadow_build(void)
 #if defined(GV_HAS_WIDE) && defined(CV_W_COUNT)
 #define CV_WIDE 1
 static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, cv_mv_zrun;
+static uint64_t cv_mv_paddr, cv_mv_drop_addr;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
+static uint32_t cv_mv_subpx, cv_mv_sgood, cv_mv_sbad, cv_mv_dmov;
+#if CV_GMV_STATS_BYTES >= 3072u
+/* Shadow wide decode: 1 = screen has >= 8 cells of verified multi-pixel own flow (>= 2 px, e_own <= 0.5 e0) while
+   almost no cells (< 8) have |decoded_v| >= 0.5 px (e.g. 'px' / '-px' on an NDC/UV buffer); -1 = vectors reach >= 0.5 px;
+   0 = quiet / uninformative frame (does not advance or reset cv_mv_subpx). */
+static int canvas_mv_subpx_moving(const float *st)
+{
+    uint32_t vmov = 0, omov = 0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        float e0 = st[4u * j + 1u], mag = st[4u * j + 2u];
+        float fx = st[256u + 4u * j], fy = st[256u + 4u * j + 1u];
+        float eown = st[512u + 4u * j];
+        if (mag >= .5f) vmov++;
+        if (e0 > .02f && fx * fx + fy * fy >= 4.f && eown >= 0.f && eown <= .5f * e0) omov++;
+    }
+    return vmov < 8u && omov >= 8u ? 1 : (vmov >= 8u ? -1 : 0);
+}
+#endif
 #endif
 #else
 #define CV_WIDE 0
@@ -1571,24 +1590,51 @@ static void canvas_harvest(void)
     }
 #endif
     if (cv_mv_pend && reason == 0.f) {
+        const float *mst = (const float *)(g_work + CV_O(GMV_STATS));
 #if CV_WIDE
-        int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+        int r = canvas_mv_check(mst);
 #if CV_TRUST && defined(GV_HAS_FIT)
         /* review R-GC1: the bad run belongs to one target generation (a decode the fit inserted does not inherit it);
            a px-scale decode must explain more of the motion (a scale error passes 0.75) */
-        if (cv_mv_pgen != cv_mv_bgen) { cv_mv_bgen = cv_mv_pgen; cv_mv_bad = 0; }
-        if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k((const float *)(g_work + CV_O(GMV_STATS)), .5f);
+        if (cv_mv_pgen != cv_mv_bgen) {
+            cv_mv_bgen = cv_mv_pgen;
+            cv_mv_bad = 0;
+            cv_mv_subpx = 0;
+            cv_mv_sgood = 0;
+            cv_mv_sbad = 0;
+            cv_mv_dmov = 0;
+        }
+        if (gv_mvfg_moving(mst)) cv_mv_dmov++;
+        if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);
 #endif
         if (cv_mv_wpend) {
             if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
             if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
             else if (r < 0) cv_mv_zrun = 0;
-            else if (cv_mv_wgood < 30u && gv_mvfg_check_wide((const float *)(g_work + CV_O(GMV_STATS)))) {
+            else if (cv_mv_wgood < 30u && gv_mvfg_check_wide(mst)) {
                 if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }   /* -> the drop below */
             } else cv_mv_zrun = 0;
+#if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
+            if (cv_mv_spend && cv_mv_wgood < 30u) {
+                if (r > 0) {
+                    cv_mv_subpx = 0;
+                    cv_mv_sgood++;
+                } else if (r == 0) {
+                    int sp = canvas_mv_subpx_moving(mst);
+                    if (sp < 0) cv_mv_subpx = 0;
+                    else if (sp > 0 && ++cv_mv_subpx >= 15u) {
+                        cv_mv_subpx = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u);
+                    }
+                } else {
+                    cv_mv_sbad++;
+                    if (cv_mv_sbad >= 20u && cv_mv_sbad > cv_mv_sgood && cv_mv_bad < 14u)
+                        cv_mv_bad = 14u;   /* noisy partial-axis match (bad > good over >= 20 bad frames): fail now */
+                }
+            }
+#endif
         }
 #else
-        int r = canvas_mv_check((const float *)(g_work + CV_O(GMV_STATS)));
+        int r = canvas_mv_check(mst);
 #endif
 #if CV_TRUST
         if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
@@ -1645,6 +1691,13 @@ static void canvas_harvest(void)
                     int nodrop = seeded;
 #endif
 #if CV_WIDE
+                    if (cv_mv_wpend) {
+                        if (cv_mv_drops == 0u) cv_mv_drop_addr = cv_mv_paddr;
+                        else if (cv_mv_paddr && cv_mv_paddr != cv_mv_drop_addr) {
+                            cv_mv_drop_addr = cv_mv_paddr;
+                            cv_mv_drops = 0u;   /* per-candidate decode drop budget across distinct wide buffers */
+                        }
+                    }
                     uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
                     if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
                     if (!nodrop && ++cv_mv_drops >= lim) {
@@ -1660,7 +1713,15 @@ static void canvas_harvest(void)
                                         "drop (%u of %u used)\n", cv_mv_drops, lim);
                     else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
 #if defined(GV_HAS_SCAN)
-                    gv_mvfg_fail_why((cv_mv_why ? cv_mv_why : 1u) | (cv_mv_off ? 0x100u : 0u));
+                    {
+                        uint32_t fwhy = (cv_mv_why ? cv_mv_why : 1u) | (cv_mv_off ? 0x100u : 0u);
+#if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
+                        uint32_t dmov = cv_mv_dmov < 0xFFFFu ? cv_mv_dmov : 0xFFFFu;
+                        fwhy |= 0x8000u | (dmov << 16);
+                        cv_mv_dmov = 0u;
+#endif
+                        gv_mvfg_fail_why(fwhy);
+                    }
                     cv_mv_why = 0;
 #endif
 #if CV_TRUST && defined(GV_HAS_FIT)
@@ -2367,6 +2428,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode;   /* cam_mv / egomo: no gv_wide calibration / fit */
     cv_mv_wpgen = mgen;
+    cv_mv_paddr = maddr;
 #if defined(GV_HAS_FIT)
     cv_mv_wpstrict = cv_mv_wpend && gv_mvfg_wide_strict();
 #endif
