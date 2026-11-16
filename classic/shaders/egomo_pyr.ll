@@ -1,9 +1,10 @@
 ; user_sgprs=2
 ; tgid_y=1
-; EGOMO pass 1 (egomo_pyr): anti-aliased 480x270 (L4), 120x68 (L16) u8 and 60x34 (L32) u16 luma pyramids of A and B.
-; Dispatch (30, 34) groups of 64 lanes. Each group covers 16x8 L4 cells (64x32 display px), 4x2 L16 cells, and 2x1 L32 cells.
+; EGOMO pass 1 (egomo_pyr): fused dual-plane anti-aliased 480x270 (L4), 120x68 (L16) u8 and 60x34 (L32) u16 luma pyramids.
+; Dispatch (30, 34) groups of 64 lanes. Fuses A and B pyramid reduction across all 64 lanes using 2 workgroup barriers
+; instead of 5: all 64 lanes pack L4 dwords (0..31 -> A4, 32..63 -> B4), 16 lanes reduce L16, and 4 lanes emit L16+L32.
 ; L32 (60x34 u16 sums of 2x2 L16 cells in [0..1020]) is packed at +0x2000 inside V# A16_y / B16_y when size >= 0x3100.
-; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch.
+; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch, <= 24 VGPRs.
 ; table (CV_EGO_TAB): +0x00 T# A, +0x20 T# B, +0x60 S#, +0x80 V# A4_y, +0x90 V# B4_y, +0xA0 V# A16_y, +0xB0 V# B16_y
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
@@ -14,8 +15,8 @@ declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare i32 @llvm.umin.i32(i32, i32)
 
-@l4f = internal addrspace(3) global [128 x float] undef, align 16
-@l16u = internal addrspace(3) global [8 x i32] undef, align 16
+@l4f = internal addrspace(3) global [256 x float] undef, align 16
+@l16u = internal addrspace(3) global [16 x i32] undef, align 16
 
 define internal float @tap_luma(<8 x i32> %t, <4 x i32> %s, float %u, float %v) alwaysinline {
   %c = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 7, float %u, float %v, <8 x i32> %t, <4 x i32> %s, i1 false, i32 0, i32 0)
@@ -65,9 +66,22 @@ define internal i32 @u8q(float %v) alwaysinline {
   ret i32 %u
 }
 
-define internal void @pyr_plane(<8 x i32> %t, <4 x i32> %sm, <4 x i32> %v4, <4 x i32> %v16,
-                                i32 %gx, i32 %gy, i32 %tid, i1 %sync_end) alwaysinline {
+define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
+  %ta = load <8 x i32>, ptr addrspace(4) %tbl, align 32, !invariant.load !0
+  %pb = getelementptr i8, ptr addrspace(4) %tbl, i64 32
+  %tb = load <8 x i32>, ptr addrspace(4) %pb, align 32, !invariant.load !0
+  %ps = getelementptr i8, ptr addrspace(4) %tbl, i64 96
+  %sm = load <4 x i32>, ptr addrspace(4) %ps, align 16, !invariant.load !0
+  %pa4 = getelementptr i8, ptr addrspace(4) %tbl, i64 128
+  %va4 = load <4 x i32>, ptr addrspace(4) %pa4, align 16, !invariant.load !0
+  %pb4 = getelementptr i8, ptr addrspace(4) %tbl, i64 144
+  %vb4 = load <4 x i32>, ptr addrspace(4) %pb4, align 16, !invariant.load !0
+  %pa16 = getelementptr i8, ptr addrspace(4) %tbl, i64 160
+  %va16 = load <4 x i32>, ptr addrspace(4) %pa16, align 16, !invariant.load !0
+  %pb16 = getelementptr i8, ptr addrspace(4) %tbl, i64 176
+  %vb16 = load <4 x i32>, ptr addrspace(4) %pb16, align 16, !invariant.load !0
+
   %tx = and i32 %tid, 7
   %ty = lshr i32 %tid, 3
   %gx16 = shl i32 %gx, 4
@@ -76,36 +90,60 @@ entry:
   %x0 = add i32 %gx16, %tx2
   %x1 = or i32 %x0, 1
   %y4 = add i32 %gy8, %ty
-  %l0 = call float @cell4_luma(<8 x i32> %t, <4 x i32> %sm, i32 %x0, i32 %y4)
-  %l1 = call float @cell4_luma(<8 x i32> %t, <4 x i32> %sm, i32 %x1, i32 %y4)
+  br label %pl_samp_loop
+pl_samp_loop:
+  %pls = phi i32 [ 0, %entry ], [ %plsn, %pl_samp_nx ]
+  %is_pb = icmp eq i32 %pls, 1
+  br i1 %is_pb, label %samp_b, label %samp_a
+samp_a:
+  %la0 = call float @cell4_luma(<8 x i32> %ta, <4 x i32> %sm, i32 %x0, i32 %y4)
   %li0 = shl i32 %tid, 1
+  %pla0 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %li0
+  store float %la0, ptr addrspace(3) %pla0, align 4
+  %la1 = call float @cell4_luma(<8 x i32> %ta, <4 x i32> %sm, i32 %x1, i32 %y4)
   %li1 = or i32 %li0, 1
-  %pl0 = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %li0
-  %pl1 = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %li1
-  store float %l0, ptr addrspace(3) %pl0, align 4
-  store float %l1, ptr addrspace(3) %pl1, align 4
+  %pla1 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %li1
+  store float %la1, ptr addrspace(3) %pla1, align 4
+  br label %pl_samp_nx
+samp_b:
+  %lb0 = call float @cell4_luma(<8 x i32> %tb, <4 x i32> %sm, i32 %x0, i32 %y4)
+  %li0_b = shl i32 %tid, 1
+  %bi0 = add i32 %li0_b, 128
+  %plb0 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %bi0
+  store float %lb0, ptr addrspace(3) %plb0, align 4
+  %lb1 = call float @cell4_luma(<8 x i32> %tb, <4 x i32> %sm, i32 %x1, i32 %y4)
+  %li1_b = or i32 %li0_b, 1
+  %bi1 = add i32 %li1_b, 128
+  %plb1 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %bi1
+  store float %lb1, ptr addrspace(3) %plb1, align 4
+  br label %pl_samp_nx
+pl_samp_nx:
+  %plsn = add i32 %pls, 1
+  %mpls = icmp ult i32 %plsn, 2
+  br i1 %mpls, label %pl_samp_loop, label %samp_done
+samp_done:
+
   fence syncscope("workgroup") release
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
 
-  %in32 = icmp ult i32 %tid, 32
-  br i1 %in32, label %st4, label %after4
-st4:
-  %r4 = lshr i32 %tid, 2
-  %c4g = and i32 %tid, 3
+  %pl_id = lshr i32 %tid, 5
+  %lt32 = and i32 %tid, 31
+  %r4 = lshr i32 %lt32, 2
+  %c4g = and i32 %lt32, 3
   %c4 = shl i32 %c4g, 2
   %yr4 = add i32 %gy8, %r4
   %iny4 = icmp ult i32 %yr4, 270
   br i1 %iny4, label %st4_do, label %after4
 st4_do:
   %b4i = shl i32 %tid, 2
-  %p40 = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i
   %b4i1 = or i32 %b4i, 1
-  %p41 = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i1
   %b4i2 = or i32 %b4i, 2
-  %p42 = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i2
   %b4i3 = or i32 %b4i, 3
-  %p43 = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i3
+  %p40 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i
+  %p41 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i1
+  %p42 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i2
+  %p43 = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %b4i3
   %f40 = load float, ptr addrspace(3) %p40, align 4
   %f41 = load float, ptr addrspace(3) %p41, align 4
   %f42 = load float, ptr addrspace(3) %p42, align 4
@@ -123,31 +161,41 @@ st4_do:
   %row4 = mul i32 %yr4, 480
   %col4 = add i32 %gx16, %c4
   %off4 = add i32 %row4, %col4
-  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk4, <4 x i32> %v4, i32 %off4, i32 0, i32 0)
+  %is_plb4 = icmp ne i32 %pl_id, 0
+  br i1 %is_plb4, label %st4_b, label %st4_a
+st4_a:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk4, <4 x i32> %va4, i32 %off4, i32 0, i32 0)
+  br label %after4
+st4_b:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk4, <4 x i32> %vb4, i32 %off4, i32 0, i32 0)
   br label %after4
 
 after4:
-  %in8 = icmp ult i32 %tid, 8
-  br i1 %in8, label %do16, label %sync16
+  %in16 = icmp ult i32 %tid, 16
+  br i1 %in16, label %do16, label %sync16
 do16:
-  %r16 = lshr i32 %tid, 2
-  %c16 = and i32 %tid, 3
+  %pl16 = lshr i32 %tid, 3
+  %lt8 = and i32 %tid, 7
+  %r16 = lshr i32 %lt8, 2
+  %c16 = and i32 %lt8, 3
   %rb = shl i32 %r16, 2
   %cb = shl i32 %c16, 2
+  %pl_off = shl i32 %pl16, 7
   br label %loop16
 loop16:
   %dr = phi i32 [ 0, %do16 ], [ %drn, %loop16 ]
   %acc = phi float [ 0.0, %do16 ], [ %accn, %loop16 ]
   %rr = add i32 %rb, %dr
   %ri0 = shl i32 %rr, 4
-  %idx0 = add i32 %ri0, %cb
+  %idx_a = add i32 %ri0, %cb
+  %idx0 = add i32 %pl_off, %idx_a
   %idx1 = add i32 %idx0, 1
   %idx2 = add i32 %idx0, 2
   %idx3 = add i32 %idx0, 3
-  %q0p = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx0
-  %q1p = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx1
-  %q2p = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx2
-  %q3p = getelementptr [128 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx3
+  %q0p = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx0
+  %q1p = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx1
+  %q2p = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx2
+  %q3p = getelementptr [256 x float], ptr addrspace(3) @l4f, i32 0, i32 %idx3
   %v00 = load float, ptr addrspace(3) %q0p, align 4
   %v01 = load float, ptr addrspace(3) %q1p, align 4
   %v02 = load float, ptr addrspace(3) %q2p, align 4
@@ -162,7 +210,7 @@ loop16:
 done16:
   %m16 = fmul float %accn, 0.0625
   %q16 = call i32 @u8q(float %m16)
-  %pu16 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 %tid
+  %pu16 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %tid
   store i32 %q16, ptr addrspace(3) %pu16, align 4
   br label %sync16
 
@@ -170,17 +218,21 @@ sync16:
   fence syncscope("workgroup") release
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
-  %in2 = icmp ult i32 %tid, 2
-  br i1 %in2, label %st16, label %chk_sync_end
+
+  %in4 = icmp ult i32 %tid, 4
+  br i1 %in4, label %st16, label %done
 st16:
+  %pl_s = lshr i32 %tid, 1
+  %row_s = and i32 %tid, 1
+  %is_b16 = icmp ne i32 %pl_s, 0
   %u0i = shl i32 %tid, 2
   %u1i = or i32 %u0i, 1
   %u2i = or i32 %u0i, 2
   %u3i = or i32 %u0i, 3
-  %pu0 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u0i
-  %pu1 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u1i
-  %pu2 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u2i
-  %pu3 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u3i
+  %pu0 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u0i
+  %pu1 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u1i
+  %pu2 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u2i
+  %pu3 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u3i
   %b0 = load i32, ptr addrspace(3) %pu0, align 4
   %b1 = load i32, ptr addrspace(3) %pu1, align 4
   %b2 = load i32, ptr addrspace(3) %pu2, align 4
@@ -192,22 +244,33 @@ st16:
   %ob1 = or i32 %sb2, %sb3
   %pk16 = or i32 %ob0, %ob1
   %gy2 = shl i32 %gy, 1
-  %yr16 = add i32 %gy2, %tid
+  %yr16 = add i32 %gy2, %row_s
   %row16 = mul i32 %yr16, 120
   %gx4 = shl i32 %gx, 2
   %off16 = add i32 %row16, %gx4
-  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk16, <4 x i32> %v16, i32 %off16, i32 0, i32 0)
-  %is_t0 = icmp eq i32 %tid, 0
-  %v16_sz = extractelement <4 x i32> %v16, i32 2
+  br i1 %is_b16, label %st16_b, label %st16_a
+st16_a:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk16, <4 x i32> %va16, i32 %off16, i32 0, i32 0)
+  br label %st16_after
+st16_b:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk16, <4 x i32> %vb16, i32 %off16, i32 0, i32 0)
+  br label %st16_after
+st16_after:
+  %is_row0 = icmp eq i32 %row_s, 0
+  %v16_sz = extractelement <4 x i32> %va16, i32 2
   %has32 = icmp uge i32 %v16_sz, 12544
-  %do32 = and i1 %is_t0, %has32
-  br i1 %do32, label %st32, label %chk_sync_end
+  %do32 = and i1 %is_row0, %has32
+  br i1 %do32, label %st32, label %done
 
 st32:
-  %pu4 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 4
-  %pu5 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 5
-  %pu6 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 6
-  %pu7 = getelementptr [8 x i32], ptr addrspace(3) @l16u, i32 0, i32 7
+  %u4i = add i32 %u0i, 4
+  %u5i = add i32 %u0i, 5
+  %u6i = add i32 %u0i, 6
+  %u7i = add i32 %u0i, 7
+  %pu4 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u4i
+  %pu5 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u5i
+  %pu6 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u6i
+  %pu7 = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %u7i
   %b4 = load i32, ptr addrspace(3) %pu4, align 4
   %b5 = load i32, ptr addrspace(3) %pu5, align 4
   %b6 = load i32, ptr addrspace(3) %pu6, align 4
@@ -225,39 +288,17 @@ st32:
   %idx32 = add i32 %row32, %gx2
   %off32_rel = shl i32 %idx32, 1
   %off32 = add i32 %off32_rel, 8192
-  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk32, <4 x i32> %v16, i32 %off32, i32 0, i32 0)
-  br label %chk_sync_end
-
-chk_sync_end:
-  br i1 %sync_end, label %do_sync_end, label %done
-do_sync_end:
-  fence syncscope("workgroup") release
-  call void @llvm.amdgcn.s.barrier()
-  fence syncscope("workgroup") acquire
+  br i1 %is_b16, label %st32_b, label %st32_a
+st32_a:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk32, <4 x i32> %va16, i32 %off32, i32 0, i32 0)
   br label %done
+st32_b:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %pk32, <4 x i32> %vb16, i32 %off32, i32 0, i32 0)
+  br label %done
+
 done:
   ret void
 }
 
-define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
-entry:
-  %ta = load <8 x i32>, ptr addrspace(4) %tbl, align 32, !invariant.load !0
-  %pb = getelementptr i8, ptr addrspace(4) %tbl, i64 32
-  %tb = load <8 x i32>, ptr addrspace(4) %pb, align 32, !invariant.load !0
-  %ps = getelementptr i8, ptr addrspace(4) %tbl, i64 96
-  %sm = load <4 x i32>, ptr addrspace(4) %ps, align 16, !invariant.load !0
-  %pa4 = getelementptr i8, ptr addrspace(4) %tbl, i64 128
-  %va4 = load <4 x i32>, ptr addrspace(4) %pa4, align 16, !invariant.load !0
-  %pb4 = getelementptr i8, ptr addrspace(4) %tbl, i64 144
-  %vb4 = load <4 x i32>, ptr addrspace(4) %pb4, align 16, !invariant.load !0
-  %pa16 = getelementptr i8, ptr addrspace(4) %tbl, i64 160
-  %va16 = load <4 x i32>, ptr addrspace(4) %pa16, align 16, !invariant.load !0
-  %pb16 = getelementptr i8, ptr addrspace(4) %tbl, i64 176
-  %vb16 = load <4 x i32>, ptr addrspace(4) %pb16, align 16, !invariant.load !0
-  call void @pyr_plane(<8 x i32> %ta, <4 x i32> %sm, <4 x i32> %va4, <4 x i32> %va16, i32 %gx, i32 %gy, i32 %tid, i1 true)
-  call void @pyr_plane(<8 x i32> %tb, <4 x i32> %sm, <4 x i32> %vb4, <4 x i32> %vb16, i32 %gx, i32 %gy, i32 %tid, i1 false)
-  ret void
-}
-
-attributes #0 = { "amdgpu-flat-work-group-size"="64,64" "amdgpu-waves-per-eu"="10,10" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }
+attributes #0 = { "amdgpu-flat-work-group-size"="64,64" "amdgpu-num-vgpr"="24" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }
 !0 = !{}

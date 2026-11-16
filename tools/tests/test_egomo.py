@@ -1218,8 +1218,8 @@ static const uint32_t egomo_bm_code[4]    = { 5, 6, 7, 8 };
 static const uint32_t egomo_solve_code[4] = { 9, 10, 11, 12 };
 static const uint32_t egomo_vec_code[4]   = { 13, 14, 15, 16 };
 static const uint32_t egomo_ref_code[4]   = { 17, 18, 19, 20 };
-#define EGOMO_PYR_RSRC1   0x002C0185u
-#define EGOMO_PYR_RSRC2   0x00010184u
+#define EGOMO_PYR_RSRC1   0x002C0105u
+#define EGOMO_PYR_RSRC2   0x00018184u
 #define EGOMO_BM_RSRC1    0x002C0185u
 #define EGOMO_BM_RSRC2    0x00080184u
 #define EGOMO_SOLVE_RSRC1 0x002C0145u

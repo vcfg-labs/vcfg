@@ -2252,7 +2252,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(epg >> 8); *p++ = (uint32_t)(epg >> 40);
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = ep[ei].r1; *p++ = ep[ei].r2;
             *p++ = PKT3(0x15, 4, 1); *p++ = ep[ei].gx; *p++ = ep[ei].gy; *p++ = 1; *p++ = 1;
-            PASS_BARRIER();
+            if (ei < 5u) PASS_BARRIER();   /* post-egomo_ref barrier omitted: maddr is read only after box8..gmv_clear barriers */
         }
         p = canvas_stamp(p, ets + 8u, 1, 0);
     }
