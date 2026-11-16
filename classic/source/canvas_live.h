@@ -2125,6 +2125,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_PC
                 if (cv_ego_last_src && ego_src) { cv_pc_vseq = 0u; cv_pc_vgen = 0u; }
 #endif
+                if (cv_ego_last_src != 3u && !cv_mv_prev && ego_src == 3u && !shadow)
+                    t[60] = t[61] = 1u;   /* shadow / own flow -> active egomo: cold copy-B frame avoids gmv_gather step */
             }
             cv_ego_last_src = ego_src;
         }
