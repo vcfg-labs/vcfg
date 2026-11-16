@@ -375,7 +375,49 @@ declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.umin.i32(i32, i32)
 declare i32 @llvm.abs.i32(i32, i1 immarg)
+
+define i32 @host_amdgcn_sad.u8(i32 %a, i32 %b, i32 %c) {
+  %a0 = and i32 %a, 255
+  %b0 = and i32 %b, 255
+  %d0 = sub i32 %a0, %b0
+  %ad0 = call i32 @llvm.abs.i32(i32 %d0, i1 false)
+  %a1s = lshr i32 %a, 8
+  %b1s = lshr i32 %b, 8
+  %a1 = and i32 %a1s, 255
+  %b1 = and i32 %b1s, 255
+  %d1 = sub i32 %a1, %b1
+  %ad1 = call i32 @llvm.abs.i32(i32 %d1, i1 false)
+  %a2s = lshr i32 %a, 16
+  %b2s = lshr i32 %b, 16
+  %a2 = and i32 %a2s, 255
+  %b2 = and i32 %b2s, 255
+  %d2 = sub i32 %a2, %b2
+  %ad2 = call i32 @llvm.abs.i32(i32 %d2, i1 false)
+  %a3 = lshr i32 %a, 24
+  %b3 = lshr i32 %b, 24
+  %d3 = sub i32 %a3, %b3
+  %ad3 = call i32 @llvm.abs.i32(i32 %d3, i1 false)
+  %s01 = add i32 %ad0, %ad1
+  %s23 = add i32 %ad2, %ad3
+  %s03 = add i32 %s01, %s23
+  %res = add i32 %s03, %c
+  ret i32 %res
+}
+
+define i32 @host_amdgcn_alignbyte(i32 %hi, i32 %lo, i32 %sel) {
+  %b = and i32 %sel, 3
+  %sh = shl i32 %b, 3
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi to i64
+  %hish = shl i64 %hi64, 32
+  %comb = or i64 %lo64, %hish
+  %sh64 = zext i32 %sh to i64
+  %r64 = lshr i64 %comb, %sh64
+  %r = trunc i64 %r64 to i32
+  ret i32 %r
+}
 
 define float @host_amdgcn_rcp.f32(float %x) {
   %r = fdiv float 1.0, %x

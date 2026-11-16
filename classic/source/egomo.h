@@ -400,20 +400,17 @@ static inline double ego_irls_refine_R(const ego_pt_t *pts, int n, float *scratc
 
     float sig = 6.0f;
     for (int it = 0; it < iters; ++it) {
-        if (it < 2) {
-            int ninl = 0;
-            const float *q0 = cur_b;
-            for (int i = 0; i < n; i += 2, q0 += 12) {
-                float rn2 = q0[0];
-                if (rn2 >= 0.0f) {
-                    float tol = 3.0f + 0.05f * pts[i].mag;
-                    if (rn2 < 4.0f * tol * tol) scratch[ninl++] = rn2;
-                }
+        int ninl = 0;
+        const float *q0 = cur_b;
+        int st_s = (n > 96) ? 4 : 2, st_q = st_s * 6;
+        for (int i = 0; i < n; i += st_s, q0 += st_q) {
+            float rn2 = q0[0];
+            if (rn2 >= 0.0f) {
+                float tol = 3.0f + 0.05f * pts[i].mag;
+                if (rn2 < 4.0f * tol * tol) scratch[ninl++] = rn2;
             }
-            sig = (ninl >= 6) ? (1.4826f * ego_sqrtf(ego_kth_f(scratch, ninl, ninl >> 1))) : 6.0f;
-        } else {
-            sig *= 0.90f;
         }
+        sig = (ninl >= 6) ? (1.4826f * ego_sqrtf(ego_kth_f(scratch, ninl, ninl >> 1))) : 6.0f;
         if (sig < 0.75f) sig = 0.75f;
         if (sig > 12.0f) sig = 12.0f;
         int huber = (it == 0);
@@ -932,9 +929,9 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
         best6_t[0] = (double)best6_x[3]; best6_t[1] = (double)best6_x[4]; best6_t[2] = (double)best6_x[5];
     }
 
-    /* Refine in 6-DoF: seed from DLT6 directly when it clearly beats R3 (< 0.88x), else seed from R3 and only try DLT6 if R6 didn't converge cleanly */
+    /* Refine in 6-DoF: seed from DLT6 directly when it beats R3 (< 0.96x), else seed from R3 and only try DLT6 if R6 didn't converge cleanly */
     double R6[9], t6[3] = {0}, inl6 = 0.0, min_pz = 1.0, sc6 = 1e9;
-    int dlt_first = (have_best6 && best6_dlt_sc < sc3_ransac * 0.88f && best6_dlt_sc < 0.99f);
+    int dlt_first = (have_best6 && best6_dlt_sc < sc3_ransac * 0.96f && best6_dlt_sc < 0.99f);
     if (dlt_first) {
         for (int c = 0; c < 9; ++c) R6[c] = best6_R[c];
         t6[0] = best6_t[0]; t6[1] = best6_t[1]; t6[2] = best6_t[2];
@@ -953,7 +950,7 @@ static inline int egomo_fit_pose_cpu(const ego_samp_t *samp, float fx, float fy,
         for (int c = 0; c < 9; ++c) R6[c] = R3[c];
         if (sc3 < 1e8)
             sc6 = ego_irls_refine_R(pts, n, scratch_f, R6, t6, 6, (double)fx, (double)fy, rho_p90, 3, &inl6, &min_pz, rho_p80);
-        if (have_best6 && best6_dlt_sc < sc3_ransac * 1.15f && best6_dlt_sc < 0.99f && !(sc6 < 0.16 && sc6 < sc3 - 0.01)) {
+        if (have_best6 && best6_dlt_sc < sc3_ransac * 1.15f && best6_dlt_sc < 0.99f && !(sc6 < 0.025 && sc6 < sc3 - 0.01)) {
             double R6b[9], t6b[3] = { best6_t[0], best6_t[1], best6_t[2] }, inl6b = 0.0, mpzb = 1.0;
             for (int c = 0; c < 9; ++c) R6b[c] = best6_R[c];
             double sc6b = ego_irls_refine_R(pts, n, scratch_f, R6b, t6b, 6, (double)fx, (double)fy, rho_p90, 3, &inl6b, &mpzb, rho_p80);
