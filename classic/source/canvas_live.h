@@ -2525,7 +2525,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         memcpy(et + 16, t + CV_ZTEX / 4u, 32u);                                           /* +0x40 T# Z */
         memcpy(et + 24, t + 56, 16u);                                                     /* +0x60 S# normalized */
         _Static_assert(0x0C8000u <= CV_HUD_OFFSET && 0x0C8000u <= CV_A4_OFFSET && 0x0C8000u <= CV_GMV_VEC_OFFSET, "egomo garlic scratch");
-        uint64_t esrc = (pool && !(g_cv_np & CV_NP_SCRATCH)) ? pool : ebase;              /* transient pyramids & raw vectors in WB_GARLIC scratch (0 B extra DM) */
+        int ego_garlic = pool && !(g_cv_np & CV_NP_SCRATCH);                              /* transient pyramids & raw vectors in WB_GARLIC scratch (0 B extra DM) */
+        uint64_t esrc = ego_garlic ? pool : ebase + 0x080000u;                            /* flex fallback: the arena's own +0x080000.. (never aliases ego_vec_out at +0) */
         uint32_t ego_lite = (cv_ego_lite || shadow) ? 2u : 0u;
         uint32_t ego_warm = (!cold && cv_ego_pseq != 0u && seq == cv_ego_pseq + 1u) ? 0u : 4u;
         et[28] = (uint32_t)(zrev != 0) | ego_lite | ego_warm; et[29] = seq;
