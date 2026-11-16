@@ -64,6 +64,8 @@ static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: th
 #define CV_EGO_GEN 0xE60D0001u
 #define CV_EGO_CONF 30u
 #define CV_EGO_MAX_DROPS 5u
+#define CV_EGO_SH_TAKE 4u                   /* unconfirmed egomo shadow duty cycle: 4 / 32 frames (~0.5 ms/frame avg) */
+#define CV_EGO_SH_DT_MAX_US 34500u          /* skip egomo shadow completely when game frame period > 34.5 ms */
 _Static_assert(CV_TABLE_BYTES <= CV_EGO_TAB && CV_EGO_TAB + 256u <= CV_STAMPS, "egomo table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_EGO_STAMP && CV_EGO_STAMP + 16u <= CV_DCB, "egomo stamps");
 static void *cv_ego_buf;
@@ -73,6 +75,7 @@ static uint32_t cv_ego_pend, cv_ego_spend, cv_ego_spar, cv_ego_pseq;
 static uint32_t cv_ego_conf, cv_ego_good, cv_ego_bad, cv_ego_neutral, cv_ego_run, cv_ego_logged, cv_ego_drops;
 static uint32_t cv_ego_wgood, cv_ego_wbad, cv_ego_wneutral, cv_ego_used, cv_ego_shadow_n, cv_ego_frames, cv_ego_tn;
 static uint32_t cv_ego_why_logged, cv_ego_conf_seq, cv_ego_coex_seq0, cv_ego_last_src, cv_ego_coex_conf;
+static uint32_t cv_ego_sh_seq0, cv_ego_sh_armed, cv_ego_dt_logged;
 static uint64_t cv_ego_coex_addr;
 static uint64_t cv_ego_ticks;
 #endif
@@ -1372,6 +1375,7 @@ static void canvas_ego_judge(int r)
            cv_ego_conf ? "CONFIRMED (bad <= 20%): used for the generated frame" : "dropped back to the shadow",
            cv_ego_good, cv_ego_neutral, cv_ego_bad, cv_ego_run >= 15u ? ", 15 bad in a row" : "");
         cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+        cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u;
         gv_egomo_confirm((int)cv_ego_conf);
         if (!cv_ego_conf) canvas_ego_dropped();
     }
@@ -1386,6 +1390,7 @@ static void canvas_ego_window(int frames)
         else
             lg("CANVAS: egomo no frame in a whole window: no longer confirmed\n");
         cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
+        cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u;
         gv_egomo_confirm(0);
         if (frames) canvas_ego_dropped();
     }
@@ -2045,6 +2050,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (gv_egomo_on()) {
         /* egomo runs whenever the midpoint frame would otherwise be built on own flow (no game vectors, or game-vector
            candidate still unconfirmed / failed check) and yields only to confirmed game vectors (or active cam_mv). */
+        if (!cv_ego_buf) { cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u; }
         uint32_t ego_why = 0u;
         if (cammode) ego_why = 2u;
         else if (vtgt && !vtgt_unconf) ego_why = 1u;
@@ -2052,10 +2058,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         else if (!zread) ego_why = 4u;
         else if (cold) ego_why = 5u;
         else if (cv_ego_drops >= CV_EGO_MAX_DROPS) ego_why = 6u;
+        else if (!cv_ego_conf && dt_us > CV_EGO_SH_DT_MAX_US) ego_why = 9u;
         else if (!canvas_ego_ready()) ego_why = 7u;
         if (ego_why) {
             if (ego_why == 1u || ego_why == 2u) cv_ego_logged = 0u;
-            if (ego_why != cv_ego_why_logged) {
+            if (ego_why == 9u) {
+                if (!cv_ego_dt_logged) {
+                    cv_ego_dt_logged = 1u;
+                    lg("CANVAS: egomo shadow skipped: game frame period %u us > %u us (seq=%u)\n",
+                       dt_us, CV_EGO_SH_DT_MAX_US, seq);
+                }
+            } else if (ego_why != cv_ego_why_logged) {
                 if (ego_why == 1u)
                     lg("CANVAS: egomo off: yielding to confirmed game vectors %010llx (seq=%u)\n",
                        (unsigned long long)maddr, seq);
@@ -2070,19 +2083,19 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 cv_ego_why_logged = ego_why;
             }
         } else {
-            int ego_take = 1;
+            if (!cv_ego_conf && !cv_ego_sh_armed) { cv_ego_sh_seq0 = seq; cv_ego_sh_armed = 1u; }
+            int ego_take = cv_ego_conf ? 1 : (((seq - cv_ego_sh_seq0) & 31u) < CV_EGO_SH_TAKE);
             if (vtgt_unconf && mvmode) {
                 if (!cv_ego_coex_conf) cv_ego_coex_seq0 = seq;
                 if (cv_ego_coex_addr != maddr || cv_ego_coex_conf != (1u + cv_ego_conf)) {
                     lg("CANVAS: egomo active while game vectors %010llx are unconfirmed (%s)\n",
                        (unsigned long long)maddr,
                        cv_ego_conf ? "egomo builds midpoint; 32/128 shadow slices check game vectors"
-                                   : "16/32 shadow slices shared with game vectors");
+                                   : "4/32 shadow slices shared with game vectors");
                     cv_ego_coex_addr = maddr;
                     cv_ego_coex_conf = 1u + cv_ego_conf;
                 }
-                ego_take = cv_ego_conf ? (((seq - cv_ego_conf_seq) & 127u) < 96u)
-                                       : (((seq - cv_ego_coex_seq0) & 31u) < 16u);
+                if (cv_ego_conf) ego_take = (((seq - cv_ego_conf_seq) & 127u) < 96u);
             } else {
                 cv_ego_coex_addr = 0;
                 cv_ego_coex_conf = 0;

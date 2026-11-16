@@ -1257,11 +1257,11 @@ static void dump(const char *tag)
     printf("F %s seq %u n %u dcb %016llx tab %016llx order %u\n", tag, seq, last_n, (unsigned long long)fnv(dcb, last_n * 4u),
            (unsigned long long)fnv(page, CV_TABLE_BYTES), cv_pend_count);
 }
-static void frame(int kind, float reset, const char *tag)
+static void frame_dt(int kind, float reset, uint32_t dt_us, const char *tag)
 {
-    sim_now += 33333u;
+    sim_now += dt_us;
     fill_plausible_depth();
-    uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, dt_us, 1, 1, 15, tail);
     ASSERT(n > 0u);
     last_n = n;
     dump(tag);
@@ -1282,7 +1282,22 @@ static void frame(int kind, float reset, const char *tag)
     seq++;
     io_tick();
 }
+static void frame(int kind, float reset, const char *tag) { frame_dt(kind, reset, 33333u, tag); }
 static void frames(int n, int kind, const char *tag) { for (int i = 0; i < n; i++) frame(kind, 0.f, tag); }
+#if MODE_ON
+/* Advance unconfirmed egomo by `n` shadow checks (4/32 duty cycle; non-egomo frames get `other_kind` stats) */
+static void ego_sh_checks(int n, int kind, int other_kind, const char *tag)
+{
+    int got = 0, guard = 0;
+    while (got < n) {
+        ASSERT(++guard <= n * 16 + 64);
+        int take = (!cv_ego_conf && cv_ego_sh_armed) ? (((seq - cv_ego_sh_seq0) & 31u) < 4u) : 1;
+        int s0 = ego_submits;
+        frame(take ? kind : other_kind, 0.f, tag);
+        if (ego_submits > s0) got++;
+    }
+}
+#endif
 
 static int dcb_has(uint32_t a, uint32_t b, uint32_t c)
 {
@@ -1377,16 +1392,22 @@ int main(void)
     frame(1, 0.f, "ego_w1");
     ASSERT(ego_submits == 2 && ego_last_ptr == egoflex + 0x158000u);
 
-    /* Decoy / noisy window guard: 28 more good (= 30 good total) + 10 bad (25% > 20%) -> REJECTED, stays in shadow! */
-    frames(10, -1, "ego_noisy_bad");
-    frames(28, 1, "ego_noisy_good");
+    /* Verify 4/32 shadow duty cycle standalone: 2 more frames complete 4/32, then next 28 frames run 0 egomo dispatches */
+    frames(2, 1, "ego_w23");
+    ASSERT(ego_submits == 4 && !cv_ego_conf);
+    frames(28, 1, "ego_w_idle28");
+    ASSERT(ego_submits == 4 && !cv_ego_conf);
+
+    /* Decoy / noisy window guard: 26 more good (= 30 good total) + 10 bad (25% > 20%) -> REJECTED, stays in shadow! */
+    ego_sh_checks(10, -1, 0, "ego_noisy_bad");
+    ego_sh_checks(26, 1, 0, "ego_noisy_good");
     ASSERT(!cv_ego_conf && ego_conf_calls == 0 && seen("egomo shadow window rejected"));
 
     /* Clean window: 30 good + 7 bad (7 / 37 = 18.9% <= 20%) -> CONFIRMED! */
-    frames(7, -1, "ego_ok_bad");
-    frames(29, 1, "ego_ok_good");
+    ego_sh_checks(7, -1, 0, "ego_ok_bad");
+    ego_sh_checks(29, 1, 0, "ego_ok_good");
     ASSERT(!cv_ego_conf);
-    frames(1, 1, "ego_ok_30");
+    ego_sh_checks(1, 1, 0, "ego_ok_30");
     ASSERT(cv_ego_conf && ego_conf_calls == 1 && ego_conf_last == 1 && seen("egomo vectors CONFIRMED"));
 
     /* Active frames run gmv / pcnet order instead of own flow; run past window boundary so 15-bad test starts in a fresh window */
@@ -1406,21 +1427,21 @@ int main(void)
     ASSERT(V.ok == 0 && cv_mv_off == 0 && cv_mvn_bad == 0 && cv_mvn_good == 0);   /* game-vector state untouched */
 
     /* Re-confirm needs 60 good checks (ego_sh2 was 1) */
-    frames(58, 1, "ego_re60");
+    ego_sh_checks(58, 1, 0, "ego_re60");
     ASSERT(!cv_ego_conf);
-    frames(1, 1, "ego_re60");
+    ego_sh_checks(1, 1, 0, "ego_re60");
     ASSERT(cv_ego_conf && ego_conf_last == 1);
     frames(125, 1, "ego_pad1");   /* cross window boundary cleanly while confirmed */
     ASSERT(cv_ego_conf);
 
     /* Drops 2 (120), 3 (240), 4 (240), 5 -> off for the session */
     frames(15, -1, "ego_d2"); ASSERT(!cv_ego_conf && cv_ego_drops == 2u);
-    frames(120, 1, "ego_c2"); ASSERT(cv_ego_conf);
+    ego_sh_checks(120, 1, 0, "ego_c2"); ASSERT(cv_ego_conf);
     frames(120, 1, "ego_pad2"); ASSERT(cv_ego_conf);
     for (int k = 0; k < 3; k++) {
         frames(15, -1, "ego_dn");
         ASSERT(!cv_ego_conf);
-        if (k < 2) { frames(240, 1, "ego_cn"); ASSERT(cv_ego_conf); frames(120, 1, "ego_padk"); ASSERT(cv_ego_conf); }
+        if (k < 2) { ego_sh_checks(240, 1, 0, "ego_cn"); ASSERT(cv_ego_conf); frames(120, 1, "ego_padk"); ASSERT(cv_ego_conf); }
     }
     ASSERT(cv_ego_drops == 5u && cv_ego_state == -1 && seen("egomo dropped 5 times: off for this session"));
     frame(1, 0.f, "ego_off");
@@ -1479,23 +1500,50 @@ int main(void)
         }
         ASSERT(found_ref_bar == 1);
     }
-    /* Run 15 more good egomo frames (completes first 16-frame shadow slice -> 16 good checks), then 16 neutral gv frames,
-       then 14 good egomo frames -> egomo reaches 30 good checks and CONFIRMS while AV_MAIN is still unconfirmed! */
-    frames(15, 1, "ego_coex_s0");
-    ASSERT(!cv_ego_conf && ego_submits == 16);
-    frames(16, 0, "gv_coex_s0");   /* static / uninformative slice on AV_MAIN so AV_MAIN stays unconfirmed */
-    ASSERT(!cv_ego_conf && !gv_mvfg_trusted(V.gen) && ego_submits == 16);
-    frames(14, 1, "ego_coex_s1");
+    /* Run 3 more good egomo frames (completes first 4/32 shadow slice -> 4 good checks), then 28 neutral gv frames
+       (0 egomo dispatches!), then verify dt_us > 34500 us suppresses egomo shadow completely while AV_MAIN still runs
+       its shadow check, then earn 26 more good egomo checks -> CONFIRMS while AV_MAIN is still unconfirmed! */
+    frames(3, 1, "ego_coex_s0");
+    ASSERT(!cv_ego_conf && ego_submits == 4 && seen("4/32 shadow slices shared with game vectors"));
+    frames(28, 0, "gv_coex_s0");   /* static / uninformative slice on AV_MAIN so AV_MAIN stays unconfirmed */
+    ASSERT(!cv_ego_conf && !gv_mvfg_trusted(V.gen) && ego_submits == 4);
+    for (int k = 0; k < 4; k++) {   /* right on the 0..3 egomo slice of the next 32-frame cycle, dt_us = 35000 > 34500 */
+        frame_dt(0, 0.f, 35000u, "ego_dt_skip");
+        ASSERT(ego_submits == 4 && cv_pend_order == cv_sh_order);
+    }
+    ASSERT(seen("CANVAS: egomo shadow skipped: game frame period 35000 us > 34500 us"));
+    ego_sh_checks(26, 1, 0, "ego_coex_s1");
     ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
 
-    /* Now egomo is CONFIRMED while AV_MAIN is still unconfirmed: egomo builds the midpoint frame (mv/pcnet)! */
-    frame(1, 0.f, "ego_coex_act0");
-    ASSERT(cv_pend_order == cv_mv_order);   /* first frame after switch runs gmv_gather (vok=0), not stale vprev */
+    /* Now egomo is CONFIRMED while AV_MAIN is still unconfirmed: egomo builds the midpoint frame (mv/pcnet),
+       even if dt_us > 34500 us (no RIFE shadow cost)! */
+    {
+        int s0 = ego_submits;
+        frame_dt(1, 0.f, 35000u, "ego_coex_act0");
+        ASSERT(ego_submits == s0 + 1 && cv_pend_order == cv_mv_order);   /* first frame after switch runs gmv_gather (vok=0) */
+    }
     frame(1, 0.f, "ego_coex_act1");
     ASSERT(cv_pend_order == cv_pc_order);   /* second consecutive egomo frame runs pcnet */
 
-    /* Advance to the 32-frame shadow slice [96..127] so unconfirmed AV_MAIN can confirm and take over! */
+    /* Advance to the 32-frame shadow slice [96..127]; hold AV_MAIN neutral across all 32 frames, then verify that
+       returning gv shadow -> active egomo at frame 128 marks the first active frame cold (t[60]=t[61]=1)! */
     frames(94, 1, "ego_coex_act94");
+    ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
+    frame(0, 1.f, "gv_slice0_warm");
+    frames(31, 0, "gv_slice0_hold");
+    ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
+    {
+        int s0 = ego_submits;
+        frame(1, 1.f, "ego_cycle1_cold0");
+        uint32_t *t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
+        ASSERT(ego_submits == s0 && t[60] == 1u && t[61] == 1u && cv_pend_order == cv_mv_order);
+        frame(1, 0.f, "ego_cycle1_pc1");
+        t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
+        ASSERT(ego_submits == s0 + 1 && t[60] == 0u && t[61] == 0u && cv_pend_order == cv_pc_order);
+    }
+
+    /* Advance to the next 32-frame shadow slice [96..127] so unconfirmed AV_MAIN can confirm and take over! */
+    frames(94, 1, "ego_coex_act94b");
     ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
     /* Dirty 480x270 egomo targets + pose right before switching egomo -> game vectors */
     memset(egoflex, 0x5Au, CV_EGO_VEC_BYTES);
