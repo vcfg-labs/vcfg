@@ -1269,40 +1269,70 @@ static int list_has_title(const char *path, int *split, int *mv, int star, int *
     if (n < 0) n = 0;
     b[n] = 0;
     int match = 0, exact = 0;
-    char *p = b;
-    while (*p) {
+    size_t tlen = strlen(g_title);
+    for (const char *p = b; *p;) {
         while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
         if (!*p) break;
-        char *e = p;
+        const char *e = p;
         while (*e && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r' && *e != '\n') e++;
         size_t len = (size_t)(e - p);
         if (len == 1 && p[0] == '*') { if (star) match = exact = 1; }
-        else if (len == 5 && strncmp(p, "split", 5) == 0) { if (split) *split = 1; }
-        else if (len == 2 && strncmp(p, "mv", 2) == 0) { if (mv) *mv = 1; }
-        else if (len > 3 && strncmp(p, "mv=", 3) == 0) {
-            if (mv) {
-                *mv = 1;
-                uint64_t a = 0; int ok = 1;
-                const char *q = p + 3;
-                if (e - q > 2 && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
-                for (; q < e; q++) {
-                    char ch = *q; uint32_t v;
-                    if (ch >= '0' && ch <= '9') v = (uint32_t)(ch - '0');
-                    else if (ch >= 'a' && ch <= 'f') v = (uint32_t)(ch - 'a' + 10);
-                    else if (ch >= 'A' && ch <= 'F') v = (uint32_t)(ch - 'A' + 10);
-                    else { ok = 0; break; }
-                    a = (a << 4) | v;
-                }
-                if (ok && a && g_mv_npin < MV_MAX) g_mv_pin[g_mv_npin++] = a;
-            }
-        }
-        else if (len == strlen(g_title) && strncmp(p, g_title, len) == 0) match = exact = 1;
+        else if (len == tlen && strncmp(p, g_title, len) == 0) match = exact = 1;
         else if (len == 9 && strncmp(p, "CUSA", 4) == 0) {   // a CUSA of the same regional family
             char id[10];
             memcpy(id, p, 9); id[9] = 0;
             if (gv_same_title(id, g_title)) match = 1;
         }
         p = e;
+    }
+    if (match && (split || mv)) {
+        for (const char *l = b; *l;) {
+            const char *le = l;
+            while (*le && *le != '\n') le++;
+            int ltitles = 0, lmatch = 0, lexact = 0;
+            for (const char *p = l; p < le;) {
+                while (p < le && (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r')) p++;
+                const char *e = p;
+                while (e < le && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r') e++;
+                size_t len = (size_t)(e - p);
+                if (len == 1 && p[0] == '*') { ltitles = 1; if (star) lmatch = lexact = 1; }
+                else if (len == tlen && strncmp(p, g_title, len) == 0) { ltitles = 1; lmatch = lexact = 1; }
+                else if (len == 9 && strncmp(p, "CUSA", 4) == 0) {
+                    char id[10];
+                    memcpy(id, p, 9); id[9] = 0;
+                    ltitles = 1;
+                    if (gv_same_title(id, g_title)) lmatch = 1;
+                }
+                p = e;
+            }
+            if ((exact ? lexact : lmatch) || !ltitles) {
+                for (const char *p = l; p < le;) {
+                    while (p < le && (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r')) p++;
+                    const char *e = p;
+                    while (e < le && *e != ' ' && *e != ',' && *e != '\t' && *e != '\r') e++;
+                    size_t len = (size_t)(e - p);
+                    if (len == 5 && strncmp(p, "split", 5) == 0) { if (split) *split = 1; }
+                    else if (len == 2 && strncmp(p, "mv", 2) == 0) { if (mv) *mv = 1; }
+                    else if (len > 3 && strncmp(p, "mv=", 3) == 0 && mv) {
+                        *mv = 1;
+                        uint64_t a = 0; int ok = 1;
+                        const char *q = p + 3;
+                        if (e - q > 2 && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+                        for (; q < e; q++) {
+                            char ch = *q; uint32_t v;
+                            if (ch >= '0' && ch <= '9') v = (uint32_t)(ch - '0');
+                            else if (ch >= 'a' && ch <= 'f') v = (uint32_t)(ch - 'a' + 10);
+                            else if (ch >= 'A' && ch <= 'F') v = (uint32_t)(ch - 'A' + 10);
+                            else { ok = 0; break; }
+                            a = (a << 4) | v;
+                        }
+                        if (ok && a && g_mv_npin < MV_MAX) g_mv_pin[g_mv_npin++] = a;
+                    }
+                    p = e;
+                }
+            }
+            l = *le ? le + 1 : le;
+        }
     }
     if (fam_only) *fam_only = match && !exact;
     return match;
@@ -1455,14 +1485,17 @@ static void taa_load(void);
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
 {
     gv_read_title();
+    g_mv_npin = 0; g_mv_pin_hint = 0;
     int split = 0, mv = 0;
     int pfam = 0, mfam = 0;
     int diag = list_has_title(GV_DIR "/depth_probe", &split, &mv, 1, &pfam);
+    int npin_diag = g_mv_npin;
     int zfg = list_has_title(GV_DIR "/depth_fg", NULL, NULL, 1, NULL);
     int mvpin = 0;
     int mvfg = list_has_title(GV_DIR "/mv_fg", NULL, &mvpin, 1, &mfam);
+    int npin_mvfg = g_mv_npin - npin_diag;
     // pins from a list that matched this CUSA only through its family: a hint (an address of another region's exe)
-    g_mv_pin_hint = g_mv_npin > 0 && ((mvfg == 1 && mfam) || (mvfg != 1 && diag == 1 && pfam));
+    g_mv_pin_hint = (npin_mvfg > 0 && mfam) || (npin_mvfg == 0 && npin_diag > 0 && pfam);
     if (g_mv_pin_hint) klog("[bb_probe] mv= pins come from another CUSA of the family: hint only\n");   // 'mv=<hex>' tokens pin the target like in depth_probe
     // pinscope: list_has_title collects every mv= token of the file, also those on other titles' lines. A title that
     // has no pin of its own (and no hint from its family) must not carry them: beta9 logged the pin of the only
