@@ -100,6 +100,8 @@ void pm4_frame_begin(pm4_frame_t *f)
     memset(f->stop_ch, 0, sizeof(f->stop_ch));
     memset(f->stop_doff, 0, sizeof(f->stop_doff));
     memset(f->stop_dsz, 0, sizeof(f->stop_dsz));
+    memset(f->stop_dhdr, 0, sizeof(f->stop_dhdr));
+    memset(f->stop_dbase, 0, sizeof(f->stop_dbase));
     f->cs_call = 0; f->cs_d = f->cs_disp = f->cs_pass = f->cs_pev0 = 0; f->cs_set = f->cs_dset = 0;
     f->tables_us = 0; f->mem_calls = f->mem_q = f->mem_gap = f->mem_us = 0;
     memset(f->seen_tbl, 0, sizeof(f->seen_tbl));
@@ -1617,6 +1619,28 @@ static uint32_t pm4_sync_level(const uint32_t *buf, uint32_t sz, uint32_t ref_of
     return at;
 }
 
+static int pm4_jump_level_ok(const pm4_frame_t *f, int d, const uint32_t *base, uint32_t sz, uint32_t at)
+{
+    uint32_t eff = pm4_eff_chunk_sz(base, sz);
+    uint32_t ref_sz = f->rs_jdsz_s[d];
+    if (!eff || !ref_sz) return 0;
+    if (eff * 2u < ref_sz || ref_sz * 2u < eff) return 0;
+    uint64_t rba = f->rs_jdbase[d], ba = (uint64_t)(uintptr_t)base;
+    if (rba && ((ba ^ rba) >> 32)) return 0;
+    uint32_t rh = f->rs_jdhdr[d];
+    if (!rh) return 1;
+    uint32_t want_op = PKT_OP(rh), want_t = PKT_TYPE(rh);
+    uint32_t lo = at > 16u ? at - 16u : 0u;
+    if (ba == rba && eff == ref_sz) {
+        return at == f->rs_jdoff_s[d] && at < eff && base[at] == rh;
+    }
+    for (uint32_t q = lo; q < eff && q <= at + 32u; q++) {
+        uint32_t h = base[q];
+        if (PKT_TYPE(h) == want_t && (want_t != 3u || PKT_OP(h) == want_op)) return 1;
+    }
+    return 0;
+}
+
 int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t entry)
 {
     if (f->abort) return f->abort;
@@ -1652,29 +1676,32 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
         rs_jump_here(f, at);
         f->jump_ib = (uint32_t)entry == f->rs_jentry && f->rs_jesz && f->rs_jibsz;   // and into the IB at that packet
         st[0].p = dcb + at;
+        if ((uint32_t)entry == f->rs_jentry && f->rs_jesz && f->rs_jdsz_s[0] && !f->rs_jch[0] &&
+            !f->rs_jd_stk && !pm4_jump_level_ok(f, 0, dcb, ndw, at)) {
+            f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; f->abort_at_dw = f->dwords; return f->abort;
+        }
         if ((uint32_t)entry == f->rs_jentry && f->rs_jesz &&
             (f->rs_jch[0] > 0u || f->rs_jd_stk > 1u || (f->rs_jd_stk == 1u && f->rs_jch[1] > 0u))) {
             f->jump_ib = 0;
             st[0].base = dcb; st[0].p = dcb; st[0].end = dcb + ndw;
             if (f->rs_jch[0] > 0u) {
                 uint32_t coff0 = 0;
-                if (!pm4_chain_advance(f, &st[0].base, &st[0].p, &st[0].end, NULL, 0, f->rs_jch[0], &entry_ibs, &coff0))
-                    st[0].p = st[0].end;
-                else {
-                    f->top_chained = 1;
-                    f->top_chain_off = coff0;
-                    ch_cnt[0] = f->rs_jch[0];
+                if (!pm4_chain_advance(f, &st[0].base, &st[0].p, &st[0].end, NULL, 0, f->rs_jch[0], &entry_ibs, &coff0)) {
+                    f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; f->abort_at_dw = f->dwords; return f->abort;
                 }
+                f->top_chained = 1;
+                f->top_chain_off = coff0;
+                ch_cnt[0] = f->rs_jch[0];
             }
             if (st[0].p < st[0].end) {
                 uint32_t sz0 = (uint32_t)(st[0].end - st[0].base);
                 uint32_t at0 = pm4_sync_level(st[0].base, sz0, f->rs_jdoff_s[0], f->rs_jdsz_s[0], f->rs_jd_stk > 0u);
-                if (at0 == ~0u) st[0].p = st[0].end;
-                else {
-                    st[0].p = st[0].base + at0;
-                    f->jump_dw = at0;
-                    jump_stk = (f->rs_jd_stk > 0u);
+                if (at0 == ~0u || !pm4_jump_level_ok(f, 0, st[0].base, sz0, at0)) {
+                    f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; f->abort_at_dw = f->dwords; return f->abort;
                 }
+                st[0].p = st[0].base + at0;
+                f->jump_dw = at0;
+                jump_stk = (f->rs_jd_stk > 0u);
             }
         }
     }
@@ -1798,29 +1825,28 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
                     uint64_t from = (uint64_t)f->rs_jiboff * sz / f->rs_jibsz;
                     uint32_t at = from < sz ? pm4_sync(ib, sz, (uint32_t)from, 1024u, 8u) : ~0u;
                     if (at != ~0u) { st[d].p = ib + at; f->jump_dw = at; }
+                    if (at == ~0u || (f->rs_jdsz_s[1] && !pm4_jump_level_ok(f, 1, ib, sz, at))) {
+                        f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; break;
+                    }
                 }
                 if (jump_stk && (uint32_t)d <= f->rs_jd_stk) {
                     const uint32_t *anc[PM4_MAX_DEPTH + 1];
                     for (int k = 0; k < d; k++) anc[k] = st[k].base;
                     if (f->rs_jch[d] > 0u) {
                         if (!pm4_chain_advance(f, &st[d].base, &st[d].p, &st[d].end, anc, d, f->rs_jch[d], &entry_ibs, NULL)) {
-                            st[d].p = st[d].end;
-                            jump_stk = 0;
-                        } else {
-                            ch_cnt[d] = f->rs_jch[d];
+                            f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; break;
                         }
+                        ch_cnt[d] = f->rs_jch[d];
                     }
                     if (st[d].p < st[d].end) {
                         uint32_t szd = (uint32_t)(st[d].end - st[d].base);
                         uint32_t atd = pm4_sync_level(st[d].base, szd, f->rs_jdoff_s[d], f->rs_jdsz_s[d], (uint32_t)d < f->rs_jd_stk);
-                        if (atd == ~0u) {
-                            st[d].p = st[d].end;
-                            jump_stk = 0;
-                        } else {
-                            st[d].p = st[d].base + atd;
-                            f->jump_dw = atd;
-                            if ((uint32_t)d == f->rs_jd_stk) jump_stk = 0;
+                        if (atd == ~0u || !pm4_jump_level_ok(f, d, st[d].base, szd, atd)) {
+                            f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; break;
                         }
+                        st[d].p = st[d].base + atd;
+                        f->jump_dw = atd;
+                        if ((uint32_t)d == f->rs_jd_stk) jump_stk = 0;
                     }
                 }
                 if ((uint32_t)d > f->depth_max) f->depth_max = (uint32_t)d;
@@ -1846,9 +1872,12 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
         uint32_t sd = d >= 0 ? (uint32_t)d : 0u;
         f->stop_d = sd;
         for (uint32_t k = 0; k <= sd && k <= PM4_MAX_DEPTH; k++) {
+            uint32_t lsz = (uint32_t)(st[k].end - st[k].base);
             f->stop_ch[k] = ch_cnt[k];
             f->stop_doff[k] = pkt_off[k];
-            f->stop_dsz[k] = pm4_eff_chunk_sz(st[k].base, (uint32_t)(st[k].end - st[k].base));
+            f->stop_dsz[k] = pm4_eff_chunk_sz(st[k].base, lsz);
+            f->stop_dhdr[k] = pkt_off[k] < lsz ? st[k].base[pkt_off[k]] : 0u;
+            f->stop_dbase[k] = (uint64_t)(uintptr_t)st[k].base;
         }
     }
     return f->abort;
@@ -2212,6 +2241,8 @@ static void rs_cursor_j(pm4_resume_t *rs, const pm4_frame_t *cur)
     memcpy(rs->jch, cur->stop_ch, sizeof(rs->jch));
     memcpy(rs->jdoff_s, cur->stop_doff, sizeof(rs->jdoff_s));
     memcpy(rs->jdsz_s, cur->stop_dsz, sizeof(rs->jdsz_s));
+    memcpy(rs->jdhdr, cur->stop_dhdr, sizeof(rs->jdhdr));
+    memcpy(rs->jdbase, cur->stop_dbase, sizeof(rs->jdbase));
     rs->jd = cur->draws; rs->jdisp = cur->dispatches; rs->jpass = cur->passes; rs->jpev0 = cur->pass_ev0;
     rs->jset = cur->last_set; rs->jdset = cur->last_dset;
 }
@@ -2232,6 +2263,8 @@ void pm4_resume_arm(const pm4_resume_t *rs, pm4_frame_t *cur)
     memcpy(cur->rs_jch, rs->jch, sizeof(cur->rs_jch));
     memcpy(cur->rs_jdoff_s, rs->jdoff_s, sizeof(cur->rs_jdoff_s));
     memcpy(cur->rs_jdsz_s, rs->jdsz_s, sizeof(cur->rs_jdsz_s));
+    memcpy(cur->rs_jdhdr, rs->jdhdr, sizeof(cur->rs_jdhdr));
+    memcpy(cur->rs_jdbase, rs->jdbase, sizeof(cur->rs_jdbase));
     cur->rs_jd = rs->jd; cur->rs_jdisp = rs->jdisp; cur->rs_jpass = rs->jpass; cur->rs_jpev0 = rs->jpev0;
     cur->rs_jset = rs->jset; cur->rs_jdset = rs->jdset;
 }
