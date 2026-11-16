@@ -2254,7 +2254,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         memcpy(et + 8,  t + 8, 32u);                                                      /* +0x20 T# B */
         memcpy(et + 16, t + CV_ZTEX / 4u, 32u);                                           /* +0x40 T# Z */
         memcpy(et + 24, t + 56, 16u);                                                     /* +0x60 S# normalized */
-        et[28] = (uint32_t)(zrev != 0); et[29] = seq;
+        uint32_t ego_warm = (!cold && cv_ego_pseq != 0u && seq == cv_ego_pseq + 1u) ? 0u : 4u;
+        et[28] = (uint32_t)(zrev != 0) | ego_warm; et[29] = seq;
         memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {zrev, seq, fx, fy} */
         make_v(et + 32, ebase + 0x100000u, 480u * 270u);                                  /* +0x80 V# A4_y */
         make_v(et + 36, ebase + 0x120000u, 480u * 270u);                                  /* +0x90 V# B4_y */

@@ -1104,6 +1104,36 @@ static void test_egobm_and_solve_tilt(void)
            "gpu(rot=%.4f deg rms=%.3f px) cpu(rot=%.4f deg rms=%.3f px) d_gc=%.4f deg/%.3f px\n",
            n_valid, n_high_y, bm_mae, g_rot, g_rms, c_rot, c_rms, gc_rot, gc_rms);
     ASSERT(bm_mae < 1.0 && g_rot < 0.10 && c_rot < 0.10 && gc_rot < 0.10 && g_rms < 1.0 && c_rms < 1.0 && gc_rms < 1.2);
+
+    /* 4. Verify warm pose-guided 8x8 L16 search AND adversarial opposite-pose sentinel fallback */
+    ego_pose_t pr_pose = gpose;
+    double Rpert[9];
+    make_R((yaw_d + 1.1) * deg, (pitch_d - 0.8) * deg, (roll_d + 0.3) * deg, Rpert);
+    for (int i = 0; i < 9; ++i) pr_pose.R[i] = (float)Rpert[i];
+    pr_pose.ok = 1u;
+    memset(samp_bm, 0, sizeof(samp_bm));
+    tbl[28] = 1u; tbl[29] = 2u;   /* warm frame (bit 2 == 0) */
+    make_v_host(tbl + 52, &pr_pose, (uint32_t)sizeof(ego_pose_t));
+    for (int gy = 0; gy < 23; ++gy)
+        for (int gx = 0; gx < 40; ++gx)
+            run_wg64(egobm_lane, tbl, gx, gy);
+    ego_pose_t wpose;
+    run_egosolve_host(samp_bm, fx, fy, 1, &wpose);
+    ASSERT(wpose.ok == 1u && rot_diff_deg(wpose.R, Rgt) < 0.10);
+
+    /* Adversarial snap: opposite-direction R^T prior -> 25% sentinel fallback still recovers full +8.5 deg pose! */
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            pr_pose.R[r * 3 + c] = gpose.R[c * 3 + r];
+    pr_pose.t[0] = -gpose.t[0]; pr_pose.t[1] = -gpose.t[1]; pr_pose.t[2] = -gpose.t[2];
+    memset(samp_bm, 0, sizeof(samp_bm));
+    tbl[29] = 3u;
+    for (int gy = 0; gy < 23; ++gy)
+        for (int gx = 0; gx < 40; ++gx)
+            run_wg64(egobm_lane, tbl, gx, gy);
+    ego_pose_t spose;
+    run_egosolve_host(samp_bm, fx, fy, 1, &spose);
+    ASSERT(spose.ok == 1u && rot_diff_deg(spose.R, Rgt) < 0.15);
 }
 
 /* Test Pass 5 (egomo_ref.ll) 3x3 candidate luma-SAD edge refinement on 480x270 */
