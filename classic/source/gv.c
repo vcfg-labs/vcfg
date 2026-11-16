@@ -1674,7 +1674,7 @@ static void frame_begin(void)
     if (R.mode == PM4_FULL) g_last_scan_budget_us = R.pf.budget_us;
     R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) pm4_resume_arm(&R.rs, &R.pf);
-    R.pf.cam_on = (uint32_t)gvcam_active();
+    R.pf.cam_on = (uint32_t)(gvcam_active() && !GCAM.off && !GCAM.stuck);
     // TAA detector (taa_scan): scan walks of the velocity SEARCH only; nothing once LOCKED, after the vector search
     // ended (g_mv_done) or in the cam-only scans
     R.pf.taa_on = R.mode == PM4_FULL && g_probe && (g_mvfg || g_gvwide) && !g_cam_only_scan && !g_scan_only &&
@@ -3449,7 +3449,10 @@ static void probe_scan(void)
                "seen in scan %u (found %u, lost %u, cache uses %u)\n", (unsigned long long)ZC.addr, ZC.w, ZC.h, ZC.d.pitch,
                ZC.d.tile, ZC.zrev ? "reversed" : "normal", ZC.scan, Z.found, Z.lost, ZC.reuse);
         }
-        if (g_camcb) gvcam_scan(f, P.scans);
+        if (g_camcb) {
+            if (f->draws >= GVW_GAME_DRAWS) (void)gvcam_ensure_mem();
+            if (!GCAM.off) gvcam_scan(f, P.scans);
+        }
         if (g_cam_only_scan && f->draws >= GVW_GAME_DRAWS && !f->abort && g_scan_rs.result <= 1) {
             if (GCAM.ncand == 0 && f->ncam_cb == 0) g_cam_only_zero++;
             else g_cam_only_zero = 0;
@@ -3504,7 +3507,10 @@ static void probe_scan(void)
        pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->d.pitch, z->d.tile, S.zcap.pitch, S.zcap.tile, z->ordinal,
        S.zrev ? "reversed" : "normal", S.depth_ok ? "" : " (format / MSAA not capturable)",
        (z->flags & PM4RT_COMPRESSED) && !z->decomp ? " (HTILE on, no decompress pass seen: values may be stale where compressed)" : "");
-    if (g_camcb) gvcam_scan(f, P.scans);
+    if (g_camcb) {
+        if (f->draws >= GVW_GAME_DRAWS) (void)gvcam_ensure_mem();
+        if (!GCAM.off) gvcam_scan(f, P.scans);
+    }
     if (g_cam_only_scan && f->draws >= GVW_GAME_DRAWS && !f->abort && g_scan_rs.result <= 1) {
         if (GCAM.ncand == 0 && f->ncam_cb == 0) g_cam_only_zero++;
         else g_cam_only_zero = 0;
