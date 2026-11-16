@@ -716,9 +716,10 @@ static void run_egosolve_host(const ego_samp_t *samp, float fx, float fy, int zr
     memcpy(&tbl[31], &fy, 4u);
     make_v_host(tbl + 48, samp, (uint32_t)sizeof(ego_samp_t) * EGO_N);   /* +0xC0 V# ego_samp */
     make_v_host(tbl + 52, pose_scratch_g, 0x2800u);                      /* +0xD0 V# ego_pose (+10 KB scratch) */
-    for (int gx = 0; gx < 16; ++gx)
+    for (int gx = 0; gx < 17; ++gx)
         run_wg64(egosolve_lane, tbl, gx, 0);
-    run_wg64(egosolve_lane, tbl, 0, 1);
+    for (int gy = 0; gy < 2; ++gy)
+        run_wg64(egosolve_lane, tbl, 0, gy);
     memcpy(pose_out, pose_scratch_g, sizeof(*pose_out));
 }
 
@@ -1351,7 +1352,7 @@ int main(void)
         }
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 30u, 34u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 40u, 23u));
-        ASSERT(dcb_has(PKT3(0x15, 4, 1), 16u, 1u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 1u, 2u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 60u, 34u));
         /* CV_EGO_TAB bindings */

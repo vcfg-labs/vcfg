@@ -1341,12 +1341,16 @@ entry:
   %do_ph1 = and i1 %multi_ok, %is_gy1
   br i1 %do_ph1, label %ph1_entry, label %chk_ph0
 chk_ph0:
-  %gx_lt16 = icmp ult i32 %gx, 16
-  %do_ph0 = and i1 %multi_ok, %gx_lt16
+  %is_gy0 = icmp eq i32 %gy, 0
+  %gid = add i32 %gx, -1
+  %gid_lt16 = icmp ult i32 %gid, 16
+  %do_ph0_a = and i1 %multi_ok, %is_gy0
+  %do_ph0 = and i1 %do_ph0_a, %gid_lt16
   br i1 %do_ph0, label %ph0_or_single, label %exit
 
 ; ====================================================================================
-; Phase 0 (gy=0, gx=0..15 across 16 CUs when multi_ok) OR single-group fallback:
+; Phase 0 (gy=0, gx=1..16 -> gid=0..15 across 16 CUs; gx=0 exits immediately so
+; Phase 1's (1u, 2u) dispatch has zero (0, 0) overlap):
 ; Collects <= 128 samples, generates & scores group slice of 3-DoF + 6-DoF hypotheses!
 ; ====================================================================================
 ph0_or_single:
@@ -1363,10 +1367,10 @@ ph0_write_empty:
   %is0_em = icmp eq i32 %tid, 0
   br i1 %is0_em, label %ph0_st_em, label %exit
 ph0_st_em:
-  %em_off0 = shl i32 %gx, 8
+  %em_off0 = shl i32 %gid, 8
   %em_off = add i32 %em_off0, 256
   call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> <float 1000.0, float 1000.0, float 0.0, float 1.0>, <4 x i32> %vp, i32 %em_off, i32 0, i32 0)
-  %is_gx0_em = icmp eq i32 %gx, 0
+  %is_gx0_em = icmp eq i32 %gid, 0
   br i1 %is_gx0_em, label %ph0_st_zero_hdr, label %exit
 ph0_st_zero_hdr:
   call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> zeroinitializer, <4 x i32> %vp, i32 4352, i32 0, i32 0)
@@ -1377,14 +1381,14 @@ ph0_prep:
   br label %ph0_map
 
 ; ---- Multi-group Phase 0 (16 groups in parallel across 16 CUs!):
-;      Group gx evaluates 4 3-DoF hypotheses (gx*4 + 0..3) and 2 6-DoF DLT hypotheses (gx*2 + 0..1)
-;      collaboratively across all 64 lanes, andgx==0 also exports the <=128 compacted points to vp+0x1100!
+;      Group gid evaluates 4 3-DoF hypotheses (gid*4 + 0..3) and 2 6-DoF DLT hypotheses (gid*2 + 0..1)
+;      collaboratively across all 64 lanes, and gid==0 also exports the <=128 compacted points to vp+0x1100!
 ph0_map:
   %t_m0 = call i32 @vbar(i32 %tid)
   %in4_3 = icmp ult i32 %t_m0, 4
   br i1 %in4_3, label %ph0_gen3, label %ph0_sync3
 ph0_gen3:
-  %gx4 = shl i32 %gx, 2
+  %gx4 = shl i32 %gid, 2
   %hid3 = add i32 %gx4, %t_m0
   %pctl7_g3 = getelementptr [8 x i32], ptr addrspace(3) @s_ctl, i32 0, i32 7
   %np_g3 = load i32, ptr addrspace(3) %pctl7_g3, align 4
@@ -1439,7 +1443,7 @@ ph0_sync_p3:
   %in2_6 = icmp ult i32 %t_m6, 2
   br i1 %in2_6, label %ph0_gen6, label %ph0_chk_pad6
 ph0_gen6:
-  %gx2_6 = shl i32 %gx, 1
+  %gx2_6 = shl i32 %gid, 1
   %hid6 = add i32 %gx2_6, %t_m6
   %pctl7_g6 = getelementptr [8 x i32], ptr addrspace(3) @s_ctl, i32 0, i32 7
   %np_g6 = load i32, ptr addrspace(3) %pctl7_g6, align 4
@@ -1490,7 +1494,7 @@ ph0_emit_rec:
   %np0_em = load i32, ptr addrspace(3) %pctl7_em, align 4
   %np0_f = uitofp i32 %np0_em to float
 
-  %goff0 = shl i32 %gx, 8
+  %goff0 = shl i32 %gid, 8
   %goff = add i32 %goff0, 256
   %hdr_a = insertelement <4 x float> undef, float %b3_sc, i32 0
   %hdr_b = insertelement <4 x float> %hdr_a, float %b6_sc, i32 1
@@ -1545,7 +1549,7 @@ st_g_rt:
   br i1 %mgi, label %st_g_rt, label %ph0_hdr_chk
 
 ph0_hdr_chk:
-  %is_gx0_h = icmp eq i32 %gx, 0
+  %is_gx0_h = icmp eq i32 %gid, 0
   br i1 %is_gx0_h, label %ph0_st_hdr, label %ph0_exp_pts
 ph0_st_hdr:
   call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> %hdr_d, <4 x i32> %vp, i32 4352, i32 0, i32 0)
@@ -1553,7 +1557,7 @@ ph0_st_hdr:
 
 ph0_exp_pts:
   ; Group 0 exports the compacted points [0..npts0-1] to vp + 0x1110 (2 v4f32 per point: {rx,ry,u,v}, {rho,itl2,0,0})
-  %is_gx0_p = icmp eq i32 %gx, 0
+  %is_gx0_p = icmp eq i32 %gid, 0
   br i1 %is_gx0_p, label %exp_init, label %exit
 exp_init:
   %t_ep0 = call i32 @vbar(i32 %tid)

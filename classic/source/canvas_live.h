@@ -2239,7 +2239,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         static const struct { uint8_t sh; uint32_t r1, r2, gx, gy; } ep[6] = {
             { 0u, EGOMO_PYR_RSRC1,   EGOMO_PYR_RSRC2,   30u, 34u },
             { 1u, EGOMO_BM_RSRC1,    EGOMO_BM_RSRC2,    40u, 23u },
-            { 2u, EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2, 16u,  1u },
+            { 2u, EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2, 17u,  1u },
             { 2u, EGOMO_SOLVE_RSRC1, EGOMO_SOLVE_RSRC2,  1u,  2u },
             { 3u, EGOMO_VEC_RSRC1,   EGOMO_VEC_RSRC2,   60u, 34u },
             { 4u, EGOMO_REF_RSRC1,   EGOMO_REF_RSRC2,   60u, 34u },
