@@ -211,8 +211,14 @@ def _extract_launcher_core_c() -> str:
         raise RuntimeError("Failed to slice summarize block from launcher/src/main.c")
     summarize_slice = src[sum_start:sum_end]
 
+    net_start = src.find("// ---- resilient HTTP uploader ----", e_idx)
+    net_end = src.find("// ---- end resilient HTTP uploader ----", net_start)
+    if net_start < 0 or net_end < 0:
+        raise RuntimeError("Failed to slice resilient HTTP uploader block from launcher/src/main.c")
+    net_slice = src[net_start:net_end]
+
     beta_start = src.find("// ---- BETA: one-button PKZIP packer", e_idx)
-    beta_end = src.find("static void do_beta_send(", beta_start)
+    beta_end = src.find("// ---- video ----", beta_start)
     if beta_start < 0 or beta_end < 0:
         raise RuntimeError("Failed to slice BETA zip packer block from launcher/src/main.c")
     beta_slice = src[beta_start:beta_end]
@@ -429,6 +435,132 @@ static unsigned char *stbi_load(const char *p, int *w, int *h, int *ch, int req)
     return NULL;
 }}
 
+typedef struct {{
+    size_t Size;
+    char VersionString[32];
+}} OrbisKernelSwVersion;
+
+static int sceKernelGetSystemSwVersion(OrbisKernelSwVersion *sw)
+{{
+    if (!sw) return -1;
+    snprintf(sw->VersionString, sizeof(sw->VersionString), "11.00");
+    return 0;
+}}
+
+#define VCFG_FILE_STAT_OVERRIDE 1
+static int beta_file_stat(const char *path, int64_t *out_mtime, size_t *out_size)
+{{
+    char buf[1024];
+    struct stat st;
+    if (stat(test_map_path(path, buf, sizeof(buf)), &st) != 0) return -1;
+    if (out_mtime) *out_mtime = (int64_t)st.st_mtime;
+    if (out_size) *out_size = st.st_size > 0 ? (size_t)st.st_size : 0u;
+    return 0;
+}}
+
+#define VCFG_NET_SYS_OVERRIDES 1
+static struct {{
+    uint64_t now_ms;
+    size_t max_send_chunk;
+    int eagain_every;
+    int eintr_every;
+    int stall_after_calls;
+    int wait_advance_ms;
+    size_t recv_chunk;
+    char resp[512];
+    size_t resp_len;
+    size_t resp_off;
+    int send_calls;
+    int recv_calls;
+    int nonblock_set;
+    uint8_t *tx_buf;
+    size_t tx_len;
+    size_t tx_cap;
+}} g_mnet;
+
+static uint64_t net_now_ms(void) {{ return g_mnet.now_ms; }}
+static int net_socket_tcp(void) {{ return 42; }}
+static void net_close_sock(int s) {{ (void)s; }}
+static void net_set_nonblock(int s, int nb) {{ (void)s; g_mnet.nonblock_set = nb; }}
+static int net_connect_ipv4(int s, const char *host, int port) {{ (void)s; (void)host; (void)port; return 1; }}
+static int net_finish_connect(int s) {{ (void)s; return 0; }}
+static int net_wait_io(int s, int for_write, int wait_ms)
+{{
+    (void)s; (void)for_write;
+    int adv = g_mnet.wait_advance_ms > 0 ? g_mnet.wait_advance_ms : wait_ms;
+    if (adv > wait_ms) adv = wait_ms;
+    if (adv < 1) adv = 1;
+    g_mnet.now_ms += (uint64_t)adv;
+    if (g_mnet.stall_after_calls > 0 && g_mnet.send_calls >= g_mnet.stall_after_calls) return 0;
+    return 1;
+}}
+static ssize_t net_send_once(int s, const void *buf, size_t len, int *out_retry)
+{{
+    (void)s;
+    g_mnet.send_calls++;
+    if (g_mnet.stall_after_calls > 0 && g_mnet.send_calls >= g_mnet.stall_after_calls) {{
+        if (out_retry) *out_retry = 1;
+        return -1;
+    }}
+    if (g_mnet.eintr_every > 0 && (g_mnet.send_calls % g_mnet.eintr_every) == 0) {{
+        g_mnet.now_ms += 1;
+        if (out_retry) *out_retry = 2;
+        return -1;
+    }}
+    if (g_mnet.eagain_every > 0 && (g_mnet.send_calls % g_mnet.eagain_every) == 0) {{
+        if (out_retry) *out_retry = 1;
+        return -1;
+    }}
+    if (out_retry) *out_retry = 0;
+    size_t nw = (g_mnet.max_send_chunk > 0 && len > g_mnet.max_send_chunk) ? g_mnet.max_send_chunk : len;
+    if (g_mnet.tx_len + nw > g_mnet.tx_cap) {{
+        size_t nc = g_mnet.tx_cap ? g_mnet.tx_cap * 2 : (64u << 10);
+        while (nc < g_mnet.tx_len + nw) nc *= 2;
+        uint8_t *nb = (uint8_t *)realloc(g_mnet.tx_buf, nc);
+        if (!nb) return -1;
+        g_mnet.tx_buf = nb;
+        g_mnet.tx_cap = nc;
+    }}
+    memcpy(g_mnet.tx_buf + g_mnet.tx_len, buf, nw);
+    g_mnet.tx_len += nw;
+    return (ssize_t)nw;
+}}
+static ssize_t net_recv_once(int s, void *buf, size_t len, int *out_retry)
+{{
+    (void)s;
+    g_mnet.recv_calls++;
+    if (g_mnet.eagain_every > 0 && (g_mnet.recv_calls % 2) == 1) {{
+        if (out_retry) *out_retry = 1;
+        return -1;
+    }}
+    if (out_retry) *out_retry = 0;
+    if (g_mnet.resp_off >= g_mnet.resp_len) return 0;
+    size_t rem = g_mnet.resp_len - g_mnet.resp_off;
+    size_t nr = rem < len ? rem : len;
+    if (g_mnet.recv_chunk > 0 && nr > g_mnet.recv_chunk) nr = g_mnet.recv_chunk;
+    memcpy(buf, g_mnet.resp + g_mnet.resp_off, nr);
+    g_mnet.resp_off += nr;
+    return (ssize_t)nr;
+}}
+
+static Fonts g_test_fonts;
+static App *g_present_app;
+static char g_prog_log[65536];
+static size_t g_prog_len;
+
+static void present(const uint32_t *px)
+{{
+    (void)px;
+    if (!g_present_app) return;
+    char line[320];
+    int n = snprintf(line, sizeof(line), "%s | %s\\n", g_present_app->beta_msg, g_present_app->status);
+    if (n > 0 && g_prog_len + (size_t)n + 1 < sizeof(g_prog_log)) {{
+        memcpy(g_prog_log + g_prog_len, line, (size_t)n);
+        g_prog_len += (size_t)n;
+        g_prog_log[g_prog_len] = 0;
+    }}
+}}
+
 #define fopen test_fopen
 #define remove test_remove
 #define rmdir test_rmdir
@@ -445,6 +577,8 @@ static uint32_t fnv1a_buf(const void *data, size_t len)
 }}
 
 {core_slice}
+
+{net_slice}
 
 {summarize_slice}
 
@@ -491,7 +625,48 @@ HARNESS_EXPORT void harness_dispatch_act(App *a, int act)
 #undef rename
 #undef opendir
 
-static Fonts g_test_fonts;
+HARNESS_EXPORT void harness_mock_net_reset(size_t max_send_chunk, int eagain_every, int eintr_every,
+                                           int stall_after_calls, int wait_advance_ms, size_t recv_chunk,
+                                           const char *resp_str)
+{{
+    free(g_mnet.tx_buf);
+    memset(&g_mnet, 0, sizeof(g_mnet));
+    g_mnet.now_ms = 1000ULL;
+    g_mnet.max_send_chunk = max_send_chunk;
+    g_mnet.eagain_every = eagain_every;
+    g_mnet.eintr_every = eintr_every;
+    g_mnet.stall_after_calls = stall_after_calls;
+    g_mnet.wait_advance_ms = wait_advance_ms;
+    g_mnet.recv_chunk = recv_chunk;
+    if (resp_str) {{
+        snprintf(g_mnet.resp, sizeof(g_mnet.resp), "%s", resp_str);
+        g_mnet.resp_len = strlen(g_mnet.resp);
+    }}
+    g_prog_len = 0;
+    g_prog_log[0] = 0;
+}}
+
+HARNESS_EXPORT void harness_do_beta_send(App *a)
+{{
+    g_test_fonts.logo.px = 124;
+    g_test_fonts.title.px = 37;
+    g_test_fonts.mono.px = 25;
+    g_test_fonts.num.px = 80;
+    g_test_fonts.big.px = 150;
+    a->f = &g_test_fonts;
+    a->tab = TAB_BETA;
+    g_present_app = a;
+    uint32_t dummy_fb[1] = {{ 0 }};
+    Canvas c = {{ NULL, 1920, 1080, 1920 }};
+    do_beta_send(a, &c, dummy_fb);
+    g_present_app = NULL;
+}}
+
+HARNESS_EXPORT const uint8_t *harness_tx_data(void) {{ return g_mnet.tx_buf; }}
+HARNESS_EXPORT size_t harness_tx_len(void) {{ return g_mnet.tx_len; }}
+HARNESS_EXPORT const char *harness_prog_log(void) {{ return g_prog_log; }}
+HARNESS_EXPORT uint64_t harness_net_elapsed_ms(void) {{ return g_mnet.now_ms >= 1000ULL ? (g_mnet.now_ms - 1000ULL) : 0ULL; }}
+HARNESS_EXPORT int harness_net_nonblock_set(void) {{ return g_mnet.nonblock_set; }}
 
 HARNESS_EXPORT const char *harness_draw_screen(App *a, int tab, int detail, int dev_expand)
 {{
@@ -663,6 +838,28 @@ class LauncherHarness:
         self.lib.harness_build_beta_zip.restype = ctypes.c_int
         self.lib.harness_sync_bb_kit.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_sync_bb_kit.restype = None
+        self.lib.harness_mock_net_reset.argtypes = [
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+        ]
+        self.lib.harness_mock_net_reset.restype = None
+        self.lib.harness_do_beta_send.argtypes = [ctypes.POINTER(App)]
+        self.lib.harness_do_beta_send.restype = None
+        self.lib.harness_tx_data.argtypes = []
+        self.lib.harness_tx_data.restype = ctypes.c_void_p
+        self.lib.harness_tx_len.argtypes = []
+        self.lib.harness_tx_len.restype = ctypes.c_size_t
+        self.lib.harness_prog_log.argtypes = []
+        self.lib.harness_prog_log.restype = ctypes.c_char_p
+        self.lib.harness_net_elapsed_ms.argtypes = []
+        self.lib.harness_net_elapsed_ms.restype = ctypes.c_uint64
+        self.lib.harness_net_nonblock_set.argtypes = []
+        self.lib.harness_net_nonblock_set.restype = ctypes.c_int
 
     def summarize(self, title_id: str, which: str, trace_text: str) -> str:
         raw = self.lib.harness_summarize(
@@ -1730,6 +1927,134 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert (saved_zips[0].parent / (saved_zips[0].name + ".meta.txt")).exists()
 
 
+def test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h: LauncherHarness) -> None:
+    """Verify:
+    1. Archive shrinking keeps only the latest-session profile-*.bin, keeps ALL evpack-* files,
+       excludes .old/.prev/.bak/.tmp/scan_raw_*, omits legacy scan_0.txt when scan-CUSA*.txt exists,
+       deduplicates large (>= 8 KB) content-identical non-evpack files, and middle-truncates >2 MB text logs.
+    2. Upload loop keeps O_NONBLOCK enabled, retries cleanly across partial send() chunks, EAGAIN, and EINTR,
+       reads fragmented HTTP responses, and emits monotonic SENDING % progress frames up to 100%.
+    3. Permanent socket stall aborts cleanly with NET ERR -8 once the 180 s overall deadline expires.
+    """
+    import io
+    import re
+    import zipfile
+
+    with Sandbox(h) as sb:
+        t_now = 1_760_000_000
+        # Latest session is CUSA00207 at t_now
+        p_probe = sb.write_cfg("probe.log", "VCFG boot CUSA00207 v2.37\n" + ("frame ok\n" * 64))
+        os.utime(p_probe, (t_now, t_now))
+
+        # Stale profile from an older CUSA05571 session (2 hours older) -> must be excluded
+        p_prof_old1 = sb.write_cfg("profile-CUSA05571-04.06.bin", b"\xAA\x55\x11\x22" * 4096)
+        os.utime(p_prof_old1, (t_now - 7200, t_now - 7200))
+
+        # Older profile from an earlier CUSA00207 run (1 hour older) -> must be excluded
+        p_prof_old2 = sb.write_cfg("profile-CUSA00207-01.00.bin", b"\xBB\x66\x33\x44" * 4096)
+        os.utime(p_prof_old2, (t_now - 3600, t_now - 3600))
+
+        # Latest-session profile -> must be KEPT
+        p_prof_cur = sb.write_cfg("profile-CUSA00207-01.09.bin", os.urandom(24576))
+        os.utime(p_prof_cur, (t_now, t_now))
+
+        # Both older and current evpack-*.bin files -> ALL evpack files must be KEPT (even if identical)
+        ev_payload = os.urandom(16384)
+        p_ev1 = sb.write_cfg("evpack-CUSA05571-00.38-good.bin", ev_payload)
+        os.utime(p_ev1, (t_now - 7200, t_now - 7200))
+        p_ev2 = sb.write_cfg("evpack-CUSA00207-01.05-turn.bin", ev_payload)
+        os.utime(p_ev2, (t_now, t_now))
+
+        # Named scan + legacy scan_0.txt duplicate + raw/temp/.old/.bak files
+        p_scan = sb.write_cfg("scan-CUSA00207.txt", "scan CUSA00207 ok\n" * 40)
+        os.utime(p_scan, (t_now, t_now))
+        sb.write_cfg("scan_0.txt", "legacy duplicate scan\n" * 40)
+        sb.write_cfg("scan_raw_0.bin", b"\x77" * 2048)
+        sb.write_cfg("trace-CUSA00207.old", "old trace\n")
+        sb.write_cfg("boot-CUSA00207.txt.bak", "bak boot\n")
+        sb.write_cfg("evpack-CUSA00207.tmp", b"\x00" * 512)
+
+        # Two large (>= 8 KB) content-identical non-evpack diagnostic files -> second copy deduplicated
+        dup_blob = ("gvw CUSA00207 block line 0123456789\n" * 350).encode("utf-8")
+        assert len(dup_blob) >= 8192
+        sb.write_cfg("gvw-CUSA00207-a.txt", dup_blob)
+        sb.write_cfg("gvw-CUSA00207-dup.txt", dup_blob)
+
+        # Oversized >2 MB text log -> truncated to <= 2 MB with middle marker
+        big_log = ("HEAD_MARKER\n" + ("repeated diagnostic line 1234567890\n" * 65000) + "TAIL_MARKER\n")
+        assert len(big_log) > (2 << 20)
+        p_big = sb.write_cfg("voutrace-CUSA00207.log", big_log)
+        os.utime(p_big, (t_now, t_now))
+
+        # Configure flaky slow uplink: tiny 193-byte send chunks, EAGAIN every 3rd call, EINTR every 5th call,
+        # fragmented 5-byte HTTP response chunks.
+        h.lib.harness_mock_net_reset(
+            193,
+            3,
+            5,
+            0,
+            40,
+            5,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK #deadbeef\n",
+        )
+        h.lib.harness_do_beta_send(ctypes.byref(sb.app))
+
+        assert h.lib.harness_net_nonblock_set() == 1, "Socket must remain O_NONBLOCK during upload"
+        assert sb.app.beta_state == 1, f"Expected beta_state==1, got {sb.app.beta_state} ({sb.app.beta_msg!r})"
+        assert b"#deadbeef" in sb.app.beta_msg, sb.app.beta_msg
+        assert b"SENT OK (#deadbeef)" in sb.app.status, sb.app.status
+
+        # Inspect UI progress frames captured by present()
+        prog_raw = h.lib.harness_prog_log()
+        prog_text = prog_raw.decode("utf-8", errors="replace") if prog_raw else ""
+        lines = [ln for ln in prog_text.splitlines() if ln.strip()]
+        assert lines and lines[0].startswith("PACKING... |"), prog_text
+        pcts = [int(m.group(1)) for ln in lines for m in [re.match(r"^SENDING (\d+)% \|", ln)] if m]
+        assert len(pcts) >= 5, f"Expected multiple progress updates, got {pcts} in:\n{prog_text}"
+        assert pcts[0] == 0 and pcts[-1] == 100, f"Expected 0%..100% progress, got {pcts}"
+        assert pcts == sorted(pcts), f"Progress percentages must be non-decreasing: {pcts}"
+
+        # Verify transmitted HTTP request and Deflate .zip archive contents
+        tx_len = h.lib.harness_tx_len()
+        tx_ptr = h.lib.harness_tx_data()
+        assert tx_len > 0 and tx_ptr
+        tx_bytes = ctypes.string_at(tx_ptr, tx_len)
+        hdr_end = tx_bytes.find(b"\r\n\r\n")
+        assert hdr_end > 0, tx_bytes[:256]
+        hdr_text = tx_bytes[:hdr_end].decode("utf-8", errors="replace")
+        body_bytes = tx_bytes[hdr_end + 4 :]
+        assert f"Content-Length: {len(body_bytes)}\r\n" in hdr_text, hdr_text
+
+        with zipfile.ZipFile(io.BytesIO(body_bytes), "r") as zf:
+            assert zf.testzip() is None
+            members = set(zf.namelist())
+            assert "profile-CUSA00207-01.09.bin" in members, members
+            assert "profile-CUSA05571-04.06.bin" not in members, members
+            assert "profile-CUSA00207-01.00.bin" not in members, members
+            assert "evpack-CUSA05571-00.38-good.bin" in members, members
+            assert "evpack-CUSA00207-01.05-turn.bin" in members, members
+            assert "scan-CUSA00207.txt" in members, members
+            assert "scan_0.txt" not in members, members
+            assert "scan_raw_0.bin" not in members, members
+            assert "trace-CUSA00207.old" not in members, members
+            assert "boot-CUSA00207.txt.bak" not in members, members
+            assert "evpack-CUSA00207.tmp" not in members, members
+            assert "gvw-CUSA00207-a.txt" in members, members
+            assert "gvw-CUSA00207-dup.txt" not in members, members
+            vou = zf.read("voutrace-CUSA00207.log").decode("utf-8").replace("\r\n", "\n")
+            assert len(vou.encode("utf-8")) <= (2 << 20) + 128
+            assert vou.startswith("HEAD_MARKER\n") and vou.endswith("TAIL_MARKER\n"), (vou[:40], vou[-40:])
+            assert "...[TRUNCATED REPEATED LOG MIDDLE]..." in vou
+
+        # Verify 180 s overall deadline when socket send buffer stalls permanently mid-body on EAGAIN
+        h.lib.harness_mock_net_reset(2048, 0, 0, 3, 1000, 0, b"")
+        h.lib.harness_do_beta_send(ctypes.byref(sb.app))
+        elapsed_ms = h.lib.harness_net_elapsed_ms()
+        assert sb.app.beta_state == -1, sb.app.beta_state
+        assert sb.app.beta_msg == b"NET ERR -8", sb.app.beta_msg
+        assert 180_000 <= elapsed_ms <= 183_000, f"Expected 180s overall deadline, got {elapsed_ms} ms"
+
+
 def main() -> int:
     h = LauncherHarness()
     try:
@@ -1750,6 +2075,7 @@ def main() -> int:
         test_summarize_strips_trailing_spaces_on_tracelite_header(h)
         test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h)
         test_default_mapping_all_games_and_beta_zip_server_roundtrip(h)
+        test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h)
     finally:
         h.close()
     print("OK: launcher test harness checks passed")

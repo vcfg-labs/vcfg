@@ -522,7 +522,9 @@ static void draw_beta(Canvas *c, App *a, int top)
     fill_round(c, sx, y, sw, 230, 22, sbg);
     if (a->beta_state == 0) dashed_rect(c, sx, y, sw, 230, 4, 14, th.div);
     draw_text(c, &f->mono, sx + 30, y + 56, "UPLOAD STATUS", sfg, 1);
-    const char *big_st = a->beta_state > 0 ? "SENT OK" : (a->beta_state < 0 ? "ERROR" : "READY");
+    const char *idle_st = (a->beta_msg[0] && (!strncmp(a->beta_msg, "SENDING", 7) || !strncmp(a->beta_msg, "PACKING", 7)))
+                          ? a->beta_msg : "READY";
+    const char *big_st = a->beta_state > 0 ? "SENT OK" : (a->beta_state < 0 ? "ERROR" : idle_st);
     Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
     draw_text_clip(c, sf, sx + 30, y + 170, sw - 60, big_st, sfg, -6);
 
@@ -536,8 +538,8 @@ static void draw_beta(Canvas *c, App *a, int top)
 
     int ly = y + 292;
     draw_text(c, &f->title, M, ly, "Packs /data/bb_probe logs into a single .zip archive and sends it directly to the beta server.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 50, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, profile-*.bin + CUSA IDs.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 100, "Excludes: pairs-*.bin, .old / .prev backups, and any personal data (uses an anonymous console hash).", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 50, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, latest profile-*.bin.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 100, "Excludes: pairs-*.bin, old profile-*.bin, .old / .prev / duplicate files, and any personal data.", th.ink, 0);
     draw_text(c, &f->title, M, ly + 150, "Shortcut: press L2 on 01 GAMES or CROSS here after closing a tested game.", th.ink, 0);
     for (int i = 0; i < a->nlog; i++) draw_text(c, &f->mono, M, ly + 212 + i * 40, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);

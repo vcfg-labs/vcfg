@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1700,15 +1701,41 @@ static uint32_t fnv1a_buf(const void *data, size_t len)
     return h ? h : 1u;
 }
 
-static int net_send_payload(const char *host, int port, const char *title_id, const char *kind,
-                            const char *ctype, const char *cid, const char *fname,
-                            const void *body, size_t len, size_t max_bytes,
-                            int io_timeout_sec, char *id_out, size_t id_cap)
-{
-    if (id_out && id_cap) id_out[0] = 0;
-    if (!host || !host[0] || !body || !len) return -1;
-    if (port <= 0 || port > 65535) port = 8765;
+// ---- resilient HTTP uploader ----
+typedef void (*net_prog_fn)(void *ud, size_t sent, size_t total);
 
+#ifndef VCFG_NET_SYS_OVERRIDES
+static uint64_t net_now_ms(void)
+{
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) == 0)
+        return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+    return (uint64_t)time(NULL) * 1000ULL;
+}
+
+static int net_socket_tcp(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+#endif
+    return s;
+}
+
+static void net_close_sock(int s)
+{
+    if (s >= 0) close(s);
+}
+
+static void net_set_nonblock(int s, int nb)
+{
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+}
+
+static int net_connect_ipv4(int s, const char *host, int port)
+{
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
 #if defined(__PS4__) || defined(__FreeBSD__) || defined(__APPLE__)
@@ -1717,29 +1744,112 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -2;
+    int rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc == 0) return 0;
+    if (errno == EINPROGRESS || errno == EINTR) return 1;
+    return -4;
+}
 
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return -3;
-#ifdef SO_NOSIGPIPE
-    { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+static int net_wait_io(int s, int for_write, int wait_ms)
+{
+    if (wait_ms < 0) wait_ms = 0;
+    for (;;) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        struct timeval tv = { wait_ms / 1000, (wait_ms % 1000) * 1000 };
+        int rc = for_write ? select(s + 1, NULL, &fds, NULL, &tv)
+                           : select(s + 1, &fds, NULL, NULL, &tv);
+        if (rc < 0 && errno == EINTR) continue;
+        return rc;
+    }
+}
+
+static int net_finish_connect(int s)
+{
+    int so_err = 0;
+    socklen_t slen = sizeof(so_err);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) return -6;
+    return 0;
+}
+
+static int net_is_temp_err(int err)
+{
+    if (err == EINTR) return 2;
+    if (err == EAGAIN) return 1;
+#ifdef EWOULDBLOCK
+    if (err == EWOULDBLOCK) return 1;
+#endif
+    return 0;
+}
+
+static ssize_t net_send_once(int s, const void *buf, size_t len, int *out_retry)
+{
+    int sflags = 0;
+#ifdef MSG_NOSIGNAL
+    sflags |= MSG_NOSIGNAL;
+#endif
+    ssize_t nw = send(s, buf, len, sflags);
+    if (out_retry) *out_retry = (nw < 0) ? net_is_temp_err(errno) : 0;
+    return nw;
+}
+
+static ssize_t net_recv_once(int s, void *buf, size_t len, int *out_retry)
+{
+    ssize_t nr = recv(s, buf, len, 0);
+    if (out_retry) *out_retry = (nr < 0) ? net_is_temp_err(errno) : 0;
+    return nr;
+}
 #endif
 
-    // Non-blocking connect with 2.5s timeout so offline VPS never freezes the UI
-    int fl = fcntl(s, F_GETFL, 0);
-    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
-    int rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
-    if (rc < 0 && errno != EINPROGRESS) { close(s); return -4; }
-    if (rc < 0) {
-        fd_set wfds; FD_ZERO(&wfds); FD_SET(s, &wfds);
-        struct timeval tv = { 2, 500000 };
-        if (select(s + 1, NULL, &wfds, NULL, &tv) <= 0) { close(s); return -5; }
-        int so_err = 0; socklen_t slen = sizeof(so_err);
-        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) { close(s); return -6; }
+static int net_send_all(int s, const void *buf, size_t len, uint64_t deadline_ms,
+                        net_prog_fn prog_cb, void *prog_ud, size_t base_off, size_t total_len)
+{
+    const uint8_t *bp = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = (len - off > 32768u) ? 32768u : (len - off);
+        int retry = 0;
+        ssize_t nw = net_send_once(s, bp + off, chunk, &retry);
+        if (nw > 0) {
+            off += (size_t)nw;
+            if (prog_cb && total_len > 0) prog_cb(prog_ud, base_off + off, total_len);
+            continue;
+        }
+        if (nw == 0 || !retry) return -1;
+        uint64_t now = net_now_ms();
+        if (now >= deadline_ms) return -1;
+        if (retry == 2) continue; // EINTR: retry immediately while within deadline
+        uint64_t rem = deadline_ms - now;
+        int wms = (rem > 1000ULL) ? 1000 : (int)rem;
+        if (net_wait_io(s, 1, wms) < 0) return -1;
     }
-    if (fl >= 0) fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
-    struct timeval tv_io = { io_timeout_sec > 0 ? io_timeout_sec : 3, 0 };
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv_io, sizeof(tv_io));
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv_io, sizeof(tv_io));
+    return 0;
+}
+
+static int net_send_payload(const char *host, int port, const char *title_id, const char *kind,
+                            const char *ctype, const char *cid, const char *fname,
+                            const void *body, size_t len, size_t max_bytes,
+                            int total_timeout_sec, net_prog_fn prog_cb, void *prog_ud,
+                            char *id_out, size_t id_cap)
+{
+    if (id_out && id_cap) id_out[0] = 0;
+    if (!host || !host[0] || !body || !len) return -1;
+    if (port <= 0 || port > 65535) port = 8765;
+
+    int s = net_socket_tcp();
+    if (s < 0) return -3;
+
+    // Non-blocking connect with 2.5s timeout so offline VPS never freezes the UI;
+    // keep O_NONBLOCK enabled afterward so slow console uplinks retry cleanly on EAGAIN/EINTR/partial writes
+    net_set_nonblock(s, 1);
+    int crc = net_connect_ipv4(s, host, port);
+    if (crc == -2) { net_close_sock(s); return -2; }
+    if (crc < 0) { net_close_sock(s); return -4; }
+    if (crc > 0) {
+        if (net_wait_io(s, 1, 2500) <= 0) { net_close_sock(s); return -5; }
+        if (net_finish_connect(s) != 0) { net_close_sock(s); return -6; }
+    }
 
     size_t send_len = (max_bytes > 0 && len > max_bytes) ? max_bytes : len;
     char extra[384] = "";
@@ -1766,26 +1876,43 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
                         (title_id && title_id[0]) ? title_id : "GLOBAL",
                         (kind && kind[0]) ? kind : "manual",
                         VCFG_VERSION, extra, send_len);
-    if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { close(s); return -7; }
-    int sflags = 0;
-#ifdef MSG_NOSIGNAL
-    sflags |= MSG_NOSIGNAL;
-#endif
-    if (send(s, hdr, (size_t)hlen, sflags) != hlen) { close(s); return -7; }
-    const uint8_t *bp = (const uint8_t *)body;
-    size_t off = 0;
-    while (off < send_len) {
-        size_t chunk = send_len - off > 32768 ? 32768 : send_len - off;
-        ssize_t nw = send(s, bp + off, chunk, sflags);
-        if (nw <= 0) { close(s); return -8; }
-        off += (size_t)nw;
+    if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { net_close_sock(s); return -7; }
+
+    uint64_t deadline_ms = net_now_ms() + (uint64_t)(total_timeout_sec > 0 ? total_timeout_sec : 15) * 1000ULL;
+    if (net_send_all(s, hdr, (size_t)hlen, deadline_ms, NULL, NULL, 0, 0) != 0) {
+        net_close_sock(s);
+        return -7;
+    }
+    if (prog_cb) prog_cb(prog_ud, 0, send_len);
+    if (net_send_all(s, body, send_len, deadline_ms, prog_cb, prog_ud, 0, send_len) != 0) {
+        net_close_sock(s);
+        return -8;
     }
 
+    uint64_t rdead_ms = net_now_ms() + 30000ULL;
+    if (deadline_ms > rdead_ms) rdead_ms = deadline_ms;
     char resp[512];
-    ssize_t nr = recv(s, resp, sizeof(resp) - 1, 0);
-    close(s);
-    if (nr <= 0) return -9;
-    resp[nr] = 0;
+    size_t rlen = 0;
+    while (rlen < sizeof(resp) - 1) {
+        int retry = 0;
+        ssize_t nr = net_recv_once(s, resp + rlen, sizeof(resp) - 1 - rlen, &retry);
+        if (nr > 0) { rlen += (size_t)nr; continue; }
+        if (nr == 0) break;
+        if (!retry) {
+            if (rlen > 0) break;
+            net_close_sock(s);
+            return -9;
+        }
+        uint64_t now = net_now_ms();
+        if (now >= rdead_ms) break;
+        if (retry == 2) continue;
+        uint64_t rem = rdead_ms - now;
+        int wms = (rem > 1000ULL) ? 1000 : (int)rem;
+        if (net_wait_io(s, 0, wms) < 0) break;
+    }
+    net_close_sock(s);
+    if (rlen == 0) return -9;
+    resp[rlen] = 0;
     if (!strstr(resp, "200")) return -10;
     const char *hash = strchr(resp, '#');
     if (hash && id_out && id_cap >= 8) {
@@ -1804,8 +1931,9 @@ static int net_send_report(const char *host, int port, const char *title_id, con
                            const char *body, size_t len, char *id_out, size_t id_cap)
 {
     return net_send_payload(host, port, title_id, kind, "text/plain; charset=utf-8",
-                            NULL, NULL, body, len, 500u << 10, 3, id_out, id_cap);
+                            NULL, NULL, body, len, 500u << 10, 15, NULL, NULL, id_out, id_cap);
 }
+// ---- end resilient HTTP uploader ----
 
 static void check_auto_send_crashes(App *a)
 {
@@ -2174,8 +2302,9 @@ static int is_beta_pack_file(const char *name, int *is_diag)
 {
     if (is_diag) *is_diag = 0;
     if (!name || !name[0] || name[0] == '.') return 0;
-    if (!strncmp(name, "pairs-", 6)) return 0;
-    if (strstr(name, ".old") || strstr(name, ".prev") || strstr(name, ".bak") || strstr(name, ".vcfg_tmp")) return 0;
+    if (!strncmp(name, "pairs-", 6) || !strncmp(name, "scan_raw_", 9)) return 0;
+    if (strstr(name, ".old") || strstr(name, ".prev") || strstr(name, ".bak") ||
+        strstr(name, ".vcfg_tmp") || strstr(name, ".tmp") || strstr(name, ".part")) return 0;
     if (!strcmp(name, "physhm_creator.bin") || !strcmp(name, "physhm_creator.sig") || !strcmp(name, "physhm-d.go") ||
         !strcmp(name, "vcfg_off") || !strcmp(name, "telemetry.ini") || !strcmp(name, "sent_crashes.ini") ||
         !strcmp(name, "vcfg_launcher.ini") || !strcmp(name, "vcfg_engines.ini") || !strcmp(name, "vcfg_buffers.ini")) return 0;
@@ -2251,6 +2380,17 @@ static void get_anon_console_id(char *out, size_t cap)
     snprintf(line, sizeof(line), "%s\n", out);
     write_all("/data/vcfg_cid", line, strlen(line));
 }
+#ifndef VCFG_FILE_STAT_OVERRIDE
+static int beta_file_stat(const char *path, int64_t *out_mtime, size_t *out_size)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    if (out_mtime) *out_mtime = (int64_t)st.st_mtime;
+    if (out_size) *out_size = st.st_size > 0 ? (size_t)st.st_size : 0u;
+    return 0;
+}
+#endif
+
 static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
                           ZipPkg *zp, int *out_diag_files, char *titles_csv, size_t csv_cap,
                           char *archive_name, size_t name_cap)
@@ -2271,9 +2411,12 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
     DIR *d = opendir(cfgdir);
     if (!d) return -1;
     char names[256][96];
-    int nfiles = 0, ndiag = 0;
-    char ids[64][12];
-    int nids = 0;
+    int64_t mtimes[256];
+    size_t fsizes[256];
+    uint8_t is_dg[256];
+    int nfiles = 0, ndiag = 0, has_named_scan = 0;
+    int64_t max_diag_mt = 0, probe_mt = 0;
+    int has_probe = 0;
     struct dirent *e;
     while ((e = readdir(d)) && nfiles < 256) {
         int diag = 0;
@@ -2281,26 +2424,96 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
         char fp[256]; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, e->d_name);
         DIR *sub = opendir(fp);
         if (sub) { closedir(sub); continue; }
-        snprintf(names[nfiles++], sizeof(names[0]), "%s", e->d_name);
-        if (diag) {
-            ndiag++;
-            extract_cusa_from_str(e->d_name, ids, &nids, 64);
-        }
+        int64_t mt = 0; size_t fsz = 0;
+        beta_file_stat(fp, &mt, &fsz);
+        snprintf(names[nfiles], sizeof(names[0]), "%s", e->d_name);
+        mtimes[nfiles] = mt;
+        fsizes[nfiles] = fsz;
+        is_dg[nfiles] = (uint8_t)(diag != 0);
+        if (!strncmp(e->d_name, "scan-CUSA", 9)) has_named_scan = 1;
+        if (!strcmp(e->d_name, "probe.log")) { has_probe = 1; probe_mt = mt; }
+        if (diag && mt > max_diag_mt) max_diag_mt = mt;
+        nfiles++;
     }
     closedir(d);
-    if (out_diag_files) *out_diag_files = ndiag;
-    if (ndiag == 0) return -2;
 
     for (int i = 1; i < nfiles; i++) for (int j = i; j > 0 && strcmp(names[j], names[j - 1]) < 0; j--) {
         char tmp[96]; memcpy(tmp, names[j], sizeof(tmp)); memcpy(names[j], names[j - 1], sizeof(tmp)); memcpy(names[j - 1], tmp, sizeof(tmp));
+        int64_t mt = mtimes[j]; mtimes[j] = mtimes[j - 1]; mtimes[j - 1] = mt;
+        size_t sz = fsizes[j]; fsizes[j] = fsizes[j - 1]; fsizes[j - 1] = sz;
+        uint8_t dg = is_dg[j]; is_dg[j] = is_dg[j - 1]; is_dg[j - 1] = dg;
     }
-    for (int i = 0; i < nfiles && nids < 64; i++) {
-        if (!strcmp(names[i], "probe.log")) {
-            char fp[256]; size_t fn = 0; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, names[i]);
-            unsigned char *fb = read_all(fp, &fn);
-            if (fb) { extract_cusa_from_str((const char *)fb, ids, &nids, 64); free(fb); }
+
+    char probe_ids[16][12];
+    int n_probe_ids = 0;
+    if (has_probe) {
+        char fp[256]; size_t fn = 0; snprintf(fp, sizeof(fp), "%s/probe.log", cfgdir);
+        unsigned char *fb = read_all(fp, &fn);
+        if (fb) { extract_cusa_from_str((const char *)fb, probe_ids, &n_probe_ids, 16); free(fb); }
+    }
+    const char *sess_cusa = (n_probe_ids > 0) ? probe_ids[n_probe_ids - 1] : "";
+    int64_t sess_mt = (has_probe && probe_mt > 0) ? probe_mt : max_diag_mt;
+
+    // Pick at most ONE latest-session profile-*.bin (excluding stale profiles from older sessions); ALWAYS keep evpack-*!
+    int best_prof = -1;
+    int64_t best_prof_mt = -1;
+    for (int i = 0; i < nfiles; i++) {
+        if (strncmp(names[i], "profile-", 8) != 0) continue;
+        int64_t mt = mtimes[i];
+        if (sess_mt > 0 && mt > 0 && mt + 1800 < sess_mt) continue;
+        if (sess_cusa[0] && !strstr(names[i], sess_cusa) && probe_mt > 0 && mt < probe_mt) continue;
+        if (best_prof < 0 || mt > best_prof_mt || (mt == best_prof_mt && strcmp(names[i], names[best_prof]) > 0)) {
+            best_prof = i;
+            best_prof_mt = mt;
         }
     }
+
+    // Filter out older profile-*.bin, legacy scan_N.txt duplicates, and large (>= 8 KB) content-identical non-evpack duplicates
+    uint32_t seen_h1[256], seen_h2[256];
+    size_t seen_sz[256];
+    int n_seen = 0, out_n = 0;
+    char ids[64][12];
+    int nids = 0;
+    for (int i = 0; i < n_probe_ids && nids < 64; i++) snprintf(ids[nids++], 12, "%s", probe_ids[i]);
+
+    for (int i = 0; i < nfiles; i++) {
+        const char *nm = names[i];
+        if (!strncmp(nm, "profile-", 8) && i != best_prof) continue;
+        if (has_named_scan && !strncmp(nm, "scan_", 5)) continue;
+        if (strncmp(nm, "evpack-", 7) != 0 && fsizes[i] >= 8192u) {
+            int same_sz_exists = 0;
+            for (int j = 0; j < nfiles; j++) if (j != i && fsizes[j] == fsizes[i]) { same_sz_exists = 1; break; }
+            if (same_sz_exists) {
+                char fp[256]; size_t fn = 0; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, nm);
+                unsigned char *fb = read_all(fp, &fn);
+                if (fb && fn >= 8192u) {
+                    uint32_t h1 = fnv1a_buf(fb, fn), h2 = zip_crc32(fb, fn);
+                    free(fb);
+                    int is_dup = 0;
+                    for (int s = 0; s < n_seen; s++) {
+                        if (seen_sz[s] == fn && seen_h1[s] == h1 && seen_h2[s] == h2) { is_dup = 1; break; }
+                    }
+                    if (is_dup) continue;
+                    seen_sz[n_seen] = fn; seen_h1[n_seen] = h1; seen_h2[n_seen] = h2; n_seen++;
+                } else {
+                    free(fb);
+                }
+            }
+        }
+        if (out_n != i) {
+            memcpy(names[out_n], names[i], sizeof(names[0]));
+            is_dg[out_n] = is_dg[i];
+        }
+        if (is_dg[out_n]) {
+            ndiag++;
+            extract_cusa_from_str(names[out_n], ids, &nids, 64);
+        }
+        out_n++;
+    }
+    nfiles = out_n;
+    if (out_diag_files) *out_diag_files = ndiag;
+    if (ndiag == 0) return -2;
+
     for (int i = 1; i < nids; i++) for (int j = i; j > 0 && strcmp(ids[j], ids[j - 1]) < 0; j--) {
         char tmp[12]; memcpy(tmp, ids[j], sizeof(tmp)); memcpy(ids[j], ids[j - 1], sizeof(tmp)); memcpy(ids[j - 1], tmp, sizeof(tmp));
     }
@@ -2340,6 +2553,15 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
         snprintf(fp, sizeof(fp), "%s/%s", cfgdir, names[i]);
         unsigned char *fb = read_all(fp, &fn);
         if (!fb) continue;
+        size_t nl = strlen(names[i]);
+        int is_text = (nl >= 4 && (!strcmp(names[i] + nl - 4, ".log") || !strcmp(names[i] + nl - 4, ".txt")));
+        if (is_text && fn > (2u << 20)) {
+            const char *mid = "\n...[TRUNCATED REPEATED LOG MIDDLE]...\n";
+            size_t ml = strlen(mid), head_sz = 64u << 10, tail_sz = ((2048u - 64u) << 10) - ml;
+            memmove(fb + head_sz + ml, fb + (fn - tail_sz), tail_sz);
+            memcpy(fb + head_sz, mid, ml);
+            fn = head_sz + ml + tail_sz;
+        }
         size_t cap_fn = fn > (16u << 20) ? (16u << 20) : fn;
         zp_add(zp, names[i], fb, cap_fn);
         free(fb);
@@ -2347,6 +2569,35 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
     if (zp_finish(zp) != 0 || zp->bad || !zp->buf || !zp->len) { free(zp->buf); zp->buf = NULL; return -4; }
     return 0;
 }
+
+typedef struct {
+    App *a;
+    Canvas *c;
+    uint32_t *back;
+    int last_pct;
+    uint64_t last_ms;
+} BetaProgCtx;
+
+static void beta_prog_cb(void *ud, size_t sent, size_t total)
+{
+    BetaProgCtx *p = (BetaProgCtx *)ud;
+    if (!p || !p->a || !total) return;
+    int pct = (int)((sent * 100ULL) / total);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    uint64_t now = net_now_ms();
+    if (p->last_pct >= 0 && pct < 100) {
+        if (pct == p->last_pct) return;
+        if ((pct - p->last_pct) < 2 && (now - p->last_ms) < 200ULL) return;
+    }
+    p->last_pct = pct;
+    p->last_ms = now;
+    size_t skb = (sent + 1023u) / 1024u, tkb = (total + 1023u) / 1024u;
+    snprintf(p->a->beta_msg, sizeof(p->a->beta_msg), "SENDING %d%%", pct);
+    snprintf(p->a->status, sizeof(p->a->status), "SENDING LOGS TO VPS... %d%% (%zu / %zu KB)", pct, skb, tkb);
+    if (p->c && p->back) { app_draw(p->c, p->a); present(p->back); }
+}
+
 static void do_beta_send(App *a, Canvas *c, uint32_t *back)
 {
     const char *host = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
@@ -2380,9 +2631,10 @@ static void do_beta_send(App *a, Canvas *c, uint32_t *back)
         return;
     }
 
+    BetaProgCtx pctx = { a, c, back, -1, 0 };
     char rep_id[16] = "";
     int nrc = net_send_payload(host, port, csv, "beta_logs", "application/zip",
-                               cid, zname, zp.buf, zp.len, 48u << 20, 20, rep_id, sizeof(rep_id));
+                               cid, zname, zp.buf, zp.len, 48u << 20, 180, beta_prog_cb, &pctx, rep_id, sizeof(rep_id));
     size_t kb = (zp.len + 1023u) / 1024u;
     int packed_n = zp.nent > 0 ? zp.nent - 1 : ndiag;
     free(zp.buf);
