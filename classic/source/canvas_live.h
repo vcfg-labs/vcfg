@@ -1689,6 +1689,12 @@ static void canvas_harvest(void)
 #endif
     if (cv_mv_pend && reason == 0.f) {
         const float *mst = (const float *)(g_work + CV_O(GMV_STATS));
+        /* evkeep: a decode that already passed good checks is not failed by a short stretch without evidence. The three
+           no-evidence rules below (vectors zero while the picture moves, sub-pixel vectors, moving frames without one
+           good check) exist to reject a wrong decode quickly; a video, a menu or a loading screen over a paused game
+           trips the same rules (beta9 CUSA13323: the right decode '-uv' was at 9 good checks when a 36-draw scene
+           began and failed it). From 3 good checks on they need 8x as many frames. */
+        uint32_t ev_mul = 1u;
 #if CV_WIDE
         int r = canvas_mv_check(mst);
 #if CV_TRUST && defined(GV_HAS_FIT)
@@ -1709,8 +1715,10 @@ static void canvas_harvest(void)
             if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
             if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
             else if (r < 0) cv_mv_zrun = 0;
+            if (cv_mv_wgood >= 3u) ev_mul = 8u;
+            if (r > 0 || r < 0) {}
             else if (cv_mv_wgood < 30u && gv_mvfg_check_wide(mst)) {
-                if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }   /* -> the drop below */
+                if (++cv_mv_zrun >= 45u * ev_mul) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }   /* -> the drop below */
             } else cv_mv_zrun = 0;
 #if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
             if (cv_mv_spend && cv_mv_wgood < 30u) {
@@ -1720,7 +1728,7 @@ static void canvas_harvest(void)
                 } else if (r == 0) {
                     int sp = canvas_mv_subpx_moving(mst);
                     if (sp < 0) cv_mv_subpx = 0;
-                    else if (sp > 0 && ++cv_mv_subpx >= 15u) {
+                    else if (sp > 0 && ++cv_mv_subpx >= 15u * ev_mul) {
                         cv_mv_subpx = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u);
                     }
                 } else {
@@ -1738,7 +1746,7 @@ static void canvas_harvest(void)
         if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
         if (r > 0) cv_mv_quiet = 0;
         else if (r == 0 && cv_mv_spend && gv_mvfg_moving((const float *)(g_work + CV_O(GMV_STATS))) &&
-                 ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
+                 ++cv_mv_quiet >= GV_MV_QUIET_MAX * ev_mul) {
             lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
             cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);   /* -> the drop below (wide: the next decode) */
         }

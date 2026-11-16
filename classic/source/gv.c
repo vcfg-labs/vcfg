@@ -1463,6 +1463,14 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     // pins from a list that matched this CUSA only through its family: a hint (an address of another region's exe)
     g_mv_pin_hint = g_mv_npin > 0 && ((mvfg == 1 && mfam) || (mvfg != 1 && diag == 1 && pfam));
     if (g_mv_pin_hint) klog("[bb_probe] mv= pins come from another CUSA of the family: hint only\n");   // 'mv=<hex>' tokens pin the target like in depth_probe
+    // pinscope: list_has_title collects every mv= token of the file, also those on other titles' lines. A title that
+    // has no pin of its own (and no hint from its family) must not carry them: beta9 logged the pin of the only
+    // pinned title as "mv= pin not active" in every other title, and the pin rules (pick only the pin, fall back
+    // after 8 scans without it, soft ban) applied to addresses that mean nothing there.
+    if (g_mv_npin > 0 && !g_mv_pin_hint && diag != 1 && !(mvfg == 1 && mvfg_own_pin(GV_DIR "/mv_fg", mfam))) {
+        klog("[bb_probe] mv= pins of other titles ignored for this title\n");
+        g_mv_npin = 0;
+    }
     if (diag == 0) klog("[bb_probe] depth probe file present, title %s not listed: probe off\n", g_title);
     if (zfg == 0) klog("[bb_probe] depth_fg file present, title %s not listed: FG without game depth\n", g_title);
     if (mvfg == 0) klog("[bb_probe] mv_fg file present, title %s not listed: FG without game vectors\n", g_title);
@@ -2572,6 +2580,7 @@ static const char *mv_decode(uint32_t num)
 static int z_evidence(const pm4_rt_t *z);
 static int z_rev_of(const pm4_rt_t *z);
 static int z_pick(const pm4_frame_t *f);
+static uint32_t z_tested(const pm4_rt_t *z);
 static void zp_tick(void);
 static void taa_reset(void)
 {
@@ -3633,7 +3642,39 @@ static void probe_scan(void)
         int ok = S.depth_ok && !(z->flags & PM4RT_MSAA);
         int same = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
                    Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
+        // zkeep: a working depth target is not replaced on the word of one scan. beta9 logs: CUSA13323 swapped the
+        // 1920x1080 target for a 960x540 one seen in a 36-draw frame (canvas: z_size, checks idle for the rest of the
+        // session); CUSA00207 changed between three targets (one a 2048x2048 shadow map) 26 times in 4 minutes, each
+        // pick made from a partial walk, so egomo never started. Rules: only a complete walk of a game frame may
+        // replace it; a target the canvas cannot use (not 1920x1080) never replaces one it can; and while the current
+        // target is still z-tested in the frame (or was proven by the canvas) two complete scans in a row must agree.
+        static uint64_t zsw_addr; static uint32_t zsw_n;
+        int cur_ok = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED);
+        int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
+        int new_use = z->w == 1920u && z->h == 1080u, cur_use = cur_ok && Z.w == 1920u && Z.h == 1080u;
+        const char *zkeep = NULL;
+        if (same) { zsw_addr = 0; zsw_n = 0; }
+        else if (cur_ok) {
+            int cur_here = 0;
+            for (uint32_t i = 0; i < f->nrt; i++)
+                cur_here |= f->rt[i].d.depth && f->rt[i].base == Z.addr && z_tested(&f->rt[i]) > 0u;
+            if (!zfull) zkeep = "seen in a partial or small scan";
+            else if (cur_use && !new_use) zkeep = "not 1920x1080 (the canvas cannot read it)";
+            else if (cur_here || (ZP.ok && ZP.addr == Z.addr)) {
+                if (zsw_addr != z->base) { zsw_addr = z->base; zsw_n = 1u; } else zsw_n++;
+                if (zsw_n < 2u) zkeep = "the first complete scan that prefers it (two in a row replace a working target)";
+            }
+        } else if (!zfull && !new_use && ((ZP.ok && ZP.w == 1920u && ZP.h == 1080u) || (ZC.ok && ZC.w == 1920u && ZC.h == 1080u))) {
+            zkeep = "not 1920x1080, seen in a partial or small scan";
+        }
+        if (zkeep) {
+            lg("GVZ depth target %010llx %ux%u not taken: %s%s (scan %u: %u draws, abort %d, walk result %d)\n",
+               (unsigned long long)z->base, z->w, z->h, zkeep, cur_ok ? "; the current target stays" : "", P.scans, f->draws,
+               (int)f->abort, (int)g_scan_rs.result);
+            __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
+        } else {
         if (!same) {
+            zsw_addr = 0; zsw_n = 0;
             uint32_t zg = z_write_begin();
             Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0;
             Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
@@ -3654,6 +3695,7 @@ static void probe_scan(void)
         lg("GVZ depth target %s: %010llx %s %ux%u pitch %u tile %u, %s Z, ok %d (found %u, lost %u)\n",
            same ? "confirmed" : "cached", (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h,
            S.zcap.pitch, S.zcap.tile, S.zrev ? "reversed" : "normal", Z.ok, Z.found, Z.lost);
+        }
     }
     lg("GVP depth target: #%d %s %ux%u pitch %u tile %u (capture T#: pitch %u tile %u), ordinal %u, %s Z%s%s\n", bz,
        pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->d.pitch, z->d.tile, S.zcap.pitch, S.zcap.tile, z->ordinal,
@@ -5619,13 +5661,21 @@ void gv_mvfg_invalid(void)
     if (g_vn_trust_addr && g_vn_trust_addr == V.addr) { g_vn_trust_addr = 0; vn_event(VN_LOST, 0, 0); }   // notify
     uint32_t ban_us = vc_on_invalid(sceKernelGetProcessTime());
     if (!ban_us && g_gvwide_fg && V.wide && !V.seeded) { mvw_invalid(); return; }   // seeded: banned + counted by gvcache below
+    // softban: the title's own mv= pin (a target and decode verified for this title) comes back after MVFG_RETRY_US,
+    // not MVFG_BAN_US. beta9 CUSA08519: the pin made the middle frame for 100 s, one failed window in a 25 fps scene
+    // banned it for 60 s and the session ended on own flow.
+    uint64_t soft_until = 0;
+    if (!ban_us && g_mv_npin > 0 && !g_mv_pin_hint) {
+        for (int i = 0; i < g_mv_npin; i++)
+            if (g_mv_pin[i] == V.addr) { ban_us = MVFG_RETRY_US; soft_until = sceKernelGetProcessTime() + MVFG_RETRY_US; }
+    }
     if (!ban_us) ban_us = MVFG_BAN_US;
     uint64_t a = V.addr;
     if (V.seeded || V.c_gvc) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_FAILED, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_mvban_until, ban_us == MVFG_RETRY_US ? V.c_until : 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mvban_until, soft_until ? soft_until : (ban_us == MVFG_RETRY_US ? V.c_until : 0ull), __ATOMIC_RELEASE);
     __atomic_store_n(&g_mvban_req, a, __ATOMIC_RELEASE);
     V.want_scan = 1;
     lg("GVM game vectors failed the canvas check: target %010llx dropped (not picked again for %u s), rescan (lost %u)\n",
