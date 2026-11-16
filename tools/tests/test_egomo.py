@@ -1134,6 +1134,65 @@ static void test_egobm_and_solve_tilt(void)
     ego_pose_t spose;
     run_egosolve_host(samp_bm, fx, fy, 1, &spose);
     ASSERT(spose.ok == 1u && rot_diff_deg(spose.R, Rgt) < 0.15);
+
+    /* 5. Stillness fast-path (vp[10224]==1, vp[10228]==0 -> bm & solve short-circuit, R=I, t=0, ok=1, CPU ok=1) */
+    {
+        static uint8_t st_scr[0x2800];
+        memset(st_scr, 0, sizeof(st_scr));
+        uint32_t one = 1u;
+        memcpy(st_scr + 10224, &one, 4);
+        memset(samp_bm, 0, sizeof(samp_bm));
+        tbl[28] = 1u; tbl[29] = 4u;
+        make_v_host(tbl + 52, st_scr, (uint32_t)sizeof(st_scr));
+        for (int gy = 0; gy < 23; ++gy)
+            for (int gx = 0; gx < 40; ++gx)
+                run_wg64(egobm_lane, tbl, gx, gy);
+        uint32_t stbl[64];
+        memset(stbl, 0, sizeof(stbl));
+        stbl[28] = 1u;
+        memcpy(&stbl[30], &fx, 4); memcpy(&stbl[31], &fy, 4);
+        make_v_host(stbl + 48, samp_bm, (uint32_t)sizeof(samp_bm));
+        make_v_host(stbl + 52, st_scr, (uint32_t)sizeof(st_scr));
+        for (int gx = 0; gx < 17; ++gx) run_wg64(egosolve_lane, stbl, gx, 0);
+        for (int gy = 0; gy < 2; ++gy)  run_wg64(egosolve_lane, stbl, 0, gy);
+        ego_pose_t st_gp, st_cp;
+        memcpy(&st_gp, st_scr, sizeof(st_gp));
+        uint32_t ran_after = 99u;
+        memcpy(&ran_after, st_scr + 10224, 4);
+        double I3[9] = { 1,0,0, 0,1,0, 0,0,1 };
+        ASSERT(st_gp.ok == 1u && rot_diff_deg(st_gp.R, I3) < 1e-4 && ran_after == 0u);
+        ASSERT(st_gp.t[0] == 0.f && st_gp.t[1] == 0.f && st_gp.t[2] == 0.f);
+        ASSERT(egomo_fit_pose_cpu(samp_bm, fx, fy, pts, scratch, &st_cp, 0) == 1 && st_cp.ok == 1u);
+    }
+
+    /* 6. Lite Mode shader path (flags | 2: checkerboard half-grid bm + 8-CU 2-iter solve) */
+    {
+        static uint8_t lt_scr[0x2800];
+        memset(lt_scr, 0, sizeof(lt_scr));
+        /* Poison group headers 8..15 to verify ph1_red_hyps ignores them when flags & 2 */
+        for (int g = 8; g < 16; ++g) {
+            float poison[4] = { 0.0001f, 0.0001f, 192.f, 1.f };
+            memcpy(lt_scr + 256 + g * 256, poison, 16);
+        }
+        memcpy(lt_scr, &wpose, sizeof(wpose));
+        memset(samp_bm, 0, sizeof(samp_bm));
+        tbl[28] = 1u | 2u; tbl[29] = 5u;
+        make_v_host(tbl + 52, lt_scr, (uint32_t)sizeof(lt_scr));
+        for (int gy = 0; gy < 23; ++gy)
+            for (int gx = 0; gx < 40; ++gx)
+                run_wg64(egobm_lane, tbl, gx, gy);
+        uint32_t ltbl[64];
+        memset(ltbl, 0, sizeof(ltbl));
+        ltbl[28] = 1u | 2u;
+        memcpy(&ltbl[30], &fx, 4); memcpy(&ltbl[31], &fy, 4);
+        make_v_host(ltbl + 48, samp_bm, (uint32_t)sizeof(samp_bm));
+        make_v_host(ltbl + 52, lt_scr, (uint32_t)sizeof(lt_scr));
+        for (int gx = 0; gx < 9; ++gx) run_wg64(egosolve_lane, ltbl, gx, 0);
+        for (int gy = 0; gy < 2; ++gy) run_wg64(egosolve_lane, ltbl, 0, gy);
+        ego_pose_t lt_gp;
+        memcpy(&lt_gp, lt_scr, sizeof(lt_gp));
+        ASSERT(lt_gp.ok == 1u && rot_diff_deg(lt_gp.R, Rgt) < 0.15);
+    }
 }
 
 /* Test Pass 5 (egomo_ref.ll) 3x3 candidate luma-SAD edge refinement on 480x270 */

@@ -1337,10 +1337,69 @@ s2_l4_pre:
 
 define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
-  call void @s1_l16(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
-  %tid2 = call i32 @vbar(i32 %tid)
   %gx2 = shl i32 %gx, 1
   %gy2 = shl i32 %gy, 1
+
+  ; Stillness fast-path (vp[10224] == 1 from egomo_pyr: 0 moving L16 tiles!) & Lite checkerboard half-grid ((flags & 2) != 0)
+  %pp_top = getelementptr i8, ptr addrspace(4) %tbl, i64 208
+  %vp_top = load <4 x i32>, ptr addrspace(4) %pp_top, align 16, !invariant.load !0
+  %vpsz_t = extractelement <4 x i32> %vp_top, i32 2
+  %has_st = icmp uge i32 %vpsz_t, 10240
+  br i1 %has_st, label %chk_still_bm, label %chk_lite_bm
+
+chk_still_bm:
+  %ran_cnt = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vp_top, i32 10224, i32 0, i32 0)
+  %mov_cnt = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vp_top, i32 10228, i32 0, i32 0)
+  %ran_ok = icmp eq i32 %ran_cnt, 1
+  %mov_z  = icmp eq i32 %mov_cnt, 0
+  %is_still = and i1 %ran_ok, %mov_z
+  br i1 %is_still, label %still_bm_out, label %chk_lite_bm
+
+still_bm_out:
+  %in4_st = icmp ult i32 %tid, 4
+  br i1 %in4_st, label %still_sb, label %exit
+still_sb:
+  %st_sbx = and i32 %tid, 1
+  %st_sby = lshr i32 %tid, 1
+  %st_bx = add i32 %gx2, %st_sbx
+  %st_by = add i32 %gy2, %st_sby
+  %st_byok = icmp ult i32 %st_by, 45
+  br i1 %st_byok, label %still_st, label %exit
+still_st:
+  %psmp_st = getelementptr i8, ptr addrspace(4) %tbl, i64 192
+  %vsmp_st = load <4 x i32>, ptr addrspace(4) %psmp_st, align 16, !invariant.load !0
+  %st_bi0 = mul i32 %st_by, 80
+  %st_bi = add i32 %st_bi0, %st_bx
+  %st_boff = shl i32 %st_bi, 4
+  %st_or = or i32 %st_bx, %st_by
+  %st_m3 = and i32 %st_or, 3
+  %st_keep = icmp eq i32 %st_m3, 0
+  %st_w = select i1 %st_keep, float 1.0, float 0.0
+  %st_r = select i1 %st_keep, float 0x3F947AE140000000, float 0.0
+  %st_v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, float %st_r, i32 2
+  %st_v = insertelement <4 x float> %st_v0, float %st_w, i32 3
+  call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> %st_v, <4 x i32> %vsmp_st, i32 %st_boff, i32 0, i32 0)
+  br label %exit
+
+chk_lite_bm:
+  %pc_top = getelementptr i8, ptr addrspace(4) %tbl, i64 112
+  %cn_top = load <4 x i32>, ptr addrspace(4) %pc_top, align 16, !invariant.load !0
+  %fl_top = extractelement <4 x i32> %cn_top, i32 0
+  %lt_top = and i32 %fl_top, 2
+  %is_lt_b = icmp ne i32 %lt_top, 0
+  %gxy_xr = xor i32 %gx, %gy
+  %odd_wg = and i32 %gxy_xr, 1
+  %is_odd = icmp ne i32 %odd_wg, 0
+  %sk_lite = and i1 %is_lt_b, %is_odd
+  br i1 %sk_lite, label %lite_zero_out, label %do_s1_bm
+
+lite_zero_out:
+  %tid2_l = call i32 @vbar(i32 %tid)
+  br label %s2_zero_out
+
+do_s1_bm:
+  call void @s1_l16(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %tid2_s = call i32 @vbar(i32 %tid)
 
   ; Bit-exact Stage 2 early-exit if all 4 sub-blocks failed the L16 peak > 1.12 gate (w_out is guaranteed 0.0!)
   %ppk_m0 = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 2
@@ -1358,11 +1417,12 @@ entry:
   br i1 %any_pk_ok, label %s2_active, label %s2_zero_out
 
 s2_zero_out:
-  %in4_z = icmp ult i32 %tid2, 4
+  %tid2_z = phi i32 [ %tid2_l, %lite_zero_out ], [ %tid2_s, %do_s1_bm ]
+  %in4_z = icmp ult i32 %tid2_z, 4
   br i1 %in4_z, label %s2_zsb, label %exit
 s2_zsb:
-  %z_sbx = and i32 %tid2, 1
-  %z_sby = lshr i32 %tid2, 1
+  %z_sbx = and i32 %tid2_z, 1
+  %z_sby = lshr i32 %tid2_z, 1
   %z_bx = add i32 %gx2, %z_sbx
   %z_by = add i32 %gy2, %z_sby
   %z_byok = icmp ult i32 %z_by, 45
@@ -1377,6 +1437,7 @@ s2_zst:
   br label %exit
 
 s2_active:
+  %tid2 = call i32 @vbar(i32 %tid2_s)
   %pa4 = getelementptr i8, ptr addrspace(4) %tbl, i64 128
   %va4 = load <4 x i32>, ptr addrspace(4) %pa4, align 16, !invariant.load !0
   %pb4 = getelementptr i8, ptr addrspace(4) %tbl, i64 144

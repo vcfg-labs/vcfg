@@ -4,7 +4,7 @@
 ; Dispatch (30, 34) groups of 64 lanes. Fuses A and B pyramid reduction across all 64 lanes using 2 workgroup barriers:
 ; all 64 lanes pack L4 dwords (0..31 -> A4, 32..63 -> B4), 16 lanes reduce L16, and 4 lanes emit L16 dwords.
 ; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch, <= 24 VGPRs.
-; table (CV_EGO_TAB): +0x00 T# A, +0x20 T# B, +0x60 S#, +0x80 V# A4_y, +0x90 V# B4_y, +0xA0 V# A16_y, +0xB0 V# B16_y
+; table (CV_EGO_TAB): +0x00 T# A, +0x20 T# B, +0x60 S#, +0x80 V# A4_y, +0x90 V# B4_y, +0xA0 V# A16_y, +0xB0 V# B16_y, +0xD0 V# ego_pose
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.i32(i32, <4 x i32>, i32, i32, i32 immarg)
@@ -13,6 +13,7 @@ declare float @llvm.floor.f32(float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare i32 @llvm.umin.i32(i32, i32)
+declare i32 @llvm.abs.i32(i32, i1 immarg)
 
 @l4f = internal addrspace(3) global [256 x float] undef, align 16
 @l16u = internal addrspace(3) global [16 x i32] undef, align 16
@@ -219,7 +220,50 @@ sync16:
   fence syncscope("workgroup") acquire
 
   %in4 = icmp ult i32 %tid, 4
-  br i1 %in4, label %st16, label %done
+  br i1 %in4, label %st16, label %chk_still8
+
+chk_still8:
+  %t_m8 = add i32 %tid, -8
+  %in8_15 = icmp ult i32 %t_m8, 8
+  br i1 %in8_15, label %still_eval, label %done
+
+still_eval:
+  %pp = getelementptr i8, ptr addrspace(4) %tbl, i64 208
+  %vp = load <4 x i32>, ptr addrspace(4) %pp, align 16, !invariant.load !0
+  %vp_sz = extractelement <4 x i32> %vp, i32 2
+  %has_sc = icmp uge i32 %vp_sz, 10240
+  br i1 %has_sc, label %still_lane, label %done
+
+still_lane:
+  %pa_k = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %t_m8
+  %pb_k = getelementptr [16 x i32], ptr addrspace(3) @l16u, i32 0, i32 %tid
+  %ua_k = load i32, ptr addrspace(3) %pa_k, align 4
+  %ub_k = load i32, ptr addrspace(3) %pb_k, align 4
+  %df_k = sub i32 %ua_k, %ub_k
+  %ad_k = call i32 @llvm.abs.i32(i32 %df_k, i1 false)
+  %gy_lo = icmp uge i32 %gy, 2
+  %gy_hi = icmp ule i32 %gy, 30
+  %in_nhud = and i1 %gy_lo, %gy_hi
+  %tile_mov0 = icmp uge i32 %ad_k, 2
+  %tile_mov = and i1 %in_nhud, %tile_mov0
+  br i1 %tile_mov, label %st_mov1, label %chk_g00
+
+st_mov1:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 1, <4 x i32> %vp, i32 10228, i32 0, i32 0)
+  br label %chk_g00
+
+chk_g00:
+  %is_t8 = icmp eq i32 %tid, 8
+  %gx_z = icmp eq i32 %gx, 0
+  %gy_z = icmp eq i32 %gy, 0
+  %g00_a = and i1 %is_t8, %gx_z
+  %is_g00 = and i1 %g00_a, %gy_z
+  br i1 %is_g00, label %st_ran1, label %done
+
+st_ran1:
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 1, <4 x i32> %vp, i32 10224, i32 0, i32 0)
+  br label %done
+
 st16:
   %pl_s = lshr i32 %tid, 1
   %row_s = and i32 %tid, 1
