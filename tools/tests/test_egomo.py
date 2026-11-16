@@ -1388,11 +1388,12 @@ static void dump(const char *tag)
     printf("F %s seq %u n %u dcb %016llx tab %016llx order %u\n", tag, seq, last_n, (unsigned long long)fnv(dcb, last_n * 4u),
            (unsigned long long)fnv(page, CV_TABLE_BYTES), cv_pend_count);
 }
+static uint32_t sim_dt_us = 33333u, sim_ego_ticks = 0u;
 static void frame(int kind, float reset, const char *tag)
 {
-    sim_now += 33333u;
+    sim_now += sim_dt_us;
     fill_plausible_depth();
-    uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
+    uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, sim_dt_us, 1, 1, 15, tail);
     ASSERT(n > 0u);
     last_n = n;
     dump(tag);
@@ -1404,7 +1405,9 @@ static void frame(int kind, float reset, const char *tag)
     if (cv_ego_pend) {
         volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
         es[0] = base - 2000u;
-        if (cv_ego_pprobe) {
+        if (sim_ego_ticks) {
+            es[1] = es[0] + sim_ego_ticks;
+        } else if (cv_ego_pprobe) {
             uint64_t c = es[0];
             const uint32_t dp[6] = { 100u, 500u, 250u, 300u, 90u, 160u };
             for (unsigned ei = 0; ei < 6u; ei++) {
@@ -1575,8 +1578,49 @@ int main(void)
     ASSERT(cv_ego_drops == 5u && cv_ego_state == -1 && seen("egomo dropped 5 times: off for this session"));
     frame(1, 0.f, "ego_off");
     ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(((uint64_t)(uintptr_t)egoflex + cv_ego_off[0]) >> 8)));
+
+    /* Universal runtime frame-time guard (Step 5):
+       Re-enable fresh session state; rate = 1e9 / sim_dt_us ticks/ms:
+       1) ego_ms ~2.5 ms (> 2.0) with period 33.3 ms (<= 34.5) -> NO step-down
+       2) ego_ms ~1.4 ms (<= 2.0) with period 38.0 ms (> 34.5) -> NO step-down
+       3) ego_ms ~2.5 ms (> 2.0) with period 38.0 ms (> 34.5) -> steps down to lite mode (et[28]&2, 9x1 solve1)
+       4) ego_ms ~2.3 ms (> 2.0) with period 36.0 ms (> 34.5) -> turns egomo off for session & drops confirmation */
+    cv_ego_state = 1; cv_ego_drops = 0u; cv_ego_lite = 0u; cv_ego_conf = 0u;
+    cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0u;
+    cv_samples = 0u; cv_ego_frames = 0u; cv_ego_ticks = 0u; cv_ego_tn = 0u; cv_ego_per_sum = 0u; cv_ego_per_n = 0u;
+    log_clear();
+    sim_dt_us = 33333u; sim_ego_ticks = 75000u;   /* rate=30000 ticks/ms -> ego_ms=2.50 ms, per_ms=33.3 ms */
+    frames(90, 1, "guard_q1");
+    ASSERT(cv_ego_lite == 0u && cv_ego_state == 1 && cv_ego_conf == 1u && !seen("stepping down to lite mode"));
+
+    log_clear();
+    sim_dt_us = 38000u; sim_ego_ticks = 36800u;   /* rate=26316 ticks/ms -> ego_ms=1.40 ms, per_ms=38.0 ms */
+    frames(90, 1, "guard_q2");
+    ASSERT(cv_ego_lite == 0u && cv_ego_state == 1 && !seen("stepping down to lite mode"));
+
+    log_clear();
+    sim_dt_us = 38000u; sim_ego_ticks = 66000u;   /* rate=26316 ticks/ms -> ego_ms=2.51 ms, per_ms=38.0 ms */
+    frames(90, 1, "guard_step1");
+    ASSERT(cv_ego_lite == 1u && cv_ego_state == 1 && seen("stepping down to lite mode"));
+    frame(1, 0.f, "guard_lite_dcb");
+    {
+        uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+        uint32_t *et = (uint32_t *)(page + CV_EGO_TAB);
+        ASSERT((et[28] & 2u) == 2u);
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
+    }
+
+    log_clear();
+    __atomic_store_n(&cv_lp_per_us, 36200u, __ATOMIC_RELAXED);   /* also verify LOOP mid-period feed > 34.5 ms */
+    sim_dt_us = 36200u; sim_ego_ticks = 64000u;   /* rate=27624 ticks/ms -> ego_ms=2.32 ms, per_ms=36.2 ms */
+    frames(89, 1, "guard_step2");                 /* guard_lite_dcb was frame 1 of this 90-frame window */
+    ASSERT(cv_ego_state == -1 && cv_ego_conf == 0u && ego_conf_last == 0 && seen("in lite mode: off for this session"));
+    frame(1, 0.f, "guard_off_dcb");
+    ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(((uint64_t)(uintptr_t)egoflex + cv_ego_off[0]) >> 8)));
+
     printf("C egomo on: 5 GCN passes + CV_EGO_TAB + 480x270 FLOAT (decode 1,0) + double-buf 3600 samples; "
-           "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off\n");
+           "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off; "
+           "runtime guard (>2.0 ms & >34.5 ms -> lite -> off) verified\n");
 #endif
     return 0;
 }
