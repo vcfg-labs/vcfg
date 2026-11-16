@@ -1,38 +1,39 @@
 ; user_sgprs=2
 ; tgid_y=1
-; EGOMO pass 2 (egomo_bm): 2x2-quad tiled coarse-to-fine (L16 -> L4) static-world block matcher.
+; EGOMO pass 2 (egomo_bm): high-occupancy (16 waves/CU, 3.5 KB LDS) 2x2-quad tiled coarse-to-fine (L16 -> L4) block matcher.
 ; Dispatch (40, 23) = 920 groups of 64 lanes. Each group processes a 2x2 quad of 24x24 px blocks (4 sub-blocks x 16 lanes):
 ;   1) L16 (120x68, 1 px = 16 display px, NO blurry L32 lock): coalesced aligned-i32 preload of the shared 36x36 A16
-;      search tile into LDS (324 dwords in 6 passes of 64 lanes, 0 byte loads). Each sub-block evaluates ALL 32x32 = 1024
-;      full-resolution L16 offsets (dx, dy in [-15..+16], [-240..+256] display px) in 32 LDS passes using a 4x3 sliding
-;      zero-mean SAD window + 0.00025*manhattan penalty and exact 1024-cell non-adjacent s2 uniqueness ratio.
-;   2) L4 (480x270, 1 px = 4 display px): reuses @s_a16 LDS for coalesced aligned-i32 preload of 12x12 B4, 12x12 A4_zero,
-;      and four 10x10 A4 tiles; each sub-block evaluates 5x5 = 25 offsets purely in LDS + parabolic subpixel + 2x2 Z32F
-;      flatness & peak > 1.12. Emits w > 1.0 for valid static blocks or w = 0.0.
-; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch / 0 i8 loads, <= 24 VGPRs, < 16 KB LDS.
-; table (CV_EGO_TAB): +0x40 T# Z, +0x70 {zrev, seq, fx, fy}, +0x80 V# A4_y, +0x90 V# B4_y,
-;                     +0xA0 V# A16_y, +0xB0 V# B16_y, +0xC0 V# ego_samp
+;      search tile as packed u8 into @s_lds[0..323] (1296 B, 0 byte loads). Each sub-block evaluates ALL 32x32 = 1024
+;      full-resolution L16 offsets (dx, dy in [-15..+16], [-240..+256] display px) using a 3-row sliding register window
+;      (only 1 new row loaded from LDS per ky!) + integer zero-mean SAD + 0.00025*manhattan penalty, and tracks top-4
+;      (sad, ky) per column (Pigeonhole Principle: <=3 rows have |ky-wky|<=1, so top-4 gives the EXACT 1024-cell s2!).
+;   2) L4 (480x270, 1 px = 4 display px): reuses @s_lds for packed-u8 12x12 B4, 12x12 A4_zero, and four 10x12 A4 tiles;
+;      evaluates 5x5 = 25 6x6 SADs via hardware v_sad_u8 + parabolic subpixel + 2x2 Z32F flatness & peak > 1.12.
+; Pure 7-bit ASCII, own code (MIT), 0 fdiv / 0 sqrt / 0 scratch / 0 i8 loads, <= 24 VGPRs, <= 3584 B LDS (16 WG/CU!).
+; table (CV_EGO_TAB): +0x40 T# Z, +0x70 {flags, seq, fx, fy}, +0x80 V# A4_y, +0x90 V# B4_y,
+;                     +0xA0 V# A16_y, +0xB0 V# B16_y, +0xC0 V# ego_samp, +0xD0 V# ego_pose
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
 declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>, i32, i32, i32 immarg)
+declare <4 x float> @llvm.amdgcn.raw.buffer.load.v4f32(<4 x i32>, i32, i32, i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float>, <4 x i32>, i32, i32, i32 immarg)
+declare i32 @llvm.amdgcn.sad.u8(i32, i32, i32)
+declare i32 @llvm.amdgcn.alignbyte(i32, i32, i32)
 declare float @llvm.amdgcn.rcp.f32(float)
 declare void @llvm.amdgcn.s.barrier()
 declare float @llvm.fabs.f32(float)
+declare float @llvm.floor.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.umin.i32(i32, i32)
 declare i32 @llvm.abs.i32(i32, i1 immarg)
 
-; Stage 1 uses @s_a16[0..1331] (36x37 stride-37 A16 tile); Stage 2 reuses @s_a16 for:
-;   [0..191]   = B4 12x12 (stride 13)
-;   [192..383] = A4_zero 12x12 (stride 13)
-;   [384..863] = A4 4 x 10x10 sub-block tiles (4 x 120, stride 12)
-;   [960..1087]= fsad (4 x 32)
-@s_a16    = internal addrspace(3) global [1440 x float] undef, align 16
-@s_c2048  = internal addrspace(3) global [2048 x i32] undef, align 16
-@s_b16z   = internal addrspace(3) global [48 x float] undef, align 16
+; Shared LDS layout (3472 B total <= 3584 B granule -> 16 waves/CU = 4 waves/SIMD max occupancy!):
+;   Stage 1: @s_lds[0..323] = A16 36x36 packed u8 (9 i32/row); [324..359] = B16z 4x9 i32; [384..639] = per-lane top-4 (2x2 i32)
+;   Stage 2: @s_lds[0..35]  = B4 12x12 u8 (3 i32/row); [36..71] = A4_zero 12x12 u8; [72..191] = A4 4 x 10x12 u8; [256..383] = fsad/zd
+@s_lds    = internal addrspace(3) global [640 x i32] undef, align 16
 @s_rkv    = internal addrspace(3) global [128 x i32] undef, align 16
 @s_rval   = internal addrspace(3) global [64 x float] undef, align 16
 @s_pk16   = internal addrspace(3) global [16 x i32] undef, align 16
@@ -45,7 +46,7 @@ define internal i32 @vbar(i32 %x) alwaysinline {
   ret i32 %r
 }
 
-define internal float @ld_u8_via_i32(<4 x i32> %v, i32 %x, i32 %y, i32 %w, i32 %hm1, i32 %wm1) alwaysinline {
+define internal i32 @ld_u8_i32(<4 x i32> %v, i32 %x, i32 %y, i32 %w, i32 %hm1, i32 %wm1) alwaysinline {
   %xc0 = call i32 @llvm.smax.i32(i32 %x, i32 0)
   %xc = call i32 @llvm.smin.i32(i32 %xc0, i32 %wm1)
   %yc0 = call i32 @llvm.smax.i32(i32 %y, i32 0)
@@ -58,9 +59,36 @@ define internal float @ld_u8_via_i32(<4 x i32> %v, i32 %x, i32 %y, i32 %w, i32 %
   %dw = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %v, i32 %al, i32 0, i32 0)
   %bs = lshr i32 %dw, %sh
   %u = and i32 %bs, 255
+  ret i32 %u
+}
+
+define internal float @ld_lds_u8f(i32 %base_dw, i32 %byte_idx) alwaysinline {
+  %dw_off = lshr i32 %byte_idx, 2
+  %idx = add i32 %base_dw, %dw_off
+  %p = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %idx
+  %dw = load i32, ptr addrspace(3) %p, align 4
+  %rem = and i32 %byte_idx, 3
+  %sh = shl i32 %rem, 3
+  %bs = lshr i32 %dw, %sh
+  %u = and i32 %bs, 255
   %f = uitofp i32 %u to float
   %n = fmul float %f, 0x3F70101020000000
   ret float %n
+}
+
+define internal i32 @ld_a16_row4(i32 %ty, i32 %tx0) alwaysinline {
+  %r9 = mul i32 %ty, 9
+  %w0 = lshr i32 %tx0, 2
+  %w0_p1 = add i32 %w0, 1
+  %w1 = call i32 @llvm.umin.i32(i32 %w0_p1, i32 8)
+  %i0 = add i32 %r9, %w0
+  %i1 = add i32 %r9, %w1
+  %p0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %i0
+  %p1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %i1
+  %d0 = load i32, ptr addrspace(3) %p0, align 4
+  %d1 = load i32, ptr addrspace(3) %p1, align 4
+  %pk = call i32 @llvm.amdgcn.alignbyte(i32 %d1, i32 %d0, i32 %tx0)
+  ret i32 %pk
 }
 
 define internal float @zld(<8 x i32> %tz, i32 %px, i32 %py) alwaysinline {
@@ -86,109 +114,162 @@ define internal float @para1d(float %l, float %m, float %r) alwaysinline {
   ret float %res
 }
 
-; Evaluate TWO adjacent horizontal 3x3 zero-mean L16 SADs at (tx0, ty) and (tx0+1, ty) from @s_a16 (stride 37)
-; using a shared 4x3 sliding window (12 LDS reads instead of 18!).
-define internal <2 x float> @eval16_pair_lds(i32 %tx0, i32 %ty, i32 %sb12) alwaysinline {
+; Insert 16-bit entry (u11<<5 | ky) into sorted top-4 at @s_lds[slot .. slot+1], returning updated m3 (u16)
+define internal i32 @ins_top4(i32 %slot, i32 %ent) alwaysinline {
+  %s1 = add i32 %slot, 1
+  %p0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %slot
+  %p1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %s1
+  %lo = load i32, ptr addrspace(3) %p0, align 8
+  %hi = load i32, ptr addrspace(3) %p1, align 4
+  %m0 = and i32 %lo, 65535
+  %m1 = lshr i32 %lo, 16
+  %m2 = and i32 %hi, 65535
+  %lt0 = icmp ult i32 %ent, %m0
+  %lt1 = icmp ult i32 %ent, %m1
+  %lt2 = icmp ult i32 %ent, %m2
+  %n0 = select i1 %lt0, i32 %ent, i32 %m0
+  %t1 = select i1 %lt0, i32 %m0, i32 %ent
+  %n1 = select i1 %lt1, i32 %t1, i32 %m1
+  %t2 = select i1 %lt1, i32 %m1, i32 %ent
+  %n2 = select i1 %lt2, i32 %t2, i32 %m2
+  %n3 = select i1 %lt2, i32 %m2, i32 %ent
+  %n1s = shl i32 %n1, 16
+  %nlo = or i32 %n0, %n1s
+  %n3s = shl i32 %n3, 16
+  %nhi = or i32 %n2, %n3s
+  store i32 %nlo, ptr addrspace(3) %p0, align 8
+  store i32 %nhi, ptr addrspace(3) %p1, align 4
+  ret i32 %n3
+}
+
+; Evaluate best non-adjacent s2 from a column's sorted top-4 entries in @s_lds[slot..slot+1]
+define internal float @best_s2_col(i32 %slot, i1 %far_x, i32 %wky) alwaysinline {
+  %s1 = add i32 %slot, 1
+  %p0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %slot
+  %p1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %s1
+  %lo = load i32, ptr addrspace(3) %p0, align 8
+  %hi = load i32, ptr addrspace(3) %p1, align 4
+  %e0 = and i32 %lo, 65535
+  %e1 = lshr i32 %lo, 16
+  %e2 = and i32 %hi, 65535
+  %e3 = lshr i32 %hi, 16
+
+  %k0 = and i32 %e0, 31
+  %d0 = sub i32 %k0, %wky
+  %a0 = call i32 @llvm.abs.i32(i32 %d0, i1 false)
+  %fy0 = icmp ugt i32 %a0, 1
+  %ok0 = or i1 %far_x, %fy0
+
+  %k1 = and i32 %e1, 31
+  %d1 = sub i32 %k1, %wky
+  %a1 = call i32 @llvm.abs.i32(i32 %d1, i1 false)
+  %fy1 = icmp ugt i32 %a1, 1
+  %ok1 = or i1 %far_x, %fy1
+
+  %k2 = and i32 %e2, 31
+  %d2 = sub i32 %k2, %wky
+  %a2 = call i32 @llvm.abs.i32(i32 %d2, i1 false)
+  %fy2 = icmp ugt i32 %a2, 1
+  %ok2 = or i1 %far_x, %fy2
+
+  %p23 = select i1 %ok2, i32 %e2, i32 %e3
+  %p123 = select i1 %ok1, i32 %e1, i32 %p23
+  %win = select i1 %ok0, i32 %e0, i32 %p123
+  %u11 = lshr i32 %win, 5
+  %uf = uitofp i32 %u11 to float
+  %s2 = fmul float %uf, 0x3F49621300000000
+  ret float %s2
+}
+
+; Evaluate TWO adjacent horizontal 3x3 integer zero-mean SADs from 3 packed-u8 rows (%rw0, %rw1, %rw2)
+define internal <2 x i32> @eval16_pair_rows(i32 %rw0, i32 %rw1, i32 %rw2, i32 %b_base) alwaysinline {
 entry:
-  %r0 = mul i32 %ty, 37
-  %i0 = add i32 %r0, %tx0
-  br label %sum_loop
+  %t0 = call i32 @llvm.amdgcn.sad.u8(i32 %rw0, i32 0, i32 0)
+  %t1 = call i32 @llvm.amdgcn.sad.u8(i32 %rw1, i32 0, i32 0)
+  %t2 = call i32 @llvm.amdgcn.sad.u8(i32 %rw2, i32 0, i32 0)
+  %t01 = add i32 %t0, %t1
+  %t012 = add i32 %t01, %t2
 
-sum_loop:
-  %kr = phi i32 [ 0, %entry ], [ %krn, %sum_loop ]
-  %as0 = phi float [ 0.0, %entry ], [ %as0n, %sum_loop ]
-  %as1 = phi float [ 0.0, %entry ], [ %as1n, %sum_loop ]
-  %ro = mul i32 %kr, 37
-  %ir0 = add i32 %i0, %ro
-  %ir1 = add i32 %ir0, 1
-  %ir2 = add i32 %ir0, 2
-  %ir3 = add i32 %ir0, 3
-  %p0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ir0
-  %p1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ir1
-  %p2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ir2
-  %p3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ir3
-  %v0 = load float, ptr addrspace(3) %p0, align 4
-  %v1 = load float, ptr addrspace(3) %p1, align 4
-  %v2 = load float, ptr addrspace(3) %p2, align 4
-  %v3 = load float, ptr addrspace(3) %p3, align 4
-  %mid = fadd float %v1, %v2
-  %s0 = fadd float %v0, %mid
-  %s1 = fadd float %mid, %v3
-  %as0n = fadd float %as0, %s0
-  %as1n = fadd float %as1, %s1
-  %krn = add i32 %kr, 1
-  %ms = icmp ult i32 %krn, 3
-  br i1 %ms, label %sum_loop, label %sad_init, !llvm.loop !1
+  %hi0 = lshr i32 %rw0, 24
+  %hi1 = lshr i32 %rw1, 24
+  %hi2 = lshr i32 %rw2, 24
+  %his01 = add i32 %hi0, %hi1
+  %his = add i32 %his01, %hi2
+  %sa0 = sub i32 %t012, %his
 
-sad_init:
-  %amn0 = fmul float %as0n, 0x3FBC71C720000000
-  %amn1 = fmul float %as1n, 0x3FBC71C720000000
-  br label %sad_loop
+  %lo0 = and i32 %rw0, 255
+  %lo1 = and i32 %rw1, 255
+  %lo2 = and i32 %rw2, 255
+  %los01 = add i32 %lo0, %lo1
+  %los = add i32 %los01, %lo2
+  %sa1 = sub i32 %t012, %los
+  br label %rloop
 
-sad_loop:
-  %dr = phi i32 [ 0, %sad_init ], [ %drn, %sad_loop ]
-  %sd0 = phi float [ 0.0, %sad_init ], [ %sd0n, %sad_loop ]
-  %sd1 = phi float [ 0.0, %sad_init ], [ %sd1n, %sad_loop ]
-  %dro = mul i32 %dr, 37
-  %ar0 = add i32 %i0, %dro
-  %ar1 = add i32 %ar0, 1
-  %ar2 = add i32 %ar0, 2
-  %ar3 = add i32 %ar0, 3
-  %qa0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ar0
-  %qa1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ar1
-  %qa2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ar2
-  %qa3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ar3
-  %a0 = load float, ptr addrspace(3) %qa0, align 4
-  %a1 = load float, ptr addrspace(3) %qa1, align 4
-  %a2 = load float, ptr addrspace(3) %qa2, align 4
-  %a3 = load float, ptr addrspace(3) %qa3, align 4
+rloop:
+  %dr  = phi i32 [ 0, %entry ], [ %drn, %rloop ]
+  %sd0 = phi i32 [ 0, %entry ], [ %sd0n, %rloop ]
+  %sd1 = phi i32 [ 0, %entry ], [ %sd1n, %rloop ]
+  %is_r0 = icmp eq i32 %dr, 0
+  %is_r1 = icmp eq i32 %dr, 1
+  %rw_12 = select i1 %is_r1, i32 %rw1, i32 %rw2
+  %rw    = select i1 %is_r0, i32 %rw0, i32 %rw_12
+
   %dr3 = mul i32 %dr, 3
-  %br0 = add i32 %sb12, %dr3
-  %br1 = add i32 %br0, 1
-  %br2 = add i32 %br0, 2
-  %qb0 = getelementptr [48 x float], ptr addrspace(3) @s_b16z, i32 0, i32 %br0
-  %qb1 = getelementptr [48 x float], ptr addrspace(3) @s_b16z, i32 0, i32 %br1
-  %qb2 = getelementptr [48 x float], ptr addrspace(3) @s_b16z, i32 0, i32 %br2
-  %b0 = load float, ptr addrspace(3) %qb0, align 4
-  %b1 = load float, ptr addrspace(3) %qb1, align 4
-  %b2 = load float, ptr addrspace(3) %qb2, align 4
+  %bi0 = add i32 %b_base, %dr3
+  %bi1 = add i32 %bi0, 1
+  %bi2 = add i32 %bi0, 2
+  %pb0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %bi0
+  %pb1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %bi1
+  %pb2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %bi2
+  %b0 = load i32, ptr addrspace(3) %pb0, align 4
+  %b1 = load i32, ptr addrspace(3) %pb1, align 4
+  %b2 = load i32, ptr addrspace(3) %pb2, align 4
 
-  %d00 = fsub float %a0, %amn0
-  %e00 = fsub float %d00, %b0
-  %f00 = call float @llvm.fabs.f32(float %e00)
-  %d01 = fsub float %a1, %amn0
-  %e01 = fsub float %d01, %b1
-  %f01 = call float @llvm.fabs.f32(float %e01)
-  %d02 = fsub float %a2, %amn0
-  %e02 = fsub float %d02, %b2
-  %f02 = call float @llvm.fabs.f32(float %e02)
-  %q0a = fadd float %f00, %f01
-  %q0b = fadd float %q0a, %f02
-  %sd0n = fadd float %sd0, %q0b
+  %a0  = and i32 %rw, 255
+  %r1s = lshr i32 %rw, 8
+  %a1  = and i32 %r1s, 255
+  %r2s = lshr i32 %rw, 16
+  %a2  = and i32 %r2s, 255
+  %a3  = lshr i32 %rw, 24
+  %a0_9 = mul i32 %a0, 9
+  %a1_9 = mul i32 %a1, 9
+  %a2_9 = mul i32 %a2, 9
+  %a3_9 = mul i32 %a3, 9
 
-  %d10 = fsub float %a1, %amn1
-  %e10 = fsub float %d10, %b0
-  %f10 = call float @llvm.fabs.f32(float %e10)
-  %d11 = fsub float %a2, %amn1
-  %e11 = fsub float %d11, %b1
-  %f11 = call float @llvm.fabs.f32(float %e11)
-  %d12 = fsub float %a3, %amn1
-  %e12 = fsub float %d12, %b2
-  %f12 = call float @llvm.fabs.f32(float %e12)
-  %q1a = fadd float %f10, %f11
-  %q1b = fadd float %q1a, %f12
-  %sd1n = fadd float %sd1, %q1b
+  %q00 = sub i32 %a0_9, %sa0
+  %e00 = sub i32 %q00, %b0
+  %f00 = call i32 @llvm.abs.i32(i32 %e00, i1 false)
+  %q01 = sub i32 %a1_9, %sa0
+  %e01 = sub i32 %q01, %b1
+  %f01 = call i32 @llvm.abs.i32(i32 %e01, i1 false)
+  %q02 = sub i32 %a2_9, %sa0
+  %e02 = sub i32 %q02, %b2
+  %f02 = call i32 @llvm.abs.i32(i32 %e02, i1 false)
+  %s0a = add i32 %sd0, %f00
+  %s0b = add i32 %s0a, %f01
+  %sd0n = add i32 %s0b, %f02
+
+  %q10 = sub i32 %a1_9, %sa1
+  %e10 = sub i32 %q10, %b0
+  %f10 = call i32 @llvm.abs.i32(i32 %e10, i1 false)
+  %q11 = sub i32 %a2_9, %sa1
+  %e11 = sub i32 %q11, %b1
+  %f11 = call i32 @llvm.abs.i32(i32 %e11, i1 false)
+  %q12 = sub i32 %a3_9, %sa1
+  %e12 = sub i32 %q12, %b2
+  %f12 = call i32 @llvm.abs.i32(i32 %e12, i1 false)
+  %s1a = add i32 %sd1, %f10
+  %s1b = add i32 %s1a, %f11
+  %sd1n = add i32 %s1b, %f12
 
   %drn = add i32 %dr, 1
-  %md = icmp ult i32 %drn, 3
-  br i1 %md, label %sad_loop, label %done, !llvm.loop !1
+  %mdr = icmp ult i32 %drn, 3
+  br i1 %mdr, label %rloop, label %rdone
 
-done:
-  %n0 = fmul float %sd0n, 0x3FBC71C720000000
-  %n1 = fmul float %sd1n, 0x3FBC71C720000000
-  %rv0 = insertelement <2 x float> undef, float %n0, i32 0
-  %rv1 = insertelement <2 x float> %rv0, float %n1, i32 1
-  ret <2 x float> %rv1
+rdone:
+  %rv0 = insertelement <2 x i32> undef, i32 %sd0n, i32 0
+  %rv1 = insertelement <2 x i32> %rv0, i32 %sd1n, i32 1
+  ret <2 x i32> %rv1
 }
 
 ; Race-free 16-lane min reduction per sub-block using single interleaved @s_rkv [128 x i32]
@@ -286,114 +367,54 @@ s2_done:
   ret void
 }
 
+define internal i32 @ld_loc_row4(i32 %sb30, i32 %ty, i32 %dx_loc) alwaysinline {
+  %r3 = mul i32 %ty, 3
+  %w0 = lshr i32 %dx_loc, 2
+  %b0 = add i32 %sb30, %r3
+  %i0 = add i32 %b0, %w0
+  %i1 = add i32 %i0, 1
+  %p0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %i0
+  %p1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %i1
+  %d0 = load i32, ptr addrspace(3) %p0, align 4
+  %d1 = load i32, ptr addrspace(3) %p1, align 4
+  %pk = call i32 @llvm.amdgcn.alignbyte(i32 %d1, i32 %d0, i32 %dx_loc)
+  ret i32 %pk
+}
+
+define internal float @chk_loc_s2(i32 %ent, i32 %wkx, i32 %wky) alwaysinline {
+  %kx = and i32 %ent, 31
+  %kys = lshr i32 %ent, 5
+  %ky = and i32 %kys, 31
+  %u11 = lshr i32 %ent, 10
+  %dx = sub i32 %kx, %wkx
+  %dy = sub i32 %ky, %wky
+  %adx = call i32 @llvm.abs.i32(i32 %dx, i1 false)
+  %ady = call i32 @llvm.abs.i32(i32 %dy, i1 false)
+  %fx = icmp ugt i32 %adx, 1
+  %fy = icmp ugt i32 %ady, 1
+  %far = or i1 %fx, %fy
+  %uf = uitofp i32 %u11 to float
+  %s = fmul float %uf, 0x3F49621300000000
+  %r = select i1 %far, float %s, float 1000.0
+  ret float %r
+}
+
 define internal void @s1_l16(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
 entry:
-  %pa16 = getelementptr i8, ptr addrspace(4) %tbl, i64 160
-  %va16 = load <4 x i32>, ptr addrspace(4) %pa16, align 16, !invariant.load !0
   %pb16 = getelementptr i8, ptr addrspace(4) %tbl, i64 176
   %vb16 = load <4 x i32>, ptr addrspace(4) %pb16, align 16, !invariant.load !0
 
   %is0 = icmp eq i32 %tid, 0
-  br i1 %is0, label %init_vz, label %init_vz_done
+  br i1 %is0, label %init_vz, label %b16_pre
 init_vz:
   store i32 0, ptr addrspace(3) @s_vzero, align 4
-  br label %init_vz_done
-init_vz_done:
-  %cx16_0 = mul i32 %gx, 3
-  %cy16_0 = mul i32 %gy, 3
-  %x16_min = add i32 %cx16_0, -16
-  %y16_min = add i32 %cy16_0, -16
-  br label %a16_pre_loop
-
-a16_pre_loop:
-  %gi16 = phi i32 [ %tid, %init_vz_done ], [ %gi16n, %a16_pre_nx ]
-  %in324 = icmp ult i32 %gi16, 324
-  br i1 %in324, label %a16_pre_do, label %b16_pre
-a16_pre_do:
-  ; gi16 in 0..323: ry36 = (gi16 * 7282) >> 16 == gi16 / 9 exact!
-  %gm9 = mul i32 %gi16, 7282
-  %ry36 = lshr i32 %gm9, 16
-  %ry36_9 = mul i32 %ry36, 9
-  %gc9 = sub i32 %gi16, %ry36_9
-  %rx36 = shl i32 %gc9, 2
-  %ax0 = add i32 %x16_min, %rx36
-  %ay0 = add i32 %y16_min, %ry36
-  %ay_c0 = call i32 @llvm.smax.i32(i32 %ay0, i32 0)
-  %ay_c = call i32 @llvm.smin.i32(i32 %ay_c0, i32 67)
-  %lds_r = mul i32 %ry36, 37
-  %lds_i0 = add i32 %lds_r, %rx36
-  %x_in0 = icmp sge i32 %ax0, 0
-  %x_in1 = icmp sle i32 %ax0, 116
-  %x_fast = and i1 %x_in0, %x_in1
-  br i1 %x_fast, label %a16_fast4, label %a16_clamp4
-
-a16_fast4:
-  %r16_off = mul i32 %ay_c, 120
-  %o16_0 = add i32 %r16_off, %ax0
-  %al16_0 = and i32 %o16_0, -4
-  %rm16 = and i32 %o16_0, 3
-  %dw16_0 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va16, i32 %al16_0, i32 0, i32 0)
-  %is_al16 = icmp eq i32 %rm16, 0
-  br i1 %is_al16, label %a16_unpk4, label %a16_ld_hi
-a16_ld_hi:
-  %al16_1 = add i32 %al16_0, 4
-  %dw16_1 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va16, i32 %al16_1, i32 0, i32 0)
-  %sh_lo = shl i32 %rm16, 3
-  %sh_hi = sub i32 32, %sh_lo
-  %part_lo = lshr i32 %dw16_0, %sh_lo
-  %part_hi = shl i32 %dw16_1, %sh_hi
-  %dw16_m = or i32 %part_lo, %part_hi
-  br label %a16_unpk4
-a16_unpk4:
-  %dw16 = phi i32 [ %dw16_0, %a16_fast4 ], [ %dw16_m, %a16_ld_hi ]
-  %u16_0 = and i32 %dw16, 255
-  %d16_s1 = lshr i32 %dw16, 8
-  %u16_1 = and i32 %d16_s1, 255
-  %d16_s2 = lshr i32 %dw16, 16
-  %u16_2 = and i32 %d16_s2, 255
-  %u16_3 = lshr i32 %dw16, 24
-  %f16_0r = uitofp i32 %u16_0 to float
-  %f16_1r = uitofp i32 %u16_1 to float
-  %f16_2r = uitofp i32 %u16_2 to float
-  %f16_3r = uitofp i32 %u16_3 to float
-  %f16_0 = fmul float %f16_0r, 0x3F70101020000000
-  %f16_1 = fmul float %f16_1r, 0x3F70101020000000
-  %f16_2 = fmul float %f16_2r, 0x3F70101020000000
-  %f16_3 = fmul float %f16_3r, 0x3F70101020000000
-  br label %a16_st4
-
-a16_clamp4:
-  %ax1 = add i32 %ax0, 1
-  %ax2 = add i32 %ax0, 2
-  %ax3 = add i32 %ax0, 3
-  %fc_0 = call float @ld_u8_via_i32(<4 x i32> %va16, i32 %ax0, i32 %ay_c, i32 120, i32 67, i32 119)
-  %fc_1 = call float @ld_u8_via_i32(<4 x i32> %va16, i32 %ax1, i32 %ay_c, i32 120, i32 67, i32 119)
-  %fc_2 = call float @ld_u8_via_i32(<4 x i32> %va16, i32 %ax2, i32 %ay_c, i32 120, i32 67, i32 119)
-  %fc_3 = call float @ld_u8_via_i32(<4 x i32> %va16, i32 %ax3, i32 %ay_c, i32 120, i32 67, i32 119)
-  br label %a16_st4
-
-a16_st4:
-  %sv0 = phi float [ %f16_0, %a16_unpk4 ], [ %fc_0, %a16_clamp4 ]
-  %sv1 = phi float [ %f16_1, %a16_unpk4 ], [ %fc_1, %a16_clamp4 ]
-  %sv2 = phi float [ %f16_2, %a16_unpk4 ], [ %fc_2, %a16_clamp4 ]
-  %sv3 = phi float [ %f16_3, %a16_unpk4 ], [ %fc_3, %a16_clamp4 ]
-  %lds_i1 = add i32 %lds_i0, 1
-  %lds_i2 = add i32 %lds_i0, 2
-  %lds_i3 = add i32 %lds_i0, 3
-  %p16_0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %lds_i0
-  %p16_1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %lds_i1
-  %p16_2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %lds_i2
-  %p16_3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %lds_i3
-  store float %sv0, ptr addrspace(3) %p16_0, align 4
-  store float %sv1, ptr addrspace(3) %p16_1, align 4
-  store float %sv2, ptr addrspace(3) %p16_2, align 4
-  store float %sv3, ptr addrspace(3) %p16_3, align 4
-  br label %a16_pre_nx
-a16_pre_nx:
-  %gi16n = add i32 %gi16, 64
-  br label %a16_pre_loop
+  %p368_0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 368
+  store i32 0, ptr addrspace(3) %p368_0, align 16
+  br label %b16_pre
 
 b16_pre:
+  %cx16_0 = mul i32 %gx, 3
+  %cy16_0 = mul i32 %gy, 3
   %sb = lshr i32 %tid, 4
   %lt = and i32 %tid, 15
   %sbx = and i32 %sb, 1
@@ -402,7 +423,8 @@ b16_pre:
   %sby2 = shl i32 %sby, 1
   %cx16 = add i32 %cx16_0, %sbx2
   %cy16 = add i32 %cy16_0, %sby2
-  %sb12 = mul i32 %sb, 12
+  %sb9 = mul i32 %sb, 9
+  %b_base0 = add i32 %sb9, 324
   %in9 = icmp ult i32 %lt, 9
   br i1 %in9, label %b16_ld, label %b16_sync1
 b16_ld:
@@ -414,10 +436,10 @@ b16_ld:
   %bdy = add i32 %br3, -1
   %bqx16 = add i32 %cx16, %bdx
   %bqy16 = add i32 %cy16, %bdy
-  %vb16_f = call float @ld_u8_via_i32(<4 x i32> %vb16, i32 %bqx16, i32 %bqy16, i32 120, i32 67, i32 119)
-  %b16_i = add i32 %sb12, %lt
-  %pb16_s = getelementptr [48 x float], ptr addrspace(3) @s_b16z, i32 0, i32 %b16_i
-  store float %vb16_f, ptr addrspace(3) %pb16_s, align 4
+  %vb16_u = call i32 @ld_u8_i32(<4 x i32> %vb16, i32 %bqx16, i32 %bqy16, i32 120, i32 67, i32 119)
+  %b16_i = add i32 %b_base0, %lt
+  %pb16_s = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %b16_i
+  store i32 %vb16_u, ptr addrspace(3) %pb16_s, align 4
   br label %b16_sync1
 
 b16_sync1:
@@ -431,108 +453,826 @@ b16_zm:
   br label %b16_zsum
 b16_zsum:
   %zi = phi i32 [ 0, %b16_zm ], [ %zin, %b16_zsum ]
-  %zsum = phi float [ 0.0, %b16_zm ], [ %zsumn, %b16_zsum ]
-  %zbi = add i32 %sb12, %zi
-  %pzb = getelementptr [48 x float], ptr addrspace(3) @s_b16z, i32 0, i32 %zbi
-  %zbv = load float, ptr addrspace(3) %pzb, align 4
-  %zsumn = fadd float %zsum, %zbv
+  %zsum = phi i32 [ 0, %b16_zm ], [ %zsumn, %b16_zsum ]
+  %zbi = add i32 %b_base0, %zi
+  %pzb = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %zbi
+  %zbv = load i32, ptr addrspace(3) %pzb, align 4
+  %zsumn = add i32 %zsum, %zbv
   %zin = add i32 %zi, 1
   %zm9 = icmp ult i32 %zin, 9
-  br i1 %zm9, label %b16_zsum, label %b16_zsub_init
-b16_zsub_init:
-  %bmn = fmul float %zsumn, 0x3FBC71C720000000
-  br label %b16_zsub
+  br i1 %zm9, label %b16_zsum, label %b16_zsub
 b16_zsub:
-  %zsi = phi i32 [ 0, %b16_zsub_init ], [ %zsin, %b16_zsub ]
-  %zsbi = add i32 %sb12, %zsi
-  %pzsb = getelementptr [48 x float], ptr addrspace(3) @s_b16z, i32 0, i32 %zsbi
-  %zsv = load float, ptr addrspace(3) %pzsb, align 4
-  %zsd = fsub float %zsv, %bmn
-  store float %zsd, ptr addrspace(3) %pzsb, align 4
+  %zsi = phi i32 [ 0, %b16_zsum ], [ %zsin, %b16_zsub ]
+  %zdev = phi i32 [ 0, %b16_zsum ], [ %zdevn, %b16_zsub ]
+  %zsbi = add i32 %b_base0, %zsi
+  %pzsb = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %zsbi
+  %zsv = load i32, ptr addrspace(3) %pzsb, align 4
+  %zsv9 = mul i32 %zsv, 9
+  %zsd = sub i32 %zsv9, %zsumn
+  %azsd = call i32 @llvm.abs.i32(i32 %zsd, i1 false)
+  %zdevn = add i32 %zdev, %azsd
+  store i32 %zsd, ptr addrspace(3) %pzsb, align 4
   %zsin = add i32 %zsi, 1
   %zsm9 = icmp ult i32 %zsin, 9
-  br i1 %zsm9, label %b16_zsub, label %b16_sync2
+  br i1 %zsm9, label %b16_zsub, label %b16_st_tex
+b16_st_tex:
+  %istx_b = icmp ugt i32 %zdevn, 45
+  %istx_i = zext i1 %istx_b to i32
+  %tx_sl = add i32 %sb, 364
+  %ptx_sl = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %tx_sl
+  store i32 %istx_i, ptr addrspace(3) %ptx_sl, align 4
+  %sb4_z = shl i32 %sb, 2
+  %sb4_z2 = or i32 %sb4_z, 2
+  %pm2_z = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 %sb4_z2
+  store float 0.0, ptr addrspace(3) %pm2_z, align 4
+  br label %b16_sync2
 
 b16_sync2:
   fence syncscope("workgroup") release
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
 
-  ; Full 32x32 = 1024 L16 offset search per sub-block:
-  ; Each lane lt (0..15) evaluates kx0 = 2*lt and kx1 = 2*lt + 1 across ky = 0..31 (dx, dy in [-15..+16])!
-  %tid_s1 = call i32 @vbar(i32 %tid)
-  %sb_s1 = lshr i32 %tid_s1, 4
-  %lt_s1 = and i32 %tid_s1, 15
-  %sbx_s1 = and i32 %sb_s1, 1
-  %sby_s1 = lshr i32 %sb_s1, 1
-  %sbx2_s1 = shl i32 %sbx_s1, 1
-  %sby2_s1 = shl i32 %sby_s1, 1
-  %kx0 = shl i32 %lt_s1, 1
-  %kx1 = or i32 %kx0, 1
-  %dx0 = add i32 %kx0, -15
-  %dx1 = add i32 %kx1, -15
-  %adx0 = call i32 @llvm.abs.i32(i32 %dx0, i1 false)
-  %adx1 = call i32 @llvm.abs.i32(i32 %dx1, i1 false)
-  %tx0_s1 = add i32 %sbx2_s1, %kx0
-  %sb12_s1 = mul i32 %sb_s1, 12
-  %sb512 = shl i32 %sb_s1, 9
+  ; Fast exit for completely flat quads (all 4 sub-blocks have zero L16 contrast -> peak=0 <= 1.12)
+  %pft0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 364
+  %pft1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 365
+  %pft2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 366
+  %pft3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 367
+  %ft0 = load i32, ptr addrspace(3) %pft0, align 16
+  %ft1 = load i32, ptr addrspace(3) %pft1, align 4
+  %ft2 = load i32, ptr addrspace(3) %pft2, align 8
+  %ft3 = load i32, ptr addrspace(3) %pft3, align 4
+  %ft01 = or i32 %ft0, %ft1
+  %ft23 = or i32 %ft2, %ft3
+  %ft_any = or i32 %ft01, %ft23
+  %is_flat_q = icmp eq i32 %ft_any, 0
+  br i1 %is_flat_q, label %s1_ret_flat, label %chk_prior_q
+
+s1_ret_flat:
+  ret void
+
+chk_prior_q:
+
+  ; Check whether consecutive warm prior ego_pose is valid (!cold && vp.size >= 64 && ego_pose.ok == 1)
+  %pc_g = getelementptr i8, ptr addrspace(4) %tbl, i64 112
+  %cn_g = load <4 x i32>, ptr addrspace(4) %pc_g, align 16, !invariant.load !0
+  %pp_g = getelementptr i8, ptr addrspace(4) %tbl, i64 208
+  %vp_g = load <4 x i32>, ptr addrspace(4) %pp_g, align 16, !invariant.load !0
+  %fl_g = extractelement <4 x i32> %cn_g, i32 0
+  %cld_g = and i32 %fl_g, 4
+  %not_cld = icmp eq i32 %cld_g, 0
+  %vpsz_g = extractelement <4 x i32> %vp_g, i32 2
+  %has_vp = icmp uge i32 %vpsz_g, 64
+  %try_pr = and i1 %not_cld, %has_vp
+  br i1 %try_pr, label %chk_pok_g, label %full_l16
+
+chk_pok_g:
+  %pok_v = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vp_g, i32 60, i32 0, i32 0)
+  %pok_ok = icmp eq i32 %pok_v, 1
+  br i1 %pok_ok, label %pred_win, label %full_l16
+
+pred_win:
+  %tid_pr = call i32 @vbar(i32 %tid)
+  %in4_pr = icmp ult i32 %tid_pr, 4
+  br i1 %in4_pr, label %do_pred4, label %sync_pred
+
+do_pred4:
+  %pz_pr = getelementptr i8, ptr addrspace(4) %tbl, i64 64
+  %tz_pr = load <8 x i32>, ptr addrspace(4) %pz_pr, align 32, !invariant.load !0
+  %psbx = and i32 %tid_pr, 1
+  %psby = lshr i32 %tid_pr, 1
+  %gx2_p = shl i32 %gx, 1
+  %gy2_p = shl i32 %gy, 1
+  %pbx = add i32 %gx2_p, %psbx
+  %pby0 = add i32 %gy2_p, %psby
+  %pby = call i32 @llvm.umin.i32(i32 %pby0, i32 44)
+  %ppx0 = mul i32 %pbx, 24
+  %ppy0 = mul i32 %pby, 24
+  %ppx = add i32 %ppx0, 12
+  %ppy = add i32 %ppy0, 12
+  %zp_v = call float @zld(<8 x i32> %tz_pr, i32 %ppx, i32 %ppy)
+  %zrv_b = and i32 %fl_g, 1
+  %zrv_p = icmp ne i32 %zrv_b, 0
+  %zp_ge0 = fcmp oge float %zp_v, 0.0
+  %zp_le1 = fcmp ole float %zp_v, 1.0
+  %zp_fin = and i1 %zp_ge0, %zp_le1
+  %omz_p = fsub float 1.0, %zp_v
+  %rho_p0 = select i1 %zrv_p, float %zp_v, float %omz_p
+  %rho_p1 = call float @llvm.maxnum.f32(float %rho_p0, float 0.0)
+  %rho_pr = select i1 %zp_fin, float %rho_p1, float 0.0
+
+  %pr03 = call <4 x float> @llvm.amdgcn.raw.buffer.load.v4f32(<4 x i32> %vp_g, i32 0, i32 0, i32 0)
+  %pr47 = call <4 x float> @llvm.amdgcn.raw.buffer.load.v4f32(<4 x i32> %vp_g, i32 16, i32 0, i32 0)
+  %pr8t = call <4 x float> @llvm.amdgcn.raw.buffer.load.v4f32(<4 x i32> %vp_g, i32 32, i32 0, i32 0)
+  %fx_pi = extractelement <4 x i32> %cn_g, i32 2
+  %fy_pi = extractelement <4 x i32> %cn_g, i32 3
+  %fx_p = bitcast i32 %fx_pi to float
+  %fy_p = bitcast i32 %fy_pi to float
+  %ppx_f = uitofp i32 %ppx to float
+  %ppy_f = uitofp i32 %ppy to float
+  %xn_p0 = fmul float %ppx_f, 0x3F51111120000000
+  %xn_p = fadd float %xn_p0, -1.0
+  %yn_p0 = fmul float %ppy_f, 0x3F5E573AC0000000
+  %yn_p = fsub float 1.0, %yn_p0
+  %ifx_p = call float @llvm.amdgcn.rcp.f32(float %fx_p)
+  %ify_p = call float @llvm.amdgcn.rcp.f32(float %fy_p)
+  %rx_p = fmul float %xn_p, %ifx_p
+  %ry_p = fmul float %yn_p, %ify_p
+
+  %mr0 = extractelement <4 x float> %pr03, i32 0
+  %mr1 = extractelement <4 x float> %pr03, i32 1
+  %mr2 = extractelement <4 x float> %pr03, i32 2
+  %mr3 = extractelement <4 x float> %pr03, i32 3
+  %mr4 = extractelement <4 x float> %pr47, i32 0
+  %mr5 = extractelement <4 x float> %pr47, i32 1
+  %mr6 = extractelement <4 x float> %pr47, i32 2
+  %mr7 = extractelement <4 x float> %pr47, i32 3
+  %mr8 = extractelement <4 x float> %pr8t, i32 0
+  %mt0 = extractelement <4 x float> %pr8t, i32 1
+  %mt1 = extractelement <4 x float> %pr8t, i32 2
+  %mt2 = extractelement <4 x float> %pr8t, i32 3
+
+  %px0 = fmul float %mr0, %rx_p
+  %px1 = fmul float %mr1, %ry_p
+  %pxt = fmul float %rho_pr, %mt0
+  %pxs0 = fadd float %px0, %px1
+  %pxs1 = fadd float %mr2, %pxt
+  %Px_p = fadd float %pxs0, %pxs1
+
+  %py0 = fmul float %mr3, %rx_p
+  %py1 = fmul float %mr4, %ry_p
+  %pyt = fmul float %rho_pr, %mt1
+  %pys0 = fadd float %py0, %py1
+  %pys1 = fadd float %mr5, %pyt
+  %Py_p = fadd float %pys0, %pys1
+
+  %pz0 = fmul float %mr6, %rx_p
+  %pz1 = fmul float %mr7, %ry_p
+  %pzt = fmul float %rho_pr, %mt2
+  %pzs0 = fadd float %pz0, %pz1
+  %pzs1 = fadd float %mr8, %pzt
+  %Pz_p = fadd float %pzs0, %pzs1
+
+  %pz_ok = fcmp ogt float %Pz_p, 0.125
+  %ivz_p = call float @llvm.amdgcn.rcp.f32(float %Pz_p)
+  %qx_p = fmul float %Px_p, %ivz_p
+  %qy_p = fmul float %Py_p, %ivz_p
+  %ux_p = fmul float %qx_p, %fx_p
+  %uy_p = fmul float %qy_p, %fy_p
+  %dux_p = fsub float %ux_p, %xn_p
+  %duy_p = fsub float %yn_p, %uy_p
+  %vx16_f = fmul float %dux_p, 60.0
+  %vy16_f = fmul float %duy_p, 33.75
+  %kxf_0 = fadd float %vx16_f, 15.5
+  %kyf_0 = fadd float %vy16_f, 15.5
+  %kxf_fl = call float @llvm.floor.f32(float %kxf_0)
+  %kyf_fl = call float @llvm.floor.f32(float %kyf_0)
+  %kxc_i = fptosi float %kxf_fl to i32
+  %kyc_i = fptosi float %kyf_fl to i32
+
+  %kx_in0 = icmp sge i32 %kxc_i, -2
+  %kx_in1 = icmp sle i32 %kxc_i, 33
+  %ky_in0 = icmp sge i32 %kyc_i, -2
+  %ky_in1 = icmp sle i32 %kyc_i, 33
+  %kxy_0 = and i1 %kx_in0, %kx_in1
+  %kxy_1 = and i1 %ky_in0, %ky_in1
+  %kxy_ok = and i1 %kxy_0, %kxy_1
+  %pr_ok = and i1 %pz_ok, %kxy_ok
+
+  %kx0_u = add i32 %kxc_i, -4
+  %ky0_u = add i32 %kyc_i, -4
+  %kx0_c0 = call i32 @llvm.smax.i32(i32 %kx0_u, i32 0)
+  %kx0_pr = call i32 @llvm.smin.i32(i32 %kx0_c0, i32 24)
+  %ky0_c0 = call i32 @llvm.smax.i32(i32 %ky0_u, i32 0)
+  %ky0_pr = call i32 @llvm.smin.i32(i32 %ky0_c0, i32 24)
+  %ky0_sh = shl i32 %ky0_pr, 8
+  %kxy_pk = or i32 %kx0_pr, %ky0_sh
+  %sl_kxy = add i32 %tid_pr, 360
+  %psl_kxy = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %sl_kxy
+  store i32 %kxy_pk, ptr addrspace(3) %psl_kxy, align 4
+  br i1 %pr_ok, label %sync_pred, label %mark_pr_bad
+
+mark_pr_bad:
+  %p368_b = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 368
+  store i32 1, ptr addrspace(3) %p368_b, align 16
+  br label %sync_pred
+
+sync_pred:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+
+  %p368_r = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 368
+  %pr_bad = load i32, ptr addrspace(3) %p368_r, align 16
+  %is_pr_bad = icmp ne i32 %pr_bad, 0
+  br i1 %is_pr_bad, label %full_l16, label %loc_preload
+
+loc_preload:
+  ; Each 16-lane sub-block loads its 12x10 packed-u8 A16 window (30 i32s) into @s_lds[sb*30 .. +29]
+  %pa16_l = getelementptr i8, ptr addrspace(4) %tbl, i64 160
+  %va16_l = load <4 x i32>, ptr addrspace(4) %pa16_l, align 16, !invariant.load !0
+  %tid_lp = call i32 @vbar(i32 %tid)
+  %sb_lp = lshr i32 %tid_lp, 4
+  %lt_lp = and i32 %tid_lp, 15
+  %sbx_lp = and i32 %sb_lp, 1
+  %sby_lp = lshr i32 %sb_lp, 1
+  %sbx2_lp = shl i32 %sbx_lp, 1
+  %sby2_lp = shl i32 %sby_lp, 1
+  %cx16_lp0 = mul i32 %gx, 3
+  %cy16_lp0 = mul i32 %gy, 3
+  %cx16_lp = add i32 %cx16_lp0, %sbx2_lp
+  %cy16_lp = add i32 %cy16_lp0, %sby2_lp
+  %sl_lp = add i32 %sb_lp, 360
+  %psl_lp = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %sl_lp
+  %kxy_lp = load i32, ptr addrspace(3) %psl_lp, align 4
+  %kx0_lp = and i32 %kxy_lp, 255
+  %ky0_lp = lshr i32 %kxy_lp, 8
+  %ax_b0 = add i32 %cx16_lp, %kx0_lp
+  %ax_bs = add i32 %ax_b0, -16
+  %ay_b0 = add i32 %cy16_lp, %ky0_lp
+  %ay_bs = add i32 %ay_b0, -16
+  %sb30_lp = mul i32 %sb_lp, 30
+  br label %lp_loop
+
+lp_loop:
+  %gi_l = phi i32 [ %lt_lp, %loc_preload ], [ %gi_ln, %lp_nx ]
+  %in30_l = icmp ult i32 %gi_l, 30
+  br i1 %in30_l, label %lp_do, label %lp_sync
+lp_do:
+  %lm3 = mul i32 %gi_l, 21846
+  %lry = lshr i32 %lm3, 16
+  %lry3 = mul i32 %lry, 3
+  %lc3 = sub i32 %gi_l, %lry3
+  %lrx = shl i32 %lc3, 2
+  %lax0 = add i32 %ax_bs, %lrx
+  %lay0 = add i32 %ay_bs, %lry
+  %lay_c0 = call i32 @llvm.smax.i32(i32 %lay0, i32 0)
+  %lay_c = call i32 @llvm.smin.i32(i32 %lay_c0, i32 67)
+  %lx_in0 = icmp sge i32 %lax0, 0
+  %lx_in1 = icmp sle i32 %lax0, 116
+  %lx_fast = and i1 %lx_in0, %lx_in1
+  br i1 %lx_fast, label %lp_fast4, label %lp_clamp4
+
+lp_fast4:
+  %lr16 = mul i32 %lay_c, 120
+  %lo16 = add i32 %lr16, %lax0
+  %lal0 = and i32 %lo16, -4
+  %lrm = and i32 %lo16, 3
+  %ldw0 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va16_l, i32 %lal0, i32 0, i32 0)
+  %lis_al = icmp eq i32 %lrm, 0
+  br i1 %lis_al, label %lp_st, label %lp_hi
+lp_hi:
+  %lal1 = add i32 %lal0, 4
+  %ldw1 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va16_l, i32 %lal1, i32 0, i32 0)
+  %ldwm = call i32 @llvm.amdgcn.alignbyte(i32 %ldw1, i32 %ldw0, i32 %lrm)
+  br label %lp_st
+
+lp_clamp4:
+  %lax1 = add i32 %lax0, 1
+  %lax2 = add i32 %lax0, 2
+  %lax3 = add i32 %lax0, 3
+  %lu0 = call i32 @ld_u8_i32(<4 x i32> %va16_l, i32 %lax0, i32 %lay_c, i32 120, i32 67, i32 119)
+  %lu1 = call i32 @ld_u8_i32(<4 x i32> %va16_l, i32 %lax1, i32 %lay_c, i32 120, i32 67, i32 119)
+  %lu2 = call i32 @ld_u8_i32(<4 x i32> %va16_l, i32 %lax2, i32 %lay_c, i32 120, i32 67, i32 119)
+  %lu3 = call i32 @ld_u8_i32(<4 x i32> %va16_l, i32 %lax3, i32 %lay_c, i32 120, i32 67, i32 119)
+  %lu1s = shl i32 %lu1, 8
+  %lu2s = shl i32 %lu2, 16
+  %lu3s = shl i32 %lu3, 24
+  %lu01 = or i32 %lu0, %lu1s
+  %lu23 = or i32 %lu2s, %lu3s
+  %ldwc = or i32 %lu01, %lu23
+  br label %lp_st
+
+lp_st:
+  %ldw = phi i32 [ %ldw0, %lp_fast4 ], [ %ldwm, %lp_hi ], [ %ldwc, %lp_clamp4 ]
+  %lwi = add i32 %sb30_lp, %gi_l
+  %plw = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %lwi
+  store i32 %ldw, ptr addrspace(3) %plw, align 4
+  br label %lp_nx
+lp_nx:
+  %gi_ln = add i32 %gi_l, 16
+  %mlp = icmp ult i32 %gi_ln, 32
+  br i1 %mlp, label %lp_loop, label %lp_sync
+
+lp_sync:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+
+  ; Evaluate 8x8 = 64 zero-mean 3x3 SADs (each lane evaluates a 2x2 block = 2 calls to @eval16_pair_rows!)
+  %tid_le0 = call i32 @vbar(i32 %tid)
+  %sb_le0 = lshr i32 %tid_le0, 4
+  %lt_le0 = and i32 %tid_le0, 15
+  %lx4_0 = and i32 %lt_le0, 3
+  %ly4_0 = lshr i32 %lt_le0, 2
+  %dx_l0 = shl i32 %lx4_0, 1
+  %dy_l0 = shl i32 %ly4_0, 1
+  %dy_l1 = or i32 %dy_l0, 1
+  %dy_l2 = add i32 %dy_l0, 2
+  %sb30_le0 = mul i32 %sb_le0, 30
+  %lr0 = call i32 @ld_loc_row4(i32 %sb30_le0, i32 %dy_l0, i32 %dx_l0)
+  %lr1 = call i32 @ld_loc_row4(i32 %sb30_le0, i32 %dy_l1, i32 %dx_l0)
+  %lr2 = call i32 @ld_loc_row4(i32 %sb30_le0, i32 %dy_l2, i32 %dx_l0)
+  %sb9_le0 = mul i32 %sb_le0, 9
+  %bb_le0 = add i32 %sb9_le0, 324
+  %sp_r0 = call <2 x i32> @eval16_pair_rows(i32 %lr0, i32 %lr1, i32 %lr2, i32 %bb_le0)
+
+  %tid_le1 = call i32 @vbar(i32 %tid)
+  %sb_le1 = lshr i32 %tid_le1, 4
+  %lt_le1 = and i32 %tid_le1, 15
+  %lx4_1 = and i32 %lt_le1, 3
+  %ly4_1 = lshr i32 %lt_le1, 2
+  %dx_l1 = shl i32 %lx4_1, 1
+  %dy_l0b = shl i32 %ly4_1, 1
+  %dy_l3 = add i32 %dy_l0b, 3
+  %sb30_le1 = mul i32 %sb_le1, 30
+  %lr3 = call i32 @ld_loc_row4(i32 %sb30_le1, i32 %dy_l3, i32 %dx_l1)
+  %sb9_le1 = mul i32 %sb_le1, 9
+  %bb_le1 = add i32 %sb9_le1, 324
+  %sp_r1 = call <2 x i32> @eval16_pair_rows(i32 %lr1, i32 %lr2, i32 %lr3, i32 %bb_le1)
+
+  %tid_le = call i32 @vbar(i32 %tid)
+  %sb_le = lshr i32 %tid_le, 4
+  %lt_le = and i32 %tid_le, 15
+  %lx4 = and i32 %lt_le, 3
+  %ly4 = lshr i32 %lt_le, 2
+  %dx_l = shl i32 %lx4, 1
+  %dy_la = shl i32 %ly4, 1
+  %sl_le = add i32 %sb_le, 360
+  %psl_le = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %sl_le
+  %kxy_le = load i32, ptr addrspace(3) %psl_le, align 4
+  %kx0_le = and i32 %kxy_le, 255
+  %ky0_le = lshr i32 %kxy_le, 8
+  %kxa = add i32 %kx0_le, %dx_l
+  %kxb = add i32 %kxa, 1
+  %kya = add i32 %ky0_le, %dy_la
+  %kyb = add i32 %kya, 1
+
+  %dxa = add i32 %kxa, -15
+  %dxb = add i32 %kxb, -15
+  %dya = add i32 %kya, -15
+  %dyb = add i32 %kyb, -15
+  %adxa = call i32 @llvm.abs.i32(i32 %dxa, i1 false)
+  %adxb = call i32 @llvm.abs.i32(i32 %dxb, i1 false)
+  %adya = call i32 @llvm.abs.i32(i32 %dya, i1 false)
+  %adyb = call i32 @llvm.abs.i32(i32 %dyb, i1 false)
+
+  %v00 = extractelement <2 x i32> %sp_r0, i32 0
+  %v10 = extractelement <2 x i32> %sp_r0, i32 1
+  %v01 = extractelement <2 x i32> %sp_r1, i32 0
+  %v11 = extractelement <2 x i32> %sp_r1, i32 1
+
+  %f00 = uitofp i32 %v00 to float
+  %f10 = uitofp i32 %v10 to float
+  %f01 = uitofp i32 %v01 to float
+  %f11 = uitofp i32 %v11 to float
+  %r00 = fmul float %f00, 0x3F09621300000000
+  %r10 = fmul float %f10, 0x3F09621300000000
+  %r01 = fmul float %f01, 0x3F09621300000000
+  %r11 = fmul float %f11, 0x3F09621300000000
+
+  %m00 = add i32 %adxa, %adya
+  %m10 = add i32 %adxb, %adya
+  %m01 = add i32 %adxa, %adyb
+  %m11 = add i32 %adxb, %adyb
+  %mf00 = uitofp i32 %m00 to float
+  %mf10 = uitofp i32 %m10 to float
+  %mf01 = uitofp i32 %m01 to float
+  %mf11 = uitofp i32 %m11 to float
+  %pn00 = fmul float %mf00, 0x3F30624DE0000000
+  %pn10 = fmul float %mf10, 0x3F30624DE0000000
+  %pn01 = fmul float %mf01, 0x3F30624DE0000000
+  %pn11 = fmul float %mf11, 0x3F30624DE0000000
+  %c00 = fadd float %r00, %pn00
+  %c10 = fadd float %r10, %pn10
+  %c01 = fadd float %r01, %pn01
+  %c11 = fadd float %r11, %pn11
+
+  %kya32 = shl i32 %kya, 5
+  %kyb32 = shl i32 %kyb, 5
+  %pk00 = add i32 %kya32, %kxa
+  %pk10 = add i32 %kya32, %kxb
+  %pk01 = add i32 %kyb32, %kxa
+  %pk11 = add i32 %kyb32, %kxb
+
+  %w_10 = fcmp olt float %c10, %c00
+  %bs_a = select i1 %w_10, float %c10, float %c00
+  %br_a = select i1 %w_10, float %r10, float %r00
+  %bk_a = select i1 %w_10, i32 %pk10, i32 %pk00
+  %w_01 = fcmp olt float %c01, %bs_a
+  %bs_b = select i1 %w_01, float %c01, float %bs_a
+  %br_b = select i1 %w_01, float %r01, float %br_a
+  %bk_b = select i1 %w_01, i32 %pk01, i32 %bk_a
+  %w_11 = fcmp olt float %c11, %bs_b
+  %bs_l = select i1 %w_11, float %c11, float %bs_b
+  %br_l = select i1 %w_11, float %r11, float %br_b
+  %bk_l = select i1 %w_11, i32 %pk11, i32 %bk_b
+
+  ; Store 4 local cell entries (u11<<10 | pk) in @s_lds[384 + tid*4 .. +3] for exact s2
+  %u00_a = add i32 %v00, 8
+  %u00_b = lshr i32 %u00_a, 4
+  %u00_c = call i32 @llvm.umin.i32(i32 %u00_b, i32 2047)
+  %u00_s = shl i32 %u00_c, 10
+  %e_00 = or i32 %u00_s, %pk00
+
+  %u10_a = add i32 %v10, 8
+  %u10_b = lshr i32 %u10_a, 4
+  %u10_c = call i32 @llvm.umin.i32(i32 %u10_b, i32 2047)
+  %u10_s = shl i32 %u10_c, 10
+  %e_10 = or i32 %u10_s, %pk10
+
+  %u01_a = add i32 %v01, 8
+  %u01_b = lshr i32 %u01_a, 4
+  %u01_c = call i32 @llvm.umin.i32(i32 %u01_b, i32 2047)
+  %u01_s = shl i32 %u01_c, 10
+  %e_01 = or i32 %u01_s, %pk01
+
+  %u11_a = add i32 %v11, 8
+  %u11_b = lshr i32 %u11_a, 4
+  %u11_c = call i32 @llvm.umin.i32(i32 %u11_b, i32 2047)
+  %u11_s = shl i32 %u11_c, 10
+  %e_11 = or i32 %u11_s, %pk11
+
+  %le_b = shl i32 %tid_le, 2
+  %le_0 = add i32 %le_b, 384
+  %le_1 = or i32 %le_0, 1
+  %le_2 = or i32 %le_0, 2
+  %le_3 = or i32 %le_0, 3
+  %ple_0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %le_0
+  %ple_1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %le_1
+  %ple_2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %le_2
+  %ple_3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %le_3
+  store i32 %e_00, ptr addrspace(3) %ple_0, align 16
+  store i32 %e_10, ptr addrspace(3) %ple_1, align 4
+  store i32 %e_01, ptr addrspace(3) %ple_2, align 8
+  store i32 %e_11, ptr addrspace(3) %ple_3, align 4
+
+  %prw_ll = getelementptr [64 x float], ptr addrspace(3) @s_rval, i32 0, i32 %tid_le
+  store float %br_l, ptr addrspace(3) %prw_ll, align 4
+  %bkl_sh = shl i32 %bk_l, 6
+  %bkl_tg = or i32 %bkl_sh, %tid_le
+  call void @reduce16_min_idx(i32 %tid_le, float %bs_l, i32 %bkl_tg)
+
+  %tid_lr = call i32 @vbar(i32 %tid_le)
+  %sb_lr = lshr i32 %tid_lr, 4
+  %lt_lr = and i32 %tid_lr, 15
+  %kv0_lr = shl i32 %sb_lr, 5
+  %kv1_lr = or i32 %kv0_lr, 1
+  %ptg_lr = getelementptr [128 x i32], ptr addrspace(3) @s_rkv, i32 0, i32 %kv1_lr
+  %wtg_lr = load i32, ptr addrspace(3) %ptg_lr, align 4
+  %wln_lr = and i32 %wtg_lr, 63
+  %wpk_lr = lshr i32 %wtg_lr, 6
+  %ps1_lr = getelementptr [64 x float], ptr addrspace(3) @s_rval, i32 0, i32 %wln_lr
+  %s1_lr = load float, ptr addrspace(3) %ps1_lr, align 4
+  %wkx_lr = and i32 %wpk_lr, 31
+  %wky_lr = lshr i32 %wpk_lr, 5
+
+  %lr_b = shl i32 %tid_lr, 2
+  %lr_i0 = add i32 %lr_b, 384
+  %lr_i1 = or i32 %lr_i0, 1
+  %lr_i2 = or i32 %lr_i0, 2
+  %lr_i3 = or i32 %lr_i0, 3
+  %plr_0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %lr_i0
+  %plr_1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %lr_i1
+  %plr_2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %lr_i2
+  %plr_3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %lr_i3
+  %le0_v = load i32, ptr addrspace(3) %plr_0, align 16
+  %le1_v = load i32, ptr addrspace(3) %plr_1, align 4
+  %le2_v = load i32, ptr addrspace(3) %plr_2, align 8
+  %le3_v = load i32, ptr addrspace(3) %plr_3, align 4
+  %ls2_0 = call float @chk_loc_s2(i32 %le0_v, i32 %wkx_lr, i32 %wky_lr)
+  %ls2_1 = call float @chk_loc_s2(i32 %le1_v, i32 %wkx_lr, i32 %wky_lr)
+  %ls2_2 = call float @chk_loc_s2(i32 %le2_v, i32 %wkx_lr, i32 %wky_lr)
+  %ls2_3 = call float @chk_loc_s2(i32 %le3_v, i32 %wkx_lr, i32 %wky_lr)
+  %ls2_01 = call float @llvm.minnum.f32(float %ls2_0, float %ls2_1)
+  %ls2_23 = call float @llvm.minnum.f32(float %ls2_2, float %ls2_3)
+  %ls2_m = call float @llvm.minnum.f32(float %ls2_01, float %ls2_23)
+  call void @reduce16_min_idx(i32 %tid_lr, float %ls2_m, i32 0)
+
+  %ps2_lr = getelementptr [128 x i32], ptr addrspace(3) @s_rkv, i32 0, i32 %kv0_lr
+  %s2i_lr = load i32, ptr addrspace(3) %ps2_lr, align 8
+  %s2_lr = bitcast i32 %s2i_lr to float
+  %den_lr = fadd float %s1_lr, 0x3F50624DE0000000
+  %inv_lr = call float @llvm.amdgcn.rcp.f32(float %den_lr)
+  %pk_lr = fmul float %s2_lr, %inv_lr
+
+  %is_lt0_lr = icmp eq i32 %lt_lr, 0
+  br i1 %is_lt0_lr, label %chk_loc_gate, label %sync_loc_gate
+
+chk_loc_gate:
+  %sb4_lr = shl i32 %sb_lr, 2
+  %sb4_lr2 = or i32 %sb4_lr, 2
+  %pm2_lr = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 %sb4_lr2
+  store float %pk_lr, ptr addrspace(3) %pm2_lr, align 4
+  %ppk_lr = getelementptr [16 x i32], ptr addrspace(3) @s_pk16, i32 0, i32 %sb_lr
+  store i32 %wpk_lr, ptr addrspace(3) %ppk_lr, align 4
+
+  %sl_lg = add i32 %sb_lr, 360
+  %psl_lg = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %sl_lg
+  %kxy_lg = load i32, ptr addrspace(3) %psl_lg, align 4
+  %kx0_lg = and i32 %kxy_lg, 255
+  %ky0_lg = lshr i32 %kxy_lg, 8
+  %kx7_lg = add i32 %kx0_lg, 7
+  %ky7_lg = add i32 %ky0_lg, 7
+
+  %at_xl = icmp eq i32 %wkx_lr, %kx0_lg
+  %un_xl = icmp ugt i32 %kx0_lg, 0
+  %bd_xl = and i1 %at_xl, %un_xl
+  %at_xr = icmp eq i32 %wkx_lr, %kx7_lg
+  %un_xr = icmp ult i32 %kx0_lg, 24
+  %bd_xr = and i1 %at_xr, %un_xr
+  %at_yl = icmp eq i32 %wky_lr, %ky0_lg
+  %un_yl = icmp ugt i32 %ky0_lg, 0
+  %bd_yl = and i1 %at_yl, %un_yl
+  %at_yr = icmp eq i32 %wky_lr, %ky7_lg
+  %un_yr = icmp ult i32 %ky0_lg, 24
+  %bd_yr = and i1 %at_yr, %un_yr
+  %bd_x = or i1 %bd_xl, %bd_xr
+  %bd_y = or i1 %bd_yl, %bd_yr
+  %hit_bd = or i1 %bd_x, %bd_y
+
+  %hi_sad = fcmp ogt float %s1_lr, 0x3FBFAE1480000000
+  %lo_pk = fcmp olt float %pk_lr, 0x3FF1EB8520000000
+  %wk_m = or i1 %hi_sad, %lo_pk
+  %bad_m = or i1 %hit_bd, %wk_m
+
+  %tx_lg = add i32 %sb_lr, 364
+  %ptx_lg = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %tx_lg
+  %istx_lg = load i32, ptr addrspace(3) %ptx_lg, align 4
+  %has_tx = icmp ne i32 %istx_lg, 0
+  %fl_sb = and i1 %has_tx, %bad_m
+  %fl_i = zext i1 %fl_sb to i32
+  %fl_sl = add i32 %sb_lr, 372
+  %pfl_sl = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %fl_sl
+  store i32 %fl_i, ptr addrspace(3) %pfl_sl, align 4
+  br label %sync_loc_gate
+
+sync_loc_gate:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+
+  %ptx0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 364
+  %ptx1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 365
+  %ptx2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 366
+  %ptx3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 367
+  %nt0 = load i32, ptr addrspace(3) %ptx0, align 16
+  %nt1 = load i32, ptr addrspace(3) %ptx1, align 4
+  %nt2 = load i32, ptr addrspace(3) %ptx2, align 8
+  %nt3 = load i32, ptr addrspace(3) %ptx3, align 4
+  %nt01 = add i32 %nt0, %nt1
+  %nt23 = add i32 %nt2, %nt3
+  %ntx = add i32 %nt01, %nt23
+
+  %pfl0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 372
+  %pfl1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 373
+  %pfl2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 374
+  %pfl3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 375
+  %nf0 = load i32, ptr addrspace(3) %pfl0, align 16
+  %nf1 = load i32, ptr addrspace(3) %pfl1, align 4
+  %nf2 = load i32, ptr addrspace(3) %pfl2, align 8
+  %nf3 = load i32, ptr addrspace(3) %pfl3, align 4
+  %nf01 = add i32 %nf0, %nf1
+  %nf23 = add i32 %nf2, %nf3
+  %nfl = add i32 %nf01, %nf23
+
+  %nfl2 = shl i32 %nfl, 1
+  %any_tx = icmp ugt i32 %ntx, 0
+  %ge_half = icmp uge i32 %nfl2, %ntx
+  %do_fb0 = and i1 %any_tx, %ge_half
+  br i1 %do_fb0, label %loc_failed, label %s2_l4_pre
+
+loc_failed:
+  %seq_s = extractelement <4 x i32> %cn_g, i32 1
+  %gx3_s = mul i32 %gx, 3
+  %gy5_s = mul i32 %gy, 5
+  %gxy_s = add i32 %gx3_s, %gy5_s
+  %hsh_s = add i32 %gxy_s, %seq_s
+  %m3_s = and i32 %hsh_s, 3
+  %is_sent = icmp eq i32 %m3_s, 0
+  br i1 %is_sent, label %full_l16, label %drop_loc_quad
+
+drop_loc_quad:
+  %tid_dr = call i32 @vbar(i32 %tid)
+  %in4_dr = icmp ult i32 %tid_dr, 4
+  br i1 %in4_dr, label %clr_dr_pk, label %s2_l4_pre
+clr_dr_pk:
+  %dr4 = shl i32 %tid_dr, 2
+  %dr4_2 = or i32 %dr4, 2
+  %pdr = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 %dr4_2
+  store float 0.0, ptr addrspace(3) %pdr, align 8
+  br label %s2_l4_pre
+
+full_l16:
+  %pa16 = getelementptr i8, ptr addrspace(4) %tbl, i64 160
+  %va16 = load <4 x i32>, ptr addrspace(4) %pa16, align 16, !invariant.load !0
+  %tid_fl = call i32 @vbar(i32 %tid)
+  ; Initialize per-lane top-4 slots at @s_lds[384 + tid*4 .. +3] to 0xFFFFFFFF
+  %t4_b = shl i32 %tid_fl, 2
+  %t4_0 = add i32 %t4_b, 384
+  %t4_1 = or i32 %t4_0, 1
+  %t4_2 = or i32 %t4_0, 2
+  %t4_3 = or i32 %t4_0, 3
+  %pt4_0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %t4_0
+  %pt4_1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %t4_1
+  %pt4_2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %t4_2
+  %pt4_3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %t4_3
+  store i32 -1, ptr addrspace(3) %pt4_0, align 16
+  store i32 -1, ptr addrspace(3) %pt4_1, align 4
+  store i32 -1, ptr addrspace(3) %pt4_2, align 8
+  store i32 -1, ptr addrspace(3) %pt4_3, align 4
+
+  %cx16_f = mul i32 %gx, 3
+  %cy16_f = mul i32 %gy, 3
+  %x16_min = add i32 %cx16_f, -16
+  %y16_min = add i32 %cy16_f, -16
+  br label %a16_pre_loop
+
+a16_pre_loop:
+  %gi16 = phi i32 [ %tid_fl, %full_l16 ], [ %gi16n, %a16_pre_nx ]
+  %in324 = icmp ult i32 %gi16, 324
+  br i1 %in324, label %a16_pre_do, label %full_a16_sync
+a16_pre_do:
+  %gm9 = mul i32 %gi16, 7282
+  %ry36 = lshr i32 %gm9, 16
+  %ry36_9 = mul i32 %ry36, 9
+  %gc9 = sub i32 %gi16, %ry36_9
+  %rx36 = shl i32 %gc9, 2
+  %ax0 = add i32 %x16_min, %rx36
+  %ay0 = add i32 %y16_min, %ry36
+  %ay_c0 = call i32 @llvm.smax.i32(i32 %ay0, i32 0)
+  %ay_c = call i32 @llvm.smin.i32(i32 %ay_c0, i32 67)
+  %x_in0 = icmp sge i32 %ax0, 0
+  %x_in1 = icmp sle i32 %ax0, 116
+  %x_fast = and i1 %x_in0, %x_in1
+  br i1 %x_fast, label %a16_fast4, label %a16_clamp4
+
+a16_fast4:
+  %r16_off = mul i32 %ay_c, 120
+  %o16_0 = add i32 %r16_off, %ax0
+  %al16_0 = and i32 %o16_0, -4
+  %rm16 = and i32 %o16_0, 3
+  %dw16_0 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va16, i32 %al16_0, i32 0, i32 0)
+  %is_al16 = icmp eq i32 %rm16, 0
+  br i1 %is_al16, label %a16_st, label %a16_ld_hi
+a16_ld_hi:
+  %al16_1 = add i32 %al16_0, 4
+  %dw16_1 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va16, i32 %al16_1, i32 0, i32 0)
+  %dw16_m = call i32 @llvm.amdgcn.alignbyte(i32 %dw16_1, i32 %dw16_0, i32 %rm16)
+  br label %a16_st
+
+a16_clamp4:
+  %ax1 = add i32 %ax0, 1
+  %ax2 = add i32 %ax0, 2
+  %ax3 = add i32 %ax0, 3
+  %uc_0 = call i32 @ld_u8_i32(<4 x i32> %va16, i32 %ax0, i32 %ay_c, i32 120, i32 67, i32 119)
+  %uc_1 = call i32 @ld_u8_i32(<4 x i32> %va16, i32 %ax1, i32 %ay_c, i32 120, i32 67, i32 119)
+  %uc_2 = call i32 @ld_u8_i32(<4 x i32> %va16, i32 %ax2, i32 %ay_c, i32 120, i32 67, i32 119)
+  %uc_3 = call i32 @ld_u8_i32(<4 x i32> %va16, i32 %ax3, i32 %ay_c, i32 120, i32 67, i32 119)
+  %uc_1s = shl i32 %uc_1, 8
+  %uc_2s = shl i32 %uc_2, 16
+  %uc_3s = shl i32 %uc_3, 24
+  %uc_01 = or i32 %uc_0, %uc_1s
+  %uc_23 = or i32 %uc_2s, %uc_3s
+  %dw16_c = or i32 %uc_01, %uc_23
+  br label %a16_st
+
+a16_st:
+  %dw16 = phi i32 [ %dw16_0, %a16_fast4 ], [ %dw16_m, %a16_ld_hi ], [ %dw16_c, %a16_clamp4 ]
+  %p16 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %gi16
+  store i32 %dw16, ptr addrspace(3) %p16, align 4
+  br label %a16_pre_nx
+a16_pre_nx:
+  %gi16n = add i32 %gi16, 64
+  br label %a16_pre_loop
+
+full_a16_sync:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+
+  ; Full 32x32 = 1024 L16 offset search per sub-block with 3-row sliding window (1 new row loaded per ky!)
+  %tid_i = call i32 @vbar(i32 %tid)
+  %sb_i = lshr i32 %tid_i, 4
+  %lt_i = and i32 %tid_i, 15
+  %sbx_i = and i32 %sb_i, 1
+  %sby_i = lshr i32 %sb_i, 1
+  %sbx2_i = shl i32 %sbx_i, 1
+  %sby2_i = shl i32 %sby_i, 1
+  %kx0_i = shl i32 %lt_i, 1
+  %tx0_i = add i32 %sbx2_i, %kx0_i
+  %ty1_i = add i32 %sby2_i, 1
+  %rw0_0 = call i32 @ld_a16_row4(i32 %sby2_i, i32 %tx0_i)
+  %rw1_0 = call i32 @ld_a16_row4(i32 %ty1_i, i32 %tx0_i)
   br label %c16_loop
 
 c16_loop:
-  %ky = phi i32 [ 0, %b16_sync2 ], [ %kyn, %c16_loop ]
-  %cb_s = phi float [ 1000.0, %b16_sync2 ], [ %cb_sn, %c16_loop ]
-  %cb_r = phi float [ 1000.0, %b16_sync2 ], [ %cb_rn, %c16_loop ]
-  %cb_k = phi i32 [ 495, %b16_sync2 ], [ %cb_kn, %c16_loop ]
+  %ky    = phi i32   [ 0,        %full_a16_sync ], [ %kyn,    %c16_nx ]
+  %rw0   = phi i32   [ %rw0_0,   %full_a16_sync ], [ %rw1,    %c16_nx ]
+  %rw1   = phi i32   [ %rw1_0,   %full_a16_sync ], [ %rw2,    %c16_nx ]
+  %m3_pk = phi i32   [ -1,       %full_a16_sync ], [ %m3_nx,  %c16_nx ]
+  %cb_s  = phi float [ 1000.0,   %full_a16_sync ], [ %cb_sn,  %c16_nx ]
+  %cb_ki = phi i32   [ 32460799, %full_a16_sync ], [ %cb_kin, %c16_nx ]
 
-  %dy = add i32 %ky, -15
-  %ady = call i32 @llvm.abs.i32(i32 %dy, i1 false)
-  %ty_s1 = add i32 %sby2_s1, %ky
-  %pair = call <2 x float> @eval16_pair_lds(i32 %tx0_s1, i32 %ty_s1, i32 %sb12_s1)
-  %raw0 = extractelement <2 x float> %pair, i32 0
-  %raw1 = extractelement <2 x float> %pair, i32 1
+  %tid_c  = call i32 @vbar(i32 %tid)
+  %sb_c   = lshr i32 %tid_c, 4
+  %lt_c   = and i32 %tid_c, 15
+  %sbx_c  = and i32 %sb_c, 1
+  %sby_c  = lshr i32 %sb_c, 1
+  %sbx2_c = shl i32 %sbx_c, 1
+  %sby2_c = shl i32 %sby_c, 1
+  %kx0    = shl i32 %lt_c, 1
+  %tx0_c  = add i32 %sbx2_c, %kx0
+  %ty_r2_0 = add i32 %sby2_c, %ky
+  %ty_r2  = add i32 %ty_r2_0, 2
+  %rw2    = call i32 @ld_a16_row4(i32 %ty_r2, i32 %tx0_c)
+  %sb9_c  = mul i32 %sb_c, 9
+  %b_base_c = add i32 %sb9_c, 324
+  %isads  = call <2 x i32> @eval16_pair_rows(i32 %rw0, i32 %rw1, i32 %rw2, i32 %b_base_c)
+  %is0_v  = extractelement <2 x i32> %isads, i32 0
+  %is1_v  = extractelement <2 x i32> %isads, i32 1
+  %is0_f  = uitofp i32 %is0_v to float
+  %is1_f  = uitofp i32 %is1_v to float
+  %raw0   = fmul float %is0_f, 0x3F09621300000000
+  %raw1   = fmul float %is1_f, 0x3F09621300000000
 
-  ; Pack {raw0, raw1} as two 16-bit fixed-point uint16s (scale 32768.0, step 3.05e-5) in @s_c2048[sb*512 + ky*16 + lt]
-  %q0_f0 = fmul float %raw0, 32768.0
-  %q1_f0 = fmul float %raw1, 32768.0
-  %q0_f = fadd float %q0_f0, 0.5
-  %q1_f = fadd float %q1_f0, 0.5
-  %q0_u = fptoui float %q0_f to i32
-  %q1_u = fptoui float %q1_f to i32
-  %q1_s = shl i32 %q1_u, 16
-  %hpk = or i32 %q0_u, %q1_s
-  %ky16 = shl i32 %ky, 4
-  %c_off0 = add i32 %sb512, %ky16
-  %c_idx = add i32 %c_off0, %lt_s1
-  %pc2048 = getelementptr [2048 x i32], ptr addrspace(3) @s_c2048, i32 0, i32 %c_idx
-  store i32 %hpk, ptr addrspace(3) %pc2048, align 4
+  %dx0_c = add i32 %kx0, -15
+  %kx1_c = or i32 %kx0, 1
+  %dx1_c = add i32 %kx1_c, -15
+  %dy_c  = add i32 %ky, -15
+  %adx0_c = call i32 @llvm.abs.i32(i32 %dx0_c, i1 false)
+  %adx1_c = call i32 @llvm.abs.i32(i32 %dx1_c, i1 false)
+  %ady_c  = call i32 @llvm.abs.i32(i32 %dy_c, i1 false)
 
-  %mh0 = add i32 %adx0, %ady
+  %mh0 = add i32 %adx0_c, %ady_c
   %mhf0 = uitofp i32 %mh0 to float
   %pen0 = fmul float %mhf0, 0x3F30624DE0000000
   %sc0 = fadd float %raw0, %pen0
   %ky32 = shl i32 %ky, 5
   %k0 = add i32 %ky32, %kx0
+  %k0_sh = shl i32 %k0, 16
+  %ki0 = or i32 %k0_sh, %is0_v
   %w0 = fcmp olt float %sc0, %cb_s
   %cb_s1 = select i1 %w0, float %sc0, float %cb_s
-  %cb_r1 = select i1 %w0, float %raw0, float %cb_r
-  %cb_k1 = select i1 %w0, i32 %k0, i32 %cb_k
+  %cb_ki1 = select i1 %w0, i32 %ki0, i32 %cb_ki
 
-  %mh1 = add i32 %adx1, %ady
+  %mh1 = add i32 %adx1_c, %ady_c
   %mhf1 = uitofp i32 %mh1 to float
   %pen1 = fmul float %mhf1, 0x3F30624DE0000000
   %sc1 = fadd float %raw1, %pen1
   %k1 = or i32 %k0, 1
+  %k1_sh = shl i32 %k1, 16
+  %ki1 = or i32 %k1_sh, %is1_v
   %w1 = fcmp olt float %sc1, %cb_s1
   %cb_sn = select i1 %w1, float %sc1, float %cb_s1
-  %cb_rn = select i1 %w1, float %raw1, float %cb_r1
-  %cb_kn = select i1 %w1, i32 %k1, i32 %cb_k1
+  %cb_kin = select i1 %w1, i32 %ki1, i32 %cb_ki1
 
+  ; Top-4 per column update (only touches LDS when ent < m3!)
+  %is0_p8 = add i32 %is0_v, 8
+  %u11_0r = lshr i32 %is0_p8, 4
+  %u11_0  = call i32 @llvm.umin.i32(i32 %u11_0r, i32 2047)
+  %u11_0s = shl i32 %u11_0, 5
+  %ent0   = or i32 %u11_0s, %ky
+  %m3_0   = and i32 %m3_pk, 65535
+  %upd0   = icmp ult i32 %ent0, %m3_0
+  br i1 %upd0, label %do_t4_0, label %chk_t4_1
+
+do_t4_0:
+  %sl0_a = shl i32 %tid_c, 2
+  %sl0   = add i32 %sl0_a, 384
+  %nm3_0 = call i32 @ins_top4(i32 %sl0, i32 %ent0)
+  br label %chk_t4_1
+
+chk_t4_1:
+  %m3_0f = phi i32 [ %m3_0, %c16_loop ], [ %nm3_0, %do_t4_0 ]
+  %is1_p8 = add i32 %is1_v, 8
+  %u11_1r = lshr i32 %is1_p8, 4
+  %u11_1  = call i32 @llvm.umin.i32(i32 %u11_1r, i32 2047)
+  %u11_1s = shl i32 %u11_1, 5
+  %ent1   = or i32 %u11_1s, %ky
+  %m3_1   = lshr i32 %m3_pk, 16
+  %upd1   = icmp ult i32 %ent1, %m3_1
+  br i1 %upd1, label %do_t4_1, label %c16_nx
+
+do_t4_1:
+  %sl1_a = shl i32 %tid_c, 2
+  %sl1   = add i32 %sl1_a, 386
+  %nm3_1 = call i32 @ins_top4(i32 %sl1, i32 %ent1)
+  br label %c16_nx
+
+c16_nx:
+  %m3_1f = phi i32 [ %m3_1, %chk_t4_1 ], [ %nm3_1, %do_t4_1 ]
+  %m3_1s = shl i32 %m3_1f, 16
+  %m3_nx = or i32 %m3_0f, %m3_1s
   %kyn = add i32 %ky, 1
   %mc32 = icmp ult i32 %kyn, 32
   br i1 %mc32, label %c16_loop, label %c16_red, !llvm.loop !1
 
 c16_red:
-  ; Save exact f32 raw SAD of lane's winner in @s_rval[tid], tag idx = (cb_kn << 6) | tid
+  %tid_s1 = call i32 @vbar(i32 %tid)
+  %cb_kn  = lshr i32 %cb_kin, 16
+  %cb_is  = and i32 %cb_kin, 65535
+  %cb_isf = uitofp i32 %cb_is to float
+  %cb_rn  = fmul float %cb_isf, 0x3F09621300000000
   %prw_ln = getelementptr [64 x float], ptr addrspace(3) @s_rval, i32 0, i32 %tid_s1
   store float %cb_rn, ptr addrspace(3) %prw_ln, align 4
   %k_sh6 = shl i32 %cb_kn, 6
@@ -542,7 +1282,6 @@ c16_red:
   %tid_ex = call i32 @vbar(i32 %tid_s1)
   %sb_ex = lshr i32 %tid_ex, 4
   %lt_ex = and i32 %tid_ex, 15
-  %sb512_ex = shl i32 %sb_ex, 9
   %sb_kv0_ex = shl i32 %sb_ex, 5
   %sb_kv1_ex = or i32 %sb_kv0_ex, 1
   %ppk_tag = getelementptr [128 x i32], ptr addrspace(3) @s_rkv, i32 0, i32 %sb_kv1_ex
@@ -562,38 +1301,14 @@ c16_red:
   %addx1 = call i32 @llvm.abs.i32(i32 %ddx1, i1 false)
   %far_x0 = icmp ugt i32 %addx0, 1
   %far_x1 = icmp ugt i32 %addx1, 1
-  br label %s2_loop
 
-s2_loop:
-  %ky_e = phi i32 [ 0, %c16_red ], [ %ky_en, %s2_loop ]
-  %s2_e = phi float [ 1000.0, %c16_red ], [ %s2_en, %s2_loop ]
-  %ddy_e = sub i32 %ky_e, %wky
-  %addy_e = call i32 @llvm.abs.i32(i32 %ddy_e, i1 false)
-  %far_y = icmp ugt i32 %addy_e, 1
-  %far0 = or i1 %far_x0, %far_y
-  %far1 = or i1 %far_x1, %far_y
+  %slt_b = shl i32 %tid_ex, 2
+  %slt_0 = add i32 %slt_b, 384
+  %slt_1 = add i32 %slt_b, 386
+  %s2_c0 = call float @best_s2_col(i32 %slt_0, i1 %far_x0, i32 %wky)
+  %s2_c1 = call float @best_s2_col(i32 %slt_1, i1 %far_x1, i32 %wky)
+  %s2_en = call float @llvm.minnum.f32(float %s2_c0, float %s2_c1)
 
-  %kye16 = shl i32 %ky_e, 4
-  %ce_off = add i32 %sb512_ex, %kye16
-  %ce_idx = add i32 %ce_off, %lt_ex
-  %pce = getelementptr [2048 x i32], ptr addrspace(3) @s_c2048, i32 0, i32 %ce_idx
-  %hpk_e = load i32, ptr addrspace(3) %pce, align 4
-  %ue0 = and i32 %hpk_e, 65535
-  %ue1 = lshr i32 %hpk_e, 16
-  %fe0_r = uitofp i32 %ue0 to float
-  %fe1_r = uitofp i32 %ue1 to float
-  %fe0 = fmul float %fe0_r, 0.000030517578125
-  %fe1 = fmul float %fe1_r, 0.000030517578125
-  %se0 = select i1 %far0, float %fe0, float 1000.0
-  %se1 = select i1 %far1, float %fe1, float 1000.0
-  %sm01 = call float @llvm.minnum.f32(float %se0, float %se1)
-  %s2_en = call float @llvm.minnum.f32(float %s2_e, float %sm01)
-
-  %ky_en = add i32 %ky_e, 1
-  %me32 = icmp ult i32 %ky_en, 32
-  br i1 %me32, label %s2_loop, label %s2_red, !llvm.loop !1
-
-s2_red:
   call void @reduce16_min_idx(i32 %tid_ex, float %s2_en, i32 0)
   %psb_s2 = getelementptr [128 x i32], ptr addrspace(3) @s_rkv, i32 0, i32 %sb_kv0_ex
   %sb_s2_i = load i32, ptr addrspace(3) %psb_s2, align 8
@@ -620,27 +1335,124 @@ s2_l4_pre:
   ret void
 }
 
-define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid_0) #0 {
+define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
-  call void @s1_l16(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid_0)
-  %tid = call i32 @vbar(i32 %tid_0)
+  %gx2 = shl i32 %gx, 1
+  %gy2 = shl i32 %gy, 1
+
+  ; Stillness fast-path (vp[10224] == 1 from egomo_pyr: 0 moving L16 tiles!) & Lite checkerboard half-grid ((flags & 2) != 0)
+  %pp_top = getelementptr i8, ptr addrspace(4) %tbl, i64 208
+  %vp_top = load <4 x i32>, ptr addrspace(4) %pp_top, align 16, !invariant.load !0
+  %vpsz_t = extractelement <4 x i32> %vp_top, i32 2
+  %has_st = icmp uge i32 %vpsz_t, 10240
+  br i1 %has_st, label %chk_still_bm, label %chk_lite_bm
+
+chk_still_bm:
+  %ran_cnt = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vp_top, i32 10224, i32 0, i32 0)
+  %mov_cnt = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vp_top, i32 10228, i32 0, i32 0)
+  %ran_ok = icmp eq i32 %ran_cnt, 1
+  %mov_z  = icmp eq i32 %mov_cnt, 0
+  %is_still = and i1 %ran_ok, %mov_z
+  br i1 %is_still, label %still_bm_out, label %chk_lite_bm
+
+still_bm_out:
+  %in4_st = icmp ult i32 %tid, 4
+  br i1 %in4_st, label %still_sb, label %exit
+still_sb:
+  %st_sbx = and i32 %tid, 1
+  %st_sby = lshr i32 %tid, 1
+  %st_bx = add i32 %gx2, %st_sbx
+  %st_by = add i32 %gy2, %st_sby
+  %st_byok = icmp ult i32 %st_by, 45
+  br i1 %st_byok, label %still_st, label %exit
+still_st:
+  %psmp_st = getelementptr i8, ptr addrspace(4) %tbl, i64 192
+  %vsmp_st = load <4 x i32>, ptr addrspace(4) %psmp_st, align 16, !invariant.load !0
+  %st_bi0 = mul i32 %st_by, 80
+  %st_bi = add i32 %st_bi0, %st_bx
+  %st_boff = shl i32 %st_bi, 4
+  %st_or = or i32 %st_bx, %st_by
+  %st_m3 = and i32 %st_or, 3
+  %st_keep = icmp eq i32 %st_m3, 0
+  %st_w = select i1 %st_keep, float 1.0, float 0.0
+  %st_r = select i1 %st_keep, float 0x3F947AE140000000, float 0.0
+  %st_v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, float %st_r, i32 2
+  %st_v = insertelement <4 x float> %st_v0, float %st_w, i32 3
+  call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> %st_v, <4 x i32> %vsmp_st, i32 %st_boff, i32 0, i32 0)
+  br label %exit
+
+chk_lite_bm:
+  %pc_top = getelementptr i8, ptr addrspace(4) %tbl, i64 112
+  %cn_top = load <4 x i32>, ptr addrspace(4) %pc_top, align 16, !invariant.load !0
+  %fl_top = extractelement <4 x i32> %cn_top, i32 0
+  %lt_top = and i32 %fl_top, 2
+  %is_lt_b = icmp ne i32 %lt_top, 0
+  %gxy_xr = xor i32 %gx, %gy
+  %odd_wg = and i32 %gxy_xr, 1
+  %is_odd = icmp ne i32 %odd_wg, 0
+  %sk_lite = and i1 %is_lt_b, %is_odd
+  br i1 %sk_lite, label %lite_zero_out, label %do_s1_bm
+
+lite_zero_out:
+  %tid2_l = call i32 @vbar(i32 %tid)
+  br label %s2_zero_out
+
+do_s1_bm:
+  call void @s1_l16(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %tid2_s = call i32 @vbar(i32 %tid)
+
+  ; Bit-exact Stage 2 early-exit if all 4 sub-blocks failed the L16 peak > 1.12 gate (w_out is guaranteed 0.0!)
+  %ppk_m0 = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 2
+  %ppk_m1 = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 6
+  %ppk_m2 = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 10
+  %ppk_m3 = getelementptr [16 x float], ptr addrspace(3) @s_sbmeta, i32 0, i32 14
+  %pkm0 = load float, ptr addrspace(3) %ppk_m0, align 8
+  %pkm1 = load float, ptr addrspace(3) %ppk_m1, align 8
+  %pkm2 = load float, ptr addrspace(3) %ppk_m2, align 8
+  %pkm3 = load float, ptr addrspace(3) %ppk_m3, align 8
+  %pkm01 = call float @llvm.maxnum.f32(float %pkm0, float %pkm1)
+  %pkm23 = call float @llvm.maxnum.f32(float %pkm2, float %pkm3)
+  %pkmx = call float @llvm.maxnum.f32(float %pkm01, float %pkm23)
+  %any_pk_ok = fcmp ogt float %pkmx, 0x3FF1EB8520000000
+  br i1 %any_pk_ok, label %s2_active, label %s2_zero_out
+
+s2_zero_out:
+  %tid2_z = phi i32 [ %tid2_l, %lite_zero_out ], [ %tid2_s, %do_s1_bm ]
+  %in4_z = icmp ult i32 %tid2_z, 4
+  br i1 %in4_z, label %s2_zsb, label %exit
+s2_zsb:
+  %z_sbx = and i32 %tid2_z, 1
+  %z_sby = lshr i32 %tid2_z, 1
+  %z_bx = add i32 %gx2, %z_sbx
+  %z_by = add i32 %gy2, %z_sby
+  %z_byok = icmp ult i32 %z_by, 45
+  br i1 %z_byok, label %s2_zst, label %exit
+s2_zst:
+  %psmp_z = getelementptr i8, ptr addrspace(4) %tbl, i64 192
+  %vsmp_z = load <4 x i32>, ptr addrspace(4) %psmp_z, align 16, !invariant.load !0
+  %z_bi0 = mul i32 %z_by, 80
+  %z_bi = add i32 %z_bi0, %z_bx
+  %z_boff = shl i32 %z_bi, 4
+  call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> zeroinitializer, <4 x i32> %vsmp_z, i32 %z_boff, i32 0, i32 0)
+  br label %exit
+
+s2_active:
+  %tid2 = call i32 @vbar(i32 %tid2_s)
   %pa4 = getelementptr i8, ptr addrspace(4) %tbl, i64 128
   %va4 = load <4 x i32>, ptr addrspace(4) %pa4, align 16, !invariant.load !0
   %pb4 = getelementptr i8, ptr addrspace(4) %tbl, i64 144
   %vb4 = load <4 x i32>, ptr addrspace(4) %pb4, align 16, !invariant.load !0
-  %gx2 = shl i32 %gx, 1
-  %gy2 = shl i32 %gy, 1
 
-  ; Stage 2 (L4, 480x270): Reuse @s_a16 for B4 [0..191], A4_zero [192..383], A4_tiles [384..863], fsad [960..1087]
+  ; Stage 2 (L4, 480x270): Reuse @s_lds for packed-u8 B4 [0..35], A4_zero [36..71], A4_tiles [72..191], fsad/zd [256..383]
   %gx12 = mul i32 %gx, 12
   %gy12 = mul i32 %gy, 12
-  %in36_b4 = icmp ult i32 %tid, 36
+  %in36_b4 = icmp ult i32 %tid2, 36
   br i1 %in36_b4, label %b4z_dw, label %ld_a4_tiles
 b4z_dw:
-  %bm3 = mul i32 %tid, 21846
+  %bm3 = mul i32 %tid2, 21846
   %r12 = lshr i32 %bm3, 16
   %r12_3 = mul i32 %r12, 3
-  %dw3 = sub i32 %tid, %r12_3
+  %dw3 = sub i32 %tid2, %r12_3
   %c12_0 = shl i32 %dw3, 2
   %xb4 = add i32 %gx12, %c12_0
   %yb4 = add i32 %gy12, %r12
@@ -648,69 +1460,17 @@ b4z_dw:
   %row4_b = mul i32 %yb4_c, 480
   %off4_b = add i32 %row4_b, %xb4
   %dwb = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vb4, i32 %off4_b, i32 0, i32 0)
-  %b4_row = mul i32 %r12, 13
-  %b4_i0 = add i32 %b4_row, %c12_0
-  %b4_i1 = add i32 %b4_i0, 1
-  %b4_i2 = add i32 %b4_i0, 2
-  %b4_i3 = add i32 %b4_i0, 3
-
-  %ub0 = and i32 %dwb, 255
-  %dwb1 = lshr i32 %dwb, 8
-  %ub1 = and i32 %dwb1, 255
-  %dwb2 = lshr i32 %dwb, 16
-  %ub2 = and i32 %dwb2, 255
-  %ub3 = lshr i32 %dwb, 24
-  %fb0_r = uitofp i32 %ub0 to float
-  %fb1_r = uitofp i32 %ub1 to float
-  %fb2_r = uitofp i32 %ub2 to float
-  %fb3_r = uitofp i32 %ub3 to float
-  %fb0 = fmul float %fb0_r, 0x3F70101020000000
-  %fb1 = fmul float %fb1_r, 0x3F70101020000000
-  %fb2 = fmul float %fb2_r, 0x3F70101020000000
-  %fb3 = fmul float %fb3_r, 0x3F70101020000000
-
-  %pb4_0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %b4_i0
-  %pb4_1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %b4_i1
-  %pb4_2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %b4_i2
-  %pb4_3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %b4_i3
-  store float %fb0, ptr addrspace(3) %pb4_0, align 4
-  store float %fb1, ptr addrspace(3) %pb4_1, align 4
-  store float %fb2, ptr addrspace(3) %pb4_2, align 4
-  store float %fb3, ptr addrspace(3) %pb4_3, align 4
-
   %dwz = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va4, i32 %off4_b, i32 0, i32 0)
-  %uz0 = and i32 %dwz, 255
-  %dwz1 = lshr i32 %dwz, 8
-  %uz1 = and i32 %dwz1, 255
-  %dwz2 = lshr i32 %dwz, 16
-  %uz2 = and i32 %dwz2, 255
-  %uz3 = lshr i32 %dwz, 24
-  %fz0_r = uitofp i32 %uz0 to float
-  %fz1_r = uitofp i32 %uz1 to float
-  %fz2_r = uitofp i32 %uz2 to float
-  %fz3_r = uitofp i32 %uz3 to float
-  %fz0 = fmul float %fz0_r, 0x3F70101020000000
-  %fz1 = fmul float %fz1_r, 0x3F70101020000000
-  %fz2 = fmul float %fz2_r, 0x3F70101020000000
-  %fz3 = fmul float %fz3_r, 0x3F70101020000000
-
-  %z4_i0 = add i32 %b4_i0, 192
-  %z4_i1 = add i32 %z4_i0, 1
-  %z4_i2 = add i32 %z4_i0, 2
-  %z4_i3 = add i32 %z4_i0, 3
-  %pz4_0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %z4_i0
-  %pz4_1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %z4_i1
-  %pz4_2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %z4_i2
-  %pz4_3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %z4_i3
-  store float %fz0, ptr addrspace(3) %pz4_0, align 4
-  store float %fz1, ptr addrspace(3) %pz4_1, align 4
-  store float %fz2, ptr addrspace(3) %pz4_2, align 4
-  store float %fz3, ptr addrspace(3) %pz4_3, align 4
+  %pb4_w = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %tid2
+  %z4_wi = add i32 %tid2, 36
+  %pz4_w = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %z4_wi
+  store i32 %dwb, ptr addrspace(3) %pb4_w, align 4
+  store i32 %dwz, ptr addrspace(3) %pz4_w, align 4
   br label %ld_a4_tiles
 
 ld_a4_tiles:
-  %sb_t = lshr i32 %tid, 4
-  %lt_t = and i32 %tid, 15
+  %sb_t = lshr i32 %tid2, 4
+  %lt_t = and i32 %tid2, 15
   %sbx_t = and i32 %sb_t, 1
   %sby_t = lshr i32 %sb_t, 1
   %bx_t = add i32 %gx2, %sbx_t
@@ -729,8 +1489,8 @@ ld_a4_tiles:
   %ax4_m2 = add i32 %ax4_base, -2
   %ay4_base = add i32 %by6, %vy0
   %ay4_m2 = add i32 %ay4_base, -2
-  %sb120_0 = mul i32 %sb_t, 120
-  %sb120 = add i32 %sb120_0, 384
+  %sb30_0 = mul i32 %sb_t, 30
+  %sb30 = add i32 %sb30_0, 72
   br label %a4t_loop
 
 a4t_loop:
@@ -747,10 +1507,6 @@ a4t_do:
   %ya0 = add i32 %ay4_m2, %tr10
   %ya_c0 = call i32 @llvm.smax.i32(i32 %ya0, i32 0)
   %ya_c = call i32 @llvm.smin.i32(i32 %ya_c0, i32 269)
-  %tr_off = mul i32 %tr10, 12
-  %t_off0 = add i32 %sb120, %tr_off
-  %t_i0 = add i32 %t_off0, %tc4
-
   %xa_in0 = icmp sge i32 %xa0, 0
   %xa_in1 = icmp sle i32 %xa0, 476
   %xa_fast = and i1 %xa_in0, %xa_in1
@@ -763,63 +1519,34 @@ a4_fast4:
   %rm4 = and i32 %o4_0, 3
   %dw4_0 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va4, i32 %al4_0, i32 0, i32 0)
   %is_al4 = icmp eq i32 %rm4, 0
-  br i1 %is_al4, label %a4_unpk4, label %a4_ld_hi
+  br i1 %is_al4, label %a4_st, label %a4_ld_hi
 a4_ld_hi:
   %al4_1 = add i32 %al4_0, 4
   %dw4_1 = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %va4, i32 %al4_1, i32 0, i32 0)
-  %s4_lo = shl i32 %rm4, 3
-  %s4_hi = sub i32 32, %s4_lo
-  %p4_lo = lshr i32 %dw4_0, %s4_lo
-  %p4_hi = shl i32 %dw4_1, %s4_hi
-  %dw4_m = or i32 %p4_lo, %p4_hi
-  br label %a4_unpk4
-a4_unpk4:
-  %dw4 = phi i32 [ %dw4_0, %a4_fast4 ], [ %dw4_m, %a4_ld_hi ]
-  %u4_0 = and i32 %dw4, 255
-  %d4_s1 = lshr i32 %dw4, 8
-  %u4_1 = and i32 %d4_s1, 255
-  %d4_s2 = lshr i32 %dw4, 16
-  %u4_2 = and i32 %d4_s2, 255
-  %u4_3 = lshr i32 %dw4, 24
-  %f4_0r = uitofp i32 %u4_0 to float
-  %f4_1r = uitofp i32 %u4_1 to float
-  %f4_2r = uitofp i32 %u4_2 to float
-  %f4_3r = uitofp i32 %u4_3 to float
-  %f4_0 = fmul float %f4_0r, 0x3F70101020000000
-  %f4_1 = fmul float %f4_1r, 0x3F70101020000000
-  %f4_2 = fmul float %f4_2r, 0x3F70101020000000
-  %f4_3 = fmul float %f4_3r, 0x3F70101020000000
-  br label %a4_st4
+  %dw4_m = call i32 @llvm.amdgcn.alignbyte(i32 %dw4_1, i32 %dw4_0, i32 %rm4)
+  br label %a4_st
 
 a4_clamp4:
   %xa1 = add i32 %xa0, 1
   %xa2 = add i32 %xa0, 2
   %xa3 = add i32 %xa0, 3
-  %fa_0 = call float @ld_u8_via_i32(<4 x i32> %va4, i32 %xa0, i32 %ya_c, i32 480, i32 269, i32 479)
-  %fa_1 = call float @ld_u8_via_i32(<4 x i32> %va4, i32 %xa1, i32 %ya_c, i32 480, i32 269, i32 479)
-  %fa_2 = call float @ld_u8_via_i32(<4 x i32> %va4, i32 %xa2, i32 %ya_c, i32 480, i32 269, i32 479)
-  %fa_3 = call float @ld_u8_via_i32(<4 x i32> %va4, i32 %xa3, i32 %ya_c, i32 480, i32 269, i32 479)
-  br label %a4_st4
+  %ua_0 = call i32 @ld_u8_i32(<4 x i32> %va4, i32 %xa0, i32 %ya_c, i32 480, i32 269, i32 479)
+  %ua_1 = call i32 @ld_u8_i32(<4 x i32> %va4, i32 %xa1, i32 %ya_c, i32 480, i32 269, i32 479)
+  %ua_2 = call i32 @ld_u8_i32(<4 x i32> %va4, i32 %xa2, i32 %ya_c, i32 480, i32 269, i32 479)
+  %ua_3 = call i32 @ld_u8_i32(<4 x i32> %va4, i32 %xa3, i32 %ya_c, i32 480, i32 269, i32 479)
+  %ua_1s = shl i32 %ua_1, 8
+  %ua_2s = shl i32 %ua_2, 16
+  %ua_3s = shl i32 %ua_3, 24
+  %ua_01 = or i32 %ua_0, %ua_1s
+  %ua_23 = or i32 %ua_2s, %ua_3s
+  %dw4_c = or i32 %ua_01, %ua_23
+  br label %a4_st
 
-a4_st4:
-  %av4_0 = phi float [ %f4_0, %a4_unpk4 ], [ %fa_0, %a4_clamp4 ]
-  %av4_1 = phi float [ %f4_1, %a4_unpk4 ], [ %fa_1, %a4_clamp4 ]
-  %av4_2 = phi float [ %f4_2, %a4_unpk4 ], [ %fa_2, %a4_clamp4 ]
-  %av4_3 = phi float [ %f4_3, %a4_unpk4 ], [ %fa_3, %a4_clamp4 ]
-  %pa4_0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %t_i0
-  %t_i1 = add i32 %t_i0, 1
-  %pa4_1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %t_i1
-  store float %av4_0, ptr addrspace(3) %pa4_0, align 4
-  store float %av4_1, ptr addrspace(3) %pa4_1, align 4
-  %in_col10 = icmp ult i32 %gc3, 2
-  br i1 %in_col10, label %a4_st23, label %a4t_nx
-a4_st23:
-  %t_i2 = add i32 %t_i0, 2
-  %t_i3 = add i32 %t_i0, 3
-  %pa4_2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %t_i2
-  %pa4_3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %t_i3
-  store float %av4_2, ptr addrspace(3) %pa4_2, align 4
-  store float %av4_3, ptr addrspace(3) %pa4_3, align 4
+a4_st:
+  %dw4 = phi i32 [ %dw4_0, %a4_fast4 ], [ %dw4_m, %a4_ld_hi ], [ %dw4_c, %a4_clamp4 ]
+  %t_wi = add i32 %sb30, %gi4
+  %pa4_w = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %t_wi
+  store i32 %dw4, ptr addrspace(3) %pa4_w, align 4
   br label %a4t_nx
 a4t_nx:
   %gi4n = add i32 %gi4, 16
@@ -831,7 +1558,7 @@ a4t_sync:
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
 
-  %tid_tz = call i32 @vbar(i32 %tid)
+  %tid_tz = call i32 @vbar(i32 %tid2)
   %lt_f = and i32 %tid_tz, 15
   %sb_f = lshr i32 %tid_tz, 4
   %sbx_f = and i32 %sb_f, 1
@@ -853,13 +1580,10 @@ tz_do:
   %c6 = sub i32 %tzi, %r6_6
   %br = add i32 %sby6, %r6
   %bc = add i32 %sbx6, %c6
-  %br13 = mul i32 %br, 13
-  %bi0 = add i32 %br13, %bc
-  %zi0 = add i32 %bi0, 192
-  %pb_c = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %bi0
-  %pz_c = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %zi0
-  %vb_c = load float, ptr addrspace(3) %pb_c, align 4
-  %vz_c = load float, ptr addrspace(3) %pz_c, align 4
+  %br12 = mul i32 %br, 12
+  %bi0 = add i32 %br12, %bc
+  %vb_c = call float @ld_lds_u8f(i32 0, i32 %bi0)
+  %vz_c = call float @ld_lds_u8f(i32 36, i32 %bi0)
   %dz0 = fsub float %vz_c, %vb_c
   %adz0 = call float @llvm.fabs.f32(float %dz0)
   %zd_1 = fadd float %zd_acc, %adz0
@@ -867,17 +1591,15 @@ tz_do:
   %has_gx = icmp ult i32 %c6, 5
   %bi_rx = select i1 %has_gx, i32 1, i32 0
   %bi_r = add i32 %bi0, %bi_rx
-  %pb_r = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %bi_r
-  %vb_r = load float, ptr addrspace(3) %pb_r, align 4
+  %vb_r = call float @ld_lds_u8f(i32 0, i32 %bi_r)
   %dgx = fsub float %vb_r, %vb_c
   %agx = call float @llvm.fabs.f32(float %dgx)
   %agxs = select i1 %has_gx, float %agx, float 0.0
 
   %has_gy = icmp ult i32 %r6, 5
-  %bi_dy = select i1 %has_gy, i32 13, i32 0
+  %bi_dy = select i1 %has_gy, i32 12, i32 0
   %bi_d = add i32 %bi0, %bi_dy
-  %pb_d = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %bi_d
-  %vb_d = load float, ptr addrspace(3) %pb_d, align 4
+  %vb_d = call float @ld_lds_u8f(i32 0, i32 %bi_d)
   %dgy = fsub float %vb_d, %vb_c
   %agy = call float @llvm.fabs.f32(float %dgy)
   %agys = select i1 %has_gy, float %agy, float 0.0
@@ -895,10 +1617,11 @@ tz_next:
 
 f4_eval:
   %prv16 = getelementptr [64 x float], ptr addrspace(3) @s_rval, i32 0, i32 %tid_tz
-  %fzi_0 = add i32 %tid_tz, 960
-  %pfz = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %fzi_0
+  %fzi_0 = add i32 %tid_tz, 256
+  %pfz = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %fzi_0
   store float %tex_accn, ptr addrspace(3) %prv16, align 4
-  store float %zd_accn, ptr addrspace(3) %pfz, align 4
+  %zd_b0 = bitcast float %zd_accn to i32
+  store i32 %zd_b0, ptr addrspace(3) %pfz, align 4
   fence syncscope("workgroup") release
   call void @llvm.amdgcn.s.barrier()
   fence syncscope("workgroup") acquire
@@ -915,9 +1638,9 @@ tz_r4:
   %oz4 = add i32 %fzi_0, 4
   %oz8 = add i32 %fzi_0, 8
   %oz12 = add i32 %fzi_0, 12
-  %pz4 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %oz4
-  %pz8 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %oz8
-  %pz12 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %oz12
+  %pz4 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %oz4
+  %pz8 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %oz8
+  %pz12 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %oz12
   %tv0 = load float, ptr addrspace(3) %prv16, align 4
   %tv1 = load float, ptr addrspace(3) %pt4, align 4
   %tv2 = load float, ptr addrspace(3) %pt8, align 4
@@ -926,14 +1649,19 @@ tz_r4:
   %tv23 = fadd float %tv2, %tv3
   %tvs4 = fadd float %tv01, %tv23
   store float %tvs4, ptr addrspace(3) %prv16, align 4
-  %zv0 = load float, ptr addrspace(3) %pfz, align 4
-  %zv1 = load float, ptr addrspace(3) %pz4, align 4
-  %zv2 = load float, ptr addrspace(3) %pz8, align 4
-  %zv3 = load float, ptr addrspace(3) %pz12, align 4
+  %zv0_i = load i32, ptr addrspace(3) %pfz, align 4
+  %zv1_i = load i32, ptr addrspace(3) %pz4, align 4
+  %zv2_i = load i32, ptr addrspace(3) %pz8, align 4
+  %zv3_i = load i32, ptr addrspace(3) %pz12, align 4
+  %zv0 = bitcast i32 %zv0_i to float
+  %zv1 = bitcast i32 %zv1_i to float
+  %zv2 = bitcast i32 %zv2_i to float
+  %zv3 = bitcast i32 %zv3_i to float
   %zv01 = fadd float %zv0, %zv1
   %zv23 = fadd float %zv2, %zv3
   %zvs4 = fadd float %zv01, %zv23
-  store float %zvs4, ptr addrspace(3) %pfz, align 4
+  %zvs4_i = bitcast float %zvs4 to i32
+  store i32 %zvs4_i, ptr addrspace(3) %pfz, align 4
   br label %tz_r4_sync
 tz_r4_sync:
   fence syncscope("workgroup") release
@@ -963,13 +1691,17 @@ save_meta:
   %uz1_i = add i32 %fzi_0, 1
   %uz2_i = add i32 %fzi_0, 2
   %uz3_i = add i32 %fzi_0, 3
-  %qz1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %uz1_i
-  %qz2 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %uz2_i
-  %qz3 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %uz3_i
-  %zx0 = load float, ptr addrspace(3) %pfz, align 4
-  %zx1 = load float, ptr addrspace(3) %qz1, align 4
-  %zx2 = load float, ptr addrspace(3) %qz2, align 4
-  %zx3 = load float, ptr addrspace(3) %qz3, align 4
+  %qz1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %uz1_i
+  %qz2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %uz2_i
+  %qz3 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %uz3_i
+  %zx0_i = load i32, ptr addrspace(3) %pfz, align 4
+  %zx1_i = load i32, ptr addrspace(3) %qz1, align 4
+  %zx2_i = load i32, ptr addrspace(3) %qz2, align 4
+  %zx3_i = load i32, ptr addrspace(3) %qz3, align 4
+  %zx0 = bitcast i32 %zx0_i to float
+  %zx1 = bitcast i32 %zx1_i to float
+  %zx2 = bitcast i32 %zx2_i to float
+  %zx3 = bitcast i32 %zx3_i to float
   %zx01 = fadd float %zx0, %zx1
   %zx23 = fadd float %zx2, %zx3
   %zd_raw = fadd float %zx01, %zx23
@@ -989,12 +1721,12 @@ f25_sync0:
   %lt_25 = and i32 %tid_25, 15
   %sbx_25 = and i32 %sb_25, 1
   %sby_25 = lshr i32 %sb_25, 1
-  %sbx6_25 = mul i32 %sbx_25, 6
   %sby6_25 = mul i32 %sby_25, 6
-  %sb120_a = mul i32 %sb_25, 120
-  %sb120_25 = add i32 %sb120_a, 384
+  %sb30_a = mul i32 %sb_25, 30
+  %sb30_25 = add i32 %sb30_a, 72
   %sb32_a = shl i32 %sb_25, 5
-  %sb32 = add i32 %sb32_a, 960
+  %sb32 = add i32 %sb32_a, 256
+  %is_sbx1 = icmp ne i32 %sbx_25, 0
   br label %f25_loop
 
 f25_loop:
@@ -1008,50 +1740,60 @@ f25_do:
   %fyi = lshr i32 %fmul5, 16
   %fyi5 = mul i32 %fyi, 5
   %fxi = sub i32 %fi, %fyi5
+  %wi_a = lshr i32 %fxi, 2
+  %wi_b = add i32 %wi_a, 1
+  %wi_c0 = add i32 %wi_a, 2
+  %wi_c = call i32 @llvm.umin.i32(i32 %wi_c0, i32 2)
   br label %f6_row
 
 f6_row:
-  %f36 = phi i32 [ 0, %f25_do ], [ %f36n, %f6_row ]
-  %fs_acc = phi float [ 0.0, %f25_do ], [ %fs_accn, %f6_row ]
-  %f36m = mul i32 %f36, 10923
-  %ry = lshr i32 %f36m, 16
-  %ry6 = mul i32 %ry, 6
-  %rx = sub i32 %f36, %ry6
+  %ry = phi i32 [ 0, %f25_do ], [ %ryn, %f6_row ]
+  %fs_acc = phi i32 [ 0, %f25_do ], [ %fs_accn, %f6_row ]
   %ar = add i32 %fyi, %ry
-  %ar12 = mul i32 %ar, 12
-  %ai_base = add i32 %sb120_25, %ar12
-  %ai0 = add i32 %ai_base, %fxi
-  %ai_x = add i32 %ai0, %rx
-  %br_f = add i32 %sby6_25, %ry
-  %br_f13 = mul i32 %br_f, 13
-  %bi_f0 = add i32 %br_f13, %sbx6_25
-  %bi_fx = add i32 %bi_f0, %rx
+  %ar3 = mul i32 %ar, 3
+  %ar_base = add i32 %sb30_25, %ar3
+  %ai_0 = add i32 %ar_base, %wi_a
+  %ai_1 = add i32 %ar_base, %wi_b
+  %ai_2 = add i32 %ar_base, %wi_c
+  %pa0 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %ai_0
+  %pa1 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %ai_1
+  %pa2 = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %ai_2
+  %aw0 = load i32, ptr addrspace(3) %pa0, align 4
+  %aw1 = load i32, ptr addrspace(3) %pa1, align 4
+  %aw2 = load i32, ptr addrspace(3) %pa2, align 4
+  %a_lo4 = call i32 @llvm.amdgcn.alignbyte(i32 %aw1, i32 %aw0, i32 %fxi)
+  %a_hi4 = call i32 @llvm.amdgcn.alignbyte(i32 %aw2, i32 %aw1, i32 %fxi)
+  %a_hi2 = and i32 %a_hi4, 65535
 
-  %pa0 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ai_x
-  %ai1 = add i32 %ai_x, 1
-  %pa1 = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %ai1
-  %av0 = load float, ptr addrspace(3) %pa0, align 4
-  %av1 = load float, ptr addrspace(3) %pa1, align 4
-  %pb0f = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %bi_fx
-  %bi_f1 = add i32 %bi_fx, 1
-  %pb1f = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %bi_f1
-  %bv0 = load float, ptr addrspace(3) %pb0f, align 4
-  %bv1 = load float, ptr addrspace(3) %pb1f, align 4
-  %fd0 = fsub float %av0, %bv0
-  %fa0 = call float @llvm.fabs.f32(float %fd0)
-  %fd1 = fsub float %av1, %bv1
-  %fa1 = call float @llvm.fabs.f32(float %fd1)
-  %fs01 = fadd float %fa0, %fa1
-  %fs_accn = fadd float %fs_acc, %fs01
-  %f36n = add i32 %f36, 2
-  %mry = icmp ult i32 %f36n, 36
+  %br_f = add i32 %sby6_25, %ry
+  %br_f3 = mul i32 %br_f, 3
+  %bi_1 = add i32 %br_f3, 1
+  %bi_2 = add i32 %br_f3, 2
+  %pb0f = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %br_f3
+  %pb1f = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %bi_1
+  %pb2f = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %bi_2
+  %bw0 = load i32, ptr addrspace(3) %pb0f, align 4
+  %bw1 = load i32, ptr addrspace(3) %pb1f, align 4
+  %bw2 = load i32, ptr addrspace(3) %pb2f, align 4
+  %b1_lo4 = call i32 @llvm.amdgcn.alignbyte(i32 %bw2, i32 %bw1, i32 2)
+  %b0_hi2 = and i32 %bw1, 65535
+  %b1_hi2 = lshr i32 %bw2, 16
+  %b_lo4 = select i1 %is_sbx1, i32 %b1_lo4, i32 %bw0
+  %b_hi2 = select i1 %is_sbx1, i32 %b1_hi2, i32 %b0_hi2
+
+  %sad_lo = call i32 @llvm.amdgcn.sad.u8(i32 %a_lo4, i32 %b_lo4, i32 %fs_acc)
+  %fs_accn = call i32 @llvm.amdgcn.sad.u8(i32 %a_hi2, i32 %b_hi2, i32 %sad_lo)
+  %ryn = add i32 %ry, 1
+  %mry = icmp ult i32 %ryn, 6
   br i1 %mry, label %f6_row, label %f6_done, !llvm.loop !1
 
 f6_done:
-  %fs_nrm = fmul float %fs_accn, 0x3F9C71C720000000
+  %fs_f = uitofp i32 %fs_accn to float
+  %fs_nrm = fmul float %fs_f, 0x3F1C8E5580000000
   %fs_idx = add i32 %sb32, %fi
-  %pfsad = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %fs_idx
-  store float %fs_nrm, ptr addrspace(3) %pfsad, align 4
+  %pfsad = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %fs_idx
+  %fs_bits = bitcast float %fs_nrm to i32
+  store i32 %fs_bits, ptr addrspace(3) %pfsad, align 4
   %wf = fcmp olt float %fs_nrm, %fb_s
   %fb_s1 = select i1 %wf, float %fs_nrm, float %fb_s
   %fb_k1 = select i1 %wf, i32 %fi, i32 %fb_k
@@ -1085,7 +1827,7 @@ emit_do:
   %esb_kv0 = shl i32 %tid_em, 5
   %esb_kv1 = or i32 %esb_kv0, 1
   %esb32_0 = shl i32 %tid_em, 5
-  %esb32 = add i32 %esb32_0, 960
+  %esb32 = add i32 %esb32_0, 256
   %esb4 = shl i32 %tid_em, 2
   %p_fbs = getelementptr [128 x i32], ptr addrspace(3) @s_rkv, i32 0, i32 %esb_kv0
   %p_fbk = getelementptr [128 x i32], ptr addrspace(3) @s_rkv, i32 0, i32 %esb_kv1
@@ -1130,14 +1872,18 @@ emit_do:
   %k_xr = add i32 %k_c, %xr_d
   %k_yl = add i32 %k_c, %yl_d
   %k_yr = add i32 %k_c, %yr_d
-  %pxl = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %k_xl
-  %pxr = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %k_xr
-  %pyl = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %k_yl
-  %pyr = getelementptr [1440 x float], ptr addrspace(3) @s_a16, i32 0, i32 %k_yr
-  %sxl = load float, ptr addrspace(3) %pxl, align 4
-  %sxr = load float, ptr addrspace(3) %pxr, align 4
-  %syl = load float, ptr addrspace(3) %pyl, align 4
-  %syr = load float, ptr addrspace(3) %pyr, align 4
+  %pxl = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %k_xl
+  %pxr = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %k_xr
+  %pyl = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %k_yl
+  %pyr = getelementptr [640 x i32], ptr addrspace(3) @s_lds, i32 0, i32 %k_yr
+  %sxl_i = load i32, ptr addrspace(3) %pxl, align 4
+  %sxr_i = load i32, ptr addrspace(3) %pxr, align 4
+  %syl_i = load i32, ptr addrspace(3) %pyl, align 4
+  %syr_i = load i32, ptr addrspace(3) %pyr, align 4
+  %sxl = bitcast i32 %sxl_i to float
+  %sxr = bitcast i32 %sxr_i to float
+  %syl = bitcast i32 %syl_i to float
+  %syr = bitcast i32 %syr_i to float
   %subx0 = call float @para1d(float %sxl, float %fbsn, float %sxr)
   %suby0 = call float @para1d(float %syl, float %fbsn, float %syr)
   %subx = select i1 %inx_p, float %subx0, float 0.0
@@ -1175,7 +1921,8 @@ emit_do:
   %psmp = getelementptr i8, ptr addrspace(4) %tbl, i64 192
   %vsmp = load <4 x i32>, ptr addrspace(4) %psmp, align 16, !invariant.load !0
   %zr = extractelement <4 x i32> %cn, i32 0
-  %rev = icmp ne i32 %zr, 0
+  %zrb = and i32 %zr, 1
+  %rev = icmp ne i32 %zrb, 0
   %px24 = mul i32 %ex_bx, 24
   %py24 = mul i32 %ex_by, 24
   %zpx0 = add i32 %px24, 6

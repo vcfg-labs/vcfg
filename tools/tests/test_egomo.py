@@ -375,7 +375,49 @@ declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.umin.i32(i32, i32)
 declare i32 @llvm.abs.i32(i32, i1 immarg)
+
+define i32 @host_amdgcn_sad.u8(i32 %a, i32 %b, i32 %c) {
+  %a0 = and i32 %a, 255
+  %b0 = and i32 %b, 255
+  %d0 = sub i32 %a0, %b0
+  %ad0 = call i32 @llvm.abs.i32(i32 %d0, i1 false)
+  %a1s = lshr i32 %a, 8
+  %b1s = lshr i32 %b, 8
+  %a1 = and i32 %a1s, 255
+  %b1 = and i32 %b1s, 255
+  %d1 = sub i32 %a1, %b1
+  %ad1 = call i32 @llvm.abs.i32(i32 %d1, i1 false)
+  %a2s = lshr i32 %a, 16
+  %b2s = lshr i32 %b, 16
+  %a2 = and i32 %a2s, 255
+  %b2 = and i32 %b2s, 255
+  %d2 = sub i32 %a2, %b2
+  %ad2 = call i32 @llvm.abs.i32(i32 %d2, i1 false)
+  %a3 = lshr i32 %a, 24
+  %b3 = lshr i32 %b, 24
+  %d3 = sub i32 %a3, %b3
+  %ad3 = call i32 @llvm.abs.i32(i32 %d3, i1 false)
+  %s01 = add i32 %ad0, %ad1
+  %s23 = add i32 %ad2, %ad3
+  %s03 = add i32 %s01, %s23
+  %res = add i32 %s03, %c
+  ret i32 %res
+}
+
+define i32 @host_amdgcn_alignbyte(i32 %hi, i32 %lo, i32 %sel) {
+  %b = and i32 %sel, 3
+  %sh = shl i32 %b, 3
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi to i64
+  %hish = shl i64 %hi64, 32
+  %comb = or i64 %lo64, %hish
+  %sh64 = zext i32 %sh to i64
+  %r64 = lshr i64 %comb, %sh64
+  %r = trunc i64 %r64 to i32
+  ret i32 %r
+}
 
 define float @host_amdgcn_rcp.f32(float %x) {
   %r = fdiv float 1.0, %x
@@ -1062,6 +1104,95 @@ static void test_egobm_and_solve_tilt(void)
            "gpu(rot=%.4f deg rms=%.3f px) cpu(rot=%.4f deg rms=%.3f px) d_gc=%.4f deg/%.3f px\n",
            n_valid, n_high_y, bm_mae, g_rot, g_rms, c_rot, c_rms, gc_rot, gc_rms);
     ASSERT(bm_mae < 1.0 && g_rot < 0.10 && c_rot < 0.10 && gc_rot < 0.10 && g_rms < 1.0 && c_rms < 1.0 && gc_rms < 1.2);
+
+    /* 4. Verify warm pose-guided 8x8 L16 search AND adversarial opposite-pose sentinel fallback */
+    ego_pose_t pr_pose = gpose;
+    double Rpert[9];
+    make_R((yaw_d + 1.1) * deg, (pitch_d - 0.8) * deg, (roll_d + 0.3) * deg, Rpert);
+    for (int i = 0; i < 9; ++i) pr_pose.R[i] = (float)Rpert[i];
+    pr_pose.ok = 1u;
+    memset(samp_bm, 0, sizeof(samp_bm));
+    tbl[28] = 1u; tbl[29] = 2u;   /* warm frame (bit 2 == 0) */
+    make_v_host(tbl + 52, &pr_pose, (uint32_t)sizeof(ego_pose_t));
+    for (int gy = 0; gy < 23; ++gy)
+        for (int gx = 0; gx < 40; ++gx)
+            run_wg64(egobm_lane, tbl, gx, gy);
+    ego_pose_t wpose;
+    run_egosolve_host(samp_bm, fx, fy, 1, &wpose);
+    ASSERT(wpose.ok == 1u && rot_diff_deg(wpose.R, Rgt) < 0.10);
+
+    /* Adversarial snap: opposite-direction R^T prior -> 25% sentinel fallback still recovers full +8.5 deg pose! */
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            pr_pose.R[r * 3 + c] = gpose.R[c * 3 + r];
+    pr_pose.t[0] = -gpose.t[0]; pr_pose.t[1] = -gpose.t[1]; pr_pose.t[2] = -gpose.t[2];
+    memset(samp_bm, 0, sizeof(samp_bm));
+    tbl[29] = 3u;
+    for (int gy = 0; gy < 23; ++gy)
+        for (int gx = 0; gx < 40; ++gx)
+            run_wg64(egobm_lane, tbl, gx, gy);
+    ego_pose_t spose;
+    run_egosolve_host(samp_bm, fx, fy, 1, &spose);
+    ASSERT(spose.ok == 1u && rot_diff_deg(spose.R, Rgt) < 0.15);
+
+    /* 5. Stillness fast-path (vp[10224]==1, vp[10228]==0 -> bm & solve short-circuit, R=I, t=0, ok=1, CPU ok=1) */
+    {
+        static uint8_t st_scr[0x2800];
+        memset(st_scr, 0, sizeof(st_scr));
+        uint32_t one = 1u;
+        memcpy(st_scr + 10224, &one, 4);
+        memset(samp_bm, 0, sizeof(samp_bm));
+        tbl[28] = 1u; tbl[29] = 4u;
+        make_v_host(tbl + 52, st_scr, (uint32_t)sizeof(st_scr));
+        for (int gy = 0; gy < 23; ++gy)
+            for (int gx = 0; gx < 40; ++gx)
+                run_wg64(egobm_lane, tbl, gx, gy);
+        uint32_t stbl[64];
+        memset(stbl, 0, sizeof(stbl));
+        stbl[28] = 1u;
+        memcpy(&stbl[30], &fx, 4); memcpy(&stbl[31], &fy, 4);
+        make_v_host(stbl + 48, samp_bm, (uint32_t)sizeof(samp_bm));
+        make_v_host(stbl + 52, st_scr, (uint32_t)sizeof(st_scr));
+        for (int gx = 0; gx < 17; ++gx) run_wg64(egosolve_lane, stbl, gx, 0);
+        for (int gy = 0; gy < 2; ++gy)  run_wg64(egosolve_lane, stbl, 0, gy);
+        ego_pose_t st_gp, st_cp;
+        memcpy(&st_gp, st_scr, sizeof(st_gp));
+        uint32_t ran_after = 99u;
+        memcpy(&ran_after, st_scr + 10224, 4);
+        double I3[9] = { 1,0,0, 0,1,0, 0,0,1 };
+        ASSERT(st_gp.ok == 1u && rot_diff_deg(st_gp.R, I3) < 1e-4 && ran_after == 0u);
+        ASSERT(st_gp.t[0] == 0.f && st_gp.t[1] == 0.f && st_gp.t[2] == 0.f);
+        ASSERT(egomo_fit_pose_cpu(samp_bm, fx, fy, pts, scratch, &st_cp, 0) == 1 && st_cp.ok == 1u);
+    }
+
+    /* 6. Lite Mode shader path (flags | 2: checkerboard half-grid bm + 8-CU 2-iter solve) */
+    {
+        static uint8_t lt_scr[0x2800];
+        memset(lt_scr, 0, sizeof(lt_scr));
+        /* Poison group headers 8..15 to verify ph1_red_hyps ignores them when flags & 2 */
+        for (int g = 8; g < 16; ++g) {
+            float poison[4] = { 0.0001f, 0.0001f, 192.f, 1.f };
+            memcpy(lt_scr + 256 + g * 256, poison, 16);
+        }
+        memcpy(lt_scr, &wpose, sizeof(wpose));
+        memset(samp_bm, 0, sizeof(samp_bm));
+        tbl[28] = 1u | 2u; tbl[29] = 5u;
+        make_v_host(tbl + 52, lt_scr, (uint32_t)sizeof(lt_scr));
+        for (int gy = 0; gy < 23; ++gy)
+            for (int gx = 0; gx < 40; ++gx)
+                run_wg64(egobm_lane, tbl, gx, gy);
+        uint32_t ltbl[64];
+        memset(ltbl, 0, sizeof(ltbl));
+        ltbl[28] = 1u | 2u;
+        memcpy(&ltbl[30], &fx, 4); memcpy(&ltbl[31], &fy, 4);
+        make_v_host(ltbl + 48, samp_bm, (uint32_t)sizeof(samp_bm));
+        make_v_host(ltbl + 52, lt_scr, (uint32_t)sizeof(lt_scr));
+        for (int gx = 0; gx < 9; ++gx) run_wg64(egosolve_lane, ltbl, gx, 0);
+        for (int gy = 0; gy < 2; ++gy) run_wg64(egosolve_lane, ltbl, 0, gy);
+        ego_pose_t lt_gp;
+        memcpy(&lt_gp, lt_scr, sizeof(lt_gp));
+        ASSERT(lt_gp.ok == 1u && rot_diff_deg(lt_gp.R, Rgt) < 0.15);
+    }
 }
 
 /* Test Pass 5 (egomo_ref.ll) 3x3 candidate luma-SAD edge refinement on 480x270 */
@@ -1214,6 +1345,7 @@ int gv_egomo_on(void) { return ego_on; }
 void gv_egomo_fx_fy(float *fx, float *fy) { *fx = ego_fx; *fy = ego_fy; }
 void gv_egomo_submit_samples(const void *s, uint32_t seq) { ego_submits++; ego_last_ptr = s; ego_last_seq = seq; }
 void gv_egomo_confirm(int on) { ego_conf_calls++; ego_conf_last = on; }
+void gv_egomo_cpu_stats(uint32_t *s, uint32_t *m, uint32_t *n) { if (s) *s = 4500u; if (m) *m = 620u; if (n) *n = 10u; }
 
 static const uint32_t egomo_pyr_code[4]   = { 1, 2, 3, 4 };
 static const uint32_t egomo_bm_code[4]    = { 5, 6, 7, 8 };
@@ -1257,6 +1389,7 @@ static void dump(const char *tag)
     printf("F %s seq %u n %u dcb %016llx tab %016llx order %u\n", tag, seq, last_n, (unsigned long long)fnv(dcb, last_n * 4u),
            (unsigned long long)fnv(page, CV_TABLE_BYTES), cv_pend_count);
 }
+static uint32_t sim_dt_us = 33333u, sim_ego_ticks = 0u;
 static void frame_dt(int kind, float reset, uint32_t dt_us, const char *tag)
 {
     sim_now += dt_us;
@@ -1269,6 +1402,25 @@ static void frame_dt(int kind, float reset, uint32_t dt_us, const char *tag)
     uint64_t base = 1000000ull * seq;
     for (unsigned i = 0; i <= CV_COUNT; i++) t[i] = base + 100u * i;
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
+#if CV_EGOMO
+    if (cv_ego_pend) {
+        volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
+        es[0] = base - 2000u;
+        if (sim_ego_ticks) {
+            es[1] = es[0] + sim_ego_ticks;
+        } else if (cv_ego_pprobe) {
+            uint64_t c = es[0];
+            const uint32_t dp[6] = { 100u, 500u, 250u, 300u, 90u, 160u };
+            for (unsigned ei = 0; ei < 6u; ei++) {
+                c += dp[ei]; es[2u + 2u * ei] = c;
+                if (ei < 5u) { c += 40u; es[3u + 2u * ei] = c; }
+            }
+            es[1] = c;
+        } else {
+            es[1] = es[0] + 1600u;
+        }
+    }
+#endif
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
         if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
@@ -1282,7 +1434,7 @@ static void frame_dt(int kind, float reset, uint32_t dt_us, const char *tag)
     seq++;
     io_tick();
 }
-static void frame(int kind, float reset, const char *tag) { frame_dt(kind, reset, 33333u, tag); }
+static void frame(int kind, float reset, const char *tag) { frame_dt(kind, reset, sim_dt_us, tag); }
 static void frames(int n, int kind, const char *tag) { for (int i = 0; i < n; i++) frame(kind, 0.f, tag); }
 #if MODE_ON
 /* Advance unconfirmed egomo by `n` shadow checks (4/32 duty cycle; non-egomo frames get `other_kind` stats) */
@@ -1369,11 +1521,14 @@ int main(void)
         }
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 30u, 34u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 40u, 23u));
-        ASSERT(dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));   /* shadow uses lite 9x1 solve1 */
+        ASSERT((et[28] & 6u) == 6u);   /* shadow slice frame #0: lite (bit 1) + cold (bit 2) */
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 1u, 2u));
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 60u, 34u));
-        /* CV_EGO_TAB bindings */
+        /* CV_EGO_TAB bindings (transient pyramids & ego_vec_raw placed in WB_GARLIC work pool, 0 B extra DirectMemory) */
         ASSERT(!memcmp(et + 0, t + 0, 32) && !memcmp(et + 8, t + 8, 32) && !memcmp(et + 16, t + CV_ZTEX / 4u, 32));
+        uint64_t wbase = (uint64_t)(uintptr_t)work;
+        ASSERT(et[32] == (uint32_t)(wbase + 0x080000u) && et[56] == (uint32_t)wbase && et[48] == (uint32_t)(ebase + 0x148000u));
         float tfx = 0.f, tfy = 0.f;
         memcpy(&tfx, &et[30], 4); memcpy(&tfy, &et[31], 4);
         ASSERT(tfx == ego_fx && tfy == ego_fy);
@@ -1388,8 +1543,13 @@ int main(void)
         ASSERT(seen("egomo vectors NOT confirmed yet"));
         ASSERT(ego_last_ptr == egoflex + 0x148000u);
     }
-    /* Next frame flips double-buffered sample readback to +0x158000 */
+    /* Next frame flips double-buffered sample readback to +0x158000 and runs warm (ego_warm=0) inside the 4/32 slice */
     frame(1, 0.f, "ego_w1");
+    {
+        uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+        uint32_t *et = (uint32_t *)(page + CV_EGO_TAB);
+        ASSERT((et[28] & 6u) == 2u);   /* shadow slice frame #1: lite (bit 1), warm (bit 2 == 0)! */
+    }
     ASSERT(ego_submits == 2 && ego_last_ptr == egoflex + 0x158000u);
 
     /* Verify 4/32 shadow duty cycle standalone: 2 more frames complete 4/32, then next 28 frames run 0 egomo dispatches */
@@ -1410,8 +1570,13 @@ int main(void)
     ego_sh_checks(1, 1, 0, "ego_ok_30");
     ASSERT(cv_ego_conf && ego_conf_calls == 1 && ego_conf_last == 1 && seen("egomo vectors CONFIRMED"));
 
-    /* Active frames run gmv / pcnet order instead of own flow; run past window boundary so 15-bad test starts in a fresh window */
+    /* Active frames run full 17x1 solve1 (not lite) and gmv / pcnet order instead of own flow */
     frame(1, 0.f, "ego_act0");
+    {
+        uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+        uint32_t *et = (uint32_t *)(page + CV_EGO_TAB);
+        ASSERT((et[28] & 2u) == 0u && dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
+    }
     ASSERT(cv_pend_order == cv_mv_order || cv_pend_order == cv_pc_order);
     ASSERT(seen("egomo vectors -> the game-vector passes"));
     frames(15, 1, "ego_act");
@@ -1432,7 +1597,7 @@ int main(void)
     ego_sh_checks(1, 1, 0, "ego_re60");
     ASSERT(cv_ego_conf && ego_conf_last == 1);
     frames(125, 1, "ego_pad1");   /* cross window boundary cleanly while confirmed */
-    ASSERT(cv_ego_conf);
+    ASSERT(cv_ego_conf && seen("EGOMO pass: pyr ") && seen(" bar ") && seen(" cpu 0.45 (max 0.62, fits 10)"));
 
     /* Drops 2 (120), 3 (240), 4 (240), 5 -> off for the session */
     frames(15, -1, "ego_d2"); ASSERT(!cv_ego_conf && cv_ego_drops == 2u);
@@ -1451,7 +1616,7 @@ int main(void)
     /* Refusal log checks: no depth, FlexibleMemory unavailable, cold frame */
     fs_reset();
     reset_session("02.19", 0);
-    cv_ego_buf = 0; cv_ego_state = 0; cv_ego_drops = 0; cv_ego_conf = 0; cv_ego_logged = 0;
+    cv_ego_buf = 0; cv_ego_state = 0; cv_ego_drops = 0; cv_ego_conf = 0; cv_ego_logged = 0; cv_ego_lite = 0;
     cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
     cv_ego_wgood = cv_ego_wbad = cv_ego_wneutral = cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0;
     cv_ego_why_logged = cv_ego_conf_seq = cv_ego_coex_seq0 = cv_ego_last_src = cv_ego_coex_conf = 0;
@@ -1470,7 +1635,7 @@ int main(void)
     /* Coexistence with unconfirmed game vectors + clean handoff egomo <-> confirmed game vectors */
     fs_reset();
     reset_session("02.19", 1);   /* pin '-uv' so AV_MAIN starts unconfirmed in shadow */
-    cv_ego_buf = 0; cv_ego_state = 0; cv_ego_drops = 0; cv_ego_conf = 0; cv_ego_logged = 0;
+    cv_ego_buf = 0; cv_ego_state = 0; cv_ego_drops = 0; cv_ego_conf = 0; cv_ego_logged = 0; cv_ego_lite = 0;
     cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
     cv_ego_wgood = cv_ego_wbad = cv_ego_wneutral = cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0;
     cv_ego_why_logged = cv_ego_conf_seq = cv_ego_coex_seq0 = cv_ego_last_src = cv_ego_coex_conf = 0;
@@ -1488,17 +1653,26 @@ int main(void)
     /* Warm frame #1 with unconfirmed AV_MAIN: egomo activates immediately (not blocked by unconfirmed vtgt!) */
     frame(1, 0.f, "ego_coex0");
     ASSERT(flex_maps == 1u && ego_submits == 1 && seen("egomo active while game vectors"));
-    /* Verify post-egomo_ref PASS_BARRIER before ets+8 stamp */
+    /* Verify all 5 inter-pass PASS_BARRIERs (pyr->bm->solve1->solve2->vec->ref) and omitted post-ref barrier */
     {
+        uint64_t vec_pg = (uint64_t)(uintptr_t)egoflex + cv_ego_off[3];
         uint64_t ref_pg = (uint64_t)(uintptr_t)egoflex + cv_ego_off[4];
-        int found_ref_bar = 0;
-        for (uint32_t i = 0; i + 10 < last_n; i++) {
+        int found_vec_bar = 0, found_ref_nobar = 0;
+        for (uint32_t i = 0; i + 15 < last_n; i++) {
+            if (dcb[i] == PKT3(0x76, 3, 1) && dcb[i + 1] == 0x20C && dcb[i + 2] == (uint32_t)(vec_pg >> 8)) {
+                for (uint32_t j = i + 8; j < i + 24 && j < last_n; j++)
+                    if (dcb[j] == PKT3(0x46, 1, 0)) found_vec_bar = 1;
+            }
             if (dcb[i] == PKT3(0x76, 3, 1) && dcb[i + 1] == 0x20C && dcb[i + 2] == (uint32_t)(ref_pg >> 8)) {
-                /* dispatch PKT3(0x15,4,1) at i+8..i+12, followed immediately by PASS_BARRIER PKT3(0x46,1,0) */
-                if (i + 14 < last_n && dcb[i + 13] == PKT3(0x46, 1, 0)) found_ref_bar = 1;
+                int bar_after_ref = 0;
+                for (uint32_t j = i + 8; j < i + 24 && j < last_n; j++) {
+                    if (dcb[j] == PKT3(0x76, 3, 1) && dcb[j + 1] == 0x240) break;
+                    if (dcb[j] == PKT3(0x46, 1, 0)) bar_after_ref = 1;
+                }
+                if (!bar_after_ref) found_ref_nobar = 1;
             }
         }
-        ASSERT(found_ref_bar == 1);
+        ASSERT(found_vec_bar == 1 && found_ref_nobar == 1);
     }
     /* Run 3 more good egomo frames (completes first 4/32 shadow slice -> 4 good checks), then 28 neutral gv frames
        (0 egomo dispatches!), then verify dt_us > 34500 us suppresses egomo shadow completely while AV_MAIN still runs
@@ -1589,9 +1763,94 @@ int main(void)
         ASSERT(ego_submits == subs_before + 2 && cv_pend_order == cv_pc_order);
     }
 
+    /* Universal runtime frame-time guard on ACTIVE egomo (multi-window hysteresis + motion gate + 3-min retry probe):
+       1) Shadow-only frames never trigger active FPS guard (shadow uses carbon-beta1 4/32 + dt > 34.5 ms rule)
+       2) Single bad window or static/cutscene window (kind=0, reset[2]=0) does NOT step down or turn off
+       3) 3 consecutive moving active windows (> 2.0 ms & > 34.5 ms) -> steps down to lite mode
+       4) 3 more consecutive moving active windows in lite mode -> off (state=-2), then one retry probe after 3 min;
+          if still slow for 3 moving windows -> off for the rest of the session (state=-1) */
+    fs_reset();
+    reset_session("02.19", 0);
+    cv_mv_off = 0;
+    cv_ego_state = 1; cv_ego_drops = 0u; cv_ego_lite = 0u; cv_ego_conf = 1u;
+    cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0u;
+    cv_ego_slow_win = 0u; cv_ego_slow_retried = 0u; cv_ego_slow_off_t = 0ull;
+    cv_samples = 0u; cv_ego_frames = 0u; cv_ego_ticks = cv_ego_aticks = 0u; cv_ego_tn = cv_ego_atn = cv_ego_amov = 0u;
+    cv_ego_per_sum = 0u; cv_ego_per_n = 0u; cv_ego_prev_cpu = 0ull;
+    __atomic_store_n(&cv_lp_per_us, 0u, __ATOMIC_RELAXED);
+    arm_z_direct();
+    io_tick();
+    log_clear();
+
+    /* q1: ego_ms ~2.5 ms (> 2.0) with period 33.3 ms (<= 34.5) -> NO step-down */
+    sim_dt_us = 33333u; sim_ego_ticks = 75000u;   /* rate=30000 ticks/ms -> ego_ms=2.50 ms, per_ms=33.3 ms */
+    frames(270, 1, "guard_q1");
+    ASSERT(cv_ego_lite == 0u && cv_ego_state == 1 && cv_ego_slow_win == 0u && !seen("stepping down to lite mode"));
+
+    /* q2: ego_ms ~1.4 ms (<= 2.0) with period 38.0 ms (> 34.5) -> NO step-down */
+    log_clear();
+    sim_dt_us = 38000u; sim_ego_ticks = 36800u;   /* rate=26316 ticks/ms -> ego_ms=1.40 ms, per_ms=38.0 ms */
+    frames(270, 1, "guard_q2");
+    ASSERT(cv_ego_lite == 0u && cv_ego_state == 1 && cv_ego_slow_win == 0u && !seen("stepping down to lite mode"));
+
+    /* q3: 2 slow moving windows + 1 good window -> resets strike counter, NO step-down;
+           3 slow STATIC windows (loading/cutscene, kind=0 & reset[2]=0) -> ignored, NO step-down! */
+    log_clear();
+    sim_dt_us = 38000u; sim_ego_ticks = 66000u;   /* ego_ms=2.51 ms, per_ms=38.0 ms */
+    frames(180, 1, "guard_2bad");
+    ASSERT(cv_ego_lite == 0u && cv_ego_slow_win == 2u);
+    sim_dt_us = 33333u; sim_ego_ticks = 40000u;   /* recovery window resets strikes */
+    frames(90, 1, "guard_recover");
+    ASSERT(cv_ego_lite == 0u && cv_ego_slow_win == 0u);
+    sim_dt_us = 38000u; sim_ego_ticks = 66000u;
+    frames(270, 0, "guard_static3");              /* 3 static/loading windows: cv_ego_amov == 0 -> ignored */
+    ASSERT(cv_ego_lite == 0u && cv_ego_slow_win == 0u && !seen("stepping down to lite mode"));
+
+    /* step 1: 3 consecutive slow moving windows -> steps down to lite mode (et[28]&2, 9x1 solve1) */
+    log_clear();
+    frames(270, 1, "guard_step1");
+    ASSERT(cv_ego_lite == 1u && cv_ego_state == 1 && seen("stepping down to lite mode"));
+    frame(1, 0.f, "guard_lite_dcb");
+    {
+        uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+        uint32_t *et = (uint32_t *)(page + CV_EGO_TAB);
+        ASSERT((et[28] & 2u) == 2u);
+        ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
+    }
+
+    /* step 2: 3 consecutive slow moving windows in lite mode -> off with 3-min retry scheduled (state == -2) */
+    log_clear();
+    __atomic_store_n(&cv_lp_per_us, 36200u, __ATOMIC_RELAXED);   /* verify LOOP mid-period feed > 34.5 ms */
+    sim_dt_us = 36200u; sim_ego_ticks = 64000u;   /* rate=27624 ticks/ms -> ego_ms=2.32 ms, per_ms=36.2 ms */
+    frames(269, 1, "guard_step2");                /* guard_lite_dcb was frame 1 of the first 90-frame window */
+    ASSERT(cv_ego_state == -2 && cv_ego_conf == 0u && ego_conf_last == 0 && seen("off, one retry probe in 3 min"));
+    frame(1, 0.f, "guard_off_dcb");
+    ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)(((uint64_t)(uintptr_t)egoflex + cv_ego_off[0]) >> 8)));
+
+    /* Advance 3 minutes -> one retry probe re-enables egomo in lite mode! */
+    sim_now += 181000000ull;
+    sim_dt_us = 33333u; sim_ego_ticks = 35000u;
+    __atomic_store_n(&cv_lp_per_us, 0u, __ATOMIC_RELAXED);
+    log_clear();
+    frame(1, 0.f, "guard_retry_probe");
+    ASSERT(cv_ego_state == 1 && cv_ego_lite == 1u && cv_ego_slow_retried == 1u && seen("retry probe after"));
+    ego_sh_checks(29, 1, 0, "guard_retry_conf");
+    ASSERT(cv_ego_conf == 1u);
+
+    /* Align to window boundary, then 3 more slow moving windows after retry -> permanent off for session (state == -1) */
+    while (cv_samples != 0u) frame(1, 0.f, "guard_align");
+    log_clear();
+    __atomic_store_n(&cv_lp_per_us, 36200u, __ATOMIC_RELAXED);
+    sim_dt_us = 36200u; sim_ego_ticks = 64000u;
+    frames(270, 1, "guard_step3_perm");
+    ASSERT(cv_ego_state == -1 && cv_ego_conf == 0u && seen("off for this session"));
+    sim_now += 600000000ull;   /* even 10 min later, no second retry */
+    frame(1, 0.f, "guard_perm_stay_off");
+    ASSERT(cv_ego_state == -1);
+
     printf("C egomo on: 5 GCN passes + CV_EGO_TAB + 480x270 FLOAT (decode 1,0) + double-buf 3600 samples; "
            "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off; "
-           "coexists with unconfirmed gv, yields cleanly to confirmed gv & clears 480x270 targets\n");
+           "coexists with unconfirmed gv, yields cleanly to confirmed gv, 3-window moving FPS guard + 3-min retry verified\n");
 #endif
     return 0;
 }

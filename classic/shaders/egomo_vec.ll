@@ -125,7 +125,8 @@ work:
   %pc = getelementptr i8, ptr addrspace(4) %tbl, i64 112
   %cn = load <4 x i32>, ptr addrspace(4) %pc, align 16, !invariant.load !0
   %zr = extractelement <4 x i32> %cn, i32 0
-  %rev = icmp ne i32 %zr, 0
+  %zrb = and i32 %zr, 1
+  %rev = icmp ne i32 %zrb, 0
   %fxi = extractelement <4 x i32> %cn, i32 2
   %fyi = extractelement <4 x i32> %cn, i32 3
   %fx = bitcast i32 %fxi to float
