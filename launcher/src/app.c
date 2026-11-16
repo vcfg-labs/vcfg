@@ -41,6 +41,7 @@ static Theme theme_of(const App *a)
 
 static void itoa_(int v, char *o) { char t[12]; int n = 0, neg = v < 0; if (neg) v = -v; do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v); int k = 0; if (neg) o[k++] = '-'; while (n) o[k++] = t[--n]; o[k] = 0; }
 static void cat(char *d, const char *s) { while (*d) d++; while (*s) *d++ = *s++; *d = 0; }
+static int starts_(const char *s, const char *p) { while (*p) { if (*s++ != *p++) return 0; } return 1; }
 
 static const char *mode_name(int p) { return p == 1 ? "FAST" : p == 2 ? "SHARP" : "QUALITY"; }   // preset 0 / 1 / 2, as the plugin
 static const char *aa_name(int e) { return e == 2 ? "STRONG" : e == 1 ? "LIGHT" : "OFF"; }
@@ -522,7 +523,7 @@ static void draw_beta(Canvas *c, App *a, int top)
     fill_round(c, sx, y, sw, 230, 22, sbg);
     if (a->beta_state == 0) dashed_rect(c, sx, y, sw, 230, 4, 14, th.div);
     draw_text(c, &f->mono, sx + 30, y + 56, "UPLOAD STATUS", sfg, 1);
-    const char *idle_st = (a->beta_msg[0] && (!strncmp(a->beta_msg, "SENDING", 7) || !strncmp(a->beta_msg, "PACKING", 7)))
+    const char *idle_st = (a->beta_msg[0] && (starts_(a->beta_msg, "SENDING") || starts_(a->beta_msg, "PACKING")))
                           ? a->beta_msg : "READY";
     const char *big_st = a->beta_state > 0 ? "SENT OK" : (a->beta_state < 0 ? "ERROR" : idle_st);
     Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
