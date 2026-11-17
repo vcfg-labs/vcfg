@@ -519,6 +519,9 @@ static uint32_t cv_gov_dt[CV_GOV_WIN], cv_gov_gpu[CV_GOV_WIN], cv_gov_slack[CV_G
 static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_gov_bound;   /* bound: 1 game, 2 ours */
 static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_good, cv_gov_busy, cv_gov_pend_cold;
 static uint32_t cv_gov_meas, cv_gov_meas_late, cv_gov_meas_backoff;
+static uint32_t cv_gov_meas_tier, cv_gov_meas_med;   /* the tier that is measured and its median period with generation */
+#define CV_GOV_NO_TIER 0xffu
+static uint32_t cv_gov_dear = CV_GOV_NO_TIER;        /* the cheapest tier measured too dear while the game is late */
 static uint64_t cv_gov_down_t, cv_gov_meas_t;
 
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
@@ -539,6 +542,7 @@ static void cv_gov_reset(void)
     cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = 0u;
     cv_gov_backoff = cv_gov_probing = cv_gov_good = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull;
     cv_gov_meas = cv_gov_meas_late = cv_gov_meas_backoff = 0u; cv_gov_meas_t = 0ull;
+    cv_gov_meas_tier = cv_gov_meas_med = 0u; cv_gov_dear = CV_GOV_NO_TIER;
 }
 static uint32_t cv_gov_down(uint32_t next, uint64_t now)
 {
@@ -565,35 +569,50 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t t_nat = cv_gov_is60 ? CV_GOV_VB_US : (2u * CV_GOV_VB_US), cheap = g_cv_lite >= 3 ? CV_GOV_FULL : CV_GOV_CHEAP;
     uint32_t thr = t_nat + (CV_GOV_VB_US >> 3), late = 0u;
     for (uint32_t i = 0; i < CV_GOV_WIN; ++i) if (cv_gov_dt[i] > thr) late++;
-    if (cv_gov_meas) {   /* the window without generation is complete: whose load is it */
-        uint32_t with_fg = cv_gov_meas_late, from_full = cv_gov_meas == 2u && cheap != CV_GOV_FULL;
+    if (cv_gov_meas) {   /* the window without generation is complete: what does the measured tier cost the game */
+        /* The measure is what generation adds to the game's period on the measured tier: the median with it minus the
+           median without it. It is "ours" when the game is on time without us, or late anyway but we add more than
+           the tolerance that defines a late frame (review: late 24/24 both with and without generation hid a 9 ms
+           cost and the verdict "the game" put full quality back). Ours: one tier cheaper (the cheapest stays).
+           The game's own: this tier adds nothing measurable; one tier up is tried unless that tier was already
+           measured too dear since the game became late - so the search settles instead of swinging (that knowledge
+           is dropped after it has held the tier once: the load may have moved to the game since). */
+        uint32_t with_fg = cv_gov_meas_late, t0 = cv_gov_meas_tier, med_with = cv_gov_meas_med;
+        uint32_t add = med_with > med ? med_with - med : 0u;
+        int ours = late < CV_GOV_LATE || add > (CV_GOV_VB_US >> 3);
         cv_gov_meas = 0u; cv_gov_meas_t = now;
         if (cv_gov_meas_backoff < 4u) cv_gov_meas_backoff++;
-        if (late >= CV_GOV_LATE) { cv_gov_bound = 1u; cv_gov_tier = CV_GOV_FULL; }
-        else if (from_full) { cv_gov_bound = 0u; cv_gov_tier = CV_GOV_LITE; }
-        else { cv_gov_bound = 2u; cv_gov_tier = cheap; }
+        if (ours) {
+            if (cv_gov_dear == CV_GOV_NO_TIER || t0 > cv_gov_dear) cv_gov_dear = t0;
+            if (t0 < cheap) { cv_gov_bound = 0u; cv_gov_tier = t0 + 1u; }
+            else { cv_gov_bound = 2u; cv_gov_tier = cheap; }
+        } else {
+            cv_gov_bound = 1u;
+            if (t0 > CV_GOV_FULL && (cv_gov_dear == CV_GOV_NO_TIER || t0 - 1u > cv_gov_dear)) cv_gov_tier = t0 - 1u;
+            else { cv_gov_tier = t0; cv_gov_dear = CV_GOV_NO_TIER; }   /* held once: the next such verdict may try it again */
+        }
         cv_gov_probing = cv_gov_good = 0u; cv_gov_down_t = now; cv_gov_clear_win();
         __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
-        lg("CANVAS: budget governor: measured late frames %u/%u with FG on %s, %u/%u without FG: %s, tier %u\n",
-           with_fg, CV_GOV_WIN, from_full ? "full quality" : "the cheapest tier", late, CV_GOV_WIN,
-           cv_gov_bound == 1u ? "the game's own load (full quality, no steps until it recovers)"
-           : from_full ? "our cost at full quality (one tier down)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
+        lg("CANVAS: budget governor: measured tier %u: late %u/%u with FG (median %u us), %u/%u without FG (median %u us), "
+           "FG adds %u us: %s, tier %u\n", t0, with_fg, CV_GOV_WIN, med_with, late, CV_GOV_WIN, med, add,
+           !ours ? (cv_gov_tier < t0 ? "the game's own load (one tier up)" : "the game's own load (this tier stays)")
+           : cv_gov_tier > t0 ? "our cost (one tier down)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
         return;
     }
     if (late >= CV_GOV_LATE && (cv_gov_tier == CV_GOV_OFF || cv_gov_med24(cv_gov_slack, 0) < 5000u)) {
         cv_gov_good = 0u;
         if (cv_gov_tier == CV_GOV_OFF) return;
         int pause_over = !cv_gov_meas_t || (now >= cv_gov_meas_t && now - cv_gov_meas_t >= (15000000ull << cv_gov_meas_backoff));
-        if (cv_gov_bound == 1u) {   /* "the game's own load" is checked again while the game stays late */
+        if (cv_gov_bound) {   /* a verdict of either kind is checked again while the game stays late */
             if (pause_over) {
-                cv_gov_meas = 2u; cv_gov_meas_late = late;
+                cv_gov_meas = 1u; cv_gov_meas_late = late; cv_gov_meas_tier = cv_gov_tier; cv_gov_meas_med = med;
                 (void)cv_gov_down(CV_GOV_OFF, now);
-                lg("CANVAS: budget governor: still %u/%u frames late under 'the game's own load': one window without FG "
-                   "to measure again\n", late, CV_GOV_WIN);
+                lg("CANVAS: budget governor: still %u/%u frames late under '%s' on tier %u: one window without FG to "
+                   "measure again\n", late, CV_GOV_WIN, cv_gov_bound == 1u ? "the game's own load" : "our cost",
+                   cv_gov_meas_tier);
             }
             return;
         }
-        if (cv_gov_bound) return;
         if (cv_gov_tier < cheap) {
             uint32_t prev = cv_gov_down(cv_gov_tier + 1u, now);
             lg("CANVAS: budget governor: %u/%u frames late (period %u us, own %u us, gpu %u us): tier %u -> %u\n",
@@ -603,13 +622,13 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             lg("CANVAS: budget governor: %u/%u frames late on the cheapest tier (period %u us, own %u us, gpu %u us): "
                "tier %u -> 3 (off)\n", late, CV_GOV_WIN, med, t_nat, gpu_med, prev);
         } else if (pause_over) {
-            cv_gov_meas = 1u; cv_gov_meas_late = late;
+            cv_gov_meas = 1u; cv_gov_meas_late = late; cv_gov_meas_tier = cv_gov_tier; cv_gov_meas_med = med;
             (void)cv_gov_down(CV_GOV_OFF, now);
             lg("CANVAS: budget governor: %u/%u frames late on the cheapest tier (gpu %u us): one window without FG to "
                "measure whose load it is\n", late, CV_GOV_WIN, gpu_med);
         }
     } else if (late <= 1u) {
-        cv_gov_bound = 0u;
+        cv_gov_bound = 0u; cv_gov_dear = CV_GOV_NO_TIER;   /* the game recovered: what was too dear is not known any more */
         if (cv_gov_probing && ++cv_gov_good >= 900u) cv_gov_probing = 0u;
         else if (!cv_gov_probing) cv_gov_good++;
         if (cv_gov_good >= 1800u && cv_gov_backoff > 0u) { cv_gov_backoff--; cv_gov_good = 0u; }

@@ -8010,7 +8010,8 @@ static void pad_menu_step(PadDataRaw *pkts, int count)
             if ((raw_btn & 0xFFFFu) == 0) g_pad_swallow_until = 0;
             else { pad_swallow(pkts, count); return; }
         }
-        if ((raw_btn & combo) == combo) {
+        // the canvas path has no overlay pass yet: a menu that cannot be drawn must not open and swallow the pad
+        if ((raw_btn & combo) == combo && !g_canvas_mode) {
             uint64_t hold_us = (uint64_t)(g_cfg.menu_hold_ms >= 500 ? g_cfg.menu_hold_ms : 3000) * 1000ull;
             if (!g_combo_t) g_combo_t = now;
             else if (!g_combo_fired && now > g_combo_t && now - g_combo_t >= hold_us) {
