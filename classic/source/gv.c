@@ -4757,6 +4757,7 @@ static int z_usable(const pm4_rt_t *z)
 {
     return !(z->flags & PM4RT_MSAA) && z->w == 1920u && z->h == 1080u && (z->d.fmt == 3u || z->d.fmt == 1u);
 }
+// usable_only: only the targets the canvas can read that the game's geometry wrote in this frame (z_evidence) take part
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
@@ -4764,7 +4765,7 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
-        if (usable_only && !z_usable(z)) continue;
+        if (usable_only && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
@@ -4781,11 +4782,12 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 }
 static int z_pick(const pm4_frame_t *f)
 {
-    // zuse: the same choice among the targets the canvas can read first; one that is z-tested in this frame wins over
-    // any target of another size (the TAA-read one included)
+    // zuse: the same choice first among the targets the canvas can read and the geometry wrote in this frame: such a
+    // target wins over one of another size and over one without a z-tested draw (the TAA-read one included; review:
+    // a readable target that is only cleared ranked first and hid a readable one with 60 z-tested draws)
     if (g_zfg) {
         int u = z_pick_pass(f, 1, 1);
-        if (u >= 0 && z_evidence(&f->rt[u])) return u;
+        if (u >= 0) return u;
     }
     int r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;

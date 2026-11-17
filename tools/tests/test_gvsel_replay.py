@@ -1219,6 +1219,24 @@ static void run_scan2_review_cases(void) {{
     g_now += 20000000ull;
     gv_io_tick();
     ASSERT(g_scan_state == 0);
+    /* 9. zuse review: two readable 1920x1080 depth targets in a complete frame; the first is the one the TAA pass
+          reads but has no z-tested draw (clear only), the second has 60 z-tested draws: the second is picked */
+    {{
+        static pm4_frame_t zf;
+        memset(&zf, 0, sizeof(zf));
+        zf.nrt = 2u; zf.draws = 200u;
+        zf.rt[0].d.depth = 1; zf.rt[0].d.fmt = 3u; zf.rt[0].w = 1920u; zf.rt[0].h = 1080u; zf.rt[0].base = Z_B;
+        zf.rt[0].zfunc[7] = 1u; zf.rt[0].score = 60;
+        zf.rt[1].d.depth = 1; zf.rt[1].d.fmt = 3u; zf.rt[1].w = 1920u; zf.rt[1].h = 1080u; zf.rt[1].base = Z_A;
+        zf.rt[1].zfunc[3] = 60u; zf.rt[1].zdraws = 60u; zf.rt[1].score = 50;
+        int old_boost = g_taa_boost; uint64_t old_td = g_taa_depth;
+        g_taa_boost = 1; g_taa_depth = Z_B;
+        ASSERT(!z_evidence(&zf.rt[0]) && z_evidence(&zf.rt[1]));
+        ASSERT(z_pick(&zf) == 1);
+        zf.rt[1].zfunc[3] = 0u;                 /* nothing z-tested in the frame: the old order (the TAA-read one) */
+        ASSERT(z_pick(&zf) == 0);
+        g_taa_boost = old_boost; g_taa_depth = old_td;
+    }}
     printf("9b zuse: display-size depth wins over a half-size one; an unreadable depth keeps the scanner searching\\n");
 
 
