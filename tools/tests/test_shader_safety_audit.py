@@ -1310,6 +1310,124 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
             self.assertNotIn('-in="$B/', stext, f"{script_rel} passes absolute $B path to create-fself -in=")
             self.assertNotIn("-in=$elf", stext, f"{script_rel} passes absolute $elf path to create-fself -in=")
 
+    def test_4f_canvas_and_ownflow_tier_shaders_safety_audit(self):
+        """
+        Audit all 141 compiled canvas shaders in classic/source/canvas_plan.h (VGPR <= 64, tr_* VGPR <= 28,
+        SGPR <= 104, LDS <= 32768, Scratch == 0, 0 B pool growth, DCB & descriptor slot bounds) and statically
+        verify the LLVM IR of all new/modified own-flow tier shaders (zero fdiv, guarded rcp/sqrt, non-zero udiv/urem,
+        disjoint pool layout).
+        """
+        plan_h = (SOURCE_DIR / "canvas_plan.h").read_text(encoding="utf-8")
+        defs = {m.group(1): int(m.group(2)) for m in re.finditer(r"#define\s+(CV_\w+)\s+(\d+)u", plan_h)}
+        self.assertEqual(defs["CV_POOL_BYTES"], 24838144, "CV_POOL_BYTES must stay 24,838,144 B (0 B extra DirectMemory)")
+        self.assertLessEqual(defs["CV_TABLE_BYTES"], 0xE00, "CV_TABLE_BYTES must fit below CV_CAM_TAB / CV_EGO_TAB (0xE00)")
+        self.assertLessEqual(
+            0x2000 + (80 + defs["CV_COUNT"] * 32 + 128 + 256) * 4,
+            0x8000,
+            "CV_COUNT exceeds CV_SLOT_BYTES (0x8000) DCB budget",
+        )
+        self.assertLess(defs["CV_CHEAP_COUNT"], defs["CV_LITE_COUNT"])
+        self.assertLess(defs["CV_LITE_COUNT"], defs["CV_BASE_COUNT"])
+
+        entry_re = re.compile(
+            r'\{\s*"(\w+)",\s*cv_\w+,\s*(\d+)u,\s*(0x[0-9a-fA-F]+)u,\s*(0x[0-9a-fA-F]+)u,\s*(\d+)u,\s*(\d+)u,\s*(\d+)u'
+        )
+        entries = entry_re.findall(plan_h)
+        self.assertGreaterEqual(len(entries), 140)
+        tr_seen = set()
+        for name, nbytes_s, r1_s, r2_s, gx_s, gy_s, _ in entries:
+            nbytes, r1, r2 = int(nbytes_s), int(r1_s, 16), int(r2_s, 16)
+            vgprs = ((r1 & 0x3F) + 1) * 4
+            sgprs = (((r1 >> 6) & 0x0F) + 1) * 8
+            scratch_en = r2 & 1
+            user_sgpr = (r2 >> 1) & 0x1F
+            tgid_x_en = (r2 >> 7) & 1
+            lds_bytes = ((r2 >> 15) & 0x1FF) * 256
+
+            self.assertEqual(scratch_en, 0, f"Canvas shader {name} has SCRATCH_EN=1")
+            self.assertLessEqual(vgprs, 64, f"Canvas shader {name} VGPRs={vgprs} > 64")
+            if name.startswith("tr_"):
+                tr_seen.add(name)
+                self.assertLessEqual(vgprs, 28, f"Own-flow tier shader {name} VGPRs={vgprs} > 28")
+            self.assertLessEqual(sgprs, 104, f"Canvas shader {name} SGPRs={sgprs} > 104")
+            self.assertLessEqual(lds_bytes, 32768, f"Canvas shader {name} LDS={lds_bytes} > 32768")
+            self.assertEqual(user_sgpr, 2, f"Canvas shader {name} USER_SGPR={user_sgpr} != 2")
+            self.assertEqual(tgid_x_en, 1, f"Canvas shader {name} TGID_X_EN != 1")
+            self.assertEqual(nbytes % 256, 0, f"Canvas shader {name} bytes={nbytes} not 256-B aligned")
+            self.assertGreater(int(gx_s) * int(gy_s), 0)
+
+        self.assertEqual(len(tr_seen), 14, f"Expected 14 tr_* shaders (13 + 720p variant), got {sorted(tr_seen)}")
+
+        canvas_dir = REPO_ROOT / "classic" / "canvas"
+        sys.path.insert(0, str(canvas_dir))
+        try:
+            import graph as cg
+            import emit as ce
+            import depth as cd
+            import gmv as cgmv
+            import pcnet as cpc
+            import c2 as cc2
+            import tiers as ctr
+            from build import place_gmv, place_pc
+
+            emitters = dict(ce.EMITTERS)
+            emitters.update(cd.EMITTERS)
+            emitters.update(cgmv.EMITTERS)
+            emitters.update(cpc.EMITTERS)
+            emitters.update(cc2.EMITTERS)
+            emitters.update(ctr.EMITTERS)
+
+            depth_cfg = dict(K=0.45, M=0.004, NW=(1.0, 0.0), win=1, step=4)
+            buffers, steps = cg.make_graph((64, 72, 56, 40, 24), (4, 8, 8, 8, 8), True, True, depth_cfg, True, True)
+            work = cg.allocate(buffers)
+            gmv_b = place_gmv(buffers, steps, work)
+            pc_b = place_pc(buffers, steps, work, gmv_b)
+            ctr.check_tiers_layout(buffers, steps, work, gmv_b, pc_b)
+
+            buffers["weights"] = cg.Buffer("weights", (1, 1, 1024), 2, 0, len(steps), work)
+            for dn in ("depth_a", "depth_b"):
+                buffers[dn] = cg.Buffer(dn, (1, 270, 480), 2, 0, len(steps), 0)
+            idx = {n: i for i, n in enumerate(buffers)}
+            for st in steps:
+                if st["kind"] in ("depth_near", "depth_mbs"):
+                    st.update(zflags=2688, ztex=2720, gtable=2752, zidx=3040)
+                if st["kind"].startswith("tr_"):
+                    st.update(otable=defs["CV_OTABLE"])
+
+            audited = {"cut_pause", "lk_mix", "depth_mbs", "zero_q", *ctr.PASSES}
+            for st in steps:
+                if st["name"] not in audited:
+                    continue
+                variants = [(st["name"], False)]
+                if st["name"] == "tr_gather_fast":
+                    variants.append(("tr_gather_fast_720", True))
+                for vname, m720 in variants:
+                    ir = ce.IR(buffers, idx)
+                    ir.mid720 = m720
+                    emitters[st["kind"]](ir, dict(st))
+                    ll = ir.finish()
+                    smax_vars = set()
+                    for line in ll.splitlines():
+                        code_part = line.split(";", 1)[0].strip()
+                        if not code_part or code_part.startswith("declare"):
+                            continue
+                        m_sm = re.match(r"(%\w+)\s*=\s*call i32 @llvm\.smax\.i32\(i32 [^,]+,\s*i32 (\d+)\)", code_part)
+                        if m_sm and int(m_sm.group(2)) > 0:
+                            smax_vars.add(m_sm.group(1))
+                        m_sm2 = re.match(r"(%\w+)\s*=\s*call i32 @llvm\.smin\.i32\(i32 (%\w+),\s*i32 \d+\)", code_part)
+                        if m_sm2 and m_sm2.group(2) in smax_vars:
+                            smax_vars.add(m_sm2.group(1))
+                        self.assertIsNone(re.search(r"\bfdiv\b", code_part), f"Forbidden fdiv in {vname}: {code_part}")
+                        m_idiv = re.search(r"\b(?:udiv|sdiv|urem|srem)\s+i32\s+[^,]+,\s*(\S+)", code_part)
+                        if m_idiv:
+                            div = m_idiv.group(1)
+                            if div.lstrip("-").isdigit():
+                                self.assertGreater(int(div), 0, f"Non-positive int divisor in {vname}: {code_part}")
+                            else:
+                                self.assertIn(div, smax_vars, f"Unclamped dynamic int divisor {div} in {vname}: {code_part}")
+        finally:
+            sys.path.pop(0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

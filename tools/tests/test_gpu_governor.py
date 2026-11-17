@@ -133,6 +133,31 @@ static void arm_std_mv(void)
     ASSERT(gv_mvfg_trusted(V.gen) && cv_rate >= 950u && cv_rate <= 1050u && cv_gov_tier == CV_GOV_FULL);
 }
 
+static void arm_ownflow(void)
+{
+    reset_session("01.00", 0);
+    strcpy(g_title, "CUSA05571"); strcpy(g_title_id, "CUSA05571");
+    arm_z_direct();
+    V.ok = 0;   /* pure own-flow: no game motion vectors */
+    for (int i = 0; i < 95; i++) run_one(33367u, 5500u, 6000u, 0.f);
+    ASSERT(cv_rate >= 950u && cv_rate <= 1050u && cv_gov_tier == CV_GOV_FULL);
+    ASSERT(cv_pend_order == NULL && cv_pend_count == CV_BASE_COUNT && cv_pend_wait == CV_WAIT_PASS);
+}
+
+static uint32_t count_pm4_dispatches(const uint32_t *p, uint32_t words)
+{
+    uint32_t disp = 0u, k = 0u;
+    while (k < words) {
+        uint32_t hdr = p[k];
+        ASSERT((hdr >> 30) == 3u);
+        uint32_t op = (hdr >> 8) & 0xFFu, cnt = ((hdr >> 16) & 0x3FFFu) + 1u;
+        if (op == 0x15u) disp++;
+        k += 1u + cnt;
+    }
+    ASSERT(k == words);
+    return disp;
+}
+
 /* Embedded real FTRACE dh_us slices from beta11run:
    1) F1 CUSA00207 right at seq=2693 (99.71 s, pcnet vq on): first 30 frames (99.71..100.77 s) */
 static const uint32_t f1_pcnet_open[] = {
@@ -311,7 +336,146 @@ int main(int argc, char **argv)
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(42000u, 2100u, 10u, 0.f); } }
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
 
-    printf("C governor unit & embedded F1/F2 checks passed (F1 step-down in %.2f s)\n", (double)down_us / 1e6);
+    /* 9. Own-flow tier 0 / 1 / 2 dispatch orders, PM4 packet counts, shadow orders, and pc-lite isolation */
+    canvas_forget_pool();
+    arm_ownflow();
+    ASSERT(CV_CHEAP_COUNT < CV_LITE_COUNT && CV_LITE_COUNT < CV_BASE_COUNT);
+    ASSERT(cv_lite_order[CV_LITE_COUNT - 1u] == CV_RETAIN_PASS && cv_cheap_order[CV_CHEAP_COUNT - 1u] == CV_RETAIN_PASS);
+    {
+        uint32_t n0 = run_one(33367u, 5500u, 6000u, 0.f);
+        ASSERT(n0 > 0u && cv_pend_order == NULL && cv_pend_count == CV_BASE_COUNT && count_pm4_dispatches(dcb, n0) == CV_BASE_COUNT);
+        cv_gov_tier = CV_GOV_LITE;
+        uint32_t n1 = run_one(33367u, 2800u, 6000u, 0.f);
+        ASSERT(n1 > 0u && n1 < n0 && cv_pend_order == cv_lite_order && cv_pend_count == CV_LITE_COUNT &&
+               cv_pend_wait == CV_LITE_WAIT && count_pm4_dispatches(dcb, n1) == CV_LITE_COUNT);
+        cv_gov_tier = CV_GOV_CHEAP;
+        uint32_t n2 = run_one(33367u, 1500u, 6000u, 0.f);
+        ASSERT(n2 > 0u && n2 < n1 && cv_pend_order == cv_cheap_order && cv_pend_count == CV_CHEAP_COUNT &&
+               cv_pend_wait == CV_CHEAP_WAIT && count_pm4_dispatches(dcb, n2) == CV_CHEAP_COUNT);
+    }
+
+    /* 10. Seamless warm own-flow tier transitions 0 -> 1 -> 2 -> 1 -> 0 and 2 -> 0: ZERO copy-B frames */
+    canvas_forget_pool();
+    arm_ownflow();
+    {
+        uint32_t copies_before = cv_copies;
+        /* Warm tier 0 baseline */
+        ASSERT(run_one(33367u, 5500u, 6000u, 0.f) > 0u);
+        uint32_t *t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        ASSERT(t[60] == 0u && t[61] == 0u && t[62] == 0u);
+
+        /* 0 -> 1 (FULL -> LITE): encode_0_3_float already valid from FULL -> t[60]=0, t[62]=0, oflags={1,0} */
+        cv_gov_tier = CV_GOV_LITE;
+        ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
+        t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        uint32_t *of = t + CV_OTABLE / 4u;
+        ASSERT(t[60] == 0u && t[61] == 0u && t[62] == 0u && of[0] == 1u && of[1] == 0u);
+
+        /* 1 -> 2 (LITE -> CHEAP): pyr_prev valid from LITE -> t[60]=0, t[62]=0, oflags={2,1} */
+        cv_gov_tier = CV_GOV_CHEAP;
+        ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u);
+        t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        of = t + CV_OTABLE / 4u;
+        ASSERT(t[60] == 0u && t[61] == 0u && t[62] == 0u && of[0] == 2u && of[1] == 1u);
+
+        /* 2 -> 1 (CHEAP -> LITE): CHEAP skipped RIFE -> t[62]=1 (enc_stale), ZERO copy-B (t[60]=0), oflags={1,1} */
+        cv_gov_tier = CV_GOV_LITE;
+        ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
+        t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        of = t + CV_OTABLE / 4u;
+        ASSERT(t[60] == 0u && t[61] == 0u && t[62] == 1u && of[0] == 1u && of[1] == 1u);
+
+        /* 1 -> 0 (LITE -> FULL): LITE skipped zero_q -> t[62]=2 (zev_stale), ZERO copy-B (t[60]=0) */
+        cv_gov_tier = CV_GOV_FULL;
+        ASSERT(run_one(33367u, 5500u, 6000u, 0.f) > 0u);
+        t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        ASSERT(t[60] == 0u && t[61] == 0u && t[62] == 2u);
+
+        /* Direct 2 -> 0 (CHEAP -> FULL): both enc_stale and zev_stale -> t[62]=3, ZERO copy-B (t[60]=0) */
+        cv_gov_tier = CV_GOV_CHEAP;
+        ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u);
+        cv_gov_tier = CV_GOV_FULL;
+        ASSERT(run_one(33367u, 5500u, 6000u, 0.f) > 0u);
+        t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        ASSERT(t[60] == 0u && t[61] == 0u && t[62] == 3u);
+        ASSERT(cv_copies == copies_before);
+
+        /* Skipped seq (history holds older frame): cold copy-B IS triggered as required */
+        seq++;
+        ASSERT(run_one(33367u, 5500u, 6000u, 1.f) > 0u);
+        t = (uint32_t *)(cv_ctl + ((seq - 1u) % 4u) * CV_SLOT_BYTES);
+        ASSERT(t[60] == 1u && t[61] == 1u);
+    }
+
+    /* 11. Closed-loop governor on a 36-37 ms own-flow stream at 5.5 ms GPU cost: steps down until cost fits target */
+    /* 11a. LITE (2.8 ms <= 3.0 ms) fits target -> steps 0 -> 1 and stabilizes at 33.37 ms with 0 copy-B frames */
+    canvas_forget_pool();
+    arm_ownflow();
+    {
+        uint32_t copies0 = cv_copies;
+        for (int i = 0; i < 96; i++) {
+            uint32_t cur_gpu = cv_gov_tier == CV_GOV_FULL ? 5500u : (cv_gov_tier == CV_GOV_LITE ? 2800u : 1500u);
+            uint32_t cur_dt  = cur_gpu > 3000u ? (36200u + (uint32_t)(i % 3) * 350u) : 33367u;
+            uint32_t cur_slk = cur_gpu > 3000u ? 10u : 3100u;
+            ASSERT(run_one(cur_dt, cur_gpu, cur_slk, 0.f) > 0u);
+        }
+        ASSERT(cv_gov_tier == CV_GOV_LITE && cv_pend_order == cv_lite_order && cv_copies == copies0);
+    }
+    /* 11b. Tighter budget where LITE (2.8 ms) is still 36.1 ms and CHEAP (1.5 ms <= 1.8 ms) fits -> steps 0 -> 1 -> 2 */
+    canvas_forget_pool();
+    arm_ownflow();
+    {
+        uint32_t copies0 = cv_copies;
+        for (int i = 0; i < 96; i++) {
+            uint32_t cur_gpu = cv_gov_tier == CV_GOV_FULL ? 5500u : (cv_gov_tier == CV_GOV_LITE ? 2800u : 1500u);
+            uint32_t cur_dt  = cur_gpu > 1800u ? (36100u + (uint32_t)(i % 3) * 400u) : 33367u;
+            uint32_t cur_slk = cur_gpu > 1800u ? 10u : 2200u;
+            ASSERT(run_one(cur_dt, cur_gpu, cur_slk, 0.f) > 0u);
+        }
+        ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_pend_order == cv_cheap_order && cv_copies == copies0);
+    }
+    /* 11c. Shadow game-vector checking (CUSA13323 pre-confirmation): steps 0 -> 1 -> 2 on cv_sh_*_order while checking V */
+    canvas_forget_pool();
+    reset_session("02.19", 0);
+    arm_z_direct();
+    for (int i = 0; i < 92; i++) run_one(33367u, 5500u, 6000u, 0.f);
+    cv_gov_clear_win();
+    scan_cusa13323(1);
+    ASSERT(V.ok && !gv_mvfg_trusted(V.gen));
+    /* First 24 shadow frames at 36.5 ms (5.8 ms FULL shadow) step down to cv_sh_lite_order (< cv_sh_count) and still confirm V */
+    for (int i = 0; i < 24; i++) {
+        /* Neutral check (r=0: still screen) keeps V unconfirmed in shadow while governor steps down */
+        sim_now += 36500u;
+        fill_plausible_depth();
+        uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 36500u, 1, 1, 15, tail);
+        ASSERT(n > 0u && cv_pend_order == cv_sh_order && cv_pend_count == cv_sh_count);
+        volatile uint64_t *ts = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+        uint64_t b0 = sim_now;
+        for (unsigned k = 0; k <= cv_pend_count; k++) ts[k] = b0 + 5800ull * k / cv_pend_count;
+        ts[cv_pend_wait] = b0 + 2900ull; ts[CV_COUNT + 1u] = ts[cv_pend_wait] + 10ull; ts[cv_pend_count] = b0 + 5810ull;
+        memset(g_work + CV_GMV_STATS_OFFSET, 0, CV_GMV_STATS_BYTES);
+        *(float *)(g_work + CV_RESET_OFFSET) = 0.f;
+        *cv_label = seq;
+        canvas_harvest();
+        seq++;
+    }
+    ASSERT(cv_gov_tier == CV_GOV_LITE && !gv_mvfg_trusted(V.gen));
+    ASSERT(run_one(33367u, 2950u, 3500u, 0.f) > 0u);
+    ASSERT(cv_pend_order == cv_sh_lite_order && cv_pend_count == cv_sh_lite_count && cv_sh_lite_count < cv_sh_count);
+    cv_gov_tier = CV_GOV_CHEAP;
+    ASSERT(run_one(33367u, 1650u, 3500u, 0.f) > 0u);
+    ASSERT(cv_pend_order == cv_sh_cheap_order && cv_pend_count == cv_sh_cheap_count && cv_sh_cheap_count < cv_sh_lite_count);
+
+    /* pc-lite (g_cv_lite == 3) stays completely isolated from own-flow tier orders */
+    canvas_forget_pool();
+    arm_std_mv();
+    g_cv_lite = 3; g_pre_work_sz = CV_PCL_POOL_HY;
+    canvas_forget_pool();
+    for (int i = 0; i < 4; i++) ASSERT(run_one(33367u, 4500u, 6000u, 0.f) > 0u && cv_pend_order == cv_pc_order);
+    g_cv_lite = 0; g_pre_work_sz = CV_POOL_BYTES;
+
+    printf("C governor unit, own-flow tiers (FULL/LITE/CHEAP), warm transitions & F1/F2 checks passed (F1 step-down in %.2f s)\n",
+           (double)down_us / 1e6);
     return 0;
 }
 """
@@ -326,7 +490,9 @@ def build_bin() -> pathlib.Path:
                  ("static void *g_pre_work = work;", "static void *g_pre_work;"),
                  ("return n == sizeof(ctl) ? ctl : 0;", "return n == 0x20000u ? ctl : 0;")):
         h = h.replace(a, b)
-    tm = KV.TEST_MAIN[:KV.TEST_MAIN.index("int main(void)")]
+    tm = KV.TEST_MAIN[:KV.TEST_MAIN.index("int main(void)")].replace(
+        "return CV_POOL_BYTES;", "return g_cv_lite == 3 ? CV_PCL_POOL_HY : CV_POOL_BYTES;"
+    )
     decls = KV.between("#define PD_SLOTS", "// descriptors (same encodings")
     pstruct = KV.between("#define PD_DIR", "static const char *pdz_name")
     wide = KV.between("// ---- gv_wide: IO thread", "// ---- gv_wide end")
