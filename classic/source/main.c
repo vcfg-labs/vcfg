@@ -5144,8 +5144,6 @@ static void *mon_thread(void *arg)
             cc_window_log(vs.processTime - win_t);
             if (g_lp.frames || g_lp.drops) {   // LOOP line, same 2 s window as CADENCE
                 char lpb[384];
-                if (g_lp.per.n >= 8u)
-                    __atomic_store_n(&cv_lp_per_us, (uint32_t)(lp_avg_ms(&g_lp.per) * 1000.0 + 0.5), __ATOMIC_RELAXED);
                 lp_format(lpb, sizeof(lpb), &g_lp, __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
                 lgd("%s", lpb);
                 lp_window_reset(&g_lp);

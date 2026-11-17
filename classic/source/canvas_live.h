@@ -67,23 +67,19 @@ static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: th
 #define CV_EGO_CONF 30u
 #define CV_EGO_MAX_DROPS 5u
 #define CV_EGO_SH_TAKE 4u                   /* unconfirmed egomo shadow duty cycle: 4 / 32 frames (~0.5 ms/frame avg) */
-#define CV_EGO_SH_DT_MAX_US 34500u          /* skip egomo shadow completely when game frame period > 34.5 ms */
-#define CV_EGO_SLOW_STRIKES 3u              /* consecutive moving active windows > 2.0 ms & > 34.5 ms before lite / off */
-#define CV_EGO_SLOW_RETRY_US 180000000ull   /* one retry probe 3 min after runtime FPS guard turned egomo off */
 _Static_assert(CV_TABLE_BYTES <= CV_EGO_TAB && CV_EGO_TAB + 256u <= CV_STAMPS, "egomo table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_EGO_STAMP && CV_EGO_STAMP + CV_EGO_NSTAMPS * 8u <= CV_DCB, "egomo stamps");
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 256u) * 4u <= CV_SLOT_BYTES, "egomo probed DCB");
 static void *cv_ego_buf;
-static int cv_ego_state;                    /* 0 not tried, 1 ready, -1 off for the session, -2 off until retry probe */
+static int cv_ego_state;                    /* 0 not tried, 1 ready, -1 off for the session */
 static uint32_t cv_ego_off[5];
-static uint32_t cv_ego_pend, cv_ego_spend, cv_ego_spar, cv_ego_pseq, cv_ego_pprobe, cv_ego_pn, cv_ego_lite, cv_ego_per_n;
+static uint32_t cv_ego_pend, cv_ego_spend, cv_ego_spar, cv_ego_pseq, cv_ego_pprobe, cv_ego_pn;
 static uint32_t cv_ego_conf, cv_ego_good, cv_ego_bad, cv_ego_neutral, cv_ego_run, cv_ego_logged, cv_ego_drops;
 static uint32_t cv_ego_wgood, cv_ego_wbad, cv_ego_wneutral, cv_ego_used, cv_ego_shadow_n, cv_ego_frames, cv_ego_tn;
-static uint32_t cv_ego_atn, cv_ego_amov, cv_ego_slow_win, cv_ego_slow_retried;
 static uint32_t cv_ego_why_logged, cv_ego_conf_seq, cv_ego_coex_seq0, cv_ego_last_src, cv_ego_coex_conf;
-static uint32_t cv_ego_sh_seq0, cv_ego_sh_armed, cv_ego_dt_logged;
-static uint64_t cv_ego_coex_addr, cv_ego_slow_off_t;
-static uint64_t cv_ego_ticks, cv_ego_aticks, cv_ego_pticks[6], cv_ego_bticks, cv_ego_prev_cpu, cv_ego_per_sum;
+static uint32_t cv_ego_sh_seq0, cv_ego_sh_armed;
+static uint64_t cv_ego_coex_addr;
+static uint64_t cv_ego_ticks, cv_ego_pticks[6], cv_ego_bticks;
 #endif
 _Static_assert(sizeof(cv_weights) == CV_WEIGHT_BYTES, "canvas packed weights");
 
@@ -487,7 +483,7 @@ static volatile uint32_t *cv_label;
 static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
 /* LOOP line (loop_probe.h): submit time of the canvas frame cv_lp_sub_seq, and the last window's canvas GPU time */
 static volatile uint64_t cv_lp_sub_t;
-static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us, cv_lp_per_us;
+static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
 static uint32_t cv_last_dt, cv_pending_dt, cv_last_handle;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
@@ -503,6 +499,85 @@ static uint64_t cv_stop_t, cv_fault_t;
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
+
+/* Unified GPU budget governor: selects synthesis tier {0: FULL, 1: LITE, 2: CHEAP, 3: OFF} across all modes from a
+   24-frame (~0.8 s) median / missed-vblank window and GPU slack; exponential probe backoff; GAME_BOUND one-shot latch. */
+enum { CV_GOV_FULL = 0u, CV_GOV_LITE = 1u, CV_GOV_CHEAP = 2u, CV_GOV_OFF = 3u, CV_GOV_WIN = 24u, CV_GOV_VB_US = 16683u };
+static uint32_t cv_gov_dt[CV_GOV_WIN], cv_gov_gpu[CV_GOV_WIN], cv_gov_slack[CV_GOV_WIN];
+static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_gov_bound, cv_gov_bound_logged;
+static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_good, cv_gov_busy, cv_gov_vec_prev, cv_gov_pend_cold;
+static uint64_t cv_gov_down_t;
+
+static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
+{
+    uint32_t s[CV_GOV_WIN];
+    for (uint32_t i = 0; i < CV_GOV_WIN; ++i) s[i] = in[i];
+    for (uint32_t i = 1; i < CV_GOV_WIN; ++i) {
+        uint32_t x = s[i], j = i;
+        while (j && s[j - 1u] > x) { s[j] = s[j - 1u]; --j; }
+        s[j] = x;
+    }
+    if (p25_out) *p25_out = s[CV_GOV_WIN / 4u];
+    return (s[CV_GOV_WIN / 2u - 1u] + s[CV_GOV_WIN / 2u]) / 2u;
+}
+static void cv_gov_clear_win(void) { cv_gov_n = cv_gov_pos = cv_gov_hold = cv_gov_busy = 0u; }
+static void cv_gov_reset(void)
+{
+    cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = cv_gov_bound_logged = 0u;
+    cv_gov_backoff = cv_gov_probing = cv_gov_good = cv_gov_vec_prev = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull;
+}
+static uint32_t cv_gov_down(uint32_t next, uint64_t now)
+{
+    uint32_t prev = cv_gov_tier; cv_gov_tier = next;
+    if (cv_gov_probing && cv_gov_backoff < 4u) cv_gov_backoff++;
+    cv_gov_probing = cv_gov_good = 0u; cv_gov_down_t = now; cv_gov_clear_win();
+    return prev;
+}
+static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
+{
+    if (dt_us < 4000u || dt_us > 100000u) return;
+    cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us;
+    cv_gov_pos = (cv_gov_pos + 1u) % CV_GOV_WIN;
+    if (cv_gov_n < CV_GOV_WIN) cv_gov_n++;
+    if (++cv_gov_hold < CV_GOV_WIN || cv_gov_n < CV_GOV_WIN) return;
+    uint32_t p25 = 0u, med = cv_gov_med24(cv_gov_dt, &p25), gpu_med = cv_gov_med24(cv_gov_gpu, 0);
+    if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
+    else if (cv_gov_tier >= CV_GOV_CHEAP && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
+    uint32_t t_nat = cv_gov_is60 ? CV_GOV_VB_US : (2u * CV_GOV_VB_US), cheap = g_cv_lite >= 3 ? CV_GOV_FULL : CV_GOV_CHEAP;
+    uint32_t thr_med = t_nat + (CV_GOV_VB_US >> 4), thr_miss = t_nat + (CV_GOV_VB_US >> 3), n_miss = 0u;
+    for (uint32_t i = 0; i < CV_GOV_WIN; ++i) if (cv_gov_dt[i] > thr_miss) n_miss++;
+    if (med > thr_med && n_miss >= 6u && cv_gov_med24(cv_gov_slack, 0) < 5000u) {
+        cv_gov_good = 0u;
+        if (cv_gov_tier < cheap) {
+            uint32_t prev = cv_gov_down(cv_gov_tier + 1u, now);
+            lg("CANVAS: budget governor: period %u us > %u us (%u/%u missed, gpu %u us): tier %u -> %u\n",
+               med, t_nat, n_miss, CV_GOV_WIN, gpu_med, prev, cv_gov_tier);
+        } else if ((med > gpu_med ? med - gpu_med : 0u) > thr_miss) {
+            cv_gov_bound = 1u;
+            if (!cv_gov_bound_logged && (cv_gov_bound_logged = 1u))
+                lg("CANVAS: budget governor: game-bound (%u us - gpu %u us > %u us): staying on tier %u\n",
+                   med, gpu_med, thr_miss, cv_gov_tier);
+        } else if (cv_gov_tier < CV_GOV_OFF && (cv_gov_is60 || g_cv_lite >= 3)) {
+            uint32_t prev = cv_gov_down(CV_GOV_OFF, now);
+            lg("CANVAS: budget governor: period %u us > %u us on cheapest tier (gpu %u us): tier %u -> 3 (off)\n",
+               med, t_nat, gpu_med, prev);
+        }
+    } else if (med <= thr_med && n_miss <= 2u) {
+        cv_gov_bound = 0u;
+        if (cv_gov_probing && ++cv_gov_good >= 900u) cv_gov_probing = 0u;
+        else if (!cv_gov_probing) cv_gov_good++;
+        if (cv_gov_good >= 1800u && cv_gov_backoff > 0u) { cv_gov_backoff--; cv_gov_good = 0u; }
+        if (cv_gov_tier > CV_GOV_FULL && cv_gov_good >= 36u && now >= cv_gov_down_t &&
+            now - cv_gov_down_t >= (15000000ull << cv_gov_backoff)) {
+            uint32_t prev = cv_gov_tier;
+            cv_gov_tier = (prev == CV_GOV_OFF && g_cv_lite >= 3) ? CV_GOV_FULL : (prev - 1u);
+            cv_gov_probing = 1u; cv_gov_down_t = now; cv_gov_good = 0u; cv_gov_clear_win();
+            if (prev == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+            lg("CANVAS: budget governor: probe tier %u -> %u (period %u us <= %u us, pause %u s)\n",
+               prev, cv_gov_tier, med, thr_med, 15u << cv_gov_backoff);
+        }
+    } else cv_gov_good = 0u;
+}
 #ifndef CV_DEPTH_FG
 #define CV_DEPTH_FG 0u
 #endif
@@ -613,8 +688,6 @@ static uint32_t cv_mv_why;
    previous frame was mv mode with seq - 1 and the same velocity target generation, and this frame is not cold) and
    A's depth (zuse); otherwise this frame takes cv_mv_order (the gmv gather with the first three flags). */
 static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 2u;
-static uint32_t cv_pc_slow, cv_pc_slow_win, cv_pc_slow_tries, cv_pc_win_n;   /* pcfps guard (canvas_harvest window) */
-static uint64_t cv_pc_slow_t, cv_pc_win_dt;
 #endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
@@ -1028,10 +1101,7 @@ static void canvas_forget_pool(void)
         __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
     }
 #endif
-#if CV_MV_FG && CV_PC
-    cv_pc_slow = cv_pc_slow_win = cv_pc_slow_tries = cv_pc_win_n = 0u;
-    cv_pc_slow_t = cv_pc_win_dt = 0ull;
-#endif
+    cv_gov_reset();
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
     cv_label = NULL;
     canvas_invalidate();
@@ -1317,22 +1387,6 @@ static void canvas_ego_dropped(void)
 
 static int canvas_ego_ready(void)
 {
-    if (cv_ego_state == -2) {
-        if (!cv_ego_slow_retried) {
-            uint64_t now = sceKernelGetProcessTime();
-            if (cv_ego_slow_off_t && now >= cv_ego_slow_off_t && now - cv_ego_slow_off_t >= CV_EGO_SLOW_RETRY_US) {
-                cv_ego_slow_retried = 1u;
-                cv_ego_state = 1;
-                cv_ego_lite = 1u;
-                cv_ego_slow_win = 0u;
-                cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u;
-                lg("CANVAS: egomo runtime guard retry probe after %.0f s: re-trying in lite mode\n",
-                   (double)(now - cv_ego_slow_off_t) / 1e6);
-                return 1;
-            }
-        }
-        return 0;
-    }
     if (cv_ego_state) return cv_ego_state > 0;
     cv_ego_state = -1;
     size_t fa = 0;
@@ -1403,7 +1457,7 @@ static void canvas_ego_judge(int r)
            cv_ego_conf ? "CONFIRMED (bad <= 20%): used for the generated frame" : "dropped back to the shadow",
            cv_ego_good, cv_ego_neutral, cv_ego_bad, cv_ego_run >= 15u ? ", 15 bad in a row" : "");
         cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
-        cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u;
+        cv_ego_sh_armed = 0u;
         gv_egomo_confirm((int)cv_ego_conf);
         if (!cv_ego_conf) canvas_ego_dropped();
     }
@@ -1418,7 +1472,7 @@ static void canvas_ego_window(int frames)
         else
             lg("CANVAS: egomo no frame in a whole window: no longer confirmed\n");
         cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0;
-        cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u;
+        cv_ego_sh_armed = 0u;
         gv_egomo_confirm(0);
         if (frames) canvas_ego_dropped();
     }
@@ -1594,9 +1648,11 @@ static void canvas_harvest(void)
     }
     cv_last_cpu = cv_cpu;
     cv_last_gpu = t[0];
+    uint64_t gov_ticks = 0;
     {   /* netpool statistics: GPU time of this canvas DCB without the wait for the flip */
         uint64_t ft = t[cv_pend_count] - t[0];
         ft = ft > fence ? ft - fence : 0;
+        gov_ticks = ft;
         __atomic_add_fetch(&cv_np_gpu_sum, ft, __ATOMIC_RELAXED);
         if (ft > __atomic_load_n(&cv_np_gpu_max, __ATOMIC_RELAXED)) __atomic_store_n(&cv_np_gpu_max, ft, __ATOMIC_RELAXED);
         __atomic_add_fetch(&cv_np_gpu_n, 1u, __ATOMIC_RELAXED);
@@ -1644,7 +1700,7 @@ static void canvas_harvest(void)
             canvas_cam_judge(r);
         }
         volatile uint64_t *cs = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_CAM_STAMP);
-        if (cs[1] > cs[0]) { cv_cam_ticks += cs[1] - cs[0]; cv_cam_tn++; }
+        if (cs[1] > cs[0]) { uint64_t ct = cs[1] - cs[0]; cv_cam_ticks += ct; gov_ticks += ct; cv_cam_tn++; }
         cs[0] = cs[1] = 0;
         cv_cam_pend = 0;
         cv_mv_pend = 0;
@@ -1652,32 +1708,19 @@ static void canvas_harvest(void)
 #endif
 #if CV_EGOMO
     if (cv_ego_pend) {   /* an egomo frame: its own trust (canvas_ego_judge), none of the game-vector state below */
-        int ego_act = !cv_ego_spend;
-        if (ego_act) {
-            if (cv_ego_prev_cpu && cv_cpu > cv_ego_prev_cpu && cv_cpu - cv_ego_prev_cpu < 200000ull) {
-                cv_ego_per_sum += cv_cpu - cv_ego_prev_cpu;
-                cv_ego_per_n++;
-            }
-            cv_ego_prev_cpu = cv_cpu;
-        } else {
-            cv_ego_prev_cpu = 0ull;
-        }
         if (reason == 0.f) {
             const uint8_t *es = (const uint8_t *)cv_ego_buf + ((cv_ego_spar ^ 1u) ? 0x158000u : 0x148000u);
             cv_np_fresh(es, CV_EGO_SAMP_BYTES);
             gv_egomo_submit_samples(es, cv_ego_pseq);
             const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
-            int r = canvas_mv_check(cst);
-            if (ego_act && (r != 0 || *((const volatile float *)(g_work + CV_O(RESET)) + 2) >= .02f))
-                cv_ego_amov++;
-            canvas_ego_judge(r);
+            canvas_ego_judge(canvas_mv_check(cst));
         }
         volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
         if (es[1] > es[0]) {
             uint64_t etick = es[1] - es[0];
             cv_ego_ticks += etick;
+            gov_ticks += etick;
             cv_ego_tn++;
-            if (ego_act) { cv_ego_aticks += etick; cv_ego_atn++; }
             if (cv_ego_pprobe) {
                 uint64_t cur = es[0];
                 for (uint32_t ei = 0u; ei < 6u; ++ei) {
@@ -1847,6 +1890,12 @@ static void canvas_harvest(void)
     }
     cv_mv_pend = 0;
 #endif
+    if (reason == 0.f && !cv_gov_pend_cold) {
+        uint32_t gpu_us = cv_rate ? (uint32_t)((gov_ticks * 1000ull) / cv_rate)
+                                  : (cv_pend_order == cv_mv_order ? 2000u : 5500u);
+        uint32_t slk_us = cv_rate ? (uint32_t)((fence * 1000ull) / cv_rate) : 0u;
+        cv_gov_sample(sceKernelGetProcessTime(), cv_pending_dt, gpu_us, slk_us);
+    }
     if (reason != 0.f) {
         __atomic_add_fetch(&cv_np_gpu_copies, 1u, __ATOMIC_RELAXED);
         cv_copies++;
@@ -1932,63 +1981,11 @@ static void canvas_harvest(void)
                (double)cpu_max / 1000.0, cpu_n);
         }
         canvas_ego_window(1);
-        if (cv_ego_state > 0 && cv_ego_atn >= 8u && cv_ego_amov >= 8u) {
-            double aego_ms = cv_rate ? (double)cv_ego_aticks / ((double)cv_rate * (double)cv_ego_atn) : 0.0;
-            uint32_t lp_us = __atomic_load_n(&cv_lp_per_us, __ATOMIC_RELAXED);
-            double per_ms = lp_us ? (double)lp_us / 1000.0 :
-                            (cv_ego_per_n ? (double)cv_ego_per_sum / (1000.0 * (double)cv_ego_per_n) : 0.0);
-            if (aego_ms > 2.0 && per_ms > 34.5) {
-                if (++cv_ego_slow_win >= CV_EGO_SLOW_STRIKES) {
-                    cv_ego_slow_win = 0u;
-                    if (!cv_ego_lite) {
-                        cv_ego_lite = 1u;
-                        lg("CANVAS: egomo %.3f ms (> 2.0 ms) with frame period %.1f ms (> 34.5 ms) for %u moving windows: "
-                           "stepping down to lite mode\n", aego_ms, per_ms, CV_EGO_SLOW_STRIKES);
-                    } else {
-                        cv_ego_state = cv_ego_slow_retried ? -1 : -2;
-                        cv_ego_slow_off_t = cv_cpu ? cv_cpu : sceKernelGetProcessTime();
-                        if (cv_ego_conf) { cv_ego_conf = 0u; gv_egomo_confirm(0); }
-                        cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0u;
-                        cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u;
-                        lg("CANVAS: egomo %.3f ms (> 2.0 ms) with frame period %.1f ms (> 34.5 ms) in lite mode (%u moving windows): "
-                           "%s\n", aego_ms, per_ms, CV_EGO_SLOW_STRIKES,
-                           cv_ego_state == -2 ? "off, one retry probe in 3 min" : "off for this session");
-                    }
-                }
-            } else {
-                cv_ego_slow_win = 0u;
-            }
-        }
     } else if (cv_ego_conf) {
         canvas_ego_window(0);
     }
-    cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0; cv_ego_ticks = cv_ego_aticks = 0; cv_ego_tn = cv_ego_atn = cv_ego_amov = 0;
-    cv_ego_per_sum = 0; cv_ego_per_n = 0;
+    cv_ego_frames = cv_ego_used = cv_ego_shadow_n = 0; cv_ego_ticks = 0; cv_ego_tn = 0;
     memset(cv_ego_pticks, 0, sizeof(cv_ego_pticks)); cv_ego_bticks = 0; cv_ego_pn = 0;
-#endif
-#if CV_MV_FG && CV_PC
-    /* pcfps: the pcnet costs ~5 ms of GPU a generated frame, the gmv gather path ~0.5 ms. A game that already runs
-       under 30 fps with the pcnet on (beta10 CUSA13323: 24.6 flips/s while LOCKED on confirmed vectors, canvas 5.6 ms)
-       gets the gather path: 3 windows in a row whose pcnet frames had an average game frame period > 34.5 ms. One
-       retry after 3 minutes, up to 3 times; then the gather path for the session. */
-    if (cv_pc_slow) {
-        uint64_t pnow = cv_cpu ? cv_cpu : sceKernelGetProcessTime();
-        if (cv_pc_slow_tries < 3u && cv_pc_slow_t && pnow >= cv_pc_slow_t && pnow - cv_pc_slow_t >= 180000000ull) {
-            cv_pc_slow = 0u; cv_pc_slow_win = 0u; cv_pc_slow_tries++;
-            lg("CANVAS: pcnet fps guard: retry %u of 3 after 3 min\n", cv_pc_slow_tries);
-        }
-    } else if (cv_pc_win_n >= 60u) {
-        uint32_t pavg = (uint32_t)(cv_pc_win_dt / cv_pc_win_n);
-        if (pavg > 34500u) {
-            if (++cv_pc_slow_win >= 3u) {
-                cv_pc_slow = 1u; cv_pc_slow_win = 0u;
-                cv_pc_slow_t = cv_cpu ? cv_cpu : sceKernelGetProcessTime();
-                lg("CANVAS: pcnet fps guard: game frame period %u us > 34500 us in 3 windows with the pcnet on: gmv gather path "
-                   "(%s)\n", pavg, cv_pc_slow_tries < 3u ? "retry in 3 min" : "for this session");
-            }
-        } else cv_pc_slow_win = 0u;
-    }
-    cv_pc_win_n = 0u; cv_pc_win_dt = 0ull;
 #endif
 #if CV_DEPTH_FG
     if (cv_zn_read || cv_zn_bad)
@@ -2035,12 +2032,20 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
+        if (++cv_gov_busy >= 4u && cv_gov_tier < CV_GOV_OFF) {
+            uint32_t prev = cv_gov_down(cv_gov_tier + 1u, sceKernelGetProcessTime());
+            lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u\n", prev, cv_gov_tier);
+        }
         if (++cv_busy_run == 90u)
             lg("CANVAS: canvas frame seq %u still on the GPU after %u frames: native frames until it finishes\n",
                cv_pending_seq, cv_busy_run);
         return 0;
     }
-    cv_busy_run = 0;
+    cv_busy_run = 0; cv_gov_busy = 0u;
+    if (cv_gov_tier == CV_GOV_OFF) {
+        cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
+        if (cv_gov_tier == CV_GOV_OFF) { cv_last_dt = dt_us; return 0; }
+    }
     uint8_t *page = cv_ctl + slot * CV_SLOT_BYTES;
     uint32_t *t = (uint32_t *)page;
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
@@ -2105,7 +2110,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
                cv_addr(cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
-        zf[0] = 1u; zf[1] = zuse; zf[2] = (uint32_t)(zrev != 0);
+        zf[0] = 1u; zf[1] = cv_gov_tier ? 0u : zuse; zf[2] = (uint32_t)(zrev != 0);
 #if defined(GV_HAS_SCAN)
         if (!gv_zfg_mbs()) zf[1] = 0u;   /* gv_scan: depth_mbs exits (the net order's frame as without depth); the gmv
                                             passes still get zuse (gf[1]) for the check of the vectors */
@@ -2177,7 +2182,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (gv_egomo_on()) {
         /* egomo runs whenever the midpoint frame would otherwise be built on own flow (no game vectors, or game-vector
            candidate still unconfirmed / failed check) and yields only to confirmed game vectors (or active cam_mv). */
-        if (!cv_ego_buf) { cv_ego_sh_armed = 0u; cv_ego_dt_logged = 0u; }
+        if (!cv_ego_buf) cv_ego_sh_armed = 0u;
         uint32_t ego_why = 0u;
         if (cammode) ego_why = 2u;
         else if (vtgt && !vtgt_unconf) ego_why = 1u;
@@ -2185,17 +2190,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         else if (!zread) ego_why = 4u;
         else if (cold) ego_why = 5u;
         else if (cv_ego_drops >= CV_EGO_MAX_DROPS) ego_why = 6u;
-        else if (!canvas_ego_ready()) ego_why = (cv_ego_state == -2 || (cv_ego_state < 0 && cv_ego_slow_retried)) ? 10u : 7u;
-        else if (!cv_ego_conf && dt_us > CV_EGO_SH_DT_MAX_US) ego_why = 9u;
+        else if (!canvas_ego_ready()) ego_why = 7u;
         if (ego_why) {
             if (ego_why == 1u || ego_why == 2u) cv_ego_logged = 0u;
-            if (ego_why == 9u) {
-                if (!cv_ego_dt_logged) {
-                    cv_ego_dt_logged = 1u;
-                    lg("CANVAS: egomo shadow skipped: game frame period %u us > %u us (seq=%u)\n",
-                       dt_us, CV_EGO_SH_DT_MAX_US, seq);
-                }
-            } else if (ego_why != cv_ego_why_logged) {
+            if (ego_why != cv_ego_why_logged) {
                 if (ego_why == 1u)
                     lg("CANVAS: egomo off: yielding to confirmed game vectors %010llx (seq=%u)\n",
                        (unsigned long long)maddr, seq);
@@ -2206,14 +2204,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                        ego_why == 4u ? "no depth target yet" :
                        ego_why == 5u ? "cold frame" :
                        ego_why == 6u ? "dropped 5 times this session" :
-                       ego_why == 10u ? (cv_ego_state == -2 ? "runtime FPS guard (retry in 3 min)"
-                                                            : "runtime FPS guard (off for session)") :
                                        "FlexibleMemory unavailable", seq);
                 cv_ego_why_logged = ego_why;
             }
         } else {
             if (!cv_ego_conf && !cv_ego_sh_armed) { cv_ego_sh_seq0 = seq; cv_ego_sh_armed = 1u; }
-            int ego_take = cv_ego_conf ? 1 : (((seq - cv_ego_sh_seq0) & 31u) < CV_EGO_SH_TAKE);
+            uint32_t sh_take = cv_gov_tier >= CV_GOV_CHEAP ? 1u : cv_gov_tier ? 2u : CV_EGO_SH_TAKE;
+            int ego_take = cv_ego_conf ? 1 : (((seq - cv_ego_sh_seq0) & 31u) < sh_take);
             if (vtgt_unconf && mvmode) {
                 if (!cv_ego_coex_conf) cv_ego_coex_seq0 = seq;
                 if (cv_ego_coex_addr != maddr || cv_ego_coex_conf != (1u + cv_ego_conf)) {
@@ -2303,6 +2300,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
     }
 #endif
+    if (mvmode && !shadow && !cv_gov_vec_prev && cv_gov_tier > CV_GOV_FULL) { uint32_t k60 = cv_gov_is60; cv_gov_reset(); cv_gov_is60 = k60; }
+    cv_gov_vec_prev = (uint32_t)(mvmode && !shadow);
     if (mvmode) {
         gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
         gf[3] = g_hud_packed;   /* gmv_gather: v2.36 hud file rectangle / circle (8 px units), 0 = none */
@@ -2311,7 +2310,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             uint32_t *g2 = t + CV_GFLAGS2 / 4u;
             g2[0] = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE); g2[1] = g2[2] = g2[3] = 0;
 #ifdef CV_F1Q
-            g2[1] = __atomic_load_n(&cv_f1q, __ATOMIC_ACQUIRE);   /* F1q on / off (mv mode: zread) */
+            g2[1] = cv_gov_tier >= CV_GOV_CHEAP ? 0u : __atomic_load_n(&cv_f1q, __ATOMIC_ACQUIRE);   /* F1q on / off */
 #endif
         }
 #endif
@@ -2336,9 +2335,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 cv_pcw_glogged = (uint32_t)wguard;
             }
 #endif
-            if (cv_pc_slow && g_cv_lite < 3) wguard = 1;   /* pcfps: the gather path (full / lite only; pc-lite has no gather) */
-            pcmode = !shadow && !wguard && (fl & 16u) && vok && zuse;
-            if (pcmode && g_cv_lite < 3 && !t[60]) { cv_pc_win_n++; cv_pc_win_dt += dt_us < 100000u ? dt_us : 100000u; }
+            int gov_gather = cv_gov_tier > CV_GOV_FULL && g_cv_lite < 3;
+            pcmode = !shadow && !wguard && !gov_gather && (fl & 16u) && vok && zuse;
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
 #if CV_WIDE
@@ -2358,7 +2356,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             }
             make_v(t + CV_PC_WB / 4u, cv_pc_wb_addr(CV_PC_WB_VQ_OFFSET), CV_PC_WB_BYTES);
             if (pcmode) cv_pcn_used++;
-            else if ((fl & 16u) && !shadow && !wguard) cv_pcn_noa++;
+            else if ((fl & 16u) && !shadow && !wguard && !gov_gather) cv_pcn_noa++;
             if ((uint32_t)pcmode != cv_pc_logged && (pcmode || (fl & 16u) || cv_pc_logged == 1u)) {
                 lg("CANVAS: pcnet vq %s (net flag %u, A vectors %s, depth A %s) seq=%u\n", pcmode ? "on" : "off",
                    (fl >> 4) & 1u, vok ? "valid" : "not valid", zuse ? "valid" : "not valid", seq);
@@ -2483,7 +2481,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         int c2_cold = t[60] || !cv_c2_warm;
         uint32_t *pf = t + CV_PTABLE / 4u;
         pf[0] = (uint32_t)c2_cold;
-        pf[1] = ((fl >> 5) & 3u) | (__atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) ? 4u : 0u);
+        pf[1] = ((fl >> 5) & 3u) | ((__atomic_load_n(&cv_c2_bic, __ATOMIC_ACQUIRE) && !cv_gov_tier) ? 4u : 0u);
         pf[2] = pf[3] = 0u;
         canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + cv_pc_buf_c2[10][0], 480u, 270u, 480u, 12u);
         canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + cv_pc_buf_c2[11][0], 480u, 270u, 480u, 12u);
@@ -2567,7 +2565,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         _Static_assert(0x0C8000u <= CV_HUD_OFFSET && 0x0C8000u <= CV_A4_OFFSET && 0x0C8000u <= CV_GMV_VEC_OFFSET, "egomo garlic scratch");
         int ego_garlic = pool && !(g_cv_np & CV_NP_SCRATCH);                              /* transient pyramids & raw vectors in WB_GARLIC scratch (0 B extra DM) */
         uint64_t esrc = ego_garlic ? pool : ebase + 0x080000u;                            /* flex fallback: the arena's own +0x080000.. (never aliases ego_vec_out at +0) */
-        uint32_t ego_lite = (cv_ego_lite || shadow) ? 2u : 0u;
+        uint32_t ego_lite = (cv_gov_tier || shadow) ? 2u : 0u;
         uint32_t ego_warm = (!cold && cv_ego_pseq != 0u && seq == cv_ego_pseq + 1u) ? 0u : 4u;
         et[28] = (uint32_t)(zrev != 0) | ego_lite | ego_warm; et[29] = seq;
         memcpy(&et[30], &efx, 4u); memcpy(&et[31], &efy, 4u);                             /* +0x70 {flags, seq, fx, fy} */
@@ -2701,6 +2699,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_last_dfmt = dfmt;
     cv_last_dt = dt_us;
     cv_pending_dt = dt_us;
+    cv_gov_pend_cold = t[61];
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_MV_FG
     cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
