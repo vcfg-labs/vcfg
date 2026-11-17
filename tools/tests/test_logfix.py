@@ -432,7 +432,7 @@ static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t 
 {diag_fn}
 
 static int gv_zfg_on(void) {{ return g_zfg; }}
-static void gv_zfg_invalid(void) {{}}
+static void gv_zfg_invalid(uint32_t gen) {{}}
 static void gv_zfg_stale(uint32_t gen, int on) {{ (void)gen; (void)on; }}
 static void gv_zfg_good(void) {{}}
 static int gv_mvfg_on(void) {{ return g_mvfg; }}
@@ -911,7 +911,7 @@ static void lg(const char *fmt, ...) {{
 
 static int gv_zfg_on(void) {{ return 0; }}
 static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *b, int *r, uint32_t *g) {{ (void)t;(void)a;(void)b;(void)r;(void)g; return 0; }}
-static void gv_zfg_invalid(void) {{}}
+static void gv_zfg_invalid(uint32_t gen) {{}}
 static void gv_zfg_stale(uint32_t gen, int on) {{ (void)gen; (void)on; }}
 static void gv_zfg_good(void) {{}}
 static int gv_mvfg_on(void) {{ return 0; }}

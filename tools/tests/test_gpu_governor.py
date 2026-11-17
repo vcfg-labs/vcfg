@@ -299,12 +299,13 @@ int main(int argc, char **argv)
             uint32_t r = run_one(42000u, 2100u, 10u, 0.f);
             ASSERT(r == 0u || !cv_gov_meas);
         }
-        ASSERT(k == 24 && cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+        /* the cheapest tier adds nothing measurable: the game's own load, one tier up is tried (not full at once) */
+        ASSERT(k == 24 && cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u);
     }
     for (int i = 0; i < 72; i++) run_one(42000u, 5600u, 10u, 0.f);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);                  /* no steps while it is the game */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u);                  /* no steps while it is the game */
     for (int i = 0; i < 30; i++) run_one(33367u, 5600u, 10u, 0.f);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 0u);                  /* recovered */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 0u);                  /* recovered */
     RUN_UNTIL(cv_gov_tier == CV_GOV_CHEAP, 42000u, 60);
     for (int i = 0; i < 48; i++) run_one(42000u, 2100u, 10u, 0.f);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && !cv_gov_meas);                       /* the second measurement waits 30 s */
@@ -317,6 +318,15 @@ int main(int argc, char **argv)
     }
     for (int i = 0; i < 72; i++) run_one(42000u, 2100u, 10u, 0.f);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas); /* a 30 fps title is never switched off */
+    /* review 5: "our cost" is measured again too while the game stays late. The load has moved to the game (late
+       without us, generation adds nothing): the verdict changes; the tier above was implied too dear, so this
+       verdict holds the tier once and the next one tries it */
+    sim_now += 61000000ull;
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 30);
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(42000u, 2100u, 10u, 0.f); } }
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u && cv_gov_trial == 1u && cv_gov_base == 42000u);
+    for (int i = 0; i < 30; i++) run_one(42000u, 2100u, 10u, 0.f);              /* the trial window: adds nothing */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u && !cv_gov_trial);
 
     /* 8. beta13 CUSA08519: "the game's own load" is measured again while the game stays late; on time without us
        then -> our cost at full quality: one tier down, the normal steps again */
@@ -324,17 +334,55 @@ int main(int argc, char **argv)
     arm_std_mv();
     RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 90);
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(42000u, 2100u, 10u, 0.f); } }
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u);
     for (int i = 0; i < 120; i++) run_one(42000u, 5600u, 10u, 0.f);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !cv_gov_meas);   /* the pause (30 s) is not over */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u && !cv_gov_meas);   /* the pause (30 s) is not over */
     sim_now += 31000000ull;
-    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 2u, 42000u, 30);
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 30);
+    ASSERT(cv_gov_meas_tier == CV_GOV_LITE);
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(33367u, 2100u, 10u, 0.f); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 0u);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 0u);                  /* our cost on that tier */
     sim_now += 61000000ull;                                                     /* late without us again: the game */
     RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 90);
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(42000u, 2100u, 10u, 0.f); } }
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u && cv_gov_trial == 1u);
+    /* the tier on trial makes the frames 4 ms later than without generation: its first full window sends it back,
+       no second window without generation and no minutes on the dear tier */
+    { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 30); run_one(46000u, 5600u, 10u, 0.f); } }
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 1u && !cv_gov_meas);
+
+    /* 9. review 4: the game is late on its own (36 ms) and generation adds 9 ms on top (45 ms): late 24/24 both
+       with and without it, but the medians differ by more than the lateness tolerance -> our cost, the cheapest tier
+       stays (the count of late frames alone said "the game" and put full quality back) */
+    canvas_forget_pool();
+    arm_std_mv();
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 45000u, 90);
+    ASSERT(cv_gov_meas_tier == CV_GOV_CHEAP && cv_gov_meas_med == 45000u);
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(36000u, 2100u, 10u, 0.f); } }
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u);
+
+    /* 10. review: the game's own rate changes while the window without generation is collected (a 60 fps scene):
+       the measurement is cancelled and the tier it started from works again - not off until the rate settles, and no
+       verdict from periods of two rates */
+    canvas_forget_pool();
+    arm_std_mv();
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 36700u, 90);
+    for (int i = 0; i < 24; i++) run_one(16683u, 2100u, 10u, 0.f);
+    ASSERT(!cv_gov_meas && cv_gov_tier == CV_GOV_CHEAP && cv_gov_is60 == 1u && cv_gov_bound == 0u);
+
+    /* 11. review: one list of tiers for every step down. pc-lite has full and off only; a 30 fps title on the normal
+       path is never switched off; a 60 fps game is */
+    {
+        int lite0 = g_cv_lite; uint32_t is60_0 = cv_gov_is60;
+        g_cv_lite = 3; cv_gov_is60 = 0u;
+        ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_OFF && cv_gov_cheaper(CV_GOV_OFF) == CV_GOV_OFF);
+        g_cv_lite = 0;
+        ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_CHEAP);
+        ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_CHEAP);
+        cv_gov_is60 = 1u;
+        ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_OFF);
+        g_cv_lite = lite0; cv_gov_is60 = is60_0;
+    }
 
     /* 9. Own-flow tier 0 / 1 / 2 dispatch orders, PM4 packet counts, shadow orders, and pc-lite isolation */
     canvas_forget_pool();

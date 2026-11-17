@@ -203,7 +203,7 @@ int main(void)
     sim_run(50000000u);
     ASSERT(Z.ok);
     sim_depth = 0;
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     uint64_t t_inv = sim_now; uint32_t n_inv = sim_nscan;
     sim_run(600000000u);
     ASSERT(sim_nscan > n_inv);

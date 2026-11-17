@@ -282,7 +282,7 @@ int main(void)
     session("CUSA08519", "01.32", 1, 1);
     tick();
     ASSERT(Z.seeded);
-    gv_zfg_invalid(); tick();
+    gv_zfg_invalid(Z.gen); tick();
     ASSERT(!Z.ok && GC.fails == 0 && GC.zfails == 1 && seen("seeded depth target failed the canvas check (1 of 2 in a row, depth only)"));
     sim_now += 30000000u; tick();
     ASSERT(!Z.ok);                                                   /* depth keeps the 60 s ban */
@@ -348,7 +348,7 @@ int main(void)
     auto_game = 0;                                   /* menu: no scan with >= 16 draws */
     tick();
     ASSERT(V.seeded && Z.seeded && gv_mvfg_seeded() == 1);
-    gv_zfg_invalid(); tick();                        /* no plausible frame since the seed, no game frame */
+    gv_zfg_invalid(Z.gen); tick();                        /* no plausible frame since the seed, no game frame */
     ASSERT(!Z.ok && GC.fails == 0 && fs_writes == 0 && seen("seeded depth target failed the canvas check outside the game"));
     gv_mvfg_invalid(); tick();
     ASSERT(!V.ok && GC.fails == 0 && fs_writes == 0 && gv_mvfg_seeded() == 0);
@@ -356,12 +356,12 @@ int main(void)
     ASSERT(!V.ok && !Z.ok);
     sim_now += 6000000u; tick();                     /* not counted: seeded again after 10 s, not 60 s */
     ASSERT(V.seeded && Z.seeded);
-    gv_zfg_invalid(); tick();                        /* still the menu */
+    gv_zfg_invalid(Z.gen); tick();                        /* still the menu */
     ASSERT(GC.fails == 0 && fs_get(F08519) && fs_unlinks == 0);
     sim_now += 11000000u; tick();
     ASSERT(Z.seeded);
     goods(0, 1);                                     /* one plausible frame of this target since the seed */
-    gv_zfg_invalid(); tick();
+    gv_zfg_invalid(Z.gen); tick();
     ASSERT(GC.fails == 0 && GC.zfails == 1 && strstr(fs_get(F08519), "fails 0\n"));   /* depthfix: depth apart */
     /* a game scan BEFORE the seed only: not counted; a game scan after the seed: counted without evidence */
     fs_put(F08519, good);

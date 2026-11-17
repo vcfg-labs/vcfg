@@ -852,8 +852,36 @@ int main(void)
             uint64_t a0 = V.addr;
             uint32_t lost0 = V.lost;
             int hyp0 = mvw_hyp(a0);
+            int ck = -1;
+            for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a0) ck = k;
+            ASSERT(ck >= 0 && g_mvc[ck].fscan);
+            /* the trace row is T#-only (writer unknown): without a real write seen by the scan there is no report at
+               all, however long the silence lasts */
+            ASSERT(g_mvc[ck].wdraws == 0u && g_mvc[ck].wscan == 0u);
             noev_raw_live = 0;
-            for (uint32_t f = 1u; f <= 300u && V.lost == lost0; ++f) {{
+            for (uint32_t f = 1u; f <= 300u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, 1000u + f);
+            }}
+            ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
+            g_mvc[ck].wdraws = 20u; g_mvc[ck].wscan = g_mvc[ck].fscan;   /* from here: the last complete scan saw the game write it */
+            /* one complete scan backs one report: 300 silent moving frames after a single scan do not set it aside */
+            noev_raw_live = 0;
+            for (uint32_t f = 1u; f <= 300u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+            }}
+            ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
+            /* a scan that sees the surface but no real write into it (a menu reads it) backs nothing */
+            P.scans++; g_mvc[ck].fscan = P.scans; g_mvc[ck].wdraws = 0u;
+            for (uint32_t f = 301u; f <= 500u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+            }}
+            ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
+            /* three complete scans that do see the writes: the third report sets it aside */
+            for (uint32_t f = 501u; f <= 1200u && V.lost == lost0; ++f) {{
+                if (f == 501u || f == 700u || f == 900u) {{ P.scans++; g_mvc[ck].fscan = P.scans; g_mvc[ck].wscan = P.scans; g_mvc[ck].wdraws = 20u; }}
                 sim_now += 33333ull;
                 step_noev_frame(mode, f);
             }}
@@ -1144,7 +1172,7 @@ static void run_scan2_review_cases(void) {{
     ASSERT(Z.ok == 1 && Z.addr == Z_B && Z.w == 1920u && Z.h == 1080u && Z.found == 2u);
 
     /* 4. Z.ok == 0 -> Z_A taken immediately on single scan */
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     ASSERT(Z.ok == 0);
     n = 0;
     emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
@@ -1182,6 +1210,74 @@ static void run_scan2_review_cases(void) {{
     gv_io_tick();
     ASSERT(Z.ok == 0 && Z.want_scan == 1);
     printf("9 zkeep (a): 1920x1080 kept vs 36-draw 960x540 & 1 complete scan, switches on 2nd; Z.ok=0/unusable/unmapped replace at once\\n");
+    /* 7. zuse (beta14 CUSA13323, scan 20): no target yet; a complete game frame where a 960x540 depth has five times the
+          z-tested draws of the 1920x1080 one. The canvas reads only display-size depth: the 1920x1080 target is taken */
+    g_depthfg_txt = "CUSA13323\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(!Z.ok);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 30);
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.w == 1920u && Z.h == 1080u);
+
+    /* 8. zuse: a depth target the canvas cannot read is not 'found' for the scanner. Only a 960x540 depth in the game
+          frame: it is published as before, but the next scan comes at the search pace, not after ZFG_REFRESH_US (120 s);
+          with a 1920x1080 target the scanner rests */
+    gv_zfg_invalid(Z.gen);
+    ASSERT(Z.ok == 0);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_HALF && Z.w == 960u && !z_have());
+    g_scan_state = 0; P.t_scan = g_now;
+    g_now += 20000000ull;
+    gv_io_tick();
+    ASSERT(g_scan_state == 1);
+    pm4_resume_abort(&R.rs); g_scan_state = 0;
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && z_have());
+    g_scan_state = 0; P.t_scan = g_now;
+    g_now += 20000000ull;
+    gv_io_tick();
+    ASSERT(g_scan_state == 0);
+    /* 8b. review 7: the working 1920x1080 target is gone from the frame (the scene now renders at 960x540): one
+           complete scan without it keeps it, the second in a row drops it; the unreadable one is then published and
+           the scanner does not rest on it */
+    ASSERT(Z.ok == 1 && Z.addr == Z_A);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.id_miss == 1u && z_have());
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.addr == Z_HALF && !z_have());
+    /* 9. zuse review: two readable 1920x1080 depth targets in a complete frame; the first is the one the TAA pass
+          reads but has no z-tested draw (clear only), the second has 60 z-tested draws: the second is picked */
+    {{
+        static pm4_frame_t zf;
+        memset(&zf, 0, sizeof(zf));
+        zf.nrt = 2u; zf.draws = 200u;
+        zf.rt[0].d.depth = 1; zf.rt[0].d.fmt = 3u; zf.rt[0].w = 1920u; zf.rt[0].h = 1080u; zf.rt[0].base = Z_B;
+        zf.rt[0].zfunc[7] = 1u; zf.rt[0].score = 60;
+        zf.rt[1].d.depth = 1; zf.rt[1].d.fmt = 3u; zf.rt[1].w = 1920u; zf.rt[1].h = 1080u; zf.rt[1].base = Z_A;
+        zf.rt[1].zfunc[3] = 60u; zf.rt[1].zdraws = 60u; zf.rt[1].score = 50;
+        int old_boost = g_taa_boost; uint64_t old_td = g_taa_depth;
+        g_taa_boost = 1; g_taa_depth = Z_B;
+        ASSERT(!z_evidence(&zf.rt[0]) && z_evidence(&zf.rt[1]));
+        ASSERT(z_pick(&zf) == 1);
+        zf.rt[1].zfunc[3] = 0u;                 /* nothing z-tested in the frame: the old order (the TAA-read one) */
+        ASSERT(z_pick(&zf) == 0);
+        g_taa_boost = old_boost; g_taa_depth = old_td;
+    }}
+    printf("9b zuse: display-size depth wins over a half-size one; an unreadable depth keeps the scanner searching\\n");
+
 
     /* -------------------------------------------------------------------------
        (c) Pin identification & identity revocation (replaces deleted 10 s softban):

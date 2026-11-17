@@ -498,7 +498,7 @@ static int gv_same_title(const char *a, const char *b)
 }
 typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zdraws, flags, samp_ps, samp_cs, slots,
                  seen, scan, tok; int score;
-                 uint32_t wdraws, late, fdraws, fscan, taa; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
+                 uint32_t wdraws, late, fdraws, fscan, wscan, taa; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
                                                                 // sampled late; most draws of a scan frame that saw it
 static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 // TAA resolve pass detector (taa_scan, before mv_score): see there
@@ -751,7 +751,7 @@ static volatile uint32_t g_verdict_req = 0;                // early checkpoint f
 static int gvc_has_v(void);
 #define MVW_N 8
 #define MVW_BAN_MOV_MIN 24u   // minimum real moving frames across a candidate's decodes before session / gvcache ban
-static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; uint32_t sil; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
+static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; uint32_t sil, sil_scan; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
 static volatile uint64_t g_mvw_next_req = 0;             // gv_mvfg_invalid -> mvfg_pick: next decode of this address
 // gv_wide, candidates whose writer no scan saw (gvw_unknown_ok): a new one goes to the canvas check at most every
 // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (IO thread)
@@ -2678,20 +2678,19 @@ static void mv_collect(const pm4_frame_t *f)
 #endif
                     ;
     if (full_scan && V.ok && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
-        int same_v = 0, diff_v = 0, other_v = 0;
+        // identity: the same address with another descriptor is a different surface at once; an address absent from
+        // the frame needs two complete game scans in a row. Another 2-channel target in the frame is no evidence about
+        // this one (review: one frame with an unrelated 16_16 target revoked the identification after a single scan)
+        int same_v = 0, diff_v = 0;
         for (uint32_t i = 0; i < f->nrt; i++) {
             const pm4_rt_t *r = &f->rt[i];
-            if (r->base == V.addr) {
-                if (!r->d.depth && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) &&
-                    r->d.fmt == V.d.fmt && r->d.num == V.d.num && r->w == V.w && r->h == V.h) same_v = 1;
-                else diff_v = 1;
-            } else if (!r->d.depth && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) && r->d.fmt == 5u &&
-                       r->w >= g_dw / 2u && r->h >= g_dh / 2u) {
-                other_v = 1;
-            }
+            if (r->base != V.addr) continue;
+            if (!r->d.depth && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) &&
+                r->d.fmt == V.d.fmt && r->d.num == V.d.num && r->w == V.w && r->h == V.h) same_v = 1;
+            else diff_v = 1;
         }
         if (same_v) V.id_miss = 0u;
-        else if (diff_v || other_v || ++V.id_miss >= 2u) {
+        else if (diff_v || ++V.id_miss >= 2u) {
             uint64_t old_a = V.addr;
             int w = 0;
             for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base != old_a) g_mvc[w++] = g_mvc[k];
@@ -2753,6 +2752,7 @@ static void mv_collect(const pm4_frame_t *f)
         // 16_16 960x540 target with its writer never reached TRY, every scan was partial -> 'writer unknown')
         int game = g_gvscan && f->draws >= GVW_GAME_DRAWS;
         if ((full || game) && real > c->wdraws) c->wdraws = real;
+        if (full && real) c->wscan = P.scans + 1u;   // the complete scan that itself saw a real write (mvw_invalid)
         if (full && r->samp_last && 2u * r->samp_last >= f->draws + f->dispatches) c->late = 1;   // read in the second half
         if (r->samp_ps > c->samp_ps) c->samp_ps = r->samp_ps;
         if (r->samp_cs > c->samp_cs) c->samp_cs = r->samp_cs;
@@ -3145,12 +3145,20 @@ static void mvw_invalid(void)
             // evidence against the candidate itself (a buffer that is not the motion vectors). Three such reports
             // (~9 s of a moving picture) set it aside like a failed candidate (MVFG_BAN_US), its decodes untouched.
             // In a menu / video the game does not draw into it: no strike, however long that lasts.
+            // 'Draws into it' is a real write seen by a complete game scan itself (wscan), not the presence of the
+            // surface in the scan (a menu that only reads it) and not a write counted later by a partial scan; and one
+            // scan backs one report, so three reports need three complete scans that saw the writes (review).
             int drawn = 0;
+            uint32_t dscan = 0;
             for (int k = 0; k < g_mvc_n; k++)
-                if (g_mvc[k].base == a) drawn = g_mvc[k].fscan && P.scans + 1u - g_mvc[k].fscan <= 2u;
+                if (g_mvc[k].base == a && g_mvc[k].wscan && P.scans + 1u - g_mvc[k].wscan <= 2u) {
+                    drawn = 1; dscan = g_mvc[k].wscan;
+                }
             int sj = mvw_slot(a);
-            if (drawn && ++g_mvw[sj].sil >= 3u) {
-                g_mvw[sj].sil = 0;
+            int strike = drawn && g_mvw[sj].sil_scan != dscan;
+            if (strike) g_mvw[sj].sil_scan = dscan;
+            if (strike && ++g_mvw[sj].sil >= 3u) {
+                g_mvw[sj].sil = 0; g_mvw[sj].sil_scan = 0;
                 __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
                 V.ok = 0; V.lost++;
                 __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
@@ -3163,7 +3171,7 @@ static void mvw_invalid(void)
                          MVFG_BAN_US / 1000000u, hyp + 1, nh, name);
                 return;
             }
-            if (!drawn) g_mvw[sj].sil = 0;
+            if (!drawn) { g_mvw[sj].sil = 0; g_mvw[sj].sil_scan = 0; }
             if (!mvw_other(a, now)) return;   // the only candidate: its trial goes on
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.ok = 0;
@@ -3692,22 +3700,34 @@ static void probe_scan(void)
            (z->flags & PM4RT_MSAA) ? "MSAA " : "", (z->flags & PM4RT_DISPLAY) ? "DISPLAY " : "", z->decomp,
            z->samp_ps, z->samp_cs, z->samp_draw, z->ordinal, z->score);
     }
+    // Identity of the current depth target: judged once per complete game scan, before any choice of a replacement
+    // (review: counted only on some paths, so a frame whose pick had no z-tested draw, or one that preferred a target
+    // the canvas cannot read, kept the old address for as long as its memory stayed mapped). The same address with the
+    // same size and format: present. The same address with another size or format: a different surface, dropped at
+    // once (the canvas would read the new resource by the old descriptor). Absent: two complete scans in a row.
+    if (g_zfg && !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
+        int same_d = 0, diff_d = 0;
+        for (uint32_t i = 0; i < f->nrt; i++) {
+            const pm4_rt_t *r = &f->rt[i];
+            if (!r->d.depth || r->base != Z.addr) continue;
+            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt) same_d = 1; else diff_d = 1;
+        }
+        if (same_d) Z.id_miss = 0u;
+        else if (diff_d || ++Z.id_miss >= 2u) {
+            uint32_t zg = z_write_begin();
+            __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+            Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
+            uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+            z_write_end(zg);
+            lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr,
+               diff_d ? "another size / format at its address" : "absent in 2 game scans", lost);
+        }
+    }
     int bz = z_pick(f);   // depthfix: TAA-read depth first, then the geometry pass / score
     if (bz < 0) {
-        if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS) {
-            g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
-            if (g_zfg && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ++Z.id_miss >= 2u) {
-                uint32_t zg = z_write_begin();
-                __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
-                Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
-                uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
-                __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
-                z_write_end(zg);
-                lg("GVZ depth target %010llx lost identity (absent in 2 game scans): rescan (lost %u)\n",
-                   (unsigned long long)Z.addr, lost);
-            }
-        }
+        if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0; }
         lg("GVP: no depth target in this frame (menu / loading?)\n");
         if (g_camcb) {
             if (f->draws >= GVW_GAME_DRAWS) (void)gvcam_ensure_mem();
@@ -3748,9 +3768,9 @@ static void probe_scan(void)
         // pick made from a partial walk, so egomo never started. Rules: only a complete walk of a game frame may
         // replace it; a target the canvas cannot use (not 1920x1080) never replaces one it can; and while the current
         // target is still z-tested in the frame (or was proven by the canvas) two complete scans in a row must agree.
+        int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
         uint32_t zg_cur = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         int cur_ok = !(zg_cur & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE);
-        int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
         int new_use = ok && z->w == 1920u && z->h == 1080u && (S.zcap.fmt == 3u || S.zcap.fmt == 1u);
         int cur_use = cur_ok && Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u);
         const char *zkeep = NULL;
@@ -3941,6 +3961,12 @@ static void probe_start_dump(uint64_t now)
 
 // pause before the next scan while the target is missing: 1 s (2 s after a dropped target, max 4 s) in SEARCH mode;
 // otherwise 2 s (10 s after a dropped target), doubling after ZFG_EMPTY_FAST empty scans, at most ZFG_EMPTY_MAX_US
+// zuse: the depth target is found for the scanner only when the frame generator can read it (see z_usable)
+static int z_have(void)
+{
+    return __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) &&
+           (!g_zfg || (Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u)));
+}
 static uint64_t probe_pause_us(int want)
 {
     int fast_search = g_mvsearch && !g_scan_only && !g_cam_only_scan &&
@@ -3987,8 +4013,8 @@ static void probe_tick(void)
                      g_title, g_gvc_game_n, P.scans, Z.ok ? "yes" : "no", g_sum_cmax);
         }
         if (g_scan_state == 0 && !g_probe_diag) {   // a complete scan (not a walker retry): count it if it found nothing
-            if (Z.ok && (!g_mvfg || V.ok || g_mvw_gaveup || g_mv_done)) P.empty = 0;
-            else if (Z.ok && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
+            if (z_have() && (!g_mvfg || V.ok || g_mvw_gaveup || g_mv_done)) P.empty = 0;
+            else if (z_have() && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
             else if (P.empty < 64u) {
                 P.empty++;
                 int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) ||
@@ -4011,7 +4037,7 @@ static void probe_tick(void)
                        !__atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE) && (!GCAM.scans_seen || !GCAM.ncand);
         uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US
                        : (g_cam_only_scan || cam_need) ? GVS_CAM_ONLY_US
-                       : (!Z.ok || z_stale_now() || v_stale_now() ||
+                       : (!z_have() || z_stale_now() || v_stale_now() ||
                           (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (g_cam_only_scan && g_camcb && GCAM.scans_seen >= 2u && GCAM.ncand >= 4) every = ZFG_RESCAN_US;
@@ -4743,13 +4769,23 @@ static int z_rev_of(const pm4_rt_t *z)
     if (GC.z.ok && GC.z.addr == a) return GC.z.zrev;
     return 0;
 }
-static int z_pick_pass(const pm4_frame_t *f, int use_rej)
+// zuse: what the canvas can read (canvas_live.h MV_GATE: z_size) - display-size Z32F / Z16 without MSAA. A depth target
+// of another size is no depth for the frame generator: beta14 CUSA13323 took the 960x540 depth a half-resolution pass
+// reads next to the velocity target ('depth choice: this depth first'), the scanner counted both targets as found and
+// slept for ZFG_REFRESH_US, and the checks of the velocity target stood idle for 121 s (MV_GATE z_size).
+static int z_usable(const pm4_rt_t *z)
+{
+    return !(z->flags & PM4RT_MSAA) && z->w == 1920u && z->h == 1080u && (z->d.fmt == 3u || z->d.fmt == 1u);
+}
+// usable_only: only the targets the canvas can read that the game's geometry wrote in this frame (z_evidence) take part
+static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
     uint32_t bg_zt = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
+        if (usable_only && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
@@ -4766,12 +4802,19 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej)
 }
 static int z_pick(const pm4_frame_t *f)
 {
-    int r = z_pick_pass(f, 1);
+    // zuse: the same choice first among the targets the canvas can read and the geometry wrote in this frame: such a
+    // target wins over one of another size and over one without a z-tested draw (the TAA-read one included; review:
+    // a readable target that is only cleared ranked first and hid a readable one with 60 z-tested draws)
+    if (g_zfg) {
+        int u = z_pick_pass(f, 1, 1);
+        if (u >= 0) return u;
+    }
+    int r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;
-    int all_rej = z_pick_pass(f, 0);
+    int all_rej = z_pick_pass(f, 0, 0);
     if (all_rej >= 0 && !f->abort && f->draws >= GVW_GAME_DRAWS && z_evidence(&f->rt[all_rej])) {
         memset(g_zrej, 0, sizeof(g_zrej));
-        return z_pick_pass(f, 1);
+        return z_pick_pass(f, 1, 0);
     }
     return -1;
 }
@@ -4845,7 +4888,7 @@ static void gvw_flush(void)
 static void gvs_tick(uint64_t now);   // below: SUMMARY lines of a searched title, gv_scan bounds
 static void gvs_prof_line(const char *s);
 static void gvs_prof_flush(void);
-void gv_zfg_invalid(void);
+void gv_zfg_invalid(uint32_t gen);
 
 static int cam_searching_now(void)
 {
@@ -5051,7 +5094,7 @@ static void searchmode_tick(uint64_t now)
         if (!(zg & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !Z.seeded &&
             __atomic_load_n(&Z.mem_addr, __ATOMIC_ACQUIRE) == Z.addr && !__atomic_load_n(&Z.mem_good, __ATOMIC_RELAXED) &&
             __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) == zg)
-            gv_zfg_invalid();
+            gv_zfg_invalid(zg);
     }
     int want = !P.active && !g_mvw_retry_pend && (mv_confirmed_holding() || cam_confirmed_holding() || egomo_confirmed_holding());
     if (!want && cur && (z_stale_now() || v_stale_now())) {
@@ -5324,16 +5367,15 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 }
 
 // the canvas / IO thread saw invalid depth: atomically drop the target and schedule rescan (at most every 10 s)
-void gv_zfg_invalid(void)
+// gen: the generation of the target the caller judged. Only that one is dropped: a target the IO thread has
+// published since then keeps its Z.ok and does not go to the reject list (review: the canvas counted its bad run on
+// the saved generation, the drop took whatever generation was current)
+void gv_zfg_invalid(uint32_t gen)
 {
     if (!g_zfg) return;
-    uint32_t g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-    for (;;) {
-        while (g & 1u) g = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-        if (!__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
-        if (__atomic_compare_exchange_n(&Z.gen, &g, g + 1u, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            break;
-    }
+    uint32_t g = gen;
+    if ((g & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_compare_exchange_n(&Z.gen, &g, g + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     if (!__atomic_exchange_n(&Z.ok, 0, __ATOMIC_ACQ_REL)) {
         z_write_end(g + 1u);
         return;
