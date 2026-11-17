@@ -75,6 +75,7 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
     case 4: ASSERT(a1 == 7); ASSERT(g_logn + a3 < (int64_t)sizeof(g_log)); memcpy(g_log + g_logn, (void *)a2, (size_t)a3); g_logn += (int)a3; g_log[g_logn] = 0; return a3;
     case 6: return 0;
     case 594:
+        if (!strcmp((const char *)a1, "/system/common/lib/libSceLncUtil.sprx")) { *err = 2; return -1; }
         ASSERT(!strcmp((const char *)a1, "/system/common/lib/libSceSystemService.sprx"));
         if (!g_lib_ok) { *err = 2; return -1; }
         *(int *)a3 = 147; return 0;

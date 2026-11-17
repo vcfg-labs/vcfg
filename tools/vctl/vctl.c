@@ -21,6 +21,7 @@ typedef unsigned long uint64_t;
 typedef long intptr_t;
 typedef unsigned int uint32_t;
 typedef int int32_t;
+typedef unsigned long uintptr_t;
 #endif
 
 /* vctl core */
@@ -178,10 +179,15 @@ static int vc_main(void)
         goto done;
     }
     void *p_init = 0, *p_launch = 0, *p_appid = 0, *p_kill = 0;
-    int64_t r1 = VC_SYS(591, handle, "sceLncUtilInitialize", &p_init, 0, 0, 0, &e);
-    int64_t r2 = VC_SYS(591, handle, "sceLncUtilLaunchApp", &p_launch, 0, 0, 0, &e);
-    int64_t r3 = VC_SYS(591, handle, "sceLncUtilGetAppId", &p_appid, 0, 0, 0, &e);
-    int64_t r4 = VC_SYS(591, handle, "sceLncUtilKillApp", &p_kill, 0, 0, 0, &e);
+    /* the sceLncUtil* functions: from the launch utility library when the system has one, else from this library */
+    int h2 = -1;
+    int64_t rl = VC_SYS(594, "/system/common/lib/libSceLncUtil.sprx", 0, &h2, 0, 0, 0, &e);
+    vc_s(c, "lnc util module load -> "); vc_d(c, rl); vc_s(c, " errno "); vc_d(c, e); vc_s(c, " handle "); vc_d(c, h2); vc_end(c);
+    int hl = (rl == 0 && h2 >= 0) ? h2 : handle;
+    int64_t r1 = VC_SYS(591, hl, "sceLncUtilInitialize", &p_init, 0, 0, 0, &e);
+    int64_t r2 = VC_SYS(591, hl, "sceLncUtilLaunchApp", &p_launch, 0, 0, 0, &e);
+    int64_t r3 = VC_SYS(591, hl, "sceLncUtilGetAppId", &p_appid, 0, 0, 0, &e);
+    int64_t r4 = VC_SYS(591, hl, "sceLncUtilKillApp", &p_kill, 0, 0, 0, &e);
     /* the library exports the sceSystemService* names; the sceLncUtil* ones are internal on the owner's firmware
        (the first probe on the console found none of them) */
     void *p_sl = 0, *p_big = 0, *p_sk = 0;
@@ -190,6 +196,27 @@ static int vc_main(void)
     if (VC_SYS(591, handle, "sceSystemServiceKillApp", &p_sk, 0, 0, 0, &e) != 0) p_sk = 0;
     if (r1 != 0) p_init = 0;
     if (r2 != 0) p_launch = 0;
+    /* The launch utility's initializer is not exported, and without it the service answers 0x80940001 (the second
+       console step). The launcher (launcher/src/main.c, do_launch_game) finds it the same way on this firmware and
+       calls it at every launch: sceSystemServiceLaunchApp makes a near call to sceLncUtilLaunchApp, and
+       sceLncUtilInitialize sits 0x20 bytes before that. Every byte pattern is checked; no match, no call. */
+    int derived = 0;
+    if (p_sl && (!p_launch || !p_init)) {
+        const unsigned char *code = (const unsigned char *)p_sl;
+        for (int off = 0x28; off <= 0x58; off++) {
+            if (code[off] != 0xE8) continue;
+            int32_t rel = (int32_t)((uint32_t)code[off + 1] | ((uint32_t)code[off + 2] << 8) | ((uint32_t)code[off + 3] << 16) |
+                                    ((uint32_t)code[off + 4] << 24));
+            if (rel <= 0x800 || rel >= 0x3000) continue;
+            const unsigned char *cand = code + off + 5 + rel;
+            if (cand[0] != 0x48 || cand[1] != 0x89 || cand[2] != 0xD1) continue;
+            if (!p_launch) p_launch = (void *)(uintptr_t)cand;
+            const unsigned char *ic = cand - 0x20;
+            if (!p_init && ic[0] == 0x48 && ic[1] == 0x8D && ic[2] == 0x3D) { p_init = (void *)(uintptr_t)ic; derived = 1; }
+            break;
+        }
+    }
+    vc_s(c, "initializer by the launcher's pattern: "); vc_s(c, derived ? "found" : "not found"); vc_end(c);
     if (r3 != 0) p_appid = 0;
     if (r4 != 0) p_kill = 0;
     vc_s(c, "symbols: init "); vc_s(c, p_init ? "yes" : "no"); vc_s(c, ", launch "); vc_s(c, p_launch ? "yes" : "no");
