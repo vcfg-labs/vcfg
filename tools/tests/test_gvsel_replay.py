@@ -857,14 +857,14 @@ int main(void)
             ASSERT(ck >= 0 && g_mvc[ck].fscan);
             /* the trace row is T#-only (writer unknown): without a real write seen by the scan there is no report at
                all, however long the silence lasts */
-            ASSERT(g_mvc[ck].wdraws == 0u);
+            ASSERT(g_mvc[ck].wdraws == 0u && g_mvc[ck].wscan == 0u);
             noev_raw_live = 0;
             for (uint32_t f = 1u; f <= 300u; ++f) {{
                 sim_now += 33333ull;
                 step_noev_frame(mode, 1000u + f);
             }}
             ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
-            g_mvc[ck].wdraws = 20u;   /* from here: the last complete scan saw the game write it */
+            g_mvc[ck].wdraws = 20u; g_mvc[ck].wscan = g_mvc[ck].fscan;   /* from here: the last complete scan saw the game write it */
             /* one complete scan backs one report: 300 silent moving frames after a single scan do not set it aside */
             noev_raw_live = 0;
             for (uint32_t f = 1u; f <= 300u; ++f) {{
@@ -881,7 +881,7 @@ int main(void)
             ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
             /* three complete scans that do see the writes: the third report sets it aside */
             for (uint32_t f = 501u; f <= 1200u && V.lost == lost0; ++f) {{
-                if (f == 501u || f == 700u || f == 900u) {{ P.scans++; g_mvc[ck].fscan = P.scans; g_mvc[ck].wdraws = 20u; }}
+                if (f == 501u || f == 700u || f == 900u) {{ P.scans++; g_mvc[ck].fscan = P.scans; g_mvc[ck].wscan = P.scans; g_mvc[ck].wdraws = 20u; }}
                 sim_now += 33333ull;
                 step_noev_frame(mode, f);
             }}
@@ -1172,7 +1172,7 @@ static void run_scan2_review_cases(void) {{
     ASSERT(Z.ok == 1 && Z.addr == Z_B && Z.w == 1920u && Z.h == 1080u && Z.found == 2u);
 
     /* 4. Z.ok == 0 -> Z_A taken immediately on single scan */
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     ASSERT(Z.ok == 0);
     n = 0;
     emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
@@ -1226,7 +1226,7 @@ static void run_scan2_review_cases(void) {{
     /* 8. zuse: a depth target the canvas cannot read is not 'found' for the scanner. Only a 960x540 depth in the game
           frame: it is published as before, but the next scan comes at the search pace, not after ZFG_REFRESH_US (120 s);
           with a 1920x1080 target the scanner rests */
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     ASSERT(Z.ok == 0);
     n = 0;
     emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);

@@ -1887,6 +1887,8 @@ def part_c() -> None:
     base_dir.mkdir(parents=True, exist_ok=True)
     txt = subprocess.run(["git", "-C", str(REPO), "show", f"{BASE_SHA}:classic/source/canvas_live.h"],
                          capture_output=True, check=True).stdout
+    # the old header calls gv_zfg_invalid() without the generation it judged: adapted to today's signature
+    txt = txt.replace(b"gv_zfg_invalid();", b"gv_zfg_invalid(cv_zpend_gen);")
     (base_dir / "canvas_live.h").write_bytes(txt)
     base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0", "EGOMO_BASE_HEADER=1", "gv_mvfg_drop_limit()=11u"))   # the old header still asks for the removed drop limit
     no_ego = run_c("egomo_c_no_macro", harness_c(False), defines=("MODE_ON=0",))

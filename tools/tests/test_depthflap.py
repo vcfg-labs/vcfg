@@ -101,7 +101,7 @@ int main(void)
     session("CUSA13323", "02.19");
     tick(0);
     ASSERT(Z.ok && Z.seeded && Z.zrev == 1 && GC.z.ok && GC.z.zrev == 1);
-    gv_zfg_invalid(); tick(0);                       /* the seed dropped in the menu */
+    gv_zfg_invalid(Z.gen); tick(0);                       /* the seed dropped in the menu */
     ASSERT(!Z.ok);
     pm4_frame_t *f = &g_scan;
     memset(f, 0, sizeof(*f));
@@ -150,7 +150,7 @@ int main(void)
     ASSERT(V.seeded && Z.seeded);
     for (int k = 0; k < 2; k++) {
         tick(1);                                     /* a game scan after the seed: the failure counts */
-        gv_zfg_invalid(); tick(1);
+        gv_zfg_invalid(Z.gen); tick(1);
         ASSERT(!Z.ok && GC.fails == 0);
         sim_now += 61000000u; tick(1);
         if (k == 0) ASSERT(Z.ok && Z.seeded && GC.zfails == 1);
@@ -163,7 +163,7 @@ int main(void)
     tick(1);
     for (int i = 0; i < 30; i++) gv_zfg_good();
     tick(1);
-    gv_zfg_invalid(); tick(1);
+    gv_zfg_invalid(Z.gen); tick(1);
     ASSERT(GC.fails == 0 && GC.zfails == 0 && seen("failure not counted"));
     printf("D gvcache: two depth failures drop the depth entry only (file and velocity stay); plausible depth not counted\n");
 
@@ -175,7 +175,7 @@ int main(void)
     int episodes = 0;
     for (int i = 0; i < 120; i++) {                  /* 120 x 1 s */
         tick(0);
-        if (Z.ok && Z.seeded) { gv_zfg_invalid(); tick(0); episodes++; }
+        if (Z.ok && Z.seeded) { gv_zfg_invalid(Z.gen); tick(0); episodes++; }
         sim_now += 1000000u;
     }
     ASSERT(episodes >= 10 && GC.fails == 0 && GC.zfails == 0 && fs_unlinks == 0 && !seen("gvcache dropped"));

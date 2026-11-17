@@ -386,7 +386,7 @@ int main(void)
     ASSERT(Z.ok && Z.seeded && Z.addr == AZ_MAIN);
 
     /* Replay menu depth-invalid episode before gameplay: GC.v_f0 must survive depth menu flaps */
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     io_tick();
     ASSERT(!Z.ok && GC.fails == 0 && GC.v_f0 == 1);
     sim_now += 11000000u;

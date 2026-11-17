@@ -1101,7 +1101,7 @@ static int gv_zfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, int *rev, 
     *a = 0x8a2710000ull; *bytes = 2048u * 1152u * 4u; *rev = 1; *gen = 2;
     return 1;
 }
-static void gv_zfg_invalid(void) {}
+static void gv_zfg_invalid(uint32_t gen) {}
 static void gv_zfg_good(void) {}
 static int gv_mvfg_on(void) { return mvfg_mode; }
 static int gv_mvfg_target(uint32_t t[8], uint64_t *a, uint32_t *bytes, uint32_t *gen, float *scale) {

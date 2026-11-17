@@ -552,7 +552,7 @@ static volatile int g_r6_go = 0;
 static void *r6_worker(void *arg) {
     (void)arg;
     while (!__atomic_load_n(&g_r6_go, __ATOMIC_ACQUIRE)) {}
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     return NULL;
 }
 #endif
@@ -721,7 +721,7 @@ static void run_t5_r6(uint32_t *cam_dcb, uint32_t cam_ndw) {
     uint32_t g_before = Z.gen, lost_before = Z.lost;
     g_search_locked = 1;
     searchmode_tick(g_now);   // IO thread calls gv_zfg_invalid()
-    gv_zfg_invalid();         // submit thread calls gv_zfg_invalid() concurrently / right after
+    gv_zfg_invalid(Z.gen);         // submit thread calls gv_zfg_invalid() concurrently / right after
     ASSERT(Z.ok == 0 && (Z.gen & 1u) == 0 && Z.gen == g_before + 2u && Z.lost == lost_before + 1u);
 
     g_z_mapped = 1;
@@ -747,7 +747,7 @@ static void run_t5_r6(uint32_t *cam_dcb, uint32_t cam_ndw) {
         pthread_t th;
         ASSERT(pthread_create(&th, NULL, r6_worker, NULL) == 0);
         __atomic_store_n(&g_r6_go, 1, __ATOMIC_RELEASE);
-        gv_zfg_invalid();
+        gv_zfg_invalid(Z.gen);
         pthread_join(th, NULL);
         ASSERT(Z.ok == 0 && (Z.gen & 1u) == 0 && Z.gen == g0 + 2u && Z.lost == l0 + 1u);
     }
@@ -907,7 +907,7 @@ static void run_t5_r3(uint32_t *cam_dcb, uint32_t cam_ndw) {
 
     // Lose depth in camera-trusted LOCKED: must unlock to rare slow depth rescan (10 s gap, <= 10 ms walk) and re-lock!
     P.t_scan = g_now;
-    gv_zfg_invalid();
+    gv_zfg_invalid(Z.gen);
     ASSERT(Z.ok == 0);
     g_now += 3000000ull;   // +3 s (< 10 s ZFG_RESCAN_US): unlocked, waiting for 10 s rescan pause (no fast 1s/2s scan!)
     gv_io_tick();
@@ -1286,7 +1286,7 @@ def static_checks() -> None:
     assert "SEARCH -> LOCKED: scanners off (walk, gvp, pairs, profile, cam)" in gv_c
     assert "LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)" in gv_c
 
-    zinv = cut_fn(gv_c, "void gv_zfg_invalid(void)\n{")
+    zinv = cut_fn(gv_c, "void gv_zfg_invalid(uint32_t gen)\n{")
     assert "Z.lost++" not in zinv, "non-atomic Z.lost++ in gv_zfg_invalid"
     assert "__atomic_compare_exchange" in zinv or "__atomic_exchange_n" in zinv, "non-atomic Z claim in gv_zfg_invalid"
 
