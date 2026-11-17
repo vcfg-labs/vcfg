@@ -1247,6 +1247,17 @@ static void run_scan2_review_cases(void) {{
     g_now += 20000000ull;
     gv_io_tick();
     ASSERT(g_scan_state == 0);
+    /* 8b. review 7: the working 1920x1080 target is gone from the frame (the scene now renders at 960x540): one
+           complete scan without it keeps it, the second in a row drops it; the unreadable one is then published and
+           the scanner does not rest on it */
+    ASSERT(Z.ok == 1 && Z.addr == Z_A);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.id_miss == 1u && z_have());
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.addr == Z_HALF && !z_have());
     /* 9. zuse review: two readable 1920x1080 depth targets in a complete frame; the first is the one the TAA pass
           reads but has no z-tested draw (clear only), the second has 60 z-tested draws: the second is picked */
     {{

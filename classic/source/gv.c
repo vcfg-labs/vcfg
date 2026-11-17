@@ -3755,9 +3755,28 @@ static void probe_scan(void)
         // pick made from a partial walk, so egomo never started. Rules: only a complete walk of a game frame may
         // replace it; a target the canvas cannot use (not 1920x1080) never replaces one it can; and while the current
         // target is still z-tested in the frame (or was proven by the canvas) two complete scans in a row must agree.
+        int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
+        // identity of the current target: a complete game scan that has no depth target at its address at all counts
+        // as a miss, two in a row drop it - also when the scan prefers a target the canvas cannot read (review: after
+        // a change of the scene to a smaller internal size the old 1920x1080 address was kept as long as its memory
+        // stayed mapped, and the scanner rested on it)
+        if (!same && zfull && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
+            int cur_in = 0;
+            for (uint32_t i = 0; i < f->nrt; i++) cur_in |= f->rt[i].d.depth && f->rt[i].base == Z.addr;
+            if (cur_in) Z.id_miss = 0u;
+            else if (++Z.id_miss >= 2u) {
+                uint32_t zg = z_write_begin();
+                __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+                Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
+                uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
+                z_write_end(zg);
+                lg("GVZ depth target %010llx lost identity (absent in 2 game scans, another depth in the frame): "
+                   "dropped (lost %u)\n", (unsigned long long)Z.addr, lost);
+            }
+        }
         uint32_t zg_cur = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         int cur_ok = !(zg_cur & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE);
-        int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
         int new_use = ok && z->w == 1920u && z->h == 1080u && (S.zcap.fmt == 3u || S.zcap.fmt == 1u);
         int cur_use = cur_ok && Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u);
         const char *zkeep = NULL;
