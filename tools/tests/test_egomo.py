@@ -1848,9 +1848,128 @@ int main(void)
     frame(1, 0.f, "guard_perm_stay_off");
     ASSERT(cv_ego_state == -1);
 
+    /* pcfps guard (canvas_live.h): 3 slow pcnet windows (> 34.5 ms, >= 60 pcnet frames) -> gmv gather;
+       2 windows -> stays pcnet; < 60 pcnet frames -> not counted; 3 retries after 3 min -> session gather;
+       clean wguard=1 on both standard non-wide target and egomode, 0 cold flash, canvas_forget_pool reset. */
+    ASSERT(cv_pc_slow == 1u);   /* previous 36.2 ms windows tripped pcfps; verify canvas_forget_pool resets it */
+    canvas_forget_pool();
+    ASSERT(cv_pc_slow == 0u && cv_pc_slow_win == 0u && cv_pc_slow_tries == 0u && cv_pc_win_n == 0u && cv_pc_win_dt == 0ull);
+    ego_on = 0; cv_ego_conf = 0u; cv_ego_state = 0; cv_ego_last_src = 0u;
+    fs_reset();
+    reset_session("01.00", 0);
+    strcpy(g_title, "CUSA08519"); strcpy(g_title_id, "CUSA08519");
+    arm_z_direct();
+    {
+        /* Standard 1920x1080 FLOAT target (not gv_wide: V.wide == 0) */
+        g_scan.nrt = 1u; g_scan.draws = 1200u;
+        memset(&g_scan.rt[0], 0, sizeof(g_scan.rt[0]));
+        g_scan.rt[0].base = AV_MAIN; g_scan.rt[0].w = 1920u; g_scan.rt[0].h = 1080u;
+        g_scan.rt[0].d.fmt = 5u; g_scan.rt[0].d.num = 7u; g_scan.rt[0].d.pitch = 1920u;
+        g_scan.rt[0].d.alloc_h = 1088u; g_scan.rt[0].d.tile = 14u;
+        g_scan.rt[0].draws = g_scan.rt[0].zdraws = 600u; g_scan.rt[0].flags = 0x501u;
+        g_scan.rt[0].slot_mask = 1u; g_scan.rt[0].samp_ps = 2u;
+        P.scans++;
+        mv_collect(&g_scan);
+        mvfg_pick();
+        ASSERT(V.ok && !V.wide);
+    }
+    sim_dt_us = 33333u; sim_ego_ticks = 0u;
+    frames(32, 1, "pcfps_std_conf");   /* confirm standard target (30 good checks) */
+    ASSERT(gv_mvfg_trusted(V.gen) && !V.wide);
+    while (cv_samples != 0u) frame(1, 0.f, "pcfps_align0");
+    ASSERT(cv_pend_order == cv_pc_order && cv_pc_slow == 0u && cv_pc_slow_win == 0u);
+
+    /* 1) 2 slow windows (40 ms) -> stays on pcnet; 1 normal window (33.3 ms) -> resets streak */
+    sim_dt_us = 40000u;
+    frames(180, 1, "pcfps_2win");
+    ASSERT(cv_pc_slow == 0u && cv_pc_slow_win == 2u && cv_pend_order == cv_pc_order);
+    sim_dt_us = 33333u;
+    frames(90, 1, "pcfps_2win_rec");
+    ASSERT(cv_pc_slow == 0u && cv_pc_slow_win == 0u && cv_pend_order == cv_pc_order);
+
+    /* 2) Windows with < 60 pcnet frames (loading / menu where depth is absent for 40 of 90 frames) are not counted */
+    sim_dt_us = 40000u;
+    for (int w = 0; w < 4; w++) {
+        g_zfg = 1;
+        frames(50, 1, "pcfps_lt60_on");    /* <= 50 pcnet frames (< 60) */
+        g_zfg = 0;
+        frames(40, 0, "pcfps_lt60_off");   /* 40 frames without depth -> pcmode == 0 */
+        ASSERT(cv_samples == 0u && cv_pc_slow == 0u && cv_pc_slow_win == 0u);
+    }
+    g_zfg = 1;
+    sim_dt_us = 33333u;
+    frames(90, 1, "pcfps_rewarm");
+    ASSERT(cv_samples == 0u && cv_pend_order == cv_pc_order && cv_pc_slow == 0u && cv_pc_slow_win == 0u);
+
+    /* 3) 3 consecutive slow windows (40 ms) -> gmv gather, zero cold frame, standard target keeps pf[2]=pf[3]=0 */
+    log_clear();
+    sim_dt_us = 40000u;
+    frames(270, 1, "pcfps_3win_trig1");
+    ASSERT(cv_pc_slow == 1u && cv_pc_slow_tries == 0u && seen("gmv gather path (retry in 3 min)"));
+    cv_pcw_glogged = 0u;
+    frame(1, 0.f, "pcfps_gather0");
+    {
+        uint32_t *t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
+        uint32_t *pf = t + CV_PTABLE / 4u;
+        ASSERT(cv_pend_order == cv_mv_order && t[60] == 0u && t[61] == 0u);
+        ASSERT(cv_pcw_glogged == 0u && pf[0] == 0u && pf[2] == 0u && pf[3] == 0u && cv_pc_vseq == 0u);
+    }
+
+    /* 4) Retry after 3 min up to 3 times -> pcnet resumes without cold flash; 4th trigger -> gather for session */
+    for (uint32_t tr = 1u; tr <= 3u; tr++) {
+        sim_now += 181000000ull;
+        sim_dt_us = 33333u;
+        log_clear();
+        while (cv_samples != 0u) frame(1, 0.f, "pcfps_wait_retry");
+        if (cv_pc_slow) frames(90, 1, "pcfps_wait_retry2");
+        ASSERT(cv_pc_slow == 0u && cv_pc_slow_tries == tr && seen("pcnet fps guard: retry "));
+        /* First frame after retry refreshes vprev smoothly on gmv_gather (t[60]==0), next frame enters pc_order */
+        frame(1, 0.f, "pcfps_re_vprev");
+        {
+            uint32_t *t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
+            ASSERT(cv_pend_order == cv_mv_order && t[60] == 0u && t[61] == 0u && cv_pc_vseq != 0u);
+        }
+        frame(1, 0.f, "pcfps_re_pc");
+        {
+            uint32_t *t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
+            ASSERT(cv_pend_order == cv_pc_order && t[60] == 0u && t[61] == 0u);
+        }
+        while (cv_samples != 0u) frame(1, 0.f, "pcfps_re_align");
+        log_clear();
+        sim_dt_us = 40000u;
+        frames(270, 1, "pcfps_re_trig");
+        ASSERT(cv_pc_slow == 1u);
+        if (tr < 3u) ASSERT(seen("gmv gather path (retry in 3 min)"));
+        else ASSERT(seen("gmv gather path (for this session)"));
+    }
+    sim_now += 600000000ull;
+    frames(90, 1, "pcfps_perm_gather");
+    ASSERT(cv_pc_slow == 1u && cv_pend_order == cv_mv_order);
+
+    /* 5) egomode + pcfps guard (ego_ms ~ 1.4 ms <= 2.0 ms so egomo stays warm, 40 ms game period -> gather + gmv_splat_w) */
+    canvas_forget_pool();
+    ASSERT(cv_pc_slow == 0u && cv_pc_slow_tries == 0u);
+    fs_reset(); memset(&GC, 0, sizeof(GC)); memset((void *)&V, 0, sizeof(V));
+    cv_mv_off = 0; g_mvfg = 0;
+    ego_on = 1; cv_ego_state = 1; cv_ego_drops = 0u; cv_ego_lite = 0u; cv_ego_conf = 1u; cv_ego_last_src = 3u;
+    cv_ego_slow_win = 0u; cv_ego_slow_retried = 0u;
+    sim_dt_us = 33333u; sim_ego_ticks = 35000u;
+    frame(1, 3.f, "pcfps_ego_cold");
+    frames(2, 1, "pcfps_ego_warm");
+    ASSERT(cv_pend_order == cv_pc_order);
+    while (cv_samples != 0u) frame(1, 0.f, "pcfps_ego_align");
+    sim_dt_us = 40000u; sim_ego_ticks = 35000u;   /* rate=25000 -> ego_ms=1.40 ms <= 2.0 ms */
+    frames(270, 1, "pcfps_ego_3win");
+    ASSERT(cv_pc_slow == 1u && cv_ego_state == 1 && cv_ego_lite == 0u);
+    frame(1, 0.f, "pcfps_ego_gather");
+    {
+        uint32_t *t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
+        ASSERT(cv_pend_order == cv_mv_order && cv_mv_wide == 1u && t[60] == 0u && t[61] == 0u);
+    }
+
     printf("C egomo on: 5 GCN passes + CV_EGO_TAB + 480x270 FLOAT (decode 1,0) + double-buf 3600 samples; "
            "25%% bad rejected, 30 good / <=20%% bad -> pcnet, 15 bad -> shadow (60/120/240), 5th drop -> off; "
-           "coexists with unconfirmed gv, yields cleanly to confirmed gv, 3-window moving FPS guard + 3-min retry verified\n");
+           "coexists with unconfirmed gv, yields cleanly to confirmed gv, 3-window moving FPS guard + 3-min retry & pcfps guard verified\n");
 #endif
     return 0;
 }
