@@ -3941,6 +3941,12 @@ static void probe_start_dump(uint64_t now)
 
 // pause before the next scan while the target is missing: 1 s (2 s after a dropped target, max 4 s) in SEARCH mode;
 // otherwise 2 s (10 s after a dropped target), doubling after ZFG_EMPTY_FAST empty scans, at most ZFG_EMPTY_MAX_US
+// zuse: the depth target is found for the scanner only when the frame generator can read it (see z_usable)
+static int z_have(void)
+{
+    return __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) &&
+           (!g_zfg || (Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u)));
+}
 static uint64_t probe_pause_us(int want)
 {
     int fast_search = g_mvsearch && !g_scan_only && !g_cam_only_scan &&
@@ -3987,8 +3993,8 @@ static void probe_tick(void)
                      g_title, g_gvc_game_n, P.scans, Z.ok ? "yes" : "no", g_sum_cmax);
         }
         if (g_scan_state == 0 && !g_probe_diag) {   // a complete scan (not a walker retry): count it if it found nothing
-            if (Z.ok && (!g_mvfg || V.ok || g_mvw_gaveup || g_mv_done)) P.empty = 0;
-            else if (Z.ok && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
+            if (z_have() && (!g_mvfg || V.ok || g_mvw_gaveup || g_mv_done)) P.empty = 0;
+            else if (z_have() && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
             else if (P.empty < 64u) {
                 P.empty++;
                 int want = __atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE) ||
@@ -4011,7 +4017,7 @@ static void probe_tick(void)
                        !__atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE) && (!GCAM.scans_seen || !GCAM.ncand);
         uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US
                        : (g_cam_only_scan || cam_need) ? GVS_CAM_ONLY_US
-                       : (!Z.ok || z_stale_now() || v_stale_now() ||
+                       : (!z_have() || z_stale_now() || v_stale_now() ||
                           (g_mvfg && !V.ok && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (g_cam_only_scan && g_camcb && GCAM.scans_seen >= 2u && GCAM.ncand >= 4) every = ZFG_RESCAN_US;
@@ -4743,13 +4749,22 @@ static int z_rev_of(const pm4_rt_t *z)
     if (GC.z.ok && GC.z.addr == a) return GC.z.zrev;
     return 0;
 }
-static int z_pick_pass(const pm4_frame_t *f, int use_rej)
+// zuse: what the canvas can read (canvas_live.h MV_GATE: z_size) - display-size Z32F / Z16 without MSAA. A depth target
+// of another size is no depth for the frame generator: beta14 CUSA13323 took the 960x540 depth a half-resolution pass
+// reads next to the velocity target ('depth choice: this depth first'), the scanner counted both targets as found and
+// slept for ZFG_REFRESH_US, and the checks of the velocity target stood idle for 121 s (MV_GATE z_size).
+static int z_usable(const pm4_rt_t *z)
+{
+    return !(z->flags & PM4RT_MSAA) && z->w == 1920u && z->h == 1080u && (z->d.fmt == 3u || z->d.fmt == 1u);
+}
+static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
     uint32_t bg_zt = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
+        if (usable_only && !z_usable(z)) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
@@ -4766,12 +4781,18 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej)
 }
 static int z_pick(const pm4_frame_t *f)
 {
-    int r = z_pick_pass(f, 1);
+    // zuse: the same choice among the targets the canvas can read first; one that is z-tested in this frame wins over
+    // any target of another size (the TAA-read one included)
+    if (g_zfg) {
+        int u = z_pick_pass(f, 1, 1);
+        if (u >= 0 && z_evidence(&f->rt[u])) return u;
+    }
+    int r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;
-    int all_rej = z_pick_pass(f, 0);
+    int all_rej = z_pick_pass(f, 0, 0);
     if (all_rej >= 0 && !f->abort && f->draws >= GVW_GAME_DRAWS && z_evidence(&f->rt[all_rej])) {
         memset(g_zrej, 0, sizeof(g_zrej));
-        return z_pick_pass(f, 1);
+        return z_pick_pass(f, 1, 0);
     }
     return -1;
 }

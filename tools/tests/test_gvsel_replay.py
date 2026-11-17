@@ -1182,6 +1182,45 @@ static void run_scan2_review_cases(void) {{
     gv_io_tick();
     ASSERT(Z.ok == 0 && Z.want_scan == 1);
     printf("9 zkeep (a): 1920x1080 kept vs 36-draw 960x540 & 1 complete scan, switches on 2nd; Z.ok=0/unusable/unmapped replace at once\\n");
+    /* 7. zuse (beta14 CUSA13323, scan 20): no target yet; a complete game frame where a 960x540 depth has five times the
+          z-tested draws of the 1920x1080 one. The canvas reads only display-size depth: the 1920x1080 target is taken */
+    g_depthfg_txt = "CUSA13323\\n";
+    reset_runtime("CUSA13323", "02.19", NULL, NULL, NULL);
+    ASSERT(!Z.ok);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 30);
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.w == 1920u && Z.h == 1080u);
+
+    /* 8. zuse: a depth target the canvas cannot read is not 'found' for the scanner. Only a 960x540 depth in the game
+          frame: it is published as before, but the next scan comes at the search pace, not after ZFG_REFRESH_US (120 s);
+          with a 1920x1080 target the scanner rests */
+    gv_zfg_invalid();
+    ASSERT(Z.ok == 0);
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_HALF, 960u, 540u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_HALF && Z.w == 960u && !z_have());
+    g_scan_state = 0; P.t_scan = g_now;
+    g_now += 20000000ull;
+    gv_io_tick();
+    ASSERT(g_scan_state == 1);
+    pm4_resume_abort(&R.rs); g_scan_state = 0;
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && z_have());
+    g_scan_state = 0; P.t_scan = g_now;
+    g_now += 20000000ull;
+    gv_io_tick();
+    ASSERT(g_scan_state == 0);
+    printf("9b zuse: display-size depth wins over a half-size one; an unreadable depth keeps the scanner searching\\n");
+
 
     /* -------------------------------------------------------------------------
        (c) Pin identification & identity revocation (replaces deleted 10 s softban):
