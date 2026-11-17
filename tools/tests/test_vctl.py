@@ -53,6 +53,9 @@ static int m_launch(const char *t, const char **argv, void *p)
 { n_launch++; ASSERT(argv == NULL); strncpy(g_l_title, t, 15); memcpy(g_l_blk, p, 24); return 0x60000123; }
 static int m_appid(const char *t) { n_appid++; ASSERT(strlen(t) == 9); return g_running_id; }
 static int m_kill(int id) { n_kill++; g_kill_arg = id; return 0; }
+static int g_only_sys, g_sk_opt, g_sk_method, g_sk_reason;
+static int m_big(void) { n_appid++; return g_running_id; }
+static int m_sk(int id, int opt, int method, int reason) { n_kill++; g_kill_arg = id; g_sk_opt = opt; g_sk_method = method; g_sk_reason = reason; return 0; }
 static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int *err)
 {
     (void)a4; (void)a5; (void)a6;
@@ -78,11 +81,15 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
     case 591: {
         ASSERT(a1 == 147);
         const char *s = (const char *)a2; void **o = (void **)a3;
+        if (g_only_sys && !strncmp(s, "sceLncUtil", 10)) { *err = 3; return -1; }
         if (!strcmp(s, "sceLncUtilInitialize")) { *o = (void *)m_init; return 0; }
         if (!strcmp(s, "sceLncUtilLaunchApp")) { if (g_miss_launch) { *err = 3; return -1; } *o = (void *)m_launch; return 0; }
         if (!strcmp(s, "sceLncUtilGetAppId")) { *o = (void *)m_appid; return 0; }
         if (!strcmp(s, "sceLncUtilKillApp")) { *o = (void *)m_kill; return 0; }
-        if (!strncmp(s, "sceSystemService", 16)) { *err = 3; return -1; }
+        if (!strncmp(s, "sceSystemService", 16) && !g_only_sys) { *err = 3; return -1; }
+        if (!strcmp(s, "sceSystemServiceLaunchApp")) { *o = (void *)m_launch; return 0; }
+        if (!strcmp(s, "sceSystemServiceGetAppIdOfBigApp")) { *o = (void *)m_big; return 0; }
+        if (!strcmp(s, "sceSystemServiceKillApp")) { *o = (void *)m_sk; return 0; }
         ASSERT(0); return -1; }
     }
     printf("unexpected syscall %lld\n", (long long)n); exit(1);
@@ -130,7 +137,18 @@ int main(void)
     g_lib_ok = 1; g_miss_launch = 1;
     run("launch CUSA08519 338610117");
     ASSERT(n_launch == 0 && n_kill == 0 && strstr(g_log, "RESULT VCTL-NOSYM") && strstr(g_log, "launch no"));
-    printf("test_vctl: probe / launch / kill / appid, 13 refused commands, missing library and symbol: OK\n");
+    /* 7. the console's case: only the sceSystemService* names resolve */
+    g_miss_launch = 0; g_only_sys = 1; g_running_id = 0x60000777;
+    run("probe");
+    ASSERT(CALLS == 0 && strstr(g_log, "init no, launch no, appid no, kill no") && strstr(g_log, "sys launch yes, big app id yes, sys kill yes"));
+    run("launch CUSA08519 338610117");
+    ASSERT(n_launch == 1 && n_init == 0 && !strcmp(g_l_title, "CUSA08519") && strstr(g_log, "sceSystemServiceLaunchApp -> 0x60000123"));
+    { uint32_t w[6]; memcpy(w, g_l_blk, 24); ASSERT(w[0] == 24u && w[1] == 338610117u); }
+    run("kill CUSA08519");
+    ASSERT(n_appid == 1 && n_kill == 1 && g_kill_arg == 0x60000777 && g_sk_opt == -1 && g_sk_method == 0 && g_sk_reason == 0);
+    g_running_id = (int)0x80a10003; run("kill CUSA08519");
+    ASSERT(n_kill == 0 && strstr(g_log, "RESULT VCTL-NOTRUNNING"));
+    printf("test_vctl: probe / launch / kill / appid, 13 refused commands, missing library and symbol, system-service names: OK\n");
     return 0;
 }
 '''
