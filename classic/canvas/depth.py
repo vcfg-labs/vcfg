@@ -94,12 +94,12 @@ def depth_mbs(k, s):
     k.e('  br label %after_flag0')
     k.e('after_flag0:')
     chunks = (RN + 63) // 64
-    for c in range(chunks):
-        idx = k.op('add', '%tid', 64 * c)
-        last = c == chunks - 1 and RN % 64
-        if last:
-            k.e(f'  br i1 {k.compare("ult", idx, RN)},label %load{c},label %after_load{c}')
-            k.e(f'load{c}:')
+    def load_body(c, a):
+        idx = k.op('add', '%tid', k.op('shl', c, 6))
+        ok = k.compare('ult', idx, RN)
+        k.blocks = getattr(k, 'blocks', 0) + 1
+        k.e(f'  br i1 {ok},label %mbs_ld,label %mbs_ld_done')
+        k.e('mbs_ld:')
         cx = k.clip(k.op('add', k.op('sub', X0, HALO), k.op('urem', idx, RW)), 0, QW - 1)
         cy = k.clip(k.op('add', k.op('sub', Y0, HALO), k.op('udiv', idx, RW)), 0, QH - 1)
         p = k.op('add', k.op('mul', cy, QW), cx)
@@ -107,9 +107,10 @@ def depth_mbs(k, s):
         k.lds_store(k.op('add', idx, ZA), k.read('depth_a', p))
         k.lds_store(k.op('add', idx, GB), gray_tex('b4', cx, cy))
         k.lds_store(k.op('add', idx, ZB), k.read('depth_b', p))
-        if last:
-            k.e(f'  br label %after_load{c}')
-            k.e(f'after_load{c}:')
+        k.e('  br label %mbs_ld_done')
+        k.e('mbs_ld_done:')
+        return a
+    k.accumulate('mbs_load', chunks, [], load_body)
     k.barrier()
 
     # 2. tile active: a depth edge (4-neighbour |dz| > .5 max) within 8 cells of the tile
@@ -118,8 +119,8 @@ def depth_mbs(k, s):
         m = k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
         return k.compare('ogt', d, k.fm(m, f(.5)), 'float')
     E = T + 16
-    for c in range(E * E // 64):
-        idx = k.op('add', '%tid', 64 * c)
+    def edge_body(c, a):
+        idx = k.op('add', '%tid', k.op('shl', c, 6))
         lx = k.op('add', k.op('urem', idx, E), HALO - 8)
         ly = k.op('add', k.op('udiv', idx, E), HALO - 8)
         edge = None
@@ -129,11 +130,14 @@ def depth_mbs(k, s):
             zd = lds_at(base, lx, k.op('add', ly, 1))
             e = k.op('or', jump(z0, zr), jump(z0, zd), 'i1')
             edge = e if edge is None else k.op('or', edge, e, 'i1')
-        k.e(f'  br i1 {edge},label %edge{c},label %after_edge{c}')
-        k.e(f'edge{c}:')
+        k.blocks = getattr(k, 'blocks', 0) + 1
+        k.e(f'  br i1 {edge},label %mbs_ed,label %mbs_ed_done')
+        k.e('mbs_ed:')
         k.lds_store(FLAG, f(1))
-        k.e(f'  br label %after_edge{c}')
-        k.e(f'after_edge{c}:')
+        k.e('  br label %mbs_ed_done')
+        k.e('mbs_ed_done:')
+        return a
+    k.accumulate('mbs_edge', E * E // 64, [], edge_body)
     k.barrier()
     active = k.compare('one', k.lds_load(FLAG), f(0), 'float')
     k.e(f'  br i1 {active},label %search,label %exit')

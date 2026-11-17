@@ -671,10 +671,54 @@ def es_delta(plan_cur: str, sh_cur: dict) -> tuple:
     return plan_b, sh_b
 
 
+OWNFLOW_BASE = "5522565"  # beta14, before own-flow LITE / CHEAP GPU budget tiers
+OWNFLOW_CHANGED_PASSES = ("cut_pause", "lk_mix", "depth_mbs", "zero_q")
+OWNFLOW_NEW_SHADERS = {
+    "tr_pyr_feat", "tr_seed30", "tr_seed60", "tr_lk_pyr", "tr_copy_pyr",
+    "tr_box_pyr", "tr_up_pyr", "tr_adv_lvl", "tr_up240_q", "tr_lite_base",
+    "tr_pair_cost", "tr_mix_mask", "tr_gather_fast", "tr_gather_fast_720",
+}
+OWNFLOW_NEW_DEFS = {"CV_OTABLE", "CV_TR_NVBUF", "CV_LITE_COUNT", "CV_LITE_WAIT", "CV_CHEAP_COUNT", "CV_CHEAP_WAIT"}
+
+
+def ownflow_tiers_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """Own-flow LITE / CHEAP GPU budget tiers: 14 tr_* shaders added, loop-compacted depth_mbs + zero_q + seamless
+    transition flags in cut_pause + lk_mix; all other 122 shaders and all pool / flex / pc-lite sizes stay equal."""
+    plan_b = git_show("classic/source/canvas_plan.h", OWNFLOW_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", OWNFLOW_BASE))
+    if plan_b == plan_cur and sh_b == sh_cur:
+        return plan_b, sh_b
+    assert set(sh_cur) - set(sh_b) == OWNFLOW_NEW_SHADERS and not (set(sh_b) - set(sh_cur)), set(sh_cur) ^ set(sh_b)
+    changed = sorted(k for k in sh_b if sh_b[k] != sh_cur[k])
+    assert set(changed) == set(OWNFLOW_CHANGED_PASSES), changed
+    db, dc = defines(plan_b), defines(plan_cur)
+    assert set(dc) - set(db) == OWNFLOW_NEW_DEFS and not (set(db) - set(dc)), (set(dc) - set(db), set(db) - set(dc))
+    for k in db:
+        if db[k] == dc[k]:
+            continue
+        assert k in ("CV_COUNT", "CV_TABLE_BYTES", "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_PC_WB_PCL_OFFSET"), (k, db[k], dc[k])
+    assert u(dc["CV_TABLE_BYTES"]) <= 0xE00, dc["CV_TABLE_BYTES"]
+    r64 = lambda x: (x + 0xFFFF) & ~0xFFFF   # noqa: E731
+    hb, hc = u(db["CV_CODE_HY_BYTES"]), u(dc["CV_CODE_HY_BYTES"])
+    ab, ac = u(db["CV_CODE_ALL_BYTES"]), u(dc["CV_CODE_ALL_BYTES"])
+    assert r64(ab) == r64(ac) and r64(ab + hb) == r64(ac + hc), (ab, ac, hb, hc)
+    main_end = max(int(x[6]) + int(x[1]) for x in re.findall(PASS_RE, block(plan_cur, "cv_pass[]") + block(plan_cur, "cv_passw[]")))
+    assert main_end <= u(dc["CV_DEPTH_A_OFFSET"]) - u(dc["CV_CODE_OFFSET"]), main_end
+    for b in ("static const struct { uint32_t offset, bytes; } cv_buffer[]", "static const uint8_t cv_mv_order[]",
+              "static const uint8_t cv_pc_order[]", "static const uint8_t cv_c2_order[]",
+              "static const struct { uint32_t offset, bytes; } cv_buffer_pcl[]",
+              "static const uint32_t cv_pc_buf[][2]", "static const uint32_t cv_pc_buf_pcl[][2]"):
+        assert block(plan_b, b) == block(plan_cur, b), b
+    print(f"canvas plan / shaders vs {OWNFLOW_BASE}: only {', '.join(changed)} + {len(OWNFLOW_NEW_SHADERS)} own-flow tier shaders added, "
+          f"main code {main_end} <= {u(dc['CV_DEPTH_A_OFFSET']) - u(dc['CV_CODE_OFFSET'])}, pool {dc['CV_POOL_BYTES']} equal")
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = ownflow_tiers_delta(plan_new, sh_new)
     plan_new, sh_new = es_delta(plan_new, sh_new)
     plan_new, sh_new = c2port_delta(plan_new, sh_new)
     plan_new, sh_new = speed3_delta(plan_new, sh_new)

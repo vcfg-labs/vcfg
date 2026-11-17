@@ -520,6 +520,13 @@ static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_
 static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_good, cv_gov_busy, cv_gov_pend_cold;
 static uint32_t cv_gov_meas, cv_gov_meas_late, cv_gov_meas_backoff;
 static uint64_t cv_gov_down_t, cv_gov_meas_t;
+#ifdef CV_OTABLE
+/* Own-flow GPU budget tiers (CV_GOV_FULL=0, CV_GOV_LITE=1, CV_GOV_CHEAP=2): seamless warm switching without copy-B.
+   enc_valid: encode_0_3_float holds frame A's features (stale after CHEAP, refreshed via t[62] bit 0 in cut_pause).
+   zev_valid: zero_evidence4 was updated/cleared by zero_q (stale after LITE/CHEAP, zeroed via t[62] bit 1 in lk_mix).
+   pyr_seq:   last seq where LITE/CHEAP wrote persistent 30x17 pyr_prev with reset==0 (seeds CHEAP tr_seed30). */
+static uint32_t cv_own_enc_valid, cv_own_zev_valid, cv_own_pyr_seq, cv_own_pend_active, cv_own_pend_tier, cv_own_logged;
+#endif
 
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
@@ -755,26 +762,50 @@ static uint64_t cv_mv_addr_log;
 static uint32_t cv_mv_spend, cv_mv_pid, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
 static uint32_t cv_mv_fb, cv_mv_fb_run, cv_mv_fb_gen = 0xffffffffu, cv_mv_id_good, cv_mv_id_bad;
 static uint8_t cv_sh_order[CV_BASE_COUNT + 8u];
-/* the shadow order: base order without retain_b, then the gmv passes up to gmv_resolve (no box8: a4 / b4 still live,
-   f4x), then retain_b */
+#ifdef CV_OTABLE
+static uint32_t cv_sh_lite_count, cv_sh_cheap_count;
+static uint8_t cv_sh_lite_order[CV_LITE_COUNT + 8u], cv_sh_cheap_order[CV_CHEAP_COUNT + 8u];
+#endif
+/* the shadow order: own-flow order (FULL / LITE / CHEAP) without retain_b, then the gmv passes up to gmv_resolve
+   (no box8: a4 / b4 still live, f4x; depth_near already ran in all three own-flow orders), then retain_b */
 static int cv_shadow_build(void)
 {
     if (cv_sh_ok) return cv_sh_ok > 0;
     cv_sh_ok = (uint32_t)-1;
     if (CV_BASE_COUNT < 2u || CV_BASE_COUNT - 1u != CV_RETAIN_PASS || cv_mv_order[0] != 0u) return 0;
-    uint32_t n = 0;
-    for (uint32_t i = 0; i + 1u < CV_BASE_COUNT; ++i) cv_sh_order[n++] = (uint8_t)i;
+    uint8_t tail[8];
+    uint32_t nt = 0;
     int got = 0;
     for (uint32_t k = 0; k < CV_MV_COUNT && !got; ++k) {
         uint8_t i = cv_mv_order[k];
         if (i < CV_BASE_COUNT) continue;                         /* kept net passes: already ran */
-        if (n + 1u >= sizeof(cv_sh_order)) return 0;
-        cv_sh_order[n++] = i;
+        if (nt >= sizeof(tail)) return 0;
+        tail[nt++] = i;
         got = strcmp(cv_pass[i].name, "gmv_resolve") == 0;
     }
     if (!got) return 0;
+    if (CV_BASE_COUNT + nt > sizeof(cv_sh_order)) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i + 1u < CV_BASE_COUNT; ++i) cv_sh_order[n++] = (uint8_t)i;
+    for (uint32_t j = 0; j < nt; ++j) cv_sh_order[n++] = tail[j];
     cv_sh_order[n++] = (uint8_t)CV_RETAIN_PASS;
-    cv_sh_count = n; cv_sh_ok = 1;
+    cv_sh_count = n;
+#ifdef CV_OTABLE
+    if (CV_LITE_COUNT < 2u || cv_lite_order[CV_LITE_COUNT - 1u] != CV_RETAIN_PASS ||
+        CV_LITE_COUNT + nt > sizeof(cv_sh_lite_order)) return 0;
+    if (CV_CHEAP_COUNT < 2u || cv_cheap_order[CV_CHEAP_COUNT - 1u] != CV_RETAIN_PASS ||
+        CV_CHEAP_COUNT + nt > sizeof(cv_sh_cheap_order)) return 0;
+    uint32_t nl = 0, nc = 0;
+    for (uint32_t k = 0; k + 1u < CV_LITE_COUNT; ++k) cv_sh_lite_order[nl++] = cv_lite_order[k];
+    for (uint32_t j = 0; j < nt; ++j) cv_sh_lite_order[nl++] = tail[j];
+    cv_sh_lite_order[nl++] = (uint8_t)CV_RETAIN_PASS;
+    cv_sh_lite_count = nl;
+    for (uint32_t k = 0; k + 1u < CV_CHEAP_COUNT; ++k) cv_sh_cheap_order[nc++] = cv_cheap_order[k];
+    for (uint32_t j = 0; j < nt; ++j) cv_sh_cheap_order[nc++] = tail[j];
+    cv_sh_cheap_order[nc++] = (uint8_t)CV_RETAIN_PASS;
+    cv_sh_cheap_count = nc;
+#endif
+    cv_sh_ok = 1;
     return 1;
 }
 #if CV_C2
@@ -1133,6 +1164,9 @@ static void canvas_invalidate(void)
 #if CV_C2
     cv_c2_warm = 0u;
 #endif
+#ifdef CV_OTABLE
+    cv_own_enc_valid = cv_own_zev_valid = cv_own_pyr_seq = 0u;
+#endif
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
 }
 
@@ -1158,6 +1192,9 @@ static void canvas_forget_pool(void)
     }
 #endif
     cv_gov_reset();
+#ifdef CV_OTABLE
+    cv_own_pend_active = cv_own_pend_tier = cv_own_logged = 0u;
+#endif
 #if CV_MV_FG && CV_TRUST
     cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = 0u;
     cv_mv_fb_gen = 0xffffffffu;
@@ -1918,9 +1955,30 @@ static void canvas_harvest(void)
     }
     cv_mv_pend = 0;
 #endif
+#ifdef CV_OTABLE
+    if (cv_own_pend_active) {
+        if (reason == 0.f) {
+            cv_own_enc_valid = (cv_own_pend_tier < 2u) ? 1u : 0u;
+            cv_own_zev_valid = (cv_own_pend_tier == 0u) ? 1u : 0u;
+            if (cv_own_pend_tier > 0u) cv_own_pyr_seq = cv_pending_seq;
+        } else {
+            if (cv_own_pend_tier == 2u) cv_own_enc_valid = 0u;
+            cv_own_zev_valid = (cv_own_pend_tier == 0u) ? 1u : 0u;
+        }
+        cv_own_pend_active = 0u;
+    }
+#endif
     if (reason == 0.f && !cv_gov_pend_cold) {
-        uint32_t gpu_us = cv_rate ? (uint32_t)((gov_ticks * 1000ull) / cv_rate)
-                                  : (cv_pend_order == cv_mv_order ? 2000u : 5500u);
+        uint32_t est_us = cv_pend_order == cv_mv_order ? 2000u : 5500u;
+#ifdef CV_OTABLE
+        if (cv_pend_order == cv_lite_order) est_us = 2800u;
+        else if (cv_pend_order == cv_cheap_order) est_us = 1500u;
+#if CV_MV_FG && CV_TRUST
+        else if (cv_pend_order == cv_sh_lite_order) est_us = 2800u;
+        else if (cv_pend_order == cv_sh_cheap_order) est_us = 1500u;
+#endif
+#endif
+        uint32_t gpu_us = cv_rate ? (uint32_t)((gov_ticks * 1000ull) / cv_rate) : est_us;
         uint32_t slk_us = cv_rate ? (uint32_t)((fence * 1000ull) / cv_rate) : 0u;
         cv_gov_sample(sceKernelGetProcessTime(), cv_pending_dt, gpu_us, slk_us);
     }
@@ -1943,9 +2001,13 @@ static void canvas_harvest(void)
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
     __atomic_store_n(&cv_lp_canvas_us, (uint32_t)(total * 1000.0), __ATOMIC_RELAXED);
+    double sg_ticks = (double)cv_pass_ticks[CV_WAIT_PASS];
+#ifdef CV_OTABLE
+    sg_ticks += (double)cv_pass_ticks[cv_lite_order[CV_LITE_WAIT]];
+#endif
     lg("PASSES ms: mode %s canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u pool %s gpu_busy_skips %u\n",
-       canvas_mode_name(), total, (double)cv_fence_ticks / scale, (double)cv_pass_ticks[CV_WAIT_PASS] / scale,
-       (double)cv_pass_ticks[CV_WAIT_PASS + 1u] / scale, cv_samples, cv_copies,
+       canvas_mode_name(), total, (double)cv_fence_ticks / scale, sg_ticks / scale,
+       (double)cv_pass_ticks[CV_RETAIN_PASS] / scale, cv_samples, cv_copies,
        g_cv_lite == 0 ? "full" : g_cv_lite == 1 ? "lite history (weights+code in flex)" :
        g_cv_lite == 2 ? "lite ring (weights+code in flex)" : g_cv_lite == 3 ? "pc-lite Y + CoCg history (DirectMemory)" :
        "pc-lite ring (DirectMemory)", cv_busy_skips);
@@ -2532,6 +2594,43 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
     }
 #endif
+#ifdef CV_OTABLE
+    int own_active = g_cv_lite < 3
+#if CV_MV_FG
+                     && (!mvmode || shadow)
+#endif
+#if CV_C2
+                     && !c2mode
+#endif
+                     ;
+    uint32_t own_tier = 0u;
+    if (own_active) {
+        own_tier = cv_gov_tier >= CV_GOV_CHEAP ? 2u : (cv_gov_tier == CV_GOV_LITE ? 1u : 0u);
+        if (!t[61]) {   /* warm frame: refresh stale history state in place without copy-B blinking */
+            if (own_tier < 2u && !cv_own_enc_valid) t[62] |= 1u;    /* CHEAP -> LITE/FULL: re-encode A in encode_0 */
+            if (own_tier == 0u && !cv_own_zev_valid) t[62] |= 2u;   /* LITE/CHEAP -> FULL: ignore stale zero_evidence4 */
+        }
+        uint32_t prev_valid = (!t[60] && cv_own_pyr_seq && cv_own_pyr_seq + 1u == seq) ? 1u : 0u;
+        uint32_t *of = t + CV_OTABLE / 4u;
+        of[0] = own_tier; of[1] = prev_valid; of[2] = of[3] = 0u;
+        for (uint32_t j = 0; j < CV_TR_NVBUF; ++j)
+            make_v(t + (CV_OTABLE + 16u) / 4u + j * 4u, cv_addr(cv_tr_vbuf[j][0]), cv_tr_vbuf[j][1]);
+        if (1u + own_tier != cv_own_logged) {
+            static const char *tnames[3] = { "FULL (RIFE 5-block + 2xLK + JBU)", "LITE (RIFE b0..1 + pyr_lk + 1xLK + gather_fast)",
+                                             "CHEAP (pure pyr_lk + gather_fast)" };
+            lg("CANVAS: own-flow synthesis tier %u: %s (shadow=%d, seq=%u)\n", own_tier, tnames[own_tier],
+#if CV_MV_FG
+               shadow,
+#else
+               0,
+#endif
+               seq);
+            cv_own_logged = 1u + own_tier;
+        }
+    } else {
+        cv_own_enc_valid = cv_own_zev_valid = cv_own_pyr_seq = 0u;
+    }
+#endif
 
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint64_t label = (uint64_t)(uintptr_t)(slotb + 0x900u);
@@ -2641,12 +2740,25 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint32_t count = CV_COUNT, wait = CV_WAIT_PASS;
 #if CV_MV_FG
     count = CV_BASE_COUNT;   /* the gmv passes only in mv mode */
+#endif
+#ifdef CV_OTABLE
+    if (own_active && own_tier == 1u) { order = cv_lite_order; count = CV_LITE_COUNT; wait = CV_LITE_WAIT; }
+    else if (own_active && own_tier == 2u) { order = cv_cheap_order; count = CV_CHEAP_COUNT; wait = CV_CHEAP_WAIT; }
+#endif
+#if CV_MV_FG
     if (mvmode) { order = cv_mv_order; count = CV_MV_COUNT; wait = CV_MV_WAIT; }
 #if CV_PC
     if (mvmode && !shadow && (pcmode || g_cv_lite >= 3)) { order = cv_pc_order; count = CV_PC_COUNT; wait = CV_PC_WAIT; }
 #endif
 #if CV_TRUST
-    if (shadow) { order = cv_sh_order; count = cv_sh_count; wait = CV_WAIT_PASS; }
+    if (shadow) {
+#ifdef CV_OTABLE
+        if (own_tier == 1u) { order = cv_sh_lite_order; count = cv_sh_lite_count; wait = CV_LITE_WAIT; }
+        else if (own_tier == 2u) { order = cv_sh_cheap_order; count = cv_sh_cheap_count; wait = CV_CHEAP_WAIT; }
+        else
+#endif
+        { order = cv_sh_order; count = cv_sh_count; wait = CV_WAIT_PASS; }
+    }
 #endif
 #endif
 #if CV_C2
@@ -2728,6 +2840,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_pending_dt = dt_us;
     cv_gov_pend_cold = t[61];
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
+#ifdef CV_OTABLE
+    cv_own_pend_active = (uint32_t)own_active;
+    cv_own_pend_tier = own_tier;
+#endif
 #if CV_MV_FG
     cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
 #if CV_TRUST

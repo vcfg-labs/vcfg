@@ -173,10 +173,13 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
         assert mv
         from pcnet import PASSES as PC_PASSES
         from c2 import PASSES as C2_PASSES
+        from tiers import PASSES as TR_PASSES
         for name in PC_PASSES:
             step(name,name,[],[])
         for name in C2_PASSES:
             step(name,name,[],[])
+        for name in TR_PASSES:
+            step(name,name,[],[],steady=steady)
     return buffers,steps
 
 def allocate(buffers):

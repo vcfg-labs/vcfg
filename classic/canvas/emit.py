@@ -695,7 +695,8 @@ def control(k,s):
     flag=k.sel(host,f(3),k.sel(pause,f(1),k.sel(cut,f(2),f(0))))
     prev_flag=k.read(out,0)
     cold=k.compare('ne',k.flag(1),0)
-    need_enc0=k.op('or',cold,k.compare('une',prev_flag,f(0),'float'),'i1')
+    enc_stale=k.compare('ne',k.op('and',k.flag(2),1),0)
+    need_enc0=k.op('or',k.op('or',cold,enc_stale,'i1'),k.compare('une',prev_flag,f(0),'float'),'i1')
     enc0_flag=k.sel(need_enc0,flag,f(1))
     k.store(out,0,flag)
     k.store(out,1,enc0_flag)
@@ -1088,8 +1089,10 @@ def lk_mix(k,s):
         wa=q_sample(k,'a4',x,y,mixed[0],mixed[1],7)
         wb=q_sample(k,'b4',x,y,mixed[2],mixed[3],7)
         out=s['outputs'][-1]
-        # Channel 3: stillness evidence left by the previous pair (zero_q writes it after this pass).
-        prev=k.read(s['inputs'][-1],i)
+        # Channel 3: stillness evidence left by the previous pair (zero_q writes it after this pass);
+        # bit 1 of flag(2) clears stale evidence when returning to FULL from a tier that skipped zero_q.
+        zev_stale=k.compare('ne',k.op('and',k.flag(2),2),0)
+        prev=k.sel(zev_stale,f(0),k.read(s['inputs'][-1],i))
         for c,v in enumerate([mad(aa,bb),mad(wa,wb)]):
             k.store(out,k.op('add',i,c*QN),v)
         k.store(out,k.op('add',i,3*QN),prev)
@@ -1155,16 +1158,19 @@ def zero_q(k,s):
     k.e('work:')
     costs=s['inputs'][0]
     def chunks(count,tag,body):
-        for chunk in range((count+63)//64):
-            i=k.op('add','%tid',64*chunk)
-            last=chunk==(count+63)//64-1 and count%64
-            if last:
+        n_ch=(count+63)//64
+        def cbody(c,a):
+            i=k.op('add','%tid',k.op('shl',c,6))
+            if count%64:
+                k.blocks=getattr(k,'blocks',0)+1
                 k.e(f'  br i1 {k.compare("ult",i,count)},label %{tag},label %after_{tag}')
                 k.e(f'{tag}:')
-            body(i,chunk)
-            if last:
+            body(i,0)
+            if count%64:
                 k.e(f'  br label %after_{tag}')
                 k.e(f'after_{tag}:')
+            return a
+        k.accumulate(f'zq_{tag}',n_ch,[],cbody)
         k.barrier()
     # Costs on the 20x20 halo; points outside the frame hold zero and are not counted.
     def load(i,chunk):
