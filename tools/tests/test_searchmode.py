@@ -11,7 +11,7 @@
   T4. Static checks: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, untouched gvcam.h / pm4scan.*, ASCII.
   T5. SEARCHMODE-b review fixes (all verified to fail on 95dda1a via --verify-base-fails):
       R1: Universal CPU/time search bound on non-gv_scan paths (mv_fg default / gv_wide) + slow 120 s / 10 ms fallback
-          after velocity give-up (g_mv_cvoff / g_mvw_gaveup / budget).
+          after velocity give-up (g_mvw_gaveup / budget).
       R4: Mid-frame SEARCH -> LOCKED resets R.begun = 0 (and R.mode = 0).
       R5: 10 s retry of confirmed target (vc_retry_ready / gvc_seed_v) resets V.mem_addr = 0 and re-checks readability.
       R6: Atomic gv_zfg_invalid across submit + IO threads (seqlock CAS, no odd Z.gen leak or double Z.lost++).
@@ -560,7 +560,7 @@ static void *r6_worker(void *arg) {
 static void run_t5_r1(uint32_t *cam_dcb, uint32_t cam_ndw) {
     void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
 
-    // R1a: non-gv_scan searched title (gv_wide / mv_fg default) gives up via g_mv_cvoff -> slow 120 s / 10 ms mode
+    // R1a: non-gv_scan searched title (gv_wide / mv_fg default) gives up via g_mvw_gaveup -> slow 120 s / 10 ms mode
     reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
     ASSERT(g_gvscan == 0 && g_mvsearch == 1 && g_mvfg == 1 && g_zfg == 1);
     g_scan_state = 1;
@@ -574,7 +574,7 @@ static void run_t5_r1(uint32_t *cam_dcb, uint32_t cam_ndw) {
     gv_io_tick();
     ASSERT(Z.ok == 1 && !V.ok && P.scans == 1u);
 
-    gv_mvfg_fail_why(0x101u);   // canvas turned game vectors off (g_mv_cvoff = 1, g_mvw_gaveup = 0)
+    g_mvw_gaveup = 1; g_mvw_retry_pend = 0;   // every candidate failed all its decodes (the search's own end)
     g_now += 10000u;
     gv_io_tick();
     ASSERT(g_mv_done == 1 && g_scan_done == 0 && Z.ok == 1);

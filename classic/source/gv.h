@@ -68,14 +68,13 @@ void gv_zfg_good(void);
 // display size when the standard gate finds none. gv_mvfg_wide: 1 = the target of the last gv_mvfg_target is such a
 // one, dec = flow x = dec[0] * raw + dec[2], y = dec[1] * raw + dec[3] (display px, current -> previous) for
 // gmv_splat_w; 0 = standard target (gmv_splat, scale). Without the flag or with its 'diag' token (log only):
-// gv_wide_on 0, gv_mvfg_wide 0, drop limit 3.
+// gv_wide_on 0, gv_mvfg_wide 0.
 #define GV_HAS_WIDE 1
 #define GV_HAS_WIDE_POSSIBLE 1
 int  gv_wide_on(void);
 int  gv_wide_possible(void);
 void gv_wide_code_ready(int ready);
 int  gv_mvfg_wide(float dec[4]);
-uint32_t gv_mvfg_drop_limit(void);
 int  gv_mvfg_check_wide(const float *st);
 void gv_mvfg_wide_note(uint32_t good, uint32_t neutral, uint32_t bad);
 // gvwalk round 2 (NP11: unconfirmed near-zero vectors made every middle frame): gv_mvfg_trusted(gen) = 1 when the

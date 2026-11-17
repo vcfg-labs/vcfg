@@ -363,7 +363,7 @@ static void reset_full_session(const char *title, const char *ver)
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0; g_gvc_ban_addr = 0;
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
-    g_mvw_gaveup = 0; g_mv_cvoff = 0;
+    g_mvw_gaveup = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
     memset(&g_gvf, 0, sizeof(g_gvf)); memset((void *)&g_gvf_box, 0, sizeof(g_gvf_box));
@@ -383,8 +383,7 @@ static void reset_full_session(const char *title, const char *ver)
 
     cv_gov_reset();
     cv_pending_seq = 0; cv_samples = 0; cv_copies = 0; cv_busy_skips = 0;
-    cv_mv_pend = 0; cv_mv_prev = 0; cv_mv_bad = 0; cv_mv_drops = 0; cv_mv_off = 0; cv_mv_logged = 0;
-    cv_mv_paddr = 0; cv_mv_drop_addr = 0;
+    cv_mv_pend = 0; cv_mv_prev = 0; cv_mv_bad = 0; cv_mv_logged = 0;
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
     cv_mv_spend = 0; cv_mv_pid = 0; cv_mv_pgen = 0; cv_mv_qgen = 0; cv_mv_quiet = 0; cv_mvn_shadow = 0;
     cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = 0u; cv_mv_fb_gen = 0xffffffffu;
@@ -572,6 +571,7 @@ static void step_physical_frame(int moving, int local_flicker_only, uint64_t com
    mode 1: 48 moving cells with coherent own flow (trips subpx@15*ev_mul, zrun@45*ev_mul, quiet@120*ev_mul)
    mode 2: 48 changing cells without coherent own flow (trips zrun@45*ev_mul and quiet@120*ev_mul, not subpx)
    mode 3: 24 moderately moving cells (e0=0.035, <40 cells >0.05: trips quiet@120*ev_mul only) */
+static int noev_raw_live = 1;   /* 0: the buffer is not written at all (the same raw value in every cell) */
 static void step_noev_frame(int mode, uint32_t fidx)
 {{
     fill_plausible_depth();
@@ -597,11 +597,11 @@ static void step_noev_frame(int mode, uint32_t fidx)
         float e0 = mv ? e0_mov : 0.004f;
         st[4u * j + 0u] = e0;
         st[4u * j + 1u] = e0;
-        st[4u * j + 2u] = 0.f;   /* bound velocity buffer not written: decoded magnitude 0 */
+        st[4u * j + 2u] = 0.f;   /* decoded magnitude 0: a decode of too small a scale, or a buffer not written */
         st[4u * j + 3u] = 0.5f;
         st[256u + 4u * j + 0u] = mv ? fx_v : 0.f;
         st[256u + 4u * j + 1u] = mv ? fy_v : 0.f;
-        st[256u + 4u * j + 2u] = 0.f;
+        st[256u + 4u * j + 2u] = noev_raw_live ? 1e-4f * (float)(j + 1u) : 0.f;
         st[256u + 4u * j + 3u] = 0.f;
         st[512u + 4u * j + 0u] = mv ? eown_mov : 0.003f;
         st[512u + 4u * j + 1u] = e0;
@@ -660,7 +660,7 @@ int main(void)
     ASSERT(mvw_dead(B8_SRC) == 1);
     ASSERT(switch_frame > 0u && confirm_frame > switch_frame);
     ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc"));
-    ASSERT(gv_mvfg_trusted(V.gen) == 1 && !cv_mv_spend && cv_mvn_used > 0u && !cv_mv_off);
+    ASSERT(gv_mvfg_trusted(V.gen) == 1 && !cv_mv_spend && cv_mvn_used > 0u);
     const char *saved_gvc = fs_get(FCACHE_13801);
     ASSERT(saved_gvc != 0);
     ASSERT(strstr(saved_gvc, "mv 094ce80000") != 0 && strstr(saved_gvc, "dn -ndc") != 0);
@@ -783,7 +783,7 @@ int main(void)
         if (!retry_conf && GC.vconf && GC.v.ok && GC.v.addr == B8_COMP) retry_conf = f + 1u;
     }}
     ASSERT(g_mvw_retry_done == 1 && !g_mvw_gaveup && retry_conf > 1800u);
-    ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && !cv_mv_off);
+    ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc"));
     printf("6 ban recovery (2b): all-banned gvcache + vfails 2 cleared on scan; in-session all-banned retried after 60 s real motion -> confirmed at +%llu frames\\n",
            (unsigned long long)retry_conf);
 
@@ -817,6 +817,27 @@ int main(void)
                 if (V.lost > lost0) {{ drop_at = f; break; }}
             }}
             ASSERT(drop_at == want_drop);
+        }}
+
+        /* beta13 (beta12 CUSA13323): the buffer is not written at all (a menu / a video over the game): the same raw
+           value in every cell says nothing about the decode. 300 such frames: no decode is failed, the decode index
+           of the candidate stays (it may only step aside for another candidate) */
+        {{
+            fs_reset();
+            reset_full_session("{b7['title']}", "{b7['ver']}");
+            gvc_tick(sim_now);
+            feed_b7_scans();
+            ASSERT(V.ok && !V.id);
+            uint64_t a0 = V.addr;
+            uint32_t lost0 = V.lost;
+            int hyp0 = mvw_hyp(a0);
+            noev_raw_live = 0;
+            for (uint32_t f = 1u; f <= 300u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+            }}
+            noev_raw_live = 1;
+            ASSERT(V.lost == lost0 && mvw_hyp(a0) == hyp0 && !g_mvw_gaveup && !mvw_dead(a0));
         }}
 
         /* Once IDENTIFIED (>= 30 good checks on '-ndc'), 150 noev frames cause ZERO drops! */

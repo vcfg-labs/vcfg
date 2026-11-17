@@ -500,13 +500,23 @@ static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
 
-/* Unified GPU budget governor: selects synthesis tier {0: FULL, 1: LITE, 2: CHEAP, 3: OFF} across all modes from a
-   24-frame (~0.8 s) median / missed-vblank window and GPU slack; exponential probe backoff; GAME_BOUND one-shot latch. */
-enum { CV_GOV_FULL = 0u, CV_GOV_LITE = 1u, CV_GOV_CHEAP = 2u, CV_GOV_OFF = 3u, CV_GOV_WIN = 24u, CV_GOV_VB_US = 16683u };
+/* Unified GPU budget governor: selects the synthesis tier {0: FULL, 1: LITE, 2: CHEAP, 3: OFF} for all modes.
+   Measure: the share of late frames (period > the game's own period + 1/8 vblank) in a 24-frame (~0.8 s) window. With
+   vsync a frame takes 33.3 or 50 ms, so a game at 27 fps has a third of its frames late and a median of 33.3 ms: the
+   median does not see it (beta12 CUSA13323: 26-28 fps for a whole session, no step). CV_GOV_LATE of 24 late = under
+   ~27.3 fps; one or two hitches in a window (beta11 CUSA08519 at 30.0 flips/s) are not a step.
+   Down: one tier per window. On the cheapest tier and still late the cause is MEASURED, not guessed: one window
+   without generation (tier OFF, real frames as they are). Late without us too -> the game's own load: back to FULL
+   (our cost decides nothing), no steps until the game recovers. On time without us -> our cost: stay on the cheapest
+   tier (a 30 fps game is never switched off here). The measurement repeats with a doubling pause.
+   Up: a probe one tier up after 15 s on time, the pause doubles after a failed probe. */
+enum { CV_GOV_FULL = 0u, CV_GOV_LITE = 1u, CV_GOV_CHEAP = 2u, CV_GOV_OFF = 3u, CV_GOV_WIN = 24u, CV_GOV_VB_US = 16683u,
+       CV_GOV_LATE = 5u };
 static uint32_t cv_gov_dt[CV_GOV_WIN], cv_gov_gpu[CV_GOV_WIN], cv_gov_slack[CV_GOV_WIN];
-static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_gov_bound, cv_gov_bound_logged;
-static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_good, cv_gov_busy, cv_gov_vec_prev, cv_gov_pend_cold;
-static uint64_t cv_gov_down_t;
+static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_gov_bound;   /* bound: 1 game, 2 ours */
+static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_good, cv_gov_busy, cv_gov_pend_cold;
+static uint32_t cv_gov_meas, cv_gov_meas_late, cv_gov_meas_backoff;
+static uint64_t cv_gov_down_t, cv_gov_meas_t;
 
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
@@ -523,8 +533,9 @@ static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 static void cv_gov_clear_win(void) { cv_gov_n = cv_gov_pos = cv_gov_hold = cv_gov_busy = 0u; }
 static void cv_gov_reset(void)
 {
-    cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = cv_gov_bound_logged = 0u;
-    cv_gov_backoff = cv_gov_probing = cv_gov_good = cv_gov_vec_prev = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull;
+    cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = 0u;
+    cv_gov_backoff = cv_gov_probing = cv_gov_good = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull;
+    cv_gov_meas = cv_gov_meas_late = cv_gov_meas_backoff = 0u; cv_gov_meas_t = 0ull;
 }
 static uint32_t cv_gov_down(uint32_t next, uint64_t now)
 {
@@ -541,28 +552,48 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     if (cv_gov_n < CV_GOV_WIN) cv_gov_n++;
     if (++cv_gov_hold < CV_GOV_WIN || cv_gov_n < CV_GOV_WIN) return;
     uint32_t p25 = 0u, med = cv_gov_med24(cv_gov_dt, &p25), gpu_med = cv_gov_med24(cv_gov_gpu, 0);
+    uint32_t was60 = cv_gov_is60;
     if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
     else if (cv_gov_tier >= CV_GOV_CHEAP && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
+    if (cv_gov_is60 != was60 && !cv_gov_meas) {   /* the game's own rate changed: frames of the old rate do not count */
+        cv_gov_good = 0u; cv_gov_clear_win();
+        return;
+    }
     uint32_t t_nat = cv_gov_is60 ? CV_GOV_VB_US : (2u * CV_GOV_VB_US), cheap = g_cv_lite >= 3 ? CV_GOV_FULL : CV_GOV_CHEAP;
-    uint32_t thr_med = t_nat + (CV_GOV_VB_US >> 4), thr_miss = t_nat + (CV_GOV_VB_US >> 3), n_miss = 0u;
-    for (uint32_t i = 0; i < CV_GOV_WIN; ++i) if (cv_gov_dt[i] > thr_miss) n_miss++;
-    if (med > thr_med && n_miss >= 6u && cv_gov_med24(cv_gov_slack, 0) < 5000u) {
+    uint32_t thr = t_nat + (CV_GOV_VB_US >> 3), late = 0u;
+    for (uint32_t i = 0; i < CV_GOV_WIN; ++i) if (cv_gov_dt[i] > thr) late++;
+    if (cv_gov_meas) {   /* the window without generation is complete: whose load is it */
+        uint32_t with_fg = cv_gov_meas_late;
+        cv_gov_meas = 0u; cv_gov_meas_t = now;
+        if (cv_gov_meas_backoff < 4u) cv_gov_meas_backoff++;
+        cv_gov_bound = late >= CV_GOV_LATE ? 1u : 2u;
+        cv_gov_tier = cv_gov_bound == 1u ? CV_GOV_FULL : cheap;
+        cv_gov_probing = cv_gov_good = 0u; cv_gov_down_t = now; cv_gov_clear_win();
+        __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+        lg("CANVAS: budget governor: measured late frames %u/%u with FG on the cheapest tier, %u/%u without FG: %s, tier %u\n",
+           with_fg, CV_GOV_WIN, late, CV_GOV_WIN,
+           cv_gov_bound == 1u ? "the game's own load (full quality, no steps until it recovers)"
+                              : "our cost (staying on the cheapest tier)", cv_gov_tier);
+        return;
+    }
+    if (late >= CV_GOV_LATE && (cv_gov_tier == CV_GOV_OFF || cv_gov_med24(cv_gov_slack, 0) < 5000u)) {
         cv_gov_good = 0u;
+        if (cv_gov_bound || cv_gov_tier == CV_GOV_OFF) return;
         if (cv_gov_tier < cheap) {
             uint32_t prev = cv_gov_down(cv_gov_tier + 1u, now);
-            lg("CANVAS: budget governor: period %u us > %u us (%u/%u missed, gpu %u us): tier %u -> %u\n",
-               med, t_nat, n_miss, CV_GOV_WIN, gpu_med, prev, cv_gov_tier);
-        } else if ((med > gpu_med ? med - gpu_med : 0u) > thr_miss) {
-            cv_gov_bound = 1u;
-            if (!cv_gov_bound_logged && (cv_gov_bound_logged = 1u))
-                lg("CANVAS: budget governor: game-bound (%u us - gpu %u us > %u us): staying on tier %u\n",
-                   med, gpu_med, thr_miss, cv_gov_tier);
-        } else if (cv_gov_tier < CV_GOV_OFF && (cv_gov_is60 || g_cv_lite >= 3)) {
+            lg("CANVAS: budget governor: %u/%u frames late (period %u us, own %u us, gpu %u us): tier %u -> %u\n",
+               late, CV_GOV_WIN, med, t_nat, gpu_med, prev, cv_gov_tier);
+        } else if (cv_gov_is60 || g_cv_lite >= 3) {
             uint32_t prev = cv_gov_down(CV_GOV_OFF, now);
-            lg("CANVAS: budget governor: period %u us > %u us on cheapest tier (gpu %u us): tier %u -> 3 (off)\n",
-               med, t_nat, gpu_med, prev);
+            lg("CANVAS: budget governor: %u/%u frames late on the cheapest tier (period %u us, own %u us, gpu %u us): "
+               "tier %u -> 3 (off)\n", late, CV_GOV_WIN, med, t_nat, gpu_med, prev);
+        } else if (!cv_gov_meas_t || (now >= cv_gov_meas_t && now - cv_gov_meas_t >= (15000000ull << cv_gov_meas_backoff))) {
+            cv_gov_meas = 1u; cv_gov_meas_late = late;
+            (void)cv_gov_down(CV_GOV_OFF, now);
+            lg("CANVAS: budget governor: %u/%u frames late on the cheapest tier (gpu %u us): one window without FG to "
+               "measure whose load it is\n", late, CV_GOV_WIN, gpu_med);
         }
-    } else if (med <= thr_med && n_miss <= 2u) {
+    } else if (late <= 1u) {
         cv_gov_bound = 0u;
         if (cv_gov_probing && ++cv_gov_good >= 900u) cv_gov_probing = 0u;
         else if (!cv_gov_probing) cv_gov_good++;
@@ -573,8 +604,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_tier = (prev == CV_GOV_OFF && g_cv_lite >= 3) ? CV_GOV_FULL : (prev - 1u);
             cv_gov_probing = 1u; cv_gov_down_t = now; cv_gov_good = 0u; cv_gov_clear_win();
             if (prev == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
-            lg("CANVAS: budget governor: probe tier %u -> %u (period %u us <= %u us, pause %u s)\n",
-               prev, cv_gov_tier, med, thr_med, 15u << cv_gov_backoff);
+            lg("CANVAS: budget governor: probe tier %u -> %u (%u/%u late, pause %u s)\n",
+               prev, cv_gov_tier, late, CV_GOV_WIN, 15u << cv_gov_backoff);
         }
     } else cv_gov_good = 0u;
 }
@@ -671,7 +702,7 @@ static int cv_zstale_step(int plausible, uint32_t gen)
    velocity target, the game's depth read this frame and no failed check: gmv_resolve writes a photometric check on 64
    cells (gmv_stats), canvas_harvest compares |A(x+fA) - B(x+fB)| with |A - B| where the cells move; 15 failed frames
    in a row -> gv_mvfg_invalid (rescan), after 3 of those the title runs without vectors for the session. */
-static uint32_t cv_mv_pend, cv_mv_prev, cv_mv_bad, cv_mv_drops, cv_mv_off, cv_mv_logged;
+static uint32_t cv_mv_pend, cv_mv_prev, cv_mv_bad, cv_mv_logged;
 #if defined(GV_HAS_SCAN)
 /* gv_scan summary (gv.h): why the next drop of the velocity target happens (2 moving without evidence, 3 zero vectors;
    0 = 15 failed checks); handed to gv right before gv_mvfg_invalid(_gen), with 0x100 when the vectors go off */
@@ -786,14 +817,13 @@ static int cv_c2_shadow_build(void)
    per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
    gmv_splat, with the decode at CV_GWIDE. Its check: as the standard one, plus zero vectors on a picture that moves
    (gv_mvfg_check_wide) for 45 frames in a row drop it too, but only before the target earned 30 good checks (a fade,
-   a flash or a still scene never drops a proven target); a wide target allows gv_mvfg_drop_limit() drops (each one
-   moves gv to the next decode), a standard target 3 as before. Titles not listed: the
+   a flash or a still scene never drops a proven target); each drop moves gv to the next decode. The canvas never
+   turns the vectors off for the session: gv owns the search and its end. Titles not listed: the
    code is not even copied, the order, the table and the check are the ones of 3121338. */
 #if defined(GV_HAS_WIDE) && defined(CV_W_COUNT)
 #define CV_WIDE 1
-static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, cv_mv_zrun;
+static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, cv_mv_zrun, cv_mv_srun;
 static uint32_t cv_passw_staged, cv_passw_flex_staged, cv_passw_warned;
-static uint64_t cv_mv_paddr, cv_mv_drop_addr;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
 static uint32_t cv_mv_subpx, cv_mv_sgood, cv_mv_sbad, cv_mv_dmov;
@@ -812,6 +842,22 @@ static int canvas_mv_subpx_moving(const float *st)
         if (e0 > .02f && fx * fx + fy * fy >= 4.f && eown >= 0.f && eown <= .5f * e0) omov++;
     }
     return vmov < 8u && omov >= 8u ? 1 : (vmov >= 8u ? -1 : 0);
+}
+/* 1 = the raw values of the target are the same in all 64 cells (a buffer the game does not write now: a menu, a video,
+   a loading screen). Every decode a * raw + b gives the same field there, so such a frame says nothing about the
+   decode: it must not advance the decode walk (beta12 CUSA13323: the right decode was failed on a still screen,
+   the real motion began on a wrong one). */
+static int canvas_mv_raw_silent(const float *st)
+{
+    float x0 = st[258], x1 = x0, y0 = st[259], y1 = y0;
+    for (uint32_t j = 1; j < 64u; ++j) {
+        float x = st[256u + 4u * j + 2u], y = st[256u + 4u * j + 3u];
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    return x1 - x0 <= 8e-6f && y1 - y0 <= 8e-6f;
 }
 #endif
 #endif
@@ -1000,7 +1046,6 @@ static void canvas_mv_gate_io_tick(uint64_t now)
     uint32_t shadow = __atomic_load_n(&cv_mvg_shadow, __ATOMIC_RELAXED);
     uint32_t mvmode = __atomic_load_n(&cv_mvg_mvmode, __ATOMIC_RELAXED);
     uint32_t vtgt = __atomic_load_n(&cv_mvg_vtgt, __ATOMIC_RELAXED);
-    uint32_t mv_off = __atomic_load_n(&cv_mv_off, __ATOMIC_RELAXED);
     uint32_t zw = 0, zh = 0, zfmt = 0, vw = 0, vh = 0;
     int zok = 0, vok = 0;
     gv_mv_gate_diag(&zw, &zh, &zfmt, &zok, &vw, &vh, &vok);
@@ -1016,7 +1061,7 @@ static void canvas_mv_gate_io_tick(uint64_t now)
         else if (!zok) { reason = 6u; rname = "zread=0(no_z)"; }
         else if (zw != 1920u || zh != 1080u) { reason = 7u; rname = "zread=0(z_size)"; }
         else { reason = 8u; rname = "zread=0(z_fmt_or_mem)"; }
-    } else if (mv_off) { reason = 9u; rname = "cv_mv_off"; }
+    }
     else if (!vok) { reason = 10u; rname = "no_mv_cand"; }
     else if (!vtgt) { reason = 11u; rname = "mv_target_rejected"; }
     else if (g_cv_lite >= 3) { reason = 12u; rname = "shadow=0(pcl)"; }
@@ -1030,7 +1075,7 @@ static void canvas_mv_gate_io_tick(uint64_t now)
     }
     cv_mvg_act_t0 = 0;
     uint64_t sig = ((uint64_t)reason << 56) | ((uint64_t)(stop_why & 0xFu) << 52) | ((uint64_t)(zread & 1u) << 51) |
-                   ((uint64_t)(shadow & 1u) << 50) | ((uint64_t)(mv_off & 1u) << 49) |
+                   ((uint64_t)(shadow & 1u) << 50) |
                    ((uint64_t)(zw & 0x3FFFu) << 35) | ((uint64_t)(zh & 0x3FFFu) << 21) |
                    ((uint64_t)(vw & 0x3FFFu) << 7) | (uint64_t)((vh >> 4) & 0x7Fu);
     if (sig != cv_mvg_cand_sig) {
@@ -1043,9 +1088,9 @@ static void canvas_mv_gate_io_tick(uint64_t now)
     {
         char mb[240];
         snprintf(mb, sizeof(mb),
-                 "MV_GATE: idle %.1fs reason=%s zread=%u z=%ux%u(fmt=%u,ok=%d) v=%ux%u(ok=%d) shadow=%u(lite=%d,mv_off=%u) cv_stop_why=%u(%s)",
+                 "MV_GATE: idle %.1fs reason=%s zread=%u z=%ux%u(fmt=%u,ok=%d) v=%ux%u(ok=%d) shadow=%u(lite=%d) cv_stop_why=%u(%s)",
                  (double)(now - cv_mvg_cand_t0) / 1e6, rname, zread, zw, zh, zfmt, zok, vw, vh, vok, shadow, g_cv_lite,
-                 mv_off, stop_why, stop_why ? canvas_stop_name(stop_why) : "running");
+                 stop_why, stop_why ? canvas_stop_name(stop_why) : "running");
         lg("%s\n", mb);
 #if defined(PROF_MAGIC)
         if (!slog_enabled()) prof_text(mb);
@@ -1771,6 +1816,7 @@ static void canvas_harvest(void)
         } else
 #endif
         {   /* CHECKING (pre-identification only): fast reject of wrong candidates / decodes */
+            int silent = 0;
 #if CV_WIDE
 #if CV_TRUST && defined(GV_HAS_FIT)
             if (cv_mv_pgen != cv_mv_bgen) {
@@ -1779,8 +1825,16 @@ static void canvas_harvest(void)
             }
             if (gv_mvfg_moving(mst)) cv_mv_dmov++;
 #endif
-            if (cv_mv_wpend) {
-                if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
+#if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
+            silent = cv_mv_wpend && r == 0 && canvas_mv_raw_silent(mst);
+#endif
+            if (cv_mv_wpend && cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; cv_mv_srun = 0; }
+            if (silent) {
+                /* no evidence about the decode; 90 such frames while the picture moves hand the trial to another
+                   candidate (gv keeps the decode index: why 4) */
+                if (gv_mvfg_moving(mst) && ++cv_mv_srun >= 90u) { cv_mv_srun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(4u); }
+            } else if (cv_mv_wpend) {
+                cv_mv_srun = 0;
                 if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
                 else if (r < 0) cv_mv_zrun = 0;
                 else if (cv_mv_wgood < 30u && gv_mvfg_check_wide(mst)) {
@@ -1802,7 +1856,7 @@ static void canvas_harvest(void)
 #if CV_TRUST
             if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
             if (r > 0) cv_mv_quiet = 0;
-            else if (r == 0 && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
+            else if (r == 0 && !silent && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
                 lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
                 cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);
             }
@@ -1816,26 +1870,14 @@ static void canvas_harvest(void)
                 cv_mvn_bad++;
                 if (++cv_mv_bad == 15u) {
                     cv_mv_bad = 0;
-                    int seeded = gv_mvfg_seeded();
 #if CV_WIDE
-                    if (cv_mv_wpend) {
-                        if (cv_mv_drops == 0u) cv_mv_drop_addr = cv_mv_paddr;
-                        else if (cv_mv_paddr && cv_mv_paddr != cv_mv_drop_addr) { cv_mv_drop_addr = cv_mv_paddr; cv_mv_drops = 0u; }
-                    }
-                    uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
                     if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
-#else
-                    const uint32_t lim = 3u;
 #endif
-                    if (!seeded && ++cv_mv_drops >= lim) {
-                        cv_mv_off = 1;
-                        lg("CANVAS: game vectors failed the check %u times: FG without game vectors for this session\n", lim);
-                    } else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
-                                          "drop (%u of %u used)\n", cv_mv_drops, lim);
-                    else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
+                    lg("CANVAS: %sgame vectors failed the check for 15 frames: own flow until gv finds the target again\n",
+                       gv_mvfg_seeded() ? "seeded " : "");
 #if defined(GV_HAS_SCAN)
                     {
-                        uint32_t fwhy = (cv_mv_why ? cv_mv_why : 1u) | (cv_mv_off ? 0x100u : 0u);
+                        uint32_t fwhy = cv_mv_why ? cv_mv_why : 1u;
 #if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
                         uint32_t dmov = cv_mv_dmov < 0xFFFFu ? cv_mv_dmov : 0xFFFFu;
                         fwhy |= 0x8000u | (dmov << 16);
@@ -2097,7 +2139,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_mv_wide = 0;
 #endif
     int shadow = 0, vtgt = 0, v_id = 0;
-    if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
+    if (zread && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
         vtgt = 1;
         mvmode = 1;
 #if CV_TRUST
@@ -2265,8 +2307,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
     }
 #endif
-    if (mvmode && !shadow && !cv_gov_vec_prev && cv_gov_tier > CV_GOV_FULL) { uint32_t k60 = cv_gov_is60; cv_gov_reset(); cv_gov_is60 = k60; }
-    cv_gov_vec_prev = (uint32_t)(mvmode && !shadow);
     if (mvmode) {
         gf[0] = 1u; gf[1] = zuse; memcpy(&gf[2], &mscale, 4);
         gf[3] = g_hud_packed;   /* gmv_gather: v2.36 hud file rectangle / circle (8 px units), 0 = none */
@@ -2684,7 +2724,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode;   /* cam_mv / egomo: no gv_wide calibration / fit */
     cv_mv_wpgen = mgen;
-    cv_mv_paddr = maddr;
 #if defined(GV_HAS_FIT)
     cv_mv_wpstrict = cv_mv_wpend && gv_mvfg_wide_strict();
 #endif

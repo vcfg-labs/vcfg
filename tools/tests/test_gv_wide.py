@@ -285,7 +285,7 @@ int main(void)
                V.d.pitch, V.d.tile, (double)V.scale, V.found, V.lost, V.want_scan, V.gen, g_mvc_n, g_mvfg_only_banned);
     }
 #ifdef NEW
-    ASSERT(gv_mvfg_drop_limit() == 3u && g_gvwide == 0 && g_gvwide_fg == 0);
+    ASSERT(g_gvwide == 0 && g_gvwide_fg == 0);
 #endif
     return 0;
 }
@@ -324,7 +324,7 @@ int main(void)
     /* without the flag: the half-resolution candidate is refused, as on the console (CUSA05571 trace) */
     reset(0);
     scan(&half, 1);
-    ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0 && gv_mvfg_drop_limit() == 3u);
+    ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0);
 
     /* gv_wide: taken with the first decode 'px*s' (mv32: pixels of the half-res grid, x2); the T# has the target's
        size, scale 1, the decode for the canvas */
@@ -335,7 +335,6 @@ int main(void)
     ASSERT((t[2] & 0x3fffu) + 1u == 960u && ((t[2] >> 14) & 0x3fffu) + 1u == 540u && ((t[1] >> 20) & 63u) == 5u && ((t[1] >> 26) & 15u) == 7u);
     ASSERT(by == 960u * 544u * 4u);
     ASSERT(gv_mvfg_wide(dd) == 1 && near(dd[0], 2) && near(dd[1], 2) && dd[2] == 0 && dd[3] == 0);
-    ASSERT(gv_mvfg_drop_limit() == 3u + GVW_MAXH);
     /* failed canvas checks walk the decodes of the same address: px*s, -px*s (mv32), px, uv, -px, -uv, -ndc, +ndc */
     const char *want[8] = { "px*s", "-px*s", "px", "uv", "-px", "-uv", "-ndc", "+ndc" };
     for (int k = 1; k < 8; k++) {
@@ -402,7 +401,7 @@ int main(void)
     /* review B1: 'diag' = listed for the log only: the wide gate never takes a target */
     reset(1); g_gvwide_fg = 0;
     scan(&half, 1);
-    ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0 && gv_mvfg_drop_limit() == 3u);
+    ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0);
     /* review B3: an ALIASED candidate (CUSA00411 08ba2b0000) is not taken */
     reset(1);
     pm4_rt_t al = cand(A, 1920, 1080, 7, 20); al.flags |= 0x20u;
@@ -423,7 +422,7 @@ def gv_parts(text: str, new: bool) -> str:
     funcs += fn(text, "mvfg_pick") + (fn(text, "mvw_target") if new else "")
     funcs += fn(text, "gv_mvfg_target") + fn(text, "gv_mvfg_invalid")
     if new:
-        funcs += fn(text, "gv_mvfg_wide") + fn(text, "gv_mvfg_drop_limit") + fn(text, "gv_mvfg_check_wide")
+        funcs += fn(text, "gv_mvfg_wide") + fn(text, "gv_mvfg_check_wide")
     return decls + pstruct + funcs
 
 
@@ -742,13 +741,13 @@ static int gv_wide_on(void) { return wide_on; }
 static int test_gv_wide_possible(void) { return wide_poss; }
 static void test_gv_wide_code_ready(int r) { wide_ready_state = r; }
 static int gv_mvfg_wide(float d[4]) { if (!wide_on || !wide_tgt || !mvfg_mode) return 0; memcpy(d, wide_dec, 16); return 1; }
-static uint32_t gv_mvfg_drop_limit(void) { return wide_on ? 9u : 3u; }
 static int gv_mvfg_check_wide(const float *st) {
     uint32_t m = 0, d = 0;
     for (uint32_t j = 0; j < 64u; j++) { d += st[4u * j + 1u] > .05f; m += st[4u * j + 2u] >= .5f; }
     return m < 8u && d >= 40u;
 }
 static void gv_mvfg_wide_note(uint32_t g, uint32_t n, uint32_t b) { (void)g; (void)n; (void)b; wide_notes++; }
+static int gv_mvfg_moving(const float *st) { uint32_t d = 0; for (uint32_t j = 0; j < 64u; j++) d += st[4u * j + 1u] > .02f; return d >= 16u; }
 static void gv_zfg_stale(uint32_t gen, int on) { (void)gen; (void)on; }   /* DEPTHFIX-b (night8) */
 #include "canvas_live.h"
 #define CHECK(x) do { if (!(x)) { printf("canvas gv_wide check line %d failed\n",__LINE__); return __LINE__; } } while (0)
@@ -844,21 +843,21 @@ int main(void) {
         mvfg_mode=1;
         unsigned nf = round ? 46u : 45u;   /* round > 0: the first build harvests the non-mv frame */
         for (unsigned f=0;f<nf;f++,seq++) {
-            for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; }
+            for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; st[256+4*j+2]=.001f*(float)j; st[256+4*j+3]=0.f; }
             CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
             if (f==nf-2u) CHECK(mvfg_invalid_calls==(int)drops);        /* not before the 45th */
             finish(seq,0.f);
         }
         drops++;
-        printf("round %u: invalid %d mode %d off %u notes %d bad %u drops %u\n",round,mvfg_invalid_calls,mvfg_mode,cv_mv_off,wide_notes,cv_mv_bad,cv_mv_drops);
-        CHECK(mvfg_invalid_calls==(int)drops && !mvfg_mode && !cv_mv_off && wide_notes==(int)drops);
+        printf("round %u: invalid %d mode %d notes %d bad %u\n",round,mvfg_invalid_calls,mvfg_mode,wide_notes,cv_mv_bad);
+        CHECK(mvfg_invalid_calls==(int)drops && !mvfg_mode && wide_notes==(int)drops);
         CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); seq++;
     }
     /* a proven wide target (30 good checks) is not dropped by a long fade */
     mvfg_mode=1; wide_tgt=1;
     for (unsigned f=0;f<32u;f++,seq++) { good_stats(); CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); }
     for (unsigned f=0;f<90u;f++,seq++) {
-        for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; }
+        for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; st[256+4*j+2]=.001f*(float)j; st[256+4*j+3]=0.f; }
         CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
         finish(seq,0.f);
     }
@@ -866,22 +865,28 @@ int main(void) {
     /* the same stats without a wide target: no evidence, no invalid (the standard check, as before) */
     wide_tgt=0; mvfg_mode=1;
     for (unsigned f=0;f<60u;f++,seq++) {
-        for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; }
+        for (unsigned j=0;j<64u;j++) { st[4*j]=.1f; st[4*j+1]=.1f; st[4*j+2]=0.f; st[4*j+3]=.5f; st[256+4*j+2]=.001f*(float)j; st[256+4*j+3]=0.f; }
         CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
         finish(seq,0.f);
     }
     CHECK(mvfg_invalid_calls==(int)drops && mvfg_mode);
-    /* review B4: a standard target of a title listed in gv_wide keeps the limit 3 */
-    cv_mv_drops=0; cv_mv_off=0;
-    for (unsigned round=0;round<3u;round++) {
-        mvfg_mode=1;
-        for (unsigned f=0;f<16u;f++,seq++) {
-            for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
-            CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
-            finish(seq,0.f);
+    /* beta13: the canvas never turns the vectors off for the session: every 15 bad frames are one drop for gv (which
+       owns the search and its end), the target is taken again as soon as gv returns one */
+    {
+        int inv0 = mvfg_invalid_calls;
+        for (unsigned round=0;round<6u;round++) {
+            mvfg_mode=1;
+            for (unsigned f=0;f<16u;f++,seq++) {
+                for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
+                CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+                finish(seq,0.f);
+            }
         }
+        CHECK(mvfg_invalid_calls==inv0+6);
+        mvfg_mode=1;
+        CHECK(canvas_build(&d,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail)); finish(seq,0.f); seq++;
+        CHECK(mvfg_mode==1);
     }
-    CHECK(cv_mv_off==1 && cv_mv_drops==3u);
     printf("canvas gv_wide: gmv_splat_w and the decode only for a gv_wide target, order / table / code untouched otherwise, "
            "zero-vector check and drop limit passed\n");
     return 0;
@@ -941,8 +946,8 @@ def part_f(gv_new: str) -> None:
     assert "g_mvfg = mvfg == 1 || wide_fg;" in load and "g_gvwide_fg = wide_fg;" in load, "diag: mv_fg only for a used gv_wide"
     assert 'list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0, NULL)' in gv_new, "gv_wide: '*' is not a title"
     live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
-    assert "failed the check %u times" in live, "drop log names the limit"
-    assert "cv_mv_wpend ? gv_mvfg_drop_limit() : 3u" in live, "B4: the wide limit only for a wide target"
+    assert "for this session" not in live.split("canvas_harvest(void)")[1].split("static uint32_t canvas_build_locked")[0].replace("egomo dropped 5 times: off for this session", ""), "beta13: the canvas has no session-off for game vectors"
+    assert "cv_mv_off" not in live and "gv_mvfg_drop_limit" not in live and "gv_mvfg_drop_limit" not in gv_new, "beta13: the drop limit is gone"
     inv = between(gv_new, "static void mvw_invalid(void)", "// ---- gv_wide end")
     assert "V.gen" in inv.split("lg(")[0] and "name[" in inv, "mvw_invalid copies the decode name under the gen protocol"
     print("gv_wide review fixes: diag mode, '*', limits, log text, name copy")

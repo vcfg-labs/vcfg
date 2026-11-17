@@ -1589,7 +1589,7 @@ int main(void)
     ASSERT(!cv_ego_conf && ego_conf_last == 0 && cv_ego_drops == 1u && seen("dropped back to the shadow"));
     frame(1, 0.f, "ego_sh2");
     ASSERT(cv_pend_order == cv_sh_order);
-    ASSERT(V.ok == 0 && cv_mv_off == 0 && cv_mvn_bad == 0 && cv_mvn_good == 0);   /* game-vector state untouched */
+    ASSERT(V.ok == 0 && cv_mvn_bad == 0 && cv_mvn_good == 0);   /* game-vector state untouched */
 
     /* Re-confirm needs 60 good checks (ego_sh2 was 1) */
     ego_sh_checks(58, 1, 0, "ego_re60");
@@ -1750,8 +1750,10 @@ int main(void)
         ASSERT(ego_submits == subs_before && cv_pend_order == cv_pc_order);
     }
 
-    /* If game vectors later drop for the session (cv_mv_off), egomo immediately resumes cleanly with vprev reset */
-    cv_mv_off = 1;
+    /* If the game vector target later goes away (gv drops it and has no candidate), egomo immediately resumes
+       cleanly with vprev reset */
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL); V.ok = 0; __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    g_mvc_n = 0; memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; g_mv_npin = 0;
     memset(egoflex, 0x33u, 256u);
     {
         int subs_before = ego_submits;
@@ -1772,7 +1774,6 @@ int main(void)
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_backoff == 0u);
     fs_reset();
     reset_session("02.19", 0);
-    cv_mv_off = 0;
     cv_ego_state = 1; cv_ego_drops = 0u; cv_ego_conf = 1u; cv_ego_last_src = 3u;
     cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0u;
     cv_samples = 0u; cv_ego_frames = 0u; cv_ego_ticks = 0u; cv_ego_tn = 0u;
@@ -1804,16 +1805,20 @@ int main(void)
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
     }
 
-    /* Another 23 slow frames -> CV_GOV_CHEAP (f1q=0 + egomo lite); game-bound 43 ms frame period logs once, stays on tier 2 */
+    /* Another 23 slow frames -> CV_GOV_CHEAP (f1q=0 + egomo lite); still late there -> the cause is measured: one
+       window without FG. The game is on time without us -> our cost: back to the cheapest tier, no second measurement
+       before the pause is over */
     frames(23, 1, "gov_step_cheap");
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && seen("tier 1 -> 2"));
     log_clear();
-    sim_dt_us = 43000u; sim_ego_ticks = 55000u;    /* ~2.0 ms GPU, game_only ~41 ms > 35.45 ms -> GAME_BOUND */
-    frames(96, 1, "gov_game_bound");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 1u && seen("game-bound"));
+    sim_dt_us = 43000u; sim_ego_ticks = 55000u;
+    { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 30); frame(1, 0.f, "gov_meas_start"); } }
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u && seen("one window without FG"));
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas && seen("our cost"));
     log_clear();
-    frames(48, 1, "gov_game_bound_quiet");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && !seen("game-bound"));   /* logged once only */
+    frames(48, 1, "gov_ours_quiet");
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !seen("one window without FG"));
 
     /* Recovery to 30 fps: probes 2 -> 1 after 15 s, then if probe fails backoff doubles to 30 s, then 1 -> 0 smoothly */
     sim_dt_us = 33333u; sim_ego_ticks = 50000u;
@@ -1883,7 +1888,7 @@ def part_c() -> None:
     txt = subprocess.run(["git", "-C", str(REPO), "show", f"{BASE_SHA}:classic/source/canvas_live.h"],
                          capture_output=True, check=True).stdout
     (base_dir / "canvas_live.h").write_bytes(txt)
-    base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0", "EGOMO_BASE_HEADER=1"))
+    base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0", "EGOMO_BASE_HEADER=1", "gv_mvfg_drop_limit()=11u"))   # the old header still asks for the removed drop limit
     no_ego = run_c("egomo_c_no_macro", harness_c(False), defines=("MODE_ON=0",))
     off = run_c("egomo_c_off", harness_c(True), defines=("MODE_ON=0",))
     on = run_c("egomo_c_on", harness_c(True), defines=("MODE_ON=1",))

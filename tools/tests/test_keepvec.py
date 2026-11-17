@@ -353,7 +353,7 @@ static void reset_session(const char *ver, int pin_uv)
     cv_gov_reset();
 #endif
     cv_pending_seq = 0; cv_samples = 0; cv_copies = 0; cv_busy_skips = 0;
-    cv_mv_pend = 0; cv_mv_prev = 0; cv_mv_bad = 0; cv_mv_drops = 0; cv_mv_off = 0; cv_mv_logged = 0;
+    cv_mv_pend = 0; cv_mv_prev = 0; cv_mv_bad = 0; cv_mv_logged = 0;
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
     cv_mv_spend = 0; cv_mv_pgen = 0; cv_mv_qgen = 0; cv_mv_quiet = 0; cv_mvn_shadow = 0;
 #ifndef EGOMO_BASE_HEADER
@@ -410,7 +410,7 @@ int main(void)
     run_frames(7, 0);
     run_frames(15, -1);   /* 15 consecutive bad -> good 25, neutral 7, bad 20: identified target stays alive! */
     ASSERT(V.ok && V.addr == AV_MAIN && !strcmp(V.dec.name, "-uv"));
-    ASSERT(vn_ev_n[VN_LOST] == 0 && GC.fails == 0 && cv_mv_drops == 0u && !cv_mv_off);
+    ASSERT(vn_ev_n[VN_LOST] == 0 && GC.fails == 0);
     run_frames(38, 1);
     ASSERT(cv_samples == 0u && V.ok && V.lost == 0u && cv_pend_order == cv_pc_order);
     printf("1 CUSA13323 replay (gvcache fails 0, good 25 / no evidence 7 / bad 20): target 1524c80000 '-uv' kept\n");
@@ -440,7 +440,7 @@ int main(void)
                 fb_frames++;
             }
         }
-        ASSERT(fb_frames == 199u && V.ok && V.addr == AV_MAIN && V.gen == gen0 && V.lost == 0u && !cv_mv_off);
+        ASSERT(fb_frames == 199u && V.ok && V.addr == AV_MAIN && V.gen == gen0 && V.lost == 0u);
         ASSERT(GC.fails == 0u && vn_ev_n[VN_LOST] == 0);
         /* After >= 90 fallback frames, gv_mvfg_stale allows a background identity scan; a menu scan keeps V! */
         ASSERT(v_stale_now() == 1);
@@ -561,7 +561,7 @@ int main(void)
 
     /* Static pcnet windows (good 0, no evidence 90, bad 0 as in beta11 seq 2774..3630) */
     run_frames(180, 0);
-    ASSERT(V.ok && cv_pend_order == cv_pc_order && !cv_mv_off);
+    ASSERT(V.ok && cv_pend_order == cv_pc_order);
 
     /* Dark motion-blurred night pan from CUSA08519 prf (4359,4360):
        50 dark blurred cells (e0_mid = 0.018, es = 0.020 < 0.03, ev = 0.024) + 14 lit cells (e0 = 0.045, es = 0.055, ev = 0.032):
@@ -587,7 +587,7 @@ int main(void)
         run_frames(15, -1);
     }
     run_frames(5, 1);
-    ASSERT(V.ok && V.addr == 0x08c2610000ull && V.lost == 0u && cv_mv_off == 0u && cv_pend_order == cv_pc_order);
+    ASSERT(V.ok && V.addr == 0x08c2610000ull && V.lost == 0u && cv_pend_order == cv_pc_order);
 
     /* 5b: F3 CUSA00207 depth 08eb1d0000 (reversed-Z copy) + 08d05f0000 (normal-Z scene):
        rejected once by canvas -> z_rej skips 08eb1d0000 -> 08d05f0000 picked on scan 2 & held across 1000 menu frames! */

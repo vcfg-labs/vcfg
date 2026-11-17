@@ -650,7 +650,7 @@ static volatile int g_probe_idle = 0;
 #define MVFG_BAN_N    4
 #define MVFG_BAN_US   60000000u
 static volatile uint64_t g_mvban_req = 0;
-static struct { uint64_t base, until; } g_mvban[MVFG_BAN_N];
+static struct { uint64_t base, until; int soft; } g_mvban[MVFG_BAN_N];   // soft: silent buffer, round robin (mvw_pause)
 static int g_mvfg_only_banned = 0;   // the last mvfg_pick found candidates, all of them banned
 // gv_wide (/data/bb_probe/gv_wide lists the title or '*', default off; it also arms mv_fg and depth_fg): when the gate
 // above finds no target, a 16_16 UNORM / SNORM / FLOAT candidate of 1/2 .. 2 x the display size with mv_score >=
@@ -737,7 +737,6 @@ static uint64_t g_sum_t_game0 = 0;                         // the first scan tha
 static volatile uint64_t g_sum_t_trust = 0;                // gv_mvfg_trusted said yes (canvas thread)
 static volatile uint64_t g_vn_trust_addr = 0;             // notify: these vectors are trusted (VN_LOST when dropped)
 static volatile uint32_t g_mv_why = 0;                     // gv_mvfg_fail_why -> gv_mvfg_invalid
-static volatile int g_mv_cvoff = 0;                        // the canvas turned game vectors off for the session
 static const char *g_sum_gaveup = "every decode of every candidate failed the canvas check";
 static uint32_t g_sum_cmax = 0; static int g_sum_said = 0;  // most 16_16 candidates of a scan; 1 FOUND, 2 NONE written
 #define GVS_N 8
@@ -761,6 +760,7 @@ static int g_mvw_route_said = 0;                          // the 'no measured de
 // gvwalk round 2: every decode of a target failed (or gvcache says so for GVC_FAIL_MAX sessions): no game vectors for
 // the rest of the session, own flow; counted in gvcache ('vfails')
 static volatile int g_mvw_gaveup = 0;
+static int g_mvw_repick = 0;   // IO thread: a silent candidate stepped aside (mvw_invalid): pick the next one now
 // candidates whose every decode failed this session (not picked again); one retry round after 60 s of real motion
 #define MVW_DEAD_N 8
 #define MVW_ALLBAN_RETRY_US 60000000ull
@@ -2885,13 +2885,23 @@ static void mvw_ban(uint64_t base, uint64_t now)
         if (g_mvban[i].base == base) { j = i; break; }
         if (g_mvban[i].until < g_mvban[j].until) j = i;
     }
-    g_mvban[j].base = base; g_mvban[j].until = now + MVFG_BAN_US;
+    g_mvban[j].base = base; g_mvban[j].until = now + MVFG_BAN_US; g_mvban[j].soft = 0;
 }
+// 1 = banned, 2 = paused only (mvw_pause)
 static int mvw_banned(uint64_t base, uint64_t now)
 {
     int ban = 0;
-    for (int i = 0; i < MVFG_BAN_N; i++) ban |= g_mvban[i].base == base && now < g_mvban[i].until;
+    for (int i = 0; i < MVFG_BAN_N; i++)
+        if (g_mvban[i].base == base && now < g_mvban[i].until) ban = g_mvban[i].soft ? 2 : 1;
     return ban;
+}
+// The buffer of a candidate was silent (the same raw value everywhere) while the picture moved: nothing is known about
+// its decodes. It only steps aside for the other candidates; when every remaining one is paused the pauses are lifted
+// (mvfg_pick_wide), so the candidates take turns and none waits for a clock.
+static void mvw_pause(uint64_t base, uint64_t now)
+{
+    mvw_ban(base, now);
+    for (int i = 0; i < MVFG_BAN_N; i++) if (g_mvban[i].base == base) g_mvban[i].soft = 1;
 }
 // SUMMARY (IO thread): the candidates of this session, decodes tried and failures by reason
 static int gvs_slot(uint64_t base)
@@ -2950,7 +2960,7 @@ static int mvfg_pick_wide(uint64_t now)
     }
     for (int tries = 0; tries < MV_NC; tries++) {
         int b = -1, u = -1;
-        uint32_t banned = 0, small = 0, dead = 0;
+        uint32_t banned = 0, paused = 0, small = 0, dead = 0;
         for (int k = 0; k < g_mvc_n; k++) {
             const mv_cand_t *c = &g_mvc[k];
             int r = gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, g_dw, g_dh);
@@ -2959,9 +2969,15 @@ static int mvfg_pick_wide(uint64_t now)
             if (r != GVW_OK) continue;
             if (c->fdraws < GVW_GAME_DRAWS) { small++; continue; }   // seen only in small frames (menu / loading)
             if (mvw_dead(c->base)) { dead++; continue; }             // all its decodes failed (or pre-banned in gvcache)
-            if (mvw_banned(c->base, now)) { banned++; continue; }
+            int bn = mvw_banned(c->base, now);
+            if (bn) { banned++; paused += bn == 2; continue; }
             if (c->wdraws) { if (b < 0 || c->score > g_mvc[b].score) b = k; }
             else if (u < 0 || c->score > g_mvc[u].score) u = k;
+        }
+        if (b < 0 && u < 0 && paused) {   // every candidate left is only paused: the next round
+            for (int i = 0; i < MVFG_BAN_N; i++)
+                if (g_mvban[i].soft) { g_mvban[i].base = 0; g_mvban[i].until = 0; g_mvban[i].soft = 0; }
+            continue;
         }
         // If every eligible candidate in a fresh session is pre-banned from gvcache, lift the bans and search anew!
         if (b < 0 && u < 0 && banned == 0 && dead > 0 && g_mvw_dead_gvc) {
@@ -3094,6 +3110,19 @@ static int mvfg_pick_wide(uint64_t now)
     return 0;
 }
 
+// 1 = another candidate could take the trial now (eligible, seen in game frames, not dead, not banned for real)
+static int mvw_other(uint64_t base, uint64_t now)
+{
+    for (int k = 0; k < g_mvc_n; k++) {
+        const mv_cand_t *o = &g_mvc[k];
+        if (o->base == base || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
+        int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
+        if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+        int unk_ok = o->wdraws || o->base == g_mvw_unk_addr || g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa);
+        if (r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok) return 1;
+    }
+    return 0;
+}
 // gv_mvfg_invalid for a wide target: the next decode of this address (mvfg_pick_wide bans it after the last one)
 static void mvw_invalid(void)
 {
@@ -3108,6 +3137,21 @@ static void mvw_invalid(void)
     {   // SUMMARY + motion guard: this decode's failure reason & moving-frame count from the canvas (gv_mvfg_fail_why)
         uint32_t fwhy = __atomic_exchange_n(&g_mv_why, 0u, __ATOMIC_ACQ_REL);
         uint32_t why = fwhy & 0xffu;
+        if (why == 4u) {   // a silent buffer: no evidence about the decode, the decode index stays
+            uint64_t now = sceKernelGetProcessTime();
+            if (!mvw_other(a, now)) return;   // the only candidate: its trial goes on
+            __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+            V.ok = 0;
+            __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+            mvw_pause(a, now);
+            g_mvw_repick = 1;
+            V.want_scan = 1;
+            lg("GVW %010llx decode %d/%d '%s': the buffer is silent while the picture moves: another candidate takes the "
+               "trial, this decode is kept\n", (unsigned long long)a, hyp + 1, nh, name);
+            gvw_note("SILENT %010llx decode %d/%d '%s' kept: another candidate takes the trial\n", (unsigned long long)a,
+                     hyp + 1, nh, name);
+            return;
+        }
         if (fwhy & 0x8000u) mvw_add_mov(a, fwhy >> 16);
         int i = g_mvsearch ? gvs_slot(a) : -1;
         if (i >= 0) g_sum[i].why[why < 4u ? why : 0u]++;
@@ -3313,7 +3357,7 @@ static void mvfg_pick(void)
             if (g_mvban[i].base == req) { j = i; break; }
             if (g_mvban[i].until < g_mvban[j].until) j = i;
         }
-        g_mvban[j].base = req; g_mvban[j].until = now + MVFG_BAN_US;
+        g_mvban[j].base = req; g_mvban[j].until = now + MVFG_BAN_US; g_mvban[j].soft = 0;
     }
     if (V.ok && !V.wide && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
         int in_mvc = 0;
@@ -3897,7 +3941,10 @@ static void probe_tick(void)
     if (g_gvwide_fg && mvw_all_banned_retry_tick() && g_mvc_n > 0) mvfg_pick();
     // gv_wide: a failed decode moves to the next one of the same candidate at once (the candidates of earlier scans are
     // kept), not at the next scan (up to 10 s later)
-    if (g_gvwide_fg && g_scan_state != 2 && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
+    if (g_gvwide_fg && g_scan_state != 2 && (__atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE) || g_mvw_repick)) {
+        g_mvw_repick = 0;
+        mvfg_pick();
+    }
 #if GV_FIT
     if (g_gvwide_fg && g_scan_state != 2) gvf_tick();   // gvfit: the canvas' shadow frame (may switch the decode)
 #endif
@@ -4877,7 +4924,7 @@ static int cam_confirmed_holding(void)
         if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
         if (z_stale_now()) return 0;   // DEPTHFIX-b
     }
-    return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
+    return !g_mvfg || g_mv_done || g_mvw_gaveup || g_scan_done;
 }
 
 static int egomo_confirmed_holding(void)
@@ -4889,7 +4936,7 @@ static int egomo_confirmed_holding(void)
         if (Z.mem_addr == Z.addr && !Z.mem_good) return 0;
         if (z_stale_now()) return 0;
     }
-    return !g_mvfg || g_mv_done || g_mvw_gaveup || g_mv_cvoff || g_scan_done;
+    return !g_mvfg || g_mv_done || g_mvw_gaveup || g_scan_done;
 }
 
 #include "gvevpack.h"   // evidence pack glue: uses the statics above, holds the LOCK while a part is captured
@@ -5357,7 +5404,6 @@ int gv_zfg_mbs(void) { return g_scan_mbs && !g_zfg_cam; }
 // canvas thread, right before gv_mvfg_invalid(_gen): why the checks failed (gv.h); 0x100 = vectors off for the session
 void gv_mvfg_fail_why(uint32_t why)
 {
-    if (why & 0x100u) g_mv_cvoff = 1;
     __atomic_store_n(&g_mv_why, why, __ATOMIC_RELEASE);
 }
 // main.c IO thread: 1 = FG inert / off or the canvas stopped: a gv_scan title makes no new scan, its search time stops
@@ -5608,7 +5654,6 @@ static void gvs_tick(uint64_t now)
         }
     }
     if (!why && g_mvw_gaveup && !g_mvw_retry_pend) why = g_sum_gaveup;
-    if (!why && g_mv_cvoff) { why = "the canvas turned game vectors off after repeated failed checks"; vk = VN_NONE_OFF; }
     // taa2 (review T2): never drops a target in the check, a pin or a target trusted now (< 30 good checks: no c_ok /
     // FOUND yet); the request waits until the candidate in the check fails, then the search ends
     if (V.ok) g_taa_skip_vscan = P.scans;   // taa2-b: the skip waits for a scan (and its pick) after the check ends
@@ -5756,17 +5801,6 @@ int gv_mvfg_wide_strict(void)
     return 0;
 #endif
 }
-// failed-check drops before the canvas turns the game vectors off for the session, used by the canvas for a wide
-// target only (a standard target keeps 3): 3 + the decodes (+ one retry round once 60 s of motion triggers it)
-uint32_t gv_mvfg_drop_limit(void)
-{
-    uint32_t mult = g_mvw_retry_done ? 2u : 1u;
-#ifdef GVW_HMAX
-    return g_gvwide_fg ? 3u + mult * GVW_HMAX : 3u;   // + the decodes the fit may add (gvfit)
-#else
-    return g_gvwide_fg ? 3u + mult * GVW_MAXH : 3u;
-#endif
-}
 // zero-vector test of a wide target (gvw_check): 1 = the picture moves, the vectors do not
 int gv_mvfg_check_wide(const float *st)
 {
@@ -5900,7 +5934,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0; g_gvc_ban_addr = 0;
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
-    g_mvw_gaveup = 0; g_mv_cvoff = 0;
+    g_mvw_gaveup = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     lg("GVS scan-only stop: title %s -> restoring live canvas probe state\n", g_title);

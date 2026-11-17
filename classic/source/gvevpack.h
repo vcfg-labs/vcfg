@@ -106,7 +106,7 @@ static void evp_snapshot(const char *tag, uint64_t now)
     snprintf(t, sizeof(t), "SNAP search: locked %d slow %d mv_done %d gaveup %d cvoff %d scan_done %d scan_only %d cam_only %d "
              "| scans %u game %u | said 0x%x | good v %u z %u | zero-cand scans %u", __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE),
              __atomic_load_n(&g_search_slow, __ATOMIC_ACQUIRE), __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE), g_mvw_gaveup,
-             g_mv_cvoff, g_scan_done, g_scan_only, g_cam_only_scan, P.scans, __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE),
+             0, g_scan_done, g_scan_only, g_cam_only_scan, P.scans, __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE),
              (unsigned)g_sum_said, __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE), __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE),
              g_zero_cand_scans);
     g_evo->text(t);

@@ -7,8 +7,10 @@ Compiles the real C implementation of canvas_live.h (canvas_build + canvas_harve
   3. Robustness: isolated 50 ms spikes (< 6/24 frames), > 100 ms asset stalls, cold frames, GPU reset!=0 copy-B
      frames, and CPU-bound frames with >= 5 ms WaitFlipDone GPU slack never trigger false step-downs.
   4. Exponential probe backoff (15 -> 30 -> 60 -> 120 -> 240 s) and cold-free gather <-> pcnet transitions.
-  5. GAME_BOUND latch: when (med - gpu_med > thr_miss) on the cheapest synthesis tier, stays on that tier, logs once,
-     and neither drops to OFF on 30 fps titles nor probes upward while game-bound.
+  5. beta13: the measure is the share of late frames in the window (27 fps under vsync = 33/33/50 ms steps down, the
+     median would not); a return to the vectors after a fallback / copy frame never changes the tier; on the cheapest
+     tier and still late the cause is measured by one window without FG (the game's own load -> FULL and no steps
+     until it recovers; our cost -> the cheapest tier), repeated only after a doubling pause.
   6. Console FTRACE replay (standalone embedded F1/F2 slices + full beta9run/beta10run/beta11run logs when present):
      - F1 (CUSA00207, beta11): steps down at +0.83 s after pcnet turns on at 99.71 s (100.55 s vs 153.52 s in beta11).
      - F2 (CUSA08519, beta11): 0 false triggers at 30.0 flips/s (including 145.3..147.2 s where pcfps falsely fired).
@@ -159,7 +161,7 @@ int main(int argc, char **argv)
     if (argc == 2) {
         extern int scanf(const char *, ...);
         arm_std_mv();
-        cv_gov_reset(); cv_gov_vec_prev = 1u;
+        cv_gov_reset();
         unsigned t_ms = 0, dt = 0, gpu_u = 0, slk_u = 0, copy = 0;
         uint32_t prev_tier = cv_gov_tier, prev_bound = cv_gov_bound;
         while (scanf("%u %u %u %u %u", &t_ms, &dt, &gpu_u, &slk_u, &copy) == 5) {
@@ -239,6 +241,57 @@ int main(int argc, char **argv)
     ASSERT(cv_gov_tier == CV_GOV_LITE);
     *cv_label = seq;
     seq += 5u;
+
+    /* 5. beta12 D2: vsync 33.3 / 33.3 / 50 ms (27 fps): a third of the frames is late, the median stays 33.3 ms */
+    canvas_forget_pool();
+    arm_std_mv();
+    for (int i = 0; i < 24; i++) run_one(i % 3 == 2 ? 50050u : 33367u, 5600u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* one 50 ms and one 100 ms hitch every 2 s at 30 fps: no step */
+    canvas_forget_pool();
+    arm_std_mv();
+    for (int i = 0; i < 240; i++) run_one(i % 60 == 20 ? 50050u : i % 60 == 40 ? 100000u : 33367u, 5600u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_FULL);
+
+    /* 6. beta12 D1: a copy frame and the return to the vectors after it do not change the tier */
+    canvas_forget_pool();
+    arm_std_mv();
+    for (int i = 0; i < 24; i++) run_one(42000u, 5600u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_LITE);
+    run_one(33367u, 2000u, 10u, 1.f);
+    for (int i = 0; i < 6; i++) run_one(33367u, 2000u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_pend_order == cv_mv_order);
+
+    /* 7. beta12 D3: still late on the cheapest tier -> one window without FG measures whose load it is */
+#define RUN_UNTIL(cond, dt, max) do { int k_ = 0; while (!(cond)) { ASSERT(++k_ <= (max)); run_one((dt), 2100u, 10u, 0.f); } } while (0)
+    RUN_UNTIL(cv_gov_tier == CV_GOV_CHEAP, 42000u, 30);
+    ASSERT(!cv_gov_meas);
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 30);
+    {
+        int k = 0;
+        while (cv_gov_meas) {   /* real frames only while it measures; late without us too: the game */
+            ASSERT(++k <= 24);
+            uint32_t r = run_one(42000u, 2100u, 10u, 0.f);
+            ASSERT(r == 0u || !cv_gov_meas);
+        }
+        ASSERT(k == 24 && cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+    }
+    for (int i = 0; i < 72; i++) run_one(42000u, 5600u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);                  /* no steps while it is the game */
+    for (int i = 0; i < 30; i++) run_one(33367u, 5600u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 0u);                  /* recovered */
+    RUN_UNTIL(cv_gov_tier == CV_GOV_CHEAP, 42000u, 60);
+    for (int i = 0; i < 48; i++) run_one(42000u, 2100u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && !cv_gov_meas);                       /* the second measurement waits 30 s */
+    sim_now += 31000000ull;
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 30);
+    {
+        int k = 0;
+        while (cv_gov_meas) { ASSERT(++k <= 24); run_one(33367u, 2100u, 10u, 0.f); }   /* on time without us */
+        ASSERT(k == 24 && cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u);
+    }
+    for (int i = 0; i < 72; i++) run_one(42000u, 2100u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas); /* a 30 fps title is never switched off */
 
     printf("C governor unit & embedded F1/F2 checks passed (F1 step-down in %.2f s)\n", (double)down_us / 1e6);
     return 0;
@@ -355,9 +408,9 @@ def main() -> None:
         ev_f2 = run_lli(bc, ["--stdin"], inp=payload_f2).splitlines()
         for line in ev_f2:
             tms = int(line.split()[1]) / 1000.0
-            assert not (117.6 <= tms <= 140.0 or 145.3 <= tms <= 147.5), f"False trigger during 30.0 flips/s window in F2: {line}"
-        assert any("bound=1" in l for l in ev_f2), "Expected GAME_BOUND latch during 43 ms heavy scene in F2"
-        print(f"F2 CUSA08519 FTRACE replay: 0 triggers across 117.6..140.0s & 145.3..147.5s (30.0 flips/s); GAME_BOUND latched cleanly on 43ms scene")
+            ta, tb = (int(x) for x in re.search(r"tier=(\d)->(\d)", line).groups())
+            assert not (tb > ta and (117.6 <= tms <= 140.0 or 145.3 <= tms <= 147.5)), f"False step down during 30.0 flips/s window in F2: {line}"
+        print(f"F2 CUSA08519 FTRACE replay: 0 triggers across 117.6..140.0s & 145.3..147.5s (30.0 flips/s)")
 
     print("test_gpu_governor: all checks passed")
 
