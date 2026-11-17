@@ -316,6 +316,7 @@ def build_c_source(traces: dict) -> str:
     gv_dfg = KV.between("// ---- depth_fg:", "void gv_scan_gate")
     gv_mfg = KV.between("int gv_mvfg_target(", "int gv_scan_only_on(")
     gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
+    dfix = KV.between("// ---- depthfix:", "// ---- depthfix end")
     fg_tbl = KV.DESC[KV.DESC.index("static inline void make_t_ex"):KV.DESC.index("static inline void fill_pcopy8_table")]
     funcs = (
         KV.fn("mk_t_target")
@@ -353,9 +354,13 @@ static void reset_full_session(const char *title, const char *ver)
     memset(&P, 0, sizeof(P));
     memset((void *)&V, 0, sizeof(V));
     memset((void *)&Z, 0, sizeof(Z));
+    memset(&ZP, 0, sizeof(ZP));
+    memset(ZR, 0, sizeof(ZR)); g_zr_next = 0;
+    memset(g_zrej, 0, sizeof(g_zrej)); g_zrej_next = 0;
+    g_zst_on = g_vst_on = 0; g_zst_gen = g_vst_gen = 0;
     memset(&GC, 0, sizeof(GC));
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
-    memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvban_until = 0; g_mvfg_only_banned = 0;
+    memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0; g_gvc_ban_addr = 0;
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
     g_mvw_gaveup = 0; g_mv_cvoff = 0;
@@ -376,15 +381,17 @@ static void reset_full_session(const char *title, const char *ver)
     strcpy(g_appver, ver);
     g_mvfg = 1; g_zfg = 1; g_gvwide = 1; g_gvwide_fg = 1; g_mvsearch = 1; g_probe_idle = 0; g_scan_done = 0;
 
+    cv_gov_reset();
     cv_pending_seq = 0; cv_samples = 0; cv_copies = 0; cv_busy_skips = 0;
     cv_mv_pend = 0; cv_mv_prev = 0; cv_mv_bad = 0; cv_mv_drops = 0; cv_mv_off = 0; cv_mv_logged = 0;
     cv_mv_paddr = 0; cv_mv_drop_addr = 0;
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
-    cv_mv_spend = 0; cv_mv_pgen = 0; cv_mv_qgen = 0; cv_mv_quiet = 0; cv_mvn_shadow = 0;
+    cv_mv_spend = 0; cv_mv_pid = 0; cv_mv_pgen = 0; cv_mv_qgen = 0; cv_mv_quiet = 0; cv_mvn_shadow = 0;
+    cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = 0u; cv_mv_fb_gen = 0xffffffffu;
     cv_mv_wide = 0; cv_mv_wpend = 0; cv_mv_wgen = 0; cv_mv_wpgen = 0; cv_mv_wgood = 0; cv_mv_zrun = 0;
     cv_mv_wpstrict = 0; cv_mv_bgen = 0xffffffffu;
-    cv_mv_kgen = 0xffffffffu; cv_mv_bad_win = 0u; cv_mv_win_bad = 0u;
-    cv_zbad = 0; cv_zok_seq = 0; cv_zpend_read = 0;
+    cv_zbad = 0; cv_zgood_gen = 0; cv_zbad_gen = 0xffffffffu; cv_zstale = cv_zfresh = 0; cv_zstale_gen = 0xffffffffu;
+    cv_zok_seq = 0; cv_zpend_read = 0;
     sim_now += 5000000ull;
     log_clear();
     run_frame(0, 3.f);
@@ -542,8 +549,8 @@ static void step_physical_frame(int moving, int local_flicker_only, uint64_t com
         st[256u + 4u * j + 2u] = rx;
         st[256u + 4u * j + 3u] = ry;
         st[512u + 4u * j + 0u] = eown;
-        st[512u + 4u * j + 1u] = 0.f;
-        st[512u + 4u * j + 2u] = 0.f;
+        st[512u + 4u * j + 1u] = e0;
+        st[512u + 4u * j + 2u] = 1.f;
         st[512u + 4u * j + 3u] = 0.f;
     }}
 
@@ -597,8 +604,8 @@ static void step_noev_frame(int mode, uint32_t fidx)
         st[256u + 4u * j + 2u] = 0.f;
         st[256u + 4u * j + 3u] = 0.f;
         st[512u + 4u * j + 0u] = mv ? eown_mov : 0.003f;
-        st[512u + 4u * j + 1u] = 0.f;
-        st[512u + 4u * j + 2u] = 0.f;
+        st[512u + 4u * j + 1u] = e0;
+        st[512u + 4u * j + 2u] = 1.f;
         st[512u + 4u * j + 3u] = 0.f;
     }}
 
@@ -781,55 +788,55 @@ int main(void)
            (unsigned long long)retry_conf);
 
     /* =========================================================================
-       8. scan2 review (b) evkeep:
-          - With 0 good checks (cv_mv_wgood == 0, ev_mul == 1): 60 frames of "moving without evidence"
-            fail as before (subpx drops at frame 15, zrun drops at frame 45, quiet drops at frame 120).
-          - With 9 good checks (cv_mv_wgood == 9 >= 3, ev_mul == 8): 60 frames of "moving without evidence"
-            (both subpx+zrun and zrun-only, plus 150 quiet frames) do NOT drop the decode, and resuming
-            normal motion confirms the decode at 30 good checks.
+       8. Pre-identification fast reject vs post-identification persistence
+          (replaces deleted evkeep 8x multiplier):
+          - Before identification (< 30 good checks, both 0 good and 9 good): subpx drops at 15,
+            zrun drops at 45, quiet drops at 120 frames (no 8x delay on unconfirmed candidates).
+          - Once identified (>= 30 good checks): 150 frames of moving-without-evidence never drop V!
        ========================================================================= */
     for (int mode = 1; mode <= 3; ++mode) {{
-        uint32_t nframes = (mode == 3) ? 120u : 60u;
         uint32_t want_drop = (mode == 1) ? 15u : (mode == 2 ? 45u : 120u);
 
-        /* 0 good checks -> drops at want_drop (<= 60 for subpx & zrun, 120 for quiet) */
-        fs_reset();
-        reset_full_session("{b7['title']}", "{b7['ver']}");
-        gvc_tick(sim_now);
-        feed_b7_scans();
-        ASSERT(V.ok && V.wide && V.addr == B8_COMP && cv_mv_wgood == 0u && V.lost == 0u);
-        uint32_t drop_at = 0u;
-        for (uint32_t f = 1u; f <= nframes + 2u; ++f) {{
-            sim_now += 33333ull;
-            step_noev_frame(mode, f);
-            if (V.lost > 0u) {{ drop_at = f; break; }}
+        /* Both 0 good checks AND 9 good checks (< 30, CHECKING) drop at want_drop without 8x inflation */
+        for (int pre_good = 0; pre_good <= 9; pre_good += 9) {{
+            fs_reset();
+            reset_full_session("{b7['title']}", "{b7['ver']}");
+            gvc_tick(sim_now);
+            feed_b7_scans();
+            if (pre_good) {{
+                for (uint32_t f = 0u; f < 40u && !(V.ok && !strcmp(V.dec.name, "-ndc") && cv_mv_wgood == 9u); ++f) {{
+                    sim_now += 33333ull;
+                    step_physical_frame(1, 0, B8_COMP, 7000u + f);
+                }}
+                ASSERT(V.ok && !V.id && cv_mv_wgood == 9u);
+            }}
+            uint32_t lost0 = V.lost, drop_at = 0u;
+            for (uint32_t f = 1u; f <= want_drop + 2u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+                if (V.lost > lost0) {{ drop_at = f; break; }}
+            }}
+            ASSERT(drop_at == want_drop);
         }}
-        ASSERT(drop_at == want_drop && V.lost == 1u);
 
-        /* 9 good checks on '-ndc' -> survives 60 frames (150 frames for quiet) with 0 drops, then confirms! */
+        /* Once IDENTIFIED (>= 30 good checks on '-ndc'), 150 noev frames cause ZERO drops! */
         fs_reset();
         reset_full_session("{b7['title']}", "{b7['ver']}");
         gvc_tick(sim_now);
         feed_b7_scans();
-        for (uint32_t f = 0u; f < 40u && !(V.ok && !strcmp(V.dec.name, "-ndc") && cv_mv_wgood == 9u); ++f) {{
-            sim_now += 33333ull;
-            step_physical_frame(1, 0, B8_COMP, 7000u + f);
-        }}
-        ASSERT(V.ok && V.wide && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && cv_mv_wgood == 9u);
-        uint32_t lost0 = V.lost, gen0 = V.gen;
-        uint32_t survive_n = (mode == 3) ? 150u : 60u;
-        for (uint32_t f = 0u; f < survive_n; ++f) {{
-            sim_now += 33333ull;
-            step_noev_frame(mode, 7100u + f);
-        }}
-        ASSERT(V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc") && V.gen == gen0 && V.lost == lost0 && cv_mv_wgood == 9u);
-        for (uint32_t f = 0u; f < 30u && !GC.vconf; ++f) {{
+        for (uint32_t f = 0u; f < 80u && !(V.ok && !strcmp(V.dec.name, "-ndc") && V.id == 1); ++f) {{
             sim_now += 33333ull;
             step_physical_frame(1, 0, B8_COMP, 7300u + f);
         }}
-        ASSERT(GC.vconf == 1 && V.ok && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc"));
+        ASSERT(V.ok && V.id == 1 && V.addr == B8_COMP && !strcmp(V.dec.name, "-ndc"));
+        uint32_t lost0 = V.lost, gen0 = V.gen;
+        for (uint32_t f = 0u; f < 150u; ++f) {{
+            sim_now += 33333ull;
+            step_noev_frame(mode, 7500u + f);
+        }}
+        ASSERT(V.ok && V.id == 1 && V.addr == B8_COMP && V.gen == gen0 && V.lost == lost0);
     }}
-    printf("8 evkeep (b): 0 good drops at 15/45/120 frames; 9 good survives 60 subpx/zrun & 150 quiet frames -> confirms '-ndc'\\n");
+    printf("8 pre-id fast reject vs post-id hold: <30 good drops at 15/45/120 frames; identified (>=30 good) survives 150 noev frames\\n");
     return 0;
 }}
 """
@@ -845,6 +852,7 @@ int main(void)
         + gv_dfg
         + gv_mfg
         + gvc_blk
+        + dfix
         + tm
         + main_body
     )
@@ -1133,9 +1141,10 @@ static void run_scan2_review_cases(void) {{
     printf("9 zkeep (a): 1920x1080 kept vs 36-draw 960x540 & 1 complete scan, switches on 2nd; Z.ok=0/unusable/unmapped replace at once\\n");
 
     /* -------------------------------------------------------------------------
-       (c) softban:
-         - CUSA08519 own mv= pin dropped before 30 good checks: banned at +5 s, returns at +10.1 s (NOT 60 s).
-         - Unpinned standard candidate dropped before 30 good checks: still banned at +10.1 s, returns after +60 s.
+       (c) Pin identification & identity revocation (replaces deleted 10 s softban):
+         - CUSA08519 own mv= pin is immediately IDENTIFIED (V.id == 1), stays held while present
+           in complete game scans, and is revoked when absent in 2 complete game scans.
+         - Unpinned standard CHECKING candidate dropped before 30 good checks stays banned for 60 s.
        ------------------------------------------------------------------------- */
     g_mvfg_txt = "CUSA08519 mv=08c2610000\\n";
     reset_runtime("CUSA08519", "01.32", NULL, NULL, NULL);
@@ -1144,25 +1153,25 @@ static void run_scan2_review_cases(void) {{
     emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
     emit_cb0(dcb, &n, V_PIN, 1920u, 1080u, 5u, 7u);
     emit_tsharp_sample(dcb, &n, 0x00Cu, V_PIN, 1920u, 1080u);
-    emit_draws(dcb, &n, 120);
+    emit_draws(dcb, &n, 160);
     run_one_scan_dcb(dcb, n, 0);
-    ASSERT(V.ok == 1 && V.addr == V_PIN && V.found == 1u);
+    ASSERT(V.ok == 1 && V.addr == V_PIN && V.id == 1 && V.pinned == 1 && gv_mvfg_trusted(V.gen) == 1);
 
-    uint64_t t_drop = g_now;
-    gv_mvfg_invalid_gen(V.gen);
-    g_now += 1000ull;
-    gv_io_tick();
-    ASSERT(V.ok == 0 && V.lost == 1u);
-
-    /* +5 s after drop: still banned */
-    g_now = t_drop + 2500000ull;   /* run_one_scan_dcb adds +2.5 s -> scan at t_drop + 5.0 s */
+    /* Present in subsequent complete scan -> stays held without drops */
     run_one_scan_dcb(dcb, n, 0);
-    ASSERT(V.ok == 0);
+    ASSERT(V.ok == 1 && V.addr == V_PIN && V.id == 1 && V.lost == 0u);
 
-    /* +10.2 s after drop (< 60 s): own pin comes back! */
-    g_now = t_drop + 7700000ull;   /* +2.5 s in helper -> scan at t_drop + 10.2 s */
-    run_one_scan_dcb(dcb, n, 0);
-    ASSERT(V.ok == 1 && V.addr == V_PIN && V.found == 2u);
+    /* Disappears from 2 complete game scans -> identity revoked! */
+    uint32_t n_nopin = 0;
+    emit_depth_wh(dcb, &n_nopin, Z_A, 1920u, 1080u);
+    emit_cb0(dcb, &n_nopin, 0x08c1000000ull, 1920u, 1080u, 10u, 0u);
+    dcb[n_nopin++] = PKT3_RAW(0x76, 8); dcb[n_nopin++] = 0x00Cu;
+    for (int z = 0; z < 8; z++) dcb[n_nopin++] = 0u;
+    emit_draws(dcb, &n_nopin, 160);
+    run_one_scan_dcb(dcb, n_nopin, 0);
+    ASSERT(V.ok == 1 && V.id_miss == 1u);
+    run_one_scan_dcb(dcb, n_nopin, 0);
+    ASSERT(V.ok == 0 && V.id == 0 && V.lost == 1u);
 
     /* Unpinned candidate on CUSA08519 (mv_fg with gv_wide 'diag': standard gate without own pin) */
     g_mvfg_txt = "CUSA08519\\n";
@@ -1172,10 +1181,10 @@ static void run_scan2_review_cases(void) {{
     emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
     emit_cb0(dcb, &n, V_STD, 1920u, 1080u, 5u, 7u);
     emit_tsharp_sample(dcb, &n, 0x00Cu, V_STD, 1920u, 1080u);
-    emit_draws(dcb, &n, 120);
+    emit_draws(dcb, &n, 160);
     run_one_scan_dcb(dcb, n, 0);
-    ASSERT(V.ok == 1 && V.addr == V_STD);
-    t_drop = g_now;
+    ASSERT(V.ok == 1 && V.addr == V_STD && !V.pinned);
+    uint64_t t_drop = g_now;
     gv_mvfg_invalid_gen(V.gen);
     g_now += 1000ull;
     gv_io_tick();
@@ -1189,7 +1198,7 @@ static void run_scan2_review_cases(void) {{
     g_now = t_drop + 63500000ull;  /* +66.0 s (> 5 s + 60 s): 60 s ban expired -> picked again */
     run_one_scan_dcb(dcb, n, 0);
     ASSERT(V.ok == 1 && V.addr == V_STD);
-    printf("10 softban (c): own mv= pin banned at +5 s, returns at +10.2 s (unpinned stays banned until +60 s)\\n");
+    printf("10 pin-id & identity (c): own mv= pin identified immediately & revoked on 2 missing scans; unpinned banned 60 s\\n");
 
     /* -------------------------------------------------------------------------
        (d) pinscope:

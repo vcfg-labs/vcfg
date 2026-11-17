@@ -114,7 +114,7 @@ static void evp_snapshot(const char *tag, uint64_t now)
              "(%.4g %.4g %.4g %.4g) | seeded %d conf %d drops %u | score %d tok %d", __atomic_load_n(&V.ok, __ATOMIC_ACQUIRE),
              (unsigned long long)V.addr, pm4_fmt_name(0, V.d.fmt), pm4_num_name(V.d.num), V.w, V.h, V.d.pitch, V.d.alloc_h,
              V.d.tile, V.wide, V.wide ? V.dec.name : "std", V.hyp + 1, V.nhyp, (double)V.dec.ax, (double)V.dec.ay,
-             (double)V.dec.bx, (double)V.dec.by, V.seeded, __atomic_load_n(&V.conf, __ATOMIC_ACQUIRE), V.c_drops,
+             (double)V.dec.bx, (double)V.dec.by, V.seeded, __atomic_load_n(&V.id, __ATOMIC_ACQUIRE), V.id_miss,
              g_gvc_vscore, g_gvc_vtok);
     g_evo->text(t);
     snprintf(t, sizeof(t), "SNAP Z: ok %d addr %010llx %s %ux%u pitch %u allocH %u tile %u %s Z seeded %d | proven %d %010llx "

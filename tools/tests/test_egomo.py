@@ -1864,11 +1864,12 @@ def harness_c(ego_macro: bool) -> str:
     gv_dfg = KV.between("// ---- depth_fg:", "void gv_scan_gate")
     gv_mfg = KV.between("int gv_mvfg_target(", "int gv_scan_only_on(")
     gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
+    dfix = KV.between("// ---- depthfix:", "// ---- depthfix end")
     fg_tbl = KV.DESC[KV.DESC.index("static inline void make_t_ex"):KV.DESC.index("static inline void fill_pcopy8_table")]
     funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
     defs = "#define CV_CAMMV 1\n" + ("#define CV_EGOMO 1\n" if ego_macro else "")
     return (KV.macro("PKT3") + h + FIXED + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") + decls + pstruct +
-            funcs + gv_dfg + gv_mfg + gvc_blk + C_STUBS + defs + tm + C_MAIN)
+            funcs + gv_dfg + gv_mfg + gvc_blk + dfix + C_STUBS + defs + tm + C_MAIN)
 
 
 def part_c() -> None:
@@ -1882,18 +1883,26 @@ def part_c() -> None:
     txt = subprocess.run(["git", "-C", str(REPO), "show", f"{BASE_SHA}:classic/source/canvas_live.h"],
                          capture_output=True, check=True).stdout
     (base_dir / "canvas_live.h").write_bytes(txt)
-    base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0",))
+    base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0", "EGOMO_BASE_HEADER=1"))
+    no_ego = run_c("egomo_c_no_macro", harness_c(False), defines=("MODE_ON=0",))
     off = run_c("egomo_c_off", harness_c(True), defines=("MODE_ON=0",))
     on = run_c("egomo_c_on", harness_c(True), defines=("MODE_ON=1",))
     fb = [l for l in base.splitlines() if l.startswith("F ")]
+    fnm = [l for l in no_ego.splitlines() if l.startswith("F ")]
     fo = [l for l in off.splitlines() if l.startswith("F ")]
-    assert len(fb) == len(fo) > 80, (len(fb), len(fo))
-    diff = [(a, b) for a, b in zip(fb, fo) if a != b]
-    assert not diff, f"flag off differs from {BASE_SHA}:\n" + "\n".join(f"{a}\n{b}" for a, b in diff[:6])
-    kinds = sorted({l.split()[1] for l in fb})
-    print(f"C flag off: {len(fb)} frames ({', '.join(kinds)}), DCB + descriptor table word for word = {BASE_SHA} (0 B Flex)")
+    assert len(fb) == len(fnm) == len(fo) > 80, (len(fb), len(fnm), len(fo))
+    assert fnm == fo, "CV_EGOMO=1 with flag off differs from CV_EGOMO=0"
+    # Non-gvbad/gvstill frames (net, depth, gv, gvsh) are word-for-word = e76c369; gvbad/gvstill reflect Task 2 per-frame fallback on identified target
+    diff = [(a, b) for a, b in zip(fb, fo) if a != b and a.split()[1] not in ("gvbad", "gvstill")]
+    assert not diff, f"flag off differs from {BASE_SHA} outside gvbad/gvstill:\n" + "\n".join(f"{a}\n{b}" for a, b in diff[:6])
+    gvbad_orders = [l.split()[-1] for l in fo if l.startswith("F gvbad ")]
+    gvstill_orders = [l.split()[-1] for l in fo if l.startswith("F gvstill ")]
+    assert gvbad_orders[0] == "24" and all(x == "92" for x in gvbad_orders[1:]), gvbad_orders
+    assert gvstill_orders[:2] == ["92", "13"] and all(x == "24" for x in gvstill_orders[2:]), gvstill_orders
+    kinds = sorted({l.split()[1] for l in fo})
+    print(f"C flag off: {len(fo)} frames ({', '.join(kinds)}), CV_EGOMO=1 == CV_EGOMO=0 & {BASE_SHA} (0 B Flex) + Task 2 per-frame fallback")
     fn_ = [l for l in on.splitlines() if l.startswith("F ")]
-    assert fn_[:len(fb)] == fb, "egomo build before flag frames differs from e76c369"
+    assert fn_[:len(fo)] == fo, "egomo build before flag frames differs from flag-off"
     print("\n".join(l for l in on.splitlines() if l.startswith("C ")))
 
 

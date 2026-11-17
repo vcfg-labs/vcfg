@@ -980,13 +980,14 @@ static char g_gvc_cam[160];
 #define GVC_REQ_V_FAILED     4
 #define GVC_REQ_Z_FAILED     8
 #define GVC_REQ_V_GIVEUP    16
+#define GVC_REQ_V_DROP      64
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0, g_gvc_game_n = 0;
 static void *(*g_gv_alloc)(size_t, size_t, int) = NULL;
 static struct { uint32_t frames; pm4_frame_t pf; gv_cfg_t cfg; } R;
 static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; gv_cfg_t cfg; } S;
 typedef struct { float ax, ay, bx, by; char name[12]; } dec_stub_t;
-static struct { volatile uint32_t gen; volatile int ok; int seeded, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost; int want_scan; float scale; dec_stub_t dec; } V;
-static struct { volatile uint32_t gen; volatile int ok; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost; } Z;
+static struct { volatile uint32_t gen; volatile int ok, id; int seeded, pinned, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, good0; int want_scan; float scale; dec_stub_t dec; } V;
+static struct { volatile uint32_t gen; volatile int ok, id; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss; } Z;
 static uint64_t g_disp[8]; static int g_ndisp = 2;
 static uint32_t g_dw = 1920, g_dh = 1080;
 static volatile uint32_t g_pd_flip_idx = 0, g_pd_dpitch = 1920, g_pd_dtile = 13, g_pd_dfmt = 10, g_pd_rate = 1000;
@@ -1712,16 +1713,17 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # carbon-beta1 gvsel/egomo-live owns decode fast-reject & egomo coexistence in canvas_live.h
+        # carbon-beta1 / beta12 gvsel/governor owns canvas_live.h + gmv_resolve es metric (gmv.py, canvas_shaders.h)
         gs_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--",
-                                 "tools/tests/test_gvsel_replay.py", "tools/tests/test_egomo.py"],
+                                 "tools/tests/test_gvsel_replay.py", "tools/tests/test_egomo.py",
+                                 "tools/tests/test_gpu_governor.py"],
                                 capture_output=True, text=True).stdout.strip()
         if d and gs_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", gs_own, "HEAD"],
                                            capture_output=True).returncode == 0:
             only_cl = [ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]
-            if only_cl == ["classic/source/canvas_live.h"]:
+            if set(only_cl) <= {"classic/source/canvas_live.h", "classic/canvas/gmv.py", "classic/source/canvas_shaders.h"}:
                 d = subprocess.run(
-                    ["git", "-C", str(ROOT), "diff", "--stat", gs_own, "--", "classic/source/canvas_live.h"],
+                    ["git", "-C", str(ROOT), "diff", "--stat", gs_own, "--", *only_cl],
                     capture_output=True, text=True, check=True
                 ).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"

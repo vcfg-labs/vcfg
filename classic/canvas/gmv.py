@@ -263,6 +263,9 @@ def gmv_resolve(k, s):
         return k.fm(k.fa(k.fa(d[0], d[1]), d[2]), f(1 / 3))
     wa = q_sample(k, 'a4', x, y, ax, ay, 7)
     wb = q_sample(k, 'b4', x, y, bx, by, 7)
+    ab = q_sample(k, 'a4', x, y, bx, by, 7)
+    ba = q_sample(k, 'b4', x, y, ax, ay, 7)
+    es = k.fm(k.fa(mad(ab, wb), mad(wa, ba)), f(.5))
     j = k.op('add', k.op('shl', sy, 3), sx)
     base = k.op('shl', j, 2)
     mag = k.v(f'call float @llvm.maxnum.f32(float {k.fn("fabs", dx)},float {k.fn("fabs", dy)})')
@@ -291,7 +294,7 @@ def gmv_resolve(k, s):
     for c, v in enumerate([ofx, ofy, k.channel(raw, 0), k.channel(raw, 1)]):
         _stf(k, b['gmv_stats'], k.op('add', b1, c), v)
     b2 = k.op('add', base, 512)
-    for c, v in enumerate([mad(oa, ob), f(0), f(0), f(0)]):
+    for c, v in enumerate([mad(oa, ob), es, f(1), f(0)]):
         _stf(k, b['gmv_stats'], k.op('add', b2, c), v)
 
 

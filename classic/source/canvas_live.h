@@ -622,12 +622,11 @@ static int canvas_depth_plausible(const uint8_t *buf)
    target: a menu / loading / fade where the game clears its depth (CUSA13323 1504a08000 'always 1' in the menu,
    CUSA08519 120 s of loading) dropped it again and again (24 times in 60 s), and the vectors could not be checked
    meanwhile. A target generation with CV_Z_PROVEN plausible frames is the game's depth: an implausible run means the
-   game does not draw 3D now; it is dropped only after CV_Z_BAD_PROVEN frames in a row (FG uses no depth meanwhile:
+   game does not draw 3D now; an identified target is never dropped by canvas (FG uses no depth meanwhile:
    cv_zok_seq needs the previous frame plausible). A new / seeded target still drops after CV_Z_BAD_NEW.
    Returns the run length that drops the target (gv_zfg_invalid), 0 = keep. */
 #define CV_Z_BAD_NEW 30u
 #define CV_Z_PROVEN 30u
-#define CV_Z_BAD_PROVEN 900u
 #define CV_Z_STALE 90u
 #define CV_Z_FRESH 30u
 static uint32_t cv_zgood_gen, cv_zbad_gen = 0xffffffffu;
@@ -640,10 +639,10 @@ static uint32_t cv_zcheck(int plausible, uint32_t gen)
         if (cv_zgood_gen < 0xffffffffu) cv_zgood_gen++;
         return 0;
     }
-    uint32_t lim = cv_zgood_gen >= CV_Z_PROVEN ? CV_Z_BAD_PROVEN : CV_Z_BAD_NEW;
-    if (++cv_zbad < lim) return 0;
+    if (cv_zgood_gen >= CV_Z_PROVEN) { cv_zbad++; return 0; }   /* identified: per-frame zuse = 0 only, never dropped */
+    if (++cv_zbad < CV_Z_BAD_NEW) return 0;
     cv_zbad = 0;
-    return lim;
+    return CV_Z_BAD_NEW;
 }
 /* DEPTHFIX-b: after cv_zcheck of the same frame. +1: the proven target is implausible for CV_Z_STALE frames in a row
    (gv_zfg_stale on: the search may rescan depth while LOCKED); -1: CV_Z_FRESH plausible in a row ended it; 0 nothing.
@@ -707,7 +706,8 @@ static uint64_t cv_mv_addr_log;
 #endif
 #if defined(GV_HAS_TRUST)
 #define CV_TRUST 1
-static uint32_t cv_mv_spend, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
+static uint32_t cv_mv_spend, cv_mv_pid, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
+static uint32_t cv_mv_fb, cv_mv_fb_run, cv_mv_fb_gen = 0xffffffffu, cv_mv_id_good, cv_mv_id_bad;
 static uint8_t cv_sh_order[CV_BASE_COUNT + 8u];
 /* the shadow order: base order without retain_b, then the gmv passes up to gmv_resolve (no box8: a4 / b4 still live,
    f4x), then retain_b */
@@ -818,26 +818,22 @@ static int canvas_mv_subpx_moving(const float *st)
 #else
 #define CV_WIDE 0
 #endif
-#if CV_TRUST && defined(GV_HAS_KEEPVEC)
-#define CV_KEEPVEC 1
-static uint32_t cv_mv_kgen = 0xffffffffu, cv_mv_bad_win = 0u, cv_mv_win_bad = 0u;
-#else
-#define CV_KEEPVEC 0
-#endif
-
 /* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
 static int canvas_mv_check_k(const float *st, float k);
 static int canvas_mv_check(const float *st) { return canvas_mv_check_k(st, .75f); }
-/* k: the share of |A - B| the vectors must explain (.75; .5 for a px-scale wide decode, gv_mvfg_wide_strict) */
+/* k: share of surface-anchored |A - B| at x +- v/2 (es in gmv_stats block 2, floor .03) the vectors must explain */
 static int canvas_mv_check_k(const float *st, float k)
 {
-    float sv = 0.f, s0 = 0.f;
+    int has_es = st[514] == 1.f;
+    float sv = 0.f, s0 = 0.f, f0 = has_es ? .03f : 0.f;
     uint32_t n = 0;
     for (uint32_t j = 0; j < 64u; ++j) {
         float ev = st[4u * j], e0 = st[4u * j + 1u], mag = st[4u * j + 2u], m = st[4u * j + 3u];
-        if (!(ev >= 0.f && ev <= 4.f && e0 >= 0.f && e0 <= 4.f && mag >= 0.f && mag <= 300.f && m >= 0.f && m <= 1.f))
+        float es = has_es ? st[512u + 4u * j + 1u] : e0;
+        if (!(ev >= 0.f && ev <= 4.f && e0 >= 0.f && e0 <= 4.f && es >= 0.f && es <= 4.f &&
+              mag >= 0.f && mag <= 300.f && m >= 0.f && m <= 1.f))
             return -1;
-        if (mag >= .5f && m > .25f && m < .75f) { sv += ev; s0 += e0; n++; }
+        if (mag >= .5f && m > .25f && m < .75f && es >= f0) { sv += ev; s0 += es; n++; }
     }
     if (n < 8u || s0 < .02f * (float)n) return 0;
     return sv <= k * s0 ? 1 : -1;
@@ -1102,6 +1098,10 @@ static void canvas_forget_pool(void)
     }
 #endif
     cv_gov_reset();
+#if CV_MV_FG && CV_TRUST
+    cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = 0u;
+    cv_mv_fb_gen = 0xffffffffu;
+#endif
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
     cv_label = NULL;
     canvas_invalidate();
@@ -1670,8 +1670,7 @@ static void canvas_harvest(void)
         int zst = zrun ? 0 : cv_zstale_step(zpl, cv_zpend_gen);
         if (zst) gv_zfg_stale(cv_zpend_gen, zst > 0);
         if (zrun) {
-            lg("CANVAS: game depth implausible for %u frames%s: FG without depth until gv finds the target again\n", zrun,
-               zrun > CV_Z_BAD_NEW ? " (a proven target)" : "");
+            lg("CANVAS: game depth implausible for %u frames: FG without depth until gv finds the target again\n", zrun);
             gv_zfg_invalid();
         }
         cv_zpend_read = 0;
@@ -1738,134 +1737,101 @@ static void canvas_harvest(void)
 #endif
     if (cv_mv_pend && reason == 0.f) {
         const float *mst = (const float *)(g_work + CV_O(GMV_STATS));
-        /* evkeep: a decode that already passed good checks is not failed by a short stretch without evidence. The three
-           no-evidence rules below (vectors zero while the picture moves, sub-pixel vectors, moving frames without one
-           good check) exist to reject a wrong decode quickly; a video, a menu or a loading screen over a paused game
-           trips the same rules (beta9 CUSA13323: the right decode '-uv' was at 9 good checks when a 36-draw scene
-           began and failed it). From 3 good checks on they need 8x as many frames. */
-        uint32_t ev_mul = 1u;
-#if CV_WIDE
         int r = canvas_mv_check(mst);
-#if CV_TRUST && defined(GV_HAS_FIT)
-        /* review R-GC1: the bad run belongs to one target generation (a decode the fit inserted does not inherit it);
-           a px-scale decode must explain more of the motion (a scale error passes 0.75) */
-        if (cv_mv_pgen != cv_mv_bgen) {
-            cv_mv_bgen = cv_mv_pgen;
-            cv_mv_bad = 0;
-            cv_mv_subpx = 0;
-            cv_mv_sgood = 0;
-            cv_mv_sbad = 0;
-            cv_mv_dmov = 0;
-        }
-        if (gv_mvfg_moving(mst)) cv_mv_dmov++;
+#if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
         if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);
 #endif
-        if (cv_mv_wpend) {
-            if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
-            if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
-            else if (r < 0) cv_mv_zrun = 0;
-            if (cv_mv_wgood >= 3u) ev_mul = 8u;
-            if (r > 0 || r < 0) {}
-            else if (cv_mv_wgood < 30u && gv_mvfg_check_wide(mst)) {
-                if (++cv_mv_zrun >= 45u * ev_mul) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }   /* -> the drop below */
-            } else cv_mv_zrun = 0;
+#if CV_TRUST
+        if (cv_mv_pid || gv_mvfg_trusted(cv_mv_pgen)) {
+            /* Identified target: photometric check decides ONLY for this frame (bad -> fallback next frame).
+               Revoked only by identity in scanner or long-term statistical incompatibility (>= 360 checks, < 10% good). */
+            if (r > 0) { cv_mvn_good++; gv_mvfg_good(); cv_mv_id_good++; }
+            else if (r == 0) cv_mvn_neutral++;
+            else { cv_mvn_bad++; cv_mv_id_bad++; }
+            cv_mv_fb = r < 0 ? 1u : 0u;
+#if defined(GV_HAS_VSTALE)
+            if (!cv_mv_fb && cv_mv_fb_run >= 90u) gv_mvfg_stale(cv_mv_pgen, 0);
+            cv_mv_fb_run = cv_mv_fb ? cv_mv_fb_run + 1u : 0u;
+            if (cv_mv_fb_run == 90u) gv_mvfg_stale(cv_mv_pgen, 1);
+#endif
+            if (cv_mv_id_good >= cv_mv_id_bad && cv_mv_id_good >= 15u) cv_mv_id_good = cv_mv_id_bad = 0u;
+            else if (cv_mv_id_good + cv_mv_id_bad >= 360u && cv_mv_id_good * 9u < cv_mv_id_bad) {
+                lg("CANVAS: identified game vectors incompatible over %u checks (good %u, bad %u): revoking identification\n",
+                   cv_mv_id_good + cv_mv_id_bad, cv_mv_id_good, cv_mv_id_bad);
+                cv_mv_id_good = cv_mv_id_bad = cv_mv_fb = cv_mv_fb_run = 0u;
+#if defined(GV_HAS_VSTALE)
+                gv_mvfg_stale(cv_mv_pgen, 0);
+#endif
+#if defined(GV_HAS_FIT)
+                gv_mvfg_invalid_gen(cv_mv_pgen);
+#else
+                gv_mvfg_invalid();
+#endif
+            }
+        } else
+#endif
+        {   /* CHECKING (pre-identification only): fast reject of wrong candidates / decodes */
+#if CV_WIDE
+#if CV_TRUST && defined(GV_HAS_FIT)
+            if (cv_mv_pgen != cv_mv_bgen) {
+                cv_mv_bgen = cv_mv_pgen;
+                cv_mv_bad = cv_mv_subpx = cv_mv_sgood = cv_mv_sbad = cv_mv_dmov = 0u;
+            }
+            if (gv_mvfg_moving(mst)) cv_mv_dmov++;
+#endif
+            if (cv_mv_wpend) {
+                if (cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; }
+                if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
+                else if (r < 0) cv_mv_zrun = 0;
+                else if (cv_mv_wgood < 30u && gv_mvfg_check_wide(mst)) {
+                    if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }
+                } else cv_mv_zrun = 0;
 #if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
-            if (cv_mv_spend && cv_mv_wgood < 30u) {
-                if (r > 0) {
-                    cv_mv_subpx = 0;
-                    cv_mv_sgood++;
-                } else if (r == 0) {
-                    int sp = canvas_mv_subpx_moving(mst);
-                    if (sp < 0) cv_mv_subpx = 0;
-                    else if (sp > 0 && ++cv_mv_subpx >= 15u * ev_mul) {
-                        cv_mv_subpx = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u);
-                    }
-                } else {
-                    cv_mv_sbad++;
-                    if (cv_mv_sbad >= 30u && cv_mv_sbad >= 2u * cv_mv_sgood && cv_mv_bad < 14u)
-                        cv_mv_bad = 14u;   /* unconfirmed decode with >= 67% bad over >= 30 bad frames: fail now */
+                if (cv_mv_spend && cv_mv_wgood < 30u) {
+                    if (r > 0) { cv_mv_subpx = 0; cv_mv_sgood++; }
+                    else if (r == 0) {
+                        int sp = canvas_mv_subpx_moving(mst);
+                        if (sp < 0) cv_mv_subpx = 0;
+                        else if (sp > 0 && ++cv_mv_subpx >= 15u) { cv_mv_subpx = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }
+                    } else if (++cv_mv_sbad >= 30u && cv_mv_sbad >= 2u * cv_mv_sgood && cv_mv_bad < 14u)
+                        cv_mv_bad = 14u;
                 }
+#endif
             }
 #endif
-        }
-#else
-        int r = canvas_mv_check(mst);
-#endif
 #if CV_TRUST
-        if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
-        if (r > 0) cv_mv_quiet = 0;
-        else if (r == 0 && cv_mv_spend && gv_mvfg_moving((const float *)(g_work + CV_O(GMV_STATS))) &&
-                 ++cv_mv_quiet >= GV_MV_QUIET_MAX * ev_mul) {
-            lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
-            cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);   /* -> the drop below (wide: the next decode) */
-        }
-#endif
-#if CV_KEEPVEC
-        if (cv_mv_pgen != cv_mv_kgen) { cv_mv_kgen = cv_mv_pgen; cv_mv_bad_win = 0u; cv_mv_win_bad = 0u; }
+            if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
+            if (r > 0) cv_mv_quiet = 0;
+            else if (r == 0 && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
+                lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
+                cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);
+            }
 #endif
 #if CV_TRUST && CV_WIDE && defined(GV_HAS_FIT)
-        /* gvfit: the shadow frame's cells (own flow, raw value, own error: gmv_stats blocks 1-2) to gv's IO thread */
-        if (cv_mv_spend && cv_mv_wpend) gv_mvfg_fit((const float *)(g_work + CV_O(GMV_STATS)), cv_mv_wpgen);
+            if (cv_mv_spend && cv_mv_wpend) gv_mvfg_fit(mst, cv_mv_wpgen);
 #endif
-        if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; gv_mvfg_good(); }   /* gvcache: confirmation */
-        else if (r == 0) cv_mvn_neutral++;
-        else {
-            cv_mvn_bad++;
-            if (++cv_mv_bad == 15u) {
-                cv_mv_bad = 0;
-#if CV_KEEPVEC
-                int confirmed = gv_mvfg_confirmed(cv_mv_pgen);
-                if (confirmed) {
-                    if (cv_mvn_good >= cv_mvn_bad) {
-                        if (cv_mv_wpend) gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad);
-                        lg("CANVAS: confirmed game vectors kept on 15-frame check (good %u >= bad %u)\n",
-                           cv_mvn_good, cv_mvn_bad);
-                        CV_MV_WHY(0u);
-                    } else if (cv_mv_win_bad) {
-                        CV_MV_WHY(0u);
-                    } else if (++cv_mv_bad_win < 2u) {
-                        cv_mv_win_bad = 1u;
-                        if (cv_mv_wpend) gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad);
-                        lg("CANVAS: confirmed game vectors kept after 1 bad window (good %u < bad %u)\n",
-                           cv_mvn_good, cv_mvn_bad);
-                        CV_MV_WHY(0u);
-                    } else {
-                        cv_mv_bad_win = 0u;
-                        cv_mv_win_bad = 0u;
-                        confirmed = -1;
-                    }
-                }
-                if (!confirmed || confirmed < 0) {
+            if (r > 0) { cv_mvn_good++; cv_mv_bad = 0; gv_mvfg_good(); }
+            else if (r == 0) cv_mvn_neutral++;
+            else {
+                cv_mvn_bad++;
+                if (++cv_mv_bad == 15u) {
+                    cv_mv_bad = 0;
                     int seeded = gv_mvfg_seeded();
-                    int kdrop = confirmed < 0;
-                    int nodrop = seeded || kdrop;
-#else
-                {
-                    int seeded = gv_mvfg_seeded();
-                    int kdrop = 0;
-                    int nodrop = seeded;
-#endif
 #if CV_WIDE
                     if (cv_mv_wpend) {
                         if (cv_mv_drops == 0u) cv_mv_drop_addr = cv_mv_paddr;
-                        else if (cv_mv_paddr && cv_mv_paddr != cv_mv_drop_addr) {
-                            cv_mv_drop_addr = cv_mv_paddr;
-                            cv_mv_drops = 0u;   /* per-candidate decode drop budget across distinct wide buffers */
-                        }
+                        else if (cv_mv_paddr && cv_mv_paddr != cv_mv_drop_addr) { cv_mv_drop_addr = cv_mv_paddr; cv_mv_drops = 0u; }
                     }
                     uint32_t lim = cv_mv_wpend ? gv_mvfg_drop_limit() : 3u;
                     if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
-                    if (!nodrop && ++cv_mv_drops >= lim) {
 #else
                     const uint32_t lim = 3u;
-                    if (!nodrop && ++cv_mv_drops >= lim) {
 #endif
+                    if (!seeded && ++cv_mv_drops >= lim) {
                         cv_mv_off = 1;
                         lg("CANVAS: game vectors failed the check %u times: FG without game vectors for this session\n", lim);
-                    } else if (kdrop) lg("CANVAS: confirmed game vectors failed 2 bad windows: own flow, not counted as a "
-                                         "drop (%u of %u used)\n", cv_mv_drops, lim);
-                    else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
-                                        "drop (%u of %u used)\n", cv_mv_drops, lim);
+                    } else if (seeded) lg("CANVAS: seeded game vectors failed the check for 15 frames: own flow, not counted as a "
+                                          "drop (%u of %u used)\n", cv_mv_drops, lim);
                     else lg("CANVAS: game vectors failed the check for 15 frames: own flow until gv finds the target again\n");
 #if defined(GV_HAS_SCAN)
                     {
@@ -1880,7 +1846,7 @@ static void canvas_harvest(void)
                     cv_mv_why = 0;
 #endif
 #if CV_TRUST && defined(GV_HAS_FIT)
-                    gv_mvfg_invalid_gen(cv_mv_pgen);   /* the generation these checks judged; gv ignores a stale one */
+                    gv_mvfg_invalid_gen(cv_mv_pgen);
 #else
                     gv_mvfg_invalid();
 #endif
@@ -1928,10 +1894,6 @@ static void canvas_harvest(void)
 #if CV_TRUST
     if (cv_mvn_shadow) gv_mvfg_window(cv_mvn_shadow, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mv_quiet);
     cv_mvn_shadow = 0;
-#endif
-#if CV_KEEPVEC
-    if (cv_mvn_good > 0u && cv_mvn_good >= cv_mvn_bad) cv_mv_bad_win = 0u;
-    cv_mv_win_bad = 0u;
 #endif
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
 #if CV_PC
@@ -2134,19 +2096,22 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     cv_mv_wide = 0;
 #endif
-    int shadow = 0, vtgt = 0;
+    int shadow = 0, vtgt = 0, v_id = 0;
     if (zread && !cv_mv_off && gv_mvfg_target(t + (CV_GTABLE + 32u) / 4u, &maddr, &mbytes, &mgen, &mscale)) {
         vtgt = 1;
         mvmode = 1;
 #if CV_TRUST
-        if (!gv_mvfg_trusted(mgen)) {   /* unconfirmed: the shadow (net frame + check), pc-lite: not used at all */
+        if (mgen != cv_mv_fb_gen) { cv_mv_fb_gen = mgen; cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = 0u; }
+        v_id = gv_mvfg_trusted(mgen);
+        if (!v_id || cv_mv_fb) {   /* CHECKING, or IDENTIFIED per-frame fallback after a bad check */
             int sh_ok = g_cv_lite < 3 && (
 #if CV_C2
                 canvas_c2_active() ? cv_c2_shadow_build() :
 #endif
                 cv_shadow_build());
-            if (!sh_ok) mvmode = 0;
-            else shadow = 1;
+            if (sh_ok) shadow = 1;
+            else if (!v_id) mvmode = 0;
+            else t[60] = 1u;   /* pc-lite fallback: copy real B this frame while gmv_resolve checks V */
         }
 #endif
     }
@@ -2178,7 +2143,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
     int egomode = 0;
 #if CV_EGOMO
-    int vtgt_unconf = vtgt && !cammode && (shadow || !mvmode);
+    int vtgt_unconf = vtgt && !cammode && !v_id && (shadow || !mvmode);
     if (gv_egomo_on()) {
         /* egomo runs whenever the midpoint frame would otherwise be built on own flow (no game vectors, or game-vector
            candidate still unconfirmed / failed check) and yields only to confirmed game vectors (or active cam_mv). */
@@ -2390,16 +2355,16 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             else if (cv_mv_logged == 1u) cv_mv_logged = 0u;
         } else
 #endif
-        if (maddr != cv_mv_addr_log || cv_mv_logged != 1u + (uint32_t)shadow) {
-            lg(shadow ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
-                        "middle frame from the own flow\n"
-                      : "CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
+        if (maddr != cv_mv_addr_log || cv_mv_logged != 1u + (uint32_t)(shadow && !v_id)) {
+            lg((shadow && !v_id) ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
+                                   "middle frame from the own flow\n"
+                                 : "CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
                (unsigned long long)maddr, mbytes, (double)mscale);
-            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
+            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)(shadow && !v_id);
         }
 #if CV_TRUST
         if (shadow) {
-            if (!cammode && !egomode) cv_mvn_shadow++;
+            if (!cammode && !egomode && !v_id) cv_mvn_shadow++;
 #if CV_CAMMV
             else if (cammode) cv_cam_shadow_n++;
 #endif
@@ -2704,7 +2669,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_MV_FG
     cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
 #if CV_TRUST
-    cv_mv_spend = (uint32_t)shadow; cv_mv_pgen = mgen;
+    cv_mv_spend = (uint32_t)(shadow && !v_id); cv_mv_pid = (uint32_t)v_id; cv_mv_pgen = mgen;
 #endif
 #if CV_CAMMV
     cv_cam_pend = (uint32_t)cammode;

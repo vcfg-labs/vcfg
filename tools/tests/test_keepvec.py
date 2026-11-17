@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""KEEPVEC regression gate: confirmed velocity targets survive transient bad checks and retry in 10 s.
+"""Target identification vs per-frame suitability gate (replaces keepvec / softban / evkeep / CV_Z_BAD_PROVEN).
 
-Compiles the real gv.h + gv.c slices (gv_wide, gvfit, gvcache, keepvec) together with the real canvas_live.h
+Compiles the real gv.h + gv.c slices (gv_wide, gvfit, gvcache, depthfix) together with the real canvas_live.h
 (canvas_build + canvas_harvest) and verifies:
- 1. CUSA13323 replay (gvcache fails 0, wide '-uv' 1524c80000): 'good 25, no evidence 7, bad 20' (15 consecutive bad
-    after 25 good) keeps the target without VN_LOST or gvcache failure.
- 2. A single bad PASSES window (good < bad) keeps a confirmed target; a subsequent good window resets the streak.
- 3. Two consecutive bad PASSES windows drop the confirmed target (without consuming cv_mv_drops), hold back inferior
-    960x540 / UNORM candidates during the 10 s cooldown, and retry the same confirmed target + decode after 10 s.
- 4. Targets confirmed in the current session (>= 30 good checks, with or without gvcache) get the same protection and
-    10 s priority retry; a second consecutive drop without re-confirmation falls back to other candidates (60 s ban).
- 5. Unconfirmed targets (< 30 good checks) and gvcache entries loaded with fails > 0 drop on the first 15-bad run.
+ 1. CUSA13323 replay (gvcache fails 0, wide '-uv' 1524c80000): 'good 25, no evidence 7, bad 20' keeps the target
+    with zero drops, zero VN_LOST, and zero gvcache failure.
+ 2. Identified target + 200 consecutive bad frames (menu): target stays alive (V.ok == 1, V.lost == 0), menu frames
+    synthesise via the fallback path (cv_sh_order), and when the menu closes vectors resume on the very next frame
+    without rescan (tested both with and without gvcache).
+ 3. Identity revocation & long-term statistical incompatibility: incomplete/menu scans keep the target, whereas
+    disappearance from complete game scans (or format/size change, or >= 360 checks with < 10% good) revokes it.
+ 4. Pre-identification fast reject preserved: unconfirmed candidates (< 30 good checks) and gvcache entries with
+    fails > 0 still drop on the first 15-bad / 15-subpx / 45-zrun / 120-quiet run (no 8x evkeep delay).
+ 5. Beta 11 F2 (CUSA08519 pin 08c2610000 + surface-anchored es) & F3 (CUSA00207 depth 08eb1d0000 -> 08d05f0000):
+    vectors never turn off in F2; rejected depth 08eb1d0000 is skipped by z_rej so 08d05f0000 is picked on scan 2,
+    and once identified survives 1000 implausible menu frames without dropping.
 """
 import json
 import pathlib
@@ -246,8 +250,10 @@ static void io_tick(void)
 {
     gvc_tick(sim_now);
     mvinv_tick();
-    if (V.c_pend && !V.c_gvc && sim_now >= V.c_until) (void)vc_retry_ready(sim_now);
     if (g_gvwide_fg && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();
+#ifdef ZREV_SURE
+    zp_tick();
+#endif
     gvc_tick(sim_now);
 }
 
@@ -313,13 +319,20 @@ static void reset_session(const char *ver, int pin_uv)
 {
     memset((void *)&V, 0, sizeof(V));
     memset((void *)&Z, 0, sizeof(Z));
+#ifdef ZREV_SURE
+    memset(&ZP, 0, sizeof(ZP));
+    memset(ZR, 0, sizeof(ZR)); g_zr_next = 0;
+    memset(g_zrej, 0, sizeof(g_zrej)); g_zrej_next = 0;
+#endif
+    g_zst_on = g_vst_on = 0; g_zst_gen = g_vst_gen = 0;
     memset(&GC, 0, sizeof(GC));
     memset(&P, 0, sizeof(P));
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
-    memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvban_until = 0; g_mvfg_only_banned = 0;
+    memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); memset(g_mvw_dead, 0, sizeof(g_mvw_dead));
     g_mvw_ndead = 0; g_mvw_gaveup = 0; g_mvw_next_req = 0; g_mvw_cur = 0; g_mvw_route_said = 0;
     g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0;
+    g_mv_npin = 0; g_mv_pin_hint = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
     if (pin_uv) {
         g_gvwc.forced = 1;
@@ -336,14 +349,21 @@ static void reset_session(const char *ver, int pin_uv)
     g_mvfg = 1; g_zfg = 1; g_gvwide = 1; g_gvwide_fg = 1; g_mvsearch = 1; g_probe_idle = 0; g_scan_done = 0;
 
     /* reset canvas_live.h per-session MV/window state */
+#ifndef EGOMO_BASE_HEADER
+    cv_gov_reset();
+#endif
     cv_pending_seq = 0; cv_samples = 0; cv_copies = 0; cv_busy_skips = 0;
     cv_mv_pend = 0; cv_mv_prev = 0; cv_mv_bad = 0; cv_mv_drops = 0; cv_mv_off = 0; cv_mv_logged = 0;
     cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
     cv_mv_spend = 0; cv_mv_pgen = 0; cv_mv_qgen = 0; cv_mv_quiet = 0; cv_mvn_shadow = 0;
+#ifndef EGOMO_BASE_HEADER
+    cv_mv_pid = 0;
+    cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = 0u; cv_mv_fb_gen = 0xffffffffu;
+#endif
     cv_mv_wide = 0; cv_mv_wpend = 0; cv_mv_wgen = 0; cv_mv_wpgen = 0; cv_mv_wgood = 0; cv_mv_zrun = 0;
     cv_mv_wpstrict = 0; cv_mv_bgen = 0xffffffffu;
-    cv_mv_kgen = 0xffffffffu; cv_mv_bad_win = 0u; cv_mv_win_bad = 0u;
-    cv_zbad = 0; cv_zok_seq = 0; cv_zpend_read = 0;
+    cv_zbad = 0; cv_zgood_gen = 0; cv_zbad_gen = 0xffffffffu; cv_zstale = cv_zfresh = 0; cv_zstale_gen = 0xffffffffu;
+    cv_zok_seq = 0; cv_zpend_read = 0;
     sim_now += 5000000u;
     log_clear();
     run_frame(0, 3.f);   /* cold set-up frame */
@@ -387,180 +407,242 @@ int main(void)
     ASSERT(cv_samples == 0u);   /* PASSES fired at frame 90 */
     log_clear();
     for (int i = 0; i < 5; i++) { run_frames(1, -1); run_frames(5, 1); }   /* 5 bad, 25 good; ends on good -> cv_mv_bad = 0 */
-    run_frames(7, 0);                                                       /* 7 no evidence */
-    run_frames(15, -1);                                                     /* 15 consecutive bad -> good 25, neutral 7, bad 20! */
+    run_frames(7, 0);
+    run_frames(15, -1);   /* 15 consecutive bad -> good 25, neutral 7, bad 20: identified target stays alive! */
     ASSERT(V.ok && V.addr == AV_MAIN && !strcmp(V.dec.name, "-uv"));
     ASSERT(vn_ev_n[VN_LOST] == 0 && GC.fails == 0 && cv_mv_drops == 0u && !cv_mv_off);
-    ASSERT(seen("since the last PASSES line: good 25, no evidence 7, bad 20"));
-    ASSERT(seen("CANVAS: confirmed game vectors kept on 15-frame check (good 25 >= bad 20)"));
-    run_frames(38, 1);   /* finish Window 2 (52 + 38 = 90) */
-    ASSERT(cv_samples == 0u && cv_mv_bad_win == 0u);
+    run_frames(38, 1);
+    ASSERT(cv_samples == 0u && V.ok && V.lost == 0u && cv_pend_order == cv_pc_order);
     printf("1 CUSA13323 replay (gvcache fails 0, good 25 / no evidence 7 / bad 20): target 1524c80000 '-uv' kept\n");
 
     /* =========================================================================
-       2. One bad window (good < bad) keeps target; good window resets streak.
+       2. Mandatory Test 1: Identified target + 200 consecutive bad frames (menu)
+          -> target stays alive, frames take fallback path (cv_sh_order), and once
+          the menu closes vectors immediately resume without rescan (with & without gvcache).
        ========================================================================= */
-    log_clear();
-    run_frames(5, 1);
-    run_frames(20, -1);   /* hits 15 bad at frame 20: good 5 < bad 15 -> 1st bad window, kept! */
-    ASSERT(V.ok && V.addr == AV_MAIN && cv_mv_bad_win == 1u);
-    ASSERT(seen("CANVAS: confirmed game vectors kept after 1 bad window (good 5 < bad 15)"));
-    run_frames(65, -1);   /* even more bad frames inside the SAME 90-frame window do not drop */
-    ASSERT(V.ok && cv_samples == 0u && cv_mv_bad_win == 1u);
+    for (int with_gvc = 0; with_gvc <= 1; with_gvc++) {
+        fs_reset();
+        reset_session(with_gvc ? "02.19" : "", 1);   /* '-uv' decode */
+        arm_z_direct();
+        scan_cusa13323(1);
+        io_tick();
+        ASSERT(V.ok && V.addr == AV_MAIN && !gv_mvfg_trusted(V.gen));
+        run_frames(32, 1);   /* 30 good checks -> IDENTIFIED, active pcnet running */
+        ASSERT(gv_mvfg_trusted(V.gen) && V.id == 1 && cv_pend_order == cv_pc_order);
+        uint32_t scans0 = P.scans, gen0 = V.gen;
 
-    /* Healthy window (good 60, neutral 30) resets cv_mv_bad_win to 0 */
-    run_frames(60, 1);
-    run_frames(30, 0);
-    ASSERT(V.ok && cv_samples == 0u && cv_mv_bad_win == 0u);
+        /* 200 bad frames in a row (pause menu): frame 1 triggers cv_mv_fb, frames 2..200 all run cv_sh_order */
+        uint32_t fb_frames = 0u;
+        for (int f = 0; f < 200; f++) {
+            run_frame(-1, 0.f);
+            if (f >= 1) {
+                ASSERT(cv_pend_order == cv_sh_order);
+                fb_frames++;
+            }
+        }
+        ASSERT(fb_frames == 199u && V.ok && V.addr == AV_MAIN && V.gen == gen0 && V.lost == 0u && !cv_mv_off);
+        ASSERT(GC.fails == 0u && vn_ev_n[VN_LOST] == 0);
+        /* After >= 90 fallback frames, gv_mvfg_stale allows a background identity scan; a menu scan keeps V! */
+        ASSERT(v_stale_now() == 1);
 
-    /* Another single bad window -> still 1/2 (kept!), proving streak was reset */
-    log_clear();
-    run_frames(15, -1);
-    ASSERT(V.ok && cv_mv_bad_win == 1u && seen("kept after 1 bad window (good 0 < bad 15)"));
-    run_frames(75, 0);    /* rest of window is neutral (still scene): bad_win stays 1 across PASSES */
-    ASSERT(V.ok && cv_samples == 0u && cv_mv_bad_win == 1u);
-    printf("2 single bad window kept; good window reset streak; neutral tail preserved 1-bad-window state\n");
+        /* Menu closes: 1 good frame clears cv_mv_fb -> VERY NEXT frame uses active game vectors without rescan! */
+        run_frame(1, 0.f);
+        ASSERT(cv_mv_fb == 0u && v_stale_now() == 0);
+        run_frame(1, 0.f);
+        ASSERT(cv_pend_order == cv_mv_order && P.scans == scans0 && V.gen == gen0);
+        run_frame(1, 0.f);
+        ASSERT(cv_pend_order == cv_pc_order && P.scans == scans0 && V.gen == gen0);
+    }
+    printf("2 identified target + 200 bad menu frames: alive, 199/199 fallback (cv_sh_order), immediate resume without rescan\n");
 
     /* =========================================================================
-       3. Second consecutive bad window -> drop -> < 10 s 960x540 held back ->
-          10 s retry of 1524c80000 '-uv' ahead of other candidates.
+       3. Mandatory Test 2: Identity revocation vs incomplete scans + long-term
+          statistical incompatibility (>= 360 informative checks, < 10% good).
        ========================================================================= */
-    log_clear();
-    run_frames(15, -1);   /* 2nd consecutive bad window -> DROP! */
-    ASSERT(!V.ok && V.lost == 1u && GC.fails == 1u && cv_mv_drops == 0u && !cv_mv_off);
-    ASSERT(seen("CANVAS: confirmed game vectors failed 2 bad windows: own flow, not counted as a drop"));
-    ASSERT(seen("target 1524c80000 dropped (not picked again for 10 s)"));
+    /* 3a: Incomplete / menu scans (< GVW_GAME_DRAWS or abort == 1) do NOT revoke an identified target */
+    for (int m = 0; m < 4; m++) {
+        memset(&g_scan, 0, sizeof(g_scan));
+        g_scan.draws = (m & 1) ? 12u : 500u;
+        g_scan.abort = (m & 1) ? 0 : 1;
+        P.scans++;
+        mv_collect(&g_scan);
+        mvfg_pick();
+        ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN);
+    }
+    /* 3b: Complete game scan where AV_MAIN disappeared & AV_HALF is present -> revoked & replaced immediately! */
+    scan_cusa13323(0);
+    ASSERT(V.ok && V.addr == AV_HALF && V.w == 960u && V.h == 540u && V.lost == 1u);
 
-    /* +6.13 s (like SCAN 11 at 70.10 s after 63.97 s drop): scan sees 1524c80000 + 960x540 1524a40000 + UNORM */
-    sim_now += 6130000u;
-    scan_cusa13323(1);
-    io_tick();
-    ASSERT(!V.ok && g_mvfg_only_banned == 1);
-    ASSERT(seen("confirmed velocity target 1524c80000 waiting for 10 s retry: skipping other candidates"));
-
-    /* +9.50 s total: still waiting */
-    sim_now += 3370000u;
-    io_tick();
-    ASSERT(!V.ok);
-
-    /* +10.10 s total: confirmed target 1524c80000 '-uv' retried ahead of 960x540! */
-    sim_now += 600000u;
-    io_tick();
-    ASSERT(V.ok && V.seeded && V.addr == AV_MAIN && V.wide && !strcmp(V.dec.name, "-uv"));
-    printf("3 two consecutive bad windows -> dropped -> 960x540 held back at +6.1 s -> 1524c80000 '-uv' retried at +10.1 s\n");
-
-    /* =========================================================================
-       4a. Confirmed IN THIS SESSION (no prior gvcache file) + fallback after
-           2nd consecutive drop without re-confirmation.
-       ========================================================================= */
+    /* Also verify 0-candidate disappearance: 1 complete scan with 0 velocity RTs keeps V; 2nd complete scan revokes V! */
     fs_reset();
-    reset_session("02.19", 1);   /* dec=-1920:-1080:0:0 ('-uv'), no gvcache file on disk */
+    fs_put(FCACHE, CACHE_F0);
+    reset_session("02.19", 0);
     io_tick();
-    ASSERT(!GC.file && !V.ok);
-    arm_z_direct();
-    scan_cusa13323(1);
-    io_tick();
-    ASSERT(V.ok && !V.seeded && V.addr == AV_MAIN && !strcmp(V.dec.name, "-uv"));
-    ASSERT(!gv_mvfg_confirmed(V.gen));
+    ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN);
+    memset(&g_scan, 0, sizeof(g_scan)); g_scan.draws = 400u; g_scan.abort = 0;
+    P.scans++; mv_collect(&g_scan);
+    ASSERT(V.ok && V.id == 1 && V.id_miss == 1u);   /* 1st complete scan with 0 cands: kept */
+    P.scans++; mv_collect(&g_scan);
+    ASSERT(!V.ok && V.id == 0 && V.lost == 1u);     /* 2nd complete scan without AV_MAIN: revoked! */
 
-    /* Earn 30 good checks in shadow -> confirmed in this session! */
-    run_frames(30, 1);
-    ASSERT(gv_mvfg_confirmed(V.gen) && GC.file && GC.v_f0 == 1);
-    run_frames(60, 1);   /* finish 90-frame window */
-    ASSERT(cv_samples == 0u);
-
-    /* good 25, bad 20 -> stays */
-    for (int i = 0; i < 5; i++) { run_frames(1, -1); run_frames(5, 1); }
-    run_frames(7, 0);
-    run_frames(15, -1);
-    ASSERT(V.ok && V.addr == AV_MAIN);
-    run_frames(38, 1);
-
-    /* 2 consecutive bad windows -> drop -> 960x540 skipped at +5 s -> 1524c80000 retried at +10.1 s */
-    run_frames(15, -1); run_frames(75, 0);
-    ASSERT(V.ok && cv_mv_bad_win == 1u);
-    run_frames(15, -1);
-    ASSERT(!V.ok && GC.fails == 1u);
-    sim_now += 5000000u;
-    scan_cusa13323(1);
-    ASSERT(!V.ok);
-    sim_now += 5100000u;
-    io_tick();
-    ASSERT(V.ok && V.addr == AV_MAIN && !strcmp(V.dec.name, "-uv"));
-
-    /* Finish current PASSES window alignment, then fail 2 bad windows AGAIN without 30 good checks ->
-       gvcache dropped (2/2), 60 s ban on 1524c80000, scanner falls back to 960x540 1524a40000! */
-    while (cv_samples != 0u) run_frame(0, 0.f);
-    run_frames(1, 1);    /* 1 good frame so gvc_failed counts gameplay evidence, still < 30 */
-    run_frames(15, -1); run_frames(74, 0);
-    ASSERT(V.ok && cv_mv_bad_win == 1u);
-    run_frames(15, -1);
-    ASSERT(!V.ok && !fs_get(FCACHE) && fs_unlinks == 1);
-    scan_cusa13323(1);
-    ASSERT(V.ok && V.addr == AV_HALF && V.w == 960u && V.h == 540u);
-    printf("4a session-confirmed target: protected, retried at +10 s ahead of 960x540, falls back to 960x540 on 2nd drop\n");
-
-    /* =========================================================================
-       4b. Session-confirmed WITHOUT gvcache (g_appver = ""): vc_retry_ready path.
-       ========================================================================= */
+    /* Format/size change at the SAME address AV_MAIN revokes immediately on 1st complete scan */
     fs_reset();
-    reset_session("", 1);
-    arm_z_direct();
-    scan_cusa13323(1);
-    ASSERT(V.ok && V.addr == AV_MAIN && !V.c_gvc);
-    run_frames(30, 1);
-    ASSERT(gv_mvfg_confirmed(V.gen) && !GC.file && !V.c_gvc);
-    run_frames(60, 1);
-    run_frames(15, -1); run_frames(75, 0);
-    ASSERT(V.ok && cv_mv_bad_win == 1u);
-    log_clear();
-    run_frames(15, -1);
-    ASSERT(!V.ok && V.c_pend == 1);
-    sim_now += 5000000u;
-    scan_cusa13323(1);
-    ASSERT(!V.ok);
-    sim_now += 5100000u;
+    fs_put(FCACHE, CACHE_F0);
+    reset_session("02.19", 0);
     io_tick();
-    ASSERT(V.ok && V.addr == AV_MAIN && !strcmp(V.dec.name, "-uv"));
-    ASSERT(seen("GVM confirmed velocity target 1524c80000 retried after 10 s"));
-    printf("4b session-confirmed without gvcache: direct 10 s retry restored 1524c80000 '-uv' ahead of 960x540\n");
+    ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN);
+    memset(&g_scan, 0, sizeof(g_scan)); g_scan.draws = 400u; g_scan.abort = 0; g_scan.nrt = 1u;
+    g_scan.rt[0].base = AV_MAIN; g_scan.rt[0].d.fmt = 5; g_scan.rt[0].d.num = 7;
+    g_scan.rt[0].d.pitch = 960; g_scan.rt[0].d.alloc_h = 544; g_scan.rt[0].d.tile = 14;
+    g_scan.rt[0].w = 960; g_scan.rt[0].h = 540; g_scan.rt[0].draws = 200; g_scan.rt[0].flags = PM4RT_SAMPLED;
+    P.scans++; mv_collect(&g_scan);
+    ASSERT(V.lost == 1u && !V.id);
+
+    /* 3c: Long-term statistical incompatibility (>= 360 checks with < 10% good) revokes identification */
+    fs_reset();
+    fs_put(FCACHE, CACHE_F0);
+    reset_session("02.19", 0);
+    io_tick();
+    arm_z_direct();
+    ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN);
+    run_frames(10, 1);
+    run_frames(349, -1);   /* 359 informative checks (< 360): still held */
+    ASSERT(V.ok && V.id == 1);
+    run_frames(1, -1);     /* 360th informative check (10 good, 350 bad -> 2.8% < 10%): revoked! */
+    ASSERT(!V.ok && GC.fails == 1u && GC.v_f0 == 0);
+    printf("3 identity & long-term incompatibility: menu scans ignored; vanished/resized RT & <10%%/360 stats revoke\n");
 
     /* =========================================================================
-       5. Unconfirmed targets (< 30 good checks) & gvcache with fails 1: unchanged.
+       4. Mandatory Test 3: Unidentified targets (< 30 good checks) & gvcache fails 1
+          fail just as fast as before (15 bad checks, no 8x evkeep inflation).
        ========================================================================= */
-    /* 5a: 25 good checks (< 30) + 15 bad checks (even with good 25 >= bad 15!) -> drops immediately on 1st window */
     fs_reset();
     reset_session("02.19", 0);
     arm_z_direct();
     scan_cusa13323(1);
-    ASSERT(V.ok && V.addr == AV_MAIN && V.hyp == 0 && !gv_mvfg_confirmed(V.gen));
+    ASSERT(V.ok && V.addr == AV_MAIN && V.hyp == 0 && !gv_mvfg_trusted(V.gen));
     run_frames(25, 1);
-    ASSERT(!gv_mvfg_confirmed(V.gen));
+    ASSERT(!gv_mvfg_trusted(V.gen));
     run_frames(15, -1);   /* unconfirmed wide target -> immediate mvw_invalid -> moves to decode 2 (hyp == 1)! */
     ASSERT(V.ok && V.addr == AV_MAIN && V.hyp == 1 && V.lost == 1u);
 
-    /* 5b: gvcache loaded with fails 1 (< 30 good checks so far) -> NOT fails 0 -> drops on 1st 15-bad run (60 s ban) */
+    /* gvcache loaded with fails 1 (< 30 good checks so far) -> starts in CHECKING -> drops on 1st 15-bad run */
     fs_reset();
     fs_put(FCACHE, CACHE_F1);
     reset_session("02.19", 0);
     io_tick();
-    ASSERT(V.ok && V.seeded && GC.fails == 1u && GC.v_f0 == 0 && !gv_mvfg_confirmed(V.gen));
+    ASSERT(V.ok && V.seeded == 2 && GC.fails == 1u && GC.v_f0 == 0 && !gv_mvfg_trusted(V.gen));
     run_frames(10, 1);
-    ASSERT(!gv_mvfg_confirmed(V.gen));
+    ASSERT(!gv_mvfg_trusted(V.gen));
     log_clear();
     run_frames(15, -1);
     ASSERT(!V.ok && !fs_get(FCACHE) && fs_unlinks == 1);
     ASSERT(seen("dropped (not picked again for 60 s)"));
-    /* even if seeded depth confirms at 30 frames (resetting GC.fails), velocity stays unconfirmed until 30 vgood */
+    printf("4 pre-identification (< 30 good) and gvcache fails 1: fast reject on first 15-bad check preserved\n");
+
+    /* =========================================================================
+       5. Mandatory Test 4: Beta 11 F2 (CUSA08519 pin + surface-anchored es) &
+          Beta 11 F3 (CUSA00207 depth 08eb1d0000 rejected once -> 08d05f0000 picked & kept).
+       ========================================================================= */
+    /* 5a: F2 CUSA08519 pin 08c2610000 */
     fs_reset();
-    fs_put(FCACHE, CACHE_F1);
-    reset_session("02.19", 0);
-    io_tick();
-    run_frames(20, 1);
-    log_clear();
-    run_frames(15, -1);   /* 35 frames: Z hit 30, V only had 20 -> V still drops on 1st 15-bad run with 60 s ban */
-    ASSERT(!V.ok && GC.v_f0 == 0 && seen("dropped (not picked again for 60 s)"));
-    printf("5 unconfirmed (< 30 good) and gvcache fails 1: drop on first 15-bad check as before\n");
+    reset_session("01.32", 0);
+    strcpy(g_title, "CUSA08519"); strcpy(g_title_id, "CUSA08519");
+    g_gvwide = 0; g_gvwide_fg = 0; g_mvsearch = 0;
+    g_mv_npin = 1; g_mv_pin[0] = 0x08c2610000ull; g_mv_pin_hint = 0;
+    arm_z_direct();
+    memset(&g_scan, 0, sizeof(g_scan)); g_scan.draws = 1200u; g_scan.nrt = 1u;
+    g_scan.rt[0].base = 0x08c2610000ull; g_scan.rt[0].d.fmt = 5; g_scan.rt[0].d.num = 7;
+    g_scan.rt[0].d.pitch = 1920; g_scan.rt[0].d.alloc_h = 1088; g_scan.rt[0].d.tile = 14;
+    g_scan.rt[0].w = 1920; g_scan.rt[0].h = 1080; g_scan.rt[0].draws = 600; g_scan.rt[0].zdraws = 600;
+    g_scan.rt[0].flags = PM4RT_SAMPLED; g_scan.rt[0].samp_ps = 2;
+    P.scans++; mv_collect(&g_scan); mvfg_pick();
+    ASSERT(V.ok && !V.wide && V.addr == 0x08c2610000ull && V.id == 1 && gv_mvfg_trusted(V.gen));
+
+    /* Static pcnet windows (good 0, no evidence 90, bad 0 as in beta11 seq 2774..3630) */
+    run_frames(180, 0);
+    ASSERT(V.ok && cv_pend_order == cv_pc_order && !cv_mv_off);
+
+    /* Dark motion-blurred night pan from CUSA08519 prf (4359,4360):
+       50 dark blurred cells (e0_mid = 0.018, es = 0.020 < 0.03, ev = 0.024) + 14 lit cells (e0 = 0.045, es = 0.055, ev = 0.032):
+       midpoint s0 gave sv/s0 = 0.77 (FAIL); surface-anchored es (st[514] = 1.f) gives sv/ses = 0.58 (GOOD)! */
+    {
+        float st_f2[768];
+        memset(st_f2, 0, sizeof(st_f2));
+        for (unsigned j = 0; j < 64u; j++) {
+            int lit = j < 14u;
+            st_f2[4 * j + 0] = lit ? 0.032f : 0.024f;
+            st_f2[4 * j + 1] = lit ? 0.045f : 0.018f;
+            st_f2[4 * j + 2] = 95.0f;
+            st_f2[4 * j + 3] = 0.5f;
+            st_f2[512 + 4 * j + 1] = lit ? 0.055f : 0.020f;
+            st_f2[512 + 4 * j + 2] = 1.0f;
+        }
+        ASSERT(canvas_mv_check(st_f2) == 1);
+    }
+    /* Replay beta 11 gather window mix (good 22, neutral 29, plus 3 x 15 bad bursts = 45 bad): NEVER drops or turns off! */
+    for (int k = 0; k < 3; k++) {
+        run_frames(8, 1);
+        run_frames(10, 0);
+        run_frames(15, -1);
+    }
+    run_frames(5, 1);
+    ASSERT(V.ok && V.addr == 0x08c2610000ull && V.lost == 0u && cv_mv_off == 0u && cv_pend_order == cv_pc_order);
+
+    /* 5b: F3 CUSA00207 depth 08eb1d0000 (reversed-Z copy) + 08d05f0000 (normal-Z scene):
+       rejected once by canvas -> z_rej skips 08eb1d0000 -> 08d05f0000 picked on scan 2 & held across 1000 menu frames! */
+    fs_reset();
+    reset_session("01.09", 0);
+    strcpy(g_title, "CUSA00207"); strcpy(g_title_id, "CUSA00207");
+    g_mvfg = 0; g_gvwide = 0; g_gvwide_fg = 0;
+    pm4_frame_t zf;
+    memset(&zf, 0, sizeof(zf)); zf.draws = 900u; zf.nrt = 2u;
+    /* RT 0: 08eb1d0000 reversed-Z (GEQUAL=20, higher score 95) */
+    zf.rt[0].base = 0x08eb1d0000ull; zf.rt[0].d.depth = 1; zf.rt[0].d.fmt = 3; zf.rt[0].d.pitch = 1920; zf.rt[0].d.alloc_h = 1088;
+    zf.rt[0].w = 1920; zf.rt[0].h = 1080; zf.rt[0].draws = 20; zf.rt[0].zdraws = 20; zf.rt[0].zfunc[6] = 20; zf.rt[0].score = 95;
+    /* RT 1: 08d05f0000 normal-Z (LEQUAL=60 < 4*20 on scan 1, score 80) */
+    zf.rt[1].base = 0x08d05f0000ull; zf.rt[1].d.depth = 1; zf.rt[1].d.fmt = 3; zf.rt[1].d.pitch = 1920; zf.rt[1].d.alloc_h = 1088;
+    zf.rt[1].w = 1920; zf.rt[1].h = 1080; zf.rt[1].draws = 60; zf.rt[1].zdraws = 60; zf.rt[1].zfunc[3] = 60; zf.rt[1].score = 80;
+    int pick1 = z_pick(&zf);
+    ASSERT(pick1 == 0 && zf.rt[pick1].base == 0x08eb1d0000ull);
+    Z.gen++; Z.d = zf.rt[0].d; Z.addr = zf.rt[0].base; Z.w = 1920; Z.h = 1080; Z.zrev = z_rev_of(&zf.rt[0]); Z.ok = 1; Z.id = 0; Z.gen++;
+    /* 30 implausible canvas frames drop 08eb1d0000 ONCE (lost == 1) and record it in g_zrej */
+    for (int f = 0; f < 30; f++) {
+        sim_now += 33333u;
+        memset(g_work + CV_DEPTH_A_OFFSET, 0, CV_DEPTH_BYTES);
+        memset(g_work + CV_DEPTH_B_OFFSET, 0, CV_DEPTH_BYTES);
+        ASSERT(canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail) > 0u);
+        volatile uint64_t *ts = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+        for (unsigned i = 0; i <= CV_COUNT; i++) ts[i] = 1000000ull * seq + 100u * i;
+        ts[CV_COUNT + 1u] = ts[CV_WAIT_PASS] + 10u;
+        *(float *)(g_work + CV_RESET_OFFSET) = 0.f;
+        *cv_label = seq;
+        canvas_harvest();
+        seq++;
+    }
+    ASSERT(!Z.ok && Z.lost == 1u);
+    /* Scan 2 with the exact same frame skips rejected 08eb1d0000 and immediately picks 08d05f0000! */
+    int pick2 = z_pick(&zf);
+    ASSERT(pick2 == 1 && zf.rt[pick2].base == 0x08d05f0000ull);
+    Z.gen++; Z.d = zf.rt[1].d; Z.addr = zf.rt[1].base; Z.w = 1920; Z.h = 1080; Z.zrev = z_rev_of(&zf.rt[1]); Z.ok = 1; Z.id = 0; Z.gen++;
+    /* Earn 30 plausible frames -> IDENTIFIED -> survive 1000 implausible menu frames with ZERO drops! */
+    run_frames(32, 0);
+    ASSERT(Z.ok && Z.id == 1 && cv_zgood_gen >= 30u);
+    for (int f = 0; f < 1000; f++) {
+        sim_now += 33333u;
+        memset(g_work + CV_DEPTH_A_OFFSET, 0, CV_DEPTH_BYTES);
+        memset(g_work + CV_DEPTH_B_OFFSET, 0, CV_DEPTH_BYTES);
+        ASSERT(canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail) > 0u);
+        volatile uint64_t *ts = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+        for (unsigned i = 0; i <= CV_COUNT; i++) ts[i] = 1000000ull * seq + 100u * i;
+        ts[CV_COUNT + 1u] = ts[CV_WAIT_PASS] + 10u;
+        *(float *)(g_work + CV_RESET_OFFSET) = 0.f;
+        *cv_label = seq;
+        canvas_harvest();
+        seq++;
+    }
+    ASSERT(Z.ok && Z.addr == 0x08d05f0000ull && Z.lost == 1u);
+    printf("5 beta11 F2 (CUSA08519 es + bursts: 0 drops) & F3 (CUSA00207 08eb1d0000 skipped after 1 drop -> 08d05f0000 kept 1000 menu frames)\n");
 
     printf("test_keepvec: all checks passed\n");
     return 0;
@@ -575,10 +657,11 @@ def main() -> None:
     gv_dfg = between("// ---- depth_fg:", "void gv_scan_gate")
     gv_mfg = between("int gv_mvfg_target(", "int gv_scan_only_on(")
     gvc_blk = between("// ---- gvcache: IO thread", "// ---- gvcache end")
+    dfix = between("// ---- depthfix:", "// ---- depthfix end")
     fg_tbl = DESC[DESC.index("static inline void make_t_ex"):DESC.index("static inline void fill_pcopy8_table")]
     funcs = fn("mk_t_target") + fn("mv_score") + fn("mv_collect") + wide + fn("mvfg_pick") + fn("mvw_target")
     code = (macro("PKT3") + HARNESS + fg_tbl + macro("PASS_BARRIER") + macro("SET_PASS") +
-            decls + pstruct + funcs + gv_dfg + gv_mfg + gvc_blk + TEST_MAIN)
+            decls + pstruct + funcs + gv_dfg + gv_mfg + gvc_blk + dfix + TEST_MAIN)
     OUT.mkdir(parents=True, exist_ok=True)
     src, bc = OUT / "keepvec.c", OUT / "keepvec.bc"
     src.write_text(code, encoding="utf-8")

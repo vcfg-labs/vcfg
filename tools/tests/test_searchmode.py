@@ -642,7 +642,7 @@ static void run_t5_r5(uint32_t **calls, uint32_t *call_dw) {
     uint64_t vaddr_out = 0;
     float vscale = 0.0f;
 
-    reset_runtime("CUSA13323", "02.19", "*\n", NULL, NULL);
+    reset_runtime("CUSA13323", "", "*\n", NULL, NULL);
     g_scan_state = 1;
     for (int c = 0; c < 80; c++) {
         void *dcbs[1] = { calls[c] };
@@ -656,16 +656,32 @@ static void run_t5_r5(uint32_t **calls, uint32_t *call_dw) {
     ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1);
     ASSERT(V.mem_addr == SIM_VEL_ADDR && V.mem_good == 1);
 
-    // Earn 30 good checks and drop BEFORE gvc_confirm writes gvcache, exercising vc_retry_ready directly
-    for (int i = 0; i < 30; i++) gv_mvfg_good();
-    gv_mvfg_invalid_gen(vgen);
+    // Earn 30 good checks + 30 depth checks -> LOCKED, then unmap SIM_VEL_ADDR:
+    // searchmode_tick revokes V.ok = 0, and when re-picked by a fresh scan, V.mem_addr = 0 forces immediate re-query!
+    (void)gv_mvfg_trusted(vgen);
+    for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
+    (void)gv_mvfg_trusted(vgen);
     g_now += 10000u;
-    probe_tick();
-    ASSERT(!V.ok && V.c_pend == 1 && V.c_gvc == 0);
+    gv_io_tick();
+    ASSERT(gv_search_locked() == 1 && V.ok == 1 && V.id == 1);
 
-    // Unmap SIM_VEL_ADDR during the 10 s cooldown: vc_retry_ready must clear V.mem_addr = 0 and reject on frame 1!
     g_vel_mapped = 0;
-    g_now += 10500000ull;
+    V.mem_frames = 60u;
+    ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 0);
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(!V.ok && gv_search_locked() == 0);
+
+    // Re-scan while SIM_VEL_ADDR is STILL unmapped: mvfg_pick resets V.mem_addr = 0 and rejects on frame 1!
+    g_now += 62000000ull;
+    g_scan_state = 1;
+    for (int c = 0; c < 80; c++) {
+        void *dcbs[1] = { calls[c] };
+        uint32_t szs[1] = { call_dw[c] * 4u };
+        gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, c == 79 ? 1 : 0);
+    }
+    gv_frame_end();
+    g_now += 10000u;
     probe_tick();
     ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
     ASSERT(V.mem_addr == 0);
@@ -1101,15 +1117,12 @@ int main(int argc, char **argv) {
     ASSERT(g_scan_state == 1);
     ASSERT(!V.ok || V.addr != SIM_HALF_ADDR);
 
-    g_now += 5000000ull;
-    mvfg_pick();
-    ASSERT(!V.ok);
-
-    g_now += 5500000ull;
+    g_now += 20000u;
     gv_io_tick();
-    ASSERT(V.ok && V.addr == SIM_VEL_ADDR);
+    ASSERT(V.ok && V.addr == SIM_VEL_ADDR && !V.id);
     ASSERT(gv_mvfg_target(tdesc, &vaddr_out, &tbytes, &vgen, &vscale) == 1);
     for (int i = 0; i < 30; i++) gv_mvfg_good();
+    (void)gv_mvfg_trusted(vgen);
     log_clear();
     notes_clear();
     g_now += 20000u;
@@ -1117,7 +1130,7 @@ int main(int argc, char **argv) {
     ASSERT(gv_search_locked() == 1);
     ASSERT(log_seen("GVS SEARCH -> LOCKED: scanners off (walk, gvp, pairs, profile, cam)"));
     ASSERT(note_seen("SEARCH -> LOCKED: scanners off (walk, gvp, pairs, profile, cam)"));
-    printf("T2 SEARCH -> LOCKED (201 s: 0 scans/walks/pairs/profile/gvfit/cam) -> SEARCH (KEEPVEC 10 s retry) -> LOCKED: OK\n");
+    printf("T2 SEARCH -> LOCKED (201 s: 0 scans/walks/pairs/profile/gvfit/cam) -> SEARCH (revoked -> next decode) -> LOCKED: OK\n");
 
     // =========================================================================
     // T3a: Velocity GIVE_UP keeps depth + 2.5 s cam-only scans; camera confirm -> LOCKED + free

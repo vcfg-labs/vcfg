@@ -656,10 +656,27 @@ def c2port_delta(plan_cur: str, sh_cur: dict) -> tuple:
     return plan_b, sh_b
 
 
+ES_BASE = "df4c243"  # beta11, before surface-anchored es in gmv_resolve block 2
+
+
+def es_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """Task 2(d): gmv_resolve writes surface-anchored unwarped error es into gmv_stats block 2; plan & all other 126 shaders equal."""
+    plan_b = git_show("classic/source/canvas_plan.h", ES_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", ES_BASE))
+    if plan_b == plan_cur and sh_b == sh_cur:
+        return plan_b, sh_b
+    assert plan_b == plan_cur, "canvas_plan.h must stay byte-for-byte identical for gmv_resolve es"
+    changed = sorted(k for k in sh_cur if sh_b.get(k) != sh_cur[k])
+    assert changed == ["gmv_resolve"] and set(sh_b) == set(sh_cur), changed
+    print(f"canvas plan / shaders vs {ES_BASE}: only gmv_resolve changed (surface-anchored es), canvas_plan.h byte-identical")
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = es_delta(plan_new, sh_new)
     plan_new, sh_new = c2port_delta(plan_new, sh_new)
     plan_new, sh_new = speed3_delta(plan_new, sh_new)
     plan_new, sh_new = f4x_delta(plan_new, sh_new)
