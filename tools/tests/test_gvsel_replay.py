@@ -831,6 +831,7 @@ int main(void)
             uint64_t a0 = V.addr;
             uint32_t lost0 = V.lost;
             int hyp0 = mvw_hyp(a0);
+            P.scans += 3u;   /* the last scans (a menu) did not see the game draw into it */
             noev_raw_live = 0;
             for (uint32_t f = 1u; f <= 300u; ++f) {{
                 sim_now += 33333ull;
@@ -838,6 +839,27 @@ int main(void)
             }}
             noev_raw_live = 1;
             ASSERT(V.lost == lost0 && mvw_hyp(a0) == hyp0 && !g_mvw_gaveup && !mvw_dead(a0));
+        }}
+        /* the same silence while the game does draw into the buffer (seen in the last complete game scan): evidence
+           against the candidate, not its decodes: after 3 reports it is set aside like a failed candidate, the
+           decode index kept, never dead for the session */
+        {{
+            fs_reset();
+            reset_full_session("{b7['title']}", "{b7['ver']}");
+            gvc_tick(sim_now);
+            feed_b7_scans();
+            ASSERT(V.ok && !V.id);
+            uint64_t a0 = V.addr;
+            uint32_t lost0 = V.lost;
+            int hyp0 = mvw_hyp(a0);
+            noev_raw_live = 0;
+            for (uint32_t f = 1u; f <= 300u && V.lost == lost0; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+            }}
+            noev_raw_live = 1;
+            ASSERT(V.lost == lost0 + 1u && !V.ok && mvw_banned(a0, sim_now) == 1 && mvw_hyp(a0) == hyp0);
+            ASSERT(!g_mvw_gaveup && !mvw_dead(a0));
         }}
 
         /* Once IDENTIFIED (>= 30 good checks on '-ndc'), 150 noev frames cause ZERO drops! */

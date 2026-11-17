@@ -751,7 +751,7 @@ static volatile uint32_t g_verdict_req = 0;                // early checkpoint f
 static int gvc_has_v(void);
 #define MVW_N 8
 #define MVW_BAN_MOV_MIN 24u   // minimum real moving frames across a candidate's decodes before session / gvcache ban
-static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
+static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; uint32_t sil; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
 static volatile uint64_t g_mvw_next_req = 0;             // gv_mvfg_invalid -> mvfg_pick: next decode of this address
 // gv_wide, candidates whose writer no scan saw (gvw_unknown_ok): a new one goes to the canvas check at most every
 // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (IO thread)
@@ -2825,6 +2825,7 @@ static void mvinv_tick(void)
     if (!r) return;
     uint32_t gen = r - 1u, cur = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
     if (V.ok && cur == gen) { g_mvinv_apply = 1; gv_mvfg_invalid(); g_mvinv_apply = 0; return; }
+    __atomic_store_n(&g_mv_why, 0u, __ATOMIC_RELEASE);   // the reason belonged to that generation
     lg("GVM canvas check failure of target generation %u ignored: the target is %s generation %u now\n", gen,
        V.ok ? "at" : "off, at", cur);
 }
@@ -3118,7 +3119,8 @@ static int mvw_other(uint64_t base, uint64_t now)
         if (o->base == base || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
         int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
         if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
-        int unk_ok = o->wdraws || o->base == g_mvw_unk_addr || g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa);
+        int unk_ok = o->wdraws || o->base == g_mvw_unk_addr ||
+                     ((g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa)) && now >= g_mvw_unk_next);
         if (r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok) return 1;
     }
     return 0;
@@ -3139,6 +3141,29 @@ static void mvw_invalid(void)
         uint32_t why = fwhy & 0xffu;
         if (why == 4u) {   // a silent buffer: no evidence about the decode, the decode index stays
             uint64_t now = sceKernelGetProcessTime();
+            // Silent although one of the last two scans saw the game draw into it in a complete game frame: that is
+            // evidence against the candidate itself (a buffer that is not the motion vectors). Three such reports
+            // (~9 s of a moving picture) set it aside like a failed candidate (MVFG_BAN_US), its decodes untouched.
+            // In a menu / video the game does not draw into it: no strike, however long that lasts.
+            int drawn = 0;
+            for (int k = 0; k < g_mvc_n; k++)
+                if (g_mvc[k].base == a) drawn = g_mvc[k].fscan && P.scans + 1u - g_mvc[k].fscan <= 2u;
+            int sj = mvw_slot(a);
+            if (drawn && ++g_mvw[sj].sil >= 3u) {
+                g_mvw[sj].sil = 0;
+                __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+                V.ok = 0; V.lost++;
+                __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+                mvw_ban(a, now);
+                g_mvw_repick = 1;
+                V.want_scan = 1;
+                lg("GVW %010llx: silent for 3 checks while the game draws into it: not the motion vectors now, set aside "
+                   "for %u s (decode %d/%d '%s' kept)\n", (unsigned long long)a, MVFG_BAN_US / 1000000u, hyp + 1, nh, name);
+                gvw_note("SILENT x3 %010llx while drawn: set aside %u s, decode %d/%d '%s' kept\n", (unsigned long long)a,
+                         MVFG_BAN_US / 1000000u, hyp + 1, nh, name);
+                return;
+            }
+            if (!drawn) g_mvw[sj].sil = 0;
             if (!mvw_other(a, now)) return;   // the only candidate: its trial goes on
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.ok = 0;

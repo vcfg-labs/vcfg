@@ -555,7 +555,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t was60 = cv_gov_is60;
     if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
     else if (cv_gov_tier >= CV_GOV_CHEAP && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
-    if (cv_gov_is60 != was60 && !cv_gov_meas) {   /* the game's own rate changed: frames of the old rate do not count */
+    if (cv_gov_is60 != was60) {   /* the game's own rate changed: frames of the old rate do not count */
         cv_gov_good = 0u; cv_gov_clear_win();
         return;
     }
@@ -1807,6 +1807,9 @@ static void canvas_harvest(void)
 #if defined(GV_HAS_VSTALE)
                 gv_mvfg_stale(cv_mv_pgen, 0);
 #endif
+#if defined(GV_HAS_SCAN)
+                gv_mvfg_fail_why(1u);
+#endif
 #if defined(GV_HAS_FIT)
                 gv_mvfg_invalid_gen(cv_mv_pgen);
 #else
@@ -1816,7 +1819,7 @@ static void canvas_harvest(void)
         } else
 #endif
         {   /* CHECKING (pre-identification only): fast reject of wrong candidates / decodes */
-            int silent = 0;
+            int silent = 0, srep = 0;   /* srep: this drop is a silent report, not a failed check */
 #if CV_WIDE
 #if CV_TRUST && defined(GV_HAS_FIT)
             if (cv_mv_pgen != cv_mv_bgen) {
@@ -1832,7 +1835,7 @@ static void canvas_harvest(void)
             if (silent) {
                 /* no evidence about the decode; 90 such frames while the picture moves hand the trial to another
                    candidate (gv keeps the decode index: why 4) */
-                if (gv_mvfg_moving(mst) && ++cv_mv_srun >= 90u) { cv_mv_srun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(4u); }
+                if (gv_mvfg_moving(mst) && ++cv_mv_srun >= 90u) { cv_mv_srun = 0; cv_mv_bad = 14u; r = -1; srep = 1; CV_MV_WHY(4u); }
             } else if (cv_mv_wpend) {
                 cv_mv_srun = 0;
                 if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
@@ -1870,11 +1873,13 @@ static void canvas_harvest(void)
                 cv_mvn_bad++;
                 if (++cv_mv_bad == 15u) {
                     cv_mv_bad = 0;
+                    if (!srep) {
 #if CV_WIDE
-                    if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
+                        if (cv_mv_wpend) { gv_mvfg_wide_note(cv_mvn_good, cv_mvn_neutral, cv_mvn_bad); cv_mv_wgood = 0; }
 #endif
-                    lg("CANVAS: %sgame vectors failed the check for 15 frames: own flow until gv finds the target again\n",
-                       gv_mvfg_seeded() ? "seeded " : "");
+                        lg("CANVAS: %sgame vectors failed the check for 15 frames: own flow until gv finds the target again\n",
+                           gv_mvfg_seeded() ? "seeded " : "");
+                    }
 #if defined(GV_HAS_SCAN)
                     {
                         uint32_t fwhy = cv_mv_why ? cv_mv_why : 1u;
@@ -2036,7 +2041,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
-        if (++cv_gov_busy >= 4u && cv_gov_tier < CV_GOV_OFF) {
+        /* down to the cheapest tier; off only where the late-frame rule may switch off too (60 fps, pc-lite) */
+        if (++cv_gov_busy >= 4u &&
+            cv_gov_tier < ((cv_gov_is60 || g_cv_lite >= 3) ? (uint32_t)CV_GOV_OFF : (uint32_t)CV_GOV_CHEAP)) {
             uint32_t prev = cv_gov_down(cv_gov_tier + 1u, sceKernelGetProcessTime());
             lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u\n", prev, cv_gov_tier);
         }
