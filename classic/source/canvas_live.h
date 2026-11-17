@@ -613,6 +613,8 @@ static uint32_t cv_mv_why;
    previous frame was mv mode with seq - 1 and the same velocity target generation, and this frame is not cold) and
    A's depth (zuse); otherwise this frame takes cv_mv_order (the gmv gather with the first three flags). */
 static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 2u;
+static uint32_t cv_pc_slow, cv_pc_slow_win, cv_pc_slow_tries, cv_pc_win_n;   /* pcfps guard (canvas_harvest window) */
+static uint64_t cv_pc_slow_t, cv_pc_win_dt;
 #endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
 static uint64_t cv_mv_addr_log;
@@ -812,8 +814,6 @@ static uint32_t cv_f1q_logged = 0xffffffffu;
 #define CV_PCW 1
 static volatile uint32_t cv_pcw = 1u;
 static uint32_t cv_pcw_logged = 0xffffffffu, cv_pcw_glogged;
-static uint32_t cv_pc_slow, cv_pc_slow_win, cv_pc_slow_tries, cv_pc_win_n;   /* pcfps guard (canvas_harvest window) */
-static uint64_t cv_pc_slow_t, cv_pc_win_dt;
 #endif
 
 static void canvas_flags_io(void)
@@ -1027,6 +1027,10 @@ static void canvas_forget_pool(void)
         __atomic_store_n(&cv_c2_r1_ok, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
     }
+#endif
+#if CV_MV_FG && CV_PC
+    cv_pc_slow = cv_pc_slow_win = cv_pc_slow_tries = cv_pc_win_n = 0u;
+    cv_pc_slow_t = cv_pc_win_dt = 0ull;
 #endif
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
     cv_label = NULL;
@@ -1962,7 +1966,7 @@ static void canvas_harvest(void)
     cv_ego_per_sum = 0; cv_ego_per_n = 0;
     memset(cv_ego_pticks, 0, sizeof(cv_ego_pticks)); cv_ego_bticks = 0; cv_ego_pn = 0;
 #endif
-#if CV_PC
+#if CV_MV_FG && CV_PC
     /* pcfps: the pcnet costs ~5 ms of GPU a generated frame, the gmv gather path ~0.5 ms. A game that already runs
        under 30 fps with the pcnet on (beta10 CUSA13323: 24.6 flips/s while LOCKED on confirmed vectors, canvas 5.6 ms)
        gets the gather path: 3 windows in a row whose pcnet frames had an average game frame period > 34.5 ms. One
@@ -1970,14 +1974,14 @@ static void canvas_harvest(void)
     if (cv_pc_slow) {
         uint64_t pnow = cv_cpu ? cv_cpu : sceKernelGetProcessTime();
         if (cv_pc_slow_tries < 3u && cv_pc_slow_t && pnow >= cv_pc_slow_t && pnow - cv_pc_slow_t >= 180000000ull) {
-            cv_pc_slow = 0u; cv_pc_slow_win = 0u;
+            cv_pc_slow = 0u; cv_pc_slow_win = 0u; cv_pc_slow_tries++;
             lg("CANVAS: pcnet fps guard: retry %u of 3 after 3 min\n", cv_pc_slow_tries);
         }
     } else if (cv_pc_win_n >= 60u) {
         uint32_t pavg = (uint32_t)(cv_pc_win_dt / cv_pc_win_n);
         if (pavg > 34500u) {
             if (++cv_pc_slow_win >= 3u) {
-                cv_pc_slow = 1u; cv_pc_slow_win = 0u; cv_pc_slow_tries++;
+                cv_pc_slow = 1u; cv_pc_slow_win = 0u;
                 cv_pc_slow_t = cv_cpu ? cv_cpu : sceKernelGetProcessTime();
                 lg("CANVAS: pcnet fps guard: game frame period %u us > 34500 us in 3 windows with the pcnet on: gmv gather path "
                    "(%s)\n", pavg, cv_pc_slow_tries < 3u ? "retry in 3 min" : "for this session");
@@ -2332,9 +2336,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                 cv_pcw_glogged = (uint32_t)wguard;
             }
 #endif
-            if (cv_pc_slow) wguard = 1;   /* pcfps: the gather path, exactly as the pcw '0' guard takes it */
+            if (cv_pc_slow && g_cv_lite < 3) wguard = 1;   /* pcfps: the gather path (full / lite only; pc-lite has no gather) */
             pcmode = !shadow && !wguard && (fl & 16u) && vok && zuse;
-            if (pcmode) { cv_pc_win_n++; cv_pc_win_dt += dt_us < 100000u ? dt_us : 100000u; }
+            if (pcmode && g_cv_lite < 3 && !t[60]) { cv_pc_win_n++; cv_pc_win_dt += dt_us < 100000u ? dt_us : 100000u; }
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
 #if CV_WIDE
