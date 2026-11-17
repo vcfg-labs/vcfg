@@ -2905,6 +2905,26 @@ int main(void)
                 app_draw(&c, a); present(back); sceKernelUsleep(900000); quit();
             }
         }
+        // automated runs: the PC drops /data/bb_probe/remote_launch.txt with a title id; the launcher starts that game
+        // the way Cross on the game does (settings saved first). Checked once a second; the file is removed when read.
+        static uint64_t rl_t;
+        if (now - rl_t >= 1000000u) {
+            rl_t = now;
+            FILE *rf = fopen("/data/bb_probe/remote_launch.txt", "r");
+            if (rf) {
+                char id[16];
+                memset(id, 0, sizeof(id));
+                if (!fgets(id, sizeof(id), rf)) id[0] = 0;
+                fclose(rf);
+                sceKernelUnlink("/data/bb_probe/remote_launch.txt");
+                for (char *q = id; *q; q++) if (*q == '\r' || *q == '\n' || *q == ' ') { *q = 0; break; }
+                int gi = -1;
+                for (int k = 0; k < a->ngames; k++) if (!strcmp(a->games[k].id, id)) gi = k;
+                vlog("remote launch '%s': %s\n", id, gi >= 0 ? "found" : "not in the list");
+                if (gi >= 0) { a->sel = gi; do_launch_game(a, &c, back); redraw = 1; }
+                else { snprintf(a->status, sizeof(a->status), "REMOTE: %s IS NOT IN THE LIST", id); redraw = 1; }
+            }
+        }
         if (redraw) { app_draw(&c, a); present(back); redraw = 0; }
         else sceKernelUsleep(16000);
     }
