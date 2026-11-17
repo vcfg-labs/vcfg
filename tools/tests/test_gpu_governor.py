@@ -293,6 +293,24 @@ int main(int argc, char **argv)
     for (int i = 0; i < 72; i++) run_one(42000u, 2100u, 10u, 0.f);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas); /* a 30 fps title is never switched off */
 
+    /* 8. beta13 CUSA08519: "the game's own load" is measured again while the game stays late; on time without us
+       then -> our cost at full quality: one tier down, the normal steps again */
+    canvas_forget_pool();
+    arm_std_mv();
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 90);
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(42000u, 2100u, 10u, 0.f); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+    for (int i = 0; i < 120; i++) run_one(42000u, 5600u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !cv_gov_meas);   /* the pause (30 s) is not over */
+    sim_now += 31000000ull;
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 2u, 42000u, 30);
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(33367u, 2100u, 10u, 0.f); } }
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 0u);
+    sim_now += 61000000ull;                                                     /* late without us again: the game */
+    RUN_UNTIL(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u, 42000u, 90);
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); run_one(42000u, 2100u, 10u, 0.f); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+
     printf("C governor unit & embedded F1/F2 checks passed (F1 step-down in %.2f s)\n", (double)down_us / 1e6);
     return 0;
 }
