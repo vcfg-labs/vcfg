@@ -92,6 +92,8 @@ typedef int (*VcInitFn)(void);
 typedef int (*VcLaunchFn)(const char *, const char **, void *);
 typedef int (*VcAppIdFn)(const char *);
 typedef int (*VcKillFn)(int);
+typedef int (*VcBigAppFn)(void);                 /* sceSystemServiceGetAppIdOfBigApp: the running game's app id */
+typedef int (*VcSysKillFn)(int, int, int, int);  /* sceSystemServiceKillApp(app id, -1, 0, 0) */
 
 #ifdef VC_HOST_TEST
 static int vc_main(const VcOps *o)
@@ -111,6 +113,15 @@ static int vc_main(void)
     c->fd = VC_SYS(5, VC_LOG, 0x601, 0666, 0, 0, 0, &e);   /* O_WRONLY|O_CREAT|O_TRUNC */
     c->n = 0;
     vc_s(c, "vctl pid "); vc_d(c, VC_SYS(20, 0, 0, 0, 0, 0, 0, &e)); vc_end(c);
+    {   /* which process the loader ran this in: sysctl kern.proc.pathname.-1 (as whereami) */
+        int mib[4];
+        char path[512];
+        uint64_t len = sizeof(path);
+        mib[0] = 1; mib[1] = 14; mib[2] = 12; mib[3] = -1;
+        int64_t pr = VC_SYS(202, mib, 4, path, &len, 0, 0, &e);
+        if (pr == 0 && len > 1 && len <= sizeof(path)) { path[len - 1] = 0; vc_s(c, "path "); vc_s(c, path); vc_end(c); }
+        else { vc_s(c, "path unavailable"); vc_end(c); }
+    }
 
     /* the command: read once, then cut into verb, title, user id */
     {
@@ -171,12 +182,20 @@ static int vc_main(void)
     int64_t r2 = VC_SYS(591, handle, "sceLncUtilLaunchApp", &p_launch, 0, 0, 0, &e);
     int64_t r3 = VC_SYS(591, handle, "sceLncUtilGetAppId", &p_appid, 0, 0, 0, &e);
     int64_t r4 = VC_SYS(591, handle, "sceLncUtilKillApp", &p_kill, 0, 0, 0, &e);
+    /* the library exports the sceSystemService* names; the sceLncUtil* ones are internal on the owner's firmware
+       (the first probe on the console found none of them) */
+    void *p_sl = 0, *p_big = 0, *p_sk = 0;
+    if (VC_SYS(591, handle, "sceSystemServiceLaunchApp", &p_sl, 0, 0, 0, &e) != 0) p_sl = 0;
+    if (VC_SYS(591, handle, "sceSystemServiceGetAppIdOfBigApp", &p_big, 0, 0, 0, &e) != 0) p_big = 0;
+    if (VC_SYS(591, handle, "sceSystemServiceKillApp", &p_sk, 0, 0, 0, &e) != 0) p_sk = 0;
     if (r1 != 0) p_init = 0;
     if (r2 != 0) p_launch = 0;
     if (r3 != 0) p_appid = 0;
     if (r4 != 0) p_kill = 0;
     vc_s(c, "symbols: init "); vc_s(c, p_init ? "yes" : "no"); vc_s(c, ", launch "); vc_s(c, p_launch ? "yes" : "no");
     vc_s(c, ", appid "); vc_s(c, p_appid ? "yes" : "no"); vc_s(c, ", kill "); vc_s(c, p_kill ? "yes" : "no"); vc_end(c);
+    vc_s(c, "symbols: sys launch "); vc_s(c, p_sl ? "yes" : "no"); vc_s(c, ", big app id "); vc_s(c, p_big ? "yes" : "no");
+    vc_s(c, ", sys kill "); vc_s(c, p_sk ? "yes" : "no"); vc_end(c);
     if (is_probe) {
         vc_s(c, "RESULT VCTL-PROBE-OK (resolved only, nothing called)"); vc_end(c);
         goto done;
@@ -186,24 +205,30 @@ static int vc_main(void)
         vc_s(c, "sceLncUtilInitialize -> "); vc_x(c, (uint32_t)ir); vc_end(c);
     }
     if (is_appid || is_kill) {
-        if (!p_appid) { vc_s(c, "RESULT VCTL-NOSYM sceLncUtilGetAppId, nothing called"); vc_end(c); goto done; }
-        int id = ((VcAppIdFn)p_appid)(title);
-        vc_s(c, "sceLncUtilGetAppId -> "); vc_x(c, (uint32_t)id); vc_end(c);
+        if (!p_appid && !p_big) { vc_s(c, "RESULT VCTL-NOSYM app id function, nothing called"); vc_end(c); goto done; }
+        int id;
+        if (p_appid) { id = ((VcAppIdFn)p_appid)(title); vc_s(c, "sceLncUtilGetAppId -> "); }
+        else { id = ((VcBigAppFn)p_big)(); vc_s(c, "sceSystemServiceGetAppIdOfBigApp -> "); }
+        vc_x(c, (uint32_t)id); vc_end(c);
         if (is_appid) { vc_s(c, "RESULT VCTL-APPID "); vc_x(c, (uint32_t)id); vc_end(c); goto done; }
         if (id <= 0) { vc_s(c, "RESULT VCTL-NOTRUNNING the title has no running app, nothing closed"); vc_end(c); goto done; }
-        if (!p_kill) { vc_s(c, "RESULT VCTL-NOSYM sceLncUtilKillApp, nothing called"); vc_end(c); goto done; }
-        int kr = ((VcKillFn)p_kill)(id);
-        vc_s(c, "sceLncUtilKillApp -> "); vc_x(c, (uint32_t)kr); vc_end(c);
+        if (!p_kill && !p_sk) { vc_s(c, "RESULT VCTL-NOSYM kill function, nothing called"); vc_end(c); goto done; }
+        int kr;
+        if (p_kill) { kr = ((VcKillFn)p_kill)(id); vc_s(c, "sceLncUtilKillApp -> "); }
+        else { kr = ((VcSysKillFn)p_sk)(id, -1, 0, 0); vc_s(c, "sceSystemServiceKillApp -> "); }
+        vc_x(c, (uint32_t)kr); vc_end(c);
         vc_s(c, kr == 0 ? "RESULT VCTL-KILLED" : "RESULT VCTL-KILL-REFUSED"); vc_end(c);
         goto done;
     }
     /* launch */
-    if (!p_launch) { vc_s(c, "RESULT VCTL-NOSYM sceLncUtilLaunchApp, nothing called"); vc_end(c); goto done; }
+    if (!p_launch && !p_sl) { vc_s(c, "RESULT VCTL-NOSYM launch function, nothing called"); vc_end(c); goto done; }
     {
         VcLnc24 p;
         p.size = sizeof(p); p.user_id = uid; p.app_opt = 0; p.crash_report = 0; p.check_flag = 0;
-        int lr = ((VcLaunchFn)p_launch)(title, 0, &p);
-        vc_s(c, "sceLncUtilLaunchApp -> "); vc_x(c, (uint32_t)lr); vc_end(c);
+        int lr;
+        if (p_launch) { lr = ((VcLaunchFn)p_launch)(title, 0, &p); vc_s(c, "sceLncUtilLaunchApp -> "); }
+        else { lr = ((VcLaunchFn)p_sl)(title, 0, &p); vc_s(c, "sceSystemServiceLaunchApp -> "); }
+        vc_x(c, (uint32_t)lr); vc_end(c);
         vc_s(c, lr >= 0 ? "RESULT VCTL-LAUNCHED" : "RESULT VCTL-LAUNCH-REFUSED"); vc_end(c);
     }
 done:

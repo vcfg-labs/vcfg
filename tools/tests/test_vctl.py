@@ -28,7 +28,7 @@ CORE = SRC[a:b]
 
 # 6. source guards
 nums = sorted({int(n) for n in re.findall(r"VC_SYS\((\d+),", CORE)})
-assert nums == [3, 4, 5, 6, 20, 591, 594], nums
+assert nums == [3, 4, 5, 6, 20, 202, 591, 594], nums
 tail = SRC[b:]
 assert "force_align_arg_pointer" in tail and "noreturn" not in SRC
 for bad in ("socket", "fork", "/dev/", "exit("):
@@ -59,6 +59,7 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
     *err = 0;
     switch (n) {
     case 20: return 45;
+    case 202: *err = 1; return -1;
     case 5:
         if (!strcmp((const char *)a1, "/data/bb_probe/vctl.txt")) { ASSERT(a2 == 0x601); return 7; }
         if (!strcmp((const char *)a1, "/data/bb_probe/vctl_cmd.txt")) { if (!g_cmd_ok) { *err = 2; return -1; } g_cmd_read = 0; return 8; }
@@ -81,6 +82,7 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         if (!strcmp(s, "sceLncUtilLaunchApp")) { if (g_miss_launch) { *err = 3; return -1; } *o = (void *)m_launch; return 0; }
         if (!strcmp(s, "sceLncUtilGetAppId")) { *o = (void *)m_appid; return 0; }
         if (!strcmp(s, "sceLncUtilKillApp")) { *o = (void *)m_kill; return 0; }
+        if (!strncmp(s, "sceSystemService", 16)) { *err = 3; return -1; }
         ASSERT(0); return -1; }
     }
     printf("unexpected syscall %lld\n", (long long)n); exit(1);
