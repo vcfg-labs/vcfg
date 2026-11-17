@@ -1387,14 +1387,34 @@ static int ini_has_ours_in_default(const char *ini)
     }
     return 0;
 }
+// Plugins pushed from the PC (E:/ngfg/deploy/push_plugins.py): the PC writes CFGDIR/dev_plugins with 'epoch=<unix
+// time of the push>'. While that time is later than the build time of this package, the plugin files on the console
+// are the newer ones: the app keeps them instead of copying its own over them at every start. A package built after
+// the push is newer: its start removes the marker and installs its own plugins. Cross on 04 PLUGIN (install) removes
+// the marker too.
+#ifndef VCFG_BUILD_EPOCH
+#define VCFG_BUILD_EPOCH 0
+#endif
+#define DEVFILE CFGDIR "/dev_plugins"
+static int dev_plugins_newer(void)
+{
+    size_t n; unsigned char *m = read_all(DEVFILE, &n);
+    if (!m) return 0;
+    const char *e = strstr((const char *)m, "epoch=");
+    long long t = e ? atoll(e + 6) : 0;
+    free(m);
+    if (t > (long long)VCFG_BUILD_EPOCH) return 1;
+    remove(DEVFILE);   // pushed before this package was built: the package is newer
+    return 0;
+}
 static int plugin_state(void)
 {
-    int st = 1;
+    int st = 1, dev = dev_plugins_newer();
     for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
         char src[96], dst[96]; size_t n1, n2;
         snprintf(src, sizeof(src), "/app0/plugins/%s", k_files[i]); snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
         unsigned char *a = read_all(src, &n1), *b = read_all(dst, &n2);
-        if (!b) st = 0; else if (st && (!a || n1 != n2 || memcmp(a, b, n1))) st = 2;
+        if (!b) st = 0; else if (st && !dev && (!a || n1 != n2 || memcmp(a, b, n1))) st = 2;
         free(a); free(b);
         if (!st) break;
     }
@@ -1465,6 +1485,7 @@ static void sync_bb_kit(App *a)
 }
 static void do_install(App *a)
 {
+    remove(DEVFILE);   // the package's own plugins from here on
     set_off(0);
     a->turned_off = 0;
     a->status[0] = 0;
@@ -2857,6 +2878,7 @@ int main(void)
     a->debug_log = file_exists(CFGDIR "/debug_log");
     g_exp_written = exp_sig(a);
     a->plugin_state = plugin_state();
+    if (file_exists(DEVFILE)) { addlog(a, "PLUGINS PUSHED FROM THE PC ARE KEPT (NEWER THAN THIS PACKAGE)"); vlog("dev plugins kept\n"); }
     a->turned_off = is_off();
     if (a->turned_off) {
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
@@ -2916,7 +2938,7 @@ int main(void)
                 memset(id, 0, sizeof(id));
                 if (!fgets(id, sizeof(id), rf)) id[0] = 0;
                 fclose(rf);
-                sceKernelUnlink("/data/bb_probe/remote_launch.txt");
+                remove("/data/bb_probe/remote_launch.txt");
                 for (char *q = id; *q; q++) if (*q == '\r' || *q == '\n' || *q == ' ') { *q = 0; break; }
                 int gi = -1;
                 for (int k = 0; k < a->ngames; k++) if (!strcmp(a->games[k].id, id)) gi = k;

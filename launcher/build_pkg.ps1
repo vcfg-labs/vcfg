@@ -16,7 +16,7 @@ function Run($exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "
 
 # 1. App executable (ui.c / app.c are the same files the PC preview renders).
 $flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-funwind-tables', '-O2', '-Wall', '-Wno-unused-function', '-Werror=format',
-    '-D_BSD_SOURCE=1', '-D__BSD_VISIBLE=1', '-D__PS4__=1', '-DOO=1', "-DVCFG_VER=$Version", '-isysroot', $tc, '-isystem', "$tc\include", "-I$($cfg.goldhen_sdk)\include")
+    '-D_BSD_SOURCE=1', '-D__BSD_VISIBLE=1', '-D__PS4__=1', '-DOO=1', "-DVCFG_VER=$Version", "-DVCFG_BUILD_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())", '-isysroot', $tc, '-isystem', "$tc\include", "-I$($cfg.goldhen_sdk)\include")
 $objs = @()
 foreach ($f in 'main', 'ui', 'app') {
     Run "$llvm\clang.exe" ($flags + @('-c', "$PSScriptRoot\src\$f.c", '-o', "$out\$f.o")); $objs += "$out\$f.o"
