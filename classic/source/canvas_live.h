@@ -522,10 +522,10 @@ static uint32_t cv_gov_meas, cv_gov_meas_late, cv_gov_meas_backoff;
 static uint64_t cv_gov_down_t, cv_gov_meas_t;
 #ifdef CV_OTABLE
 /* Own-flow GPU budget tiers (CV_GOV_FULL=0, CV_GOV_LITE=1, CV_GOV_CHEAP=2): seamless warm switching without copy-B.
-   enc_valid: encode_0_3_float holds frame A's features (stale after CHEAP, refreshed via t[62] bit 0 in cut_pause).
-   zev_valid: zero_evidence4 was updated/cleared by zero_q (stale after LITE/CHEAP, zeroed via t[62] bit 1 in lk_mix).
+   enc_stale: encode_0_3_float missed frame A's features on CHEAP (refreshed via t[62] bit 0 in cut_pause).
+   zev_stale: zero_evidence4 was not updated by zero_q on LITE/CHEAP (zeroed via t[62] bit 1 in lk_mix).
    pyr_seq:   last seq where LITE/CHEAP wrote persistent 30x17 pyr_prev with reset==0 (seeds CHEAP tr_seed30). */
-static uint32_t cv_own_enc_valid, cv_own_zev_valid, cv_own_pyr_seq, cv_own_pend_active, cv_own_pend_tier, cv_own_logged;
+static uint32_t cv_own_enc_stale, cv_own_zev_stale, cv_own_pyr_seq, cv_own_pend_active, cv_own_pend_tier, cv_own_logged;
 #endif
 
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
@@ -1165,7 +1165,7 @@ static void canvas_invalidate(void)
     cv_c2_warm = 0u;
 #endif
 #ifdef CV_OTABLE
-    cv_own_enc_valid = cv_own_zev_valid = cv_own_pyr_seq = 0u;
+    cv_own_enc_stale = cv_own_zev_stale = cv_own_pyr_seq = 0u;
 #endif
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
 }
@@ -1957,14 +1957,9 @@ static void canvas_harvest(void)
 #endif
 #ifdef CV_OTABLE
     if (cv_own_pend_active) {
-        if (reason == 0.f) {
-            cv_own_enc_valid = (cv_own_pend_tier < 2u) ? 1u : 0u;
-            cv_own_zev_valid = (cv_own_pend_tier == 0u) ? 1u : 0u;
-            if (cv_own_pend_tier > 0u) cv_own_pyr_seq = cv_pending_seq;
-        } else {
-            if (cv_own_pend_tier == 2u) cv_own_enc_valid = 0u;
-            cv_own_zev_valid = (cv_own_pend_tier == 0u) ? 1u : 0u;
-        }
+        cv_own_enc_stale = (cv_own_pend_tier == 2u) ? 1u : 0u;
+        cv_own_zev_stale = (cv_own_pend_tier > 0u) ? 1u : 0u;
+        if (reason == 0.f && cv_own_pend_tier > 0u) cv_own_pyr_seq = cv_pending_seq;
         cv_own_pend_active = 0u;
     }
 #endif
@@ -2607,14 +2602,18 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (own_active) {
         own_tier = cv_gov_tier >= CV_GOV_CHEAP ? 2u : (cv_gov_tier == CV_GOV_LITE ? 1u : 0u);
         if (!t[61]) {   /* warm frame: refresh stale history state in place without copy-B blinking */
-            if (own_tier < 2u && !cv_own_enc_valid) t[62] |= 1u;    /* CHEAP -> LITE/FULL: re-encode A in encode_0 */
-            if (own_tier == 0u && !cv_own_zev_valid) t[62] |= 2u;   /* LITE/CHEAP -> FULL: ignore stale zero_evidence4 */
+            if (own_tier < 2u && cv_own_enc_stale) t[62] |= 1u;     /* CHEAP -> LITE/FULL: re-encode A in encode_0 */
+            if (own_tier == 0u && cv_own_zev_stale) t[62] |= 2u;    /* LITE/CHEAP -> FULL: ignore stale zero_evidence4 */
         }
-        uint32_t prev_valid = (!t[60] && cv_own_pyr_seq && cv_own_pyr_seq + 1u == seq) ? 1u : 0u;
-        uint32_t *of = t + CV_OTABLE / 4u;
-        of[0] = own_tier; of[1] = prev_valid; of[2] = of[3] = 0u;
-        for (uint32_t j = 0; j < CV_TR_NVBUF; ++j)
-            make_v(t + (CV_OTABLE + 16u) / 4u + j * 4u, cv_addr(cv_tr_vbuf[j][0]), cv_tr_vbuf[j][1]);
+        if (own_tier > 0u) {
+            uint32_t prev_valid = (!t[60] && cv_own_pyr_seq && cv_own_pyr_seq + 1u == seq) ? 1u : 0u;
+            uint32_t *of = t + CV_OTABLE / 4u;
+            of[0] = own_tier; of[1] = prev_valid; of[2] = of[3] = 0u;
+            for (uint32_t j = 0; j < CV_TR_NVBUF; ++j)
+                make_v(t + (CV_OTABLE + 16u) / 4u + j * 4u, cv_addr(cv_tr_vbuf[j][0]), cv_tr_vbuf[j][1]);
+        } else {
+            memset(t + CV_OTABLE / 4u, 0, 128u);
+        }
         if (1u + own_tier != cv_own_logged) {
             static const char *tnames[3] = { "FULL (RIFE 5-block + 2xLK + JBU)", "LITE (RIFE b0..1 + pyr_lk + 1xLK + gather_fast)",
                                              "CHEAP (pure pyr_lk + gather_fast)" };
@@ -2628,7 +2627,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             cv_own_logged = 1u + own_tier;
         }
     } else {
-        cv_own_enc_valid = cv_own_zev_valid = cv_own_pyr_seq = 0u;
+        cv_own_enc_stale = cv_own_zev_stale = cv_own_pyr_seq = 0u;
+        memset(t + CV_OTABLE / 4u, 0, 128u);
     }
 #endif
 

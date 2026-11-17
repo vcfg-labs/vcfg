@@ -1713,15 +1713,19 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # carbon-beta1 / beta12 gvsel/governor owns canvas_live.h + gmv_resolve es metric (gmv.py, canvas_shaders.h)
+        # carbon-beta1 / beta12 gvsel/governor + own-flow governor tiers (LITE / CHEAP)
         gs_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--",
                                  "tools/tests/test_gvsel_replay.py", "tools/tests/test_egomo.py",
-                                 "tools/tests/test_gpu_governor.py"],
+                                 "tools/tests/test_gpu_governor.py", "classic/canvas/tiers.py"],
                                 capture_output=True, text=True).stdout.strip()
         if d and gs_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", gs_own, "HEAD"],
                                            capture_output=True).returncode == 0:
             only_cl = [ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]
-            if set(only_cl) <= {"classic/source/canvas_live.h", "classic/canvas/gmv.py", "classic/source/canvas_shaders.h"}:
+            if set(only_cl) <= {
+                "classic/canvas/build.py", "classic/canvas/depth.py", "classic/canvas/emit.py",
+                "classic/canvas/gmv.py", "classic/canvas/graph.py", "classic/canvas/tiers.py",
+                "classic/source/canvas_live.h", "classic/source/canvas_plan.h", "classic/source/canvas_shaders.h",
+            }:
                 d = subprocess.run(
                     ["git", "-C", str(ROOT), "diff", "--stat", gs_own, "--", *only_cl],
                     capture_output=True, text=True, check=True

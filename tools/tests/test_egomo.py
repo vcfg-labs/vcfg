@@ -1681,9 +1681,9 @@ int main(void)
     ASSERT(!cv_ego_conf && ego_submits == 4 && seen("4/32 shadow slices shared with game vectors"));
     frames(28, 0, "gv_coex_s0");   /* static / uninformative slice on AV_MAIN so AV_MAIN stays unconfirmed */
     ASSERT(!cv_ego_conf && !gv_mvfg_trusted(V.gen) && ego_submits == 4);
-    cv_gov_tier = CV_GOV_LITE;     /* under LITE tier, shadow slice runs 2/32 instead of 4/32 */
+    cv_gov_tier = CV_GOV_LITE;     /* under LITE tier, shadow slice runs 2/32 instead of 4/32 (on cv_sh_lite_order) */
     for (int k = 0; k < 4; k++) frame_dt(0, 0.f, 35000u, "ego_gov_lite_sh");
-    ASSERT(ego_submits == 6 && cv_pend_order == cv_sh_order);
+    ASSERT(ego_submits == 6 && cv_pend_order == cv_sh_lite_order);
     cv_gov_reset();
     ego_sh_checks(26, 1, 0, "ego_coex_s1");
     ASSERT(cv_ego_conf == 1u && !gv_mvfg_trusted(V.gen));
