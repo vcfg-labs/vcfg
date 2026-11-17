@@ -852,8 +852,36 @@ int main(void)
             uint64_t a0 = V.addr;
             uint32_t lost0 = V.lost;
             int hyp0 = mvw_hyp(a0);
+            int ck = -1;
+            for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a0) ck = k;
+            ASSERT(ck >= 0 && g_mvc[ck].fscan);
+            /* the trace row is T#-only (writer unknown): without a real write seen by the scan there is no report at
+               all, however long the silence lasts */
+            ASSERT(g_mvc[ck].wdraws == 0u);
             noev_raw_live = 0;
-            for (uint32_t f = 1u; f <= 300u && V.lost == lost0; ++f) {{
+            for (uint32_t f = 1u; f <= 300u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, 1000u + f);
+            }}
+            ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
+            g_mvc[ck].wdraws = 20u;   /* from here: the last complete scan saw the game write it */
+            /* one complete scan backs one report: 300 silent moving frames after a single scan do not set it aside */
+            noev_raw_live = 0;
+            for (uint32_t f = 1u; f <= 300u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+            }}
+            ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
+            /* a scan that sees the surface but no real write into it (a menu reads it) backs nothing */
+            P.scans++; g_mvc[ck].fscan = P.scans; g_mvc[ck].wdraws = 0u;
+            for (uint32_t f = 301u; f <= 500u; ++f) {{
+                sim_now += 33333ull;
+                step_noev_frame(mode, f);
+            }}
+            ASSERT(V.lost == lost0 && V.ok && !mvw_banned(a0, sim_now));
+            /* three complete scans that do see the writes: the third report sets it aside */
+            for (uint32_t f = 501u; f <= 1200u && V.lost == lost0; ++f) {{
+                if (f == 501u || f == 700u || f == 900u) {{ P.scans++; g_mvc[ck].fscan = P.scans; g_mvc[ck].wdraws = 20u; }}
                 sim_now += 33333ull;
                 step_noev_frame(mode, f);
             }}

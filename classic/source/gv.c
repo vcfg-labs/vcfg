@@ -751,7 +751,7 @@ static volatile uint32_t g_verdict_req = 0;                // early checkpoint f
 static int gvc_has_v(void);
 #define MVW_N 8
 #define MVW_BAN_MOV_MIN 24u   // minimum real moving frames across a candidate's decodes before session / gvcache ban
-static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; uint32_t sil; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
+static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; uint32_t sil, sil_scan; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
 static volatile uint64_t g_mvw_next_req = 0;             // gv_mvfg_invalid -> mvfg_pick: next decode of this address
 // gv_wide, candidates whose writer no scan saw (gvw_unknown_ok): a new one goes to the canvas check at most every
 // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (IO thread)
@@ -2678,20 +2678,19 @@ static void mv_collect(const pm4_frame_t *f)
 #endif
                     ;
     if (full_scan && V.ok && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
-        int same_v = 0, diff_v = 0, other_v = 0;
+        // identity: the same address with another descriptor is a different surface at once; an address absent from
+        // the frame needs two complete game scans in a row. Another 2-channel target in the frame is no evidence about
+        // this one (review: one frame with an unrelated 16_16 target revoked the identification after a single scan)
+        int same_v = 0, diff_v = 0;
         for (uint32_t i = 0; i < f->nrt; i++) {
             const pm4_rt_t *r = &f->rt[i];
-            if (r->base == V.addr) {
-                if (!r->d.depth && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) &&
-                    r->d.fmt == V.d.fmt && r->d.num == V.d.num && r->w == V.w && r->h == V.h) same_v = 1;
-                else diff_v = 1;
-            } else if (!r->d.depth && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) && r->d.fmt == 5u &&
-                       r->w >= g_dw / 2u && r->h >= g_dh / 2u) {
-                other_v = 1;
-            }
+            if (r->base != V.addr) continue;
+            if (!r->d.depth && !(r->flags & (PM4RT_DISPLAY | PM4RT_MSAA)) &&
+                r->d.fmt == V.d.fmt && r->d.num == V.d.num && r->w == V.w && r->h == V.h) same_v = 1;
+            else diff_v = 1;
         }
         if (same_v) V.id_miss = 0u;
-        else if (diff_v || other_v || ++V.id_miss >= 2u) {
+        else if (diff_v || ++V.id_miss >= 2u) {
             uint64_t old_a = V.addr;
             int w = 0;
             for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base != old_a) g_mvc[w++] = g_mvc[k];
@@ -3145,12 +3144,20 @@ static void mvw_invalid(void)
             // evidence against the candidate itself (a buffer that is not the motion vectors). Three such reports
             // (~9 s of a moving picture) set it aside like a failed candidate (MVFG_BAN_US), its decodes untouched.
             // In a menu / video the game does not draw into it: no strike, however long that lasts.
+            // 'Draws into it' is what a complete scan counted as real writes (wdraws), not the presence of the surface
+            // in the scan (a menu that only reads it); and one scan backs one report, so three reports need three
+            // complete game scans that saw the writes (review: a single scan justified all three).
             int drawn = 0;
+            uint32_t dscan = 0;
             for (int k = 0; k < g_mvc_n; k++)
-                if (g_mvc[k].base == a) drawn = g_mvc[k].fscan && P.scans + 1u - g_mvc[k].fscan <= 2u;
+                if (g_mvc[k].base == a && g_mvc[k].fscan && g_mvc[k].wdraws && P.scans + 1u - g_mvc[k].fscan <= 2u) {
+                    drawn = 1; dscan = g_mvc[k].fscan;
+                }
             int sj = mvw_slot(a);
-            if (drawn && ++g_mvw[sj].sil >= 3u) {
-                g_mvw[sj].sil = 0;
+            int strike = drawn && g_mvw[sj].sil_scan != dscan;
+            if (strike) g_mvw[sj].sil_scan = dscan;
+            if (strike && ++g_mvw[sj].sil >= 3u) {
+                g_mvw[sj].sil = 0; g_mvw[sj].sil_scan = 0;
                 __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
                 V.ok = 0; V.lost++;
                 __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
@@ -3163,7 +3170,7 @@ static void mvw_invalid(void)
                          MVFG_BAN_US / 1000000u, hyp + 1, nh, name);
                 return;
             }
-            if (!drawn) g_mvw[sj].sil = 0;
+            if (!drawn) { g_mvw[sj].sil = 0; g_mvw[sj].sil_scan = 0; }
             if (!mvw_other(a, now)) return;   // the only candidate: its trial goes on
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
             V.ok = 0;

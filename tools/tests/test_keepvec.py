@@ -469,7 +469,10 @@ int main(void)
         mvfg_pick();
         ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN);
     }
-    /* 3b: Complete game scan where AV_MAIN disappeared & AV_HALF is present -> revoked & replaced immediately! */
+    /* 3b: Complete game scan where AV_MAIN is absent & AV_HALF is present: another 2-channel target is no evidence
+           about the identified one - the first such scan keeps it, the second in a row revokes and replaces it */
+    scan_cusa13323(0);
+    ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN && V.id_miss == 1u && V.lost == 0u);
     scan_cusa13323(0);
     ASSERT(V.ok && V.addr == AV_HALF && V.w == 960u && V.h == 540u && V.lost == 1u);
 
