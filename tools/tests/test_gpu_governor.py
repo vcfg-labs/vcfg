@@ -384,6 +384,20 @@ int main(int argc, char **argv)
         g_cv_lite = lite0; cv_gov_is60 = is60_0;
     }
 
+    /* 12. review (beta 15): a trial ends when the tier is stepped down from outside it (gpu_busy) or when the motion
+       source of the frames changes - its window must not judge another tier or another source */
+    {
+        cv_gov_tier = CV_GOV_LITE; cv_gov_trial = 1u; cv_gov_trial_from = CV_GOV_CHEAP; cv_gov_base = 36000u;
+        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        ASSERT(!cv_gov_trial && cv_gov_tier == CV_GOV_CHEAP);
+        cv_gov_tier = CV_GOV_LITE; cv_gov_trial = 1u; cv_gov_trial_from = CV_GOV_CHEAP;
+        cv_gov_route(cv_gov_route_id);                       /* the same source: the trial goes on */
+        ASSERT(cv_gov_trial == 1u && cv_gov_tier == CV_GOV_LITE);
+        cv_gov_route(cv_gov_route_id ^ 1u);                  /* another source: back to the tier it started from */
+        ASSERT(!cv_gov_trial && cv_gov_tier == CV_GOV_CHEAP);
+        cv_gov_route(cv_gov_route_id ^ 1u);
+    }
+
     /* 9. Own-flow tier 0 / 1 / 2 dispatch orders, PM4 packet counts, shadow orders, and pc-lite isolation */
     canvas_forget_pool();
     arm_ownflow();

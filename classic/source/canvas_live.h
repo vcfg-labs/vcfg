@@ -553,6 +553,7 @@ static void cv_gov_reset(void)
 static uint32_t cv_gov_down(uint32_t next, uint64_t now)
 {
     uint32_t prev = cv_gov_tier; cv_gov_tier = next;
+    cv_gov_trial = 0u;   /* a step down from outside the trial ends it: its window would judge another tier (review) */
     if (cv_gov_probing && cv_gov_backoff < 4u) cv_gov_backoff++;
     cv_gov_probing = cv_gov_good = 0u; cv_gov_down_t = now; cv_gov_clear_win();
     return prev;
@@ -565,6 +566,16 @@ static uint32_t cv_gov_cheaper(uint32_t t)
     if (t < cheap) return t + 1u;
     if (t >= CV_GOV_OFF) return t;
     return (cv_gov_is60 || g_cv_lite >= 3) ? (uint32_t)CV_GOV_OFF : t;
+}
+/* the motion source of the finished frame: 0 the own flow, 1 anything else (game vectors, pc-lite, c2). A trial
+   compares the period on one tier with the period without generation; frames of another source in its window would
+   be charged to the tier (review), so a change of the source ends the trial on the tier it started from */
+static uint32_t cv_gov_route_id;
+static void cv_gov_route(uint32_t r)
+{
+    if (r == cv_gov_route_id) return;
+    cv_gov_route_id = r;
+    if (cv_gov_trial) { cv_gov_trial = 0u; cv_gov_tier = cv_gov_trial_from; cv_gov_good = 0u; cv_gov_clear_win(); }
 }
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
 {
@@ -2018,6 +2029,17 @@ static void canvas_harvest(void)
 #endif
         uint32_t gpu_us = cv_rate ? (uint32_t)((gov_ticks * 1000ull) / cv_rate) : est_us;
         uint32_t slk_us = cv_rate ? (uint32_t)((fence * 1000ull) / cv_rate) : 0u;
+        uint32_t route = cv_pend_order ? 1u : 0u;   /* NULL: the base own-flow order */
+#ifdef CV_OTABLE
+        if (cv_pend_order == cv_lite_order || cv_pend_order == cv_cheap_order) route = 0u;
+#endif
+#if CV_MV_FG && CV_TRUST
+        if (cv_pend_order == cv_sh_order) route = 0u;
+#ifdef CV_OTABLE
+        if (cv_pend_order == cv_sh_lite_order || cv_pend_order == cv_sh_cheap_order) route = 0u;
+#endif
+#endif
+        cv_gov_route(route);
         cv_gov_sample(sceKernelGetProcessTime(), cv_pending_dt, gpu_us, slk_us);
     }
     if (reason != 0.f) {

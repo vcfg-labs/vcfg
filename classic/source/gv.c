@@ -3710,7 +3710,8 @@ static void probe_scan(void)
         for (uint32_t i = 0; i < f->nrt; i++) {
             const pm4_rt_t *r = &f->rt[i];
             if (!r->d.depth || r->base != Z.addr) continue;
-            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt) same_d = 1; else diff_d = 1;
+            // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one
+            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) same_d = 1; else diff_d = 1;
         }
         if (same_d) Z.id_miss = 0u;
         else if (diff_d || ++Z.id_miss >= 2u) {

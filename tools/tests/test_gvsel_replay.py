@@ -1258,6 +1258,22 @@ static void run_scan2_review_cases(void) {{
     ASSERT(Z.ok == 1 && Z.addr == Z_A && Z.id_miss == 1u && z_have());
     run_one_scan_dcb(dcb, n, 0);
     ASSERT(Z.addr == Z_HALF && !z_have());
+    /* 8c. review (beta 15): the address of the working single-sample target now holds an MSAA depth of the same size:
+           a different surface, the old identity is dropped at the first complete scan */
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+    emit_draws(dcb, &n, 150);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_A && z_have());
+    {{
+        uint32_t lost0 = Z.lost;
+        n = 0;
+        emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
+        emit_ctx(dcb, &n, CTX_DB_Z_INFO, 3u | (2u << 20) | (2u << 2));   /* 4 samples */
+        emit_draws(dcb, &n, 150);
+        run_one_scan_dcb(dcb, n, 0);
+        ASSERT(Z.lost == lost0 + 1u && !z_have());
+    }}
     /* 9. zuse review: two readable 1920x1080 depth targets in a complete frame; the first is the one the TAA pass
           reads but has no z-tested draw (clear only), the second has 60 z-tested draws: the second is picked */
     {{
