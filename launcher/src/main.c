@@ -2712,6 +2712,10 @@ static void quit(void)
     if (sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE) == 0) sceSystemServiceLoadExec("exit", NULL);
     for (;;) sceKernelUsleep(1000000);
 }
+// A launch asked from the PC has nobody at the pad: SceLncService refuses to start a game while this app runs
+// (checkExistingApp 0x80940010) and shows 'close the application?'. check_flag 1 (skip the launch check) makes the
+// system close this app and start the game without the question. The Cross launch keeps the question.
+static int g_launch_skip_check;
 static void do_launch_game(App *a, Canvas *c, uint32_t *back)
 {
     if (!a->ngames) return;
@@ -2779,6 +2783,7 @@ static void do_launch_game(App *a, Canvas *c, uint32_t *back)
     memset(&p24, 0, sizeof(p24));
     p24.size = sizeof(p24); // 24 (0x18)
     p24.user_id = g_uid;
+    p24.check_flag = g_launch_skip_check ? 1u : 0u;
 
     LncAppParam p32;
     memset(&p32, 0, sizeof(p32));
@@ -2943,7 +2948,7 @@ int main(void)
                 int gi = -1;
                 for (int k = 0; k < a->ngames; k++) if (!strcmp(a->games[k].id, id)) gi = k;
                 vlog("remote launch '%s': %s\n", id, gi >= 0 ? "found" : "not in the list");
-                if (gi >= 0) { a->sel = gi; do_launch_game(a, &c, back); redraw = 1; }
+                if (gi >= 0) { a->sel = gi; g_launch_skip_check = 1; do_launch_game(a, &c, back); g_launch_skip_check = 0; redraw = 1; }
                 else { snprintf(a->status, sizeof(a->status), "REMOTE: %s IS NOT IN THE LIST", id); redraw = 1; }
             }
         }
