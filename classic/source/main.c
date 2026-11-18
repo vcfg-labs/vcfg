@@ -85,7 +85,7 @@ static char g_title_id[16] = "UNKNOWN";
 static int g_known_game = 0;
 static int g_is_game_proc = 0;
 static int g_hooks_installed = 0;
-static volatile fg_config_t g_cfg = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
+static volatile fg_config_t g_cfg = { 1, 8, 0, 0 /* SLIM: no sharpening */, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
 static fg_config_t g_menu_edit    = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
 static volatile uint32_t g_mem_hibernate_count = 0;
 static volatile uint32_t g_vout_fg_inited = 0;
@@ -2448,8 +2448,24 @@ static int save_adapt_ini(void)
     return 1;
 }
 
-static void cfg_apply_live(const fg_config_t *c, const char *reason)
+// SLIM (owner, 2026-11-18): the plugin does frame generation and nothing else. The picture options that are not
+// frame generation are fixed here, whatever an old config file, the launcher or the in-game menu says: no sharpening
+// (RCAS), no Enhance AA, the Quality 2x preset only (no Fast pulldown, no Sharp cubic), no below-30 mode, no shallow
+// queue. One place, so the passes behind them never run; their code is removed step by step after the console runs.
+static void cfg_slim(fg_config_t *c)
 {
+    c->preset = 0;
+    c->sharpness = 0;
+    c->upscale = 0;
+    c->below30 = 0;
+    c->shallow_queue = 0;
+}
+
+static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
+{
+    fg_config_t slim = *c_in;
+    cfg_slim(&slim);
+    const fg_config_t *c = &slim;
     g_cfg = *c;
     g_fg_off = !c->framegen;
     g_opt_fast = (c->preset == 1) ? 1 : 0;
@@ -2631,8 +2647,8 @@ static void load_early_adapt_cfg(void)
     g_cfg.vout_path    = c.vout_path;
     g_cfg.gv_conv      = c.gv_conv;
     g_cfg.audio_fix    = c.audio_fix;
-    g_cfg.below30      = c.below30;
-    g_cfg.shallow_queue = c.shallow_queue;
+    g_cfg.below30      = 0;   // SLIM (cfg_slim): no below-30 mode, whatever the file says
+    g_cfg.shallow_queue = 0;   // SLIM (cfg_slim): no shallow queue, whatever the file says
     g_cfg.dbg_mark_gen  = c.dbg_mark_gen;
     g_cfg.dbg_rec_shift = c.dbg_rec_shift;
     g_boot_preset      = c.preset;
