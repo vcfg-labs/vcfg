@@ -983,7 +983,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         if (pk >= 0x20000000L) syn_above++;
     }
     printf("  synthetic chunks: %d more, %d above the pool (display block 0x%zx)\n", syn_more, syn_above, g_pre_size);
-    ASSERT(syn_above >= 1);
+    ASSERT(syn_above == syn_more + 2);   // second review, A1: EVERY synthetic address is above the pool, the held block gives none
+    // the address itself is aligned as asked (4 MiB request on a pool whose top is only 2 MiB aligned)
+    {
+        long pal = 0;
+        if (sceKernelAllocateDirectMemory(0, 0x20000000L, 0x400000u, 0x400000u, 0, &pal) == 0)
+            ASSERT(pal >= 0x20000000L && (pal & 0x3FFFFFL) == 0);
+    }
 
     // 3. Non-2MB-aligned giant BatchMap bundle in shave_mode=2 (CUSA28561 pattern):
     sim_reset(0x40000000u);

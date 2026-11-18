@@ -1273,9 +1273,11 @@ def generate_family_audio_c(traces: list[dict]) -> list[str]:
             else:
                 lines.append(f'        ASSERT_MSG(cusa04529_audio_fix() == 0 && g_af_preshave_len == 0, "{tag}", 910, g_cfg.audio_fix);')
                 if mode == "af0" and console_boot:
-                    # audio_fix=0 reproduces the console boot: the audio allocation lands on the synthetic chunk.
-                    audio_ev = next(ev for ev in events if ev["op"] == "alloc" and int(ev["len"], 16) == AUDIO_LEN and ev["type"] == 0)
-                    lines.append(f'        ASSERT_MSG(n_audio == 1 && n_audio_syn == 1 && audio_p_last == {audio_ev["orig_phys"]}LL, "{tag}", 911, audio_p_last);')
+                    # audio_fix=0 reproduces the console boot: the audio allocation lands on the synthetic chunk. The
+                    # chunk is checked, not the number the code of that day returned (the address recorded in the log
+                    # lay inside the display reserve; since the review of 2026-11-18 a synthetic address is never one
+                    # the kernel can hand out: it lies at or above the top of the DirectMemory pool).
+                    lines.append(f'        ASSERT_MSG(n_audio == 1 && n_audio_syn == 1 && audio_p_last >= {dm_sz}LL, "{tag}", 911, audio_p_last);')
             lines.append(f'        ASSERT_MSG(on_sub() >= 0, "{tag}", 1000, 0);')
             lines.append("        (void)flex_avail_boot; (void)flex_avail_pre_reg; (void)arena_tail_va; (void)tail_pending_at_arena; (void)tail_flex_at_arena; (void)n_tail_unmapped_at_arena;")
             lines.append("        (void)flex_calls_boot; (void)flex_calls_pre_reg; (void)n_audio; (void)n_audio_real; (void)n_audio_syn; (void)n_audio_flex_map; (void)n_audio_failed; (void)audio_p_last;")

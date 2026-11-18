@@ -1077,6 +1077,16 @@ static int shave_plugin_took_dm(size_t already_shaved)
            already_shaved > 0;
 }
 
+// A DirectMemory block the plugin really holds (display, work, GPU or history buffer, each with a real physical
+// address) overlaps the range [s, e) the game asked: only then can the plugin be why the kernel refused it there.
+static int shave_plugin_holds_dm_in(long s, long e)
+{
+#define SHV_IN(p, phys, sz) ((p) && (phys) >= 0 && (sz) > 0 && (long)(phys) < e && (long)(phys) + (long)(sz) > s)
+    return SHV_IN(g_pre_mem, g_pre_mem_phys, g_pre_size) || SHV_IN(g_pre_work, g_pre_work_phys, g_pre_work_sz) ||
+           SHV_IN(g_pre_gpu, g_pre_gpu_phys, g_gpu_sz) || SHV_IN(g_pbuf, g_pbuf_phys, g_pbuf_sz);
+#undef SHV_IN
+}
+
 static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int boot_phase, int is_desc_probe)
 {
     size_t eff_align = align ? align : 0x4000u;
@@ -1179,7 +1189,13 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
             }
             g_s14_flex_before = flex_av;
         }
+        // After boot a real shave (the game gets shave_av real bytes and a FlexibleMemory tail for the rest) turns the
+        // kernel's refusal into a success too. It is justified at boot (the arenas are being laid out around the
+        // plugin's reserve) and later only when a DirectMemory block the plugin really holds lies in the range the
+        // game asked: otherwise the refusal is the game's own (second review, A1 d; 109 boot traces and 46 audio_fix
+        // cases do not need more).
         if (shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
+            (boot_phase || post_menu_world_arena || shave_plugin_holds_dm_in(s, e)) &&
             !(cusa04529_audio_fix() && len == AUDIO_FIX_TAIL && type == 0) &&
             !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u)) {
             int32_t sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
@@ -1215,18 +1231,19 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                 // held a real 2 MiB block at 0x11e000000 since 1.988 s, the synthetic 8 MiB got the same address at
                 // 69.362 s (pool size - 32 MiB), the game released its real block and the hook unmapped the synthetic
                 // mapping it was writing to (review of 2026-11-18, finding A1). Before: g_pre_mem_phys, else size - 32 MiB.
-                // Kept: a chunk that lies wholly inside the display block the plugin HOLDS keeps that block's address
-                // (the kernel cannot give it to the game while it is held; the recorded audio_fix boots of the
-                // CUSA04529 family place their chunk there). Not closed: that block given back later while such a
-                // chunk lives.
+                // No exception for a chunk inside the display block the plugin holds (second review, A1): the block is
+                // given back, shrunk or moved later (release_early_mem, shrink_early_mem_to_ex,
+                // relocate_early_mem_outside) while the chunk lives, and the kernel may then hand the same address to
+                // a real block. The recorded audio_fix boot that expected the old address only recorded what the code
+                // did that day (tools/tests/test_real_traces.py checks the chunk, not the number).
+                // The ADDRESS is aligned as asked, not only the offset: the base is 2 MiB aligned, a 4 MiB request on
+                // a pool of 0x137200000 would otherwise get an address with 0x200000 in its low bits.
                 size_t cur_off = (g_syn_phys_cursor > already_shaved) ? g_syn_phys_cursor : already_shaved;
-                if (eff_align > 0x4000u && (eff_align & (eff_align - 1u)) == 0) {
-                    cur_off = (cur_off + eff_align - 1u) & ~(eff_align - 1u);
-                }
-                long base_syn = (g_pre_mem && g_pre_mem_phys > 0 && cur_off + len <= g_pre_size)
-                    ? g_pre_mem_phys
-                    : (long)((sceKernelGetDirectMemorySize() + 0x1FFFFFu) & ~(size_t)0x1FFFFFu);
-                long syn_phys = base_syn + (long)cur_off;
+                size_t dm_top = (sceKernelGetDirectMemorySize() + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+                size_t syn_al = (eff_align > 0x4000u && (eff_align & (eff_align - 1u)) == 0) ? eff_align : 0x4000u;
+                size_t syn_abs = (dm_top + cur_off + syn_al - 1u) & ~(syn_al - 1u);
+                cur_off = syn_abs - dm_top;
+                long syn_phys = (long)syn_abs;
                 g_syn_phys_cursor = cur_off + len;
                 if (phys) *phys = syn_phys;
                 record_shave_entry(syn_phys, 0, len, type);
