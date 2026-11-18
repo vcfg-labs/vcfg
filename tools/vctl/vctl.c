@@ -1,9 +1,10 @@
 // vctl (VCFG console control): one command per run, for automated test runs from the PC.
 //
 // Sent to the owner's GoldHEN BinLoader (port 9090) it executes inside the loader's host process (whereami showed:
-// system process NPXS21002, not a process of its own). So it is as small and as passive as it can be: it reads ONE
-// command from /data/bb_probe/vctl_cmd.txt, resolves the system's own launch service functions with the dynamic
-// linker syscalls, makes the call the command asks for, writes what happened to /data/bb_probe/vctl.txt and RETURNS
+// system process NPXS21002, not a process of its own). So it is as small and as passive as it can be: it takes ONE
+// command from a fixed slot inside its own image (vc_slot, see below), resolves the system's own launch service
+// functions with the dynamic linker syscalls, makes the call the command asks for, writes what happened to
+// /data/bb_probe/vctl.txt and RETURNS
 // from the entry point. No sockets, no threads, no loops, no memory taken, never the exit syscall (it would kill the
 // host). A missing symbol or a refused call is written to the log and nothing is called.
 //
@@ -16,12 +17,20 @@
 //                                              is never closed
 //   <req> launch CUSAxxxxx <userid> <rel>      start the title for that user (the id is in /data/vcfg_launcher.log)
 // <rel> (8 hex digits): where the launch utility's own launch function lies after the exported
-// sceSystemServiceLaunchApp, in bytes; 00000000 = use exported names only. The command file is removed as soon as it
-// is read (one command, one run). The log ends with 'END <req>': the PC accepts only the answer with its own number.
+// sceSystemServiceLaunchApp, in bytes; 00000000 = use exported names only. The log ends with 'END <req>': the PC
+// accepts only the answer with its own number.
+//
+// The command channel: the command travels INSIDE the payload. The 128-byte slot holds the marker
+// "@VCTL-COMMAND-SLOT@" in the built binary; tools/vctl/build.ps1 checks the marker occurs exactly once and records
+// its file offset next to the source's and the binary's sha256 (BUILD.sha256). The PC (ps4ctl.py) reads vctl.bin
+// once, checks both hashes and the marker's offset in memory, writes the line and NUL padding over the slot of that
+// copy and sends exactly those bytes. No file carries the command, so nobody with FTP access to /data/bb_probe can
+// replace it, and nothing is left behind to fire in a later run. A slot that still holds the marker is refused.
 //
 // Safety (reviews of 2026-11-18). This code reads NO byte of system code and asks the kernel nothing about the
-// library's memory: the only system calls are the file ones, getpid, the process path, and the dynamic linker's
-// load (594) and name lookup (591) - the ones the first console run made - plus unlink of its own command file.
+// library's memory: the only system calls are open/write/close of its own log file (5/4/6), getpid (20), the
+// process path sysctl (202), and the dynamic linker's load (594) and name lookup (591) - the ones the first console
+// run made. It reads no file.
 // The two functions the library does not export (the launch utility's initializer and launch) are NOT searched for
 // here. The VCFG launcher finds them in ITS OWN process, where it has always done so before every launch and where
 // a mistake ends only our own app, checks the byte patterns there, and writes the distance from the exported
@@ -62,9 +71,15 @@ static int64_t vc_raw(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
            (int64_t)(intptr_t)(a4), (int64_t)(intptr_t)(a5), (int64_t)(intptr_t)(a6), (errp))
 #endif
 
-#define VC_CMD "/data/bb_probe/vctl_cmd.txt"
 #define VC_LOG "/data/bb_probe/vctl.txt"
 #define VC_LIB "/system/common/lib/libSceSystemService.sprx"
+
+/* The command slot: part of this payload's own image (.data, placed into the flat binary by raw.ld). The build
+   records where the marker lies (tools/vctl/BUILD.sha256, 'slot'); the PC checks the marker is there and nowhere
+   else, writes the command line and NUL padding over all 128 bytes of its in-memory copy and sends exactly those
+   bytes. Read only through a volatile pointer: the marker is never folded into the code. */
+#define VC_SLOT 128
+__attribute__((used)) static char vc_slot[VC_SLOT] = "@VCTL-COMMAND-SLOT@";
 
 typedef struct { int64_t fd; char line[256]; int n; } VcCtx;
 
@@ -94,6 +109,8 @@ static void vc_end(VcCtx *c)
     c->n = 0;
 }
 static int vc_eq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+/* does a start with p */
+static int vc_pre(const char *a, const char *p) { while (*p && *a == *p) { a++; p++; } return *p == 0; }
 /* a title id the launch service may be asked about: CUSA and five digits, nothing else */
 static int vc_title_ok(const char *t)
 {
@@ -147,10 +164,10 @@ static int vc_main(void)
     VcCtx cx;
     VcCtx *c = &cx;
     int e = 0;
-    char cmd[96];
+    char cmd[VC_SLOT];
     char *tok[5];
     const char *req = "-", *verb = "", *title = "", *arg = "";
-    int nt = 1, bad = 0, stuck = 0;
+    int nt = 1, bad = 0, unset = 0;
     int64_t n = 0;
 
     c->fd = VC_SYS(5, VC_LOG, 0x601, 0666, 0, 0, 0, &e);   /* O_WRONLY|O_CREAT|O_TRUNC */
@@ -166,19 +183,16 @@ static int vc_main(void)
         else { vc_s(c, "path unavailable"); vc_end(c); }
     }
 
-    /* the command: read once, removed at once (a command is never executed twice), then the WHOLE line is checked:
-       printable fields divided by single spaces, at most four, nothing after the line end */
+    /* the command: from this payload's own slot (no file, no shared channel), copied once, then the WHOLE slot is
+       checked: a NUL within the 128 bytes and only NULs after it; the line: printable fields divided by single
+       spaces, at most five, nothing after the line end */
     {
-        int64_t fd = VC_SYS(5, VC_CMD, 0, 0, 0, 0, 0, &e);   /* O_RDONLY */
-        if (fd >= 0) {
-            n = VC_SYS(3, fd, cmd, sizeof(cmd) - 1, 0, 0, 0, &e);
-            VC_SYS(6, fd, 0, 0, 0, 0, 0, &e);
-            /* unlink: our own file in /data/bb_probe. A command that cannot be removed would be there for the next
-               run too: it is not executed even once. */
-            if (VC_SYS(10, VC_CMD, 0, 0, 0, 0, 0, &e) != 0) stuck = 1;
-        }
-        if (n < 0) n = 0;
-        if (n >= (int64_t)sizeof(cmd) - 1) bad = 1;           /* longer than any command: not ours */
+        const volatile char *sl = vc_slot;
+        for (int k = 0; k < VC_SLOT; k++) cmd[k] = sl[k];
+        while (n < VC_SLOT && cmd[n]) n++;
+        if (n >= VC_SLOT) { bad = 1; n = 0; }                   /* no line end in the slot: not a command */
+        else for (int64_t k = n; k < VC_SLOT; k++) if (cmd[k]) bad = 1;
+        if (cmd[0] == '@' && vc_pre(cmd + 1, "VCTL-COMMAND-SLOT@")) unset = 1;   /* the PC never filled it */
         cmd[n] = 0;
         tok[0] = cmd; tok[1] = tok[2] = tok[3] = tok[4] = cmd + n;
         int64_t i = 0;
@@ -208,8 +222,8 @@ static int vc_main(void)
     vc_end(c);
     int is_probe = vc_eq(verb, "probe") && nt == 2, is_appid = vc_eq(verb, "appid") && nt == 4;
     int is_kill = vc_eq(verb, "kill") && nt == 5, is_launch = vc_eq(verb, "launch") && nt == 5;
-    if (stuck) {
-        vc_s(c, "RESULT VCTL-REFUSED the command file cannot be removed, nothing called"); vc_end(c);
+    if (unset) {
+        vc_s(c, "RESULT VCTL-REFUSED no command in this payload, nothing called"); vc_end(c);
         goto done;
     }
     if (bad || (!is_probe && !is_appid && !is_kill && !is_launch)) {

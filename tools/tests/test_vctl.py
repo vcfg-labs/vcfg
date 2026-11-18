@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """vctl (tools/vctl/vctl.c): host tests of the one-command console control payload.
 
-The real core runs on the host with mocked syscalls (open/read/write/close/unlink/getpid, dynlib load 594, dlsym 591)
-and mocked launch-service functions. Design under test (after four reviews, 2026-11-18): the payload reads no memory
+The real core runs on the host with mocked syscalls (open/write/close of the log, getpid, dynlib load 594, dlsym 591)
+and mocked launch-service functions; the command is put into the core's own slot (vc_slot) before each run, as the PC
+writes it into its copy of vctl.bin. Design under test (after four reviews, 2026-11-18): the payload reads no memory
 of the system and asks the kernel nothing about it; the two unexported functions are reached by the distance the
 launcher measured in its own process and the PC passes in the command.
- 1. source guards: only syscalls 3/4/5/6/10/20/202/591/594 (no 593 module info, no exit, sockets, fork); in the
+ 1. source guards: only syscalls 4/5/6/20/202/591/594 (no read, no unlink, no 593 module info, no exit, sockets,
+    fork); in the
     core no byte is read through a pointer to system code (no 'code[' / 'cand[' scan left); the entry realigns the
     stack and returns; the binary on disk is the one built from this source (source and binary sha256 recorded by the
-    build in the tracked file tools/vctl/BUILD.sha256).
- 2. probe: resolves names, calls nothing, removes its command file, answers with the request number.
+    build in the tracked file tools/vctl/BUILD.sha256), and the slot marker is in it exactly once, at the recorded
+    offset.
+ 2. probe: resolves names, calls nothing, answers with the request number.
  3. the console's case (only sceSystemService* names exported) with the launcher's distance: the initializer is
     called at exported + rel - 0x20, launch at exported + rel, with the title and the 24-byte block; kill goes to
     sceSystemServiceKillApp(id, -1, 0, 0) only when the running app id is the given one.
  4. a refused initializer: nothing else is called. Distance 00000000: only exported names are used.
  5. refused without any call: unknown verbs, bad title ids, missing / extra fields, bad app ids and user ids,
-    distances the launcher's search could not have produced, text after the line, an over-long line, no file.
- 6. the command is consumed (a second run does nothing); a command file that cannot be removed is not executed.
+    distances the launcher's search could not have produced, text after the line, an over-long line, an empty slot.
+ 6. the slot still holds the marker (the PC never filled it): refused, nothing called; a slot with no NUL in its 128
+    bytes, or with bytes after the NUL: refused.
  7. the library cannot be loaded / a name is missing: logged, nothing called.
 """
 import hashlib
@@ -37,7 +41,8 @@ CORE = SRC[a:b]
 
 # 1. source guards
 nums = sorted({int(n) for n in re.findall(r"VC_SYS\((\d+),", CORE)})
-assert nums == [3, 4, 5, 6, 10, 20, 202, 591, 594], nums
+assert nums == [4, 5, 6, 20, 202, 591, 594], nums
+assert "vctl_cmd" not in SRC and "VC_SYS(3," not in SRC and "VC_SYS(10," not in SRC
 tail = SRC[b:]
 assert "force_align_arg_pointer" in tail and "noreturn" not in SRC
 for bad in ("socket", "fork", "/dev/", "exit(", "code[", "cand[", "0xE8", "VcModInfo", "unsigned char *"):
@@ -53,10 +58,9 @@ C = r'''
 #define ASSERT(x) do { if (!(x)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 ''' + CORE + r'''
 #define SL ((void *)0x7000004600ull)          /* where the mock 'exports' sceSystemServiceLaunchApp */
-static char g_cmd[160]; static int g_cmd_ok, g_cmd_read;
 static char g_log[4096]; static int g_logn;
-static int g_lib_ok = 1, g_only_sys = 1, g_no_sl, g_unlink_fail, g_init_ret;
-static int n_init, n_launch, n_appid, n_kill, n_unlink, g_running_id, g_kill_arg, g_sk_opt, g_sk_method, g_sk_reason;
+static int g_lib_ok = 1, g_only_sys = 1, g_no_sl, g_init_ret;
+static int n_init, n_launch, n_appid, n_kill, g_running_id, g_kill_arg, g_sk_opt, g_sk_method, g_sk_reason;
 static void *g_init_at, *g_launch_at;
 static char g_l_title[16]; static unsigned char g_l_blk[24];
 static int o_init(void *fn) { n_init++; g_init_at = fn; return g_init_ret; }
@@ -75,18 +79,9 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
     case 202: *err = 1; return -1;
     case 5:
         if (!strcmp((const char *)a1, "/data/bb_probe/vctl.txt")) { ASSERT(a2 == 0x601); return 7; }
-        if (!strcmp((const char *)a1, "/data/bb_probe/vctl_cmd.txt")) { if (!g_cmd_ok) { *err = 2; return -1; } g_cmd_read = 0; return 8; }
         ASSERT(0); return -1;
-    case 3: {
-        ASSERT(a1 == 8);
-        if (g_cmd_read) return 0;
-        size_t l = strlen(g_cmd); if (l > (size_t)a3) l = (size_t)a3;
-        memcpy((void *)a2, g_cmd, l); g_cmd_read = 1; return (int64_t)l; }
     case 4: ASSERT(a1 == 7); ASSERT(g_logn + a3 < (int64_t)sizeof(g_log)); memcpy(g_log + g_logn, (void *)a2, (size_t)a3); g_logn += (int)a3; g_log[g_logn] = 0; return a3;
     case 6: return 0;
-    case 10: ASSERT(!strcmp((const char *)a1, "/data/bb_probe/vctl_cmd.txt")); n_unlink++;
-        if (g_unlink_fail) { *err = 13; return -1; }
-        g_cmd_ok = 0; return 0;
     case 594:
         ASSERT(!strcmp((const char *)a1, "/system/common/lib/libSceSystemService.sprx"));
         if (!g_lib_ok) { *err = 2; return -1; }
@@ -109,12 +104,19 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
     printf("unexpected syscall %lld\n", (long long)n); exit(1);
 }
 static const VcOps OPS = { msys, o_init, o_launch };
-static void run(const char *cmd)
+#define MARK "@VCTL-COMMAND-SLOT@"
+static void go(void)
 {
-    g_cmd_ok = cmd != NULL; if (cmd) strncpy(g_cmd, cmd, sizeof(g_cmd) - 1);
-    g_logn = 0; g_log[0] = 0; n_init = n_launch = n_appid = n_kill = n_unlink = 0; g_kill_arg = -1; g_init_at = g_launch_at = NULL;
+    g_logn = 0; g_log[0] = 0; n_init = n_launch = n_appid = n_kill = 0; g_kill_arg = -1; g_init_at = g_launch_at = NULL;
     g_sk_opt = 0;
     ASSERT(vc_main(&OPS) == 0);
+}
+/* as the PC does it: the line (at most 127 bytes) and NUL padding over the whole slot */
+static void run(const char *cmd)
+{
+    size_t l = strlen(cmd); if (l > VC_SLOT - 1) l = VC_SLOT - 1;
+    memset(vc_slot, 0, VC_SLOT); memcpy(vc_slot, cmd, l);
+    go();
 }
 #define CALLS (n_init + n_launch + n_appid + n_kill)
 #define REL "000012b0"      /* the owner's firmware: 0x58b0 - 0x4600 */
@@ -123,7 +125,7 @@ int main(void)
     g_running_id = 0x60000555;
     /* 2 */
     run("0000aa01 probe\n");
-    ASSERT(strstr(g_log, "RESULT VCTL-PROBE-OK") && CALLS == 0 && n_unlink == 1 && strstr(g_log, "vctl pid 45"));
+    ASSERT(strstr(g_log, "RESULT VCTL-PROBE-OK") && CALLS == 0 && strstr(g_log, "vctl pid 45"));
     ASSERT(strstr(g_log, "init no, launch no, appid no, kill no") && strstr(g_log, "sys launch yes, big app id yes, sys kill yes"));
     ASSERT(strstr(g_log, "req 0000aa01 ") && strstr(g_log, "\nEND 0000aa01\n") && strstr(g_log, "not used by probe"));
     g_no_sl = 1; run("0000aa02 probe");
@@ -182,17 +184,21 @@ int main(void)
         NULL };
     int nbad = 0;
     for (int i = 0; bad[i]; i++, nbad++) { run(bad[i]); if (CALLS != 0 || !strstr(g_log, "RESULT VCTL-REFUSED")) { printf("bad[%d] '%s'\n%s", i, bad[i], g_log); ASSERT(0); } }
-    run(NULL);
-    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED") && n_unlink == 0 && strstr(g_log, "\nEND -\n"));
+    memset(vc_slot, 0, VC_SLOT); go();                            /* an empty slot */
+    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED not a whole known command") && strstr(g_log, "\nEND -\n"));
     /* 6 */
-    g_cmd_ok = 1; strcpy(g_cmd, "0000aa20 kill CUSA08519 60000555 " REL); g_logn = 0; n_kill = n_appid = n_init = n_unlink = 0;
-    ASSERT(vc_main(&OPS) == 0 && n_kill == 1 && n_unlink == 1);
-    g_logn = 0; g_log[0] = 0; n_kill = n_appid = n_init = 0;
-    ASSERT(vc_main(&OPS) == 0 && CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED"));
-    g_unlink_fail = 1;
-    run("0000aa21 kill CUSA08519 60000555 " REL);
-    ASSERT(CALLS == 0 && n_unlink == 1 && strstr(g_log, "RESULT VCTL-REFUSED the command file cannot be removed"));
-    g_unlink_fail = 0;
+    memset(vc_slot, 0, VC_SLOT); memcpy(vc_slot, MARK, strlen(MARK)); go();      /* as built: the PC never filled it */
+    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED no command in this payload, nothing called") && strstr(g_log, "\nEND -\n"));
+    run(MARK "0000aa20 probe");
+    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED no command in this payload"));
+    memset(vc_slot, 'a', VC_SLOT); memcpy(vc_slot, "0000aa21 probe", 14); go();  /* no NUL in the 128 bytes */
+    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED not a whole known command"));
+    memset(vc_slot, 0, VC_SLOT); memcpy(vc_slot, "0000aa22 probe", 14); vc_slot[VC_SLOT - 1] = 'x'; go();  /* bytes after the NUL */
+    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED not a whole known command"));
+    { char l127[VC_SLOT]; memset(l127, 'x', VC_SLOT - 1); l127[VC_SLOT - 1] = 0; run(l127);     /* longest possible line */
+      ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED not a whole known command")); }
+    run("0000aa23 kill CUSA08519 60000555 " REL);                  /* the slot works again after all that */
+    ASSERT(n_kill == 1 && strstr(g_log, "RESULT VCTL-KILLED"));
     /* 7 */
     g_lib_ok = 0;
     run("0000aa30 launch CUSA08519 338610117 " REL);
@@ -202,7 +208,7 @@ int main(void)
     ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-NOSYM") && strstr(g_log, "launch no"));
     g_no_sl = 0;
     printf("test_vctl: probe, launch / kill / appid by the launcher's distance, refused init, exported names, %d refused "
-           "lines, one-shot and stuck command file, missing library and name: OK\n", nbad);
+           "lines, empty / unfilled / unterminated slot, missing library and name: OK\n", nbad);
     return 0;
 }
 '''
@@ -214,12 +220,22 @@ subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1
                check=True)
 subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], check=True)
 
-# the binary on disk is the one the build made from this source: both hashes are in a tracked file
-rec = dict(line.split()[::-1] for line in (ROOT / "tools" / "vctl" / "BUILD.sha256").read_text(encoding="ascii").splitlines() if line.strip())
+# the binary on disk is the one the build made from this source: both hashes and the slot offset are in a tracked file
+lines = [ln.split() for ln in (ROOT / "tools" / "vctl" / "BUILD.sha256").read_text(encoding="ascii").splitlines() if ln.strip()]
+assert [ln[1] for ln in lines] == ["vctl.c", "vctl.bin", "slot"] and all(len(ln) == 2 for ln in lines), lines
+rec = {name: val for val, name in lines}
 assert rec["vctl.c"] == hashlib.sha256(SRCP.read_bytes()).hexdigest(), "tools/vctl/BUILD.sha256 is of another vctl.c: run tools/vctl/build.ps1"
+assert rec["slot"].isdigit(), rec["slot"]
+slot = int(rec["slot"])
 binp = ROOT / "build" / "vctl" / "vctl.bin"
 if binp.exists():
     data = binp.read_bytes()
     assert hashlib.sha256(data).hexdigest() == rec["vctl.bin"], "build/vctl/vctl.bin is not the recorded build: run tools/vctl/build.ps1"
     assert data[:4] == bytes([0x55, 0x48, 0x89, 0xE5]), data[:4].hex()   # push rbp; mov rbp, rsp: the entry is at offset 0
-    print(f"vctl.bin: {len(data)} bytes, entry at offset 0, sha256 {rec['vctl.bin'][:16]}... = the recorded build of this source")
+    mark = b"@VCTL-COMMAND-SLOT@"
+    assert data.count(mark) == 1 and data.find(mark) == slot, (data.count(mark), data.find(mark), slot)
+    assert slot + 128 <= len(data) and data[slot:slot + 128] == mark + bytes(128 - len(mark))
+    print(f"vctl.bin: {len(data)} bytes, entry at offset 0, sha256 {rec['vctl.bin'][:16]}... = the recorded build of this "
+          f"source, command slot marker once at offset {slot}")
+else:
+    print("build/vctl/vctl.bin is not built here: binary hash and slot not checked")
