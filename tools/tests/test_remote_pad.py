@@ -15,7 +15,10 @@ plugin on the host.
      pad; a second reader at the same time does not move the route backwards.
   7. a full buffer: no write past the end, the flag says so. A session longer than two hours: flagged, not recorded.
   8. a route file is refused: wrong magic, another title, short read, times going back, length before the last event.
-  9. a recorder already inside: a second read does not write.
+  9. a recorder already inside: a second read waits, and if it cannot get in its loss is flagged (4).
+ 10. replay with a slow reader: every button change is delivered in order, the rest after the recorded length;
+     a reader that stops: the route ends after the tail and counts what was not delivered; nothing is replaced
+     before the first sample's time; two readers never move the position back.
 """
 import json
 import os
@@ -190,7 +193,7 @@ int main(void)
     start(1u, REM_ANY, 1000000ull);
     g_rem_wr = 1u;
     remote_rec(7, p, 1);
-    ASSERT(g_rem_n == 0u && g_rem_wr == 1u && g_rem_in == 0u);
+    ASSERT(g_rem_n == 0u && g_rem_wr == 1u && g_rem_in == 0u && (g_rem_full & 4u));   /* the lost read is flagged */
     g_rem_wr = 0u;
 
     /* 7. a full buffer, then a session that is too long */
@@ -222,6 +225,51 @@ int main(void)
         h.dur_ms = 399; ASSERT(rem_route_bad(&h, ev, 3, "CUSA08519") == 5);
         h.dur_ms = REM_MAX_MS + 1u; ASSERT(rem_route_bad(&h, ev, 3, "CUSA08519") == 5);
         ev[2].t_ms = 0xfffffff0u; h.dur_ms = 0xffffffffu; ASSERT(rem_route_bad(&h, ev, 3, "CUSA08519") == 5);
+    }
+    /* 10. second review: a slow reader, the tail after the recorded length, the first sample, the position */
+    {
+        /* five button changes inside 40 ms, the game reads once every 30 ms: each change still reaches it, the last
+           ones after the recorded length (one per read), then the real pad */
+        memset(g_rem_ev, 0, sizeof(RemEv) * 6u);
+        for (uint32_t i = 0; i < 6u; i++) { g_rem_ev[i].t_ms = i * 8u; g_rem_ev[i].buttons = (i & 1u) ? 0x4000u : 0u; g_rem_ev[i].lx = (uint8_t)(0x10 + i); }
+        g_rem_ev[0].t_ms = 0;
+        start(2u, REM_ANY, 3000000ull);
+        g_rem_n = 6u; g_rem_dur = 60u; g_rem_skipped = 0;
+        uint32_t got = 0, last_lx = 0;
+        for (uint32_t t = 0; t <= 300u && g_rem_mode == 2u; t += 30u) {
+            sim_now = 3000000ull + (uint64_t)t * 1000ull;
+            neutral(&p[0]); p[0].lx = 0xEE;
+            remote_play(7, p, 1);
+            if (p[0].lx != 0xEE) { ASSERT(p[0].lx >= last_lx); if (p[0].lx != last_lx) got++; last_lx = p[0].lx; }
+        }
+        ASSERT(g_rem_mode == 3u && got == 6u && g_rem_skipped == 0u && g_rem_pos == 5u);   /* all six, in order */
+        /* a game that almost stops reading: after REM_TAIL_MS the route ends and says how much was left */
+        start(2u, REM_ANY, 3000000ull);
+        g_rem_n = 6u; g_rem_dur = 60u; g_rem_skipped = 0;
+        neutral(&p[0]);
+        remote_play(7, p, 1);
+        sim_now = 3000000ull + (60ull + REM_TAIL_MS) * 1000ull;
+        neutral(&p[0]); keep = p[0];
+        remote_play(7, p, 1);
+        ASSERT(g_rem_mode == 3u && g_rem_skipped == 5u && !memcmp(&keep, &p[0], sizeof(keep)));
+        /* nothing is replaced before the time of the first recorded sample */
+        g_rem_ev[0].t_ms = 50u; g_rem_ev[1].t_ms = 60u;
+        start(2u, REM_ANY, 3000000ull);
+        g_rem_n = 2u; g_rem_dur = 200u;
+        sim_now = 3000000ull + 10000ull;
+        neutral(&p[0]); keep = p[0];
+        remote_play(7, p, 1);
+        ASSERT(g_rem_mode == 2u && !memcmp(&keep, &p[0], sizeof(keep)));
+        sim_now = 3000000ull + 50000ull;
+        remote_play(7, p, 1);
+        ASSERT(p[0].lx == g_rem_ev[0].lx);
+        /* a second reader while one is inside: its packet stays real, the position does not move */
+        g_rem_wr = 1u; uint32_t pos0 = g_rem_pos;
+        sim_now = 3000000ull + 100000ull;
+        neutral(&p[0]); keep = p[0];
+        remote_play(7, p, 1);
+        ASSERT(!memcmp(&keep, &p[0], sizeof(keep)) && g_rem_pos == pos0 && g_rem_in == 0u);
+        g_rem_wr = 0u; g_rem_mode = 0u;
     }
     printf("test_remote_pad: %u events for 3 s of pad, replay within the dead band and to the recorded length, a press "
            "inside one read, one controller, poll source, full buffer, route file checks: OK\n", n);

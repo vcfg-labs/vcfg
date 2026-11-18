@@ -11,6 +11,7 @@ mocked launch-service functions:
  5. the library cannot be loaded / a symbol is missing: logged, nothing called, returns.
  6. source guards: only syscalls 3/4/5/6/10/20/202/591/593/594; no exit (1), no sockets, no fork; entry realigns the
     stack and returns; the raw .bin starts with the entry.
+ 9. a command file that cannot be removed: nothing is called (it would be executed again by the next run).
  8. review fixes of 2026-11-18: the command file is removed once read; every answer ends with 'END <req>'; kill closes
     only the app id given by the run (another id in front: nothing closed); a refused initializer ends the run with
     nothing called; the byte-pattern search reads only inside an executable segment the kernel reported (no module
@@ -52,7 +53,7 @@ static char g_log[4096]; static int g_logn;
 static int g_lib_ok, g_miss_launch;
 static int n_init, n_launch, n_appid, n_kill, g_running_id, g_kill_arg;
 static char g_l_title[16]; static unsigned char g_l_blk[24];
-static int g_init_ret;
+static int g_init_ret, g_unlink_fail;
 static int m_init(void) { n_init++; return g_init_ret; }
 static int m_launch(const char *t, const char **argv, void *p)
 { n_launch++; ASSERT(argv == NULL); strncpy(g_l_title, t, 15); memcpy(g_l_blk, p, 24); return 0x60000123; }
@@ -80,7 +81,9 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         memcpy((void *)a2, g_cmd, l); g_cmd_read = 1; return (int64_t)l; }
     case 4: ASSERT(a1 == 7); ASSERT(g_logn + a3 < (int64_t)sizeof(g_log)); memcpy(g_log + g_logn, (void *)a2, (size_t)a3); g_logn += (int)a3; g_log[g_logn] = 0; return a3;
     case 6: return 0;
-    case 10: ASSERT(!strcmp((const char *)a1, "/data/bb_probe/vctl_cmd.txt")); n_unlink++; g_cmd_ok = 0; return 0;
+    case 10: ASSERT(!strcmp((const char *)a1, "/data/bb_probe/vctl_cmd.txt")); n_unlink++;
+        if (g_unlink_fail) { *err = 13; return -1; }
+        g_cmd_ok = 0; return 0;
     case 593: {
         unsigned char *m = (unsigned char *)a2;
         ASSERT(a1 == 147); ASSERT(*(uint64_t *)m == 0x160);
@@ -206,6 +209,13 @@ int main(void)
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: not found"));
     g_seg_size = sizeof(g_code); g_seg_prot = 3; run("0000aa44 probe");   /* a data segment is not code */
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: not found"));
+    /* 9. second review: a command file that cannot be removed is not executed even once */
+    g_fake_code = 0; g_only_sys = 0; g_mi_ok = 0; g_seg_prot = 5; g_running_id = 0x60000555; g_unlink_fail = 1;
+    run("0000aa50 kill CUSA08519 60000555");
+    ASSERT(CALLS == 0 && n_unlink == 1 && strstr(g_log, "RESULT VCTL-REFUSED the command file cannot be removed"));
+    run("0000aa51 launch CUSA08519 338610117");
+    ASSERT(CALLS == 0 && strstr(g_log, "RESULT VCTL-REFUSED") && strstr(g_log, "\nEND 0000aa51\n"));
+    g_unlink_fail = 0;
     printf("test_vctl: probe / launch / kill / appid, request ids, one-shot command, expected app id, refused init, "
            "%d refused lines, mapped-segment guard, missing library and symbol, system-service names: OK\n", nbad);
     return 0;

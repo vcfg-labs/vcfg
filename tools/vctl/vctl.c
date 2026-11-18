@@ -105,13 +105,15 @@ static int vc_hex8(const char *t, uint32_t *out)
 typedef struct { const unsigned char *addr; uint32_t size; int32_t prot; } VcSeg;
 typedef struct { uint64_t size; char name[256]; VcSeg seg[4]; uint32_t nseg; unsigned char fp[20]; } VcModInfo;
 _Static_assert(sizeof(VcModInfo) == 0x160, "module info block");
-/* 1 when [p, p+len) lies inside one readable and executable segment of the module */
-static int vc_in_seg(const VcModInfo *mi, const unsigned char *p, uint64_t len)
+/* 1 when [p, p+len) lies inside one readable and executable segment of the module. Addresses are compared as
+   numbers: a candidate address is not a pointer into anything until this says so. */
+static int vc_in_seg(const VcModInfo *mi, uintptr_t p, uint64_t len)
 {
     for (uint32_t i = 0; i < mi->nseg && i < 4; i++) {
         const VcSeg *s = &mi->seg[i];
-        if ((s->prot & 5) != 5 || !s->addr || s->size < len) continue;
-        if (p >= s->addr && (uint64_t)(p - s->addr) <= (uint64_t)s->size - len) return 1;
+        uintptr_t a = (uintptr_t)s->addr;
+        if ((s->prot & 5) != 5 || !a || s->size < len) continue;
+        if (p >= a && (uint64_t)(p - a) <= (uint64_t)s->size - len) return 1;
     }
     return 0;
 }
@@ -146,7 +148,7 @@ static int vc_main(void)
     char cmd[96];
     char *tok[4];
     const char *req = "-", *verb = "", *title = "", *arg = "";
-    int nt = 1, bad = 0;
+    int nt = 1, bad = 0, stuck = 0;
     int64_t n = 0;
 
     c->fd = VC_SYS(5, VC_LOG, 0x601, 0666, 0, 0, 0, &e);   /* O_WRONLY|O_CREAT|O_TRUNC */
@@ -169,7 +171,9 @@ static int vc_main(void)
         if (fd >= 0) {
             n = VC_SYS(3, fd, cmd, sizeof(cmd) - 1, 0, 0, 0, &e);
             VC_SYS(6, fd, 0, 0, 0, 0, 0, &e);
-            VC_SYS(10, VC_CMD, 0, 0, 0, 0, 0, &e);            /* unlink: our own file in /data/bb_probe */
+            /* unlink: our own file in /data/bb_probe. A command that cannot be removed would be there for the next
+               run too: it is not executed even once. */
+            if (VC_SYS(10, VC_CMD, 0, 0, 0, 0, 0, &e) != 0) stuck = 1;
         }
         if (n < 0) n = 0;
         if (n >= (int64_t)sizeof(cmd) - 1) bad = 1;           /* longer than any command: not ours */
@@ -202,6 +206,10 @@ static int vc_main(void)
     vc_end(c);
     int is_probe = vc_eq(verb, "probe") && nt == 2, is_appid = vc_eq(verb, "appid") && nt == 3;
     int is_kill = vc_eq(verb, "kill") && nt == 4, is_launch = vc_eq(verb, "launch") && nt == 4;
+    if (stuck) {
+        vc_s(c, "RESULT VCTL-REFUSED the command file cannot be removed, nothing called"); vc_end(c);
+        goto done;
+    }
     if (bad || (!is_probe && !is_appid && !is_kill && !is_launch)) {
         vc_s(c, "RESULT VCTL-REFUSED not a whole known command, nothing called"); vc_end(c);
         goto done;
@@ -267,15 +275,16 @@ static int vc_main(void)
     int64_t rm = VC_SYS(593, handle, &mi, 0, 0, 0, 0, &e);
     int mapped = rm == 0 && mi.nseg >= 1 && mi.nseg <= 4;
     vc_s(c, "module info -> "); vc_d(c, rm); vc_s(c, " segments "); vc_d(c, mapped ? (int64_t)mi.nseg : 0); vc_end(c);
-    if (p_sl && (!p_launch || !p_init) && mapped && vc_in_seg(&mi, (const unsigned char *)p_sl, 0x60)) {
+    if (p_sl && (!p_launch || !p_init) && mapped && vc_in_seg(&mi, (uintptr_t)p_sl, 0x60)) {
         const unsigned char *code = (const unsigned char *)p_sl;
         for (int off = 0x28; off <= 0x58; off++) {
             if (code[off] != 0xE8) continue;
             int32_t rel = (int32_t)((uint32_t)code[off + 1] | ((uint32_t)code[off + 2] << 8) | ((uint32_t)code[off + 3] << 16) |
                                     ((uint32_t)code[off + 4] << 24));
             if (rel <= 0x800 || rel >= 0x3000) continue;
-            const unsigned char *cand = code + off + 5 + rel;
-            if (!vc_in_seg(&mi, cand - 0x20, 0x20 + 3)) continue;
+            uintptr_t cu = (uintptr_t)p_sl + (uintptr_t)(off + 5) + (uintptr_t)(intptr_t)rel;
+            if (cu < 0x20 || !vc_in_seg(&mi, cu - 0x20, 0x20 + 3)) continue;
+            const unsigned char *cand = (const unsigned char *)cu;
             if (cand[0] != 0x48 || cand[1] != 0x89 || cand[2] != 0xD1) continue;
             if (!p_launch) p_launch = (void *)(uintptr_t)cand;
             const unsigned char *ic = cand - 0x20;
