@@ -7,11 +7,18 @@
 // from the entry point. No sockets, no threads, no loops, no memory taken, never the exit syscall (it would kill the
 // host). A missing symbol or a refused call is written to the log and nothing is called.
 //
-// Commands (one line: verb [TITLE] [user id]):
-//   probe                        resolve the functions only, call nothing
-//   appid  CUSAxxxxx             ask the launch service for the running app id of the title
-//   kill   CUSAxxxxx             appid, then close that app
-//   launch CUSAxxxxx <userid>    start the title for that user (the id is in /data/vcfg_launcher.log: 'uid=')
+// Commands (one line, single spaces, nothing after it; <req> = 8 hex digits chosen by the PC run that owns the call):
+//   <req> probe                          resolve the functions only, call nothing
+//   <req> appid  CUSAxxxxx               the running app id (on the owner's firmware: of the big app, whatever it is)
+//   <req> kill   CUSAxxxxx <appid hex8>  close the app ONLY when the running app id is exactly the given one (the id
+//                                        the same run got from its own launch): another app in front is never closed
+//   <req> launch CUSAxxxxx <userid>      start the title for that user (the id is in /data/vcfg_launcher.log: 'uid=')
+// The command file is removed as soon as it is read (one command, one run). The log ends with 'END <req>': the PC
+// accepts only the answer that carries its own request number.
+//
+// Safety (review of 2026-11-18): no byte of system code is read before the address is proven to lie inside an
+// executable segment of the launch service library (module info, syscall 593); a refused initializer ends the run
+// with nothing called.
 //
 // No SDK, no libc, no relocations (the build asserts it), like whereami.c / creator.c in tools/physhm_creator.
 
@@ -72,12 +79,41 @@ static void vc_end(VcCtx *c)
     c->n = 0;
 }
 static int vc_eq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
-/* a title id the launch service may be asked about: four capital letters and five digits, nothing else */
+/* a title id the launch service may be asked about: CUSA and five digits, nothing else */
 static int vc_title_ok(const char *t)
 {
-    for (int i = 0; i < 4; i++) if (t[i] < 'A' || t[i] > 'Z') return 0;
+    if (t[0] != 'C' || t[1] != 'U' || t[2] != 'S' || t[3] != 'A') return 0;
     for (int i = 4; i < 9; i++) if (t[i] < '0' || t[i] > '9') return 0;
     return t[9] == 0;
+}
+/* exactly eight lower-case hex digits (a request number, an app id); the value goes to *out */
+static int vc_hex8(const char *t, uint32_t *out)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        char ch = t[i];
+        int d = (ch >= '0' && ch <= '9') ? ch - '0' : (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10 : -1;
+        if (d < 0) return 0;
+        v = (v << 4) | (uint32_t)d;
+    }
+    if (t[8] != 0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* the kernel's module info (syscall 593, the block sceKernelGetModuleInfo fills): where the library is mapped */
+typedef struct { const unsigned char *addr; uint32_t size; int32_t prot; } VcSeg;
+typedef struct { uint64_t size; char name[256]; VcSeg seg[4]; uint32_t nseg; unsigned char fp[20]; } VcModInfo;
+_Static_assert(sizeof(VcModInfo) == 0x160, "module info block");
+/* 1 when [p, p+len) lies inside one readable and executable segment of the module */
+static int vc_in_seg(const VcModInfo *mi, const unsigned char *p, uint64_t len)
+{
+    for (uint32_t i = 0; i < mi->nseg && i < 4; i++) {
+        const VcSeg *s = &mi->seg[i];
+        if ((s->prot & 5) != 5 || !s->addr || s->size < len) continue;
+        if (p >= s->addr && (uint64_t)(p - s->addr) <= (uint64_t)s->size - len) return 1;
+    }
+    return 0;
 }
 
 /* SceLncService takes a 24-byte packed parameter block (the launcher's working call, launcher/src/main.c) */
@@ -108,7 +144,9 @@ static int vc_main(void)
     VcCtx *c = &cx;
     int e = 0;
     char cmd[96];
-    char *verb = cmd, *title = cmd, *uids = cmd;
+    char *tok[4];
+    const char *req = "-", *verb = "", *title = "", *arg = "";
+    int nt = 1, bad = 0;
     int64_t n = 0;
 
     c->fd = VC_SYS(5, VC_LOG, 0x601, 0666, 0, 0, 0, &e);   /* O_WRONLY|O_CREAT|O_TRUNC */
@@ -124,46 +162,65 @@ static int vc_main(void)
         else { vc_s(c, "path unavailable"); vc_end(c); }
     }
 
-    /* the command: read once, then cut into verb, title, user id */
+    /* the command: read once, removed at once (a command is never executed twice), then the WHOLE line is checked:
+       printable fields divided by single spaces, at most four, nothing after the line end */
     {
         int64_t fd = VC_SYS(5, VC_CMD, 0, 0, 0, 0, 0, &e);   /* O_RDONLY */
         if (fd >= 0) {
             n = VC_SYS(3, fd, cmd, sizeof(cmd) - 1, 0, 0, 0, &e);
             VC_SYS(6, fd, 0, 0, 0, 0, 0, &e);
+            VC_SYS(10, VC_CMD, 0, 0, 0, 0, 0, &e);            /* unlink: our own file in /data/bb_probe */
         }
         if (n < 0) n = 0;
+        if (n >= (int64_t)sizeof(cmd) - 1) bad = 1;           /* longer than any command: not ours */
         cmd[n] = 0;
-        int field = 0;
-        for (int64_t i = 0; i < n; i++) {
+        tok[0] = cmd; tok[1] = tok[2] = tok[3] = cmd + n;
+        int64_t i = 0;
+        for (; i < n; i++) {
             char ch = cmd[i];
-            if (ch == '\r' || ch == '\n') { cmd[i] = 0; break; }
+            if (ch == '\n' || (ch == '\r' && i + 1 < n && cmd[i + 1] == '\n')) break;
             if (ch == ' ') {
                 cmd[i] = 0;
-                field++;
-                if (field == 1) title = cmd + i + 1;
-                else if (field == 2) uids = cmd + i + 1;
-            }
+                if (nt < 4) tok[nt] = cmd + i + 1;
+                nt++;
+            } else if (ch < 0x21 || ch > 0x7e) bad = 1;
         }
-        if (field < 1) title = cmd + n;
-        if (field < 2) uids = cmd + n;
+        if (i < n) {
+            int64_t after = i + (cmd[i] == '\r' ? 2 : 1);
+            cmd[i] = 0;
+            if (after != n) bad = 1;
+        }
+        if (nt > 4) bad = 1;
+        for (int k = 0; k < nt && k < 4; k++) if (!*tok[k]) bad = 1;
     }
-    int is_probe = vc_eq(verb, "probe"), is_appid = vc_eq(verb, "appid"), is_kill = vc_eq(verb, "kill");
-    int is_launch = vc_eq(verb, "launch");
-    vc_s(c, "command '"); vc_s(c, verb); vc_s(c, "' title '"); vc_s(c, title); vc_s(c, "'"); vc_end(c);
-    if (!is_probe && !is_appid && !is_kill && !is_launch) {
-        vc_s(c, "RESULT VCTL-REFUSED unknown command, nothing called"); vc_end(c);
+    uint32_t reqv = 0, want_id = 0;
+    if (!bad && vc_hex8(tok[0], &reqv)) req = tok[0]; else bad = 1;
+    if (!bad && nt >= 2) verb = tok[1];
+    if (!bad && nt >= 3) title = tok[2];
+    if (!bad && nt >= 4) arg = tok[3];
+    vc_s(c, "req "); vc_s(c, req); vc_s(c, " command '"); vc_s(c, verb); vc_s(c, "' title '"); vc_s(c, title); vc_s(c, "'");
+    vc_end(c);
+    int is_probe = vc_eq(verb, "probe") && nt == 2, is_appid = vc_eq(verb, "appid") && nt == 3;
+    int is_kill = vc_eq(verb, "kill") && nt == 4, is_launch = vc_eq(verb, "launch") && nt == 4;
+    if (bad || (!is_probe && !is_appid && !is_kill && !is_launch)) {
+        vc_s(c, "RESULT VCTL-REFUSED not a whole known command, nothing called"); vc_end(c);
         goto done;
     }
     if (!is_probe && !vc_title_ok(title)) {
         vc_s(c, "RESULT VCTL-REFUSED bad title id, nothing called"); vc_end(c);
         goto done;
     }
+    if (is_kill && (!vc_hex8(arg, &want_id) || (int32_t)want_id <= 0)) {
+        vc_s(c, "RESULT VCTL-REFUSED kill needs the app id of the run's own launch, nothing called"); vc_end(c);
+        goto done;
+    }
     int32_t uid = 0;
     if (is_launch) {
         int64_t v = 0;
         int digits = 0;
-        for (const char *p = uids; *p >= '0' && *p <= '9' && digits < 10; p++, digits++) v = v * 10 + (*p - '0');
-        if (!digits || v <= 0 || v > 0x7fffffffLL) {
+        const char *p = arg;
+        for (; *p >= '0' && *p <= '9' && digits < 10; p++, digits++) v = v * 10 + (*p - '0');
+        if (!digits || *p || v <= 0 || v > 0x7fffffffLL) {
             vc_s(c, "RESULT VCTL-REFUSED launch needs a user id, nothing called"); vc_end(c);
             goto done;
         }
@@ -199,9 +256,18 @@ static int vc_main(void)
     /* The launch utility's initializer is not exported, and without it the service answers 0x80940001 (the second
        console step). The launcher (launcher/src/main.c, do_launch_game) finds it the same way on this firmware and
        calls it at every launch: sceSystemServiceLaunchApp makes a near call to sceLncUtilLaunchApp, and
-       sceLncUtilInitialize sits 0x20 bytes before that. Every byte pattern is checked; no match, no call. */
+       sceLncUtilInitialize sits 0x20 bytes before that. Every byte pattern is checked; no match, no call.
+       Nothing is read on trust: the kernel says where the library's code is mapped, and every byte looked at (the
+       exported function's first 0x60 bytes, the call target and the 0x20 bytes before it) must lie inside that
+       code. No module info, or an address outside it: no search, the functions stay unknown. */
     int derived = 0;
-    if (p_sl && (!p_launch || !p_init)) {
+    VcModInfo mi;
+    mi.size = sizeof(mi);
+    mi.nseg = 0;
+    int64_t rm = VC_SYS(593, handle, &mi, 0, 0, 0, 0, &e);
+    int mapped = rm == 0 && mi.nseg >= 1 && mi.nseg <= 4;
+    vc_s(c, "module info -> "); vc_d(c, rm); vc_s(c, " segments "); vc_d(c, mapped ? (int64_t)mi.nseg : 0); vc_end(c);
+    if (p_sl && (!p_launch || !p_init) && mapped && vc_in_seg(&mi, (const unsigned char *)p_sl, 0x60)) {
         const unsigned char *code = (const unsigned char *)p_sl;
         for (int off = 0x28; off <= 0x58; off++) {
             if (code[off] != 0xE8) continue;
@@ -209,6 +275,7 @@ static int vc_main(void)
                                     ((uint32_t)code[off + 4] << 24));
             if (rel <= 0x800 || rel >= 0x3000) continue;
             const unsigned char *cand = code + off + 5 + rel;
+            if (!vc_in_seg(&mi, cand - 0x20, 0x20 + 3)) continue;
             if (cand[0] != 0x48 || cand[1] != 0x89 || cand[2] != 0xD1) continue;
             if (!p_launch) p_launch = (void *)(uintptr_t)cand;
             const unsigned char *ic = cand - 0x20;
@@ -230,6 +297,10 @@ static int vc_main(void)
     if (p_init) {
         int ir = ((VcInitFn)p_init)();
         vc_s(c, "sceLncUtilInitialize -> "); vc_x(c, (uint32_t)ir); vc_end(c);
+        if (ir != 0) {
+            vc_s(c, "RESULT VCTL-INIT-REFUSED the launch service client did not start, nothing else called"); vc_end(c);
+            goto done;
+        }
     }
     if (is_appid || is_kill) {
         if (!p_appid && !p_big) { vc_s(c, "RESULT VCTL-NOSYM app id function, nothing called"); vc_end(c); goto done; }
@@ -239,6 +310,10 @@ static int vc_main(void)
         vc_x(c, (uint32_t)id); vc_end(c);
         if (is_appid) { vc_s(c, "RESULT VCTL-APPID "); vc_x(c, (uint32_t)id); vc_end(c); goto done; }
         if (id <= 0) { vc_s(c, "RESULT VCTL-NOTRUNNING the title has no running app, nothing closed"); vc_end(c); goto done; }
+        if ((uint32_t)id != want_id) {
+            vc_s(c, "RESULT VCTL-KILL-REFUSED the running app is not the one this run started, nothing closed"); vc_end(c);
+            goto done;
+        }
         if (!p_kill && !p_sk) { vc_s(c, "RESULT VCTL-NOSYM kill function, nothing called"); vc_end(c); goto done; }
         int kr;
         if (p_kill) { kr = ((VcKillFn)p_kill)(id); vc_s(c, "sceLncUtilKillApp -> "); }
@@ -256,9 +331,11 @@ static int vc_main(void)
         if (p_launch) { lr = ((VcLaunchFn)p_launch)(title, 0, &p); vc_s(c, "sceLncUtilLaunchApp -> "); }
         else { lr = ((VcLaunchFn)p_sl)(title, 0, &p); vc_s(c, "sceSystemServiceLaunchApp -> "); }
         vc_x(c, (uint32_t)lr); vc_end(c);
-        vc_s(c, lr >= 0 ? "RESULT VCTL-LAUNCHED" : "RESULT VCTL-LAUNCH-REFUSED"); vc_end(c);
+        /* a started app answers with its app id: the run keeps it and gives it back to kill */
+        vc_s(c, lr > 0 ? "RESULT VCTL-LAUNCHED " : "RESULT VCTL-LAUNCH-REFUSED "); vc_x(c, (uint32_t)lr); vc_end(c);
     }
 done:
+    vc_s(c, "END "); vc_s(c, req); vc_end(c);
     if (c->fd >= 0) VC_SYS(6, c->fd, 0, 0, 0, 0, 0, &e);
     return 0;
 }
