@@ -56,11 +56,17 @@ int main(int argc, char **argv)
     CHECK(pack_head_other_version(b_old, strlen(b_old), "") == 0);
     CHECK(pack_head_other_version(b_me, 60, me) == 0);                               /* head cut before the word */
     /* files */
-    put(d, "boot-CUSA00001.txt", b_me);   put(d, "trace-CUSA00001.txt", t_me);  put(d, "crash-CUSA00001.txt", "=== CRASH x\n");
+    put(d, "boot-CUSA00001.txt", b_me);   put(d, "trace-CUSA00001.txt", t_me);
+    put(d, "crash-CUSA00001.txt", "\n=== CRASH SIGSEGV (sig=11 code=1) at 3.2s | flips=0 ===\n  BUILD: version=2.37-beta16 engine=classic\n  FAULT_ADDR: x\n");
     put(d, "trace-CUSA00001.prev.txt", t_old);                                       /* the run before, by 2.36 */
-    put(d, "boot-CUSA00002.txt", b_old);  put(d, "trace-CUSA00002.txt", t_old); put(d, "crash-CUSA00002.txt", "=== CRASH y\n");
+    put(d, "boot-CUSA00002.txt", b_old);  put(d, "trace-CUSA00002.txt", t_old);
+    /* MY crash of the title; its boot file was rewritten later by a run of 2.36 */
+    put(d, "crash-CUSA00002.txt", "\n=== CRASH SIGBUS (sig=10 code=3) at 3.0s ===\n  BUILD: version=2.37-beta16 engine=classic\n");
     put(d, "scan-CUSA00002.txt", "scan\n"); put(d, "gvw-CUSA00002.txt", "gvw\n");
-    put(d, "crash-CUSA00004.txt", "=== CRASH z\n");                                  /* no boot file: unknown, kept */
+    put(d, "crash-CUSA00004.txt", "\n=== CRASH SIGSEGV (sig=11 code=1) at 9.0s ===\n  FAULT_ADDR: z\n");   /* no BUILD line: older than the line */
+    put(d, "crash-CUSA00005.txt", "\n=== CRASH SIGSEGV (sig=11 code=1) at 9.0s ===\n  BUILD: version=2.36 engine=classic\n");
+    put(d, "boot-CUSA00005.txt", b_me);                                              /* an old crash next to MY boot */
+    put(d, "crash-CUSA00006.txt", "not a crash report\n");                           /* unknown content: kept */
     put(d, "probe.log", "version=2.36 in a file of no title\n");                     /* no title, not boot / trace: kept */
     CHECK(pack_stale_file(d, "boot-CUSA00001.txt", me) == 0);
     CHECK(pack_stale_file(d, "trace-CUSA00001.txt", me) == 0);
@@ -68,14 +74,19 @@ int main(int argc, char **argv)
     CHECK(pack_stale_file(d, "trace-CUSA00001.prev.txt", me) == 1);
     CHECK(pack_stale_file(d, "boot-CUSA00002.txt", me) == 1);
     CHECK(pack_stale_file(d, "trace-CUSA00002.txt", me) == 1);
-    CHECK(pack_stale_file(d, "crash-CUSA00002.txt", me) == 1);
+    CHECK(pack_stale_file(d, "crash-CUSA00002.txt", me) == 0);                       /* judged by its own BUILD line */
     CHECK(pack_stale_file(d, "scan-CUSA00002.txt", me) == 1);
     CHECK(pack_stale_file(d, "gvw-CUSA00002.txt", me) == 1);
-    CHECK(pack_stale_file(d, "crash-CUSA00004.txt", me) == 0);
+    CHECK(pack_stale_file(d, "crash-CUSA00004.txt", me) == 1);
+    CHECK(pack_stale_file(d, "crash-CUSA00005.txt", me) == 1);
+    CHECK(pack_stale_file(d, "crash-CUSA00006.txt", me) == 0);
     CHECK(pack_stale_file(d, "probe.log", me) == 0);
     CHECK(pack_stale_file(d, "missing-CUSA00009.txt", me) == 0);
     /* the old version reads the same folder the other way round */
-    CHECK(pack_stale_file(d, "boot-CUSA00001.txt", "2.36") == 1 && pack_stale_file(d, "crash-CUSA00002.txt", "2.36") == 0);
+    CHECK(pack_stale_file(d, "boot-CUSA00001.txt", "2.36") == 1 && pack_stale_file(d, "crash-CUSA00002.txt", "2.36") == 1);
+    CHECK(pack_stale_file(d, "crash-CUSA00005.txt", "2.36") == 0);
+    /* a value cut by the end of what was read is unknown, not 'another version' */
+    CHECK(pack_head_other_version("x version=2.37-beta1", 20, me) == 0);
     printf("pack versions: OK\n");
     return 0;
 }

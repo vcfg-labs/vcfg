@@ -1072,7 +1072,9 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
 // of DirectMemory free, ours 0, 'arena shave #1 (tail-only chunk)' at 69.362 s, SIGSEGV at 69.369 s).
 static int shave_plugin_took_dm(size_t already_shaved)
 {
-    return g_pre_mem || g_pre_work || g_mbuf_state == 1 || (g_pbuf && g_pbuf_phys >= 0) || already_shaved > 0;
+    // g_pre_work also points at netpool / FlexibleMemory blocks (phys -1): only a DirectMemory block counts
+    return g_pre_mem || (g_pre_work && g_pre_work_phys >= 0) || g_mbuf_state == 1 || (g_pbuf && g_pbuf_phys >= 0) ||
+           already_shaved > 0;
 }
 
 static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int boot_phase, int is_desc_probe)
@@ -1207,13 +1209,23 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                 // remain outside our scanout buffers, and not an intermediate step of a descending-size probe loop:
                 // synthesize a tail-only shave entry backed by FlexibleMemory on MapDirectMemory/BatchMap while keeping
                 // scanout buffers intact.
-                long base_syn = (g_pre_mem && g_pre_mem_phys > 0)
-                    ? g_pre_mem_phys
-                    : (long)(sceKernelGetDirectMemorySize() - 0x2000000u);
+                // The made-up address lies ABOVE the DirectMemory pool, where the kernel never hands out a block: an
+                // address inside the pool can be one the game already holds or gets later, and then Map / Release /
+                // BatchMap of the game's REAL block are taken for the synthetic one. CUSA04437, open beta 14: the game
+                // held a real 2 MiB block at 0x11e000000 since 1.988 s, the synthetic 8 MiB got the same address at
+                // 69.362 s (pool size - 32 MiB), the game released its real block and the hook unmapped the synthetic
+                // mapping it was writing to (review of 2026-11-18, finding A1). Before: g_pre_mem_phys, else size - 32 MiB.
+                // Kept: a chunk that lies wholly inside the display block the plugin HOLDS keeps that block's address
+                // (the kernel cannot give it to the game while it is held; the recorded audio_fix boots of the
+                // CUSA04529 family place their chunk there). Not closed: that block given back later while such a
+                // chunk lives.
                 size_t cur_off = (g_syn_phys_cursor > already_shaved) ? g_syn_phys_cursor : already_shaved;
                 if (eff_align > 0x4000u && (eff_align & (eff_align - 1u)) == 0) {
                     cur_off = (cur_off + eff_align - 1u) & ~(eff_align - 1u);
                 }
+                long base_syn = (g_pre_mem && g_pre_mem_phys > 0 && cur_off + len <= g_pre_size)
+                    ? g_pre_mem_phys
+                    : (long)((sceKernelGetDirectMemorySize() + 0x1FFFFFu) & ~(size_t)0x1FFFFFu);
                 long syn_phys = base_syn + (long)cur_off;
                 g_syn_phys_cursor = cur_off + len;
                 if (phys) *phys = syn_phys;

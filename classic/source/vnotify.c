@@ -157,7 +157,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         // (scanout-<title>.early written). The player can act on it; "native, scanning vectors" told him nothing and
         // nobody in open beta 14 started such a title a second time (4 titles, 2026-11-18).
         if (s && strstr(s, "RESTART")) {
-            snprintf(t, sizeof(t), "VCFG: low memory - restart the game to enable FG");
+            snprintf(t, sizeof(t), "VCFG: low memory - restart the game to retry FG");
         } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
                   strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET")) && a > 0u) {
             snprintf(t, sizeof(t), "VCFG: low memory (-%u.%u MB) - native, scanning vectors", a / 10u, a % 10u);

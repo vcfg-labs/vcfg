@@ -6050,14 +6050,19 @@ static void ladder_finish_frame120(uint32_t handle)
             step = 5;
             tag = "scan_only";
             if (g_cv_fail_short > 0u) {
-                int learned = (g_ss_refused == 1);   // scanout-<title>.early written: the next start reserves the display memory
+                // The player is told to restart only when the next start will really TRY the early display reserve: the
+                // memo is on the disk (a failed write leaves none, though g_ss_refused is 1) and the profile lets
+                // plugin_load take it (ss_want: not shave_mode 2, not 1 with reg_mode 2). It is a try, not a promise:
+                // the reserved start can be refused again (review 2026-11-18, A3), so the text says "retry".
+                int learned = (g_ss_refused == 1) && ss_memo_read() &&
+                              ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0);
                 char cfr[80];
                 snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
                 snprintf(why_buf, sizeof(why_buf),
                          "FG impossible (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only%s",
                          cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
                          g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt,
-                         learned ? "; the player is told to restart the game" : "");
+                         learned ? "; the player is told a restart retries FG" : "");
                 vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
