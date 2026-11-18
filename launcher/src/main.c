@@ -542,7 +542,8 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
     if (TAG("scan_only") && strstr(line, "LOWMEM")) {
         // the plugin says in this very line whether a second start will try again (classic/source/main.c ladder:
         // "...; the player is told a restart retries FG" - the memo is on the disk and the reserve is allowed)
-        int retry = strstr(line, "restart retries FG") != NULL;
+        // (the first wording, "is told to restart the game", was written by test builds of 2026-11-18 only)
+        int retry = strstr(line, "restart retries FG") != NULL || strstr(line, "told to restart the game") != NULL;
         d->diag_kind = DIAG_INERT;
         if (retry) {
             snprintf(d->diag_cause, sizeof(d->diag_cause), "NOT ENOUGH DISPLAY MEMORY ON THE FIRST START");
@@ -1167,9 +1168,15 @@ static void load_settings(App *a)
     a->turned_off = file_exists(CFGDIR "/vcfg_off");
     if (a->turned_off) snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
 }
+// SLIM (owner, 2026-11-18; second review, B): the five options the app no longer offers are written as off, whatever
+// an old vcfg_launcher.ini / config file brought in - CROSS on Defaults, the advisor's R2 and a plain overlay change
+// all save the whole profile, and the bundled new-engine plugin reads preset / sharp / enhance from that file itself.
+static void settings_slim(Settings *s) { s->preset = 0; s->sharp = 0; s->enhance = 0; s->b30 = 0; s->shq = 0; }
 static void save_settings(App *a)
 {
     char buf[768], path[96];
+    settings_slim(&a->defaults);
+    for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s);
     if (file_exists(CFGDIR "/vcfg_off")) {
         a->turned_off = 1;
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");

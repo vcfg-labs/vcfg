@@ -58,6 +58,26 @@ def main() -> int:
     for f in ("preset", "sharpness", "upscale", "below30", "shallow_queue"):
         for m in re.finditer(r"g_cfg\.%s\s*=(?!=)\s*([^;]+);" % f, MAIN):
             assert m.group(1).strip() == "0", f"g_cfg.{f} is written past cfg_slim: {m.group(0)}"
+    # second review (2026-11-18), B: the ways the five values still reached running code
+    assert re.search(r"g_boot_preset\s*=\s*0;", MAIN) and not re.search(r"g_boot_preset\s*=\s*c\.preset", MAIN), \
+        "the early preset (shave14's two-generated-frames reserve) is Quality whatever the file says"
+    adj = MAIN[MAIN.index("menu_adjust_row(&g_menu_edit, row, dir);"):]
+    assert adj.index("cfg_slim(&e); g_menu_edit = e;") < adj.index("cfg_apply_live(&g_menu_edit, NULL);"), \
+        "the in-game menu shows the value that is applied"
+    new_engine = (ROOT / "plugin" / "source" / "a20_copy_impl.h").read_text(encoding="utf-8")
+    parse = func(new_engine, "static void a21_parse_key(const char *line,int *enabled)")
+    for key, var in (("preset", "a21_preset = 0"), ("sharp", "a21_sharp=0u"), ("enhance", "a21_enhance=0u")):
+        assert re.search(r'sscanf\(line,"%s=%%d",&v\)==1\) %s;' % (key, re.escape(var)), parse), \
+            f"the bundled new-engine plugin fixes {key} off when it reads vcfg.ini"
+    menu = func(new_engine, "static void a21_menu_adjust(unsigned row,int dir,int cross)")
+    assert "row==1 || row==2 || row==3" in menu and "a21_preset = (a21_preset" not in menu, \
+        "the new engine's menu cannot change Mode / Sharpness / Enhance"
+    assert not re.search(r"a21_(sharp|enhance|preset)\s*=\s*(?![0=\s])\S", new_engine), \
+        "no other write of the new engine's three options"
+    launcher = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
+    save = func(launcher, "static void save_settings(App *a)")
+    assert save.index("settings_slim(&a->defaults);") < save.index("write_all(") and "settings_slim(&a->games[i].s)" in save, \
+        "the app writes the five options as off before anything is saved"
     init = re.search(r"static volatile fg_config_t g_cfg = \{ 1, 8, 0, 0 /\* SLIM: no sharpening \*/, 0,", MAIN)
     assert init, "the built-in config starts with sharpness 0 and Enhance 0"
     out = ROOT / "build" / "tests"
