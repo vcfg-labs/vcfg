@@ -4742,7 +4742,15 @@ static size_t prof_state_line(char *h, size_t cap, const char *kind)
 }
 static size_t evp_state_line(char *out, size_t cap) { return prof_state_line(out, cap, "SNAP state"); }
 
+#ifndef VCFG_DEV_REMOTE
+#define VCFG_DEV_REMOTE 0
+#endif
+#if VCFG_DEV_REMOTE
 static void remote_io_tick(uint64_t now);
+#define REM_IO_TICK(now) remote_io_tick(now)
+#else
+#define REM_IO_TICK(now) ((void)0)
+#endif
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -4772,7 +4780,7 @@ static void *io_thread(void *arg)
         bench_io_tick();
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         opt_status_tick(sceKernelGetProcessTime());
-        remote_io_tick(sceKernelGetProcessTime());   // automated runs: LOG_DIR/remote.txt (rec / stop / play / quit)
+        REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
@@ -7934,109 +7942,237 @@ typedef struct {
 } __attribute__((packed)) PadDataRaw;
 _Static_assert(sizeof(PadDataRaw) == 0x78, "PadDataRaw size must equal ScePadData (0x78)");
 
-// ---- remote control for automated runs: off unless the PC drops LOG_DIR/remote.txt (dev builds) ----
-// One word in the file; the file is removed when it is read:
-//   rec   record the pad (state changes, time since the command) until 'stop' -> LOG_DIR/route-<TITLE>.bin
+// ---- remote control for automated runs: DEV BUILDS ONLY (classic/build.ps1 -DevRemote, VCFG_DEV_REMOTE=1) ----
+// A public build has none of this: no poll of a command file, no route buffer, no pad replacement (review of
+// 2026-11-18, finding 5). In a dev build the PC drops LOG_DIR/remote.txt with '<word> <TITLE>'; the file is removed
+// when it is read, a command for another title is not obeyed, and a file that was already there when the game
+// started is removed unread (it was meant for an earlier run):
+//   rec   record the pad (every change, time since the command) until 'stop' -> LOG_DIR/route-<TITLE>.bin
 //   stop  end the recording (writes the file) or the replay
 //   play  replay LOG_DIR/route-<TITLE>.bin: the game reads the recorded pad instead of the real one until the
-//         route ends, then the real pad again
+//         recorded length has passed, then the real pad again
 //   quit  close the game (to the home screen)
-// The buffer is static (256 KB): no allocation in a game process.
+// Ownership (finding 6): the pad threads only touch the route between rem_enter / rem_leave; the IO thread changes
+// the mode first and then waits until nobody is inside, so a route is saved or loaded only while it cannot change.
+// One recorder at a time (g_rem_wr), one controller per session (the first handle that reads after the command).
+#ifndef VCFG_DEV_REMOTE
+#define VCFG_DEV_REMOTE 0
+#endif
+#if VCFG_DEV_REMOTE
 typedef struct { uint32_t t_ms, buttons; uint8_t lx, ly, rx, ry, l2, r2, pad[2]; } RemEv;
+typedef struct { uint32_t magic, n, dur_ms, flags; char title[16]; } RemHdr;   // flags: 1 the buffer filled up, 2 too long
 _Static_assert(sizeof(RemEv) == 16, "RemEv is 16 bytes on disk");
+_Static_assert(sizeof(RemHdr) == 32, "RemHdr is 32 bytes on disk");
 #define REM_MAX 16384u
-#define REM_MAGIC 0x31444150u   /* 'PAD1' */
+#define REM_MAGIC 0x32444150u            /* 'PAD2': with the length of the session, the title and the end reason */
+#define REM_MAX_MS (2u * 60u * 60u * 1000u)   /* a route is at most two hours: the times stay far from 32 bits */
+#define REM_ANY (-0x7fffffff)            /* no controller chosen yet: the first hooked read takes the session */
+#define REM_POLL (-0x7ffffffe)           /* the plugin's own poll thread is the source (the game's reads are not hooked) */
 static RemEv g_rem_ev[REM_MAX];
 static volatile uint32_t g_rem_n, g_rem_mode;   // mode: 0 idle, 1 recording, 2 playing, 3 the route has ended
+static volatile uint32_t g_rem_in, g_rem_wr, g_rem_dur, g_rem_full, g_rem_pos, g_rem_hook_reads;
+static volatile int32_t g_rem_handle = REM_ANY;
 static volatile uint64_t g_rem_t0;
-static uint32_t g_rem_pos;                      // pad thread only
-static uint64_t g_rem_poll_t;                   // IO thread only
-int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
 
 static int rem_far(uint8_t a, uint8_t b) { return (a > b ? a - b : b - a) >= 4; }
-static void remote_pad(PadDataRaw *pkts, int count)   // the game's pad thread
+// the mode this pad read works in (1 or 2), or 0: then the read is not inside and must not touch the route
+static uint32_t rem_enter(void)
 {
-    uint32_t mode = __atomic_load_n(&g_rem_mode, __ATOMIC_ACQUIRE);
-    if (mode != 1u && mode != 2u) return;
+    __atomic_add_fetch(&g_rem_in, 1u, __ATOMIC_SEQ_CST);
+    uint32_t m = __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST);
+    if (m == 1u || m == 2u) return m;
+    __atomic_sub_fetch(&g_rem_in, 1u, __ATOMIC_SEQ_CST);
+    return 0u;
+}
+static void rem_leave(void) { __atomic_sub_fetch(&g_rem_in, 1u, __ATOMIC_SEQ_CST); }
+static int rem_mine(int32_t handle)
+{
+    int32_t h = __atomic_load_n(&g_rem_handle, __ATOMIC_ACQUIRE);
+    if (h == REM_ANY && handle != REM_POLL) {
+        int32_t any = REM_ANY;
+        __atomic_compare_exchange_n(&g_rem_handle, &any, handle, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        h = __atomic_load_n(&g_rem_handle, __ATOMIC_ACQUIRE);
+    }
+    return h == handle;
+}
+static uint64_t rem_elapsed_ms(void)
+{
     uint64_t now = sceKernelGetProcessTime(), t0 = __atomic_load_n(&g_rem_t0, __ATOMIC_ACQUIRE);
-    uint32_t t_ms = now > t0 ? (uint32_t)((now - t0) / 1000u) : 0u;
-    if (mode == 1u) {
-        const PadDataRaw *p = &pkts[count - 1];
-        uint32_t n = g_rem_n;
-        if (n >= REM_MAX) return;
-        const RemEv *l = n ? &g_rem_ev[n - 1u] : NULL;
-        // every change of the buttons; the sticks and triggers when they moved by 4 or more, at most every 16 ms
-        int ch = !l || l->buttons != p->buttons ||
-                 (t_ms - l->t_ms >= 16u && (rem_far(l->lx, p->lx) || rem_far(l->ly, p->ly) || rem_far(l->rx, p->rx) ||
-                                           rem_far(l->ry, p->ry) || rem_far(l->l2, p->l2) || rem_far(l->r2, p->r2)));
-        if (!ch) return;
-        RemEv *e = &g_rem_ev[n];
-        e->t_ms = t_ms; e->buttons = p->buttons; e->lx = p->lx; e->ly = p->ly; e->rx = p->rx; e->ry = p->ry;
-        e->l2 = p->l2; e->r2 = p->r2; e->pad[0] = e->pad[1] = 0;
-        __atomic_store_n(&g_rem_n, n + 1u, __ATOMIC_RELEASE);
-        return;
+    return now > t0 ? (now - t0) / 1000u : 0u;
+}
+// a route read from a file: 0 when it can be replayed, else the reason (1 header, 2 another title, 3 count,
+// 4 the times go back, 5 the length is shorter than the last event or too long)
+static int rem_route_bad(const RemHdr *h, const RemEv *ev, uint32_t got, const char *title)
+{
+    if (h->magic != REM_MAGIC || !h->n || h->n > REM_MAX) return 1;
+    if (strncmp(h->title, title, sizeof(h->title)) != 0 || h->title[sizeof(h->title) - 1]) return 2;
+    if (got != h->n) return 3;
+    for (uint32_t i = 1; i < got; i++) if (ev[i].t_ms < ev[i - 1u].t_ms) return 4;
+    if (h->dur_ms < ev[got - 1u].t_ms || h->dur_ms > REM_MAX_MS) return 5;
+    return 0;
+}
+// recording: every packet of the read, in order (a press and a release inside one read are two events)
+static void remote_rec(int32_t handle, const PadDataRaw *pkts, int count)
+{
+    if (handle != REM_POLL) __atomic_add_fetch(&g_rem_hook_reads, 1u, __ATOMIC_RELAXED);
+    uint32_t m = rem_enter();
+    if (!m) return;
+    if (m == 1u && rem_mine(handle) && !__atomic_exchange_n(&g_rem_wr, 1u, __ATOMIC_SEQ_CST)) {
+        uint64_t el = rem_elapsed_ms();
+        if (el > REM_MAX_MS) __atomic_or_fetch(&g_rem_full, 2u, __ATOMIC_RELEASE);
+        else for (int i = 0; i < count; i++) {
+            const PadDataRaw *p = &pkts[i];
+            uint32_t n = g_rem_n, t_ms = (uint32_t)el;
+            if (n >= REM_MAX) { __atomic_or_fetch(&g_rem_full, 1u, __ATOMIC_RELEASE); break; }
+            const RemEv *l = n ? &g_rem_ev[n - 1u] : NULL;
+            // every change of the buttons; the sticks and triggers when they moved by 4 or more, at most every 16 ms
+            int ch = !l || l->buttons != p->buttons ||
+                     (t_ms - l->t_ms >= 16u && (rem_far(l->lx, p->lx) || rem_far(l->ly, p->ly) || rem_far(l->rx, p->rx) ||
+                                               rem_far(l->ry, p->ry) || rem_far(l->l2, p->l2) || rem_far(l->r2, p->r2)));
+            if (!ch) continue;
+            RemEv *e = &g_rem_ev[n];
+            e->t_ms = t_ms; e->buttons = p->buttons; e->lx = p->lx; e->ly = p->ly; e->rx = p->rx; e->ry = p->ry;
+            e->l2 = p->l2; e->r2 = p->r2; e->pad[0] = e->pad[1] = 0;
+            __atomic_store_n(&g_rem_n, n + 1u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_rem_wr, 0u, __ATOMIC_SEQ_CST);
     }
-    uint32_t n = g_rem_n;
-    while (g_rem_pos + 1u < n && g_rem_ev[g_rem_pos + 1u].t_ms <= t_ms) g_rem_pos++;
-    if (!n || (g_rem_pos + 1u >= n && t_ms > g_rem_ev[n - 1u].t_ms + 500u)) {
-        __atomic_store_n(&g_rem_mode, 3u, __ATOMIC_RELEASE);   // the route has ended: the real pad from this read on
-        return;
+    rem_leave();
+}
+// replay: the route is only read here. Each packet moves on through the events that are due, but stops at every
+// change of the buttons, so a short press is seen by the game in at least one packet.
+static void remote_play(int32_t handle, PadDataRaw *pkts, int count)
+{
+    uint32_t m = rem_enter();
+    if (!m) return;
+    if (m == 2u && rem_mine(handle)) {
+        uint64_t el = rem_elapsed_ms();
+        uint32_t n = g_rem_n, pos = __atomic_load_n(&g_rem_pos, __ATOMIC_ACQUIRE);
+        if (!n || pos >= n || el >= g_rem_dur) {
+            uint32_t two = 2u;   // the recorded length has passed: the real pad from this read on
+            __atomic_compare_exchange_n(&g_rem_mode, &two, 3u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        } else {
+            for (int i = 0; i < count; i++) {
+                uint32_t held = g_rem_ev[pos].buttons;
+                while (pos + 1u < n && g_rem_ev[pos + 1u].t_ms <= el) { pos++; if (g_rem_ev[pos].buttons != held) break; }
+                const RemEv *e = &g_rem_ev[pos];
+                pkts[i].buttons = e->buttons; pkts[i].lx = e->lx; pkts[i].ly = e->ly; pkts[i].rx = e->rx; pkts[i].ry = e->ry;
+                pkts[i].l2 = e->l2; pkts[i].r2 = e->r2;
+            }
+            if (pos > __atomic_load_n(&g_rem_pos, __ATOMIC_ACQUIRE)) __atomic_store_n(&g_rem_pos, pos, __ATOMIC_RELEASE);
+        }
     }
-    const RemEv *e = &g_rem_ev[g_rem_pos];
-    for (int i = 0; i < count; i++) {
-        pkts[i].buttons = e->buttons; pkts[i].lx = e->lx; pkts[i].ly = e->ly; pkts[i].rx = e->rx; pkts[i].ry = e->ry;
-        pkts[i].l2 = e->l2; pkts[i].r2 = e->r2;
+    rem_leave();
+}
+/* end remote pad core */
+static uint64_t g_rem_poll_t, g_rem_hook_t;     // IO thread only
+static uint32_t g_rem_seen, g_rem_reads_prev, g_rem_full_said;
+int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
+
+// IO thread: leave the mode and wait until no pad read is inside. 0 = a read is stuck inside (nothing is changed).
+static int rem_quiesce(void)
+{
+    __atomic_store_n(&g_rem_mode, 0u, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 200; i++) {
+        if (!__atomic_load_n(&g_rem_in, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_rem_wr, __ATOMIC_SEQ_CST)) return 1;
+        sceKernelUsleep(1000);
     }
+    return 0;
 }
 static void remote_io_tick(uint64_t now)   // IO thread, twice a second
 {
     if (now - g_rem_poll_t < 500000u) return;
     g_rem_poll_t = now;
-    if (__atomic_load_n(&g_rem_mode, __ATOMIC_ACQUIRE) == 3u) {
-        __atomic_store_n(&g_rem_mode, 0u, __ATOMIC_RELEASE);
-        lg("REMOTE: route played to the end (%u events): the real pad again\n", g_rem_n);
+    uint32_t reads = __atomic_load_n(&g_rem_hook_reads, __ATOMIC_RELAXED);
+    if (reads != g_rem_reads_prev) { g_rem_reads_prev = reads; g_rem_hook_t = now; }
+    int hooked = g_rem_hook_t && now - g_rem_hook_t < 5000000u;   // the game read the pad through our hooks lately
+    if (!g_rem_seen) {
+        g_rem_seen = 1;
+        int stale = sceKernelUnlink(LOG_DIR "/remote.txt") == 0;
+        lg("REMOTE: dev build, remote control on for %s%s\n", g_title_id, stale ? " (a command left from before this start was removed unread)" : "");
+        return;
+    }
+    {
+        uint32_t three = 3u;
+        if (__atomic_compare_exchange_n(&g_rem_mode, &three, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            lg("REMOTE: route played to the end (%u events, %u ms): the real pad again\n", g_rem_n, g_rem_dur);
+    }
+    uint32_t mode = __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST);
+    uint32_t full = __atomic_load_n(&g_rem_full, __ATOMIC_ACQUIRE);
+    if (mode == 1u && full && !g_rem_full_said) {
+        g_rem_full_said = 1;
+        lg("REMOTE: recording CUT SHORT: %s; send stop\n", (full & 1u) ? "the buffer is full" : "longer than two hours");
     }
     FILE *f = fopen(LOG_DIR "/remote.txt", "r");
     if (!f) return;
-    char cmd[16];
+    char cmd[40];
     memset(cmd, 0, sizeof(cmd));
     if (!fgets(cmd, sizeof(cmd), f)) cmd[0] = 0;
     fclose(f);
     sceKernelUnlink(LOG_DIR "/remote.txt");
-    for (char *c = cmd; *c; c++) if (*c == '\r' || *c == '\n' || *c == ' ') { *c = 0; break; }
-    char path[96];
+    char *arg = cmd + strlen(cmd);
+    for (char *c = cmd; *c; c++) {
+        if (*c == '\r' || *c == '\n') { *c = 0; break; }
+        if (*c == ' ' && arg > c) { *c = 0; arg = c + 1; }
+    }
+    if (strcmp(arg, g_title_id) != 0) { lg("REMOTE: '%s' is for '%s', not for this game: not obeyed\n", cmd, arg); return; }
+    char path[96], tmp[104];
     snprintf(path, sizeof(path), LOG_DIR "/route-%s.bin", g_title_id);
-    uint32_t mode = __atomic_load_n(&g_rem_mode, __ATOMIC_ACQUIRE);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     if (!strcmp(cmd, "rec")) {
         if (mode) { lg("REMOTE: rec ignored (busy, mode %u)\n", mode); return; }
+        if (!rem_quiesce()) { lg("REMOTE: rec ignored (a pad read is stuck inside)\n"); return; }
+        g_rem_full_said = 0;
+        __atomic_store_n(&g_rem_full, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_n, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_handle, hooked ? REM_ANY : REM_POLL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_t0, now, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_rem_mode, 1u, __ATOMIC_RELEASE);
-        lg("REMOTE: recording the pad (up to %u events)\n", REM_MAX);
+        __atomic_store_n(&g_rem_mode, 1u, __ATOMIC_SEQ_CST);
+        lg("REMOTE: recording the pad (up to %u events, source: %s)\n", REM_MAX, hooked ? "the game's reads" : "the plugin's poll");
     } else if (!strcmp(cmd, "stop")) {
-        __atomic_store_n(&g_rem_mode, 0u, __ATOMIC_RELEASE);
+        uint64_t el = rem_elapsed_ms();
+        if (!rem_quiesce()) { lg("REMOTE: stop: a pad read is stuck inside, nothing written\n"); return; }
         if (mode == 1u) {
-            sceKernelUsleep(20000);   // a pad read that was already inside remote_pad finishes its event
-            uint32_t n = g_rem_n, hdr[2] = { REM_MAGIC, n };
-            FILE *o = fopen(path, "wb");
-            size_t w = 0;
-            if (o) { w = fwrite(hdr, 4, 2, o); w += fwrite(g_rem_ev, sizeof(RemEv), n, o); fclose(o); }
-            lg("REMOTE: recording stopped: %u events, %u ms -> %s (%s)\n", n, n ? g_rem_ev[n - 1u].t_ms : 0u, path,
-               o && w == 2u + n ? "written" : "WRITE FAILED");
+            // nobody can change the route now: write it whole under another name, then replace the old route
+            RemHdr h;
+            memset(&h, 0, sizeof(h));
+            uint32_t n = g_rem_n;
+            h.magic = REM_MAGIC; h.n = n; h.dur_ms = el > REM_MAX_MS ? REM_MAX_MS : (uint32_t)el;
+            if (n && h.dur_ms < g_rem_ev[n - 1u].t_ms) h.dur_ms = g_rem_ev[n - 1u].t_ms;
+            h.flags = __atomic_load_n(&g_rem_full, __ATOMIC_ACQUIRE);
+            snprintf(h.title, sizeof(h.title), "%s", g_title_id);
+            int ok = 0;
+            FILE *o = n ? fopen(tmp, "wb") : NULL;
+            if (o) {
+                ok = fwrite(&h, sizeof(h), 1, o) == 1 && fwrite(g_rem_ev, sizeof(RemEv), n, o) == n && fflush(o) == 0;
+                if (fclose(o) != 0) ok = 0;
+                if (ok && rename(tmp, path) != 0) ok = 0;
+                if (!ok) sceKernelUnlink(tmp);
+            }
+            lg("REMOTE: recording stopped: %u events, %u ms -> %s (%s%s)\n", n, h.dur_ms, path,
+               ok ? "written" : n ? "WRITE FAILED, the earlier route is kept" : "NOTHING RECORDED, the earlier route is kept",
+               (h.flags & 1u) ? ", CUT SHORT: the buffer filled up" : (h.flags & 2u) ? ", CUT SHORT: two hours" : "");
         } else lg("REMOTE: stop (mode was %u)\n", mode);
     } else if (!strcmp(cmd, "play")) {
         if (mode) { lg("REMOTE: play ignored (busy, mode %u)\n", mode); return; }
+        if (!hooked) { lg("REMOTE: play ignored: the game's pad reads do not pass through the plugin here, a route cannot reach the game\n"); return; }
+        if (!rem_quiesce()) { lg("REMOTE: play ignored (a pad read is stuck inside)\n"); return; }
+        RemHdr h;
+        memset(&h, 0, sizeof(h));
+        uint32_t got = 0;
         FILE *i = fopen(path, "rb");
-        uint32_t hdr[2] = { 0, 0 }, n = 0;
-        if (i && fread(hdr, 4, 2, i) == 2 && hdr[0] == REM_MAGIC && hdr[1] <= REM_MAX)
-            n = (uint32_t)fread(g_rem_ev, sizeof(RemEv), hdr[1], i);
+        if (i && fread(&h, sizeof(h), 1, i) == 1 && h.magic == REM_MAGIC && h.n && h.n <= REM_MAX)
+            got = (uint32_t)fread(g_rem_ev, sizeof(RemEv), h.n, i);
         if (i) fclose(i);
-        if (!n || n != hdr[1]) { lg("REMOTE: play: no usable %s\n", path); return; }
-        g_rem_pos = 0;   // the pad thread reads it only in mode 2, set below
-        __atomic_store_n(&g_rem_n, n, __ATOMIC_RELEASE);
+        int bad = i ? rem_route_bad(&h, g_rem_ev, got, g_title_id) : 1;
+        if (bad) { __atomic_store_n(&g_rem_n, 0u, __ATOMIC_RELEASE); lg("REMOTE: play: no usable %s (reason %d)\n", path, i ? bad : 0); return; }
+        __atomic_store_n(&g_rem_pos, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_n, got, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_dur, h.dur_ms, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_handle, REM_ANY, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_t0, now, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_rem_mode, 2u, __ATOMIC_RELEASE);
-        lg("REMOTE: playing %s: %u events, %u ms\n", path, n, g_rem_ev[n - 1u].t_ms);
+        __atomic_store_n(&g_rem_mode, 2u, __ATOMIC_SEQ_CST);
+        lg("REMOTE: playing %s: %u events, %u ms%s\n", path, got, h.dur_ms, h.flags ? " (the recording was cut short)" : "");
     } else if (!strcmp(cmd, "quit")) {
         lg("REMOTE: quit: closing the game\n");
         lg_drain();
@@ -8044,6 +8180,13 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         sceSystemServiceLoadExec("exit", NULL);
     } else lg("REMOTE: unknown command '%s'\n", cmd);
 }
+#define REM_REC(handle, pkts, count) remote_rec((handle), (pkts), (count))
+#define REM_PLAY(handle, pkts, count) remote_play((handle), (pkts), (count))
+#else
+#define REM_REC(handle, pkts, count) ((void)(handle))
+#define REM_PLAY(handle, pkts, count) ((void)(handle))
+#define REM_POLL 0
+#endif
 
 #define PAD_L3       0x0002u
 #define PAD_R3       0x0004u
@@ -8101,10 +8244,9 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     }
 }
 
-static void pad_menu_step(PadDataRaw *pkts, int count)
+static void pad_menu_real(PadDataRaw *pkts, int count)
 {
     if (!pkts || count < 1) return;
-    remote_pad(pkts, count);   // automated runs: record the pad, or replace it with a recorded route
     PadDataRaw *latest = &pkts[count - 1];
     uint32_t raw_btn = latest->buttons;
     const uint32_t combo = menu_combo_sanitize(g_cfg.menu_combo);   // buttons held together (table only, default L3+R3)
@@ -8215,12 +8357,22 @@ static void pad_menu_step(PadDataRaw *pkts, int count)
     }
 }
 
+// A pad read of the game. Dev builds: the real pad is recorded before the plugin's menu looks at it, and a replayed
+// route replaces it after: the menu always works from the real pad, never from a route.
+static void pad_menu_step(int32_t handle, PadDataRaw *pkts, int count)
+{
+    if (!pkts || count < 1) return;
+    REM_REC(handle, pkts, count);
+    pad_menu_real(pkts, count);
+    REM_PLAY(handle, pkts, count);
+}
+
 int32_t scePadReadState_hook(int32_t handle, void *data)
 {
     int slot = tid_guard_enter(g_in_pad_tid, scePthreadGetthreadid());
     if (slot == -1) return HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
     int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
-    if (r == 0 && data) pad_menu_step((PadDataRaw *)data, 1);
+    if (r == 0 && data) pad_menu_step(handle, (PadDataRaw *)data, 1);
     tid_guard_leave(g_in_pad_tid, slot);
     return r;
 }
@@ -8230,7 +8382,7 @@ int32_t scePadRead_hook(int32_t handle, void *data, int32_t num)
     int slot = tid_guard_enter(g_in_pad_tid, scePthreadGetthreadid());
     if (slot == -1) return HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
     int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
-    if (r > 0 && data) pad_menu_step((PadDataRaw *)data, r > 64 ? 64 : r);
+    if (r > 0 && data) pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
     tid_guard_leave(g_in_pad_tid, slot);
     return r;
 }
@@ -8246,28 +8398,28 @@ static int32_t got_pad_state_wrap(int32_t handle, void *data)
 {
     g_pad_calls[0]++;
     int32_t r = g_orig_pad_state(handle, data);
-    if (r == 0 && data) pad_menu_step((PadDataRaw *)data, 1);
+    if (r == 0 && data) pad_menu_step(handle, (PadDataRaw *)data, 1);
     return r;
 }
 static int32_t got_pad_read_wrap(int32_t handle, void *data, int32_t num)
 {
     g_pad_calls[1]++;
     int32_t r = g_orig_pad_read(handle, data, num);
-    if (r > 0 && data) pad_menu_step((PadDataRaw *)data, r > 64 ? 64 : r);
+    if (r > 0 && data) pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
     return r;
 }
 static int32_t got_pad_state_ext_wrap(int32_t handle, void *data)
 {
     g_pad_calls[2]++;
     int32_t r = g_orig_pad_state_ext(handle, data);
-    if (r == 0 && data) pad_menu_step((PadDataRaw *)data, 1);
+    if (r == 0 && data) pad_menu_step(handle, (PadDataRaw *)data, 1);
     return r;
 }
 static int32_t got_pad_read_ext_wrap(int32_t handle, void *data, int32_t num)
 {
     g_pad_calls[3]++;
     int32_t r = g_orig_pad_read_ext(handle, data, num);
-    if (r > 0 && data) pad_menu_step((PadDataRaw *)data, r > 64 ? 64 : r);
+    if (r > 0 && data) pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
     return r;
 }
 static int pad_got_patch(void)
@@ -8346,7 +8498,7 @@ static void *pad_poll_thread(void *arg)
         PadDataRaw st;
         memset(&st, 0, sizeof(st));
         int32_t r = scePadReadState(handle, (void *)&st);
-        if (r == 0) { errs = 0; pad_menu_step(&st, 1); }
+        if (r == 0) { errs = 0; REM_REC(REM_POLL, &st, 1); pad_menu_real(&st, 1); }
         else if (++errs > 60) { lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r); handle = -1; sceKernelUsleep(1000000); }
     }
     return NULL;

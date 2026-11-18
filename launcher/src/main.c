@@ -1387,39 +1387,91 @@ static int ini_has_ours_in_default(const char *ini)
     }
     return 0;
 }
-// Plugins pushed from the PC (E:/ngfg/deploy/push_plugins.py): the PC writes CFGDIR/dev_plugins with 'epoch=<unix
-// time of the push>'. While that time is later than the build time of this package, the plugin files on the console
-// are the newer ones: the app keeps them instead of copying its own over them at every start. A package built after
-// the push is newer: its start removes the marker and installs its own plugins. Cross on 04 PLUGIN (install) removes
-// the marker too.
+// Plugins pushed from the PC (E:/ngfg/deploy/push_plugins.py). The push writes CFGDIR/dev_plugins:
+//   for_build=<the build number this package wrote to CFGDIR/launcher_build>
+//   <file>=<size>:<FNV-1a 64 of the file, 16 hex digits>      one line per plugin file
+// It is the owner's choice of a plugin set over THIS package: no clocks of two machines are compared. A package with
+// another build number removes the marker and installs its own plugins; Cross on 04 PLUGIN (install) does too.
+// The set is kept only while every file on the console matches its line: a damaged or half-pushed set is replaced
+// by the package's complete one.
 #ifndef VCFG_BUILD_EPOCH
 #define VCFG_BUILD_EPOCH 0
 #endif
 #define DEVFILE CFGDIR "/dev_plugins"
-static int dev_plugins_newer(void)
+#define BUILDFILE CFGDIR "/launcher_build"
+/* dev manifest core */
+static unsigned long long dev_fnv64(const unsigned char *d, size_t n)
+{
+    unsigned long long h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) { h ^= d[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+// the manifest's value for 'key=' at the start of a line, or NULL
+static const char *dev_line(const char *m, const char *key)
+{
+    size_t k = strlen(key);
+    for (const char *p = m; p && *p; ) {
+        if (!strncmp(p, key, k) && p[k] == '=') return p + k + 1;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return NULL;
+}
+// 1 when the manifest names this build and the file's size and hash are the ones written for it
+static int dev_file_ok(const char *m, const char *name, const unsigned char *d, size_t n)
+{
+    const char *v = dev_line(m, name);
+    if (!v || !d) return 0;
+    char *end = NULL;
+    unsigned long long size = strtoull(v, &end, 10);
+    if (end == v || *end != ':' || size != (unsigned long long)n) return 0;
+    const char *hx = end + 1;
+    unsigned long long h = strtoull(hx, &end, 16);
+    if (end - hx != 16 || (*end != '\n' && *end != '\r' && *end != 0)) return 0;
+    return h == dev_fnv64(d, n);
+}
+static int dev_for_build(const char *m, long long build)
+{
+    const char *v = dev_line(m, "for_build");
+    return v && build > 0 && atoll(v) == build;
+}
+/* end dev manifest core */
+// 0: no pushed set (or one for another package: the marker is removed); 1: a pushed set, every file matches;
+// -1: the marker is for this package, but a file is missing or is not the pushed one
+static int dev_plugins_state(void)
 {
     size_t n; unsigned char *m = read_all(DEVFILE, &n);
     if (!m) return 0;
-    const char *e = strstr((const char *)m, "epoch=");
-    long long t = e ? atoll(e + 6) : 0;
+    unsigned char *z = realloc(m, n + 1);
+    if (!z) { free(m); return 0; }
+    m = z; m[n] = 0;
+    if (!dev_for_build((const char *)m, (long long)VCFG_BUILD_EPOCH)) { free(m); remove(DEVFILE); return 0; }
+    int st = 1;
+    for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
+        char dst[96]; size_t fn;
+        snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
+        unsigned char *b = read_all(dst, &fn);
+        if (!dev_file_ok((const char *)m, k_files[i], b, fn)) st = -1;
+        free(b);
+    }
     free(m);
-    if (t > (long long)VCFG_BUILD_EPOCH) return 1;
-    remove(DEVFILE);   // pushed before this package was built: the package is newer
-    return 0;
+    return st;
 }
+// 0 nothing installed, 1 in place, 2 the package's files must be installed, 3 a valid pushed set whose plugins.ini
+// lines are wrong (the mapping is repaired, the pushed files stay)
 static int plugin_state(void)
 {
-    int st = 1, dev = dev_plugins_newer();
+    int st = 1, dev = dev_plugins_state();
     for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
         char src[96], dst[96]; size_t n1, n2;
         snprintf(src, sizeof(src), "/app0/plugins/%s", k_files[i]); snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
         unsigned char *a = read_all(src, &n1), *b = read_all(dst, &n2);
-        if (!b) st = 0; else if (st && !dev && (!a || n1 != n2 || memcmp(a, b, n1))) st = 2;
+        if (!b) st = 0; else if (st && dev != 1 && (!a || n1 != n2 || memcmp(a, b, n1))) st = 2;
         free(a); free(b);
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
-    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !strstr((char *)ini, PLUG "vcfg_classic51.prx") || ini_has_ours_in_default((char *)ini))) st = 2;
+    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !strstr((char *)ini, PLUG "vcfg_classic51.prx") || ini_has_ours_in_default((char *)ini))) st = dev == 1 ? 3 : 2;
     free(ini);
     return st;
 }
@@ -2712,10 +2764,6 @@ static void quit(void)
     if (sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE) == 0) sceSystemServiceLoadExec("exit", NULL);
     for (;;) sceKernelUsleep(1000000);
 }
-// A launch asked from the PC has nobody at the pad: SceLncService refuses to start a game while this app runs
-// (checkExistingApp 0x80940010) and shows 'close the application?'. check_flag 1 (skip the launch check) makes the
-// system close this app and start the game without the question. The Cross launch keeps the question.
-static int g_launch_skip_check;
 static void do_launch_game(App *a, Canvas *c, uint32_t *back)
 {
     if (!a->ngames) return;
@@ -2783,7 +2831,6 @@ static void do_launch_game(App *a, Canvas *c, uint32_t *back)
     memset(&p24, 0, sizeof(p24));
     p24.size = sizeof(p24); // 24 (0x18)
     p24.user_id = g_uid;
-    p24.check_flag = g_launch_skip_check ? 1u : 0u;
 
     LncAppParam p32;
     memset(&p32, 0, sizeof(p32));
@@ -2883,11 +2930,22 @@ int main(void)
     a->debug_log = file_exists(CFGDIR "/debug_log");
     g_exp_written = exp_sig(a);
     a->plugin_state = plugin_state();
-    if (file_exists(DEVFILE)) { addlog(a, "PLUGINS PUSHED FROM THE PC ARE KEPT (NEWER THAN THIS PACKAGE)"); vlog("dev plugins kept\n"); }
+    {   // the build number of this package, for the PC's push; then what became of a pushed set
+        char bn[32]; int bl = snprintf(bn, sizeof(bn), "%lld\n", (long long)VCFG_BUILD_EPOCH);
+        write_all(BUILDFILE, bn, (size_t)bl);
+        int had = file_exists(DEVFILE), dev = dev_plugins_state();
+        if (dev == 1) { addlog(a, "PLUGINS PUSHED FROM THE PC ARE KEPT (EVERY FILE MATCHES THE PUSH)"); vlog("dev plugins kept\n"); }
+        else if (dev < 0) { addlog(a, "PUSHED PLUGINS DO NOT MATCH THEIR LIST: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins damaged\n"); }
+        else if (had) { addlog(a, "PUSHED PLUGINS WERE FOR ANOTHER PACKAGE: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins of another build\n"); }
+    }
     a->turned_off = is_off();
     if (a->turned_off) {
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
         addlog(a, "VCFG IS TURNED OFF. CROSS TURNS IT ON.");
+    } else if (a->plugin_state == 3) {
+        addlog(a, "PLUGINS.INI REPAIRED, PUSHED PLUGINS KEPT");
+        do_ini(a, 1);
+        a->plugin_state = plugin_state();
     } else if (a->plugin_state != 1) {
         addlog(a, a->plugin_state ? "UPDATING PLUGINS" : "INSTALLING PLUGINS");
         do_install(a);
@@ -2930,26 +2988,6 @@ int main(void)
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
                 snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
                 app_draw(&c, a); present(back); sceKernelUsleep(900000); quit();
-            }
-        }
-        // automated runs: the PC drops /data/bb_probe/remote_launch.txt with a title id; the launcher starts that game
-        // the way Cross on the game does (settings saved first). Checked once a second; the file is removed when read.
-        static uint64_t rl_t;
-        if (now - rl_t >= 1000000u) {
-            rl_t = now;
-            FILE *rf = fopen("/data/bb_probe/remote_launch.txt", "r");
-            if (rf) {
-                char id[16];
-                memset(id, 0, sizeof(id));
-                if (!fgets(id, sizeof(id), rf)) id[0] = 0;
-                fclose(rf);
-                remove("/data/bb_probe/remote_launch.txt");
-                for (char *q = id; *q; q++) if (*q == '\r' || *q == '\n' || *q == ' ') { *q = 0; break; }
-                int gi = -1;
-                for (int k = 0; k < a->ngames; k++) if (!strcmp(a->games[k].id, id)) gi = k;
-                vlog("remote launch '%s': %s\n", id, gi >= 0 ? "found" : "not in the list");
-                if (gi >= 0) { a->sel = gi; g_launch_skip_check = 1; do_launch_game(a, &c, back); g_launch_skip_check = 0; redraw = 1; }
-                else { snprintf(a->status, sizeof(a->status), "REMOTE: %s IS NOT IN THE LIST", id); redraw = 1; }
             }
         }
         if (redraw) { app_draw(&c, a); present(back); redraw = 0; }
