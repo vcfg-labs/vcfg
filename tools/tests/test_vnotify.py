@@ -125,6 +125,9 @@ int main(void)
         ASSERT(strstr(lt, "low memory") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 190, 0x88000000u, "CANVAS LOWMEM");
         ASSERT(strstr(lt, "19.0 MB") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
+        /* the launch wrote scanout-<title>.early: the player is told what to do, not what the plugin does */
+        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 271, 0x80000000u, "CANVAS LOWMEM RESTART");
+        ASSERT(strstr(lt, "restart the game") && !strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ");
         ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CV_POOL, 10, 0, 0);

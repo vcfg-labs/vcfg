@@ -6060,11 +6060,15 @@ static void ladder_finish_frame120(uint32_t handle)
             step = 5;
             tag = "scan_only";
             if (g_cv_fail_short > 0u) {
+                int learned = (g_ss_refused == 1);   // scanout-<title>.early written: the next start reserves the display memory
+                char cfr[80];
+                snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
                 snprintf(why_buf, sizeof(why_buf),
-                         "FG impossible (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only",
+                         "FG impossible (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only%s",
                          cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                         g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt);
-                vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
+                         g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt,
+                         learned ? "; the player is told to restart the game" : "");
+                vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
                          "FG impossible (%s: %ux%u, %s) -> native + scan-only", cf, g_bw, g_bh, cw);
