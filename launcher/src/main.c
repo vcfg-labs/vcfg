@@ -1277,7 +1277,51 @@ static void build_map(const App *a)
         m->prx = (!g->testing && g->s.fg) ? prx_of(game_engine(g)) : NULL;
     }
 }
+/* ini state core */
 static int ours(const char *l) { return strstr(l, PLUG "vcfg") || strstr(l, PLUG "bb_probe"); }
+// 1 when a VCFG line is active (not a ';' / '#' comment) in [default]
+static int ini_has_ours_in_default(const char *ini)
+{
+    if (!ini) return 0;
+    int in_def = 0;
+    for (const char *p = ini; *p; ) {
+        size_t L = strcspn(p, "\r\n");
+        char line[256];
+        size_t cl = L < sizeof(line) - 1 ? L : sizeof(line) - 1;
+        memcpy(line, p, cl); line[cl] = 0;
+        const char *s = line; while (*s == ' ' || *s == '\t') s++;
+        if (*s == '[') in_def = !strncmp(s, "[default]", 9);
+        else if (in_def && *s && *s != ';' && *s != '#' && ours(s)) return 1;
+        p += L; while (*p == '\r' || *p == '\n') p++;
+    }
+    return 0;
+}
+// 1 when 'path' is an active entry of a section other than [default]: the whole line, without leading/trailing
+// spaces, tabs and CR, equals it. Comment lines (first character ';' or '#', as map_of and ini_has_ours_in_default
+// read them) and lines before the first section header do not count.
+static int ini_active_entry(const char *ini, const char *path)
+{
+    if (!ini || !path) return 0;
+    size_t pl = strlen(path);
+    int in_sec = 0;
+    for (const char *p = ini; *p; ) {
+        size_t L = strcspn(p, "\r\n");
+        const char *s = p, *e = p + L;
+        while (s < e && (*s == ' ' || *s == '\t')) s++;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
+        if (s < e && *s == '[') in_sec = strncmp(s, "[default]", 9) != 0;
+        else if (in_sec && (size_t)(e - s) == pl && !memcmp(s, path, pl)) return 1;
+        p += L; while (*p == '\r' || *p == '\n') p++;
+    }
+    return 0;
+}
+// plugin_state's ini rule: both plugin files mapped by an active line of a game section, nothing of ours in [default]
+static int ini_state_ok(const char *ini)
+{
+    return ini && ini_active_entry(ini, PLUG "vcfg16.prx") && ini_active_entry(ini, PLUG "vcfg_classic51.prx")
+        && !ini_has_ours_in_default(ini);
+}
+/* end ini state core */
 static int map_of(const char *hdr)
 {
     for (int t = 0; t < g_nmap; t++) {
@@ -1370,22 +1414,6 @@ static void addlog(App *a, const char *msg)
 {
     if (a->nlog == 6) { memmove(a->log[0], a->log[1], sizeof(a->log[0]) * 5); a->nlog = 5; }
     snprintf(a->log[a->nlog++], sizeof(a->log[0]), "%s", msg); vlog("%s\n", msg);
-}
-static int ini_has_ours_in_default(const char *ini)
-{
-    if (!ini) return 0;
-    int in_def = 0;
-    for (const char *p = ini; *p; ) {
-        size_t L = strcspn(p, "\r\n");
-        char line[256];
-        size_t cl = L < sizeof(line) - 1 ? L : sizeof(line) - 1;
-        memcpy(line, p, cl); line[cl] = 0;
-        const char *s = line; while (*s == ' ' || *s == '\t') s++;
-        if (*s == '[') in_def = !strncmp(s, "[default]", 9);
-        else if (in_def && *s && *s != ';' && *s != '#' && ours(s)) return 1;
-        p += L; while (*p == '\r' || *p == '\n') p++;
-    }
-    return 0;
 }
 // Plugins pushed from the PC (E:/ngfg/deploy/push_plugins.py). The push writes CFGDIR/dev_plugins:
 //   for_build=<the build number this package wrote to CFGDIR/launcher_build>
@@ -1517,7 +1545,7 @@ static int plugin_state(void)
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
-    if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !strstr((char *)ini, PLUG "vcfg_classic51.prx") || ini_has_ours_in_default((char *)ini))) st = dev == 1 ? 3 : 2;
+    if (st == 1 && !ini_state_ok((char *)ini)) st = dev == 1 ? 3 : 2;
     free(ini);
     if ((dev == -2 || unknown) && st) st = 4;
     return st;
