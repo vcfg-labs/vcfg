@@ -7964,18 +7964,26 @@ typedef struct { uint32_t magic, n, dur_ms, flags; char title[16]; } RemHdr;   /
 _Static_assert(sizeof(RemEv) == 16, "RemEv is 16 bytes on disk");
 _Static_assert(sizeof(RemHdr) == 32, "RemHdr is 32 bytes on disk");
 #define REM_MAX 16384u
-#define REM_MAGIC 0x32444150u            /* 'PAD2': with the length of the session, the title and the end reason */
+#define REM_MAGIC 0x33444150u            /* 'PAD3': PAD2 plus game-state markers among the events */
+#define REM_MAGIC_OLD 0x32444150u        /* 'PAD2': a route bound to the clock only; refused (record it again) */
 #define REM_MAX_MS (2u * 60u * 60u * 1000u)   /* a route is at most two hours: the times stay far from 32 bits */
 #define REM_ANY (-0x7fffffff)            /* no controller chosen yet: the first hooked read takes the session */
 #define REM_POLL (-0x7ffffffe)           /* the plugin's own poll thread is the source (the game's reads are not hooked) */
+// A MARKER is a RemEv with pad[0] = REM_MARK and pad[1] = the game state the game has just entered (rem_gs_feed); its
+// buttons, sticks and triggers are a copy of the pad sample before it, so a replay standing on the marker gives the
+// game the same pad as on that sample. A pad sample always has pad[0] = pad[1] = 0 (remote_rec writes them, and
+// rem_route_bad refuses a route with anything else), so a marker is never taken for a sample or the other way round.
+#define REM_MARK 0x4Du                   /* 'M' */
 static RemEv g_rem_ev[REM_MAX];
 static volatile uint32_t g_rem_n, g_rem_mode;   // mode: 0 idle, 1 recording, 2 playing, 3 the route has ended
 static volatile uint32_t g_rem_in, g_rem_wr, g_rem_dur, g_rem_full, g_rem_pos, g_rem_hook_reads, g_rem_skipped;
-static volatile uint32_t g_rem_first, g_rem_late, g_rem_missed;   // replay: the first sample was given; the longest delay of a change (ms); reads left real
+static volatile uint32_t g_rem_first, g_rem_late, g_rem_missed;   // replay: the first sample was given; the longest delay of a change (ms, ROUTE time); reads left real
 static volatile int32_t g_rem_handle = REM_ANY;
 static volatile uint64_t g_rem_t0;
+static uint32_t rem_game_flips(void);   // the game's flip counter (main.c: SubmitAndFlip + VideoOutSubmitFlip)
 
 static int rem_far(uint8_t a, uint8_t b) { return (a > b ? a - b : b - a) >= 4; }
+static int rem_is_mark(const RemEv *e) { return e->pad[0] == REM_MARK; }
 // the mode this pad read works in (1 or 2), or 0: then the read is not inside and must not touch the route
 static uint32_t rem_enter(void)
 {
@@ -8012,8 +8020,109 @@ static uint64_t rem_elapsed_ms(void)
     uint64_t now = sceKernelGetProcessTime(), t0 = __atomic_load_n(&g_rem_t0, __ATOMIC_ACQUIRE);
     return now > t0 ? (now - t0) / 1000u : 0u;
 }
+// ---- the game state a route is anchored to (2026-11-18, CUSA08519: a replay bound to the clock fell out of step
+// for good after one loading ~10 s longer than in the recording). The state is the class of the game's OWN flip rate
+// in windows of 1 s, measured by the pad read that records or replays (the flip counter of the flip hooks: no new
+// hook, no allocation, none of it in a public build):
+//   0 unknown (not yet 2 s of one class)   1 stalled: < 10 fps (a frozen loading)   2 slow: 18..26.5 fps (the 24 fps
+//   regime: menus, cinematics)   3 thirty: 28.5..40 fps   4 sixty: 50 fps and more
+// A window between two bands (10..18, 26.5..28.5, 40..50) keeps the state and breaks a run. Hysteresis: another class
+// becomes the state only after it held for REM_GS_HOLD_MS of whole windows in a row: a change shorter than 2 s never
+// makes a marker, one longer than 3 s always does. Latency: 2..3 s after the change (plus one pad read); the recording
+// and the replay use the same detector on the same kind of reads, so the latency is in both and cancels out.
+#define REM_GS_WIN_MS  1000u
+#define REM_GS_HOLD_MS 2000u
+#define REM_GS_TOP 4u                    /* the highest state */
+static uint32_t g_rem_gs_win, g_rem_gs_w0, g_rem_gs_f0, g_rem_gs_c0, g_rem_gs_cand, g_rem_gs_rec;
+static volatile uint32_t g_rem_gs, g_rem_gs_fps10;   // the state; the rate of the last window (fps x 10, for the log)
+static uint32_t rem_gs_class(uint32_t fps10)
+{
+    if (fps10 < 100u) return 1u;
+    if (fps10 >= 180u && fps10 < 265u) return 2u;
+    if (fps10 >= 285u && fps10 < 400u) return 3u;
+    if (fps10 >= 500u) return 4u;
+    return 0u;   // between two bands
+}
+static void rem_gs_reset(void)
+{
+    g_rem_gs_win = 0; g_rem_gs_cand = 0;
+    __atomic_store_n(&g_rem_gs_fps10, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rem_gs, 0u, __ATOMIC_RELEASE);
+}
+// one pad read inside the route (rem_lock held): now_ms since the command, flips = the game's flip counter
+static uint32_t rem_gs_feed(uint32_t now_ms, uint32_t flips)
+{
+    uint32_t gs = g_rem_gs;
+    if (!g_rem_gs_win) { g_rem_gs_win = 1u; g_rem_gs_w0 = now_ms; g_rem_gs_f0 = flips; return gs; }
+    uint32_t dt = now_ms - g_rem_gs_w0;
+    if (dt < REM_GS_WIN_MS) return gs;
+    uint32_t fps10 = (uint32_t)((uint64_t)(flips - g_rem_gs_f0) * 10000u / dt);
+    uint32_t c = rem_gs_class(fps10);
+    if (!c || c == gs) g_rem_gs_cand = 0;
+    else if (c != g_rem_gs_cand) { g_rem_gs_cand = c; g_rem_gs_c0 = g_rem_gs_w0; }   // the run starts with this window
+    if (g_rem_gs_cand && now_ms - g_rem_gs_c0 >= REM_GS_HOLD_MS) { gs = g_rem_gs_cand; g_rem_gs_cand = 0; }
+    g_rem_gs_w0 = now_ms; g_rem_gs_f0 = flips;
+    __atomic_store_n(&g_rem_gs_fps10, fps10, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rem_gs, gs, __ATOMIC_RELEASE);
+    return gs;
+}
+// One line per marker for the log: written by the pad read inside the route, printed by the IO thread (the pad
+// threads are the game's and never print).
+typedef struct { uint32_t idx, state, kind, el_ms, rt_ms, wait_ms, jump_ms, dropped; } RemPass;   // kind 0 recorded, 1 passed
+#define REM_PASS_N 16u
+static RemPass g_rem_pass[REM_PASS_N];
+static volatile uint32_t g_rem_pass_w;
+static void rem_pass_put(uint32_t idx, uint32_t state, uint32_t kind, uint32_t el, uint32_t rt, uint32_t wait, uint32_t jump,
+                         uint32_t dropped)
+{
+    uint32_t w = g_rem_pass_w;
+    RemPass *p = &g_rem_pass[w % REM_PASS_N];
+    p->idx = idx; p->state = state; p->kind = kind; p->el_ms = el; p->rt_ms = rt; p->wait_ms = wait; p->jump_ms = jump;
+    p->dropped = dropped;
+    __atomic_store_n(&g_rem_pass_w, w + 1u, __ATOMIC_RELEASE);
+}
+// replay against the game state: route time g_rem_rt follows the clock, but does not run through the next marker
+// (g_rem_mk) until the game is in that marker's state; the pad thread owns these (rem_lock), the IO thread only reads
+static volatile uint32_t g_rem_rt, g_rem_last_el, g_rem_mk, g_rem_wait, g_rem_wait_el, g_rem_wait_lim;
+static volatile uint32_t g_rem_lost, g_rem_lost_ms, g_rem_marks, g_rem_dropped, g_rem_jumped, g_rem_waited;
+static uint32_t g_rem_lastsamp;   // index of the last pad sample: markers after it hold nothing back
+#define REM_WAIT_MIN_MS 60000u
+#define REM_WAIT_MAX_MS 600000u
+// the next marker at or after `from` that holds the route (one with a pad sample after it), or g_rem_n
+static uint32_t rem_next_mark(uint32_t from)
+{
+    uint32_t n = g_rem_n;
+    for (uint32_t i = from; i < n && i < g_rem_lastsamp; i++) if (rem_is_mark(&g_rem_ev[i])) return i;
+    return n;
+}
+// how long the route waits at marker mk: 3 times the recorded gap to the marker before (or to the start), 60 s..10 min
+static uint32_t rem_wait_limit(uint32_t mk)
+{
+    uint32_t prev = 0;
+    for (uint32_t i = mk; i-- > 0;) if (rem_is_mark(&g_rem_ev[i])) { prev = g_rem_ev[i].t_ms; break; }
+    uint64_t lim = 3ull * (g_rem_ev[mk].t_ms - prev);
+    return lim < REM_WAIT_MIN_MS ? REM_WAIT_MIN_MS : lim > REM_WAIT_MAX_MS ? REM_WAIT_MAX_MS : (uint32_t)lim;
+}
+// before a recording / a replay (nobody inside the route)
+static void rem_rec_prep(void)
+{
+    rem_gs_reset();
+    g_rem_gs_rec = 0; g_rem_marks = 0; g_rem_pass_w = 0;
+}
+static void rem_play_prep(void)
+{
+    uint32_t n = g_rem_n, ls = 0;
+    for (uint32_t i = 0; i < n; i++) if (!rem_is_mark(&g_rem_ev[i])) ls = i;
+    g_rem_lastsamp = ls;
+    g_rem_mk = rem_next_mark(0);
+    g_rem_rt = 0; g_rem_last_el = 0; g_rem_wait = 0; g_rem_wait_el = 0; g_rem_wait_lim = 0;
+    g_rem_lost = 0; g_rem_lost_ms = 0; g_rem_marks = 0; g_rem_dropped = 0; g_rem_jumped = 0; g_rem_waited = 0;
+    g_rem_pass_w = 0;
+    rem_gs_reset();
+}
 // a route read from a file: 0 when it can be replayed, else the reason (1 header, 2 another title, 3 count,
-// 4 the times go back, 5 the length is shorter than the last event or too long)
+// 4 the times go back, 5 the length is shorter than the last event or too long, 6 an event is neither a pad sample
+// nor a marker, a marker comes first, has no state, or repeats the state of the marker before it)
 static int rem_route_bad(const RemHdr *h, const RemEv *ev, uint32_t got, const char *title)
 {
     if (h->magic != REM_MAGIC || !h->n || h->n > REM_MAX) return 1;
@@ -8021,9 +8130,18 @@ static int rem_route_bad(const RemHdr *h, const RemEv *ev, uint32_t got, const c
     if (got != h->n) return 3;
     for (uint32_t i = 1; i < got; i++) if (ev[i].t_ms < ev[i - 1u].t_ms) return 4;
     if (h->dur_ms < ev[got - 1u].t_ms || h->dur_ms > REM_MAX_MS) return 5;
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < got; i++) {
+        const RemEv *e = &ev[i];
+        if (rem_is_mark(e)) {
+            if (!i || !e->pad[1] || e->pad[1] > REM_GS_TOP || e->pad[1] == last) return 6;
+            last = e->pad[1];
+        } else if (e->pad[0] || e->pad[1]) return 6;
+    }
     return 0;
 }
-// recording: every packet of the read, in order (a press and a release inside one read are two events)
+// recording: every packet of the read, in order (a press and a release inside one read are two events); a change of
+// the game state is a marker BEFORE this read's packets (they were read in the new state)
 static void remote_rec(int32_t handle, const PadDataRaw *pkts, int count)
 {
     if (handle != REM_POLL) __atomic_add_fetch(&g_rem_hook_reads, 1u, __ATOMIC_RELAXED);
@@ -8034,11 +8152,25 @@ static void remote_rec(int32_t handle, const PadDataRaw *pkts, int count)
       else {
         uint64_t el = rem_elapsed_ms();
         if (el > REM_MAX_MS) __atomic_or_fetch(&g_rem_full, 2u, __ATOMIC_RELEASE);
-        else for (int i = 0; i < count; i++) {
+        else {
+            uint32_t gs = rem_gs_feed((uint32_t)el, rem_game_flips()), n0 = g_rem_n;
+            if (gs != g_rem_gs_rec && n0) {   // (never before the first sample: a marker copies the sample before it)
+                if (n0 >= REM_MAX) __atomic_or_fetch(&g_rem_full, 1u, __ATOMIC_RELEASE);
+                else {
+                    RemEv *k = &g_rem_ev[n0];
+                    *k = g_rem_ev[n0 - 1u];
+                    k->t_ms = (uint32_t)el; k->pad[0] = (uint8_t)REM_MARK; k->pad[1] = (uint8_t)gs;
+                    __atomic_store_n(&g_rem_n, n0 + 1u, __ATOMIC_RELEASE);
+                    g_rem_gs_rec = gs;
+                    __atomic_add_fetch(&g_rem_marks, 1u, __ATOMIC_RELAXED);
+                    rem_pass_put(n0, gs, 0u, (uint32_t)el, (uint32_t)el, 0u, 0u, 0u);
+                }
+            }
+          for (int i = 0; i < count; i++) {
             const PadDataRaw *p = &pkts[i];
             uint32_t n = g_rem_n, t_ms = (uint32_t)el;
             if (n >= REM_MAX) { __atomic_or_fetch(&g_rem_full, 1u, __ATOMIC_RELEASE); break; }
-            const RemEv *l = n ? &g_rem_ev[n - 1u] : NULL;
+            const RemEv *l = n ? &g_rem_ev[n - 1u] : NULL;   // a marker carries the values of the sample before it
             // every change of the buttons; the sticks and triggers when they moved by 4 or more, at most every 16 ms
             int ch = !l || l->buttons != p->buttons ||
                      (t_ms - l->t_ms >= 16u && (rem_far(l->lx, p->lx) || rem_far(l->ly, p->ly) || rem_far(l->rx, p->rx) ||
@@ -8048,6 +8180,7 @@ static void remote_rec(int32_t handle, const PadDataRaw *pkts, int count)
             e->t_ms = t_ms; e->buttons = p->buttons; e->lx = p->lx; e->ly = p->ly; e->rx = p->rx; e->ry = p->ry;
             e->l2 = p->l2; e->r2 = p->r2; e->pad[0] = e->pad[1] = 0;
             __atomic_store_n(&g_rem_n, n + 1u, __ATOMIC_RELEASE);
+          }
         }
         rem_unlock();
       }
@@ -8059,15 +8192,31 @@ static void remote_rec(int32_t handle, const PadDataRaw *pkts, int count)
 // short press is seen by the game in at least one packet. A game that reads the pad rarely gets the remaining
 // changes after the recorded length, one per read, for at most REM_TAIL_MS more; what is still left then is counted
 // (g_rem_skipped) and said in the log. Nothing is replaced before the time of the first recorded sample.
+// All of this runs on ROUTE time (g_rem_rt), not on the clock. Route time follows the clock, except at a marker:
+//  - the route reaches marker k and the game is not in its state: route time STOPS at the marker's time; the game
+//    keeps getting the pad as it was there (a 'hold X' recorded across the marker stays held: releasing it would be
+//    a new press when the route goes on). When the game enters the state, route time goes on from the marker's time,
+//    so what followed the marker in the recording follows the state change by the same offset. The wait has a limit
+//    (rem_wait_limit); past it the replay ends (g_rem_lost, the real pad again).
+//  - the game is in marker k's state BEFORE the route got there (the loading was shorter this time): route time
+//    jumps to the marker's time; the samples it skips are counted (g_rem_dropped), never given late: they were made
+//    for the screen before the change, given now they would act on the new one.
 #define REM_TAIL_MS 2000u
-// Guaranteed: every change of the BUTTONS is given to the game in its order, in at least one packet. Stick and
-// trigger samples between two reads are superseded by the newest one, as on a real pad. A press and its release
-// that are both overdue go to two packets of one read: a game that looks only at the newest packet misses it.
+// Guaranteed: every change of the BUTTONS before a marker the game reached in its time is given to the game in its
+// order, in at least one packet. Stick and trigger samples between two reads are superseded by the newest one, as on
+// a real pad. A press and its release that are both overdue go to two packets of one read: a game that looks only at
+// the newest packet misses it.
 // What the replay could not keep of the button changes (third review, 5-7) is counted, never silent: g_rem_skipped - events not given at
 // all (the first sample included: position 0 alone does not mean it was given, g_rem_first does); g_rem_late - the
-// longest time a change reached the game after its recorded moment; g_rem_missed - reads that kept the real pad
-// because another thread held the route.
-static uint32_t rem_left(uint32_t n, uint32_t pos, uint32_t first) { return n ? (n - 1u - pos) + (first ? 0u : 1u) : 0u; }
+// longest ROUTE time a change reached the game after its recorded moment; g_rem_missed - reads that kept the real pad
+// because another thread held the route; g_rem_dropped - samples skipped by a jump to a marker.
+// pad samples not given yet (markers are not counted)
+static uint32_t rem_left(uint32_t n, uint32_t pos, uint32_t first)
+{
+    uint32_t c = 0;
+    for (uint32_t i = first ? pos + 1u : pos; i < n; i++) if (!rem_is_mark(&g_rem_ev[i])) c++;
+    return c;
+}
 static void remote_play(int32_t handle, PadDataRaw *pkts, int count)
 {
     uint32_t m = rem_enter();
@@ -8075,36 +8224,121 @@ static void remote_play(int32_t handle, PadDataRaw *pkts, int count)
     if (m == 2u && rem_mine(handle)) {
       if (!rem_lock()) __atomic_add_fetch(&g_rem_missed, 1u, __ATOMIC_RELEASE);
       else {
-        uint64_t el = rem_elapsed_ms();
+        uint64_t el64 = rem_elapsed_ms();
+        uint32_t el = el64 > 0xfffffff0ull ? 0xfffffff0u : (uint32_t)el64;
         uint32_t n = g_rem_n, pos = g_rem_pos, dur = g_rem_dur, first = g_rem_first, late = g_rem_late;
-        if (!n || pos >= n || el >= (uint64_t)dur + REM_TAIL_MS || (el >= dur && first && pos + 1u >= n)) {
+        uint32_t mk = g_rem_mk, wait = g_rem_wait, rt = g_rem_rt;
+        uint32_t gs = rem_gs_feed(el, rem_game_flips());
+        if (!wait) rt += el - g_rem_last_el;
+        g_rem_last_el = el;
+        int lost = 0;
+        if (mk < n && rem_is_mark(&g_rem_ev[mk])) {
+            const RemEv *k = &g_rem_ev[mk];
+            if (gs == k->pad[1]) {
+                if (!wait && rt < k->t_ms) {   // the game got there first: the route jumps to the marker
+                    uint32_t dropped = 0;
+                    for (uint32_t i = first ? pos + 1u : pos; i < mk; i++) if (!rem_is_mark(&g_rem_ev[i])) dropped++;
+                    g_rem_dropped += dropped; g_rem_jumped += k->t_ms - rt; g_rem_marks++;
+                    rem_pass_put(mk, gs, 1u, el, k->t_ms, 0u, k->t_ms - rt, dropped);
+                    rt = k->t_ms; pos = mk; first = 1u; mk = rem_next_mark(mk + 1u);
+                }   // else the route is at the marker or waits there: it is passed below, in order
+            } else if (rt >= k->t_ms) {   // the route is at the marker, the game is not in its state: route time stops
+                rt = k->t_ms;
+                if (!wait) { wait = mk + 1u; g_rem_wait_el = el; g_rem_wait_lim = rem_wait_limit(mk); }
+                else if (el - g_rem_wait_el > g_rem_wait_lim) lost = 1;
+            }
+        }
+        if (lost) {
+            uint32_t two = 2u;   // the game never reached the marker's state: the real pad from this read on
+            __atomic_store_n(&g_rem_skipped, rem_left(n, pos, first), __ATOMIC_RELEASE);
+            __atomic_store_n(&g_rem_lost_ms, el - g_rem_wait_el, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_rem_lost, mk + 1u, __ATOMIC_RELEASE);
+            __atomic_compare_exchange_n(&g_rem_mode, &two, 3u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        } else if (!n || pos >= n || rt >= dur + REM_TAIL_MS || (rt >= dur && first && pos + 1u >= n)) {
             uint32_t two = 2u;   // the route is over: the real pad from this read on
             __atomic_store_n(&g_rem_skipped, pos < n ? rem_left(n, pos, first) : 0u, __ATOMIC_RELEASE);
             __atomic_compare_exchange_n(&g_rem_mode, &two, 3u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        } else if (el >= g_rem_ev[0].t_ms) {
+        } else if (rt >= g_rem_ev[0].t_ms) {   // event 0 is a sample (rem_route_bad)
             for (int i = 0; i < count; i++) {
                 uint32_t was = pos;
                 if (!first) first = 1u;   // the first sample itself, before anything after it
                 else {
                     uint32_t held = g_rem_ev[pos].buttons;
-                    while (pos + 1u < n && g_rem_ev[pos + 1u].t_ms <= el) { pos++; if (g_rem_ev[pos].buttons != held) break; }
+                    while (pos + 1u < n && g_rem_ev[pos + 1u].t_ms <= rt) {
+                        const RemEv *x = &g_rem_ev[pos + 1u];
+                        if (rem_is_mark(x) && pos + 1u < g_rem_lastsamp) {
+                            if (gs != x->pad[1]) break;   // not there yet: the route stands at the marker
+                            pos++;
+                            rem_pass_put(pos, gs, 1u, el, x->t_ms, wait ? el - g_rem_wait_el : 0u, 0u, 0u);
+                            if (wait) g_rem_waited += el - g_rem_wait_el;
+                            g_rem_marks++; wait = 0u; mk = rem_next_mark(pos + 1u);
+                            continue;
+                        }
+                        pos++;
+                        if (x->buttons != held) break;
+                    }
                 }
                 const RemEv *e = &g_rem_ev[pos];
-                int fresh = pos != was || (i == 0 && g_rem_first == 0u);   // this packet is the first to show the sample
-                if (fresh && el - e->t_ms > late) late = (uint32_t)(el - e->t_ms);
+                int fresh = (pos != was && !rem_is_mark(e)) || (i == 0 && g_rem_first == 0u);   // the first packet to show the sample
+                if (fresh && rt - e->t_ms > late) late = rt - e->t_ms;
                 pkts[i].buttons = e->buttons; pkts[i].lx = e->lx; pkts[i].ly = e->ly; pkts[i].rx = e->rx; pkts[i].ry = e->ry;
                 pkts[i].l2 = e->l2; pkts[i].r2 = e->r2;
             }
-            __atomic_store_n(&g_rem_pos, pos, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_rem_first, first, __ATOMIC_RELEASE);
             __atomic_store_n(&g_rem_late, late, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&g_rem_pos, pos, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_first, first, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_mk, mk, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_wait, wait, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_rt, rt, __ATOMIC_RELEASE);
         rem_unlock();
       }
     }
     rem_leave();
 }
 /* end remote pad core */
+static uint32_t rem_game_flips(void)   // the game's own flips: a 32-bit counter the flip hooks bump, read without a lock
+{
+    return __atomic_load_n(&g_flips, __ATOMIC_RELAXED) + __atomic_load_n(&g_vo_submit_flips, __ATOMIC_RELAXED);
+}
+static uint32_t g_rem_pass_r, g_rem_wait_said;   // IO thread only: marker lines printed; the wait already said
+static const char *rem_gs_name(uint32_t s)
+{
+    static const char *const nm[REM_GS_TOP + 1u] = { "unknown", "stalled, under 10 fps", "slow, about 24 fps", "about 30 fps",
+                                                     "about 60 fps" };
+    return s <= REM_GS_TOP ? nm[s] : "?";
+}
+static uint32_t rem_mark_no(uint32_t idx)   // 1-based number of the marker at event idx
+{
+    uint32_t c = 0;
+    for (uint32_t i = 0; i <= idx && i < g_rem_n; i++) if (rem_is_mark(&g_rem_ev[i])) c++;
+    return c;
+}
+// the marker lines the pad reads left (rem_pass_put), one per marker, in order
+static void rem_pass_log(void)
+{
+    uint32_t w = __atomic_load_n(&g_rem_pass_w, __ATOMIC_ACQUIRE);
+    while (g_rem_pass_r != w) {
+        if (w - g_rem_pass_r > REM_PASS_N) {
+            lg("REMOTE: %u marker lines were overwritten before the IO thread printed them\n", w - g_rem_pass_r - REM_PASS_N);
+            g_rem_pass_r = w - REM_PASS_N;
+        }
+        RemPass p = g_rem_pass[g_rem_pass_r % REM_PASS_N];
+        w = __atomic_load_n(&g_rem_pass_w, __ATOMIC_ACQUIRE);
+        if (w - g_rem_pass_r > REM_PASS_N) continue;   // overwritten while copied: counted above on the next turn
+        g_rem_pass_r++;
+        uint32_t no = rem_mark_no(p.idx);
+        if (!p.kind)
+            lg("REMOTE: marker %u at %u ms: the game is now in state %u (%s)\n", no, p.rt_ms, p.state, rem_gs_name(p.state));
+        else if (p.jump_ms)
+            lg("REMOTE: marker %u (state %u, %s) passed at route %u ms: the game came %u ms EARLY, the route jumped "
+               "(%u pad samples dropped)\n", no, p.state, rem_gs_name(p.state), p.rt_ms, p.jump_ms, p.dropped);
+        else if (p.wait_ms)
+            lg("REMOTE: marker %u (state %u, %s) passed at route %u ms: the route WAITED %u ms for the game\n", no, p.state,
+               rem_gs_name(p.state), p.rt_ms, p.wait_ms);
+        else lg("REMOTE: marker %u (state %u, %s) passed at route %u ms: on time\n", no, p.state, rem_gs_name(p.state), p.rt_ms);
+    }
+}
 static uint64_t g_rem_poll_t, g_rem_hook_t;     // IO thread only
 static uint32_t g_rem_seen, g_rem_reads_prev, g_rem_full_said, g_rem_stuck;
 static const char *g_rem_rep_how;   // a replay has ended and its report is owed: printed ONCE, when no pad read is inside
@@ -8155,15 +8389,31 @@ static void rem_save(uint32_t el_ms, int over)
        ok ? "written" : n ? "WRITE FAILED, the earlier route is kept" : "NOTHING RECORDED, the earlier route is kept",
        (h.flags & 1u) ? ", CUT SHORT: the buffer filled up" : (h.flags & 2u) ? ", CUT SHORT: two hours" :
        (h.flags & 4u) ? ", EVENTS LOST: a pad read could not be recorded" : "");
+    if (ok) lg("REMOTE: the route has %u game-state markers (state now %u, %s)%s\n", g_rem_marks, g_rem_gs, rem_gs_name(g_rem_gs),
+               g_rem_marks ? "" : ": a replay of it runs on the clock alone");
 }
 // the replay is over (mode already 0 or 3 -> 0): say how it went
 static void rem_report(const char *how)
 {
     uint32_t lost = __atomic_load_n(&g_rem_skipped, __ATOMIC_ACQUIRE), late = __atomic_load_n(&g_rem_late, __ATOMIC_ACQUIRE);
-    uint32_t missed = __atomic_load_n(&g_rem_missed, __ATOMIC_ACQUIRE);
+    uint32_t missed = __atomic_load_n(&g_rem_missed, __ATOMIC_ACQUIRE), at = __atomic_load_n(&g_rem_lost, __ATOMIC_ACQUIRE);
+    char lbuf[48];
+    rem_pass_log();   // the markers passed before the end, first
+    if (at && at <= g_rem_n) {   // the game never reached the state of a marker in time
+        uint32_t idx = at - 1u, st = g_rem_ev[idx].pad[1], gs = g_rem_gs, f = g_rem_gs_fps10, no = rem_mark_no(idx);
+        lg("REMOTE: replay LOST THE GAME at marker %u (event %u, route %u ms): state %u (%s) did not come in %u s, the game "
+           "stayed in state %u (%s, last window %u.%u fps); the real pad again\n", no, idx, g_rem_ev[idx].t_ms, st, rem_gs_name(st),
+           g_rem_lost_ms / 1000u, gs, rem_gs_name(gs), f / 10u, f % 10u);
+        snprintf(lbuf, sizeof(lbuf), "LOST THE GAME at marker %u", no);
+        how = lbuf;
+    }
     lg("REMOTE: route played to the end (%u events, %u ms, %s): the real pad again\n", g_rem_n, g_rem_dur, how);
-    if (lost) lg("REMOTE: %u events of the route were NOT delivered: the game read the pad too rarely\n", lost);
-    if (late > 50u) lg("REMOTE: the replay was SHIFTED: a change reached the game up to %u ms after its recorded time\n", late);
+    if (g_rem_marks)
+        lg("REMOTE: %u game-state markers passed: the route waited %u ms for the game in all, jumped %u ms in all (%u pad "
+           "samples dropped by the jumps)\n", g_rem_marks, g_rem_waited, g_rem_jumped, g_rem_dropped);
+    if (lost) lg("REMOTE: %u events of the route were NOT delivered: %s\n", lost,
+                 at ? "they come after the marker the game never reached" : "the game read the pad too rarely");
+    if (late > 50u) lg("REMOTE: the replay was SHIFTED: a change reached the game up to %u ms of route time after its recorded time\n", late);
     if (missed) lg("REMOTE: %u pad reads kept the REAL pad during the replay (another thread held the route)\n", missed);
 }
 static void remote_io_tick(uint64_t now)   // IO thread, twice a second
@@ -8185,6 +8435,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         lg("REMOTE: dev build, remote control on for %s%s\n", g_title_id, stale ? " (a command left from before this start was removed unread)" : "");
         return;
     }
+    rem_pass_log();   // one line per marker recorded or passed
     {
         uint32_t three = 3u;
         if (__atomic_compare_exchange_n(&g_rem_mode, &three, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
@@ -8210,10 +8461,35 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
             lg("REMOTE: recording LOST: a pad read never left the route (10 s), nothing written\n");
         }
     }
-    if (__atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) == 2u && rem_elapsed_ms() > (uint64_t)g_rem_dur + REM_TAIL_MS + 1000u) {
-        // the game stopped reading the pad: no read will end the route, the clock does
-        rem_quiesce();   // the mode is left whether or not a read is still inside; the report waits for it above
-        g_rem_rep_how = "ended by the clock: the game stopped reading the pad";
+    if (__atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) == 2u) {
+        // Route time as the last pad read left it, carried on by the clock (a wait at a marker does not run). When the
+        // game stopped reading the pad no read ends the route: the clock does - after the recorded length, or after
+        // the wait limit at the next marker (route time cannot run through it). The pad thread's fields are read
+        // without its lock: they move by one read at most, the 1 s of slack covers that.
+        uint64_t el = rem_elapsed_ms();
+        uint32_t mk = g_rem_mk, n = g_rem_n, rt = g_rem_rt, last = g_rem_last_el, w = g_rem_wait;
+        uint64_t proj = w ? rt : (uint64_t)rt + (el > last ? el - last : 0u);
+        const char *how = NULL;
+        if (mk < n && proj >= g_rem_ev[mk].t_ms) {
+            uint32_t mt = g_rem_ev[mk].t_ms;
+            uint64_t reach = w ? (uint64_t)g_rem_wait_el : (uint64_t)last + (mt > rt ? mt - rt : 0u);
+            uint32_t lim = w ? g_rem_wait_lim : rem_wait_limit(mk);
+            if (el > reach + lim + 1000u) {
+                __atomic_store_n(&g_rem_lost_ms, (uint32_t)(el - reach), __ATOMIC_RELEASE);
+                __atomic_store_n(&g_rem_lost, mk + 1u, __ATOMIC_RELEASE);
+                how = "ended by the clock at a marker: the game stopped reading the pad";
+            }
+        } else if (proj > (uint64_t)g_rem_dur + REM_TAIL_MS + 1000u) how = "ended by the clock: the game stopped reading the pad";
+        if (how) {
+            rem_quiesce();   // the mode is left whether or not a read is still inside; the report waits for it above
+            g_rem_rep_how = how;
+        } else if (w && w != g_rem_wait_said && w <= n) {
+            uint32_t st = g_rem_ev[w - 1u].pad[1], gs = g_rem_gs, f = g_rem_gs_fps10;
+            lg("REMOTE: the route waits at marker %u (route %u ms) for state %u (%s); the game is in state %u (%s, %u.%u fps); "
+               "at most %u s\n", rem_mark_no(w - 1u), g_rem_ev[w - 1u].t_ms, st, rem_gs_name(st), gs, rem_gs_name(gs), f / 10u, f % 10u,
+               g_rem_wait_lim / 1000u);
+        }
+        g_rem_wait_said = w;
     }
     uint32_t mode = __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST);
     uint32_t full = __atomic_load_n(&g_rem_full, __ATOMIC_ACQUIRE);
@@ -8249,6 +8525,8 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         g_rem_full_said = 0;
         __atomic_store_n(&g_rem_full, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_n, 0u, __ATOMIC_RELEASE);
+        rem_rec_prep();   // game state unknown, no marker yet
+        g_rem_pass_r = 0; g_rem_wait_said = 0;
         __atomic_store_n(&g_rem_handle, hooked ? REM_ANY : REM_POLL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_t0, now, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_mode, 1u, __ATOMIC_SEQ_CST);
@@ -8258,6 +8536,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         uint32_t el_ms = el > REM_MAX_MS ? REM_MAX_MS : (uint32_t)el;
         int quiet = rem_quiesce();   // the mode is left either way: no new read enters the route
         if (mode == 1u) {
+            rem_pass_log();
             if (quiet) rem_save(el_ms, el > REM_MAX_MS);
             else {   // the recording is kept and written by a later tick, when the read that is inside has left
                 g_rem_pend = 1; g_rem_pend_ms = el_ms; g_rem_pend_over = el > REM_MAX_MS;
@@ -8277,6 +8556,11 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         if (i && fread(&h, sizeof(h), 1, i) == 1 && h.magic == REM_MAGIC && h.n && h.n <= REM_MAX)
             got = (uint32_t)fread(g_rem_ev, sizeof(RemEv), h.n, i);
         if (i) fclose(i);
+        if (i && h.magic == REM_MAGIC_OLD) {
+            __atomic_store_n(&g_rem_n, 0u, __ATOMIC_RELEASE);
+            lg("REMOTE: play: %s is an older route (PAD2, bound to the clock, no game-state markers): not played, record it again\n", path);
+            return;
+        }
         int bad = i ? rem_route_bad(&h, g_rem_ev, got, g_title_id) : 1;
         if (bad) { __atomic_store_n(&g_rem_n, 0u, __ATOMIC_RELEASE); lg("REMOTE: play: no usable %s (reason %d)\n", path, i ? bad : 0); return; }
         __atomic_store_n(&g_rem_pos, 0u, __ATOMIC_RELEASE);
@@ -8286,10 +8570,18 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         __atomic_store_n(&g_rem_missed, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_n, got, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_dur, h.dur_ms, __ATOMIC_RELEASE);
+        rem_play_prep();   // route time 0, the first marker, game state unknown
+        g_rem_pass_r = 0; g_rem_wait_said = 0;
         __atomic_store_n(&g_rem_handle, REM_ANY, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_t0, now, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rem_mode, 2u, __ATOMIC_SEQ_CST);
         lg("REMOTE: playing %s: %u events, %u ms%s\n", path, got, h.dur_ms, h.flags ? " (the recording was cut short)" : "");
+        {
+            uint32_t nm = 0;
+            for (uint32_t k = 0; k < got; k++) if (rem_is_mark(&g_rem_ev[k])) nm++;
+            lg("REMOTE: the route has %u game-state markers: its time stops at each one until the game is in the recorded "
+               "state%s\n", nm, nm ? "" : " (none: the replay runs on the clock alone)");
+        }
     } else if (!strcmp(cmd, "quit")) {
         if (mode == 1u) lg("REMOTE: quit during a recording: the recording is DROPPED (send stop first to keep it)\n");
         lg("REMOTE: quit: closing the game\n");
