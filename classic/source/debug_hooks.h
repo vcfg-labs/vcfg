@@ -434,6 +434,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 
     crash_write_both(fd_c, fd_b,
         "\n=== CRASH %s (sig=%d code=%d) at %llu.%03llus | flips=%u vo_flips=%u in_submit=%d alloc_fail=%u shave=%d tight=%d | tid=%d '%s' ===\n"
+        "  BUILD: version=" VCFG_TRACE_VERSION " engine=classic\n"   /* a crash file outlives the version that wrote it */
         "  FAULT_ADDR: si_addr=0x%016lx (%s)\n",
         sig_name_str(sig), sig, si_code,
         (unsigned long long)(us / 1000000ull), (unsigned long long)(us / 1000ull % 1000ull),

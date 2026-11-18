@@ -2342,6 +2342,54 @@ static void extract_cusa_from_str(const char *s, char ids[][12], int *nids, int 
         }
     }
 }
+// ---- beta pack: files of another version ----
+// A pack is named after the version that sends it, but the folder keeps what older versions wrote: of 267 traces in
+// the packs of open beta 14 only 42 were its own (2026-11-18), the rest 2.13..2.36, and five of six 'crashes' were
+// old files. A boot / trace file says which version wrote it in its first lines; any other file of a title follows
+// that title's boot file. A file whose version cannot be read is kept: only a proven other version is left out.
+// 1 = the head names a version and it is not `mine`; 0 = it is `mine` or the head names none.
+static int pack_head_other_version(const char *head, size_t n, const char *mine)
+{
+    if (!head || !mine || !mine[0]) return 0;
+    size_t ml = strlen(mine);
+    for (size_t i = 0; i + 9 <= n; i++) {
+        if (memcmp(head + i, "version", 7) != 0) continue;
+        if (i && ((head[i - 1] >= 'a' && head[i - 1] <= 'z') || (head[i - 1] >= 'A' && head[i - 1] <= 'Z') || head[i - 1] == '_'))
+            continue;                                            // 'trace_version', 'subversion': another word
+        size_t p = i + 7;
+        if (head[p] == '=') p++;                                 // boot: "version=2.37-beta14 engine=..."
+        else if (head[p] == ':' && p + 1 < n && head[p + 1] == ' ') p += 2;   // trace: "version: 2.37-beta14"
+        else continue;
+        size_t q = p;
+        while (q < n && head[q] > ' ') q++;
+        if (q == p) return 0;
+        return !(q - p == ml && memcmp(head + p, mine, ml) == 0);
+    }
+    return 0;
+}
+static int pack_file_other_version(const char *dir, const char *name, const char *mine)
+{
+    char fp[256], head[1024];
+    snprintf(fp, sizeof(fp), "%s/%s", dir, name);
+    FILE *f = fopen(fp, "rb");
+    if (!f) return 0;
+    size_t n = fread(head, 1, sizeof(head), f);
+    fclose(f);
+    return pack_head_other_version(head, n, mine);
+}
+// the file `name` of the log folder was written by another version than `mine` (see above)
+static int pack_stale_file(const char *dir, const char *name, const char *mine)
+{
+    if (!strncmp(name, "boot-", 5) || !strncmp(name, "trace-", 6)) return pack_file_other_version(dir, name, mine);
+    char ids[1][12];
+    int nids = 0;
+    extract_cusa_from_str(name, ids, &nids, 1);
+    if (nids != 1) return 0;
+    char boot[32];
+    snprintf(boot, sizeof(boot), "boot-%s.txt", ids[0]);
+    return pack_file_other_version(dir, boot, mine);
+}
+// ---- end beta pack: files of another version ----
 static void get_anon_console_id(char *out, size_t cap)
 {
     size_t n = 0;
@@ -2478,6 +2526,7 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
 
     for (int i = 0; i < nfiles; i++) {
         const char *nm = names[i];
+        if (pack_stale_file(cfgdir, nm, VCFG_VERSION)) continue;   // written by another version: not this beta's data
         if (!strncmp(nm, "profile-", 8) && i != best_prof) continue;
         if (has_named_scan && !strncmp(nm, "scan_", 5)) continue;
         if (strncmp(nm, "evpack-", 7) != 0 && fsizes[i] >= 8192u) {
