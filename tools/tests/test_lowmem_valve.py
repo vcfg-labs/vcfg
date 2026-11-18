@@ -960,6 +960,30 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     ASSERT(sceKernelAllocateDirectMemory(0, 0x20000000L, 0x1000000u, 0x10000u, 0, &stream_phys) == 0);
     ASSERT(sceKernelMapDirectMemory(&stream_va, 0x1000000u, 0x32, 0x10, stream_phys, 0x10000u) == 0);
     ASSERT(stream_va != NULL);
+    // the made-up address is above the pool: never one the kernel gave or will give the game (review 2026-11-18, A1:
+    // CUSA04437's real 2 MiB block and the synthetic 8 MiB shared 0x11e000000)
+    // ... or, as here, wholly inside the display block the plugin holds (the kernel cannot give that to the game)
+    ASSERT(g_shave_n >= 1 && g_shaves[g_shave_n - 1].real_len == 0 && g_shaves[g_shave_n - 1].phys == stream_phys);
+    ASSERT(stream_phys >= 0x20000000L ||
+           (g_pre_mem && stream_phys >= g_pre_mem_phys && stream_phys + 0x1000000L <= g_pre_mem_phys + (long)g_pre_size));
+    // a second synthetic chunk does not overlap the first, and one that no longer fits the held block leaves the pool
+    long stream_phys2 = 0;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x20000000L, 0x400000u, 0x10000u, 0, &stream_phys2) == 0);
+    ASSERT(stream_phys2 >= stream_phys + 0x1000000L || stream_phys2 + 0x400000L <= stream_phys);
+    ASSERT(stream_phys2 >= 0x20000000L ||
+           (g_pre_mem && stream_phys2 >= g_pre_mem_phys && stream_phys2 + 0x400000L <= g_pre_mem_phys + (long)g_pre_size));
+    // further chunks until the held block is used up: the first one that does not fit it must leave the pool
+    int syn_above = (stream_phys >= 0x20000000L) + (stream_phys2 >= 0x20000000L), syn_more = 0;
+    for (int k = 0; k < 12; k++) {
+        long pk = 0;
+        if (sceKernelAllocateDirectMemory(0, 0x20000000L, 0x400000u, 0x10000u, 0, &pk) != 0) break;
+        syn_more++;
+        ASSERT(pk >= 0x20000000L ||
+               (g_pre_mem && pk >= g_pre_mem_phys && pk + 0x400000L <= g_pre_mem_phys + (long)g_pre_size));
+        if (pk >= 0x20000000L) syn_above++;
+    }
+    printf("  synthetic chunks: %d more, %d above the pool (display block 0x%zx)\n", syn_more, syn_above, g_pre_size);
+    ASSERT(syn_above >= 1);
 
     // 3. Non-2MB-aligned giant BatchMap bundle in shave_mode=2 (CUSA28561 pattern):
     sim_reset(0x40000000u);

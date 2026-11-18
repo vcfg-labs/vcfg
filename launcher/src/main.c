@@ -2362,7 +2362,7 @@ static int pack_head_other_version(const char *head, size_t n, const char *mine)
         else continue;
         size_t q = p;
         while (q < n && head[q] > ' ') q++;
-        if (q == p) return 0;
+        if (q == p || q == n) return 0;                          // no value, or cut by the end of what was read: unknown
         return !(q - p == ml && memcmp(head + p, mine, ml) == 0);
     }
     return 0;
@@ -2381,6 +2381,22 @@ static int pack_file_other_version(const char *dir, const char *name, const char
 static int pack_stale_file(const char *dir, const char *name, const char *mine)
 {
     if (!strncmp(name, "boot-", 5) || !strncmp(name, "trace-", 6)) return pack_file_other_version(dir, name, mine);
+    // A crash file is judged by itself, never by the boot file next to it: another version may have run the title
+    // after the crash (or before it) and rewritten boot (review 2026-11-18, A2). The handler truncates the file and
+    // writes '  BUILD: version=' right under the '=== CRASH' line; a crash file without that line was written before
+    // the line existed, by an older version than any that packs with this code.
+    if (!strncmp(name, "crash-", 6)) {
+        char fp[256], head[1024];
+        snprintf(fp, sizeof(fp), "%s/%s", dir, name);
+        FILE *f = fopen(fp, "rb");
+        if (!f) return 0;
+        size_t n = fread(head, 1, sizeof(head) - 1, f);
+        fclose(f);
+        head[n] = 0;
+        const char *b = strstr(head, "BUILD: version=");
+        if (!b) return strstr(head, "=== CRASH") != NULL;        // a crash report without the build line: older
+        return pack_head_other_version(b + 7, n - (size_t)(b + 7 - head), mine);
+    }
     char ids[1][12];
     int nids = 0;
     extract_cusa_from_str(name, ids, &nids, 1);
