@@ -37,6 +37,7 @@ zeroes |v| >= 1024 where the clean clamps, as on standard targets). A uniform br
 constant, s_cbranch): with flags.z = 0 the old load and clean x scale run on the same values, bit for bit
 (tools/pcnet_port/wide_check.py)."""
 import json
+import os as _os
 import struct
 from pathlib import Path
 from emit import f, QW, QH, QN
@@ -92,6 +93,12 @@ USES = {'pc_cell': ('cellstat', 'gmv_key'), 'pc_splat': ('vprev', 'gmv_key'),
         'pc_pool': ('h1', 'e0'), 'pc_d1': ('e0', 'e1'), 'pc_d2': ('e1', 'e2'), 'pc_d3': ('e2', 'u'),
         'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'lg0', 'lg1', 'lg2'),
         'pc_out': ('vprev', 'corrected_flow', 'lg0', 'lg1', 'lg2'), 'pc_vcopy': ('vprev', 'zidx')}
+
+
+def hudfix_uses():
+    """HUDFIX A.3 / B read protect4 (T# 'hud') in pc_out: it must stay live from hud_anchor to pc_out in the net order"""
+    if (HUDFIX_KEEP or HUDFIX_PROTECT) and _os.environ.get('HUDFIX_STAND_ONLY') != '1':
+        USES['pc_out'] = USES['pc_out'] + ('protect4',)
 
 _W = None
 
@@ -485,12 +492,14 @@ def depths(k, s, g):
 STREAM = ('WB1', 'WB2', 'WAB2', 'WAB1', 'WA1', 'A0', 'B0', 'SA', 'SB', 'SAA')
 
 
-def stream(k, s, px, py, X, Y, g, sink):
-    """sample the candidates in STREAM order, sink(name, rgb) after each"""
+def stream(k, s, px, py, X, Y, g, sink, cf=None):
+    """sample the candidates in STREAM order, sink(name, rgb) after each; cf: corrected_flow at p if the caller
+    sampled it already (pc_out HUDFIX)"""
     from emit import TEXTURES
     u0 = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))
     v0 = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
-    cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), u0, v0)
+    if cf is None:
+        cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), u0, v0)
     # corrected_flow is in quarter cells: x 4 px, / W -> one v_mad per coordinate
     for n in STREAM:
         if n == 'WB1':
@@ -1099,6 +1108,31 @@ def pc_out(k, s):
         wn[n] = wk if n not in wn else k.fa(wn[n], wk)
     acc = [None] * 3
     b0 = {}
+    g = geometry(k, s, x, y, X, Y, vA, scale)
+    cf = None
+    if HUDFIX:
+        # source validity, before the stream (the test constants die before the 10 colour samples): a warped
+        # candidate whose sample point lies in the hud file gets weight 0, x the stationary-source keep of its side
+        # (A.3); the dropped weight goes to rem. Nothing dropped: the same weights bit for bit (select of the
+        # original value) and rem = 0 exactly (tot - 0 = tot)
+        from emit import TEXTURES
+        cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), k.fa(k.fm(X, f(1 / FW)), f(.5 / FW)),
+                         k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH)))
+        pts = dict(WB1=g['q1'], WB2=g['q2'], WAB1=g['b1'], WAB2=g['b2'], WA1=g['a1'],
+                   SA=(k.fa(X, k.fm(k.channel(cf, 0), f(4))), k.fa(Y, k.fm(k.channel(cf, 1), f(4)))),
+                   SB=(k.fs(X, k.fm(k.channel(cf, 0), f(4))), k.fs(Y, k.fm(k.channel(cf, 1), f(4)))),
+                   SAA=(k.fs(X, k.fm(k.channel(cf, 2), f(4))), k.fs(Y, k.fm(k.channel(cf, 3), f(4)))))
+        names = [n for n in STREAM if n in pts]
+        if HUDFIX_KEEP:
+            keep = _stationary_keep(k, s, X, Y, g)
+            rem = None
+            for n in names:
+                kept = k.fm(wn[n], keep[_side(n)])
+                d = k.fs(wn[n], kept)
+                rem = d if rem is None else k.fa(rem, d)
+                wn[n] = kept
+            tot = k.fs(tot, rem)
+        tot = _hud_drop(k, s, pts, names, wn, tot)
 
     def sink(n, c):
         if n == 'B0':
@@ -1106,16 +1140,118 @@ def pc_out(k, s):
         for j in range(3):
             t = k.fm(wn[n], c[j])
             acc[j] = t if acc[j] is None else k.fa(acc[j], t)
-    stream(k, s, x, y, X, Y, geometry(k, s, x, y, X, Y, vA, scale), sink)
+    stream(k, s, x, y, X, Y, g, sink, cf)
     inv = k.fn('amdgcn.rcp', tot)
-    # guard: a non-finite blend (NaN / inf logits) shows B(p) instead of black (never taken on the CPU checks)
-    good = k.op('and', k.compare('ogt', tot, f(0), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
+    # guard: a non-finite blend (NaN / inf logits) shows B(p) instead of black (never taken on the CPU checks).
+    # HUDFIX: the kept weight must reach .02 of the top candidate's (exp2(0) = 1, so the full sum is >= 1 and the
+    # test is the old tot > 0 whenever nothing was dropped); less = every source was invalid -> B(p)
+    good = k.op('and', k.compare('ogt', tot, f(.02 if HUDFIX else 0), 'float'),
+                k.compare('olt', tot, f(INF), 'float'), 'i1')
     # hud file (gtable dword 3, v2.36 packing as gmv.hud236): inside the rectangle / circle B(p), as the gather does
     # (and, as there, only with the hud236 runtime flag on).
     # The minimap turns with the camera, so A0 != B0 there and the net blends them (doubled icons) or warps it.
     use_b = k.op('or', k.op('xor', good, 'true', 'i1'), _hud_file(k, s, x, y), 'i1')
-    rgb = [k.sel(use_b, bq, k.clampf(k.fm(v_, inv), 0, 1)) for v_, bq in zip(acc, b0['c'])]
+    if HUDFIX and HUDFIX_PROTECT:
+        blend = _protect_dest(k, s, X, Y, [k.clampf(k.fm(v_, inv), 0, 1) for v_ in acc], b0)
+        rgb = [k.sel(use_b, bq, v_) for v_, bq in zip(blend, b0['c'])]
+    else:
+        rgb = [k.sel(use_b, bq, k.clampf(k.fm(v_, inv), 0, 1)) for v_, bq in zip(acc, b0['c'])]
     k.tstore('mid', x, y, k.vec(rgb + [f(1)]))
+
+
+# HUDFIX (pc_out, c2_out): A.2 source inside the hud file -> weight 0; A.3 stationary source (protect4 trust) with a
+# moving candidate -> weight x keep (tiers.tr_gather_fast ramps); B protect4.x at the destination -> still colour.
+# All gated by the runtime hud236 flag (gflags2 bit 3). Off here = the kernels of b59dbf6 (header bit for bit).
+HUDFIX = _os.environ.get('HUDFIX', '1') == '1'
+HUDFIX_KEEP = _os.environ.get('HUDFIX_KEEP', '0') == '1'
+HUDFIX_PROTECT = _os.environ.get('HUDFIX_PROTECT', '0') == '1'
+B_SIDE = ('WB1', 'WB2', 'SB')
+
+
+def _side(n):
+    return 'b' if n in B_SIDE else 'a'
+
+
+def _hud_drop(k, s, pts, names, wn, tot):
+    """A.2: weight 0 for a warped candidate whose sample point lies in the hud file (gtable dword 3, 8 px units, as
+    _hud_file), the dropped weight subtracted from tot. Uniform branches: no hud file or hud236 off -> nothing runs
+    (weights and tot as they were); circle (4th byte 0) or rectangle -> its own test only. In doubled pixel
+    coordinates e = 2 q - c2: circle c2 = 2 (x0, y0), inside |e|^2 <= (2 (r + 1))^2 (r + 1: a bilinear tap of the ring's
+    last pixel counts); rectangle [x0, x1) x [y0, y1) widened by 1 px: c2 = x0 + x1 - 1, inside |e| <= x1 - x0 + 2 per
+    axis. Per candidate 2 v_mad + (circle) 2 + 1 compare / (rectangle) 2 compares + select, sub, add. Updates wn in
+    place, returns the new tot."""
+    hudw = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
+    g2 = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
+    live = k.op('and', k.compare('ne', k.op('and', g2, 8), 0), k.compare('ne', hudw, 0), 'i1')
+    hb = [k.op('shl', k.op('and', k.op('lshr', hudw, 8 * j), 255), 3) for j in range(4)]
+    circ = k.compare('eq', hb[3], 0)
+    fl = lambda v: k.cast('sitofp', v, 'i32', 'float')  # noqa: E731
+    k.blocks = getattr(k, 'blocks', 0) + 1
+    n_ = k.blocks
+    lc = k.op('and', live, circ, 'i1')
+    lr = k.op('and', live, k.op('xor', circ, 'true', 'i1'), 'i1')
+    k.e(f'  br i1 {lc},label %hc{n_},label %hq{n_}')
+    k.e(f'hq{n_}:')
+    k.e(f'  br i1 {lr},label %hr{n_},label %hj{n_}')
+    outs = {}
+    for lab in ('hc', 'hr'):
+        k.e(f'{lab}{n_}:')
+        if lab == 'hc':
+            cx, cy = fl(k.op('shl', hb[0], 1)), fl(k.op('shl', hb[1], 1))
+            d1 = k.op('shl', k.op('add', hb[2], 1), 1)
+            r2 = fl(k.op('mul', d1, d1))
+        else:
+            cx = fl(k.op('add', hb[0], k.op('sub', hb[2], 1)))
+            cy = fl(k.op('add', hb[1], k.op('sub', hb[3], 1)))
+            hx = fl(k.op('add', k.op('sub', hb[2], hb[0]), 2))
+            hy = fl(k.op('add', k.op('sub', hb[3], hb[1]), 2))
+        rem = None
+        ws = {}
+        for n in names:
+            q = pts[n]
+            ex = k.fs(k.fm(q[0], f(2)), cx)
+            ey = k.fs(k.fm(q[1], f(2)), cy)
+            if lab == 'hc':
+                bad = k.compare('ole', k.fa(k.fm(ex, ex), k.fm(ey, ey)), r2, 'float')
+            else:
+                bad = k.op('and', k.compare('ole', k.fn('fabs', ex), hx, 'float'),
+                           k.compare('ole', k.fn('fabs', ey), hy, 'float'), 'i1')
+            ws[n] = k.sel(bad, f(0), wn[n])
+            d = k.fs(wn[n], ws[n])
+            rem = d if rem is None else k.fa(rem, d)
+        outs[lab] = (ws, k.fs(tot, rem))
+        k.e(f'  br label %hj{n_}')
+    k.e(f'hj{n_}:')
+    for n in names:
+        wn[n] = k.v(f'phi float [{wn[n]},%hq{n_}],[{outs["hc"][0][n]},%hc{n_}],[{outs["hr"][0][n]},%hr{n_}]')
+    return k.v(f'phi float [{tot},%hq{n_}],[{outs["hc"][1]},%hc{n_}],[{outs["hr"][1]},%hr{n_}]')
+
+
+def _stationary_keep(k, s, X, Y, g):
+    """per side the tr_gather_fast keep(): 1 - trust x shift, trust = sat((protect4.y at the side's sample point - .6)
+    / .4) (one read: q1 for the B side, a1 for the A side), shift = sat((max |q - p| / 4 cells - .8) / .65); x 0 with
+    hud236 off (keep = 1 exactly)"""
+    out = {}
+    for side, q in (('b', g['q1']), ('a', g['a1'])):
+        u = k.fm(k.fa(q[0], f(.5)), f(1 / FW))
+        v = k.fm(k.fa(q[1], f(.5)), f(1 / FH))
+        t = k.channel(k.tex('hud', u, v, True, 3), 1)
+        trust = k.clampf(k.fm(k.fs(t, f(.60)), f(1 / .40)), 0, 1)
+        ext = _mx(k, k.fn('fabs', k.fs(q[0], X)), k.fn('fabs', k.fs(q[1], Y)))
+        shift = k.clampf(k.fm(k.fs(ext, f(3.2)), f(1 / 2.6)), 0, 1)
+        g2 = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
+        out[side] = k.fs(f(1), k.fm(k.sel(k.compare('ne', k.op('and', g2, 8), 0), trust, f(0)), shift))
+    return out
+
+
+def _protect_dest(k, s, X, Y, blend, b0):
+    """protect4.x at the destination: lerp to the still colour B(p) (the hud file's colour; tr_gather_fast takes
+    (A + B) / 2, which costs 3 more VGPRs over the stream here). Exactly blend where protect is 0 or hud236 off."""
+    u = k.fm(k.fa(X, f(.5)), f(1 / FW))
+    v = k.fm(k.fa(Y, f(.5)), f(1 / FH))
+    g2 = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
+    p = k.sel(k.compare('ne', k.op('and', g2, 8), 0), k.channel(k.tex('hud', u, v, True, 1), 0), f(0))
+    return [k.sel(k.compare('ogt', p, f(0), 'float'), k.lerp(c, bq, p), c) for c, bq in zip(blend, b0['c'])]
 
 
 def _hud_file(k, s, x, y):
@@ -1151,3 +1287,4 @@ def pc_vcopy(k, s):
 
 
 EMITTERS = {n: globals()[n] for n in PASSES}
+hudfix_uses()

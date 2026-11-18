@@ -908,6 +908,16 @@ def c2_out(k, s):
     v2x, v2y = _vb_at_pix(k, vbd, PC._near(k, q2x, FW), PC._near(k, q2y, FH))
     b1 = (k.fa(q1x, v1x), k.fa(q1y, v1y))
     b2 = (k.fa(q2x, v2x), k.fa(q2y, v2y))
+    if PC.HUDFIX:
+        # HUDFIX A.2 as pc_out (pcnet._hud_drop): a warped candidate sampling the hud file gets weight 0
+        cfh = PC._img_sample(k, k.desc(TEXTURES['corrected'], 8), u, v)
+        vah = PC.va_pixel(k, s, x, y, None)
+        pts = dict(WB1=(q1x, q1y), WB2=(q2x, q2y), WAB1=b1, WAB2=b2,
+                   WA1=(k.fa(X, k.fm(vah[0], f(.5))), k.fa(Y, k.fm(vah[1], f(.5)))),
+                   SA=(k.fa(X, k.fm(k.channel(cfh, 0), f(4))), k.fa(Y, k.fm(k.channel(cfh, 1), f(4)))),
+                   SB=(k.fs(X, k.fm(k.channel(cfh, 0), f(4))), k.fs(Y, k.fm(k.channel(cfh, 1), f(4)))),
+                   SAA=(k.fs(X, k.fm(k.channel(cfh, 2), f(4))), k.fs(Y, k.fm(k.channel(cfh, 3), f(4)))))
+        tot = PC._hud_drop(k, s, pts, [n for n in PC.STREAM if n in pts], wn, tot)
     k.e(f'  br i1 {bic},label %bic_path,label %bil_path')
 
     k.e('bil_path:')
@@ -948,7 +958,8 @@ def c2_out(k, s):
     k.e('blend_join:')
     acc = [k.v(f'phi float [{bil_acc[j]},%bil_path],[{bic_acc[j]},%bica_done]') for j in range(3)]
     inv = k.fn('amdgcn.rcp', tot)
-    good = k.op('and', k.compare('ogt', tot, f(0), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
+    # HUDFIX: kept weight under .02 of the top candidate's (the full sum is >= 1) -> B(p), as pc_out
+    good = k.op('and', k.compare('ogt', tot, f(.02 if PC.HUDFIX else 0), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
     use_b = k.op('or', k.op('xor', good, 'true', 'i1'), PC._hud_file(k, s, x, y), 'i1')
     k.e(f'  br i1 {use_b},label %use_b_raw,label %use_blend')
     k.e('use_b_raw:')

@@ -9,7 +9,7 @@
 #define CV_GUIDE_OFFSET 7755264u
 #define CV_HISTORY_OFFSET 15663104u
 #define CV_CODE_OFFSET 24051712u
-#define CV_POOL_BYTES 24838144u
+#define CV_POOL_BYTES 24903680u
 #define CV_WEIGHT_OFFSET 10813440u
 #define CV_WEIGHT_BYTES 4827520u
 #define CV_FLOW_OFFSET 9316352u
@@ -28,8 +28,8 @@
 #define CV_ZTEX 2720u
 #define CV_DEPTH_A_INDEX 136u
 #define CV_DEPTH_B_INDEX 137u
-#define CV_DEPTH_A_OFFSET 24313856u
-#define CV_DEPTH_B_OFFSET 24573184u
+#define CV_DEPTH_A_OFFSET 24379392u
+#define CV_DEPTH_B_OFFSET 24638720u
 #define CV_DEPTH_BYTES 259200u
 #define CV_MV_FG 1u
 #define CV_GTABLE 2752u
@@ -52,7 +52,7 @@ static const uint8_t cv_mv_order[] = { 0, 1, 2, 3, 4, 84, 89, 90, 91, 92, 93, 10
 #define CV_PC_WB 3264u
 #define CV_PC_WB_BYTES 8448u
 #define CV_PC_WB_VQ_OFFSET 4827648u
-#define CV_PC_WB_PCL_OFFSET 296192u
+#define CV_PC_WB_PCL_OFFSET 302336u
 #define CV_PC_VPREV_OFFSET 9316352u
 #define CV_PC_CELLSTAT_OFFSET 3113472u
 #define CV_PC_NBR_OFFSET 5187072u
@@ -223,8 +223,8 @@ static const struct { uint32_t offset, bytes; } cv_buffer[] = {
     { 7755264u, 1036800u }, /* edge_guide4 */
     { 6718464u, 518400u }, /* zero_weight */
     { 10813440u, 4827520u }, /* weights */
-    { 24313856u, 259200u }, /* depth_a */
-    { 24573184u, 259200u }, /* depth_b */
+    { 24379392u, 259200u }, /* depth_a */
+    { 24638720u, 259200u }, /* depth_b */
 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass[] = {
     { "box8", cv_box8, 2048u, 0x002c01c7u, 0x00030184u, 60u, 135u, 0u },
@@ -333,46 +333,46 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "pc_d3", cv_pc_d3, 4352u, 0x002c01c8u, 0x00000184u, 507u, 1u, 210176u },
     { "pc_l5a", cv_pc_l5a, 1536u, 0x002c0087u, 0x00000184u, 2025u, 1u, 214528u },
     { "pc_l5", cv_pc_l5, 3072u, 0x002c0186u, 0x00000184u, 2025u, 1u, 216064u },
-    { "pc_out", cv_pc_out, 2560u, 0x002c020du, 0x00000184u, 32400u, 1u, 219136u },
-    { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 221696u },
-    { "c2_tp_cost", cv_c2_tp_cost, 768u, 0x002c0143u, 0x00000184u, 2025u, 1u, 222464u },
-    { "c2_tp_pick", cv_c2_tp_pick, 2048u, 0x002c0104u, 0x00030184u, 60u, 34u, 223232u },
-    { "c2_anchor", cv_c2_anchor, 2560u, 0x002c00c7u, 0x00000184u, 2025u, 1u, 225280u },
-    { "c2_splat", cv_c2_splat, 1024u, 0x002c0141u, 0x00000184u, 2025u, 1u, 227840u },
-    { "c2_resolve", cv_c2_resolve, 1792u, 0x002c0103u, 0x00000184u, 2025u, 1u, 228864u },
-    { "c2_feat", cv_c2_feat, 10496u, 0x002c01ceu, 0x00028184u, 8100u, 1u, 230656u },
-    { "c2_vb", cv_c2_vb, 1536u, 0x002c00c4u, 0x00000184u, 2025u, 1u, 241152u },
-    { "c2_cf", cv_c2_cf, 512u, 0x002c0081u, 0x00000184u, 2025u, 1u, 242688u },
-    { "c2_out", cv_c2_out, 4608u, 0x002c028fu, 0x00000184u, 32400u, 1u, 243200u },
-    { "tr_pyr_feat", cv_tr_pyr_feat, 1024u, 0x002c0145u, 0x00000184u, 674u, 1u, 247808u },
-    { "tr_seed30", cv_tr_seed30, 1280u, 0x002c0106u, 0x00000184u, 8u, 1u, 248832u },
-    { "tr_seed60", cv_tr_seed60, 512u, 0x002c00c1u, 0x00000184u, 32u, 1u, 250112u },
-    { "tr_lk_pyr", cv_tr_lk_pyr, 2048u, 0x002c0146u, 0x00038184u, 30u, 17u, 250624u },
-    { "tr_copy_pyr", cv_tr_copy_pyr, 256u, 0x002c0080u, 0x00000184u, 1013u, 1u, 252672u },
-    { "tr_box_pyr", cv_tr_box_pyr, 1280u, 0x002c0103u, 0x00000184u, 507u, 1u, 252928u },
-    { "tr_up_pyr", cv_tr_up_pyr, 1024u, 0x002c00c3u, 0x00000184u, 507u, 1u, 254208u },
-    { "tr_adv_lvl", cv_tr_adv_lvl, 256u, 0x002c0080u, 0x00000184u, 1u, 1u, 255232u },
-    { "tr_up240_q", cv_tr_up240_q, 1280u, 0x002c0084u, 0x00000184u, 2025u, 1u, 255488u },
-    { "tr_lite_base", cv_tr_lite_base, 768u, 0x002c0104u, 0x00000184u, 2025u, 1u, 256768u },
-    { "tr_pair_cost", cv_tr_pair_cost, 768u, 0x002c0103u, 0x00000184u, 2025u, 1u, 257536u },
-    { "tr_mix_mask", cv_tr_mix_mask, 1024u, 0x002c0103u, 0x00000184u, 2025u, 1u, 258304u },
-    { "tr_gather_fast", cv_tr_gather_fast, 768u, 0x002c0183u, 0x00000184u, 32400u, 1u, 259328u },
+    { "pc_out", cv_pc_out, 3584u, 0x002c020du, 0x00000184u, 32400u, 1u, 219136u },
+    { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 222720u },
+    { "c2_tp_cost", cv_c2_tp_cost, 768u, 0x002c0143u, 0x00000184u, 2025u, 1u, 223488u },
+    { "c2_tp_pick", cv_c2_tp_pick, 2048u, 0x002c0104u, 0x00030184u, 60u, 34u, 224256u },
+    { "c2_anchor", cv_c2_anchor, 2560u, 0x002c00c7u, 0x00000184u, 2025u, 1u, 226304u },
+    { "c2_splat", cv_c2_splat, 1024u, 0x002c0141u, 0x00000184u, 2025u, 1u, 228864u },
+    { "c2_resolve", cv_c2_resolve, 1792u, 0x002c0103u, 0x00000184u, 2025u, 1u, 229888u },
+    { "c2_feat", cv_c2_feat, 10496u, 0x002c01ceu, 0x00028184u, 8100u, 1u, 231680u },
+    { "c2_vb", cv_c2_vb, 1536u, 0x002c00c4u, 0x00000184u, 2025u, 1u, 242176u },
+    { "c2_cf", cv_c2_cf, 512u, 0x002c0081u, 0x00000184u, 2025u, 1u, 243712u },
+    { "c2_out", cv_c2_out, 5632u, 0x002c028fu, 0x00000184u, 32400u, 1u, 244224u },
+    { "tr_pyr_feat", cv_tr_pyr_feat, 1024u, 0x002c0145u, 0x00000184u, 674u, 1u, 249856u },
+    { "tr_seed30", cv_tr_seed30, 1280u, 0x002c0106u, 0x00000184u, 8u, 1u, 250880u },
+    { "tr_seed60", cv_tr_seed60, 512u, 0x002c00c1u, 0x00000184u, 32u, 1u, 252160u },
+    { "tr_lk_pyr", cv_tr_lk_pyr, 2048u, 0x002c0146u, 0x00038184u, 30u, 17u, 252672u },
+    { "tr_copy_pyr", cv_tr_copy_pyr, 256u, 0x002c0080u, 0x00000184u, 1013u, 1u, 254720u },
+    { "tr_box_pyr", cv_tr_box_pyr, 1280u, 0x002c0103u, 0x00000184u, 507u, 1u, 254976u },
+    { "tr_up_pyr", cv_tr_up_pyr, 1024u, 0x002c00c3u, 0x00000184u, 507u, 1u, 256256u },
+    { "tr_adv_lvl", cv_tr_adv_lvl, 256u, 0x002c0080u, 0x00000184u, 1u, 1u, 257280u },
+    { "tr_up240_q", cv_tr_up240_q, 1280u, 0x002c0084u, 0x00000184u, 2025u, 1u, 257536u },
+    { "tr_lite_base", cv_tr_lite_base, 768u, 0x002c0104u, 0x00000184u, 2025u, 1u, 258816u },
+    { "tr_pair_cost", cv_tr_pair_cost, 768u, 0x002c0103u, 0x00000184u, 2025u, 1u, 259584u },
+    { "tr_mix_mask", cv_tr_mix_mask, 1024u, 0x002c0103u, 0x00000184u, 2025u, 1u, 260352u },
+    { "tr_gather_fast", cv_tr_gather_fast, 768u, 0x002c0183u, 0x00000184u, 32400u, 1u, 261376u },
 };
 #define CV_RETAIN_PASS 88u
 #define CV_720_COUNT 5u
-#define CV_CODE_ALL_BYTES 275456u
+#define CV_CODE_ALL_BYTES 279552u
 static const uint8_t cv_720_of[] = { 87, 93, 106, 116, 129 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass720[] = {
-    { "screen_gather_720", cv_screen_gather_720, 1792u, 0x002c0289u, 0x00000184u, 32400u, 1u, 261120u },
-    { "gmv_gather_720", cv_gmv_gather_720, 3840u, 0x002c028fu, 0x00000184u, 32400u, 1u, 262912u },
-    { "pc_out_720", cv_pc_out_720, 2816u, 0x002c020du, 0x00000184u, 32400u, 1u, 266752u },
-    { "c2_out_720", cv_c2_out_720, 4864u, 0x002c028fu, 0x00000184u, 32400u, 1u, 269568u },
-    { "tr_gather_fast_720", cv_tr_gather_fast_720, 1024u, 0x002c0183u, 0x00000184u, 32400u, 1u, 274432u },
+    { "screen_gather_720", cv_screen_gather_720, 1792u, 0x002c0289u, 0x00000184u, 32400u, 1u, 263168u },
+    { "gmv_gather_720", cv_gmv_gather_720, 3840u, 0x002c028fu, 0x00000184u, 32400u, 1u, 264960u },
+    { "pc_out_720", cv_pc_out_720, 3840u, 0x002c020cu, 0x00000184u, 32400u, 1u, 268800u },
+    { "c2_out_720", cv_c2_out_720, 5888u, 0x002c028fu, 0x00000184u, 32400u, 1u, 272640u },
+    { "tr_gather_fast_720", cv_tr_gather_fast_720, 1024u, 0x002c0183u, 0x00000184u, 32400u, 1u, 278528u },
 };
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of; } cv_passw[] = {
-    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 260096u, 90u },
+    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 262144u, 90u },
 };
 #define CV_PCL_SCRATCH_BYTES 9371648u
 #define CV_PCL_RESET_OFFSET 0u
@@ -542,24 +542,24 @@ static const struct { uint32_t offset, bytes; } cv_buffer_pcl[] = {
     { 1040384u, 1036800u }, /* edge_guide4 */
     { 0u, 0u }, /* zero_weight */
     { 0u, 0u }, /* weights */
-    { 24313856u, 259200u }, /* depth_a (cv_addr: after the pc-lite scratch) */
-    { 24573184u, 259200u }, /* depth_b (cv_addr: after the pc-lite scratch) */
+    { 24379392u, 259200u }, /* depth_a (cv_addr: after the pc-lite scratch) */
+    { 24638720u, 259200u }, /* depth_b (cv_addr: after the pc-lite scratch) */
 };
 static const uint32_t cv_pc_buf_pcl[][2] = { { 3328u, 518400u }, { 1040384u, 2073600u }, { 3113984u, 1036800u }, { 8297984u, 1036800u }, { 6224384u, 2073600u }, { 1040384u, 3110400u }, { 7261184u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 6224384u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 8297984u, 1036800u }, { 9334784u, 32400u } };
 #define CV_HY_COUNT 5u
-#define CV_CODE_HY_BYTES 29184u
+#define CV_CODE_HY_BYTES 31232u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of, m720; } cv_passy[] = {
-    { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 275456u, 0u, 0u },
-    { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 277760u, 88u, 0u },
-    { "pc_feat_y", cv_pc_feat_y, 12032u, 0x002c030fu, 0x00040184u, 8100u, 1u, 278272u, 98u, 0u },
-    { "pc_out_y", cv_pc_out_y, 2816u, 0x002c028eu, 0x00000184u, 32400u, 1u, 290304u, 106u, 0u },
-    { "pc_out_720_y", cv_pc_out_720_y, 3072u, 0x002c028cu, 0x00000184u, 32400u, 1u, 293120u, 106u, 1u },
+    { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 279552u, 0u, 0u },
+    { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 281856u, 88u, 0u },
+    { "pc_feat_y", cv_pc_feat_y, 12032u, 0x002c030fu, 0x00040184u, 8100u, 1u, 282368u, 98u, 0u },
+    { "pc_out_y", cv_pc_out_y, 3840u, 0x002c028cu, 0x00000184u, 32400u, 1u, 294400u, 106u, 0u },
+    { "pc_out_720_y", cv_pc_out_720_y, 4096u, 0x002c028cu, 0x00000184u, 32400u, 1u, 298240u, 106u, 1u },
 };
 #define CV_C2 1u
 #define CV_CTABLE 3280u
 #define CV_PC_WB_C2_OFFSET 4836096u
 #define CV_C2_NVBUF 7u
-static const uint32_t cv_c2_vbuf[][2] = { { 3538944u, 1036800u }, { 9840640u, 518400u }, { 24313856u, 518400u }, { 2073600u, 1036800u }, { 6718464u, 2073600u }, { 7755264u, 518400u }, { 8273664u, 518400u } };
+static const uint32_t cv_c2_vbuf[][2] = { { 3538944u, 1036800u }, { 9840640u, 518400u }, { 24379392u, 518400u }, { 2073600u, 1036800u }, { 6718464u, 2073600u }, { 7755264u, 518400u }, { 8273664u, 518400u } };
 static const uint32_t cv_pc_buf_c2[][2] = { { 9316352u, 518400u }, { 2073600u, 1036800u }, { 4644864u, 1036800u }, { 5681664u, 1036800u }, { 6718464u, 2073600u }, { 0u, 3110400u }, { 5681664u, 777600u }, { 6718464u, 1036800u }, { 5681664u, 1036800u }, { 6718464u, 777600u }, { 5681664u, 1036800u }, { 6718464u, 1036800u }, { 7755264u, 1036800u }, { 10749952u, 32400u } };
 #define CV_C2_COUNT 100u
 #define CV_C2_WAIT 98u

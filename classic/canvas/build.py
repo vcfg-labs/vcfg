@@ -554,7 +554,14 @@ def build(args):
         # a tie keeps the first schedule of 'order'
         waves=lambda v,s_:min(10,256//((v+3)&~3),512//(((s_+7)//8+1)*8))
         pick=None
+        # HUDFIX: a pcnet pass that fits neither schedule (pc_out_720_y: 64 VGPRs + scratch) tries the min-register
+        # scheduler last; passes that fit keep exactly the code of before
+        minreg=['-amdgpu-sched-strategy=iterative-minreg']
+        if best:
+            order=order+[minreg]
         for flags in order:
+            if flags is minreg and pick is not None:
+                break
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
             asm=subprocess.run([*cmd,'-filetype=asm',str(path),'-o','-'],capture_output=True,text=True,check=True).stdout
             nv=stat(asm,'NumVgprs')
