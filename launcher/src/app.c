@@ -372,10 +372,11 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
 // is always shown. The app does not know the running game, so only the dependency between settings is shown.
 static int settings_row_visible(const Settings *s, int lock20, int row)
 {
-    if (row == 1) return s->fg != 0;
-    if (row == 5) return s->fg != 0 && s->preset != 1 && !lock20;
-    if (row == 6) return s->fg != 0 && !lock20;
-    return row >= 0 && row <= 7;
+    // SLIM (owner, 2026-11-18): the app offers frame generation, the overlay and what follows them. Mode (1),
+    // Sharpness (2), Anti-aliasing (3), Below 30 FPS (5) and Low latency (6) are gone from every panel: the plugin
+    // fixes them off (classic/source/main.c cfg_slim), a row for them would promise what no longer happens.
+    (void)s; (void)lock20;
+    return row == 0 || row == 4 || row == 7;
 }
 static int settings_lock20(const App *a, const Game *g)
 {
