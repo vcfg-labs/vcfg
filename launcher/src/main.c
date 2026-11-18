@@ -2863,6 +2863,18 @@ static void do_launch_game(App *a, Canvas *c, uint32_t *back)
         }
     }
 
+    // For the PC's console control (tools/vctl): how far the launch utility's launch function lies after the exported
+    // sceSystemServiceLaunchApp. It is measured HERE, in our own process, by the search above that has run before
+    // every launch since 2.x - a mistake in it ends only this app. vctl, which runs inside a system process, never
+    // searches: it gets this number from the PC. Written only when the initializer sits where the search expects it.
+    if (p_sys && p_launch && p_init && (uintptr_t)p_launch > (uintptr_t)p_sys &&
+        (uintptr_t)p_init + 0x20 == (uintptr_t)p_launch) {
+        char rl[64];
+        int rn = snprintf(rl, sizeof(rl), "rel=%08llx\nbuild=%lld\n",
+                          (unsigned long long)((uintptr_t)p_launch - (uintptr_t)p_sys), (long long)VCFG_BUILD_EPOCH);
+        write_all(CFGDIR "/lnc_rel", rl, (size_t)rn);
+    }
+
     int init_rc = p_init ? p_init() : -1;
 
     // Hardware SceLncService IPC expects a 24-byte (0x18) packed parameter struct:

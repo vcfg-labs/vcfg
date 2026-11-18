@@ -24,6 +24,9 @@ if ($sec -match '\.got' -or $sec -match '\.rela\.dyn') { throw "vctl has a GOT o
 Write-Host "reloc check: no R_X86_64_RELATIVE / GOT / .rela.dyn"
 Run "$ll/ld.lld.exe" @("$out/vctl.o", '-o', "$out/vctl.bin", '-m', 'elf_x86_64', '-e', '_start',
     '--oformat', 'binary', '-T', (Join-Path $root 'tools/physhm_creator/raw.ld'), '--build-id=none')
-[IO.File]::WriteAllText("$out/vctl.src.sha256", (Get-FileHash "$PSScriptRoot/vctl.c" -Algorithm SHA256).Hash.ToLower() + "  vctl.c`n")
+# both hashes go to a TRACKED file: a reviewer can rebuild and compare, the test and the PC refuse any other pair
+$hs = (Get-FileHash "$PSScriptRoot/vctl.c" -Algorithm SHA256).Hash.ToLower()
+$hb = (Get-FileHash "$out/vctl.bin" -Algorithm SHA256).Hash.ToLower()
+[IO.File]::WriteAllText("$PSScriptRoot/BUILD.sha256", "$hs  vctl.c`n$hb  vctl.bin`n")
 $i = Get-Item "$out/vctl.bin"
 Write-Host ("{0}  {1} bytes  SHA256 {2}" -f $i.Name, $i.Length, (Get-FileHash "$out/vctl.bin" -Algorithm SHA256).Hash)

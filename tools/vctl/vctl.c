@@ -8,20 +8,25 @@
 // host). A missing symbol or a refused call is written to the log and nothing is called.
 //
 // Commands (one line, single spaces, nothing after it; <req> = 8 hex digits chosen by the PC run that owns the call):
-//   <req> probe                          resolve the exported names and ask the kernel where the library is mapped;
-//                                        prints the segments; reads NO byte of system code, calls nothing
-//   <req> scan                           probe + the search for the two unexported functions inside the checked
-//                                        segment (reads code bytes there); calls nothing
-//   <req> appid  CUSAxxxxx               the running app id (on the owner's firmware: of the big app, whatever it is)
-//   <req> kill   CUSAxxxxx <appid hex8>  close the app ONLY when the running app id is exactly the given one (the id
-//                                        the same run got from its own launch): another app in front is never closed
-//   <req> launch CUSAxxxxx <userid>      start the title for that user (the id is in /data/vcfg_launcher.log: 'uid=')
-// The command file is removed as soon as it is read (one command, one run). The log ends with 'END <req>': the PC
-// accepts only the answer that carries its own request number.
+//   <req> probe                                resolve the exported names; calls nothing
+//   <req> appid  CUSAxxxxx <rel>               the running app id (on the owner's firmware: of the big app, whatever
+//                                              it is)
+//   <req> kill   CUSAxxxxx <appid hex8> <rel>  close the app ONLY when the running app id is exactly the given one
+//                                              (the id the same run got from its own launch): another app in front
+//                                              is never closed
+//   <req> launch CUSAxxxxx <userid> <rel>      start the title for that user (the id is in /data/vcfg_launcher.log)
+// <rel> (8 hex digits): where the launch utility's own launch function lies after the exported
+// sceSystemServiceLaunchApp, in bytes; 00000000 = use exported names only. The command file is removed as soon as it
+// is read (one command, one run). The log ends with 'END <req>': the PC accepts only the answer with its own number.
 //
-// Safety (review of 2026-11-18): no byte of system code is read before the address is proven to lie inside an
-// executable segment of the launch service library (module info, syscall 593); a refused initializer ends the run
-// with nothing called.
+// Safety (reviews of 2026-11-18). This code reads NO byte of system code and asks the kernel nothing about the
+// library's memory: the only system calls are the file ones, getpid, the process path, and the dynamic linker's
+// load (594) and name lookup (591) - the ones the first console run made - plus unlink of its own command file.
+// The two functions the library does not export (the launch utility's initializer and launch) are NOT searched for
+// here. The VCFG launcher finds them in ITS OWN process, where it has always done so before every launch and where
+// a mistake ends only our own app, checks the byte patterns there, and writes the distance from the exported
+// function to /data/bb_probe/lnc_rel. It is the same library file on the same console, so the distance is the same
+// in every process; the PC passes it here as <rel>. A refused initializer ends the run with nothing else called.
 //
 // No SDK, no libc, no relocations (the build asserts it), like whereami.c / creator.c in tools/physhm_creator.
 
@@ -38,12 +43,19 @@ typedef unsigned long uintptr_t;
 #ifdef VC_HOST_TEST
 typedef struct {
     int64_t (*sys)(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int *err);
+    /* the two calls that may go to an address computed from the launcher's distance: the test sees the address */
+    int (*init)(void *fn);
+    int (*launch)(void *fn, const char *title, void *blk);
 } VcOps;
 static const VcOps *g_vc_ops;
 #define VC_SYS(n, a1, a2, a3, a4, a5, a6, errp)                                                                     \
     g_vc_ops->sys((n), (int64_t)(intptr_t)(a1), (int64_t)(intptr_t)(a2), (int64_t)(intptr_t)(a3),                   \
                   (int64_t)(intptr_t)(a4), (int64_t)(intptr_t)(a5), (int64_t)(intptr_t)(a6), (errp))
+#define VC_CALL_INIT(fn) g_vc_ops->init(fn)
+#define VC_CALL_LAUNCH(fn, title, blk) g_vc_ops->launch((fn), (title), (blk))
 #else
+#define VC_CALL_INIT(fn) ((VcInitFn)(fn))()
+#define VC_CALL_LAUNCH(fn, title, blk) ((VcLaunchFn)(fn))((title), 0, (blk))
 static int64_t vc_raw(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int *err);
 #define VC_SYS(n, a1, a2, a3, a4, a5, a6, errp)                                                                     \
     vc_raw((n), (int64_t)(intptr_t)(a1), (int64_t)(intptr_t)(a2), (int64_t)(intptr_t)(a3),                          \
@@ -104,22 +116,9 @@ static int vc_hex8(const char *t, uint32_t *out)
     return 1;
 }
 
-/* the kernel's module info (syscall 593, the block sceKernelGetModuleInfo fills): where the library is mapped */
-typedef struct { const unsigned char *addr; uint32_t size; int32_t prot; } VcSeg;
-typedef struct { uint64_t size; char name[256]; VcSeg seg[4]; uint32_t nseg; unsigned char fp[20]; } VcModInfo;
-_Static_assert(sizeof(VcModInfo) == 0x160, "module info block");
-/* 1 when [p, p+len) lies inside one readable and executable segment of the module. Addresses are compared as
-   numbers: a candidate address is not a pointer into anything until this says so. */
-static int vc_in_seg(const VcModInfo *mi, uintptr_t p, uint64_t len)
-{
-    for (uint32_t i = 0; i < mi->nseg && i < 4; i++) {
-        const VcSeg *s = &mi->seg[i];
-        uintptr_t a = (uintptr_t)s->addr;
-        if ((s->prot & 5) != 5 || !a || s->size < len) continue;
-        if (p >= a && (uint64_t)(p - a) <= (uint64_t)s->size - len) return 1;
-    }
-    return 0;
-}
+/* A distance the launcher can have measured: its search accepts a near call at +0x28..+0x58 of the exported function
+   with a displacement between 0x800 and 0x3000, and functions of the library start on 16-byte boundaries. */
+static int vc_rel_ok(uint32_t rel) { return rel > 0x82du && rel < 0x305du && (rel & 15u) == 0; }
 
 /* SceLncService takes a 24-byte packed parameter block (the launcher's working call, launcher/src/main.c) */
 typedef struct __attribute__((packed)) {
@@ -149,7 +148,7 @@ static int vc_main(void)
     VcCtx *c = &cx;
     int e = 0;
     char cmd[96];
-    char *tok[4];
+    char *tok[5];
     const char *req = "-", *verb = "", *title = "", *arg = "";
     int nt = 1, bad = 0, stuck = 0;
     int64_t n = 0;
@@ -181,14 +180,14 @@ static int vc_main(void)
         if (n < 0) n = 0;
         if (n >= (int64_t)sizeof(cmd) - 1) bad = 1;           /* longer than any command: not ours */
         cmd[n] = 0;
-        tok[0] = cmd; tok[1] = tok[2] = tok[3] = cmd + n;
+        tok[0] = cmd; tok[1] = tok[2] = tok[3] = tok[4] = cmd + n;
         int64_t i = 0;
         for (; i < n; i++) {
             char ch = cmd[i];
             if (ch == '\n' || (ch == '\r' && i + 1 < n && cmd[i + 1] == '\n')) break;
             if (ch == ' ') {
                 cmd[i] = 0;
-                if (nt < 4) tok[nt] = cmd + i + 1;
+                if (nt < 5) tok[nt] = cmd + i + 1;
                 nt++;
             } else if (ch < 0x21 || ch > 0x7e) bad = 1;
         }
@@ -197,29 +196,33 @@ static int vc_main(void)
             cmd[i] = 0;
             if (after != n) bad = 1;
         }
-        if (nt > 4) bad = 1;
-        for (int k = 0; k < nt && k < 4; k++) if (!*tok[k]) bad = 1;
+        if (nt > 5) bad = 1;
+        for (int k = 0; k < nt && k < 5; k++) if (!*tok[k]) bad = 1;
     }
-    uint32_t reqv = 0, want_id = 0;
+    uint32_t reqv = 0, want_id = 0, rel = 0;
     if (!bad && vc_hex8(tok[0], &reqv)) req = tok[0]; else bad = 1;
     if (!bad && nt >= 2) verb = tok[1];
     if (!bad && nt >= 3) title = tok[2];
     if (!bad && nt >= 4) arg = tok[3];
     vc_s(c, "req "); vc_s(c, req); vc_s(c, " command '"); vc_s(c, verb); vc_s(c, "' title '"); vc_s(c, title); vc_s(c, "'");
     vc_end(c);
-    int is_probe = vc_eq(verb, "probe") && nt == 2, is_appid = vc_eq(verb, "appid") && nt == 3;
-    int is_kill = vc_eq(verb, "kill") && nt == 4, is_launch = vc_eq(verb, "launch") && nt == 4;
-    int is_scan = vc_eq(verb, "scan") && nt == 2;
+    int is_probe = vc_eq(verb, "probe") && nt == 2, is_appid = vc_eq(verb, "appid") && nt == 4;
+    int is_kill = vc_eq(verb, "kill") && nt == 5, is_launch = vc_eq(verb, "launch") && nt == 5;
     if (stuck) {
         vc_s(c, "RESULT VCTL-REFUSED the command file cannot be removed, nothing called"); vc_end(c);
         goto done;
     }
-    if (bad || (!is_probe && !is_scan && !is_appid && !is_kill && !is_launch)) {
+    if (bad || (!is_probe && !is_appid && !is_kill && !is_launch)) {
         vc_s(c, "RESULT VCTL-REFUSED not a whole known command, nothing called"); vc_end(c);
         goto done;
     }
-    if (!is_probe && !is_scan && !vc_title_ok(title)) {
+    if (!is_probe && !vc_title_ok(title)) {
         vc_s(c, "RESULT VCTL-REFUSED bad title id, nothing called"); vc_end(c);
+        goto done;
+    }
+    /* the last field of every command but probe: the distance measured by the launcher, or 00000000 */
+    if (!is_probe && (!vc_hex8(tok[nt - 1], &rel) || (rel && !vc_rel_ok(rel)))) {
+        vc_s(c, "RESULT VCTL-REFUSED the distance is not one the launcher can have measured, nothing called"); vc_end(c);
         goto done;
     }
     if (is_kill && (!vc_hex8(arg, &want_id) || (int32_t)want_id <= 0)) {
@@ -248,11 +251,9 @@ static int vc_main(void)
         goto done;
     }
     void *p_init = 0, *p_launch = 0, *p_appid = 0, *p_kill = 0;
-    /* the sceLncUtil* functions: from the launch utility library when the system has one, else from this library */
-    int h2 = -1;
-    int64_t rl = VC_SYS(594, "/system/common/lib/libSceLncUtil.sprx", 0, &h2, 0, 0, 0, &e);
-    vc_s(c, "lnc util module load -> "); vc_d(c, rl); vc_s(c, " errno "); vc_d(c, e); vc_s(c, " handle "); vc_d(c, h2); vc_end(c);
-    int hl = (rl == 0 && h2 >= 0) ? h2 : handle;
+    /* the sceLncUtil* names are asked from this library only: no second library is loaded into the host process
+       (the owner's firmware has no separate launch utility library, and a load is never undone here) */
+    int hl = handle;
     int64_t r1 = VC_SYS(591, hl, "sceLncUtilInitialize", &p_init, 0, 0, 0, &e);
     int64_t r2 = VC_SYS(591, hl, "sceLncUtilLaunchApp", &p_launch, 0, 0, 0, &e);
     int64_t r3 = VC_SYS(591, hl, "sceLncUtilGetAppId", &p_appid, 0, 0, 0, &e);
@@ -265,56 +266,20 @@ static int vc_main(void)
     if (VC_SYS(591, handle, "sceSystemServiceKillApp", &p_sk, 0, 0, 0, &e) != 0) p_sk = 0;
     if (r1 != 0) p_init = 0;
     if (r2 != 0) p_launch = 0;
-    /* The launch utility's initializer is not exported, and without it the service answers 0x80940001 (the second
-       console step). The launcher (launcher/src/main.c, do_launch_game) finds it the same way on this firmware and
-       calls it at every launch: sceSystemServiceLaunchApp makes a near call to sceLncUtilLaunchApp, and
-       sceLncUtilInitialize sits 0x20 bytes before that. Every byte pattern is checked; no match, no call.
-       Nothing is read on trust: the kernel says where the library's code is mapped, and every byte looked at (the
-       exported function's first 0x60 bytes, the call target and the 0x20 bytes before it) must lie inside that
-       code. No module info, or an address outside it: no search, the functions stay unknown. */
+    /* The launch utility's initializer and launch are not exported, and without the initializer the service answers
+       0x80940001 (the second console step). They are not looked for here: the launcher measured, in its own process,
+       how far its launch function lies after the exported one (the initializer sits 0x20 bytes before it), and the
+       command carries that distance. Only arithmetic on the exported function's address; nothing is read. */
     int derived = 0;
-    /* The block is the one sceKernelGetModuleInfo fills (OpenOrbis OrbisKernelModuleInfo, 0x160 bytes; the plugin
-       reads it on this console in every game). It sits in a larger area whose rest is a known pattern: if the
-       kernel wrote more than 0x160 bytes the layout is not the assumed one and nothing is taken from it. */
-    union { VcModInfo mi; unsigned char room[0x400]; } mb;
-    VcModInfo *mi = &mb.mi;
-    for (unsigned i = sizeof(VcModInfo); i < sizeof(mb.room); i++) mb.room[i] = 0xA5;
-    mi->size = sizeof(VcModInfo);
-    mi->nseg = 0;
-    int64_t rm = VC_SYS(593, handle, mi, 0, 0, 0, 0, &e);
-    int past = 0;
-    for (unsigned i = sizeof(VcModInfo); i < sizeof(mb.room); i++) if (mb.room[i] != 0xA5) past = 1;
-    int mapped = rm == 0 && !past && mi->size == sizeof(VcModInfo) && mi->nseg >= 1 && mi->nseg <= 4;
-    vc_s(c, "module info -> "); vc_d(c, rm); vc_s(c, " segments "); vc_d(c, mapped ? (int64_t)mi->nseg : 0);
-    if (past) vc_s(c, " (the kernel wrote past the block: layout unknown, not used)");
+    if (!is_probe && rel && p_sl && (!p_launch || !p_init)) {
+        uintptr_t lu = (uintptr_t)p_sl + (uintptr_t)rel;
+        if (!p_launch) p_launch = (void *)lu;
+        if (!p_init) p_init = (void *)(lu - 0x20);
+        derived = 1;
+    }
+    vc_s(c, "unexported functions by the launcher's distance: ");
+    if (derived) { vc_s(c, "taken, +"); vc_x(c, rel); } else vc_s(c, is_probe ? "not used by probe" : "not used");
     vc_end(c);
-    /* what the kernel said, for the owner to look at before a 'scan' is ever sent: every segment, and where the
-       exported launch function lies in it. Numbers only; no byte of the library is read here. */
-    for (uint32_t i = 0; mapped && i < mi->nseg; i++) {
-        uintptr_t a = (uintptr_t)mi->seg[i].addr, f = (uintptr_t)p_sl;
-        vc_s(c, "segment "); vc_d(c, i); vc_s(c, " addr "); vc_x(c, (uint64_t)a >> 32); vc_s(c, ":"); vc_x(c, (uint64_t)a);
-        vc_s(c, " size "); vc_x(c, mi->seg[i].size); vc_s(c, " prot "); vc_d(c, mi->seg[i].prot);
-        if (p_sl && f >= a && f - a < mi->seg[i].size) { vc_s(c, " sys launch at +"); vc_x(c, (uint64_t)(f - a)); }
-        vc_end(c);
-    }
-    if (!is_probe && p_sl && (!p_launch || !p_init) && mapped && vc_in_seg(mi, (uintptr_t)p_sl, 0x60)) {
-        const unsigned char *code = (const unsigned char *)p_sl;
-        for (int off = 0x28; off <= 0x58; off++) {
-            if (code[off] != 0xE8) continue;
-            int32_t rel = (int32_t)((uint32_t)code[off + 1] | ((uint32_t)code[off + 2] << 8) | ((uint32_t)code[off + 3] << 16) |
-                                    ((uint32_t)code[off + 4] << 24));
-            if (rel <= 0x800 || rel >= 0x3000) continue;
-            uintptr_t cu = (uintptr_t)p_sl + (uintptr_t)(off + 5) + (uintptr_t)(intptr_t)rel;
-            if (cu < 0x20 || !vc_in_seg(mi, cu - 0x20, 0x20 + 3)) continue;
-            const unsigned char *cand = (const unsigned char *)cu;
-            if (cand[0] != 0x48 || cand[1] != 0x89 || cand[2] != 0xD1) continue;
-            if (!p_launch) p_launch = (void *)(uintptr_t)cand;
-            const unsigned char *ic = cand - 0x20;
-            if (!p_init && ic[0] == 0x48 && ic[1] == 0x8D && ic[2] == 0x3D) { p_init = (void *)(uintptr_t)ic; derived = 1; }
-            break;
-        }
-    }
-    vc_s(c, "initializer by the launcher's pattern: "); vc_s(c, is_probe ? "not searched (probe reads no code)" : derived ? "found" : "not found"); vc_end(c);
     if (r3 != 0) p_appid = 0;
     if (r4 != 0) p_kill = 0;
     vc_s(c, "symbols: init "); vc_s(c, p_init ? "yes" : "no"); vc_s(c, ", launch "); vc_s(c, p_launch ? "yes" : "no");
@@ -322,16 +287,12 @@ static int vc_main(void)
     vc_s(c, "symbols: sys launch "); vc_s(c, p_sl ? "yes" : "no"); vc_s(c, ", big app id "); vc_s(c, p_big ? "yes" : "no");
     vc_s(c, ", sys kill "); vc_s(c, p_sk ? "yes" : "no"); vc_end(c);
     if (is_probe) {
-        vc_s(c, "RESULT VCTL-PROBE-OK (names resolved, module info asked; no code byte read, nothing called)"); vc_end(c);
-        goto done;
-    }
-    if (is_scan) {
-        vc_s(c, p_init && p_launch ? "RESULT VCTL-SCAN-OK" : "RESULT VCTL-SCAN-NOTFOUND");
-        vc_s(c, " (code bytes read only inside the checked segment, nothing called)"); vc_end(c);
+        vc_s(c, p_sl && p_big && p_sk ? "RESULT VCTL-PROBE-OK" : "RESULT VCTL-PROBE-MISSING");
+        vc_s(c, " (names resolved only: no memory of the system read, nothing called)"); vc_end(c);
         goto done;
     }
     if (p_init) {
-        int ir = ((VcInitFn)p_init)();
+        int ir = VC_CALL_INIT(p_init);
         vc_s(c, "sceLncUtilInitialize -> "); vc_x(c, (uint32_t)ir); vc_end(c);
         if (ir != 0) {
             vc_s(c, "RESULT VCTL-INIT-REFUSED the launch service client did not start, nothing else called"); vc_end(c);
@@ -364,8 +325,8 @@ static int vc_main(void)
         VcLnc24 p;
         p.size = sizeof(p); p.user_id = uid; p.app_opt = 0; p.crash_report = 0; p.check_flag = 0;
         int lr;
-        if (p_launch) { lr = ((VcLaunchFn)p_launch)(title, 0, &p); vc_s(c, "sceLncUtilLaunchApp -> "); }
-        else { lr = ((VcLaunchFn)p_sl)(title, 0, &p); vc_s(c, "sceSystemServiceLaunchApp -> "); }
+        if (p_launch) { lr = VC_CALL_LAUNCH(p_launch, title, &p); vc_s(c, "sceLncUtilLaunchApp -> "); }
+        else { lr = VC_CALL_LAUNCH(p_sl, title, &p); vc_s(c, "sceSystemServiceLaunchApp -> "); }
         vc_x(c, (uint32_t)lr); vc_end(c);
         /* a started app answers with its app id: the run keeps it and gives it back to kill */
         vc_s(c, lr > 0 ? "RESULT VCTL-LAUNCHED " : "RESULT VCTL-LAUNCH-REFUSED "); vc_x(c, (uint32_t)lr); vc_end(c);

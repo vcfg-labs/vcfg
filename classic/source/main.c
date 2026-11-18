@@ -8060,7 +8060,10 @@ static void remote_rec(int32_t handle, const PadDataRaw *pkts, int count)
 // changes after the recorded length, one per read, for at most REM_TAIL_MS more; what is still left then is counted
 // (g_rem_skipped) and said in the log. Nothing is replaced before the time of the first recorded sample.
 #define REM_TAIL_MS 2000u
-// What the replay could not keep (third review, 5-7) is counted, never silent: g_rem_skipped - events not given at
+// Guaranteed: every change of the BUTTONS is given to the game in its order, in at least one packet. Stick and
+// trigger samples between two reads are superseded by the newest one, as on a real pad. A press and its release
+// that are both overdue go to two packets of one read: a game that looks only at the newest packet misses it.
+// What the replay could not keep of the button changes (third review, 5-7) is counted, never silent: g_rem_skipped - events not given at
 // all (the first sample included: position 0 alone does not mean it was given, g_rem_first does); g_rem_late - the
 // longest time a change reached the game after its recorded moment; g_rem_missed - reads that kept the real pad
 // because another thread held the route.
@@ -8104,6 +8107,8 @@ static void remote_play(int32_t handle, PadDataRaw *pkts, int count)
 /* end remote pad core */
 static uint64_t g_rem_poll_t, g_rem_hook_t;     // IO thread only
 static uint32_t g_rem_seen, g_rem_reads_prev, g_rem_full_said, g_rem_stuck;
+static const char *g_rem_rep_how;   // a replay has ended and its report is owed: printed ONCE, when no pad read is inside
+static uint32_t g_rem_rep_wait;
 static uint32_t g_rem_pend, g_rem_pend_ms, g_rem_pend_over;   // a recording waits to be written (a pad read was still inside at stop)
 int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
 
@@ -8183,7 +8188,18 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
     {
         uint32_t three = 3u;
         if (__atomic_compare_exchange_n(&g_rem_mode, &three, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            rem_report("ended by a pad read");
+            g_rem_rep_how = "ended by a pad read";
+    }
+    // Every way a replay ends (a pad read, the clock, a stop) only says HOW; the totals are taken and printed here,
+    // once, after the last pad read has left - or after 10 s with a note that they may be one read short.
+    if (g_rem_rep_how) {
+        int idle = !__atomic_load_n(&g_rem_in, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_rem_wr, __ATOMIC_SEQ_CST);
+        if (idle || ++g_rem_rep_wait > 20u) {
+            __atomic_store_n(&g_rem_skipped, g_rem_pos < g_rem_n ? rem_left(g_rem_n, g_rem_pos, g_rem_first) : 0u, __ATOMIC_RELEASE);
+            rem_report(g_rem_rep_how);
+            if (!idle) lg("REMOTE: a pad read was still inside the route: the totals above may be one read short\n");
+            g_rem_rep_how = NULL; g_rem_rep_wait = 0;
+        }
     }
     if (g_rem_pend) {   // a stop found a pad read inside: the route is written as soon as that read has left
         if (!__atomic_load_n(&g_rem_in, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_rem_wr, __ATOMIC_SEQ_CST)) {
@@ -8196,10 +8212,8 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
     }
     if (__atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) == 2u && rem_elapsed_ms() > (uint64_t)g_rem_dur + REM_TAIL_MS + 1000u) {
         // the game stopped reading the pad: no read will end the route, the clock does
-        if (rem_quiesce()) {
-            __atomic_store_n(&g_rem_skipped, g_rem_pos < g_rem_n ? rem_left(g_rem_n, g_rem_pos, g_rem_first) : 0u, __ATOMIC_RELEASE);
-            rem_report("ended by the clock: the game stopped reading the pad");
-        }
+        rem_quiesce();   // the mode is left whether or not a read is still inside; the report waits for it above
+        g_rem_rep_how = "ended by the clock: the game stopped reading the pad";
     }
     uint32_t mode = __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST);
     uint32_t full = __atomic_load_n(&g_rem_full, __ATOMIC_ACQUIRE);
@@ -8226,6 +8240,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
     }
     if (strcmp(arg, g_title_id) != 0) { lg("REMOTE: '%s' is for '%s', not for this game: not obeyed\n", cmd, arg); return; }
     if (g_rem_pend) { lg("REMOTE: '%s' ignored: a recording is still being written\n", cmd); return; }
+    if (g_rem_rep_how) { lg("REMOTE: '%s' ignored: the last replay is still being closed\n", cmd); return; }
     char path[96];
     snprintf(path, sizeof(path), LOG_DIR "/route-%s.bin", g_title_id);
     if (!strcmp(cmd, "rec")) {
@@ -8249,8 +8264,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
                 lg("REMOTE: stop: a pad read is still inside, the route is written as soon as it leaves\n");
             }
         } else if (mode == 2u || mode == 3u) {
-            __atomic_store_n(&g_rem_skipped, g_rem_pos < g_rem_n ? rem_left(g_rem_n, g_rem_pos, g_rem_first) : 0u, __ATOMIC_RELEASE);
-            rem_report("stopped by a command");
+            g_rem_rep_how = "stopped by a command";
         } else lg("REMOTE: stop (mode was %u)\n", mode);
     } else if (!strcmp(cmd, "play")) {
         if (mode) { lg("REMOTE: play ignored (busy, mode %u)\n", mode); return; }
@@ -8277,6 +8291,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         __atomic_store_n(&g_rem_mode, 2u, __ATOMIC_SEQ_CST);
         lg("REMOTE: playing %s: %u events, %u ms%s\n", path, got, h.dur_ms, h.flags ? " (the recording was cut short)" : "");
     } else if (!strcmp(cmd, "quit")) {
+        if (mode == 1u) lg("REMOTE: quit during a recording: the recording is DROPPED (send stop first to keep it)\n");
         lg("REMOTE: quit: closing the game\n");
         lg_drain();
         if (g_log) fflush(g_log);
