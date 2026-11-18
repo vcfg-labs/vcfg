@@ -2651,7 +2651,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.shallow_queue = 0;   // SLIM (cfg_slim): no shallow queue, whatever the file says
     g_cfg.dbg_mark_gen  = c.dbg_mark_gen;
     g_cfg.dbg_rec_shift = c.dbg_rec_shift;
-    g_boot_preset      = c.preset;
+    g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_fg_off           = !c.framegen;
 }
 
@@ -8765,6 +8765,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         int dir = (edge & PAD_RIGHT) ? 1 : -1;
         int row = vis[g_menu_sel];
         menu_adjust_row(&g_menu_edit, row, dir);
+        { fg_config_t e = g_menu_edit; cfg_slim(&e); g_menu_edit = e; }   // SLIM: the menu shows what is applied, not a value the plugin drops (second review, B)
         nvis = opt_menu_rows(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, vis);
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;

@@ -25,7 +25,7 @@ def between(src: str, a: str, b: str) -> str:
 
 CUSA = between(SRC, "static void extract_cusa_from_str(", "// ---- beta pack: files of another version ----")
 PACK = between(SRC, "// ---- beta pack: files of another version ----", "// ---- end beta pack: files of another version ----")
-assert 'pack_stale_file(cfgdir, nm, VCFG_VERSION)' in SRC, "the pack loop does not ask pack_stale_file"
+assert SRC.index('pack_stale_file(cfgdir, e->d_name, VCFG_VERSION)') < SRC.index('has_named_scan = 1;'), "files of another version are left out before anything is chosen among the files"
 
 MAIN = r"""
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -80,6 +80,18 @@ int main(int argc, char **argv)
     CHECK(pack_stale_file(d, "crash-CUSA00004.txt", me) == 1);
     CHECK(pack_stale_file(d, "crash-CUSA00005.txt", me) == 1);
     CHECK(pack_stale_file(d, "crash-CUSA00006.txt", me) == 0);
+    /* second review A2.1: MY crash report cut short inside the build line is unknown, not 'older' */
+    put(d, "crash-CUSA00007.txt", "\n=== CRASH SIGSEGV (sig=11 code=1) at 9.0s ===\n  BUI");
+    CHECK(pack_stale_file(d, "crash-CUSA00007.txt", me) == 0);
+    /* A2.2: a kept copy of the run before follows boot-<id>.prev.txt, not the fresh boot */
+    put(d, "scan-CUSA00001.old.txt", "scan of the run before\n");
+    put(d, "evpack-CUSA00001-01.00-a.old.bin", "x");
+    CHECK(pack_stale_file(d, "scan-CUSA00001.old.txt", me) == 0);                    /* no boot .prev: unknown, kept */
+    put(d, "boot-CUSA00001.prev.txt", b_old);
+    CHECK(pack_stale_file(d, "scan-CUSA00001.old.txt", me) == 1);
+    CHECK(pack_stale_file(d, "evpack-CUSA00001-01.00-a.old.bin", me) == 1);
+    CHECK(pack_stale_file(d, "boot-CUSA00001.prev.txt", me) == 1);
+    CHECK(pack_stale_file(d, "crash-CUSA00001.txt", me) == 0);                       /* the fresh files are not touched */
     CHECK(pack_stale_file(d, "probe.log", me) == 0);
     CHECK(pack_stale_file(d, "missing-CUSA00009.txt", me) == 0);
     /* the old version reads the same folder the other way round */

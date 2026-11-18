@@ -542,7 +542,8 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
     if (TAG("scan_only") && strstr(line, "LOWMEM")) {
         // the plugin says in this very line whether a second start will try again (classic/source/main.c ladder:
         // "...; the player is told a restart retries FG" - the memo is on the disk and the reserve is allowed)
-        int retry = strstr(line, "restart retries FG") != NULL;
+        // (the first wording, "is told to restart the game", was written by test builds of 2026-11-18 only)
+        int retry = strstr(line, "restart retries FG") != NULL || strstr(line, "told to restart the game") != NULL;
         d->diag_kind = DIAG_INERT;
         if (retry) {
             snprintf(d->diag_cause, sizeof(d->diag_cause), "NOT ENOUGH DISPLAY MEMORY ON THE FIRST START");
@@ -1167,9 +1168,15 @@ static void load_settings(App *a)
     a->turned_off = file_exists(CFGDIR "/vcfg_off");
     if (a->turned_off) snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
 }
+// SLIM (owner, 2026-11-18; second review, B): the five options the app no longer offers are written as off, whatever
+// an old vcfg_launcher.ini / config file brought in - CROSS on Defaults, the advisor's R2 and a plain overlay change
+// all save the whole profile, and the bundled new-engine plugin reads preset / sharp / enhance from that file itself.
+static void settings_slim(Settings *s) { s->preset = 0; s->sharp = 0; s->enhance = 0; s->b30 = 0; s->shq = 0; }
 static void save_settings(App *a)
 {
     char buf[768], path[96];
+    settings_slim(&a->defaults);
+    for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s);
     if (file_exists(CFGDIR "/vcfg_off")) {
         a->turned_off = 1;
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
@@ -2646,15 +2653,21 @@ static int pack_stale_file(const char *dir, const char *name, const char *mine)
         fclose(f);
         head[n] = 0;
         const char *b = strstr(head, "BUILD: version=");
-        if (!b) return strstr(head, "=== CRASH") != NULL;        // a crash report without the build line: older
+        // No build line: older ONLY when the report went on past where the line stands (the old layout has
+        // FAULT_ADDR right under '=== CRASH'). The handler writes header + BUILD + FAULT_ADDR in one write that may
+        // be cut short: a report that ends before FAULT_ADDR is unknown and stays (second review, A2.1).
+        if (!b) return strstr(head, "=== CRASH") != NULL && strstr(head, "FAULT_ADDR") != NULL;
         return pack_head_other_version(b + 7, n - (size_t)(b + 7 - head), mine);
     }
     char ids[1][12];
     int nids = 0;
     extract_cusa_from_str(name, ids, &nids, 1);
     if (nids != 1) return 0;
-    char boot[32];
-    snprintf(boot, sizeof(boot), "boot-%s.txt", ids[0]);
+    char boot[40];
+    // A kept copy of the run before (scan-<id>.old.txt, evpack-..old.bin, profile-..old.bin, *.prev.*) follows the
+    // boot file of THAT run, boot-<id>.prev.txt; without one its version is unknown and it stays (second review, A2.2)
+    int older = strstr(name, ".old.") != NULL || strstr(name, ".prev.") != NULL;
+    snprintf(boot, sizeof(boot), older ? "boot-%s.prev.txt" : "boot-%s.txt", ids[0]);
     return pack_file_other_version(dir, boot, mine);
 }
 // ---- end beta pack: files of another version ----
@@ -2740,6 +2753,10 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
         char fp[256]; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, e->d_name);
         DIR *sub = opendir(fp);
         if (sub) { closedir(sub); continue; }
+        // written by another version: left out HERE, before anything is chosen among the files (second review, A2:
+        // a foreign scan-CUSA file hid this version's scan_N files, a foreign profile could win 'the newest profile',
+        // and foreign files used up the 256 names)
+        if (pack_stale_file(cfgdir, e->d_name, VCFG_VERSION)) continue;
         int64_t mt = 0; size_t fsz = 0;
         beta_file_stat(fp, &mt, &fsz);
         snprintf(names[nfiles], sizeof(names[0]), "%s", e->d_name);
@@ -2794,7 +2811,6 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
 
     for (int i = 0; i < nfiles; i++) {
         const char *nm = names[i];
-        if (pack_stale_file(cfgdir, nm, VCFG_VERSION)) continue;   // written by another version: not this beta's data
         if (!strncmp(nm, "profile-", 8) && i != best_prof) continue;
         if (has_named_scan && !strncmp(nm, "scan_", 5)) continue;
         if (strncmp(nm, "evpack-", 7) != 0 && fsizes[i] >= 8192u) {
