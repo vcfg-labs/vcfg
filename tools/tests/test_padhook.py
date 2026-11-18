@@ -122,6 +122,22 @@ int main(void)
     ASSERT(!padhook_poll_yields(1, 5000000u, 3500000u, 0));          /* 1.5 s ago: the game stopped reading */
     ASSERT(!padhook_poll_yields(1, 5000000u, 4999000u, 1));          /* a recording takes the poll as its source */
     ASSERT(padhook_poll_yields(1, 5000000u, 5000100u, 0));           /* the read is newer than the poll's clock */
+    /* the thunks seen on the owner's console 2026-11-18 (bytes from the PADHOOK: REFUSED line) */
+    {
+        static const uint8_t rs[16] = { 0x31,0xd2,0xe9,0x49,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        static const uint8_t rd[16] = { 0x31,0xc9,0xe9,0xe9,0xed,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        static const uint8_t rse[16] = { 0xba,0x01,0x00,0x00,0x00,0xe9,0x26,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90 };
+        int64_t d = 0;
+        if (!padhook_thunk(rs, 0xD2, &d) || d != 7 + (int64_t)(int32_t)0xffffec49) { printf("FAILED thunk ReadState %lld\n", (long long)d); return 1; }
+        if (!padhook_thunk(rd, 0xC9, &d) || d != 7 + (int64_t)(int32_t)0xffffede9) { printf("FAILED thunk Read %lld\n", (long long)d); return 1; }
+        if (padhook_thunk(rs, 0xC9, &d) || padhook_thunk(rd, 0xD2, &d) || padhook_thunk(rse, 0xD2, &d)) { printf("FAILED thunk: wrong register or the Ext twin accepted\n"); return 1; }
+        uint8_t x[16]; memcpy(x, rs, 16); x[9] = 0xC3;            /* something after the jump that is not padding */
+        if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED thunk: bytes after the jump are not nops\n"); return 1; }
+        memcpy(x, rs, 16); x[2] = 0xEB;
+        if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED thunk: not a near jump\n"); return 1; }
+        memcpy(x, rs, 16); x[3] = 0xf9; x[4] = x[5] = x[6] = 0xff;   /* a jump to itself: distance 0 */
+        if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED thunk: zero distance\n"); return 1; }
+    }
     printf("test_padhook: source guards, prologue check (accepts %d, refuses 17), same as the pi14 installer, poll yields: OK\n", 3);
     return 0;
 }

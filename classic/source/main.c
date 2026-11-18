@@ -8540,6 +8540,20 @@ static int padhook_prologue_bad(const uint8_t *p, size_t need, size_t *len, size
     *len = off;
     return 0;
 }
+// On the owner's firmware (seen on the console 2026-11-18, first bytes logged by the refusal) the two read functions
+// are 16-byte thunks: 'xor edx,edx ; jmp impl' (ReadState: 31 d2 e9 rel32) and 'xor ecx,ecx ; jmp impl' (Read:
+// 31 c9 e9 rel32), then nine nops; the Ext twins load 1 instead of 0 and jump to the same implementation. That is
+// why an unrelocated copy of these bytes crashed. Such a thunk needs no trampoline at all: the hook calls the
+// implementation itself with the flag the thunk would have set. 1 when p is exactly that thunk, with *disp = the
+// distance from p to the implementation.
+static int padhook_thunk(const uint8_t *p, uint8_t xor_modrm, int64_t *disp)
+{
+    if (p[0] != 0x31u || p[1] != xor_modrm || p[2] != 0xE9u) return 0;
+    for (int i = 7; i < 16; i++) if (p[i] != 0x90u) return 0;
+    int32_t rel = (int32_t)((uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 24));
+    *disp = 7 + (int64_t)rel;
+    return *disp != 0;
+}
 // The plugin's own poll gives way while the game's reads come through the hook (one source for the menu and the
 // route), unless a recording that took the poll as its source is running.
 static int padhook_poll_yields(int on, uint64_t now, uint64_t last_hook, int rec_from_poll)
@@ -8550,6 +8564,10 @@ static int padhook_poll_yields(int on, uint64_t now, uint64_t last_hook, int rec
 /* end padhook core */
 static volatile int g_padhook_on;               // at least one pad read function is hooked
 static int g_padhook_s, g_padhook_r;            // which ones: they are unhooked when the plugin is unloaded
+typedef int32_t (*PadImplState)(int32_t, void *, int32_t);            // the thunk's target: (handle, data, ext flag)
+typedef int32_t (*PadImplRead)(int32_t, void *, int32_t, int32_t);    // (handle, data, count, ext flag)
+static uintptr_t g_padimpl_s, g_padimpl_r;      // set when the function was a thunk: called directly, no trampoline
+static uint8_t g_padsave_s[16], g_padsave_r[16];   // the thunk's bytes, put back at unload
 static volatile int g_padhook_poll_tid = -1;    // the plugin's poll thread: its own reads pass through untouched
 static volatile uint64_t g_padhook_last;        // process time of the last game read that went through a hook
 
@@ -8564,7 +8582,8 @@ static int padhook_enter(void)
 static int32_t padhook_read_state(int32_t handle, void *data)
 {
     int slot = padhook_enter();
-    int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
+    int32_t r = g_padimpl_s ? ((PadImplState)g_padimpl_s)(handle, data, 0)
+                            : HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
     if (slot >= 0) {
         if (r == 0 && data) {
             g_pad_calls[0]++;
@@ -8578,7 +8597,8 @@ static int32_t padhook_read_state(int32_t handle, void *data)
 static int32_t padhook_read(int32_t handle, void *data, int32_t num)
 {
     int slot = padhook_enter();
-    int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
+    int32_t r = g_padimpl_r ? ((PadImplRead)g_padimpl_r)(handle, data, num, 0)
+                            : HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
     if (slot >= 0) {
         if (r > 0 && data) {
             g_pad_calls[1]++;
@@ -8597,8 +8617,19 @@ static void padhook_hex(uintptr_t fn, char *s, size_t n)   // the first 16 bytes
     for (int i = 0; i < 16 && o + 3 <= n; i++) o += (size_t)snprintf(s + o, n - o, "%02x", b[i]);
 }
 // 1 hooked, 0 refused (why says the reason, or the size of the copied prologue)
-static int padhook_try(Detour *d, uintptr_t fn, void *hk, const char *name, char *why, size_t whyn)
+static int padhook_try(Detour *d, uintptr_t fn, void *hk, const char *name, char *why, size_t whyn,
+                       uint8_t xor_modrm, uintptr_t *impl, uint8_t *save)
 {
+    int64_t disp = 0;
+    if (fn && padhook_thunk((const uint8_t *)fn, xor_modrm, &disp)) {
+        // the whole 16-byte thunk becomes a jump to the hook; the hook calls the implementation itself
+        if (sceKernelMprotect((void *)fn, 16, VM_PROT_ALL) != 0) { snprintf(why, whyn, "the thunk cannot be made writable"); return 0; }
+        memcpy(save, (const void *)fn, 16);
+        *impl = (uintptr_t)((int64_t)fn + disp);
+        vcfg_write_pi14_jump((void *)fn, (uint64_t)(uintptr_t)hk, 16);
+        snprintf(why, whyn, "thunk, implementation at %+lld, no trampoline", (long long)disp);
+        return 1;
+    }
     static const char *reason[6] = { "", "an instruction not decoded", "a relative jump or call", "a RIP-relative operand",
                                      "a return, trap or syscall", "an indirect jump or call" };
     size_t len = 0, at = 0;
@@ -8619,8 +8650,10 @@ static void padhook_install(void)
     char hs[36], hr[36], hse[36], hre[36], ws[64], wr[64];
     padhook_hex(fs, hs, sizeof(hs)); padhook_hex(fr, hr, sizeof(hr));
     padhook_hex((uintptr_t)scePadReadStateExt, hse, sizeof(hse)); padhook_hex((uintptr_t)scePadReadExt, hre, sizeof(hre));
-    int ok_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws));
-    int ok_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr));
+    int ok_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws),
+                           0xD2u, &g_padimpl_s, g_padsave_s);
+    int ok_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr),
+                           0xC9u, &g_padimpl_r, g_padsave_r);
     g_padhook_s = ok_s; g_padhook_r = ok_r;
     if (ok_s || ok_r) {
         __atomic_store_n(&g_padhook_on, 1, __ATOMIC_RELEASE);
@@ -9290,8 +9323,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     UNHOOK(sceVideoOutSubmitFlip);
 #if VCFG_DEV_REMOTE
     // the pad library must not keep a jump into a plugin that is going away
-    if (g_padhook_s) { UNHOOK(scePadReadState); g_padhook_s = 0; }
-    if (g_padhook_r) { UNHOOK(scePadRead); g_padhook_r = 0; }
+    if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
+    if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
