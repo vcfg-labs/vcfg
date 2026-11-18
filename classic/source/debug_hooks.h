@@ -1063,6 +1063,17 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
     return r;
 }
 
+// Does the plugin stand between the game and DirectMemory right now: does it hold any, or has it already cut a game
+// arena? A synthetic tail-only chunk (a made-up physical address backed by FlexibleMemory) answers an allocation the
+// kernel refused, and is right only when the refusal is the plugin's doing. When the plugin holds nothing (scan-only
+// after 'already 60 fps', FG refused, everything released) the kernel's refusal is the game's own: titles probe
+// ranges and expect the failure. A fake success there made CUSA04437 crash 7 ms later (open beta 14, 2026-11-18: 782 MB
+// of DirectMemory free, ours 0, 'arena shave #1 (tail-only chunk)' at 69.362 s, SIGSEGV at 69.369 s).
+static int shave_plugin_took_dm(size_t already_shaved)
+{
+    return g_pre_mem || g_pre_work || g_mbuf_state == 1 || (g_pbuf && g_pbuf_phys >= 0) || already_shaved > 0;
+}
+
 static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int boot_phase, int is_desc_probe)
 {
     size_t eff_align = align ? align : 0x4000u;
@@ -1184,7 +1195,8 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                       len, shave_av, *phys, len - shave_av, reserve);
                 return 0;
             }
-        } else if (shave_av == 0 && !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
+        } else if (shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
+                   !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
                    (g_pre_mem || g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) &&
                    ((g_pre_mem && len <= g_pre_size && already_shaved + len <= g_pre_size) ||
                     ((g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) && len <= 0x1000000u && already_shaved + len <= max_total_shave)) &&

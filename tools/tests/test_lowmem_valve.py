@@ -1700,6 +1700,25 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         g_cfg.audio_fix = 0;
         for (int i = 0; i < 10; i++) g_title_id[i] = t13323[i];
     }
+
+    // 17. CUSA04437 (open beta 14, 2026-11-18): scan-only after 'already 60 fps' - the plugin holds no DirectMemory
+    //     and has cut no arena, most of the pool is free. The game probes a range that is taken; the kernel refuses.
+    //     The refusal is the game's own and must reach it: no synthetic tail-only chunk, no shave entry. (The fake
+    //     success made the title map FlexibleMemory at a made-up physical address and crash 7 ms later.)
+    {
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        g_cfg.shave_mode = 0;
+        g_mbuf_state = 0;
+        g_flips = 380;
+        ASSERT(!g_pre_mem && !g_pre_work && !(g_pbuf && g_pbuf_phys >= 0));
+        long taken = 0, probe = 0x7777;
+        ASSERT(sceKernelAllocateDirectMemory(0x1000000L, 0x1800000L, 0x800000u, 0x200000u, 3, &taken) == 0);
+        ASSERT(dm_avail(0x200000u) >= 0x30000000u);
+        ASSERT(sceKernelAllocateDirectMemory(0x1000000L, 0x1800000L, 0x800000u, 0x200000u, 3, &probe) == (int32_t)0x80020023u);
+        ASSERT(g_shave_n == 0 && total_shaved_bytes() == 0);
+        // the same refused probe while the plugin does hold its display memory is still answered (scenario 2 above)
+    }
 }
 
 int main(void)
