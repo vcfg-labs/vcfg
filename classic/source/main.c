@@ -8505,6 +8505,137 @@ int32_t scePadRead_hook(int32_t handle, void *data, int32_t num)
     return r;
 }
 
+#if VCFG_DEV_REMOTE
+// ---- pad hook for automated runs: DEV BUILDS ONLY, and only when LOG_DIR/pad_hook exists when the game starts ----
+// Without it a route never reaches a game (the plugin only polls the pad for its menu). The old inline pad hook
+// (FG8_PAD, before this repository) crashed at ~frame 27-30; it went through the SDK's Detour, which copies the first
+// instructions of the function into its stub with a plain memcpy, so a RIP-relative operand or a relative jump among
+// them points elsewhere when run from the stub. Here a function is hooked only when every instruction the stub will
+// run from its new address means the same thing there; otherwise it is refused and its first bytes are logged.
+// Delete LOG_DIR/pad_hook to get out of a crash loop: the next start of the game installs nothing.
+/* padhook core */
+// The whole instructions covering the first `need` bytes of a function: 0 when each of them does the same thing at
+// any address (decoded, no RIP-relative operand, no relative or indirect jump or call, no return, trap or syscall),
+// with *len = the bytes covered; else the reason (1 not decoded, 2 relative jump/call, 3 RIP-relative operand,
+// 4 return/trap/syscall, 5 indirect jump/call) and *at = the offset of that instruction.
+static int padhook_prologue_bad(const uint8_t *p, size_t need, size_t *len, size_t *at)
+{
+    size_t off = 0;
+    *len = 0;
+    while (off < need) {
+        hde64s hs;
+        memset(&hs, 0, sizeof(hs));
+        unsigned n = hde64_disasm(p + off, &hs);
+        uint8_t op = hs.opcode, op2 = hs.opcode2;
+        *at = off;
+        if (!n || (hs.flags & F_ERROR)) return 1;
+        if ((hs.flags & F_RELATIVE) || op == 0xE8 || op == 0xE9 || op == 0xEB || (op >= 0x70 && op <= 0x7F) ||
+            (op >= 0xE0 && op <= 0xE3) || (op == 0x0F && op2 >= 0x80 && op2 <= 0x8F)) return 2;
+        if ((hs.flags & F_MODRM) && hs.modrm_mod == 0 && hs.modrm_rm == 5) return 3;
+        if (op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCA || (op >= 0xCC && op <= 0xCF) || op == 0xF4 ||
+            (op == 0x0F && (op2 == 0x05 || op2 == 0x07 || op2 == 0x0B || op2 == 0x34 || op2 == 0x35))) return 4;
+        if (op == 0xFF && hs.modrm_reg >= 2 && hs.modrm_reg <= 5) return 5;
+        off += n;
+    }
+    *len = off;
+    return 0;
+}
+// The plugin's own poll gives way while the game's reads come through the hook (one source for the menu and the
+// route), unless a recording that took the poll as its source is running.
+static int padhook_poll_yields(int on, uint64_t now, uint64_t last_hook, int rec_from_poll)
+{
+    if (!on || rec_from_poll || !last_hook) return 0;
+    return now < last_hook || now - last_hook < 1000000u;
+}
+/* end padhook core */
+static volatile int g_padhook_on;               // at least one pad read function is hooked
+static int g_padhook_s, g_padhook_r;            // which ones: they are unhooked when the plugin is unloaded
+static volatile int g_padhook_poll_tid = -1;    // the plugin's poll thread: its own reads pass through untouched
+static volatile uint64_t g_padhook_last;        // process time of the last game read that went through a hook
+
+// One game read is processed once: the thread marks itself before the library runs, so a read made inside it (the
+// library calling its other entry) and the plugin's own poll go straight through.
+static int padhook_enter(void)
+{
+    int tid = scePthreadGetthreadid();
+    if (tid == __atomic_load_n(&g_padhook_poll_tid, __ATOMIC_ACQUIRE)) return -1;
+    return tid_guard_enter(g_in_pad_tid, tid);
+}
+static int32_t padhook_read_state(int32_t handle, void *data)
+{
+    int slot = padhook_enter();
+    int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
+    if (slot >= 0) {
+        if (r == 0 && data) {
+            g_pad_calls[0]++;
+            __atomic_store_n(&g_padhook_last, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+            pad_menu_step(handle, (PadDataRaw *)data, 1);
+        }
+        tid_guard_leave(g_in_pad_tid, slot);
+    }
+    return r;
+}
+static int32_t padhook_read(int32_t handle, void *data, int32_t num)
+{
+    int slot = padhook_enter();
+    int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
+    if (slot >= 0) {
+        if (r > 0 && data) {
+            g_pad_calls[1]++;
+            __atomic_store_n(&g_padhook_last, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+            pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
+        }
+        tid_guard_leave(g_in_pad_tid, slot);
+    }
+    return r;
+}
+static void padhook_hex(uintptr_t fn, char *s, size_t n)   // the first 16 bytes of a function, for the log
+{
+    if (!fn) { snprintf(s, n, "(none)"); return; }
+    const uint8_t *b = (const uint8_t *)fn;
+    size_t o = 0;
+    for (int i = 0; i < 16 && o + 3 <= n; i++) o += (size_t)snprintf(s + o, n - o, "%02x", b[i]);
+}
+// 1 hooked, 0 refused (why says the reason, or the size of the copied prologue)
+static int padhook_try(Detour *d, uintptr_t fn, void *hk, const char *name, char *why, size_t whyn)
+{
+    static const char *reason[6] = { "", "an instruction not decoded", "a relative jump or call", "a RIP-relative operand",
+                                     "a return, trap or syscall", "an indirect jump or call" };
+    size_t len = 0, at = 0;
+    if (!fn) { snprintf(why, whyn, "not resolved"); return 0; }
+    int bad = padhook_prologue_bad((const uint8_t *)fn, 14, &len, &at);
+    if (bad) { snprintf(why, whyn, "%s at +%u", reason[bad], (unsigned)at); return 0; }
+    if (!vcfg_hook_install(d, (uint64_t)fn, hk, name)) { snprintf(why, whyn, "install failed"); return 0; }
+    snprintf(why, whyn, "%u bytes copied, %s", (unsigned)len, *(const uint8_t *)fn == 0x48u ? "pi14" : "x32");
+    return 1;
+}
+// plugin_load, right after the other hooks: the game has not started reading the pad yet, so no thread runs the
+// first bytes of these functions while they are rewritten
+static void padhook_install(void)
+{
+    OrbisKernelStat st;
+    if (sceKernelStat(LOG_DIR "/pad_hook", &st) != 0) return;   // off: this dev build behaves as without this code
+    uintptr_t fs = (uintptr_t)scePadReadState, fr = (uintptr_t)scePadRead;
+    char hs[36], hr[36], hse[36], hre[36], ws[64], wr[64];
+    padhook_hex(fs, hs, sizeof(hs)); padhook_hex(fr, hr, sizeof(hr));
+    padhook_hex((uintptr_t)scePadReadStateExt, hse, sizeof(hse)); padhook_hex((uintptr_t)scePadReadExt, hre, sizeof(hre));
+    int ok_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws));
+    int ok_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr));
+    g_padhook_s = ok_s; g_padhook_r = ok_r;
+    if (ok_s || ok_r) {
+        __atomic_store_n(&g_padhook_on, 1, __ATOMIC_RELEASE);
+        lg("PADHOOK: hooked%s%s%s%s%s%s: the game's pad reads pass through the plugin (delete " LOG_DIR "/pad_hook to turn off); "
+           "first bytes were ReadState %s Read %s\n",
+           ok_s ? " scePadReadState (" : "", ok_s ? ws : "", ok_s ? ")" : "", ok_r ? " scePadRead (" : "", ok_r ? wr : "", ok_r ? ")" : "",
+           hs, hr);
+    }
+    if (!ok_s || !ok_r)
+        lg("PADHOOK: REFUSED%s%s%s%s%s%s; first bytes: ReadState %s Read %s ReadStateExt %s ReadExt %s\n",
+           ok_s ? "" : " scePadReadState (", ok_s ? "" : ws, ok_s ? "" : ")", ok_r ? "" : " scePadRead (", ok_r ? "" : wr,
+           ok_r ? "" : ")", hs, hr, hse, hre);
+}
+#endif
+
 typedef int32_t (*pad_state_fn)(int32_t, void *);
 typedef int32_t (*pad_read_fn)(int32_t, void *, int32_t);
 static pad_state_fn g_orig_pad_state = 0;
@@ -8589,6 +8720,9 @@ static void *pad_poll_thread(void *arg)
     int32_t uid = -1, handle = -1, errs = 0, got_tries = 0;
     uint64_t next_got_try = 0;
     uint32_t cpu_n = 0;
+#if VCFG_DEV_REMOTE
+    __atomic_store_n(&g_padhook_poll_tid, scePthreadGetthreadid(), __ATOMIC_RELEASE);   // its reads are not the game's
+#endif
     for (;;) {
         sceKernelUsleep(16000);
         g_cc_pad_wakes++;
@@ -8613,6 +8747,12 @@ static void *pad_poll_thread(void *arg)
             lg("pad poll: user %d handle %d\n", (int)uid, (int)handle);
             errs = 0;
         }
+#if VCFG_DEV_REMOTE
+        // pad hook on and the game reading through it: the hook already gives the menu and the route every read
+        if (padhook_poll_yields(__atomic_load_n(&g_padhook_on, __ATOMIC_ACQUIRE), now, __atomic_load_n(&g_padhook_last, __ATOMIC_ACQUIRE),
+                                __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) == 1u &&
+                                __atomic_load_n(&g_rem_handle, __ATOMIC_ACQUIRE) == REM_POLL)) continue;
+#endif
         PadDataRaw st;
         memset(&st, 0, sizeof(st));
         int32_t r = scePadReadState(handle, (void *)&st);
@@ -9109,6 +9249,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     HOOK32(sceVideoOutSubmitFlip);
     g_hooks_installed = 1;
     STAGE("hooks installed");
+#if VCFG_DEV_REMOTE
+    padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
+#endif
     {
         int ff = file_flags();
         if (ff > 0 && (ff & 128)) g_diag_hooks = 1;
@@ -9145,6 +9288,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutSetFlipRate);
     UNHOOK(sceVideoOutSubmitFlip);
+#if VCFG_DEV_REMOTE
+    // the pad library must not keep a jump into a plugin that is going away
+    if (g_padhook_s) { UNHOOK(scePadReadState); g_padhook_s = 0; }
+    if (g_padhook_r) { UNHOOK(scePadRead); g_padhook_r = 0; }
+#endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
     if (g_log) { fclose(g_log); g_log = NULL; }
