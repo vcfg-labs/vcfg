@@ -8549,6 +8549,7 @@ static int padhook_poll_yields(int on, uint64_t now, uint64_t last_hook, int rec
 }
 /* end padhook core */
 static volatile int g_padhook_on;               // at least one pad read function is hooked
+static int g_padhook_s, g_padhook_r;            // which ones: they are unhooked when the plugin is unloaded
 static volatile int g_padhook_poll_tid = -1;    // the plugin's poll thread: its own reads pass through untouched
 static volatile uint64_t g_padhook_last;        // process time of the last game read that went through a hook
 
@@ -8620,6 +8621,7 @@ static void padhook_install(void)
     padhook_hex((uintptr_t)scePadReadStateExt, hse, sizeof(hse)); padhook_hex((uintptr_t)scePadReadExt, hre, sizeof(hre));
     int ok_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws));
     int ok_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr));
+    g_padhook_s = ok_s; g_padhook_r = ok_r;
     if (ok_s || ok_r) {
         __atomic_store_n(&g_padhook_on, 1, __ATOMIC_RELEASE);
         lg("PADHOOK: hooked%s%s%s%s%s%s: the game's pad reads pass through the plugin (delete " LOG_DIR "/pad_hook to turn off); "
@@ -9286,6 +9288,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutSetFlipRate);
     UNHOOK(sceVideoOutSubmitFlip);
+#if VCFG_DEV_REMOTE
+    // the pad library must not keep a jump into a plugin that is going away
+    if (g_padhook_s) { UNHOOK(scePadReadState); g_padhook_s = 0; }
+    if (g_padhook_r) { UNHOOK(scePadRead); g_padhook_r = 0; }
+#endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
     if (g_log) { fclose(g_log); g_log = NULL; }
