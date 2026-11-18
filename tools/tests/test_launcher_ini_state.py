@@ -43,6 +43,9 @@ DOINI = (f"[CUSA07439]\n{P}vcfg16.prx\n[CUSA08519]\n{P}vcfg_classic51.prx\n[CUSA
 cases = [
     # (name, ini text, ini_state_ok, ini_has_ours_in_default)
     ("do_ini output", DOINI, 1, 0),
+    ("an unfinished header opens no section", f"[\n{P}vcfg16.prx\n{P}vcfg_classic51.prx\n", 0, 0),
+    ("an empty header opens no section", f"[]\n{P}vcfg16.prx\n{P}vcfg_classic51.prx\n", 0, 0),
+    ("an unfinished header closes the section before it", f"[CUSA07439]\n{P}vcfg16.prx\n[CUSA08519\n{P}vcfg_classic51.prx\n", 0, 0),
     ("do_ini output, no [default]", f"[CUSA07439]\n{P}vcfg16.prx\n[CUSA08519]\n{P}vcfg_classic51.prx\n", 1, 0),
     ("both files in one section", f"[CUSA07439]\n{P}vcfg16.prx\n{P}vcfg_classic51.prx\n", 1, 0),
     ("header with comment", f"[CUSA07439] ; x\n{P}vcfg16.prx\n[CUSA08519]\n{P}vcfg_classic51.prx\n", 1, 0),
