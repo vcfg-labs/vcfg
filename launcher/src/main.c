@@ -511,6 +511,103 @@ static int extract_third_party_prx(const char *cs, char *out, size_t cap)
     return 0;
 }
 // Find key in t; for "inert" / "inert:", ignore matches on "options effective:" lines unless framegen itself is inert.
+// ---- advisor: the plugin's frame-120 verdict (2.37+) ----
+// Since 2.37 the plugin decides at frame 120 what this start can do and says so in one boot-log line:
+//   LADDER step N (tag): why | DM free ...
+// The advisor reads the LAST such line and tells the player what it means and what to do, in his terms. What the open
+// beta 14 logs showed people actually meet (2026-11-18, 21 sessions): PS4 Pro and 720p / HDR titles handed to the
+// classic engine, titles short of display memory that need a second start, titles already at 60 fps. None of these is
+// a fault to repair with a DEV profile, so no profile is recommended (rec_manual 0). 1 = a verdict was explained.
+static const char *advisor_last(const char *s, const char *key)
+{
+    const char *last = NULL;
+    for (const char *p = s ? strstr(s, key) : NULL; p; p = strstr(p + 1, key)) last = p;
+    return last;
+}
+static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char *ts)
+{
+    const char *l = advisor_last(bs, "LADDER step ");
+    if (!l) return 0;
+    char line[400];
+    size_t n = 0;
+    while (l[n] && l[n] != '\n' && n + 1 < sizeof(line)) { line[n] = l[n]; n++; }
+    line[n] = 0;
+    int step = line[12] >= '0' && line[12] <= '9' ? line[12] - '0' : -1;
+    const char *tag = strchr(line, '(');
+    if (step < 0 || !tag) return 0;
+    tag++;
+    int is = 0;
+#define TAG(t) (strncmp(tag, t ")", sizeof(t)) == 0)
+    d->rec_manual = 0;
+    if (TAG("scan_only") && strstr(line, "LOWMEM")) {
+        // the plugin says in this very line whether a second start will try again (classic/source/main.c ladder:
+        // "...; the player is told a restart retries FG" - the memo is on the disk and the reserve is allowed)
+        int retry = strstr(line, "restart retries FG") != NULL;
+        d->diag_kind = DIAG_INERT;
+        if (retry) {
+            snprintf(d->diag_cause, sizeof(d->diag_cause), "NOT ENOUGH DISPLAY MEMORY ON THE FIRST START");
+            snprintf(d->diag_stage, sizeof(d->diag_stage), "THE NEXT START RESERVES IT EARLIER");
+            snprintf(d->diag_advice, sizeof(d->diag_advice), "CLOSE THE GAME AND START IT AGAIN");
+            snprintf(d->diag_detail, sizeof(d->diag_detail),
+                     "%s took all memory before frame generation could get its display buffers. VCFG noted it: the next start reserves them first and tries again. No profile change is needed.", id);
+            snprintf(d->step1, sizeof(d->step1), "1. Close %s completely.", id);
+            snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to start it again.");
+            snprintf(d->step3, sizeof(d->step3), "3. Still off after that? Send the logs (06 BETA).");
+        } else {
+            snprintf(d->diag_cause, sizeof(d->diag_cause), "NOT ENOUGH MEMORY FOR FRAME GENERATION");
+            snprintf(d->diag_stage, sizeof(d->diag_stage), "THE GAME RUNS WITHOUT IT");
+            snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE: SEND THE LOGS (06 BETA)");
+            snprintf(d->diag_detail, sizeof(d->diag_detail),
+                     "%s leaves too little memory for frame generation and a second start would not change that. The game runs normally without it.", id);
+            snprintf(d->step1, sizeof(d->step1), "1. Nothing to set: the game is not harmed.");
+            snprintf(d->step2, sizeof(d->step2), "2. Send the logs from 06 BETA so it can be fixed.");
+            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to play.");
+        }
+        is = 1;
+    } else if ((TAG("classic_memo") || TAG("classic_236")) && !strstr(line, "HDR") && !strstr(line, "PQ")) {
+        const char *why = strstr(line, "NEO") ? "PS4 PRO" : strstr(line, "RES") ? "THIS RESOLUTION" :
+                          strstr(line, "LOWMEM") ? "LOW MEMORY" : "THIS GAME";
+        int now = TAG("classic_236");
+        d->diag_kind = now ? DIAG_OK : DIAG_INERT;
+        snprintf(d->diag_cause, sizeof(d->diag_cause), "%s: THE CLASSIC ENGINE IS USED", why);
+        snprintf(d->diag_stage, sizeof(d->diag_stage), now ? "CLASSIC FRAME GENERATION ACTIVE" : "ACTIVE FROM THE NEXT START");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), now ? "NOTHING TO CHANGE" : "CLOSE THE GAME AND START IT AGAIN");
+        snprintf(d->diag_detail, sizeof(d->diag_detail),
+                 "The new engine does not cover %s yet, so %s uses the classic 2.36 frame generation instead. This is expected, not a fault.",
+                 strstr(line, "NEO") ? "PS4 Pro output" : strstr(line, "RES") ? "this output resolution" : "this case", id);
+        snprintf(d->step1, sizeof(d->step1), now ? "1. Nothing to set." : "1. Close %s completely.", id);
+        snprintf(d->step2, sizeof(d->step2), now ? "2. Press SQUARE to play." : "2. Press SQUARE to start it again.");
+        snprintf(d->step3, sizeof(d->step3), "3. A problem in the game? Send the logs (06 BETA).");
+        is = 1;
+    } else if (TAG("native_60fps")) {
+        d->diag_kind = DIAG_OK;
+        snprintf(d->diag_cause, sizeof(d->diag_cause), "THE GAME ALREADY RUNS AT 60 FPS");
+        snprintf(d->diag_stage, sizeof(d->diag_stage), "FRAME GENERATION IS NOT NEEDED");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE");
+        snprintf(d->diag_detail, sizeof(d->diag_detail),
+                 "%s renders 60 frames per second by itself, so VCFG stays out of the way. If it drops to 30 later, frame generation starts on the next start.", id);
+        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set.");
+        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to play.");
+        snprintf(d->step3, sizeof(d->step3), "3. Not really 60 FPS? Send the logs (06 BETA).");
+        is = 1;
+    } else if (step >= 1 && step <= 3) {
+        int gv = (bs && strstr(bs, "FOUND vectors")) || (ts && strstr(ts, "FOUND vectors"));
+        d->diag_kind = DIAG_OK;
+        snprintf(d->diag_cause, sizeof(d->diag_cause), "FRAME GENERATION RAN (NEW ENGINE)");
+        snprintf(d->diag_stage, sizeof(d->diag_stage), gv ? "USING THE GAME'S OWN MOTION VECTORS" : "USING ITS OWN MOTION ESTIMATE");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE");
+        snprintf(d->diag_detail, sizeof(d->diag_detail),
+                 gv ? "Last session of %s ran 60 Hz frame generation on the game's motion vectors: the best case."
+                    : "Last session of %s ran 60 Hz frame generation. The game's motion vectors were not found (yet), so VCFG estimated motion itself.", id);
+        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set.");
+        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to play.");
+        snprintf(d->step3, sizeof(d->step3), "3. Picture problems? Send the logs (06 BETA).");
+        is = 1;
+    }
+#undef TAG
+    return is;
+}
+// ---- end advisor: the plugin's frame-120 verdict ----
 static const char *strstr_trace_key(const char *t, const char *key)
 {
     if (!t || !key || !*key) return NULL;
@@ -638,7 +735,9 @@ static void refresh_dev_status(Game *g)
     // alloc_dm logs a FAILED line for each range it tries; only a failure gpu_init never recovered from is OOM.
     int alloc_dm_oom   = (strstr(bs, "alloc_dm FAIL") != NULL && strstr(bs, "gpu_init ok") == NULL);
 
-    if (cb) {
+    if (!cb && advisor_ladder(d, g->id, bs, ts)) {
+        // the plugin's own frame-120 verdict of the last start explains it better than the rules below (2.37+)
+    } else if (cb) {
         const char *sig = strstr(cs, "SIGBUS") ? "SIGBUS" :
                           strstr(cs, "SIGILL") ? "SIGILL" :
                           strstr(cs, "SIGABRT") ? "SIGABRT" : "SIGSEGV";

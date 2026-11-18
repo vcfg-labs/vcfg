@@ -2055,10 +2055,64 @@ def test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h: Launch
         assert 180_000 <= elapsed_ms <= 183_000, f"Expected 180s overall deadline, got {elapsed_ms} ms"
 
 
+def test_advisor_explains_the_plugins_frame120_verdict(h: LauncherHarness) -> None:
+    """2.37+: the last 'LADDER step' line of the boot log is explained in the player's terms; no DEV profile is
+    recommended for what is not a fault. The lines are the ones open beta 14 consoles sent (2026-11-18)."""
+    tail = " | DM free 64K=0x0 2M=0x0 ours=0x0 flex=0x10c00000 pool=32MB fmt=0x80000000\n"
+    head = "    3.445 [t:1 f:0] plugin_load enter: title=%s (family=%s) version=2.37-beta16 engine=classic neo=0\n"
+    cases = [
+        # (title, LADDER text, kind, words the cause / advice must carry)
+        ("CUSA07187", "LADDER step 5 (scan_only): FG impossible (CANVAS LOWMEM: need=0x1b10000 free=0x0 short=0x1b10000 27.1MB, "
+                      "fmt=0x80000000) -> native + scan-only; the player is told a restart retries FG",
+         DIAG_INERT, b"DISPLAY MEMORY", b"START IT AGAIN"),
+        ("CUSA15081", "LADDER step 5 (scan_only): FG impossible (CANVAS LOWMEM: need=0x1b10000 free=0x600000 short=0x1510000 21.1MB, "
+                      "fmt=0x80000000) -> native + scan-only",
+         DIAG_INERT, b"NOT ENOUGH MEMORY", b"NOTHING TO CHANGE"),
+        ("CUSA10326", "LADDER step 4 (classic_memo): canvas failed (CANVAS NEO: fmt=0x80000000 2560x1440 neo=1) -> "
+                      "classic-CUSA10326.auto written; native + scan-only this launch",
+         DIAG_INERT, b"PS4 PRO", b"START IT AGAIN"),
+        ("CUSA00900", "LADDER step 4 (classic_memo): canvas failed (CANVAS RES: 1280x720 fmt=0x80000000) -> "
+                      "classic-CUSA00900.auto written; native + scan-only this launch",
+         DIAG_INERT, b"RESOLUTION", b"START IT AGAIN"),
+        ("CUSA04437", "LADDER step 5 (native_60fps): game already ~60 fps -> native + scan-only",
+         DIAG_OK, b"60 FPS", b"NOTHING TO CHANGE"),
+        ("CUSA02412", "LADDER step 2 (netpool): canvas in the external pool",
+         DIAG_OK, b"FRAME GENERATION RAN", b"NOTHING TO CHANGE"),
+    ]
+    for title, ladder, kind, cause, advice in cases:
+        with Sandbox(h) as sb:
+            g = sb.select_game(title, experimental=False)
+            sb.write_cfg(f"boot-{title}.txt", head % (title, title) + "  120.000 [t:1 f:120] " + ladder + tail)
+            h.lib.harness_refresh_dev_status(ctypes.byref(g))
+            assert g.dev.diag_kind == kind, (title, g.dev.diag_kind)
+            assert g.dev.rec_manual == 0, (title, "a verdict is not a fault: no DEV profile")
+            assert cause in g.dev.diag_cause, (title, g.dev.diag_cause)
+            assert advice in g.dev.diag_advice, (title, g.dev.diag_advice)
+    # the LAST verdict counts (a boot log is appended to), and a crash file still comes first
+    with Sandbox(h) as sb:
+        g = sb.select_game("CUSA07187", experimental=False)
+        sb.write_cfg("boot-CUSA07187.txt", head % ("CUSA07187", "CUSA07187") + "  120.0 [t:1 f:120] " + cases[0][1] + tail +
+                     "  120.0 [t:1 f:120] " + cases[5][1] + tail)
+        h.lib.harness_refresh_dev_status(ctypes.byref(g))
+        assert g.dev.diag_kind == DIAG_OK and b"FRAME GENERATION RAN" in g.dev.diag_cause, g.dev.diag_cause
+        sb.write_cfg("crash-CUSA07187.txt",
+                     "\n=== CRASH SIGSEGV (sig=11 code=1) at 31.690s | flips=531 vo_flips=0 in_submit=0 alloc_fail=0 shave=0 tight=0 | tid=1 'eboot.bin' ===\n")
+        h.lib.harness_refresh_dev_status(ctypes.byref(g))
+        assert b"FRAME GENERATION RAN" not in g.dev.diag_cause, "a crash is explained before the frame-120 verdict"
+    # HDR keeps its own advice (turn HDR off): the verdict line alone does not replace it
+    with Sandbox(h) as sb:
+        g = sb.select_game("CUSA10249", experimental=False)
+        sb.write_cfg("boot-CUSA10249.txt", head % ("CUSA10249", "CUSA10249") +
+                     "  120.0 [t:1 f:120] LADDER step 4 (classic_memo): canvas failed (CANVAS HDR PQ: fmt=0x88740000) -> classic-CUSA10249.auto written" + tail)
+        h.lib.harness_refresh_dev_status(ctypes.byref(g))
+        assert b"CLASSIC ENGINE IS USED" not in g.dev.diag_cause, g.dev.diag_cause
+
+
 def main() -> int:
     h = LauncherHarness()
     try:
         test_harness_baseline(h)
+        test_advisor_explains_the_plugins_frame120_verdict(h)
         test_shave2_never_recommended_after_shave2_crash_or_failed(h)
         test_has_shave_log_matches_real_boot_and_crash_strings(h)
         test_alloc_dm_retry_recovered_is_not_oom(h)
