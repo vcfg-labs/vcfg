@@ -76,7 +76,34 @@ int main(void)
     ASSERT(dev_for_build(m, 1795000000ll));
     ASSERT(!dev_for_build(m, 1795000001ll) && !dev_for_build(m, 0));
     ASSERT(!dev_for_build("epoch=1795000000\n", 1795000000ll) && !dev_for_build("", 5) && !dev_for_build("for_build=0\n", 0));
-    printf("test_dev_manifest: FNV vectors, per-file match, build binding, line-start keys: OK\n");
+    /* 6. third review: the decisions. 'Absent' only when proven; an error is 'not known' and never installs. */
+    {
+        static const char *names[2] = { "vcfg16.prx", "vcfg_classic51.prx" };
+        const unsigned char *d[2] = { A, B }; size_t n[2] = { sizeof(A), sizeof(B) };
+        int ok[2] = { 1, 1 };
+        long long bld = 1795000000ll;
+        ASSERT(dev_decide(1, m, bld, 2, names, ok, d, n) == 1);
+        ASSERT(dev_decide(0, NULL, bld, 2, names, ok, d, n) == 0);            /* no marker, proven */
+        ASSERT(dev_decide(-1, NULL, bld, 2, names, ok, d, n) == -2);          /* the marker cannot even be looked at */
+        ASSERT(dev_decide(1, NULL, bld, 2, names, ok, d, n) == -2);           /* it is there, but could not be read */
+        ASSERT(dev_decide(1, m, bld + 1, 2, names, ok, d, n) == 2);           /* another package */
+        { const unsigned char *d2[2] = { A, NULL }; int f2[2] = { 1, -1 };    /* a file could not be read */
+          ASSERT(dev_decide(1, m, bld, 2, names, f2, d2, n) == -2);
+          f2[1] = 1; ASSERT(dev_decide(1, m, bld, 2, names, f2, d2, n) == -2);   /* there, opened, read failed */
+          f2[1] = 0; ASSERT(dev_decide(1, m, bld, 2, names, f2, d2, n) == -1); } /* proven missing */
+        { const unsigned char *d3[2] = { B, NULL }; size_t n3[2] = { sizeof(B), 0 }; int f3[2] = { 1, -1 };
+          ASSERT(dev_decide(1, m, bld, 2, names, f3, d3, n3) == -1); }           /* a proven mismatch wins over 'not known' */
+        /* one plugin file: (dev, path state, read, equals the package's) */
+        ASSERT(plug_file_decide(1, 1, 1, 0) == 1);       /* a verified pushed file differs from the package: kept */
+        ASSERT(plug_file_decide(1, -1, 0, 0) == 4);      /* verified, then the re-read failed: nothing is installed */
+        ASSERT(plug_file_decide(1, 0, 0, 0) == 4);       /* ...even if it now looks absent: it was there a moment ago */
+        ASSERT(plug_file_decide(-2, -1, 0, 0) == 4 && plug_file_decide(-2, 1, 1, 0) == 4);
+        ASSERT(plug_file_decide(-2, 0, 0, 0) == 0);      /* proven missing: that is 'not installed' */
+        ASSERT(plug_file_decide(-1, 1, 1, 0) == 2 && plug_file_decide(-1, 1, 1, 1) == 1);   /* a bad set: the package's */
+        ASSERT(plug_file_decide(0, 1, 1, 1) == 1 && plug_file_decide(0, 1, 1, 0) == 2 && plug_file_decide(0, 0, 0, 0) == 0);
+        ASSERT(plug_file_decide(0, -1, 0, 0) == 0);      /* no pushed set: the package's own rule, as in the public app */
+    }
+    printf("test_dev_manifest: FNV vectors, per-file match, build binding, line-start keys, decisions on read errors: OK\n");
     return 0;
 }
 '''

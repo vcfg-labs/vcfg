@@ -53,7 +53,7 @@ static char g_log[4096]; static int g_logn;
 static int g_lib_ok, g_miss_launch;
 static int n_init, n_launch, n_appid, n_kill, g_running_id, g_kill_arg;
 static char g_l_title[16]; static unsigned char g_l_blk[24];
-static int g_init_ret, g_unlink_fail;
+static int g_init_ret, g_unlink_fail, g_mi_past;
 static int m_init(void) { n_init++; return g_init_ret; }
 static int m_launch(const char *t, const char **argv, void *p)
 { n_launch++; ASSERT(argv == NULL); strncpy(g_l_title, t, 15); memcpy(g_l_blk, p, 24); return 0x60000123; }
@@ -89,6 +89,7 @@ static int64_t msys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         ASSERT(a1 == 147); ASSERT(*(uint64_t *)m == 0x160);
         if (!g_mi_ok) { *err = 22; return -1; }
         const unsigned char *base = g_code; uint32_t one = 1;
+        if (g_mi_past) m[0x160] = 0;
         memcpy(m + 0x108, &base, 8); memcpy(m + 0x110, &g_seg_size, 4); memcpy(m + 0x114, &g_seg_prot, 4); memcpy(m + 0x148, &one, 4);
         return 0; }
     case 594:
@@ -184,7 +185,7 @@ int main(void)
     g_miss_launch = 0; g_only_sys = 1; g_running_id = 0x60000777;
     run("0000aa30 probe");
     ASSERT(CALLS == 0 && strstr(g_log, "init no, launch no, appid no, kill no") && strstr(g_log, "sys launch yes, big app id yes, sys kill yes"));
-    ASSERT(strstr(g_log, "pattern: not found"));              /* no module info: the host function's bytes are not searched */
+    ASSERT(strstr(g_log, "pattern: not searched") && strstr(g_log, "no code byte read"));   /* a probe never searches */
     run("0000aa31 launch CUSA08519 338610117");
     ASSERT(n_launch == 1 && n_init == 0 && !strcmp(g_l_title, "CUSA08519") && strstr(g_log, "sceSystemServiceLaunchApp -> 0x60000123"));
     { uint32_t w[6]; memcpy(w, g_l_blk, 24); ASSERT(w[0] == 24u && w[1] == 338610117u); }
@@ -199,15 +200,21 @@ int main(void)
     { unsigned char *f = g_code + 0x100; int32_t rel = 0x1000; f[0x30] = 0xE8; memcpy(f + 0x31, &rel, 4);
       unsigned char *cand = f + 0x30 + 5 + rel; cand[0] = 0x48; cand[1] = 0x89; cand[2] = 0xD1;
       cand[-0x20] = 0x48; cand[-0x1f] = 0x8D; cand[-0x1e] = 0x3D; }
-    g_mi_ok = 0; run("0000aa40 probe");
+    g_mi_ok = 0; run("0000aa40 scan");
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: not found") && strstr(g_log, "init no, launch no"));
-    g_mi_ok = 1; run("0000aa41 probe");
+    g_mi_ok = 1; run("0000aa41 scan");
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: found") && strstr(g_log, "init yes, launch yes") && strstr(g_log, "segments 1"));
-    g_seg_size = 0x1100; run("0000aa42 probe");               /* the call target lies outside the segment */
+    ASSERT(strstr(g_log, "RESULT VCTL-SCAN-OK") && strstr(g_log, "sys launch at +0x00000100") && strstr(g_log, " prot 5"));
+    run("0000aa45 probe");                                    /* the same console state: a probe reads no code byte */
+    ASSERT(CALLS == 0 && strstr(g_log, "pattern: not searched") && strstr(g_log, "init no, launch no") && strstr(g_log, "sys launch at +0x00000100"));
+    g_mi_past = 1; run("0000aa46 scan");                      /* the kernel wrote more than the block: layout unknown */
+    ASSERT(CALLS == 0 && strstr(g_log, "wrote past the block") && strstr(g_log, "pattern: not found") && strstr(g_log, "RESULT VCTL-SCAN-NOTFOUND"));
+    g_mi_past = 0;
+    g_seg_size = 0x1100; run("0000aa42 scan");               /* the call target lies outside the segment */
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: not found") && strstr(g_log, "init no, launch no"));
-    g_seg_size = 0x140; run("0000aa43 probe");                /* the exported function's own bytes are not all inside */
+    g_seg_size = 0x140; run("0000aa43 scan");                /* the exported function's own bytes are not all inside */
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: not found"));
-    g_seg_size = sizeof(g_code); g_seg_prot = 3; run("0000aa44 probe");   /* a data segment is not code */
+    g_seg_size = sizeof(g_code); g_seg_prot = 3; run("0000aa44 scan");   /* a data segment is not code */
     ASSERT(CALLS == 0 && strstr(g_log, "pattern: not found"));
     /* 9. second review: a command file that cannot be removed is not executed even once */
     g_fake_code = 0; g_only_sys = 0; g_mi_ok = 0; g_seg_prot = 5; g_running_id = 0x60000555; g_unlink_fail = 1;
@@ -231,6 +238,11 @@ subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], check=Tr
 
 binp = ROOT / "build" / "vctl" / "vctl.bin"
 if binp.exists():
+    import hashlib
+    rec = binp.with_name("vctl.src.sha256")
+    # the binary on disk is the one built from this source (the build writes the source's hash next to it)
+    assert rec.exists() and rec.read_text(encoding="ascii").split()[0] == hashlib.sha256((ROOT / "tools" / "vctl" / "vctl.c").read_bytes()).hexdigest(), \
+        "build/vctl/vctl.bin was not built from the current tools/vctl/vctl.c: run tools/vctl/build.ps1"
     head = binp.read_bytes()[:4]
     assert head == bytes([0x55, 0x48, 0x89, 0xE5]), head.hex()   # push rbp; mov rbp, rsp: the entry is at offset 0
     print(f"vctl.bin: {binp.stat().st_size} bytes, entry at offset 0")

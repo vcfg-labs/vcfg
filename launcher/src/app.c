@@ -471,7 +471,7 @@ static void draw_install(Canvas *c, App *a, int top)
     int dw = 390, tw = 450, pw = w - dw - tw - 2 * gap;
     fill_round(c, M, y, pw, 230, 22, (!a->turned_off && a->plugin_state == 1) ? YEL : RED);
     draw_text(c, &f->mono, M + 30, y + 56, "PLUGIN ON THIS CONSOLE", INK, 1);
-    const char *st_txt = a->turned_off ? "TURNED OFF" : states[a->plugin_state % 3];
+    const char *st_txt = a->turned_off ? "TURNED OFF" : a->plugin_state == 4 ? "NOT CHECKED" : states[a->plugin_state % 3];
     Face *st_face = text_width(&f->big, st_txt, -6) <= pw - 50 ? &f->big : &f->logo;
     draw_text_clip(c, st_face, M + 30, y + 190, pw - 50, st_txt, INK, -6);
 

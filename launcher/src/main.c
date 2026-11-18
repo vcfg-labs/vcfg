@@ -1435,7 +1435,45 @@ static int dev_for_build(const char *m, long long build)
     const char *v = dev_line(m, "for_build");
     return v && build > 0 && atoll(v) == build;
 }
+// The decisions, apart from the file system (third review, 1): 'the file is not there' is said only when that is
+// PROVEN (stat says no such file); an error of open / read / memory is 'not known' and never a reason to install.
+// A path: 1 it is there, 0 proven absent, -1 not known.
+//
+// The pushed set. mark: the marker's path state; m: its text, NULL when it could not be read; fst / d / n: every
+// plugin file's path state, bytes (NULL when it could not be read) and length.
+// 0 no pushed set, 1 every file matches, -1 a file is proven missing or different, -2 not known, 2 the marker is
+// for another package (the caller removes it).
+static int dev_decide(int mark, const char *m, long long build, int nf, const char *const *names, const int *fst,
+                      const unsigned char *const *d, const size_t *n)
+{
+    if (mark == 0) return 0;
+    if (mark < 0 || !m) return -2;
+    if (!dev_for_build(m, build)) return 2;
+    int bad = 0, unknown = 0;
+    for (int i = 0; i < nf; i++) {
+        if (fst[i] == 0) bad = 1;
+        else if (fst[i] < 0 || !d[i]) unknown = 1;
+        else if (!dev_file_ok(m, names[i], d[i], n[i])) bad = 1;
+    }
+    return bad ? -1 : unknown ? -2 : 1;
+}
+// One plugin file in plugin_state. dev: dev_decide's answer (2 counts as 0); fst: the file's path state; have: it was
+// read; same: it equals the package's file. 0 not installed (install), 1 fine, 2 the package's file is needed,
+// 4 cannot tell (nothing is installed on this account).
+static int plug_file_decide(int dev, int fst, int have, int same)
+{
+    if (dev == 1) return have ? 1 : 4;                             // verified a moment ago: a failed re-read proves nothing
+    if (dev == -2) return fst == 0 ? 0 : 4;
+    if (!have) return 0;                                           // no pushed set: the package's rule, unchanged
+    return same ? 1 : 2;
+}
 /* end dev manifest core */
+static int path_state(const char *p)
+{
+    struct stat sb;
+    if (stat(p, &sb) == 0) return 1;
+    return errno == ENOENT ? 0 : -1;
+}
 // 0: no pushed set (or one for another package: the marker is removed, g_dev_other says so); 1: a pushed set,
 // every file matches; -1: the marker is for this package and a file is PROVEN missing or different;
 // -2: the check itself failed (the marker or a file is there but could not be read, no memory): nothing is known,
@@ -1443,44 +1481,45 @@ static int dev_for_build(const char *m, long long build)
 static int g_dev_state, g_dev_other;
 static int dev_plugins_state(void)
 {
+    enum { NF = (int)(sizeof(k_files) / sizeof(k_files[0])) };
     g_dev_other = 0;
-    if (!file_exists(DEVFILE)) return 0;
-    size_t n; unsigned char *m = read_all(DEVFILE, &n);
-    if (!m) return -2;
-    unsigned char *z = realloc(m, n + 1);
-    if (!z) { free(m); return -2; }
-    m = z; m[n] = 0;
-    if (!dev_for_build((const char *)m, (long long)VCFG_BUILD_EPOCH)) { free(m); remove(DEVFILE); g_dev_other = 1; return 0; }
-    int bad = 0, unknown = 0;
-    for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
-        char dst[96]; size_t fn;
+    int mark = path_state(DEVFILE);
+    if (mark == 0) return 0;
+    size_t n = 0; unsigned char *m = mark > 0 ? read_all(DEVFILE, &n) : NULL;
+    if (m) { unsigned char *z = realloc(m, n + 1); if (z) { m = z; m[n] = 0; } else { free(m); m = NULL; } }
+    int fst[NF]; const unsigned char *d[NF]; size_t len[NF];
+    for (int i = 0; i < NF; i++) {
+        char dst[96];
         snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
-        unsigned char *b = read_all(dst, &fn);
-        if (!b && file_exists(dst)) unknown = 1;                       // there, but not readable now
-        else if (!dev_file_ok((const char *)m, k_files[i], b, fn)) bad = 1;
-        free(b);
+        len[i] = 0;
+        d[i] = m ? read_all(dst, &len[i]) : NULL;
+        fst[i] = d[i] ? 1 : path_state(dst);
     }
+    int st = dev_decide(mark, (const char *)m, (long long)VCFG_BUILD_EPOCH, NF, k_files, fst, d, len);
+    for (int i = 0; i < NF; i++) free((void *)d[i]);
     free(m);
-    return bad ? -1 : unknown ? -2 : 1;
+    if (st == 2) { remove(DEVFILE); g_dev_other = 1; st = 0; }
+    return st;
 }
 // 0 nothing installed, 1 in place, 2 the package's files must be installed, 3 a valid pushed set whose plugins.ini
 // lines are wrong (the mapping is repaired, the pushed files stay), 4 a pushed set that could not be checked now
 // (nothing is installed or replaced at this start)
 static int plugin_state(void)
 {
-    int st = 1, dev = g_dev_state = dev_plugins_state();
+    int st = 1, unknown = 0, dev = g_dev_state = dev_plugins_state();
     for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
         char src[96], dst[96]; size_t n1, n2;
         snprintf(src, sizeof(src), "/app0/plugins/%s", k_files[i]); snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
         unsigned char *a = read_all(src, &n1), *b = read_all(dst, &n2);
-        if (!b && !(dev == -2 && file_exists(dst))) st = 0; else if (st && dev != 1 && dev != -2 && (!a || n1 != n2 || memcmp(a, b, n1))) st = 2;
+        int one = plug_file_decide(dev, b ? 1 : path_state(dst), b != NULL, a && b && n1 == n2 && !memcmp(a, b, n1));
+        if (one == 0) st = 0; else if (one == 4) unknown = 1; else if (st && one == 2) st = 2;
         free(a); free(b);
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
     if (st == 1 && (!ini || !strstr((char *)ini, PLUG "vcfg16.prx") || !strstr((char *)ini, PLUG "vcfg_classic51.prx") || ini_has_ours_in_default((char *)ini))) st = dev == 1 ? 3 : 2;
     free(ini);
-    if (dev == -2 && st) st = 4;
+    if ((dev == -2 || unknown) && st) st = 4;
     return st;
 }
 // "Turned off" marker: the app installs and maps the plugin by itself at every start, so a plain Square (remove from plugins.ini) was undone
@@ -2942,9 +2981,9 @@ int main(void)
         char bn[32]; int bl = snprintf(bn, sizeof(bn), "%lld\n", (long long)VCFG_BUILD_EPOCH);
         write_all(BUILDFILE, bn, (size_t)bl);
         int dev = g_dev_state;      // the state plugin_state() decided on above: one check, one decision
-        if (dev == 1) { addlog(a, "PLUGINS PUSHED FROM THE PC ARE KEPT (EVERY FILE MATCHES THE PUSH)"); vlog("dev plugins kept\n"); }
-        else if (dev < 0) { addlog(a, "PUSHED PLUGINS DO NOT MATCH THEIR LIST: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins damaged\n"); }
-        else if (dev == -2) { addlog(a, "PUSHED PLUGINS COULD NOT BE CHECKED: NOTHING IS CHANGED AT THIS START"); vlog("dev plugins unchecked\n"); }
+        if (a->plugin_state == 4) { addlog(a, "PLUGINS COULD NOT BE CHECKED (READ ERROR): NOTHING IS CHANGED"); vlog("plugins unchecked, dev %d\n", dev); }
+        else if (dev == 1) { addlog(a, "PLUGINS PUSHED FROM THE PC ARE KEPT (EVERY FILE MATCHES THE PUSH)"); vlog("dev plugins kept\n"); }
+        else if (dev == -1) { addlog(a, "PUSHED PLUGINS DO NOT MATCH THEIR LIST: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins damaged\n"); }
         else if (g_dev_other) { addlog(a, "PUSHED PLUGINS WERE FOR ANOTHER PACKAGE: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins of another build\n"); }
     }
     a->turned_off = is_off();
@@ -2952,7 +2991,7 @@ int main(void)
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
         addlog(a, "VCFG IS TURNED OFF. CROSS TURNS IT ON.");
     } else if (a->plugin_state == 4) {
-        snprintf(a->status, sizeof(a->status), "PUSHED PLUGINS COULD NOT BE CHECKED - OPEN THE APP AGAIN");
+        snprintf(a->status, sizeof(a->status), "PLUGINS NOT CHECKED (READ ERROR) - OPEN THE APP AGAIN BEFORE PLAYING");
     } else if (a->plugin_state == 3) {
         addlog(a, "PLUGINS.INI REPAIRED, PUSHED PLUGINS KEPT");
         do_ini(a, 1);

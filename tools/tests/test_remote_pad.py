@@ -19,6 +19,8 @@ plugin on the host.
  10. replay with a slow reader: every button change is delivered in order, the rest after the recorded length;
      a reader that stops: the route ends after the tail and counts what was not delivered; nothing is replaced
      before the first sample's time; two readers never move the position back.
+ 11. the first sample has its own 'given' mark: a late first read still gets it, a route that ends before it was
+     given counts it; the longest delay of a change and the reads that kept the real pad are counted.
 """
 import json
 import os
@@ -81,6 +83,7 @@ static void neutral(PadDataRaw *p) { memset(p, 0, sizeof(*p)); p->lx = p->ly = p
 static void start(uint32_t mode, int32_t handle, uint64_t t0)
 {
     sim_now = t0; g_rem_t0 = t0; g_rem_handle = handle; g_rem_pos = 0; g_rem_full = 0; g_rem_wr = 0;
+    g_rem_first = 0; g_rem_late = 0; g_rem_missed = 0; g_rem_skipped = 0;
     if (mode == 1u) g_rem_n = 0;
     g_rem_mode = mode;
 }
@@ -243,6 +246,7 @@ int main(void)
             if (p[0].lx != 0xEE) { ASSERT(p[0].lx >= last_lx); if (p[0].lx != last_lx) got++; last_lx = p[0].lx; }
         }
         ASSERT(g_rem_mode == 3u && got == 6u && g_rem_skipped == 0u && g_rem_pos == 5u);   /* all six, in order */
+        ASSERT(g_rem_late >= 100u);                                   /* ...but late, and the replay says so */
         /* a game that almost stops reading: after REM_TAIL_MS the route ends and says how much was left */
         start(2u, REM_ANY, 3000000ull);
         g_rem_n = 6u; g_rem_dur = 60u; g_rem_skipped = 0;
@@ -269,7 +273,38 @@ int main(void)
         neutral(&p[0]); keep = p[0];
         remote_play(7, p, 1);
         ASSERT(!memcmp(&keep, &p[0], sizeof(keep)) && g_rem_pos == pos0 && g_rem_in == 0u);
+        ASSERT(g_rem_missed == 1u);                                   /* a read that kept the real pad is counted */
         g_rem_wr = 0u; g_rem_mode = 0u;
+        /* 11. third review: one event at 50 ms, length 60 ms, the first read at 70 ms - the event is still given, and
+           a route that ends without having given its first sample counts it as not delivered */
+        g_rem_ev[0].t_ms = 50u; g_rem_ev[0].buttons = 0x4000u; g_rem_ev[0].lx = 0x33;
+        start(2u, REM_ANY, 3000000ull);
+        g_rem_n = 1u; g_rem_dur = 60u;
+        sim_now = 3000000ull + 70000ull;
+        neutral(&p[0]);
+        remote_play(7, p, 1);
+        ASSERT(g_rem_mode == 2u && p[0].buttons == 0x4000u && p[0].lx == 0x33 && g_rem_first == 1u && g_rem_late == 20u);
+        sim_now += 16000ull;
+        neutral(&p[0]); keep = p[0];
+        remote_play(7, p, 1);
+        ASSERT(g_rem_mode == 3u && g_rem_skipped == 0u && !memcmp(&keep, &p[0], sizeof(keep)));
+        start(2u, REM_ANY, 3000000ull);
+        g_rem_n = 1u; g_rem_dur = 60u;
+        sim_now = 3000000ull + (60ull + REM_TAIL_MS) * 1000ull;       /* the first read comes after everything */
+        neutral(&p[0]); keep = p[0];
+        remote_play(7, p, 1);
+        ASSERT(g_rem_mode == 3u && g_rem_skipped == 1u && !memcmp(&keep, &p[0], sizeof(keep)));
+        /* a late first read gives the first sample itself, not the one after it */
+        g_rem_ev[0].t_ms = 0u; g_rem_ev[0].buttons = 0x10u; g_rem_ev[1].t_ms = 10u; g_rem_ev[1].buttons = 0x20u;
+        start(2u, REM_ANY, 3000000ull);
+        g_rem_n = 2u; g_rem_dur = 500u;
+        sim_now = 3000000ull + 100000ull;
+        neutral(&p[0]);
+        remote_play(7, p, 1);
+        ASSERT(p[0].buttons == 0x10u && g_rem_pos == 0u);
+        remote_play(7, p, 1);
+        ASSERT(p[0].buttons == 0x20u && g_rem_pos == 1u);
+        g_rem_mode = 0u;
     }
     printf("test_remote_pad: %u events for 3 s of pad, replay within the dead band and to the recorded length, a press "
            "inside one read, one controller, poll source, full buffer, route file checks: OK\n", n);

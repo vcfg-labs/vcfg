@@ -8,7 +8,10 @@
 // host). A missing symbol or a refused call is written to the log and nothing is called.
 //
 // Commands (one line, single spaces, nothing after it; <req> = 8 hex digits chosen by the PC run that owns the call):
-//   <req> probe                          resolve the functions only, call nothing
+//   <req> probe                          resolve the exported names and ask the kernel where the library is mapped;
+//                                        prints the segments; reads NO byte of system code, calls nothing
+//   <req> scan                           probe + the search for the two unexported functions inside the checked
+//                                        segment (reads code bytes there); calls nothing
 //   <req> appid  CUSAxxxxx               the running app id (on the owner's firmware: of the big app, whatever it is)
 //   <req> kill   CUSAxxxxx <appid hex8>  close the app ONLY when the running app id is exactly the given one (the id
 //                                        the same run got from its own launch): another app in front is never closed
@@ -206,15 +209,16 @@ static int vc_main(void)
     vc_end(c);
     int is_probe = vc_eq(verb, "probe") && nt == 2, is_appid = vc_eq(verb, "appid") && nt == 3;
     int is_kill = vc_eq(verb, "kill") && nt == 4, is_launch = vc_eq(verb, "launch") && nt == 4;
+    int is_scan = vc_eq(verb, "scan") && nt == 2;
     if (stuck) {
         vc_s(c, "RESULT VCTL-REFUSED the command file cannot be removed, nothing called"); vc_end(c);
         goto done;
     }
-    if (bad || (!is_probe && !is_appid && !is_kill && !is_launch)) {
+    if (bad || (!is_probe && !is_scan && !is_appid && !is_kill && !is_launch)) {
         vc_s(c, "RESULT VCTL-REFUSED not a whole known command, nothing called"); vc_end(c);
         goto done;
     }
-    if (!is_probe && !vc_title_ok(title)) {
+    if (!is_probe && !is_scan && !vc_title_ok(title)) {
         vc_s(c, "RESULT VCTL-REFUSED bad title id, nothing called"); vc_end(c);
         goto done;
     }
@@ -269,13 +273,31 @@ static int vc_main(void)
        exported function's first 0x60 bytes, the call target and the 0x20 bytes before it) must lie inside that
        code. No module info, or an address outside it: no search, the functions stay unknown. */
     int derived = 0;
-    VcModInfo mi;
-    mi.size = sizeof(mi);
-    mi.nseg = 0;
-    int64_t rm = VC_SYS(593, handle, &mi, 0, 0, 0, 0, &e);
-    int mapped = rm == 0 && mi.nseg >= 1 && mi.nseg <= 4;
-    vc_s(c, "module info -> "); vc_d(c, rm); vc_s(c, " segments "); vc_d(c, mapped ? (int64_t)mi.nseg : 0); vc_end(c);
-    if (p_sl && (!p_launch || !p_init) && mapped && vc_in_seg(&mi, (uintptr_t)p_sl, 0x60)) {
+    /* The block is the one sceKernelGetModuleInfo fills (OpenOrbis OrbisKernelModuleInfo, 0x160 bytes; the plugin
+       reads it on this console in every game). It sits in a larger area whose rest is a known pattern: if the
+       kernel wrote more than 0x160 bytes the layout is not the assumed one and nothing is taken from it. */
+    union { VcModInfo mi; unsigned char room[0x400]; } mb;
+    VcModInfo *mi = &mb.mi;
+    for (unsigned i = sizeof(VcModInfo); i < sizeof(mb.room); i++) mb.room[i] = 0xA5;
+    mi->size = sizeof(VcModInfo);
+    mi->nseg = 0;
+    int64_t rm = VC_SYS(593, handle, mi, 0, 0, 0, 0, &e);
+    int past = 0;
+    for (unsigned i = sizeof(VcModInfo); i < sizeof(mb.room); i++) if (mb.room[i] != 0xA5) past = 1;
+    int mapped = rm == 0 && !past && mi->size == sizeof(VcModInfo) && mi->nseg >= 1 && mi->nseg <= 4;
+    vc_s(c, "module info -> "); vc_d(c, rm); vc_s(c, " segments "); vc_d(c, mapped ? (int64_t)mi->nseg : 0);
+    if (past) vc_s(c, " (the kernel wrote past the block: layout unknown, not used)");
+    vc_end(c);
+    /* what the kernel said, for the owner to look at before a 'scan' is ever sent: every segment, and where the
+       exported launch function lies in it. Numbers only; no byte of the library is read here. */
+    for (uint32_t i = 0; mapped && i < mi->nseg; i++) {
+        uintptr_t a = (uintptr_t)mi->seg[i].addr, f = (uintptr_t)p_sl;
+        vc_s(c, "segment "); vc_d(c, i); vc_s(c, " addr "); vc_x(c, (uint64_t)a >> 32); vc_s(c, ":"); vc_x(c, (uint64_t)a);
+        vc_s(c, " size "); vc_x(c, mi->seg[i].size); vc_s(c, " prot "); vc_d(c, mi->seg[i].prot);
+        if (p_sl && f >= a && f - a < mi->seg[i].size) { vc_s(c, " sys launch at +"); vc_x(c, (uint64_t)(f - a)); }
+        vc_end(c);
+    }
+    if (!is_probe && p_sl && (!p_launch || !p_init) && mapped && vc_in_seg(mi, (uintptr_t)p_sl, 0x60)) {
         const unsigned char *code = (const unsigned char *)p_sl;
         for (int off = 0x28; off <= 0x58; off++) {
             if (code[off] != 0xE8) continue;
@@ -283,7 +305,7 @@ static int vc_main(void)
                                     ((uint32_t)code[off + 4] << 24));
             if (rel <= 0x800 || rel >= 0x3000) continue;
             uintptr_t cu = (uintptr_t)p_sl + (uintptr_t)(off + 5) + (uintptr_t)(intptr_t)rel;
-            if (cu < 0x20 || !vc_in_seg(&mi, cu - 0x20, 0x20 + 3)) continue;
+            if (cu < 0x20 || !vc_in_seg(mi, cu - 0x20, 0x20 + 3)) continue;
             const unsigned char *cand = (const unsigned char *)cu;
             if (cand[0] != 0x48 || cand[1] != 0x89 || cand[2] != 0xD1) continue;
             if (!p_launch) p_launch = (void *)(uintptr_t)cand;
@@ -292,7 +314,7 @@ static int vc_main(void)
             break;
         }
     }
-    vc_s(c, "initializer by the launcher's pattern: "); vc_s(c, derived ? "found" : "not found"); vc_end(c);
+    vc_s(c, "initializer by the launcher's pattern: "); vc_s(c, is_probe ? "not searched (probe reads no code)" : derived ? "found" : "not found"); vc_end(c);
     if (r3 != 0) p_appid = 0;
     if (r4 != 0) p_kill = 0;
     vc_s(c, "symbols: init "); vc_s(c, p_init ? "yes" : "no"); vc_s(c, ", launch "); vc_s(c, p_launch ? "yes" : "no");
@@ -300,7 +322,12 @@ static int vc_main(void)
     vc_s(c, "symbols: sys launch "); vc_s(c, p_sl ? "yes" : "no"); vc_s(c, ", big app id "); vc_s(c, p_big ? "yes" : "no");
     vc_s(c, ", sys kill "); vc_s(c, p_sk ? "yes" : "no"); vc_end(c);
     if (is_probe) {
-        vc_s(c, "RESULT VCTL-PROBE-OK (resolved only, nothing called)"); vc_end(c);
+        vc_s(c, "RESULT VCTL-PROBE-OK (names resolved, module info asked; no code byte read, nothing called)"); vc_end(c);
+        goto done;
+    }
+    if (is_scan) {
+        vc_s(c, p_init && p_launch ? "RESULT VCTL-SCAN-OK" : "RESULT VCTL-SCAN-NOTFOUND");
+        vc_s(c, " (code bytes read only inside the checked segment, nothing called)"); vc_end(c);
         goto done;
     }
     if (p_init) {
