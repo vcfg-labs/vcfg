@@ -1097,7 +1097,7 @@ static void load_settings(App *a)
     {
         char lstr[16] = "";
         ini_str(t, "lang", lstr, sizeof(lstr), "");
-        if (!strcmp(lstr, "ru") || !strcmp(lstr, "RU")) a->lang = 1;
+        if (!strcmp(lstr, "ru") || !strcmp(lstr, "RU")) a->lang = 0;   /* the launcher is English only (owner, 2026-11-19) */
         else if (!strcmp(lstr, "en") || !strcmp(lstr, "EN")) a->lang = 0;
     }
     free(l);
@@ -3472,7 +3472,7 @@ int main(void)
         int32_t sys_lang = ORBIS_SYSTEM_PARAM_LANG_ENGLISH_US;
         if (sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG, &sys_lang) == 0 &&
             sys_lang == ORBIS_SYSTEM_PARAM_LANG_RUSSIAN) {
-            a->lang = 1;
+            a->lang = 0;   /* English only: the rest of the UI has no Russian */
         }
     }
     Arena arena = { malloc(24 << 20), 24 << 20, 0 };
