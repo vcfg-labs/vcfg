@@ -42,6 +42,7 @@ import secrets
 import socket
 import sys
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +58,7 @@ VCTL_BIN = Path("E:/ngfg/work/auto/build/vctl/vctl.bin")
 OWNER_PORT, KLOG_PORT = 32322, 32321      # local mutexes: this console's control owner / its one klog receiver
 TITLE_RE = re.compile(r"CUSA\d{5}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+CRC32_RE = re.compile(r"[0-9a-f]{8}\Z")
 
 _owner = None
 
@@ -494,16 +496,26 @@ def _download_and_verify_shot(title: str, req: str, first: int, last: int, out_d
             for part in ("a", "g", "b"):
                 pinfo = planes[part]
                 exp_bytes = int(pinfo["bytes"])
-                exp_sha = str(pinfo["sha256"])
-                if exp_bytes <= 0 or not SHA256_RE.match(exp_sha):
-                    return False, f"{jname}: invalid plane {part} size/sha256", []
+                exp_sha = str(pinfo.get("sha256", ""))
+                exp_crc = str(pinfo.get("crc32", ""))
+                if exp_bytes <= 0 or (not exp_sha and not exp_crc):
+                    return False, f"{jname}: invalid plane {part} size/checksum", []
+                if exp_sha and not SHA256_RE.match(exp_sha):
+                    return False, f"{jname}: invalid plane {part} sha256", []
+                if exp_crc and not CRC32_RE.match(exp_crc):
+                    return False, f"{jname}: invalid plane {part} crc32", []
                 rname = f"shot-{title}-{idx}-{part}.raw"
                 raw = _ftp_get_bytes(ftp, f"{DIR}/{rname}")
                 if len(raw) != exp_bytes:
                     return False, f"{rname}: length mismatch ({len(raw)} != {exp_bytes})", []
-                got_sha = hashlib.sha256(raw).hexdigest()
-                if got_sha != exp_sha:
-                    return False, f"{rname}: sha256 mismatch ({got_sha[:12]} != {exp_sha[:12]})", []
+                if exp_sha:
+                    got_sha = hashlib.sha256(raw).hexdigest()
+                    if got_sha != exp_sha:
+                        return False, f"{rname}: sha256 mismatch ({got_sha[:12]} != {exp_sha[:12]})", []
+                if exp_crc:
+                    got_crc = f"{zlib.crc32(raw) & 0xFFFFFFFF:08x}"
+                    if got_crc != exp_crc:
+                        return False, f"{rname}: crc32 mismatch ({got_crc} != {exp_crc})", []
                 tmp = out_dir / f"{rname}.part"
                 tmp.write_bytes(raw)
                 tmp.replace(out_dir / rname)

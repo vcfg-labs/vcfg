@@ -21,6 +21,7 @@ import socket
 import sys
 import tempfile
 import types
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -51,8 +52,8 @@ class Clock:
         return real.strftime(fmt, *a) if a else real.strftime(fmt, real.localtime(self.t))
 
 
-def make_small_shot_files(title: str, req: str, idx: int, w: int = 128, h: int = 64):
-    """Build valid tiled raw planes + JSON with real SHA-256 digests."""
+def make_small_shot_files(title: str, req: str, idx: int, w: int = 128, h: int = 64, use_crc32: bool = True):
+    """Build valid tiled raw planes + JSON with real CRC-32 (or legacy SHA-256) checksums."""
     yy = np.arange(h, dtype=np.uint32)[:, None]
     xx = np.arange(w, dtype=np.uint32)[None, :]
     base_u32 = ((xx * 2) | ((yy * 4) << 8) | (np.uint32(0xFF) << 24)).astype("<u4")
@@ -62,6 +63,7 @@ def make_small_shot_files(title: str, req: str, idx: int, w: int = 128, h: int =
     a_raw = shot_convert.tile_u32(a_u32, w, 1, 8)
     g_raw = shot_convert.tile_u32(g_u32, w, 0, 10)
     b_raw = shot_convert.tile_u32(b_u32, w, 0, 10)
+    ck = (lambda b: {"crc32": f"{zlib.crc32(b) & 0xFFFFFFFF:08x}"}) if use_crc32 else (lambda b: {"sha256": hashlib.sha256(b).hexdigest()})
     meta = {
         "schema": 1, "title": title, "req": req, "index": idx, "seq": 200 + idx,
         "format": 0x80002200, "dfmt": 10, "width": w, "height": h, "pitch": w,
@@ -69,11 +71,11 @@ def make_small_shot_files(title: str, req: str, idx: int, w: int = 128, h: int =
         "pcmode": 1, "mvmode": 1, "shadow": 0, "cold": 0,
         "planes": {
             "a": {"width": w, "height": h, "pitch": w, "tiling_mode": 1, "tile_idx": 8, "layout": "rgba",
-                  "bytes": len(a_raw), "sha256": hashlib.sha256(a_raw).hexdigest()},
+                  "bytes": len(a_raw), **ck(a_raw)},
             "g": {"width": w, "height": h, "pitch": w, "tiling_mode": 0, "tile_idx": 10, "layout": "rgba",
-                  "bytes": len(g_raw), "sha256": hashlib.sha256(g_raw).hexdigest()},
+                  "bytes": len(g_raw), **ck(g_raw)},
             "b": {"width": w, "height": h, "pitch": w, "tiling_mode": 0, "tile_idx": 10, "layout": "rgba",
-                  "bytes": len(b_raw), "sha256": hashlib.sha256(b_raw).hexdigest()},
+                  "bytes": len(b_raw), **ck(b_raw)},
         },
     }
     return {

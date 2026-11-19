@@ -1,20 +1,24 @@
 /* Live frame capture (shot K [tier]): DEV BUILDS ONLY (#if VCFG_DEV_REMOTE).
  *
- * Captures K consecutive live generated frames (A, G, B) exactly as the live canvas path produces them:
+ * Captures K consecutive live generated frames (A, G, B, reset == 0) as the live canvas path produces them:
  *  - A is copied by GPU PACKET3_DMA_DATA at the start of the canvas DCB (after initial CB/L2 flush, BEFORE
  *    any canvas pass or retain_b overwrites history, and BEFORE ts[0] so governor GPU timing is unpolluted).
  *  - G (mid) and B are copied by GPU PACKET3_DMA_DATA right after the pass loop + L2 writeback (AFTER the
  *    output pass including HUD guard and retain_b, AFTER ts[count], and BEFORE the EOP completion label).
- *  - Zero file IO and zero CPU pixel reads on the submit/flip thread; the IO thread computes SHA-256, writes
- *    shot-<TITLE>-<n>-{a,g,b}.raw + shot-<TITLE>-<n>.json atomically, and frees the staging buffer right after.
- *  - Staging memory is allocated ONLY when `shot` arrives, from WB_ONION DirectMemory (or FlexibleMemory if
- *    larger) ONLY when >= 64 MiB headroom stays free for the game; refused with one log line otherwise.
+ *  - Frames with cold/hitch (reset=3) or GPU-detected pause/cut (reset!=0) are real-B copies, not generated
+ *    frames: they are skipped so only genuine generated frames (reset==0) fill the K capture slots.
+ *  - Zero file IO and zero CPU pixel reads on the submit/flip thread. On the IO thread, files are checksummed
+ *    (IEEE CRC-32 slice-by-4) and written in 256 KiB chunks across ticks (~1-3 ms/tick) so the IO thread never
+ *    stalls the game or overflows g_lgq[32]. Terminal status lines flush/bypass g_lgq so they cannot be dropped.
+ *  - Staging memory is allocated ONLY when `shot` arrives, from WB_ONION DirectMemory (CPU-cached, type=0)
+ *    or FlexibleMemory (0x33) ONLY when >= 64 MiB headroom stays free; refused with one log line otherwise.
  */
 #pragma once
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -45,6 +49,8 @@ typedef struct {
 #define SHOT_GPU_TIMEOUT_US 5000000ull   /* 5 s timeout waiting for final GPU label */
 #define SHOT_DM_HEADROOM    (64ull << 20)
 #define SHOT_FLEX_HEADROOM  (64ull << 20)
+#define SHOT_IO_CHUNK_BYTES (256u * 1024u) /* 256 KiB per IO tick: keeps IO thread <= ~2-3 ms/tick */
+#define SHOT_TS_PAGE_BYTES  0x10000u       /* 64 KiB tail in staging buffer for per-frame GPU DMA timestamps */
 
 enum {
     SHOT_IDLE      = 0u,
@@ -76,6 +82,7 @@ typedef struct {
     int32_t  lite_level, cv_720;
     uint32_t pcmode, mvmode, shadow, c2mode, cammode, egomode;
     uint32_t cold, hitch_or_cold, reset_reason;
+    uint32_t dma_us, cap_us;
     uint32_t gmv_flags;
     uint32_t hud_file_packed, hud_active_packed;
     int32_t  hud_protect;
@@ -91,6 +98,24 @@ typedef struct {
     char     title[24];
     char     req[24];
 } ShotCmd;
+
+typedef struct {
+    int      active;
+    uint32_t frame_i;
+    uint32_t plane_p;       /* 0=a, 1=g, 2=b, 3=json */
+    size_t   off;
+    uint32_t crc;
+    uint32_t crc_done[3];
+    FILE    *fp;
+    char     fname[64];
+    char     path[180];
+    char     tmp_path[192];
+    uint64_t file_t0;
+    uint64_t file_work_us;
+    uint32_t saved;
+    uint32_t first_idx;
+    uint32_t last_idx;
+} ShotWriter;
 
 #ifndef SHOT_HOST_TEST
 static inline uint64_t shot_now_us(void) { return sceKernelGetProcessTime(); }
@@ -164,6 +189,8 @@ static inline uint32_t shot_read_reset_reason(void)
     float r = *(volatile float *)(g_work + CV_O(RESET));
     return (r > 0.f && r < 1000.f) ? (uint32_t)r : 0u;
 }
+static inline uint32_t shot_gpu_rate(void) { return cv_rate; }
+static inline uint32_t shot_cur_gov_tier(void) { return cv_gov_tier; }
 static inline void shot_hud_state(uint32_t *file_p, uint32_t *act_p, int32_t *prot)
 {
     *file_p = g_hud_file_packed;
@@ -173,79 +200,65 @@ static inline void shot_hud_state(uint32_t *file_p, uint32_t *act_p, int32_t *pr
 static inline const char *shot_title(void) { return g_title_id; }
 static inline void shot_unlink(const char *p) { sceKernelUnlink(p); }
 static inline void shot_usleep(uint32_t us) { sceKernelUsleep(us); }
+/* IO-thread-only direct log: drains g_lgq first and writes via lg_write so a shot status line can NEVER be
+ * dropped by the 32-slot g_lgq ring buffer even under heavy background log bursts. */
+static void shot_log_io(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void shot_log_io(const char *fmt, ...)
+{
+    char buf[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1u] = 0;
+    lg_drain();
+    lg_write(buf);
+}
 #define SHOT_DIR LOG_DIR
-#define shot_log(...) lg(__VA_ARGS__)
+#define shot_log(...) shot_log_io(__VA_ARGS__)
 #endif
 
-/* ---- FIPS 180-4 SHA-256 (IO thread only, never on submit/flip thread) ---- */
-static const uint32_t g_shot_sha_k[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
-};
+/* ---- IEEE 802.3 CRC-32 (slice-by-4, IO thread only; ~50x faster than -O0 SHA-256 on Jaguar) ---- */
+static uint32_t g_shot_crc_tab[4][256];
+static int      g_shot_crc_ready;
 
-static inline uint32_t shot_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
-
-static void shot_sha256_block(uint32_t st[8], const uint8_t blk[64])
+static void shot_crc32_init(void)
 {
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i) {
-        w[i] = ((uint32_t)blk[i * 4 + 0] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
-               ((uint32_t)blk[i * 4 + 2] << 8)  | ((uint32_t)blk[i * 4 + 3]);
+    if (g_shot_crc_ready) return;
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        g_shot_crc_tab[0][i] = c;
     }
-    for (int i = 16; i < 64; ++i) {
-        uint32_t s0 = shot_rotr32(w[i - 15], 7u) ^ shot_rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3);
-        uint32_t s1 = shot_rotr32(w[i - 2], 17u) ^ shot_rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t c0 = g_shot_crc_tab[0][i];
+        uint32_t c1 = (c0 >> 8) ^ g_shot_crc_tab[0][c0 & 0xFFu];
+        uint32_t c2 = (c1 >> 8) ^ g_shot_crc_tab[0][c1 & 0xFFu];
+        uint32_t c3 = (c2 >> 8) ^ g_shot_crc_tab[0][c2 & 0xFFu];
+        g_shot_crc_tab[1][i] = c1;
+        g_shot_crc_tab[2][i] = c2;
+        g_shot_crc_tab[3][i] = c3;
     }
-    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
-    for (int i = 0; i < 64; ++i) {
-        uint32_t S1 = shot_rotr32(e, 6u) ^ shot_rotr32(e, 11u) ^ shot_rotr32(e, 25u);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + g_shot_sha_k[i] + w[i];
-        uint32_t S0 = shot_rotr32(a, 2u) ^ shot_rotr32(a, 13u) ^ shot_rotr32(a, 22u);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
-    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    g_shot_crc_ready = 1;
 }
 
-static void shot_sha256_hex(const uint8_t *data, size_t len, char out[65])
+static uint32_t shot_crc32_update(uint32_t crc, const uint8_t *p, size_t n)
 {
-    uint32_t st[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    size_t pos = 0;
-    while (len - pos >= 64u) {
-        shot_sha256_block(st, data + pos);
-        pos += 64u;
+    if (!g_shot_crc_ready) shot_crc32_init();
+    crc = ~crc;
+    while (n >= 4u) {
+        uint32_t w;
+        memcpy(&w, p, 4u);
+        crc ^= w;
+        crc = g_shot_crc_tab[3][crc & 0xFFu] ^
+              g_shot_crc_tab[2][(crc >> 8) & 0xFFu] ^
+              g_shot_crc_tab[1][(crc >> 16) & 0xFFu] ^
+              g_shot_crc_tab[0][(crc >> 24) & 0xFFu];
+        p += 4u;
+        n -= 4u;
     }
-    uint8_t tail[128];
-    memset(tail, 0, sizeof(tail));
-    size_t rem = len - pos;
-    if (rem) memcpy(tail, data + pos, rem);
-    tail[rem] = 0x80u;
-    size_t tlen = (rem < 56u) ? 64u : 128u;
-    uint64_t bits = (uint64_t)len * 8ull;
-    for (int i = 0; i < 8; ++i) tail[tlen - 1u - (size_t)i] = (uint8_t)(bits >> (8 * i));
-    shot_sha256_block(st, tail);
-    if (tlen == 128u) shot_sha256_block(st, tail + 64);
-    static const char hex[16] = "0123456789abcdef";
-    for (int i = 0; i < 8; ++i) {
-        for (int j = 0; j < 8; ++j) {
-            out[i * 8 + j] = hex[(st[i] >> (28 - 4 * j)) & 0xFu];
-        }
-    }
-    out[64] = 0;
+    while (n--) crc = g_shot_crc_tab[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+    return ~crc;
 }
 
 /* ---- Shot state ---- */
@@ -254,23 +267,32 @@ static volatile uint32_t g_shot_in_build;
 static volatile uint32_t g_shot_want_k;
 static volatile uint32_t g_shot_captured;
 static volatile uint32_t g_shot_inflight_seq;
-static volatile uint32_t *g_shot_inflight_label;
+static volatile uint32_t *volatile g_shot_inflight_label;
 static volatile uint32_t g_shot_trigger;
 static volatile uint32_t g_shot_start_tier;
 static volatile uint32_t g_shot_start_logged;
 static volatile uint64_t g_shot_cmd_t;
 static volatile uint64_t g_shot_start_t;
-static volatile uint64_t g_shot_last_frame_t;
+static volatile uint64_t g_shot_cap_t;       /* last accepted generated frame (reset==0), governs 10 s cap timeout */
+static volatile uint64_t g_shot_sub_t;       /* last submitted frame, governs 5 s GPU timeout + frame ms */
 static volatile uint32_t g_shot_submit_err;
+static volatile uint32_t g_shot_skipped_reset;
+static volatile uint32_t g_shot_last_skip_seq;
+static volatile uint32_t g_shot_last_skip_reason;
+static volatile uint32_t g_shot_last_skip_tier;
 
 static uint8_t *g_shot_mem;
 static long     g_shot_phys;
 static size_t   g_shot_mem_sz;
 static size_t   g_shot_plane_stride;
+static size_t   g_shot_ts_off;
 static int      g_shot_mem_is_flex;
 static uint32_t g_shot_next_n;
+static uint32_t g_shot_logged_frames;
+static uint32_t g_shot_logged_skips;
 static char     g_shot_req[24];
 static ShotFrameMeta g_shot_meta[SHOT_MAX_K];
+static ShotWriter    g_shot_wr;
 
 static const char *shot_trigger_name(uint32_t trig)
 {
@@ -341,6 +363,18 @@ static int shot_parse_args(const char *arg, const char *expected_title, ShotCmd 
     return 0;
 }
 
+static void shot_writer_cleanup(void)
+{
+    if (g_shot_wr.fp) {
+        fclose(g_shot_wr.fp);
+        g_shot_wr.fp = NULL;
+    }
+    if (g_shot_wr.tmp_path[0]) {
+        shot_unlink(g_shot_wr.tmp_path);
+    }
+    memset(&g_shot_wr, 0, sizeof(g_shot_wr));
+}
+
 static void shot_free_mem(void)
 {
     uint8_t *va = g_shot_mem;
@@ -351,6 +385,7 @@ static void shot_free_mem(void)
     g_shot_phys = 0;
     g_shot_mem_sz = 0;
     g_shot_plane_stride = 0;
+    g_shot_ts_off = 0;
     g_shot_mem_is_flex = 0;
     if (va && sz) shot_free_mem_raw(va, phys, sz, fl);
 }
@@ -368,11 +403,15 @@ static void shot_reset_idle(int free_buf)
 {
     __atomic_store_n(&g_shot_state, SHOT_IDLE, __ATOMIC_SEQ_CST);
     int quiet = shot_quiesce_build();
+    shot_writer_cleanup();
     __atomic_store_n(&g_shot_inflight_seq, 0u, __ATOMIC_RELEASE);
-    g_shot_inflight_label = NULL;
+    __atomic_store_n(&g_shot_inflight_label, (volatile uint32_t *)NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_captured, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_want_k, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_submit_err, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_skipped_reset, 0u, __ATOMIC_RELEASE);
+    g_shot_logged_frames = 0u;
+    g_shot_logged_skips = 0u;
     if (free_buf && quiet) {
         shot_free_mem();
     } else {
@@ -381,6 +420,7 @@ static void shot_reset_idle(int free_buf)
         g_shot_phys = 0;
         g_shot_mem_sz = 0;
         g_shot_plane_stride = 0;
+        g_shot_ts_off = 0;
         g_shot_mem_is_flex = 0;
     }
 }
@@ -400,7 +440,7 @@ static void shot_handle_cmd(const char *arg, uint64_t now)
     }
     uint32_t st = __atomic_load_n(&g_shot_state, __ATOMIC_ACQUIRE);
     if (st != SHOT_IDLE) {
-        shot_log("REMOTE: shot ignored req=%s: capture already in progress (state %u)\n", c.req, st);
+        shot_log("REMOTE: shot refused req=%s: capture already in progress (state %u)\n", c.req, st);
         return;
     }
     uint32_t bw = 0, bh = 0, pitch = 0;
@@ -416,7 +456,8 @@ static void shot_handle_cmd(const char *arg, uint64_t now)
     size_t plane_bytes = (size_t)pitch * h_al * 4u;
     size_t plane_stride = (plane_bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
     if (plane_stride < 0x800000u) plane_stride = 0x800000u;
-    size_t need = (size_t)c.k * 3u * plane_stride;
+    size_t ts_off = (size_t)c.k * 3u * plane_stride;
+    size_t need = ts_off + SHOT_TS_PAGE_BYTES;
 
     size_t dm_free = shot_dm_avail();
     size_t flex_free = shot_flex_avail();
@@ -445,29 +486,48 @@ static void shot_handle_cmd(const char *arg, uint64_t now)
         return;
     }
 
+    shot_crc32_init();
+    memset(&g_shot_wr, 0, sizeof(g_shot_wr));
     g_shot_mem = (uint8_t *)va;
     g_shot_phys = phys;
     g_shot_mem_sz = need;
     g_shot_plane_stride = plane_stride;
+    g_shot_ts_off = ts_off;
     g_shot_mem_is_flex = is_flex;
+    g_shot_logged_frames = 0u;
+    g_shot_logged_skips = 0u;
     snprintf(g_shot_req, sizeof(g_shot_req), "%s", c.req);
     __atomic_store_n(&g_shot_want_k, c.k, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_captured, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_inflight_seq, 0u, __ATOMIC_RELEASE);
-    g_shot_inflight_label = NULL;
+    __atomic_store_n(&g_shot_inflight_label, (volatile uint32_t *)NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_submit_err, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_skipped_reset, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_trigger, c.wait_tier ? SHOT_TRIG_TIER : SHOT_TRIG_IMMEDIATE, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_start_logged, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_cmd_t, now, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_start_t, now, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_last_frame_t, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_cap_t, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_sub_t, now, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shot_state, c.wait_tier ? SHOT_WAIT_TIER : SHOT_CAPTURING, __ATOMIC_RELEASE);
 
     shot_log("REMOTE: shot armed req=%s K=%u wait_tier=%d mem=%s %zu MB (dm_free=%zu MB, flex_free=%zu MB)\n",
              g_shot_req, c.k, c.wait_tier, is_flex ? "flex" : "dm_onion", need >> 20, dm_free >> 20, flex_free >> 20);
 }
 
-/* ---- GPU DCB DMA_DATA helpers (called from canvas_build_locked on flip/submit thread; ZERO file IO) ---- */
+/* ---- GPU DCB DMA_DATA + timestamp helpers (called from canvas_build_locked on flip/submit thread; ZERO file IO) ---- */
+static uint32_t *shot_emit_ts(uint32_t *p, uint32_t *end, uint64_t addr)
+{
+    if (p + 6 > end) return NULL;
+    *p++ = PKT3(0x47, 5, 0);
+    *p++ = 0x00000528u;
+    *p++ = (uint32_t)addr;
+    *p++ = 0x60000000u | ((uint32_t)(addr >> 32) & 0xFFFFu);
+    *p++ = 0u;
+    *p++ = 0u;
+    return p;
+}
+
 static uint32_t *shot_emit_dma(uint32_t *p, uint32_t *end, uint64_t src, uint64_t dst, uint32_t bytes)
 {
     const uint32_t chunk_max = 0x100000u; /* 1 MiB per packet (< 21-bit limit 0x1FFFFF) */
@@ -486,6 +546,14 @@ static uint32_t *shot_emit_dma(uint32_t *p, uint32_t *end, uint64_t src, uint64_
         bytes -= n;
     }
     return p;
+}
+
+static void shot_note_skip(uint32_t seq, uint32_t reason, uint32_t tier)
+{
+    __atomic_store_n(&g_shot_last_skip_seq, seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_shot_last_skip_reason, reason, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_shot_last_skip_tier, tier, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_shot_skipped_reset, 1u, __ATOMIC_RELEASE);
 }
 
 static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameInfo *fi, int *active_out)
@@ -513,20 +581,27 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
             __atomic_store_n(&g_shot_trigger, SHOT_TRIG_TIER, __ATOMIC_RELEASE);
             __atomic_store_n(&g_shot_start_tier, fi->gov_tier, __ATOMIC_RELEASE);
             __atomic_store_n(&g_shot_start_t, now, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_shot_last_frame_t, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_shot_cap_t, now, __ATOMIC_RELEASE);
             __atomic_store_n(&g_shot_state, SHOT_CAPTURING, __ATOMIC_RELEASE);
             st = SHOT_CAPTURING;
         } else if (now >= g_shot_cmd_t && (now - g_shot_cmd_t) >= SHOT_TIER_WAIT_US) {
             __atomic_store_n(&g_shot_trigger, SHOT_TRIG_TIER_TIMEOUT, __ATOMIC_RELEASE);
             __atomic_store_n(&g_shot_start_tier, fi->gov_tier, __ATOMIC_RELEASE);
             __atomic_store_n(&g_shot_start_t, now, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_shot_last_frame_t, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_shot_cap_t, now, __ATOMIC_RELEASE);
             __atomic_store_n(&g_shot_state, SHOT_CAPTURING, __ATOMIC_RELEASE);
             st = SHOT_CAPTURING;
         } else {
             __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST);
             return p;
         }
+    }
+
+    /* Skip host-forced real-B copies (cold or hitch => cut_pause sets reset=3): never copy or save as G. */
+    if (fi->cold != 0u || fi->hitch_or_cold != 0u) {
+        shot_note_skip(fi->seq, 3u, fi->gov_tier);
+        __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST);
+        return p;
     }
 
     uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
@@ -593,13 +668,18 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
     m->buf_off[1] = base_off + 1u * g_shot_plane_stride;
     m->buf_off[2] = base_off + 2u * g_shot_plane_stride;
 
+    uint8_t *ts_ptr = mem + g_shot_ts_off + (size_t)idx * 32u;
+    memset(ts_ptr, 0, 32u);
+    uint64_t ts_addr = (uint64_t)(uintptr_t)ts_ptr;
+
     uint32_t *p0 = p;
     uint64_t dst_a = (uint64_t)(uintptr_t)(mem + m->buf_off[0]);
+    p = shot_emit_ts(p, dcb_end, ts_addr + 0u);
+    if (!p) { __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST); return p0; }
     p = shot_emit_dma(p, dcb_end, fi->a_addr, dst_a, fi->a_bytes);
-    if (!p) {
-        __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST);
-        return p0;
-    }
+    if (!p) { __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST); return p0; }
+    p = shot_emit_ts(p, dcb_end, ts_addr + 8u);
+    if (!p) { __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST); return p0; }
 
     *active_out = 1;
     return p;
@@ -615,19 +695,24 @@ static uint32_t *shot_emit_post(uint32_t *p, uint32_t *dcb_end, const ShotFrameI
     ShotFrameMeta *m = &g_shot_meta[idx];
     if (fi->out_pass && fi->out_pass[0]) snprintf(m->out_pass, sizeof(m->out_pass), "%s", fi->out_pass);
 
+    uint64_t ts_addr = (uint64_t)(uintptr_t)(mem + g_shot_ts_off + (size_t)idx * 32u);
     uint32_t *p0 = p;
-    if (p + 21 > dcb_end) { *active_io = 0; return p0; }
+    if (p + 33 > dcb_end) { *active_io = 0; return p0; }
+    p = shot_emit_ts(p, dcb_end, ts_addr + 16u);
+    if (!p) { *active_io = 0; return p0; }
     /* Flush GPU L2 writeback + K$/L1 invalidate so DMA_DATA reads the freshly written mid (G) and B from DRAM. */
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1u; *p++ = 0u; *p++ = 0u; *p++ = 0u; *p++ = 0x0Au;
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1u; *p++ = 0u; *p++ = 0u; *p++ = 0u; *p++ = 0x0Au;
 
     uint64_t dst_g = (uint64_t)(uintptr_t)(mem + m->buf_off[1]);
     uint64_t dst_b = (uint64_t)(uintptr_t)(mem + m->buf_off[2]);
-    p = shot_emit_dma(p, dcb_end - 7, fi->g_addr, dst_g, fi->g_bytes);
+    p = shot_emit_dma(p, dcb_end - 13, fi->g_addr, dst_g, fi->g_bytes);
     if (!p) { *active_io = 0; return p0; }
-    p = shot_emit_dma(p, dcb_end - 7, fi->b_addr, dst_b, fi->b_bytes);
+    p = shot_emit_dma(p, dcb_end - 13, fi->b_addr, dst_b, fi->b_bytes);
     if (!p) { *active_io = 0; return p0; }
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1u; *p++ = 0u; *p++ = 0u; *p++ = 0u; *p++ = 0x0Au;
+    p = shot_emit_ts(p, dcb_end, ts_addr + 24u);
+    if (!p) { *active_io = 0; return p0; }
     return p;
 }
 
@@ -646,8 +731,8 @@ static void shot_on_submit(uint32_t seq, volatile uint32_t *label, int active)
         if (st == SHOT_CAPTURING) {
             uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
             uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
-            g_shot_inflight_label = label;
-            __atomic_store_n(&g_shot_last_frame_t, shot_now_us(), __ATOMIC_RELEASE);
+            __atomic_store_n(&g_shot_inflight_label, label, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_shot_sub_t, shot_now_us(), __ATOMIC_RELAXED);
             __atomic_store_n(&g_shot_inflight_seq, seq, __ATOMIC_RELEASE);
             if (idx + 1u >= want) {
                 __atomic_store_n(&g_shot_state, SHOT_WAIT_GPU, __ATOMIC_RELEASE);
@@ -665,8 +750,33 @@ static void shot_on_gpu_done(uint32_t seq, uint32_t reset_reason)
         return;
     uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
     uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
-    if (idx < SHOT_MAX_K) g_shot_meta[idx].reset_reason = reset_reason;
-    g_shot_inflight_label = NULL;
+    __atomic_store_n(&g_shot_inflight_label, (volatile uint32_t *)NULL, __ATOMIC_RELEASE);
+
+    /* Real-B copy (reset != 0: pause=1, cut=2, host=3): discard this slot and keep waiting for a generated frame. */
+    if (reset_reason != 0u) {
+        uint32_t tier = (idx < SHOT_MAX_K) ? g_shot_meta[idx].gov_tier : 0u;
+        shot_note_skip(seq, reset_reason, tier);
+        uint32_t wg = SHOT_WAIT_GPU;
+        __atomic_compare_exchange_n(&g_shot_state, &wg, SHOT_CAPTURING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return;
+    }
+
+    uint64_t now = shot_now_us();
+    if (idx < SHOT_MAX_K) {
+        ShotFrameMeta *m = &g_shot_meta[idx];
+        m->reset_reason = 0u;
+        uint64_t st_t = __atomic_load_n(&g_shot_sub_t, __ATOMIC_ACQUIRE);
+        m->cap_us = (now > st_t) ? (uint32_t)(now - st_t) : 0u;
+        if (g_shot_mem) {
+            volatile uint64_t *ts = (volatile uint64_t *)(g_shot_mem + g_shot_ts_off + (size_t)idx * 32u);
+            uint64_t ticks = 0ull;
+            if (ts[1] > ts[0]) ticks += ts[1] - ts[0];
+            if (ts[3] > ts[2]) ticks += ts[3] - ts[2];
+            uint32_t rate = shot_gpu_rate();
+            m->dma_us = (rate > 0u) ? (uint32_t)((ticks * 1000ull) / (uint64_t)rate) : 0u;
+        }
+    }
+    __atomic_store_n(&g_shot_cap_t, now, __ATOMIC_RELEASE);
     uint32_t next = idx + 1u;
     __atomic_store_n(&g_shot_captured, next, __ATOMIC_RELEASE);
     if (next >= want) {
@@ -681,7 +791,7 @@ static void shot_on_submit_error(void)
     }
 }
 
-/* ---- IO thread file writing + timeouts + cleanup ---- */
+/* ---- IO thread chunked file writing + dev logging + timeouts + cleanup ---- */
 static int shot_write_atomic(const char *path, const void *data, size_t size)
 {
     char tmp[192];
@@ -699,12 +809,12 @@ static int shot_write_atomic(const char *path, const void *data, size_t size)
 
 static int shot_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint32_t want_k,
                             const char *title, const char *req, uint32_t trig, int is_flex,
-                            const char sha[3][65])
+                            const uint32_t crc[3])
 {
     return snprintf(buf, cap,
         "{\n"
         "\"schema\":1,\"title\":\"%s\",\"req\":\"%s\",\"index\":%u,\"shot_frame\":%u,\"shot_count\":%u,\n"
-        "\"trigger\":\"%s\",\"seq\":%u,\"time_us\":%llu,\n"
+        "\"trigger\":\"%s\",\"seq\":%u,\"time_us\":%llu,\"dma_us\":%u,\"cap_us\":%u,\n"
         "\"format\":%u,\"format_hex\":\"0x%08x\",\"dfmt\":%u,\n"
         "\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"neo\":%u,\n"
         "\"out_pass\":\"%s\",\"gov_tier\":%u,\"lite_level\":%d,\"cv_720\":%d,\n"
@@ -713,13 +823,13 @@ static int shot_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint3
         "\"gmv_flags\":%u,\"hud_file_packed\":%u,\"hud_active_packed\":%u,\"hud_protect\":%d,\n"
         "\"flip_period_us\":%u,\"route\":%u,\"mem_source\":\"%s\",\n"
         "\"planes\":{\n"
-        "  \"a\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"sha256\":\"%s\"},\n"
-        "  \"g\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"sha256\":\"%s\"},\n"
-        "  \"b\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"sha256\":\"%s\"}\n"
+        "  \"a\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"crc32\":\"%08x\"},\n"
+        "  \"g\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"crc32\":\"%08x\"},\n"
+        "  \"b\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"crc32\":\"%08x\"}\n"
         "}\n"
         "}\n",
         title, req, m->index, m->shot_frame, want_k,
-        shot_trigger_name(trig), m->seq, (unsigned long long)m->time_us,
+        shot_trigger_name(trig), m->seq, (unsigned long long)m->time_us, m->dma_us, m->cap_us,
         m->format, m->format, m->dfmt,
         m->width, m->height, m->pitch, m->tiling_mode, m->tile_idx, m->neo,
         m->out_pass, m->gov_tier, m->lite_level, m->cv_720,
@@ -728,11 +838,11 @@ static int shot_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint3
         m->gmv_flags, m->hud_file_packed, m->hud_active_packed, m->hud_protect,
         m->flip_period_us, m->route, is_flex ? "flex" : "dm_onion",
         m->plane[0].width, m->plane[0].height, m->plane[0].pitch, m->plane[0].tiling_mode, m->plane[0].tile_idx,
-        m->plane[0].layout ? "ycocg420" : "rgba", m->plane[0].bytes, sha[0],
+        m->plane[0].layout ? "ycocg420" : "rgba", m->plane[0].bytes, crc[0],
         m->plane[1].width, m->plane[1].height, m->plane[1].pitch, m->plane[1].tiling_mode, m->plane[1].tile_idx,
-        "rgba", m->plane[1].bytes, sha[1],
+        "rgba", m->plane[1].bytes, crc[1],
         m->plane[2].width, m->plane[2].height, m->plane[2].pitch, m->plane[2].tiling_mode, m->plane[2].tile_idx,
-        "rgba", m->plane[2].bytes, sha[2]);
+        "rgba", m->plane[2].bytes, crc[2]);
 }
 
 static void shot_log_started_once(void)
@@ -748,56 +858,178 @@ static void shot_log_started_once(void)
              __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE));
 }
 
-static void shot_write_all_and_finish(void)
+static void shot_log_progress(void)
 {
+    uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
+    uint32_t cap = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
+    while (g_shot_logged_frames < cap && g_shot_logged_frames < SHOT_MAX_K) {
+        const ShotFrameMeta *m = &g_shot_meta[g_shot_logged_frames];
+        shot_log("REMOTE: shot frame req=%s %u/%u idx=%u seq=%u out=%s tier=%u reset=%u dma_ms=%.2f ms=%.2f\n",
+                 g_shot_req, g_shot_logged_frames + 1u, want, m->index, m->seq, m->out_pass,
+                 m->gov_tier, m->reset_reason, (double)m->dma_us / 1000.0, (double)m->cap_us / 1000.0);
+        g_shot_logged_frames++;
+    }
+    uint32_t sk = __atomic_load_n(&g_shot_skipped_reset, __ATOMIC_ACQUIRE);
+    if (sk > g_shot_logged_skips) {
+        g_shot_logged_skips = sk;
+        if (sk <= 5u || (sk % 30u) == 0u) {
+            shot_log("REMOTE: shot skip req=%s seq=%u tier=%u reset=%u (real-B copy, skipped=%u)\n",
+                     g_shot_req,
+                     __atomic_load_n(&g_shot_last_skip_seq, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_shot_last_skip_tier, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_shot_last_skip_reason, __ATOMIC_RELAXED), sk);
+        }
+    }
+}
+
+static void shot_write_abort(const char *err_path, uint32_t saved, uint32_t n)
+{
+    char req_cp[24];
+    char path_cp[180];
+    snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
+    snprintf(path_cp, sizeof(path_cp), "%s", (err_path && err_path[0]) ? err_path : "unknown");
+    if (saved > 0u) g_shot_next_n = g_shot_wr.last_idx + 1u;
+    shot_reset_idle(1);
+    shot_log("REMOTE: shot aborted req=%s: write error on %s (saved=%u/%u)\n", req_cp, path_cp, saved, n);
+}
+
+/* Executes at most ONE bounded IO step (~256 KiB chunk OR file close/rename OR 1 KB JSON) per tick. */
+static void shot_write_step(uint64_t now)
+{
+    static const char *const parts[3] = { "a", "g", "b" };
     shot_log_started_once();
+    shot_log_progress();
+
     uint32_t n = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
     uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
-    uint32_t trig = __atomic_load_n(&g_shot_trigger, __ATOMIC_ACQUIRE);
-    uint32_t stier = __atomic_load_n(&g_shot_start_tier, __ATOMIC_ACQUIRE);
-    const char *title = shot_title();
-    static const char *const parts[3] = { "a", "g", "b" };
-    int ok = (g_shot_mem != NULL && n > 0u);
-    uint32_t saved = 0u, first_idx = 0u, last_idx = 0u;
-    char err_path[180] = "";
-
-    for (uint32_t i = 0; ok && i < n && i < SHOT_MAX_K; ++i) {
-        const ShotFrameMeta *m = &g_shot_meta[i];
-        char sha[3][65];
-        for (int p = 0; p < 3; ++p) {
-            const uint8_t *src = g_shot_mem + m->buf_off[p];
-            shot_sha256_hex(src, m->plane[p].bytes, sha[p]);
-            char rpath[180];
-            snprintf(rpath, sizeof(rpath), SHOT_DIR "/shot-%s-%u-%s.raw", title, m->index, parts[p]);
-            if (!shot_write_atomic(rpath, src, m->plane[p].bytes)) {
-                snprintf(err_path, sizeof(err_path), "%s", rpath);
-                ok = 0;
-                break;
-            }
-        }
-        if (!ok) break;
-        char json[2048];
-        int jn = shot_format_json(json, sizeof(json), m, want, title, g_shot_req, trig, g_shot_mem_is_flex, sha);
-        char jpath[180];
-        snprintf(jpath, sizeof(jpath), SHOT_DIR "/shot-%s-%u.json", title, m->index);
-        if (jn <= 0 || (size_t)jn >= sizeof(json) || !shot_write_atomic(jpath, json, (size_t)jn)) {
-            snprintf(err_path, sizeof(err_path), "%s", jpath);
-            ok = 0;
-            break;
-        }
-        if (saved == 0u) first_idx = m->index;
-        last_idx = m->index;
-        saved++;
+    if (!g_shot_mem || n == 0u) {
+        shot_write_abort("staging", 0u, n);
+        return;
     }
 
-    if (saved > 0u) g_shot_next_n = last_idx + 1u;
-    shot_reset_idle(1);
-    if (ok) {
+    if (!g_shot_wr.active) {
+        memset(&g_shot_wr, 0, sizeof(g_shot_wr));
+        g_shot_wr.active = 1;
+    }
+
+    if (g_shot_wr.frame_i >= n || g_shot_wr.frame_i >= SHOT_MAX_K) {
+        uint32_t saved = g_shot_wr.saved;
+        uint32_t first_idx = g_shot_wr.first_idx;
+        uint32_t last_idx = g_shot_wr.last_idx;
+        uint32_t trig = __atomic_load_n(&g_shot_trigger, __ATOMIC_ACQUIRE);
+        uint32_t stier = __atomic_load_n(&g_shot_start_tier, __ATOMIC_ACQUIRE);
+        char req_cp[24];
+        snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
+        if (saved > 0u) g_shot_next_n = last_idx + 1u;
+        shot_reset_idle(1);
         shot_log("REMOTE: shot done req=%s saved=%u first=%u last=%u trigger=%s tier=%u dir=%s\n",
-                 g_shot_req, saved, first_idx, last_idx, shot_trigger_name(trig), stier, SHOT_DIR);
-    } else {
-        shot_log("REMOTE: shot failed req=%s: write error on %s (saved=%u/%u)\n",
-                 g_shot_req, err_path[0] ? err_path : "unknown", saved, n);
+                 req_cp, saved, first_idx, last_idx, shot_trigger_name(trig), stier, SHOT_DIR);
+        return;
+    }
+
+    const ShotFrameMeta *m = &g_shot_meta[g_shot_wr.frame_i];
+    const char *title = shot_title();
+
+    if (g_shot_wr.plane_p < 3u) {
+        uint32_t p = g_shot_wr.plane_p;
+        size_t total = (size_t)m->plane[p].bytes;
+
+        /* Step 1: open file & write first chunk (<= 256 KiB) */
+        if (!g_shot_wr.fp) {
+            snprintf(g_shot_wr.fname, sizeof(g_shot_wr.fname), "shot-%s-%u-%s.raw", title, m->index, parts[p]);
+            int pn = snprintf(g_shot_wr.path, sizeof(g_shot_wr.path), SHOT_DIR "/%s", g_shot_wr.fname);
+            int tn = snprintf(g_shot_wr.tmp_path, sizeof(g_shot_wr.tmp_path), "%s.tmp", g_shot_wr.path);
+            if (pn <= 0 || (size_t)pn >= sizeof(g_shot_wr.path) || tn <= 0 || (size_t)tn >= sizeof(g_shot_wr.tmp_path)) {
+                shot_write_abort(g_shot_wr.fname, g_shot_wr.saved, n);
+                return;
+            }
+            shot_log("REMOTE: shot write start req=%s file=%s bytes=%u\n", g_shot_req, g_shot_wr.fname, m->plane[p].bytes);
+            g_shot_wr.file_t0 = now;
+            g_shot_wr.file_work_us = 0ull;
+            g_shot_wr.off = 0u;
+            g_shot_wr.crc = 0u;
+            uint64_t wt0 = shot_now_us();
+            g_shot_wr.fp = fopen(g_shot_wr.tmp_path, "wb");
+            uint64_t wt1 = shot_now_us();
+            if (wt1 > wt0) g_shot_wr.file_work_us += (wt1 - wt0);
+            if (!g_shot_wr.fp) {
+                shot_write_abort(g_shot_wr.path, g_shot_wr.saved, n);
+                return;
+            }
+        }
+
+        /* Step 2: checksum + write at most one 256 KiB chunk per tick */
+        if (g_shot_wr.off < total) {
+            uint64_t wt0 = shot_now_us();
+            size_t rem = total - g_shot_wr.off;
+            size_t chunk = rem > SHOT_IO_CHUNK_BYTES ? SHOT_IO_CHUNK_BYTES : rem;
+            const uint8_t *src = g_shot_mem + m->buf_off[p] + g_shot_wr.off;
+            g_shot_wr.crc = shot_crc32_update(g_shot_wr.crc, src, chunk);
+            size_t nw = fwrite(src, 1, chunk, g_shot_wr.fp);
+            uint64_t wt1 = shot_now_us();
+            if (wt1 > wt0) g_shot_wr.file_work_us += (wt1 - wt0);
+            if (nw != chunk) {
+                shot_write_abort(g_shot_wr.path, g_shot_wr.saved, n);
+                return;
+            }
+            g_shot_wr.off += chunk;
+            return; /* Yield back to io_thread (lg_drain + sleep) before next chunk or finalize */
+        }
+
+        /* Step 3: finalize (fflush + fclose + rename) on its own tick */
+        {
+            uint64_t wt0 = shot_now_us();
+            int ok = (fflush(g_shot_wr.fp) == 0);
+            if (fclose(g_shot_wr.fp) != 0) ok = 0;
+            g_shot_wr.fp = NULL;
+            if (ok && rename(g_shot_wr.tmp_path, g_shot_wr.path) != 0) ok = 0;
+            uint64_t wt1 = shot_now_us();
+            if (wt1 > wt0) g_shot_wr.file_work_us += (wt1 - wt0);
+            if (!ok) {
+                shot_write_abort(g_shot_wr.path, g_shot_wr.saved, n);
+                return;
+            }
+            g_shot_wr.tmp_path[0] = 0;
+            g_shot_wr.crc_done[p] = g_shot_wr.crc;
+            uint64_t wall_us = (wt1 > g_shot_wr.file_t0) ? (wt1 - g_shot_wr.file_t0) : 0ull;
+            shot_log("REMOTE: shot write done req=%s file=%s bytes=%u crc32=%08x ms=%.1f io_ms=%.1f\n",
+                     g_shot_req, g_shot_wr.fname, m->plane[p].bytes, g_shot_wr.crc,
+                     (double)wall_us / 1000.0, (double)g_shot_wr.file_work_us / 1000.0);
+            g_shot_wr.plane_p++;
+            g_shot_wr.off = 0u;
+            return;
+        }
+    }
+
+    /* Step 4: write frame JSON (~1 KB) atomically in one tick */
+    {
+        uint32_t trig = __atomic_load_n(&g_shot_trigger, __ATOMIC_ACQUIRE);
+        char json[2048];
+        int jn = shot_format_json(json, sizeof(json), m, want, title, g_shot_req, trig, g_shot_mem_is_flex, g_shot_wr.crc_done);
+        char jfname[64], jpath[180];
+        snprintf(jfname, sizeof(jfname), "shot-%s-%u.json", title, m->index);
+        snprintf(jpath, sizeof(jpath), SHOT_DIR "/%s", jfname);
+        if (jn <= 0 || (size_t)jn >= sizeof(json)) {
+            shot_write_abort(jpath, g_shot_wr.saved, n);
+            return;
+        }
+        shot_log("REMOTE: shot write start req=%s file=%s bytes=%d\n", g_shot_req, jfname, jn);
+        uint64_t wt0 = shot_now_us();
+        int ok = shot_write_atomic(jpath, json, (size_t)jn);
+        uint64_t wt1 = shot_now_us();
+        if (!ok) {
+            shot_write_abort(jpath, g_shot_wr.saved, n);
+            return;
+        }
+        uint32_t jcrc = shot_crc32_update(0u, (const uint8_t *)json, (size_t)jn);
+        shot_log("REMOTE: shot write done req=%s file=%s bytes=%d crc32=%08x ms=%.1f\n",
+                 g_shot_req, jfname, jn, jcrc, (double)(wt1 > wt0 ? wt1 - wt0 : 0ull) / 1000.0);
+        if (g_shot_wr.saved == 0u) g_shot_wr.first_idx = m->index;
+        g_shot_wr.last_idx = m->index;
+        g_shot_wr.saved++;
+        g_shot_wr.frame_i++;
+        g_shot_wr.plane_p = 0u;
+        g_shot_wr.off = 0u;
     }
 }
 
@@ -808,11 +1040,14 @@ static void shot_io_tick(uint64_t now)
 
     if (__atomic_load_n(&g_shot_submit_err, __ATOMIC_ACQUIRE)) {
         uint32_t inf = __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE);
-        volatile uint32_t *lbl = g_shot_inflight_label;
+        volatile uint32_t *lbl = __atomic_load_n(&g_shot_inflight_label, __ATOMIC_ACQUIRE);
         int retired = (!inf || (lbl && *lbl == inf));
-        if (retired || (now >= g_shot_last_frame_t && (now - g_shot_last_frame_t) >= SHOT_GPU_TIMEOUT_US)) {
-            shot_log("REMOTE: shot aborted req=%s: canvas submit error (retired=%d)\n", g_shot_req, retired);
+        uint64_t sub_t = __atomic_load_n(&g_shot_sub_t, __ATOMIC_ACQUIRE);
+        if (retired || (now >= sub_t && (now - sub_t) >= SHOT_GPU_TIMEOUT_US)) {
+            char req_cp[24];
+            snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(retired);
+            shot_log("REMOTE: shot aborted req=%s: canvas submit error (retired=%d)\n", req_cp, retired);
         }
         return;
     }
@@ -824,46 +1059,56 @@ static void shot_io_tick(uint64_t now)
         }
         /* Also poll the GPU label directly from IO thread in case game stopped flipping after the last frame. */
         uint32_t inf = __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE);
-        volatile uint32_t *lbl = g_shot_inflight_label;
-        if (inf && lbl && *lbl == inf) {
+        volatile uint32_t *lbl = __atomic_load_n(&g_shot_inflight_label, __ATOMIC_ACQUIRE);
+        if (inf && lbl && *lbl == inf && __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE) == inf) {
             shot_on_gpu_done(inf, shot_read_reset_reason());
             st = __atomic_load_n(&g_shot_state, __ATOMIC_ACQUIRE);
         }
+        shot_log_progress();
     }
 
     if (st == SHOT_WRITING) {
-        shot_write_all_and_finish();
+        shot_write_step(now);
         return;
     }
 
     if (st == SHOT_WAIT_TIER) {
         if (now >= g_shot_cmd_t && (now - g_shot_cmd_t) >= SHOT_TIER_WAIT_US + SHOT_CAP_TIMEOUT_US) {
-            shot_log("REMOTE: shot aborted req=%s: no generated frames during 20 s tier wait + 10 s fallback\n", g_shot_req);
+            char req_cp[24];
+            snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(1);
+            shot_log("REMOTE: shot aborted req=%s: no generated frames during 20 s tier wait + 10 s fallback (gov_tier=%u)\n",
+                     req_cp, shot_cur_gov_tier());
         }
         return;
     }
 
     if (st == SHOT_CAPTURING) {
-        uint64_t last_t = __atomic_load_n(&g_shot_last_frame_t, __ATOMIC_ACQUIRE);
-        if (now >= last_t && (now - last_t) >= SHOT_CAP_TIMEOUT_US) {
+        uint64_t cap_t = __atomic_load_n(&g_shot_cap_t, __ATOMIC_ACQUIRE);
+        if (now >= cap_t && (now - cap_t) >= SHOT_CAP_TIMEOUT_US) {
             uint32_t inf = __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE);
-            volatile uint32_t *lbl = g_shot_inflight_label;
+            volatile uint32_t *lbl = __atomic_load_n(&g_shot_inflight_label, __ATOMIC_ACQUIRE);
             int retired = (!inf || (lbl && *lbl == inf));
             uint32_t cap = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
             uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
-            shot_log("REMOTE: shot aborted req=%s: timed out waiting for generated frames (%u/%u, retired=%d)\n",
-                     g_shot_req, cap, want, retired);
+            uint32_t sk = __atomic_load_n(&g_shot_skipped_reset, __ATOMIC_ACQUIRE);
+            uint32_t gt = shot_cur_gov_tier();
+            char req_cp[24];
+            snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(retired);
+            shot_log("REMOTE: shot aborted req=%s: timed out waiting for generated frames (%u/%u, skipped_reset=%u, gov_tier=%u, retired=%d)\n",
+                     req_cp, cap, want, sk, gt, retired);
         }
         return;
     }
 
     if (st == SHOT_WAIT_GPU) {
-        uint64_t last_t = __atomic_load_n(&g_shot_last_frame_t, __ATOMIC_ACQUIRE);
-        if (now >= last_t && (now - last_t) >= SHOT_GPU_TIMEOUT_US) {
-            shot_log("REMOTE: shot aborted req=%s: GPU label timeout (keeping staging VA to avoid GPU fault)\n", g_shot_req);
+        uint64_t sub_t = __atomic_load_n(&g_shot_sub_t, __ATOMIC_ACQUIRE);
+        if (now >= sub_t && (now - sub_t) >= SHOT_GPU_TIMEOUT_US) {
+            char req_cp[24];
+            snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(0);
+            shot_log("REMOTE: shot aborted req=%s: GPU label timeout (keeping staging VA to avoid GPU fault)\n", req_cp);
         }
     }
 }
@@ -875,14 +1120,16 @@ static void shot_on_quit(void)
     /* Stop any further capture on the flip thread first. */
     __atomic_store_n(&g_shot_state, SHOT_IDLE, __ATOMIC_SEQ_CST);
     uint32_t inf = __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE);
-    volatile uint32_t *lbl = g_shot_inflight_label;
+    volatile uint32_t *lbl = __atomic_load_n(&g_shot_inflight_label, __ATOMIC_ACQUIRE);
     int retired = (!inf || (lbl && *lbl == inf));
     for (int i = 0; !retired && i < 100; ++i) {
         shot_usleep(1000u);
         retired = (lbl && *lbl == inf);
     }
-    shot_log("REMOTE: shot cancelled req=%s: quit (was state %u, retired=%d)\n", g_shot_req, st, retired);
+    char req_cp[24];
+    snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
     shot_reset_idle(retired);
+    shot_log("REMOTE: shot aborted req=%s: quit (was state %u, retired=%d)\n", req_cp, st, retired);
 }
 
 #endif /* VCFG_DEV_REMOTE */
