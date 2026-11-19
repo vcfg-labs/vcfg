@@ -262,7 +262,7 @@ def gmv_resolve(k, s):
             py = k.clip(k.op('add', y, sy), 0, QH - 1)
             ta = k.tex('a4', px, py, mask=7)
             va = k.gray([k.channel(ta, c) for c in range(3)])
-            vb = k.channel(k.tex('b4', px, py, mask=8), 3)
+            vb = k.channel(k.tex('b4', px, py, mask=15), 3)
             return [k.fa(acc[0], va), k.fa(acc[1], vb), k.fa(acc[2], k.fm(va, va)), k.fa(acc[3], k.fm(vb, vb))]
         s4 = k.accumulate('stat_c', 9, [f(0)] * 4, sc_body)
         ma, mb, saa, sbb = [k.fm(v, f(1 / 9)) for v in s4]

@@ -577,6 +577,7 @@ def build(args):
             flags,nv,scratch,ns,asm=pick
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
         assert nv<=64 and scratch==0 and ns<=96,(step['name'],nv,scratch,ns)
+        assert '0x7fc00000' not in asm,(step['name'],'compiled qNaN literal in gfx700 asm (check dmask / undef)')
         r1,r2=resources(nv,ns,2,stat(asm,'LDSByteSize'),scratch,True)
         obj=subprocess.run([*cmd,'-filetype=obj',str(path),'-o','-'],capture_output=True,check=True).stdout
         words=text_words(obj)

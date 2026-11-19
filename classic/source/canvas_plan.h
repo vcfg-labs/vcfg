@@ -318,7 +318,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 173568u },
     { "gmv_clear", cv_gmv_clear, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 173824u },
     { "gmv_splat", cv_gmv_splat, 768u, 0x002c00c2u, 0x00000184u, 2025u, 1u, 174080u },
-    { "gmv_resolve", cv_gmv_resolve, 4096u, 0x002c0248u, 0x00000184u, 2025u, 1u, 174848u },
+    { "gmv_resolve", cv_gmv_resolve, 4096u, 0x002c0249u, 0x00000184u, 2025u, 1u, 174848u },
     { "gmv_post", cv_gmv_post, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 178944u },
     { "gmv_gather", cv_gmv_gather, 4608u, 0x002c02cfu, 0x00000184u, 32400u, 1u, 179200u },
     { "pc_cell", cv_pc_cell, 1536u, 0x002c0145u, 0x00010184u, 8100u, 1u, 183808u },

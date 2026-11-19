@@ -19,7 +19,7 @@ __declspec(dllexport) u64 g_pool_bytes;
 __declspec(dllexport) u32 g_table[1024];
 __declspec(dllexport) float norms[8192];
 __declspec(dllexport) u64 g_oob, g_oob_first;   /* count, (base<<32)|offset of the first */
-__declspec(dllexport) u64 g_loads, g_slds;
+__declspec(dllexport) u64 g_loads, g_slds, g_nan_stores;
 
 /* textures: id -> u16 RGBA frame (unorm) or float RGBA surface */
 struct tex { void *p; u32 w, h, pitch, kind; };
@@ -114,10 +114,15 @@ static void fetch(u32 id, int x, int y, float *o)
         for (int i = 0; i < 4; i++) o[i] = p[i];
     }
 }
+static float qnan_(void) { union { u32 u; float f; } x = { 0x7FC00000u }; return x.f; }
+/* GCN IMAGE_LOAD/SAMPLE and LLVM @llvm.amdgcn.image.* pack enabled dmask channels contiguously from out[0];
+ * channels >= popcount(dmask) are undef/poison (lowered to qNaN 0x7fc00000 by llc gfx700). */
 __declspec(dllexport) void rt_img_load(u32 dmask, int x, int y, u32 id, float *out)
 {
     float v[4]; fetch(id, x, y, v);
-    for (int i = 0; i < 4; i++) out[i] = (dmask >> i & 1) ? v[i] : 0.0f;
+    int k = 0;
+    for (int i = 0; i < 4; i++) if (dmask >> i & 1) out[k++] = v[i];
+    while (k < 4) out[k++] = qnan_();
 }
 static float floorf_(float x) { float t = (float)(int)x; return t > x ? t - 1.0f : t; }
 __declspec(dllexport) void rt_img_sample(u32 dmask, float u, float v, u32 id, float *out)
@@ -134,10 +139,12 @@ __declspec(dllexport) void rt_img_sample(u32 dmask, float u, float v, u32 id, fl
         if ((u32)xx >= t->w) xx = (int)t->w - 1; if ((u32)yy >= t->h) yy = (int)t->h - 1;
         fetch(id, xx, yy, s[k]);
     }
-    for (int i = 0; i < 4; i++) {
+    int n = 0;
+    for (int i = 0; i < 4; i++) if (dmask >> i & 1) {
         float a = s[0][i] + (s[1][i] - s[0][i]) * ax, b = s[2][i] + (s[3][i] - s[2][i]) * ax;
-        out[i] = (dmask >> i & 1) ? a + (b - a) * ay : 0.0f;
+        out[n++] = a + (b - a) * ay;
     }
+    while (n < 4) out[n++] = qnan_();
 }
 __declspec(dllexport) void rt_img_store(float a, float b, float c, float d, u32 dmask, int x, int y, u32 id)
 {
@@ -145,7 +152,10 @@ __declspec(dllexport) void rt_img_store(float a, float b, float c, float d, u32 
     if (!t->p || t->kind != 1 || x < 0 || y < 0 || (u32)x >= t->w || (u32)y >= t->h) { oob(0xFFFF0000u | id, 0); return; }
     float *p = (float *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
     float v[4] = {a, b, c, d};
-    for (int i = 0; i < 4; i++) if (dmask >> i & 1) p[i] = v[i];
+    /* GCN UNORM8 image_store flushes NaN to 0.0 (black); mirror that and count it. */
+    for (int i = 0; i < 4; i++) if (dmask >> i & 1) {
+        if (v[i] != v[i]) { g_nan_stores++; p[i] = 0.0f; } else p[i] = v[i];
+    }
 }
 
 /* exp2 for the lowered llvm.exp2.f32 (deterministic; old and new kernels share it) */
