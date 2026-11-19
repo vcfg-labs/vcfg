@@ -79,14 +79,15 @@ typedef struct {
     int dbg_mark_gen;    // 0 = off (default), 1 = draw 32x32 magenta marker in bottom-right corner on generated frames ONLY (T22a)
     int dbg_rec_shift;   // 0 = off (default), 1 = shift display VBlank phase by +1 VBlank so mid lands on C's VBlank parity (T22a)
     int shallow_queue;   // 0 = off (default: the game is handed back with 3-4 flips pending, as before), 1 = on
+    int pro_try;         // 0 = off (default), 1 = opt-in per-title PS4 Pro conservative classic FG trial
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
 static int g_known_game = 0;
 static int g_is_game_proc = 0;
 static int g_hooks_installed = 0;
-static volatile fg_config_t g_cfg = { 1, 8, 0, 0 /* SLIM: no sharpening */, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
-static fg_config_t g_menu_edit    = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };
+static volatile fg_config_t g_cfg = { 1, 8, 0, 0 /* SLIM: no sharpening */, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0 };
+static fg_config_t g_menu_edit    = { 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0 };
 static volatile uint32_t g_mem_hibernate_count = 0;
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
@@ -584,6 +585,21 @@ static long g_pre_gpu_phys = 0, g_pre_work_phys = 0, g_pre_mem_phys = 0, g_dump_
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "opt_status.h"
+#include "prodiag.h"
+int32_t sceVideoOutGetResolutionStatus(int32_t handle, VoResStatus *status);
+static volatile int g_pro_try __attribute__((unused)) = 0;
+static volatile int g_pro_try_active __attribute__((unused)) = 0;
+static volatile int g_pro_try_strike_armed __attribute__((unused)) = 0;
+static volatile int g_pro_try_tripped __attribute__((unused)) = 0;
+static int g_pro_res_ok __attribute__((unused)) = 0;
+static VoResStatus g_pro_res __attribute__((unused));
+static int g_pro_downscale __attribute__((unused)) = 0;
+static ProFpsStats g_pro_fps __attribute__((unused));
+static ProWdState g_pro_wd __attribute__((unused));
+static uint64_t g_pro_wd_last_mid_va __attribute__((unused)) = 0;
+static uint32_t g_pro_wd_last_slot __attribute__((unused)) = 0;
+static uint32_t g_pro_wd_last_seq __attribute__((unused)) = 0;
+static size_t g_pro_wd_last_bytes __attribute__((unused)) = 0;
 _Static_assert(MENU_NROWS == OPT_ROW_N, "in-game menu rows and opt_status.h rows");
 
 // Option status (opt_status.h): copies of what the flip hooks already decided, read by the menu and the
@@ -2281,6 +2297,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "fps_lock") == 0) c->fps_lock = (val == 20 || val == 30 || val == 60) ? val : 0;
                 else if (strcmp(key, "below30") == 0) c->below30 = (val != 0);
                 else if (strcmp(key, "shallow_queue") == 0) c->shallow_queue = (val != 0);
+                else if (strcmp(key, "pro_try") == 0) c->pro_try = (val != 0);
                 else if (strcmp(key, "dbg_mark_gen") == 0) c->dbg_mark_gen = (val != 0);
                 else if (strcmp(key, "dbg_rec_shift") == 0) c->dbg_rec_shift = (val != 0);
                 else if (strcmp(key, "menu_hold_ms") == 0) c->menu_hold_ms = val < 500 ? 500 : (val > 10000 ? 10000 : val);
@@ -2465,6 +2482,13 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
 {
     fg_config_t slim = *c_in;
     cfg_slim(&slim);
+    if (g_is_neo > 0 && g_pro_try) {
+        slim.shave_mode = 2;
+        slim.reg_mode = 2;
+        slim.present_copy = 2;
+        slim.preset = 0;
+        if (__atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;
+    }
     const fg_config_t *c = &slim;
     g_cfg = *c;
     g_fg_off = !c->framegen;
@@ -2587,6 +2611,10 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
     sceKernelUnlink(p);
+    if (g_is_neo > 0) {
+        snprintf(p, sizeof(p), LOG_DIR "/pro_try-%s.strike", g_title_id); // pro_try watchdog strike: cleared on version upgrade
+        sceKernelUnlink(p);
+    }
     // If config-<TITLE>.ini has manual_mode=1 saved from an older version's 05 DEV Advisor after a crash on that old
     // version, reset manual_mode to 0 so the new plugin version uses its clean verified defaults while preserving all
     // user visual preferences (framegen, preset, sharpness, enhance, overlay, menu_combo).
@@ -2651,6 +2679,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.shallow_queue = 0;   // SLIM (cfg_slim): no shallow queue, whatever the file says
     g_cfg.dbg_mark_gen  = c.dbg_mark_gen;
     g_cfg.dbg_rec_shift = c.dbg_rec_shift;
+    g_cfg.pro_try       = c.pro_try;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_fg_off           = !c.framegen;
 }
@@ -2989,6 +3018,15 @@ static void safe_refuse(const char *why)
     snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why);
     STAGE("safe mode frame %u: refused (%s) -> the game stays native", g_flips, why);
     lg("safe mode: refused at frame %u (%s)\n", g_flips, why);
+#ifdef PRODIAG_ENABLED
+    if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) && g_mbuf_state != 1) {
+        char sp[96];
+        snprintf(sp, sizeof(sp), LOG_DIR "/pro_try-%s.strike", g_title_id);
+        sceKernelUnlink(sp);
+        __atomic_store_n(&g_pro_try_strike_armed, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_try_active, 0, __ATOMIC_RELEASE);
+    }
+#endif
     int ss_early = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ? 0 : ss_on_refuse(why);
     release_early_mem();
     release_early_work();
@@ -3774,6 +3812,69 @@ static void ladder_memo_classic_step4(const char *why)
     safe_refuse(why ? why : "CANVAS LOWMEM");
 }
 
+#ifdef PRODIAG_ENABLED
+static void pro_try_strike_path(char *out, size_t cap)
+{
+    snprintf(out, cap, LOG_DIR "/pro_try-%s.strike", g_title_id);
+}
+
+static int pro_try_strike_read(char *reason, size_t cap)
+{
+    if (reason && cap) reason[0] = 0;
+    char p[96];
+    pro_try_strike_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    char b[64] = {0};
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = 0;
+    if (reason && cap) snprintf(reason, cap, "%s", b[0] ? b : "strike");
+    return 1;
+}
+
+static int pro_try_strike_write(const char *why)
+{
+    char p[96], b[80];
+    pro_try_strike_path(p, sizeof(p));
+    int n = snprintf(b, sizeof(b), "%s\n", (why && why[0]) ? why : "strike");
+    size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0 || !len) {
+        if (fd >= 0) sceKernelClose(fd);
+        return 0;
+    }
+    long wr = (long)sceKernelWrite(fd, b, len);
+    int cr = sceKernelClose(fd);
+    if (wr != (long)len || cr < 0) {
+        sceKernelUnlink(p);
+        return 0;
+    }
+    return 1;
+}
+
+static void pro_try_strike_clear(void)
+{
+    char p[96];
+    pro_try_strike_path(p, sizeof(p));
+    sceKernelUnlink(p);
+}
+
+static int pro_try_read_flag(void)
+{
+    char buf[256] = {0};
+    int fd = sceKernelOpen(PRO_TRY_FILE, 0, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    buf[n] = 0;
+    return pro_try_decide(buf, g_title_id);
+}
+#endif
+
 // Called once on the game's flip thread at frame INJECT_AFTER_FLIPS, after the config was read.
 static void safe_try_activate(uint32_t handle)
 {
@@ -3830,6 +3931,11 @@ static void safe_try_activate(uint32_t handle)
                            g_is_neo ? "CANVAS NEO" :
                            (g_bw != 1920u || g_bh != 1080u) ? "CANVAS RES" : "CANVAS FORMAT";
         snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", fwhy);
+        if (g_is_neo > 0) {
+            // Beta Pro policy: read-only diagnostics by default; do not write classic-<CUSA>.auto or attempt FG unless /data/bb_probe/pro_try opts in.
+            safe_refuse(fwhy);
+            return;
+        }
         ladder_memo_classic_step4(fwhy);
         return;
     }
@@ -3903,6 +4009,24 @@ static void safe_try_activate(uint32_t handle)
     }
     int avail_idx = free_end - free_base;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
+#ifdef PRODIAG_ENABLED
+    if (g_is_neo > 0 && g_pro_try && !g_canvas_mode) {
+        want = 1;
+        if (g_detected_60fps) {
+            safe_refuse("60FPS NATIVE");
+            return;
+        }
+        if (!pro_try_strike_write("armed")) {
+            safe_refuse("PRO_TRY STRIKE IO");
+            return;
+        }
+        __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
+        memset(&g_pro_wd, 0, sizeof(g_pro_wd));
+        g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+        STAGE("PRODIAG pro_try: armed startup strike " LOG_DIR "/pro_try-%s.strike (conservative classic 1-mid late-alloc)", g_title_id);
+    }
+#endif
     if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + cv_pool_need() + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
         if (g_auto_canvas && g_ladder_canvas_boot) {
             ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS DISPLAY BUDGET");
@@ -5627,6 +5751,19 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
             lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
         }
+        if (g_is_neo > 0) {
+            uint32_t sec_now = (uint32_t)((now - g_t0) / (g_freq ? g_freq : 1ull));
+            int log_fps = 0;
+            pro_fps_record(&g_pro_fps, sm_rfps, sec_now, &log_fps);
+            if (log_fps) {
+                lg("PRODIAG fps: sec=%u now=%u.%u min=%u.%u max=%u.%u wins=%u le35=%u mid=%u ge48=%u det60=%d fr=%d\n",
+                   sec_now, sm_rfps / 10u, sm_rfps % 10u,
+                   g_pro_fps.min_x10 / 10u, g_pro_fps.min_x10 % 10u,
+                   g_pro_fps.max_x10 / 10u, g_pro_fps.max_x10 % 10u,
+                   g_pro_fps.wins, g_pro_fps.le35, g_pro_fps.mid, g_pro_fps.ge48,
+                   (int)g_detected_60fps, (int)g_game_flip_rate);
+            }
+        }
         {   // Track frame rate class transitions (e.g. 60 fps menu/splash -> 30 fps gameplay) and auto-re-enable FG.
             static int rate_class;
             static int low_fps_wins;
@@ -5928,6 +6065,135 @@ static void __attribute__((unused)) late60_strike_clear(void)
     sceKernelUnlink(p);
 }
 
+// ---- PS4 Pro diagnostics & pro_try runtime watchdog (ONLY called when g_is_neo > 0) ----
+static void prodiag_log_reg(int32_t handle, int32_t startIndex, int32_t bufferNum, void *const *addresses, const VoAttr *attr)
+{
+    if (g_is_neo <= 0 || !attr) return;
+    VoResStatus rs;
+    memset(&rs, 0, sizeof(rs));
+    int32_t rrc = sceVideoOutGetResolutionStatus(handle, &rs);
+    if (rrc == 0 && rs.width > 0u && rs.height > 0u) {
+        g_pro_res_ok = 1;
+        g_pro_res = rs;
+        g_pro_downscale = (attr->width > rs.width || attr->height > rs.height) ? 1 : 0;
+    } else {
+        g_pro_res_ok = 0;
+        g_pro_downscale = 0;
+    }
+    size_t gap = 0;
+    uint32_t align_lo = 0;
+    if (addresses && bufferNum > 0 && addresses[0]) {
+        uintptr_t a0 = (uintptr_t)addresses[0];
+        uintptr_t low = a0 & (~a0 + 1u);
+        align_lo = low > 0x40000000u ? 0x40000000u : (uint32_t)low;
+        if (bufferNum >= 2 && addresses[1]) {
+            uintptr_t a1 = (uintptr_t)addresses[1];
+            gap = a1 > a0 ? (size_t)(a1 - a0) : (size_t)(a0 - a1);
+        }
+    }
+    size_t raw_stride = (size_t)attr->pitchInPixel * (size_t)((attr->height + 63u) & ~63u) * 4u;
+    size_t est_stride = (raw_stride + 0x7FFFFu) & ~(size_t)0x7FFFFu;
+    int hdr_pq = (attr->format == 0x88740000u) ? 1 : 0;
+    int bit10  = ((attr->format >> 24) == 0x88u) ? 1 : 0;
+    STAGE("PRODIAG reg: start=%d num=%d fmt=0x%08x tiling=%u aspect=%u buf=%ux%u pitch=%u opt=0x%08x hdr_pq=%d bit10=%d gap=0x%zx stride=0x%zx align=0x%x | vout rc=0x%x out=%ux%u pane=%ux%u hz=%llu flags=0x%x downscale=%d",
+          startIndex, bufferNum, attr->format, attr->tilingMode, attr->aspectRatio,
+          attr->width, attr->height, attr->pitchInPixel, attr->option, hdr_pq, bit10,
+          gap, est_stride, align_lo, (unsigned)rrc, rs.width, rs.height, rs.paneWidth, rs.paneHeight,
+          (unsigned long long)rs.refreshRate, (unsigned)rs.flags, g_pro_downscale);
+    lg("PRODIAG reg: start=%d num=%d fmt=0x%08x tiling=%u aspect=%u buf=%ux%u pitch=%u opt=0x%08x hdr_pq=%d bit10=%d gap=0x%zx stride=0x%zx align=0x%x | vout rc=0x%x out=%ux%u pane=%ux%u hz=%llu flags=0x%x downscale=%d\n",
+       startIndex, bufferNum, attr->format, attr->tilingMode, attr->aspectRatio,
+       attr->width, attr->height, attr->pitchInPixel, attr->option, hdr_pq, bit10,
+       gap, est_stride, align_lo, (unsigned)rrc, rs.width, rs.height, rs.paneWidth, rs.paneHeight,
+       (unsigned long long)rs.refreshRate, (unsigned)rs.flags, g_pro_downscale);
+}
+
+static void prodiag_log_frame120(uint32_t handle)
+{
+    if (g_is_neo <= 0) return;
+    VoResStatus rs;
+    memset(&rs, 0, sizeof(rs));
+    if (sceVideoOutGetResolutionStatus((int32_t)handle, &rs) == 0 && rs.width > 0u && rs.height > 0u) {
+        g_pro_res_ok = 1;
+        g_pro_res = rs;
+        g_pro_downscale = (g_bw > rs.width || g_bh > rs.height) ? 1 : 0;
+    }
+    size_t dm_tot = (size_t)sceKernelGetDirectMemorySize();
+    size_t dm64 = dm_avail(0x10000u), dm2m = dm_avail(0x200000u), flex = 0;
+    ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex);
+    unsigned pool_mb = 0;
+#ifdef VCFG_NETPOOL
+    if (__atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY) pool_mb = (unsigned)(g_np.size >> 20);
+#endif
+    uint32_t fmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    int hdr_pq = (fmt == 0x88740000u) ? 1 : 0;
+    int bit10  = ((fmt >> 24) == 0x88u) ? 1 : 0;
+    size_t surf1 = safe_surface_stride();
+    ProMemFit mf;
+    size_t cv_full = 0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
+    size_t cv_lite = 0x800000u + CV_LITE_POOL_HIST + CV_CTL_BYTES + GPU_SZ;
+    pro_mem_forecast(dm64, dm2m, flex, pool_mb, surf1, cv_full, cv_lite, WORK_SZ_8 + GPU_SZ, g_bw, g_bh, &mf);
+    const char *mode_s = (g_inject_on == 8 && mbufs_ready(handle) && !g_detected_60fps)
+                         ? (g_pro_try ? "pro_try_classic" : (g_canvas_mode ? "canvas" : "classic"))
+                         : "native_scan";
+    uint32_t ow = g_pro_res_ok ? g_pro_res.width : 0u, oh = g_pro_res_ok ? g_pro_res.height : 0u;
+    STAGE("PRODIAG gate: neo=1 buf=%ux%u out=%ux%u downscale=%d fmt=0x%08x tiling=%u det60=%d hdr_pq=%d bit10=%d pro_try=%d mode=%s refused='%s' classic_memo=%d",
+          g_bw, g_bh, ow, oh, g_pro_downscale, fmt, (unsigned)g_attr.tilingMode, (int)g_detected_60fps,
+          hdr_pq, bit10, (int)g_pro_try, mode_s, g_inert_reason, g_ladder_wrote_memo);
+    lg("PRODIAG gate: neo=1 buf=%ux%u out=%ux%u downscale=%d fmt=0x%08x tiling=%u det60=%d hdr_pq=%d bit10=%d pro_try=%d mode=%s refused='%s' classic_memo=%d\n",
+       g_bw, g_bh, ow, oh, g_pro_downscale, fmt, (unsigned)g_attr.tilingMode, (int)g_detected_60fps,
+       hdr_pq, bit10, (int)g_pro_try, mode_s, g_inert_reason, g_ladder_wrote_memo);
+    STAGE("PRODIAG mem: dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pool_mb=%u surf1=0x%zx need_cls1=0x%zx need_cls2=0x%zx fits_cv=%d fits_cls1=%d fits_cls2=%d",
+          dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
+    lg("PRODIAG mem: dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pool_mb=%u surf1=0x%zx need_cls1=0x%zx need_cls2=0x%zx fits_cv=%d fits_cls1=%d fits_cls2=%d\n",
+       dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
+}
+
+static void prodiag_wd_poll(uint32_t cur_flip)
+{
+    if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) return;
+    if (!g_pro_wd_last_seq || !g_gpu || !g_work || !g_pro_wd_last_mid_va) return;
+    volatile uint32_t *lbl = (volatile uint32_t *)(g_gpu + SLOT0 + g_pro_wd_last_slot * SLOT_SZ + 0x900u);
+    int done = (*lbl == g_pro_wd_last_seq) ? 1 : 0;
+    uint32_t luma = 0u, nz = 0u;
+    if (done) {
+        uint32_t l0 = *(const volatile uint32_t *)(g_work + W8_MISC + 8u);
+        uint32_t l1 = *(const volatile uint32_t *)(g_work + W8_MISC + 12u);
+        luma = l0 > l1 ? l0 : l1;
+        nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)g_pro_wd_last_mid_va, g_pro_wd_last_bytes, g_t_dfmt);
+    }
+    int ev = pro_wd_step(&g_pro_wd, done, luma, nz);
+    if (ev == PRO_WD_CLEAR_ARMED) {
+        if (__atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1)
+            pro_try_strike_clear();
+        STAGE("PRODIAG pro_try: %u good non-black FG frames verified -> cleared startup strike", (unsigned)PRO_WD_GOOD_CLEAR);
+        lg("PRODIAG pro_try: %u good non-black FG frames verified -> cleared startup strike\n", (unsigned)PRO_WD_GOOD_CLEAR);
+    } else if (ev >= PRO_WD_TRIP_BLACK) {
+        const char *why = pro_wd_reason(ev);
+        __atomic_store_n(&g_pro_try_tripped, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_try_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_try_strike_armed, 0, __ATOMIC_RELEASE);
+        g_fg_off = 1;
+        g_inject_on = 0;
+        snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: PRO_TRY %s", why);
+        pro_try_strike_write(why);
+        STAGE("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote pro_try-%s.strike",
+              why, cur_flip, luma, nz, g_title_id);
+        lg("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote pro_try-%s.strike\n",
+           why, cur_flip, luma, nz, g_title_id);
+        vn_event_s(VN_INERT_OTHER, "PRO_TRY WATCHDOG");
+    }
+}
+
+static void prodiag_wd_note_submit(uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)
+{
+    if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) return;
+    g_pro_wd_last_mid_va = mid_va;
+    g_pro_wd_last_slot   = slot;
+    g_pro_wd_last_seq    = seq;
+    g_pro_wd_last_bytes  = surf_bytes;
+}
+
 static size_t ladder_ours_dm(void)
 {
     size_t b = 0;
@@ -6213,6 +6479,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh) && !g_detected_60fps);
     LADDER_CALL(ladder_finish_frame120(handle));
     LADDER_CALL(ladder_safe_refuse_scan_only());
+    if (g_is_neo > 0) prodiag_log_frame120(handle);
     if (from_vout) g_vout_fg_inited = 1;
     save_adapt_ini();
     if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
@@ -6575,6 +6842,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int tb_fast = 0;
                 uint32_t hold_mid_us = 0;
 
+                if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(g_flips);
                 int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                                fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready(handle));
                 int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30);
@@ -6762,6 +7030,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[index], g_buf[mi1], g_buf[mi2], g_pitch,
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
+                    if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
+                        prodiag_wd_note_submit(g_buf[mi1], slot, g_flips, (size_t)px * 4u);
                     flip_idx = mi1;
                     second_flip = 1;
                 } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
@@ -7313,6 +7583,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             int second_flip = 0, third_flip = 0;
             uint32_t hold_mid_us = 0;
 
+            if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(vf);
             int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                            fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready((uint32_t)handle));
             int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30);
@@ -7393,6 +7664,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[u_idx], g_buf[mi1], g_buf[mi2], g_pitch,
                                     tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
+                if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
+                    prodiag_wd_note_submit(g_buf[mi1], slot, vf, (size_t)px * 4u);
                 flip_idx = mi1;
                 second_flip = 1;
             } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
@@ -7579,6 +7852,9 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         g_cv_scanout_fmt = attr->format;   // canvas_10bit: only 0x88000000 (never PQ or another 0x88 format)
         lg("  attr: fmt=0x%x (supported=%d) tiling=%u aspect=%u %ux%u pitch=%u option=%u\n",
            attr->format, g_fmt_supported, attr->tilingMode, attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
+#ifdef PRODIAG_ENABLED
+        if (g_is_neo > 0) prodiag_log_reg(handle, startIndex, bufferNum, addresses, attr);
+#endif
     }
     int overlapped_our_mbase = 0;
     if (addresses && bufferNum > 0 && !is_aux_plane) {
@@ -9360,6 +9636,24 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();
         STAGE("auto_canvas=%d (%s)", g_auto_canvas, g_auto_canvas ? "automatic 5-step ladder" : "off via " AUTO_CANVAS_FILE);
+        g_pro_try = 0;
+        g_pro_try_active = 0;
+        g_pro_try_strike_armed = 0;
+        g_pro_try_tripped = 0;
+        if (g_is_neo > 0) {
+            int want_try = (m == 8 && !g_bench_enabled && !g_safe_never && g_adapt_early_crashes < 2)
+                           ? (pro_try_read_flag() || g_cfg.pro_try) : 0;
+            char strike_why[64] = {0};
+            int struck = pro_try_strike_read(strike_why, sizeof(strike_why));
+            if (want_try && !struck) g_pro_try = 1;
+            size_t dm_tot_b = (size_t)sceKernelGetDirectMemorySize();
+            size_t dm64_b = dm_avail(0x10000u), dm2m_b = dm_avail(0x200000u), flex_b = 0;
+            ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_b);
+            STAGE("PRODIAG boot: neo=1 dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pro_try=%d want=%d strike=%d(%s)",
+                  dm_tot_b, dm64_b, dm2m_b, flex_b, (int)g_pro_try, want_try, struck, struck ? strike_why : "none");
+            if (want_try && struck)
+                STAGE("PRODIAG pro_try: disabled for %s (" LOG_DIR "/pro_try-%s.strike exists: %s)", g_title_id, g_title_id, strike_why);
+        }
         g_ladder_canvas_boot = 0;
         g_ladder_classic_boot = 0;
         g_ladder_memo_boot = 0;
@@ -9390,13 +9684,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         int np_canvas = 0;   // netpool: a listed classic-by-default title starts as a canvas title (netpool.h np_install)
 #ifdef VCFG_NETPOOL
-        if (m == 8 && !g_bench_enabled) np_canvas = np_install(cv_classic_title());
+        if (m == 8 && !g_bench_enabled) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
 #endif
         g_canvas_mode = m == 8 && !g_bench_enabled && (!cv_classic_title() || np_canvas);
         int cls_title = cv_classic_title();
         int np_armed = 0;
 #ifdef VCFG_NETPOOL
-        if (m == 8 && !g_bench_enabled && !np_canvas && g_auto_canvas && cls_title &&
+        if (g_is_neo <= 0 && m == 8 && !g_bench_enabled && !np_canvas && g_auto_canvas && cls_title &&
             np_pool_present() && !np_strike_read()) {
             np_auto_arm(1);
             np_canvas = 1;
@@ -9406,10 +9700,29 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         np_armed = g_np.on;
 #endif
-        int has_memo = (g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed)
+        int has_memo = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed)
                        ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line))
                        : 0;
         if (has_memo) g_canvas_mode = 0;
+        if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
+            if (g_pro_try) {
+                // Opt-in Pro trial: most conservative classic 2.36 path (0 early DM, deferred f120 separate group, 1 mid buffer, Quality 2x, watchdog armed)
+                g_canvas_mode = 0;
+                g_safe = 1;
+                g_vq_on = 0;
+                g_cfg.shave_mode = 2;
+                g_cfg.reg_mode = 2;
+                g_cfg.present_copy = 2;
+                g_cfg.preset = 0;
+                g_ss_memo_boot = 0;
+                STAGE("PRODIAG pro_try: enabled for %s -> conservative classic 2.36 late-alloc (shave=2 reg=2 pcopy=2 preset=0, 1 mid, watchdog)", g_title_id);
+            } else {
+                // Default Pro beta policy: read-only diagnostics only, zero early DM, never auto-boot classic from memo/title list
+                g_canvas_mode = 1;
+                g_ss_memo_boot = 0;
+                has_memo = 0;
+            }
+        }
         if (g_auto_canvas && m == 8 && !g_bench_enabled) {
             if (g_canvas_mode) {
                 g_ladder_canvas_boot = 1;
@@ -9483,8 +9796,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 if (want) ss_take_reserve();
             }
         }
-        if (m == 8 && !g_bench_enabled && !g_canvas_mode) gv_load(alloc_gv_dm);
-        if (m == 8 && g_canvas_mode) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); }   // diagnostics / cam_cb / egomo
+        if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
+        if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); }   // diagnostics / cam_cb / egomo
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

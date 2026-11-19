@@ -135,9 +135,27 @@ typedef struct {
     int beta_state;                                      // 0 idle, 1 sent OK, -1 send error
     char beta_msg[96];                                   // last BETA: send logs status line
     Fonts *f;
+    // Self-update UI and config state (appended at end to preserve ABI with existing host harnesses)
+    int lang;                                            // 0 = EN, 1 = RU
+    int update_never_check;                              // 1 = never auto-check for plugin updates
+    int upd_prompt;                                      // 1 = modal update confirmation screen active
+    int upd_busy;                                        // 1 = check/download/install in progress
+    int upd_pct;                                         // 0..100 progress percentage
+    char upd_cur_ver[32];                                // active plugin version (PKG or self-updated)
+    char upd_new_ver[32];                                // offered version from verified manifest
+    uint32_t upd_size_kb;                                // download size in KiB
+    char upd_changelog_en[160];                          // changelog line (EN)
+    char upd_changelog_ru[160];                          // changelog line (RU)
+    char upd_msg[128];                                   // last update status / progress line
+    char update_host[64];                                // static update server host
+    int  update_port;                                    // static update server port
+    char update_path[64];                                // static update base path (e.g. /vcfg/beta)
+    int  upd_can_rollback;                               // 1 = complete .old set available for manual rollback
+    char upd_prev_ver[32];                               // previous plugin version (for UI display)
 } App;
 
-enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND };
+enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
+       ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
        PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };

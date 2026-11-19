@@ -540,11 +540,162 @@ static void draw_beta(Canvas *c, App *a, int top)
 
     int ly = y + 292;
     draw_text(c, &f->title, M, ly, "Packs /data/bb_probe logs into a single .zip archive and sends it directly to the beta server.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 50, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, latest profile-*.bin.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 100, "Excludes: pairs-*.bin, old profile-*.bin, .old / .prev / duplicate files, and any personal data.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 150, "Shortcut: press L2 on 01 GAMES or CROSS here after closing a tested game.", th.ink, 0);
-    for (int i = 0; i < a->nlog; i++) draw_text(c, &f->mono, M, ly + 212 + i * 40, a->log[i], th.dim, 1);
+    draw_text(c, &f->title, M, ly + 42, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, latest profile-*.bin.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 84, "Excludes: pairs-*.bin, old profile-*.bin, .old / .prev / duplicate files, and any personal data.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 126, "Shortcut: press L2 on 01 GAMES or CROSS here after closing a tested game.", th.ink, 0);
+
+    // Beta plugin self-update status bar (Triangle: check now, Circle: restore previous, Square: toggle never check)
+    int uy = ly + 150;
+    fill_round(c, M, uy, w, 122, 16, th.panel);
+    stroke_rect(c, M, uy, w, 122, 2, th.div);
+    const char *u_hdr = a->lang
+        ? (a->update_never_check ? "ОБНОВЛЕНИЯ ПЛАГИНА  |  АВТОПРОВЕРКА: НИКОГДА [SQUARE]"
+                                 : "ОБНОВЛЕНИЯ ПЛАГИНА  |  АВТОПРОВЕРКА: ВКЛ [SQUARE]")
+        : (a->update_never_check ? "PLUGIN UPDATES  |  AUTO-CHECK: NEVER [SQUARE]"
+                                 : "PLUGIN UPDATES  |  AUTO-CHECK: ON [SQUARE]");
+    draw_text_clip(c, &f->mono, M + 22, uy + 32, w - 44, u_hdr, a->dark_theme ? YEL : INK, 1);
+
+    // One line showing installed plugin version and previous version (+ manual rollback cue when .old exists)
+    char vline[192] = "";
+    const char *inst_v = a->upd_cur_ver[0] ? a->upd_cur_ver : (a->version[0] ? a->version : "?");
+    const char *prev_v = (a->upd_can_rollback && a->upd_prev_ver[0]) ? a->upd_prev_ver : (a->lang ? "НЕТ" : "NONE");
+    cat(vline, a->lang ? "УСТАНОВЛЕНО: " : "INSTALLED: ");
+    cat(vline, inst_v);
+    cat(vline, a->lang ? "  |  ПРЕДЫДУЩАЯ: " : "  |  PREVIOUS: ");
+    cat(vline, prev_v);
+    if (a->upd_can_rollback) {
+        cat(vline, a->lang ? "  |  [CIRCLE] ВЕРНУТЬ ПРЕДЫДУЩУЮ ВЕРСИЮ" : "  |  [CIRCLE] RESTORE PREVIOUS VERSION");
+    }
+    draw_text_clip(c, &f->mono, M + 22, uy + 68, w - 44, vline, th.ink, 1);
+
+    const char *u_def = a->lang
+        ? "Нажмите TRIANGLE для проверки обновлений вручную. Установка только с подтверждением."
+        : "Press TRIANGLE to check for beta plugin updates now. Installs only after you confirm.";
+    draw_text_clip(c, &f->mono, M + 22, uy + 104, w - 44, a->upd_msg[0] ? a->upd_msg : u_def, th.dim, 0);
+
+    for (int i = 0; i < a->nlog && i < 3; i++) draw_text(c, &f->mono, M, uy + 150 + i * 34, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);
+}
+
+// ---- self-update modal prompt & progress screen (EN / RU) ----
+static void format_size_kb(uint32_t kb, char *out)
+{
+    char nb[16];
+    out[0] = 0;
+    if (kb >= 1024u) {
+        uint32_t mb10 = (kb * 10u + 512u) / 1024u;
+        itoa_((int)(mb10 / 10u), nb); cat(out, nb);
+        cat(out, ".");
+        itoa_((int)(mb10 % 10u), nb); cat(out, nb);
+        cat(out, " MB (");
+        itoa_((int)kb, nb); cat(out, nb);
+        cat(out, " KB)");
+    } else {
+        itoa_((int)kb, nb); cat(out, nb);
+        cat(out, " KB");
+    }
+}
+
+static void draw_update_prompt(Canvas *c, App *a, int top)
+{
+    Theme th = theme_of(a);
+    Fonts *f = a->f;
+    int ru = a->lang != 0;
+    int y = top + 58, w = c->w - 2 * M, h = c->h - FOOT - 58 - y;
+    if (h < 520) h = 520;
+
+    fill_round(c, M, y, w, h, 22, th.panel);
+    fill_round(c, M, y, w, 96, 22, YEL);
+    fill_rect(c, M, y + 74, w, 22, YEL);
+    draw_text_clip(c, &f->title, M + 34, y + 62, w - 68,
+                   ru ? "ДОСТУПНО ОБНОВЛЕНИЕ ПЛАГИНА (BETA)" : "BETA PLUGIN UPDATE AVAILABLE", INK, 0);
+
+    int bx = M + 34, bw = w - 68;
+    int col_w = (bw - 48) / 3;
+    int cy = y + 128;
+    uint32_t box_bg = a->dark_theme ? 0xFF11141Bu : 0xFFE4E2DAu;
+
+    const char *cur_v = a->upd_cur_ver[0] ? a->upd_cur_ver : (a->version[0] ? a->version : "?");
+    const char *new_v = a->upd_new_ver[0] ? a->upd_new_ver : "?";
+    char sz_str[40]; format_size_kb(a->upd_size_kb, sz_str);
+
+    // 3 info cards: Current Version, New Version, Download Size
+    const char *lbl[3] = {
+        ru ? "ТЕКУЩАЯ ВЕРСИЯ" : "CURRENT VERSION",
+        ru ? "НОВАЯ ВЕРСИЯ"   : "NEW VERSION",
+        ru ? "РАЗМЕР ЗАГРУЗКИ" : "DOWNLOAD SIZE"
+    };
+    const char *val[3] = { cur_v, new_v, sz_str };
+    for (int i = 0; i < 3; i++) {
+        int x = bx + i * (col_w + 24);
+        fill_round(c, x, cy, col_w, 132, 16, box_bg);
+        stroke_rect(c, x, cy, col_w, 132, 2, i == 1 ? YEL : th.div);
+        draw_text_clip(c, &f->mono, x + 22, cy + 40, col_w - 44, lbl[i], th.dim, 1);
+        draw_text_clip(c, &f->title, x + 22, cy + 98, col_w - 44, val[i], i == 1 ? (a->dark_theme ? YEL : RED) : th.ink, 0);
+    }
+
+    // Changelog box
+    int ly = cy + 160;
+    fill_round(c, bx, ly, bw, 156, 16, box_bg);
+    stroke_rect(c, bx, ly, bw, 156, 2, th.div);
+    draw_text_clip(c, &f->mono, bx + 22, ly + 38, bw - 44, ru ? "ИЗМЕНЕНИЯ:" : "CHANGES:", BLUE, 1);
+    const char *cl = ru ? (a->upd_changelog_ru[0] ? a->upd_changelog_ru : a->upd_changelog_en)
+                        : (a->upd_changelog_en[0] ? a->upd_changelog_en : a->upd_changelog_ru);
+    draw_wrapped(c, &f->title, bx + 22, ly + 88, 44, bw - 44, 2,
+                 (cl && cl[0]) ? cl : (ru ? "Обновление плагинов VCFG." : "VCFG plugin update."), th.ink, 0);
+
+    // Trust / manual rollback assurance line
+    int ny = ly + 186;
+    draw_text_clip(c, &f->mono, bx, ny, bw,
+                   ru ? "ПОДПИСАННОЕ ОБНОВЛЕНИЕ (ED25519 + SHA-256) - ОТКАТ ВРУЧНУЮ НА 06 BETA"
+                      : "SIGNED UPDATE (ED25519 + SHA-256) - RESTORE PREVIOUS VERSION ON 06 BETA", th.dim, 1);
+
+    // Three explicit action buttons on screen
+    int ay = ny + 36;
+    int btn_w = (bw - 48) / 3;
+    int btn_k[3] = { BTN_CROSS, BTN_CIRCLE, BTN_SQUARE };
+    uint32_t btn_bg[3] = { YEL, box_bg, box_bg };
+    uint32_t btn_fg[3] = { INK, th.ink, th.ink };
+    const char *btn_t[3] = {
+        ru ? "УСТАНОВИТЬ"   : "INSTALL UPDATE",
+        ru ? "ПОЗЖЕ"        : "LATER",
+        ru ? "НЕ ПРОВЕРЯТЬ" : "NEVER CHECK"
+    };
+    for (int i = 0; i < 3; i++) {
+        int x = bx + i * (btn_w + 24);
+        fill_round(c, x, ay, btn_w, 72, 14, btn_bg[i]);
+        if (i != 0) stroke_rect(c, x, ay, btn_w, 72, 2, th.div);
+        draw_button(c, btn_k[i], x + 24, ay + 36, 30, i == 0 ? INK : YEL);
+        draw_text_clip(c, &f->mono, x + 68, ay + 46, btn_w - 84, btn_t[i], btn_fg[i], 1);
+    }
+
+    Hint hh[] = {
+        { BTN_CROSS,  ru ? "УСТАНОВИТЬ"   : "INSTALL" },
+        { BTN_CIRCLE, ru ? "ПОЗЖЕ"        : "LATER" },
+        { BTN_SQUARE, ru ? "НЕ ПРОВЕРЯТЬ" : "NEVER CHECK" }
+    };
+    draw_footer(c, a, hh, 3);
+}
+
+static void draw_update_busy(Canvas *c, App *a, int top)
+{
+    Theme th = theme_of(a);
+    Fonts *f = a->f;
+    int ru = a->lang != 0;
+    int y = top + 140, w = c->w - 2 * M, h = 300;
+    fill_round(c, M, y, w, h, 22, th.panel);
+    stroke_rect(c, M, y, w, h, 3, YEL);
+    draw_text_clip(c, &f->title, M + 36, y + 72, w - 72,
+                   ru ? "ОБНОВЛЕНИЕ ПЛАГИНА..." : "UPDATING PLUGIN...", a->dark_theme ? YEL : INK, 0);
+    draw_text_clip(c, &f->mono, M + 36, y + 132, w - 72,
+                   a->upd_msg[0] ? a->upd_msg : (ru ? "ПОДОЖДИТЕ..." : "PLEASE WAIT..."), th.ink, 1);
+    int pct = a->upd_pct < 0 ? 0 : (a->upd_pct > 100 ? 100 : a->upd_pct);
+    int bx = M + 36, bw = w - 72, by = y + 186, bh = 36;
+    fill_round(c, bx, by, bw, bh, 10, a->dark_theme ? 0xFF11141Bu : 0xFFE4E2DAu);
+    if (pct > 0) fill_round(c, bx, by, (bw * pct) / 100, bh, 10, YEL);
+    stroke_rect(c, bx, by, bw, bh, 2, th.div);
+    draw_text_clip(c, &f->mono, M + 36, y + 264, w - 72,
+                   ru ? "НЕ ВЫКЛЮЧАЙТЕ КОНСОЛЬ" : "DO NOT POWER OFF THE CONSOLE", th.dim, 1);
 }
 
 // ---- developer compatibility tab & expandable crash advisor ----
@@ -843,6 +994,14 @@ void app_draw(Canvas *c, App *a)
     Theme th = theme_of(a);
     fill_rect(c, 0, 0, c->w, c->h, th.bg);
     int top = draw_header(c, a);
+    if (a->upd_busy) {
+        draw_update_busy(c, a, top);
+        return;
+    }
+    if (a->upd_prompt) {
+        draw_update_prompt(c, a, top);
+        return;
+    }
     if (a->tab == TAB_GAMES && !a->detail) {
         draw_games(c, a, top);
         Hint h[] = { { BTN_LR, "BROWSE" }, { BTN_CROSS, "TOGGLE" }, { BTN_TRIANGLE, "SETTINGS" }, { BTN_SQUARE, "LAUNCH GAME" }, { BTN_L2, "BETA: SEND LOGS" } };
@@ -891,8 +1050,17 @@ void app_draw(Canvas *c, App *a)
         draw_footer(c, a, h, 6);
     } else if (a->tab == TAB_BETA) {
         draw_beta(c, a, top);
-        Hint h[] = { { BTN_CROSS, "BETA: SEND LOGS" }, { BTN_LR, "TABS (L1/R1)" } };
-        draw_footer(c, a, h, 2);
+        Hint h[5];
+        int nh = 0;
+        h[nh++] = (Hint){ BTN_CROSS, "BETA: SEND LOGS" };
+        h[nh++] = (Hint){ BTN_TRIANGLE, a->lang ? "ПРОВЕРИТЬ ОБНОВЛЕНИЕ" : "CHECK UPDATE" };
+        if (a->upd_can_rollback) {
+            h[nh++] = (Hint){ BTN_CIRCLE, a->lang ? "ВЕРНУТЬ ПРЕДЫДУЩУЮ" : "RESTORE PREVIOUS" };
+        }
+        h[nh++] = (Hint){ BTN_SQUARE, a->lang ? (a->update_never_check ? "АВТОПРОВЕРКА: НЕТ" : "АВТОПРОВЕРКА: ВКЛ")
+                                              : (a->update_never_check ? "AUTO-CHECK: NEVER" : "AUTO-CHECK: ON") };
+        h[nh++] = (Hint){ BTN_LR, "TABS (L1/R1)" };
+        draw_footer(c, a, h, nh);
     } else {
         draw_install(c, a, top);
         Hint h[] = { { BTN_CROSS, "INSTALL" }, { BTN_SQUARE, "TURN OFF" }, { BTN_R2, "WIPE ALL" }, { BTN_TRIANGLE, "DEBUG LOG" }, { BTN_L2, "NET SEND" }, { BTN_CIRCLE, "REPORT" } };
@@ -937,6 +1105,13 @@ static void rec_finish(App *a)
 int app_input(App *a, uint32_t b)
 {
     int armed = a->clean_armed; a->clean_armed = 0;   // any other button cancels the delete confirmation
+    if (a->upd_busy) return ACT_NONE;
+    if (a->upd_prompt) {   // modal update prompt: explicit user choice only (no silent install)
+        if (b & PAD_CROSS) return ACT_UPDATE_INSTALL;
+        if (b & PAD_CIRCLE) { a->upd_prompt = 0; return ACT_UPDATE_DECLINE; }
+        if (b & PAD_SQUARE) { a->upd_prompt = 0; a->update_never_check = 1; return ACT_UPDATE_NEVER; }
+        return ACT_NONE;
+    }
     if (a->rec) {   // recording the hotkey: Cross saves, Circle cancels, the rest belongs to the recording
         if (b & PAD_CROSS) rec_finish(a);
         else if (b & PAD_CIRCLE) { a->rec = 0; a->rec_peak = 0; a->rec_prev = 0; set_msg(a, "CANCELLED."); }
@@ -956,6 +1131,9 @@ int app_input(App *a, uint32_t b)
     }
     if (a->tab == TAB_BETA) {
         if (b & PAD_CROSS) return ACT_BETA_SEND;
+        if (b & PAD_TRIANGLE) return ACT_UPDATE_CHECK;
+        if ((b & PAD_CIRCLE) && a->upd_can_rollback) return ACT_UPDATE_ROLLBACK;
+        if (b & PAD_SQUARE) return ACT_UPDATE_TOGGLE_NEVER;
         return ACT_NONE;
     }
     Settings *s = a->tab == TAB_GAMES ? &a->games[a->sel].s : &a->defaults;

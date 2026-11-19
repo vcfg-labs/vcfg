@@ -481,7 +481,7 @@ def build(args):
             if s['kind']=='gmv_gather':
                 s['mvflags']=gtable+128
                 s['subflags']=gtable+128
-            if s['kind'] in ('hud','gather','tr_gather_fast'):
+            if s['kind'] in ('hud','zero_q','gather','tr_mix_mask','tr_gather_fast'):
                 s['subflags']=gtable+128
             if s['kind']=='gmv_splat':
                 # F1q (depth.f1q_sample): the nearest depth sample from the game depth T# (gflags2.y, zflags.x)
@@ -561,7 +561,7 @@ def build(args):
         order=[['-enable-misched=0'],[]] if step['kind']=='conv' else [[],['-enable-misched=0']]
         # speed3: the pcnet passes take the other schedule when it gives the pass more waves per SIMD (VGPR
         # granule 4, 256 per lane: pc_out 56 -> 48 VGPRs = 4 -> 5 waves); same instructions, only their order
-        best=step['name'].startswith(('pc_','c2_','tr_')) or step['name']=='gmv_resolve'
+        best=step['name'].startswith(('pc_','c2_','tr_')) or step['name'] in ('gmv_resolve','screen_gather','screen_gather_720')
         # waves per SIMD: VGPRs (granule 4, 256) and SGPRs (512 per SIMD, resources() allocates one spare granule of 8);
         # a tie keeps the first schedule of 'order'
         waves=lambda v,s_:min(10,256//((v+3)&~3),512//(((s_+7)//8+1)*8))
@@ -570,8 +570,10 @@ def build(args):
         # scheduler last; passes that fit keep exactly the code of before
         minreg=['-amdgpu-sched-strategy=iterative-minreg']
         order=order+[minreg]
+        # SUB3: also allow minreg to compete for higher wave occupancy on tr_gather_fast / screen_gather
+        try_minreg=step['name'].startswith(('tr_gather_fast','screen_gather'))
         for flags in order:
-            if flags is minreg and (pick is not None if best else (nv<=64 and scratch==0 and ns<=96)):
+            if flags is minreg and not try_minreg and (pick is not None if best else (nv<=64 and scratch==0 and ns<=96)):
                 break
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
             asm=subprocess.run([*cmd,'-filetype=asm',str(path),'-o','-'],capture_output=True,text=True,check=True).stdout

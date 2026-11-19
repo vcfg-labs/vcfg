@@ -943,7 +943,8 @@ def c2_out(k, s):
     bu_c = k.fm(k.fa(q1x, f(.5)), f(1 / FW))
     bv_c = k.fm(k.fa(q1y, f(.5)), f(1 / FH))
     da_c, db_c, _ = subfix_source_drop(k, s, f(0), f(0), au_c, av_c, bu_c, bv_c,
-                                       ca_c, cb_c, dab_c, shA_c, shB_c, f(.5), f(.5), has_hist=False, has_box4=False)
+                                       ca_c, cb_c, dab_c, shA_c, shB_c, f(.5), f(.5),
+                                       has_hist=False, has_box4=False, has_onesided_gate=False)
     fl_wab_c = k.fm(f(.05), k.fm(db_c, k.fs(f(1), da_c)))
     fl_wb_c = k.fm(f(.05), k.fm(da_c, k.fs(f(1), db_c)))
     warped_c = [n for n in PC.STREAM if n not in ('A0', 'B0')]

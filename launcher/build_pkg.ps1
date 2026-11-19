@@ -15,15 +15,27 @@ New-Item -ItemType Directory -Force "$stage\sce_sys\about", "$stage\sce_module",
 function Run($exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "Failed: $exe ($LASTEXITCODE)" } }
 
 # 1. App executable (ui.c / app.c are the same files the PC preview renders).
+# Public PKG gate: fail fast if update public key is all-zero or Monocypher verifier is missing.
+$keyCheck = Join-Path $repo 'tools\update\check_pkg_keys.py'
+Run $cfg.python @('-I', $keyCheck, '--keys-header', "$PSScriptRoot\src\update_keys.h", '--third-party', "$PSScriptRoot\third_party")
+
 $flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-funwind-tables', '-O2', '-Wall', '-Wno-unused-function', '-Werror=format',
     '-D_BSD_SOURCE=1', '-D__BSD_VISIBLE=1', '-D__PS4__=1', '-DOO=1', "-DVCFG_VER=$Version", "-DVCFG_BUILD_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())", '-isysroot', $tc, '-isystem', "$tc\include", "-I$($cfg.goldhen_sdk)\include")
 $objs = @()
-foreach ($f in 'main', 'ui', 'app') {
+foreach ($f in 'main', 'ui', 'app', 'update_crypto', 'update_client') {
     Run "$llvm\clang.exe" ($flags + @('-c', "$PSScriptRoot\src\$f.c", '-o', "$out\$f.o")); $objs += "$out\$f.o"
+}
+# Imported Monocypher v4.0.2 Ed25519 verifier (required for public PKG builds)
+foreach ($mc in 'monocypher', 'monocypher-ed25519') {
+    $mcPath = "$PSScriptRoot\third_party\$mc.c"
+    if (-not (Test-Path $mcPath)) { throw "Missing required Ed25519 verifier source: $mcPath" }
+    Run "$llvm\clang.exe" ($flags + @("-I$PSScriptRoot\third_party", '-c', $mcPath, '-o', "$out\$mc.o")); $objs += "$out\$mc.o"
 }
 Run "$llvm\ld.lld.exe" (@('-m', 'elf_x86_64', '-pie', '--script', "$tc\link.x", '--eh-frame-hdr', "$tc\lib\crt1.o") + $objs +
     @('-L', "$tc\lib", '-L', $cfg.goldhen_sdk, '-lGoldHEN_Hook', '-lc', '-lkernel', '-lSceVideoOut', '-lScePad', '-lSceUserService', '-lSceSysmodule', '-lSceSystemService',
       '-o', "$out\launcher.elf"))
+# Verify crypto_ed25519_check is actually linked + key bytes embedded, and print the packaged key fingerprint.
+Run $cfg.python @('-I', $keyCheck, '--keys-header', "$PSScriptRoot\src\update_keys.h", '--third-party', "$PSScriptRoot\third_party", '--elf', "$out\launcher.elf", '--llvm-nm', "$llvm\llvm-nm.exe")
 Run "$tc\bin\windows\create-fself.exe" @("-in=$out\launcher.elf", "-out=$out\launcher.oelf", "--eboot=$stage\eboot.bin", '--paid', '0x3800000000000011')
 
 # 2. Payload: plugins and fonts.

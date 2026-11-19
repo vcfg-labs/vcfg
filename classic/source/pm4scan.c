@@ -188,7 +188,7 @@ static int ranges_overlap(uint64_t a, uint64_t as, uint64_t b, uint64_t bs)
     return as && bs && a < b + bs && b < a + as;
 }
 
-typedef struct { uint64_t base, size; pm4_desc_t d; uint32_t slot, w, h, bpp, flags, clr[2]; } tgt_t;
+typedef struct { uint64_t base, size; pm4_desc_t d; uint32_t slot, w, h, bpp, flags, clr[2], cb_info, cb_attrib; } tgt_t;
 
 static uint32_t br_x(uint32_t v) { return v & 0x7FFFu; }
 static uint32_t br_y(uint32_t v) { return (v >> 16) & 0x7FFFu; }
@@ -272,6 +272,7 @@ static int bound_targets(pm4_frame_t *f, tgt_t *t, uint32_t *zfunc_out, int *zon
             if (mode != 1) o->flags |= PM4RT_ELIMINATE;
             if ((cb[CB_ATTRIB] >> 12) & 7u) o->flags |= PM4RT_MSAA;          // NUM_SAMPLES (log2)
             o->clr[0] = cb[CB_CLEAR0]; o->clr[1] = cb[CB_CLEAR1];
+            o->cb_info = info; o->cb_attrib = cb[CB_ATTRIB];
             active_area(f, o->d.pitch, o->d.alloc_h, &o->w, &o->h);
         }
     }
@@ -639,6 +640,21 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
     uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
     if (f->taa_in) taa_note(f, t, base);
+    if (!f->pro_disp.seen_t && f->ndisplay > 0u) {
+        for (uint32_t di = 0; di < f->ndisplay; di++) {
+            if (f->display[di] == base) {
+                f->pro_disp.seen_t  = 1u;
+                f->pro_disp.t_tile  = (t[3] >> 20) & 0x1Fu;
+                f->pro_disp.t_dfmt  = dfmt;
+                f->pro_disp.t_nfmt  = (t[1] >> 26) & 0xFu;
+                f->pro_disp.t_w     = (t[2] & 0x3FFFu) + 1u;
+                f->pro_disp.t_h     = ((t[2] >> 14) & 0x3FFFu) + 1u;
+                f->pro_disp.t_pitch = ((t[4] >> 13) & 0x3FFFu) + 1u;
+                f->pro_disp.t6      = t[6];
+                break;
+            }
+        }
+    }
     int matched = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         pm4_rt_t *r = &f->rt[i];
@@ -1375,6 +1391,16 @@ static void on_draw(pm4_frame_t *f)
                 }
                 r->clear_word[0] = t[i].clr[0]; r->clear_word[1] = t[i].clr[1];
                 r->flags &= ~PM4RT_ALIASED;      // written again: the alias (if any) was before this epoch
+                if ((r->flags & PM4RT_DISPLAY) && !t[i].d.depth && !f->pro_disp.seen_cb) {
+                    f->pro_disp.seen_cb   = 1u;
+                    f->pro_disp.cb_fmt    = t[i].d.fmt;
+                    f->pro_disp.cb_num    = t[i].d.num;
+                    f->pro_disp.cb_tile   = t[i].d.tile;
+                    f->pro_disp.cb_pitch  = t[i].d.pitch;
+                    f->pro_disp.cb_alloch = t[i].d.alloc_h;
+                    f->pro_disp.cb_info   = t[i].cb_info;
+                    f->pro_disp.cb_attrib = t[i].cb_attrib;
+                }
             }
         }
         if (f->trk_on) {
@@ -2065,6 +2091,26 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
     for (uint32_t i = 0; i < acc->ncscopy; i++)
         cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
+    if (!cur->pro_disp.seen_cb && acc->pro_disp.seen_cb) {
+        cur->pro_disp.seen_cb   = 1u;
+        cur->pro_disp.cb_fmt    = acc->pro_disp.cb_fmt;
+        cur->pro_disp.cb_num    = acc->pro_disp.cb_num;
+        cur->pro_disp.cb_tile   = acc->pro_disp.cb_tile;
+        cur->pro_disp.cb_pitch  = acc->pro_disp.cb_pitch;
+        cur->pro_disp.cb_alloch = acc->pro_disp.cb_alloch;
+        cur->pro_disp.cb_info   = acc->pro_disp.cb_info;
+        cur->pro_disp.cb_attrib = acc->pro_disp.cb_attrib;
+    }
+    if (!cur->pro_disp.seen_t && acc->pro_disp.seen_t) {
+        cur->pro_disp.seen_t  = 1u;
+        cur->pro_disp.t_tile  = acc->pro_disp.t_tile;
+        cur->pro_disp.t_dfmt  = acc->pro_disp.t_dfmt;
+        cur->pro_disp.t_nfmt  = acc->pro_disp.t_nfmt;
+        cur->pro_disp.t_w     = acc->pro_disp.t_w;
+        cur->pro_disp.t_h     = acc->pro_disp.t_h;
+        cur->pro_disp.t_pitch = acc->pro_disp.t_pitch;
+        cur->pro_disp.t6      = acc->pro_disp.t6;
+    }
 }
 
 // work-notify: additive merge (see pm4scan.h). cur walked [cursor, end of the piece) fully and nothing before it, acc
@@ -2210,6 +2256,26 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
     }
     for (uint32_t i = 0; i < acc->ncscopy; i++)
         cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
+    if (!cur->pro_disp.seen_cb && acc->pro_disp.seen_cb) {
+        cur->pro_disp.seen_cb   = 1u;
+        cur->pro_disp.cb_fmt    = acc->pro_disp.cb_fmt;
+        cur->pro_disp.cb_num    = acc->pro_disp.cb_num;
+        cur->pro_disp.cb_tile   = acc->pro_disp.cb_tile;
+        cur->pro_disp.cb_pitch  = acc->pro_disp.cb_pitch;
+        cur->pro_disp.cb_alloch = acc->pro_disp.cb_alloch;
+        cur->pro_disp.cb_info   = acc->pro_disp.cb_info;
+        cur->pro_disp.cb_attrib = acc->pro_disp.cb_attrib;
+    }
+    if (!cur->pro_disp.seen_t && acc->pro_disp.seen_t) {
+        cur->pro_disp.seen_t  = 1u;
+        cur->pro_disp.t_tile  = acc->pro_disp.t_tile;
+        cur->pro_disp.t_dfmt  = acc->pro_disp.t_dfmt;
+        cur->pro_disp.t_nfmt  = acc->pro_disp.t_nfmt;
+        cur->pro_disp.t_w     = acc->pro_disp.t_w;
+        cur->pro_disp.t_h     = acc->pro_disp.t_h;
+        cur->pro_disp.t_pitch = acc->pro_disp.t_pitch;
+        cur->pro_disp.t6      = acc->pro_disp.t6;
+    }
 }
 
 // a known PM4 type-3 opcode (GCN / GNM command streams): the header chain of pm4_sync

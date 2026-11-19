@@ -61,8 +61,9 @@ TR_USES = {
     'tr_up240_q':     ('reset_flag', 'tr:pyr_c', 'tr:pyr_car', 'half1', 'half2', 'zero_cost4'),
     'tr_lite_base':   ('flowtex', 'reset_flag', 'half1', 'lk_confidence', 'zero_cost4', 'half0'),
     'tr_pair_cost':   ('a4', 'b4', 'reset_flag', 'half1', 'zero_cost4', 'lk_costs'),
-    'tr_mix_mask':    ('masktex', 'reset_flag', 'lk_confidence', 'half1', 'zero_cost4', 'corrected_flow', 'zero_weight'),
-    'tr_gather_fast': ('corrected_flow', 'zero_weight', 'protect4', 'reset_flag', 'a4', 'b4'),
+    'tr_mix_mask':    ('masktex', 'reset_flag', 'lk_confidence', 'half1', 'zero_cost4', 'corrected_flow', 'zero_weight',
+                       'a4', 'b4', 'protect4', 'still_history4'),
+    'tr_gather_fast': ('corrected_flow', 'zero_weight', 'protect4', 'reset_flag'),
 }
 
 DECLS = """declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>,i32,i32,i32 immarg)
@@ -596,6 +597,25 @@ def tr_mix_mask(k, s):
     only_a = k.op('and', in_a, k.op('xor', in_b, 'true', 'i1'), 'i1')
     only_b = k.op('and', in_b, k.op('xor', in_a, 'true', 'i1'), 'i1')
     m = k.sel(only_a, f(1), k.sel(only_b, f(0), m_base))
+    if s.get('subflags') is not None:
+        from emit import subfix_quarter_eval, _sf_max
+        word = k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
+        subfix = k.compare('ne', k.op('and', word, 256), 0)
+        k.e(f'  br i1 {subfix},label %tr_sf,label %tr_sf_done')
+        k.e('tr_sf:')
+        da_q, db_q, nt_q = subfix_quarter_eval(k, s, x, y, q, m, k.fs(f(1), m), flow_mode='half1', hist_ch2=False)
+        wa_s = k.fm(m, k.fs(f(1), da_q))
+        wb_s = k.fm(k.fs(f(1), m), k.fs(f(1), db_q))
+        tot_s = k.fa(wa_s, wb_s)
+        inv_s = k.fn('amdgcn.rcp', _sf_max(k, tot_s, f(.0001)))
+        m_sf = k.fm(wa_s, inv_s)
+        fb_q = k.clampf(k.fm(k.fs(f(.18), tot_s), f(1 / .18)), 0, 1)
+        pos_h = k.index(0, x, y, 512, 270)
+        k.store('protect4', k.op('add', k.op('shl', pos_h, 2), 2), fb_q)
+        k.store('protect4', k.op('add', k.op('shl', pos_h, 2), 3), nt_q)
+        k.e('  br label %tr_sf_done')
+        k.e('tr_sf_done:')
+        m = k.v(f'phi float [{m},%tbox3_done],[{m_sf},%tr_sf]')
     k.store('zero_weight', i, m)
 
 
@@ -618,7 +638,16 @@ def tr_gather_fast(k, s):
     field = k.tex('corrected', u, v, True)
     # tr_mix_mask wrote the OOB-guarded 480x270 R32F blend mask into zero_weight (already bound at T# 'zero', t + 112)
     mask = k.channel(k.tex('zero', u, v, True, 1), 0)
-    protect = k.channel(k.tex('hud', u, v, True, 1), 0)
+    has_sf = s.get('steady', True) and (s.get('subflags') is not None)
+    subfix = None
+    if has_sf:
+        from emit import subfix_lean_hf_drop, subfix_lean_dest_core, _sf_mad3, _sf_max
+        word = k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
+        subfix = k.compare('ne', k.op('and', word, 256), 0)
+        hud_v = k.tex('hud', u, v, True, 7)
+        protect = _sf_max(k, k.channel(hud_v, 0), k.sel(subfix, k.channel(hud_v, 2), f(0)))
+    else:
+        protect = k.channel(k.tex('hud', u, v, True, 1), 0)
     d = [k.channel(field, c) for c in range(4)]
     au = k.fa(u, k.fm(d[0], f(1 / QW)))
     av = k.fa(v, k.fm(d[1], f(1 / QH)))
@@ -656,23 +685,15 @@ def tr_gather_fast(k, s):
         fallback = k.v(f'phi float [{f(0)},%infer],[{recheck},%owners]')
     a = k.tex('a', au, av, True, 7)
     b = k.tex('b', bu, bv, True, 7)
-    subfix = None
-    sf_mov = None
     if s.get('steady', True):
-        if s.get('subflags') is not None:
-            from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max
-            word = k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
-            subfix = k.compare('ne', k.op('and', word, 256), 0)
+        if has_sf:
             ac = [k.channel(a, c) for c in range(3)]
             bc = [k.channel(b, c) for c in range(3)]
             dab = _sf_mad3(k, ac, bc)
-            shA = k.clampf(k.fm(k.fs(k.fm(_sf_max(k, k.fn('fabs', d[0]), k.fn('fabs', d[1])), f(4)), f(2)), f(.5)), 0, 1)
-            shB = k.clampf(k.fm(k.fs(k.fm(_sf_max(k, k.fn('fabs', d[2]), k.fn('fabs', d[3])), f(4)), f(2)), f(.5)), 0, 1)
-            sf_mov = _sf_max(k, shA, shB)
-            run_sf = k.op('and', subfix, k.op('and', k.compare('ogt', sf_mov, f(0), 'float'), k.compare('ogt', dab, f(.025), 'float'), 'i1'), 'i1')
+            run_sf = k.op('and', subfix, k.op('and', moving, k.compare('ogt', dab, f(.025), 'float'), 'i1'), 'i1')
             k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_done')
             k.e('sf_conf:')
-            da_s, db_s, _ = subfix_source_drop(k, s, d[0], d[1], au, av, bu, bv, ac, bc, dab, shA, shB, w_a, w_b, has_hist=True)
+            da_s, db_s = subfix_lean_hf_drop(k, au, av, bu, bv, ac, bc, dab, sa, sb, w_a, w_b)
             wa_s = k.fm(w_a, k.fs(f(1), da_s))
             wb_s = k.fm(w_b, k.fs(f(1), db_s))
             tot_s = k.fa(wa_s, wb_s)
@@ -681,9 +702,9 @@ def tr_gather_fast(k, s):
             fb_s = _sf_max(k, fallback, k.clampf(k.fm(k.fs(f(.18), tot_s), f(1 / .18)), 0, 1))
             k.e('  br label %sf_conf_done')
             k.e('sf_conf_done:')
-            w_a = k.v(f'phi float [{w_a},%sample],[{na_s},%sf_conf]')
-            w_b = k.v(f'phi float [{w_b},%sample],[{nb_s},%sf_conf]')
-            fallback = k.v(f'phi float [{fallback},%sample],[{fb_s},%sf_conf]')
+            w_a = k.v(f'phi float [{w_a},%sample],[{na_s},%sf_hfb_done]')
+            w_b = k.v(f'phi float [{w_b},%sample],[{nb_s},%sf_hfb_done]')
+            fallback = k.v(f'phi float [{fallback},%sample],[{fb_s},%sf_hfb_done]')
             sample_lbl = 'sf_conf_done'
         else:
             sample_lbl = 'sample'
@@ -704,18 +725,15 @@ def tr_gather_fast(k, s):
     k.e('render:')
     out = [k.v(f'phi float [{rgb[c]},%{sample_lbl}],[{new[c]},%hud_blend]') for c in range(3)]
     if subfix is not None:
-        run_d = k.op('and', subfix, k.compare('ogt', sf_mov, f(0), 'float'), 'i1')
-        k.e(f'  br i1 {run_d},label %sf_dest_pre,label %sf_dest_done')
+        k.e(f'  br i1 {subfix},label %sf_dest_chk,label %sf_dest_done')
+        k.e('sf_dest_chk:')
+        nt_d = k.channel(k.tex('hud', k.op('lshr', x, 2), k.op('lshr', y, 2), mask=15), 3)
+        k.e(f'  br i1 {k.compare("ogt", nt_d, f(0), "float")},label %sf_dest_pre,label %sf_dest_done')
         k.e('sf_dest_pre:')
-        a0_v = k.tex('a', x, y, mask=7)
-        b0_v = k.tex('b', x, y, mask=7)
-        a0c = [k.channel(a0_v, c) for c in range(3)]
-        b0c = [k.channel(b0_v, c) for c in range(3)]
-        d0_p = _sf_mad3(k, a0c, b0c)
-        o_sf, o_lbl = subfix_dest_core(k, s, u, v, d[0], d[1], au, av, bu, bv, out, d0_p, b0c, sf_mov, 'sf_dest_pre')
+        o_sf, o_lbl = subfix_lean_dest_core(k, x, y, out, nt_d, 'sf_dest_pre')
         k.e('  br label %sf_dest_done')
         k.e('sf_dest_done:')
-        out = [k.v(f'phi float [{out[c]},%render],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
+        out = [k.v(f'phi float [{out[c]},%render],[{out[c]},%sf_dest_chk],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
     k.tstore('mid', x, y, k.vec(out + [f(1)]))
 
 
