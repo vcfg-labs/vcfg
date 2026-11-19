@@ -226,7 +226,7 @@ class TierRunner:
             t[d['CV_PTABLE'] // 4:d['CV_PTABLE'] // 4 + 4] = [0, 0, 0, 0]
         else:
             t[gt // 4:gt // 4 + 4] = [0, 0, 0, 0]
-            t[d['CV_GFLAGS2'] // 4:d['CV_GFLAGS2'] // 4 + 4] = [0, 0, 0, 0]
+            t[d['CV_GFLAGS2'] // 4:d['CV_GFLAGS2'] // 4 + 4] = [gflags, 0, 0, 0]
 
         # OTABLE setup (canvas_live.h:2672-2680)
         ot = d['CV_OTABLE']

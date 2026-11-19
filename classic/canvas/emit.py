@@ -715,6 +715,8 @@ def hud(k,s):
             delta=k.read(a4,off)
             return k.clampf(k.fm(k.fs(f(.028),delta),f(1/.018)),0,1)
     out=s['outputs'][0]
+    has_sf_hist=bool(steady and s['edge_history'] and s.get('subflags') is not None)
+    hist_buf=s['inputs'][-1] if has_sf_hist else None
     def body(i,a):
         xx=k.op('add',x,k.op('sub',k.op('urem',i,3),1))
         yy=k.op('add',y,k.op('sub',k.op('udiv',i,3),1))
@@ -726,9 +728,12 @@ def hud(k,s):
             off=k.op('add',k.op('shl',p,2),3)
             lb=k.sel(valid,k.read(b4,off),f(0))
             terms=[k.sel(valid,agreement(p),f(0)),lb,k.fm(la,la),k.fm(lb,lb),k.fm(la,lb)]
-            values.extend(k.fa(t,v) for t,v in zip(a[2:],terms))
+            values.extend(k.fa(t,v) for t,v in zip(a[2:7],terms))
+            if has_sf_hist:
+                hp=k.sel(valid,k.v(f'call float @llvm.maxnum.f32(float {k.read(hist_buf,p)},float {f(0)})'),f(0))
+                values.append(k.v(f'call float @llvm.maxnum.f32(float {a[7]},float {hp})'))
         return values
-    sums=k.accumulate('hud_window',9,[f(0)]*(7 if steady else 2),body)
+    sums=k.accumulate('hud_window',9,[f(0)]*(8 if has_sf_hist else (7 if steady else 2)),body)
     inv=k.fn('amdgcn.rcp',sums[1])
     mean_a=k.fm(sums[0],inv)
     edge=k.fn('fabs',k.fs(k.read(lum,id),mean_a))
@@ -736,13 +741,18 @@ def hud(k,s):
     cold=k.compare('ne',k.flag(1),0)
     running=k.compare('oeq',k.read(reset,0),f(0),'float')
     current=k.sel(running,k.read(static,id),f(0))
-    protect=k.sel(k.op('and',good,k.op('xor',cold,'true','i1'),'i1'),k.fm(current,k.read(prev,id)),f(0))
+    old_prev=k.read(prev,id)
+    protect=k.sel(k.op('and',good,k.op('xor',cold,'true','i1'),'i1'),k.fm(current,old_prev),f(0))
     pos=k.index(0,x,y,512,270)
     if steady:
+        subfix=None
+        if s.get('subflags') is not None:
+            subfix=k.compare('ne',k.op('and',k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0'),256),0)
         neighbourhood=k.clampf(k.fm(k.fs(k.fm(sums[2],inv),f(.28)),f(1/.42)),0,1)
-        trust=k.sel(running,k.fm(agreement(id),neighbourhood),f(0))
+        ag_id=agreement(id)
+        trust=k.sel(running,k.fm(ag_id,neighbourhood),f(0))
         # Pearson agreement on 3x3 quarter cells tolerates unequal blur.
-        mean_b,aa,bb,ab=[k.fm(x,inv) for x in sums[3:]]
+        mean_b,aa,bb,ab=[k.fm(x,inv) for x in sums[3:7]]
         def maximum(a,b):
             return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
         def minimum(a,b):
@@ -760,12 +770,28 @@ def hud(k,s):
         if s['edge_history']:
             history=s['inputs'][-1]
             continuous=k.op('and',running,k.op('xor',cold,'true','i1'),'i1')
-            old=k.sel(continuous,k.read(history,id),f(0))
+            old_raw=k.read(history,id)
+            old_clean=k.sel(subfix,maximum(old_raw,f(0)),old_raw) if subfix is not None else old_raw
+            old=k.sel(continuous,old_clean,f(0))
             evidence=maximum(trust,k.fm(confidence,f(.95)))
             accumulated=k.clampf(k.fa(old,k.fs(k.fm(evidence,f(.85)),f(.35))),0,1)
             still=k.compare('oge',evidence,f(.15),'float')
             credit=k.sel(k.op('and',continuous,still,'i1'),accumulated,f(0))
-            k.store(history,id,credit)
+            hist_out=credit
+            if subfix is not None:
+                # Bit 8 (subfix): record disappearing-cell sentinel (-1.0) in still_history4 ONLY when
+                # the 3x3 neighborhood had textured static history (old_nbr > .10) AND frame A has local
+                # contrast (std_a > .012) AND the cell changed now (a4.w > .025). Cold frames seed 0.20
+                # ONLY on textured static cells (confidence > .15), never on smooth flat sky/walls.
+                delta_id=k.read(a4,k.op('add',k.op('shl',id,2),3))
+                old_nbr=sums[7]
+                prev_was=k.op('and',k.compare('ogt',old_nbr,f(.10),'float'),k.compare('ogt',std_a,f(.012),'float'),'i1')
+                changed_now=k.op('and',k.compare('ogt',delta_id,f(.025),'float'),k.compare('olt',current,f(.5),'float'),'i1')
+                dis_mark=k.op('and',continuous,k.op('and',prev_was,changed_now,'i1'),'i1')
+                cold_st=k.op('and',k.op('and',running,cold,'i1'),k.compare('ogt',confidence,f(.15),'float'),'i1')
+                sf_hist=k.sel(dis_mark,f(-1),k.sel(cold_st,f(.20),credit))
+                hist_out=k.sel(subfix,sf_hist,credit)
+            k.store(history,id,hist_out)
             prior=k.clampf(k.fm(k.fs(credit,f(.55)),f(1/.40)),0,1)
             agree=k.clampf(k.fm(k.fs(evidence,f(.14)),f(1/.45)),0,1)
             scene=k.clampf(k.fm(k.fs(k.read(reset,2),f(.008)),f(1/.018)),0,1)
@@ -1245,6 +1271,18 @@ def zero_q(k,s):
         mag=k.v(f'call float @llvm.maxnum.f32(float {mag},float {k.fn("fabs",k.channel(field,c))})')
     still=k.fs(f(1),k.clampf(k.fm(k.fs(mag,f(.5)),f(1/.5)),0,1))
     k.store(evidence,pos,k.v(f'call float @llvm.maxnum.f32(float {raw},float {still})'))
+    if s.get('subflags') is not None:
+        subfix=k.compare('ne',k.op('and',k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0'),256),0)
+        k.e(f'  br i1 {subfix},label %zq_sf,label %exit')
+        k.e('zq_sf:')
+        mask_q=k.channel(k.tex('edge_guide',x,y,mask=7),2)
+        d_q=[k.channel(field,c) for c in range(4)]
+        da_q,db_q,nt_q=subfix_quarter_eval(k,s,x,y,d_q,mask_q,k.fs(f(1),mask_q),flow_mode='corrected',hist_ch2=True)
+        sd_q=k.fs(da_q,db_q)
+        sd_i=k.fn('floor',k.fa(k.fa(k.fm(k.clampf(sd_q,-1,1),f(15)),f(15)),f(.5)))
+        nt_i=k.fn('floor',k.fa(k.fm(k.clampf(nt_q,0,1),f(15)),f(.5)))
+        packed=k.fa(k.fm(nt_i,f(32)),sd_i)
+        k.store('edge_guide4',k.op('add',k.op('shl',pos,2),3),packed)
 
 def cell_pick(k,x,y,u,v,cell,d,mask,label):
     """mv mode: flow + mask of the pixel from ONE quarter cell instead of the bilinear mix of the 4 around it.
@@ -1307,6 +1345,383 @@ def cell_pick(k,x,y,u,v,cell,d,mask,label):
     res=[k.v(f'phi float [{o},%{label}],[{n},%cell_one]') for o,n in zip([*d,mask],out)]
     return res[:4],res[4],'cell_done'
 
+def _sf_max(k,a,b):return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
+def _sf_min(k,a,b):return k.v(f'call float @llvm.minnum.f32(float {a},float {b})')
+def _sf_mad3(k,p,q):
+    d=[k.fn('fabs',k.fs(a,b)) for a,b in zip(p,q)]
+    return k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
+
+def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_hist=True,has_box4=True,has_onesided_gate=True,rgb_fn=None):
+    """Generalized static-overlay source tap drop (bit 8 subfix) composed with 981c248 periodic-plank safety gates.
+    Caller must be inside a conflict-gated branch (moving & dab > 0.025).
+    has_box4=False avoids aliased a4/b4 in pc_out & c2_out (overwritten by h1/lg0/lg1) via 2-tap +-2px low-pass.
+    981c248 gates applied to final drops:
+      (R1) mutual exclusion da_me = da*(1-db), db_me = db*(1-da) suppresses periodic textures shifted by ~1 period;
+      (R2) one-sided warp gate (min(w_a,w_b) <= 0.05) requires multi-frame protect4.y/z history at the dropped tap.
+    Returns (drop_a, drop_b, smooth_flow)."""
+    def _sample_rgb(side,su,sv):
+        if rgb_fn is not None:
+            return rgb_fn(side,su,sv)
+        tv=k.tex(side,su,sv,True,7)
+        return [k.channel(tv,c) for c in range(3)]
+    b_qa=_sample_rgb('b',au,av)
+    a_qb=_sample_rgb('a',bu,bv)
+    sa_px=_sf_mad3(k,ac,b_qa)
+    sb_px=_sf_mad3(k,bc,a_qb)
+    diff_a=_sf_mad3(k,ac,a_qb)
+    diff_b=_sf_mad3(k,bc,b_qa)
+    if has_box4:
+        a4_v=k.tex('a4',au,av,True,7)
+        b4_v=k.tex('b4',bu,bv,True,7)
+        a4c=[k.channel(a4_v,c) for c in range(3)]
+        b4c=[k.channel(b4_v,c) for c in range(3)]
+    else:
+        dx2,dy2=f(2.5/FULL_W),f(1.5/FULL_H)
+        a4c=_sample_rgb('a',k.fa(au,dx2),k.fa(av,dy2))
+        b4c=_sample_rgb('b',k.fa(bu,dx2),k.fa(bv,dy2))
+    hf_a=k.clampf(k.fm(k.fs(_sf_mad3(k,ac,a4c),f(.015)),f(1/.025)),0,1)
+    hf_b=k.clampf(k.fm(k.fs(_sf_mad3(k,bc,b4c),f(.015)),f(1/.025)),0,1)
+    ca_eg=k.channel(k.tex('edge_guide',au,av,True,15),3) if has_box4 else f(0)
+    cb_eg=k.channel(k.tex('edge_guide',bu,bv,True,15),3) if has_box4 else f(0)
+    if has_box4:
+        # Subsume 981c248's 3x3 quarter-cell contrast gate (edge_guide4.w): catches thick (>=8px) solid HUD rings/icons
+        # whose interior has |A - a4| == 0 while thin 1px glyphs are caught by full-res |A - a4|.
+        hf_a=_sf_max(k,hf_a,ca_eg)
+        hf_b=_sf_max(k,hf_b,cb_eg)
+    dab_q=_sf_mad3(k,a4c,b4c)
+    # 1a) High-freq steady static tap (thin text, outlines, icons, AA edges)
+    lim_hi=_sf_min(k,f(.080),k.fm(dab,f(.42)))
+    inv_lhi=k.fn('amdgcn.rcp',_sf_max(k,lim_hi,f(1e-4)))
+    st_hi_a=k.fm(k.clampf(k.fs(f(2),k.fm(k.fm(sa_px,f(2)),inv_lhi)),0,1),hf_a)
+    st_hi_b=k.fm(k.clampf(k.fs(f(2),k.fm(k.fm(sb_px,f(2)),inv_lhi)),0,1),hf_b)
+    # 1b) Smooth opaque/translucent plate steady static tap (symmetric non-flatness rejects flat sky/ground)
+    nf_min=_sf_min(k,diff_a,diff_b)
+    nf_sym=k.clampf(k.fm(k.fs(nf_min,k.fm(dab,f(.50))),k.fn('amdgcn.rcp',_sf_max(k,f(.020),k.fm(dab,f(.25))))),0,1)
+    st_pl_a=k.fm(k.fm(k.clampf(k.fs(f(2),k.fm(sa_px,f(2/.014))),0,1),
+                      k.clampf(k.fm(k.fs(k.fs(sb_px,k.fm(sa_px,f(2.5))),f(.015)),f(1/.020)),0,1)),nf_sym)
+    st_pl_b=k.fm(k.fm(k.clampf(k.fs(f(2),k.fm(sb_px,f(2/.014))),0,1),
+                      k.clampf(k.fm(k.fs(k.fs(sa_px,k.fm(sb_px,f(2.5))),f(.015)),f(1/.020)),0,1)),nf_sym)
+    st_a=_sf_max(k,st_hi_a,st_pl_a)
+    st_b=_sf_max(k,st_hi_b,st_pl_b)
+    conf=k.clampf(k.fm(k.fs(dab,f(.025)),f(1/.030)),0,1)
+    drop_a=k.fm(k.fm(conf,st_a),shA)
+    drop_b=k.fm(k.fm(conf,st_b),shB)
+    smooth_flow=f(0)
+    # Disappearing overlay over smooth background (B(qB) ~= A(qB) while A(qA) != B(qA)): works even without still_history4
+    dis_sky=k.fm(k.clampf(k.fm(k.fs(f(.025),sb_px),f(1/.015)),0,1),
+                 k.clampf(k.fm(k.fs(k.fs(sa_px,k.fm(sb_px,f(2.5))),f(.035)),f(1/.030)),0,1))
+    if has_hist:
+        # 1c) Transient pop-up (disappear -> drop A via signed still_history4 < 0 or dis_sky; appear -> drop B)
+        # Guarded by smooth flow (cf.xy jump at qA/qB) + 4x4 box conflict + two-sided weight.
+        d_qa=k.tex('corrected',au,av,True,3)
+        d_qb=k.tex('corrected',bu,bv,True,3)
+        df_a=k.fm(_sf_max(k,k.fn('fabs',k.fs(k.channel(d_qa,0),cf0)),k.fn('fabs',k.fs(k.channel(d_qa,1),cf1))),f(4))
+        df_b=k.fm(_sf_max(k,k.fn('fabs',k.fs(k.channel(d_qb,0),cf0)),k.fn('fabs',k.fs(k.channel(d_qb,1),cf1))),f(4))
+        spd=_sf_max(k,k.fm(_sf_max(k,k.fn('fabs',cf0),k.fn('fabs',cf1)),f(8)),f(1))
+        lim_f=_sf_max(k,f(12),k.fm(spd,f(.35)))
+        den_f=_sf_max(k,f(6),k.fm(spd,f(.15)))
+        smooth_flow=k.clampf(k.fm(k.fs(lim_f,_sf_max(k,df_a,df_b)),k.fn('amdgcn.rcp',den_f)),0,1)
+        two_s=k.clampf(k.fm(k.fs(_sf_min(k,w_a,w_b),f(.15)),f(1/.15)),0,1)
+        conf_pop=k.fm(k.fm(k.clampf(k.fm(k.fs(dab,f(.050)),f(1/.045)),0,1),
+                           k.clampf(k.fm(k.fs(dab_q,f(.025)),f(1/.030)),0,1)),k.fm(two_s,smooth_flow))
+        cx=k.clip(k.cast('fptosi',k.fn('floor',k.clampf(k.fm(au,f(QW)),0,QW-1)),'float','i32'),0,QW-1)
+        cy=k.clip(k.cast('fptosi',k.fn('floor',k.clampf(k.fm(av,f(QH)),0,QH-1)),'float','i32'),0,QH-1)
+        h_qa=k.read('still_history4',k.op('add',k.op('mul',cy,QW),cx))
+        dis_hist=k.fm(k.sel(k.compare('olt',h_qa,f(0),'float'),f(1),f(0)),
+                      k.clampf(k.fm(k.fs(sa_px,f(.035)),f(1/.035)),0,1))
+        dis_g=_sf_max(k,dis_hist,dis_sky)
+        drop_dis_a=k.fm(k.fm(conf_pop,dis_g),k.fm(k.fs(f(1),st_b),shA))
+        drop_app_b=k.fm(k.fm(conf_pop,k.fm(k.fs(f(1),st_a),k.fs(f(1),st_b))),k.fm(k.fs(f(1),dis_g),shB))
+        drop_a=_sf_max(k,drop_a,drop_dis_a)
+        drop_b=_sf_max(k,drop_b,drop_app_b)
+    # 981c248 (R1) mutual exclusion on two-sided warps: suppress when both taps look static (periodic planks/fence).
+    da_2s=k.fm(drop_a,k.fs(f(1),drop_b))
+    db_2s=k.fm(drop_b,k.fs(f(1),drop_a))
+    if has_onesided_gate:
+        # 981c248 (R2) one-sided warp composition: on border/disocclusion warps (min(w_a,w_b) <= 0.05), dropping the
+        # sole active tap collapses tot -> 0 and falls back to unwarped B(p). Therefore 981c248 wins on one-sided warps:
+        # require its conservative bar (dab > 0.045..0.090, s_px < 0.035, contrast gate, multi-frame protect4.y/z).
+        two_w=k.compare('ogt',_sf_min(k,w_a,w_b),f(.05),'float')
+        conf_981=k.clampf(k.fm(k.fs(dab,f(.045)),f(1/.045)),0,1)
+        ca_1s=ca_eg if has_box4 else hf_a
+        cb_1s=cb_eg if has_box4 else hf_b
+        d1a=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca_1s,shA))
+        d1b=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb_1s,shB))
+        def _hud_hist(su,sv):
+            h=k.tex('hud',su,sv,True,7)
+            hv=_sf_max(k,k.channel(h,1),k.channel(h,2))
+            return k.clampf(k.fm(k.fs(hv,f(.05)),f(1/.15)),0,1)
+        da_1s=k.fm(k.fm(d1a,k.fs(f(1),d1b)),_hud_hist(au,av))
+        db_1s=k.fm(k.fm(d1b,k.fs(f(1),d1a)),_hud_hist(bu,bv))
+        da_e=k.sel(two_w,da_2s,da_1s)
+        db_e=k.sel(two_w,db_2s,db_1s)
+    else:
+        da_e,db_e=da_2s,db_2s
+    return da_e,db_e,smooth_flow
+
+def subfix_quarter_eval(k,s,x,y,q,w_a,w_b,*,flow_mode='corrected',hist_ch2=True):
+    """Quarter-resolution (480x270) SUB2 precomputation for zero_q -> screen_gather and tr_mix_mask -> tr_gather_fast.
+    Offloads heavy flow-continuity (smooth_flow / not_thin), still_history4 pop-up appear/disappear, and smooth-plate
+    source-drop logic to 1/16th pixels so 1080p output passes keep auto's wave occupancy (5w / 9w).
+    Returns (da_q, db_q, nt_q) where nt_q = not_thin * sf_mov in [0, 1]."""
+    u=k.fm(k.fa(k.cf(x),f(.5)),f(1/QW))
+    v=k.fm(k.fa(k.cf(y),f(.5)),f(1/QH))
+    au=k.fa(u,k.fm(q[0],f(1/QW)))
+    av=k.fa(v,k.fm(q[1],f(1/QH)))
+    bu=k.fa(u,k.fm(q[2],f(1/QW)))
+    bv=k.fa(v,k.fm(q[3],f(1/QH)))
+    shA=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',q[0]),k.fn('fabs',q[1])),f(4)),f(2)),f(.5)),0,1)
+    shB=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',q[2]),k.fn('fabs',q[3])),f(4)),f(2)),f(.5)),0,1)
+    sf_mov=_sf_max(k,shA,shB)
+    a4_qa=k.tex('a4',au,av,True,7)
+    b4_qb=k.tex('b4',bu,bv,True,7)
+    b4_qa=k.tex('b4',au,av,True,7)
+    a4_qb=k.tex('a4',bu,bv,True,7)
+    ac=[k.channel(a4_qa,c) for c in range(3)]
+    bc=[k.channel(b4_qb,c) for c in range(3)]
+    b_qa=[k.channel(b4_qa,c) for c in range(3)]
+    a_qb=[k.channel(a4_qb,c) for c in range(3)]
+    dab_q=_sf_mad3(k,ac,bc)
+    sa_q=_sf_mad3(k,ac,b_qa)
+    sb_q=_sf_mad3(k,bc,a_qb)
+    diff_a=_sf_mad3(k,ac,a_qb)
+    diff_b=_sf_mad3(k,bc,b_qa)
+    # Flow continuity at qA and qB (quarter-res: corrected_flow in zero_q, lerp(zero_cost4,-half1,lk_confidence) in tr_mix_mask)
+    if flow_mode=='corrected':
+        d_qa=k.tex('corrected',au,av,True,3)
+        d_qb=k.tex('corrected',bu,bv,True,3)
+        df_a=k.fm(_sf_max(k,k.fn('fabs',k.fs(k.channel(d_qa,0),q[0])),k.fn('fabs',k.fs(k.channel(d_qa,1),q[1]))),f(4))
+        df_b=k.fm(_sf_max(k,k.fn('fabs',k.fs(k.channel(d_qb,0),q[0])),k.fn('fabs',k.fs(k.channel(d_qb,1),q[1]))),f(4))
+    else:
+        def _q_at(su,sv):
+            qx=k.clip(k.cast('fptosi',k.fn('floor',k.clampf(k.fm(su,f(QW)),0,QW-1)),'float','i32'),0,QW-1)
+            qy=k.clip(k.cast('fptosi',k.fn('floor',k.clampf(k.fm(sv,f(QH)),0,QH-1)),'float','i32'),0,QH-1)
+            qi=k.op('add',k.op('mul',qy,QW),qx)
+            tq=k.read('lk_confidence',qi)
+            hx=k.fs(f(0),k.read('half1',qi))
+            hy=k.fs(f(0),k.read('half1',k.op('add',qi,QN)))
+            bx=k.read('zero_cost4',qi)
+            by=k.read('zero_cost4',k.op('add',qi,QN))
+            return k.lerp(bx,hx,tq),k.lerp(by,hy,tq)
+        ha0,ha1=_q_at(au,av)
+        hb0,hb1=_q_at(bu,bv)
+        df_a=k.fm(_sf_max(k,k.fn('fabs',k.fs(ha0,q[0])),k.fn('fabs',k.fs(ha1,q[1]))),f(4))
+        df_b=k.fm(_sf_max(k,k.fn('fabs',k.fs(hb0,q[0])),k.fn('fabs',k.fs(hb1,q[1]))),f(4))
+    spd=_sf_max(k,k.fm(_sf_max(k,k.fn('fabs',q[0]),k.fn('fabs',q[1])),f(8)),f(1))
+    lim_p=_sf_max(k,f(8),k.fm(spd,f(.25)))
+    inv_dp=k.fn('amdgcn.rcp',_sf_max(k,f(4),k.fm(spd,f(.12))))
+    smooth_flow=k.clampf(k.fm(k.fs(lim_p,_sf_max(k,df_a,df_b)),inv_dp),0,1)
+    lim_f=_sf_max(k,f(12),k.fm(spd,f(.35)))
+    inv_df=k.fn('amdgcn.rcp',_sf_max(k,f(6),k.fm(spd,f(.15))))
+    not_thin=k.clampf(k.fm(k.fs(lim_f,_sf_min(k,df_a,df_b)),inv_df),0,1)
+    # Smooth plate steady static tap (quarter-res) + disocclusion-ratio guard (reject moving FG where s_other >> dab)
+    nf_min=_sf_min(k,diff_a,diff_b)
+    nf_sym=k.clampf(k.fm(k.fs(nf_min,k.fm(dab_q,f(.50))),k.fn('amdgcn.rcp',_sf_max(k,f(.020),k.fm(dab_q,f(.25))))),0,1)
+    lim_dq=k.fa(k.fm(dab_q,f(2.5)),f(.10))
+    dis_ok_a=k.clampf(k.fm(k.fs(lim_dq,sb_q),f(1/.06)),0,1)
+    dis_ok_b=k.clampf(k.fm(k.fs(lim_dq,sa_q),f(1/.06)),0,1)
+    st_pl_a=k.fm(k.fm(k.fm(k.clampf(k.fs(f(2),k.fm(sa_q,f(2/.016))),0,1),
+                           k.clampf(k.fm(k.fs(k.fs(sb_q,k.fm(sa_q,f(2.5))),f(.015)),f(1/.020)),0,1)),nf_sym),dis_ok_a)
+    st_pl_b=k.fm(k.fm(k.fm(k.clampf(k.fs(f(2),k.fm(sb_q,f(2/.016))),0,1),
+                           k.clampf(k.fm(k.fs(k.fs(sa_q,k.fm(sb_q,f(2.5))),f(.015)),f(1/.020)),0,1)),nf_sym),dis_ok_b)
+    conf_q=k.clampf(k.fm(k.fs(dab_q,f(.025)),f(1/.030)),0,1)
+    drop_a=k.fm(k.fm(conf_q,st_pl_a),shA)
+    drop_b=k.fm(k.fm(conf_q,st_pl_b),shB)
+    # Transient pop-up appear / disappear (quarter-res)
+    two_s=k.clampf(k.fm(k.fs(_sf_min(k,w_a,w_b),f(.15)),f(1/.15)),0,1)
+    conf_pop=k.fm(k.clampf(k.fm(k.fs(dab_q,f(.055)),f(1/.045)),0,1),k.fm(two_s,smooth_flow))
+    cx=k.clip(k.cast('fptosi',k.fn('floor',k.clampf(k.fm(au,f(QW)),0,QW-1)),'float','i32'),0,QW-1)
+    cy=k.clip(k.cast('fptosi',k.fn('floor',k.clampf(k.fm(av,f(QH)),0,QH-1)),'float','i32'),0,QH-1)
+    h_qa=k.read('still_history4',k.op('add',k.op('mul',cy,QW),cx))
+    dis_hist=k.fm(k.sel(k.compare('olt',h_qa,f(0),'float'),f(1),f(0)),
+                  k.clampf(k.fm(k.fs(sa_q,f(.030)),f(1/.030)),0,1))
+    dis_sky=k.fm(k.fm(k.clampf(k.fm(k.fs(f(.025),sb_q),f(1/.015)),0,1),
+                      k.clampf(k.fm(k.fs(k.fs(sa_q,k.fm(sb_q,f(2.5))),f(.035)),f(1/.030)),0,1)),dis_ok_b)
+    dis_g=_sf_max(k,dis_hist,dis_sky)
+    app_chg=k.clampf(k.fm(k.fs(sb_q,f(.030)),f(1/.030)),0,1)
+    drop_dis_a=k.fm(k.fm(conf_pop,dis_g),k.fm(k.fs(f(1),st_pl_b),shA))
+    drop_app_b=k.fm(k.fm(conf_pop,k.fm(k.fs(f(1),st_pl_a),k.fs(f(1),st_pl_b))),k.fm(k.fm(k.fs(f(1),dis_g),app_chg),shB))
+    drop_a=_sf_max(k,drop_a,drop_dis_a)
+    drop_b=_sf_max(k,drop_b,drop_app_b)
+    # 981c248 (R1) mutual exclusion + (R2) one-sided warp protect4 gate
+    da_e=k.fm(drop_a,k.fs(f(1),drop_b))
+    db_e=k.fm(drop_b,k.fs(f(1),drop_a))
+    two_w=k.compare('ogt',_sf_min(k,w_a,w_b),f(.05),'float')
+    def _hud_h(su,sv):
+        h=k.tex('hud',su,sv,True,7 if hist_ch2 else 3)
+        hv=_sf_max(k,k.channel(h,1),k.channel(h,2)) if hist_ch2 else k.channel(h,1)
+        return k.clampf(k.fm(k.fs(hv,f(.05)),f(1/.15)),0,1)
+    pa_s=k.sel(two_w,f(1),_hud_h(au,av))
+    pb_s=k.sel(two_w,f(1),_hud_h(bu,bv))
+    return k.fm(da_e,pa_s),k.fm(db_e,pb_s),k.fm(not_thin,sf_mov)
+
+def subfix_lean_source_drop(k,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b):
+    """Ultra-lean full-res thin-glyph / sharp-edge source drop using ONLY already-loaded T# a & T# b (0 extra SGPRs).
+    Composes with quarter-res subfix_quarter_eval via 981c248 mutual exclusion + two-sided gate (one-sided drops
+    are handled in quarter-res with the protect4 gate)."""
+    b_qa_v=k.tex('b',au,av,True,7)
+    a_qb_v=k.tex('a',bu,bv,True,7)
+    b_qa=[k.channel(b_qa_v,c) for c in range(3)]
+    a_qb=[k.channel(a_qb_v,c) for c in range(3)]
+    sa_px=_sf_mad3(k,ac,b_qa)
+    sb_px=_sf_mad3(k,bc,a_qb)
+    diff_a=_sf_mad3(k,ac,a_qb)
+    diff_b=_sf_mad3(k,bc,b_qa)
+    dx2,dy2=f(2.5/FULL_W),f(1.5/FULL_H)
+    a_lp_v=k.tex('a',k.fa(au,dx2),k.fa(av,dy2),True,7)
+    b_lp_v=k.tex('b',k.fa(bu,dx2),k.fa(bv,dy2),True,7)
+    a_lp=[k.channel(a_lp_v,c) for c in range(3)]
+    b_lp=[k.channel(b_lp_v,c) for c in range(3)]
+    hf_a=k.clampf(k.fm(k.fs(_sf_mad3(k,ac,a_lp),f(.015)),f(1/.025)),0,1)
+    hf_b=k.clampf(k.fm(k.fs(_sf_mad3(k,bc,b_lp),f(.015)),f(1/.025)),0,1)
+    lim_hi=_sf_min(k,f(.080),k.fm(dab,f(.42)))
+    inv_lhi=k.fn('amdgcn.rcp',_sf_max(k,lim_hi,f(1e-4)))
+    st_hi_a=k.fm(k.clampf(k.fs(f(2),k.fm(k.fm(sa_px,f(2)),inv_lhi)),0,1),hf_a)
+    st_hi_b=k.fm(k.clampf(k.fs(f(2),k.fm(k.fm(sb_px,f(2)),inv_lhi)),0,1),hf_b)
+    nf_min=_sf_min(k,diff_a,diff_b)
+    nf_sym=k.clampf(k.fm(k.fs(nf_min,k.fm(dab,f(.50))),k.fn('amdgcn.rcp',_sf_max(k,f(.020),k.fm(dab,f(.25))))),0,1)
+    st_pl_a=k.fm(k.fm(k.clampf(k.fs(f(2),k.fm(sa_px,f(2/.014))),0,1),
+                      k.clampf(k.fm(k.fs(k.fs(sb_px,k.fm(sa_px,f(2.5))),f(.015)),f(1/.020)),0,1)),nf_sym)
+    st_pl_b=k.fm(k.fm(k.clampf(k.fs(f(2),k.fm(sb_px,f(2/.014))),0,1),
+                      k.clampf(k.fm(k.fs(k.fs(sa_px,k.fm(sb_px,f(2.5))),f(.015)),f(1/.020)),0,1)),nf_sym)
+    conf=k.clampf(k.fm(k.fs(dab,f(.025)),f(1/.030)),0,1)
+    lim_df=k.fa(k.fm(dab,f(2.5)),f(.10))
+    ok_da=k.clampf(k.fm(k.fs(lim_df,sb_px),f(1/.06)),0,1)
+    ok_db=k.clampf(k.fm(k.fs(lim_df,sa_px),f(1/.06)),0,1)
+    da=k.fm(k.fm(conf,_sf_max(k,st_hi_a,st_pl_a)),k.fm(shA,ok_da))
+    db=k.fm(k.fm(conf,_sf_max(k,st_hi_b,st_pl_b)),k.fm(shB,ok_db))
+    # 981c248 mutual exclusion + two-sided warp gate (min(w_a,w_b) > 0.05)
+    two_w=k.compare('ogt',_sf_min(k,w_a,w_b),f(.05),'float')
+    da_e=k.sel(two_w,k.fm(da,k.fs(f(1),db)),f(0))
+    db_e=k.sel(two_w,k.fm(db,k.fs(f(1),da)),f(0))
+    return da_e,db_e
+
+def subfix_lean_hf_drop(k,au,av,bu,bv,ac,bc,dab,sa,sb,w_a,w_b,label_in='sf_conf'):
+    """Minimal-VGPR full-res thin-glyph source drop for tr_gather_fast (keeps 9w occupancy, <=28V/<=48S).
+    Smooth plates & pop-ups are already handled at quarter-res in tr_mix_mask; this handles 1px thin glyphs
+    by gating low-pass fetches on sa_px < lim_hi / sb_px < lim_hi (fewer fetches + smaller VGPR live range)."""
+    dx2,dy2=f(2.5/FULL_W),f(1.5/FULL_H)
+    lim_hi=_sf_min(k,f(.080),k.fm(dab,f(.42)))
+    inv_lhi=k.fn('amdgcn.rcp',_sf_max(k,lim_hi,f(1e-4)))
+    lim_dis=k.fa(k.fm(dab,f(2.5)),f(.08))
+    conf=k.clampf(k.fm(k.fs(dab,f(.025)),f(1/.030)),0,1)
+    # Side A: fetch a_lp only when A(qA) ~= B(qA); keep only 1-bit sa_nondis across %sf_hfa (0 extra VGPRs)
+    b_qa_v=k.tex('b',au,av,True,7)
+    sa_px=_sf_mad3(k,ac,[k.channel(b_qa_v,c) for c in range(3)])
+    sa_nondis=k.compare('olt',sa_px,lim_dis,'float')
+    ca_ok=k.compare('olt',sa_px,lim_hi,'float')
+    k.e(f'  br i1 {ca_ok},label %sf_hfa,label %sf_hfa_done')
+    k.e('sf_hfa:')
+    a_lp_v=k.tex('a',k.fa(au,dx2),k.fa(av,dy2),True,7)
+    hf_a=k.clampf(k.fm(k.fs(_sf_mad3(k,ac,[k.channel(a_lp_v,c) for c in range(3)]),f(.015)),f(1/.025)),0,1)
+    da_v=k.fm(k.fm(conf,k.fm(k.clampf(k.fs(f(2),k.fm(k.fm(sa_px,f(2)),inv_lhi)),0,1),hf_a)),sa)
+    k.e('  br label %sf_hfa_done')
+    k.e('sf_hfa_done:')
+    da0=k.v(f'phi float [{f(0)},%{label_in}],[{da_v},%sf_hfa]')
+    # Side B: fetch b_lp only when B(qB) ~= A(qB) and sa_px < lim_dis; suppress da0 if sb_px >= lim_dis
+    a_qb_v=k.tex('a',bu,bv,True,7)
+    sb_px=_sf_mad3(k,bc,[k.channel(a_qb_v,c) for c in range(3)])
+    da=k.sel(k.compare('olt',sb_px,lim_dis,'float'),da0,f(0))
+    cb_ok=k.op('and',k.compare('olt',sb_px,lim_hi,'float'),sa_nondis,'i1')
+    k.e(f'  br i1 {cb_ok},label %sf_hfb,label %sf_hfb_done')
+    k.e('sf_hfb:')
+    b_lp_v=k.tex('b',k.fa(bu,dx2),k.fa(bv,dy2),True,7)
+    hf_b=k.clampf(k.fm(k.fs(_sf_mad3(k,bc,[k.channel(b_lp_v,c) for c in range(3)]),f(.015)),f(1/.025)),0,1)
+    db_v=k.fm(k.fm(conf,k.fm(k.clampf(k.fs(f(2),k.fm(k.fm(sb_px,f(2)),inv_lhi)),0,1),hf_b)),sb)
+    k.e('  br label %sf_hfb_done')
+    k.e('sf_hfb_done:')
+    db=k.v(f'phi float [{f(0)},%sf_hfa_done],[{db_v},%sf_hfb]')
+    # 981c248 mutual exclusion + two-sided gate
+    two_w=k.compare('ogt',_sf_min(k,w_a,w_b),f(.05),'float')
+    return k.sel(two_w,k.fm(da,k.fs(f(1),db)),f(0)),k.sel(two_w,k.fm(db,k.fs(f(1),da)),f(0))
+
+def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
+    """Ultra-lean destination steady core lock using ONLY x, y, rgb, nt_q and integer T# a/b loads (0 live flow VGPRs).
+    Includes opposite-slope symmetric-crossing guard (da_o * db_o >= -1e-4) to reject moving periodic planks."""
+    a0_v=k.tex('a',x,y,mask=7)
+    b0_v=k.tex('b',x,y,mask=7)
+    a0c=[k.channel(a0_v,c) for c in range(3)]
+    b0c=[k.channel(b0_v,c) for c in range(3)]
+    d0=_sf_mad3(k,a0c,b0c)
+    dm=_sf_mad3(k,b0c,rgb)
+    run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
+    k.e(f'  br i1 {run_c},label %sf_lcore{tag},label %sf_lcore_done{tag}')
+    k.e(f'sf_lcore{tag}:')
+    x2=k.clip(k.op('add',x,2),0,FULL_W-1)
+    y2=k.clip(k.op('add',y,1),0,FULL_H-1)
+    ap_v=k.tex('a',x2,y2,mask=7)
+    bp_v=k.tex('b',x2,y2,mask=7)
+    apc=[k.channel(ap_v,c) for c in range(3)]
+    bpc=[k.channel(bp_v,c) for c in range(3)]
+    al0=k.fm(k.fa(k.fa(a0c[0],a0c[1]),a0c[2]),f(1/3))
+    bl0=k.fm(k.fa(k.fa(b0c[0],b0c[1]),b0c[2]),f(1/3))
+    alp=k.fm(k.fa(k.fa(apc[0],apc[1]),apc[2]),f(1/3))
+    blp=k.fm(k.fa(k.fa(bpc[0],bpc[1]),bpc[2]),f(1/3))
+    same_sl=k.sel(k.compare('olt',k.fm(k.fs(alp,al0),k.fs(blp,bl0)),f(-1e-4),'float'),f(0),f(1))
+    hf_p=k.clampf(k.fm(k.fs(_sf_mad3(k,b0c,bpc),f(.015)),f(1/.025)),0,1)
+    lim_c=_sf_min(k,f(.045),k.fm(dm,f(.30)))
+    core_s=k.clampf(k.fs(f(2),k.fm(k.fm(d0,f(2)),k.fn('amdgcn.rcp',_sf_max(k,lim_c,f(1e-4))))),0,1)
+    core_m=k.clampf(k.fm(k.fs(dm,f(.028)),f(1/.032)),0,1)
+    w_core=k.fm(k.fm(k.fm(core_s,core_m),k.fm(hf_p,same_sl)),nt_q)
+    locked=[k.lerp(rgb[c],b0c[c],w_core) for c in range(3)]
+    k.e(f'  br label %sf_lcore_done{tag}')
+    k.e(f'sf_lcore_done{tag}:')
+    out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_lcore{tag}]') for c in range(3)]
+    return out,f'sf_lcore_done{tag}'
+
+def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None):
+    """Generalized destination steady core lock (bit 8 subfix), guarded by high-frequency local contrast
+    (hf_p), min(df_a,df_b) flow continuity (0 thin-pole FG holes), and opposite-slope symmetric-crossing
+    rejection (da_y*db_y >= -1e-4 & da_x*db_x >= -1e-4) so moving periodic planks never crack.
+    has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b."""
+    dm=_sf_mad3(k,b0,rgb)
+    run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
+    k.e(f'  br i1 {run_c},label %sf_core{tag},label %sf_core_done{tag}')
+    k.e(f'sf_core{tag}:')
+    def _srgb(side,su,sv):
+        if rgb_fn is not None:
+            return rgb_fn(side,su,sv)
+        tv=k.tex(side,su,sv,True,7)
+        return [k.channel(tv,c) for c in range(3)]
+    def _l3(c):
+        return k.fm(k.fa(k.fa(c[0],c[1]),c[2]),f(1/3))
+    a0r=a0 if a0 is not None else b0
+    al0,bl0=_l3(a0r),_l3(b0)
+    if has_box4:
+        b4_v=k.tex('b4',u,v,True,7)
+        b4c=[k.channel(b4_v,c) for c in range(3)]
+        # Reject opposite-slope symmetric wave crossings along y (+2px) and x (+2px)
+        ay_c=_srgb('a',u,k.fa(v,f(2/FULL_H)))
+        by_c=_srgb('b',u,k.fa(v,f(2/FULL_H)))
+        opp_y=k.compare('olt',k.fm(k.fs(_l3(ay_c),al0),k.fs(_l3(by_c),bl0)),f(-1e-4),'float')
+        ax_c=_srgb('a',k.fa(u,f(2/FULL_W)),v)
+        bx_c=_srgb('b',k.fa(u,f(2/FULL_W)),v)
+        opp_x=k.compare('olt',k.fm(k.fs(_l3(ax_c),al0),k.fs(_l3(bx_c),bl0)),f(-1e-4),'float')
+        same_sl=k.sel(k.op('or',opp_y,opp_x,'i1'),f(0),f(1))
+    else:
+        dx2,dy2=f(2.5/FULL_W),f(1.5/FULL_H)
+        a4c=_srgb('a',k.fa(u,dx2),k.fa(v,dy2))
+        b4c=_srgb('b',k.fa(u,dx2),k.fa(v,dy2))
+        opp_o=k.compare('olt',k.fm(k.fs(_l3(a4c),al0),k.fs(_l3(b4c),bl0)),f(-1e-4),'float')
+        same_sl=k.sel(opp_o,f(0),f(1))
+    hf_p=k.clampf(k.fm(k.fs(_sf_mad3(k,b0,b4c),f(.015)),f(1/.025)),0,1)
+    lim_c=_sf_min(k,f(.045),k.fm(dm,f(.30)))
+    core_s=k.clampf(k.fs(f(2),k.fm(k.fm(d0,f(2)),k.fn('amdgcn.rcp',_sf_max(k,lim_c,f(1e-4))))),0,1)
+    core_m=k.clampf(k.fm(k.fs(dm,f(.028)),f(1/.032)),0,1)
+    d_qa=k.tex('corrected',au,av,True,3)
+    d_qb=k.tex('corrected',bu,bv,True,3)
+    df_a=k.fm(_sf_max(k,k.fn('fabs',k.fs(k.channel(d_qa,0),cf0)),k.fn('fabs',k.fs(k.channel(d_qa,1),cf1))),f(4))
+    df_b=k.fm(_sf_max(k,k.fn('fabs',k.fs(k.channel(d_qb,0),cf0)),k.fn('fabs',k.fs(k.channel(d_qb,1),cf1))),f(4))
+    spd=_sf_max(k,k.fm(_sf_max(k,k.fn('fabs',cf0),k.fn('fabs',cf1)),f(8)),f(1))
+    not_thin=k.clampf(k.fm(k.fs(_sf_max(k,f(12),k.fm(spd,f(.35))),_sf_min(k,df_a,df_b)),
+                           k.fn('amdgcn.rcp',_sf_max(k,f(6),k.fm(spd,f(.15))))),0,1)
+    w_core=k.fm(k.fm(k.fm(core_s,core_m),k.fm(hf_p,same_sl)),k.fm(moving,not_thin))
+    locked=[k.lerp(rgb[c],b0[c],w_core) for c in range(3)]
+    k.e(f'  br label %sf_core_done{tag}')
+    k.e(f'sf_core_done{tag}:')
+    out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_core{tag}]') for c in range(3)]
+    return out,f'sf_core_done{tag}'
+
 def gather(k,s,post=None):
     """post(k,s,x,y,d,rgb) -> rgb: optional last step on the generated colour (gmv_gather); None keeps the old code"""
     _,x,y=k.init(FULL_W,FULL_H)
@@ -1329,16 +1744,23 @@ def gather(k,s,post=None):
     infer_label='infer'
     guards=None
     gfix=None
+    subfix=None
     if s.get('mvflags') is not None:
         # gmv_gather runtime flags (gflags2.x): bits 0-1 cell mode (0 bilinear, 1 best of the 4 cells, 2 nearest
         # cell), bit 2 stationary / edge guards (protect4 channels 1-2), bit 3 v2.36 HUD guard (gmv.hud236),
-        # bit 7 gatherfix: hud-file source drop, edge valid-side / both-out -> B(p), contrast-gated guards (edge_guide4.w)
+        # bit 7 gatherfix: hud-file source drop, edge valid-side / both-out -> B(p), contrast-gated guards (edge_guide4.w),
+        # bit 8 subfix: generalized static-overlay source drop, pop-up handling, steady core lock
         word=k.v(f'extractelement <4 x i32> {k.desc(s["mvflags"])},i32 0')
         cell=k.op('and',word,3)
         guards=k.compare('ne',k.op('and',word,4),0)
         s['_hudflag']=k.compare('ne',k.op('and',word,8),0)
         gfix=k.compare('ne',k.op('and',word,128),0)
+        subfix=k.compare('ne',k.op('and',word,256),0)
         s['_gfix_guards']=k.op('and',gfix,guards,'i1')
+    elif s.get('subflags') is not None:
+        word=k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
+        subfix=k.compare('ne',k.op('and',word,256),0)
+    if s.get('mvflags') is not None:
         if steady:
             ch=[k.channel(support,c) for c in range(4)]
             c1_old=k.sel(guards,ch[1],f(0))
@@ -1506,54 +1928,99 @@ def gather(k,s,post=None):
             sample_label='sample'
     a=k.tex('a',au,av,True,7)
     b=k.tex('b',bu,bv,True,7)
-    if steady and gfix is not None:
-        # (iii) Conflict-gated pixel-level static source drop (gfix & guards): only when A(qA) and B(qB)
-        # disagree strongly (HUD ghost / disocclusion), check |A(qA)-B(qA)| and |B(qB)-A(qB)| gated by
-        # edge_guide4.w local contrast so flat moving sky and consistent periodic textures are untouched.
+    sf_mov=None
+    if steady and (gfix is not None or subfix is not None):
         ac=[k.channel(a,c) for c in range(3)]
         bc=[k.channel(b,c) for c in range(3)]
-        dab=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(ac[0],bc[0])),k.fn('fabs',k.fs(ac[1],bc[1]))),
-                      k.fn('fabs',k.fs(ac[2],bc[2]))),f(1/3))
-        run_c=k.op('and',s['_gfix_guards'],k.op('and',moving,k.compare('ogt',dab,f(.045),'float'),'i1'),'i1')
-        k.e(f'  br i1 {run_c},label %gf_conf,label %gf_conf_done')
-        k.e('gf_conf:')
-        b_qa=k.tex('b',au,av,True,7)
-        a_qb=k.tex('a',bu,bv,True,7)
-        ca=k.channel(k.tex('edge_guide',au,av,True,15),3)
-        cb=k.channel(k.tex('edge_guide',bu,bv,True,15),3)
-        sa_px=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(ac[0],k.channel(b_qa,0))),k.fn('fabs',k.fs(ac[1],k.channel(b_qa,1)))),
-                        k.fn('fabs',k.fs(ac[2],k.channel(b_qa,2)))),f(1/3))
-        sb_px=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(bc[0],k.channel(a_qb,0))),k.fn('fabs',k.fs(bc[1],k.channel(a_qb,1)))),
-                        k.fn('fabs',k.fs(bc[2],k.channel(a_qb,2)))),f(1/3))
-        conf=k.clampf(k.fm(k.fs(dab,f(.045)),f(1/.045)),0,1)
-        drop_a=k.fm(k.fm(conf,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca,sa))
-        drop_b=k.fm(k.fm(conf,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb,sb))
-        # Mutual-exclusion static drop: suppress when both taps look static (periodic planks/fence shifted by ~1 period).
-        # On one-sided edge/disocclusion warps (min(w_a,w_b) <= 0.05), dropping the sole tap falls back to unwarped still,
-        # so require multi-frame static history (protect4.y > 0.5) at the dropped tap to keep edge HUD icons clean
-        # without cracking moving periodic world surfaces.
-        two_w=k.compare('ogt',k.v(f'call float @llvm.minnum.f32(float {w_a},float {w_b})'),f(.05),'float')
-        def hud_hist(su,sv):
-            h=k.tex('hud',su,sv,True,7)
-            hv=k.v(f'call float @llvm.maxnum.f32(float {k.channel(h,1)},float {k.channel(h,2)})')
-            return k.clampf(k.fm(k.fs(hv,f(.05)),f(1/.15)),0,1)
-        pa_s=k.sel(two_w,f(1),hud_hist(au,av))
-        pb_s=k.sel(two_w,f(1),hud_hist(bu,bv))
-        da_e=k.fm(k.fm(drop_a,k.fs(f(1),drop_b)),pa_s)
-        db_e=k.fm(k.fm(drop_b,k.fs(f(1),drop_a)),pb_s)
-        wa2=k.fm(w_a,k.fs(f(1),da_e))
-        wb2=k.fm(w_b,k.fs(f(1),db_e))
-        tot2=k.fa(wa2,wb2)
-        safe2=k.v(f'call float @llvm.maxnum.f32(float {tot2},float {f(.0001)})')
-        inv2=k.fn('amdgcn.rcp',safe2)
-        na2=k.fm(wa2,inv2)
-        nb2=k.fm(wb2,inv2)
-        fb2=k.v(f'call float @llvm.maxnum.f32(float {fallback},float {k.clampf(k.fm(k.fs(f(.18),tot2),f(1/.18)),0,1)})')
-        k.e('  br label %gf_conf_done')
+        dab=_sf_mad3(k,ac,bc)
+        if subfix is not None:
+            shA=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',d[0]),k.fn('fabs',d[1])),f(4)),f(2)),f(.5)),0,1)
+            shB=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',d[2]),k.fn('fabs',d[3])),f(4)),f(2)),f(.5)),0,1)
+            sf_mov=_sf_max(k,shA,shB)
+            sf_moving=k.compare('ogt',sf_mov,f(0),'float')
+            run_sf=k.op('and',subfix,k.op('and',sf_moving,k.compare('ogt',dab,f(.025),'float'),'i1'),'i1')
+            k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_alt')
+            k.e('sf_conf:')
+            if gfix is not None:
+                # gmv_gather: full SUB2 source drop + 981c248 (R1) mutual exclusion & (R2) one-sided protect4 gate
+                da_s,db_s,_=subfix_source_drop(k,s,d[0],d[1],au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,has_hist=True)
+            else:
+                # screen_gather (FULL): quarter-res zero_q precompute in edge_guide4.w + ultra-lean full-res thin-glyph
+                # drop (keeps <=48V / 5 waves occupancy, matching auto).
+                p_eg=k.channel(k.tex('edge_guide',k.op('lshr',x,2),k.op('lshr',y,2),mask=15),3)
+                nt_i=k.fn('floor',k.fm(p_eg,f(1/32)))
+                sd_q=k.fm(k.fs(k.fs(p_eg,k.fm(nt_i,f(32))),f(15)),f(1/15))
+                da_q=_sf_max(k,sd_q,f(0))
+                db_q=_sf_max(k,k.fs(f(0),sd_q),f(0))
+                da_f,db_f=subfix_lean_source_drop(k,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b)
+                da_m=_sf_max(k,da_q,da_f)
+                db_m=_sf_max(k,db_q,db_f)
+                da_s=k.fm(da_m,k.fs(f(1),db_m))
+                db_s=k.fm(db_m,k.fs(f(1),da_m))
+            wa_s=k.fm(w_a,k.fs(f(1),da_s))
+            wb_s=k.fm(w_b,k.fs(f(1),db_s))
+            tot_s=k.fa(wa_s,wb_s)
+            inv_s=k.fn('amdgcn.rcp',_sf_max(k,tot_s,f(.0001)))
+            na_s=k.fm(wa_s,inv_s)
+            nb_s=k.fm(wb_s,inv_s)
+            fb_s=_sf_max(k,fallback,k.clampf(k.fm(k.fs(f(.18),tot_s),f(1/.18)),0,1))
+            k.e('  br label %gf_conf_done')
+            k.e('sf_conf_alt:')
+        if gfix is not None:
+            # (iii) 981c248 bit-7 conflict-gated static drop (exact auto path when bit 8 subfix is OFF)
+            no_sf=k.op('xor',subfix,'true','i1') if subfix is not None else 'true'
+            run_c=k.op('and',no_sf,k.op('and',s['_gfix_guards'],k.op('and',moving,k.compare('ogt',dab,f(.045),'float'),'i1'),'i1'),'i1')
+            k.e(f'  br i1 {run_c},label %gf_conf,label %gf_conf_done')
+            k.e('gf_conf:')
+            b_qa=k.tex('b',au,av,True,7)
+            a_qb=k.tex('a',bu,bv,True,7)
+            ca=k.channel(k.tex('edge_guide',au,av,True,15),3)
+            cb=k.channel(k.tex('edge_guide',bu,bv,True,15),3)
+            sa_px=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(ac[0],k.channel(b_qa,0))),k.fn('fabs',k.fs(ac[1],k.channel(b_qa,1)))),
+                            k.fn('fabs',k.fs(ac[2],k.channel(b_qa,2)))),f(1/3))
+            sb_px=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(bc[0],k.channel(a_qb,0))),k.fn('fabs',k.fs(bc[1],k.channel(a_qb,1)))),
+                            k.fn('fabs',k.fs(bc[2],k.channel(a_qb,2)))),f(1/3))
+            conf=k.clampf(k.fm(k.fs(dab,f(.045)),f(1/.045)),0,1)
+            drop_a=k.fm(k.fm(conf,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca,sa))
+            drop_b=k.fm(k.fm(conf,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb,sb))
+            # Mutual-exclusion static drop: suppress when both taps look static (periodic planks/fence shifted by ~1 period).
+            # On one-sided edge/disocclusion warps (min(w_a,w_b) <= 0.05), dropping the sole tap falls back to unwarped still,
+            # so require multi-frame static history (protect4.y/z) at the dropped tap to keep edge HUD icons clean
+            # without cracking moving periodic world surfaces.
+            two_w=k.compare('ogt',k.v(f'call float @llvm.minnum.f32(float {w_a},float {w_b})'),f(.05),'float')
+            def hud_hist(su,sv):
+                h=k.tex('hud',su,sv,True,7)
+                hv=k.v(f'call float @llvm.maxnum.f32(float {k.channel(h,1)},float {k.channel(h,2)})')
+                return k.clampf(k.fm(k.fs(hv,f(.05)),f(1/.15)),0,1)
+            pa_s=k.sel(two_w,f(1),hud_hist(au,av))
+            pb_s=k.sel(two_w,f(1),hud_hist(bu,bv))
+            da_e=k.fm(k.fm(drop_a,k.fs(f(1),drop_b)),pa_s)
+            db_e=k.fm(k.fm(drop_b,k.fs(f(1),drop_a)),pb_s)
+            wa2=k.fm(w_a,k.fs(f(1),da_e))
+            wb2=k.fm(w_b,k.fs(f(1),db_e))
+            tot2=k.fa(wa2,wb2)
+            safe2=k.v(f'call float @llvm.maxnum.f32(float {tot2},float {f(.0001)})')
+            inv2=k.fn('amdgcn.rcp',safe2)
+            na2=k.fm(wa2,inv2)
+            nb2=k.fm(wb2,inv2)
+            fb2=k.v(f'call float @llvm.maxnum.f32(float {fallback},float {k.clampf(k.fm(k.fs(f(.18),tot2),f(1/.18)),0,1)})')
+            k.e('  br label %gf_conf_done')
+        else:
+            k.e('  br label %gf_conf_done')
         k.e('gf_conf_done:')
-        w_a=k.v(f'phi float [{w_a},%{sample_label}],[{na2},%gf_conf]')
-        w_b=k.v(f'phi float [{w_b},%{sample_label}],[{nb2},%gf_conf]')
-        fallback=k.v(f'phi float [{fallback},%{sample_label}],[{fb2},%gf_conf]')
+        alt_lbl='sf_conf_alt' if subfix is not None else sample_label
+        if subfix is not None and gfix is not None:
+            w_a=k.v(f'phi float [{w_a},%{alt_lbl}],[{na_s},%sf_conf],[{na2},%gf_conf]')
+            w_b=k.v(f'phi float [{w_b},%{alt_lbl}],[{nb_s},%sf_conf],[{nb2},%gf_conf]')
+            fallback=k.v(f'phi float [{fallback},%{alt_lbl}],[{fb_s},%sf_conf],[{fb2},%gf_conf]')
+        elif subfix is not None:
+            w_a=k.v(f'phi float [{w_a},%{alt_lbl}],[{na_s},%sf_conf]')
+            w_b=k.v(f'phi float [{w_b},%{alt_lbl}],[{nb_s},%sf_conf]')
+            fallback=k.v(f'phi float [{fallback},%{alt_lbl}],[{fb_s},%sf_conf]')
+        else:
+            w_a=k.v(f'phi float [{w_a},%{alt_lbl}],[{na2},%gf_conf]')
+            w_b=k.v(f'phi float [{w_b},%{alt_lbl}],[{nb2},%gf_conf]')
+            fallback=k.v(f'phi float [{fallback},%{alt_lbl}],[{fb2},%gf_conf]')
         sample_label='gf_conf_done'
     if steady:
         rgb=[k.fa(k.fm(k.channel(a,c),w_a),k.fm(k.channel(b,c),w_b)) for c in range(3)]
@@ -1574,7 +2041,8 @@ def gather(k,s,post=None):
         local=k.clampf(k.fm(k.fs(f(.065),dd),f(1/.040)),0,1)
         weight=k.fm(anchor,local)
         protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {weight})')
-    fb=[k.sel(use_b,k.channel(b,c),still[c]) for c in range(3)] if use_b is not None else still
+    ub_eff=use_b if gfix is not None else subfix
+    fb=[k.sel(ub_eff,k.channel(b,c),still[c]) for c in range(3)] if ub_eff is not None else still
     new=[k.lerp(rgb[c],fb[c],protect) for c in range(3)]
     if steady:
         relaxed=k.clampf(k.fm(k.fs(f(.15),dd),f(1/.10)),0,1)
@@ -1587,6 +2055,32 @@ def gather(k,s,post=None):
     k.e('  br label %render')
     k.e('render:')
     o=[k.v(f'phi float [{a},%{sample_label}],[{b},%hud]') for a,b in zip(rgb,new)]
+    if steady and subfix is not None:
+        if gfix is not None:
+            run_d=k.op('and',subfix,k.compare('ogt',sf_mov,f(0),'float'),'i1')
+            k.e(f'  br i1 {run_d},label %sf_dest_pre,label %sf_dest_done')
+            k.e('sf_dest_pre:')
+            a0_v=k.tex('a',x,y,mask=7)
+            b0_v=k.tex('b',x,y,mask=7)
+            a0c=[k.channel(a0_v,c) for c in range(3)]
+            b0c=[k.channel(b0_v,c) for c in range(3)]
+            d0_p=_sf_mad3(k,a0c,b0c)
+            o_sf,o_lbl=subfix_dest_core(k,s,u,v,d[0],d[1],au,av,bu,bv,o,d0_p,b0c,sf_mov,'sf_dest_pre',a0=a0c)
+            k.e('  br label %sf_dest_done')
+            k.e('sf_dest_done:')
+            o=[k.v(f'phi float [{o[c]},%render],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
+        else:
+            # screen_gather (FULL): read quarter-res nt_q from edge_guide4.w + lean dest core (0 live flow VGPRs across %hud)
+            k.e(f'  br i1 {subfix},label %sf_dest_chk,label %sf_dest_done')
+            k.e('sf_dest_chk:')
+            p_eg_d=k.channel(k.tex('edge_guide',k.op('lshr',x,2),k.op('lshr',y,2),mask=15),3)
+            nt_d=k.fm(k.fn('floor',k.fm(p_eg_d,f(1/32))),f(1/15))
+            k.e(f'  br i1 {k.compare("ogt",nt_d,f(0),"float")},label %sf_dest_pre,label %sf_dest_done')
+            k.e('sf_dest_pre:')
+            o_sf,o_lbl=subfix_lean_dest_core(k,x,y,o,nt_d,'sf_dest_pre')
+            k.e('  br label %sf_dest_done')
+            k.e('sf_dest_done:')
+            o=[k.v(f'phi float [{o[c]},%render],[{o[c]},%sf_dest_chk],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
     if post:
         o=post(k,s,x,y,d,o)
     k.tstore('mid',x,y,k.vec(o+[f(1)]))

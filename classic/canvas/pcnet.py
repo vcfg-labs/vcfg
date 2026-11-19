@@ -1459,10 +1459,80 @@ def pc_out(k, s):
                 wn[n] = kept
             tot = k.fs(tot, rem)
         tot = _hud_drop(k, s, pts, names, wn, tot)
+    from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max
+    g2_sf = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
+    subfix = k.compare('ne', k.op('and', g2_sf, 256), 0)
+    b1x, b1y = g['b1']
+    q1x, q1y = g['q1']
+    shA = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', k.fs(b1x, X)), k.fn('fabs', k.fs(b1y, Y))), f(2)), f(.5)), 0, 1)
+    shB = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', k.fs(q1x, X)), k.fn('fabs', k.fs(q1y, Y))), f(2)), f(.5)), 0, 1)
+    sf_mov = _sf_max(k, shA, shB)
+    sf_active = k.op('and', subfix, k.compare('ogt', sf_mov, f(0), 'float'), 'i1')
+    sf_in_lbl = f'hj{k.blocks}' if HUDFIX else 'infer'
+    k.e(f'  br i1 {sf_active},label %sf_pc,label %sf_pc_done')
+    k.e('sf_pc:')
+    c_a1 = _rgb(k, 'a', b1x, b1y)
+    c_b1 = _rgb(k, 'b', q1x, q1y)
+    dab_pc = _sf_mad3(k, c_a1, c_b1)
+    run_sfc = k.compare('ogt', dab_pc, f(.025), 'float')
+    k.e(f'  br i1 {run_sfc},label %sf_pc_conf,label %sf_pc_done')
+    k.e('sf_pc_conf:')
+    au_pc = k.fm(k.fa(b1x, f(.5)), f(1 / FW))
+    av_pc = k.fm(k.fa(b1y, f(.5)), f(1 / FH))
+    bu_pc = k.fm(k.fa(q1x, f(.5)), f(1 / FW))
+    bv_pc = k.fm(k.fa(q1y, f(.5)), f(1 / FH))
+    wa_sum = wn['WAB1']
+    for n_a in ('WAB2', 'WA1', 'SA', 'SAA'):
+        wa_sum = k.fa(wa_sum, wn[n_a])
+    wb_sum = k.fa(k.fa(wn['WB1'], wn['WB2']), wn['SB'])
+    inv_ws = k.fn('amdgcn.rcp', _sf_max(k, k.fa(wa_sum, wb_sum), f(1e-4)))
+    cf0_pc = k.channel(cf, 0)
+    cf1_pc = k.channel(cf, 1)
+    da_pc, db_pc, sm_pc = subfix_source_drop(
+        k, s, cf0_pc, cf1_pc, au_pc, av_pc, bu_pc, bv_pc, c_a1, c_b1, dab_pc, shA, shB,
+        k.fm(wa_sum, inv_ws), k.fm(wb_sum, inv_ws), has_hist=True, has_box4=False,
+        rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv),
+    )
+    a0_sf = _rgb_at(k, 'a', x, y)
+    b0_sf = _rgb_at(k, 'b', x, y)
+    d0_sf = _sf_mad3(k, a0_sf, b0_sf)
+    any_dr = _sf_max(k, da_pc, db_pc)
+    tr_ab = k.fm(k.fm(any_dr, k.clampf(k.fm(k.fs(d0_sf, f(.045)), f(1 / .040)), 0, 1)), sm_pc)
+    fl_wab = k.fm(f(.05), k.fm(db_pc, k.fs(f(1), da_pc)))
+    fl_wb = k.fm(f(.05), k.fm(da_pc, k.fs(f(1), db_pc)))
+    wn_sf = {}
+    rem_sf = None
+    for n_k in STREAM:
+        if n_k in ('A0', 'B0'):
+            dr_k = tr_ab
+        elif n_k in B_SIDE:
+            dr_k = db_pc
+        else:
+            dr_k = da_pc
+        kept_k = k.fm(wn[n_k], k.fs(f(1), dr_k))
+        if n_k == 'WAB1':
+            kept_k = _sf_max(k, kept_k, fl_wab)
+        elif n_k == 'WB1':
+            kept_k = _sf_max(k, kept_k, fl_wb)
+        d_k = k.fs(wn[n_k], kept_k)
+        rem_sf = d_k if rem_sf is None else k.fa(rem_sf, d_k)
+        wn_sf[n_k] = kept_k
+    tot_sf = k.fs(tot, rem_sf)
+    k.e('  br label %sf_pc_done')
+    k.e('sf_pc_done:')
+    for n_k in STREAM:
+        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn_sf[n_k]},%sf_pc_conf]')
+    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot_sf},%sf_pc_conf]')
+
+    a0_tmp = {}
+    d0_st = {}
 
     def sink(n, c):
-        if n == 'B0':
+        if n == 'A0':
+            a0_tmp['c'] = c
+        elif n == 'B0':
             b0['c'] = c
+            d0_st['v'] = _sf_mad3(k, a0_tmp['c'], c)
         for j in range(3):
             t = k.fm(wn[n], c[j])
             acc[j] = t if acc[j] is None else k.fa(acc[j], t)
@@ -1482,6 +1552,19 @@ def pc_out(k, s):
         rgb = [k.sel(use_b, bq, v_) for v_, bq in zip(blend, b0['c'])]
     else:
         rgb = [k.sel(use_b, bq, k.clampf(k.fm(v_, inv), 0, 1)) for v_, bq in zip(acc, b0['c'])]
+    run_dc = k.op('and', sf_active, k.op('xor', use_b, 'true', 'i1'), 'i1')
+    k.e(f'  br i1 {run_dc},label %sf_pc_dest,label %sf_pc_dest_done')
+    k.e('sf_pc_dest:')
+    au_d = k.fm(k.fa(b1x, f(.5)), f(1 / FW))
+    av_d = k.fm(k.fa(b1y, f(.5)), f(1 / FH))
+    bu_d = k.fm(k.fa(q1x, f(.5)), f(1 / FW))
+    bv_d = k.fm(k.fa(q1y, f(.5)), f(1 / FH))
+    rgb_d, d_lbl = subfix_dest_core(k, s, u, v, k.channel(cf, 0), k.channel(cf, 1), au_d, av_d, bu_d, bv_d,
+                                    rgb, d0_st['v'], b0['c'], sf_mov, 'sf_pc_dest', '_pc', has_box4=False,
+                                    rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
+    k.e('  br label %sf_pc_dest_done')
+    k.e('sf_pc_dest_done:')
+    rgb = [k.v(f'phi float [{rgb[c]},%sf_pc_done],[{rgb_d[c]},%{d_lbl}]') for c in range(3)]
     k.tstore('mid', x, y, k.vec(rgb + [f(1)]))
 
 
