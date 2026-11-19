@@ -760,6 +760,329 @@ def pc_nbr(k, s):
 
 FEATS = 38
 NZ = 7          # vq2z depth features after the 38
+# Build-time pc_feat optimization options (all default OFF = 5a33a85 baseline bit for bit):
+#   geom1: cache the 5 packed depth coords in LDS during pxc (4 dwords/px/lane) so pxz skips the second geometry()
+#   batch: issue independent stream() texture fetches in parallel bursts (5+5 on RGBA8, 3+4+3 on pc-lite _y)
+#   wg4:   4-wave workgroup (256 thr = 64 cells = 128x8 px, gx=2025, 1 barrier) so wave 0 runs l0 at 64/64 lanes
+PCFEAT_OPTS = dict(geom1=False, batch=False, wg4=False)
+
+
+def _vprev32(k, s, cell, scale):
+    """Single 32-bit raw buffer load of (fp16 vx, fp16 vy) in vprev (halves VMEM ops and live VGPRs vs 2x ushort)."""
+    d = _vdesc(k, s, 'vprev')
+    b = k.op('shl', cell, 2)
+    del scale
+    w = k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {d},i32 {b},i32 0,i32 0)')
+    h0 = k.cast('trunc', w, 'i32', 'i16')
+    h1 = k.cast('trunc', k.op('lshr', w, 16), 'i32', 'i16')
+    return (k.cast('fpext', k.cast('bitcast', h0, 'i16', 'half'), 'half', 'float'),
+            k.cast('fpext', k.cast('bitcast', h1, 'i16', 'half'), 'half', 'float'))
+
+
+def _va_pixel32(k, s, px, py, scale):
+    sx = k.fs(k.fm(k.fa(k.cf(px), f(.5)), f(.25)), f(.5))
+    sy = k.fs(k.fm(k.fa(k.cf(py), f(.5)), f(.25)), f(.5))
+    sx, sy = _mx(k, sx, f(0)), _mx(k, sy, f(0))
+    x0 = k.cast('fptosi', k.fn('floor', sx), 'float', 'i32')
+    y0 = k.cast('fptosi', k.fn('floor', sy), 'float', 'i32')
+    fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
+    x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
+    x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
+    v = [_vprev32(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
+    return [k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
+                 k.fm(fy, k.fa(k.fm(gx, v[2][c]), k.fm(fx, v[3][c])))) for c in range(2)]
+
+
+def _geometry32(k, s, px, py, X, Y, vAc, scale):
+    early = va_bilinear() and not getattr(k, 'ay', False)
+    if early:
+        vA = _va_pixel32(k, s, px, py, scale)
+    vx, vy = _vel(k, s, px, py, scale)
+    q1x, q1y = k.fs(X, k.fm(vx, f(.5))), k.fs(Y, k.fm(vy, f(.5)))
+    n1x, n1y = _near(k, q1x, FW), _near(k, q1y, FH)
+    v1x, v1y = _vel(k, s, n1x, n1y, scale)
+    q2x, q2y = k.fs(X, k.fm(v1x, f(.5))), k.fs(Y, k.fm(v1y, f(.5)))
+    n2x, n2y = _near(k, q2x, FW), _near(k, q2y, FH)
+    v2x, v2y = _vel(k, s, n2x, n2y, scale)
+    if va_bilinear() and not early:
+        vA = _va_pixel32(k, s, px, py, scale)
+    else:
+        vA = vA if early else vAc
+    return dict(q1=(q1x, q1y), q2=(q2x, q2y), n1=(n1x, n1y), n2=(n2x, n2y),
+                b1=(k.fa(q1x, v1x), k.fa(q1y, v1y)), b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)),
+                a1=(k.fa(X, k.fm(vA[0], f(.5))), k.fa(Y, k.fm(vA[1], f(.5)))))
+
+
+def _stream_batched(k, s, px, py, X, Y, g, sink):
+    """Issue independent colour fetches in parallel bursts, feeding sink() in exact STREAM order (bit-exact)."""
+    from emit import TEXTURES
+    u0 = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))
+    v0 = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+    cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), u0, v0)
+    if getattr(k, 'ay', False):
+        # pc-lite Y+CoCg: 2 samples per A candidate, so use 3+4+3 bursts to stay <=64 VGPRs
+        for n, c in (('WB1', _rgb(k, 'b', *g['q1'])), ('WB2', _rgb(k, 'b', *g['q2'])), ('WAB2', _rgb(k, 'a', *g['b2']))):
+            sink(n, c)
+        for n, c in (('WAB1', _rgb(k, 'a', *g['b1'])), ('WA1', _rgb(k, 'a', *g['a1'])),
+                     ('A0', _rgb_at(k, 'a', px, py)), ('B0', _rgb_at(k, 'b', px, py))):
+            sink(n, c)
+        c_sa = _rgb_uv(k, 'a', k.fa(k.fm(k.channel(cf, 0), f(4 / FW)), u0), k.fa(k.fm(k.channel(cf, 1), f(4 / FH)), v0))
+        c_sb = _rgb_uv(k, 'b', k.fa(k.fm(k.channel(cf, 0), f(-4 / FW)), u0), k.fa(k.fm(k.channel(cf, 1), f(-4 / FH)), v0))
+        c_saa = _rgb_uv(k, 'a', k.fa(k.fm(k.channel(cf, 2), f(-4 / FW)), u0), k.fa(k.fm(k.channel(cf, 3), f(-4 / FH)), v0))
+        for n, c in (('SA', c_sa), ('SB', c_sb), ('SAA', c_saa)):
+            sink(n, c)
+        return
+    # RGBA8: two 5-fetch bursts (WB1..WA1 + cf in flight, then A0..SAA in flight)
+    c_wb1 = _rgb(k, 'b', *g['q1'])
+    c_wb2 = _rgb(k, 'b', *g['q2'])
+    c_wab2 = _rgb(k, 'a', *g['b2'])
+    c_wab1 = _rgb(k, 'a', *g['b1'])
+    c_wa1 = _rgb(k, 'a', *g['a1'])
+    for n, c in (('WB1', c_wb1), ('WB2', c_wb2), ('WAB2', c_wab2), ('WAB1', c_wab1), ('WA1', c_wa1)):
+        sink(n, c)
+    c_a0 = _rgb_at(k, 'a', px, py)
+    c_b0 = _rgb_at(k, 'b', px, py)
+    c_sa = _rgb_uv(k, 'a', k.fa(k.fm(k.channel(cf, 0), f(4 / FW)), u0), k.fa(k.fm(k.channel(cf, 1), f(4 / FH)), v0))
+    c_sb = _rgb_uv(k, 'b', k.fa(k.fm(k.channel(cf, 0), f(-4 / FW)), u0), k.fa(k.fm(k.channel(cf, 1), f(-4 / FH)), v0))
+    c_saa = _rgb_uv(k, 'a', k.fa(k.fm(k.channel(cf, 2), f(-4 / FW)), u0), k.fa(k.fm(k.channel(cf, 3), f(-4 / FH)), v0))
+    for n, c in (('A0', c_a0), ('B0', c_b0), ('SA', c_sa), ('SB', c_sb), ('SAA', c_saa)):
+        sink(n, c)
+
+
+def _pc_feat_opt(k, s, geom1=False, batch=False, wg4=False):
+    """Optimized pc_feat variants (bit-exact against baseline pc_feat). All three options compose cleanly."""
+    cb = va_bilinear()
+    ZF = zfeat()
+    assert cb and ZF, 'optimized pc_feat requires vq2z (cb + zfeat)'
+    W = weights()
+    scale = _setup(k, s, vel=True)
+    wg = 256 if wg4 else 64
+    k.wg_size = wg
+    ncells = wg // 4
+    if wg4:
+        # 256 threads = 4 waves = 64 cells (32x2 cells = 128x8 px), 15x135 = 2025 WGs exact
+        k.gx, k.gy = 2025, 1
+        reset = k.read('reset_flag', 0)
+        k.e(f'  br i1 {k.compare("oeq", reset, f(0), "float")},label %work,label %exit')
+        k.e('work:')
+        stx, sty = k.op('urem', '%gx', 15), k.op('udiv', '%gx', 15)
+        wid = k.op('lshr', '%tid', 6)
+        lane = k.op('and', '%tid', 63)
+        wx, wy = k.op('and', wid, 1), k.op('lshr', wid, 1)
+        c = k.op('or', k.op('and', lane, 7), k.op('shl', k.op('lshr', lane, 5), 3))
+        r = k.op('and', k.op('lshr', lane, 3), 3)
+        cx = k.op('add', k.op('add', k.op('shl', stx, 5), k.op('shl', wx, 4)), c)
+        cy = k.op('add', k.op('shl', sty, 1), wy)
+        px0 = k.op('shl', cx, 2)
+        py = k.op('add', k.op('shl', cy, 2), r)
+        i = k.op('add', k.op('mul', cy, QW), cx)
+        lead = k.compare('eq', k.op('and', lane, 24), 0)
+        slot = k.op('add', k.op('shl', wid, 4), c)
+    else:
+        px0, py, i = _tile(k, s, swz=True)
+        cx, cy = k.op('lshr', px0, 2), k.op('lshr', py, 2)
+        lane = '%tid'
+        lead = k.compare('eq', k.op('and', lane, 24), 0)
+        slot = k.op('or', k.op('and', lane, 7), k.op('shl', k.op('lshr', lane, 5), 3))
+
+    Y = k.cf(py)
+    cs = _vdesc(k, s, 'cellstat')
+    nd = _vdesc(k, s, 'nbr')
+    D = ('WB2', 'WAB1', 'WAB2', 'WA1', 'A0', 'B0', 'SA', 'SB', 'SAA')
+    P = {'WAB2': ('WB2', 0), 'WA1': ('WAB1', 1), 'B0': ('A0', 2), 'SB': ('SA', 3), 'SAA': ('SB', 4)}
+    npx = 2
+    NS = 31
+
+    def pix(it):
+        ix = k.op('add', k.op('and', py, 1), k.op('shl', it, 1))
+        return ix, k.op('add', px0, ix)
+
+    def lds_st_i32(off, val):
+        k.lds_store(off, k.cast('bitcast', val, 'i32', 'float'))
+
+    def lds_ld_i32(off):
+        return k.cast('bitcast', k.lds_load(off), 'float', 'i32')
+
+    def pack_coords(it, g):
+        def cell_of(q):
+            ix, iy = _near(k, q[0], FW), _near(k, q[1], FH)
+            return k.op('add', k.op('mul', k.op('lshr', iy, 2), QW), k.op('lshr', ix, 2))
+        w0 = k.op('or', g['n1'][0], k.op('shl', g['n1'][1], 16))
+        w1 = k.op('or', g['n2'][0], k.op('shl', g['n2'][1], 16))
+        cb1, cb2, ca1 = cell_of(g['b1']), cell_of(g['b2']), cell_of(g['a1'])
+        w2 = k.op('or', cb1, k.op('shl', cb2, 17))
+        w3 = k.op('or', ca1, k.op('shl', k.op('lshr', cb2, 15), 17))
+        pbase = k.op('add', '%tid', k.op('mul', it, 4 * wg))
+        for j, w in enumerate((w0, w1, w2, w3)):
+            lds_st_i32(k.op('add', pbase, j * wg), w)
+
+    def load_depths(it):
+        pbase = k.op('add', '%tid', k.op('mul', it, 4 * wg))
+        w0, w1, w2, w3 = [lds_ld_i32(k.op('add', pbase, j * wg)) for j in range(4)]
+        n1x, n1y = k.op('and', w0, 0xffff), k.op('lshr', w0, 16)
+        n2x, n2y = k.op('and', w1, 0xffff), k.op('lshr', w1, 16)
+        cb1 = k.op('and', w2, 0x1ffff)
+        cb2 = k.op('or', k.op('lshr', w2, 17), k.op('shl', k.op('lshr', w3, 17), 15))
+        ca1 = k.op('and', w3, 0x1ffff)
+        return (_lz(k, _zfull(k, s, n1x, n1y)), _lz(k, _zfull(k, s, n2x, n2y)),
+                _lz(k, k.read('depth_a', cb1)), _lz(k, k.read('depth_a', cb2)), _lz(k, k.read('depth_a', ca1)))
+
+    def body_c(it, a):
+        _, px = pix(it)
+        X = k.cf(px)
+        g = _geometry32(k, s, px, py, X, Y, None, scale)
+        if geom1:
+            pack_coords(it, g)
+        out = list(a)
+        held = {}
+
+        def sink(n, c):
+            if n == 'WB1':
+                held['WB1'] = c
+                for j in range(3):
+                    out[j] = k.fa(a[j], c[j])
+                return
+            j = D.index(n)
+            out[3 + j] = k.fa(a[3 + j], _mad3(k, c, held['WB1']))
+            if n in P:
+                o, pj = P[n]
+                out[12 + pj] = k.fa(a[12 + pj], _mad3(k, held.pop(o), c))
+            if n in ('WB2', 'WAB1', 'A0', 'SA', 'SB'):
+                held[n] = c
+        if batch:
+            _stream_batched(k, s, px, py, X, Y, g, sink)
+        else:
+            stream(k, s, px, py, X, Y, g, sink)
+        return out
+
+    k.lds = True
+    coord_floats = (8 * wg) if geom1 else 0
+    c_sum_base = coord_floats
+    z_sum_base = coord_floats + ncells * 17
+    n_park = NS if wg4 else 17
+    trash_base = coord_floats + ncells * n_park
+    k.lds_floats = trash_base + ncells
+
+    def park_uncond(vals, base_off):
+        # Unconditional stores (leaders -> base_off + slot + j*ncells, non-leaders -> trash_base + slot) prevent
+        # LLVM from sinking swizzle additions into a branch and blowing VGPRs past 64.
+        b0 = k.sel(lead, k.op('add', slot, base_off), k.op('add', slot, trash_base), 'i32')
+        step = k.sel(lead, str(ncells), '0', 'i32')
+        for j, v in enumerate(_swz_reduce(k, vals, ['add'] * len(vals))):
+            off = b0 if j == 0 else k.op('add', b0, k.op('mul', step, j))
+            k.lds_store(off, v)
+
+    park_uncond(k.accumulate('pxc', npx, [f(0)] * 17, body_c), c_sum_base)
+
+    # Late hbits: load the 6 cellstat hole flags AFTER pxc (frees 6 VGPRs during pxc)
+    iy = k.op('and', py, 3)
+    ty_ = k.fa(k.fm(k.cf(iy), f(.25)), f(.625))
+    oy = k.op('sub', k.cast('fptosi', k.fn('floor', ty_), 'float', 'i32'), 1)
+    fy = k.fs(ty_, k.fn('floor', ty_))
+    hbits = '0'
+    for dy in (0, 1):
+        for dx in (-1, 0, 1):
+            n = _cell(k, cx, k.op('add', cy, oy), dx, dy)
+            wi = k.cast('fptosi', _ldf(k, cs, k.op('add', k.op('shl', n, 4), 12)), 'float', 'i32')
+            hbits = k.op('or', hbits, k.op('shl', wi, 2 * (3 * dy + dx + 1)))
+
+    def hole_up(ix, bit):
+        tx = k.fa(k.fm(k.cf(ix), f(.25)), f(.625))
+        c0 = k.cast('fptosi', k.fn('floor', tx), 'float', 'i32')
+        fx = k.fs(tx, k.cf(c0))
+
+        def h(dx, dy):
+            sh = k.op('add', k.op('shl', k.op('add', k.op('add', k.op('mul', dy, 3), c0), dx), 1), bit)
+            return k.cf(k.op('and', k.op('lshr', hbits, sh), 1))
+        return _q8h(k, k.lerp(k.lerp(h(0, 0), h(1, 0), fx), k.lerp(h(0, 1), h(1, 1), fx), fy))
+
+    zN = _ldh(k, nd, k.op('add', k.op('shl', i, 3), 6))
+
+    def body_z(it, a):
+        ix, px = pix(it)
+        if geom1:
+            zq1, zq2, zab1, zab2, zaa1 = load_depths(it)
+        else:
+            X = k.cf(px)
+            g = _geometry32(k, s, px, py, X, Y, None, scale)
+            zq1, zq2, zab1, zab2, zaa1 = depths(k, s, g)
+
+        def zrel(p_, q_):
+            return k.clampf(k.fm(k.fs(p_, q_), f(.5)), -2, 2)
+        out = [k.fa(a[0], hole_up(ix, 0)), k.fa(a[1], hole_up(ix, 1))]
+        for j, (p_, q_) in enumerate(((zq1, zab1), (zq2, zab2), (zq1, zaa1), (zq1, zq2))):
+            out.append(k.fa(a[2 + j], zrel(p_, q_)))
+        for j, zz in enumerate((zq1, zab1, zaa1)):
+            out.append(k.fa(a[6 + j], k.sel(k.compare('olt', zz, f(-29), 'float'), f(1), f(0))))
+        for j, zz in enumerate((zq1, zq2, zab1, zab2, zaa1)):
+            out.append(k.fa(a[9 + j], zrel(zz, zN)))
+        return out
+
+    z_raw = k.accumulate('pxz', npx, [f(0)] * 14, body_z)
+    if wg4:
+        park_uncond(z_raw, z_sum_base)
+        k.barrier()
+        k.e(f'  br i1 {k.compare("ult", "%tid", ncells)},label %red_lead,label %exit')
+        k.e('red_lead:')
+        S = ([k.lds_load(k.op('add', '%tid', c_sum_base + ncells * j)) for j in range(17)] +
+             [k.lds_load(k.op('add', '%tid', z_sum_base + ncells * j)) for j in range(14)])
+        wid_l = k.op('lshr', '%tid', 4)
+        c_l = k.op('and', '%tid', 15)
+        wx_l, wy_l = k.op('and', wid_l, 1), k.op('lshr', wid_l, 1)
+        cx_l = k.op('add', k.op('add', k.op('shl', stx, 5), k.op('shl', wx_l, 4)), c_l)
+        cy_l = k.op('add', k.op('shl', sty, 1), wy_l)
+        i_l = k.op('add', k.op('mul', cy_l, QW), cx_l)
+        zN_l = _ldh(k, nd, k.op('add', k.op('shl', i_l, 3), 6))
+    else:
+        z_red = _swz_reduce(k, z_raw, ['add'] * 14)
+        k.e(f'  br i1 {lead},label %red_lead,label %exit')
+        k.e('red_lead:')
+        S = [k.lds_load(k.op('add', slot, c_sum_base + 16 * j)) for j in range(17)] + z_red
+        i_l = i
+        zN_l = zN
+
+    w0, b0 = W['l0.weight'], W['l0.bias']
+    acc = [lit(b0[o]) for o in range(NC)]
+    DUP = {11: 9, 12: 10, 18: 17, 21: 20}
+
+    def fold(j, v):
+        if j in DUP:
+            return
+        for o in range(NC):
+            w = float(w0[o][j][0][0]) + sum(float(w0[o][d][0][0]) for d, t in DUP.items() if t == j)
+            acc[o] = k.fa(acc[o], k.fm(v, lit(w)))
+    q16 = lambda v: k.fm(v, f(1 / 8))       # noqa: E731
+    q4 = lambda v: k.fm(v, f(.5))           # noqa: E731
+    for j in range(3):
+        fold(j, k.fs(q16(S[j]), f(.5)))
+    d9 = [q4(S[3 + j]) for j in range(9)]
+    for j, v in enumerate(d9[:8] + [d9[6], d9[7], d9[8]]):
+        fold(3 + j, v)
+    p5 = [q4(S[12 + j]) for j in range(5)]
+    for j, v in enumerate(p5[:4] + [p5[3], p5[4]]):
+        fold(14 + j, v)
+    hB, hA = q16(S[17]), q16(S[18])
+    for j, v in enumerate((hB, hB, hA)):
+        fold(20 + j, v)
+    vbx = _ldf(k, cs, k.op('shl', i_l, 4))
+    vby = _ldf(k, cs, k.op('add', k.op('shl', i_l, 4), 4))
+    nb = [_ldh(k, nd, k.op('add', k.op('shl', i_l, 3), 2 * j)) for j in range(3)]
+    vAc_l = _vprev32(k, s, i_l, scale)
+    cellf = [k.clampf(k.fm(vbx, f(1 / 32)), -4, 4), k.clampf(k.fm(vby, f(1 / 32)), -4, 4),
+             k.clampf(k.fm(vAc_l[0], f(1 / 32)), -4, 4), k.clampf(k.fm(vAc_l[1], f(1 / 32)), -4, 4),
+             k.clampf(k.fm(_norm(k, vbx, vby, vAc_l[0], vAc_l[1]), f(1 / 16)), 0, 4)] + nb
+    cellf += [q16(S[19 + j]) for j in range(4)] + [q16(S[23 + j]) for j in range(3)]
+    for j, v in enumerate(cellf):
+        fold(23 + j, v)
+    assert 23 + len(cellf) == FEATS
+    zc = _ldf(k, cs, k.op('add', k.op('shl', i_l, 4), 8))
+    zac = _lz(k, k.read('depth_a', i_l))
+    zf = [q16(S[26 + j]) for j in range(5)] + [k.clampf(k.fm(k.fs(zz, zN_l), f(.5)), -2, 2) for zz in (zc, zac)]
+    for j, v in enumerate(zf):
+        fold(FEATS + j, v)
+    for o in range(NC):
+        act_st(k, s, 'h0', o, i_l, _relu(k, acc[o]))
 
 
 def pc_feat(k, s):
@@ -767,6 +1090,9 @@ def pc_feat(k, s):
     flags 2, zrel 4, sky 3; vq2z + 5: zrel of zBq1, zBq2, zAb1, zAb2, zAa1 against the cell's zN), summed per cell
     through LDS; the leader lane of each cell adds the cell features (vq2z + zrel(cell max lz(zB), zN), zrel(lz(zAn),
     zN)) and runs l0 (qfeat2 order, then vq.zfeat_cb order), relu -> h0"""
+    if any(PCFEAT_OPTS.values()):
+        _pc_feat_opt(k, s, **PCFEAT_OPTS)
+        return
     W = weights()
     scale = _setup(k, s, vel=True)
     px0, py, i = _tile(k, s, swz=True)
