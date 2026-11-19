@@ -121,6 +121,8 @@ typedef struct VcfgUpdateOps {
     // Optional UI progress callback (stage: 0=manifest, 1=download, 2=verify, 3=switch).
     VcfgUpdProgressCb on_progress;
     void *progress_ud;
+    // Optional HTTP timeout override in seconds for host tests (0 = production default 10s/120s).
+    int http_timeout_override_sec;
 } VcfgUpdateOps;
 
 typedef struct {
@@ -177,6 +179,25 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
 // Reset active self-updated state when user manually reinstalls PKG plugins (Cross on 04 PLUGIN).
 // Preserves never_check and bad_seqs.
 void vcfg_update_on_pkg_reinstall(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops);
+
+// Incremental HTTP/1.1 response parser used by vcfg_update_http_get_builtin()
+// (exposed so host tests and ASan/UBSan fuzzers exercise the exact production parser).
+typedef struct {
+    char               hbuf[4096];
+    size_t             hlen;
+    int                got_hdr;
+    int                has_cl;
+    uint64_t           content_length;
+    size_t             max_bytes;
+    size_t             body_got;
+    VcfgUpdHttpWriteCb write_cb;
+    void              *write_ud;
+} VcfgHttpParser;
+
+void vcfg_update_http_parser_init(VcfgHttpParser *p, size_t max_bytes,
+                                  VcfgUpdHttpWriteCb write_cb, void *write_ud);
+int  vcfg_update_http_parser_feed(VcfgHttpParser *p, const uint8_t *data, size_t len);
+int  vcfg_update_http_parser_finish(const VcfgHttpParser *p);
 
 // Built-in privacy-strict HTTP/1.1 GET (exposed so host tests can exercise the real wire client).
 int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const char *path,

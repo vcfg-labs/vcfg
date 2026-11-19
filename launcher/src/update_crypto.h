@@ -26,6 +26,11 @@ int vcfg_ed25519_key_is_zero(const uint8_t pk[32]);
 // Returns 1 if the real Monocypher Ed25519 backend is compiled in, 0 otherwise.
 int vcfg_ed25519_is_available(void);
 
+// Returns 1 ONLY if the real Ed25519 backend is compiled in AND at least one key slot is non-zero.
+// Startup/release gate: refuses to enable the update feature when keys are unconfigured (all-zero)
+// or when Monocypher is absent.
+int vcfg_update_keys_configured(const uint8_t pk_primary[32], const uint8_t pk_next[32]);
+
 // Single verification entry point for detached RFC 8032 Ed25519 signatures.
 // Returns VCFG_SIG_OK (0) ONLY on a verified signature; negative VCFG_SIG_* otherwise.
 int vcfg_ed25519_verify(const uint8_t sig[64], const uint8_t pk[32],

@@ -1,7 +1,7 @@
 // Ed25519 signature verification wrapper (fails closed until Monocypher v4.0.2 is dropped in).
 #include "update_crypto.h"
 
-#if defined(__has_include)
+#if !defined(VCFG_FORCE_NO_CRYPTO) && defined(__has_include)
 #  if __has_include("../third_party/monocypher-ed25519.h")
 #    define VCFG_HAVE_MONOCYPHER_ED25519 1
 #    include "../third_party/monocypher-ed25519.h"
@@ -23,6 +23,13 @@ int vcfg_ed25519_is_available(void)
 #else
     return 0;
 #endif
+}
+
+int vcfg_update_keys_configured(const uint8_t pk_primary[32], const uint8_t pk_next[32])
+{
+    if (!vcfg_ed25519_is_available()) return 0;
+    if (vcfg_ed25519_key_is_zero(pk_primary) && vcfg_ed25519_key_is_zero(pk_next)) return 0;
+    return 1;
 }
 
 int vcfg_ed25519_verify(const uint8_t sig[64], const uint8_t pk[32],

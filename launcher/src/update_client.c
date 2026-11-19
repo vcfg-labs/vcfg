@@ -11,6 +11,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +79,32 @@ static int upd_write_limit(const VcfgUpdateOps *ops, const char *path, size_t nb
 static void upd_progress(const VcfgUpdateOps *ops, int stage, size_t done, size_t total)
 {
     if (ops && ops->on_progress) ops->on_progress(ops->progress_ud, stage, done, total);
+}
+
+static int upd_path_join2(char *dst, size_t cap, const char *dir, const char *name)
+{
+    if (!dst || cap == 0 || !dir || !name) return -1;
+    int n = snprintf(dst, cap, "%s/%s", dir, name);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int upd_path_join3(char *dst, size_t cap, const char *dir, const char *name, const char *suffix)
+{
+    if (!dst || cap == 0 || !dir || !name || !suffix) return -1;
+    int n = snprintf(dst, cap, "%s/%s%s", dir, name, suffix);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int upd_buf_append(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
+{
+    if (!buf || !pos || *pos >= cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *pos) return -1;
+    *pos += (size_t)n;
+    return 0;
 }
 
 static int upd_file_exists(const char *path)
@@ -171,7 +198,7 @@ static int upd_write_atomic(const VcfgUpdateOps *ops, const char *path, const vo
         return (e == ENOSPC) ? VCFG_UPD_ERR_DISK_FULL : VCFG_UPD_ERR_FS;
     }
     size_t rn = 0;
-    unsigned char *rb = upd_read_all(tmp, len + 1, &rn);
+    unsigned char *rb = upd_read_all(tmp, len, &rn);
     int same = (rb != NULL && rn == len && (len == 0 || memcmp(rb, data, len) == 0));
     free(rb);
     if (!same) {
@@ -234,6 +261,8 @@ static int upd_file_matches_spec(const char *path, const VcfgUpdFileSpec *spec, 
 
 static int upd_copy_file(const VcfgUpdateOps *ops, const char *src, const char *dst, uint64_t expected_size)
 {
+    if (expected_size < VCFG_UPD_MIN_BLOB || expected_size > VCFG_UPD_MAX_BLOB)
+        return VCFG_UPD_ERR_TOO_LARGE;
     if (upd_write_limit(ops, dst, (size_t)expected_size)) return VCFG_UPD_ERR_DISK_FULL;
     FILE *in = fopen(src, "rb");
     if (!in) return VCFG_UPD_ERR_FS;
@@ -249,6 +278,10 @@ static int upd_copy_file(const VcfgUpdateOps *ops, const char *src, const char *
     for (;;) {
         size_t nr = fread(buf, 1, sizeof(buf), in);
         if (nr > 0) {
+            if ((uint64_t)nr > expected_size - copied) {
+                rc = VCFG_UPD_ERR_TOO_LARGE;
+                break;
+            }
             if (fwrite(buf, 1, nr, out) != nr) {
                 rc = (errno == ENOSPC) ? VCFG_UPD_ERR_DISK_FULL : VCFG_UPD_ERR_FS;
                 break;
@@ -317,7 +350,7 @@ static int j_expect(JsonCur *c, char ch)
 
 static int j_put_utf8(char *out, size_t cap, size_t *on, uint32_t cp)
 {
-    if (cp == 0 || cp < 0x20) return -1; // forbid control chars in manifest strings
+    if (cp == 0 || cp < 0x20 || (cp >= 0xD800u && cp <= 0xDFFFu)) return -1; // forbid control chars & UTF-16 surrogates
     if (cp < 0x80) {
         if (*on + 1 >= cap) return -1;
         out[(*on)++] = (char)cp;
@@ -338,6 +371,7 @@ static int j_put_utf8(char *out, size_t cap, size_t *on, uint32_t cp)
 
 static int j_string(JsonCur *c, char *out, size_t cap)
 {
+    if (!out || cap == 0) return -1;
     j_ws(c);
     if (c->pos >= c->len || c->s[c->pos] != '"') return -1;
     c->pos++;
@@ -394,6 +428,21 @@ static int j_u64(JsonCur *c, uint64_t *out)
     return 0;
 }
 
+#define J_MAX_OBJ_KEYS 32
+
+static int j_record_key(char seen[J_MAX_OBJ_KEYS][64], int *n_seen, const char *key)
+{
+    for (int i = 0; i < *n_seen; i++) {
+        if (strcmp(seen[i], key) == 0) return -1; // duplicate key forbidden
+    }
+    if (*n_seen >= J_MAX_OBJ_KEYS) return -1;
+    size_t kl = strlen(key);
+    if (kl >= 64) return -1;
+    memcpy(seen[*n_seen], key, kl + 1);
+    (*n_seen)++;
+    return 0;
+}
+
 static int j_skip_value(JsonCur *c, int depth);
 static int j_skip_value(JsonCur *c, int depth)
 {
@@ -409,9 +458,12 @@ static int j_skip_value(JsonCur *c, int depth)
         c->pos++;
         j_ws(c);
         if (c->pos < c->len && c->s[c->pos] == '}') { c->pos++; return 0; }
+        char seen[J_MAX_OBJ_KEYS][64];
+        int n_seen = 0;
         for (;;) {
             char k[64];
-            if (j_string(c, k, sizeof(k)) != 0 || j_expect(c, ':') != 0 || j_skip_value(c, depth + 1) != 0)
+            if (j_string(c, k, sizeof(k)) != 0 || j_record_key(seen, &n_seen, k) != 0 ||
+                j_expect(c, ':') != 0 || j_skip_value(c, depth + 1) != 0)
                 return -1;
             j_ws(c);
             if (c->pos < c->len && c->s[c->pos] == ',') { c->pos++; continue; }
@@ -445,9 +497,13 @@ static int j_parse_file_obj(JsonCur *c, VcfgUpdFileSpec *out)
     memset(out, 0, sizeof(*out));
     if (j_expect(c, '{') != 0) return -1;
     int got_name = 0, got_size = 0, got_sha = 0;
+    char seen[J_MAX_OBJ_KEYS][64];
+    int n_seen = 0;
     for (;;) {
         char key[32];
-        if (j_string(c, key, sizeof(key)) != 0 || j_expect(c, ':') != 0) return -1;
+        if (j_string(c, key, sizeof(key)) != 0 || j_record_key(seen, &n_seen, key) != 0 ||
+            j_expect(c, ':') != 0)
+            return -1;
         if (strcmp(key, "name") == 0) {
             if (got_name || j_string(c, out->name, sizeof(out->name)) != 0) return -1;
             got_name = 1;
@@ -485,12 +541,16 @@ int vcfg_update_parse_manifest(const uint8_t *json, size_t len, VcfgUpdManifest 
     if (j_expect(&cur, '{') != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
 
     int got_schema = 0, got_channel = 0, got_seq = 0, got_ver = 0, got_min_bld = 0, got_files = 0;
+    int got_cl_en = 0, got_cl_ru = 0;
     int seen_file[VCFG_UPD_NFILES] = { 0, 0, 0 };
     char schema[32] = "";
+    char seen[J_MAX_OBJ_KEYS][64];
+    int n_seen = 0;
 
     for (;;) {
         char key[32];
-        if (j_string(&cur, key, sizeof(key)) != 0 || j_expect(&cur, ':') != 0)
+        if (j_string(&cur, key, sizeof(key)) != 0 || j_record_key(seen, &n_seen, key) != 0 ||
+            j_expect(&cur, ':') != 0)
             return VCFG_UPD_ERR_BAD_MANIFEST;
         if (strcmp(key, "schema") == 0) {
             if (got_schema || j_string(&cur, schema, sizeof(schema)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
@@ -508,9 +568,11 @@ int vcfg_update_parse_manifest(const uint8_t *json, size_t len, VcfgUpdManifest 
             if (got_min_bld || j_u64(&cur, &out->min_launcher_build) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
             got_min_bld = 1;
         } else if (strcmp(key, "changelog_en") == 0 || strcmp(key, "changelog") == 0) {
-            if (j_string(&cur, out->changelog_en, sizeof(out->changelog_en)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+            if (got_cl_en || j_string(&cur, out->changelog_en, sizeof(out->changelog_en)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+            got_cl_en = 1;
         } else if (strcmp(key, "changelog_ru") == 0) {
-            if (j_string(&cur, out->changelog_ru, sizeof(out->changelog_ru)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+            if (got_cl_ru || j_string(&cur, out->changelog_ru, sizeof(out->changelog_ru)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+            got_cl_ru = 1;
         } else if (strcmp(key, "files") == 0) {
             if (got_files || j_expect(&cur, '[') != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
             int cnt = 0;
@@ -598,8 +660,9 @@ static uint64_t kv_u64(const char *txt, const char *key, uint64_t def)
     const char *v = kv_find(txt, key);
     if (!v || *v < '0' || *v > '9') return def;
     char *end = NULL;
+    errno = 0;
     unsigned long long r = strtoull(v, &end, 10);
-    return (end != v) ? (uint64_t)r : def;
+    return (end != v && errno == 0) ? (uint64_t)r : def;
 }
 
 static int kv_filespec(const char *txt, const char *key, const char *fname, VcfgUpdFileSpec *out)
@@ -612,8 +675,9 @@ static int kv_filespec(const char *txt, const char *key, const char *fname, Vcfg
     if (!col || col == val) return 0;
     *col = 0;
     char *end = NULL;
+    errno = 0;
     unsigned long long sz = strtoull(val, &end, 10);
-    if (end == val || *end != 0 || sz < VCFG_UPD_MIN_BLOB || sz > VCFG_UPD_MAX_BLOB) return 0;
+    if (end == val || *end != 0 || errno != 0 || sz < VCFG_UPD_MIN_BLOB || sz > VCFG_UPD_MAX_BLOB) return 0;
     const char *hx = col + 1;
     if (strlen(hx) != 64 || vcfg_hex_to_bytes(hx, 64, out->sha256, 32) != 0) return 0;
     out->size = (uint64_t)sz;
@@ -646,7 +710,7 @@ int vcfg_update_load_state(const char *cfg_dir, VcfgUpdState *st)
 {
     memset(st, 0, sizeof(*st));
     char p[256];
-    snprintf(p, sizeof(p), "%s/" UPD_STATE_FILE, cfg_dir);
+    if (upd_path_join2(p, sizeof(p), cfg_dir, UPD_STATE_FILE) != 0) return 0;
     size_t n = 0;
     unsigned char *raw = upd_read_all(p, 16384, &n);
     if (!raw) return 0;
@@ -663,9 +727,10 @@ int vcfg_update_load_state(const char *cfg_dir, VcfgUpdState *st)
             while (*q == ',' || *q == ' ') q++;
             if (!*q) break;
             char *end = NULL;
+            errno = 0;
             unsigned long long v = strtoull(q, &end, 10);
             if (end == q) break;
-            if (v > 0) vcfg_update_add_bad_seq(st, (uint64_t)v);
+            if (errno == 0 && v > 0) vcfg_update_add_bad_seq(st, (uint64_t)v);
             q = end;
         }
     }
@@ -682,27 +747,30 @@ int vcfg_update_save_state(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops, c
 {
     char buf[2048];
     size_t pos = 0;
-    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
-                            "installed_seq=%llu\ninstalled_ver=%s\nfor_build=%llu\nnever_check=%d\nbad_seqs=",
-                            (unsigned long long)st->installed_seq,
-                            st->installed_ver,
-                            (unsigned long long)st->for_build,
-                            st->never_check ? 1 : 0);
-    for (int i = 0; i < st->n_bad_seqs && i < VCFG_UPD_MAX_BAD_SEQS && pos + 24 < sizeof(buf); i++) {
-        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%s%llu",
-                                i ? "," : "", (unsigned long long)st->bad_seqs[i]);
+    if (upd_buf_append(buf, sizeof(buf), &pos,
+                       "installed_seq=%llu\ninstalled_ver=%s\nfor_build=%llu\nnever_check=%d\nbad_seqs=",
+                       (unsigned long long)st->installed_seq,
+                       st->installed_ver,
+                       (unsigned long long)st->for_build,
+                       st->never_check ? 1 : 0) != 0)
+        return VCFG_UPD_ERR_FS;
+    for (int i = 0; i < st->n_bad_seqs && i < VCFG_UPD_MAX_BAD_SEQS; i++) {
+        if (upd_buf_append(buf, sizeof(buf), &pos, "%s%llu",
+                           i ? "," : "", (unsigned long long)st->bad_seqs[i]) != 0)
+            return VCFG_UPD_ERR_FS;
     }
-    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+    if (upd_buf_append(buf, sizeof(buf), &pos, "\n") != 0) return VCFG_UPD_ERR_FS;
     if (st->has_hashes && st->installed_seq > 0) {
-        for (int i = 0; i < VCFG_UPD_NFILES && pos + 128 < sizeof(buf); i++) {
-            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%s=%llu:%s\n",
-                                    k_vcfg_upd_files[i],
-                                    (unsigned long long)st->live[i].size,
-                                    st->live[i].sha256_hex);
+        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+            if (upd_buf_append(buf, sizeof(buf), &pos, "%s=%llu:%s\n",
+                               k_vcfg_upd_files[i],
+                               (unsigned long long)st->live[i].size,
+                               st->live[i].sha256_hex) != 0)
+                return VCFG_UPD_ERR_FS;
         }
     }
     char p[256];
-    snprintf(p, sizeof(p), "%s/" UPD_STATE_FILE, env->cfg_dir);
+    if (upd_path_join2(p, sizeof(p), env->cfg_dir, UPD_STATE_FILE) != 0) return VCFG_UPD_ERR_FS;
     return upd_write_atomic(ops, p, buf, pos);
 }
 
@@ -740,30 +808,33 @@ static int upd_write_txn(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops, con
 {
     char buf[2048];
     size_t pos = 0;
-    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
-                            "phase=%s\nnew_seq=%llu\nnew_ver=%s\nprev_seq=%llu\nprev_ver=%s\n"
-                            "for_build=%llu\nbad_seq=%llu\n",
-                            tx->phase,
-                            (unsigned long long)tx->new_seq, tx->new_ver,
-                            (unsigned long long)tx->prev_seq, tx->prev_ver,
-                            (unsigned long long)tx->for_build,
-                            (unsigned long long)tx->bad_seq);
+    if (upd_buf_append(buf, sizeof(buf), &pos,
+                       "phase=%s\nnew_seq=%llu\nnew_ver=%s\nprev_seq=%llu\nprev_ver=%s\n"
+                       "for_build=%llu\nbad_seq=%llu\n",
+                       tx->phase,
+                       (unsigned long long)tx->new_seq, tx->new_ver,
+                       (unsigned long long)tx->prev_seq, tx->prev_ver,
+                       (unsigned long long)tx->for_build,
+                       (unsigned long long)tx->bad_seq) != 0)
+        return VCFG_UPD_ERR_FS;
     if (tx->has_next) {
-        for (int i = 0; i < VCFG_UPD_NFILES && pos + 128 < sizeof(buf); i++) {
-            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "new_%s=%llu:%s\n",
-                                    k_vcfg_upd_files[i],
-                                    (unsigned long long)tx->next[i].size, tx->next[i].sha256_hex);
+        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+            if (upd_buf_append(buf, sizeof(buf), &pos, "new_%s=%llu:%s\n",
+                               k_vcfg_upd_files[i],
+                               (unsigned long long)tx->next[i].size, tx->next[i].sha256_hex) != 0)
+                return VCFG_UPD_ERR_FS;
         }
     }
     if (tx->has_prev) {
-        for (int i = 0; i < VCFG_UPD_NFILES && pos + 128 < sizeof(buf); i++) {
-            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "prev_%s=%llu:%s\n",
-                                    k_vcfg_upd_files[i],
-                                    (unsigned long long)tx->prev[i].size, tx->prev[i].sha256_hex);
+        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+            if (upd_buf_append(buf, sizeof(buf), &pos, "prev_%s=%llu:%s\n",
+                               k_vcfg_upd_files[i],
+                               (unsigned long long)tx->prev[i].size, tx->prev[i].sha256_hex) != 0)
+                return VCFG_UPD_ERR_FS;
         }
     }
     char p[256];
-    snprintf(p, sizeof(p), "%s/" UPD_TXN_FILE, env->cfg_dir);
+    if (upd_path_join2(p, sizeof(p), env->cfg_dir, UPD_TXN_FILE) != 0) return VCFG_UPD_ERR_FS;
     return upd_write_atomic(ops, p, buf, pos);
 }
 
@@ -801,25 +872,28 @@ static int upd_write_pending(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
 {
     char buf[2048];
     size_t pos = 0;
-    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
-                            "seq=%llu\nversion=%s\nprev_seq=%llu\nprev_ver=%s\n"
-                            "for_build=%llu\nattempts=%d\nmax_attempts=%d\n",
-                            (unsigned long long)pd->seq, pd->version,
-                            (unsigned long long)pd->prev_seq, pd->prev_ver,
-                            (unsigned long long)pd->for_build,
-                            pd->attempts, pd->max_attempts);
-    for (int i = 0; i < VCFG_UPD_NFILES && pos + 128 < sizeof(buf); i++) {
-        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "prev_%s=%llu:%s\n",
-                                k_vcfg_upd_files[i],
-                                (unsigned long long)pd->prev[i].size, pd->prev[i].sha256_hex);
+    if (upd_buf_append(buf, sizeof(buf), &pos,
+                       "seq=%llu\nversion=%s\nprev_seq=%llu\nprev_ver=%s\n"
+                       "for_build=%llu\nattempts=%d\nmax_attempts=%d\n",
+                       (unsigned long long)pd->seq, pd->version,
+                       (unsigned long long)pd->prev_seq, pd->prev_ver,
+                       (unsigned long long)pd->for_build,
+                       pd->attempts, pd->max_attempts) != 0)
+        return VCFG_UPD_ERR_FS;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (upd_buf_append(buf, sizeof(buf), &pos, "prev_%s=%llu:%s\n",
+                           k_vcfg_upd_files[i],
+                           (unsigned long long)pd->prev[i].size, pd->prev[i].sha256_hex) != 0)
+            return VCFG_UPD_ERR_FS;
     }
-    for (int i = 0; i < VCFG_UPD_NFILES && pos + 128 < sizeof(buf); i++) {
-        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "new_%s=%llu:%s\n",
-                                k_vcfg_upd_files[i],
-                                (unsigned long long)pd->next[i].size, pd->next[i].sha256_hex);
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (upd_buf_append(buf, sizeof(buf), &pos, "new_%s=%llu:%s\n",
+                           k_vcfg_upd_files[i],
+                           (unsigned long long)pd->next[i].size, pd->next[i].sha256_hex) != 0)
+            return VCFG_UPD_ERR_FS;
     }
     char p[256];
-    snprintf(p, sizeof(p), "%s/" UPD_PENDING_FILE, env->cfg_dir);
+    if (upd_path_join2(p, sizeof(p), env->cfg_dir, UPD_PENDING_FILE) != 0) return VCFG_UPD_ERR_FS;
     return upd_write_atomic(ops, p, buf, pos);
 }
 
@@ -1087,7 +1161,7 @@ static void upd_scan_proof_and_crash(const char *cfg_dir, const char *ver, int *
     *out_proof = 0;
 #ifdef _WIN32
     char pat[300];
-    snprintf(pat, sizeof(pat), "%s/*", cfg_dir);
+    if (upd_path_join2(pat, sizeof(pat), cfg_dir, "*") != 0) return;
     struct _finddata_t fd;
     intptr_t h = _findfirst(pat, &fd);
     if (h == -1) return;
@@ -1096,7 +1170,7 @@ static void upd_scan_proof_and_crash(const char *cfg_dir, const char *ver, int *
         if (nm[0] == '.') continue;
         size_t l = strlen(nm);
         char fp[320];
-        snprintf(fp, sizeof(fp), "%s/%s", cfg_dir, nm);
+        if (upd_path_join2(fp, sizeof(fp), cfg_dir, nm) != 0) continue;
         if (strncmp(nm, "crash-CUSA", 10) == 0 && l > 4 && strcmp(nm + l - 4, ".txt") == 0 &&
             strstr(nm, ".prev.") == NULL) {
             if (file_is_crash_for_version(fp, ver)) *out_crash = 1;
@@ -1117,7 +1191,7 @@ static void upd_scan_proof_and_crash(const char *cfg_dir, const char *ver, int *
         if (nm[0] == '.') continue;
         size_t l = strlen(nm);
         char fp[320];
-        snprintf(fp, sizeof(fp), "%s/%s", cfg_dir, nm);
+        if (upd_path_join2(fp, sizeof(fp), cfg_dir, nm) != 0) continue;
         if (strncmp(nm, "crash-CUSA", 10) == 0 && l > 4 && strcmp(nm + l - 4, ".txt") == 0 &&
             strstr(nm, ".prev.") == NULL) {
             if (file_is_crash_for_version(fp, ver)) *out_crash = 1;
@@ -1278,6 +1352,107 @@ static int upd_sock_wouldblock(void)
 }
 #endif
 
+static int upd_http_token_safe(const char *s)
+{
+    if (!s || !s[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7F) return 0;
+    }
+    return 1;
+}
+
+void vcfg_update_http_parser_init(VcfgHttpParser *p, size_t max_bytes,
+                                  VcfgUpdHttpWriteCb write_cb, void *write_ud)
+{
+    memset(p, 0, sizeof(*p));
+    p->max_bytes = max_bytes;
+    p->write_cb = write_cb;
+    p->write_ud = write_ud;
+}
+
+int vcfg_update_http_parser_feed(VcfgHttpParser *p, const uint8_t *data, size_t len)
+{
+    if (!p || (!data && len > 0) || !p->write_cb) return VCFG_UPD_ERR_NET;
+    size_t off = 0;
+    if (!p->got_hdr) {
+        size_t body_off = 0;
+        while (off < len && !p->got_hdr) {
+            if (data[off] == 0) return VCFG_UPD_ERR_HTTP; // forbid NUL byte in HTTP headers
+            if (p->hlen >= sizeof(p->hbuf) - 1) return VCFG_UPD_ERR_HTTP;
+            p->hbuf[p->hlen++] = (char)data[off++];
+            if (p->hlen >= 4 && p->hbuf[p->hlen - 4] == '\r' && p->hbuf[p->hlen - 3] == '\n' &&
+                p->hbuf[p->hlen - 2] == '\r' && p->hbuf[p->hlen - 1] == '\n') {
+                p->got_hdr = 1;
+                body_off = off;
+                p->hbuf[p->hlen] = 0;
+            }
+        }
+        if (!p->got_hdr) return VCFG_UPD_OK;
+
+        // Validate HTTP/1.x 200 status line (rejects 1xx, 201-299, 3xx redirects, 4xx, 5xx)
+        if (!(strncmp(p->hbuf, "HTTP/1.1 200", 12) == 0 || strncmp(p->hbuf, "HTTP/1.0 200", 12) == 0) ||
+            (p->hbuf[12] != ' ' && p->hbuf[12] != '\r')) {
+            return VCFG_UPD_ERR_HTTP;
+        }
+        // Parse headers
+        const char *q = strstr(p->hbuf, "\r\n");
+        while (q) {
+            q += 2;
+            if (q[0] == '\r' && q[1] == '\n') break;
+            const char *e = strstr(q, "\r\n");
+            if (!e) return VCFG_UPD_ERR_HTTP;
+            if (ascii_starts_ci(q, "Transfer-Encoding:")) {
+                // Reject chunked/non-identity transfer encoding for static files
+                return VCFG_UPD_ERR_HTTP;
+            }
+            if (ascii_starts_ci(q, "Content-Encoding:")) {
+                const char *v = q + 17;
+                while (v < e && (*v == ' ' || *v == '\t')) v++;
+                const char *ve = e;
+                while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                if (!((size_t)(ve - v) == 8 && ascii_starts_ci(v, "identity")))
+                    return VCFG_UPD_ERR_HTTP;
+            }
+            if (ascii_starts_ci(q, "Content-Length:")) {
+                if (p->has_cl) return VCFG_UPD_ERR_HTTP; // reject duplicate Content-Length
+                const char *v = q + 15;
+                while (v < e && (*v == ' ' || *v == '\t')) v++;
+                if (v >= e || *v < '0' || *v > '9') return VCFG_UPD_ERR_HTTP;
+                uint64_t cl = 0;
+                while (v < e && *v >= '0' && *v <= '9') {
+                    uint64_t d = (uint64_t)(*v++ - '0');
+                    if (cl > (UINT64_MAX - d) / 10ull) return VCFG_UPD_ERR_TOO_LARGE;
+                    cl = cl * 10ull + d;
+                }
+                while (v < e && (*v == ' ' || *v == '\t')) v++;
+                if (v != e) return VCFG_UPD_ERR_HTTP; // reject trailing non-digit garbage
+                if (cl > (uint64_t)p->max_bytes) return VCFG_UPD_ERR_TOO_LARGE;
+                p->has_cl = 1;
+                p->content_length = cl;
+            }
+            q = e;
+        }
+        off = body_off;
+    }
+    if (p->got_hdr && off < len) {
+        size_t chunk = len - off;
+        if (chunk > p->max_bytes - p->body_got) return VCFG_UPD_ERR_TOO_LARGE;
+        if (p->has_cl && (uint64_t)chunk > p->content_length - (uint64_t)p->body_got)
+            return VCFG_UPD_ERR_TOO_LARGE;
+        int wrc = p->write_cb(p->write_ud, data + off, chunk);
+        if (wrc != 0) return wrc;
+        p->body_got += chunk;
+    }
+    return VCFG_UPD_OK;
+}
+
+int vcfg_update_http_parser_finish(const VcfgHttpParser *p)
+{
+    if (!p || !p->got_hdr) return VCFG_UPD_ERR_NET;
+    if (p->has_cl && (uint64_t)p->body_got != p->content_length) return VCFG_UPD_ERR_TRUNCATED;
+    return VCFG_UPD_OK;
+}
+
 int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const char *path,
                                  size_t max_bytes, int timeout_sec,
                                  VcfgUpdHttpWriteCb write_cb, void *write_ud,
@@ -1285,7 +1460,8 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
 {
     (void)ctx;
     if (out_bytes) *out_bytes = 0;
-    if (!host || !host[0] || !path || path[0] != '/' || !write_cb) return VCFG_UPD_ERR_NET;
+    if (!upd_http_token_safe(host) || !upd_http_token_safe(path) || path[0] != '/' || !write_cb)
+        return VCFG_UPD_ERR_NET;
     if (port <= 0 || port > 65535) port = 80;
     upd_net_init();
 
@@ -1319,6 +1495,9 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
         return VCFG_UPD_ERR_NET;
     }
 
+    uint64_t eff_to_ms = (uint64_t)(timeout_sec > 0 ? timeout_sec : 15) * 1000ull;
+    uint64_t conn_ms = eff_to_ms < 2500ull ? eff_to_ms : 2500ull;
+
     int crc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
     if (crc != 0) {
         if (!upd_sock_wouldblock()) {
@@ -1329,18 +1508,21 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
 #endif
             return VCFG_UPD_ERR_NET;
         }
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(s, &wfds);
-        struct timeval tv = { 2, 500000 };
+        fd_set wfds, efds;
+        FD_ZERO(&wfds); FD_ZERO(&efds);
+        FD_SET(s, &wfds); FD_SET(s, &efds);
+        struct timeval tv;
+        tv.tv_sec = (long)(conn_ms / 1000ull);
+        tv.tv_usec = (long)((conn_ms % 1000ull) * 1000ull);
 #ifdef _WIN32
-        int sr = select(0, NULL, &wfds, NULL, &tv);
+        int sr = select(0, NULL, &wfds, &efds, &tv);
 #else
-        int sr = select(s + 1, NULL, &wfds, NULL, &tv);
+        int sr = select(s + 1, NULL, &wfds, &efds, &tv);
 #endif
         int so_err = 0;
         socklen_t slen = sizeof(so_err);
-        if (sr <= 0 || getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
+        if (sr <= 0 || FD_ISSET(s, &efds) ||
+            getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
 #ifdef _WIN32
             closesocket(s);
 #else
@@ -1371,9 +1553,17 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
         return VCFG_UPD_ERR_NET;
     }
 
-    uint64_t deadline = upd_now_ms() + (uint64_t)(timeout_sec > 0 ? timeout_sec : 15) * 1000ull;
+    uint64_t deadline = upd_now_ms() + eff_to_ms;
     size_t sent = 0;
     while (sent < (size_t)rlen) {
+        if (upd_now_ms() >= deadline) {
+#ifdef _WIN32
+            closesocket(s);
+#else
+            close(s);
+#endif
+            return VCFG_UPD_ERR_NET;
+        }
         int sflags = 0;
 #ifdef MSG_NOSIGNAL
         sflags |= MSG_NOSIGNAL;
@@ -1388,8 +1578,13 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
 #endif
             return VCFG_UPD_ERR_NET;
         }
+        uint64_t now = upd_now_ms();
+        uint64_t rem = (deadline > now) ? (deadline - now) : 0;
+        if (rem > 500ull) rem = 500ull;
         fd_set wfds; FD_ZERO(&wfds); FD_SET(s, &wfds);
-        struct timeval tv = { 0, 500000 };
+        struct timeval tv;
+        tv.tv_sec = (long)(rem / 1000ull);
+        tv.tv_usec = (long)((rem % 1000ull) * 1000ull);
 #ifdef _WIN32
         (void)select(0, NULL, &wfds, NULL, &tv);
 #else
@@ -1397,92 +1592,38 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
 #endif
     }
 
-    // Read headers (up to 4096 bytes) then stream body.
-    char hbuf[4096];
-    size_t hlen = 0;
-    int got_hdr = 0;
-    size_t body_off = 0;
-    int has_cl = 0;
-    uint64_t content_length = 0;
-    size_t body_got = 0;
+    VcfgHttpParser parser;
+    vcfg_update_http_parser_init(&parser, max_bytes, write_cb, write_ud);
     int rc = VCFG_UPD_OK;
     uint8_t rbuf[16384];
 
     for (;;) {
+        if (upd_now_ms() >= deadline) {
+            rc = parser.got_hdr ? VCFG_UPD_ERR_TRUNCATED : VCFG_UPD_ERR_NET;
+            break;
+        }
         int nr = (int)recv(s, (char *)rbuf, (int)sizeof(rbuf), 0);
         if (nr > 0) {
-            size_t off = 0;
-            if (!got_hdr) {
-                while (off < (size_t)nr && !got_hdr) {
-                    if (hlen >= sizeof(hbuf) - 1) { rc = VCFG_UPD_ERR_HTTP; break; }
-                    hbuf[hlen++] = (char)rbuf[off++];
-                    if (hlen >= 4 && hbuf[hlen - 4] == '\r' && hbuf[hlen - 3] == '\n' &&
-                        hbuf[hlen - 2] == '\r' && hbuf[hlen - 1] == '\n') {
-                        got_hdr = 1;
-                        body_off = off;
-                        hbuf[hlen] = 0;
-                    }
-                }
-                if (rc != VCFG_UPD_OK) break;
-                if (!got_hdr) continue;
-
-                // Validate HTTP/1.x 200 status line
-                if (!(strncmp(hbuf, "HTTP/1.1 200", 12) == 0 || strncmp(hbuf, "HTTP/1.0 200", 12) == 0) ||
-                    (hbuf[12] != ' ' && hbuf[12] != '\r')) {
-                    rc = VCFG_UPD_ERR_HTTP;
-                    break;
-                }
-                // Parse headers
-                const char *p = strstr(hbuf, "\r\n");
-                while (p) {
-                    p += 2;
-                    if (p[0] == '\r' && p[1] == '\n') break;
-                    const char *e = strstr(p, "\r\n");
-                    if (!e) break;
-                    if (ascii_starts_ci(p, "Transfer-Encoding:")) {
-                        // Reject chunked/non-identity transfer encoding for static files
-                        rc = VCFG_UPD_ERR_HTTP;
-                        break;
-                    }
-                    if (ascii_starts_ci(p, "Content-Length:")) {
-                        const char *v = p + 15;
-                        while (v < e && (*v == ' ' || *v == '\t')) v++;
-                        if (v >= e || *v < '0' || *v > '9') { rc = VCFG_UPD_ERR_HTTP; break; }
-                        uint64_t cl = 0;
-                        while (v < e && *v >= '0' && *v <= '9') {
-                            uint64_t d = (uint64_t)(*v++ - '0');
-                            if (cl > (UINT64_MAX - d) / 10ull) { rc = VCFG_UPD_ERR_TOO_LARGE; break; }
-                            cl = cl * 10ull + d;
-                        }
-                        if (rc != VCFG_UPD_OK) break;
-                        if (cl > (uint64_t)max_bytes) { rc = VCFG_UPD_ERR_TOO_LARGE; break; }
-                        has_cl = 1;
-                        content_length = cl;
-                    }
-                    p = e;
-                }
-                if (rc != VCFG_UPD_OK) break;
-                off = body_off;
-            }
-            if (got_hdr && off < (size_t)nr) {
-                size_t chunk = (size_t)nr - off;
-                if (body_got + chunk > max_bytes || (has_cl && body_got + chunk > (size_t)content_length)) {
-                    rc = VCFG_UPD_ERR_TOO_LARGE;
-                    break;
-                }
-                int wrc = write_cb(write_ud, rbuf + off, chunk);
-                if (wrc != 0) { rc = wrc; break; }
-                body_got += chunk;
-            }
+            rc = vcfg_update_http_parser_feed(&parser, rbuf, (size_t)nr);
+            if (rc != VCFG_UPD_OK) break;
             continue;
         }
         if (nr == 0) break;
         if (!upd_sock_wouldblock() || upd_now_ms() >= deadline) {
-            rc = got_hdr ? VCFG_UPD_ERR_TRUNCATED : VCFG_UPD_ERR_NET;
+            rc = parser.got_hdr ? VCFG_UPD_ERR_TRUNCATED : VCFG_UPD_ERR_NET;
             break;
         }
+        uint64_t now = upd_now_ms();
+        uint64_t rem = (deadline > now) ? (deadline - now) : 0;
+        if (rem == 0) {
+            rc = parser.got_hdr ? VCFG_UPD_ERR_TRUNCATED : VCFG_UPD_ERR_NET;
+            break;
+        }
+        if (rem > 250ull) rem = 250ull;
         fd_set rfds; FD_ZERO(&rfds); FD_SET(s, &rfds);
-        struct timeval tv = { 0, 500000 };
+        struct timeval tv;
+        tv.tv_sec = (long)(rem / 1000ull);
+        tv.tv_usec = (long)((rem % 1000ull) * 1000ull);
 #ifdef _WIN32
         (void)select(0, &rfds, NULL, NULL, &tv);
 #else
@@ -1497,9 +1638,9 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
 #endif
 
     if (rc != VCFG_UPD_OK) return rc;
-    if (!got_hdr) return VCFG_UPD_ERR_NET;
-    if (has_cl && (uint64_t)body_got != content_length) return VCFG_UPD_ERR_TRUNCATED;
-    if (out_bytes) *out_bytes = body_got;
+    rc = vcfg_update_http_parser_finish(&parser);
+    if (rc != VCFG_UPD_OK) return rc;
+    if (out_bytes) *out_bytes = parser.body_got;
     return VCFG_UPD_OK;
 }
 
@@ -1512,7 +1653,7 @@ typedef struct {
 static int mem_sink_cb(void *ud, const uint8_t *data, size_t len)
 {
     MemSink *m = (MemSink *)ud;
-    if (m->len + len > m->cap) return VCFG_UPD_ERR_TOO_LARGE;
+    if (len > m->cap - m->len) return VCFG_UPD_ERR_TOO_LARGE;
     memcpy(m->buf + m->len, data, len);
     m->len += len;
     return 0;
@@ -1523,7 +1664,9 @@ static int upd_http_get(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                         VcfgUpdHttpWriteCb write_cb, void *write_ud, size_t *out_bytes)
 {
     char full[320];
-    snprintf(full, sizeof(full), "%s%s", env->base_path ? env->base_path : "/vcfg/beta", rel_path);
+    int fn = snprintf(full, sizeof(full), "%s%s", env->base_path ? env->base_path : "/vcfg/beta", rel_path);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) return VCFG_UPD_ERR_NET;
+    if (ops && ops->http_timeout_override_sec > 0) timeout_sec = ops->http_timeout_override_sec;
     if (ops && ops->http_get) {
         return ops->http_get(ops->ctx, env->host, env->port, full, max_bytes, timeout_sec,
                              write_cb, write_ud, out_bytes);
@@ -1540,6 +1683,13 @@ int vcfg_update_check_remote(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     if (out_key_slot) *out_key_slot = -1;
     if (!env || !env->host || !env->host[0] || !out_manifest) return VCFG_UPD_ERR_NET;
     if (dev_active) return VCFG_UPD_DEV_ACTIVE;
+
+    // Fail closed BEFORE making any network request if verifier or compiled-in keys are absent.
+    if (!(ops && ops->verify_sig)) {
+        if (!vcfg_ed25519_is_available()) return VCFG_UPD_ERR_NO_CRYPTO;
+    }
+    if (vcfg_ed25519_key_is_zero(env->pk_primary) && vcfg_ed25519_key_is_zero(env->pk_next))
+        return VCFG_UPD_ERR_UNCONFIGURED_KEY;
 
     upd_progress(ops, 0, 0, 2);
 
@@ -1561,7 +1711,7 @@ int vcfg_update_check_remote(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
 
     upd_progress(ops, 0, 2, 2);
 
-    // Verify signature BEFORE trusting ANY field of the manifest!
+    // Verify signature over exact raw downloaded bytes BEFORE parsing or trusting ANY field!
     int slot = -1;
     int vrc;
     if (ops && ops->verify_sig) {
@@ -1574,6 +1724,7 @@ int vcfg_update_check_remote(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     if (vrc != VCFG_SIG_OK) { free(mbuf); return VCFG_UPD_ERR_BAD_SIG; }
     if (out_key_slot) *out_key_slot = slot;
 
+    // Parse the EXACT same raw buffer mbuf[0..mlen-1] that just passed Ed25519 verification.
     rc = vcfg_update_parse_manifest(mbuf, mlen, out_manifest);
     free(mbuf);
     if (rc != VCFG_UPD_OK) return rc;
@@ -1610,7 +1761,7 @@ typedef struct {
 static int file_sink_cb(void *ud, const uint8_t *data, size_t len)
 {
     FileDownloadSink *fs = (FileDownloadSink *)ud;
-    if (fs->written + len > fs->expected) return VCFG_UPD_ERR_TOO_LARGE;
+    if ((uint64_t)len > fs->expected - fs->written) return VCFG_UPD_ERR_TOO_LARGE;
     if (upd_write_limit(fs->ops, fs->path, len)) return VCFG_UPD_ERR_DISK_FULL;
     if (fs->head_got < 8) {
         size_t take = 8 - fs->head_got;
@@ -1632,6 +1783,16 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                       const VcfgUpdManifest *m)
 {
     if (!env || !m) return VCFG_UPD_ERR_BAD_MANIFEST;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (strcmp(m->files[i].name, k_vcfg_upd_files[i]) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+        if (m->files[i].size < VCFG_UPD_MIN_BLOB || m->files[i].size > VCFG_UPD_MAX_BLOB)
+            return VCFG_UPD_ERR_BAD_MANIFEST;
+        uint8_t chk[32];
+        if (strlen(m->files[i].sha256_hex) != 64 ||
+            vcfg_hex_to_bytes(m->files[i].sha256_hex, 64, chk, 32) != 0 ||
+            memcmp(chk, m->files[i].sha256, 32) != 0)
+            return VCFG_UPD_ERR_BAD_MANIFEST;
+    }
 
     VcfgUpdState st;
     vcfg_update_load_state(env->cfg_dir, &st);

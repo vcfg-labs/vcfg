@@ -34,6 +34,16 @@
 #define VCFG_UPDATE_DEFAULT_PATH "/vcfg/beta"
 #endif
 
+#if defined(__PS4__) && (defined(VCFG_HOST_TEST) || defined(VCFG_TEST_KEYS_HEADER))
+#  error "Host test defines and test Ed25519 keys are forbidden on PS4 builds!"
+#endif
+
+#if defined(VCFG_TEST_KEYS_HEADER)
+#  if !defined(VCFG_HOST_TEST)
+#    error "VCFG_TEST_KEYS_HEADER requires VCFG_HOST_TEST and is forbidden in release builds!"
+#  endif
+#  include VCFG_TEST_KEYS_HEADER
+#else
 // Slot 0: Primary Ed25519 public key (32 bytes). All-zero = unconfigured (fails closed).
 static const uint8_t k_update_pk_primary[32] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -50,3 +60,4 @@ static const uint8_t k_update_pk_next[32] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
+#endif

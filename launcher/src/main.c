@@ -3327,6 +3327,15 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
         }
         return;
     }
+    if (!vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) {
+        vlog("update disabled: unconfigured public key or crypto unavailable\n");
+        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЯ ОТКЛЮЧЕНЫ: НЕТ КЛЮЧА ПОДПИСИ" : "UPDATES DISABLED: NO SIGNING KEY");
+        if (manual) {
+            snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+            addlog(a, a->upd_msg);
+        }
+        return;
+    }
     VcfgUpdateEnv env = upd_make_env(a);
     UpdUiCtx uctx = { a, c, back, -1, 0 };
     VcfgUpdateOps ops;
@@ -3526,7 +3535,9 @@ int main(void)
 
     uint32_t *back = malloc((size_t)W * H * 4); Canvas c = { back, W, H, W };
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
-    if (!a->turned_off && !a->update_never_check && g_dev_state != 1) {
+    if (!vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) {
+        vlog("update startup disabled: unconfigured public key or crypto unavailable\n");
+    } else if (!a->turned_off && !a->update_never_check && g_dev_state != 1) {
         do_update_check(a, &c, back, 0);
     }
 #endif
