@@ -992,17 +992,19 @@ static int canvas_mv_check_k(const float *st, float k)
 #error "pcnet needs the gmv runtime flags (gflags2)"
 #endif
 #if CV_MV_FG && defined(CV_GFLAGS2)
-/* gmv_gather runtime flags (gflags2.x), file /data/bb_probe/gmv_flags 'cell guards hud236 [net]' read by the IO thread
-   every 2 s: cell 0 bilinear flow/mask (f2596069), 1 best of the 4 cells by |A(x + fA) - B(x + fB)|, 2 nearest cell
-   (3 = 2: no full-resolution mode in this build); guards 1 = stationary / edge guards (protect4 ch 1-2) as f2596069;
-   hud236 1 = the v2.36 HUD guard + hud file. No file: 1 0 1. f2596069 exactly: 0 1 0; 8dcd623 (e9231a0f): 0 1 1.
+/* gmv_gather runtime flags (gflags2.x), file /data/bb_probe/gmv_flags 'cell guards hud236 [net [mask [gatherfix]]]'
+   read by the IO thread every 2 s: cell 0 bilinear flow/mask (f2596069), 1 best of the 4 cells by |A(x + fA) - B(x + fB)|,
+   2 nearest cell (3 = 2: no full-resolution mode in this build); guards 1 = stationary / edge guards (protect4 ch 1-2
+   when gatherfix 0, unboosted contrast-gated edge_guide4.w when gatherfix 1); hud236 1 = the v2.36 HUD guard + hud file;
    net (pcnet builds, bit 4): 1 = pcnet vq makes the middle frame in mv mode (the default, also when the 4th field is
-   missing), 0 = the gather above with the first three fields; '0 1 0 0' = f2596069 exactly. 5th field (bits 5-6,
-   diagnostics): candidate mask of the net, 1 = without the unwarped A0 / B0, 2 = without WA1, 3 = both. */
+   missing), 0 = the gather above; 5th field (bits 5-6, diagnostics): candidate mask of the net, 1 = without A0 / B0,
+   2 = without WA1, 3 = both; 6th field gatherfix (bit 7 = 128): 1 = hud-file source drop, edge valid-side / both-out
+   -> B(p), and contrast-gated stationary guards (0 = legacy gmv_gather bit-identical). No file: 1 1 1 1 0 1 (157).
+   f2596069 exactly: 0 1 0 0; 8dcd623 (e9231a0f): 0 1 1 0. */
 #if CV_PC
-#define CV_GMV_FLAGS_DEFAULT (1u | 8u | 16u)
+#define CV_GMV_FLAGS_DEFAULT (1u | 4u | 8u | 16u | 128u)
 #else
-#define CV_GMV_FLAGS_DEFAULT (1u | 8u)
+#define CV_GMV_FLAGS_DEFAULT (1u | 4u | 8u | 128u)
 #endif
 static volatile uint32_t cv_gmv_flags = CV_GMV_FLAGS_DEFAULT;
 static uint64_t cv_gmv_flags_t;
@@ -1040,12 +1042,13 @@ static void canvas_flags_io(void)
     int from_file = 0;
     FILE *f = fopen("/data/bb_probe/gmv_flags", "r");
     if (f) {
-        unsigned c = 0, g = 0, h = 0, n = 1, m = 0;
-        int got = fscanf(f, "%u %u %u %u %u", &c, &g, &h, &n, &m);
-        if (got >= 3 && c <= 3u && g <= 1u && h <= 1u && n <= 1u && m <= 3u) {
+        unsigned c = 0, g = 0, h = 0, n = 1, m = 0, gf = 0;
+        int got = fscanf(f, "%u %u %u %u %u %u", &c, &g, &h, &n, &m, &gf);
+        if (got >= 3 && c <= 3u && g <= 1u && h <= 1u && n <= 1u && m <= 3u && gf <= 1u) {
             v = c | (g << 2) | (h << 3);
             if (CV_PC && (got == 3 || n)) v |= 16u;
-            if (CV_PC && got == 5) v |= m << 5;     /* pcnet candidate mask: 1 no A0 / B0, 2 no WA1 */
+            if (CV_PC && got >= 5) v |= m << 5;     /* pcnet candidate mask: 1 no A0 / B0, 2 no WA1 */
+            if (got >= 6 && gf) v |= 128u;          /* gatherfix: hud-file source drop, edge valid-side / B(p), contrast-gated guards */
             from_file = 1;
         }
         fclose(f);
@@ -1053,11 +1056,11 @@ static void canvas_flags_io(void)
     __atomic_store_n(&cv_gmv_flags, v, __ATOMIC_RELEASE);
     if (v != cv_gmv_flags_logged) {
         static const char *cells[4] = { "bilinear (f2596069)", "best of 4 cells", "nearest cell", "nearest cell (3: no full-res)" };
-        lg("CANVAS: gmv flags %s: cell %u %s, guards %s, hud236 %s%s%s\n", from_file ? "from /data/bb_probe/gmv_flags" : "default",
-           v & 3u, cells[v & 3u], (v & 4u) ? "on" : "off", (v & 8u) ? "on" : "off",
+        lg("CANVAS: gmv flags %s: cell %u %s, guards %s, hud236 %s, gatherfix %s%s%s\n", from_file ? "from /data/bb_probe/gmv_flags" : "default",
+           v & 3u, cells[v & 3u], (v & 4u) ? "on" : "off", (v & 8u) ? "on" : "off", (v & 128u) ? "on" : "off",
            !CV_PC ? "" : (v & 16u) ? ((v & 96u) == 0 ? ", net pcnet vq (gather unused)" : (v & 96u) == 32u ? ", net pcnet vq without A0/B0" :
                                       (v & 96u) == 64u ? ", net pcnet vq without WA1" : ", net pcnet vq without A0/B0 and WA1") : ", net off: gather",
-           (v & 15u) == 4u ? " = f2596069" : (v & 15u) == 12u ? " = 8dcd623 (e9231a0f)" : "");
+           (v & 143u) == 4u ? " = f2596069" : (v & 143u) == 12u ? " = 8dcd623 (e9231a0f)" : "");
         cv_gmv_flags_logged = v;
     }
 #ifdef CV_F1Q

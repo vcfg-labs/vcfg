@@ -1327,16 +1327,31 @@ def gather(k,s,post=None):
     d=[k.channel(field,c) for c in range(4)]
     infer_label='infer'
     guards=None
+    gfix=None
     if s.get('mvflags') is not None:
         # gmv_gather runtime flags (gflags2.x): bits 0-1 cell mode (0 bilinear, 1 best of the 4 cells, 2 nearest
-        # cell), bit 2 stationary / edge guards (protect4 channels 1-2), bit 3 v2.36 HUD guard (gmv.hud236)
+        # cell), bit 2 stationary / edge guards (protect4 channels 1-2), bit 3 v2.36 HUD guard (gmv.hud236),
+        # bit 7 gatherfix: hud-file source drop, edge valid-side / both-out -> B(p), contrast-gated guards (edge_guide4.w)
         word=k.v(f'extractelement <4 x i32> {k.desc(s["mvflags"])},i32 0')
         cell=k.op('and',word,3)
         guards=k.compare('ne',k.op('and',word,4),0)
         s['_hudflag']=k.compare('ne',k.op('and',word,8),0)
+        gfix=k.compare('ne',k.op('and',word,128),0)
         if steady:
             ch=[k.channel(support,c) for c in range(4)]
-            support=k.vec([ch[0],k.sel(guards,ch[1],f(0)),k.sel(guards,ch[2],f(0)),ch[3]])
+            c1_old=k.sel(guards,ch[1],f(0))
+            c2_old=k.sel(guards,ch[2],f(0))
+            gf_g=k.op('and',guards,gfix,'i1')
+            k.e(f'  br i1 {gf_g},label %gfix_dst,label %gfix_dst_done')
+            k.e('gfix_dst:')
+            sc_d=k.channel(k.tex('edge_guide',u,v,True,8),3)
+            c1_new=k.fm(ch[1],sc_d)
+            k.e('  br label %gfix_dst_done')
+            k.e('gfix_dst_done:')
+            c1=k.v(f'phi float [{c1_old},%infer],[{c1_new},%gfix_dst]')
+            c2=k.v(f'phi float [{c2_old},%infer],[{sc_d},%gfix_dst]')
+            support=k.vec([ch[0],c1,c2,ch[3]])
+            infer_label='gfix_dst_done'
         d,mask,infer_label=cell_pick(k,x,y,u,v,cell,d,mask,infer_label)
     if s['edge_history']:
         def maximum(a,b):
@@ -1361,6 +1376,7 @@ def gather(k,s,post=None):
     bu=k.fa(u,k.fm(d[2],f(1/QW)))
     bv=k.fa(v,k.fm(d[3],f(1/QH)))
     sample_label=infer_label
+    use_b=None
     if steady:
         def ramp(dx,dy):
             x=k.fn('fabs',dx)
@@ -1374,28 +1390,122 @@ def gather(k,s,post=None):
         structure=k.fm(k.channel(support,2),motion)
         inverse_mask=k.fs(f(1),mask)
         moving=k.compare('ogt',motion,f(0),'float')
-        k.e(f'  br i1 {moving},label %owners,label %sample')
-        k.e('owners:')
-        def keep(su,sv,shift):
-            src=k.channel(k.tex('hud',su,sv,True,3),1)
-            if guards is not None:
+        if gfix is not None:
+            enter_own=k.op('or',moving,gfix,'i1')
+            k.e(f'  br i1 {enter_own},label %owners,label %sample')
+            k.e('owners:')
+            k.e(f'  br i1 {gfix},label %owners_gf,label %owners_old')
+            k.e('owners_old:')
+            def keep_old(su,sv,shift):
+                src=k.channel(k.tex('hud',su,sv,True,3),1)
                 src=k.sel(guards,src,f(0))
-            trust=k.clampf(k.fm(k.fs(src,f(.60)),f(1/.40)),0,1)
-            return k.fs(f(1),k.fm(trust,shift))
-        wa=k.fm(mask,keep(au,av,sa))
-        wb=k.fm(inverse_mask,keep(bu,bv,sb))
-        total=k.fa(wa,wb)
-        safe=k.v(f'call float @llvm.maxnum.f32(float {total},float {f(.0001)})')
-        inv=k.fn('amdgcn.rcp',safe)
-        na=k.fm(wa,inv)
-        nb=k.fm(wb,inv)
-        recheck=k.clampf(k.fm(k.fs(f(.18),total),f(1/.18)),0,1)
-        k.e('  br label %sample')
-        k.e('sample:')
-        w_a=k.v(f'phi float [{mask},%{infer_label}],[{na},%owners]')
-        w_b=k.v(f'phi float [{inverse_mask},%{infer_label}],[{nb},%owners]')
-        fallback=k.v(f'phi float [{f(0)},%{infer_label}],[{recheck},%owners]')
-        sample_label='sample'
+                trust=k.clampf(k.fm(k.fs(src,f(.60)),f(1/.40)),0,1)
+                return k.fs(f(1),k.fm(trust,shift))
+            wa_o=k.fm(mask,keep_old(au,av,sa))
+            wb_o=k.fm(inverse_mask,keep_old(bu,bv,sb))
+            k.e('  br label %owners_norm')
+            k.e('owners_gf:')
+            def in_frame(su,sv):
+                ix=k.op('and',k.compare('oge',su,f(0),'float'),k.compare('ole',su,f(1),'float'),'i1')
+                iy=k.op('and',k.compare('oge',sv,f(0),'float'),k.compare('ole',sv,f(1),'float'),'i1')
+                return k.op('and',ix,iy,'i1')
+            a_in=in_frame(au,av)
+            b_in=in_frame(bu,bv)
+            na_in=k.op('xor',a_in,'true','i1')
+            nb_in=k.op('xor',b_in,'true','i1')
+            both_out=k.op('and',na_in,nb_in,'i1')
+            only_a=k.op('and',a_in,nb_in,'i1')
+            only_b=k.op('and',b_in,na_in,'i1')
+            ma0=k.sel(only_a,f(1),k.sel(k.op('or',only_b,both_out,'i1'),f(0),mask))
+            mb0=k.sel(only_b,f(1),k.sel(k.op('or',only_a,both_out,'i1'),f(0),inverse_mask))
+            # (i) HUD-file source drop (same circle r+1 / rect +1 px geometry as pcnet._hud_drop)
+            hudw=k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
+            hlive=k.op('and',s['_hudflag'],k.compare('ne',hudw,0),'i1')
+            hb=[k.op('shl',k.op('and',k.op('lshr',hudw,8*j),255),3) for j in range(4)]
+            hcirc=k.compare('eq',hb[3],0)
+            hlc=k.op('and',hlive,hcirc,'i1')
+            hlr=k.op('and',hlive,k.op('xor',hcirc,'true','i1'),'i1')
+            k.e(f'  br i1 {hlc},label %gf_hc,label %gf_hq')
+            k.e('gf_hq:')
+            k.e(f'  br i1 {hlr},label %gf_hr,label %gf_hj')
+            houts={}
+            for hlab in ('gf_hc','gf_hr'):
+                k.e(f'{hlab}:')
+                if hlab=='gf_hc':
+                    hcx,hcy=k.cf(k.op('shl',hb[0],1)),k.cf(k.op('shl',hb[1],1))
+                    hd1=k.op('shl',k.op('add',hb[2],1),1)
+                    hr2=k.cf(k.op('mul',hd1,hd1))
+                else:
+                    hcx=k.cf(k.op('add',hb[0],k.op('sub',hb[2],1)))
+                    hcy=k.cf(k.op('add',hb[1],k.op('sub',hb[3],1)))
+                    hhx=k.cf(k.op('add',k.op('sub',hb[2],hb[0]),2))
+                    hhy=k.cf(k.op('add',k.op('sub',hb[3],hb[1]),2))
+                def hbad(su,sv):
+                    ex=k.fs(k.fs(k.fm(su,f(2*FULL_W)),f(1)),hcx)
+                    ey=k.fs(k.fs(k.fm(sv,f(2*FULL_H)),f(1)),hcy)
+                    if hlab=='gf_hc':
+                        return k.compare('ole',k.fa(k.fm(ex,ex),k.fm(ey,ey)),hr2,'float')
+                    return k.op('and',k.compare('ole',k.fn('fabs',ex),hhx,'float'),
+                                k.compare('ole',k.fn('fabs',ey),hhy,'float'),'i1')
+                houts[hlab]=(k.sel(hbad(au,av),f(0),ma0),k.sel(hbad(bu,bv),f(0),mb0))
+                k.e('  br label %gf_hj')
+            k.e('gf_hj:')
+            ma1=k.v(f'phi float [{ma0},%gf_hq],[{houts["gf_hc"][0]},%gf_hc],[{houts["gf_hr"][0]},%gf_hr]')
+            mb1=k.v(f'phi float [{mb0},%gf_hq],[{houts["gf_hc"][1]},%gf_hc],[{houts["gf_hr"][1]},%gf_hr]')
+            # (iii) Contrast-gated stationary source keep (edge_guide4.w from gmv_resolve)
+            k.e(f'  br i1 {guards},label %gf_sg,label %gf_sg_done')
+            k.e('gf_sg:')
+            def keep_gf(su,sv,shift):
+                src=k.channel(k.tex('edge_guide',su,sv,True,8),3)
+                tr=k.clampf(k.fm(k.fs(src,f(.60)),f(1/.40)),0,1)
+                return k.fs(f(1),k.fm(tr,shift))
+            wa_g=k.fm(ma1,keep_gf(au,av,sa))
+            wb_g=k.fm(mb1,keep_gf(bu,bv,sb))
+            k.e('  br label %gf_sg_done')
+            k.e('gf_sg_done:')
+            wa_n=k.v(f'phi float [{ma1},%gf_hj],[{wa_g},%gf_sg]')
+            wb_n=k.v(f'phi float [{mb1},%gf_hj],[{wb_g},%gf_sg]')
+            k.e('  br label %owners_norm')
+            k.e('owners_norm:')
+            wa=k.v(f'phi float [{wa_o},%owners_old],[{wa_n},%gf_sg_done]')
+            wb=k.v(f'phi float [{wb_o},%owners_old],[{wb_n},%gf_sg_done]')
+            ub_o=k.v(f'phi i1 [false,%owners_old],[{both_out},%gf_sg_done]')
+            total=k.fa(wa,wb)
+            safe=k.v(f'call float @llvm.maxnum.f32(float {total},float {f(.0001)})')
+            inv=k.fn('amdgcn.rcp',safe)
+            na=k.fm(wa,inv)
+            nb=k.fm(wb,inv)
+            recheck=k.clampf(k.fm(k.fs(f(.18),total),f(1/.18)),0,1)
+            k.e('  br label %sample')
+            k.e('sample:')
+            w_a=k.v(f'phi float [{mask},%{infer_label}],[{na},%owners_norm]')
+            w_b=k.v(f'phi float [{inverse_mask},%{infer_label}],[{nb},%owners_norm]')
+            fallback=k.v(f'phi float [{f(0)},%{infer_label}],[{recheck},%owners_norm]')
+            use_b=k.v(f'phi i1 [false,%{infer_label}],[{ub_o},%owners_norm]')
+            sample_label='sample'
+        else:
+            k.e(f'  br i1 {moving},label %owners,label %sample')
+            k.e('owners:')
+            def keep(su,sv,shift):
+                src=k.channel(k.tex('hud',su,sv,True,3),1)
+                if guards is not None:
+                    src=k.sel(guards,src,f(0))
+                trust=k.clampf(k.fm(k.fs(src,f(.60)),f(1/.40)),0,1)
+                return k.fs(f(1),k.fm(trust,shift))
+            wa=k.fm(mask,keep(au,av,sa))
+            wb=k.fm(inverse_mask,keep(bu,bv,sb))
+            total=k.fa(wa,wb)
+            safe=k.v(f'call float @llvm.maxnum.f32(float {total},float {f(.0001)})')
+            inv=k.fn('amdgcn.rcp',safe)
+            na=k.fm(wa,inv)
+            nb=k.fm(wb,inv)
+            recheck=k.clampf(k.fm(k.fs(f(.18),total),f(1/.18)),0,1)
+            k.e('  br label %sample')
+            k.e('sample:')
+            w_a=k.v(f'phi float [{mask},%{infer_label}],[{na},%owners]')
+            w_b=k.v(f'phi float [{inverse_mask},%{infer_label}],[{nb},%owners]')
+            fallback=k.v(f'phi float [{f(0)},%{infer_label}],[{recheck},%owners]')
+            sample_label='sample'
     a=k.tex('a',au,av,True,7)
     b=k.tex('b',bu,bv,True,7)
     if steady:
@@ -1417,10 +1527,13 @@ def gather(k,s,post=None):
         local=k.clampf(k.fm(k.fs(f(.065),dd),f(1/.040)),0,1)
         weight=k.fm(anchor,local)
         protect=k.v(f'call float @llvm.maxnum.f32(float {protect},float {weight})')
-    new=[k.lerp(rgb[c],still[c],protect) for c in range(3)]
+    fb=[k.sel(use_b,k.channel(b,c),still[c]) for c in range(3)] if use_b is not None else still
+    new=[k.lerp(rgb[c],fb[c],protect) for c in range(3)]
     if steady:
         relaxed=k.clampf(k.fm(k.fs(f(.15),dd),f(1/.10)),0,1)
         blend=k.fm(structure,relaxed)
+        if use_b is not None:
+            blend=k.sel(use_b,f(0),blend)
         sharper=k.channel(support,3)
         new=[k.lerp(new[c],k.lerp(k.channel(b,c),k.channel(a,c),sharper),blend) for c in range(3)]
     new=[k.lerp(new[c],still[c],zero) for c in range(3)]

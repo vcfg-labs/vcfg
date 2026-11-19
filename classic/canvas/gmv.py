@@ -249,11 +249,35 @@ def gmv_resolve(k, s):
     m = k.sel(a_out, f(0), m)
     k.store_vector('corrected_flow', i, [ax, ay, bx, by])
     _stf(k, b['gmv_mask'], i, m)
-    aa = k.tex('a4', x, y, mask=7)
+    aa = k.tex('a4', x, y)
     bb = k.tex('b4', x, y)
     if s.get('edge_history'):
         la = k.gray([k.channel(aa, c) for c in range(3)])
-        k.store_vector('edge_guide4', i, [la, k.channel(bb, 3), m, f(0)])
+        # Unboosted 9-tap stride-2 (5x5 sparse) stationary-contrast score in the unused 4th channel of edge_guide4:
+        # pixel-level |A-B| agreement (a4.a) x Pearson correlation x contrast x colour on a4/b4 (immune to flat-sky
+        # still_history4 boost and to periodic-texture aliasing).
+        def sc_body(it, acc):
+            sx = k.op('shl', k.op('sub', k.op('urem', it, 3), 1), 1)
+            sy = k.op('shl', k.op('sub', k.op('udiv', it, 3), 1), 1)
+            px = k.clip(k.op('add', x, sx), 0, QW - 1)
+            py = k.clip(k.op('add', y, sy), 0, QH - 1)
+            ta = k.tex('a4', px, py, mask=7)
+            va = k.gray([k.channel(ta, c) for c in range(3)])
+            vb = k.channel(k.tex('b4', px, py, mask=8), 3)
+            return [k.fa(acc[0], va), k.fa(acc[1], vb), k.fa(acc[2], k.fm(va, va)),
+                    k.fa(acc[3], k.fm(vb, vb)), k.fa(acc[4], k.fm(va, vb))]
+        s5 = k.accumulate('stat_c', 9, [f(0)] * 5, sc_body)
+        ma, mb, saa, sbb, sab = [k.fm(v, f(1 / 9)) for v in s5]
+        vaa = _max(k, k.fs(saa, k.fm(ma, ma)), f(0))
+        vbb = _max(k, k.fs(sbb, k.fm(mb, mb)), f(0))
+        stda, stdb = k.fn('sqrt', vaa), k.fn('sqrt', vbb)
+        corr = k.fm(k.fs(sab, k.fm(ma, mb)), k.fn('amdgcn.rcp', k.fn('sqrt', _max(k, k.fm(vaa, vbb), f(1e-9)))))
+        sc_match = _sat(k, k.fm(k.fs(corr, f(.70)), f(1 / .30)))
+        sc_con = _sat(k, k.fm(k.fs(_min(k, stda, stdb), f(.008)), f(1 / .020)))
+        sc_col = _sat(k, k.fm(k.fs(f(.090), k.fn('fabs', k.fs(ma, mb))), f(1 / .065)))
+        sc_ag = _sat(k, k.fm(k.fs(f(.028), k.channel(aa, 3)), f(1 / .018)))
+        sc = k.fm(k.fm(k.fm(sc_match, sc_con), sc_col), sc_ag)
+        k.store_vector('edge_guide4', i, [la, k.channel(bb, 3), m, sc])
     # photometric check on 64 fixed cells (x = 7 + 59 j, y = 5 + 33 j, as canvas_depth_plausible)
     k.e(f'  br i1 {on_grid},label %stat,label %exit')
     k.e('stat:')
