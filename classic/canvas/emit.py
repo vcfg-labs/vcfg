@@ -1528,8 +1528,21 @@ def gather(k,s,post=None):
         conf=k.clampf(k.fm(k.fs(dab,f(.045)),f(1/.045)),0,1)
         drop_a=k.fm(k.fm(conf,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca,sa))
         drop_b=k.fm(k.fm(conf,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb,sb))
-        wa2=k.fm(w_a,k.fs(f(1),drop_a))
-        wb2=k.fm(w_b,k.fs(f(1),drop_b))
+        # Mutual-exclusion static drop: suppress when both taps look static (periodic planks/fence shifted by ~1 period).
+        # On one-sided edge/disocclusion warps (min(w_a,w_b) <= 0.05), dropping the sole tap falls back to unwarped still,
+        # so require multi-frame static history (protect4.y > 0.5) at the dropped tap to keep edge HUD icons clean
+        # without cracking moving periodic world surfaces.
+        two_w=k.compare('ogt',k.v(f'call float @llvm.minnum.f32(float {w_a},float {w_b})'),f(.05),'float')
+        def hud_hist(su,sv):
+            h=k.tex('hud',su,sv,True,7)
+            hv=k.v(f'call float @llvm.maxnum.f32(float {k.channel(h,1)},float {k.channel(h,2)})')
+            return k.clampf(k.fm(k.fs(hv,f(.05)),f(1/.15)),0,1)
+        pa_s=k.sel(two_w,f(1),hud_hist(au,av))
+        pb_s=k.sel(two_w,f(1),hud_hist(bu,bv))
+        da_e=k.fm(k.fm(drop_a,k.fs(f(1),drop_b)),pa_s)
+        db_e=k.fm(k.fm(drop_b,k.fs(f(1),drop_a)),pb_s)
+        wa2=k.fm(w_a,k.fs(f(1),da_e))
+        wb2=k.fm(w_b,k.fs(f(1),db_e))
         tot2=k.fa(wa2,wb2)
         safe2=k.v(f'call float @llvm.maxnum.f32(float {tot2},float {f(.0001)})')
         inv2=k.fn('amdgcn.rcp',safe2)
