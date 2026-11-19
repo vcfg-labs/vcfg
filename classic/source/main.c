@@ -8441,8 +8441,8 @@ static void rem_report(const char *how)
     if (late > 50u) lg("REMOTE: the replay was SHIFTED: a change reached the game up to %u ms of route time after its recorded time\n", late);
     if (missed) lg("REMOTE: %u pad reads kept the REAL pad during the replay (another thread held the route)\n", missed);
 }
-static void remote_io_tick(uint64_t now)   // IO thread, twice a second
-{
+static void shot_io_tick(uint64_t now); static void shot_handle_cmd(const char *arg, uint64_t now); static void shot_on_quit(void);
+static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, twice a second
     if (now - g_rem_poll_t < 500000u) return;
     g_rem_poll_t = now;
     uint32_t reads = __atomic_load_n(&g_rem_hook_reads, __ATOMIC_RELAXED);
@@ -8524,7 +8524,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
     }
     FILE *f = fopen(LOG_DIR "/remote.txt", "r");
     if (!f) return;
-    char cmd[40];
+    char cmd[80];
     memset(cmd, 0, sizeof(cmd));
     if (!fgets(cmd, sizeof(cmd), f)) cmd[0] = 0;
     fclose(f);
@@ -8539,7 +8539,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
         if (*c == '\r' || *c == '\n') { *c = 0; break; }
         if (*c == ' ' && arg > c) { *c = 0; arg = c + 1; }
     }
-    if (strcmp(arg, g_title_id) != 0) { lg("REMOTE: '%s' is for '%s', not for this game: not obeyed\n", cmd, arg); return; }
+    if (!strcmp(cmd, "shot")) { shot_handle_cmd(arg, now); return; } else if (strcmp(arg, g_title_id) != 0) { lg("REMOTE: '%s' is for '%s', not for this game: not obeyed\n", cmd, arg); return; }
     if (g_rem_pend) { lg("REMOTE: '%s' ignored: a recording is still being written\n", cmd); return; }
     if (g_rem_rep_how) { lg("REMOTE: '%s' ignored: the last replay is still being closed\n", cmd); return; }
     char path[96];
@@ -8607,7 +8607,7 @@ static void remote_io_tick(uint64_t now)   // IO thread, twice a second
             lg("REMOTE: the route has %u game-state markers: its time stops at each one until the game is in the recorded "
                "state%s\n", nm, nm ? "" : " (none: the replay runs on the clock alone)");
         }
-    } else if (!strcmp(cmd, "quit")) {
+    } else if (!strcmp(cmd, "quit")) { shot_on_quit();
         if (mode == 1u) lg("REMOTE: quit during a recording: the recording is DROPPED (send stop first to keep it)\n");
         lg("REMOTE: quit: closing the game\n");
         lg_drain();
@@ -9652,3 +9652,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
 
 s32 attr_module_hidden module_start(s64 argc, const void *args) { (void)argc; (void)args; return 0; }
 s32 attr_module_hidden module_stop(s64 argc, const void *args) { (void)argc; (void)args; return 0; }
+
+#if VCFG_DEV_REMOTE
+#include "shot_live.h"
+#endif

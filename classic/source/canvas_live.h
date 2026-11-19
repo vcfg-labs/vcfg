@@ -2,6 +2,29 @@
 #pragma once
 #include "canvas_plan.h"
 #include "canvas_weights.h"
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+#ifndef SHOT_FRAME_INFO_DEFINED
+#define SHOT_FRAME_INFO_DEFINED
+typedef struct {
+    uint64_t a_addr, g_addr, b_addr;
+    uint32_t seq, format, dfmt, width, height, pitch, tiling_mode, tile_idx, neo;
+    uint32_t a_w, a_h, a_pitch, a_tiling, a_tile_idx, a_bytes;
+    uint8_t  a_layout;
+    uint32_t g_w, g_h, g_pitch, g_tiling, g_tile_idx, g_bytes;
+    uint32_t b_w, b_h, b_pitch, b_tiling, b_tile_idx, b_bytes;
+    uint32_t gov_tier, pcmode, mvmode, shadow, c2mode, cammode, egomode;
+    uint32_t cold, hitch_or_cold, gmv_flags, flip_period_us, route;
+    int32_t  lite_level, cv_720;
+    const char *out_pass;
+} ShotFrameInfo;
+#endif
+static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameInfo *fi, int *active_out);
+static uint32_t *shot_emit_post(uint32_t *p, uint32_t *dcb_end, const ShotFrameInfo *fi, int *active_io);
+static void shot_on_build_abort(int *active_io);
+static void shot_on_submit(uint32_t seq, volatile uint32_t *label, int active);
+static void shot_on_gpu_done(uint32_t seq, uint32_t reset_reason);
+static void shot_on_submit_error(void);
+#endif
 
 #define CV_LIMIT (37u << 20)
 #define CV_CTL_BYTES 0x20000u
@@ -2055,6 +2078,9 @@ static void canvas_harvest(void)
         lg("CANVAS: computed midpoint completed seq=%u scanout_idx=%u\n", cv_pending_seq, cv_pending_mid);
         cv_reported_mid = 1;
     }
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    shot_on_gpu_done(cv_pending_seq, (reason > 0.f && reason < 1000.f) ? (uint32_t)reason : 0u);
+#endif
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
     if (++cv_samples < CV_WINDOW || cv_last_cpu <= cv_first_cpu || cv_last_gpu <= cv_first_gpu) return;
     double freq = (double)(cv_last_gpu - cv_first_gpu) * 1000.0 / (double)(cv_last_cpu - cv_first_cpu);
@@ -2726,6 +2752,75 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    int shot_entered = 0, shot_active = 0;
+    ShotFrameInfo shot_fi;
+    uint32_t *shot_dcb_end = (uint32_t *)(page + CV_SLOT_BYTES) - 88u;
+    {
+        memset(&shot_fi, 0, sizeof(shot_fi));
+        uint32_t scan_bytes = (tile == 8u) ? (pitch * 1080u * 4u) : (pitch * 1088u * 4u);
+        shot_fi.seq = seq;
+        shot_fi.format = sfmt ? sfmt : g_attr.format;
+        shot_fi.dfmt = dfmt;
+        shot_fi.width = g_bw; shot_fi.height = g_bh; shot_fi.pitch = pitch;
+        shot_fi.tiling_mode = g_attr.tilingMode; shot_fi.tile_idx = tile;
+        shot_fi.neo = g_is_neo > 0 ? 1u : 0u;
+        if (g_cv_lite == 3) {
+            shot_fi.a_addr = history;
+            shot_fi.a_w = 1920u; shot_fi.a_h = 1080u; shot_fi.a_pitch = 1920u;
+            shot_fi.a_tiling = 1u; shot_fi.a_tile_idx = 8u; shot_fi.a_layout = 1u;
+            shot_fi.a_bytes = CV_PCL_HIST_BYTES;
+        } else if (cold || ringm) {
+            shot_fi.a_addr = cold ? B : g_buf[ring_a < 0 ? 0 : ring_a];
+            shot_fi.a_w = 1920u; shot_fi.a_h = 1080u; shot_fi.a_pitch = pitch;
+            shot_fi.a_tiling = g_attr.tilingMode; shot_fi.a_tile_idx = tile; shot_fi.a_layout = 0u;
+            shot_fi.a_bytes = scan_bytes;
+        } else {
+            shot_fi.a_addr = history;
+            shot_fi.a_w = 1920u; shot_fi.a_h = 1080u; shot_fi.a_pitch = 1920u;
+            shot_fi.a_tiling = 1u; shot_fi.a_tile_idx = 8u; shot_fi.a_layout = 0u;
+            shot_fi.a_bytes = 1920u * 1080u * 4u;
+        }
+        shot_fi.g_addr = mid;
+        if (g_cv_720) {
+            shot_fi.g_w = 1280u; shot_fi.g_h = 720u; shot_fi.g_pitch = 1280u;
+            shot_fi.g_tiling = 1u; shot_fi.g_tile_idx = 8u; shot_fi.g_bytes = 1280u * 720u * 4u;
+        } else {
+            shot_fi.g_w = 1920u; shot_fi.g_h = 1080u; shot_fi.g_pitch = pitch;
+            shot_fi.g_tiling = g_attr.tilingMode; shot_fi.g_tile_idx = tile; shot_fi.g_bytes = scan_bytes;
+        }
+        shot_fi.b_addr = B;
+        shot_fi.b_w = 1920u; shot_fi.b_h = 1080u; shot_fi.b_pitch = pitch;
+        shot_fi.b_tiling = g_attr.tilingMode; shot_fi.b_tile_idx = tile; shot_fi.b_bytes = scan_bytes;
+        shot_fi.gov_tier = cv_gov_tier;
+        shot_fi.lite_level = g_cv_lite;
+        shot_fi.cv_720 = g_cv_720;
+#if CV_MV_FG
+        shot_fi.pcmode = (uint32_t)pcmode;
+        shot_fi.mvmode = mvmode;
+        shot_fi.shadow = (uint32_t)shadow;
+#endif
+#if CV_C2
+        shot_fi.c2mode = (uint32_t)c2mode;
+#endif
+#if CV_CAMMV
+        shot_fi.cammode = (uint32_t)cammode;
+#endif
+#if CV_EGOMO
+        shot_fi.egomode = (uint32_t)egomode;
+#endif
+        shot_fi.cold = t[61];
+        shot_fi.hitch_or_cold = t[60];
+#if CV_MV_FG && defined(CV_GFLAGS2)
+        shot_fi.gmv_flags = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
+#endif
+        shot_fi.flip_period_us = dt_us;
+        shot_fi.route = route;
+        shot_fi.out_pass = "unknown";
+        p = shot_emit_pre(p, shot_dcb_end, &shot_fi, &shot_entered);
+        shot_active = shot_entered;
+    }
+#endif
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
 #if CV_CAMMV && CV_MV_FG
     if (cammode) {   /* xcam8: the camera vectors of this frame (its own table; the canvas table is set right after) */
@@ -2840,6 +2935,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         if ((order ? order[count - 1u] : count - 1u) != CV_RETAIN_PASS) {
             lg("CANVAS: lite ring: the last pass is not retain_b, native only\n");
             __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+            shot_on_build_abort(&shot_entered);
+#endif
             return 0;
         }
         count--;
@@ -2854,6 +2952,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             if (status != 0) {
                 lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)status);
                 __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+                shot_on_build_abort(&shot_entered);
+#endif
                 return 0;
             }
             p += 7;
@@ -2868,6 +2969,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
         if (g_cv_720 && y == CV_HY_COUNT)
             for (v = 0; v < CV_720_COUNT && cv_720_of[v] != i; ++v) {}
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+        if (k == wait) {
+            shot_fi.out_pass = (y < CV_HY_COUNT) ? cv_passy[y].name :
+                               (v < CV_720_COUNT) ? cv_pass720[v].name : cv_pass[i].name;
+        }
+#endif
 #if CV_WIDE
         if (i == wof) {
             SET_PASS(cv_passw[0].offset, cv_passw[0].r1, cv_passw[0].r2);
@@ -2887,6 +2994,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         PASS_BARRIER();
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (shot_active) p = shot_emit_post(p, shot_dcb_end, &shot_fi, &shot_active);
+#endif
     p = canvas_stamp(p, label, 0, seq);
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13u; *p++ = (uint32_t)label; *p++ = (uint32_t)(label >> 32);
     *p++ = seq; *p++ = 0xffffffffu; *p++ = 0x0au;
@@ -2950,6 +3060,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     __atomic_store_n(&cv_lp_sub_t, cv_cpu, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_lp_sub_seq, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (shot_entered) shot_on_submit(seq, cv_label, shot_active);
+#endif
     *out = start;
     return (uint32_t)(p - start);
 }
@@ -2986,6 +3099,9 @@ static void canvas_submit_error(int32_t status)
         __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
     }
     canvas_invalidate();
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    shot_on_submit_error();
+#endif
 }
 
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
