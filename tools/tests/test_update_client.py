@@ -670,8 +670,14 @@ def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path
     zero_c = OUT / "zero_key_guard.c"
     zero_exe = OUT / "zero_key_guard.exe"
     zero_c.write_bytes(C_ZERO_KEY_TEST.encode("utf-8"))
+    # The repository header carries the real public keys since 2026-11-19: the unconfigured (all-zero) case is
+    # built from an explicit zero-key header, as a host test.
+    zero_hdr = OUT / "zero_keys_test.h"
+    zero_hdr.write_bytes(b"static const uint8_t k_update_pk_primary[32] = {0};\n"
+                         b"static const uint8_t k_update_pk_next[32] = {0};\n")
     subprocess.run([
         str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", *san_flags,
+        "-DVCFG_HOST_TEST=1", f'-DVCFG_TEST_KEYS_HEADER="{zero_hdr.name}"', f"-I{OUT}",
         "-Wall", "-Wextra", "-Wno-deprecated-declarations", "-Wno-unused-function",
         f"-I{ROOT / 'launcher' / 'src'}",
         str(zero_c),

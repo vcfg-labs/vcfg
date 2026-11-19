@@ -170,6 +170,7 @@ int  vcfg_update_http_parser_feed(VcfgHttpParser *p, const uint8_t *data, size_t
 int  vcfg_update_http_parser_finish(const VcfgHttpParser *p);
 
 // Built-in privacy-strict HTTP/1.1 GET (finishes immediately once Content-Length arrives).
+extern int g_vcfg_upd_net_line, g_vcfg_upd_net_errno;   // last network failure (source line, errno)
 int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const char *path,
                                  size_t max_bytes, int timeout_ms,
                                  VcfgUpdHttpWriteCb write_cb, void *write_ud,

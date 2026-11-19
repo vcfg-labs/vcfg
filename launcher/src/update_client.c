@@ -1086,6 +1086,16 @@ int vcfg_update_http_parser_finish(const VcfgHttpParser *p)
     return VCFG_UPD_OK;
 }
 
+// Last network failure of the built-in HTTP client: source line and errno, for the launcher log.
+int g_vcfg_upd_net_line = 0;
+int g_vcfg_upd_net_errno = 0;
+static int upd_netfail(int line)
+{
+    g_vcfg_upd_net_line = line;
+    g_vcfg_upd_net_errno = errno;
+    return VCFG_UPD_ERR_NET;
+}
+
 int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const char *path,
                                  size_t max_bytes, int timeout_ms,
                                  VcfgUpdHttpWriteCb write_cb, void *write_ud,
@@ -1094,7 +1104,7 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
     (void)ctx;
     if (out_bytes) *out_bytes = 0;
     if (!upd_http_token_safe(host) || !upd_http_token_safe(path) || path[0] != '/' || !write_cb)
-        return VCFG_UPD_ERR_NET;
+        return upd_netfail(__LINE__);
     if (port <= 0 || port > 65535) port = 80;
     upd_net_init();
 
@@ -1102,18 +1112,18 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
     uint64_t deadline = upd_now_ms() + eff_to_ms;
 
     UpdSock s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == UPD_SOCK_INVALID) return VCFG_UPD_ERR_NET;
+    if (s == UPD_SOCK_INVALID) return upd_netfail(__LINE__);
 #ifdef _WIN32
     u_long nb = 1;
-    if (ioctlsocket(s, FIONBIO, &nb) != 0) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) { upd_sock_close(s); return upd_netfail(__LINE__); }
 #else
-    if (s >= FD_SETSIZE) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+    if (s >= FD_SETSIZE) { upd_sock_close(s); return upd_netfail(__LINE__); }
 #  ifdef SO_NOSIGPIPE
     { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
 #  endif
     {
         int fl = fcntl(s, F_GETFL, 0);
-        if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+        if (fl >= 0) (void)fcntl(s, F_SETFL, fl | O_NONBLOCK);
     }
 #endif
 
@@ -1124,25 +1134,25 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
 #endif
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) { upd_sock_close(s); return upd_netfail(__LINE__); }
 
     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        if (!upd_sock_wouldblock()) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+        if (!upd_sock_wouldblock()) { upd_sock_close(s); return upd_netfail(__LINE__); }
         uint64_t now = upd_now_ms();
         uint64_t conn_ms = (deadline > now) ? (deadline - now) : 0;
         if (conn_ms > 2500ull) conn_ms = 2500ull;
-        if (conn_ms == 0) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+        if (conn_ms == 0) { upd_sock_close(s); return upd_netfail(__LINE__); }
         fd_set wfds, efds;
         FD_ZERO(&wfds); FD_ZERO(&efds);
-        FD_SET(s, &wfds); FD_SET(s, &efds);
+        FD_SET(s, &wfds);
         struct timeval tv = { (long)(conn_ms / 1000ull), (long)((conn_ms % 1000ull) * 1000ull) };
-        int sr = upd_sock_select(s, NULL, &wfds, &efds, &tv);
+        int sr = upd_sock_select(s, NULL, &wfds, NULL, &tv);
         int so_err = 0;
         socklen_t slen = sizeof(so_err);
-        if (sr <= 0 || FD_ISSET(s, &efds) ||
+        if (sr <= 0 ||
             getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
             upd_sock_close(s);
-            return VCFG_UPD_ERR_NET;
+            return upd_netfail(__LINE__);
         }
     }
 
@@ -1151,18 +1161,18 @@ int vcfg_update_http_get_builtin(void *ctx, const char *host, int port, const ch
     int rlen = (port == 80)
         ? snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host)
         : snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", path, host, port);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { upd_sock_close(s); return upd_netfail(__LINE__); }
 
     size_t sent = 0;
     while (sent < (size_t)rlen) {
-        if (upd_now_ms() >= deadline) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+        if (upd_now_ms() >= deadline) { upd_sock_close(s); return upd_netfail(__LINE__); }
         int sflags = 0;
 #ifdef MSG_NOSIGNAL
         sflags |= MSG_NOSIGNAL;
 #endif
         int nw = (int)send(s, req + sent, (int)((size_t)rlen - sent), sflags);
         if (nw > 0) { sent += (size_t)nw; continue; }
-        if (nw == 0 || !upd_sock_wouldblock() || upd_now_ms() >= deadline) { upd_sock_close(s); return VCFG_UPD_ERR_NET; }
+        if (nw == 0 || !upd_sock_wouldblock() || upd_now_ms() >= deadline) { upd_sock_close(s); return upd_netfail(__LINE__); }
         uint64_t now = upd_now_ms(), rem = (deadline > now) ? (deadline - now) : 0;
         (void)upd_sock_wait(s, 1, rem > 250ull ? 250ull : rem);
     }

@@ -3366,7 +3366,8 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
     int key_slot = -1;
     int rc = vcfg_update_check_remote(&env, manual ? &ops : NULL, dev_act, &g_upd_manifest, &key_slot);
     a->upd_busy = 0;
-    vlog("update check manual=%d rc=%d slot=%d\n", manual, rc, key_slot);
+    vlog("update check manual=%d rc=%d slot=%d host=%s port=%d net_line=%d errno=%d\n", manual, rc, key_slot,
+         a->update_host, a->update_port, g_vcfg_upd_net_line, g_vcfg_upd_net_errno);
 
     if (rc == VCFG_UPD_AVAILABLE) {
         g_upd_have_manifest = 1;
