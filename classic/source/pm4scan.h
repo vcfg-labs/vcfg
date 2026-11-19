@@ -219,6 +219,11 @@ typedef struct {
 #define PM4_MAX_CSCOPY 16u
 typedef struct { uint64_t base; uint32_t pitch, fmt, ndec; uint8_t has_c, end_c; } pm4_zop_t;
 typedef struct { uint64_t a, b, bytes; } pm4_cscopy_t;
+typedef struct {
+    uint8_t  seen_cb, seen_t;
+    uint32_t cb_fmt, cb_num, cb_tile, cb_pitch, cb_alloch, cb_info, cb_attrib;
+    uint32_t t_tile, t_dfmt, t_nfmt, t_w, t_h, t_pitch, t6;
+} pm4_pro_disp_t;
 
 typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
@@ -338,6 +343,7 @@ typedef struct {
     uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
+    pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
 } pm4_frame_t;
 
 void pm4_frame_begin(pm4_frame_t *f);

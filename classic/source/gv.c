@@ -3238,6 +3238,65 @@ static void mvw_scan_log(const pm4_frame_t *f)
            ok ? "the canvas can read it (mv mode possible)" : "NOT 1920x1080 Z32F / Z16: no mv mode with this depth");
     } else lg("GVW scan %u: %u vector-like targets, no depth target\n", P.scans, n);
 }
+
+// PS4 Pro read-only PM4 diagnostic (only runs when g_gv_neo > 0; base PS4 never enters).
+// Logs the game's own CB/T# tiling, DCC/CMASK, slice height, and t[6] alt_tile_mode for PM4RT_DISPLAY
+// plus the best depth and velocity target geometry vs display size (up to 3 times per session).
+static void gv_prodiag_scan_log(const pm4_frame_t *f)
+{
+    if (g_gv_neo <= 0 || !f) return;
+    static uint32_t s_pro_logged = 0u, s_pro_seen_mask = 0u;
+    int bz = -1, bv = -1;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if (r->d.depth) {
+            if (bz < 0 || r->zdraws > f->rt[bz].zdraws) bz = (int)i;
+        } else if ((r->nch == 2u || (r->nch == 4u && r->bpp == 8u)) && !(r->flags & PM4RT_DISPLAY) &&
+                   4u * r->w >= g_dw && 4u * r->h >= g_dh) {
+            if (bv < 0 || r->score > f->rt[bv].score || (r->score == f->rt[bv].score && r->draws > f->rt[bv].draws))
+                bv = (int)i;
+        }
+    }
+    uint32_t mask = (f->pro_disp.seen_cb ? 1u : 0u) | (f->pro_disp.seen_t ? 2u : 0u) |
+                    (bz >= 0 && f->rt[bz].zdraws >= 10u ? 4u : 0u) | (bv >= 0 ? 8u : 0u);
+    if (s_pro_logged >= 3u) return;
+    if (s_pro_logged > 0u && (mask & ~s_pro_seen_mask) == 0u) return;
+    s_pro_seen_mask |= mask;
+    s_pro_logged++;
+    const pm4_pro_disp_t *pd = &f->pro_disp;
+    uint32_t dcc = pd->seen_cb ? ((pd->cb_info >> 28) & 1u) : 0u;
+    uint32_t cmask = pd->seen_cb ? ((pd->cb_info >> 14) & 1u) : 0u;
+    uint32_t fclr = pd->seen_cb ? ((pd->cb_info >> 13) & 1u) : 0u;
+    uint32_t alt_neo = pd->seen_t ? ((pd->t6 >> 24) & 1u) : 0u;
+    lg("PRODIAG disp: scan=%u cb=%u cb_tile=%u cb_fmt=%u/%u cb_pitch=%u cb_alloch=%u cb_info=0x%08x cb_attrib=0x%08x "
+       "dcc=%u cmask=%u fclr=%u | t=%u t_tile=%u t_fmt=%u/%u t_sz=%ux%u t_pitch=%u t6=0x%08x alt_neo=%u\n",
+       P.scans, (unsigned)pd->seen_cb, pd->cb_tile, pd->cb_fmt, pd->cb_num, pd->cb_pitch, pd->cb_alloch,
+       pd->cb_info, pd->cb_attrib, dcc, cmask, fclr,
+       (unsigned)pd->seen_t, pd->t_tile, pd->t_dfmt, pd->t_nfmt, pd->t_w, pd->t_h, pd->t_pitch, pd->t6, alt_neo);
+    if (bz >= 0 && bv >= 0) {
+        const pm4_rt_t *z = &f->rt[bz], *v = &f->rt[bv];
+        uint32_t zp_x = g_dw ? (z->w * 100u / g_dw) : 0u, zp_y = g_dh ? (z->h * 100u / g_dh) : 0u;
+        lg("PRODIAG targets: scan=%u disp=%ux%u z=%ux%u(%s,p%u,ah%u,t%u,zd%u,t6=0x%08x) "
+           "v=%ux%u(%s/%s,p%u,ah%u,t%u,sc%d,t6=0x%08x) z_pct=%ux%u\n",
+           P.scans, g_dw, g_dh, z->w, z->h, pm4_fmt_name(1, z->d.fmt), z->d.pitch, z->d.alloc_h, z->d.tile, z->zdraws,
+           z->samp_draw ? z->samp_t[6] : 0u,
+           v->w, v->h, pm4_fmt_name(0, v->d.fmt), pm4_num_name(v->d.num), v->d.pitch, v->d.alloc_h, v->d.tile, v->score,
+           v->samp_draw ? v->samp_t[6] : 0u, zp_x, zp_y);
+    } else if (bz >= 0) {
+        const pm4_rt_t *z = &f->rt[bz];
+        uint32_t zp_x = g_dw ? (z->w * 100u / g_dw) : 0u, zp_y = g_dh ? (z->h * 100u / g_dh) : 0u;
+        lg("PRODIAG targets: scan=%u disp=%ux%u z=%ux%u(%s,p%u,ah%u,t%u,zd%u,t6=0x%08x) v=none z_pct=%ux%u\n",
+           P.scans, g_dw, g_dh, z->w, z->h, pm4_fmt_name(1, z->d.fmt), z->d.pitch, z->d.alloc_h, z->d.tile, z->zdraws,
+           z->samp_draw ? z->samp_t[6] : 0u, zp_x, zp_y);
+    } else if (bv >= 0) {
+        const pm4_rt_t *v = &f->rt[bv];
+        lg("PRODIAG targets: scan=%u disp=%ux%u z=none v=%ux%u(%s/%s,p%u,ah%u,t%u,sc%d,t6=0x%08x) z_pct=0x0\n",
+           P.scans, g_dw, g_dh, v->w, v->h, pm4_fmt_name(0, v->d.fmt), pm4_num_name(v->d.num), v->d.pitch, v->d.alloc_h,
+           v->d.tile, v->score, v->samp_draw ? v->samp_t[6] : 0u);
+    } else {
+        lg("PRODIAG targets: scan=%u disp=%ux%u z=none v=none z_pct=0x0\n", P.scans, g_dw, g_dh);
+    }
+}
 #if GV_FIT
 static void gvf_log(const char *what)
 {
@@ -3627,6 +3686,7 @@ static void probe_scan(void)
         __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     }
     if (g_gvwide) mvw_scan_log(f);
+    if (g_gv_neo > 0) gv_prodiag_scan_log(f);
     if (!g_cam_only_scan && f->draws >= GVW_GAME_DRAWS) {   // profile: gameplay seen; candidate targets (16_16 / full-size depth) to sample
         prof_game_frame(f->draws);
         for (uint32_t i = 0; i < f->nrt; i++) {
@@ -3672,6 +3732,7 @@ static void probe_scan(void)
                     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
                     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
                     if (g_gvwide) mvw_scan_log(f);
+    if (g_gv_neo > 0) gv_prodiag_scan_log(f);
                     mvfg_pick();
                 } else {
                     lg("GVM mv= pin %010llx not active after scan %u (%s, %u draws, dw %u, pin_seen %d, 16_16 cands %d)\n",
