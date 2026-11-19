@@ -598,24 +598,18 @@ def tr_mix_mask(k, s):
     only_b = k.op('and', in_b, k.op('xor', in_a, 'true', 'i1'), 'i1')
     m = k.sel(only_a, f(1), k.sel(only_b, f(0), m_base))
     if s.get('subflags') is not None:
-        from emit import subfix_quarter_eval, _sf_max
+        from emit import subfix_quarter_eval
         word = k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
         subfix = k.compare('ne', k.op('and', word, 256), 0)
         k.e(f'  br i1 {subfix},label %tr_sf,label %tr_sf_done')
         k.e('tr_sf:')
         da_q, db_q, nt_q = subfix_quarter_eval(k, s, x, y, q, m, k.fs(f(1), m), flow_mode='half1', hist_ch2=False)
-        wa_s = k.fm(m, k.fs(f(1), da_q))
-        wb_s = k.fm(k.fs(f(1), m), k.fs(f(1), db_q))
-        tot_s = k.fa(wa_s, wb_s)
-        inv_s = k.fn('amdgcn.rcp', _sf_max(k, tot_s, f(.0001)))
-        m_sf = k.fm(wa_s, inv_s)
-        fb_q = k.clampf(k.fm(k.fs(f(.18), tot_s), f(1 / .18)), 0, 1)
+        sd_q = k.fs(da_q, db_q)
         pos_h = k.index(0, x, y, 512, 270)
-        k.store('protect4', k.op('add', k.op('shl', pos_h, 2), 2), fb_q)
+        k.store('protect4', k.op('add', k.op('shl', pos_h, 2), 2), sd_q)
         k.store('protect4', k.op('add', k.op('shl', pos_h, 2), 3), nt_q)
         k.e('  br label %tr_sf_done')
         k.e('tr_sf_done:')
-        m = k.v(f'phi float [{m},%tbox3_done],[{m_sf},%tr_sf]')
     k.store('zero_weight', i, m)
 
 
@@ -644,10 +638,7 @@ def tr_gather_fast(k, s):
         from emit import subfix_lean_hf_drop, subfix_lean_dest_core, _sf_mad3, _sf_max
         word = k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
         subfix = k.compare('ne', k.op('and', word, 256), 0)
-        hud_v = k.tex('hud', u, v, True, 7)
-        protect = _sf_max(k, k.channel(hud_v, 0), k.sel(subfix, k.channel(hud_v, 2), f(0)))
-    else:
-        protect = k.channel(k.tex('hud', u, v, True, 1), 0)
+    protect = k.channel(k.tex('hud', u, v, True, 1), 0)
     d = [k.channel(field, c) for c in range(4)]
     au = k.fa(u, k.fm(d[0], f(1 / QW)))
     av = k.fa(v, k.fm(d[1], f(1 / QH)))
@@ -693,7 +684,14 @@ def tr_gather_fast(k, s):
             run_sf = k.op('and', subfix, k.op('and', moving, k.compare('ogt', dab, f(.025), 'float'), 'i1'), 'i1')
             k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_done')
             k.e('sf_conf:')
-            da_s, db_s = subfix_lean_hf_drop(k, au, av, bu, bv, ac, bc, dab, sa, sb, w_a, w_b)
+            da_f, db_f = subfix_lean_hf_drop(k, au, av, bu, bv, ac, bc, dab, sa, sb, w_a, w_b)
+            sd_q = k.channel(k.tex('hud', k.op('lshr', x, 2), k.op('lshr', y, 2), mask=15), 2)
+            da_q = _sf_max(k, sd_q, f(0))
+            db_q = _sf_max(k, k.fs(f(0), sd_q), f(0))
+            da_m = _sf_max(k, da_q, da_f)
+            db_m = _sf_max(k, db_q, db_f)
+            da_s = k.fm(da_m, k.fs(f(1), db_m))
+            db_s = k.fm(db_m, k.fs(f(1), da_m))
             wa_s = k.fm(w_a, k.fs(f(1), da_s))
             wb_s = k.fm(w_b, k.fs(f(1), db_s))
             tot_s = k.fa(wa_s, wb_s)

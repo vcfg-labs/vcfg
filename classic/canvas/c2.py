@@ -894,21 +894,16 @@ def c2_out(k, s):
     for wk, n in zip(w, PC.CAND12):
         wn[n] = wk if n not in wn else k.fa(wn[n], wk)
 
-    from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max
+    from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max, _sf_min
     g2_sf = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
     subfix = k.compare('ne', k.op('and', g2_sf, 256), 0)
+    a0 = _c2_rgb_at(k, 'a', x, y)
+    b0 = _c2_rgb_at(k, 'b', x, y)
+    base_acc = [k.fa(k.fm(wn['A0'], a0[j]), k.fm(wn['B0'], b0[j])) for j in range(3)]
     bic = k.compare('ne', k.op('and', pm, 4), 0)
     vbd = _pdesc(k, s, 'cellstat')
     cell = k.op('add', k.op('mul', k.op('lshr', y, 2), QW), k.op('lshr', x, 2))
     vx, vy = _ld2f(k, vbd, k.op('shl', cell, 3))
-    a0 = _c2_rgb_at(k, 'a', x, y)
-    b0 = _c2_rgb_at(k, 'b', x, y)
-    d0_c = _sf_mad3(k, a0, b0)
-    mv0_c = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', vx), k.fn('fabs', vy)), f(4)), f(.25)), 0, 1)
-    tr_a0 = k.sel(subfix, k.fm(k.clampf(k.fm(k.fs(d0_c, f(.060)), f(1 / .040)), 0, 1), mv0_c), f(0))
-    wa0_k = k.fm(wn['A0'], k.fs(f(1), tr_a0))
-    tot = k.fs(tot, k.fs(wn['A0'], wa0_k))
-    base_acc = [k.fa(k.fm(wa0_k, a0[j]), k.fm(wn['B0'], b0[j])) for j in range(3)]
     q1x, q1y = k.fs(X, k.fm(vx, f(.5))), k.fs(Y, k.fm(vy, f(.5)))
     v1x, v1y = _vb_at_pix(k, vbd, PC._near(k, q1x, FW), PC._near(k, q1y, FH))
     q2x, q2y = k.fs(X, k.fm(v1x, f(.5))), k.fs(Y, k.fm(v1y, f(.5)))
@@ -928,7 +923,12 @@ def c2_out(k, s):
     shA_c = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', k.fs(b1[0], X)), k.fn('fabs', k.fs(b1[1], Y))), f(2)), f(.5)), 0, 1)
     shB_c = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', k.fs(q1x, X)), k.fn('fabs', k.fs(q1y, Y))), f(2)), f(.5)), 0, 1)
     sf_mov_c = _sf_max(k, shA_c, shB_c)
-    sf_act_c = k.op('and', subfix, k.compare('ogt', sf_mov_c, f(0), 'float'), 'i1')
+    wa_sc = wn['WAB1']
+    for n_a in ('WAB2', 'WA1', 'SA', 'SAA'):
+        wa_sc = k.fa(wa_sc, wn[n_a])
+    wb_sc = k.fa(k.fa(wn['WB1'], wn['WB2']), wn['SB'])
+    two_wc = k.compare('ogt', _sf_min(k, wa_sc, wb_sc), k.fm(k.fa(wa_sc, wb_sc), f(.05)), 'float')
+    sf_act_c = k.op('and', subfix, k.op('and', two_wc, k.compare('ogt', sf_mov_c, f(0), 'float'), 'i1'), 'i1')
     sf_in_c = f'hj{k.blocks}' if PC.HUDFIX else 'infer'
     k.e(f'  br i1 {sf_act_c},label %sf_c2,label %sf_c2_done')
     k.e('sf_c2:')
@@ -1040,7 +1040,7 @@ def c2_out(k, s):
     avd = k.fa(vd, k.fm(cf1d, f(1 / QH)))
     bud = k.fs(ud, k.fm(cf0d, f(1 / QW)))
     bvd = k.fs(vd, k.fm(cf1d, f(1 / QH)))
-    rgb_d, dlbl = subfix_dest_core(k, s, ud, vd, cf0d, cf1d, aud, avd, bud, bvd, rgb, d0d, b0d, mov_d, 'sf_c2_dpre', '_c2', has_box4=False)
+    rgb_d, dlbl = subfix_dest_core(k, s, ud, vd, cf0d, cf1d, aud, avd, bud, bvd, rgb, d0d, b0d, mov_d, 'sf_c2_dpre', '_c2', has_box4=False, a0=a0d)
     k.e('  br label %sf_c2_ddone')
     k.e('sf_c2_ddone:')
     rgb = [k.v(f'phi float [{rgb[j]},%out_store],[{rgb_d[j]},%{dlbl}]') for j in range(3)]
