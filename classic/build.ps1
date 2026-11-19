@@ -58,4 +58,5 @@ Write-Host "SHA256 $((Get-FileHash "$out/vcfg_classic.prx" -Algorithm SHA256).Ha
 if (-not $Bench -and -not $DevRemote -and $Test -eq 0) {
     Run $cfg.python @('-I', "$root/tools/tests/test_lowmem_valve.py")
     Run $cfg.python @('-I', "$root/tools/tests/test_real_traces.py")
+    Run $cfg.python @('-I', "$root/tools/update/record_build.py", 'build/classic/vcfg_classic.prx')
 }

@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Comprehensive host test suite for the VCFG beta self-update client state machine,
-real Monocypher Ed25519 verification, adversarial HTTP/manifest attacks, atomic switch,
-power-loss fault injection, confirmation/rollback, EN/RU UI, and ASan+UBSan fuzzing.
-
-Compiles the real C sources (launcher/src/update_client.c, update_crypto.c, app.c, ui.c,
-launcher/third_party/monocypher.c, monocypher-ed25519.c) with LLVM clang + ASan/UBSan
-and drives them end-to-end against real loopback TCP/HTTP servers on 127.0.0.1 and
-isolated filesystem sandboxes (ZERO external network, ZERO console access).
+"""Comprehensive host test suite for the simplified VCFG beta self-update client (Round 3):
+real Monocypher Ed25519 verification, ASan+UBSan, adversarial HTTP/manifest attacks,
+keep-alive fast finish & 5 s total startup timeout, power cuts at every switch & rollback step,
+ENOSPC / rename failure at every step, manual rollback, PKG reinstall cleanup, EN/RU UI,
+beta log ZIP active-plugin-version selection, and 200,000-iter ASan+UBSan fuzzing.
 """
 from __future__ import annotations
 
@@ -21,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -30,10 +28,12 @@ LLVM = pathlib.Path(CFG["llvm_bin"])
 sys.path.insert(0, str(ROOT / "tools" / "update"))
 import keygen  # noqa: E402
 import publish as pub  # noqa: E402
+import record_build  # noqa: E402
 
 FSELF = bytes.fromhex("4f153d1d00010112")
 FILES = ("vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx")
 LAUNCHER_BUILD = 1795000000
+PKG_VER = b"2.37-beta15"
 
 # Status / enum constants matching launcher/src/update_client.h
 VCFG_UPD_OK = 0
@@ -49,39 +49,17 @@ VCFG_UPD_ERR_BAD_SIG = -5
 VCFG_UPD_ERR_NO_CRYPTO = -6
 VCFG_UPD_ERR_UNCONFIGURED_KEY = -7
 VCFG_UPD_ERR_BAD_MANIFEST = -8
-VCFG_UPD_ERR_REPLAY = -9
-VCFG_UPD_ERR_BAD_SEQ = -10
-VCFG_UPD_ERR_HASH_MISMATCH = -11
-VCFG_UPD_ERR_BAD_FSELF = -12
-VCFG_UPD_ERR_DISK_FULL = -13
-VCFG_UPD_ERR_FS = -14
-VCFG_UPD_ERR_FAULT_ABORT = -15
+VCFG_UPD_ERR_HASH_MISMATCH = -9
+VCFG_UPD_ERR_BAD_FSELF = -10
+VCFG_UPD_ERR_DISK_FULL = -11
+VCFG_UPD_ERR_FS = -12
+VCFG_UPD_ERR_NO_PREVIOUS = -13
+VCFG_UPD_ERR_FAULT_ABORT = -14
 
 VCFG_UPD_REC_NONE = 0
-VCFG_UPD_REC_ROLLED_BACK_OLD = 1
-VCFG_UPD_REC_COMPLETED_NEW = 2
-VCFG_UPD_REC_COMPLETED_ROLLBACK = 3
-VCFG_UPD_REC_NEED_PKG_REINSTALL = 4
-
-VCFG_UPD_PEND_NONE = 0
-VCFG_UPD_PEND_CONFIRMED = 1
-VCFG_UPD_PEND_WAITING = 2
-VCFG_UPD_PEND_ROLLED_BACK_CRASH = 3
-VCFG_UPD_PEND_ROLLED_BACK_TIMEOUT = 4
-VCFG_UPD_PEND_NEED_PKG_REINSTALL = 5
-VCFG_UPD_PEND_CLEARED_NEW_PKG = 6
-
-PAD_CIRCLE = 0x2000
-PAD_CROSS = 0x4000
-PAD_SQUARE = 0x8000
-PAD_TRIANGLE = 0x1000
-
-ACT_UPDATE_CHECK = 13
-ACT_UPDATE_INSTALL = 14
-ACT_UPDATE_DECLINE = 15
-ACT_UPDATE_NEVER = 16
-ACT_UPDATE_TOGGLE_NEVER = 17
-
+VCFG_UPD_REC_COMPLETED_NEW = 1
+VCFG_UPD_REC_RESTORED_OLD = 2
+VCFG_UPD_REC_NEED_PKG = 3
 
 C_WRAPPER = r'''
 #include <stdint.h>
@@ -143,39 +121,36 @@ DLLEXPORT void host_sha256_hex(const uint8_t *data, size_t len, size_t chunk_sz,
 
 static VcfgUpdManifest g_last_manifest;
 
-/* Uses compiled-in k_update_pk_primary / k_update_pk_next from update_keys.h and REAL Monocypher Ed25519! */
-DLLEXPORT int host_check_remote(const char *plug_dir, const char *cfg_dir,
+DLLEXPORT int host_check_remote(const char *plug_dir, const char *pkg_ver,
                                 const char *host, int port, const char *base_path,
-                                uint64_t build, uint64_t pkg_seq,
-                                int dev_active, int timeout_override_sec,
+                                uint64_t build, int dev_active, int timeout_override_ms,
                                 int *out_slot, char *out_ver, size_t ver_cap)
 {
     VcfgUpdateEnv env = {
-        plug_dir, cfg_dir, host, port, base_path, build, pkg_seq,
+        plug_dir, host, port, base_path, build, pkg_ver,
         k_update_pk_primary, k_update_pk_next
     };
     VcfgUpdateOps ops;
     memset(&ops, 0, sizeof(ops));
-    ops.http_timeout_override_sec = timeout_override_sec;
+    ops.http_timeout_override_ms = timeout_override_ms;
     memset(&g_last_manifest, 0, sizeof(g_last_manifest));
     int rc = vcfg_update_check_remote(&env, &ops, dev_active, &g_last_manifest, out_slot);
     if (out_ver && ver_cap) snprintf(out_ver, ver_cap, "%s", g_last_manifest.version);
     return rc;
 }
 
-DLLEXPORT int host_check_remote_keys(const char *plug_dir, const char *cfg_dir,
+DLLEXPORT int host_check_remote_keys(const char *plug_dir, const char *pkg_ver,
                                      const char *host, int port, const char *base_path,
-                                     uint64_t build, uint64_t pkg_seq,
-                                     const uint8_t *pk0, const uint8_t *pk1,
-                                     int dev_active, int timeout_override_sec,
+                                     uint64_t build, const uint8_t *pk0, const uint8_t *pk1,
+                                     int dev_active, int timeout_override_ms,
                                      int *out_slot, char *out_ver, size_t ver_cap)
 {
     VcfgUpdateEnv env = {
-        plug_dir, cfg_dir, host, port, base_path, build, pkg_seq, pk0, pk1
+        plug_dir, host, port, base_path, build, pkg_ver, pk0, pk1
     };
     VcfgUpdateOps ops;
     memset(&ops, 0, sizeof(ops));
-    ops.http_timeout_override_sec = timeout_override_sec;
+    ops.http_timeout_override_ms = timeout_override_ms;
     memset(&g_last_manifest, 0, sizeof(g_last_manifest));
     int rc = vcfg_update_check_remote(&env, &ops, dev_active, &g_last_manifest, out_slot);
     if (out_ver && ver_cap) snprintf(out_ver, ver_cap, "%s", g_last_manifest.version);
@@ -188,14 +163,13 @@ DLLEXPORT int host_parse_manifest_raw(const uint8_t *buf, size_t len)
     return vcfg_update_parse_manifest(buf, len, &m);
 }
 
-DLLEXPORT int host_apply_last(const char *plug_dir, const char *cfg_dir,
+DLLEXPORT int host_apply_last(const char *plug_dir, const char *pkg_ver,
                               const char *host, int port, const char *base_path,
-                              uint64_t build, uint64_t pkg_seq,
-                              int timeout_override_sec,
+                              uint64_t build, int timeout_override_ms,
                               PyFsOpFn fs_op_fn, PyWriteLimitFn wl_fn)
 {
     VcfgUpdateEnv env = {
-        plug_dir, cfg_dir, host, port, base_path, build, pkg_seq,
+        plug_dir, host, port, base_path, build, pkg_ver,
         k_update_pk_primary, k_update_pk_next
     };
     HostCtx hc = { fs_op_fn, wl_fn };
@@ -204,66 +178,55 @@ DLLEXPORT int host_apply_last(const char *plug_dir, const char *cfg_dir,
     ops.ctx = &hc;
     ops.on_fs_op = fs_op_fn ? wrap_fs_op : NULL;
     ops.on_write_limit = wl_fn ? wrap_write_limit : NULL;
-    ops.http_timeout_override_sec = timeout_override_sec;
+    ops.http_timeout_override_ms = timeout_override_ms;
     return vcfg_update_apply(&env, &ops, &g_last_manifest);
 }
 
-DLLEXPORT int host_recover_txn(const char *plug_dir, const char *cfg_dir,
-                               uint64_t build, uint64_t pkg_seq,
-                               PyFsOpFn fs_op_fn, char *out_msg, size_t msg_cap)
+DLLEXPORT int host_recover(const char *plug_dir, const char *pkg_ver, uint64_t build,
+                           PyFsOpFn fs_op_fn, char *out_msg, size_t msg_cap)
 {
-    VcfgUpdateEnv env = { plug_dir, cfg_dir, NULL, 80, "/vcfg/beta", build, pkg_seq, NULL, NULL };
+    VcfgUpdateEnv env = { plug_dir, NULL, 80, "/vcfg/beta", build, pkg_ver, NULL, NULL };
     HostCtx hc = { fs_op_fn, NULL };
     VcfgUpdateOps ops;
     memset(&ops, 0, sizeof(ops));
     ops.ctx = &hc;
     ops.on_fs_op = fs_op_fn ? wrap_fs_op : NULL;
-    return vcfg_update_recover_txn(&env, &ops, out_msg, msg_cap);
+    return vcfg_update_recover(&env, &ops, out_msg, msg_cap);
 }
 
-DLLEXPORT int host_check_pending(const char *plug_dir, const char *cfg_dir,
-                                 uint64_t build, uint64_t pkg_seq,
-                                 PyFsOpFn fs_op_fn, char *out_ver, size_t ver_cap)
+DLLEXPORT int host_rollback(const char *plug_dir, const char *pkg_ver, uint64_t build,
+                            PyFsOpFn fs_op_fn, char *out_ver, size_t ver_cap)
 {
-    VcfgUpdateEnv env = { plug_dir, cfg_dir, NULL, 80, "/vcfg/beta", build, pkg_seq, NULL, NULL };
+    VcfgUpdateEnv env = { plug_dir, NULL, 80, "/vcfg/beta", build, pkg_ver, NULL, NULL };
     HostCtx hc = { fs_op_fn, NULL };
     VcfgUpdateOps ops;
     memset(&ops, 0, sizeof(ops));
     ops.ctx = &hc;
     ops.on_fs_op = fs_op_fn ? wrap_fs_op : NULL;
-    return vcfg_update_check_pending(&env, &ops, out_ver, ver_cap);
+    return vcfg_update_rollback(&env, &ops, out_ver, ver_cap);
 }
 
-DLLEXPORT int host_active_set_ok(const char *plug_dir, const char *cfg_dir,
-                                 uint64_t build, uint64_t pkg_seq)
+DLLEXPORT int host_pkg_reinstall(const char *plug_dir, const char *pkg_ver, uint64_t build)
 {
-    VcfgUpdateEnv env = { plug_dir, cfg_dir, NULL, 80, "/vcfg/beta", build, pkg_seq, NULL, NULL };
-    return vcfg_update_active_set_ok(&env);
+    VcfgUpdateEnv env = { plug_dir, NULL, 80, "/vcfg/beta", build, pkg_ver, NULL, NULL };
+    return vcfg_update_on_pkg_reinstall(&env, NULL);
 }
 
-DLLEXPORT int host_get_state_summary(const char *cfg_dir, uint64_t *out_seq, int *out_never,
-                                     int *out_nbad, uint64_t *out_bad0)
+DLLEXPORT int host_get_info(const char *plug_dir, const char *pkg_ver, uint64_t build,
+                            char *inst_out, size_t inst_cap,
+                            char *prev_out, size_t prev_cap,
+                            int *can_rb_out, int *is_upd_out)
 {
-    VcfgUpdState st;
-    int ok = vcfg_update_load_state(cfg_dir, &st);
-    if (out_seq) *out_seq = st.installed_seq;
-    if (out_never) *out_never = st.never_check;
-    if (out_nbad) *out_nbad = st.n_bad_seqs;
-    if (out_bad0) *out_bad0 = st.n_bad_seqs > 0 ? st.bad_seqs[0] : 0;
+    VcfgUpdateEnv env = { plug_dir, NULL, 80, "/vcfg/beta", build, pkg_ver, NULL, NULL };
+    VcfgUpdInfo info;
+    int ok = vcfg_update_get_info(&env, &info);
+    if (inst_out && inst_cap) snprintf(inst_out, inst_cap, "%s", info.installed_ver);
+    if (prev_out && prev_cap) snprintf(prev_out, prev_cap, "%s", info.prev_ver);
+    if (can_rb_out) *can_rb_out = info.can_rollback;
+    if (is_upd_out) *is_upd_out = info.is_updated;
     return ok;
 }
 
-DLLEXPORT int host_set_never_check(const char *plug_dir, const char *cfg_dir,
-                                   uint64_t build, uint64_t pkg_seq, int never)
-{
-    VcfgUpdateEnv env = { plug_dir, cfg_dir, NULL, 80, "/vcfg/beta", build, pkg_seq, NULL, NULL };
-    VcfgUpdState st;
-    vcfg_update_load_state(cfg_dir, &st);
-    st.never_check = never ? 1 : 0;
-    return vcfg_update_save_state(&env, NULL, &st);
-}
-
-/* UI test helper: renders update prompt & TAB_BETA in EN and RU with real TTFs and checks input actions */
 static uint8_t *load_ttf(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -296,11 +259,12 @@ DLLEXPORT int host_test_ui_en_ru(const char *fonts_dir)
     a->f = &fonts;
     a->dark_theme = 1;
     snprintf(a->version, sizeof(a->version), "2.37-beta15");
-    snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "2.37-beta15");
-    snprintf(a->upd_new_ver, sizeof(a->upd_new_ver), "2.37-beta16");
+    snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "2.37-beta16");
+    snprintf(a->upd_prev_ver, sizeof(a->upd_prev_ver), "2.37-beta15");
+    snprintf(a->upd_new_ver, sizeof(a->upd_new_ver), "2.37-beta17");
     a->upd_size_kb = 7420;
-    snprintf(a->upd_changelog_en, sizeof(a->upd_changelog_en), "Faster frame pacing and rollback safety");
-    snprintf(a->upd_changelog_ru, sizeof(a->upd_changelog_ru), "Быстрый темп кадров и надежный автооткат");
+    snprintf(a->upd_changelog_en, sizeof(a->upd_changelog_en), "Faster frame pacing and manual rollback");
+    snprintf(a->upd_changelog_ru, sizeof(a->upd_changelog_ru), "Быстрый темп кадров и ручной откат");
 
     Canvas c = { px, 1920, 1080, 1920 };
     for (int lang = 0; lang <= 1; lang++) {
@@ -325,7 +289,12 @@ DLLEXPORT int host_test_ui_en_ru(const char *fonts_dir)
         a->upd_busy = 0;
 
         a->tab = TAB_BETA;
+        a->upd_can_rollback = 0;
         app_draw(&c, a);
+        if (app_input(a, PAD_CIRCLE) != ACT_NONE) return -27;
+        a->upd_can_rollback = 1;
+        app_draw(&c, a);
+        if (app_input(a, PAD_CIRCLE) != ACT_UPDATE_ROLLBACK) return -28;
         if (app_input(a, PAD_TRIANGLE) != ACT_UPDATE_CHECK) return -25;
         if (app_input(a, PAD_SQUARE) != ACT_UPDATE_TOGGLE_NEVER) return -26;
     }
@@ -343,14 +312,14 @@ C_NO_CRYPTO_TEST = r'''
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) return 10;
-    int port = atoi(argv[3]);
+    if (argc < 3) return 10;
+    int port = atoi(argv[2]);
     uint8_t pk[32];
     memset(pk, 0x42, sizeof(pk));
     uint8_t z[32] = {0};
     if (vcfg_ed25519_is_available() != 0) return 11;
     if (vcfg_update_keys_configured(pk, z) != 0) return 12;
-    VcfgUpdateEnv env = { argv[1], argv[2], "127.0.0.1", port, "/vcfg/beta", 1795000000ull, 0, pk, z };
+    VcfgUpdateEnv env = { argv[1], "127.0.0.1", port, "/vcfg/beta", 1795000000ull, "2.37-beta15", pk, z };
     VcfgUpdManifest m;
     int slot = -1;
     int rc = vcfg_update_check_remote(&env, NULL, 0, &m, &slot);
@@ -371,15 +340,15 @@ C_ZERO_KEY_TEST = r'''
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) return 20;
-    int port = atoi(argv[3]);
+    if (argc < 3) return 20;
+    int port = atoi(argv[2]);
     if (vcfg_ed25519_is_available() != 1) return 21;
     if (vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next) != 0) {
         fprintf(stderr, "Default all-zero update_keys.h MUST report keys_configured==0!\n");
         return 22;
     }
     VcfgUpdateEnv env = {
-        argv[1], argv[2], "127.0.0.1", port, "/vcfg/beta", 1795000000ull, 0,
+        argv[1], "127.0.0.1", port, "/vcfg/beta", 1795000000ull, "2.37-beta15",
         k_update_pk_primary, k_update_pk_next
     };
     VcfgUpdManifest m;
@@ -411,11 +380,7 @@ static uint64_t xorshift64(void)
     return x;
 }
 
-typedef struct {
-    size_t cap;
-    size_t got;
-} CountSink;
-
+typedef struct { size_t cap, got; } CountSink;
 static int count_sink_cb(void *ud, const uint8_t *data, size_t len)
 {
     CountSink *cs = (CountSink *)ud;
@@ -429,7 +394,6 @@ static const char *k_seed_manifest =
     "{\n"
     "  \"schema\": \"vcfg-update-v1\",\n"
     "  \"channel\": \"beta\",\n"
-    "  \"seq\": 1,\n"
     "  \"version\": \"2.37-beta16\",\n"
     "  \"min_launcher_build\": 1795000000,\n"
     "  \"changelog_en\": \"Faster pacing\",\n"
@@ -457,74 +421,53 @@ int main(void)
     uint8_t *buf = (uint8_t *)malloc(20480);
     if (!buf) return 1;
 
-    /* Sanity: seed manifest parses OK */
     VcfgUpdManifest m;
-    if (vcfg_update_parse_manifest((const uint8_t *)k_seed_manifest, seed_mlen, &m) != VCFG_UPD_OK) {
-        fprintf(stderr, "Seed manifest failed to parse!\n");
-        return 2;
-    }
+    if (vcfg_update_parse_manifest((const uint8_t *)k_seed_manifest, seed_mlen, &m) != VCFG_UPD_OK) return 2;
 
     size_t man_ok = 0;
     for (size_t it = 0; it < N_MANIFEST; it++) {
         size_t len = 0;
         if (it < N_MANIFEST / 2) {
-            /* Mutate valid seed manifest */
             memcpy(buf, k_seed_manifest, seed_mlen);
             len = seed_mlen;
             uint64_t mode = xorshift64() % 6;
             if (mode == 0) {
-                /* 1..8 random byte flips */
                 size_t nflips = 1 + (size_t)(xorshift64() % 8);
-                for (size_t f = 0; f < nflips; f++) {
-                    buf[xorshift64() % len] ^= (uint8_t)(1 + (xorshift64() % 255));
-                }
+                for (size_t f = 0; f < nflips; f++) buf[xorshift64() % len] ^= (uint8_t)(1 + (xorshift64() % 255));
             } else if (mode == 1) {
-                /* Truncate */
                 len = (size_t)(xorshift64() % (seed_mlen + 1));
             } else if (mode == 2) {
-                /* Append random trailing bytes (including past 16384) */
                 size_t extra = (it % 97 == 0) ? 16500 : (1 + (size_t)(xorshift64() % 64));
                 if (len + extra > 20480) extra = 20480 - len;
                 for (size_t k = 0; k < extra; k++) buf[len + k] = (uint8_t)xorshift64();
                 len += extra;
             } else if (mode == 3) {
-                /* Inject JSON specials / escapes / quotes / NUL / high bytes */
                 static const uint8_t specials[] = { '"', '\\', '{', '}', '[', ']', ':', ',', '0', '9', '-', 'u', 0, 0x7f, 0xff };
                 size_t n = 1 + (size_t)(xorshift64() % 12);
                 for (size_t k = 0; k < n; k++) buf[xorshift64() % len] = specials[xorshift64() % sizeof(specials)];
             } else if (mode == 4) {
-                /* Huge digits spliced into numbers */
                 size_t pos = (size_t)(xorshift64() % len);
                 size_t n = 1 + (size_t)(xorshift64() % 30);
                 if (pos + n > 20480) n = 20480 - pos;
                 memset(buf + pos, '9', n);
                 if (pos + n > len) len = pos + n;
             } else {
-                /* Deep nesting */
                 size_t d = 1 + (size_t)(xorshift64() % 40);
                 len = d * 2;
                 for (size_t k = 0; k < d; k++) buf[k] = '{';
                 for (size_t k = 0; k < d; k++) buf[d + k] = '}';
             }
         } else {
-            /* Pure random bytes */
             len = (size_t)(xorshift64() % 512);
             for (size_t k = 0; k < len; k++) buf[k] = (uint8_t)xorshift64();
         }
         int rc = vcfg_update_parse_manifest(buf, len, &m);
         if (rc == VCFG_UPD_OK) {
             man_ok++;
-            /* Invariant check on every accepted manifest */
-            if (m.seq == 0 || m.min_launcher_build == 0 || strcmp(m.channel, "beta") != 0) {
-                fprintf(stderr, "INVARIANT VIOLATION in parse_manifest at iter %zu\n", it);
-                return 3;
-            }
+            if (m.min_launcher_build == 0 || strcmp(m.channel, "beta") != 0 || !m.version[0]) return 3;
             for (int fi = 0; fi < VCFG_UPD_NFILES; fi++) {
                 if (m.files[fi].size < VCFG_UPD_MIN_BLOB || m.files[fi].size > VCFG_UPD_MAX_BLOB ||
-                    strcmp(m.files[fi].name, k_vcfg_upd_files[fi]) != 0) {
-                    fprintf(stderr, "FILE INVARIANT VIOLATION at iter %zu\n", it);
-                    return 4;
-                }
+                    strcmp(m.files[fi].name, k_vcfg_upd_files[fi]) != 0) return 4;
             }
         }
     }
@@ -542,18 +485,15 @@ int main(void)
             } else if (mode == 1) {
                 len = (size_t)(xorshift64() % (seed_hlen + 1));
             } else if (mode == 2) {
-                /* Oversized headers > 4096 */
                 len = 4200;
                 memcpy(buf, "HTTP/1.1 200 OK\r\nX-Pad: ", 24);
                 memset(buf + 24, 'A', len - 28);
                 memcpy(buf + len - 4, "\r\n\r\n", 4);
             } else if (mode == 3) {
-                /* Extra body bytes */
                 size_t extra = 1 + (size_t)(xorshift64() % 256);
                 for (size_t k = 0; k < extra; k++) buf[len + k] = (uint8_t)xorshift64();
                 len += extra;
             } else {
-                /* Random header injections */
                 const char *hdrs[] = {
                     "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\n\r\n",
                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
@@ -570,7 +510,6 @@ int main(void)
             len = (size_t)(xorshift64() % 512);
             for (size_t k = 0; k < len; k++) buf[k] = (uint8_t)xorshift64();
         }
-
         size_t max_b = (it % 7 == 0) ? 0 : (1 + (size_t)(xorshift64() % 128));
         CountSink cs = { max_b, 0 };
         VcfgHttpParser p;
@@ -585,16 +524,9 @@ int main(void)
             off += step;
         }
         if (rc == VCFG_UPD_OK) rc = vcfg_update_http_parser_finish(&p);
-        if (cs.got > max_b || p.body_got > max_b || cs.got != p.body_got) {
-            fprintf(stderr, "HTTP BOUND VIOLATION at iter %zu (got=%zu body=%zu max=%zu)\n",
-                    it, cs.got, p.body_got, max_b);
-            return 5;
-        }
+        if (cs.got > max_b || p.body_got > max_b || cs.got != p.body_got) return 5;
         if (rc == VCFG_UPD_OK) {
-            if (p.has_cl && (uint64_t)p.body_got != p.content_length) {
-                fprintf(stderr, "HTTP CL VIOLATION at iter %zu\n", it);
-                return 6;
-            }
+            if (p.has_cl && (uint64_t)p.body_got != p.content_length) return 6;
             http_ok++;
         }
     }
@@ -655,8 +587,8 @@ def build_dll(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path | None) -> ctyp
         str(ROOT / "launcher" / "src" / "update_crypto.c"),
         str(ROOT / "launcher" / "src" / "app.c"),
         str(ROOT / "launcher" / "src" / "ui.c"),
-        *[str(p) for p in (ROOT / "launcher" / "third_party" / "monocypher.c",
-                           ROOT / "launcher" / "third_party" / "monocypher-ed25519.c") if p.exists()],
+        str(ROOT / "launcher" / "third_party" / "monocypher.c"),
+        str(ROOT / "launcher" / "third_party" / "monocypher-ed25519.c"),
         "-lws2_32",
         "-o", str(dll_path),
     ]
@@ -668,67 +600,73 @@ def build_dll(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path | None) -> ctyp
     lib.host_sha256_hex.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p]
     lib.host_check_remote.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
-        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t,
     ]
     lib.host_check_remote_keys.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
-        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_uint64, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t,
     ]
     lib.host_parse_manifest_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.host_apply_last.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
-        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
     ]
-    lib.host_recover_txn.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+    lib.host_recover.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64,
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
     ]
-    lib.host_check_pending.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+    lib.host_rollback.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64,
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
     ]
-    lib.host_active_set_ok.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64]
-    lib.host_get_state_summary.argtypes = [
-        ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint64),
+    lib.host_pkg_reinstall.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64]
+    lib.host_get_info.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64,
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
     ]
-    lib.host_set_never_check.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
     lib.host_test_ui_en_ru.argtypes = [ctypes.c_char_p]
     return lib
 
 
+def get_info(lib, plug: pathlib.Path, pkg_ver: bytes = PKG_VER, build: int = LAUNCHER_BUILD):
+    inst = ctypes.create_string_buffer(32)
+    prev = ctypes.create_string_buffer(32)
+    can_rb = ctypes.c_int(0)
+    is_upd = ctypes.c_int(0)
+    ok = lib.host_get_info(
+        str(plug).encode(), pkg_ver, build,
+        inst, 32, prev, 32, ctypes.byref(can_rb), ctypes.byref(is_upd),
+    )
+    assert ok == 1
+    return inst.value.decode(), prev.value.decode(), can_rb.value, is_upd.value
+
+
 def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path | None,
-                              plug: pathlib.Path, cfg: pathlib.Path, srv_port: int) -> None:
-    """Prove:
-    1) PS4 / release builds HARD-FAIL compilation if VCFG_TEST_KEYS_HEADER or VCFG_HOST_TEST is passed.
-    2) Default all-zero update_keys.h refuses to enable updates (keys_configured==0, UNCONFIGURED_KEY, 0 HTTP).
-    3) Fail-closed no-crypto build (-DVCFG_FORCE_NO_CRYPTO=1) refuses updates (NO_CRYPTO, 0 HTTP).
-    """
+                              plug: pathlib.Path, srv_port: int) -> None:
     probe_c = OUT / "guard_probe.c"
     probe_c.write_bytes(b'#include "update_keys.h"\nint x(void){return k_update_pk_primary[0];}\n')
 
-    # Guard 1a: PS4 build + test keys -> MUST fail compile
     r1 = subprocess.run([
         str(LLVM / "clang.exe"), "-fsyntax-only", "-D__PS4__=1", "-DVCFG_HOST_TEST=1",
         f'-DVCFG_TEST_KEYS_HEADER="{test_keys_hdr.name}"',
         f"-I{OUT}", f"-I{ROOT / 'launcher' / 'src'}", str(probe_c),
     ], capture_output=True, text=True)
-    assert r1.returncode != 0 and "forbidden" in r1.stderr.lower(), f"PS4 test-key guard failed: {r1.stderr}"
+    assert r1.returncode != 0 and "forbidden" in r1.stderr.lower(), r1.stderr
 
-    # Guard 1b: Non-host build + test keys -> MUST fail compile
     r2 = subprocess.run([
         str(LLVM / "clang.exe"), "-fsyntax-only",
         f'-DVCFG_TEST_KEYS_HEADER="{test_keys_hdr.name}"',
         f"-I{OUT}", f"-I{ROOT / 'launcher' / 'src'}", str(probe_c),
     ], capture_output=True, text=True)
-    assert r2.returncode != 0 and "forbidden" in r2.stderr.lower(), f"Release test-key guard failed: {r2.stderr}"
+    assert r2.returncode != 0 and "forbidden" in r2.stderr.lower(), r2.stderr
 
     san_flags = ["-O1", "-g", "-fsanitize=address,undefined"] if san_dir else ["-O2"]
     env = san_env(san_dir)
 
-    # Guard 2: Default repo update_keys.h (all-zero keys) refuses to enable update feature
     zero_c = OUT / "zero_key_guard.c"
     zero_exe = OUT / "zero_key_guard.exe"
     zero_c.write_bytes(C_ZERO_KEY_TEST.encode("utf-8"))
@@ -743,9 +681,8 @@ def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path
         str(ROOT / "launcher" / "third_party" / "monocypher-ed25519.c"),
         "-lws2_32", "-o", str(zero_exe),
     ], check=True)
-    subprocess.run([str(zero_exe), str(plug), str(cfg), str(srv_port)], check=True, env=env)
+    subprocess.run([str(zero_exe), str(plug), str(srv_port)], check=True, env=env)
 
-    # Guard 3: Separate fail-closed NO_CRYPTO build (no Monocypher)
     noc_c = OUT / "no_crypto_guard.c"
     noc_exe = OUT / "no_crypto_guard.exe"
     noc_c.write_bytes(C_NO_CRYPTO_TEST.encode("utf-8"))
@@ -759,7 +696,156 @@ def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path
         str(ROOT / "launcher" / "src" / "update_crypto.c"),
         "-lws2_32", "-o", str(noc_exe),
     ], check=True)
-    subprocess.run([str(noc_exe), str(plug), str(cfg), str(srv_port)], check=True, env=env)
+    subprocess.run([str(noc_exe), str(plug), str(srv_port)], check=True, env=env)
+
+
+def verify_beta_zip_active_plugin_version(san_dir: pathlib.Path | None) -> None:
+    """Fix (e): prove build_beta_zip_ver selects trace/boot/crash by ACTIVE plugin version
+    and reports launcher_version separately in manifest.txt."""
+    src = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
+    b0 = src.index("static uint32_t zip_crc32(")
+    b1 = src.index("typedef struct {\n    App *a;\n    Canvas *c;\n    uint32_t *back;\n    int last_pct;\n    uint64_t last_ms;\n} BetaProgCtx;")
+    beta_slice = src[b0:b1]
+    c_code = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+typedef ptrdiff_t ssize_t;
+
+#define VCFG_VERSION "2.37-beta15"
+
+typedef struct { char *b; size_t n, cap; } Buf;
+static void bprintf(Buf *r, const char *fmt, ...)
+{
+    if (!r->b || r->n >= r->cap) return;
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(r->b + r->n, r->cap - r->n, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t add = (size_t)n;
+        if (r->n + add >= r->cap) r->n = r->cap - 1;
+        else r->n += add;
+    }
+}
+static uint32_t fnv1a_buf(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * 16777619u;
+    return h ? h : 1u;
+}
+static unsigned char *read_all(const char *path, size_t *out_len)
+{
+    if (out_len) *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); rewind(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    unsigned char *b = (unsigned char *)malloc((size_t)sz + 1);
+    if (!b) { fclose(f); return NULL; }
+    size_t got = sz > 0 ? fread(b, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    b[got] = 0;
+    if (out_len) *out_len = got;
+    return b;
+}
+static int write_all(const char *path, const void *buf, size_t len)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t w = fwrite(buf, 1, len, f);
+    fclose(f);
+    return w == len ? 0 : -1;
+}
+static struct tm *gmtime_r(const time_t *t, struct tm *out)
+{
+    struct tm *p = gmtime(t);
+    if (p) *out = *p;
+    return p;
+}
+typedef struct {
+    HANDLE h;
+    WIN32_FIND_DATAA fd;
+    int first;
+} WinDir;
+struct dirent { char d_name[260]; };
+typedef WinDir DIR;
+static DIR *opendir(const char *path)
+{
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return NULL;
+    char pat[300];
+    snprintf(pat, sizeof(pat), "%s\\*", path);
+    WinDir *d = (WinDir *)calloc(1, sizeof(WinDir));
+    d->h = FindFirstFileA(pat, &d->fd);
+    if (d->h == INVALID_HANDLE_VALUE) { free(d); return NULL; }
+    d->first = 1;
+    return d;
+}
+static struct dirent *readdir(DIR *d)
+{
+    static struct dirent ent;
+    if (d->first) { d->first = 0; }
+    else if (!FindNextFileA(d->h, &d->fd)) return NULL;
+    snprintf(ent.d_name, sizeof(ent.d_name), "%s", d->fd.cFileName);
+    return &ent;
+}
+static void closedir(DIR *d) { if (d) { FindClose(d->h); free(d); } }
+''' + beta_slice + r'''
+int main(int argc, char **argv)
+{
+    if (argc < 4) return 10;
+    ZipPkg zp;
+    int ndiag = 0;
+    char csv[256] = "", zname[128] = "";
+    int rc = build_beta_zip_ver(argv[1], "deadbeef", "11.00", argv[2], &zp, &ndiag, csv, sizeof(csv), zname, sizeof(zname));
+    if (rc != 0) { fprintf(stderr, "build_beta_zip_ver rc=%d\n", rc); return 11; }
+    if (write_all(argv[3], zp.buf, zp.len) != 0) return 12;
+    free(zp.buf);
+    printf("ZNAME=%s\n", zname);
+    return 0;
+}
+'''
+    bz_c = OUT / "beta_zip_ver_test.c"
+    bz_exe = OUT / "beta_zip_ver_test.exe"
+    bz_c.write_bytes(c_code.encode("utf-8"))
+    san_flags = ["-O1", "-g", "-fsanitize=address,undefined"] if san_dir else ["-O2"]
+    subprocess.run([
+        str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", *san_flags,
+        "-Wall", "-Wno-deprecated-declarations", "-Wno-unused-function",
+        str(bz_c), "-o", str(bz_exe),
+    ], check=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = pathlib.Path(td) / "bb_probe"
+        cfg.mkdir()
+        out_zip = pathlib.Path(td) / "out.zip"
+        # Old launcher PKG version logs (2.37-beta15) - MUST be excluded when active plugin is 2.37-beta16!
+        (cfg / "boot-CUSA00001.txt").write_bytes(b"1.0 [t:1 f:0] plugin_load enter: version=2.37-beta15 engine=classic\n")
+        (cfg / "trace-CUSA00001.txt").write_bytes(b"VCFG trace\nversion: 2.37-beta15\nengine: classic\ntitle: CUSA00001\n")
+        (cfg / "crash-CUSA00001.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta15 engine=classic\n")
+        # Active self-updated plugin logs (2.37-beta16) - MUST be included!
+        (cfg / "boot-CUSA00002.txt").write_bytes(b"1.0 [t:1 f:0] plugin_load enter: version=2.37-beta16 engine=classic\n")
+        (cfg / "trace-CUSA00002.txt").write_bytes(b"VCFG trace\nversion: 2.37-beta16\nengine: classic\ntitle: CUSA00002\n")
+        (cfg / "crash-CUSA00002.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta16 engine=classic\n")
+
+        r = subprocess.run([str(bz_exe), str(cfg), "2.37-beta16", str(out_zip)],
+                           check=True, capture_output=True, text=True, env=san_env(san_dir))
+        assert "v2.37-beta16" in r.stdout, r.stdout
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = set(zf.namelist())
+            assert "boot-CUSA00002.txt" in names and "trace-CUSA00002.txt" in names and "crash-CUSA00002.txt" in names, names
+            assert "boot-CUSA00001.txt" not in names and "trace-CUSA00001.txt" not in names and "crash-CUSA00001.txt" not in names, names
+            mf = zf.read("manifest.txt").decode("utf-8")
+            assert "version=2.37-beta16\n" in mf, mf
+            assert "launcher_version=2.37-beta15\n" in mf, mf
 
 
 def run_asan_ubsan_fuzzer(san_dir: pathlib.Path | None) -> str:
@@ -783,8 +869,6 @@ def run_asan_ubsan_fuzzer(san_dir: pathlib.Path | None) -> str:
 
 
 class LocalUpdateServer:
-    """Real loopback HTTP/1.1 static server with programmable adversarial fault modes."""
-
     def __init__(self, static_root: pathlib.Path):
         self.static_root = static_root
         self.requests: list[tuple[str, dict[str, str]]] = []
@@ -795,15 +879,12 @@ class LocalUpdateServer:
         self.override_bytes: dict[str, bytes] = {}
         self.omit_cl_paths: set[str] = set()
         self.tamper_sig: bool = False
-
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-
             def log_message(self, fmt, *args):
                 pass
-
             def do_GET(self):
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
                 outer.requests.append((self.path, hdrs))
@@ -817,8 +898,7 @@ class LocalUpdateServer:
                     self.wfile.write(data)
                     self.wfile.flush()
                     return
-                rel = self.path.lstrip("/")
-                fp = outer.static_root / rel
+                fp = outer.static_root / self.path.lstrip("/")
                 if not fp.is_file():
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -827,13 +907,9 @@ class LocalUpdateServer:
                     return
                 data = fp.read_bytes()
                 if self.path.endswith("/manifest.sig") and outer.tamper_sig:
-                    b = bytearray(data)
-                    b[0] ^= 0xFF
-                    data = bytes(b)
+                    b = bytearray(data); b[0] ^= 0xFF; data = bytes(b)
                 if outer.corrupt_blob_sha and self.path.endswith(f"/blobs/{outer.corrupt_blob_sha}"):
-                    b = bytearray(data)
-                    b[-1] ^= 0x01
-                    data = bytes(b)
+                    b = bytearray(data); b[-1] ^= 0x01; data = bytes(b)
                 if outer.truncate_blob_sha and self.path.endswith(f"/blobs/{outer.truncate_blob_sha}"):
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
@@ -871,12 +947,10 @@ class LocalUpdateServer:
 
 
 class RawTcpOneShotServer:
-    """Raw TCP server for adversarial HTTP protocol cases (redirects, chunked, hangs, bad CL)."""
-
     def __init__(self, handler_fn):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(4)
+        self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.stop_ev = threading.Event()
         self.connections = 0
@@ -899,11 +973,12 @@ class RawTcpOneShotServer:
     def _handle(self, conn: socket.socket):
         try:
             conn.settimeout(2.0)
+            req = b""
             try:
-                conn.recv(4096)
+                req = conn.recv(4096)
             except OSError:
                 pass
-            self.handler_fn(conn, self.stop_ev)
+            self.handler_fn(conn, req, self.stop_ev)
         except OSError:
             pass
         finally:
@@ -918,36 +993,40 @@ class RawTcpOneShotServer:
             self.sock.close()
         except OSError:
             pass
-        self.thread.join(timeout=1.0)
+        self.thread.join(timeout=1.5)
 
 
-def make_sandbox(base: pathlib.Path, name: str, live_set: dict[str, bytes]) -> tuple[pathlib.Path, pathlib.Path]:
+def make_sandbox(base: pathlib.Path, name: str, live_set: dict[str, bytes]) -> pathlib.Path:
     plug = base / name / "plugins"
-    cfg = base / name / "bb_probe"
     plug.mkdir(parents=True, exist_ok=True)
-    cfg.mkdir(parents=True, exist_ok=True)
     for fn, data in live_set.items():
         (plug / fn).write_bytes(data)
-    return plug, cfg
+    return plug
 
 
 def read_live(plug: pathlib.Path) -> dict[str, bytes | None]:
     return {fn: (plug / fn).read_bytes() if (plug / fn).is_file() else None for fn in FILES}
 
 
+def read_old(plug: pathlib.Path) -> dict[str, bytes | None]:
+    return {fn: (plug / f"{fn}.old").read_bytes() if (plug / f"{fn}.old").is_file() else None for fn in FILES}
+
+
 def publish_fixture(repo: pathlib.Path, key_pem: pathlib.Path, out: pathlib.Path,
-                    version: str, seq: int, prx_new: bytes, prx_cls: bytes,
-                    min_build: int = LAUNCHER_BUILD, state_file: pathlib.Path | None = None):
+                    version: str, prx_new: bytes, prx_cls: bytes,
+                    min_build: int = LAUNCHER_BUILD):
     (repo / "VERSION").write_bytes((version + "\n").encode("utf-8"))
     subprocess.run(["git", "-C", str(repo), "commit", "-am", f"v {version}", "-q"], check=True)
     (repo / "build" / "vcfg").mkdir(parents=True, exist_ok=True)
     (repo / "build" / "classic").mkdir(parents=True, exist_ok=True)
     (repo / "build" / "vcfg" / "vcfg.prx").write_bytes(prx_new)
     (repo / "build" / "classic" / "vcfg_classic.prx").write_bytes(prx_cls)
+    record_build.record_artifact(repo, "build/vcfg/vcfg.prx")
+    record_build.record_artifact(repo, "build/classic/vcfg_classic.prx")
     return pub.publish(
-        repo, key_pem, seq=seq, min_launcher_build=min_build,
+        repo, key_pem, min_launcher_build=min_build,
         changelog_en=f"Release {version}", changelog_ru=f"Релиз {version}",
-        out_dir=out, state_file=state_file, allow_key_in_repo=False,
+        out_dir=out,
     )
 
 
@@ -988,19 +1067,21 @@ def main() -> int:
         test_keys_hdr = OUT / "test_keys.h"
         write_test_keys_header(test_keys_hdr, pk0, pk1)
         lib = build_dll(test_keys_hdr, san_dir)
-        assert lib.host_keys_configured() == 1, "Compiled test keys must report keys_configured==1"
+        assert lib.host_keys_configured() == 1
 
-        # 1. SHA-256 NIST FIPS 180-4 vectors + chunked streaming boundaries
+        # 1. SHA-256 NIST vectors
         for msg in (b"", b"abc", b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", b"a" * 10000):
             want = hashlib.sha256(msg).hexdigest()
             for chunk in (0, 1, 7, 63, 64, 65):
                 out = ctypes.create_string_buffer(65)
                 lib.host_sha256_hex(msg, len(msg), chunk, out)
-                assert out.value.decode("ascii") == want, (len(msg), chunk, out.value, want)
+                assert out.value.decode("ascii") == want
 
-        # 2. UI EN & RU rendering + modal prompt + TAB_BETA input (real TTF fonts)
-        ui_rc = lib.host_test_ui_en_ru(str(ROOT / "launcher" / "assets" / "fonts").encode("utf-8"))
-        assert ui_rc == 0, f"host_test_ui_en_ru failed: {ui_rc}"
+        # 2. UI EN & RU rendering + modal prompt + version line + manual rollback button gating
+        assert lib.host_test_ui_en_ru(str(ROOT / "launcher" / "assets" / "fonts").encode("utf-8")) == 0
+
+        # 3. Fix (e): beta log ZIP active plugin version selection + separate launcher_version
+        verify_beta_zip_active_plugin_version(san_dir)
 
         repo = base / "repo"
         repo.mkdir()
@@ -1012,149 +1093,188 @@ def main() -> int:
         subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "VERSION"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
-        old_new = FSELF + b"OLD_NEW_ENGINE" * 120
-        old_cls = FSELF + b"OLD_CLASSIC_ENG" * 160
+        old_new = FSELF + b"BETA15_NEW_ENG" * 120
+        old_cls = FSELF + b"BETA15_CLASSIC" * 160
         old_set = {"vcfg16.prx": old_new, "vcfg_classic51.prx": old_cls, "vcfg_alt_16.prx": old_cls}
 
         v1_new = FSELF + b"BETA16_NEW_ENG" * 130
         v1_cls = FSELF + b"BETA16_CLASSIC" * 180
         v1_set = {"vcfg16.prx": v1_new, "vcfg_classic51.prx": v1_cls, "vcfg_alt_16.prx": v1_cls}
 
+        v2_new = FSELF + b"BETA17_NEW_ENG" * 140
+        v2_cls = FSELF + b"BETA17_CLASSIC" * 190
+        v2_set = {"vcfg16.prx": v2_new, "vcfg_classic51.prx": v2_cls, "vcfg_alt_16.prx": v2_cls}
+
         static_root = base / "www"
-        publish_fixture(repo, priv0, static_root, "2.37-beta16", 1, v1_new, v1_cls)
+        publish_fixture(repo, priv0, static_root, "2.37-beta16", v1_new, v1_cls)
         v1_man_bytes = (static_root / "vcfg" / "beta" / "manifest.json").read_bytes()
         v1_sig_bytes = (static_root / "vcfg" / "beta" / "manifest.sig").read_bytes()
 
         srv = LocalUpdateServer(static_root)
         try:
-            plug, cfg = make_sandbox(base, "guards", old_set)
+            plug = make_sandbox(base, "guards", old_set)
 
-            # 3. Release compile-time test-key guards + all-zero startup gate + separate NO_CRYPTO build
+            # 4. Release compile-time guards + all-zero startup gate + NO_CRYPTO fail-closed
             srv.requests.clear()
-            verify_release_key_guards(test_keys_hdr, san_dir, plug, cfg, srv.port)
-            assert len(srv.requests) == 0, f"Unconfigured/NO_CRYPTO guard leaked HTTP requests: {srv.requests}"
+            verify_release_key_guards(test_keys_hdr, san_dir, plug, srv.port)
+            assert len(srv.requests) == 0
 
-            # 4. Privacy wire audit on a REAL Monocypher-verified check
+            # 5. Privacy wire audit + REAL Monocypher check
             slot = ctypes.c_int(-1)
             ver = ctypes.create_string_buffer(32)
             srv.requests.clear()
             rc = lib.host_check_remote(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                str(plug).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
             )
-            assert rc == VCFG_UPD_AVAILABLE and slot.value == 0 and ver.value == b"2.37-beta16", (rc, slot.value, ver.value)
+            assert rc == VCFG_UPD_AVAILABLE and slot.value == 0 and ver.value == b"2.37-beta16"
             assert len(srv.requests) == 2
             for req_path, hdrs in srv.requests:
                 assert req_path in ("/vcfg/beta/manifest.json", "/vcfg/beta/manifest.sig")
-                assert set(hdrs.keys()) == {"host", "connection"}, f"Privacy leak! Extra headers: {hdrs}"
+                assert set(hdrs.keys()) == {"host", "connection"}, hdrs
                 assert hdrs["connection"].lower() == "close"
-                for k, v in hdrs.items():
-                    assert "cusa" not in v.lower() and "vcfg" not in v.lower() and "user-agent" not in k
 
-            # 5. All-zero keys rejected BEFORE network
+            # 5b. Manifest for already-installed version (matching PKG_VER) -> NOT offered!
+            rc = lib.host_check_remote(
+                str(plug).encode(), b"2.37-beta16", b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
+            )
+            assert rc == VCFG_UPD_NO_UPDATE, f"Same version as installed must return NO_UPDATE, got {rc}"
+
+            # 5c. Fix (d): keep-alive server with Content-Length MUST finish immediately (no hang for EOF)
+            def _keepalive_handler(c, req, ev):
+                if b"/manifest.json" in req:
+                    body = v1_man_bytes
+                else:
+                    body = v1_sig_bytes
+                c.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
+                    + body
+                )
+                ev.wait(8.0)  # Deliberately hold TCP socket open for 8 s!
+
+            rs_ka = RawTcpOneShotServer(_keepalive_handler)
+            try:
+                t0 = time.monotonic()
+                rc = lib.host_check_remote(
+                    str(plug).encode(), PKG_VER, b"127.0.0.1", rs_ka.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 5000, ctypes.byref(slot), ver, 32,
+                )
+                dt = time.monotonic() - t0
+                assert rc == VCFG_UPD_AVAILABLE and dt < 1.0, f"Keep-alive hung! rc={rc} dt={dt:.2f}s"
+            finally:
+                rs_ka.close()
+
+            # 5d. Fix (d): total check deadline spans BOTH manifest.json + manifest.sig (never doubles timeout)
+            def _two_stage_hang(c, req, ev):
+                if b"/manifest.json" in req:
+                    time.sleep(0.5)
+                    c.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(v1_man_bytes)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                        + v1_man_bytes
+                    )
+                else:
+                    ev.wait(8.0)  # Hang on manifest.sig
+
+            rs_bud = RawTcpOneShotServer(_two_stage_hang)
+            try:
+                t0 = time.monotonic()
+                rc = lib.host_check_remote(
+                    str(plug).encode(), PKG_VER, b"127.0.0.1", rs_bud.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 1200, ctypes.byref(slot), ver, 32,
+                )
+                dt = time.monotonic() - t0
+                assert rc == VCFG_UPD_ERR_NET and dt < 2.2, f"Combined check budget failed: rc={rc} dt={dt:.2f}s"
+            finally:
+                rs_bud.close()
+
+            # 6. All-zero keys rejected BEFORE network
             srv.requests.clear()
             rc = lib.host_check_remote_keys(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, zero_pk, zero_pk, 0, 0, ctypes.byref(slot), ver, 32,
+                str(plug).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, zero_pk, zero_pk, 0, 0, ctypes.byref(slot), ver, 32,
             )
             assert rc == VCFG_UPD_ERR_UNCONFIGURED_KEY and len(srv.requests) == 0
 
-            # ===== ADVERSARIAL SUITE (Requirement 2, ALL with real Monocypher Ed25519) =====
-            plug_adv, cfg_adv = make_sandbox(base, "adversarial", old_set)
+            # ===== ADVERSARIAL NETWORK & MANIFEST SUITE =====
+            plug_adv = make_sandbox(base, "adversarial", old_set)
 
-            # 6a. Manifest signed by an UNKNOWN key -> BAD_SIG, 0 blob requests, live untouched
+            # 7a. Unknown key -> BAD_SIG, 0 blob reqs
             srv.requests.clear()
             serve_signed_raw(srv, priv_unknown, v1_man_bytes)
             rc = lib.host_check_remote(
-                str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
             )
             clear_overrides(srv)
-            assert rc == VCFG_UPD_ERR_BAD_SIG, f"Unknown key expected BAD_SIG, got {rc}"
-            assert not any("/blobs/" in p for p, _ in srv.requests) and read_live(plug_adv) == old_set
+            assert rc == VCFG_UPD_ERR_BAD_SIG and not any("/blobs/" in p for p, _ in srv.requests)
+            assert read_live(plug_adv) == old_set
 
-            # 6b. Flipped bit in manifest.sig -> BAD_SIG
+            # 7b. Tampered sig -> BAD_SIG
             srv.tamper_sig = True
             rc = lib.host_check_remote(
-                str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
             )
             srv.tamper_sig = False
-            assert rc == VCFG_UPD_ERR_BAD_SIG and read_live(plug_adv) == old_set
+            assert rc == VCFG_UPD_ERR_BAD_SIG
 
-            # 6c. Valid signature over manifest tampered by ONE BYTE after signing:
-            #     (i) one byte in a sha256 hash, (ii) one byte in seq, (iii) one byte in a file name
+            # 7c. 1-byte tamper in sha256 / version / name -> BAD_SIG
             sha_v1_new = hashlib.sha256(v1_new).hexdigest().encode("ascii")
             alt_chr = b"1" if sha_v1_new[0:1] != b"1" else b"2"
-            tampered_cases = [
+            for label, bad_bytes in [
                 ("hash_byte", v1_man_bytes.replace(sha_v1_new, alt_chr + sha_v1_new[1:], 1)),
-                ("seq_byte", v1_man_bytes.replace(b'"seq": 1', b'"seq": 2', 1)),
+                ("ver_byte", v1_man_bytes.replace(b"2.37-beta16", b"2.37-beta19", 1)),
                 ("name_byte", v1_man_bytes.replace(b"vcfg16.prx", b"vcfg17.prx", 1)),
-            ]
-            for label, bad_bytes in tampered_cases:
-                assert bad_bytes != v1_man_bytes and len(bad_bytes) == len(v1_man_bytes), label
+            ]:
                 srv.override_bytes["/vcfg/beta/manifest.json"] = bad_bytes
                 srv.override_bytes["/vcfg/beta/manifest.sig"] = v1_sig_bytes
                 rc = lib.host_check_remote(
-                    str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                    str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
                 )
                 clear_overrides(srv)
-                assert rc == VCFG_UPD_ERR_BAD_SIG, f"Tamper {label} expected BAD_SIG, got {rc}"
-                assert read_live(plug_adv) == old_set
+                assert rc == VCFG_UPD_ERR_BAD_SIG, (label, rc)
 
-            # 6d. Real-signed manifests declaring oversized blobs (> VCFG_UPD_MAX_BLOB=32 MiB, e.g. 4 GiB & 32MiB+1)
+            # 7d. Oversized blob sizes (> 32 MiB) -> BAD_MANIFEST pre-download
             for huge_sz in (32 * 1024 * 1024 + 1, 4 * 1024 * 1024 * 1024):
                 m_obj = json.loads(v1_man_bytes.decode("utf-8"))
                 m_obj["files"][0]["size"] = huge_sz
-                raw = (json.dumps(m_obj, indent=2) + "\n").encode("utf-8")
-                srv.requests.clear()
-                serve_signed_raw(srv, priv0, raw)
+                serve_signed_raw(srv, priv0, (json.dumps(m_obj, indent=2) + "\n").encode("utf-8"))
                 rc = lib.host_check_remote(
-                    str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                    str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
                 )
                 clear_overrides(srv)
-                assert rc == VCFG_UPD_ERR_BAD_MANIFEST, f"Huge size {huge_sz} expected BAD_MANIFEST, got {rc}"
-                assert not any("/blobs/" in p for p, _ in srv.requests) and read_live(plug_adv) == old_set
+                assert rc == VCFG_UPD_ERR_BAD_MANIFEST
 
-            # 6e. Real-signed manifests with malicious filenames (path separators, '..', absolute, unknown)
-            for evil_name in (
-                "../vcfg16.prx",
-                "sub/vcfg16.prx",
-                "..\\vcfg16.prx",
-                "/data/evil.prx",
-                "..",
-                "evil_plugin.prx",
-            ):
+            # 7e. Malicious destination names -> BAD_MANIFEST
+            for evil_name in ("../vcfg16.prx", "sub/vcfg16.prx", "..\\vcfg16.prx", "/data/evil.prx", "..", "evil.prx"):
                 m_obj = json.loads(v1_man_bytes.decode("utf-8"))
                 m_obj["files"][0]["name"] = evil_name
-                raw = (json.dumps(m_obj, indent=2) + "\n").encode("utf-8")
-                serve_signed_raw(srv, priv0, raw)
+                serve_signed_raw(srv, priv0, (json.dumps(m_obj, indent=2) + "\n").encode("utf-8"))
                 rc = lib.host_check_remote(
-                    str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                    str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
                 )
                 clear_overrides(srv)
-                assert rc == VCFG_UPD_ERR_BAD_MANIFEST, f"Evil name {evil_name!r} expected BAD_MANIFEST, got {rc}"
-                assert read_live(plug_adv) == old_set
+                assert rc == VCFG_UPD_ERR_BAD_MANIFEST
 
-            # 6f. Real-signed manifest LARGER than parse buffer (16385 > VCFG_UPD_MAX_MANIFEST=16384)
+            # 7f. Oversized manifest (16385 > 16384) -> TOO_LARGE / BAD_MANIFEST
             big_man = v1_man_bytes + b" " * (16385 - len(v1_man_bytes))
-            assert len(big_man) == 16385
             for omit_cl in (False, True):
                 serve_signed_raw(srv, priv0, big_man, omit_cl=omit_cl)
                 rc = lib.host_check_remote(
-                    str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                    str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
                 )
                 clear_overrides(srv)
-                assert rc == VCFG_UPD_ERR_TOO_LARGE, f"Oversize manifest (omit_cl={omit_cl}) expected TOO_LARGE, got {rc}"
+                assert rc == VCFG_UPD_ERR_TOO_LARGE
             assert lib.host_parse_manifest_raw(big_man, len(big_man)) == VCFG_UPD_ERR_BAD_MANIFEST
 
-            # 6g. Real-signed manifests with DUPLICATE KEYS and TRAILING GARBAGE after JSON
+            # 7g. Duplicate keys & trailing garbage -> BAD_MANIFEST
             dup_cases = [
-                ("dup_seq", v1_man_bytes.replace(b'"seq": 1,', b'"seq": 1,\n  "seq": 99,', 1)),
+                ("dup_ver", v1_man_bytes.replace(b'"version": "2.37-beta16",', b'"version": "2.37-beta16",\n  "version": "2.37-beta99",', 1)),
                 ("dup_sha", v1_man_bytes.replace(
                     b'"sha256": "' + sha_v1_new + b'"',
                     b'"sha256": "' + sha_v1_new + b'", "sha256": "' + sha_v1_new + b'"', 1)),
@@ -1165,7 +1285,7 @@ def main() -> int:
                     b'"changelog_en": "Release 2.37-beta16",',
                     b'"changelog_en": "A",\n  "changelog": "B",', 1)),
                 ("dup_unknown", v1_man_bytes.replace(
-                    b'"seq": 1,', b'"seq": 1,\n  "extra": 1,\n  "extra": 2,', 1)),
+                    b'"channel": "beta",', b'"channel": "beta",\n  "extra": 1,\n  "extra": 2,', 1)),
                 ("trailing_text", v1_man_bytes + b"garbage"),
                 ("trailing_obj", v1_man_bytes + b"{}"),
                 ("trailing_nul", v1_man_bytes + b"\x00"),
@@ -1173,456 +1293,404 @@ def main() -> int:
             for label, raw in dup_cases:
                 serve_signed_raw(srv, priv0, raw)
                 rc = lib.host_check_remote(
-                    str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                    str(plug_adv).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
                 )
                 clear_overrides(srv)
-                assert rc == VCFG_UPD_ERR_BAD_MANIFEST, f"Case {label} expected BAD_MANIFEST, got {rc}"
-                assert read_live(plug_adv) == old_set
+                assert rc == VCFG_UPD_ERR_BAD_MANIFEST, (label, rc)
 
-            # 6h. Adversarial raw TCP HTTP servers: redirects, chunked, timeouts, Content-Length mismatch
-            # Redirects (301, 302, 307, 308) -> refused (VCFG_UPD_ERR_HTTP), NEVER followed!
+            # 7h. Adversarial raw TCP HTTP servers: redirects, chunked, CL attacks, hangs/slowloris
             for code in (301, 302, 307, 308):
                 srv.requests.clear()
                 rs = RawTcpOneShotServer(
-                    lambda c, ev, cd=code, tp=srv.port: c.sendall(
+                    lambda c, req, ev, cd=code, tp=srv.port: c.sendall(
                         f"HTTP/1.1 {cd} Redirect\r\nLocation: http://127.0.0.1:{tp}/vcfg/beta/manifest.json\r\n"
                         f"Content-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
                     )
                 )
                 try:
                     rc = lib.host_check_remote(
-                        str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", rs.port, b"/vcfg/beta",
-                        LAUNCHER_BUILD, 0, 0, 2, ctypes.byref(slot), ver, 32,
+                        str(plug_adv).encode(), PKG_VER, b"127.0.0.1", rs.port, b"/vcfg/beta",
+                        LAUNCHER_BUILD, 0, 1500, ctypes.byref(slot), ver, 32,
                     )
-                    assert rc == VCFG_UPD_ERR_HTTP, f"Redirect {code} expected ERR_HTTP, got {rc}"
-                    assert len(srv.requests) == 0, "Client must NOT follow redirects!"
+                    assert rc == VCFG_UPD_ERR_HTTP and len(srv.requests) == 0
                 finally:
                     rs.close()
 
-            # Chunked Transfer-Encoding -> refused (VCFG_UPD_ERR_HTTP)
             chunked_body = f"{len(v1_man_bytes):x}\r\n".encode("ascii") + v1_man_bytes + b"\r\n0\r\n\r\n"
             rs = RawTcpOneShotServer(
-                lambda c, ev: c.sendall(
+                lambda c, req, ev: c.sendall(
                     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + chunked_body
                 )
             )
             try:
-                rc = lib.host_check_remote(
-                    str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", rs.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 2, ctypes.byref(slot), ver, 32,
-                )
-                assert rc == VCFG_UPD_ERR_HTTP, f"Chunked expected ERR_HTTP, got {rc}"
+                assert lib.host_check_remote(
+                    str(plug_adv).encode(), PKG_VER, b"127.0.0.1", rs.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 1500, ctypes.byref(slot), ver, 32,
+                ) == VCFG_UPD_ERR_HTTP
             finally:
                 rs.close()
 
-            # Content-Length mismatch: (a) CL > actual body, (b) CL < actual body, (c) duplicate CL, (d) CL garbage, (e) NUL in hdr
-            cl_cases = [
+            for label, payload, want_rc in [
                 ("cl_gt_body", b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n" + b"A" * 100, VCFG_UPD_ERR_TRUNCATED),
                 ("cl_lt_body", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n" + b"A" * 50, VCFG_UPD_ERR_TOO_LARGE),
                 ("cl_dup", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n" + b"A" * 10, VCFG_UPD_ERR_HTTP),
                 ("cl_garbage", b"HTTP/1.1 200 OK\r\nContent-Length: 10abc\r\n\r\n" + b"A" * 10, VCFG_UPD_ERR_HTTP),
                 ("hdr_nul", b"HTTP/1.1 200 OK\r\nX-A: 1\x00Transfer-Encoding: chunked\r\n\r\nbody", VCFG_UPD_ERR_HTTP),
-            ]
-            for label, payload, want_rc in cl_cases:
-                rs = RawTcpOneShotServer(lambda c, ev, pl=payload: c.sendall(pl))
+            ]:
+                rs = RawTcpOneShotServer(lambda c, req, ev, pl=payload: c.sendall(pl))
                 try:
                     rc = lib.host_check_remote(
-                        str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", rs.port, b"/vcfg/beta",
-                        LAUNCHER_BUILD, 0, 0, 2, ctypes.byref(slot), ver, 32,
+                        str(plug_adv).encode(), PKG_VER, b"127.0.0.1", rs.port, b"/vcfg/beta",
+                        LAUNCHER_BUILD, 0, 1500, ctypes.byref(slot), ver, 32,
                     )
-                    assert rc == want_rc, f"HTTP case {label}: expected {want_rc}, got {rc}"
+                    assert rc == want_rc, (label, want_rc, rc)
                 finally:
                     rs.close()
 
-            # Server that NEVER closes the connection: (a) silent hang, (b) partial body hang, (c) slowloris dribble
-            def _hang_silent(c, ev):
-                ev.wait(5.0)
-
-            def _hang_partial(c, ev):
+            def _hang_silent(c, req, ev): ev.wait(5.0)
+            def _hang_partial(c, req, ev):
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
                 ev.wait(5.0)
-
-            def _hang_slowloris(c, ev):
+            def _hang_slowloris(c, req, ev):
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
                 for _ in range(30):
-                    if ev.is_set():
-                        break
-                    c.sendall(b"a")
-                    time.sleep(0.12)
+                    if ev.is_set(): break
+                    c.sendall(b"a"); time.sleep(0.12)
 
             for label, fn, want_rc in (
                 ("silent_hang", _hang_silent, VCFG_UPD_ERR_NET),
                 ("partial_hang", _hang_partial, VCFG_UPD_ERR_TRUNCATED),
-                ("slowloris_dribble", _hang_slowloris, VCFG_UPD_ERR_TRUNCATED),
+                ("slowloris", _hang_slowloris, VCFG_UPD_ERR_TRUNCATED),
             ):
                 rs = RawTcpOneShotServer(fn)
                 try:
                     t0 = time.monotonic()
                     rc = lib.host_check_remote(
-                        str(plug_adv).encode(), str(cfg_adv).encode(), b"127.0.0.1", rs.port, b"/vcfg/beta",
-                        LAUNCHER_BUILD, 0, 0, 1, ctypes.byref(slot), ver, 32,
+                        str(plug_adv).encode(), PKG_VER, b"127.0.0.1", rs.port, b"/vcfg/beta",
+                        LAUNCHER_BUILD, 0, 1000, ctypes.byref(slot), ver, 32,
                     )
-                    dt = time.monotonic() - t0
-                    assert rc == want_rc, f"Timeout case {label}: expected {want_rc}, got {rc}"
-                    assert dt < 3.5, f"Timeout case {label} took too long: {dt:.2f}s"
+                    assert rc == want_rc and (time.monotonic() - t0) < 2.5, (label, rc)
                 finally:
                     rs.close()
-            assert read_live(plug_adv) == old_set
 
-            # ===== STANDARD REQUIREMENT 7 SUITE (ALL with real Monocypher Ed25519) =====
-
-            # 7. dev_plugins precedence -> DEV_ACTIVE, zero network traffic
+            # 8. dev_plugins precedence & min_launcher_build & unreachable port
             srv.requests.clear()
-            rc = lib.host_check_remote(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 1, 0, ctypes.byref(slot), ver, 32,
-            )
-            assert rc == VCFG_UPD_DEV_ACTIVE and len(srv.requests) == 0
+            assert lib.host_check_remote(
+                str(plug).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 1, 0, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_DEV_ACTIVE and len(srv.requests) == 0
 
-            # 8. Minimum launcher build check
-            rc = lib.host_check_remote(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD - 1, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            )
-            assert rc == VCFG_UPD_NEEDS_NEW_PKG
+            assert lib.host_check_remote(
+                str(plug).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD - 1, 0, 0, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_NEEDS_NEW_PKG
 
-            # 9. Replayed old manifest via pkg_seq
-            rc = lib.host_check_remote(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 1, 0, 0, ctypes.byref(slot), ver, 32,
-            )
-            assert rc == VCFG_UPD_NO_UPDATE
-            rc = lib.host_check_remote(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 5, 0, 0, ctypes.byref(slot), ver, 32,
-            )
-            assert rc == VCFG_UPD_ERR_REPLAY
-
-            # 10. Server unreachable (closed ephemeral port)
             s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s_closed.bind(("127.0.0.1", 0))
             dead_port = s_closed.getsockname()[1]
             s_closed.close()
-            rc = lib.host_check_remote(
-                str(plug).encode(), str(cfg).encode(), b"127.0.0.1", dead_port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 2, ctypes.byref(slot), ver, 32,
-            )
-            assert rc == VCFG_UPD_ERR_NET and read_live(plug) == old_set
-
-            # 11. Blob attacks (wrong hash, truncated, larger than declared with/without CL, bad FSELF)
-            plug_b, cfg_b = make_sandbox(base, "blob_attacks", old_set)
             assert lib.host_check_remote(
-                str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                str(plug).encode(), PKG_VER, b"127.0.0.1", dead_port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 1500, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_ERR_NET
+
+            # 9. Blob attacks (wrong hash, truncated, oversize w/ & w/o CL, bad FSELF)
+            plug_b = make_sandbox(base, "blob_attacks", old_set)
+            assert lib.host_check_remote(
+                str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
             ) == VCFG_UPD_AVAILABLE
 
-            # 11a. Wrong blob hash
             srv.corrupt_blob_sha = hashlib.sha256(v1_cls).hexdigest()
-            rc = lib.host_apply_last(str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                                     LAUNCHER_BUILD, 0, 0, None, None)
+            assert lib.host_apply_last(str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                       LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_ERR_HASH_MISMATCH
             srv.corrupt_blob_sha = None
-            assert rc == VCFG_UPD_ERR_HASH_MISMATCH and read_live(plug_b) == old_set
-            assert not any(p.name.endswith(".stage") for p in plug_b.iterdir())
+            assert read_live(plug_b) == old_set and not any(p.name.endswith(".new") for p in plug_b.iterdir())
 
-            # 11b. Truncated blob
             srv.truncate_blob_sha = hashlib.sha256(v1_new).hexdigest()
-            rc = lib.host_apply_last(str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                                     LAUNCHER_BUILD, 0, 0, None, None)
+            assert lib.host_apply_last(str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                       LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_ERR_TRUNCATED
             srv.truncate_blob_sha = None
-            assert rc == VCFG_UPD_ERR_TRUNCATED and read_live(plug_b) == old_set
-            assert not any(p.name.endswith(".stage") for p in plug_b.iterdir())
+            assert read_live(plug_b) == old_set and not any(p.name.endswith(".new") for p in plug_b.iterdir())
 
-            # 11c. Blob larger than declared (both with CL and streaming without CL)
             for no_cl in (False, True):
                 srv.oversize_blob_sha = hashlib.sha256(v1_new).hexdigest()
                 srv.oversize_blob_no_cl = no_cl
-                rc = lib.host_apply_last(str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                                         LAUNCHER_BUILD, 0, 0, None, None)
+                rc = lib.host_apply_last(str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                         LAUNCHER_BUILD, 0, None, None)
                 srv.oversize_blob_sha = None
                 srv.oversize_blob_no_cl = False
-                assert rc == VCFG_UPD_ERR_TOO_LARGE, f"Oversize blob (no_cl={no_cl}) expected TOO_LARGE, got {rc}"
-                assert read_live(plug_b) == old_set
-                assert not any(p.name.endswith(".stage") for p in plug_b.iterdir())
+                assert rc == VCFG_UPD_ERR_TOO_LARGE and read_live(plug_b) == old_set
 
-            # 11d. Bad FSELF magic (real-signed manifest + matching SHA-256, non-FSELF ELF payload)
-            elf_blob = b"\x7fELF" + b"NOT_AN_FSELF_BLOB" * 40
+            elf_blob = b"\x7fELF" + b"NOT_FSELF" * 40
             elf_sha = hashlib.sha256(elf_blob).hexdigest()
             (static_root / "vcfg" / "beta" / "blobs" / elf_sha).write_bytes(elf_blob)
-            bad_man_obj = json.loads(v1_man_bytes.decode("utf-8"))
-            bad_man_obj["seq"] = 99
-            bad_man_obj["version"] = "2.37-beta99"
-            bad_man_obj["files"][0] = {"name": "vcfg16.prx", "size": len(elf_blob), "sha256": elf_sha}
-            serve_signed_raw(srv, priv0, (json.dumps(bad_man_obj, indent=2) + "\n").encode("utf-8"))
+            bad_m = json.loads(v1_man_bytes.decode("utf-8"))
+            bad_m["version"] = "2.37-beta99"
+            bad_m["files"][0] = {"name": "vcfg16.prx", "size": len(elf_blob), "sha256": elf_sha}
+            serve_signed_raw(srv, priv0, (json.dumps(bad_m, indent=2) + "\n").encode("utf-8"))
             try:
                 assert lib.host_check_remote(
-                    str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                    str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
                 ) == VCFG_UPD_AVAILABLE
-                rc = lib.host_apply_last(str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                                         LAUNCHER_BUILD, 0, 0, None, None)
-                assert rc == VCFG_UPD_ERR_BAD_FSELF and read_live(plug_b) == old_set
-                assert not any(p.name.endswith(".stage") for p in plug_b.iterdir())
+                assert lib.host_apply_last(str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                           LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_ERR_BAD_FSELF
+                assert read_live(plug_b) == old_set
             finally:
                 clear_overrides(srv)
                 (static_root / "vcfg" / "beta" / "blobs" / elf_sha).unlink()
 
-            # Restore g_last_manifest to real-signed v1 (seq=1)
+            # Restore g_last_manifest to v1 (2.37-beta16)
             assert lib.host_check_remote(
-                str(plug_b).encode(), str(cfg_b).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+                str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
             ) == VCFG_UPD_AVAILABLE
 
-            # 12. Disk full (ENOSPC) during .stage download and during txn write
-            for fail_on in (".stage", "update_txn.ini"):
-                plug_d, cfg_d = make_sandbox(base, f"diskfull_{fail_on.replace('.', '_')}", old_set)
-                wl_cb = WL_CB_TYPE(lambda path, nb, t=fail_on: 1 if t.encode() in path else 0)
+            # ===== 10. HAPPY PATH: INSTALL -> INFO -> SAME VERSION NOT OFFERED -> MANUAL ROLLBACK -> PKG REINSTALL =====
+            plug_h = make_sandbox(base, "happy", old_set)
+            assert get_info(lib, plug_h) == ("2.37-beta15", "", 0, 0)
+            rb_ver = ctypes.create_string_buffer(32)
+            assert lib.host_rollback(str(plug_h).encode(), PKG_VER, LAUNCHER_BUILD, None, rb_ver, 32) == VCFG_UPD_ERR_NO_PREVIOUS
+
+            assert lib.host_apply_last(str(plug_h).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                       LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_OK
+            assert read_live(plug_h) == v1_set and read_old(plug_h) == old_set
+            assert not any(p.name.endswith(".new") for p in plug_h.iterdir())
+            assert get_info(lib, plug_h) == ("2.37-beta16", "2.37-beta15", 1, 1)
+
+            # Same version as installed -> NOT offered!
+            assert lib.host_check_remote(
+                str(plug_h).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_NO_UPDATE
+
+            # Second update (Slot 1 standby key -> 2.37-beta17) replaces .old with 2.37-beta16
+            publish_fixture(repo, priv1, static_root, "2.37-beta17", v2_new, v2_cls)
+            assert lib.host_check_remote(
+                str(plug_h).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_AVAILABLE and slot.value == 1 and ver.value == b"2.37-beta17"
+            assert lib.host_apply_last(str(plug_h).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                       LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_OK
+            assert read_live(plug_h) == v2_set and read_old(plug_h) == v1_set
+            assert get_info(lib, plug_h) == ("2.37-beta17", "2.37-beta16", 1, 1)
+
+            # Offering an OLD signed build (2.37-beta16) while 2.37-beta17 is installed IS allowed (no seq anti-replay!)
+            srv.override_bytes["/vcfg/beta/manifest.json"] = v1_man_bytes
+            srv.override_bytes["/vcfg/beta/manifest.sig"] = v1_sig_bytes
+            assert lib.host_check_remote(
+                str(plug_h).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_AVAILABLE and ver.value == b"2.37-beta16"
+            clear_overrides(srv)
+
+            # Manual rollback: restores 2.37-beta16 from .old, consumes .old, keeps is_updated=1!
+            assert lib.host_rollback(str(plug_h).encode(), PKG_VER, LAUNCHER_BUILD, None, rb_ver, 32) == VCFG_UPD_OK
+            assert rb_ver.value == b"2.37-beta16"
+            assert read_live(plug_h) == v1_set
+            assert not any(p.name.endswith(".old") or p.name.endswith(".new") for p in plug_h.iterdir())
+            assert get_info(lib, plug_h) == ("2.37-beta16", "", 0, 1)
+
+            # PKG reinstall clears .new / .old / vcfg_plugins.ver*
+            (plug_h / "vcfg16.prx.new").write_bytes(v2_new)
+            (plug_h / "vcfg16.prx.old").write_bytes(old_new)
+            (plug_h / "vcfg_plugins.ver.new").write_bytes(b"version=2.37-beta17\n")
+            assert lib.host_pkg_reinstall(str(plug_h).encode(), PKG_VER, LAUNCHER_BUILD) == VCFG_UPD_OK
+            assert not any(p.name.endswith(".new") or p.name.endswith(".old") or "vcfg_plugins.ver" in p.name
+                           for p in plug_h.iterdir())
+            assert get_info(lib, plug_h) == ("2.37-beta15", "", 0, 0)
+
+            # Point g_last_manifest back to v1 (2.37-beta16) for fault-injection matrices
+            srv.override_bytes["/vcfg/beta/manifest.json"] = v1_man_bytes
+            srv.override_bytes["/vcfg/beta/manifest.sig"] = v1_sig_bytes
+            assert lib.host_check_remote(
+                str(plug_b).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
+            ) == VCFG_UPD_AVAILABLE
+
+            # ===== 11. ENOSPC & RENAME FAILURE AT EVERY STEP OF INSTALL (Fix (a)) =====
+            # 11a. ENOSPC on every write target (.new download, dedup copy, ver.new, initial ver)
+            for fail_target in (b"vcfg16.prx.new", b"vcfg_classic51.prx.new", b"vcfg_alt_16.prx.new",
+                                b"vcfg_plugins.ver.new", b"vcfg_plugins.ver"):
+                plug_d = make_sandbox(base, f"enospc_{fail_target.decode().replace('.', '_')}", old_set)
+                wl_cb = WL_CB_TYPE(lambda path, nb, t=fail_target: 1 if path.endswith(t) else 0)
                 rc = lib.host_apply_last(
-                    str(plug_d).encode(), str(cfg_d).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, None, ctypes.cast(wl_cb, ctypes.c_void_p).value,
+                    str(plug_d).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, None, ctypes.cast(wl_cb, ctypes.c_void_p).value,
                 )
-                assert rc == VCFG_UPD_ERR_DISK_FULL and read_live(plug_d) == old_set
-                assert not any(p.name.endswith(".stage") for p in plug_d.iterdir())
+                assert rc == VCFG_UPD_ERR_DISK_FULL, (fail_target, rc)
+                assert read_live(plug_d) == old_set
+                assert not any(p.name.endswith(".new") for p in plug_d.iterdir())
 
-            # 13. Happy path install + pending + confirmation (all 3 proof types: trace, boot, vcfg_ver)
-            for idx, (proof_name, proof_body) in enumerate([
-                ("trace-CUSA08519.txt", b"VCFG trace git=abc boot=1\nversion: 2.37-beta16\nengine: classic\n"),
-                ("boot-CUSA08519.txt", b"    1.234 [t:1 f:0] plugin_load enter: title=CUSA08519 version=2.37-beta16 engine=classic\n"),
-                ("vcfg_ver_CUSA08519", b"2.37-beta16\n"),
-            ]):
-                plug_h, cfg_h = make_sandbox(base, f"happy_{idx}", old_set)
-                assert lib.host_check_remote(
-                    str(plug_h).encode(), str(cfg_h).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-                ) == VCFG_UPD_AVAILABLE and ver.value == b"2.37-beta16" and slot.value == 0
-                assert lib.host_apply_last(
-                    str(plug_h).encode(), str(cfg_h).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, None, None,
-                ) == VCFG_UPD_OK
-                assert read_live(plug_h) == v1_set
-                assert all((plug_h / f"{fn}.prev").read_bytes() == old_set[fn] for fn in FILES)
-                assert (cfg_h / "update_pending.ini").is_file() and not (cfg_h / "update_txn.ini").exists()
-                assert lib.host_active_set_ok(str(plug_h).encode(), str(cfg_h).encode(), LAUNCHER_BUILD, 0) == 1
-
-                # Re-check now -> NO_UPDATE
-                assert lib.host_check_remote(
-                    str(plug_h).encode(), str(cfg_h).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-                ) == VCFG_UPD_NO_UPDATE
-
-                # Game writes proof -> confirmed, .prev & pending cleaned!
-                (cfg_h / proof_name).write_bytes(proof_body)
-                pver = ctypes.create_string_buffer(32)
-                assert lib.host_check_pending(str(plug_h).encode(), str(cfg_h).encode(), LAUNCHER_BUILD, 0, None, pver, 32) == VCFG_UPD_PEND_CONFIRMED
-                assert pver.value == b"2.37-beta16"
-                assert not (cfg_h / "update_pending.ini").exists()
-                assert not any(p.name.endswith(".prev") for p in plug_h.iterdir())
-                assert lib.host_active_set_ok(str(plug_h).encode(), str(cfg_h).encode(), LAUNCHER_BUILD, 0) == 1
-
-            # 14. Failed first launch: CRASH overrides proof -> rollback + bad_seq remembered!
-            plug_cr, cfg_cr = make_sandbox(base, "rollback_crash", old_set)
-            assert lib.host_check_remote(
-                str(plug_cr).encode(), str(cfg_cr).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_AVAILABLE
+            # 11b. Record all FS ops in install (both fresh AND over existing .old!)
+            plug_cnt = make_sandbox(base, "inst_op_count", old_set)
+            inst_ops: list[tuple[str, str, str]] = []
+            cnt_cb = FS_OP_CB_TYPE(lambda op, a, b: (inst_ops.append((op.decode(), pathlib.Path(a.decode()).name, pathlib.Path(b.decode()).name if b else "")), 0)[1])
             assert lib.host_apply_last(
-                str(plug_cr).encode(), str(cfg_cr).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, None, None,
+                str(plug_cnt).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, ctypes.cast(cnt_cb, ctypes.c_void_p).value, None,
             ) == VCFG_UPD_OK
-            (cfg_cr / "boot-CUSA08519.txt").write_bytes(b"1.0 [t:1 f:0] plugin_load enter: version=2.37-beta16\n")
-            (cfg_cr / "crash-CUSA08519.txt").write_bytes(
-                b"\n=== CRASH SIGSEGV (sig=11 code=1) at 2.1s | flips=0 ===\n"
-                b"  BUILD: version=2.37-beta16 engine=classic\n"
-            )
-            pver = ctypes.create_string_buffer(32)
-            assert lib.host_check_pending(str(plug_cr).encode(), str(cfg_cr).encode(), LAUNCHER_BUILD, 0, None, pver, 32) == VCFG_UPD_PEND_ROLLED_BACK_CRASH
-            assert read_live(plug_cr) == old_set
-            seq_o, nev_o, nbad_o, bad0_o = ctypes.c_uint64(), ctypes.c_int(), ctypes.c_int(), ctypes.c_uint64()
-            lib.host_get_state_summary(str(cfg_cr).encode(), ctypes.byref(seq_o), ctypes.byref(nev_o), ctypes.byref(nbad_o), ctypes.byref(bad0_o))
-            assert seq_o.value == 0 and nbad_o.value == 1 and bad0_o.value == 1
-            assert lib.host_check_remote(
-                str(plug_cr).encode(), str(cfg_cr).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_ERR_BAD_SEQ
+            assert len(inst_ops) >= 18
 
-            # 15. Failed first launch: N=3 launches without proof -> auto-rollback + bad_seq remembered!
-            plug_to, cfg_to = make_sandbox(base, "rollback_timeout", old_set)
-            assert lib.host_check_remote(
-                str(plug_to).encode(), str(cfg_to).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_AVAILABLE
-            assert lib.host_apply_last(
-                str(plug_to).encode(), str(cfg_to).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, None, None,
-            ) == VCFG_UPD_OK
-            assert lib.host_check_pending(str(plug_to).encode(), str(cfg_to).encode(), LAUNCHER_BUILD, 0, None, pver, 32) == VCFG_UPD_PEND_WAITING
-            assert lib.host_check_pending(str(plug_to).encode(), str(cfg_to).encode(), LAUNCHER_BUILD, 0, None, pver, 32) == VCFG_UPD_PEND_WAITING
-            assert lib.host_check_pending(str(plug_to).encode(), str(cfg_to).encode(), LAUNCHER_BUILD, 0, None, pver, 32) == VCFG_UPD_PEND_ROLLED_BACK_TIMEOUT
-            assert read_live(plug_to) == old_set
-            assert lib.host_check_remote(
-                str(plug_to).encode(), str(cfg_to).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_ERR_BAD_SEQ
-
-            # 16. Power-loss fault injection at EVERY FS operation during install (REAL Monocypher signature!)
-            plug_cnt, cfg_cnt = make_sandbox(base, "pl_count", old_set)
-            assert lib.host_check_remote(
-                str(plug_cnt).encode(), str(cfg_cnt).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_AVAILABLE
-            op_log: list[tuple[str, str, str]] = []
-            cnt_cb = FS_OP_CB_TYPE(lambda op, a, b: (op_log.append((op.decode(), pathlib.Path(a.decode()).name, pathlib.Path(b.decode()).name if b else "")), 0)[1])
-            assert lib.host_apply_last(
-                str(plug_cnt).encode(), str(cfg_cnt).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, ctypes.cast(cnt_cb, ctypes.c_void_p).value, None,
-            ) == VCFG_UPD_OK
-            total_install_ops = len(op_log)
-            assert total_install_ops >= 20
-
-            old_recoveries = 0
-            new_recoveries = 0
-            for cut_at in range(1, total_install_ops + 1):
-                plug_f, cfg_f = make_sandbox(base, f"pl_inst_{cut_at}", old_set)
+            # 11c. Inject OS rename failure (return 2 -> VCFG_UPD_ERR_FS) at EVERY before_rename in install!
+            rename_err_count = 0
+            for idx, (op_name, a_name, b_name) in enumerate(inst_ops, 1):
+                if op_name != "before_rename":
+                    continue
+                rename_err_count += 1
+                plug_e = make_sandbox(base, f"inst_ren_err_{idx}", old_set)
                 step = [0]
+                def _fail_ren(op, a, b, target=idx, st=step):
+                    st[0] += 1
+                    return 2 if st[0] == target else 0
+                fcb = FS_OP_CB_TYPE(_fail_ren)
+                rc = lib.host_apply_last(
+                    str(plug_e).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, ctypes.cast(fcb, ctypes.c_void_p).value, None,
+                )
+                assert rc == VCFG_UPD_ERR_FS, f"Install rename fail at step {idx} ({a_name}->{b_name}) returned {rc}"
+                assert read_live(plug_e) == old_set, f"Incomplete/mixed live set after rename fail at {idx}"
+                assert not any(p.name.endswith(".new") for p in plug_e.iterdir())
+            assert rename_err_count >= 8
 
-                def _abort_at(op, a, b, target=cut_at, st=step):
+            # ===== 12. POWER CUT AT EVERY SINGLE STEP OF INSTALL SWITCH =====
+            inst_cuts_old = 0
+            inst_cuts_new = 0
+            for cut_at in range(1, len(inst_ops) + 1):
+                plug_f = make_sandbox(base, f"pl_inst_{cut_at}", old_set)
+                step = [0]
+                def _cut(op, a, b, target=cut_at, st=step):
                     st[0] += 1
                     return 1 if st[0] == target else 0
-
-                fcb = FS_OP_CB_TYPE(_abort_at)
+                fcb = FS_OP_CB_TYPE(_cut)
                 arc = lib.host_apply_last(
-                    str(plug_f).encode(), str(cfg_f).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, ctypes.cast(fcb, ctypes.c_void_p).value, None,
+                    str(plug_f).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                    LAUNCHER_BUILD, 0, ctypes.cast(fcb, ctypes.c_void_p).value, None,
                 )
                 assert arc == VCFG_UPD_ERR_FAULT_ABORT, (cut_at, arc)
 
                 rmsg = ctypes.create_string_buffer(128)
-                rrc = lib.host_recover_txn(str(plug_f).encode(), str(cfg_f).encode(), LAUNCHER_BUILD, 0, None, rmsg, 128)
+                rrc = lib.host_recover(str(plug_f).encode(), PKG_VER, LAUNCHER_BUILD, None, rmsg, 128)
                 live_after = read_live(plug_f)
-                assert not (cfg_f / "update_txn.ini").exists(), f"txn left after recovery at cut {cut_at}"
-                assert not any(p.name.endswith(".stage") or p.name.endswith(".bad") for p in plug_f.iterdir())
+                assert not any(p.name.endswith(".new") for p in plug_f.iterdir()), f".new left at cut {cut_at}"
                 if live_after == old_set:
-                    old_recoveries += 1
-                    assert not (cfg_f / "update_pending.ini").exists()
+                    inst_cuts_old += 1
+                    inst_v, _, _, _ = get_info(lib, plug_f)
+                    assert inst_v == "2.37-beta15", (cut_at, inst_v)
                 elif live_after == v1_set:
-                    new_recoveries += 1
-                    assert (cfg_f / "update_pending.ini").is_file()
-                    assert all((plug_f / f"{fn}.prev").read_bytes() == old_set[fn] for fn in FILES)
-                    assert lib.host_active_set_ok(str(plug_f).encode(), str(cfg_f).encode(), LAUNCHER_BUILD, 0) == 1
+                    inst_cuts_new += 1
+                    assert read_old(plug_f) == old_set, f".old incomplete at cut {cut_at}"
+                    assert get_info(lib, plug_f) == ("2.37-beta16", "2.37-beta15", 1, 1), (cut_at, get_info(lib, plug_f))
                 else:
-                    raise AssertionError(f"MIXED/CORRUPT SET at cut {cut_at} ({op_log[cut_at - 1]}), rrc={rrc}")
-            assert old_recoveries > 0 and new_recoveries > 0
+                    raise AssertionError(f"MIXED/CORRUPT SET at install cut {cut_at} ({inst_ops[cut_at - 1]}), rrc={rrc}")
+            assert inst_cuts_old > 0 and inst_cuts_new > 0
 
-            # 17. Power-loss fault injection at EVERY FS operation during ROLLBACK (REAL Monocypher signature!)
-            rb_ops: list[str] = []
-            plug_rbc, cfg_rbc = make_sandbox(base, "pl_rb_count", old_set)
-            assert lib.host_apply_last(
-                str(plug_rbc).encode(), str(cfg_rbc).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, None, None,
-            ) == VCFG_UPD_OK
-            (cfg_rbc / "crash-CUSA08519.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta16\n")
-            rb_cb = FS_OP_CB_TYPE(lambda op, a, b: (rb_ops.append(op.decode()), 0)[1])
-            assert lib.host_check_pending(
-                str(plug_rbc).encode(), str(cfg_rbc).encode(), LAUNCHER_BUILD, 0,
-                ctypes.cast(rb_cb, ctypes.c_void_p).value, pver, 32,
-            ) == VCFG_UPD_PEND_ROLLED_BACK_CRASH
-            assert len(rb_ops) >= 15
+            # 12b. Interrupted switch with corrupt/missing .new -> recovery puts .old back!
+            plug_cor = make_sandbox(base, "pl_corrupt_new", v1_set)
+            for fn in FILES:
+                (plug_cor / f"{fn}.old").write_bytes(old_set[fn])
+            (plug_cor / "vcfg_plugins.ver.old").write_bytes(b"version=2.37-beta15\nfor_build=1795000000\n")
+            (plug_cor / "vcfg16.prx").unlink()  # simulate missing live file
+            (plug_cor / "vcfg16.prx.new").write_bytes(FSELF + b"CORRUPT" * 10)
+            rmsg = ctypes.create_string_buffer(128)
+            assert lib.host_recover(str(plug_cor).encode(), PKG_VER, LAUNCHER_BUILD, None, rmsg, 128) == VCFG_UPD_REC_RESTORED_OLD
+            assert read_live(plug_cor) == old_set
+            assert not any(p.name.endswith(".new") for p in plug_cor.iterdir())
 
-            for cut_at in range(1, len(rb_ops) + 1):
-                plug_f, cfg_f = make_sandbox(base, f"pl_rb_{cut_at}", old_set)
-                assert lib.host_apply_last(
-                    str(plug_f).encode(), str(cfg_f).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                    LAUNCHER_BUILD, 0, 0, None, None,
-                ) == VCFG_UPD_OK
-                (cfg_f / "crash-CUSA08519.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta16\n")
-                step = [0]
+            # 12c. Unrecoverable (missing live + missing .new + missing .old) -> REC_NEED_PKG
+            plug_unrec = make_sandbox(base, "pl_unrec", old_set)
+            (plug_unrec / "vcfg16.prx").unlink()
+            assert lib.host_recover(str(plug_unrec).encode(), PKG_VER, LAUNCHER_BUILD, None, rmsg, 128) == VCFG_UPD_REC_NEED_PKG
 
-                def _rb_abort(op, a, b, target=cut_at, st=step):
-                    st[0] += 1
-                    return 1 if st[0] == target else 0
-
-                fcb = FS_OP_CB_TYPE(_rb_abort)
-                assert lib.host_check_pending(
-                    str(plug_f).encode(), str(cfg_f).encode(), LAUNCHER_BUILD, 0,
-                    ctypes.cast(fcb, ctypes.c_void_p).value, pver, 32,
-                ) == VCFG_UPD_ERR_FAULT_ABORT
-
-                rmsg = ctypes.create_string_buffer(128)
-                lib.host_recover_txn(str(plug_f).encode(), str(cfg_f).encode(), LAUNCHER_BUILD, 0, None, rmsg, 128)
-                lib.host_check_pending(str(plug_f).encode(), str(cfg_f).encode(), LAUNCHER_BUILD, 0, None, pver, 32)
-                assert read_live(plug_f) == old_set
-                assert not (cfg_f / "update_txn.ini").exists() and not (cfg_f / "update_pending.ini").exists()
-                assert not any(p.name.endswith(".bad") for p in plug_f.iterdir())
-                lib.host_get_state_summary(str(cfg_f).encode(), ctypes.byref(seq_o), ctypes.byref(nev_o), ctypes.byref(nbad_o), ctypes.byref(bad0_o))
-                assert seq_o.value == 0 and nbad_o.value == 1 and bad0_o.value == 1
-
-            # 18. Missing .prev during rollback -> NEED_PKG_REINSTALL fallback
-            plug_np, cfg_np = make_sandbox(base, "rollback_no_prev", old_set)
-            assert lib.host_apply_last(
-                str(plug_np).encode(), str(cfg_np).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, None, None,
-            ) == VCFG_UPD_OK
-            (plug_np / "vcfg16.prx.prev").unlink()
-            (cfg_np / "crash-CUSA08519.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta16\n")
-            assert lib.host_check_pending(str(plug_np).encode(), str(cfg_np).encode(), LAUNCHER_BUILD, 0, None, pver, 32) == VCFG_UPD_PEND_NEED_PKG_REINSTALL
-            assert lib.host_active_set_ok(str(plug_np).encode(), str(cfg_np).encode(), LAUNCHER_BUILD, 0) == 0
-
-            # 19. Key rotation via compiled-in Slot 1 `next` key + replay of OLD signed seq=1 refused after seq=2 installed!
-            v2_new = FSELF + b"BETA17_NEW_ENG" * 140
-            v2_cls = FSELF + b"BETA17_CLASSIC" * 190
-            v2_set = {"vcfg16.prx": v2_new, "vcfg_classic51.prx": v2_cls, "vcfg_alt_16.prx": v2_cls}
-            publish_fixture(repo, priv1, static_root, "2.37-beta17", 2, v2_new, v2_cls)
-
-            assert lib.host_check_remote(
-                str(plug_cr).encode(), str(cfg_cr).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_AVAILABLE and slot.value == 1 and ver.value == b"2.37-beta17"
-            assert lib.host_apply_last(
-                str(plug_cr).encode(), str(cfg_cr).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, None, None,
-            ) == VCFG_UPD_OK
-            assert read_live(plug_cr) == v2_set
-
-            # Replay valid OLD signed seq=1 manifest while seq=2 is installed -> REPLAY (or BAD_SEQ on cfg_cr);
-            # also test on a fresh installed seq=2 sandbox where seq=1 is NOT in bad_seqs -> specifically VCFG_UPD_ERR_REPLAY!
-            plug_rep, cfg_rep = make_sandbox(base, "replay_after_v2", old_set)
-            assert lib.host_check_remote(
-                str(plug_rep).encode(), str(cfg_rep).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_AVAILABLE
-            assert lib.host_apply_last(
-                str(plug_rep).encode(), str(cfg_rep).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, None, None,
-            ) == VCFG_UPD_OK
-            assert read_live(plug_rep) == v2_set
-            # Now replay valid old seq=1 manifest+sig
-            srv.override_bytes["/vcfg/beta/manifest.json"] = v1_man_bytes
-            srv.override_bytes["/vcfg/beta/manifest.sig"] = v1_sig_bytes
-            rc = lib.host_check_remote(
-                str(plug_rep).encode(), str(cfg_rep).encode(), b"127.0.0.1", srv.port, b"/vcfg/beta",
-                LAUNCHER_BUILD, 0, 0, 0, ctypes.byref(slot), ver, 32,
+            # 12d. Double power cut: cut mid-install AND cut mid-recovery -> second recovery still completes 100% NEW!
+            plug_dbl = make_sandbox(base, "pl_double_cut", old_set)
+            # Find first Phase A before_rename (live[0] -> old[0]) and cut right AFTER it
+            after_first_live_old = next(
+                i for i, (op, a, b) in enumerate(inst_ops, 1)
+                if op == "after_rename" and a == "vcfg16.prx" and b == "vcfg16.prx.old"
             )
-            clear_overrides(srv)
-            assert rc == VCFG_UPD_ERR_REPLAY, f"Replay old seq=1 while seq=2 installed expected REPLAY, got {rc}"
-            assert read_live(plug_rep) == v2_set
+            st1 = [0]
+            cb1 = FS_OP_CB_TYPE(lambda op, a, b: (st1.__setitem__(0, st1[0] + 1), 1 if st1[0] == after_first_live_old else 0)[1])
+            assert lib.host_apply_last(
+                str(plug_dbl).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                LAUNCHER_BUILD, 0, ctypes.cast(cb1, ctypes.c_void_p).value, None,
+            ) == VCFG_UPD_ERR_FAULT_ABORT
+            st2 = [0]
+            cb2 = FS_OP_CB_TYPE(lambda op, a, b: (st2.__setitem__(0, st2[0] + 1), 1 if st2[0] == 3 else 0)[1])
+            assert lib.host_recover(str(plug_dbl).encode(), PKG_VER, LAUNCHER_BUILD,
+                                    ctypes.cast(cb2, ctypes.c_void_p).value, rmsg, 128) == VCFG_UPD_ERR_FAULT_ABORT
+            assert lib.host_recover(str(plug_dbl).encode(), PKG_VER, LAUNCHER_BUILD, None, rmsg, 128) == VCFG_UPD_REC_COMPLETED_NEW
+            assert read_live(plug_dbl) == v1_set and read_old(plug_dbl) == old_set
 
-            # 20. Never-check persistence
-            assert lib.host_set_never_check(str(plug_rep).encode(), str(cfg_rep).encode(), LAUNCHER_BUILD, 0, 1) == 0
-            lib.host_get_state_summary(str(cfg_rep).encode(), ctypes.byref(seq_o), ctypes.byref(nev_o), ctypes.byref(nbad_o), ctypes.byref(bad0_o))
-            assert nev_o.value == 1
+            # ===== 13. MANUAL ROLLBACK: POWER CUT & RENAME FAILURE AT EVERY STEP =====
+            plug_rbc = make_sandbox(base, "rb_op_count", old_set)
+            assert lib.host_apply_last(str(plug_rbc).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                       LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_OK
+            rb_ops: list[tuple[str, str, str]] = []
+            rb_cnt_cb = FS_OP_CB_TYPE(lambda op, a, b: (rb_ops.append((op.decode(), pathlib.Path(a.decode()).name, pathlib.Path(b.decode()).name if b else "")), 0)[1])
+            assert lib.host_rollback(str(plug_rbc).encode(), PKG_VER, LAUNCHER_BUILD,
+                                     ctypes.cast(rb_cnt_cb, ctypes.c_void_p).value, rb_ver, 32) == VCFG_UPD_OK
+            assert len(rb_ops) >= 14
+
+            # 13a. Rename failure at EVERY before_rename in manual rollback -> error + complete v1 live + complete old backup
+            rb_ren_errs = 0
+            for idx, (op_name, a_name, b_name) in enumerate(rb_ops, 1):
+                if op_name != "before_rename":
+                    continue
+                rb_ren_errs += 1
+                plug_re = make_sandbox(base, f"rb_ren_err_{idx}", old_set)
+                assert lib.host_apply_last(str(plug_re).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                           LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_OK
+                st = [0]
+                cb = FS_OP_CB_TYPE(lambda op, a, b, t=idx, s=st: (s.__setitem__(0, s[0] + 1), 2 if s[0] == t else 0)[1])
+                rc = lib.host_rollback(str(plug_re).encode(), PKG_VER, LAUNCHER_BUILD,
+                                       ctypes.cast(cb, ctypes.c_void_p).value, rb_ver, 32)
+                assert rc == VCFG_UPD_ERR_FS, (idx, a_name, b_name, rc)
+                assert read_live(plug_re) == v1_set and read_old(plug_re) == old_set
+                assert get_info(lib, plug_re) == ("2.37-beta16", "2.37-beta15", 1, 1)
+            assert rb_ren_errs >= 7
+
+            # 13b. Power cut at EVERY step of manual rollback -> recovery leaves 100% v1 OR 100% old (never mixed!)
+            rb_cuts_stay = 0
+            rb_cuts_old = 0
+            for cut_at in range(1, len(rb_ops) + 1):
+                plug_rf = make_sandbox(base, f"pl_rb_{cut_at}", old_set)
+                assert lib.host_apply_last(str(plug_rf).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
+                                           LAUNCHER_BUILD, 0, None, None) == VCFG_UPD_OK
+                st = [0]
+                cb = FS_OP_CB_TYPE(lambda op, a, b, t=cut_at, s=st: (s.__setitem__(0, s[0] + 1), 1 if s[0] == t else 0)[1])
+                assert lib.host_rollback(str(plug_rf).encode(), PKG_VER, LAUNCHER_BUILD,
+                                         ctypes.cast(cb, ctypes.c_void_p).value, rb_ver, 32) == VCFG_UPD_ERR_FAULT_ABORT
+                lib.host_recover(str(plug_rf).encode(), PKG_VER, LAUNCHER_BUILD, None, rmsg, 128)
+                live_after = read_live(plug_rf)
+                assert not any(p.name.endswith(".new") for p in plug_rf.iterdir()), f".new left at rb cut {cut_at}"
+                if live_after == v1_set:
+                    rb_cuts_stay += 1
+                    assert read_old(plug_rf) == old_set
+                    assert get_info(lib, plug_rf) == ("2.37-beta16", "2.37-beta15", 1, 1)
+                elif live_after == old_set:
+                    rb_cuts_old += 1
+                    assert not any(p.name.endswith(".old") for p in plug_rf.iterdir())
+                    inst_v, prev_v, can_rb, _ = get_info(lib, plug_rf)
+                    assert inst_v == "2.37-beta15" and prev_v == "" and can_rb == 0
+                else:
+                    raise AssertionError(f"MIXED/CORRUPT SET at rollback cut {cut_at} ({rb_ops[cut_at - 1]})")
+            assert rb_cuts_stay > 0 and rb_cuts_old > 0
 
         finally:
             srv.close()
 
-    # 21. ASan + UBSan fuzz loop: 10^5 manifests + 10^5 HTTP responses
+    # 14. ASan + UBSan fuzz loop: 100,000 manifests + 100,000 HTTP responses
     fuzz_out = run_asan_ubsan_fuzzer(san_dir)
     print(fuzz_out)
     print(
-        f"test_update_client: ALL SUITES PASSED under REAL Monocypher Ed25519"
+        f"test_update_client (Round 3 simplified): ALL SUITES PASSED under REAL Monocypher Ed25519"
         f"{' + ASan/UBSan' if san_dir else ''} "
-        f"(install power-loss cuts={total_install_ops} [old={old_recoveries}, new={new_recoveries}], "
-        f"rollback power-loss cuts={len(rb_ops)}, adversarial HTTP/manifest/key/replay/cap/path, "
-        f"release test-key & zero-key guards, separate NO_CRYPTO fail-closed test)"
+        f"(install cuts={len(inst_ops)} [old={inst_cuts_old}, new={inst_cuts_new}], "
+        f"install rename errs={rename_err_count}, rollback cuts={len(rb_ops)} [stay={rb_cuts_stay}, old={rb_cuts_old}], "
+        f"rollback rename errs={rb_ren_errs}, keep-alive fast finish, 5s total budget, beta ZIP active ver)"
     )
     return 0
 

@@ -20,4 +20,5 @@ for f in "$H"/source/*.c "$R/overlay/vov.c"; do n=$(basename "$f" .c); "$LL/clan
 "$LL/ld.lld.exe" "$SDK/build/crtprx.o" $O -o "$B/vcfg_classic.elf" -m elf_x86_64 -pie -e _init --script "$TC/link.x" --eh-frame-hdr -L"$TC/lib" -L"$SDK" \
   -lSceLibcInternal -lSceGnmDriver -lSceVideoOut -lScePad -lGoldHEN_Hook -lkernel -lSceSysmodule -lSceSystemService -lSceUserService
 (cd "$B" && "$TC/bin/windows/create-fself.exe" -in=vcfg_classic.elf -out=vcfg_classic.oelf -lib=vcfg_classic.prx --paid 0x3800000000000011)
+[ "$TEST" != 0 ] || "$PY" -I "$R/tools/update/record_build.py" build/classic/vcfg_classic.prx
 ls -la "$B/vcfg_classic.prx"

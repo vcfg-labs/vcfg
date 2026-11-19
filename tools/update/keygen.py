@@ -133,11 +133,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Generate Ed25519 signing keys for VCFG beta self-update")
     ap.add_argument("--out-dir", required=True, help="Directory OUTSIDE any git repo to store key files")
     ap.add_argument("--single", action="store_true", help="Generate only the primary key (omit standby next key)")
-    ap.add_argument("--force-allow-inside-repo", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out_dir).resolve()
-    if not args.force_allow_inside_repo and is_inside_git_repo(out_dir):
+    if is_inside_git_repo(out_dir):
         print(f"ERROR: refusing to write private keys inside a git repository: {out_dir}", file=sys.stderr)
         print("Choose an external directory such as C:\\vcfg-keys or ~/vcfg-keys.", file=sys.stderr)
         return 2
@@ -178,8 +177,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"2. Verify permissions: chmod 700 {out_dir} && chmod 600 {out_dir}/*_priv.pem")
     print("3. Move vcfg_update_next_priv.pem OFFLINE (USB / password manager); keep only primary on the release PC.")
-    print("4. If primary leaks: sign the next release with vcfg_update_next_priv.pem at seq > attacker_seq,")
-    print("   then ship a new PKG replacing k_update_pk_primary with next and installing a fresh offline next key.")
+    print("4. If primary leaks: sign the next release with vcfg_update_next_priv.pem, then ship a new PKG")
+    print("   replacing k_update_pk_primary with next and installing a fresh offline next key.")
     return 0
 
 

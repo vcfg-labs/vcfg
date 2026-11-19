@@ -65,6 +65,10 @@ if ($Target -eq 'plugin') {
     if ($LASTEXITCODE -ne 0) { throw 'Low-memory regression test failed' }
     & $cfg.python -I (Join-Path $root 'tools\tests\test_real_traces.py')
     if ($LASTEXITCODE -ne 0) { throw 'Real hardware trace replay test failed' }
+    if ($Name -eq 'vcfg') {
+        & $cfg.python -I (Join-Path $root 'tools\update\record_build.py') "build/$Name/$Name.prx"
+        if ($LASTEXITCODE -ne 0) { throw 'Build record update failed' }
+    }
 }
 Write-Host "flags: $($Defs -join ' ')"
 Get-FileHash -Algorithm SHA256 "$out\$Name.prx" | Format-List

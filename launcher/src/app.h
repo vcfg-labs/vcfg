@@ -150,10 +150,12 @@ typedef struct {
     char update_host[64];                                // static update server host
     int  update_port;                                    // static update server port
     char update_path[64];                                // static update base path (e.g. /vcfg/beta)
+    int  upd_can_rollback;                               // 1 = complete .old set available for manual rollback
+    char upd_prev_ver[32];                               // previous plugin version (for UI display)
 } App;
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
-       ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER };
+       ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
        PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };

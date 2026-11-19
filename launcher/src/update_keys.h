@@ -15,12 +15,6 @@
 #define VCFG_ENABLE_SELF_UPDATE 1
 #endif
 
-// Sequence number of the plugins bundled inside THIS launcher PKG (0 for first beta PKG).
-// Any self-update manifest with seq <= VCFG_PKG_UPDATE_SEQ is rejected as older/equal.
-#ifndef VCFG_PKG_UPDATE_SEQ
-#define VCFG_PKG_UPDATE_SEQ 0ull
-#endif
-
 // Default static update server (plain HTTP; security relies exclusively on Ed25519 + SHA-256).
 #ifndef VCFG_UPDATE_DEFAULT_HOST
 #define VCFG_UPDATE_DEFAULT_HOST "SERVER"

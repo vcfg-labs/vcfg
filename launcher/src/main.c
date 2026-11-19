@@ -1683,8 +1683,8 @@ static int dev_plugins_state(void)
 static int upd_active_set_ok(void)
 {
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
-    VcfgUpdateEnv env = { "/data/GoldHEN/plugins", CFGDIR, NULL, 80, "/vcfg/beta",
-                          (uint64_t)VCFG_BUILD_EPOCH, (uint64_t)VCFG_PKG_UPDATE_SEQ,
+    VcfgUpdateEnv env = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
+                          (uint64_t)VCFG_BUILD_EPOCH, NULL,
                           k_update_pk_primary, k_update_pk_next };
     return vcfg_update_active_set_ok(&env);
 #else
@@ -1775,28 +1775,51 @@ static void sync_bb_kit(App *a)
 static void do_install(App *a)
 {
     remove(DEVFILE);   // the package's own plugins from here on
-#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
-    {
-        VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", CFGDIR, NULL, 80, "/vcfg/beta",
-                               (uint64_t)VCFG_BUILD_EPOCH, (uint64_t)VCFG_PKG_UPDATE_SEQ,
-                               k_update_pk_primary, k_update_pk_next };
-        vcfg_update_on_pkg_reinstall(&uenv, NULL);
-        snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
-    }
-#endif
     set_off(0);
     a->turned_off = 0;
     a->status[0] = 0;
     sceKernelMkdir("/data/GoldHEN/plugins", 0777); sceKernelMkdir(CFGDIR, 0777);
-    for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
-        char src[96], dst[96], m[96]; size_t n;
-        snprintf(src, sizeof(src), "/app0/plugins/%s", k_files[i]); snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
+    // Stage all 3 PKG plugins to <name>.new first so a read/write error never leaves a half-replaced live set.
+    enum { NF = (int)(sizeof(k_files) / sizeof(k_files[0])) };
+    for (int i = 0; i < NF; i++) {
+        char src[96], stg[112], m[96]; size_t n;
+        snprintf(src, sizeof(src), "/app0/plugins/%s", k_files[i]);
+        snprintf(stg, sizeof(stg), PLUG "%s.new", k_files[i]);
         unsigned char *b = read_all(src, &n);
-        if (!b) { snprintf(m, sizeof(m), "MISSING IN PACKAGE: %s", k_files[i]); addlog(a, m); return; }
-        int rc = write_verified(dst, b, n); free(b);
-        snprintf(m, sizeof(m), rc ? "CANNOT WRITE %s" : "COPIED %s (%zu KB)", k_files[i], n / 1024); addlog(a, m);
-        if (rc) return;
+        if (!b) {
+            for (int j = 0; j < i; j++) { char p[112]; snprintf(p, sizeof(p), PLUG "%s.new", k_files[j]); remove(p); }
+            snprintf(m, sizeof(m), "MISSING IN PACKAGE: %s", k_files[i]); addlog(a, m);
+            snprintf(a->status, sizeof(a->status), "%s", m); return;
+        }
+        int rc = write_verified(stg, b, n); free(b);
+        if (rc) {
+            for (int j = 0; j <= i; j++) { char p[112]; snprintf(p, sizeof(p), PLUG "%s.new", k_files[j]); remove(p); }
+            snprintf(m, sizeof(m), "CANNOT WRITE %s", k_files[i]); addlog(a, m);
+            snprintf(a->status, sizeof(a->status), "%s", m); return;
+        }
     }
+    for (int i = 0; i < NF; i++) {
+        char stg[112], dst[96], m[96];
+        snprintf(stg, sizeof(stg), PLUG "%s.new", k_files[i]);
+        snprintf(dst, sizeof(dst), PLUG "%s", k_files[i]);
+        if (rename(stg, dst) != 0) {
+            snprintf(m, sizeof(m), "CANNOT INSTALL %s", k_files[i]); addlog(a, m);
+            snprintf(a->status, sizeof(a->status), "%s", m); return;
+        }
+        struct stat sb; size_t sz = (stat(dst, &sb) == 0 && sb.st_size > 0) ? (size_t)sb.st_size : 0;
+        snprintf(m, sizeof(m), "COPIED %s (%zu KB)", k_files[i], sz / 1024); addlog(a, m);
+    }
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+    {
+        VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
+                               (uint64_t)VCFG_BUILD_EPOCH, a->version,
+                               k_update_pk_primary, k_update_pk_next };
+        (void)vcfg_update_on_pkg_reinstall(&uenv, NULL);
+        snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
+        a->upd_prev_ver[0] = 0;
+        a->upd_can_rollback = 0;
+    }
+#endif
     sync_bb_kit(a);
     // Clear stale self-adapt / safe-watchdog / legacy experiment files from previous plugin versions on install/update:
     static const char *const stale_pfx[] = {
@@ -2780,10 +2803,11 @@ static int beta_file_stat(const char *path, int64_t *out_mtime, size_t *out_size
 }
 #endif
 
-static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
-                          ZipPkg *zp, int *out_diag_files, char *titles_csv, size_t csv_cap,
-                          char *archive_name, size_t name_cap)
+static int build_beta_zip_ver(const char *cfgdir, const char *cid, const char *fw, const char *plugin_ver,
+                              ZipPkg *zp, int *out_diag_files, char *titles_csv, size_t csv_cap,
+                              char *archive_name, size_t name_cap)
 {
+    const char *active_ver = (plugin_ver && plugin_ver[0]) ? plugin_ver : VCFG_VERSION;
     memset(zp, 0, sizeof(*zp));
     if (out_diag_files) *out_diag_files = 0;
     if (titles_csv && csv_cap) titles_csv[0] = 0;
@@ -2813,10 +2837,8 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
         char fp[256]; snprintf(fp, sizeof(fp), "%s/%s", cfgdir, e->d_name);
         DIR *sub = opendir(fp);
         if (sub) { closedir(sub); continue; }
-        // written by another version: left out HERE, before anything is chosen among the files (second review, A2:
-        // a foreign scan-CUSA file hid this version's scan_N files, a foreign profile could win 'the newest profile',
-        // and foreign files used up the 256 names)
-        if (pack_stale_file(cfgdir, e->d_name, VCFG_VERSION)) continue;
+        // written by another version than the active plugin set: left out HERE, before anything is chosen among the files
+        if (pack_stale_file(cfgdir, e->d_name, active_ver)) continue;
         int64_t mt = 0; size_t fsz = 0;
         beta_file_stat(fp, &mt, &fsz);
         snprintf(names[nfiles], sizeof(names[0]), "%s", e->d_name);
@@ -2930,12 +2952,12 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
     snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d%02d%02d",
              yr, gmt.tm_mon + 1, gmt.tm_mday, gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
     if (archive_name && name_cap)
-        snprintf(archive_name, name_cap, "vcfg_%s_%s_v%s_%s.zip", cid, ts, VCFG_VERSION, slug);
+        snprintf(archive_name, name_cap, "vcfg_%s_%s_v%s_%s.zip", cid, ts, active_ver, slug);
 
     Buf mf = { (char *)malloc(32768), 0, 32768 };
     if (!mf.b) return -3;
-    bprintf(&mf, "vcfg_beta_manifest=1\nversion=%s\nconsole_id=%s\nutc=%04d-%02d-%02dT%02d:%02d:%02dZ\nepoch=%lld\nfirmware=%s\ntitles=%s\nfiles_count=%d\n\n[files]\n",
-            VCFG_VERSION, cid, yr, gmt.tm_mon + 1, gmt.tm_mday, gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
+    bprintf(&mf, "vcfg_beta_manifest=1\nversion=%s\nlauncher_version=%s\nconsole_id=%s\nutc=%04d-%02d-%02dT%02d:%02d:%02dZ\nepoch=%lld\nfirmware=%s\ntitles=%s\nfiles_count=%d\n\n[files]\n",
+            active_ver, VCFG_VERSION, cid, yr, gmt.tm_mon + 1, gmt.tm_mday, gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
             (long long)now, (fw && fw[0]) ? fw : "?", csv, nfiles);
     for (int i = 0; i < nfiles; i++) bprintf(&mf, "%s\n", names[i]);
     zp_add(zp, "manifest.txt", (const uint8_t *)mf.b, mf.n);
@@ -2961,6 +2983,13 @@ static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
     }
     if (zp_finish(zp) != 0 || zp->bad || !zp->buf || !zp->len) { free(zp->buf); zp->buf = NULL; return -4; }
     return 0;
+}
+
+static int build_beta_zip(const char *cfgdir, const char *cid, const char *fw,
+                          ZipPkg *zp, int *out_diag_files, char *titles_csv, size_t csv_cap,
+                          char *archive_name, size_t name_cap)
+{
+    return build_beta_zip_ver(cfgdir, cid, fw, NULL, zp, out_diag_files, titles_csv, csv_cap, archive_name, name_cap);
 }
 
 typedef struct {
@@ -3008,7 +3037,9 @@ static void do_beta_send(App *a, Canvas *c, uint32_t *back)
     ZipPkg zp;
     int ndiag = 0;
     char csv[512] = "", zname[128] = "";
-    int brc = build_beta_zip(CFGDIR, cid, swr == 0 ? sw.VersionString : "?", &zp, &ndiag, csv, sizeof(csv), zname, sizeof(zname));
+    const char *active_ver = a->upd_cur_ver[0] ? a->upd_cur_ver : VCFG_VERSION;
+    int brc = build_beta_zip_ver(CFGDIR, cid, swr == 0 ? sw.VersionString : "?", active_ver,
+                                 &zp, &ndiag, csv, sizeof(csv), zname, sizeof(zname));
     if (brc == -2 || ndiag == 0) {
         a->beta_state = -1;
         snprintf(a->beta_msg, sizeof(a->beta_msg), "NO LOGS YET");
@@ -3202,15 +3233,30 @@ static VcfgUpdateEnv upd_make_env(const App *a)
 {
     VcfgUpdateEnv e;
     e.plug_dir       = "/data/GoldHEN/plugins";
-    e.cfg_dir        = CFGDIR;
     e.host           = (a && a->update_host[0]) ? a->update_host : VCFG_UPDATE_DEFAULT_HOST;
     e.port           = (a && a->update_port > 0 && a->update_port <= 65535) ? a->update_port : VCFG_UPDATE_DEFAULT_PORT;
     e.base_path      = (a && a->update_path[0] == '/') ? a->update_path : VCFG_UPDATE_DEFAULT_PATH;
     e.launcher_build = (uint64_t)VCFG_BUILD_EPOCH;
-    e.pkg_seq        = (uint64_t)VCFG_PKG_UPDATE_SEQ;
+    e.pkg_version    = (a && a->version[0]) ? a->version : VCFG_VERSION;
     e.pk_primary     = k_update_pk_primary;
     e.pk_next        = k_update_pk_next;
     return e;
+}
+
+static void upd_refresh_info(App *a)
+{
+    VcfgUpdateEnv env = upd_make_env(a);
+    VcfgUpdInfo info;
+    if (vcfg_update_get_info(&env, &info)) {
+        snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s",
+                 info.installed_ver[0] ? info.installed_ver : a->version);
+        snprintf(a->upd_prev_ver, sizeof(a->upd_prev_ver), "%s", info.prev_ver);
+        a->upd_can_rollback = info.can_rollback ? 1 : 0;
+    } else {
+        snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
+        a->upd_prev_ver[0] = 0;
+        a->upd_can_rollback = 0;
+    }
 }
 
 typedef struct {
@@ -3238,58 +3284,27 @@ static void upd_ui_progress(void *ud, int stage, size_t done, size_t total)
     if (stage == 0) snprintf(u->a->upd_msg, sizeof(u->a->upd_msg), ru ? "ПРОВЕРКА МАНИФЕСТА..." : "CHECKING MANIFEST...");
     else if (stage == 1) snprintf(u->a->upd_msg, sizeof(u->a->upd_msg), ru ? "ЗАГРУЗКА ПЛАГИНОВ... %d%%" : "DOWNLOADING PLUGINS... %d%%", pct);
     else if (stage == 2) snprintf(u->a->upd_msg, sizeof(u->a->upd_msg), ru ? "ПРОВЕРКА SHA-256... %d%%" : "VERIFYING SHA-256... %d%%", pct);
-    else snprintf(u->a->upd_msg, sizeof(u->a->upd_msg), ru ? "АТОМАРНАЯ УСТАНОВКА... %d%%" : "INSTALLING ATOMICALLY... %d%%", pct);
+    else snprintf(u->a->upd_msg, sizeof(u->a->upd_msg), ru ? "ЗАМЕНА ФАЙЛОВ... %d%%" : "INSTALLING FILES... %d%%", pct);
     if (u->c && u->back) { app_draw(u->c, u->a); present(u->back); }
 }
 
-static void upd_startup_recover_and_pending(App *a)
+static void upd_startup_recover(App *a)
 {
-    if (is_off() || dev_plugins_state() == 1) return;
-    VcfgUpdateEnv env = upd_make_env(a);
-    char msg[96] = "";
-    int rrc = vcfg_update_recover_txn(&env, NULL, msg, sizeof(msg));
-    if (rrc != VCFG_UPD_REC_NONE && msg[0]) {
-        addlog(a, msg);
-        snprintf(a->upd_msg, sizeof(a->upd_msg), "%s", msg);
+    if (!is_off() && dev_plugins_state() != 1) {
+        VcfgUpdateEnv env = upd_make_env(a);
+        char msg[96] = "";
+        int rrc = vcfg_update_recover(&env, NULL, msg, sizeof(msg));
+        if (rrc != VCFG_UPD_REC_NONE && msg[0]) {
+            addlog(a, msg);
+            snprintf(a->upd_msg, sizeof(a->upd_msg), "%s", msg);
+        }
     }
-    char ver[32] = "";
-    int prc = vcfg_update_check_pending(&env, NULL, ver, sizeof(ver));
-    int ru = a->lang != 0;
-    if (prc == VCFG_UPD_PEND_CONFIRMED) {
-        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЕ ПОДТВЕРЖДЕНО: %s" : "UPDATE CONFIRMED: %s", ver);
-        addlog(a, a->upd_msg);
-    } else if (prc == VCFG_UPD_PEND_ROLLED_BACK_CRASH) {
-        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "СБОЙ ПЛАГИНА - ОТКАТ НА %s" : "PLUGIN CRASHED - ROLLED BACK TO %s", ver);
-        snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
-        addlog(a, a->upd_msg);
-    } else if (prc == VCFG_UPD_PEND_ROLLED_BACK_TIMEOUT) {
-        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "НЕТ ПОДТВЕРЖДЕНИЯ - ОТКАТ НА %s" : "NO LAUNCH PROOF - ROLLED BACK TO %s", ver);
-        snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
-        addlog(a, a->upd_msg);
-    } else if (prc == VCFG_UPD_PEND_NEED_PKG_REINSTALL) {
-        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОТКАТ: ВОССТАНОВЛЕНИЕ ИЗ PKG" : "ROLLBACK: RESTORING PKG PLUGINS");
-        addlog(a, a->upd_msg);
-    }
-    VcfgUpdState st;
-    if (vcfg_update_load_state(CFGDIR, &st)) {
-        if (st.never_check) a->update_never_check = 1;
-        if (st.installed_seq > 0 && st.for_build == (uint64_t)VCFG_BUILD_EPOCH && st.installed_ver[0])
-            snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", st.installed_ver);
-        else
-            snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
-    } else {
-        snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
-    }
+    upd_refresh_info(a);
 }
 
 static void do_update_set_never(App *a, int never)
 {
     a->update_never_check = never ? 1 : 0;
-    VcfgUpdateEnv env = upd_make_env(a);
-    VcfgUpdState st;
-    vcfg_update_load_state(CFGDIR, &st);
-    st.never_check = a->update_never_check;
-    (void)vcfg_update_save_state(&env, NULL, &st);
     save_settings(a);
     int ru = a->lang != 0;
     snprintf(a->upd_msg, sizeof(a->upd_msg),
@@ -3329,8 +3344,8 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
     }
     if (!vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) {
         vlog("update disabled: unconfigured public key or crypto unavailable\n");
-        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЯ ОТКЛЮЧЕНЫ: НЕТ КЛЮЧА ПОДПИСИ" : "UPDATES DISABLED: NO SIGNING KEY");
         if (manual) {
+            snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЯ ОТКЛЮЧЕНЫ: НЕТ КЛЮЧА ПОДПИСИ" : "UPDATES DISABLED: NO SIGNING KEY");
             snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
             addlog(a, a->upd_msg);
         }
@@ -3364,8 +3379,9 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
         return;
     }
     g_upd_have_manifest = 0;
-    if (rc == VCFG_UPD_NO_UPDATE || rc == VCFG_UPD_ERR_REPLAY || rc == VCFG_UPD_ERR_BAD_SEQ) {
-        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЙ НЕТ" : "UP TO DATE (NO NEW BETA)");
+    if (!manual) return; // Startup check continues silently on up-to-date / timeout / unreachable.
+    if (rc == VCFG_UPD_NO_UPDATE) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЙ НЕТ" : "UP TO DATE");
     } else if (rc == VCFG_UPD_NEEDS_NEW_PKG) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ТРЕБУЕТСЯ НОВЫЙ PKG ЛАУНЧЕРА" : "NEW LAUNCHER PKG REQUIRED");
     } else if (rc == VCFG_UPD_ERR_NO_CRYPTO || rc == VCFG_UPD_ERR_UNCONFIGURED_KEY) {
@@ -3375,10 +3391,8 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
     } else {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "СЕРВЕР ОБНОВЛЕНИЙ НЕДОСТУПЕН (%d)" : "UPDATE SERVER UNREACHABLE (%d)", rc);
     }
-    if (manual) {
-        snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
-        addlog(a, a->upd_msg);
-    }
+    snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+    addlog(a, a->upd_msg);
 }
 
 static void do_update_install(App *a, Canvas *c, uint32_t *back)
@@ -3401,20 +3415,46 @@ static void do_update_install(App *a, Canvas *c, uint32_t *back)
     vlog("update apply rc=%d ver=%s\n", rc, g_upd_manifest.version);
 
     if (rc == VCFG_UPD_OK) {
-        // Clear stale per-title version markers (matches do_install) so new plugin writes fresh proof
         static const char *const clean_pfx[] = { "vcfg_ver_", "safe-", "adapt-" };
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
-        snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", g_upd_manifest.version);
+        upd_refresh_info(a);
         a->plugin_state = plugin_state();
         snprintf(a->upd_msg, sizeof(a->upd_msg),
-                 ru ? "УСТАНОВЛЕНО %s - ЗАПУСТИТЕ ИГРУ ДЛЯ ПОДТВЕРЖДЕНИЯ"
-                    : "UPDATED TO %s - LAUNCH A GAME TO CONFIRM", g_upd_manifest.version);
+                 ru ? "УСТАНОВЛЕНО %s (ПРЕДЫДУЩУЮ ВЕРСИЮ МОЖНО ВЕРНУТЬ НА 06 BETA)"
+                    : "UPDATED TO %s (PREVIOUS VERSION CAN BE RESTORED ON 06 BETA)", g_upd_manifest.version);
     } else if (rc == VCFG_UPD_ERR_HASH_MISMATCH) {
+        upd_refresh_info(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА SHA-256: СТАРЫЕ ПЛАГИНЫ СОХРАНЕНЫ" : "HASH MISMATCH: PREVIOUS PLUGINS KEPT");
     } else if (rc == VCFG_UPD_ERR_DISK_FULL) {
+        upd_refresh_info(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "НЕ ХВАТАЕТ МЕСТА НА ДИСКЕ" : "DISK FULL: PREVIOUS PLUGINS KEPT");
     } else {
+        upd_refresh_info(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА УСТАНОВКИ (%d): ПРЕЖНЯЯ ВЕРСИЯ СОХРАНЕНА" : "UPDATE FAILED (%d): PREVIOUS PLUGINS KEPT", rc);
+    }
+    snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+    addlog(a, a->upd_msg);
+}
+
+static void do_update_rollback(App *a)
+{
+    int ru = a->lang != 0;
+    VcfgUpdateEnv env = upd_make_env(a);
+    char restored[32] = "";
+    int rc = vcfg_update_rollback(&env, NULL, restored, sizeof(restored));
+    vlog("update rollback rc=%d ver=%s\n", rc, restored);
+    upd_refresh_info(a);
+    if (rc == VCFG_UPD_OK) {
+        static const char *const clean_pfx[] = { "vcfg_ver_", "safe-", "adapt-" };
+        clean_dir(CFGDIR, clean_pfx, 3, NULL);
+        a->plugin_state = plugin_state();
+        snprintf(a->upd_msg, sizeof(a->upd_msg),
+                 ru ? "ВОЗВРАЩЕНА ПРЕДЫДУЩАЯ ВЕРСИЯ: %s"
+                    : "RESTORED PREVIOUS VERSION: %s", restored[0] ? restored : a->upd_cur_ver);
+    } else if (rc == VCFG_UPD_ERR_NO_PREVIOUS) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "НЕТ СОХРАНЕННОЙ ПРЕДЫДУЩЕЙ ВЕРСИИ" : "NO PREVIOUS VERSION AVAILABLE");
+    } else {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА ВОССТАНОВЛЕНИЯ (%d)" : "RESTORE FAILED (%d)", rc);
     }
     snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
     addlog(a, a->upd_msg);
@@ -3494,7 +3534,7 @@ int main(void)
     }
     sync_bb_kit(a);
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
-    upd_startup_recover_and_pending(a);
+    upd_startup_recover(a);
 #endif
     load_settings(a);
     a->debug_log = file_exists(CFGDIR "/debug_log");
@@ -3570,6 +3610,7 @@ int main(void)
             else if (act == ACT_UPDATE_DECLINE) do_update_decline(a);
             else if (act == ACT_UPDATE_NEVER) do_update_set_never(a, 1);
             else if (act == ACT_UPDATE_TOGGLE_NEVER) do_update_set_never(a, !a->update_never_check);
+            else if (act == ACT_UPDATE_ROLLBACK) do_update_rollback(a);
 #endif
             else if (act == ACT_SAVE_EXIT) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }

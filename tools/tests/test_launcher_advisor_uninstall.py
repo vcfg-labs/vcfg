@@ -190,6 +190,8 @@ class App(ctypes.Structure):
         ("update_host", ctypes.c_char * 64),
         ("update_port", ctypes.c_int),
         ("update_path", ctypes.c_char * 64),
+        ("upd_can_rollback", ctypes.c_int),
+        ("upd_prev_ver", ctypes.c_char * 32),
     ]
 
 

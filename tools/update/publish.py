@@ -7,11 +7,12 @@ Produces a static tree ready to upload to any HTTP server (nginx, Caddy, Apache,
   <out>/vcfg/beta/blobs/<sha256>        (content-addressed FSELF .prx blobs, deduplicated)
 
 SAFETY REFUSALS (all enforced before writing anything to --out):
-  1. Refuses dev builds (VERSION with dev/auto/dirty/test/wip/local, classic-dev paths, or dev-only markers).
+  1. Refuses dev builds (VERSION with dev/auto/dirty/test/wip/local, or dev-only markers).
   2. Refuses dirty git working trees (`git status --porcelain` must be empty).
-  3. Refuses sequence numbers not strictly above the last published seq (--state-file and existing --out).
-  4. Refuses private key files stored inside a git repository.
-  5. Verifies PS4 FSELF magic (4f153d1d00010112) and size bounds on every PRX.
+  3. Refuses private key files stored inside a git repo, inside --tree, or inside --out.
+  4. Refuses PRX files not listed with matching HEAD commit, VERSION, size, and SHA-256
+     in build/build_record.json written by the build scripts (prevents signing stale PRXs).
+  5. Verifies PS4 FSELF magic (4f153d1d00010112), non-symlink paths, and size bounds.
   6. Self-verifies manifest.sig against the derived Ed25519 public key before committing.
 """
 from __future__ import annotations
@@ -33,6 +34,7 @@ ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 MIN_BLOB = 64
 MAX_BLOB = 32 * 1024 * 1024
 MAX_MANIFEST = 16384
+UINT64_MAX = (1 << 64) - 1
 
 DEV_VERSION_RE = re.compile(r"(^|[-._])(dev|auto\d*|dirty|test\d*|wip|local)($|[-._])", re.IGNORECASE)
 SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,31}$")
@@ -50,11 +52,24 @@ FILE_MAP = (
 )
 
 
-def is_inside_git_repo(path: Path) -> bool:
-    cur = path.resolve()
-    for p in (cur, *cur.parents):
-        if (p / ".git").exists():
+def is_subpath(child: Path, parent: Path) -> bool:
+    for c, p in (
+        (Path(os.path.abspath(str(child))), Path(os.path.abspath(str(parent)))),
+        (child.resolve(), parent.resolve()),
+    ):
+        try:
+            c.relative_to(p)
             return True
+        except ValueError:
+            pass
+    return False
+
+
+def is_inside_git_repo(path: Path) -> bool:
+    for start in (Path(os.path.abspath(str(path))), path.resolve()):
+        for p in (start, *start.parents):
+            if (p / ".git").exists():
+                return True
     return False
 
 
@@ -165,57 +180,60 @@ def validate_changelog(text: str, label: str) -> str:
     return cleaned
 
 
-def read_last_seq(out_dir: Path, channel: str, state_file: Path | None) -> int:
-    last = 0
-    existing_manifest = out_dir / "vcfg" / channel / "manifest.json"
-    if existing_manifest.is_file():
-        try:
-            doc = json.loads(existing_manifest.read_text(encoding="utf-8"))
-            last = max(last, int(doc.get("seq", 0)))
-        except Exception as exc:
-            raise RuntimeError(f"Cannot parse existing manifest {existing_manifest}: {exc}") from exc
-    if state_file and state_file.is_file():
-        try:
-            doc = json.loads(state_file.read_text(encoding="utf-8"))
-            last = max(last, int(doc.get("last_seq", 0)))
-        except Exception as exc:
-            raise RuntimeError(f"Cannot parse state file {state_file}: {exc}") from exc
-    return last
+def load_build_record(tree: Path) -> dict[str, dict]:
+    rec_path = tree / "build" / "build_record.json"
+    if not rec_path.is_file():
+        raise RuntimeError(
+            f"Missing build record {rec_path}: rebuild both plugins with build.ps1 and classic/build.ps1 "
+            "for the current commit before publishing."
+        )
+    try:
+        doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Cannot parse build record {rec_path}: {exc}") from exc
+    files = doc.get("files") if isinstance(doc, dict) else None
+    if not isinstance(files, dict):
+        raise RuntimeError(f"Invalid build record format in {rec_path}")
+    return files
 
 
 def publish(
     tree: Path,
     key_path: Path,
-    seq: int,
     min_launcher_build: int,
     changelog_en: str,
     changelog_ru: str | None,
     out_dir: Path,
     channel: str = "beta",
+    seq: int | None = None,
     state_file: Path | None = None,
-    allow_key_in_repo: bool = False,
 ) -> dict:
+    tree_raw = tree
+    key_raw = key_path
+    out_raw = out_dir
     tree = tree.resolve()
     key_path = key_path.resolve()
     out_dir = out_dir.resolve()
 
     if channel != "beta":
         raise RuntimeError(f"Unsupported channel '{channel}' (only 'beta' is supported)")
-    if seq <= 0:
-        raise RuntimeError(f"seq must be >= 1 (got {seq})")
-    if min_launcher_build <= 0:
-        raise RuntimeError(f"min_launcher_build must be > 0 (got {min_launcher_build})")
+    if min_launcher_build <= 0 or min_launcher_build > UINT64_MAX:
+        raise RuntimeError(f"min_launcher_build out of uint64 range (got {min_launcher_build})")
+    if seq is not None and (seq <= 0 or seq > UINT64_MAX):
+        raise RuntimeError(f"seq out of uint64 range (got {seq})")
     if not key_path.is_file():
         raise RuntimeError(f"Private key file not found: {key_path}")
-    if not allow_key_in_repo and is_inside_git_repo(key_path):
-        raise RuntimeError(f"Refusing private key stored inside a git repository: {key_path}")
+    if is_inside_git_repo(key_raw) or is_subpath(key_raw, tree_raw):
+        raise RuntimeError(f"Refusing private key stored inside a git repository / tree: {key_path}")
+    if is_subpath(key_raw, out_raw):
+        raise RuntimeError(f"Refusing private key stored inside the output directory ({out_dir}): {key_path}")
 
     git_rev = check_git_clean(tree)
 
     ver_file = tree / "VERSION"
     if not ver_file.is_file():
         raise RuntimeError(f"VERSION file missing in {tree}")
-    version = ver_file.read_text(encoding="utf-8").strip()
+    version = ver_file.read_text(encoding="utf-8").splitlines()[0].strip()
     if not SAFE_VERSION_RE.fullmatch(version):
         raise RuntimeError(f"Invalid VERSION string: {version!r}")
     if DEV_VERSION_RE.search(version):
@@ -224,16 +242,37 @@ def publish(
     cl_en = validate_changelog(changelog_en, "--changelog")
     cl_ru = validate_changelog(changelog_ru if changelog_ru else cl_en, "--changelog-ru")
 
-    last_seq = read_last_seq(out_dir, channel, state_file)
-    if seq <= last_seq:
-        raise RuntimeError(f"Refusing non-monotonic seq={seq} (must be strictly > last_seq={last_seq})")
+    build_files = load_build_record(tree)
+    build_dir = (tree / "build").resolve()
 
     blobs: dict[str, bytes] = {}
     file_entries: list[dict] = []
     for target_name, rel_src in FILE_MAP:
+        rel_key = rel_src.as_posix()
         src = tree / rel_src
+        if src.is_symlink():
+            raise RuntimeError(f"Refusing symlink PRX: {src}")
         if not src.is_file():
             raise RuntimeError(f"Built plugin missing: {src}")
+        if not is_subpath(src, build_dir):
+            raise RuntimeError(f"Refusing PRX outside build/: {src}")
+
+        rec = build_files.get(rel_key)
+        if not isinstance(rec, dict):
+            raise RuntimeError(
+                f"PRX {rel_key} is not listed in build/build_record.json: rebuild for commit {git_rev[:10]}"
+            )
+        if rec.get("git_rev") != git_rev:
+            raise RuntimeError(
+                f"Stale PRX {rel_key}: build_record.json is for commit {str(rec.get('git_rev', '?'))[:10]}, "
+                f"current HEAD is {git_rev[:10]}"
+            )
+        if rec.get("version") != version:
+            raise RuntimeError(
+                f"Stale PRX {rel_key}: build_record.json is for VERSION={rec.get('version')!r}, "
+                f"tree VERSION is {version!r}"
+            )
+
         data = src.read_bytes()
         if len(data) < MIN_BLOB or len(data) > MAX_BLOB:
             raise RuntimeError(f"Plugin size out of range for {src}: {len(data)} bytes")
@@ -245,19 +284,26 @@ def publish(
             if marker in data:
                 raise RuntimeError(f"Refusing dev-instrumented binary {src} (contains marker {marker!r})")
         sha = hashlib.sha256(data).hexdigest()
+        if rec.get("sha256") != sha or rec.get("size") != len(data):
+            raise RuntimeError(
+                f"Stale/modified PRX {rel_key}: sha256/size does not match build/build_record.json "
+                f"(disk={sha[:12]}:{len(data)}, record={str(rec.get('sha256', '?'))[:12]}:{rec.get('size')})"
+            )
         blobs[sha] = data
         file_entries.append({"name": target_name, "size": len(data), "sha256": sha})
 
-    manifest_obj = {
+    manifest_obj: dict = {
         "schema": "vcfg-update-v1",
         "channel": channel,
-        "seq": seq,
         "version": version,
         "min_launcher_build": min_launcher_build,
         "changelog_en": cl_en,
         "changelog_ru": cl_ru,
         "files": file_entries,
     }
+    if seq is not None:
+        manifest_obj["seq"] = seq
+
     manifest_bytes = (json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     if len(manifest_bytes) > MAX_MANIFEST:
         raise RuntimeError(f"Manifest too large ({len(manifest_bytes)} > {MAX_MANIFEST} bytes)")
@@ -287,22 +333,23 @@ def publish(
         state_file = state_file.resolve()
         state_file.parent.mkdir(parents=True, exist_ok=True)
         st_obj = {
-            "last_seq": seq,
             "version": version,
             "channel": channel,
             "git_rev": git_rev,
             "pubkey_hex": raw_pub.hex(),
             "published_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
+        if seq is not None:
+            st_obj["last_seq"] = seq
         st_tmp = state_file.with_suffix(state_file.suffix + ".tmp")
         st_tmp.write_bytes((json.dumps(st_obj, indent=2) + "\n").encode("utf-8"))
         os.replace(st_tmp, state_file)
 
     return {
         "version": version,
-        "seq": seq,
         "git_rev": git_rev,
         "pubkey_hex": raw_pub.hex(),
+        "pubkey_sha256": hashlib.sha256(raw_pub).hexdigest(),
         "manifest_path": str(chan_dir / "manifest.json"),
         "sig_path": str(chan_dir / "manifest.sig"),
         "unique_blobs": len(blobs),
@@ -312,27 +359,27 @@ def publish(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Publish a signed static VCFG beta update directory")
-    ap.add_argument("--tree", required=True, help="Clean built git worktree (contains build/vcfg and build/classic)")
-    ap.add_argument("--key", required=True, help="Path to Ed25519 private key PEM (outside git repo)")
-    ap.add_argument("--seq", required=True, type=int, help="Monotonically increasing sequence number (> last_seq)")
+    ap.add_argument("--tree", required=True, help="Clean built git worktree (contains build/build_record.json)")
+    ap.add_argument("--key", required=True, help="Path to Ed25519 private key PEM (outside repo and --out)")
     ap.add_argument("--min-launcher-build", required=True, type=int, help="Minimum VCFG_BUILD_EPOCH required")
     ap.add_argument("--changelog", required=True, help="Single-line English changelog")
     ap.add_argument("--changelog-ru", default="", help="Optional single-line Russian changelog")
     ap.add_argument("--out", required=True, help="Output directory to stage static files for upload")
     ap.add_argument("--channel", default="beta", help="Update channel (default: beta)")
-    ap.add_argument("--state-file", default="", help="Optional publish state JSON tracking last_seq")
+    ap.add_argument("--seq", type=int, default=None, help="Optional informational sequence number")
+    ap.add_argument("--state-file", default="", help="Optional publish log JSON")
     args = ap.parse_args(argv)
 
     try:
         res = publish(
             tree=Path(args.tree),
             key_path=Path(args.key),
-            seq=args.seq,
             min_launcher_build=args.min_launcher_build,
             changelog_en=args.changelog,
             changelog_ru=args.changelog_ru or None,
             out_dir=Path(args.out),
             channel=args.channel,
+            seq=args.seq,
             state_file=Path(args.state_file) if args.state_file else None,
         )
     except Exception as exc:
@@ -340,8 +387,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     mb = res["download_bytes"] / (1024 * 1024)
-    print(f"[PUBLISH OK] version={res['version']} seq={res['seq']} git={res['git_rev'][:10]}")
+    print(f"[PUBLISH OK] version={res['version']} git={res['git_rev'][:10]}")
     print(f"             pubkey={res['pubkey_hex']}")
+    print(f"             pubkey_sha256={res['pubkey_sha256']}")
     print(f"             blobs={res['unique_blobs']} unique ({mb:.2f} MB download)")
     print(f"             manifest={res['manifest_path']}")
     print(f"             sig={res['sig_path']}")

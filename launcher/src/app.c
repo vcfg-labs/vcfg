@@ -540,26 +540,40 @@ static void draw_beta(Canvas *c, App *a, int top)
 
     int ly = y + 292;
     draw_text(c, &f->title, M, ly, "Packs /data/bb_probe logs into a single .zip archive and sends it directly to the beta server.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 46, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, latest profile-*.bin.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 92, "Excludes: pairs-*.bin, old profile-*.bin, .old / .prev / duplicate files, and any personal data.", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 138, "Shortcut: press L2 on 01 GAMES or CROSS here after closing a tested game.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 42, "Includes: txt, scan, trace, boot, netpool, gvcache, gvw, evpack-*.bin, latest profile-*.bin.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 84, "Excludes: pairs-*.bin, old profile-*.bin, .old / .prev / duplicate files, and any personal data.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 126, "Shortcut: press L2 on 01 GAMES or CROSS here after closing a tested game.", th.ink, 0);
 
-    // Beta plugin self-update status bar (Triangle: check now, Square: toggle never check)
-    int uy = ly + 166;
-    fill_round(c, M, uy, w, 92, 16, th.panel);
-    stroke_rect(c, M, uy, w, 92, 2, th.div);
+    // Beta plugin self-update status bar (Triangle: check now, Circle: restore previous, Square: toggle never check)
+    int uy = ly + 150;
+    fill_round(c, M, uy, w, 122, 16, th.panel);
+    stroke_rect(c, M, uy, w, 122, 2, th.div);
     const char *u_hdr = a->lang
         ? (a->update_never_check ? "ОБНОВЛЕНИЯ ПЛАГИНА  |  АВТОПРОВЕРКА: НИКОГДА [SQUARE]"
                                  : "ОБНОВЛЕНИЯ ПЛАГИНА  |  АВТОПРОВЕРКА: ВКЛ [SQUARE]")
         : (a->update_never_check ? "PLUGIN UPDATES  |  AUTO-CHECK: NEVER [SQUARE]"
                                  : "PLUGIN UPDATES  |  AUTO-CHECK: ON [SQUARE]");
-    draw_text_clip(c, &f->mono, M + 22, uy + 34, w - 44, u_hdr, a->dark_theme ? YEL : INK, 1);
+    draw_text_clip(c, &f->mono, M + 22, uy + 32, w - 44, u_hdr, a->dark_theme ? YEL : INK, 1);
+
+    // One line showing installed plugin version and previous version (+ manual rollback cue when .old exists)
+    char vline[192] = "";
+    const char *inst_v = a->upd_cur_ver[0] ? a->upd_cur_ver : (a->version[0] ? a->version : "?");
+    const char *prev_v = (a->upd_can_rollback && a->upd_prev_ver[0]) ? a->upd_prev_ver : (a->lang ? "НЕТ" : "NONE");
+    cat(vline, a->lang ? "УСТАНОВЛЕНО: " : "INSTALLED: ");
+    cat(vline, inst_v);
+    cat(vline, a->lang ? "  |  ПРЕДЫДУЩАЯ: " : "  |  PREVIOUS: ");
+    cat(vline, prev_v);
+    if (a->upd_can_rollback) {
+        cat(vline, a->lang ? "  |  [CIRCLE] ВЕРНУТЬ ПРЕДЫДУЩУЮ ВЕРСИЮ" : "  |  [CIRCLE] RESTORE PREVIOUS VERSION");
+    }
+    draw_text_clip(c, &f->mono, M + 22, uy + 68, w - 44, vline, th.ink, 1);
+
     const char *u_def = a->lang
         ? "Нажмите TRIANGLE для проверки обновлений вручную. Установка только с подтверждением."
         : "Press TRIANGLE to check for beta plugin updates now. Installs only after you confirm.";
-    draw_text_clip(c, &f->mono, M + 22, uy + 72, w - 44, a->upd_msg[0] ? a->upd_msg : u_def, th.dim, 0);
+    draw_text_clip(c, &f->mono, M + 22, uy + 104, w - 44, a->upd_msg[0] ? a->upd_msg : u_def, th.dim, 0);
 
-    for (int i = 0; i < a->nlog && i < 3; i++) draw_text(c, &f->mono, M, uy + 124 + i * 36, a->log[i], th.dim, 1);
+    for (int i = 0; i < a->nlog && i < 3; i++) draw_text(c, &f->mono, M, uy + 150 + i * 34, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);
 }
 
@@ -630,11 +644,11 @@ static void draw_update_prompt(Canvas *c, App *a, int top)
     draw_wrapped(c, &f->title, bx + 22, ly + 88, 44, bw - 44, 2,
                  (cl && cl[0]) ? cl : (ru ? "Обновление плагинов VCFG." : "VCFG plugin update."), th.ink, 0);
 
-    // Trust / rollback assurance line
+    // Trust / manual rollback assurance line
     int ny = ly + 186;
     draw_text_clip(c, &f->mono, bx, ny, bw,
-                   ru ? "ПОДПИСАННОЕ ОБНОВЛЕНИЕ - АВТООТКАТ ПРИ СБОЕ ПЕРВОГО ЗАПУСКА ИГРЫ"
-                      : "SIGNED UPDATE - AUTOMATIC ROLLBACK IF FIRST GAME LAUNCH FAILS", th.dim, 1);
+                   ru ? "ПОДПИСАННОЕ ОБНОВЛЕНИЕ (ED25519 + SHA-256) - ОТКАТ ВРУЧНУЮ НА 06 BETA"
+                      : "SIGNED UPDATE (ED25519 + SHA-256) - RESTORE PREVIOUS VERSION ON 06 BETA", th.dim, 1);
 
     // Three explicit action buttons on screen
     int ay = ny + 36;
@@ -1036,14 +1050,17 @@ void app_draw(Canvas *c, App *a)
         draw_footer(c, a, h, 6);
     } else if (a->tab == TAB_BETA) {
         draw_beta(c, a, top);
-        Hint h[] = {
-            { BTN_CROSS, "BETA: SEND LOGS" },
-            { BTN_TRIANGLE, a->lang ? "ПРОВЕРИТЬ ОБНОВЛЕНИЕ" : "CHECK UPDATE" },
-            { BTN_SQUARE, a->lang ? (a->update_never_check ? "АВТОПРОВЕРКА: НЕТ" : "АВТОПРОВЕРКА: ВКЛ")
-                                  : (a->update_never_check ? "AUTO-CHECK: NEVER" : "AUTO-CHECK: ON") },
-            { BTN_LR, "TABS (L1/R1)" }
-        };
-        draw_footer(c, a, h, 4);
+        Hint h[5];
+        int nh = 0;
+        h[nh++] = (Hint){ BTN_CROSS, "BETA: SEND LOGS" };
+        h[nh++] = (Hint){ BTN_TRIANGLE, a->lang ? "ПРОВЕРИТЬ ОБНОВЛЕНИЕ" : "CHECK UPDATE" };
+        if (a->upd_can_rollback) {
+            h[nh++] = (Hint){ BTN_CIRCLE, a->lang ? "ВЕРНУТЬ ПРЕДЫДУЩУЮ" : "RESTORE PREVIOUS" };
+        }
+        h[nh++] = (Hint){ BTN_SQUARE, a->lang ? (a->update_never_check ? "АВТОПРОВЕРКА: НЕТ" : "АВТОПРОВЕРКА: ВКЛ")
+                                              : (a->update_never_check ? "AUTO-CHECK: NEVER" : "AUTO-CHECK: ON") };
+        h[nh++] = (Hint){ BTN_LR, "TABS (L1/R1)" };
+        draw_footer(c, a, h, nh);
     } else {
         draw_install(c, a, top);
         Hint h[] = { { BTN_CROSS, "INSTALL" }, { BTN_SQUARE, "TURN OFF" }, { BTN_R2, "WIPE ALL" }, { BTN_TRIANGLE, "DEBUG LOG" }, { BTN_L2, "NET SEND" }, { BTN_CIRCLE, "REPORT" } };
@@ -1115,6 +1132,7 @@ int app_input(App *a, uint32_t b)
     if (a->tab == TAB_BETA) {
         if (b & PAD_CROSS) return ACT_BETA_SEND;
         if (b & PAD_TRIANGLE) return ACT_UPDATE_CHECK;
+        if ((b & PAD_CIRCLE) && a->upd_can_rollback) return ACT_UPDATE_ROLLBACK;
         if (b & PAD_SQUARE) return ACT_UPDATE_TOGGLE_NEVER;
         return ACT_NONE;
     }
