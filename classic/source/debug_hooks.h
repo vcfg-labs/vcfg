@@ -561,6 +561,21 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         crash_write_both(fd_c, fd_b,
             "  THIRD_PARTY_PRX_FAULT: module='%s' (external plugin crash; SELF-ADAPT skipped)\n", tp_mod);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
+#ifdef PRODIAG_ENABLED
+        if (g_pro_try_active) {
+            char sp[96], sb[64];
+            snprintf(sp, sizeof(sp), LOG_DIR "/pro_try-%s.strike", g_title_id);
+            int sn = snprintf(sb, sizeof(sb), "crash sig=%d flips=%u\n", sig, g_flips);
+            int fd_p = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+            if (fd_p >= 0 && sn > 0) {
+                sceKernelWrite(fd_p, sb, (size_t)sn < sizeof(sb) ? (size_t)sn : sizeof(sb) - 1u);
+                sceKernelClose(fd_p);
+            }
+            crash_write_both(fd_c, fd_b,
+                "  PRODIAG watchdog: crash during pro_try (sig=%d flips=%u) -> wrote %s (disables pro_try for %s)\n",
+                sig, g_flips, sp, g_title_id);
+        }
+#endif
         char apath[64], abuf[192];
         snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);
         if (vcfg_in_family(g_title_id, "CUSA11456") &&
