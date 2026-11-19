@@ -181,6 +181,8 @@ def gmv_splat_w(k, s):
 def gmv_resolve(k, s):
     on, zuse, _, b = _setup(k, s)
     i, x, y = _start(k, on)
+    g2 = k.desc(s['gtable'] + 128)
+    gfix = k.compare('ne', k.op('and', k.v(f'extractelement <4 x i32> {g2},i32 0'), 128), 0)
     kd = b['gmv_key']
     key = _ld(k, kd, i)
     hole = k.compare('eq', key, 0)
@@ -208,8 +210,38 @@ def gmv_resolve(k, s):
     wkey = k.v(f'phi i32 [{fkey},%fill],[{key},%have]')
     is_hole = k.v('phi i1 [true,%fill],[false,%have]')
     src = k.v(f'call i32 @llvm.umin.i32(i32 {k.op("and", wkey, (1 << KEY_SHIFT) - 1)},i32 {QN - 1})')
-    dx = _ldf(k, b['gmv_vec'], k.op('shl', src, 1))
-    dy = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', src, 1), 1))
+    dx0 = _ldf(k, b['gmv_vec'], k.op('shl', src, 1))
+    dy0 = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', src, 1), 1))
+    run_h = k.op('and', is_hole, gfix, 'i1')
+    k.e(f'  br i1 {run_h},label %hole_gf,label %hole_gf_done')
+    k.e('hole_gf:')
+    # Bit-7 border-hole fixed-point inversion (s + D(s)/2 = m): when a fast near slanted plane exits frame B,
+    # gmv_splat leaves key==0 beyond the projected B edge; after RINGS=4, fkey=i would jump discontinuously to
+    # the cell's slower own vector D(m). 4-step clamped inversion converges onto the B border cell when the
+    # trajectory truly exits frame B (is_border), eliminating the diagonal/horizontal seam & top-edge notch
+    # while leaving interior disocclusion holes (which stay inside frame B) untouched.
+    fx0, fy0 = k.cf(x), k.cf(y)
+    vx_i = _ldf(k, b['gmv_vec'], k.op('shl', i, 1))
+    vy_i = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), 1))
+    for _ in range(4):
+        rx_i = k.fs(fx0, k.fm(vx_i, f(.5)))
+        ry_i = k.fs(fy0, k.fm(vy_i, f(.5)))
+        cx_i = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(rx_i, -1, QW), f(.5))), 'float', 'i32'), 0, QW - 1)
+        cy_i = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(ry_i, -1, QH), f(.5))), 'float', 'i32'), 0, QH - 1)
+        q_i = k.op('add', k.op('mul', cy_i, QW), cx_i)
+        vx_i = _ldf(k, b['gmv_vec'], k.op('shl', q_i, 1))
+        vy_i = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', q_i, 1), 1))
+    rx_f = k.fs(fx0, k.fm(vx_i, f(.5)))
+    ry_f = k.fs(fy0, k.fm(vy_i, f(.5)))
+    bo = k.op('or', k.compare('olt', rx_f, f(-.5), 'float'), k.compare('ogt', rx_f, f(QW - .5), 'float'), 'i1')
+    bo = k.op('or', bo, k.compare('olt', ry_f, f(-.5), 'float'), 'i1')
+    bo = k.op('or', bo, k.compare('ogt', ry_f, f(QH - .5), 'float'), 'i1')
+    dx_h = k.sel(bo, vx_i, dx0)
+    dy_h = k.sel(bo, vy_i, dy0)
+    k.e('  br label %hole_gf_done')
+    k.e('hole_gf_done:')
+    dx = k.v(f'phi float [{dx0},%have_join],[{dx_h},%hole_gf]')
+    dy = k.v(f'phi float [{dy0},%have_join],[{dy_h},%hole_gf]')
     ax, ay = k.fm(dx, f(.5)), k.fm(dy, f(.5))                     # middle -> A
     bx, by = k.fs(f(0), ax), k.fs(f(0), ay)                       # middle -> B
     # the cell's own flow before this pass overwrites it (gmv_stats blocks 1-2 for gvfit): in the shadow the net order
@@ -248,8 +280,6 @@ def gmv_resolve(k, s):
     occl_old = k.op('and', k.op('and', nearer_old, zuse_on, 'i1'), not_hole, 'i1')
     m_old = k.sel(is_hole, f(1), f(.5))
     m_old = k.sel(occl_old, f(0), m_old)
-    g2 = k.desc(s['gtable'] + 128)
-    gfix = k.compare('ne', k.op('and', k.v(f'extractelement <4 x i32> {g2},i32 0'), 128), 0)
     k.e(f'  br i1 {gfix},label %occl_gf,label %occl_done')
     k.e('occl_gf:')
     # Bit-7 symmetric A+B occlusion with +-1 quarter-cell cross footprint: eliminates bilinear gmv_mask leak
