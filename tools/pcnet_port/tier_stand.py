@@ -175,8 +175,10 @@ class TierRunner:
             raise RuntimeError(f'{name}: {self.oob.value - before} OOB accesses, first base=0x{first >> 32:x} off=0x{first & 0xffffffff:x}')
 
     def frame(self, tier, A8, B8, *, cold=False, prev_pyr_valid=False, flag2=0,
-              vB=None, zA=None, zB=None, gflags=25, hud_packed=0x000e711b):
+              vB=None, zA=None, zB=None, gflags=25, hud_packed=None):
         """Run one full frame of `tier` ('cheap'|'lite'|'full'|'gmv') on uint8 RGB A8, B8 (FH, FW, 3)."""
+        if hud_packed is None:
+            hud_packed = HS.S.HUD_PACKED
         self.keep = []
         rgba = lambda c: np.ascontiguousarray(  # noqa: E731
             np.concatenate([c.astype(np.uint16) * 257, np.full(c.shape[:2] + (1,), 65535, np.uint16)], 2))
