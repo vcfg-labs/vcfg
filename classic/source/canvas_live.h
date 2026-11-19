@@ -728,7 +728,10 @@ static float cv_half(uint16_t h)
     float v; memcpy(&v, &b, 4); return v;
 }
 
-/* 64 cells spread over the frame: finite, in [0, 1], at least 8 non-zero and 3 distinct values */
+/* 64 cells spread over the frame: finite, in [0, 1], at least 8 non-zero and 3 distinct values.
+   Sky-dominant scenes (e.g. hero large against open reversed-Z=0 sky) can miss an 8x8 grid (0..6 hits):
+   when all 64 coarse samples are finite in [0, 1] but sparse, fall back to a 16x16 scan (nz >= 6, nd >= 3),
+   which still rejects cleared / constant depth buffers (nd == 1) while keeping zero extra cost on normal frames. */
 static int canvas_depth_plausible(const uint8_t *buf)
 {
     const uint16_t *z = (const uint16_t *)buf;
@@ -745,7 +748,20 @@ static int canvas_depth_plausible(const uint8_t *buf)
         for (uint32_t i = 0; i < nd; ++i) known |= seen[i] == h;
         if (!known && nd < 3u) seen[nd++] = h;
     }
-    return nz >= 8u && nd >= 3u;
+    if (nz >= 8u && nd >= 3u) return 1;
+    nz = 0; nd = 0;
+    for (uint32_t j = 0; j < 256u; ++j) {
+        uint32_t x = 14u + (j & 15u) * 30u, y = 10u + (j >> 4) * 16u;
+        cv_np_fresh(&z[y * 480u + x], 2u);
+        uint16_t h = z[y * 480u + x];
+        float v = cv_half(h);
+        if (!(v >= 0.f && v <= 1.f)) return 0;
+        if (v > 0.f) nz++;
+        int known = 0;
+        for (uint32_t i = 0; i < nd; ++i) known |= seen[i] == h;
+        if (!known && nd < 3u) seen[nd++] = h;
+    }
+    return nz >= 6u && nd >= 3u;
 }
 
 /* depthfix (wave5, 13.11): hysteresis of the depth drop. Before, 30 implausible frames in a row (1 s) dropped any
@@ -2487,7 +2503,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             uint32_t *g2 = t + CV_GFLAGS2 / 4u;
             g2[0] = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE); g2[1] = g2[2] = g2[3] = 0;
 #ifdef CV_F1Q
+#if CV_PC
+            g2[1] = __atomic_load_n(&cv_f1q, __ATOMIC_ACQUIRE);   /* zidx already written by depth_near: keep F1q on at tier 2 */
+#else
             g2[1] = cv_gov_tier >= CV_GOV_CHEAP ? 0u : __atomic_load_n(&cv_f1q, __ATOMIC_ACQUIRE);   /* F1q on / off */
+#endif
 #endif
         }
 #endif
