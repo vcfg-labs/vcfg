@@ -176,6 +176,20 @@ class App(ctypes.Structure):
         ("beta_state", ctypes.c_int),
         ("beta_msg", ctypes.c_char * 96),
         ("f", ctypes.c_void_p),
+        ("lang", ctypes.c_int),
+        ("update_never_check", ctypes.c_int),
+        ("upd_prompt", ctypes.c_int),
+        ("upd_busy", ctypes.c_int),
+        ("upd_pct", ctypes.c_int),
+        ("upd_cur_ver", ctypes.c_char * 32),
+        ("upd_new_ver", ctypes.c_char * 32),
+        ("upd_size_kb", ctypes.c_uint32),
+        ("upd_changelog_en", ctypes.c_char * 160),
+        ("upd_changelog_ru", ctypes.c_char * 160),
+        ("upd_msg", ctypes.c_char * 128),
+        ("update_host", ctypes.c_char * 64),
+        ("update_port", ctypes.c_int),
+        ("update_path", ctypes.c_char * 64),
     ]
 
 
