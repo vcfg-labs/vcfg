@@ -656,10 +656,39 @@ def tr_gather_fast(k, s):
         fallback = k.v(f'phi float [{f(0)},%infer],[{recheck},%owners]')
     a = k.tex('a', au, av, True, 7)
     b = k.tex('b', bu, bv, True, 7)
+    subfix = None
+    sf_mov = None
     if s.get('steady', True):
+        if s.get('subflags') is not None:
+            from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max
+            word = k.v(f'extractelement <4 x i32> {k.desc(s["subflags"])},i32 0')
+            subfix = k.compare('ne', k.op('and', word, 256), 0)
+            ac = [k.channel(a, c) for c in range(3)]
+            bc = [k.channel(b, c) for c in range(3)]
+            dab = _sf_mad3(k, ac, bc)
+            shA = k.clampf(k.fm(k.fs(k.fm(_sf_max(k, k.fn('fabs', d[0]), k.fn('fabs', d[1])), f(4)), f(2)), f(.5)), 0, 1)
+            shB = k.clampf(k.fm(k.fs(k.fm(_sf_max(k, k.fn('fabs', d[2]), k.fn('fabs', d[3])), f(4)), f(2)), f(.5)), 0, 1)
+            sf_mov = _sf_max(k, shA, shB)
+            run_sf = k.op('and', subfix, k.op('and', k.compare('ogt', sf_mov, f(0), 'float'), k.compare('ogt', dab, f(.025), 'float'), 'i1'), 'i1')
+            k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_done')
+            k.e('sf_conf:')
+            da_s, db_s, _ = subfix_source_drop(k, s, d[0], d[1], au, av, bu, bv, ac, bc, dab, shA, shB, w_a, w_b, has_hist=True)
+            wa_s = k.fm(w_a, k.fs(f(1), da_s))
+            wb_s = k.fm(w_b, k.fs(f(1), db_s))
+            tot_s = k.fa(wa_s, wb_s)
+            inv_s = k.fn('amdgcn.rcp', _sf_max(k, tot_s, f(.0001)))
+            na_s, nb_s = k.fm(wa_s, inv_s), k.fm(wb_s, inv_s)
+            fb_s = _sf_max(k, fallback, k.clampf(k.fm(k.fs(f(.18), tot_s), f(1 / .18)), 0, 1))
+            k.e('  br label %sf_conf_done')
+            k.e('sf_conf_done:')
+            w_a = k.v(f'phi float [{w_a},%sample],[{na_s},%sf_conf]')
+            w_b = k.v(f'phi float [{w_b},%sample],[{nb_s},%sf_conf]')
+            fallback = k.v(f'phi float [{fallback},%sample],[{fb_s},%sf_conf]')
+            sample_lbl = 'sf_conf_done'
+        else:
+            sample_lbl = 'sample'
         rgb = [k.fa(k.fm(k.channel(a, c), w_a), k.fm(k.channel(b, c), w_b)) for c in range(3)]
         protect = k.v(f'call float @llvm.maxnum.f32(float {protect},float {fallback})')
-        sample_lbl = 'sample'
     else:
         rgb = [k.lerp(k.channel(b, c), k.channel(a, c), mask) for c in range(3)]
         sample_lbl = 'infer'
@@ -669,10 +698,24 @@ def tr_gather_fast(k, s):
     a0 = k.tex('a', x, y, mask=7)
     b0 = k.tex('b', x, y, mask=7)
     still = [k.fm(k.fa(k.channel(a0, c), k.channel(b0, c)), f(.5)) for c in range(3)]
-    new = [k.lerp(rgb[c], still[c], protect) for c in range(3)]
+    fb = [k.sel(subfix, k.channel(b0, c), still[c]) for c in range(3)] if subfix is not None else still
+    new = [k.lerp(rgb[c], fb[c], protect) for c in range(3)]
     k.e('  br label %render')
     k.e('render:')
     out = [k.v(f'phi float [{rgb[c]},%{sample_lbl}],[{new[c]},%hud_blend]') for c in range(3)]
+    if subfix is not None:
+        run_d = k.op('and', subfix, k.compare('ogt', sf_mov, f(0), 'float'), 'i1')
+        k.e(f'  br i1 {run_d},label %sf_dest_pre,label %sf_dest_done')
+        k.e('sf_dest_pre:')
+        a0_v = k.tex('a', x, y, mask=7)
+        b0_v = k.tex('b', x, y, mask=7)
+        a0c = [k.channel(a0_v, c) for c in range(3)]
+        b0c = [k.channel(b0_v, c) for c in range(3)]
+        d0_p = _sf_mad3(k, a0c, b0c)
+        o_sf, o_lbl = subfix_dest_core(k, s, u, v, d[0], d[1], au, av, bu, bv, out, d0_p, b0c, sf_mov, 'sf_dest_pre')
+        k.e('  br label %sf_dest_done')
+        k.e('sf_dest_done:')
+        out = [k.v(f'phi float [{out[c]},%render],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
     k.tstore('mid', x, y, k.vec(out + [f(1)]))
 
 

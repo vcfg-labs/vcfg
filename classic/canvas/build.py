@@ -480,6 +480,9 @@ def build(args):
                 s['gwide']=gtable+144
             if s['kind']=='gmv_gather':
                 s['mvflags']=gtable+128
+                s['subflags']=gtable+128
+            if s['kind'] in ('hud','gather','tr_gather_fast'):
+                s['subflags']=gtable+128
             if s['kind']=='gmv_splat':
                 # F1q (depth.f1q_sample): the nearest depth sample from the game depth T# (gflags2.y, zflags.x)
                 s.update(f1q=True,zflags=zflags,ztex=ztex)
@@ -566,10 +569,9 @@ def build(args):
         # HUDFIX: a pcnet pass that fits neither schedule (pc_out_720_y: 64 VGPRs + scratch) tries the min-register
         # scheduler last; passes that fit keep exactly the code of before
         minreg=['-amdgpu-sched-strategy=iterative-minreg']
-        if best:
-            order=order+[minreg]
+        order=order+[minreg]
         for flags in order:
-            if flags is minreg and pick is not None:
+            if flags is minreg and (pick is not None if best else (nv<=64 and scratch==0 and ns<=96)):
                 break
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
             asm=subprocess.run([*cmd,'-filetype=asm',str(path),'-o','-'],capture_output=True,text=True,check=True).stdout
