@@ -107,6 +107,7 @@ class IR:
             self.e(f'  call void @llvm.amdgcn.raw.buffer.store.f32(float {value},<4 x i32> {d},i32 {offset},i32 0,i32 0)')
 
     def tex(self,name,x,y,sample=False,mask=15):
+        assert mask in (1,3,7,15),f'non-contiguous dmask {mask} shifts packed channel indices'
         if name=='a' and getattr(self,'ay',False):
             return self.tex_ay(x,y,sample)
         d=self.desc(TEXTURES[name],8)
@@ -1345,7 +1346,7 @@ def gather(k,s,post=None):
             gf_g=s['_gfix_guards']
             k.e(f'  br i1 {gf_g},label %gfix_dst,label %gfix_dst_done')
             k.e('gfix_dst:')
-            sc_d=k.channel(k.tex('edge_guide',u,v,True,8),3)
+            sc_d=k.channel(k.tex('edge_guide',u,v,True,15),3)
             c1_new=k.fm(ch[1],sc_d)
             c2_new=k.fm(ch[2],sc_d)
             k.e('  br label %gfix_dst_done')
@@ -1518,8 +1519,8 @@ def gather(k,s,post=None):
         k.e('gf_conf:')
         b_qa=k.tex('b',au,av,True,7)
         a_qb=k.tex('a',bu,bv,True,7)
-        ca=k.channel(k.tex('edge_guide',au,av,True,8),3)
-        cb=k.channel(k.tex('edge_guide',bu,bv,True,8),3)
+        ca=k.channel(k.tex('edge_guide',au,av,True,15),3)
+        cb=k.channel(k.tex('edge_guide',bu,bv,True,15),3)
         sa_px=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(ac[0],k.channel(b_qa,0))),k.fn('fabs',k.fs(ac[1],k.channel(b_qa,1)))),
                         k.fn('fabs',k.fs(ac[2],k.channel(b_qa,2)))),f(1/3))
         sb_px=k.fm(k.fa(k.fa(k.fn('fabs',k.fs(bc[0],k.channel(a_qb,0))),k.fn('fabs',k.fs(bc[1],k.channel(a_qb,1)))),
