@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 33 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2."""
-        self.assertEqual(len(self.ll_files), 33, "Expected all 33 .ll shader files in classic/shaders/ (camnet + egomo)")
+        """Scan all 35 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t)."""
+        self.assertEqual(len(self.ll_files), 35, "Expected all 35 .ll shader files in classic/shaders/ (camnet + egomo + c236fix)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -109,9 +109,10 @@ class TestShaderSafetyAudit(unittest.TestCase):
                     exp2_sites.append((name, lineno, code_part))
 
         # Total counts across all 33 shaders
-        self.assertEqual(len(fdiv_sites), 29, f"Unexpected fdiv count: {len(fdiv_sites)}")
+        # c236fix: warp8t.ll carries warp8.ll's 5 fdiv and 1 exp2 sites unchanged; tr8.ll has none
+        self.assertEqual(len(fdiv_sites), 34, f"Unexpected fdiv count: {len(fdiv_sites)}")
         self.assertEqual(len(sqrt_sites), 4, f"Unexpected sqrt count: {len(sqrt_sites)}")
-        self.assertEqual(len(exp2_sites), 3, f"Unexpected exp2 count: {len(exp2_sites)}")
+        self.assertEqual(len(exp2_sites), 4, f"Unexpected exp2 count: {len(exp2_sites)}")
 
         # Verify every integer division/remainder uses a non-zero constant divisor,
         # or (in legacy warp.ll) block size bs = 8 * sx >= 16.
@@ -717,12 +718,12 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 33, f"Expected 33 shaders in shaders.h (camnet + egomo), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 35, f"Expected 35 shaders in shaders.h (camnet + egomo + c236fix), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",
             "warp8", "warp8g", "rcas8", "gv8", "gvc8", "gvz8", "ui8", "osd8",
-            "pcopy8", "dump8",
+            "pcopy8", "dump8", "tr8", "warp8t",
         }
 
         for name in sorted(rsrc1_map.keys()):
