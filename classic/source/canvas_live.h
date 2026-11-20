@@ -568,6 +568,10 @@ static uint32_t cv_gov_trial, cv_gov_trial_from, cv_gov_base, cv_gov_base_late;
    measurable (0: none); windows judged since a probe up / since a presumed "game's own load" began */
 static uint32_t cv_gov_ev_ours, cv_gov_ev_game, cv_gov_probe_w, cv_gov_hold_w;
 static uint64_t cv_gov_down_t, cv_gov_meas_t;
+/* C236T2: 1 = the governor's CHEAP on route 0 was decided ON the 2.36 tier (measured / judged / busy skips there);
+   0 = a CHEAP that came from the vector route (route 1) is no verdict on the 2.36 tier (console 20:27: egomo vectors
+   stepped the tier down, then the frames without vectors stayed on own-flow tiers) */
+static uint32_t cv_gov_c236_dear;
 #ifdef CV_OTABLE
 /* Own-flow GPU budget tiers (CV_GOV_FULL=0, CV_GOV_LITE=1, CV_GOV_CHEAP=2): seamless warm switching without copy-B.
    enc_stale: encode_0_3_float missed frame A's features on CHEAP (refreshed via t[62] bit 0 in cut_pause).
@@ -596,6 +600,7 @@ static void cv_gov_reset(void)
     cv_gov_meas = cv_gov_meas_late = cv_gov_meas_backoff = 0u; cv_gov_meas_t = 0ull;
     cv_gov_meas_tier = cv_gov_meas_med = 0u; cv_gov_trial = cv_gov_trial_from = cv_gov_base = cv_gov_base_late = 0u;
     cv_gov_ev_ours = cv_gov_ev_game = cv_gov_probe_w = cv_gov_hold_w = 0u;
+    cv_gov_c236_dear = 0u;
 }
 /* whose load: generation on a tier against the window without it. Ours when it adds a late window's worth of late
    frames (a hitch or two either way is noise: 5 late with it against 3 without was "on time without us" before), or
@@ -684,6 +689,21 @@ static void cv_gov_route(uint32_t r)
         if (cv_gov_trial == 1u) cv_gov_tier = cv_gov_trial_from;
         cv_gov_trial = 0u; cv_gov_good = 0u; cv_gov_clear_win();
     }
+    /* C236T2: frames without vectors again on a CHEAP that only the vector route measured: the 2.36 tier runs (the
+       own-flow CHEAP only where the 2.36 tier itself was measured too dear) */
+    if (r == 0u && cv_gov_tier == CV_GOV_CHEAP && !cv_gov_c236_dear && cv_gov_c236_route()) {
+        cv_gov_tier = CV_GOV_FULL;
+        cv_gov_bound = cv_gov_good = 0u; cv_gov_clear_win();
+        lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier 2 was decided on the vector route, "
+           "never measured on the 2.36 tier)\n");
+    }
+}
+/* after any governor decision on route 0: did it step from the 2.36 tier to CHEAP (a verdict on the tier) */
+static void cv_gov_c236_track(uint32_t t0)
+{
+    if (!cv_gov_c236_route()) return;
+    if (cv_gov_tier < CV_GOV_CHEAP) cv_gov_c236_dear = 0u;
+    else if (cv_gov_tier == CV_GOV_CHEAP && t0 != CV_GOV_CHEAP) cv_gov_c236_dear = 1u;
 }
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
 {
@@ -2232,7 +2252,11 @@ static void canvas_harvest(void)
         cv_own_pend_active = 0u;
     }
 #endif
-    if (reason == 0.f && !cv_gov_pend_cold) {
+    if (reason == 0.f && !cv_gov_pend_cold
+#if CV_C236
+        && !cv_pend_c236x   /* a shadow check on the 2.36 tier's ladder: not the tier's cost */
+#endif
+        ) {
         uint32_t est_us = cv_pend_order == cv_mv_order ? 2000u : 5500u;
 #if CV_C236
         if (cv_pend_c236) est_us = 3000u;   /* a 2.36 frame: route 0 (no game vectors), measured like every tier */
@@ -2257,8 +2281,10 @@ static void canvas_harvest(void)
         if (cv_pend_order == cv_sh_lite_order || cv_pend_order == cv_sh_cheap_order) route = 0u;
 #endif
 #endif
+        uint32_t gt0 = cv_gov_tier;
         cv_gov_route(route);
         cv_gov_sample(sceKernelGetProcessTime(), cv_pending_dt, gpu_us, slk_us);
+        cv_gov_c236_track(gt0);
     }
     if (reason != 0.f) {
         __atomic_add_fetch(&cv_np_gpu_copies, 1u, __ATOMIC_RELAXED);
@@ -2406,6 +2432,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         /* one tier cheaper, by the same list of tiers as the late-frame rule (review: pc-lite stepped to LITE here) */
         if (++cv_gov_busy >= 4u && cv_gov_cheaper(cv_gov_tier) != cv_gov_tier) {
             uint32_t prev = cv_gov_down(cv_gov_cheaper(cv_gov_tier), sceKernelGetProcessTime());
+            cv_gov_c236_track(prev);
             lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u\n", prev, cv_gov_tier);
         }
         if (++cv_busy_run == 90u)
@@ -2416,6 +2443,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_busy_run = 0; cv_gov_busy = 0u;
     if (cv_gov_tier == CV_GOV_OFF) {
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
+        cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
         if (cv_gov_tier == CV_GOV_OFF) { cv_last_dt = dt_us; return 0; }
     }
     uint8_t *page = cv_ctl + slot * CV_SLOT_BYTES;
@@ -2891,7 +2919,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_C236
     /* the 2.36 tier: a frame without game vectors (no target, no cam_mv / egomo frame, no shadow check), no c2, and the
        budget governor on its top tier (cv_gov_cheaper: below it the own-flow CHEAP tier) */
-    int c236 = 0, c236_cold = 0, c236_rep = 0, c236_fresh = 0;
+    int c236 = 0, c236_cold = 0, c236_rep = 0, c236_fresh = 0, c236_exc = 0, c236_ladder = 0, c236_shx = 0;
     uint32_t c236_par = 0u;
     {
         uint32_t vec = 0u, c2 = 0u;
@@ -2902,20 +2930,28 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         c2 = (uint32_t)c2mode;
 #endif
         int ok = cv_c236_frame_ok();
-        c236 = !vec && !c2 && ok && cv_gov_tier < CV_GOV_CHEAP;
-        if (c236 != (int)cv_c236_prev && (c236 || ok)) {   /* every switch, with its frame number */
-            if (c236) {
-                cv_c236_on_n++;
-                lg("C236: seq %u: tier on: no game vectors, the 2.36 passes build the middle frame (budget governor tier "
-                   "%u, measured; first frame repeats P, the field history cleared)\n", seq, cv_gov_tier);
-            } else {
-                cv_c236_off_n++;
-                lg("C236: seq %u: tier off: %s\n", seq,
-                   vec == 1u ? "game vectors (one real B: the net starts cold)" :
-                   vec == 2u ? "unconfirmed game vectors / egomo: the shadow check needs the own flow (warm, A = the history)" :
-                   c2 ? "c2_nonvec (one real B)" : "the budget governor's cheaper tier: own-flow CHEAP (warm, A = the history)");
-            }
+        c236_ladder = ok && cv_gov_tier < CV_GOV_CHEAP;
+        c236 = !vec && !c2 && c236_ladder;
+        c236_shx = vec == 2u && !c2 && c236_ladder;   /* a shadow check on the tier's ladder */
+        int cont = (cv_c236_prev || cv_c236_keep) && cv_c236_pseq + 1u == seq;   /* seq - 1 wrote the 2.36 pyramid */
+        c236_exc = c236_shx && cont && !t[61] && cv_c236_keep < CV_C236_KEEP_MAX;
+        if (c236) {
+            c236_cold = t[61] != 0u;   /* no valid history: P = B */
+            c236_fresh = c236_cold || !cont;   /* a real entry: the field history of an older episode is cleared */
+            c236_rep = c236_fresh || dt_us > 66667u;   /* the classic repeat guard; a warm return after an excursion is not one */
         }
+        if (c236 && c236_fresh) {   /* every real switch, with its frame number (excursions are counted, not logged) */
+            cv_c236_on_n++;
+            lg("C236: seq %u: tier on: no game vectors, the 2.36 passes build the middle frame (budget governor tier %u, "
+               "measured; first frame repeats P, the field history cleared)\n", seq, cv_gov_tier);
+        } else if (!c236 && !c236_exc && (cv_c236_prev || cv_c236_keep) && ok) {
+            cv_c236_off_n++;
+            lg("C236: seq %u: tier off: %s\n", seq,
+               vec == 1u ? "game vectors (one real B: the net starts cold)" :
+               vec == 2u ? "unconfirmed game vectors / egomo for longer than an excursion (warm, A = the history)" :
+               c2 ? "c2_nonvec (one real B)" : "the budget governor's cheaper tier: own-flow CHEAP (warm, A = the history)");
+        }
+        if (c236_exc) cv_c236_exc_n++;
         if (!c236 && cv_c236_prev) {
 #ifdef CV_OTABLE
             if (!vec || vec == 2u) {   /* to the own flow: warm (review canvas_live.h:2891: no copy-B before every egomo
@@ -2927,9 +2963,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             t[60] = t[61] = 1u;   /* to game vectors / c2: one real B, as leaving the vectors */
         }
         if (c236) {
-            c236_cold = t[61] != 0u;   /* no valid history: P = B */
-            c236_rep = c236_cold || !cv_c236_prev || dt_us > 66667u;   /* the classic repeat guard */
-            c236_fresh = c236_cold || !cv_c236_prev;   /* a tier entry: the field history of an older episode is cleared */
 #if CV_DEPTH_FG
             /* depth_near runs after retain_b (review canvas_live.h:2896: the plausibility check goes on); depth_mbs not */
             if (zread && cv_c236_depth_pass() >= CV_COUNT) { cv_zn_read--; zread = 0u; zf[0] = 0u; }
@@ -2953,6 +2986,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint32_t own_tier = 0u;
     if (own_active) {
         own_tier = cv_gov_tier >= CV_GOV_CHEAP ? 2u : (cv_gov_tier == CV_GOV_LITE ? 1u : 0u);
+#if CV_C236
+        if (c236_shx) own_tier = 2u;   /* a shadow check on the 2.36 ladder: the cheapest own flow (its output is one frame) */
+#endif
         if (!t[61]) {   /* warm frame: refresh stale history state in place without copy-B blinking */
             if (own_tier < 2u && cv_own_enc_stale) t[62] |= 1u;     /* CHEAP -> LITE/FULL: re-encode A in encode_0 */
             if (own_tier == 0u && cv_own_zev_stale) t[62] |= 2u;    /* LITE/CHEAP -> FULL: ignore stale zero_evidence4 */
@@ -3289,6 +3325,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         PASS_BARRIER();
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
+#if CV_C236
+    if (c236_exc) p = cv_c236_keep_emit(p, B, history, mid, pitch, tile, dfmt, slot, seq, mid_index, &c236_par);
+#endif
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (shot_active) p = shot_emit_post(p, shot_dcb_end, &shot_fi, &shot_active);
 #endif
@@ -3314,7 +3353,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_C236
     cv_pend_c236 = c236 ? (c236_rep ? 2u : 1u) : 0u;
-    if (c236) { cv_c236_pseq = seq; cv_c236_par = c236_par; }
+    cv_pend_c236x = (uint32_t)c236_shx;
+    if (c236 || c236_exc) { cv_c236_pseq = seq; cv_c236_par = c236_par; }
+    cv_c236_keep = c236_exc ? cv_c236_keep + 1u : 0u;
     cv_c236_prev = (uint32_t)c236;
 #endif
 #ifdef CV_OTABLE

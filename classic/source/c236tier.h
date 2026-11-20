@@ -45,6 +45,7 @@
 #define CV_C236_CLEAR_AT W8_V3                  /* the field history cleared on a tier entry: V3 + anchors, V2, F A/B, misc */
 #define CV_C236_CLEAR_BYTES (W8_S2 - W8_V3)
 #define CV_C236_MOVE_FG 8u   /* foreground L2 blocks (of 60x34) that count as motion for gv_mvfg_note_motion (GUESS) */
+#define CV_C236_KEEP_MAX 8u  /* a shadow-check excursion of at most this many frames keeps the 2.36 pyramid current */
 _Static_assert(W8_END <= CV_C236_WORK_BYTES, "2.36 work layout fits its block");
 _Static_assert(W8_V3 < W8_V2 && W8_V2 < W8_FA && W8_FA < W8_FB && W8_FB < W8_MISC && W8_MISC < W8_S2, "2.36 field history is one range");
 _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the wait stamp is CV_COUNT + 1)");
@@ -56,6 +57,14 @@ static uint32_t cv_c236_flex;  /* 1: cv_c236_work is FlexibleMemory of its own (
 static uint64_t cv_c236_pool;  /* main.c canvas_np_c236: the netpool block for the work (0: none) */
 static uint32_t cv_c236_prev, cv_c236_pseq, cv_c236_par, cv_c236_zpass = 0xFFFFFFFFu;
 static uint32_t cv_pend_c236;  /* the pending canvas frame: 0 another route, 1 a 2.36 frame, 2 a 2.36 repeat frame */
+/* C236T2 excursions (console 20:24:43: an unconfirmed egomo check, 4 shadow frames every 32, cost a repeat and a cleared
+   field on every return, a hitch about once a second): a shadow-check frame while the governor is on the tier is an
+   excursion. pyr8 alone (0.17 ms) runs on it into the 2.36 table, so the 2.36 pyramid stays the one of the frame
+   before; the field history (F, anchors, misc) is kept. The return is a warm 2.36 frame: no repeat, no clear. Only a
+   real gap clears and repeats: a cold / seq gap, more than CV_C236_KEEP_MAX excursion frames in a row, any other route
+   (game vectors, c2, the governor's CHEAP or OFF). cv_c236_keep: excursion frames in a row; cv_pend_c236x: the pending
+   frame is a shadow check on the tier's ladder (not a sample of the governor: not the tier's cost). */
+static uint32_t cv_c236_keep, cv_pend_c236x, cv_c236_exc_n;
 static uint64_t cv_c236_ticks[CV_C236_N], cv_c236_fence, cv_c236_dcb, cv_c236_win, cv_c236_log_t;
 static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears, cv_c236_moving_n;
 
@@ -151,6 +160,7 @@ static void cv_c236_release(const char *why)
     cv_c236_work = NULL;
     cv_c236_flex = 0u;
     cv_c236_prev = 0u;
+    cv_c236_keep = 0u;
     int exp = 2;
     __atomic_compare_exchange_n(&g_cv_c236, &exp, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
@@ -196,7 +206,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     uint64_t tbl = (uint64_t)(uintptr_t)tb, gb = (uint64_t)(uintptr_t)g_gpu;
     volatile uint32_t *stats = (volatile uint32_t *)(slotb + STATS_OFF);
     for (int i = 0; i < 8; i++) stats[i] = 0xFFFFFFFFu;
-    int warm = !cold && !fresh && cv_c236_prev && cv_c236_pseq + 1u == seq;
+    int warm = !cold && !fresh && cv_c236_pseq + 1u == seq;   /* the frame before wrote the 2.36 pyramid (tier / excursion) */
     uint32_t r = warm ? (cv_c236_par ^ 1u) : 0u;
     uint64_t P = cold ? B : history;
     uint32_t flags = fg8_c236_flags(warm, repeat);
@@ -242,6 +252,32 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     return p;
 }
 
+/* an excursion frame (a shadow check while the governor is on the tier): pyr8 alone into the 2.36 table, after the
+   canvas order, so the next 2.36 frame finds this pair's pyramid (P = the history = this B) warm, parity going on.
+   The field history is left as it is; no stats, no output. */
+static uint32_t *cv_c236_keep_emit(uint32_t *p, uint64_t B, uint64_t history, uint64_t mid, uint32_t pitch, uint32_t tile,
+                                   uint32_t dfmt, uint32_t slot, uint32_t seq, uint32_t mid_index, uint32_t *par_out)
+{
+    uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
+    uint32_t *tb = (uint32_t *)(slotb + 0xB00u);
+    uint64_t tbl = (uint64_t)(uintptr_t)tb, gb = (uint64_t)(uintptr_t)g_gpu;   /* SET_PASS: code in g_gpu */
+    int warm = cv_c236_pseq + 1u == seq;
+    uint32_t r = warm ? (cv_c236_par ^ 1u) : 0u;
+    fill_table8_wh(tb, history, B, mid, 1920u, 1080u, pitch, tile, r, mid_index & 0x7FFFu, fg8_c236_flags(warm, 1), cv_c236_work,
+                   g_mon, 0);
+    canvas_scene_texture(tb + 0, history, 1920u, 1080u, 1920u, 8u, dfmt);
+    canvas_scene_texture(tb + 8, B, 1920u, 1080u, pitch, tile, dfmt);
+    canvas_scene_texture(tb + 16, mid, 1920u, 1080u, pitch, tile, dfmt);
+    const FgDim D = fg_dim(1920u, 1080u);
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tbl; *p++ = (uint32_t)(tbl >> 32);
+    SET_PASS(g_sh8_off[0], PYR8_RSRC1, PYR8_RSRC2);
+    *p++ = PKT3(0x15, 4, 1); *p++ = D.px; *p++ = D.py; *p++ = 1; *p++ = 1;
+    PASS_BARRIER();
+    *par_out = r;
+    return p;
+}
+
 /* harvest of a 2.36 frame: its own pass times (not the net's cv_pass_ticks; retain_b [+ depth_near] goes to the
    retain_b column) and one line every 20 s */
 static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64_t fence)
@@ -267,12 +303,12 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     double pyr = s * k[0], mot = s * (k[1] + k[2] + k[3] + k[4] + k[5] + k[6]), wp = s * (k[7] + k[8] + k[9]);
     lg("C236 ms: pyr8 %.3f me3 %.3f me2 %.3f gm8+fgs8 %.3f me1 %.3f mf8 %.3f fence %.3f phase8 %.3f warp8 %.3f rcas8 %.3f "
        "retain_b %.3f | pyramid %.2f + motion %.2f + warp/post %.2f = %.2f ms, canvas total %.2f ms (frames %u, repeats %u, "
-       "switches on %u off %u, clears %u, moving %u, governor tier %u, %u s)\n", s * k[0], s * k[1], s * k[2],
+       "switches on %u off %u, clears %u, moving %u, excursions %u, governor tier %u, %u s)\n", s * k[0], s * k[1], s * k[2],
        s * (k[3] + k[4]), s * k[5], s * k[6], s * cv_c236_fence, s * k[7], s * k[8], s * k[9], s * k[10], pyr, mot, wp,
        pyr + mot + wp, s * cv_c236_dcb, cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears,
-       cv_c236_moving_n, cv_gov_tier, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
+       cv_c236_moving_n, cv_c236_exc_n, cv_gov_tier, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
     memset(cv_c236_ticks, 0, sizeof(cv_c236_ticks));
     cv_c236_fence = cv_c236_dcb = 0;
-    cv_c236_n = cv_c236_rep_n = cv_c236_on_n = cv_c236_off_n = cv_c236_clears = cv_c236_moving_n = 0u;
+    cv_c236_n = cv_c236_rep_n = cv_c236_on_n = cv_c236_off_n = cv_c236_clears = cv_c236_moving_n = cv_c236_exc_n = 0u;
     cv_c236_log_t = now;
 }

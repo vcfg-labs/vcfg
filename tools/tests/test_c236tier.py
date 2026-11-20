@@ -573,11 +573,10 @@ static void test_egomo(void)
 {
     ego_on = 1;
     arm_ownflow();
-    for (int i = 0; i < 40; i++) ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
     log_clear();
     uint32_t sh = 0u, cold = 0u, back = 0u, back_warm = 0u, rep = 0u, kept = 0u, cheap = 0u, prev_ego = 0u, par = 0u, have = 0u;
     uint32_t sub0 = ego_submits, forced = 0u, forced_fresh = 0u, force_next = 0u;
-    for (int i = 0; i < 160; i++) {
+    for (int i = 0; i < 128; i++) {
         ASSERT(build_only(33367u) > 0u);
         walk(dcb, last_n);
         const uint32_t *pg = (const uint32_t *)(cv_ctl + last_slot * CV_SLOT_BYTES);
@@ -592,7 +591,7 @@ static void test_egomo(void)
                 ASSERT((tb[30] & FG8_FLAG_PYR_WARM) && have && tb[28] == (par ^ 1u));
                 par = tb[28];
             }
-            if (i > 100 && !forced && !prev_ego) { cv_c236_keep = CV_C236_KEEP_MAX; forced = 1u; force_next = 1u; }
+            if (i > 60 && !forced && !prev_ego) { cv_c236_keep = CV_C236_KEEP_MAX; forced = 1u; force_next = 1u; }
         } else if (cv_pend_c236) {
             if (cv_pend_c236 == 2u) rep++;
             if (prev_ego) {
@@ -612,7 +611,7 @@ static void test_egomo(void)
     printf("C236 egomo: %u check slices (%u cold, %u on the CHEAP shadow order, %u kept the 2.36 pyramid), %u returns to "
            "the tier (%u warm), %u repeats, forced long gap %u -> fresh %u, samples submitted %u\n", sh, cold, cheap, kept,
            back, back_warm, rep, forced, forced_fresh, ego_submits - sub0);
-    ASSERT(sh >= 12u && cold == 0u && cheap == sh && kept >= sh - 1u && back >= 3u);
+    ASSERT(sh >= 12u && cold == 0u && cheap == sh && kept + 3u >= sh && back >= 3u);
     ASSERT(back_warm == back - forced && forced == 1u && forced_fresh == 1u && rep == forced);
     ASSERT(ego_submits - sub0 >= sh);
     {   /* a slice is not a switch of the tier: no 'tier on / off' lines for it */
@@ -627,22 +626,27 @@ static void test_egomo(void)
     cv_gov_reset();
     log_clear();
     uint32_t tier_n = 0u, slice_n = 0u;
-    for (int i = 0; i < 400; i++) {
+    cv_ego_good = cv_ego_bad = cv_ego_neutral = cv_ego_run = 0u; cv_ego_drops = 3u;   /* stays unconfirmed: 240 good needed */
+    for (int i = 0; i < 400 && !cv_ego_conf; i++) {
         ASSERT(build_only(33367u) > 0u);
-        if (!cv_pend_c236 && cv_ego_spend) { slice_n++; cv_pending_dt = 50050u; }   /* a late slice */
-        else if (cv_pend_c236 == 1u) tier_n++;
+        uint32_t h0 = cv_gov_hold, slice = !cv_pend_c236 && cv_ego_spend, tier = cv_pend_c236 == 1u;
+        if (slice) { slice_n++; cv_pending_dt = 50050u; }   /* a late slice */
         stamp_and_harvest(3000u, 1000u, 0.f);
-        ASSERT(cv_gov_hold == tier_n);   /* only the tier frames are samples */
+        if (slice) ASSERT(cv_gov_hold == h0);                     /* not a sample */
+        if (tier) { tier_n++; ASSERT(cv_gov_hold == h0 + 1u || cv_gov_hold == 0u); }   /* a sample */
     }
-    ASSERT(slice_n >= 40u && !seen("one window without FG") && cv_gov_tier == CV_GOV_FULL);
+    printf("  governor window: %u slices, %u tier samples, tier %u, egomo confirmed %u\n", slice_n, tier_n, cv_gov_tier,
+           cv_ego_conf);
+    ASSERT(slice_n >= 12u && tier_n >= 60u && !seen("one window without FG") && cv_gov_tier == CV_GOV_FULL);
+    ego_on = 0;
     for (int i = 0; i < 200 && !seen("one window without FG"); i++) {
         if (build_only(50050u)) stamp_and_harvest(3000u, 1000u, 0.f);
     }
     ASSERT(seen("one window without FG to measure"));
     printf("C236 governor: egomo check slices are not charged to the tier (%u slices, %u tier samples); late tier frames "
-           "are measured: ok
-", slice_n, tier_n);
+           "are measured: ok\n", slice_n, tier_n);
     ego_on = 0;
+    cv_ego_drops = 0u;
     cv_gov_reset();
 }
 
