@@ -4765,66 +4765,6 @@ static void gvc_confirm(void)
     if (reset && GC.fails) { GC.fails = 0; dirty = 1; }
     if (dirty) gvc_store("confirmed by the canvas");
 }
-// ---- novec (novec.h): the note LOG_DIR/novec-<CUSA>.txt "no game vectors" -> the next start of this title is classic
-// 2.36 (main.c plugin_load). IO thread only: written from gvs_verdict_flush("GIVE_UP") (gvs_tick), deleted from
-// gvc_tick, both through the gvcache file primitives. Off unless plugin_load armed it (gv_novec_arm: a canvas start on
-// a base PS4 with the automatic ladder, not bench, not the Pro trial).
-#include "novec.h"
-static int g_novec_arm = 0;     // plugin_load (before the IO thread runs)
-static int g_novec_seen = 0;    // this session had vectors (sticky): never write, delete once
-static int g_novec_state = 0;   // 1 = written this session, 2 = deleted this session
-void gv_novec_arm(int on)
-{
-    g_novec_arm = on ? 1 : 0;
-    g_novec_seen = 0;
-    g_novec_state = 0;
-}
-// vectors in this session: a velocity entry in gvcache (confirmed in an earlier session or now), FOUND, trusted by the
-// canvas, an own mv= pin, egomo confirmed, a camera stored in gvcache. Sticky: a pin dropped or a trust lost later
-// still counts (a title that had vectors is never sent to classic by this session).
-static int novec_vectors(void)
-{
-    if (!g_novec_seen &&
-        (GC.v.ok || (g_sum_said & 1) || g_sum_t_trust || (g_mv_npin > 0 && !g_mv_pin_hint) ||
-         __atomic_load_n(&g_egomo_conf, __ATOMIC_ACQUIRE) || (g_camcb && g_gvc_cam[0])))
-        g_novec_seen = 1;
-    return g_novec_seen;
-}
-// gvs_verdict_flush("GIVE_UP", why) <- gvs_tick: the search of this session is over without vectors
-static void novec_giveup(const char *why)
-{
-    // gvcache not read yet (no app version): its entry is unknown, nothing is written
-    if (!g_novec_arm || g_novec_state || !GC.init || novec_vectors() || strncmp(g_title, "CUSA", 4) != 0) return;
-    char p[80], t[320];
-    snprintf(p, sizeof(p), NOVEC_FMT, GV_DIR, g_title);
-    char old[400];
-    if (gvc_fs_read(p, old, (int)sizeof(old)) > 0 && novec_is_refused(old, g_title, NOVEC_PLUGIN_VER)) {
-        g_novec_state = 1;
-        lg("novec: %s says classic 2.36 was refused for %s with plugin %s: no new note, the title stays on canvas\n",
-           p, g_title, NOVEC_PLUGIN_VER);
-        return;
-    }
-    if (!novec_format(t, sizeof(t), g_title, g_appver, NOVEC_PLUGIN_VER, why)) return;
-    if (!gvc_fs_write(p, t)) {
-        lg("novec: writing %s FAILED: the next start of %s is canvas again\n", p, g_title);
-        return;
-    }
-    g_novec_state = 1;
-    lg("novec: no game vectors in this session (%s) -> %s written: the next start of %s ver %s with plugin %s is "
-       "classic 2.36 (not the own-flow canvas), the netpool is not armed then\n", why ? why : "GIVE_UP", p, g_title,
-       g_appver, NOVEC_PLUGIN_VER);
-}
-// gvc_tick: vectors in this session -> no note (deleted once per session)
-static void novec_tick(void)
-{
-    if (!g_novec_arm || g_novec_state == 2 || !novec_vectors() || strncmp(g_title, "CUSA", 4) != 0) return;
-    char p[80];
-    snprintf(p, sizeof(p), NOVEC_FMT, GV_DIR, g_title);
-    if (g_novec_state == 1) lg("novec: game vectors in this session after the give-up -> %s deleted\n", p);
-    else lg("novec: game vectors in this session -> %s deleted (if any): the next start stays canvas\n", p);
-    g_novec_state = 2;
-    gvc_fs_unlink(p);
-}
 static void gvc_tick(uint64_t now)
 {
     if (g_scan_only || (!g_zfg && !g_mvfg && !g_camcb) || !g_appver[0]) return;
@@ -4867,7 +4807,6 @@ static void gvc_tick(uint64_t now)
     if ((req & GVC_REQ_V_GIVEUP) && !GC.nban) { GC.vfails++; gvc_store("velocity search gave up"); }
     gvc_confirm();
     if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
-    novec_tick();
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
     if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
@@ -5646,7 +5585,6 @@ static void gvs_verdict_flush(const char *kind, const char *detail)
     lg("%s\n", vb);
     gvs_prof_line(vb);
     gvs_prof_flush();
-    if (!strcmp(kind, "GIVE_UP")) novec_giveup(detail);   // novec.h: the next start of this title is classic 2.36
 }
 static void gvs_cost(uint64_t now)
 {

@@ -1,133 +1,205 @@
-/* C236T step 1: the classic 2.36 frame generation as a canvas tier, behind the flag /data/bb_probe/c236tier.
-   Included by canvas_live.h (before canvas_harvest) when CV_C236 is 1 (main.c); host tests of canvas_live.h without it
-   compile none of this, and a plugin without the flag file runs exactly as before (g_cv_c236 0: no branch is taken).
+/* C236T2: the classic 2.36 frame generation as a canvas tier, ON by default on a base PS4 canvas for the frames without
+   trusted game vectors. Included by canvas_live.h (before canvas_harvest) when CV_C236 is 1 (main.c); host tests of
+   canvas_live.h without it compile none of this.
 
-   Flag (read once by plugin_load, raw kernel IO): "all" / "1" / "*" = every title, or CUSA ids (any separators, a
-   regional family counts); "0" as the first token = off; no file / empty = off.
-   Frame: the title is listed, the canvas runs (full or lite-with-history pool, 1080p, no canvas_720), and the frame
-   has NO game vectors: no vector target, no cam_mv / egomo frame, no shadow check (the frame the own-flow tiers would
-   build; unconfirmed vectors keep the own flow, their check needs it), no c2_nonvec. canvas_build_locked then emits
-   the passes of build_dcb_flow8: pyr8 me3 me2 gm8 fgs8 me1 mf8 | WaitFlipDone(mid) | phase8 warp8 [rcas8, the mid only,
-   as post_mid_only()] writing the canvas scanout (mid), then the canvas's own retain_b (B -> history) on the canvas
-   table. Same shader code as the classic path (g_sh8_off, loaded in every mode by gpu_init), same dispatch sizes.
-     work: its own 0x190000 bytes (W8_END 0x18C000) of FlexibleMemory, alloc_flex_gpu once at the first canvas set-up;
-           never the global work pointer, which is the net's pool scratch in canvas mode. No memory: the flag is
-           ignored with one log line (no retry).
+   Override /data/bb_probe/c236tier (read once by plugin_load, raw kernel IO, cv_c236_on): no file = on; "0" / "off"
+   as the first word = off (the own-flow tiers as before); a list of CUSA ids (any separators, a regional family counts)
+   = only those titles; "all" / "1" / "*" / "on" = every title.
+   Frame: the canvas runs a layout the tier can use (full or lite-with-history, 1080p: not the ring, not pc-lite, not
+   canvas_720), the frame has NO game vectors (no vector target, no cam_mv / egomo frame, no shadow check: unconfirmed
+   vectors keep the own flow, their check needs it; no c2_nonvec), and the budget governor is on its top tier
+   (cv_gov_tier < CHEAP). canvas_build_locked then emits the passes of build_dcb_flow8: pyr8 me3 me2 gm8 fgs8 me1 mf8 |
+   WaitFlipDone(mid) | phase8 warp8 [rcas8, the mid only, as post_mid_only()] writing the canvas scanout (mid), then the
+   canvas's own retain_b (B -> history) and, with a game depth target, depth_near (the plausibility check of the depth
+   goes on). Same shader code as the classic path (g_sh8_off, loaded in every mode by gpu_init), same dispatch sizes.
+     work: its own 0x190000 bytes (W8_END 0x18C000), taken at the canvas set-up (cv_c236_alloc: main.c
+           safe_try_activate after the activation, the frame-120 thread; again from the io thread after the canvas pool
+           came back from a hibernation), never on the submit path: the netpool block (main.c canvas_np_c236, right
+           after the five canvas groups) when the pool layout has one, else FlexibleMemory (alloc_flex_gpu). Given back
+           in canvas_forget_pool / canvas_close (cv_c236_release). Never the global work pointer, which is the net's
+           pool scratch in canvas mode.
+     clear: on every tier entry (the first tier frame after another route, a cold frame) the GPU zeroes the 2.36 field
+           history in the work (V3 + the anchor history, V2, F A / F B, misc): me1 reads F prev as temporal predictors
+           and fgs8 the anchor history before phase8 could drop a stale F. CP DMA fill, then L2 write-back + invalidate.
      P:    the canvas history = B of the previous canvas frame (retain_b is the last pass of every canvas order, also of
-           this one), 1920 pitch, linear (tile 8), its own T#. Not the game's previous buffer: on a 2-buffer ring the
-           game renders into it again before this frame is shown; the history is the canvas's copy of exactly that
-           frame. A cold canvas frame (seq gap, new handle / format, the governor's cold request) has no valid history:
-           P = B there.
+           this one), 1920 pitch, linear (tile 8), its own T#. A cold canvas frame (seq gap, new handle / format, the
+           governor's cold request) has no valid history: P = B there.
      repeat (flags bit 1, phase8 t = 0: the mid is P): the first frame of the tier after any other route, a cold
-           frame, and a period > 66.7 ms (the classic repeat guard). The first frame's me passes still run, so the next
-           frame finds this pair's pyramid and F (no F of an older pair is read on a warm frame).
+           frame, and a period > 66.7 ms (the classic repeat guard).
      pyramid warm (FG8_FLAG_PYR_WARM, parity alternating): the previous canvas frame was this tier and seq is
-           contiguous (its C is this P); the history makes the classic key "P == last C" never true, so the key is
-           the sequence.
+           contiguous (its C is this P).
      t: phase8's own (adaptive with the 'phase' option, else 0.5); the canvas has no PLL t.
-     governor: not sampled on these frames and its tier kept (its tiers are own-flow tiers; the 2.36 cost would be
-           charged to them), also through gpu_busy_skips of a 2.36 frame; logged. No route change is reported to it.
-   Leaving the tier (vectors found, shadow, c2): one real B (t[60] = t[61] = 1), as the vector path does when it leaves:
-   the net's encode / evidence state is from before the 2.36 frames. */
+     governor: measured like every tier (cv_gov_sample, route 0 = the frames without game vectors). On that route the
+           tier IS the top tier: cv_gov_cheaper steps from it to the own-flow CHEAP tier (LITE / FULL never run there),
+           CHEAP to OFF only where OFF is a tier (60 fps, cv_gov_cheaper); cv_gov_dearer probes CHEAP back up to it.
+     motion: gv_mvfg_note_motion is fed from the 2.36 frame statistics phase8 copies to the slot (dominant motion of
+           gm8, foreground blocks of fgs8), as the own flow feeds it from cut_pause's luminance distance.
+   Leaving the tier: to game vectors / c2 one real B (t[60] = t[61] = 1) as before; to the own flow (the governor's CHEAP,
+   a shadow check of unconfirmed vectors or egomo) warm: the history is B of the last 2.36 frame, the net's encode of A
+   and zero_evidence4 are refreshed in place (cv_own_enc_stale / cv_own_zev_stale -> t[62]), so the shadow judges. */
 #define CV_C236_FILE "/data/bb_probe/c236tier"
 #define CV_C236_WORK_BYTES 0x190000u
-#define CV_C236_N 11u        /* stamps after: pyr8 me3 me2 gm8 fgs8 me1 mf8 phase8 warp8 rcas8 retain_b */
+#define CV_C236_N 11u        /* stamps after: pyr8 me3 me2 gm8 fgs8 me1 mf8 phase8 warp8 rcas8 retain_b [+ depth_near] */
 #define CV_C236_WAIT 7u      /* WaitFlipDone(mid) before the 8th (phase8) */
 #define CV_C236_LOG_US 20000000ull
+#define CV_C236_CLEAR_AT W8_V3                  /* the field history cleared on a tier entry: V3 + anchors, V2, F A/B, misc */
+#define CV_C236_CLEAR_BYTES (W8_S2 - W8_V3)
+#define CV_C236_MOVE_FG 8u   /* foreground L2 blocks (of 60x34) that count as motion for gv_mvfg_note_motion (GUESS) */
 _Static_assert(W8_END <= CV_C236_WORK_BYTES, "2.36 work layout fits its block");
+_Static_assert(W8_V3 < W8_V2 && W8_V2 < W8_FA && W8_FA < W8_FB && W8_FB < W8_MISC && W8_MISC < W8_S2, "2.36 field history is one range");
 _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the wait stamp is CV_COUNT + 1)");
 
-static int g_cv_c236;          /* 0 off, 1 listed (set up at the first canvas frame), 2 on */
+static int g_cv_c236;          /* 0 off, 1 on, memory at the canvas set-up, 2 on with its work, 3 on, the work given back
+                                  with the canvas pool (the io thread takes it again) */
 static uint8_t *cv_c236_work;  /* the tier's own 2.36 work memory */
-static uint32_t cv_c236_prev, cv_c236_pseq, cv_c236_par, cv_c236_held;
+static uint32_t cv_c236_flex;  /* 1: cv_c236_work is FlexibleMemory of its own (given back), 0: the netpool block */
+static uint64_t cv_c236_pool;  /* main.c canvas_np_c236: the netpool block for the work (0: none) */
+static uint32_t cv_c236_prev, cv_c236_pseq, cv_c236_par, cv_c236_zpass = 0xFFFFFFFFu;
 static uint32_t cv_pend_c236;  /* the pending canvas frame: 0 another route, 1 a 2.36 frame, 2 a 2.36 repeat frame */
 static uint64_t cv_c236_ticks[CV_C236_N], cv_c236_fence, cv_c236_dcb, cv_c236_win, cv_c236_log_t;
-static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n;
+static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears, cv_c236_moving_n;
 
 static int cv_c236_tok(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '*'; }
-/* the flag file's text (NULL: no file) -> is this title listed */
-static int __attribute__((unused)) cv_c236_listed(const char *text, const char *title)
+static int cv_c236_word(const char *s, uint32_t n, const char *w)
 {
-    if (!text) return 0;
-    int first = 1;
+    uint32_t i = 0;
+    for (; i < n && w[i]; i++) if ((s[i] | 0x20) != w[i]) return 0;
+    return i == n && !w[i];
+}
+/* the override file's text (NULL: no file) -> is the tier on for this title */
+static int __attribute__((unused)) cv_c236_on(const char *text, const char *title)
+{
+    if (!text) return 1;
+    int first = 1, list = 0;
     for (const char *s = text; *s;) {
         while (*s && !cv_c236_tok(*s)) s++;
         const char *e = s;
         while (*e && cv_c236_tok(*e)) e++;
         uint32_t n = (uint32_t)(e - s);
         if (!n) break;
-        if (first && n == 1u && s[0] == '0') return 0;
+        if (first && ((n == 1u && s[0] == '0') || cv_c236_word(s, n, "off"))) return 0;
         first = 0;
-        if (n == 1u && (s[0] == '1' || s[0] == '*')) return 1;
-        if (n == 3u && s[0] == 'a' && s[1] == 'l' && s[2] == 'l') return 1;
-        if (n == 9u && s[0] == 'C' && s[1] == 'U' && s[2] == 'S' && s[3] == 'A' && cv_title_token(s, n, title)) return 1;
+        if ((n == 1u && (s[0] == '1' || s[0] == '*')) || cv_c236_word(s, n, "all") || cv_c236_word(s, n, "on")) return 1;
+        if (n == 9u && s[0] == 'C' && s[1] == 'U' && s[2] == 'S' && s[3] == 'A') {
+            list = 1;
+            if (cv_title_token(s, n, title)) return 1;
+        }
         s = e;
     }
-    return 0;
+    return !list;   /* a list without this title: off; an empty file or other words: the default */
 }
 
-/* once, at the first frame the canvas is set up: the 2.36 work memory (FlexibleMemory, 0 bytes of DirectMemory) */
-static void cv_c236_setup(void)
+/* the canvas set-up (not the submit path): the 2.36 work memory, or the tier off for the session with one line.
+   Only for a layout that can run it: nothing is taken for the ring, pc-lite or canvas_720. */
+static int cv_c236_alloc(const char *when)
 {
-    if (cv_c236_work) { g_cv_c236 = 2; return; }   /* kept for the process: never allocated twice */
-    g_cv_c236 = 0;
+    int st = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
+    if (st == 0 || st == 2) return st == 2;
+    if (!((g_cv_lite == 0 || g_cv_lite == 1) && !g_cv_720)) {
+        __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
+        lg("C236: tier off (%s): the canvas layout %s%s cannot run it (ring, pc-lite or canvas_720): no memory taken, "
+           "the own-flow tiers\n", when, canvas_mode_name(), g_cv_720 ? " 720p" : g_cv_lite == 2 ? " ring" : "");
+        return 0;
+    }
     if (!g_sh8_ok || !g_sh8_off[0] || !g_sh8_off[9] || !g_sh8_off[5]) {
-        lg("C236: c236tier flag ignored: the 2.36 shaders are not loaded in g_gpu\n");
-        return;
+        __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
+        lg("C236: tier off (%s): the 2.36 shaders are not loaded in g_gpu\n", when);
+        return 0;
     }
+    uint8_t *w = NULL;
+    uint32_t flex = 0u;
     size_t fa = 0;
-    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0 || fa < CV_C236_WORK_BYTES + (16u << 20)) {
-        lg("C236: c236tier flag ignored: FlexibleMemory free 0x%zx < 0x%x + 16 MB kept for the game\n", fa, CV_C236_WORK_BYTES);
-        return;
+    if (cv_c236_pool) {
+        w = (uint8_t *)(uintptr_t)cv_c236_pool;   /* not touched on the CPU: the first tier frame clears it on the GPU */
+    } else {
+        if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0 || fa < CV_C236_WORK_BYTES + (16u << 20)) {
+            __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
+            lg("C236: tier off (%s): FlexibleMemory free 0x%zx < 0x%x + 16 MB kept for the game\n", when, fa, CV_C236_WORK_BYTES);
+            return 0;
+        }
+        w = (uint8_t *)alloc_flex_gpu(CV_C236_WORK_BYTES, 0x10000u);
+        flex = 1u;
     }
-    uint8_t *w = (uint8_t *)alloc_flex_gpu(CV_C236_WORK_BYTES, 0x10000u);
     if (!w) {
-        lg("C236: c236tier flag ignored: no FlexibleMemory for the 2.36 work (0x%x bytes)\n", CV_C236_WORK_BYTES);
-        return;
+        __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
+        lg("C236: tier off (%s): no FlexibleMemory for the 2.36 work (0x%x bytes)\n", when, CV_C236_WORK_BYTES);
+        return 0;
     }
-    memset(w, 0, CV_C236_WORK_BYTES);
-    CV_SFENCE();
     cv_c236_work = w;
-    cv_c236_prev = cv_c236_held = 0u;
-    g_cv_c236 = 2;
-    lg("C236: tier armed for %s (flag " CV_C236_FILE "): work %p 0x%x bytes FlexibleMemory (alloc_flex_gpu, own pointer, "
-       "not the net's scratch), P = the canvas history %010llx (%s), pool %s; frames without game vectors run the 2.36 "
-       "passes instead of the own flow\n", g_title_id, (void *)w, CV_C236_WORK_BYTES,
+    cv_c236_flex = flex;
+    cv_c236_prev = 0u;
+    __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
+    lg("C236: tier armed for %s (%s): work %p 0x%x bytes %s, P = the canvas history %010llx (%s), pool %s; frames "
+       "without game vectors run the 2.36 passes on the governor's top tier\n", g_title_id, when, (void *)w,
+       CV_C236_WORK_BYTES, flex ? "FlexibleMemory (alloc_flex_gpu, own pointer, not the net's scratch)" : "in the netpool",
        (unsigned long long)cv_addr(CV_HISTORY_OFFSET),
        (g_cv_np & CV_NP_HISTORY) ? "netpool" : g_cv_hist ? "its own DirectMemory block" : g_cv_lite ? "lite pool" : "canvas pool",
        canvas_mode_name());
-}
-
-/* may this frame run the tier (the caller decided: no vectors / shadow / c2) */
-static int cv_c236_frame_ok(void)
-{
-    return g_cv_c236 == 2 && cv_c236_work && (g_cv_lite == 0 || g_cv_lite == 1) && !g_cv_720;
-}
-
-/* the governor keeps its tier while a 2.36 frame is pending (its tiers are the own flow's); each kind logged once per
-   episode of the tier (bit 1: frame samples, bit 2: gpu_busy_skips) */
-static int cv_c236_gov_hold(uint32_t bit, const char *why)
-{
-    if (!cv_pend_c236) return 0;
-    if (!(cv_c236_held & bit)) {
-        cv_c236_held |= bit;
-        lg("C236: budget governor holds tier %u (%s of a 2.36 frame: not charged to the own-flow tiers)\n", cv_gov_tier, why);
-    }
     return 1;
 }
 
+/* canvas_forget_pool / canvas_close: the work goes back with the canvas pool (FlexibleMemory unmapped; the netpool block
+   stays the pool's). The tier stays on: the io thread takes the work again once the canvas pool is back. */
+static void cv_c236_release(const char *why)
+{
+    if (!cv_c236_work) return;
+    if (cv_c236_flex) {
+        void *p = cv_c236_work;
+        long ph = -1L;
+        size_t sz = CV_C236_WORK_BYTES;
+        free_dm_block(&p, &ph, &sz, "2.36 tier work");
+    }
+    lg("C236: work %p (%s) given back with the canvas pool (%s)\n", (void *)cv_c236_work,
+       cv_c236_flex ? "FlexibleMemory, unmapped" : "netpool block, kept for the pool", why);
+    cv_c236_work = NULL;
+    cv_c236_flex = 0u;
+    cv_c236_prev = 0u;
+    int exp = 2;
+    __atomic_compare_exchange_n(&g_cv_c236, &exp, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* may this frame run the tier (the caller decided: no vectors / shadow / c2, the governor's top tier) */
+static int cv_c236_frame_ok(void)
+{
+    return __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_work && (g_cv_lite == 0 || g_cv_lite == 1) &&
+           !g_cv_720;
+}
+
+/* the canvas pass list index of depth_near (CV_COUNT: none) */
+static uint32_t cv_c236_depth_pass(void)
+{
+    if (cv_c236_zpass == 0xFFFFFFFFu) {
+        uint32_t i = 0;
+        while (i < CV_COUNT && strcmp(cv_pass[i].name, "depth_near") != 0) i++;
+        cv_c236_zpass = i;
+    }
+    return cv_c236_zpass;
+}
+
+/* the finished 2.36 frame moved (phase8's copy of the frame statistics in the slot: [1], [2] dominant motion of gm8 in
+   L2 px, [3] foreground L2 blocks of fgs8; 0xFFFFFFFF = not written) */
+static int cv_c236_moving(uint32_t slot)
+{
+    const volatile uint32_t *st = (const volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + STATS_OFF);
+    if (st[0] == 0xFFFFFFFFu) return 0;
+    int mv = st[1] != 0u || st[2] != 0u || st[3] >= CV_C236_MOVE_FG;
+    if (mv) cv_c236_moving_n++;
+    return mv;
+}
+
 /* the 2.36 passes of build_dcb_flow8 into the canvas DCB (stamps ts[k + 1] after pass k, ts[CV_COUNT + 1] after the
-   wait, as the canvas order loop). NULL: WaitFlipDone refused (status in *wait_status) */
+   wait, as the canvas order loop). fresh: a tier entry, the field history is cleared first. NULL: WaitFlipDone refused
+   (status in *wait_status) */
 static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t history, uint64_t mid, uint32_t pitch,
                               uint32_t tile, uint32_t dfmt, uint32_t slot, uint32_t seq, int32_t handle,
-                              uint32_t mid_index, int cold, int repeat, uint32_t *par_out, int32_t *wait_status)
+                              uint32_t mid_index, int cold, int repeat, int fresh, uint32_t *par_out, int32_t *wait_status)
 {
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint32_t *tb = (uint32_t *)(slotb + 0xB00u);   /* the slot's 2.36 table, as build_dcb_flow8 (unused by the canvas) */
     uint64_t tbl = (uint64_t)(uintptr_t)tb, gb = (uint64_t)(uintptr_t)g_gpu;
     volatile uint32_t *stats = (volatile uint32_t *)(slotb + STATS_OFF);
     for (int i = 0; i < 8; i++) stats[i] = 0xFFFFFFFFu;
-    int warm = !cold && cv_c236_prev && cv_c236_pseq + 1u == seq;
+    int warm = !cold && !fresh && cv_c236_prev && cv_c236_pseq + 1u == seq;
     uint32_t r = warm ? (cv_c236_par ^ 1u) : 0u;
     uint64_t P = cold ? B : history;
     uint32_t flags = fg8_c236_flags(warm, repeat);
@@ -138,6 +210,15 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     canvas_scene_texture(tb + 16, mid, 1920u, 1080u, pitch, tile, dfmt);
     uint32_t rcas = fg8_c236_post(tb, slotb);
     const FgDim D = fg_dim(1920u, 1080u);
+    if (fresh) {   /* the 2.36 field history of an older episode (or of new memory) is zeroed before me1 / fgs8 read it */
+        uint64_t a = (uint64_t)(uintptr_t)cv_c236_work + CV_C236_CLEAR_AT;
+        *p++ = PKT3(0x50, 6, 0);   /* DMA_DATA: CP_SYNC, SRC_SEL data (the fill word), DST_SEL memory, engine ME */
+        *p++ = 0xC0000000u; *p++ = 0u; *p++ = 0u;
+        *p++ = (uint32_t)a; *p++ = (uint32_t)(a >> 32) & 0xFFFFu;
+        *p++ = 0x40000000u | (CV_C236_CLEAR_BYTES & 0x1FFFFFu);   /* RAW_WAIT, byte count */
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;   /* L2 wb + inv */
+        cv_c236_clears++;
+    }
 #define C236_DISPATCH(x, y) do { *p++ = PKT3(0x15, 4, 1); *p++ = (x); *p++ = (y); *p++ = 1; *p++ = 1; } while (0)
 #define C236_STAMP(k) do { p = canvas_stamp(p, ts + ((k) + 1u) * 8u, 1, 0); } while (0)
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;   /* inv scalar cache */
@@ -164,8 +245,8 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     return p;
 }
 
-/* harvest of a 2.36 frame: its own pass times (not the net's cv_pass_ticks; retain_b goes to its usual column) and
-   one line every 20 s */
+/* harvest of a 2.36 frame: its own pass times (not the net's cv_pass_ticks; retain_b [+ depth_near] goes to the
+   retain_b column) and one line every 20 s */
 static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64_t fence)
 {
     uint64_t sum = 0;
@@ -189,11 +270,12 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     double pyr = s * k[0], mot = s * (k[1] + k[2] + k[3] + k[4] + k[5] + k[6]), wp = s * (k[7] + k[8] + k[9]);
     lg("C236 ms: pyr8 %.3f me3 %.3f me2 %.3f gm8+fgs8 %.3f me1 %.3f mf8 %.3f fence %.3f phase8 %.3f warp8 %.3f rcas8 %.3f "
        "retain_b %.3f | pyramid %.2f + motion %.2f + warp/post %.2f = %.2f ms, canvas total %.2f ms (frames %u, repeats %u, "
-       "switches on %u off %u, %u s)\n", s * k[0], s * k[1], s * k[2], s * (k[3] + k[4]), s * k[5], s * k[6],
-       s * cv_c236_fence, s * k[7], s * k[8], s * k[9], s * k[10], pyr, mot, wp, pyr + mot + wp, s * cv_c236_dcb,
-       cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
+       "switches on %u off %u, clears %u, moving %u, governor tier %u, %u s)\n", s * k[0], s * k[1], s * k[2],
+       s * (k[3] + k[4]), s * k[5], s * k[6], s * cv_c236_fence, s * k[7], s * k[8], s * k[9], s * k[10], pyr, mot, wp,
+       pyr + mot + wp, s * cv_c236_dcb, cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears,
+       cv_c236_moving_n, cv_gov_tier, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
     memset(cv_c236_ticks, 0, sizeof(cv_c236_ticks));
     cv_c236_fence = cv_c236_dcb = 0;
-    cv_c236_n = cv_c236_rep_n = cv_c236_on_n = cv_c236_off_n = 0u;
+    cv_c236_n = cv_c236_rep_n = cv_c236_on_n = cv_c236_off_n = cv_c236_clears = cv_c236_moving_n = 0u;
     cv_c236_log_t = now;
 }

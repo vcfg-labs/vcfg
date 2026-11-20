@@ -690,11 +690,6 @@ static int g_ladder_classic_boot __attribute__((unused)) = 0;
 static int g_ladder_memo_boot __attribute__((unused)) = 0;
 static int g_ladder_wrote_memo __attribute__((unused)) = 0;
 static char g_ladder_memo_line[160] __attribute__((unused)) = "";
-// novec.h: this start is classic 2.36 because LOG_DIR/novec-<CUSA>.txt says the title has no game vectors
-static int g_ladder_novec_boot __attribute__((unused)) = 0;
-static char g_ladder_novec_why[160] __attribute__((unused)) = "";
-// frame 120: the classic start from the note was refused -> the io_thread deletes the note (next start canvas)
-static volatile int g_novec_drop_req __attribute__((unused)) = 0;
 static int g_auto_np_tried __attribute__((unused)) = 0;
 static int g_auto_np_waiting __attribute__((unused)) = 0;
 static int g_ladder_notified __attribute__((unused)) = 0;
@@ -1856,6 +1851,15 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
+// C236T2: the 2.36 tier's set-up, off the submit path (review c236tier.h:83): the frame-120 canvas set-up and, after a
+// hibernation gave the work back with the canvas pool, the io thread. cut_blocks8 opens its threshold file once: read
+// here, so the first fg8_c236_flags on the submit thread finds it cached.
+static void canvas_c236_setup(const char *when)
+{
+    if (!g_cv_c236 || g_cv_c236 == 2) return;
+    (void)cut_blocks8();
+    cv_c236_alloc(when);
+}
 // One 1080p scanout (2 MB aligned) + pool (64 KB aligned) + control + base must fit the canvas boot reserve.
 _Static_assert(0x800000u + ((CV_POOL_BYTES + 0xFFFFu) & ~0xFFFFu) + CV_CTL_BYTES + GPU_SZ <= CV_BOOT_RESERVE,
                "canvas boot reserve too small for the canvas");
@@ -2601,48 +2605,6 @@ static int read_two_buffer_raw(void)
     return 0;
 }
 
-// ---- novec note: plugin_load / io_thread side (novec.h; gv.c writes it on the IO thread)
-#include "novec.h"
-static void novec_note_path(char *out, size_t cap) { snprintf(out, cap, NOVEC_FMT, LOG_DIR, g_title_id); }
-// plugin_load (raw kernel IO): 1 = a note of this title and this plugin version; why gets its reason
-static int novec_note_read(char *why, size_t cap)
-{
-    if (why && cap) why[0] = 0;
-    char p[96], b[400];
-    novec_note_path(p, sizeof(p));
-    int fd = sceKernelOpen(p, 0, 0);
-    if (fd < 0) return 0;
-    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
-    sceKernelClose(fd);
-    if (n < 0) n = 0;
-    b[n] = 0;
-    if (novec_valid(b, g_title_id, NOVEC_PLUGIN_VER, why, cap)) return 1;
-    STAGE("novec: %s is not a note of %s for plugin " NOVEC_PLUGIN_VER ": ignored (canvas as without it)", p,
-          g_title_id);
-    return 0;
-}
-// io_thread: the classic start from the note was refused at frame 120 -> the note becomes the refused marker: the
-// next starts are canvas and their give-up writes no new note until a new plugin version (no classic/canvas alternation)
-static void novec_note_drop(const char *why)
-{
-    char p[96], t[320];
-    novec_note_path(p, sizeof(p));
-    int fd = novec_refused_format(t, sizeof(t), g_title_id, NOVEC_PLUGIN_VER, why)
-                 ? sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666)
-                 : -1;
-    if (fd >= 0) {
-        sceKernelWrite(fd, t, strlen(t));
-        sceKernelClose(fd);
-        lg("novec: %s marked refused (%s): the next starts of %s with this plugin are canvas, no new note\n", p, why,
-           g_title_id);
-    } else {
-        int r = sceKernelUnlink(p);
-        lg("novec: %s could not be marked refused (%s, open %d, unlink 0x%08x): the next start of %s is canvas\n", p,
-           why, fd, (unsigned)r, g_title_id);
-    }
-}
-// ---- novec note end
-
 // Clear stale adapt-<TITLE>.ini / safe-<TITLE>.state / safe-<TITLE>.boot when the plugin version changes so games
 // that hit a boot issue on an older version automatically get a clean run under the new version.
 static void check_title_version_upgrade(void)
@@ -2682,7 +2644,8 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
     sceKernelUnlink(p);
-    snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);   // novec.h: a new version searches the vectors again
+    // the novec note of 2.37-auto18 test builds (removed: the 2.36 canvas tier replaced it): a stale note is deleted
+    snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);
     sceKernelUnlink(p);
     if (g_is_neo > 0) {
         snprintf(p, sizeof(p), LOG_DIR "/pro_try-%s.strike", g_title_id); // pro_try watchdog strike: cleared on version upgrade
@@ -3325,6 +3288,34 @@ static int np_scan_refused_write(int32_t rc)   // 1: the global marker
     return glob;
 }
 
+// C236T2: the 2.36 tier's work (0x190000) as a sixth block of the pool, right after the five canvas groups (64 KB grid
+// by absolute address, as they are), when the tier is on and a pool layout without a pool scanout is taken. It is the
+// start of the tail the io thread gives the motion pairs / cam_cb (np_scan_claim: that tail then starts after it).
+// No room, or the tail already given: FlexibleMemory at the canvas set-up (cv_c236_alloc), as without a pool.
+#if defined(CV_C236) && CV_C236
+static void canvas_np_c236(const NpPlan *pl, uint64_t va, uint64_t size)
+{
+    cv_c236_pool = 0;
+    if (!g_cv_c236) return;
+    uint64_t at = pl->adj + ((pl->used - pl->adj + NP_ALIGN - 1u) & ~(NP_ALIGN - 1u));
+    if (pl->used < pl->adj || at < pl->used || at > size || CV_C236_WORK_BYTES > size - at) {
+        np_logf("NETPOOL C236 no room for the 2.36 tier work (0x%x bytes) after the groups (+0x%llx of 0x%llx): "
+                "FlexibleMemory at the canvas set-up", CV_C236_WORK_BYTES, (unsigned long long)pl->used,
+                (unsigned long long)size);
+        return;
+    }
+    if (!np_scan_claim(at + CV_C236_WORK_BYTES)) {
+        np_logf("NETPOOL C236 the pool tail was already given to the motion pairs / cam_cb: the 2.36 tier work in "
+                "FlexibleMemory at the canvas set-up");
+        return;
+    }
+    cv_c236_pool = va + at;
+    np_logf("NETPOOL C236 the 2.36 tier work 0x%x bytes in the pool at +0x%llx (va 0x%llx), 0x%llx bytes of the pool left "
+            "after it for the motion pairs / cam_cb", CV_C236_WORK_BYTES, (unsigned long long)at,
+            (unsigned long long)cv_c236_pool, (unsigned long long)(size - at - CV_C236_WORK_BYTES));
+}
+#endif
+
 // netpool thread, once, before the pool is published: the CPU-written groups. The main passes and gmv_splat_w; the
 // 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
@@ -3445,6 +3436,9 @@ static int canvas_np_choose(size_t one)
             g_cv_np = pl->mask;
             if (form == NP_FIT_HIST) g_cv_lite = 1;
             __atomic_store_n(&g_np.claimed, 1, __ATOMIC_RELEASE);
+#if defined(CV_C236) && CV_C236
+            if (form != NP_FIT_SCAN) canvas_np_c236(pl, va, size);   // poolbig: the scanout takes that room
+#endif
         }
     }
     __atomic_store_n(&g_np.decided, 1, __ATOMIC_RELEASE);
@@ -4332,6 +4326,9 @@ static void safe_try_activate(uint32_t handle)
 #ifdef VCFG_NETPOOL
     if (g_np.on && g_canvas_mode) canvas_np_report(one, nm);
 #endif
+#if defined(CV_C236) && CV_C236
+    if (g_canvas_mode) canvas_c236_setup("the canvas set-up at frame 120");
+#endif
 }
 
 static uint64_t g_pace_next = 0;
@@ -4993,8 +4990,6 @@ static void *io_thread(void *arg)
         bench_io_tick();
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         opt_status_tick(sceKernelGetProcessTime());
-        if (__atomic_exchange_n(&g_novec_drop_req, 0, __ATOMIC_ACQ_REL))
-            novec_note_drop("the classic 2.36 start from the note was refused at frame 120");
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (g_inject_on == 8 || gv_scan_only_on()) {
@@ -5017,7 +5012,7 @@ static void *io_thread(void *arg)
                     uint64_t from = np_tail_from(npl->used);   // poolbig: after the pool scanout when there is one
                     int ok = pp_pool_tail(nva, nsz, from, &tva, &tsz);
                     if (from != npl->used)
-                        np_logf("NETPOOL POOLBIG pool tail for the motion pairs / cam_cb starts after the scanout: +0x%llx, "
+                        np_logf("NETPOOL POOLBIG pool tail for the motion pairs / cam_cb starts after the scanout / the 2.36 tier work: +0x%llx, "
                                 "%s 0x%llx bytes (without the scanout: from +0x%llx); grids that do not fit go to "
                                 "FlexibleMemory or stay off, as on a title without a pool", (unsigned long long)from,
                                 ok ? "tail" : "NO tail,", (unsigned long long)(ok ? tsz : 0u), (unsigned long long)npl->used);
@@ -5027,6 +5022,13 @@ static void *io_thread(void *arg)
 #endif
             gv_io_tick();
         }
+        // C236T2: the canvas pool came back after a hibernation: the 2.36 tier's work again (the netpool block, or
+        // FlexibleMemory), here and not on the submit path
+#if defined(CV_C236) && CV_C236
+        if (g_canvas_mode && g_inject_on == 8 && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 && g_safe_active &&
+            g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE))
+            canvas_c236_setup("the canvas pool came back (io thread)");
+#endif
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
 #endif
@@ -6358,11 +6360,7 @@ static void ladder_finish_frame120(uint32_t handle)
     } else if (fg_live && !g_canvas_mode && g_ladder_classic_boot) {
         step = 4;
         tag = "classic_236";
-        if (g_ladder_novec_boot) {
-            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (no game vectors: novec-%s.txt, %.120s)",
-                     g_title_id, g_ladder_novec_why);
-            vn_event_full(VN_LADDER_CLASSIC, 1u, fmt, "PLUGIN_LOAD");
-        } else if (g_ladder_memo_boot) {
+        if (g_ladder_memo_boot) {
             snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (memo: %.140s)", g_ladder_memo_line);
             vn_event_full(VN_LADDER_CLASSIC, 1u, fmt, "PLUGIN_LOAD");
         } else {
@@ -6449,9 +6447,6 @@ static void ladder_finish_frame120(uint32_t handle)
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
     } else if (g_ladder_classic_boot && !fg_live && !g_fg_off && !g_safe_never && g_adapt_early_crashes < 2) {
-        // novec.h: a classic start from the note that is refused would be refused on every start: the note is dropped
-        // (io_thread) and the next start is canvas again (its own flow beats no frame generation)
-        if (g_ladder_novec_boot && !g_detected_60fps) __atomic_store_n(&g_novec_drop_req, 1, __ATOMIC_RELEASE);
         if (!g_detected_60fps && g_mbuf_state != 1) {
             ladder_enter_scan_only();
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
@@ -9771,36 +9766,21 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_canvas_mode = m == 8 && !g_bench_enabled && (!cv_classic_title() || np_canvas);
         int cls_title = cv_classic_title();
         int np_armed = 0;
-        // novec.h: a canvas session of this plugin version found no game vectors for this title -> classic 2.36 from
-        // here. The note wins over the netpool (listed in the flag or auto-armed for a cv_classic_title title): the pool
-        // is not armed, np_start then requests nothing and holds no memory. Base PS4, automatic ladder, not bench.
-        g_ladder_novec_boot = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled)
-                              ? novec_note_read(g_ladder_novec_why, sizeof(g_ladder_novec_why))
-                              : 0;
 #ifdef VCFG_NETPOOL
         if (g_is_neo <= 0 && m == 8 && !g_bench_enabled && !np_canvas && g_auto_canvas && cls_title &&
-            !g_ladder_novec_boot && np_pool_present() && !np_strike_read()) {
+            np_pool_present() && !np_strike_read()) {
             np_auto_arm(1);
             np_canvas = 1;
             g_canvas_mode = 1;
             STAGE("auto_canvas: %s (cv_classic_title) -> pool present & no .nopool, starting on canvas with forced netpool",
                   g_title_id);
         }
-        if (g_ladder_novec_boot && g_np.on) {
-            g_np.on = 0;
-            g_np.forced = 0;
-            np_canvas = 0;
-            STAGE("novec: %s has no game vectors -> netpool not armed (listed / auto-armed; a classic start holds no pool)",
-                  g_title_id);
-        }
         np_armed = g_np.on;
 #endif
-        (void)np_canvas;
-        int has_memo = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed &&
-                        !g_ladder_novec_boot)
+        int has_memo = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed)
                        ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line))
                        : 0;
-        if (has_memo || g_ladder_novec_boot) g_canvas_mode = 0;
+        if (has_memo) g_canvas_mode = 0;
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             if (g_pro_try) {
                 // Opt-in Pro trial: most conservative classic 2.36 path (0 early DM, deferred f120 separate group, 1 mid buffer, Quality 2x, watchdog armed)
@@ -9826,10 +9806,6 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             } else {
                 g_ladder_classic_boot = 1;
                 g_ladder_memo_boot = has_memo;
-                if (g_ladder_novec_boot) {
-                    STAGE("auto_canvas: %s has " LOG_DIR "/novec-%s.txt (no game vectors: %s) -> starting classic 2.36 "
-                          "from plugin_load", g_title_id, g_title_id, g_ladder_novec_why);
-                }
                 if (has_memo) {
                     STAGE("auto_canvas: %s has " LOG_DIR "/classic-%s.auto (%s) -> starting classic from plugin_load",
                           g_title_id, g_title_id, g_ladder_memo_line);
@@ -9838,9 +9814,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
-                  has_memo ? "memo classic-.auto from previous canvas failure"
-                           : g_ladder_novec_boot ? "novec-.txt: no game vectors in a canvas session of this version"
-                                                 : "the canvas does not fit its memory");
+                  has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
         g_late60_done = 0;
         g_late60_req = 0;
         g_late60_active = 0;
@@ -9864,8 +9838,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
-            // C236T (c236tier.h): the 2.36 tier inside the canvas, decided once here (raw kernel IO, as canvas_10bit);
-            // also for a start that goes to the canvas later. No file: nothing logged, nothing changes.
+            // C236T2 (c236tier.h): the 2.36 tier inside the canvas is ON by default on a base PS4 (frames without trusted
+            // game vectors); the file is an override, read once here (raw kernel IO, as canvas_10bit): "0" / "off" =
+            // the own-flow tiers as before, a CUSA list = only those titles. Also for a start that goes to the canvas
+            // later; the memory is taken at the canvas set-up (cv_c236_alloc), never here.
             char ct[256] = {0};
             int cfd = sceKernelOpen(CV_C236_FILE, 0, 0);
             if (cfd >= 0) {
@@ -9873,10 +9849,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 sceKernelClose(cfd);
                 if (cn < 0) cn = 0;
                 ct[cn] = 0;
-                g_cv_c236 = cv_c236_listed(ct, g_title_id) ? 1 : 0;
-                STAGE("c236tier: %s %s (file " CV_C236_FILE ")", g_title_id,
-                      g_cv_c236 ? "listed: canvas frames without game vectors run the classic 2.36 passes" : "not listed");
             }
+            g_cv_c236 = cv_c236_on(cfd >= 0 ? ct : NULL, g_title_id) ? 1 : 0;
+            STAGE("c236tier: %s %s (%s)", g_title_id,
+                  g_cv_c236 ? "on: canvas frames without game vectors run the classic 2.36 passes"
+                            : "off: canvas frames without game vectors run the own-flow tiers",
+                  cfd >= 0 ? "override file " CV_C236_FILE : "default, no override file");
         }
         if (g_canvas_mode) {
             g_safe = 1;
@@ -9916,9 +9894,6 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
-        // novec.h: the note "no game vectors" is written / deleted (IO thread) only by a canvas start on a base PS4 with
-        // the automatic ladder (not bench, not the Pro trial): the starts whose next start the note decides
-        gv_novec_arm(m == 8 && g_canvas_mode && g_is_neo <= 0 && g_auto_canvas && !g_bench_enabled && !g_pro_try);
         if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); }   // diagnostics / cam_cb / egomo
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
