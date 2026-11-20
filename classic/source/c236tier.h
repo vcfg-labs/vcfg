@@ -101,11 +101,8 @@ static int cv_c236_alloc(const char *when)
            "the own-flow tiers\n", when, canvas_mode_name(), g_cv_720 ? " 720p" : g_cv_lite == 2 ? " ring" : "");
         return 0;
     }
-    if (!g_sh8_ok || !g_sh8_off[0] || !g_sh8_off[9] || !g_sh8_off[5]) {
-        __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
-        lg("C236: tier off (%s): the 2.36 shaders are not loaded in g_gpu\n", when);
-        return 0;
-    }
+    /* no shader check here: at frame 120 gpu_init copies the 2.36 shaders AFTER this set-up (submit path, same frame;
+       console 2026-11-20 20:17): cv_c236_frame_ok checks them on every frame */
     uint8_t *w = NULL;
     uint32_t flex = 0u;
     size_t fa = 0;
@@ -162,7 +159,7 @@ static void cv_c236_release(const char *why)
 static int cv_c236_frame_ok(void)
 {
     return __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_work && (g_cv_lite == 0 || g_cv_lite == 1) &&
-           !g_cv_720;
+           !g_cv_720 && g_sh8_ok && g_sh8_off[0] && g_sh8_off[9] && g_sh8_off[5];
 }
 
 /* the canvas pass list index of depth_near (CV_COUNT: none) */
