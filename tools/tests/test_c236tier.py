@@ -699,6 +699,16 @@ def static_checks() -> None:
     io = MAIN_C[MAIN_C.find("static void *io_thread(void *arg)"):]
     io = io[:io.find("\n}\n")]
     assert 'canvas_c236_setup("the canvas pool came back (io thread)")' in io and "== 3" in io
+    # console 2026-11-20 20:17 (run auto-20261120-201735): the set-up at frame 120 ran 2 ms BEFORE gpu_init copied the
+    # mode-8 shaders (gpu_init is called from the submit path at the same frame), so a shader check in the set-up turned
+    # the tier off for the whole session. The shaders are checked per frame, the set-up only takes the memory.
+    c236h = (SRC / "c236tier.h").read_text(encoding="utf-8")
+    alloc = c236h[c236h.find("static int cv_c236_alloc("):]
+    alloc = alloc[:alloc.find("\n}\n")]
+    assert "g_sh8_ok" not in alloc, "no shader check at the set-up: gpu_init runs after it at frame 120"
+    fok = c236h[c236h.find("static int cv_c236_frame_ok(void)"):]
+    fok = fok[:fok.find("\n}\n")]
+    assert "g_sh8_ok" in fok and "g_sh8_off[5]" in fok, "the tier frame needs the loaded 2.36 shaders"
     forget = fn_text(live, "static void canvas_forget_pool(void)")
     assert 'cv_c236_release("canvas_forget_pool");' in forget
     assert "canvas_forget_pool();" in fn_text(live, "static void canvas_close(void)")
