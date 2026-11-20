@@ -1767,9 +1767,10 @@ int main(void)
     /* Unified GPU budget governor (canvas_live.h cv_gov_*): replaces private 3-window egomo slow guard & pcfps guard:
        1) Steady 30 fps (33.3 ms) -> stays on CV_GOV_FULL (pcnet + full 17x1 egomo)
        2) Isolated 50 ms spikes (< 6/24 frames) or static copy-B loading frames (reset != 0) -> ignored, NO step-down
-       3) Sustained overrun (24 frames <= 0.8 s at 36.8 ms) -> steps CV_GOV_FULL -> CV_GOV_LITE (gmv_gather + 9x1 egomo lite)
-          with zero cold flash; another 24 slow frames -> CV_GOV_CHEAP (f1q=0 + egomo lite); GAME_BOUND logs once if game-only
-          time > thr_miss; probe step-up after growing pause (15 s -> 30 s -> 60 s) restores pcnet smoothly without cold flash */
+       3) Sustained overrun (36.8 ms) -> one window without FG measures whose load it is; on time without FG -> our
+          cost -> CV_GOV_LITE (gmv_gather + 9x1 egomo lite); still late there -> CV_GOV_CHEAP (f1q=0 + egomo lite), each
+          judged by its first window; probe step-up after growing pause (15 s -> 30 s -> 60 s) restores pcnet smoothly
+          without cold flash */
     canvas_forget_pool();
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_backoff == 0u);
     fs_reset();
@@ -1792,11 +1793,18 @@ int main(void)
     for (int i = 0; i < 40; i++) frame_dt(0, 1.f, 42000u, "gov_copy_load");
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_order == cv_pc_order);
 
-    /* 24 sustained 36.8 ms frames (<= 0.9 s) -> CV_GOV_LITE: gmv_gather + 9x1 egomo lite, zero cold flash */
+    /* Sustained 36.8 ms frames: the first late window (<= 24 frames, <= 0.9 s) starts one window without FG on FULL
+       (was: a blind step to LITE). The game is on time without us -> our cost -> CV_GOV_LITE (gmv_gather + 9x1 egomo
+       lite). The first two frames after the window without FG are cold (no frame was built during it, history is
+       rebuilt; was: zero cold frames on a blind step); the third one is warm */
     log_clear();
     sim_dt_us = 36800u; sim_ego_ticks = 160000u;   /* ~5.8 ms total GPU -> our cost caused the miss */
-    frames(24, 1, "gov_step_lite");
-    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("tier 0 -> 1"));
+    { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 24); frame(1, 0.f, "gov_late_full"); } }
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas_tier == CV_GOV_FULL && seen("one window without FG"));
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u && seen("our cost (one tier down"));
+    frame(1, 0.f, "gov_lite_cold");
+    frame(1, 0.f, "gov_lite_cold");
     frame(1, 0.f, "gov_lite_dcb");
     {
         uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
@@ -1805,17 +1813,16 @@ int main(void)
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
     }
 
-    /* Another 23 slow frames -> CV_GOV_CHEAP (f1q=0 + egomo lite); still late there -> the cause is measured: one
-       window without FG. The game is on time without us -> our cost: back to the cheapest tier, no second measurement
+    /* LITE is still late: its first full window, judged against the window without FG, says our cost too ->
+       CV_GOV_CHEAP (f1q=0 + egomo lite), whose first window is judged the same way: still our cost there -> the
+       cheapest tier stays, no second window without FG (was: blind step to CHEAP, then measured there) and none
        before the pause is over */
-    frames(23, 1, "gov_step_cheap");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && seen("tier 1 -> 2"));
+    { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 30); frame(1, 0.f, "gov_trial_lite"); } }
+    ASSERT(seen("trial of tier 1 (after our cost on tier 0)") && seen("our cost too, one tier down"));
     log_clear();
     sim_dt_us = 43000u; sim_ego_ticks = 55000u;
-    { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 30); frame(1, 0.f, "gov_meas_start"); } }
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas == 1u && seen("one window without FG"));
-    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas && seen("our cost"));
+    { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 30); frame(1, 0.f, "gov_trial_cheap"); } }
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas && seen("staying on the cheapest tier"));
     log_clear();
     frames(48, 1, "gov_ours_quiet");
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !seen("one window without FG"));
