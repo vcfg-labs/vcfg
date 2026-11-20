@@ -30,7 +30,7 @@ fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_gov
   8. canvas_np_c236 (main.c, with the real netpool / poolbig cores): the block right after the five groups on the
      64 KB grid, the pool tail for the motion pairs starts after it; no room or a tail already given -> none.
  10. c236fix (trp): with the arbiter on (/data/bb_probe/c236tr absent / anything but "0" / "off", re-read every 2 s by
-     the io thread) the tier runs tr8 (128 x 1 groups, code in the tier's work) between mf8 and the wait and warp8t
+     the io thread) the tier runs tr8 (120 x 68 groups, one per F block, code in the tier's work) between mf8 and the wait and warp8t
      (the work's copy) instead of warp8, V#W16 (+0x160) in the work; off: the 2.36 passes as before (warp8 of g_gpu, no
      tr8); the stamp layout is the same either way (12 stamps, the wait before the 9th); the work is 0x198000 bytes in
      both placements (netpool block, FlexibleMemory) and holds W16 + the two shaders after W8_END, copied at the set-up.
@@ -287,8 +287,8 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
     uint64_t wk = (uint64_t)(uintptr_t)cv_c236_work;
     for (uint32_t j = 0, d = 0; j < 9u; j++, d++) {
         if (j == 7u) {
-            if (tr) {   /* tr8: the tier's own code in its work, the 2.36 table, one thread per 16-px F block */
-                ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_TR8_AT && dl[d].table == tbl && dl[d].gx == 128u && dl[d].gy == 1u);
+            if (tr) {   /* tr8: the tier's own code in its work, the 2.36 table, one 64-lane group per 16-px F block (phase 3) */
+                ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_TR8_AT && dl[d].table == tbl && dl[d].gx == 120u && dl[d].gy == 68u);
                 d++;
             }
             ASSERT(dl[d].wait); d++;   /* WaitFlipDone(mid) between mf8 [tr8] and phase8 */
@@ -886,7 +886,14 @@ def static_checks() -> None:
     assert all(any(l == m for m in it) for l in w8 if l not in gone and not l.startswith(";")), "warp8t.ll: warp8.ll + the arbiter only"
     assert "  %ws = call float @llvm.maxnum.f32(float %ws_t, float %w_hud)" in w8t
     tr8 = (sdir / "tr8.ll").read_text(encoding="utf-8")
-    assert "i64 352" in tr8 and "i64 256" in tr8 and "8160" in tr8, "tr8: V#F at +0x100, V#W16 at +0x160, 8160 blocks"
+    assert "i64 352" in tr8 and "i64 256" in tr8, "tr8: V#F at +0x100, V#W16 at +0x160"
+    # phase 3 (cost): one group per F block (tgid x, y), one lane per point, the 4 sub-block sums in LDS
+    assert "; tgid_y=1" in tr8 and "addrspace(3) global" in tr8 and "@llvm.amdgcn.s.barrier" in tr8, "tr8: lane per point"
+    assert tr8.count("@llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15") == 1, "tr8: 4 fetches per lane through one @smp"
+    w8tq = (sdir / "warp8t.ll").read_text(encoding="utf-8")
+    wst = w8tq[w8tq.index("define internal float @ws_tr("):]
+    wst = wst[:wst.index("\n}\n")]
+    assert wst.count("raw.buffer.load.v2f32") == 2 and "raw.buffer.load.f32" not in wst, "warp8t: 2 paired W16 loads"
     c236h2 = (SRC / "c236tier.h").read_text(encoding="utf-8")
     assert re.search(r"#define CV_C236_WORK_BYTES 0x%Xu" % WORK, c236h2), "CV_C236_WORK_BYTES"
     assert '#define CV_C236_TR_FILE "/data/bb_probe/c236tr"' in c236h2
