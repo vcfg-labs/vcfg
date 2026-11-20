@@ -35,8 +35,8 @@
      motion: gv_mvfg_note_motion is fed from the 2.36 frame statistics phase8 copies to the slot (dominant motion of
            gm8, foreground blocks of fgs8), as the own flow feeds it from cut_pause's luminance distance.
    c236fix (trp, E:/ngfg/port/scan/C236FIX_REPORT.md): the static arbiter of the 2.36 merge is replaced IN THE TIER ONLY by
-     endpoint transport conservation x a layer prior. tr8 (between mf8 and the wait, 128 x 1 groups, one thread per 16-px
-     F block) writes W16 (120x68 float, CV_C236_W16 in the work, V# +0x160 of the 2.36 table); warp8t (warp8 with
+     endpoint transport conservation x a layer prior. tr8 (between mf8 and the wait, 120 x 68 groups: one 64-lane group
+     per 16-px F block, one lane per point of its 2-px lattice, the 4 sub-block sums in LDS) writes W16 (120x68 float, CV_C236_W16 in the work, V# +0x160 of the 2.36 table); warp8t (warp8 with
      ws = max(W16 * sat((0.264 - es) / 0.12), w_hud) instead of its es < 0.006 test and w_fgk veto) builds the mid. Both
      shaders are copied into the tier's work at the set-up (CV_C236_TR8_AT, CV_C236_W8T_AT; g_gpu has no room left), so
      the classic path, its shaders and build_dcb_flow8 are untouched. Live toggle /data/bb_probe/c236tr, re-read by the
@@ -302,7 +302,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     SET_PASS(g_sh8_off[8], FGS8_RSRC1, FGS8_RSRC2);   C236_DISPATCH(32, 1);        PASS_BARRIER(); C236_STAMP(4u);
     SET_PASS(g_sh8_off[3], ME1_RSRC1, ME1_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(5u);
     SET_PASS(g_sh8_off[9], MF8_RSRC1, MF8_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(6u);
-    if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); }   /* W16 */
+    if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */
     C236_STAMP(7u);
     int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);   /* the mid is off screen before it is written */
     if (status != 0) { *wait_status = status; return NULL; }

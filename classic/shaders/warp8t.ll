@@ -18,7 +18,6 @@ declare void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float>, i32 immarg, i32,
 declare <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32>, i32, i32, i32 immarg)
 declare <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32>, i32, i32, i32 immarg)
 declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>, i32, i32, i32 immarg)
-declare float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32>, i32, i32, i32 immarg)
 declare i32 @llvm.amdgcn.readfirstlane.i32(i32)
 declare float @llvm.amdgcn.rcp.f32(float)
 declare i32 @llvm.smax.i32(i32, i32)
@@ -726,17 +725,20 @@ define internal float @ws_tr(<4 x i32> %vw, i32 %x, i32 %y, float %inv_sx, float
   %r0 = mul i32 %iy0, 120
   %r1 = mul i32 %iy1, 120
   %i00 = add i32 %r0, %ix0
-  %i10 = add i32 %r0, %ix1
   %i01 = add i32 %r1, %ix0
-  %i11 = add i32 %r1, %ix1
+  ; phase 3: 2 loads of 2 neighbours (W[ix0], W[ix0 + 1]) per row instead of 4; on a clamped edge (ix1 == ix0) the
+  ; first value is taken twice (the second, possibly past the row or the buffer, is not used)
   %o00 = shl i32 %i00, 2
-  %o10 = shl i32 %i10, 2
   %o01 = shl i32 %i01, 2
-  %o11 = shl i32 %i11, 2
-  %w00 = call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> %vw, i32 %o00, i32 0, i32 0)
-  %w10 = call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> %vw, i32 %o10, i32 0, i32 0)
-  %w01 = call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> %vw, i32 %o01, i32 0, i32 0)
-  %w11 = call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> %vw, i32 %o11, i32 0, i32 0)
+  %r0v = call <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32> %vw, i32 %o00, i32 0, i32 0)
+  %r1v = call <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32> %vw, i32 %o01, i32 0, i32 0)
+  %w00 = extractelement <2 x float> %r0v, i32 0
+  %w10n = extractelement <2 x float> %r0v, i32 1
+  %w01 = extractelement <2 x float> %r1v, i32 0
+  %w11n = extractelement <2 x float> %r1v, i32 1
+  %xe = icmp eq i32 %ix1, %ix0
+  %w10 = select i1 %xe, float %w00, float %w10n
+  %w11 = select i1 %xe, float %w01, float %w11n
   %iwx = fsub float 1.0, %wx
   %iwy = fsub float 1.0, %wy
   %t0 = fmul float %w00, %iwx

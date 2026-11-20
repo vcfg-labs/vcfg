@@ -1,12 +1,16 @@
 ; user_sgprs=2
+; tgid_y=1
 ; c236fix (2.36 canvas tier only, never the classic path): the static arbiter map for warp8t, after mf8, before warp8t.
 ; Endpoint transport conservation x layer prior (E:/ngfg/port/scan/C236FIX_REPORT.md, model trfix.py wmap, opt
-; f0 .022 m .022 w .025 cap .068 grid 16 pr 1 pr_d 16 pr_lo .65 pr_w .20). One thread per 16-px F block (120x68 =
-; 8160 threads, 1D dispatch of 128 groups x 64; lanes past 8160 return). Per 8x8 sub-block q of the block (the
-; unpacked 2.36 field: the split layer of a quadrant, else the block vector, as warp8's @sub_corner), 16 points on a
-; 2-px lattice, each a 2x2 bilinear average (unnormalised coordinate = index + 1.0):
-;   d0 = mad3(A(p), B(p)),  tr = min(mad3(A(p), B(p - v)), mad3(B(p), A(p + v))),  E0 / ET = means of the 16
-;   w8 = ramp((ET - max(.022, E0 + .022)) / .025) * ramp((.068 - E0) / .025)          (v moves A onto B worse than zero)
+; f0 .022 m .022 w .025 cap .068 grid 16 pr 1 pr_d 16 pr_lo .65 pr_w .20). One group of 64 lanes per 16-px F block
+; (dispatch 120 x 68), one lane per point of the block's 8x8 lattice (2 px apart; lane = 8 py + px): the 4 sub-blocks x
+; 16 points of the unpacked 2.36 field (the split layer of a quadrant, else the block vector, as warp8's @sub_corner).
+; Each point is a 2x2 bilinear average (unnormalised coordinate = index + 1.0):
+;   d0 = mad3(A(p), B(p)),  tr = min(mad3(A(p), B(p - v)), mad3(B(p), A(p + v)))
+; phase 3 (cost): the lanes of a wave read one 16x16 px tile (06929c6 had one thread per block, 64 blocks 16 px apart
+; per fetch: every bilinear fetch pulled its own cache lines, ~1.6-2.1 ms on the console). The per-sub-block sums are
+; taken by lane q < 4 from LDS in the old (j, i) order, so W16 is bit-identical to 06929c6:
+;   E0 / ET = the 16-point means, w8 = ramp((ET - max(.022, E0 + .022)) / .025) * ramp((.068 - E0) / .025)
 ;   prior = ramp((min(max(p(+16, 0), p(-16, 0)), max(p(0, +16), p(0, -16))) - .65) / .20), p = <v_n, v> / max(|v|^2, .25)
 ;           over the sub-block vectors 16 sub-blocks (128 px) away (clamped to the 240x136 grid)
 ;   W16 = max over the 4 sub-blocks of w8 * prior   (mad3 = mean |RGB| difference, 0..1)
@@ -17,11 +21,21 @@ declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float,
 declare <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32>, i32, i32, i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.f32(float, <4 x i32>, i32, i32, i32 immarg)
 declare float @llvm.amdgcn.rcp.f32(float)
+declare void @llvm.amdgcn.s.barrier()
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
+
+@lds = internal addrspace(3) global [132 x float] undef, align 16   ; [q * 32 + k] d0, [q * 32 + 16 + k] tr, [128 + q] w
+
+define internal void @bar() alwaysinline {
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+  ret void
+}
 
 define internal float @sat(float %x) alwaysinline {
   %a = call float @llvm.maxnum.f32(float %x, float 0.0)
@@ -115,9 +129,19 @@ define internal float @proj(<4 x i32> %vf, i32 %nx, i32 %ny, float %vx, float %v
   ret float %r
 }
 
-; w8 * prior of sub-block (sbx, sby)
-define internal float @tr_sub(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vf, i32 %sbx, i32 %sby) alwaysinline {
-entry:
+; point lane (0..63) of F block (fbx, fby): {d0, tr}. Lane = 8 py + px; sub-block (2 fbx + (px >> 2), 2 fby + (py >> 2)),
+; point (i, j) = (px & 3, py & 3) of it: the same coordinates and float operations as 06929c6's loop body
+define internal <2 x float> @tr_pt(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vf, i32 %fbx, i32 %fby, i32 %lane) alwaysinline {
+  %lx = and i32 %lane, 7
+  %ly = lshr i32 %lane, 3
+  %qx = lshr i32 %lx, 2
+  %qy = lshr i32 %ly, 2
+  %i = and i32 %lx, 3
+  %j = and i32 %ly, 3
+  %bx2 = shl i32 %fbx, 1
+  %by2 = shl i32 %fby, 1
+  %sbx = or i32 %bx2, %qx
+  %sby = or i32 %by2, %qy
   %v = call <2 x float> @subv(<4 x i32> %vf, i32 %sbx, i32 %sby)
   %vx = extractelement <2 x float> %v, i32 0
   %vy = extractelement <2 x float> %v, i32 1
@@ -125,20 +149,10 @@ entry:
   %y0i = shl i32 %sby, 3
   %x0 = sitofp i32 %x0i to float
   %y0 = sitofp i32 %y0i to float
-  br label %row
-row:
-  %j = phi i32 [ 0, %entry ], [ %j1, %rowend ]
-  %e0r = phi float [ 0.0, %entry ], [ %e0c, %rowend ]
-  %etr = phi float [ 0.0, %entry ], [ %etc, %rowend ]
   %jf0 = sitofp i32 %j to float
   %jf = fmul float %jf0, 2.0
   %py0 = fadd float %y0, %jf
   %py = fadd float %py0, 1.0            ; index y0 + 2 j + 0.5, unnormalised + 0.5
-  br label %col
-col:
-  %i = phi i32 [ 0, %row ], [ %i1, %col ]
-  %e0 = phi float [ %e0r, %row ], [ %e0n, %col ]
-  %et = phi float [ %etr, %row ], [ %etn, %col ]
   %if0 = sitofp i32 %i to float
   %if = fmul float %if0, 2.0
   %px0 = fadd float %x0, %if
@@ -155,20 +169,44 @@ col:
   %t1 = call float @mad3(<4 x float> %a0, <4 x float> %bm)
   %t2 = call float @mad3(<4 x float> %b0, <4 x float> %ap)
   %tm = call float @llvm.minnum.f32(float %t1, float %t2)
+  %r0 = insertelement <2 x float> undef, float %d0, i32 0
+  %r1 = insertelement <2 x float> %r0, float %tm, i32 1
+  ret <2 x float> %r1
+}
+
+; w8 * prior of sub-block q of F block (fbx, fby) from its 16 {d0, tr} in %buf[q * 32 ..] (point k = 4 j + i), summed in
+; the (j, i) order of 06929c6
+define internal float @tr_quad(<4 x i32> %vf, i32 %fbx, i32 %fby, i32 %q, ptr addrspace(3) %buf) alwaysinline {
+entry:
+  %qx = and i32 %q, 1
+  %qy = lshr i32 %q, 1
+  %bx2 = shl i32 %fbx, 1
+  %by2 = shl i32 %fby, 1
+  %sbx = or i32 %bx2, %qx
+  %sby = or i32 %by2, %qy
+  %base = shl i32 %q, 5
+  br label %sum
+sum:
+  %k = phi i32 [ 0, %entry ], [ %k1, %sum ]
+  %e0 = phi float [ 0.0, %entry ], [ %e0n, %sum ]
+  %et = phi float [ 0.0, %entry ], [ %etn, %sum ]
+  %o0 = add i32 %base, %k
+  %o1 = add i32 %o0, 16
+  %p0 = getelementptr float, ptr addrspace(3) %buf, i32 %o0
+  %p1 = getelementptr float, ptr addrspace(3) %buf, i32 %o1
+  %d0 = load float, ptr addrspace(3) %p0, align 4
+  %tm = load float, ptr addrspace(3) %p1, align 4
   %e0n = fadd float %e0, %d0
   %etn = fadd float %et, %tm
-  %i1 = add i32 %i, 1
-  %ic = icmp ult i32 %i1, 4
-  br i1 %ic, label %col, label %rowend, !llvm.loop !1
-rowend:
-  %e0c = phi float [ %e0n, %col ]
-  %etc = phi float [ %etn, %col ]
-  %j1 = add i32 %j, 1
-  %jc = icmp ult i32 %j1, 4
-  br i1 %jc, label %row, label %done, !llvm.loop !3
+  %k1 = add i32 %k, 1
+  %kc = icmp ult i32 %k1, 16
+  br i1 %kc, label %sum, label %done, !llvm.loop !1
 done:
-  %e0s = phi float [ %e0c, %rowend ]
-  %ets = phi float [ %etc, %rowend ]
+  %e0s = phi float [ %e0n, %sum ]
+  %ets = phi float [ %etn, %sum ]
+  %v = call <2 x float> @subv(<4 x i32> %vf, i32 %sbx, i32 %sby)
+  %vx = extractelement <2 x float> %v, i32 0
+  %vy = extractelement <2 x float> %v, i32 1
   %E0 = fmul float %e0s, 0.0625
   %ET = fmul float %ets, 0.0625
   %lim0 = fadd float %E0, 0x3F96872B00000000 ; 0.022
@@ -204,38 +242,8 @@ done:
   ret float %w
 }
 
-; W16 of F block blk (0..8159): max over its 4 sub-blocks
-define internal float @tr16(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vf, i32 %blk) alwaysinline {
-  %fby = udiv i32 %blk, 120
-  %fr = mul i32 %fby, 120
-  %fbx = sub i32 %blk, %fr
-  %sx0 = shl i32 %fbx, 1
-  %sy0 = shl i32 %fby, 1
-  br label %q
-q:
-  %k = phi i32 [ 0, %0 ], [ %k1, %q ]
-  %m = phi float [ 0.0, %0 ], [ %mn, %q ]
-  %kx = and i32 %k, 1
-  %ky = lshr i32 %k, 1
-  %sx = or i32 %sx0, %kx
-  %sy = or i32 %sy0, %ky
-  %w = call float @tr_sub(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vf, i32 %sx, i32 %sy)
-  %mn = call float @llvm.maxnum.f32(float %m, float %w)
-  %k1 = add i32 %k, 1
-  %kc = icmp ult i32 %k1, 4
-  br i1 %kc, label %q, label %qd, !llvm.loop !4
-qd:
-  %r = phi float [ %mn, %q ]
-  ret float %r
-}
-
-define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 %tid) #0 {
+define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
-  %g64 = shl i32 %gx, 6
-  %blk = add i32 %g64, %tid
-  %in = icmp ult i32 %blk, 8160
-  br i1 %in, label %work, label %exit
-work:
   %tp = load <8 x i32>, ptr addrspace(4) %tbl, align 32, !invariant.load !0
   %ptc = getelementptr i8, ptr addrspace(4) %tbl, i64 32
   %tc = load <8 x i32>, ptr addrspace(4) %ptc, align 32, !invariant.load !0
@@ -245,9 +253,56 @@ work:
   %vf = load <4 x i32>, ptr addrspace(4) %pf, align 16, !invariant.load !0
   %pw = getelementptr i8, ptr addrspace(4) %tbl, i64 352
   %vw = load <4 x i32>, ptr addrspace(4) %pw, align 16, !invariant.load !0
-  %w = call float @tr16(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vf, i32 %blk)
+  %r = call <2 x float> @tr_pt(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vf, i32 %gx, i32 %gy, i32 %tid)
+  %d0 = extractelement <2 x float> %r, i32 0
+  %tm = extractelement <2 x float> %r, i32 1
+  %lx = and i32 %tid, 7
+  %ly = lshr i32 %tid, 3
+  %qx = lshr i32 %lx, 2
+  %qy0 = lshr i32 %ly, 2
+  %qy = shl i32 %qy0, 1
+  %q = or i32 %qx, %qy
+  %i = and i32 %lx, 3
+  %j = and i32 %ly, 3
+  %j4 = shl i32 %j, 2
+  %k = or i32 %j4, %i
+  %qb = shl i32 %q, 5
+  %o0 = or i32 %qb, %k
+  %o1 = add i32 %o0, 16
+  %p0 = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 %o0
+  %p1 = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 %o1
+  store float %d0, ptr addrspace(3) %p0, align 4
+  store float %tm, ptr addrspace(3) %p1, align 4
+  call void @bar()
+  %isq = icmp ult i32 %tid, 4
+  br i1 %isq, label %quad, label %qjoin
+quad:
+  %w = call float @tr_quad(<4 x i32> %vf, i32 %gx, i32 %gy, i32 %tid, ptr addrspace(3) @lds)
+  %wo = add i32 %tid, 128
+  %pwq = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 %wo
+  store float %w, ptr addrspace(3) %pwq, align 4
+  br label %qjoin
+qjoin:
+  call void @bar()
+  %is0 = icmp eq i32 %tid, 0
+  br i1 %is0, label %out, label %exit
+out:
+  %pw0 = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 128
+  %pw1 = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 129
+  %pw2 = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 130
+  %pw3 = getelementptr [132 x float], ptr addrspace(3) @lds, i32 0, i32 131
+  %w0 = load float, ptr addrspace(3) %pw0, align 4
+  %w1 = load float, ptr addrspace(3) %pw1, align 4
+  %w2 = load float, ptr addrspace(3) %pw2, align 4
+  %w3 = load float, ptr addrspace(3) %pw3, align 4
+  %m0 = call float @llvm.maxnum.f32(float 0.0, float %w0)     ; 06929c6: m = 0, m = max(m, w_q) for q = 0..3
+  %m1 = call float @llvm.maxnum.f32(float %m0, float %w1)
+  %m2 = call float @llvm.maxnum.f32(float %m1, float %w2)
+  %m3 = call float @llvm.maxnum.f32(float %m2, float %w3)
+  %row = mul i32 %gy, 120
+  %blk = add i32 %row, %gx
   %o = shl i32 %blk, 2
-  call void @llvm.amdgcn.raw.buffer.store.f32(float %w, <4 x i32> %vw, i32 %o, i32 0, i32 0)
+  call void @llvm.amdgcn.raw.buffer.store.f32(float %m3, <4 x i32> %vw, i32 %o, i32 0, i32 0)
   br label %exit
 exit:
   ret void
@@ -257,5 +312,3 @@ attributes #0 = { "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="
 !0 = !{}
 !1 = distinct !{!1, !2}
 !2 = !{!"llvm.loop.unroll.disable"}
-!3 = distinct !{!3, !2}
-!4 = distinct !{!4, !2}
