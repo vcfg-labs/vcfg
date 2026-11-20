@@ -4797,6 +4797,13 @@ static void novec_giveup(const char *why)
     if (!g_novec_arm || g_novec_state || !GC.init || novec_vectors() || strncmp(g_title, "CUSA", 4) != 0) return;
     char p[80], t[320];
     snprintf(p, sizeof(p), NOVEC_FMT, GV_DIR, g_title);
+    char old[400];
+    if (gvc_fs_read(p, old, (int)sizeof(old)) > 0 && novec_is_refused(old, g_title, NOVEC_PLUGIN_VER)) {
+        g_novec_state = 1;
+        lg("novec: %s says classic 2.36 was refused for %s with plugin %s: no new note, the title stays on canvas\n",
+           p, g_title, NOVEC_PLUGIN_VER);
+        return;
+    }
     if (!novec_format(t, sizeof(t), g_title, g_appver, NOVEC_PLUGIN_VER, why)) return;
     if (!gvc_fs_write(p, t)) {
         lg("novec: writing %s FAILED: the next start of %s is canvas again\n", p, g_title);

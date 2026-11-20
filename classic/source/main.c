@@ -2597,14 +2597,25 @@ static int novec_note_read(char *why, size_t cap)
           g_title_id);
     return 0;
 }
-// io_thread: the classic start from the note was refused at frame 120 -> the next start is canvas again
+// io_thread: the classic start from the note was refused at frame 120 -> the note becomes the refused marker: the
+// next starts are canvas and their give-up writes no new note until a new plugin version (no classic/canvas alternation)
 static void novec_note_drop(const char *why)
 {
-    char p[96];
+    char p[96], t[320];
     novec_note_path(p, sizeof(p));
-    int r = sceKernelUnlink(p);
-    lg("novec: %s deleted (%s, unlink 0x%08x): the next start of %s is canvas again\n", p, why, (unsigned)r,
-       g_title_id);
+    int fd = novec_refused_format(t, sizeof(t), g_title_id, NOVEC_PLUGIN_VER, why)
+                 ? sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666)
+                 : -1;
+    if (fd >= 0) {
+        sceKernelWrite(fd, t, strlen(t));
+        sceKernelClose(fd);
+        lg("novec: %s marked refused (%s): the next starts of %s with this plugin are canvas, no new note\n", p, why,
+           g_title_id);
+    } else {
+        int r = sceKernelUnlink(p);
+        lg("novec: %s could not be marked refused (%s, open %d, unlink 0x%08x): the next start of %s is canvas\n", p,
+           why, fd, (unsigned)r, g_title_id);
+    }
 }
 // ---- novec note end
 
