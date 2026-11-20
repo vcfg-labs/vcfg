@@ -690,6 +690,11 @@ static int g_ladder_classic_boot __attribute__((unused)) = 0;
 static int g_ladder_memo_boot __attribute__((unused)) = 0;
 static int g_ladder_wrote_memo __attribute__((unused)) = 0;
 static char g_ladder_memo_line[160] __attribute__((unused)) = "";
+// novec.h: this start is classic 2.36 because LOG_DIR/novec-<CUSA>.txt says the title has no game vectors
+static int g_ladder_novec_boot __attribute__((unused)) = 0;
+static char g_ladder_novec_why[160] __attribute__((unused)) = "";
+// frame 120: the classic start from the note was refused -> the io_thread deletes the note (next start canvas)
+static volatile int g_novec_drop_req __attribute__((unused)) = 0;
 static int g_auto_np_tried __attribute__((unused)) = 0;
 static int g_auto_np_waiting __attribute__((unused)) = 0;
 static int g_ladder_notified __attribute__((unused)) = 0;
@@ -2572,6 +2577,37 @@ static int read_two_buffer_raw(void)
     return 0;
 }
 
+// ---- novec note: plugin_load / io_thread side (novec.h; gv.c writes it on the IO thread)
+#include "novec.h"
+static void novec_note_path(char *out, size_t cap) { snprintf(out, cap, NOVEC_FMT, LOG_DIR, g_title_id); }
+// plugin_load (raw kernel IO): 1 = a note of this title and this plugin version; why gets its reason
+static int novec_note_read(char *why, size_t cap)
+{
+    if (why && cap) why[0] = 0;
+    char p[96], b[400];
+    novec_note_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    if (novec_valid(b, g_title_id, NOVEC_PLUGIN_VER, why, cap)) return 1;
+    STAGE("novec: %s is not a note of %s for plugin " NOVEC_PLUGIN_VER ": ignored (canvas as without it)", p,
+          g_title_id);
+    return 0;
+}
+// io_thread: the classic start from the note was refused at frame 120 -> the next start is canvas again
+static void novec_note_drop(const char *why)
+{
+    char p[96];
+    novec_note_path(p, sizeof(p));
+    int r = sceKernelUnlink(p);
+    lg("novec: %s deleted (%s, unlink 0x%08x): the next start of %s is canvas again\n", p, why, (unsigned)r,
+       g_title_id);
+}
+// ---- novec note end
+
 // Clear stale adapt-<TITLE>.ini / safe-<TITLE>.state / safe-<TITLE>.boot when the plugin version changes so games
 // that hit a boot issue on an older version automatically get a clean run under the new version.
 static void check_title_version_upgrade(void)
@@ -2610,6 +2646,8 @@ static void check_title_version_upgrade(void)
     snprintf(p, sizeof(p), LOG_DIR "/gridmix_%s", g_title_id);
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
+    sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);   // novec.h: a new version searches the vectors again
     sceKernelUnlink(p);
     if (g_is_neo > 0) {
         snprintf(p, sizeof(p), LOG_DIR "/pro_try-%s.strike", g_title_id); // pro_try watchdog strike: cleared on version upgrade
@@ -4920,6 +4958,8 @@ static void *io_thread(void *arg)
         bench_io_tick();
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         opt_status_tick(sceKernelGetProcessTime());
+        if (__atomic_exchange_n(&g_novec_drop_req, 0, __ATOMIC_ACQ_REL))
+            novec_note_drop("the classic 2.36 start from the note was refused at frame 120");
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (g_inject_on == 8 || gv_scan_only_on()) {
@@ -6283,7 +6323,11 @@ static void ladder_finish_frame120(uint32_t handle)
     } else if (fg_live && !g_canvas_mode && g_ladder_classic_boot) {
         step = 4;
         tag = "classic_236";
-        if (g_ladder_memo_boot) {
+        if (g_ladder_novec_boot) {
+            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (no game vectors: novec-%s.txt, %.120s)",
+                     g_title_id, g_ladder_novec_why);
+            vn_event_full(VN_LADDER_CLASSIC, 1u, fmt, "PLUGIN_LOAD");
+        } else if (g_ladder_memo_boot) {
             snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (memo: %.140s)", g_ladder_memo_line);
             vn_event_full(VN_LADDER_CLASSIC, 1u, fmt, "PLUGIN_LOAD");
         } else {
@@ -6370,6 +6414,9 @@ static void ladder_finish_frame120(uint32_t handle)
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
     } else if (g_ladder_classic_boot && !fg_live && !g_fg_off && !g_safe_never && g_adapt_early_crashes < 2) {
+        // novec.h: a classic start from the note that is refused would be refused on every start: the note is dropped
+        // (io_thread) and the next start is canvas again (its own flow beats no frame generation)
+        if (g_ladder_novec_boot && !g_detected_60fps) __atomic_store_n(&g_novec_drop_req, 1, __ATOMIC_RELEASE);
         if (!g_detected_60fps && g_mbuf_state != 1) {
             ladder_enter_scan_only();
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
@@ -9689,21 +9736,36 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_canvas_mode = m == 8 && !g_bench_enabled && (!cv_classic_title() || np_canvas);
         int cls_title = cv_classic_title();
         int np_armed = 0;
+        // novec.h: a canvas session of this plugin version found no game vectors for this title -> classic 2.36 from
+        // here. The note wins over the netpool (listed in the flag or auto-armed for a cv_classic_title title): the pool
+        // is not armed, np_start then requests nothing and holds no memory. Base PS4, automatic ladder, not bench.
+        g_ladder_novec_boot = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled)
+                              ? novec_note_read(g_ladder_novec_why, sizeof(g_ladder_novec_why))
+                              : 0;
 #ifdef VCFG_NETPOOL
         if (g_is_neo <= 0 && m == 8 && !g_bench_enabled && !np_canvas && g_auto_canvas && cls_title &&
-            np_pool_present() && !np_strike_read()) {
+            !g_ladder_novec_boot && np_pool_present() && !np_strike_read()) {
             np_auto_arm(1);
             np_canvas = 1;
             g_canvas_mode = 1;
             STAGE("auto_canvas: %s (cv_classic_title) -> pool present & no .nopool, starting on canvas with forced netpool",
                   g_title_id);
         }
+        if (g_ladder_novec_boot && g_np.on) {
+            g_np.on = 0;
+            g_np.forced = 0;
+            np_canvas = 0;
+            STAGE("novec: %s has no game vectors -> netpool not armed (listed / auto-armed; a classic start holds no pool)",
+                  g_title_id);
+        }
         np_armed = g_np.on;
 #endif
-        int has_memo = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed)
+        (void)np_canvas;
+        int has_memo = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed &&
+                        !g_ladder_novec_boot)
                        ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line))
                        : 0;
-        if (has_memo) g_canvas_mode = 0;
+        if (has_memo || g_ladder_novec_boot) g_canvas_mode = 0;
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             if (g_pro_try) {
                 // Opt-in Pro trial: most conservative classic 2.36 path (0 early DM, deferred f120 separate group, 1 mid buffer, Quality 2x, watchdog armed)
@@ -9729,6 +9791,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             } else {
                 g_ladder_classic_boot = 1;
                 g_ladder_memo_boot = has_memo;
+                if (g_ladder_novec_boot) {
+                    STAGE("auto_canvas: %s has " LOG_DIR "/novec-%s.txt (no game vectors: %s) -> starting classic 2.36 "
+                          "from plugin_load", g_title_id, g_title_id, g_ladder_novec_why);
+                }
                 if (has_memo) {
                     STAGE("auto_canvas: %s has " LOG_DIR "/classic-%s.auto (%s) -> starting classic from plugin_load",
                           g_title_id, g_title_id, g_ladder_memo_line);
@@ -9737,7 +9803,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
-                  has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
+                  has_memo ? "memo classic-.auto from previous canvas failure"
+                           : g_ladder_novec_boot ? "novec-.txt: no game vectors in a canvas session of this version"
+                                                 : "the canvas does not fit its memory");
         g_late60_done = 0;
         g_late60_req = 0;
         g_late60_active = 0;
@@ -9797,6 +9865,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
+        // novec.h: the note "no game vectors" is written / deleted (IO thread) only by a canvas start on a base PS4 with
+        // the automatic ladder (not bench, not the Pro trial): the starts whose next start the note decides
+        gv_novec_arm(m == 8 && g_canvas_mode && g_is_neo <= 0 && g_auto_canvas && !g_bench_enabled && !g_pro_try);
         if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); }   // diagnostics / cam_cb / egomo
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
