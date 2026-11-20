@@ -1825,6 +1825,30 @@ static int post_mid_only(void)
     return g_mid_only;
 }
 
+// C236T (c236tier.h): the 2.36 passes as a canvas tier on frames without game vectors, flag /data/bb_probe/c236tier.
+// Its table flags are build_dcb_flow8's base_flags (the same expression; test_c236tier compares the text), and its
+// post-process is the generated-frame-only one of post_mid_only(): rcas8 on the mid, never on the game's B (the real
+// frame on screen), no overlay pass. build_dcb_flow8 itself is unchanged (it passes g_work and its own P as before).
+static uint32_t fg8_c236_flags(int pyr_warm, int force_repeat)
+{
+    return (g_opt_phase ? 1u : 0u) | (((g_fg_off && !g_bench_offscreen) || force_repeat) ? 2u : 0u) | (g_opt_marker ? 4u : 0u)
+                        | (g_opt_nocf ? 8u : 0u) | (g_opt_nofgk ? 16u : 0u) | (g_opt_noanc ? 32u : 0u)
+                        | (g_opt_notp ? 64u : 0u) | (g_opt_nomf ? 128u : 0u) | (g_opt_notex ? 256u : 0u)
+                        | (g_opt_notpg ? 512u : 0u) | (g_opt_sharp ? 1024u : 0u) | (g_opt_nostr ? 2048u : 0u)
+                        | (pyr_warm ? FG8_FLAG_PYR_WARM : 0u)
+                        | ((g_opt_fast || g_cfg.preset == 1) ? FG8_FLAG_FAST : 0u)
+                        | (cut_blocks8() << 16);
+}
+static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
+{
+    uint32_t con = 0u, fl = 0u;
+    if (!g_mem_tight || g_cfg.upscale > 0) calc_rcas_params(1u /*mid only*/, &con, &fl);
+    fl = rcas_static_flag(fl);
+    fl = rcas_precise_flag(fl);
+    fill_table8_ext(tb, g_gpu, slotb, con, fl, 0u, 0u);
+    return fl;
+}
+#define CV_C236 1
 #define CV_HAVE_G_LOG 1
 #define CV_CAMMV 1   // camnet: cam_mv paths compiled in (inert unless gv_cam_mv_on())
 #define CV_EGOMO 1   // egomo: colour + Z32F ego-motion paths compiled in (inert unless gv_egomo_on())
@@ -9837,6 +9861,22 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                   g_title_id, g_title_id, (unsigned)LATE60_GOOD_FG_FRAMES);
         } else if (g_late60_flag) {
             STAGE("late60: late canvas ladder enabled for %s (" LATE60_FILE ")", g_title_id);
+        }
+        g_cv_c236 = 0;
+        if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
+            // C236T (c236tier.h): the 2.36 tier inside the canvas, decided once here (raw kernel IO, as canvas_10bit);
+            // also for a start that goes to the canvas later. No file: nothing logged, nothing changes.
+            char ct[256] = {0};
+            int cfd = sceKernelOpen(CV_C236_FILE, 0, 0);
+            if (cfd >= 0) {
+                long cn = (long)sceKernelRead(cfd, ct, sizeof(ct) - 1u);
+                sceKernelClose(cfd);
+                if (cn < 0) cn = 0;
+                ct[cn] = 0;
+                g_cv_c236 = cv_c236_listed(ct, g_title_id) ? 1 : 0;
+                STAGE("c236tier: %s %s (file " CV_C236_FILE ")", g_title_id,
+                      g_cv_c236 ? "listed: canvas frames without game vectors run the classic 2.36 passes" : "not listed");
+            }
         }
         if (g_canvas_mode) {
             g_safe = 1;

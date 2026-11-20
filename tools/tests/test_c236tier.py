@@ -108,11 +108,11 @@ static uint32_t scen_frames = 0;
 static void stamp_and_harvest(uint32_t gpu_us, uint32_t slack_us, float reset)
 {
     volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
-    uint64_t base = sim_now;
-    for (unsigned i = 0; i <= cv_pend_count; i++) t[i] = base + (uint64_t)gpu_us * i / (cv_pend_count ? cv_pend_count : 1u);
-    t[cv_pend_wait] = base + gpu_us / 2u;
+    /* one monotone timeline (1 tick = 1 us): the passes share gpu_us, the wait before pass cv_pend_wait takes slack_us */
+    uint64_t base = sim_now, n = cv_pend_count ? cv_pend_count : 1u;
+    for (unsigned i = 0; i <= cv_pend_count; i++)
+        t[i] = base + (uint64_t)gpu_us * i / n + (i > cv_pend_wait ? slack_us : 0u);
     t[CV_COUNT + 1u] = t[cv_pend_wait] + slack_us;
-    t[cv_pend_count] = base + gpu_us + slack_us;
     if (cv_ego_pend) {
         volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
         es[0] = base; es[1] = base + 10u;
@@ -226,7 +226,7 @@ static int in_range(uint64_t a, const uint8_t *b, size_t n) { return a >= (uint6
 static uint64_t sh(uint32_t i) { return (uint64_t)(uintptr_t)g_gpu + g_sh8_off[i]; }
 
 /* the last built frame is a 2.36 frame: passes, tables, buffers */
-static void check_c236_frame(int expect_rcas, int expect_cold)
+static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
 {
     walk(dcb, last_n);
     uint64_t tbl = (uint64_t)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
@@ -257,7 +257,7 @@ static void check_c236_frame(int expect_rcas, int expect_cold)
         ASSERT(!in_range(a, g_work, CV_POOL_BYTES));
     }
     ASSERT(cv_c236_work == c236buf);
-    ASSERT(cv_pend_c236 == (expect_cold ? 2u : 1u) && cv_pend_order == 0 && cv_pend_count == CV_C236_N && cv_pend_wait == CV_C236_WAIT);
+    ASSERT(cv_pend_c236 == (expect_rep ? 2u : 1u) && cv_pend_order == 0 && cv_pend_count == CV_C236_N && cv_pend_wait == CV_C236_WAIT);
 }
 
 static void test_parser(void)
@@ -287,19 +287,20 @@ static void test_ownflow_tier(void)
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
     ASSERT(g_cv_c236 == 2 && cv_c236_work == c236buf && c236_allocs == allocs0 + 1);
     ASSERT(seen("C236: tier armed") && seen("0x190000") && seen("alloc_flex_gpu"));
+    printf("  log: %s", logbuf);
     {
         char want[64];
         snprintf(want, sizeof(want), "C236: seq %u: tier on", last_seq);
         ASSERT(seen(want));
     }
-    check_c236_frame(0, 0);
+    check_c236_frame(0, 0, 1);
     const uint32_t *tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
     ASSERT((tb[30] & 2u) && !(tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == 0u);   /* entry: repeat, cold pyramid */
     uint32_t par = tb[28];
     /* warm frames: the pyramid parity alternates, P = history */
     for (int i = 0; i < 6; i++) {
         ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
-        check_c236_frame(0, 0);
+        check_c236_frame(0, 0, 0);
         tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
         ASSERT(!(tb[30] & 2u) && (tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == (par ^ 1u));
         par = tb[28];
@@ -307,13 +308,23 @@ static void test_ownflow_tier(void)
     /* rcas8 on the mid when the post-process is on */
     st_rcas = 1u;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
-    check_c236_frame(1, 0);
+    check_c236_frame(1, 0, 0);
     st_rcas = 0u;
-    /* a hitch > 66.7 ms (the canvas frame is cold after it: P = B, repeat, cold pyramid) */
+    /* a period > 66.7 ms: the classic repeat guard (the mid is P = the history), the pyramid stays warm */
     ASSERT(run_one(70000u, 3000u, 6000u, 0.f) > 0u);
-    check_c236_frame(0, 1);
+    check_c236_frame(0, 0, 1);
     tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
-    ASSERT((tb[30] & 2u) && !(tb[30] & FG8_FLAG_PYR_WARM));
+    ASSERT((tb[30] & 2u) && (tb[30] & FG8_FLAG_PYR_WARM));
+    /* a cold canvas frame (no valid history): P = B, repeat, cold pyramid; the next one is warm again */
+    __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 1, 1);
+    tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
+    ASSERT((tb[30] & 2u) && !(tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == 0u);
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 0, 0);
+    tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
+    ASSERT(!(tb[30] & 2u) && (tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == 1u);
     /* the governor is not sampled on 2.36 frames: window and tier as before */
     ASSERT(cv_gov_tier == tier0 && cv_gov_hold == hold0 && cv_gov_pos == pos0);
     ASSERT(c236_allocs == allocs0 + 1);   /* once */
@@ -321,6 +332,11 @@ static void test_ownflow_tier(void)
     log_clear();
     for (int i = 0; i < 640; i++) run_one(33367u, 3000u, 6000u, 0.f);
     ASSERT(seen("C236 ms: pyr8 ") && seen(" retain_b ") && seen("canvas total"));
+    {
+        extern char *strchr(const char *, int);
+        const char *cl = strstr(logbuf, "C236 ms:"), *ce = strchr(cl, '\n');
+        printf("  log: %.*s\n", (int)(ce - cl), cl);
+    }
     {
         const char *pl = strstr(logbuf, "PASSES ms: mode full canvas ");
         ASSERT(pl);
@@ -369,7 +385,7 @@ static void test_vectors_and_switch(void)
         ASSERT(seen(want));
     }
     ASSERT(cv_pend_c236 == 2u || cv_pend_c236 == 1u);
-    for (int i = 0; i < 4; i++) { ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u); check_c236_frame(0, 0); }
+    for (int i = 0; i < 4; i++) { ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u); check_c236_frame(0, 0, 0); }
     /* vectors back: the vector order, one cold frame (the net / gather restart), logged */
     V.ok = 1;
     ASSERT(run_one(33367u, 5300u, 8000u, 0.f) > 0u);
@@ -442,7 +458,7 @@ def static_checks() -> None:
     assert m, "base_flags expression"
     base = re.sub(r"\s+", "", m.group(1))
     helper = fn_text(MAIN_C, "static uint32_t fg8_c236_flags(int pyr_warm, int force_repeat)")
-    m2 = re.search(r"return (.*?);\n", helper, re.S)
+    m2 = re.search(r"return (.*?);\s*$", helper, re.S)
     assert m2, "fg8_c236_flags return"
     assert re.sub(r"\s+", "", m2.group(1)) == base, "fg8_c236_flags differs from build_dcb_flow8's base_flags"
     c236 = (SRC / "c236tier.h").read_text(encoding="utf-8")

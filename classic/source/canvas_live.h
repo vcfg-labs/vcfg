@@ -69,6 +69,11 @@ static uint64_t cv_cam_ticks;
 static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: the pending camera frame was a shadow frame */   /* CAMNET-b: confirmed -> shadow drops (backoff), frozen-vector checks */
 #define CV_CAM_MAX_DROPS 5u                 /* the 5th drop turns cam_mv off for the session */
 #endif
+/* C236T (c236tier.h): the classic 2.36 passes as a canvas tier on frames without game vectors, behind the flag
+   /data/bb_probe/c236tier. main.c defines CV_C236 1; without the flag file nothing of it runs. */
+#ifndef CV_C236
+#define CV_C236 0
+#endif
 #ifndef CV_EGOMO
 #define CV_EGOMO 0
 #endif
@@ -1941,6 +1946,10 @@ static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t 
     return p;
 }
 
+#if CV_C236
+#include "c236tier.h"
+#endif
+
 static void canvas_harvest(void)
 {
     if (!cv_pending_seq || !cv_label || *cv_label != cv_pending_seq) return;
@@ -1950,6 +1959,10 @@ static void canvas_harvest(void)
     uint64_t before_gather = t[CV_COUNT + 1u];
     uint64_t fence = before_gather > t[cv_pend_wait] ? before_gather - t[cv_pend_wait] : 0;
     cv_fence_ticks += fence;
+#if CV_C236
+    if (cv_pend_c236) cv_c236_harvest(t, before_gather, fence);   /* its own pass list, not the net's passes */
+    else
+#endif
     for (uint32_t k = 0; k < cv_pend_count; ++k) {
         uint32_t i = cv_pend_order ? cv_pend_order[k] : k;
         uint64_t start = k == cv_pend_wait ? before_gather : t[k];
@@ -1991,8 +2004,15 @@ static void canvas_harvest(void)
 #endif
     cv_np_fresh(g_work + CV_O(RESET), 12u);
     float reason = *(volatile float *)(g_work + CV_O(RESET));
+#if CV_C236
+    if (cv_pend_c236) reason = cv_pend_c236 == 2u ? 1.f : 0.f;   /* the net did not run: its reset flag is from before */
+#endif
 #if CV_EDGE_HISTORY && defined(GV_HAS_NOTE_MOTION)
-    if (reason == 0.f && *((const volatile float *)(g_work + CV_O(RESET)) + 2) >= .02f)
+    if (reason == 0.f &&
+#if CV_C236
+        !cv_pend_c236 &&
+#endif
+        *((const volatile float *)(g_work + CV_O(RESET)) + 2) >= .02f)
         gv_mvfg_note_motion(cv_pending_dt);
 #endif
 #if CV_C2
@@ -2179,7 +2199,11 @@ static void canvas_harvest(void)
         cv_own_pend_active = 0u;
     }
 #endif
-    if (reason == 0.f && !cv_gov_pend_cold) {
+    if (reason == 0.f && !cv_gov_pend_cold
+#if CV_C236
+        && !cv_c236_gov_hold(1u, "the frame sample")   /* not sampled, no route change: the tier is kept */
+#endif
+        ) {
         uint32_t est_us = cv_pend_order == cv_mv_order ? 2000u : 5500u;
 #ifdef CV_OTABLE
         if (cv_pend_order == cv_lite_order) est_us = 2800u;
@@ -2225,6 +2249,10 @@ static void canvas_harvest(void)
     double scale = (double)cv_rate * cv_samples;
     double total = 0;
     for (uint32_t i = 0; i < CV_COUNT; ++i) total += (double)cv_pass_ticks[i] / scale;
+#if CV_C236
+    total += (double)cv_c236_win / scale;   /* the 2.36 frames of the window (their retain_b is in its column) */
+    cv_c236_win = 0;
+#endif
     __atomic_store_n(&cv_lp_canvas_us, (uint32_t)(total * 1000.0), __ATOMIC_RELAXED);
     double sg_ticks = (double)cv_pass_ticks[CV_WAIT_PASS];
 #ifdef CV_OTABLE
@@ -2333,6 +2361,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         return 0;
     }
     if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !canvas_setup()) return 0;
+#if CV_C236
+    if (g_cv_c236 == 1) cv_c236_setup();   /* once: the 2.36 work memory, or the flag is ignored */
+#endif
     if (cv_stop_why) {
         lg("CANVAS: running again after %u native frames (%s)\n", cv_stop_n, canvas_stop_name(cv_stop_why));
         cv_stop_why = 0;
@@ -2344,7 +2375,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
         /* one tier cheaper, by the same list of tiers as the late-frame rule (review: pc-lite stepped to LITE here) */
-        if (++cv_gov_busy >= 4u && cv_gov_cheaper(cv_gov_tier) != cv_gov_tier) {
+        if (++cv_gov_busy >= 4u && cv_gov_cheaper(cv_gov_tier) != cv_gov_tier
+#if CV_C236
+            && !cv_c236_gov_hold(2u, "4 gpu_busy_skips")
+#endif
+            ) {
             uint32_t prev = cv_gov_down(cv_gov_cheaper(cv_gov_tier), sceKernelGetProcessTime());
             lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u\n", prev, cv_gov_tier);
         }
@@ -2828,6 +2863,41 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
     }
 #endif
+#if CV_C236
+    /* the 2.36 tier: a frame without game vectors (no target, no cam_mv / egomo frame, no shadow check) and no c2 */
+    int c236 = 0, c236_cold = 0, c236_rep = 0;
+    uint32_t c236_par = 0u;
+    {
+        uint32_t vec = 0u, c2 = 0u;
+#if CV_MV_FG
+        vec = mvmode ? (shadow ? 2u : 1u) : 0u;
+#endif
+#if CV_C2
+        c2 = (uint32_t)c2mode;
+#endif
+        c236 = !vec && !c2 && cv_c236_frame_ok();
+        if (c236 != (int)cv_c236_prev && (c236 || g_cv_c236 == 2)) {   /* every switch, with its frame number */
+            if (c236) {
+                cv_c236_on_n++; cv_c236_held = 0u;
+                lg("C236: seq %u: tier on: no game vectors, the 2.36 passes build the middle frame instead of the own flow "
+                   "(first frame repeats P; budget governor stays on tier %u, not sampled)\n", seq, cv_gov_tier);
+            } else {
+                cv_c236_off_n++;
+                lg("C236: seq %u: tier off: %s (one real B: the net starts cold)\n", seq,
+                   vec == 1u ? "game vectors" : vec == 2u ? "unconfirmed game vectors (the shadow check needs the own flow)" :
+                   c2 ? "c2_nonvec" : "the tier is not allowed on this frame");
+            }
+        }
+        if (!c236 && cv_c236_prev) t[60] = t[61] = 1u;   /* back to the net / vectors: one real B, as leaving the vectors */
+        if (c236) {
+            c236_cold = t[61] != 0u;   /* no valid history: P = B */
+            c236_rep = c236_cold || !cv_c236_prev || dt_us > 66667u;   /* the classic repeat guard */
+#if CV_DEPTH_FG
+            if (zread) { cv_zn_read--; cv_zn_used -= zuse; zread = 0u; zuse = 0u; }   /* depth_near is not dispatched */
+#endif
+        }
+    }
+#endif
 #ifdef CV_OTABLE
     int own_active = g_cv_lite < 3
 #if CV_MV_FG
@@ -2835,6 +2905,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
 #if CV_C2
                      && !c2mode
+#endif
+#if CV_C236
+                     && !c236
 #endif
                      ;
     uint32_t own_tier = 0u;
@@ -3091,7 +3164,35 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_WIDE
     uint32_t wof = mvmode && cv_mv_wide ? cv_passw[0].of : 0xffffffffu;   /* gmv_splat -> gmv_splat_w */
 #endif
+#if CV_C236
+    if (c236) {   /* the 2.36 passes (their own table and code in g_gpu), then retain_b on the canvas table */
+        int32_t wst = 0;
+        uint32_t *q = cv_c236_emit(p, ts, B, history, mid, pitch, tile, dfmt, slot, seq, handle, mid_index, c236_cold,
+                                   c236_rep, &c236_par, &wst);
+        if (!q) {
+            lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)wst);
+            __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+            shot_on_build_abort(&shot_entered);
+#endif
+            return 0;
+        }
+        p = q;
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
+        SET_PASS(cv_pass[CV_RETAIN_PASS].offset, cv_pass[CV_RETAIN_PASS].r1, cv_pass[CV_RETAIN_PASS].r2);
+        *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_RETAIN_PASS].gx; *p++ = cv_pass[CV_RETAIN_PASS].gy; *p++ = 1; *p++ = 1;
+        PASS_BARRIER();
+        p = canvas_stamp(p, ts + CV_C236_N * 8u, 1, 0);
+        order = NULL; count = CV_C236_N; wait = CV_C236_WAIT;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+        shot_fi.out_pass = "c236 warp8";
+#endif
+    }
+    for (uint32_t k = 0; !c236 && k < count; ++k) {
+#else
     for (uint32_t k = 0; k < count; ++k) {
+#endif
         uint32_t i = order ? order[k] : k;
         if (k == wait) {
             int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);
@@ -3163,6 +3264,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     cv_pending_dt = dt_us;
     cv_gov_pend_cold = t[61];
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
+#if CV_C236
+    cv_pend_c236 = c236 ? (c236_rep ? 2u : 1u) : 0u;
+    if (c236) { cv_c236_pseq = seq; cv_c236_par = c236_par; }
+    cv_c236_prev = (uint32_t)c236;
+#endif
 #ifdef CV_OTABLE
     cv_own_pend_active = (uint32_t)own_active;
     cv_own_pend_tier = own_tier;
