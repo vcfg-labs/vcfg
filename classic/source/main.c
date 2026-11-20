@@ -3288,7 +3288,7 @@ static int np_scan_refused_write(int32_t rc)   // 1: the global marker
     return glob;
 }
 
-// C236T2: the 2.36 tier's work (0x190000) as a sixth block of the pool, right after the five canvas groups (64 KB grid
+// C236T2: the 2.36 tier's work (CV_C236_WORK_BYTES, 0x198000 with c236fix's W16 + tr8 / warp8t) as a sixth block of the pool, right after the five canvas groups (64 KB grid
 // by absolute address, as they are), when the tier is on and a pool layout without a pool scanout is taken. It is the
 // start of the tail the io thread gives the motion pairs / cam_cb (np_scan_claim: that tail then starts after it).
 // No room, or the tail already given: FlexibleMemory at the canvas set-up (cv_c236_alloc), as without a pool.
@@ -5028,6 +5028,8 @@ static void *io_thread(void *arg)
         if (g_canvas_mode && g_inject_on == 8 && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 && g_safe_active &&
             g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE))
             canvas_c236_setup("the canvas pool came back (io thread)");
+        // c236fix: the live A/B toggle of the tier's arbiter (/data/bb_probe/c236tr), every 2 s
+        if (g_canvas_mode && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) != 0) cv_c236_tr_io();
 #endif
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();

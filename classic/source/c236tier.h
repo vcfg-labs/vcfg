@@ -12,7 +12,7 @@
    WaitFlipDone(mid) | phase8 warp8 [rcas8, the mid only, as post_mid_only()] writing the canvas scanout (mid), then the
    canvas's own retain_b (B -> history) and, with a game depth target, depth_near (the plausibility check of the depth
    goes on). Same shader code as the classic path (g_sh8_off, loaded in every mode by gpu_init), same dispatch sizes.
-     work: its own 0x190000 bytes (W8_END 0x18C000), taken at the canvas set-up (cv_c236_alloc: main.c
+     work: its own 0x198000 bytes (W8_END 0x18C000, then W16 and the tr8 / warp8t code), taken at the canvas set-up (cv_c236_alloc: main.c
            safe_try_activate after the activation, the frame-120 thread; again from the io thread after the canvas pool
            came back from a hibernation), never on the submit path: the netpool block (main.c canvas_np_c236, right
            after the five canvas groups) when the pool layout has one, else FlexibleMemory (alloc_flex_gpu). Given back
@@ -34,19 +34,33 @@
            CHEAP to OFF only where OFF is a tier (60 fps, cv_gov_cheaper); cv_gov_dearer probes CHEAP back up to it.
      motion: gv_mvfg_note_motion is fed from the 2.36 frame statistics phase8 copies to the slot (dominant motion of
            gm8, foreground blocks of fgs8), as the own flow feeds it from cut_pause's luminance distance.
+   c236fix (trp, E:/ngfg/port/scan/C236FIX_REPORT.md): the static arbiter of the 2.36 merge is replaced IN THE TIER ONLY by
+     endpoint transport conservation x a layer prior. tr8 (between mf8 and the wait, 128 x 1 groups, one thread per 16-px
+     F block) writes W16 (120x68 float, CV_C236_W16 in the work, V# +0x160 of the 2.36 table); warp8t (warp8 with
+     ws = max(W16 * sat((0.264 - es) / 0.12), w_hud) instead of its es < 0.006 test and w_fgk veto) builds the mid. Both
+     shaders are copied into the tier's work at the set-up (CV_C236_TR8_AT, CV_C236_W8T_AT; g_gpu has no room left), so
+     the classic path, its shaders and build_dcb_flow8 are untouched. Live toggle /data/bb_probe/c236tr, re-read by the
+     io thread every 2 s (cv_c236_tr_io): absent / anything else = trp on; "0" / "off" as the first word = the old 2.36
+     warp8 of g_gpu, no tr8. The stamp layout is the same either way (tr8's stamp is empty when off).
    Leaving the tier: to game vectors / c2 one real B (t[60] = t[61] = 1) as before; to the own flow (the governor's CHEAP,
    a shadow check of unconfirmed vectors or egomo) warm: the history is B of the last 2.36 frame, the net's encode of A
    and zero_evidence4 are refreshed in place (cv_own_enc_stale / cv_own_zev_stale -> t[62]), so the shadow judges. */
 #define CV_C236_FILE "/data/bb_probe/c236tier"
-#define CV_C236_WORK_BYTES 0x190000u
-#define CV_C236_N 11u        /* stamps after: pyr8 me3 me2 gm8 fgs8 me1 mf8 phase8 warp8 rcas8 retain_b [+ depth_near] */
-#define CV_C236_WAIT 7u      /* WaitFlipDone(mid) before the 8th (phase8) */
+#define CV_C236_WORK_BYTES 0x198000u
+#define CV_C236_W16 W8_END       /* 120x68 float: tr8's arbiter map, read by warp8t (32,640 bytes) */
+#define CV_C236_TR8_AT 0x194000u /* tr8 code (256-byte aligned, after W16) */
+#define CV_C236_W8T_AT (CV_C236_TR8_AT + ((TR8_NWORDS * 4u + 0xFFu) & ~0xFFu))   /* warp8t code */
+#define CV_C236_TR_FILE "/data/bb_probe/c236tr"
+#define CV_C236_N 12u        /* stamps after: pyr8 me3 me2 gm8 fgs8 me1 mf8 tr8 phase8 warp8 rcas8 retain_b [+ depth_near] */
+#define CV_C236_WAIT 8u      /* WaitFlipDone(mid) before the 9th (phase8) */
 #define CV_C236_LOG_US 20000000ull
 #define CV_C236_CLEAR_AT W8_V3                  /* the field history cleared on a tier entry: V3 + anchors, V2, F A/B, misc */
 #define CV_C236_CLEAR_BYTES (W8_S2 - W8_V3)
 #define CV_C236_MOVE_FG 8u   /* foreground L2 blocks (of 60x34) that count as motion for gv_mvfg_note_motion (GUESS) */
 #define CV_C236_KEEP_MAX 8u  /* a shadow-check excursion of at most this many frames keeps the 2.36 pyramid current */
 _Static_assert(W8_END <= CV_C236_WORK_BYTES, "2.36 work layout fits its block");
+_Static_assert(CV_C236_W16 + 120u * 68u * 4u <= CV_C236_TR8_AT && !(CV_C236_TR8_AT & 0xFFu), "W16 before the tier code");
+_Static_assert(CV_C236_W8T_AT + WARP8T_NWORDS * 4u <= CV_C236_WORK_BYTES, "tr8 + warp8t fit the tier's work");
 _Static_assert(W8_V3 < W8_V2 && W8_V2 < W8_FA && W8_FA < W8_FB && W8_FB < W8_MISC && W8_MISC < W8_S2, "2.36 field history is one range");
 _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the wait stamp is CV_COUNT + 1)");
 
@@ -67,6 +81,11 @@ static uint32_t cv_pend_c236;  /* the pending canvas frame: 0 another route, 1 a
 static uint32_t cv_c236_keep, cv_pend_c236x, cv_c236_exc_n;
 static uint64_t cv_c236_ticks[CV_C236_N], cv_c236_fence, cv_c236_dcb, cv_c236_win, cv_c236_log_t;
 static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears, cv_c236_moving_n;
+
+/* c236fix: 1 = trp (tr8 + warp8t), 0 = the old 2.36 warp8; written by the io thread (cv_c236_tr_io), read per frame */
+static volatile uint32_t cv_c236_tr = 1u;
+static uint32_t cv_c236_tr_logged = 0xFFFFFFFFu;
+static uint64_t cv_c236_tr_t;
 
 static int cv_c236_tok(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '*'; }
 static int cv_c236_word(const char *s, uint32_t n, const char *w)
@@ -96,6 +115,41 @@ static int __attribute__((unused)) cv_c236_on(const char *text, const char *titl
         s = e;
     }
     return !list;   /* a list without this title: off; an empty file or other words: the default */
+}
+
+/* /data/bb_probe/c236tr's text (NULL: no file) -> trp on: "0" / "off" as the first word = off, anything else = on */
+static int __attribute__((unused)) cv_c236_tr_on(const char *text)
+{
+    if (!text) return 1;
+    const char *s = text;
+    while (*s && !cv_c236_tok(*s)) s++;
+    const char *e = s;
+    while (*e && cv_c236_tok(*e)) e++;
+    uint32_t n = (uint32_t)(e - s);
+    return !((n == 1u && s[0] == '0') || cv_c236_word(s, n, "off"));
+}
+
+/* io thread, every 2 s (no restart needed): the live A/B toggle of the arbiter, one line per change */
+static void __attribute__((unused)) cv_c236_tr_io(void)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    if (cv_c236_tr_t && now - cv_c236_tr_t < 2000000u) return;
+    cv_c236_tr_t = now;
+    char w[16] = {0};
+    int file = 0;
+    FILE *f = fopen(CV_C236_TR_FILE, "r");
+    if (f) {
+        file = 1;
+        if (!fgets(w, sizeof(w), f)) w[0] = 0;
+        fclose(f);
+    }
+    uint32_t on = cv_c236_tr_on(file ? w : NULL) ? 1u : 0u;
+    __atomic_store_n(&cv_c236_tr, on, __ATOMIC_RELEASE);
+    if (on != cv_c236_tr_logged) {
+        lg("C236: arbiter %s (%s): %s\n", on ? "trp" : "off", file ? "from " CV_C236_TR_FILE : "default, no " CV_C236_TR_FILE,
+           on ? "tr8 + warp8t (endpoint transport x layer prior)" : "the old 2.36 warp8 (es < 0.006, w_fgk veto)");
+        cv_c236_tr_logged = on;
+    }
 }
 
 /* the canvas set-up (not the submit path): the 2.36 work memory, or the tier off for the session with one line.
@@ -131,16 +185,21 @@ static int cv_c236_alloc(const char *when)
         lg("C236: tier off (%s): no FlexibleMemory for the 2.36 work (0x%x bytes)\n", when, CV_C236_WORK_BYTES);
         return 0;
     }
+    /* c236fix: the tier-only shaders into the work (after W8_END + W16; the field-history clear never reaches them) */
+    memcpy(w + CV_C236_TR8_AT, tr8_code, TR8_NWORDS * 4u);
+    memcpy(w + CV_C236_W8T_AT, warp8t_code, WARP8T_NWORDS * 4u);
+    CV_SFENCE();
     cv_c236_work = w;
     cv_c236_flex = flex;
     cv_c236_prev = 0u;
     __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
     lg("C236: tier armed for %s (%s): work %p 0x%x bytes %s, P = the canvas history %010llx (%s), pool %s; frames "
-       "without game vectors run the 2.36 passes on the governor's top tier\n", g_title_id, when, (void *)w,
+       "without game vectors run the 2.36 passes on the governor's top tier; tr8 + warp8t (trp) in the work at +0x%x / +0x%x\n",
+       g_title_id, when, (void *)w,
        CV_C236_WORK_BYTES, flex ? "FlexibleMemory (alloc_flex_gpu, own pointer, not the net's scratch)" : "in the netpool",
        (unsigned long long)cv_addr(CV_HISTORY_OFFSET),
        (g_cv_np & CV_NP_HISTORY) ? "netpool" : g_cv_hist ? "its own DirectMemory block" : g_cv_lite ? "lite pool" : "canvas pool",
-       canvas_mode_name());
+       canvas_mode_name(), CV_C236_TR8_AT, (unsigned)CV_C236_W8T_AT);
     return 1;
 }
 
@@ -211,6 +270,9 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     uint64_t P = cold ? B : history;
     uint32_t flags = fg8_c236_flags(warm, repeat);
     fill_table8_wh(tb, P, B, mid, 1920u, 1080u, pitch, tile, r, mid_index & 0x7FFFu, flags, cv_c236_work, g_mon, stats);
+    uint32_t trp = __atomic_load_n(&cv_c236_tr, __ATOMIC_ACQUIRE);
+    uint64_t wk = (uint64_t)(uintptr_t)cv_c236_work;
+    make_v(tb + 88, wk + CV_C236_W16, 120u * 68u * 4u);   /* +0x160 V#W16: tr8 writes, warp8t reads (c236fix) */
     /* the history has its own T# (1920 pitch, linear); all three with the data format read once by the caller */
     canvas_scene_texture(tb + 0, P, 1920u, 1080u, cold ? pitch : 1920u, cold ? tile : 8u, dfmt);
     canvas_scene_texture(tb + 8, B, 1920u, 1080u, pitch, tile, dfmt);
@@ -228,6 +290,9 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     }
 #define C236_DISPATCH(x, y) do { *p++ = PKT3(0x15, 4, 1); *p++ = (x); *p++ = (y); *p++ = 1; *p++ = 1; } while (0)
 #define C236_STAMP(k) do { p = canvas_stamp(p, ts + ((k) + 1u) * 8u, 1, 0); } while (0)
+#define C236_SET_ABS(a, r1, r2) do { uint64_t pg_ = (a); \
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(pg_ >> 8); *p++ = (uint32_t)(pg_ >> 40); \
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = (r1); *p++ = (r2); } while (0)
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;   /* inv scalar cache */
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tbl; *p++ = (uint32_t)(tbl >> 32);
     SET_PASS(g_sh8_off[0], PYR8_RSRC1, PYR8_RSRC2);   C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(0u);
@@ -237,15 +302,20 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     SET_PASS(g_sh8_off[8], FGS8_RSRC1, FGS8_RSRC2);   C236_DISPATCH(32, 1);        PASS_BARRIER(); C236_STAMP(4u);
     SET_PASS(g_sh8_off[3], ME1_RSRC1, ME1_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(5u);
     SET_PASS(g_sh8_off[9], MF8_RSRC1, MF8_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(6u);
+    if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); }   /* W16 */
+    C236_STAMP(7u);
     int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);   /* the mid is off screen before it is written */
     if (status != 0) { *wait_status = status; return NULL; }
     p += 7;
     p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
     if (flags & 1u) { *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; }
-    SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1);       PASS_BARRIER(); C236_STAMP(7u);
-    SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2); C236_DISPATCH(D.wx, D.wy);   PASS_BARRIER(); C236_STAMP(8u);
+    SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1);       PASS_BARRIER(); C236_STAMP(8u);
+    if (trp) C236_SET_ABS(wk + CV_C236_W8T_AT, WARP8T_RSRC1, WARP8T_RSRC2);   /* warp8t: the arbiter's merge */
+    else SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2);
+    C236_DISPATCH(D.wx, D.wy);   PASS_BARRIER(); C236_STAMP(9u);
     if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
-    C236_STAMP(9u);
+    C236_STAMP(10u);
+#undef C236_SET_ABS
 #undef C236_STAMP
 #undef C236_DISPATCH
     *par_out = r;
@@ -300,11 +370,12 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     if (!cv_rate || now < cv_c236_log_t + CV_C236_LOG_US) return;
     double s = 1.0 / ((double)cv_rate * cv_c236_n);
     const uint64_t *k = cv_c236_ticks;
-    double pyr = s * k[0], mot = s * (k[1] + k[2] + k[3] + k[4] + k[5] + k[6]), wp = s * (k[7] + k[8] + k[9]);
-    lg("C236 ms: pyr8 %.3f me3 %.3f me2 %.3f gm8+fgs8 %.3f me1 %.3f mf8 %.3f fence %.3f phase8 %.3f warp8 %.3f rcas8 %.3f "
-       "retain_b %.3f | pyramid %.2f + motion %.2f + warp/post %.2f = %.2f ms, canvas total %.2f ms (frames %u, repeats %u, "
-       "switches on %u off %u, clears %u, moving %u, excursions %u, governor tier %u, %u s)\n", s * k[0], s * k[1], s * k[2],
-       s * (k[3] + k[4]), s * k[5], s * k[6], s * cv_c236_fence, s * k[7], s * k[8], s * k[9], s * k[10], pyr, mot, wp,
+    double pyr = s * k[0], mot = s * (k[1] + k[2] + k[3] + k[4] + k[5] + k[6] + k[7]), wp = s * (k[8] + k[9] + k[10]);
+    lg("C236 ms: pyr8 %.3f me3 %.3f me2 %.3f gm8+fgs8 %.3f me1 %.3f mf8 %.3f tr8 %.3f fence %.3f phase8 %.3f %s %.3f "
+       "rcas8 %.3f retain_b %.3f | pyramid %.2f + motion %.2f + warp/post %.2f = %.2f ms, canvas total %.2f ms (frames %u, "
+       "repeats %u, switches on %u off %u, clears %u, moving %u, excursions %u, governor tier %u, %u s)\n", s * k[0], s * k[1],
+       s * k[2], s * (k[3] + k[4]), s * k[5], s * k[6], s * k[7], s * cv_c236_fence, s * k[8],
+       __atomic_load_n(&cv_c236_tr, __ATOMIC_RELAXED) ? "warp8t" : "warp8", s * k[9], s * k[10], s * k[11], pyr, mot, wp,
        pyr + mot + wp, s * cv_c236_dcb, cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears,
        cv_c236_moving_n, cv_c236_exc_n, cv_gov_tier, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
     memset(cv_c236_ticks, 0, sizeof(cv_c236_ticks));
