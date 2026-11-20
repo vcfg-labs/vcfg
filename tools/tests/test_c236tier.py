@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""C236T step 1: the classic 2.36 frame generation as a flag-gated canvas tier (classic/source/c236tier.h).
+"""C236T2: the classic 2.36 frame generation as the default canvas tier for frames without game vectors
+(classic/source/c236tier.h), on by default on a base PS4, /data/bb_probe/c236tier overrides it.
 
-Flag /data/bb_probe/c236tier (list of CUSA ids or "all", read once by plugin_load). Compiles the real canvas_live.h
-(canvas_build + canvas_harvest + the governor) with the real c236tier.h, the real fill_table8_wh of fg8_table.h and the
-gv.c slices of test_keepvec / test_gpu_governor, and checks:
-  1. flag absent = unchanged: the same session (own flow, trusted game vectors, vectors lost and back) gives the same
+Compiles the real canvas_live.h (canvas_build + canvas_harvest + the governor) with the real c236tier.h, the real
+fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_governor, and checks:
+  1. override off = unchanged: the same session (own flow, trusted game vectors, vectors lost and back) gives the same
      canvas DCB words, canvas table bytes and log in a build without the tier (CV_C236 0) and in a build with it and
-     the flag off (g_cv_c236 0); the 2.36 table area of the slot page stays untouched.
-  2. flag + no game vectors: the 2.36 tier is chosen; its passes pyr8 me3 me2 gm8 fgs8 me1 mf8 | WaitFlipDone(mid) |
-     phase8 warp8 [rcas8] read the 2.36 table in the slot page, then retain_b on the canvas table; every work V# of the
-     table lies in the tier's own 0x190000 bytes (alloc_flex_gpu, once), never in g_work (the net's pool scratch); P is
-     the canvas history (B on a cold frame), C = B, the output = the canvas scanout (mid); the first frame repeats P
-     (flags bit 1), the next ones are warm (FG8_FLAG_PYR_WARM, parity alternating); the governor is not sampled and its
-     tier is kept also through gpu_busy_skips of a 2.36 frame (control: the own flow steps down there); one set-up line
-     and a 'C236 ms:' line every 20 s; the canvas total of the PASSES line counts the 2.36 frames.
-  3. flag + trusted game vectors: the vector order, never the tier; vectors lost mid-session -> the tier at once,
-     vectors back -> the vector order with one cold frame; every switch is logged with its frame number.
-  4. allocation failure: the flag is ignored with one log line, the own flow runs, no second try.
-  5. the flag parser: "all" / "1" / "*" / the listed CUSA; absent, empty, "0" first, another title -> off.
-  6. static: build_dcb_flow8 (the classic emitter) is byte-identical to 59459d3 and still passes g_work and its own P;
-     fg8_c236_flags is the same expression as its base_flags; c236tier.h never names g_work; main.c builds the tier
-     (CV_C236 1 before canvas_live.h) and plugin_load reads the flag with raw kernel IO.
+     the tier off (g_cv_c236 0); the 2.36 table area of the slot page stays untouched.
+  2. override parser cv_c236_on: no file / empty / "all" / "1" / "*" / "on" / the listed CUSA -> on; "0" / "off"
+     first, a CUSA list without the title -> off.
+  3. memory (cv_c236_alloc / cv_c236_release): taken at the canvas set-up, never by canvas_build; the netpool block
+     when canvas_np_c236 placed one (no FlexibleMemory then), else FlexibleMemory; nothing for the ring, pc-lite or
+     canvas_720 (tier off); given back by canvas_forget_pool / canvas_close (FlexibleMemory unmapped, state 3) and
+     taken again; a failure turns the tier off with one line.
+  4. the tier on an own-flow title: its passes pyr8 me3 me2 gm8 fgs8 me1 mf8 | WaitFlipDone(mid) | phase8 warp8 [rcas8]
+     read the 2.36 table in the slot page, then retain_b and depth_near on the canvas table; every work V# lies in the
+     tier's block, never in g_work; P = the history (B when cold); the first frame repeats P, the next are warm with
+     alternating parity; every tier entry (first frame, cold frame) clears the field history (V3 .. misc) by a DMA fill
+     before pyr8, warm frames do not; depth_near keeps the depth plausibility check going (cv_zok_seq advances);
+     gv_mvfg_note_motion is fed from the 2.36 statistics (dominant motion / foreground blocks) on non-repeat frames.
+  5. governor: 2.36 frames are sampled (route 0); its ladder there is 2.36 (FULL) -> CHEAP -> (OFF at 60 fps), never
+     LITE; route 1 and the tier off keep FULL -> LITE -> CHEAP; a late window on the tier is measured first (one window
+     without FG): our cost -> own-flow CHEAP (judged), the game's own load -> the tier stays; a probe from CHEAP goes
+     back to the tier; 4 gpu_busy_skips on the tier -> CHEAP.
+  6. egomo: an unconfirmed egomo check slice between 2.36 frames is warm (no copy-B: t[60] = t[61] = 0, t[62] refreshes
+     encode + zero_evidence), so its samples are judged; the next frame is the tier again.
+  7. vector title: the vector order while trusted, never the tier; vectors lost -> the tier at once; vectors back ->
+     the vector order with one cold frame; every switch logged with its frame number.
+  8. canvas_np_c236 (main.c, with the real netpool / poolbig cores): the block right after the five groups on the
+     64 KB grid, the pool tail for the motion pairs starts after it; no room or a tail already given -> none.
+  9. static: build_dcb_flow8 byte-identical to 59459d3; fg8_c236_flags = its base_flags; c236tier.h never names g_work;
+     the novec mechanism is gone (novec.h, gv.c writer, plugin_load start, test_novec.py), the version-upgrade unlink of
+     novec-<CUSA>.txt stays; plugin_load: no file = on; the work is taken in safe_try_activate / the io thread, never in
+     canvas_build_locked; cut_blocks8 is read at the set-up.
 """
 from __future__ import annotations
 
@@ -104,6 +116,7 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
 }
 static uint64_t scen_h = 0xcbf29ce484222325ull;
 static uint32_t scen_frames = 0;
+static uint32_t st_gmx = 0u, st_fg = 0u;   /* phase8's statistics of the next harvested 2.36 frame */
 
 static void stamp_and_harvest(uint32_t gpu_us, uint32_t slack_us, float reset)
 {
@@ -123,6 +136,12 @@ static void stamp_and_harvest(uint32_t gpu_us, uint32_t slack_us, float reset)
         st[512 + 4 * j + 1] = 0.10f;
     }
     *(float *)(g_work + CV_RESET_OFFSET) = reset;
+#if C236_ON
+    if (cv_pend_c236) {   /* phase8 copies the frame statistics to the slot (the GPU does it on the console) */
+        volatile uint32_t *sv = (volatile uint32_t *)(g_gpu + SLOT0 + cv_pending_slot * SLOT_SZ + STATS_OFF);
+        sv[0] = 12u; sv[1] = st_gmx; sv[2] = 0u; sv[3] = st_fg;
+    }
+#endif
     *cv_label = cv_pending_seq;
     canvas_harvest();
 }
@@ -202,12 +221,13 @@ static void scenario(void)
 /* ---- PM4 walk of the last canvas DCB ---- */
 typedef struct { uint64_t code, table; uint32_t gx, gy, wait; } Disp;
 static Disp dl[64];
-static uint32_t dn = 0;
+static uint32_t dn = 0, dma_n = 0, dma_ctl = 0, dma_bytes = 0, dma_first = 0;
+static uint64_t dma_dst = 0;
 static void walk(const uint32_t *p, uint32_t words)
 {
     uint64_t code = 0, table = 0;
     uint32_t k = 0;
-    dn = 0;
+    dn = 0; dma_n = 0; dma_ctl = dma_bytes = 0; dma_dst = 0; dma_first = 0;
     while (k < words) {
         uint32_t hdr = p[k];
         ASSERT((hdr >> 30) == 3u);
@@ -216,6 +236,12 @@ static void walk(const uint32_t *p, uint32_t words)
         if (op == 0x76u && p[k + 1] == 0x240u) table = (uint64_t)p[k + 2] | ((uint64_t)p[k + 3] << 32);
         if (op == 0x15u) { ASSERT(dn < 64u); dl[dn].code = code; dl[dn].table = table; dl[dn].gx = p[k + 1]; dl[dn].gy = p[k + 2]; dl[dn].wait = 0; dn++; }
         if (op == 0x10u && cnt == 6u) { ASSERT(dn < 64u); memset(&dl[dn], 0, sizeof(dl[dn])); dl[dn].wait = 1; dn++; }
+        if (op == 0x50u) {   /* DMA_DATA: the tier's clear */
+            ASSERT(cnt == 6u);
+            if (!dma_n) dma_first = dn;
+            dma_n++; dma_ctl = p[k + 1]; dma_dst = (uint64_t)p[k + 4] | ((uint64_t)(p[k + 5] & 0xFFFFu) << 32);
+            dma_bytes = p[k + 6] & 0x1FFFFFu;
+        }
         k += 1u + cnt;
     }
     ASSERT(k == words);
@@ -225,15 +251,19 @@ static uint64_t v_addr(const uint32_t *v) { return (uint64_t)v[0] | ((uint64_t)(
 static int in_range(uint64_t a, const uint8_t *b, size_t n) { return a >= (uint64_t)(uintptr_t)b && a < (uint64_t)(uintptr_t)b + n; }
 static uint64_t sh(uint32_t i) { return (uint64_t)(uintptr_t)g_gpu + g_sh8_off[i]; }
 
-/* the last built frame is a 2.36 frame: passes, tables, buffers */
-static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
+/* the last built frame is a 2.36 frame: passes, tables, buffers; fresh: a tier entry (the field history cleared) */
+static uint32_t last_z = 0u;
+static uint32_t zpass(void) { uint32_t i = 0; while (i < CV_COUNT && strcmp(cv_pass[i].name, "depth_near")) i++; return i; }
+static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep, int expect_fresh)
 {
     walk(dcb, last_n);
     uint64_t tbl = (uint64_t)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
     uint64_t ctab = (uint64_t)(uintptr_t)(cv_ctl + last_slot * CV_SLOT_BYTES);
     static const uint32_t idx[9] = { 0u, 1u, 2u, 7u, 8u, 3u, 9u, 4u, 5u };
     static const uint32_t gx[9] = { 30u, 30u, 15u, 1u, 32u, 30u, 30u, 1u, 240u }, gy[9] = { 68u, 17u, 34u, 1u, 1u, 68u, 68u, 1u, 135u };
-    uint32_t want = 9u + 1u + (expect_rcas ? 1u : 0u) + 1u;   /* + the wait, [+ rcas8], + retain_b */
+    uint32_t z = (dn && zpass() < CV_COUNT && dl[dn - 1u].code == cv_addr(CV_CODE_OFFSET) + cv_pass[zpass()].offset) ? 1u : 0u;
+    last_z = z;
+    uint32_t want = 9u + 1u + (expect_rcas ? 1u : 0u) + 1u + z;   /* + the wait, [+ rcas8], + retain_b [+ depth_near] */
     if (dn != want) printf("dispatches %u, want %u\n", dn, want);
     ASSERT(dn == want);
     for (uint32_t j = 0, d = 0; j < 9u; j++, d++) {
@@ -241,9 +271,21 @@ static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
         ASSERT(!dl[d].wait && dl[d].code == sh(idx[j]) && dl[d].table == tbl && dl[d].gx == gx[j] && dl[d].gy == gy[j]);
     }
     if (expect_rcas) ASSERT(dl[10].code == sh(14u) && dl[10].table == tbl && dl[10].gx == 240u && dl[10].gy == 135u);
-    Disp *rb = &dl[dn - 1u];
+    Disp *rb = &dl[dn - 1u - z];
     ASSERT(rb->code == cv_addr(CV_CODE_OFFSET) + cv_pass[CV_RETAIN_PASS].offset && rb->table == ctab);
     ASSERT(rb->gx == cv_pass[CV_RETAIN_PASS].gx && rb->gy == cv_pass[CV_RETAIN_PASS].gy);
+    if (z) {   /* depth_near after retain_b, on the canvas table: the depth check goes on (review canvas_live.h:2896) */
+        Disp *zd = &dl[dn - 1u];
+        ASSERT(zpass() < CV_COUNT && zd->code == cv_addr(CV_CODE_OFFSET) + cv_pass[zpass()].offset && zd->table == ctab);
+    }
+    /* a tier entry clears V3 + anchors, V2, F A/B, misc of the tier's work before pyr8 (review c236tier.h:130) */
+    if (expect_fresh) {
+        ASSERT(dma_n == 1u && dma_first == 0u && dma_ctl == 0xC0000000u);
+        ASSERT(dma_dst == (uint64_t)(uintptr_t)c236buf + W8_V3 && dma_bytes == W8_S2 - W8_V3);
+        ASSERT(W8_V3 + 2048u >= W8_V3 && W8_FA >= W8_V3 && W8_FB + 120u * 68u * 8u <= W8_S2 && W8_MISC < W8_S2);
+    } else {
+        ASSERT(dma_n == 0u);
+    }
     const uint32_t *tb = (const uint32_t *)(uintptr_t)tbl;
     /* P = the canvas history (B when cold), C = B, out = the scanout */
     ASSERT(t_addr(tb + 0) == (expect_cold ? B_ADDR : cv_addr(CV_HISTORY_OFFSET)));
@@ -253,26 +295,86 @@ static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
     static const uint32_t vofs[14] = { 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 80, 84, 96 };
     for (uint32_t i = 0; i < 14u; i++) {
         uint64_t a = v_addr(tb + vofs[i]);
-        ASSERT(in_range(a, c236buf, 0x190000u));
+        ASSERT(in_range(a, cv_c236_work, 0x190000u));
         ASSERT(!in_range(a, g_work, CV_POOL_BYTES));
     }
     ASSERT(cv_c236_work == c236buf);
     ASSERT(cv_pend_c236 == (expect_rep ? 2u : 1u) && cv_pend_order == 0 && cv_pend_count == CV_C236_N && cv_pend_wait == CV_C236_WAIT);
 }
+static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
+{
+    check_c236_frame_f(expect_rcas, expect_cold, expect_rep, expect_cold);
+}
 
 static void test_parser(void)
 {
-    ASSERT(!cv_c236_listed(0, "CUSA08519"));
-    ASSERT(!cv_c236_listed("", "CUSA08519"));
-    ASSERT(cv_c236_listed("all", "CUSA08519"));
-    ASSERT(cv_c236_listed("all\n", "CUSA00207"));
-    ASSERT(cv_c236_listed("1", "CUSA08519") && cv_c236_listed("*", "CUSA08519"));
-    ASSERT(cv_c236_listed("CUSA08519", "CUSA08519"));
-    ASSERT(cv_c236_listed("CUSA00207, CUSA08519\r\n", "CUSA08519"));
-    ASSERT(!cv_c236_listed("CUSA00207", "CUSA08519"));
-    ASSERT(!cv_c236_listed("0 CUSA08519", "CUSA08519"));
-    ASSERT(!cv_c236_listed("CUSA085190", "CUSA08519"));
-    printf("C236 parser: ok\n");
+    ASSERT(cv_c236_on(0, "CUSA08519"));                 /* no file: on (the default) */
+    ASSERT(cv_c236_on("", "CUSA08519"));
+    ASSERT(cv_c236_on("\r\n", "CUSA08519"));
+    ASSERT(cv_c236_on("all", "CUSA08519"));
+    ASSERT(cv_c236_on("all\n", "CUSA00207"));
+    ASSERT(cv_c236_on("1", "CUSA08519") && cv_c236_on("*", "CUSA08519") && cv_c236_on("on", "CUSA08519"));
+    ASSERT(cv_c236_on("CUSA08519", "CUSA08519"));
+    ASSERT(cv_c236_on("CUSA00207, CUSA08519\r\n", "CUSA08519"));
+    ASSERT(!cv_c236_on("CUSA00207", "CUSA08519"));      /* a list without the title */
+    ASSERT(!cv_c236_on("0", "CUSA08519") && !cv_c236_on("0\n", "CUSA08519") && !cv_c236_on("0 CUSA08519", "CUSA08519"));
+    ASSERT(!cv_c236_on("off", "CUSA08519") && !cv_c236_on("OFF\n", "CUSA08519") && !cv_c236_on("Off", "CUSA00207"));
+    ASSERT(!cv_c236_on("CUSA085190", "CUSA08519") == 0);   /* not a CUSA id: no list, the default */
+    printf("C236 override: no file / empty / all / on / listed -> on; 0 / off / a list without the title -> off: ok\n");
+}
+
+/* cv_c236_alloc / cv_c236_release: the canvas set-up, never canvas_build */
+static void test_memory(void)
+{
+    int a0 = c236_allocs;
+    /* a layout the tier cannot run: nothing taken, the tier off for the session */
+    static const int lites[3] = { 2, 3, 4 };
+    for (int i = 0; i < 4; i++) {
+        g_cv_c236 = 1; cv_c236_work = 0; cv_c236_pool = 0;
+        if (i < 3) { g_cv_lite = lites[i]; g_cv_720 = 0; } else { g_cv_lite = 0; g_cv_720 = 1; }
+        log_clear();
+        ASSERT(cv_c236_alloc("test") == 0 && g_cv_c236 == 0 && !cv_c236_work && c236_allocs == a0);
+        ASSERT(seen("C236: tier off (test): the canvas layout"));
+    }
+    g_cv_lite = 0; g_cv_720 = 0;
+    /* FlexibleMemory failure: the tier off with one line */
+    g_cv_c236 = 1; c236_fail = 1; log_clear();
+    ASSERT(cv_c236_alloc("test") == 0 && g_cv_c236 == 0 && c236_allocs == a0 + 1 && seen("C236: tier off (test): no FlexibleMemory"));
+    c236_fail = 0;
+    /* FlexibleMemory free under the margin: nothing asked */
+    g_cv_c236 = 1; flex_avail = 0x190000u + (8u << 20); log_clear();
+    ASSERT(cv_c236_alloc("test") == 0 && g_cv_c236 == 0 && c236_allocs == a0 + 1 && seen("16 MB kept for the game"));
+    flex_avail = 64u << 20;
+    /* the netpool block: no FlexibleMemory */
+    g_cv_c236 = 1; cv_c236_pool = (uint64_t)(uintptr_t)c236buf; log_clear();
+    ASSERT(cv_c236_alloc("test") == 1 && g_cv_c236 == 2 && cv_c236_work == c236buf && !cv_c236_flex && c236_allocs == a0 + 1);
+    ASSERT(seen("in the netpool"));
+    int f0 = c236_frees;
+    canvas_forget_pool();   /* the pool block stays the pool's: nothing unmapped, the tier wanted again */
+    ASSERT(!cv_c236_work && g_cv_c236 == 3 && c236_frees == f0);
+    ASSERT(cv_c236_alloc("again") == 1 && cv_c236_work == c236buf && g_cv_c236 == 2 && c236_allocs == a0 + 1);
+    cv_c236_pool = 0;
+    canvas_forget_pool();
+    /* FlexibleMemory: taken at the set-up, unmapped by canvas_forget_pool, taken again by the io thread's call */
+    log_clear();
+    ASSERT(cv_c236_alloc("the canvas set-up") == 1 && g_cv_c236 == 2 && cv_c236_flex && c236_allocs == a0 + 2);
+    ASSERT(seen("C236: tier armed") && seen("FlexibleMemory"));
+    canvas_forget_pool();
+    ASSERT(!cv_c236_work && g_cv_c236 == 3 && c236_frees == f0 + 1 && seen("given back with the canvas pool"));
+    ASSERT(cv_c236_alloc("io thread") == 1 && g_cv_c236 == 2 && c236_allocs == a0 + 3);
+    ASSERT(cv_c236_alloc("twice") == 1 && c236_allocs == a0 + 3);   /* never twice */
+    /* canvas_build never takes memory: a whole session of tier frames */
+    arm_ownflow();
+    for (int i = 0; i < 20; i++) ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u && cv_pend_c236);
+    ASSERT(c236_allocs == a0 + 3);
+    /* canvas_close gives it back too (canvas_forget_pool) */
+    canvas_close();
+    ASSERT(!cv_c236_work && g_cv_c236 == 3 && c236_frees == f0 + 2);
+    ASSERT(cv_c236_alloc("again") == 1);
+    canvas_forget_pool();
+    g_cv_c236 = 0;
+    printf("C236 memory: netpool block or FlexibleMemory at the set-up, none for ring / pc-lite / 720, given back by "
+           "canvas_forget_pool / canvas_close, taken again: ok\n");
 }
 
 static void test_ownflow_tier(void)
@@ -281,21 +383,25 @@ static void test_ownflow_tier(void)
     for (int i = 0; i < 5; i++) run_one(33367u, 5500u, 6000u, 0.f);
     ASSERT(cv_pend_order == NULL && cv_pend_c236 == 0u);
     log_clear();
+    canvas_forget_pool();
     g_cv_c236 = 1;
-    uint32_t tier0 = cv_gov_tier, hold0 = cv_gov_hold, pos0 = cv_gov_pos, allocs0 = c236_allocs;
-    /* first frame: set-up (one line), the tier on, a repeat of P (the previous real frame: the history) */
+    ASSERT(cv_c236_alloc("the canvas set-up") == 1);
+    ASSERT(g_cv_c236 == 2 && cv_c236_work == c236buf && seen("C236: tier armed") && seen("0x190000") && seen("alloc_flex_gpu"));
+    uint32_t tier0 = cv_gov_tier, allocs0 = c236_allocs, n0 = cv_gov_n;
+    /* first frame: the tier on, a repeat of P (the previous real frame: the history), the field history cleared */
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
-    ASSERT(g_cv_c236 == 2 && cv_c236_work == c236buf && c236_allocs == allocs0 + 1);
-    ASSERT(seen("C236: tier armed") && seen("0x190000") && seen("alloc_flex_gpu"));
+    ASSERT(c236_allocs == allocs0);
     printf("  log: %s", logbuf);
     {
         char want[64];
         snprintf(want, sizeof(want), "C236: seq %u: tier on", last_seq);
         ASSERT(seen(want));
     }
-    check_c236_frame(0, 0, 1);
+    check_c236_frame_f(0, 1, 1, 1);   /* the first frame after the set-up: cold (P = B), repeat, cleared */
+    ASSERT(last_z == 1u);   /* the depth target stays read on tier frames: depth_near after retain_b */
     const uint32_t *tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
     ASSERT((tb[30] & 2u) && !(tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == 0u);   /* entry: repeat, cold pyramid */
+    uint32_t zs0 = cv_zok_seq;
     uint32_t par = tb[28];
     /* warm frames: the pyramid parity alternates, P = history */
     for (int i = 0; i < 6; i++) {
@@ -305,6 +411,27 @@ static void test_ownflow_tier(void)
         ASSERT(!(tb[30] & 2u) && (tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == (par ^ 1u));
         par = tb[28];
     }
+    /* the depth plausibility check advanced on tier frames (depth_near ran, harvest judged it) */
+    ASSERT(cv_zok_seq != zs0 && cv_zok_seq == last_seq);
+    /* gv_mvfg_note_motion from the 2.36 statistics: dominant motion or 8+ foreground blocks; nothing on a still frame */
+    {
+        uint64_t m0 = g_mvw_mov_us;
+        st_gmx = 0u; st_fg = 0u;
+        ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u && cv_pend_c236 == 1u);
+        ASSERT(g_mvw_mov_us == m0);
+        st_gmx = 1u;
+        ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+        ASSERT(g_mvw_mov_us == m0 + 33367u);
+        st_gmx = 0u; st_fg = 8u;
+        ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+        ASSERT(g_mvw_mov_us == m0 + 2u * 33367u);
+        st_fg = 7u;
+        ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+        ASSERT(g_mvw_mov_us == m0 + 2u * 33367u);
+        st_gmx = 1u; st_fg = 0u;
+    }
+    tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
+    par = tb[28];
     /* rcas8 on the mid when the post-process is on */
     st_rcas = 1u;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
@@ -325,9 +452,9 @@ static void test_ownflow_tier(void)
     check_c236_frame(0, 0, 0);
     tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
     ASSERT(!(tb[30] & 2u) && (tb[30] & FG8_FLAG_PYR_WARM) && tb[28] == 1u);
-    /* the governor is not sampled on 2.36 frames: window and tier as before */
-    ASSERT(cv_gov_tier == tier0 && cv_gov_hold == hold0 && cv_gov_pos == pos0);
-    ASSERT(c236_allocs == allocs0 + 1);   /* once */
+    /* the governor samples 2.36 frames (route 0) and keeps the tier while on time */
+    ASSERT(cv_gov_tier == tier0 && tier0 == CV_GOV_FULL && cv_gov_route_id == 0u && (cv_gov_n > n0 || cv_gov_n == CV_GOV_WIN));
+    ASSERT(c236_allocs == allocs0);   /* canvas_build never takes memory */
     /* 20 s of frames: the 'C236 ms:' line, PASSES counts the 2.36 frames in its canvas total */
     log_clear();
     for (int i = 0; i < 640; i++) run_one(33367u, 3000u, 6000u, 0.f);
@@ -344,26 +471,119 @@ static void test_ownflow_tier(void)
         extern int sscanf(const char *, const char *, ...);
         ASSERT(sscanf(pl, "PASSES ms: mode full canvas %f", &c) == 1 && c > 2.5f && c < 3.5f);
     }
-    ASSERT(cv_gov_tier == tier0 && cv_gov_hold == hold0);
-    /* gpu_busy_skips of a 2.36 frame: the tier is kept and it is logged */
+    ASSERT(cv_gov_tier == tier0 && cv_gov_n == CV_GOV_WIN);
+    ASSERT(g_mvw_mov_us > 600u * 33367u);   /* moving frames counted */
+    /* gpu_busy_skips of a 2.36 frame: our cost, one tier cheaper = the own-flow CHEAP tier (never LITE) */
     log_clear();
     ASSERT(build_only(33367u) > 0u && cv_pend_c236);
     for (int i = 0; i < 6; i++) ASSERT(build_only(33367u) == 0u);
-    ASSERT(cv_gov_tier == tier0 && seen("C236: budget governor holds tier"));
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && seen("4 gpu_busy_skips: tier 0 -> 2"));
     stamp_and_harvest(3000u, 6000u, 0.f);
-    printf("C236 own-flow title: tier on, own work, warm parity, governor held: ok\n");
+    ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u && cv_pend_c236 == 0u && cv_pend_order == cv_cheap_order);
+    {
+        char want[64];
+        snprintf(want, sizeof(want), "C236: seq %u: tier off: the budget governor", last_seq);
+        ASSERT(seen(want));
+    }
+    printf("C236 own-flow title: tier on, own work, warm parity, entry clears, depth check, motion, governor sampled, "
+           "busy skips -> CHEAP: ok\n");
 
-    /* control: the same busy skips on the own flow step the governor down (unchanged rule) */
+    /* control: the tier off (override "0"): the own-flow ladder FULL -> LITE as before */
     g_cv_c236 = 0;
+    cv_gov_reset();
     for (int i = 0; i < 3; i++) run_one(33367u, 5500u, 6000u, 0.f);
-    ASSERT(cv_pend_c236 == 0u && cv_pend_order == NULL);
-    uint32_t t1 = cv_gov_tier;
+    ASSERT(cv_pend_c236 == 0u && cv_pend_order == NULL && cv_gov_tier == CV_GOV_FULL);
     ASSERT(build_only(33367u) > 0u);
     for (int i = 0; i < 6; i++) build_only(33367u);
-    ASSERT(cv_gov_tier != t1);
+    ASSERT(cv_gov_tier == CV_GOV_LITE);
     stamp_and_harvest(5500u, 6000u, 0.f);
-    printf("C236 control: own-flow busy skips still step the governor: ok\n");
+    printf("C236 control: tier off, own-flow busy skips step FULL -> LITE as before: ok\n");
     g_cv_c236 = 2;
+    cv_gov_reset();
+}
+
+/* the ladder of the frames without game vectors, measured before any step */
+static void test_governor(void)
+{
+    arm_ownflow();   /* the tier on: tier frames from here */
+    ASSERT(g_cv_c236 == 2 && cv_pend_c236 && cv_gov_route_id == 0u);
+    ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_CHEAP && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_CHEAP);
+    ASSERT(cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_FULL && cv_gov_dearer(CV_GOV_LITE) == CV_GOV_FULL);
+    ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_CHEAP);   /* a 30 fps game: never off */
+    cv_gov_is60 = 1u; ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_CHEAP); cv_gov_is60 = 0u;
+    cv_gov_route_id = 1u;   /* game vectors: FULL -> LITE -> CHEAP as before */
+    ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
+    cv_gov_route_id = 0u;
+    g_cv_c236 = 0;   /* the tier off: as before */
+    ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
+    g_cv_c236 = 2;
+    /* our cost: late with the tier, on time without it -> measured, then CHEAP judged by its own window */
+    uint32_t seen_t = 0u, own_lite = 0u, meas = 0u;
+    log_clear();
+    for (int i = 0; i < 400 && !(cv_gov_tier == CV_GOV_CHEAP && !cv_gov_trial); i++) {
+        int off = cv_gov_tier == CV_GOV_OFF;
+        uint32_t dt = (cv_gov_tier < CV_GOV_CHEAP) ? 50050u : 33367u;   /* the tier costs the game its period */
+        if (off) meas = 1u;
+        run_one(dt, 3000u, 1000u, 0.f);
+        seen_t |= 1u << cv_gov_tier;
+        if (last_n && cv_pend_order == cv_lite_order) own_lite++;
+    }
+    printf("  governor log:\n%s", logbuf);
+    ASSERT(meas && seen("one window without FG to measure") && seen("measured tier 0"));
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && !(seen_t & (1u << CV_GOV_LITE)) && !own_lite);
+    for (int i = 0; i < 30; i++) {
+        ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u && cv_pend_c236 == 0u && cv_pend_order == cv_cheap_order);
+        ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    }
+    /* a probe up after 15 s on time: back to the tier (not LITE) */
+    log_clear();
+    for (int i = 0; i < 1200 && !cv_pend_c236; i++) {
+        run_one(33367u, cv_gov_tier < CV_GOV_CHEAP ? 3000u : 1500u, 6000u, 0.f);
+        ASSERT(cv_gov_tier != CV_GOV_LITE);
+    }
+    ASSERT(cv_pend_c236 && seen("probe tier 2 -> 0") && seen("tier on"));
+    printf("C236 governor: late on the tier -> measured -> our cost -> CHEAP (judged, never LITE), probe -> the tier: ok\n");
+    /* the game's own load: late with and without -> the tier stays */
+    arm_ownflow();
+    log_clear();
+    seen_t = 0u; meas = 0u;
+    for (int i = 0; i < 200; i++) {
+        if (cv_gov_tier == CV_GOV_OFF) meas = 1u;
+        run_one(50050u, 3000u, 1000u, 0.f);
+        seen_t |= 1u << cv_gov_tier;
+    }
+    ASSERT(meas && seen("the game's own load") && cv_gov_tier == CV_GOV_FULL && !(seen_t & (1u << CV_GOV_LITE)));
+    ASSERT(run_one(50050u, 3000u, 1000u, 0.f) > 0u && cv_pend_c236);
+    printf("C236 governor: the game's own load measured -> the tier stays: ok\n");
+    cv_gov_reset();
+}
+
+/* an unconfirmed egomo check slice between 2.36 frames: warm, judged (review canvas_live.h:2891) */
+static void test_egomo(void)
+{
+    ego_on = 1;
+    arm_ownflow();
+    uint32_t sh = 0u, entries = 0u, warm = 0u, cold = 0u, back = 0u, prev_ego = 0u;
+    uint32_t sub0 = ego_submits;
+    for (int i = 0; i < 128; i++) {
+        uint32_t was = cv_c236_prev;
+        ASSERT(build_only(33367u) > 0u);
+        const uint32_t *pg = (const uint32_t *)(cv_ctl + last_slot * CV_SLOT_BYTES);
+        uint32_t ego = !cv_pend_c236 && cv_ego_spend;
+        if (ego) {   /* an egomo shadow slice */
+            sh++;
+            if (pg[60] || pg[61]) cold++;
+            if (was) { entries++; if (!pg[60] && !pg[61] && (pg[62] & 3u) == 3u) warm++; }
+        }
+        if (prev_ego && cv_pend_c236) back++;
+        prev_ego = ego;
+        stamp_and_harvest(3000u, 6000u, 0.f);
+    }
+    printf("C236 egomo: %u check slices (%u right after a tier frame, %u of them warm, %u cold slices), %u back to the "
+           "tier, samples submitted %u\n", sh, entries, warm, cold, back, ego_submits - sub0);
+    ASSERT(sh >= 8u && entries >= 2u && warm == entries && cold == 0u && back >= 2u && ego_submits - sub0 >= sh);
+    ego_on = 0;
+    printf("C236 egomo: check slices between tier frames are warm (no copy-B), their samples judged: ok\n");
 }
 
 static void test_vectors_and_switch(void)
@@ -385,6 +605,8 @@ static void test_vectors_and_switch(void)
         ASSERT(seen(want));
     }
     ASSERT(cv_pend_c236 == 2u || cv_pend_c236 == 1u);
+    walk(dcb, last_n);
+    ASSERT(dma_n == 1u);   /* the entry clears the field history */
     for (int i = 0; i < 4; i++) { ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u); check_c236_frame(0, 0, 0); }
     /* vectors back: the vector order, one cold frame (the net / gather restart), logged */
     V.ok = 1;
@@ -399,22 +621,6 @@ static void test_vectors_and_switch(void)
     printf("C236 vector title: vector order kept, clean switches both ways: ok\n");
 }
 
-static void test_alloc_failure(void)
-{
-    g_cv_c236 = 1;
-    cv_c236_work = 0;
-    c236_fail = 1;
-    arm_ownflow();   /* the first frame of it sets the tier up: refused */
-    ASSERT(g_cv_c236 == 0 && cv_c236_work == 0 && c236_allocs == 1);
-    ASSERT(seen("C236: c236tier flag ignored"));
-    for (int i = 0; i < 10; i++) {
-        ASSERT(run_one(33367u, 5500u, 6000u, 0.f) > 0u);
-        ASSERT(cv_pend_c236 == 0u && cv_pend_order == NULL);
-    }
-    ASSERT(c236_allocs == 1);
-    c236_fail = 0;
-    printf("C236 allocation failure: flag ignored, own flow: ok\n");
-}
 #endif
 
 int main(int argc, char **argv)
@@ -436,8 +642,10 @@ int main(int argc, char **argv)
     }
 #if C236_ON
     test_parser();
-    test_alloc_failure();
+    test_memory();
     test_ownflow_tier();
+    test_governor();
+    test_egomo();
     test_vectors_and_switch();
     printf("test_c236tier: all checks passed\n");
 #endif
@@ -468,10 +676,48 @@ def static_checks() -> None:
     assert "fill_table8_wh(" in code and "cv_c236_work" in code
     i_def, i_inc = MAIN_C.find("#define CV_C236 1"), MAIN_C.find('#include "canvas_live.h"')
     assert 0 <= i_def < i_inc, "main.c: CV_C236 1 before canvas_live.h"
-    assert "sceKernelOpen(CV_C236_FILE" in MAIN_C and "cv_c236_listed(" in MAIN_C, "plugin_load reads the flag"
     live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     assert "#ifndef CV_C236\n#define CV_C236 0" in live
-    print("C236 static: build_dcb_flow8 byte-identical to 59459d3 (g_work, own P), flags expression shared: ok")
+    # plugin_load: no override file = on (cv_c236_on(NULL)), base PS4 only, the memory never there
+    pl = MAIN_C[MAIN_C.find("s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load("):]
+    blk = pl[pl.find("g_cv_c236 = 0;"):pl.find("if (g_canvas_mode) {", pl.find("g_cv_c236 = 0;"))]
+    assert "if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {" in blk and "sceKernelOpen(CV_C236_FILE, 0, 0)" in blk
+    assert "g_cv_c236 = cv_c236_on(cfd >= 0 ? ct : NULL, g_title_id) ? 1 : 0;" in blk, "no file: on"
+    assert "alloc" not in re.sub(r"//[^\n]*", "", blk), "plugin_load takes no tier memory"
+    # the work is taken at the canvas set-up (safe_try_activate, the io thread), never by canvas_build_locked
+    build_fn = live[live.find("static uint32_t canvas_build_locked("):]
+    build_fn = build_fn[:build_fn.find("\n}\n")]
+    for bad in ("cv_c236_alloc", "alloc_flex_gpu", "cv_c236_setup", "cut_blocks8"):
+        assert bad not in build_fn, f"canvas_build_locked calls {bad}"
+    emit = fn_text(code, "static uint32_t *cv_c236_emit(")
+    assert "alloc" not in emit and "lg(" not in emit and "STAGE" not in emit, "no allocation / log on the submit path"
+    act = MAIN_C[MAIN_C.find("static void safe_try_activate(uint32_t handle)"):MAIN_C.find("static uint64_t g_pace_next")]
+    assert act.count('canvas_c236_setup("the canvas set-up at frame 120")') == 1
+    assert act.rfind("canvas_c236_setup(") > act.rfind('STAGE("safe mode activated'), "after the activation"
+    setup = fn_text(MAIN_C, "static void canvas_c236_setup(const char *when)")
+    assert "(void)cut_blocks8();" in setup and "cv_c236_alloc(when);" in setup, "cut_blocks8 read at the set-up"
+    io = MAIN_C[MAIN_C.find("static void *io_thread(void *arg)"):]
+    io = io[:io.find("\n}\n")]
+    assert 'canvas_c236_setup("the canvas pool came back (io thread)")' in io and "== 3" in io
+    forget = fn_text(live, "static void canvas_forget_pool(void)")
+    assert 'cv_c236_release("canvas_forget_pool");' in forget
+    assert "canvas_forget_pool();" in fn_text(live, "static void canvas_close(void)")
+    choose = MAIN_C[MAIN_C.find("static int canvas_np_choose(size_t one)"):MAIN_C.find("// Once per launch, after the activation")]
+    assert "if (form != NP_FIT_SCAN) canvas_np_c236(pl, va, size);" in choose
+    # novec removed: the note, its writer / deleter, the plugin_load classic start, the refused marker, its test
+    assert not (SRC / "novec.h").exists() and not (HERE / "test_novec.py").exists(), "novec.h / test_novec.py removed"
+    gv_c = (SRC / "gv.c").read_text(encoding="utf-8")
+    gv_h = (SRC / "gv.h").read_text(encoding="utf-8")
+    assert "novec" not in gv_c and "novec" not in gv_h, "gv.c / gv.h: no novec writer"
+    nv = [ln.strip() for ln in MAIN_C.splitlines() if "novec" in ln]
+    assert len(nv) == 2 and nv[1] == 'snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);', nv
+    upg = fn_text(MAIN_C, "static void check_title_version_upgrade(void)")
+    i = upg.find('LOG_DIR "/novec-%s.txt"')
+    assert i > 0 and upg[i:].split("\n")[1].strip() == "sceKernelUnlink(p);", "a stale note is deleted on a new version"
+    for gone in ("g_ladder_novec_boot", "g_novec_drop_req", "novec_note_read", "novec_note_drop", "gv_novec_arm", "novec.h"):
+        assert gone not in MAIN_C, gone
+    print("C236 static: build_dcb_flow8 byte-identical to 59459d3 (g_work, own P), flags expression shared; default on, "
+          "memory at the set-up only, released with the pool; novec gone, its stale note unlinked on a new version: ok")
 
 
 def build(on: int) -> pathlib.Path:
@@ -479,6 +725,10 @@ def build(on: int) -> pathlib.Path:
     h = KV.HARNESS
     for a, b in (("static _Alignas(256) uint8_t work[CV_POOL_BYTES], gpu[GPU_SZ], ctl[0x20000];",
                   "static uint8_t *work, *gpu, *ctl;"),
+                 ("static void free_dm_block(void **p, long *a, size_t *b, const char *tag) { (void)tag; *p = 0; *a = 0; *b = 0; }",
+                  "static int c236_frees = 0;\nstatic void free_dm_block(void **p, long *a, size_t *b, const char *tag)\n"
+                  "{ if (tag && tag[0] == '2' && tag[1] == '.' && *p && *a == -1L && *b == 0x190000u) c236_frees++; "
+                  "*p = 0; *a = 0; *b = 0; }"),
                  ("static uint8_t *g_gpu = gpu, *g_work = work;", "static uint8_t *g_gpu, *g_work;"),
                  ("static void *g_pre_work = work;", "static void *g_pre_work;"),
                  ("return n == sizeof(ctl) ? ctl : 0;", "return n == 0x20000u ? ctl : 0;")):
@@ -487,6 +737,10 @@ def build(on: int) -> pathlib.Path:
     tm = KV.TEST_MAIN[:KV.TEST_MAIN.index("int main(void)")].replace(
         "return CV_POOL_BYTES;", "return g_cv_lite == 3 ? CV_PCL_POOL_HY : CV_POOL_BYTES;")
     gov = GOV.C_TEST
+    old_sub = "void gv_egomo_submit_samples(const void *s, uint32_t q) { (void)s; (void)q; }"
+    assert old_sub in gov
+    gov = gov.replace(old_sub, "static uint32_t ego_submits = 0;\n"
+                      "void gv_egomo_submit_samples(const void *s, uint32_t q) { (void)s; (void)q; ego_submits++; }")
     old_alloc = "static void *alloc_flex_gpu(size_t bytes, size_t align) { (void)bytes; (void)align; return egoflex; }"
     assert old_alloc in gov
     gov = gov.replace(old_alloc, C236_PRE.replace("@FG8_SLICE@", fg8_slice()) +
@@ -511,6 +765,90 @@ def build(on: int) -> pathlib.Path:
     return bc_path
 
 
+NP_C236 = r"""
+static int g_cv_c236 = 1;
+static uint64_t cv_c236_pool = 0;
+#define CV_C236 1
+#define CV_C236_WORK_BYTES 0x190000u
+static int np_lines = 0;
+static void np_logf(const char *fmt, ...) { (void)fmt; np_lines++; }
+@NP_C236_FN@
+#define MB 0x100000ull
+static const uint64_t GRP[NP_NG] = { CV_WEIGHT_OFFSET, CV_HISTORY_OFFSET - CV_WEIGHT_OFFSET, CV_CODE_OFFSET - CV_HISTORY_OFFSET,
+                                     CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, CV_POOL_BYTES - CV_DEPTH_A_OFFSET };
+int main(void)
+{
+    static const uint64_t vas[4] = { 0x20ba18000ull, 0x200000000ull, 0x2014b4000ull, 0x203ff8000ull };
+    for (int v = 0; v < 4; v++) {
+        NpPlan p;
+        np_plan_at(&p, vas[v], 32 * MB, GRP);
+        ASSERT(p.mask == NP_ALL);
+        g_np_tail_st = 0; g_np_scan_end = 0; cv_c236_pool = 0;
+        canvas_np_c236(&p, vas[v], 32 * MB);
+        uint64_t at = cv_c236_pool - vas[v];
+        printf("NPC236 va 0x%llx used 0x%llx -> work at +0x%llx (va 0x%llx), tail from 0x%llx\n", (unsigned long long)vas[v],
+               (unsigned long long)p.used, (unsigned long long)at, (unsigned long long)cv_c236_pool,
+               (unsigned long long)np_tail_from(p.used));
+        ASSERT(cv_c236_pool && !(cv_c236_pool & 0xFFFFull) && at >= p.used && at - p.used < 0x10000u);
+        for (int g = 0; g < NP_NG; g++) ASSERT(p.off[g] + p.bytes[g] <= at);   /* after every canvas group */
+        ASSERT(at + CV_C236_WORK_BYTES <= 32 * MB);
+        /* the motion pairs' tail starts after it (np_tail_from of the io thread) */
+        uint64_t tva = 0, tsz = 0, from = np_tail_from(p.used);
+        ASSERT(from == at + CV_C236_WORK_BYTES && pp_pool_tail(vas[v], 32 * MB, from, &tva, &tsz));
+        ASSERT(tva >= cv_c236_pool + CV_C236_WORK_BYTES && tva + tsz == vas[v] + 32 * MB);
+    }
+    {   /* no room after the groups: none (FlexibleMemory at the set-up), the tail untouched */
+        NpPlan p;
+        np_plan_at(&p, 0x200000000ull, 25 * MB, GRP);
+        ASSERT(p.mask == NP_ALL);
+        g_np_tail_st = 0; g_np_scan_end = 0; cv_c236_pool = 0;
+        canvas_np_c236(&p, 0x200000000ull, 25 * MB);
+        ASSERT(!cv_c236_pool && g_np_tail_st == 0 && np_tail_from(p.used) == p.used);
+    }
+    {   /* the tail already given to the motion pairs: none */
+        NpPlan p;
+        np_plan_at(&p, 0x200000000ull, 32 * MB, GRP);
+        g_np_tail_st = 0; g_np_scan_end = 0; cv_c236_pool = 0;
+        ASSERT(np_tail_from(p.used) == p.used);
+        canvas_np_c236(&p, 0x200000000ull, 32 * MB);
+        ASSERT(!cv_c236_pool);
+    }
+    {   /* the tier off: nothing claimed */
+        NpPlan p;
+        np_plan_at(&p, 0x200000000ull, 32 * MB, GRP);
+        g_np_tail_st = 0; g_np_scan_end = 0; cv_c236_pool = 0; g_cv_c236 = 0;
+        canvas_np_c236(&p, 0x200000000ull, 32 * MB);
+        ASSERT(!cv_c236_pool && g_np_tail_st == 0);
+    }
+    printf(g_fail ? "C236 netpool block: FAILED\n" : "C236 netpool block: right after the five groups, the tail after it: ok\n");
+    return g_fail;
+}
+"""
+
+
+def np_c236_check() -> None:
+    import test_netpool as tn  # noqa: E402
+    fn = "static void canvas_np_c236(const NpPlan *pl, uint64_t va, uint64_t size)"
+    assert fn in MAIN_C, "main.c: canvas_np_c236"
+    body = fn + MAIN_C.split(fn, 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+    pp = (SRC / "profile_pairs.c").read_text(encoding="utf-8")
+    pp_tail = "static " + tn.between(pp, "int pp_pool_tail(", "\n}\n") + "\n}\n"
+    core = tn.between(tn.NP_H, "/* netpool core */", "/* end netpool core */")
+    core += tn.between(MAIN_C, "/* poolbig core */", "/* end poolbig core */")
+    src = (tn.PRELUDE + tn.PH_SHADER_H.replace("#pragma once", "") + tn.PH_CORE + tn.CV_DEFS + pp_tail + core +
+           NP_C236.replace("@NP_C236_FN@", body))
+    OUT.mkdir(parents=True, exist_ok=True)
+    c_path, bc_path = OUT / "np_c236.c", OUT / "np_c236.bc"
+    c_path.write_text(src, encoding="utf-8")
+    subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-fno-builtin", "-emit-llvm",
+                    "-c", str(c_path), "-o", str(bc_path)], check=True)
+    r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc_path)], capture_output=True, text=True)
+    print(r.stdout, end="")
+    if r.returncode != 0:
+        print(r.stderr[-3000:])
+        raise SystemExit("test_c236tier: np_c236 exit %d" % r.returncode)
+
+
 def fg8_slice() -> str:
     return DESC[DESC.index("// work memory layout of mode 8"):DESC.index("#undef WA") + len("#undef WA")] + "\n"
 
@@ -526,12 +864,13 @@ def run(bc: pathlib.Path, args: list[str]) -> str:
 
 def main() -> None:
     static_checks()
+    np_c236_check()
     off, on = build(0), build(1)
     s0, s1 = run(off, ["scenario"]).strip(), run(on, ["scenario"]).strip()
     print("without the tier:", s0)
-    print("tier, flag off:  ", s1)
-    assert s0.startswith("SCENARIO frames ") and s0 == s1, "flag absent must be byte-for-byte today's behaviour"
-    print("C236 flag absent: identical DCBs, canvas tables and log: ok")
+    print("tier, override off:", s1)
+    assert s0.startswith("SCENARIO frames ") and s0 == s1, "override off must be byte-for-byte the own-flow tiers"
+    print("C236 override off: identical DCBs, canvas tables and log: ok")
     print(run(on, []), end="")
 
 
