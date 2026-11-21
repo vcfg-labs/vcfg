@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 37 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8)."""
-        self.assertEqual(len(self.ll_files), 37, "Expected all 37 .ll shader files in classic/shaders/ (camnet + egomo + c236fix)")
+        """Scan all 38 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8)."""
+        self.assertEqual(len(self.ll_files), 38, "Expected all 38 .ll shader files in classic/shaders/ (camnet + egomo + c236fix)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -718,12 +718,12 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 37, f"Expected 37 shaders in shaders.h (camnet + egomo + c236fix), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 38, f"Expected 38 shaders in shaders.h (camnet + egomo + c236fix), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",
             "warp8", "warp8g", "rcas8", "gv8", "gvc8", "gvz8", "ui8", "osd8",
-            "pcopy8", "dump8", "tr8", "warp8t", "ext8", "xc8",
+            "pcopy8", "dump8", "tr8", "warp8t", "ext8", "xc8", "pm8",
         }
 
         for name in sorted(rsrc1_map.keys()):
