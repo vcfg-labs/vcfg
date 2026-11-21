@@ -29,6 +29,10 @@ fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_gov
      the vector order with one cold frame; every switch logged with its frame number.
   8. canvas_np_c236 (main.c, with the real netpool / poolbig cores): the block right after the five groups on the
      64 KB grid, the pool tail for the motion pairs starts after it; no room or a tail already given -> none.
+ 11. c236fix phase 5 (EXTSEL): /data/bb_probe/c236tr absent (or anything but "trp" / "0" / "off") = trp + extsel: ext8
+     (120 x 68 groups, the field re-selection, result staged in FT) and xc8 (128 x 1, FT -> F cur) between mf8 and tr8,
+     both from the tier's work; "trp" = tr8 + warp8t only (ff88c46); "0" / "off" = the old 2.36; 13 stamps, the wait
+     before the 10th; the work 0x19C000 holds tr8, warp8t, ext8, xc8 after W16.
  10. c236fix (trp): with the arbiter on (/data/bb_probe/c236tr absent / anything but "0" / "off", re-read every 2 s by
      the io thread) the tier runs tr8 (120 x 68 groups, one per F block, code in the tier's work) between mf8 and the wait and warp8t
      (the work's copy) instead of warp8, V#W16 (+0x160) in the work; off: the 2.36 passes as before (warp8 of g_gpu, no
@@ -63,7 +67,7 @@ import test_gpu_governor as GOV  # noqa: E402
 FLOW8_SHA_59459D3 = "251aba87383816a5d9a6bba6857c12e61aeeda40478206e1733f0d5c0323f148"
 # c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added
 SHADERS_43B78D6_SHA = "d6b7e7afcf0c89834f37e7aeddcff9ca1c48b93e5b72113af2b11f1e8c9992c1"
-WORK = 0x198000   # CV_C236_WORK_BYTES: W8_END 0x18C000 + W16 0x7F80 + tr8 + warp8t, 16 KB grid
+WORK = 0x19C000   # CV_C236_WORK_BYTES: W8_END 0x18C000 + W16 0x7F80 + tr8 + warp8t + ext8 + xc8, 16 KB grid
 
 C236_PRE = r"""
 static uint8_t *c236buf;
@@ -98,10 +102,18 @@ static uint32_t g_sh8_off[17] = { 0x8000u, 0x8400u, 0x8800u, 0x8C00u, 0x9000u, 0
 #define TR8_RSRC2 0xA0F2u
 #define WARP8T_RSRC1 0xA101u
 #define WARP8T_RSRC2 0xA102u
-#define TR8_NWORDS 384
+#define TR8_NWORDS 512
 #define WARP8T_NWORDS 2944
+#define EXT8_RSRC1 0xA111u
+#define EXT8_RSRC2 0xA112u
+#define XC8_RSRC1 0xA121u
+#define XC8_RSRC2 0xA122u
+#define EXT8_NWORDS 1088
+#define XC8_NWORDS 64
 static const uint32_t tr8_code[TR8_NWORDS] = { 0x7EA87001u, 0xBF810000u };
 static const uint32_t warp8t_code[WARP8T_NWORDS] = { 0x7EA87002u, 0xBF810000u };
+static const uint32_t ext8_code[EXT8_NWORDS] = { 0x7EA87003u, 0xBF810000u };
+static const uint32_t xc8_code[XC8_NWORDS] = { 0x7EA87004u, 0xBF810000u };
 #define STATS_OFF 0x960u
 static volatile uint32_t *g_mon;
 static int g_t_prev_half16 = 0;
@@ -270,7 +282,7 @@ static uint64_t sh(uint32_t i) { return (uint64_t)(uintptr_t)g_gpu + g_sh8_off[i
 /* the last built frame is a 2.36 frame: passes, tables, buffers; fresh: a tier entry (the field history cleared) */
 static uint32_t last_z = 0u;
 static uint32_t zpass(void) { uint32_t i = 0; while (i < CV_COUNT && strcmp(cv_pass[i].name, "depth_near")) i++; return i; }
-static int expect_tr = 1;   /* c236fix: the arbiter on (no /data/bb_probe/c236tr) */
+static int expect_tr = 2;   /* c236fix: 2 = trp + extsel (no /data/bb_probe/c236tr), 1 = trp, 0 = old 2.36 */
 static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep, int expect_fresh)
 {
     walk(dcb, last_n);
@@ -281,12 +293,19 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
     uint32_t z = (dn && zpass() < CV_COUNT && dl[dn - 1u].code == cv_addr(CV_CODE_OFFSET) + cv_pass[zpass()].offset) ? 1u : 0u;
     last_z = z;
     uint32_t tr = expect_tr ? 1u : 0u;   /* c236fix: tr8 after mf8 */
-    uint32_t want = 9u + tr + 1u + (expect_rcas ? 1u : 0u) + 1u + z;   /* [+ tr8] + the wait, [+ rcas8], + retain_b [+ depth_near] */
+    uint32_t ex = expect_tr == 2 ? 2u : 0u;   /* phase 5: ext8 + xc8 before tr8 */
+    uint32_t want = 9u + ex + tr + 1u + (expect_rcas ? 1u : 0u) + 1u + z;   /* [+ ext8 xc8] [+ tr8] + the wait, [+ rcas8], + retain_b [+ depth_near] */
     if (dn != want) printf("dispatches %u, want %u\n", dn, want);
     ASSERT(dn == want);
     uint64_t wk = (uint64_t)(uintptr_t)cv_c236_work;
     for (uint32_t j = 0, d = 0; j < 9u; j++, d++) {
         if (j == 7u) {
+            if (ex) {   /* ext8: one 64-lane group per F block; xc8: FT -> F cur, one thread per block */
+                ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_EXT8_AT && dl[d].table == tbl && dl[d].gx == 120u && dl[d].gy == 68u);
+                d++;
+                ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_XC8_AT && dl[d].table == tbl && dl[d].gx == 128u && dl[d].gy == 1u);
+                d++;
+            }
             if (tr) {   /* tr8: the tier's own code in its work, the 2.36 table, one 64-lane group per 16-px F block (phase 3) */
                 ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_TR8_AT && dl[d].table == tbl && dl[d].gx == 120u && dl[d].gy == 68u);
                 d++;
@@ -296,12 +315,15 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
         uint64_t want_code = (j == 8u && tr) ? wk + CV_C236_W8T_AT : sh(idx[j]);   /* warp8t (the work's copy) / warp8 */
         ASSERT(!dl[d].wait && dl[d].code == want_code && dl[d].table == tbl && dl[d].gx == gx[j] && dl[d].gy == gy[j]);
     }
-    if (expect_rcas) ASSERT(dl[10u + tr].code == sh(14u) && dl[10u + tr].table == tbl && dl[10u + tr].gx == 240u && dl[10u + tr].gy == 135u);
+    if (expect_rcas) ASSERT(dl[10u + ex + tr].code == sh(14u) && dl[10u + ex + tr].table == tbl && dl[10u + ex + tr].gx == 240u && dl[10u + ex + tr].gy == 135u);
     if (tr) {   /* V#W16 at +0x160: tr8 writes it, warp8t reads it; the shaders were copied into the work at the set-up */
         const uint32_t *tw = (const uint32_t *)(uintptr_t)tbl;
         ASSERT(v_addr(tw + 88) == wk + CV_C236_W16 && ((tw[90]) >= 120u * 68u * 4u));
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_TR8_AT) == 0x7EA87001u);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_W8T_AT) == 0x7EA87002u);
+        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_EXT8_AT) == 0x7EA87003u);
+        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_XC8_AT) == 0x7EA87004u);
+        ASSERT(v_addr(tw + 96) == wk + W8_FT && v_addr(tw + 60) == wk + W8_V2);   /* FT staging, V2 for 4 V2 */
     }
     Disp *rb = &dl[dn - 1u - z];
     ASSERT(rb->code == cv_addr(CV_CODE_OFFSET) + cv_pass[CV_RETAIN_PASS].offset && rb->table == ctab);
@@ -354,12 +376,13 @@ static void test_parser(void)
     ASSERT(!cv_c236_on("CUSA085190", "CUSA08519") == 0);   /* not a CUSA id: no list, the default */
     printf("C236 override: no file / empty / all / on / listed -> on; 0 / off / a list without the title -> off: ok\n");
     /* c236fix: /data/bb_probe/c236tr, the transport arbiter inside the tier */
-    ASSERT(cv_c236_tr_on(0) && cv_c236_tr_on("") && cv_c236_tr_on("\n") && cv_c236_tr_on("1") && cv_c236_tr_on("on"));
-    ASSERT(cv_c236_tr_on("trp") && cv_c236_tr_on("10"));
+    ASSERT(cv_c236_tr_on(0) == 2 && cv_c236_tr_on("") == 2 && cv_c236_tr_on("\n") == 2 && cv_c236_tr_on("1") == 2);
+    ASSERT(cv_c236_tr_on("on") == 2 && cv_c236_tr_on("ext") == 2 && cv_c236_tr_on("10") == 2 && cv_c236_tr_on("trpx") == 2);
+    ASSERT(cv_c236_tr_on("trp") == 1 && cv_c236_tr_on("TRP\r\n") == 1 && cv_c236_tr_on(" trp x") == 1);
     ASSERT(!cv_c236_tr_on("0") && !cv_c236_tr_on("0\n") && !cv_c236_tr_on(" 0") && !cv_c236_tr_on("\t0 x"));
     ASSERT(!cv_c236_tr_on("off") && !cv_c236_tr_on("OFF\r\n") && !cv_c236_tr_on("Off"));
-    ASSERT(cv_c236_tr == 1u);   /* the default before the io thread read the file */
-    printf("C236 c236tr: absent / empty / anything else -> trp on; 0 / off -> the old 2.36 warp8: ok\n");
+    ASSERT(cv_c236_tr == 2u);   /* the default before the io thread read the file: trp + extsel */
+    printf("C236 c236tr: absent / anything else -> trp + extsel; trp -> trp only; 0 / off -> the old 2.36: ok\n");
 }
 
 /* cv_c236_alloc / cv_c236_release: the canvas set-up, never canvas_build */
@@ -425,8 +448,12 @@ static void test_ownflow_tier(void)
     canvas_forget_pool();
     g_cv_c236 = 1;
     ASSERT(cv_c236_alloc("the canvas set-up") == 1);
-    ASSERT(g_cv_c236 == 2 && cv_c236_work == c236buf && seen("C236: tier armed") && seen("0x198000") && seen("alloc_flex_gpu"));
-    ASSERT(CV_C236_WORK_BYTES == 0x198000u && CV_C236_W16 == W8_END && CV_C236_TR8_AT >= CV_C236_W16 + 120u * 68u * 4u);
+    ASSERT(g_cv_c236 == 2 && cv_c236_work == c236buf && seen("C236: tier armed") && seen("0x19c000") && seen("alloc_flex_gpu"));
+    ASSERT(CV_C236_WORK_BYTES == 0x19C000u && CV_C236_W16 == W8_END && CV_C236_TR8_AT >= CV_C236_W16 + 120u * 68u * 4u);
+    ASSERT(CV_C236_EXT8_AT >= CV_C236_W8T_AT + WARP8T_NWORDS * 4u && CV_C236_XC8_AT >= CV_C236_EXT8_AT + EXT8_NWORDS * 4u);
+    ASSERT(!(CV_C236_EXT8_AT & 0xFFu) && !(CV_C236_XC8_AT & 0xFFu) && CV_C236_XC8_AT + XC8_NWORDS * 4u <= CV_C236_WORK_BYTES);
+    ASSERT(memcmp(c236buf + CV_C236_EXT8_AT, ext8_code, EXT8_NWORDS * 4u) == 0 &&
+           memcmp(c236buf + CV_C236_XC8_AT, xc8_code, XC8_NWORDS * 4u) == 0);
     ASSERT(!(CV_C236_TR8_AT & 0xFFu) && !(CV_C236_W8T_AT & 0xFFu) && CV_C236_W8T_AT >= CV_C236_TR8_AT + TR8_NWORDS * 4u);
     ASSERT(CV_C236_W8T_AT + WARP8T_NWORDS * 4u <= CV_C236_WORK_BYTES);
     ASSERT(memcmp(c236buf + CV_C236_TR8_AT, tr8_code, TR8_NWORDS * 4u) == 0 &&
@@ -480,8 +507,12 @@ static void test_ownflow_tier(void)
     cv_c236_tr = 0u; expect_tr = 0;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
     check_c236_frame(0, 0, 0);
-    ASSERT(cv_pend_count == CV_C236_N && cv_pend_wait == CV_C236_WAIT && CV_C236_N == 12u && CV_C236_WAIT == 8u);
-    cv_c236_tr = 1u; expect_tr = 1;
+    ASSERT(cv_pend_count == CV_C236_N && cv_pend_wait == CV_C236_WAIT && CV_C236_N == 13u && CV_C236_WAIT == 9u);
+    cv_c236_tr = 1u; expect_tr = 1;   /* "trp": ff88c46's passes */
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 0, 0);
+    ASSERT(cv_pend_count == CV_C236_N && cv_pend_wait == CV_C236_WAIT);
+    cv_c236_tr = 2u; expect_tr = 2;   /* back to the default: ext8 + xc8 + tr8 */
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
     check_c236_frame(0, 0, 0);
     printf("C236 c236tr live: off -> the old warp8 without tr8, on -> tr8 + warp8t, warm, no clear: ok\n");
@@ -513,7 +544,7 @@ static void test_ownflow_tier(void)
     /* 20 s of frames: the 'C236 ms:' line, PASSES counts the 2.36 frames in its canvas total */
     log_clear();
     for (int i = 0; i < 640; i++) run_one(33367u, 3000u, 6000u, 0.f);
-    ASSERT(seen("C236 ms: pyr8 ") && seen(" tr8 ") && seen(" retain_b ") && seen("canvas total"));
+    ASSERT(seen("C236 ms: pyr8 ") && seen(" ext8 ") && seen(" tr8 ") && seen(" retain_b ") && seen("canvas total"));
     {
         extern char *strchr(const char *, int);
         const char *cl = strstr(logbuf, "C236 ms:"), *ce = strchr(cl, '\n');
@@ -885,6 +916,14 @@ def static_checks() -> None:
     it = iter(w8t)
     assert all(any(l == m for m in it) for l in w8 if l not in gone and not l.startswith(";")), "warp8t.ll: warp8.ll + the arbiter only"
     assert "  %ws = call float @llvm.maxnum.f32(float %ws_t, float %w_hud)" in w8t
+    for nm in ("EXT8", "XC8"):
+        assert nm in arrs, f"shaders.h: {nm}"
+    assert "ext8_code" not in gi and "xc8_code" not in gi, "tier shaders are not in g_gpu"
+    ext8 = (sdir / "ext8.ll").read_text(encoding="utf-8")
+    assert "; tgid_y=1" in ext8 and "i64 384" in ext8 and "i64 240" in ext8 and "i64 256" in ext8, "ext8: FT, V2, F"
+    assert ext8.count("define internal void @ph") == 4 and "define internal <2 x i32> @ph5(" in ext8, "ext8 phases"
+    xc8 = (sdir / "xc8.ll").read_text(encoding="utf-8")
+    assert "i64 384" in xc8 and "i64 256" in xc8 and "8160" in xc8, "xc8: FT -> F"
     tr8 = (sdir / "tr8.ll").read_text(encoding="utf-8")
     assert "i64 352" in tr8 and "i64 256" in tr8, "tr8: V#F at +0x100, V#W16 at +0x160"
     # phase 3 (cost): one group per F block (tgid x, y), one lane per point, the 4 sub-block sums in LDS
