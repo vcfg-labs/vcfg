@@ -18,6 +18,7 @@ declare void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float>, i32 immarg, i32,
 declare <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32>, i32, i32, i32 immarg)
 declare <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32>, i32, i32, i32 immarg)
 declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>, i32, i32, i32 immarg)
+declare i32 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32>, i32, i32, i32 immarg)
 declare i32 @llvm.amdgcn.readfirstlane.i32(i32)
 declare float @llvm.amdgcn.rcp.f32(float)
 declare i32 @llvm.smax.i32(i32, i32)
@@ -754,6 +755,28 @@ define internal float @ws_tr(<4 x i32> %vw, i32 %x, i32 %y, float %inv_sx, float
   ret float %r
 }
 
+; c236fix phase 6 (c236tr "own"): the stationarity map of pm8 (one byte per 4x4 cell at +0x1A0, bit 2 = PERS) forces
+; the static average: 1.0 where PERS is set, else 0; only when flags (+0x190) bit 2 is set (uniform), no load otherwise
+define internal float @ws_pers(<4 x i32> %vpm, i32 %fl, i32 %x, i32 %y) alwaysinline {
+entry:
+  %on0 = and i32 %fl, 4
+  %on = icmp ne i32 %on0, 0
+  br i1 %on, label %rd, label %done
+rd:
+  %cx = lshr i32 %x, 2
+  %cy = lshr i32 %y, 2
+  %ci = mul i32 %cy, 480
+  %co = add i32 %ci, %cx
+  %b = call i32 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> %vpm, i32 %co, i32 0, i32 0)
+  %b2 = and i32 %b, 4
+  %p = icmp ne i32 %b2, 0
+  %pf = select i1 %p, float 1.0, float 0.0
+  br label %done
+done:
+  %r = phi float [ 0.0, %entry ], [ %pf, %rd ]
+  ret float %r
+}
+
 define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
   %tp = load <8 x i32>, ptr addrspace(4) %tbl, align 32, !invariant.load !0
@@ -1299,7 +1322,14 @@ merge:
   ; and weights are recomputed here from the pixel (x, y) at the 1080p grid position WITHOUT the phase shift
   ; (t - 0.5) v of the entry (0 at t = 0.5): x, y stay live for the store anyway (61 VGPRs, not 71)
   %ws_t = call float @ws_tr(<4 x i32> %vw16, i32 %x, i32 %y, float %inv_sx, float %inv_sy, float %es)
-  %ws = call float @llvm.maxnum.f32(float %ws_t, float %w_hud)
+  %ws_a = call float @llvm.maxnum.f32(float %ws_t, float %w_hud)
+  ; c236fix phase 6: the own-flow stationarity map (c236tr "own") on top
+  %pfl6 = getelementptr i8, ptr addrspace(4) %tbl, i64 400
+  %fl6 = load i32, ptr addrspace(4) %pfl6, align 4, !invariant.load !0
+  %ppm6 = getelementptr i8, ptr addrspace(4) %tbl, i64 416
+  %vpm6 = load <4 x i32>, ptr addrspace(4) %ppm6, align 16, !invariant.load !0
+  %wsp = call float @ws_pers(<4 x i32> %vpm6, i32 %fl6, i32 %x, i32 %y)
+  %ws = call float @llvm.maxnum.f32(float %ws_a, float %wsp)
   %pcn0 = getelementptr i8, ptr addrspace(4) %tbl, i64 112
   %cn0 = load <4 x i32>, ptr addrspace(4) %pcn0, align 16, !invariant.load !0
   %fl0b = extractelement <4 x i32> %cn0, i32 2
