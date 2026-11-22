@@ -43,6 +43,9 @@ fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_gov
  15. ORDGPU A3b: "ordA" also runs ORDSEL's re-search and acceptance: rs8 twice (30 x 68, COMPUTE_USER_DATA_2 = 0 seeds /
      1 refinement), wx8 (120 x 68, the winner's extent), gd8 (510 x 1, verify / high-pass / gain / keep_front) -> fM in
      FMP[r]; table +0x2C0 bit 2 (fM_prev of the previous ordA pair valid) = bit 0.
+ 16. ORDGPU A3c: c236tr "ord" (mode 5) = ORDSEL d5gc stage A replacing EXTSEL: no ext8 / xc8 / pm8; after mf8 the ordA
+     passes and pk8 (128 x 1, 'edit 4' packing of fM into F cur), then tr8 + warp8t; "ordA" (4) stays the debug mode
+     without pk8; the table and flags as ordA.
  12. c236fix phase 6: c236tr "own" = trp + extsel + the own-flow stationarity map: pm8 (60 x 34 groups, code in the
      work) after xc8, before tr8; table +0x190 flags (bit 0 the previous pair ran pm8: contiguous own frames only, bit 1
      the pyramid parity, bit 2 PERS on) and +0x1A0 V#PM (480 x 270 bytes in the work at CV_C236_PM); the other modes
@@ -172,6 +175,10 @@ static const uint32_t tg8_code[TG8_NWORDS] = { 0x7EA8700Cu, 0xBF810000u };
 static const uint32_t rs8_code[RS8_NWORDS] = { 0x7EA8700Du, 0xBF810000u };
 static const uint32_t wx8_code[WX8_NWORDS] = { 0x7EA8700Eu, 0xBF810000u };
 static const uint32_t gd8_code[GD8_NWORDS] = { 0x7EA8700Fu, 0xBF810000u };
+#define PK8_RSRC1 0xA1E1u
+#define PK8_RSRC2 0xA1E2u
+#define PK8_NWORDS 2304
+static const uint32_t pk8_code[PK8_NWORDS] = { 0x7EA87010u, 0xBF810000u };
 static const uint32_t tr8_code[TR8_NWORDS] = { 0x7EA87001u, 0xBF810000u };
 static const uint32_t warp8t_code[WARP8T_NWORDS] = { 0x7EA87002u, 0xBF810000u };
 static const uint32_t ext8_code[EXT8_NWORDS] = { 0x7EA87003u, 0xBF810000u };
@@ -346,7 +353,7 @@ static uint64_t sh(uint32_t i) { return (uint64_t)(uintptr_t)g_gpu + g_sh8_off[i
 /* the last built frame is a 2.36 frame: passes, tables, buffers; fresh: a tier entry (the field history cleared) */
 static uint32_t last_z = 0u;
 static uint32_t zpass(void) { uint32_t i = 0; while (i < CV_COUNT && strcmp(cv_pass[i].name, "depth_near")) i++; return i; }
-static int expect_tr = 2;   /* c236fix: 2 = trp + extsel (no /data/bb_probe/c236tr), 1 = trp, 0 = old 2.36, 3 own, 4 ordA */
+static int expect_tr = 2;   /* c236fix: 2 = trp + extsel (no /data/bb_probe/c236tr), 1 = trp, 0 = old 2.36, 3 own, 4 ordA, 5 ord */
 static int expect_ep_prev = 0;   /* ORDGPU A1': ordA with the previous pair's fB / L3 of B (el3 builds only B) */
 static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep, int expect_fresh)
 {
@@ -358,11 +365,11 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
     uint32_t z = (dn && zpass() < CV_COUNT && dl[dn - 1u].code == cv_addr(CV_CODE_OFFSET) + cv_pass[zpass()].offset) ? 1u : 0u;
     last_z = z;
     uint32_t tr = expect_tr ? 1u : 0u;   /* c236fix: tr8 after mf8 */
-    uint32_t ex = expect_tr >= 2 ? 2u : 0u;   /* phase 5: ext8 + xc8 before tr8 */
+    uint32_t ex = (expect_tr >= 2 && expect_tr <= 4) ? 2u : 0u;   /* phase 5: ext8 + xc8 before tr8 (not in "ord") */
     uint32_t pm = expect_tr == 3 ? 1u : 0u;   /* phase 6: pm8 after xc8 ("own") */
-    uint32_t ep = expect_tr == 4 ? 12u : 0u;  /* ORDGPU: el3 + 2 x ep8 + ok8 + ev8 + om8 + ct8 + tg8 + 2 x rs8 + wx8 + gd8 ("ordA") */
-    ex += pm + ep;
-    uint32_t want = 9u + ex + tr + 1u + (expect_rcas ? 1u : 0u) + 1u + z;   /* [+ ext8 xc8] [+ tr8] + the wait, [+ rcas8], + retain_b [+ depth_near] */
+    uint32_t ep = expect_tr == 4 ? 12u : expect_tr == 5 ? 13u : 0u;   /* ORDGPU: el3 2 x ep8 ok8 ev8 om8 ct8 tg8 2 x rs8 wx8 gd8 [pk8] */
+    uint32_t ndis = ex + pm + ep;
+    uint32_t want = 9u + ndis + tr + 1u + (expect_rcas ? 1u : 0u) + 1u + z;   /* [+ ext8 xc8] [+ tr8] + the wait, [+ rcas8], + retain_b [+ depth_near] */
     if (dn != want) printf("dispatches %u, want %u\n", dn, want);
     ASSERT(dn == want);
     uint64_t wk = (uint64_t)(uintptr_t)cv_c236_work;
@@ -377,6 +384,8 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
                     ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_PM8_AT && dl[d].table == tbl && dl[d].gx == 60u && dl[d].gy == 34u);
                     d++;
                 }
+            }
+            {
                 if (ep) {   /* ORDGPU: el3 (8x8 L3 texels per group; B only when warm), ep8 rounds 0, 1 (8 x 2 cells x 4 points),
                                ok8 / ev8 (a thread per cell of both grids), om8 (a thread per block) */
                     ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_EL3_AT && dl[d].table == tbl && dl[d].gx == 30u &&
@@ -404,6 +413,10 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
                     d++;
                     ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_GD8_AT && dl[d].table == tbl && dl[d].gx == 510u && dl[d].gy == 1u);
                     d++;
+                    if (expect_tr == 5) {   /* A3c "ord": pk8 packs fM into F cur (a thread per block) */
+                        ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_PK8_AT && dl[d].table == tbl && dl[d].gx == 128u && dl[d].gy == 1u);
+                        d++;
+                    }
                 }
             }
             if (tr) {   /* tr8: the tier's own code in its work, the 2.36 table, one 64-lane group per 16-px F block (phase 3) */
@@ -415,7 +428,7 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
         uint64_t want_code = (j == 8u && tr) ? wk + CV_C236_W8T_AT : sh(idx[j]);   /* warp8t (the work's copy) / warp8 */
         ASSERT(!dl[d].wait && dl[d].code == want_code && dl[d].table == tbl && dl[d].gx == gx[j] && dl[d].gy == gy[j]);
     }
-    if (expect_rcas) ASSERT(dl[10u + ex + tr].code == sh(14u) && dl[10u + ex + tr].table == tbl && dl[10u + ex + tr].gx == 240u && dl[10u + ex + tr].gy == 135u);
+    if (expect_rcas) ASSERT(dl[10u + ndis + tr].code == sh(14u) && dl[10u + ndis + tr].table == tbl && dl[10u + ndis + tr].gx == 240u && dl[10u + ndis + tr].gy == 135u);
     if (tr) {   /* V#W16 at +0x160: tr8 writes it, warp8t reads it; the shaders were copied into the work at the set-up */
         const uint32_t *tw = (const uint32_t *)(uintptr_t)tbl;
         ASSERT(v_addr(tw + 88) == wk + CV_C236_W16 && ((tw[90]) >= 120u * 68u * 4u));
@@ -438,6 +451,7 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_RS8_AT) == 0x7EA8700Du);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_WX8_AT) == 0x7EA8700Eu);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_GD8_AT) == 0x7EA8700Fu);
+        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_PK8_AT) == 0x7EA87010u);
         if (ep) {   /* ORDGPU: the L3 slots as textures, their store V#, the fields V#, the flags, the events / order V# */
             for (uint32_t s = 0; s < 2u; s++) {
                 const uint32_t *tt = tw + 152 + 8 * s;
@@ -517,6 +531,7 @@ static void test_parser(void)
     ASSERT(cv_c236_tr_on("trp") == 1 && cv_c236_tr_on("TRP\r\n") == 1 && cv_c236_tr_on(" trp x") == 1);
     ASSERT(cv_c236_tr_on("own") == 3 && cv_c236_tr_on("OWN\r\n") == 3 && cv_c236_tr_on("owner") == 2);
     ASSERT(cv_c236_tr_on("ordA") == 4 && cv_c236_tr_on("orda\n") == 4 && cv_c236_tr_on(" ORDA x") == 4 && cv_c236_tr_on("ordAx") == 2);
+    ASSERT(cv_c236_tr_on("ord") == 5 && cv_c236_tr_on("ORD\r\n") == 5 && cv_c236_tr_on(" ord x") == 5 && cv_c236_tr_on("ordx") == 2);
     ASSERT(!cv_c236_tr_on("0") && !cv_c236_tr_on("0\n") && !cv_c236_tr_on(" 0") && !cv_c236_tr_on("\t0 x"));
     ASSERT(!cv_c236_tr_on("off") && !cv_c236_tr_on("OFF\r\n") && !cv_c236_tr_on("Off"));
     ASSERT(cv_c236_tr == 2u);   /* the default before the io thread read the file: trp + extsel */
@@ -599,6 +614,8 @@ static void test_ownflow_tier(void)
     ASSERT(CV_C236_RS8_AT >= CV_C236_TG8_AT + TG8_NWORDS * 4u && !(CV_C236_RS8_AT & 0xFFu));
     ASSERT(CV_C236_WX8_AT >= CV_C236_RS8_AT + RS8_NWORDS * 4u && !(CV_C236_WX8_AT & 0xFFu));
     ASSERT(CV_C236_GD8_AT >= CV_C236_WX8_AT + WX8_NWORDS * 4u && !(CV_C236_GD8_AT & 0xFFu) && CV_C236_GD8_AT + GD8_NWORDS * 4u <= CV_C236_EP);
+    ASSERT(CV_C236_PK8_AT >= CV_C236_GD8_AT + GD8_NWORDS * 4u && !(CV_C236_PK8_AT & 0xFFu) && CV_C236_PK8_AT + PK8_NWORDS * 4u <= CV_C236_EP);
+    ASSERT(memcmp(c236buf + CV_C236_PK8_AT, pk8_code, PK8_NWORDS * 4u) == 0);
     ASSERT(memcmp(c236buf + CV_C236_RS8_AT, rs8_code, RS8_NWORDS * 4u) == 0 && memcmp(c236buf + CV_C236_WX8_AT, wx8_code, WX8_NWORDS * 4u) == 0 &&
            memcmp(c236buf + CV_C236_GD8_AT, gd8_code, GD8_NWORDS * 4u) == 0);
     ASSERT(CV_C236_EP == 0x1D0000u && CV_C236_L2_SLOT == 512u * 270u * 4u && CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2);
@@ -717,7 +734,20 @@ static void test_ownflow_tier(void)
     cv_c236_tr = 2u; expect_tr = 2; expect_ep_prev = 0;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
     check_c236_frame(0, 0, 0);
-    printf("C236 c236tr live: off -> the old warp8 without tr8, on -> tr8 + warp8t, own -> + pm8, ordA -> + el3 + ep8 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 + wx8 + gd8, warm, no clear: ok\n");
+    /* A3c "ord": no ext8 / xc8, the ORDSEL passes + pk8, then tr8 + warp8t; warm ord frames reuse the previous pair */
+    cv_c236_tr = 5u; expect_tr = 5; expect_ep_prev = 0;
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 0, 0);
+    expect_ep_prev = 1;
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 0, 0);
+    cv_c236_tr = 4u; expect_tr = 4; expect_ep_prev = 1;   /* ordA after ord: the same passes before pk8, the pair continues */
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 0, 0);
+    cv_c236_tr = 2u; expect_tr = 2; expect_ep_prev = 0;
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+    check_c236_frame(0, 0, 0);
+    printf("C236 c236tr live: off -> the old warp8 without tr8, on -> tr8 + warp8t, own -> + pm8, ordA -> + el3 + ep8 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 + wx8 + gd8, ord -> ORDSEL + pk8 instead of ext8, warm, no clear: ok\n");
     tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
     par = tb[28];
     /* rcas8 on the mid when the post-process is on */
@@ -1105,7 +1135,7 @@ def static_checks() -> None:
     arrs = {m.group(1): m.group(0) for m in re.finditer(r"#define (\w+?)_RSRC1[^\n]*\n#define \w+_RSRC2[^\n]*\n#define \w+_NWORDS[^\n]*\n"
                                                          r"static const uint32_t \w+_code\[\d+\] = \{.*?\};", shd, re.S)}
     assert set(arrs) >= {"TR8", "WARP8T"}, "shaders.h: tr8 / warp8t"
-    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TG8", "RS8", "WX8", "GD8")}
+    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TG8", "RS8", "WX8", "GD8", "PK8")}
     assert hashlib.sha256("".join(base[k] for k in sorted(base)).encode()).hexdigest() == SHADERS_43B78D6_SHA, \
         "a classic shader array changed"
     gi = fn_text(MAIN_C, "static void gpu_init(")
@@ -1128,7 +1158,7 @@ def static_checks() -> None:
     assert not (sdir / "el2.ll").exists(), "el2 (A1's L2 images) replaced by el3"
     assert "; user_sgprs=2" in el3 and "; tgid_y=1" in el3 and "i64 672" in el3 and "i64 704" in el3 and "i64 720" in el3, "el3: V#L3, flags, V#ORD"
     assert "i64 432" in el3, "el3: V#L2 (A3)"
-    for nm in ("ok8", "ev8", "om8", "tg8", "rs8", "wx8", "gd8"):
+    for nm in ("ok8", "ev8", "om8", "tg8", "rs8", "wx8", "gd8", "pk8"):
         t_ = (sdir / f"{nm}.ll").read_text(encoding="utf-8")
         assert ("; user_sgprs=3" if nm == "rs8" else "; user_sgprs=2") in t_, f"{nm}: user SGPRs"
         assert ("i64 736" if nm == "wx8" else "i64 720") in t_, f"{nm}: V#ORD / V#A3"
