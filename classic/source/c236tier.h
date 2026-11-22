@@ -68,8 +68,12 @@
    ORDGPU A3a: ORDSEL's trigger (D5SA_SPEC section 4, d5gc in the GPU form port/scan/ordgpu/ordselg.py): el3 also writes
      the L2 images (2_10_10_10 UNORM, pitch 512, two slots like L3); ct8 (60 x 34 groups of 4x4 cells) the cell contrast,
      tg8 (one group per F block) per 8 px cell the extent violation of F8 (ext8's taps), its back-layer order, its 'q2'
-     mid cost and the ambiguity -> WHY / C8 / E8 in the A3 state. Nothing reads them yet in "ordA"; their time is in the
-     'ordA' column of 'C236 ms'.
+     mid cost and the ambiguity -> WHY / C8 / E8 in the A3 state.
+   ORDGPU A3b: the re-search and the acceptance (sections 5, 6): rs8 (30 x 68 groups of 8 x 2 cells x 4 q2 points, round
+     in COMPUTE_USER_DATA_2) seeds the triggered cells (dil_ev) -> S0, then refines the ones whose seed winner is another
+     layer than F8 -> FMP[r]; wx8 refuses a winner that fails its own extent test; gd8 (a thread per cell) applies
+     verify_vis, the high-pass support, the gain test (full 6x6 window on moved cells) and keep_front -> fM in FMP[r],
+     the next pair's fM_prev (+0x2C0 bit 2). In "ordA" nothing reads fM; the time is in the 'ordA' column.
    Leaving the tier: to game vectors / c2 one real B (t[60] = t[61] = 1) as before; to the own flow (the governor's CHEAP,
    a shadow check of unconfirmed vectors or egomo) warm: the history is B of the last 2.36 frame, the net's encode of A
    and zero_evidence4 are refreshed in place (cv_own_enc_stale / cv_own_zev_stale -> t[62]), so the shadow judges. */
@@ -89,6 +93,9 @@
 #define CV_C236_OM8_AT (CV_C236_EV8_AT + ((EV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_CT8_AT (CV_C236_OM8_AT + ((OM8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_TG8_AT (CV_C236_CT8_AT + ((CT8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_RS8_AT (CV_C236_TG8_AT + ((TG8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_WX8_AT (CV_C236_RS8_AT + ((RS8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_GD8_AT (CV_C236_WX8_AT + ((WX8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_EP 0x1D0000u     /* ORDGPU: F(g, b) 120x68 float2 at (2g + b) x 65280, C(g, b) float at 261120 + ... */
 #define CV_C236_EP_BYTES 391680u
 #define CV_C236_ORD 0x230000u    /* bins 10 x 8160 i32 at 0, cell bytes 2 x 8160 at 0x50000, order map float4 at 0x54000,
@@ -99,7 +106,7 @@
 #define CV_C236_L2 0x32D000u     /* two slots of 480 x 270 texels, 2_10_10_10 UNORM, pitch 512 (el3 -> tg8 / rs8: 'q2' cost) */
 #define CV_C236_L2_SLOT 0x87000u
 #define CV_C236_A3 0x43B000u     /* WHY u8 240x136 at 0, C8 / E8 / CTEX / CB float at 0x8000 / 0x28000 / 0x48000 / 0x68000,
-                                    FMP[2] float2 at 0x88000 + p x 0x40000 (fM of the pair of parity p) */
+                                    FMP[2] float2 at 0x88000 + p x 0x40000 (fM of the pair of parity p), S0 float2 at 0x108000 */
 #define CV_C236_A3_BYTES 0x148000u
 #define CV_C236_TR_FILE "/data/bb_probe/c236tr"
 #define CV_C236_N 15u        /* stamps after: pyr8 me3 me2 gm8 fgs8 me1 mf8 ext8+xc8 pm8 ordA (el3 ep8 ok8 ev8 om8) tr8 phase8 warp8 rcas8 retain_b [+ depth_near] */
@@ -114,10 +121,10 @@ _Static_assert(CV_C236_W16 + 120u * 68u * 4u <= CV_C236_TR8_AT && !(CV_C236_TR8_
 _Static_assert(CV_C236_PM8_AT + PM8_NWORDS * 4u <= CV_C236_PM, "tr8 + warp8t + ext8 + xc8 + pm8 before the map");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_WORK_BYTES, "pm8's map fits the tier's work");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_EL3_AT, "ORDGPU code after pm8's map");
-_Static_assert(CV_C236_TG8_AT + TG8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tg8 code before the fields");
+_Static_assert(CV_C236_GD8_AT + GD8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tg8 rs8 wx8 gd8 code before the fields");
 _Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2 && CV_C236_L2_SLOT == 512u * 270u * 4u, "L2 slots after L3");
 _Static_assert(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + CV_C236_A3_BYTES <= CV_C236_WORK_BYTES, "A3 state");
-_Static_assert(0x88000u + 2u * 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout");
+_Static_assert(0x108000u + 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout: FMP[2], S0");
 _Static_assert(CV_C236_EP_BYTES == 4u * 120u * 68u * 8u + 4u * 120u * 68u * 4u, "F0 F1 of both grids + their costs");
 _Static_assert(CV_C236_EP + CV_C236_EP_BYTES <= CV_C236_ORD && CV_C236_ORD + CV_C236_ORD_BYTES <= CV_C236_L3, "fields, events");
 _Static_assert(10u * 8160u * 4u <= 0x50000u && 0x50000u + 2u * 8160u <= 0x54000u && 0x54000u + 8160u * 16u <= 0x74000u &&
@@ -221,7 +228,7 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
         lg("C236: arbiter %s (%s): %s\n", on == 4u ? "ordA (trp+extsel + ORDSEL endpoint fields, output unchanged)" :
            on == 3u ? "own (trp+extsel+stationarity)" : on == 2u ? "trp+extsel" : on ? "trp" : "off",
            file ? "from " CV_C236_TR_FILE : "default, no " CV_C236_TR_FILE,
-           on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 (fA / fB, events, order map, trigger: the 'ordA' column; nothing "
+           on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 x 2 + wx8 + gd8 (fields, order map, trigger, fM: the 'ordA' column; nothing "
                       "reads them yet) + tr8 + warp8t" :
            on == 3u ? "ext8 + xc8 + pm8 (own-flow stationarity map) + tr8 + warp8t" :
            on == 2u ? "ext8 + xc8 (layer order re-selection) + tr8 + warp8t" :
@@ -276,6 +283,9 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_OM8_AT, om8_code, OM8_NWORDS * 4u);
     memcpy(w + CV_C236_CT8_AT, ct8_code, CT8_NWORDS * 4u);
     memcpy(w + CV_C236_TG8_AT, tg8_code, TG8_NWORDS * 4u);
+    memcpy(w + CV_C236_RS8_AT, rs8_code, RS8_NWORDS * 4u);
+    memcpy(w + CV_C236_WX8_AT, wx8_code, WX8_NWORDS * 4u);
+    memcpy(w + CV_C236_GD8_AT, gd8_code, GD8_NWORDS * 4u);
     cv_c236_pm_seq = 0u;   /* new memory: no previous stationarity map */
     cv_c236_ep_seq = 0u;   /* ... and no previous endpoint fields / L3 image */
     CV_SFENCE();
@@ -388,7 +398,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         }
         make_v(tb + 168, wk + CV_C236_L3, 2u * CV_C236_L3_SLOT);
         make_v(tb + 172, wk + CV_C236_EP, CV_C236_EP_BYTES);
-        tb[176] = ep_prev | (r << 1);
+        tb[176] = ep_prev | (r << 1) | (ep_prev << 2);   /* bit 2: the previous pair's fM (gd8 ran there too) */
         make_v(tb + 180, wk + CV_C236_ORD, CV_C236_ORD_BYTES);
         /* A3: +0x1B0 V#L2 (el3's store), +0x1C0 / +0x1E0 T#L2 of the two slots, +0x2E0 V#A3 */
         make_v(tb + 108, wk + CV_C236_L2, 2u * CV_C236_L2_SLOT);
@@ -453,6 +463,13 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         C236_SET_ABS(wk + CV_C236_OM8_AT, OM8_RSRC1, OM8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER();
         C236_SET_ABS(wk + CV_C236_CT8_AT, CT8_RSRC1, CT8_RSRC2); C236_DISPATCH(60u, 34u); PASS_BARRIER();     /* A3a */
         C236_SET_ABS(wk + CV_C236_TG8_AT, TG8_RSRC1, TG8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_RS8_AT, RS8_RSRC1, RS8_RSRC2);                                           /* A3b */
+        for (uint32_t rd = 0; rd < 2u; rd++) {
+            *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = rd;   /* COMPUTE_USER_DATA_2: 0 seeds, 1 refinement */
+            C236_DISPATCH(30u, 68u); PASS_BARRIER();
+        }
+        C236_SET_ABS(wk + CV_C236_WX8_AT, WX8_RSRC1, WX8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_GD8_AT, GD8_RSRC1, GD8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER();
     }
     C236_STAMP(9u);
     if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */

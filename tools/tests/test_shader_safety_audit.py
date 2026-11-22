@@ -139,7 +139,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
         sqrt_files = [s[0] for s in sqrt_sites]
         self.assertEqual(
             sorted(sqrt_files),
-            ["ep8.ll", "ev8.ll", "fgs8.ll", "gvz8.ll", "gvz8.ll", "ok8.ll", "gd8.ll", "om8.ll", "om8.ll", "om8.ll", "pyr8.ll", "rs8.ll", "tg8.ll", "wx8.ll"],
+            ["ep8.ll", "ev8.ll", "fgs8.ll", "gd8.ll", "gvz8.ll", "gvz8.ll", "ok8.ll", "om8.ll", "om8.ll", "om8.ll", "pyr8.ll", "rs8.ll", "tg8.ll", "wx8.ll"],
         )
         # ok8 / ev8 / om8: |v| of sums of squares; om8's two standard deviations of max(., 0)
         for nm in ("ok8.ll", "ev8.ll", "om8.ll", "tg8.ll", "rs8.ll", "wx8.ll", "gd8.ll"):

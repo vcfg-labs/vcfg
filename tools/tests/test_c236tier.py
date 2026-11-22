@@ -1130,7 +1130,8 @@ def static_checks() -> None:
     assert "i64 432" in el3, "el3: V#L2 (A3)"
     for nm in ("ok8", "ev8", "om8", "tg8", "rs8", "wx8", "gd8"):
         t_ = (sdir / f"{nm}.ll").read_text(encoding="utf-8")
-        assert "; user_sgprs=2" in t_ and "i64 720" in t_, f"{nm}: V#ORD"
+        assert ("; user_sgprs=3" if nm == "rs8" else "; user_sgprs=2") in t_, f"{nm}: user SGPRs"
+        assert ("i64 736" if nm == "wx8" else "i64 720") in t_, f"{nm}: V#ORD / V#A3"
         assert f"{nm}_code" not in gi and nm.upper() in arrs, f"{nm}: tier-only"
     assert "raw.buffer.atomic.add.i32" in (sdir / "ev8.ll").read_text(encoding="utf-8"), "ev8: integer atomics into the bins"
     assert "; user_sgprs=3" in ep8 and "; tgid_y=1" in ep8, "ep8: tbl + round"
