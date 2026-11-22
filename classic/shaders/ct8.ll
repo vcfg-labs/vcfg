@@ -1,0 +1,234 @@
+; user_sgprs=2
+; tgid_y=1
+; ORDGPU A3a (2.36 canvas tier only, c236tr "ordA" / "ord"): the cell contrast of ORDSEL (ns.py EPO.cell_tex, sm 8, rm 1)
+; per 8 px sub-block c: the 6x6 L1 window of the cell (L1 texels 4 cx - 1 .. 4 cx + 4, clamped = the model's replicate
+; pad), per image t = mean over the 3 channels and 36 texels of |P - mean_texels(P)|, ctex = (t_A + t_B) / 2
+; -> CTEX at V#A3 + 0x48000 + 4 c (c = 240 cy + cx, rows < 135).
+; One 64-lane group per 4x4 cells (60 x 34): the 18x18 L1 window of both frames into LDS (an L1 texel = one bilinear
+; 2x2 average of the frame at unnormalised (2X + 1, 2Y + 1), exact), lanes 0..31 the 16 cells x 2 images, lanes 0..15
+; the mean of A and B.
+; table: +0x00 T#prev (A), +0x20 T#cur (B), +0x60 S#, +0x2E0 V#A3
+target triple = "amdgcn--"
+declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
+declare void @llvm.amdgcn.raw.buffer.store.f32(float, <4 x i32>, i32, i32, i32 immarg)
+declare void @llvm.amdgcn.s.barrier()
+declare i32 @llvm.smax.i32(i32, i32)
+declare i32 @llvm.smin.i32(i32, i32)
+declare float @llvm.fabs.f32(float)
+
+; [img 2][y 18][x 18][ch 3] L1 texels, then [1944 + 32] the per (cell, image) contrasts
+@lds = internal addrspace(3) global [1976 x float] undef, align 16
+
+define internal void @bar() alwaysinline {
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+  ret void
+}
+
+define internal void @st(i32 %o, float %v) alwaysinline {
+  %p = getelementptr [1976 x float], ptr addrspace(3) @lds, i32 0, i32 %o
+  store float %v, ptr addrspace(3) %p, align 4
+  ret void
+}
+define internal float @ld(i32 %o) alwaysinline {
+  %p = getelementptr [1976 x float], ptr addrspace(3) @lds, i32 0, i32 %o
+  %v = load float, ptr addrspace(3) %p, align 4
+  ret float %v
+}
+
+; item it (0..647) of group (gx, gy): image it / 324, texel (it % 324) of the 18x18 window -> LDS
+define internal void @ld1(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, i32 %gx, i32 %gy, i32 %it) alwaysinline {
+  %im = udiv i32 %it, 324
+  %imr = mul i32 %im, 324
+  %t = sub i32 %it, %imr
+  %ly = udiv i32 %t, 18
+  %lyr = mul i32 %ly, 18
+  %lx = sub i32 %t, %lyr
+  %gx16 = shl i32 %gx, 4
+  %gy16 = shl i32 %gy, 4
+  %X0 = add i32 %gx16, %lx
+  %Y0 = add i32 %gy16, %ly
+  %X1 = sub i32 %X0, 1
+  %Y1 = sub i32 %Y0, 1
+  %X2 = call i32 @llvm.smax.i32(i32 %X1, i32 0)
+  %X = call i32 @llvm.smin.i32(i32 %X2, i32 959)
+  %Y2 = call i32 @llvm.smax.i32(i32 %Y1, i32 0)
+  %Y = call i32 @llvm.smin.i32(i32 %Y2, i32 539)
+  %u2 = shl i32 %X, 1
+  %v2 = shl i32 %Y, 1
+  %u1 = add i32 %u2, 1
+  %v1 = add i32 %v2, 1
+  %u = sitofp i32 %u1 to float
+  %v = sitofp i32 %v1 to float
+  %isb = icmp ne i32 %im, 0
+  %t8 = select i1 %isb, <8 x i32> %tc, <8 x i32> %tp
+  %s = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float %u, float %v, <8 x i32> %t8, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %o = mul i32 %it, 3
+  %s0 = extractelement <4 x float> %s, i32 0
+  %s1 = extractelement <4 x float> %s, i32 1
+  %s2 = extractelement <4 x float> %s, i32 2
+  call void @st(i32 %o, float %s0)
+  %o1 = add i32 %o, 1
+  call void @st(i32 %o1, float %s1)
+  %o2 = add i32 %o, 2
+  call void @st(i32 %o2, float %s2)
+  ret void
+}
+
+; the contrast of cell q (0..15) of image im from LDS: mean |P - mean(P)| over the 3 x 36 values
+define internal float @con(i32 %q, i32 %im) alwaysinline {
+entry:
+  %qx = and i32 %q, 3
+  %qy = lshr i32 %q, 2
+  %x0 = shl i32 %qx, 2
+  %y0 = shl i32 %qy, 2
+  %ib = mul i32 %im, 972
+  br label %l1
+l1:                                                  ; the per-channel means (texels row-major)
+  %k = phi i32 [ 0, %entry ], [ %k1, %l1 ]
+  %m0 = phi float [ 0.0, %entry ], [ %m0n, %l1 ]
+  %m1 = phi float [ 0.0, %entry ], [ %m1n, %l1 ]
+  %m2 = phi float [ 0.0, %entry ], [ %m2n, %l1 ]
+  %ky = udiv i32 %k, 6
+  %kr = mul i32 %ky, 6
+  %kx = sub i32 %k, %kr
+  %yy = add i32 %y0, %ky
+  %xx = add i32 %x0, %kx
+  %rr = mul i32 %yy, 18
+  %tt = add i32 %rr, %xx
+  %t3 = mul i32 %tt, 3
+  %o = add i32 %ib, %t3
+  %a0 = call float @ld(i32 %o)
+  %o1 = add i32 %o, 1
+  %a1 = call float @ld(i32 %o1)
+  %o2 = add i32 %o, 2
+  %a2 = call float @ld(i32 %o2)
+  %m0n = fadd float %m0, %a0
+  %m1n = fadd float %m1, %a1
+  %m2n = fadd float %m2, %a2
+  %k1 = add i32 %k, 1
+  %kc = icmp ult i32 %k1, 36
+  br i1 %kc, label %l1, label %d1, !llvm.loop !1
+d1:
+  %mu0 = fmul float %m0n, 0x3F9C71C720000000 ; 1/36
+  %mu1 = fmul float %m1n, 0x3F9C71C720000000
+  %mu2 = fmul float %m2n, 0x3F9C71C720000000
+  br label %l2
+l2:
+  %j = phi i32 [ 0, %d1 ], [ %j1, %l2 ]
+  %s = phi float [ 0.0, %d1 ], [ %sn, %l2 ]
+  %jy = udiv i32 %j, 6
+  %jr = mul i32 %jy, 6
+  %jx = sub i32 %j, %jr
+  %yy2 = add i32 %y0, %jy
+  %xx2 = add i32 %x0, %jx
+  %rr2 = mul i32 %yy2, 18
+  %tt2 = add i32 %rr2, %xx2
+  %u3 = mul i32 %tt2, 3
+  %p = add i32 %ib, %u3
+  %b0 = call float @ld(i32 %p)
+  %p1 = add i32 %p, 1
+  %b1 = call float @ld(i32 %p1)
+  %p2 = add i32 %p, 2
+  %b2 = call float @ld(i32 %p2)
+  %e0 = fsub float %b0, %mu0
+  %e1 = fsub float %b1, %mu1
+  %e2 = fsub float %b2, %mu2
+  %f0 = call float @llvm.fabs.f32(float %e0)
+  %f1 = call float @llvm.fabs.f32(float %e1)
+  %f2 = call float @llvm.fabs.f32(float %e2)
+  %s0 = fadd float %s, %f0
+  %s1 = fadd float %s0, %f1
+  %sn = fadd float %s1, %f2
+  %j1 = add i32 %j, 1
+  %jc = icmp ult i32 %j1, 36
+  br i1 %jc, label %l2, label %d2, !llvm.loop !1
+d2:
+  %r = fmul float %sn, 0x3F82F684C0000000 ; 1/108
+  ret float %r
+}
+
+; phase 2 of lane tid < 32: the contrast of (cell tid & 15, image tid >> 4) -> LDS [1944 + tid]
+define internal void @ctc(i32 %tid) alwaysinline {
+  %q = and i32 %tid, 15
+  %im = lshr i32 %tid, 4
+  %cv = call float @con(i32 %q, i32 %im)
+  %oc = add i32 %tid, 1944
+  call void @st(i32 %oc, float %cv)
+  ret void
+}
+
+; phase 3 of lane tid < 16: ctex of cell tid of the group -> CTEX
+define internal void @ctw(<4 x i32> %va3, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
+entry:
+  %ta = add i32 %tid, 1944
+  %tA = call float @ld(i32 %ta)
+  %tb = add i32 %tid, 1960
+  %tB = call float @ld(i32 %tb)
+  %sab = fadd float %tA, %tB
+  %ct = fmul float %sab, 0.5
+  %qx = and i32 %tid, 3
+  %qy = lshr i32 %tid, 2
+  %gx4 = shl i32 %gx, 2
+  %gy4 = shl i32 %gy, 2
+  %cx = add i32 %gx4, %qx
+  %cy = add i32 %gy4, %qy
+  %cell = icmp ult i32 %cy, 135
+  br i1 %cell, label %w, label %exit
+w:
+  %cr = mul i32 %cy, 240
+  %c = add i32 %cr, %cx
+  %c4 = shl i32 %c, 2
+  %o = add i32 %c4, 294912                           ; 0x48000
+  call void @llvm.amdgcn.raw.buffer.store.f32(float %ct, <4 x i32> %va3, i32 %o, i32 0, i32 0)
+  br label %exit
+exit:
+  ret void
+}
+
+define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
+entry:
+  %tp = load <8 x i32>, ptr addrspace(4) %tbl, align 32, !invariant.load !0
+  %ptc = getelementptr i8, ptr addrspace(4) %tbl, i64 32
+  %tc = load <8 x i32>, ptr addrspace(4) %ptc, align 32, !invariant.load !0
+  %psm = getelementptr i8, ptr addrspace(4) %tbl, i64 96
+  %sm = load <4 x i32>, ptr addrspace(4) %psm, align 16, !invariant.load !0
+  %pa3 = getelementptr i8, ptr addrspace(4) %tbl, i64 736
+  %va3 = load <4 x i32>, ptr addrspace(4) %pa3, align 16, !invariant.load !0
+  br label %lf
+lf:
+  %n = phi i32 [ 0, %entry ], [ %n1, %lfn ]
+  %n64 = shl i32 %n, 6
+  %it = add i32 %n64, %tid
+  %in = icmp ult i32 %it, 648
+  br i1 %in, label %lfl, label %lfn
+lfl:
+  call void @ld1(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, i32 %gx, i32 %gy, i32 %it)
+  br label %lfn
+lfn:
+  %n1 = add i32 %n, 1
+  %nc = icmp ult i32 %n1, 11
+  br i1 %nc, label %lf, label %f1, !llvm.loop !1
+f1:
+  call void @bar()
+  %h = icmp ult i32 %tid, 32
+  br i1 %h, label %c1, label %f2
+c1:
+  call void @ctc(i32 %tid)
+  br label %f2
+f2:
+  call void @bar()
+  %h2 = icmp ult i32 %tid, 16
+  br i1 %h2, label %c2, label %exit
+c2:
+  call void @ctw(<4 x i32> %va3, i32 %gx, i32 %gy, i32 %tid)
+  br label %exit
+exit:
+  ret void
+}
+
+attributes #0 = { "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }
+!0 = !{}
+!1 = distinct !{!1, !2}
+!2 = !{!"llvm.loop.unroll.disable"}

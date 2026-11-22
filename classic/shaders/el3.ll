@@ -10,9 +10,12 @@
 ; One thread per texel, a 64-lane group = 8x8 texels; a texel = 16 bilinear 2x2 averages (L1 texels) at unnormalised
 ; (8x + 1 + 2i, 8y + 1 + 2j), L2 = ((l00 + l10) + (l01 + l11)) / 4 of each 2x2 of them, L3 = the same of the 4 L2,
 ; then round(v * 65535).
+;   A3: the 4 L2 texels of each L3 texel are stored too (the 'q2' mid cost of ORDSEL's trigger / re-search samples them):
+; 480 x 270, 2_10_10_10 UNORM (r | g << 10 | b << 20), pitch 512, the same slots (B: r, A: r ^ 1), V#L2 at +0x1B0.
 ; A2's event bins (V#ORD +0, 10 x 8160 dwords) are zeroed here, by the B groups (32,640 threads, 3 dwords each), before
 ; ev8 adds into them.
-; table: +0x00 T#prev (A), +0x20 T#cur (B), +0x60 S#, +0x2A0 V#L3 (2 x 0x43800 bytes), +0x2C0 flags, +0x2D0 V#ORD
+; table: +0x00 T#prev (A), +0x20 T#cur (B), +0x60 S#, +0x1B0 V#L2 (2 x 0x87000 bytes), +0x2A0 V#L3 (2 x 0x43800 bytes),
+;        +0x2C0 flags, +0x2D0 V#ORD
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.v2i32(<2 x i32>, <4 x i32>, i32, i32, i32 immarg)
@@ -61,6 +64,62 @@ define internal <4 x float> @m8(<8 x i32> %t, <4 x i32> %sm, i32 %x, i32 %y) alw
   ret <4 x float> %r
 }
 
+; the L3 texel (x, y) as @m8, storing its 4 L2 texels
+define internal <4 x float> @m8s(<8 x i32> %t, <4 x i32> %sm, <4 x i32> %vl2, i32 %slot, i32 %x, i32 %y) alwaysinline {
+  %x0 = shl i32 %x, 3
+  %y0 = shl i32 %y, 3
+  %x1 = add i32 %x0, 4
+  %y1 = add i32 %y0, 4
+  %l00 = call <4 x float> @m4(<8 x i32> %t, <4 x i32> %sm, i32 %x0, i32 %y0)
+  %l10 = call <4 x float> @m4(<8 x i32> %t, <4 x i32> %sm, i32 %x1, i32 %y0)
+  %l01 = call <4 x float> @m4(<8 x i32> %t, <4 x i32> %sm, i32 %x0, i32 %y1)
+  %l11 = call <4 x float> @m4(<8 x i32> %t, <4 x i32> %sm, i32 %x1, i32 %y1)
+  %x2 = shl i32 %x, 1
+  %y2 = shl i32 %y, 1
+  %x2p = add i32 %x2, 1
+  %y2p = add i32 %y2, 1
+  call void @l2st(<4 x i32> %vl2, i32 %slot, i32 %x2, i32 %y2, <4 x float> %l00)
+  call void @l2st(<4 x i32> %vl2, i32 %slot, i32 %x2p, i32 %y2, <4 x float> %l10)
+  call void @l2st(<4 x i32> %vl2, i32 %slot, i32 %x2, i32 %y2p, <4 x float> %l01)
+  call void @l2st(<4 x i32> %vl2, i32 %slot, i32 %x2p, i32 %y2p, <4 x float> %l11)
+  %a01 = fadd <4 x float> %l00, %l10
+  %a23 = fadd <4 x float> %l01, %l11
+  %a = fadd <4 x float> %a01, %a23
+  %r = fmul <4 x float> %a, <float 0.25, float 0.25, float 0.25, float 0.25>
+  ret <4 x float> %r
+}
+
+; unorm10 of a channel: round(sat(v) * 1023)
+define internal i32 @u10(float %v) alwaysinline {
+  %a = call float @llvm.maxnum.f32(float %v, float 0.0)
+  %b = call float @llvm.minnum.f32(float %a, float 1.0)
+  %s = fmul float %b, 1023.0
+  %h = fadd float %s, 0.5
+  %q = fptoui float %h to i32
+  ret i32 %q
+}
+
+; the 2_10_10_10 word of an L2 texel into slot s at (x2, y2)
+define internal void @l2st(<4 x i32> %vl2, i32 %slot, i32 %x2, i32 %y2, <4 x float> %m) alwaysinline {
+  %r = extractelement <4 x float> %m, i32 0
+  %g = extractelement <4 x float> %m, i32 1
+  %b = extractelement <4 x float> %m, i32 2
+  %qr = call i32 @u10(float %r)
+  %qg = call i32 @u10(float %g)
+  %qb = call i32 @u10(float %b)
+  %qg1 = shl i32 %qg, 10
+  %qb1 = shl i32 %qb, 20
+  %w0 = or i32 %qr, %qg1
+  %w = or i32 %w0, %qb1
+  %row = shl i32 %y2, 9
+  %idx = add i32 %row, %x2
+  %ib = shl i32 %idx, 2
+  %sb = mul i32 %slot, 552960                      ; 0x87000 = 512 * 270 * 4
+  %off = add i32 %sb, %ib
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 %w, <4 x i32> %vl2, i32 %off, i32 0, i32 0)
+  ret void
+}
+
 ; unorm16 of a channel: round(sat(v) * 65535)
 define internal i32 @u16(float %v) alwaysinline {
   %a = call float @llvm.maxnum.f32(float %v, float 0.0)
@@ -71,9 +130,9 @@ define internal i32 @u16(float %v) alwaysinline {
   ret i32 %q
 }
 
-; the packed texel (r | g << 16, b) of L3 texel (x, y) of texture %t
-define internal <2 x i32> @texel(<8 x i32> %t, <4 x i32> %sm, i32 %x, i32 %y) alwaysinline {
-  %m = call <4 x float> @m8(<8 x i32> %t, <4 x i32> %sm, i32 %x, i32 %y)
+; the packed texel (r | g << 16, b) of L3 texel (x, y) of texture %t; its 4 L2 texels go to slot %slot of V#L2
+define internal <2 x i32> @texel(<8 x i32> %t, <4 x i32> %sm, <4 x i32> %vl2, i32 %slot, i32 %x, i32 %y) alwaysinline {
+  %m = call <4 x float> @m8s(<8 x i32> %t, <4 x i32> %sm, <4 x i32> %vl2, i32 %slot, i32 %x, i32 %y)
   %r = extractelement <4 x float> %m, i32 0
   %g = extractelement <4 x float> %m, i32 1
   %b = extractelement <4 x float> %m, i32 2
@@ -88,7 +147,7 @@ define internal <2 x i32> @texel(<8 x i32> %t, <4 x i32> %sm, i32 %x, i32 %y) al
 }
 
 ; thread tid of group (gx, gy): its texel into slot (B: r, A: r ^ 1); the B groups zero 3 dwords of the bins each
-define internal void @el3px(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vl3, <4 x i32> %vor, i32 %flags, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
+define internal void @el3px(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vl3, <4 x i32> %vor, <4 x i32> %vl2, i32 %flags, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
 entry:
   %isa = icmp uge i32 %gy, 17                       ; groups 17..33: A (cold dispatch only)
   br i1 %isa, label %img, label %zero
@@ -126,7 +185,7 @@ img:
   %iny = icmp ult i32 %y, 135
   br i1 %iny, label %wr, label %exit
 wr:
-  %px = call <2 x i32> @texel(<8 x i32> %t, <4 x i32> %sm, i32 %x, i32 %y)
+  %px = call <2 x i32> @texel(<8 x i32> %t, <4 x i32> %sm, <4 x i32> %vl2, i32 %slot, i32 %x, i32 %y)
   %row = shl i32 %y, 8
   %idx = add i32 %row, %x
   %ib = shl i32 %idx, 3
@@ -151,7 +210,9 @@ entry:
   %flags = load i32, ptr addrspace(4) %pfl, align 4, !invariant.load !0
   %por = getelementptr i8, ptr addrspace(4) %tbl, i64 720
   %vor = load <4 x i32>, ptr addrspace(4) %por, align 16, !invariant.load !0
-  call void @el3px(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vl3, <4 x i32> %vor, i32 %flags, i32 %gx, i32 %gy, i32 %tid)
+  %pl2 = getelementptr i8, ptr addrspace(4) %tbl, i64 432
+  %vl2 = load <4 x i32>, ptr addrspace(4) %pl2, align 16, !invariant.load !0
+  call void @el3px(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %vl3, <4 x i32> %vor, <4 x i32> %vl2, i32 %flags, i32 %gx, i32 %gy, i32 %tid)
   ret void
 }
 

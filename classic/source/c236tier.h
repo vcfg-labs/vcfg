@@ -64,12 +64,17 @@
      only with table +0x2C0 bit 0). ok8 (a thread per cell) marks fw-bw consistency, texture and 'ok'; ev8 finds the
      neighbour-layer occlusion events of the inconsistent textured cells and adds them, at 3 points along the back
      layer's path, into per-block bins (integer atomics); om8 box-sums the bins over 5x5 blocks into the order map
-     (front / back vector, valid). Nothing reads them yet (stage A3); their time is the 'ordA' column of 'C236 ms'.
+     (front / back vector, valid).
+   ORDGPU A3a: ORDSEL's trigger (D5SA_SPEC section 4, d5gc in the GPU form port/scan/ordgpu/ordselg.py): el3 also writes
+     the L2 images (2_10_10_10 UNORM, pitch 512, two slots like L3); ct8 (60 x 34 groups of 4x4 cells) the cell contrast,
+     tg8 (one group per F block) per 8 px cell the extent violation of F8 (ext8's taps), its back-layer order, its 'q2'
+     mid cost and the ambiguity -> WHY / C8 / E8 in the A3 state. Nothing reads them yet in "ordA"; their time is in the
+     'ordA' column of 'C236 ms'.
    Leaving the tier: to game vectors / c2 one real B (t[60] = t[61] = 1) as before; to the own flow (the governor's CHEAP,
    a shadow check of unconfirmed vectors or egomo) warm: the history is B of the last 2.36 frame, the net's encode of A
    and zero_evidence4 are refreshed in place (cv_own_enc_stale / cv_own_zev_stale -> t[62]), so the shadow judges. */
 #define CV_C236_FILE "/data/bb_probe/c236tier"
-#define CV_C236_WORK_BYTES 0x31D000u
+#define CV_C236_WORK_BYTES 0x583000u
 #define CV_C236_W16 W8_END       /* 120x68 float: tr8's arbiter map, read by warp8t (32,640 bytes) */
 #define CV_C236_TR8_AT 0x194000u /* tr8 code (256-byte aligned, after W16) */
 #define CV_C236_W8T_AT (CV_C236_TR8_AT + ((TR8_NWORDS * 4u + 0xFFu) & ~0xFFu))   /* warp8t code */
@@ -82,13 +87,20 @@
 #define CV_C236_OK8_AT (CV_C236_EP8_AT + ((EP8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_EV8_AT (CV_C236_OK8_AT + ((OK8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_OM8_AT (CV_C236_EV8_AT + ((EV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_EP 0x1C0000u     /* ORDGPU: F(g, b) 120x68 float2 at (2g + b) x 65280, C(g, b) float at 261120 + ... */
+#define CV_C236_CT8_AT (CV_C236_OM8_AT + ((OM8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_TG8_AT (CV_C236_CT8_AT + ((CT8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_EP 0x1D0000u     /* ORDGPU: F(g, b) 120x68 float2 at (2g + b) x 65280, C(g, b) float at 261120 + ... */
 #define CV_C236_EP_BYTES 391680u
-#define CV_C236_ORD 0x220000u    /* bins 10 x 8160 i32 at 0, cell bytes 2 x 8160 at 0x50000, order map float4 at 0x54000,
+#define CV_C236_ORD 0x230000u    /* bins 10 x 8160 i32 at 0, cell bytes 2 x 8160 at 0x50000, order map float4 at 0x54000,
                                     valid bytes at 0x74000 */
 #define CV_C236_ORD_BYTES 0x76000u
-#define CV_C236_L3 0x296000u     /* two slots of 240 x 135 texels, 16_16_16_16 UNORM, pitch 256 (el3 -> ep8 / ok8 / ev8) */
+#define CV_C236_L3 0x2A6000u     /* two slots of 240 x 135 texels, 16_16_16_16 UNORM, pitch 256 (el3 -> ep8 / ok8 / ev8) */
 #define CV_C236_L3_SLOT 0x43800u
+#define CV_C236_L2 0x32D000u     /* two slots of 480 x 270 texels, 2_10_10_10 UNORM, pitch 512 (el3 -> tg8 / rs8: 'q2' cost) */
+#define CV_C236_L2_SLOT 0x87000u
+#define CV_C236_A3 0x43B000u     /* WHY u8 240x136 at 0, C8 / E8 / CTEX / CB float at 0x8000 / 0x28000 / 0x48000 / 0x68000,
+                                    FMP[2] float2 at 0x88000 + p x 0x40000 (fM of the pair of parity p) */
+#define CV_C236_A3_BYTES 0x148000u
 #define CV_C236_TR_FILE "/data/bb_probe/c236tr"
 #define CV_C236_N 15u        /* stamps after: pyr8 me3 me2 gm8 fgs8 me1 mf8 ext8+xc8 pm8 ordA (el3 ep8 ok8 ev8 om8) tr8 phase8 warp8 rcas8 retain_b [+ depth_near] */
 #define CV_C236_WAIT 11u     /* WaitFlipDone(mid) before the 12th (phase8) */
@@ -102,13 +114,16 @@ _Static_assert(CV_C236_W16 + 120u * 68u * 4u <= CV_C236_TR8_AT && !(CV_C236_TR8_
 _Static_assert(CV_C236_PM8_AT + PM8_NWORDS * 4u <= CV_C236_PM, "tr8 + warp8t + ext8 + xc8 + pm8 before the map");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_WORK_BYTES, "pm8's map fits the tier's work");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_EL3_AT, "ORDGPU code after pm8's map");
-_Static_assert(CV_C236_OM8_AT + OM8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 code before the fields");
+_Static_assert(CV_C236_TG8_AT + TG8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tg8 code before the fields");
+_Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2 && CV_C236_L2_SLOT == 512u * 270u * 4u, "L2 slots after L3");
+_Static_assert(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + CV_C236_A3_BYTES <= CV_C236_WORK_BYTES, "A3 state");
+_Static_assert(0x88000u + 2u * 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout");
 _Static_assert(CV_C236_EP_BYTES == 4u * 120u * 68u * 8u + 4u * 120u * 68u * 4u, "F0 F1 of both grids + their costs");
 _Static_assert(CV_C236_EP + CV_C236_EP_BYTES <= CV_C236_ORD && CV_C236_ORD + CV_C236_ORD_BYTES <= CV_C236_L3, "fields, events");
 _Static_assert(10u * 8160u * 4u <= 0x50000u && 0x50000u + 2u * 8160u <= 0x54000u && 0x54000u + 8160u * 16u <= 0x74000u &&
                0x74000u + 8160u <= CV_C236_ORD_BYTES, "bins, cell bytes, order map, valid bytes");
 _Static_assert(CV_C236_L3_SLOT == 256u * 135u * 8u && !(CV_C236_L3 & 0xFFu), "L3 slot: pitch 256, 8 bytes per texel");
-_Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_WORK_BYTES, "the two L3 slots fit the tier's work");
+
 _Static_assert(W8_V3 < W8_V2 && W8_V2 < W8_FA && W8_FA < W8_FB && W8_FB < W8_MISC && W8_MISC < W8_S2, "2.36 field history is one range");
 _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the wait stamp is CV_COUNT + 1)");
 
@@ -206,7 +221,7 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
         lg("C236: arbiter %s (%s): %s\n", on == 4u ? "ordA (trp+extsel + ORDSEL endpoint fields, output unchanged)" :
            on == 3u ? "own (trp+extsel+stationarity)" : on == 2u ? "trp+extsel" : on ? "trp" : "off",
            file ? "from " CV_C236_TR_FILE : "default, no " CV_C236_TR_FILE,
-           on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 (fA / fB, events, order map: the 'ordA' column; nothing "
+           on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 (fA / fB, events, order map, trigger: the 'ordA' column; nothing "
                       "reads them yet) + tr8 + warp8t" :
            on == 3u ? "ext8 + xc8 + pm8 (own-flow stationarity map) + tr8 + warp8t" :
            on == 2u ? "ext8 + xc8 (layer order re-selection) + tr8 + warp8t" :
@@ -259,6 +274,8 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_OK8_AT, ok8_code, OK8_NWORDS * 4u);
     memcpy(w + CV_C236_EV8_AT, ev8_code, EV8_NWORDS * 4u);
     memcpy(w + CV_C236_OM8_AT, om8_code, OM8_NWORDS * 4u);
+    memcpy(w + CV_C236_CT8_AT, ct8_code, CT8_NWORDS * 4u);
+    memcpy(w + CV_C236_TG8_AT, tg8_code, TG8_NWORDS * 4u);
     cv_c236_pm_seq = 0u;   /* new memory: no previous stationarity map */
     cv_c236_ep_seq = 0u;   /* ... and no previous endpoint fields / L3 image */
     CV_SFENCE();
@@ -373,6 +390,19 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         make_v(tb + 172, wk + CV_C236_EP, CV_C236_EP_BYTES);
         tb[176] = ep_prev | (r << 1);
         make_v(tb + 180, wk + CV_C236_ORD, CV_C236_ORD_BYTES);
+        /* A3: +0x1B0 V#L2 (el3's store), +0x1C0 / +0x1E0 T#L2 of the two slots, +0x2E0 V#A3 */
+        make_v(tb + 108, wk + CV_C236_L2, 2u * CV_C236_L2_SLOT);
+        for (uint32_t sl = 0; sl < 2u; sl++) {
+            uint32_t *t = tb + 112 + 8u * sl;
+            uint64_t a = wk + CV_C236_L2 + sl * CV_C236_L2_SLOT;
+            t[0] = (uint32_t)(a >> 8);
+            t[1] = (uint32_t)((a >> 40) & 0xFFu) | (9u << 20);                               /* 2_10_10_10, UNORM */
+            t[2] = 479u | (269u << 14);
+            t[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | (8u << 20) | (9u << 28);         /* XYZW, linear aligned, 2D */
+            t[4] = 511u << 13;
+            t[5] = 0u; t[6] = 0u; t[7] = 0u;
+        }
+        make_v(tb + 184, wk + CV_C236_A3, CV_C236_A3_BYTES);
     }
     cv_c236_ep_seq = ep_on ? seq + 1u : 0u;
     /* the history has its own T# (1920 pitch, linear); all three with the data format read once by the caller */
@@ -421,6 +451,8 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         C236_SET_ABS(wk + CV_C236_OK8_AT, OK8_RSRC1, OK8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER();
         C236_SET_ABS(wk + CV_C236_EV8_AT, EV8_RSRC1, EV8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER();
         C236_SET_ABS(wk + CV_C236_OM8_AT, OM8_RSRC1, OM8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_CT8_AT, CT8_RSRC1, CT8_RSRC2); C236_DISPATCH(60u, 34u); PASS_BARRIER();     /* A3a */
+        C236_SET_ABS(wk + CV_C236_TG8_AT, TG8_RSRC1, TG8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
     }
     C236_STAMP(9u);
     if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */
