@@ -8,7 +8,7 @@
 ; minority, else the one farther from the camera; secondary rint(v / 2) in 8 bits (|.| <= 254, else no split);
 ; primary = group mean (float), low 12 / 8 bits = the split, the 4-bit mask; an unsplit block = the quadrant mean with
 ; the 4 low x bits cleared. Written in place into F cur (V#F +0x100), which tr8, phase8 / warp8t and the next pair's
-; me1 then read. Nothing is written on a fade frame (misc dword 7: me1 zeroed the field; the model zeroes ORDSEL's F).
+; me1 then read; an unchanged block exits before the order lookups and the 2-means. Nothing is written on a fade frame (misc dword 7: me1 zeroed the field; the model zeroes ORDSEL's F).
 ; One thread per block, 128 x 1 groups.
 ; table: +0x100 V#F cur, +0x120 V#misc, +0x2C0 flags (bit 1 r), +0x2D0 V#ORD, +0x2E0 V#A3
 target triple = "amdgcn--"
@@ -169,10 +169,7 @@ define internal { <2 x float>, <2 x float>, float, i1 } @quad(<4 x i32> %vf, <4 
   %cy = call i32 @llvm.smin.i32(i32 %cy0, i32 134)
   %fM = call <2 x float> @a3v(<4 x i32> %va3, i32 %fb, i32 %cx, i32 %cy)
   %F8 = call <2 x float> @subv(<4 x i32> %vf, i32 %cx, i32 %cy)
-  %mx = extractelement <2 x float> %fM, i32 0
-  %my = extractelement <2 x float> %fM, i32 1
-  %o = call float @order(<4 x i32> %vor, i32 %cx, i32 %cy, float %mx, float %my)
-  %fr = select i1 %in, float %o, float 0.0
+  %fr = select i1 %in, float 0.0, float 0.0               ; the front is computed later (changed blocks only)
   %s0 = insertvalue { <2 x float>, <2 x float>, float, i1 } undef, <2 x float> %fM, 0
   %s1 = insertvalue { <2 x float>, <2 x float>, float, i1 } %s0, <2 x float> %F8, 1
   %s2 = insertvalue { <2 x float>, <2 x float>, float, i1 } %s1, float %fr, 2
@@ -301,10 +298,6 @@ entry:
   %e1 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q1, 1
   %e2 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q2, 1
   %e3 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q3, 1
-  %f0 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q0, 2
-  %f1 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q1, 2
-  %f2 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q2, 2
-  %f3 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q3, 2
   %v0 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q0, 3
   %v1 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q1, 3
   %v2 = extractvalue { <2 x float>, <2 x float>, float, i1 } %Q2, 3
@@ -325,6 +318,32 @@ entry:
   %c01 = or i1 %c0, %c1
   %c23 = or i1 %c2, %c3
   %chg = or i1 %c01, %c23
+  br i1 %chg, label %full, label %nochg
+nochg:
+  ret { <2 x i32>, i1 } zeroinitializer
+full:
+  ; the front of each quadrant (order of fM; the last row 135 counts 0)
+  %x2 = shl i32 %bx, 1
+  %y2 = shl i32 %by, 1
+  %x2p = add i32 %x2, 1
+  %y2p = add i32 %y2, 1
+  %y2pc = call i32 @llvm.smin.i32(i32 %y2p, i32 134)
+  %q0x = extractelement <2 x float> %q0, i32 0
+  %q0y = extractelement <2 x float> %q0, i32 1
+  %q1x = extractelement <2 x float> %q1, i32 0
+  %q1y = extractelement <2 x float> %q1, i32 1
+  %q2x = extractelement <2 x float> %q2, i32 0
+  %q2y = extractelement <2 x float> %q2, i32 1
+  %q3x = extractelement <2 x float> %q3, i32 0
+  %q3y = extractelement <2 x float> %q3, i32 1
+  %o0 = call float @order(<4 x i32> %vor, i32 %x2, i32 %y2, float %q0x, float %q0y)
+  %o1 = call float @order(<4 x i32> %vor, i32 %x2p, i32 %y2, float %q1x, float %q1y)
+  %o2 = call float @order(<4 x i32> %vor, i32 %x2, i32 %y2pc, float %q2x, float %q2y)
+  %o3 = call float @order(<4 x i32> %vor, i32 %x2p, i32 %y2pc, float %q3x, float %q3y)
+  %f0 = select i1 %v0, float %o0, float 0.0
+  %f1 = select i1 %v1, float %o1, float 0.0
+  %f2 = select i1 %v2, float %o2, float 0.0
+  %f3 = select i1 %v3, float %o3, float 0.0
   ; 2-means: seeds q0 and the farthest quadrant from it (first max)
   %n1 = call float @vd(<2 x float> %q1, <2 x float> %q0)
   %n2 = call float @vd(<2 x float> %q2, <2 x float> %q0)

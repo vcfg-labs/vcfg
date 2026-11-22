@@ -9,7 +9,8 @@
 ;        cost = CB (the re-search's q2 cost) on triggered cells, else C8, and for a moved cell (> .01) both costs on the
 ;        full 6x6 L1 window (4x4 core + ring .5, the same fetches)
 ;   keep_front: never from the local front layer (order(F8) > 0) to anything else (order(fM) <= 0)
-; -> FMP[r] (= fM_prev of the next pair). One thread per cell (510 x 1 groups); the windows only on changed cells.
+; -> FMP[r] (= fM_prev of the next pair). One thread per cell (510 x 1 groups); an unchanged cell (fM == F8) exits at
+; once (every guard keeps it); the windows only on changed cells.
 ; table: +0x00 T#prev, +0x20 T#cur, +0x60 S#, +0x100 V#F cur, +0x2B0 V#EP, +0x2C0 flags (bit 1 r), +0x2D0 V#ORD, +0x2E0 V#A3
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
@@ -475,6 +476,13 @@ go:
   %r = and i32 %r0, 1
   %fb = call i32 @fmp(i32 %r)
   %fM0 = call <2 x float> @a3v(<4 x i32> %va3, i32 %fb, i32 %cx, i32 %cy)
+  %m0xe = extractelement <2 x float> %fM0, i32 0
+  %m0ye = extractelement <2 x float> %fM0, i32 1
+  %ex = fcmp oeq float %m0xe, %f8x
+  %ey = fcmp oeq float %m0ye, %f8y
+  %same = and i1 %ex, %ey
+  br i1 %same, label %exit, label %go2
+go2:
   %why = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
   %tl = call float @tolv(float %f8x, float %f8y)
   ; verify_vis
@@ -492,7 +500,7 @@ vv:
   %fM1v = select i1 %vbad, <2 x float> %F8, <2 x float> %fM0
   br label %hpc
 hpc:
-  %fM1 = phi <2 x float> [ %fM0, %go ], [ %fM1v, %vv ]
+  %fM1 = phi <2 x float> [ %fM0, %go2 ], [ %fM1v, %vv ]
   %d1 = call float @vd(<2 x float> %fM1, <2 x float> %F8)
   %ch1 = fcmp ogt float %d1, %tl
   br i1 %ch1, label %hh, label %acc

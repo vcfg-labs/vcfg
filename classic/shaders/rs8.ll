@@ -13,7 +13,7 @@
 ; ctex >= .006 and where vis(v) >= 1.5), lowest key, first; an ambiguous cell (WHY & 8): among S <= min S + .01 the one
 ; nearest fM_prev (F8 without it).
 ; Layout as ep8: a 64-lane group = 8 x 2 cells x 4 q2 points (30 x 68 groups); per candidate 2 fetches per lane, the cell's
-; 4 point costs through LDS; S / C of every candidate in LDS for the choice.
+; 4 point costs through LDS; S / C of every candidate in LDS for the choice; a group without an active cell skips the round.
 ; table: +0x60 S#, +0xF0 V#V2, +0x100 V#F cur, +0x120 V#misc, +0x1C0 / +0x1E0 T#L2, +0x2B0 V#EP, +0x2C0 flags,
 ;        +0x2D0 V#ORD, +0x2E0 V#A3
 target triple = "amdgcn--"
@@ -444,18 +444,19 @@ define internal float @vis(<4 x i32> %vep, <4 x i32> %vor, i32 %cx, i32 %cy, flo
   ret float %s
 }
 
+
 %Set = type { <2 x float>, <2 x float>, <2 x float>, <2 x float>, <4 x float>, <4 x i32>, <4 x i32>, i32 }
 
-; [bank * 64 + lane] q2 point costs; [128 + 18 q + i] S of candidate i of cell q, [416 + 18 q + i] its q2 cost
-@lds = internal addrspace(3) global [704 x float] undef, align 16
+; [bank * 64 + lane] q2 point costs; [128 + 18 q + i] S of candidate i of cell q, [416 + 18 q + i] its q2 cost, [704 + lane] active
+@lds = internal addrspace(3) global [768 x float] undef, align 16
 
 define internal void @st(i32 %o, float %v) alwaysinline {
-  %p = getelementptr [704 x float], ptr addrspace(3) @lds, i32 0, i32 %o
+  %p = getelementptr [768 x float], ptr addrspace(3) @lds, i32 0, i32 %o
   store float %v, ptr addrspace(3) %p, align 4
   ret void
 }
 define internal float @ld(i32 %o) alwaysinline {
-  %p = getelementptr [704 x float], ptr addrspace(3) @lds, i32 0, i32 %o
+  %p = getelementptr [768 x float], ptr addrspace(3) @lds, i32 0, i32 %o
   %v = load float, ptr addrspace(3) %p, align 4
   ret float %v
 }
@@ -882,6 +883,25 @@ define internal float @ccost(i32 %base, i32 %i, i32 %rd, float %c8, float %cb0) 
   ret float %c
 }
 
+; any active cell in the group (LDS [704 + 4 q])
+define internal i1 @anyact() alwaysinline {
+entry:
+  br label %l
+l:
+  %k = phi i32 [ 0, %entry ], [ %k1, %l ]
+  %a = phi float [ 0.0, %entry ], [ %an, %l ]
+  %k4 = shl i32 %k, 2
+  %o = add i32 %k4, 704
+  %v = call float @ld(i32 %o)
+  %an = call float @llvm.maxnum.f32(float %a, float %v)
+  %k1 = add i32 %k, 1
+  %kc = icmp ult i32 %k1, 16
+  br i1 %kc, label %l, label %d, !llvm.loop !1
+d:
+  %r = fcmp ogt float %an, 0.5
+  ret i1 %r
+}
+
 ; the round of the group (all lanes run every candidate; the barriers are uniform)
 define internal void @round(<8 x i32> %ta, <8 x i32> %tb, <4 x i32> %sm, <4 x i32> %vf, <4 x i32> %v2, <4 x i32> %va3, <4 x i32> %vep,
                             <4 x i32> %vor, i32 %flags, <2 x float> %cam, i32 %rd, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
@@ -910,7 +930,13 @@ entry:
   %act0 = icmp ne i32 %acti, 0
   %q18 = mul i32 %q, 18
   %q4 = shl i32 %q, 2
-  br label %loop
+  ; the group's early-out: no cell of the group takes part in this round -> straight to the writes (S0 / FMP keep)
+  %af = select i1 %act0, float 1.0, float 0.0
+  %ao = add i32 %tid, 704
+  call void @st(i32 %ao, float %af)
+  call void @bar()
+  %any = call i1 @anyact()
+  br i1 %any, label %loop, label %fin
 loop:
   %i = phi i32 [ 0, %entry ], [ %i1, %wn ]
   %v = call <2 x float> @rcand(<4 x i32> %vf, <4 x i32> %v2, <4 x i32> %va3, i32 %flags, <2 x float> %cam, i32 %rd, i32 %i,

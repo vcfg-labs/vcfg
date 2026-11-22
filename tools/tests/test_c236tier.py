@@ -776,12 +776,11 @@ static void test_ownflow_tier(void)
     /* 20 s of frames: the 'C236 ms:' line, PASSES counts the 2.36 frames in its canvas total; in "ord" (ORDGPU cost
        probe) also the per-pass 'C236 ord ms:' line from the 13 debug stamps of the ORDSEL passes */
     log_clear();
-    cv_c236_tr = 5u;
-    for (int i = 0; i < 640; i++) run_one(33367u, 3000u, 6000u, 0.f);
+    for (int i = 0; i < 640; i++) { cv_c236_tr = 5u; run_one(33367u, 3000u, 6000u, 0.f); }   /* (the io thread re-reads c236tr) */
     cv_c236_tr = 2u;
     ASSERT(seen("C236 ms: pyr8 ") && seen(" ext8 ") && seen(" ordA ") && seen(" tr8 ") && seen(" retain_b ") && seen("canvas total"));
     ASSERT(seen("C236 ord ms: el3 ") && seen(" ep8 ") && seen(" ct8 ") && seen(" tg8 ") && seen(" rs8 ") && seen(" wx8 ") &&
-           seen(" gd8 ") && seen(" pk8 ") && seen(" ord frames "));
+           seen(" gd8 ") && seen(" pk8 ") && seen("(ord frames "));
     {
         /* the stamps: 13 bottom-of-pipe writes at stamp indices 100..112 after the ORDSEL passes of an ord frame */
         ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);

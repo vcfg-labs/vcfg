@@ -164,6 +164,13 @@ static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_c
 static volatile uint32_t cv_c236_tr = 2u;
 static uint32_t cv_c236_pm_seq;   /* seq + 1 of the last frame that ran pm8 (0: none) */
 static uint32_t cv_c236_ep_seq;   /* ORDGPU: seq + 1 of the last frame that ran el3 + ep8 (0: none) */
+/* ORDGPU cost probe: 13 bottom-of-pipe stamps after the ORDSEL passes (stamp indices CV_C236_DST..+12, unused by the
+   tier's own CV_C236_N stamps) -> the 'C236 ord ms' line per pass; cv_c236_ordp: the pending frame wrote them */
+#define CV_C236_DST 100u
+#define CV_C236_DN 13u
+_Static_assert(CV_C236_DST > CV_C236_N + 1u && CV_C236_DST + CV_C236_DN < CV_COUNT, "ORDSEL debug stamps inside the stamp page");
+static uint32_t cv_c236_ordp, cv_c236_ord_n;
+static uint64_t cv_c236_ord_ticks[CV_C236_DN];
 static uint32_t cv_c236_tr_logged = 0xFFFFFFFFu;
 static uint64_t cv_c236_tr_t;
 
@@ -462,27 +469,31 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     C236_STAMP(7u);
     if (pm_on) { C236_SET_ABS(wk + CV_C236_PM8_AT, PM8_RSRC1, PM8_RSRC2); C236_DISPATCH(60u, 34u); PASS_BARRIER(); }   /* map */
     C236_STAMP(8u);
+#define C236_DSTAMP(j) do { p = canvas_stamp(p, ts + (CV_C236_DST + (j)) * 8u, 1, 0); } while (0)
     if (ep_on) {   /* ORDGPU: L3 images (B; A too unless it is the previous B) + zeroed bins, fA / fB, events, order map */
-        C236_SET_ABS(wk + CV_C236_EL3_AT, EL3_RSRC1, EL3_RSRC2); C236_DISPATCH(30u, ep_prev ? 17u : 34u); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_EL3_AT, EL3_RSRC1, EL3_RSRC2); C236_DISPATCH(30u, ep_prev ? 17u : 34u); PASS_BARRIER(); C236_DSTAMP(0u);
         C236_SET_ABS(wk + CV_C236_EP8_AT, EP8_RSRC1, EP8_RSRC2);
         for (uint32_t rd = 0; rd < 2u; rd++) {
             *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = rd;   /* COMPUTE_USER_DATA_2: 0 seeds, 1 refinement */
-            C236_DISPATCH(15u, 68u); PASS_BARRIER();
+            C236_DISPATCH(15u, 68u); PASS_BARRIER(); C236_DSTAMP(1u + rd);
         }
-        C236_SET_ABS(wk + CV_C236_OK8_AT, OK8_RSRC1, OK8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER();
-        C236_SET_ABS(wk + CV_C236_EV8_AT, EV8_RSRC1, EV8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER();
-        C236_SET_ABS(wk + CV_C236_OM8_AT, OM8_RSRC1, OM8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER();
-        C236_SET_ABS(wk + CV_C236_CT8_AT, CT8_RSRC1, CT8_RSRC2); C236_DISPATCH(60u, 34u); PASS_BARRIER();     /* A3a */
-        C236_SET_ABS(wk + CV_C236_TG8_AT, TG8_RSRC1, TG8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_OK8_AT, OK8_RSRC1, OK8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER(); C236_DSTAMP(3u);
+        C236_SET_ABS(wk + CV_C236_EV8_AT, EV8_RSRC1, EV8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER(); C236_DSTAMP(4u);
+        C236_SET_ABS(wk + CV_C236_OM8_AT, OM8_RSRC1, OM8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); C236_DSTAMP(5u);
+        C236_SET_ABS(wk + CV_C236_CT8_AT, CT8_RSRC1, CT8_RSRC2); C236_DISPATCH(60u, 34u); PASS_BARRIER(); C236_DSTAMP(6u);   /* A3a */
+        C236_SET_ABS(wk + CV_C236_TG8_AT, TG8_RSRC1, TG8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); C236_DSTAMP(7u);
         C236_SET_ABS(wk + CV_C236_RS8_AT, RS8_RSRC1, RS8_RSRC2);                                           /* A3b */
         for (uint32_t rd = 0; rd < 2u; rd++) {
             *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = rd;   /* COMPUTE_USER_DATA_2: 0 seeds, 1 refinement */
-            C236_DISPATCH(30u, 68u); PASS_BARRIER();
+            C236_DISPATCH(30u, 68u); PASS_BARRIER(); C236_DSTAMP(8u + rd);
         }
-        C236_SET_ABS(wk + CV_C236_WX8_AT, WX8_RSRC1, WX8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
-        C236_SET_ABS(wk + CV_C236_GD8_AT, GD8_RSRC1, GD8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_WX8_AT, WX8_RSRC1, WX8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); C236_DSTAMP(10u);
+        C236_SET_ABS(wk + CV_C236_GD8_AT, GD8_RSRC1, GD8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER(); C236_DSTAMP(11u);
         if (trp == 5u) { C236_SET_ABS(wk + CV_C236_PK8_AT, PK8_RSRC1, PK8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); }   /* A3c */
+        C236_DSTAMP(12u);
     }
+    cv_c236_ordp = (uint32_t)ep_on;
+#undef C236_DSTAMP
     C236_STAMP(9u);
     if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */
     C236_STAMP(10u);
@@ -547,6 +558,13 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     cv_c236_dcb += t[CV_C236_N] > t[0] && t[CV_C236_N] - t[0] > fence ? t[CV_C236_N] - t[0] - fence : 0;
     cv_c236_n++;
     if (cv_pend_c236 == 2u) cv_c236_rep_n++;
+    if (cv_c236_ordp) {   /* ORDGPU: the per-pass debug stamps (pass 0 starts at the tier's stamp 9, after pm8) */
+        for (uint32_t j = 0; j < CV_C236_DN; ++j) {
+            uint64_t a = j ? t[CV_C236_DST + j - 1u] : t[9], b = t[CV_C236_DST + j];
+            cv_c236_ord_ticks[j] += b >= a ? b - a : 0;
+        }
+        cv_c236_ord_n++;
+    }
     uint64_t now = sceKernelGetProcessTime();
     if (!cv_c236_log_t) cv_c236_log_t = now;
     if (!cv_rate || now < cv_c236_log_t + CV_C236_LOG_US) return;
@@ -561,6 +579,16 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
        s * k[11], __atomic_load_n(&cv_c236_tr, __ATOMIC_RELAXED) ? "warp8t" : "warp8", s * k[12], s * k[13], s * k[14], pyr, mot, wp,
        pyr + mot + wp, s * cv_c236_dcb, cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears,
        cv_c236_moving_n, cv_c236_exc_n, cv_gov_tier, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
+    if (cv_c236_ord_n) {
+        double so = 1.0 / ((double)cv_rate * cv_c236_ord_n), tot = 0;
+        const uint64_t *o = cv_c236_ord_ticks;
+        for (uint32_t j = 0; j < CV_C236_DN; ++j) tot += so * o[j];
+        lg("C236 ord ms: el3 %.3f ep8 %.3f+%.3f ok8 %.3f ev8 %.3f om8 %.3f ct8 %.3f tg8 %.3f rs8 %.3f+%.3f wx8 %.3f gd8 %.3f "
+           "pk8 %.3f = %.3f (ord frames %u)\n", so * o[0], so * o[1], so * o[2], so * o[3], so * o[4], so * o[5], so * o[6],
+           so * o[7], so * o[8], so * o[9], so * o[10], so * o[11], so * o[12], tot, cv_c236_ord_n);
+        memset(cv_c236_ord_ticks, 0, sizeof(cv_c236_ord_ticks));
+        cv_c236_ord_n = 0u;
+    }
     memset(cv_c236_ticks, 0, sizeof(cv_c236_ticks));
     cv_c236_fence = cv_c236_dcb = 0;
     cv_c236_n = cv_c236_rep_n = cv_c236_on_n = cv_c236_off_n = cv_c236_clears = cv_c236_moving_n = cv_c236_exc_n = 0u;
