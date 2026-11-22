@@ -773,10 +773,31 @@ static void test_ownflow_tier(void)
     /* the governor samples 2.36 frames (route 0) and keeps the tier while on time */
     ASSERT(cv_gov_tier == tier0 && tier0 == CV_GOV_FULL && cv_gov_route_id == 0u && (cv_gov_n > n0 || cv_gov_n == CV_GOV_WIN));
     ASSERT(c236_allocs == allocs0);   /* canvas_build never takes memory */
-    /* 20 s of frames: the 'C236 ms:' line, PASSES counts the 2.36 frames in its canvas total */
+    /* 20 s of frames: the 'C236 ms:' line, PASSES counts the 2.36 frames in its canvas total; in "ord" (ORDGPU cost
+       probe) also the per-pass 'C236 ord ms:' line from the 13 debug stamps of the ORDSEL passes */
     log_clear();
+    cv_c236_tr = 5u;
     for (int i = 0; i < 640; i++) run_one(33367u, 3000u, 6000u, 0.f);
+    cv_c236_tr = 2u;
     ASSERT(seen("C236 ms: pyr8 ") && seen(" ext8 ") && seen(" ordA ") && seen(" tr8 ") && seen(" retain_b ") && seen("canvas total"));
+    ASSERT(seen("C236 ord ms: el3 ") && seen(" ep8 ") && seen(" ct8 ") && seen(" tg8 ") && seen(" rs8 ") && seen(" wx8 ") &&
+           seen(" gd8 ") && seen(" pk8 ") && seen(" ord frames "));
+    {
+        /* the stamps: 13 bottom-of-pipe writes at stamp indices 100..112 after the ORDSEL passes of an ord frame */
+        ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
+        cv_c236_tr = 5u;
+        ASSERT(build_only(33367u) > 0u);
+        uint64_t sb = (uint64_t)(uintptr_t)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+        uint32_t found = 0;
+        for (uint32_t k = 0; k + 3u < last_n; k++)
+            if ((dcb[k] >> 8 & 0xFFu) == 0x47u && dcb[k + 1] == 0x528u) {
+                uint64_t a = (uint64_t)dcb[k + 2] | ((uint64_t)(dcb[k + 3] & 0xFFFFu) << 32);
+                if (a >= sb + 100u * 8u && a <= sb + 112u * 8u && !((a - sb) & 7u)) found |= 1u << (uint32_t)((a - sb) / 8u - 100u);
+            }
+        ASSERT(found == 0x1FFFu);
+        stamp_and_harvest(3000u, 6000u, 0.f);
+        cv_c236_tr = 2u;
+    }
     {
         extern char *strchr(const char *, int);
         const char *cl = strstr(logbuf, "C236 ms:"), *ce = strchr(cl, '\n');
