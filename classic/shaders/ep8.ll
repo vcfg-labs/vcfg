@@ -1,24 +1,21 @@
 ; user_sgprs=3
 ; tgid_y=1
-; ORDGPU A1 (2.36 canvas tier only, c236tr "ordA"; never the classic path): the ORDSEL endpoint fields fA (A grid) and
-; fB (B grid), 16 px cells (120 x 68), as E:/ngfg/port/scan/newsearch/ns.py EPO.run with the port target d5gl4 (D5SA_SPEC
-; section 1, d5g + ep_l2): PatchMatch (Jacobi) on the 2x2-averaged L1 (= L2, el2's 480 x 270 images, sampled bilinear),
-; 4x4 points per cell, no ring, cost = mean over the 16 points of min(mean_c |T(p + s v / 4) - S(p)|, .15), + .05 when
-; the cell centre lands outside the frame (fA: S = A, T = B, s = -1; fB: S = B, T = A, s = +1).
-; Rounds (user SGPR 2 = rd, one dispatch each, 30 x 136 groups: gy < 68 the A grid, gy >= 68 the B grid):
+; ORDGPU A1' (2.36 canvas tier only, c236tr "ordA" / "ord"; never the classic path): the ORDSEL endpoint fields fA (A
+; grid) and fB (B grid), 16 px cells (120 x 68), as E:/ngfg/port/scan/newsearch/ns.py EPO.run with the port target d5gc
+; (D5SA_SPEC section 1, ep_l3, it_e 0): costs on the 4x4-averaged L1 (= L3 mip, el3's 240 x 135 images, sampled
+; bilinear), the cell's 2x2 L3 texels, no ring, cost = mean over the 4 points of min(mean_c |T(p + s v / 8) - S(p)|, .15),
+; + .05 when the cell centre lands outside the image (fA: S = A, T = B, s = -1; fB: S = B, T = A, s = +1).
+; Rounds (user SGPR 2 = rd, one dispatch each, 15 x 68 groups: gy < 34 the A grid, gy >= 34 the B grid):
 ;   rd 0 seeds: 0, camera (gm8 x 4), V2 x 4 at (+-16, +-16) px (dy outer), prev fB at c (flags bit 0), for fB also prev
 ;        fB at c + v0 (v0 = prev fB at c); first best kept (strict <), no regulariser.   -> F0, C0
-;   rd 1, 2 propagation d = 1, 2: ref = 3x3 median (per component, edge-clamped) of the round's input field, the
-;        incumbent re-scored + .004 min(|v - ref|, 16) / 4, candidates F(y, x + d), F(y, x - d), F(y + d, x), F(y - d, x),
-;        ref, each + the same regulariser.                                                  F0 -> F1, F1 -> F0
-;   rd 3 refinement +-1 px: ref = median of the input, incumbent not re-scored, 8 candidates v + (dx, dy) (dy outer).
+;   rd 1 refinement +-1 px: ref = 3x3 median (per component, edge-clamped) of F0, incumbent not re-scored, 8 candidates
+;        v + (dx, dy) (dy outer), each + .004 min(|v - ref|, 16) / 4.
 ;        F0 -> F1 (final: fA = F1 of grid 0, fB = F1 of grid 1, its cost C1; fB is the next pair's prev fB).
-; Layout (tr8 lesson: lanes read contiguous texels): a 64-lane group = 4 cells in a row x 16 points (lane = 16 q + 4 py
-; + px); per candidate each lane fetches its point (1 bilinear fetch), stores d in LDS (2 banks alternating), one
-; barrier, and every lane of a cell sums the cell's 16 values in point order (identical state in the 16 lanes); lane
-; px = py = 0 writes the cell.
-; table: +0x60 S#, +0xF0 V#V2 (60x34 int16 x2, L2 px), +0x120 V#misc (dwords 4, 5 = gm8, L2 px), +0x260 T#L2 slot 0,
-;        +0x280 T#L2 slot 1 (B in slot r, A in r ^ 1), +0x2B0 V#EP (F(g, b) float2 at (2g + b) x 65280, C(g, b) float at
+; Layout: a 64-lane group = 8 x 2 cells x 4 points (lane = 4 q + 2 py + px, cell q = (q & 7, q >> 3)); per candidate each
+; lane fetches its point (1 bilinear fetch), stores d in LDS (2 banks alternating), one barrier, and every lane of a cell
+; sums the cell's 4 values in point order (identical state in the 4 lanes); lane px = py = 0 writes the cell.
+; table: +0x60 S#, +0xF0 V#V2 (60x34 int16 x2, L2 px), +0x120 V#misc (dwords 4, 5 = gm8, L2 px), +0x260 T#L3 slot 0,
+;        +0x280 T#L3 slot 1 (B in slot r, A in r ^ 1), +0x2B0 V#EP (F(g, b) float2 at (2g + b) x 65280, C(g, b) float at
 ;        261120 + (2g + b) x 32640), +0x2C0 flags (bit 0 prev valid, bit 1 parity r)
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
@@ -57,11 +54,11 @@ define internal void @st(i32 %o, float %v) alwaysinline {
   ret void
 }
 
-; the source texel of the lane's point: S at (4 cx + px + .5, 4 cy + py + .5) (bottom rows clamp = the model's
+; the source texel of the lane's point: S at (2 cx + px + .5, 2 cy + py + .5) (the bottom row clamps = the model's
 ; replicate pad)
 define internal <4 x float> @srcpix(<8 x i32> %ts, <4 x i32> %sm, i32 %cx, i32 %cy, i32 %px, i32 %py) alwaysinline {
-  %x4 = shl i32 %cx, 2
-  %y4 = shl i32 %cy, 2
+  %x4 = shl i32 %cx, 1
+  %y4 = shl i32 %cy, 1
   %x = add i32 %x4, %px
   %y = add i32 %y4, %py
   %xf = sitofp i32 %x to float
@@ -72,12 +69,12 @@ define internal <4 x float> @srcpix(<8 x i32> %ts, <4 x i32> %sm, i32 %cx, i32 %
   ret <4 x float> %r
 }
 
-; point cost of candidate v: min(mean_c |T((4 cx + s v.x / 4) + px + .5, ...) - P|, .15) (the model's addition order)
+; point cost of candidate v: min(mean_c |T((2 cx + s v.x / 8) + px + .5, ...) - P|, .15) (the model's addition order)
 define internal float @ptd(<8 x i32> %tt, <4 x i32> %sm, <4 x float> %P, i32 %cx, i32 %cy, i32 %px, i32 %py, float %fs, <2 x float> %v) alwaysinline {
   %vx = extractelement <2 x float> %v, i32 0
   %vy = extractelement <2 x float> %v, i32 1
-  %x4 = shl i32 %cx, 2
-  %y4 = shl i32 %cy, 2
+  %x4 = shl i32 %cx, 1
+  %y4 = shl i32 %cy, 1
   %gxf = sitofp i32 %x4 to float
   %gyf = sitofp i32 %y4 to float
   %sx = fmul float %vx, %fs
@@ -105,72 +102,39 @@ define internal float @ptd(<8 x i32> %tt, <4 x i32> %sm, <4 x float> %P, i32 %cx
   ret float %c
 }
 
-; the cell's 16 point costs from LDS (base = bank * 64 + 16 q), summed in point order
+; the cell's 4 point costs from LDS (base = bank * 64 + 4 q), summed in point order
 define internal float @csum(i32 %base) alwaysinline {
   %p0 = getelementptr [128 x float], ptr addrspace(3) @lds, i32 0, i32 %base
-  %b4 = add i32 %base, 4
-  %p1 = getelementptr [128 x float], ptr addrspace(3) @lds, i32 0, i32 %b4
-  %b8 = add i32 %base, 8
-  %p2 = getelementptr [128 x float], ptr addrspace(3) @lds, i32 0, i32 %b8
-  %b12 = add i32 %base, 12
-  %p3 = getelementptr [128 x float], ptr addrspace(3) @lds, i32 0, i32 %b12
   %q0 = load <4 x float>, ptr addrspace(3) %p0, align 16
-  %q1 = load <4 x float>, ptr addrspace(3) %p1, align 16
-  %q2 = load <4 x float>, ptr addrspace(3) %p2, align 16
-  %q3 = load <4 x float>, ptr addrspace(3) %p3, align 16
   %e0 = extractelement <4 x float> %q0, i32 0
   %e1 = extractelement <4 x float> %q0, i32 1
   %e2 = extractelement <4 x float> %q0, i32 2
   %e3 = extractelement <4 x float> %q0, i32 3
-  %e4 = extractelement <4 x float> %q1, i32 0
-  %e5 = extractelement <4 x float> %q1, i32 1
-  %e6 = extractelement <4 x float> %q1, i32 2
-  %e7 = extractelement <4 x float> %q1, i32 3
-  %e8 = extractelement <4 x float> %q2, i32 0
-  %e9 = extractelement <4 x float> %q2, i32 1
-  %e10 = extractelement <4 x float> %q2, i32 2
-  %e11 = extractelement <4 x float> %q2, i32 3
-  %e12 = extractelement <4 x float> %q3, i32 0
-  %e13 = extractelement <4 x float> %q3, i32 1
-  %e14 = extractelement <4 x float> %q3, i32 2
-  %e15 = extractelement <4 x float> %q3, i32 3
   %s1 = fadd float %e0, %e1
   %s2 = fadd float %s1, %e2
   %s3 = fadd float %s2, %e3
-  %s4 = fadd float %s3, %e4
-  %s5 = fadd float %s4, %e5
-  %s6 = fadd float %s5, %e6
-  %s7 = fadd float %s6, %e7
-  %s8 = fadd float %s7, %e8
-  %s9 = fadd float %s8, %e9
-  %s10 = fadd float %s9, %e10
-  %s11 = fadd float %s10, %e11
-  %s12 = fadd float %s11, %e12
-  %s13 = fadd float %s12, %e13
-  %s14 = fadd float %s13, %e14
-  %s15 = fadd float %s14, %e15
-  ret float %s15
+  ret float %s3
 }
 
-; the cell cost: sum / 16, + .05 when the cell centre (4 cx + 2 + s v.x / 4, ...) lies outside the 480 x 270 image
+; the cell cost: sum / 4, + .05 when the cell centre (2 cx + 1 + s v.x / 8, ...) lies outside the 240 x 135 image
 define internal float @score(float %sum, i32 %cx, i32 %cy, float %fs, <2 x float> %v) alwaysinline {
-  %c = fmul float %sum, 0x3FB0000000000000 ; 1/16
+  %c = fmul float %sum, 0.25
   %vx = extractelement <2 x float> %v, i32 0
   %vy = extractelement <2 x float> %v, i32 1
-  %x4 = shl i32 %cx, 2
-  %y4 = shl i32 %cy, 2
+  %x4 = shl i32 %cx, 1
+  %y4 = shl i32 %cy, 1
   %gxf = sitofp i32 %x4 to float
   %gyf = sitofp i32 %y4 to float
-  %hx = fadd float %gxf, 2.0
-  %hy = fadd float %gyf, 2.0
+  %hx = fadd float %gxf, 1.0
+  %hy = fadd float %gyf, 1.0
   %sx = fmul float %vx, %fs
   %sy = fmul float %vy, %fs
   %ccx = fadd float %hx, %sx
   %ccy = fadd float %hy, %sy
   %o0 = fcmp olt float %ccx, 0.0
-  %o1 = fcmp ogt float %ccx, 480.0
+  %o1 = fcmp ogt float %ccx, 240.0
   %o2 = fcmp olt float %ccy, 0.0
-  %o3 = fcmp ogt float %ccy, 270.0
+  %o3 = fcmp ogt float %ccy, 135.0
   %o01 = or i1 %o0, %o1
   %o23 = or i1 %o2, %o3
   %oob = or i1 %o01, %o23
@@ -322,15 +286,8 @@ define internal <2 x float> @med3(<4 x i32> %vep, i32 %fb, i32 %x, i32 %y) alway
   ret <2 x float> %r1
 }
 
-; the input buffer of round rd (rd 2 reads F1 / C1, rd 1 and 3 read F0 / C0)
-define internal i32 @rbuf(i32 %rd) alwaysinline {
-  %is2 = icmp eq i32 %rd, 2
-  %b = zext i1 %is2 to i32
-  ret i32 %b
-}
-
-; the round's start state (vx, vy, cost, 0) of cell (cx, cy): rd 0 (0, 0, inf); rd 1, 2 the input cell re-scored with
-; the regulariser to ref; rd 3 the input cell as it is
+; the round's start state (vx, vy, cost, 0) of cell (cx, cy): rd 0 (0, 0, inf); rd 1 the input cell (F0 / C0) as it is
+; (pm's refinement does not re-score the incumbent)
 define internal <4 x float> @start(<4 x i32> %vep, i32 %rd, i32 %g, i32 %cx, i32 %cy, <2 x float> %ref) alwaysinline {
 entry:
   %is0 = icmp eq i32 %rd, 0
@@ -338,38 +295,32 @@ entry:
 seed:
   br label %done
 inp:
-  %b = call i32 @rbuf(i32 %rd)
-  %fb = call i32 @fbase(i32 %g, i32 %b)
-  %cb = call i32 @cbase(i32 %g, i32 %b)
+  %fb = call i32 @fbase(i32 %g, i32 0)
+  %cb = call i32 @cbase(i32 %g, i32 0)
   %v = call <2 x float> @ldF(<4 x i32> %vep, i32 %fb, i32 %cx, i32 %cy)
   %r = mul i32 %cy, 120
   %i = add i32 %r, %cx
   %ib = shl i32 %i, 2
   %co = add i32 %cb, %ib
   %c = call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> %vep, i32 %co, i32 0, i32 0)
-  %isr = icmp eq i32 %rd, 3
-  %rg = call float @reg(<2 x float> %v, <2 x float> %ref)
-  %cr = fadd float %c, %rg
-  %cs = select i1 %isr, float %c, float %cr
   %vx = extractelement <2 x float> %v, i32 0
   %vy = extractelement <2 x float> %v, i32 1
   %s0 = insertelement <4 x float> zeroinitializer, float %vx, i32 0
   %s1 = insertelement <4 x float> %s0, float %vy, i32 1
-  %s2 = insertelement <4 x float> %s1, float %cs, i32 2
+  %s2 = insertelement <4 x float> %s1, float %c, i32 2
   br label %done
 done:
   %st = phi <4 x float> [ <float 0.0, float 0.0, float 0x7FF0000000000000, float 0.0>, %seed ], [ %s2, %inp ]
   ret <4 x float> %st
 }
 
-; the round's reference field value (3x3 median of the input; rd 0: none)
+; the round's reference field value (3x3 median of F0; rd 0: none)
 define internal <2 x float> @rref(<4 x i32> %vep, i32 %rd, i32 %g, i32 %cx, i32 %cy) alwaysinline {
 entry:
   %is0 = icmp eq i32 %rd, 0
   br i1 %is0, label %done, label %inp
 inp:
-  %b = call i32 @rbuf(i32 %rd)
-  %fb = call i32 @fbase(i32 %g, i32 %b)
+  %fb = call i32 @fbase(i32 %g, i32 0)
   %m = call <2 x float> @med3(<4 x i32> %vep, i32 %fb, i32 %cx, i32 %cy)
   br label %done
 done:
@@ -377,16 +328,14 @@ done:
   ret <2 x float> %r
 }
 
-; the number of candidates of the round: seeds 6 (+ 1 prev fB for fA, + 2 for fB when flags bit 0), prop 5, ref 8
+; the number of candidates of the round: seeds 6 (+ 1 prev fB for fA, + 2 for fB when flags bit 0), refinement 8
 define internal i32 @ncand(i32 %rd, i32 %g, i32 %flags) alwaysinline {
   %pv = and i32 %flags, 1
   %pg = add i32 %g, 1
   %pn = mul i32 %pv, %pg
   %ns = add i32 %pn, 6
   %is0 = icmp eq i32 %rd, 0
-  %is3 = icmp eq i32 %rd, 3
-  %nr = select i1 %is3, i32 8, i32 5
-  %n = select i1 %is0, i32 %ns, i32 %nr
+  %n = select i1 %is0, i32 %ns, i32 8
   ret i32 %n
 }
 
@@ -468,26 +417,7 @@ padv:                                              ; fB only: prev fB at c + v0
   %p1 = call <2 x float> @ldF(<4 x i32> %vep, i32 %pfb, i32 %qx, i32 %qy)
   br label %done
 nseed:
-  %is3 = icmp eq i32 %rd, 3
-  br i1 %is3, label %refine, label %prop
-prop:                                              ; F(y, x + d), F(y, x - d), F(y + d, x), F(y - d, x), ref
-  %i4 = icmp eq i32 %i, 4
-  br i1 %i4, label %done, label %nb
-nb:
-  %b = call i32 @rbuf(i32 %rd)
-  %fb = call i32 @fbase(i32 %g, i32 %b)
-  %neg = and i32 %i, 1                             ; i = 1, 3: -d (d = rd: 1 or 2)
-  %vert = lshr i32 %i, 1                           ; i = 2, 3: along y
-  %dn = sub i32 0, %rd
-  %isn = icmp ne i32 %neg, 0
-  %sd = select i1 %isn, i32 %dn, i32 %rd
-  %isv = icmp ne i32 %vert, 0
-  %ddx = select i1 %isv, i32 0, i32 %sd
-  %ddy = select i1 %isv, i32 %sd, i32 0
-  %nx = add i32 %cx, %ddx
-  %ny = add i32 %cy, %ddy
-  %nv = call <2 x float> @ldF(<4 x i32> %vep, i32 %fb, i32 %nx, i32 %ny)
-  br label %done
+  br label %refine
 refine:                                            ; v + (dx, dy), dy outer over (-1, 0, 1), the centre skipped
   %hi = icmp uge i32 %i, 4
   %h = zext i1 %hi to i32
@@ -508,11 +438,11 @@ refine:                                            ; v + (dx, dy), dy outer over
   br label %done
 done:
   %res = phi <2 x float> [ zeroinitializer, %seed ], [ %cam, %s1 ], [ %t1, %v2l ], [ %p0, %prev ], [ %p1, %padv ],
-                         [ %ref, %prop ], [ %nv, %nb ], [ %r1, %refine ]
+                         [ %r1, %refine ]
   ret <2 x float> %res
 }
 
-; the cell's result into F / C of the round's output buffer (rd 0, 2: buffer 0; rd 1, 3: buffer 1)
+; the cell's result into F / C of the round's output buffer (rd 0: buffer 0; rd 1: buffer 1)
 define internal void @wcell(<4 x i32> %vep, i32 %rd, i32 %g, i32 %cx, i32 %cy, <4 x float> %st) alwaysinline {
   %wb = and i32 %rd, 1
   %fbw = call i32 @fbase(i32 %g, i32 %wb)
@@ -549,16 +479,20 @@ entry:
   %vep = load <4 x i32>, ptr addrspace(4) %pep, align 16, !invariant.load !0
   %pfl = getelementptr i8, ptr addrspace(4) %tbl, i64 704
   %flags = load i32, ptr addrspace(4) %pfl, align 4, !invariant.load !0
-  %isb = icmp uge i32 %gy, 68
+  %isb = icmp uge i32 %gy, 34
   %g = zext i1 %isb to i32
-  %gyb = sub i32 %gy, 68
-  %cy = select i1 %isb, i32 %gyb, i32 %gy
-  %q = lshr i32 %tid, 4
-  %k = and i32 %tid, 15
-  %px = and i32 %k, 3
-  %py = lshr i32 %k, 2
-  %gx4 = shl i32 %gx, 2
-  %cx = add i32 %gx4, %q
+  %gyb = sub i32 %gy, 34
+  %gyy = select i1 %isb, i32 %gyb, i32 %gy
+  %q = lshr i32 %tid, 2
+  %k = and i32 %tid, 3
+  %px = and i32 %k, 1
+  %py = lshr i32 %k, 1
+  %qx = and i32 %q, 7
+  %qy = lshr i32 %q, 3
+  %gx8 = shl i32 %gx, 3
+  %cx = add i32 %gx8, %qx
+  %gy2 = shl i32 %gyy, 1
+  %cy = add i32 %gy2, %qy
   ; textures: A in slot r ^ 1, B in slot r; the source of grid g is A (g 0) / B (g 1)
   %r0 = lshr i32 %flags, 1
   %r = and i32 %r0, 1
@@ -567,7 +501,7 @@ entry:
   %srcs1 = icmp ne i32 %ss, 0
   %ts = select i1 %srcs1, <8 x i32> %t1, <8 x i32> %t0
   %tt = select i1 %srcs1, <8 x i32> %t0, <8 x i32> %t1
-  %fs = select i1 %isb, float 0.25, float -0.25
+  %fs = select i1 %isb, float 0.125, float -0.125
   %gmx = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vmi, i32 16, i32 0, i32 0)
   %gmy = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vmi, i32 20, i32 0, i32 0)
   %gmxf = sitofp i32 %gmx to float
@@ -582,7 +516,7 @@ entry:
   %n = call i32 @ncand(i32 %rd, i32 %g, i32 %flags)
   %ur0 = icmp ne i32 %rd, 0
   %ur = zext i1 %ur0 to i32
-  %q16 = shl i32 %q, 4
+  %q16 = shl i32 %q, 2
   br label %loop
 loop:
   %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
