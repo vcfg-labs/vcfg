@@ -46,6 +46,9 @@ fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_gov
  16. ORDGPU A3c: c236tr "ord" (mode 5) = ORDSEL d5gc stage A replacing EXTSEL: no ext8 / xc8 / pm8; after mf8 the ordA
      passes and pk8 (128 x 1, 'edit 4' packing of fM into F cur), then tr8 + warp8t; "ordA" (4) stays the debug mode
      without pk8; the table and flags as ordA.
+ 17. ORDGPU cost fix (console: 'ordA' 1.95 ms on a static screen): el3 coalesced (60 x 34 / 68 groups of 8x8 L2 texels),
+     the trigger as tgc (30 x 17, a lane per cell) + tge (120 x 68, the extent only on F blocks >= 4 px) + dl8 (510 x 1,
+     the dilations into WHY bits 4 / 5); wx8 folded into gd8; 14 debug stamps (tgc, tge, dl8 separate).
  12. c236fix phase 6: c236tr "own" = trp + extsel + the own-flow stationarity map: pm8 (60 x 34 groups, code in the
      work) after xc8, before tr8; table +0x190 flags (bit 0 the previous pair ran pm8: contiguous own frames only, bit 1
      the pyramid parity, bit 2 PERS on) and +0x1A0 V#PM (480 x 270 bytes in the work at CV_C236_PM); the other modes
@@ -158,22 +161,26 @@ static const uint32_t om8_code[OM8_NWORDS] = { 0x7EA8700Au, 0xBF810000u };
 #define CT8_RSRC1 0xA191u
 #define CT8_RSRC2 0xA192u
 #define CT8_NWORDS 256
-#define TG8_RSRC1 0xA1A1u
-#define TG8_RSRC2 0xA1A2u
-#define TG8_NWORDS 1152
+#define TGC_RSRC1 0xA1A1u
+#define TGC_RSRC2 0xA1A2u
+#define TGC_NWORDS 704
+#define TGE_RSRC1 0xA1F1u
+#define TGE_RSRC2 0xA1F2u
+#define TGE_NWORDS 512
+#define DL8_RSRC1 0xA201u
+#define DL8_RSRC2 0xA202u
+#define DL8_NWORDS 192
 static const uint32_t ct8_code[CT8_NWORDS] = { 0x7EA8700Bu, 0xBF810000u };
-static const uint32_t tg8_code[TG8_NWORDS] = { 0x7EA8700Cu, 0xBF810000u };
+static const uint32_t tgc_code[TGC_NWORDS] = { 0x7EA8700Cu, 0xBF810000u };
+static const uint32_t tge_code[TGE_NWORDS] = { 0x7EA87011u, 0xBF810000u };
+static const uint32_t dl8_code[DL8_NWORDS] = { 0x7EA87012u, 0xBF810000u };
 #define RS8_RSRC1 0xA1B1u
 #define RS8_RSRC2 0xA1B4u
 #define RS8_NWORDS 1792
-#define WX8_RSRC1 0xA1C1u
-#define WX8_RSRC2 0xA1C2u
-#define WX8_NWORDS 640
 #define GD8_RSRC1 0xA1D1u
 #define GD8_RSRC2 0xA1D2u
 #define GD8_NWORDS 1344
 static const uint32_t rs8_code[RS8_NWORDS] = { 0x7EA8700Du, 0xBF810000u };
-static const uint32_t wx8_code[WX8_NWORDS] = { 0x7EA8700Eu, 0xBF810000u };
 static const uint32_t gd8_code[GD8_NWORDS] = { 0x7EA8700Fu, 0xBF810000u };
 #define PK8_RSRC1 0xA1E1u
 #define PK8_RSRC2 0xA1E2u
@@ -367,7 +374,7 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
     uint32_t tr = expect_tr ? 1u : 0u;   /* c236fix: tr8 after mf8 */
     uint32_t ex = (expect_tr >= 2 && expect_tr <= 4) ? 2u : 0u;   /* phase 5: ext8 + xc8 before tr8 (not in "ord") */
     uint32_t pm = expect_tr == 3 ? 1u : 0u;   /* phase 6: pm8 after xc8 ("own") */
-    uint32_t ep = expect_tr == 4 ? 12u : expect_tr == 5 ? 13u : 0u;   /* ORDGPU: el3 2 x ep8 ok8 ev8 om8 ct8 tg8 2 x rs8 wx8 gd8 [pk8] */
+    uint32_t ep = expect_tr == 4 ? 13u : expect_tr == 5 ? 14u : 0u;   /* ORDGPU: el3 2 x ep8 ok8 ev8 om8 ct8 tgc tge dl8 2 x rs8 gd8 [pk8] */
     uint32_t ndis = ex + pm + ep;
     uint32_t want = 9u + ndis + tr + 1u + (expect_rcas ? 1u : 0u) + 1u + z;   /* [+ ext8 xc8] [+ tr8] + the wait, [+ rcas8], + retain_b [+ depth_near] */
     if (dn != want) printf("dispatches %u, want %u\n", dn, want);
@@ -388,8 +395,8 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
             {
                 if (ep) {   /* ORDGPU: el3 (8x8 L3 texels per group; B only when warm), ep8 rounds 0, 1 (8 x 2 cells x 4 points),
                                ok8 / ev8 (a thread per cell of both grids), om8 (a thread per block) */
-                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_EL3_AT && dl[d].table == tbl && dl[d].gx == 30u &&
-                           dl[d].gy == (expect_ep_prev ? 17u : 34u));
+                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_EL3_AT && dl[d].table == tbl && dl[d].gx == 60u &&
+                           dl[d].gy == (expect_ep_prev ? 34u : 68u));
                     d++;
                     for (uint32_t rd = 0; rd < 2u; rd++, d++)
                         ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_EP8_AT && dl[d].table == tbl && dl[d].gx == 15u &&
@@ -400,17 +407,19 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
                     d++;
                     ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_OM8_AT && dl[d].table == tbl && dl[d].gx == 128u && dl[d].gy == 1u);
                     d++;
-                    /* A3a: ct8 (4x4 cells per group), tg8 (one group per F block) */
+                    /* A3a: ct8 (4x4 cells per group), tgc (a lane per cell, 8x8 per group), tge (one group per F block), dl8 */
                     ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_CT8_AT && dl[d].table == tbl && dl[d].gx == 60u && dl[d].gy == 34u);
                     d++;
-                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_TG8_AT && dl[d].table == tbl && dl[d].gx == 120u && dl[d].gy == 68u);
+                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_TGC_AT && dl[d].table == tbl && dl[d].gx == 30u && dl[d].gy == 17u);
+                    d++;
+                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_TGE_AT && dl[d].table == tbl && dl[d].gx == 120u && dl[d].gy == 68u);
+                    d++;
+                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_DL8_AT && dl[d].table == tbl && dl[d].gx == 510u && dl[d].gy == 1u);
                     d++;
                     /* A3b: rs8 seeds / refinement (8 x 2 cells x 4 points per group), wx8 (per F block), gd8 (a thread per cell) */
                     for (uint32_t rd = 0; rd < 2u; rd++, d++)
                         ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_RS8_AT && dl[d].table == tbl && dl[d].gx == 30u &&
                                dl[d].gy == 68u && dl[d].ud2 == rd);
-                    ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_WX8_AT && dl[d].table == tbl && dl[d].gx == 120u && dl[d].gy == 68u);
-                    d++;
                     ASSERT(!dl[d].wait && dl[d].code == wk + CV_C236_GD8_AT && dl[d].table == tbl && dl[d].gx == 510u && dl[d].gy == 1u);
                     d++;
                     if (expect_tr == 5) {   /* A3c "ord": pk8 packs fM into F cur (a thread per block) */
@@ -447,9 +456,10 @@ static void check_c236_frame_f(int expect_rcas, int expect_cold, int expect_rep,
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_EV8_AT) == 0x7EA87009u);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_OM8_AT) == 0x7EA8700Au);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_CT8_AT) == 0x7EA8700Bu);
-        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_TG8_AT) == 0x7EA8700Cu);
+        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_TGC_AT) == 0x7EA8700Cu);
+        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_TGE_AT) == 0x7EA87011u);
+        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_DL8_AT) == 0x7EA87012u);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_RS8_AT) == 0x7EA8700Du);
-        ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_WX8_AT) == 0x7EA8700Eu);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_GD8_AT) == 0x7EA8700Fu);
         ASSERT(*(const uint32_t *)(uintptr_t)(wk + CV_C236_PK8_AT) == 0x7EA87010u);
         if (ep) {   /* ORDGPU: the L3 slots as textures, their store V#, the fields V#, the flags, the events / order V# */
@@ -610,17 +620,19 @@ static void test_ownflow_tier(void)
     ASSERT(CV_C236_EV8_AT >= CV_C236_OK8_AT + OK8_NWORDS * 4u && !(CV_C236_EV8_AT & 0xFFu));
     ASSERT(CV_C236_OM8_AT >= CV_C236_EV8_AT + EV8_NWORDS * 4u && !(CV_C236_OM8_AT & 0xFFu) && CV_C236_OM8_AT + OM8_NWORDS * 4u <= CV_C236_EP);
     ASSERT(CV_C236_CT8_AT >= CV_C236_OM8_AT + OM8_NWORDS * 4u && !(CV_C236_CT8_AT & 0xFFu));
-    ASSERT(CV_C236_TG8_AT >= CV_C236_CT8_AT + CT8_NWORDS * 4u && !(CV_C236_TG8_AT & 0xFFu) && CV_C236_TG8_AT + TG8_NWORDS * 4u <= CV_C236_EP);
-    ASSERT(CV_C236_RS8_AT >= CV_C236_TG8_AT + TG8_NWORDS * 4u && !(CV_C236_RS8_AT & 0xFFu));
-    ASSERT(CV_C236_WX8_AT >= CV_C236_RS8_AT + RS8_NWORDS * 4u && !(CV_C236_WX8_AT & 0xFFu));
-    ASSERT(CV_C236_GD8_AT >= CV_C236_WX8_AT + WX8_NWORDS * 4u && !(CV_C236_GD8_AT & 0xFFu) && CV_C236_GD8_AT + GD8_NWORDS * 4u <= CV_C236_EP);
+    ASSERT(CV_C236_TGC_AT >= CV_C236_CT8_AT + CT8_NWORDS * 4u && !(CV_C236_TGC_AT & 0xFFu));
+    ASSERT(CV_C236_TGE_AT >= CV_C236_TGC_AT + TGC_NWORDS * 4u && !(CV_C236_TGE_AT & 0xFFu));
+    ASSERT(CV_C236_DL8_AT >= CV_C236_TGE_AT + TGE_NWORDS * 4u && !(CV_C236_DL8_AT & 0xFFu));
+    ASSERT(CV_C236_RS8_AT >= CV_C236_DL8_AT + DL8_NWORDS * 4u && !(CV_C236_RS8_AT & 0xFFu));
+    ASSERT(CV_C236_GD8_AT >= CV_C236_RS8_AT + RS8_NWORDS * 4u && !(CV_C236_GD8_AT & 0xFFu) && CV_C236_GD8_AT + GD8_NWORDS * 4u <= CV_C236_EP);
     ASSERT(CV_C236_PK8_AT >= CV_C236_GD8_AT + GD8_NWORDS * 4u && !(CV_C236_PK8_AT & 0xFFu) && CV_C236_PK8_AT + PK8_NWORDS * 4u <= CV_C236_EP);
     ASSERT(memcmp(c236buf + CV_C236_PK8_AT, pk8_code, PK8_NWORDS * 4u) == 0);
-    ASSERT(memcmp(c236buf + CV_C236_RS8_AT, rs8_code, RS8_NWORDS * 4u) == 0 && memcmp(c236buf + CV_C236_WX8_AT, wx8_code, WX8_NWORDS * 4u) == 0 &&
+    ASSERT(memcmp(c236buf + CV_C236_RS8_AT, rs8_code, RS8_NWORDS * 4u) == 0 && memcmp(c236buf + CV_C236_DL8_AT, dl8_code, DL8_NWORDS * 4u) == 0 &&
            memcmp(c236buf + CV_C236_GD8_AT, gd8_code, GD8_NWORDS * 4u) == 0);
     ASSERT(CV_C236_EP == 0x1D0000u && CV_C236_L2_SLOT == 512u * 270u * 4u && CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2);
     ASSERT(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + 0x148000u == CV_C236_WORK_BYTES);
-    ASSERT(memcmp(c236buf + CV_C236_CT8_AT, ct8_code, CT8_NWORDS * 4u) == 0 && memcmp(c236buf + CV_C236_TG8_AT, tg8_code, TG8_NWORDS * 4u) == 0);
+    ASSERT(memcmp(c236buf + CV_C236_CT8_AT, ct8_code, CT8_NWORDS * 4u) == 0 && memcmp(c236buf + CV_C236_TGC_AT, tgc_code, TGC_NWORDS * 4u) == 0 &&
+           memcmp(c236buf + CV_C236_TGE_AT, tge_code, TGE_NWORDS * 4u) == 0);
     ASSERT(CV_C236_EP + 391680u <= CV_C236_ORD && CV_C236_ORD + 0x76000u <= CV_C236_L3 && !(CV_C236_L3 & 0xFFFu));
     ASSERT(CV_C236_L3_SLOT == 256u * 135u * 8u);
     ASSERT(memcmp(c236buf + CV_C236_EL3_AT, el3_code, EL3_NWORDS * 4u) == 0 && memcmp(c236buf + CV_C236_EP8_AT, ep8_code, EP8_NWORDS * 4u) == 0);
@@ -747,7 +759,7 @@ static void test_ownflow_tier(void)
     cv_c236_tr = 2u; expect_tr = 2; expect_ep_prev = 0;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
     check_c236_frame(0, 0, 0);
-    printf("C236 c236tr live: off -> the old warp8 without tr8, on -> tr8 + warp8t, own -> + pm8, ordA -> + el3 + ep8 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 + wx8 + gd8, ord -> ORDSEL + pk8 instead of ext8, warm, no clear: ok\n");
+    printf("C236 c236tr live: off -> the old warp8 without tr8, on -> tr8 + warp8t, own -> + pm8, ordA -> + el3 + ep8 + ok8 + ev8 + om8 + ct8 + tgc + tge + dl8 + rs8 + gd8, ord -> ORDSEL + pk8 instead of ext8, warm, no clear: ok\n");
     tb = (const uint32_t *)(uintptr_t)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0xB00u);
     par = tb[28];
     /* rcas8 on the mid when the post-process is on */
@@ -779,10 +791,10 @@ static void test_ownflow_tier(void)
     for (int i = 0; i < 640; i++) { cv_c236_tr = 5u; run_one(33367u, 3000u, 6000u, 0.f); }   /* (the io thread re-reads c236tr) */
     cv_c236_tr = 2u;
     ASSERT(seen("C236 ms: pyr8 ") && seen(" ext8 ") && seen(" ordA ") && seen(" tr8 ") && seen(" retain_b ") && seen("canvas total"));
-    ASSERT(seen("C236 ord ms: el3 ") && seen(" ep8 ") && seen(" ct8 ") && seen(" tg8 ") && seen(" rs8 ") && seen(" wx8 ") &&
+    ASSERT(seen("C236 ord ms: el3 ") && seen(" ep8 ") && seen(" ct8 ") && seen(" tgc ") && seen(" tge ") && seen(" dl8 ") && seen(" rs8 ") &&
            seen(" gd8 ") && seen(" pk8 ") && seen("(ord frames "));
     {
-        /* the stamps: 13 bottom-of-pipe writes at stamp indices 100..112 after the ORDSEL passes of an ord frame */
+        /* the stamps: 14 bottom-of-pipe writes at stamp indices 100..113 after the ORDSEL passes of an ord frame */
         ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
         cv_c236_tr = 5u;
         ASSERT(build_only(33367u) > 0u);
@@ -791,9 +803,9 @@ static void test_ownflow_tier(void)
         for (uint32_t k = 0; k + 3u < last_n; k++)
             if ((dcb[k] >> 8 & 0xFFu) == 0x47u && dcb[k + 1] == 0x528u) {
                 uint64_t a = (uint64_t)dcb[k + 2] | ((uint64_t)(dcb[k + 3] & 0xFFFFu) << 32);
-                if (a >= sb + 100u * 8u && a <= sb + 112u * 8u && !((a - sb) & 7u)) found |= 1u << (uint32_t)((a - sb) / 8u - 100u);
+                if (a >= sb + 100u * 8u && a <= sb + 113u * 8u && !((a - sb) & 7u)) found |= 1u << (uint32_t)((a - sb) / 8u - 100u);
             }
-        ASSERT(found == 0x1FFFu);
+        ASSERT(found == 0x3FFFu);
         stamp_and_harvest(3000u, 6000u, 0.f);
         cv_c236_tr = 2u;
     }
@@ -1155,7 +1167,7 @@ def static_checks() -> None:
     arrs = {m.group(1): m.group(0) for m in re.finditer(r"#define (\w+?)_RSRC1[^\n]*\n#define \w+_RSRC2[^\n]*\n#define \w+_NWORDS[^\n]*\n"
                                                          r"static const uint32_t \w+_code\[\d+\] = \{.*?\};", shd, re.S)}
     assert set(arrs) >= {"TR8", "WARP8T"}, "shaders.h: tr8 / warp8t"
-    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TG8", "RS8", "WX8", "GD8", "PK8")}
+    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8")}
     assert hashlib.sha256("".join(base[k] for k in sorted(base)).encode()).hexdigest() == SHADERS_43B78D6_SHA, \
         "a classic shader array changed"
     gi = fn_text(MAIN_C, "static void gpu_init(")
@@ -1178,10 +1190,14 @@ def static_checks() -> None:
     assert not (sdir / "el2.ll").exists(), "el2 (A1's L2 images) replaced by el3"
     assert "; user_sgprs=2" in el3 and "; tgid_y=1" in el3 and "i64 672" in el3 and "i64 704" in el3 and "i64 720" in el3, "el3: V#L3, flags, V#ORD"
     assert "i64 432" in el3, "el3: V#L2 (A3)"
-    for nm in ("ok8", "ev8", "om8", "tg8", "rs8", "wx8", "gd8", "pk8"):
+    for nm in ("ok8", "ev8", "om8", "tgc", "rs8", "gd8", "pk8"):
         t_ = (sdir / f"{nm}.ll").read_text(encoding="utf-8")
         assert ("; user_sgprs=3" if nm == "rs8" else "; user_sgprs=2") in t_, f"{nm}: user SGPRs"
-        assert ("i64 736" if nm == "wx8" else "i64 720") in t_, f"{nm}: V#ORD / V#A3"
+        assert "i64 720" in t_, f"{nm}: V#ORD"
+    for nm in ("tge", "dl8"):
+        t_ = (sdir / f"{nm}.ll").read_text(encoding="utf-8")
+        assert "; user_sgprs=2" in t_ and "i64 736" in t_ and f"{nm}_code" not in gi and nm.upper() in arrs, f"{nm}: V#A3, tier-only"
+    assert not (sdir / "tg8.ll").exists() and not (sdir / "wx8.ll").exists(), "tg8 / wx8 replaced (tgc + tge + dl8, gd8)"
         assert f"{nm}_code" not in gi and nm.upper() in arrs, f"{nm}: tier-only"
     assert "raw.buffer.atomic.add.i32" in (sdir / "ev8.ll").read_text(encoding="utf-8"), "ev8: integer atomics into the bins"
     assert "; user_sgprs=3" in ep8 and "; tgid_y=1" in ep8, "ep8: tbl + round"
