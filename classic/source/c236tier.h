@@ -69,6 +69,11 @@
      the L2 images (2_10_10_10 UNORM, pitch 512, two slots like L3); ct8 (60 x 34 groups of 4x4 cells) the cell contrast,
      tg8 (one group per F block) per 8 px cell the extent violation of F8 (ext8's taps), its back-layer order, its 'q2'
      mid cost and the ambiguity -> WHY / C8 / E8 in the A3 state.
+   ORDGPU cost fix (console 59599f6, static screen: 'ordA' 1.95 ms): el3 reads coalesced (a lane per L2 texel, L3 from
+     LDS), the trigger is tgc (a lane per cell: c8, and the order / ambiguity terms only on textured cells) + tge (the
+     extent of F8 only on F blocks with a vector >= 4 px) + dl8 (the dilations once per cell into WHY bits 4 / 5), ct8
+     keeps its window in packed LDS (3.6 KB), om8 stops on blocks without events, gd8 also runs the winner's extent
+     (the pass wx8 is gone), rs8 groups without an active cell skip their round.
    ORDGPU A3b: the re-search and the acceptance (sections 5, 6): rs8 (30 x 68 groups of 8 x 2 cells x 4 q2 points, round
      in COMPUTE_USER_DATA_2) seeds the triggered cells (dil_ev) -> S0, then refines the ones whose seed winner is another
      layer than F8 -> FMP[r]; wx8 refuses a winner that fails its own extent test; gd8 (a thread per cell) applies
@@ -97,10 +102,11 @@
 #define CV_C236_EV8_AT (CV_C236_OK8_AT + ((OK8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_OM8_AT (CV_C236_EV8_AT + ((EV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_CT8_AT (CV_C236_OM8_AT + ((OM8_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_TG8_AT (CV_C236_CT8_AT + ((CT8_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_RS8_AT (CV_C236_TG8_AT + ((TG8_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_WX8_AT (CV_C236_RS8_AT + ((RS8_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_GD8_AT (CV_C236_WX8_AT + ((WX8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_TGC_AT (CV_C236_CT8_AT + ((CT8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_TGE_AT (CV_C236_TGC_AT + ((TGC_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_DL8_AT (CV_C236_TGE_AT + ((TGE_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_RS8_AT (CV_C236_DL8_AT + ((DL8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_GD8_AT (CV_C236_RS8_AT + ((RS8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_PK8_AT (CV_C236_GD8_AT + ((GD8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_EP 0x1D0000u     /* ORDGPU: F(g, b) 120x68 float2 at (2g + b) x 65280, C(g, b) float at 261120 + ... */
 #define CV_C236_EP_BYTES 391680u
@@ -127,7 +133,7 @@ _Static_assert(CV_C236_W16 + 120u * 68u * 4u <= CV_C236_TR8_AT && !(CV_C236_TR8_
 _Static_assert(CV_C236_PM8_AT + PM8_NWORDS * 4u <= CV_C236_PM, "tr8 + warp8t + ext8 + xc8 + pm8 before the map");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_WORK_BYTES, "pm8's map fits the tier's work");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_EL3_AT, "ORDGPU code after pm8's map");
-_Static_assert(CV_C236_PK8_AT + PK8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tg8 rs8 wx8 gd8 pk8 code before the fields");
+_Static_assert(CV_C236_PK8_AT + PK8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tgc tge dl8 rs8 gd8 pk8 code before the fields");
 _Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2 && CV_C236_L2_SLOT == 512u * 270u * 4u, "L2 slots after L3");
 _Static_assert(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + CV_C236_A3_BYTES <= CV_C236_WORK_BYTES, "A3 state");
 _Static_assert(0x108000u + 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout: FMP[2], S0");
@@ -164,10 +170,10 @@ static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_c
 static volatile uint32_t cv_c236_tr = 2u;
 static uint32_t cv_c236_pm_seq;   /* seq + 1 of the last frame that ran pm8 (0: none) */
 static uint32_t cv_c236_ep_seq;   /* ORDGPU: seq + 1 of the last frame that ran el3 + ep8 (0: none) */
-/* ORDGPU cost probe: 13 bottom-of-pipe stamps after the ORDSEL passes (stamp indices CV_C236_DST..+12, unused by the
+/* ORDGPU cost probe: 14 bottom-of-pipe stamps after the ORDSEL passes (stamp indices CV_C236_DST..+12, unused by the
    tier's own CV_C236_N stamps) -> the 'C236 ord ms' line per pass; cv_c236_ordp: the pending frame wrote them */
 #define CV_C236_DST 100u
-#define CV_C236_DN 13u
+#define CV_C236_DN 14u
 _Static_assert(CV_C236_DST > CV_C236_N + 1u && CV_C236_DST + CV_C236_DN < CV_COUNT, "ORDSEL debug stamps inside the stamp page");
 static uint32_t cv_c236_ordp, cv_c236_ord_n;
 static uint64_t cv_c236_ord_ticks[CV_C236_DN];
@@ -243,9 +249,9 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
            on == 4u ? "ordA (trp+extsel + ORDSEL endpoint fields, output unchanged)" :
            on == 3u ? "own (trp+extsel+stationarity)" : on == 2u ? "trp+extsel" : on ? "trp" : "off",
            file ? "from " CV_C236_TR_FILE : "default, no " CV_C236_TR_FILE,
-           on == 5u ? "el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 x 2 + wx8 + gd8 + pk8 (the repaired F; the 'ordA' column) + "
+           on == 5u ? "el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tgc + tge + dl8 + rs8 x 2 + gd8 + pk8 (the repaired F; the 'ordA' column) + "
                       "tr8 + warp8t, no ext8 / xc8" :
-           on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 x 2 + wx8 + gd8 (fields, order map, trigger, fM: the 'ordA' column; nothing "
+           on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tgc + tge + dl8 + rs8 x 2 + gd8 (fields, order map, trigger, fM: the 'ordA' column; nothing "
                       "reads them yet) + tr8 + warp8t" :
            on == 3u ? "ext8 + xc8 + pm8 (own-flow stationarity map) + tr8 + warp8t" :
            on == 2u ? "ext8 + xc8 (layer order re-selection) + tr8 + warp8t" :
@@ -299,9 +305,10 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_EV8_AT, ev8_code, EV8_NWORDS * 4u);
     memcpy(w + CV_C236_OM8_AT, om8_code, OM8_NWORDS * 4u);
     memcpy(w + CV_C236_CT8_AT, ct8_code, CT8_NWORDS * 4u);
-    memcpy(w + CV_C236_TG8_AT, tg8_code, TG8_NWORDS * 4u);
+    memcpy(w + CV_C236_TGC_AT, tgc_code, TGC_NWORDS * 4u);
+    memcpy(w + CV_C236_TGE_AT, tge_code, TGE_NWORDS * 4u);
+    memcpy(w + CV_C236_DL8_AT, dl8_code, DL8_NWORDS * 4u);
     memcpy(w + CV_C236_RS8_AT, rs8_code, RS8_NWORDS * 4u);
-    memcpy(w + CV_C236_WX8_AT, wx8_code, WX8_NWORDS * 4u);
     memcpy(w + CV_C236_GD8_AT, gd8_code, GD8_NWORDS * 4u);
     memcpy(w + CV_C236_PK8_AT, pk8_code, PK8_NWORDS * 4u);
     cv_c236_pm_seq = 0u;   /* new memory: no previous stationarity map */
@@ -471,7 +478,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     C236_STAMP(8u);
 #define C236_DSTAMP(j) do { p = canvas_stamp(p, ts + (CV_C236_DST + (j)) * 8u, 1, 0); } while (0)
     if (ep_on) {   /* ORDGPU: L3 images (B; A too unless it is the previous B) + zeroed bins, fA / fB, events, order map */
-        C236_SET_ABS(wk + CV_C236_EL3_AT, EL3_RSRC1, EL3_RSRC2); C236_DISPATCH(30u, ep_prev ? 17u : 34u); PASS_BARRIER(); C236_DSTAMP(0u);
+        C236_SET_ABS(wk + CV_C236_EL3_AT, EL3_RSRC1, EL3_RSRC2); C236_DISPATCH(60u, ep_prev ? 34u : 68u); PASS_BARRIER(); C236_DSTAMP(0u);
         C236_SET_ABS(wk + CV_C236_EP8_AT, EP8_RSRC1, EP8_RSRC2);
         for (uint32_t rd = 0; rd < 2u; rd++) {
             *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = rd;   /* COMPUTE_USER_DATA_2: 0 seeds, 1 refinement */
@@ -481,16 +488,17 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         C236_SET_ABS(wk + CV_C236_EV8_AT, EV8_RSRC1, EV8_RSRC2); C236_DISPATCH(255u, 1u); PASS_BARRIER(); C236_DSTAMP(4u);
         C236_SET_ABS(wk + CV_C236_OM8_AT, OM8_RSRC1, OM8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); C236_DSTAMP(5u);
         C236_SET_ABS(wk + CV_C236_CT8_AT, CT8_RSRC1, CT8_RSRC2); C236_DISPATCH(60u, 34u); PASS_BARRIER(); C236_DSTAMP(6u);   /* A3a */
-        C236_SET_ABS(wk + CV_C236_TG8_AT, TG8_RSRC1, TG8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); C236_DSTAMP(7u);
+        C236_SET_ABS(wk + CV_C236_TGC_AT, TGC_RSRC1, TGC_RSRC2); C236_DISPATCH(30u, 17u); PASS_BARRIER(); C236_DSTAMP(7u);
+        C236_SET_ABS(wk + CV_C236_TGE_AT, TGE_RSRC1, TGE_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); C236_DSTAMP(8u);
+        C236_SET_ABS(wk + CV_C236_DL8_AT, DL8_RSRC1, DL8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER(); C236_DSTAMP(9u);
         C236_SET_ABS(wk + CV_C236_RS8_AT, RS8_RSRC1, RS8_RSRC2);                                           /* A3b */
         for (uint32_t rd = 0; rd < 2u; rd++) {
             *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = rd;   /* COMPUTE_USER_DATA_2: 0 seeds, 1 refinement */
-            C236_DISPATCH(30u, 68u); PASS_BARRIER(); C236_DSTAMP(8u + rd);
+            C236_DISPATCH(30u, 68u); PASS_BARRIER(); C236_DSTAMP(10u + rd);
         }
-        C236_SET_ABS(wk + CV_C236_WX8_AT, WX8_RSRC1, WX8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); C236_DSTAMP(10u);
-        C236_SET_ABS(wk + CV_C236_GD8_AT, GD8_RSRC1, GD8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER(); C236_DSTAMP(11u);
+        C236_SET_ABS(wk + CV_C236_GD8_AT, GD8_RSRC1, GD8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER(); C236_DSTAMP(12u);
         if (trp == 5u) { C236_SET_ABS(wk + CV_C236_PK8_AT, PK8_RSRC1, PK8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); }   /* A3c */
-        C236_DSTAMP(12u);
+        C236_DSTAMP(13u);
     }
     cv_c236_ordp = (uint32_t)ep_on;
 #undef C236_DSTAMP
@@ -583,9 +591,9 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         double so = 1.0 / ((double)cv_rate * cv_c236_ord_n), tot = 0;
         const uint64_t *o = cv_c236_ord_ticks;
         for (uint32_t j = 0; j < CV_C236_DN; ++j) tot += so * o[j];
-        lg("C236 ord ms: el3 %.3f ep8 %.3f+%.3f ok8 %.3f ev8 %.3f om8 %.3f ct8 %.3f tg8 %.3f rs8 %.3f+%.3f wx8 %.3f gd8 %.3f "
-           "pk8 %.3f = %.3f (ord frames %u)\n", so * o[0], so * o[1], so * o[2], so * o[3], so * o[4], so * o[5], so * o[6],
-           so * o[7], so * o[8], so * o[9], so * o[10], so * o[11], so * o[12], tot, cv_c236_ord_n);
+        lg("C236 ord ms: el3 %.3f ep8 %.3f+%.3f ok8 %.3f ev8 %.3f om8 %.3f ct8 %.3f tgc %.3f tge %.3f dl8 %.3f rs8 %.3f+%.3f "
+           "gd8 %.3f pk8 %.3f = %.3f (ord frames %u)\n", so * o[0], so * o[1], so * o[2], so * o[3], so * o[4], so * o[5], so * o[6],
+           so * o[7], so * o[8], so * o[9], so * o[10], so * o[11], so * o[12], so * o[13], tot, cv_c236_ord_n);
         memset(cv_c236_ord_ticks, 0, sizeof(cv_c236_ord_ticks));
         cv_c236_ord_n = 0u;
     }

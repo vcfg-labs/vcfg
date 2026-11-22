@@ -15,9 +15,14 @@ declare void @llvm.amdgcn.s.barrier()
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
 declare float @llvm.fabs.f32(float)
+declare float @llvm.maxnum.f32(float, float)
+declare float @llvm.minnum.f32(float, float)
 
-; [img 2][y 18][x 18][ch 3] L1 texels, [1944 + 3 lane + c] half-window channel sums, [2136 + lane] half deviation sums
-@lds = internal addrspace(3) global [2200 x float] undef, align 16
+; @ldsi [img 2][y 18][x 18] L1 texels packed r | g << 10 | b << 20 (x 1020: exact sums of 4 8-bit values); @lds [3 lane + c]
+; half-window channel sums, [192 + lane] half deviation sums (LDS 3.6 KB: the occupancy of the old 8.8 KB float layout
+; made this pass latency-bound)
+@lds = internal addrspace(3) global [256 x float] undef, align 16
+@ldsi = internal addrspace(3) global [648 x i32] undef, align 16
 
 define internal void @bar() alwaysinline {
   fence syncscope("workgroup") release
@@ -27,12 +32,12 @@ define internal void @bar() alwaysinline {
 }
 
 define internal void @st(i32 %o, float %v) alwaysinline {
-  %p = getelementptr [2200 x float], ptr addrspace(3) @lds, i32 0, i32 %o
+  %p = getelementptr [256 x float], ptr addrspace(3) @lds, i32 0, i32 %o
   store float %v, ptr addrspace(3) %p, align 4
   ret void
 }
 define internal float @ld(i32 %o) alwaysinline {
-  %p = getelementptr [2200 x float], ptr addrspace(3) @lds, i32 0, i32 %o
+  %p = getelementptr [256 x float], ptr addrspace(3) @lds, i32 0, i32 %o
   %v = load float, ptr addrspace(3) %p, align 4
   ret float %v
 }
@@ -64,20 +69,52 @@ define internal void @ld1(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, i32 %gx, 
   %isb = icmp ne i32 %im, 0
   %t8 = select i1 %isb, <8 x i32> %tc, <8 x i32> %tp
   %s = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float %u, float %v, <8 x i32> %t8, <4 x i32> %sm, i1 false, i32 0, i32 0)
-  %o = mul i32 %it, 3
   %s0 = extractelement <4 x float> %s, i32 0
   %s1 = extractelement <4 x float> %s, i32 1
   %s2 = extractelement <4 x float> %s, i32 2
-  call void @st(i32 %o, float %s0)
-  %o1 = add i32 %o, 1
-  call void @st(i32 %o1, float %s1)
-  %o2 = add i32 %o, 2
-  call void @st(i32 %o2, float %s2)
+  %q0 = call i32 @q1020(float %s0)
+  %q1 = call i32 @q1020(float %s1)
+  %q2 = call i32 @q1020(float %s2)
+  %q1s = shl i32 %q1, 10
+  %q2s = shl i32 %q2, 20
+  %w0 = or i32 %q0, %q1s
+  %w = or i32 %w0, %q2s
+  %pi = getelementptr [648 x i32], ptr addrspace(3) @ldsi, i32 0, i32 %it
+  store i32 %w, ptr addrspace(3) %pi, align 4
   ret void
 }
 
+define internal i32 @q1020(float %v) alwaysinline {
+  %a = call float @llvm.maxnum.f32(float %v, float 0.0)
+  %b = call float @llvm.minnum.f32(float %a, float 1.0)
+  %m = fmul float %b, 1020.0
+  %h = fadd float %m, 0.5
+  %q = fptoui float %h to i32
+  ret i32 %q
+}
+
+; the L1 texel i of the window from LDS (r, g, b)
+define internal <3 x float> @ldt(i32 %i) alwaysinline {
+  %pi = getelementptr [648 x i32], ptr addrspace(3) @ldsi, i32 0, i32 %i
+  %w = load i32, ptr addrspace(3) %pi, align 4
+  %r = and i32 %w, 1023
+  %g0 = lshr i32 %w, 10
+  %g = and i32 %g0, 1023
+  %b = lshr i32 %w, 20
+  %rf = uitofp i32 %r to float
+  %gf = uitofp i32 %g to float
+  %bf = uitofp i32 %b to float
+  %rv = fmul float %rf, 0x3F50101020000000 ; 1/1020
+  %gv = fmul float %gf, 0x3F50101020000000
+  %bv = fmul float %bf, 0x3F50101020000000
+  %v0 = insertelement <3 x float> undef, float %rv, i32 0
+  %v1 = insertelement <3 x float> %v0, float %gv, i32 1
+  %v2 = insertelement <3 x float> %v1, float %bv, i32 2
+  ret <3 x float> %v2
+}
+
 ; lane -> (cell q = lane & 15, image im = (lane >> 4) & 1, half h = lane >> 5: window rows 3h .. 3h + 2)
-; phase 2a: the half's per-channel sums of its 18 texels -> LDS [1944 + 3 lane + c]
+; phase 2a: the half's per-channel sums of its 18 texels -> LDS [3 lane + c]
 define internal void @cts(i32 %tid) alwaysinline {
 entry:
   %q = and i32 %tid, 15
@@ -90,7 +127,7 @@ entry:
   %y00 = shl i32 %qy, 2
   %h3 = mul i32 %h, 3
   %y0 = add i32 %y00, %h3
-  %ib = mul i32 %im, 972
+  %ib = mul i32 %im, 324
   br label %l
 l:
   %k = phi i32 [ 0, %entry ], [ %k1, %l ]
@@ -104,22 +141,20 @@ l:
   %xx = add i32 %x0, %kx
   %rr = mul i32 %yy, 18
   %tt = add i32 %rr, %xx
-  %t3 = mul i32 %tt, 3
-  %o = add i32 %ib, %t3
-  %a0 = call float @ld(i32 %o)
-  %o1 = add i32 %o, 1
-  %a1 = call float @ld(i32 %o1)
-  %o2 = add i32 %o, 2
-  %a2 = call float @ld(i32 %o2)
+  %ti = add i32 %ib, %tt
+  %tv = call <3 x float> @ldt(i32 %ti)
+  %a0 = extractelement <3 x float> %tv, i32 0
+  %a1 = extractelement <3 x float> %tv, i32 1
+  %a2 = extractelement <3 x float> %tv, i32 2
   %m0n = fadd float %m0, %a0
   %m1n = fadd float %m1, %a1
   %m2n = fadd float %m2, %a2
   %k1 = add i32 %k, 1
   %kc = icmp ult i32 %k1, 18
-  br i1 %kc, label %l, label %d, !llvm.loop !1
+  br i1 %kc, label %l, label %d
 d:
   %b3 = mul i32 %tid, 3
-  %ob = add i32 %b3, 1944
+  %ob = add i32 %b3, 0
   call void @st(i32 %ob, float %m0n)
   %ob1 = add i32 %ob, 1
   call void @st(i32 %ob1, float %m1n)
@@ -128,7 +163,7 @@ d:
   ret void
 }
 
-; phase 2b: the half's sum of |P - mean(P)| over its 18 texels x 3 channels (mean of both halves / 36) -> LDS [2136 + lane]
+; phase 2b: the half's sum of |P - mean(P)| over its 18 texels x 3 channels (mean of both halves / 36) -> LDS [192 + lane]
 define internal void @ctd(i32 %tid) alwaysinline {
 entry:
   %q = and i32 %tid, 15
@@ -141,13 +176,13 @@ entry:
   %y00 = shl i32 %qy, 2
   %h3 = mul i32 %h, 3
   %y0 = add i32 %y00, %h3
-  %ib = mul i32 %im, 972
+  %ib = mul i32 %im, 324
   %l0 = and i32 %tid, 31                             ; the lane of half 0 of this (cell, image)
   %l1 = or i32 %l0, 32
   %p0 = mul i32 %l0, 3
   %p1 = mul i32 %l1, 3
-  %pa = add i32 %p0, 1944
-  %pb = add i32 %p1, 1944
+  %pa = add i32 %p0, 0
+  %pb = add i32 %p1, 0
   %a0 = call float @ld(i32 %pa)
   %b0 = call float @ld(i32 %pb)
   %pa1 = add i32 %pa, 1
@@ -175,13 +210,11 @@ l:
   %xx2 = add i32 %x0, %jx
   %rr2 = mul i32 %yy2, 18
   %tt2 = add i32 %rr2, %xx2
-  %u3 = mul i32 %tt2, 3
-  %p = add i32 %ib, %u3
-  %c0 = call float @ld(i32 %p)
-  %pp1 = add i32 %p, 1
-  %c1 = call float @ld(i32 %pp1)
-  %pp2 = add i32 %p, 2
-  %c2 = call float @ld(i32 %pp2)
+  %pi2 = add i32 %ib, %tt2
+  %pv = call <3 x float> @ldt(i32 %pi2)
+  %c0 = extractelement <3 x float> %pv, i32 0
+  %c1 = extractelement <3 x float> %pv, i32 1
+  %c2 = extractelement <3 x float> %pv, i32 2
   %e0 = fsub float %c0, %mu0
   %e1 = fsub float %c1, %mu1
   %e2 = fsub float %c2, %mu2
@@ -193,9 +226,9 @@ l:
   %sn = fadd float %t1, %f2
   %j1 = add i32 %j, 1
   %jc = icmp ult i32 %j1, 18
-  br i1 %jc, label %l, label %d, !llvm.loop !1
+  br i1 %jc, label %l, label %d
 d:
-  %od = add i32 %tid, 2136
+  %od = add i32 %tid, 192
   call void @st(i32 %od, float %sn)
   ret void
 }
@@ -203,10 +236,10 @@ d:
 ; phase 3 of lane tid < 16: ctex of cell tid of the group -> CTEX: ((dA0 + dA1) / 108 + (dB0 + dB1) / 108) / 2
 define internal void @ctw(<4 x i32> %va3, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
 entry:
-  %ia0 = add i32 %tid, 2136
-  %ia1 = add i32 %tid, 2168
-  %ib0 = add i32 %tid, 2152
-  %ib1 = add i32 %tid, 2184
+  %ia0 = add i32 %tid, 192
+  %ia1 = add i32 %tid, 224
+  %ib0 = add i32 %tid, 208
+  %ib1 = add i32 %tid, 240
   %a0 = call float @ld(i32 %ia0)
   %a1 = call float @ld(i32 %ia1)
   %b0 = call float @ld(i32 %ib0)
@@ -258,7 +291,7 @@ lfl:
 lfn:
   %n1 = add i32 %n, 1
   %nc = icmp ult i32 %n1, 11
-  br i1 %nc, label %lf, label %f1, !llvm.loop !1
+  br i1 %nc, label %lf, label %f1
 f1:
   call void @bar()
   call void @cts(i32 %tid)
@@ -276,5 +309,3 @@ exit:
 
 attributes #0 = { "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="preserve-sign,preserve-sign" }
 !0 = !{}
-!1 = distinct !{!1, !2}
-!2 = !{!"llvm.loop.unroll.disable"}

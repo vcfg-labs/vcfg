@@ -1194,11 +1194,11 @@ def static_checks() -> None:
         t_ = (sdir / f"{nm}.ll").read_text(encoding="utf-8")
         assert ("; user_sgprs=3" if nm == "rs8" else "; user_sgprs=2") in t_, f"{nm}: user SGPRs"
         assert "i64 720" in t_, f"{nm}: V#ORD"
+        assert f"{nm}_code" not in gi and nm.upper() in arrs, f"{nm}: tier-only"
     for nm in ("tge", "dl8"):
         t_ = (sdir / f"{nm}.ll").read_text(encoding="utf-8")
         assert "; user_sgprs=2" in t_ and "i64 736" in t_ and f"{nm}_code" not in gi and nm.upper() in arrs, f"{nm}: V#A3, tier-only"
     assert not (sdir / "tg8.ll").exists() and not (sdir / "wx8.ll").exists(), "tg8 / wx8 replaced (tgc + tge + dl8, gd8)"
-        assert f"{nm}_code" not in gi and nm.upper() in arrs, f"{nm}: tier-only"
     assert "raw.buffer.atomic.add.i32" in (sdir / "ev8.ll").read_text(encoding="utf-8"), "ev8: integer atomics into the bins"
     assert "; user_sgprs=3" in ep8 and "; tgid_y=1" in ep8, "ep8: tbl + round"
     assert "define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %rd, i32 inreg %gx, i32 inreg %gy, i32 %tid)" in ep8

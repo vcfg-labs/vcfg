@@ -2,6 +2,7 @@
 ; tgid_y=1
 ; ORDGPU A3b (2.36 canvas tier only, c236tr "ordA" / "ord"): ORDSEL's acceptance (ordsel.py run_mid_only after the
 ; re-search, d5gc; GPU form port/scan/ordgpu/ordselg.py), per 8 px cell, in the model's order, on fM = FMP[r]:
+;   ext_f8 (was the pass wx8): a change > tol(F8) with |fM| >= 4 whose own extent (ext8's 16-point taps) is violated -> F8
 ;   verify_vis 1.0: a change (> tol(F8)) without extent / order evidence (WHY & 3 == 0) with vis(fM) < 1 -> F8
 ;   hp_sup .005 (hp_rel): a change whose own taps have mean |Laplacian| < .005 while F8's have >= .005 -> F8 (6x6 L1
 ;        window at A x + v / 2 and B x - v / 2, min of the two; each tap one frame fetch at full-res unnormalised 2X)
@@ -29,6 +30,12 @@ declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.floor.f32(float)
 declare float @llvm.sqrt.f32(float)
+define internal float @sat(float %x) alwaysinline {
+  %a = call float @llvm.maxnum.f32(float %x, float 0.0)
+  %b = call float @llvm.minnum.f32(float %a, float 1.0)
+  ret float %b
+}
+
 define internal float @mad3(<4 x float> %a, <4 x float> %b) alwaysinline {
   %d = fsub <4 x float> %a, %b
   %d0 = extractelement <4 x float> %d, i32 0
@@ -92,6 +99,89 @@ define internal <2 x float> @subv(<4 x i32> %vf, i32 %sbx, i32 %sby) alwaysinlin
   %oy = select i1 %use2, float %cy2, float %v1y
   %r0 = insertelement <2 x float> undef, float %ox, i32 0
   %r1 = insertelement <2 x float> %r0, float %oy, i32 1
+  ret <2 x float> %r1
+}
+
+define internal <4 x float> @smpi(<8 x i32> %t, <4 x i32> %sm, float %x, float %y) alwaysinline {
+  %u = fadd float %x, 0.5
+  %v = fadd float %y, 0.5
+  %r = call <4 x float> @smp(<8 x i32> %t, <4 x i32> %sm, float %u, float %v)
+  ret <4 x float> %r
+}
+
+define internal <2 x float> @evfit(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, float %px, float %py, float %vx, float %vy,
+                                   <4 x float> %a0, <4 x float> %b0, i1 %keep) alwaysinline {
+  %hx = fmul float %vx, 0.5
+  %hy = fmul float %vy, 0.5
+  %qx = fmul float %vx, 0.75
+  %qy = fmul float %vy, 0.75
+  %pxp = fadd float %px, %hx
+  %pyp = fadd float %py, %hy
+  %pxm = fsub float %px, %hx
+  %pym = fsub float %py, %hy
+  %a = call <4 x float> @smpi(<8 x i32> %tp, <4 x i32> %sm, float %pxp, float %pyp)
+  %b = call <4 x float> @smpi(<8 x i32> %tc, <4 x i32> %sm, float %pxm, float %pym)
+  %qxp = fadd float %px, %qx
+  %qyp = fadd float %py, %qy
+  %qxm = fsub float %px, %qx
+  %qym = fsub float %py, %qy
+  %a3 = call <4 x float> @smpi(<8 x i32> %tp, <4 x i32> %sm, float %qxp, float %qyp)
+  %b3 = call <4 x float> @smpi(<8 x i32> %tc, <4 x i32> %sm, float %qxm, float %qym)
+  %fxp = fadd float %px, %vx
+  %fyp = fadd float %py, %vy
+  %fxm = fsub float %px, %vx
+  %fym = fsub float %py, %vy
+  %aP = call <4 x float> @smpi(<8 x i32> %tp, <4 x i32> %sm, float %fxp, float %fyp)
+  %bP = call <4 x float> @smpi(<8 x i32> %tc, <4 x i32> %sm, float %fxm, float %fym)
+  %vv0 = fmul float %vx, %vx
+  %vv1 = fmul float %vy, %vy
+  %vv = fadd float %vv0, %vv1
+  %big = fcmp oge float %vv, 16.0
+  ; on screen: the predicted points x -/+ v inside [1, 1918] x [1, 1078] (index space)
+  %ia0 = fcmp oge float %fxm, 1.0
+  %ia1 = fcmp ole float %fxm, 1918.0
+  %ia2 = fcmp oge float %fym, 1.0
+  %ia3 = fcmp ole float %fym, 1078.0
+  %ib0 = fcmp oge float %fxp, 1.0
+  %ib1 = fcmp ole float %fxp, 1918.0
+  %ib2 = fcmp oge float %fyp, 1.0
+  %ib3 = fcmp ole float %fyp, 1078.0
+  %ia01 = and i1 %ia0, %ia1
+  %ia23 = and i1 %ia2, %ia3
+  %inA = and i1 %ia01, %ia23
+  %ib01 = and i1 %ib0, %ib1
+  %ib23 = and i1 %ib2, %ib3
+  %inB = and i1 %ib01, %ib23
+  %gA0 = call float @mad3(<4 x float> %bP, <4 x float> %b)
+  %gA1 = call float @mad3(<4 x float> %b3, <4 x float> %b)
+  %gB0 = call float @mad3(<4 x float> %aP, <4 x float> %a)
+  %gB1 = call float @mad3(<4 x float> %a3, <4 x float> %a)
+  %cA0 = fcmp ole float %gA0, 0x3FB47AE140000000 ; 0.08
+  %cA1 = fcmp ole float %gA1, 0x3FB47AE140000000
+  %cB0 = fcmp ole float %gB0, 0x3FB47AE140000000
+  %cB1 = fcmp ole float %gB1, 0x3FB47AE140000000
+  %pA0 = and i1 %cA0, %cA1
+  %pA1 = and i1 %pA0, %big
+  %pA = and i1 %pA1, %inA
+  %pB0 = and i1 %cB0, %cB1
+  %pB1 = and i1 %pB0, %big
+  %pB = and i1 %pB1, %inB
+  %dA0 = call float @mad3(<4 x float> %a0, <4 x float> %bP)
+  %dB0 = call float @mad3(<4 x float> %b0, <4 x float> %aP)
+  %dA = select i1 %keep, float %dA0, float 0.0
+  %dB = select i1 %keep, float %dB0, float 0.0
+  %mn = call float @llvm.minnum.f32(float %dA, float %dB)
+  %both = and i1 %pA, %pB
+  %npB = xor i1 %pB, true
+  %npA = xor i1 %pA, true
+  %onlyA = and i1 %pA, %npB
+  %onlyB = and i1 %pB, %npA
+  %e1 = select i1 %onlyB, float %dB, float 0.0
+  %e2 = select i1 %onlyA, float %dA, float %e1
+  %ep = select i1 %both, float %mn, float %e2
+  %fit = call float @mad3(<4 x float> %a, <4 x float> %b)
+  %r0 = insertelement <2 x float> undef, float %ep, i32 0
+  %r1 = insertelement <2 x float> %r0, float %fit, i32 1
   ret <2 x float> %r1
 }
 
@@ -201,69 +291,17 @@ define internal float @vd(<2 x float> %a, <2 x float> %b) alwaysinline {
 }
 
 define internal i1 @trig(<4 x i32> %va3, i32 %cx, i32 %cy) alwaysinline {
-entry:
   %w = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
-  %own = icmp ne i32 %w, 0
-  br label %l
-l:
-  %k = phi i32 [ 0, %entry ], [ %k1, %n ]
-  %acc = phi i1 [ %own, %entry ], [ %accn, %n ]
-  %ky = udiv i32 %k, 3
-  %kr = mul i32 %ky, 3
-  %kx = sub i32 %k, %kr
-  %y0 = add i32 %cy, %ky
-  %x0 = add i32 %cx, %kx
-  %y = sub i32 %y0, 1
-  %x = sub i32 %x0, 1
-  %iny = icmp ult i32 %y, 135
-  %inx = icmp ult i32 %x, 240
-  %in = and i1 %iny, %inx
-  br i1 %in, label %rd, label %n
-rd:
-  %wn = call i32 @a3why(<4 x i32> %va3, i32 %x, i32 %y)
-  %e = and i32 %wn, 3
-  %ev = icmp ne i32 %e, 0
-  %a2 = or i1 %acc, %ev
-  br label %n
-n:
-  %accn = phi i1 [ %acc, %l ], [ %a2, %rd ]
-  %k1 = add i32 %k, 1
-  %kc = icmp ult i32 %k1, 9
-  br i1 %kc, label %l, label %d, !llvm.loop !1
-d:
-  ret i1 %accn
+  %b = and i32 %w, 16
+  %r = icmp ne i32 %b, 0
+  ret i1 %r
 }
 
 define internal i1 @evd(<4 x i32> %va3, i32 %cx, i32 %cy) alwaysinline {
-entry:
-  br label %l
-l:
-  %k = phi i32 [ 0, %entry ], [ %k1, %n ]
-  %acc = phi i1 [ false, %entry ], [ %accn, %n ]
-  %ky = udiv i32 %k, 3
-  %kr = mul i32 %ky, 3
-  %kx = sub i32 %k, %kr
-  %y0 = add i32 %cy, %ky
-  %x0 = add i32 %cx, %kx
-  %y = sub i32 %y0, 1
-  %x = sub i32 %x0, 1
-  %iny = icmp ult i32 %y, 135
-  %inx = icmp ult i32 %x, 240
-  %in = and i1 %iny, %inx
-  br i1 %in, label %rd, label %n
-rd:
-  %wn = call i32 @a3why(<4 x i32> %va3, i32 %x, i32 %y)
-  %e = and i32 %wn, 3
-  %ev = icmp ne i32 %e, 0
-  %a2 = or i1 %acc, %ev
-  br label %n
-n:
-  %accn = phi i1 [ %acc, %l ], [ %a2, %rd ]
-  %k1 = add i32 %k, 1
-  %kc = icmp ult i32 %k1, 9
-  br i1 %kc, label %l, label %d, !llvm.loop !1
-d:
-  ret i1 %accn
+  %w = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
+  %b = and i32 %w, 32
+  %r = icmp ne i32 %b, 0
+  ret i1 %r
 }
 
 define internal i32 @cl(float %p, float %sc, float %nm1) alwaysinline {
@@ -459,6 +497,52 @@ define internal float @hp(<8 x i32> %ta, <8 x i32> %tb, <4 x i32> %sm, i32 %cx, 
   ret float %m
 }
 
+; the winner's extent violation > 0 of v at cell (cx, cy): ext8's taps at the 16 lattice points in point order (k = 4 j + i),
+; sequential sums x 1/16 (the GPU form's mean16), e = ev - max(fit, E0) - .03
+define internal i1 @wext(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, i32 %cx, i32 %cy, float %vx, float %vy) alwaysinline {
+entry:
+  %x8 = shl i32 %cx, 3
+  %y8 = shl i32 %cy, 3
+  br label %l
+l:
+  %k = phi i32 [ 0, %entry ], [ %k1, %l ]
+  %sE = phi float [ 0.0, %entry ], [ %sEn, %l ]
+  %sv = phi float [ 0.0, %entry ], [ %svn, %l ]
+  %sf = phi float [ 0.0, %entry ], [ %sfn, %l ]
+  %i = and i32 %k, 3
+  %j = lshr i32 %k, 2
+  %i2 = shl i32 %i, 1
+  %j2 = shl i32 %j, 1
+  %pxi = add i32 %x8, %i2
+  %pyi = add i32 %y8, %j2
+  %pxf = sitofp i32 %pxi to float
+  %pyf = sitofp i32 %pyi to float
+  %px = fadd float %pxf, 0.5
+  %py = fadd float %pyf, 0.5
+  %a0 = call <4 x float> @smpi(<8 x i32> %tp, <4 x i32> %sm, float %px, float %py)
+  %b0 = call <4 x float> @smpi(<8 x i32> %tc, <4 x i32> %sm, float %px, float %py)
+  %e0p = call float @mad3(<4 x float> %a0, <4 x float> %b0)
+  %keep = fcmp ole float %e0p, 0x3FAEB851E0000000 ; 0.06
+  %r = call <2 x float> @evfit(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, float %px, float %py, float %vx, float %vy, <4 x float> %a0, <4 x float> %b0, i1 %keep)
+  %ep = extractelement <2 x float> %r, i32 0
+  %fp = extractelement <2 x float> %r, i32 1
+  %sEn = fadd float %sE, %e0p
+  %svn = fadd float %sv, %ep
+  %sfn = fadd float %sf, %fp
+  %k1 = add i32 %k, 1
+  %kc = icmp ult i32 %k1, 16
+  br i1 %kc, label %l, label %d, !llvm.loop !1
+d:
+  %E0 = fmul float %sEn, 0.0625
+  %ev = fmul float %svn, 0.0625
+  %f0 = fmul float %sfn, 0.0625
+  %mx = call float @llvm.maxnum.f32(float %f0, float %E0)
+  %e0 = fsub float %ev, %mx
+  %e1 = fsub float %e0, 0x3F9EB851E0000000 ; .03
+  %bad = fcmp ogt float %e1, 0.0
+  ret i1 %bad
+}
+
 ; the guards of cell t (0 .. 32639) -> FMP[r]
 define internal void @guard(<8 x i32> %ta, <8 x i32> %tb, <4 x i32> %sm, <4 x i32> %vf, <4 x i32> %vep, <4 x i32> %vor, <4 x i32> %va3,
                             i32 %flags, i32 %t) alwaysinline {
@@ -475,16 +559,33 @@ go:
   %r0 = lshr i32 %flags, 1
   %r = and i32 %r0, 1
   %fb = call i32 @fmp(i32 %r)
-  %fM0 = call <2 x float> @a3v(<4 x i32> %va3, i32 %fb, i32 %cx, i32 %cy)
-  %m0xe = extractelement <2 x float> %fM0, i32 0
-  %m0ye = extractelement <2 x float> %fM0, i32 1
+  %fMw = call <2 x float> @a3v(<4 x i32> %va3, i32 %fb, i32 %cx, i32 %cy)
+  %m0xe = extractelement <2 x float> %fMw, i32 0
+  %m0ye = extractelement <2 x float> %fMw, i32 1
   %ex = fcmp oeq float %m0xe, %f8x
   %ey = fcmp oeq float %m0ye, %f8y
   %same = and i1 %ex, %ey
   br i1 %same, label %exit, label %go2
 go2:
-  %why = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
   %tl = call float @tolv(float %f8x, float %f8y)
+  ; the winner's extent (ordsel.py ext_f8, was wx8): a change > tol(F8) with |fM| >= 4 that fails its own extent -> F8
+  %dw = call float @vd(<2 x float> %fMw, <2 x float> %F8)
+  %chw = fcmp ogt float %dw, %tl
+  %mwx = extractelement <2 x float> %fMw, i32 0
+  %mwy = extractelement <2 x float> %fMw, i32 1
+  %mxx = fmul float %mwx, %mwx
+  %myy = fmul float %mwy, %mwy
+  %mvv = fadd float %mxx, %myy
+  %mbig = fcmp oge float %mvv, 16.0
+  %tx = and i1 %chw, %mbig
+  br i1 %tx, label %wx, label %go3
+wx:
+  %bad = call i1 @wext(<8 x i32> %ta, <8 x i32> %tb, <4 x i32> %sm, i32 %cx, i32 %cy, float %mwx, float %mwy)
+  %fMwx = select i1 %bad, <2 x float> %F8, <2 x float> %fMw
+  br label %go3
+go3:
+  %fM0 = phi <2 x float> [ %fMw, %go2 ], [ %fMwx, %wx ]
+  %why = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
   ; verify_vis
   %d0 = call float @vd(<2 x float> %fM0, <2 x float> %F8)
   %ch0 = fcmp ogt float %d0, %tl
@@ -500,7 +601,7 @@ vv:
   %fM1v = select i1 %vbad, <2 x float> %F8, <2 x float> %fM0
   br label %hpc
 hpc:
-  %fM1 = phi <2 x float> [ %fM0, %go2 ], [ %fM1v, %vv ]
+  %fM1 = phi <2 x float> [ %fM0, %go3 ], [ %fM1v, %vv ]
   %d1 = call float @vd(<2 x float> %fM1, <2 x float> %F8)
   %ch1 = fcmp ogt float %d1, %tl
   br i1 %ch1, label %hh, label %acc

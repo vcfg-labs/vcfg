@@ -296,72 +296,20 @@ define internal float @vd(<2 x float> %a, <2 x float> %b) alwaysinline {
   ret float %h
 }
 
-; the trigger of cell (cx, cy): why != 0 or (why & 3) of a 3x3 neighbour in the 240 x 135 image (dil_ev)
+; the trigger of cell (cx, cy) (dl8's WHY bit 4: why != 0 or (why & 3) of a 3x3 neighbour, dil_ev)
 define internal i1 @trig(<4 x i32> %va3, i32 %cx, i32 %cy) alwaysinline {
-entry:
   %w = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
-  %own = icmp ne i32 %w, 0
-  br label %l
-l:
-  %k = phi i32 [ 0, %entry ], [ %k1, %n ]
-  %acc = phi i1 [ %own, %entry ], [ %accn, %n ]
-  %ky = udiv i32 %k, 3
-  %kr = mul i32 %ky, 3
-  %kx = sub i32 %k, %kr
-  %y0 = add i32 %cy, %ky
-  %x0 = add i32 %cx, %kx
-  %y = sub i32 %y0, 1
-  %x = sub i32 %x0, 1
-  %iny = icmp ult i32 %y, 135
-  %inx = icmp ult i32 %x, 240
-  %in = and i1 %iny, %inx
-  br i1 %in, label %rd, label %n
-rd:
-  %wn = call i32 @a3why(<4 x i32> %va3, i32 %x, i32 %y)
-  %e = and i32 %wn, 3
-  %ev = icmp ne i32 %e, 0
-  %a2 = or i1 %acc, %ev
-  br label %n
-n:
-  %accn = phi i1 [ %acc, %l ], [ %a2, %rd ]
-  %k1 = add i32 %k, 1
-  %kc = icmp ult i32 %k1, 9
-  br i1 %kc, label %l, label %d, !llvm.loop !1
-d:
-  ret i1 %accn
+  %b = and i32 %w, 16
+  %r = icmp ne i32 %b, 0
+  ret i1 %r
 }
 
-; (why & 3) of the 3x3 around (cx, cy) (ev_ of the gain test)
+; (why & 3) of the 3x3 around (cx, cy) (dl8's WHY bit 5: ev_ of the gain test)
 define internal i1 @evd(<4 x i32> %va3, i32 %cx, i32 %cy) alwaysinline {
-entry:
-  br label %l
-l:
-  %k = phi i32 [ 0, %entry ], [ %k1, %n ]
-  %acc = phi i1 [ false, %entry ], [ %accn, %n ]
-  %ky = udiv i32 %k, 3
-  %kr = mul i32 %ky, 3
-  %kx = sub i32 %k, %kr
-  %y0 = add i32 %cy, %ky
-  %x0 = add i32 %cx, %kx
-  %y = sub i32 %y0, 1
-  %x = sub i32 %x0, 1
-  %iny = icmp ult i32 %y, 135
-  %inx = icmp ult i32 %x, 240
-  %in = and i1 %iny, %inx
-  br i1 %in, label %rd, label %n
-rd:
-  %wn = call i32 @a3why(<4 x i32> %va3, i32 %x, i32 %y)
-  %e = and i32 %wn, 3
-  %ev = icmp ne i32 %e, 0
-  %a2 = or i1 %acc, %ev
-  br label %n
-n:
-  %accn = phi i1 [ %acc, %l ], [ %a2, %rd ]
-  %k1 = add i32 %k, 1
-  %kc = icmp ult i32 %k1, 9
-  br i1 %kc, label %l, label %d, !llvm.loop !1
-d:
-  ret i1 %accn
+  %w = call i32 @a3why(<4 x i32> %va3, i32 %cx, i32 %cy)
+  %b = and i32 %w, 32
+  %r = icmp ne i32 %b, 0
+  ret i1 %r
 }
 
 ; the cell of a full-res position on a grid of cell size 1/sc (floor(p sc), clipped to [0, n - 1])

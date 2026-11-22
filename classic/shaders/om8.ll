@@ -6,7 +6,7 @@
 ;   sb likewise (S6), agree = |(S7, S8) / 16| / max(S9 / 256, 1e-6),
 ;   ordok = n >= 1 & |mf - mb| > 2 tol(mf) & agree >= .5 & sf <= max(4, .3 |mf|) & sb <= max(4, .3 |mb|)
 ; -> V#ORD + 0x54000 + 16 b: (mf.x, mf.y, mb.x, mb.y) float4, V#ORD + 0x74000 + b: ordok byte.
-; One thread per block, 128 x 1 groups (8160 blocks).
+; One thread per block, 128 x 1 groups (8160 blocks); a block without events in its 5x5 stops after channel 0.
 ; table: +0x2D0 V#ORD (bins at 0, x 4 bytes, channel k at k x 8160)
 target triple = "amdgcn--"
 declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>, i32, i32, i32 immarg)
@@ -72,7 +72,13 @@ done:
 
 ; block (bx, by) -> (mf.x, mf.y, mb.x, mb.y), ordok in the result's second member
 define internal { <4 x float>, i32 } @omb(<4 x i32> %vor, i32 %bx, i32 %by) alwaysinline {
+entry:
   %S0 = call i32 @box(<4 x i32> %vor, i32 0, i32 %bx, i32 %by)
+  %none = icmp eq i32 %S0, 0                         ; no event near: every channel is 0 -> mf = mb = 0, not valid
+  br i1 %none, label %zero, label %go
+zero:
+  ret { <4 x float>, i32 } zeroinitializer
+go:
   %S1 = call i32 @box(<4 x i32> %vor, i32 1, i32 %bx, i32 %by)
   %S2 = call i32 @box(<4 x i32> %vor, i32 2, i32 %bx, i32 %by)
   %S3 = call i32 @box(<4 x i32> %vor, i32 3, i32 %bx, i32 %by)
