@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 38 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8)."""
-        self.assertEqual(len(self.ll_files), 38, "Expected all 38 .ll shader files in classic/shaders/ (camnet + egomo + c236fix)")
+        """Scan all 40 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el2, ep8)."""
+        self.assertEqual(len(self.ll_files), 40, "Expected all 40 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -111,7 +111,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
         # Total counts across all 33 shaders
         # c236fix: warp8t.ll carries warp8.ll's 5 fdiv and 1 exp2 sites unchanged; tr8.ll has none
         self.assertEqual(len(fdiv_sites), 34, f"Unexpected fdiv count: {len(fdiv_sites)}")
-        self.assertEqual(len(sqrt_sites), 4, f"Unexpected sqrt count: {len(sqrt_sites)}")
+        self.assertEqual(len(sqrt_sites), 5, f"Unexpected sqrt count: {len(sqrt_sites)}")
         self.assertEqual(len(exp2_sites), 4, f"Unexpected exp2 count: {len(exp2_sites)}")
 
         # Verify every integer division/remainder uses a non-zero constant divisor,
@@ -135,8 +135,11 @@ class TestShaderSafetyAudit(unittest.TestCase):
         sqrt_files = [s[0] for s in sqrt_sites]
         self.assertEqual(
             sorted(sqrt_files),
-            ["fgs8.ll", "gvz8.ll", "gvz8.ll", "pyr8.ll"],
+            ["ep8.ll", "fgs8.ll", "gvz8.ll", "gvz8.ll", "pyr8.ll"],
         )
+        # ep8.ll: |v - ref| of the PatchMatch regulariser, sqrt of a sum of squares
+        self.assertIn("%ss = fadd float %xx, %yy", self.ll_texts["ep8.ll"])
+        self.assertIn("%h = call float @llvm.sqrt.f32(float %ss)", self.ll_texts["ep8.ll"])
         self.assertIn("%y = fmul float %s2, 0.25", self.ll_texts["pyr8.ll"])
         self.assertIn("%l = call float @llvm.sqrt.f32(float %y)", self.ll_texts["pyr8.ll"])
         self.assertIn("%f = uitofp i32 %m to float", self.ll_texts["fgs8.ll"])
@@ -718,12 +721,12 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 38, f"Expected 38 shaders in shaders.h (camnet + egomo + c236fix), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 40, f"Expected 40 shaders in shaders.h (camnet + egomo + c236fix + ordgpu), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",
             "warp8", "warp8g", "rcas8", "gv8", "gvc8", "gvz8", "ui8", "osd8",
-            "pcopy8", "dump8", "tr8", "warp8t", "ext8", "xc8", "pm8",
+            "pcopy8", "dump8", "tr8", "warp8t", "ext8", "xc8", "pm8", "el2",
         }
 
         for name in sorted(rsrc1_map.keys()):
@@ -753,6 +756,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
             #    legacy Mode 1-7 shaders use <= 16 user SGPRs.
             if name in mode8_shaders or name.startswith("egomo_"):
                 self.assertEqual(user_sgpr, 2, f"Shader {name} USER_SGPR={user_sgpr} != 2")
+            elif name == "ep8":   # ORDGPU A1: the table pointer + the PatchMatch round (COMPUTE_USER_DATA_2)
+                self.assertEqual(user_sgpr, 3, f"Shader {name} USER_SGPR={user_sgpr} != 3")
             else:
                 self.assertLessEqual(user_sgpr, 16, f"Legacy shader {name} USER_SGPR={user_sgpr} > 16")
             if name.startswith("egomo_"):
