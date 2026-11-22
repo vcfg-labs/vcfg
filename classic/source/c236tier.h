@@ -74,6 +74,11 @@
      layer than F8 -> FMP[r]; wx8 refuses a winner that fails its own extent test; gd8 (a thread per cell) applies
      verify_vis, the high-pass support, the gain test (full 6x6 window on moved cells) and keep_front -> fM in FMP[r],
      the next pair's fM_prev (+0x2C0 bit 2). In "ordA" nothing reads fM; the time is in the 'ordA' column.
+   ORDGPU A3c, c236tr "ord" (mode 5): ORDSEL d5gc stage A ('gcza') INSTEAD of EXTSEL: no ext8 / xc8 (and no pm8); after
+     mf8 the ordA passes and pk8 (a thread per F block: 'edit 4' packing of the blocks with a changed quadrant, the old
+     split's role kept) write the repaired field into F cur, which tr8, phase8 / warp8t and the next pair's me1 read
+     (trp on, as in the model's variant). Nothing is packed on a fade frame (misc dword 7). "ordA" stays the debug mode
+     (the same passes without pk8, the default's output).
    Leaving the tier: to game vectors / c2 one real B (t[60] = t[61] = 1) as before; to the own flow (the governor's CHEAP,
    a shadow check of unconfirmed vectors or egomo) warm: the history is B of the last 2.36 frame, the net's encode of A
    and zero_evidence4 are refreshed in place (cv_own_enc_stale / cv_own_zev_stale -> t[62]), so the shadow judges. */
@@ -96,6 +101,7 @@
 #define CV_C236_RS8_AT (CV_C236_TG8_AT + ((TG8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_WX8_AT (CV_C236_RS8_AT + ((RS8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_GD8_AT (CV_C236_WX8_AT + ((WX8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_PK8_AT (CV_C236_GD8_AT + ((GD8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_EP 0x1D0000u     /* ORDGPU: F(g, b) 120x68 float2 at (2g + b) x 65280, C(g, b) float at 261120 + ... */
 #define CV_C236_EP_BYTES 391680u
 #define CV_C236_ORD 0x230000u    /* bins 10 x 8160 i32 at 0, cell bytes 2 x 8160 at 0x50000, order map float4 at 0x54000,
@@ -121,7 +127,7 @@ _Static_assert(CV_C236_W16 + 120u * 68u * 4u <= CV_C236_TR8_AT && !(CV_C236_TR8_
 _Static_assert(CV_C236_PM8_AT + PM8_NWORDS * 4u <= CV_C236_PM, "tr8 + warp8t + ext8 + xc8 + pm8 before the map");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_WORK_BYTES, "pm8's map fits the tier's work");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_EL3_AT, "ORDGPU code after pm8's map");
-_Static_assert(CV_C236_GD8_AT + GD8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tg8 rs8 wx8 gd8 code before the fields");
+_Static_assert(CV_C236_PK8_AT + PK8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tg8 rs8 wx8 gd8 pk8 code before the fields");
 _Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2 && CV_C236_L2_SLOT == 512u * 270u * 4u, "L2 slots after L3");
 _Static_assert(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + CV_C236_A3_BYTES <= CV_C236_WORK_BYTES, "A3 state");
 _Static_assert(0x108000u + 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout: FMP[2], S0");
@@ -152,7 +158,7 @@ static uint32_t cv_c236_keep, cv_pend_c236x, cv_c236_exc_n;
 static uint64_t cv_c236_ticks[CV_C236_N], cv_c236_fence, cv_c236_dcb, cv_c236_win, cv_c236_log_t;
 static uint32_t cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears, cv_c236_moving_n;
 
-/* c236fix: 4 = ordA (trp + extsel + the ORDSEL endpoint fields, output unchanged), 3 = own (trp + extsel + pm8's
+/* c236fix: 5 = ord (ORDSEL d5gc stage A instead of EXTSEL: the ordA passes + pk8, then trp), 4 = ordA (trp + extsel + the ORDSEL endpoint fields, output unchanged), 3 = own (trp + extsel + pm8's
    stationarity map), 2 = trp + extsel (ext8 + xc8 + tr8 + warp8t, the default), 1 = trp (tr8 + warp8t), 0 = the old
    2.36 warp8; written by the io thread (cv_c236_tr_io), read per frame */
 static volatile uint32_t cv_c236_tr = 2u;
@@ -192,7 +198,7 @@ static int __attribute__((unused)) cv_c236_on(const char *text, const char *titl
 }
 
 /* /data/bb_probe/c236tr's text (NULL: no file) -> the mode: first word "0" / "off" = 0 (old 2.36), "trp" = 1 (trp only),
-   "own" = 3 (trp + extsel + the own-flow stationarity map), "ordA" = 4 (trp + extsel + the ORDSEL endpoint fields,
+   "own" = 3 (trp + extsel + the own-flow stationarity map), "ord" = 5 (ORDSEL instead of EXTSEL), "ordA" = 4 (trp + extsel + the ORDSEL passes,
    output unchanged), anything else / no file = 2 (trp + extsel) */
 static int __attribute__((unused)) cv_c236_tr_on(const char *text)
 {
@@ -205,6 +211,7 @@ static int __attribute__((unused)) cv_c236_tr_on(const char *text)
     if ((n == 1u && s[0] == '0') || cv_c236_word(s, n, "off")) return 0;
     if (cv_c236_word(s, n, "own")) return 3;
     if (cv_c236_word(s, n, "orda")) return 4;
+    if (cv_c236_word(s, n, "ord")) return 5;
     return cv_c236_word(s, n, "trp") ? 1 : 2;
 }
 
@@ -225,9 +232,12 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
     uint32_t on = (uint32_t)cv_c236_tr_on(file ? w : NULL);
     __atomic_store_n(&cv_c236_tr, on, __ATOMIC_RELEASE);
     if (on != cv_c236_tr_logged) {
-        lg("C236: arbiter %s (%s): %s\n", on == 4u ? "ordA (trp+extsel + ORDSEL endpoint fields, output unchanged)" :
+        lg("C236: arbiter %s (%s): %s\n", on == 5u ? "ord (ORDSEL d5gc stage A instead of EXTSEL, trp)" :
+           on == 4u ? "ordA (trp+extsel + ORDSEL endpoint fields, output unchanged)" :
            on == 3u ? "own (trp+extsel+stationarity)" : on == 2u ? "trp+extsel" : on ? "trp" : "off",
            file ? "from " CV_C236_TR_FILE : "default, no " CV_C236_TR_FILE,
+           on == 5u ? "el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 x 2 + wx8 + gd8 + pk8 (the repaired F; the 'ordA' column) + "
+                      "tr8 + warp8t, no ext8 / xc8" :
            on == 4u ? "ext8 + xc8 + el3 + ep8 x 2 + ok8 + ev8 + om8 + ct8 + tg8 + rs8 x 2 + wx8 + gd8 (fields, order map, trigger, fM: the 'ordA' column; nothing "
                       "reads them yet) + tr8 + warp8t" :
            on == 3u ? "ext8 + xc8 + pm8 (own-flow stationarity map) + tr8 + warp8t" :
@@ -286,6 +296,7 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_RS8_AT, rs8_code, RS8_NWORDS * 4u);
     memcpy(w + CV_C236_WX8_AT, wx8_code, WX8_NWORDS * 4u);
     memcpy(w + CV_C236_GD8_AT, gd8_code, GD8_NWORDS * 4u);
+    memcpy(w + CV_C236_PK8_AT, pk8_code, PK8_NWORDS * 4u);
     cv_c236_pm_seq = 0u;   /* new memory: no previous stationarity map */
     cv_c236_ep_seq = 0u;   /* ... and no previous endpoint fields / L3 image */
     CV_SFENCE();
@@ -383,7 +394,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     /* ORDGPU ("ordA" only): +0x260 / +0x280 T#L3 of the two slots, +0x2A0 V#L3, +0x2B0 V#EP, +0x2C0 flags (bit 0 the
        previous pair ran el3 + ep8 on the previous seq: its B's L3 image is this A's, its fB the seeds' prev fB; bit 1 r),
        +0x2D0 V#ORD (bins, cell bytes, order map) */
-    int ep_on = trp == 4u;
+    int ep_on = trp == 4u || trp == 5u;
     uint32_t ep_prev = ep_on && warm && cv_c236_ep_seq == seq;
     if (ep_on) {
         for (uint32_t sl = 0; sl < 2u; sl++) {
@@ -444,7 +455,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     SET_PASS(g_sh8_off[8], FGS8_RSRC1, FGS8_RSRC2);   C236_DISPATCH(32, 1);        PASS_BARRIER(); C236_STAMP(4u);
     SET_PASS(g_sh8_off[3], ME1_RSRC1, ME1_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(5u);
     SET_PASS(g_sh8_off[9], MF8_RSRC1, MF8_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(6u);
-    if (trp >= 2u) {   /* EXTSEL: ext8 stages repaired blocks in FT, xc8 copies them into F cur */
+    if (trp >= 2u && trp <= 4u) {   /* EXTSEL: ext8 stages repaired blocks in FT, xc8 copies them into F cur */
         C236_SET_ABS(wk + CV_C236_EXT8_AT, EXT8_RSRC1, EXT8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
         C236_SET_ABS(wk + CV_C236_XC8_AT, XC8_RSRC1, XC8_RSRC2);   C236_DISPATCH(128u, 1u);  PASS_BARRIER();
     }
@@ -470,6 +481,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         }
         C236_SET_ABS(wk + CV_C236_WX8_AT, WX8_RSRC1, WX8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
         C236_SET_ABS(wk + CV_C236_GD8_AT, GD8_RSRC1, GD8_RSRC2); C236_DISPATCH(510u, 1u); PASS_BARRIER();
+        if (trp == 5u) { C236_SET_ABS(wk + CV_C236_PK8_AT, PK8_RSRC1, PK8_RSRC2); C236_DISPATCH(128u, 1u); PASS_BARRIER(); }   /* A3c */
     }
     C236_STAMP(9u);
     if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */
