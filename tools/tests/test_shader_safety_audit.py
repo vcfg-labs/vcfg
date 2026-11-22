@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 45 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tg8)."""
-        self.assertEqual(len(self.ll_files), 45, "Expected all 45 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu)")
+        """Scan all 48 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tg8, rs8, wx8, gd8)."""
+        self.assertEqual(len(self.ll_files), 48, "Expected all 48 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -111,7 +111,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
         # Total counts across all 33 shaders
         # c236fix: warp8t.ll carries warp8.ll's 5 fdiv and 1 exp2 sites unchanged; tr8.ll has none
         self.assertEqual(len(fdiv_sites), 35, f"Unexpected fdiv count: {len(fdiv_sites)}")
-        self.assertEqual(len(sqrt_sites), 11, f"Unexpected sqrt count: {len(sqrt_sites)}")
+        self.assertEqual(len(sqrt_sites), 14, f"Unexpected sqrt count: {len(sqrt_sites)}")
         # ORDGPU A2: om8's one division helper (divisors max(n, 1e-6) / max(sum |d|, 1e-6) > 0)
         self.assertEqual([s[0] for s in fdiv_sites].count("om8.ll"), 1)
         self.assertIn("%n_ = call float @llvm.maxnum.f32(float %n, float 0x3EB0C6F7A0000000)", self.ll_texts["om8.ll"])
@@ -139,10 +139,10 @@ class TestShaderSafetyAudit(unittest.TestCase):
         sqrt_files = [s[0] for s in sqrt_sites]
         self.assertEqual(
             sorted(sqrt_files),
-            ["ep8.ll", "ev8.ll", "fgs8.ll", "gvz8.ll", "gvz8.ll", "ok8.ll", "om8.ll", "om8.ll", "om8.ll", "pyr8.ll", "tg8.ll"],
+            ["ep8.ll", "ev8.ll", "fgs8.ll", "gvz8.ll", "gvz8.ll", "ok8.ll", "gd8.ll", "om8.ll", "om8.ll", "om8.ll", "pyr8.ll", "rs8.ll", "tg8.ll", "wx8.ll"],
         )
         # ok8 / ev8 / om8: |v| of sums of squares; om8's two standard deviations of max(., 0)
-        for nm in ("ok8.ll", "ev8.ll", "om8.ll", "tg8.ll"):
+        for nm in ("ok8.ll", "ev8.ll", "om8.ll", "tg8.ll", "rs8.ll", "wx8.ll", "gd8.ll"):
             self.assertIn("%h = call float @llvm.sqrt.f32(float %ss)", self.ll_texts[nm])
         self.assertIn("%vf = call float @llvm.maxnum.f32(float %vf0, float 0.0)", self.ll_texts["om8.ll"])
         self.assertIn("%vb = call float @llvm.maxnum.f32(float %vb0, float 0.0)", self.ll_texts["om8.ll"])
@@ -730,12 +730,12 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 45, f"Expected 45 shaders in shaders.h (camnet + egomo + c236fix + ordgpu), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 48, f"Expected 48 shaders in shaders.h (camnet + egomo + c236fix + ordgpu), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",
             "warp8", "warp8g", "rcas8", "gv8", "gvc8", "gvz8", "ui8", "osd8",
-            "pcopy8", "dump8", "tr8", "warp8t", "ext8", "xc8", "pm8", "el3", "ok8", "ev8", "om8", "ct8", "tg8",
+            "pcopy8", "dump8", "tr8", "warp8t", "ext8", "xc8", "pm8", "el3", "ok8", "ev8", "om8", "ct8", "tg8", "wx8", "gd8",
         }
 
         for name in sorted(rsrc1_map.keys()):
@@ -765,7 +765,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
             #    legacy Mode 1-7 shaders use <= 16 user SGPRs.
             if name in mode8_shaders or name.startswith("egomo_"):
                 self.assertEqual(user_sgpr, 2, f"Shader {name} USER_SGPR={user_sgpr} != 2")
-            elif name == "ep8":   # ORDGPU A1: the table pointer + the PatchMatch round (COMPUTE_USER_DATA_2)
+            elif name in ("ep8", "rs8"):   # ORDGPU A1: the table pointer + the PatchMatch round (COMPUTE_USER_DATA_2)
                 self.assertEqual(user_sgpr, 3, f"Shader {name} USER_SGPR={user_sgpr} != 3")
             else:
                 self.assertLessEqual(user_sgpr, 16, f"Legacy shader {name} USER_SGPR={user_sgpr} > 16")
