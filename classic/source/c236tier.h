@@ -207,6 +207,8 @@ static volatile uint32_t cv_c236_zc, cv_c236_zc_fx = 0x3FA69C53u, cv_c236_zc_fy 
 static uint32_t cv_c236_zc_logged = 0xFFFFFFFFu, cv_c236_zc_seq, cv_c236_zcp, cv_c236_zc_n, cv_c236_zc_okn, cv_c236_zc_hf = 750u;
 static uint64_t cv_c236_zc_ticks[CV_C236_ZN];
 static float cv_c236_zc_inl;
+static uint64_t cv_c236_zc_tsum;      /* zg8's open tiles: sum, max, frames over zc8's cap of 2048 (rule silent) */
+static uint32_t cv_c236_zc_tmax, cv_c236_zc_tcap;
 static uint32_t cv_c236_zc_okprev;   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 /* dev builds: the samples + model of the frame logged every 20 s, copied on the submit path and written by the io
@@ -738,6 +740,10 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
             a = t[CV_C236_ZST + 3u]; b = t[CV_C236_ZST + 6u];
             cv_c236_zc_ticks[6] += b >= a ? b - a : 0;
             cv_c236_zc_ticks[0]++;
+            const volatile uint32_t *zt = (const volatile uint32_t *)(cv_c236_work + CV_C236_ZCM + 0x88F00u);
+            cv_np_fresh(zt, 4u);
+            uint32_t nt = *zt;
+            cv_c236_zc_tsum += nt; if (nt > cv_c236_zc_tmax) cv_c236_zc_tmax = nt; if (nt > 2048u) cv_c236_zc_tcap++;
         }
         const volatile float *zm = (const volatile float *)(cv_c236_work + CV_C236_ZCM);
         cv_np_fresh(zm, 64u);
@@ -795,6 +801,9 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
             if (d2 <= 2.25f) in15++;
             if (rho > 0.f) { nz++; if (d2 <= 2.25f) in15z++; if (d2 <= 16.f) in4z++; }
         }
+        if (cv_c236_zc_ticks[0])
+            lg("C236 zcam tiles: open avg %u max %u of 32400, over the cap of 2048 (rule silent) on %u of %u frames\n",
+               (unsigned)(cv_c236_zc_tsum / cv_c236_zc_ticks[0]), cv_c236_zc_tmax, cv_c236_zc_tcap, (unsigned)cv_c236_zc_ticks[0]);
         lg("C236 zcam ms: zs8 %.3f solve %.3f zm8 %.3f = %.3f, gate %.3f zc8 %.3f (%u frames) | model ok %u of %u frames, inl %.2f, hfov %u.%u; last frame: "
            "samples %u (%u within 1.5 px), %u with depth > 0 (%u within 1.5 px, %u within 4 px), H (%.5f %.5f %.2f | %.5f %.5f %.2f | %.3g %.3g %.5f) t (%.3g %.3g %.3g) inl %.2f ok %d\n",
            sz * cv_c236_zc_ticks[1], sz * cv_c236_zc_ticks[2], sz * cv_c236_zc_ticks[3],
@@ -814,6 +823,7 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
 #endif
         memset(cv_c236_zc_ticks, 0, sizeof(cv_c236_zc_ticks));
         cv_c236_zc_n = cv_c236_zc_okn = 0u; cv_c236_zc_inl = 0.f;
+        cv_c236_zc_tsum = 0u; cv_c236_zc_tmax = cv_c236_zc_tcap = 0u;
     }
     memset(cv_c236_ticks, 0, sizeof(cv_c236_ticks));
     cv_c236_fence = cv_c236_dcb = 0;
