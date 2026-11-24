@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 52 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tgc, tge, dl8, rs8, gd8, pk8)."""
-        self.assertEqual(len(self.ll_files), 52, "Expected all 52 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu + zcam: zs8, zm8)")
+        """Scan all 54 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tgc, tge, dl8, rs8, gd8, pk8)."""
+        self.assertEqual(len(self.ll_files), 54, "Expected all 54 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu + zcam: zs8, zm8, zc8, warp8z)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -110,8 +110,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
 
         # Total counts across all 33 shaders
         # c236fix: warp8t.ll carries warp8.ll's 5 fdiv and 1 exp2 sites unchanged; tr8.ll has none
-        self.assertEqual(len(fdiv_sites), 36, f"Unexpected fdiv count: {len(fdiv_sites)}")
-        self.assertEqual(len(sqrt_sites), 14, f"Unexpected sqrt count: {len(sqrt_sites)}")
+        self.assertEqual(len(fdiv_sites), 41, f"Unexpected fdiv count: {len(fdiv_sites)}")   # zcam: warp8z = warp8t (+5)
+        self.assertEqual(len(sqrt_sites), 15, f"Unexpected sqrt count: {len(sqrt_sites)}")   # zcam: zc8 @nrm (sum of squares)
         # ORDGPU A3c: pk8's group-mean division (n = 1 .. 4)
         self.assertEqual([s[0] for s in fdiv_sites].count("pk8.ll"), 1)
         self.assertIn("%n1 = call i32 @llvm.smax.i32(i32 %n, i32 1)", self.ll_texts["pk8.ll"])
@@ -119,7 +119,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
         self.assertEqual([s[0] for s in fdiv_sites].count("om8.ll"), 1)
         self.assertIn("%n_ = call float @llvm.maxnum.f32(float %n, float 0x3EB0C6F7A0000000)", self.ll_texts["om8.ll"])
         self.assertIn("%s9c = call float @llvm.maxnum.f32(float %s9, float 0x3EB0C6F7A0000000)", self.ll_texts["om8.ll"])
-        self.assertEqual(len(exp2_sites), 4, f"Unexpected exp2 count: {len(exp2_sites)}")
+        self.assertEqual(len(exp2_sites), 5, f"Unexpected exp2 count: {len(exp2_sites)}")   # zcam: warp8z = warp8t (+1)
 
         # Verify every integer division/remainder uses a non-zero constant divisor,
         # or (in legacy warp.ll) block size bs = 8 * sx >= 16.
@@ -132,6 +132,10 @@ class TestShaderSafetyAudit(unittest.TestCase):
             elif name == "warp.ll":
                 self.assertEqual(divisor, "%bs")
                 self.assertIn("%bs = extractelement <4 x i32> %cn, i32 3", self.ll_texts["warp.ll"])
+            elif name == "zc8.ll":
+                # zcam: the gate's window tap index / window width; the loop runs only for s < wa * ha + wb * hb, so w >= 1
+                self.assertEqual(divisor, "%w")
+                self.assertIn("%lt = icmp ult i32 %s, %n", self.ll_texts["zc8.ll"])
             else:
                 self.assertIn(name, ("me1.ll", "mf8.ll"), f"Dynamic int div in {name}:{lineno}: {stmt}")
                 # Texture-normalized SAD divisor is smax(tex, 96) >= 96
@@ -142,7 +146,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
         sqrt_files = [s[0] for s in sqrt_sites]
         self.assertEqual(
             sorted(sqrt_files),
-            ["ep8.ll", "ev8.ll", "fgs8.ll", "gd8.ll", "gvz8.ll", "gvz8.ll", "ok8.ll", "om8.ll", "om8.ll", "om8.ll", "pk8.ll", "pyr8.ll", "rs8.ll", "tgc.ll"],
+            ["ep8.ll", "ev8.ll", "fgs8.ll", "gd8.ll", "gvz8.ll", "gvz8.ll", "ok8.ll", "om8.ll", "om8.ll", "om8.ll", "pk8.ll", "pyr8.ll", "rs8.ll", "tgc.ll", "zc8.ll"],
         )
         # ok8 / ev8 / om8: |v| of sums of squares; om8's two standard deviations of max(., 0)
         for nm in ("ok8.ll", "ev8.ll", "om8.ll", "tgc.ll", "rs8.ll", "gd8.ll", "pk8.ll"):
@@ -733,7 +737,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 52, f"Expected 52 shaders in shaders.h (camnet + egomo + c236fix + ordgpu + zcam), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 54, f"Expected 54 shaders in shaders.h (camnet + egomo + c236fix + ordgpu + zcam), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",

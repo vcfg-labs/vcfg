@@ -115,6 +115,10 @@
 #define CV_C236_ZS8_AT (CV_C236_PK8_AT + ((PK8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_ESV_AT (CV_C236_ZS8_AT + ((ZS8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_ZM8_AT (CV_C236_ESV_AT + ((EGOMO_SOLVE_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_W8Z_AT (CV_C236_ZM8_AT + ((ZM8_NWORDS * 4u + 0xFFu) & ~0xFFu))    /* warp8z = warp8t + zc8's bits */
+#define CV_C236_ZC8_AT (CV_C236_PM8_AT + ((PM8_NWORDS * 4u + 0xFFu) & ~0xFFu))    /* zc8, in the gap before pm8's map */
+#define CV_C236_ZCW_BYTES 0x82000u               /* V#ZCW from ZCM: the model at 0, warp8z's stat bits at 0x1000 + 8 g,
+                                                    its cut | hud | marker bits at 0x41000 + 8 g (g = 240 gy + gx) */
 #define CV_C236_ZSAMP CV_C236_A3                 /* 3600 x {u, v, rho, w} (egomo's sample grid, 57,600 bytes) */
 #define CV_C236_ZPOSE (CV_C236_A3 + 0x10000u)    /* ego_pose_t + egomo_solve's scratch (0x2800 bytes) */
 #define CV_C236_ZCM (CV_C236_A3 + 0x13000u)      /* zm8's model: 16 floats {H[9], t[3], rs, inl, ok, 0} */
@@ -141,11 +145,12 @@
 #define CV_C236_KEEP_MAX 8u  /* a shadow-check excursion of at most this many frames keeps the 2.36 pyramid current */
 _Static_assert(W8_END <= CV_C236_WORK_BYTES, "2.36 work layout fits its block");
 _Static_assert(CV_C236_W16 + 120u * 68u * 4u <= CV_C236_TR8_AT && !(CV_C236_TR8_AT & 0xFFu), "W16 before the tier code");
-_Static_assert(CV_C236_PM8_AT + PM8_NWORDS * 4u <= CV_C236_PM, "tr8 + warp8t + ext8 + xc8 + pm8 before the map");
+_Static_assert(CV_C236_ZC8_AT + ZC8_NWORDS * 4u <= CV_C236_PM, "tr8 + warp8t + ext8 + xc8 + pm8 + zc8 before the map");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_WORK_BYTES, "pm8's map fits the tier's work");
 _Static_assert(CV_C236_PM + 480u * 270u <= CV_C236_EL3_AT, "ORDGPU code after pm8's map");
-_Static_assert(CV_C236_ZM8_AT + ZM8_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tgc tge dl8 rs8 gd8 pk8 zs8 solve zm8 code before the fields");
-_Static_assert(3600u * 16u <= 0x10000u && 0x13000u + 64u <= CV_C236_A3_BYTES, "ZCAM data inside the A3 region");
+_Static_assert(CV_C236_W8Z_AT + WARP8Z_NWORDS * 4u <= CV_C236_EP, "el3 ep8 ok8 ev8 om8 ct8 tgc tge dl8 rs8 gd8 pk8 zs8 solve zm8 code before the fields");
+_Static_assert(3600u * 16u <= 0x10000u && 0x13000u + CV_C236_ZCW_BYTES <= CV_C236_A3_BYTES &&
+               0x41000u + 240u * 135u * 8u <= CV_C236_ZCW_BYTES, "ZCAM data inside the A3 region");
 _Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2 && CV_C236_L2_SLOT == 512u * 270u * 4u, "L2 slots after L3");
 _Static_assert(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + CV_C236_A3_BYTES <= CV_C236_WORK_BYTES, "A3 state");
 _Static_assert(0x108000u + 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout: FMP[2], S0");
@@ -391,6 +396,8 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_ZS8_AT, zs8_code, ZS8_NWORDS * 4u);
     memcpy(w + CV_C236_ESV_AT, egomo_solve_code, EGOMO_SOLVE_NWORDS * 4u);
     memcpy(w + CV_C236_ZM8_AT, zm8_code, ZM8_NWORDS * 4u);
+    memcpy(w + CV_C236_W8Z_AT, warp8z_code, WARP8Z_NWORDS * 4u);
+    memcpy(w + CV_C236_ZC8_AT, zc8_code, ZC8_NWORDS * 4u);
     cv_c236_zc_seq = 0u;
     cv_c236_pm_seq = 0u;   /* new memory: no previous stationarity map */
     cv_c236_ep_seq = 0u;   /* ... and no previous endpoint fields / L3 image */
@@ -562,6 +569,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
        table (free on a tier frame): zs8 -> ego_samp, egomo_solve (17 x 1, then 1 x 2) -> ego_pose, zm8 -> ZCM */
     uint32_t zcm = zc && zc->depth && trp && trp <= 3u ? zc->mode : 0u;
     cv_c236_zcp = zcm;
+    int zc8on = zcm == 2u && zc->depth == 2u;   /* warp8z + zc8: the model and both depth maps */
     if (zcm) {
         uint32_t *et = zc->et;
         uint64_t etab = (uint64_t)(uintptr_t)et;
@@ -578,7 +586,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         make_v(et + 56, wk + CV_C236_ZCM, 64u);                /* +0xE0 V#ZCM */
         make_v(tb + 140, zc->za, 480u * 270u * 2u);            /* the 2.36 table for zc8: +0x230 V#ZA, +0x240 V#ZB, */
         make_v(tb + 144, zc->zb, 480u * 270u * 2u);            /* +0x250 V#ZCM, +0x2F0 flags */
-        make_v(tb + 148, wk + CV_C236_ZCM, 64u);
+        make_v(tb + 148, wk + CV_C236_ZCM, CV_C236_ZCW_BYTES);
         tb[188] = (uint32_t)warm | ((zcm == 2u && zc->depth == 2u) ? 2u : 0u);
         if (!zwarm) {   /* no pose of the pair before: the pose, the solver's scratch and the model start from zero */
             uint64_t a = wk + CV_C236_ZPOSE;
@@ -637,10 +645,17 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
     if (flags & 1u) { *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; }
     SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1);       PASS_BARRIER(); C236_STAMP(11u);
-    if (trp) C236_SET_ABS(wk + CV_C236_W8T_AT, WARP8T_RSRC1, WARP8T_RSRC2);   /* warp8t: the arbiter's merge */
+    if (zc8on) C236_SET_ABS(wk + CV_C236_W8Z_AT, WARP8Z_RSRC1, WARP8Z_RSRC2);   /* ZCAM: warp8t + the bits zc8 reads */
+    else if (trp) C236_SET_ABS(wk + CV_C236_W8T_AT, WARP8T_RSRC1, WARP8T_RSRC2);   /* warp8t: the arbiter's merge */
     else SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2);
     C236_DISPATCH(D.wx, D.wy);   PASS_BARRIER(); C236_STAMP(12u);
+    if (zc8on) {   /* ZCAM: the static-world / depth rule rewrites the mid in place (each lane its own px) */
+        p = canvas_stamp(p, ts + (CV_C236_ZST + 4u) * 8u, 1, 0);
+        C236_SET_ABS(wk + CV_C236_ZC8_AT, ZC8_RSRC1, ZC8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER();
+        p = canvas_stamp(p, ts + (CV_C236_ZST + 5u) * 8u, 1, 0);
+    }
     if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
+    if (zc8on) cv_c236_zcp = 3u;
     C236_STAMP(13u);
 #undef C236_SET_ABS
 #undef C236_STAMP
@@ -704,6 +719,11 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
             uint64_t a = t[CV_C236_ZST + j - 1u], b = t[CV_C236_ZST + j];
             cv_c236_zc_ticks[j] += b >= a ? b - a : 0;
         }
+        if (cv_c236_zcp == 3u) {   /* the frame ran zc8 */
+            uint64_t a = t[CV_C236_ZST + 4u], b = t[CV_C236_ZST + 5u];
+            cv_c236_zc_ticks[5] += b >= a ? b - a : 0;
+            cv_c236_zc_ticks[0]++;
+        }
         const volatile float *zm = (const volatile float *)(cv_c236_work + CV_C236_ZCM);
         cv_np_fresh(zm, 64u);
         float inl = zm[13];
@@ -759,10 +779,12 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
             if (d2 <= 2.25f) in15++;
             if (rho > 0.f) { nz++; if (d2 <= 2.25f) in15z++; if (d2 <= 16.f) in4z++; }
         }
-        lg("C236 zcam ms: zs8 %.3f solve %.3f zm8 %.3f = %.3f | model ok %u of %u frames, inl %.2f, hfov %u.%u; last frame: "
+        lg("C236 zcam ms: zs8 %.3f solve %.3f zm8 %.3f = %.3f, zc8 %.3f (%u frames) | model ok %u of %u frames, inl %.2f, hfov %u.%u; last frame: "
            "samples %u (%u within 1.5 px), %u with depth > 0 (%u within 1.5 px, %u within 4 px), H (%.5f %.5f %.2f | %.5f %.5f %.2f | %.3g %.3g %.5f) t (%.3g %.3g %.3g) inl %.2f ok %d\n",
            sz * cv_c236_zc_ticks[1], sz * cv_c236_zc_ticks[2], sz * cv_c236_zc_ticks[3],
-           sz * (cv_c236_zc_ticks[1] + cv_c236_zc_ticks[2] + cv_c236_zc_ticks[3]), cv_c236_zc_okn, cv_c236_zc_n,
+           sz * (cv_c236_zc_ticks[1] + cv_c236_zc_ticks[2] + cv_c236_zc_ticks[3]),
+           cv_c236_zc_ticks[0] ? (double)cv_c236_zc_ticks[5] / ((double)cv_rate * (double)cv_c236_zc_ticks[0]) : 0.0,
+           (unsigned)cv_c236_zc_ticks[0], cv_c236_zc_okn, cv_c236_zc_n,
            (double)cv_c236_zc_inl / cv_c236_zc_n, cv_c236_zc_hf / 10u, cv_c236_zc_hf % 10u, nw, in15, nz, in15z, in4z,
            (double)zm[0], (double)zm[1], (double)zm[2], (double)zm[3], (double)zm[4], (double)zm[5], (double)zm[6], (double)zm[7],
            (double)zm[8], (double)zm[9], (double)zm[10], (double)zm[11], (double)zm[13], zm[14] > 0.5f);
