@@ -55,7 +55,10 @@ work:
   %inl = extractelement <4 x float> %d, i32 2
   %okf = extractelement <4 x float> %d, i32 3
   %oki = bitcast float %okf to i32
-  %okb = icmp ne i32 %oki, 0
+  %okp = icmp ne i32 %oki, 0
+  ; the stand's acceptance (cam.py CFG min_ratio): a model with fewer than 40 % inliers is no model
+  %okq = fcmp oge float %inl, 0x3FD99999A0000000
+  %okb = and i1 %okp, %okq
   %ok = select i1 %okb, float 1.0, float 0.0
   %ifx = call float @llvm.amdgcn.rcp.f32(float %fx)
   %ify = call float @llvm.amdgcn.rcp.f32(float %fy)
