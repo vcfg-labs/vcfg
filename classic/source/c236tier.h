@@ -722,13 +722,30 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         const volatile float *zm = (const volatile float *)(cv_c236_work + CV_C236_ZCM);
         const volatile float *zs = (const volatile float *)(cv_c236_work + CV_C236_ZSAMP);
         cv_np_fresh(zs, 3600u * 16u);
-        uint32_t nw = 0u, nz = 0u;
-        for (uint32_t i = 0; i < 3600u; ++i) if (zs[i * 4u + 3u] > 0.5f) { nw++; if (zs[i * 4u + 2u] > 0.f) nz++; }
+        uint32_t nw = 0u, nz = 0u, in15 = 0u, in15z = 0u, in4z = 0u;
+        float mh[12];
+        for (uint32_t i = 0; i < 12u; ++i) mh[i] = zm[i];
+        /* the last frame's samples against its model: |v - e(c, rho)| <= 1.5 px (all valid samples; those with depth
+           > 0 = not the sky; and <= 4 px for those) */
+        for (uint32_t i = 0; i < 3600u; ++i) if (zs[i * 4u + 3u] > 0.5f) {
+            float u = zs[i * 4u], v = zs[i * 4u + 1u], rho = zs[i * 4u + 2u];
+            float x = (float)(i % 80u) * 24.f + 12.f, y = (float)(i / 80u) * 24.f + 12.f;
+            float w = mh[6] * x + mh[7] * y + mh[8] + rho * mh[11];
+            float ex = 1e9f, ey = 1e9f;
+            if (w > 1e-6f || w < -1e-6f) {
+                ex = (mh[0] * x + mh[1] * y + mh[2] + rho * mh[9]) / w - x - u;
+                ey = (mh[3] * x + mh[4] * y + mh[5] + rho * mh[10]) / w - y - v;
+            }
+            float d2 = ex * ex + ey * ey;
+            nw++;
+            if (d2 <= 2.25f) in15++;
+            if (rho > 0.f) { nz++; if (d2 <= 2.25f) in15z++; if (d2 <= 16.f) in4z++; }
+        }
         lg("C236 zcam ms: zs8 %.3f solve %.3f zm8 %.3f = %.3f | model ok %u of %u frames, inl %.2f, hfov %u.%u; last frame: "
-           "samples %u (%u with depth > 0), H (%.5f %.5f %.2f | %.5f %.5f %.2f | %.3g %.3g %.5f) t (%.3g %.3g %.3g) inl %.2f ok %d\n",
+           "samples %u (%u within 1.5 px), %u with depth > 0 (%u within 1.5 px, %u within 4 px), H (%.5f %.5f %.2f | %.5f %.5f %.2f | %.3g %.3g %.5f) t (%.3g %.3g %.3g) inl %.2f ok %d\n",
            sz * cv_c236_zc_ticks[1], sz * cv_c236_zc_ticks[2], sz * cv_c236_zc_ticks[3],
            sz * (cv_c236_zc_ticks[1] + cv_c236_zc_ticks[2] + cv_c236_zc_ticks[3]), cv_c236_zc_okn, cv_c236_zc_n,
-           (double)cv_c236_zc_inl / cv_c236_zc_n, cv_c236_zc_hf / 10u, cv_c236_zc_hf % 10u, nw, nz,
+           (double)cv_c236_zc_inl / cv_c236_zc_n, cv_c236_zc_hf / 10u, cv_c236_zc_hf % 10u, nw, in15, nz, in15z, in4z,
            (double)zm[0], (double)zm[1], (double)zm[2], (double)zm[3], (double)zm[4], (double)zm[5], (double)zm[6], (double)zm[7],
            (double)zm[8], (double)zm[9], (double)zm[10], (double)zm[11], (double)zm[13], zm[14] > 0.5f);
         memset(cv_c236_zc_ticks, 0, sizeof(cv_c236_zc_ticks));
