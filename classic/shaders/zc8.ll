@@ -5,8 +5,9 @@
 ; gate), ..., warp8z, zc8. Model / formula table: E:/ngfg/port/scan/zc8/zc8ref.py run_gpu (gate = zg8), bit-checked on
 ; the host (zc8/bitcheck_zc8.py).
 ; Dispatch 240 x 135 groups of 8x8 lanes, lane = output px (x = 8 gx + tid % 8, y = 8 gy + tid / 8).
-; FIRST: one scalar load of the tile's gate byte (zg8, V#ZCW +0x81000 + gy * 240 + gx); 0 -> the group returns (no LDS,
-; no barrier). zg8 writes 0 everywhere when the model is absent (flags bit 1) or not ok, so zc8 then changes nothing.
+; ROUND 2: dispatch 128 x 16 = 2048 groups (not 240 x 135); group i = 128 gy + gx takes entry i of zg8's open-tile
+; list (count at V#ZCW +0x88F00, entries at +0x9A000: tx | ty << 16) and works on that 8 px tile; i >= count -> return
+; after 1 scalar load; count > 2048 -> every group returns (the frame keeps warp8z's output: all or nothing). zg8 writes 0 everywhere when the model is absent (flags bit 1) or not ok, so zc8 then changes nothing.
 ; Each lane reads / writes ONLY its own px of T#out (ph4: one image.load, at most one image.store, at (x, y)).
 ; Open group: ph2 (all lanes): quad q = 2x2 px decided at its top-left px; 2.36's vector state there recomputed from F /
 ; F prev exactly as warp8t (coh, bilinear vector, 4 corners); the quad's 4 lanes share the work: layer k (+ k + 4) of
@@ -290,19 +291,23 @@ done:
 
 ; ---------------------------------------------------------------- ph1: the tile's gate byte (zg8) - uniform
 define internal i32 @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy) alwaysinline {
+  ; the group's entry of zg8's open-tile list: -1 when past the count, or when the count exceeds the dispatch (2048):
+  ; then the whole frame keeps warp8z's output (all or nothing, never an arbitrary subset)
   %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
-  %g0 = mul i32 %gy, 240
+  %n = call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> %vz, i32 560896, i32 0)
+  %g0 = shl i32 %gy, 7
   %g = add i32 %g0, %gx
-  %ga = and i32 %g, -4
-  %o = add i32 %ga, 528384
-  %w = call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> %vz, i32 %o, i32 0)
-  %s0 = and i32 %g, 3
-  %s = shl i32 %s0, 3
-  %ws = lshr i32 %w, %s
-  %b = and i32 %ws, 255
-  %r = icmp ne i32 %b, 0
-  %ri = zext i1 %r to i32
-  ret i32 %ri
+  %in = icmp ult i32 %g, %n
+  %fits = icmp ule i32 %n, 2048
+  %ok = and i1 %in, %fits
+  br i1 %ok, label %rd, label %no
+rd:
+  %g4 = shl i32 %g, 2
+  %o = add i32 %g4, 630784
+  %t = call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> %vz, i32 %o, i32 0)
+  ret i32 %t
+no:
+  ret i32 -1
 }
 
 ; one candidate's record at the quad px (X, Y): {flags = ss + 2 el, zc = log2 layer, zr = raw layer, ec}
@@ -1024,16 +1029,18 @@ define internal float @mean3(<4 x float> %a, <4 x float> %b) alwaysinline {
 
 define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
-  ; first: the tile's gate byte (one scalar load); a closed group returns here
-  %r = call i32 @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy)
-  %run = icmp ne i32 %r, 0
+  ; first: the group's tile from zg8's list (two scalar loads); a group past the list returns here
+  %t = call i32 @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy)
+  %run = icmp sge i32 %t, 0
   br i1 %run, label %go, label %out
 go:
-  %a = call i32 @ph2(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %tx = and i32 %t, 65535
+  %ty = lshr i32 %t, 16
+  %a = call i32 @ph2(ptr addrspace(4) %tbl, i32 %tx, i32 %ty, i32 %tid)
   call void @bar()
-  %b = call i32 @ph3(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %b = call i32 @ph3(ptr addrspace(4) %tbl, i32 %tx, i32 %ty, i32 %tid)
   call void @bar()
-  %c = call i32 @ph4(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %c = call i32 @ph4(ptr addrspace(4) %tbl, i32 %tx, i32 %ty, i32 %tid)
   br label %out
 out:
   ret void

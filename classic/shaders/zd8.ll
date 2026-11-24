@@ -6,11 +6,13 @@
 ; cy = 8 gy + tid / 8 (cy < 68; the last row covers depth rows 268, 269 only). Output in the ZCAM work region V#ZCW
 ; (+0x250): level 2 at +0x89000 + 8 (cy * 120 + cx), level 4 (16x16 depth cells, 30 x 17) at +0x99000 + 8 (cy4 * 30 + cx4),
 ; each cell 4 x FP16 {max A, min A, max B, min B}. Level 4 = the group's 2x2 level-4 cells from LDS after one barrier.
-; Model: E:/ngfg/port/scan/zc8/zc8ref.py mips(). No division.
+; Model: E:/ngfg/port/scan/zc8/zc8ref.py mips(). No division. Lane 0 of group (0, 0) also zeroes zg8's open-tile
+; counter (+0x88F00).
 target triple = "amdgcn--"
 declare <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32>, i32, i32, i32 immarg)
 declare void @llvm.amdgcn.raw.buffer.store.v2i32(<2 x i32>, <4 x i32>, i32, i32, i32 immarg)
 declare void @llvm.amdgcn.s.barrier()
+declare void @llvm.amdgcn.raw.buffer.store.i32(i32, <4 x i32>, i32, i32, i32 immarg)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 
@@ -211,6 +213,16 @@ done:
 }
 
 define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
+  ; ZCAM round 2: zero zg8's open-tile counter (V#ZCW +0x88F00) before zg8 runs (next dispatch)
+  %zo0 = or i32 %gx, %gy
+  %zo1 = or i32 %zo0, %tid
+  %zf = icmp eq i32 %zo1, 0
+  br i1 %zf, label %zc, label %zgo
+zc:
+  %zvz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
+  call void @llvm.amdgcn.raw.buffer.store.i32(i32 0, <4 x i32> %zvz, i32 560896, i32 0, i32 0)
+  br label %zgo
+zgo:
   %a = call i32 @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
   call void @bar()
   %b = call i32 @ph2(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)

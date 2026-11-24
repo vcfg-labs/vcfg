@@ -119,7 +119,7 @@
 #define CV_C236_ZC8_AT (CV_C236_PM8_AT + ((PM8_NWORDS * 4u + 0xFFu) & ~0xFFu))    /* zc8, in the gap before pm8's map */
 #define CV_C236_ZG8_AT (CV_C236_ZC8_AT + ((ZC8_NWORDS * 4u + 0xFFu) & ~0xFFu))    /* zg8: zc8's tile gate */
 #define CV_C236_ZD8_AT (CV_C236_W8Z_AT + ((WARP8Z_NWORDS * 4u + 0xFFu) & ~0xFFu)) /* zd8: min / max depth mips for zg8 */
-#define CV_C236_ZCW_BYTES 0x9A000u /* + zg8's gate bytes at 0x81000, zd8's mips at 0x89000 / 0x99000 */               /* V#ZCW from ZCM: the model at 0, warp8z's stat bits at 0x1000 + 8 g,
+#define CV_C236_ZCW_BYTES 0xBA000u /* + zg8 gate bytes 0x81000, open-tile count 0x88F00, zd8 mips 0x89000 / 0x99000, zc8 tile list 0x9A000 */               /* V#ZCW from ZCM: the model at 0, warp8z's stat bits at 0x1000 + 8 g,
                                                     its cut | hud | marker bits at 0x41000 + 8 g (g = 240 gy + gx) */
 #define CV_C236_ZSAMP CV_C236_A3                 /* 3600 x {u, v, rho, w} (egomo's sample grid, 57,600 bytes) */
 #define CV_C236_ZPOSE (CV_C236_A3 + 0x10000u)    /* ego_pose_t + egomo_solve's scratch (0x2800 bytes) */
@@ -664,7 +664,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     C236_DISPATCH(D.wx, D.wy);   PASS_BARRIER(); C236_STAMP(12u);
     if (zc8on) {   /* ZCAM: the static-world / depth rule rewrites the mid in place (each lane its own px) */
         p = canvas_stamp(p, ts + (CV_C236_ZST + 4u) * 8u, 1, 0);
-        C236_SET_ABS(wk + CV_C236_ZC8_AT, ZC8_RSRC1, ZC8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER();
+        C236_SET_ABS(wk + CV_C236_ZC8_AT, ZC8_RSRC1, ZC8_RSRC2); C236_DISPATCH(128u, 16u); PASS_BARRIER();   /* round 2: 2048 groups over zg8.s open-tile list */
         p = canvas_stamp(p, ts + (CV_C236_ZST + 5u) * 8u, 1, 0);
     }
     if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
