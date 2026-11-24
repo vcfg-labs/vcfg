@@ -207,6 +207,7 @@ static volatile uint32_t cv_c236_zc, cv_c236_zc_fx = 0x3FA69C53u, cv_c236_zc_fy 
 static uint32_t cv_c236_zc_logged = 0xFFFFFFFFu, cv_c236_zc_seq, cv_c236_zcp, cv_c236_zc_n, cv_c236_zc_okn, cv_c236_zc_hf = 750u;
 static uint64_t cv_c236_zc_ticks[CV_C236_ZN];
 static float cv_c236_zc_inl;
+static uint32_t cv_c236_zc_okprev;   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 /* dev builds: the samples + model of the frame logged every 20 s, copied on the submit path and written by the io
    thread to /data/bb_probe/zcam_dump_<k>.bin (k = 0..15, cycling) for the PC stand */
@@ -573,7 +574,10 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
        table (free on a tier frame): zs8 -> ego_samp, egomo_solve (17 x 1, then 1 x 2) -> ego_pose, zm8 -> ZCM */
     uint32_t zcm = zc && zc->depth && trp && trp <= 3u ? zc->mode : 0u;
     cv_c236_zcp = zcm;
-    int zc8on = zcm == 2u && zc->depth == 2u;   /* warp8z + zc8: the model and both depth maps */
+    if (!zcm) cv_c236_zc_okprev = 0u;
+    /* warp8z + zd8 + zg8 + zc8: both depth maps, and a model on the frame before (the CPU sees a model one frame
+       late; zc8 itself checks this frame's). Stretches without a model (fast turns, riding) pay for the fit only */
+    int zc8on = zcm == 2u && zc->depth == 2u && cv_c236_zc_okprev;
     if (zcm) {
         uint32_t *et = zc->et;
         uint64_t etab = (uint64_t)(uintptr_t)et;
@@ -738,7 +742,8 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         const volatile float *zm = (const volatile float *)(cv_c236_work + CV_C236_ZCM);
         cv_np_fresh(zm, 64u);
         float inl = zm[13];
-        if (zm[14] > 0.5f) cv_c236_zc_okn++;
+        cv_c236_zc_okprev = zm[14] > 0.5f;
+        if (cv_c236_zc_okprev) cv_c236_zc_okn++;
         if (inl >= 0.f && inl <= 1.f) cv_c236_zc_inl += inl;
         cv_c236_zc_n++;
     }
