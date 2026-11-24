@@ -14,7 +14,7 @@
 ;   (bit 0 = F prev is the previous pair's field: else the dynamic-object clause is off; bit 1 = model present).
 ; Model not present (bit 1 clear) or ok == 0: every group returns before any store (output = warp8z's, bit for bit).
 ; Depth taps: NaN -> 0, clamped [0, 1]; log2 of max(z, 2^-30). e (static vector of depth rho at the px centre): 3 fixed-
-; point steps v = H(x_B) - x_B, x_B = p - v / 2, |den| < 1e-6 -> 1e-6, rcp (no fdiv). sqrt: |v - e| and |e| per static
+; point steps v = H(x_B) - x_B, x_B = p - v / 2, |den| < 1e-6 -> 1e-6, rcp (no float division). sqrt: |v - e| and |e| per static
 ; test, |d| and |pv| of the dynamic clause. Phases (s.barrier between, LDS = reductions only):
 ;   ph0 flags / ok   ph1 field vectors D of the tile + each lane's quad state (2.36's vector state recomputed from F as
 ;   warp8t: coh, bilinear vector, 4 corners -> layers at v = 0, of the vector, of the corners)   ph2 gate taps of D
