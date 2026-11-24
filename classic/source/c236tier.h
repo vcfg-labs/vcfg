@@ -200,6 +200,12 @@ static volatile uint32_t cv_c236_zc, cv_c236_zc_fx = 0x3FA69C53u, cv_c236_zc_fy 
 static uint32_t cv_c236_zc_logged = 0xFFFFFFFFu, cv_c236_zc_seq, cv_c236_zcp, cv_c236_zc_n, cv_c236_zc_okn, cv_c236_zc_hf = 750u;
 static uint64_t cv_c236_zc_ticks[CV_C236_ZN];
 static float cv_c236_zc_inl;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+/* dev builds: the samples + model of the frame logged every 20 s, copied on the submit path and written by the io
+   thread to /data/bb_probe/zcam_dump_<k>.bin (k = 0..15, cycling) for the PC stand */
+static uint8_t cv_c236_zc_dump[3600u * 16u + 64u];
+static volatile uint32_t cv_c236_zc_dump_n, cv_c236_zc_dump_w;
+#endif
 static uint32_t cv_c236_tr_logged = 0xFFFFFFFFu;
 static uint64_t cv_c236_tr_t;
 
@@ -310,6 +316,18 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
         cv_c236_zc_hf = hf;
     }
     __atomic_store_n(&cv_c236_zc, zm, __ATOMIC_RELEASE);
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    {
+        uint32_t dn = __atomic_load_n(&cv_c236_zc_dump_n, __ATOMIC_ACQUIRE);
+        if (dn != cv_c236_zc_dump_w) {
+            char nm[48];
+            snprintf(nm, sizeof(nm), "/data/bb_probe/zcam_dump_%u.bin", (unsigned)((dn - 1u) & 15u));
+            FILE *d = fopen(nm, "wb");
+            if (d) { fwrite(cv_c236_zc_dump, 1, sizeof(cv_c236_zc_dump), d); fclose(d); }
+            cv_c236_zc_dump_w = dn;
+        }
+    }
+#endif
     if (zm != cv_c236_zc_logged) {
         lg("C236: zcam %s (%s), hfov %u.%u deg: %s\n", zm == 2u ? "fit + zc8" : zm ? "fit only" : "off",
            z[0] ? "from " CV_C236_ZC_FILE : "default", hf / 10u, hf % 10u,
@@ -748,6 +766,13 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
            (double)cv_c236_zc_inl / cv_c236_zc_n, cv_c236_zc_hf / 10u, cv_c236_zc_hf % 10u, nw, in15, nz, in15z, in4z,
            (double)zm[0], (double)zm[1], (double)zm[2], (double)zm[3], (double)zm[4], (double)zm[5], (double)zm[6], (double)zm[7],
            (double)zm[8], (double)zm[9], (double)zm[10], (double)zm[11], (double)zm[13], zm[14] > 0.5f);
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+        if (__atomic_load_n(&cv_c236_zc_dump_n, __ATOMIC_ACQUIRE) == cv_c236_zc_dump_w) {   /* the io thread is not writing */
+            memcpy(cv_c236_zc_dump, (const void *)zs, 3600u * 16u);
+            memcpy(cv_c236_zc_dump + 3600u * 16u, (const void *)zm, 64u);
+            __atomic_store_n(&cv_c236_zc_dump_n, cv_c236_zc_dump_w + 1u, __ATOMIC_RELEASE);
+        }
+#endif
         memset(cv_c236_zc_ticks, 0, sizeof(cv_c236_zc_ticks));
         cv_c236_zc_n = cv_c236_zc_okn = 0u; cv_c236_zc_inl = 0.f;
     }
