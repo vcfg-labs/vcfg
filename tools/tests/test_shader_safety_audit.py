@@ -85,8 +85,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 54 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tgc, tge, dl8, rs8, gd8, pk8)."""
-        self.assertEqual(len(self.ll_files), 54, "Expected all 54 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu + zcam: zs8, zm8, zc8, warp8z)")
+        """Scan all 56 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tgc, tge, dl8, rs8, gd8, pk8)."""
+        self.assertEqual(len(self.ll_files), 56, "Expected all 56 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu + zcam: zs8, zm8, zc8, warp8z, zg8, zd8)")
 
         fdiv_sites = []
         int_div_sites = []
@@ -737,7 +737,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 54, f"Expected 54 shaders in shaders.h (camnet + egomo + c236fix + ordgpu + zcam), got {len(rsrc1_map)}")
+        self.assertEqual(len(rsrc1_map), 56, f"Expected 56 shaders in shaders.h (camnet + egomo + c236fix + ordgpu + zcam), got {len(rsrc1_map)}")
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",

@@ -1,32 +1,23 @@
 ; user_sgprs=2
 ; tgid_y=1
-; zc8 (ZCAM mode 2, 2.36 canvas tier only): the ZCHEAP depth rule h2 + cp + zq + raw, policy D3, with the gate gate8, as
-; one pass AFTER warp8z and BEFORE rcas8 that rewrites the scanout T#out in place. Model / formula table:
-; E:/ngfg/port/scan/zc8/zc8ref.py run_gpu (GPU form of zcheap/zk.py; bit-checked on the host: zc8/bitcheck_zc8.py).
-; Dispatch 240 x 135 groups of 8x8 lanes, lane = output px (x = 8 gx + tid % 8, y = 8 gy + tid / 8). Each lane reads and
-; writes ONLY its own px of T#out (one image.load, one image.store at (x, y)). The 2x2 decision is made at the quad's
-; top-left px and applied per px: the 4 lanes of a quad compute it redundantly (same inputs, same result; no LDS).
-; table (the slot's 2.36 table): +0x00 T#prev = A, +0x20 T#cur = B, +0x40 T#out, +0x60 S# (bilinear, clamp, unnorm.),
-;   +0xF0 V#V2 (60x34 int16 x2, L2 px), +0x100 V#F cur, +0x110 V#F prev (120x68 packed), +0x230 V#ZA, +0x240 V#ZB
-;   (480x270 FP16 near depth of A / B, larger = nearer, 0 = far), +0x250 V#ZCW = the ZCAM work region: +0 the model,
-;   16 floats {H[9] row-major, t[3], rs, inl, ok, 0} (x_A ~ H x_B + (rho / rs) t, 1920x1080 px), +0x1000 + 8 g warp8z's
-;   stat_w > .5 bits, +0x41000 + 8 g warp8z's cut | hud | marker bits (g = gy * 240 + gx, bit = lane), +0x2F0 flags dword
-;   (bit 0 = F prev is the previous pair's field: else the dynamic-object clause is off; bit 1 = model present).
-; Model not present (bit 1 clear) or ok == 0: every group returns before any store (output = warp8z's, bit for bit).
-; Depth taps: NaN -> 0, clamped [0, 1]; log2 of max(z, 2^-30). e (static vector of depth rho at the px centre): 3 fixed-
-; point steps v = H(x_B) - x_B, x_B = p - v / 2, |den| < 1e-6 -> 1e-6, rcp (no float division). sqrt: |v - e| and |e| per static
-; test, |d| and |pv| of the dynamic clause. Phases (s.barrier between, LDS = reductions only):
-;   ph0 flags / ok   ph1 field vectors D of the tile + each lane's quad state (2.36's vector state recomputed from F as
-;   warp8t: coh, bilinear vector, 4 corners -> layers at v = 0, of the vector, of the corners)   ph2 gate taps of D
-;   ph3 per-vector bound   ph4 8 e evaluations   ph5 e box taps   ph6 gate   ph7 the rule (9 candidates) + the px.
-; GATE gate8 (conservative): hi = max over D (zero, V2, prim / sec of the 3x3 blocks around the tile's block = every
-; candidate and 2.36 corner) of min(max qA over the cells of the deciding px + v/2, max qB over - v/2), and of the same
-; over the box of e at the tile's 4 corner deciding px x {rho 0, rho_hi} + 1 px (rho_hi = max of every D tap);
-; lo = min over the quads of min(layer at 0, coh ? layer of the bilinear vector : layer of the 4 corners) (<= zcur for
-; either stat_w); run iff box not finite / > 192 cells, or log2(hi) > log2(lo) + .3.
-; ASSUMPTION of the gate (GUESS, as zcheap/zk.py gate_map): e(p, rho) is monotone in rho per axis on [0, rho_hi] and
-; near-affine in p over the 6 px of a tile, so the 8 evaluations + 1 px bound every e candidate's taps. Brute force on
-; the check frames: zc8/mono_check.py (e at 8 depths per tile at all 16 deciding px).
+; zc8 (ZCAM mode 2, 2.36 canvas tier only): the ZCHEAP depth rule h2 + cp + zq + raw, policy D3, as one pass AFTER
+; warp8z and BEFORE rcas8 that rewrites the scanout T#out in place. Order of the ZCAM passes: zm8 (depth mips), zg8 (tile
+; gate), ..., warp8z, zc8. Model / formula table: E:/ngfg/port/scan/zc8/zc8ref.py run_gpu (gate = zg8), bit-checked on
+; the host (zc8/bitcheck_zc8.py).
+; Dispatch 240 x 135 groups of 8x8 lanes, lane = output px (x = 8 gx + tid % 8, y = 8 gy + tid / 8).
+; FIRST: one scalar load of the tile's gate byte (zg8, V#ZCW +0x81000 + gy * 240 + gx); 0 -> the group returns (no LDS,
+; no barrier). zg8 writes 0 everywhere when the model is absent (flags bit 1) or not ok, so zc8 then changes nothing.
+; Each lane reads / writes ONLY its own px of T#out (ph4: one image.load, at most one image.store, at (x, y)).
+; Open group: ph2 (all lanes): quad q = 2x2 px decided at its top-left px; 2.36's vector state there recomputed from F /
+; F prev exactly as warp8t (coh, bilinear vector, 4 corners); the quad's 4 lanes share the work: layer k (+ k + 4) of
+; {0, bilinear, f00, f10, f01, f11} and candidates c = k, k + 4 of (V2, p0, pL, pR, pU, pD, eA, eB) -> LDS records;
+; ph3 (lane k = 0): the any-winner fold over the 6 field candidates, eW and its record, the ordered best fold
+; (c = 0..7, eW), the current layer (warp8z's stat_w bit of the quad's top-left px: +0x1000 + 8 g), nearer -> LDS;
+; ph4 (all lanes): colW, the tau_keep test, warp8z's cut | hud | marker bit (+0x41000 + 8 g: px kept), the store.
+; table: +0x00 T#prev = A, +0x20 T#cur = B, +0x40 T#out, +0x60 S#, +0xF0 V#V2, +0x100 V#F cur, +0x110 V#F prev,
+;   +0x230 V#ZA, +0x240 V#ZB (480x270 FP16 near depth), +0x250 V#ZCW (model: 16 floats {H[9], t[3], rs, inl, ok, 0}),
+;   +0x2F0 flags (bit 0 = F prev is the previous pair's field, else the dynamic-object clause is off).
+; Depth taps: NaN -> 0, clamped [0, 1], log2 of max(z, 2^-30). e: 3 fixed-point steps, |den| < 1e-6 -> 1e-6, rcp.
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
 declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
@@ -35,6 +26,7 @@ declare <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32>, i32, i32, i32 
 declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>, i32, i32, i32 immarg)
 declare <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32>, i32, i32 immarg)
 declare <2 x i32> @llvm.amdgcn.s.buffer.load.v2i32(<4 x i32>, i32, i32 immarg)
+declare i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32>, i32, i32 immarg)
 declare float @llvm.amdgcn.rcp.f32(float)
 declare void @llvm.amdgcn.s.barrier()
 declare float @llvm.floor.f32(float)
@@ -46,11 +38,9 @@ declare float @llvm.sqrt.f32(float)
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
 
-; LDS (i32 slots): [0..39] D vectors (x, y), [40..79] per (vector, map) max, [80] hi_d, [81] rho_hi, [82] box max A,
-; [83] box max B, [84] lo, [85] box open, [88..103] e (x, y) x 8, [104..167] layer at 0, [168..231] layer of the
-; bilinear vector, [232..295] layer of the corners, [296..359] coh (per lane, its quad's top-left px). Depth values are
-; >= +0, so the float bits order like u32 (atomic umax / umin).
-@lds = internal addrspace(3) global [360 x i32] undef, align 16
+; LDS (i32 slots): [6 q + 0..5] layers of quad q {0, bilinear, f00, f10, f01, f11}, [96 + q] coh, [112 + q] tr_ok,
+; [128 + 6 (8 q + c) + 0..5] candidate record {ss + 2 el, zc, zr, ec, vx, vy}, [896 + 3 q] {nearer, bvx, bvy}.
+@lds = internal addrspace(3) global [944 x i32] undef, align 16
 
 define internal void @bar() alwaysinline {
   fence syncscope("workgroup") release
@@ -60,32 +50,32 @@ define internal void @bar() alwaysinline {
 }
 
 define internal float @lf(i32 %i) alwaysinline {
-  %p = getelementptr [360 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
+  %p = getelementptr [944 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
   %v = load float, ptr addrspace(3) %p, align 4
   ret float %v
 }
 
 define internal void @sf(i32 %i, float %v) alwaysinline {
-  %p = getelementptr [360 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
+  %p = getelementptr [944 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
   store float %v, ptr addrspace(3) %p, align 4
   ret void
 }
 
 define internal void @si(i32 %i, i32 %v) alwaysinline {
-  %p = getelementptr [360 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
+  %p = getelementptr [944 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
   store i32 %v, ptr addrspace(3) %p, align 4
   ret void
 }
 
 define internal void @amax(i32 %i, float %v) alwaysinline {
-  %p = getelementptr [360 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
+  %p = getelementptr [944 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
   %b = bitcast float %v to i32
   %o = atomicrmw umax ptr addrspace(3) %p, i32 %b syncscope("workgroup") monotonic, align 4
   ret void
 }
 
 define internal void @amin(i32 %i, float %v) alwaysinline {
-  %p = getelementptr [360 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
+  %p = getelementptr [944 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
   %b = bitcast float %v to i32
   %o = atomicrmw umin ptr addrspace(3) %p, i32 %b syncscope("workgroup") monotonic, align 4
   ret void
@@ -298,106 +288,141 @@ done:
   ret <2 x float> %o1
 }
 
-; ---------------------------------------------------------------- ph0: model present and ok (uniform)
-define internal i32 @ph0(ptr addrspace(4) %tbl) alwaysinline {
-  %pfl = getelementptr i8, ptr addrspace(4) %tbl, i64 752
-  %fl = load i32, ptr addrspace(4) %pfl, align 4, !invariant.load !0
-  %b1 = and i32 %fl, 2
-  %on = icmp ne i32 %b1, 0
+; ---------------------------------------------------------------- ph1: the tile's gate byte (zg8) - uniform
+define internal i32 @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy) alwaysinline {
   %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
-  %m3 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 48, i32 0)
-  %ok = extractelement <4 x float> %m3, i32 2
-  %okb = fcmp une float %ok, 0.0
-  %r = and i1 %on, %okb
+  %g0 = mul i32 %gy, 240
+  %g = add i32 %g0, %gx
+  %ga = and i32 %g, -4
+  %o = add i32 %ga, 528384
+  %w = call i32 @llvm.amdgcn.s.buffer.load.i32(<4 x i32> %vz, i32 %o, i32 0)
+  %s0 = and i32 %g, 3
+  %s = shl i32 %s0, 3
+  %ws = lshr i32 %w, %s
+  %b = and i32 %ws, 255
+  %r = icmp ne i32 %b, 0
   %ri = zext i1 %r to i32
   ret i32 %ri
 }
 
-; ---------------------------------------------------------------- ph1: init, D vectors, quad state
-define internal void @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
+; one candidate's record at the quad px (X, Y): {flags = ss + 2 el, zc = log2 layer, zr = raw layer, ec}
+define internal <4 x float> @crec(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %za, <4 x i32> %zb,
+                                  <4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %X, float %Y,
+                                  float %vx, float %vy, <4 x float> %own, i1 %trok) alwaysinline {
+  %cx = fadd float %X, 0.5
+  %cy = fadd float %Y, 0.5
+  %hx = fmul float %vx, 0.5
+  %hy = fmul float %vy, 0.5
+  %xa = fadd float %X, %hx
+  %ya = fadd float %Y, %hy
+  %xb = fsub float %X, %hx
+  %yb = fsub float %Y, %hy
+  %za_ = call float @qt(<4 x i32> %za, float %xa, float %ya)
+  %zb_ = call float @qt(<4 x i32> %zb, float %xb, float %yb)
+  %ua = fadd float %cx, %hx
+  %va = fadd float %cy, %hy
+  %ub = fsub float %cx, %hx
+  %vb = fsub float %cy, %hy
+  %ca = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float %ua, float %va, <8 x i32> %tp, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %cb = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float %ub, float %vb, <8 x i32> %tc, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %ec = call float @mean3(<4 x float> %ca, <4 x float> %cb)
+  %la = call float @lz(float %za_)
+  %lb = call float @lz(float %zb_)
+  %dl0 = fsub float %la, %lb
+  %dl = call float @llvm.fabs.f32(float %dl0)
+  %s1 = fcmp ole float %ec, 0x3FA99999A0000000
+  %s2 = fcmp ole float %dl, 0x3FC3333340000000
+  %ss = and i1 %s1, %s2
+  %zc = call float @llvm.minnum.f32(float %la, float %lb)
+  %zr = call float @llvm.minnum.f32(float %za_, float %zb_)
+  %rz = call float @llvm.maxnum.f32(float %zr, float 0x3E10000000000000)
+  %e2 = call <2 x float> @ev(<4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %cx, float %cy, float %rz)
+  %e2x = extractelement <2 x float> %e2, i32 0
+  %e2y = extractelement <2 x float> %e2, i32 1
+  %sdx = fsub float %vx, %e2x
+  %sdy = fsub float %vy, %e2y
+  %sn1 = call float @nrm(float %sdx, float %sdy)
+  %sn2 = call float @nrm(float %e2x, float %e2y)
+  %sl0 = fmul float %sn2, 0x3FB47AE140000000
+  %sl = fadd float %sl0, 1.5
+  %stv = fcmp ole float %sn1, %sl
+  %ox = extractelement <4 x float> %own, i32 0
+  %oy = extractelement <4 x float> %own, i32 1
+  %osx = extractelement <4 x float> %own, i32 2
+  %osy = extractelement <4 x float> %own, i32 3
+  %q1x = fsub float %vx, %ox
+  %q1y = fsub float %vy, %oy
+  %q1ax = call float @llvm.fabs.f32(float %q1x)
+  %q1ay = call float @llvm.fabs.f32(float %q1y)
+  %q1 = fadd float %q1ax, %q1ay
+  %q2x = fsub float %vx, %osx
+  %q2y = fsub float %vy, %osy
+  %q2ax = call float @llvm.fabs.f32(float %q2x)
+  %q2ay = call float @llvm.fabs.f32(float %q2y)
+  %q2 = fadd float %q2ax, %q2ay
+  %own1 = fcmp ole float %q1, 0x3F847AE140000000
+  %own2 = fcmp ole float %q2, 0x3F847AE140000000
+  %isown = or i1 %own1, %own2
+  %dyn = and i1 %isown, %trok
+  %sd = or i1 %stv, %dyn
+  %el = and i1 %ss, %sd
+  %f1 = select i1 %ss, float 1.0, float 0.0
+  %f2 = select i1 %el, float 2.0, float 0.0
+  %fl = fadd float %f1, %f2
+  %r0 = insertelement <4 x float> undef, float %fl, i32 0
+  %r1 = insertelement <4 x float> %r0, float %zc, i32 1
+  %r2 = insertelement <4 x float> %r1, float %zr, i32 2
+  %r3 = insertelement <4 x float> %r2, float %ec, i32 3
+  ret <4 x float> %r3
+}
+
+; own block decode (tile-uniform: the 8 px tile lies in one 16 px block)
+define internal <4 x float> @ownb(<4 x i32> %vf, i32 %gx, i32 %gy) alwaysinline {
+  %bx0 = lshr i32 %gx, 1
+  %by0 = lshr i32 %gy, 1
+  %bx = call i32 @llvm.smin.i32(i32 %bx0, i32 119)
+  %by = call i32 @llvm.smin.i32(i32 %by0, i32 67)
+  %w = call <2 x float> @ldF(<4 x i32> %vf, i32 %bx, i32 %by)
+  %d = call <4 x float> @dec(<2 x float> %w)
+  ret <4 x float> %d
+}
+
+; ---------------------------------------------------------------- ph2: quad state + 2 of the 8 candidates per lane
+; lane: quad q = (ly / 2) * 4 + lx / 2 (px (8 gx + (lx & 6), 8 gy + (ly & 6))), k = (ly & 1) * 2 + (lx & 1);
+; layers {0, 2.36's bilinear vector, f00, f10, f01, f11}: lane k computes layer k (and k + 4 for k < 2);
+; candidates (V2, p0, pL, pR, pU, pD, eA, eB): lane k computes c = k and c = k + 4.
+define internal i32 @ph2(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
 entry:
+  %tp = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 0)
+  %tc = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 32)
+  %sm = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 96)
   %vf = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 256)
   %vfp = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 272)
   %za = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 560)
   %zb = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 576)
-  ; reductions: [40..85] = 0, lo [84] = +inf
-  %ini = icmp ult i32 %tid, 46
-  br i1 %ini, label %init, label %dvec0
-init:
-  %ii = add i32 %tid, 40
-  %islo = icmp eq i32 %tid, 44
-  %iv = select i1 %islo, i32 2139095040, i32 0
-  call void @si(i32 %ii, i32 %iv)
-  br label %dvec0
-dvec0:
-  %isd = icmp ult i32 %tid, 20
-  br i1 %isd, label %dvec, label %quad
-dvec:
-  %is0 = icmp eq i32 %tid, 0
-  %is1 = icmp eq i32 %tid, 1
-  br i1 %is1, label %dv2, label %dblk
-dv2:
-  %vv2 = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 240)
-  %v2y0 = lshr i32 %gy, 2
-  %v2x0 = lshr i32 %gx, 2
-  %v2y = call i32 @llvm.smin.i32(i32 %v2y0, i32 33)
-  %v2x = call i32 @llvm.smin.i32(i32 %v2x0, i32 59)
-  %v2r = mul i32 %v2y, 60
-  %v2i = add i32 %v2r, %v2x
-  %v2o = shl i32 %v2i, 2
-  %v2w = call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> %vv2, i32 %v2o, i32 0, i32 0)
-  %v2xs = shl i32 %v2w, 16
-  %v2xa = ashr i32 %v2xs, 16
-  %v2ya = ashr i32 %v2w, 16
-  %v2xf = sitofp i32 %v2xa to float
-  %v2yf = sitofp i32 %v2ya to float
-  %v2xv = fmul float %v2xf, 4.0
-  %v2yv = fmul float %v2yf, 4.0
-  br label %dst
-dblk:
-  %tm = add i32 %tid, -2
-  %tmc = call i32 @llvm.smax.i32(i32 %tm, i32 0)
-  %j = lshr i32 %tmc, 1
-  %sel = and i32 %tmc, 1
-  %j3 = udiv i32 %j, 3
-  %j3m = mul i32 %j3, 3
-  %jx = sub i32 %j, %j3m
-  %oby = lshr i32 %gy, 1
-  %obx = lshr i32 %gx, 1
-  %by0 = add i32 %oby, %j3
-  %bx0 = add i32 %obx, %jx
-  %by1 = add i32 %by0, -1
-  %bx1 = add i32 %bx0, -1
-  %by2 = call i32 @llvm.smax.i32(i32 %by1, i32 0)
-  %bx2 = call i32 @llvm.smax.i32(i32 %bx1, i32 0)
-  %by3 = call i32 @llvm.smin.i32(i32 %by2, i32 67)
-  %bx3 = call i32 @llvm.smin.i32(i32 %bx2, i32 119)
-  %dw = call <2 x float> @ldF(<4 x i32> %vf, i32 %bx3, i32 %by3)
-  %dd = call <4 x float> @dec(<2 x float> %dw)
-  %dsec = icmp ne i32 %sel, 0
-  %dpx = extractelement <4 x float> %dd, i32 0
-  %dpy = extractelement <4 x float> %dd, i32 1
-  %dsx = extractelement <4 x float> %dd, i32 2
-  %dsy = extractelement <4 x float> %dd, i32 3
-  %dvx0 = select i1 %dsec, float %dsx, float %dpx
-  %dvy0 = select i1 %dsec, float %dsy, float %dpy
-  %dvx = select i1 %is0, float 0.0, float %dvx0
-  %dvy = select i1 %is0, float 0.0, float %dvy0
-  br label %dst
-dst:
-  %vx = phi float [ %v2xv, %dv2 ], [ %dvx, %dblk ]
-  %vy = phi float [ %v2yv, %dv2 ], [ %dvy, %dblk ]
-  %i2 = shl i32 %tid, 1
-  call void @sf(i32 %i2, float %vx)
-  %i2y = add i32 %i2, 1
-  call void @sf(i32 %i2y, float %vy)
-  br label %quad
-quad:
-  ; 2.36's vector state at the quad's top-left px (warpzw.py:57-121, t = .5)
+  %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
+  %m0 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 0, i32 0)
+  %m1 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 16, i32 0)
+  %m2 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 32, i32 0)
+  %m3 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 48, i32 0)
+  %rs = extractelement <4 x float> %m3, i32 0
+  %ri = call float @llvm.amdgcn.rcp.f32(float %rs)
+  %pfl = getelementptr i8, ptr addrspace(4) %tbl, i64 752
+  %fl = load i32, ptr addrspace(4) %pfl, align 4, !invariant.load !0
+  %fl1 = and i32 %fl, 1
+  %trp = icmp ne i32 %fl1, 0
   %lx = and i32 %tid, 7
   %ly = lshr i32 %tid, 3
   %lxq = and i32 %lx, 6
   %lyq = and i32 %ly, 6
+  %qx = lshr i32 %lx, 1
+  %qy = lshr i32 %ly, 1
+  %qy4 = shl i32 %qy, 2
+  %q = add i32 %qy4, %qx
+  %kx = and i32 %lx, 1
+  %ky = and i32 %ly, 1
+  %ky2 = shl i32 %ky, 1
+  %k = add i32 %ky2, %kx
   %gx8 = shl i32 %gx, 3
   %gy8 = shl i32 %gy, 3
   %xq = add i32 %gx8, %lxq
@@ -569,18 +594,15 @@ quad:
   %by2b = fmul float %f11y, %w11
   %by2s = fadd float %by2a, %by2b
   %vby = fadd float %by1s, %by2s
+  ; layers
   br label %lyl
 lyl:
-  ; layers of {0, the bilinear vector, f00, f10, f01, f11}
-  %k = phi i32 [ 0, %quad ], [ %kn, %lyl ]
-  %z4p = phi float [ 1.0, %quad ], [ %z4n, %lyl ]
-  %zstp = phi float [ 0.0, %quad ], [ %zstn, %lyl ]
-  %zmvp = phi float [ 0.0, %quad ], [ %zmvn, %lyl ]
-  %c1 = icmp eq i32 %k, 1
-  %c2 = icmp eq i32 %k, 2
-  %c3 = icmp eq i32 %k, 3
-  %c4 = icmp eq i32 %k, 4
-  %c5 = icmp eq i32 %k, 5
+  %li = phi i32 [ %k, %entry ], [ %lin, %lyl ]
+  %c1 = icmp eq i32 %li, 1
+  %c2 = icmp eq i32 %li, 2
+  %c3 = icmp eq i32 %li, 3
+  %c4 = icmp eq i32 %li, 4
+  %c5 = icmp eq i32 %li, 5
   %sx5 = select i1 %c5, float %f11x, float 0.0
   %sy5 = select i1 %c5, float %f11y, float 0.0
   %sx4 = select i1 %c4, float %f01x, float %sx5
@@ -592,413 +614,19 @@ lyl:
   %lvx = select i1 %c1, float %vbx, float %sx2
   %lvy = select i1 %c1, float %vby, float %sy2
   %lyv = call float @lay(<4 x i32> %za, <4 x i32> %zb, float %X, float %Y, float %lvx, float %lvy)
-  %is0k = icmp eq i32 %k, 0
-  %cor = icmp uge i32 %k, 2
-  %z4m = call float @llvm.minnum.f32(float %z4p, float %lyv)
-  %z4n = select i1 %cor, float %z4m, float %z4p
-  %zstn = select i1 %is0k, float %lyv, float %zstp
-  %zmvn = select i1 %c1, float %lyv, float %zmvp
-  %kn = add i32 %k, 1
-  %km6 = icmp ult i32 %kn, 6
-  br i1 %km6, label %lyl, label %lyd, !llvm.loop !3
+  %q6 = mul i32 %q, 6
+  %lo = add i32 %q6, %li
+  call void @sf(i32 %lo, float %lyv)
+  %lin = add i32 %li, 4
+  %lmore = icmp ult i32 %lin, 6
+  br i1 %lmore, label %lyl, label %lyd
 lyd:
-  %o1 = add i32 %tid, 104
-  call void @sf(i32 %o1, float %zstn)
-  %o2 = add i32 %tid, 168
-  call void @sf(i32 %o2, float %zmvn)
-  %o3 = add i32 %tid, 232
-  call void @sf(i32 %o3, float %z4n)
-  %o4 = add i32 %tid, 296
-  %cohf = select i1 %coh, float 1.0, float 0.0
-  call void @sf(i32 %o4, float %cohf)
-  ret void
-}
-
-; ---------------------------------------------------------------- ph2: lo, gate taps of the D windows
-define internal void @ph2(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
-entry:
-  %za = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 560)
-  %zb = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 576)
-  %o1 = add i32 %tid, 104
-  %zst = call float @lf(i32 %o1)
-  %o2 = add i32 %tid, 168
-  %zmv = call float @lf(i32 %o2)
-  %o3 = add i32 %tid, 232
-  %z4 = call float @lf(i32 %o3)
-  %o4 = add i32 %tid, 296
-  %cf = call float @lf(i32 %o4)
-  %coh = fcmp ogt float %cf, 0.5
-  %zc = select i1 %coh, float %zmv, float %z4
-  %zl = call float @llvm.minnum.f32(float %zst, float %zc)
-  call void @amin(i32 84, float %zl)
-  %gx8 = shl i32 %gx, 3
-  %gy8 = shl i32 %gy, 3
-  %X0 = uitofp i32 %gx8 to float
-  %Y0 = uitofp i32 %gy8 to float
-  %X6 = fadd float %X0, 6.0
-  %Y6 = fadd float %Y0, 6.0
-  br label %it
-it:
-  %s = phi i32 [ %tid, %entry ], [ %sn, %nx ]
-  %k = udiv i32 %s, 18
-  %k18 = mul i32 %k, 18
-  %rr = sub i32 %s, %k18
-  %m = udiv i32 %rr, 9
-  %m9 = mul i32 %m, 9
-  %c = sub i32 %rr, %m9
-  %cy = udiv i32 %c, 3
-  %cy3 = mul i32 %cy, 3
-  %cx = sub i32 %c, %cy3
-  %k2 = shl i32 %k, 1
-  %k2y = add i32 %k2, 1
-  %vx = call float @lf(i32 %k2)
-  %vy = call float @lf(i32 %k2y)
-  br label %dl
-dl:
-  %j = phi i32 [ 0, %it ], [ %jn, %dn ]
-  %dup = phi i1 [ false, %it ], [ %dupn, %dn ]
-  %jl = icmp ult i32 %j, %k
-  br i1 %jl, label %dn, label %dd
-dn:
-  %j2 = shl i32 %j, 1
-  %j2y = add i32 %j2, 1
-  %wx = call float @lf(i32 %j2)
-  %wy = call float @lf(i32 %j2y)
-  %ex = fcmp oeq float %wx, %vx
-  %ey = fcmp oeq float %wy, %vy
-  %eq = and i1 %ex, %ey
-  %dupn = or i1 %dup, %eq
-  %jn = add i32 %j, 1
-  br label %dl
-dd:
-  br i1 %dup, label %nx, label %tap
-tap:
-  %hx = fmul float %vx, 0.5
-  %hy = fmul float %vy, 0.5
-  %mb = icmp ne i32 %m, 0
-  %nhx = fneg float %hx
-  %nhy = fneg float %hy
-  %sx = select i1 %mb, float %nhx, float %hx
-  %sy = select i1 %mb, float %nhy, float %hy
-  ; m = 1 (B): X0 - hx = X0 + (-hx) exactly
-  %x0 = fadd float %X0, %sx
-  %x1 = fadd float %X6, %sx
-  %y0 = fadd float %Y0, %sy
-  %y1 = fadd float %Y6, %sy
-  %cx0 = call i32 @qcell(float %x0, float 479.0)
-  %cx1 = call i32 @qcell(float %x1, float 479.0)
-  %cy0 = call i32 @qcell(float %y0, float 269.0)
-  %cy1 = call i32 @qcell(float %y1, float 269.0)
-  %tx0 = add i32 %cx0, %cx
-  %ty0 = add i32 %cy0, %cy
-  %tx = call i32 @llvm.smin.i32(i32 %tx0, i32 %cx1)
-  %ty = call i32 @llvm.smin.i32(i32 %ty0, i32 %cy1)
-  %vz = select i1 %mb, <4 x i32> %zb, <4 x i32> %za
-  %z = call float @qtc(<4 x i32> %vz, i32 %tx, i32 %ty)
-  %mi0 = add i32 %k2, 40
-  %mi = add i32 %mi0, %m
-  call void @amax(i32 %mi, float %z)
-  br label %nx
-nx:
-  %sn = add i32 %s, 64
-  %more = icmp ult i32 %sn, 360
-  br i1 %more, label %it, label %done
-done:
-  ret void
-}
-
-; ---------------------------------------------------------------- ph3: per-vector bound min(A, B) -> hi_d, rho_hi
-define internal void @ph3(i32 %tid) alwaysinline {
-  %on = icmp ult i32 %tid, 20
-  br i1 %on, label %go, label %done
-go:
-  %i0 = shl i32 %tid, 1
-  %ia = add i32 %i0, 40
-  %ib = add i32 %i0, 41
-  %ma = call float @lf(i32 %ia)
-  %mb = call float @lf(i32 %ib)
-  %mn = call float @llvm.minnum.f32(float %ma, float %mb)
-  %mx = call float @llvm.maxnum.f32(float %ma, float %mb)
-  call void @amax(i32 80, float %mn)
-  call void @amax(i32 81, float %mx)
-  br label %done
-done:
-  ret void
-}
-
-; ---------------------------------------------------------------- ph4: e at the tile's 4 corner deciding px x {0, rho_hi}
-define internal void @ph4(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
-  %on = icmp ult i32 %tid, 8
-  br i1 %on, label %go, label %done
-go:
-  %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
-  %m0 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 0, i32 0)
-  %m1 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 16, i32 0)
-  %m2 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 32, i32 0)
-  %m3 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 48, i32 0)
-  %rs = extractelement <4 x float> %m3, i32 0
-  %ri = call float @llvm.amdgcn.rcp.f32(float %rs)
-  %rho = call float @lf(i32 81)
-  %b0 = and i32 %tid, 1
-  %b1a = lshr i32 %tid, 1
-  %b1 = and i32 %b1a, 1
-  %hi = icmp uge i32 %tid, 4
-  %b0b = icmp ne i32 %b0, 0
-  %ox = select i1 %b0b, float 6.5, float 0.5
-  %b1b = icmp ne i32 %b1, 0
-  %oy = select i1 %b1b, float 6.5, float 0.5
-  %rr = select i1 %hi, float %rho, float 0.0
-  %gx8 = shl i32 %gx, 3
-  %gy8 = shl i32 %gy, 3
-  %X0 = uitofp i32 %gx8 to float
-  %Y0 = uitofp i32 %gy8 to float
-  %px = fadd float %X0, %ox
-  %py = fadd float %Y0, %oy
-  %e = call <2 x float> @ev(<4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %px, float %py, float %rr)
-  %ex = extractelement <2 x float> %e, i32 0
-  %ey = extractelement <2 x float> %e, i32 1
-  %i0 = shl i32 %tid, 1
-  %i1 = add i32 %i0, 88
-  %i2 = add i32 %i0, 89
-  call void @sf(i32 %i1, float %ex)
-  call void @sf(i32 %i2, float %ey)
-  br label %done
-done:
-  ret void
-}
-
-define internal float @fl4(float %a) alwaysinline {
-  %b = fadd float %a, 0.5
-  %c = fmul float %b, 0.25
-  %f = call float @llvm.floor.f32(float %c)
-  ret float %f
-}
-
-; ---------------------------------------------------------------- ph5: the e box (both maps)
-define internal void @ph5(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
-entry:
-  br label %rd
-rd:
-  %i = phi i32 [ 0, %entry ], [ %in, %rd ]
-  %fin = phi i1 [ true, %entry ], [ %finn, %rd ]
-  %xl = phi float [ 0x7FF0000000000000, %entry ], [ %xln, %rd ]
-  %xh = phi float [ 0xFFF0000000000000, %entry ], [ %xhn, %rd ]
-  %yl = phi float [ 0x7FF0000000000000, %entry ], [ %yln, %rd ]
-  %yh = phi float [ 0xFFF0000000000000, %entry ], [ %yhn, %rd ]
-  %i2 = shl i32 %i, 1
-  %ia = add i32 %i2, 88
-  %ib = add i32 %i2, 89
-  %ex = call float @lf(i32 %ia)
-  %ey = call float @lf(i32 %ib)
-  %aex = call float @llvm.fabs.f32(float %ex)
-  %aey = call float @llvm.fabs.f32(float %ey)
-  %fx = fcmp olt float %aex, 0x7FF0000000000000
-  %fy = fcmp olt float %aey, 0x7FF0000000000000
-  %fxy = and i1 %fx, %fy
-  %finn = and i1 %fin, %fxy
-  %xln = call float @llvm.minnum.f32(float %xl, float %ex)
-  %xhn = call float @llvm.maxnum.f32(float %xh, float %ex)
-  %yln = call float @llvm.minnum.f32(float %yl, float %ey)
-  %yhn = call float @llvm.maxnum.f32(float %yh, float %ey)
-  %in = add i32 %i, 1
-  %more = icmp ult i32 %in, 8
-  br i1 %more, label %rd, label %box, !llvm.loop !4
-box:
-  %exl0 = fmul float %xln, 0.5
-  %exl = fsub float %exl0, 1.0
-  %exh0 = fmul float %xhn, 0.5
-  %exh = fadd float %exh0, 1.0
-  %eyl0 = fmul float %yln, 0.5
-  %eyl = fsub float %eyl0, 1.0
-  %eyh0 = fmul float %yhn, 0.5
-  %eyh = fadd float %eyh0, 1.0
-  %gx8 = shl i32 %gx, 3
-  %gy8 = shl i32 %gy, 3
-  %X0 = uitofp i32 %gx8 to float
-  %Y0 = uitofp i32 %gy8 to float
-  %X6 = fadd float %X0, 6.0
-  %Y6 = fadd float %Y0, 6.0
-  %axl = fadd float %X0, %exl
-  %axh = fadd float %X6, %exh
-  %ayl = fadd float %Y0, %eyl
-  %ayh = fadd float %Y6, %eyh
-  %fa = call float @fl4(float %axl)
-  %fb = call float @fl4(float %axh)
-  %fc = call float @fl4(float %ayl)
-  %fd = call float @fl4(float %ayh)
-  %sxa = fsub float %fb, %fa
-  %sx = fadd float %sxa, 1.0
-  %sya = fsub float %fd, %fc
-  %sy = fadd float %sya, 1.0
-  %cells = fmul float %sx, %sy
-  %small = fcmp ole float %cells, 192.0
-  %ok = and i1 %finn, %small
-  %is0 = icmp eq i32 %tid, 0
-  br i1 %is0, label %wopen, label %chk
-wopen:
-  %opn = select i1 %ok, i32 0, i32 1
-  call void @si(i32 85, i32 %opn)
-  br label %chk
-chk:
-  br i1 %ok, label %taps, label %done
-taps:
-  %za = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 560)
-  %zb = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 576)
-  %ax0 = call i32 @qcell(float %axl, float 479.0)
-  %ax1 = call i32 @qcell(float %axh, float 479.0)
-  %ay0 = call i32 @qcell(float %ayl, float 269.0)
-  %ay1 = call i32 @qcell(float %ayh, float 269.0)
-  %bxl = fsub float %X0, %exh
-  %bxh = fsub float %X6, %exl
-  %byl = fsub float %Y0, %eyh
-  %byh = fsub float %Y6, %eyl
-  %bx0 = call i32 @qcell(float %bxl, float 479.0)
-  %bx1 = call i32 @qcell(float %bxh, float 479.0)
-  %by0 = call i32 @qcell(float %byl, float 269.0)
-  %by1 = call i32 @qcell(float %byh, float 269.0)
-  %wa0 = sub i32 %ax1, %ax0
-  %wa = add i32 %wa0, 1
-  %ha0 = sub i32 %ay1, %ay0
-  %ha = add i32 %ha0, 1
-  %wb0 = sub i32 %bx1, %bx0
-  %wb = add i32 %wb0, 1
-  %hb0 = sub i32 %by1, %by0
-  %hb = add i32 %hb0, 1
-  %na = mul i32 %wa, %ha
-  %nb = mul i32 %wb, %hb
-  %n = add i32 %na, %nb
-  br label %tl
-tl:
-  %s = phi i32 [ %tid, %taps ], [ %sn, %tn ]
-  %lt = icmp ult i32 %s, %n
-  br i1 %lt, label %t1, label %done
-t1:
-  %isa = icmp ult i32 %s, %na
-  %s2 = sub i32 %s, %na
-  %ss = select i1 %isa, i32 %s, i32 %s2
-  %w = select i1 %isa, i32 %wa, i32 %wb
-  %c0x = select i1 %isa, i32 %ax0, i32 %bx0
-  %c0y = select i1 %isa, i32 %ay0, i32 %by0
-  %vz = select i1 %isa, <4 x i32> %za, <4 x i32> %zb
-  %dy = udiv i32 %ss, %w
-  %dyw = mul i32 %dy, %w
-  %dx = sub i32 %ss, %dyw
-  %tx = add i32 %c0x, %dx
-  %ty = add i32 %c0y, %dy
-  %z = call float @qtc(<4 x i32> %vz, i32 %tx, i32 %ty)
-  %slot = select i1 %isa, i32 82, i32 83
-  call void @amax(i32 %slot, float %z)
-  br label %tn
-tn:
-  %sn = add i32 %s, 64
-  br label %tl
-done:
-  ret void
-}
-
-; ---------------------------------------------------------------- ph6: the gate (same value in every lane)
-define internal i32 @ph6() alwaysinline {
-  %op = call float @lf(i32 85)
-  %opb = bitcast float %op to i32
-  %open = icmp ne i32 %opb, 0
-  %hid = call float @lf(i32 80)
-  %ba = call float @lf(i32 82)
-  %bb = call float @lf(i32 83)
-  %lo = call float @lf(i32 84)
-  %he = call float @llvm.minnum.f32(float %ba, float %bb)
-  %he0 = select i1 %open, float 0.0, float %he
-  %hi = call float @llvm.maxnum.f32(float %hid, float %he0)
-  %lh = call float @lz(float %hi)
-  %ll = call float @lz(float %lo)
-  %lt = fadd float %ll, 0x3FD3333340000000
-  %gt = fcmp ogt float %lh, %lt
-  %g = or i1 %open, %gt
-  %r = zext i1 %g to i32
-  ret i32 %r
-}
-
-; ---------------------------------------------------------------- ph7: the rule at the quad, then the lane's px
-define internal void @ph7(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
-entry:
-  %tp = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 0)
-  %tc = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 32)
-  %to = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 64)
-  %sm = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 96)
-  %vf = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 256)
-  %za = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 560)
-  %zb = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 576)
-  %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
-  %m0 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 0, i32 0)
-  %m1 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 16, i32 0)
-  %m2 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 32, i32 0)
-  %m3 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 48, i32 0)
-  %rs = extractelement <4 x float> %m3, i32 0
-  %ri = call float @llvm.amdgcn.rcp.f32(float %rs)
-  %pfl = getelementptr i8, ptr addrspace(4) %tbl, i64 752
-  %fl = load i32, ptr addrspace(4) %pfl, align 4, !invariant.load !0
-  %fl1 = and i32 %fl, 1
-  %trp = icmp ne i32 %fl1, 0
-  %lx = and i32 %tid, 7
-  %ly = lshr i32 %tid, 3
-  %lxq = and i32 %lx, 6
-  %lyq = and i32 %ly, 6
-  %gx8 = shl i32 %gx, 3
-  %gy8 = shl i32 %gy, 3
-  %xq = add i32 %gx8, %lxq
-  %yq = add i32 %gy8, %lyq
-  %X = uitofp i32 %xq to float
-  %Y = uitofp i32 %yq to float
-  %cx = fadd float %X, 0.5
-  %cy = fadd float %Y, 0.5
-  ; warp8z's bits: stat_w > .5 at the quad's top-left lane, cut | hud | marker at the own lane
-  %g0 = mul i32 %gy, 240
-  %g = add i32 %g0, %gx
-  %g8 = shl i32 %g, 3
-  %ob1 = add i32 %g8, 4096
-  %ob2 = add i32 %g8, 266240
-  %w1 = call <2 x i32> @llvm.amdgcn.s.buffer.load.v2i32(<4 x i32> %vz, i32 %ob1, i32 0)
-  %w2 = call <2 x i32> @llvm.amdgcn.s.buffer.load.v2i32(<4 x i32> %vz, i32 %ob2, i32 0)
-  %w1l = bitcast <2 x i32> %w1 to i64
-  %w2l = bitcast <2 x i32> %w2 to i64
-  %lyq8 = shl i32 %lyq, 3
-  %qti = add i32 %lyq8, %lxq
-  %qt = zext i32 %qti to i64
-  %w1s = lshr i64 %w1l, %qt
-  %swb = and i64 %w1s, 1
-  %sw = icmp ne i64 %swb, 0
-  %tt = zext i32 %tid to i64
-  %w2s = lshr i64 %w2l, %tt
-  %kpb = and i64 %w2s, 1
-  %keep = icmp ne i64 %kpb, 0
-  ; current layer
-  %o1 = add i32 %tid, 104
-  %zst = call float @lf(i32 %o1)
-  %o2 = add i32 %tid, 168
-  %zmv = call float @lf(i32 %o2)
-  %o3 = add i32 %tid, 232
-  %z4 = call float @lf(i32 %o3)
-  %o4 = add i32 %tid, 296
-  %cf = call float @lf(i32 %o4)
-  %coh = fcmp ogt float %cf, 0.5
-  %zm = select i1 %coh, float %zmv, float %z4
-  %zcr = select i1 %sw, float %zst, float %zm
-  %zcur = call float @lz(float %zcr)
-  ; own block
-  %bx0 = lshr i32 %xq, 4
-  %by0 = lshr i32 %yq, 4
-  %bx = call i32 @llvm.smin.i32(i32 %bx0, i32 119)
-  %by = call i32 @llvm.smin.i32(i32 %by0, i32 67)
-  %ow = call <2 x float> @ldF(<4 x i32> %vf, i32 %bx, i32 %by)
-  %od = call <4 x float> @dec(<2 x float> %ow)
-  %ox = extractelement <4 x float> %od, i32 0
-  %oy = extractelement <4 x float> %od, i32 1
-  %osx = extractelement <4 x float> %od, i32 2
-  %osy = extractelement <4 x float> %od, i32 3
-  %tA = call float @qt(<4 x i32> %za, float %X, float %Y)
-  %tB = call float @qt(<4 x i32> %zb, float %X, float %Y)
+  ; per-quad flags: coh [96 + q], tr_ok [112 + q] (lane k = 0)
+  %own = call <4 x float> @ownb(<4 x i32> %vf, i32 %gx, i32 %gy)
+  %ox = extractelement <4 x float> %own, i32 0
+  %oy = extractelement <4 x float> %own, i32 1
   br i1 %trp, label %trc, label %trd
 trc:
-  %vfp = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 272)
   %pyf0 = fadd float %Y, %oy
   %pxf0 = fadd float %X, %ox
   %pyf1 = fmul float %pyf0, 0.0625
@@ -1024,21 +652,35 @@ trc:
   %tr = fcmp ole float %tn1, %tl
   br label %trd
 trd:
-  %trok = phi i1 [ false, %entry ], [ %tr, %trc ]
-  %v2y0 = lshr i32 %yq, 5
-  %v2x0 = lshr i32 %xq, 5
+  %trok = phi i1 [ false, %lyd ], [ %tr, %trc ]
+  %k0 = icmp eq i32 %k, 0
+  br i1 %k0, label %wq, label %cs
+wq:
+  %qc = add i32 %q, 96
+  %cohf = select i1 %coh, float 1.0, float 0.0
+  call void @sf(i32 %qc, float %cohf)
+  %qt_ = add i32 %q, 112
+  %trf = select i1 %trok, float 1.0, float 0.0
+  call void @sf(i32 %qt_, float %trf)
+  br label %cs
+cs:
+  ; depth at p of the map eA / eB use (lanes 2, 3 hold c = 6, 7)
+  %kb = icmp eq i32 %k, 3
+  %zm = select i1 %kb, <4 x i32> %zb, <4 x i32> %za
+  %tp0 = call float @qt(<4 x i32> %zm, float %X, float %Y)
+  %cxx = fadd float %X, 0.5
+  %cyy = fadd float %Y, 0.5
+  %v2y0 = lshr i32 %gy, 2
+  %v2x0 = lshr i32 %gx, 2
   %v2y = call i32 @llvm.smin.i32(i32 %v2y0, i32 33)
   %v2x = call i32 @llvm.smin.i32(i32 %v2x0, i32 59)
+  %bx0 = lshr i32 %gx, 1
+  %by0 = lshr i32 %gy, 1
+  %bx = call i32 @llvm.smin.i32(i32 %bx0, i32 119)
+  %by = call i32 @llvm.smin.i32(i32 %by0, i32 67)
   br label %cl
 cl:
-  %c = phi i32 [ 0, %trd ], [ %cn, %cnext ]
-  %bz = phi float [ 0xFFF0000000000000, %trd ], [ %bzn, %cnext ]
-  %be = phi float [ 0x7FF0000000000000, %trd ], [ %ben, %cnext ]
-  %bvx = phi float [ 0.0, %trd ], [ %bvxn, %cnext ]
-  %bvy = phi float [ 0.0, %trd ], [ %bvyn, %cnext ]
-  %az = phi float [ 0xFFF0000000000000, %trd ], [ %azn, %cnext ]
-  %ae = phi float [ 0x7FF0000000000000, %trd ], [ %aen, %cnext ]
-  %azr = phi float [ 0.0, %trd ], [ %azrn, %cnext ]
+  %c = phi i32 [ %k, %cs ], [ %cn, %cst ]
   %isv2 = icmp eq i32 %c, 0
   br i1 %isv2, label %cv2, label %cnb
 cv2:
@@ -1059,15 +701,14 @@ cnb:
   %isnb = icmp ult i32 %c, 6
   br i1 %isnb, label %cblk, label %ce
 cblk:
-  ; c = 1..5: (dy, dx) = (0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)
-  %c2 = icmp eq i32 %c, 2
-  %c3 = icmp eq i32 %c, 3
-  %c4 = icmp eq i32 %c, 4
-  %c5 = icmp eq i32 %c, 5
-  %ndx0 = select i1 %c2, i32 -1, i32 0
-  %ndx = select i1 %c3, i32 1, i32 %ndx0
-  %ndy0 = select i1 %c4, i32 -1, i32 0
-  %ndy = select i1 %c5, i32 1, i32 %ndy0
+  %cc2 = icmp eq i32 %c, 2
+  %cc3 = icmp eq i32 %c, 3
+  %cc4 = icmp eq i32 %c, 4
+  %cc5 = icmp eq i32 %c, 5
+  %ndx0 = select i1 %cc2, i32 -1, i32 0
+  %ndx = select i1 %cc3, i32 1, i32 %ndx0
+  %ndy0 = select i1 %cc4, i32 -1, i32 0
+  %ndy = select i1 %cc5, i32 1, i32 %ndy0
   %nbx0 = add i32 %bx, %ndx
   %nby0 = add i32 %by, %ndy
   %nbx1 = call i32 @llvm.smax.i32(i32 %nbx0, i32 0)
@@ -1080,116 +721,269 @@ cblk:
   %nvy = extractelement <4 x float> %nd, i32 1
   br label %cand
 ce:
-  ; c = 6: eA, 7: eB, 8: eW
-  %c6 = icmp eq i32 %c, 6
-  %c7 = icmp eq i32 %c, 7
-  %azf = fcmp ogt float %az, 0xFFF0000000000000
-  %rw = select i1 %azf, float %azr, float 0.0
-  %rb = select i1 %c7, float %tB, float %rw
-  %ra = select i1 %c6, float %tA, float %rb
-  %rho = call float @llvm.maxnum.f32(float %ra, float 0x3E10000000000000)
-  %e1 = call <2 x float> @ev(<4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %cx, float %cy, float %rho)
+  %rho = call float @llvm.maxnum.f32(float %tp0, float 0x3E10000000000000)
+  %e1 = call <2 x float> @ev(<4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %cxx, float %cyy, float %rho)
   %evx = extractelement <2 x float> %e1, i32 0
   %evy = extractelement <2 x float> %e1, i32 1
   br label %cand
 cand:
   %vx = phi float [ %v2xv, %cv2 ], [ %nvx, %cblk ], [ %evx, %ce ]
   %vy = phi float [ %v2yv, %cv2 ], [ %nvy, %cblk ], [ %evy, %ce ]
-  %hx = fmul float %vx, 0.5
-  %hy = fmul float %vy, 0.5
-  %xa = fadd float %X, %hx
-  %ya = fadd float %Y, %hy
-  %xb = fsub float %X, %hx
-  %yb = fsub float %Y, %hy
-  %za_ = call float @qt(<4 x i32> %za, float %xa, float %ya)
-  %zb_ = call float @qt(<4 x i32> %zb, float %xb, float %yb)
-  %ua = fadd float %cx, %hx
-  %va = fadd float %cy, %hy
-  %ub = fsub float %cx, %hx
-  %vb = fsub float %cy, %hy
-  %ca = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float %ua, float %va, <8 x i32> %tp, <4 x i32> %sm, i1 false, i32 0, i32 0)
-  %cb = call <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 15, float %ub, float %vb, <8 x i32> %tc, <4 x i32> %sm, i1 false, i32 0, i32 0)
-  %ec = call float @mean3(<4 x float> %ca, <4 x float> %cb)
-  %la = call float @lz(float %za_)
-  %lb = call float @lz(float %zb_)
-  %dl0 = fsub float %la, %lb
-  %dl = call float @llvm.fabs.f32(float %dl0)
-  %s1 = fcmp ole float %ec, 0x3FA99999A0000000
-  %s2 = fcmp ole float %dl, 0x3FC3333340000000
-  %ss = and i1 %s1, %s2
-  %zc = call float @llvm.minnum.f32(float %la, float %lb)
-  %zr = call float @llvm.minnum.f32(float %za_, float %zb_)
+  %rec = call <4 x float> @crec(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %za, <4 x i32> %zb, <4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %X, float %Y, float %vx, float %vy, <4 x float> %own, i1 %trok)
+  br label %cst
+cst:
+  ; [128 + 6 (8 q + c) + 0..5] = flags, zc, zr, ec, vx, vy
+  %q8 = shl i32 %q, 3
+  %qc8 = add i32 %q8, %c
+  %r6 = mul i32 %qc8, 6
+  %rb = add i32 %r6, 128
+  %rf = extractelement <4 x float> %rec, i32 0
+  %rzc = extractelement <4 x float> %rec, i32 1
+  %rzr = extractelement <4 x float> %rec, i32 2
+  %rec_ = extractelement <4 x float> %rec, i32 3
+  call void @sf(i32 %rb, float %rf)
+  %rb1 = add i32 %rb, 1
+  call void @sf(i32 %rb1, float %rzc)
+  %rb2 = add i32 %rb, 2
+  call void @sf(i32 %rb2, float %rzr)
+  %rb3 = add i32 %rb, 3
+  call void @sf(i32 %rb3, float %rec_)
+  %rb4 = add i32 %rb, 4
+  call void @sf(i32 %rb4, float %vx)
+  %rb5 = add i32 %rb, 5
+  call void @sf(i32 %rb5, float %vy)
+  %cn = add i32 %c, 4
+  %cmore = icmp ult i32 %cn, 8
+  br i1 %cmore, label %cl, label %done
+done:
+  ret i32 1
+}
+
+; ---------------------------------------------------------------- ph3: per quad (lane k = 0): folds, eW, decision
+define internal i32 @ph3(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
+entry:
+  %lx = and i32 %tid, 7
+  %ly = lshr i32 %tid, 3
+  %kx = and i32 %lx, 1
+  %ky = and i32 %ly, 1
+  %kk = or i32 %kx, %ky
+  %k0 = icmp eq i32 %kk, 0
+  br i1 %k0, label %go, label %out
+go:
+  %tp = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 0)
+  %tc = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 32)
+  %sm = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 96)
+  %vf = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 256)
+  %za = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 560)
+  %zb = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 576)
+  %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
+  %m0 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 0, i32 0)
+  %m1 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 16, i32 0)
+  %m2 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 32, i32 0)
+  %m3 = call <4 x float> @llvm.amdgcn.s.buffer.load.v4f32(<4 x i32> %vz, i32 48, i32 0)
+  %rs = extractelement <4 x float> %m3, i32 0
+  %ri = call float @llvm.amdgcn.rcp.f32(float %rs)
+  %qx = lshr i32 %lx, 1
+  %qy = lshr i32 %ly, 1
+  %qy4 = shl i32 %qy, 2
+  %q = add i32 %qy4, %qx
+  %gx8 = shl i32 %gx, 3
+  %gy8 = shl i32 %gy, 3
+  %xq = add i32 %gx8, %lx
+  %yq = add i32 %gy8, %ly
+  %X = uitofp i32 %xq to float
+  %Y = uitofp i32 %yq to float
+  ; warp8z's stat_w > .5 bit of this (top-left) lane
+  %g0 = mul i32 %gy, 240
+  %g = add i32 %g0, %gx
+  %g8 = shl i32 %g, 3
+  %ob1 = add i32 %g8, 4096
+  %w1 = call <2 x i32> @llvm.amdgcn.s.buffer.load.v2i32(<4 x i32> %vz, i32 %ob1, i32 0)
+  %w1l = bitcast <2 x i32> %w1 to i64
+  %tt = zext i32 %tid to i64
+  %w1s = lshr i64 %w1l, %tt
+  %swb = and i64 %w1s, 1
+  %sw = icmp ne i64 %swb, 0
+  ; current layer
+  %q6 = mul i32 %q, 6
+  %zst = call float @lf(i32 %q6)
+  %q61 = add i32 %q6, 1
+  %zmv = call float @lf(i32 %q61)
+  %q62 = add i32 %q6, 2
+  %z42 = call float @lf(i32 %q62)
+  %q63 = add i32 %q6, 3
+  %z43 = call float @lf(i32 %q63)
+  %q64 = add i32 %q6, 4
+  %z44 = call float @lf(i32 %q64)
+  %q65 = add i32 %q6, 5
+  %z45 = call float @lf(i32 %q65)
+  %z4a = call float @llvm.minnum.f32(float %z42, float %z43)
+  %z4b = call float @llvm.minnum.f32(float %z44, float %z45)
+  %z4 = call float @llvm.minnum.f32(float %z4a, float %z4b)
+  %qc = add i32 %q, 96
+  %cf = call float @lf(i32 %qc)
+  %coh = fcmp ogt float %cf, 0.5
+  %qt_ = add i32 %q, 112
+  %tf = call float @lf(i32 %qt_)
+  %trok = fcmp ogt float %tf, 0.5
+  %zm = select i1 %coh, float %zmv, float %z4
+  %zcr = select i1 %sw, float %zst, float %zm
+  %zcur = call float @lz(float %zcr)
+  %q8 = shl i32 %q, 3
+  %q48 = mul i32 %q8, 6
+  %rb0 = add i32 %q48, 128
   ; any-winner fold over the 6 field candidates
-  %core = icmp ult i32 %c, 6
+  br label %al
+al:
+  %ai = phi i32 [ 0, %go ], [ %ain, %al ]
+  %az = phi float [ 0xFFF0000000000000, %go ], [ %azn, %al ]
+  %ae = phi float [ 0x7FF0000000000000, %go ], [ %aen, %al ]
+  %azr = phi float [ 0.0, %go ], [ %azrn, %al ]
+  %ai6 = mul i32 %ai, 6
+  %ab = add i32 %rb0, %ai6
+  %af = call float @lf(i32 %ab)
+  %ab1 = add i32 %ab, 1
+  %azc = call float @lf(i32 %ab1)
+  %ab2 = add i32 %ab, 2
+  %azz = call float @lf(i32 %ab2)
+  %ab3 = add i32 %ab, 3
+  %aec = call float @lf(i32 %ab3)
+  %afi = fptosi float %af to i32
+  %ass0 = and i32 %afi, 1
+  %ass = icmp ne i32 %ass0, 0
   %azp = fadd float %az, 0x3FD3333340000000
   %azm = fsub float %az, 0x3FD3333340000000
-  %t1 = fcmp ogt float %zc, %azp
-  %t2 = fcmp oge float %zc, %azm
-  %t3 = fcmp olt float %ec, %ae
+  %t1 = fcmp ogt float %azc, %azp
+  %t2 = fcmp oge float %azc, %azm
+  %t3 = fcmp olt float %aec, %ae
   %t23 = and i1 %t2, %t3
   %t123 = or i1 %t1, %t23
-  %tss = and i1 %ss, %t123
-  %ttk = and i1 %tss, %core
-  %azn = select i1 %ttk, float %zc, float %az
-  %aen = select i1 %ttk, float %ec, float %ae
-  %azrn = select i1 %ttk, float %zr, float %azr
-  ; static test
-  %rz = call float @llvm.maxnum.f32(float %zr, float 0x3E10000000000000)
-  %e2 = call <2 x float> @ev(<4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %cx, float %cy, float %rz)
-  %e2x = extractelement <2 x float> %e2, i32 0
-  %e2y = extractelement <2 x float> %e2, i32 1
-  %sdx = fsub float %vx, %e2x
-  %sdy = fsub float %vy, %e2y
-  %sn1 = call float @nrm(float %sdx, float %sdy)
-  %sn2 = call float @nrm(float %e2x, float %e2y)
-  %sl0 = fmul float %sn2, 0x3FB47AE140000000
-  %sl = fadd float %sl0, 1.5
-  %stv = fcmp ole float %sn1, %sl
-  ; own (tracked dynamic object, D3)
-  %q1x = fsub float %vx, %ox
-  %q1y = fsub float %vy, %oy
-  %q1ax = call float @llvm.fabs.f32(float %q1x)
-  %q1ay = call float @llvm.fabs.f32(float %q1y)
-  %q1 = fadd float %q1ax, %q1ay
-  %q2x = fsub float %vx, %osx
-  %q2y = fsub float %vy, %osy
-  %q2ax = call float @llvm.fabs.f32(float %q2x)
-  %q2ay = call float @llvm.fabs.f32(float %q2y)
-  %q2 = fadd float %q2ax, %q2ay
-  %own1 = fcmp ole float %q1, 0x3F847AE140000000
-  %own2 = fcmp ole float %q2, 0x3F847AE140000000
-  %own = or i1 %own1, %own2
-  %dyn = and i1 %own, %trok
-  %sd = or i1 %stv, %dyn
-  %el = and i1 %ss, %sd
+  %ttk = and i1 %ass, %t123
+  %azn = select i1 %ttk, float %azc, float %az
+  %aen = select i1 %ttk, float %aec, float %ae
+  %azrn = select i1 %ttk, float %azz, float %azr
+  %ain = add i32 %ai, 1
+  %amore = icmp ult i32 %ain, 6
+  br i1 %amore, label %al, label %ew
+ew:
+  ; eW: the static vector of the any-winner's depth (2^-30 if none), its record
+  %azf = fcmp ogt float %azn, 0xFFF0000000000000
+  %rw = select i1 %azf, float %azrn, float 0.0
+  %rho = call float @llvm.maxnum.f32(float %rw, float 0x3E10000000000000)
+  %cx = fadd float %X, 0.5
+  %cy = fadd float %Y, 0.5
+  %e1 = call <2 x float> @ev(<4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %cx, float %cy, float %rho)
+  %wvx = extractelement <2 x float> %e1, i32 0
+  %wvy = extractelement <2 x float> %e1, i32 1
+  %own = call <4 x float> @ownb(<4 x i32> %vf, i32 %gx, i32 %gy)
+  %wrec = call <4 x float> @crec(<8 x i32> %tp, <8 x i32> %tc, <4 x i32> %sm, <4 x i32> %za, <4 x i32> %zb, <4 x float> %m0, <4 x float> %m1, <4 x float> %m2, float %ri, float %X, float %Y, float %wvx, float %wvy, <4 x float> %own, i1 %trok)
+  br label %bl
+bl:
+  ; best fold over c = 0..7 (records) then 8 = eW
+  %bi = phi i32 [ 0, %ew ], [ %bin, %bl ]
+  %bz = phi float [ 0xFFF0000000000000, %ew ], [ %bzn, %bl ]
+  %be = phi float [ 0x7FF0000000000000, %ew ], [ %ben, %bl ]
+  %bvx = phi float [ 0.0, %ew ], [ %bvxn, %bl ]
+  %bvy = phi float [ 0.0, %ew ], [ %bvyn, %bl ]
+  %isw = icmp eq i32 %bi, 8
+  %bi6 = mul i32 %bi, 6
+  %bb = add i32 %rb0, %bi6
+  %bf0 = call float @lf(i32 %bb)
+  %bb1 = add i32 %bb, 1
+  %bzc0 = call float @lf(i32 %bb1)
+  %bb3 = add i32 %bb, 3
+  %bec0 = call float @lf(i32 %bb3)
+  %bb4 = add i32 %bb, 4
+  %bcx0 = call float @lf(i32 %bb4)
+  %bb5 = add i32 %bb, 5
+  %bcy0 = call float @lf(i32 %bb5)
+  %wf = extractelement <4 x float> %wrec, i32 0
+  %wzc = extractelement <4 x float> %wrec, i32 1
+  %wec = extractelement <4 x float> %wrec, i32 3
+  %bf = select i1 %isw, float %wf, float %bf0
+  %bzc = select i1 %isw, float %wzc, float %bzc0
+  %bec = select i1 %isw, float %wec, float %bec0
+  %bcx = select i1 %isw, float %wvx, float %bcx0
+  %bcy = select i1 %isw, float %wvy, float %bcy0
+  %bfi = fptosi float %bf to i32
+  %bel0 = and i32 %bfi, 2
+  %bel = icmp ne i32 %bel0, 0
   %bzp = fadd float %bz, 0x3FD3333340000000
   %bzm = fsub float %bz, 0x3FD3333340000000
-  %k1 = fcmp ogt float %zc, %bzp
-  %k2 = fcmp oge float %zc, %bzm
-  %k3 = fcmp olt float %ec, %be
+  %k1 = fcmp ogt float %bzc, %bzp
+  %k2 = fcmp oge float %bzc, %bzm
+  %k3 = fcmp olt float %bec, %be
   %k23 = and i1 %k2, %k3
   %k123 = or i1 %k1, %k23
-  %take = and i1 %el, %k123
-  %bzn = select i1 %take, float %zc, float %bz
-  %ben = select i1 %take, float %ec, float %be
-  %bvxn = select i1 %take, float %vx, float %bvx
-  %bvyn = select i1 %take, float %vy, float %bvy
-  br label %cnext
-cnext:
-  %cn = add i32 %c, 1
-  %cm = icmp ult i32 %cn, 9
-  br i1 %cm, label %cl, label %px
-px:
+  %take = and i1 %bel, %k123
+  %bzn = select i1 %take, float %bzc, float %bz
+  %ben = select i1 %take, float %bec, float %be
+  %bvxn = select i1 %take, float %bcx, float %bvx
+  %bvyn = select i1 %take, float %bcy, float %bvy
+  %bin = add i32 %bi, 1
+  %bmore = icmp ult i32 %bin, 9
+  br i1 %bmore, label %bl, label %dec_
+dec_:
   %zcp = fadd float %zcur, 0x3FD3333340000000
   %nearer = fcmp ogt float %bzn, %zcp
+  %nf = select i1 %nearer, float 1.0, float 0.0
+  %q3 = mul i32 %q, 3
+  %ro = add i32 %q3, 896
+  call void @sf(i32 %ro, float %nf)
+  %ro1 = add i32 %ro, 1
+  call void @sf(i32 %ro1, float %bvxn)
+  %ro2 = add i32 %ro, 2
+  call void @sf(i32 %ro2, float %bvyn)
+  br label %out
+out:
+  ret i32 1
+}
+
+; ---------------------------------------------------------------- ph4: the lane's px
+define internal i32 @ph4(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid) alwaysinline {
+entry:
+  %lx = and i32 %tid, 7
+  %ly = lshr i32 %tid, 3
+  %qx = lshr i32 %lx, 1
+  %qy = lshr i32 %ly, 1
+  %qy4 = shl i32 %qy, 2
+  %q = add i32 %qy4, %qx
+  %q3 = mul i32 %q, 3
+  %ro = add i32 %q3, 896
+  %nf = call float @lf(i32 %ro)
+  %nearer = fcmp ogt float %nf, 0.5
+  br i1 %nearer, label %go, label %done
+go:
+  %tp = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 0)
+  %tc = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 32)
+  %to = call <8 x i32> @tsh(ptr addrspace(4) %tbl, i64 64)
+  %sm = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 96)
+  %vz = call <4 x i32> @vsh(ptr addrspace(4) %tbl, i64 592)
+  %ro1 = add i32 %ro, 1
+  %bvx = call float @lf(i32 %ro1)
+  %ro2 = add i32 %ro, 2
+  %bvy = call float @lf(i32 %ro2)
+  ; warp8z's cut | hud | marker bit of this lane
+  %g0 = mul i32 %gy, 240
+  %g = add i32 %g0, %gx
+  %g8 = shl i32 %g, 3
+  %ob2 = add i32 %g8, 266240
+  %w2 = call <2 x i32> @llvm.amdgcn.s.buffer.load.v2i32(<4 x i32> %vz, i32 %ob2, i32 0)
+  %w2l = bitcast <2 x i32> %w2 to i64
+  %tt = zext i32 %tid to i64
+  %w2s = lshr i64 %w2l, %tt
+  %kpb = and i64 %w2s, 1
+  %keep = icmp ne i64 %kpb, 0
+  %gx8 = shl i32 %gx, 3
+  %gy8 = shl i32 %gy, 3
   %x = add i32 %gx8, %lx
   %y = add i32 %gy8, %ly
   %xf = uitofp i32 %x to float
   %yf = uitofp i32 %y to float
   %pu = fadd float %xf, 0.5
   %pv = fadd float %yf, 0.5
-  %phx = fmul float %bvxn, 0.5
-  %phy = fmul float %bvyn, 0.5
+  %phx = fmul float %bvx, 0.5
+  %phy = fmul float %bvy, 0.5
   %pua = fadd float %pu, %phx
   %pva = fadd float %pv, %phy
   %pub = fsub float %pu, %phx
@@ -1202,8 +996,7 @@ px:
   %mk = call float @mean3(<4 x float> %o, <4 x float> %colw)
   %far = fcmp ogt float %mk, 0x3FA47AE140000000
   %nkeep = xor i1 %keep, true
-  %ov0 = and i1 %nearer, %far
-  %ov = and i1 %ov0, %nkeep
+  %ov = and i1 %far, %nkeep
   br i1 %ov, label %st, label %done
 st:
   %oa = extractelement <4 x float> %o, i32 3
@@ -1211,7 +1004,7 @@ st:
   call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %x, i32 %y, <8 x i32> %to, i32 0, i32 0)
   br label %done
 done:
-  ret void
+  ret i32 1
 }
 
 ; ((|a0 - b0| + |a1 - b1|) + |a2 - b2|) * (1/3)
@@ -1231,25 +1024,16 @@ define internal float @mean3(<4 x float> %a, <4 x float> %b) alwaysinline {
 
 define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
-  %r = call i32 @ph0(ptr addrspace(4) %tbl)
+  ; first: the tile's gate byte (one scalar load); a closed group returns here
+  %r = call i32 @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy)
   %run = icmp ne i32 %r, 0
   br i1 %run, label %go, label %out
 go:
-  call void @ph1(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %a = call i32 @ph2(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
   call void @bar()
-  call void @ph2(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %b = call i32 @ph3(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
   call void @bar()
-  call void @ph3(i32 %tid)
-  call void @bar()
-  call void @ph4(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
-  call void @bar()
-  call void @ph5(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
-  call void @bar()
-  %g = call i32 @ph6()
-  %gb = icmp ne i32 %g, 0
-  br i1 %gb, label %rule, label %out
-rule:
-  call void @ph7(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
+  %c = call i32 @ph4(ptr addrspace(4) %tbl, i32 %gx, i32 %gy, i32 %tid)
   br label %out
 out:
   ret void
@@ -1259,5 +1043,3 @@ attributes #0 = { "amdgpu-flat-work-group-size"="64,64" "denormal-fp-math-f32"="
 !0 = !{}
 !1 = distinct !{!1, !2}
 !2 = !{!"llvm.loop.unroll.disable"}
-!3 = distinct !{!3, !2}
-!4 = distinct !{!4, !2}
