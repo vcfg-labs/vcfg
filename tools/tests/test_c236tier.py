@@ -186,6 +186,14 @@ static const uint32_t gd8_code[GD8_NWORDS] = { 0x7EA8700Fu, 0xBF810000u };
 #define PK8_RSRC2 0xA1E2u
 #define PK8_NWORDS 2304
 static const uint32_t pk8_code[PK8_NWORDS] = { 0x7EA87010u, 0xBF810000u };
+#define ZS8_RSRC1 0xA211u
+#define ZS8_RSRC2 0xA212u
+#define ZS8_NWORDS 256
+#define ZM8_RSRC1 0xA221u
+#define ZM8_RSRC2 0xA222u
+#define ZM8_NWORDS 128
+static const uint32_t zs8_code[ZS8_NWORDS] = { 0x7EA87013u, 0xBF810000u };
+static const uint32_t zm8_code[ZM8_NWORDS] = { 0x7EA87014u, 0xBF810000u };
 static const uint32_t tr8_code[TR8_NWORDS] = { 0x7EA87001u, 0xBF810000u };
 static const uint32_t warp8t_code[WARP8T_NWORDS] = { 0x7EA87002u, 0xBF810000u };
 static const uint32_t ext8_code[EXT8_NWORDS] = { 0x7EA87003u, 0xBF810000u };
@@ -1167,7 +1175,7 @@ def static_checks() -> None:
     arrs = {m.group(1): m.group(0) for m in re.finditer(r"#define (\w+?)_RSRC1[^\n]*\n#define \w+_RSRC2[^\n]*\n#define \w+_NWORDS[^\n]*\n"
                                                          r"static const uint32_t \w+_code\[\d+\] = \{.*?\};", shd, re.S)}
     assert set(arrs) >= {"TR8", "WARP8T"}, "shaders.h: tr8 / warp8t"
-    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8")}
+    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8", "ZS8", "ZM8")}
     assert hashlib.sha256("".join(base[k] for k in sorted(base)).encode()).hexdigest() == SHADERS_43B78D6_SHA, \
         "a classic shader array changed"
     gi = fn_text(MAIN_C, "static void gpu_init(")

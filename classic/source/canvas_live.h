@@ -2920,6 +2920,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     /* the 2.36 tier: a frame without game vectors (no target, no cam_mv / egomo frame, no shadow check), no c2, and the
        budget governor on its top tier (cv_gov_cheaper: below it the own-flow CHEAP tier) */
     int c236 = 0, c236_cold = 0, c236_rep = 0, c236_fresh = 0, c236_exc = 0, c236_ladder = 0, c236_shx = 0;
+    uint32_t c236_zd = 0u;
     uint32_t c236_par = 0u;
     {
         uint32_t vec = 0u, c2 = 0u;
@@ -2966,6 +2967,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_DEPTH_FG
             /* depth_near runs after retain_b (review canvas_live.h:2896: the plausibility check goes on); depth_mbs not */
             if (zread && cv_c236_depth_pass() >= CV_COUNT) { cv_zn_read--; zread = 0u; zf[0] = 0u; }
+            c236_zd = zread ? 1u + (zuse ? 1u : 0u) : 0u;   /* ZCAM: B's depth this frame (1), A's too (2: the frame before read it) */
             cv_zn_used -= zuse; zuse = 0u; zf[1] = 0u;
 #endif
         }
@@ -3243,8 +3245,21 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_C236
     if (c236) {   /* the 2.36 passes (their own table and code in g_gpu), then retain_b on the canvas table */
         int32_t wst = 0;
+        cv_c236_zc_t zc = { (uint32_t *)(page + CV_EGO_TAB), 0u, 0u, 0u, 0u };
+#if CV_DEPTH_FG
+        zc.mode = c236_zd ? __atomic_load_n(&cv_c236_zc, __ATOMIC_ACQUIRE) : 0u;
+        if (zc.mode) {   /* ZCAM: depth_near of B first (the canvas table is current), so the camera fit and zc8 see it */
+            uint32_t zp = cv_c236_depth_pass();
+            zc.depth = c236_zd;
+            zc.zb = cv_addr(zslot);
+            zc.za = cv_addr(zslot == CV_DEPTH_B_OFFSET ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET);
+            SET_PASS(cv_pass[zp].offset, cv_pass[zp].r1, cv_pass[zp].r2);
+            *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[zp].gx; *p++ = cv_pass[zp].gy; *p++ = 1; *p++ = 1;
+            PASS_BARRIER();
+        }
+#endif
         uint32_t *q = cv_c236_emit(p, ts, B, history, mid, pitch, tile, dfmt, slot, seq, handle, mid_index, c236_cold,
-                                   c236_rep, c236_fresh, &c236_par, &wst);
+                                   c236_rep, c236_fresh, &c236_par, &wst, &zc);
         if (!q) {
             lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)wst);
             __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
@@ -3260,7 +3275,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_RETAIN_PASS].gx; *p++ = cv_pass[CV_RETAIN_PASS].gy; *p++ = 1; *p++ = 1;
         PASS_BARRIER();
 #if CV_DEPTH_FG
-        if (zread) {   /* the game's depth into depth B for the plausibility check in canvas_harvest (and A of the next frame) */
+        if (zread && !zc.mode) {   /* the game's depth into depth B for the plausibility check in canvas_harvest (and A of the next frame) */
             uint32_t zp = cv_c236_depth_pass();
             SET_PASS(cv_pass[zp].offset, cv_pass[zp].r1, cv_pass[zp].r2);
             *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[zp].gx; *p++ = cv_pass[zp].gy; *p++ = 1; *p++ = 1;

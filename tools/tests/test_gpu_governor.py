@@ -64,12 +64,13 @@ static void *alloc_flex_gpu(size_t bytes, size_t align) { (void)bytes; (void)ali
 #define EGOMO_BM_RSRC1  0x3201u
 #define EGOMO_BM_RSRC2  0x3202u
 #define EGOMO_SOLVE_RSRC1 0x3301u
+#define EGOMO_SOLVE_NWORDS 6144   /* c236tier.h copies it into the tier's work (ZCAM) */
 #define EGOMO_SOLVE_RSRC2 0x3302u
 #define EGOMO_VEC_RSRC1 0x3401u
 #define EGOMO_VEC_RSRC2 0x3402u
 #define EGOMO_REF_RSRC1 0x3501u
 #define EGOMO_REF_RSRC2 0x3502u
-static const uint32_t egomo_pyr_code[4] = { 1 }, egomo_bm_code[4] = { 2 }, egomo_solve_code[4] = { 3 },
+static const uint32_t egomo_pyr_code[4] = { 1 }, egomo_bm_code[4] = { 2 }, egomo_solve_code[EGOMO_SOLVE_NWORDS] = { 3 },
                       egomo_vec_code[4] = { 4 }, egomo_ref_code[4] = { 5 };
 static uint32_t g_xcam_off = 0;
 int gv_cam_mv_on(void) { return 0; }
