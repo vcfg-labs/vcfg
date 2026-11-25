@@ -125,6 +125,10 @@
 #define CV_C236_ZPOSE (CV_C236_A3 + 0x10000u)    /* ego_pose_t + egomo_solve's scratch (0x2800 bytes) */
 #define CV_C236_ZCM (CV_C236_A3 + 0x13000u)      /* zm8's model: 16 floats {H[9], t[3], rs, inl, ok, 0} */
 #define CV_C236_ZC_FILE "/data/bb_probe/zcam"
+/* TBLEND, live /data/bb_probe/tblend "<mode> [px]": 1 = a frame after a pair whose field disagrees with the field
+   before it by more than px (median |F - F prev| over the 120 x 68 blocks, full-res px; default 17) is the 50/50
+   blend of the two frames (warp8t flags bit 3) instead of the warp; 2 = every frame (reference); 0 / no file = off */
+#define CV_C236_TB_FILE "/data/bb_probe/tblend"
 #define CV_C236_EP 0x1D0000u     /* ORDGPU: F(g, b) 120x68 float2 at (2g + b) x 65280, C(g, b) float at 261120 + ... */
 #define CV_C236_EP_BYTES 391680u
 #define CV_C236_ORD 0x230000u    /* bins 10 x 8160 i32 at 0, cell bytes 2 x 8160 at 0x50000, order map float4 at 0x54000,
@@ -209,6 +213,9 @@ static uint64_t cv_c236_zc_ticks[CV_C236_ZN];
 static float cv_c236_zc_inl;
 static uint64_t cv_c236_zc_tsum;      /* zg8's open tiles: sum, max, frames over zc8's cap of 2048 (rule silent) */
 static uint32_t cv_c236_zc_tmax, cv_c236_zc_tcap;
+static volatile uint32_t cv_c236_tb, cv_c236_tb_thr = 17u;
+static uint32_t cv_c236_tb_logged = 0xFFFFFFFFu, cv_c236_tb_on, cv_c236_tb_n, cv_c236_tb_blend, cv_c236_tb_max, cv_c236_tb_sent;
+static uint64_t cv_c236_tb_fc, cv_c236_tb_fp, cv_c236_tb_sum;   /* the last tier frame's F cur / F prev (0: no valid pair) */
 static uint32_t cv_c236_zc_okprev;   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 /* dev builds: the samples + model of the frame logged every 20 s, copied on the submit path and written by the io
@@ -296,6 +303,25 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
            on == 2u ? "ext8 + xc8 (layer order re-selection) + tr8 + warp8t" :
            on ? "tr8 + warp8t (endpoint transport x layer prior)" : "the old 2.36 warp8 (es < 0.006, w_fgk veto)");
         cv_c236_tr_logged = on;
+    }
+    /* TBLEND */
+    {
+        char b[24] = {0};
+        FILE *g = fopen(CV_C236_TB_FILE, "r");
+        if (g) { if (!fgets(b, sizeof(b), g)) b[0] = 0; fclose(g); }
+        const char *q = b;
+        while (*q == ' ' || *q == '\t') q++;
+        uint32_t m = *q == '1' ? 1u : *q == '2' ? 2u : 0u, th = 0u;
+        if (*q) q++;
+        while (*q == ' ' || *q == '\t') q++;
+        for (; *q >= '0' && *q <= '9'; q++) th = th * 10u + (uint32_t)(*q - '0');
+        if (th < 2u || th > 200u) th = 17u;
+        __atomic_store_n(&cv_c236_tb_thr, th, __ATOMIC_RELEASE);
+        __atomic_store_n(&cv_c236_tb, m, __ATOMIC_RELEASE);
+        if (m != cv_c236_tb_logged) {
+            lg("C236: tblend %s (" CV_C236_TB_FILE "), threshold %u px\n", m == 2u ? "every frame" : m ? "after an unmatchable pair" : "off", th);
+            cv_c236_tb_logged = m;
+        }
     }
     /* ZCAM */
     char z[24] = {0};
@@ -498,7 +524,14 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
        +0x1A0 V#PM; written in every mode (bit 2 clear outside "own": warp8t ignores the map) */
     int pm_on = trp == 3u;
     uint32_t pm_prev = pm_on && warm && cv_c236_pm_seq == seq;   /* cv_c236_pm_seq = the last pm8 frame's seq + 1 */
-    tb[100] = pm_prev | (r << 1) | ((uint32_t)pm_on << 2);
+    uint32_t tbm = trp ? __atomic_load_n(&cv_c236_tb, __ATOMIC_ACQUIRE) : 0u;
+    uint32_t tbl_on = tbm == 2u || (tbm == 1u && cv_c236_tb_on);
+    tb[100] = pm_prev | (r << 1) | ((uint32_t)pm_on << 2) | (tbl_on << 3);
+    cv_c236_tb_sent = tbl_on;
+    /* the CPU addresses of this pair's F cur / F prev (V# dword 0 + the low byte of dword 1) for the harvest */
+    cv_c236_tb_fc = tbm && warm ? (uint64_t)tb[64] | ((uint64_t)(tb[65] & 0xFFu) << 32) : 0u;
+    cv_c236_tb_fp = tbm && warm ? (uint64_t)tb[68] | ((uint64_t)(tb[69] & 0xFFu) << 32) : 0u;
+    if (!tbm || !warm) cv_c236_tb_on = 0u;
     make_v(tb + 104, wk + CV_C236_PM, 480u * 270u);
     cv_c236_pm_seq = pm_on ? seq + 1u : 0u;
     /* ORDGPU ("ordA" only): +0x260 / +0x280 T#L3 of the two slots, +0x2A0 V#L3, +0x2B0 V#EP, +0x2C0 flags (bit 0 the
@@ -729,6 +762,25 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         }
         cv_c236_ord_n++;
     }
+    if (cv_c236_tb_fc && cv_c236_tb_fp) {   /* TBLEND: median |F - F prev| of the harvested pair (1 px bins, 0..127) */
+        const volatile float *fc = (const volatile float *)(uintptr_t)cv_c236_tb_fc;
+        const volatile float *fp = (const volatile float *)(uintptr_t)cv_c236_tb_fp;
+        cv_np_fresh(fc, 8160u * 8u); cv_np_fresh(fp, 8160u * 8u);
+        uint16_t hist[128];
+        memset(hist, 0, sizeof(hist));
+        for (uint32_t i = 0; i < 8160u; ++i) {
+            float dx = fc[i * 2u] - fp[i * 2u], dy = fc[i * 2u + 1u] - fp[i * 2u + 1u];
+            float d2 = dx * dx + dy * dy;
+            uint32_t b = 0u;
+            if (d2 == d2) b = d2 < 16129.f ? (uint32_t)__builtin_sqrtf(d2) : 127u;
+            hist[b]++;
+        }
+        uint32_t acc = 0u, med = 0u;
+        for (; med < 127u; ++med) { acc += hist[med]; if (acc > 4080u) break; }
+        cv_c236_tb_on = med >= __atomic_load_n(&cv_c236_tb_thr, __ATOMIC_ACQUIRE);
+        cv_c236_tb_n++; cv_c236_tb_sum += med; if (med > cv_c236_tb_max) cv_c236_tb_max = med;
+        if (cv_c236_tb_sent) cv_c236_tb_blend++;
+    }
     if (cv_c236_zcp && cv_c236_work) {   /* ZCAM: its stamps and the model zm8 wrote for this frame */
         for (uint32_t j = 1; j < 4u; ++j) {
             uint64_t a = t[CV_C236_ZST + j - 1u], b = t[CV_C236_ZST + j];
@@ -776,6 +828,11 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
            so * o[7], so * o[8], so * o[9], so * o[10], so * o[11], so * o[12], so * o[13], tot, cv_c236_ord_n);
         memset(cv_c236_ord_ticks, 0, sizeof(cv_c236_ord_ticks));
         cv_c236_ord_n = 0u;
+    }
+    if (cv_c236_tb_n) {
+        lg("C236 tblend: field change median avg %u max %u px over %u pairs, blended frames %u\n",
+           (unsigned)(cv_c236_tb_sum / cv_c236_tb_n), cv_c236_tb_max, cv_c236_tb_n, cv_c236_tb_blend);
+        cv_c236_tb_n = cv_c236_tb_blend = cv_c236_tb_max = 0u; cv_c236_tb_sum = 0u;
     }
     if (cv_c236_zc_n && cv_c236_work) {
         double sz = 1.0 / ((double)cv_rate * cv_c236_zc_n);

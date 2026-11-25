@@ -756,8 +756,15 @@ define internal float @ws_tr(<4 x i32> %vw, i32 %x, i32 %y, float %inv_sx, float
 }
 
 ; c236fix phase 6 (c236tr "own"): the stationarity map of pm8 (one byte per 4x4 cell at +0x1A0, bit 2 = PERS) forces
-; the static average: 1.0 where PERS is set, else 0; only when flags (+0x190) bit 2 is set (uniform), no load otherwise
+; the static average: 1.0 where PERS is set, else 0; only when flags (+0x190) bit 2 is set (uniform), no load otherwise.
+; TBLEND (flags bit 3, uniform): the whole frame is the static average (the 50/50 blend of the two frames): the CPU
+; sets it on a frame after an unmatchable fast turn (median |F - F prev| over the threshold), where the field is noise
+; and the warp tears the picture into blocks
 define internal float @ws_pers(<4 x i32> %vpm, i32 %fl, i32 %x, i32 %y) alwaysinline {
+entry0:
+  %bl0 = and i32 %fl, 8
+  %bl = icmp ne i32 %bl0, 0
+  br i1 %bl, label %done, label %entry
 entry:
   %on0 = and i32 %fl, 4
   %on = icmp ne i32 %on0, 0
@@ -773,7 +780,7 @@ rd:
   %pf = select i1 %p, float 1.0, float 0.0
   br label %done
 done:
-  %r = phi float [ 0.0, %entry ], [ %pf, %rd ]
+  %r = phi float [ 1.0, %entry0 ], [ 0.0, %entry ], [ %pf, %rd ]
   ret float %r
 }
 
