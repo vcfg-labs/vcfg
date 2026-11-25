@@ -304,6 +304,11 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
            on ? "tr8 + warp8t (endpoint transport x layer prior)" : "the old 2.36 warp8 (es < 0.006, w_fgk veto)");
         cv_c236_tr_logged = on;
     }
+    {   /* the governor pin (canvas_live.h cv_gov_pin) */
+        FILE *g = fopen("/data/bb_probe/govpin", "r");
+        if (g) fclose(g);
+        __atomic_store_n(&cv_gov_pin, g ? 1u : 0u, __ATOMIC_RELEASE);
+    }
     /* TBLEND */
     {
         char b[24] = {0};

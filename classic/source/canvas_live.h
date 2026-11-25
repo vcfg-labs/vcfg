@@ -705,8 +705,24 @@ static void cv_gov_c236_track(uint32_t t0)
     if (cv_gov_tier < CV_GOV_CHEAP) cv_gov_c236_dear = 0u;
     else if (cv_gov_tier == CV_GOV_CHEAP && t0 != CV_GOV_CHEAP) cv_gov_c236_dear = 1u;
 }
+/* test switch, live /data/bb_probe/govpin (any content; read by cv_c236_tr_io): the governor is held on tier 0 (FULL:
+   the 2.36 tier on a title without game vectors) whatever the frame times say - to see the tier without its steps to
+   CHEAP. Late frames are then not answered. No file = the governor as it is. */
+static volatile uint32_t cv_gov_pin;
+static uint32_t cv_gov_pin_was;
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
 {
+    if (__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) {
+        if (!cv_gov_pin_was || cv_gov_tier != CV_GOV_FULL) {
+            cv_gov_reset(); cv_gov_pin_was = 1u;
+            lg("CANVAS: budget governor: pinned on tier 0 (/data/bb_probe/govpin): no measurements, no steps\n");
+        }
+        return;
+    }
+    if (cv_gov_pin_was) {
+        cv_gov_pin_was = 0u; cv_gov_reset();
+        lg("CANVAS: budget governor: pin removed, starting again from tier 0\n");
+    }
     if (dt_us < 4000u || dt_us > 100000u) return;
     cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us;
     cv_gov_pos = (cv_gov_pos + 1u) % CV_GOV_WIN;
