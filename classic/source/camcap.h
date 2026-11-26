@@ -39,6 +39,7 @@ static struct {
     int      ck_have, ck1_have, zrev;
     uint32_t ck_n, pass_n, fail_n, still_n;
     int      ck_trusted;             // R3: the check ran on a trusted camera (else 'untrusted')
+    int      ck_new;                 // R7: the 20 s line printed: the next check opens a new window
     double   ck_near, ck_fx;         // R3: the target near used (0 = the matrix's own) and the matrix's fx
     uint64_t ck_t;
 } CC;
@@ -128,16 +129,20 @@ static double camcap_target_near(const cam_vp_t *cur, int zrev)
 
 // submit thread, gv_frame_end(T) (before camfol_frame_end): the canvas frame of the pair (T-1, T) was built just
 // before (camfollow.h: the canvas asks at its build of frame T, before gv_frame_end(T)); capture M_T now
+static volatile uint32_t g_cvdrive_frame = 0;   // R7: camvec captured this gv frame at the canvas build
+static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok);
 static void camcap_frame_end(void)
 {
     uint32_t seq = ++CC.seq;
     if (!g_cfm || !camfol_on()) return;
+    if (g_cvdrive_frame && g_cvdrive_frame == R.frames) return;   // R7: the build captured already (canvas seq space)
     CC.frames++;
-    cam_vp_t old = CF.vp;
-    int old_ok = CF.ok && CF.seq + 1u == seq;
-    float h[16];
-    int tab = gv_cam_mv_capture(seq, h);   // walks this frame's list, copies the CB, keeps CF.vp / CF.seq
-    if (!(CF.ok && CF.seq == seq)) return;
+    cam_vp_t old;
+    int old_ok = 0;
+    int got = camcap_capture(seq, &old, &old_ok);   // R7: the cheap path, else the walk (copies the CB, keeps CF.vp / CF.seq)
+    int tab = 0;
+    if (got && old_ok) { cam_hom_t hh; tab = cam_homography(&old, &CF.vp, &hh) == CAM_HOM_OK; }
+    if (!(got && CF.ok && CF.seq == seq)) return;
     CC.caps++;
     {   // R5: keep the matrix by gv frame for the offset evaluation (the candidate as gv_cam_mv_capture picks it)
         gvcam_plan_t pl;
@@ -181,18 +186,23 @@ void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float ce
     CC.ck_trusted = GCAM.trusted_any;
     CC.ck_near = nt;
     CC.ck_fx = ha ? CC.cur[0].fx : 0.0;
+    // R7: keep the most-moving check of the window (the 20 s line used to fall on a still camera)
+    int keep = CC.ck_new || !CC.ck_have || (ha && a.status == CAM_HOM_OK && a.med_cam_far > CC.ck.med_cam_far);
+    if (!keep) { CC.ck_n++; goto vote; }
     __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
+    CC.ck_new = 0;
     CC.ck_have = ha; CC.ck1_have = hb; CC.zrev = zrev;
     if (ha) CC.ck = a;
     if (hb) CC.ck1 = b;
     CC.ck_n++;
     CC.ck_t = sceKernelGetProcessTime();
+    __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
+vote:
     if (ha && GCAM.trusted_any && a.status == CAM_HOM_OK && a.n_far >= CAMCAP_MIN_FAR) {   // R3: untrusted checks do not vote
         if (a.med_cam_far < CAMCAP_MOVE_PX && a.med_zero_far < CAMCAP_MOVE_PX) CC.still_n++;
         else if (a.med_far <= CAMCAP_PASS_PX && a.in2_far >= 0.5f) CC.pass_n++;
         else CC.fail_n++;
     }
-    __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
     // the vote for SEARCH -> LOCKED (cam_confirmed_holding reads g_cammv_conf): the check stands in for the canvas's
     int conf = CC.pass_n >= 2u && CC.pass_n >= 2u * CC.fail_n;
     if (conf != __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE)) gv_cam_mv_confirm(conf);
@@ -209,6 +219,92 @@ static const char *camcap_state(void)
     if (!GCAM.scans_seen) return "searching: no game scan yet";
     if (!GCAM.ncand) return "searching: no camera CB offered";
     return "searching";
+}
+
+// R7: the follow's cheap path. The camera buffer of CUSA08519 alternates between two addresses (a double buffer), so
+// the binding's base never repeats 3 times, gvcam's plan keeps need_watch = 1 (gvcam.h:533) and gv_cam_mv_capture walks
+// the frame's command buffers on every capture (camfollow.h:168). Once the walk saw the same two addresses alternate
+// twice, the other address of the pair is read directly (64 B at the known offset), verified by content: a sane
+// ViewProj (cam_extract_vp_at), the known fx +-2 % and Z mode, not the bytes of two frames ago (a stale slot) unless the
+// camera is still, rotation from the last matrix < 10 deg. A miss, or every 60th capture, walks as before.
+static struct {
+    uint64_t va[2];                  // the pair, va[0] != va[1]
+    uint64_t last;                   // the address of the last capture
+    uint32_t alt_seen;               // walks in a row that alternated within the pair
+    uint32_t hits, walks, misses, since_walk;
+    uint32_t prev2[16];              // the matrix bytes of two captures ago
+    int      have_prev2;
+} CQ;
+
+static void camcap_cheap_learn(uint64_t va)
+{
+    if (va == CQ.va[0] || va == CQ.va[1]) {
+        if (va != CQ.last && CQ.last) CQ.alt_seen++; else CQ.alt_seen = 0;
+    } else {
+        CQ.va[1] = CQ.va[0]; CQ.va[0] = va; CQ.alt_seen = 0;
+    }
+    CQ.last = va;
+}
+
+// the cheap capture for seq: 1 = CF.vp / CF.seq / CF.ok of seq set from the other address of the pair, no walk
+static int camcap_cheap(uint32_t seq)
+{
+    if (CQ.alt_seen < 2u || !CQ.va[0] || !CQ.va[1] || !CF.ok || CF.seq + 1u != seq || ++CQ.since_walk >= 60u) return 0;
+    uint64_t va = CQ.last == CQ.va[0] ? CQ.va[1] : CQ.va[0];
+    uint64_t a = va + (uint64_t)CF.last_od * 4ull;
+    if ((CF.last_layout & CAM_LAYOUT_SPLIT) || !mem_ok((uintptr_t)a, 64u, CF_CPU_NEED)) { CQ.misses++; return 0; }
+    uint32_t w[16];
+    memcpy(w, (const void *)(uintptr_t)a, 64u);
+    cam_vp_t v;
+    if (!cam_extract_vp_at(w, 16u, 0u, CF.last_layout, &v) || v.zmode != CF.vp.zmode || v.cam_rel ||
+        v.fx < 0.98 * CF.vp.fx || v.fx > 1.02 * CF.vp.fx) { CQ.misses++; return 0; }
+    int still = !memcmp(w, CF.last_words, 64u);
+    if (!still && CQ.have_prev2 && !memcmp(w, CQ.prev2, 64u)) { CQ.misses++; return 0; }   // the slot still holds T-2
+    cam_hom_t hh;
+    if (cam_homography(&CF.vp, &v, &hh) == CAM_HOM_CUT || hh.ang_deg > 10.0) { CQ.misses++; return 0; }
+    memcpy(CQ.prev2, CF.last_words, 64u); CQ.have_prev2 = 1;
+    memcpy(CF.last_words, w, 64u);
+    CF.vp = v; CF.seq = seq; CF.ok = 1; CF.frames++; CF.used++;
+    CQ.last = va;
+    CQ.hits++;
+    return 1;
+}
+
+// one capture for seq (the follow's numbering of the caller): cheap path, else the walk; learns the pair
+static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok)
+{
+    cam_vp_t old = CF.vp;
+    int old_ok = CF.ok && CF.seq + 1u == seq;
+    if (prev_out) *prev_out = old;
+    if (prev_ok) *prev_ok = old_ok;
+    if (camcap_cheap(seq)) return 1;
+    float h[16];
+    uint32_t okb[16];
+    memcpy(okb, CF.last_words, 64u);
+    (void)gv_cam_mv_capture(seq, h);
+    if (!(CF.ok && CF.seq == seq)) return 0;
+    CQ.walks++; CQ.since_walk = 0;
+    memcpy(CQ.prev2, okb, 64u); CQ.have_prev2 = 1;
+    camcap_cheap_learn(CF.last_va);
+    return 1;
+}
+
+// R7: the canvas build of seq (CV_CAMCAP, c236tier.h): this frame's pair for cv8
+int gv_camvec_pair(uint32_t seq, int zrev, float h[16])
+{
+    if (!g_camcap || !g_cfm || !camfol_on()) return 0;
+    g_cvdrive_frame = R.frames;
+    cam_vp_t old;
+    int old_ok = 0;
+    if (!camcap_capture(seq, &old, &old_ok) || !old_ok) return 0;
+    cam_hom_t hom;
+    if (cam_homography(&old, &CF.vp, &hom) != CAM_HOM_OK) return 0;   // cut, FOV jump, Z mode change: skipped
+    cam_hom_zfix_n(&hom, &CF.vp, zrev, camcap_target_near(&CF.vp, zrev));
+    double mx = 0;
+    for (int i = 0; i < 16; i++) { double a = hom.h[i] < 0 ? -hom.h[i] : hom.h[i]; if (a > mx) mx = a; }
+    if (!(mx > 0)) return 0;
+    for (int i = 0; i < 16; i++) h[i] = (float)(hom.h[i] / mx);
+    return 1;
 }
 
 // R5: the followed matrix of gv frame fr for candidate ci (IO thread; 0 if absent or overwritten meanwhile)
@@ -296,14 +392,15 @@ static void camcap_io_tick(uint64_t now)
     }
     char t[480];
     int o = snprintf(t, sizeof(t), "CAMCAP %s | cand #%d %010llx %s:%u:%u %s off +%u prev %d %s/%s %u/%u hfov %.1f | "
-                     "follow frames %u caps %u pairs %u walks %u (%u us avg, %u max) not found %u no copy %u bad %u cuts %u"
+                     "follow frames %u caps %u pairs %u walks %u (%u us avg, %u max) cheap %u/%u miss %u not found %u no copy %u bad %u cuts %u"
                      " | LOCK vote %d (pass %u fail %u still %u)",
                      camcap_state(), bi, c ? (unsigned long long)c->base : 0ull, c ? cam_stage_name(c->stage) : "-",
                      c ? (unsigned)c->ud_slot : 0u, c ? (unsigned)c->tbl_dw : 0u, c ? cam_kind_name(c->kind) : "-",
                      c ? c->off_dw : 0u, c ? (int)c->prev_dw : -1, c ? cam_layout_name(c->layout) : "-",
                      c ? cam_zmode_name(c->zmode) : "-", c ? c->tr.good : 0u, CAM_TRUST_TARGET,
                      c ? cam_hfov_deg((double)c->fx) : 0.0, CC.frames, CC.caps, CC.pairs, CF.walks,
-                     CF.walks ? CF.walk_us_sum / CF.walks : 0u, CF.walk_us_max, CF.notfound, CF.nocopy, CF.bad, CF.cuts,
+                     CF.walks ? CF.walk_us_sum / CF.walks : 0u, CF.walk_us_max, CQ.hits, CQ.hits + CQ.walks, CQ.misses, CF.notfound,
+                     CF.nocopy, CF.bad, CF.cuts,
                      __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE), CC.pass_n, CC.fail_n, CC.still_n);
     if (o < 0) o = 0;
     if ((size_t)o >= sizeof(t)) o = (int)sizeof(t) - 1;
@@ -327,4 +424,5 @@ static void camcap_io_tick(uint64_t now)
              ha ? (double)a.med_zero_far : -1.0, ha ? (double)a.med_cam_far : -1.0, hb ? "ok" : "none",
              hb ? (double)b.med_far : -1.0, hb ? 100.0 * b.in2_far : 0.0);
     gvcam_say(t);
+    CC.ck_new = 1;   // R7: the next window keeps its most-moving check
 }

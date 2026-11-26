@@ -3291,6 +3291,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             PASS_BARRIER();
         }
 #endif
+#if CV_CAMCAP
+        cv_c236_cv_zt = zread ? t + CV_ZTEX / 4u : NULL;   /* CAMVEC (dev): the game depth T# of this build */
+        cv_c236_cv_zrev = (uint32_t)(zrev != 0);
+#endif
         uint32_t *q = cv_c236_emit(p, ts, B, history, mid, pitch, tile, dfmt, slot, seq, handle, mid_index, c236_cold,
                                    c236_rep, c236_fresh, &c236_par, &wst, &zc);
         if (!q) {

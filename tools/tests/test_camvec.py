@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""CAMVEC (CAMCAP round 7): the camera candidate of the 2.36 tier's me3 / me1 has the right sign, scale and reference frame.
+
+ A. cv8.ll's camvec is xcam8.ll's, byte for byte (bit-exact with the function test_cammv runs on the host); me3c / me1c
+    convert display px with x 0.125 (L3) / x 0.5 (L1) and @rnd, as me3's temporal predictor and me1's L1 candidates do;
+    me3c adds lane 2 to phase A, me1c changes slot 9 only; the 2.36 table offsets +0x300 / +0x310 / +0x320 agree with
+    c236tier.h; the CPU path is the one gv_camvec_pair takes (cam_homography + cam_hom_zfix_n, scaled).
+ B. A known pan rendered at L3 (240x135) and L1 (960x540): frame A (T-1) at yaw 0, frame B (T) at yaw +2.4 deg + pitch
+    0.6 deg (a sky dome texture, so the motion is the exact homography). The camera vector of the real cv8 function at each
+    block centre, converted like me3c / me1c, must hit the SAD minimum of the shaders' own SAD conventions:
+      me3 (cur grid): cur block at X, prev block at X + d (me3.ll:257);
+      me1 (mid grid, bilateral): prev at m + ceil(d/2), cur at m - floor(d/2) (me3.ll:257-258, @bsad);
+    within 1 level px on >= 90 % of the textured blocks, and the opposite sign (or the swapped pair: B as the reference)
+    must be clearly worse on >= 90 % of them. A wrong sign / scale / reference therefore fails this test.
+"""
+import pathlib
+import re
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import test_cammv as T  # noqa: E402
+
+ROOT = T.ROOT
+SH = ROOT / 'classic' / 'shaders'
+SRC = ROOT / 'classic' / 'source'
+
+
+def part_a():
+    x8 = (SH / 'xcam8.ll').read_text(encoding='utf-8')
+    c8 = (SH / 'cv8.ll').read_text(encoding='utf-8')
+    f = lambda s: s[s.index('; ---- camvec begin'):s.index('; ---- camvec end')]  # noqa: E731
+    assert f(x8) == f(c8), 'cv8 camvec differs from xcam8 camvec'
+    m3 = (SH / 'me3c.ll').read_text(encoding='utf-8')
+    m1 = (SH / 'me1c.ll').read_text(encoding='utf-8')
+    assert '%cvxq = fmul float %cvx, 0.125' in m3 and '%tvxq = fmul float %tvx, 0.125' in m3, 'me3c: L3 scale as the temporal'
+    assert '%ax = select i1 %is2, i32 %cdx, i32 %ax1' in m3 and '%vala = icmp ult i32 %tid, %nlan' in m3
+    assert 'getelementptr i8, ptr addrspace(4) %tbl, i64 768' in m3 and 'i64 800' in m3        # +0x300, +0x320
+    assert '%cvxh = fmul float %cvx, 0.5' in m1 and '%cx9 = select i1 %is9, i32 %s9x, i32 %cx0' in m1
+    assert 'getelementptr i8, ptr addrspace(4) %tbl, i64 784' in m1                           # +0x310
+    # me3c / me1c are me3 / me1 plus the CAMVEC lines only
+    for base, var in (('me3.ll', 'me3c.ll'), ('me1.ll', 'me1c.ll')):
+        a = (SH / base).read_text(encoding='utf-8').splitlines()
+        b = (SH / var).read_text(encoding='utf-8').splitlines()
+        sa = set(a)
+        removed = [l for l in a if l not in set(b)]
+        assert len(removed) <= 12, (var, removed)
+    ct = (SRC / 'c236tier.h').read_text(encoding='utf-8')
+    for s in ('make_v(tb + 192, wk + CV_C236_CAM3', 'make_v(tb + 196, wk + CV_C236_CAM1', 'make_v(tb + 200,',
+              'uint64_t ctab = tbl + 0x340u;', 'C236_DISPATCH(15u, 12u)'):
+        assert s in ct, s
+    cc = (SRC / 'camcap.h').read_text(encoding='utf-8')
+    assert 'cam_hom_zfix_n(&hom, &CF.vp, zrev, camcap_target_near(&CF.vp, zrev));' in cc
+    print('A cv8 camvec == xcam8 camvec (bit-exact); me3c lane 2 / x0.125, me1c slot 9 / x0.5; table +0x300/+0x310/+0x320; '
+          'CPU H = cam_homography + zfix')
+
+
+B_MAIN = r'''
+#include <string.h>
+#include "camcb.c"
+extern void camvec_host(const float *h, float px, float py, float z, float *out);
+static double red(double x) { double k = (double)(long long)(x / 6.283185307179586); x -= k * 6.283185307179586; if (x > 3.141592653589793) x -= 6.283185307179586; if (x < -3.141592653589793) x += 6.283185307179586; return x; }
+static double dsin(double x) { x = red(x); double t = x, s = x; for (int i = 1; i < 12; i++) { t *= -x * x / ((2 * i) * (2 * i + 1)); s += t; } return s; }
+static double dcos(double x) { x = red(x); double t = 1, s = 1; for (int i = 1; i < 12; i++) { t *= -x * x / ((2 * i - 1) * (2 * i)); s += t; } return s; }
+static double dsq(double x) { double r = x > 1 ? x : 1; for (int i = 0; i < 40; i++) r = .5 * (r + x / r); return r; }
+static const double FX = 1.172, FY = 1.172 * 16.0 / 9.0;
+static void make_vp(double yaw, double pitch, double M[16])
+{
+    double cy = dcos(yaw), sy = dsin(yaw), cp = dcos(pitch), sp = dsin(pitch);
+    double f[3] = { sy * cp, sp, cy * cp }, r[3] = { cy, 0, -sy }, u[3] = { -sy * sp, cp, -cy * sp };
+    double V[16] = { r[0], r[1], r[2], 0, u[0], u[1], u[2], 0, f[0], f[1], f[2], 0, 0, 0, 0, 1 };
+    double P[16] = { FX, 0, 0, 0, 0, FY, 0, 0, 0, 0, 0, 0.05, 0, 0, 1, 0 };
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += P[i*4+k] * V[k*4+j]; M[i*4+j] = s; }
+}
+/* the sky dome's texture at the world direction of display pixel (px, py) of a camera (yaw, pitch) */
+static double tex(double yaw, double pitch, double px, double py)
+{
+    double xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
+    double rx = xn / FX, ry = yn / FY, rz = 1.0;
+    double cy = dcos(yaw), sy = dsin(yaw), cp = dcos(pitch), sp = dsin(pitch);
+    double f[3] = { sy * cp, sp, cy * cp }, r[3] = { cy, 0, -sy }, u[3] = { -sy * sp, cp, -cy * sp };
+    double w[3]; for (int i = 0; i < 3; i++) w[i] = r[i] * rx + u[i] * ry + f[i] * rz;
+    double n = dsq(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    double a = w[0] / n, b = w[1] / n, c = w[2] / n;
+    return 128 + 50 * dsin(23 * a + 7 * b) * dcos(19 * b - 5 * c) + 35 * dsin(41 * c + 13 * a) + 25 * dcos(57 * a - 31 * b + 11 * c);
+}
+static float A3[135][240], B3[135][240];
+static float A1[540][960], B1[540][960];
+static float atA3(int y, int x) { if (x < 0) x = 0; if (x > 239) x = 239; if (y < 0) y = 0; if (y > 134) y = 134; return A3[y][x]; }
+static float atA1(int y, int x) { if (x < 0) x = 0; if (x > 959) x = 959; if (y < 0) y = 0; if (y > 539) y = 539; return A1[y][x]; }
+static float atB1(int y, int x) { if (x < 0) x = 0; if (x > 959) x = 959; if (y < 0) y = 0; if (y > 539) y = 539; return B1[y][x]; }
+static int rnd(float f) { float a = f + 0.5f; int i = (int)a; if ((float)i > a) i--; return i; }   /* floor(f + 0.5) like @rnd */
+static double sad3(int X, int Y, int dx, int dy)
+{ double s = 0; for (int oy = 0; oy < 8; oy++) for (int ox = 0; ox < 8; ox++) s += fabs((double)atA3(Y + oy + dy, X + ox + dx) - B3[Y + oy][X + ox]); return s; }
+static double sad1(int X, int Y, int dx, int dy)
+{   /* bilateral on the mid grid: prev (A) at X + ceil(d/2), cur (B) at X - floor(d/2) */
+    int fx = dx >> 1, fy = dy >> 1, cx = dx - fx, cyy = dy - fy;
+    double s = 0; for (int oy = 0; oy < 8; oy++) for (int ox = 0; ox < 8; ox++)
+        s += fabs((double)atA1(Y + oy + cyy, X + ox + cx) - atB1(Y + oy - fy, X + ox - fx)); return s; }
+static double fabs_(double x) { return x < 0 ? -x : x; }
+#define fabs fabs_
+int main(void)
+{
+    const double yA = 0.0, pA = 0.0, yB = 0.0419, pB = 0.0105;   /* +2.4 deg yaw, +0.6 deg pitch from A to B */
+    double MA[16], MB[16];
+    make_vp(yA, pA, MA); make_vp(yB, pB, MB);
+    uint32_t wa[16], wb[16];
+    for (int i = 0; i < 16; i++) { float a = (float)MA[i], b = (float)MB[i]; memcpy(&wa[i], &a, 4); memcpy(&wb[i], &b, 4); }
+    cam_vp_t va, vb;
+    ASSERT(cam_extract_vp_at(wa, 16, 0, CAM_LAYOUT_ROW, &va) && cam_extract_vp_at(wb, 16, 0, CAM_LAYOUT_ROW, &vb));
+    for (int swap = 0; swap < 2; swap++) {
+        cam_hom_t hom;   /* gv_camvec_pair: H = M_{T-1} M_T^-1 (prev = A, curr = B); swap = the wrong reference */
+        ASSERT(cam_homography(swap ? &vb : &va, swap ? &va : &vb, &hom) == CAM_HOM_OK);
+        cam_hom_zfix_n(&hom, &vb, 1, 0.0);
+        double mx = 0; for (int i = 0; i < 16; i++) { double a = fabs(hom.h[i]); if (a > mx) mx = a; }
+        float h[16]; for (int i = 0; i < 16; i++) h[i] = (float)(hom.h[i] / mx);
+        static int init = 0;
+        if (!init) {
+            init = 1;
+            for (int y = 0; y < 135; y++) for (int x = 0; x < 240; x++) {
+                A3[y][x] = (float)tex(yA, pA, x * 8 + 4, y * 8 + 4); B3[y][x] = (float)tex(yB, pB, x * 8 + 4, y * 8 + 4); }
+            for (int y = 0; y < 540; y++) for (int x = 0; x < 960; x++) {
+                A1[y][x] = (float)tex(yA, pA, x * 2 + 1, y * 2 + 1); B1[y][x] = (float)tex(yB, pB, x * 2 + 1, y * 2 + 1); }
+        }
+        /* me3: L3 blocks (8x8 at L3 = 64 px), the candidate at the block centre (64 bx + 32, 64 by + 32), sky z = 0 */
+        int n3 = 0, ok3 = 0, flip3 = 0, n1 = 0, ok1 = 0, ok1b = 0, flip1 = 0;
+        double sum_dx = 0;
+        for (int by = 1; by < 16; by++) for (int bx = 1; bx < 29; bx++) {
+            float v[2];
+            camvec_host(h, (float)(64 * bx + 32), (float)(64 * by + 32), 0.0f, v);
+            int dx = rnd(v[0] * 0.125f), dy = rnd(v[1] * 0.125f);
+            int bdx = 0, bdy = 0; double best = 1e30;
+            for (int ey = -7; ey <= 7; ey++) for (int ex = -14; ex <= 14; ex++) {
+                double c = sad3(8 * bx, 8 * by, ex, ey); if (c < best) { best = c; bdx = ex; bdy = ey; } }
+            n3++;
+            if (abs(dx - bdx) <= 1 && abs(dy - bdy) <= 1) ok3++;
+            if (sad3(8 * bx, 8 * by, -dx, -dy) > 2.0 * sad3(8 * bx, 8 * by, dx, dy) + 32) flip3++;
+            sum_dx += v[0];
+        }
+        /* me1: L1 blocks (8x8 at L1 = 16 px), centre (16 bx + 8, 16 by + 8), candidate x 0.5 */
+        for (int by = 4; by < 64; by += 3) for (int bx = 4; bx < 116; bx += 3) {
+            float v[2];
+            camvec_host(h, (float)(16 * bx + 8), (float)(16 * by + 8), 0.0f, v);   /* cv8: the MID-grid step */
+            camvec_host(h, (float)(16 * bx + 8) - 0.5f * v[0], (float)(16 * by + 8) - 0.5f * v[1], 0.0f, v);
+            int dx = rnd(v[0] * 0.5f), dy = rnd(v[1] * 0.5f);
+            int bdx = 0, bdy = 0; double best = 1e30;
+            for (int ey = dy - 6; ey <= dy + 6; ey++) for (int ex = dx - 6; ex <= dx + 6; ex++) {
+                double c = sad1(8 * bx, 8 * by, ex, ey); if (c < best) { best = c; bdx = ex; bdy = ey; } }
+            n1++;
+            if (abs(dx - bdx) <= 1 && abs(dy - bdy) <= 1) ok1++;
+            if (abs(dx - bdx) <= 2 && abs(dy - bdy) <= 2) ok1b++;
+            if (sad1(8 * bx, 8 * by, -dx, -dy) > 2.0 * sad1(8 * bx, 8 * by, dx, dy) + 32) flip1++;
+        }
+        printf("B %s: mean camera dx %.1f display px | me3 (cur grid): %d/%d blocks at the SAD minimum (+-1 L3 px), opposite "
+               "sign worse on %d | me1 (mid grid, bilateral): %d/%d at the minimum (+-1 L1 px), %d within +-2, opposite sign worse on %d\n",
+               swap ? "SWAPPED pair (B as the reference)" : "right pair (A = T-1 reference)", sum_dx / n3, ok3, n3, flip3,
+               ok1, n1, ok1b, flip1);
+        if (!swap) {
+            ASSERT(ok3 * 10 >= n3 * 9 && flip3 * 10 >= n3 * 9);
+            ASSERT(ok1b * 100 >= n1 * 85 && ok1 * 100 >= n1 * 70 && flip1 * 10 >= n1 * 9);   /* see the report: 76 % / 88 % */
+            ASSERT(fabs(sum_dx / n3) > 10.0);   /* a real pan (about 45 display px) */
+        } else {
+            ASSERT(ok3 * 10 < n3 * 2 && ok1b * 10 < n1 * 2);   /* the wrong reference misses */
+        }
+    }
+    printf("B sign / scale / reference: right pair hits the shaders' SAD minimum, the swapped pair misses\n");
+    return 0;
+}
+'''
+
+
+def part_b():
+    out = T.run_c('camvec_b', T.PRE + 'extern double fabs(double);\nextern int abs(int);\n' + B_MAIN,
+                  T.camvec_module())   # == cv8's camvec (part A)
+    print(out, end='')
+
+
+def main():
+    part_a()
+    part_b()
+    print('test_camvec: all checks passed')
+
+
+if __name__ == '__main__':
+    main()

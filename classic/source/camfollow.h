@@ -48,6 +48,9 @@ static struct {
     uint32_t rewalk, moved;
     uint32_t same_n;                 // F1: captures in a row with the current matrix bytes unchanged
     uint32_t last_words[16];
+    uint64_t last_va;                // camcap R7: the address the last copy read (the cheap path learns the pair)
+    uint32_t last_od;
+    uint8_t  last_layout;
 } CF;
 
 // plugin load (after gv_probe_load / gv_cam_load): the flag, once
@@ -273,6 +276,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     }
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (!ok) { CF.nocopy++; CF.ok = 0; return 0; }
+    CF.last_va = va; CF.last_od = od; CF.last_layout = layout;   // camcap R7
     CF.frames++;
     cam_vp_t cur, prev;
     int cur_ok = od + 16u <= (srt_full ? ndw : 1024u) && cam_extract_vp_at(words, srt_full ? ndw : 1024u, od, layout, &cur);

@@ -181,6 +181,9 @@ int  gv_camcap_on(void);
 void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell);
 // camraw (dev switch /data/bb_probe/camraw, camraw.h): load after gv_camcap_load; the canvas pairs its seq with the
 // game frame (gv_camraw_seq at the build) and hands the harvested tier data over (gv_camraw_harvest), CV_CAMCAP only
+// camvec (camcap R7): the canvas build of seq asks for this frame's camera pair (followed at the build, before
+// gv_frame_end) as the cv8 table H (row-major, jitter removed, the depth target's z mapped); 0 = no valid pair
+int  gv_camvec_pair(uint32_t seq, int zrev, float h[16]);
 void gv_camraw_load(void);
 int  gv_camraw_on(void);
 void gv_camraw_seq(uint32_t seq);

@@ -218,6 +218,27 @@ static uint32_t cv_c236_tb_logged = 0xFFFFFFFFu, cv_c236_tb_on, cv_c236_tb_n, cv
 static uint64_t cv_c236_tb_fc, cv_c236_tb_fp, cv_c236_tb_sum;   /* the last tier frame's F cur / F prev (0: no valid pair) */
 static uint32_t cv_c236_zc_okprev;
 #if CV_CAMCAP
+/* CAMVEC (CAMCAP round 7, dev): /data/bb_probe/camvec (re-read by the io thread every 2 s): 0 / absent = off, 1 = me3c
+   phase-A camera centre + me1c slot 9, 2 = me1c only, 3 = me3c only. Only with camcap, a game depth T# this frame, trp
+   1..3 (the A3 tail it uses is ORDSEL's) and a valid pair from the follow at this build (gv_camvec_pair); else the frame
+   is today's. Layout: CAM1 / CAM3 / code in the A3 tail after ZCAM (A3 + 0xD0000); the cv8 table (0x90 B) and the
+   statistics (16 B) in the slot after the 2.36 table (+0x340 / +0x3E0); me3c / me1c read +0x300 V#CAM3, +0x310 V#CAM1,
+   +0x320 V#CAMST of the 2.36 table. */
+#define CV_C236_CV   (CV_C236_A3 + 0xD0000u)
+#define CV_C236_CAM1 CV_C236_CV                   /* 120 x 68 float2 = 65,280 B */
+#define CV_C236_CAM3 (CV_C236_CV + 0x10000u)      /* 30 x 17 float2 = 4,080 B */
+#define CV_C236_CV8_AT (CV_C236_CV + 0x11000u)
+#define CV_C236_ME3C_AT (CV_C236_CV8_AT + ((CV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_ME1C_AT (CV_C236_ME3C_AT + ((ME3C_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_CV_FILE "/data/bb_probe/camvec"
+_Static_assert(CV_C236_A3 + 0x13000u + CV_C236_ZCW_BYTES <= CV_C236_CV, "CAMVEC after ZCAM's data");
+_Static_assert(120u * 68u * 8u <= 0x10000u && 30u * 17u * 8u <= 0x1000u, "CAM1 / CAM3 sizes");
+_Static_assert(CV_C236_ME1C_AT + ME1C_NWORDS * 4u <= CV_C236_A3 + CV_C236_A3_BYTES, "CAMVEC code inside the A3 tail");
+static volatile uint32_t cv_c236_cvm;
+static uint32_t cv_c236_cvm_logged = 0xFFFFFFFFu, cv_c236_cv_code, cv_c236_cv_pend, cv_c236_cv_zrev;
+static const uint32_t *cv_c236_cv_zt;            /* the canvas table's game-depth T# of this build, NULL: none */
+static uint32_t cv_c236_cv_tier, cv_c236_cv_pairs, cv_c236_cv_fb, cv_c236_cv_me3f, cv_c236_cv_me1f;
+static uint64_t cv_c236_cv_st[3];                /* me3 camera wins, me1 slot-9 camera wins, me1 blocks with a camera vector */
 static uint32_t cv_c236_cr_seq;                     /* camraw (dev): the emitted frame and the CPU addresses of its */
 static uint64_t cv_c236_cr_l2, cv_c236_cr_fc, cv_c236_cr_zb;   /* L2 luma of B, F cur, depth_near of B */
 #endif   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
@@ -327,6 +348,23 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
             cv_c236_tb_logged = m;
         }
     }
+#if CV_CAMCAP
+    {   /* CAMVEC */
+        char b[16] = {0};
+        FILE *g = fopen(CV_C236_CV_FILE, "r");
+        if (g) { if (!fgets(b, sizeof(b), g)) b[0] = 0; fclose(g); }
+        const char *q = b;
+        while (*q == ' ' || *q == '\t') q++;
+        uint32_t m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : 0u;
+        if (!gv_camcap_on()) m = 0u;
+        __atomic_store_n(&cv_c236_cvm, m, __ATOMIC_RELEASE);
+        if (m != cv_c236_cvm_logged) {
+            lg("C236: camvec %s (" CV_C236_CV_FILE ")\n", m == 1u ? "me3 centre + me1 slot 9" : m == 2u ? "me1 slot 9 only" :
+               m == 3u ? "me3 centre only" : "off");
+            cv_c236_cvm_logged = m;
+        }
+    }
+#endif
     /* ZCAM */
     char z[24] = {0};
     f = fopen(CV_C236_ZC_FILE, "r");
@@ -434,6 +472,14 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_W8Z_AT, warp8z_code, WARP8Z_NWORDS * 4u);
     memcpy(w + CV_C236_ZC8_AT, zc8_code, ZC8_NWORDS * 4u);
     memcpy(w + CV_C236_ZG8_AT, zg8_code, ZG8_NWORDS * 4u);
+#if CV_CAMCAP
+    if (gv_camcap_on()) {   /* CAMVEC code in the A3 tail (unused there otherwise), only under the dev switch */
+        memcpy(w + CV_C236_CV8_AT, cv8_code, CV8_NWORDS * 4u);
+        memcpy(w + CV_C236_ME3C_AT, me3c_code, ME3C_NWORDS * 4u);
+        memcpy(w + CV_C236_ME1C_AT, me1c_code, ME1C_NWORDS * 4u);
+        cv_c236_cv_code = 1u;
+    }
+#endif
     memcpy(w + CV_C236_ZD8_AT, zd8_code, ZD8_NWORDS * 4u);
     cv_c236_zc_seq = 0u;
     cv_c236_pm_seq = 0u;   /* new memory: no previous stationarity map */
@@ -602,11 +648,48 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;   /* inv scalar cache */
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tbl; *p++ = (uint32_t)(tbl >> 32);
     SET_PASS(g_sh8_off[0], PYR8_RSRC1, PYR8_RSRC2);   C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(0u);
-    SET_PASS(g_sh8_off[1], ME3_RSRC1, ME3_RSRC2);     C236_DISPATCH(D.m3x, D.m3y); PASS_BARRIER(); C236_STAMP(1u);
+#if CV_CAMCAP
+    cv_c236_cv_pend = 0u;
+    {   /* CAMVEC: this frame's camera pair -> cv8 (the camera vector per L1 / L3 block) before me3 */
+        uint32_t cvm = __atomic_load_n(&cv_c236_cvm, __ATOMIC_ACQUIRE);
+        float cvh[16];
+        if (cvm && cv_c236_cv_code && trp >= 1u && trp <= 3u) {
+            cv_c236_cv_tier++;
+            if (cv_c236_cv_zt && gv_camvec_pair(seq, (int)cv_c236_cv_zrev, cvh)) {
+                uint32_t *ct = tb + 208;                       /* +0x340: the cv8 table */
+                memcpy(ct, cv_c236_cv_zt, 32u);                /* +0x00 T# game depth */
+                make_v(ct + 8, wk + CV_C236_CAM1, 120u * 68u * 8u);
+                make_v(ct + 12, wk + CV_C236_CAM3, 30u * 17u * 8u);
+                ct[16] = cv_c236_cv_zrev; ct[17] = ct[18] = ct[19] = 0u;
+                memcpy(ct + 20, cvh, 64u);                     /* +0x50 H */
+                volatile uint32_t *cst = (volatile uint32_t *)(tb + 248);   /* +0x3E0 statistics */
+                cst[0] = cst[1] = cst[2] = cst[3] = 0u;
+                make_v(tb + 192, wk + CV_C236_CAM3, 30u * 17u * 8u);       /* +0x300 V#CAM3 */
+                make_v(tb + 196, wk + CV_C236_CAM1, 120u * 68u * 8u);      /* +0x310 V#CAM1 */
+                make_v(tb + 200, (uint64_t)(uintptr_t)(tb + 248), 16u);    /* +0x320 V#CAMST */
+                cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 3u ? 1u : 2u;   /* bit 0 me3c, bit 1 me1c */
+                cv_c236_cv_pairs++;
+                uint64_t ctab = tbl + 0x340u;
+                *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ctab; *p++ = (uint32_t)(ctab >> 32);
+                C236_SET_ABS(wk + CV_C236_CV8_AT, CV8_RSRC1, CV8_RSRC2); C236_DISPATCH(15u, 12u); PASS_BARRIER();
+                *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tbl; *p++ = (uint32_t)(tbl >> 32);
+            } else cv_c236_cv_fb++;
+        }
+    }
+    if (cv_c236_cv_pend & 1u) { C236_SET_ABS(wk + CV_C236_ME3C_AT, ME3C_RSRC1, ME3C_RSRC2); cv_c236_cv_me3f++; }
+    else
+#endif
+    SET_PASS(g_sh8_off[1], ME3_RSRC1, ME3_RSRC2);
+    C236_DISPATCH(D.m3x, D.m3y); PASS_BARRIER(); C236_STAMP(1u);
     SET_PASS(g_sh8_off[2], ME2_RSRC1, ME2_RSRC2);     C236_DISPATCH(D.m2x, D.m2y); PASS_BARRIER(); C236_STAMP(2u);
     SET_PASS(g_sh8_off[7], GM8_RSRC1, GM8_RSRC2);     C236_DISPATCH(1, 1);         PASS_BARRIER(); C236_STAMP(3u);
     SET_PASS(g_sh8_off[8], FGS8_RSRC1, FGS8_RSRC2);   C236_DISPATCH(32, 1);        PASS_BARRIER(); C236_STAMP(4u);
-    SET_PASS(g_sh8_off[3], ME1_RSRC1, ME1_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(5u);
+#if CV_CAMCAP
+    if (cv_c236_cv_pend & 2u) { C236_SET_ABS(wk + CV_C236_ME1C_AT, ME1C_RSRC1, ME1C_RSRC2); cv_c236_cv_me1f++; }
+    else
+#endif
+    SET_PASS(g_sh8_off[3], ME1_RSRC1, ME1_RSRC2);
+    C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(5u);
     SET_PASS(g_sh8_off[9], MF8_RSRC1, MF8_RSRC2);     C236_DISPATCH(D.px, D.py);   PASS_BARRIER(); C236_STAMP(6u);
     if (trp >= 2u && trp <= 4u) {   /* EXTSEL: ext8 stages repaired blocks in FT, xc8 copies them into F cur */
         C236_SET_ABS(wk + CV_C236_EXT8_AT, EXT8_RSRC1, EXT8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER();
@@ -762,6 +845,15 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     }
     cv_c236_win += sum;
 #if CV_CAMCAP
+    if (cv_c236_zcp && cv_c236_work && gv_camcap_on() && (cv_c236_n & 7u) == 0u) {   /* camcap R7: every 8th tier frame, */
+        const volatile float *zsm = (const volatile float *)(cv_c236_work + CV_C236_ZSAMP);   /* the most-moving one kept */
+        cv_np_fresh(zsm, 3600u * 16u);
+        gv_camcap_check(zsm, 3600u, 80u, 24.f);
+    }
+    if (cv_c236_cv_pend && cv_c236_cr_seq == cv_pending_seq) {   /* CAMVEC: the harvested frame ran cv8 */
+        const volatile uint32_t *cst = (const volatile uint32_t *)(g_gpu + SLOT0 + cv_pending_slot * SLOT_SZ + 0xB00u + 0x3E0u);
+        cv_c236_cv_st[0] += cst[0]; cv_c236_cv_st[1] += cst[1]; cv_c236_cv_st[2] += cst[2];
+    }
     if (gv_camraw_on() && cv_c236_cr_seq && cv_c236_cr_seq == cv_pending_seq) {   /* camraw (dev): read only */
         const volatile uint8_t *l2 = cv_c236_cr_l2 ? (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2 : NULL;
         const volatile uint16_t *zb = cv_c236_cr_zb ? (const volatile uint16_t *)(uintptr_t)cv_c236_cr_zb : NULL;
@@ -840,6 +932,18 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
        s * k[11], __atomic_load_n(&cv_c236_tr, __ATOMIC_RELAXED) ? "warp8t" : "warp8", s * k[12], s * k[13], s * k[14], pyr, mot, wp,
        pyr + mot + wp, s * cv_c236_dcb, cv_c236_n, cv_c236_rep_n, cv_c236_on_n, cv_c236_off_n, cv_c236_clears,
        cv_c236_moving_n, cv_c236_exc_n, cv_gov_tier, (uint32_t)((now - cv_c236_log_t) / 1000000ull));
+#if CV_CAMCAP
+    if (cv_c236_cv_tier) {
+        lg("C236 camvec: mode %u | frames with a pair %u of %u tier frames | me3 blocks that chose the camera centre %.1f %% (%u me3c "
+           "frames) | me1 blocks that chose slot 9 %.1f %% of %llu with a camera vector (%u me1c frames, gm8 fallback frames %u) | "
+           "pass cost: cv8 11,520 lanes x 4 depth loads per frame, inside the me3 column\n", __atomic_load_n(&cv_c236_cvm, __ATOMIC_RELAXED),
+           cv_c236_cv_pairs, cv_c236_cv_tier, cv_c236_cv_me3f ? 100.0 * (double)cv_c236_cv_st[0] / (510.0 * cv_c236_cv_me3f) : 0.0,
+           cv_c236_cv_me3f, cv_c236_cv_st[2] ? 100.0 * (double)cv_c236_cv_st[1] / (double)cv_c236_cv_st[2] : 0.0,
+           (unsigned long long)cv_c236_cv_st[2], cv_c236_cv_me1f, cv_c236_cv_fb);
+        cv_c236_cv_tier = cv_c236_cv_pairs = cv_c236_cv_fb = cv_c236_cv_me3f = cv_c236_cv_me1f = 0u;
+        cv_c236_cv_st[0] = cv_c236_cv_st[1] = cv_c236_cv_st[2] = 0u;
+    }
+#endif
     if (cv_c236_ord_n) {
         double so = 1.0 / ((double)cv_rate * cv_c236_ord_n), tot = 0;
         const uint64_t *o = cv_c236_ord_ticks;
@@ -861,7 +965,6 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         const volatile float *zs = (const volatile float *)(cv_c236_work + CV_C236_ZSAMP);
         cv_np_fresh(zs, 3600u * 16u);
 #if CV_CAMCAP
-        if (cv_c236_zcp && gv_camcap_on()) gv_camcap_check(zs, 3600u, 80u, 24.f);   /* camcap (dev): this frame's samples */
 #endif
         uint32_t nw = 0u, nz = 0u, in15 = 0u, in15z = 0u, in4z = 0u;
         float mh[12];

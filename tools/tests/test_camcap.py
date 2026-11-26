@@ -309,8 +309,8 @@ def part_c() -> None:
     assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" in mc[j - 80:j], "CV_CAMCAP only in dev builds"
     assert "gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }" in mc
     assert "#ifndef CV_CAMCAP\n#define CV_CAMCAP 0" in cl
-    k = ct.index("gv_camcap_check(zs, 3600u, 80u, 24.f)")
-    assert "#if CV_CAMCAP" in ct[k - 120:k], "the harvest hook only with CV_CAMCAP"
+    k = ct.index("gv_camcap_check(zsm, 3600u, 80u, 24.f)")   # R7: every 8th tier frame, the most-moving check kept
+    assert "#if CV_CAMCAP" in ct[k - 400:k], "the harvest hook only with CV_CAMCAP"
     assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any)" in cf and "#define CF_FOLLOW_CAND(c) ((c)->tr.trusted)" in cf,         "without camcap the follow needs 30/30 as before"
     assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))" in gv
     assert "GCAM.trusted_any && a.status == CAM_HOM_OK" in cc, "untrusted checks must not vote for LOCKED"
