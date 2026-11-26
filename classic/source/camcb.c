@@ -1320,6 +1320,12 @@ static float cam_cap_hmed(const uint16_t *h, uint32_t n)
 int cam_cap_check(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float *samp, uint32_t n, uint32_t gw,
                   float cell, int zrev, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out)
 {
+    return cam_cap_check_n(prev_vp, curr_vp, samp, n, gw, cell, zrev, 0.0, disp_w, disp_h, out);
+}
+
+int cam_cap_check_n(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float *samp, uint32_t n, uint32_t gw,
+                    float cell, int zrev, double target_near, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out)
+{
     if (!out) return CAM_HOM_BAD;
     memset(out, 0, sizeof(*out));
     out->med_all = out->med_far = out->med_zero_far = out->med_cam_far = -1.0f;
@@ -1328,7 +1334,7 @@ int cam_cap_check(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float 
     cam_hom_t hom;
     out->status = cam_homography(prev_vp, curr_vp, &hom);
     if (out->status != CAM_HOM_OK) return out->status;
-    cam_hom_zfix(&hom, curr_vp, zrev);   // R2: the target's convention -> the matrix's
+    cam_hom_zfix_n(&hom, curr_vp, zrev, target_near);   // R2 / R3: the target's convention (and near) -> the matrix's
     // pass 1: the median depth key of the valid samples (bigger key = nearer)
     uint16_t zh[CAM_CAP_ZBINS];
     memset(zh, 0, sizeof(zh));
@@ -1386,11 +1392,31 @@ double cam_hfov_deg(double fx)
 
 int cam_hom_zfix(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev)
 {
+    return cam_hom_zfix_n(hom, curr_vp, target_zrev, 0.0);
+}
+
+double cam_vp_near(const cam_vp_t *vp)
+{
+    if (!vp) return 0.0;
+    double n = 0.0;
+    if (vp->zmode == CAM_Z_STD) n = vp->za != 0.0 ? -vp->zb / vp->za : 0.0;
+    else if (vp->zmode == CAM_Z_REV) n = (1.0 - vp->za) != 0.0 ? vp->zb / (1.0 - vp->za) : 0.0;
+    else n = vp->zb;
+    return n > 0.0 && cam_isfinite_d(n) ? n : 0.0;
+}
+
+int cam_hom_zfix_n(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev, double target_near)
+{
     if (!hom || !curr_vp || hom->status != CAM_HOM_OK) return 0;
-    double a, b;
-    if (curr_vp->zmode == CAM_Z_STD && target_zrev) { a = curr_vp->za; b = -curr_vp->za; }
-    else if (curr_vp->zmode != CAM_Z_STD && !target_zrev) { a = 1.0; b = -(1.0 - curr_vp->za); }
-    else return 0;
+    double a, b, za = curr_vp->za, zb = curr_vp->zb, nt = target_near;
+    // the matrix's z of a point at view distance d: za + zb / d (every mode, cam_vp_t)
+    if (curr_vp->zmode == CAM_Z_STD && target_zrev) {
+        if (nt > 0.0) { a = za; b = zb / nt; }               // target z = nt / d -> 1 / d = z / nt
+        else { a = za; b = -za; }
+    } else if (curr_vp->zmode != CAM_Z_STD && !target_zrev) {
+        if (nt > 0.0) { a = za + zb / nt; b = -zb / nt; }    // target z = 1 - nt / d -> 1 / d = (1 - z) / nt
+        else { a = 1.0; b = -(1.0 - za); }
+    } else return 0;
     for (int r = 0; r < 4; r++) {
         double c2 = hom->h[r * 4 + 2];
         hom->h[r * 4 + 3] += a * c2;

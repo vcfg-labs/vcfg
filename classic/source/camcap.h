@@ -34,6 +34,8 @@ static struct {
     cam_cap_check_t ck, ck1;         // the newest pair / the pair one frame older (timing: is the newest really T-1, T)
     int      ck_have, ck1_have, zrev;
     uint32_t ck_n, pass_n, fail_n, still_n;
+    int      ck_trusted;             // R3: the check ran on a trusted camera (else 'untrusted')
+    double   ck_near, ck_fx;         // R3: the target near used (0 = the matrix's own) and the matrix's fx
     uint64_t ck_t;
 } CC;
 
@@ -65,6 +67,32 @@ void gv_camcap_load(void)
 }
 
 int gv_camcap_on(void) { return g_camcap; }
+
+// R3: some watched candidate has a matrix and at least one good check (the follow may start, untrusted)
+static int camcap_untrusted_ok(void)
+{
+    for (int i = 0; i < GCAM.ncand; i++) {
+        const gvcam_cand_t *c = &GCAM.cand[i];
+        if (c->used && !c->dead && c->vp_known && c->tr.good >= 1u && !c->cam_rel && c->stage != CAM_STAGE_CS &&
+            !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) return 1;
+    }
+    return 0;
+}
+
+// R3: the target's near for the check: the scene's own projection (a candidate of the other Z convention, same fx)
+static double camcap_target_near(const cam_vp_t *cur, int zrev)
+{
+    if (!cur || (cur->zmode == CAM_Z_STD) != (zrev != 0)) return 0.0;
+    for (int k = 0; k < GCAM.ncand; k++) {
+        const gvcam_cand_t *o = &GCAM.cand[k];
+        if (!o->used || !o->vp_known || (o->zmode == CAM_Z_STD) == (cur->zmode == CAM_Z_STD) || !(o->last_near > 0.f))
+            continue;
+        double dfx = (double)o->last_fx - cur->fx;
+        if (dfx < 0) dfx = -dfx;
+        if (dfx <= 0.02 * cur->fx) return (double)o->last_near;
+    }
+    return 0.0;
+}
 
 // submit thread, gv_frame_end(T) (before camfol_frame_end): the canvas frame of the pair (T-1, T) was built just
 // before (camfollow.h: the canvas asks at its build of frame T, before gv_frame_end(T)); capture M_T now
@@ -100,15 +128,19 @@ void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float ce
     int zrev = gvcam_depth_snap(&z) ? z.zrev : 1;
     cam_cap_check_t a, b;
     int ha = CC.have[0], hb = CC.have[1] && CC.at[1] + 1u == CC.at[0];
-    if (ha) cam_cap_check(&CC.prev[0], &CC.cur[0], (const float *)zs, n, gw, cell, zrev, 1920u, 1080u, &a);
-    if (hb) cam_cap_check(&CC.prev[1], &CC.cur[1], (const float *)zs, n, gw, cell, zrev, 1920u, 1080u, &b);
+    double nt = ha ? camcap_target_near(&CC.cur[0], zrev) : 0.0;
+    if (ha) cam_cap_check_n(&CC.prev[0], &CC.cur[0], (const float *)zs, n, gw, cell, zrev, nt, 1920u, 1080u, &a);
+    if (hb) cam_cap_check_n(&CC.prev[1], &CC.cur[1], (const float *)zs, n, gw, cell, zrev, nt, 1920u, 1080u, &b);
+    CC.ck_trusted = GCAM.trusted_any;
+    CC.ck_near = nt;
+    CC.ck_fx = ha ? CC.cur[0].fx : 0.0;
     __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
     CC.ck_have = ha; CC.ck1_have = hb; CC.zrev = zrev;
     if (ha) CC.ck = a;
     if (hb) CC.ck1 = b;
     CC.ck_n++;
     CC.ck_t = sceKernelGetProcessTime();
-    if (ha && a.status == CAM_HOM_OK && a.n_far >= CAMCAP_MIN_FAR) {
+    if (ha && GCAM.trusted_any && a.status == CAM_HOM_OK && a.n_far >= CAMCAP_MIN_FAR) {   // R3: untrusted checks do not vote
         if (a.med_cam_far < CAMCAP_MOVE_PX && a.med_zero_far < CAMCAP_MOVE_PX) CC.still_n++;
         else if (a.med_far <= CAMCAP_PASS_PX && a.in2_far >= 0.5f) CC.pass_n++;
         else CC.fail_n++;
@@ -150,10 +182,13 @@ static void camcap_io_tick(uint64_t now)
     int ha = 0, hb = 0, zrev = 0;
     uint32_t ckn = 0;
     uint64_t ckt = 0;
+    int cktr = 0;
+    double cknear = 0.0, ckfx = 0.0;
     for (int k = 0; k < 3; k++) {
         uint32_t v0 = __atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE);
         if (v0 & 1u) continue;
         a = CC.ck; b = CC.ck1; ha = CC.ck_have; hb = CC.ck1_have; zrev = CC.zrev; ckn = CC.ck_n; ckt = CC.ck_t;
+        cktr = CC.ck_trusted; cknear = CC.ck_near; ckfx = CC.ck_fx;
         if (__atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE) == v0) break;
         ha = hb = 0;
     }
@@ -172,12 +207,13 @@ static void camcap_io_tick(uint64_t now)
     if ((size_t)o >= sizeof(t)) o = (int)sizeof(t) - 1;
     gvcam_say(t);
     if (!ckn) {
-        gvcam_say("CAMCAP check: none yet (needs the camera trusted + followed, a 2.36 tier frame and /data/bb_probe/zcam 1)");
+        gvcam_say("CAMCAP check: none yet (needs a followed candidate (from its first good check), a 2.36 tier frame, /data/bb_probe/zcam 1)");
         return;
     }
-    snprintf(t, sizeof(t), "CAMCAP check #%u (%.1f s ago, %s Z): T-1,T status %d far %u/%u med %.2f px in2 %.0f%% | all "
+    snprintf(t, sizeof(t), "CAMCAP check #%u %s fx %.3f near %s%.5f (%.1f s ago, %s Z): T-1,T status %d far %u/%u med %.2f px in2 %.0f%% | all "
              "med %.2f in2 %.0f%% | far |F| med %.2f, |cam| med %.2f | T-2,T-1 %s far med %.2f in2 %.0f%%",
-             ckn, ckt && now > ckt ? (double)(now - ckt) / 1e6 : 0.0, zrev ? "reversed" : "normal",
+             ckn, cktr ? "trusted" : "UNTRUSTED", ckfx, cknear > 0.0 ? "scene " : "own ", cknear,
+             ckt && now > ckt ? (double)(now - ckt) / 1e6 : 0.0, zrev ? "reversed" : "normal",
              ha ? a.status : -9, ha ? a.n_far : 0u, ha ? a.n_ok : 0u, ha ? (double)a.med_far : -1.0,
              ha ? 100.0 * a.in2_far : 0.0, ha ? (double)a.med_all : -1.0, ha ? 100.0 * a.in2_all : 0.0,
              ha ? (double)a.med_zero_far : -1.0, ha ? (double)a.med_cam_far : -1.0, hb ? "ok" : "none",

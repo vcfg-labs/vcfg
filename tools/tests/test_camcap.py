@@ -9,7 +9,8 @@
     reversed-Z camera (rho = z_hw) and a standard-Z one (rho = 1 - z_hw, depth_near's key); the matrices of another
     pair (one frame late) or swapped -> large errors; a still camera -> |cam| and |F| medians < 1 px (no vote).
     R2: the CUSA08519 matrix (standard infinite Z) over a reversed depth target: cam_hom_zfix maps the target's z
-    (< 0.5 px); without it most samples are off by > 50 px, as on the console.
+    (< 0.5 px); without it most samples are off by > 50 px, as on the console. R3: a target with another near plane
+    (0.15 vs the matrix's 0.05): the same-near assumption errs, the target's own near (cam_cap_check_n) does not.
  C. Wiring (read in the sources): the switch is dev-only and inert without its file, the canvas never reads the camera
     under camcap (gv_cam_mv_on 0), the capture runs in gv_frame_end before the follow's list is spent, the margin macro,
     the c236 harvest hook only with CV_CAMCAP (main.c dev builds), the LOCK vote goes through gv_cam_mv_confirm.
@@ -207,6 +208,22 @@ int main(void)
         hz = hraw;
         ASSERT(cam_hom_zfix(&hz, &b2, 0) == 0);   /* conventions agree: H untouched */
         for (int i = 0; i < 16; i++) ASSERT(hz.h[i] == hraw.h[i]);
+        /* R3: the scene's projection has another near (run 21:08: the standard matrix said 0.145 at hfov 63.5, the
+           scene's reversed projection is a separate matrix): target z = 0.15 / d here. The same-near assumption scales
+           the parallax by 0.05 / 0.15; the target's own near (cam_cap_check_n) restores it. */
+        double nm = cam_vp_near(&b2);
+        printf("nm %.6f za %.6f zb %.6f\n", nm, b2.za, b2.zb);
+        ASSERT(nm > 0.0499 && nm < 0.0501);   /* cam_extract_vp_at: 0.050006 (R2 read 0.0497 off the raw rows) */
+        for (int i = 0; i < 3600; i++) samp[i * 4 + 2] *= 3.0f;
+        cam_cap_check_t k3, k4;
+        ASSERT(cam_cap_check(&a2, &b2, samp, 3600, 80, 24.f, 1, 1920, 1080, &k3) == CAM_HOM_OK);
+        show("R3 target near 0.15, same near assumed", &k3);
+        ASSERT(cam_cap_check_n(&a2, &b2, samp, 3600, 80, 24.f, 1, 0.15, 1920, 1080, &k4) == CAM_HOM_OK);
+        show("R3 target near 0.15 given (scene's matrix)", &k4);
+        ASSERT(k4.med_all < 0.5f && k4.in2_all > 0.95f);
+        ASSERT(k3.med_all > 2.f * k4.med_all + 0.3f || k3.in2_all < 0.9f);
+        printf("B R3 near of the matrix %.5f; target near 0.15: same-near all med %.2f px -> scene near %.2f px\n", nm,
+               k3.med_all, k4.med_all);
     }
     printf("B self-check: right pair < 0.5 px median, one frame late / swapped >> 2 px, still camera = no vote\n");
     return 0;
@@ -249,6 +266,10 @@ def part_c() -> None:
     assert "#ifndef CV_CAMCAP\n#define CV_CAMCAP 0" in cl
     k = ct.index("gv_camcap_check(zs, 3600u, 80u, 24.f)")
     assert "#if CV_CAMCAP" in ct[k - 120:k], "the harvest hook only with CV_CAMCAP"
+    assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any)" in cf and "#define CF_FOLLOW_CAND(c) ((c)->tr.trusted)" in cf,         "without camcap the follow needs 30/30 as before"
+    assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && camcap_untrusted_ok()))" in gv
+    assert "GCAM.trusted_any && a.status == CAM_HOM_OK" in cc, "untrusted checks must not vote for LOCKED"
+    assert "UNTRUSTED" in cc
     print("C wiring: dev-only, file-gated; canvas never reads the camera; capture before the list is spent; "
           "2 MB margin only under camcap; harvest hook only with CV_CAMCAP; LOCK vote via gv_cam_mv_confirm")
 

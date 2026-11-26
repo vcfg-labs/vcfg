@@ -279,3 +279,14 @@ double cam_hfov_deg(double fx);
 // matrix REV / INF_REV, target standard -> z' = 1 - (1 - za) z. Folded into H as a right factor (z' is linear in z), so
 // every user of the homography sees it. Returns 1 when H was changed, 0 when the conventions agree.
 int cam_hom_zfix(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev);
+
+// camcap R3: the target's near plane need not be the matrix's (CUSA08519 run 21:08: the standard matrix had near 0.145
+// at hfov 63.5 while it was 0.0497 at hfov 81; the scene's reversed projection is a separate matrix). target_near > 0:
+// map through view distance with that near (reversed infinite target z = n_t / d; standard infinite target
+// z = 1 - n_t / d); target_near <= 0: the same near as the matrix (cam_hom_zfix).
+int cam_hom_zfix_n(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev, double target_near);
+// near plane of a ViewProj from its z mapping (STD: -zb / za; REV: zb / (1 - za); INF_REV: zb); 0 when not positive
+double cam_vp_near(const cam_vp_t *vp);
+// cam_cap_check with the target's near plane (target_near <= 0: the matrix's own, as cam_cap_check)
+int cam_cap_check_n(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float *samp, uint32_t n, uint32_t gw,
+                    float cell, int zrev, double target_near, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out);

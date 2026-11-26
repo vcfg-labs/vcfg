@@ -46,7 +46,9 @@ typedef struct {
     uint32_t unseen;                 // CAMLIVE: probes of this watched binding without a snapshot pair
     int32_t  prev_dw;
     float    fx, fy;                 // camtrust: intrinsics of the found ViewProj (cam_refind after a move)
-    uint8_t  zfix;                   // camcap R2: the depth target's Z convention differs from the matrix's (logged once)
+    uint8_t  zfix;                   // camcap R2: 1 + the candidate whose near the target took (R3), 0 = not logged yet
+    float    last_fx, last_near;     // camcap R3: the matrix of the last evaluation (zfix finds the scene's own near)
+    uint32_t last_eval;
     cam_trust_t tr;
 } gvcam_cand_t;
 
@@ -1246,14 +1248,34 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         if (hst == CAM_HOM_CUT) { c->cuts++; continue; }
         if (hst != CAM_HOM_OK) continue;
 
-        // camcap R2: a standard-Z matrix over a reversed depth target (or the reverse) needs the target's z mapped
-        if (cam_hom_zfix(&hom, &curr_vp, z_rev) && !c->zfix) {
-            c->zfix = 1u;
-            char tz[200];
-            snprintf(tz, sizeof(tz), "GVCAM zfix #%d: matrix %s Z, depth target %s Z: target z mapped into the matrix's "
-                     "convention (same near assumed, za %.4f zb %.5f)", ci, cam_zmode_name(c->zmode),
-                     z_rev ? "reversed" : "standard", curr_vp.za, curr_vp.zb);
-            gvcam_say(tz);
+        // camcap R2: a standard-Z matrix over a reversed depth target (or the reverse) needs the target's z mapped.
+        // R3: the target's near plane is the one of the scene's own projection when another candidate holds a matrix of
+        // the other Z convention with the same focal scale (+-2 %, evaluated in the last 2 evaluations); else the same
+        // near as this matrix is assumed
+        c->last_fx = (float)curr_vp.fx;
+        c->last_near = (float)cam_vp_near(&curr_vp);
+        c->last_eval = GCAM.evals;
+        if ((curr_vp.zmode == CAM_Z_STD) == (z_rev != 0)) {
+            int nk = -1;
+            for (int k = 0; k < GCAM.ncand; k++) {
+                const gvcam_cand_t *o = &GCAM.cand[k];
+                if (k == ci || !o->used || !o->vp_known || (o->zmode == CAM_Z_STD) == (curr_vp.zmode == CAM_Z_STD) ||
+                    !(o->last_near > 0.f) || GCAM.evals - o->last_eval > 2u) continue;
+                double dfx = (double)o->last_fx - curr_vp.fx;
+                if (dfx < 0) dfx = -dfx;
+                if (dfx <= 0.02 * curr_vp.fx) { nk = k; break; }
+            }
+            double n_t = nk >= 0 ? (double)GCAM.cand[nk].last_near : 0.0;
+            if (cam_hom_zfix_n(&hom, &curr_vp, z_rev, n_t) && c->zfix != (uint8_t)(nk + 2)) {
+                c->zfix = (uint8_t)(nk + 2);
+                char tz[260];
+                snprintf(tz, sizeof(tz), "GVCAM zfix #%d: matrix %s Z (near %.5f, fx %.3f), depth target %s Z: target near %.5f %s",
+                         ci, cam_zmode_name(c->zmode), cam_vp_near(&curr_vp), curr_vp.fx, z_rev ? "reversed" : "standard",
+                         nk >= 0 ? n_t : cam_vp_near(&curr_vp),
+                         nk >= 0 ? "from the scene's own projection (another candidate, same fx)" : "(same near assumed)");
+                gvcam_say(tz);
+                if (nk >= 0) { char tk[40]; snprintf(tk, sizeof(tk), "GVCAM zfix #%d: near source cand #%d", ci, nk); gvcam_say(tk); }
+            }
         }
         int eff_zrev = (c->zmode != CAM_Z_STD) ? 1 : z_rev;
         cam_eval_t ev;

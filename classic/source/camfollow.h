@@ -14,6 +14,13 @@
 #define CF_MAP_MARGIN() (16u << 20)   // gv.c: 2 MB under the dev switch camcap
 #endif
 #define CF_WALK_US 2000u
+// camcap R3 (gv.c): the dev switch follows the best candidate before 30/30 too, for the self-check ("untrusted")
+#ifndef CF_FOLLOW_ARMED
+#define CF_FOLLOW_ARMED() (GCAM.trusted_any)
+#endif
+#ifndef CF_FOLLOW_CAND
+#define CF_FOLLOW_CAND(c) ((c)->tr.trusted)
+#endif
 
 typedef struct {
     pm4_frame_t pf;
@@ -76,7 +83,7 @@ static void camfol_die(const char *why)
 // the follow runs: armed, the camera trusted by gvcam, not dead
 static int camfol_on(void)
 {
-    return g_cammv && g_camcb && !g_scan_only && GCAM.trusted_any && !CF.dead;
+    return g_cammv && g_camcb && !g_scan_only && CF_FOLLOW_ARMED() && !CF.dead;
 }
 
 // submit thread, g_lock held by the caller: keep this call's command buffers for the walk at the canvas build
@@ -147,7 +154,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     for (int k = 0; k < pl.nwatch && k < PM4_MAX_CAM_WATCH; k++) {
         int c = pl.watch_idx[k];
         // the trusted candidate: tr.trusted / layout are set once on the IO thread and never change after 30/30
-        if (c >= 0 && c < GVCAM_MAX_CAND && GCAM.cand[c].tr.trusted && pl.vp_known[k]) {
+        if (c >= 0 && c < GVCAM_MAX_CAND && CF_FOLLOW_CAND(&GCAM.cand[c]) && pl.vp_known[k]) {
             if ((pl.flags[k] & PM4_CAMF_CS) || pl.watch[k].stage == CAM_STAGE_CS || pl.prefer_gpu[k]) {
                 if (w_gpu < 0) w_gpu = k;
                 continue;

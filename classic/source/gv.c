@@ -1604,6 +1604,10 @@ static void evp_tick(uint64_t now);
 #define GVCAM_SPLIT_ON() (g_cammv)   // camsplit: derived ViewProj only with /data/bb_probe/cam_mv
 #define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))   // camcap: 2 MB like the pairs control block
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
+// camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
+#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && camcap_untrusted_ok()))
+#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !GCAM.trusted_any && (c)->vp_known && (c)->tr.good >= 1u &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS &&                                                !((c)->flags & PM4_CAMF_CS) && !(c)->prefer_gpu))
+static int camcap_untrusted_ok(void);
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
 #include "camcap.h"    // camcap: dev switch, the capture on a title with vectors + its self-check (inert without the file)
