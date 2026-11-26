@@ -19,6 +19,11 @@
 #ifndef CF_GPU_ONLY
 #define CF_GPU_ONLY(flags, stage, prefer) (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer))
 #endif
+// camcap R6b (gv.c): the memory a CPU copy of the camera CB needs (default: CPU-readable AND WB_ONION). CUSA08519's
+// view buffer is DirectMemory of another memory type (not WB_ONION, still CPU-readable): every copy was refused
+#ifndef CF_CPU_NEED
+#define CF_CPU_NEED (PROT_CPU_READ | MEM_WB_ONION)
+#endif
 #ifndef CF_FOLLOW_ARMED
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any)
 #endif
@@ -225,7 +230,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     uint32_t words[1024];
     int ok = va >= 0x100000ull && va < (1ull << 47) && !(va & 3ull);
     if (ok && srt_full) {
-        ok = mem_ok((uintptr_t)va, (size_t)ndw * 4u, PROT_CPU_READ | MEM_WB_ONION);
+        ok = mem_ok((uintptr_t)va, (size_t)ndw * 4u, CF_CPU_NEED);
         if (ok) {
             memcpy(words, (const void *)(uintptr_t)va, (size_t)ndw * 4u);
             if (nalt > 0u && cfx > 0.f) {
@@ -238,7 +243,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
                     uint32_t andw = ((alt_bytes[a] + 3u) & ~3u) / 4u;
                     if (andw > 1024u) andw = 1024u;
                     if (alt_va[a] < 0x100000ull || alt_va[a] >= (1ull << 47) || (alt_va[a] & 3ull) || andw < 16u) continue;
-                    if (!mem_ok((uintptr_t)alt_va[a], (size_t)andw * 4u, PROT_CPU_READ | MEM_WB_ONION)) continue;
+                    if (!mem_ok((uintptr_t)alt_va[a], (size_t)andw * 4u, CF_CPU_NEED)) continue;
                     const uint32_t *aw = (const uint32_t *)(uintptr_t)alt_va[a];
                     if (cam_refind_at(aw, andw, cfx, cfy, czm, &tod, &tlay)) {
                         int qa = (!want_w || (cam_extract_vp_at(aw, andw, tod, tlay, &tvp) && !tvp.cam_rel)) ? 2 : 1;
@@ -253,7 +258,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         }
     } else if (ok) {
         ok = od + 16u <= ndw && od + 16u <= 1024u &&
-             mem_ok((uintptr_t)(va + (uint64_t)od * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION) &&
+             mem_ok((uintptr_t)(va + (uint64_t)od * 4ull), 64u, CF_CPU_NEED) &&
              (!pair || mem_ok((uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION));
         if (ok) {
             memcpy(words + od, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
@@ -263,7 +268,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     if (ok && (layout & CAM_LAYOUT_SPLIT)) {   // camsplit: the World block of the per-object buffer too
         int64_t wd = (int64_t)od + 4 * (int64_t)CAM_SPLIT_K(layout);
         ok = wd >= 0 && (uint64_t)wd + 16u <= ndw && (uint64_t)wd + 16u <= 1024u &&
-             mem_ok((uintptr_t)(va + (uint64_t)wd * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION);
+             mem_ok((uintptr_t)(va + (uint64_t)wd * 4ull), 64u, CF_CPU_NEED);
         if (ok) memcpy(words + wd, (const void *)(uintptr_t)(va + (uint64_t)wd * 4ull), 64u);
     }
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);

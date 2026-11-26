@@ -106,8 +106,7 @@ static int camcap_untrusted_ok(void)
     for (int i = 0; i < GCAM.ncand; i++) {
         const gvcam_cand_t *c = &GCAM.cand[i];
         if (c->used && !c->dead && c->vp_known && (c->tr.good >= 1u || c->tr.checks >= 10u) && !c->cam_rel &&
-            c->stage != CAM_STAGE_CS &&
-            !c->prefer_gpu) return 1;
+            c->stage != CAM_STAGE_CS) return 1;
     }
     return 0;
 }

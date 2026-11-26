@@ -18,8 +18,8 @@
 // Pure 7-bit ASCII. License: MIT / project own code.
 
 #define CRW_FRAMES   6u
-#define CRW_BUFS     96u      // copied buffers per frame (cap)
-#define CRW_CB_BYTES 1024u    // bytes per buffer (cap)
+#define CRW_BUFS     48u      // copied buffers per frame (cap; round 6 used 34)
+#define CRW_CB_BYTES 2048u    // bytes per buffer (cap; CUSA08519's view buffer is 1900 B, the matrix at byte 1060)
 #define CRW_BINDS    24u      // bindings: <= 16 of the scan + <= 8 of the gvcam pool
 #define CRW_LW 480u
 #define CRW_LH 270u
@@ -56,7 +56,8 @@ typedef struct {                  // 32 bytes + data
     uint64_t va;
     uint32_t bytes;               // copied
     uint32_t res_bytes;           // size the walk resolved
-    uint32_t cpu_ok;              // 1 copied from CPU-readable memory
+    uint32_t cpu_ok;              // 1 copied (WB_ONION), 2 copied (CPU-readable, another memory type), 3 GPU-readable only
+                                  // (no bytes), 0 not readable
     uint32_t pad;
 } crw_buf_hdr_t;
 
@@ -68,7 +69,7 @@ typedef struct {
     uint32_t nbuf, dropped, walks, walk_us, unresolved;
     uint32_t have_luma, have_depth, have_f;
     uint32_t follow_ok;           // camcap's follow captured a matrix this frame (CF.ok && CF.seq == the follow's seq)
-    uint32_t pad0;
+    uint32_t copied;              // R6b: buffers with bytes
     uint64_t t_us;
     float    pan_px;              // mean |F| of this frame's harvest (subsample)
     float    follow_m[16];        // camcap's followed matrix of this frame (m_raw, row-major math), 0 when none
@@ -109,7 +110,7 @@ static struct {
     volatile int st;              // 0 idle, 1 armed, 2 capturing, 3 waiting for the last harvest, 4 to write
     uint32_t fe, fi, burst, pan_done, still_done;
     float    pan_thr;
-    volatile uint32_t seq_now, seq_frame, pan_run, still_run;
+    volatile uint32_t seq_now, seq_frame, pan_run, still_run, live_run;
     volatile float pan_last;
     uint32_t wait_n, aborts;
     uint64_t t_last, t0;
@@ -175,7 +176,7 @@ static void camraw_skip(void)
 {
     CRW.fe++;
     if (CRW.st == 2) {
-        CRW.st = 0; CRW.aborts++;
+        CRW.st = 5; CRW.aborts++;   // R6b: the IO thread gives the burst back and re-arms
         if (g_crm) pm4_defer_reset(&g_crm->dq);
     }
 }
@@ -243,16 +244,26 @@ static void camraw_frame_end(void)
                 bh->bind = b0 + k; bh->alt = a; bh->va = va; bh->res_bytes = nb;
                 uint32_t cb = (nb + 3u) & ~3u;
                 if (cb > CRW_CB_BYTES) cb = CRW_CB_BYTES;
-                if (va >= 0x100000ull && va < (1ull << 47) && !(va & 3ull) && cb >= 16u &&
-                    mem_ok((uintptr_t)va, cb, PROT_CPU_READ | MEM_WB_ONION)) {
+                int okv = va >= 0x100000ull && va < (1ull << 47) && !(va & 3ull) && cb >= 16u;
+                // R6b: round 6 asked for WB_ONION and refused the camera buffer (DirectMemory of another memory type)
+                uint32_t how = !okv ? 0u : mem_ok((uintptr_t)va, cb, PROT_CPU_READ | MEM_WB_ONION) ? 1u
+                             : mem_ok((uintptr_t)va, cb, PROT_CPU_READ) ? 2u : mem_ok((uintptr_t)va, cb, PROT_GPU_READ) ? 3u : 0u;
+                if (how == 1u || how == 2u) {
                     memcpy(fr->data[fr->nbuf], (const void *)(uintptr_t)va, cb);
-                    bh->bytes = cb; bh->cpu_ok = 1u;
+                    bh->bytes = cb;
+                    fr->copied++;
                 }
+                bh->cpu_ok = how;
                 fr->nbuf++;
             }
         }
     }
     pm4_defer_reset(&g_crm->dq);
+    if (!fr->copied) {   // R6b: a frame without buffers: the burst is not usable, abort it and let the IO thread re-arm
+        CRW.st = 5;
+        CRW.aborts++;
+        return;
+    }
     if (++CRW.fi >= CRW_FRAMES) { CRW.st = 3; CRW.wait_n = 0; }
 }
 
@@ -269,6 +280,8 @@ void gv_camraw_harvest(uint32_t seq, const volatile uint8_t *l2, const volatile 
         }
         pan = n ? (float)(s / n) : -1.f;
         CRW.pan_last = pan;
+        int live = l2 && zb && fc;   // R6b: arm only while luma, depth and F all come
+        if (live) CRW.live_run++; else CRW.live_run = 0;
         if (pan >= CRW.pan_thr) { CRW.pan_run++; CRW.still_run = 0; }
         else if (pan >= 0.f && pan < 1.0f) { CRW.still_run++; CRW.pan_run = 0; }
         else { CRW.pan_run = 0; CRW.still_run = 0; }
@@ -333,7 +346,19 @@ static void camraw_io_tick(uint64_t now)
         }
         return;
     }
+    if (CRW.st == 5) {   // R6b: aborted on the submit thread (a frame without buffers): give the burst back, re-arm later
+        crw_head_t *h = g_crm ? &g_crm->head : NULL;
+        if (h && h->trigger == 1u && CRW.pan_done) CRW.pan_done--;
+        else if (h && h->trigger == 2u && CRW.still_done) CRW.still_done--;
+        char t[160];
+        snprintf(t, sizeof(t), "CAMRAW burst %u aborted at frame %u of %u (no buffer copied): re-armed later (aborts %u)",
+                 h ? h->burst : 0u, CRW.fi, CRW_FRAMES, CRW.aborts);
+        gvcam_say(t);
+        CRW.st = 0;
+        return;
+    }
     if (CRW.st != 0 || CRW.nomem) return;
+    if (__atomic_load_n(&CRW.live_run, __ATOMIC_ACQUIRE) < 3u) return;   // R6b: luma + depth + F live for 3 harvests
     if (CRW.pan_done >= CRW_BURSTS_PAN && CRW.still_done) return;
     if (CRW.t_last && now - CRW.t_last < CRW_GAP_US) return;
     int pan = CRW.pan_done < CRW_BURSTS_PAN && __atomic_load_n(&CRW.pan_run, __ATOMIC_ACQUIRE) >= 3u;

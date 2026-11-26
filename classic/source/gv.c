@@ -1607,11 +1607,15 @@ static void evp_tick(uint64_t now);
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 // camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))
-#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS && !(c)->prefer_gpu))
+#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS))
 static int camcap_untrusted_ok(void);
 // camcap R5: a VS / PS buffer that is also bound in a CS is still CPU-written (CUSA08519 vs:4:8, cs_taa 1): follow it
-#define CF_GPU_ONLY(flags, stage, prefer) (((flags) & PM4_CAMF_CS) && !(g_camcap && !g_camcap_r2 && \
-                                           ((flags) & (PM4_CAMF_VS | PM4_CAMF_PS))) || (stage) == CAM_STAGE_CS || (prefer))
+// R6b: under camcap prefer_gpu does not mean GPU-written either: gvcam sets it when its own (WB_ONION-only) CPU copy
+// found nothing; the follow reads any CPU-readable memory (CF_CPU_NEED) and refuses only a CS-stage binding
+#define CF_GPU_ONLY(flags, stage, prefer) ((g_camcap && !g_camcap_r2) ? \
+    ((stage) == CAM_STAGE_CS || (((flags) & PM4_CAMF_CS) && !((flags) & (PM4_CAMF_VS | PM4_CAMF_PS)))) : \
+    (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer)))
+#define CF_CPU_NEED ((g_camcap && !g_camcap_r2) ? PROT_CPU_READ : (PROT_CPU_READ | MEM_WB_ONION))
 #define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (g_camcap && !g_camcap_r2 && camcap_stuck_retry((st0), (st1), (d0), (d1)))
 #define GVCAM_OFFSET_EVAL(bank, ci, gw, gh, zrev_t, eff_zrev, ev) \
     do { if (g_camcap && !g_camcap_r2) camcap_offset_eval((bank), (ci), (gw), (gh), (zrev_t), (eff_zrev), (ev)); } while (0)
