@@ -305,7 +305,13 @@ static void camraw_io_tick(uint64_t now)
     if (!CRW.t0) CRW.t0 = now;
     if (CRW.st == 3) {   // wait for the last frame's harvest (one canvas build later), at most ~1 s of ticks
         crw_frame_t *last = g_crm ? &g_crm->fr[CRW_FRAMES - 1u] : NULL;
-        if (!last || last->seq_h || !last->seq || ++CRW.wait_n > 300u) CRW.st = 4;
+        if (!last || last->seq_h || !last->seq || ++CRW.wait_n > 300u) {
+            CRW.st = 4;
+            // R7: a burst whose tier data did not come for every frame (the tier stopped after arming: harvest seq 0) is
+            // given back and re-armed instead of written
+            for (uint32_t i = 0; last && i < CRW_FRAMES; i++)
+                if (!g_crm->fr[i].have_luma || !g_crm->fr[i].have_depth || !g_crm->fr[i].have_f) { CRW.st = 5; CRW.aborts++; break; }
+        }
         return;
     }
     if (CRW.st == 4 && g_crm) {
