@@ -1,10 +1,11 @@
 ; user_sgprs=2
 ; tgid_y=1
-; ME1C (CAMVEC, CAMCAP round 7): me1 with slot 9 = the followed camera's vector of this L1 block (cv8: +0x310 V#CAM1,
+; ME1C (CAMVEC, CAMCAP round 7): me1 with slot 9 = the followed camera's vector of this L1 block (cv8: +0x2B0 V#CAM1,
 ; 120 x 68 float2, display px B -> A, -> L1 px x 0.5 rounded) instead of gm8's single translation; a block without a
 ; camera vector (NaN) keeps gm8's. Dispatched INSTEAD of me1 only on a tier frame with a valid camera pair. gm8's
-; translation still drives the 'still' test and every other term. +0x320 V#CAMST: dword 1 += 1 per block whose phase-1
-; winner is slot 9 with the camera vector, dword 2 += 1 per block that had a camera vector. The rest is me1, unchanged.
+; translation still drives the 'still' test and every other term. +0x2D0 V#CAMST: dword 2 += 1 per block whose phase-1
+; winner is slot 9 with a camera vector > 1 L1 px from gm8's, dword 3 += 1 per block with a camera vector, dword 4 +=
+; |camera - gm8| (L1 px, x + y) of those blocks. The rest is me1, unchanged.
 ; mode 8.4, pass 6: raw motion field (filtered by mf8 afterwards) on L1 (960x540), 120 x 68 blocks of 8x8 (= 16x16 full-res px), on the MID grid.
 ; dispatch 30 x 68 groups; lane = block (tid>>4) * 16 + slot (tid&15): 4 blocks per wave, 16 candidate slots each.
 ;  phase 1: 4 nearest L2 vectors (x2) + 5 symmetric temporal predictors (same, +x, +y, -x, -y) + zero
@@ -509,7 +510,7 @@ entry:
   %cy0 = select i1 %ist, i32 %tdy, i32 0
   %is9 = icmp eq i32 %sub, 9
   ; ---- CAMVEC: the camera vector of this L1 block (display px) -> L1 px, else gm8's translation
-  %pcm = getelementptr i8, ptr addrspace(4) %tbl, i64 784
+  %pcm = getelementptr i8, ptr addrspace(4) %tbl, i64 688
   %vcm = load <4 x i32>, ptr addrspace(4) %pcm, align 16, !invariant.load !0
   %crow = mul i32 %gy, 120
   %cidx = add i32 %crow, %bx
@@ -690,13 +691,23 @@ entry:
   %cvcnt = and i1 %cvs0, %cok
   br i1 %cvcnt, label %cvst, label %cvst_done
 cvst:
-  %cvpst = getelementptr i8, ptr addrspace(4) %tbl, i64 800
+  %cvpst = getelementptr i8, ptr addrspace(4) %tbl, i64 720
   %cvvst = load <4 x i32>, ptr addrspace(4) %cvpst, align 16, !invariant.load !0
-  %cvold2 = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 8, i32 0, i32 0)
-  %cvwon = icmp eq i32 %w1, 9
+  %cvold2 = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 12, i32 0, i32 0)
+  %cvgx = sub i32 %c9x, %gmx2
+  %cvgy = sub i32 %c9y, %gmy2
+  %cvgax = call i32 @llvm.abs.i32(i32 %cvgx, i1 false)
+  %cvgay = call i32 @llvm.abs.i32(i32 %cvgy, i1 false)
+  %cvgs = add i32 %cvgax, %cvgay
+  %cvold4 = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 %cvgs, <4 x i32> %cvvst, i32 16, i32 0, i32 0)
+  %cvwon0 = icmp eq i32 %w1, 9
+  %cvg0 = icmp sgt i32 %cvgax, 1
+  %cvg1 = icmp sgt i32 %cvgay, 1
+  %cvgd = or i1 %cvg0, %cvg1
+  %cvwon = and i1 %cvwon0, %cvgd
   br i1 %cvwon, label %cvst9, label %cvst_done
 cvst9:
-  %cvold1 = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 4, i32 0, i32 0)
+  %cvold1 = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 8, i32 0, i32 0)
   br label %cvst_done
 cvst_done:
   %cpk = call i32 @pack(i32 %cdx, i32 %cdy)

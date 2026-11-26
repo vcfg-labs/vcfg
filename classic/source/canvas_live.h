@@ -103,6 +103,7 @@ static void cv_c236_release(const char *why);
 #define CV_EGO_MAX_DROPS 5u
 #define CV_EGO_SH_TAKE 4u                   /* unconfirmed egomo shadow duty cycle: 4 / 32 frames (~0.5 ms/frame avg) */
 _Static_assert(CV_TABLE_BYTES <= CV_EGO_TAB && CV_EGO_TAB + 256u <= CV_STAMPS, "egomo table");
+_Static_assert(CV_EGO_TAB + 256u <= 0xF00u && 0xFA0u + 32u <= CV_STAMPS, "CAMVEC (dev): cv8 table 0xF00, counters 0xFA0");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_EGO_STAMP && CV_EGO_STAMP + CV_EGO_NSTAMPS * 8u <= CV_DCB, "egomo stamps");
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 256u) * 4u <= CV_SLOT_BYTES, "egomo probed DCB");
 static void *cv_ego_buf;
@@ -3294,6 +3295,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #if CV_CAMCAP
         cv_c236_cv_zt = zread ? t + CV_ZTEX / 4u : NULL;   /* CAMVEC (dev): the game depth T# of this build */
         cv_c236_cv_zrev = (uint32_t)(zrev != 0);
+        cv_c236_cv_page = page;   /* R7b: the cv8 table + counters live in the canvas page (0xF00..0xFC0) */
 #endif
         uint32_t *q = cv_c236_emit(p, ts, B, history, mid, pitch, tile, dfmt, slot, seq, handle, mid_index, c236_cold,
                                    c236_rep, c236_fresh, &c236_par, &wst, &zc);

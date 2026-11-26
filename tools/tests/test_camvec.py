@@ -35,9 +35,18 @@ def part_a():
     m1 = (SH / 'me1c.ll').read_text(encoding='utf-8')
     assert '%cvxq = fmul float %cvx, 0.125' in m3 and '%tvxq = fmul float %tvx, 0.125' in m3, 'me3c: L3 scale as the temporal'
     assert '%ax = select i1 %is2, i32 %cdx, i32 %ax1' in m3 and '%vala = icmp ult i32 %tid, %nlan' in m3
-    assert 'getelementptr i8, ptr addrspace(4) %tbl, i64 768' in m3 and 'i64 800' in m3        # +0x300, +0x320
+    assert 'getelementptr i8, ptr addrspace(4) %tbl, i64 672' in m3 and 'i64 720' in m3        # +0x2A0, +0x2D0
     assert '%cvxh = fmul float %cvx, 0.5' in m1 and '%cx9 = select i1 %is9, i32 %s9x, i32 %cx0' in m1
-    assert 'getelementptr i8, ptr addrspace(4) %tbl, i64 784' in m1                           # +0x310
+    assert 'getelementptr i8, ptr addrspace(4) %tbl, i64 688' in m1 and 'i64 720' in m1        # +0x2B0, +0x2D0
+    # R7b counters: me3c dword 0 (camera won, > 1 L3 px from zero and temporal), 1 (blocks with a camera vector),
+    # 5 (camera won); me1c dword 2 (slot 9 won, > 1 L1 px from gm8), 3 (blocks with a camera vector), 4 (sum |cam - gm8|)
+    for a, b in (('%cvoldd', 'i32 0, i32 0, i32 0'), ('%cvold', 'i32 4, i32 0, i32 0'), ('%cvoldw', 'i32 20, i32 0, i32 0')):
+        assert a + ' = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, ' + b in m3, a
+    assert '%cvd = and i1 %cvz, %cvq' in m3 and '%cvcnt = and i1 %cvt0, %cok' in m3
+    for a, b in (('%cvold1', 'i32 1, <4 x i32> %cvvst, i32 8,'), ('%cvold2', 'i32 1, <4 x i32> %cvvst, i32 12,'),
+                 ('%cvold4', 'i32 %cvgs, <4 x i32> %cvvst, i32 16,')):
+        assert a + ' = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(' + b in m1, a
+    assert '%cvwon = and i1 %cvwon0, %cvgd' in m1
     # me3c / me1c are me3 / me1 plus the CAMVEC lines only
     for base, var in (('me3.ll', 'me3c.ll'), ('me1.ll', 'me1c.ll')):
         a = (SH / base).read_text(encoding='utf-8').splitlines()
@@ -46,12 +55,19 @@ def part_a():
         removed = [l for l in a if l not in set(b)]
         assert len(removed) <= 12, (var, removed)
     ct = (SRC / 'c236tier.h').read_text(encoding='utf-8')
-    for s in ('make_v(tb + 192, wk + CV_C236_CAM3', 'make_v(tb + 196, wk + CV_C236_CAM1', 'make_v(tb + 200,',
-              'uint64_t ctab = tbl + 0x340u;', 'C236_DISPATCH(15u, 12u)'):
+    for s in ('make_v(tb + 168, wk + CV_C236_CAM3', 'make_v(tb + 172, wk + CV_C236_CAM1', 'make_v(tb + 180,',
+              'cv_c236_cv_page + CV_C236_CVT_OFF', 'C236_DISPATCH(15u, 12u)'):
         assert s in ct, s
+    assert 'CV_C236_CVS_OFF 0xFA0u' in ct and 'CV_C236_CVT_OFF 0xF00u' in ct
+    mc = (SRC / 'main.c').read_text(encoding='utf-8')
+    assert 'g_gpu + SLOT0 + slot * SLOT_SZ + 0xE00' in mc, 'the flip tail of the slot page (the R7 collision)'
+    offs = [int(x) for x in re.findall(r'make_v\(tb \+ (\d+)', ct)]
+    assert max(offs) * 4 + 16 <= 0x300, ('a 2.36 table entry reaches the slot page tail at 0xE00', max(offs))
+    for x in ('tb + 192', 'tb + 196', 'tb + 200', 'tb + 208', 'tb + 248'):
+        assert x not in ct, x
     cc = (SRC / 'camcap.h').read_text(encoding='utf-8')
     assert 'cam_hom_zfix_n(&hom, &CF.vp, zrev, camcap_target_near(&CF.vp, zrev));' in cc
-    print('A cv8 camvec == xcam8 camvec (bit-exact); me3c lane 2 / x0.125, me1c slot 9 / x0.5; table +0x300/+0x310/+0x320; '
+    print('A cv8 camvec == xcam8 camvec (bit-exact); me3c lane 2 / x0.125, me1c slot 9 / x0.5; table +0x2A0/+0x2B0/+0x2D0 (below the slot page flip tail at 0xE00); '
           'CPU H = cam_homography + zfix')
 
 
@@ -73,7 +89,7 @@ static void make_vp(double yaw, double pitch, double M[16])
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += P[i*4+k] * V[k*4+j]; M[i*4+j] = s; }
 }
 /* the sky dome's texture at the world direction of display pixel (px, py) of a camera (yaw, pitch) */
-static double tex(double yaw, double pitch, double px, double py)
+static double tex_k(double yaw, double pitch, double px, double py, double k)
 {
     double xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
     double rx = xn / FX, ry = yn / FY, rz = 1.0;
@@ -82,8 +98,12 @@ static double tex(double yaw, double pitch, double px, double py)
     double w[3]; for (int i = 0; i < 3; i++) w[i] = r[i] * rx + u[i] * ry + f[i] * rz;
     double n = dsq(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
     double a = w[0] / n, b = w[1] / n, c = w[2] / n;
-    return 128 + 50 * dsin(23 * a + 7 * b) * dcos(19 * b - 5 * c) + 35 * dsin(41 * c + 13 * a) + 25 * dcos(57 * a - 31 * b + 11 * c);
+    return 128 + 50 * dsin(k * (23 * a + 7 * b)) * dcos(k * (19 * b - 5 * c)) + 35 * dsin(k * (41 * c + 13 * a)) +
+           25 * dcos(k * (57 * a - 31 * b + 11 * c));
 }
+/* L3 the coarse texture; L1 a 5x finer one (an L1 block needs texture at its own scale for a sharp SAD minimum) */
+static double tex(double yaw, double pitch, double px, double py) { return tex_k(yaw, pitch, px, py, 1.0); }
+static double tex1(double yaw, double pitch, double px, double py) { return tex_k(yaw, pitch, px, py, 5.0); }
 static float A3[135][240], B3[135][240];
 static float A1[540][960], B1[540][960];
 static float atA3(int y, int x) { if (x < 0) x = 0; if (x > 239) x = 239; if (y < 0) y = 0; if (y > 134) y = 134; return A3[y][x]; }
@@ -120,7 +140,7 @@ int main(void)
             for (int y = 0; y < 135; y++) for (int x = 0; x < 240; x++) {
                 A3[y][x] = (float)tex(yA, pA, x * 8 + 4, y * 8 + 4); B3[y][x] = (float)tex(yB, pB, x * 8 + 4, y * 8 + 4); }
             for (int y = 0; y < 540; y++) for (int x = 0; x < 960; x++) {
-                A1[y][x] = (float)tex(yA, pA, x * 2 + 1, y * 2 + 1); B1[y][x] = (float)tex(yB, pB, x * 2 + 1, y * 2 + 1); }
+                A1[y][x] = (float)tex1(yA, pA, x * 2 + 1, y * 2 + 1); B1[y][x] = (float)tex1(yB, pB, x * 2 + 1, y * 2 + 1); }
         }
         /* me3: L3 blocks (8x8 at L3 = 64 px), the candidate at the block centre (64 bx + 32, 64 by + 32), sky z = 0 */
         int n3 = 0, ok3 = 0, flip3 = 0, n1 = 0, ok1 = 0, ok1b = 0, flip1 = 0;
@@ -157,7 +177,7 @@ int main(void)
                ok1, n1, ok1b, flip1);
         if (!swap) {
             ASSERT(ok3 * 10 >= n3 * 9 && flip3 * 10 >= n3 * 9);
-            ASSERT(ok1b * 100 >= n1 * 85 && ok1 * 100 >= n1 * 70 && flip1 * 10 >= n1 * 9);   /* see the report: 76 % / 88 % */
+            ASSERT(ok1 * 10 >= n1 * 9 && flip1 * 10 >= n1 * 9);
             ASSERT(fabs(sum_dx / n3) > 10.0);   /* a real pan (about 45 display px) */
         } else {
             ASSERT(ok3 * 10 < n3 * 2 && ok1b * 10 < n1 * 2);   /* the wrong reference misses */

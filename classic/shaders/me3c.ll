@@ -1,10 +1,11 @@
 ; user_sgprs=2
 ; tgid_y=1
 ; ME3C (CAMVEC, CAMCAP round 7): me3 with a THIRD phase-A centre, the followed camera's vector of this L3 block (cv8:
-; +0x300 V#CAM3, 30 x 17 float2, display px B -> A, -> L3 px x 0.125 rounded like the temporal predictor), same bias as
+; +0x2A0 V#CAM3, 30 x 17 float2, display px B -> A, -> L3 px x 0.125 rounded like the temporal predictor), same bias as
 ; the temporal centre; dispatched INSTEAD of me3 only on a tier frame with a valid camera pair (the CPU decides), so a
-; frame without one runs me3 unchanged. NaN (no vector) -> the lane is not a candidate. +0x320 V#CAMST: dword 0 += 1 per
-; block whose phase-A winner is the camera centre (for the 'C236 camvec' line). The rest is me3 (below), unchanged.
+; frame without one runs me3 unchanged. NaN (no vector) -> the lane is not a candidate. +0x2D0 V#CAMST: dword 0 += 1 per
+; block whose phase-A winner is the camera centre AND differs from zero and from the temporal centre by > 1 L3 px,
+; dword 1 += 1 per block with a camera vector, dword 5 += 1 per camera win (any) (the 'C236 camvec' line). The rest is me3 (below), unchanged.
 ; mode 8.2, pass 2: coarse motion on L3 (240x135), 30 x 17 blocks of 8x8 (= 64x64 full-res px), CUR grid
 ; (unidirectional SAD: cur block at X, prev block at X + d). One group (64 lanes) per block.
 ; Why the cur grid: a block on a fast object can only match the object itself. With the bilateral (mid grid) search of
@@ -372,7 +373,7 @@ entry:
   %tdx = call i32 @rnd(float %tvxq)
   %tdy = call i32 @rnd(float %tvyq)
   ; ---- CAMVEC: the camera vector of this L3 block (display px) -> L3 px
-  %pcm = getelementptr i8, ptr addrspace(4) %tbl, i64 768
+  %pcm = getelementptr i8, ptr addrspace(4) %tbl, i64 672
   %vcm = load <4 x i32>, ptr addrspace(4) %pcm, align 16, !invariant.load !0
   %crow = mul i32 %gy, 30
   %cidx = add i32 %crow, %gx
@@ -419,12 +420,31 @@ entry:
   %cx = select i1 %usecam, i32 %cdx, i32 %cx0
   %cy = select i1 %usecam, i32 %cdy, i32 %cy0
   %cvt0 = icmp eq i32 %tid, 0
-  %cvcnt = and i1 %cvt0, %usecam
+  %cvcnt = and i1 %cvt0, %cok
   br i1 %cvcnt, label %cvst, label %pre
 cvst:
-  %cvpst = getelementptr i8, ptr addrspace(4) %tbl, i64 800
+  %cvpst = getelementptr i8, ptr addrspace(4) %tbl, i64 720
   %cvvst = load <4 x i32>, ptr addrspace(4) %cvpst, align 16, !invariant.load !0
-  %cvold = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 0, i32 0, i32 0)
+  %cvold = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 4, i32 0, i32 0)
+  br i1 %usecam, label %cvsw, label %pre
+cvsw:
+  %cvoldw = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 20, i32 0, i32 0)
+  %cvax = call i32 @llvm.abs.i32(i32 %cdx, i1 false)
+  %cvay = call i32 @llvm.abs.i32(i32 %cdy, i1 false)
+  %cvbx = sub i32 %cdx, %tdx
+  %cvby = sub i32 %cdy, %tdy
+  %cvtx = call i32 @llvm.abs.i32(i32 %cvbx, i1 false)
+  %cvty = call i32 @llvm.abs.i32(i32 %cvby, i1 false)
+  %cvz0 = icmp sgt i32 %cvax, 1
+  %cvz1 = icmp sgt i32 %cvay, 1
+  %cvz = or i1 %cvz0, %cvz1
+  %cvq0 = icmp sgt i32 %cvtx, 1
+  %cvq1 = icmp sgt i32 %cvty, 1
+  %cvq = or i1 %cvq0, %cvq1
+  %cvd = and i1 %cvz, %cvq
+  br i1 %cvd, label %cvsd, label %pre
+cvsd:
+  %cvoldd = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 1, <4 x i32> %cvvst, i32 0, i32 0, i32 0)
   br label %pre
 pre:
   ; ---- phase B: full search +-14x+-7 around the centre (29x15 = 435 candidates, raster order), lane handles k = tid + 64 i
