@@ -8,6 +8,8 @@
     w = 0 cells, 6 % moving-object outliers, sky) -> median far error < 0.5 px and >= 90 % within 2 px, for an infinite
     reversed-Z camera (rho = z_hw) and a standard-Z one (rho = 1 - z_hw, depth_near's key); the matrices of another
     pair (one frame late) or swapped -> large errors; a still camera -> |cam| and |F| medians < 1 px (no vote).
+    R2: the CUSA08519 matrix (standard infinite Z) over a reversed depth target: cam_hom_zfix maps the target's z
+    (< 0.5 px); without it most samples are off by > 50 px, as on the console.
  C. Wiring (read in the sources): the switch is dev-only and inert without its file, the canvas never reads the camera
     under camcap (gv_cam_mv_on 0), the capture runs in gv_frame_end before the follow's list is spent, the margin macro,
     the c236 harvest hook only with CV_CAMCAP (main.c dev builds), the LOCK vote goes through gv_cam_mv_confirm.
@@ -134,10 +136,78 @@ int main(void)
     ASSERT(cam_cap_check(&va, &vb, samp, 3600, 80, 24.f, 0, 1920, 1080, &k) == CAM_HOM_OK);
     show("standard Z, right pair, rho = 1 - z_hw", &k);
     ASSERT(k.n_far >= 1000 && k.med_far < 0.5f && k.in2_far > 0.9f);
-    ASSERT(cam_cap_check(&va, &vb, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
-    show("standard Z read as reversed (wrong key)", &k);
-    ASSERT(k.med_all > k.med_far || k.in2_all < 0.9f);
     ASSERT(cam_cap_check(0, &vb, samp, 3600, 80, 24.f, 0, 1920, 1080, &k) == CAM_HOM_BAD && k.n_w == 0);
+    /* R2: the CUSA08519 case (console run 2026-11-26 20:55, evpack part A, frame 6944, vs:12:24 +265 dw): a world
+       ViewProj in standard INFINITE Z (z = 1 - 0.0497 / d) over a REVERSED infinite depth target (z = 0.05 / d, the
+       camera-relative projection of the same camera). Camera A = B moved 2 cm sideways. Without the z mapping a far point
+       (z ~ 0) is read as the near plane: hundreds of px; with cam_hom_zfix the right motion. */
+    {
+        static const uint32_t wb[16] = { 0xbf2ac43bu, 0xbf76a7c1u, 0x00000000u, 0xc4f3ad19u, 0x3eea4574u, 0xbea23156u,
+            0x40007cf6u, 0xc2a0704eu, 0x3f4ad700u, 0xbf0c6e8cu, 0xbe88b29bu, 0x42869073u, 0x3f4ad6bdu, 0xbf0c6e5eu,
+            0xbe88b26eu, 0x4286a9e1u };
+        double MB2[16], MA2[16];
+        for (int i = 0; i < 16; i++) { float f; memcpy(&f, &wb[i], 4); MB2[i] = f; }
+        double rn = 0;
+        for (int c = 0; c < 3; c++) rn += MB2[c] * MB2[c];
+        rn = 1.0 / __builtin_sqrt(rn);
+        double dc[3] = { MB2[0] * rn * 0.02, MB2[1] * rn * 0.02, MB2[2] * rn * 0.02 };   /* 2 cm along camera right */
+        for (int r = 0; r < 4; r++) {   /* M_A = M_B * Translate(dc): the camera of A sits 2 cm to the left */
+            for (int c = 0; c < 3; c++) MA2[r * 4 + c] = MB2[r * 4 + c];
+            MA2[r * 4 + 3] = MB2[r * 4 + 3] + MB2[r * 4] * dc[0] + MB2[r * 4 + 1] * dc[1] + MB2[r * 4 + 2] * dc[2];
+        }
+        uint32_t wa[16];
+        for (int i = 0; i < 16; i++) { float f = (float)MA2[i]; memcpy(&wa[i], &f, 4); MA2[i] = f; }
+        cam_vp_t a2, b2;
+        ASSERT(cam_extract_vp_at(wa, 16, 0, CAM_LAYOUT_ROW, &a2) && cam_extract_vp_at(wb, 16, 0, CAM_LAYOUT_ROW, &b2));
+        ASSERT(b2.zmode == CAM_Z_STD && b2.fx > 1.17 && b2.fx < 1.175);
+        /* samples: the cell's ray in B at distance d (2.7 .. 300, 1/7 sky), the target's z = 0.05 / d, truth by M_A */
+        double inv[16];
+        { /* B's inverse for the rays: solve by Gauss-Jordan */
+            double m[4][8];
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 8; c++) m[r][c] = c < 4 ? MB2[r * 4 + c] : (c - 4 == r);
+            for (int c = 0; c < 4; c++) {
+                int pv = c; for (int r = c + 1; r < 4; r++) if ((m[r][c] < 0 ? -m[r][c] : m[r][c]) > (m[pv][c] < 0 ? -m[pv][c] : m[pv][c])) pv = r;
+                for (int k2 = 0; k2 < 8; k2++) { double t = m[c][k2]; m[c][k2] = m[pv][k2]; m[pv][k2] = t; }
+                double d0 = m[c][c]; for (int k2 = 0; k2 < 8; k2++) m[c][k2] /= d0;
+                for (int r = 0; r < 4; r++) if (r != c) { double f = m[r][c]; for (int k2 = 0; k2 < 8; k2++) m[r][k2] -= f * m[c][k2]; }
+            }
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) inv[r * 4 + c] = m[r][c + 4];
+        }
+        float raw_med_src[3600];
+        uint32_t nraw = 0;
+        cam_hom_t hraw;
+        ASSERT(cam_homography(&a2, &b2, &hraw) == CAM_HOM_OK);
+        for (int i = 0; i < 3600; i++) {
+            float *sm = samp + i * 4;
+            double px = (i % 80) * 24.0 + 12.0, py = (i / 80) * 24.0 + 12.0, xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
+            int sky = (i % 7) == 0;
+            double d = 2.7 + 300.0 * rnd() * rnd();
+            double zb_std = sky ? 1.0 : 1.0 - 0.0496674 / d;            /* the matrix's own z of that point */
+            double cB[4] = { xn, yn, zb_std, 1.0 }, X[4], cA[4];
+            for (int r = 0; r < 4; r++) X[r] = inv[r * 4] * cB[0] + inv[r * 4 + 1] * cB[1] + inv[r * 4 + 2] * cB[2] + inv[r * 4 + 3];
+            clip(MA2, X, cA);
+            sm[0] = sm[1] = 0; sm[3] = 0; sm[2] = (float)(sky ? 0.0 : 0.05 / d);   /* depth_near key = reversed z_hw */
+            if (!(cA[3] > 1e-9 || cA[3] < -1e-9)) continue;
+            double ex = (cA[0] / cA[3] + 1) * 960.0 - px, ey = (1 - cA[1] / cA[3]) * 540.0 - py;
+            sm[0] = (float)ex; sm[1] = (float)ey; sm[3] = 1.f;
+            float vx, vy;
+            if (cam_reproj_px(&hraw, px, py, sm[2], 1920, 1080, &vx, &vy))
+                raw_med_src[nraw++] = cam_sqrtf((vx - sm[0]) * (vx - sm[0]) + (vy - sm[1]) * (vy - sm[1]));
+            else raw_med_src[nraw++] = 1e9f;
+        }
+        uint32_t big = 0;
+        for (uint32_t i = 0; i < nraw; i++) big += raw_med_src[i] > 50.f;
+        ASSERT(cam_cap_check(&a2, &b2, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
+        show("R2 CUSA08519 std-inf matrix, reversed target", &k);
+        printf("B R2 without the z mapping: %u of %u samples off by > 50 px (round 1 behaviour)\n", big, nraw);
+        ASSERT(big * 2u > nraw);
+        ASSERT(k.n_far >= 1000 && k.med_far < 0.5f && k.in2_far > 0.95f && k.med_all < 0.5f);
+        cam_hom_t hz = hraw;
+        ASSERT(cam_hom_zfix(&hz, &b2, 1) == 1 && cam_hom_zfix(&hz, &a2, 1) == 1);   /* applies (twice = test only) */
+        hz = hraw;
+        ASSERT(cam_hom_zfix(&hz, &b2, 0) == 0);   /* conventions agree: H untouched */
+        for (int i = 0; i < 16; i++) ASSERT(hz.h[i] == hraw.h[i]);
+    }
     printf("B self-check: right pair < 0.5 px median, one frame late / swapped >> 2 px, still camera = no vote\n");
     return 0;
 }

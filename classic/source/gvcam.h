@@ -46,6 +46,7 @@ typedef struct {
     uint32_t unseen;                 // CAMLIVE: probes of this watched binding without a snapshot pair
     int32_t  prev_dw;
     float    fx, fy;                 // camtrust: intrinsics of the found ViewProj (cam_refind after a move)
+    uint8_t  zfix;                   // camcap R2: the depth target's Z convention differs from the matrix's (logged once)
     cam_trust_t tr;
 } gvcam_cand_t;
 
@@ -1245,6 +1246,15 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         if (hst == CAM_HOM_CUT) { c->cuts++; continue; }
         if (hst != CAM_HOM_OK) continue;
 
+        // camcap R2: a standard-Z matrix over a reversed depth target (or the reverse) needs the target's z mapped
+        if (cam_hom_zfix(&hom, &curr_vp, z_rev) && !c->zfix) {
+            c->zfix = 1u;
+            char tz[200];
+            snprintf(tz, sizeof(tz), "GVCAM zfix #%d: matrix %s Z, depth target %s Z: target z mapped into the matrix's "
+                     "convention (same near assumed, za %.4f zb %.5f)", ci, cam_zmode_name(c->zmode),
+                     z_rev ? "reversed" : "standard", curr_vp.za, curr_vp.zb);
+            gvcam_say(tz);
+        }
         int eff_zrev = (c->zmode != CAM_Z_STD) ? 1 : z_rev;
         cam_eval_t ev;
         cam_eval_grid(&hom, g_gcc->yf0, g_gcc->yf1, g_gcc->zbuf, 2u, eff_zrev,

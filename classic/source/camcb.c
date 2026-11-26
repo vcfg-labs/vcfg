@@ -1328,6 +1328,7 @@ int cam_cap_check(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float 
     cam_hom_t hom;
     out->status = cam_homography(prev_vp, curr_vp, &hom);
     if (out->status != CAM_HOM_OK) return out->status;
+    cam_hom_zfix(&hom, curr_vp, zrev);   // R2: the target's convention -> the matrix's
     // pass 1: the median depth key of the valid samples (bigger key = nearer)
     uint16_t zh[CAM_CAP_ZBINS];
     memset(zh, 0, sizeof(zh));
@@ -1381,4 +1382,19 @@ double cam_hfov_deg(double fx)
 {
     if (!(fx > 0.0)) return 0.0;
     return 2.0 * cam_atan2(1.0, fx) * (180.0 / 3.14159265358979323846);
+}
+
+int cam_hom_zfix(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev)
+{
+    if (!hom || !curr_vp || hom->status != CAM_HOM_OK) return 0;
+    double a, b;
+    if (curr_vp->zmode == CAM_Z_STD && target_zrev) { a = curr_vp->za; b = -curr_vp->za; }
+    else if (curr_vp->zmode != CAM_Z_STD && !target_zrev) { a = 1.0; b = -(1.0 - curr_vp->za); }
+    else return 0;
+    for (int r = 0; r < 4; r++) {
+        double c2 = hom->h[r * 4 + 2];
+        hom->h[r * 4 + 3] += a * c2;
+        hom->h[r * 4 + 2] = b * c2;
+    }
+    return 1;
 }

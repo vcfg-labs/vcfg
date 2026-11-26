@@ -270,3 +270,12 @@ int cam_cap_check(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float 
                   float cell, int zrev, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out);
 // horizontal field of view in degrees of a ViewProj with focal scale fx (hfov = 2 atan(1 / fx)); 0 when fx <= 0
 double cam_hfov_deg(double fx);
+
+// camcap R2: the depth target's Z convention can differ from the matrix's. CUSA08519: the world ViewProj the scan finds
+// is standard infinite Z (z = 1 - n/d, n 0.0497), the scene depth target is reversed infinite (z = n/d, n 0.05, the
+// camera-relative projection of the same camera). cam_reproj_px feeds the target's z_hw into H: read as standard Z, a far
+// point (z ~ 0) lands on the near plane and a 2 cm step becomes ~450 px. Fix: map the target's z into the matrix's
+// convention, assuming the same near plane and an infinite target: matrix STD, target reversed -> z' = za (1 - z);
+// matrix REV / INF_REV, target standard -> z' = 1 - (1 - za) z. Folded into H as a right factor (z' is linear in z), so
+// every user of the homography sees it. Returns 1 when H was changed, 0 when the conventions agree.
+int cam_hom_zfix(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev);
