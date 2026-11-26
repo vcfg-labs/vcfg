@@ -5024,6 +5024,7 @@ static void *io_thread(void *arg)
         }
         // C236T2: the canvas pool came back after a hibernation: the 2.36 tier's work again (the netpool block, or
         // FlexibleMemory), here and not on the submit path
+        if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
 #if defined(CV_C236) && CV_C236
         if (g_canvas_mode && g_inject_on == 8 && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 && g_safe_active &&
             g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE))

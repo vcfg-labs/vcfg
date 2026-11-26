@@ -705,11 +705,22 @@ static void cv_gov_c236_track(uint32_t t0)
     if (cv_gov_tier < CV_GOV_CHEAP) cv_gov_c236_dear = 0u;
     else if (cv_gov_tier == CV_GOV_CHEAP && t0 != CV_GOV_CHEAP) cv_gov_c236_dear = 1u;
 }
-/* test switch, live /data/bb_probe/govpin (any content; read by cv_c236_tr_io): the governor is held on tier 0 (FULL:
+/* test switch, live /data/bb_probe/govpin (any content; read by cv_gov_pin_io): the governor is held on tier 0 (FULL:
    the 2.36 tier on a title without game vectors) whatever the frame times say - to see the tier without its steps to
    CHEAP. Late frames are then not answered. No file = the governor as it is. */
 static volatile uint32_t cv_gov_pin;
 static uint32_t cv_gov_pin_was;
+static uint64_t cv_gov_pin_t;
+/* io thread, every 2 s, in every canvas mode (the own-flow tiers too, not only the 2.36 tier) */
+static void __attribute__((unused)) cv_gov_pin_io(void)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    if (cv_gov_pin_t && now - cv_gov_pin_t < 2000000u) return;
+    cv_gov_pin_t = now;
+    FILE *g = fopen("/data/bb_probe/govpin", "r");
+    if (g) fclose(g);
+    __atomic_store_n(&cv_gov_pin, g ? 1u : 0u, __ATOMIC_RELEASE);
+}
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
 {
     if (__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) {
