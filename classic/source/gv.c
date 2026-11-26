@@ -626,6 +626,7 @@ static int g_cammv = 0;
 // camcap (dev switch /data/bb_probe/camcap, camcap.h): the title is run as if it had no game vectors while the camera
 // search, the follow and the self-check against the 2.36 field run (g_cammv = 1 for the follow, gv_cam_mv_on() 0)
 static int g_camcap = 0;
+static int g_camcap_r2 = 0;   // camcap R4: token r2 in the camcap file = the round-2 behaviour (549965a) for A/B
 // CAMLIVE: cam_mv reads the scanner's depth target itself (xcam8); without depth_fg / mv_fg the target is armed for
 // cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
 static int g_zfg_cam = 0;
@@ -1605,9 +1606,14 @@ static void evp_tick(uint64_t now);
 #define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))   // camcap: 2 MB like the pairs control block
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 // camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
-#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && camcap_untrusted_ok()))
-#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !GCAM.trusted_any && (c)->vp_known && (c)->tr.good >= 1u &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS &&                                                !((c)->flags & PM4_CAMF_CS) && !(c)->prefer_gpu))
+#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))
+#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS &&                                                !((c)->flags & PM4_CAMF_CS) && !(c)->prefer_gpu))
 static int camcap_untrusted_ok(void);
+// camcap R4: strict watch (no copy from a stale address), the pair line, the scene near only without the token r2
+#define GVCAM_STRICT_WATCH() (g_camcap && !g_camcap_r2)
+#define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)
+#define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { if (g_camcap) camcap_pair_log((bank), (w), (ci), (pv), (cv), (rot)); } while (0)
+static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const cam_vp_t *cv, double rot);
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
 #include "camcap.h"    // camcap: dev switch, the capture on a title with vectors + its self-check (inert without the file)

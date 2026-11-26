@@ -28,6 +28,19 @@
 #ifndef GVCAM_MAP_MARGIN
 #define GVCAM_MAP_MARGIN() (16u << 20)
 #endif
+// camcap R4 (gv.c): a watched per-frame binding NOT resolved on its own frame is not copied from the old address
+// (that copy holds another frame's constants: the pair would be F-1 / F+1 or F+1 / F+1). Default: the old behaviour.
+#ifndef GVCAM_STRICT_WATCH
+#define GVCAM_STRICT_WATCH() 0
+#endif
+// camcap R4 (gv.c): one dev line per evaluated pair (frames, addresses, resolved or not, pose of both matrices)
+// camcap R4 (gv.c): the R3 'target near from the scene's own projection' (off with the camcap token r2)
+#ifndef GVCAM_ZNEAR_SCENE
+#define GVCAM_ZNEAR_SCENE() 1
+#endif
+#ifndef GVCAM_PAIR_LOG
+#define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { } while (0)
+#endif
 
 // camsplit: gv.c turns the derived ViewProj on with cam_mv (GVCAM_SPLIT_ON() = g_cammv); host harnesses: off
 #ifndef GVCAM_SPLIT_ON
@@ -156,6 +169,9 @@ static struct {
     uint32_t   moved, banned_skips;
     uint32_t   split_found;          // camsplit: ViewProj derived from a per-object buffer
     uint32_t   unseen_checks;        // CAMLIVE: empty checks from probes without a snapshot pair
+    uint32_t   slot_skip[2][2];      // camcap R4: watches of this slot not resolved on their frame (strict: not copied)
+    uint32_t   slot_frame[2][2];     // camcap R4: R.frames when the slot was resolved / copied (gv_frame_end of that frame)
+    uint32_t   nonconsec, unresolved;   // camcap R4: probe pairs not consecutive; watch copies refused (strict)
 } GCAM;
 
 static void gvcam_say(const char *s)
@@ -703,6 +719,7 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
         GCAM.slot_cpu_copied[bank][s][w] = 0;
         if ((pl->flags[w] & PM4_CAMF_CS) || pl->watch[w].stage == CAM_STAGE_CS || pl->prefer_gpu[w])
             continue;
+        if (GVCAM_STRICT_WATCH() && ((GCAM.slot_skip[bank][s] >> w) & 1u)) continue;   // R4: not resolved on its frame
         uint64_t va = GCAM.slot_va[bank][s][w];
         uint32_t bytes = GCAM.slot_bytes[bank][s][w];
         uint32_t cb_b = (bytes + 3u) & ~3u;
@@ -793,6 +810,8 @@ static void gvcam_resolve_slot(int bank, int s)
     GCAM.slot_cpu_total[bank][s] = 0;
     GCAM.slot_gpu_mask[bank][s] = 0;
     GCAM.slot_cb_mask[bank][s] = 0;
+    GCAM.slot_skip[bank][s] = 0;
+    GCAM.slot_frame[bank][s] = R.frames;
     gvcam_plan_t pl;
     gvcam_plan_read(&pl);
     int nw = pl.nwatch;
@@ -809,6 +828,10 @@ static void gvcam_resolve_slot(int bank, int s)
     }
     if (!g_gcc) return;
     if (!pl.need_watch || nw <= 0 || g_gcc->dq.n == 0) {
+        if (pl.need_watch && GVCAM_STRICT_WATCH()) {   // R4: per-frame bindings and no list of this frame: nothing valid
+            GCAM.slot_skip[bank][s] = (1u << nw) - 1u;
+            GCAM.unresolved += (uint32_t)nw;
+        }
         gvcam_snap_cpu_slot(bank, s, &pl);
         return;
     }
@@ -838,7 +861,10 @@ static void gvcam_resolve_slot(int bank, int s)
     if (pf->us > GCAM.watch_us_max) GCAM.watch_us_max = pf->us;
 
     for (int w = 0; w < nw; w++) {
-        if (!pf->cam_watch[w].found) continue;
+        if (!pf->cam_watch[w].found) {
+            if (GVCAM_STRICT_WATCH()) { GCAM.slot_skip[bank][s] |= 1u << w; GCAM.unresolved++; }   // R4
+            continue;
+        }
         GCAM.slot_found[bank][s][w] = 1u;
         GCAM.slot_va[bank][s][w] = pf->cam_watch[w].resolved_base;
         GCAM.slot_bytes[bank][s][w] = pf->cam_watch[w].resolved_bytes;
@@ -862,6 +888,7 @@ static uint32_t *gvcam_emit_dma(uint32_t *p, int bank, int s)
     int nw = GCAM.slot_nwatch[bank][s], flushed = 0;
     for (int w = 0; w < nw && w < PM4_MAX_CAM_WATCH; w++) {
         if ((GCAM.slot_cpu_mask[bank][s] >> w) & 1u) continue;
+        if (GVCAM_STRICT_WATCH() && ((GCAM.slot_skip[bank][s] >> w) & 1u)) continue;   // R4
         uint64_t va = GCAM.slot_va[bank][s][w];
         uint32_t bytes = GCAM.slot_bytes[bank][s][w];
         uint32_t copy_b = (bytes + 3u) & ~3u;
@@ -1245,6 +1272,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
 
         cam_hom_t hom;
         int hst = cam_homography(&prev_vp, &curr_vp, &hom);
+        GVCAM_PAIR_LOG(bank, w, ci, &prev_vp, &curr_vp, hst == CAM_HOM_OK || hst == CAM_HOM_CUT ? hom.ang_deg : -1.0);
         if (hst == CAM_HOM_CUT) { c->cuts++; continue; }
         if (hst != CAM_HOM_OK) continue;
 
@@ -1265,6 +1293,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                 if (dfx < 0) dfx = -dfx;
                 if (dfx <= 0.02 * curr_vp.fx) { nk = k; break; }
             }
+            if (!GVCAM_ZNEAR_SCENE()) nk = -1;
             double n_t = nk >= 0 ? (double)GCAM.cand[nk].last_near : 0.0;
             if (cam_hom_zfix_n(&hom, &curr_vp, z_rev, n_t) && c->zfix != (uint8_t)(nk + 2)) {
                 c->zfix = (uint8_t)(nk + 2);
@@ -1427,6 +1456,7 @@ static void gvcam_eval_standalone(uint64_t now)
     GCAM.gpu_ticks += (c0[3] > c0[2] ? c0[3] - c0[2] : 0) + (c1[3] > c1[2] ? c1[3] - c1[2] : 0);
     GCAM.gpu_n += 2u;
     if (GCS[1].frame != GCS[0].frame + 1u || !(GCS[0].cmask & 1u) || (GCS[1].cmask & 3u) != 3u) {
+        if (GCS[1].frame != GCS[0].frame + 1u) GCAM.nonconsec++;   // camcap R4
         gvcam_note_failed_probe(GCS[1].frame ? GCS[1].frame : GCS[0].frame);
         gvcam_reset_slots();
         return;

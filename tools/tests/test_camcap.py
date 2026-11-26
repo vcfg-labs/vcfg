@@ -42,6 +42,7 @@ static void make_vp(const proj_t *pr, double yaw, double pitch, const double c[3
 }
 static void words_of(const double M[16], uint32_t w[16]) { for (int i = 0; i < 16; i++) { float f = (float)M[i]; memcpy(&w[i], &f, 4); } }
 static void clip(const double M[16], const double X[4], double o[4]) { for (int i = 0; i < 4; i++) o[i] = M[i*4]*X[0] + M[i*4+1]*X[1] + M[i*4+2]*X[2] + M[i*4+3]*X[3]; }
+static double dabs_(double x) { return x < 0 ? -x : x; }
 static uint32_t rng = 777u;
 static double rnd(void) { rng = rng * 1664525u + 1013904223u; return (double)(rng >> 8) / 16777216.0; }
 static float samp[3600 * 4];
@@ -225,6 +226,12 @@ int main(void)
         printf("B R3 near of the matrix %.5f; target near 0.15: same-near all med %.2f px -> scene near %.2f px\n", nm,
                k3.med_all, k4.med_all);
     }
+    {   /* R4: the camera position of a ViewProj (the pair line's C / dC) */
+        double cc[3];
+        ASSERT(cam_vp_center(&va, cc));
+        ASSERT(dabs_(cc[0] - 10.0) < 1e-3 && dabs_(cc[1] - 1.7) < 1e-3 && dabs_(cc[2] + 4.0) < 1e-3);
+        printf("B R4 camera centre of pose A: (%.4f %.4f %.4f) = (10, 1.7, -4)\n", cc[0], cc[1], cc[2]);
+    }
     printf("B self-check: right pair < 0.5 px median, one frame late / swapped >> 2 px, still camera = no vote\n");
     return 0;
 }
@@ -267,9 +274,17 @@ def part_c() -> None:
     k = ct.index("gv_camcap_check(zs, 3600u, 80u, 24.f)")
     assert "#if CV_CAMCAP" in ct[k - 120:k], "the harvest hook only with CV_CAMCAP"
     assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any)" in cf and "#define CF_FOLLOW_CAND(c) ((c)->tr.trusted)" in cf,         "without camcap the follow needs 30/30 as before"
-    assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && camcap_untrusted_ok()))" in gv
+    assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))" in gv
     assert "GCAM.trusted_any && a.status == CAM_HOM_OK" in cc, "untrusted checks must not vote for LOCKED"
     assert "UNTRUSTED" in cc
+    # R4: strict watch, pair line, r2 token
+    assert "#define GVCAM_STRICT_WATCH() 0" in gc and "#define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { } while (0)" in gc,         "without camcap: the old copy rule, no pair line"
+    assert "#define GVCAM_STRICT_WATCH() (g_camcap && !g_camcap_r2)" in gv and "#define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)" in gv
+    rs = gc[gc.index("static void gvcam_resolve_slot("):gc.index("// Emit GPU DMA_DATA")]
+    assert "GCAM.slot_skip[bank][s] |= 1u << w;" in rs and "GCAM.slot_frame[bank][s] = R.frames;" in rs
+    sn = gc[gc.index("static void gvcam_snap_cpu_slot("):gc.index("// Submit thread (at gv_frame_end under g_lock)")]
+    assert "if (GVCAM_STRICT_WATCH() && ((GCAM.slot_skip[bank][s] >> w) & 1u)) continue;" in sn
+    assert "GCAM.nonconsec++" in gc and "CAMCAP pair %s #%d w%d: f %u/%u (d %d) z f %u" in cc and "g_camcap_r2 = 1;" in cc
     print("C wiring: dev-only, file-gated; canvas never reads the camera; capture before the list is spent; "
           "2 MB margin only under camcap; harvest hook only with CV_CAMCAP; LOCK vote via gv_cam_mv_confirm")
 

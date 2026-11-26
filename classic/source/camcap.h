@@ -54,6 +54,10 @@ void gv_camcap_load(void)
     b[n] = 0;
     if (!cam_cap_flag_decide(b, g_title, gvcam_same_title)) return;
     g_camcap = 1;
+    for (const char *q = b; *q; q++)   // token r2: the round-2 behaviour (549965a) for A/B
+        if ((q == b || q[-1] == ' ' || q[-1] == ',' || q[-1] == '\n' || q[-1] == '\t') && (q[0] == 'r' || q[0] == 'R') &&
+            q[1] == '2' && (!q[2] || q[2] == ' ' || q[2] == ',' || q[2] == '\n' || q[2] == '\r' || q[2] == '\t'))
+            g_camcap_r2 = 1;
     g_cammv = 1;                 // the follow + camsplit + the LOCKED vote of camfollow.h (gv_cam_mv_on() stays 0)
     g_mvfg = 0;                  // no game vectors: no pick, no gvcache seed, gv_mvfg_target 0
     g_gvwide_fg = 0;
@@ -63,7 +67,31 @@ void gv_camcap_load(void)
     klog("[bb_probe] camcap (dev): title %s: game vectors hidden (the 2.36 tier builds the frames), egomo off, camera "
          "search + follow without canvas use, FlexibleMemory margin 2 MB, self-check on the ZCAM samples (zcam 1)\n",
          g_title);
+    if (g_camcap_r2) klog("[bb_probe] camcap: token r2: round-2 behaviour (same-near zfix, no untrusted follow, no strict watch)\n");
 #endif
+}
+
+// R4: one line per evaluated pair: which frame each matrix copy and the depth come from, where they were read,
+// whether the binding was resolved on that frame ('(old)' = copied from the last known address), and the pose of both
+static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const cam_vp_t *cv, double rot)
+{
+    if (bank < 0 || bank > 1 || w < 0 || w >= PM4_MAX_CAM_WATCH) return;
+    double c0[3] = { 0, 0, 0 }, c1[3] = { 0, 0, 0 };
+    int k0 = cam_vp_center(pv, c0), k1 = cam_vp_center(cv, c1);
+    double dx = c1[0] - c0[0], dy = c1[1] - c0[1], dz = c1[2] - c0[2];
+    double dc = (k0 && k1) ? __builtin_sqrt(dx * dx + dy * dy + dz * dz) : -1.0;
+    uint32_t f0 = GCAM.slot_frame[bank][0], f1 = GCAM.slot_frame[bank][1];
+    uint32_t zf = bank == GVCAM_BANK_PROBE ? GCS[1].frame : f1;
+    char t[380];
+    snprintf(t, sizeof(t), "CAMCAP pair %s #%d w%d: f %u/%u (d %d) z f %u | va %010llx%s %010llx%s | yaw %.3f/%.3f pitch "
+             "%.3f/%.3f fx %.3f/%.3f | C (%.2f %.2f %.2f) dC %.3f | rot %.2f | nonconsec %u unresolved %u%s",
+             bank == GVCAM_BANK_PROBE ? "probe" : "pair", ci, w, f0, f1, (int)(f1 - f0), zf,
+             (unsigned long long)GCAM.slot_va[bank][0][w], GCAM.slot_found[bank][0][w] ? "" : "(old)",
+             (unsigned long long)GCAM.slot_va[bank][1][w], GCAM.slot_found[bank][1][w] ? "" : "(old)",
+             pv ? pv->yaw_deg : 0.0, cv ? cv->yaw_deg : 0.0, pv ? pv->pitch_deg : 0.0, cv ? cv->pitch_deg : 0.0,
+             pv ? pv->fx : 0.0, cv ? cv->fx : 0.0, c1[0], c1[1], c1[2], dc, rot, GCAM.nonconsec, GCAM.unresolved,
+             g_camcap_r2 ? " r2" : "");
+    gvcam_say(t);
 }
 
 int gv_camcap_on(void) { return g_camcap; }
@@ -73,7 +101,8 @@ static int camcap_untrusted_ok(void)
 {
     for (int i = 0; i < GCAM.ncand; i++) {
         const gvcam_cand_t *c = &GCAM.cand[i];
-        if (c->used && !c->dead && c->vp_known && c->tr.good >= 1u && !c->cam_rel && c->stage != CAM_STAGE_CS &&
+        if (c->used && !c->dead && c->vp_known && (c->tr.good >= 1u || c->tr.checks >= 10u) && !c->cam_rel &&
+            c->stage != CAM_STAGE_CS &&
             !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) return 1;
     }
     return 0;
@@ -208,6 +237,12 @@ static void camcap_io_tick(uint64_t now)
     gvcam_say(t);
     if (!ckn) {
         gvcam_say("CAMCAP check: none yet (needs a followed candidate (from its first good check), a 2.36 tier frame, /data/bb_probe/zcam 1)");
+        return;
+    }
+    if (!ha) {
+        snprintf(t, sizeof(t), "CAMCAP check #%u: no followed pair (follow frames %u caps %u pairs %u; the follow starts on a "
+                 "candidate with a good check or 10 checks, not camera-relative / CS)", ckn, CC.frames, CC.caps, CC.pairs);
+        gvcam_say(t);
         return;
     }
     snprintf(t, sizeof(t), "CAMCAP check #%u %s fx %.3f near %s%.5f (%.1f s ago, %s Z): T-1,T status %d far %u/%u med %.2f px in2 %.0f%% | all "

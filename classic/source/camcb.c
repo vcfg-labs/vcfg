@@ -1424,3 +1424,23 @@ int cam_hom_zfix_n(cam_hom_t *hom, const cam_vp_t *curr_vp, int target_zrev, dou
     }
     return 1;
 }
+
+int cam_vp_center(const cam_vp_t *vp, double c[3])
+{
+    if (!vp || !c) return 0;
+    const double *m = vp->m_raw;
+    // rows 0, 1, 3: a[i] . X = -t[i]
+    double a[3][3] = { { m[0], m[1], m[2] }, { m[4], m[5], m[6] }, { m[12], m[13], m[14] } };
+    double b[3] = { -m[3], -m[7], -m[15] };
+    double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                 a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (!(cam_fabs(det) > 1e-12)) return 0;
+    for (int k = 0; k < 3; k++) {
+        double t[3][3];
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) t[i][j] = j == k ? b[i] : a[i][j];
+        double dk = t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1]) - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0]) +
+                    t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0]);
+        c[k] = dk / det;
+    }
+    return cam_isfinite_d(c[0]) && cam_isfinite_d(c[1]) && cam_isfinite_d(c[2]);
+}

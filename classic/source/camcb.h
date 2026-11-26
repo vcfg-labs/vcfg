@@ -290,3 +290,5 @@ double cam_vp_near(const cam_vp_t *vp);
 // cam_cap_check with the target's near plane (target_near <= 0: the matrix's own, as cam_cap_check)
 int cam_cap_check_n(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float *samp, uint32_t n, uint32_t gw,
                     float cell, int zrev, double target_near, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out);
+// camcap R4: the world position of the camera of a ViewProj (rows x, y, w of M vanish there); 1 if solvable
+int cam_vp_center(const cam_vp_t *vp, double c[3]);
