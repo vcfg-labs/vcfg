@@ -23,6 +23,10 @@
 #define CAMCAP_PASS_PX  2.0f     // vote 'pass': median far error <= 2 px and >= half of the far samples within 2 px
 
 static int g_camcap_read = 0;
+// R5: the followed matrices of the last 8 frames (submit thread writes at gv_frame_end, IO thread reads): frame = R.frames
+#define CAMCAP_RING 8u
+static struct { volatile uint32_t frame; int ci; cam_vp_t vp; } CR[CAMCAP_RING];
+static uint32_t g_cc_stuck_n = 0;
 static struct {
     uint32_t seq;                    // gv_frame_end count (+ flips without it): the follow's frame numbering
     uint32_t frames, caps, pairs;    // camcap_frame_end calls with the follow on, matrices captured, pairs (T-1, T)
@@ -103,7 +107,7 @@ static int camcap_untrusted_ok(void)
         const gvcam_cand_t *c = &GCAM.cand[i];
         if (c->used && !c->dead && c->vp_known && (c->tr.good >= 1u || c->tr.checks >= 10u) && !c->cam_rel &&
             c->stage != CAM_STAGE_CS &&
-            !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) return 1;
+            !c->prefer_gpu) return 1;
     }
     return 0;
 }
@@ -136,6 +140,21 @@ static void camcap_frame_end(void)
     int tab = gv_cam_mv_capture(seq, h);   // walks this frame's list, copies the CB, keeps CF.vp / CF.seq
     if (!(CF.ok && CF.seq == seq)) return;
     CC.caps++;
+    {   // R5: keep the matrix by gv frame for the offset evaluation (the candidate as gv_cam_mv_capture picks it)
+        gvcam_plan_t pl;
+        gvcam_plan_read(&pl);
+        int fci = -1;
+        for (int k = 0; k < pl.nwatch && k < PM4_MAX_CAM_WATCH; k++) {
+            int c = pl.watch_idx[k];
+            if (c >= 0 && c < GVCAM_MAX_CAND && CF_FOLLOW_CAND(&GCAM.cand[c]) && pl.vp_known[k] &&
+                !CF_GPU_ONLY(pl.flags[k], pl.watch[k].stage, pl.prefer_gpu[k])) { fci = c; break; }
+        }
+        uint32_t fr = R.frames, i = fr % CAMCAP_RING;
+        __atomic_store_n(&CR[i].frame, 0u, __ATOMIC_RELEASE);
+        CR[i].ci = fci;
+        CR[i].vp = CF.vp;
+        __atomic_store_n(&CR[i].frame, fr, __ATOMIC_RELEASE);
+    }
     if (!old_ok || !tab) return;           // no previous matrix of T-1, or the pair is a cut / camera-relative / bad
     CC.pairs++;
     CC.have[1] = CC.have[0]; CC.prev[1] = CC.prev[0]; CC.cur[1] = CC.cur[0]; CC.at[1] = CC.at[0];
@@ -191,6 +210,61 @@ static const char *camcap_state(void)
     if (!GCAM.scans_seen) return "searching: no game scan yet";
     if (!GCAM.ncand) return "searching: no camera CB offered";
     return "searching";
+}
+
+// R5: the followed matrix of gv frame fr for candidate ci (IO thread; 0 if absent or overwritten meanwhile)
+static int camcap_ring_get(uint32_t fr, int ci, cam_vp_t *o)
+{
+    uint32_t i = fr % CAMCAP_RING;
+    if (!fr || __atomic_load_n(&CR[i].frame, __ATOMIC_ACQUIRE) != fr || CR[i].ci != ci) return 0;
+    *o = CR[i].vp;
+    return __atomic_load_n(&CR[i].frame, __ATOMIC_ACQUIRE) == fr;
+}
+
+// R5: the probe's colour / depth grids (still in g_gcc) against the followed matrices of frames (F0 + k, F1 + k),
+// k = -1, 0, +1, plus k = 0 with the FAR depth of each cell instead of the nearest. One line per evaluation.
+static void camcap_offset_eval(int bank, int ci, uint32_t gw, uint32_t gh, int zrev_t, int eff_zrev, const cam_eval_t *ev)
+{
+    if (bank < 0 || bank > 1 || !g_gcc) return;
+    uint32_t f0 = GCAM.slot_frame[bank][0], f1 = GCAM.slot_frame[bank][1];
+    float sv[4] = { -1, -1, -1, -1 }, mt[4] = { -1, -1, -1, -1 }, rot[4] = { -1, -1, -1, -1 };
+    int hits = 0;
+    for (int j = 0; j < 4; j++) {
+        int k = j < 3 ? j - 1 : 0;
+        cam_vp_t a, b;
+        if (!camcap_ring_get(f0 + (uint32_t)k, ci, &a) || !camcap_ring_get(f1 + (uint32_t)k, ci, &b)) continue;
+        cam_hom_t h;
+        if (cam_homography(&a, &b, &h) != CAM_HOM_OK) continue;
+        cam_hom_zfix(&h, &b, zrev_t);
+        cam_eval_t e;
+        cam_eval_grid(&h, g_gcc->yf0, g_gcc->yf1, g_gcc->zbuf, 2u, j < 3 ? eff_zrev : !eff_zrev, gw, gh, g_dw, g_dh, NULL,
+                      NULL, &e);
+        sv[j] = e.sv_s0; mt[j] = e.match_frac; rot[j] = (float)h.ang_deg;
+        hits++;
+    }
+    if (!hits) return;   // no followed matrices of these frames (the follow is not on this candidate yet)
+    char t[300];
+    snprintf(t, sizeof(t), "CAMCAP offsets #%d f %u/%u: probe sv/s0 %.3f match %.2f | follow k-1 %.3f/%.2f (rot %.2f) | k0 %.3f/%.2f "
+             "(rot %.2f) | k+1 %.3f/%.2f (rot %.2f) | k0 far depth %.3f/%.2f | ring hits %d", ci, f0, f1,
+             ev ? ev->sv_s0 : -1.f, ev ? ev->match_frac : -1.f, sv[0], mt[0], rot[0], sv[1], mt[1], rot[1], sv[2], mt[2], rot[2],
+             sv[3], mt[3], hits);
+    gvcam_say(t);
+}
+
+// R5: a probe fragment did not retire in 1.5 s: say what the slots hold, then retry (up to 8 times per session)
+static int camcap_stuck_retry(int st0, int st1, int d0, int d1)
+{
+    volatile uint64_t *c0 = (volatile uint64_t *)GVCAM_CTL(0), *c1 = (volatile uint64_t *)GVCAM_CTL(1);
+    char t[300];
+    snprintf(t, sizeof(t), "CAMCAP stuck #%u: st %d/%d retired %d/%d | fs %u/%u label %u/%u | frames %u/%u (now %u) | "
+             "cmask %u/%u | armed %llu us ago | io %s", g_cc_stuck_n + 1u, st0, st1, d0, d1, GCS[0].fs, GCS[1].fs,
+             (uint32_t)c0[1], (uint32_t)c1[1], GCS[0].frame, GCS[1].frame, R.frames, GCS[0].cmask, GCS[1].cmask,
+             (unsigned long long)(sceKernelGetProcessTime() - GCAM.t_arm), g_cc_stuck_n < 8u ? "retry" : "stop");
+    gvcam_say(t);
+    if (g_cc_stuck_n >= 8u) return 0;
+    g_cc_stuck_n++;
+    GCAM.last_probe_frame = R.frames ? R.frames : 1u;
+    return 1;
 }
 
 // IO thread: one line per 20 s

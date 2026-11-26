@@ -15,6 +15,10 @@
 #endif
 #define CF_WALK_US 2000u
 // camcap R3 (gv.c): the dev switch follows the best candidate before 30/30 too, for the self-check ("untrusted")
+// camcap R5 (gv.c): PM4_CAMF_CS = the buffer is ALSO bound in a compute dispatch, not that a CS writes it
+#ifndef CF_GPU_ONLY
+#define CF_GPU_ONLY(flags, stage, prefer) (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer))
+#endif
 #ifndef CF_FOLLOW_ARMED
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any)
 #endif
@@ -155,7 +159,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         int c = pl.watch_idx[k];
         // the trusted candidate: tr.trusted / layout are set once on the IO thread and never change after 30/30
         if (c >= 0 && c < GVCAM_MAX_CAND && CF_FOLLOW_CAND(&GCAM.cand[c]) && pl.vp_known[k]) {
-            if ((pl.flags[k] & PM4_CAMF_CS) || pl.watch[k].stage == CAM_STAGE_CS || pl.prefer_gpu[k]) {
+            if (CF_GPU_ONLY(pl.flags[k], pl.watch[k].stage, pl.prefer_gpu[k])) {
                 if (w_gpu < 0) w_gpu = k;
                 continue;
             }

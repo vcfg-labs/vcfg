@@ -38,6 +38,14 @@
 #ifndef GVCAM_ZNEAR_SCENE
 #define GVCAM_ZNEAR_SCENE() 1
 #endif
+// camcap R5 (gv.c): a probe fragment that did not retire: diagnose + retry (default: stop for the session)
+#ifndef GVCAM_STUCK_RETRY
+#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) 0
+#endif
+// camcap R5 (gv.c): evaluate the same colour / depth grids against the followed matrices of frame offsets -1, 0, +1
+#ifndef GVCAM_OFFSET_EVAL
+#define GVCAM_OFFSET_EVAL(bank, ci, gw, gh, zrev_t, eff_zrev, ev) do { } while (0)
+#endif
 #ifndef GVCAM_PAIR_LOG
 #define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { } while (0)
 #endif
@@ -1310,6 +1318,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         cam_eval_t ev;
         cam_eval_grid(&hom, g_gcc->yf0, g_gcc->yf1, g_gcc->zbuf, 2u, eff_zrev,
                       gw, gh, g_dw, g_dh, NULL, NULL, &ev);
+        GVCAM_OFFSET_EVAL(bank, ci, gw, gh, z_rev, eff_zrev, &ev);   // camcap R5 (dev): frame offsets -1 / 0 / +1
         int was_trusted = c->tr.trusted;
         int step = cam_trust_step(&c->tr, &ev);
         if (step > 0) c->resets = 0;
@@ -1444,6 +1453,7 @@ static void gvcam_eval_standalone(uint64_t now)
     int d1 = st1 == 2 && (uint32_t)c1[1] == GCS[1].fs;
     if ((st0 == 2 && !d0) || (st1 == 2 && !d1)) {
         if (now - GCAM.t_arm < GVCAM_WAIT_US) return;
+        if (GVCAM_STUCK_RETRY(st0, st1, d0, d1)) { gvcam_reset_slots(); return; }   // camcap R5 (dev)
         GCAM.stuck = 1;
         gvcam_say("GVCAM stopped: probe fragment did not retire within 1.5 s (memory kept, no more probes)");
         return;

@@ -232,6 +232,44 @@ int main(void)
         ASSERT(dabs_(cc[0] - 10.0) < 1e-3 && dabs_(cc[1] - 1.7) < 1e-3 && dabs_(cc[2] + 4.0) < 1e-3);
         printf("B R4 camera centre of pose A: (%.4f %.4f %.4f) = (10, 1.7, -4)\n", cc[0], cc[1], cc[2]);
     }
+    {   /* R5: the probe metric separates a frame offset: a texture under an exact 2 deg yaw per frame, judged with the
+           right pair (2 deg), the pair one frame late (2 deg of the frame before = same) and a pair whose step is 4 deg
+           (two frames) or 0 deg (the same frame twice) */
+        static float g0[3600], g1[3600], dz[7200];
+        proj_t pr = { 1.172, 1.172 * 16.0 / 9.0, 0, 0.05, 1 };
+        pose_t P0 = { 0.0, 0.0, { 0, 0, 0 } }, P1 = { 0.0349, 0.0, { 0, 0, 0 } }, P2 = { 0.0698, 0.0, { 0, 0, 0 } };
+        double M0[16], M1[16], M2[16];
+        cam_vp_t v0, v1, v2;
+        vp_of(&pr, &P0, M0, &v0); vp_of(&pr, &P1, M1, &v1); vp_of(&pr, &P2, M2, &v2);
+        for (int i = 0; i < 7200; i++) dz[i] = 0.001f;
+        for (int i = 0; i < 3600; i++) {
+            double px = (i % 80) * 24.0 + 12.0, py = (i / 80) * 24.0 + 12.0;
+            /* frame B = pose 1: the texture is a function of the world direction (a sky dome) */
+            double xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
+            double rx = xn / pr.fx, ry = yn / pr.fy, rz = 1.0;
+            for (int f = 0; f < 2; f++) {
+                double yaw = f ? 0.0349 : 0.0;           /* f 0 = frame A (pose 0), f 1 = frame B (pose 1) */
+                double c = dcos(yaw), sn = dsin(yaw);
+                double wx = c * rx + sn * rz, wz = -sn * rx + c * rz;
+                double az = wx / wz, el = ry / __builtin_sqrt(wx * wx + wz * wz);
+                double v = 128 + 60 * dsin(9.0 * az) * dcos(7.0 * el) + 40 * dsin(23.0 * az + 3.0 * el) + 20 * dcos(31.0 * el - 5.0 * az);
+                (f ? g1 : g0)[i] = (float)v;
+            }
+        }
+        cam_hom_t hk0, hk2, hz0;
+        ASSERT(cam_homography(&v0, &v1, &hk0) == CAM_HOM_OK);   /* right */
+        ASSERT(cam_homography(&v0, &v2, &hk2) == CAM_HOM_OK);   /* 4 deg: two frames apart */
+        ASSERT(cam_homography(&v1, &v1, &hz0) == CAM_HOM_OK);   /* 0 deg: one frame twice */
+        cam_eval_t e0, e2, ez;
+        cam_eval_grid(&hk0, g0, g1, dz, 2u, 1, 80, 45, 1920, 1080, 0, 0, &e0);
+        cam_eval_grid(&hk2, g0, g1, dz, 2u, 1, 80, 45, 1920, 1080, 0, 0, &e2);
+        cam_eval_grid(&hz0, g0, g1, dz, 2u, 1, 80, 45, 1920, 1080, 0, 0, &ez);
+        printf("B R5 offsets on a texture panning 2 deg / frame: right sv/s0 %.3f match %.2f | two frames %.3f / %.2f | "
+               "same frame %.3f / %.2f\n", e0.sv_s0, e0.match_frac, e2.sv_s0, e2.match_frac, ez.sv_s0, ez.match_frac);
+        ASSERT(e0.informative && e0.sv_s0 < 0.5f && e0.match_frac > 0.8f);
+        ASSERT(e2.sv_s0 > e0.sv_s0 + 0.3f && e2.match_frac < e0.match_frac - 0.3f);
+        ASSERT(ez.sv_s0 > 0.9f);
+    }
     printf("B self-check: right pair < 0.5 px median, one frame late / swapped >> 2 px, still camera = no vote\n");
     return 0;
 }
@@ -278,6 +316,12 @@ def part_c() -> None:
     assert "GCAM.trusted_any && a.status == CAM_HOM_OK" in cc, "untrusted checks must not vote for LOCKED"
     assert "UNTRUSTED" in cc
     # R4: strict watch, pair line, r2 token
+    # R5: CS-bound VS buffers followed under camcap; stuck retry and offset evaluation are no-ops without it
+    assert "#define CF_GPU_ONLY(flags, stage, prefer) (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer))" in cf
+    assert "if (CF_GPU_ONLY(pl.flags[k], pl.watch[k].stage, pl.prefer_gpu[k])) {" in cf
+    assert "#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) 0" in gc and "do { } while (0)" in gc
+    assert "#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (g_camcap && !g_camcap_r2 && camcap_stuck_retry(" in gv
+    assert "CAMCAP offsets #%d f %u/%u" in cc and "CAMCAP stuck #%u" in cc
     assert "#define GVCAM_STRICT_WATCH() 0" in gc and "#define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { } while (0)" in gc,         "without camcap: the old copy rule, no pair line"
     assert "#define GVCAM_STRICT_WATCH() (g_camcap && !g_camcap_r2)" in gv and "#define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)" in gv
     rs = gc[gc.index("static void gvcam_resolve_slot("):gc.index("// Emit GPU DMA_DATA")]

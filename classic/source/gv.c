@@ -1607,8 +1607,16 @@ static void evp_tick(uint64_t now);
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 // camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))
-#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS &&                                                !((c)->flags & PM4_CAMF_CS) && !(c)->prefer_gpu))
+#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS && !(c)->prefer_gpu))
 static int camcap_untrusted_ok(void);
+// camcap R5: a VS / PS buffer that is also bound in a CS is still CPU-written (CUSA08519 vs:4:8, cs_taa 1): follow it
+#define CF_GPU_ONLY(flags, stage, prefer) (((flags) & PM4_CAMF_CS) && !(g_camcap && !g_camcap_r2 && \
+                                           ((flags) & (PM4_CAMF_VS | PM4_CAMF_PS))) || (stage) == CAM_STAGE_CS || (prefer))
+#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (g_camcap && !g_camcap_r2 && camcap_stuck_retry((st0), (st1), (d0), (d1)))
+#define GVCAM_OFFSET_EVAL(bank, ci, gw, gh, zrev_t, eff_zrev, ev) \
+    do { if (g_camcap && !g_camcap_r2) camcap_offset_eval((bank), (ci), (gw), (gh), (zrev_t), (eff_zrev), (ev)); } while (0)
+static int camcap_stuck_retry(int st0, int st1, int d0, int d1);
+static void camcap_offset_eval(int bank, int ci, uint32_t gw, uint32_t gh, int zrev_t, int eff_zrev, const cam_eval_t *ev);
 // camcap R4: strict watch (no copy from a stale address), the pair line, the scene near only without the token r2
 #define GVCAM_STRICT_WATCH() (g_camcap && !g_camcap_r2)
 #define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)
