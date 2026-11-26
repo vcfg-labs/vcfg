@@ -10,6 +10,9 @@
 // Without the flag nothing here runs: g_cammv == 0 and every hook returns at once (0 memory, 0 work, 0 logs).
 // Pure 7-bit ASCII. License: MIT / project own code.
 
+#ifndef CF_MAP_MARGIN
+#define CF_MAP_MARGIN() (16u << 20)   // gv.c: 2 MB under the dev switch camcap
+#endif
 #define CF_WALK_US 2000u
 
 typedef struct {
@@ -110,7 +113,7 @@ static void camfol_io_tick(uint64_t now)
     if (!g_cammv) return;
     if (!g_cfm && camfol_on()) {
         size_t sz = (sizeof(camfol_mem_t) + 0xFFFFu) & ~(size_t)0xFFFFu;
-        camfol_mem_t *m = (camfol_mem_t *)gvp_map(sz, 16u << 20, "cam_mv follow");
+        camfol_mem_t *m = (camfol_mem_t *)gvp_map(sz, CF_MAP_MARGIN(), "cam_mv follow");
         if (!m) { camfol_die("FlexibleMemory below the 16 MB margin"); return; }
         while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
         g_cfm_sz = sz;

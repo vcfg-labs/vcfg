@@ -244,3 +244,29 @@ int cam_refind2(const uint32_t *w0, uint32_t ndw0, const uint32_t *w1, uint32_t 
 // for cam_mv live capture when the draw the watch met on frame T puts ViewProj at another offset than the published one.
 int cam_refind_at(const uint32_t *w, uint32_t ndw, double fx, double fy, uint8_t zmode, uint32_t *off_dw,
                   uint8_t *layout);
+
+// ---- camcap (CAMCAP_REPORT.md): exercise the camera capture on a title that has game vectors -------------------------
+// Flag /data/bb_probe/camcap (dev only, read once at plugin load, needs cam_cb armed): the same tokens as cam_mv.
+int cam_cap_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn);
+
+// Self-check of a matrix pair against the 2.36 tier's block field, without an eye: the ZCAM samples of one canvas
+// frame (zs8: n x {u, v, rho, w}; sample i at the centre of cell (i % gw, i / gw) of 'cell' px in frame B = T; (u, v) =
+// the field's B -> A motion of the cell in display px; rho = depth_near's key: reverse Z z_hw, normal Z 1 - z_hw;
+// w = 1: one surface, textured on both sides = a strong block match) are compared with the static-world motion the
+// matrices give at the same pixel and depth (cam_homography(prev = T-1, curr = T) + cam_reproj_px). 'far' = the samples
+// whose depth key is at most the median key of the valid ones (the far half: the least parallax, the least chance of a
+// moving object). Medians by 1/8 px bins (0..64 px, larger errors count as 64). Returns the pair's CAM_HOM_* status.
+typedef struct {
+    int      status;       // CAM_HOM_OK (1) / BAD (0) / CUT (-1): no samples judged unless OK
+    uint32_t n_w;          // samples with w > 0.5
+    uint32_t n_ok;         // of them, reprojected (point in front of camera T-1, |v| <= 1024 px)
+    uint32_t n_far;        // of n_ok, the far half
+    float    med_all, med_far;      // median |v_field - v_cam| in px
+    float    in2_all, in2_far;      // share of samples within 2 px (0..1)
+    float    med_zero_far;          // median |v_field| of the far half: the error of a 'no motion' model
+    float    med_cam_far;           // median |v_cam| of the far half: how much the camera moved the far world
+} cam_cap_check_t;
+int cam_cap_check(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float *samp, uint32_t n, uint32_t gw,
+                  float cell, int zrev, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out);
+// horizontal field of view in degrees of a ViewProj with focal scale fx (hfov = 2 atan(1 / fx)); 0 when fx <= 0
+double cam_hfov_deg(double fx);

@@ -623,6 +623,9 @@ static int g_camcb = 0, g_gvc_cam_dirty = 0;
 // camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
 // g_cammv_conf = the canvas check confirmed them (good >= bad): only then the camera counts for SEARCH -> LOCKED
 static int g_cammv = 0;
+// camcap (dev switch /data/bb_probe/camcap, camcap.h): the title is run as if it had no game vectors while the camera
+// search, the follow and the self-check against the 2.36 field run (g_cammv = 1 for the follow, gv_cam_mv_on() 0)
+static int g_camcap = 0;
 // CAMLIVE: cam_mv reads the scanner's depth target itself (xcam8); without depth_fg / mv_fg the target is armed for
 // cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
 static int g_zfg_cam = 0;
@@ -1599,8 +1602,11 @@ static int evp_hold_lock(void);
 static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
 #define GVCAM_SPLIT_ON() (g_cammv)   // camsplit: derived ViewProj only with /data/bb_probe/cam_mv
+#define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))   // camcap: 2 MB like the pairs control block
+#define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
+#include "camcap.h"    // camcap: dev switch, the capture on a title with vectors + its self-check (inert without the file)
 
 // ---------------------------------------------------------------------------------------------------------------
 // submit thread
@@ -2002,6 +2008,7 @@ void gv_frame_end(void)
         evp_flip();    // evidence pack, part A rounds only
     }
     if (!g_live) return;
+    if (g_camcap) camcap_frame_end();   // camcap: capture M_T before the list is spent
     if (g_cammv) camfol_frame_end();   // camnet: the follow's command buffer list of this frame is spent
     gv_frame_end_walk();
 }
@@ -5210,6 +5217,7 @@ void gv_io_tick(void)
             gvcam_tick(io_now, GC.init);
         if (g_live && g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
         if (g_cammv) camfol_io_tick(io_now);
+        if (g_camcap) camcap_io_tick(io_now);
         if (g_egomo) egomo_io_tick(io_now);
         if (g_scan_only == 2) g_live = 0;
         if (g_live && (gv_resumable_walk() || g_sum_found_req || g_verdict_req || g_cam_only_scan)) gvs_tick(io_now);
@@ -6088,6 +6096,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
 // CAMNET-b Z2: a VideoOut flip that ends without gv_frame_end (FG skipped this frame): the follow's list is spent too
 void gv_cam_mv_flip(void)
 {
+    if (g_camcap) camcap_skip();
     if (g_cammv) camfol_frame_end();
 }
 
@@ -6097,7 +6106,7 @@ uint32_t gv_cam_mv_static(void)
     return g_cammv ? CF.same_n : 0u;
 }
 
-int gv_cam_mv_on(void) { return g_cammv; }
+int gv_cam_mv_on(void) { return g_cammv && !g_camcap; }   // camcap: the follow runs, the canvas never reads it
 
 void gv_cam_mv_confirm(int on)
 {

@@ -24,6 +24,10 @@
 // Stage 1 retires and unmaps memory once 30/30 trusted; periodic post-30/30 health checks belong to Stage 2.
 #define GVCAM_UNMAP_DELAY 4u         // minimum completed flips after the last GPU-retired fragment before munmap
 #define GVCAM_CPU_MAX_BYTES 8192u    // max cumulative synchronous CPU CB copy per frame in cached WB_ONION memory
+// FlexibleMemory kept free for the game when the capture maps its blocks (gv.c: 2 MB under the dev switch camcap)
+#ifndef GVCAM_MAP_MARGIN
+#define GVCAM_MAP_MARGIN() (16u << 20)
+#endif
 
 // camsplit: gv.c turns the derived ViewProj on with cam_mv (GVCAM_SPLIT_ON() = g_cammv); host harnesses: off
 #ifndef GVCAM_SPLIT_ON
@@ -248,7 +252,7 @@ static int gvcam_ensure_mem(void)
     int pool = g_gp_pool && g_gp_pool_sz >= gvp_resv + g_gcg_sz;
     // R1: map into locals and publish g_gcm/g_gcc/g_gcg together under g_lock; the game thread (gvcam_frame_begin,
     // defer_submit) reads g_gcc under g_lock, so it never sees a half-mapped set or a block that is about to be unmapped.
-    uint8_t *m = (uint8_t *)gvp_map(g_gcm_sz, 16u << 20, "cam_cb cpu");   // R2: >= 16 MB margin in both modes
+    uint8_t *m = (uint8_t *)gvp_map(g_gcm_sz, GVCAM_MAP_MARGIN(), "cam_cb cpu");   // R2: >= 16 MB margin in both modes
     if (!m) {
         GCAM.nomem++;
         GCAM.off = 1;
@@ -259,7 +263,7 @@ static int gvcam_ensure_mem(void)
         d = (gvcam_gpu_t *)(g_gp_pool + gvp_resv);
         gvcam_fresh(d, g_gcg_sz);
     } else {
-        d = (gvcam_gpu_t *)gvp_map(g_gcg_sz, 16u << 20, "cam_cb gpu");
+        d = (gvcam_gpu_t *)gvp_map(g_gcg_sz, GVCAM_MAP_MARGIN(), "cam_cb gpu");
         if (!d) {
             sceKernelMunmap(m, g_gcm_sz);   // never published: no other thread can hold it
             GCAM.nomem++;

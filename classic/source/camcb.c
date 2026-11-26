@@ -1277,3 +1277,108 @@ int cam_refind_at(const uint32_t *w, uint32_t ndw, double fx, double fy, uint8_t
     if (!w || !off_dw || !layout || !(fx > 0.0) || !(fy > 0.0)) return 0;
     return cam_refind_one(w, ndw, fx, fy, zmode, -1, off_dw, layout);
 }
+
+// ---- camcap (CAMCAP_REPORT.md) --------------------------------------------------------------------------------------
+int cam_cap_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn)
+{
+    return cam_mv_flag_decide(text, title, same_fn);
+}
+
+#define CAM_CAP_EBINS 513u            // 1/8 px bins 0..64 px, the last one = 64 px and more
+#define CAM_CAP_ZBINS 1024u           // depth key bins: the float bits >> 18 (32 per octave) from 2^-24 up
+
+static uint32_t cam_cap_ebin(float e)
+{
+    if (!(e >= 0.0f)) return CAM_CAP_EBINS - 1u;
+    float b = e * 8.0f;
+    return b >= (float)(CAM_CAP_EBINS - 1u) ? CAM_CAP_EBINS - 1u : (uint32_t)b;
+}
+
+static uint32_t cam_cap_zbin(float z)
+{
+    if (!(z > 0.0f)) return 0u;
+    uint32_t u;
+    memcpy(&u, &z, 4);
+    uint32_t k = u >> 18, k0 = 0x33800000u >> 18;   // 2^-24
+    if (k <= k0) return 0u;
+    k -= k0;
+    return k >= CAM_CAP_ZBINS ? CAM_CAP_ZBINS - 1u : k;
+}
+
+// median of a histogram of n entries (the lower median), in px (bin centre)
+static float cam_cap_hmed(const uint16_t *h, uint32_t n)
+{
+    if (!n) return -1.0f;
+    uint32_t need = (n + 1u) / 2u, acc = 0u;
+    for (uint32_t b = 0; b < CAM_CAP_EBINS; b++) {
+        acc += h[b];
+        if (acc >= need) return b + 1u >= CAM_CAP_EBINS ? 64.0f : ((float)b + 0.5f) / 8.0f;
+    }
+    return 64.0f;
+}
+
+int cam_cap_check(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const float *samp, uint32_t n, uint32_t gw,
+                  float cell, int zrev, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out)
+{
+    if (!out) return CAM_HOM_BAD;
+    memset(out, 0, sizeof(*out));
+    out->med_all = out->med_far = out->med_zero_far = out->med_cam_far = -1.0f;
+    out->status = CAM_HOM_BAD;
+    if (!prev_vp || !curr_vp || !samp || !n || !gw || !(cell > 0.0f) || !disp_w || !disp_h) return CAM_HOM_BAD;
+    cam_hom_t hom;
+    out->status = cam_homography(prev_vp, curr_vp, &hom);
+    if (out->status != CAM_HOM_OK) return out->status;
+    // pass 1: the median depth key of the valid samples (bigger key = nearer)
+    uint16_t zh[CAM_CAP_ZBINS];
+    memset(zh, 0, sizeof(zh));
+    for (uint32_t i = 0; i < n; i++) {
+        const float *s = samp + (size_t)i * 4u;
+        if (!(s[3] > 0.5f) || !cam_isfinite_f(s[0]) || !cam_isfinite_f(s[1]) || !cam_isfinite_f(s[2])) continue;
+        out->n_w++;
+        zh[cam_cap_zbin(s[2])]++;
+    }
+    if (!out->n_w) return out->status;
+    uint32_t zmed = 0u;
+    for (uint32_t acc = 0u, need = (out->n_w + 1u) / 2u; zmed < CAM_CAP_ZBINS; zmed++) {
+        acc += zh[zmed];
+        if (acc >= need) break;
+    }
+    // pass 2: the errors
+    uint16_t ea[CAM_CAP_EBINS], ef[CAM_CAP_EBINS], e0[CAM_CAP_EBINS], ec[CAM_CAP_EBINS];
+    memset(ea, 0, sizeof(ea)); memset(ef, 0, sizeof(ef)); memset(e0, 0, sizeof(e0)); memset(ec, 0, sizeof(ec));
+    uint32_t in2a = 0u, in2f = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        const float *s = samp + (size_t)i * 4u;
+        if (!(s[3] > 0.5f) || !cam_isfinite_f(s[0]) || !cam_isfinite_f(s[1]) || !cam_isfinite_f(s[2])) continue;
+        double px = (double)(i % gw) * cell + 0.5 * cell, py = (double)(i / gw) * cell + 0.5 * cell;
+        double key = s[2] < 0.0f ? 0.0 : (s[2] > 1.0f ? 1.0 : (double)s[2]);
+        double z_hw = zrev ? key : 1.0 - key;
+        float vx, vy;
+        if (!cam_reproj_px(&hom, px, py, z_hw, disp_w, disp_h, &vx, &vy)) continue;
+        out->n_ok++;
+        float dx = s[0] - vx, dy = s[1] - vy;
+        float e = cam_sqrtf(dx * dx + dy * dy);
+        ea[cam_cap_ebin(e)]++;
+        if (e <= 2.0f) in2a++;
+        if (cam_cap_zbin(s[2]) <= zmed) {
+            out->n_far++;
+            ef[cam_cap_ebin(e)]++;
+            if (e <= 2.0f) in2f++;
+            e0[cam_cap_ebin(cam_sqrtf(s[0] * s[0] + s[1] * s[1]))]++;
+            ec[cam_cap_ebin(cam_sqrtf(vx * vx + vy * vy))]++;
+        }
+    }
+    out->med_all = cam_cap_hmed(ea, out->n_ok);
+    out->in2_all = out->n_ok ? (float)in2a / (float)out->n_ok : 0.0f;
+    out->med_far = cam_cap_hmed(ef, out->n_far);
+    out->in2_far = out->n_far ? (float)in2f / (float)out->n_far : 0.0f;
+    out->med_zero_far = cam_cap_hmed(e0, out->n_far);
+    out->med_cam_far = cam_cap_hmed(ec, out->n_far);
+    return out->status;
+}
+
+double cam_hfov_deg(double fx)
+{
+    if (!(fx > 0.0)) return 0.0;
+    return 2.0 * cam_atan2(1.0, fx) * (180.0 / 3.14159265358979323846);
+}

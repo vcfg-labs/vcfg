@@ -174,6 +174,11 @@ uint32_t gv_cam_mv_static(void);   // captures in a row with unchanged camera ma
 void gv_cam_mv_flip(void);   // a flip without gv_frame_end (FG skipped): end of the follow's frame
 int  gv_cam_mv_capture(uint32_t seq, float h[16]);
 void gv_cam_mv_confirm(int on);
+// camcap (dev switch /data/bb_probe/camcap, camcap.h): load after gv_egomo_load; gv_camcap_check from the 2.36 tier's
+// ZCAM harvest (zs8 samples n x {u, v, rho, w} on a gw-wide grid of 'cell' px), only where main.c sets CV_CAMCAP
+void gv_camcap_load(void);
+int  gv_camcap_on(void);
+void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell);
 
 // egomo (/data/bb_probe/egomo, default off): camera ego-motion from colour + Z32F depth without ViewProj search
 #define GV_HAS_EGOMO 1

@@ -50,6 +50,9 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_SLOT_BYT
    choice between the vector and the own flow is the gmv / pcnet path's own photometric choice). Shadow (net frame on
    screen, gmv check in the tail) until the canvas check confirms the camera (CV_CAM_CONF good checks and good >= bad);
    a confirmed camera falls back to the shadow when bad > good in a window or after 15 bad checks in a row. */
+#ifndef CV_CAMCAP
+#define CV_CAMCAP 0   /* camcap (dev, main.c): c236tier.h calls gv_camcap_check */
+#endif
 #ifndef CV_CAMMV
 #define CV_CAMMV 0
 #endif

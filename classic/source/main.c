@@ -1846,6 +1846,9 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #define CV_C236 1
 #define CV_HAVE_G_LOG 1
 #define CV_CAMMV 1   // camnet: cam_mv paths compiled in (inert unless gv_cam_mv_on())
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+#define CV_CAMCAP 1   // camcap (dev): the 2.36 tier hands its ZCAM samples to gv_camcap_check every 20 s
+#endif
 #define CV_EGOMO 1   // egomo: colour + Z32F ego-motion paths compiled in (inert unless gv_egomo_on())
 #include "canvas_live.h"
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
@@ -9897,7 +9900,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
-        if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); }   // diagnostics / cam_cb / egomo
+        if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

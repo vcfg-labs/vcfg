@@ -839,6 +839,9 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         const volatile float *zm = (const volatile float *)(cv_c236_work + CV_C236_ZCM);
         const volatile float *zs = (const volatile float *)(cv_c236_work + CV_C236_ZSAMP);
         cv_np_fresh(zs, 3600u * 16u);
+#if CV_CAMCAP
+        if (cv_c236_zcp && gv_camcap_on()) gv_camcap_check(zs, 3600u, 80u, 24.f);   /* camcap (dev): this frame's samples */
+#endif
         uint32_t nw = 0u, nz = 0u, in15 = 0u, in15z = 0u, in4z = 0u;
         float mh[12];
         for (uint32_t i = 0; i < 12u; ++i) mh[i] = zm[i];

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""camcap (dev switch /data/bb_probe/camcap, CAMCAP_REPORT.md): the camera capture on a title with vectors + its self-check.
+
+ A. Flag parsing (camcb.c cam_cap_flag_decide = the cam_mv tokens): absent / '0' / 'off' -> off, '*' / '1' / 'all' / 'on'
+    / the title's CUSA -> on, another CUSA -> off.
+ B. Self-check math (camcb.c cam_cap_check, the real cam_extract_vp_at + cam_homography + cam_reproj_px): ZCAM-like samples
+    (80 x 45 cells of 24 px, {u, v, rho, w}) built from the exact static-world motion of a camera pair (+ 0.3 px noise,
+    w = 0 cells, 6 % moving-object outliers, sky) -> median far error < 0.5 px and >= 90 % within 2 px, for an infinite
+    reversed-Z camera (rho = z_hw) and a standard-Z one (rho = 1 - z_hw, depth_near's key); the matrices of another
+    pair (one frame late) or swapped -> large errors; a still camera -> |cam| and |F| medians < 1 px (no vote).
+ C. Wiring (read in the sources): the switch is dev-only and inert without its file, the canvas never reads the camera
+    under camcap (gv_cam_mv_on 0), the capture runs in gv_frame_end before the follow's list is spent, the margin macro,
+    the c236 harvest hook only with CV_CAMCAP (main.c dev builds), the LOCK vote goes through gv_cam_mv_confirm.
+"""
+import pathlib
+import re
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import test_cammv as T   # noqa: E402  (run_c, PRE, the camera construction of part B)
+
+SRC = T.SRC
+
+B_MAIN = r"""
+#include "camcb.c"
+static double dsin(double x) { double t = x, s = x; for (int i = 1; i < 12; i++) { t *= -x * x / ((2 * i) * (2 * i + 1)); s += t; } return s; }
+static double dcos(double x) { double t = 1, s = 1; for (int i = 1; i < 12; i++) { t *= -x * x / ((2 * i - 1) * (2 * i)); s += t; } return s; }
+typedef struct { double fx, fy, za, zb; int inf; } proj_t;
+static void make_vp(const proj_t *pr, double yaw, double pitch, const double c[3], double M[16])
+{
+    double cy = dcos(yaw), sy = dsin(yaw), cp = dcos(pitch), sp = dsin(pitch);
+    double f[3] = { sy * cp, sp, cy * cp }, r[3] = { cy, 0, -sy }, u[3] = { -sy * sp, cp, -cy * sp };
+    double V[16] = { r[0], r[1], r[2], 0, u[0], u[1], u[2], 0, f[0], f[1], f[2], 0, 0, 0, 0, 1 };
+    for (int i = 0; i < 3; i++) V[i * 4 + 3] = -(V[i * 4] * c[0] + V[i * 4 + 1] * c[1] + V[i * 4 + 2] * c[2]);
+    double P[16] = { pr->fx, 0, 0, 0, 0, pr->fy, 0, 0, 0, 0, pr->inf ? 0 : pr->za, pr->zb, 0, 0, 1, 0 };
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += P[i * 4 + k] * V[k * 4 + j]; M[i * 4 + j] = s; }
+}
+static void words_of(const double M[16], uint32_t w[16]) { for (int i = 0; i < 16; i++) { float f = (float)M[i]; memcpy(&w[i], &f, 4); } }
+static void clip(const double M[16], const double X[4], double o[4]) { for (int i = 0; i < 4; i++) o[i] = M[i*4]*X[0] + M[i*4+1]*X[1] + M[i*4+2]*X[2] + M[i*4+3]*X[3]; }
+static uint32_t rng = 777u;
+static double rnd(void) { rng = rng * 1664525u + 1013904223u; return (double)(rng >> 8) / 16777216.0; }
+static float samp[3600 * 4];
+typedef struct { double yaw, pitch, c[3]; } pose_t;
+static void vp_of(const proj_t *pr, const pose_t *p, double M[16], cam_vp_t *vp)
+{
+    uint32_t w[16];
+    make_vp(pr, p->yaw, p->pitch, p->c, M);
+    words_of(M, w);
+    for (int i = 0; i < 16; i++) { float f; memcpy(&f, &w[i], 4); M[i] = f; }
+    ASSERT(cam_extract_vp_at(w, 16, 0, CAM_LAYOUT_ROW, vp));
+}
+/* the field of the pair A (T-1) -> B (T) as zs8 would measure it on a static world: cell centre c in B, v = p_A - c */
+static void make_samples(const proj_t *pr, const pose_t *A, const pose_t *B, double noise, double outl)
+{
+    double MA[16], MB[16];
+    cam_vp_t va, vb;
+    vp_of(pr, A, MA, &va); vp_of(pr, B, MB, &vb);
+    for (int i = 0; i < 3600; i++) {
+        float *s = samp + i * 4;
+        double px = (i % 80) * 24.0 + 12.0, py = (i / 80) * 24.0 + 12.0;
+        double xn = px / 960.0 - 1.0, yn = 1.0 - py / 540.0;
+        int sky = (i % 7) == 0;
+        double d = 2.0 + 300.0 * rnd() * rnd();
+        double rB[3] = { xn / pr->fx, yn / pr->fy, 1 };
+        double cyB = dcos(B->yaw), syB = dsin(B->yaw), cpB = dcos(B->pitch), spB = dsin(B->pitch);
+        double f[3] = { syB * cpB, spB, cyB * cpB }, r[3] = { cyB, 0, -syB }, u[3] = { -syB * spB, cpB, -cyB * spB };
+        double X[4];
+        for (int k = 0; k < 3; k++) X[k] = r[k] * rB[0] + u[k] * rB[1] + f[k] * rB[2];
+        if (sky) X[3] = 0; else { for (int k = 0; k < 3; k++) X[k] = B->c[k] + X[k] * d; X[3] = 1; }
+        double cb[4], ca[4];
+        clip(MB, X, cb); clip(MA, X, ca);
+        double z = sky ? (pr->inf ? 0.0 : 1.0) : cb[2] / cb[3];
+        s[0] = s[1] = 0; s[2] = (float)(pr->inf ? z : 1.0 - z); s[3] = 0;
+        if (!(ca[3] > 1e-6)) continue;
+        double ex = (ca[0] / ca[3] + 1) * 960.0 - px, ey = (1 - ca[1] / ca[3]) * 540.0 - py;
+        if (ex > 1000 || ex < -1000 || ey > 1000 || ey < -1000) continue;
+        s[0] = (float)(ex + noise * (rnd() * 2 - 1)); s[1] = (float)(ey + noise * (rnd() * 2 - 1));
+        s[3] = (i % 10) == 3 ? 0.f : 1.f;                    /* 10 % weak blocks */
+        if (rnd() < outl) { s[0] += 15.f; s[1] -= 9.f; }     /* a moving object */
+    }
+}
+static void show(const char *tag, const cam_cap_check_t *k)
+{
+    printf("B %-44s status %d n_w %u ok %u far %u | far med %.3f in2 %.3f | all med %.3f in2 %.3f | |F| %.2f |cam| %.2f\n",
+           tag, k->status, k->n_w, k->n_ok, k->n_far, k->med_far, k->in2_far, k->med_all, k->in2_all, k->med_zero_far,
+           k->med_cam_far);
+}
+int main(void)
+{
+    /* A */
+    ASSERT(cam_cap_flag_decide(0, "CUSA08519", 0) == 0);
+    ASSERT(cam_cap_flag_decide("", "CUSA08519", 0) == 0);
+    ASSERT(cam_cap_flag_decide("0", "CUSA08519", 0) == 0);
+    ASSERT(cam_cap_flag_decide("off\n", "CUSA08519", 0) == 0);
+    ASSERT(cam_cap_flag_decide("*", "CUSA08519", 0) == 1);
+    ASSERT(cam_cap_flag_decide("CUSA08519\n", "CUSA08519", 0) == 1);
+    ASSERT(cam_cap_flag_decide("CUSA00207, CUSA08519", "CUSA08519", 0) == 1);
+    ASSERT(cam_cap_flag_decide("CUSA00207", "CUSA08519", 0) == 0);
+    ASSERT(cam_cap_flag_decide("# CUSA08519", "CUSA08519", 0) == 0);
+    ASSERT(cam_hfov_deg(1.0) > 89.99 && cam_hfov_deg(1.0) < 90.01);
+    printf("A flag: absent / empty / 0 / off / comment / another title -> off; * / listed title -> on; hfov(fx 1) = 90 deg\n");
+
+    /* B */
+    proj_t inf = { 0.8552, 0.8552 * 16.0 / 9.0, 0, 0.2, 1 };          /* 91.5 deg, infinite reversed Z, near 0.2 */
+    proj_t std_ = { 1.4281, 1.4281 * 16.0 / 9.0, 1.0001, -0.05, 0 };  /* 70 deg, standard Z [0, 1], near 0.05 */
+    pose_t A = { 0.10, 0.02, { 10, 1.7, -4 } }, B = { 0.10 + 0.0524, 0.03, { 10.3, 1.7, -3.6 } };   /* +3 deg yaw, 0.5 m */
+    /* the pair before turned the other way: under a steady pan (T-2, T-1) and (T-1, T) give the same far motion and
+       the check cannot tell a one-frame lag; a change of motion can */
+    pose_t A0 = { 0.10 + 0.0349, 0.02, { 10, 1.7, -4.3 } };
+    double MA[16], MB[16], MA0[16];
+    cam_vp_t va, vb, va0;
+    cam_cap_check_t k;
+    vp_of(&inf, &A, MA, &va); vp_of(&inf, &B, MB, &vb); vp_of(&inf, &A0, MA0, &va0);
+    make_samples(&inf, &A, &B, 0.3, 0.06);
+    ASSERT(cam_cap_check(&va, &vb, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
+    show("inf-rev, right pair (T-1, T)", &k);
+    ASSERT(k.n_far >= 1000 && k.n_far * 2 >= k.n_ok && k.med_far < 0.5f && k.in2_far > 0.9f && k.med_all < 0.5f);
+    ASSERT(k.med_cam_far > 20.f && k.med_zero_far > 20.f);
+    ASSERT(cam_cap_check(&va0, &va, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
+    show("inf-rev, the pair one frame older (T-2, T-1)", &k);
+    ASSERT(k.med_far > 5.f && k.in2_far < 0.3f);
+    ASSERT(cam_cap_check(&vb, &va, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
+    show("inf-rev, swapped (T, T-1)", &k);
+    ASSERT(k.med_far > 20.f && k.in2_far < 0.1f);
+    make_samples(&inf, &A, &A, 0.3, 0.0);
+    ASSERT(cam_cap_check(&va, &va, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
+    show("inf-rev, still camera", &k);
+    ASSERT(k.med_cam_far < 1.f && k.med_zero_far < 1.f && k.med_far < 0.5f);
+    vp_of(&std_, &A, MA, &va); vp_of(&std_, &B, MB, &vb);
+    ASSERT(va.zmode == CAM_Z_STD && vb.zmode == CAM_Z_STD);
+    make_samples(&std_, &A, &B, 0.3, 0.06);
+    ASSERT(cam_cap_check(&va, &vb, samp, 3600, 80, 24.f, 0, 1920, 1080, &k) == CAM_HOM_OK);
+    show("standard Z, right pair, rho = 1 - z_hw", &k);
+    ASSERT(k.n_far >= 1000 && k.med_far < 0.5f && k.in2_far > 0.9f);
+    ASSERT(cam_cap_check(&va, &vb, samp, 3600, 80, 24.f, 1, 1920, 1080, &k) == CAM_HOM_OK);
+    show("standard Z read as reversed (wrong key)", &k);
+    ASSERT(k.med_all > k.med_far || k.in2_all < 0.9f);
+    ASSERT(cam_cap_check(0, &vb, samp, 3600, 80, 24.f, 0, 1920, 1080, &k) == CAM_HOM_BAD && k.n_w == 0);
+    printf("B self-check: right pair < 0.5 px median, one frame late / swapped >> 2 px, still camera = no vote\n");
+    return 0;
+}
+"""
+
+
+def part_ab() -> None:
+    out = T.run_c("camcap_ab", T.PRE + "#include <string.h>\n" + B_MAIN)
+    print(out, end="")
+
+
+def part_c() -> None:
+    gv = (SRC / "gv.c").read_text(encoding="utf-8")
+    cc = (SRC / "camcap.h").read_text(encoding="utf-8")
+    mc = (SRC / "main.c").read_text(encoding="utf-8")
+    ct = (SRC / "c236tier.h").read_text(encoding="utf-8")
+    cl = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    gc = (SRC / "gvcam.h").read_text(encoding="utf-8")
+    cf = (SRC / "camfollow.h").read_text(encoding="utf-8")
+    assert "static int g_camcap = 0;" in gv
+    assert "int gv_cam_mv_on(void) { return g_cammv && !g_camcap; }" in gv, "the canvas never reads the camera under camcap"
+    i = gv.index("void gv_frame_end(void)\n{")
+    body = gv[i:gv.index("\n}\n", i)]
+    assert body.index("if (g_camcap) camcap_frame_end();") < body.index("if (g_cammv) camfol_frame_end();"), \
+        "the capture must run before the follow's list is spent"
+    assert "if (g_camcap) camcap_skip();" in gv and "if (g_camcap) camcap_io_tick(io_now);" in gv
+    assert "#define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))" in gv
+    assert "gvp_map(g_gcm_sz, GVCAM_MAP_MARGIN()," in gc and "#define GVCAM_MAP_MARGIN() (16u << 20)" in gc
+    assert "gvp_map(sz, CF_MAP_MARGIN()," in cf and "#define CF_MAP_MARGIN() (16u << 20)" in cf
+    ld = cc[cc.index("void gv_camcap_load(void)"):cc.index("int gv_camcap_on(void)")]
+    assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" in ld and 'GV_DIR "/camcap"' in ld
+    assert ld.index("if (fd < 0) return;") < ld.index("g_camcap = 1;"), "no file: nothing armed"
+    for s in ("g_mvfg = 0;", "g_cammv = 1;", "g_zfg_cam = 1;", "g_egomo = 0;"):
+        assert s in ld, s
+    assert "gv_cam_mv_confirm(conf)" in cc, "the LOCK vote goes through the cam_mv confirm"
+    j = mc.index("#define CV_CAMCAP 1")
+    assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" in mc[j - 80:j], "CV_CAMCAP only in dev builds"
+    assert "gv_egomo_load(alloc_gv_dm); gv_camcap_load(); }" in mc
+    assert "#ifndef CV_CAMCAP\n#define CV_CAMCAP 0" in cl
+    k = ct.index("gv_camcap_check(zs, 3600u, 80u, 24.f)")
+    assert "#if CV_CAMCAP" in ct[k - 120:k], "the harvest hook only with CV_CAMCAP"
+    print("C wiring: dev-only, file-gated; canvas never reads the camera; capture before the list is spent; "
+          "2 MB margin only under camcap; harvest hook only with CV_CAMCAP; LOCK vote via gv_cam_mv_confirm")
+
+
+def main() -> None:
+    part_ab()
+    part_c()
+    print("test_camcap: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,186 @@
+// camcap.h - dev switch /data/bb_probe/camcap (CAMCAP_REPORT.md): exercise the game-camera capture on a title that
+// HAS game vectors (CUSA08519), as if it had none. Included ONCE by gv.c right after camfollow.h.
+// Read once at plugin load (gv_camcap_load, after gv_cam_mv_load and gv_egomo_load) and only in a dev build
+// (VCFG_DEV_REMOTE): needs cam_cb armed for the title. Armed:
+//  - no game vectors: g_mvfg = 0 (mvfg_pick / the gvcache seed never run, gv_mvfg_target returns 0) -> the canvas builds
+//    the frames like on a title without vectors (the 2.36 tier); egomo, if its file armed it, is turned off;
+//  - the camera search keeps its scans: g_zfg_cam (2.5 s scans until a game scan offered camera CBs), the depth target
+//    for the camera's probes / ZCAM; the FlexibleMemory margin of the capture's blocks is 2 MB instead of 16 MB
+//    (CUSA08519 has 11 MB free in gameplay: 'cam_cb cpu: FlexibleMemory free 0xb00000 < 0xc0000 + 0x1000000');
+//  - the follow (camfollow.h) runs after 30/30 like with cam_mv (g_cammv = 1), but the canvas never reads the camera:
+//    gv_cam_mv_on() is 0, so no xcam8, no camera frames; the follow is driven from gv_frame_end (camcap_frame_end);
+//  - the self-check (gv_camcap_check, the 2.36 tier's ZCAM harvest every 20 s, /data/bb_probe/zcam '1'): the matrices
+//    against the tier's block field F on its strong blocks. Two passing checks on a moving camera (and no more fails
+//    than half the passes) stand in for the canvas check of cam_mv (gv_cam_mv_confirm): only then the camera counts for
+//    SEARCH -> LOCKED (cam_confirmed_holding), and the scanners stop; the follow goes on while LOCKED.
+//  - one 'CAMCAP' line per 20 s (IO thread): state, the trusted candidate, hfov, the follow counters, the last check.
+// Without the file (or in a public build) nothing here runs: g_camcap == 0, every hook returns at once.
+// Pure 7-bit ASCII. License: MIT / project own code.
+
+#define CAMCAP_LOG_US   20000000ull
+#define CAMCAP_MIN_FAR  64u      // far samples a check needs to vote
+#define CAMCAP_MOVE_PX  1.0f     // median camera motion of the far half below this: a still camera, no vote
+#define CAMCAP_PASS_PX  2.0f     // vote 'pass': median far error <= 2 px and >= half of the far samples within 2 px
+
+static int g_camcap_read = 0;
+static struct {
+    uint32_t seq;                    // gv_frame_end count (+ flips without it): the follow's frame numbering
+    uint32_t frames, caps, pairs;    // camcap_frame_end calls with the follow on, matrices captured, pairs (T-1, T)
+    int      have[2];                // the last two pairs, [0] = the newest
+    cam_vp_t prev[2], cur[2];
+    uint32_t at[2];
+    uint64_t t_log;
+    volatile uint32_t ver;           // seqlock of the check result (submit thread writes, IO thread reads)
+    cam_cap_check_t ck, ck1;         // the newest pair / the pair one frame older (timing: is the newest really T-1, T)
+    int      ck_have, ck1_have, zrev;
+    uint32_t ck_n, pass_n, fail_n, still_n;
+    uint64_t ck_t;
+} CC;
+
+void gv_camcap_load(void)
+{
+    if (g_camcap_read) return;
+    g_camcap_read = 1;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (!g_camcb || g_scan_only) return;
+    int fd = sceKernelOpen(GV_DIR "/camcap", 0, 0);
+    if (fd < 0) return;   // no file: camcap off, nothing below runs
+    char b[256];
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    if (!cam_cap_flag_decide(b, g_title, gvcam_same_title)) return;
+    g_camcap = 1;
+    g_cammv = 1;                 // the follow + camsplit + the LOCKED vote of camfollow.h (gv_cam_mv_on() stays 0)
+    g_mvfg = 0;                  // no game vectors: no pick, no gvcache seed, gv_mvfg_target 0
+    g_gvwide_fg = 0;
+    g_zfg = 1;                   // the depth target for the camera probes and the tier's ZCAM
+    g_zfg_cam = 1;               // 2.5 s scans until a game scan offered camera CBs (cam_need); depth_mbs off
+    if (g_egomo) { g_egomo = 0; klog("[bb_probe] camcap: egomo armed by its file, turned off (no vector source)\n"); }
+    klog("[bb_probe] camcap (dev): title %s: game vectors hidden (the 2.36 tier builds the frames), egomo off, camera "
+         "search + follow without canvas use, FlexibleMemory margin 2 MB, self-check on the ZCAM samples (zcam 1)\n",
+         g_title);
+#endif
+}
+
+int gv_camcap_on(void) { return g_camcap; }
+
+// submit thread, gv_frame_end(T) (before camfol_frame_end): the canvas frame of the pair (T-1, T) was built just
+// before (camfollow.h: the canvas asks at its build of frame T, before gv_frame_end(T)); capture M_T now
+static void camcap_frame_end(void)
+{
+    uint32_t seq = ++CC.seq;
+    if (!g_cfm || !camfol_on()) return;
+    CC.frames++;
+    cam_vp_t old = CF.vp;
+    int old_ok = CF.ok && CF.seq + 1u == seq;
+    float h[16];
+    int tab = gv_cam_mv_capture(seq, h);   // walks this frame's list, copies the CB, keeps CF.vp / CF.seq
+    if (!(CF.ok && CF.seq == seq)) return;
+    CC.caps++;
+    if (!old_ok || !tab) return;           // no previous matrix of T-1, or the pair is a cut / camera-relative / bad
+    CC.pairs++;
+    CC.have[1] = CC.have[0]; CC.prev[1] = CC.prev[0]; CC.cur[1] = CC.cur[0]; CC.at[1] = CC.at[0];
+    CC.have[0] = 1; CC.prev[0] = old; CC.cur[0] = CF.vp; CC.at[0] = seq;
+}
+
+// a flip without gv_frame_end (FG skipped): the follow's frame is spent, the next capture has no T-1
+static void camcap_skip(void)
+{
+    CC.seq++;
+    CC.have[0] = CC.have[1] = 0;
+}
+
+// submit thread, the 2.36 tier's harvest (c236tier.h, every 20 s, ZCAM on): zs = the harvested frame's samples
+void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell)
+{
+    if (!g_camcap || !zs || !n) return;
+    gvcam_zsnap_t z;
+    int zrev = gvcam_depth_snap(&z) ? z.zrev : 1;
+    cam_cap_check_t a, b;
+    int ha = CC.have[0], hb = CC.have[1] && CC.at[1] + 1u == CC.at[0];
+    if (ha) cam_cap_check(&CC.prev[0], &CC.cur[0], (const float *)zs, n, gw, cell, zrev, 1920u, 1080u, &a);
+    if (hb) cam_cap_check(&CC.prev[1], &CC.cur[1], (const float *)zs, n, gw, cell, zrev, 1920u, 1080u, &b);
+    __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
+    CC.ck_have = ha; CC.ck1_have = hb; CC.zrev = zrev;
+    if (ha) CC.ck = a;
+    if (hb) CC.ck1 = b;
+    CC.ck_n++;
+    CC.ck_t = sceKernelGetProcessTime();
+    if (ha && a.status == CAM_HOM_OK && a.n_far >= CAMCAP_MIN_FAR) {
+        if (a.med_cam_far < CAMCAP_MOVE_PX && a.med_zero_far < CAMCAP_MOVE_PX) CC.still_n++;
+        else if (a.med_far <= CAMCAP_PASS_PX && a.in2_far >= 0.5f) CC.pass_n++;
+        else CC.fail_n++;
+    }
+    __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
+    // the vote for SEARCH -> LOCKED (cam_confirmed_holding reads g_cammv_conf): the check stands in for the canvas's
+    int conf = CC.pass_n >= 2u && CC.pass_n >= 2u * CC.fail_n;
+    if (conf != __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE)) gv_cam_mv_confirm(conf);
+}
+
+static const char *camcap_state(void)
+{
+    if (!g_camcb) return "cam_cb off";
+    if (GCAM.trusted_any) return CF.dead ? "trusted, follow dead" : (g_cfm ? "trusted, follow on" : "trusted, follow waiting");
+    if (GCAM.off) return GCAM.nomem ? "off: FlexibleMemory" : "off";
+    if (GCAM.stuck) return "stopped: probe did not retire";
+    if (g_scan_done) return "stopped: scan_done";
+    if (__atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE)) return "stopped: cam-only search ended";
+    if (!GCAM.scans_seen) return "searching: no game scan yet";
+    if (!GCAM.ncand) return "searching: no camera CB offered";
+    return "searching";
+}
+
+// IO thread: one line per 20 s
+static void camcap_io_tick(uint64_t now)
+{
+    if (!g_camcap) return;
+    if (CC.t_log && now - CC.t_log < CAMCAP_LOG_US) return;
+    CC.t_log = now;
+    int bi = -1;
+    for (int i = 0; i < GCAM.ncand; i++) {
+        const gvcam_cand_t *c = &GCAM.cand[i];
+        if (!c->used) continue;
+        if (bi < 0 || c->tr.trusted > GCAM.cand[bi].tr.trusted ||
+            (c->tr.trusted == GCAM.cand[bi].tr.trusted && c->tr.good > GCAM.cand[bi].tr.good)) bi = i;
+    }
+    const gvcam_cand_t *c = bi >= 0 ? &GCAM.cand[bi] : NULL;
+    cam_cap_check_t a, b;
+    int ha = 0, hb = 0, zrev = 0;
+    uint32_t ckn = 0;
+    uint64_t ckt = 0;
+    for (int k = 0; k < 3; k++) {
+        uint32_t v0 = __atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE);
+        if (v0 & 1u) continue;
+        a = CC.ck; b = CC.ck1; ha = CC.ck_have; hb = CC.ck1_have; zrev = CC.zrev; ckn = CC.ck_n; ckt = CC.ck_t;
+        if (__atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE) == v0) break;
+        ha = hb = 0;
+    }
+    char t[480];
+    int o = snprintf(t, sizeof(t), "CAMCAP %s | cand #%d %010llx %s:%u:%u %s off +%u prev %d %s/%s %u/%u hfov %.1f | "
+                     "follow frames %u caps %u pairs %u walks %u (%u us avg, %u max) not found %u no copy %u bad %u cuts %u"
+                     " | LOCK vote %d (pass %u fail %u still %u)",
+                     camcap_state(), bi, c ? (unsigned long long)c->base : 0ull, c ? cam_stage_name(c->stage) : "-",
+                     c ? (unsigned)c->ud_slot : 0u, c ? (unsigned)c->tbl_dw : 0u, c ? cam_kind_name(c->kind) : "-",
+                     c ? c->off_dw : 0u, c ? (int)c->prev_dw : -1, c ? cam_layout_name(c->layout) : "-",
+                     c ? cam_zmode_name(c->zmode) : "-", c ? c->tr.good : 0u, CAM_TRUST_TARGET,
+                     c ? cam_hfov_deg((double)c->fx) : 0.0, CC.frames, CC.caps, CC.pairs, CF.walks,
+                     CF.walks ? CF.walk_us_sum / CF.walks : 0u, CF.walk_us_max, CF.notfound, CF.nocopy, CF.bad, CF.cuts,
+                     __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE), CC.pass_n, CC.fail_n, CC.still_n);
+    if (o < 0) o = 0;
+    if ((size_t)o >= sizeof(t)) o = (int)sizeof(t) - 1;
+    gvcam_say(t);
+    if (!ckn) {
+        gvcam_say("CAMCAP check: none yet (needs the camera trusted + followed, a 2.36 tier frame and /data/bb_probe/zcam 1)");
+        return;
+    }
+    snprintf(t, sizeof(t), "CAMCAP check #%u (%.1f s ago, %s Z): T-1,T status %d far %u/%u med %.2f px in2 %.0f%% | all "
+             "med %.2f in2 %.0f%% | far |F| med %.2f, |cam| med %.2f | T-2,T-1 %s far med %.2f in2 %.0f%%",
+             ckn, ckt && now > ckt ? (double)(now - ckt) / 1e6 : 0.0, zrev ? "reversed" : "normal",
+             ha ? a.status : -9, ha ? a.n_far : 0u, ha ? a.n_ok : 0u, ha ? (double)a.med_far : -1.0,
+             ha ? 100.0 * a.in2_far : 0.0, ha ? (double)a.med_all : -1.0, ha ? 100.0 * a.in2_all : 0.0,
+             ha ? (double)a.med_zero_far : -1.0, ha ? (double)a.med_cam_far : -1.0, hb ? "ok" : "none",
+             hb ? (double)b.med_far : -1.0, hb ? 100.0 * b.in2_far : 0.0);
+    gvcam_say(t);
+}
