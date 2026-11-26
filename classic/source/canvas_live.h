@@ -2444,6 +2444,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     uint32_t dfmt = __atomic_load_n(&g_t_dfmt, __ATOMIC_ACQUIRE), sfmt = __atomic_load_n(&g_cv_scanout_fmt, __ATOMIC_ACQUIRE);
     uint32_t b_index = g_flip_ring_cnt ? g_flip_ring_hist[(g_flip_ring_cnt - 1u) & 7u] : 0xFFFFu;   /* on_flip_2buf_track(B) ran just before */
     if (!seq || !B || !mid || B == mid) return 0;
+#if CV_CAMCAP
+    if (gv_camraw_on()) gv_camraw_seq(seq);   /* camraw (dev): this game frame's canvas seq */
+#endif
     if (g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(dfmt, sfmt) || pitch < 1920u || g_is_neo) {
         if (!__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) canvas_stop_note(pitch < 1920u ? 2u : 1u, pitch);
         return 0;

@@ -307,7 +307,7 @@ def part_c() -> None:
     assert "gv_cam_mv_confirm(conf)" in cc, "the LOCK vote goes through the cam_mv confirm"
     j = mc.index("#define CV_CAMCAP 1")
     assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" in mc[j - 80:j], "CV_CAMCAP only in dev builds"
-    assert "gv_egomo_load(alloc_gv_dm); gv_camcap_load(); }" in mc
+    assert "gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }" in mc
     assert "#ifndef CV_CAMCAP\n#define CV_CAMCAP 0" in cl
     k = ct.index("gv_camcap_check(zs, 3600u, 80u, 24.f)")
     assert "#if CV_CAMCAP" in ct[k - 120:k], "the harvest hook only with CV_CAMCAP"

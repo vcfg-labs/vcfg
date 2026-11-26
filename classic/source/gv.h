@@ -179,6 +179,12 @@ void gv_cam_mv_confirm(int on);
 void gv_camcap_load(void);
 int  gv_camcap_on(void);
 void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell);
+// camraw (dev switch /data/bb_probe/camraw, camraw.h): load after gv_camcap_load; the canvas pairs its seq with the
+// game frame (gv_camraw_seq at the build) and hands the harvested tier data over (gv_camraw_harvest), CV_CAMCAP only
+void gv_camraw_load(void);
+int  gv_camraw_on(void);
+void gv_camraw_seq(uint32_t seq);
+void gv_camraw_harvest(uint32_t seq, const volatile uint8_t *l2, const volatile uint16_t *zb, const volatile float *fc);
 
 // egomo (/data/bb_probe/egomo, default off): camera ego-motion from colour + Z32F depth without ViewProj search
 #define GV_HAS_EGOMO 1

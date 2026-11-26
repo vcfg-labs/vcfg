@@ -216,7 +216,11 @@ static uint32_t cv_c236_zc_tmax, cv_c236_zc_tcap;
 static volatile uint32_t cv_c236_tb, cv_c236_tb_thr = 17u;
 static uint32_t cv_c236_tb_logged = 0xFFFFFFFFu, cv_c236_tb_on, cv_c236_tb_n, cv_c236_tb_blend, cv_c236_tb_max, cv_c236_tb_sent;
 static uint64_t cv_c236_tb_fc, cv_c236_tb_fp, cv_c236_tb_sum;   /* the last tier frame's F cur / F prev (0: no valid pair) */
-static uint32_t cv_c236_zc_okprev;   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
+static uint32_t cv_c236_zc_okprev;
+#if CV_CAMCAP
+static uint32_t cv_c236_cr_seq;                     /* camraw (dev): the emitted frame and the CPU addresses of its */
+static uint64_t cv_c236_cr_l2, cv_c236_cr_fc, cv_c236_cr_zb;   /* L2 luma of B, F cur, depth_near of B */
+#endif   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 /* dev builds: the samples + model of the frame logged every 20 s, copied on the submit path and written by the io
    thread to /data/bb_probe/zcam_dump_<k>.bin (k = 0..15, cycling) for the PC stand */
@@ -532,6 +536,12 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     cv_c236_tb_fc = tbm && warm ? (uint64_t)tb[64] | ((uint64_t)(tb[65] & 0xFFu) << 32) : 0u;
     cv_c236_tb_fp = tbm && warm ? (uint64_t)tb[68] | ((uint64_t)(tb[69] & 0xFFu) << 32) : 0u;
     if (!tbm || !warm) cv_c236_tb_on = 0u;
+#if CV_CAMCAP
+    cv_c236_cr_seq = seq;   /* camraw: pyr8's V#L2cur (+0xA0), F cur (+0x100), ZCAM's depth_near of B (when on) */
+    cv_c236_cr_l2 = (uint64_t)tb[40] | ((uint64_t)(tb[41] & 0xFFFFu) << 32);
+    cv_c236_cr_fc = (uint64_t)tb[64] | ((uint64_t)(tb[65] & 0xFFFFu) << 32);
+    cv_c236_cr_zb = zc && zc->mode && zc->depth ? zc->zb : 0u;
+#endif
     make_v(tb + 104, wk + CV_C236_PM, 480u * 270u);
     cv_c236_pm_seq = pm_on ? seq + 1u : 0u;
     /* ORDGPU ("ordA" only): +0x260 / +0x280 T#L3 of the two slots, +0x2A0 V#L3, +0x2B0 V#EP, +0x2C0 flags (bit 0 the
@@ -751,6 +761,17 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         else cv_pass_ticks[CV_RETAIN_PASS] += d;
     }
     cv_c236_win += sum;
+#if CV_CAMCAP
+    if (gv_camraw_on() && cv_c236_cr_seq && cv_c236_cr_seq == cv_pending_seq) {   /* camraw (dev): read only */
+        const volatile uint8_t *l2 = cv_c236_cr_l2 ? (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2 : NULL;
+        const volatile uint16_t *zb = cv_c236_cr_zb ? (const volatile uint16_t *)(uintptr_t)cv_c236_cr_zb : NULL;
+        const volatile float *fc = cv_c236_cr_fc ? (const volatile float *)(uintptr_t)cv_c236_cr_fc : NULL;
+        if (l2) cv_np_fresh(l2, 480u * 270u);
+        if (zb) cv_np_fresh(zb, 480u * 270u * 2u);
+        if (fc) cv_np_fresh(fc, 120u * 68u * 8u);
+        gv_camraw_harvest(cv_pending_seq, l2, zb, fc);
+    }
+#endif
     cv_c236_fence += fence;
     cv_c236_dcb += t[CV_C236_N] > t[0] && t[CV_C236_N] - t[0] > fence ? t[CV_C236_N] - t[0] - fence : 0;
     cv_c236_n++;

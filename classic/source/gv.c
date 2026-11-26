@@ -1625,6 +1625,7 @@ static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const c
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
 #include "camcap.h"    // camcap: dev switch, the capture on a title with vectors + its self-check (inert without the file)
+#include "camraw.h"    // camraw: dev switch, raw bursts for the offline solver (inert without the file)
 
 // ---------------------------------------------------------------------------------------------------------------
 // submit thread
@@ -1743,6 +1744,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
     if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
         if (g_cammv) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
+        if (g_camraw) camraw_defer(count, dcb, dcbSz);   // camraw: the burst's list
         return 0;
     }
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }
@@ -1753,6 +1755,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (g_camcb && g_gcm_pend >= 0) npre += gvcam_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     if (g_camcb) gvcam_defer_submit(count, dcb, dcbSz);
     if (g_cammv) camfol_defer_locked(count, dcb, dcbSz);   // camnet: the follow's list of this frame
+    if (g_camraw) camraw_defer_locked(count, dcb, dcbSz);   // camraw: the burst's list of this frame
     nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
     // Scan frame without tracking (discovery only, nothing spliced): the game may write the IB calls into a submitted
@@ -2027,6 +2030,7 @@ void gv_frame_end(void)
     }
     if (!g_live) return;
     if (g_camcap) camcap_frame_end();   // camcap: capture M_T before the list is spent
+    if (g_camraw) camraw_frame_end();   // camraw: one frame of a burst (after the follow's capture)
     if (g_cammv) camfol_frame_end();   // camnet: the follow's command buffer list of this frame is spent
     gv_frame_end_walk();
 }
@@ -5236,6 +5240,7 @@ void gv_io_tick(void)
         if (g_live && g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
         if (g_cammv) camfol_io_tick(io_now);
         if (g_camcap) camcap_io_tick(io_now);
+        if (g_camraw) camraw_io_tick(io_now);
         if (g_egomo) egomo_io_tick(io_now);
         if (g_scan_only == 2) g_live = 0;
         if (g_live && (gv_resumable_walk() || g_sum_found_req || g_verdict_req || g_cam_only_scan)) gvs_tick(io_now);
@@ -6115,6 +6120,7 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
 void gv_cam_mv_flip(void)
 {
     if (g_camcap) camcap_skip();
+    if (g_camraw) camraw_skip();
     if (g_cammv) camfol_frame_end();
 }
 
