@@ -5046,12 +5046,14 @@ static int fg_live_now(void)
 }
 
 #ifdef VCFG_NETPOOL
-// betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (netpool.h np_send, NP-NO-BINLOADER): one log line
-// and one notice per session; the canvas decides without the pool as for any pool failure
+// betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (physhm_probe.h ph_d_autostart, g_ph_d_noconn):
+// one log line and one notice per session; the canvas decides without the pool as for any pool failure
+/* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it */
+static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0; }
 static void np_loader_notice(void)
 {
     static int told = 0;
-    if (told || !__atomic_load_n(&g_np.no_loader, __ATOMIC_ACQUIRE)) return;
+    if (told || !np_loader_gone()) return;
     told = 1;
     lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
        "player told to turn the BinLoader on\n", PH_D_PORT);
@@ -6711,7 +6713,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
 #ifdef VCFG_NETPOOL
     if (!__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&g_late60_np_hold, __ATOMIC_ACQUIRE)) {
-        if (NP_HOLD()) return;
+        if (NP_HOLD() && !np_loader_gone()) return;
         if (__atomic_exchange_n(&g_late60_np_hold, 0, __ATOMIC_ACQ_REL) == 1) {
             g_np_deferred = 0;
             __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
@@ -6724,7 +6726,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
     __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     int first = !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);
 #ifdef VCFG_NETPOOL
-    int hold = NP_HOLD();
+    int hold = NP_HOLD() && !np_loader_gone();
 #else
     int hold = 0;
 #endif
@@ -6857,7 +6859,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
     // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
     if ((g_flips == INJECT_AFTER_FLIPS || g_np_deferred) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) {
-        g_np_deferred = NP_HOLD();
+        g_np_deferred = NP_HOLD() && !np_loader_gone();
         if (!g_np_deferred) vout_fg_ctx_init(handle, 0);
     }
 #else
@@ -7771,7 +7773,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
           (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) &&
          !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
 #ifdef VCFG_NETPOOL
-        && !NP_HOLD()   // netpool: wait (bounded) for a pending pool; the next frames come back here
+        && !(NP_HOLD() && !np_loader_gone())   // netpool: wait (bounded) for a pending pool; the next frames come back here
 #endif
         ) {
         vout_fg_ctx_init((uint32_t)handle, 1);

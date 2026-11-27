@@ -2,8 +2,9 @@
 """BETAFIX2 C: netpool helper unreachable (classic/source/netpool.h np_send, physhm_probe.h ph_d_autostart, main.c
 np_loader_notice, vnotify VN_NP_OFF). Host test on the fake world of test_netpool.py (same harness, own scenarios).
 
-C1. the connect to 127.0.0.1:9090 fails (nothing sent): the service ends at once (NP-NO-BINLOADER), the frame-120 hold
-    stops waiting, one send attempt only, nothing more for a minute; the notice flag is set.
+C1. the connect to 127.0.0.1:9090 fails (nothing sent): ph_d_autostart flags it at once (g_ph_d_noconn) and main.c's
+    frame-120 wait (every NP_HOLD() site) stops on it; one send attempt only; the netpool service is unchanged
+    (netpool.h byte-identical to f851d5b, it still ends NP-NO-CREATOR after NP_READY_US in the background).
 C2. the send went out but the creator never answers: the wait for its ready file is kept (NP_READY_US), no notice.
 C3. the creator .bin is refused before any send: unchanged (waits, NP-NO-CREATOR), no notice.
 C4. main.c: one notice per session on the io thread (inside VCFG_NETPOOL), one log line; the text is ASCII <= 80 and
@@ -20,7 +21,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import test_netpool as tn  # noqa: E402  (the harness: fake BinLoader, creator, physhm)
 
-NO_LOADER = "g_np.no_loader" if "no_loader" in tn.NP_H else "0"
+NO_LOADER = "g_ph_d_noconn" if "g_ph_d_noconn" in tn.PH_H else "0"
 
 MAIN = r"""
 int main(void)
@@ -38,19 +39,15 @@ int main(void)
     }
     {   /* C1: 9090 closed */
         World w = ok; w.send_fail = 1; reset(w);
-        uint64_t t0 = 0; int over = 0;
         run_until(1100000);
         ASSERT(n_send == 1);
         uint64_t ts = t_sent;
-        run_until(ts + 100000);
-        ASSERT(st() == NP_FAILED); ASSERT(n_send == 1 && n_open == 0);
-        ASSERT(has_line("AUTOSTART SEND FAILED")); ASSERT(has_line("NETPOOL RESULT NP-NO-BINLOADER"));
-        ASSERT(!has_line("NP-NO-CREATOR"));
-        ASSERT(!np_hold_now(T, &t0, &over));   /* the frame-120 set-up does not wait */
-        ASSERT(NO_LOADER == 1);
-        printf("C1 9090 closed: FAILED %llu ms after the send (was NP_READY_US), hold released, one send\n",
-               (unsigned long long)((T - ts) / 1000u));
-        int c = n_calls, l = n_log; run_until(60000000); ASSERT(n_calls == c && n_log == l && n_send == 1);
+        ASSERT(NO_LOADER == 1);   /* known at the send itself: main.c np_loader_gone() releases the frame-120 wait */
+        ASSERT(n_open == 0 && has_line("AUTOSTART SEND FAILED"));
+        run_until(ts + 6500000);  /* the service is unchanged (netpool.h = f851d5b): it ends after NP_READY_US */
+        ASSERT(st() == NP_FAILED && has_line("NP-NO-CREATOR"));
+        printf("C1 9090 closed: refused connect flagged at the send (0 ms), one send; the service ends as before\n");
+        int c = n_calls; run_until(60000000); ASSERT(n_calls == c && n_send == 1);
     }
     {   /* C2: sent, the creator never answers: the 6 s wait stays */
         World w = ok; w.ready_delay = 0; reset(w);
@@ -102,7 +99,7 @@ def part_c4() -> None:
     assert "np_loader_notice();" in io, "on the io thread"
     fn = m[m.index("static void np_loader_notice(void)"):]
     fn = fn[:fn.index("\n}\n")]
-    assert "if (told || !__atomic_load_n(&g_np.no_loader, __ATOMIC_ACQUIRE)) return;" in fn and "told = 1;" in fn
+    assert "if (told || !np_loader_gone()) return;" in fn and "told = 1;" in fn
     assert fn.count("lg(") == 1 and fn.count("vn_event(VN_NP_OFF, 0, 0);") == 1
     pre = m[:m.index("static void np_loader_notice(void)")]
     assert pre.rstrip().endswith("#ifdef VCFG_NETPOOL") or pre[pre.rindex("#if"):].startswith("#ifdef VCFG_NETPOOL")
@@ -112,11 +109,16 @@ def part_c4() -> None:
     assert t.startswith("VCFG: ") and len(t) <= 80 and all(ord(c) < 128 for c in t)
     assert "pool off" in t and "BinLoader" in t and "9090" in t and "turn on" in t
     assert "k == VN_NP_OFF" in vn, "once per session"
-    nph = tn.NP_H.replace("\r\n", "\n")
-    send = nph[nph.index("static void np_send("):]
-    send = send[:send.index("\n}\n")]
-    assert "if (r == PH_SEND_NOCONN)" in send and "np_end(o, \"NP-NO-BINLOADER\"" in send
-    assert send.index("np_end(") < send.index("n->phase = NP_P_WAIT;"), "no wait after a failed connect"
+    code = re.sub(r"//[^\n]*", "", m)
+    holds = re.findall(r"[^\n]*\bNP_HOLD\(\)[^\n]*", code)
+    assert holds and all("NP_HOLD() && !np_loader_gone()" in h for h in holds), holds
+    assert "static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0; }" in m
+    ph = tn.PH_H.replace("\r\n", "\n")
+    auto = ph[ph.index("static int ph_d_autostart(const PhOps *o)"):]
+    auto = auto[:auto.index("\n}\n")]
+    assert "if (r == PH_SEND_NOCONN) __atomic_store_n(&g_ph_d_noconn, 1, __ATOMIC_RELEASE);" in auto
+    assert "rc == -2 ? PH_SEND_NOCONN" in ph, "NOCONN = send_local -2 (connect refused / SO_ERROR / no answer)"
+    print(f"C4 main.c: every frame-120 NP_HOLD() site released by np_loader_gone() ({len(holds)} sites)")
     print(f"C4 main.c: one notice per session on the io thread + one log line; text '{t}' ({len(t)} chars)")
 
 

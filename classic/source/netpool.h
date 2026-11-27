@@ -196,7 +196,6 @@ typedef struct {
     volatile int st;                /* NP_OFF / NP_PENDING / NP_READY / NP_FAILED, read by the game's threads */
     volatile int decided, claimed;  /* the canvas decision ran / took the pool */
     int phase, sent, peer_alive, late_logged, creator_left;
-    volatile int no_loader;         /* betafix2 C: 127.0.0.1:9090 refused the connect (main.c tells the player once) */
     char title[16];
     uint64_t grp[NP_NG];
     uint64_t t0, t_peer, t_wait, t_poll, t_beat, t_sample, t_ready;
@@ -258,13 +257,7 @@ static void np_send(const PhOps *o, uint64_t now)
 {
     Np *n = &g_np;
     n->sent = 1;
-    int r = ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
-    if (r == PH_SEND_NOCONN) {   /* nothing reached the BinLoader: no ready file can come, the NP_READY_US wait is useless */
-        __atomic_store_n(&n->no_loader, 1, __ATOMIC_RELEASE);
-        np_end(o, "NP-NO-BINLOADER", "the connect to 127.0.0.1:9090 failed, nothing was sent, so no creator can answer; "
-                                     "not waiting for a ready file");
-        return;
-    }
+    ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
     n->phase = NP_P_WAIT;
     n->t_wait = now;
     n->t_poll = 0;

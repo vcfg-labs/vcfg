@@ -160,8 +160,12 @@ typedef struct {
 } PhD;
 static PhD g_ph_d;
 
+/* betafix2 C: the netpool creator send found nothing listening on 127.0.0.1:9090 (ph_d_autostart, PH_SEND_NOCONN):
+   nothing was sent, so no creator can come; main.c np_loader_gone() stops the frame-120 wait and tells the player once */
+static volatile int g_ph_d_noconn = 0;
 static void ph_reset_state(void)
 {
+    g_ph_d_noconn = 0;
     char *p = (char *)&g_ph_res;
     for (unsigned i = 0; i < sizeof(g_ph_res); i++) p[i] = 0;
     g_ph_on = 0;
@@ -1088,6 +1092,7 @@ static int ph_d_autostart(const PhOps *o)
     int r = PH_SEND_REFUSED;
     ph_d_autostart_in(o, (uint8_t *)buf, &r);
     o->own_free(buf, PH_D_BIN_BUF);
+    if (r == PH_SEND_NOCONN) __atomic_store_n(&g_ph_d_noconn, 1, __ATOMIC_RELEASE);
     return r;
 }
 
