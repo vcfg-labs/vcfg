@@ -370,6 +370,25 @@ def main() -> int:
             except Exception as exc:
                 check("M1 publish refuses VERSION 2.37-dev1", "dev" in str(exc).lower(), repr(exc))
 
+            # M1b: built from uncommitted sources, then the sources reverted -> the record says dirty, publish refuses
+            (repo / "VERSION").write_bytes(b"2.37-beta21\n")
+            (repo / "src.c").write_bytes(b"int a;\n")
+            subprocess.run(["git", "-C", str(repo), "add", "src.c"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "beta21"], check=True)
+            (repo / "src.c").write_bytes(b"int a = 1; /* uncommitted */\n")
+            s21 = mkset("V7", 65)
+            (repo / "build" / "vcfg" / "vcfg.prx").write_bytes(s21["vcfg16.prx"])
+            (repo / "build" / "classic" / "vcfg_classic.prx").write_bytes(s21["vcfg_classic51.prx"])
+            record_build.record_artifact(repo, "build/vcfg/vcfg.prx")
+            record_build.record_artifact(repo, "build/classic/vcfg_classic.prx")
+            subprocess.run(["git", "-C", str(repo), "checkout", "--", "src.c"], check=True)
+            try:
+                pub.publish(repo, priv, min_launcher_build=B, changelog_en="dirty", changelog_ru=None,
+                            out_dir=td / "www_dirty")
+                check("M1 publish refuses a PRX built from uncommitted sources", False, "published")
+            except Exception as exc:
+                check("M1 publish refuses a PRX built from uncommitted sources", "uncommitted" in str(exc), repr(exc))
+
             # ---------- H2: v0 -> v1 -> v2, power cut at every step (and inside the recovery) ----------
             srv.override = {"/vcfg/beta/manifest.json": m16, "/vcfg/beta/manifest.sig": s16}
             after_v1 = sandbox(td, "h2_after_v1", v0)

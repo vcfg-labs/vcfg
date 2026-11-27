@@ -426,6 +426,11 @@ def publish(
                 f"Stale PRX {rel_key}: build_record.json is for commit {str(rec.get('git_rev', '?'))[:10]}, "
                 f"current HEAD is {git_rev[:10]}"
             )
+        if rec.get("dirty", False):
+            raise RuntimeError(
+                f"PRX {rel_key} was built from a tree with uncommitted changes (build_record.json dirty=true): "
+                "commit, rebuild, publish"
+            )
         if rec.get("version") != version:
             raise RuntimeError(
                 f"Stale PRX {rel_key}: build_record.json is for VERSION={rec.get('version')!r}, "

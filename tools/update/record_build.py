@@ -43,6 +43,13 @@ def record_artifact(tree: pathlib.Path, rel_path: str) -> dict:
     if rev.returncode != 0:
         raise RuntimeError(f"git rev-parse HEAD failed in {tree}: {rev.stderr.strip()}")
     git_rev = rev.stdout.strip()
+    # tracked sources changed since HEAD = the binary is not HEAD's; publish.py refuses such a record (audit M1b)
+    st = subprocess.run(
+        ["git", "-C", str(tree), "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True,
+        text=True,
+    )
+    dirty = st.returncode != 0 or bool(st.stdout.strip())
 
     ver_file = tree / "VERSION"
     if not ver_file.is_file():
@@ -70,6 +77,7 @@ def record_artifact(tree: pathlib.Path, rel_path: str) -> dict:
         "version": version,
         "size": len(data),
         "sha256": sha,
+        "dirty": dirty,
     }
     doc["files"][rel.as_posix()] = entry
     tmp = rec_path.with_suffix(".json.tmp")
