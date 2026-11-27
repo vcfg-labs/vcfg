@@ -1853,7 +1853,7 @@ static void do_install(App *a)
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
     {
         VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
-                               (uint64_t)VCFG_BUILD_EPOCH, VCFG_VERSION,
+                               (uint64_t)VCFG_BUILD_EPOCH, a->version,
                                k_update_pk_primary, k_update_pk_next };
         (void)vcfg_update_on_pkg_reinstall(&uenv, NULL);
         snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
@@ -1920,7 +1920,7 @@ static void do_clean(App *a)
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
     {   // the .old backup and the version records go with the plugins: nothing left to "restore" while turned off
         VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
-                               (uint64_t)VCFG_BUILD_EPOCH, VCFG_VERSION,
+                               (uint64_t)VCFG_BUILD_EPOCH, a->version,
                                k_update_pk_primary, k_update_pk_next };
         (void)vcfg_update_on_pkg_reinstall(&uenv, NULL);
         a->upd_prev_ver[0] = 0;
