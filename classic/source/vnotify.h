@@ -34,6 +34,8 @@ enum {
     VN_LADDER_NATIVE_60, // frame-120 ladder step 5: native 60 fps, FG not needed
     VN_LADDER_SCAN_ONLY, // frame-120 ladder step 5: <=30 fps native + PM4/profile scan-only (a = shortfall*10 or w, b = fmt or h, s = reason)
     VN_CAM,              // cam_cb: camera ViewProj confirmed in the shadow (30/30 good checks)
+    VN_PRO,              // PROTRY: the PS4 Pro check at frame 120 (a & 0xff = prodiag.h PRO_G_*, a bit 8 = the offer was
+                         // said before; b = (w << 16) | h, or the format for PRO_G_FMT). Said by main.c pro_gate_say only.
     VN_KINDS
 };
 

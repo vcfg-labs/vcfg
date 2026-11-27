@@ -525,6 +525,18 @@ static VoAttr g_attr;
 // pins one index (any console), tile_sweep=1 forces the sweep. Remove once the right Neo mode is known.
 static volatile int g_tile_override = -1, g_tile_sweep = -1;   // sweep: -1 auto (Neo only), 0 off, 1 on
 static volatile int g_is_neo = -1;
+// PROTRY (2026-11-27): the PS4 Pro try mode. Every one of these is set / read only behind g_is_neo > 0; on a base PS4
+// they stay 0 and each branch that reads them is the old one (prodiag.h pro_gate, tools/tests/test_protry.py).
+static volatile int g_pro_cv_try = 0;      // the switch for this title: launcher 06 BETA (config pro_try=1) or the flag file
+static int g_pro_cv_src = 0;               // where it came from: 0 off, 1 config-<CUSA>.ini / config.ini, 2 /data/bb_probe/pro_try
+static int g_pro_cv_struck = 0;            // pro_try-<CUSA>.strike was on the disk at plugin_load (the try is paused)
+static char g_pro_strike_why[64];          // its text
+static volatile int g_pro_cv_active = 0;   // this session runs the normal canvas path on the Pro (strike armed at frame 120)
+static volatile uint32_t g_pro_cv_good = 0;    // generated frames shown since then
+static volatile int g_pro_cv_cleared = 0;  // the strike was removed: the try survived PRO_CV_GOOD_FRAMES generated frames
+static int g_pro_gate_code = -1;           // prodiag.h PRO_G_* of this start's frame-120 check, -1 = not reached
+static int g_pro_gate_said = 0;            // the Pro reason was put on screen (VN_PRO): the ladder adds no second text
+static const char *g_ladder_tag_last = "none";   // the tag of the frame-120 ladder line (for the PROTRY line)
 static uint32_t tile_idx_now(void)
 {
     uint32_t base = (g_attr.tilingMode == 0) ? 10u : 8u;
@@ -1869,7 +1881,14 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #define CV_CAMCAP 1   // camcap (dev): the 2.36 tier hands its ZCAM samples to gv_camcap_check every 20 s
 #endif
 #define CV_EGOMO 1   // egomo: colour + Z32F ego-motion paths compiled in (inert unless gv_egomo_on())
+// PROTRY: canvas_live.h asks g_is_neo whether the canvas may run on this console (canvas_build_locked: "|| g_is_neo";
+// also its stop-note log and the shot header). canvas_live.h stays byte-identical (test_cam_cb part F guards it, and the
+// standalone canvas harnesses declare g_is_neo themselves), so here, for that header only, a Pro whose frame-120 check
+// passed (g_pro_cv_active) counts as "no Pro block". The macro does not recurse (C11 6.10.3.4): the inner g_is_neo is
+// the variable. Base PS4: g_is_neo 0 -> 0, unchanged. Tiling is not affected: the T# Neo bit is g_t_is_neo (fg8_table.h).
+#define g_is_neo (g_is_neo && !g_pro_cv_active)
 #include "canvas_live.h"
+#undef g_is_neo
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
@@ -3083,6 +3102,7 @@ static void safe_refuse(const char *why)
         sceKernelUnlink(sp);
         __atomic_store_n(&g_pro_try_strike_armed, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pro_try_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_cv_active, 0, __ATOMIC_RELEASE);   // PROTRY: refused before the canvas ran
     }
 #endif
     int ss_early = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ? 0 : ss_on_refuse(why);
@@ -3961,6 +3981,7 @@ static void pro_try_strike_clear(void)
     sceKernelUnlink(p);
 }
 
+// 0 off, 1 the try mode, 2 the old conservative classic trial (prodiag.h pro_try_flag_mode)
 static int pro_try_read_flag(void)
 {
     char buf[256] = {0};
@@ -3970,7 +3991,40 @@ static int pro_try_read_flag(void)
     sceKernelClose(fd);
     if (n < 0) n = 0;
     buf[n] = 0;
-    return pro_try_decide(buf, g_title_id);
+    return pro_try_flag_mode(buf, g_title_id);
+}
+
+// PROTRY: the Pro reason on screen, from the same code that refused (g_pro_gate_code); the ladder adds no second text.
+// try off: the offer is said once per console (LOG_DIR/pro_try_told), later starts get the short line.
+static void pro_gate_say(void)
+{
+    int code = g_pro_gate_code;
+    uint32_t a = (uint32_t)code & 0xffu, b = 0;
+    if (code == PRO_G_OFF) {
+        int fd = sceKernelOpen(LOG_DIR "/pro_try_told", 0, 0);
+        if (fd >= 0) { sceKernelClose(fd); a |= 0x100u; }
+        else {
+            fd = sceKernelOpen(LOG_DIR "/pro_try_told", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+            if (fd >= 0) { sceKernelWrite(fd, "1\n", 2); sceKernelClose(fd); }
+        }
+    } else if (code == PRO_G_FMT) {
+        b = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    } else {
+        b = (g_bw << 16) | (g_bh & 0xffffu);
+    }
+    vn_event_full(VN_PRO, a, b, NULL);
+    g_pro_gate_said = 1;
+    g_ladder_notified = 1;
+    g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
+}
+
+static void pro_gate_refuse(void)
+{
+    const char *tag = pro_gate_tag(g_pro_gate_code);
+    if (!tag) tag = "PRO";
+    snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", tag);
+    safe_refuse(tag);
+    pro_gate_say();
 }
 #endif
 
@@ -3994,6 +4048,14 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (!g_fmt_supported) { char w[24]; snprintf(w, sizeof(w), "FMT 0x%x", g_attr.format); safe_refuse(w); return; }
+    int pro_cv_ok = 0;   // PROTRY: a Pro start the normal canvas path may take (prodiag.h pro_gate); always 0 on a base PS4
+#ifdef PRODIAG_ENABLED
+    if (g_is_neo > 0 && g_canvas_mode) {
+        g_pro_gate_code = pro_gate(1, g_pro_cv_try, g_pro_cv_struck, g_bw, g_bh, g_t_dfmt,
+                                   g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format);
+        pro_cv_ok = g_pro_gate_code == PRO_G_OK;
+    }
+#endif
     if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
         (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
         safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
@@ -4014,20 +4076,26 @@ static void safe_try_activate(uint32_t handle)
            g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
     if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && !g_detected_60fps &&
-        !g_is_neo && g_bw == 1920u && g_bh == 1080u &&
+        (!g_is_neo || pro_cv_ok) && g_bw == 1920u && g_bh == 1080u &&
         g_t_dfmt == 9u && g_cv_scanout_fmt == CV_10BIT_FORMAT) {
         g_cv_10bit = 1;
         g_auto_10bit_used = 1;
         STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~30 fps)", g_flips, g_cv_scanout_fmt);
     }
 #endif
-    if (g_canvas_mode && (g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
+    if (g_canvas_mode && ((g_is_neo && !pro_cv_ok) || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
+#ifdef PRODIAG_ENABLED
+        if (g_is_neo > 0 && !pro_cv_ok) {   // PROTRY: the Pro reason, said from the code that refuses
+            pro_gate_refuse();
+            return;
+        }
+#endif
         if (!g_auto_canvas || !g_ladder_canvas_boot || !fg_res_supported(g_bw, g_bh) || g_ngame < 2 || g_ngame > 8) {
             safe_refuse("CANVAS FORMAT");
             return;
         }
         const char *fwhy = (g_cv_scanout_fmt == 0x88740000u || g_attr.format == 0x88740000u) ? "CANVAS HDR PQ" :
-                           g_is_neo ? "CANVAS NEO" :
+                           (g_is_neo && !pro_cv_ok) ? "CANVAS NEO" :
                            (g_bw != 1920u || g_bh != 1080u) ? "CANVAS RES" : "CANVAS FORMAT";
         snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", fwhy);
         if (g_is_neo > 0) {
@@ -4124,6 +4192,22 @@ static void safe_try_activate(uint32_t handle)
         memset(&g_pro_wd, 0, sizeof(g_pro_wd));
         g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
         STAGE("PRODIAG pro_try: armed startup strike " LOG_DIR "/pro_try-%s.strike (conservative classic 1-mid late-alloc)", g_title_id);
+    }
+    if (g_is_neo > 0 && g_canvas_mode && pro_cv_ok) {
+        // PROTRY strike guard (the pro_try strike file of the classic trial): written before the canvas takes the
+        // screen, removed after PRO_CV_GOOD_FRAMES generated frames shown (pro_cv_note_good_fg_frame). A start that
+        // ends earlier - crash, hang, the player closing it - leaves it, and the next start of this title is refused
+        // (PRO TRY STRIKE) until the switch is turned off and on again (the launcher deletes the file) or a new
+        // plugin version starts (check_title_version_upgrade). A later refusal of this start clears it (safe_refuse).
+        if (!pro_try_strike_write("armed: canvas try did not reach 600 generated frames")) {
+            safe_refuse("PRO TRY STRIKE IO");
+            return;
+        }
+        __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_cv_good, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_cv_active, 1, __ATOMIC_RELEASE);
+        STAGE("PROTRY: armed " LOG_DIR "/pro_try-%s.strike, the normal canvas path starts (removed after %u generated frames)",
+              g_title_id, (unsigned)PRO_CV_GOOD_FRAMES);
     }
 #endif
     if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + cv_pool_need() + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
@@ -6271,6 +6355,28 @@ static void prodiag_log_frame120(uint32_t handle)
           dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
     lg("PRODIAG mem: dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pool_mb=%u surf1=0x%zx need_cls1=0x%zx need_cls2=0x%zx fits_cv=%d fits_cls1=%d fits_cls2=%d\n",
        dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
+    // PROTRY: one line with everything the next step needs (boot-<CUSA>.txt via STAGE and the trace via lg, both in the
+    // 06 BETA pack): the switch, the output, format, buffers, memory free vs the canvas need, the path, the result,
+    // the strike. The survive line ("PROTRY: survived ...") follows when the try reaches PRO_CV_GOOD_FRAMES.
+    {
+        int fg_on = g_inject_on == 8 && mbufs_ready(handle) && !g_detected_60fps && g_inert_reason[0] == 0;
+        const char *res = fg_on ? "FG on" : (g_inert_reason[0] ? g_inert_reason : (g_detected_60fps ? "60 fps native" : "FG off"));
+        const char *st = g_pro_cv_struck ? "paused" : __atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) ? "armed"
+                         : __atomic_load_n(&g_pro_cv_cleared, __ATOMIC_ACQUIRE) ? "cleared" : "none";
+        size_t need = 0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
+        char pa[200], pb[200];   // the state half and the frame / memory half (STAGE lines hold 259 bytes, lg 383)
+        snprintf(pa, sizeof(pa), "try=%d src=%s gate=%s path=%s canvas=%d result='%.48s' strike=%s%s%.40s%s",
+                 (int)g_pro_cv_try, g_pro_cv_src == 2 ? "flag" : g_pro_cv_src == 1 ? "switch" : "off",
+                 pro_gate_name(g_pro_gate_code), g_ladder_tag_last, (int)__atomic_load_n(&g_pro_cv_active, __ATOMIC_ACQUIRE),
+                 res, st, g_pro_cv_struck ? " (" : "", g_pro_cv_struck ? g_pro_strike_why : "", g_pro_cv_struck ? ")" : "");
+        snprintf(pb, sizeof(pb), "out=%ux%u buf=%ux%u pitch=%u fmt=0x%08x dfmt=%u hdr_pq=%d bufs=%d tiling=%u det60=%d "
+                 "free64=%zuM free2m=%zuM flex=%zuM pool=%uM need=%zuM fits_cv=%d",
+                 ow, oh, g_bw, g_bh, g_pitch, fmt, g_t_dfmt, hdr_pq, g_ngame, (unsigned)g_attr.tilingMode,
+                 (int)g_detected_60fps, dm64 >> 20, dm2m >> 20, flex >> 20, pool_mb, need >> 20, mf.fits_cv);
+        STAGE("PROTRY: %s", pa);
+        STAGE("PROTRY frame: %s", pb);
+        lg("PROTRY: %s | %s\n", pa, pb);
+    }
 }
 
 static void prodiag_wd_poll(uint32_t cur_flip)
@@ -6480,15 +6586,15 @@ static void ladder_finish_frame120(uint32_t handle)
                          cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
                          g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt,
                          learned ? "; the player is told a restart retries FG" : "");
-                vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
+                if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
                          "FG impossible (%s: %ux%u, %s) -> native + scan-only", cf, g_bw, g_bh, cw);
-                vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);
+                if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);   // PROTRY: VN_PRO said it
             } else {
                 snprintf(why_buf, sizeof(why_buf),
                          "FG impossible (%s: fmt=0x%x, %s) -> native + scan-only", cf, fmt, cw);
-                vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
+                if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
             }
         }
         why = why_buf;
@@ -6521,6 +6627,7 @@ static void ladder_finish_frame120(uint32_t handle)
     } else {
         return;
     }
+    g_ladder_tag_last = tag;   // PROTRY line (prodiag_log_frame120)
     size_t dm64 = dm_avail(0x10000u), dm2m = dm_avail(0x200000u), ours = ladder_ours_dm();
     lg("LADDER step %d (%s): %s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x %ux%u 60fps=%d\n",
        step, tag, why, dm64, dm2m, ours, flex_av, pool_mb, fmt, g_bw, g_bh, g_detected_60fps);
@@ -6690,6 +6797,28 @@ static void late60_flip_step(uint32_t handle, int from_vout)
 out:
     __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+}
+
+// PROTRY: one generated frame shown on a Pro try (both callers: canvas / classic flip paths, next to late60's note).
+// PRO_CV_GOOD_FRAMES of them = the try survived: pro_try-<CUSA>.strike is removed and the next start tries again.
+static void pro_cv_note_good_fg_frame(void)
+{
+#ifdef PRODIAG_ENABLED
+    if (!__atomic_load_n(&g_pro_cv_active, __ATOMIC_RELAXED) || __atomic_load_n(&g_pro_cv_cleared, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) return;
+#ifdef CV_WINDOW
+    if (g_canvas_mode && __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0) return;
+#endif
+    uint32_t n = __atomic_add_fetch(&g_pro_cv_good, 1u, __ATOMIC_ACQ_REL);
+    if (n >= PRO_CV_GOOD_FRAMES && __atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
+        __atomic_store_n(&g_pro_cv_cleared, 1, __ATOMIC_RELEASE);
+        pro_try_strike_clear();
+        STAGE("PROTRY: survived %u generated frames (~%u s at 30 fps) -> removed " LOG_DIR "/pro_try-%s.strike",
+              n, n / 30u, g_title_id);
+        lg("PROTRY: survived %u generated frames (~%u s at 30 fps) -> removed " LOG_DIR "/pro_try-%s.strike\n",
+           n, n / 30u, g_title_id);
+    }
+#endif
 }
 
 static void late60_note_good_fg_frame(void)
@@ -7380,6 +7509,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
                     t_s2e = sceKernelGetProcessTime();
                     if (rc == 0 && r2 == 0) late60_note_good_fg_frame();
+                    if (g_is_neo > 0 && rc == 0 && r2 == 0) pro_cv_note_good_fg_frame();
                     if (g_flips < INJECT_AFTER_FLIPS + 12) lg("mode4 #%u: gnm flip(mid idx %u)=0x%08x, gnm flip(cur idx %u)=0x%08x\n", g_flips, flip_idx, (unsigned)rc, index, (unsigned)r2);
                 }
                 if (!pace_pre) {
@@ -7878,6 +8008,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     int32_t vr2 = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
                                                 handle, (int32_t)show_idx, mode, arg);
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) late60_note_good_fg_frame();
+                    if (g_is_neo > 0 && s_rc == 0 && vr1 == 0 && vr2 == 0) pro_cv_note_good_fg_frame();
                     if (vf < INJECT_AFTER_FLIPS + 12)
                         lg("vout fg #%u: flip(mid %u)=0x%08x flip(real %u)=0x%08x\n",
                            vf, flip_idx, (unsigned)vr1, show_idx, (unsigned)vr2);
@@ -9766,17 +9897,37 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_pro_try_active = 0;
         g_pro_try_strike_armed = 0;
         g_pro_try_tripped = 0;
+        g_pro_cv_try = 0;
+        g_pro_cv_src = 0;
+        g_pro_cv_struck = 0;
+        g_pro_cv_active = 0;
+        g_pro_cv_good = 0;
+        g_pro_cv_cleared = 0;
+        g_pro_gate_code = -1;
+        g_pro_gate_said = 0;
+        g_pro_strike_why[0] = 0;
         if (g_is_neo > 0) {
-            int want_try = (m == 8 && !g_bench_enabled && !g_safe_never && g_adapt_early_crashes < 2)
-                           ? (pro_try_read_flag() || g_cfg.pro_try) : 0;
+            // PROTRY: the switch (launcher 06 BETA -> pro_try=1 in config-<CUSA>.ini) or the dev flag file. The flag
+            // word "classic" keeps the old conservative classic 2.36 trial; everything else is the try mode.
+            int may = (m == 8 && !g_bench_enabled && !g_safe_never && g_adapt_early_crashes < 2);
+            int fmode = may ? pro_try_read_flag() : 0;
+            int want_try = may ? (fmode || g_cfg.pro_try) : 0;
             char strike_why[64] = {0};
             int struck = pro_try_strike_read(strike_why, sizeof(strike_why));
-            if (want_try && !struck) g_pro_try = 1;
+            if (want_try && !struck && fmode == 2) g_pro_try = 1;
+            g_pro_cv_try = (want_try && fmode != 2) ? 1 : 0;
+            g_pro_cv_src = !want_try ? 0 : (fmode ? 2 : 1);
+            g_pro_cv_struck = struck;
+            snprintf(g_pro_strike_why, sizeof(g_pro_strike_why), "%s", struck ? strike_why : "");
             size_t dm_tot_b = (size_t)sceKernelGetDirectMemorySize();
             size_t dm64_b = dm_avail(0x10000u), dm2m_b = dm_avail(0x200000u), flex_b = 0;
             ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_b);
             STAGE("PRODIAG boot: neo=1 dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pro_try=%d want=%d strike=%d(%s)",
                   dm_tot_b, dm64_b, dm2m_b, flex_b, (int)g_pro_try, want_try, struck, struck ? strike_why : "none");
+            STAGE("PROTRY boot: try=%d (%s) mode=%s strike=%s%s%s",
+                  (int)g_pro_cv_try, g_pro_cv_src == 2 ? "flag " PRO_TRY_FILE : g_pro_cv_src == 1 ? "launcher switch, config pro_try=1" : "switch off",
+                  fmode == 2 ? "classic_trial" : (g_pro_cv_try ? "canvas" : "off"),
+                  struck ? "on (" : "none", struck ? strike_why : "", struck ? ")" : "");
             if (want_try && struck)
                 STAGE("PRODIAG pro_try: disabled for %s (" LOG_DIR "/pro_try-%s.strike exists: %s)", g_title_id, g_title_id, strike_why);
         }

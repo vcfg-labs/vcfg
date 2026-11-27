@@ -573,7 +573,12 @@ static void draw_beta(Canvas *c, App *a, int top)
         : "Press TRIANGLE to check for beta plugin updates now. Installs only after you confirm.";
     draw_text_clip(c, &f->mono, M + 22, uy + 104, w - 44, a->upd_msg[0] ? a->upd_msg : u_def, th.dim, 0);
 
-    for (int i = 0; i < a->nlog && i < 3; i++) draw_text(c, &f->mono, M, uy + 150 + i * 34, a->log[i], th.dim, 1);
+    // PROTRY: the PS4 Pro try switch (L2 here); the plugin reads pro_try=1 from config-<CUSA>.ini
+    draw_text_clip(c, &f->mono, M, uy + 158, w,
+                   a->pro_try ? "[L2] TRY ON PS4 PRO (EXPERIMENTAL): ON  -  1080p SDR output only; L2 off+on re-arms paused games"
+                              : "[L2] TRY ON PS4 PRO (EXPERIMENTAL): OFF  -  frame generation on PS4 Pro, 1080p SDR output only",
+                   a->pro_try ? (a->dark_theme ? YEL : RED) : th.dim, 1);
+    for (int i = 0; i < a->nlog && i < 3; i++) draw_text(c, &f->mono, M, uy + 196 + i * 34, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);
 }
 
@@ -1050,7 +1055,7 @@ void app_draw(Canvas *c, App *a)
         draw_footer(c, a, h, 6);
     } else if (a->tab == TAB_BETA) {
         draw_beta(c, a, top);
-        Hint h[5];
+        Hint h[6];
         int nh = 0;
         h[nh++] = (Hint){ BTN_CROSS, "BETA: SEND LOGS" };
         h[nh++] = (Hint){ BTN_TRIANGLE, a->lang ? "ПРОВЕРИТЬ ОБНОВЛЕНИЕ" : "CHECK UPDATE" };
@@ -1059,6 +1064,7 @@ void app_draw(Canvas *c, App *a)
         }
         h[nh++] = (Hint){ BTN_SQUARE, a->lang ? (a->update_never_check ? "АВТОПРОВЕРКА: НЕТ" : "АВТОПРОВЕРКА: ВКЛ")
                                               : (a->update_never_check ? "AUTO-CHECK: NEVER" : "AUTO-CHECK: ON") };
+        h[nh++] = (Hint){ BTN_L2, a->pro_try ? "PRO TRY: ON" : "PRO TRY: OFF" };
         h[nh++] = (Hint){ BTN_LR, "TABS (L1/R1)" };
         draw_footer(c, a, h, nh);
     } else {
@@ -1134,6 +1140,7 @@ int app_input(App *a, uint32_t b)
         if (b & PAD_TRIANGLE) return ACT_UPDATE_CHECK;
         if ((b & PAD_CIRCLE) && a->upd_can_rollback) return ACT_UPDATE_ROLLBACK;
         if (b & PAD_SQUARE) return ACT_UPDATE_TOGGLE_NEVER;
+        if (b & PAD_L2) return ACT_PRO_TRY_TOGGLE;   // PROTRY: "TRY ON PS4 PRO (EXPERIMENTAL)"
         return ACT_NONE;
     }
     Settings *s = a->tab == TAB_GAMES ? &a->games[a->sel].s : &a->defaults;
