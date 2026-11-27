@@ -103,6 +103,95 @@ static inline int pro_try_decide(const char *text, const char *title)
     return !any;
 }
 
+// ---- PROTRY (2026-11-27): the try mode for PS4 Pro owners ----
+// The switch: launcher 06 BETA, L2 ("TRY ON PS4 PRO (EXPERIMENTAL)") writes pro_try=1 into every config-<CUSA>.ini;
+// the dev equivalent is /data/bb_probe/pro_try (pro_try_decide). With it, a Pro start whose game frame the canvas can
+// take (1920x1080, 8_8_8_8 or the 10-bit SDR 0x88000000 the base path takes at step 3) runs the normal canvas path;
+// every other Pro start is refused with the reason below. The flag text "classic" (dev only) keeps the old
+// conservative classic 2.36 trial (pro_try_flag_mode 2).
+#define PRO_HDR_PQ_FMT     0x88740000u
+#define PRO_10BIT_FMT      0x88000000u
+#define PRO_CV_GOOD_FRAMES 600u   // generated frames shown (~20 s at a 30 fps game) before pro_try-<CUSA>.strike is removed
+enum {
+    PRO_G_BASE = 0,   // not a Pro: nothing here applies
+    PRO_G_OK,         // Pro, switch on, no strike, the canvas takes this frame: the normal path
+    PRO_G_OFF,        // the canvas would take it, but the switch is off (default Pro policy: FG off)
+    PRO_G_STRUCK,     // switch on, but the last try of this title ended before PRO_CV_GOOD_FRAMES (pro_try-<CUSA>.strike)
+    PRO_G_RES,        // the game frame is not 1920x1080 (Pro output above 1080p)
+    PRO_G_RES_HDR,    // ... and HDR PQ
+    PRO_G_HDR,        // 1920x1080 but HDR PQ (0x88740000)
+    PRO_G_FMT,        // 1920x1080 SDR in a format the canvas has no shaders for
+    PRO_G_COUNT
+};
+
+// What the canvas can take (READ IN CODE canvas_live.h canvas_build_locked: 1920x1080 only; cv_dfmt_ok: dfmt 10, or
+// dfmt 9 with 0x88000000 once canvas_10bit is on - main.c step 3 turns it on for this case). Output first: the
+// switch cannot change it, so a Pro owner with the switch off is told what to change, not offered a useless try.
+static inline int pro_gate_output(uint32_t w, uint32_t h, uint32_t dfmt, uint32_t fmt)
+{
+    int hdr = fmt == PRO_HDR_PQ_FMT;
+    if (w != 1920u || h != 1080u) return hdr ? PRO_G_RES_HDR : PRO_G_RES;
+    if (hdr) return PRO_G_HDR;
+    if (dfmt == 10u || (dfmt == 9u && fmt == PRO_10BIT_FMT)) return PRO_G_OK;
+    return PRO_G_FMT;
+}
+
+static inline int pro_gate(int neo, int try_on, int struck, uint32_t w, uint32_t h, uint32_t dfmt, uint32_t fmt)
+{
+    if (neo <= 0) return PRO_G_BASE;
+    int o = pro_gate_output(w, h, dfmt, fmt);
+    if (o != PRO_G_OK) return o;
+    if (!try_on) return PRO_G_OFF;
+    if (struck) return PRO_G_STRUCK;
+    return PRO_G_OK;
+}
+
+// the refusal tag (g_inert_reason "INERT: SAFE <tag>", the ladder line, PROTRY line); NULL for BASE / OK
+static inline const char *pro_gate_tag(int code)
+{
+    switch (code) {
+    case PRO_G_OFF:     return "PRO TRY OFF";
+    case PRO_G_STRUCK:  return "PRO TRY STRIKE";
+    case PRO_G_RES:     return "PRO RES";
+    case PRO_G_RES_HDR: return "PRO RES HDR";
+    case PRO_G_HDR:     return "PRO HDR PQ";
+    case PRO_G_FMT:     return "PRO FORMAT";
+    default:            return NULL;
+    }
+}
+
+static inline const char *pro_gate_name(int code)
+{
+    switch (code) {
+    case PRO_G_BASE: return "base";
+    case PRO_G_OK:   return "ok";
+    case PRO_G_OFF:  return "try_off";
+    case PRO_G_STRUCK: return "strike";
+    case PRO_G_RES:  return "res";
+    case PRO_G_RES_HDR: return "res_hdr";
+    case PRO_G_HDR:  return "hdr_pq";
+    case PRO_G_FMT:  return "format";
+    default:         return "not_reached";
+    }
+}
+
+// /data/bb_probe/pro_try text -> 0 off, 1 the try mode (as the switch), 2 the old conservative classic trial (dev:
+// the word "classic" in the file; the rest of the text is read by pro_try_decide, "classic" alone = every title)
+static inline int pro_try_flag_mode(const char *text, const char *title)
+{
+    if (!text) return 0;
+    char b[256];
+    size_t n = 0;
+    int classic = 0;
+    for (const char *p = text; *p && n + 1u < sizeof(b);) {
+        if (strncmp(p, "classic", 7) == 0) { classic = 1; for (int i = 0; i < 7 && n + 1u < sizeof(b); i++) b[n++] = ' '; p += 7; continue; }
+        b[n++] = *p++;
+    }
+    b[n] = 0;
+    if (!pro_try_decide(b, title)) return 0;
+    return classic ? 2 : 1;
+}
+
 static inline void pro_fps_record(ProFpsStats *s, uint32_t rfps_x10, uint32_t sec, int *should_log)
 {
     if (should_log) *should_log = 0;

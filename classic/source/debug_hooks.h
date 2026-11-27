@@ -562,7 +562,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             "  THIRD_PARTY_PRX_FAULT: module='%s' (external plugin crash; SELF-ADAPT skipped)\n", tp_mod);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
-        if (g_pro_try_active) {
+        if (g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) {   // PROTRY: a canvas try before it survived
             char sp[96], sb[64];
             snprintf(sp, sizeof(sp), LOG_DIR "/pro_try-%s.strike", g_title_id);
             int sn = snprintf(sb, sizeof(sb), "crash sig=%d flips=%u\n", sig, g_flips);

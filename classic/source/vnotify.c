@@ -196,6 +196,21 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         }
         break;
     case VN_CAM:           snprintf(t, sizeof(t), "VCFG: camera found"); break;
+    case VN_PRO:
+        // PROTRY: the codes are prodiag.h PRO_G_* (2 OFF .. 7 FMT); only what the code can back is said, the setting to
+        // change is named as a thing to try (the canvas takes 1920x1080 SDR frames, the console setting decides
+        // what the game hands over - READ IN CODE canvas_build_locked; the setting's effect is the game's).
+        switch (a & 0xffu) {
+        case 2u: snprintf(t, sizeof(t), (a & 0x100u) ? "VCFG: FG off on PS4 Pro (try mode: launcher 06 BETA, L2)"
+                                                     : "VCFG: PS4 Pro - FG can be tried: launcher 06 BETA, L2 (experimental)"); break;
+        case 3u: snprintf(t, sizeof(t), "VCFG: Pro try paused here - last try ended early (06 BETA: L2 off+on)"); break;
+        case 4u: snprintf(t, sizeof(t), "VCFG: PS4 Pro %ux%u - FG needs 1080p: try Video Output 1080p", b >> 16, b & 0xffffu); break;
+        case 5u: snprintf(t, sizeof(t), "VCFG: PS4 Pro %ux%u HDR - FG needs 1080p, HDR off: try both", b >> 16, b & 0xffffu); break;
+        case 6u: snprintf(t, sizeof(t), "VCFG: PS4 Pro HDR frame - FG needs SDR: try HDR off"); break;
+        case 7u: snprintf(t, sizeof(t), "VCFG: PS4 Pro format 0x%08x - FG off (not supported)", b); break;
+        default: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off"); break;
+        }
+        break;
     default: break;
     }
     return vn_copy_utf8(out, cap, t);
@@ -217,7 +232,7 @@ static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        k == VN_CAM || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        k == VN_CAM || k == VN_PRO || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 
