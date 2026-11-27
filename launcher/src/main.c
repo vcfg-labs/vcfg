@@ -3310,6 +3310,23 @@ static void upd_refresh_info(App *a)
     }
 }
 
+// Hand-off for a once-a-day "VCFG update available - open the launcher" notice inside a game (plugin side not
+// built: classic/source). The plugin would GET <host>:<port><path>/manifest.json at most once a day, read "seq",
+// and show one notification when it is above `seq` here; it installs nothing. check=0: never_check / off / dev.
+#define UPD_NOTICE_FILE CFGDIR "/upd_notice.ini"
+static void upd_write_notice(App *a)
+{
+    VcfgUpdateEnv env = upd_make_env(a);
+    VcfgUpdInfo info;
+    if (!vcfg_update_get_info(&env, &info)) return;
+    char b[256];
+    int n = snprintf(b, sizeof(b), "seq=%llu\nhost=%s\nport=%d\npath=%s\ncheck=%d\n",
+                     (unsigned long long)info.installed_seq, env.host, env.port, env.base_path,
+                     (!is_off() && !a->update_never_check && g_dev_state != 1 &&
+                      vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) ? 1 : 0);
+    if (n > 0 && (size_t)n < sizeof(b)) write_all(UPD_NOTICE_FILE, b, (size_t)n);
+}
+
 typedef struct {
     App *a;
     Canvas *c;
@@ -3506,6 +3523,7 @@ static void do_update_install(App *a, Canvas *c, uint32_t *back)
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
         upd_refresh_info(a);
         a->plugin_state = plugin_state();
+        upd_write_notice(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg),
                  ru ? "УСТАНОВЛЕНО %s (ПРЕДЫДУЩУЮ ВЕРСИЮ МОЖНО ВЕРНУТЬ НА 06 BETA)"
                     : "UPDATED TO %s (PREVIOUS VERSION CAN BE RESTORED ON 06 BETA)", g_upd_manifest.version);
@@ -3579,6 +3597,7 @@ static void do_update_rollback(App *a)
         static const char *const clean_pfx[] = { "vcfg_ver_", "safe-", "adapt-" };
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
         a->plugin_state = plugin_state();
+        upd_write_notice(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg),
                  ru ? "ВОЗВРАЩЕНА ПРЕДЫДУЩАЯ ВЕРСИЯ: %s"
                     : "RESTORED PREVIOUS VERSION: %s", restored[0] ? restored : a->upd_cur_ver);
@@ -3715,6 +3734,7 @@ int main(void)
         do_update_check(a, &c, back, 0);
     }
     if (!a->upd_prompt) upd_health_check(a);   // safety net after an update (offers the rollback, never silent)
+    upd_write_notice(a);
 #endif
     uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
     for (;;) {
