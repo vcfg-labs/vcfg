@@ -2467,17 +2467,22 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
         /* one tier cheaper, by the same list of tiers as the late-frame rule (review: pc-lite stepped to LITE here) */
-        if (++cv_gov_busy >= 4u && cv_gov_cheaper(cv_gov_tier) != cv_gov_tier) {
+        /* a leaky count (betafix2): +2 per skip, -1 per built frame. 4 skips in a row step down as before; a strict
+           alternation (every second game frame native because ours is still on the GPU: every canvas frame cold, the
+           2.36 tier re-entered each time) reaches it after 7 skips; one skip per two built frames never does */
+        cv_gov_busy += 2u;
+        if (cv_gov_busy >= 8u && cv_gov_cheaper(cv_gov_tier) != cv_gov_tier) {
             uint32_t prev = cv_gov_down(cv_gov_cheaper(cv_gov_tier), sceKernelGetProcessTime());
             cv_gov_c236_track(prev);
             lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u\n", prev, cv_gov_tier);
+            cv_gov_busy = 0u;   /* the cheaper tier gets its own evidence */
         }
         if (++cv_busy_run == 90u)
             lg("CANVAS: canvas frame seq %u still on the GPU after %u frames: native frames until it finishes\n",
                cv_pending_seq, cv_busy_run);
         return 0;
     }
-    cv_busy_run = 0; cv_gov_busy = 0u;
+    cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
     if (cv_gov_tier == CV_GOV_OFF) {
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
         cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
