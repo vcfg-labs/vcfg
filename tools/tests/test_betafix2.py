@@ -296,7 +296,48 @@ def main() -> None:
     print(run_a0(), end="")
     print(run_prog(), end="")
     part_e()
+    print(run_late60_test_switch(), end="")
     print("test_betafix2: OK")
+
+
+SWITCH = r"""
+#include <stdint.h>
+#include <stdio.h>
+extern void exit(int);
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+#define INJECT_AFTER_FLIPS 120
+static int g_late60_test, g_detected_60fps, g_game_flip_rate, nlog;
+static char g_inert_reason[32];
+static void lg(const char *f, ...) { (void)f; nlog++; }
+static void win(uint32_t n, double rfps)
+{
+@LINE@
+}
+int main(void)
+{
+    /* the console run auto-20261127-170801-CUSA08519: SetFlipRate(1) before frame 1, 24 flips/s menu, flag on */
+    g_late60_test = 1; g_game_flip_rate = 1;
+    win(50, 24.1); ASSERT(!g_detected_60fps);              /* before frame 60: nothing */
+    win(72, 24.2); ASSERT(g_detected_60fps && nlog == 1);  /* a window between frames 60 and 120 latches it */
+    win(96, 24.2); ASSERT(nlog == 1);                      /* once */
+    g_detected_60fps = 0; nlog = 0; g_game_flip_rate = 0; win(130, 30.0); ASSERT(!g_detected_60fps);   /* after 120: no */
+    g_late60_test = 0; g_game_flip_rate = -1; win(80, 30.0); ASSERT(!g_detected_60fps && !nlog);      /* flag off: no */
+    printf("G late60_test switch (dev): flip rate 1, 24 fps menu -> native_60fps latch in frames 60..120, once\n");
+    return 0;
+}
+"""
+
+
+def run_late60_test_switch() -> str:
+    """The dev switch line of tick, compiled as it is (it is inside #if VCFG_DEV_REMOTE in main.c)."""
+    lines = [ln for ln in MAIN_C.split("\n") if ln.strip().startswith("if (g_late60_test && n >= 60")]
+    assert len(lines) == 1, "the late60_test line in tick"
+    i = MAIN_C.index(lines[0])
+    assert MAIN_C.rfind("#if VCFG_DEV_REMOTE", 0, i) > MAIN_C.rfind("#endif", 0, i), "dev build only"
+    line = lines[0]
+    if not line.rstrip().endswith("}"):   # the statement continues on the next line
+        line += "\n" + MAIN_C[i + len(lines[0]) + 1:].split("\n", 1)[0]
+    return compile_run(SWITCH.replace("@LINE@", line), "bf2_switch")
 
 
 if __name__ == "__main__":
