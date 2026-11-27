@@ -139,8 +139,9 @@ void gv_campub_set(int decided, int struck, void *(*dm)(size_t, size_t, int), in
 {
     CP.decided = decided; CP.struck = struck; CP.dm = dm; CP.scope = scope; CP.arm = arm; CP.drop = drop;
     if (struck)
-        klog("[bb_probe] camvec: camera path OFF for %s - /data/bb_probe/camvec-%s.strike exists (an earlier camera set-up "
-             "did not reach 600 good FG frames); delete that file or update the plugin to try again\n", g_title, g_title);
+        klog("[bb_probe] camvec: camera path OFF for %s - /data/bb_probe/camvec-%s.strike exists (count 2: the camera set-up "
+             "of two sessions in a row did not reach 600 good FG frames - a crash, or a quit both times); delete that file or "
+             "update the plugin to try again\n", g_title, g_title);
     else if (decided == CAM_PUB_OFF)
         klog("[bb_probe] camvec: camera path off for %s (/data/bb_probe/camvec: '0', or a CUSA list without the title)\n",
              g_title);

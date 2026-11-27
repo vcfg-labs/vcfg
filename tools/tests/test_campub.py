@@ -77,7 +77,7 @@ static int fg_live = 1;
 static int fg_live_now(void) { return fg_live; }
 /* a one-file disk */
 static char disk_name[96]; static int disk_has = 0, disk_fail = 0, fd_open = 0;
-static char disk_txt[256]; static int camvec_file = 0;
+static char disk_txt[256], strike_txt[64]; static int camvec_file = 0;
 static int sceKernelOpen(const char *p, int flags, int mode)
 {
     (void)mode;
@@ -85,8 +85,15 @@ static int sceKernelOpen(const char *p, int flags, int mode)
     if (flags & 0x200) { if (disk_fail) return -1; strcpy(disk_name, p); disk_has = 1; fd_open = 1; return 7; }
     return (disk_has && !strcmp(p, disk_name)) ? 7 : -1;
 }
-static long sceKernelRead(int fd, void *b, size_t n) { size_t l = strlen(disk_txt); if (fd != 50) return -1; if (l > n) l = n; memcpy(b, disk_txt, l); return (long)l; }
-static long sceKernelWrite(int fd, const void *b, size_t n) { (void)fd; (void)b; return (long)n; }
+static long sceKernelRead(int fd, void *b, size_t n)
+{
+    const char *s = fd == 50 ? disk_txt : fd == 7 ? strike_txt : NULL;
+    if (!s) return -1;
+    size_t l = strlen(s); if (l > n) l = n; memcpy(b, s, l); return (long)l;
+}
+static long sceKernelWrite(int fd, const void *b, size_t n)
+{ if (fd == 7) { size_t l = n < sizeof(strike_txt) - 1 ? n : sizeof(strike_txt) - 1; memcpy(strike_txt, b, l); strike_txt[l] = 0; } return (long)n; }
+static void put_strike(const char *s) { strcpy(disk_name, "/data/bb_probe/camvec-CUSA08519.strike"); disk_has = 1; strcpy(strike_txt, s); }
 static int sceKernelClose(int fd) { (void)fd; fd_open = 0; return 0; }
 static int sceKernelUnlink(const char *p) { if (disk_has && !strcmp(p, disk_name)) disk_has = 0; return 0; }
 static int pub_got = -9, struck_got = -9; static void *dm_got; static int (*scope_got)(int); static int (*arm_got)(void); static void (*drop_got)(void);
@@ -111,11 +118,25 @@ int main(void)
     boot("0\n"); ASSERT(pub_got == 0 && struck_got == 0);
     boot("CUSA08519"); ASSERT(pub_got == 1);
     boot("CUSA11111"); ASSERT(pub_got == 0);
-    /* the strike: armed by gv before the set-up, read at the next load */
+    /* the strike: armed by gv before the set-up (count 1), read at the next load */
     boot(NULL);
     ASSERT(arm_got() == 1 && disk_has && !strcmp(disk_name, "/data/bb_probe/camvec-CUSA08519.strike") && g_camvec_strike_armed);
-    boot(NULL); ASSERT(pub_got == 2 && struck_got == 1);   /* the next session: off for the title */
+    ASSERT(!strcmp(strike_txt, "camvec 1\n"));
+    /* CAMPUB2: one leftover (a quick quit or a crash) -> the next session tries again and writes 2 */
+    g_camvec_strike_armed = 0;
+    boot(NULL); ASSERT(pub_got == 2 && struck_got == 0 && g_camvec_leftover == 1);
+    ASSERT(arm_got() == 1 && !strcmp(strike_txt, "camvec 2\n") && strstr(stage_last, "(count 2)") && strstr(stage_last, "trying again"));
+    /* a second leftover in a row -> off for the title / version */
+    g_camvec_strike_armed = 0;
+    boot(NULL); ASSERT(pub_got == 2 && struck_got == 1);
     boot("0"); ASSERT(pub_got == 0 && struck_got == 0);     /* (a kill switch does not even look) */
+    /* an old-format / unknown strike text counts as 1 */
+    const char *old[] = { "", "camvec\n", "late60\n", "x", "camvec 0\n" };
+    for (int i = 0; i < 5; i++) { put_strike(old[i]); boot(NULL); ASSERT(struck_got == 0 && g_camvec_leftover == 1); }
+    put_strike("camvec 7\n"); boot(NULL); ASSERT(struck_got == 1);
+    ASSERT(vstrike_count("camvec 2\n") == 2 && vstrike_count("camvec 12") == 12 && vstrike_count("") == 1 && vstrike_count(NULL) == 1);
+    /* a session without a leftover writes 1 again (the counter starts over once the file was removed) */
+    disk_has = 0; boot(NULL); ASSERT(g_camvec_leftover == 0 && arm_got() == 1 && !strcmp(strike_txt, "camvec 1\n"));
     /* 600 good FG frames remove it; hibernation and canvas-fault frames do not count */
     g_mem_hibernating = 1; for (int i = 0; i < 700; i++) camvec_note_good_fg_frame();
     g_mem_hibernating = 0; cv_fault = 1; for (int i = 0; i < 700; i++) camvec_note_good_fg_frame();
@@ -137,7 +158,8 @@ int main(void)
     fg_live = 0; ASSERT(!scope_got(0) && !scope_got(1)); fg_live = 1;
     g_canvas_mode = 0; ASSERT(!scope_got(1)); g_canvas_mode = 1;
     printf("B main.c: flag absent -> default, '0' -> off, '1' / CUSA / '2' -> forced, list without the title -> off; "
-           "strike written by gv before the set-up, read at the next load (off), removed after 600 good FG frames "
+           "strike written by gv before the set-up (count 1); one leftover -> tried again, count 2; two in a row -> off; "
+           "old-format text = 1; removed after 600 good FG frames "
            "(hibernation / canvas faults do not count) or by a refused set-up; scope = FG live on the canvas + base PS4 "
            "1920x1080 SDR unless forced\n");
     return 0;
@@ -310,6 +332,9 @@ def part_e() -> None:
     assert "gv_campub_set(pub, struck, alloc_gv_dm_only, camvec_scope_now, camvec_strike_arm, camvec_strike_drop);" in mc
     assert mc.index("gv_camcap_load(); gv_camraw_load(); }") < mc.index("camvec_boot();   // CAMPUB")
     assert 'LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries' in mc
+    up = mc.index('LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries')
+    assert 0 < mc.index('LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard') - up < 200, 'deleted by a new version'
+    assert 'vstrike_write("camvec", g_camvec_leftover + 1)' in mc and 'int struck = left >= 2;' in mc
     assert mc.count("camvec_note_good_fg_frame();") == 2 and mc.count("late60_note_good_fg_frame();") == 2
     # nothing at plugin load in a public build: gv_campub_set only stores and logs
     st = T.cut(cc, "void gv_campub_set(")
