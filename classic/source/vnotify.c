@@ -68,6 +68,7 @@ int vn_q_push(vn_queue_t *q, uint32_t kind, const char *text, uint64_t now, uint
     for (uint32_t i = q->tail; i != q->head; i++) if (!strcmp(q->msg[i % VN_N], m)) goto out;   // already queued
     if (q->head - q->tail >= VN_N) { q->lost++; goto out; }
     memcpy(q->msg[q->head % VN_N], m, sizeof(m));
+    q->kindq[q->head % VN_N] = (uint8_t)kind;
     q->head++;
     q->kind_t[kind] = now ? now : 1u;
     if (once) q->once |= 1u << kind;
@@ -93,6 +94,26 @@ int vn_q_pop(vn_queue_t *q, uint64_t now, char *out, size_t cap)
     }
     vn_unlock(q);
     return ok;
+}
+
+uint32_t vn_q_purge(vn_queue_t *q, uint32_t mask)
+{
+    if (!vn_trylock(q)) return 0;
+    uint32_t w = q->tail, n = 0;
+    for (uint32_t r = q->tail; r != q->head; r++) {
+        uint8_t k = q->kindq[r % VN_N];
+        if (k < 32u && (mask & (1u << k))) { n++; continue; }
+        if (w != r) { memcpy(q->msg[w % VN_N], q->msg[r % VN_N], VN_LEN); q->kindq[w % VN_N] = k; }
+        w++;
+    }
+    q->head = w;
+    vn_unlock(q);
+    return n;
+}
+
+int vn_fg_kind(uint32_t k)
+{
+    return k == VN_CACHE || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED || k == VN_CAND || k == VN_TRUST;
 }
 
 size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, const char *s)
@@ -123,8 +144,11 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
                                  : "VCFG: canvas active in game memory");
         break;
     case VN_LADDER_CV_POOL:
+        // b = the memory check said tight (main.c g_mem_tight, the 'tight N' of 'canvas memory at frame'): a ready pool
+        // takes the canvas first whatever the game memory, so the pool alone says nothing about tight (betafix A)
         snprintf(t, sizeof(t), a == 10u ? "VCFG: 10-bit canvas active via external pool"
-                                        : "VCFG: game memory tight - canvas via external pool");
+                               : b ? "VCFG: game memory tight - canvas via external pool"
+                                   : "VCFG: canvas active via external pool");
         break;
     case VN_LADDER_CV_10BIT:
         snprintf(t, sizeof(t), "VCFG: 10-bit format (0x88000000) - canvas enabled");
@@ -197,9 +221,57 @@ static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 
+// FG gate (vnotify.h): 0 open, 1 holding (frame-120 decision ahead), 2 FG live, 3 FG not live
+static volatile uint32_t g_vn_fg = 0;
+static uint32_t g_vn_pend = 0, g_vn_pa[VN_KINDS], g_vn_pb[VN_KINDS];   // held FG kinds and their numbers (under g_vn.lock)
+
+void vn_fg_hold(void)
+{
+    uint32_t st = __atomic_load_n(&g_vn_fg, __ATOMIC_ACQUIRE);
+    if (st == 0u) __atomic_store_n(&g_vn_fg, 1u, __ATOMIC_RELEASE);
+}
+
+int vn_fg_state(void) { return (int)__atomic_load_n(&g_vn_fg, __ATOMIC_ACQUIRE); }
+
+void vn_fg_decide(int live)
+{
+    if (live < 0) return;
+    uint32_t st = __atomic_load_n(&g_vn_fg, __ATOMIC_ACQUIRE), want = live ? 2u : 3u;
+    if (st == 0u || st == want) return;          // no gate, or nothing changed
+    uint32_t fgmask = 0;
+    for (uint32_t k = 0; k < VN_KINDS; k++) if (vn_fg_kind(k)) fgmask |= 1u << k;
+    if (!vn_trylock(&g_vn)) return;               // contended: decided on the next IO tick
+    uint32_t pend = g_vn_pend, pa[VN_KINDS], pb[VN_KINDS];
+    memcpy(pa, g_vn_pa, sizeof(pa)); memcpy(pb, g_vn_pb, sizeof(pb));
+    g_vn_pend = 0;
+    __atomic_store_n(&g_vn_fg, want, __ATOMIC_RELEASE);
+    vn_unlock(&g_vn);
+    if (!live) { vn_q_purge(&g_vn, fgmask); return; }
+    if (g_vn_state == 2) return;
+    for (uint32_t k = 0; k < VN_KINDS; k++) {     // released in kind order (search before candidate before trust)
+        if (!(pend & (1u << k))) continue;
+        char t[VN_LEN];
+        if (vn_format(t, sizeof(t), k, pa[k], pb[k], NULL)) vn_q_push(&g_vn, k, t, vn_now(), vn_gap(k), vn_once(k));
+    }
+}
+
 static void vn_put(uint32_t kind, uint32_t a, uint32_t b, const char *s)
 {
     if (g_vn_state == 2 || kind >= VN_KINDS) return;
+    if (vn_fg_kind(kind)) {
+        uint32_t st = __atomic_load_n(&g_vn_fg, __ATOMIC_ACQUIRE);
+        if (st == 3u) return;                     // FG not live: the search is not for FG, nothing to say
+        if (st == 1u) {                           // decision ahead: hold (the latest numbers of each kind)
+            if (!vn_trylock(&g_vn)) { __atomic_add_fetch(&g_vn.lost, 1u, __ATOMIC_RELAXED); return; }
+            if (__atomic_load_n(&g_vn_fg, __ATOMIC_ACQUIRE) == 1u) {
+                g_vn_pend |= 1u << kind; g_vn_pa[kind] = a; g_vn_pb[kind] = b;
+                vn_unlock(&g_vn);
+                return;
+            }
+            vn_unlock(&g_vn);
+            if (__atomic_load_n(&g_vn_fg, __ATOMIC_ACQUIRE) == 3u) return;
+        }
+    }
     char t[VN_LEN];
     if (!vn_format(t, sizeof(t), kind, a, b, s)) return;
     vn_q_push(&g_vn, kind, t, vn_now(), vn_gap(kind), vn_once(kind));

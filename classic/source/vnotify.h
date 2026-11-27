@@ -3,7 +3,11 @@
 // most VN_LEN bytes and return; nothing blocks, a contended or full queue drops the event (counted). The IO thread
 // (main.c io_thread) sends at most one message per VN_GAP_US with vn_io_tick -> sceKernelSendNotificationRequest; the
 // game's render / flip thread never calls the system. Flag: /data/bb_probe/notify containing "off" = nothing is sent
-// (default on). The texts (UTF-8, Russian) are only in vnotify.c.
+// (default on). The texts (English, ASCII since 054a22b beta2; no second language on screen) are only in vnotify.c.
+// FG gate (betafix A): the vector-search kinds (vn_fg_kind) describe frame generation, so they are said only while FG is
+// live. The plugin calls vn_fg_hold() when the frame-120 decision is still ahead (they are held, not queued) and
+// vn_fg_decide() from the IO thread with the same state that decides FG (main.c fg_live_now): 1 releases the held ones,
+// 0 drops them and purges the queued ones. Without vn_fg_hold the gate is open (legacy).
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -48,6 +52,7 @@ typedef struct {
     uint32_t once;                  // producer: kinds that are said once per session (bit = kind)
     char last[VN_LEN];              // consumer: the last message sent (duplicates dropped)
     char msg[VN_N][VN_LEN];
+    uint8_t kindq[VN_N];            // the kind of each queued message (vn_q_purge)
 } vn_queue_t;
 
 // pure queue logic (host-tested, tools/tests/test_vnotify.py)
@@ -56,6 +61,10 @@ typedef struct {
 int vn_q_push(vn_queue_t *q, uint32_t kind, const char *text, uint64_t now, uint64_t min_gap_us, int once);
 // consumer: 1 = *out holds the next message to send now (rate limit VN_GAP_US), 0 = nothing due
 int vn_q_pop(vn_queue_t *q, uint64_t now, char *out, size_t cap);
+// drop the queued messages whose kind bit is in mask (order kept); returns how many (0 when the lock is contended)
+uint32_t vn_q_purge(vn_queue_t *q, uint32_t mask);
+// 1 = the kind talks about FG's vector search (held / dropped by the FG gate)
+int vn_fg_kind(uint32_t kind);
 // copy at most cap - 1 bytes and at most VN_MAX_CHARS code points without cutting a UTF-8 sequence
 size_t vn_copy_utf8(char *dst, size_t cap, const char *src);
 uint32_t vn_utf8_chars(const char *s);
@@ -71,4 +80,8 @@ int vn_inert_kind(const char *reason);
 // IO thread: the flag at the first call; sends at most one message. Returns 1 with the text in *sent (for the logs)
 int vn_io_tick(uint64_t now, char *sent, size_t cap);
 int vn_enabled(void);
+// FG gate: hold the FG kinds until vn_fg_decide; decide: live 1 / not live 0 (no-op while undecided = -1)
+void vn_fg_hold(void);
+void vn_fg_decide(int live);
+int vn_fg_state(void);   // 0 open (no gate), 1 holding, 2 FG live, 3 FG not live
 uint32_t vn_lost(void);
