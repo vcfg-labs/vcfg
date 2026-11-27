@@ -5252,7 +5252,6 @@ static void *io_thread(void *arg)
             char nm[160];
             vn_fg_decide(fg_live_now());
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
-            un_io_tick(io_now);   // updnotice.h: at most one manifest GET per 24 h, after 3 min of play, this thread only
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
             if (!gv_search_locked()) {
                 prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
@@ -5315,6 +5314,9 @@ static void *io_thread(void *arg)
             g_dump_frame = 0xFFFFFFFFu;
         }
         __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+        // updnotice.h: at most one manifest GET per 24 h, after 3 min of play, this thread only. Outside g_io_gate:
+        // the network call can take seconds and late60_flip_step on the game's flip thread waits on that gate.
+        un_io_tick(io_now);
     }
     return NULL;
 }
