@@ -378,16 +378,20 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
         }
     }
 #if CV_CAMCAP
-    {   /* CAMVEC */
-        char b[16] = {0};
-        FILE *g = fopen(CV_C236_CV_FILE, "r");
-        if (g) { if (!fgets(b, sizeof(b), g)) b[0] = 0; fclose(g); }
-        const char *q = b;
-        while (*q == ' ' || *q == '\t') q++;
-        uint32_t m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : *q == '5' ? 5u : 0u;
-        if (!gv_camvec_allowed()) m = 0u;   /* camcap, or CAMPROD (R9: normal path, trusted follow) */
+    {   /* CAMVEC. CAMPUB: the file is read only once the camera path runs (a title that never takes it: no read, no line) */
+        uint32_t m = 0u;
+        if (gv_camvec_allowed()) {   /* camcap, or CAMPROD (R9: normal path, trusted follow; CAMPUB: chosen at run time) */
+            char b[16] = {0};
+            FILE *g = fopen(CV_C236_CV_FILE, "r");
+            int have = g != NULL;
+            if (g) { if (!fgets(b, sizeof(b), g)) b[0] = 0; fclose(g); }
+            const char *q = b;
+            while (*q == ' ' || *q == '\t') q++;
+            m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : *q == '5' ? 5u : 0u;
+            if (!m || !have) m = gv_camvec_mode(have ? b : NULL);   /* CAMPUB: no file / a CUSA list = 1, '0' = off */
+        }
         __atomic_store_n(&cv_c236_cvm, m, __ATOMIC_RELEASE);
-        if (m != cv_c236_cvm_logged) {
+        if (m != cv_c236_cvm_logged && (m || cv_c236_cvm_logged != 0xFFFFFFFFu)) {
             lg("C236: camvec %s (" CV_C236_CV_FILE ")\n", m == 1u ? "me3 centre by the reach rule RW + me1 slot 9" :
                m == 5u ? "unconditional me3 centre (round 7) + me1 slot 9" : m == 2u ? "me1 slot 9 only" :
                m == 3u ? "me3 centre by the reach rule RW only" : "off");
@@ -447,6 +451,22 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
 
 /* the canvas set-up (not the submit path): the 2.36 work memory, or the tier off for the session with one line.
    Only for a layout that can run it: nothing is taken for the ring, pc-lite or canvas_720. */
+#if CV_CAMCAP
+/* CAMVEC's shaders into its own block: at the tier's set-up when the camera path already runs (camcap, dev camprod_load),
+   else (CAMPUB: the path is chosen at run time, after the set-up) at the first tier frame with a camvec mode - a one-time
+   copy of ~10 KB of code, no allocation (the block was mapped when the path was chosen) */
+static void cv_c236_cv_init(void)
+{
+    if (gv_camvec_allowed() && (cv_c236_cvb = (uint8_t *)gv_camvec_block()) != NULL) {   /* R11: its own block */
+        memcpy(cv_c236_cvb + CV_C236_CVB_CV8, cv8_code, CV8_NWORDS * 4u);
+        memcpy(cv_c236_cvb + CV_C236_CVB_ME3C, me3c_code, ME3C_NWORDS * 4u);
+        memcpy(cv_c236_cvb + CV_C236_CVB_ME1C, me1c_code, ME1C_NWORDS * 4u);
+        memcpy(cv_c236_cvb + CV_C236_CVB_ME3R, me3r_code, ME3R_NWORDS * 4u);
+        CV_SFENCE();
+        cv_c236_cv_code = 1u;
+    }
+}
+#endif
 static int cv_c236_alloc(const char *when)
 {
     int st = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
@@ -503,14 +523,7 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_ZC8_AT, zc8_code, ZC8_NWORDS * 4u);
     memcpy(w + CV_C236_ZG8_AT, zg8_code, ZG8_NWORDS * 4u);
 #if CV_CAMCAP
-    if (gv_camvec_allowed() && (cv_c236_cvb = (uint8_t *)gv_camvec_block()) != NULL) {   /* R11: its own block */
-        memcpy(cv_c236_cvb + CV_C236_CVB_CV8, cv8_code, CV8_NWORDS * 4u);
-        memcpy(cv_c236_cvb + CV_C236_CVB_ME3C, me3c_code, ME3C_NWORDS * 4u);
-        memcpy(cv_c236_cvb + CV_C236_CVB_ME1C, me1c_code, ME1C_NWORDS * 4u);
-        memcpy(cv_c236_cvb + CV_C236_CVB_ME3R, me3r_code, ME3R_NWORDS * 4u);
-        CV_SFENCE();
-        cv_c236_cv_code = 1u;
-    }
+    cv_c236_cv_init();
 #endif
     memcpy(w + CV_C236_ZD8_AT, zd8_code, ZD8_NWORDS * 4u);
     cv_c236_zc_seq = 0u;
@@ -688,6 +701,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         float cvh[16];
         int cvpr = 0;   /* R10: 2 = consume (camcap, CAMPROD trusted), 1 = the vote only */
         cv_c236_cvv_seq = 0u;
+        if (cvm && !cv_c236_cv_code) cv_c236_cv_init();   /* CAMPUB: the path chosen after the tier's set-up */
         if (cvm && cv_c236_cv_code && trp >= 1u && trp <= 3u) {
             cv_c236_cv_tier++;
             if (cv_c236_cv_zt && cv_c236_cv_page && cv_c236_cvb && (cvpr = gv_camvec_pair(seq, (int)cv_c236_cv_zrev, cvh)) != 0) {

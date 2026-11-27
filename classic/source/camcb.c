@@ -1475,7 +1475,27 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
     return direct_allowed ? CAM_MEM_DIRECT : CAM_MEM_OFF;
 }
 
-#if !defined(VCFG_DEV_REMOTE) || VCFG_DEV_REMOTE   /* CAMTRUST: dev builds and host tests only (160 KB of buffers) */
+// CAMPUB: the camvec mode of /data/bb_probe/camvec (the 2.36 tier re-reads it every 2 s; it only counts once the camera
+// path was chosen for the title - camcap.h campub_io_tick, or the dev camprod_load): no file, 'on', '*', 'all', '1' or a
+// CUSA list -> 1 (the reach rule RW + me1 slot 9); '2' / '3' / '5' -> those dev modes; '0' / 'off' -> 0
+uint32_t cam_vec_mode(const char *b)
+{
+    if (!b) return 1u;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+    if (b[0] == '0' || ((b[0] == 'o' || b[0] == 'O') && (b[1] == 'f' || b[1] == 'F'))) return 0u;
+    int end = !b[1] || b[1] == ' ' || b[1] == '\t' || b[1] == '\r' || b[1] == '\n' || b[1] == ',';
+    if (end && (b[0] == '2' || b[0] == '3' || b[0] == '5')) return (uint32_t)(b[0] - '0');
+    return 1u;
+}
+
+int cam_pub_choose(int decided, int struck, int owned, int camcb, int scan_only, int novec, int scope)
+{
+    if (decided != CAM_PUB_FORCED && decided != CAM_PUB_DEFAULT) return 0;   // '0' / a CUSA list without the title
+    if (struck || owned || !camcb || scan_only) return 0;
+    return novec && scope;
+}
+
+#if 1   /* CAMTRUST (160 KB of buffers): dev builds and host tests until CAMPUB; public builds too since (the camera path) */
 // ---- CAMTRUST (round 10): the pixel vote of a camera pair against the 2.36 tier's own field ----------------------
 // cam: cv8's CAM1 of the pair (120 x 68 float2, display px, B -> A, the L1 mid grid, NaN = none); F: the tier's F cur of
 // the same frame (same grid, units and convention); l2: the tier's L2 luma of B (480 x 270). The blocks: interior (2

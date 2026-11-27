@@ -1034,7 +1034,9 @@ void *alloc_dm(size_t len, size_t align, int type)
 // CAMPROD R9b: alloc_gv_dm's DirectMemory branch alone (the same rule: a > 4 GB DirectMemory size and >= len + 256 MB
 // free in 2 MB blocks; the top of DirectMemory first), with no FlexibleMemory fallback: both ranges start above 0, so
 // alloc_dm_range never maps FlexibleMemory. NULL = refused. Session lifetime like the other gv buffers (no release).
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE   /* R11: dev builds only (CAMPROD's blocks at plugin load) */
+// CAMPUB: compiled in every build; a public build hands it to gv only when the camera path is chosen (gv_campub_set /
+// campub_io_tick), the dev build also at load for the dev camvec file (GV_SET_DM_ONLY, R11)
+__attribute__((unused))
 static void *alloc_gv_dm_only(size_t len, size_t align, int type)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
@@ -1045,6 +1047,7 @@ static void *alloc_gv_dm_only(size_t len, size_t align, int type)
     if (!p) p = alloc_dm_range(0x200000L, top_e, len, align, type, NULL);
     return p;
 }
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE   /* R11: dev builds only (CAMPROD's blocks at plugin load) */
 #define GV_SET_DM_ONLY() gv_set_dm_only(alloc_gv_dm_only)
 #else
 #define GV_SET_DM_ONLY() ((void)0)
@@ -1912,9 +1915,9 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #define CV_C236 1
 #define CV_HAVE_G_LOG 1
 #define CV_CAMMV 1   // camnet: cam_mv paths compiled in (inert unless gv_cam_mv_on())
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// CAMPUB: in every build (the camera path's camvec in the 2.36 tier: canvas_live.h hands it the build's depth T# and page
+// under CV_CAMCAP). camcap's ZCAM check and camraw stay dev-only: their loads are dev-only, so their hooks return at once
 #define CV_CAMCAP 1   // camcap (dev): the 2.36 tier hands its ZCAM samples to gv_camcap_check every 20 s
-#endif
 #define CV_EGOMO 1   // egomo: colour + Z32F ego-motion paths compiled in (inert unless gv_egomo_on())
 // PROTRY: canvas_live.h asks g_is_neo whether the canvas may run on this console (canvas_build_locked: "|| g_is_neo";
 // also its stop-note log and the shot header). canvas_live.h stays byte-identical (test_cam_cb part F guards it, and the
@@ -2721,6 +2724,8 @@ static void check_title_version_upgrade(void)
     snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries
+    sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
     sceKernelUnlink(p);
     // the novec note of 2.37-auto18 test builds (removed: the 2.36 canvas tier replaced it): a stale note is deleted
     snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);
@@ -6389,6 +6394,110 @@ static void __attribute__((unused)) late60_strike_clear(void)
     sceKernelUnlink(p);
 }
 
+/* CAMPUB core */
+// The per-title crash guard of a feature started during the game, late60's rule for any feature: <LOG_DIR>/<kind>-<CUSA>
+// .strike written before the set-up, removed after LATE60_GOOD_FG_FRAMES good FG frames, deleted by a new plugin version
+// (late60 keeps its own four helpers: test_late60_step compiles them by name)
+static void vstrike_path(const char *kind, char *out, size_t cap) { snprintf(out, cap, LOG_DIR "/%s-%s.strike", kind, g_title_id); }
+static int vstrike_read(const char *kind)
+{
+    char p[96];
+    vstrike_path(kind, p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+static int vstrike_write(const char *kind)
+{
+    char p[96], b[32];
+    vstrike_path(kind, p, sizeof(p));
+    int n = snprintf(b, sizeof(b), "%s\n", kind);
+    size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0 || !len) {
+        if (fd >= 0) sceKernelClose(fd);
+        return 0;
+    }
+    long wr = (long)sceKernelWrite(fd, b, len);
+    int cr = sceKernelClose(fd);
+    if (wr != (long)len || cr < 0) { sceKernelUnlink(p); return 0; }
+    return 1;
+}
+static void vstrike_clear(const char *kind)
+{
+    char p[96];
+    vstrike_path(kind, p, sizeof(p));
+    sceKernelUnlink(p);
+}
+// /data/bb_probe/camvec: late60's parser (absent -> default, '0' / 'off' / a CUSA list without the title -> off, '1' /
+// '*' / 'on' / 'all' / empty / the title's CUSA -> forced) + the dev camvec modes '2' / '3' / '5' (forced)
+static int camvec_decide(const char *txt, const char *title)
+{
+    if (txt) {
+        const char *q = txt;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if ((q[0] == '2' || q[0] == '3' || q[0] == '5') && (!q[1] || q[1] == ' ' || q[1] == '\t' || q[1] == '\r' || q[1] == '\n'))
+            return LATE60_FORCED;
+    }
+    return late60_decide(txt, title);
+}
+static volatile int g_camvec_strike_armed = 0;
+static volatile uint32_t g_camvec_fg_good = 0;
+static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up
+{
+    if (!vstrike_write("camvec")) {
+        STAGE("camvec: strike_write_fail " LOG_DIR "/camvec-%s.strike -> camera path not started", g_title_id);
+        return 0;
+    }
+    __atomic_store_n(&g_camvec_fg_good, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_camvec_strike_armed, 1, __ATOMIC_RELEASE);
+    STAGE("camvec: armed crash guard " LOG_DIR "/camvec-%s.strike before the camera set-up", g_title_id);
+    return 1;
+}
+static void camvec_strike_drop(void)   // the set-up was refused: nothing runs, nothing to guard
+{
+    if (__atomic_exchange_n(&g_camvec_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) vstrike_clear("camvec");
+}
+static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_note_good_fg_frame
+{
+    if (!__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) return;
+#ifdef CV_WINDOW
+    if (g_canvas_mode && __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0) return;
+#endif
+    uint32_t n = __atomic_add_fetch(&g_camvec_fg_good, 1u, __ATOMIC_ACQ_REL);
+    if (n >= LATE60_GOOD_FG_FRAMES && __atomic_exchange_n(&g_camvec_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
+        vstrike_clear("camvec");
+        STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
+    }
+}
+// gv's IO thread: FG live on the canvas (fg_live_now), and unless forced late60's default scope (base PS4 1920x1080 SDR)
+static int camvec_scope_now(int forced)
+{
+    if (fg_live_now() != 1 || !g_canvas_mode) return 0;
+    if (forced) return 1;
+    uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    return late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf);
+}
+/* end CAMPUB core */
+static void camvec_boot(void)   // plugin_load, after gv_camcap_load (the dev camvec file may have armed CAMPROD already)
+{
+    char buf[256];
+    int fd = sceKernelOpen(LOG_DIR "/camvec", 0, 0);
+    int d;
+    if (fd < 0) d = camvec_decide(NULL, g_title_id);
+    else {
+        long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1u);
+        sceKernelClose(fd);
+        buf[n > 0 ? n : 0] = 0;
+        d = camvec_decide(buf, g_title_id);
+    }
+    int pub = d == LATE60_FORCED ? 1 : d == LATE60_DEFAULT ? 2 : 0;   // gv.h CAM_PUB_*
+    int struck = pub && vstrike_read("camvec");
+    gv_campub_set(pub, struck, alloc_gv_dm_only, camvec_scope_now, camvec_strike_arm, camvec_strike_drop);
+}
+
 // ---- PS4 Pro diagnostics & pro_try runtime watchdog (ONLY called when g_is_neo > 0) ----
 static void prodiag_log_reg(int32_t handle, int32_t startIndex, int32_t bufferNum, void *const *addresses, const VoAttr *attr)
 {
@@ -7644,6 +7753,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
                     t_s2e = sceKernelGetProcessTime();
                     if (rc == 0 && r2 == 0) late60_note_good_fg_frame();
+                    if (rc == 0 && r2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && rc == 0 && r2 == 0) pro_cv_note_good_fg_frame();
                     if (g_flips < INJECT_AFTER_FLIPS + 12) lg("mode4 #%u: gnm flip(mid idx %u)=0x%08x, gnm flip(cur idx %u)=0x%08x\n", g_flips, flip_idx, (unsigned)rc, index, (unsigned)r2);
                 }
@@ -8144,6 +8254,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     int32_t vr2 = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
                                                 handle, (int32_t)show_idx, mode, arg);
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) late60_note_good_fg_frame();
+                    if (s_rc == 0 && vr1 == 0 && vr2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && s_rc == 0 && vr1 == 0 && vr2 == 0) pro_cv_note_good_fg_frame();
                     if (vf < INJECT_AFTER_FLIPS + 12)
                         lg("vout fg #%u: flip(mid %u)=0x%08x flip(real %u)=0x%08x\n",
@@ -10265,6 +10376,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
         if (m == 8 && (g_canvas_mode || g_pro_try)) vn_fg_hold();   // the search messages wait for the frame-120 decision
         if (m == 8 && (g_canvas_mode || g_pro_try)) { GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
+        if (m == 8 && (g_canvas_mode || g_pro_try)) camvec_boot();   // CAMPUB: the camera path's flag + strike (nothing mapped)
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

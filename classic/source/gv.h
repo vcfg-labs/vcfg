@@ -191,6 +191,14 @@ void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float ce
 int  gv_camvec_pair(uint32_t seq, int zrev, float h[16]);   // 0 none, 1 CAMPROD vote only (R10), 2 consume
 uint32_t gv_camtrust_gen(void);
 uint32_t gv_camvec_pair_gen(void);
+uint32_t gv_camvec_mode(const char *b);   // CAMPUB: camcb.c cam_vec_mode (the tier's camvec mode of the file text, NULL = none)
+// CAMPUB: the camera path for titles without game vectors in every build (camcap.h campub_io_tick). main.c at plugin load:
+// decided = 0 off ('0' in /data/bb_probe/camvec, a CUSA list without the title), 1 forced ('1' / a listed CUSA), 2 default
+// (no file: base PS4 1920x1080 SDR only); struck = /data/bb_probe/camvec-<CUSA>.strike was there (off for the session);
+// dm = the DirectMemory-only allocator (handed to gv only when the path is chosen); scope(forced) = FG is live on the
+// canvas and, unless forced, late60's scope holds; arm / drop = the strike written before the set-up / removed on a refusal
+void gv_campub_set(int decided, int struck, void *(*dm)(size_t, size_t, int), int (*scope)(int forced), int (*arm)(void),
+                   void (*drop)(void));
 void gv_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote);   // R11: camcb.c cam_cv_route   // R11: the candidate generation of the last pair (read at its capture)
 void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2,
                          const volatile uint8_t *l2p);   // R11b: + L2 of A
