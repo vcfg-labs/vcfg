@@ -875,7 +875,12 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         uint32_t hold_w = 0u;
         for (uint32_t i = 0; i < nb; ++i) hold_w += cv_gov_hblk[(cv_gov_nblk - 1u - i) % CV_GOV_LONG];
         hold_w /= nb;
-        if (ours && hold_w >= t_nat / 2u) {
+        /* GOVBUSY2 (RELREVIEW3 item 1): only a harm that repeated frames at the pacer can explain. Measured: 6.4-6.8 %
+           of the reals shown twice (one refresh each) = 29.0 instead of 30.0 fps; against the window without FG 1.7-3.6
+           ms (console L:1623 2030 us, L:2032 3551 us), the worst OURS 2 s window 26.5 fps = 4.9 ms. Bound 4 x felt
+           (t_nat / 6: 5.56 ms at 30 fps = a third of the pairs one refresh longer; 2.78 ms at 60 fps = a third of the
+           frames). Above it the normal "our cost" path runs as before PACEFIX */
+        if (ours && hold_w >= t_nat / 2u && harm <= 4 * felt) {
             if (kind == 2u) cv_gov_tier = cv_gov_trial_from;
             cv_gov_bound = 1u; cv_gov_verdict = ex; cv_gov_down_t = now;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;

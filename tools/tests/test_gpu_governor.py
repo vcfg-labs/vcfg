@@ -594,13 +594,18 @@ int main(int argc, char **argv)
        stretch is a pacing cost: logged, no step (was: "our cost", tier 0 -> 1 -> 2, 29.0 fps on every tier).
        15e. the same with a real GPU cost (the pacer holds nothing): the step comes as before.
        15f. the 2 s after FG comes back are not judged: a 45 ms re-lock there, then on time -> no step */
-    for (int c = 0; c < 3; c++) {
+    /* 15h (e) GOVBUSY2: hold >= half the period, harm of the 29.0 fps size (34.5 ms with FG, 32.8 without: 1.7 ms)
+       -> pacing cost, no step; 15i (f) the same hold, 4 x that harm (39.5 ms: 6.7 ms > 4 x felt = 5.56 ms) -> our cost,
+       one tier down as before PACEFIX (RELREVIEW3 item 1) */
+    for (int c = 0; c < 5; c++) {
         canvas_forget_pool();
         arm_std_mv();
         log_clear();
-        uint32_t hold_after = c == 0 ? 24000u : 0u, dt_after = c == 2 ? 33367u : 37400u;
+        static const uint32_t holds[5] = { 24000u, 0u, 0u, 24000u, 24000u };
+        static const uint32_t afters[5] = { 37400u, 37400u, 33367u, 34480u, 39500u };
+        uint32_t hold_after = holds[c], dt_after = afters[c], dt_before = c == 4 ? afters[c] : 37300u;   /* harm = min(before, fresh) - without */
         __atomic_store_n(&cv_gov_hold_now, 0u, __ATOMIC_RELAXED);
-        { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 2 * GOV_LONG_F); run_one(37300u, 6000u, 10u, 0.f); } }
+        { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 2 * GOV_LONG_F); run_one(dt_before, 6000u, 10u, 0.f); } }
         { int k = 0; while (cv_gov_meas) { ASSERT(++k <= GOV_OFF_F); run_one(32800u, 0u, 10u, 0.f); } }
         ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
         uint64_t t_back = sim_now;
@@ -619,6 +624,9 @@ int main(int argc, char **argv)
         if (c == 0) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("pacing cost, not GPU"));
         if (c == 1) ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u && !seen("pacing cost"));
         if (c == 2) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("the game's own load (no step)"));
+        if (c == 3) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("pacing cost, not GPU"));
+        if (c == 4) ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u && !seen("pacing cost") &&
+                           seen("our cost (one tier down"));
     }
 
     /* 15g. RELREVIEW2 S2 (relreview2/test_rr2_gov.py): a game late by itself at 40 ms with a borderline FG cost (FULL
