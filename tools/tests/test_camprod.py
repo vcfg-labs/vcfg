@@ -20,6 +20,8 @@
  E. R11 integration: the frame kind + the route of c236tier.h + the state machine over a session (a camera that goes
     wrong after trust is dropped through the witness frames), and the A3 map (no overlap within a mode, from the table
     the code's asserts use; ORDSEL's offsets from gd8 / rs8; CAMVEC outside the tier's work).
+ G. R12b: the stream scan (camcb.c cam_ud_first) on synthetic PM4 streams, and the follow over a session against
+    fee26a0 (the console case: the game one frame ahead at an even 30, walks that time out -> the cascade).
  C. R9b memory (the real gv.c gvcam_map_block / gvcam_unmap_block on stubs): enough FlexibleMemory -> FlexibleMemory as
     today; below need + 16 MB on the no-vector path -> DirectMemory (main.c alloc_gv_dm_only: its 256 MB margin, no
     FlexibleMemory fallback), kept mapped and reused; refused -> NULL and 'not mapped' (the camera stays off); a title
@@ -667,6 +669,258 @@ def part_f():
           'frame-end walk re-anchors, a pair needs two consecutive proven captures')
 
 
+G_MAIN = r"""
+#include <string.h>
+#include "camcb.c"
+/* R12b. (1) cam_ud_first on synthetic PM4 streams. (2) The follow over a session, the console's case of fee26a0 included:
+   the game one CPU frame ahead at an even 30 (every capture sees 'stale half': the half read last already holds the next
+   frame, the other half this one), walks that time out (30 % found, the skip mode of camcap.h after 3 failures: every 8th
+   frame walks), TAA jitter (every write differs, even with a still camera). Models (the real camcb.c functions):
+   - fee26a0: cam_half_proof; an unproven build has no pair; gv_frame_end reads the halves again (no proof: the build just
+     saw them) and walks; a failed walk breaks the chain (CAM_CAP_MISS) and nothing is 'anchored' until a walk succeeds.
+   - R12b: cam_capture_decide - the same content proof, a proof without a live chain restarts it, an open frame asks the
+     frame's command stream (the scan: right with probability ps, else UNSURE), one read per frame, then the walk.
+   Counted over NG pictures: pairs handed out, wrong pairs, walks, scans. */
+static uint32_t tick;
+static uint64_t clk_tick(void *u) { (void)u; return (uint64_t)(tick += 300u); }
+static const uint32_t *g_unread;
+static int rd_ok(const void *p, size_t n, void *u) { (void)n; (void)u; return p != (const void *)g_unread; }
+static uint32_t H3(uint32_t op, uint32_t body) { return (3u << 30) | (((body - 1u) & 0x3FFFu) << 16) | (op << 8); }
+static uint32_t put_ib(uint32_t *p, const uint32_t *ib, uint32_t ndw, int chain)
+{
+    uint64_t a = (uint64_t)(uintptr_t)ib;
+    p[0] = H3(0x3Fu, 3u); p[1] = (uint32_t)a & ~3u; p[2] = (uint32_t)(a >> 32) & 0xFFFFu; p[3] = ndw | (chain ? 1u << 20 : 0u);
+    return 4u;
+}
+static uint32_t put_vs(uint32_t *p, uint32_t first, uint32_t n, const uint32_t *vals)
+{
+    p[0] = H3(0x76u, n + 1u); p[1] = first;
+    for (uint32_t i = 0; i < n; i++) p[2 + i] = vals[i];
+    return n + 2u;
+}
+#define REG (0x04Cu + 4u)
+static void scan_unit(void)
+{
+    static uint32_t top[64], ib1[64], ib2[64];
+    const uint32_t lo0 = 0xa065c180u, lo1 = 0xa065ba00u;
+    uint32_t v8[8] = { 0x11110000u, 0x2u, 0x3u, 0x4u, lo1, 0x08u, 0x76u, 0x24924u };
+    const void *bp[2]; uint32_t bs[2]; cam_uds_t o; uint32_t n;
+    /* 1. top level: a SET_SH_REG of slots 0..7 (another V# at 0..3) then the camera V# at slot 4 = lo1 */
+    n = put_vs(top, 0x04Cu, 8u, v8);
+    bp[0] = top; bs[0] = n * 4u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_1);
+    /* 2. in an IB after another value at the slot; the first of the two wins (lo0 then lo1) */
+    uint32_t x = 0x12345600u, m = 0;
+    m += put_vs(ib1 + m, REG, 1u, &x); m += put_vs(ib1 + m, REG, 1u, &lo0); m += put_vs(ib1 + m, REG, 1u, &lo1);
+    n = 0; top[n++] = H3(0x10u, 2u); top[n++] = 0u; top[n++] = 0u;   /* a NOP */
+    n += put_ib(top + n, ib1, m, 0);
+    bs[0] = n * 4u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_0 && o.ibs == 1u && o.other == 1u);
+    /* 3. a chained IB: the rest of the top buffer does not run (a lo0 write after the chain is never executed) */
+    m = put_vs(ib2, REG, 1u, &lo1);
+    n = put_ib(top, ib2, m, 1); n += put_vs(top + n, REG, 1u, &lo0);
+    bs[0] = n * 4u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_1);
+    /* 4. a LOAD_SH_REG covering the register before any write: a hidden write -> UNSURE; one that does not cover: fine */
+    n = 0; top[n++] = H3(0x5Fu, 4u); top[n++] = 0x200000u; top[n++] = 0u; top[n++] = 0x04Cu; top[n++] = 8u;
+    n += put_vs(top + n, REG, 1u, &lo0);
+    bs[0] = n * 4u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_UNSURE && o.why == CAM_UDS_WHY_LOAD);
+    top[3] = 0x10u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_0);
+    /* 5. an unreadable IB before the write -> UNSURE */
+    m = put_vs(ib1, REG, 1u, &x);
+    n = put_ib(top, ib1, m, 0); n += put_vs(top + n, REG, 1u, &lo0);
+    bs[0] = n * 4u;
+    g_unread = ib1;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_UNSURE && o.why == CAM_UDS_WHY_UNREAD);
+    g_unread = NULL;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_0);
+    /* 6. neither base in the frame -> NONE (a type-0 write of another value counted); two buffers walked in order */
+    n = 0; top[n++] = (0u << 30) | ((1u - 1u) << 16) | (0x2C00u + REG); top[n++] = x;
+    bs[0] = n * 4u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_NONE && o.other == 1u);
+    top[1] = lo1 | 1u;   /* type 0 with the base (low bits of word 0 are not address bits) */
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_1);
+    top[1] = x; m = put_vs(ib2, REG, 1u, &lo0);
+    bp[1] = ib2; bs[1] = m * 4u;
+    ASSERT(cam_ud_first(bp, bs, 2u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_0);
+    /* 7. a packet that runs past its buffer -> UNSURE (bad) */
+    top[0] = H3(0x76u, 40u); bs[0] = 8u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, NULL, 0u, &o) == CAM_UDS_UNSURE && o.why == CAM_UDS_WHY_BAD);
+    /* 8. the time budget: 600 NOPs, a clock read every 256 packets (+300 us each), 500 us -> UNSURE (time) before the write at the end */
+    static uint32_t big[2000];
+    n = 0; for (int i = 0; i < 600; i++) { big[n++] = H3(0x10u, 1u); big[n++] = 0u; }
+    n += put_vs(big + n, REG, 1u, &lo0);
+    bp[0] = big; bs[0] = n * 4u;
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, clk_tick, 500u, &o) == CAM_UDS_UNSURE && o.why == CAM_UDS_WHY_TIME);
+    ASSERT(cam_ud_first(bp, bs, 1u, REG, lo0, lo1, rd_ok, NULL, clk_tick, 0u, &o) == CAM_UDS_0 && o.pkts == 601u);
+    /* the half by scan: still -> STILL whatever it binds; a half holding the last frame's matrix is not this frame's */
+    ASSERT(cam_half_by_scan(1, 1, 0, 0) == CAM_HALF_STILL && cam_half_by_scan(-1, 1, 0, 0) == CAM_HALF_STILL);
+    ASSERT(cam_half_by_scan(0, 0, 0, 1) == CAM_HALF_A && cam_half_by_scan(1, 0, 0, 0) == CAM_HALF_B);
+    ASSERT(cam_half_by_scan(1, 0, 0, 1) == CAM_HALF_UNPROVEN && cam_half_by_scan(-1, 0, 0, 0) == CAM_HALF_UNPROVEN);
+    printf("G scan: the first write of either base into the binding's register (top level, IBs, chained IBs, type 0), "
+           "UNSURE on a covering register load, an unreadable IB, a bad packet, the time budget\n");
+}
+
+#define NG 6000
+static uint32_t buf[2][16];
+static uint32_t rng;
+static uint32_t rnd(void) { rng = rng * 1664525u + 1013904223u; return rng >> 8; }
+static int chance(uint32_t pct) { return (rnd() % 1000u) < pct; }   /* per mille */
+static void wr(uint32_t k) { for (int i = 0; i < 16; i++) buf[k & 1u][i] = k * 16u + (uint32_t)i + 1u; }
+static uint32_t idof(const uint32_t *w) { return (w[0] - 1u) / 16u; }
+typedef struct {
+    int r12b;
+    uint32_t seen[2][16]; int seen_ok[2];
+    uint32_t last_half, last_words[16], prev2[16], vchain, last_seq, tried, since_walk;
+    uint32_t walk_fail, walk_n, fail_run;
+    int cap_ok; uint32_t cap_seq, cap_id;
+    uint32_t pairs, wrong, walks, walks_ok, scans, still_pairs;
+} fol_t;
+static uint32_t g_pic_half, g_pic_id, g_pic_prev, g_ps, g_ia;
+static fol_t *g_f;
+static int sim_scan(void *u)
+{
+    (void)u; g_f->scans++;
+    if (!chance(g_ps)) { g_f->fail_run++; return CAM_UDS_UNSURE; }
+    g_f->fail_run = 0;
+    return g_pic_half == g_ia ? 0 : 1;
+}
+static void take(fol_t *F, uint32_t seq, uint32_t h, int pair_ok_build, int build)
+{
+    uint32_t id = idof(buf[h]);
+    int old_ok = F->cap_ok && F->cap_seq + 1u == seq;
+    if (build && pair_ok_build && old_ok && F->vchain >= 2u) {
+        F->pairs++;
+        if (F->cap_id != g_pic_prev || id != g_pic_id) F->wrong++;
+    }
+    memcpy(F->prev2, F->last_words, 64); memcpy(F->last_words, buf[h], 64);
+    F->last_half = h; F->last_seq = seq; F->cap_ok = 1; F->cap_seq = seq; F->cap_id = id;
+}
+/* the cheap read (camcap_cheap); 1 = captured */
+static int cheap(fol_t *F, uint32_t seq, int build)
+{
+    uint32_t gap = seq - F->last_seq;
+    if (gap == 0u || gap > 8u) return 0;
+    int recheck;
+    if (!F->r12b) { if (++F->since_walk >= 60u) return 0; recheck = 0; }
+    else { if (F->tried == seq) return 0; F->tried = seq; recheck = ++F->since_walk >= 60u || F->fail_run < 30u; }
+    uint32_t ib = F->last_half, ia = ib ^ 1u;
+    int a_new = !F->seen_ok[ia] || memcmp(buf[ia], F->seen[ia], 64), b_new = !F->seen_ok[ib] || memcmp(buf[ib], F->seen[ib], 64);
+    memcpy(F->seen[0], buf[0], 64); memcpy(F->seen[1], buf[1], 64); F->seen_ok[0] = F->seen_ok[1] = 1;
+    int ab = !memcmp(buf[0], buf[1], 64);
+    int pr = cam_half_proof(gap, F->vchain > 0u, a_new, b_new, !memcmp(buf[ib], F->last_words, 64), ab);
+    int kind = gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1, how = CAM_HOW_CONTENT, sc;
+    if (F->r12b) {
+        g_f = F; g_ia = ia;
+        pr = cam_capture_decide(pr, gap, F->vchain, a_new, b_new, !memcmp(buf[ia], F->last_words, 64),
+                                !memcmp(buf[ib], F->last_words, 64), ab, recheck, sim_scan, NULL, &kind, &how, &sc);
+        if (recheck && sc != CAM_UDS_NOTRUN) F->since_walk = 0;
+    }
+    if (pr == CAM_HALF_UNPROVEN) return 0;
+    uint32_t h = pr == CAM_HALF_B ? ib : ia;
+    int still = !memcmp(buf[h], F->last_words, 64);
+    if (how != CAM_HOW_SCAN && !still && gap == 1u && !memcmp(buf[h], F->prev2, 64)) return 0;   /* the T-2 bytes */
+    if (kind == CAM_CAP_CHEAP1 || kind == CAM_CAP_CHEAPGAP) cam_chain_step(&F->vchain, gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1);
+    else cam_chain_step(&F->vchain, kind);
+    take(F, seq, h, 1, build);
+    return 1;
+}
+/* camcap_capture at gv_frame_end (allow_walk): cheap, else the walk (found with probability pw, the R10b skip mode) */
+static void frame_end(fol_t *F, uint32_t seq, uint32_t pw)
+{
+    if (cheap(F, seq, 0)) { F->walk_fail = 0; return; }
+    if (F->walk_fail >= 3u && (++F->walk_n % 8u) != 0u) return;
+    int was_recheck = !F->r12b && F->since_walk >= 60u;
+    F->walks++;
+    if (!chance(pw)) {
+        F->walk_fail++; F->cap_ok = 0;
+        if (was_recheck) { F->since_walk = 0; if (cheap(F, seq, 0)) return; }
+        cam_chain_step(&F->vchain, CAM_CAP_MISS);
+        return;
+    }
+    F->walks_ok++; F->walk_fail = 0;
+    cam_chain_step(&F->vchain, (F->vchain && F->last_seq + 1u == seq) ? CAM_CAP_WALK1 : CAM_CAP_WALK);
+    memcpy(F->seen[0], buf[0], 64); memcpy(F->seen[1], buf[1], 64); F->seen_ok[0] = F->seen_ok[1] = 1;
+    F->since_walk = 0;
+    take(F, seq, g_pic_half, 0, 0);
+}
+int main(void)
+{
+    scan_unit();
+    /* per mille: ahead, skip, paused (the same matrix again), no-write picture; walk found; scan right */
+    static const struct { const char *name; uint32_t ahead, skip, paused, nowrite, pw, ps; } M[] = {
+        { "even 30, not ahead", 0, 0, 0, 0, 300, 900 },
+        { "even 30, game ahead every frame (the console case), the scan decides 99 %", 1000, 0, 0, 0, 300, 990 },
+        { "even 30, ahead 60 %", 600, 0, 0, 0, 300, 900 },
+        { "uneven: skips 10 % + ahead 25 % + paused 3 %", 250, 100, 30, 0, 300, 900 },
+        { "the console case, the scan never decides", 1000, 0, 0, 0, 300, 0 },
+        { "uneven, the scan never decides", 250, 100, 30, 0, 300, 0 },
+        { "pictures without a camera write 3 % + ahead 25 % (round 12's residual)", 250, 0, 0, 30, 300, 900 },
+        { "the console case, the scan decides 90 %", 1000, 0, 0, 0, 300, 900 },
+    };
+    for (int mode = 0; mode < 8; mode++) {
+        memset(buf, 0, sizeof(buf));
+        rng = 4242u + (uint32_t)mode;
+        fol_t F[2];
+        memset(F, 0, sizeof(F));
+        F[1].r12b = 1;
+        uint32_t k = 1u; wr(k);
+        g_pic_half = 1u; g_pic_id = 1u;
+        for (int j = 0; j < 2; j++) {   /* the first walk resolved the pair */
+            memcpy(F[j].seen[0], buf[0], 64); memcpy(F[j].seen[1], buf[1], 64); F[j].seen_ok[0] = F[j].seen_ok[1] = 1;
+            F[j].vchain = 1u; take(&F[j], 1u, 1u, 0, 0);
+        }
+        for (uint32_t f = 1; f < NG; f++) {
+            uint32_t seq = f + 1u;
+            if (chance(M[mode].nowrite)) { /* the picture repeats the camera of the last one */ }
+            else if (chance(M[mode].paused)) { k++; memcpy(buf[k & 1u], buf[(k - 1u) & 1u], 64); }
+            else {
+                k++; wr(k);
+                if (chance(M[mode].skip)) { k++; wr(k); }   /* a CPU frame without a picture */
+            }
+            g_pic_prev = g_pic_id; g_pic_half = k & 1u; g_pic_id = idof(buf[k & 1u]);
+            if (chance(M[mode].ahead)) wr(k + 1u);
+            g_ps = M[mode].ps;
+            for (int j = 0; j < 2; j++) {
+                if (cheap(&F[j], seq, 1)) { F[j].walk_fail = 0; continue; }   /* the canvas build (no walk) */
+                frame_end(&F[j], seq, M[mode].pw);
+            }
+        }
+        double s0 = 100.0 * F[0].pairs / (NG - 1), s1 = 100.0 * F[1].pairs / (NG - 1);
+        printf("G mode %d (%s): fee26a0 pairs %.1f %%, %u wrong, walks %u (%.1f %% of frames) | R12b pairs %.1f %%, %u wrong, "
+               "walks %u (%.1f %%), scans %u (%.1f %%)\n", mode, M[mode].name, s0, F[0].wrong, F[0].walks,
+               100.0 * F[0].walks / NG, s1, F[1].wrong, F[1].walks, 100.0 * F[1].walks / NG, F[1].scans, 100.0 * F[1].scans / NG);
+        if (mode != 6) ASSERT(F[1].wrong == 0u);
+        else ASSERT(F[1].wrong * 200u <= F[1].pairs && F[1].wrong < F[0].wrong);   /* only where the scan missed */
+        if (mode == 0 || mode == 1) ASSERT(s1 >= 95.0);
+        if (mode == 1) ASSERT(s0 < 50.0 && F[1].walks * 4u < F[0].walks);   /* the cascade of fee26a0, gone */
+        if (mode == 4 || mode == 5) ASSERT(s1 >= s0 - 2.0);   /* no scan at all: as fee26a0 (the walks' random outcomes differ) */
+        if (mode == 3) ASSERT(s1 >= 80.0);
+        if (mode == 7) ASSERT(s1 >= 75.0);   /* an open frame the scan misses costs its pair and the next one */
+    }
+    return 0;
+}
+"""
+
+
+def part_g():
+    out = T.run_c('camprod_g', T.PRE + G_MAIN)
+    print(out, end='')
+    cc = (SRC / 'camcap.h').read_text(encoding='utf-8')
+    capdef = 'static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok, int allow_walk)\n{'
+    ch = cc[cc.index('static int camcap_cheap(uint32_t seq)'):cc.index(capdef)]
+    assert 'if (CQ.tried_seq == seq) return 0;' in ch, 'R12b: one read per frame'
+    assert 'cam_capture_decide(pr, gap, CQ.vchain, a_new, b_new' in ch and 'camcap_scan_ab, &ia' in ch
+    sc = cc[cc.index('static int camcap_scan(void)'):cc.index('static int camcap_scan_ab(void *u)')]
+    assert 'CQ.scan_fail_run < CAMCAP_SCAN_GIVEUP' in ch and 'CAMCAP_SCAN_US, &o)' in sc and '__atomic_exchange_n(&g_lock' in sc, 'the scan is bounded and under the lock'
+    cf = (SRC / 'camfollow.h').read_text(encoding='utf-8')
+    assert 'ww->kind == 0u && ww->tbl_dw == 0xFFFFu' in cf, 'the scan only for an inline V#'
+    print('G wiring: one cheap read per frame, the decision is cam_capture_decide, the stream scan is bounded and taken '
+          'under g_lock, only for an inline V# binding')
+
+
 def main():
     part_a()
     part_b()
@@ -674,6 +928,7 @@ def main():
     part_d()
     part_e()
     part_f()
+    part_g()
     print('test_camprod: all checks passed')
 
 
