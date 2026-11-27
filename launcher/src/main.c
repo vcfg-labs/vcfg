@@ -3394,6 +3394,7 @@ static void do_update_set_never(App *a, int never)
 {
     a->update_never_check = never ? 1 : 0;
     save_settings(a);
+    upd_write_notice(a);   // the in-game daily check follows the switch at once (upd_notice.ini check=)
     int ru = a->lang != 0;
     snprintf(a->upd_msg, sizeof(a->upd_msg),
              a->update_never_check ? (ru ? "АВТОПРОВЕРКА ОТКЛЮЧЕНА (НИКОГДА)" : "AUTO-CHECK DISABLED (NEVER CHECK)")
