@@ -252,6 +252,7 @@ int main(int argc, char **argv)
        96 frames (our cost from 48 frames on once significant). */
 #define GOV_LONG_F (CV_GOV_LONG * CV_GOV_WIN)
 #define GOV_OFF_F (CV_GOV_OFFW * CV_GOV_WIN)
+#define GOV_SET_F 72u   /* PACEFIX: frames of the 2 s settle after FG comes back (30 fps, rounded up to blocks) */
     /* 1. Embedded F1 CUSA00207 pcnet opening (35.4 ms mean with FG, "plays like slow motion" at 26-29 flips/s): the
        suspicion within one long window (<= 3.5 s), measured; without FG 33.4 ms -> our cost -> LITE from the fresh
        window's first 48 frames */
@@ -263,13 +264,13 @@ int main(int argc, char **argv)
     {
         unsigned nf = sizeof(f1_pcnet_open) / sizeof(f1_pcnet_open[0]);
         for (unsigned i = 0; cv_gov_tier != CV_GOV_LITE; i++) {
-            ASSERT(i < GOV_LONG_F + GOV_OFF_F + GOV_LONG_F);
+            ASSERT(i < GOV_LONG_F + GOV_OFF_F + GOV_SET_F + GOV_LONG_F);
             run_one(cv_gov_tier == CV_GOV_OFF ? 33367u : f1_pcnet_open[i % nf], 5500u, 5u, 0.f);
             if (cv_gov_meas && !meas_us) meas_us = sim_now - t0;
         }
     }
     down_us = sim_now - t0;
-    ASSERT(meas_us > 0 && meas_us <= 3500000ull && down_us <= meas_us + 2u * GOV_OFF_F * 36000ull);
+    ASSERT(meas_us > 0 && meas_us <= 3500000ull && down_us <= meas_us + 2u * GOV_OFF_F * 36000ull + 2000000ull + 24u * 36000ull);
     ASSERT(seen("our cost (one tier down") && cv_gov_trial == 2u);
     ASSERT(run_one(33367u, 2800u, 5u, 0.f) > 0u && cv_pend_order == cv_mv_order);
 
@@ -370,7 +371,7 @@ int main(int argc, char **argv)
     {
         int i = 0;
         while (cv_gov_tier != CV_GOV_LITE) {
-            ASSERT(++i <= GOV_LONG_F + GOV_OFF_F + GOV_LONG_F);
+            ASSERT(++i <= GOV_LONG_F + GOV_OFF_F + GOV_SET_F + GOV_LONG_F);
             run_one(cv_gov_tier == CV_GOV_OFF ? 33367u : i % 3 == 2 ? 50050u : 33367u, 5600u, 10u, 0.f);
         }
     }
@@ -398,9 +399,12 @@ int main(int argc, char **argv)
     log_clear();
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
-    { int k = 0; while (!cv_gov_bound) { ASSERT(++k <= 3 * GOV_LONG_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_probing == 1u && cv_gov_bound == 1u && gs_meas == 1u &&
-           seen("the game's own load (probe one tier up)"));
+    { int k = 0; while (!cv_gov_bound) { ASSERT(++k <= 3 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    /* RELREVIEW2 S2: the probe waits the normal pause (15 s) after the verdict (was: at once) */
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 1u && gs_meas == 1u &&
+           seen("the game's own load (probe one tier up after the pause)"));
+    { int k = 0; while (!cv_gov_probing) { ASSERT(++k <= 20 * 30); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_LITE);
     { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
     ASSERT(cv_gov_tier == CV_GOV_LITE && seen("kept"));
     { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
@@ -443,7 +447,7 @@ int main(int argc, char **argv)
     arm_std_mv();
     gov_cost(45000u, 45000u, 45000u, 36000u);
     gs_clear();
-    { int k = 0; while (cv_gov_bound != 2u) { ASSERT(++k <= 4 * GOV_LONG_F); run_cost(); } }
+    { int k = 0; while (cv_gov_bound != 2u) { ASSERT(++k <= 4 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && gs_meas == 1u && seen("staying on the cheapest tier"));
 
     /* 11. review: the game's own rate changes while the window without generation is collected (a 60 fps scene):
@@ -493,7 +497,7 @@ int main(int argc, char **argv)
     arm_std_mv();
     gov_cost(42000u, 38000u, 33367u, 33367u);
     gs_clear();
-    while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(gs_frames < GOV_LONG_F + GOV_OFF_F + 3u * GOV_OFF_F); run_cost(); }
+    while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(gs_frames < GOV_LONG_F + GOV_OFF_F + GOV_SET_F + 3u * GOV_OFF_F); run_cost(); }
     printf("gov 14: our cost on FULL and LITE: first reaction at frame %llu, LITE %llu and CHEAP %llu frames after it "
            "(%llu frames without FG)\n", gs_trig, gs_lite_at - gs_trig, gs_cheap_at - gs_trig, gs_off);
     ASSERT(!gs_lite_unmeasured && gs_meas == 1u && gs_off == GOV_OFF_F);
@@ -543,7 +547,7 @@ int main(int argc, char **argv)
         printf("gov 15b: our cost -> CHEAP, then the game late by itself 600 s: FULL after %.1f s, tier %u at the end, %llu "
                "windows without FG\n", (double)full_at / 1e6, cv_gov_tier, gs_meas);
         ASSERT(full_at && full_at <= 120000000ull && cv_gov_tier == CV_GOV_FULL && gs_meas <= 6u);
-        ASSERT(seen("the game's own load (probe one tier up)") && seen("probe tier 1 -> 0"));
+        ASSERT(seen("the game's own load (probe one tier up after the pause)") && seen("probe tier 1 -> 0"));
     }
     /* 15c. RR2: the block counter must not freeze the long window in a long session (it saturated at 0xffff, ~14.5 h
        at 30 fps, and the ring then kept 3 stale blocks): 35.5 ms frames (2.1 ms over, felt only with all 4 blocks) are
@@ -558,6 +562,58 @@ int main(int argc, char **argv)
     for (int i = 0; i < 24; i++) run_cost();
     ASSERT(cv_gov_nblk > 0xffffu && !gs_meas);
     { int k = 0; while (!gs_meas) { ASSERT(++k <= 3 * GOV_LONG_F); run_cost(); } }
+
+    /* 15d. PACEFIX (console 2026-11-27 CUSA08519, auto-20261127-171439 probe.log:1995-2080): the with-FG window before
+       is 37.3 ms with the game waiting by itself (pacer hold 0), the window without FG 32.8 ms; FG comes back, the
+       first ~2 s are a re-lock (45 ms), then the pacer holds the game 24 ms per frame and the period is 37.4 ms. The
+       stretch is a pacing cost: logged, no step (was: "our cost", tier 0 -> 1 -> 2, 29.0 fps on every tier).
+       15e. the same with a real GPU cost (the pacer holds nothing): the step comes as before.
+       15f. the 2 s after FG comes back are not judged: a 45 ms re-lock there, then on time -> no step */
+    for (int c = 0; c < 3; c++) {
+        canvas_forget_pool();
+        arm_std_mv();
+        log_clear();
+        uint32_t hold_after = c == 0 ? 24000u : 0u, dt_after = c == 2 ? 33367u : 37400u;
+        __atomic_store_n(&cv_gov_hold_now, 0u, __ATOMIC_RELAXED);
+        { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 2 * GOV_LONG_F); run_one(37300u, 6000u, 10u, 0.f); } }
+        { int k = 0; while (cv_gov_meas) { ASSERT(++k <= GOV_OFF_F); run_one(32800u, 0u, 10u, 0.f); } }
+        ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
+        uint64_t t_back = sim_now;
+        while (sim_now - t_back < 1900000ull) {
+            __atomic_store_n(&cv_gov_hold_now, 0u, __ATOMIC_RELAXED);
+            run_one(45000u, 6000u, 10u, 0.f);
+        }
+        { int k = 0; while (cv_gov_trial == 3u) {
+            ASSERT(++k <= 2 * GOV_LONG_F);
+            __atomic_store_n(&cv_gov_hold_now, hold_after, __ATOMIC_RELAXED);
+            run_one(dt_after, 6000u, 10u, 0.f);
+        } }
+        __atomic_store_n(&cv_gov_hold_now, 0u, __ATOMIC_RELAXED);
+        printf("gov 15%c: tier %u bound %u%s\n", 'd' + c, cv_gov_tier, cv_gov_bound,
+               seen("pacing cost") ? " (pacing cost logged)" : "");
+        if (c == 0) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("pacing cost, not GPU"));
+        if (c == 1) ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u && !seen("pacing cost"));
+        if (c == 2) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("the game's own load (no step)"));
+    }
+
+    /* 15g. RELREVIEW2 S2 (relreview2/test_rr2_gov.py): a game late by itself at 40 ms with a borderline FG cost (FULL
+       +1.5 ms, LITE +0.9, CHEAP +0.3; case 1: FULL +1.5, LITE free). The probe up right after a "game's own load"
+       verdict made LITE -> FULL -> LITE every ~43 s (42 tier changes, 14 windows without FG in 600 s; 0ba25cf: 11 and
+       5). Now the probe waits its pause and a kept probe that is measured as our cost later counts as failed:
+       bounded as on 0ba25cf */
+    {
+        static const uint32_t cs[2][4] = { {41500u, 40900u, 40300u, 40000u}, {41500u, 40000u, 40000u, 40000u} };
+        for (int c = 0; c < 2; c++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            gov_cost(cs[c][0], cs[c][1], cs[c][2], cs[c][3]);
+            gs_clear();
+            run_cost_for(600000000ull);
+            printf("gov 15g case %d: 600 s: %llu tier changes, %llu windows without FG, final tier %u\n", c,
+                   gs_changes, gs_meas, cv_gov_tier);
+            ASSERT(gs_changes <= 12u && gs_meas <= 5u);
+        }
+    }
 
     /* 16. Before the timestamp calibration (cv_rate 0) the GPU time is an estimate: a late window is answered by a
        measurement, never by a step taken on the estimate */
