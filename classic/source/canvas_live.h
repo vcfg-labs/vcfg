@@ -572,6 +572,16 @@ static uint32_t cv_gov_dt[CV_GOV_WIN], cv_gov_gpu[CV_GOV_WIN], cv_gov_slack[CV_G
 /* bound: the verdict of the last measurement: 1 the game's own load, 2 our cost on the cheapest tier there is */
 static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_gov_bound;
 static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_busy, cv_gov_pend_cold;
+/* RELREVIEW2 S2: the tier a probe up raised to and kept (4: none). A measurement that later finds our cost on that very
+   tier makes it a failed probe after all: the probe pause doubles (a game late by itself with a borderline cost went
+   LITE -> FULL -> LITE every ~43 s: 42 tier changes and 14 windows without FG in 600 s) */
+static uint32_t cv_gov_kept_up = 4u;
+/* RELREVIEW2 S2: the cheapest tier last measured as our cost (4: none) and the game's own excess without FG then. While
+   the game's own lateness is the same (within the felt margin), the "game's own load" probe up does not go to that
+   tier or above: the verdict that it costs the player is still valid. A changed lateness (the load moved to the game:
+   review S2 of RELREVIEW_1127) lifts it */
+static uint32_t cv_gov_ceil = 4u;
+static int32_t cv_gov_ceil_off;
 static uint32_t cv_gov_meas, cv_gov_meas_backoff, cv_gov_meas_tier;
 /* trial 2: a cheaper tier judged after our cost on trial_from; 3: the measured tier's own fresh window; a probe up is
    cv_gov_probing (trial_from = the tier below) */
@@ -629,7 +639,7 @@ static void cv_gov_clear_win(void)
 static void cv_gov_reset(void)
 {
     cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = 0u;
-    cv_gov_backoff = cv_gov_probing = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull;
+    cv_gov_backoff = cv_gov_probing = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull; cv_gov_kept_up = 4u; cv_gov_ceil = 4u; cv_gov_ceil_off = 0;
     cv_gov_meas = cv_gov_meas_backoff = cv_gov_meas_tier = 0u; cv_gov_meas_t = 0ull;
     cv_gov_trial = cv_gov_trial_from = 0u;
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = 0;
@@ -838,8 +848,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int back = ex >= felt && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v);
         if (!back && nb < CV_GOV_LONG) return;
         cv_gov_probing = 0u;
-        if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; }
-        else if (cv_gov_backoff) cv_gov_backoff--;
+        if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u; }
+        else { if (cv_gov_backoff) cv_gov_backoff--; cv_gov_kept_up = up; }
         cv_gov_down_t = now; cv_gov_clear_win();
         if (back && cv_gov_tier == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
         lg("CANVAS: budget governor: probe of tier %u: %u.%u fps (%u of %u shown twice, gpu %u us%s) against %u.%u fps on "
@@ -874,6 +884,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                cv_gov_tier);
             return;
         }
+        if (ours && kind == 3u && t == cv_gov_kept_up) {   /* the kept probe was our cost after all: it failed late */
+            cv_gov_backoff = cv_gov_backoff + 2u > 4u ? 4u : cv_gov_backoff + 2u;
+            cv_gov_kept_up = 4u;
+        }
+        if (ours) { cv_gov_ceil = t; cv_gov_ceil_off = cv_gov_off_ex; }
         if (ours && next != t) {
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_meas_backoff = 0u;
             if (next != CV_GOV_OFF) { cv_gov_trial = 2u; cv_gov_trial_from = t; }
@@ -882,20 +897,18 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_bound = ours ? 2u : 1u; cv_gov_verdict = ex;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
             /* the game's own load on a cheaper tier: the dearer tier costs the player nothing more while the game is
-               late by itself - it goes on probe at once, judged against this window by the same harm rule (review S2:
-               a tier stepped down for our cost stayed on CHEAP for as long as the game was late) */
-            if (!ours && cv_gov_dearer(t) != t) {
-                cv_gov_tier = cv_gov_dearer(t); cv_gov_probing = 1u; cv_gov_trial_from = t;
-                cv_gov_base = ex; cv_gov_base_v = vm; cv_gov_down_t = now;
-            }
+               late by itself - the normal probe up runs while this verdict holds (review S2: a tier stepped down for
+               our cost stayed on CHEAP for as long as the game was late), after the normal probe pause from now
+               (RELREVIEW2 S2: a probe at once oscillated on a borderline cost) */
+            cv_gov_down_t = now;
         } else cv_gov_bound = 0u;   /* the cheaper tier fits: the one above it was our cost */
         cv_gov_clear_win();
         lg("CANVAS: budget governor: %s tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without FG: FG costs "
            "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
            fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u,
            cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u, harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-           !ours ? (kind != 3u ? "fits" : cv_gov_probing ? "the game's own load (probe one tier up)"
-                    : "the game's own load (no step)") :
+           !ours ? (kind != 3u ? "fits" : cv_gov_dearer(t) != t
+                    ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
            cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
            cv_gov_tier == CV_GOV_OFF ? "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
         return;
@@ -932,7 +945,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_meas_backoff--; cv_gov_susp_t = now;
     }
     /* on a cheaper tier on time, or late by itself (measured): a probe up */
-    if ((ex < felt / 2 || cv_gov_bound == 1u) && cv_gov_dearer(cv_gov_tier) != cv_gov_tier) {
+    uint32_t up_t = cv_gov_dearer(cv_gov_tier);
+    int own_up = cv_gov_bound == 1u &&
+                 !(cv_gov_ceil < 4u && up_t <= cv_gov_ceil &&
+                   cv_gov_off_ex - cv_gov_ceil_off < felt && cv_gov_ceil_off - cv_gov_off_ex < felt);
+    if ((ex < felt / 2 || own_up) && up_t != cv_gov_tier) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
         uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;
         if (now >= cv_gov_ok_t && now - cv_gov_ok_t >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {

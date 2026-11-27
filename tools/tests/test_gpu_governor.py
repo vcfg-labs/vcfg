@@ -400,8 +400,11 @@ int main(int argc, char **argv)
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
     { int k = 0; while (!cv_gov_bound) { ASSERT(++k <= 3 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_probing == 1u && cv_gov_bound == 1u && gs_meas == 1u &&
-           seen("the game's own load (probe one tier up)"));
+    /* RELREVIEW2 S2: the probe waits the normal pause (15 s) after the verdict (was: at once) */
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 1u && gs_meas == 1u &&
+           seen("the game's own load (probe one tier up after the pause)"));
+    { int k = 0; while (!cv_gov_probing) { ASSERT(++k <= 20 * 30); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_LITE);
     { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
     ASSERT(cv_gov_tier == CV_GOV_LITE && seen("kept"));
     { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
@@ -544,7 +547,7 @@ int main(int argc, char **argv)
         printf("gov 15b: our cost -> CHEAP, then the game late by itself 600 s: FULL after %.1f s, tier %u at the end, %llu "
                "windows without FG\n", (double)full_at / 1e6, cv_gov_tier, gs_meas);
         ASSERT(full_at && full_at <= 120000000ull && cv_gov_tier == CV_GOV_FULL && gs_meas <= 6u);
-        ASSERT(seen("the game's own load (probe one tier up)") && seen("probe tier 1 -> 0"));
+        ASSERT(seen("the game's own load (probe one tier up after the pause)") && seen("probe tier 1 -> 0"));
     }
     /* 15c. RR2: the block counter must not freeze the long window in a long session (it saturated at 0xffff, ~14.5 h
        at 30 fps, and the ring then kept 3 stale blocks): 35.5 ms frames (2.1 ms over, felt only with all 4 blocks) are
@@ -591,6 +594,25 @@ int main(int argc, char **argv)
         if (c == 0) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("pacing cost, not GPU"));
         if (c == 1) ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u && !seen("pacing cost"));
         if (c == 2) ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("the game's own load (no step)"));
+    }
+
+    /* 15g. RELREVIEW2 S2 (relreview2/test_rr2_gov.py): a game late by itself at 40 ms with a borderline FG cost (FULL
+       +1.5 ms, LITE +0.9, CHEAP +0.3; case 1: FULL +1.5, LITE free). The probe up right after a "game's own load"
+       verdict made LITE -> FULL -> LITE every ~43 s (42 tier changes, 14 windows without FG in 600 s; 0ba25cf: 11 and
+       5). Now the probe waits its pause and a kept probe that is measured as our cost later counts as failed:
+       bounded as on 0ba25cf */
+    {
+        static const uint32_t cs[2][4] = { {41500u, 40900u, 40300u, 40000u}, {41500u, 40000u, 40000u, 40000u} };
+        for (int c = 0; c < 2; c++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            gov_cost(cs[c][0], cs[c][1], cs[c][2], cs[c][3]);
+            gs_clear();
+            run_cost_for(600000000ull);
+            printf("gov 15g case %d: 600 s: %llu tier changes, %llu windows without FG, final tier %u\n", c,
+                   gs_changes, gs_meas, cv_gov_tier);
+            ASSERT(gs_changes <= 12u && gs_meas <= 5u);
+        }
     }
 
     /* 16. Before the timestamp calibration (cv_rate 0) the GPU time is an estimate: a late window is answered by a
