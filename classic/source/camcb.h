@@ -382,5 +382,16 @@ int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t bas
 // R11b (rule 2): the follow's chain of verified captures: a walk that resolved the binding starts it (1), a cheap read of
 // the next frame continues it, a cheap read across a gap (a parity guess) or a miss breaks it (0). A pair may vote or be
 // consumed only when this capture and the one before are in the chain (returns 1: chain >= 2).
-enum { CAM_CAP_WALK = 0, CAM_CAP_CHEAP1 = 1, CAM_CAP_CHEAPGAP = 2, CAM_CAP_MISS = 3 };
+// R12: CAM_CAP_WALK1 = a walk-proven capture right after a proven one (the chain continues; R11b restarted it)
+enum { CAM_CAP_WALK = 0, CAM_CAP_CHEAP1 = 1, CAM_CAP_CHEAPGAP = 2, CAM_CAP_MISS = 3, CAM_CAP_WALK1 = 4 };
 int cam_chain_step(uint32_t *chain, int capture);
+// R12: which half of a double-buffered camera CB holds the matrix of THIS frame, proven by content from a proven anchor.
+// The capture runs at the frame's submit; the half read for the last frame (B, its content = the anchor) and the other
+// half (A) are both read now and compared with what was seen of each at the last capture. Only "A changed and B still
+// holds the anchor" proves A = this frame's matrix (the game wrote exactly one new matrix since, into the other half).
+// "Both changed" is either a game already writing the next frame (A right) or a CPU frame that never reached a picture
+// (B right: the parity broke) - not decidable by content; "A unchanged, B changed" is a game ahead (A right) or a stale
+// parity after a break (B right) - not decidable either. Those, a gap and a missing anchor are UNPROVEN: the frame gets
+// no camera pair (a walk of the frame's own command buffers proves the binding instead).
+enum { CAM_HALF_UNPROVEN = 0, CAM_HALF_A = 1, CAM_HALF_STILL = 2 };
+int cam_half_proof(uint32_t gap, int anchored, int a_new, int b_new, int b_is_anchor, int ab_same);

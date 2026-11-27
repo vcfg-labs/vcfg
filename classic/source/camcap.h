@@ -320,6 +320,9 @@ static struct {
     uint32_t ambig, nowalk;          // R11: (unused since R11b), build captures without a walk
     uint32_t vchain;                 // R11b: consecutive verified captures (a walk, then gap-1 cheap reads); 0 after a gap
     uint32_t unverified;             // R11b: captures that were not verified (a gap read): no pair from them
+    uint32_t seenw[2][16];           // R12: what the last capture saw in each half (va[0], va[1])
+    int      seen[2];
+    uint32_t proven, unproven, bothnew, stalehalf, buildwalks;   // R12: cheap proofs / refusals by kind, walks in the build
 } CQ;
 // R10b: walks in a row that found nothing; from CAMCAP_WALK_FAILS on, only every CAMCAP_WALK_EVERY-th capture walks and
 // with CAMCAP_WALK_BIG_US (console 043404: a binding the 2 ms walk never reached was walked on every frame for 90 s)
@@ -348,11 +351,25 @@ static int camcap_cheap(uint32_t seq)
     uint32_t gap = seq - CQ.last_seq;
     if (CQ.alt_seen < 2u || !CQ.va[0] || !CQ.va[1] || !CQ.last_seq || gap == 0u || gap > CAMCAP_GAP_MAX ||
         ++CQ.since_walk >= 60u) return 0;
-    uint64_t va = (gap & 1u) ? (CQ.last == CQ.va[0] ? CQ.va[1] : CQ.va[0]) : CQ.last;
-    uint64_t a = va + (uint64_t)CF.last_od * 4ull;
-    if ((CF.last_layout & CAM_LAYOUT_SPLIT) || !mem_ok((uintptr_t)a, 64u, CF_CPU_NEED)) { CQ.misses++; return 0; }
-    uint32_t w[16];
+    // R12: no parity guess. Both halves are read; the one not read last (A) counts only when the content proof holds
+    int ib = CQ.last == CQ.va[0] ? 0 : 1, ia = ib ^ 1;
+    uint64_t va = CQ.va[ia];
+    uint64_t a = va + (uint64_t)CF.last_od * 4ull, b = CQ.va[ib] + (uint64_t)CF.last_od * 4ull;
+    if ((CF.last_layout & CAM_LAYOUT_SPLIT) || !mem_ok((uintptr_t)a, 64u, CF_CPU_NEED) || !mem_ok((uintptr_t)b, 64u, CF_CPU_NEED)) {
+        CQ.misses++; return 0;
+    }
+    uint32_t w[16], wb[16];
     memcpy(w, (const void *)(uintptr_t)a, 64u);
+    memcpy(wb, (const void *)(uintptr_t)b, 64u);
+    int a_new = !CQ.seen[ia] || memcmp(w, CQ.seenw[ia], 64u) != 0, b_new = !CQ.seen[ib] || memcmp(wb, CQ.seenw[ib], 64u) != 0;
+    memcpy(CQ.seenw[ia], w, 64u); memcpy(CQ.seenw[ib], wb, 64u); CQ.seen[ia] = CQ.seen[ib] = 1;
+    int pr = cam_half_proof(gap, CQ.vchain > 0u, a_new, b_new, !memcmp(wb, CF.last_words, 64u), !memcmp(w, wb, 64u));
+    if (pr == CAM_HALF_UNPROVEN) {
+        CQ.unproven++;
+        if (a_new && b_new) CQ.bothnew++; else if (!a_new && b_new) CQ.stalehalf++;
+        return 0;   // the caller walks (in the build too when the chain can continue) or the frame has no pair
+    }
+    CQ.proven++;
     cam_vp_t v;
     if (!cam_extract_vp_at(w, 16u, 0u, CF.last_layout, &v) || v.zmode != CF.vp.zmode || v.cam_rel ||
         v.fx < 0.98 * CF.vp.fx || v.fx > 1.02 * CF.vp.fx) { CQ.misses++; return 0; }
@@ -367,8 +384,7 @@ static int camcap_cheap(uint32_t seq)
     CF.vp = v; CF.seq = seq; CF.ok = 1; CF.frames++; CF.used++;
     CQ.last = va;
     CQ.hits++;
-    if (gap > 1u) { CQ.gaps++; CQ.unverified++; }   // R11b: a gap read is a guess by parity: not verified
-    (void)cam_chain_step(&CQ.vchain, gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1);
+    (void)cam_chain_step(&CQ.vchain, gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1);   // R12: proven reads only (gap is 1 here)
     CQ.last_seq = seq;
     return 1;
 }
@@ -383,6 +399,8 @@ static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok, int al
     if (prev_out) *prev_out = old;
     if (prev_ok) *prev_ok = old_ok;
     if (camcap_cheap(seq)) { g_cc_walk_fail = 0; return 1; }
+    // R12: an unproven cheap read gives the build no pair (still no walk inside the canvas build, R11); gv_frame_end of
+    // the same frame walks the frame's own binding, which proves this frame's matrix and continues the chain for the next
     if (!allow_walk) { CQ.nowalk++; return 0; }   // R11: never a walk inside the canvas build (gv_frame_end walks)
     // R10b: after repeated empty walks only every CAMCAP_WALK_EVERY-th capture walks (with the big budget)
     if (g_cc_walk_fail >= CAMCAP_WALK_FAILS && (++g_cc_walk_n % CAMCAP_WALK_EVERY) != 0u) { CQ.skipped++; return 0; }
@@ -404,8 +422,14 @@ static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok, int al
         return 0;
     }
     g_cc_walk_fail = 0;
+    // R12: a walk resolved the binding of this frame: proven; it continues the chain when the last frame was proven
+    (void)cam_chain_step(&CQ.vchain, (CQ.vchain && CQ.last_seq + 1u == seq) ? CAM_CAP_WALK1 : CAM_CAP_WALK);
     CQ.last_seq = seq;
-    (void)cam_chain_step(&CQ.vchain, CAM_CAP_WALK);   // R11b: a walk resolved the binding on this frame: verified
+    if (CQ.va[0] && CQ.va[1] && !(CF.last_layout & CAM_LAYOUT_SPLIT))   // what each half holds now (the next proof's base)
+        for (int k = 0; k < 2; k++) {
+            uint64_t ak = CQ.va[k] + (uint64_t)CF.last_od * 4ull;
+            if (mem_ok((uintptr_t)ak, 64u, CF_CPU_NEED)) { memcpy(CQ.seenw[k], (const void *)(uintptr_t)ak, 64u); CQ.seen[k] = 1; }
+        }
     CQ.walks++; CQ.since_walk = 0;
     memcpy(CQ.prev2, okb, 64u); CQ.have_prev2 = 1;
     camcap_cheap_learn(CF.last_va);
@@ -741,15 +765,15 @@ static void camprod_io_line(void)
     else snprintf(st, sizeof(st), "searching %u/%u (motion change %.1f px, drops %u)", CT.ts.run,
                   CT.ts.k_need ? CT.ts.k_need : CAM_TS_K, (double)CT.ts.dmot, CT.ts.drops);
     const cam_pv_t *v = &CT.last;
-    char t[600];
+    char t[900];
     snprintf(t, sizeof(t), "CAMPROD %s | cand #%d %010llx +%u dw fx %.3f (fails %u/%u, switches %u, %u candidates) | follow frames %u "
-             "used %u walks %u (timeouts %u, skipped %u, empty in a row %u) cheap %u (gaps %u, unverified pairs %u, build no-walk "
-             "%u) miss %u | votes pass %u fail %u "
+             "used %u walks %u (timeouts %u, skipped %u, empty in a row %u, in the build %u) cheap %u proven %u unproven %u "
+             "(both new %u, stale half %u; gaps %u, unverified pairs %u, build no-walk %u) miss %u | votes pass %u fail %u "
              "still %u none %u (blocks %u, reach %u, ambiguous %u, weak %u; dropped busy %u old %u) | last moving pair: %s cam med %.2f px in2 "
              "%.0f %% intol %.0f %% (tol %.2f; zero %.2f px, trans %.2f px) blocks %u | watchdog %u of last %u failed",
              st, CT.have ? CT.ci : -1, (unsigned long long)CT.base, CT.off_dw, (double)CT.fx, CT.ts.cand_fail, CAM_TS_M,
-             CT.ts.switches, CT.ncand_seen, CF.frames, CF.used, CF.walks, CF.timeouts, CQ.skipped, g_cc_walk_fail, CQ.hits,
-             CQ.gaps, CT.unverified_pairs, CQ.nowalk, CQ.misses, CT.ts.pass, CT.ts.fail, CT.ts.still, CT.ts.none, CT.none_blocks, CT.none_reach,
+             CT.ts.switches, CT.ncand_seen, CF.frames, CF.used, CF.walks, CF.timeouts, CQ.skipped, g_cc_walk_fail, CQ.buildwalks,
+             CQ.hits, CQ.proven, CQ.unproven, CQ.bothnew, CQ.stalehalf, CQ.gaps, CT.unverified_pairs, CQ.nowalk, CQ.misses, CT.ts.pass, CT.ts.fail, CT.ts.still, CT.ts.none, CT.none_blocks, CT.none_reach,
              CT.none_ambig, CT.none_weak, CT.busy_drops, CT.gen_drops, !CT.have_last ? "none" : v->vote == CAM_VOTE_PASS ? "pass" : "fail",
              (double)v->cam_med, 100.0 * v->in2, 100.0 * v->intol, (double)v->tol, (double)v->zero_med, (double)v->trans_med,
              v->n, (unsigned)__builtin_popcount(CT.ts.wd.hist), CT.ts.wd.n);

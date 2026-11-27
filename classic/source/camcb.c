@@ -1730,7 +1730,16 @@ void cam_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote)
 int cam_chain_step(uint32_t *chain, int capture)
 {
     if (capture == CAM_CAP_WALK) *chain = 1u;
+    else if (capture == CAM_CAP_WALK1) *chain = *chain ? *chain + 1u : 1u;   // R12: a proven capture continues the chain
     else if (capture == CAM_CAP_CHEAP1) { if (*chain) (*chain)++; }
     else *chain = 0u;
     return *chain >= 2u;
+}
+
+int cam_half_proof(uint32_t gap, int anchored, int a_new, int b_new, int b_is_anchor, int ab_same)
+{
+    if (gap != 1u || !anchored) return CAM_HALF_UNPROVEN;
+    if (a_new && !b_new && b_is_anchor) return CAM_HALF_A;
+    if (!a_new && !b_new && ab_same) return CAM_HALF_STILL;   // nothing written, both halves the same matrix: still
+    return CAM_HALF_UNPROVEN;
 }

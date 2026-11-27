@@ -549,12 +549,131 @@ def part_e():
     print('   ' + ' | '.join('%s %#x..%#x m%d' % r for r in rows))
 
 
+F_MAIN = r"""
+#include <string.h>
+#include "camcb.c"
+/* R12: uneven game frame times against the follow's pairing. The game writes the camera of CPU frame k into half k % 2 of
+   a double buffer (64 B, unique content per k); a CPU frame may never reach a picture (a skip), the next CPU frame may
+   already be written when we capture (the game ahead), a picture may repeat without a new write. We capture at each
+   presented frame's submit (one capture per picture = the follow's seq). The tier pairs consecutive pictures, so the
+   right camera pair of picture i is (M of picture i-1, M of picture i).
+   - a5af44c: the parity half (the one not read last) - R11b's rule - with its 'not the T-2 bytes' check.
+   - R12: camcb.c cam_half_proof on both halves + cam_chain_step; an unproven frame walks the frame's own binding (the
+     oracle: the half the presented frame used) when the chain can continue, else it has no pair.
+   Counted: pairs handed out, wrong pairs (not the two pictures' matrices). */
+#define NF 4000
+static uint32_t buf[2][16];
+static uint32_t rng = 12345u;
+static uint32_t rnd(void) { rng = rng * 1664525u + 1013904223u; return rng >> 8; }
+static void write_cpu(uint32_t k) { for (int i = 0; i < 16; i++) buf[k & 1u][i] = k * 16u + (uint32_t)i + 1u; }
+static uint32_t id_of(const uint32_t *w) { return (w[0] - 1u) / 16u; }
+int main(void)
+{
+    for (int mode = 0; mode < 5; mode++) {   /* 0 even, 1 skips 10 %, 2 ahead 25 %, 3 skips + ahead + paused camera, 4 + repeats without a write */
+        memset(buf, 0, sizeof(buf));
+        rng = 777u + (uint32_t)mode;
+        uint32_t k = 1u; write_cpu(k);
+        /* a5af44c state */
+        uint32_t o_last_half = 0, o_last_id = 0, o_prev2 = 0; int o_ok = 0;
+        uint32_t o_pairs = 0, o_wrong = 0;
+        /* R12 state */
+        uint32_t seen[2][16]; int seen_ok[2] = {0, 0};
+        uint32_t n_last_half = 0, n_last_words[16], n_chain = 0, n_last_id = 0;
+        uint32_t n_pairs = 0, n_wrong = 0, n_walks = 0;
+        uint32_t pic_prev = 0, pic = 0;
+        memset(n_last_words, 0, sizeof(n_last_words));
+        for (uint32_t f = 0; f < NF; f++) {
+            /* the game: the next picture's CPU frame(s) */
+            int repeat = mode >= 3 && (rnd() % 100u) < 3u;
+            if (repeat && mode == 3) {   /* a paused camera: the game writes the same matrix again into the next half */
+                k++;
+                for (int i = 0; i < 16; i++) buf[k & 1u][i] = buf[(k - 1u) & 1u][i];
+            } else if (!repeat) {
+                k++; write_cpu(k);
+                if ((mode == 1 || mode == 3) && (rnd() % 100u) < 10u) { k++; write_cpu(k); }   /* a frame without a picture */
+            }
+            uint32_t pic_id = id_of(buf[k & 1u]), pic_half = k & 1u;                         /* the picture uses M_k */
+            int ahead = mode >= 2 && (rnd() % 100u) < 25u;
+            if (ahead) write_cpu(k + 1u);                                                    /* next CPU frame already */
+            pic_prev = pic; pic = pic_id;
+            /* a5af44c: parity half, refuses only the bytes of two captures ago */
+            {
+                uint32_t h = f == 0 ? pic_half : (o_last_half ^ 1u);
+                uint32_t id = id_of(buf[h]);
+                if (f == 0 || id != o_prev2) {
+                    if (o_ok && f > 0) { o_pairs++; if (o_last_id != pic_prev || id != pic) o_wrong++; }
+                    o_prev2 = o_last_id; o_last_id = id; o_last_half = h; o_ok = 1;
+                } else o_ok = 0;
+            }
+            /* R12 */
+            {
+                uint32_t ia = n_last_half ^ 1u, ib = n_last_half;
+                int a_new = !seen_ok[ia] || memcmp(buf[ia], seen[ia], 64), b_new = !seen_ok[ib] || memcmp(buf[ib], seen[ib], 64);
+                int pr = cam_half_proof(f == 0 ? 2u : 1u, n_chain > 0u, a_new, b_new, !memcmp(buf[ib], n_last_words, 64),
+                                        !memcmp(buf[ia], buf[ib], 64));
+                memcpy(seen[0], buf[0], 64); memcpy(seen[1], buf[1], 64); seen_ok[0] = seen_ok[1] = 1;
+                uint32_t id = 0; int got = 0;
+                if (pr != CAM_HALF_UNPROVEN) {
+                    id = id_of(buf[ia]); n_last_half = ia; got = 1;
+                    cam_chain_step(&n_chain, CAM_CAP_CHEAP1);
+                } else {   /* no pair in the build; gv_frame_end walks the frame's own binding (proven, re-anchors) */
+                    n_walks++;
+                    id = id_of(buf[pic_half]); n_last_half = pic_half; got = 2;
+                    cam_chain_step(&n_chain, n_chain ? CAM_CAP_WALK1 : CAM_CAP_WALK);
+                }
+                if (got) {
+                    if (got == 1 && n_chain >= 2u && f > 0) { n_pairs++; if (n_last_id != pic_prev || id != pic) n_wrong++; }
+                    memcpy(n_last_words, buf[n_last_half], 64);
+                    n_last_id = id;
+                }
+            }
+        }
+        printf("F mode %d (%s): a5af44c %u pairs, %u WRONG | R12 %u pairs, %u wrong, %u walks (%.1f %% of frames), %u frames "
+               "without a pair\n", mode, mode == 0 ? "even" : mode == 1 ? "skipped CPU frames 10 %" : mode == 2 ? "game ahead 25 %" :
+               mode == 3 ? "skips + ahead + paused camera" : "+ pictures without a camera write, 3 %", o_pairs, o_wrong, n_pairs,
+               n_wrong, n_walks, 100.0 * n_walks / NF, NF - n_pairs);
+        if (mode < 4) ASSERT(n_wrong == 0u);                  /* R12: never a wrong pair */
+        else ASSERT(n_wrong * 50u <= n_pairs && n_wrong < o_wrong);   /* the residual (report): a picture whose camera was never
+                                                                 written AND the next one already written: one pair each */
+        if (mode == 1 || mode == 3) ASSERT(o_wrong > 0u);     /* the case: a5af44c pairs the wrong matrices after a skip */
+        if (mode == 0) ASSERT(o_wrong == 0u && n_walks <= 2u);
+    }
+    /* the proof table itself */
+    ASSERT(cam_half_proof(1u, 1, 1, 0, 1, 0) == CAM_HALF_A);
+    ASSERT(cam_half_proof(1u, 1, 1, 1, 0, 0) == CAM_HALF_UNPROVEN);   /* both new: ahead or a skip */
+    ASSERT(cam_half_proof(1u, 1, 0, 1, 0, 0) == CAM_HALF_UNPROVEN);   /* the half read last changed: ahead or stale */
+    ASSERT(cam_half_proof(1u, 1, 0, 0, 1, 1) == CAM_HALF_STILL);
+    ASSERT(cam_half_proof(2u, 1, 1, 0, 1, 0) == CAM_HALF_UNPROVEN && cam_half_proof(1u, 0, 1, 0, 1, 0) == CAM_HALF_UNPROVEN);
+    printf("F proof: only 'the other half changed and the half read last still holds the anchor' (or a still pair) proves "
+           "the frame's matrix; a gap, no anchor, both changed or the anchor's half changed -> walk or no pair\n");
+    return 0;
+}
+"""
+
+
+def part_f():
+    out = T.run_c('camprod_f', T.PRE + F_MAIN)
+    print(out, end='')
+    cc = (SRC / 'camcap.h').read_text(encoding='utf-8')
+    capdef = 'static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok, int allow_walk)\n{'
+    ch = cc[cc.index('static int camcap_cheap(uint32_t seq)'):cc.index(capdef)]
+    assert 'cam_half_proof(gap, CQ.vchain > 0u, a_new, b_new, !memcmp(wb, CF.last_words, 64u), !memcmp(w, wb, 64u))' in ch
+    assert '(gap & 1u) ?' not in ch, 'R12: no parity guess'
+    cp = cc[cc.index(capdef):cc.index('// ---- CAMTRUST')]
+    assert 'CAM_CAP_WALK1 : CAM_CAP_WALK' in cp and 'if (!allow_walk) { CQ.nowalk++; return 0; }' in cp
+    vp = cc[cc.index('int gv_camvec_pair(uint32_t seq, int zrev, float h[16])\n{'):cc.index('uint32_t gv_camvec_pair_gen(void)')]
+    assert 'if (CQ.vchain < 2u) { CT.unverified_pairs++; return 0; }' in vp
+    print('F wiring: camcap_cheap proves the half by content (both halves read), an unproven build has no pair and the '
+          'frame-end walk re-anchors, a pair needs two consecutive proven captures')
+
+
 def main():
     part_a()
     part_b()
     part_c()
     part_d()
     part_e()
+    part_f()
     print('test_camprod: all checks passed')
 
 
