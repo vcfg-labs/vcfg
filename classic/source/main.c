@@ -6023,7 +6023,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
         }
 #if VCFG_DEV_REMOTE
-        if (g_late60_test && n >= 60 && n <= INJECT_AFTER_FLIPS && !g_detected_60fps && g_game_flip_rate <= 0) { g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); lg("late60_test (dev): game runs at %.1f fps, treated as 60 fps for the frame-120 decision -> native_60fps exit; the late start then needs >= 8 s at 12..40 fps\n",
+        if (g_late60_test && n >= 60 && n <= INJECT_AFTER_FLIPS && !g_detected_60fps) {   /* any flip rate: 30 fps titles set 1 */ g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); lg("late60_test (dev): game runs at %.1f fps, treated as 60 fps for the frame-120 decision -> native_60fps exit; the late start then needs >= 8 s at 12..40 fps\n",
            rfps); }
 #endif
         if (g_is_neo > 0) {
