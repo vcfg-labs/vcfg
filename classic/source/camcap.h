@@ -323,6 +323,12 @@ static struct {
     uint32_t seenw[2][16];           // R12: what the last capture saw in each half (va[0], va[1])
     int      seen[2];
     uint32_t proven, unproven, bothnew, stalehalf, buildwalks;   // R12: cheap proofs / refusals by kind, walks in the build
+    uint32_t tried_seq;              // R12b: the frame the cheap read ran for (one read per frame: gv_frame_end walks)
+    uint32_t scans, scan_a, scan_b, scan_still, scan_none, scan_unsure, scan_anchor, scan_busy;   // R12b: the stream scan
+    uint32_t scan_conf, scan_conflict;                                                            // R12b: re-checks
+    uint32_t restarts;               // R12b: content proofs that restarted the chain (no walk)
+    uint32_t scan_fail_run;          // R12b: scans in a row that decided nothing
+    uint32_t scan_us_sum, scan_us_max, scan_why[6];
 } CQ;
 // R10b: walks in a row that found nothing; from CAMCAP_WALK_FAILS on, only every CAMCAP_WALK_EVERY-th capture walks and
 // with CAMCAP_WALK_BIG_US (console 043404: a binding the 2 ms walk never reached was walked on every frame for 90 s)
@@ -343,14 +349,50 @@ static void camcap_cheap_learn(uint64_t va)
     CQ.last = va;
 }
 
+// R12b: the frame's own submitted command buffers name the half (camcb.c cam_ud_first): CAM_UDS_0 / 1 = va[0] / va[1]
+// written first into the binding's user-data register, else NONE / UNSURE. Bounded: CAMCAP_SCAN_US per scan, one scan
+// per frame at most (only frames the content proof leaves open, and the periodic re-check instead of a walk)
+#define CAMCAP_SCAN_US 500u
+#define CAMCAP_SCAN_GIVEUP 30u
+static int camcap_scan(void)
+{
+    if (!CF.ud_reg || !g_cfm) return CAM_UDS_UNSURE;
+    if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { CQ.scan_busy++; return CAM_UDS_UNSURE; }
+    uint64_t t0 = sceKernelGetProcessTime();
+    cam_uds_t o;
+    memset(&o, 0, sizeof(o));
+    int r = g_cfm->dq.n ? cam_ud_first(g_cfm->dq.p, g_cfm->dq.bytes, g_cfm->dq.n, CF.ud_reg, (uint32_t)CQ.va[0],
+                                       (uint32_t)CQ.va[1], pm4_readable, NULL, pm4_clock, CAMCAP_SCAN_US, &o)
+                        : CAM_UDS_NONE;
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    uint32_t us = (uint32_t)(sceKernelGetProcessTime() - t0);
+    CQ.scans++; CQ.scan_us_sum += us; if (us > CQ.scan_us_max) CQ.scan_us_max = us;
+    if (r >= 0) CQ.scan_fail_run = 0; else if (CQ.scan_fail_run < 1000000u) CQ.scan_fail_run++;
+    if (r == CAM_UDS_NONE) CQ.scan_none++;
+    else if (r == CAM_UDS_UNSURE) { CQ.scan_unsure++; if (o.why < 6u) CQ.scan_why[o.why]++; }
+    return r;
+}
+static int camcap_scan_ab(void *u)   // the scan as the A / B side of this capture (u = &ia)
+{
+    int s = camcap_scan();
+    return s < 0 ? s : (s == *(const int *)u ? 0 : 1);
+}
+
 // the cheap capture for seq: 1 = CF.vp / CF.seq / CF.ok of seq set from the other address of the pair, no walk
 static int camcap_cheap(uint32_t seq)
 {
     // R10b: also across a gap of up to CAMCAP_GAP_MAX captures (FG skipped frames, a failed walk): an odd gap reads the
     // other half of the double buffer, an even one the same half; CF.vp is still the last good matrix
     uint32_t gap = seq - CQ.last_seq;
-    if (CQ.alt_seen < 2u || !CQ.va[0] || !CQ.va[1] || !CQ.last_seq || gap == 0u || gap > CAMCAP_GAP_MAX ||
-        ++CQ.since_walk >= 60u) return 0;
+    if (CQ.alt_seen < 2u || !CQ.va[0] || !CQ.va[1] || !CQ.last_seq || gap == 0u || gap > CAMCAP_GAP_MAX) return 0;
+    // R12b: one read per frame. The second read at gv_frame_end (after an unproven build) compared the halves with what
+    // the build had just seen, so it was never a proof: it only doubled 'unproven' and then walked
+    if (CQ.tried_seq == seq) return 0;
+    CQ.tried_seq = seq;
+    // R12b: the frame's command stream checks every capture (a content proof too: a picture without a new camera while the
+    // game already wrote the next one passes the content rule); a scan that decided nothing CAMCAP_SCAN_GIVEUP times in
+    // a row checks only the open frames and every 60th one (no per-frame cost for a binding the scan cannot see)
+    int recheck = ++CQ.since_walk >= 60u || (CF.ud_reg && CQ.scan_fail_run < CAMCAP_SCAN_GIVEUP);
     // R12: no parity guess. Both halves are read; the one not read last (A) counts only when the content proof holds
     int ib = CQ.last == CQ.va[0] ? 0 : 1, ia = ib ^ 1;
     uint64_t va = CQ.va[ia];
@@ -364,27 +406,45 @@ static int camcap_cheap(uint32_t seq)
     int a_new = !CQ.seen[ia] || memcmp(w, CQ.seenw[ia], 64u) != 0, b_new = !CQ.seen[ib] || memcmp(wb, CQ.seenw[ib], 64u) != 0;
     memcpy(CQ.seenw[ia], w, 64u); memcpy(CQ.seenw[ib], wb, 64u); CQ.seen[ia] = CQ.seen[ib] = 1;
     int pr = cam_half_proof(gap, CQ.vchain > 0u, a_new, b_new, !memcmp(wb, CF.last_words, 64u), !memcmp(w, wb, 64u));
+    if (pr == CAM_HALF_UNPROVEN) { if (a_new && b_new) CQ.bothnew++; else if (!a_new && b_new) CQ.stalehalf++; }
+    // R12b: content alone cannot tell a game one frame ahead (A right) from a broken alternation (B right), and TAA
+    // jitter makes a still camera's matrices differ: an open frame (and every re-check) asks the frame's command stream
+    // (no walk in the build); a content proof with no live chain restarts it instead of waiting for a walk
+    int kind = CAM_CAP_MISS, how = CAM_HOW_CONTENT, sc = CAM_UDS_NOTRUN;
+    pr = cam_capture_decide(pr, gap, CQ.vchain, a_new, b_new, !memcmp(w, CF.last_words, 64u), !memcmp(wb, CF.last_words, 64u),
+                            !memcmp(w, wb, 64u), recheck, camcap_scan_ab, &ia, &kind, &how, &sc);
+    if (recheck && sc != CAM_UDS_NOTRUN) CQ.since_walk = 0;   // the re-check ran (no walk: see camcap_capture)
+    if (how == CAM_HOW_CONF) CQ.scan_conf++;
     if (pr == CAM_HALF_UNPROVEN) {
+        if (how == CAM_HOW_ANCHOR) CQ.scan_anchor++;          // the stream binds the half with the last frame's matrix
+        else if (how == CAM_HOW_CONFLICT) CQ.scan_conflict++;  // the re-check: the stream binds the other half
         CQ.unproven++;
-        if (a_new && b_new) CQ.bothnew++; else if (!a_new && b_new) CQ.stalehalf++;
-        return 0;   // the caller walks (in the build too when the chain can continue) or the frame has no pair
+        return 0;   // no pair for this frame; gv_frame_end walks
     }
-    CQ.proven++;
+    int by_scan = how == CAM_HOW_SCAN;
+    if (by_scan) { if (pr == CAM_HALF_A) CQ.scan_a++; else if (pr == CAM_HALF_B) CQ.scan_b++; else CQ.scan_still++; }
+    else if (how == CAM_HOW_RESTART) CQ.restarts++;
+    if (!by_scan) CQ.proven++;
+    const uint32_t *wc = pr == CAM_HALF_B ? wb : w;
+    uint64_t vc = pr == CAM_HALF_B ? CQ.va[ib] : va;
     cam_vp_t v;
-    if (!cam_extract_vp_at(w, 16u, 0u, CF.last_layout, &v) || v.zmode != CF.vp.zmode || v.cam_rel ||
+    if (!cam_extract_vp_at(wc, 16u, 0u, CF.last_layout, &v) || v.zmode != CF.vp.zmode || v.cam_rel ||
         v.fx < 0.98 * CF.vp.fx || v.fx > 1.02 * CF.vp.fx) { CQ.misses++; return 0; }
-    int still = !memcmp(w, CF.last_words, 64u);
-    if (!still && gap == 1u && CQ.have_prev2 && !memcmp(w, CQ.prev2, 64u)) { CQ.misses++; return 0; }   // the slot still holds T-2
+    int still = !memcmp(wc, CF.last_words, 64u);
+    // the slot still holds T-2 (a content proof only: a half the stream binds is this frame's matrix by identity)
+    if (!by_scan && !still && gap == 1u && CQ.have_prev2 && !memcmp(wc, CQ.prev2, 64u)) { CQ.misses++; return 0; }
     // R11b: no 'half read last still holds its matrix' test any more (R11): the game may already write T+1 into that half
     // while the other one holds T (console 053030: 43 refusals in 168 frames, then walks timing out and gap reads)
     cam_hom_t hh;
     if (cam_homography(&CF.vp, &v, &hh) == CAM_HOM_CUT || hh.ang_deg > 10.0 * (double)gap) { CQ.misses++; return 0; }
     memcpy(CQ.prev2, CF.last_words, 64u); CQ.have_prev2 = 1;
-    memcpy(CF.last_words, w, 64u);
+    memcpy(CF.last_words, wc, 64u);
     CF.vp = v; CF.seq = seq; CF.ok = 1; CF.frames++; CF.used++;
-    CQ.last = va;
+    CQ.last = vc;
     CQ.hits++;
-    (void)cam_chain_step(&CQ.vchain, gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1);   // R12: proven reads only (gap is 1 here)
+    if (kind == CAM_CAP_CHEAP1 || kind == CAM_CAP_CHEAPGAP)
+        (void)cam_chain_step(&CQ.vchain, gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1);   // R12: proven reads only (gap is 1 here)
+    else (void)cam_chain_step(&CQ.vchain, kind);   // R12b: a scan proof (WALK1 / WALK) or a restart (WALK)
     CQ.last_seq = seq;
     return 1;
 }
@@ -777,6 +837,15 @@ static void camprod_io_line(void)
              CT.none_ambig, CT.none_weak, CT.busy_drops, CT.gen_drops, !CT.have_last ? "none" : v->vote == CAM_VOTE_PASS ? "pass" : "fail",
              (double)v->cam_med, 100.0 * v->in2, 100.0 * v->intol, (double)v->tol, (double)v->zero_med, (double)v->trans_med,
              v->n, (unsigned)__builtin_popcount(CT.ts.wd.hist), CT.ts.wd.n);
+    gvcam_say(t);
+    // R12b: how the open frames were decided (camcap_cheap / camcap_scan); 'chain' = consecutive proven captures now
+    snprintf(t, sizeof(t), "CAMPROD scan: reg %03x | scans %u (%u us avg, %u max): proved A %u B %u still %u, binds the old "
+             "matrix %u, none %u, unsure %u (bad %u unreadable %u load %u time %u depth %u), busy %u | re-checks confirmed %u "
+             "conflict %u | content restarts %u | chain %u, undecided in a row %u",
+             CF.ud_reg, CQ.scans, CQ.scans ? CQ.scan_us_sum / CQ.scans : 0u, CQ.scan_us_max, CQ.scan_a, CQ.scan_b,
+             CQ.scan_still, CQ.scan_anchor, CQ.scan_none, CQ.scan_unsure, CQ.scan_why[CAM_UDS_WHY_BAD],
+             CQ.scan_why[CAM_UDS_WHY_UNREAD], CQ.scan_why[CAM_UDS_WHY_LOAD], CQ.scan_why[CAM_UDS_WHY_TIME],
+             CQ.scan_why[CAM_UDS_WHY_DEPTH], CQ.scan_busy, CQ.scan_conf, CQ.scan_conflict, CQ.restarts, CQ.vchain, CQ.scan_fail_run);
     gvcam_say(t);
 }
 

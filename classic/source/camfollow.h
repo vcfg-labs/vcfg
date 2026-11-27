@@ -67,6 +67,7 @@ static struct {
     uint64_t last_va;                // camcap R7: the address the last copy read (the cheap path learns the pair)
     uint32_t last_od;
     uint8_t  last_layout;
+    uint32_t ud_reg;                 // camcap R12b: the SH register of the binding's V# word 0 (inline V# only, else 0)
 } CF;
 
 // plugin load (after gv_probe_load / gv_cam_load): the flag, once
@@ -238,6 +239,12 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         for (uint8_t a = 0; a < nalt; a++) { alt_va[a] = pf->cam_watch[0].alt_base[a]; alt_bytes[a] = pf->cam_watch[0].alt_bytes[a]; }
         if (!pl.need_watch && va != pl.base[w] && va != CF.va_ovr) { CF.va_ovr = va; CF.moved++; }
         pm4_defer_reset(&g_cfm->dq);   // this frame's list is spent (CAMNET-b Z2)
+    }
+    {   // camcap R12b: where the frame's command stream writes this binding (an inline V# in user data only)
+        const pm4_cam_watch_t *ww = &pl.watch[w];
+        CF.ud_reg = (ww->kind == 0u && ww->tbl_dw == 0xFFFFu && ww->ud_slot + 4u <= 16u && ww->stage <= 2u)
+                    ? (ww->stage == 0u ? SH_USER_DATA_VS_0 : ww->stage == 1u ? SH_USER_DATA_PS_0 : SH_COMPUTE_USER_DATA_0) +
+                      (uint32_t)ww->ud_slot : 0u;
     }
     uint32_t od = pl.off_dw[w];
     int32_t pd = pl.prev_dw[w];

@@ -1743,3 +1743,127 @@ int cam_half_proof(uint32_t gap, int anchored, int a_new, int b_new, int b_is_an
     if (!a_new && !b_new && ab_same) return CAM_HALF_STILL;   // nothing written, both halves the same matrix: still
     return CAM_HALF_UNPROVEN;
 }
+
+int cam_half_by_scan(int scan_a_or_b, int ab_same, int a_is_anchor, int b_is_anchor)
+{
+    if (ab_same) return CAM_HALF_STILL;   // the picture's matrix is in both halves, whichever it binds
+    if (scan_a_or_b == 0 && !a_is_anchor) return CAM_HALF_A;
+    if (scan_a_or_b == 1 && !b_is_anchor) return CAM_HALF_B;
+    return CAM_HALF_UNPROVEN;
+}
+
+int cam_capture_decide(int pr, uint32_t gap, uint32_t vchain, int a_new, int b_new, int a_is_anchor, int b_is_anchor,
+                       int ab_same, int recheck, cam_scan_fn scan, void *u, int *kind, int *how, int *sc)
+{
+    int restart = 0;
+    *how = CAM_HOW_CONTENT; *sc = CAM_UDS_NOTRUN; *kind = CAM_CAP_MISS;
+    if (pr == CAM_HALF_UNPROVEN && (gap != 1u || !vchain)) {   // the same content rule, the chain starts over
+        pr = cam_half_proof(1u, 1, a_new, b_new, b_is_anchor, ab_same);
+        restart = pr != CAM_HALF_UNPROVEN;
+    }
+    if (pr == CAM_HALF_UNPROVEN || recheck) {
+        int s = scan ? scan(u) : CAM_UDS_UNSURE;
+        *sc = s;
+        int ps = cam_half_by_scan(s < 0 ? -1 : s, ab_same, a_is_anchor, b_is_anchor);
+        if (pr == CAM_HALF_UNPROVEN) {
+            if (ps == CAM_HALF_UNPROVEN) { *how = s >= 0 ? CAM_HOW_ANCHOR : CAM_HOW_OPEN; return CAM_HALF_UNPROVEN; }
+            *how = CAM_HOW_SCAN;
+            *kind = gap == 1u ? CAM_CAP_WALK1 : CAM_CAP_WALK;   // proven by identity: continues a live chain
+            return ps;
+        }
+        // a content proof is A or STILL; the stream binding the B side (even one holding the last frame's matrix: a picture
+        // without a new camera while the game already wrote the next one into A) refuses it
+        if (pr == CAM_HALF_A && s == 1 && !ab_same) { *how = CAM_HOW_CONFLICT; return CAM_HALF_UNPROVEN; }
+        if (s == 0 || (s == 1 && ab_same)) *how = CAM_HOW_CONF;
+    }
+    if (restart) { *kind = CAM_CAP_WALK; if (*how == CAM_HOW_CONTENT) *how = CAM_HOW_RESTART; }
+    else *kind = gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1;
+    return pr;
+}
+
+// PM4 (GCN): type 0 = register writes by index, 2 = filler, 3 = opcode packets (header count = body dwords - 1)
+#define CUD_TYPE(h)  ((h) >> 30)
+#define CUD_COUNT(h) (((h) >> 16) & 0x3FFFu)
+#define CUD_OP(h)    (((h) >> 8) & 0xFFu)
+static int cud_covers(uint32_t off, uint32_t cnt, uint32_t reg) { return off <= reg && reg < off + cnt; }
+
+int cam_ud_first(const void *const *buf, const uint32_t *bytes, uint32_t nbuf, uint32_t reg, uint32_t lo0, uint32_t lo1,
+                 cam_rd_fn rd, void *user, cam_clk_fn clk, uint32_t budget_us, cam_uds_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    uint64_t t0 = (clk && budget_us) ? clk(user) : 0u;
+    struct { const uint32_t *base, *p, *end; } st[CAM_UDS_DEPTH + 1];
+    lo0 &= ~3u; lo1 &= ~3u;
+#define CUD_FAIL(w) do { o->why = (w); return CAM_UDS_UNSURE; } while (0)
+    for (uint32_t e = 0; e < nbuf; e++) {
+        const uint32_t *top = (const uint32_t *)buf[e];
+        uint32_t nd = bytes[e] / 4u;
+        if (!top || ((uintptr_t)top & 3u) || (bytes[e] & 3u) || bytes[e] > (16u << 20)) CUD_FAIL(CAM_UDS_WHY_BAD);
+        if (!nd) continue;
+        if (rd && !rd(top, (size_t)nd * 4u, user)) CUD_FAIL(CAM_UDS_WHY_UNREAD);
+        int d = 0;
+        st[0].base = st[0].p = top; st[0].end = top + nd;
+        while (d >= 0) {
+            if (st[d].p >= st[d].end) { d--; continue; }
+            const uint32_t *p = st[d].p;
+            uint32_t h = p[0], avail = (uint32_t)(st[d].end - p), type = CUD_TYPE(h), n;
+            if (type == 2u) { st[d].p++; o->dw++; continue; }
+            n = CUD_COUNT(h) + 2u;
+            if (type == 3u && CUD_OP(h) == 0x10u && CUD_COUNT(h) == 0x3FFFu) n = 1u;   // 1-dword NOP
+            if (type == 1u || n > avail) CUD_FAIL(CAM_UDS_WHY_BAD);
+            o->pkts++; o->dw += n;
+            if (clk && budget_us && !(o->pkts & 255u) && clk(user) - t0 > budget_us) CUD_FAIL(CAM_UDS_WHY_TIME);
+            st[d].p += n;
+            const uint32_t *b = p + 1;
+            uint32_t nb = n - 1u, v;
+            if (type == 0u) {   // absolute register index; the SH block starts at 0x2C00
+                uint32_t r = h & 0xFFFFu;
+                if (r < 0x2C00u || !cud_covers(r - 0x2C00u, nb, reg)) continue;
+                v = b[reg - (r - 0x2C00u)] & ~3u;
+                if (v == lo0) return CAM_UDS_0;
+                if (v == lo1) return CAM_UDS_1;
+                o->other++;
+                continue;
+            }
+            if (type != 3u) continue;
+            switch (CUD_OP(h)) {
+            case 0x76u:   // SET_SH_REG: b[0] = first register, then the values
+                if (nb < 2u || !cud_covers(b[0] & 0xFFFFu, nb - 1u, reg)) break;
+                v = b[1u + reg - (b[0] & 0xFFFFu)] & ~3u;
+                if (v == lo0) return CAM_UDS_0;
+                if (v == lo1) return CAM_UDS_1;
+                o->other++;
+                break;
+            case 0x77u:   // SET_SH_REG_OFFSET: a register from memory
+                if (nb >= 1u && (b[0] & 0xFFFFu) == reg) CUD_FAIL(CAM_UDS_WHY_LOAD);
+                break;
+            case 0x5Fu:   // LOAD_SH_REG: (offset, count) pairs after the address
+                for (uint32_t k = 2u; k + 1u < nb; k += 2u)
+                    if (cud_covers(b[k] & 0xFFFFu, b[k + 1u] & 0x3FFFu, reg)) CUD_FAIL(CAM_UDS_WHY_LOAD);
+                break;
+            case 0x63u:   // LOAD_SH_REG_INDEX: one range (DATA_FORMAT 1) or pairs
+                if (nb >= 4u && (b[2] >> 31)) { if (cud_covers(b[2] & 0xFFFFu, b[3] & 0x3FFFu, reg)) CUD_FAIL(CAM_UDS_WHY_LOAD); }
+                else for (uint32_t k = 2u; k + 1u < nb; k += 2u)
+                    if (cud_covers(b[k] & 0xFFFFu, b[k + 1u] & 0x3FFFu, reg)) CUD_FAIL(CAM_UDS_WHY_LOAD);
+                break;
+            case 0x3Fu: {   // INDIRECT_BUFFER (the constant engine's 0x33 writes no SH registers)
+                if (nb < 3u) break;
+                uint64_t a = (uint64_t)(b[0] & ~3u) | ((uint64_t)(b[1] & 0xFFFFu) << 32);
+                uint32_t sz = b[2] & 0xFFFFFu, chain = (b[2] >> 20) & 1u;
+                if (!sz) break;
+                if (a < 0x100000ull || a >= (1ull << 47) || ++o->ibs > 4096u) CUD_FAIL(CAM_UDS_WHY_BAD);
+                const uint32_t *ib = (const uint32_t *)(uintptr_t)a;
+                for (int k = 0; k <= d; k++) if (st[k].base == ib) CUD_FAIL(CAM_UDS_WHY_BAD);   // a cycle
+                if (rd && !rd(ib, (size_t)sz * 4u, user)) CUD_FAIL(CAM_UDS_WHY_UNREAD);
+                if (chain) { st[d].base = st[d].p = ib; st[d].end = ib + sz; }   // the rest of this buffer does not run
+                else if (d < CAM_UDS_DEPTH) { d++; st[d].base = st[d].p = ib; st[d].end = ib + sz; }
+                else CUD_FAIL(CAM_UDS_WHY_DEPTH);
+                break;
+            }
+            default: break;
+            }
+        }
+    }
+#undef CUD_FAIL
+    return CAM_UDS_NONE;
+}

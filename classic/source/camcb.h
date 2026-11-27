@@ -393,5 +393,35 @@ int cam_chain_step(uint32_t *chain, int capture);
 // (B right: the parity broke) - not decidable by content; "A unchanged, B changed" is a game ahead (A right) or a stale
 // parity after a break (B right) - not decidable either. Those, a gap and a missing anchor are UNPROVEN: the frame gets
 // no camera pair (a walk of the frame's own command buffers proves the binding instead).
-enum { CAM_HALF_UNPROVEN = 0, CAM_HALF_A = 1, CAM_HALF_STILL = 2 };
+enum { CAM_HALF_UNPROVEN = 0, CAM_HALF_A = 1, CAM_HALF_STILL = 2, CAM_HALF_B = 3 };
 int cam_half_proof(uint32_t gap, int anchored, int a_new, int b_new, int b_is_anchor, int ab_same);
+// R12b: the frame's own command stream names the half. cam_ud_first walks the frame's submitted command buffers (and
+// their indirect buffers) packet header by packet header - no register shadow, no tables, no draw matching - for the
+// first write of either V# base (word 0, lo0 / lo1) into the watched user-data register reg (SH register index, e.g.
+// SH_USER_DATA_VS_0 + slot): CAM_UDS_0 / CAM_UDS_1 = that base was written first; CAM_UDS_NONE = the frame writes
+// neither; CAM_UDS_UNSURE = a write could be hidden (an unreadable or bad buffer, a register load from memory covering
+// reg, the time budget). clk (us) / budget_us 0 = no time limit.
+enum { CAM_UDS_0 = 0, CAM_UDS_1 = 1, CAM_UDS_NONE = -1, CAM_UDS_UNSURE = -2 };
+enum { CAM_UDS_WHY_OK = 0, CAM_UDS_WHY_BAD, CAM_UDS_WHY_UNREAD, CAM_UDS_WHY_LOAD, CAM_UDS_WHY_TIME, CAM_UDS_WHY_DEPTH };
+typedef struct { uint32_t pkts, dw, ibs, other, why; } cam_uds_t;
+typedef int (*cam_rd_fn)(const void *p, size_t n, void *user);
+typedef uint64_t (*cam_clk_fn)(void *user);
+#define CAM_UDS_DEPTH 4
+int cam_ud_first(const void *const *buf, const uint32_t *bytes, uint32_t nbuf, uint32_t reg, uint32_t lo0, uint32_t lo1,
+                 cam_rd_fn rd, void *user, cam_clk_fn clk, uint32_t budget_us, cam_uds_t *o);
+// R12b: the half a frame's scan proves. Both halves holding the same bytes = that matrix (any binding: STILL). Else the
+// half the stream binds first, if its content is not the anchor (the last frame's matrix: a pass that binds the old
+// half, or a picture that never got a new camera, is not this frame's NEW matrix -> unproven). a / b = A / B side.
+int cam_half_by_scan(int scan_a_or_b, int ab_same, int a_is_anchor, int b_is_anchor);
+// R12b: one capture's decision (camcap.h camcap_cheap; test_camprod part G runs the same function). pr = cam_half_proof of
+// the capture. A proof with no live chain (a gap, a failed walk before) restarts the chain (CAM_CAP_WALK: one proven
+// capture, no pair yet) instead of being refused - the cascade of round 12: one unproven frame, a frame-end walk that
+// timed out, then every frame unproven because nothing was 'anchored'. An open frame (and every re-check) asks the
+// stream scan (scan(u) -> 0 = A side, 1 = B side, CAM_UDS_NONE / CAM_UDS_UNSURE); a re-check where the stream binds the
+// other half than the content proof refuses the frame. *kind = the chain step, *how = CAM_HOW_*, *sc = the scan result
+// (CAM_UDS_NOTRUN when not asked).
+enum { CAM_HOW_CONTENT = 0, CAM_HOW_RESTART, CAM_HOW_SCAN, CAM_HOW_OPEN, CAM_HOW_ANCHOR, CAM_HOW_CONFLICT, CAM_HOW_CONF };
+#define CAM_UDS_NOTRUN (-3)
+typedef int (*cam_scan_fn)(void *u);
+int cam_capture_decide(int pr, uint32_t gap, uint32_t vchain, int a_new, int b_new, int a_is_anchor, int b_is_anchor,
+                       int ab_same, int recheck, cam_scan_fn scan, void *u, int *kind, int *how, int *sc);
