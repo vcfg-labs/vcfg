@@ -3832,6 +3832,16 @@ static void classic_memo_path(char *out, size_t cap)
     snprintf(out, cap, LOG_DIR "/classic-%s.auto", g_title_id);
 }
 
+// betafix A: the one rule for "plugin_load starts classic 2.36 from classic-<CUSA>.auto". plugin_load reads the memo
+// with it, and the frame-120 ladder uses this launch's answer (g_memo_boots) as the forecast for the next launch: the
+// player is told "classic next launch" only when the next launch with the same console state would honour the memo
+// (beta14: the memo was ignored whenever netpool was armed, and 'classic next launch' was shown 14 times for nothing).
+static int g_memo_boots = 0;
+static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title, int np_armed)
+{
+    return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title && !np_armed;
+}
+
 static int classic_memo_read(char *out, size_t cap)
 {
     char p[96];
@@ -4983,6 +4993,18 @@ static void remote_io_tick(uint64_t now);
 #else
 #define REM_IO_TICK(now) ((void)0)
 #endif
+// betafix A: one source of truth for the on-screen FG state. -1 = the frame-120 decision (vout_fg_ctx_init) is still
+// ahead, 1 = FG live (the same expression gv_start / ladder_finish_frame120 take as fg_live, and no inert reason),
+// 0 = not live (scan-only, FG off by the governor / a watchdog / the 60 fps gate, or an inert reason). The IO thread
+// hands it to vnotify before each send, so a vector-search message is never shown for a launch that does not run FG.
+static volatile int g_fg_decided = 0;
+static int fg_live_now(void)
+{
+    if (g_fg_off || gv_scan_only_on() || g_detected_60fps) return __atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE) ? 0 : -1;
+    if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return -1;
+    return g_inject_on == 8 && g_inert_reason[0] == 0;
+}
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -5083,6 +5105,7 @@ static void *io_thread(void *arg)
                             g_fg_off, g_detected_60fps, g_fmt_supported, g_mbuf_state, g_canvas_mode);
             }
             char nm[160];
+            vn_fg_decide(fg_live_now());
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
             if (!gv_search_locked()) {
@@ -6368,7 +6391,7 @@ static void ladder_finish_frame120(uint32_t handle)
             tag = tb10 ? "netpool_10bit" : "netpool";
             why = tb10 ? "2_10_10_10 (0x88000000) canvas in external physhm pool"
                        : "canvas in external physhm pool";
-            vn_event(VN_LADDER_CV_POOL, tb10 ? 10u : 0u, 0);
+            vn_event(VN_LADDER_CV_POOL, tb10 ? 10u : 0u, (uint32_t)(g_mem_tight != 0));   // 'tight' only if it is
         } else if (tb10) {
             step = 3;
             tag = g_cv_lite == 0 ? "canvas_10bit" : "canvas_10bit_lite";
@@ -6414,7 +6437,7 @@ static void ladder_finish_frame120(uint32_t handle)
     } else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && !fg_live && !g_detected_60fps &&
                !g_fg_off && !g_safe_never && strcmp(g_inert_reason, "INERT: SAFE MODE") != 0) {
         ladder_enter_scan_only();
-        if (g_ladder_wrote_memo) {
+        if (g_ladder_wrote_memo && g_memo_boots) {   // else the memo will not be read: say what this launch does
             const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
             step = 4;
             tag = "classic_memo";
@@ -6583,6 +6606,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     LADDER_CALL(ladder_safe_refuse_scan_only());
     if (g_is_neo > 0) prodiag_log_frame120(handle);
     if (from_vout) g_vout_fg_inited = 1;
+    __atomic_store_n(&g_fg_decided, 1, __ATOMIC_RELEASE);   // fg_live_now: the frame-120 decision is taken
     save_adapt_ini();
     if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
 }
@@ -9802,9 +9826,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         np_armed = g_np.on;
 #endif
-        int has_memo = (g_is_neo <= 0 && g_auto_canvas && m == 8 && !g_bench_enabled && !cls_title && !np_armed)
-                       ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line))
-                       : 0;
+        g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);
+        int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;
         if (has_memo) g_canvas_mode = 0;
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             if (g_pro_try) {
@@ -9919,6 +9942,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
+        if (m == 8 && (g_canvas_mode || g_pro_try)) vn_fg_hold();   // the search messages wait for the frame-120 decision
         if (m == 8 && (g_canvas_mode || g_pro_try)) { GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)

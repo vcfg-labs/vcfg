@@ -152,6 +152,43 @@ int main(void)
     vn_event(VN_CONF, 0, 0); now_us += 10000000;
     ASSERT(tick() == 1);
     printf("C flag 'off' (any case): nothing sent; 'on' / no file: sent\n");
+
+    /* E (betafix A): the FG gate. Search kinds wait for the frame-120 decision and are said only when FG is live */
+    memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = 0; g_vn_fg = 0; g_vn_pend = 0;
+    vn_fg_hold(); ASSERT(vn_fg_state() == 1);
+    vn_event(VN_SEARCH, 0, 0); vn_event(VN_CAND, 960, 540);
+    ASSERT(g_vn.head == g_vn.tail);                       /* held, not queued */
+    vn_fg_decide(-1); ASSERT(vn_fg_state() == 1);         /* undecided: no-op */
+    vn_event_full(VN_LADDER_NATIVE_60, 0, 0, 0);          /* ladder / inert kinds are not gated */
+    ASSERT(g_vn.head - g_vn.tail == 1);
+    vn_fg_decide(0); ASSERT(vn_fg_state() == 3 && g_vn.head - g_vn.tail == 1);
+    vn_event(VN_SEARCH, 0, 0); ASSERT(g_vn.head - g_vn.tail == 1);   /* FG not live: dropped */
+    now_us += 10000000; n0 = nsent; ASSERT(tick() == 1 && strstr(sent[n0], "already 60 fps"));
+    now_us += 10000000; ASSERT(tick() == 0);
+    printf("E1 native 60 / scan-only launch: 'searching for motion vectors' held, then dropped; ladder text sent\n");
+    memset(&g_vn, 0, sizeof(g_vn)); g_vn_fg = 0; g_vn_pend = 0;
+    vn_fg_hold(); vn_event(VN_SEARCH, 0, 0); vn_event(VN_CAND, 960, 540);
+    vn_fg_decide(1); ASSERT(vn_fg_state() == 2 && g_vn.head - g_vn.tail == 2);
+    now_us += 10000000; n0 = nsent; ASSERT(tick() == 1 && strstr(sent[n0], "searching for motion vectors"));
+    now_us += 10000000; ASSERT(tick() == 1 && strstr(sent[n0 + 1], "960x540"));
+    vn_event(VN_TRUST, 0, 0); ASSERT(g_vn.head - g_vn.tail == 1);    /* live: straight to the queue */
+    vn_fg_decide(0); ASSERT(g_vn.head == g_vn.tail);                  /* FG went off: queued search news purged */
+    printf("E2 FG live at the decision: held messages released in order; FG off later purges the queued ones\n");
+    {   /* purge keeps the other kinds in order */
+        memset(&g_vn, 0, sizeof(g_vn));
+        vn_q_push(&g_vn, VN_CONF, "VCFG: a", 1, 0, 0); vn_q_push(&g_vn, VN_SEARCH, "VCFG: b", 1, 0, 0);
+        vn_q_push(&g_vn, VN_LOST, "VCFG: c", 1, 0, 0);
+        ASSERT(vn_q_purge(&g_vn, 1u << VN_SEARCH) == 1 && g_vn.head - g_vn.tail == 2);
+        ASSERT(!strcmp(g_vn.msg[g_vn.tail % VN_N], "VCFG: a") && !strcmp(g_vn.msg[(g_vn.tail + 1) % VN_N], "VCFG: c"));
+    }
+    {   /* 'game memory tight' only from the memory check (b = g_mem_tight) */
+        char lt[VN_LEN];
+        vn_format(lt, sizeof(lt), VN_LADDER_CV_POOL, 0, 0, 0);
+        ASSERT(!strstr(lt, "tight") && strstr(lt, "pool"));
+        vn_format(lt, sizeof(lt), VN_LADDER_CV_POOL, 0, 1, 0);
+        ASSERT(strstr(lt, "game memory tight") && strstr(lt, "pool"));
+    }
+    printf("E3 purge keeps order; 'game memory tight' only when the memory check said tight\n");
     return 0;
 }
 """
@@ -199,6 +236,13 @@ def part_d() -> None:
     for name in ("gv.c", "main.c", "pm4scan.c"):
         assert all(ord(ch) < 128 for ch in srcs[name]), f"{name}: non-ASCII (the texts belong in vnotify.c)"
     print("D the system call only from vnotify.c vn_io_tick <- main.c io_thread; gv.c only queues; NotifyStatic bounded")
+    # F (betafix A): one source of truth in main.c
+    assert main.count("vn_fg_decide(fg_live_now());") == 1 and io.index("vn_fg_decide(fg_live_now());") < io.index("vn_io_tick(")
+    assert "vn_fg_hold();" in main and "g_fg_decided, 1, __ATOMIC_RELEASE" in main
+    assert re.search(r"vn_event\(VN_LADDER_CV_POOL, [^;]*g_mem_tight", main), "pool text must carry the memory check"
+    assert "g_memo_boots = classic_memo_boots(" in main and "has_memo = g_memo_boots ? classic_memo_read(" in main
+    assert "if (g_ladder_wrote_memo && g_memo_boots)" in main, "'classic next launch' only when the next launch reads the memo"
+    print("F main.c: FG gate fed by fg_live_now in io_thread; pool text from g_mem_tight; memo forecast = plugin_load rule")
 
 
 def main() -> None:
