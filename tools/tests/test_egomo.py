@@ -1793,16 +1793,18 @@ int main(void)
     for (int i = 0; i < 40; i++) frame_dt(0, 1.f, 42000u, "gov_copy_load");
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_order == cv_pc_order);
 
-    /* Sustained 36.8 ms frames: the first late window (<= 24 frames, <= 0.9 s) starts one window without FG on FULL
-       (was: a blind step to LITE). The game is on time without us -> our cost -> CV_GOV_LITE (gmv_gather + 9x1 egomo
-       lite). The first two frames after the window without FG are cold (no frame was built during it, history is
-       rebuilt; was: zero cold frames on a blind step); the third one is warm */
+    /* Sustained 36.8 ms frames: the long window (96 frames) starts one window without FG on FULL. The game is on time
+       without us (48 frames) -> back on FULL for its own fresh window, still 36.8 ms -> our cost (significant after 48
+       frames) -> CV_GOV_LITE (gmv_gather + 9x1 egomo lite). GOVFULL 2026-11-27: was the first late 24-frame window and
+       LITE straight after the window without FG */
     log_clear();
     sim_dt_us = 36800u; sim_ego_ticks = 160000u;   /* ~5.8 ms total GPU -> our cost caused the miss */
-    { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 24); frame(1, 0.f, "gov_late_full"); } }
+    { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 2 * 96); frame(1, 0.f, "gov_late_full"); } }
     ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas_tier == CV_GOV_FULL && seen("one window without FG"));
-    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 24); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u && seen("our cost (one tier down"));
+    { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 48); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
+    { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 96); frame(1, 0.f, "gov_check_full"); } }
+    ASSERT(cv_gov_trial == 2u && seen("our cost (one tier down"));
     frame(1, 0.f, "gov_lite_cold");
     frame(1, 0.f, "gov_lite_cold");
     frame(1, 0.f, "gov_lite_dcb");
@@ -1813,37 +1815,40 @@ int main(void)
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
     }
 
-    /* LITE is still late: its first full window, judged against the window without FG, says our cost too ->
-       CV_GOV_CHEAP (f1q=0 + egomo lite), whose first window is judged the same way: still our cost there -> the
-       cheapest tier stays, no second window without FG (was: blind step to CHEAP, then measured there) and none
-       before the pause is over */
-    { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 30); frame(1, 0.f, "gov_trial_lite"); } }
-    ASSERT(seen("trial of tier 1 (after our cost on tier 0)") && seen("our cost too, one tier down"));
+    /* LITE is still late: its first window, judged against the window without FG, says our cost too ->
+       CV_GOV_CHEAP (f1q=0 + egomo lite), judged the same way: still our cost there -> the cheapest tier stays, no
+       second window without FG and none before the pause is over */
+    { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_lite"); } }
+    ASSERT(seen("trial of tier 1:") && seen("our cost (one tier down"));
     log_clear();
     sim_dt_us = 43000u; sim_ego_ticks = 55000u;
-    { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 30); frame(1, 0.f, "gov_trial_cheap"); } }
+    { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_cheap"); } }
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas && seen("staying on the cheapest tier"));
     log_clear();
     frames(48, 1, "gov_ours_quiet");
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !seen("one window without FG"));
 
-    /* Recovery to 30 fps: probes 2 -> 1 after 15 s, then if probe fails backoff doubles to 30 s, then 1 -> 0 smoothly */
+    /* Recovery to 30 fps: on time for 15 s (a long window first) -> probe 2 -> 1; the probe 36.8 ms against 33.3 on
+       CHEAP is our cost at its first block -> back, the pause doubles to 30 s; then 1 and 0 smoothly */
     sim_dt_us = 33333u; sim_ego_ticks = 50000u;
+    frames(100, 1, "gov_ok_window");
     sim_now += 16000000ull;
-    frames(60, 1, "gov_probe_2to1");
+    frames(24, 1, "gov_probe_2to1");
     ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_probing == 1u && seen("probe tier 2 -> 1"));
     sim_dt_us = 36800u; sim_ego_ticks = 160000u;
     frames(24, 1, "gov_probe_fail");
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_backoff == 1u);   /* backoff grew 15 s -> 30 s */
     sim_dt_us = 33333u; sim_ego_ticks = 50000u;
+    frames(100, 1, "gov_ok_window2");
     sim_now += 16000000ull;
-    frames(60, 1, "gov_pause_16s_not_enough");
+    frames(24, 1, "gov_pause_16s_not_enough");
     ASSERT(cv_gov_tier == CV_GOV_CHEAP);   /* 16 s < 30 s backoff */
     sim_now += 16000000ull;
-    frames(10, 1, "gov_probe_30s");
+    frames(24, 1, "gov_probe_30s");
     ASSERT(cv_gov_tier == CV_GOV_LITE);
-    sim_now += 31000000ull;
-    frames(60, 1, "gov_probe_1to0");
+    frames(200, 1, "gov_probe_kept");       /* the probe kept after its long window, the pause back to 15 s */
+    sim_now += 16000000ull;
+    frames(24, 1, "gov_probe_1to0");
     ASSERT(cv_gov_tier == CV_GOV_FULL);
     frame(1, 0.f, "gov_back_pcnet");
     {
