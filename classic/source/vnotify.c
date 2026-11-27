@@ -173,8 +173,8 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
             snprintf(t, sizeof(t), "VCFG: canvas off (%s) - classic next launch", vn_reason_en(s));
         }
         break;
-    case VN_LADDER_NATIVE_60:
-        snprintf(t, sizeof(t), "VCFG: already 60 fps - FG not needed");
+    case VN_LADDER_NATIVE_60:   // a = 1: late60 armed for this launch (main.c ladder_finish_frame120)
+        snprintf(t, sizeof(t), a ? "VCFG: already 60 fps - FG starts if it drops to 30" : "VCFG: already 60 fps - FG not needed");
         break;
     case VN_LADDER_SCAN_ONLY:
         // "... RESTART": this launch learned that the next one must reserve display memory before the game's arenas
@@ -196,6 +196,17 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         }
         break;
     case VN_CAM:           snprintf(t, sizeof(t), "VCFG: camera found"); break;
+    case VN_LADDER_LATE60:
+        if (a == 0u)
+            snprintf(t, sizeof(t), "VCFG: 30 fps now - FG could not start (%s)", vn_reason_en(s));
+        else if (a == 2u)
+            snprintf(t, sizeof(t), b == 10u ? "VCFG: 30 fps now - 10-bit FG started (external pool)"
+                                            : "VCFG: 30 fps now - FG started (external pool)");
+        else if (a == 3u)
+            snprintf(t, sizeof(t), "VCFG: 30 fps now - 10-bit FG started");
+        else
+            snprintf(t, sizeof(t), b ? "VCFG: 30 fps now - FG started (lite)" : "VCFG: 30 fps now - FG started");
+        break;
     default: break;
     }
     return vn_copy_utf8(out, cap, t);
@@ -217,7 +228,7 @@ static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        k == VN_CAM || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        k == VN_CAM || k == VN_LADDER_LATE60 || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 

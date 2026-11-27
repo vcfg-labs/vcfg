@@ -34,6 +34,8 @@ enum {
     VN_LADDER_NATIVE_60, // frame-120 ladder step 5: native 60 fps, FG not needed
     VN_LADDER_SCAN_ONLY, // frame-120 ladder step 5: <=30 fps native + PM4/profile scan-only (a = shortfall*10 or w, b = fmt or h, s = reason)
     VN_CAM,              // cam_cb: camera ViewProj confirmed in the shadow (30/30 good checks)
+    VN_LADDER_LATE60,    // late canvas start after native_60fps + >= 8 s at 30 fps (a = step 1/2/3 started, 0 failed: s = reason;
+                         // b = lite mode, or 10 for 10-bit in the pool)
     VN_KINDS
 };
 
