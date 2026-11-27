@@ -79,7 +79,8 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--work", default=str(ROOT / "build" / "rehearse"))
+    # outside any git repository: keygen.py refuses to write private keys (even throwaway ones) inside one
+    ap.add_argument("--work", default=str(pathlib.Path(__import__("tempfile").gettempdir()) / "vcfg-rehearse"))
     work = pathlib.Path(ap.parse_args().work).resolve()
     if work.exists():   # git objects are read-only on Windows
         shutil.rmtree(work, onerror=lambda fn, path, exc: (os.chmod(path, stat.S_IWRITE), fn(path)))
@@ -105,6 +106,8 @@ def main() -> int:
     # 1. throwaway keys (scratch only)
     keys = work / "throwaway_keys"
     r = run([PY, str(UPD / "keygen.py"), "--out-dir", str(keys)])
+    if not (keys / "vcfg_update_primary_pub.hex").exists():
+        print("FAIL  keygen.py throwaway pair: no key written (is --work inside a git repository?)"); return 1
     pk0 = (keys / "vcfg_update_primary_pub.hex").read_text().strip()
     pk1 = (keys / "vcfg_update_next_pub.hex").read_text().strip()
     priv = keys / "vcfg_update_primary_priv.pem"
