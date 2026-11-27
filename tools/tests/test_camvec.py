@@ -12,6 +12,10 @@
       me1 (mid grid, bilateral): prev at m + ceil(d/2), cur at m - floor(d/2) (me3.ll:257-258, @bsad);
     within 1 level px on >= 90 % of the textured blocks, and the opposite sign (or the swapped pair: B as the reference)
     must be clearly worse on >= 90 % of them. A wrong sign / scale / reference therefore fails this test.
+ C. RULE RW (round 8, me3r.ll): the bound is phase B's own half range (read from me3.ll), and a model of me3r's phase A /
+    phase B (keys, bias, lanes and constants read from the IR; the SAD itself is a plain 8x8 model) on a pan inside the
+    window (camera NOT offered: the result is me3's, bit for bit, on every block), a pan beyond it with the temporal
+    centre lost (offered, the camera wins, finds the pan; me3 misses it) and with the temporal centre tracking (not offered).
 """
 import pathlib
 import re
@@ -59,7 +63,14 @@ def part_a():
               'cv_c236_cv_page + CV_C236_CVT_OFF', 'C236_DISPATCH(15u, 12u)'):
         assert s in ct, s
     assert 'CV_C236_CVS_OFF 0xFA0u' in ct and 'CV_C236_CVT_OFF 0xF00u' in ct
-    mc = (SRC / 'main.c').read_text(encoding='utf-8')
+    # R8 flag modes: 1 = RW me3 (me3r) + me1c, 5 = me3c (round 7) + me1c, 2 = me1c, 3 = me3r; me3r code in the A3 tail
+    for s in ("*q == '5' ? 5u", 'cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : 2u;',
+              'if (cv_c236_cv_pend & 4u) { C236_SET_ABS(wk + CV_C236_ME3C_AT, ME3C_RSRC1, ME3C_RSRC2);',
+              'else if (cv_c236_cv_pend & 1u) { C236_SET_ABS(wk + CV_C236_ME3R_AT, ME3R_RSRC1, ME3R_RSRC2);',
+              'memcpy(w + CV_C236_ME3R_AT, me3r_code, ME3R_NWORDS * 4u);',
+              '_Static_assert(CV_C236_ME3R_AT + ME3R_NWORDS * 4u <= CV_C236_A3 + CV_C236_A3_BYTES'):
+        assert s in ct, s
+    mc =(SRC / 'main.c').read_text(encoding='utf-8')
     assert 'g_gpu + SLOT0 + slot * SLOT_SZ + 0xE00' in mc, 'the flip tail of the slot page (the R7 collision)'
     offs = [int(x) for x in re.findall(r'make_v\(tb \+ (\d+)', ct)]
     assert max(offs) * 4 + 16 <= 0x300, ('a 2.36 table entry reaches the slot page tail at 0xE00', max(offs))
@@ -195,9 +206,140 @@ def part_b():
     print(out, end='')
 
 
+def rw_consts():
+    """RULE RW in me3r.ll: the bound and the phase-A / phase-B constants, read from the shaders themselves."""
+    m3 = (SH / 'me3.ll').read_text(encoding='utf-8')
+    mc = (SH / 'me3c.ll').read_text(encoding='utf-8')
+    mr = (SH / 'me3r.ll').read_text(encoding='utf-8')
+    rx = int(re.search(r'%ox = sub i32 %oxu, (\d+)', m3).group(1))
+    ry = int(re.search(r'%oy = sub i32 %oyu, (\d+)', m3).group(1))
+    w = 2 * rx + 1
+    assert f'%oxu = urem i32 %kc, {w}' in m3 and f'%kv = icmp ult i32 %gk, {w * (2 * ry + 1)}' in m3
+    lam = 1 << int(re.search(r'%pen = shl i32 %a, (\d+)', m3).group(1))
+    bias = int(re.search(r'%ba = select i1 %is12, i32 (\d+), i32 0', mr).group(1))
+    # the bound is phase B's half range, not a constant of its own: 2|d| > RX (x) or 2|d| > RY (y), for zero AND temporal
+    for v, c in (('%rwz0 = icmp sgt i32 %rwzx', rx), ('%rwz1 = icmp sgt i32 %rwzy', ry),
+                 ('%rwt0 = icmp sgt i32 %rwtx', rx), ('%rwt1 = icmp sgt i32 %rwty', ry)):
+        assert f'{v}, {c}\n' in mr, v
+    for l in ('%rwzx = shl i32 %rwzx0, 1', '%rwtx1 = sub i32 %cdx, %tdx', '%rwf = and i1 %rwz, %rwt',
+              '%rwcx = select i1 %rwf, i32 %cdx, i32 %tdx', '%ax = select i1 %is2, i32 %rwcx, i32 %ax1',
+              '%cvoldo = call i32 @llvm.amdgcn.raw.buffer.atomic.add.i32(i32 %rwfi, <4 x i32> %cvvst, i32 24, i32 0, i32 0)'):
+        assert l in mr, l
+    # me3r = me3c + the RW lines (one select pair replaced), nothing else
+    a, b = mc.splitlines(), mr.splitlines()
+    gone = [l for l in a if l not in set(b)]
+    assert [l for l in gone if not l.startswith(';')] == ['  %ax = select i1 %is2, i32 %cdx, i32 %ax1',
+                                                         '  %ay = select i1 %is2, i32 %cdy, i32 %ay1'], gone
+    new = [l for l in b if l not in set(a)]
+    assert all(l.strip().startswith(';') or '%rw' in l or '%cvoldo' in l for l in new), [l for l in new if '%rw' not in l and not l.strip().startswith(';')][:4]
+    # the phase-A key and phase-B cost the model below implements
+    assert '%ca0 = add i32 %sa, 256' in mr and '%ca = sub i32 %ca0, %ba' in mr and '%kah = shl i32 %ca, 8' in mr
+    assert '%ka = or i32 %kah, %tid' in mr and '%nlan = select i1 %cok, i32 3, i32 2' in mr
+    assert '%c0 = add i32 %s, 256' in m3 and '%kh = shl i32 %c, 9' in m3 and '%key = or i32 %kh, %kc' in m3
+    return rx, ry, lam, bias
+
+
+C_MAIN = r'''
+static unsigned char P8[135][240], C8[135][240];
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+/* SAD MODEL (cur block at X, prev at X + d, clamped samples); the selection logic around it is me3r's, constants from the IR */
+static unsigned sadm(int X, int Y, int dx, int dy)
+{ unsigned s = 0; for (int oy = 0; oy < 8; oy++) for (int ox = 0; ox < 8; ox++) {
+    int a = P8[clampi(Y + oy + dy, 0, 134)][clampi(X + ox + dx, 0, 239)], b = C8[clampi(Y + oy, 0, 134)][clampi(X + ox, 0, 239)];
+    s += (unsigned)(a > b ? a - b : b - a); } return s; }
+/* mode 0 = me3 (2 lanes), 5 = me3c (camera always offered), 1 = me3r (RULE RW). Returns the phase-B vector; *won / *off */
+static void me3_model(int mode, int X, int Y, int tx, int ty, int cok, int cx, int cy, int *vx, int *vy, int *won, int *off)
+{
+    int rwz = 2 * abs(cx) > RX || 2 * abs(cy) > RY, rwt = 2 * abs(cx - tx) > RX || 2 * abs(cy - ty) > RY, rwf = rwz && rwt;
+    int lx[3] = { 0, tx, mode == 1 ? (rwf ? cx : tx) : cx }, ly[3] = { 0, ty, mode == 1 ? (rwf ? cy : ty) : cy };
+    int nl = mode && cok ? 3 : 2;
+    unsigned best = 0xFFFFFFFFu;
+    for (int l = 0; l < nl; l++) {
+        unsigned k = ((sadm(X, Y, lx[l], ly[l]) + 256u - (l ? (unsigned)BIAS : 0u)) << 8) | (unsigned)l;
+        if (k < best) best = k; }
+    int wa = (int)(best & 255u), ccx = wa == 1 ? tx : wa == 2 ? cx : 0, ccy = wa == 1 ? ty : wa == 2 ? cy : 0;
+    unsigned bb = 0xFFFFFFFFu;
+    for (int k = 0; k < (2 * RX + 1) * (2 * RY + 1); k++) {
+        int ox = k % (2 * RX + 1) - RX, oy = k / (2 * RX + 1) - RY;
+        unsigned c = ((sadm(X, Y, ccx + ox, ccy + oy) + 256u + (unsigned)LAM * (unsigned)(abs(ox) + abs(oy))) << 9) | (unsigned)k;
+        if (c < bb) bb = c; }
+    int kb = (int)(bb & 511u);
+    *vx = ccx + kb % (2 * RX + 1) - RX; *vy = ccy + kb / (2 * RX + 1) - RY;
+    *won = wa == 2; *off = mode == 1 ? (cok && rwf) : (mode == 5 && cok);
+}
+int main(void)
+{
+    /* three pans of the sky dome (A = T-1 at yaw 0): inside the window, beyond it with the temporal centre lost (0), and
+       beyond it with the temporal centre tracking (= the camera vector) */
+    const double yawB[2] = { 0.0175, 0.150 };
+    for (int pan = 0; pan < 2; pan++) {
+        double MA[16], MB[16];
+        make_vp(0.0, 0.0, MA); make_vp(yawB[pan], 0.004, MB);
+        uint32_t wa[16], wb[16];
+        for (int i = 0; i < 16; i++) { float a = (float)MA[i], b = (float)MB[i]; memcpy(&wa[i], &a, 4); memcpy(&wb[i], &b, 4); }
+        cam_vp_t va, vb;
+        ASSERT(cam_extract_vp_at(wa, 16, 0, CAM_LAYOUT_ROW, &va) && cam_extract_vp_at(wb, 16, 0, CAM_LAYOUT_ROW, &vb));
+        cam_hom_t hom;
+        ASSERT(cam_homography(&va, &vb, &hom) == CAM_HOM_OK);
+        cam_hom_zfix_n(&hom, &vb, 1, 0.0);
+        double mx = 0; for (int i = 0; i < 16; i++) { double a = fabs(hom.h[i]); if (a > mx) mx = a; }
+        float h[16]; for (int i = 0; i < 16; i++) h[i] = (float)(hom.h[i] / mx);
+        for (int y = 0; y < 135; y++) for (int x = 0; x < 240; x++) {
+            double a = tex(0.0, 0.0, x * 8 + 4, y * 8 + 4), b = tex(yawB[pan], 0.004, x * 8 + 4, y * 8 + 4);
+            P8[y][x] = (unsigned char)clampi((int)(a + 0.5), 0, 255); C8[y][x] = (unsigned char)clampi((int)(b + 0.5), 0, 255); }
+        for (int tmode = 0; tmode < 2; tmode++) {   /* temporal centre: 0 = lost (zero), 1 = tracking (= the camera vector) */
+            int n = 0, same = 0, off = 0, won = 0, hit_r = 0, hit_0 = 0, hit_5 = 0, same5 = 0; double mdx = 0;
+            for (int by = 2; by < 15; by++) for (int bx = 5; bx < 25; bx++) {
+                float v[2];
+                camvec_host(h, (float)(64 * bx + 32), (float)(64 * by + 32), 0.0f, v);
+                int cx = rnd(v[0] * 0.125f), cy = rnd(v[1] * 0.125f), tx = tmode ? cx : 0, ty = tmode ? cy : 0;
+                int X = 8 * bx, Y = 8 * by, ax, ay, a0x, a0y, a5x, a5y, w1, o1, w0, o0, w5, o5;
+                me3_model(1, X, Y, tx, ty, 1, cx, cy, &ax, &ay, &w1, &o1);
+                me3_model(0, X, Y, tx, ty, 1, cx, cy, &a0x, &a0y, &w0, &o0);
+                me3_model(5, X, Y, tx, ty, 1, cx, cy, &a5x, &a5y, &w5, &o5);
+                n++; off += o1; won += w1; mdx += v[0];
+                if (!o1 && ax == a0x && ay == a0y) same++;
+                if (o1 && ax == a5x && ay == a5y) same5++;
+                hit_r += abs(ax - cx) <= 1 && abs(ay - cy) <= 1;
+                hit_0 += abs(a0x - cx) <= 1 && abs(a0y - cy) <= 1;
+                hit_5 += abs(a5x - cx) <= 1 && abs(a5y - cy) <= 1;
+            }
+            printf("C %s pan (mean camera dx %.1f display px = %.1f L3 px), temporal %s: RW offered %d/%d, camera won %d | "
+                   "RW == me3 on %d of the %d not offered | RW == me3c on %d of the %d offered | at the camera vector (+-1 L3 px): "
+                   "RW %d, me3 %d, me3c %d\n", pan ? "BEYOND-window" : "inside-window", mdx / n, mdx / n / 8.0,
+                   tmode ? "tracking" : "lost", off, n, won, same, n - off, same5, off, hit_r, hit_0, hit_5);
+            if (pan == 0 || tmode == 1) {
+                ASSERT(off == 0 && won == 0 && same == n);        /* not offered: bit-identical to camvec off */
+            } else {
+                ASSERT(off * 10 >= n * 9 && same5 == off);        /* offered (beyond the reach of zero) = round 7's centre */
+                ASSERT(hit_r * 10 >= n * 9 && hit_0 * 10 < n * 2);  /* the camera wins and finds the pan; me3 alone misses it */
+                ASSERT(won * 10 >= n * 9);
+            }
+        }
+    }
+    printf("C RULE RW: inside the window (or near the temporal centre) the camera is not offered and me3r == me3; beyond it the "
+           "camera is offered and wins\n");
+    return 0;
+}
+'''
+
+
+def part_c():
+    rx, ry, lam, bias = rw_consts()
+    print(f'C constants from the IR: phase B +-{rx} x +-{ry} L3 px (= +-{8 * rx} x +-{8 * ry} full-res px), LAM3 {lam}/px, '
+          f'phase-A bias {bias}; RW bound 2|d| > {rx} / {ry} L3 px, i.e. |d| >= {rx // 2 + 1} / {ry // 2 + 1} L3 px '
+          f'(> {4 * rx} / {4 * ry} full-res px)')
+    pre = B_MAIN.split('int main(void)')[0]
+    defs = f'#define RX {rx}\n#define RY {ry}\n#define LAM {lam}\n#define BIAS {bias}\n'
+    out = T.run_c('camvec_c', T.PRE + 'extern double fabs(double);\nextern int abs(int);\n' + defs + pre + C_MAIN,
+                  T.camvec_module())
+    print(out, end='')
+
+
 def main():
     part_a()
     part_b()
+    part_c()
     print('test_camvec: all checks passed')
 
 

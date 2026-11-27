@@ -234,15 +234,16 @@ static uint32_t cv_c236_zc_okprev;
 #define CV_C236_CV8_AT (CV_C236_CV + 0x11000u)
 #define CV_C236_ME3C_AT (CV_C236_CV8_AT + ((CV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
 #define CV_C236_ME1C_AT (CV_C236_ME3C_AT + ((ME3C_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_ME3R_AT (CV_C236_ME1C_AT + ((ME1C_NWORDS * 4u + 0xFFu) & ~0xFFu))   /* R8: me3c + RULE RW */
 #define CV_C236_CV_FILE "/data/bb_probe/camvec"
 _Static_assert(CV_C236_A3 + 0x13000u + CV_C236_ZCW_BYTES <= CV_C236_CV, "CAMVEC after ZCAM's data");
 _Static_assert(120u * 68u * 8u <= 0x10000u && 30u * 17u * 8u <= 0x1000u, "CAM1 / CAM3 sizes");
-_Static_assert(CV_C236_ME1C_AT + ME1C_NWORDS * 4u <= CV_C236_A3 + CV_C236_A3_BYTES, "CAMVEC code inside the A3 tail");
+_Static_assert(CV_C236_ME3R_AT + ME3R_NWORDS * 4u <= CV_C236_A3 + CV_C236_A3_BYTES, "CAMVEC code inside the A3 tail");
 static volatile uint32_t cv_c236_cvm;
 static uint32_t cv_c236_cvm_logged = 0xFFFFFFFFu, cv_c236_cv_code, cv_c236_cv_pend, cv_c236_cv_zrev;
 static const uint32_t *cv_c236_cv_zt;            /* the canvas table's game-depth T# of this build, NULL: none */
 static uint32_t cv_c236_cv_tier, cv_c236_cv_pairs, cv_c236_cv_fb, cv_c236_cv_me3f, cv_c236_cv_me1f;
-static uint64_t cv_c236_cv_st[6];                /* the 6 statistics dwords (me3c / me1c headers) */
+static uint64_t cv_c236_cv_st[7];                /* the 7 statistics dwords (me3c / me3r / me1c headers) */
 static uint8_t *cv_c236_cv_page;                 /* the canvas page of this build (canvas_live.h, CV_CAMCAP) */
 static uint32_t cv_c236_cr_seq;                     /* camraw (dev): the emitted frame and the CPU addresses of its */
 static uint64_t cv_c236_cr_l2, cv_c236_cr_fc, cv_c236_cr_zb;   /* L2 luma of B, F cur, depth_near of B */
@@ -360,12 +361,13 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
         if (g) { if (!fgets(b, sizeof(b), g)) b[0] = 0; fclose(g); }
         const char *q = b;
         while (*q == ' ' || *q == '\t') q++;
-        uint32_t m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : 0u;
+        uint32_t m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : *q == '5' ? 5u : 0u;
         if (!gv_camcap_on()) m = 0u;
         __atomic_store_n(&cv_c236_cvm, m, __ATOMIC_RELEASE);
         if (m != cv_c236_cvm_logged) {
-            lg("C236: camvec %s (" CV_C236_CV_FILE ")\n", m == 1u ? "me3 centre + me1 slot 9" : m == 2u ? "me1 slot 9 only" :
-               m == 3u ? "me3 centre only" : "off");
+            lg("C236: camvec %s (" CV_C236_CV_FILE ")\n", m == 1u ? "me3 centre by the reach rule RW + me1 slot 9" :
+               m == 5u ? "unconditional me3 centre (round 7) + me1 slot 9" : m == 2u ? "me1 slot 9 only" :
+               m == 3u ? "me3 centre by the reach rule RW only" : "off");
             cv_c236_cvm_logged = m;
         }
     }
@@ -482,6 +484,7 @@ static int cv_c236_alloc(const char *when)
         memcpy(w + CV_C236_CV8_AT, cv8_code, CV8_NWORDS * 4u);
         memcpy(w + CV_C236_ME3C_AT, me3c_code, ME3C_NWORDS * 4u);
         memcpy(w + CV_C236_ME1C_AT, me1c_code, ME1C_NWORDS * 4u);
+        memcpy(w + CV_C236_ME3R_AT, me3r_code, ME3R_NWORDS * 4u);
         cv_c236_cv_code = 1u;
     }
 #endif
@@ -672,7 +675,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
                 make_v(tb + 168, wk + CV_C236_CAM3, 30u * 17u * 8u);       /* +0x2A0 V#CAM3 */
                 make_v(tb + 172, wk + CV_C236_CAM1, 120u * 68u * 8u);      /* +0x2B0 V#CAM1 */
                 make_v(tb + 180, (uint64_t)(uintptr_t)cst, 32u);           /* +0x2D0 V#CAMST */
-                cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 3u ? 1u : 2u;   /* bit 0 me3c, bit 1 me1c */
+                cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : 2u;   /* bit 0 me3 camera, bit 1 me1c, bit 2 me3c (no RW) */
                 cv_c236_cv_pairs++;
                 uint64_t ctab = (uint64_t)(uintptr_t)ct;
                 *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ctab; *p++ = (uint32_t)(ctab >> 32);
@@ -681,7 +684,8 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
             } else cv_c236_cv_fb++;
         }
     }
-    if (cv_c236_cv_pend & 1u) { C236_SET_ABS(wk + CV_C236_ME3C_AT, ME3C_RSRC1, ME3C_RSRC2); cv_c236_cv_me3f++; }
+    if (cv_c236_cv_pend & 4u) { C236_SET_ABS(wk + CV_C236_ME3C_AT, ME3C_RSRC1, ME3C_RSRC2); cv_c236_cv_me3f++; }
+    else if (cv_c236_cv_pend & 1u) { C236_SET_ABS(wk + CV_C236_ME3R_AT, ME3R_RSRC1, ME3R_RSRC2); cv_c236_cv_me3f++; }
     else
 #endif
     SET_PASS(g_sh8_off[1], ME3_RSRC1, ME3_RSRC2);
@@ -857,7 +861,7 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     }
     if (cv_c236_cv_pend && cv_c236_cr_seq == cv_pending_seq) {   /* CAMVEC: the harvested frame ran cv8 */
         const volatile uint32_t *cst = (const volatile uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_C236_CVS_OFF);
-        for (int i = 0; i < 6; i++) cv_c236_cv_st[i] += cst[i];
+        for (int i = 0; i < 7; i++) cv_c236_cv_st[i] += cst[i];
     }
     if (gv_camraw_on() && cv_c236_cr_seq && cv_c236_cr_seq == cv_pending_seq) {   /* camraw (dev): read only */
         const volatile uint8_t *l2 = cv_c236_cr_l2 ? (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2 : NULL;
@@ -941,14 +945,16 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     if (cv_c236_cv_tier) {
         const uint64_t *q = cv_c236_cv_st;
         lg("C236 camvec: mode %u | frames with a pair %u of %u tier frames | me3: the camera centre won and differs from zero and "
-           "temporal by > 1 L3 px in %.1f %% of %llu blocks with a camera vector (won at all %.1f %%, %u me3c frames) | me1: slot 9 won "
+           "temporal by > 1 L3 px in %.1f %% of %llu blocks with a camera vector (offered: passed the reach test %.1f %%, won at all "
+           "%.1f %%, %u me3 camera frames) | me1: slot 9 won "
            "with the camera > 1 L1 px from gm8 in %.1f %% of %llu blocks (%u me1c frames, gm8 fallback frames %u) | mean |camera - gm8| "
            "%.2f L1 px | cv8 11,520 lanes x 4 depth loads per frame, in the me3 column\n", __atomic_load_n(&cv_c236_cvm, __ATOMIC_RELAXED),
            cv_c236_cv_pairs, cv_c236_cv_tier, q[1] ? 100.0 * (double)q[0] / (double)q[1] : 0.0, (unsigned long long)q[1],
+           q[1] ? 100.0 * (double)(__atomic_load_n(&cv_c236_cvm, __ATOMIC_RELAXED) == 5u ? q[1] : q[6]) / (double)q[1] : 0.0,
            q[1] ? 100.0 * (double)q[5] / (double)q[1] : 0.0, cv_c236_cv_me3f, q[3] ? 100.0 * (double)q[2] / (double)q[3] : 0.0,
            (unsigned long long)q[3], cv_c236_cv_me1f, cv_c236_cv_fb, q[3] ? (double)q[4] / (double)q[3] : 0.0);
         cv_c236_cv_tier = cv_c236_cv_pairs = cv_c236_cv_fb = cv_c236_cv_me3f = cv_c236_cv_me1f = 0u;
-        for (int i = 0; i < 6; i++) cv_c236_cv_st[i] = 0u;
+        for (int i = 0; i < 7; i++) cv_c236_cv_st[i] = 0u;
     }
 #endif
     if (cv_c236_ord_n) {
