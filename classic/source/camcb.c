@@ -1670,7 +1670,7 @@ int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty)
         if (cam_wd_vote(&ts->wd, vote)) {   // R11b: back to searching (vote only) with a backoff; the 3rd drop = off
             ts->drops++;
             if (ts->drops >= CAM_TS_DROPS_MAX) { ts->state = CAM_TS_DROPPED; return CAM_TS_EV_DROPPED; }
-            ts->state = CAM_TS_SEARCH; ts->run = 0; ts->dmot = 0.f; ts->cand_fail = 0;
+            ts->state = CAM_TS_SEARCH; ts->run = 0; ts->dmot = 0.f; ts->cand_fail = 0; ts->fail_t = 0;
             ts->k_need = CAM_TS_K << ts->drops;
             return CAM_TS_EV_REARM;
         }
@@ -1691,9 +1691,16 @@ int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty)
         }
     } else if (vote == CAM_VOTE_FAIL) {
         ts->run = 0; ts->dmot = 0.f;
-        if (++ts->cand_fail >= CAM_TS_M) { ts->cand_fail = 0; ts->switches++; return CAM_TS_EV_SWITCH; }
+        if (ts->now_us && ts->fail_t && ts->now_us - ts->fail_t < CAM_TS_FAIL_SPACE_US) { ts->fail_burst++; return CAM_TS_EV_NONE; }
+        ts->fail_t = ts->now_us;   // R12c: a new episode
+        if (++ts->cand_fail >= CAM_TS_M) { ts->cand_fail = 0; ts->fail_t = 0; ts->switches++; return CAM_TS_EV_SWITCH; }
     }
     return CAM_TS_EV_NONE;
+}
+
+int cam_ts_idle(uint64_t now_us, uint64_t t_act, uint32_t tier_frames, uint32_t idle_drops)
+{
+    return idle_drops < CAM_TS_IDLE_MAX && t_act && now_us - t_act >= CAM_TS_IDLE_US && tier_frames >= CAM_TS_IDLE_FRAMES;
 }
 
 #endif   /* CAMTRUST */

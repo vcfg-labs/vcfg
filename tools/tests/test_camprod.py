@@ -22,6 +22,7 @@
     the code's asserts use; ORDSEL's offsets from gd8 / rs8; CAMVEC outside the tier's work).
  G. R12b: the stream scan (camcb.c cam_ud_first) on synthetic PM4 streams, and the follow over a session against
     fee26a0 (the console case: the game one frame ahead at an even 30, walks that time out -> the cascade).
+ H. R12c: transition fails count as one episode, a candidate that never votes is dropped and the search goes round.
  C. R9b memory (the real gv.c gvcam_map_block / gvcam_unmap_block on stubs): enough FlexibleMemory -> FlexibleMemory as
     today; below need + 16 MB on the no-vector path -> DirectMemory (main.c alloc_gv_dm_only: its 256 MB margin, no
     FlexibleMemory fallback), kept mapped and reused; refused -> NULL and 'not mapped' (the camera stays off); a title
@@ -921,6 +922,117 @@ def part_g():
           'under g_lock, only for an inline V# binding')
 
 
+H_MAIN = r"""
+#include <string.h>
+#include "camcb.c"
+/* R12c: the search must not lose the right camera to a scene transition, nor sit for good on a candidate that never
+   votes. (1) cam_ts_vote with the IO thread's clock (now_us): fails < CAM_TS_FAIL_SPACE_US after the last counted one are
+   one episode. (2) cam_ts_idle + the round of camcap.h camtrust_io (modelled: the failed list becomes {the idle one}). */
+static int passes(cam_ts_t *ts, uint64_t *t, int n)
+{   /* passing moving pairs, 0.2 s apart, with a change of motion (tx 10, 12, 14 ...) */
+    int ev = CAM_TS_EV_NONE;
+    for (int i = 0; i < n && ev != CAM_TS_EV_TRUSTED; i++) {
+        ts->now_us = *t; *t += 200000ull;
+        ev = cam_ts_vote(ts, CAM_VOTE_PASS, 10.f + 2.f * (float)i, 1.f);
+    }
+    return ev;
+}
+int main(void)
+{
+    cam_ts_t ts; uint64_t t;
+    /* 1. run C: the right camera, 4 fails in 0.8 s in a transition, then healthy play: trusted after the usual 5 passes */
+    memset(&ts, 0, sizeof(ts)); t = 10000000ull;
+    int ev = CAM_TS_EV_NONE, sw = 0;
+    for (int i = 0; i < 4; i++) { ts.now_us = t; t += 200000ull; ev = cam_ts_vote(&ts, CAM_VOTE_FAIL, 0.f, 0.f); sw |= ev == CAM_TS_EV_SWITCH; }
+    ASSERT(!sw && ts.cand_fail == 1u && ts.fail_burst == 3u);
+    ev = passes(&ts, &t, 5);
+    ASSERT(ev == CAM_TS_EV_TRUSTED && ts.state == CAM_TS_TRUSTED && ts.pass == 5u);
+    /* the same without the clock (fee26a0 / da46320): the 4th fail switched the candidate */
+    memset(&ts, 0, sizeof(ts)); sw = 0;
+    for (int i = 0; i < 4; i++) sw |= cam_ts_vote(&ts, CAM_VOTE_FAIL, 0.f, 0.f) == CAM_TS_EV_SWITCH;
+    ASSERT(sw);
+    printf("H transition: 4 fails in 0.8 s count as 1 episode (before: switched); then 5 passes -> trusted\n");
+    /* 2. a truly wrong camera: it fails every vote (0.2 s apart) -> still switched, after 3 x 2 s = 6 s of fails */
+    memset(&ts, 0, sizeof(ts)); t = 5000000ull;
+    uint64_t t0 = t, t_sw = 0;
+    for (int i = 0; i < 200 && !t_sw; i++) {
+        ts.now_us = t;
+        if (cam_ts_vote(&ts, CAM_VOTE_FAIL, 0.f, 0.f) == CAM_TS_EV_SWITCH) t_sw = t;
+        t += 200000ull;
+    }
+    ASSERT(t_sw && t_sw - t0 >= 3u * CAM_TS_FAIL_SPACE_US && t_sw - t0 <= 3u * CAM_TS_FAIL_SPACE_US + 200000ull);
+    /* ... and one that passes now and then pays fails back but fails on 4 separate episodes still goes */
+    memset(&ts, 0, sizeof(ts)); t = 5000000ull; sw = 0;
+    for (int e = 0; e < 8 && !sw; e++) {
+        for (int i = 0; i < 3 && !sw; i++) { ts.now_us = t; t += 200000ull; sw = cam_ts_vote(&ts, CAM_VOTE_FAIL, 0.f, 0.f) == CAM_TS_EV_SWITCH; }
+        t += 3000000ull;
+    }
+    ASSERT(sw);
+    printf("H wrong camera: switched after %.1f s of failing votes (every 0.2 s); spread episodes switch too\n",
+           (double)(t_sw - t0) / 1e6);
+    /* 3. the idle rule */
+    ASSERT(!cam_ts_idle(30000000ull, 10000001ull, 900u, 0u));                    /* 20 s - 1 us */
+    ASSERT(cam_ts_idle(30000001ull, 10000001ull, CAM_TS_IDLE_FRAMES, 0u));       /* 20 s, 450 tier frames */
+    ASSERT(!cam_ts_idle(60000000ull, 10000000ull, CAM_TS_IDLE_FRAMES - 1u, 0u)); /* not in play (no tier frames) */
+    ASSERT(!cam_ts_idle(60000000ull, 10000000ull, 900u, CAM_TS_IDLE_MAX));       /* the session bound */
+    /* 4. the search over a session (camtrust_pick / camtrust_io modelled): #0 the right camera, #1 a wrong camera that
+       captures, #2 never captured. 30 tier frames / s, votes every 0.2 s from a capturing candidate.
+       An 8 s transition fails #0 on 4 separate episodes; #1 (wrong) fails; #2 gives no vote and is dropped; #0 is
+       retried and trusted */
+    {
+        int failed[3] = { 0, 0, 0 }, cur = 0, trusted = 0, idle_drops = 0, picks_of[3] = { 0, 0, 0 }, wrong_trusted = 0;
+        uint64_t now = 1000000ull, t_act = now; uint32_t frames = 0;
+        memset(&ts, 0, sizeof(ts));
+        picks_of[0] = 1;
+        for (int step = 0; step < 30 * 400 && !trusted; step++) {   /* 400 s at 30 tier frames / s */
+            now += 33333ull; frames++;
+            if (cam_ts_idle(now, t_act, frames, (uint32_t)idle_drops)) {   /* camtrust_io R12c */
+                idle_drops++;
+                for (int c = 0; c < 3; c++) failed[c] = c == cur;
+                int nx = -1; for (int c = 0; c < 3 && nx < 0; c++) if (!failed[c]) nx = c;
+                cur = nx; picks_of[cur]++; t_act = now; frames = 0; ts.fail_t = 0; ts.cand_fail = 0; ts.run = 0;
+                continue;
+            }
+            if (cur == 2 || step % 6) continue;                     /* #2 never captures; votes every 6th frame */
+            int vote;
+            double s = (double)now / 1e6;
+            if (cur == 0) vote = (picks_of[0] == 1 && s < 9.0) ? CAM_VOTE_FAIL : CAM_VOTE_PASS;   /* 8 s of transition */
+            else vote = CAM_VOTE_FAIL;                              /* #1 is wrong */
+            t_act = now; frames = 0;
+            ts.now_us = now;
+            int e = cam_ts_vote(&ts, vote, 10.f + (float)(step % 50), 1.f);
+            if (e == CAM_TS_EV_TRUSTED) { trusted = 1; wrong_trusted = cur != 0; }
+            if (e == CAM_TS_EV_SWITCH) {
+                failed[cur] = 1;
+                int nx = -1; for (int c = 0; c < 3 && nx < 0; c++) if (!failed[c]) nx = c;
+                if (nx < 0) { for (int c = 0; c < 3; c++) failed[c] = 0; nx = 0; }
+                cur = nx; picks_of[cur]++; t_act = now; frames = 0; ts.fail_t = 0;
+            }
+        }
+        ASSERT(trusted && !wrong_trusted && idle_drops >= 1 && picks_of[1] >= 1 && picks_of[2] >= 1 && picks_of[0] >= 2);
+        printf("H session: #0 failed in an 8 s transition, #1 (wrong) failed, #2 (never captured) dropped after %llu s, #0 "
+               "retried and trusted at %.1f s (idle drops %d)\n", CAM_TS_IDLE_US / 1000000ull, (double)now / 1e6, idle_drops);
+    }
+    return 0;
+}
+"""
+
+
+def part_h():
+    out = T.run_c('camprod_h', T.PRE + H_MAIN)
+    print(out, end='')
+    cc = (SRC / 'camcap.h').read_text(encoding='utf-8')
+    io = cc[cc.index('static void camtrust_io(void)'):cc.index('int gv_camvec_pair(uint32_t seq, int zrev, float h[16])')]
+    assert 'cam_ts_idle(now, CT.t_act, CT.idle_frames, CT.idle_drops)' in io and 'CT.nfailed = 1; CT.rounds++;' in io
+    assert 'CT.ts.now_us = now;' in io and 'CT.t_act = now; CT.idle_frames = 0;' in io
+    vp = cc[cc.index('int gv_camvec_pair(uint32_t seq, int zrev, float h[16])'):cc.index('uint32_t gv_camvec_pair_gen(void)')]
+    assert 'if (g_camrun) CT.idle_frames++;' in vp
+    gc = (SRC / 'gvcam.h').read_text(encoding='utf-8')
+    assert 'why = "camera not run: FG off (scan-only)";' in gc and '"off: scan-only"' not in gc
+    print('H wiring: the IO thread clock feeds the vote, a vote resets the idle clock, the tier frames count it, the idle '
+          'drop goes round with only the idle candidate failed; the scan-only line reads "camera not run: FG off"')
+
+
 def main():
     part_a()
     part_b()
@@ -929,6 +1041,7 @@ def main():
     part_e()
     part_f()
     part_g()
+    part_h()
     print('test_camprod: all checks passed')
 
 
