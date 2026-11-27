@@ -6471,22 +6471,37 @@ static void __attribute__((unused)) late60_strike_clear(void)
 /* CAMPUB core */
 // The per-title crash guard of a feature started during the game, late60's rule for any feature: <LOG_DIR>/<kind>-<CUSA>
 // .strike written before the set-up, removed after LATE60_GOOD_FG_FRAMES good FG frames, deleted by a new plugin version
-// (late60 keeps its own four helpers: test_late60_step compiles them by name)
+// (late60 keeps its own four helpers: test_late60_step compiles them by name, and its strike stays one-shot).
+// CAMPUB2: the file holds a counter, "<kind> <n>": the sessions in a row that set the feature up and ended before the
+// good frames (a crash, or a player who quit inside those ~20 s - both leave the file). An old-format / unreadable text
+// counts as 1. The caller decides what a count means (camvec: 1 = try again and write 2, 2 = off).
 static void vstrike_path(const char *kind, char *out, size_t cap) { snprintf(out, cap, LOG_DIR "/%s-%s.strike", kind, g_title_id); }
-static int vstrike_read(const char *kind)
+static int vstrike_count(const char *txt)   // "<kind> <n>": n; anything else (old format, garbage) -> 1 (the file exists)
 {
-    char p[96];
-    vstrike_path(kind, p, sizeof(p));
-    int fd = sceKernelOpen(p, 0, 0);
-    if (fd < 0) return 0;
-    sceKernelClose(fd);
-    return 1;
+    const char *q = txt;
+    if (!q) return 1;
+    while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') q++;   // the kind token
+    while (*q == ' ' || *q == '\t') q++;
+    int n = 0, digits = 0;
+    for (; *q >= '0' && *q <= '9'; q++) { if (n < 1000) n = n * 10 + (*q - '0'); digits = 1; }
+    return digits && n >= 1 ? (n > 99 ? 99 : n) : 1;
 }
-static int vstrike_write(const char *kind)
+static int vstrike_read(const char *kind)   // 0 = no file, else the counter (>= 1)
 {
     char p[96], b[32];
     vstrike_path(kind, p, sizeof(p));
-    int n = snprintf(b, sizeof(b), "%s\n", kind);
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    b[n > 0 ? n : 0] = 0;
+    return vstrike_count(b);
+}
+static int vstrike_write(const char *kind, int count)
+{
+    char p[96], b[32];
+    vstrike_path(kind, p, sizeof(p));
+    int n = snprintf(b, sizeof(b), "%s %d\n", kind, count < 1 ? 1 : count);
     size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0 || !len) {
@@ -6518,15 +6533,17 @@ static int camvec_decide(const char *txt, const char *title)
 }
 static volatile int g_camvec_strike_armed = 0;
 static volatile uint32_t g_camvec_fg_good = 0;
-static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up
+static int g_camvec_leftover = 0;   // CAMPUB2: the strike counter found at plugin load (0 none, 1 one earlier session)
+static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up (the write stays before the map)
 {
-    if (!vstrike_write("camvec")) {
+    if (!vstrike_write("camvec", g_camvec_leftover + 1)) {
         STAGE("camvec: strike_write_fail " LOG_DIR "/camvec-%s.strike -> camera path not started", g_title_id);
         return 0;
     }
     __atomic_store_n(&g_camvec_fg_good, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_camvec_strike_armed, 1, __ATOMIC_RELEASE);
-    STAGE("camvec: armed crash guard " LOG_DIR "/camvec-%s.strike before the camera set-up", g_title_id);
+    STAGE("camvec: armed crash guard " LOG_DIR "/camvec-%s.strike (count %d) before the camera set-up%s", g_title_id,
+          g_camvec_leftover + 1, g_camvec_leftover ? ": one earlier session ended before 600 good FG frames, trying again" : "");
     return 1;
 }
 static void camvec_strike_drop(void)   // the set-up was refused: nothing runs, nothing to guard
@@ -6568,7 +6585,9 @@ static void camvec_boot(void)   // plugin_load, after gv_camcap_load (the dev ca
         d = camvec_decide(buf, g_title_id);
     }
     int pub = d == LATE60_FORCED ? 1 : d == LATE60_DEFAULT ? 2 : 0;   // gv.h CAM_PUB_*
-    int struck = pub && vstrike_read("camvec");
+    int left = pub ? vstrike_read("camvec") : 0;   // CAMPUB2: 1 = one session left it (a quick quit or a crash): try again
+    g_camvec_leftover = left >= 1 ? 1 : 0;
+    int struck = left >= 2;                          // two sessions in a row: off for the title / version
     gv_campub_set(pub, struck, alloc_gv_dm_only, camvec_scope_now, camvec_strike_arm, camvec_strike_drop);
 }
 
