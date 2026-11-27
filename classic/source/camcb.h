@@ -374,6 +374,14 @@ enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_E
 // 4 fails in 0.8 s dropped the right camera), so a candidate is failed only by CAM_TS_M episodes >= 2 s apart (>= 6 s of
 // failing). The caller sets now_us before cam_ts_vote (0 = no clock: every fail counts, as before).
 #define CAM_TS_FAIL_SPACE_US 2000000ull
+// CAMPUB: the camvec mode of the /data/bb_probe/camvec text (NULL = no file): see camcb.c
+uint32_t cam_vec_mode(const char *b);
+// CAMPUB: when the IO thread sets the camera path up for a title (camcap.h campub_io_tick). decided: 0 off, 1 forced, 2
+// default (main.c, plugin load); struck: the title's camvec strike was on the disk at load; owned: camcap / cam_mv / the dev
+// camprod_load already run their own camera; camcb: the camera search is armed (cam_cb); novec: gvcam_no_vectors (no
+// vector search, or it gave up for good); scope: FG live on the canvas (+ late60's base PS4 1080p SDR scope unless forced)
+enum { CAM_PUB_OFF = 0, CAM_PUB_FORCED = 1, CAM_PUB_DEFAULT = 2 };
+int cam_pub_choose(int decided, int struck, int owned, int camcb, int scan_only, int novec, int scope);
 typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; float t0x, t0y, dmot;
                  uint32_t drops, k_need; uint64_t now_us, fail_t; uint32_t fail_burst; } cam_ts_t;
 int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty);

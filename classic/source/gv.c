@@ -5402,6 +5402,7 @@ void gv_io_tick(void)
             gvcam_tick(io_now, GC.init);
         if (g_live && g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
         if (CF_RUN()) camfol_io_tick(io_now);
+        if (g_live) campub_io_tick();   // CAMPUB: the camera path's one-time set-up for a title without game vectors
         if (g_camcap || g_camrun) camcap_io_tick(io_now);
         if (g_camraw) camraw_io_tick(io_now);
         if (g_egomo) egomo_io_tick(io_now);

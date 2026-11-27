@@ -57,21 +57,37 @@ static void camvec_block_alloc(void)
     if (!g_camvec_blk) g_camvec_blk = g_gv_dm_only(GV_CAMVEC_BLOCK_BYTES, 0x10000u, 0 /*WB_ONION*/);
     klog("[bb_probe] camvec block: 0x%x DirectMemory %s\n", GV_CAMVEC_BLOCK_BYTES, g_camvec_blk ? "mapped" : "refused: camvec off");
 }
-// R11: CAMPROD's blocks at plugin load (main.c: the same thread and moment as alloc_gv_dm's gv buffers)
+// the harvest -> IO thread mailbox of the pixel vote (one pair in flight). CAMPUB: in DirectMemory (camprod_prealloc), not
+// 390 KB of .bss in every build; NULL until the camera path is set up (camtrust_io / gv_camtrust_harvest return then)
+typedef struct {
+    volatile int full;
+    uint32_t gen, seq;
+    float    cam[CAM_PV_W * CAM_PV_H * 2], f[CAM_PV_W * CAM_PV_H * 2];
+    uint8_t  l2[480 * 270], l2p[480 * 270];   // R11b: + L2 of A (the confident-evidence test)
+    int      witness;                 // R11b: the pair was a witness frame (trusted), else searching
+} camtrust_mb_t;
+static camtrust_mb_t *volatile g_ctm = NULL;
+// R11: CAMPROD's blocks at plugin load (main.c: the same thread and moment as alloc_gv_dm's gv buffers). CAMPUB: called
+// once the camera path is chosen for the title (campub_io_tick, IO thread under main.c's io gate), or by the dev
+// camprod_load at load as before; + the vote's mailbox (the 4th block)
 static void camprod_prealloc(void)
 {
     camvec_block_alloc();
     if (!g_gv_dm_only) return;
-    size_t sz[3] = { (sizeof(gvcam_cpu_t) + 0xFFFFu) & ~(size_t)0xFFFFu, (sizeof(gvcam_gpu_t) + 0xFFFFu) & ~(size_t)0xFFFFu,
-                     (sizeof(camfol_mem_t) + 0xFFFFu) & ~(size_t)0xFFFFu };
+    size_t sz[4] = { (sizeof(gvcam_cpu_t) + 0xFFFFu) & ~(size_t)0xFFFFu, (sizeof(gvcam_gpu_t) + 0xFFFFu) & ~(size_t)0xFFFFu,
+                     (sizeof(camfol_mem_t) + 0xFFFFu) & ~(size_t)0xFFFFu, (sizeof(camtrust_mb_t) + 0xFFFFu) & ~(size_t)0xFFFFu };
     uint32_t got = 0;
-    for (int i = 0; i < 3 && i < GVDM_N; i++) {
+    for (int i = 0; i < 4 && i < GVDM_N; i++) {
+        if (i == 3 && g_ctm) continue;
         void *p = g_gv_dm_only(sz[i], 0x10000u, 0 /*WB_ONION*/);
         if (!p) continue;
-        g_gvdm[i].p = p; g_gvdm[i].sz = sz[i]; g_gvdm[i].busy = 0; g_gvdm_maps++; got++;
+        got++;
+        if (i == 3) { memset(p, 0, sizeof(camtrust_mb_t)); __atomic_store_n(&g_ctm, (camtrust_mb_t *)p, __ATOMIC_RELEASE); continue; }
+        g_gvdm[i].p = p; g_gvdm[i].sz = sz[i]; g_gvdm[i].busy = 0; g_gvdm_maps++;
     }
-    klog("[bb_probe] camprod (dev): %u of 3 DirectMemory blocks preallocated (cpu 0x%zx, gpu 0x%zx, follow 0x%zx; used only "
-         "when FlexibleMemory is below need + 16 MB)\n", got, sz[0], sz[1], sz[2]);
+    klog("[bb_probe] camprod: %u of 4 DirectMemory blocks preallocated (cpu 0x%zx, gpu 0x%zx, follow 0x%zx: used only "
+         "when FlexibleMemory is below need + 16 MB; the vote's mailbox 0x%zx %s)\n", got, sz[0], sz[1], sz[2], sz[3],
+         g_ctm ? "mapped" : "refused");
 }
 static void camprod_load(void)
 {
@@ -99,6 +115,82 @@ static void camprod_load(void)
          "moving pixel votes (cv8 of the candidate pair vs the tier's F, no ZCAM), next candidate after %u fails, watchdog %u "
          "of %u failed -> follow + camvec off\n", g_title, CAM_TS_K, CAM_TS_M, CAM_WD_FAIL, CAM_WD_WIN);
 #endif
+}
+
+// ---- CAMPUB: the camera path in every build, for a title without game vectors --------------------------------------
+// main.c decides at plugin load (gv_campub_set: the camvec file through late60's parser, the camvec-<CUSA>.strike, the
+// DirectMemory allocator and two callbacks); nothing is mapped, armed or read here until campub_io_tick finds the title in
+// the no-vector state with FG live on the canvas (base PS4 1920x1080 SDR unless forced). Then, once, under main.c's io
+// gate: the strike is written (main.c arm), the DirectMemory blocks of the capture / follow / vote and camvec's block are
+// mapped (camprod_prealloc), the depth target armed if no search did it (g_zfg), and only then g_camrun = 1. Before that
+// g_camrun stays 0, so every CAMPROD gate (GVCAM_RULES, CF_RUN, gv_camvec_allowed, gvcam_map_block ...) is exactly the
+// build without the camera path - a title WITH vectors never gets past gvcam_no_vectors() and keeps it so.
+static struct {
+    int decided, struck, chosen, refused;
+    void *(*dm)(size_t, size_t, int);
+    int (*scope)(int forced);
+    int (*arm)(void);
+    void (*drop)(void);
+    volatile int lost_said;
+} CP;
+uint32_t gv_camvec_mode(const char *b) { return cam_vec_mode(b); }
+void gv_campub_set(int decided, int struck, void *(*dm)(size_t, size_t, int), int (*scope)(int forced), int (*arm)(void),
+                   void (*drop)(void))
+{
+    CP.decided = decided; CP.struck = struck; CP.dm = dm; CP.scope = scope; CP.arm = arm; CP.drop = drop;
+    if (struck)
+        klog("[bb_probe] camvec: camera path OFF for %s - /data/bb_probe/camvec-%s.strike exists (an earlier camera set-up "
+             "did not reach 600 good FG frames); delete that file or update the plugin to try again\n", g_title, g_title);
+    else if (decided == CAM_PUB_OFF)
+        klog("[bb_probe] camvec: camera path off for %s (/data/bb_probe/camvec: '0', or a CUSA list without the title)\n",
+             g_title);
+    else
+        klog("[bb_probe] camvec: camera path %s for %s - only once the title has no usable game vectors%s; '0' in "
+             "/data/bb_probe/camvec switches it off\n", decided == CAM_PUB_FORCED ? "forced" : "on by default", g_title,
+             decided == CAM_PUB_FORCED ? "" : " and FG runs on the canvas of a base PS4 at 1920x1080 SDR");
+}
+// IO thread (gv io tick, main.c holds g_io_gate): the one-time set-up of the camera path
+static void campub_io_tick(void)
+{
+    if (CP.chosen || CP.refused) return;
+    int owned = g_camrun || g_camcap || g_cammv;
+    if (!cam_pub_choose(CP.decided, CP.struck, owned, g_camcb, g_scan_only, gvcam_no_vectors(), 1)) return;
+    if (!CP.scope || !CP.scope(CP.decided == CAM_PUB_FORCED)) return;   // FG not live on the canvas (yet), or out of scope
+    char t[300];
+    if (!CP.dm || !CP.arm || !CP.arm()) {
+        CP.refused = 1;
+        snprintf(t, sizeof(t), "CAMPUB: camera path not started for %s: the crash guard /data/bb_probe/camvec-%s.strike could "
+                 "not be written (the 2.36 tier as before)", g_title, g_title);
+        gvcam_say(t);
+        return;
+    }
+    g_gv_dm_only = CP.dm;
+    camprod_prealloc();
+    if (!g_camvec_blk || !__atomic_load_n(&g_ctm, __ATOMIC_ACQUIRE)) {
+        CP.refused = 1;
+        if (CP.drop) CP.drop();   // nothing runs: no crash to guard against
+        snprintf(t, sizeof(t), "CAMPUB: camera path not started for %s: DirectMemory refused (camvec block %s, vote mailbox %s; "
+                 ">= 256 MB must stay free): the 2.36 tier as before", g_title, g_camvec_blk ? "ok" : "refused",
+                 g_ctm ? "ok" : "refused");
+        gvcam_say(t);
+        return;
+    }
+    if (!g_zfg) { g_zfg = 1; g_zfg_cam = 1; }   // the depth target for cv8 (as camprod_load: depth_mbs off)
+    CP.chosen = 1;
+    __atomic_store_n(&g_camrun, 1, __ATOMIC_RELEASE);
+    snprintf(t, sizeof(t), "CAMPUB: camera path on for %s (%s): no usable game vectors - the pixel vote picks the camera "
+             "buffer (trusted after %u passing moving pairs), only proven pairs reach the 2.36 tier; crash guard "
+             "/data/bb_probe/camvec-%s.strike until 600 good FG frames", g_title,
+             CP.decided == CAM_PUB_FORCED ? "forced by /data/bb_probe/camvec" : "default", CAM_TS_K, g_title);
+    gvcam_say(t);
+}
+// the trusted camera was dropped for the session (camtrust_io, CAM_TS_EV_DROPPED): one line, at most one notice
+static void campub_lost(void)
+{
+    if (__atomic_exchange_n(&CP.lost_said, 1, __ATOMIC_ACQ_REL)) return;
+    gvcam_say("CAMPUB: camera motion off for this session (the camera failed the pixel vote 3 times): the 2.36 tier as "
+              "for any title without game vectors");
+    vn_event(VN_CAM_LOST, 0, 0);
 }
 
 void gv_camcap_load(void)
@@ -529,15 +621,7 @@ static struct {
     int      have_last;
     uint64_t t_trusted;
 } CT;
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-static struct {                      // the harvest -> IO thread mailbox (one pair in flight)
-    volatile int full;
-    uint32_t gen, seq;
-    float    cam[CAM_PV_W * CAM_PV_H * 2], f[CAM_PV_W * CAM_PV_H * 2];
-    uint8_t  l2[480 * 270], l2p[480 * 270];   // R11b: + L2 of A (the confident-evidence test)
-    int      witness;                 // R11b: the pair was a witness frame (trusted), else searching
-} CTM;
-#endif
+#define CTM (*g_ctm)   // CAMPUB: the mailbox lives in a DirectMemory block of the camera path (camprod_prealloc), not in .bss
 static int camprod_trusted(void) { return g_camrun && __atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE) == CAM_TS_TRUSTED; }
 static int camtrust_armed(void) { return g_camrun && __atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && CT.ts.state != CAM_TS_DROPPED; }
 static int camtrust_is_cand(const void *cv)
@@ -632,8 +716,7 @@ static void camtrust_pick(void)
 // IO thread: the vote of the mailbox pair and the state machine
 static void camtrust_io(void)
 {
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-    if (!g_camrun || CT.ts.state == CAM_TS_DROPPED) return;
+    if (!g_camrun || CT.ts.state == CAM_TS_DROPPED || !__atomic_load_n(&g_ctm, __ATOMIC_ACQUIRE)) return;   // CAMPUB: every build
     if (!__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && gvcam_no_vectors()) camtrust_pick();
     uint64_t now = sceKernelGetProcessTime();
     if (__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && CT.ts.state == CAM_TS_SEARCH &&
@@ -713,8 +796,8 @@ static void camtrust_io(void)
         snprintf(t, sizeof(t), "CAMPROD watchdog tripped the %u. time: %u of the last %u moving pixel votes failed: follow and "
                  "camvec off for this session", CT.ts.drops, (unsigned)__builtin_popcount(CT.ts.wd.hist), CT.ts.wd.n);
         gvcam_say(t);
+        campub_lost();   // CAMPUB: one line + at most one notice; the tier runs as without the camera from here
     }
-#endif
 }
 
 // R7: the canvas build of seq (CV_CAMCAP, c236tier.h): this frame's pair for cv8
@@ -767,8 +850,7 @@ uint32_t gv_camtrust_gen(void) { return __atomic_load_n(&CT.gen, __ATOMIC_ACQUIR
 void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2,
                          const volatile uint8_t *l2p)
 {
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-    if (!g_camrun || !cam1 || !fc || !l2) return;
+    if (!g_camrun || !cam1 || !fc || !l2 || !__atomic_load_n(&g_ctm, __ATOMIC_ACQUIRE)) return;   // CAMPUB: every build
     if (__atomic_load_n(&CTM.full, __ATOMIC_ACQUIRE)) { CT.busy_drops++; return; }   // busy: skip this pair
     memcpy(CTM.cam, (const void *)cam1, sizeof(CTM.cam));
     memcpy(CTM.f, (const void *)fc, sizeof(CTM.f));
@@ -777,9 +859,6 @@ void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatil
     CTM.witness = l2p && __atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE) == CAM_TS_TRUSTED;
     CTM.gen = gen;
     __atomic_store_n(&CTM.full, 1, __ATOMIC_RELEASE);
-#else
-    (void)gen; (void)cam1; (void)fc; (void)l2; (void)l2p;
-#endif
 }
 
 // R5: the followed matrix of gv frame fr for candidate ci (IO thread; 0 if absent or overwritten meanwhile)
