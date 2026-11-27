@@ -760,6 +760,33 @@ static int __attribute__((unused)) late60_fire_check(int flag, int scope_ok, int
     return quiet ? L60_FIRE : L60_WAIT;
 }
 /* end late60 core */
+/* fg60 core (host-tested: tools/tests/test_betafix3.py). FG is set up (canvas live) but the game itself delivers 60:
+   frame 120 fell into a slow boot / logo phase. With FG running the game is paced to 30 and cannot show it; it does in
+   any window FG does not generate (the governor's window without FG, its OFF tier, hibernation). One such window at
+   >= 48 game submits/s (tick counts the game's own flips, never ours) starts a HOLD: FG stays off and the game's own
+   rate is watched; >= 45 for 10 windows (5 s) -> LEAVE (native 60, late60 armed); a window under 45 -> RESUME (FG on
+   as before). The way back after a LEAVE is the 30-class streak of the late start (8 s at 12..40 fps). */
+#define FG60_START_X10 480u
+#define FG60_KEEP_X10  450u
+#define FG60_WINS      10
+typedef struct { int wins, hold; } fg60_t;
+enum { FG60_NONE = 0, FG60_HOLD, FG60_RESUME, FG60_LEAVE };
+static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t fps10)
+{
+    if (!fg_setup) { int was = s->hold; s->wins = s->hold = 0; return was ? FG60_RESUME : FG60_NONE; }
+    if (fps10 > 750u) fps10 = 0u;   /* an uncapped loading spin is no frame rate */
+    if (!s->hold) {
+        if (fps10 < FG60_START_X10) return FG60_NONE;
+        s->hold = 1; s->wins = 1;
+        return FG60_HOLD;
+    }
+    if (fps10 < FG60_KEEP_X10) { s->wins = s->hold = 0; return FG60_RESUME; }
+    if (++s->wins >= FG60_WINS) { s->wins = s->hold = 0; return FG60_LEAVE; }
+    return FG60_HOLD;
+}
+/* end fg60 core */
+static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -6023,6 +6050,14 @@ static uint32_t med3_u32(uint32_t a, uint32_t b, uint32_t c)
     return a > b ? a : b;
 }
 
+/* N5: the conditions of the late start that do not depend on the moment (the tick adds native_60fps, the streak, the
+   static scope and fps_lock); the frame-120 text promises a late start only when this and the scope hold */
+static int late60_can_start(void)
+{
+    return g_late60_flag && g_auto_canvas && !g_bench_enabled && g_ladder_canvas_boot && !g_ladder_classic_boot &&
+           g_canvas_mode && !__atomic_load_n(&g_late60_done, __ATOMIC_ACQUIRE) && g_mbuf_state == 0 && !g_safe_active &&
+           g_adapt_early_crashes < 2;
+}
 static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
 {
     (void)handle;
@@ -6063,6 +6098,30 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
             lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
         }
+        if (n > INJECT_AFTER_FLIPS) {   // fg60: FG set up on a title whose own rate is 60 (fg60 core)
+            static fg60_t f60;
+            int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps && g_cfg.fps_lock != 30 &&
+                        !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
+            int fa = fg60_step(&f60, setup, sm_rfps);
+            if (fa == FG60_HOLD && f60.wins == 1) {
+                __atomic_store_n(&g_fg60_hold, 1, __ATOMIC_RELEASE);
+                lg("fg60: game delivers %.1f fps of its own with FG set up (flip %u) -> FG held off, watching 5 s\n", rfps, n);
+            } else if (fa == FG60_RESUME) {
+                __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);   // the canvas sees the seq gap: its next frame is cold
+                lg("fg60: game at %.1f fps (< 45) -> FG on again (flip %u)\n", rfps, n);
+            } else if (fa == FG60_LEAVE) {
+                g_detected_60fps = 1;   // the native-60 state: want_fg 0, the canvas stays resident for the way back
+                snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                g_fg60_left = 1;
+                g_late60_30_wins = 0;
+                __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);
+                int back = fg_auto_reenable_allowed(g_cfg.fps_lock);
+                lg("fg60: game held >= 45 fps for 5 s with FG set up -> native 60 (FG off)%s\n",
+                   back ? "; FG comes back after >= 8 s at 12..40 fps" : "; fps_lock=60: stays off");
+                STAGE("fg60: native 60 after FG set-up at flip %u (%.1f fps)", n, rfps);
+                vn_event(VN_LADDER_NATIVE_60, back ? 1u : 0u, 0);
+            }
+        }
 #if VCFG_DEV_REMOTE
         if (g_late60_test && n >= 60 && n <= INJECT_AFTER_FLIPS && !g_detected_60fps) {   /* any flip rate: 30 fps titles set 1 */ g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); lg("late60_test (dev): game runs at %.1f fps, treated as 60 fps for the frame-120 decision -> native_60fps exit; the late start then needs >= 8 s at 12..40 fps\n",
            rfps); }
@@ -6098,10 +6157,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
             if (g_detected_60fps && n > INJECT_AFTER_FLIPS && low_fps_wins >= 2) {
                 if (g_inject_on == 0) {
-                    if (g_late60_flag && g_auto_canvas && !g_bench_enabled && g_ladder_canvas_boot &&
-                        !g_ladder_classic_boot && g_canvas_mode && g_ladder_native60 &&
-                        !__atomic_load_n(&g_late60_done, __ATOMIC_ACQUIRE) &&
-                        g_mbuf_state == 0 && !g_safe_active && g_adapt_early_crashes < 2) {
+                    if (g_ladder_native60 && late60_can_start()) {
                         uint32_t lfmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
                         int l60 = late60_fire_check(g_late60_flag,
                                                     late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lfmt),
@@ -6161,7 +6217,11 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                         lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s) after native_60fps exit; late canvas start disabled\n",
                            n, rfps, g_title_id);
                     }
+                } else if (g_fg60_left && g_late60_30_wins < LATE60_MIN_30_WINS) {
+                    // fg60 left FG for native 60: back only after the late start's 8 s at 12..40 fps (hysteresis)
                 } else if (fg_auto_reenable_allowed(g_cfg.fps_lock)) {
+                    if (g_fg60_left) lg("fg60: %d windows at 12..40 fps after native 60 -> FG back\n", g_late60_30_wins);
+                    g_fg60_left = 0;
                     g_detected_60fps = 0;
                     g_inert_reason[0] = 0;
                     if (g_known_game && !g_menu_open) { g_cfg.framegen = 1; g_fg_off = 0; }
@@ -6771,7 +6831,7 @@ static void ladder_finish_frame120(uint32_t handle)
         why = "game already ~60 fps -> native + scan-only";
         {
             uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
-            int late_on = !g_late60_done && fg_auto_reenable_allowed(g_cfg.fps_lock) &&
+            int late_on = late60_can_start() && fg_auto_reenable_allowed(g_cfg.fps_lock) &&
                           late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
             if (late_on) why = "game already ~60 fps -> native + scan-only; late60 armed: FG starts after >= 8 s at 30 fps";
             vn_event(VN_LADDER_NATIVE_60, late_on ? 1u : 0u, 0);
@@ -7344,7 +7404,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(g_flips);
                 int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                                fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready(handle));
-                int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30);
+                int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30) &&
+                              !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
 
                 g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
                 if (!(can_fg8 && want_fg)) {
@@ -8088,7 +8149,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(vf);
             int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                            fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready((uint32_t)handle));
-            int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30);
+            int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30) &&
+                              !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
 
             if (can_fg8 && want_fg && g_canvas_mode) {
