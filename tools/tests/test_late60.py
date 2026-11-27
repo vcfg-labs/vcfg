@@ -138,7 +138,10 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
 
     io_fn = extract_fn(main_c, r"^static void \*io_thread\(void \*arg\)\n\{")
     assert "__atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);" in io_fn, "io_thread missing g_io_gate release"
-    assert '"late60"' in io_fn, 'io_thread HEADER flags list missing "late60"'
+    # 7c5407a: the profile HEADER flags list must record the late60 flag file. The list moved from io_thread into
+    # prof_state_line (the profile's HEADER / STATE line, called from the io thread) - check it there.
+    state_fn = extract_fn(main_c, r"^static size_t prof_state_line\(char \*h, size_t cap, const char \*kind\)\n\{")
+    assert '"late60"' in state_fn, 'profile HEADER flags list (prof_state_line) missing "late60"'
 
     has_fg_note = "static void late60_note_good_fg_frame(" in main_c
     fg_note_fn = (extract_fn(main_c, r"^static void late60_note_good_fg_frame\(void\)\n\{")
