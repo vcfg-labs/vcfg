@@ -102,7 +102,7 @@ uint32_t vn_q_purge(vn_queue_t *q, uint32_t mask)
     uint32_t w = q->tail, n = 0;
     for (uint32_t r = q->tail; r != q->head; r++) {
         uint8_t k = q->kindq[r % VN_N];
-        if (k < 32u && (mask & (1u << k))) { n++; continue; }
+        if (k < 32u && (mask & (1u << k))) { n++; q->once &= ~(1u << k); continue; }   /* N4: never said: may come again */
         if (w != r) { memcpy(q->msg[w % VN_N], q->msg[r % VN_N], VN_LEN); q->kindq[w % VN_N] = k; }
         w++;
     }
@@ -113,7 +113,8 @@ uint32_t vn_q_purge(vn_queue_t *q, uint32_t mask)
 
 int vn_fg_kind(uint32_t k)
 {
-    return k == VN_CACHE || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED || k == VN_CAND || k == VN_TRUST;
+    return k == VN_CACHE || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED || k == VN_CAND || k == VN_TRUST ||
+           k == VN_NONE_CACHE;   /* N4: said at gv load, before the frame-120 decision */
 }
 
 size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, const char *s)
