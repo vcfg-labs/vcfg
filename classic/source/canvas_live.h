@@ -581,6 +581,9 @@ static uint32_t cv_gov_kept_up = 4u;
    tier or above: the verdict that it costs the player is still valid. A changed lateness (the load moved to the game:
    review S2 of RELREVIEW_1127) lifts it */
 static uint32_t cv_gov_ceil = 4u;
+/* GOVBUSY: times the busy-skip rule switched generation off (read by main.c's io thread for the "FG off" notice) */
+static volatile uint32_t cv_gov_busy_off_n;
+static uint32_t cv_busy_seq;   /* GOVBUSY: the game frame of the last busy skip (the C236 entry log cap) */
 static int32_t cv_gov_ceil_off;
 static uint32_t cv_gov_meas, cv_gov_meas_backoff, cv_gov_meas_tier;
 /* trial 2: a cheaper tier judged after our cost on trial_from; 3: the measured tier's own fresh window; a probe up is
@@ -2522,15 +2525,31 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
 #endif
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
+        cv_busy_seq = seq;
         /* one tier cheaper, by the same list of tiers as the late-frame rule (review: pc-lite stepped to LITE here) */
         /* a leaky count (betafix2): +2 per skip, -1 per built frame. 4 skips in a row step down as before; a strict
            alternation (every second game frame native because ours is still on the GPU: every canvas frame cold, the
            2.36 tier re-entered each time) reaches it after 7 skips; one skip per two built frames never does */
         cv_gov_busy += 2u;
-        if (cv_gov_busy >= 8u && cv_gov_cheaper(cv_gov_tier) != cv_gov_tier) {
-            uint32_t prev = cv_gov_down(cv_gov_cheaper(cv_gov_tier), sceKernelGetProcessTime());
+        /* GOVBUSY: on the cheapest generating tier the rule goes on to OFF for every title, a 30 fps one too (the
+           late-frame rule keeps off for 60 fps / pc-lite only). A skip means our previous frame did not even finish
+           before the game's next flip; a strict alternation there makes every built frame cold, so it only copies the
+           real frame (console 2026-11-27 CUSA10249: CHEAP, real_copies 89-90 of 90, gpu_busy_skips 45 of 90, 36 flips/s
+           of which a third copies, no generated frame for the rest of the session). The late-frame rule never saw it:
+           copy frames are not sampled. The probe up from OFF (15 s on time, doubling while it fails) tries again */
+        uint32_t busy_next = cv_gov_cheaper(cv_gov_tier);
+        if (busy_next == cv_gov_tier && cv_gov_tier < CV_GOV_OFF) busy_next = CV_GOV_OFF;
+        if (cv_gov_busy >= 8u && busy_next != cv_gov_tier) {
+            uint32_t prev = cv_gov_down(busy_next, sceKernelGetProcessTime());
             cv_gov_c236_track(prev);
-            lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u\n", prev, cv_gov_tier);
+            if (cv_gov_tier == CV_GOV_OFF) {
+                cv_gov_bound = 2u; cv_gov_trial = 0u;
+                __atomic_add_fetch(&cv_gov_busy_off_n, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+            }
+            lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u%s\n", prev, cv_gov_tier,
+               cv_gov_tier == CV_GOV_OFF ? " (the cheapest tier still cannot finish before the next flip: FG off, a "
+                                           "probe up after the pause)" : "");
             cv_gov_busy = 0u;   /* the cheaper tier gets its own evidence */
         }
         if (++cv_busy_run == 90u)
@@ -3039,10 +3058,18 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             c236_fresh = c236_cold || !cont;   /* a real entry: the field history of an older episode is cleared */
             c236_rep = c236_fresh || dt_us > 66667u;   /* the classic repeat guard; a warm return after an excursion is not one */
         }
-        if (c236 && c236_fresh) {   /* every real switch, with its frame number (excursions are counted, not logged) */
+        if (c236 && c236_fresh) {   /* every real switch, with its frame number (excursions are counted, not logged).
+                                       GOVBUSY: a cold re-entry right after a busy skip (a strict alternation re-enters
+                                       every second frame) is logged once per C236 window; the rest are counted in the
+                                       window line (switches on) */
+            static uint64_t s_on_log_t;
+            uint64_t on_now = sceKernelGetProcessTime();
             cv_c236_on_n++;
-            lg("C236: seq %u: tier on: no game vectors, the 2.36 passes build the middle frame (budget governor tier %u, "
-               "measured; first frame repeats P, the field history cleared)\n", seq, cv_gov_tier);
+            if (cv_busy_seq + 1u != seq || !s_on_log_t || on_now - s_on_log_t >= CV_C236_LOG_US) {
+                if (cv_busy_seq + 1u == seq) s_on_log_t = on_now;
+                lg("C236: seq %u: tier on: no game vectors, the 2.36 passes build the middle frame (budget governor tier "
+                   "%u, measured; first frame repeats P, the field history cleared)\n", seq, cv_gov_tier);
+            }
         } else if (!c236 && !c236_exc && (cv_c236_prev || cv_c236_keep) && ok) {
             cv_c236_off_n++;
             lg("C236: seq %u: tier off: %s\n", seq,

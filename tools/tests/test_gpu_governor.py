@@ -159,6 +159,31 @@ static uint32_t run_cost(void)
 }
 static void run_cost_for(uint64_t us) { uint64_t t0 = sim_now; while (sim_now - t0 < us) run_cost(); }
 
+/* GOVBUSY: one game frame with a choice: busy = our previous canvas frame is still on the GPU at this flip (a busy
+   skip), else it finished (its stamps and label are written and harvested first). Counts tier changes */
+static uint64_t gb_changes;
+static void gb_done(void)
+{
+    if (!cv_pending_seq) return;
+    volatile uint64_t *ts = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+    for (unsigned q = 0; q <= cv_pend_count; q++) ts[q] = sim_now - 30000u + 1000u * q / (cv_pend_count ? cv_pend_count : 1u);
+    ts[cv_pend_wait] = sim_now - 29500u; ts[CV_COUNT + 1u] = ts[cv_pend_wait] + 100u; ts[cv_pend_count] = sim_now - 28800u;
+    *(float *)(g_work + CV_RESET_OFFSET) = 0.f;
+    *cv_label = cv_pending_seq;
+    canvas_harvest();
+}
+static uint32_t gb_frame(int busy, uint32_t dt)
+{
+    uint32_t t0 = cv_gov_tier;
+    sim_now += dt;
+    fill_plausible_depth();
+    if (!busy) gb_done();
+    uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, dt, 1, 1, 15, tail);
+    seq++;
+    if (cv_gov_tier != t0) gb_changes++;
+    return n;
+}
+
 static void arm_std_mv(void)
 {
     reset_session("01.32", 0);
@@ -613,6 +638,68 @@ int main(int argc, char **argv)
                    gs_changes, gs_meas, cv_gov_tier);
             ASSERT(gs_changes <= 12u && gs_meas <= 5u);
         }
+    }
+
+    /* GOVBUSY (console 2026-11-27 CUSA10249, auto-20261127-222600): on the cheapest generating tier a strict busy-skip
+       alternation (every second flip ours still on the GPU) made every built frame cold: real copies only, 36 flips/s.
+       (a) 30 fps, CHEAP, strict alternation -> OFF within 24 frames, the FG-off notice counter once;
+       (b) one skip per two built frames -> never;
+       (c) OFF -> 15 s on time -> probe up; skips at once again -> OFF, the pause doubling: bounded tier changes / 600 s;
+       (d) a 60 fps title and pc-lite: the same decision as before (their cheaper tier of CHEAP / FULL already is OFF) */
+    {
+        canvas_forget_pool();
+        arm_std_mv();
+        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        log_clear();
+        uint32_t off0 = cv_gov_busy_off_n;
+        int k = 0;
+        for (; k < 200 && cv_gov_tier != CV_GOV_OFF; k++) gb_frame(k & 1, 33367u);
+        printf("govbusy a: CHEAP, strict alternation -> tier %u after %d frames, busy-off notices %u\n", cv_gov_tier, k,
+               cv_gov_busy_off_n - off0);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && k <= 24 && cv_gov_busy_off_n == off0 + 1u && cv_gov_is60 == 0u &&
+               seen("FG off, a probe up after the pause"));
+        /* (c) OFF frames on time; each probe meets the alternation at once */
+        gb_changes = 0u;
+        uint32_t probes = 0u;
+        uint64_t t1 = sim_now, last_probe = 0u, gap_prev = 0u;
+        int growing = 1;
+        for (int i = 0; sim_now - t1 < 600000000ull; i++) {
+            uint32_t was = cv_gov_tier;
+            gb_frame(cv_gov_tier != CV_GOV_OFF && (i & 1), 33367u);
+            if (was == CV_GOV_OFF && cv_gov_tier != CV_GOV_OFF) {
+                uint64_t gap = last_probe ? sim_now - last_probe : 0u;
+                if (gap && gap_prev && gap + 2000000ull < gap_prev) growing = 0;
+                if (gap) gap_prev = gap;
+                last_probe = sim_now; probes++;
+            }
+        }
+        printf("govbusy c: 600 s of alternation whenever FG runs: %u probes, %llu tier changes, tier %u, notices %u\n",
+               probes, gb_changes, cv_gov_tier, cv_gov_busy_off_n - off0);
+        ASSERT(probes >= 2u && probes <= 6u && gb_changes <= 12u && growing && cv_gov_busy_off_n - off0 >= probes && cv_gov_busy_off_n - off0 <= probes + 1u);
+        /* (b) one skip per two built frames on CHEAP: the leaky count never reaches the step */
+        canvas_forget_pool();
+        arm_std_mv();
+        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        log_clear();
+        off0 = cv_gov_busy_off_n;
+        for (k = 0; k < 900; k++) gb_frame(k % 3 == 2, 33367u);
+        printf("govbusy b: CHEAP, one skip per two built frames, 900 frames: tier %u\n", cv_gov_tier);
+        ASSERT(cv_gov_tier != CV_GOV_OFF && cv_gov_busy_off_n == off0 && !seen("FG off, a probe"));   /* on time: probes up */
+        /* (d) 60 fps: CHEAP -> OFF by the busy rule as before; pc-lite: FULL -> OFF as before */
+        canvas_forget_pool();
+        arm_std_mv();
+        for (k = 0; k < 48; k++) run_one(16683u, 1800u, 2000u, 0.f);
+        ASSERT(cv_gov_is60 == 1u);
+        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        for (k = 0; k < 200 && cv_gov_tier != CV_GOV_OFF; k++) gb_frame(k & 1, 16683u);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_OFF);
+        {
+            int lite0 = g_cv_lite;
+            g_cv_lite = 3; cv_gov_is60 = 0u;
+            ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_FULL);
+            g_cv_lite = lite0;
+        }
+        printf("govbusy d: 60 fps CHEAP -> OFF after %d frames (as before); pc-lite FULL <-> OFF list unchanged\n", k);
     }
 
     /* 16. Before the timestamp calibration (cv_rate 0) the GPU time is an estimate: a late window is answered by a
