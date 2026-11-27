@@ -1853,7 +1853,7 @@ static void do_install(App *a)
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
     {
         VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
-                               (uint64_t)VCFG_BUILD_EPOCH, a->version,
+                               (uint64_t)VCFG_BUILD_EPOCH, VCFG_VERSION,
                                k_update_pk_primary, k_update_pk_next };
         (void)vcfg_update_on_pkg_reinstall(&uenv, NULL);
         snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
@@ -1917,6 +1917,16 @@ static void do_clean(App *a)
     static const char *const bak[] = { "plugins.ini.vcfg_backup_", "plugins.ini.vcfg_tmp" };
     clean_dir("/data/GoldHEN", bak, 2, NULL);
     int nc = clean_dir(CFGDIR, NULL, 0, NULL);
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+    {   // the .old backup and the version records go with the plugins: nothing left to "restore" while turned off
+        VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
+                               (uint64_t)VCFG_BUILD_EPOCH, VCFG_VERSION,
+                               k_update_pk_primary, k_update_pk_next };
+        (void)vcfg_update_on_pkg_reinstall(&uenv, NULL);
+        a->upd_prev_ver[0] = 0;
+        a->upd_can_rollback = 0;
+    }
+#endif
     set_off(1);
     a->turned_off = 1;
     snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
@@ -3278,7 +3288,7 @@ static VcfgUpdateEnv upd_make_env(const App *a)
     e.port           = (a && a->update_port > 0 && a->update_port <= 65535) ? a->update_port : VCFG_UPDATE_DEFAULT_PORT;
     e.base_path      = (a && a->update_path[0] == '/') ? a->update_path : VCFG_UPDATE_DEFAULT_PATH;
     e.launcher_build = (uint64_t)VCFG_BUILD_EPOCH;
-    e.pkg_version    = (a && a->version[0]) ? a->version : VCFG_VERSION;
+    e.pkg_version    = VCFG_VERSION;   // full string (App.version is a 16-byte UI copy: audit M3)
     e.pk_primary     = k_update_pk_primary;
     e.pk_next        = k_update_pk_next;
     return e;
@@ -3430,7 +3440,7 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
     vlog("update check manual=%d rc=%d slot=%d host=%s port=%d net_line=%d errno=%d\n", manual, rc, key_slot,
          a->update_host, a->update_port, g_vcfg_upd_net_line, g_vcfg_upd_net_errno);
 
-    if (rc == VCFG_UPD_AVAILABLE) {
+    if (rc == VCFG_UPD_AVAILABLE || (rc == VCFG_UPD_AVAILABLE_ROLLED_BACK && manual)) {
         g_upd_have_manifest = 1;
         snprintf(a->upd_new_ver, sizeof(a->upd_new_ver), "%s", g_upd_manifest.version);
         a->upd_size_kb = (uint32_t)((vcfg_update_download_bytes(&g_upd_manifest) + 1023ull) / 1024ull);
@@ -3440,7 +3450,20 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ДОСТУПНО ОБНОВЛЕНИЕ: %s" : "UPDATE AVAILABLE: %s", g_upd_manifest.version);
         return;
     }
+    if (rc == VCFG_UPD_AVAILABLE_ROLLED_BACK) {
+        // startup: the user restored the previous version away from this build - say it once, no modal
+        g_upd_have_manifest = 0;
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "%s IS AVAILABLE AGAIN (YOU RESTORED THE PREVIOUS VERSION): TRIANGLE INSTALLS IT",
+                 g_upd_manifest.version);
+        addlog(a, a->upd_msg);
+        return;
+    }
     g_upd_have_manifest = 0;
+    if (!manual && rc == VCFG_UPD_NEEDS_NEW_PKG) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "A NEWER VCFG NEEDS A NEW LAUNCHER PKG: INSTALL IT BY HAND");
+        addlog(a, a->upd_msg);
+        return;
+    }
     if (!manual) return; // Startup check continues silently on up-to-date / timeout / unreachable.
     if (rc == VCFG_UPD_NO_UPDATE) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЙ НЕТ" : "UP TO DATE");
@@ -3450,6 +3473,8 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ПРОВЕРКА ПОДПИСИ НЕ НАСТРОЕНА" : "UPDATE SIGNATURE VERIFIER NOT CONFIGURED");
     } else if (rc == VCFG_UPD_ERR_BAD_SIG) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА ПОДПИСИ МАНИФЕСТА" : "UPDATE REJECTED: BAD SIGNATURE");
+    } else if (rc == VCFG_UPD_ERR_BAD_MANIFEST || rc == VCFG_UPD_ERR_TOO_LARGE) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "UPDATE REJECTED: BAD MANIFEST ON THE SERVER (%d)", rc);
     } else {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "СЕРВЕР ОБНОВЛЕНИЙ НЕДОСТУПЕН (%d)" : "UPDATE SERVER UNREACHABLE (%d)", rc);
     }
@@ -3515,6 +3540,9 @@ static void do_update_rollback(App *a)
                     : "RESTORED PREVIOUS VERSION: %s", restored[0] ? restored : a->upd_cur_ver);
     } else if (rc == VCFG_UPD_ERR_NO_PREVIOUS) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "НЕТ СОХРАНЕННОЙ ПРЕДЫДУЩЕЙ ВЕРСИИ" : "NO PREVIOUS VERSION AVAILABLE");
+    } else if (rc == VCFG_UPD_ERR_BACKUP_BAD) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg),
+                 "PREVIOUS VERSION IS DAMAGED (HASH MISMATCH): NOT RESTORED. CROSS ON 04 PLUGIN INSTALLS THE PKG SET");
     } else {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА ВОССТАНОВЛЕНИЯ (%d)" : "RESTORE FAILED (%d)", rc);
     }
