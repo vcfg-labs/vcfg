@@ -515,9 +515,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"             blobs={res['unique_blobs']} unique ({mb:.2f} MB download)")
     print(f"             manifest={res['manifest_path']}")
     print(f"             sig={res['sig_path']}")
-    print("Upload blobs BEFORE manifest+sig so clients never see a manifest pointing at missing blobs:")
-    print(f"  rsync -av {Path(args.out).resolve() / 'vcfg' / args.channel / 'blobs'}/ <server>:/var/www/vcfg/{args.channel}/blobs/")
-    print(f"  rsync -av {Path(args.out).resolve() / 'vcfg' / args.channel / 'manifest.json'} {Path(args.out).resolve() / 'vcfg' / args.channel / 'manifest.sig'} <server>:/var/www/vcfg/{args.channel}/")
+    out_b = Path(args.out).resolve() / "vcfg" / args.channel
+    print("Upload (tools/update/RUNBOOK.md step 3): blobs first, then both manifest files swapped together:")
+    print(f"  scp -r {out_b / 'blobs'} <user>@<HOST>:/var/www/vcfg/{args.channel}/")
+    print(f"  scp {out_b / 'manifest.json'} <user>@<HOST>:/var/www/vcfg/{args.channel}/manifest.json.tmp")
+    print(f"  scp {out_b / 'manifest.sig'} <user>@<HOST>:/var/www/vcfg/{args.channel}/manifest.sig.tmp")
+    print(f'  ssh <user>@<HOST> "cd /var/www/vcfg/{args.channel} && mv manifest.sig.tmp manifest.sig && mv manifest.json.tmp manifest.json"')
     return 0
 
 
