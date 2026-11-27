@@ -305,8 +305,14 @@ int main(void)
     /* after trust the same vote is the watchdog: 5 of the last 6 moving votes failed = dropped; still never trips */
     ASSERT(run(&ts, "ssssssssssnnnn") == CAM_TS_EV_NONE && ts.state == CAM_TS_TRUSTED);
     ASSERT(run(&ts, "fpff") == CAM_TS_EV_NONE && ts.state == CAM_TS_TRUSTED);
-    ASSERT(run(&ts, "ff") == CAM_TS_EV_DROPPED && ts.state == CAM_TS_DROPPED);
-    ASSERT(run(&ts, "pppppp") == CAM_TS_EV_NONE && ts.state == CAM_TS_DROPPED);   /* for the session */
+    /* R11b (rule 3): a drop goes back to searching with 2x the passes; the 3rd drop is for the session */
+    ASSERT(run(&ts, "ff") == CAM_TS_EV_REARM && ts.state == CAM_TS_SEARCH && ts.k_need == 2u * CAM_TS_K && ts.drops == 1u);
+    ASSERT(run(&ts, "ppppp") == CAM_TS_EV_NONE && ts.state == CAM_TS_SEARCH);   /* 5 are not enough now */
+    ASSERT(run(&ts, "ppppp") == CAM_TS_EV_TRUSTED);
+    ASSERT(run(&ts, "fffff") == CAM_TS_EV_REARM && ts.k_need == 4u * CAM_TS_K);
+    ASSERT(run(&ts, "pppppppppppppppppppp") == CAM_TS_EV_TRUSTED);
+    ASSERT(run(&ts, "fffff") == CAM_TS_EV_DROPPED && ts.state == CAM_TS_DROPPED);
+    ASSERT(run(&ts, "pppppp") == CAM_TS_EV_NONE && ts.state == CAM_TS_DROPPED);   /* 3 drops: for the session */
     /* R11 (review 7): a steady pan (the field's motion constant) never trusts, however many passes: a lagged matrix
        matches F there; the first change of >= max(4 px, 20 %) completes the trust */
     memset(&ts, 0, sizeof(ts));
@@ -342,27 +348,49 @@ int main(void)
         }
     cam_pv_t o;
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.3f : -0.4f);
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_PASS && o.cam_med < 0.6f && o.n > 6000u && o.tx > 30.f);
+    static uint8_t l2a[480 * 270];   /* L2 of A: B shifted by 5 texels = a true pan of 20 display px (B -> A +20) */
+    for (int y = 0; y < 270; y++) for (int x = 0; x < 480; x++) l2a[y * 480 + x] = l2[y * 480 + (x >= 5 ? x - 5 : 0)];
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_PASS && o.cam_med < 0.6f && o.n > 6000u && o.tx > 30.f);
     float pass_med = o.cam_med;
+    /* R11b: a fail needs a field the pixels confirm: F = the true pan (20 px, A = B shifted), the camera 10 px off */
+    for (int i = 0; i < 120 * 68 * 2; i++) F[i] = (i & 1) ? 0.f : 20.f;
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.f : 10.f);
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_FAIL);
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_FAIL && o.nconf > 6000u && o.sadc > 4.f * o.sadf);
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = 0.f;
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_FAIL && o.cam_med > 25.f);   /* a frozen matrix while F moves */
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_FAIL && o.cam_med > 15.f);   /* a frozen matrix while F moves */
+    /* R11b (rule 1): the tier lost the turn - its field is garbage (random 0-40 px per 4 x 4 blocks), the camera is right
+       (the true 20 px): never a fail, the field is not confident */
+    for (int by = 0; by < 68; by++)
+        for (int bx = 0; bx < 120; bx++) {
+            uint32_t q = (uint32_t)((by / 4) * 31 + bx / 4) * 2654435761u;
+            F[2 * (by * 120 + bx)] = (float)(q >> 27) * 1.25f; F[2 * (by * 120 + bx) + 1] = (float)((q >> 22) & 31u) * 1.25f - 20.f;
+            cam[2 * (by * 120 + bx)] = 20.f; cam[2 * (by * 120 + bx) + 1] = 0.f;
+        }
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) != CAM_VOTE_FAIL);
+    for (int i = 0; i < 120 * 68 * 2; i++) { F[i] = (i & 1) ? 0.f : 0.3f; }   /* the tier saw no motion at all */
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) != CAM_VOTE_FAIL);
+    for (int i = 0; i < 120 * 68 * 2; i++) F[i] = (i & 1) ? 0.f : 10.f;       /* half the motion */
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) != CAM_VOTE_FAIL);
+    for (int i = 0; i < 120 * 68 * 2; i++) F[i] = (i & 1) ? 0.f : 20.f;
     for (int i = 0; i < 120 * 68 * 2; i++) F[i] = cam[i] = 0.05f;
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_STILL);
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_STILL);
     memset(l2, 128, sizeof(l2));
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_NONE && o.n == 0u);          /* no texture: no blocks */
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_NONE && o.n == 0u);          /* no texture: no blocks */
     ASSERT(o.why == CAM_PV_WHY_BLOCKS);
     for (int i = 0; i < 480 * 270; i++) { r = r * 1664525u + 1013904223u; l2[i] = (uint8_t)(r >> 24); }
     for (int i = 0; i < 120 * 68 * 2; i++) { F[i] = (i & 1) ? 0.f : 120.f; cam[i] = F[i] + 1.0f; }
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_NONE && o.why == CAM_PV_WHY_REACH);   /* |F| 120 > the reach */
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_NONE && o.why == CAM_PV_WHY_REACH);   /* |F| 120 > the reach */
     for (int by = 0; by < 68; by++)   /* a pan the single translation explains exactly: the camera cannot beat it */
         for (int bx = 0; bx < 120; bx++) { F[2 * (by * 120 + bx)] = 20.f; F[2 * (by * 120 + bx) + 1] = 0.f; }
+    for (int y = 0; y < 270; y++) for (int x = 0; x < 480; x++) l2a[y * 480 + x] = l2[y * 480 + (x >= 5 ? x - 5 : 0)];
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.f : 1.0f);   /* a right camera at 1 px: never a fail */
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_NONE && o.why == CAM_PV_WHY_AMBIG);
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_NONE && o.why == CAM_PV_WHY_AMBIG);
+    memcpy(l2a, l2, 0);   /* (l2 was re-randomised above: rebuild A for the 20 px pan) */
+    for (int y = 0; y < 270; y++) for (int x = 0; x < 480; x++) l2a[y * 480 + x] = l2[y * 480 + (x >= 5 ? x - 5 : 0)];
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.f : 3.0f);   /* 3 px: > tol and worse than it */
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_FAIL);
-    printf("D vote: right camera pass (%.2f px), shifted 10 px fail, frozen matrix fail, still frame still, flat frame none\n",
+    ASSERT(cam_vote_pair(cam, F, l2, l2a, &o) == CAM_VOTE_FAIL);
+    printf("D vote: right camera pass (%.2f px), shifted 10 px fail, frozen matrix fail, a right camera over a garbage / "
+           "zero / half field never fails, still frame still, flat frame none\n",
            (double)pass_med);
     return 0;
 }
@@ -379,13 +407,14 @@ def part_d():
     assert '#define CF_FOLLOW_CAND(c) (g_camrun ? camtrust_is_cand((const void *)(c)) : (c)->tr.trusted' in gv
     assert 'if (!g_camcb || !GCAM.trusted_any) return 0;' in gv   # LOCK as before ...
     vp = cc[cc.index('int gv_camvec_pair(uint32_t seq, int zrev, float h[16])\n{'):cc.index('uint32_t gv_camvec_pair_gen(void)')]
-    assert 'cam_ts_frame_kind(__atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE), &CT.wit_n)' in vp
+    assert 'cam_ts_frame_kind(__atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE), &CT.wit_n, cpx)' in vp
+    assert 'if (CQ.vchain < 2u) { CT.unverified_pairs++; return 0; }' in vp, 'R11b: only verified consecutive pairs'
     assert 'int got = camcap_capture(fs, &old, &old_ok, 0);' in vp, 'R11: no walk inside the canvas build'
     assert 'if (g_cvpair_fs == fs) {' in vp, 'R11: a repeat build reuses the pair'
     assert 'if (!g_camcap || !zs || !n) return;   // R10' in cc, 'no ZCAM check for CAMPROD'
     assert 'gv_cv_route(cvpr, cvm, &pend, &vote);' in ct and \
         'if (vote) { cv_c236_cvv_seq = seq; cv_c236_cvv_gen = gv_camvec_pair_gen(); cv_c236_cv_vpairs++; }' in ct
-    assert 'gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2);' in ct
+    assert 'gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2, l2p);' in ct and 'cv_c236_cr_l2p = (uint64_t)tb[44]' in ct   # R11b: + L2 prev
     io = cc[cc.index('static void camtrust_io(void)'):cc.index('// R7: the canvas build of seq')]
     assert 'if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) { CT.gen_drops++; return; }' in io and 'camtrust_pick();' in io
     assert 'camfol_die("CAMPROD watchdog: the trusted camera failed the pixel vote");' in io
@@ -404,7 +433,7 @@ def part_d():
     assert 'if (g_cc_walk_fail >= CAMCAP_WALK_FAILS && (++g_cc_walk_n % CAMCAP_WALK_EVERY) != 0u)' in cp, 'bounded walks'
     assert 'if (was_recheck) {' in cp and 'if (camcap_cheap(seq)) return 1;' in cp
     ch = cc[cc.index('static int camcap_cheap(uint32_t seq)'):cc.index(capdef)]
-    assert 'gap > CAMCAP_GAP_MAX' in ch and 'if (memcmp(wb, CF.last_words, 64u)) { CQ.ambig++; CQ.misses++; return 0; }' in ch
+    assert 'gap > CAMCAP_GAP_MAX' in ch and 'CQ.ambig++' not in ch and 'cam_chain_step(&CQ.vchain, gap > 1u ? CAM_CAP_CHEAPGAP : CAM_CAP_CHEAP1);' in ch
     import test_cammv as TM
     fe = TM.cut(cc, 'static void camcap_frame_end(void)\n{')
     assert 'if (g_cvdrive_seq && g_cvdrive_seq == seq) return;' in fe and 'R.frames' not in fe
@@ -415,37 +444,70 @@ def part_d():
 E_MAIN = r"""
 #include <string.h>
 #include "camcb.c"
-/* R11 integration (review 1): the real frame kind (cam_ts_frame_kind), the real route of c236tier.h (cam_cv_route) and the
-   real state machine (cam_ts_vote) over a session. Searching: every pair is voted; trusted: the camera is consumed and
-   every CAM_TS_WITNESS-th pair is a witness frame whose vote reaches the watchdog. The camera goes wrong after trust. */
+/* R11b integration: the real frame kind (cam_ts_frame_kind), the real route (cam_cv_route), the real follow chain
+   (cam_chain_step) and the real state machine (cam_ts_vote) over a session of tier frames:
+   1. searching: every verified pair is voted; trust after 5 passes with a change of motion;
+   2. trusted, slow motion: consumed, a witness at most every CAM_TS_WITNESS pairs;
+   3. trusted, a fast turn (> CAM_TS_WITNESS_PX): no witness at all - the camera stays trusted (the console's 053030 drop:
+      witnesses during the turn compared the camera with the tier's own lost field);
+   4. a follow with gaps: no pair, no vote;
+   5. the camera goes wrong (slow motion, the field confident): dropped -> back to searching within 5 witness frames. */
+static cam_ts_t ts;
+static uint32_t wit, chain;
+static int run_frame(int capture, float cam_px, int vote_if_asked, float tx, int *kind_out, int *voted)
+{
+    int pair_ok = cam_chain_step(&chain, capture);
+    *voted = 0; *kind_out = -1;
+    if (!pair_ok) return CAM_TS_EV_NONE;                 /* rule 2: unverified / gap: no pair */
+    int kind = cam_ts_frame_kind(ts.state, &wit, cam_px);
+    uint32_t pend = 0; int vote = 0;
+    cam_cv_route(kind, 1u, &pend, &vote);
+    *kind_out = kind;
+    if (!vote) return CAM_TS_EV_NONE;
+    *voted = 1;
+    return cam_ts_vote(&ts, vote_if_asked, tx, 0.f);
+}
 int main(void)
 {
-    cam_ts_t ts;
-    memset(&ts, 0, sizeof(ts));
-    uint32_t wit = 0, votes_trusted = 0, consumed = 0, frames_to_drop = 0;
-    int wrong = 0;
+    int kind, voted, ev;
     float tx = 20.f;
-    for (int f = 0; f < 400 && ts.state != CAM_TS_DROPPED; f++) {
-        int kind = cam_ts_frame_kind(ts.state, &wit);
-        uint32_t pend = 0; int vote = 0;
-        cam_cv_route(kind, 1u, &pend, &vote);
-        if (ts.state == CAM_TS_TRUSTED) {
-            if (kind == 2) { ASSERT(pend == 3u && !vote); consumed++; }   /* me3r + me1c, no vote: F holds the camera */
-            if (kind == 1) ASSERT(pend == 0u && vote);                     /* witness: me3 / me1 without it, voted */
-        } else ASSERT(kind == 1 && pend == 0u && vote);
-        if (f == 100) wrong = 1;                                   /* the buffer now holds a wrong matrix */
-        if (wrong) frames_to_drop++;
-        if (!vote) continue;                                       /* the harvest hands nothing to the vote */
-        if (ts.state == CAM_TS_TRUSTED) votes_trusted++;
-        tx += (f % 3 == 0) ? 3.f : -1.f;
-        cam_ts_vote(&ts, wrong ? CAM_VOTE_FAIL : CAM_VOTE_PASS, tx, 0.f);
+    memset(&ts, 0, sizeof(ts));
+    ASSERT(run_frame(CAM_CAP_WALK, 20.f, CAM_VOTE_PASS, tx, &kind, &voted) == CAM_TS_EV_NONE && !voted);   /* 1 capture: no pair */
+    uint32_t f = 0;
+    for (; f < 30 && ts.state != CAM_TS_TRUSTED; f++) { tx += 2.f; run_frame(CAM_CAP_CHEAP1, 20.f, CAM_VOTE_PASS, tx, &kind, &voted); }
+    ASSERT(ts.state == CAM_TS_TRUSTED && f <= 6u);
+    /* 2: slow motion, consumed; witnesses at most 1 in CAM_TS_WITNESS */
+    uint32_t cons = 0, wits = 0;
+    for (f = 0; f < 300; f++) {
+        run_frame(CAM_CAP_CHEAP1, 20.f, CAM_VOTE_PASS, tx, &kind, &voted);
+        cons += kind == 2; wits += voted;
     }
-    ASSERT(ts.state == CAM_TS_DROPPED);
-    ASSERT(votes_trusted >= 10u && consumed >= 80u);
-    ASSERT(frames_to_drop <= CAM_WD_FAIL * CAM_TS_WITNESS);   /* dropped within 5 witness frames = 40 tier frames */
-    printf("E integration: searching votes every pair; trusted consumes %u pairs and votes %u witness frames (1 of %u); a "
-           "camera that goes wrong after trust is dropped after %u tier frames (<= %u)\n", consumed, votes_trusted,
-           CAM_TS_WITNESS, frames_to_drop, CAM_WD_FAIL * CAM_TS_WITNESS);
+    ASSERT(wits >= 300u / CAM_TS_WITNESS - 1u && wits <= 300u / CAM_TS_WITNESS + 1u && cons >= 280u);
+    /* 3: a fast turn of 150 px a frame for 10 s: no witness, the camera stays trusted although the tier field would fail it */
+    uint32_t fast_wits = 0;
+    for (f = 0; f < 300; f++) { run_frame(CAM_CAP_CHEAP1, 150.f, CAM_VOTE_FAIL, tx, &kind, &voted); fast_wits += voted; }
+    ASSERT(fast_wits == 0u && ts.state == CAM_TS_TRUSTED);
+    /* 4: a follow with gaps: no pair, so no vote (and nothing consumed) */
+    uint32_t gap_pairs = 0;
+    for (f = 0; f < 60; f++) {
+        run_frame(f % 2 ? CAM_CAP_CHEAPGAP : CAM_CAP_MISS, 20.f, CAM_VOTE_FAIL, tx, &kind, &voted);
+        gap_pairs += kind >= 0;
+    }
+    ASSERT(gap_pairs == 0u && ts.state == CAM_TS_TRUSTED);
+    run_frame(CAM_CAP_WALK, 20.f, CAM_VOTE_PASS, tx, &kind, &voted);   /* a walk re-anchors */
+    /* 5: the camera goes wrong in slow motion: back to searching within 5 witness frames (5 x 30 tier frames) */
+    uint32_t to_drop = 0;
+    ev = CAM_TS_EV_NONE;
+    for (f = 0; f < 400 && ev != CAM_TS_EV_REARM; f++) { ev = run_frame(CAM_CAP_CHEAP1, 20.f, CAM_VOTE_FAIL, tx, &kind, &voted); to_drop++; }
+    ASSERT(ev == CAM_TS_EV_REARM && ts.state == CAM_TS_SEARCH && to_drop <= CAM_WD_FAIL * CAM_TS_WITNESS);
+    /* searching again: vote only (me3 / me1 without the camera), every pair */
+    run_frame(CAM_CAP_CHEAP1, 20.f, CAM_VOTE_FAIL, tx, &kind, &voted);
+    ASSERT(kind == 1 && voted);
+    printf("E session: trusted after 5 passes; slow motion consumes and witnesses %u in 300 pairs (1 in %u, only below %.0f px); "
+           "a 10 s fast turn: %u witnesses, still trusted; a follow with gaps: %u pairs; a camera gone wrong: back to "
+           "searching after %u tier frames (<= %u = %.1f s at 30 fps of slow motion)\n", wits, CAM_TS_WITNESS,
+           (double)CAM_TS_WITNESS_PX, fast_wits, gap_pairs, to_drop, CAM_WD_FAIL * CAM_TS_WITNESS,
+           (double)(CAM_WD_FAIL * CAM_TS_WITNESS) / 30.0);
     return 0;
 }
 """

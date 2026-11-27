@@ -335,13 +335,25 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
 #define CAM_PV_REACH 96.0f
 // why (R10b): the reason of a NONE vote: too few blocks, F beyond the reach, ambiguous (between tol and 2 tol, or a
 // translation explains F about as well), no input
-enum { CAM_PV_WHY_NONE = 0, CAM_PV_WHY_BLOCKS = 1, CAM_PV_WHY_REACH = 2, CAM_PV_WHY_AMBIG = 3, CAM_PV_WHY_INPUT = 4 };
-typedef struct { int vote, why; uint32_t n; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag, tx, ty; } cam_pv_t;
-int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t *o);
+enum { CAM_PV_WHY_NONE = 0, CAM_PV_WHY_BLOCKS = 1, CAM_PV_WHY_REACH = 2, CAM_PV_WHY_AMBIG = 3, CAM_PV_WHY_INPUT = 4,
+       CAM_PV_WHY_WEAK = 5 };   // R11b: a would-be fail whose field is not confident (weak / inconsistent / not explained)
+// R11b (lead's rule 1): a FAIL needs CONFIDENT evidence. Per voting block the tier field must be explained by the pixels:
+// the 4 x 4 L2 texels of B against A (L2 prev) shifted by F / 4 have a mean |diff| <= CAM_PV_SAD_ABS and <=
+// CAM_PV_SAD_REL x the zero-motion one. At least CAM_PV_CONF_MIN blocks and CAM_PV_CONF_SHARE of the voting blocks must be
+// confident, and on them the camera must be geometrically wrong (the fail rule) AND photometrically worse than F (median
+// SAD of the camera > CAM_PV_SAD_LOSE x F's). Otherwise the would-be fail is NONE (why WEAK). PASS is unchanged.
+#define CAM_PV_SAD_REL 0.6f
+#define CAM_PV_SAD_ABS 8.0f
+#define CAM_PV_CONF_MIN 200u
+#define CAM_PV_CONF_SHARE 0.5f
+#define CAM_PV_SAD_LOSE 1.25f
+typedef struct { int vote, why; uint32_t n, nconf; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag, tx, ty;
+                 float econf, sadc, sadf; } cam_pv_t;
+int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, const uint8_t *l2prev, cam_pv_t *o);
 #define CAM_TS_K 5u
 #define CAM_TS_M 4u
 enum { CAM_TS_SEARCH = 0, CAM_TS_TRUSTED = 1, CAM_TS_DROPPED = 2 };
-enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_EV_DROPPED = 3 };
+enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_EV_DROPPED = 3, CAM_TS_EV_REARM = 4 };
 // R11 (review 7): the K passes must include a change of motion: the median F (tx, ty) of a pass differs from the run's
 // first pass by >= max(CAM_TS_DMOT_MIN, CAM_TS_DMOT_REL x |first|) - a matrix one frame late / early matches F on a steady
 // pan and fails as soon as the motion changes. Until then the run goes on past K.
@@ -349,14 +361,26 @@ enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_E
 #define CAM_TS_DMOT_REL 0.2f
 // R11 (review 1): after trust every CAM_TS_WITNESS-th pair is a witness frame: cv8 runs for the vote only (me3 / me1
 // without the camera, so F is the tier's own evidence) and the vote feeds the watchdog; the other frames consume
-#define CAM_TS_WITNESS 8u
-typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; float t0x, t0y, dmot; } cam_ts_t;
+// R11b (lead's rule 4): at most 1 witness in CAM_TS_WITNESS trusted pairs, and only while the camera motion is below
+// CAM_TS_WITNESS_PX (the tier's field can be trusted there; none in fast turns)
+#define CAM_TS_WITNESS 30u
+#define CAM_TS_WITNESS_PX 48.0f
+// R11b (rule 3): a watchdog drop goes back to searching (vote only) and needs K << drops passes; CAM_TS_DROPS_MAX drops
+// in a session = off
+#define CAM_TS_DROPS_MAX 3u
+typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; float t0x, t0y, dmot;
+                 uint32_t drops, k_need; } cam_ts_t;
 int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty);
 // the kind of the pair the follow gives a tier frame: 0 none (dropped), 1 the vote only (searching, or a witness frame),
 // 2 consumed by me3r / me1c; *n counts the trusted pairs (the witness cadence)
-int cam_ts_frame_kind(int state, uint32_t *n);
+int cam_ts_frame_kind(int state, uint32_t *n, float cam_px);
 // c236tier.h: the frame's route from that kind and the camvec mode: *pend = the me3 / me1 shader bits (0 = me3 / me1 as
 // without camvec), *vote = 1 when the harvest must hand CAM1 + F + L2 to the vote
 void cam_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote);
 #define CAM_SAME_BUF_SPAN 0x4000ull
 int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t base_b, uint32_t off_b, uint8_t lay_b);
+// R11b (rule 2): the follow's chain of verified captures: a walk that resolved the binding starts it (1), a cheap read of
+// the next frame continues it, a cheap read across a gap (a parity guess) or a miss breaks it (0). A pair may vote or be
+// consumed only when this capture and the one before are in the chain (returns 1: chain >= 2).
+enum { CAM_CAP_WALK = 0, CAM_CAP_CHEAP1 = 1, CAM_CAP_CHEAPGAP = 2, CAM_CAP_MISS = 3 };
+int cam_chain_step(uint32_t *chain, int capture);

@@ -269,6 +269,7 @@ static uint8_t *cv_c236_cv_page;                 /* the canvas page of this buil
 static uint32_t cv_c236_cvv_seq, cv_c236_cvv_gen, cv_c236_cv_vpairs;   /* R10: cv8 ran for the CAMPROD vote */
 static uint32_t cv_c236_cr_seq;                     /* camraw (dev): the emitted frame and the CPU addresses of its */
 static uint64_t cv_c236_cr_l2, cv_c236_cr_fc, cv_c236_cr_zb;   /* L2 luma of B, F cur, depth_near of B */
+static uint64_t cv_c236_cr_l2p;                     /* R11b: L2 luma of A (pyr8's V#L2prev, +0xB0) */
 #endif   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 /* dev builds: the samples + model of the frame logged every 20 s, copied on the submit path and written by the io
@@ -616,6 +617,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
 #if CV_CAMCAP
     cv_c236_cr_seq = seq;   /* camraw: pyr8's V#L2cur (+0xA0), F cur (+0x100), ZCAM's depth_near of B (when on) */
     cv_c236_cr_l2 = (uint64_t)tb[40] | ((uint64_t)(tb[41] & 0xFFFFu) << 32);
+    cv_c236_cr_l2p = (uint64_t)tb[44] | ((uint64_t)(tb[45] & 0xFFFFu) << 32);
     cv_c236_cr_fc = (uint64_t)tb[64] | ((uint64_t)(tb[65] & 0xFFFFu) << 32);
     cv_c236_cr_zb = zc && zc->mode && zc->depth ? zc->zb : 0u;
 #endif
@@ -897,8 +899,10 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         const volatile float *c1 = (const volatile float *)(cv_c236_cvb + CV_C236_CVB_CAM1);
         const volatile float *fc = (const volatile float *)(uintptr_t)cv_c236_cr_fc;
         const volatile uint8_t *l2 = (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2;
+        const volatile uint8_t *l2p = cv_c236_cr_l2p ? (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2p : NULL;
         cv_np_fresh(c1, 120u * 68u * 8u); cv_np_fresh(fc, 120u * 68u * 8u); cv_np_fresh(l2, 480u * 270u);
-        gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2);
+        if (l2p) cv_np_fresh(l2p, 480u * 270u);
+        gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2, l2p);
     }
     if (cv_c236_cv_pend && cv_c236_cr_seq == cv_pending_seq) {   /* CAMVEC: the harvested frame ran cv8 */
         const volatile uint32_t *cst = (const volatile uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_C236_CVS_OFF);

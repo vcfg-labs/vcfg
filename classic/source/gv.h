@@ -192,7 +192,8 @@ int  gv_camvec_pair(uint32_t seq, int zrev, float h[16]);   // 0 none, 1 CAMPROD
 uint32_t gv_camtrust_gen(void);
 uint32_t gv_camvec_pair_gen(void);
 void gv_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote);   // R11: camcb.c cam_cv_route   // R11: the candidate generation of the last pair (read at its capture)
-void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2);
+void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2,
+                         const volatile uint8_t *l2p);   // R11b: + L2 of A
 void gv_camraw_load(void);
 int  gv_camraw_on(void);
 void gv_camraw_seq(uint32_t seq);

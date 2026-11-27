@@ -1493,6 +1493,7 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
 #define CAM_PV_N (CAM_PV_W * CAM_PV_H)
 static float cam_pv_e[CAM_PV_N], cam_pv_fx[CAM_PV_N], cam_pv_fy[CAM_PV_N], cam_pv_cm[CAM_PV_N], cam_pv_z[CAM_PV_N];
 static float cam_pv_tmp[CAM_PV_N];
+static uint16_t cam_pv_ix[CAM_PV_N];   // R11b: the block index (by x 120 + bx) of each voting block
 
 static void cam_sort_f(float *a, uint32_t n)   // insertion sort for n <= 9, else a heap sort (no libc qsort)
 {
@@ -1535,7 +1536,36 @@ static float cam_median_f(const float *a, uint32_t n, float *tmp)
     return (n & 1u) ? tmp[n / 2u] : 0.5f * (tmp[n / 2u - 1u] + tmp[n / 2u]);
 }
 
-int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t *o)
+// R11b: the bilinear L2 texel of A at (y, x), clamped as camvote2.py does
+static float cam_l2_bil(const uint8_t *A, float y, float x)
+{
+    if (y < 0.f) y = 0.f;
+    if (y > 268.999f) y = 268.999f;
+    if (x < 0.f) x = 0.f;
+    if (x > 478.999f) x = 478.999f;
+    int y0 = (int)y, x0 = (int)x;
+    float fy = y - (float)y0, fx = x - (float)x0;
+    const uint8_t *r0 = A + y0 * 480 + x0, *r1 = r0 + 480;
+    return (float)r0[0] * (1.f - fx) * (1.f - fy) + (float)r0[1] * fx * (1.f - fy) + (float)r1[0] * (1.f - fx) * fy +
+           (float)r1[1] * fx * fy;
+}
+// mean |B(the block's 4 x 4 L2 texels) - A(texel + d / 4)|, d in display px (B -> A)
+static float cam_block_sad(const uint8_t *A, const uint8_t *B, int bx, int by, float dx, float dy)
+{
+    float s = 0.f;
+    for (int y = 0; y < 4; y++) {
+        int yb = by * 4 + y;
+        if (yb > 269) yb = 269;
+        for (int x = 0; x < 4; x++) {
+            float a = cam_l2_bil(A, (float)yb + dy * 0.25f, (float)(bx * 4 + x) + dx * 0.25f);
+            float d = a - (float)B[yb * 480 + bx * 4 + x];
+            s += d < 0.f ? -d : d;
+        }
+    }
+    return s * (1.f / 16.f);
+}
+
+int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, const uint8_t *l2prev, cam_pv_t *o)
 {
     memset(o, 0, sizeof(*o));
     o->vote = CAM_VOTE_NONE;
@@ -1568,6 +1598,7 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t 
             cam_pv_e[n] = cam_sqrtf(ex * ex + ey * ey);
             cam_pv_cm[n] = cam_sqrtf(c[0] * c[0] + c[1] * c[1]);
             cam_pv_fx[n] = f[0]; cam_pv_fy[n] = f[1];
+            cam_pv_ix[n] = (uint16_t)(by * CAM_PV_W + bx);
             n++;
         }
     o->n = n;
@@ -1598,6 +1629,31 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t 
     else if (o->cam_med > 2.0f * tol || (o->cam_med > tol && o->cam_med > o->trans_med)) o->vote = CAM_VOTE_FAIL;   // R10b: within tol never fails
     else { o->vote = CAM_VOTE_NONE; o->why = CAM_PV_WHY_AMBIG; }
     if (o->vote != CAM_VOTE_NONE) o->why = CAM_PV_WHY_NONE;
+    if (o->vote == CAM_VOTE_FAIL) {   // R11b: only on confident evidence (the pixels explain the field, the camera loses)
+        uint32_t nc = 0;
+        if (l2prev)
+            for (uint32_t i = 0; i < n; i++) {
+                int ix = cam_pv_ix[i], bx = ix % CAM_PV_W, by = ix / CAM_PV_W;
+                const float *f = F + 2 * ix, *c = cam + 2 * ix;
+                float sf = cam_block_sad(l2prev, l2, bx, by, f[0], f[1]), s0 = cam_block_sad(l2prev, l2, bx, by, 0.f, 0.f);
+                if (!(sf <= CAM_PV_SAD_REL * s0 && sf <= CAM_PV_SAD_ABS)) continue;
+                float ex = c[0] - f[0], ey = c[1] - f[1];
+                cam_pv_z[nc] = cam_sqrtf(ex * ex + ey * ey);                      // the camera's error on the block
+                cam_pv_cm[nc] = cam_block_sad(l2prev, l2, bx, by, c[0], c[1]);    // its SAD
+                cam_pv_fx[nc] = sf;                                               // F's SAD
+                nc++;
+            }
+        o->nconf = nc;
+        int ok = 0;
+        if (nc >= CAM_PV_CONF_MIN && (float)nc >= CAM_PV_CONF_SHARE * (float)n) {
+            o->econf = cam_median_f(cam_pv_z, nc, cam_pv_tmp);
+            o->sadc = cam_median_f(cam_pv_cm, nc, cam_pv_tmp);
+            o->sadf = cam_median_f(cam_pv_fx, nc, cam_pv_tmp);
+            int geo = o->econf > CAM_PV_GROSS * big || o->econf > 2.0f * tol || (o->econf > tol && o->econf > o->trans_med);
+            ok = geo && o->sadc > CAM_PV_SAD_LOSE * o->sadf;
+        }
+        if (!ok) { o->vote = CAM_VOTE_NONE; o->why = CAM_PV_WHY_WEAK; }
+    }
     return o->vote;
 }
 
@@ -1611,7 +1667,13 @@ int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty)
     else ts->none++;
     if (ts->state == CAM_TS_DROPPED) return CAM_TS_EV_NONE;
     if (ts->state == CAM_TS_TRUSTED) {
-        if (cam_wd_vote(&ts->wd, vote)) { ts->state = CAM_TS_DROPPED; return CAM_TS_EV_DROPPED; }
+        if (cam_wd_vote(&ts->wd, vote)) {   // R11b: back to searching (vote only) with a backoff; the 3rd drop = off
+            ts->drops++;
+            if (ts->drops >= CAM_TS_DROPS_MAX) { ts->state = CAM_TS_DROPPED; return CAM_TS_EV_DROPPED; }
+            ts->state = CAM_TS_SEARCH; ts->run = 0; ts->dmot = 0.f; ts->cand_fail = 0;
+            ts->k_need = CAM_TS_K << ts->drops;
+            return CAM_TS_EV_REARM;
+        }
         return CAM_TS_EV_NONE;
     }
     if (vote == CAM_VOTE_PASS) {
@@ -1623,7 +1685,8 @@ int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty)
         }
         float m0 = cam_sqrtf(ts->t0x * ts->t0x + ts->t0y * ts->t0y), need = CAM_TS_DMOT_REL * m0;
         if (need < CAM_TS_DMOT_MIN) need = CAM_TS_DMOT_MIN;
-        if (++ts->run >= CAM_TS_K && ts->dmot >= need) {
+        uint32_t k = ts->k_need ? ts->k_need : CAM_TS_K;
+        if (++ts->run >= k && ts->dmot >= need) {
             ts->state = CAM_TS_TRUSTED; memset(&ts->wd, 0, sizeof(ts->wd)); return CAM_TS_EV_TRUSTED;
         }
     } else if (vote == CAM_VOTE_FAIL) {
@@ -1645,12 +1708,16 @@ int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t bas
     return d < CAM_SAME_BUF_SPAN;
 }
 
-int cam_ts_frame_kind(int state, uint32_t *n)
+int cam_ts_frame_kind(int state, uint32_t *n, float cam_px)
 {
     if (state == CAM_TS_DROPPED) return 0;
     if (state != CAM_TS_TRUSTED) return 1;
-    uint32_t k = n ? ++*n : 1u;
-    return (k % CAM_TS_WITNESS) == 0u ? 1 : 2;
+    uint32_t dummy = 0, *c = n ? n : &dummy;
+    if (*c < CAM_TS_WITNESS) (*c)++;
+    // R11b: a witness only when due (>= CAM_TS_WITNESS trusted pairs since the last) AND the camera moves slowly enough for
+    // the tier's own field to be a judge; in a fast turn the camera is consumed and the witness waits
+    if (*c >= CAM_TS_WITNESS && cam_px < CAM_TS_WITNESS_PX) { *c = 0; return 1; }
+    return 2;
 }
 
 void cam_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote)
@@ -1658,4 +1725,12 @@ void cam_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote)
     *pend = 0u; *vote = 0;
     if (kind == 1) { *vote = 1; return; }   // cv8 for the vote; me3 / me1 unchanged
     if (kind == 2) *pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : cvm == 2u ? 2u : 0u;   // bit 0 me3, 1 me1c, 2 me3c
+}
+
+int cam_chain_step(uint32_t *chain, int capture)
+{
+    if (capture == CAM_CAP_WALK) *chain = 1u;
+    else if (capture == CAM_CAP_CHEAP1) { if (*chain) (*chain)++; }
+    else *chain = 0u;
+    return *chain >= 2u;
 }
