@@ -14,6 +14,13 @@ SAFETY REFUSALS (all enforced before writing anything to --out):
      in build/build_record.json written by the build scripts (prevents signing stale PRXs).
   5. Verifies PS4 FSELF magic (4f153d1d00010112), non-symlink paths, and size bounds.
   6. Self-verifies manifest.sig against the derived Ed25519 public key before committing.
+  7. seq (the launcher installs only FORWARD): default = unix time of the publish, at least 1 above the last
+     published seq (--state-file and the manifest already in --out); refuses seq <= last seq and
+     seq <= --min-launcher-build (a PKG built at epoch E counts as installed seq E on the console).
+
+WITHDRAW a bad update: --withdraw-to <manifest.json of the last good publish> re-signs that version's files
+(blobs must already be in <out>/vcfg/<channel>/blobs) under a NEW, higher seq: consoles on the bad build are
+offered the good one again; consoles still on the good one see the same version and are not bothered.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 FSELF_MAGIC = bytes.fromhex("4f153d1d00010112")
@@ -36,7 +44,7 @@ MAX_BLOB = 32 * 1024 * 1024
 MAX_MANIFEST = 16384
 UINT64_MAX = (1 << 64) - 1
 
-DEV_VERSION_RE = re.compile(r"(^|[-._])(dev|auto\d*|dirty|test\d*|wip|local)($|[-._])", re.IGNORECASE)
+DEV_VERSION_RE = re.compile(r"(^|[-._])(dev\d*|auto\d*|dirty|test\d*|wip|local)($|[-._])", re.IGNORECASE)
 SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,31}$")
 DEV_BINARY_MARKERS = (
     b"VCFG_DEV_BUILD",
@@ -197,6 +205,159 @@ def load_build_record(tree: Path) -> dict[str, dict]:
     return files
 
 
+def last_published_seq(out_dir: Path, channel: str, state_file: Path | None) -> int:
+    """Highest seq seen in the state file and in the manifest already staged in --out (0 = none)."""
+    last = 0
+    if state_file and Path(state_file).is_file():
+        try:
+            last = max(last, int(json.loads(Path(state_file).read_text(encoding="utf-8")).get("last_seq", 0) or 0))
+        except Exception as exc:
+            raise RuntimeError(f"Cannot read state file {state_file}: {exc}") from exc
+    mp = Path(out_dir) / "vcfg" / channel / "manifest.json"
+    if mp.is_file():
+        try:
+            last = max(last, int(json.loads(mp.read_text(encoding="utf-8")).get("seq", 0) or 0))
+        except Exception as exc:
+            raise RuntimeError(f"Cannot read the manifest already in --out ({mp}): {exc}") from exc
+    return last
+
+
+def choose_seq(seq: int | None, last: int, min_launcher_build: int) -> int:
+    if seq is None:
+        seq = max(int(time.time()), last + 1)
+    if seq <= 0 or seq > UINT64_MAX:
+        raise RuntimeError(f"seq out of uint64 range (got {seq})")
+    if seq <= last:
+        raise RuntimeError(f"seq {seq} is not above the last published seq {last}: consoles only move forward")
+    if seq <= min_launcher_build:
+        raise RuntimeError(f"seq {seq} must be above --min-launcher-build {min_launcher_build} "
+                           "(a PKG built at that epoch counts as that seq)")
+    return seq
+
+
+def write_signed(manifest_obj: dict, blobs: dict, key_path: Path, out_dir: Path, channel: str,
+                 state_file: Path | None, git_rev: str) -> dict:
+    manifest_bytes = (json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(manifest_bytes) > MAX_MANIFEST:
+        raise RuntimeError(f"Manifest too large ({len(manifest_bytes)} > {MAX_MANIFEST} bytes)")
+
+    sig_bytes, raw_pub = sign_and_verify_ed25519(key_path, manifest_bytes)
+
+    chan_dir = out_dir / "vcfg" / channel
+    blobs_dir = chan_dir / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Write blobs first (content-addressed, immutable), then manifest + sig atomically.
+    for sha, data in blobs.items():
+        bp = blobs_dir / sha
+        if not bp.is_file() or hashlib.sha256(bp.read_bytes()).hexdigest() != sha:
+            tmp = blobs_dir / f"{sha}.tmp"
+            tmp.write_bytes(data)
+            os.replace(tmp, bp)
+
+    m_tmp = chan_dir / "manifest.json.tmp"
+    s_tmp = chan_dir / "manifest.sig.tmp"
+    m_tmp.write_bytes(manifest_bytes)
+    s_tmp.write_bytes(sig_bytes)
+    os.replace(m_tmp, chan_dir / "manifest.json")
+    os.replace(s_tmp, chan_dir / "manifest.sig")
+
+    version = manifest_obj["version"]
+    seq = manifest_obj["seq"]
+    if state_file:
+        state_file = state_file.resolve()
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        st_obj = {
+            "version": version,
+            "channel": channel,
+            "git_rev": git_rev,
+            "pubkey_hex": raw_pub.hex(),
+            "published_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "last_seq": seq,
+        }
+        st_tmp = state_file.with_suffix(state_file.suffix + ".tmp")
+        st_tmp.write_bytes((json.dumps(st_obj, indent=2) + "\n").encode("utf-8"))
+        os.replace(st_tmp, state_file)
+
+    return {
+        "version": version,
+        "seq": seq,
+        "git_rev": git_rev,
+        "pubkey_hex": raw_pub.hex(),
+        "pubkey_sha256": hashlib.sha256(raw_pub).hexdigest(),
+        "manifest_path": str(chan_dir / "manifest.json"),
+        "sig_path": str(chan_dir / "manifest.sig"),
+        "unique_blobs": len(blobs),
+        "download_bytes": sum(len(d) for d in blobs.values()),
+    }
+
+
+def withdraw(
+    good_manifest: Path,
+    key_path: Path,
+    min_launcher_build: int,
+    changelog_en: str,
+    changelog_ru: str | None,
+    out_dir: Path,
+    channel: str = "beta",
+    seq: int | None = None,
+    state_file: Path | None = None,
+) -> dict:
+    """Re-publish the files of an earlier good manifest under a new, higher seq (withdraws the current build)."""
+    key_raw, out_raw = key_path, out_dir
+    key_path = key_path.resolve()
+    out_dir = out_dir.resolve()
+    if channel != "beta":
+        raise RuntimeError(f"Unsupported channel '{channel}' (only 'beta' is supported)")
+    if min_launcher_build <= 0 or min_launcher_build > UINT64_MAX:
+        raise RuntimeError(f"min_launcher_build out of uint64 range (got {min_launcher_build})")
+    if not key_path.is_file():
+        raise RuntimeError(f"Private key file not found: {key_path}")
+    if is_inside_git_repo(key_raw) or is_subpath(key_raw, out_raw):
+        raise RuntimeError(f"Refusing private key stored inside a git repository or the output directory: {key_path}")
+    try:
+        good = json.loads(Path(good_manifest).read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Cannot read the good manifest {good_manifest}: {exc}") from exc
+    version = str(good.get("version", ""))
+    if good.get("schema") != "vcfg-update-v1" or good.get("channel") != channel or not SAFE_VERSION_RE.fullmatch(version):
+        raise RuntimeError(f"{good_manifest} is not a {channel} vcfg-update-v1 manifest")
+    if DEV_VERSION_RE.search(version):
+        raise RuntimeError(f"Refusing dev/auto/test VERSION={version!r} for public channel '{channel}'")
+    files = good.get("files")
+    names = [f.get("name") for f in files] if isinstance(files, list) else []
+    if sorted(names) != sorted(n for n, _ in FILE_MAP):
+        raise RuntimeError(f"{good_manifest}: files must be exactly {[n for n, _ in FILE_MAP]}")
+    blobs_dir = out_dir / "vcfg" / channel / "blobs"
+    blobs: dict = {}
+    entries = []
+    for f in files:
+        sha = str(f.get("sha256", "")).lower()
+        bp = blobs_dir / sha
+        if not re.fullmatch(r"[0-9a-f]{64}", sha) or not bp.is_file():
+            raise RuntimeError(f"Blob {sha[:12]} of {f.get('name')} is not in {blobs_dir}: the good build must "
+                               "still be on the server (blobs are never deleted)")
+        data = bp.read_bytes()
+        if hashlib.sha256(data).hexdigest() != sha or len(data) != f.get("size") or not data.startswith(FSELF_MAGIC):
+            raise RuntimeError(f"Blob {sha[:12]} does not match the good manifest (hash/size/FSELF)")
+        blobs[sha] = data
+        entries.append({"name": f["name"], "size": len(data), "sha256": sha})
+    seq = choose_seq(seq, last_published_seq(out_dir, channel, state_file), min_launcher_build)
+    cl_en = validate_changelog(changelog_en, "--changelog")
+    cl_ru = validate_changelog(changelog_ru if changelog_ru else cl_en, "--changelog-ru")
+    manifest_obj = {
+        "schema": "vcfg-update-v1",
+        "channel": channel,
+        "version": version,
+        "seq": seq,
+        "min_launcher_build": min_launcher_build,
+        "changelog_en": cl_en,
+        "changelog_ru": cl_ru,
+        "files": entries,
+    }
+    return write_signed(manifest_obj, blobs, key_path, out_dir, channel, state_file, "withdraw")
+
+
 def publish(
     tree: Path,
     key_path: Path,
@@ -219,8 +380,6 @@ def publish(
         raise RuntimeError(f"Unsupported channel '{channel}' (only 'beta' is supported)")
     if min_launcher_build <= 0 or min_launcher_build > UINT64_MAX:
         raise RuntimeError(f"min_launcher_build out of uint64 range (got {min_launcher_build})")
-    if seq is not None and (seq <= 0 or seq > UINT64_MAX):
-        raise RuntimeError(f"seq out of uint64 range (got {seq})")
     if not key_path.is_file():
         raise RuntimeError(f"Private key file not found: {key_path}")
     if is_inside_git_repo(key_raw) or is_subpath(key_raw, tree_raw):
@@ -292,102 +451,60 @@ def publish(
         blobs[sha] = data
         file_entries.append({"name": target_name, "size": len(data), "sha256": sha})
 
+    seq = choose_seq(seq, last_published_seq(out_dir, channel, state_file), min_launcher_build)
     manifest_obj: dict = {
         "schema": "vcfg-update-v1",
         "channel": channel,
         "version": version,
+        "seq": seq,
         "min_launcher_build": min_launcher_build,
         "changelog_en": cl_en,
         "changelog_ru": cl_ru,
         "files": file_entries,
     }
-    if seq is not None:
-        manifest_obj["seq"] = seq
-
-    manifest_bytes = (json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    if len(manifest_bytes) > MAX_MANIFEST:
-        raise RuntimeError(f"Manifest too large ({len(manifest_bytes)} > {MAX_MANIFEST} bytes)")
-
-    sig_bytes, raw_pub = sign_and_verify_ed25519(key_path, manifest_bytes)
-
-    chan_dir = out_dir / "vcfg" / channel
-    blobs_dir = chan_dir / "blobs"
-    blobs_dir.mkdir(parents=True, exist_ok=True)
-
-    # Write blobs first (content-addressed, immutable), then manifest + sig atomically.
-    for sha, data in blobs.items():
-        bp = blobs_dir / sha
-        if not bp.is_file() or hashlib.sha256(bp.read_bytes()).hexdigest() != sha:
-            tmp = blobs_dir / f"{sha}.tmp"
-            tmp.write_bytes(data)
-            os.replace(tmp, bp)
-
-    m_tmp = chan_dir / "manifest.json.tmp"
-    s_tmp = chan_dir / "manifest.sig.tmp"
-    m_tmp.write_bytes(manifest_bytes)
-    s_tmp.write_bytes(sig_bytes)
-    os.replace(m_tmp, chan_dir / "manifest.json")
-    os.replace(s_tmp, chan_dir / "manifest.sig")
-
-    if state_file:
-        state_file = state_file.resolve()
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        st_obj = {
-            "version": version,
-            "channel": channel,
-            "git_rev": git_rev,
-            "pubkey_hex": raw_pub.hex(),
-            "published_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-        if seq is not None:
-            st_obj["last_seq"] = seq
-        st_tmp = state_file.with_suffix(state_file.suffix + ".tmp")
-        st_tmp.write_bytes((json.dumps(st_obj, indent=2) + "\n").encode("utf-8"))
-        os.replace(st_tmp, state_file)
-
-    return {
-        "version": version,
-        "git_rev": git_rev,
-        "pubkey_hex": raw_pub.hex(),
-        "pubkey_sha256": hashlib.sha256(raw_pub).hexdigest(),
-        "manifest_path": str(chan_dir / "manifest.json"),
-        "sig_path": str(chan_dir / "manifest.sig"),
-        "unique_blobs": len(blobs),
-        "download_bytes": sum(len(d) for d in blobs.values()),
-    }
+    return write_signed(manifest_obj, blobs, key_path, out_dir, channel, state_file, git_rev)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Publish a signed static VCFG beta update directory")
-    ap.add_argument("--tree", required=True, help="Clean built git worktree (contains build/build_record.json)")
+    ap.add_argument("--tree", default="", help="Clean built git worktree (contains build/build_record.json)")
+    ap.add_argument("--withdraw-to", default="",
+                    help="manifest.json of the last GOOD publish: re-sign its files under a new seq (withdraw)")
     ap.add_argument("--key", required=True, help="Path to Ed25519 private key PEM (outside repo and --out)")
     ap.add_argument("--min-launcher-build", required=True, type=int, help="Minimum VCFG_BUILD_EPOCH required")
     ap.add_argument("--changelog", required=True, help="Single-line English changelog")
     ap.add_argument("--changelog-ru", default="", help="Optional single-line Russian changelog")
     ap.add_argument("--out", required=True, help="Output directory to stage static files for upload")
     ap.add_argument("--channel", default="beta", help="Update channel (default: beta)")
-    ap.add_argument("--seq", type=int, default=None, help="Optional informational sequence number")
+    ap.add_argument("--seq", type=int, default=None,
+                    help="Publish sequence (default: unix time, at least last seq + 1); consoles install only a higher seq")
     ap.add_argument("--state-file", default="", help="Optional publish log JSON")
     args = ap.parse_args(argv)
 
+    if bool(args.tree) == bool(args.withdraw_to):
+        print("PUBLISH REFUSED: give exactly one of --tree (new build) or --withdraw-to (withdraw)", file=sys.stderr)
+        return 1
+    common = dict(
+        key_path=Path(args.key),
+        min_launcher_build=args.min_launcher_build,
+        changelog_en=args.changelog,
+        changelog_ru=args.changelog_ru or None,
+        out_dir=Path(args.out),
+        channel=args.channel,
+        seq=args.seq,
+        state_file=Path(args.state_file) if args.state_file else None,
+    )
     try:
-        res = publish(
-            tree=Path(args.tree),
-            key_path=Path(args.key),
-            min_launcher_build=args.min_launcher_build,
-            changelog_en=args.changelog,
-            changelog_ru=args.changelog_ru or None,
-            out_dir=Path(args.out),
-            channel=args.channel,
-            seq=args.seq,
-            state_file=Path(args.state_file) if args.state_file else None,
-        )
+        if args.withdraw_to:
+            res = withdraw(good_manifest=Path(args.withdraw_to), **common)
+        else:
+            res = publish(tree=Path(args.tree), **common)
     except Exception as exc:
         print(f"PUBLISH REFUSED: {exc}", file=sys.stderr)
         return 1
 
     mb = res["download_bytes"] / (1024 * 1024)
-    print(f"[PUBLISH OK] version={res['version']} git={res['git_rev'][:10]}")
+    print(f"[PUBLISH OK] version={res['version']} seq={res['seq']} git={res['git_rev'][:10]}")
     print(f"             pubkey={res['pubkey_hex']}")
     print(f"             pubkey_sha256={res['pubkey_sha256']}")
     print(f"             blobs={res['unique_blobs']} unique ({mb:.2f} MB download)")

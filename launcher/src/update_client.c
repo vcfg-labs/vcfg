@@ -567,7 +567,7 @@ int vcfg_update_parse_manifest(const uint8_t *json, size_t len, VcfgUpdManifest 
     JsonCur cur = { (const char *)json, len, 0 };
     if (j_expect(&cur, '{') != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
 
-    int got_schema = 0, got_channel = 0, got_ver = 0, got_min_bld = 0, got_files = 0;
+    int got_schema = 0, got_channel = 0, got_ver = 0, got_min_bld = 0, got_files = 0, got_seq = 0;
     int got_cl_en = 0, got_cl_ru = 0;
     int seen_file[VCFG_UPD_NFILES] = { 0, 0, 0 };
     char schema[32] = "";
@@ -588,6 +588,9 @@ int vcfg_update_parse_manifest(const uint8_t *json, size_t len, VcfgUpdManifest 
         } else if (strcmp(key, "version") == 0) {
             if (got_ver || j_string(&cur, out->version, sizeof(out->version)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
             got_ver = 1;
+        } else if (strcmp(key, "seq") == 0) {
+            if (got_seq || j_u64(&cur, &out->seq) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+            got_seq = 1;
         } else if (strcmp(key, "min_launcher_build") == 0) {
             if (got_min_bld || j_u64(&cur, &out->min_launcher_build) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
             got_min_bld = 1;
@@ -1431,13 +1434,19 @@ int vcfg_update_check_remote(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     free(mbuf);
     if (rc != VCFG_UPD_OK) return rc;
 
+    // Updates only move forward, so a signed manifest without seq is refused (the parser leaves seq 0).
+    if (out_manifest->seq == 0) return VCFG_UPD_ERR_BAD_MANIFEST;
     if (out_manifest->min_launcher_build > env->launcher_build) return VCFG_UPD_NEEDS_NEW_PKG;
 
+    // Forward only: a manifest not newer than the installed set (stale file on the server, an older build, a
+    // replay, a newer PKG installed by hand) is not offered. After a manual rollback the build the user left is
+    // still offered, but not pushed at startup; a newer seq (a fix, or a withdrawal) is pushed again.
     VcfgUpdInfo info;
     vcfg_update_get_info(env, &info);
     if (info.installed_ver[0] && strcmp(out_manifest->version, info.installed_ver) == 0)
         return VCFG_UPD_NO_UPDATE;
-
+    if (out_manifest->seq <= info.installed_seq) return VCFG_UPD_NO_UPDATE;
+    if (out_manifest->seq <= info.skip_seq) return VCFG_UPD_AVAILABLE_ROLLED_BACK;
     return VCFG_UPD_AVAILABLE;
 }
 
@@ -1496,6 +1505,7 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     vcfg_update_get_info(env, &info);
     if (info.installed_ver[0] && strcmp(m->version, info.installed_ver) == 0)
         return VCFG_UPD_NO_UPDATE;
+    if (m->seq == 0 || m->seq <= info.installed_seq) return VCFG_UPD_NO_UPDATE;   // never backwards
 
     UpdPaths p;
     if (upd_build_paths(env->plug_dir, &p) != 0) return VCFG_UPD_ERR_FS;
