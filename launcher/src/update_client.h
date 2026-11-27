@@ -162,6 +162,20 @@ int vcfg_update_rollback(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
 // Clear .new / .old / version tags when reinstalling plugins from the PKG.
 int vcfg_update_on_pkg_reinstall(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops);
 
+// Safety net (launcher start, after an update): which installed titles started with `version` (boot-<CUSA>.txt
+// in log_dir) and did not reach their first frame (no_frame), or reached it but left a late60 / pro_try strike
+// of this version (fg_short: frame generation stopped before 600 good frames). Returns 1 when any title is bad.
+// Read only; the launcher OFFERS the rollback, it never rolls back by itself.
+typedef struct {
+    int  started;        // titles whose last start ran `version`
+    int  no_frame;       // ... of them: the start never showed a frame
+    int  fg_short;       // ... of them: a strike of this version is on the disk
+    int  bad;            // no_frame + fg_short
+    char first_bad[16];  // first bad CUSA id
+} VcfgUpdHealth;
+int vcfg_update_health(const char *log_dir, const char *version, const char *const *titles, int ntitles,
+                       VcfgUpdHealth *out);
+
 // Incremental HTTP/1.1 response parser used by vcfg_update_http_get_builtin()
 // (exposed so host tests and ASan/UBSan fuzzers exercise the exact production parser).
 typedef struct {

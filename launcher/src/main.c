@@ -3523,9 +3523,53 @@ static void do_update_install(App *a, Canvas *c, uint32_t *back)
     addlog(a, a->upd_msg);
 }
 
+// Safety net (launcher start): the live set came from an update, a verified backup exists, and a game that ran
+// the new version did not reach its first frame or left a strike of this version -> offer the rollback (modal).
+#define UPD_HEALTH_ACK CFGDIR "/upd_health_ack"
+static char g_upd_health_key[64];   // "<version> <CUSA>" of the offer on screen, written to UPD_HEALTH_ACK on CIRCLE
+static void upd_health_check(App *a)
+{
+    if (a->turned_off || g_dev_state == 1) return;
+    VcfgUpdateEnv env = upd_make_env(a);
+    VcfgUpdInfo info;
+    if (!vcfg_update_get_info(&env, &info) || !info.is_updated || !info.can_rollback) return;
+    const char *ids[256];
+    int n = 0;
+    for (int i = 0; i < a->ngames && n < 256; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
+    VcfgUpdHealth h;
+    if (!vcfg_update_health(CFGDIR, info.installed_ver, ids, n, &h)) return;
+    snprintf(g_upd_health_key, sizeof(g_upd_health_key), "%s %s", info.installed_ver, h.first_bad);
+    size_t an = 0;
+    unsigned char *ack = read_all(UPD_HEALTH_ACK, &an);
+    int asked = ack && an >= strlen(g_upd_health_key) && !memcmp(ack, g_upd_health_key, strlen(g_upd_health_key));
+    free(ack);
+    vlog("update health: version %s started %d, no frame %d, fg short %d, first bad %s, asked before %d\n",
+         info.installed_ver, h.started, h.no_frame, h.fg_short, h.first_bad, asked);
+    if (asked) return;
+    snprintf(a->upd_changelog_en, sizeof(a->upd_changelog_en), "%s (installed by update): %s %s.%s", info.installed_ver,
+             h.first_bad, h.no_frame ? "did not reach its first frame at the last start"
+                                     : "stopped frame generation before 600 good frames",
+             h.bad > 1 ? " Other games too." : "");
+    a->upd_prompt = 2;
+    addlog(a, "UPDATE MAY HAVE BROKEN A GAME: CROSS RESTORES THE PREVIOUS VERSION");
+}
+
+static void do_update_health_keep(App *a)
+{
+    write_all(UPD_HEALTH_ACK, g_upd_health_key, strlen(g_upd_health_key));
+    snprintf(a->upd_msg, sizeof(a->upd_msg), "KEPT %s. THE PREVIOUS VERSION STAYS ON 06 BETA (CIRCLE)", a->upd_cur_ver);
+    snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+    addlog(a, a->upd_msg);
+}
+
 static void do_update_rollback(App *a)
 {
     int ru = a->lang != 0;
+    if (is_off()) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "VCFG IS TURNED OFF: NOTHING TO RESTORE");
+        snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+        return;
+    }
     VcfgUpdateEnv env = upd_make_env(a);
     char restored[32] = "";
     int rc = vcfg_update_rollback(&env, NULL, restored, sizeof(restored));
@@ -3670,6 +3714,7 @@ int main(void)
     } else if (!a->turned_off && !a->update_never_check && g_dev_state != 1) {
         do_update_check(a, &c, back, 0);
     }
+    if (!a->upd_prompt) upd_health_check(a);   // safety net after an update (offers the rollback, never silent)
 #endif
     uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
     for (;;) {
@@ -3695,6 +3740,9 @@ int main(void)
             else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
             else if (act == ACT_PRO_TRY_TOGGLE) do_pro_try_toggle(a);
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+            else if (act == ACT_UPDATE_HEALTH_KEEP) do_update_health_keep(a);
+#endif
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
             else if (act == ACT_UPDATE_CHECK) do_update_check(a, &c, back, 1);
             else if (act == ACT_UPDATE_INSTALL) do_update_install(a, &c, back);

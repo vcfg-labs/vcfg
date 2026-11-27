@@ -682,6 +682,24 @@ static void draw_update_prompt(Canvas *c, App *a, int top)
     draw_footer(c, a, hh, 3);
 }
 
+// Safety net after an update: a game did not start right on the new plugins -> the rollback is OFFERED here
+// (CROSS restores the previous version, CIRCLE keeps the new one and is not asked again for this version + game).
+static void draw_health_prompt(Canvas *c, App *a, int top)
+{
+    Theme th = theme_of(a);
+    Fonts *f = a->f;
+    int y = top + 120, w = c->w - 2 * M, h = 420;
+    fill_round(c, M, y, w, h, 22, th.panel);
+    stroke_rect(c, M, y, w, h, 3, RED);
+    draw_text_clip(c, &f->title, M + 36, y + 72, w - 72, "THE UPDATED PLUGINS MAY HAVE BROKEN A GAME", a->dark_theme ? YEL : RED, 0);
+    draw_wrapped(c, &f->title, M + 36, y + 140, 44, w - 72, 3, a->upd_changelog_en, th.ink, 0);
+    char pv[96] = "PREVIOUS VERSION: ";
+    cat(pv, a->upd_prev_ver[0] ? a->upd_prev_ver : "?");
+    draw_text_clip(c, &f->mono, M + 36, y + 300, w - 72, pv, th.dim, 1);
+    Hint hh[] = { { BTN_CROSS, "RESTORE PREVIOUS VERSION" }, { BTN_CIRCLE, "KEEP THE UPDATE" } };
+    draw_footer(c, a, hh, 2);
+}
+
 static void draw_update_busy(Canvas *c, App *a, int top)
 {
     Theme th = theme_of(a);
@@ -1003,6 +1021,10 @@ void app_draw(Canvas *c, App *a)
         draw_update_busy(c, a, top);
         return;
     }
+    if (a->upd_prompt == 2) {
+        draw_health_prompt(c, a, top);
+        return;
+    }
     if (a->upd_prompt) {
         draw_update_prompt(c, a, top);
         return;
@@ -1112,6 +1134,11 @@ int app_input(App *a, uint32_t b)
 {
     int armed = a->clean_armed; a->clean_armed = 0;   // any other button cancels the delete confirmation
     if (a->upd_busy) return ACT_NONE;
+    if (a->upd_prompt == 2) {   // safety net: the user decides, nothing is rolled back silently
+        if (b & PAD_CROSS) { a->upd_prompt = 0; return ACT_UPDATE_ROLLBACK; }
+        if (b & PAD_CIRCLE) { a->upd_prompt = 0; return ACT_UPDATE_HEALTH_KEEP; }
+        return ACT_NONE;
+    }
     if (a->upd_prompt) {   // modal update prompt: explicit user choice only (no silent install)
         if (b & PAD_CROSS) return ACT_UPDATE_INSTALL;
         if (b & PAD_CIRCLE) { a->upd_prompt = 0; return ACT_UPDATE_DECLINE; }

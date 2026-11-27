@@ -1767,3 +1767,86 @@ int vcfg_update_on_pkg_reinstall(const VcfgUpdateEnv *env, const VcfgUpdateOps *
     if (upd_file_exists(p.vop)) (void)upd_unlink(ops, p.vop);
     return VCFG_UPD_OK;
 }
+
+// ---- safety net: did the games that ran on the updated set start? (read at the launcher's next start) ----
+// The plugin writes, without any change for this: boot-<CUSA>.txt at every game start (always on, first line
+// "plugin_load enter: ... version=<VERSION> ...", every line "[t:<tid> f:<flips>]"; boot_stage.h), and
+// late60-<CUSA>.strike / pro_try-<CUSA>.strike while frame generation has not yet made 600 good frames
+// (removed after them), with vcfg_ver_<CUSA> = the version that last ran the title.
+static int upd_boot_version_is(const char *txt, const char *version)
+{
+    const char *nl = strchr(txt, '\n');
+    size_t first = nl ? (size_t)(nl - txt) : strlen(txt);
+    size_t vl = strlen(version);
+    for (const char *p = txt; p && (size_t)(p - txt) < first; ) {
+        p = strstr(p, "version=");
+        if (!p || (size_t)(p - txt) >= first) break;
+        p += 8;
+        if (strncmp(p, version, vl) == 0 && (p[vl] == ' ' || p[vl] == '\n' || p[vl] == '\r' || p[vl] == 0))
+            return 1;
+    }
+    return 0;
+}
+
+static unsigned upd_boot_max_flips(const char *txt)
+{
+    unsigned mx = 0;
+    for (const char *p = txt; (p = strstr(p, " f:")) != NULL; ) {
+        p += 3;
+        unsigned v = 0;
+        int nd = 0;
+        while (*p >= '0' && *p <= '9' && nd < 10) { v = v * 10u + (unsigned)(*p - '0'); p++; nd++; }
+        if (nd && *p == ']' && v > mx) mx = v;
+    }
+    return mx;
+}
+
+int vcfg_update_health(const char *log_dir, const char *version, const char *const *titles, int ntitles,
+                       VcfgUpdHealth *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!log_dir || !version || !version[0] || !titles) return 0;
+    for (int i = 0; i < ntitles; i++) {
+        const char *t = titles[i];
+        if (!t || strncmp(t, "CUSA", 4) != 0 || strlen(t) > 12) continue;
+        char path[256];
+        snprintf(path, sizeof(path), "%s/boot-%s.txt", log_dir, t);
+        size_t n = 0;
+        unsigned char *raw = upd_read_all(path, 512u << 10, &n);
+        if (!raw) continue;
+        int ran_new = n > 0 && memchr(raw, 0, n) == NULL && upd_boot_version_is((const char *)raw, version);
+        unsigned flips = ran_new ? upd_boot_max_flips((const char *)raw) : 0;
+        free(raw);
+        if (!ran_new) continue;
+        out->started++;
+        int bad = 0;
+        if (flips == 0) {
+            out->no_frame++;
+            bad = 1;
+        } else {
+            char vp[256], vb[40] = "";
+            snprintf(vp, sizeof(vp), "%s/vcfg_ver_%s", log_dir, t);
+            size_t vn = 0;
+            unsigned char *vr = upd_read_all(vp, 64, &vn);
+            if (vr) {
+                size_t k = 0;
+                while (k < vn && k + 1 < sizeof(vb) && vr[k] != '\n' && vr[k] != '\r') { vb[k] = (char)vr[k]; k++; }
+                vb[k] = 0;
+                free(vr);
+            }
+            char sp1[256], sp2[256];
+            snprintf(sp1, sizeof(sp1), "%s/late60-%s.strike", log_dir, t);
+            snprintf(sp2, sizeof(sp2), "%s/pro_try-%s.strike", log_dir, t);
+            if (strcmp(vb, version) == 0 && (upd_file_exists(sp1) || upd_file_exists(sp2))) {
+                out->fg_short++;
+                bad = 1;
+            }
+        }
+        if (bad) {
+            out->bad++;
+            if (!out->first_bad[0]) snprintf(out->first_bad, sizeof(out->first_bad), "%s", t);
+        }
+    }
+    return out->bad > 0;
+}
