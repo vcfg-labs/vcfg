@@ -385,7 +385,10 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
             FILE *g = fopen(CV_C236_CV_FILE, "r");
             int have = g != NULL;
             if (g) { if (!fgets(b, sizeof(b), g)) b[0] = 0; fclose(g); }
-            m = gv_camvec_mode(have ? b : NULL);   /* CAMPUB: no file = 1 (the default camera path), '0' = off */
+            const char *q = b;
+            while (*q == ' ' || *q == '\t') q++;
+            m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : *q == '5' ? 5u : 0u;
+            if (!m || !have) m = gv_camvec_mode(have ? b : NULL);   /* CAMPUB: no file / a CUSA list = 1, '0' = off */
         }
         __atomic_store_n(&cv_c236_cvm, m, __ATOMIC_RELEASE);
         if (m != cv_c236_cvm_logged && (m || cv_c236_cvm_logged != 0xFFFFFFFFu)) {
