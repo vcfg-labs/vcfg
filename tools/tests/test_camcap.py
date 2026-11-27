@@ -306,7 +306,9 @@ def part_c() -> None:
         assert s in ld, s
     assert "gv_cam_mv_confirm(conf)" in cc, "the LOCK vote goes through the cam_mv confirm"
     j = mc.index("#define CV_CAMCAP 1")
-    assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" in mc[j - 80:j], "CV_CAMCAP only in dev builds"
+    # CAMPUB (owner 27.11: the beta ships the camera path for no-vector titles): CV_CAMCAP is compiled into public builds
+    # too; what stays dev-only is the camcap FILE switch (asserted above in gv_camcap_load) - not the canvas hooks.
+    assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" not in mc[j - 80:j] and "camcap's ZCAM check and camraw stay dev-only" in mc[j - 400:j]
     assert "gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }" in mc
     assert "#ifndef CV_CAMCAP\n#define CV_CAMCAP 0" in cl
     k = ct.index("gv_camcap_check(zsm, 3600u, 80u, 24.f)")   # R7: every 8th tier frame, the most-moving check kept
