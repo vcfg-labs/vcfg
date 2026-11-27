@@ -1803,7 +1803,8 @@ int main(void)
     ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas_tier == CV_GOV_FULL && seen("one window without FG"));
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 48); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
-    { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 96); frame(1, 0.f, "gov_check_full"); } }
+    /* PACEFIX: the first 2 s after FG comes back are not judged (settle): + 72 frames */
+    { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 96 + 72); frame(1, 0.f, "gov_check_full"); } }
     ASSERT(cv_gov_trial == 2u && seen("our cost (one tier down"));
     frame(1, 0.f, "gov_lite_cold");
     frame(1, 0.f, "gov_lite_cold");
