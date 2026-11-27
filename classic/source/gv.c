@@ -1685,6 +1685,14 @@ static int gvcam_novec(void)
 static int camcap_untrusted_ok(void);
 static int camtrust_armed(void);
 static int camtrust_is_cand(const void *c);
+// CAMTRUST R10b: among the watch entries of the voted buffer + offset, the binding the walk resolves (the last one that
+// worked first, failing ones last); camcap / CAMPROD walks get a larger budget, at a bounded rate, after repeated misses
+static int camtrust_rank(const void *c);
+static void camtrust_note(const void *c, int found);
+static uint32_t camcap_walk_budget(void);
+#define CF_FOLLOW_RANK(c) (g_camrun ? camtrust_rank((const void *)(c)) : 1)
+#define CF_FOLLOW_NOTE(c, found) do { if (g_camrun) camtrust_note((const void *)(c), (found)); } while (0)
+#define CF_WALK_BUDGET() ((g_camcap || g_camrun) ? camcap_walk_budget() : CF_WALK_US)
 // camcap R5: a VS / PS buffer that is also bound in a CS is still CPU-written (CUSA08519 vs:4:8, cs_taa 1): follow it
 // R6b: under camcap prefer_gpu does not mean GPU-written either: gvcam sets it when its own (WB_ONION-only) CPU copy
 // found nothing; the follow reads any CPU-readable memory (CF_CPU_NEED) and refuses only a CS-stage binding

@@ -28,6 +28,17 @@
 #ifndef CF_RUN
 #define CF_RUN() (g_cammv)
 #endif
+// CAMTRUST R10b (gv.c): which of several matching watch entries the follow reads (higher = first; default: the
+// first match, as before), what a walk found for it, the walk's budget
+#ifndef CF_FOLLOW_RANK
+#define CF_FOLLOW_RANK(c) 1
+#endif
+#ifndef CF_FOLLOW_NOTE
+#define CF_FOLLOW_NOTE(c, found) do { } while (0)
+#endif
+#ifndef CF_WALK_BUDGET
+#define CF_WALK_BUDGET() CF_WALK_US
+#endif
 #ifndef CF_FOLLOW_ARMED
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any)
 #endif
@@ -45,6 +56,7 @@ static size_t g_cfm_sz = 0;
 static int g_cammv_read = 0;
 static struct {
     uint32_t seq, frames, used, walks, walk_us_sum, walk_us_max, notfound, nocopy, cuts, camrel, bad, noprev, busy;
+    uint32_t timeouts;               // R10b: walks that hit their budget (PM4_ABORT_TIME)
     int      ok, dead, said_dead, said_on;
     cam_vp_t vp;                     // the current matrix of the last capture (canvas frame seq)
     uint64_t t_log;
@@ -166,7 +178,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { CF.busy++; return 0; }
     gvcam_plan_t pl;
     gvcam_plan_read(&pl);
-    int w = -1, ci = -1, w_gpu = -1;
+    int w = -1, ci = -1, w_gpu = -1, w_rank = -1;
     for (int k = 0; k < pl.nwatch && k < PM4_MAX_CAM_WATCH; k++) {
         int c = pl.watch_idx[k];
         // the trusted candidate: tr.trusted / layout are set once on the IO thread and never change after 30/30
@@ -175,7 +187,8 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
                 if (w_gpu < 0) w_gpu = k;
                 continue;
             }
-            w = k; ci = c; break;
+            int r = CF_FOLLOW_RANK(&GCAM.cand[c]);   // R10b: default 1 = the first match, as before
+            if (r > w_rank) { w_rank = r; w = k; ci = c; }
         }
     }
     if (w < 0 && w_gpu >= 0) {
@@ -203,7 +216,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         pf->clock = pm4_clock;
         pf->mode = PM4_TRACK;
         pf->watch_only = 1u;
-        pf->budget_us = CF_WALK_US;
+        pf->budget_us = CF_WALK_BUDGET();
         pf->budget_fine = 1u;
         pf->max_dwords = 8u << 20;
         gvcam_trk_pick(zs.ok, &zs.zd, zs.zord, pl.camz_ok, &pl.camz_desc, pl.camz_ord, &pf->trk_on, &pf->trk_desc,
@@ -215,6 +228,8 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         CF.walks++;
         CF.walk_us_sum += pf->us;
         if (pf->us > CF.walk_us_max) CF.walk_us_max = pf->us;
+        if (pf->abort == PM4_ABORT_TIME) CF.timeouts++;
+        CF_FOLLOW_NOTE(&GCAM.cand[ci], pf->cam_watch[0].found ? 1 : 0);
         if (!pf->cam_watch[0].found) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; CF.ok = 0; return 0; }
         va = pf->cam_watch[0].resolved_base;
         bytes = pf->cam_watch[0].resolved_bytes;

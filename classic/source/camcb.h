@@ -333,7 +333,10 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
 #define CAM_PV_BEAT 0.5f
 #define CAM_PV_GROSS 0.5f
 #define CAM_PV_REACH 96.0f
-typedef struct { int vote; uint32_t n; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag; } cam_pv_t;
+// why (R10b): the reason of a NONE vote: too few blocks, F beyond the reach, ambiguous (between tol and 2 tol, or a
+// translation explains F about as well), no input
+enum { CAM_PV_WHY_NONE = 0, CAM_PV_WHY_BLOCKS = 1, CAM_PV_WHY_REACH = 2, CAM_PV_WHY_AMBIG = 3, CAM_PV_WHY_INPUT = 4 };
+typedef struct { int vote, why; uint32_t n; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag; } cam_pv_t;
 int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t *o);
 #define CAM_TS_K 5u
 #define CAM_TS_M 4u

@@ -1487,7 +1487,7 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
 //   fail   median |cam - F| > CAM_PV_GROSS x max(median |F|, median |cam|)  (off by half the motion or more)
 //   none   median |F| > CAM_PV_REACH                                        (F at / beyond the tier's search reach)
 //   pass   median |cam - F| <= tol, share within tol >= CAM_PV_IN_TOL, median |cam - F| <= CAM_PV_BEAT x translation
-//   fail   median |cam - F| > 2 tol, or worse than the translation
+//   fail   median |cam - F| > 2 tol, or > tol and worse than the translation (R10b: within tol never fails)
 //   none   otherwise (between tol and 2 tol, or a translation explains F about as well)
 // The rule of camcap/r10/camvote_offline.py (the camraw proof). Static buffers: one caller at a time.
 #define CAM_PV_N (CAM_PV_W * CAM_PV_H)
@@ -1539,7 +1539,9 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t 
 {
     memset(o, 0, sizeof(*o));
     o->vote = CAM_VOTE_NONE;
+    o->why = CAM_PV_WHY_INPUT;
     if (!cam || !F || !l2) return o->vote;
+    o->why = CAM_PV_WHY_BLOCKS;
     uint32_t n = 0;
     for (int by = CAM_PV_BORDER; by < CAM_PV_H - CAM_PV_BORDER; by++)
         for (int bx = CAM_PV_BORDER; bx < CAM_PV_W - CAM_PV_BORDER; bx++) {
@@ -1590,10 +1592,11 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t 
     float big = o->zero_med > o->cam_mag ? o->zero_med : o->cam_mag;
     if (big < CAM_PV_MOVE) o->vote = CAM_VOTE_STILL;
     else if (o->cam_med > CAM_PV_GROSS * big) o->vote = CAM_VOTE_FAIL;
-    else if (o->zero_med > CAM_PV_REACH) o->vote = CAM_VOTE_NONE;
+    else if (o->zero_med > CAM_PV_REACH) { o->vote = CAM_VOTE_NONE; o->why = CAM_PV_WHY_REACH; }
     else if (o->cam_med <= tol && o->intol >= CAM_PV_IN_TOL && o->cam_med <= CAM_PV_BEAT * o->trans_med) o->vote = CAM_VOTE_PASS;
-    else if (o->cam_med > 2.0f * tol || o->cam_med > o->trans_med) o->vote = CAM_VOTE_FAIL;
-    else o->vote = CAM_VOTE_NONE;
+    else if (o->cam_med > 2.0f * tol || (o->cam_med > tol && o->cam_med > o->trans_med)) o->vote = CAM_VOTE_FAIL;   // R10b: within tol never fails
+    else { o->vote = CAM_VOTE_NONE; o->why = CAM_PV_WHY_AMBIG; }
+    if (o->vote != CAM_VOTE_NONE) o->why = CAM_PV_WHY_NONE;
     return o->vote;
 }
 

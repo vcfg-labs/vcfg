@@ -281,7 +281,17 @@ static struct {
     uint32_t hits, walks, misses, since_walk;
     uint32_t prev2[16];              // the matrix bytes of two captures ago
     int      have_prev2;
+    uint32_t last_seq;               // R10b: the follow seq of the last good capture (cheap or walk)
+    uint32_t gaps, skipped, rechecks; // R10b: cheap reads across a gap, walks skipped by the rate bound, failed re-checks
 } CQ;
+// R10b: walks in a row that found nothing; from CAMCAP_WALK_FAILS on, only every CAMCAP_WALK_EVERY-th capture walks and
+// with CAMCAP_WALK_BIG_US (console 043404: a binding the 2 ms walk never reached was walked on every frame for 90 s)
+#define CAMCAP_WALK_FAILS 3u
+#define CAMCAP_WALK_EVERY 8u
+#define CAMCAP_WALK_BIG_US 6000u
+#define CAMCAP_GAP_MAX 8u
+static uint32_t g_cc_walk_fail = 0, g_cc_walk_n = 0;
+static uint32_t camcap_walk_budget(void) { return g_cc_walk_fail >= CAMCAP_WALK_FAILS ? CAMCAP_WALK_BIG_US : CF_WALK_US; }
 
 static void camcap_cheap_learn(uint64_t va)
 {
@@ -296,8 +306,12 @@ static void camcap_cheap_learn(uint64_t va)
 // the cheap capture for seq: 1 = CF.vp / CF.seq / CF.ok of seq set from the other address of the pair, no walk
 static int camcap_cheap(uint32_t seq)
 {
-    if (CQ.alt_seen < 2u || !CQ.va[0] || !CQ.va[1] || !CF.ok || CF.seq + 1u != seq || ++CQ.since_walk >= 60u) return 0;
-    uint64_t va = CQ.last == CQ.va[0] ? CQ.va[1] : CQ.va[0];
+    // R10b: also across a gap of up to CAMCAP_GAP_MAX captures (FG skipped frames, a failed walk): an odd gap reads the
+    // other half of the double buffer, an even one the same half; CF.vp is still the last good matrix
+    uint32_t gap = seq - CQ.last_seq;
+    if (CQ.alt_seen < 2u || !CQ.va[0] || !CQ.va[1] || !CQ.last_seq || gap == 0u || gap > CAMCAP_GAP_MAX ||
+        ++CQ.since_walk >= 60u) return 0;
+    uint64_t va = (gap & 1u) ? (CQ.last == CQ.va[0] ? CQ.va[1] : CQ.va[0]) : CQ.last;
     uint64_t a = va + (uint64_t)CF.last_od * 4ull;
     if ((CF.last_layout & CAM_LAYOUT_SPLIT) || !mem_ok((uintptr_t)a, 64u, CF_CPU_NEED)) { CQ.misses++; return 0; }
     uint32_t w[16];
@@ -306,14 +320,16 @@ static int camcap_cheap(uint32_t seq)
     if (!cam_extract_vp_at(w, 16u, 0u, CF.last_layout, &v) || v.zmode != CF.vp.zmode || v.cam_rel ||
         v.fx < 0.98 * CF.vp.fx || v.fx > 1.02 * CF.vp.fx) { CQ.misses++; return 0; }
     int still = !memcmp(w, CF.last_words, 64u);
-    if (!still && CQ.have_prev2 && !memcmp(w, CQ.prev2, 64u)) { CQ.misses++; return 0; }   // the slot still holds T-2
+    if (!still && gap == 1u && CQ.have_prev2 && !memcmp(w, CQ.prev2, 64u)) { CQ.misses++; return 0; }   // the slot still holds T-2
     cam_hom_t hh;
-    if (cam_homography(&CF.vp, &v, &hh) == CAM_HOM_CUT || hh.ang_deg > 10.0) { CQ.misses++; return 0; }
+    if (cam_homography(&CF.vp, &v, &hh) == CAM_HOM_CUT || hh.ang_deg > 10.0 * (double)gap) { CQ.misses++; return 0; }
     memcpy(CQ.prev2, CF.last_words, 64u); CQ.have_prev2 = 1;
     memcpy(CF.last_words, w, 64u);
     CF.vp = v; CF.seq = seq; CF.ok = 1; CF.frames++; CF.used++;
     CQ.last = va;
     CQ.hits++;
+    if (gap > 1u) CQ.gaps++;
+    CQ.last_seq = seq;
     return 1;
 }
 
@@ -324,12 +340,27 @@ static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok)
     int old_ok = CF.ok && CF.seq + 1u == seq;
     if (prev_out) *prev_out = old;
     if (prev_ok) *prev_ok = old_ok;
-    if (camcap_cheap(seq)) return 1;
+    if (camcap_cheap(seq)) { g_cc_walk_fail = 0; return 1; }
+    // R10b: after repeated empty walks only every CAMCAP_WALK_EVERY-th capture walks (with the big budget)
+    if (g_cc_walk_fail >= CAMCAP_WALK_FAILS && (++g_cc_walk_n % CAMCAP_WALK_EVERY) != 0u) { CQ.skipped++; return 0; }
+    int was_recheck = CQ.since_walk >= 60u && CF.ok && CQ.last_seq;
+    uint32_t keep_last = CQ.last_seq;
     float h[16];
     uint32_t okb[16];
     memcpy(okb, CF.last_words, 64u);
     (void)gv_cam_mv_capture(seq, h);
-    if (!(CF.ok && CF.seq == seq)) return 0;
+    if (!(CF.ok && CF.seq == seq)) {
+        g_cc_walk_fail++;
+        if (was_recheck) {   // R10b: the periodic re-check walk failed: the pair still holds, read it instead
+            CQ.rechecks++;
+            CQ.since_walk = 0;
+            CQ.last_seq = keep_last;
+            if (camcap_cheap(seq)) return 1;
+        }
+        return 0;
+    }
+    g_cc_walk_fail = 0;
+    CQ.last_seq = seq;
     CQ.walks++; CQ.since_walk = 0;
     memcpy(CQ.prev2, okb, 64u); CQ.have_prev2 = 1;
     camcap_cheap_learn(CF.last_va);
@@ -353,6 +384,9 @@ static struct {
     cam_ts_t ts;
     struct { uint64_t base; uint32_t off_dw; uint8_t layout; } failed[CT_FAILED_N];
     uint32_t nfailed, rounds, picks, votes_n, dropped_gen, said_trusted, said_drop, ncand_seen;
+    struct { uint8_t stage, slot, kind; uint16_t tbl; uint32_t ok, fail; } bnd[8];   // R10b: bindings of the entry
+    int      bnd_pref;               // the binding that resolved last (-1 none)
+    uint32_t none_blocks, none_reach, none_ambig, busy_drops, gen_drops;
     cam_pv_t last;                   // the last moving pair (pass / fail)
     int      have_last;
     uint64_t t_trusted;
@@ -372,6 +406,35 @@ static int camtrust_is_cand(const void *cv)
     const gvcam_cand_t *c = (const gvcam_cand_t *)cv;
     if (!camtrust_armed() || !c || !c->used || c->dead || !c->vp_known) return 0;
     return cam_same_buffer(c->base, c->off_dw, c->layout, CT.base, CT.off_dw, CT.layout);
+}
+static int camtrust_bind(const gvcam_cand_t *c, int add)
+{
+    for (int i = 0; i < 8; i++)
+        if ((CT.bnd[i].ok || CT.bnd[i].fail) && CT.bnd[i].stage == c->stage && CT.bnd[i].slot == c->ud_slot &&
+            CT.bnd[i].kind == c->kind && CT.bnd[i].tbl == c->tbl_dw) return i;
+    if (!add) return -1;
+    int j = 0;   // a free slot, else the one with the most fails
+    for (int i = 0; i < 8; i++) { if (!CT.bnd[i].ok && !CT.bnd[i].fail) { j = i; break; } if (CT.bnd[i].fail > CT.bnd[j].fail) j = i; }
+    CT.bnd[j].stage = c->stage; CT.bnd[j].slot = c->ud_slot; CT.bnd[j].kind = c->kind; CT.bnd[j].tbl = c->tbl_dw;
+    CT.bnd[j].ok = 0; CT.bnd[j].fail = 0;
+    if (CT.bnd_pref == j) CT.bnd_pref = -1;
+    return j;
+}
+// submit thread (the follow): rank of a matching watch entry: the binding that resolved last first, failing ones last
+static int camtrust_rank(const void *cv)
+{
+    const gvcam_cand_t *c = (const gvcam_cand_t *)cv;
+    int i = camtrust_bind(c, 0);
+    if (i < 0) return 500;                                  // not tried yet: after the one that works, before failing ones
+    uint32_t f = CT.bnd[i].fail > 499u ? 499u : CT.bnd[i].fail;
+    return (i == CT.bnd_pref ? 1000 : 500) - (int)f;
+}
+static void camtrust_note(const void *cv, int found)
+{
+    const gvcam_cand_t *c = (const gvcam_cand_t *)cv;
+    int i = camtrust_bind(c, 1);
+    if (found) { CT.bnd[i].ok++; CT.bnd[i].fail = 0; CT.bnd_pref = i; }
+    else { CT.bnd[i].fail++; if (CT.bnd_pref == i && CT.bnd[i].fail >= 2u) CT.bnd_pref = -1; }
 }
 static int camtrust_failed(const gvcam_cand_t *c)
 {
@@ -408,6 +471,7 @@ static void camtrust_pick(void)
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}   // the follow starts over on this candidate
     CF.ok = 0; CF.va_ovr = 0; CF.same_n = 0;
     memset(&CQ, 0, sizeof(CQ));
+    memset(CT.bnd, 0, sizeof(CT.bnd)); CT.bnd_pref = -1; g_cc_walk_fail = 0;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&CT.have, 1, __ATOMIC_RELEASE);
     char t[220];
@@ -428,8 +492,13 @@ static void camtrust_io(void)
     int vote = cam_vote_pair(CTM.cam, CTM.f, CTM.l2, &v);
     uint32_t g = CTM.gen;
     __atomic_store_n(&CTM.full, 0, __ATOMIC_RELEASE);
-    if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) return;   // the pair of an earlier candidate
+    if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) { CT.gen_drops++; return; }   // the pair of an earlier candidate
     CT.votes_n++;
+    if (vote == CAM_VOTE_NONE) {
+        if (v.why == CAM_PV_WHY_REACH) CT.none_reach++;
+        else if (v.why == CAM_PV_WHY_AMBIG) CT.none_ambig++;
+        else CT.none_blocks++;
+    }
     if (vote == CAM_VOTE_PASS || vote == CAM_VOTE_FAIL) { CT.last = v; CT.have_last = 1; }
     int was = CT.ts.state;
     int ev = cam_ts_vote(&CT.ts, vote);
@@ -468,11 +537,15 @@ int gv_camvec_pair(uint32_t seq, int zrev, float h[16])
     if (!(g_camcap || g_camrun) || !g_cfm || !camfol_on()) return 0;
     if (g_camrun && !__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE)) return 0;
     g_cvdrive_frame = R.frames;
+    // R10b: the follow's own numbering (camcap_frame_end gives this gv frame CC.seq + 1 and then skips its capture):
+    // with the canvas seq the follow switched number spaces whenever the tier went on / off
+    (void)seq;
+    uint32_t fs = CC.seq + 1u;
     cam_vp_t old;
     int old_ok = 0;
-    int got = camcap_capture(seq, &old, &old_ok);
+    int got = camcap_capture(fs, &old, &old_ok);
     CC.frames++;
-    camcap_note(seq, got, &old, old_ok);   /* R9: the self-check's pair (the follow's seq of this build) */
+    camcap_note(fs, got, &old, old_ok);   /* R9: the self-check's pair */
     if (!got || !old_ok) return 0;
     cam_hom_t hom;
     if (cam_homography(&old, &CF.vp, &hom) != CAM_HOM_OK) return 0;   // cut, FOV jump, Z mode change: skipped
@@ -491,7 +564,8 @@ uint32_t gv_camtrust_gen(void) { return __atomic_load_n(&CT.gen, __ATOMIC_ACQUIR
 void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2)
 {
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-    if (!g_camrun || !cam1 || !fc || !l2 || __atomic_load_n(&CTM.full, __ATOMIC_ACQUIRE)) return;   // busy: skip this pair
+    if (!g_camrun || !cam1 || !fc || !l2) return;
+    if (__atomic_load_n(&CTM.full, __ATOMIC_ACQUIRE)) { CT.busy_drops++; return; }   // busy: skip this pair
     memcpy(CTM.cam, (const void *)cam1, sizeof(CTM.cam));
     memcpy(CTM.f, (const void *)fc, sizeof(CTM.f));
     memcpy(CTM.l2, (const void *)l2, sizeof(CTM.l2));
@@ -568,13 +642,15 @@ static void camprod_io_line(void)
     else if (!CT.have) snprintf(st, sizeof(st), "searching: no candidate (%s)", camcap_state());
     else snprintf(st, sizeof(st), "searching %u/%u", CT.ts.run, CAM_TS_K);
     const cam_pv_t *v = &CT.last;
-    char t[480];
+    char t[600];
     snprintf(t, sizeof(t), "CAMPROD %s | cand #%d %010llx +%u dw fx %.3f (fails %u/%u, switches %u, %u candidates) | follow frames %u "
-             "used %u walks %u cheap %u miss %u | votes pass %u fail %u still %u none %u | last moving pair: %s cam med %.2f px in2 "
+             "used %u walks %u (timeouts %u, skipped %u, empty in a row %u) cheap %u (gaps %u) miss %u | votes pass %u fail %u "
+             "still %u none %u (blocks %u, reach %u, ambiguous %u; dropped busy %u old %u) | last moving pair: %s cam med %.2f px in2 "
              "%.0f %% intol %.0f %% (tol %.2f; zero %.2f px, trans %.2f px) blocks %u | watchdog %u of last %u failed",
              st, CT.have ? CT.ci : -1, (unsigned long long)CT.base, CT.off_dw, (double)CT.fx, CT.ts.cand_fail, CAM_TS_M,
-             CT.ts.switches, CT.ncand_seen, CF.frames, CF.used, CF.walks, CQ.hits, CQ.misses, CT.ts.pass, CT.ts.fail,
-             CT.ts.still, CT.ts.none, !CT.have_last ? "none" : v->vote == CAM_VOTE_PASS ? "pass" : "fail",
+             CT.ts.switches, CT.ncand_seen, CF.frames, CF.used, CF.walks, CF.timeouts, CQ.skipped, g_cc_walk_fail, CQ.hits,
+             CQ.gaps, CQ.misses, CT.ts.pass, CT.ts.fail, CT.ts.still, CT.ts.none, CT.none_blocks, CT.none_reach,
+             CT.none_ambig, CT.busy_drops, CT.gen_drops, !CT.have_last ? "none" : v->vote == CAM_VOTE_PASS ? "pass" : "fail",
              (double)v->cam_med, 100.0 * v->in2, 100.0 * v->intol, (double)v->tol, (double)v->zero_med, (double)v->trans_med,
              v->n, (unsigned)__builtin_popcount(CT.ts.wd.hist), CT.ts.wd.n);
     gvcam_say(t);

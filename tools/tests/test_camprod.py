@@ -165,7 +165,8 @@ def part_b():
     assert 'cam_wd_vote(&CC.wd, vote)' in ck and 'cam_cap_vote(a.status, &a)' in ck and '(ha && GCAM.trusted_any)' in ck
     # the self-check's pair when the canvas build captured
     vp = cc[cc.index('int gv_camvec_pair('):cc.index('static int camcap_ring_get(')]
-    assert 'camcap_note(seq, got, &old, old_ok);' in vp and 'if (!(g_camcap || g_camrun) || !g_cfm || !camfol_on()) return 0;' in vp
+    assert 'camcap_note(fs, got, &old, old_ok);' in vp and 'uint32_t fs = CC.seq + 1u;' in vp and \
+        'if (!(g_camcap || g_camrun) || !g_cfm || !camfol_on()) return 0;' in vp
     # camvec on the tier: camcap or CAMPROD
     assert ct.count('gv_camvec_allowed()') == 3 and 'gv_camcap_on()' not in ct
     assert 'int gv_camvec_allowed(void) { return g_camcap || g_camrun; }' in cc
@@ -327,6 +328,16 @@ int main(void)
     ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_STILL);
     memset(l2, 128, sizeof(l2));
     ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_NONE && o.n == 0u);          /* no texture: no blocks */
+    ASSERT(o.why == CAM_PV_WHY_BLOCKS);
+    for (int i = 0; i < 480 * 270; i++) { r = r * 1664525u + 1013904223u; l2[i] = (uint8_t)(r >> 24); }
+    for (int i = 0; i < 120 * 68 * 2; i++) { F[i] = (i & 1) ? 0.f : 120.f; cam[i] = F[i] + 1.0f; }
+    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_NONE && o.why == CAM_PV_WHY_REACH);   /* |F| 120 > the reach */
+    for (int by = 0; by < 68; by++)   /* a pan the single translation explains exactly: the camera cannot beat it */
+        for (int bx = 0; bx < 120; bx++) { F[2 * (by * 120 + bx)] = 20.f; F[2 * (by * 120 + bx) + 1] = 0.f; }
+    for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.f : 1.0f);   /* a right camera at 1 px: never a fail */
+    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_NONE && o.why == CAM_PV_WHY_AMBIG);
+    for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.f : 3.0f);   /* 3 px: > tol and worse than it */
+    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_FAIL);
     printf("D vote: right camera pass (%.2f px), shifted 10 px fail, frozen matrix fail, still frame still, flat frame none\n",
            (double)pass_med);
     return 0;
@@ -351,9 +362,20 @@ def part_d():
         'vote-only frames leave cv_c236_cv_pend 0: me3 / me1 unchanged'
     assert 'gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2);' in ct
     io = cc[cc.index('static void camtrust_io(void)'):cc.index('// R7: the canvas build of seq')]
-    assert 'if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) return;' in io and 'camtrust_pick();' in io
+    assert 'if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) { CT.gen_drops++; return; }' in io and 'camtrust_pick();' in io
     assert 'camfol_die("CAMPROD watchdog: the trusted camera failed the pixel vote");' in io
     assert 'GCAM.trusted_any = 1;' in io, '... the vote trusts the camera for the search like 30/30 (cam-only end, LOCK)'
+    fo = (SRC / 'camfollow.h').read_text(encoding='utf-8')
+    assert 'int r = CF_FOLLOW_RANK(&GCAM.cand[c]);' in fo and 'if (r > w_rank) { w_rank = r; w = k; ci = c; }' in fo
+    assert '#define CF_FOLLOW_RANK(c) 1' in fo and 'pf->budget_us = CF_WALK_BUDGET();' in fo, 'cam_mv: the first match, 2 ms'
+    capdef = 'static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok)\n{'
+    cp = cc[cc.index(capdef):cc.index('// ---- CAMTRUST')]
+    assert 'if (g_cc_walk_fail >= CAMCAP_WALK_FAILS && (++g_cc_walk_n % CAMCAP_WALK_EVERY) != 0u)' in cp, 'bounded walks'
+    assert 'if (was_recheck) {' in cp and 'if (camcap_cheap(seq)) return 1;' in cp
+    ch = cc[cc.index('static int camcap_cheap(uint32_t seq)'):cc.index(capdef)]
+    assert 'gap > CAMCAP_GAP_MAX' in ch and 'uint64_t va = (gap & 1u) ?' in ch
+    print('D R10b: the follow reads the binding that resolves (rank / note), walks bounded after misses, cheap reads '
+          'across gaps and failed re-checks, one seq space, none reasons')
     print('D wiring: untrusted read-only follow of the voted candidate, vote-only cv8 frames keep me3 / me1, the harvest '
           'hands CAM1 + F + L2 to the IO thread, the vote trusts / switches / drops, its trust resolves the camera search')
 
