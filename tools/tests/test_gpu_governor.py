@@ -334,6 +334,35 @@ int main(int argc, char **argv)
     *cv_label = seq;
     seq += 5u;
 
+    /* 5b. betafix2: strict alternation, every second game frame a busy skip (our frame still on the GPU: each canvas
+       frame cold, the 2.36 tier re-entered every time, CUSA20499 / CUSA10249 logs 2026-11-27): one tier cheaper within
+       8 pairs (before: never, every built frame reset the busy count) */
+    canvas_forget_pool();
+    arm_std_mv();
+    for (int i = 0; i < 30; i++) run_one(33367u, 5000u, 1000u, 0.f);
+    {
+        uint32_t t0 = cv_gov_tier, built = 0u, skips = 0u;
+        for (int k = 0; k < 40 && cv_gov_tier == t0; k++) {
+            sim_now += 33367u;
+            fill_plausible_depth();
+            uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33367u, 1, 1, 15, tail);
+            if (!n) { seq++; continue; }
+            built++;
+            uint32_t bseq = seq++;
+            sim_now += 33367u;   /* the next game frame: ours is still on the GPU */
+            ASSERT(canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33367u, 1, 1, 15, tail) == 0u);
+            skips++;
+            seq++;
+            volatile uint64_t *ts = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+            for (unsigned q = 0; q <= cv_pend_count; q++) ts[q] = sim_now - 30000u + 5000u * q / (cv_pend_count ? cv_pend_count : 1u);
+            ts[cv_pend_wait] = sim_now - 27500u; ts[CV_COUNT + 1u] = ts[cv_pend_wait] + 1000u; ts[cv_pend_count] = sim_now - 24000u;
+            *cv_label = bseq;
+            canvas_harvest();
+        }
+        ASSERT(cv_gov_tier != t0 && skips <= 8u);
+        printf("5b alternating busy skips: tier %u -> %u after %u built / %u skipped frames\n", t0, cv_gov_tier, built, skips);
+    }
+
     /* 6. beta12 D2: vsync 33.3 / 33.3 / 50 ms (27 fps) with FG, 33.4 without: the median stays 33.3 ms, the mean sees
        it -> measured -> our cost -> LITE. One 50 ms and one 100 ms hitch every 2 s (1.39 ms of mean, but noise): no step */
     canvas_forget_pool();
