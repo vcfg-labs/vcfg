@@ -541,27 +541,28 @@ static uint32_t cv_samples, cv_copies, cv_rate;
    a player feels, measured over windows long enough to average out the game's own jitter.
    Measure: the game's real frame rate = the mean period over a long window (CV_GOV_LONG blocks of 24 frames: 96 frames,
    ~3.2 s at 30 fps). Its excess over the game's own period (33.37 / 16.68 ms) is the time lost to frames shown twice.
-   The period is the time between the game's submits: their jitter cancels in the mean (a 36 ms frame is followed by
-   a 31 ms one and the flip keeps its vblank) but not in a count of "late" frames - console 2026-11-27 CUSA08519:
-   5/24 frames over period + 1/8 vblank at 30.0 flips/s, and the count rule (5 late more with FG than in the window
-   without it, the window with FG being the one picked because it was late) sent the title to CHEAP for most of the
-   session for its own jitter. A median does not see a game at 27 fps under vsync (33/33/50 ms); the mean does.
+   The period is the time between the game's submits: their jitter cancels in the mean (a 36 ms frame is followed by a
+   31 ms one and the flip keeps its vblank) but not in a count of "late" frames - console 2026-11-27 CUSA08519: 5/24
+   frames over period + 1/8 vblank at 30.0 flips/s, and the count rule (5 late more with FG than in the window without
+   it, the window with FG being the one picked because it was late) sent the title to CHEAP for most of the session for
+   its own jitter. A median does not see a game at 27 fps under vsync (33/33/50 ms); the mean does.
    Felt: CV_GOV_FELT_DIV = 1/24 of the period (1.39 ms at 30 fps: 30 -> 28.8 fps, one frame in twelve shown twice;
    beta11 CUSA00207 "plays like slow motion" was 35.4 ms with FG against 33.4 without: 2.0 ms); on time: under half.
-   Suspicion: the long mean is over the period by the felt margin while the GPU did not wait for the game (slack
-   median < 5 ms in every block of the window). Measurement: one window without generation (CV_GOV_OFFW blocks: 48 frames) for the tier it is on,
-   then the tier's own fresh long window; the harm = min(before, after) - without (the window that raised the
-   suspicion is the worst one by selection, the fresh one is not). Harm is our cost when it is >= felt AND >= 2
-   standard errors of the difference of the two means (from the frames' own spread: a loading screen at 24 fps, half
+   Suspicion: the long mean is over the period by the felt margin while the GPU did not wait for the game (slack median
+   < 5 ms in every block of the window). Measurement: one window without generation (CV_GOV_OFFW blocks: 48 frames) for
+   the tier it is on, then the tier's own fresh long window; the harm = min(before, after) - without (the window that
+   raised the suspicion is the worst one by selection, the fresh one is not). Harm is our cost when it is >= felt AND >=
+   2 standard errors of the difference of the two means (from the frames' own spread: a loading screen at 24 fps, half
    its frames 50 ms, leaves a 48-frame mean uncertain by ~1.2 ms). Our cost: one tier cheaper (the next tier of
    cv_gov_cheaper: LITE first where it is a tier), judged by its first long window against the same window without
-   generation; still harmful: one more. Otherwise the game's own load: no step. The pause before the next window
-   without generation: 30 s, after each verdict that changed nothing 60, 120, 240 s (one step back per 120 s without
-   a suspicion); a game that got worse by the felt margin than at its verdict is measured again after 30 s. Windows
+   generation; still harmful: one more. Otherwise the game's own load: no step. The pause before the next window without
+   generation: 30 s, after each verdict that changed nothing 60, 120, 240 s (one step back per 120 s without a
+   suspicion); a game that got worse by the felt margin than at its verdict is measured again after 30 s. Windows
    without generation: 48 frames (1.6 s) each, at most 2 a minute, one per few minutes on a title late by itself.
    Up: on a cheaper tier on time for 15 s (doubling after a failed probe, up to 240 s), one tier up on probe, judged
-   block by block against the tier below by the same harm rule (back as soon as it is significant), kept after its
-   first long window. */
+   block by block against the tier below by the same harm rule (back as soon as it is significant), kept after its first
+   long window. A cheaper tier measured as "the game's own load" probes up at once and then on the same pause while that
+   verdict holds: CHEAP stays only while generation is the cause (review S2). */
 enum { CV_GOV_FULL = 0u, CV_GOV_LITE = 1u, CV_GOV_CHEAP = 2u, CV_GOV_OFF = 3u, CV_GOV_WIN = 24u, CV_GOV_VB_US = 16683u,
        CV_GOV_LONG = 4u, CV_GOV_OFFW = 2u, CV_GOV_FELT_DIV = 24u };
 #define CV_GOV_MEAS_GAP_US 30000000ull   /* the shortest time between two windows without generation */
@@ -792,7 +793,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     }
     cv_gov_blk[cv_gov_nblk % CV_GOV_LONG] = sum; cv_gov_sq[cv_gov_nblk % CV_GOV_LONG] = sq;
     cv_gov_dbl[cv_gov_nblk % CV_GOV_LONG] = dbl; cv_gov_slk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_slack, 0);
-    if (cv_gov_nblk < 0xffffu) cv_gov_nblk++;
+    cv_gov_nblk++;   /* 32 bits: 4e9 blocks; a saturated count froze the ring (review RR2: after ~14.5 h at 30 fps) */
     /* the GPU time is an estimate until the timestamps are calibrated: it is only logged, never decides anything */
     const char *gpu_est = cv_rate ? "" : " estimated";
     if (cv_gov_meas) {   /* the window without generation */
@@ -842,13 +843,21 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         } else if (ours || kind == 3u) {   /* a verdict that changes nothing: the next measurement waits longer */
             cv_gov_bound = ours ? 2u : 1u; cv_gov_verdict = ex;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
+            /* the game's own load on a cheaper tier: the dearer tier costs the player nothing more while the game is
+               late by itself - it goes on probe at once, judged against this window by the same harm rule (review S2:
+               a tier stepped down for our cost stayed on CHEAP for as long as the game was late) */
+            if (!ours && cv_gov_dearer(t) != t) {
+                cv_gov_tier = cv_gov_dearer(t); cv_gov_probing = 1u; cv_gov_trial_from = t;
+                cv_gov_base = ex; cv_gov_base_v = vm; cv_gov_down_t = now;
+            }
         } else cv_gov_bound = 0u;   /* the cheaper tier fits: the one above it was our cost */
         cv_gov_clear_win();
         lg("CANVAS: budget governor: %s tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without FG: FG costs "
            "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
            fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u,
            cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u, harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-           !ours ? (kind == 3u ? "the game's own load (no step)" : "fits") :
+           !ours ? (kind != 3u ? "fits" : cv_gov_probing ? "the game's own load (probe one tier up)"
+                    : "the game's own load (no step)") :
            cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
            cv_gov_tier == CV_GOV_OFF ? "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
         return;
@@ -865,7 +874,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t slk_max = 0u;
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
     if (ex >= felt && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u) {
-        cv_gov_ok_t = 0ull; cv_gov_susp_t = now;
+        if (cv_gov_bound != 1u) cv_gov_ok_t = 0ull;
+        cv_gov_susp_t = now;
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
         int go = since >= CV_GOV_MEAS_GAP_US &&
                  (since >= pause || (cv_gov_meas_backoff && ex >= cv_gov_verdict + felt));
@@ -875,19 +885,21 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                cv_gov_tier, CV_GOV_LONG * CV_GOV_WIN, nd, med, t_nat, gpu_med, gpu_est,
                cv_gov_bound == 1u ? " under 'the game's own load'" : cv_gov_bound == 2u ? " under 'our cost'" : "");
             cv_gov_measure(now, ex);
+            return;
         }
-        return;
+        if (cv_gov_bound != 1u) return;   /* late by itself (measured): the probe up below still runs */
     }
     /* no suspicion for 120 s: the pause before a measurement steps back */
     if (cv_gov_meas_backoff && (!cv_gov_susp_t || now < cv_gov_susp_t || now - cv_gov_susp_t >= 120000000ull)) {
         cv_gov_meas_backoff--; cv_gov_susp_t = now;
     }
-    if (ex < felt / 2 && cv_gov_dearer(cv_gov_tier) != cv_gov_tier) {   /* on time on a cheaper tier: a probe up */
+    /* on a cheaper tier on time, or late by itself (measured): a probe up */
+    if ((ex < felt / 2 || cv_gov_bound == 1u) && cv_gov_dearer(cv_gov_tier) != cv_gov_tier) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
         uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;
         if (now >= cv_gov_ok_t && now - cv_gov_ok_t >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
             uint32_t prev = cv_gov_tier;
-            cv_gov_tier = cv_gov_dearer(prev); cv_gov_bound = 0u;
+            cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
             cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm;
             cv_gov_down_t = now; cv_gov_clear_win();
             if (prev == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);

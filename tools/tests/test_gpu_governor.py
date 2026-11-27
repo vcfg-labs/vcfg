@@ -360,8 +360,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < 6; i++) run_one(33367u, 2000u, 10u, 0.f);
     ASSERT(cv_gov_tier == CV_GOV_LITE && cv_pend_order == cv_mv_order);
 
-    /* 8. late on the cheapest tier (where gpu_busy left it), late without FG too: the game's own load, no step; on time
-       again for 15 s -> probe up one tier, kept; 15 s more -> FULL */
+    /* 8. late on the cheapest tier (where gpu_busy left it), late without FG too: the game's own load, no step down;
+       the tier above goes on probe at once (it costs nothing more while the game is late by itself, review S2), is kept,
+       and 15 s later FULL - with no second window without FG. 8b: on time on CHEAP -> 15 s -> probe up, kept -> FULL */
     canvas_forget_pool();
     arm_std_mv();
     (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
@@ -369,9 +370,16 @@ int main(int argc, char **argv)
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
     { int k = 0; while (!cv_gov_bound) { ASSERT(++k <= 3 * GOV_LONG_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 1u && gs_meas == 1u && seen("the game's own load (no step)"));
-    run_cost_for(20000000ull);
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && gs_meas == 1u);   /* the next measurement waits 60 s */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_probing == 1u && cv_gov_bound == 1u && gs_meas == 1u &&
+           seen("the game's own load (probe one tier up)"));
+    { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("kept"));
+    { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
+    ASSERT(gs_meas == 1u);
+    canvas_forget_pool();
+    arm_std_mv();
+    (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+    log_clear();
     gov_cost(33367u, 33367u, 33367u, 33367u);
     { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 30 * 30); run_cost(); } }
     { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
@@ -482,7 +490,45 @@ int main(int argc, char **argv)
     }
     printf("gov 15: 10 min, load changing hands every 20 s: %llu windows without FG (shortest gap %.1f s), %llu frames "
            "without FG, %llu tier changes\n", gs_meas, (double)gs_meas_gap / 1e6, gs_off, gs_changes);
-    ASSERT(!(gs_seen & 4u) && gs_meas_gap >= 30000000ull && gs_meas <= 20u && gs_changes <= 80u);
+    /* S2: FULL comes back while the game is late by itself, so every return of our cost is measured again: at most
+       one window without FG per change of the load (30 changes; the old bound of 21) */
+    ASSERT(!(gs_seen & 4u) && gs_meas_gap >= 30000000ull && gs_meas <= 21u && gs_changes <= 80u);
+
+    /* 15b. review 5 / RR S2 (restored with the new rule's numbers): our cost moved FULL -> CHEAP (42 ms on FULL, 40 on
+       LITE, on time on CHEAP and without FG); then the game is late on its own for 10 minutes (42 ms on every tier,
+       41.8 without FG). CHEAP must not stay: the "game's own load" verdict probes the tiers above, they cost the player
+       nothing more, back on FULL within the first two minutes; windows without FG stay rare */
+    canvas_forget_pool();
+    arm_std_mv();
+    gov_cost(42000u, 40000u, 33367u, 33367u);
+    gs_clear();
+    { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 2000); run_cost(); } }
+    run_cost_for(30000000ull);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    log_clear();
+    gov_cost(42000u, 42000u, 42000u, 41800u);
+    gs_clear();
+    {
+        uint64_t t1 = sim_now, full_at = 0ull;
+        while (sim_now - t1 < 600000000ull) { run_cost(); if (!full_at && cv_gov_tier == CV_GOV_FULL) full_at = sim_now - t1; }
+        printf("gov 15b: our cost -> CHEAP, then the game late by itself 600 s: FULL after %.1f s, tier %u at the end, %llu "
+               "windows without FG\n", (double)full_at / 1e6, cv_gov_tier, gs_meas);
+        ASSERT(full_at && full_at <= 120000000ull && cv_gov_tier == CV_GOV_FULL && gs_meas <= 6u);
+        ASSERT(seen("the game's own load (probe one tier up)") && seen("probe tier 1 -> 0"));
+    }
+    /* 15c. RR2: the block counter must not freeze the long window in a long session (it saturated at 0xffff, ~14.5 h
+       at 30 fps, and the ring then kept 3 stale blocks): 35.5 ms frames (2.1 ms over, felt only with all 4 blocks) are
+       measured after the counter went past 0xffff */
+    canvas_forget_pool();
+    arm_std_mv();
+    gov_cost(33367u, 33367u, 33367u, 33367u);
+    for (int i = 0; i < 200; i++) run_cost();
+    cv_gov_nblk += 0x10000u;   /* the same ring position, 14.5 h later */
+    gov_cost(35500u, 35500u, 35500u, 33367u);
+    gs_clear();
+    for (int i = 0; i < 24; i++) run_cost();
+    ASSERT(cv_gov_nblk > 0xffffu && !gs_meas);
+    { int k = 0; while (!gs_meas) { ASSERT(++k <= 3 * GOV_LONG_F); run_cost(); } }
 
     /* 16. Before the timestamp calibration (cv_rate 0) the GPU time is an estimate: a late window is answered by a
        measurement, never by a step taken on the estimate */
