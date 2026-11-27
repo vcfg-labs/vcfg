@@ -245,6 +245,7 @@ static const uint32_t *cv_c236_cv_zt;            /* the canvas table's game-dept
 static uint32_t cv_c236_cv_tier, cv_c236_cv_pairs, cv_c236_cv_fb, cv_c236_cv_me3f, cv_c236_cv_me1f;
 static uint64_t cv_c236_cv_st[7];                /* the 7 statistics dwords (me3c / me3r / me1c headers) */
 static uint8_t *cv_c236_cv_page;                 /* the canvas page of this build (canvas_live.h, CV_CAMCAP) */
+static uint32_t cv_c236_cvv_seq, cv_c236_cvv_gen, cv_c236_cv_vpairs;   /* R10: cv8 ran for the CAMPROD vote */
 static uint32_t cv_c236_cr_seq;                     /* camraw (dev): the emitted frame and the CPU addresses of its */
 static uint64_t cv_c236_cr_l2, cv_c236_cr_fc, cv_c236_cr_zb;   /* L2 luma of B, F cur, depth_near of B */
 #endif   /* the last harvested frame had a camera model: only then the next frame pays for the rule */
@@ -661,9 +662,11 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     {   /* CAMVEC: this frame's camera pair -> cv8 (the camera vector per L1 / L3 block) before me3 */
         uint32_t cvm = __atomic_load_n(&cv_c236_cvm, __ATOMIC_ACQUIRE);
         float cvh[16];
+        int cvpr = 0;   /* R10: 2 = consume (camcap, CAMPROD trusted), 1 = the vote only */
+        cv_c236_cvv_seq = 0u;
         if (cvm && cv_c236_cv_code && trp >= 1u && trp <= 3u) {
             cv_c236_cv_tier++;
-            if (cv_c236_cv_zt && cv_c236_cv_page && gv_camvec_pair(seq, (int)cv_c236_cv_zrev, cvh)) {
+            if (cv_c236_cv_zt && cv_c236_cv_page && (cvpr = gv_camvec_pair(seq, (int)cv_c236_cv_zrev, cvh)) != 0) {
                 uint32_t *ct = (uint32_t *)(cv_c236_cv_page + CV_C236_CVT_OFF);   /* the cv8 table (canvas page) */
                 memcpy(ct, cv_c236_cv_zt, 32u);                /* +0x00 T# game depth */
                 make_v(ct + 8, wk + CV_C236_CAM1, 120u * 68u * 8u);
@@ -675,8 +678,14 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
                 make_v(tb + 168, wk + CV_C236_CAM3, 30u * 17u * 8u);       /* +0x2A0 V#CAM3 */
                 make_v(tb + 172, wk + CV_C236_CAM1, 120u * 68u * 8u);      /* +0x2B0 V#CAM1 */
                 make_v(tb + 180, (uint64_t)(uintptr_t)cst, 32u);           /* +0x2D0 V#CAMST */
-                cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : 2u;   /* bit 0 me3 camera, bit 1 me1c, bit 2 me3c (no RW) */
-                cv_c236_cv_pairs++;
+                if (cvpr == 2) {
+                    cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : 2u;   /* bit 0 me3 camera, bit 1 me1c, bit 2 me3c (no RW) */
+                    cv_c236_cv_pairs++;
+                } else {   /* R10: CAM1 for the pixel vote at the harvest; me3 / me1 run unchanged */
+                    cv_c236_cvv_seq = seq;
+                    cv_c236_cvv_gen = gv_camtrust_gen();
+                    cv_c236_cv_vpairs++;
+                }
                 uint64_t ctab = (uint64_t)(uintptr_t)ct;
                 *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ctab; *p++ = (uint32_t)(ctab >> 32);
                 C236_SET_ABS(wk + CV_C236_CV8_AT, CV8_RSRC1, CV8_RSRC2); C236_DISPATCH(15u, 12u); PASS_BARRIER();
@@ -859,6 +868,14 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         cv_np_fresh(zsm, 3600u * 16u);
         gv_camcap_check(zsm, 3600u, 80u, 24.f);
     }
+    if (cv_c236_cvv_seq && cv_c236_cvv_seq == cv_pending_seq && cv_c236_cr_seq == cv_pending_seq && cv_c236_cr_fc &&
+        cv_c236_cr_l2 && cv_c236_work) {   /* R10: the CAMPROD pixel vote of the candidate pair (IO thread computes it) */
+        const volatile float *c1 = (const volatile float *)(cv_c236_work + CV_C236_CAM1);
+        const volatile float *fc = (const volatile float *)(uintptr_t)cv_c236_cr_fc;
+        const volatile uint8_t *l2 = (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2;
+        cv_np_fresh(c1, 120u * 68u * 8u); cv_np_fresh(fc, 120u * 68u * 8u); cv_np_fresh(l2, 480u * 270u);
+        gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2);
+    }
     if (cv_c236_cv_pend && cv_c236_cr_seq == cv_pending_seq) {   /* CAMVEC: the harvested frame ran cv8 */
         const volatile uint32_t *cst = (const volatile uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_C236_CVS_OFF);
         for (int i = 0; i < 7; i++) cv_c236_cv_st[i] += cst[i];
@@ -948,12 +965,12 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
            "temporal by > 1 L3 px in %.1f %% of %llu blocks with a camera vector (offered: passed the reach test %.1f %%, won at all "
            "%.1f %%, %u me3 camera frames) | me1: slot 9 won "
            "with the camera > 1 L1 px from gm8 in %.1f %% of %llu blocks (%u me1c frames, gm8 fallback frames %u) | mean |camera - gm8| "
-           "%.2f L1 px | cv8 11,520 lanes x 4 depth loads per frame, in the me3 column\n", __atomic_load_n(&cv_c236_cvm, __ATOMIC_RELAXED),
-           cv_c236_cv_pairs, cv_c236_cv_tier, q[1] ? 100.0 * (double)q[0] / (double)q[1] : 0.0, (unsigned long long)q[1],
+           "%.2f L1 px | vote-only cv8 frames %u | cv8 11,520 lanes x 4 depth loads per frame, in the me3 column\n",
+           __atomic_load_n(&cv_c236_cvm, __ATOMIC_RELAXED), cv_c236_cv_pairs, cv_c236_cv_tier, q[1] ? 100.0 * (double)q[0] / (double)q[1] : 0.0, (unsigned long long)q[1],
            q[1] ? 100.0 * (double)(__atomic_load_n(&cv_c236_cvm, __ATOMIC_RELAXED) == 5u ? q[1] : q[6]) / (double)q[1] : 0.0,
            q[1] ? 100.0 * (double)q[5] / (double)q[1] : 0.0, cv_c236_cv_me3f, q[3] ? 100.0 * (double)q[2] / (double)q[3] : 0.0,
-           (unsigned long long)q[3], cv_c236_cv_me1f, cv_c236_cv_fb, q[3] ? (double)q[4] / (double)q[3] : 0.0);
-        cv_c236_cv_tier = cv_c236_cv_pairs = cv_c236_cv_fb = cv_c236_cv_me3f = cv_c236_cv_me1f = 0u;
+           (unsigned long long)q[3], cv_c236_cv_me1f, cv_c236_cv_fb, q[3] ? (double)q[4] / (double)q[3] : 0.0, cv_c236_cv_vpairs);
+        cv_c236_cv_tier = cv_c236_cv_pairs = cv_c236_cv_fb = cv_c236_cv_me3f = cv_c236_cv_me1f = cv_c236_cv_vpairs = 0u;
         for (int i = 0; i < 7; i++) cv_c236_cv_st[i] = 0u;
     }
 #endif

@@ -1474,3 +1474,159 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
     if (flex_query_ok && flex_free >= need && flex_free - need >= margin) return CAM_MEM_FLEX;
     return direct_allowed ? CAM_MEM_DIRECT : CAM_MEM_OFF;
 }
+
+#if !defined(VCFG_DEV_REMOTE) || VCFG_DEV_REMOTE   /* CAMTRUST: dev builds and host tests only (160 KB of buffers) */
+// ---- CAMTRUST (round 10): the pixel vote of a camera pair against the 2.36 tier's own field ----------------------
+// cam: cv8's CAM1 of the pair (120 x 68 float2, display px, B -> A, the L1 mid grid, NaN = none); F: the tier's F cur of
+// the same frame (same grid, units and convention); l2: the tier's L2 luma of B (480 x 270). The blocks: interior (2
+// blocks off every edge), textured (the 4 x 4 L2 texels of the block: std > CAM_PV_TEX), F coherent (|F - the
+// per-component median of its 3 x 3 neighbourhood| <= CAM_PV_COH px), F and cam finite. Over them: median |cam - F|,
+// the share within tol = max(CAM_PV_TOL_MIN, CAM_PV_TOL_REL x median |F|), median |F| (zero motion) and median
+// |F - median F| (the best single translation: the role of gm8's translation). Vote, in this order:
+//   still  max(median |cam|, median |F|) < CAM_PV_MOVE                      (no evidence either way)
+//   fail   median |cam - F| > CAM_PV_GROSS x max(median |F|, median |cam|)  (off by half the motion or more)
+//   none   median |F| > CAM_PV_REACH                                        (F at / beyond the tier's search reach)
+//   pass   median |cam - F| <= tol, share within tol >= CAM_PV_IN_TOL, median |cam - F| <= CAM_PV_BEAT x translation
+//   fail   median |cam - F| > 2 tol, or worse than the translation
+//   none   otherwise (between tol and 2 tol, or a translation explains F about as well)
+// The rule of camcap/r10/camvote_offline.py (the camraw proof). Static buffers: one caller at a time.
+#define CAM_PV_N (CAM_PV_W * CAM_PV_H)
+static float cam_pv_e[CAM_PV_N], cam_pv_fx[CAM_PV_N], cam_pv_fy[CAM_PV_N], cam_pv_cm[CAM_PV_N], cam_pv_z[CAM_PV_N];
+static float cam_pv_tmp[CAM_PV_N];
+
+static void cam_sort_f(float *a, uint32_t n)   // insertion sort for n <= 9, else a heap sort (no libc qsort)
+{
+    if (n <= 9u) {
+        for (uint32_t i = 1; i < n; i++) {
+            float v = a[i]; uint32_t j = i;
+            while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+            a[j] = v;
+        }
+        return;
+    }
+    for (uint32_t s = n / 2u; s-- > 0;) {
+        uint32_t r = s;
+        for (;;) {
+            uint32_t c = 2u * r + 1u;
+            if (c >= n) break;
+            if (c + 1u < n && a[c + 1u] > a[c]) c++;
+            if (a[r] >= a[c]) break;
+            float t = a[r]; a[r] = a[c]; a[c] = t; r = c;
+        }
+    }
+    for (uint32_t e = n; e-- > 1;) {
+        float t = a[0]; a[0] = a[e]; a[e] = t;
+        uint32_t r = 0;
+        for (;;) {
+            uint32_t c = 2u * r + 1u;
+            if (c >= e) break;
+            if (c + 1u < e && a[c + 1u] > a[c]) c++;
+            if (a[r] >= a[c]) break;
+            float u = a[r]; a[r] = a[c]; a[c] = u; r = c;
+        }
+    }
+}
+// numpy's median of a[0..n) (the mean of the two middle values), on a copy
+static float cam_median_f(const float *a, uint32_t n, float *tmp)
+{
+    if (!n) return 0.f;
+    memcpy(tmp, a, (size_t)n * sizeof(float));
+    cam_sort_f(tmp, n);
+    return (n & 1u) ? tmp[n / 2u] : 0.5f * (tmp[n / 2u - 1u] + tmp[n / 2u]);
+}
+
+int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->vote = CAM_VOTE_NONE;
+    if (!cam || !F || !l2) return o->vote;
+    uint32_t n = 0;
+    for (int by = CAM_PV_BORDER; by < CAM_PV_H - CAM_PV_BORDER; by++)
+        for (int bx = CAM_PV_BORDER; bx < CAM_PV_W - CAM_PV_BORDER; bx++) {
+            const float *f = F + 2 * (by * CAM_PV_W + bx), *c = cam + 2 * (by * CAM_PV_W + bx);
+            if (!cam_isfinite_f(f[0]) || !cam_isfinite_f(f[1]) || !cam_isfinite_f(c[0]) || !cam_isfinite_f(c[1])) continue;
+            double s = 0, s2 = 0;   // texture: the 4 x 4 L2 texels (rows past 269 repeat the last one)
+            for (int y = 0; y < 4; y++) {
+                int ly = by * 4 + y;
+                if (ly > 269) ly = 269;
+                for (int x = 0; x < 4; x++) { double v = l2[ly * 480 + bx * 4 + x]; s += v; s2 += v * v; }
+            }
+            double var = s2 / 16.0 - (s / 16.0) * (s / 16.0);
+            if (!(var > (double)CAM_PV_TEX * CAM_PV_TEX)) continue;
+            float nx[9], ny[9], t9[9];   // coherence: the per-component median of the 3 x 3 neighbourhood (interior)
+            int k = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    const float *g = F + 2 * ((by + dy) * CAM_PV_W + bx + dx);
+                    nx[k] = g[0]; ny[k] = g[1]; k++;
+                }
+            float qx = f[0] - cam_median_f(nx, 9u, t9), qy = f[1] - cam_median_f(ny, 9u, t9);
+            if (!(qx * qx + qy * qy <= CAM_PV_COH * CAM_PV_COH)) continue;
+            float ex = c[0] - f[0], ey = c[1] - f[1];
+            cam_pv_e[n] = cam_sqrtf(ex * ex + ey * ey);
+            cam_pv_cm[n] = cam_sqrtf(c[0] * c[0] + c[1] * c[1]);
+            cam_pv_fx[n] = f[0]; cam_pv_fy[n] = f[1];
+            n++;
+        }
+    o->n = n;
+    if (n < CAM_PV_MIN_BLOCKS) return o->vote;
+    float tx = cam_median_f(cam_pv_fx, n, cam_pv_tmp), ty = cam_median_f(cam_pv_fy, n, cam_pv_tmp);
+    for (uint32_t i = 0; i < n; i++) cam_pv_z[i] = cam_sqrtf(cam_pv_fx[i] * cam_pv_fx[i] + cam_pv_fy[i] * cam_pv_fy[i]);
+    o->zero_med = cam_median_f(cam_pv_z, n, cam_pv_tmp);
+    for (uint32_t i = 0; i < n; i++) {
+        float ax = cam_pv_fx[i] - tx, ay = cam_pv_fy[i] - ty;
+        cam_pv_fx[i] = cam_sqrtf(ax * ax + ay * ay);   // fx now holds |F - median F|
+    }
+    o->trans_med = cam_median_f(cam_pv_fx, n, cam_pv_tmp);
+    o->cam_mag = cam_median_f(cam_pv_cm, n, cam_pv_tmp);
+    float tol = CAM_PV_TOL_REL * o->zero_med;
+    if (tol < CAM_PV_TOL_MIN) tol = CAM_PV_TOL_MIN;
+    o->tol = tol;
+    uint32_t in2 = 0, intol = 0;
+    for (uint32_t i = 0; i < n; i++) { in2 += cam_pv_e[i] <= 2.0f; intol += cam_pv_e[i] <= tol; }
+    o->in2 = (float)in2 / (float)n;
+    o->intol = (float)intol / (float)n;
+    o->cam_med = cam_median_f(cam_pv_e, n, cam_pv_tmp);
+    float big = o->zero_med > o->cam_mag ? o->zero_med : o->cam_mag;
+    if (big < CAM_PV_MOVE) o->vote = CAM_VOTE_STILL;
+    else if (o->cam_med > CAM_PV_GROSS * big) o->vote = CAM_VOTE_FAIL;
+    else if (o->zero_med > CAM_PV_REACH) o->vote = CAM_VOTE_NONE;
+    else if (o->cam_med <= tol && o->intol >= CAM_PV_IN_TOL && o->cam_med <= CAM_PV_BEAT * o->trans_med) o->vote = CAM_VOTE_PASS;
+    else if (o->cam_med > 2.0f * tol || o->cam_med > o->trans_med) o->vote = CAM_VOTE_FAIL;
+    else o->vote = CAM_VOTE_NONE;
+    return o->vote;
+}
+
+// the trust state machine of the no-vector camvec path (one candidate at a time)
+int cam_ts_vote(cam_ts_t *ts, int vote)
+{
+    if (!ts) return CAM_TS_EV_NONE;
+    if (vote == CAM_VOTE_PASS) ts->pass++;
+    else if (vote == CAM_VOTE_FAIL) ts->fail++;
+    else if (vote == CAM_VOTE_STILL) ts->still++;
+    else ts->none++;
+    if (ts->state == CAM_TS_DROPPED) return CAM_TS_EV_NONE;
+    if (ts->state == CAM_TS_TRUSTED) {
+        if (cam_wd_vote(&ts->wd, vote)) { ts->state = CAM_TS_DROPPED; return CAM_TS_EV_DROPPED; }
+        return CAM_TS_EV_NONE;
+    }
+    if (vote == CAM_VOTE_PASS) {
+        if (++ts->run >= CAM_TS_K) { ts->state = CAM_TS_TRUSTED; memset(&ts->wd, 0, sizeof(ts->wd)); return CAM_TS_EV_TRUSTED; }
+    } else if (vote == CAM_VOTE_FAIL) {
+        ts->run = 0;
+        if (++ts->cand_fail >= CAM_TS_M) { ts->cand_fail = 0; ts->switches++; return CAM_TS_EV_SWITCH; }
+    }
+    return CAM_TS_EV_NONE;
+}
+
+#endif   /* CAMTRUST */
+
+// CAMTRUST: two gvcam candidates are the same camera buffer + offset when the dword offset and layout agree and the
+// bases are the same allocation: equal, or the other half of a double buffer (CUSA08519: 08a065c180 / 08a065ba00,
+// 0x780 apart) - within CAM_SAME_BUF_SPAN bytes. The binding (stage, slot, table dword) does not matter.
+int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t base_b, uint32_t off_b, uint8_t lay_b)
+{
+    if (off_a != off_b || lay_a != lay_b || !base_a || !base_b) return 0;
+    uint64_t d = base_a > base_b ? base_a - base_b : base_b - base_a;
+    return d < CAM_SAME_BUF_SPAN;
+}

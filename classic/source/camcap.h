@@ -67,8 +67,9 @@ static void camprod_load(void)
     g_camrun = 1;
     if (!g_zfg) { g_zfg = 1; g_zfg_cam = 1; }   // CAMLIVE as cam_mv: the depth target for cv8 / ZCAM (depth_mbs off)
     klog("[bb_probe] camprod (dev): title %s: camvec on the normal path - the trusted (30/30) camera is followed only in "
-         "the no-vector state (no vector search, or it gave up), never read by the canvas; watchdog %u of %u moving "
-         "self-checks failed -> follow + camvec off\n", g_title, CAM_WD_FAIL, CAM_WD_WIN);
+         "the no-vector state (no vector search, or it gave up), never read by the canvas; R10: trusted after %u passing "
+         "moving pixel votes (cv8 of the candidate pair vs the tier's F, no ZCAM), next candidate after %u fails, watchdog %u "
+         "of %u failed -> follow + camvec off\n", g_title, CAM_TS_K, CAM_TS_M, CAM_WD_FAIL, CAM_WD_WIN);
 #endif
 }
 
@@ -215,7 +216,7 @@ static void camcap_skip(void)
 // submit thread, the 2.36 tier's harvest (c236tier.h, every 20 s, ZCAM on): zs = the harvested frame's samples
 void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell)
 {
-    if (!(g_camcap || g_camrun) || !zs || !n) return;
+    if (!g_camcap || !zs || !n) return;   // R10: CAMPROD is judged by the pixel vote (no ZCAM)
     gvcam_zsnap_t z;
     int zrev = gvcam_depth_snap(&z) ? z.zrev : 1;
     cam_cap_check_t a, b;
@@ -335,10 +336,137 @@ static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok)
     return 1;
 }
 
+// ---- CAMTRUST (round 10, CAMPROD only): the pixel vote judges the candidate the follow reads --------------------------
+// IO thread: picks the candidate (gvcam's list ranked by 30/30, good checks, checks; one entry per buffer + offset,
+// cam_same_buffer), runs cam_vote_pair on the mailbox the 2.36 harvest filled (cv8's CAM1 of the candidate pair, F cur,
+// L2 of the same frame), feeds cam_ts_vote. Submit thread: the follow (CF_FOLLOW_CAND = camtrust_is_cand) and
+// gv_camvec_pair (2 = trusted: me3r / me1c consume; 1 = the vote only: cv8 runs, me3 / me1 unchanged).
+#define CT_FAILED_N 8
+static struct {
+    volatile int have;               // an entry is chosen (published after the fields)
+    volatile uint32_t gen;           // bumps on every switch: a vote of an older entry is dropped
+    uint64_t base;
+    uint32_t off_dw;
+    uint8_t  layout;
+    int      ci;                     // the gvcam candidate it was picked from (the log)
+    float    fx;
+    cam_ts_t ts;
+    struct { uint64_t base; uint32_t off_dw; uint8_t layout; } failed[CT_FAILED_N];
+    uint32_t nfailed, rounds, picks, votes_n, dropped_gen, said_trusted, said_drop, ncand_seen;
+    cam_pv_t last;                   // the last moving pair (pass / fail)
+    int      have_last;
+    uint64_t t_trusted;
+} CT;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+static struct {                      // the harvest -> IO thread mailbox (one pair in flight)
+    volatile int full;
+    uint32_t gen, seq;
+    float    cam[CAM_PV_W * CAM_PV_H * 2], f[CAM_PV_W * CAM_PV_H * 2];
+    uint8_t  l2[480 * 270];
+} CTM;
+#endif
+static int camprod_trusted(void) { return g_camrun && __atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE) == CAM_TS_TRUSTED; }
+static int camtrust_armed(void) { return g_camrun && __atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && CT.ts.state != CAM_TS_DROPPED; }
+static int camtrust_is_cand(const void *cv)
+{
+    const gvcam_cand_t *c = (const gvcam_cand_t *)cv;
+    if (!camtrust_armed() || !c || !c->used || c->dead || !c->vp_known) return 0;
+    return cam_same_buffer(c->base, c->off_dw, c->layout, CT.base, CT.off_dw, CT.layout);
+}
+static int camtrust_failed(const gvcam_cand_t *c)
+{
+    for (uint32_t i = 0; i < CT.nfailed && i < CT_FAILED_N; i++)
+        if (cam_same_buffer(c->base, c->off_dw, c->layout, CT.failed[i].base, CT.failed[i].off_dw, CT.failed[i].layout)) return 1;
+    return 0;
+}
+// IO thread: the best candidate not failed yet (30/30 first, then good checks, then checks); none left: a new round
+static void camtrust_pick(void)
+{
+    int bi = -1;
+    uint32_t seen = 0;
+    for (int pass = 0; pass < 2 && bi < 0; pass++) {
+        for (int i = 0; i < GCAM.ncand; i++) {
+            const gvcam_cand_t *c = &GCAM.cand[i];
+            if (!c->used || c->dead || !c->vp_known || c->cam_rel || c->stage == CAM_STAGE_CS || (c->layout & CAM_LAYOUT_SPLIT)) continue;
+            seen++;
+            if (camtrust_failed(c)) continue;
+            if (bi < 0) { bi = i; continue; }
+            const gvcam_cand_t *b = &GCAM.cand[bi];
+            if (c->tr.trusted > b->tr.trusted || (c->tr.trusted == b->tr.trusted && (c->tr.good > b->tr.good ||
+                (c->tr.good == b->tr.good && c->tr.checks > b->tr.checks)))) bi = i;
+        }
+        if (bi < 0 && CT.nfailed) { CT.nfailed = 0; CT.rounds++; }   // every candidate failed: try them all again
+        else break;
+    }
+    CT.ncand_seen = seen;
+    if (bi < 0) return;
+    const gvcam_cand_t *c = &GCAM.cand[bi];
+    __atomic_store_n(&CT.have, 0, __ATOMIC_RELEASE);
+    CT.base = c->base; CT.off_dw = c->off_dw; CT.layout = c->layout; CT.ci = bi; CT.fx = c->fx;
+    __atomic_add_fetch(&CT.gen, 1u, __ATOMIC_ACQ_REL);
+    CT.picks++;
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}   // the follow starts over on this candidate
+    CF.ok = 0; CF.va_ovr = 0; CF.same_n = 0;
+    memset(&CQ, 0, sizeof(CQ));
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&CT.have, 1, __ATOMIC_RELEASE);
+    char t[220];
+    snprintf(t, sizeof(t), "CAMPROD candidate #%d %010llx +%u dw %s %s fx %.3f (gvcam %u/%u%s) picked for the pixel vote "
+             "(%u candidates, round %u)", bi, (unsigned long long)c->base, c->off_dw, cam_layout_name(c->layout),
+             cam_zmode_name(c->zmode), (double)c->fx, c->tr.good, CAM_TRUST_TARGET, c->tr.trusted ? " trusted" : "", seen,
+             CT.rounds);
+    gvcam_say(t);
+}
+// IO thread: the vote of the mailbox pair and the state machine
+static void camtrust_io(void)
+{
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (!g_camrun || CT.ts.state == CAM_TS_DROPPED) return;
+    if (!__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && gvcam_novec()) camtrust_pick();
+    if (!__atomic_load_n(&CTM.full, __ATOMIC_ACQUIRE)) return;
+    cam_pv_t v;
+    int vote = cam_vote_pair(CTM.cam, CTM.f, CTM.l2, &v);
+    uint32_t g = CTM.gen;
+    __atomic_store_n(&CTM.full, 0, __ATOMIC_RELEASE);
+    if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) return;   // the pair of an earlier candidate
+    CT.votes_n++;
+    if (vote == CAM_VOTE_PASS || vote == CAM_VOTE_FAIL) { CT.last = v; CT.have_last = 1; }
+    int was = CT.ts.state;
+    int ev = cam_ts_vote(&CT.ts, vote);
+    if (was != CT.ts.state) __atomic_store_n(&CT.ts.state, CT.ts.state, __ATOMIC_RELEASE);
+    char t[260];
+    if (ev == CAM_TS_EV_TRUSTED) {
+        CT.t_trusted = sceKernelGetProcessTime();
+        GCAM.trusted_any = 1;   // the camera search is resolved as by 30/30: cam-only scans end, LOCK, gvcam frees its blocks
+        snprintf(t, sizeof(t), "CAMPROD trusted: candidate #%d %010llx +%u dw after %u passing moving pairs in a row (votes pass %u "
+                 "fail %u still %u none %u, switches %u): me3r / me1c consume camvec from now; the watchdog is the same vote",
+                 CT.ci, (unsigned long long)CT.base, CT.off_dw, CAM_TS_K, CT.ts.pass, CT.ts.fail, CT.ts.still, CT.ts.none,
+                 CT.ts.switches);
+        gvcam_say(t);
+    } else if (ev == CAM_TS_EV_SWITCH) {
+        if (CT.nfailed < CT_FAILED_N) {
+            CT.failed[CT.nfailed].base = CT.base; CT.failed[CT.nfailed].off_dw = CT.off_dw; CT.failed[CT.nfailed].layout = CT.layout;
+            CT.nfailed++;
+        }
+        snprintf(t, sizeof(t), "CAMPROD candidate #%d %010llx +%u dw failed %u moving pairs (last: cam med %.2f px, zero %.2f, "
+                 "trans %.2f): next candidate", CT.ci, (unsigned long long)CT.base, CT.off_dw, CAM_TS_M, (double)v.cam_med,
+                 (double)v.zero_med, (double)v.trans_med);
+        gvcam_say(t);
+        camtrust_pick();
+    } else if (ev == CAM_TS_EV_DROPPED) {
+        camfol_die("CAMPROD watchdog: the trusted camera failed the pixel vote");
+        snprintf(t, sizeof(t), "CAMPROD watchdog tripped: %u of the last %u moving pixel votes failed: follow and camvec off for "
+                 "this session", (unsigned)__builtin_popcount(CT.ts.wd.hist), CT.ts.wd.n);
+        gvcam_say(t);
+    }
+#endif
+}
+
 // R7: the canvas build of seq (CV_CAMCAP, c236tier.h): this frame's pair for cv8
 int gv_camvec_pair(uint32_t seq, int zrev, float h[16])
 {
     if (!(g_camcap || g_camrun) || !g_cfm || !camfol_on()) return 0;
+    if (g_camrun && !__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE)) return 0;
     g_cvdrive_frame = R.frames;
     cam_vp_t old;
     int old_ok = 0;
@@ -353,7 +481,25 @@ int gv_camvec_pair(uint32_t seq, int zrev, float h[16])
     for (int i = 0; i < 16; i++) { double a = hom.h[i] < 0 ? -hom.h[i] : hom.h[i]; if (a > mx) mx = a; }
     if (!(mx > 0)) return 0;
     for (int i = 0; i < 16; i++) h[i] = (float)(hom.h[i] / mx);
-    return 1;
+    return (g_camrun && !camprod_trusted()) ? 1 : 2;   // R10: before the vote trusts it, cv8 runs for the vote only
+}
+
+// R10: the generation of the candidate the pair belongs to (c236tier.h keeps it with the frame)
+uint32_t gv_camtrust_gen(void) { return __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE); }
+
+// R10 (submit thread, the 2.36 harvest of a frame whose cv8 ran for CAMPROD): hand CAM1 + F cur + L2 to the IO thread
+void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2)
+{
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (!g_camrun || !cam1 || !fc || !l2 || __atomic_load_n(&CTM.full, __ATOMIC_ACQUIRE)) return;   // busy: skip this pair
+    memcpy(CTM.cam, (const void *)cam1, sizeof(CTM.cam));
+    memcpy(CTM.f, (const void *)fc, sizeof(CTM.f));
+    memcpy(CTM.l2, (const void *)l2, sizeof(CTM.l2));
+    CTM.gen = gen;
+    __atomic_store_n(&CTM.full, 1, __ATOMIC_RELEASE);
+#else
+    (void)gen; (void)cam1; (void)fc; (void)l2;
+#endif
 }
 
 // R5: the followed matrix of gv frame fr for candidate ci (IO thread; 0 if absent or overwritten meanwhile)
@@ -414,38 +560,24 @@ static int camcap_stuck_retry(int st0, int st1, int d0, int d1)
 // R9: the CAMPROD line (IO thread, every 20 s): gvcam state, follow, the window's most-moving self-check, the watchdog
 static void camprod_io_line(void)
 {
-    int bi = -1;
-    for (int i = 0; i < GCAM.ncand; i++) {
-        const gvcam_cand_t *c = &GCAM.cand[i];
-        if (!c->used) continue;
-        if (bi < 0 || c->tr.trusted > GCAM.cand[bi].tr.trusted ||
-            (c->tr.trusted == GCAM.cand[bi].tr.trusted && c->tr.good > GCAM.cand[bi].tr.good)) bi = i;
-    }
-    const gvcam_cand_t *c = bi >= 0 ? &GCAM.cand[bi] : NULL;
-    cam_cap_check_t a;
-    int ha = 0;
-    uint32_t ckn = 0;
-    for (int k = 0; k < 3; k++) {
-        uint32_t v0 = __atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE);
-        if (v0 & 1u) continue;
-        a = CC.ck; ha = CC.ck_have; ckn = CC.ck_n;
-        if (__atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE) == v0) break;
-        ha = 0;
-    }
-    const char *st;
-    if (CC.wd.tripped) st = "DROPPED: watchdog";
-    else if (CF.dead) st = "DROPPED: follow off";
-    else if (!gvcam_novec()) st = "inactive: the title has game vectors (search on or trusted)";
-    else st = camcap_state();
+    char st[96];
+    if (CT.ts.state == CAM_TS_DROPPED) snprintf(st, sizeof(st), "dropped (watchdog)");
+    else if (CF.dead) snprintf(st, sizeof(st), "dropped (follow off)");
+    else if (!gvcam_novec()) snprintf(st, sizeof(st), "inactive: the title has game vectors (search on or trusted)");
+    else if (CT.ts.state == CAM_TS_TRUSTED) snprintf(st, sizeof(st), "trusted");
+    else if (!CT.have) snprintf(st, sizeof(st), "searching: no candidate (%s)", camcap_state());
+    else snprintf(st, sizeof(st), "searching %u/%u", CT.ts.run, CAM_TS_K);
+    const cam_pv_t *v = &CT.last;
     char t[480];
-    snprintf(t, sizeof(t), "CAMPROD %s | %s %u/%u | follow frames %u used %u walks %u cheap %u miss %u nocopy %u bad %u | check #%u "
-             "%s far med %.2f px |cam| %.2f in2 %.0f%% | votes pass %u fail %u still %u | watchdog %u of last %u failed%s",
-             st, c && c->tr.trusted ? "trusted" : "trust", c ? c->tr.good : 0u, CAM_TRUST_TARGET, CF.frames, CF.used, CF.walks,
-             CQ.hits, CQ.misses, CF.nocopy, CF.bad, ckn, ha ? "moving pair" : "no pair", ha ? (double)a.med_far : -1.0,
-             ha ? (double)a.med_cam_far : -1.0, ha ? 100.0 * a.in2_far : 0.0, CC.pass_n, CC.fail_n, CC.still_n,
-             (unsigned)__builtin_popcount(CC.wd.hist), CC.wd.n, CC.wd.tripped ? " -> follow + camvec OFF" : "");
+    snprintf(t, sizeof(t), "CAMPROD %s | cand #%d %010llx +%u dw fx %.3f (fails %u/%u, switches %u, %u candidates) | follow frames %u "
+             "used %u walks %u cheap %u miss %u | votes pass %u fail %u still %u none %u | last moving pair: %s cam med %.2f px in2 "
+             "%.0f %% intol %.0f %% (tol %.2f; zero %.2f px, trans %.2f px) blocks %u | watchdog %u of last %u failed",
+             st, CT.have ? CT.ci : -1, (unsigned long long)CT.base, CT.off_dw, (double)CT.fx, CT.ts.cand_fail, CAM_TS_M,
+             CT.ts.switches, CT.ncand_seen, CF.frames, CF.used, CF.walks, CQ.hits, CQ.misses, CT.ts.pass, CT.ts.fail,
+             CT.ts.still, CT.ts.none, !CT.have_last ? "none" : v->vote == CAM_VOTE_PASS ? "pass" : "fail",
+             (double)v->cam_med, 100.0 * v->in2, 100.0 * v->intol, (double)v->tol, (double)v->zero_med, (double)v->trans_med,
+             v->n, (unsigned)__builtin_popcount(CT.ts.wd.hist), CT.ts.wd.n);
     gvcam_say(t);
-    CC.ck_new = 1;
 }
 
 // IO thread: one line per 20 s
@@ -453,6 +585,7 @@ static void camcap_io_tick(uint64_t now)
 {
     if (!g_camcap && !g_camrun) return;
     if (g_camrun) {
+        camtrust_io();   // R10: every IO tick (the vote of the mailbox, the candidate)
         if (__atomic_load_n(&CC.wd_said, __ATOMIC_ACQUIRE) == 1) {
             __atomic_store_n(&CC.wd_said, 2, __ATOMIC_RELEASE);
             char t[200];

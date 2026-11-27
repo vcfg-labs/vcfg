@@ -315,3 +315,31 @@ int cam_wd_vote(cam_wd_t *wd, int vote);
 // main.c alloc_gv_dm_only then applies its own 256 MB DirectMemory margin and may still refuse); otherwise off.
 enum { CAM_MEM_OFF = 0, CAM_MEM_FLEX = 1, CAM_MEM_DIRECT = 2 };
 int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin, int direct_allowed);
+
+// CAMTRUST (round 10): the pixel vote of a camera pair against the 2.36 tier's field F (camcb.c cam_vote_pair, the rule
+// there; constants from the camraw proof, CAMCAP_REPORT.md ROUND 10) and the trust state machine of the no-vector camvec
+// path: K passing moving pairs in a row (no fail between; still / none do not count) = trusted, then the same vote is the
+// watchdog (cam_wd_vote); M fails before trust = the next candidate.
+#define CAM_PV_W 120
+#define CAM_PV_H 68
+#define CAM_PV_BORDER 2
+#define CAM_PV_TEX 4.0f
+#define CAM_PV_COH 1.5f
+#define CAM_PV_MIN_BLOCKS 200u
+#define CAM_PV_MOVE 2.0f
+#define CAM_PV_TOL_MIN 2.0f
+#define CAM_PV_TOL_REL 0.03f
+#define CAM_PV_IN_TOL 0.5f
+#define CAM_PV_BEAT 0.5f
+#define CAM_PV_GROSS 0.5f
+#define CAM_PV_REACH 96.0f
+typedef struct { int vote; uint32_t n; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag; } cam_pv_t;
+int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t *o);
+#define CAM_TS_K 5u
+#define CAM_TS_M 4u
+enum { CAM_TS_SEARCH = 0, CAM_TS_TRUSTED = 1, CAM_TS_DROPPED = 2 };
+enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_EV_DROPPED = 3 };
+typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; } cam_ts_t;
+int cam_ts_vote(cam_ts_t *ts, int vote);
+#define CAM_SAME_BUF_SPAN 0x4000ull
+int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t base_b, uint32_t off_b, uint8_t lay_b);

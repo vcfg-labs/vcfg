@@ -1678,9 +1678,13 @@ static int gvcam_novec(void)
 #define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))   // camcap: 2 MB like the pairs control block
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 // camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
-#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))
-#define CF_FOLLOW_CAND(c) ((c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS))
+// CAMTRUST R10: on the CAMPROD path the follow runs on the candidate the pixel vote is judging (untrusted, read-only:
+// only cv8 and the vote use it until the vote trusts it)
+#define CF_FOLLOW_ARMED() (g_camrun ? camtrust_armed() : (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok())))
+#define CF_FOLLOW_CAND(c) (g_camrun ? camtrust_is_cand((const void *)(c)) : (c)->tr.trusted || (g_camcap && !g_camcap_r2 && !GCAM.trusted_any && (c)->vp_known && ((c)->tr.good >= 1u || (c)->tr.checks >= 10u) &&                                                !(c)->dead && !(c)->cam_rel && (c)->stage != CAM_STAGE_CS))
 static int camcap_untrusted_ok(void);
+static int camtrust_armed(void);
+static int camtrust_is_cand(const void *c);
 // camcap R5: a VS / PS buffer that is also bound in a CS is still CPU-written (CUSA08519 vs:4:8, cs_taa 1): follow it
 // R6b: under camcap prefer_gpu does not mean GPU-written either: gvcam sets it when its own (WB_ONION-only) CPU copy
 // found nothing; the follow reads any CPU-readable memory (CF_CPU_NEED) and refuses only a CS-stage binding
