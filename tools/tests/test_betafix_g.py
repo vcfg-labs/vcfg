@@ -39,6 +39,29 @@ static void scan_call(uint32_t n, uint32_t draws_each, const char *tag) {
     printf("%s: call of %u entries -> scan state %d, calls %u, entries %u, draws %u, dw %u, abort %d\n", tag, n,
            g_scan_state, g_scan.calls, g_scan.entries, g_scan.draws, g_scan.dwords, g_scan.abort);
 }
+static void big_then_small(void) {   /* review N1: a call over PM4_DEFER_MAX does not switch the frame to walk-at-submit */
+    reset_env();
+    strcpy(g_cur_title, "CUSA04294"); strcpy(g_cur_ver, "01.00");
+    static void *dcbs[512]; static uint32_t szs[512];
+    uint64_t vel_va = (uint64_t)(uintptr_t)(g_ab + (12u << 20)), z_va = (uint64_t)(uintptr_t)(g_ab + (14u << 20));
+    for (uint32_t i = 0; i < 303; i++) {
+        uint32_t *d = (uint32_t *)(g_ab + (size_t)i * 0x8000u);
+        uint32_t ndw = build_dcb(d, 1, vel_va, z_va);
+        dcbs[i] = d; szs[i] = ndw * 4u;
+    }
+    gv_scan_only_start();
+    for (int k = 0; k < 40 && g_scan_state != 1; k++) { gv_io_tick(); g_now += 1000000ull; }
+    ASSERT(g_scan_state == 1);
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    ASSERT(gv_rewrite(300, dcbs, szs, NULL, NULL, od, os, oc, ocs, 0) == 0);
+    ASSERT(R.dq_off == 0);
+    gv_rewrite(2, dcbs + 300, szs + 300, NULL, NULL, od, os, oc, ocs, 0);
+    ASSERT(R.dq.n == 2u);                   /* the small call after the big one is kept for the flip again */
+    gv_rewrite(1, dcbs + 302, szs + 302, NULL, NULL, od, os, oc, ocs, 1);
+    gv_frame_end();
+    printf("G3 big call then small call: small kept for the flip, scan entries %u draws %u\n", g_scan.entries, g_scan.draws);
+    ASSERT(g_scan_state == 2 && g_scan.entries == 303u && g_scan.draws == 303u);
+}
 int main(void) {
     ASSERT(sceKernelMapFlexibleMemory(&g_arena, 16u << 20, 0x33, 0) == 0);
     g_ab = (uint8_t *)g_arena;
@@ -49,6 +72,7 @@ int main(void) {
     scan_call(300, 1, "G-BIG");          /* > PM4_DEFER_MAX (96): walked at the call */
     ASSERT(g_scan_state == 2 && g_scan.entries == 300u && g_scan.draws == 300u);
     printf("G1 calls of 80 and 300 entries walked by the scan (were invisible)\n");
+    big_then_small();
     return 0;
 }
 """
@@ -67,7 +91,7 @@ def main() -> None:
     subprocess.run([cc, "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w", "-DGV_FIT=1", "-I", str(out),
                     "-I", str(src), "-I", str(ROOT / "overlay"), "-emit-llvm", "-c", str(drv), "-o", str(bc)], check=True)
     r = subprocess.run([lli, "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True)
-    print("\n".join(ln for ln in r.stdout.splitlines() if ln.startswith(("G-", "G1"))))
+    print("\n".join(ln for ln in r.stdout.splitlines() if ln.startswith(("G-", "G1", "G3"))))
     if r.returncode != 0:
         print(r.stderr[-2000:])
         raise SystemExit("test_betafix_g: FAILED")

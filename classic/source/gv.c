@@ -1845,7 +1845,7 @@ static uint32_t gv_big_call(uint32_t count, void *dcb[], uint32_t *dcbSz, int is
         if (g_camraw) camraw_defer(count, dcb, dcbSz);
         return 0;
     }
-    if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; return 0; }
+    if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }   // as gv_rewrite
     if (!R.begun) frame_begin();
     g_fr_hcalls++; g_fr_hentries += count; g_fr_hbig++;
     if (g_camcb) gvcam_defer_submit(count, dcb, dcbSz);
@@ -1858,7 +1858,9 @@ static uint32_t gv_big_call(uint32_t count, void *dcb[], uint32_t *dcbSz, int is
                 __atomic_add_fetch(&g_ps_big_walked, 1u, __ATOMIC_RELAXED);
                 goto out;
             }
-            R.dq_off = 1;                        // no room: what is kept, then this call, are walked now
+            // no room: what is kept, then this call, are walked now. A call larger than the whole queue would refuse
+            // every frame: it does not switch the rest of the frame to walk-at-submit (later calls are kept again)
+            if (count <= PM4_DEFER_MAX) R.dq_off = 1;
         }
         if (R.dq.n) { late_flip(); pm4_defer_walk(&R.pf, &R.dq); }
         if (R.pf.abort) { late_after(); R.incomplete = 1; goto out; }
@@ -4310,7 +4312,9 @@ static void probe_tick(void)
         // betafix G2: its own line (the line above stays as it was for the log readers), once any call was seen
         uint32_t emax = __atomic_exchange_n(&g_ps_emax, 0u, __ATOMIC_RELAXED);
         uint32_t big = __atomic_exchange_n(&g_ps_big, 0u, __ATOMIC_RELAXED);
-        if (g_ps_emax_all)
+        // review S3: only when it says something new (the first time, a call over the cap in these 4 s, a new maximum)
+        static uint32_t said_emax = 0;
+        if (g_ps_emax_all && (!said_emax || big || g_ps_emax_all > said_emax) && (said_emax = g_ps_emax_all))
             lg("GVP submit sizes: entries per call max %u in 4 s (session %u); calls > %u entries %u in 4 s (session %u, "
                "walked by a scan %u)\n", emax, g_ps_emax_all, (unsigned)PM4_MAX_ENTRY, big, g_ps_big_all, g_ps_big_walked);
     }
