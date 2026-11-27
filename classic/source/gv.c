@@ -824,6 +824,11 @@ static int mv_profile_known(void)
 }
 // submit paths seen by the hooks (kind 0 normal, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload, 4 VideoOut flip)
 static volatile uint32_t g_ps_calls[5], g_ps_dw[5], g_ps_frames = 0;
+// betafix G: submit calls with more than PM4_MAX_ENTRY entries (they were invisible to the scan and the camera until
+// gv_big_call): the largest entry count per call (4 s window / session), calls over the cap, of them walked by a scan
+static volatile uint32_t g_ps_emax = 0, g_ps_emax_all = 0, g_ps_big = 0, g_ps_big_all = 0, g_ps_big_walked = 0;
+// hook-side totals of the frame being built (frame_begin resets), kept for the published scan: calls / entries seen
+static uint32_t g_fr_hcalls = 0, g_fr_hentries = 0, g_fr_hbig = 0, g_sc_hcalls = 0, g_sc_hentries = 0, g_sc_hbig = 0;
 
 // ---------------------------------------------------------------------------------------------------------------
 // descriptors (same encodings as fg8_table.h make_t / make_v)
@@ -1081,7 +1086,10 @@ void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz)
 {
     if (!g_probe || __atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) || kind < 0 || kind > 4) return;
     uint32_t dw = 0;
-    for (uint32_t i = 0; dcbSz && i < count && i < 64u; i++) dw += dcbSz[i] / 4u;
+    for (uint32_t i = 0; dcbSz && i < count && i < 4096u; i++) dw += dcbSz[i] / 4u;   // betafix G: every entry (was 64)
+    if (count > __atomic_load_n(&g_ps_emax, __ATOMIC_RELAXED)) __atomic_store_n(&g_ps_emax, count, __ATOMIC_RELAXED);
+    if (count > __atomic_load_n(&g_ps_emax_all, __ATOMIC_RELAXED)) __atomic_store_n(&g_ps_emax_all, count, __ATOMIC_RELAXED);
+    if (count > PM4_MAX_ENTRY) { __atomic_add_fetch(&g_ps_big, 1u, __ATOMIC_RELAXED); __atomic_add_fetch(&g_ps_big_all, 1u, __ATOMIC_RELAXED); }
     __atomic_add_fetch(&g_ps_calls[kind], 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_ps_dw[kind], dw, __ATOMIC_RELAXED);
 }
@@ -1724,6 +1732,7 @@ static void frame_begin(void)
     R.begun = 1; R.incomplete = 0; R.vcaptured = 0; R.vaddr = 0; R.vcap_slot = -1; R.nval = 0; R.nfrag = 0;
     R.eof_vslot = R.eof_zslot = R.eof_hslot = -1; R.gflags = 0;
     pm4_defer_reset(&R.dq); R.dq_off = 0;
+    g_fr_hcalls = 0; g_fr_hentries = 0; g_fr_hbig = 0;
     if (g_late.state == 1) g_late.state = 0;     // the last scan frame ended without its deferred walk
     g_mcw.n = 0;                                 // memory-protection cache lives for one frame only
     // gv_scan: a scan in pieces stops at once when the search gave up or main gates it (FG inert / off, canvas stopped)
@@ -1823,6 +1832,51 @@ static void cs_now(pm4_csregs_t *o)
     o->known = R.pf.cs_seen;
 }
 
+// betafix G1: a submit call with more than PM4_MAX_ENTRY entries. Before, gv_rewrite returned before frame_begin, so
+// the scan, the camera capture (gvcam_defer_submit) and the camera follow never saw it (SCANMISS class d: 5 titles, the
+// frame's main call has 65-400+ entries). Here it is walked ONLY by a scan frame without tracking (R.mode == PM4_FULL,
+// the same defer queue / budget / pieces as any other call) and handed to the camera lists (bounded by PM4_DEFER_MAX
+// there); tracking / splice / prepends never see it (wrote[] and entry_cs[] stay PM4_MAX_ENTRY), and nothing of the
+// call is rewritten (returns 0). Calls of <= PM4_MAX_ENTRY entries do not come here: their path is the one before.
+static uint32_t gv_big_call(uint32_t count, void *dcb[], uint32_t *dcbSz, int is_flip)
+{
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
+        if (CF_RUN()) camfol_defer(count, dcb, dcbSz);
+        if (g_camraw) camraw_defer(count, dcb, dcbSz);
+        return 0;
+    }
+    if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; return 0; }
+    if (!R.begun) frame_begin();
+    g_fr_hcalls++; g_fr_hentries += count; g_fr_hbig++;
+    if (g_camcb) gvcam_defer_submit(count, dcb, dcbSz);
+    if (CF_RUN()) camfol_defer_locked(count, dcb, dcbSz);
+    if (g_camraw) camraw_defer_locked(count, dcb, dcbSz);
+    if (R.mode == PM4_FULL && !R.pf.abort && !g_freeze) {
+        if (!is_flip && !R.dq_off) {
+            if (pm4_defer_call(&R.dq, count, dcb, dcbSz)) {
+                R.deferred++; late_submit(dcb, dcbSz);
+                __atomic_add_fetch(&g_ps_big_walked, 1u, __ATOMIC_RELAXED);
+                goto out;
+            }
+            R.dq_off = 1;                        // no room: what is kept, then this call, are walked now
+        }
+        if (R.dq.n) { late_flip(); pm4_defer_walk(&R.pf, &R.dq); }
+        if (R.pf.abort) { late_after(); R.incomplete = 1; goto out; }
+        pm4_call_begin(&R.pf);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t sz = dcbSz[i];
+            if (!dcb[i] || (sz & 3u) || sz > (16u << 20)) { R.pf.abort = PM4_ABORT_BADPKT; break; }
+            if (pm4_walk_entry(&R.pf, (const uint32_t *)dcb[i], sz / 4u, (int32_t)i) != PM4_OK) break;
+        }
+        __atomic_add_fetch(&g_ps_big_walked, 1u, __ATOMIC_RELAXED);
+        if (is_flip) late_after();
+        if (R.pf.abort) R.incomplete = 1;
+    }
+out:
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    return 0;
+}
+
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,
                     void **od, uint32_t *os, void **oc, uint32_t *ocs, int is_flip)
 {
@@ -1830,7 +1884,8 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
         prof_submit(count, dcb, dcbSz);   // profile: (pointer, size) per entry, statistics
         evp_submit(count, dcb, dcbSz);    // evidence pack, part A rounds only (one flag test otherwise)
     }
-    if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
+    if (!g_live || !count || !dcb || !dcbSz) return 0;
+    if (count > PM4_MAX_ENTRY) return gv_big_call(count, dcb, dcbSz, is_flip);   // betafix G1 (was: return 0)
     if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
         if (CF_RUN()) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
         if (g_camraw) camraw_defer(count, dcb, dcbSz);   // camraw: the burst's list
@@ -1839,6 +1894,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { R.contended++; R.incomplete = 1; return 0; }
     uint32_t nout = 0, npre = 0;
     if (!R.begun) frame_begin();
+    g_fr_hcalls++; g_fr_hentries += count;
     if (g_probe && g_pd_pend >= 0) npre = probe_prepend(od, os, oc, ocs, count, is_flip);
     if (g_probe && g_gp_pend >= 0) npre += gvp_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     if (g_camcb && g_gcm_pend >= 0) npre += gvcam_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
@@ -2180,6 +2236,7 @@ static void gv_frame_end_walk(void)
                 if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);
                 else { memcpy(&g_scan, &R.pf, sizeof(g_scan)); memset(&R.rs, 0, sizeof(R.rs)); }
                 if (publish) {
+                    g_sc_hcalls = g_fr_hcalls; g_sc_hentries = g_fr_hentries; g_sc_hbig = g_fr_hbig;
                     if (R.mode == PM4_FULL && g_probe && gv_resumable_walk() && R.scan_pieces) R.rs.pieces = R.scan_pieces;
                     g_scan_rs = R.rs;
                     __atomic_store_n(&g_scan_state, 2, __ATOMIC_RELEASE);
@@ -3755,8 +3812,15 @@ static void probe_scan(void)
         vn_event(g_scan_rs.result == PM4_RS_STUCK ? VN_WALK_STUCK : VN_WALK_CHANGED, 0, 0);
     if (!g_scan_only && f->draws < 16u && P.retries < 4u) {
         P.retries++;
-        lg("GVP scan %u saw only %u draws in %u submit calls: the walker missed most of the frame (see GVP submits); "
-           "retrying on the next frame\n", P.scans, f->draws, f->calls);
+        // betafix G2: the hooks' own count of the same frame says whether the walker missed calls / entries; a frame
+        // whose every call and entry was walked is a small frame (logo / menu / loading), not a miss
+        if (g_sc_hcalls > f->calls || g_sc_hentries > f->entries)
+            lg("GVP scan %u saw only %u draws in %u submit calls / %u entries of %u calls / %u entries at the hooks "
+               "(%u calls > %u entries): the walker missed part of the frame; retrying on the next frame\n", P.scans,
+               f->draws, f->calls, f->entries, g_sc_hcalls, g_sc_hentries, g_sc_hbig, (unsigned)PM4_MAX_ENTRY);
+        else
+            lg("GVP scan %u: small frame, %u draws in %u submit calls / %u entries, all walked (logo / menu / loading?); "
+               "retrying on the next frame\n", P.scans, f->draws, f->calls, f->entries);
         g_scan_state = 1;
         return;
     }
@@ -4241,8 +4305,11 @@ static void probe_tick(void)
         for (int k = 0; k < 5; k++) { c[k] = __atomic_exchange_n(&g_ps_calls[k], 0u, __ATOMIC_RELAXED); w[k] = __atomic_exchange_n(&g_ps_dw[k], 0u, __ATOMIC_RELAXED); }
         double nf = fr ? (double)fr : 1.0;
         lg("GVP submits per frame (%u flips in 4 s): Submit %.2f (%.0f dw) | ForWorkload %.2f (%.0f dw) | SubmitAndFlip %.2f "
-           "(%.0f dw) | SubmitAndFlipForWorkload %.2f (%.0f dw) | VideoOutSubmitFlip %u\n", fr, c[0] / nf, w[0] / nf, c[1] / nf,
-           w[1] / nf, c[2] / nf, w[2] / nf, c[3] / nf, w[3] / nf, c[4]);
+           "(%.0f dw) | SubmitAndFlipForWorkload %.2f (%.0f dw) | VideoOutSubmitFlip %u | entries per call max %u (session %u), "
+           "calls > %u entries %u (session %u, walked by a scan %u)\n", fr, c[0] / nf, w[0] / nf, c[1] / nf,
+           w[1] / nf, c[2] / nf, w[2] / nf, c[3] / nf, w[3] / nf, c[4], __atomic_exchange_n(&g_ps_emax, 0u, __ATOMIC_RELAXED),
+           g_ps_emax_all, (unsigned)PM4_MAX_ENTRY, __atomic_exchange_n(&g_ps_big, 0u, __ATOMIC_RELAXED), g_ps_big_all,
+           g_ps_big_walked);
     }
     if (!g_scan_only && now - P.t_trig > 250000u) {
         P.t_trig = now;
