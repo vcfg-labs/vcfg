@@ -36,6 +36,9 @@ enum {
     VN_CAM,              // cam_cb: camera ViewProj confirmed in the shadow (30/30 good checks)
     VN_PRO,              // PROTRY: the PS4 Pro check at frame 120 (a & 0xff = prodiag.h PRO_G_*, a bit 8 = the offer was
                          // said before; b = (w << 16) | h, or the format for PRO_G_FMT). Said by main.c pro_gate_say only.
+    VN_LADDER_LATE60,    // late canvas start after native_60fps + >= 8 s at 30 fps (a = step 1/2/3 started, 0 failed: s = reason;
+                         // b = lite mode, or 10 for 10-bit in the pool)
+    VN_NP_OFF,           // netpool: 127.0.0.1:9090 (GoldHEN BinLoader) refused the connect, no external pool this launch
     VN_KINDS
 };
 

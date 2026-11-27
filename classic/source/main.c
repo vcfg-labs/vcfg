@@ -726,6 +726,43 @@ static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
+/* late60 core (host-tested: tools/tests/test_betafix2.py) */
+#define LATE60_OFF     0   // flag file '0' / 'off', a CUSA list without this title, a strike, or default on a PS4 Pro
+#define LATE60_FORCED  1   // flag file '1' / 'on' / '*' / 'all' / empty / this CUSA: any title on the canvas path
+#define LATE60_DEFAULT 2   // no flag file: only where the frame-120 canvas runs (late60_scope_ok)
+/* The default scope: base PS4, 1920x1080, SDR scanout (8-bit 0x80xxxxxx, or 2_10_10_10 0x88000000; never HDR10 PQ
+   0x88740000) - the same conditions the frame-120 set-up refuses on ("CANVAS NEO / RES / HDR PQ / FORMAT"), so a
+   default late start never stops scan-only for a set-up that cannot run. */
+static int __attribute__((unused)) late60_scope_ok(int neo, uint32_t w, uint32_t h, int fmt_ok, uint32_t dfmt, uint32_t sfmt)
+{
+    return !neo && w == 1920u && h == 1080u && fmt_ok && (dfmt == 10u || (dfmt == 9u && sfmt == 0x88000000u));
+}
+static int __attribute__((unused)) late60_gate(int flag, int scope_ok)
+{
+    return flag == LATE60_FORCED || (flag == LATE60_DEFAULT && scope_ok);
+}
+/* plugin_load: the file's answer (late60_decide), the console, a strike file of this title -> g_late60_flag */
+static int __attribute__((unused)) late60_boot_flag(int decided, int neo, int strike)
+{
+    if (strike) return LATE60_OFF;
+    if (decided == LATE60_DEFAULT && neo > 0) return LATE60_OFF;
+    return decided;
+}
+/* one ~0.5 s fps window: the 12..40 fps class-30 streak grows, any other window (60, a hitch, a load) restarts it */
+static int __attribute__((unused)) late60_win(int wins, int cls, double rfps)
+{
+    return (cls == 30 && rfps >= 12.0 && rfps < 40.0) ? wins + 1 : 0;
+}
+enum { L60_NO = 0, L60_SCOPE, L60_COUNT, L60_WAIT, L60_FIRE };
+/* tick, after a native_60fps frame 120 once the game runs at 30: NO flag off, SCOPE outside the default scope,
+   COUNT streak < 8 s or memory hibernated, WAIT the game still allocates, FIRE start the late canvas set-up */
+static int __attribute__((unused)) late60_fire_check(int flag, int scope_ok, int wins, int hib, int quiet)
+{
+    if (!late60_gate(flag, scope_ok)) return flag ? L60_SCOPE : L60_NO;
+    if (wins < LATE60_MIN_30_WINS || hib) return L60_COUNT;
+    return quiet ? L60_FIRE : L60_WAIT;
+}
+/* end late60 core */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -2685,6 +2722,8 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
     sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries
+    sceKernelUnlink(p);
     // the novec note of 2.37-auto18 test builds (removed: the 2.36 canvas tier replaced it): a stale note is deleted
     snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);
     sceKernelUnlink(p);
@@ -3105,7 +3144,8 @@ static void safe_refuse(const char *why)
         __atomic_store_n(&g_pro_cv_active, 0, __ATOMIC_RELEASE);   // PROTRY: refused before the canvas ran
     }
 #endif
-    int ss_early = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ? 0 : ss_on_refuse(why);
+    int ss_early = (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ||
+                    (why && strcmp(why, "60FPS NATIVE") == 0)) ? 0 : ss_on_refuse(why);   // 60 fps: no memory lesson
     release_early_mem();
     release_early_work();
     release_early_gpu();
@@ -5089,6 +5129,22 @@ static int fg_live_now(void)
     return g_inject_on == 8 && g_inert_reason[0] == 0;
 }
 
+#ifdef VCFG_NETPOOL
+// betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (physhm_probe.h ph_d_autostart, g_ph_d_noconn):
+// one log line and one notice per session; the canvas decides without the pool as for any pool failure
+/* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it */
+static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0; }
+static void np_loader_notice(void)
+{
+    static int told = 0;
+    if (told || !np_loader_gone()) return;
+    told = 1;
+    lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
+       "player told to turn the BinLoader on\n", PH_D_PORT);
+    vn_event(VN_NP_OFF, 0, 0);
+}
+#endif
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -5120,6 +5176,9 @@ static void *io_thread(void *arg)
         opt_status_tick(sceKernelGetProcessTime());
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
+#ifdef VCFG_NETPOOL
+        np_loader_notice();
+#endif
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
             if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(cv_fault == 1 || g_fg_off || (g_detected_60fps && g_cfg.fps_lock != 30));
@@ -5132,8 +5191,13 @@ static void *io_thread(void *arg)
             {   // motion pairs: the netpool's free tail (after the canvas groups) for their grids, 0 game memory
                 static int np_told = 0;
                 uint64_t nva = 0, nsz = 0; uint32_t nst = 0;
-                const NpPlan *npl = np_told || !np_tail_may_offer(g_canvas_mode, __atomic_load_n(&g_np.decided, __ATOMIC_ACQUIRE),
-                                                                  gv_scan_only_on()) ? NULL : np_ready_plan(&nva, &nsz, &nst);
+                // late60: a native_60fps title may still start the canvas (scanout in the pool tail): keep the tail
+                int late60_pend = g_late60_flag && g_ladder_native60 && !__atomic_load_n(&g_late60_done, __ATOMIC_ACQUIRE) &&
+                                  late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt,
+                                                                             g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format));
+                const NpPlan *npl = np_told || late60_pend ||
+                                    !np_tail_may_offer(g_canvas_mode, __atomic_load_n(&g_np.decided, __ATOMIC_ACQUIRE),
+                                                       gv_scan_only_on()) ? NULL : np_ready_plan(&nva, &nsz, &nst);
                 if (npl) {   // pairs4 (review #3): the view is not 64 KB aligned: align the ABSOLUTE end of the canvas groups
                     uint64_t tva = 0, tsz = 0;
                     np_told = 1;
@@ -5979,8 +6043,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int cls = (sm_rfps >= 480u && sm_rfps <= 750u) ? 60 : (sm_rfps >= 120u && sm_rfps < 400u ? 30 : 0);
             if (cls == 30) low_fps_wins++;
             else if (cls == 60) low_fps_wins = 0;
-            if (cls == 30 && rfps >= 12.0 && rfps < 40.0) g_late60_30_wins++;
-            else g_late60_30_wins = 0;
+            g_late60_30_wins = late60_win(g_late60_30_wins, cls, rfps);
             if (n >= 30 && cls && cls != rate_class) {
                 if (rate_class) lg("rate change: %d -> %d fps class at flip %u (%.1f fps, detected_60=%d)\n", rate_class, cls, n, rfps, g_detected_60fps);
                 rate_class = cls;
@@ -5996,16 +6059,27 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                         !g_ladder_classic_boot && g_canvas_mode && g_ladder_native60 &&
                         !__atomic_load_n(&g_late60_done, __ATOMIC_ACQUIRE) &&
                         g_mbuf_state == 0 && !g_safe_active && g_adapt_early_crashes < 2) {
-                        if (!fg_auto_reenable_allowed(g_cfg.fps_lock)) {
+                        uint32_t lfmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+                        int l60 = late60_fire_check(g_late60_flag,
+                                                    late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lfmt),
+                                                    g_late60_30_wins, __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE),
+                                                    late60_alloc_quiet_now());
+                        if (l60 == L60_SCOPE) {
+                            if (!g_ladder_60to30_logged) {
+                                g_ladder_60to30_logged = 1;
+                                lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s) -> late canvas skipped: outside the default "
+                                   "(base PS4, 1920x1080, SDR): neo=%d %ux%u fmt=0x%x dfmt=%u ('1' in " LOG_DIR "/late60 forces it)\n",
+                                   n, rfps, g_title_id, (int)(g_is_neo > 0), g_bw, g_bh, lfmt, g_t_dfmt);
+                            }
+                        } else if (!fg_auto_reenable_allowed(g_cfg.fps_lock)) {
                             if (!lock60_logged) {
                                 lock60_logged = 1;
                                 g_ladder_60to30_logged = 1;
                                 lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s), fps_lock=60 -> late canvas stays off\n",
                                    n, rfps, g_title_id);
                             }
-                        } else if (g_late60_30_wins >= LATE60_MIN_30_WINS &&
-                                   !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {
-                            if (late60_alloc_quiet_now()) {
+                        } else if (l60 == L60_FIRE || l60 == L60_WAIT) {
+                            if (l60 == L60_FIRE) {
                                 if (__atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
                                     __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
                                     g_ladder_60to30_logged = 1;
@@ -6192,11 +6266,13 @@ static int late60_title_match(const char *s, size_t n, const char *title)
     return 0;
 }
 
-// Late canvas start (/data/bb_probe/late60): absent (NULL) -> 0; '0' or 'off' -> 0;
-// empty/comment-only, '1', '*', 'on', 'all', or matching CUSAxxxxx (exact or family) -> 1.
+/* late60 flag core */
+// Late canvas start (/data/bb_probe/late60): absent (NULL) -> LATE60_DEFAULT (base PS4 1080p SDR only, late60_scope_ok);
+// '0' or 'off' -> LATE60_OFF (kill switch); empty/comment-only, '1', '*', 'on', 'all', or matching CUSAxxxxx (exact or
+// family) -> LATE60_FORCED; a CUSA list without this title -> LATE60_OFF.
 static int __attribute__((unused)) late60_decide(const char *txt, const char *title)
 {
-    if (!txt) return 0;
+    if (!txt) return LATE60_DEFAULT;
     int any = 0;
     for (const char *p = txt; *p;) {
         while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -6208,20 +6284,21 @@ static int __attribute__((unused)) late60_decide(const char *txt, const char *ti
         const char *s = p;
         while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '#' && *p != ';') p++;
         size_t n = (size_t)(p - s);
-        if (late60_ci_eq(s, n, "0") || late60_ci_eq(s, n, "off")) return 0;
+        if (late60_ci_eq(s, n, "0") || late60_ci_eq(s, n, "off")) return LATE60_OFF;
         if (late60_ci_eq(s, n, "1") || late60_ci_eq(s, n, "*") || late60_ci_eq(s, n, "on") || late60_ci_eq(s, n, "all"))
-            return 1;
-        if (late60_title_match(s, n, title)) return 1;
+            return LATE60_FORCED;
+        if (late60_title_match(s, n, title)) return LATE60_FORCED;
         any = 1;
     }
-    return !any;
+    return any ? LATE60_OFF : LATE60_FORCED;
 }
+/* end late60 flag core */
 
 static int __attribute__((unused)) late60_read_flag(void)
 {
     char buf[256];
     int fd = sceKernelOpen(LATE60_FILE, 0, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return late60_decide(NULL, g_title_id);
     long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1u);
     sceKernelClose(fd);
     if (n < 0) n = 0;
@@ -6490,6 +6567,7 @@ static void ladder_finish_frame120(uint32_t handle)
     const char *why = "";
     char why_buf[224];
     why_buf[0] = 0;
+    int late_start = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);   // the late set-up (late60_flip_step)
     if (fg_live && g_canvas_mode) {
         int tb10 = (g_auto_10bit_used || g_t_dfmt == 9u);
         if (on_pool) {
@@ -6497,17 +6575,24 @@ static void ladder_finish_frame120(uint32_t handle)
             tag = tb10 ? "netpool_10bit" : "netpool";
             why = tb10 ? "2_10_10_10 (0x88000000) canvas in external physhm pool"
                        : "canvas in external physhm pool";
-            vn_event(VN_LADDER_CV_POOL, tb10 ? 10u : 0u, (uint32_t)(g_mem_tight != 0));   // 'tight' only if it is
+            if (late_start) vn_event(VN_LADDER_LATE60, 2u, tb10 ? 10u : 0u);
+            else vn_event(VN_LADDER_CV_POOL, tb10 ? 10u : 0u, (uint32_t)(g_mem_tight != 0));   // 'tight' only if it is
         } else if (tb10) {
             step = 3;
             tag = g_cv_lite == 0 ? "canvas_10bit" : "canvas_10bit_lite";
             why = "2_10_10_10 (0x88000000 ~30 fps) canvas in game memory";
-            vn_event(VN_LADDER_CV_10BIT, (uint32_t)g_cv_lite, 0);
+            if (late_start) vn_event(VN_LADDER_LATE60, 3u, (uint32_t)g_cv_lite);
+            else vn_event(VN_LADDER_CV_10BIT, (uint32_t)g_cv_lite, 0);
         } else {
             step = 1;
             tag = g_cv_lite == 0 ? "canvas_full" : (g_cv_lite <= 2 ? "canvas_lite" : "canvas_pcl");
             why = "canvas fits game memory";
-            vn_event(VN_LADDER_CV_GAME, (uint32_t)g_cv_lite, 0);
+            if (late_start) vn_event(VN_LADDER_LATE60, 1u, (uint32_t)g_cv_lite);
+            else vn_event(VN_LADDER_CV_GAME, (uint32_t)g_cv_lite, 0);
+        }
+        if (late_start) {
+            snprintf(why_buf, sizeof(why_buf), "late60 after native_60fps: %s", why);
+            why = why_buf;
         }
         g_ladder_notified = 1;
         g_ladder_inert_ik = -1;
@@ -6537,7 +6622,13 @@ static void ladder_finish_frame120(uint32_t handle)
         step = 5;
         tag = "native_60fps";
         why = "game already ~60 fps -> native + scan-only";
-        vn_event(VN_LADDER_NATIVE_60, 0, 0);
+        {
+            uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+            int late_on = !g_late60_done && fg_auto_reenable_allowed(g_cfg.fps_lock) &&
+                          late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
+            if (late_on) why = "game already ~60 fps -> native + scan-only; late60 armed: FG starts after >= 8 s at 30 fps";
+            vn_event(VN_LADDER_NATIVE_60, late_on ? 1u : 0u, 0);
+        }
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
     } else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && !fg_live && !g_detected_60fps &&
@@ -6582,19 +6673,25 @@ static void ladder_finish_frame120(uint32_t handle)
                 char cfr[80];
                 snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
                 snprintf(why_buf, sizeof(why_buf),
-                         "FG impossible (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only%s",
+                         "%s (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only%s",
+                         late_start ? "late60 failed" : "FG impossible",
                          cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
                          g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt,
                          learned ? "; the player is told a restart retries FG" : "");
-                if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
+                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
-                         "FG impossible (%s: %ux%u, %s) -> native + scan-only", cf, g_bw, g_bh, cw);
-                if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);   // PROTRY: VN_PRO said it
+                         "%s (%s: %ux%u, %s) -> native + scan-only", late_start ? "late60 failed" : "FG impossible",
+                         cf, g_bw, g_bh, cw);
+                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_bw, g_bh, cf);
             } else {
                 snprintf(why_buf, sizeof(why_buf),
-                         "FG impossible (%s: fmt=0x%x, %s) -> native + scan-only", cf, fmt, cw);
-                if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
+                         "%s (%s: fmt=0x%x, %s) -> native + scan-only", late_start ? "late60 failed" : "FG impossible",
+                         cf, fmt, cw);
+                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
             }
         }
         why = why_buf;
@@ -6723,7 +6820,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
 #ifdef VCFG_NETPOOL
     if (!__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&g_late60_np_hold, __ATOMIC_ACQUIRE)) {
-        if (NP_HOLD()) return;
+        if (NP_HOLD() && !np_loader_gone()) return;
         if (__atomic_exchange_n(&g_late60_np_hold, 0, __ATOMIC_ACQ_REL) == 1) {
             g_np_deferred = 0;
             __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
@@ -6736,7 +6833,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
     __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     int first = !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);
 #ifdef VCFG_NETPOOL
-    int hold = NP_HOLD();
+    int hold = NP_HOLD() && !np_loader_gone();
 #else
     int hold = 0;
 #endif
@@ -6891,7 +6988,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
     // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
     if ((g_flips == INJECT_AFTER_FLIPS || g_np_deferred) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) {
-        g_np_deferred = NP_HOLD();
+        g_np_deferred = NP_HOLD() && !np_loader_gone();
         if (!g_np_deferred) vout_fg_ctx_init(handle, 0);
     }
 #else
@@ -7806,7 +7903,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
           (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) &&
          !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
 #ifdef VCFG_NETPOOL
-        && !NP_HOLD()   // netpool: wait (bounded) for a pending pool; the next frames come back here
+        && !(NP_HOLD() && !np_loader_gone())   // netpool: wait (bounded) for a pending pool; the next frames come back here
 #endif
         ) {
         vout_fg_ctx_init((uint32_t)handle, 1);
@@ -10027,13 +10124,23 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_late60_30_wins = 0;
         g_late60_strike_armed = 0;
         g_late60_fg_good = 0;
-        g_late60_flag = (g_auto_canvas && m == 8 && !g_bench_enabled && g_canvas_mode) ? late60_read_flag() : 0;
-        if (g_late60_flag && late60_strike_read()) {
-            g_late60_flag = 0;
-            STAGE("late60: disabled for %s (" LOG_DIR "/late60-%s.strike exists: previous late activation did not complete %u FG frames)",
-                  g_title_id, g_title_id, (unsigned)LATE60_GOOD_FG_FRAMES);
-        } else if (g_late60_flag) {
-            STAGE("late60: late canvas ladder enabled for %s (" LATE60_FILE ")", g_title_id);
+        {
+            int l60d = (g_auto_canvas && m == 8 && !g_bench_enabled && g_canvas_mode) ? late60_read_flag() : LATE60_OFF;
+            int l60s = l60d != LATE60_OFF && late60_strike_read();
+            g_late60_flag = late60_boot_flag(l60d, g_is_neo, l60s);
+            if (l60s) {
+                STAGE("late60: disabled for %s (" LOG_DIR "/late60-%s.strike exists: previous late activation did not complete %u FG frames; "
+                      "delete that file or update the plugin to try again)", g_title_id, g_title_id, (unsigned)LATE60_GOOD_FG_FRAMES);
+            } else if (l60d == LATE60_DEFAULT && g_late60_flag == LATE60_OFF) {
+                STAGE("late60: off by default on PS4 Pro for %s ('1' in " LATE60_FILE " forces it)", g_title_id);
+            } else if (g_late60_flag == LATE60_DEFAULT) {
+                STAGE("late60: late canvas ladder on by default for %s (base PS4 1920x1080 SDR only; '0' in " LATE60_FILE " switches it off)",
+                      g_title_id);
+            } else if (g_late60_flag == LATE60_FORCED) {
+                STAGE("late60: late canvas ladder forced on for %s by " LATE60_FILE " (any resolution / format)", g_title_id);
+            } else if (g_auto_canvas && m == 8 && !g_bench_enabled && g_canvas_mode) {
+                STAGE("late60: off for %s by " LATE60_FILE, g_title_id);
+            }
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
