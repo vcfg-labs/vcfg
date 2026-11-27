@@ -567,7 +567,7 @@ int vcfg_update_parse_manifest(const uint8_t *json, size_t len, VcfgUpdManifest 
     JsonCur cur = { (const char *)json, len, 0 };
     if (j_expect(&cur, '{') != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
 
-    int got_schema = 0, got_channel = 0, got_ver = 0, got_min_bld = 0, got_files = 0;
+    int got_schema = 0, got_channel = 0, got_ver = 0, got_min_bld = 0, got_files = 0, got_seq = 0;
     int got_cl_en = 0, got_cl_ru = 0;
     int seen_file[VCFG_UPD_NFILES] = { 0, 0, 0 };
     char schema[32] = "";
@@ -588,6 +588,9 @@ int vcfg_update_parse_manifest(const uint8_t *json, size_t len, VcfgUpdManifest 
         } else if (strcmp(key, "version") == 0) {
             if (got_ver || j_string(&cur, out->version, sizeof(out->version)) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
             got_ver = 1;
+        } else if (strcmp(key, "seq") == 0) {
+            if (got_seq || j_u64(&cur, &out->seq) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
+            got_seq = 1;
         } else if (strcmp(key, "min_launcher_build") == 0) {
             if (got_min_bld || j_u64(&cur, &out->min_launcher_build) != 0) return VCFG_UPD_ERR_BAD_MANIFEST;
             got_min_bld = 1;
@@ -657,6 +660,8 @@ uint64_t vcfg_update_download_bytes(const VcfgUpdManifest *m)
 typedef struct {
     char            version[32];
     uint64_t        for_build;
+    uint64_t        seq;        // publish seq of this set (0 = not recorded)
+    uint64_t        skip_seq;   // manual rollback away from this seq (0 = none)
     int             has_hashes;
     VcfgUpdFileSpec files[VCFG_UPD_NFILES];
 } VerMeta;
@@ -733,6 +738,8 @@ static int upd_ver_load(const char *path, VerMeta *out)
              upd_version_valid(out->version) &&
              kv_line_str(t, "for_build", fb, sizeof(fb)) &&
              parse_u64_strict(fb, &out->for_build);
+    if (kv_line_str(t, "seq", fb, sizeof(fb)) && !parse_u64_strict(fb, &out->seq)) out->seq = 0;
+    if (kv_line_str(t, "skip_seq", fb, sizeof(fb)) && !parse_u64_strict(fb, &out->skip_seq)) out->skip_seq = 0;
     int all_h = 1;
     for (int i = 0; i < VCFG_UPD_NFILES; i++) {
         char val[128];
@@ -756,12 +763,15 @@ static int upd_ver_load(const char *path, VerMeta *out)
 }
 
 static int upd_ver_save(const VcfgUpdateOps *ops, const char *path, const char *version,
-                        uint64_t for_build, const VcfgUpdFileSpec specs[VCFG_UPD_NFILES])
+                        uint64_t for_build, uint64_t seq, uint64_t skip_seq,
+                        const VcfgUpdFileSpec specs[VCFG_UPD_NFILES])
 {
     char buf[1024];
     size_t pos = 0;
-    if (upd_buf_append(buf, sizeof(buf), &pos, "version=%s\nfor_build=%llu\n",
-                       version, (unsigned long long)for_build) != 0)
+    if (upd_buf_append(buf, sizeof(buf), &pos, "version=%s\nfor_build=%llu\nseq=%llu\n",
+                       version, (unsigned long long)for_build, (unsigned long long)seq) != 0)
+        return VCFG_UPD_ERR_FS;
+    if (skip_seq && upd_buf_append(buf, sizeof(buf), &pos, "skip_seq=%llu\n", (unsigned long long)skip_seq) != 0)
         return VCFG_UPD_ERR_FS;
     for (int i = 0; i < VCFG_UPD_NFILES; i++) {
         if (upd_buf_append(buf, sizeof(buf), &pos, "%s=%llu:%s\n",
@@ -772,39 +782,137 @@ static int upd_ver_save(const VcfgUpdateOps *ops, const char *path, const char *
     return upd_write_atomic(ops, path, buf, pos);
 }
 
+// ---- one plugin set = one hash record; files are classified by hash, never by name or header alone ----
+typedef struct { int state; uint64_t size; uint8_t sha[32]; } UpdDigest;   // state 0 = not read, 1 = ok, -1 = absent/bad
+
+static int upd_dg_match(UpdDigest *d, const char *path, const VcfgUpdFileSpec *s)
+{
+    if (d->state == 0) d->state = (upd_hash_file(path, 1, &d->size, d->sha) == 0) ? 1 : -1;
+    return d->state == 1 && d->size == s->size && memcmp(d->sha, s->sha256, 32) == 0;
+}
+
+static int upd_meta_same_set(const VerMeta *a, const VerMeta *b)
+{
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (a->files[i].size != b->files[i].size || memcmp(a->files[i].sha256, b->files[i].sha256, 32) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    UpdPaths  p;
+    UpdDigest dg[3][VCFG_UPD_NFILES];   // [0] live, [1] .new, [2] .old
+    VerMeta   rec[3];                   // [0] ver.new (target), [1] ver (current), [2] ver.old (backup)
+    int       rec_ok[3];                // record loaded with all 3 hashes
+    int       rec_ex[3];                // record file exists (hashless legacy included)
+} UpdScan;
+
+enum { LOC_LIVE = 0, LOC_NEW = 1, LOC_OLD = 2 };
+enum { REC_NEW = 0, REC_CUR = 1, REC_OLD = 2 };
+
+static const char *upd_loc_path(const UpdScan *s, int loc, int i)
+{
+    return loc == LOC_LIVE ? s->p.live[i] : (loc == LOC_NEW ? s->p.fnew[i] : s->p.fold[i]);
+}
+
+static const char *upd_rec_path(const UpdScan *s, int r)
+{
+    return r == REC_NEW ? s->p.vnp : (r == REC_CUR ? s->p.vp : s->p.vop);
+}
+
+static int upd_scan(const VcfgUpdateEnv *env, UpdScan *s)
+{
+    memset(s, 0, sizeof(*s));
+    if (!env || upd_build_paths(env->plug_dir, &s->p) != 0) return -1;
+    for (int r = 0; r < 3; r++) {
+        s->rec_ex[r] = upd_file_exists(upd_rec_path(s, r));
+        s->rec_ok[r] = upd_ver_load(upd_rec_path(s, r), &s->rec[r]) && s->rec[r].has_hashes;
+    }
+    return 0;
+}
+
+static int upd_loc_is_set(UpdScan *s, int loc, int r)
+{
+    if (!s->rec_ok[r]) return 0;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++)
+        if (!upd_dg_match(&s->dg[loc][i], upd_loc_path(s, loc, i), &s->rec[r].files[i])) return 0;
+    return 1;
+}
+
+// For record r: where each of its 3 files is (live first, then .new, then .old). 1 = all 3 found.
+static int upd_find_set(UpdScan *s, int r, int src[VCFG_UPD_NFILES])
+{
+    if (!s->rec_ok[r]) return 0;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        src[i] = -1;
+        for (int loc = 0; loc < 3 && src[i] < 0; loc++)
+            if (upd_dg_match(&s->dg[loc][i], upd_loc_path(s, loc, i), &s->rec[r].files[i])) src[i] = loc;
+        if (src[i] < 0) return 0;
+    }
+    return 1;
+}
+
+static void upd_clean_tmp(const UpdScan *s, const VcfgUpdateOps *ops)
+{
+    for (int r = 0; r < 3; r++) {
+        char tp[300];
+        if (snprintf(tp, sizeof(tp), "%s.tmp", upd_rec_path(s, r)) < (int)sizeof(tp) && upd_file_exists(tp))
+            (void)upd_unlink(ops, tp);
+    }
+}
+
+// The backup (.old + ver.old) stays only while it is a complete set matching ver.old, for this launcher build,
+// and different from the live set; anything else is a broken or stale backup and is removed.
+static int upd_check_backup(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops)
+{
+    UpdScan s;
+    if (upd_scan(env, &s) != 0) return VCFG_UPD_ERR_FS;
+    int keep = s.rec_ok[REC_OLD] &&
+               (env->launcher_build == 0 || s.rec[REC_OLD].for_build == env->launcher_build) &&
+               !(s.rec_ok[REC_CUR] && upd_meta_same_set(&s.rec[REC_CUR], &s.rec[REC_OLD])) &&
+               upd_loc_is_set(&s, LOC_OLD, REC_OLD);
+    if (keep) return 0;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (upd_file_exists(s.p.fold[i])) {
+            int r = upd_unlink(ops, s.p.fold[i]);
+            if (r == VCFG_UPD_ERR_FAULT_ABORT) return r;
+        }
+    }
+    if (upd_file_exists(s.p.vop)) {
+        int r = upd_unlink(ops, s.p.vop);
+        if (r == VCFG_UPD_ERR_FAULT_ABORT) return r;
+    }
+    return 0;
+}
+
 // ---- installed / previous version inspection ----
 int vcfg_update_get_info(const VcfgUpdateEnv *env, VcfgUpdInfo *out)
 {
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
-    UpdPaths p;
-    if (!env || upd_build_paths(env->plug_dir, &p) != 0) return 0;
+    UpdScan s;
+    if (!env || upd_scan(env, &s) != 0) return 0;
 
     const char *pkg_v = (env->pkg_version && env->pkg_version[0]) ? env->pkg_version : "";
     snprintf(out->installed_ver, sizeof(out->installed_ver), "%s", pkg_v);
+    out->installed_seq = env->launcher_build;   // a PKG set is as new as the PKG build
 
-    VerMeta vm;
-    if (upd_ver_load(p.vp, &vm) && vm.has_hashes &&
-        (env->launcher_build == 0 || vm.for_build == env->launcher_build)) {
-        int all_ok = 1;
-        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-            if (!upd_file_matches_spec(p.live[i], &vm.files[i], 1)) { all_ok = 0; break; }
-        }
-        if (all_ok) {
-            out->is_updated = 1;
-            snprintf(out->installed_ver, sizeof(out->installed_ver), "%s", vm.version);
-        }
+    VerMeta *vm = &s.rec[REC_CUR];
+    if (s.rec_ok[REC_CUR] && (env->launcher_build == 0 || vm->for_build == env->launcher_build) &&
+        upd_loc_is_set(&s, LOC_LIVE, REC_CUR)) {
+        out->is_updated = 1;
+        snprintf(out->installed_ver, sizeof(out->installed_ver), "%s", vm->version);
+        if (vm->seq) out->installed_seq = vm->seq;
+        out->skip_seq = vm->skip_seq;
     }
 
-    int all_old = 1;
-    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        if (!upd_is_valid_fself(p.fold[i])) { all_old = 0; break; }
-    }
-    if (all_old) {
+    VerMeta *vo = &s.rec[REC_OLD];
+    if (s.rec_ok[REC_OLD] && (env->launcher_build == 0 || vo->for_build == env->launcher_build) &&
+        upd_loc_is_set(&s, LOC_OLD, REC_OLD)) {
         out->can_rollback = 1;
-        VerMeta vm_old;
-        snprintf(out->prev_ver, sizeof(out->prev_ver), "%s",
-                 upd_ver_load(p.vop, &vm_old) ? vm_old.version : pkg_v);
+        out->prev_seq = vo->seq;
+        snprintf(out->prev_ver, sizeof(out->prev_ver), "%s", vo->version);
     }
     return 1;
 }
@@ -815,119 +923,142 @@ int vcfg_update_active_set_ok(const VcfgUpdateEnv *env)
     return vcfg_update_get_info(env, &info) && info.is_updated;
 }
 
-// ---- interrupted-switch recovery (no WAL journal, no state machine) ----
+// ---- interrupted-switch recovery: the three plugins switch as one set ----
+// All 3 live files present: they are left as they are; only the records are put in order (target reached ->
+// ver.new becomes ver; an aborted switch -> ver.new and .new go). A live file missing: the first COMPLETE set of
+// target, current, backup (each by its own hashes, files taken from live / .new / .old) is put live. Every step
+// is a rename or an unlink, so a power cut inside the recovery leaves a state the next recovery handles again.
+static int upd_recover_full_live(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops, int *matched)
+{
+    UpdScan s;
+    *matched = -1;
+    if (upd_scan(env, &s) != 0) return VCFG_UPD_ERR_FS;
+    int r;
+    if (upd_loc_is_set(&s, LOC_LIVE, REC_NEW)) {
+        *matched = REC_NEW;
+        if (upd_file_exists(s.p.vp)) {
+            // the record of the set that left live becomes the backup record only if .old holds that set
+            if (s.rec_ok[REC_CUR] && !upd_meta_same_set(&s.rec[REC_CUR], &s.rec[REC_NEW]) &&
+                upd_loc_is_set(&s, LOC_OLD, REC_CUR))
+                r = upd_rename_replace(ops, s.p.vp, s.p.vop);
+            else
+                r = upd_unlink(ops, s.p.vp);
+            if (r != 0) return r;
+        }
+        if ((r = upd_rename_replace(ops, s.p.vnp, s.p.vp)) != 0) return r;
+    } else if (upd_loc_is_set(&s, LOC_LIVE, REC_CUR)) {
+        *matched = REC_CUR;
+        if (s.rec_ex[REC_NEW] && (r = upd_unlink(ops, s.p.vnp)) != 0) return r;
+    } else if (upd_loc_is_set(&s, LOC_LIVE, REC_OLD)) {
+        *matched = REC_OLD;
+        if ((r = upd_rename_replace(ops, s.p.vop, s.p.vp)) != 0) return r;
+        if (s.rec_ex[REC_NEW] && (r = upd_unlink(ops, s.p.vnp)) != 0) return r;
+    } else {
+        // live is a set no record knows (PKG copy, dev push): leave it; drop an unfinished target
+        if (s.rec_ex[REC_NEW] && (r = upd_unlink(ops, s.p.vnp)) != 0) return r;
+    }
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (upd_file_exists(s.p.fnew[i]) && (r = upd_unlink(ops, s.p.fnew[i])) == VCFG_UPD_ERR_FAULT_ABORT) return r;
+    }
+    upd_clean_tmp(&s, ops);
+    if (*matched >= 0) return upd_check_backup(env, ops);
+    return 0;
+}
+
 int vcfg_update_recover(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                         char *msg_out, size_t msg_cap)
 {
     if (msg_out && msg_cap) msg_out[0] = 0;
-    UpdPaths p;
-    if (!env || upd_build_paths(env->plug_dir, &p) != 0) return VCFG_UPD_REC_NONE;
+    UpdScan s;
+    if (!env || upd_scan(env, &s) != 0) return VCFG_UPD_REC_NONE;
 
-    int live_ex[VCFG_UPD_NFILES], new_ex[VCFG_UPD_NFILES], old_ex[VCFG_UPD_NFILES];
-    int n_live = 0, n_new = 0, n_old = 0;
-    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        live_ex[i] = upd_file_exists(p.live[i]);
-        new_ex[i]  = upd_file_exists(p.fnew[i]);
-        old_ex[i]  = upd_file_exists(p.fold[i]);
-        n_live += live_ex[i];
-        n_new  += new_ex[i];
-        n_old  += old_ex[i];
+    int n_live = 0;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) n_live += upd_file_exists(s.p.live[i]);
+
+    // All 3 live files of known sets but not one set (cannot come from our own steps; defensive): place too.
+    int mixed_known = 0;
+    if (n_live == VCFG_UPD_NFILES && !upd_loc_is_set(&s, LOC_LIVE, REC_NEW) &&
+        !upd_loc_is_set(&s, LOC_LIVE, REC_CUR) && !upd_loc_is_set(&s, LOC_LIVE, REC_OLD)) {
+        mixed_known = 1;
+        for (int i = 0; i < VCFG_UPD_NFILES && mixed_known; i++) {
+            int known = 0;
+            for (int r = 0; r < 3 && !known; r++)
+                known = s.rec_ok[r] && upd_dg_match(&s.dg[LOC_LIVE][i], s.p.live[i], &s.rec[r].files[i]);
+            mixed_known = known;
+        }
     }
 
-    VerMeta vm_new;
-    int has_ver_new = upd_ver_load(p.vnp, &vm_new) && vm_new.has_hashes;
-    int ver_ex = upd_file_exists(p.vp);
-    int ver_old_ex = upd_file_exists(p.vop);
-
-    // State A: all 3 live files exist.
-    if (n_live == VCFG_UPD_NFILES) {
-        if (has_ver_new && n_new == 0) {
-            int all_match = 1;
+    int placed = -1;
+    char placed_ver[32] = "";
+    if (n_live < VCFG_UPD_NFILES || mixed_known) {
+        int src[VCFG_UPD_NFILES];
+        for (int r = REC_NEW; r <= REC_OLD && placed < 0; r++) {
+            if (!upd_find_set(&s, r, src)) continue;
+            int rc;
+            // pass 1: every live file that is not of set r leaves first, so live stays incomplete (a hole) until
+            // pass 2 has put the whole set r in; a current-set file displaced by a finishing switch is kept as
+            // the backup copy, anything else displaced is dropped
             for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-                if (!upd_file_matches_spec(p.live[i], &vm_new.files[i], 1)) { all_match = 0; break; }
+                if (src[i] == LOC_LIVE || !upd_file_exists(s.p.live[i])) continue;
+                if (src[i] == LOC_NEW && r != REC_CUR && s.rec_ok[REC_CUR] &&
+                    upd_dg_match(&s.dg[LOC_LIVE][i], s.p.live[i], &s.rec[REC_CUR].files[i]))
+                    rc = upd_rename_replace(ops, s.p.live[i], s.p.fold[i]);
+                else
+                    rc = upd_unlink(ops, s.p.live[i]);
+                if (rc != 0) return rc;
             }
-            if (all_match) {
-                int r = upd_rename_replace(ops, p.vnp, p.vp);
-                if (r != 0) return r;
-                if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "COMPLETED UPDATE TO %s", vm_new.version);
-                return VCFG_UPD_REC_COMPLETED_NEW;
+            // pass 2: set r goes live
+            for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+                if (src[i] == LOC_LIVE) continue;
+                if ((rc = upd_rename_replace(ops, upd_loc_path(&s, src[i], i), s.p.live[i])) != 0) return rc;
+            }
+            placed = r;
+            snprintf(placed_ver, sizeof(placed_ver), "%s", s.rec[r].version);
+        }
+        if (placed < 0) {
+            // legacy backup without hashes (written before hash records): only the whole .old set, never mixed
+            int legacy = !s.rec_ok[REC_OLD];
+            for (int i = 0; i < VCFG_UPD_NFILES && legacy; i++) legacy = upd_is_valid_fself(s.p.fold[i]);
+            if (legacy) {
+                int rc;
+                for (int i = 0; i < VCFG_UPD_NFILES; i++)
+                    if ((rc = upd_rename_replace(ops, s.p.fold[i], s.p.live[i])) != 0) return rc;
+                if (s.rec_ex[REC_OLD]) { if ((rc = upd_rename_replace(ops, s.p.vop, s.p.vp)) != 0) return rc; }
+                else if (s.rec_ex[REC_CUR] && (rc = upd_unlink(ops, s.p.vp)) != 0) return rc;
+                placed = REC_OLD;
             }
         }
-        if (!has_ver_new && ver_old_ex && n_old == 0) {
-            int r = upd_rename_replace(ops, p.vop, p.vp);
-            if (r != 0) return r;
+        if (placed < 0) {
             upd_clean_suffix(env, ops, ".new");
-            if (upd_file_exists(p.vnp)) (void)upd_unlink(ops, p.vnp);
-            if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "COMPLETED RESTORE OF PREVIOUS PLUGINS");
-            return VCFG_UPD_REC_RESTORED_OLD;
-        }
-        upd_clean_suffix(env, ops, ".new");
-        if (upd_file_exists(p.vnp)) (void)upd_unlink(ops, p.vnp);
-        return VCFG_UPD_REC_NONE;
-    }
-
-    // State B: missing live file(s) -> complete switch if all 3 verified .new exist, else restore .old.
-    if (has_ver_new) {
-        int can_complete = 1;
-        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-            int ok_i = (new_ex[i] && upd_file_matches_spec(p.fnew[i], &vm_new.files[i], 1)) ||
-                       (live_ex[i] && upd_file_matches_spec(p.live[i], &vm_new.files[i], 1));
-            if (!ok_i) { can_complete = 0; break; }
-        }
-        if (can_complete) {
-            for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-                if (new_ex[i] && live_ex[i]) {
-                    int r = upd_rename_replace(ops, p.live[i], p.fold[i]);
-                    if (r != 0) return r;
-                }
-            }
-            if (ver_ex) {
-                int r = upd_rename_replace(ops, p.vp, p.vop);
-                if (r != 0) return r;
-            }
-            for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-                if (new_ex[i]) {
-                    int r = upd_rename_replace(ops, p.fnew[i], p.live[i]);
-                    if (r != 0) return r;
-                }
-            }
-            int r = upd_rename_replace(ops, p.vnp, p.vp);
-            if (r != 0) return r;
-            if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "COMPLETED INTERRUPTED UPDATE %s", vm_new.version);
-            return VCFG_UPD_REC_COMPLETED_NEW;
+            upd_clean_suffix(env, ops, ".old");
+            if (upd_file_exists(s.p.vnp)) (void)upd_unlink(ops, s.p.vnp);
+            if (upd_file_exists(s.p.vop)) (void)upd_unlink(ops, s.p.vop);
+            if (upd_file_exists(s.p.vp))  (void)upd_unlink(ops, s.p.vp);
+            upd_clean_tmp(&s, ops);
+            if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "INTERRUPTED UPDATE: REINSTALLING PKG PLUGINS");
+            return VCFG_UPD_REC_NEED_PKG;
         }
     }
 
-    int can_restore = 1;
-    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        if (old_ex[i]) { if (!upd_is_valid_fself(p.fold[i])) { can_restore = 0; break; } }
-        else if (live_ex[i]) { if (!upd_is_valid_fself(p.live[i])) { can_restore = 0; break; } }
-        else { can_restore = 0; break; }
+    int matched = -1;
+    int rc = upd_recover_full_live(env, ops, &matched);
+    if (rc != 0) return rc;
+    if (placed == REC_NEW || (placed < 0 && matched == REC_NEW)) {
+        UpdScan t;
+        const char *v = placed_ver;
+        if (!v[0] && upd_scan(env, &t) == 0 && t.rec_ok[REC_CUR]) v = t.rec[REC_CUR].version;
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "COMPLETED INTERRUPTED SWITCH TO %s", v);
+        return VCFG_UPD_REC_COMPLETED_NEW;
     }
-    if (can_restore) {
-        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-            if (old_ex[i]) {
-                int r = upd_rename_replace(ops, p.fold[i], p.live[i]);
-                if (r != 0) return r;
-            }
-        }
-        if (ver_old_ex) {
-            int r = upd_rename_replace(ops, p.vop, p.vp);
-            if (r != 0) return r;
-        }
-        upd_clean_suffix(env, ops, ".new");
-        if (upd_file_exists(p.vnp)) (void)upd_unlink(ops, p.vnp);
+    if (placed >= 0) {
         if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "RESTORED PREVIOUS PLUGINS AFTER INTERRUPTED SWITCH");
         return VCFG_UPD_REC_RESTORED_OLD;
     }
-
-    upd_clean_suffix(env, ops, ".new");
-    upd_clean_suffix(env, ops, ".old");
-    if (upd_file_exists(p.vnp)) (void)upd_unlink(ops, p.vnp);
-    if (upd_file_exists(p.vop)) (void)upd_unlink(ops, p.vop);
-    if (upd_file_exists(p.vp))  (void)upd_unlink(ops, p.vp);
-    if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "INTERRUPTED UPDATE: REINSTALLING PKG PLUGINS");
-    return VCFG_UPD_REC_NEED_PKG;
+    if (matched == REC_OLD) {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "COMPLETED RESTORE OF PREVIOUS PLUGINS");
+        return VCFG_UPD_REC_RESTORED_OLD;
+    }
+    return VCFG_UPD_REC_NONE;
 }
 
 // ---- built-in privacy-strict HTTP/1.1 GET ----
@@ -1303,13 +1434,19 @@ int vcfg_update_check_remote(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     free(mbuf);
     if (rc != VCFG_UPD_OK) return rc;
 
+    // Updates only move forward, so a signed manifest without seq is refused (the parser leaves seq 0).
+    if (out_manifest->seq == 0) return VCFG_UPD_ERR_BAD_MANIFEST;
     if (out_manifest->min_launcher_build > env->launcher_build) return VCFG_UPD_NEEDS_NEW_PKG;
 
+    // Forward only: a manifest not newer than the installed set (stale file on the server, an older build, a
+    // replay, a newer PKG installed by hand) is not offered. After a manual rollback the build the user left is
+    // still offered, but not pushed at startup; a newer seq (a fix, or a withdrawal) is pushed again.
     VcfgUpdInfo info;
     vcfg_update_get_info(env, &info);
     if (info.installed_ver[0] && strcmp(out_manifest->version, info.installed_ver) == 0)
         return VCFG_UPD_NO_UPDATE;
-
+    if (out_manifest->seq <= info.installed_seq) return VCFG_UPD_NO_UPDATE;
+    if (out_manifest->seq <= info.skip_seq) return VCFG_UPD_AVAILABLE_ROLLED_BACK;
     return VCFG_UPD_AVAILABLE;
 }
 
@@ -1368,6 +1505,7 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     vcfg_update_get_info(env, &info);
     if (info.installed_ver[0] && strcmp(m->version, info.installed_ver) == 0)
         return VCFG_UPD_NO_UPDATE;
+    if (m->seq == 0 || m->seq <= info.installed_seq) return VCFG_UPD_NO_UPDATE;   // never backwards
 
     UpdPaths p;
     if (upd_build_paths(env->plug_dir, &p) != 0) return VCFG_UPD_ERR_FS;
@@ -1466,15 +1604,19 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     }
 
     // 3. Record verified .new version+hashes (and current live version if not yet tagged).
-    int wr = upd_ver_save(ops, p.vnp, m->version, env->launcher_build, m->files);
+    int wr = upd_ver_save(ops, p.vnp, m->version, env->launcher_build, m->seq, 0, m->files);
     if (wr != 0) {
         if (wr != VCFG_UPD_ERR_FAULT_ABORT) { upd_clean_suffix(env, NULL, ".new"); (void)upd_unlink(NULL, p.vnp); }
         return wr;
     }
+    // The live set must have a hash record of its own before it moves (the recovery finds it by these hashes).
     VerMeta cur_vm;
-    if (!upd_ver_load(p.vp, &cur_vm) || cur_vm.for_build != env->launcher_build) {
+    int cur_ok = upd_ver_load(p.vp, &cur_vm) && cur_vm.has_hashes && cur_vm.for_build == env->launcher_build;
+    for (int i = 0; i < VCFG_UPD_NFILES && cur_ok; i++)
+        cur_ok = cur_vm.files[i].size == old_specs[i].size && memcmp(cur_vm.files[i].sha256, old_specs[i].sha256, 32) == 0;
+    if (!cur_ok) {
         const char *cur_v = info.installed_ver[0] ? info.installed_ver : "pkg";
-        wr = upd_ver_save(ops, p.vp, cur_v, env->launcher_build, old_specs);
+        wr = upd_ver_save(ops, p.vp, cur_v, env->launcher_build, info.installed_seq, 0, old_specs);
         if (wr != 0) {
             if (wr != VCFG_UPD_ERR_FAULT_ABORT) { upd_clean_suffix(env, NULL, ".new"); (void)upd_unlink(NULL, p.vnp); }
             return wr;
@@ -1535,64 +1677,79 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
     return VCFG_UPD_OK;
 }
 
-// ---- manual rollback: swap complete .old set back to live ----
+// ---- manual rollback: the verified .old set goes live as one set ----
+// 1. every .old file must match the hashes of vcfg_plugins.ver.old (else BACKUP_BAD, nothing touched);
+// 2. ver.new := the backup's record (the recovery target if power is cut from here on), with skip_seq = the seq
+//    being left, so that build is offered on 06 BETA but not pushed at the next start;
+// 3. live -> .new (parked), .old -> live, ver.new -> ver; the backup is consumed (ver.old, parked files removed).
 int vcfg_update_rollback(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                          char *restored_ver_out, size_t ver_cap)
 {
     if (restored_ver_out && ver_cap) restored_ver_out[0] = 0;
-    UpdPaths p;
-    if (!env || upd_build_paths(env->plug_dir, &p) != 0) return VCFG_UPD_ERR_FS;
-    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        if (!upd_is_valid_fself(p.fold[i])) return VCFG_UPD_ERR_NO_PREVIOUS;
-    }
-
-    VerMeta vm_old;
-    int has_ver_old = upd_ver_load(p.vop, &vm_old);
-    const char *target_ver = has_ver_old ? vm_old.version
-        : ((env->pkg_version && env->pkg_version[0]) ? env->pkg_version : "PKG");
-
-    upd_clean_suffix(env, NULL, ".new");
-    if (upd_file_exists(p.vnp)) (void)upd_unlink(NULL, p.vnp);
-
-    int moved_live[VCFG_UPD_NFILES] = { 0, 0, 0 };
-    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        if (upd_file_exists(p.live[i])) {
-            int r = upd_rename_replace(ops, p.live[i], p.fnew[i]);
-            if (r != 0) {
-                if (r == VCFG_UPD_ERR_FAULT_ABORT) return r;
-                for (int j = 0; j < i; j++) if (moved_live[j]) (void)upd_rename_replace(NULL, p.fnew[j], p.live[j]);
-                return r;
-            }
-            moved_live[i] = 1;
+    UpdScan s;
+    if (!env || upd_scan(env, &s) != 0) return VCFG_UPD_ERR_FS;
+    int any_old = 0;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) any_old |= upd_file_exists(s.p.fold[i]);
+    if (!any_old) return VCFG_UPD_ERR_NO_PREVIOUS;
+    if (!s.rec_ok[REC_OLD] || !upd_loc_is_set(&s, LOC_OLD, REC_OLD) ||
+        (env->launcher_build != 0 && s.rec[REC_OLD].for_build != env->launcher_build))
+        return VCFG_UPD_ERR_BACKUP_BAD;
+    if (!s.rec_ok[REC_CUR] || !upd_loc_is_set(&s, LOC_LIVE, REC_CUR)) {
+        // the live set has no record of its own (PKG copy): write one, so an interrupted rollback can return to it
+        VcfgUpdFileSpec cur[VCFG_UPD_NFILES];
+        for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+            memset(&cur[i], 0, sizeof(cur[i]));
+            snprintf(cur[i].name, sizeof(cur[i].name), "%s", k_vcfg_upd_files[i]);
+            if (upd_hash_file(s.p.live[i], 1, &cur[i].size, cur[i].sha256) != 0) return VCFG_UPD_ERR_FS;
+            vcfg_sha256_to_hex(cur[i].sha256, cur[i].sha256_hex);
         }
+        const char *pv = (env->pkg_version && env->pkg_version[0]) ? env->pkg_version : "pkg";
+        int wr = upd_ver_save(ops, s.p.vp, pv, env->launcher_build, env->launcher_build, 0, cur);
+        if (wr != 0) return wr;
+        if (upd_scan(env, &s) != 0) return VCFG_UPD_ERR_FS;
+    }
+    VcfgUpdInfo info;
+    vcfg_update_get_info(env, &info);
+    const VerMeta *t = &s.rec[REC_OLD];
+    upd_clean_suffix(env, NULL, ".new");
+    int r = upd_ver_save(ops, s.p.vnp, t->version, env->launcher_build, t->seq, info.installed_seq, t->files);
+    if (r != 0) {
+        if (r != VCFG_UPD_ERR_FAULT_ABORT) (void)upd_unlink(NULL, s.p.vnp);
+        return r;
     }
 
     for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        int r = upd_rename_replace(ops, p.fold[i], p.live[i]);
+        r = upd_rename_replace(ops, s.p.live[i], s.p.fnew[i]);
         if (r != 0) {
             if (r == VCFG_UPD_ERR_FAULT_ABORT) return r;
-            for (int j = 0; j < i; j++) (void)upd_rename_replace(NULL, p.live[j], p.fold[j]);
-            for (int j = 0; j < VCFG_UPD_NFILES; j++) if (moved_live[j]) (void)upd_rename_replace(NULL, p.fnew[j], p.live[j]);
+            for (int j = 0; j < i; j++) (void)upd_rename_replace(NULL, s.p.fnew[j], s.p.live[j]);
+            (void)upd_unlink(NULL, s.p.vnp);
             return r;
         }
     }
-
-    int vr = upd_file_exists(p.vop) ? upd_rename_replace(ops, p.vop, p.vp)
-           : (upd_file_exists(p.vp) ? upd_unlink(ops, p.vp) : 0);
-    if (vr != 0) {
-        if (vr == VCFG_UPD_ERR_FAULT_ABORT) return vr;
-        for (int j = 0; j < VCFG_UPD_NFILES; j++) (void)upd_rename_replace(NULL, p.live[j], p.fold[j]);
-        for (int j = 0; j < VCFG_UPD_NFILES; j++) if (moved_live[j]) (void)upd_rename_replace(NULL, p.fnew[j], p.live[j]);
-        return vr;
-    }
-
     for (int i = 0; i < VCFG_UPD_NFILES; i++) {
-        if (upd_file_exists(p.fnew[i])) {
-            int r = upd_unlink(ops, p.fnew[i]);
+        r = upd_rename_replace(ops, s.p.fold[i], s.p.live[i]);
+        if (r != 0) {
             if (r == VCFG_UPD_ERR_FAULT_ABORT) return r;
+            for (int j = 0; j < i; j++) (void)upd_rename_replace(NULL, s.p.live[j], s.p.fold[j]);
+            for (int j = 0; j < VCFG_UPD_NFILES; j++) (void)upd_rename_replace(NULL, s.p.fnew[j], s.p.live[j]);
+            (void)upd_unlink(NULL, s.p.vnp);
+            return r;
         }
     }
-    if (restored_ver_out && ver_cap) snprintf(restored_ver_out, ver_cap, "%s", target_ver);
+    r = upd_rename_replace(ops, s.p.vnp, s.p.vp);
+    if (r != 0) {
+        if (r == VCFG_UPD_ERR_FAULT_ABORT) return r;
+        for (int j = 0; j < VCFG_UPD_NFILES; j++) (void)upd_rename_replace(NULL, s.p.live[j], s.p.fold[j]);
+        for (int j = 0; j < VCFG_UPD_NFILES; j++) (void)upd_rename_replace(NULL, s.p.fnew[j], s.p.live[j]);
+        (void)upd_unlink(NULL, s.p.vnp);
+        return r;
+    }
+    if (upd_file_exists(s.p.vop) && (r = upd_unlink(ops, s.p.vop)) == VCFG_UPD_ERR_FAULT_ABORT) return r;
+    for (int i = 0; i < VCFG_UPD_NFILES; i++) {
+        if (upd_file_exists(s.p.fnew[i]) && (r = upd_unlink(ops, s.p.fnew[i])) == VCFG_UPD_ERR_FAULT_ABORT) return r;
+    }
+    if (restored_ver_out && ver_cap) snprintf(restored_ver_out, ver_cap, "%s", t->version);
     return VCFG_UPD_OK;
 }
 
@@ -1609,4 +1766,87 @@ int vcfg_update_on_pkg_reinstall(const VcfgUpdateEnv *env, const VcfgUpdateOps *
     if (upd_file_exists(p.vnp)) (void)upd_unlink(ops, p.vnp);
     if (upd_file_exists(p.vop)) (void)upd_unlink(ops, p.vop);
     return VCFG_UPD_OK;
+}
+
+// ---- safety net: did the games that ran on the updated set start? (read at the launcher's next start) ----
+// The plugin writes, without any change for this: boot-<CUSA>.txt at every game start (always on, first line
+// "plugin_load enter: ... version=<VERSION> ...", every line "[t:<tid> f:<flips>]"; boot_stage.h), and
+// late60-<CUSA>.strike / pro_try-<CUSA>.strike while frame generation has not yet made 600 good frames
+// (removed after them), with vcfg_ver_<CUSA> = the version that last ran the title.
+static int upd_boot_version_is(const char *txt, const char *version)
+{
+    const char *nl = strchr(txt, '\n');
+    size_t first = nl ? (size_t)(nl - txt) : strlen(txt);
+    size_t vl = strlen(version);
+    for (const char *p = txt; p && (size_t)(p - txt) < first; ) {
+        p = strstr(p, "version=");
+        if (!p || (size_t)(p - txt) >= first) break;
+        p += 8;
+        if (strncmp(p, version, vl) == 0 && (p[vl] == ' ' || p[vl] == '\n' || p[vl] == '\r' || p[vl] == 0))
+            return 1;
+    }
+    return 0;
+}
+
+static unsigned upd_boot_max_flips(const char *txt)
+{
+    unsigned mx = 0;
+    for (const char *p = txt; (p = strstr(p, " f:")) != NULL; ) {
+        p += 3;
+        unsigned v = 0;
+        int nd = 0;
+        while (*p >= '0' && *p <= '9' && nd < 10) { v = v * 10u + (unsigned)(*p - '0'); p++; nd++; }
+        if (nd && *p == ']' && v > mx) mx = v;
+    }
+    return mx;
+}
+
+int vcfg_update_health(const char *log_dir, const char *version, const char *const *titles, int ntitles,
+                       VcfgUpdHealth *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!log_dir || !version || !version[0] || !titles) return 0;
+    for (int i = 0; i < ntitles; i++) {
+        const char *t = titles[i];
+        if (!t || strncmp(t, "CUSA", 4) != 0 || strlen(t) > 12) continue;
+        char path[256];
+        snprintf(path, sizeof(path), "%s/boot-%s.txt", log_dir, t);
+        size_t n = 0;
+        unsigned char *raw = upd_read_all(path, 512u << 10, &n);
+        if (!raw) continue;
+        int ran_new = n > 0 && memchr(raw, 0, n) == NULL && upd_boot_version_is((const char *)raw, version);
+        unsigned flips = ran_new ? upd_boot_max_flips((const char *)raw) : 0;
+        free(raw);
+        if (!ran_new) continue;
+        out->started++;
+        int bad = 0;
+        if (flips == 0) {
+            out->no_frame++;
+            bad = 1;
+        } else {
+            char vp[256], vb[40] = "";
+            snprintf(vp, sizeof(vp), "%s/vcfg_ver_%s", log_dir, t);
+            size_t vn = 0;
+            unsigned char *vr = upd_read_all(vp, 64, &vn);
+            if (vr) {
+                size_t k = 0;
+                while (k < vn && k + 1 < sizeof(vb) && vr[k] != '\n' && vr[k] != '\r') { vb[k] = (char)vr[k]; k++; }
+                vb[k] = 0;
+                free(vr);
+            }
+            char sp1[256], sp2[256];
+            snprintf(sp1, sizeof(sp1), "%s/late60-%s.strike", log_dir, t);
+            snprintf(sp2, sizeof(sp2), "%s/pro_try-%s.strike", log_dir, t);
+            if (strcmp(vb, version) == 0 && (upd_file_exists(sp1) || upd_file_exists(sp2))) {
+                out->fg_short++;
+                bad = 1;
+            }
+        }
+        if (bad) {
+            out->bad++;
+            if (!out->first_bad[0]) snprintf(out->first_bad, sizeof(out->first_bad), "%s", t);
+        }
+    }
+    return out->bad > 0;
 }

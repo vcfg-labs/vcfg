@@ -138,7 +138,7 @@ typedef struct {
     // Self-update UI and config state (appended at end to preserve ABI with existing host harnesses)
     int lang;                                            // 0 = EN, 1 = RU
     int update_never_check;                              // 1 = never auto-check for plugin updates
-    int upd_prompt;                                      // 1 = modal update confirmation screen active
+    int upd_prompt;                                      // 1 = modal update confirmation, 2 = modal safety-net rollback offer (text in upd_changelog_en)
     int upd_busy;                                        // 1 = check/download/install in progress
     int upd_pct;                                         // 0..100 progress percentage
     char upd_cur_ver[32];                                // active plugin version (PKG or self-updated)
@@ -157,7 +157,7 @@ typedef struct {
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
        ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK,
-       ACT_PRO_TRY_TOGGLE };
+       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
        PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };

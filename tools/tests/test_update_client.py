@@ -1483,13 +1483,15 @@ def main() -> int:
             assert read_live(plug_h) == v2_set and read_old(plug_h) == v1_set
             assert get_info(lib, plug_h) == ("2.37-beta17", "2.37-beta16", 1, 1)
 
-            # Offering an OLD signed build (2.37-beta16) while 2.37-beta17 is installed IS allowed (no seq anti-replay!)
+            # An OLD signed build (2.37-beta16) while 2.37-beta17 is installed is NOT offered: since commit 1c3291d
+            # (UPDFIX H1) updates only move forward by the manifest seq; this assert used to document the known gap
+            # (replay / stale server file downgraded the plugins), not a requirement.
             srv.override_bytes["/vcfg/beta/manifest.json"] = v1_man_bytes
             srv.override_bytes["/vcfg/beta/manifest.sig"] = v1_sig_bytes
             assert lib.host_check_remote(
                 str(plug_h).encode(), PKG_VER, b"127.0.0.1", srv.port, b"/vcfg/beta",
                 LAUNCHER_BUILD, 0, 0, ctypes.byref(slot), ver, 32,
-            ) == VCFG_UPD_AVAILABLE and ver.value == b"2.37-beta16"
+            ) == VCFG_UPD_NO_UPDATE
             clear_overrides(srv)
 
             # Manual rollback: restores 2.37-beta16 from .old, consumes .old, keeps is_updated=1!

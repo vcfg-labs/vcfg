@@ -1917,6 +1917,16 @@ static void do_clean(App *a)
     static const char *const bak[] = { "plugins.ini.vcfg_backup_", "plugins.ini.vcfg_tmp" };
     clean_dir("/data/GoldHEN", bak, 2, NULL);
     int nc = clean_dir(CFGDIR, NULL, 0, NULL);
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+    {   // the .old backup and the version records go with the plugins: nothing left to "restore" while turned off
+        VcfgUpdateEnv uenv = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
+                               (uint64_t)VCFG_BUILD_EPOCH, a->version,
+                               k_update_pk_primary, k_update_pk_next };
+        (void)vcfg_update_on_pkg_reinstall(&uenv, NULL);
+        a->upd_prev_ver[0] = 0;
+        a->upd_can_rollback = 0;
+    }
+#endif
     set_off(1);
     a->turned_off = 1;
     snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
@@ -3278,7 +3288,7 @@ static VcfgUpdateEnv upd_make_env(const App *a)
     e.port           = (a && a->update_port > 0 && a->update_port <= 65535) ? a->update_port : VCFG_UPDATE_DEFAULT_PORT;
     e.base_path      = (a && a->update_path[0] == '/') ? a->update_path : VCFG_UPDATE_DEFAULT_PATH;
     e.launcher_build = (uint64_t)VCFG_BUILD_EPOCH;
-    e.pkg_version    = (a && a->version[0]) ? a->version : VCFG_VERSION;
+    e.pkg_version    = VCFG_VERSION;   // full string (App.version is a 16-byte UI copy: audit M3)
     e.pk_primary     = k_update_pk_primary;
     e.pk_next        = k_update_pk_next;
     return e;
@@ -3298,6 +3308,23 @@ static void upd_refresh_info(App *a)
         a->upd_prev_ver[0] = 0;
         a->upd_can_rollback = 0;
     }
+}
+
+// Hand-off for a once-a-day "VCFG update available - open the launcher" notice inside a game (plugin side not
+// built: classic/source). The plugin would GET <host>:<port><path>/manifest.json at most once a day, read "seq",
+// and show one notification when it is above `seq` here; it installs nothing. check=0: never_check / off / dev.
+#define UPD_NOTICE_FILE CFGDIR "/upd_notice.ini"
+static void upd_write_notice(App *a)
+{
+    VcfgUpdateEnv env = upd_make_env(a);
+    VcfgUpdInfo info;
+    if (!vcfg_update_get_info(&env, &info)) return;
+    char b[256];
+    int n = snprintf(b, sizeof(b), "seq=%llu\nhost=%s\nport=%d\npath=%s\ncheck=%d\n",
+                     (unsigned long long)info.installed_seq, env.host, env.port, env.base_path,
+                     (!is_off() && !a->update_never_check && g_dev_state != 1 &&
+                      vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) ? 1 : 0);
+    if (n > 0 && (size_t)n < sizeof(b)) write_all(UPD_NOTICE_FILE, b, (size_t)n);
 }
 
 typedef struct {
@@ -3430,7 +3457,7 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
     vlog("update check manual=%d rc=%d slot=%d host=%s port=%d net_line=%d errno=%d\n", manual, rc, key_slot,
          a->update_host, a->update_port, g_vcfg_upd_net_line, g_vcfg_upd_net_errno);
 
-    if (rc == VCFG_UPD_AVAILABLE) {
+    if (rc == VCFG_UPD_AVAILABLE || (rc == VCFG_UPD_AVAILABLE_ROLLED_BACK && manual)) {
         g_upd_have_manifest = 1;
         snprintf(a->upd_new_ver, sizeof(a->upd_new_ver), "%s", g_upd_manifest.version);
         a->upd_size_kb = (uint32_t)((vcfg_update_download_bytes(&g_upd_manifest) + 1023ull) / 1024ull);
@@ -3440,7 +3467,20 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ДОСТУПНО ОБНОВЛЕНИЕ: %s" : "UPDATE AVAILABLE: %s", g_upd_manifest.version);
         return;
     }
+    if (rc == VCFG_UPD_AVAILABLE_ROLLED_BACK) {
+        // startup: the user restored the previous version away from this build - say it once, no modal
+        g_upd_have_manifest = 0;
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "%s IS AVAILABLE AGAIN (YOU RESTORED THE PREVIOUS VERSION): TRIANGLE INSTALLS IT",
+                 g_upd_manifest.version);
+        addlog(a, a->upd_msg);
+        return;
+    }
     g_upd_have_manifest = 0;
+    if (!manual && rc == VCFG_UPD_NEEDS_NEW_PKG) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "A NEWER VCFG NEEDS A NEW LAUNCHER PKG: INSTALL IT BY HAND");
+        addlog(a, a->upd_msg);
+        return;
+    }
     if (!manual) return; // Startup check continues silently on up-to-date / timeout / unreachable.
     if (rc == VCFG_UPD_NO_UPDATE) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОБНОВЛЕНИЙ НЕТ" : "UP TO DATE");
@@ -3450,6 +3490,8 @@ static void do_update_check(App *a, Canvas *c, uint32_t *back, int manual)
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ПРОВЕРКА ПОДПИСИ НЕ НАСТРОЕНА" : "UPDATE SIGNATURE VERIFIER NOT CONFIGURED");
     } else if (rc == VCFG_UPD_ERR_BAD_SIG) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА ПОДПИСИ МАНИФЕСТА" : "UPDATE REJECTED: BAD SIGNATURE");
+    } else if (rc == VCFG_UPD_ERR_BAD_MANIFEST || rc == VCFG_UPD_ERR_TOO_LARGE) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "UPDATE REJECTED: BAD MANIFEST ON THE SERVER (%d)", rc);
     } else {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "СЕРВЕР ОБНОВЛЕНИЙ НЕДОСТУПЕН (%d)" : "UPDATE SERVER UNREACHABLE (%d)", rc);
     }
@@ -3481,6 +3523,7 @@ static void do_update_install(App *a, Canvas *c, uint32_t *back)
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
         upd_refresh_info(a);
         a->plugin_state = plugin_state();
+        upd_write_notice(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg),
                  ru ? "УСТАНОВЛЕНО %s (ПРЕДЫДУЩУЮ ВЕРСИЮ МОЖНО ВЕРНУТЬ НА 06 BETA)"
                     : "UPDATED TO %s (PREVIOUS VERSION CAN BE RESTORED ON 06 BETA)", g_upd_manifest.version);
@@ -3498,9 +3541,53 @@ static void do_update_install(App *a, Canvas *c, uint32_t *back)
     addlog(a, a->upd_msg);
 }
 
+// Safety net (launcher start): the live set came from an update, a verified backup exists, and a game that ran
+// the new version did not reach its first frame or left a strike of this version -> offer the rollback (modal).
+#define UPD_HEALTH_ACK CFGDIR "/upd_health_ack"
+static char g_upd_health_key[64];   // "<version> <CUSA>" of the offer on screen, written to UPD_HEALTH_ACK on CIRCLE
+static void upd_health_check(App *a)
+{
+    if (a->turned_off || g_dev_state == 1) return;
+    VcfgUpdateEnv env = upd_make_env(a);
+    VcfgUpdInfo info;
+    if (!vcfg_update_get_info(&env, &info) || !info.is_updated || !info.can_rollback) return;
+    const char *ids[256];
+    int n = 0;
+    for (int i = 0; i < a->ngames && n < 256; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
+    VcfgUpdHealth h;
+    if (!vcfg_update_health(CFGDIR, info.installed_ver, ids, n, &h)) return;
+    snprintf(g_upd_health_key, sizeof(g_upd_health_key), "%s %s", info.installed_ver, h.first_bad);
+    size_t an = 0;
+    unsigned char *ack = read_all(UPD_HEALTH_ACK, &an);
+    int asked = ack && an >= strlen(g_upd_health_key) && !memcmp(ack, g_upd_health_key, strlen(g_upd_health_key));
+    free(ack);
+    vlog("update health: version %s started %d, no frame %d, fg short %d, first bad %s, asked before %d\n",
+         info.installed_ver, h.started, h.no_frame, h.fg_short, h.first_bad, asked);
+    if (asked) return;
+    snprintf(a->upd_changelog_en, sizeof(a->upd_changelog_en), "%s (installed by update): %s %s.%s", info.installed_ver,
+             h.first_bad, h.no_frame ? "did not reach its first frame at the last start"
+                                     : "stopped frame generation before 600 good frames",
+             h.bad > 1 ? " Other games too." : "");
+    a->upd_prompt = 2;
+    addlog(a, "UPDATE MAY HAVE BROKEN A GAME: CROSS RESTORES THE PREVIOUS VERSION");
+}
+
+static void do_update_health_keep(App *a)
+{
+    write_all(UPD_HEALTH_ACK, g_upd_health_key, strlen(g_upd_health_key));
+    snprintf(a->upd_msg, sizeof(a->upd_msg), "KEPT %s. THE PREVIOUS VERSION STAYS ON 06 BETA (CIRCLE)", a->upd_cur_ver);
+    snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+    addlog(a, a->upd_msg);
+}
+
 static void do_update_rollback(App *a)
 {
     int ru = a->lang != 0;
+    if (is_off()) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg), "VCFG IS TURNED OFF: NOTHING TO RESTORE");
+        snprintf(a->status, sizeof(a->status), "%s", a->upd_msg);
+        return;
+    }
     VcfgUpdateEnv env = upd_make_env(a);
     char restored[32] = "";
     int rc = vcfg_update_rollback(&env, NULL, restored, sizeof(restored));
@@ -3510,11 +3597,15 @@ static void do_update_rollback(App *a)
         static const char *const clean_pfx[] = { "vcfg_ver_", "safe-", "adapt-" };
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
         a->plugin_state = plugin_state();
+        upd_write_notice(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg),
                  ru ? "ВОЗВРАЩЕНА ПРЕДЫДУЩАЯ ВЕРСИЯ: %s"
                     : "RESTORED PREVIOUS VERSION: %s", restored[0] ? restored : a->upd_cur_ver);
     } else if (rc == VCFG_UPD_ERR_NO_PREVIOUS) {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "НЕТ СОХРАНЕННОЙ ПРЕДЫДУЩЕЙ ВЕРСИИ" : "NO PREVIOUS VERSION AVAILABLE");
+    } else if (rc == VCFG_UPD_ERR_BACKUP_BAD) {
+        snprintf(a->upd_msg, sizeof(a->upd_msg),
+                 "PREVIOUS VERSION IS DAMAGED (HASH MISMATCH): NOT RESTORED. CROSS ON 04 PLUGIN INSTALLS THE PKG SET");
     } else {
         snprintf(a->upd_msg, sizeof(a->upd_msg), ru ? "ОШИБКА ВОССТАНОВЛЕНИЯ (%d)" : "RESTORE FAILED (%d)", rc);
     }
@@ -3642,6 +3733,8 @@ int main(void)
     } else if (!a->turned_off && !a->update_never_check && g_dev_state != 1) {
         do_update_check(a, &c, back, 0);
     }
+    if (!a->upd_prompt) upd_health_check(a);   // safety net after an update (offers the rollback, never silent)
+    upd_write_notice(a);
 #endif
     uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
     for (;;) {
@@ -3667,6 +3760,9 @@ int main(void)
             else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
             else if (act == ACT_PRO_TRY_TOGGLE) do_pro_try_toggle(a);
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+            else if (act == ACT_UPDATE_HEALTH_KEEP) do_update_health_keep(a);
+#endif
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
             else if (act == ACT_UPDATE_CHECK) do_update_check(a, &c, back, 1);
             else if (act == ACT_UPDATE_INSTALL) do_update_install(a, &c, back);

@@ -39,6 +39,7 @@ enum {
     VN_LADDER_LATE60,    // late canvas start after native_60fps + >= 8 s at 30 fps (a = step 1/2/3 started, 0 failed: s = reason;
                          // b = lite mode, or 10 for 10-bit in the pool)
     VN_NP_OFF,           // netpool: 127.0.0.1:9090 (GoldHEN BinLoader) refused the connect, no external pool this launch
+    VN_UPD,              // updnotice.h: the update server lists a newer build (s = its version; a hint, unsigned here)
     VN_KINDS
 };
 

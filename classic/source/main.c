@@ -934,6 +934,7 @@ static inline void late60_note_game_alloc(void)
 #define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
 
 #include "debug_hooks.h"
+#include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
 
 // Largest free direct-memory range for an alignment, for the logs: a refused allocation is a refused request (length,
 // alignment, type), not proof that no memory is left. OpenOrbis declares this call with by-value outputs, hence the cast.
@@ -5255,6 +5256,7 @@ static void *io_thread(void *arg)
             char nm[160];
             vn_fg_decide(fg_live_now());
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
+            un_io_tick(io_now);   // updnotice.h: at most one manifest GET per 24 h, after 3 min of play, this thread only
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
             if (!gv_search_locked()) {
                 prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread

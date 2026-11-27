@@ -26,6 +26,7 @@ typedef struct {
 typedef struct {
     char            channel[16];
     char            version[32];
+    uint64_t        seq;                 // publish sequence (unix time of the publish, strictly growing); required
     uint64_t        min_launcher_build;
     char            changelog_en[160];
     char            changelog_ru[160];
@@ -35,8 +36,11 @@ typedef struct {
 typedef struct {
     char installed_ver[32]; // active plugin version (self-updated set or pkg_version)
     char prev_ver[32];      // previous plugin version (non-empty when a complete .old set exists)
-    int  can_rollback;      // 1 if all 3 .old files exist and have valid FSELF headers
+    int  can_rollback;      // 1 if all 3 .old files match the hashes in vcfg_plugins.ver.old (same launcher build)
     int  is_updated;        // 1 if live plugins are a self-updated set for env->launcher_build
+    uint64_t installed_seq; // seq of the live set: from vcfg_plugins.ver, or the PKG's VCFG_BUILD_EPOCH for a PKG set
+    uint64_t prev_seq;      // seq of the .old set (0 = unknown)
+    uint64_t skip_seq;      // manual rollback away from this seq: a manifest with seq <= skip_seq is not pushed at startup
 } VcfgUpdInfo;
 
 typedef enum {
@@ -45,6 +49,7 @@ typedef enum {
     VCFG_UPD_AVAILABLE = 2,
     VCFG_UPD_NEEDS_NEW_PKG = 3,
     VCFG_UPD_DEV_ACTIVE = 4,
+    VCFG_UPD_AVAILABLE_ROLLED_BACK = 5,  // newer than installed, but the user rolled back from it: offer on 06 BETA only
     VCFG_UPD_ERR_NET = -1,
     VCFG_UPD_ERR_HTTP = -2,
     VCFG_UPD_ERR_TRUNCATED = -3,
@@ -58,7 +63,8 @@ typedef enum {
     VCFG_UPD_ERR_DISK_FULL = -11,
     VCFG_UPD_ERR_FS = -12,
     VCFG_UPD_ERR_NO_PREVIOUS = -13,
-    VCFG_UPD_ERR_FAULT_ABORT = -14
+    VCFG_UPD_ERR_FAULT_ABORT = -14,
+    VCFG_UPD_ERR_BACKUP_BAD = -15        // .old does not match its recorded hashes: rollback refused, nothing changed
 } VcfgUpdStatus;
 
 typedef enum {
@@ -121,16 +127,19 @@ int vcfg_update_get_info(const VcfgUpdateEnv *env, VcfgUpdInfo *out);
 // Returns 1 if live plugins are a valid self-updated set for env->launcher_build.
 int vcfg_update_active_set_ok(const VcfgUpdateEnv *env);
 
-// Startup recovery for an interrupted switch or rollback:
-//   - If all 3 live files exist: finalizes any pending version tag rename and cleans orphan .new files.
-//   - If any live file is missing: completes the switch when all 3 verified .new files exist,
-//     otherwise restores the .old files back (or requests PKG reinstall if unrecoverable).
+// Startup recovery for an interrupted switch or rollback. The three plugins switch as a SET: every
+// candidate set is one hash record (vcfg_plugins.ver.new = target, .ver = current, .ver.old = backup);
+// a set is used only when all 3 files matching ITS hashes are found (live / .new / .old), so the
+// result is always one version (target first, then current, then backup), never a mix.
+// A .old set is kept only while it matches .ver.old; otherwise it is dropped.
 int vcfg_update_recover(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                         char *msg_out, size_t msg_cap);
 
 // Fetch manifest.json + manifest.sig over plain HTTP (5 s total time budget), verify Ed25519
-// signature before parsing, validate schema/channel/min_launcher_build, and skip if manifest
-// version equals the currently installed plugin version. Does NOT modify plugins on disk.
+// signature before parsing, validate schema/channel/min_launcher_build. An update only moves FORWARD:
+// NO_UPDATE when the manifest version equals the installed one or manifest.seq <= installed_seq
+// (stale file on the server, older build, replay); AVAILABLE_ROLLED_BACK when seq <= skip_seq.
+// Does NOT modify plugins on disk.
 int vcfg_update_check_remote(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                              int dev_active, VcfgUpdManifest *out_manifest,
                              int *out_key_slot);
@@ -143,12 +152,29 @@ int vcfg_update_apply(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                       const VcfgUpdManifest *m);
 
 // Manual rollback: restore the complete .old set back to live using the same interrupted-switch
-// discipline. Returns VCFG_UPD_OK on success, VCFG_UPD_ERR_NO_PREVIOUS if no complete .old set.
+// discipline. Every .old file is checked against the hashes in vcfg_plugins.ver.old first
+// (VCFG_UPD_ERR_BACKUP_BAD, nothing changed, when one does not match). Returns VCFG_UPD_OK on
+// success, VCFG_UPD_ERR_NO_PREVIOUS if no .old set exists. The restored set remembers the seq it
+// was rolled back from (skip_seq) so that build is offered, not pushed, at the next start.
 int vcfg_update_rollback(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops,
                          char *restored_ver_out, size_t ver_cap);
 
 // Clear .new / .old / version tags when reinstalling plugins from the PKG.
 int vcfg_update_on_pkg_reinstall(const VcfgUpdateEnv *env, const VcfgUpdateOps *ops);
+
+// Safety net (launcher start, after an update): which installed titles started with `version` (boot-<CUSA>.txt
+// in log_dir) and did not reach their first frame (no_frame), or reached it but left a late60 / pro_try strike
+// of this version (fg_short: frame generation stopped before 600 good frames). Returns 1 when any title is bad.
+// Read only; the launcher OFFERS the rollback, it never rolls back by itself.
+typedef struct {
+    int  started;        // titles whose last start ran `version`
+    int  no_frame;       // ... of them: the start never showed a frame
+    int  fg_short;       // ... of them: a strike of this version is on the disk
+    int  bad;            // no_frame + fg_short
+    char first_bad[16];  // first bad CUSA id
+} VcfgUpdHealth;
+int vcfg_update_health(const char *log_dir, const char *version, const char *const *titles, int ntitles,
+                       VcfgUpdHealth *out);
 
 // Incremental HTTP/1.1 response parser used by vcfg_update_http_get_builtin()
 // (exposed so host tests and ASan/UBSan fuzzers exercise the exact production parser).
