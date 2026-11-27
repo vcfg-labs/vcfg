@@ -180,7 +180,9 @@ void gv_cam_mv_confirm(int on);
 // ZCAM harvest (zs8 samples n x {u, v, rho, w} on a gw-wide grid of 'cell' px), only where main.c sets CV_CAMCAP
 void gv_camcap_load(void);
 int  gv_camcap_on(void);
-int  gv_camvec_allowed(void);   // CAMPROD R9: camcap, or camvec on the normal path (dev)
+int  gv_camvec_allowed(void);
+#define GV_CAMVEC_BLOCK_BYTES 0x20000u   // R11: CAM1 + CAM3 + the camvec shaders (c236tier.h CV_C236_CVB_*)
+void *gv_camvec_block(void);              // NULL: not mapped (camvec stays off)   // CAMPROD R9: camcap, or camvec on the normal path (dev)
 void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell);
 // camraw (dev switch /data/bb_probe/camraw, camraw.h): load after gv_camcap_load; the canvas pairs its seq with the
 // game frame (gv_camraw_seq at the build) and hands the harvested tier data over (gv_camraw_harvest), CV_CAMCAP only
@@ -188,6 +190,8 @@ void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float ce
 // gv_frame_end) as the cv8 table H (row-major, jitter removed, the depth target's z mapped); 0 = no valid pair
 int  gv_camvec_pair(uint32_t seq, int zrev, float h[16]);   // 0 none, 1 CAMPROD vote only (R10), 2 consume
 uint32_t gv_camtrust_gen(void);
+uint32_t gv_camvec_pair_gen(void);
+void gv_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote);   // R11: camcb.c cam_cv_route   // R11: the candidate generation of the last pair (read at its capture)
 void gv_camtrust_harvest(uint32_t gen, const volatile float *cam1, const volatile float *fc, const volatile uint8_t *l2);
 void gv_camraw_load(void);
 int  gv_camraw_on(void);

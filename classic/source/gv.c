@@ -629,7 +629,7 @@ static int g_camcap = 0;
 static int g_camcap_r2 = 0;   // camcap R4: token r2 in the camcap file = the round-2 behaviour (549965a) for A/B
 // CAMPROD R9 (dev build, camcap.h): /data/bb_probe/camvec present at load WITHOUT camcap and without cam_mv: the trusted
 // (30/30) camera is followed on the normal path for camvec (gv_frame_end / the 2.36 tier's build), never read by the
-// canvas, dropped by the self-check watchdog; it runs only while the title is in the no-vector state (gvcam_novec)
+// canvas, dropped by the self-check watchdog; it runs only while the title is in the no-vector state (gvcam_no_vectors)
 static int g_camrun = 0;
 // CAMLIVE: cam_mv reads the scanner's depth target itself (xcam8); without depth_fg / mv_fg the target is armed for
 // cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
@@ -1606,17 +1606,17 @@ static void evp_flip(void);
 static int evp_hold_lock(void);
 static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
-// CAMPROD R9b: the capture's (gvcam.h) and the follow's (camfollow.h) blocks. FlexibleMemory first whenever it keeps the
-// margin (gvp_map: free >= need + 16 MB, today's rule); below it, on the normal no-vector path only (not camcap, the
-// title has no game vectors), DirectMemory through main.c alloc_gv_dm_only (type 0 WB_ONION, CPU rw + GPU rw: the
-// probe's DMA_DATA copies and EOP labels land in the cpu block, its colour / depth grids in the gpu block; the margin
-// is alloc_gv_dm's 256 MB in 2 MB blocks). DirectMemory blocks stay mapped for the session (the plugin releases none of
-// its gv DirectMemory): an 'unmap' keeps them for the next map of the same size. Neither: NULL, the old log line, the
-// camera stays off (GCAM.off / camfol_die), no crash. gvp_map / sceKernelMunmap are routed here for gvcam.h and
-// camfollow.h only (#undef after them).
+// CAMPROD R9b / R11: the capture's (gvcam.h) and the follow's (camfollow.h) blocks. FlexibleMemory first whenever it keeps
+// the margin (gvp_map: free >= need + 16 MB, today's rule); below it, ONLY on the CAMPROD path (dev build, the camvec file
+// at load, the no-vector state), a DirectMemory block of the same size that camprod_load PREALLOCATED at plugin load on
+// the loading thread (main.c alloc_gv_dm_only: type 0 WB_ONION, CPU rw + GPU rw, alloc_gv_dm's 256 MB margin): no
+// allocation mid-game, so the allocation hooks' own-request counter (g_own_alloc) is never touched from the IO thread
+// (R11 review 6). The blocks stay mapped for the session: an 'unmap' keeps them for the next map of the same size.
+// Neither: NULL, the old log line, the camera stays off (GCAM.off / camfol_die), no crash. Every other build / title:
+// exactly gvp_map. gvp_map / sceKernelMunmap are routed here for gvcam.h and camfollow.h only (#undef after them).
 static void *(*g_gv_dm_only)(size_t, size_t, int) = NULL;
 void gv_set_dm_only(void *(*dm)(size_t, size_t, int)) { g_gv_dm_only = dm; }
-static int gvcam_novec(void);
+static int gvcam_no_vectors(void);
 #define GVDM_N 4
 static struct { void *p; size_t sz; int busy; } g_gvdm[GVDM_N];
 static uint32_t g_gvdm_maps = 0, g_gvdm_refused = 0;
@@ -1629,24 +1629,16 @@ static void *gvcam_map_block(size_t sz, size_t margin, const char *what)
 {
     size_t fa = 0;
     int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0;
-    int pick = cam_mem_pick(fq, fa, sz, margin, !g_camcap && g_gv_dm_only && gvcam_novec());
+    int pick = cam_mem_pick(fq, fa, sz, margin, g_camrun && gvcam_no_vectors());   // R11: CAMPROD only
     if (pick != CAM_MEM_DIRECT) return gvp_map(sz, margin, what);   // today's path (and its refusal line)
     void *p = NULL;
     for (int i = 0; i < GVDM_N && !p; i++)   // a block of this size kept from an earlier 'unmap'
         if (g_gvdm[i].p && !g_gvdm[i].busy && g_gvdm[i].sz == sz) { g_gvdm[i].busy = 1; p = g_gvdm[i].p; memset(p, 0, sz); }
-    int fresh = 0;
-    if (!p) {
-        int slot = -1;
-        for (int i = 0; i < GVDM_N && slot < 0; i++) if (!g_gvdm[i].p) slot = i;
-        if (slot >= 0) p = g_gv_dm_only(sz, 0x10000u, 0 /*WB_ONION*/);
-        if (p) { g_gvdm[slot].p = p; g_gvdm[slot].sz = sz; g_gvdm[slot].busy = 1; g_gvdm_maps++; fresh = 1; }
-    }
     if (!p) g_gvdm_refused++;
     char t[240];
     snprintf(t, sizeof(t), "PAIRS %s: FlexibleMemory free 0x%zx < 0x%zx + 0x%zx kept for the game: %s", what, fa, sz, margin,
-             p ? (fresh ? "DirectMemory WB_ONION instead (no-vector path, >= 256 MB DirectMemory kept free)"
-                        : "DirectMemory WB_ONION block reused (no-vector path)")
-               : "DirectMemory refused too (needs >= 256 MB free in 2 MB blocks): not mapped");
+             p ? "DirectMemory WB_ONION instead (a block preallocated at load, CAMPROD path, >= 256 MB kept free)"
+               : "no preallocated DirectMemory block of this size (camprod_load, >= 256 MB kept free): not mapped");
     gvp_say(t);
     return p;
 }
@@ -1663,18 +1655,22 @@ static int gvcam_unmap_block(void *p, size_t sz)
 // CAMPROD R9: the no-vector state of the production path - no vector search for this title (not listed in mv_fg /
 // gv_scan / gv_wide), or its search gave up (this session: g_mv_done; earlier sessions: gvcache vfails >= GVC_FAIL_MAX,
 // g_mvw_gaveup). A title with game vectors never is in it before its search ends, so nothing below changes for it.
-static int gvcam_novec(void)
+static int gvcam_no_vectors(void)
 {
-    return !g_mvfg || __atomic_load_n(&g_mvw_gaveup, __ATOMIC_RELAXED) || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);
+    // R11 (review 5): a give-up with a retry pending (gv.c mvw_all_banned_retry_tick, 60 s of motion) is not the end yet
+    return !g_mvfg || (__atomic_load_n(&g_mvw_gaveup, __ATOMIC_RELAXED) && !g_mvw_retry_pend) ||
+           __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);
 }
-// CAMPROD R9: camcap's gvcam rules (R4 strict watch, R5 stuck-probe retry) on the normal path of a no-vector title;
-// under camcap exactly as before (token r2 = the old rules)
-#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : gvcam_novec())
+// CAMPROD R9 / R11: camcap's gvcam rules (R4 strict watch, R5 stuck-probe retry, R2 / R3 zfix) for camcap and for the
+// CAMPROD path only (dev build + the camvec file, the no-vector state). R11 (review 3 / 4): no longer every no-vector
+// title of every build - a build without the dev flags runs 5832004's gvcam.
+#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && gvcam_no_vectors()))
+#define GVCAM_ZFIX_ON() (g_camcap || (g_camrun && gvcam_no_vectors()))
 // the follow runs for cam_mv (the canvas reads it) or for CAMPROD (camvec only, no-vector state)
-#define CF_RUN() (g_cammv || (g_camrun && gvcam_novec()))
+#define CF_RUN() (g_cammv || (g_camrun && gvcam_no_vectors()))
 // the follow's copy rules (R5 CS flag / prefer_gpu, R6b memory type) only for a follow guarded by the self-check:
 // camcap, or CAMPROD (its watchdog); cam_mv's follow (the canvas reads it, no watchdog) keeps the old rules
-#define CF_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && !g_cammv && gvcam_novec()))
+#define CF_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && !g_cammv && gvcam_no_vectors()))
 #define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))   // camcap: 2 MB like the pairs control block
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 // camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
@@ -1700,7 +1696,10 @@ static uint32_t camcap_walk_budget(void);
     ((stage) == CAM_STAGE_CS || (((flags) & PM4_CAMF_CS) && !((flags) & (PM4_CAMF_VS | PM4_CAMF_PS)))) : \
     (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer)))
 #define CF_CPU_NEED (CF_RULES() ? PROT_CPU_READ : (PROT_CPU_READ | MEM_WB_ONION))
-#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (GVCAM_RULES() && camcap_stuck_retry((st0), (st1), (d0), (d1)))
+// R11 (review 3): the retry only while every probe block is memory that is never unmapped (a preallocated DirectMemory
+// block or the netpool tail): a late write of the stuck fragment then lands in our own kept memory
+static int gvcam_mem_kept(void);
+#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (GVCAM_RULES() && gvcam_mem_kept() && camcap_stuck_retry((st0), (st1), (d0), (d1)))
 #define GVCAM_OFFSET_EVAL(bank, ci, gw, gh, zrev_t, eff_zrev, ev) \
     do { if (g_camcap && !g_camcap_r2) camcap_offset_eval((bank), (ci), (gw), (gh), (zrev_t), (eff_zrev), (ev)); } while (0)
 static int camcap_stuck_retry(int st0, int st1, int d0, int d1);

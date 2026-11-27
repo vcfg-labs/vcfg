@@ -59,16 +59,19 @@ def part_a():
         removed = [l for l in a if l not in set(b)]
         assert len(removed) <= 12, (var, removed)
     ct = (SRC / 'c236tier.h').read_text(encoding='utf-8')
-    for s in ('make_v(tb + 168, wk + CV_C236_CAM3', 'make_v(tb + 172, wk + CV_C236_CAM1', 'make_v(tb + 180,',
+    for s in ('make_v(tb + 168, cvb + CV_C236_CVB_CAM3', 'make_v(tb + 172, cvb + CV_C236_CVB_CAM1', 'make_v(tb + 180,',   # R11: own block
               'cv_c236_cv_page + CV_C236_CVT_OFF', 'C236_DISPATCH(15u, 12u)'):
         assert s in ct, s
     assert 'CV_C236_CVS_OFF 0xFA0u' in ct and 'CV_C236_CVT_OFF 0xF00u' in ct
     # R8 flag modes: 1 = RW me3 (me3r) + me1c, 5 = me3c (round 7) + me1c, 2 = me1c, 3 = me3r; me3r code in the A3 tail
-    for s in ("*q == '5' ? 5u", 'cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : 2u;',
-              'if (cv_c236_cv_pend & 4u) { C236_SET_ABS(wk + CV_C236_ME3C_AT, ME3C_RSRC1, ME3C_RSRC2);',
-              'else if (cv_c236_cv_pend & 1u) { C236_SET_ABS(wk + CV_C236_ME3R_AT, ME3R_RSRC1, ME3R_RSRC2);',
-              'memcpy(w + CV_C236_ME3R_AT, me3r_code, ME3R_NWORDS * 4u);',
-              '_Static_assert(CV_C236_ME3R_AT + ME3R_NWORDS * 4u <= CV_C236_A3 + CV_C236_A3_BYTES'):
+    # R11: the mode -> shader bits moved to camcb.c cam_cv_route (gv_cv_route); the code in gv_camvec_block
+    cb = (SRC / 'camcb.c').read_text(encoding='utf-8')
+    assert '*pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : cvm == 2u ? 2u : 0u;' in cb
+    for s in ("*q == '5' ? 5u", 'gv_cv_route(cvpr, cvm, &pend, &vote);',
+              'if (cv_c236_cv_pend & 4u) { C236_SET_ABS((uint64_t)(uintptr_t)cv_c236_cvb + CV_C236_CVB_ME3C, ME3C_RSRC1, ME3C_RSRC2);',
+              'else if (cv_c236_cv_pend & 1u) { C236_SET_ABS((uint64_t)(uintptr_t)cv_c236_cvb + CV_C236_CVB_ME3R, ME3R_RSRC1, ME3R_RSRC2);',
+              'memcpy(cv_c236_cvb + CV_C236_CVB_ME3R, me3r_code, ME3R_NWORDS * 4u);',
+              '_Static_assert(CV_C236_CVB_ME3R + ME3R_NWORDS * 4u <= GV_CAMVEC_BLOCK_BYTES'):
         assert s in ct, s
     mc =(SRC / 'main.c').read_text(encoding='utf-8')
     assert 'g_gpu + SLOT0 + slot * SLOT_SZ + 0xE00' in mc, 'the flip tail of the slot page (the R7 collision)'

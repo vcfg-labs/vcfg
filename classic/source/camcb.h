@@ -336,13 +336,27 @@ int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin
 // why (R10b): the reason of a NONE vote: too few blocks, F beyond the reach, ambiguous (between tol and 2 tol, or a
 // translation explains F about as well), no input
 enum { CAM_PV_WHY_NONE = 0, CAM_PV_WHY_BLOCKS = 1, CAM_PV_WHY_REACH = 2, CAM_PV_WHY_AMBIG = 3, CAM_PV_WHY_INPUT = 4 };
-typedef struct { int vote, why; uint32_t n; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag; } cam_pv_t;
+typedef struct { int vote, why; uint32_t n; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag, tx, ty; } cam_pv_t;
 int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t *o);
 #define CAM_TS_K 5u
 #define CAM_TS_M 4u
 enum { CAM_TS_SEARCH = 0, CAM_TS_TRUSTED = 1, CAM_TS_DROPPED = 2 };
 enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_EV_DROPPED = 3 };
-typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; } cam_ts_t;
-int cam_ts_vote(cam_ts_t *ts, int vote);
+// R11 (review 7): the K passes must include a change of motion: the median F (tx, ty) of a pass differs from the run's
+// first pass by >= max(CAM_TS_DMOT_MIN, CAM_TS_DMOT_REL x |first|) - a matrix one frame late / early matches F on a steady
+// pan and fails as soon as the motion changes. Until then the run goes on past K.
+#define CAM_TS_DMOT_MIN 4.0f
+#define CAM_TS_DMOT_REL 0.2f
+// R11 (review 1): after trust every CAM_TS_WITNESS-th pair is a witness frame: cv8 runs for the vote only (me3 / me1
+// without the camera, so F is the tier's own evidence) and the vote feeds the watchdog; the other frames consume
+#define CAM_TS_WITNESS 8u
+typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; float t0x, t0y, dmot; } cam_ts_t;
+int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty);
+// the kind of the pair the follow gives a tier frame: 0 none (dropped), 1 the vote only (searching, or a witness frame),
+// 2 consumed by me3r / me1c; *n counts the trusted pairs (the witness cadence)
+int cam_ts_frame_kind(int state, uint32_t *n);
+// c236tier.h: the frame's route from that kind and the camvec mode: *pend = the me3 / me1 shader bits (0 = me3 / me1 as
+// without camvec), *vote = 1 when the harvest must hand CAM1 + F + L2 to the vote
+void cam_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote);
 #define CAM_SAME_BUF_SPAN 0x4000ull
 int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t base_b, uint32_t off_b, uint8_t lay_b);

@@ -44,6 +44,9 @@ static int gvdm_kind_n(const void *a, const void *b) { return GVCAM_MEM_KIND(a)[
 #define GVCAM_ZNEAR_SCENE() 1
 #endif
 // camcap R5 (gv.c): a probe fragment that did not retire: diagnose + retry (default: stop for the session)
+#ifndef GVCAM_ZFIX_ON
+#define GVCAM_ZFIX_ON() 0   // gv.c: camcap / CAMPROD (R11: not in other builds / titles)
+#endif
 #ifndef GVCAM_STUCK_RETRY
 #define GVCAM_STUCK_RETRY(st0, st1, d0, d1) 0
 #endif
@@ -1299,7 +1302,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
         c->last_fx = (float)curr_vp.fx;
         c->last_near = (float)cam_vp_near(&curr_vp);
         c->last_eval = GCAM.evals;
-        if ((curr_vp.zmode == CAM_Z_STD) == (z_rev != 0)) {
+        if (GVCAM_ZFIX_ON() && (curr_vp.zmode == CAM_Z_STD) == (z_rev != 0)) {   // R11: dev paths only
             int nk = -1;
             for (int k = 0; k < GCAM.ncand; k++) {
                 const gvcam_cand_t *o = &GCAM.cand[k];

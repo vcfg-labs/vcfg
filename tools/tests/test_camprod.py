@@ -8,7 +8,7 @@
       - a frozen matrix (the buffer stopped updating) while the game camera moves: dropped within CAM_WD_FAIL checks;
       - a still camera for 300 checks (right or frozen matrix): never trips (still checks do not vote).
  B. Wiring (read in the sources): camcap's camera rules apply on the normal path only in the no-vector state
-    (gvcam_novec: not searched for vectors, or the search gave up), so a title with game vectors keeps the old rules
+    (gvcam_no_vectors: not searched for vectors, or the search gave up), so a title with game vectors keeps the old rules
     until its search ends; the follow's copy rules only with the self-check (camcap / CAMPROD), cam_mv keeps its own; the follow for camvec runs only with the camvec file at load, without camcap and cam_mv,
     trusted (30/30) only, never read by the canvas; the production LOCK rule is untouched (no LOCK vote from CAMPROD);
     the watchdog kills the follow (camfol_die) so camvec gets no pairs; the self-check gets the pair also when the canvas
@@ -17,6 +17,9 @@
     candidate, then the watchdog), candidates by buffer + offset (cam_same_buffer), the pixel vote (cam_vote_pair) on
     synthetic fields, and the wiring (vote-only cv8 frames, the harvest mailbox, LOCK). The camraw proof itself:
     camcap/r10/camvote_offline.py + parity.py (C == Python on 9 real pairs).
+ E. R11 integration: the frame kind + the route of c236tier.h + the state machine over a session (a camera that goes
+    wrong after trust is dropped through the witness frames), and the A3 map (no overlap within a mode, from the table
+    the code's asserts use; ORDSEL's offsets from gd8 / rs8; CAMVEC outside the tier's work).
  C. R9b memory (the real gv.c gvcam_map_block / gvcam_unmap_block on stubs): enough FlexibleMemory -> FlexibleMemory as
     today; below need + 16 MB on the no-vector path -> DirectMemory (main.c alloc_gv_dm_only: its 256 MB margin, no
     FlexibleMemory fallback), kept mapped and reused; refused -> NULL and 'not mapped' (the camera stays off); a title
@@ -31,6 +34,7 @@ import test_cammv as T    # noqa: E402
 import test_camcap as C   # noqa: E402  (the camera construction and the ZCAM-like samples of its part B)
 
 SRC = T.SRC
+ROOT = T.ROOT
 
 A_MAIN = r"""
 static int wd_run(cam_wd_t *wd, const proj_t *pr, const pose_t *game0, const pose_t *game1, const pose_t *fol0,
@@ -128,16 +132,20 @@ def part_b():
     ct = (SRC / 'c236tier.h').read_text(encoding='utf-8')
     gc = (SRC / 'gvcam.h').read_text(encoding='utf-8')
     # the no-vector state and the rules
-    nv = gv[gv.index('static int gvcam_novec(void)\n{'):]
+    nv = gv[gv.index('static int gvcam_no_vectors(void)\n{'):]
     nv = nv[:nv.index('\n}\n')]
-    assert 'return !g_mvfg || __atomic_load_n(&g_mvw_gaveup, __ATOMIC_RELAXED) || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);' in nv
-    assert '#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : gvcam_novec())' in gv
+    # R11 (review 5): the retry window after a give-up is not the no-vector state
+    assert 'return !g_mvfg || (__atomic_load_n(&g_mvw_gaveup, __ATOMIC_RELAXED) && !g_mvw_retry_pend) ||' in nv
+    # R11 (review 3 / 4): the gvcam rules and the zfix only for camcap and CAMPROD (a public build runs 5832004's gvcam)
+    assert '#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && gvcam_no_vectors()))' in gv
+    assert '#define GVCAM_ZFIX_ON() (g_camcap || (g_camrun && gvcam_no_vectors()))' in gv
+    assert '#define GVCAM_ZFIX_ON() 0' in gc and 'if (GVCAM_ZFIX_ON() && (curr_vp.zmode == CAM_Z_STD) == (z_rev != 0))' in gc
     for m in ('#define CF_CPU_NEED (CF_RULES() ? PROT_CPU_READ : (PROT_CPU_READ | MEM_WB_ONION))',
-              '#define CF_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && !g_cammv && gvcam_novec()))',
+              '#define CF_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && !g_cammv && gvcam_no_vectors()))',
               '#define CF_GPU_ONLY(flags, stage, prefer) (CF_RULES() ? \\',
-              '#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (GVCAM_RULES() && camcap_stuck_retry((st0), (st1), (d0), (d1)))',
+              '#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (GVCAM_RULES() && gvcam_mem_kept() && camcap_stuck_retry((st0), (st1), (d0), (d1)))',
               '#define GVCAM_STRICT_WATCH() (GVCAM_RULES())',
-              '#define CF_RUN() (g_cammv || (g_camrun && gvcam_novec()))'):
+              '#define CF_RUN() (g_cammv || (g_camrun && gvcam_no_vectors()))'):
         assert m in gv, m
     # the old branch of every rule is the default of gvcam.h / camfollow.h (a title with vectors keeps it)
     assert '(((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer)))' in gv
@@ -180,9 +188,9 @@ C_MAIN = r"""
 #include <stdio.h>
 #include <string.h>
 #include "camcb.c"
-static size_t fake_flex = 0; static int fake_fq = 0, novec = 1, g_camcap = 0, dm_left = 2, flex_maps = 0, munmaps = 0;
+static size_t fake_flex = 0; static int fake_fq = 0, novec = 1, g_camcap = 0, g_camrun = 1, flex_maps = 0, munmaps = 0;
 static char lastsay[256];
-static uint8_t arena[8][0x20000];
+static uint8_t arena[8][0xc0000];
 static int na = 0;
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = fake_flex; return fake_fq ? 0 : -1; }
 static void gvp_say(const char *s) { strncpy(lastsay, s, 255); }
@@ -192,8 +200,7 @@ static void *gvp_map(size_t sz, size_t margin, const char *what)
     flex_maps++; return arena[na++];
 }
 static int sceKernelMunmap(void *p, size_t sz) { (void)p; (void)sz; munmaps++; return 0; }
-static void *dm_only(size_t sz, size_t align, int type) { (void)sz; (void)align; ASSERT(type == 0); if (dm_left <= 0) return NULL; dm_left--; return arena[na++]; }
-static int gvcam_novec(void) { return novec; }
+static int gvcam_no_vectors(void) { return novec; }
 @FNS@
 int main(void)
 {
@@ -204,32 +211,32 @@ int main(void)
     ASSERT(cam_mem_pick(1, CPU + M16 - 1, CPU, M16, 0) == CAM_MEM_OFF);
     ASSERT(cam_mem_pick(0, 1u << 30, CPU, M16, 0) == CAM_MEM_OFF && cam_mem_pick(0, 1u << 30, CPU, M16, 1) == CAM_MEM_DIRECT);
     ASSERT(cam_mem_pick(1, 100, CPU, M16, 1) == CAM_MEM_DIRECT);   /* free < need: no unsigned wrap */
-    /* the real gvcam_map_block / gvcam_unmap_block (gv.c) */
-    g_gv_dm_only = dm_only;
+    /* the real gvcam_map_block / gvcam_unmap_block (gv.c); R11: DirectMemory only from blocks camprod_load preallocated */
+    g_gvdm[0].p = arena[6]; g_gvdm[0].sz = CPU; g_gvdm[1].p = arena[7]; g_gvdm[1].sz = 0x10000;
     fake_fq = 1; fake_flex = 0x3600000;                     /* CUSA08519 at frame 120: enough FlexibleMemory */
     void *a = gvcam_map_block(CPU, M16, "cam_cb cpu");
     ASSERT(a && flex_maps == 1 && !gvdm_is(a));
     ASSERT(gvcam_unmap_block(a, CPU) == 0 && munmaps == 1);  /* FlexibleMemory: unmapped as before */
     fake_flex = 0xb00000;                                    /* 11 MB in gameplay (console 035439) */
     void *b = gvcam_map_block(CPU, M16, "cam_cb cpu");
-    ASSERT(b && gvdm_is(b) && strstr(lastsay, "DirectMemory WB_ONION instead") && strstr(lastsay, "free 0xb00000"));
+    ASSERT(b == arena[6] && gvdm_is(b) && strstr(lastsay, "DirectMemory WB_ONION instead") && strstr(lastsay, "free 0xb00000"));
     ASSERT(gvcam_unmap_block(b, CPU) == 0 && munmaps == 1);  /* DirectMemory: kept mapped, not unmapped */
-    void *b2 = gvcam_map_block(CPU, M16, "cam_cb cpu");
-    ASSERT(b2 == b && strstr(lastsay, "reused") && dm_left == 1);   /* the kept block, no second allocation */
+    ASSERT(gvcam_map_block(CPU, M16, "cam_cb cpu") == b);    /* the kept block again, no allocation */
+    ASSERT(!gvcam_map_block(CPU, M16, "cam_cb cpu") && strstr(lastsay, "no preallocated"));   /* busy: no second one */
     void *c = gvcam_map_block(0x10000, M16, "cam_mv follow");
-    ASSERT(c && gvdm_is(c) && dm_left == 0);
-    void *d = gvcam_map_block(0x50000, M16, "cam_cb gpu");    /* DirectMemory refused too (its 256 MB margin) */
-    ASSERT(!d && strstr(lastsay, "refused too") && strstr(lastsay, "not mapped"));
+    ASSERT(c == arena[7] && gvdm_is(c));
+    void *d = gvcam_map_block(0x50000, M16, "cam_cb gpu");    /* no block of that size: NULL + 'not mapped' */
+    ASSERT(!d && strstr(lastsay, "not mapped"));
     novec = 0;                                               /* a title WITH vectors: exactly today's refusal */
     void *e = gvcam_map_block(CPU, M16, "cam_cb cpu");
     ASSERT(!e && strstr(lastsay, "PAIRS cam_cb cpu: ... not mapped") && !strstr(lastsay, "DirectMemory"));
-    novec = 1; g_camcap = 1;                                 /* camcap keeps its own rule */
+    novec = 1; g_camrun = 0;                                 /* R11: not CAMPROD (public build, camcap): today's refusal */
     ASSERT(!gvcam_map_block(CPU, M16, "cam_cb cpu") && !strstr(lastsay, "DirectMemory"));
-    g_camcap = 0; g_gv_dm_only = NULL;                       /* no helper (host / scan-only): off */
-    ASSERT(!gvcam_map_block(CPU, M16, "cam_cb cpu"));
-    printf("C memory: enough FlexibleMemory -> FlexibleMemory (unmapped as before); 11 MB free on the no-vector path -> "
-           "DirectMemory WB_ONION, kept and reused after an unmap; DirectMemory refused -> NULL + 'not mapped'; a title with "
-           "vectors / camcap / no helper -> today's refusal\n");
+    g_camcap = 1;
+    ASSERT(!gvcam_map_block(CPU, M16, "cam_cb cpu") && !strstr(lastsay, "DirectMemory"));
+    printf("C memory: enough FlexibleMemory -> FlexibleMemory (unmapped as before); 11 MB free on the CAMPROD path -> a "
+           "preallocated DirectMemory block, kept and reused; none left -> NULL + 'not mapped'; a title with vectors, "
+           "camcap or any build without CAMPROD -> today's refusal\n");
     return 0;
 }
 """
@@ -240,10 +247,11 @@ def part_c():
     gv = (SRC / 'gv.c').read_text(encoding='utf-8')
     i = gv.index('static void *(*g_gv_dm_only)(size_t, size_t, int) = NULL;')
     j = gv.index('#define gvp_map(sz, margin, what) gvcam_map_block((sz), (margin), (what))')
-    fns = gv[i:j].replace('static int gvcam_novec(void);\n', '')
+    fns = gv[i:j].replace('static int gvcam_no_vectors(void);\n', '')
     out = T.run_c('camprod_c', T.PRE + C_MAIN.replace('@FNS@', fns))
     print(out, end='')
-    assert TM.cut(gv, 'static void *gvcam_map_block(').count('gvp_map(sz, margin, what)') == 1
+    mb = TM.cut(gv, 'static void *gvcam_map_block(')
+    assert mb.count('gvp_map(sz, margin, what)') == 1 and 'g_gv_dm_only(' not in mb, 'R11: no allocation mid-game'
     gc = (SRC / 'gvcam.h').read_text(encoding='utf-8')
     assert 'gvp_map(g_gcm_sz, GVCAM_MAP_MARGIN(), "cam_cb cpu")' in gc and 'gvp_map(g_gcg_sz, GVCAM_MAP_MARGIN(), "cam_cb gpu")' in gc
     k = gv.index('#include "gvcam.h"')
@@ -252,20 +260,27 @@ def part_c():
     dm = TM.cut(mc, 'static void *alloc_gv_dm_only(')
     assert 'dm_avail(0x200000) >= len + 0x10000000u' in dm and 'dm_sz > 0x100000000ULL' in dm
     assert 'alloc_dm_range(0x200000L, top_e,' in dm and 'alloc_flex' not in dm and 'alloc_dm(' not in dm
-    assert 'gv_set_dm_only(alloc_gv_dm_only); gv_probe_load(alloc_gv_dm);' in mc
-    print('C wiring: gvcam.h / camfollow.h keep their gvp_map calls (routed in gv.c), alloc_gv_dm_only = alloc_gv_dm\'s '
-          'DirectMemory rule without a FlexibleMemory fallback')
+    assert 'GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm);' in mc and '#define GV_SET_DM_ONLY() ((void)0)' in mc   # R11: dev only
+    cc = (SRC / 'camcap.h').read_text(encoding='utf-8')
+    pl = TM.cut(cc, 'static void camprod_load(void)')
+    assert pl.index('g_camrun = 1;') < pl.index('camprod_prealloc();'), 'the blocks at plugin load (camprod_load)'
+    calls = TM.cut(cc, 'static void camvec_block_alloc(void)') + TM.cut(cc, 'static void camprod_prealloc(void)')
+    assert cc.count('g_gv_dm_only(') == calls.count('g_gv_dm_only(') == 3, 'DirectMemory only at load'
+    print('C wiring: gvcam.h / camfollow.h keep their gvp_map calls (routed in gv.c); DirectMemory only from camprod_load '
+          '(plugin load), alloc_gv_dm_only = alloc_gv_dm\'s DirectMemory rule without a FlexibleMemory fallback')
 
 
 D_MAIN = r"""
 #include <string.h>
 #include "camcb.c"
-static int run(cam_ts_t *ts, const char *seq)   /* p pass, f fail, s still, n none; returns the last event */
+static float g_tx = 20.f;
+static int run(cam_ts_t *ts, const char *seq)   /* p pass, f fail, s still, n none; the field's motion changes 2 px a pass */
 {
     int ev = CAM_TS_EV_NONE;
     for (const char *q = seq; *q; q++) {
         int v = *q == 'p' ? CAM_VOTE_PASS : *q == 'f' ? CAM_VOTE_FAIL : *q == 's' ? CAM_VOTE_STILL : CAM_VOTE_NONE;
-        int e = cam_ts_vote(ts, v);
+        int e = cam_ts_vote(ts, v, g_tx, 0.f);
+        if (*q == 'p') g_tx += 2.f;
         if (e != CAM_TS_EV_NONE) ev = e;
     }
     return ev;
@@ -274,17 +289,17 @@ int main(void)
 {
     cam_ts_t ts;
     /* K passing moving pairs in a row = trusted; still / none in between do not break or count */
-    memset(&ts, 0, sizeof(ts));
+    memset(&ts, 0, sizeof(ts)); g_tx = 20.f;
     ASSERT(run(&ts, "ppsspnnp") == CAM_TS_EV_NONE && ts.state == CAM_TS_SEARCH && ts.run == 4u);
     ASSERT(run(&ts, "p") == CAM_TS_EV_TRUSTED && ts.state == CAM_TS_TRUSTED);
     /* a fail resets the run: the offline 'one frame early' burst 2 sequence (none pass fail fail) never trusts */
     memset(&ts, 0, sizeof(ts));
     ASSERT(run(&ts, "ppppf") == CAM_TS_EV_NONE && ts.run == 0u && ts.state == CAM_TS_SEARCH);
     ASSERT(run(&ts, "npff") == CAM_TS_EV_NONE && ts.state == CAM_TS_SEARCH);
-    /* M fails before trust = the next candidate (the counter restarts) */
-    ASSERT(run(&ts, "f") == CAM_TS_EV_SWITCH && ts.switches == 1u && ts.cand_fail == 0u && ts.run == 0u);
+    /* M fails before trust = the next candidate; R11: passes pay fails back (ppppf: 1 fail, then 4 passes repay it) */
+    ASSERT(run(&ts, "ff") == CAM_TS_EV_SWITCH && ts.switches == 1u && ts.cand_fail == 0u && ts.run == 0u);
     /* the camraw proof as a session: burst 1 right (pppp n), burst 2 right (ppp n p) -> trusted at the 5th pass */
-    memset(&ts, 0, sizeof(ts));
+    memset(&ts, 0, sizeof(ts)); g_tx = 20.f;
     ASSERT(run(&ts, "ppppn") == CAM_TS_EV_NONE);
     ASSERT(run(&ts, "p") == CAM_TS_EV_TRUSTED);
     /* after trust the same vote is the watchdog: 5 of the last 6 moving votes failed = dropped; still never trips */
@@ -292,6 +307,15 @@ int main(void)
     ASSERT(run(&ts, "fpff") == CAM_TS_EV_NONE && ts.state == CAM_TS_TRUSTED);
     ASSERT(run(&ts, "ff") == CAM_TS_EV_DROPPED && ts.state == CAM_TS_DROPPED);
     ASSERT(run(&ts, "pppppp") == CAM_TS_EV_NONE && ts.state == CAM_TS_DROPPED);   /* for the session */
+    /* R11 (review 7): a steady pan (the field's motion constant) never trusts, however many passes: a lagged matrix
+       matches F there; the first change of >= max(4 px, 20 %) completes the trust */
+    memset(&ts, 0, sizeof(ts));
+    for (int i = 0; i < 40; i++) ASSERT(cam_ts_vote(&ts, CAM_VOTE_PASS, 30.f + 0.5f * (float)(i % 2), 0.f) == CAM_TS_EV_NONE);
+    ASSERT(ts.state == CAM_TS_SEARCH && ts.run == 40u);
+    ASSERT(cam_ts_vote(&ts, CAM_VOTE_PASS, 36.5f, 0.f) == CAM_TS_EV_TRUSTED);   /* 6.5 px from the first pass (30 px) */
+    memset(&ts, 0, sizeof(ts));   /* a direction change counts too */
+    for (int i = 0; i < 4; i++) cam_ts_vote(&ts, CAM_VOTE_PASS, 30.f, 0.f);
+    ASSERT(cam_ts_vote(&ts, CAM_VOTE_PASS, 29.f, 7.f) == CAM_TS_EV_TRUSTED);
     /* a wrong candidate (every moving pair fails, the 'bind 3' hypotheses) is left after M moving pairs, still pairs
        do not count against it */
     memset(&ts, 0, sizeof(ts));
@@ -302,9 +326,9 @@ int main(void)
     ASSERT(!cam_same_buffer(0x08a065c180ull, 265, 0, 0x08a065c180ull, 281, 0));    /* another offset */
     ASSERT(!cam_same_buffer(0x08a065c180ull, 265, 0, 0x08a065c180ull, 265, 1));    /* another layout */
     ASSERT(!cam_same_buffer(0x08a065c180ull, 265, 0, 0x08a0700000ull, 265, 0));    /* another allocation */
-    printf("D trust: %u passing moving pairs in a row (still / none neither count nor break, a fail resets), %u fails -> "
-           "next candidate, then the same vote as the watchdog (%u of %u); one candidate per buffer + offset\n",
-           CAM_TS_K, CAM_TS_M, CAM_WD_FAIL, CAM_WD_WIN);
+    printf("D trust: %u passing moving pairs in a row with a change of motion (still / none neither count nor break, a "
+           "fail resets), %u fails -> next candidate, then the same vote as the watchdog (%u of %u); one candidate per "
+           "buffer + offset\n", CAM_TS_K, CAM_TS_M, CAM_WD_FAIL, CAM_WD_WIN);
     /* the vote itself on synthetic fields: F = a pan with perspective + noise, the right camera = F + 0.5 px, a wrong one =
        F shifted by 10 px, a still frame, and too few textured blocks */
     static float F[120 * 68 * 2], cam[120 * 68 * 2];
@@ -318,7 +342,7 @@ int main(void)
         }
     cam_pv_t o;
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.3f : -0.4f);
-    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_PASS && o.cam_med < 0.6f && o.n > 6000u);
+    ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_PASS && o.cam_med < 0.6f && o.n > 6000u && o.tx > 30.f);
     float pass_med = o.cam_med;
     for (int i = 0; i < 120 * 68 * 2; i++) cam[i] = F[i] + ((i & 1) ? 0.f : 10.f);
     ASSERT(cam_vote_pair(cam, F, l2, &o) == CAM_VOTE_FAIL);
@@ -354,30 +378,113 @@ def part_d():
     assert '#define CF_FOLLOW_ARMED() (g_camrun ? camtrust_armed() : (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok())))' in gv
     assert '#define CF_FOLLOW_CAND(c) (g_camrun ? camtrust_is_cand((const void *)(c)) : (c)->tr.trusted' in gv
     assert 'if (!g_camcb || !GCAM.trusted_any) return 0;' in gv   # LOCK as before ...
-    vp = cc[cc.index('int gv_camvec_pair('):cc.index('uint32_t gv_camtrust_gen(void)')]
-    assert 'return (g_camrun && !camprod_trusted()) ? 1 : 2;' in vp
+    vp = cc[cc.index('int gv_camvec_pair(uint32_t seq, int zrev, float h[16])\n{'):cc.index('uint32_t gv_camvec_pair_gen(void)')]
+    assert 'cam_ts_frame_kind(__atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE), &CT.wit_n)' in vp
+    assert 'int got = camcap_capture(fs, &old, &old_ok, 0);' in vp, 'R11: no walk inside the canvas build'
+    assert 'if (g_cvpair_fs == fs) {' in vp, 'R11: a repeat build reuses the pair'
     assert 'if (!g_camcap || !zs || !n) return;   // R10' in cc, 'no ZCAM check for CAMPROD'
-    k = ct.index('if (cvpr == 2) {')
-    assert 'cv_c236_cvv_seq = seq;' in ct[k:k + 600] and 'cv_c236_cv_pend = cvm == 1u' in ct[k:k + 200], \
-        'vote-only frames leave cv_c236_cv_pend 0: me3 / me1 unchanged'
+    assert 'gv_cv_route(cvpr, cvm, &pend, &vote);' in ct and \
+        'if (vote) { cv_c236_cvv_seq = seq; cv_c236_cvv_gen = gv_camvec_pair_gen(); cv_c236_cv_vpairs++; }' in ct
     assert 'gv_camtrust_harvest(cv_c236_cvv_gen, c1, fc, l2);' in ct
     io = cc[cc.index('static void camtrust_io(void)'):cc.index('// R7: the canvas build of seq')]
     assert 'if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) { CT.gen_drops++; return; }' in io and 'camtrust_pick();' in io
     assert 'camfol_die("CAMPROD watchdog: the trusted camera failed the pixel vote");' in io
     assert 'GCAM.trusted_any = 1;' in io, '... the vote trusts the camera for the search like 30/30 (cam-only end, LOCK)'
+    assert 'cam_ts_vote(&CT.ts, vote, v.tx, v.ty)' in io
+    pk = cc[cc.index('static void camtrust_pick(void)'):cc.index('static void camtrust_io(void)')]
+    assert 'CF.ok = 0' not in pk and 'memset(&CQ' not in pk, 'R11: the IO thread no longer writes the follow state'
+    ap = cc[cc.index('static void camtrust_apply(void)\n{'):cc.index('static int camtrust_failed(')]
+    assert 'CF.ok = 0; CF.va_ovr = 0; CF.same_n = 0;' in ap and 'memset(&CQ, 0, sizeof(CQ));' in ap
     fo = (SRC / 'camfollow.h').read_text(encoding='utf-8')
     assert 'int r = CF_FOLLOW_RANK(&GCAM.cand[c]);' in fo and 'if (r > w_rank) { w_rank = r; w = k; ci = c; }' in fo
     assert '#define CF_FOLLOW_RANK(c) 1' in fo and 'pf->budget_us = CF_WALK_BUDGET();' in fo, 'cam_mv: the first match, 2 ms'
-    capdef = 'static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok)\n{'
+    capdef = 'static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok, int allow_walk)\n{'
     cp = cc[cc.index(capdef):cc.index('// ---- CAMTRUST')]
+    assert 'camtrust_apply();' in cp and 'if (!allow_walk) { CQ.nowalk++; return 0; }' in cp
     assert 'if (g_cc_walk_fail >= CAMCAP_WALK_FAILS && (++g_cc_walk_n % CAMCAP_WALK_EVERY) != 0u)' in cp, 'bounded walks'
     assert 'if (was_recheck) {' in cp and 'if (camcap_cheap(seq)) return 1;' in cp
     ch = cc[cc.index('static int camcap_cheap(uint32_t seq)'):cc.index(capdef)]
-    assert 'gap > CAMCAP_GAP_MAX' in ch and 'uint64_t va = (gap & 1u) ?' in ch
-    print('D R10b: the follow reads the binding that resolves (rank / note), walks bounded after misses, cheap reads '
-          'across gaps and failed re-checks, one seq space, none reasons')
-    print('D wiring: untrusted read-only follow of the voted candidate, vote-only cv8 frames keep me3 / me1, the harvest '
-          'hands CAM1 + F + L2 to the IO thread, the vote trusts / switches / drops, its trust resolves the camera search')
+    assert 'gap > CAMCAP_GAP_MAX' in ch and 'if (memcmp(wb, CF.last_words, 64u)) { CQ.ambig++; CQ.misses++; return 0; }' in ch
+    import test_cammv as TM
+    fe = TM.cut(cc, 'static void camcap_frame_end(void)\n{')
+    assert 'if (g_cvdrive_seq && g_cvdrive_seq == seq) return;' in fe and 'R.frames' not in fe
+    print('D R10b / R11: rank / note, bounded walks, no walk in the build, repeat builds, the switch applied by the follow '
+          'thread, the cheap half verified by content, witness frames, the motion change')
+
+
+E_MAIN = r"""
+#include <string.h>
+#include "camcb.c"
+/* R11 integration (review 1): the real frame kind (cam_ts_frame_kind), the real route of c236tier.h (cam_cv_route) and the
+   real state machine (cam_ts_vote) over a session. Searching: every pair is voted; trusted: the camera is consumed and
+   every CAM_TS_WITNESS-th pair is a witness frame whose vote reaches the watchdog. The camera goes wrong after trust. */
+int main(void)
+{
+    cam_ts_t ts;
+    memset(&ts, 0, sizeof(ts));
+    uint32_t wit = 0, votes_trusted = 0, consumed = 0, frames_to_drop = 0;
+    int wrong = 0;
+    float tx = 20.f;
+    for (int f = 0; f < 400 && ts.state != CAM_TS_DROPPED; f++) {
+        int kind = cam_ts_frame_kind(ts.state, &wit);
+        uint32_t pend = 0; int vote = 0;
+        cam_cv_route(kind, 1u, &pend, &vote);
+        if (ts.state == CAM_TS_TRUSTED) {
+            if (kind == 2) { ASSERT(pend == 3u && !vote); consumed++; }   /* me3r + me1c, no vote: F holds the camera */
+            if (kind == 1) ASSERT(pend == 0u && vote);                     /* witness: me3 / me1 without it, voted */
+        } else ASSERT(kind == 1 && pend == 0u && vote);
+        if (f == 100) wrong = 1;                                   /* the buffer now holds a wrong matrix */
+        if (wrong) frames_to_drop++;
+        if (!vote) continue;                                       /* the harvest hands nothing to the vote */
+        if (ts.state == CAM_TS_TRUSTED) votes_trusted++;
+        tx += (f % 3 == 0) ? 3.f : -1.f;
+        cam_ts_vote(&ts, wrong ? CAM_VOTE_FAIL : CAM_VOTE_PASS, tx, 0.f);
+    }
+    ASSERT(ts.state == CAM_TS_DROPPED);
+    ASSERT(votes_trusted >= 10u && consumed >= 80u);
+    ASSERT(frames_to_drop <= CAM_WD_FAIL * CAM_TS_WITNESS);   /* dropped within 5 witness frames = 40 tier frames */
+    printf("E integration: searching votes every pair; trusted consumes %u pairs and votes %u witness frames (1 of %u); a "
+           "camera that goes wrong after trust is dropped after %u tier frames (<= %u)\n", consumed, votes_trusted,
+           CAM_TS_WITNESS, frames_to_drop, CAM_WD_FAIL * CAM_TS_WITNESS);
+    return 0;
+}
+"""
+
+
+def part_e():
+    out = T.run_c('camprod_e', T.PRE + E_MAIN)
+    print(out, end='')
+    # R11 (review 2): the A3 map from the table the code's asserts use; every pair of users written in a common mode must
+    # be disjoint; ORDSEL's FMP / S0 offsets are the ones gd8 / rs8 compute; CAMVEC is outside the tier's work
+    import re
+    ct = (SRC / 'c236tier.h').read_text(encoding='utf-8')
+    zcw = int(re.search(r'#define CV_C236_ZCW_BYTES (0x[0-9A-Fa-f]+)u', ct).group(1), 16)
+    a3b = int(re.search(r'#define CV_C236_A3_BYTES (0x[0-9A-Fa-f]+)u', ct).group(1), 16)
+    blk = ct[ct.index('#define CV_C236_A3_MAP(X)'):]
+    blk = blk[:blk.index('#define CV_C236_A3_END')]
+    rows = []
+    for m in re.finditer(r'X\((\w+),\s*([^,]+),\s*([^,]+),\s*(\d+)u\)', blk):
+        ev = lambda e: eval(e.replace('CV_C236_ZCW_BYTES', str(zcw)).replace('u', ''))  # noqa: E731
+        rows.append((m.group(1), ev(m.group(2)), ev(m.group(3)), int(m.group(4))))
+    assert len(rows) == 11, rows
+    for n, s0, e0, md in rows:
+        assert s0 < e0 <= a3b, n
+    bad = [(a[0], b[0]) for i, a in enumerate(rows) for b in rows[i + 1:]
+           if (a[3] & b[3]) and a[1] < b[2] and b[1] < a[2]]
+    assert not bad, bad
+    sh = ROOT / 'classic' / 'shaders'
+    for f in ('gd8.ll', 'rs8.ll'):
+        t = (sh / f).read_text(encoding='utf-8')
+        assert '%s = mul i32 %p, 262144' in t and '%b = add i32 %s, 557056' in t, f   # fmp(p) = 0x88000 + p 0x40000
+    assert '1081344' in (sh / 'rs8.ll').read_text(encoding='utf-8')                  # S0 at 0x108000
+    fm = {n: (s0, e0) for n, s0, e0, md in rows}
+    assert fm['FMP0'] == (0x88000, 0xC8000) and fm['FMP1'] == (0xC8000, 0x108000) and fm['S0'][0] == 0x108000
+    assert 240 * 135 * 8 <= 0x40000
+    assert 'CV_C236_A3 + 0xD0000' not in ct and 'cv_c236_cvb = (uint8_t *)gv_camvec_block()' in ct
+    assert 'C236_SET_ABS(cvb + CV_C236_CVB_CV8' in ct and 'wk + CV_C236_CVB' not in ct, 'CAMVEC code / data in its own block'
+    print('E A3 map: %d users, no overlap within a mode (ORDSEL: WHY C8 E8 CTEX CB FMP0 FMP1 S0; ZCAM: ZSAMP ZPOSE ZCW), '
+          'FMP / S0 = gd8 / rs8 constants, CAMVEC outside the tier work' % len(rows))
+    print('   ' + ' | '.join('%s %#x..%#x m%d' % r for r in rows))
 
 
 def main():
@@ -385,6 +492,7 @@ def main():
     part_b()
     part_c()
     part_d()
+    part_e()
     print('test_camprod: all checks passed')
 
 

@@ -293,15 +293,15 @@ def part_c() -> None:
     assert "int gv_cam_mv_on(void) { return g_cammv && !g_camcap; }" in gv, "the canvas never reads the camera under camcap"
     i = gv.index("void gv_frame_end(void)\n{")
     body = gv[i:gv.index("\n}\n", i)]
-    assert body.index("if (g_camcap) camcap_frame_end();") < body.index("if (g_cammv) camfol_frame_end();"), \
-        "the capture must run before the follow's list is spent"
-    assert "if (g_camcap) camcap_skip();" in gv and "if (g_camcap) camcap_io_tick(io_now);" in gv
+    assert body.index("if (g_camcap || g_camrun) camcap_frame_end();") < body.index("if (CF_RUN()) camfol_frame_end();"), \
+        "the capture must run before the follow's list is spent"   # R11: camcap or CAMPROD; CF_RUN() = g_cammv || CAMPROD
+    assert "if (g_camcap || g_camrun) camcap_skip();" in gv and "if (g_camcap || g_camrun) camcap_io_tick(io_now);" in gv
     assert "#define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))" in gv
     assert "gvp_map(g_gcm_sz, GVCAM_MAP_MARGIN()," in gc and "#define GVCAM_MAP_MARGIN() (16u << 20)" in gc
     assert "gvp_map(sz, CF_MAP_MARGIN()," in cf and "#define CF_MAP_MARGIN() (16u << 20)" in cf
     ld = cc[cc.index("void gv_camcap_load(void)"):cc.index("int gv_camcap_on(void)")]
     assert "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE" in ld and 'GV_DIR "/camcap"' in ld
-    assert ld.index("if (fd < 0) return;") < ld.index("g_camcap = 1;"), "no file: nothing armed"
+    assert ld.index("if (fd < 0) { camprod_load(); return; }") < ld.index("g_camcap = 1;"), "no file: camcap not armed"
     for s in ("g_mvfg = 0;", "g_cammv = 1;", "g_zfg_cam = 1;", "g_egomo = 0;"):
         assert s in ld, s
     assert "gv_cam_mv_confirm(conf)" in cc, "the LOCK vote goes through the cam_mv confirm"
@@ -312,18 +312,20 @@ def part_c() -> None:
     k = ct.index("gv_camcap_check(zsm, 3600u, 80u, 24.f)")   # R7: every 8th tier frame, the most-moving check kept
     assert "#if CV_CAMCAP" in ct[k - 400:k], "the harvest hook only with CV_CAMCAP"
     assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any)" in cf and "#define CF_FOLLOW_CAND(c) ((c)->tr.trusted)" in cf,         "without camcap the follow needs 30/30 as before"
-    assert "#define CF_FOLLOW_ARMED() (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok()))" in gv
-    assert "GCAM.trusted_any && a.status == CAM_HOM_OK" in cc, "untrusted checks must not vote for LOCKED"
+    assert "#define CF_FOLLOW_ARMED() (g_camrun ? camtrust_armed() : (GCAM.trusted_any || (g_camcap && !g_camcap_r2 && camcap_untrusted_ok())))" in gv
+    assert "int vote = (ha && GCAM.trusted_any) ? cam_cap_vote(a.status, &a) : CAM_VOTE_NONE;" in cc, \
+        "untrusted checks must not vote for LOCKED"   # R9: the vote rule moved to camcb.c cam_cap_vote (status OK, 64 far)
     assert "UNTRUSTED" in cc
     # R4: strict watch, pair line, r2 token
     # R5: CS-bound VS buffers followed under camcap; stuck retry and offset evaluation are no-ops without it
     assert "#define CF_GPU_ONLY(flags, stage, prefer) (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer))" in cf
     assert "if (CF_GPU_ONLY(pl.flags[k], pl.watch[k].stage, pl.prefer_gpu[k])) {" in cf
     assert "#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) 0" in gc and "do { } while (0)" in gc
-    assert "#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (g_camcap && !g_camcap_r2 && camcap_stuck_retry(" in gv
+    assert "#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (GVCAM_RULES() && gvcam_mem_kept() && camcap_stuck_retry(" in gv and \
+        "#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && gvcam_no_vectors()))" in gv   # R11: camcap / CAMPROD
     assert "CAMCAP offsets #%d f %u/%u" in cc and "CAMCAP stuck #%u" in cc
     assert "#define GVCAM_STRICT_WATCH() 0" in gc and "#define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { } while (0)" in gc,         "without camcap: the old copy rule, no pair line"
-    assert "#define GVCAM_STRICT_WATCH() (g_camcap && !g_camcap_r2)" in gv and "#define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)" in gv
+    assert "#define GVCAM_STRICT_WATCH() (GVCAM_RULES())" in gv and "#define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)" in gv
     rs = gc[gc.index("static void gvcam_resolve_slot("):gc.index("// Emit GPU DMA_DATA")]
     assert "GCAM.slot_skip[bank][s] |= 1u << w;" in rs and "GCAM.slot_frame[bank][s] = R.frames;" in rs
     sn = gc[gc.index("static void gvcam_snap_cpu_slot("):gc.index("// Submit thread (at gv_frame_end under g_lock)")]

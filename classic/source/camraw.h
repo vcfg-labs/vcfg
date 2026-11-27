@@ -287,6 +287,9 @@ void gv_camraw_harvest(uint32_t seq, const volatile uint8_t *l2, const volatile 
         else { CRW.pan_run = 0; CRW.still_run = 0; }
     }
     if (!g_crm || (CRW.st != 2 && CRW.st != 3)) return;
+    // R11 (review 10): the copy holds g_lock; the IO thread leaves st 3 and unmaps only under it
+    if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return;   // contended: this frame's data is skipped
+    if (!g_crm || (CRW.st != 2 && CRW.st != 3)) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); return; }
     for (uint32_t i = 0; i < CRW_FRAMES; i++) {
         crw_frame_t *fr = &g_crm->fr[i];
         if (!fr->fe || !fr->seq || fr->seq != seq || fr->seq_h) continue;
@@ -296,6 +299,7 @@ void gv_camraw_harvest(uint32_t seq, const volatile uint8_t *l2, const volatile 
         if (zb) { memcpy(fr->depth, (const void *)zb, sizeof(fr->depth)); fr->have_depth = 1u; }
         if (fc) { memcpy(fr->fld, (const void *)fc, sizeof(fr->fld)); fr->have_f = 1u; }
     }
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
 }
 
 // IO thread: arm bursts, write finished ones, map / unmap the block
@@ -306,7 +310,9 @@ static void camraw_io_tick(uint64_t now)
     if (CRW.st == 3) {   // wait for the last frame's harvest (one canvas build later), at most ~1 s of ticks
         crw_frame_t *last = g_crm ? &g_crm->fr[CRW_FRAMES - 1u] : NULL;
         if (!last || last->seq_h || !last->seq || ++CRW.wait_n > 300u) {
+            while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}   // R11: no harvest copy in flight
             CRW.st = 4;
+            __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
             // R7: a burst whose tier data did not come for every frame (the tier stopped after arming: harvest seq 0) is
             // given back and re-armed instead of written
             for (uint32_t i = 0; last && i < CRW_FRAMES; i++)

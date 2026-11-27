@@ -1573,6 +1573,7 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t 
     o->n = n;
     if (n < CAM_PV_MIN_BLOCKS) return o->vote;
     float tx = cam_median_f(cam_pv_fx, n, cam_pv_tmp), ty = cam_median_f(cam_pv_fy, n, cam_pv_tmp);
+    o->tx = tx; o->ty = ty;
     for (uint32_t i = 0; i < n; i++) cam_pv_z[i] = cam_sqrtf(cam_pv_fx[i] * cam_pv_fx[i] + cam_pv_fy[i] * cam_pv_fy[i]);
     o->zero_med = cam_median_f(cam_pv_z, n, cam_pv_tmp);
     for (uint32_t i = 0; i < n; i++) {
@@ -1601,7 +1602,7 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, cam_pv_t 
 }
 
 // the trust state machine of the no-vector camvec path (one candidate at a time)
-int cam_ts_vote(cam_ts_t *ts, int vote)
+int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty)
 {
     if (!ts) return CAM_TS_EV_NONE;
     if (vote == CAM_VOTE_PASS) ts->pass++;
@@ -1614,9 +1615,19 @@ int cam_ts_vote(cam_ts_t *ts, int vote)
         return CAM_TS_EV_NONE;
     }
     if (vote == CAM_VOTE_PASS) {
-        if (++ts->run >= CAM_TS_K) { ts->state = CAM_TS_TRUSTED; memset(&ts->wd, 0, sizeof(ts->wd)); return CAM_TS_EV_TRUSTED; }
+        if (ts->cand_fail) ts->cand_fail--;   // R11 (review 11): passes pay old fails back
+        if (ts->run == 0) { ts->t0x = tx; ts->t0y = ty; ts->dmot = 0.f; }
+        else {
+            float dx = tx - ts->t0x, dy = ty - ts->t0y, d = cam_sqrtf(dx * dx + dy * dy);
+            if (d > ts->dmot) ts->dmot = d;
+        }
+        float m0 = cam_sqrtf(ts->t0x * ts->t0x + ts->t0y * ts->t0y), need = CAM_TS_DMOT_REL * m0;
+        if (need < CAM_TS_DMOT_MIN) need = CAM_TS_DMOT_MIN;
+        if (++ts->run >= CAM_TS_K && ts->dmot >= need) {
+            ts->state = CAM_TS_TRUSTED; memset(&ts->wd, 0, sizeof(ts->wd)); return CAM_TS_EV_TRUSTED;
+        }
     } else if (vote == CAM_VOTE_FAIL) {
-        ts->run = 0;
+        ts->run = 0; ts->dmot = 0.f;
         if (++ts->cand_fail >= CAM_TS_M) { ts->cand_fail = 0; ts->switches++; return CAM_TS_EV_SWITCH; }
     }
     return CAM_TS_EV_NONE;
@@ -1632,4 +1643,19 @@ int cam_same_buffer(uint64_t base_a, uint32_t off_a, uint8_t lay_a, uint64_t bas
     if (off_a != off_b || lay_a != lay_b || !base_a || !base_b) return 0;
     uint64_t d = base_a > base_b ? base_a - base_b : base_b - base_a;
     return d < CAM_SAME_BUF_SPAN;
+}
+
+int cam_ts_frame_kind(int state, uint32_t *n)
+{
+    if (state == CAM_TS_DROPPED) return 0;
+    if (state != CAM_TS_TRUSTED) return 1;
+    uint32_t k = n ? ++*n : 1u;
+    return (k % CAM_TS_WITNESS) == 0u ? 1 : 2;
+}
+
+void cam_cv_route(int kind, uint32_t cvm, uint32_t *pend, int *vote)
+{
+    *pend = 0u; *vote = 0;
+    if (kind == 1) { *vote = 1; return; }   // cv8 for the vote; me3 / me1 unchanged
+    if (kind == 2) *pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : cvm == 2u ? 2u : 0u;   // bit 0 me3, 1 me1c, 2 me3c
 }

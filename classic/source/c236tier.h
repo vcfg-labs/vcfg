@@ -160,6 +160,26 @@ _Static_assert(3600u * 16u <= 0x10000u && 0x13000u + CV_C236_ZCW_BYTES <= CV_C23
 _Static_assert(CV_C236_L3 + 2u * CV_C236_L3_SLOT <= CV_C236_L2 && CV_C236_L2_SLOT == 512u * 270u * 4u, "L2 slots after L3");
 _Static_assert(CV_C236_L2 + 2u * CV_C236_L2_SLOT <= CV_C236_A3 && CV_C236_A3 + CV_C236_A3_BYTES <= CV_C236_WORK_BYTES, "A3 state");
 _Static_assert(0x108000u + 0x40000u <= CV_C236_A3_BYTES && 240u * 136u * 8u <= 0x40000u, "A3 layout: FMP[2], S0");
+/* R11: the A3 map (offsets in A3, end exclusive, the c236tr modes that write it; ZCAM = /data/bb_probe/zcam on, which
+   never runs in ord / ordA). Users of the same mode set must not overlap: checked pairwise by tools/tests/test_camprod.py
+   from this table; the asserts below cover the ends. CAMVEC is not in A3 any more (gv_camvec_block, review 2).
+   X(name, start, end, modes): modes bit 0 = trp 0..3 (ZCAM frames), bit 1 = trp 4 / 5 (ORDSEL) */
+#define CV_C236_A3_MAP(X) \
+    X(WHY,   0x00000u, 0x08000u, 2u) \
+    X(C8,    0x08000u, 0x28000u, 2u) \
+    X(E8,    0x28000u, 0x48000u, 2u) \
+    X(CTEX,  0x48000u, 0x68000u, 2u) \
+    X(CB,    0x68000u, 0x88000u, 2u) \
+    X(FMP0,  0x88000u, 0xC8000u, 2u) \
+    X(FMP1,  0xC8000u, 0x108000u, 2u) \
+    X(S0,    0x108000u, 0x148000u, 2u) \
+    X(ZSAMP, 0x00000u, 0x0E100u, 1u) \
+    X(ZPOSE, 0x10000u, 0x12800u, 1u) \
+    X(ZCW,   0x13000u, 0x13000u + CV_C236_ZCW_BYTES, 1u)
+#define CV_C236_A3_END(n, s, e, m) _Static_assert((s) < (e) && (e) <= CV_C236_A3_BYTES, "A3 user " #n " inside A3");
+CV_C236_A3_MAP(CV_C236_A3_END)
+_Static_assert(3600u * 16u <= 0x0E100u && 240u * 136u <= 0x8000u && 0x41000u + 240u * 135u * 8u <= CV_C236_ZCW_BYTES,
+               "A3 map: ZSAMP / WHY / ZCAM stat bits sizes");
 _Static_assert(CV_C236_EP_BYTES == 4u * 120u * 68u * 8u + 4u * 120u * 68u * 4u, "F0 F1 of both grids + their costs");
 _Static_assert(CV_C236_EP + CV_C236_EP_BYTES <= CV_C236_ORD && CV_C236_ORD + CV_C236_ORD_BYTES <= CV_C236_L3, "fields, events");
 _Static_assert(10u * 8160u * 4u <= 0x50000u && 0x50000u + 2u * 8160u <= 0x54000u && 0x54000u + 8160u * 16u <= 0x74000u &&
@@ -228,17 +248,18 @@ static uint32_t cv_c236_zc_okprev;
    flip tail (main.c:7215) after the build: the V#s, the cv8 table and the counters were overwritten by PM4 words. */
 #define CV_C236_CVT_OFF 0xF00u   /* in the canvas page */
 #define CV_C236_CVS_OFF 0xFA0u
-#define CV_C236_CV   (CV_C236_A3 + 0xD0000u)
-#define CV_C236_CAM1 CV_C236_CV                   /* 120 x 68 float2 = 65,280 B */
-#define CV_C236_CAM3 (CV_C236_CV + 0x10000u)      /* 30 x 17 float2 = 4,080 B */
-#define CV_C236_CV8_AT (CV_C236_CV + 0x11000u)
-#define CV_C236_ME3C_AT (CV_C236_CV8_AT + ((CV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_ME1C_AT (CV_C236_ME3C_AT + ((ME3C_NWORDS * 4u + 0xFFu) & ~0xFFu))
-#define CV_C236_ME3R_AT (CV_C236_ME1C_AT + ((ME1C_NWORDS * 4u + 0xFFu) & ~0xFFu))   /* R8: me3c + RULE RW */
+/* R11 (review 2): CAMVEC's data and code in gv_camvec_block() (camcap.h, DirectMemory mapped at plugin load, never part of
+   the tier's work): round 7-10 had them at A3 + 0xD0000, inside ORDSEL's FMP[1], which gd8 / rs8 rewrite in ord / ordA */
+#define CV_C236_CVB_CAM1 0x0u                       /* 120 x 68 float2 = 65,280 B */
+#define CV_C236_CVB_CAM3 0x10000u                   /* 30 x 17 float2 = 4,080 B */
+#define CV_C236_CVB_CV8 0x11000u
+#define CV_C236_CVB_ME3C (CV_C236_CVB_CV8 + ((CV8_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_CVB_ME1C (CV_C236_CVB_ME3C + ((ME3C_NWORDS * 4u + 0xFFu) & ~0xFFu))
+#define CV_C236_CVB_ME3R (CV_C236_CVB_ME1C + ((ME1C_NWORDS * 4u + 0xFFu) & ~0xFFu))   /* R8: me3c + RULE RW */
 #define CV_C236_CV_FILE "/data/bb_probe/camvec"
-_Static_assert(CV_C236_A3 + 0x13000u + CV_C236_ZCW_BYTES <= CV_C236_CV, "CAMVEC after ZCAM's data");
-_Static_assert(120u * 68u * 8u <= 0x10000u && 30u * 17u * 8u <= 0x1000u, "CAM1 / CAM3 sizes");
-_Static_assert(CV_C236_ME3R_AT + ME3R_NWORDS * 4u <= CV_C236_A3 + CV_C236_A3_BYTES, "CAMVEC code inside the A3 tail");
+_Static_assert(120u * 68u * 8u <= CV_C236_CVB_CAM3 && CV_C236_CVB_CAM3 + 30u * 17u * 8u <= CV_C236_CVB_CV8, "CAM1 / CAM3 sizes");
+_Static_assert(CV_C236_CVB_ME3R + ME3R_NWORDS * 4u <= GV_CAMVEC_BLOCK_BYTES, "CAMVEC code inside its block");
+static uint8_t *cv_c236_cvb;                     /* gv_camvec_block(): CAM1 / CAM3 / code (NULL: camvec off) */
 static volatile uint32_t cv_c236_cvm;
 static uint32_t cv_c236_cvm_logged = 0xFFFFFFFFu, cv_c236_cv_code, cv_c236_cv_pend, cv_c236_cv_zrev;
 static const uint32_t *cv_c236_cv_zt;            /* the canvas table's game-depth T# of this build, NULL: none */
@@ -481,11 +502,12 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_ZC8_AT, zc8_code, ZC8_NWORDS * 4u);
     memcpy(w + CV_C236_ZG8_AT, zg8_code, ZG8_NWORDS * 4u);
 #if CV_CAMCAP
-    if (gv_camvec_allowed()) {   /* CAMVEC code in the A3 tail (unused there otherwise), dev switch / CAMPROD */
-        memcpy(w + CV_C236_CV8_AT, cv8_code, CV8_NWORDS * 4u);
-        memcpy(w + CV_C236_ME3C_AT, me3c_code, ME3C_NWORDS * 4u);
-        memcpy(w + CV_C236_ME1C_AT, me1c_code, ME1C_NWORDS * 4u);
-        memcpy(w + CV_C236_ME3R_AT, me3r_code, ME3R_NWORDS * 4u);
+    if (gv_camvec_allowed() && (cv_c236_cvb = (uint8_t *)gv_camvec_block()) != NULL) {   /* R11: its own block */
+        memcpy(cv_c236_cvb + CV_C236_CVB_CV8, cv8_code, CV8_NWORDS * 4u);
+        memcpy(cv_c236_cvb + CV_C236_CVB_ME3C, me3c_code, ME3C_NWORDS * 4u);
+        memcpy(cv_c236_cvb + CV_C236_CVB_ME1C, me1c_code, ME1C_NWORDS * 4u);
+        memcpy(cv_c236_cvb + CV_C236_CVB_ME3R, me3r_code, ME3R_NWORDS * 4u);
+        CV_SFENCE();
         cv_c236_cv_code = 1u;
     }
 #endif
@@ -666,35 +688,37 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         cv_c236_cvv_seq = 0u;
         if (cvm && cv_c236_cv_code && trp >= 1u && trp <= 3u) {
             cv_c236_cv_tier++;
-            if (cv_c236_cv_zt && cv_c236_cv_page && (cvpr = gv_camvec_pair(seq, (int)cv_c236_cv_zrev, cvh)) != 0) {
+            if (cv_c236_cv_zt && cv_c236_cv_page && cv_c236_cvb && (cvpr = gv_camvec_pair(seq, (int)cv_c236_cv_zrev, cvh)) != 0) {
+                const uint64_t cvb = (uint64_t)(uintptr_t)cv_c236_cvb;
                 uint32_t *ct = (uint32_t *)(cv_c236_cv_page + CV_C236_CVT_OFF);   /* the cv8 table (canvas page) */
                 memcpy(ct, cv_c236_cv_zt, 32u);                /* +0x00 T# game depth */
-                make_v(ct + 8, wk + CV_C236_CAM1, 120u * 68u * 8u);
-                make_v(ct + 12, wk + CV_C236_CAM3, 30u * 17u * 8u);
+                make_v(ct + 8, cvb + CV_C236_CVB_CAM1, 120u * 68u * 8u);
+                make_v(ct + 12, cvb + CV_C236_CVB_CAM3, 30u * 17u * 8u);
                 ct[16] = cv_c236_cv_zrev; ct[17] = ct[18] = ct[19] = 0u;
                 memcpy(ct + 20, cvh, 64u);                     /* +0x50 H */
                 volatile uint32_t *cst = (volatile uint32_t *)(cv_c236_cv_page + CV_C236_CVS_OFF);
                 for (int i = 0; i < 8; i++) cst[i] = 0u;
-                make_v(tb + 168, wk + CV_C236_CAM3, 30u * 17u * 8u);       /* +0x2A0 V#CAM3 */
-                make_v(tb + 172, wk + CV_C236_CAM1, 120u * 68u * 8u);      /* +0x2B0 V#CAM1 */
+                make_v(tb + 168, cvb + CV_C236_CVB_CAM3, 30u * 17u * 8u);       /* +0x2A0 V#CAM3 */
+                make_v(tb + 172, cvb + CV_C236_CVB_CAM1, 120u * 68u * 8u);      /* +0x2B0 V#CAM1 */
                 make_v(tb + 180, (uint64_t)(uintptr_t)cst, 32u);           /* +0x2D0 V#CAMST */
-                if (cvpr == 2) {
-                    cv_c236_cv_pend = cvm == 1u ? 3u : cvm == 5u ? 7u : cvm == 3u ? 1u : 2u;   /* bit 0 me3 camera, bit 1 me1c, bit 2 me3c (no RW) */
-                    cv_c236_cv_pairs++;
-                } else {   /* R10: CAM1 for the pixel vote at the harvest; me3 / me1 run unchanged */
-                    cv_c236_cvv_seq = seq;
-                    cv_c236_cvv_gen = gv_camtrust_gen();
-                    cv_c236_cv_vpairs++;
+                {   /* R11: camcb.c cam_cv_route (gv_cv_route): 2 = me3r / me1c consume, 1 = the vote only (searching / a witness frame
+                       after trust: me3 / me1 without the camera, the harvest hands CAM1 + F + L2 to the vote) */
+                    uint32_t pend = 0u;
+                    int vote = 0;
+                    gv_cv_route(cvpr, cvm, &pend, &vote);
+                    cv_c236_cv_pend = pend;
+                    if (pend) cv_c236_cv_pairs++;
+                    if (vote) { cv_c236_cvv_seq = seq; cv_c236_cvv_gen = gv_camvec_pair_gen(); cv_c236_cv_vpairs++; }
                 }
                 uint64_t ctab = (uint64_t)(uintptr_t)ct;
                 *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ctab; *p++ = (uint32_t)(ctab >> 32);
-                C236_SET_ABS(wk + CV_C236_CV8_AT, CV8_RSRC1, CV8_RSRC2); C236_DISPATCH(15u, 12u); PASS_BARRIER();
+                C236_SET_ABS(cvb + CV_C236_CVB_CV8, CV8_RSRC1, CV8_RSRC2); C236_DISPATCH(15u, 12u); PASS_BARRIER();
                 *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tbl; *p++ = (uint32_t)(tbl >> 32);
             } else cv_c236_cv_fb++;
         }
     }
-    if (cv_c236_cv_pend & 4u) { C236_SET_ABS(wk + CV_C236_ME3C_AT, ME3C_RSRC1, ME3C_RSRC2); cv_c236_cv_me3f++; }
-    else if (cv_c236_cv_pend & 1u) { C236_SET_ABS(wk + CV_C236_ME3R_AT, ME3R_RSRC1, ME3R_RSRC2); cv_c236_cv_me3f++; }
+    if (cv_c236_cv_pend & 4u) { C236_SET_ABS((uint64_t)(uintptr_t)cv_c236_cvb + CV_C236_CVB_ME3C, ME3C_RSRC1, ME3C_RSRC2); cv_c236_cv_me3f++; }
+    else if (cv_c236_cv_pend & 1u) { C236_SET_ABS((uint64_t)(uintptr_t)cv_c236_cvb + CV_C236_CVB_ME3R, ME3R_RSRC1, ME3R_RSRC2); cv_c236_cv_me3f++; }
     else
 #endif
     SET_PASS(g_sh8_off[1], ME3_RSRC1, ME3_RSRC2);
@@ -703,7 +727,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     SET_PASS(g_sh8_off[7], GM8_RSRC1, GM8_RSRC2);     C236_DISPATCH(1, 1);         PASS_BARRIER(); C236_STAMP(3u);
     SET_PASS(g_sh8_off[8], FGS8_RSRC1, FGS8_RSRC2);   C236_DISPATCH(32, 1);        PASS_BARRIER(); C236_STAMP(4u);
 #if CV_CAMCAP
-    if (cv_c236_cv_pend & 2u) { C236_SET_ABS(wk + CV_C236_ME1C_AT, ME1C_RSRC1, ME1C_RSRC2); cv_c236_cv_me1f++; }
+    if (cv_c236_cv_pend & 2u) { C236_SET_ABS((uint64_t)(uintptr_t)cv_c236_cvb + CV_C236_CVB_ME1C, ME1C_RSRC1, ME1C_RSRC2); cv_c236_cv_me1f++; }
     else
 #endif
     SET_PASS(g_sh8_off[3], ME1_RSRC1, ME1_RSRC2);
@@ -869,8 +893,8 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         gv_camcap_check(zsm, 3600u, 80u, 24.f);
     }
     if (cv_c236_cvv_seq && cv_c236_cvv_seq == cv_pending_seq && cv_c236_cr_seq == cv_pending_seq && cv_c236_cr_fc &&
-        cv_c236_cr_l2 && cv_c236_work) {   /* R10: the CAMPROD pixel vote of the candidate pair (IO thread computes it) */
-        const volatile float *c1 = (const volatile float *)(cv_c236_work + CV_C236_CAM1);
+        cv_c236_cr_l2 && cv_c236_cvb) {   /* R10: the CAMPROD pixel vote of the candidate pair (IO thread computes it) */
+        const volatile float *c1 = (const volatile float *)(cv_c236_cvb + CV_C236_CVB_CAM1);
         const volatile float *fc = (const volatile float *)(uintptr_t)cv_c236_cr_fc;
         const volatile uint8_t *l2 = (const volatile uint8_t *)(uintptr_t)cv_c236_cr_l2;
         cv_np_fresh(c1, 120u * 68u * 8u); cv_np_fresh(fc, 120u * 68u * 8u); cv_np_fresh(l2, 480u * 270u);
