@@ -96,6 +96,7 @@ volatile int g_gv_cal_winner = -1;
 volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
+static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
 static volatile uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[32] = "READY";
@@ -5826,7 +5827,10 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
 {
     if (!g_mon_on) { pace_30(); return; }
     g_dbl_frames++;
-    volatile uint64_t *cnt = g_opt_early ? &g_mids_shown : &g_reals_shown;
+    // PACEFIX mode 2 (post-submit only): release the game when the previous pair's generated frame is on screen, one
+    // refresh before its real (the early-release counter): the game's CPU work gets that refresh back
+    volatile uint64_t *cnt = (g_opt_early || (!pace_pre && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) == 2))
+                             ? &g_mids_shown : &g_reals_shown;
     // Present copy (2-buffer games): release the game when the frame before the previous one is on screen, so its CPU
     // work overlaps the GPU of the previous frame (waiting for the previous one serialised them: 26 + 26 ms, 24 fps).
     int64_t step = pace_pcopy() ? 2 : 1;
@@ -6003,7 +6007,11 @@ static int pace_timer_on(void)
 // next generated frame's vblank (console 2026-11-27 CUSA08519, OURS regime: pace 24 ms, 6.5 % of the reals shown twice,
 // 29.0 fps). The frame reaches the screen on the same vblank either way; the GPU only starts earlier. Timer pacing
 // is not changed.
-static volatile int g_pacefix;
+// Mode 2 (file content "2"; empty or "1" = mode 1): as mode 1, and the post-submit wait ends when the previous pair's
+// generated frame is on screen instead of its real one (one refresh earlier). Console 2026-11-27 (auto-20261127-204823,
+// mode 1): 3.3 % of the reals still shown twice, all of them before a frame whose game time after the release was
+// >= 8 ms (19.5 % of those vs 0 % after < 3 ms): the release at "previous real on screen" left the game's CPU work
+// and its GPU frame one refresh short. The game, waiting by itself (SELF, 0.2 %), starts that work earlier.
 static uint64_t g_pacefix_t;
 static void pacefix_io(void)
 {
@@ -6011,12 +6019,13 @@ static void pacefix_io(void)
     if (g_pacefix_t && now - g_pacefix_t < 2000000ull) return;
     g_pacefix_t = now;
     FILE *f = fopen(LOG_DIR "/pacefix", "r");
-    if (f) fclose(f);
-    int on = f != NULL;
+    int on = 0;
+    if (f) { int c = fgetc(f); on = c == '2' ? 2 : 1; fclose(f); }
     if (on != __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g_pacefix, on, __ATOMIC_RELEASE);
-        lg("pacing: pacefix %s (" LOG_DIR "/pacefix): %s\n", on ? "ON" : "OFF",
-           on ? "post-submit vblank pacing (the game's frame goes to the GPU at hand-over)" : "the automatic order");
+        lg("pacing: pacefix %s mode %d (" LOG_DIR "/pacefix): %s\n", on ? "ON" : "OFF", on,
+           on == 2 ? "post-submit vblank pacing, the game released when the previous generated frame is on screen"
+           : on ? "post-submit vblank pacing (the game's frame goes to the GPU at hand-over)" : "the automatic order");
     }
 }
 // the automatic pacing order: post-submit for present-copy titles; pre-submit otherwise, post-submit with pacefix on
