@@ -4305,11 +4305,14 @@ static void probe_tick(void)
         for (int k = 0; k < 5; k++) { c[k] = __atomic_exchange_n(&g_ps_calls[k], 0u, __ATOMIC_RELAXED); w[k] = __atomic_exchange_n(&g_ps_dw[k], 0u, __ATOMIC_RELAXED); }
         double nf = fr ? (double)fr : 1.0;
         lg("GVP submits per frame (%u flips in 4 s): Submit %.2f (%.0f dw) | ForWorkload %.2f (%.0f dw) | SubmitAndFlip %.2f "
-           "(%.0f dw) | SubmitAndFlipForWorkload %.2f (%.0f dw) | VideoOutSubmitFlip %u | entries per call max %u (session %u), "
-           "calls > %u entries %u (session %u, walked by a scan %u)\n", fr, c[0] / nf, w[0] / nf, c[1] / nf,
-           w[1] / nf, c[2] / nf, w[2] / nf, c[3] / nf, w[3] / nf, c[4], __atomic_exchange_n(&g_ps_emax, 0u, __ATOMIC_RELAXED),
-           g_ps_emax_all, (unsigned)PM4_MAX_ENTRY, __atomic_exchange_n(&g_ps_big, 0u, __ATOMIC_RELAXED), g_ps_big_all,
-           g_ps_big_walked);
+           "(%.0f dw) | SubmitAndFlipForWorkload %.2f (%.0f dw) | VideoOutSubmitFlip %u\n", fr, c[0] / nf, w[0] / nf, c[1] / nf,
+           w[1] / nf, c[2] / nf, w[2] / nf, c[3] / nf, w[3] / nf, c[4]);
+        // betafix G2: its own line (the line above stays as it was for the log readers), once any call was seen
+        uint32_t emax = __atomic_exchange_n(&g_ps_emax, 0u, __ATOMIC_RELAXED);
+        uint32_t big = __atomic_exchange_n(&g_ps_big, 0u, __ATOMIC_RELAXED);
+        if (g_ps_emax_all)
+            lg("GVP submit sizes: entries per call max %u in 4 s (session %u); calls > %u entries %u in 4 s (session %u, "
+               "walked by a scan %u)\n", emax, g_ps_emax_all, (unsigned)PM4_MAX_ENTRY, big, g_ps_big_all, g_ps_big_walked);
     }
     if (!g_scan_only && now - P.t_trig > 250000u) {
         P.t_trig = now;
