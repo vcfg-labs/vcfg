@@ -714,6 +714,9 @@ static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
+#if VCFG_DEV_REMOTE
+static int g_late60_test = 0;   // dev build only: LOG_DIR/late60_test (plugin_load reads it; see there)
+#endif
 /* late60 core (host-tested: tools/tests/test_betafix2.py) */
 #define LATE60_OFF     0   // flag file '0' / 'off', a CUSA list without this title, a strike, or default on a PS4 Pro
 #define LATE60_FORCED  1   // flag file '1' / 'on' / '*' / 'all' / empty / this CUSA: any title on the canvas path
@@ -725,22 +728,15 @@ static int __attribute__((unused)) late60_scope_ok(int neo, uint32_t w, uint32_t
 {
     return !neo && w == 1920u && h == 1080u && fmt_ok && (dfmt == 10u || (dfmt == 9u && sfmt == 0x88000000u));
 }
-static int __attribute__((unused)) late60_gate(int flag, int scope_ok)
-{
-    return flag == LATE60_FORCED || (flag == LATE60_DEFAULT && scope_ok);
-}
-/* plugin_load: the file's answer (late60_decide), the console, a strike file of this title -> g_late60_flag */
-static int __attribute__((unused)) late60_boot_flag(int decided, int neo, int strike)
+static int __attribute__((unused)) late60_gate(int flag, int scope_ok) { return flag == LATE60_FORCED || (flag == LATE60_DEFAULT && scope_ok); }
+static int __attribute__((unused)) late60_boot_flag(int decided, int neo, int strike)   // plugin_load: file, console, strike
 {
     if (strike) return LATE60_OFF;
     if (decided == LATE60_DEFAULT && neo > 0) return LATE60_OFF;
     return decided;
 }
 /* one ~0.5 s fps window: the 12..40 fps class-30 streak grows, any other window (60, a hitch, a load) restarts it */
-static int __attribute__((unused)) late60_win(int wins, int cls, double rfps)
-{
-    return (cls == 30 && rfps >= 12.0 && rfps < 40.0) ? wins + 1 : 0;
-}
+static int __attribute__((unused)) late60_win(int wins, int cls, double rfps) { return (cls == 30 && rfps >= 12.0 && rfps < 40.0) ? wins + 1 : 0; }
 enum { L60_NO = 0, L60_SCOPE, L60_COUNT, L60_WAIT, L60_FIRE };
 /* tick, after a native_60fps frame 120 once the game runs at 30: NO flag off, SCOPE outside the default scope,
    COUNT streak < 8 s or memory hibernated, WAIT the game still allocates, FIRE start the late canvas set-up */
@@ -5940,6 +5936,10 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
             lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
         }
+#if VCFG_DEV_REMOTE
+        if (g_late60_test && n >= 60 && n <= INJECT_AFTER_FLIPS && !g_detected_60fps && g_game_flip_rate <= 0) { g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); lg("late60_test (dev): game runs at %.1f fps, treated as 60 fps for the frame-120 decision -> native_60fps exit; the late start then needs >= 8 s at 12..40 fps\n",
+           rfps); }
+#endif
         if (g_is_neo > 0) {
             uint32_t sec_now = (uint32_t)((now - g_t0) / (g_freq ? g_freq : 1ull));
             int log_fps = 0;
@@ -9990,6 +9990,26 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             } else if (g_auto_canvas && m == 8 && !g_bench_enabled && g_canvas_mode) {
                 STAGE("late60: off for %s by " LATE60_FILE, g_title_id);
             }
+#if VCFG_DEV_REMOTE
+            /* late60_test (dev build only): LOG_DIR/late60_test ('1' / this CUSA) makes the frame-120 decision take the
+               native_60fps exit on a title that runs at 30 (tick), so the real late60 trigger (8 s at 30 fps), the late
+               canvas set-up inside the running game, its notices and the strike arm / removal run on the console.
+               Nothing else is faked; the public build has no code for it (its object code is unchanged). */
+            g_late60_test = 0;
+            if (g_late60_flag) {
+                char tb[64];
+                int tfd = sceKernelOpen(LOG_DIR "/late60_test", 0, 0);
+                if (tfd >= 0) {
+                    long tn = (long)sceKernelRead(tfd, tb, sizeof(tb) - 1u);
+                    sceKernelClose(tfd);
+                    tb[tn > 0 ? tn : 0] = 0;
+                    g_late60_test = late60_decide(tb, g_title_id) != LATE60_OFF;
+                }
+                if (g_late60_test)
+                    STAGE("late60_test (dev): %s is treated as a 60 fps title at frame 120 (" LOG_DIR "/late60_test); delete the "
+                          "file after the test", g_title_id);
+            }
+#endif
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
