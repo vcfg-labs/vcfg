@@ -921,7 +921,9 @@ static void test_governor(void)
     arm_ownflow();
     log_clear();
     seen_t = 0u; meas = 0u;
-    for (int i = 0; i < 200; i++) {
+    /* GOVFULL: the suspicion needs a long window free of arm_ownflow's 6 ms-slack frames (96), the window without FG
+       48 and the tier's own fresh window 96 frames (was 200 frames for 24 + 24 + 24) */
+    for (int i = 0; i < 400; i++) {
         if (cv_gov_tier == CV_GOV_OFF) meas = 1u;
         run_one(50050u, 3000u, 1000u, 0.f);
         seen_t |= 1u << cv_gov_tier;
