@@ -1021,8 +1021,13 @@ static int ph_hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' &
 // file is a stage D creator (it names physhm-d.go), then send it once to the BinLoader. Never twice per game process.
 // The buffer is a temporary own block (not a static array: 64 KB of .bss would sit in every game's memory for good).
 #define PH_D_BIN_BUF 0x14000u
-static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin)
+/* ph_d_autostart's answer: SENT the .bin went out; REFUSED checked here, nothing sent; NOCONN the connect to
+   127.0.0.1:9090 failed (refused, SO_ERROR or no answer in 2 s: send_local -2), nothing sent, so no creator can come;
+   FAILED any other send error (socket, or a part of the .bin went out) */
+enum { PH_SEND_SENT = 0, PH_SEND_REFUSED, PH_SEND_NOCONN, PH_SEND_FAILED };
+static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin, int *res)
 {
+    *res = PH_SEND_REFUSED;
     const char *why = 0;
     char sig[160], m[96];
     int n = o->read_bin(PH_D_DIR "/physhm_creator.bin", g_ph_d_bin, PH_D_BIN_MAX + 1);
@@ -1073,14 +1078,17 @@ static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin)
     if (rc == 0) ph_log(o, "AUTOSTART SENT %d bytes to 127.0.0.1:%d", n, PH_D_PORT);
     else ph_log(o, "AUTOSTART SEND FAILED rc %d at %s (the game process may not reach 127.0.0.1:%d; nothing else tried)", rc,
                 m, PH_D_PORT);
+    *res = rc == 0 ? PH_SEND_SENT : rc == -2 ? PH_SEND_NOCONN : PH_SEND_FAILED;
 }
-static void ph_d_autostart(const PhOps *o)
+static int ph_d_autostart(const PhOps *o)
 {
     void *buf = 0;
     int rc = o->own_alloc(PH_D_BIN_BUF, &buf);
-    if (rc || !buf) { ph_log(o, "AUTOSTART REFUSED: no buffer (0x%08x; nothing sent)", (unsigned)rc); return; }
-    ph_d_autostart_in(o, (uint8_t *)buf);
+    if (rc || !buf) { ph_log(o, "AUTOSTART REFUSED: no buffer (0x%08x; nothing sent)", (unsigned)rc); return PH_SEND_REFUSED; }
+    int r = PH_SEND_REFUSED;
+    ph_d_autostart_in(o, (uint8_t *)buf, &r);
     o->own_free(buf, PH_D_BIN_BUF);
+    return r;
 }
 
 // One GPU read/write check of the held pool (stage C dispatch and verification). Check 1 reads the creator's page

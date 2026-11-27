@@ -5045,6 +5045,20 @@ static int fg_live_now(void)
     return g_inject_on == 8 && g_inert_reason[0] == 0;
 }
 
+#ifdef VCFG_NETPOOL
+// betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (netpool.h np_send, NP-NO-BINLOADER): one log line
+// and one notice per session; the canvas decides without the pool as for any pool failure
+static void np_loader_notice(void)
+{
+    static int told = 0;
+    if (told || !__atomic_load_n(&g_np.no_loader, __ATOMIC_ACQUIRE)) return;
+    told = 1;
+    lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
+       "player told to turn the BinLoader on\n", PH_D_PORT);
+    vn_event(VN_NP_OFF, 0, 0);
+}
+#endif
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -5076,6 +5090,9 @@ static void *io_thread(void *arg)
         opt_status_tick(sceKernelGetProcessTime());
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
+#ifdef VCFG_NETPOOL
+        np_loader_notice();
+#endif
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
             if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(cv_fault == 1 || g_fg_off || (g_detected_60fps && g_cfg.fps_lock != 30));
