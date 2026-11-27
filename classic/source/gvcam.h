@@ -30,6 +30,11 @@
 #endif
 // camcap R4 (gv.c): a watched per-frame binding NOT resolved on its own frame is not copied from the old address
 // (that copy holds another frame's constants: the pair would be F-1 / F+1 or F+1 / F+1). Default: the old behaviour.
+#ifndef GVCAM_MEM_KIND
+#define GVCAM_MEM_KIND(p) "FlexibleMemory"   // gv.c: DirectMemory on the no-vector path (CAMPROD R9b)
+#endif
+// CAMPROD R9b: 1 when one of the blocks is DirectMemory (the memory line)
+static int gvdm_kind_n(const void *a, const void *b) { return GVCAM_MEM_KIND(a)[0] == 'D' || (b && GVCAM_MEM_KIND(b)[0] == 'D'); }
 #ifndef GVCAM_STRICT_WATCH
 #define GVCAM_STRICT_WATCH() 0
 #endif
@@ -305,8 +310,11 @@ static int gvcam_ensure_mem(void)
     g_gcm = m;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     char t[220];
-    snprintf(t, sizeof(t), "GVCAM memory: cpu 0x%zx WB_ONION FlexibleMemory, gpu 0x%zx %s, 0 DirectMemory",
-             g_gcm_sz, g_gcg_sz, pool ? "in the netpool tail (0 game memory)" : "FlexibleMemory (>= 16 MB margin)");
+    int dmk = gvdm_kind_n(m, pool ? NULL : d);   /* R9b: the flexible-only line is byte-identical to before */
+    snprintf(t, sizeof(t), "GVCAM memory: cpu 0x%zx WB_ONION %s, gpu 0x%zx %s%s, %s", g_gcm_sz, GVCAM_MEM_KIND(m),
+             g_gcg_sz, pool ? "in the netpool tail (0 game memory)" : GVCAM_MEM_KIND(d),
+             pool ? "" : (GVCAM_MEM_KIND(d)[0] == 'D' ? " (no-vector path, >= 256 MB DirectMemory kept free)" : " (>= 16 MB margin)"),
+             dmk ? "DirectMemory instead of FlexibleMemory (CAMPROD R9b)" : "0 DirectMemory");
     gvcam_say(t);
     return 1;
 }

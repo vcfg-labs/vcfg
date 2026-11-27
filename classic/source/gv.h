@@ -43,6 +43,8 @@ int  gv_armed(void);
 // file /data/bb_probe/depth_dump_now). Armed only if /data/bb_probe/depth_probe lists this title or '*'; never
 // changes the generated frame. Returns 1 if armed (gv_armed() is then 1 too).
 int  gv_probe_load(void *(*alloc)(size_t len, size_t align, int type));
+// CAMPROD R9b: main.c alloc_gv_dm_only (DirectMemory with its 256 MB margin, NULL if refused), before gv_probe_load
+void gv_set_dm_only(void *(*dm)(size_t len, size_t align, int type));
 // cam_cb Stage 1 (/data/bb_probe/cam_cb): standalone camera constant-buffer observation (never changes the displayed frame)
 int  gv_cam_load(void *(*alloc)(size_t len, size_t align, int type));
 // depth_fg (canvas build): /data/bb_probe/depth_fg lists the title. gv_zfg_target fills the T# of the cached game depth

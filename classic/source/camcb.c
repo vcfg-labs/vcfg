@@ -1468,3 +1468,9 @@ int cam_wd_vote(cam_wd_t *wd, int vote)
     if (f >= CAM_WD_FAIL) { wd->tripped = 1; return 1; }
     return 0;
 }
+
+int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin, int direct_allowed)
+{
+    if (flex_query_ok && flex_free >= need && flex_free - need >= margin) return CAM_MEM_FLEX;
+    return direct_allowed ? CAM_MEM_DIRECT : CAM_MEM_OFF;
+}

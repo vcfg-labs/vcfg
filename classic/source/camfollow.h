@@ -143,8 +143,8 @@ static void camfol_io_tick(uint64_t now)
         g_cfm = m;
         __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
         char t[160];
-        snprintf(t, sizeof(t), "GVCAM cam_mv follow on: 0x%zx WB_ONION FlexibleMemory, walk <= %u us per canvas frame", sz,
-                 CF_WALK_US);
+        snprintf(t, sizeof(t), "GVCAM cam_mv follow on: 0x%zx WB_ONION %s, walk <= %u us per canvas frame", sz,
+                 GVCAM_MEM_KIND(m), CF_WALK_US);
         gvcam_say(t);
     }
     if (CF.frames && now - CF.t_log >= 10000000ull) {

@@ -309,3 +309,9 @@ int cam_cap_vote(int status, const cam_cap_check_t *k);
 #define CAM_WD_FAIL 5u
 typedef struct { uint32_t hist, n, pass, fail, still, none, tripped; } cam_wd_t;
 int cam_wd_vote(cam_wd_t *wd, int vote);
+
+// CAMPROD R9b: where a block of the camera capture / follow comes from. FlexibleMemory when the query worked and free
+// >= need + margin (16 MB: today's rule); otherwise DirectMemory when the caller allows it (the normal no-vector path,
+// main.c alloc_gv_dm_only then applies its own 256 MB DirectMemory margin and may still refuse); otherwise off.
+enum { CAM_MEM_OFF = 0, CAM_MEM_FLEX = 1, CAM_MEM_DIRECT = 2 };
+int cam_mem_pick(int flex_query_ok, size_t flex_free, size_t need, size_t margin, int direct_allowed);

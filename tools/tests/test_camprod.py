@@ -13,6 +13,10 @@
     trusted (30/30) only, never read by the canvas; the production LOCK rule is untouched (no LOCK vote from CAMPROD);
     the watchdog kills the follow (camfol_die) so camvec gets no pairs; the self-check gets the pair also when the canvas
     build captured (round 7's camvec starved it); dev-only arming.
+ C. R9b memory (the real gv.c gvcam_map_block / gvcam_unmap_block on stubs): enough FlexibleMemory -> FlexibleMemory as
+    today; below need + 16 MB on the no-vector path -> DirectMemory (main.c alloc_gv_dm_only: its 256 MB margin, no
+    FlexibleMemory fallback), kept mapped and reused; refused -> NULL and 'not mapped' (the camera stays off); a title
+    with vectors, camcap or no helper -> today's refusal.
 """
 import pathlib
 import sys
@@ -120,7 +124,7 @@ def part_b():
     ct = (SRC / 'c236tier.h').read_text(encoding='utf-8')
     gc = (SRC / 'gvcam.h').read_text(encoding='utf-8')
     # the no-vector state and the rules
-    nv = gv[gv.index('static int gvcam_novec(void)'):]
+    nv = gv[gv.index('static int gvcam_novec(void)\n{'):]
     nv = nv[:nv.index('\n}\n')]
     assert 'return !g_mvfg || __atomic_load_n(&g_mvw_gaveup, __ATOMIC_RELAXED) || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);' in nv
     assert '#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : gvcam_novec())' in gv
@@ -166,9 +170,91 @@ def part_b():
           'no canvas use, no LOCK vote, watchdog -> camfol_die, self-check pair from the build, dev-only arming')
 
 
+C_MAIN = r"""
+#include <stdio.h>
+#include <string.h>
+#include "camcb.c"
+static size_t fake_flex = 0; static int fake_fq = 0, novec = 1, g_camcap = 0, dm_left = 2, flex_maps = 0, munmaps = 0;
+static char lastsay[256];
+static uint8_t arena[8][0x20000];
+static int na = 0;
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *o) { *o = fake_flex; return fake_fq ? 0 : -1; }
+static void gvp_say(const char *s) { strncpy(lastsay, s, 255); }
+static void *gvp_map(size_t sz, size_t margin, const char *what)
+{   /* gvpairs.h: refuses below need + margin, logs it */
+    if (!fake_fq || fake_flex < sz + margin) { snprintf(lastsay, 255, "PAIRS %s: ... not mapped", what); return NULL; }
+    flex_maps++; return arena[na++];
+}
+static int sceKernelMunmap(void *p, size_t sz) { (void)p; (void)sz; munmaps++; return 0; }
+static void *dm_only(size_t sz, size_t align, int type) { (void)sz; (void)align; ASSERT(type == 0); if (dm_left <= 0) return NULL; dm_left--; return arena[na++]; }
+static int gvcam_novec(void) { return novec; }
+@FNS@
+int main(void)
+{
+    const size_t CPU = 0xc0000, M16 = 16u << 20;
+    /* the pure rule */
+    ASSERT(cam_mem_pick(1, CPU + M16, CPU, M16, 1) == CAM_MEM_FLEX);
+    ASSERT(cam_mem_pick(1, CPU + M16 - 1, CPU, M16, 1) == CAM_MEM_DIRECT);
+    ASSERT(cam_mem_pick(1, CPU + M16 - 1, CPU, M16, 0) == CAM_MEM_OFF);
+    ASSERT(cam_mem_pick(0, 1u << 30, CPU, M16, 0) == CAM_MEM_OFF && cam_mem_pick(0, 1u << 30, CPU, M16, 1) == CAM_MEM_DIRECT);
+    ASSERT(cam_mem_pick(1, 100, CPU, M16, 1) == CAM_MEM_DIRECT);   /* free < need: no unsigned wrap */
+    /* the real gvcam_map_block / gvcam_unmap_block (gv.c) */
+    g_gv_dm_only = dm_only;
+    fake_fq = 1; fake_flex = 0x3600000;                     /* CUSA08519 at frame 120: enough FlexibleMemory */
+    void *a = gvcam_map_block(CPU, M16, "cam_cb cpu");
+    ASSERT(a && flex_maps == 1 && !gvdm_is(a));
+    ASSERT(gvcam_unmap_block(a, CPU) == 0 && munmaps == 1);  /* FlexibleMemory: unmapped as before */
+    fake_flex = 0xb00000;                                    /* 11 MB in gameplay (console 035439) */
+    void *b = gvcam_map_block(CPU, M16, "cam_cb cpu");
+    ASSERT(b && gvdm_is(b) && strstr(lastsay, "DirectMemory WB_ONION instead") && strstr(lastsay, "free 0xb00000"));
+    ASSERT(gvcam_unmap_block(b, CPU) == 0 && munmaps == 1);  /* DirectMemory: kept mapped, not unmapped */
+    void *b2 = gvcam_map_block(CPU, M16, "cam_cb cpu");
+    ASSERT(b2 == b && strstr(lastsay, "reused") && dm_left == 1);   /* the kept block, no second allocation */
+    void *c = gvcam_map_block(0x10000, M16, "cam_mv follow");
+    ASSERT(c && gvdm_is(c) && dm_left == 0);
+    void *d = gvcam_map_block(0x50000, M16, "cam_cb gpu");    /* DirectMemory refused too (its 256 MB margin) */
+    ASSERT(!d && strstr(lastsay, "refused too") && strstr(lastsay, "not mapped"));
+    novec = 0;                                               /* a title WITH vectors: exactly today's refusal */
+    void *e = gvcam_map_block(CPU, M16, "cam_cb cpu");
+    ASSERT(!e && strstr(lastsay, "PAIRS cam_cb cpu: ... not mapped") && !strstr(lastsay, "DirectMemory"));
+    novec = 1; g_camcap = 1;                                 /* camcap keeps its own rule */
+    ASSERT(!gvcam_map_block(CPU, M16, "cam_cb cpu") && !strstr(lastsay, "DirectMemory"));
+    g_camcap = 0; g_gv_dm_only = NULL;                       /* no helper (host / scan-only): off */
+    ASSERT(!gvcam_map_block(CPU, M16, "cam_cb cpu"));
+    printf("C memory: enough FlexibleMemory -> FlexibleMemory (unmapped as before); 11 MB free on the no-vector path -> "
+           "DirectMemory WB_ONION, kept and reused after an unmap; DirectMemory refused -> NULL + 'not mapped'; a title with "
+           "vectors / camcap / no helper -> today's refusal\n");
+    return 0;
+}
+"""
+
+
+def part_c():
+    import test_cammv as TM
+    gv = (SRC / 'gv.c').read_text(encoding='utf-8')
+    i = gv.index('static void *(*g_gv_dm_only)(size_t, size_t, int) = NULL;')
+    j = gv.index('#define gvp_map(sz, margin, what) gvcam_map_block((sz), (margin), (what))')
+    fns = gv[i:j].replace('static int gvcam_novec(void);\n', '')
+    out = T.run_c('camprod_c', T.PRE + C_MAIN.replace('@FNS@', fns))
+    print(out, end='')
+    assert TM.cut(gv, 'static void *gvcam_map_block(').count('gvp_map(sz, margin, what)') == 1
+    gc = (SRC / 'gvcam.h').read_text(encoding='utf-8')
+    assert 'gvp_map(g_gcm_sz, GVCAM_MAP_MARGIN(), "cam_cb cpu")' in gc and 'gvp_map(g_gcg_sz, GVCAM_MAP_MARGIN(), "cam_cb gpu")' in gc
+    k = gv.index('#include "gvcam.h"')
+    assert j < k < gv.index('#undef gvp_map') < gv.index('#include "camcap.h"'), 'the routing covers gvcam.h + camfollow.h only'
+    mc = (SRC / 'main.c').read_text(encoding='utf-8')
+    dm = TM.cut(mc, 'static void *alloc_gv_dm_only(')
+    assert 'dm_avail(0x200000) >= len + 0x10000000u' in dm and 'dm_sz > 0x100000000ULL' in dm
+    assert 'alloc_dm_range(0x200000L, top_e,' in dm and 'alloc_flex' not in dm and 'alloc_dm(' not in dm
+    assert 'gv_set_dm_only(alloc_gv_dm_only); gv_probe_load(alloc_gv_dm);' in mc
+    print('C wiring: gvcam.h / camfollow.h keep their gvp_map calls (routed in gv.c), alloc_gv_dm_only = alloc_gv_dm\'s '
+          'DirectMemory rule without a FlexibleMemory fallback')
+
+
 def main():
     part_a()
     part_b()
+    part_c()
     print('test_camprod: all checks passed')
 
 

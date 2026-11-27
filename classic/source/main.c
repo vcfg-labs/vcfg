@@ -984,6 +984,20 @@ void *alloc_dm(size_t len, size_t align, int type)
     return alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), len, align, type, NULL);
 }
 
+// CAMPROD R9b: alloc_gv_dm's DirectMemory branch alone (the same rule: a > 4 GB DirectMemory size and >= len + 256 MB
+// free in 2 MB blocks; the top of DirectMemory first), with no FlexibleMemory fallback: both ranges start above 0, so
+// alloc_dm_range never maps FlexibleMemory. NULL = refused. Session lifetime like the other gv buffers (no release).
+static void *alloc_gv_dm_only(size_t len, size_t align, int type)
+{
+    size_t dm_sz = sceKernelGetDirectMemorySize();
+    if (!(dm_sz > 0x100000000ULL && dm_avail(0x200000) >= len + 0x10000000u)) return NULL;
+    long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
+    long hi_s = top_e > (long)(len + 0x2000000u) ? (top_e - (long)(len + 0x2000000u)) : 0L;
+    void *p = (hi_s > 0) ? alloc_dm_range(hi_s, top_e, len, align, type, NULL) : NULL;
+    if (!p) p = alloc_dm_range(0x200000L, top_e, len, align, type, NULL);
+    return p;
+}
+
 static void *alloc_gv_dm(size_t len, size_t align, int type)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
@@ -9900,7 +9914,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
-        if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
+        if (m == 8 && (g_canvas_mode || g_pro_try)) { gv_set_dm_only(alloc_gv_dm_only); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)
 #endif

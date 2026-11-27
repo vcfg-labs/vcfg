@@ -1606,6 +1606,59 @@ static void evp_flip(void);
 static int evp_hold_lock(void);
 static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
+// CAMPROD R9b: the capture's (gvcam.h) and the follow's (camfollow.h) blocks. FlexibleMemory first whenever it keeps the
+// margin (gvp_map: free >= need + 16 MB, today's rule); below it, on the normal no-vector path only (not camcap, the
+// title has no game vectors), DirectMemory through main.c alloc_gv_dm_only (type 0 WB_ONION, CPU rw + GPU rw: the
+// probe's DMA_DATA copies and EOP labels land in the cpu block, its colour / depth grids in the gpu block; the margin
+// is alloc_gv_dm's 256 MB in 2 MB blocks). DirectMemory blocks stay mapped for the session (the plugin releases none of
+// its gv DirectMemory): an 'unmap' keeps them for the next map of the same size. Neither: NULL, the old log line, the
+// camera stays off (GCAM.off / camfol_die), no crash. gvp_map / sceKernelMunmap are routed here for gvcam.h and
+// camfollow.h only (#undef after them).
+static void *(*g_gv_dm_only)(size_t, size_t, int) = NULL;
+void gv_set_dm_only(void *(*dm)(size_t, size_t, int)) { g_gv_dm_only = dm; }
+static int gvcam_novec(void);
+#define GVDM_N 4
+static struct { void *p; size_t sz; int busy; } g_gvdm[GVDM_N];
+static uint32_t g_gvdm_maps = 0, g_gvdm_refused = 0;
+static int gvdm_is(const void *p)
+{
+    for (int i = 0; i < GVDM_N; i++) if (p && g_gvdm[i].p == p) return 1;
+    return 0;
+}
+static void *gvcam_map_block(size_t sz, size_t margin, const char *what)
+{
+    size_t fa = 0;
+    int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0;
+    int pick = cam_mem_pick(fq, fa, sz, margin, !g_camcap && g_gv_dm_only && gvcam_novec());
+    if (pick != CAM_MEM_DIRECT) return gvp_map(sz, margin, what);   // today's path (and its refusal line)
+    void *p = NULL;
+    for (int i = 0; i < GVDM_N && !p; i++)   // a block of this size kept from an earlier 'unmap'
+        if (g_gvdm[i].p && !g_gvdm[i].busy && g_gvdm[i].sz == sz) { g_gvdm[i].busy = 1; p = g_gvdm[i].p; memset(p, 0, sz); }
+    int fresh = 0;
+    if (!p) {
+        int slot = -1;
+        for (int i = 0; i < GVDM_N && slot < 0; i++) if (!g_gvdm[i].p) slot = i;
+        if (slot >= 0) p = g_gv_dm_only(sz, 0x10000u, 0 /*WB_ONION*/);
+        if (p) { g_gvdm[slot].p = p; g_gvdm[slot].sz = sz; g_gvdm[slot].busy = 1; g_gvdm_maps++; fresh = 1; }
+    }
+    if (!p) g_gvdm_refused++;
+    char t[240];
+    snprintf(t, sizeof(t), "PAIRS %s: FlexibleMemory free 0x%zx < 0x%zx + 0x%zx kept for the game: %s", what, fa, sz, margin,
+             p ? (fresh ? "DirectMemory WB_ONION instead (no-vector path, >= 256 MB DirectMemory kept free)"
+                        : "DirectMemory WB_ONION block reused (no-vector path)")
+               : "DirectMemory refused too (needs >= 256 MB free in 2 MB blocks): not mapped");
+    gvp_say(t);
+    return p;
+}
+static int gvcam_unmap_block(void *p, size_t sz)
+{
+    for (int i = 0; i < GVDM_N; i++)
+        if (p && g_gvdm[i].p == p) { g_gvdm[i].busy = 0; return 0; }   // DirectMemory: kept mapped for the next map
+    return sceKernelMunmap(p, sz);
+}
+#define gvp_map(sz, margin, what) gvcam_map_block((sz), (margin), (what))
+#define sceKernelMunmap(p, sz) gvcam_unmap_block((p), (sz))
+#define GVCAM_MEM_KIND(p) (gvdm_is(p) ? "DirectMemory" : "FlexibleMemory")
 #define GVCAM_SPLIT_ON() (g_cammv)   // camsplit: derived ViewProj only with /data/bb_probe/cam_mv
 // CAMPROD R9: the no-vector state of the production path - no vector search for this title (not listed in mv_fg /
 // gv_scan / gv_wide), or its search gave up (this session: g_mv_done; earlier sessions: gvcache vfails >= GVC_FAIL_MAX,
@@ -1647,6 +1700,8 @@ static void camcap_offset_eval(int bank, int ci, uint32_t gw, uint32_t gh, int z
 static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const cam_vp_t *cv, double rot);
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
+#undef gvp_map            // CAMPROD R9b: the routing above ends with gvcam.h / camfollow.h
+#undef sceKernelMunmap
 #include "camcap.h"    // camcap: dev switch, the capture on a title with vectors + its self-check (inert without the file)
 #include "camraw.h"    // camraw: dev switch, raw bursts for the offline solver (inert without the file)
 
