@@ -1444,3 +1444,27 @@ int cam_vp_center(const cam_vp_t *vp, double c[3])
     }
     return cam_isfinite_d(c[0]) && cam_isfinite_d(c[1]) && cam_isfinite_d(c[2]);
 }
+
+int cam_cap_vote(int status, const cam_cap_check_t *k)
+{
+    if (!k || status != CAM_HOM_OK || k->n_far < CAM_VOTE_MIN_FAR) return CAM_VOTE_NONE;
+    if (k->med_cam_far < CAM_VOTE_MOVE_PX && k->med_zero_far < CAM_VOTE_MOVE_PX) return CAM_VOTE_STILL;
+    if (k->med_far <= CAM_VOTE_PASS_PX && k->in2_far >= 0.5f) return CAM_VOTE_PASS;
+    return CAM_VOTE_FAIL;
+}
+
+int cam_wd_vote(cam_wd_t *wd, int vote)
+{
+    if (!wd) return 0;
+    if (vote == CAM_VOTE_NONE) { wd->none++; return 0; }
+    if (vote == CAM_VOTE_STILL) { wd->still++; return 0; }
+    uint32_t m = (1u << CAM_WD_WIN) - 1u;
+    wd->hist = ((wd->hist << 1) | (vote == CAM_VOTE_FAIL ? 1u : 0u)) & m;
+    if (wd->n < CAM_WD_WIN) wd->n++;
+    if (vote == CAM_VOTE_FAIL) wd->fail++; else wd->pass++;
+    if (wd->tripped) return 0;
+    uint32_t f = 0;
+    for (uint32_t b = wd->hist; b; b &= b - 1u) f++;
+    if (f >= CAM_WD_FAIL) { wd->tripped = 1; return 1; }
+    return 0;
+}

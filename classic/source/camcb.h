@@ -292,3 +292,20 @@ int cam_cap_check_n(const cam_vp_t *prev_vp, const cam_vp_t *curr_vp, const floa
                     float cell, int zrev, double target_near, uint32_t disp_w, uint32_t disp_h, cam_cap_check_t *out);
 // camcap R4: the world position of the camera of a ViewProj (rows x, y, w of M vanish there); 1 if solvable
 int cam_vp_center(const cam_vp_t *vp, double c[3]);
+
+// CAMPROD (round 9): one self-check result (cam_cap_check) as a vote: CAM_VOTE_NONE (no matrix pair, a cut, or fewer
+// than CAM_VOTE_MIN_FAR far samples), CAM_VOTE_STILL (median camera and field motion of the far half both below
+// CAM_VOTE_MOVE_PX: says nothing), CAM_VOTE_PASS (median far error <= CAM_VOTE_PASS_PX and at least half of the far
+// samples within 2 px), else CAM_VOTE_FAIL. The rule camcap.h used since round 3, now shared.
+#define CAM_VOTE_MIN_FAR  64u
+#define CAM_VOTE_MOVE_PX  1.0f
+#define CAM_VOTE_PASS_PX  2.0f
+enum { CAM_VOTE_NONE = -1, CAM_VOTE_STILL = 0, CAM_VOTE_PASS = 1, CAM_VOTE_FAIL = 2 };
+int cam_cap_vote(int status, const cam_cap_check_t *k);
+// the watchdog of a followed camera on the normal path: the last CAM_WD_WIN moving votes (PASS / FAIL); it trips once
+// CAM_WD_FAIL of them failed. NONE and STILL votes do not enter the window (a still camera never trips it), so a camera
+// that goes wrong while moving is dropped within CAM_WD_FAIL moving checks. Returns 1 when this vote tripped it.
+#define CAM_WD_WIN  6u
+#define CAM_WD_FAIL 5u
+typedef struct { uint32_t hist, n, pass, fail, still, none, tripped; } cam_wd_t;
+int cam_wd_vote(cam_wd_t *wd, int vote);

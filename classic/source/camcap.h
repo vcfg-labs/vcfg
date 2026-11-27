@@ -18,9 +18,7 @@
 // Pure 7-bit ASCII. License: MIT / project own code.
 
 #define CAMCAP_LOG_US   20000000ull
-#define CAMCAP_MIN_FAR  64u      // far samples a check needs to vote
-#define CAMCAP_MOVE_PX  1.0f     // median camera motion of the far half below this: a still camera, no vote
-#define CAMCAP_PASS_PX  2.0f     // vote 'pass': median far error <= 2 px and >= half of the far samples within 2 px
+// the vote of a check (64 far samples, still below 1 px, pass <= 2 px with >= half within 2 px): camcb.c cam_cap_vote
 
 static int g_camcap_read = 0;
 // R5: the followed matrices of the last 8 frames (submit thread writes at gv_frame_end, IO thread reads): frame = R.frames
@@ -42,7 +40,37 @@ static struct {
     int      ck_new;                 // R7: the 20 s line printed: the next check opens a new window
     double   ck_near, ck_fx;         // R3: the target near used (0 = the matrix's own) and the matrix's fx
     uint64_t ck_t;
+    cam_wd_t wd;                     // CAMPROD R9: the watchdog of the followed camera (camrun only)
+    volatile int wd_said;            // 1 = tripped, the IO thread logs it once (2)
 } CC;
+
+// CAMPROD R9 (dev build): /data/bb_probe/camvec at load, camcap absent: follow the TRUSTED camera on the normal path
+// for camvec. Nothing of camcap's bundle: the vectors, egomo, the margins, the LOCK rule and the canvas stay as they are.
+static void camprod_load(void)
+{
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (g_camcap || !g_camcb || g_scan_only) return;
+    int fd = sceKernelOpen(GV_DIR "/camvec", 0, 0);
+    if (fd < 0) return;   // no camvec file at load: CAMPROD off, nothing runs (0 memory, 0 work, 0 logs)
+    char b[16] = {0};
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    const char *q = b;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q != '1' && *q != '2' && *q != '3' && *q != '5') return;
+    if (g_cammv) {   // the canvas reads cam_mv's follow: one consumer only
+        klog("[bb_probe] camprod (dev): camvec file present but cam_mv is armed: off (cam_mv owns the follow)\n");
+        return;
+    }
+    g_camrun = 1;
+    if (!g_zfg) { g_zfg = 1; g_zfg_cam = 1; }   // CAMLIVE as cam_mv: the depth target for cv8 / ZCAM (depth_mbs off)
+    klog("[bb_probe] camprod (dev): title %s: camvec on the normal path - the trusted (30/30) camera is followed only in "
+         "the no-vector state (no vector search, or it gave up), never read by the canvas; watchdog %u of %u moving "
+         "self-checks failed -> follow + camvec off\n", g_title, CAM_WD_FAIL, CAM_WD_WIN);
+#endif
+}
 
 void gv_camcap_load(void)
 {
@@ -51,13 +79,13 @@ void gv_camcap_load(void)
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (!g_camcb || g_scan_only) return;
     int fd = sceKernelOpen(GV_DIR "/camcap", 0, 0);
-    if (fd < 0) return;   // no file: camcap off, nothing below runs
+    if (fd < 0) { camprod_load(); return; }   // no file: camcap off (CAMPROD may arm)
     char b[256];
     long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
     sceKernelClose(fd);
     if (n < 0) n = 0;
     b[n] = 0;
-    if (!cam_cap_flag_decide(b, g_title, gvcam_same_title)) return;
+    if (!cam_cap_flag_decide(b, g_title, gvcam_same_title)) { camprod_load(); return; }
     g_camcap = 1;
     for (const char *q = b; *q; q++)   // token r2: the round-2 behaviour (549965a) for A/B
         if ((q == b || q[-1] == ' ' || q[-1] == ',' || q[-1] == '\n' || q[-1] == '\t') && (q[0] == 'r' || q[0] == 'R') &&
@@ -100,6 +128,8 @@ static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const c
 }
 
 int gv_camcap_on(void) { return g_camcap; }
+// CAMPROD R9: camvec may run (camcap, or the normal-path follow armed at load); the pair still needs a live follow
+int gv_camvec_allowed(void) { return g_camcap || g_camrun; }
 
 // R3: some watched candidate has a matrix and at least one good check (the follow may start, untrusted)
 static int camcap_untrusted_ok(void)
@@ -131,6 +161,7 @@ static double camcap_target_near(const cam_vp_t *cur, int zrev)
 // before (camfollow.h: the canvas asks at its build of frame T, before gv_frame_end(T)); capture M_T now
 static volatile uint32_t g_cvdrive_frame = 0;   // R7: camvec captured this gv frame at the canvas build
 static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok);
+static void camcap_note(uint32_t seq, int got, const cam_vp_t *oldp, int old_ok);
 static void camcap_frame_end(void)
 {
     uint32_t seq = ++CC.seq;
@@ -140,6 +171,15 @@ static void camcap_frame_end(void)
     cam_vp_t old;
     int old_ok = 0;
     int got = camcap_capture(seq, &old, &old_ok);   // R7: the cheap path, else the walk (copies the CB, keeps CF.vp / CF.seq)
+    camcap_note(seq, got, &old, old_ok);
+}
+
+// R9: one captured matrix of seq: the ring for the offset evaluation and the (T-1, T) pair for the self-check. Round 7's
+// camvec captured at the build and camcap_frame_end then returned early, so the check never had a pair (console runs
+// of 827f611: 'CAMCAP check: none yet' in every window while camvec had 600 pairs per 20 s)
+static void camcap_note(uint32_t seq, int got, const cam_vp_t *oldp, int old_ok)
+{
+    cam_vp_t old = *oldp;
     int tab = 0;
     if (got && old_ok) { cam_hom_t hh; tab = cam_homography(&old, &CF.vp, &hh) == CAM_HOM_OK; }
     if (!(got && CF.ok && CF.seq == seq)) return;
@@ -175,7 +215,7 @@ static void camcap_skip(void)
 // submit thread, the 2.36 tier's harvest (c236tier.h, every 20 s, ZCAM on): zs = the harvested frame's samples
 void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell)
 {
-    if (!g_camcap || !zs || !n) return;
+    if (!(g_camcap || g_camrun) || !zs || !n) return;
     gvcam_zsnap_t z;
     int zrev = gvcam_depth_snap(&z) ? z.zrev : 1;
     cam_cap_check_t a, b;
@@ -197,11 +237,17 @@ void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float ce
     CC.ck_n++;
     CC.ck_t = sceKernelGetProcessTime();
     __atomic_add_fetch(&CC.ver, 1u, __ATOMIC_ACQ_REL);
-vote:
-    if (ha && GCAM.trusted_any && a.status == CAM_HOM_OK && a.n_far >= CAMCAP_MIN_FAR) {   // R3: untrusted checks do not vote
-        if (a.med_cam_far < CAMCAP_MOVE_PX && a.med_zero_far < CAMCAP_MOVE_PX) CC.still_n++;
-        else if (a.med_far <= CAMCAP_PASS_PX && a.in2_far >= 0.5f) CC.pass_n++;
-        else CC.fail_n++;
+vote:;
+    int vote = (ha && GCAM.trusted_any) ? cam_cap_vote(a.status, &a) : CAM_VOTE_NONE;   // R3: untrusted checks do not vote
+    if (vote == CAM_VOTE_STILL) CC.still_n++;
+    else if (vote == CAM_VOTE_PASS) CC.pass_n++;
+    else if (vote == CAM_VOTE_FAIL) CC.fail_n++;
+    if (g_camrun) {   // R9: the watchdog of the normal path; no LOCK vote (the production LOCK rule stays)
+        if (ha && GCAM.trusted_any && cam_wd_vote(&CC.wd, vote)) {
+            camfol_die("CAMPROD watchdog: the followed camera failed the self-check");   // follow off: no camvec pairs
+            __atomic_store_n(&CC.wd_said, 1, __ATOMIC_RELEASE);
+        }
+        return;
     }
     // the vote for SEARCH -> LOCKED (cam_confirmed_holding reads g_cammv_conf): the check stands in for the canvas's
     int conf = CC.pass_n >= 2u && CC.pass_n >= 2u * CC.fail_n;
@@ -292,11 +338,14 @@ static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok)
 // R7: the canvas build of seq (CV_CAMCAP, c236tier.h): this frame's pair for cv8
 int gv_camvec_pair(uint32_t seq, int zrev, float h[16])
 {
-    if (!g_camcap || !g_cfm || !camfol_on()) return 0;
+    if (!(g_camcap || g_camrun) || !g_cfm || !camfol_on()) return 0;
     g_cvdrive_frame = R.frames;
     cam_vp_t old;
     int old_ok = 0;
-    if (!camcap_capture(seq, &old, &old_ok) || !old_ok) return 0;
+    int got = camcap_capture(seq, &old, &old_ok);
+    CC.frames++;
+    camcap_note(seq, got, &old, old_ok);   /* R9: the self-check's pair (the follow's seq of this build) */
+    if (!got || !old_ok) return 0;
     cam_hom_t hom;
     if (cam_homography(&old, &CF.vp, &hom) != CAM_HOM_OK) return 0;   // cut, FOV jump, Z mode change: skipped
     cam_hom_zfix_n(&hom, &CF.vp, zrev, camcap_target_near(&CF.vp, zrev));
@@ -362,10 +411,61 @@ static int camcap_stuck_retry(int st0, int st1, int d0, int d1)
     return 1;
 }
 
+// R9: the CAMPROD line (IO thread, every 20 s): gvcam state, follow, the window's most-moving self-check, the watchdog
+static void camprod_io_line(void)
+{
+    int bi = -1;
+    for (int i = 0; i < GCAM.ncand; i++) {
+        const gvcam_cand_t *c = &GCAM.cand[i];
+        if (!c->used) continue;
+        if (bi < 0 || c->tr.trusted > GCAM.cand[bi].tr.trusted ||
+            (c->tr.trusted == GCAM.cand[bi].tr.trusted && c->tr.good > GCAM.cand[bi].tr.good)) bi = i;
+    }
+    const gvcam_cand_t *c = bi >= 0 ? &GCAM.cand[bi] : NULL;
+    cam_cap_check_t a;
+    int ha = 0;
+    uint32_t ckn = 0;
+    for (int k = 0; k < 3; k++) {
+        uint32_t v0 = __atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE);
+        if (v0 & 1u) continue;
+        a = CC.ck; ha = CC.ck_have; ckn = CC.ck_n;
+        if (__atomic_load_n(&CC.ver, __ATOMIC_ACQUIRE) == v0) break;
+        ha = 0;
+    }
+    const char *st;
+    if (CC.wd.tripped) st = "DROPPED: watchdog";
+    else if (CF.dead) st = "DROPPED: follow off";
+    else if (!gvcam_novec()) st = "inactive: the title has game vectors (search on or trusted)";
+    else st = camcap_state();
+    char t[480];
+    snprintf(t, sizeof(t), "CAMPROD %s | %s %u/%u | follow frames %u used %u walks %u cheap %u miss %u nocopy %u bad %u | check #%u "
+             "%s far med %.2f px |cam| %.2f in2 %.0f%% | votes pass %u fail %u still %u | watchdog %u of last %u failed%s",
+             st, c && c->tr.trusted ? "trusted" : "trust", c ? c->tr.good : 0u, CAM_TRUST_TARGET, CF.frames, CF.used, CF.walks,
+             CQ.hits, CQ.misses, CF.nocopy, CF.bad, ckn, ha ? "moving pair" : "no pair", ha ? (double)a.med_far : -1.0,
+             ha ? (double)a.med_cam_far : -1.0, ha ? 100.0 * a.in2_far : 0.0, CC.pass_n, CC.fail_n, CC.still_n,
+             (unsigned)__builtin_popcount(CC.wd.hist), CC.wd.n, CC.wd.tripped ? " -> follow + camvec OFF" : "");
+    gvcam_say(t);
+    CC.ck_new = 1;
+}
+
 // IO thread: one line per 20 s
 static void camcap_io_tick(uint64_t now)
 {
-    if (!g_camcap) return;
+    if (!g_camcap && !g_camrun) return;
+    if (g_camrun) {
+        if (__atomic_load_n(&CC.wd_said, __ATOMIC_ACQUIRE) == 1) {
+            __atomic_store_n(&CC.wd_said, 2, __ATOMIC_RELEASE);
+            char t[200];
+            snprintf(t, sizeof(t), "CAMPROD watchdog tripped: %u of the last %u moving self-checks failed (pass %u fail %u in "
+                     "total): follow and camvec off for this session", (unsigned)__builtin_popcount(CC.wd.hist), CC.wd.n,
+                     CC.wd.pass, CC.wd.fail);
+            gvcam_say(t);
+        }
+        if (CC.t_log && now - CC.t_log < CAMCAP_LOG_US) return;
+        CC.t_log = now;
+        camprod_io_line();
+        return;
+    }
     if (CC.t_log && now - CC.t_log < CAMCAP_LOG_US) return;
     CC.t_log = now;
     int bi = -1;

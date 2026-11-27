@@ -178,6 +178,7 @@ void gv_cam_mv_confirm(int on);
 // ZCAM harvest (zs8 samples n x {u, v, rho, w} on a gw-wide grid of 'cell' px), only where main.c sets CV_CAMCAP
 void gv_camcap_load(void);
 int  gv_camcap_on(void);
+int  gv_camvec_allowed(void);   // CAMPROD R9: camcap, or camvec on the normal path (dev)
 void gv_camcap_check(const volatile float *zs, uint32_t n, uint32_t gw, float cell);
 // camraw (dev switch /data/bb_probe/camraw, camraw.h): load after gv_camcap_load; the canvas pairs its seq with the
 // game frame (gv_camraw_seq at the build) and hands the harvested tier data over (gv_camraw_harvest), CV_CAMCAP only

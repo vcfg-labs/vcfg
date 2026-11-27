@@ -362,7 +362,7 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
         const char *q = b;
         while (*q == ' ' || *q == '\t') q++;
         uint32_t m = *q == '1' ? 1u : *q == '2' ? 2u : *q == '3' ? 3u : *q == '5' ? 5u : 0u;
-        if (!gv_camcap_on()) m = 0u;
+        if (!gv_camvec_allowed()) m = 0u;   /* camcap, or CAMPROD (R9: normal path, trusted follow) */
         __atomic_store_n(&cv_c236_cvm, m, __ATOMIC_RELEASE);
         if (m != cv_c236_cvm_logged) {
             lg("C236: camvec %s (" CV_C236_CV_FILE ")\n", m == 1u ? "me3 centre by the reach rule RW + me1 slot 9" :
@@ -480,7 +480,7 @@ static int cv_c236_alloc(const char *when)
     memcpy(w + CV_C236_ZC8_AT, zc8_code, ZC8_NWORDS * 4u);
     memcpy(w + CV_C236_ZG8_AT, zg8_code, ZG8_NWORDS * 4u);
 #if CV_CAMCAP
-    if (gv_camcap_on()) {   /* CAMVEC code in the A3 tail (unused there otherwise), only under the dev switch */
+    if (gv_camvec_allowed()) {   /* CAMVEC code in the A3 tail (unused there otherwise), dev switch / CAMPROD */
         memcpy(w + CV_C236_CV8_AT, cv8_code, CV8_NWORDS * 4u);
         memcpy(w + CV_C236_ME3C_AT, me3c_code, ME3C_NWORDS * 4u);
         memcpy(w + CV_C236_ME1C_AT, me1c_code, ME1C_NWORDS * 4u);
@@ -854,7 +854,7 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     }
     cv_c236_win += sum;
 #if CV_CAMCAP
-    if (cv_c236_zcp && cv_c236_work && gv_camcap_on() && (cv_c236_n & 7u) == 0u) {   /* camcap R7: every 8th tier frame, */
+    if (cv_c236_zcp && cv_c236_work && gv_camvec_allowed() && (cv_c236_n & 7u) == 0u) {   /* camcap R7: every 8th tier frame, */
         const volatile float *zsm = (const volatile float *)(cv_c236_work + CV_C236_ZSAMP);   /* the most-moving one kept */
         cv_np_fresh(zsm, 3600u * 16u);
         gv_camcap_check(zsm, 3600u, 80u, 24.f);

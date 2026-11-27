@@ -627,6 +627,10 @@ static int g_cammv = 0;
 // search, the follow and the self-check against the 2.36 field run (g_cammv = 1 for the follow, gv_cam_mv_on() 0)
 static int g_camcap = 0;
 static int g_camcap_r2 = 0;   // camcap R4: token r2 in the camcap file = the round-2 behaviour (549965a) for A/B
+// CAMPROD R9 (dev build, camcap.h): /data/bb_probe/camvec present at load WITHOUT camcap and without cam_mv: the trusted
+// (30/30) camera is followed on the normal path for camvec (gv_frame_end / the 2.36 tier's build), never read by the
+// canvas, dropped by the self-check watchdog; it runs only while the title is in the no-vector state (gvcam_novec)
+static int g_camrun = 0;
 // CAMLIVE: cam_mv reads the scanner's depth target itself (xcam8); without depth_fg / mv_fg the target is armed for
 // cam_mv only and depth_mbs never gets it (gv_zfg_mbs 0): the 'squares' path stays off
 static int g_zfg_cam = 0;
@@ -1603,6 +1607,21 @@ static int evp_hold_lock(void);
 static void evp_tick(uint64_t now);
 #include "gvpairs.h"   // profile v2 motion pairs (REPORT_PAIRS.txt): uses the statics above
 #define GVCAM_SPLIT_ON() (g_cammv)   // camsplit: derived ViewProj only with /data/bb_probe/cam_mv
+// CAMPROD R9: the no-vector state of the production path - no vector search for this title (not listed in mv_fg /
+// gv_scan / gv_wide), or its search gave up (this session: g_mv_done; earlier sessions: gvcache vfails >= GVC_FAIL_MAX,
+// g_mvw_gaveup). A title with game vectors never is in it before its search ends, so nothing below changes for it.
+static int gvcam_novec(void)
+{
+    return !g_mvfg || __atomic_load_n(&g_mvw_gaveup, __ATOMIC_RELAXED) || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED);
+}
+// CAMPROD R9: camcap's gvcam rules (R4 strict watch, R5 stuck-probe retry) on the normal path of a no-vector title;
+// under camcap exactly as before (token r2 = the old rules)
+#define GVCAM_RULES() (g_camcap ? !g_camcap_r2 : gvcam_novec())
+// the follow runs for cam_mv (the canvas reads it) or for CAMPROD (camvec only, no-vector state)
+#define CF_RUN() (g_cammv || (g_camrun && gvcam_novec()))
+// the follow's copy rules (R5 CS flag / prefer_gpu, R6b memory type) only for a follow guarded by the self-check:
+// camcap, or CAMPROD (its watchdog); cam_mv's follow (the canvas reads it, no watchdog) keeps the old rules
+#define CF_RULES() (g_camcap ? !g_camcap_r2 : (g_camrun && !g_cammv && gvcam_novec()))
 #define GVCAM_MAP_MARGIN() (g_camcap ? (2u << 20) : (16u << 20))   // camcap: 2 MB like the pairs control block
 #define CF_MAP_MARGIN() GVCAM_MAP_MARGIN()
 // camcap R3: follow the best candidate from its first good check (the self-check runs untrusted, labelled so)
@@ -1612,17 +1631,17 @@ static int camcap_untrusted_ok(void);
 // camcap R5: a VS / PS buffer that is also bound in a CS is still CPU-written (CUSA08519 vs:4:8, cs_taa 1): follow it
 // R6b: under camcap prefer_gpu does not mean GPU-written either: gvcam sets it when its own (WB_ONION-only) CPU copy
 // found nothing; the follow reads any CPU-readable memory (CF_CPU_NEED) and refuses only a CS-stage binding
-#define CF_GPU_ONLY(flags, stage, prefer) ((g_camcap && !g_camcap_r2) ? \
+#define CF_GPU_ONLY(flags, stage, prefer) (CF_RULES() ? \
     ((stage) == CAM_STAGE_CS || (((flags) & PM4_CAMF_CS) && !((flags) & (PM4_CAMF_VS | PM4_CAMF_PS)))) : \
     (((flags) & PM4_CAMF_CS) || (stage) == CAM_STAGE_CS || (prefer)))
-#define CF_CPU_NEED ((g_camcap && !g_camcap_r2) ? PROT_CPU_READ : (PROT_CPU_READ | MEM_WB_ONION))
-#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (g_camcap && !g_camcap_r2 && camcap_stuck_retry((st0), (st1), (d0), (d1)))
+#define CF_CPU_NEED (CF_RULES() ? PROT_CPU_READ : (PROT_CPU_READ | MEM_WB_ONION))
+#define GVCAM_STUCK_RETRY(st0, st1, d0, d1) (GVCAM_RULES() && camcap_stuck_retry((st0), (st1), (d0), (d1)))
 #define GVCAM_OFFSET_EVAL(bank, ci, gw, gh, zrev_t, eff_zrev, ev) \
     do { if (g_camcap && !g_camcap_r2) camcap_offset_eval((bank), (ci), (gw), (gh), (zrev_t), (eff_zrev), (ev)); } while (0)
 static int camcap_stuck_retry(int st0, int st1, int d0, int d1);
 static void camcap_offset_eval(int bank, int ci, uint32_t gw, uint32_t gh, int zrev_t, int eff_zrev, const cam_eval_t *ev);
 // camcap R4: strict watch (no copy from a stale address), the pair line, the scene near only without the token r2
-#define GVCAM_STRICT_WATCH() (g_camcap && !g_camcap_r2)
+#define GVCAM_STRICT_WATCH() (GVCAM_RULES())
 #define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)
 #define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { if (g_camcap) camcap_pair_log((bank), (w), (ci), (pv), (cv), (rot)); } while (0)
 static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const cam_vp_t *cv, double rot);
@@ -1747,7 +1766,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     }
     if (!g_live || !count || count > PM4_MAX_ENTRY || !dcb || !dcbSz) return 0;
     if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
-        if (g_cammv) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
+        if (CF_RUN()) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
         if (g_camraw) camraw_defer(count, dcb, dcbSz);   // camraw: the burst's list
         return 0;
     }
@@ -1758,7 +1777,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     if (g_probe && g_gp_pend >= 0) npre += gvp_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     if (g_camcb && g_gcm_pend >= 0) npre += gvcam_prepend(od + npre, os + npre, oc + npre, ocs + npre, count + npre, is_flip);
     if (g_camcb) gvcam_defer_submit(count, dcb, dcbSz);
-    if (g_cammv) camfol_defer_locked(count, dcb, dcbSz);   // camnet: the follow's list of this frame
+    if (CF_RUN()) camfol_defer_locked(count, dcb, dcbSz);   // camnet: the follow's list of this frame
     if (g_camraw) camraw_defer_locked(count, dcb, dcbSz);   // camraw: the burst's list of this frame
     nout = npre;
     if (!R.mode || R.pf.abort || g_freeze) goto out;
@@ -2033,9 +2052,9 @@ void gv_frame_end(void)
         evp_flip();    // evidence pack, part A rounds only
     }
     if (!g_live) return;
-    if (g_camcap) camcap_frame_end();   // camcap: capture M_T before the list is spent
+    if (g_camcap || g_camrun) camcap_frame_end();   // camcap / CAMPROD: capture M_T before the list is spent
     if (g_camraw) camraw_frame_end();   // camraw: one frame of a burst (after the follow's capture)
-    if (g_cammv) camfol_frame_end();   // camnet: the follow's command buffer list of this frame is spent
+    if (CF_RUN()) camfol_frame_end();   // camnet: the follow's command buffer list of this frame is spent
     gv_frame_end_walk();
 }
 
@@ -5242,8 +5261,8 @@ void gv_io_tick(void)
             ((g_gcm || g_gcg) && (GCAM.trusted_any || g_scan_done || g_scan_only || __atomic_load_n(&GCAM.done, __ATOMIC_ACQUIRE)))))
             gvcam_tick(io_now, GC.init);
         if (g_live && g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
-        if (g_cammv) camfol_io_tick(io_now);
-        if (g_camcap) camcap_io_tick(io_now);
+        if (CF_RUN()) camfol_io_tick(io_now);
+        if (g_camcap || g_camrun) camcap_io_tick(io_now);
         if (g_camraw) camraw_io_tick(io_now);
         if (g_egomo) egomo_io_tick(io_now);
         if (g_scan_only == 2) g_live = 0;
@@ -5449,7 +5468,7 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
 #ifdef GVCAM_MAX_CAND
     if (!g_egomo) {
-        if (g_gvscan && !g_scan_mbs && !g_cammv && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;   // CAMLIVE
+        if (g_gvscan && !g_scan_mbs && !g_cammv && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) && !g_camrun) return 0;   // CAMLIVE
         if (g_zfg_cam && CF.dead) return 0;   // CAMLIVE: cam_mv follow off without depth_fg -> stop reading depth
     }
 #endif
@@ -6123,9 +6142,9 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
 // CAMNET-b Z2: a VideoOut flip that ends without gv_frame_end (FG skipped this frame): the follow's list is spent too
 void gv_cam_mv_flip(void)
 {
-    if (g_camcap) camcap_skip();
+    if (g_camcap || g_camrun) camcap_skip();
     if (g_camraw) camraw_skip();
-    if (g_cammv) camfol_frame_end();
+    if (CF_RUN()) camfol_frame_end();
 }
 
 // F1: captures in a row whose camera matrix bytes did not change (a still camera or a stale CB)

@@ -24,6 +24,10 @@
 #ifndef CF_CPU_NEED
 #define CF_CPU_NEED (PROT_CPU_READ | MEM_WB_ONION)
 #endif
+// CAMPROD R9 (gv.c): the follow also runs for camvec on the normal path (no canvas use)
+#ifndef CF_RUN
+#define CF_RUN() (g_cammv)
+#endif
 #ifndef CF_FOLLOW_ARMED
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any)
 #endif
@@ -95,13 +99,13 @@ static void camfol_die(const char *why)
 // the follow runs: armed, the camera trusted by gvcam, not dead
 static int camfol_on(void)
 {
-    return g_cammv && g_camcb && !g_scan_only && CF_FOLLOW_ARMED() && !CF.dead;
+    return CF_RUN() && g_camcb && !g_scan_only && CF_FOLLOW_ARMED() && !CF.dead;
 }
 
 // submit thread, g_lock held by the caller: keep this call's command buffers for the walk at the canvas build
 static void camfol_defer_locked(uint32_t count, void *dcb[], uint32_t *dcbSz)
 {
-    if (!g_cammv || !g_cfm || !camfol_on() || !count || !dcb || !dcbSz) return;
+    if (!g_cfm || !camfol_on() || !count || !dcb || !dcbSz) return;   // camfol_on() includes CF_RUN()
     // CAMNET-b Z2: frames that end without gv_frame_end (FG skipped) must not pile up old command buffers: a full
     // list starts over with this call (the newest submits are the ones the next canvas frame needs)
     if (g_cfm->dq.n + count > PM4_DEFER_MAX) pm4_defer_reset(&g_cfm->dq);
@@ -111,7 +115,7 @@ static void camfol_defer_locked(uint32_t count, void *dcb[], uint32_t *dcbSz)
 // submit thread, LOCKED search (gv_rewrite returns before its own work): the same with the lock taken here
 static void camfol_defer(uint32_t count, void *dcb[], uint32_t *dcbSz)
 {
-    if (!g_cammv || !g_cfm || !camfol_on()) return;
+    if (!g_cfm || !camfol_on()) return;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return;
     camfol_defer_locked(count, dcb, dcbSz);
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
@@ -120,7 +124,7 @@ static void camfol_defer(uint32_t count, void *dcb[], uint32_t *dcbSz)
 // submit thread, gv_frame_end: this frame's list is spent
 static void camfol_frame_end(void)
 {
-    if (!g_cammv || !g_cfm) return;
+    if (!CF_RUN() || !g_cfm) return;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return;
     pm4_defer_reset(&g_cfm->dq);
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
@@ -129,7 +133,7 @@ static void camfol_frame_end(void)
 // IO thread: map the block once the camera is trusted (no submit-thread syscalls)
 static void camfol_io_tick(uint64_t now)
 {
-    if (!g_cammv) return;
+    if (!CF_RUN()) return;
     if (!g_cfm && camfol_on()) {
         size_t sz = (sizeof(camfol_mem_t) + 0xFFFFu) & ~(size_t)0xFFFFu;
         camfol_mem_t *m = (camfol_mem_t *)gvp_map(sz, CF_MAP_MARGIN(), "cam_mv follow");
@@ -158,7 +162,7 @@ static void camfol_io_tick(uint64_t now)
 // submit thread (canvas build of frame seq): 1 + the xcam8 table h[16] when the trusted camera gives M_T and M_{T-1}
 int gv_cam_mv_capture(uint32_t seq, float h[16])
 {
-    if (!g_cammv || !g_cfm || !camfol_on()) return 0;
+    if (!g_cfm || !camfol_on()) return 0;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) { CF.busy++; return 0; }
     gvcam_plan_t pl;
     gvcam_plan_read(&pl);
