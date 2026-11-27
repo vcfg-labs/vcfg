@@ -368,9 +368,22 @@ enum { CAM_TS_EV_NONE = 0, CAM_TS_EV_TRUSTED = 1, CAM_TS_EV_SWITCH = 2, CAM_TS_E
 // R11b (rule 3): a watchdog drop goes back to searching (vote only) and needs K << drops passes; CAM_TS_DROPS_MAX drops
 // in a session = off
 #define CAM_TS_DROPS_MAX 3u
+// R12c: while searching, the fails that count against a candidate must be spread out: a fail within CAM_TS_FAIL_SPACE_US
+// of the last COUNTED fail belongs to the same episode (it still breaks the pass run, but does not add to the M fails).
+// Nothing in the tier tells the vote that the picture is a transition (run C: a scene change rated a confident field,
+// 4 fails in 0.8 s dropped the right camera), so a candidate is failed only by CAM_TS_M episodes >= 2 s apart (>= 6 s of
+// failing). The caller sets now_us before cam_ts_vote (0 = no clock: every fail counts, as before).
+#define CAM_TS_FAIL_SPACE_US 2000000ull
 typedef struct { int state; uint32_t run, cand_fail, switches, pass, fail, still, none; cam_wd_t wd; float t0x, t0y, dmot;
-                 uint32_t drops, k_need; } cam_ts_t;
+                 uint32_t drops, k_need; uint64_t now_us, fail_t; uint32_t fail_burst; } cam_ts_t;
 int cam_ts_vote(cam_ts_t *ts, int vote, float tx, float ty);
+// R12c: a searched candidate that gave no vote at all (never captured, or no verified pair) for CAM_TS_IDLE_US and
+// CAM_TS_IDLE_FRAMES tier frames (the tier runs only in play) is dropped; the search goes round again with every earlier
+// failed candidate, at most CAM_TS_IDLE_MAX times a session (the cost of a round is the bounded follow walks only).
+#define CAM_TS_IDLE_US 20000000ull
+#define CAM_TS_IDLE_FRAMES 450u
+#define CAM_TS_IDLE_MAX 16u
+int cam_ts_idle(uint64_t now_us, uint64_t t_act, uint32_t tier_frames, uint32_t idle_drops);
 // the kind of the pair the follow gives a tier frame: 0 none (dropped), 1 the vote only (searching, or a witness frame),
 // 2 consumed by me3r / me1c; *n counts the trusted pairs (the witness cadence)
 int cam_ts_frame_kind(int state, uint32_t *n, float cam_px);

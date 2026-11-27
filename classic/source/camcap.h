@@ -521,6 +521,9 @@ static struct {
     uint32_t applied_gen;            // R11: the generation the follow (submit thread) has reset itself for
     uint32_t unverified_pairs, rearms, none_weak;   // R11b
     uint32_t wit_n;                  // R11: trusted pairs (witness cadence, submit thread)
+    uint64_t t_act;                  // R12c: the last vote of the candidate (or its pick), IO thread
+    volatile uint32_t idle_frames;   // R12c: tier frames since then (submit thread counts, IO thread resets)
+    uint32_t idle_drops;             // R12c: candidates dropped for giving no vote
     uint32_t none_blocks, none_reach, none_ambig, busy_drops, gen_drops;
     cam_pv_t last;                   // the last moving pair (pass / fail)
     int      have_last;
@@ -616,6 +619,7 @@ static void camtrust_pick(void)
     CT.base = c->base; CT.off_dw = c->off_dw; CT.layout = c->layout; CT.ci = bi; CT.fx = c->fx;
     __atomic_add_fetch(&CT.gen, 1u, __ATOMIC_ACQ_REL);
     CT.picks++;
+    CT.t_act = sceKernelGetProcessTime(); CT.idle_frames = 0; CT.ts.fail_t = 0;   // R12c
     // R11 (review 8): the follow's state is reset by the follow's own thread (camtrust_apply, at its next capture)
     __atomic_store_n(&CT.have, 1, __ATOMIC_RELEASE);
     char t[220];
@@ -631,6 +635,23 @@ static void camtrust_io(void)
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (!g_camrun || CT.ts.state == CAM_TS_DROPPED) return;
     if (!__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && gvcam_no_vectors()) camtrust_pick();
+    uint64_t now = sceKernelGetProcessTime();
+    if (__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && CT.ts.state == CAM_TS_SEARCH &&
+        cam_ts_idle(now, CT.t_act, CT.idle_frames, CT.idle_drops)) {
+        // R12c: no vote for 20 s of play (never captured, or no verified pair): drop it and go round again, the
+        // candidates failed earlier included (run C: the right camera failed in a transition, the next one never captured)
+        CT.idle_drops++;
+        char ti[300];
+        snprintf(ti, sizeof(ti), "CAMPROD candidate #%d %010llx +%u dw gave no vote in %llu s (%u tier frames, follow walks %u, "
+                 "not found %u): dropped, the search goes round again with the %u failed candidates (idle drop %u of %u)", CT.ci,
+                 (unsigned long long)CT.base, CT.off_dw, (unsigned long long)((now - CT.t_act) / 1000000ull),
+                 (unsigned)CT.idle_frames, CF.walks, CF.notfound, CT.nfailed, CT.idle_drops, CAM_TS_IDLE_MAX);
+        gvcam_say(ti);
+        CT.failed[0].base = CT.base; CT.failed[0].off_dw = CT.off_dw; CT.failed[0].layout = CT.layout;
+        CT.nfailed = 1; CT.rounds++;
+        CT.ts.cand_fail = 0; CT.ts.run = 0; CT.ts.dmot = 0.f;
+        camtrust_pick();
+    }
     if (!__atomic_load_n(&CTM.full, __ATOMIC_ACQUIRE)) return;
     cam_pv_t v;
     int vote = cam_vote_pair(CTM.cam, CTM.f, CTM.l2, CTM.l2p, &v);
@@ -638,6 +659,7 @@ static void camtrust_io(void)
     __atomic_store_n(&CTM.full, 0, __ATOMIC_RELEASE);
     if (g != __atomic_load_n(&CT.gen, __ATOMIC_ACQUIRE)) { CT.gen_drops++; return; }   // the pair of an earlier candidate
     CT.votes_n++;
+    CT.t_act = now; CT.idle_frames = 0;   // R12c: the candidate voted
     if (vote == CAM_VOTE_FAIL || (vote == CAM_VOTE_NONE && v.why == CAM_PV_WHY_WEAK) || CTM.witness) {   // R11b: own line
         char tv[260];
         snprintf(tv, sizeof(tv), "CAMPROD vote %s: kind %s, cam med %.2f px (on confident blocks %.2f), zero %.2f, trans %.2f, "
@@ -658,6 +680,7 @@ static void camtrust_io(void)
     }
     if (vote == CAM_VOTE_PASS || vote == CAM_VOTE_FAIL) { CT.last = v; CT.have_last = 1; }
     int was = CT.ts.state;
+    CT.ts.now_us = now;   // R12c: fails of one episode (< CAM_TS_FAIL_SPACE_US apart) count once
     int ev = cam_ts_vote(&CT.ts, vote, v.tx, v.ty);   // R11: with the field's motion (the change rule)
     if (was != CT.ts.state) __atomic_store_n(&CT.ts.state, CT.ts.state, __ATOMIC_RELEASE);
     char t[260];
@@ -700,6 +723,7 @@ int gv_camvec_pair(uint32_t seq, int zrev, float h[16])
     (void)seq;   // R10b: the follow's own numbering (camcap_frame_end gives this gv frame CC.seq + 1)
     if (!(g_camcap || g_camrun) || !g_cfm || !camfol_on()) return 0;
     if (g_camrun && !__atomic_load_n(&CT.have, __ATOMIC_ACQUIRE)) return 0;
+    if (g_camrun) CT.idle_frames++;   // R12c: a tier frame (play) for the candidate's idle clock
     uint32_t fs = CC.seq + 1u;
     if (g_cvpair_fs == fs) {   // R11 (review 9): a repeat build of this game frame: the same pair, no second capture
         if (g_cvpair_ret) memcpy(h, g_cvpair_h, sizeof(g_cvpair_h));

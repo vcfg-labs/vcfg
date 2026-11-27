@@ -1576,7 +1576,7 @@ static void gvcam_state_line(uint64_t now, int final)
     if (GCAM.trusted_any) why = "trusted 30/30";
     else if (GCAM.off) why = GCAM.nomem ? "off: FlexibleMemory below cpu block + 16 MB margin" : "off";
     else if (GCAM.stuck) why = "stopped: probe fragment did not retire";
-    else if (g_scan_only) why = "off: scan-only";
+    else if (g_scan_only) why = "camera not run: FG off (scan-only)";
     else if (g_scan_done) why = "stopped: velocity search over (scan_done), depth and scans gone";
     else if (!GCAM.scans_seen) why = "waiting: no game scan (>= 128 draws) yet";
     else if (!GCAM.ncand) why = "no CB bound on the geometry pass / CS TAA";
