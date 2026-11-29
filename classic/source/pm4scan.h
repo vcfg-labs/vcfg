@@ -229,6 +229,10 @@ typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
     uint32_t mode;              // PM4_FULL | PM4_TRACK
     pm4_readable_fn readable; pm4_clock_us_fn clock; void *user;
+    // crash2: optional uncached check of the exact span right before a descriptor-table read (pm4_snap). readable
+    // may answer from a per-frame cache; a table pointer is a guess from user data, and the game can protect or unmap
+    // that memory later in the frame (CUSA29533 beta14: SIGSEGV in pm4_snap on a prot=0 anon page). NULL = as before.
+    pm4_readable_fn readable_fresh;
     uint32_t budget_us;         // walk time per frame (all calls), then abort
     uint32_t max_dwords;        // total dwords per frame
     uint64_t display[8]; uint32_t ndisplay;  // display buffer addresses (excluded from candidates)
@@ -240,6 +244,7 @@ typedef struct {
     int      top_chained; uint32_t top_chain_off, cur_top_end;
     // ---- per frame results ----
     uint32_t dwords, packets, ibs, ib_unreadable, draws, dispatches, passes, dma, loads, clear_state, tsharp_hits;
+    uint32_t tables_gone;       // crash2: table reads refused by readable_fresh (cached yes, gone now)
     uint32_t tables_read, rt_overflow, type0, depth_max, calls, entries, ce_entries;
     uint32_t tables_us;         // CPU time inside descriptor-table reading (scan_user_data with a table pointer)
     uint32_t mem_calls, mem_q, mem_gap, mem_us;   // filled by the caller (gv.c mem_ok): checks, system queries, gaps
