@@ -1956,6 +1956,7 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #include "canvas_live.h"
 #undef g_is_neo
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
+#include "busy_memo.h"   // GOVBUSY3: the canvas cannot generate -> classic 2.36 from the next start (IO thread)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
 // C236T2: the 2.36 tier's set-up, off the submit path (review c236tier.h:83): the frame-120 canvas set-up and, after a
@@ -2755,6 +2756,17 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
     sceKernelUnlink(p);
+    {   // GOVBUSY3: a .nopool written by the busy-skip rule ("CANVAS GPU BUSY") retries the canvas on a new version;
+        // a .nopool of a memory refusal stays until it is deleted (unchanged)
+        snprintf(p, sizeof(p), LOG_DIR "/netpool-%s.nopool", g_title_id);
+        char nb[32] = {0};
+        int nfd = sceKernelOpen(p, 0 /*O_RDONLY*/, 0);
+        if (nfd >= 0) {
+            long nn = (long)sceKernelRead(nfd, nb, sizeof(nb) - 1);
+            sceKernelClose(nfd);
+            if (nn > 0 && gbm_nopool_expires(nb)) sceKernelUnlink(p);
+        }
+    }
     // the novec note of 2.37-auto18 test builds (removed: the 2.36 canvas tier replaced it): a stale note is deleted
     snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);
     sceKernelUnlink(p);
@@ -5176,6 +5188,34 @@ static void np_loader_notice(void)
 }
 #endif
 
+// GOVBUSY3 (IO thread, busy_memo.h gbm_decide said GBM_WRITE): the same persistent fallback as the CANVAS LOWMEM
+// refusal (ladder_memo_classic_step4 + safe_refuse), without refusing this session: scanout_share's lesson first
+// (ss_on_refuse: a reserved start that failed drops its .early memo; a scanout shortfall writes .early instead), then
+// classic-<title>.auto, and netpool-<title>.nopool when the pool was armed by auto step 2 or forced (as safe_refuse).
+// The session goes on as before (generation off, probes up).
+static void busy_memo_write(void)
+{
+    uint32_t fmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    if (ss_on_refuse(GBM_WHY)) {
+        STAGE("budget governor: %s -> scanout-%s.early instead of classic-%s.auto", GBM_WHY, g_title_id, g_title_id);
+        return;
+    }
+    snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", GBM_WHY);
+    g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0;
+    g_cv_short_10th_mb = 0u;
+    classic_memo_write(GBM_WHY, fmt);
+    int nopool = 0;
+#ifdef VCFG_NETPOOL
+    if (g_np.on && (g_np.forced || g_auto_np_tried)) { np_strike_write(GBM_WHY); nopool = 1; }
+#endif
+    STAGE("budget governor: %s (the busy-skip rule switched generation off twice) -> wrote classic-%s.auto%s%s%s: "
+          "classic 2.36 from the next start (a new plugin version retries the canvas)", GBM_WHY, g_title_id,
+          nopool ? " and netpool-" : "", nopool ? g_title_id : "", nopool ? ".nopool" : "");
+    lg("CANVAS: budget governor: %s -> classic-%s.auto%s written, classic 2.36 from the next start\n", GBM_WHY,
+       g_title_id, nopool ? " + .nopool" : "");
+    vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, GBM_WHY);
+}
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -5251,8 +5291,19 @@ static void *io_thread(void *arg)
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
             static uint32_t s_busy_off_seen;
+            static int s_busy_memo;
             uint32_t n = __atomic_load_n(&cv_gov_busy_off_n, __ATOMIC_ACQUIRE);
             if (n != s_busy_off_seen) { if (!s_busy_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
+            // GOVBUSY3: the second busy OFF (the first probe up failed the same way): classic 2.36 from the next start
+            const char *skip = 0;
+            int d = gbm_decide(n, s_busy_memo, g_is_neo, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
+                               cv_gov_is60 || g_detected_60fps, g_auto_canvas, g_canvas_mode, &skip);
+            if (d != GBM_NONE) {
+                s_busy_memo = 1;
+                if (d == GBM_WRITE) busy_memo_write();
+                else STAGE("budget governor: %s twice, no classic memo (%s: the next start would not take classic)",
+                           GBM_WHY, skip ? skip : "?");
+            }
         }
 #if defined(CV_C236) && CV_C236
         if (g_canvas_mode && g_inject_on == 8 && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 && g_safe_active &&

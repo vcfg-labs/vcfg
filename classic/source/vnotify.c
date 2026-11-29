@@ -164,6 +164,8 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
             else snprintf(t, sizeof(t), "VCFG: canvas low memory - classic next launch");
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
             snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - classic next launch", b ? b : 0x88740000u);
+        } else if (s && strstr(s, "GPU BUSY")) {   // GOVBUSY3: the canvas could not generate (busy-skip rule)
+            snprintf(t, sizeof(t), "VCFG: GPU too busy - classic 2.36 next launch");
         } else if (s && strstr(s, "NEO")) {
             snprintf(t, sizeof(t), "VCFG: PS4 Pro - classic next launch");
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
