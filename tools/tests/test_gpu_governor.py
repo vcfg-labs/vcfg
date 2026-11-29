@@ -686,6 +686,50 @@ int main(int argc, char **argv)
         }
     }
 
+    /* GOVBUSY5 (RELREVIEW4 finding 1): (k) the CUSA00411 burst (console 2026-11-29 auto-20261129-163327 :1847-1856,
+       earlier runs: 2 canvas windows with 33-59 skips of 90 built, then 0) on a healthy title: at most one step, never
+       OFF. (l) the CUSA10249 steady alternation (45 skips per 90 built in every window): OFF, the probe fails at once,
+       the 2nd OFF of the chain (the classic memo) - with times. (m) two such episodes 5 minutes apart with good
+       generation between them: two chains of 1, no memo */
+    {
+        canvas_forget_pool();
+        arm_std_mv();
+        uint32_t off0 = cv_gov_busy_off_n, t0 = cv_gov_tier;
+        for (int k = 0; k < 300; k++) gb_frame(0, 33367u);
+        gb_changes = 0u;
+        for (int k = 0; k < 2 * 135; k++) gb_frame(k & 1, 33367u);     /* 2 windows: 90 built + 45 skipped each */
+        for (int k = 0; k < 900; k++) gb_frame(0, 33367u);
+        printf("govbusy5 k: CUSA00411 burst: %llu tier changes, tier %u -> %u, busy OFFs %u\n", gb_changes, t0,
+               cv_gov_tier, cv_gov_busy_off_n - off0);
+        ASSERT(gb_changes <= 2u && cv_gov_busy_off_n == off0 && cv_gov_tier != CV_GOV_OFF);
+        canvas_forget_pool();
+        arm_std_mv();
+        off0 = cv_gov_busy_off_n;
+        uint64_t ts = sim_now, t_off1 = 0u, t_off2 = 0u;
+        for (int k = 0; k < 20000 && cv_gov_busy_off_n - off0 < 2u; k++) {
+            gb_frame(cv_gov_tier != CV_GOV_OFF && (k & 1), 33367u);
+            if (!t_off1 && cv_gov_busy_off_n - off0 == 1u) t_off1 = sim_now - ts;
+            if (!t_off2 && cv_gov_busy_off_n - off0 == 2u) t_off2 = sim_now - ts;
+        }
+        printf("govbusy5 l: CUSA10249 alternation: OFF 1 after %.1f s, OFF 2 (the memo count) after %.1f s\n",
+               t_off1 / 1e6, t_off2 / 1e6);
+        ASSERT(t_off1 && t_off1 <= 30000000ull && t_off2 && t_off2 <= 50000000ull);   /* vector route: 3 tiers */
+        canvas_forget_pool();
+        arm_std_mv();
+        off0 = cv_gov_busy_off_n;
+        uint32_t chain_max = 0u;
+        for (int ep = 0; ep < 2; ep++) {
+            uint32_t before = cv_gov_busy_off_n;
+            for (int k = 0; k < 20000 && cv_gov_busy_off_n == before; k++) gb_frame(k & 1, 33367u);   /* to OFF */
+            uint64_t t1 = sim_now;   /* then 5 minutes on time: the probe up holds */
+            while (sim_now - t1 < 300000000ull) gb_frame(0, 33367u);
+            if (cv_gov_busy_off_n - off0 > chain_max) chain_max = cv_gov_busy_off_n - off0;
+            if (cv_gov_busy_off_n > chain_max + off0) chain_max = cv_gov_busy_off_n - off0;
+            printf("govbusy5 m: episode %d: chain count %u, tier %u\n", ep, cv_gov_busy_off_n, cv_gov_tier);
+        }
+        ASSERT(cv_gov_busy_off_n <= 1u && cv_gov_tier != CV_GOV_OFF);
+    }
+
     /* GOVBUSY (console 2026-11-27 CUSA10249, auto-20261127-222600): on the cheapest generating tier a strict busy-skip
        alternation (every second flip ours still on the GPU) made every built frame cold: real copies only, 36 flips/s.
        (a) 30 fps, CHEAP, strict alternation -> OFF within 24 frames, the FG-off notice counter once;
