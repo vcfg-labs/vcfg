@@ -141,8 +141,9 @@ static int g_probe = 0, g_armed = 0, g_zfg = 0, g_zfg_cam = 0, g_gv_neo = 0;
 static void *(*g_gv_alloc)(size_t, size_t, int) = 0;
 static char g_title[16] = "CUSA05571";
 static char g_appver[16] = "01.00";
-static struct { struct { void *readable; void *clock; uint32_t budget_us, max_dwords; } pf; } R;
+static struct { struct { void *readable; void *readable_fresh; void *clock; uint32_t budget_us, max_dwords; } pf; } R;
 static void pm4_readable(void) {}
+static void pm4_readable_fresh(void) {}   /* crash2: gv_egomo_load sets the uncached table check too */
 static void pm4_clock(void) {}
 static void prof_rd(void) {}
 static void prof_set_readable(void *p) { (void)p; }

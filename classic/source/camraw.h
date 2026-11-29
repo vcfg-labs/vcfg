@@ -212,6 +212,7 @@ static void camraw_frame_end(void)
         pm4_frame_t *pf = &g_crm->pf;
         memset(pf, 0, sizeof(*pf));
         pf->readable = pm4_readable;
+        pf->readable_fresh = pm4_readable_fresh;   // crash3: uncached check before a table read
         pf->clock = pm4_clock;
         pf->mode = PM4_TRACK;
         pf->watch_only = 1u;

@@ -998,6 +998,14 @@ static void cam_watch_hit(pm4_cam_watch_t *cw, uint64_t b, uint32_t sz)
     cw->nalt++;
 }
 
+// crash3: the camera watch walks read a V# (16 bytes) or a nested pointer (8 bytes) of game memory in place: the same
+// uncached second check as readable_table_dwords (a cached yes from earlier in the frame is not enough)
+static int watch_rd(pm4_frame_t *f, const void *p, size_t n)
+{
+    if (!f->readable(p, n, f->user)) return 0;
+    if (f->readable_fresh && !f->readable_fresh(p, n, f->user)) { f->tables_gone++; return 0; }
+    return 1;
+}
 static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
 {
     int use_v2 = 0;
@@ -1020,7 +1028,7 @@ static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
                 uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
                 if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
                 const uint32_t *vp = (const uint32_t *)(uintptr_t)(p + (uint64_t)cw->tbl_dw * 4u);
-                if (!f->readable(vp, 16u, f->user)) continue;
+                if (!watch_rd(f, vp, 16u)) continue;
                 uint64_t b = 0; uint32_t sz = 0;
                 if (pm4_vsharp_cb(vp, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes))
                     cam_watch_hit(cw, b, sz);
@@ -1030,7 +1038,7 @@ static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
             uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
             if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
             const uint32_t *tp = (const uint32_t *)(uintptr_t)(p + (uint64_t)(cw->tbl_dw & ~PM4_CAM_NESTED) * 4u);
-            if (!f->readable(tp, 8u, f->user)) continue;
+            if (!watch_rd(f, tp, 8u)) continue;
             uint64_t p2 = (uint64_t)tp[0] | ((uint64_t)tp[1] << 32);
             uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 256u;
             if ((p2 & 15u) || p2 < 0x10000000ull || p2 >= (1ull << 47)) continue;
@@ -1075,7 +1083,7 @@ static void cam_watch_step(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
                 uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
                 if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
                 const uint32_t *vp = (const uint32_t *)(uintptr_t)(p + (uint64_t)cw->tbl_dw * 4u);
-                if (!f->readable(vp, 16u, f->user)) continue;
+                if (!watch_rd(f, vp, 16u)) continue;
                 uint64_t b = 0; uint32_t sz = 0;
                 if (pm4_vsharp_cb(vp, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes)) {
                     cw->resolved_base = b; cw->resolved_bytes = sz; cw->found = 1u;
@@ -1086,7 +1094,7 @@ static void cam_watch_step(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
             uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
             if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
             const uint32_t *tp = (const uint32_t *)(uintptr_t)(p + (uint64_t)(cw->tbl_dw & ~PM4_CAM_NESTED) * 4u);
-            if (!f->readable(tp, 8u, f->user)) continue;
+            if (!watch_rd(f, tp, 8u)) continue;
             uint64_t p2 = (uint64_t)tp[0] | ((uint64_t)tp[1] << 32);
             uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 256u;
             if ((p2 & 7u) || p2 < 0x100000ull || p2 >= (1ull << 47)) continue;

@@ -41,6 +41,12 @@ int main(void) {
     g_gone_lo = (uintptr_t)tb + 256u; g_gone_hi = g_gone_lo + 0x10000u;   /* the game protected the second half */
     ASSERT(readable_table_dwords(&f, tb) == 0u && f.tables_gone == 1u);
     printf("A cached yes + gone now: table not read (tables_gone %u); fresh yes: 128 dwords as before\n", f.tables_gone);
+    /* crash3: the camera watch's in-place V# / pointer reads take the same second check */
+    ASSERT(watch_rd(&f, (const void *)g_gone_lo, 16u) == 0 && f.tables_gone == 2u);
+    ASSERT(watch_rd(&f, (const void *)(mem + 10), 8u) == 1);
+    f.readable_fresh = NULL;
+    ASSERT(watch_rd(&f, (const void *)g_gone_lo, 16u) == 1);   /* no fresh check configured: as before */
+    printf("A2 camera watch read: cached yes + gone now -> not read; fresh yes / no callback -> as before\n");
     return 0;
 }
 """
@@ -68,6 +74,21 @@ def main() -> None:
     assert gv.count("R.pf.readable = pm4_readable;") == gv.count("R.pf.readable_fresh = pm4_readable_fresh")
     assert re.search(r"static int pm4_readable_fresh\([^)]*\) \{ \(void\)u; g_mcf\.n = 0;", gv)
     print("B every pm4_snap length from readable_table_dwords; every R.pf has an uncached readable_fresh")
+    # C (crash3): every pm4 walker set-up in the plugin (scanner, camera search, camera follow, camraw) gets the check
+    sites = []
+    for p in sorted(SRC.glob("*.[ch]")):
+        if p.name.startswith("pm4scan"):
+            continue
+        t = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").split("\n")
+        for i, ln in enumerate(t):
+            m = re.search(r"(\w+(?:\.|->))readable = pm4_readable;", ln)
+            if m:
+                near = "\n".join(t[i:i + 3])
+                ok = f"{m.group(1)}readable_fresh = pm4_readable_fresh" in near
+                sites.append((p.name, i + 1, ok))
+    bad = [s for s in sites if not s[2]]
+    assert len(sites) >= 8 and not bad, f"walker set-ups without readable_fresh: {bad}"
+    print("C %d walker set-ups, all with readable_fresh: %s" % (len(sites), ", ".join(f"{n}:{l}" for n, l, _ in sites)))
     print("test_crash2: OK")
 
 
