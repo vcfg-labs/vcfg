@@ -371,10 +371,10 @@ static void ini_str(const char *text, const char *key, char *out, size_t cap, co
 }
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
 /* pro try core */
-// PROTRY (2026-11-27): "TRY ON PS4 PRO (EXPERIMENTAL)", 06 BETA, L2. vcfg_launcher.ini keeps the switch (pro_try=0/1,
-// absent = 0) and every config-<CUSA>.ini the launcher writes carries it to the plugin, which reads the key "pro_try"
-// (classic/source/main.c parse_ini_file_ex). Turning it on also deletes the per-title strikes pro_try-<CUSA>.strike
-// (pro_try_strike_name): a try that ended before the plugin's survive mark is paused until then.
+// PROTRY (2026-11-27), PROPATH (2026-11-29): the old 06 BETA L2 Pro switch is gone; pro_try is still carried (pro_try=0/1,
+// absent = 0) in vcfg_launcher.ini and every config-<CUSA>.ini, harmless: the plugin ignores it since PROPATH (FG PATH
+// decides on a Pro). pro_try_strike_name: the R2 FG PATH change deletes the per-title strikes pro_try-<CUSA>.strike
+// (and pro_cls-<CUSA>.strike), the player's reset of a paused Pro title.
 static int pro_try_from_ini(const char *t) { return ini_int(t ? t : "", "pro_try", 0) != 0 ? 1 : 0; }
 static size_t pro_try_append(char *buf, size_t cap, int on)
 {
@@ -574,22 +574,23 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
     d->rec_manual = 0;
     if (TAG("scan_only") && strstr(line, "(PRO ")) {
         // PROTRY: the plugin's PS4 Pro check (classic/source/prodiag.h pro_gate_tag); the same reasons as on screen
-        int off = strstr(line, "PRO TRY OFF") != NULL, strike = strstr(line, "PRO TRY STRIKE") != NULL;
+        // PROPATH: these come from FG PATH NEW (AUTO takes classic 2.36 instead) or from the classic strike
+        int cls = strstr(line, "PRO CLASSIC STRIKE") != NULL, strike = strstr(line, "PRO TRY STRIKE") != NULL;
         int res = strstr(line, "PRO RES") != NULL, hdr = strstr(line, "HDR") != NULL;
         d->diag_kind = DIAG_INERT;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "%s", off ? "PS4 PRO: FRAME GENERATION IS OFF BY DEFAULT" :
-                 strike ? "PS4 PRO TRY PAUSED: THE LAST TRY ENDED EARLY" : res ? "PS4 PRO: THE GAME FRAME IS ABOVE 1080P" :
+        snprintf(d->diag_cause, sizeof(d->diag_cause), "%s", cls ? "PS4 PRO: CLASSIC 2.36 FAILED HERE BEFORE" :
+                 strike ? "PS4 PRO NEW MODE PAUSED: THE LAST TRY ENDED EARLY" : res ? "PS4 PRO: THE GAME FRAME IS ABOVE 1080P" :
                  hdr ? "PS4 PRO: THE GAME FRAME IS HDR" : "PS4 PRO: THIS FRAME FORMAT IS NOT SUPPORTED");
         snprintf(d->diag_stage, sizeof(d->diag_stage), "THE GAME RUNS WITHOUT IT");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "%s", off ? "TRY IT: 06 BETA, L2 (EXPERIMENTAL)" :
-                 strike ? "RE-ARM: 06 BETA, L2 OFF AND ON" : res ? "TRY VIDEO OUTPUT 1080P" : hdr ? "TRY HDR OFF" : "NOTHING TO CHANGE");
-        if (res && hdr) snprintf(d->diag_advice, sizeof(d->diag_advice), "TRY VIDEO OUTPUT 1080P AND HDR OFF");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), "%s", (cls || strike) ? "RESET: 06 BETA, R2 (FG PATH)" :
+                 "FG PATH AUTO USES CLASSIC 2.36 HERE");
         snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "Frame generation on PS4 Pro is an experimental try: it takes 1920x1080 SDR game frames only. %s",
-                 strike ? "The last try of this game ended before 20 s of generated frames, so it is paused." : "");
-        snprintf(d->step1, sizeof(d->step1), "%s", off ? "1. 06 BETA: press L2 (TRY ON PS4 PRO)." :
-                 strike ? "1. 06 BETA: press L2 twice (off, on)." : (res || hdr) ? "1. PS4 Settings > Sound and Screen > Video Output."
-                 : "1. Nothing to set: the game is not harmed.");
+                 "On PS4 Pro the new mode (experimental) takes 1920x1080 SDR game frames only. %s",
+                 cls ? "Classic 2.36 crashed or showed broken frames on this game, so frame generation is off." :
+                 strike ? "The last try of this game ended before 20 s of generated frames, so it is paused." :
+                 "FG PATH AUTO falls back to classic 2.36 by itself.");
+        snprintf(d->step1, sizeof(d->step1), "%s", (cls || strike) ? "1. 06 BETA: press R2 (any change resets paused games)." :
+                 "1. 06 BETA: R2 until FG PATH: AUTO.");
         snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to start %s again.", id);
         snprintf(d->step3, sizeof(d->step3), "3. A problem? Send the logs (06 BETA).");
         is = 1;
@@ -3401,29 +3402,18 @@ static void upd_startup_recover(App *a)
 static void do_fg_path_cycle(App *a)
 {
     a->fg_path = fg_path_next(a->fg_path);
+    int cleared = 0;   // PROPATH: the player's reset - the PS4 Pro strikes (canvas pro_try-, classic pro_cls-) go
+    for (int i = 0; i < a->ngames; i++) {
+        char sp[128];
+        pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);
+        if (file_exists(sp) && remove(sp) == 0) cleared++;
+        snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", a->games[i].id);
+        if (file_exists(sp) && remove(sp) == 0) cleared++;
+    }
+    if (cleared) vlog("fg_path: %d PS4 Pro strike file(s) removed\n", cleared);
     save_settings(a);
     snprintf(a->status, sizeof(a->status), "FG PATH: %s - FROM THE NEXT GAME START.",
              a->fg_path == 1 ? "NEW (CANVAS ALWAYS)" : a->fg_path == 2 ? "CLASSIC 2.36" : "AUTO");
-    addlog(a, a->status);
-}
-
-// PROTRY: 06 BETA, L2. On: the per-title strikes go (a paused try is re-armed), every config-<CUSA>.ini gets pro_try=1.
-static void do_pro_try_toggle(App *a)
-{
-    a->pro_try = !a->pro_try;
-    int cleared = 0;
-    if (a->pro_try) {
-        char sp[128];
-        for (int i = 0; i < a->ngames; i++) {
-            pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);
-            if (file_exists(sp) && remove(sp) == 0) cleared++;
-        }
-    }
-    save_settings(a);
-    if (a->pro_try)
-        snprintf(a->status, sizeof(a->status), "TRY ON PS4 PRO: ON (EXPERIMENTAL, 1080P SDR OUTPUT). %d PAUSED GAME(S) RE-ARMED.", cleared);
-    else
-        snprintf(a->status, sizeof(a->status), "TRY ON PS4 PRO: OFF.");
     addlog(a, a->status);
 }
 
@@ -3797,7 +3787,6 @@ int main(void)
             else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); }
             else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
-            else if (act == ACT_PRO_TRY_TOGGLE) do_pro_try_toggle(a);
             else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
             else if (act == ACT_UPDATE_HEALTH_KEEP) do_update_health_keep(a);

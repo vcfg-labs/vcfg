@@ -11,6 +11,10 @@ A. The start decision of plugin_load as a model over every input (mode 8 or not,
    off the classic list with classic-<title>.auto AND .nopool skips the pool, so the memo boots classic. AUTO == 2983c40
    everywhere except there; there the decision equals 2983c40's for the same start without the pool flag, with no
    np_install call (classic boots when the flag listed the title). NEW ignores the yield, CLASSIC is unaffected.
+   PROPATH (2026-11-29): on a PS4 Pro the FG PATH is honoured; fgp_pro_start picks the start (AUTO: canvas try, classic
+   after its strike pro_try-<t>.strike or a classic-<t>.auto, FG off after the classic strike pro_cls-<t>.strike; NEW:
+   canvas; CLASSIC: classic, FG off after the classic strike). The two strike files are inputs too: a base PS4 start
+   must not depend on them, and AUTO on a base PS4 is still 2983c40 + the BETAFIX4 yield = 08ccfa5 on every input.
 B. Static: plugin_load uses the helpers exactly in that order and form (so the model is the code); the busy-memo rule
    writes nothing under NEW; the LADDER line names a non-AUTO choice; cfg_defaults sets fg_path / pro_try; the key is
    parsed, copied at start and kept by the in-game menu save.
@@ -71,8 +75,8 @@ CA = r'''
 #include <string.h>
 #include "fgpath.h"
 #include "busy_memo.h"   /* gbm_pool_yields: BETAFIX4 A, the real helper */
-typedef struct { int canvas, classic_boot, memo_boots, has_memo, np_install, forced_arm, np_on, fp; } Out;
-typedef struct { int m8, bench, neo, pro_try, cls, listed, pool, nopool, memo, autoc; } In;
+typedef struct { int canvas, classic_boot, memo_boots, has_memo, np_install, forced_arm, np_on, fp, cv_try, pro_cls, pro_off; } Out;
+typedef struct { int m8, bench, neo, pro_try, cls, listed, pool, nopool, memo, autoc, cvs, clss; } In;
 
 /* np_install (netpool.h): the flag lists the title -> on; a listed classic title with .nopool -> off; returns forced */
 static int np_install_model(const In *x, int classic_title, int *np_on)
@@ -111,12 +115,21 @@ static Out decide_head(const In *x, int want)
     int m = x->m8 ? 8 : 0, np_canvas = 0;
     int fp = fgp_effective(want, x->neo, m, x->bench, 0);
     o.fp = fp;
+    /* PROPATH: the Pro start (plugin_load: the trial flag needs no classic strike; fp_np for the netpool / canvas helpers) */
+    int trial = x->neo > 0 && x->pro_try && !x->clss, fp_np = fp, pp = 0;
+    if (x->neo > 0 && m == 8 && !x->bench) {
+        pp = trial ? FGP_PRO_CLASSIC : fgp_pro_start(fp, x->cvs, x->clss, fp == FGP_AUTO ? x->memo : 0, 0);
+        o.cv_try = pp == FGP_PRO_CANVAS;
+        o.pro_cls = !trial && pp != FGP_PRO_CANVAS;
+        o.pro_off = pp == FGP_PRO_OFF;
+        if (pp != FGP_PRO_CANVAS) fp_np = FGP_CLASSIC;
+    }
     int np_yield = g_yield_on && fp == FGP_AUTO && m == 8 && !x->bench && x->neo <= 0 && x->autoc &&
                    gbm_pool_yields(x->memo, x->nopool, x->cls);
     g_last_yield = np_yield;
-    if (!np_yield && fgp_np_install_ok(m, x->bench, fp)) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
-    o.canvas = fgp_canvas_mode(m, x->bench, x->cls, np_canvas, fp);
-    if (fgp_force_pool(x->neo, m, x->bench, np_canvas, x->autoc, x->cls, 1, 0, fp) && x->pool && (fp == FGP_NEW || !x->nopool)) {
+    if (!np_yield && fgp_np_install_ok(m, x->bench, fp_np)) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
+    o.canvas = fgp_canvas_mode(m, x->bench, x->cls, np_canvas, fp_np);
+    if (fgp_force_pool(x->neo, m, x->bench, np_canvas, x->autoc, x->cls, 1, 0, fp_np) && x->pool && (fp == FGP_NEW || !x->nopool)) {
         o.forced_arm = 1; o.np_on = 1; np_canvas = 1; o.canvas = 1;
     }
     int base_boots = x->neo <= 0 && x->autoc && m == 8 && !x->bench && !x->cls && !o.np_on;
@@ -124,7 +137,9 @@ static Out decide_head(const In *x, int want)
     o.has_memo = o.memo_boots ? x->memo : 0;
     if (o.has_memo) o.canvas = 0;
     if (x->neo > 0 && m == 8 && !x->bench) {
-        if (x->pro_try) o.canvas = 0; else { o.canvas = 1; o.has_memo = 0; }
+        if (trial) o.canvas = 0;
+        else if (o.pro_cls) { o.canvas = 0; o.has_memo = 0; }
+        else { o.canvas = 1; o.has_memo = 0; if (fp == FGP_AUTO) o.memo_boots = 1; }
     }
     o.classic_boot = x->autoc && m == 8 && !x->bench && !o.canvas;
     return o;
@@ -143,7 +158,7 @@ static int busy_next_start_classic(void)
         { "unlisted + auto step 2", 0, 0, 1, 1 }, { "unlisted, no pool", 0, 0, 0, 0 } };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
-        In s = { 1, 0, 0, 0, c[i].cls, c[i].listed, c[i].pool, 0, 0, 1 };
+        In s = { 1, 0, 0, 0, c[i].cls, c[i].listed, c[i].pool, 0, 0, 1, 0, 0 };
         Out so = decide_head(&s, FGP_AUTO);
         int np_on = so.np_on || c[i].step2;   /* step 2 arms the pool at frame 120 (g_auto_np_tried) */
         In nx = s;
@@ -165,10 +180,41 @@ static int busy_next_start_classic(void)
 int main(void)
 {
     if (busy_next_start_classic()) { printf("GOVBUSY6: a busy memo that does not make the next start classic\n"); return 1; }
-    int bad = 0, n = 0, honoured_new = 0, honoured_cls = 0, n_yield = 0, n_yield_diff = 0;
-    for (int b = 0; b < 1024; b++) {
-        In x = { b & 1, (b >> 1) & 1, (b >> 2) & 1, (b >> 3) & 1, (b >> 4) & 1, (b >> 5) & 1, (b >> 6) & 1, (b >> 7) & 1, (b >> 8) & 1, (b >> 9) & 1 };
+    int bad = 0, n = 0, honoured_new = 0, honoured_cls = 0, n_yield = 0, n_yield_diff = 0, n_pro = 0;
+    for (int b = 0; b < 4096; b++) {
+        In x = { b & 1, (b >> 1) & 1, (b >> 2) & 1, (b >> 3) & 1, (b >> 4) & 1, (b >> 5) & 1, (b >> 6) & 1, (b >> 7) & 1, (b >> 8) & 1, (b >> 9) & 1,
+                 (b >> 10) & 1, (b >> 11) & 1 };
         if (x.pro_try && !x.neo) continue;
+        if (!x.neo && (x.cvs || x.clss)) {   /* PROPATH: a base PS4 never reads the Pro strike files */
+            In z = x; z.cvs = z.clss = 0;
+            for (int v = 0; v <= 2; v++) { Out p = decide_head(&x, v), q = decide_head(&z, v);
+                if (memcmp(&p, &q, sizeof(p))) { printf("FAIL base depends on a Pro strike at %d\n", b); bad = 1; } }
+            continue;
+        }
+        if (x.neo) {   /* PROPATH: the Pro table, from the rule written out here (not from fgpath.h) */
+            if (x.m8 && !x.bench) {
+                n_pro++;
+                int trial = x.pro_try && !x.clss;
+                for (int v = 0; v <= 2; v++) {
+                    Out p = decide_head(&x, v);
+                    int want_canvas, want_off = 0;
+                    if (trial) want_canvas = 0;
+                    else if (v == FGP_NEW) want_canvas = 1;
+                    else if (x.clss) { want_canvas = 0; want_off = 1; }
+                    else if (v == FGP_CLASSIC) want_canvas = 0;
+                    else want_canvas = !(x.cvs || x.memo);
+                    if (p.canvas != want_canvas || p.pro_off != want_off || p.fp != v || p.cv_try != (want_canvas && !trial) ||
+                        p.pro_cls != (!trial && !want_canvas) || p.has_memo ||
+                        (!want_canvas && (p.np_install || p.np_on)) || (want_canvas && v == FGP_AUTO && !p.memo_boots) ||
+                        p.classic_boot != (x.autoc && !want_canvas)) { printf("FAIL Pro value %d at input %d\n", v, b); bad = 1; }
+                }
+            } else {   /* no pipeline / bench: AUTO for every value, as on a base PS4 */
+                Out h0 = decide_head(&x, 0);
+                for (int v = 1; v <= 2; v++) { Out p = decide_head(&x, v); p.fp = 0;
+                    if (memcmp(&h0, &p, sizeof(p))) { printf("FAIL Pro not-honoured at %d\n", b); bad = 1; } }
+            }
+            continue;
+        }
         n++;
         Out r = decide_base(&x), h = decide_head(&x, FGP_AUTO);
         int y = g_last_yield;
@@ -196,7 +242,7 @@ int main(void)
         Out u = decide_head(&x, 7); u.fp = 0;
         if (memcmp(&h, &u, sizeof(h))) { printf("FAIL value 7 is not AUTO at input %d\n", b); bad = 1; }
         Out nw = decide_head(&x, FGP_NEW), cl = decide_head(&x, FGP_CLASSIC);
-        int plain = x.m8 && !x.bench && !x.neo;
+        int plain = x.m8 && !x.bench;   /* neo is handled above */
         if (plain) {
             honoured_new++; honoured_cls++;
             if (!nw.canvas || nw.memo_boots || nw.has_memo || nw.fp != FGP_NEW) { printf("FAIL NEW not canvas at %d\n", b); bad = 1; }
@@ -211,21 +257,27 @@ int main(void)
     /* the report table: plain base PS4 start (mode 8, auto_canvas on) unless the row says otherwise */
     const char *rows[] = { "nothing on disk, canvas title", "classic-<t>.auto present", ".nopool present (listed, pool)",
                            "listed classic title, no pool", "listed classic title, pool", "PS4 Pro", "bench",
-                           "memo + .nopool, pool flag lists it", "memo + .nopool, not listed" };
-    In ins[9] = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 0, 0, 0, 0, 1, 1 }, { 1, 0, 0, 0, 1, 1, 1, 1, 0, 1 },
-                  { 1, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 1, 0, 1, 0, 0, 1 }, { 1, 0, 1, 0, 0, 0, 0, 0, 1, 1 },
-                  { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1 }, { 1, 0, 0, 0, 0, 1, 1, 1, 1, 1 }, { 1, 0, 0, 0, 0, 0, 1, 1, 1, 1 } };
-    for (int i = 0; i < 9; i++) {
+                           "memo + .nopool, pool flag lists it", "memo + .nopool, not listed",
+                           "Pro, nothing on disk", "Pro, classic-<t>.auto (canvas failed)", "Pro, canvas strike pro_try-",
+                           "Pro, classic strike pro_cls-", "Pro, both strikes", "Pro, flag 'classic' (dev trial)" };
+    In ins[15] = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0 }, { 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0 },
+                   { 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0 }, { 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0 }, { 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0 },
+                   { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0 }, { 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0 }, { 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0 },
+                   { 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0 }, { 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0 }, { 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0 },
+                   { 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1 }, { 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1 }, { 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0 } };
+    for (int i = 0; i < 15; i++) {
         Out a = decide_head(&ins[i], 0), nw = decide_head(&ins[i], 1), cl = decide_head(&ins[i], 2);
-        printf("ROW | %-34s | AUTO %-7s%s | NEW %-7s%s | CLASSIC %-7s%s\n", rows[i],
-               path_of(&a, ins[i].m8, ins[i].bench), a.np_on ? "+pool" : "",
-               path_of(&nw, ins[i].m8, ins[i].bench), nw.fp != 1 ? " (AUTO)" : nw.np_on ? "+pool" : "",
-               path_of(&cl, ins[i].m8, ins[i].bench), cl.fp != 2 ? " (AUTO)" : "");
+        printf("ROW | %-38s | AUTO %-7s%s%s | NEW %-7s%s%s | CLASSIC %-7s%s%s\n", rows[i],
+               path_of(&a, ins[i].m8, ins[i].bench), a.pro_off ? " FG off" : "", a.np_on ? "+pool" : "",
+               path_of(&nw, ins[i].m8, ins[i].bench), nw.pro_off ? " FG off" : "", nw.fp != 1 ? " (AUTO)" : nw.np_on ? "+pool" : "",
+               path_of(&cl, ins[i].m8, ins[i].bench), cl.pro_off ? " FG off" : "", cl.fp != 2 ? " (AUTO)" : "");
     }
     if (n_yield != 4 || n_yield_diff != 2) { printf("FAIL yield case count %d / %d\n", n_yield, n_yield_diff); bad = 1; }
-    printf("A: %d inputs, AUTO == 2983c40 except the BETAFIX4 yield (%d inputs, %d of them change the path: listed -> classic); "
-           "NEW/CLASSIC honoured on %d / %d plain starts, independent of the yield: %s\n", n, n_yield, n_yield_diff, honoured_new,
-           honoured_cls, bad ? "FAILED" : "OK");
+    if (n_pro != 2048 / 8 * 2) { printf("FAIL Pro input count %d\n", n_pro); bad = 1; }
+    printf("A: %d base inputs, AUTO == 2983c40 except the BETAFIX4 yield (%d inputs, %d of them change the path: listed -> classic); "
+           "NEW/CLASSIC honoured on %d / %d plain starts, independent of the yield; base independent of the Pro strikes; "
+           "%d Pro starts x 3 values as the PROPATH rule: %s\n", n, n_yield, n_yield_diff, honoured_new,
+           honoured_cls, n_pro, bad ? "FAILED" : "OK");
     return bad;
 }
 '''
@@ -242,7 +294,8 @@ int main(void) {
     if (fgp_effective(1, 0, 8, 0, &w) != 1 || w) bad = 1;
     if (fgp_effective(2, 0, 8, 0, &w) != 2 || w) bad = 1;
     if (fgp_effective(0, 1, 8, 0, &w) != 0 || w) bad = 1;           /* AUTO asked: no reason */
-    if (fgp_effective(2, 1, 8, 0, &w) != 0 || !w) bad = 1;          /* Pro */
+    if (fgp_effective(2, 1, 8, 0, &w) != 2 || w) bad = 1;           /* Pro: honoured since PROPATH (was AUTO, ENGSEL) */
+    if (fgp_effective(1, 1, 8, 0, &w) != 1 || w) bad = 1;
     if (fgp_effective(1, 0, 8, 1, &w) != 0 || !w) bad = 1;          /* bench */
     if (fgp_effective(2, 0, 0, 0, &w) != 0 || !w) bad = 1;          /* no mode 8 pipeline */
     if (fgp_effective(-1, 0, 8, 0, &w) != 0 || w) bad = 1;
@@ -256,17 +309,19 @@ check("E: OK" in run_c("engsel_e", CE), "A: fgp_effective reasons")
 MAIN_C = MAIN_C.replace("\r\n", "\n")   # main.c is CRLF in the repo
 pl = MAIN_C[MAIN_C.index("int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);"):]
 pl = pl[:pl.index("g_late60_done = 0;")]
-order = ["int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&\n"
+order = ["int pp = g_pro_try ? FGP_PRO_CLASSIC : fgp_pro_start(fp, pro_cv_struck, pro_cls_struck, memo_now, &pw);",
+         "if (pp != FGP_PRO_CANVAS) { fp_np = FGP_CLASSIC; g_pro_strike_kind = \"pro_cls\"; }",
+         "int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&\n"
          "                       gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());",
-         "        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());\n",
-         "g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);",
-         "if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp) &&\n"
+         "        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp_np)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());\n",
+         "g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp_np);",
+         "if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp_np) &&\n"
          "            np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {",
          "g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);",
          "g_memo_boots = fgp_memo_boots(g_memo_boots, fp);",
          "int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;",
          "if (has_memo) g_canvas_mode = 0;",
-         "if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {",
+         "if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {\n            if (g_pro_try) {",
          "g_ladder_classic_boot = 1;"]
 pos = -1
 for o in order:

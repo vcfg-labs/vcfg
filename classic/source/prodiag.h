@@ -123,6 +123,11 @@ enum {
     PRO_G_FMT,        // 1920x1080 SDR in a format the canvas has no shaders for
     PRO_G_COUNT
 };
+// PROPATH: VN_PRO codes said by the classic side on a Pro (vnotify.c): FG off after the classic strike, FG PATH AUTO
+// fell back to classic 2.36, the classic watchdog tripped
+#define PRO_N_CLS_OFF  8u
+#define PRO_N_CLS_AUTO 9u
+#define PRO_N_CLS_WD   10u
 
 // What the canvas can take (READ IN CODE canvas_live.h canvas_build_locked: 1920x1080 only; cv_dfmt_ok: dfmt 10, or
 // dfmt 9 with 0x88000000 once canvas_10bit is on - main.c step 3 turns it on for this case). Output first: the

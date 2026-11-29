@@ -6,14 +6,16 @@ A. prodiag.h pro_gate: Pro x switch x strike x output (1080p 8_8_8_8 / 1080p 10-
    pro_try_flag_mode (the dev flag file: off / try / "classic" = the old classic 2.36 trial). The 30 beta14 Pro sessions
    (BETALOGS_1127, frame size / format / 60 fps from their logs) through the gate: which would take the normal path.
 B. vnotify.c VN_PRO: every PRO_G_* code has its own text, "VCFG: ..." <= 80 characters; the codes vnotify.c switches on
-   are the prodiag.h values; the offer text differs from the short one said after it.
+   are the prodiag.h values. PROPATH (2026-11-29): no L2 switch any more - the texts point at 06 BETA R2 (FG PATH),
+   2-7 (the canvas try under FG PATH NEW) name AUTO's classic fallback, 8-10 are the classic side's notices.
 C. main.c / canvas_live.h wiring: the gate is computed only behind g_is_neo > 0; every changed condition that a base PS4
    evaluates is extracted from the source and evaluated in C against the f851d5b expression for g_is_neo = 0 and all
    other inputs (bit-identical); the new blocks are guarded; the strike guard is the pro_try strike file (armed before
    the canvas, removed after PRO_CV_GOOD_FRAMES generated frames, refusals clear it, the crash handler only before
    the survive mark); the PROTRY line is emitted from prodiag_log_frame120 (Pro only).
 D. launcher: pro_try=0/1 round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini -> the plugin's own key parser
-   (ini_parse_kv_int extracted from classic/source/main.c); L2 on 06 BETA toggles; turning it on deletes the strike file
+   (ini_parse_kv_int extracted from classic/source/main.c) - kept harmless, the plugin ignores pro_try since PROPATH;
+   L2 is no longer mapped on 06 BETA; the R2 FG PATH change deletes the strike files (canvas and classic)
    the plugin writes (same path).
 """
 import json
@@ -194,14 +196,20 @@ int main(void) {
         strcpy(seen[c], t);
         for (int k = PRO_G_OFF; k < c; k++) if (!strcmp(seen[k], t)) { printf("FAIL same text %d %d\n", k, c); bad = 1; }
     }
-    vn_format(t, sizeof(t), VN_PRO, PRO_G_OFF | 0x100u, 0, NULL);
-    printf("TEXT 2b %s\n", t);
-    if (!strcmp(t, seen[PRO_G_OFF]) || !strstr(t, "06 BETA")) { printf("FAIL offer/short\n"); bad = 1; }
-    if (!strstr(seen[PRO_G_OFF], "06 BETA") || !strstr(seen[PRO_G_OFF], "L2")) { printf("FAIL offer names the switch\n"); bad = 1; }
+    /* PROPATH: no switch to offer (was: the one-time L2 offer, PROTRY); the texts name R2 / FG PATH, never L2 */
+    if (!strstr(seen[PRO_G_OFF], "06 BETA") || !strstr(seen[PRO_G_OFF], "R2")) { printf("FAIL off names the setting\n"); bad = 1; }
+    for (int c = PRO_G_OFF; c < PRO_G_COUNT; c++) if (strstr(seen[c], "L2")) { printf("FAIL text %d names L2\n", c); bad = 1; }
+    for (int c = PRO_G_RES; c <= PRO_G_FMT; c++) if (!strstr(seen[c], "AUTO")) { printf("FAIL text %d: AUTO's fallback\n", c); bad = 1; }
+    for (uint32_t c = PRO_N_CLS_OFF; c <= PRO_N_CLS_WD; c++) {
+        size_t n = vn_format(t, sizeof(t), VN_PRO, c, 0, NULL);
+        printf("TEXT %u %s\n", c, t);
+        if (strncmp(t, "VCFG: ", 6) || n == 0 || vn_utf8_chars(t) > VN_MAX_CHARS || strstr(t, "L2")) { printf("FAIL text %u\n", c); bad = 1; }
+        for (int k = PRO_G_OFF; k < PRO_G_COUNT; k++) if (!strcmp(seen[k], t)) { printf("FAIL same text %u\n", c); bad = 1; }
+    }
     if (!strstr(seen[PRO_G_RES], "3840x2160") || !strstr(seen[PRO_G_RES], "1080p")) { printf("FAIL res\n"); bad = 1; }
-    if (!strstr(seen[PRO_G_RES_HDR], "HDR") || !strstr(seen[PRO_G_HDR], "HDR off")) { printf("FAIL hdr\n"); bad = 1; }
+    if (!strstr(seen[PRO_G_RES_HDR], "HDR") || !strstr(seen[PRO_G_HDR], "SDR")) { printf("FAIL hdr\n"); bad = 1; }
     if (!strstr(seen[PRO_G_FMT], "0x80001000")) { printf("FAIL fmt\n"); bad = 1; }
-    if (!strstr(seen[PRO_G_STRUCK], "L2")) { printf("FAIL strike re-arm\n"); bad = 1; }
+    if (!strstr(seen[PRO_G_STRUCK], "R2")) { printf("FAIL strike re-arm\n"); bad = 1; }
     if (vn_fg_kind(VN_PRO)) { printf("FAIL VN_PRO must not wait for the FG gate\n"); bad = 1; }
     printf(bad ? "B: FAILED\n" : "B: OK\n");
     return bad;
@@ -226,8 +234,9 @@ sta = func(MAIN_C, "static void safe_try_activate(uint32_t handle)")
 check(re.search(r"if \(g_is_neo > 0 && g_canvas_mode\) \{\s*g_pro_gate_code = pro_gate\(1, g_pro_cv_try, g_pro_cv_struck,", sta) is not None,
       "C: the gate is computed only behind g_is_neo > 0")
 check("int pro_cv_ok = 0;" in sta, "C: pro_cv_ok is 0 unless the Pro gate passes")
-check(re.search(r"if \(g_is_neo > 0 && !pro_cv_ok\) \{[^}]*pro_gate_refuse\(\);\s*return;", sta) is not None,
-      "C: a Pro start the canvas cannot take is refused with the gate's own reason")
+check(re.search(r"if \(g_is_neo > 0 && !pro_cv_ok && !\(g_pro_auto && g_pro_gate_code >= PRO_G_RES\)\) \{[^}]*pro_gate_refuse\(\);\s*return;", sta) is not None,
+      "C: a Pro start the canvas cannot take is refused with the gate's own reason (PROPATH: but AUTO's output refusals take the base memo route)")
+check("if (g_is_neo > 0 && !g_pro_auto) {" in sta, "C: PROPATH - only outside AUTO a Pro writes no classic memo")
 arm = re.search(r"if \(g_is_neo > 0 && g_canvas_mode && pro_cv_ok\) \{(.*?)\n    \}", sta, re.S)
 check(arm is not None and "pro_try_strike_write(" in arm[1] and "g_pro_cv_active, 1" in arm[1] and "g_pro_try_strike_armed, 1" in arm[1],
       "C: the strike is armed (written) before the canvas starts")
@@ -251,11 +260,11 @@ check(MAIN_C.count("if (g_is_neo > 0) prodiag_log_frame120(handle);") == 1, "C: 
 lad = func(MAIN_C, "static void ladder_finish_frame120(uint32_t handle)")
 check(lad.count("if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY") == 3, "C: the ladder adds no second text after VN_PRO")
 check("g_pro_gate_said = 1;" in func(MAIN_C, "static void pro_gate_say(void)"), "C: pro_gate_say marks the reason said")
-pload = MAIN_C[MAIN_C.index("g_pro_cv_try = 0;\n        g_pro_cv_src = 0;"):]
+pload = MAIN_C[MAIN_C.index("g_pro_cv_try = 0;\n        g_pro_auto = 0;"):]   # PROPATH: the reset block grew
 pload = pload[:pload.index("g_ladder_canvas_boot = 0;")]
-check(re.search(r"if \(g_is_neo > 0\) \{.*g_pro_cv_try = \(want_try && fmode != 2\)", pload, re.S) is not None,
-      "C: the switch is read only on a Pro")
-check("(fmode || g_cfg.pro_try)" in pload, "C: the launcher switch (config pro_try) and the flag file are equivalent")
+check(re.search(r"if \(g_is_neo > 0\) \{.*int want_try = fmode == 2;", pload, re.S) is not None and "g_cfg.pro_try" not in pload,
+      "C: PROPATH - config pro_try is ignored, the flag word 'classic' keeps the dev trial")
+check("g_pro_cv_try = pp == FGP_PRO_CANVAS;" in MAIN_C, "C: PROPATH - the canvas try comes from fgp_pro_start")
 
 # base invariance: the changed conditions a base PS4 evaluates, new text extracted from the source, against f851d5b
 EXPR = []
@@ -272,7 +281,7 @@ e_fmt_new = grab(sta, r"if \(g_canvas_mode && \((\(g_is_neo && !pro_cv_ok\) \|\|
 e_fmt_old = "g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt)"
 e_10_new = grab(sta, r"!g_cv_10bit && !g_detected_60fps &&\s*(\(!g_is_neo \|\| pro_cv_ok\)) && g_bw == 1920u", "the 10-bit step-3 term")
 e_10_old = "!g_is_neo"
-e_fw_new = grab(sta, r"\"CANVAS HDR PQ\" :\s*(\(g_is_neo && !pro_cv_ok\)) \? \"CANVAS NEO\"", "the fwhy term")
+e_fw_new = grab(sta, r"\"CANVAS HDR PQ\" :\s*(\(g_is_neo && !pro_cv_ok && !g_pro_auto\)) \? \"CANVAS NEO\"", "the fwhy term")
 e_fw_old = "g_is_neo"
 bl = func(CANVAS_H, "static uint32_t canvas_build_locked(")
 check("|| pitch < 1920u || g_is_neo) {" in bl, "C: canvas_build_locked itself is unchanged (canvas_live.h byte-identical)")
@@ -287,7 +296,7 @@ e_c236_new = e_c236_old = "g_is_neo <= 0"
 CC = r'''
 #include <stdio.h>
 #include <stdint.h>
-static int g_is_neo, pro_cv_ok, g_bw, g_bh, g_t_dfmt, g_cv_scanout_fmt, g_pro_cv_active, g_pro_cv_try, okfmt;
+static int g_is_neo, pro_cv_ok, g_bw, g_bh, g_t_dfmt, g_cv_scanout_fmt, g_pro_cv_active, g_pro_cv_try, okfmt, g_pro_auto;
 static int cv_dfmt_ok(int a, int b) { (void)a; (void)b; return okfmt; }
 #define __atomic_load_n(p, o) (*(p))
 int main(void) {
@@ -332,13 +341,13 @@ check("a->pro_try = pro_try_from_ini(t);" in ls, "D: load_settings reads pro_try
 ss = func(LMAIN, "static void save_settings(App *a)")
 check(ss.count("pro_try_append(buf, sizeof(buf), a->pro_try);") == 2, "D: save_settings writes it to the launcher ini and every config-<CUSA>.ini")
 check(ss.index("pro_try_append") < ss.index('write_all(CFGDIR "/vcfg_launcher.ini"'), "D: before the launcher ini is written")
-tg = func(LMAIN, "static void do_pro_try_toggle(App *a)")
-check("pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);" in tg and "remove(sp)" in tg and "save_settings(a);" in tg,
-      "D: turning it on deletes the strikes and saves")
-check("if (b & PAD_L2) return ACT_PRO_TRY_TOGGLE;" in func(LAPP, "int app_input(App *a, uint32_t b)"), "D: L2 on 06 BETA toggles")
-check("ACT_PRO_TRY_TOGGLE" in LAPPH and "int  pro_try;" in LAPPH, "D: app.h")
-check("else if (act == ACT_PRO_TRY_TOGGLE) do_pro_try_toggle(a);" in LMAIN, "D: the action is dispatched")
-check("TRY ON PS4 PRO (EXPERIMENTAL)" in LAPP, "D: the switch is visible on 06 BETA")
+tg = func(LMAIN, "static void do_fg_path_cycle(App *a)")
+check("pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);" in tg and 'CFGDIR "/pro_cls-%s.strike"' in tg and
+      tg.count("remove(sp)") == 2 and "save_settings(a);" in tg, "D: PROPATH - the R2 FG PATH change deletes both strike kinds and saves")
+check("ACT_PRO_TRY_TOGGLE" not in func(LAPP, "int app_input(App *a, uint32_t b)"), "D: PROPATH - L2 no longer mapped on 06 BETA")
+check("ACT_PRO_TRY_TOGGLE" in LAPPH and "int  pro_try;" in LAPPH, "D: app.h keeps its layout (host harness ABI)")
+check("do_pro_try_toggle" not in LMAIN and "TRY ON PS4 PRO" not in LAPP, "D: PROPATH - the L2 item is gone")
+check("Broken picture on Pro: choose CLASSIC 2.36" in LAPP, "D: PROPATH - the help line names the way out of a broken picture")
 CD = r'''
 #include <stdio.h>
 #include <stdlib.h>

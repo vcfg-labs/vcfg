@@ -204,13 +204,16 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         // change is named as a thing to try (the canvas takes 1920x1080 SDR frames, the console setting decides
         // what the game hands over - READ IN CODE canvas_build_locked; the setting's effect is the game's).
         switch (a & 0xffu) {
-        case 2u: snprintf(t, sizeof(t), (a & 0x100u) ? "VCFG: FG off on PS4 Pro (try mode: launcher 06 BETA, L2)"
-                                                     : "VCFG: PS4 Pro - FG can be tried: launcher 06 BETA, L2 (experimental)"); break;
-        case 3u: snprintf(t, sizeof(t), "VCFG: Pro try paused here - last try ended early (06 BETA: L2 off+on)"); break;
-        case 4u: snprintf(t, sizeof(t), "VCFG: PS4 Pro %ux%u - FG needs 1080p: try Video Output 1080p", b >> 16, b & 0xffffu); break;
-        case 5u: snprintf(t, sizeof(t), "VCFG: PS4 Pro %ux%u HDR - FG needs 1080p, HDR off: try both", b >> 16, b & 0xffffu); break;
-        case 6u: snprintf(t, sizeof(t), "VCFG: PS4 Pro HDR frame - FG needs SDR: try HDR off"); break;
-        case 7u: snprintf(t, sizeof(t), "VCFG: PS4 Pro format 0x%08x - FG off (not supported)", b); break;
+        // PROPATH: 2-7 come from the canvas try under FG PATH NEW (AUTO takes classic 2.36 instead), 8-10 from classic
+        case 2u: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off (06 BETA: R2 sets the FG PATH)"); break;
+        case 3u: snprintf(t, sizeof(t), "VCFG: Pro new mode paused here - ended early (06 BETA: R2 resets)"); break;
+        case 4u: snprintf(t, sizeof(t), "VCFG: Pro %ux%u - new mode needs 1080p (FG PATH AUTO: classic)", b >> 16, b & 0xffffu); break;
+        case 5u: snprintf(t, sizeof(t), "VCFG: Pro %ux%u HDR - new mode needs 1080p SDR (AUTO: classic)", b >> 16, b & 0xffffu); break;
+        case 6u: snprintf(t, sizeof(t), "VCFG: Pro HDR frame - new mode needs SDR (FG PATH AUTO: classic)"); break;
+        case 7u: snprintf(t, sizeof(t), "VCFG: Pro format 0x%08x - new mode off (FG PATH AUTO: classic)", b); break;
+        case 8u: snprintf(t, sizeof(t), "VCFG: Pro classic failed here before - FG off (06 BETA: R2 resets)"); break;
+        case 9u: snprintf(t, sizeof(t), "VCFG: PS4 Pro - new mode failed here before: classic 2.36"); break;
+        case 10u: snprintf(t, sizeof(t), "VCFG: Pro classic picture check failed - FG off, paused here"); break;
         default: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off"); break;
         }
         break;

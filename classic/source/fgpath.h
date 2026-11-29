@@ -10,8 +10,13 @@
 //         written as before - AUTO reads it later - but NEW never does).
 // CLASSIC classic 2.36 from plugin_load, as a memo start: no canvas, no netpool, no late60. Classic still refuses
 //         at frame 120 what it always refused (60 fps native, memory, format): then the game runs native.
-// Not honoured (fgp_effective -> AUTO, one log line): a PS4 Pro (its own policy, prodiag.h), the bench build, a start
-// without the mode 8 pipeline (framegen off, mode != 8, safe state 2, two early crashes in adapt-<title>.ini).
+// Not honoured (fgp_effective -> AUTO, one log line): the bench build, a start without the mode 8 pipeline
+// (framegen off, mode != 8, safe state 2, two early crashes in adapt-<title>.ini).
+// PS4 Pro (PROPATH, owner 2026-11-29: "the new mode is the default on Pro; if it does not work it rolls back to 2.36
+// by itself"): fgp_pro_start below. AUTO = the canvas try first (prodiag.h pro_gate, 1080p SDR), classic 2.36 when
+// the canvas could not serve the title before (its strike pro_try-<title>.strike, or classic-<title>.auto written by
+// a canvas refusal / the busy or late LOWMEM rules), FG off when classic failed too (pro_cls-<title>.strike).
+// NEW = the canvas try only (a struck title is refused, paused). CLASSIC = classic 2.36 (FG off after its strike).
 #pragma once
 
 enum { FGP_AUTO = 0, FGP_NEW = 1, FGP_CLASSIC = 2 };
@@ -25,8 +30,8 @@ static inline const char *fgp_name(int v)
 static inline int fgp_effective(int want, int neo, int m, int bench, const char **why)
 {
     const char *w = 0;
+    (void)neo;   // PROPATH: honoured on a Pro too (fgp_pro_start)
     if (want != FGP_NEW && want != FGP_CLASSIC) want = FGP_AUTO;
-    else if (neo > 0) w = "PS4 Pro";
     else if (bench) w = "bench";
     else if (m != 8) w = "no FG pipeline this start";
     if (why) *why = w;
@@ -46,3 +51,20 @@ static inline int fgp_force_pool(int neo, int m, int bench, int np_canvas, int a
            pool_present && (fp == FGP_NEW || !nopool);
 }
 static inline int fgp_memo_boots(int base_boots, int fp) { return fp == FGP_AUTO && base_boots; }
+
+// PROPATH: a Pro start with the mode 8 pipeline. cv_struck / cls_struck: pro_try- / pro_cls-<title>.strike on the disk,
+// memo: classic-<title>.auto. *why: the reason this start is not the canvas (NULL for the canvas try).
+enum { FGP_PRO_CANVAS = 1, FGP_PRO_CLASSIC = 2, FGP_PRO_OFF = 3 };
+static inline int fgp_pro_start(int fp, int cv_struck, int cls_struck, int memo, const char **why)
+{
+    const char *w = 0;
+    int r;
+    if (fp == FGP_NEW) r = FGP_PRO_CANVAS;   // a struck canvas is refused at frame 120 (PRO TRY STRIKE, paused)
+    else if (cls_struck) { r = FGP_PRO_OFF; w = "classic failed here before"; }
+    else if (fp == FGP_CLASSIC) { r = FGP_PRO_CLASSIC; w = "FG PATH CLASSIC 2.36"; }
+    else if (cv_struck) { r = FGP_PRO_CLASSIC; w = "the new mode did not reach 600 generated frames"; }
+    else if (memo) { r = FGP_PRO_CLASSIC; w = "the new mode could not serve this game (classic-.auto)"; }
+    else r = FGP_PRO_CANVAS;
+    if (why) *why = w;
+    return r;
+}

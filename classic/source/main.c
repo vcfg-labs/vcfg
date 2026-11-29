@@ -530,7 +530,11 @@ static volatile int g_tile_override = -1, g_tile_sweep = -1;   // sweep: -1 auto
 static volatile int g_is_neo = -1;
 // PROTRY (2026-11-27): the PS4 Pro try mode. Every one of these is set / read only behind g_is_neo > 0; on a base PS4
 // they stay 0 and each branch that reads them is the old one (prodiag.h pro_gate, tools/tests/test_protry.py).
-static volatile int g_pro_cv_try = 0;      // the switch for this title: launcher 06 BETA (config pro_try=1) or the flag file
+static volatile int g_pro_cv_try = 0;      // PROPATH: this Pro start runs the canvas try (FG PATH AUTO / NEW, fgpath.h fgp_pro_start)
+static volatile int g_pro_cls = 0;         // PROPATH: a Pro start on classic 2.36 with the classic strike + watchdog
+static int g_pro_cls_off = 0;              // PROPATH: ... whose classic strike is on the disk: FG off, native
+static const char *g_pro_cls_why = 0;      // PROPATH: why this Pro start is classic (the ladder line, the notice)
+static const char *volatile g_pro_strike_kind = "pro_try";   // PROPATH: strike file of this start: pro_try (canvas) / pro_cls (classic)
 static int g_pro_cv_src = 0;               // where it came from: 0 off, 1 config-<CUSA>.ini / config.ini, 2 /data/bb_probe/pro_try
 static int g_pro_cv_struck = 0;            // pro_try-<CUSA>.strike was on the disk at plugin_load (the try is paused)
 static char g_pro_strike_why[64];          // its text
@@ -789,6 +793,7 @@ static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t f
 /* end fg60 core */
 static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO, not manual, no in-game FG-on at 60 */
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
+static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
 static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
@@ -2637,6 +2642,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
         slim.preset = 0;
         if (__atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;
     }
+    if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
     const fg_config_t *c = &slim;
     g_cfg = *c;
     g_fg_off = !c->framegen;
@@ -2779,6 +2785,8 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     if (g_is_neo > 0) {
         snprintf(p, sizeof(p), LOG_DIR "/pro_try-%s.strike", g_title_id); // pro_try watchdog strike: cleared on version upgrade
+        sceKernelUnlink(p);
+        snprintf(p, sizeof(p), LOG_DIR "/pro_cls-%s.strike", g_title_id); // PROPATH: the classic strike too
         sceKernelUnlink(p);
     }
     // If config-<TITLE>.ini has manual_mode=1 saved from an older version's 05 DEV Advisor after a crash on that old
@@ -3188,7 +3196,7 @@ static void safe_refuse(const char *why)
 #ifdef PRODIAG_ENABLED
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) && g_mbuf_state != 1) {
         char sp[96];
-        snprintf(sp, sizeof(sp), LOG_DIR "/pro_try-%s.strike", g_title_id);
+        snprintf(sp, sizeof(sp), LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);
         sceKernelUnlink(sp);
         __atomic_store_n(&g_pro_try_strike_armed, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pro_try_active, 0, __ATOMIC_RELEASE);
@@ -4032,7 +4040,7 @@ static void ladder_memo_classic_step4(const char *why)
 #ifdef PRODIAG_ENABLED
 static void pro_try_strike_path(char *out, size_t cap)
 {
-    snprintf(out, cap, LOG_DIR "/pro_try-%s.strike", g_title_id);
+    snprintf(out, cap, LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
 }
 
 static int pro_try_strike_read(char *reason, size_t cap)
@@ -4183,21 +4191,23 @@ static void safe_try_activate(uint32_t handle)
 #endif
     if (g_canvas_mode && ((g_is_neo && !pro_cv_ok) || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
 #ifdef PRODIAG_ENABLED
-        if (g_is_neo > 0 && !pro_cv_ok) {   // PROTRY: the Pro reason, said from the code that refuses
+        if (g_is_neo > 0 && !pro_cv_ok && !(g_pro_auto && g_pro_gate_code >= PRO_G_RES)) {   // PROTRY: the Pro reason
             pro_gate_refuse();
             return;
         }
+        // PROPATH: FG PATH AUTO on a Pro, a frame the canvas cannot take (resolution / HDR PQ / format): the base route
+        // below - classic-<title>.auto, classic 2.36 from the next start (fgp_pro_start reads the memo on a Pro)
 #endif
         if (!g_auto_canvas || !g_ladder_canvas_boot || !fg_res_supported(g_bw, g_bh) || g_ngame < 2 || g_ngame > 8) {
             safe_refuse("CANVAS FORMAT");
             return;
         }
         const char *fwhy = (g_cv_scanout_fmt == 0x88740000u || g_attr.format == 0x88740000u) ? "CANVAS HDR PQ" :
-                           (g_is_neo && !pro_cv_ok) ? "CANVAS NEO" :
+                           (g_is_neo && !pro_cv_ok && !g_pro_auto) ? "CANVAS NEO" :
                            (g_bw != 1920u || g_bh != 1080u) ? "CANVAS RES" : "CANVAS FORMAT";
         snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", fwhy);
-        if (g_is_neo > 0) {
-            // Beta Pro policy: read-only diagnostics by default; do not write classic-<CUSA>.auto or attempt FG unless /data/bb_probe/pro_try opts in.
+        if (g_is_neo > 0 && !g_pro_auto) {
+            // Pro outside FG PATH AUTO: no classic-<CUSA>.auto (NEW never reads it).
             safe_refuse(fwhy);
             return;
         }
@@ -4289,7 +4299,16 @@ static void safe_try_activate(uint32_t handle)
         __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
         memset(&g_pro_wd, 0, sizeof(g_pro_wd));
         g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
-        STAGE("PRODIAG pro_try: armed startup strike " LOG_DIR "/pro_try-%s.strike (conservative classic 1-mid late-alloc)", g_title_id);
+        STAGE("PRODIAG pro_try: armed startup strike " LOG_DIR "/pro_cls-%s.strike (conservative classic 1-mid late-alloc)", g_title_id);
+    }
+    if (g_is_neo > 0 && g_pro_cls_off && !g_canvas_mode) {
+        // PROPATH: classic already failed on this Pro title (pro_cls-<CUSA>.strike): FG off, native (plugin_load made
+        // this start a deferred one, so this check runs before any of our display memory is taken)
+        safe_refuse("PRO CLASSIC STRIKE");
+        vn_event_full(VN_PRO, PRO_N_CLS_OFF, 0u, NULL);
+        g_ladder_notified = 1;
+        g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
+        return;
     }
     if (g_is_neo > 0 && g_canvas_mode && pro_cv_ok) {
         // PROTRY strike guard (the pro_try strike file of the classic trial): written before the canvas takes the
@@ -4552,7 +4571,7 @@ static uint64_t g_pace_next = 0;
 // on (plugin_load then skips the pool: gbm_pool_yields), one notice. 1 = written (step4 then refuses as before).
 static int late60_fallback_write(uint32_t fmt)
 {
-    if (!gbm_late_decide(g_is_neo, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, "LOWMEM") != NULL)) return 0;
+    if (!gbm_late_decide(g_is_neo > 0 && !g_pro_auto, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, "LOWMEM") != NULL)) return 0;
     classic_memo_write(g_cv_fail_tag, fmt);
     int nopool = 0;
 #ifdef VCFG_NETPOOL
@@ -5334,7 +5353,7 @@ static void *io_thread(void *arg)
             if (n != s_busy_off_seen) { if (!s_busy_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
             // GOVBUSY3: the second busy OFF (the first probe up failed the same way): classic 2.36 from the next start
             const char *skip = 0;
-            int d = gbm_decide(n, s_busy_memo, g_is_neo, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
+            int d = gbm_decide(n, s_busy_memo, g_is_neo > 0 && !g_pro_auto, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
                                cv_gov_is60 || g_detected_60fps, g_auto_canvas, g_canvas_mode, &skip);
             if (d != GBM_NONE) {
                 s_busy_memo = 1;
@@ -6764,6 +6783,10 @@ static void prodiag_log_frame120(uint32_t handle)
           dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
     lg("PRODIAG mem: dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pool_mb=%u surf1=0x%zx need_cls1=0x%zx need_cls2=0x%zx fits_cv=%d fits_cls1=%d fits_cls2=%d\n",
        dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
+    if (g_pro_cls && g_detected_60fps && __atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
+        pro_try_strike_clear();   // PROPATH: BETAFIX5 keeps a 60 fps game native: no strike for it (the watchdog stays on)
+        STAGE("PROPATH: classic on PS4 Pro, 60 fps native at frame 120 -> removed " LOG_DIR "/pro_cls-%s.strike", g_title_id);
+    }
     // PROTRY: one line with everything the next step needs (boot-<CUSA>.txt via STAGE and the trace via lg, both in the
     // 06 BETA pack): the switch, the output, format, buffers, memory free vs the canvas need, the path, the result,
     // the strike. The survive line ("PROTRY: survived ...") follows when the try reaches PRO_CV_GOOD_FRAMES.
@@ -6821,7 +6844,8 @@ static void prodiag_wd_poll(uint32_t cur_flip)
               why, cur_flip, luma, nz, g_title_id);
         lg("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote pro_try-%s.strike\n",
            why, cur_flip, luma, nz, g_title_id);
-        vn_event_s(VN_INERT_OTHER, "PRO_TRY WATCHDOG");
+        if (g_pro_cls) vn_event_full(VN_PRO, PRO_N_CLS_WD, 0u, NULL);   // PROPATH: classic picture check failed, paused
+        else vn_event_s(VN_INERT_OTHER, "PRO_TRY WATCHDOG");
     }
 }
 
@@ -6939,10 +6963,12 @@ static void ladder_finish_frame120(uint32_t handle)
 #ifdef VCFG_NETPOOL
             strike = np_strike_read();
 #endif
-            if (g_fgp == FGP_CLASSIC) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)");
+            if (g_is_neo > 0 && g_pro_cls_why) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (PS4 Pro: %s)", g_pro_cls_why);
+            else if (g_fgp == FGP_CLASSIC) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)");
             else snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (cv_classic_title%s)",
                      strike ? ", .nopool" : ", no pool");
-            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
+            if (g_is_neo > 0 && g_pro_auto && g_pro_cls) vn_event_full(VN_PRO, PRO_N_CLS_AUTO, 0u, NULL);   // PROPATH: AUTO fell back to classic
+            else vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
         }
         why = why_buf;
         g_ladder_notified = 1;
@@ -10348,6 +10374,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_pro_try_strike_armed = 0;
         g_pro_try_tripped = 0;
         g_pro_cv_try = 0;
+        g_pro_auto = 0;
+        g_pro_cls = 0;
+        g_pro_cls_off = 0;
+        g_pro_cls_why = 0;
+        g_pro_strike_kind = "pro_try";
+        int pro_cv_struck = 0, pro_cls_struck = 0, pro_fmode = 0;
         g_pro_cv_src = 0;
         g_pro_cv_struck = 0;
         g_pro_cv_active = 0;
@@ -10359,14 +10391,20 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (g_is_neo > 0) {
             // PROTRY: the switch (launcher 06 BETA -> pro_try=1 in config-<CUSA>.ini) or the dev flag file. The flag
             // word "classic" keeps the old conservative classic 2.36 trial; everything else is the try mode.
+            // PROPATH: the FG PATH decides on a Pro (fgpath.h fgp_pro_start, after fgp_effective below); the old
+            // switch (config pro_try) is ignored, the flag word "classic" keeps the conservative classic trial (dev)
             int may = (m == 8 && !g_bench_enabled && !g_safe_never && g_adapt_early_crashes < 2);
             int fmode = may ? pro_try_read_flag() : 0;
-            int want_try = may ? (fmode || g_cfg.pro_try) : 0;
-            char strike_why[64] = {0};
-            int struck = pro_try_strike_read(strike_why, sizeof(strike_why));
-            if (want_try && !struck && fmode == 2) g_pro_try = 1;
-            g_pro_cv_try = (want_try && fmode != 2) ? 1 : 0;
-            g_pro_cv_src = !want_try ? 0 : (fmode ? 2 : 1);
+            int want_try = fmode == 2;
+            char strike_why[64] = {0}, cls_why[64] = {0};
+            int struck = pro_try_strike_read(strike_why, sizeof(strike_why));   // pro_try-<CUSA>.strike: the canvas try
+            g_pro_strike_kind = "pro_cls";
+            pro_cls_struck = pro_try_strike_read(cls_why, sizeof(cls_why));     // pro_cls-<CUSA>.strike: classic on a Pro
+            g_pro_strike_kind = "pro_try";
+            if (want_try && !pro_cls_struck) g_pro_try = 1;
+            pro_cv_struck = struck;
+            pro_fmode = fmode;
+            g_pro_cv_src = fmode ? 2 : 0;
             g_pro_cv_struck = struck;
             snprintf(g_pro_strike_why, sizeof(g_pro_strike_why), "%s", struck ? strike_why : "");
             size_t dm_tot_b = (size_t)sceKernelGetDirectMemorySize();
@@ -10374,10 +10412,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_b);
             STAGE("PRODIAG boot: neo=1 dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pro_try=%d want=%d strike=%d(%s)",
                   dm_tot_b, dm64_b, dm2m_b, flex_b, (int)g_pro_try, want_try, struck, struck ? strike_why : "none");
-            STAGE("PROTRY boot: try=%d (%s) mode=%s strike=%s%s%s",
-                  (int)g_pro_cv_try, g_pro_cv_src == 2 ? "flag " PRO_TRY_FILE : g_pro_cv_src == 1 ? "launcher switch, config pro_try=1" : "switch off",
-                  fmode == 2 ? "classic_trial" : (g_pro_cv_try ? "canvas" : "off"),
-                  struck ? "on (" : "none", struck ? strike_why : "", struck ? ")" : "");
+            STAGE("PROTRY boot: canvas strike %s%s%s, classic strike %s%s%s%s",
+                  struck ? "on (" : "none", struck ? strike_why : "", struck ? ")" : "",
+                  pro_cls_struck ? "on (" : "none", pro_cls_struck ? cls_why : "", pro_cls_struck ? ")" : "",
+                  fmode == 2 ? ", flag: conservative classic trial" : "");
             if (want_try && struck)
                 STAGE("PRODIAG pro_try: disabled for %s (" LOG_DIR "/pro_try-%s.strike exists: %s)", g_title_id, g_title_id, strike_why);
         }
@@ -10417,6 +10455,23 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         g_fgp = fp;
         g_fgp_why = fgp_why;
+        int fp_np = fp;   // PROPATH: the value the netpool / canvas helpers see (a Pro start on classic: CLASSIC)
+        if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
+            const char *pw = 0;
+            int memo_now = (fp == FGP_AUTO) ? classic_memo_read(0, 0) : 0;
+            int pp = g_pro_try ? FGP_PRO_CLASSIC : fgp_pro_start(fp, pro_cv_struck, pro_cls_struck, memo_now, &pw);
+            g_pro_auto = fp == FGP_AUTO;
+            g_pro_cv_try = pp == FGP_PRO_CANVAS;
+            g_pro_cv_struck = fp == FGP_NEW && pro_cv_struck;   // NEW: paused; AUTO: a struck canvas went to classic
+            g_pro_cls = !g_pro_try && pp != FGP_PRO_CANVAS;
+            g_pro_cls_off = pp == FGP_PRO_OFF;
+            g_pro_cls_why = g_pro_cls ? (pw ? pw : "FG PATH CLASSIC 2.36") : 0;
+            if (pp != FGP_PRO_CANVAS) { fp_np = FGP_CLASSIC; g_pro_strike_kind = "pro_cls"; }
+            STAGE("PROPATH: PS4 Pro, FG PATH %s -> %s%s%s%s", fgp_name(fp),
+                  g_pro_try ? "conservative classic trial (flag)" : pp == FGP_PRO_CANVAS ? "new mode (canvas try)" :
+                  pp == FGP_PRO_CLASSIC ? "classic 2.36" : "FG off (classic strike)",
+                  pw ? " (" : "", pw ? pw : "", pw ? ")" : "");
+        }
         if (g_cfg.fg_path != FGP_AUTO || fgp_why)
             STAGE("fg_path: launcher choice %s -> %s%s%s%s", fgp_name(g_cfg.fg_path), fgp_why ? "not honoured, AUTO (" : "honoured",
                   fgp_why ? fgp_why : "", fgp_why ? ")" : "",
@@ -10430,13 +10485,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                        gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());
         if (np_yield) STAGE("netpool: skipped for %s: classic-%s.auto + netpool-%s.nopool (a late start was refused for memory) "
                             "-> classic 2.36", g_title_id, g_title_id, g_title_id);
-        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
+        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp_np)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
 #endif
-        g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);
+        g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp_np);
         int cls_title = cv_classic_title();
         int np_armed = 0;
 #ifdef VCFG_NETPOOL
-        if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp) &&
+        if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp_np) &&
             np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {
             np_auto_arm(1);
             np_canvas = 1;
@@ -10462,11 +10517,31 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 g_cfg.preset = 0;
                 g_ss_memo_boot = 0;
                 STAGE("PRODIAG pro_try: enabled for %s -> conservative classic 2.36 late-alloc (shave=2 reg=2 pcopy=2 preset=0, 1 mid, watchdog)", g_title_id);
+            } else if (g_pro_cls) {
+                // PROPATH: classic 2.36 on a Pro, the normal config as 2.36 ran it (Neo T# bit, CUSA10249 reg path),
+                // guarded like the classic trial: pro_cls-<CUSA>.strike from here (a crash anywhere in this start
+                // leaves it), removed after PRO_WD_GOOD_CLEAR good non-black generated frames (prodiag_wd_poll) or at
+                // frame 120 when the game runs at 60 fps (BETAFIX5: nothing generated); black / all-zero output or a
+                // GPU hang trips the watchdog (FG off, strike). The strike on the disk: FG off from the next start.
+                g_canvas_mode = 0;
+                g_ss_memo_boot = 0;
+                has_memo = 0;
+                if (g_pro_cls_off) {
+                    g_safe = 1;   // deferred start: safe_try_activate refuses before taking display memory
+                } else if (pro_try_strike_write("armed: classic did not reach the good-frame mark")) {
+                    __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
+                    memset(&g_pro_wd, 0, sizeof(g_pro_wd));
+                    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+                    STAGE("PROPATH: classic 2.36 on PS4 Pro (%s): armed " LOG_DIR "/pro_cls-%s.strike, watchdog on",
+                          g_pro_cls_why, g_title_id);
+                }
             } else {
-                // Default Pro beta policy: read-only diagnostics only, zero early DM, never auto-boot classic from memo/title list
+                // PROPATH: the canvas try (AUTO / NEW): never the classic list or a memo here (fgp_pro_start read them)
                 g_canvas_mode = 1;
                 g_ss_memo_boot = 0;
                 has_memo = 0;
+                if (g_pro_auto) g_memo_boots = 1;   // a canvas failure writes classic-<CUSA>.auto: classic next start
             }
         }
         if (g_auto_canvas && m == 8 && !g_bench_enabled) {

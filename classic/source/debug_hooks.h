@@ -564,7 +564,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifdef PRODIAG_ENABLED
         if (g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) {   // PROTRY: a canvas try before it survived
             char sp[96], sb[64];
-            snprintf(sp, sizeof(sp), LOG_DIR "/pro_try-%s.strike", g_title_id);
+            snprintf(sp, sizeof(sp), LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
             int sn = snprintf(sb, sizeof(sb), "crash sig=%d flips=%u\n", sig, g_flips);
             int fd_p = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
             if (fd_p >= 0 && sn > 0) {

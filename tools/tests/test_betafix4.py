@@ -84,7 +84,11 @@ def static_checks() -> None:
     assert late.index("g_late60_fallback && g_late60_fallback(fmt)") < late.index("safe_refuse("), "the fallback, then the refusal"
     w = m[m.index("static int late60_fallback_write(uint32_t fmt)"):]
     w = w[:w.index("\n}\n")]
-    assert "gbm_late_decide(g_is_neo, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, \"LOWMEM\") != NULL)" in w
+    # PROPATH (owner 2026-11-29, rule (c)): was gbm_late_decide(g_is_neo, ...) - "never on a PS4 Pro", because a Pro never
+    # booted classic from a memo. FG PATH AUTO on a Pro now falls back to classic from classic-<title>.auto, so the late
+    # memo is written there too; NEW / CLASSIC on a Pro and every base PS4 keep the old argument value.
+    assert "gbm_late_decide(g_is_neo > 0 && !g_pro_auto, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, \"LOWMEM\") != NULL)" in w
+    assert "g_pro_auto = fp == FGP_AUTO;" in m and m.count("g_pro_auto = ") == 2, "g_pro_auto: reset, then only in the Pro block"
     i_memo, i_np, i_vn = (w.index("classic_memo_write(g_cv_fail_tag, fmt);"), w.index("np_strike_write(GBM_LATE_WHY)"),
                           w.index("vn_event_full(VN_LADDER_CLASSIC,"))
     assert i_memo < i_np < i_vn, "memo, .nopool, notice"
@@ -92,7 +96,9 @@ def static_checks() -> None:
     assert "g_late60_fallback = late60_fallback_write;" in m
     pl = m[m.index("plugin_load(s32 argc"):]
     i_y, i_inst = pl.index("gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title())"), pl.index("np_install(")
-    assert i_y < i_inst and "!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install(" in pl   # merged with ENGSEL's gate
+    # PROPATH: the helpers see fp_np (= fp, CLASSIC only for a Pro start that runs classic) - was fp
+    assert i_y < i_inst and "!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp_np)) np_canvas = np_install(" in pl   # merged with ENGSEL's gate
+    assert "int fp_np = fp;" in pl and "if (pp != FGP_PRO_CANVAS) { fp_np = FGP_CLASSIC;" in pl and pl.count("fp_np = FGP_CLASSIC") == 1
     assert "int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&" in pl   # AUTO only (ENGSEL)
     vn = (SRC / "vnotify.c").read_text(encoding="utf-8")
     assert "(k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY)" in vn, "VN_LADDER_CLASSIC is a once-kind"

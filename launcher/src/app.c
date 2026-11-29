@@ -573,20 +573,18 @@ static void draw_beta(Canvas *c, App *a, int top)
         : "Press TRIANGLE to check for beta plugin updates now. Installs only after you confirm.";
     draw_text_clip(c, &f->mono, M + 22, uy + 104, w - 44, a->upd_msg[0] ? a->upd_msg : u_def, th.dim, 0);
 
-    // PROTRY: the PS4 Pro try switch (L2 here); the plugin reads pro_try=1 from config-<CUSA>.ini
-    draw_text_clip(c, &f->mono, M, uy + 158, w,
-                   a->pro_try ? "[L2] TRY ON PS4 PRO (EXPERIMENTAL): ON  -  1080p SDR output only; L2 off+on re-arms paused games"
-                              : "[L2] TRY ON PS4 PRO (EXPERIMENTAL): OFF  -  frame generation on PS4 Pro, 1080p SDR output only",
-                   a->pro_try ? (a->dark_theme ? YEL : RED) : th.dim, 1);
-    // ENGSEL: the FG path (R2 here); the plugin reads fg_path from config-<CUSA>.ini once at the game start
+    // ENGSEL: the FG path (R2 here); the plugin reads fg_path from config-<CUSA>.ini once at the game start. PROPATH:
+    // the PS4 Pro follows the same setting (the old L2 Pro item is gone; pro_try in old files is ignored)
     static const char *const fgp_line[3] = {
         "[R2] FG PATH: AUTO  -  the plugin picks per game (new canvas path, classic 2.36 after a canvas failure)",
         "[R2] FG PATH: NEW  -  always the new canvas path; no switch to classic 2.36 (low memory: FG off)",
         "[R2] FG PATH: CLASSIC 2.36  -  classic 2.36 on every game where it can start" };
     int fgp = (a->fg_path >= 0 && a->fg_path <= 2) ? a->fg_path : 0;
-    draw_text_clip(c, &f->mono, M, uy + 196, w, fgp_line[fgp], fgp ? (a->dark_theme ? YEL : RED) : th.dim, 1);
-    draw_text_clip(c, &f->mono, M, uy + 230, w,
-                   "R2 cycles AUTO / NEW / CLASSIC 2.36 for every game, from the next game start (PS4 Pro keeps its own rule).", th.dim, 0);
+    draw_text_clip(c, &f->mono, M, uy + 158, w, fgp_line[fgp], fgp ? (a->dark_theme ? YEL : RED) : th.dim, 1);
+    draw_text_clip(c, &f->mono, M, uy + 192, w,
+                   "R2 cycles AUTO / NEW / CLASSIC 2.36 for every game, from the next game start; it also clears paused PS4 Pro games.", th.dim, 0);
+    draw_text_clip(c, &f->mono, M, uy + 226, w,
+                   "PS4 Pro (experimental): AUTO tries NEW, then CLASSIC 2.36 by itself. Broken picture on Pro: choose CLASSIC 2.36.", th.dim, 0);
     for (int i = 0; i < a->nlog && i < 2; i++) draw_text(c, &f->mono, M, uy + 272 + i * 34, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);
 }
@@ -1095,7 +1093,6 @@ void app_draw(Canvas *c, App *a)
         }
         h[nh++] = (Hint){ BTN_SQUARE, a->lang ? (a->update_never_check ? "АВТОПРОВЕРКА: НЕТ" : "АВТОПРОВЕРКА: ВКЛ")
                                               : (a->update_never_check ? "AUTO-CHECK: NEVER" : "AUTO-CHECK: ON") };
-        h[nh++] = (Hint){ BTN_L2, a->pro_try ? "PRO TRY: ON" : "PRO TRY: OFF" };
         h[nh++] = (Hint){ BTN_R2, a->fg_path == 1 ? "FG PATH: NEW" : a->fg_path == 2 ? "FG PATH: CLASSIC" : "FG PATH: AUTO" };
         h[nh++] = (Hint){ BTN_LR, "TABS (L1/R1)" };
         draw_footer(c, a, h, nh);
@@ -1177,7 +1174,6 @@ int app_input(App *a, uint32_t b)
         if (b & PAD_TRIANGLE) return ACT_UPDATE_CHECK;
         if ((b & PAD_CIRCLE) && a->upd_can_rollback) return ACT_UPDATE_ROLLBACK;
         if (b & PAD_SQUARE) return ACT_UPDATE_TOGGLE_NEVER;
-        if (b & PAD_L2) return ACT_PRO_TRY_TOGGLE;   // PROTRY: "TRY ON PS4 PRO (EXPERIMENTAL)"
         if (b & PAD_R2) return ACT_FG_PATH_CYCLE;    // ENGSEL: FG path AUTO -> NEW -> CLASSIC 2.36
         return ACT_NONE;
     }
