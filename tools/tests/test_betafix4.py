@@ -92,8 +92,8 @@ def static_checks() -> None:
     assert "g_late60_fallback = late60_fallback_write;" in m
     pl = m[m.index("plugin_load(s32 argc"):]
     i_y, i_inst = pl.index("gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title())"), pl.index("np_install(")
-    assert i_y < i_inst and "!np_yield) np_canvas = np_install(" in pl
-    assert "int np_yield = m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&" in pl
+    assert i_y < i_inst and "!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install(" in pl   # merged with ENGSEL's gate
+    assert "int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&" in pl   # AUTO only (ENGSEL)
     vn = (SRC / "vnotify.c").read_text(encoding="utf-8")
     assert "(k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY)" in vn, "VN_LADDER_CLASSIC is a once-kind"
     print("3 main.c: late branch memo -> .nopool (pool on) -> notice -> refusal; plugin_load gate before np_install")

@@ -10421,8 +10421,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                        gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());
         if (np_yield) STAGE("netpool: skipped for %s: classic-%s.auto + netpool-%s.nopool (a late start was refused for memory) "
                             "-> classic 2.36", g_title_id, g_title_id, g_title_id);
-        if (fgp_np_install_ok(m, g_bench_enabled, fp) && !np_yield)
-            np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
+        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
 #endif
         g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);
         int cls_title = cv_classic_title();
