@@ -244,6 +244,44 @@ static const uint32_t f2_steady_30[] = {
     33675, 32796, 33609, 33469, 33026, 33378, 33676, 33325, 33515, 33370, 33244, 33411
 };
 
+/* CUSA23264_T19_155.txt: copies per 90-frame PASSES window, beta14 tester log (240 windows) */
+static const unsigned char tr_23264[] = {
+    90, 86, 90, 90, 90, 90, 89, 88, 20, 0, 2, 2, 4, 5, 2, 0, 0, 0, 13, 0, 17, 90, 90, 90, 90, 90, 90, 90, 86, 90,
+    90, 89, 90, 54, 76, 90, 90, 90, 59, 0, 0, 9, 37, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 12, 63, 82, 90, 90, 28, 0, 0, 0, 0, 0, 2, 45, 45, 45, 45, 46, 45, 45,
+    45, 45, 45, 46, 46, 45, 45, 45, 45, 59, 62, 87, 85, 71, 45, 45, 45, 45, 46, 45, 45, 45, 45, 45, 45, 46, 45, 45, 45, 47,
+    45, 45, 45, 45, 52, 48, 89, 89, 89, 90, 41, 0, 17, 46, 45, 45, 39, 87, 90, 90, 90, 90, 90, 38, 0, 1, 1, 0, 0, 2,
+    0, 1, 0, 0, 0, 3, 3, 1, 0, 5, 1, 0, 2, 1, 0, 2, 3, 0, 1, 1, 3, 0, 5, 1, 0, 0, 0, 1, 0, 1,
+    0, 0, 3, 2, 0, 0, 2, 0, 0, 2, 0, 0, 1, 1, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+    0, 0, 2, 2, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 2, 10, 3, 2, 0, 1, 24, 78, 11, 65, 89, 86, 90, 90, 90,
+};
+/* CUSA16195_T8_93.txt: copies per 90-frame PASSES window, beta14 tester log (127 windows) */
+static const unsigned char tr_16195[] = {
+    6, 33, 28, 57, 90, 65, 0, 1, 83, 86, 68, 22, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    7, 1, 0, 38, 90, 48, 0, 5, 7, 7, 0, 0, 12, 0, 0, 42, 26, 0, 0, 55, 87, 78, 57, 80, 88, 86, 87, 87, 90, 89,
+    88, 84, 62, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 31, 42, 79, 87, 88, 86, 87, 76, 38, 44, 35, 20, 47, 33,
+    53, 38, 20, 61, 26, 38, 37, 44, 20, 33, 40, 22, 27, 50, 23, 24, 21, 44, 32, 49, 24, 65, 34, 15, 44, 38, 22, 36, 46, 29,
+    9, 9, 34, 6, 33, 28, 57,
+};
+/* CUSA18534_T8_202.txt: copies per 90-frame PASSES window, beta14 tester log (204 windows) */
+static const unsigned char tr_18534[] = {
+    87, 0, 0, 0, 0, 87, 88, 90, 88, 88, 2, 2, 2, 1, 5, 3, 2, 4, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0, 87, 9,
+    1, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 43, 44, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 3, 0, 0,
+    2, 43, 4, 7, 4, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 7, 0, 0, 0, 40, 0, 0, 0, 2, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+/* CUSA03041_T34_274.txt: copies per 90-frame PASSES window, beta14 tester log (147 windows) */
+static const unsigned char tr_03041[] = {
+    90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
+    90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
+    90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
+    90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
+    90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 81,
+};
+
 int main(int argc, char **argv)
 {
     work = fixed_alloc(0x3000000000ull, CV_POOL_BYTES);
@@ -708,6 +746,49 @@ int main(int argc, char **argv)
             g_cv_lite = lite0;
         }
         printf("govbusy d: 60 fps CHEAP -> OFF after %d frames (as before); pc-lite FULL <-> OFF list unchanged\n", k);
+    }
+
+    /* GOVBUSY4: generation that yields only copies without busy skips (tester logs beta14). Windows are replayed from
+       the PASSES lines (copies per 90 built frames, host-flag copies, the worst case). (g) CUSA03041 T34 (146 windows of
+       copies): OFF after 20 windows, the FG-off counter +1; a probe up after the pause, copies again -> the 2nd OFF (the
+       classic memo's count). (h) sessions that generate: CUSA23264 (runs up to 12), CUSA16195, CUSA18534 -> never.
+       (i) a static scene (reset 1 copies) for 60 windows -> never. (j) a loading stall (85 ms frames, host copies) for
+       40 windows -> never */
+    {
+        static const unsigned char *trs[4] = { tr_03041, tr_23264, tr_16195, tr_18534 };
+        static const unsigned trn[4] = { sizeof(tr_03041), sizeof(tr_23264), sizeof(tr_16195), sizeof(tr_18534) };
+        for (int c = 0; c < 4; c++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            log_clear();
+            uint32_t off0 = cv_gov_busy_off_n, first_off = 0u;
+            for (unsigned w = 0; w < trn[c]; w++)
+                for (unsigned k = 0; k < 90u; k++) {
+                    run_one(33367u, 3000u, 10u, k < trs[c][w] ? 3.f : 0.f);
+                    if (!first_off && cv_gov_busy_off_n != off0) first_off = w + 1u;
+                }
+            printf("govbusy4 trace %d (%u windows): busy/copies OFFs %u, first after window %u, tier %u\n", c, trn[c],
+                   cv_gov_busy_off_n - off0, first_off, cv_gov_tier);
+            if (c == 0) ASSERT(first_off >= 20u && first_off <= 22u && seen("generation yields nothing"));
+            else ASSERT(cv_gov_busy_off_n == off0 && !seen("generation yields nothing"));
+        }
+        /* (g2) copies-only on: after the first OFF the probe up comes (late or not), the copies again -> 2nd OFF */
+        canvas_forget_pool();
+        arm_std_mv();
+        uint32_t off0 = cv_gov_busy_off_n;
+        for (int i = 0; i < 40 * 90 && cv_gov_busy_off_n - off0 < 2u; i++) run_one(36000u, 3000u, 10u, 3.f);
+        for (int i = 0; i < 200 * 90 && cv_gov_busy_off_n - off0 < 2u; i++) run_one(36000u, 3000u, 10u, 3.f);
+        printf("govbusy4 copies-only at 27.8 fps: %u OFFs (the 2nd = the classic memo's count)\n", cv_gov_busy_off_n - off0);
+        ASSERT(cv_gov_busy_off_n - off0 == 2u);
+        /* (i) static scene: reset 1 for 60 windows; (j) loading stalls: 85 ms frames, host copies, 40 windows */
+        canvas_forget_pool();
+        arm_std_mv();
+        off0 = cv_gov_busy_off_n;
+        for (int i = 0; i < 60 * 90; i++) run_one(33367u, 3000u, 10u, 1.f);
+        ASSERT(cv_gov_busy_off_n == off0);
+        for (int i = 0; i < 40 * 90; i++) run_one(85000u, 3000u, 10u, 3.f);
+        ASSERT(cv_gov_busy_off_n == off0);
+        printf("govbusy4 static scene 60 windows, loading stalls 40 windows: no OFF\n");
     }
 
     /* 16. Before the timestamp calibration (cv_rate 0) the GPU time is an estimate: a late window is answered by a

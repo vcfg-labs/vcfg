@@ -584,6 +584,15 @@ static uint32_t cv_gov_ceil = 4u;
 /* GOVBUSY: times the busy-skip rule switched generation off (read by main.c's io thread for the "FG off" notice) */
 static volatile uint32_t cv_gov_busy_off_n;
 static uint32_t cv_busy_seq;   /* GOVBUSY: the game frame of the last busy skip (the C236 entry log cap) */
+/* GOVBUSY4: generation that yields nothing without busy skips. Per canvas window (CV_WINDOW built frames, the PASSES
+   line): copies that are not the static-scene copy (reset 1: B equal to A) and built frames with a game period over
+   66.7 ms (a loading stall: the hitch copy). A window counts when >= 95 % of its built frames are such copies and at
+   most a tenth are stalls, on a 30 fps title outside pc-lite; CV_GOV_COPIES_RUN windows in a row (60 s at 30 fps)
+   switch generation off like the busy rule. Tester logs beta14 (port/scan/govbusy/r4/windows_dist.txt): sessions that
+   generate have runs of >= 95 % copy windows of at most 12 (CUSA23264; 7 CUSA16195, 5 CUSA18534); the copies-only
+   ones 146 (CUSA03041), 236 (CUSA00076), 85 (CUSA00419) */
+enum { CV_GOV_COPIES_RUN = 20u };
+static uint32_t cv_copies_static, cv_win_stall, cv_gov_copies_run;
 static int32_t cv_gov_ceil_off;
 static uint32_t cv_gov_meas, cv_gov_meas_backoff, cv_gov_meas_tier;
 /* trial 2: a cheaper tier judged after our cost on trial_from; 3: the measured tier's own fresh window; a probe up is
@@ -2095,6 +2104,27 @@ static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t 
 #include "c236tier.h"
 #endif
 
+/* GOVBUSY4: one canvas window is complete (canvas_harvest, at the PASSES line). Generation that yields only copies for
+   CV_GOV_COPIES_RUN windows in a row goes off like the busy rule (the same counter: the FG-off notice and, the second
+   time, the classic memo of busy_memo.h), with the verdict "the game's own load" so that the probe up runs on the
+   normal pause also while the game is late without generation (a 20-27 fps title would never be on time) */
+static void cv_gov_copies_window(void)
+{
+    uint32_t n = cv_samples, cp = cv_copies > cv_copies_static ? cv_copies - cv_copies_static : 0u;
+    int ok = n >= CV_WINDOW && cp * 100u >= n * 95u && cv_win_stall * 10u <= n && g_cv_lite < 3 && !cv_gov_is60 &&
+             cv_gov_tier != CV_GOV_OFF && !__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE);
+    cv_gov_copies_run = ok ? cv_gov_copies_run + 1u : 0u;
+    if (cv_gov_copies_run < CV_GOV_COPIES_RUN) return;
+    cv_gov_copies_run = 0u;
+    uint32_t prev = cv_gov_down(CV_GOV_OFF, sceKernelGetProcessTime());
+    cv_gov_bound = 1u; cv_gov_verdict = 0; cv_gov_trial = 0u;
+    __atomic_add_fetch(&cv_gov_busy_off_n, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+    lg("CANVAS: budget governor: %u windows in a row with >= 95 %% copies of the real frame (%u of %u, %u static): "
+       "generation yields nothing: tier %u -> 3 (FG off, a probe up after the pause)\n", CV_GOV_COPIES_RUN, cp, n,
+       cv_copies_static, prev);
+}
+
 static void canvas_harvest(void)
 {
     if (!cv_pending_seq || !cv_label || *cv_label != cv_pending_seq) return;
@@ -2384,6 +2414,7 @@ static void canvas_harvest(void)
         cv_gov_sample(sceKernelGetProcessTime(), cv_pending_dt, gpu_us, slk_us);
         cv_gov_c236_track(gt0);
     }
+    if (reason == 1.f) cv_copies_static++;   /* GOVBUSY4: the static-scene copy is not "nothing generated" */
     if (reason != 0.f) {
         __atomic_add_fetch(&cv_np_gpu_copies, 1u, __ATOMIC_RELAXED);
         cv_copies++;
@@ -2501,7 +2532,9 @@ static void canvas_harvest(void)
         }
     }
     memset(cv_pass_ticks, 0, sizeof(cv_pass_ticks));
+    cv_gov_copies_window();
     cv_samples = cv_copies = cv_busy_skips = 0;
+    cv_copies_static = cv_win_stall = 0u;
     cv_fence_ticks = 0;
 }
 
@@ -2563,6 +2596,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         return 0;
     }
     cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
+    if (dt_us > 66667u) cv_win_stall++;   /* GOVBUSY4: a stalled game frame of this window (loading) */
     if (cv_gov_tier == CV_GOV_OFF) {
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
         cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
