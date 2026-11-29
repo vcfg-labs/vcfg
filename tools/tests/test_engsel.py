@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""ENGSEL (2026-11-29): the launcher's FG path (06 BETA, R2: AUTO / NEW / CLASSIC 2.36) and the plugin's start decision.
+
+A. The start decision of plugin_load as a model over every input (mode 8 or not, bench, PS4 Pro, Pro try, listed
+   classic title, netpool flag lists the title, pool present, .nopool, classic-<title>.auto present, auto_canvas),
+   composed from the real fgpath.h helpers in plugin_load's order, against the 2983c40 decision (written out below from
+   main.c of 2983c40, plugin_load lines "int np_canvas = 0;" .. "g_ladder_classic_boot = 1"). AUTO must give the same
+   outputs (canvas, classic boot, memo boots / read, np_install called, forced pool armed, netpool on) on every input.
+   The decision table of the report is printed from the same run.
+B. Static: plugin_load uses the helpers exactly in that order and form (so the model is the code); the busy-memo rule
+   writes nothing under NEW; the LADDER line names a non-AUTO choice; cfg_defaults sets fg_path / pro_try; the key is
+   parsed, copied at start and kept by the in-game menu save.
+C. Launcher: fg_path round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini -> the plugin's own key parser; R2 on 06 BETA
+   cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files; the advisor names a CLASSIC choice.
+"""
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+LLVM = pathlib.Path(cfg["llvm_bin"])
+SRC = ROOT / "classic" / "source"
+OUT = ROOT / "build" / "tests" / "engsel"
+MAIN_C = (SRC / "main.c").read_text(encoding="utf-8")
+LMAIN = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
+LAPP = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
+fails = []
+
+
+def check(cond, what):
+    if not cond:
+        fails.append(what)
+        print("FAIL:", what)
+
+
+def run_c(name, src):
+    OUT.mkdir(parents=True, exist_ok=True)
+    c = OUT / f"{name}.c"
+    bc = OUT / f"{name}.bc"
+    c.write_text(src, encoding="utf-8", newline="\n")
+    r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w", "-I", str(SRC),
+                        "-emit-llvm", "-c", str(c), "-o", str(bc)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr[-3000:])
+        fails.append(f"{name}: compile failed")
+        return ""
+    r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True)
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode != 0:
+        print(out[-3000:])
+        fails.append(f"{name}: exit {r.returncode}")
+    return out
+
+
+def func(src, sig):
+    i = src.index(sig)
+    return src[i:src.index("\n}\n", i)]
+
+
+# ---------------------------------------------------------------------------------------------------------------- A
+CA = r'''
+#include <stdio.h>
+#include <string.h>
+#include "fgpath.h"
+typedef struct { int canvas, classic_boot, memo_boots, has_memo, np_install, forced_arm, np_on, fp; } Out;
+typedef struct { int m8, bench, neo, pro_try, cls, listed, pool, nopool, memo, autoc; } In;
+
+/* np_install (netpool.h): the flag lists the title -> on; a listed classic title with .nopool -> off; returns forced */
+static int np_install_model(const In *x, int classic_title, int *np_on)
+{
+    if (!x->listed) return 0;
+    if (classic_title && x->nopool) return 0;
+    *np_on = 1;
+    return classic_title;
+}
+
+/* 2983c40 main.c plugin_load, written out */
+static Out decide_base(const In *x)
+{
+    Out o; memset(&o, 0, sizeof(o));
+    int m = x->m8 ? 8 : 0, np_canvas = 0;
+    if (m == 8 && !x->bench) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
+    o.canvas = m == 8 && !x->bench && (!x->cls || np_canvas);
+    if (x->neo <= 0 && m == 8 && !x->bench && !np_canvas && x->autoc && x->cls && x->pool && !x->nopool) {
+        o.forced_arm = 1; o.np_on = 1; np_canvas = 1; o.canvas = 1;
+    }
+    o.memo_boots = x->neo <= 0 && x->autoc && m == 8 && !x->bench && !x->cls && !o.np_on;
+    o.has_memo = o.memo_boots ? x->memo : 0;
+    if (o.has_memo) o.canvas = 0;
+    if (x->neo > 0 && m == 8 && !x->bench) {
+        if (x->pro_try) o.canvas = 0; else { o.canvas = 1; o.has_memo = 0; }
+    }
+    o.classic_boot = x->autoc && m == 8 && !x->bench && !o.canvas;
+    return o;
+}
+
+/* HEAD plugin_load: the fgpath.h helpers in its order */
+static Out decide_head(const In *x, int want)
+{
+    Out o; memset(&o, 0, sizeof(o));
+    int m = x->m8 ? 8 : 0, np_canvas = 0;
+    int fp = fgp_effective(want, x->neo, m, x->bench, 0);
+    o.fp = fp;
+    if (fgp_np_install_ok(m, x->bench, fp)) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
+    o.canvas = fgp_canvas_mode(m, x->bench, x->cls, np_canvas, fp);
+    if (fgp_force_pool(x->neo, m, x->bench, np_canvas, x->autoc, x->cls, 1, 0, fp) && x->pool && (fp == FGP_NEW || !x->nopool)) {
+        o.forced_arm = 1; o.np_on = 1; np_canvas = 1; o.canvas = 1;
+    }
+    int base_boots = x->neo <= 0 && x->autoc && m == 8 && !x->bench && !x->cls && !o.np_on;
+    o.memo_boots = fgp_memo_boots(base_boots, fp);
+    o.has_memo = o.memo_boots ? x->memo : 0;
+    if (o.has_memo) o.canvas = 0;
+    if (x->neo > 0 && m == 8 && !x->bench) {
+        if (x->pro_try) o.canvas = 0; else { o.canvas = 1; o.has_memo = 0; }
+    }
+    o.classic_boot = x->autoc && m == 8 && !x->bench && !o.canvas;
+    return o;
+}
+
+static const char *path_of(const Out *o, int m8, int bench) { return !m8 || bench ? "none" : o->canvas ? "canvas" : "classic"; }
+
+int main(void)
+{
+    int bad = 0, n = 0, honoured_new = 0, honoured_cls = 0;
+    for (int b = 0; b < 1024; b++) {
+        In x = { b & 1, (b >> 1) & 1, (b >> 2) & 1, (b >> 3) & 1, (b >> 4) & 1, (b >> 5) & 1, (b >> 6) & 1, (b >> 7) & 1, (b >> 8) & 1, (b >> 9) & 1 };
+        if (x.pro_try && !x.neo) continue;
+        n++;
+        Out r = decide_base(&x), h = decide_head(&x, FGP_AUTO);
+        h.fp = 0;
+        if (memcmp(&r, &h, sizeof(r))) { printf("FAIL AUTO differs at input %d\n", b); bad = 1; }
+        /* an unknown value read from the file is AUTO too */
+        Out u = decide_head(&x, 7); u.fp = 0;
+        if (memcmp(&r, &u, sizeof(r))) { printf("FAIL value 7 is not AUTO at input %d\n", b); bad = 1; }
+        Out nw = decide_head(&x, FGP_NEW), cl = decide_head(&x, FGP_CLASSIC);
+        int plain = x.m8 && !x.bench && !x.neo;
+        if (plain) {
+            honoured_new++; honoured_cls++;
+            if (!nw.canvas || nw.memo_boots || nw.has_memo || nw.fp != FGP_NEW) { printf("FAIL NEW not canvas at %d\n", b); bad = 1; }
+            if (x.cls && x.pool && x.autoc && !nw.np_on) { printf("FAIL NEW listed title with a pool not on the pool at %d\n", b); bad = 1; }
+            if (cl.canvas || cl.np_install || cl.np_on || cl.memo_boots || cl.fp != FGP_CLASSIC) { printf("FAIL CLASSIC at %d\n", b); bad = 1; }
+            if (x.autoc && !cl.classic_boot) { printf("FAIL CLASSIC ladder boot at %d\n", b); bad = 1; }
+        } else {
+            nw.fp = cl.fp = 0;   /* not honoured: exactly AUTO */
+            if (memcmp(&r, &nw, sizeof(r)) || memcmp(&r, &cl, sizeof(r))) { printf("FAIL not-honoured != AUTO at %d\n", b); bad = 1; }
+        }
+    }
+    /* the report table: plain base PS4 start (mode 8, auto_canvas on) unless the row says otherwise */
+    const char *rows[] = { "nothing on disk, canvas title", "classic-<t>.auto present", ".nopool present (listed, pool)",
+                           "listed classic title, no pool", "listed classic title, pool", "PS4 Pro", "bench" };
+    In ins[7] = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 0, 0, 0, 0, 1, 1 }, { 1, 0, 0, 0, 1, 1, 1, 1, 0, 1 },
+                  { 1, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 1, 0, 1, 0, 0, 1 }, { 1, 0, 1, 0, 0, 0, 0, 0, 1, 1 },
+                  { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1 } };
+    for (int i = 0; i < 7; i++) {
+        Out a = decide_head(&ins[i], 0), nw = decide_head(&ins[i], 1), cl = decide_head(&ins[i], 2);
+        printf("ROW | %-34s | AUTO %-7s%s | NEW %-7s%s | CLASSIC %-7s%s\n", rows[i],
+               path_of(&a, ins[i].m8, ins[i].bench), a.np_on ? "+pool" : "",
+               path_of(&nw, ins[i].m8, ins[i].bench), nw.fp != 1 ? " (AUTO)" : nw.np_on ? "+pool" : "",
+               path_of(&cl, ins[i].m8, ins[i].bench), cl.fp != 2 ? " (AUTO)" : "");
+    }
+    printf("A: %d inputs, AUTO == 2983c40 on all; NEW/CLASSIC honoured on %d / %d plain starts: %s\n", n, honoured_new, honoured_cls,
+           bad ? "FAILED" : "OK");
+    return bad;
+}
+'''
+outA = run_c("engsel_a", CA)
+print(outA.strip())
+check("OK" in outA.splitlines()[-1] if outA.strip() else False, "A: decision model")
+
+# effective value: reasons
+CE = r'''
+#include <stdio.h>
+#include "fgpath.h"
+int main(void) {
+    const char *w; int bad = 0;
+    if (fgp_effective(1, 0, 8, 0, &w) != 1 || w) bad = 1;
+    if (fgp_effective(2, 0, 8, 0, &w) != 2 || w) bad = 1;
+    if (fgp_effective(0, 1, 8, 0, &w) != 0 || w) bad = 1;           /* AUTO asked: no reason */
+    if (fgp_effective(2, 1, 8, 0, &w) != 0 || !w) bad = 1;          /* Pro */
+    if (fgp_effective(1, 0, 8, 1, &w) != 0 || !w) bad = 1;          /* bench */
+    if (fgp_effective(2, 0, 0, 0, &w) != 0 || !w) bad = 1;          /* no mode 8 pipeline */
+    if (fgp_effective(-1, 0, 8, 0, &w) != 0 || w) bad = 1;
+    printf(bad ? "E: FAILED\n" : "E: OK\n");
+    return bad;
+}
+'''
+check("E: OK" in run_c("engsel_e", CE), "A: fgp_effective reasons")
+
+# ---------------------------------------------------------------------------------------------------------------- B
+pl = MAIN_C[MAIN_C.index("int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);"):]
+pl = pl[:pl.index("g_late60_done = 0;")]
+order = ["fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());",
+         "g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);",
+         "if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp) &&\n"
+         "            np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {",
+         "g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);",
+         "g_memo_boots = fgp_memo_boots(g_memo_boots, fp);",
+         "int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;",
+         "if (has_memo) g_canvas_mode = 0;",
+         "if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {",
+         "g_ladder_classic_boot = 1;"]
+pos = -1
+for o in order:
+    i = pl.find(o)
+    check(i > pos, f"B: plugin_load step in order: {o[:60]}")
+    pos = max(pos, i)
+check("static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title, int np_armed)\n{\n"
+      "    return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title && !np_armed;" in MAIN_C, "B: classic_memo_boots as in the model")
+io = MAIN_C[MAIN_C.index("int d = gbm_decide(n, s_busy_memo"):]
+io = io[:io.index("#if defined(CV_C236)")]
+check("if (d == GBM_WRITE && g_fgp == FGP_NEW)" in io and io.index("g_fgp == FGP_NEW") < io.index("busy_memo_write()"),
+      "B: NEW writes no busy memo")
+lad = func(MAIN_C, "static void ladder_finish_frame120(uint32_t handle)")
+check("if (g_fgp_want != FGP_AUTO)" in lad and lad.count("step, tag, fgp_pre, why,") == 2, "B: the LADDER line names a non-AUTO choice")
+check('"classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)"' in lad, "B: ladder reason for CLASSIC")
+check("c->fg_path        = 0;" in func(MAIN_C, "static void cfg_defaults(fg_config_t *c)") and
+      "c->pro_try        = 0;" in func(MAIN_C, "static void cfg_defaults(fg_config_t *c)"), "B: cfg_defaults sets fg_path / pro_try")
+check('else if (strcmp(key, "fg_path") == 0) c->fg_path = (val == 1 || val == 2) ? val : 0;' in MAIN_C, "B: key parsed")
+check("g_cfg.fg_path       = c.fg_path;" in func(MAIN_C, "static void load_early_adapt_cfg(void)"), "B: copied before plugin_load decides")
+sv = func(MAIN_C, "static void cfg_save_game_ini(void)")
+check('if (c.fg_path) fprintf(f, "fg_path = %d\\n", c.fg_path);' in sv and 'if (c.pro_try) fprintf(f, "pro_try = 1\\n");' in sv,
+      "B: the in-game menu save keeps the launcher keys")
+
+# ---------------------------------------------------------------------------------------------------------------- C
+core = LMAIN[LMAIN.index("/* pro try core */"):LMAIN.index("/* end pro try core */")]
+ini_int = func(LMAIN, "static int ini_int(const char *text, const char *key, int def)") + "\n}\n"
+kv = func(MAIN_C, "static int ini_parse_kv_int(") + "\n}\n"
+CC = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+''' + ini_int + core + kv + r'''
+static int plugin_reads(const char *text) {   /* the plugin: key / value per line, the parse rule of parse_ini_file_ex */
+    int v = 0; char line[128];
+    for (const char *p = text; *p;) {
+        size_t n = 0; while (p[n] && p[n] != '\n' && n + 1 < sizeof(line)) { line[n] = p[n]; n++; }
+        line[n] = 0; p += n; if (*p == '\n') p++;
+        char key[32] = {0}; int val = 0;
+        if (ini_parse_kv_int(line, key, sizeof(key), &val) && !strcmp(key, "fg_path")) v = (val == 1 || val == 2) ? val : 0;
+    }
+    return v;
+}
+int main(void) {
+    int bad = 0;
+    for (int v = 0; v < 3; v++) {
+        char li[768] = "fg=1\ndark_theme=1\npro_try=0\n";
+        fg_path_append(li, sizeof(li), v);
+        if (fg_path_from_ini(li) != v) { printf("FAIL launcher ini %d\n", v); bad = 1; }
+        char gc[768] = "framegen=1\nmanual_mode=0\nbelow30=0\nshallow_queue=0\n";
+        pro_try_append(gc, sizeof(gc), 0);
+        fg_path_append(gc, sizeof(gc), fg_path_from_ini(li));
+        if (plugin_reads(gc) != v) { printf("FAIL config -> plugin %d\n", v); bad = 1; }
+    }
+    if (fg_path_from_ini("") || fg_path_from_ini(NULL) || fg_path_from_ini("fg_path=5\n")) { printf("FAIL defaults\n"); bad = 1; }
+    if (fg_path_next(0) != 1 || fg_path_next(1) != 2 || fg_path_next(2) != 0 || fg_path_next(9) != 0) { printf("FAIL cycle\n"); bad = 1; }
+    char full[24] = "0123456789abcdef"; fg_path_append(full, sizeof(full), 2);
+    if (strcmp(full, "0123456789abcdef")) { printf("FAIL bounded\n"); bad = 1; }
+    printf(bad ? "C: FAILED\n" : "C: OK\n");
+    return bad;
+}
+'''
+check("C: OK" in run_c("engsel_c", CC), "C: launcher round trip")
+ls = func(LMAIN, "static void load_settings(App *a)")
+check("a->fg_path = fg_path_from_ini(t);" in ls, "C: load_settings")
+ss = func(LMAIN, "static void save_settings(App *a)")
+check(ss.count("fg_path_append(buf, sizeof(buf), a->fg_path);") == 2, "C: save_settings writes both files")
+check("if (b & PAD_R2) return ACT_FG_PATH_CYCLE;" in func(LAPP, "int app_input(App *a, uint32_t b)"), "C: R2 on 06 BETA")
+check("else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);" in LMAIN, "C: dispatched")
+check("fg_path_next(a->fg_path)" in func(LMAIN, "static void do_fg_path_cycle(App *a)"), "C: cycles")
+check('strstr(line, "[fg_path CLASSIC honoured]")' in LMAIN and '"[fg_path %s %s%s] "' in MAIN_C, "C: advisor reads the plugin's tag")
+
+if fails:
+    print(f"test_engsel: {len(fails)} FAILED")
+    sys.exit(1)
+print("test_engsel: all checks passed")

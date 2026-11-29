@@ -578,7 +578,16 @@ static void draw_beta(Canvas *c, App *a, int top)
                    a->pro_try ? "[L2] TRY ON PS4 PRO (EXPERIMENTAL): ON  -  1080p SDR output only; L2 off+on re-arms paused games"
                               : "[L2] TRY ON PS4 PRO (EXPERIMENTAL): OFF  -  frame generation on PS4 Pro, 1080p SDR output only",
                    a->pro_try ? (a->dark_theme ? YEL : RED) : th.dim, 1);
-    for (int i = 0; i < a->nlog && i < 3; i++) draw_text(c, &f->mono, M, uy + 196 + i * 34, a->log[i], th.dim, 1);
+    // ENGSEL: the FG path (R2 here); the plugin reads fg_path from config-<CUSA>.ini once at the game start
+    static const char *const fgp_line[3] = {
+        "[R2] FG PATH: AUTO  -  the plugin picks per game (new canvas path, classic 2.36 after a canvas failure)",
+        "[R2] FG PATH: NEW  -  always the new canvas path; no switch to classic 2.36 (low memory: FG off)",
+        "[R2] FG PATH: CLASSIC 2.36  -  classic 2.36 on every game where it can start" };
+    int fgp = (a->fg_path >= 0 && a->fg_path <= 2) ? a->fg_path : 0;
+    draw_text_clip(c, &f->mono, M, uy + 196, w, fgp_line[fgp], fgp ? (a->dark_theme ? YEL : RED) : th.dim, 1);
+    draw_text_clip(c, &f->mono, M, uy + 230, w,
+                   "R2 cycles AUTO / NEW / CLASSIC 2.36 for every game, from the next game start (PS4 Pro keeps its own rule).", th.dim, 0);
+    for (int i = 0; i < a->nlog && i < 2; i++) draw_text(c, &f->mono, M, uy + 272 + i * 34, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->beta_state < 0 ? RED : (a->dark_theme ? YEL : INK), 1);
 }
 
@@ -1077,7 +1086,7 @@ void app_draw(Canvas *c, App *a)
         draw_footer(c, a, h, 6);
     } else if (a->tab == TAB_BETA) {
         draw_beta(c, a, top);
-        Hint h[6];
+        Hint h[7];
         int nh = 0;
         h[nh++] = (Hint){ BTN_CROSS, "BETA: SEND LOGS" };
         h[nh++] = (Hint){ BTN_TRIANGLE, a->lang ? "ПРОВЕРИТЬ ОБНОВЛЕНИЕ" : "CHECK UPDATE" };
@@ -1087,6 +1096,7 @@ void app_draw(Canvas *c, App *a)
         h[nh++] = (Hint){ BTN_SQUARE, a->lang ? (a->update_never_check ? "АВТОПРОВЕРКА: НЕТ" : "АВТОПРОВЕРКА: ВКЛ")
                                               : (a->update_never_check ? "AUTO-CHECK: NEVER" : "AUTO-CHECK: ON") };
         h[nh++] = (Hint){ BTN_L2, a->pro_try ? "PRO TRY: ON" : "PRO TRY: OFF" };
+        h[nh++] = (Hint){ BTN_R2, a->fg_path == 1 ? "FG PATH: NEW" : a->fg_path == 2 ? "FG PATH: CLASSIC" : "FG PATH: AUTO" };
         h[nh++] = (Hint){ BTN_LR, "TABS (L1/R1)" };
         draw_footer(c, a, h, nh);
     } else {
@@ -1168,6 +1178,7 @@ int app_input(App *a, uint32_t b)
         if ((b & PAD_CIRCLE) && a->upd_can_rollback) return ACT_UPDATE_ROLLBACK;
         if (b & PAD_SQUARE) return ACT_UPDATE_TOGGLE_NEVER;
         if (b & PAD_L2) return ACT_PRO_TRY_TOGGLE;   // PROTRY: "TRY ON PS4 PRO (EXPERIMENTAL)"
+        if (b & PAD_R2) return ACT_FG_PATH_CYCLE;    // ENGSEL: FG path AUTO -> NEW -> CLASSIC 2.36
         return ACT_NONE;
     }
     Settings *s = a->tab == TAB_GAMES ? &a->games[a->sel].s : &a->defaults;

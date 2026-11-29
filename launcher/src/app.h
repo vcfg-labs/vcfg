@@ -153,11 +153,12 @@ typedef struct {
     int  upd_can_rollback;                               // 1 = complete .old set available for manual rollback
     char upd_prev_ver[32];                               // previous plugin version (for UI display)
     int  pro_try;                                        // PROTRY: 1 = "TRY ON PS4 PRO (EXPERIMENTAL)" (06 BETA, L2), pro_try=1 in config-<CUSA>.ini
+    int  fg_path;                                        // ENGSEL: FG path 0 AUTO / 1 NEW / 2 CLASSIC 2.36 (06 BETA, R2), fg_path=N in config-<CUSA>.ini
 } App;
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
        ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK,
-       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP };
+       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP, ACT_FG_PATH_CYCLE };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
        PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };

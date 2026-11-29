@@ -80,6 +80,7 @@ typedef struct {
     int dbg_rec_shift;   // 0 = off (default), 1 = shift display VBlank phase by +1 VBlank so mid lands on C's VBlank parity (T22a)
     int shallow_queue;   // 0 = off (default: the game is handed back with 3-4 flips pending, as before), 1 = on
     int pro_try;         // 0 = off (default), 1 = opt-in per-title PS4 Pro conservative classic FG trial
+    int fg_path;         // ENGSEL: 0 = AUTO (default), 1 = NEW (canvas), 2 = CLASSIC 2.36 (fgpath.h), read at start
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
@@ -1956,6 +1957,7 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #include "canvas_live.h"
 #undef g_is_neo
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
+#include "fgpath.h"      // ENGSEL: the launcher's FG path choice (plugin_load)
 #include "busy_memo.h"   // GOVBUSY3: the canvas cannot generate -> classic 2.36 from the next start (IO thread)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
@@ -2356,6 +2358,8 @@ static void cfg_defaults(fg_config_t *c)
     c->shallow_queue  = 0;
     c->dbg_mark_gen   = 0;
     c->dbg_rec_shift  = 0;
+    c->pro_try        = 0;   // was never set: a stack copy without the key kept garbage (read only on a Pro)
+    c->fg_path        = 0;
     cfg_apply_title_defaults(c);
 }
 
@@ -2439,6 +2443,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "below30") == 0) c->below30 = (val != 0);
                 else if (strcmp(key, "shallow_queue") == 0) c->shallow_queue = (val != 0);
                 else if (strcmp(key, "pro_try") == 0) c->pro_try = (val != 0);
+                else if (strcmp(key, "fg_path") == 0) c->fg_path = (val == 1 || val == 2) ? val : 0;
                 else if (strcmp(key, "dbg_mark_gen") == 0) c->dbg_mark_gen = (val != 0);
                 else if (strcmp(key, "dbg_rec_shift") == 0) c->dbg_rec_shift = (val != 0);
                 else if (strcmp(key, "menu_hold_ms") == 0) c->menu_hold_ms = val < 500 ? 500 : (val > 10000 ? 10000 : val);
@@ -2839,6 +2844,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.dbg_mark_gen  = c.dbg_mark_gen;
     g_cfg.dbg_rec_shift = c.dbg_rec_shift;
     g_cfg.pro_try       = c.pro_try;
+    g_cfg.fg_path       = c.fg_path;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_fg_off           = !c.framegen;
 }
@@ -3940,6 +3946,9 @@ static void classic_memo_path(char *out, size_t cap)
 // player is told "classic next launch" only when the next launch with the same console state would honour the memo
 // (beta14: the memo was ignored whenever netpool was armed, and 'classic next launch' was shown 14 times for nothing).
 static int g_memo_boots = 0;
+// ENGSEL (fgpath.h): the launcher's FG path asked (fg_path in config-<CUSA>.ini), the one this start uses, why not
+static int g_fgp_want = 0, g_fgp = 0;
+static const char *g_fgp_why = 0;
 static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title, int np_armed)
 {
     return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title && !np_armed;
@@ -5106,6 +5115,8 @@ static void cfg_save_game_ini(void)
     fprintf(f, "menu_opacity = %d\n", c.menu_opacity);
     fprintf(f, "overlay = %d\n", c.overlay);
     fprintf(f, "menu_combo = %u\n", (unsigned)menu_combo_sanitize(c.menu_combo));
+    if (c.pro_try) fprintf(f, "pro_try = 1\n");                      // launcher 06 BETA keys: kept by a menu save
+    if (c.fg_path) fprintf(f, "fg_path = %d\n", c.fg_path);
     fflush(f);
     fclose(f);
     rename(tmp, path);
@@ -5300,7 +5311,9 @@ static void *io_thread(void *arg)
                                cv_gov_is60 || g_detected_60fps, g_auto_canvas, g_canvas_mode, &skip);
             if (d != GBM_NONE) {
                 s_busy_memo = 1;
-                if (d == GBM_WRITE) busy_memo_write();
+                if (d == GBM_WRITE && g_fgp == FGP_NEW)   // ENGSEL: NEW never reads the memo, so none is written
+                    STAGE("budget governor: %s twice, no classic memo (launcher FG path NEW)", GBM_WHY);
+                else if (d == GBM_WRITE) busy_memo_write();
                 else STAGE("budget governor: %s twice, no classic memo (%s: the next start would not take classic)",
                            GBM_WHY, skip ? skip : "?");
             }
@@ -6898,7 +6911,8 @@ static void ladder_finish_frame120(uint32_t handle)
 #ifdef VCFG_NETPOOL
             strike = np_strike_read();
 #endif
-            snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (cv_classic_title%s)",
+            if (g_fgp == FGP_CLASSIC) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)");
+            else snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (cv_classic_title%s)",
                      strike ? ", .nopool" : ", no pool");
             vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
         }
@@ -7017,10 +7031,16 @@ static void ladder_finish_frame120(uint32_t handle)
     }
     g_ladder_tag_last = tag;   // PROTRY line (prodiag_log_frame120)
     size_t dm64 = dm_avail(0x10000u), dm2m = dm_avail(0x200000u), ours = ladder_ours_dm();
-    lg("LADDER step %d (%s): %s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x %ux%u 60fps=%d\n",
-       step, tag, why, dm64, dm2m, ours, flex_av, pool_mb, fmt, g_bw, g_bh, g_detected_60fps);
-    STAGE("LADDER step %d (%s): %s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x",
-          step, tag, why, dm64, dm2m, ours, flex_av, pool_mb, fmt);
+    // ENGSEL: a launcher FG path other than AUTO is named at the front of the reason (AUTO lines stay as they were)
+    char fgp_pre[64];
+    fgp_pre[0] = 0;
+    if (g_fgp_want != FGP_AUTO)
+        snprintf(fgp_pre, sizeof(fgp_pre), "[fg_path %s %s%s] ", fgp_name(g_fgp_want),
+                 g_fgp == g_fgp_want ? "honoured" : "-> AUTO: ", g_fgp == g_fgp_want ? "" : (g_fgp_why ? g_fgp_why : "?"));
+    lg("LADDER step %d (%s): %s%s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x %ux%u 60fps=%d\n",
+       step, tag, fgp_pre, why, dm64, dm2m, ours, flex_av, pool_mb, fmt, g_bw, g_bh, g_detected_60fps);
+    STAGE("LADDER step %d (%s): %s%s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x",
+          step, tag, fgp_pre, why, dm64, dm2m, ours, flex_av, pool_mb, fmt);
 }
 
 // Shared FG context initializer at frame INJECT_AFTER_FLIPS for both sceGnmSubmitAndFlipCommandBuffers and
@@ -10356,16 +10376,28 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 STAGE("scanout_share: off (" SS_FILE " says 0)");
             }
         }
+        // ENGSEL (fgpath.h): the launcher's FG path for this title, once, before the canvas / classic choice; AUTO when
+        // not honoured (Pro, bench, no mode 8 pipeline). AUTO = the decision of 2983c40 unchanged (test_engsel.py).
+        const char *fgp_why = 0;
+        int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);
+        g_fgp_want = g_cfg.fg_path;
+        g_fgp = fp;
+        g_fgp_why = fgp_why;
+        if (g_cfg.fg_path != FGP_AUTO || fgp_why)
+            STAGE("fg_path: launcher choice %s -> %s%s%s%s", fgp_name(g_cfg.fg_path), fgp_why ? "not honoured, AUTO (" : "honoured",
+                  fgp_why ? fgp_why : "", fgp_why ? ")" : "",
+                  fp == FGP_NEW ? ": canvas path, classic-.auto and .nopool not read, no busy memo"
+                  : fp == FGP_CLASSIC ? ": classic 2.36 from plugin_load, no canvas, no netpool" : "");
         int np_canvas = 0;   // netpool: a listed classic-by-default title starts as a canvas title (netpool.h np_install)
 #ifdef VCFG_NETPOOL
-        if (m == 8 && !g_bench_enabled) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
+        if (fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
 #endif
-        g_canvas_mode = m == 8 && !g_bench_enabled && (!cv_classic_title() || np_canvas);
+        g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);
         int cls_title = cv_classic_title();
         int np_armed = 0;
 #ifdef VCFG_NETPOOL
-        if (g_is_neo <= 0 && m == 8 && !g_bench_enabled && !np_canvas && g_auto_canvas && cls_title &&
-            np_pool_present() && !np_strike_read()) {
+        if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp) &&
+            np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {
             np_auto_arm(1);
             np_canvas = 1;
             g_canvas_mode = 1;
@@ -10375,6 +10407,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         np_armed = g_np.on;
 #endif
         g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);
+        g_memo_boots = fgp_memo_boots(g_memo_boots, fp);   // ENGSEL: NEW / CLASSIC read no memo (AUTO: unchanged)
         int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;
         if (has_memo) g_canvas_mode = 0;
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
@@ -10410,6 +10443,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
+                  fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :
                   has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
         g_late60_done = 0;
         g_late60_req = 0;

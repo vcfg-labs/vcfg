@@ -386,6 +386,18 @@ static int pro_try_strike_name(char *out, size_t cap, const char *dir, const cha
 {
     return snprintf(out, cap, "%s/pro_try-%s.strike", dir, id);
 }
+// ENGSEL (2026-11-29): the FG path, 06 BETA, R2: 0 AUTO, 1 NEW, 2 CLASSIC 2.36. Kept in vcfg_launcher.ini (fg_path, absent
+// or any other value = AUTO) and written into every config-<CUSA>.ini as fg_path=N; the plugin reads it once at the
+// game start (classic/source/fgpath.h). One value for all games: the launcher has no per-game row for it.
+static int fg_path_from_ini(const char *t) { int v = ini_int(t ? t : "", "fg_path", 0); return (v == 1 || v == 2) ? v : 0; }
+static size_t fg_path_append(char *buf, size_t cap, int v)
+{
+    size_t n = strlen(buf);
+    if (v != 1 && v != 2) v = 0;
+    if (n + 12u < cap) n += (size_t)snprintf(buf + n, cap - n, "fg_path=%d\n", v);
+    return n;
+}
+static int fg_path_next(int v) { return (v == 0) ? 1 : (v == 1) ? 2 : 0; }
 /* end pro try core */
 static const int k_dev_locks[4] = { 30, 20, 60, 0 };
 static const int k_dev_tiles[7] = { -1, 10, 14, 13, 9, 12, 11 };
@@ -606,6 +618,18 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
             snprintf(d->step2, sizeof(d->step2), "2. Send the logs from 06 BETA so it can be fixed.");
             snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to play.");
         }
+        is = 1;
+    } else if (TAG("classic_236") && strstr(line, "[fg_path CLASSIC honoured]")) {
+        // ENGSEL: the player chose CLASSIC 2.36 on 06 BETA (classic/source/main.c ladder: "[fg_path CLASSIC honoured]")
+        d->diag_kind = DIAG_OK;
+        snprintf(d->diag_cause, sizeof(d->diag_cause), "YOUR CHOICE: CLASSIC 2.36 (06 BETA, R2)");
+        snprintf(d->diag_stage, sizeof(d->diag_stage), "CLASSIC FRAME GENERATION ACTIVE");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE");
+        snprintf(d->diag_detail, sizeof(d->diag_detail),
+                 "%s runs the classic 2.36 frame generation because FG PATH is CLASSIC 2.36 on 06 BETA. R2 there returns to AUTO.", id);
+        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set.");
+        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to play.");
+        snprintf(d->step3, sizeof(d->step3), "3. A problem in the game? Send the logs (06 BETA).");
         is = 1;
     } else if ((TAG("classic_memo") || TAG("classic_236")) && !strstr(line, "HDR") && !strstr(line, "PQ")) {
         const char *why = strstr(line, "NEO") ? "PS4 PRO" : strstr(line, "RES") ? "THIS RESOLUTION" :
@@ -1121,6 +1145,7 @@ static void load_settings(App *a)
     a->menu_combo = menu_combo_sanitize((uint32_t)ini_int(t, "menu_combo", (int)MENU_COMBO_DEFAULT));   // preset or recorded mask, else L3 + R3
     a->dark_theme = ini_int(t, "dark_theme", 1);
     a->pro_try = pro_try_from_ini(t);   // PROTRY switch (06 BETA, L2)
+    a->fg_path = fg_path_from_ini(t);   // ENGSEL FG path (06 BETA, R2)
     a->net_telemetry = ini_int(t, "auto_send", 1);
     ini_str(t, "telemetry_host", a->telemetry_host, sizeof(a->telemetry_host), "SERVER");
     if (!a->telemetry_host[0]) snprintf(a->telemetry_host, sizeof(a->telemetry_host), "SERVER");
@@ -1270,6 +1295,7 @@ static void save_settings(App *a)
              (a->update_port > 0 && a->update_port <= 65535) ? a->update_port : 80,
              a->update_path[0] == '/' ? a->update_path : "/vcfg/beta");
     pro_try_append(buf, sizeof(buf), a->pro_try);
+    fg_path_append(buf, sizeof(buf), a->fg_path);
     write_all(CFGDIR "/vcfg_launcher.ini", buf, strlen(buf));
     for (int i = 0; i < a->ngames; i++) {
         if (!a->games[i].dev.manual_mode) {
@@ -1326,6 +1352,7 @@ static void save_settings(App *a)
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo,
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
+            fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
@@ -3370,6 +3397,16 @@ static void upd_startup_recover(App *a)
     upd_refresh_info(a);
 }
 
+// ENGSEL: 06 BETA, R2: AUTO -> NEW -> CLASSIC 2.36 -> AUTO, saved at once (every config-<CUSA>.ini), next game start.
+static void do_fg_path_cycle(App *a)
+{
+    a->fg_path = fg_path_next(a->fg_path);
+    save_settings(a);
+    snprintf(a->status, sizeof(a->status), "FG PATH: %s - FROM THE NEXT GAME START.",
+             a->fg_path == 1 ? "NEW (CANVAS ALWAYS)" : a->fg_path == 2 ? "CLASSIC 2.36" : "AUTO");
+    addlog(a, a->status);
+}
+
 // PROTRY: 06 BETA, L2. On: the per-title strikes go (a paused try is re-armed), every config-<CUSA>.ini gets pro_try=1.
 static void do_pro_try_toggle(App *a)
 {
@@ -3761,6 +3798,7 @@ int main(void)
             else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
             else if (act == ACT_PRO_TRY_TOGGLE) do_pro_try_toggle(a);
+            else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
             else if (act == ACT_UPDATE_HEALTH_KEEP) do_update_health_keep(a);
 #endif
