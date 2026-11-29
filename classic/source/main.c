@@ -786,7 +786,36 @@ static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t f
     if (++s->wins >= FG60_WINS) { s->wins = s->hold = 0; return FG60_LEAVE; }
     return FG60_HOLD;
 }
+/* BETAFIX5: classic has no governor, so nothing ever stops generating long enough to see a 60 fps game; while a
+   classic AUTO session generates, one probe of FG60_PROBE_WINS windows without generation every gap (20 s, doubling to
+   60 s) lets fg60_step see the game's own rate. 1 = keep FG off this window (probe running). */
+#define FG60_PROBE_WINS  3
+#define FG60_PROBE_GAP0  20u
+#define FG60_PROBE_GAPMX 60u
+typedef struct { int wins; uint32_t next_s, gap_s; } fg60p_t;
+static int __attribute__((unused)) fg60_probe_step(fg60p_t *p, int fg_on, int holding, uint32_t now_s)
+{
+    if (!fg_on || holding) {   /* not generating, or fg60 already watching: no probe; the next one a full gap later */
+        if (p->wins) p->wins = 0;
+        if (!fg_on) p->next_s = 0u;
+        return 0;
+    }
+    if (!p->next_s) { p->next_s = now_s + (p->gap_s ? p->gap_s : FG60_PROBE_GAP0); return 0; }
+    if (!p->wins) {
+        if (now_s < p->next_s) return 0;
+        p->wins = 1;
+        return 1;
+    }
+    if (++p->wins <= FG60_PROBE_WINS) return 1;
+    p->wins = 0;
+    p->gap_s = p->gap_s ? (p->gap_s * 2u > FG60_PROBE_GAPMX ? FG60_PROBE_GAPMX : p->gap_s * 2u) : FG60_PROBE_GAP0 * 2u;
+    p->next_s = now_s + p->gap_s;
+    return 0;
+}
 /* end fg60 core */
+static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO, not manual, no in-game FG-on at 60 */
+static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
+static int g_cls_was60 __attribute__((unused)) = 0;    /* BETAFIX5: this classic AUTO session saw the game at 60 */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
 static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
@@ -6203,7 +6232,8 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         }
         if (n > INJECT_AFTER_FLIPS) {   // fg60: FG set up on a title whose own rate is 60 (fg60 core)
             static fg60_t f60;
-            int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps && g_cfg.fps_lock != 30 &&
+            int setup = g_inject_on == 8 && (g_canvas_mode || g_cls_auto) && g_mbuf_state == 1 && !g_detected_60fps &&
+                        (g_auto_route || g_cfg.fps_lock != 30) &&
                         !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
             int fa = fg60_step(&f60, setup, sm_rfps);
             if (fa == FG60_HOLD && f60.wins == 1) {
@@ -6223,6 +6253,14 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                    back ? "; FG comes back after >= 8 s at 12..40 fps" : "; fps_lock=60: stays off");
                 STAGE("fg60: native 60 after FG set-up at flip %u (%.1f fps)", n, rfps);
                 vn_event(VN_LADDER_NATIVE_60, back ? 1u : 0u, 0);
+            }
+            if (g_cls_auto) {   // BETAFIX5: classic's probe (fg60_probe_step); the canvas has the governor's windows
+                static fg60p_t p60;
+                int was = p60.wins;
+                if (g_detected_60fps) g_cls_was60 = 1;   // only a game seen at 60 is probed (30 fps titles: unchanged)
+                int probe = fg60_probe_step(&p60, setup && g_cls_was60, f60.hold, (uint32_t)((now - g_t0) / (g_freq ? g_freq : 1ull)));
+                if (probe && !was) lg("fg60 probe: classic FG off for %d windows to see the game's own rate (flip %u)\n", FG60_PROBE_WINS, n);
+                if (fa != FG60_LEAVE) __atomic_store_n(&g_fg60_hold, (f60.hold || probe) ? 1 : 0, __ATOMIC_RELEASE);
             }
         }
 #if VCFG_DEV_REMOTE
@@ -6320,7 +6358,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                         lg("LADDER: 60->30 seen at flip %u (%.1f fps, title %s) after native_60fps exit; late canvas start disabled\n",
                            n, rfps, g_title_id);
                     }
-                } else if (g_fg60_left && g_late60_30_wins < LATE60_MIN_30_WINS) {
+                } else if ((g_fg60_left && g_late60_30_wins < LATE60_MIN_30_WINS) || (g_cls_auto && g_late60_30_wins < LATE60_MIN_30_WINS)) {
                     // fg60 left FG for native 60: back only after the late start's 8 s at 12..40 fps (hysteresis)
                 } else if (fg_auto_reenable_allowed(g_cfg.fps_lock)) {
                     if (g_fg60_left) lg("fg60: %d windows at 12..40 fps after native 60 -> FG back\n", g_late60_30_wins);
@@ -7040,7 +7078,11 @@ static void ladder_finish_frame120(uint32_t handle)
             step = 5;
             tag = "native_60fps";
             why = "classic boot saw ~60 fps -> native";
-            vn_event(VN_LADDER_NATIVE_60, 0, 0);
+            if (g_cfg.fps_lock == 30 && !g_auto_route) {   // the player's lock: FG runs at once (30 + 30), no 'not needed'
+                why = "classic boot saw ~60 fps -> FG at 30 + 30 (fps_lock=30 chosen by the player)";
+            } else {
+                vn_event(VN_LADDER_NATIVE_60, (g_cls_auto && fg_auto_reenable_allowed(g_cfg.fps_lock)) ? 1u : 0u, 0);
+            }
             g_ladder_notified = 1;
             g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
         } else {
@@ -7533,7 +7575,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(g_flips);
                 int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                                fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready(handle));
-                int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30) &&
+                int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
 
                 g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
@@ -8278,7 +8320,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(vf);
             int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                            fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready((uint32_t)handle));
-            int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || g_cfg.fps_lock == 30) &&
+            int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
 
@@ -9632,6 +9674,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     case 0:
         c->framegen = !c->framegen;
         if (c->framegen && g_detected_60fps && c->fps_lock != 30) c->fps_lock = 30;
+        if (c->framegen && g_detected_60fps) g_auto_route = 0;   // BETAFIX5: FG on a 60 fps game, asked in game
         break;
     case 1: c->preset = (c->preset + (dir > 0 ? 1 : 2)) % 3; break;
     case 2: c->sharpness += dir * 5; if (c->sharpness < 0) c->sharpness = 0; if (c->sharpness > 100) c->sharpness = 100; break;
@@ -10406,6 +10449,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         const char *fgp_why = 0;
         int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);
         g_fgp_want = g_cfg.fg_path;
+        g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         g_fgp = fp;
         g_fgp_why = fgp_why;
         if (g_cfg.fg_path != FGP_AUTO || fgp_why)
@@ -10465,6 +10509,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 g_ladder_canvas_boot = 1;
             } else {
                 g_ladder_classic_boot = 1;
+                g_cls_auto = g_auto_route;   // BETAFIX5: classic by AUTO: no 30 lock on a 60 fps game, fg60 + probe
                 g_ladder_memo_boot = has_memo;
                 if (has_memo) {
                     STAGE("auto_canvas: %s has " LOG_DIR "/classic-%s.auto (%s) -> starting classic from plugin_load",
