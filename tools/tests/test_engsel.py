@@ -7,6 +7,10 @@ A. The start decision of plugin_load as a model over every input (mode 8 or not,
    main.c of 2983c40, plugin_load lines "int np_canvas = 0;" .. "g_ladder_classic_boot = 1"). AUTO must give the same
    outputs (canvas, classic boot, memo boots / read, np_install called, forced pool armed, netpool on) on every input.
    The decision table of the report is printed from the same run.
+   BETAFIX4 A changed AUTO on purpose (ad02e06 plugin_load np_yield, busy_memo.h gbm_pool_yields, compiled here): a title
+   off the classic list with classic-<title>.auto AND .nopool skips the pool, so the memo boots classic. AUTO == 2983c40
+   everywhere except there; there the decision equals 2983c40's for the same start without the pool flag, with no
+   np_install call (classic boots when the flag listed the title). NEW ignores the yield, CLASSIC is unaffected.
 B. Static: plugin_load uses the helpers exactly in that order and form (so the model is the code); the busy-memo rule
    writes nothing under NEW; the LADDER line names a non-AUTO choice; cfg_defaults sets fg_path / pro_try; the key is
    parsed, copied at start and kept by the in-game menu save.
@@ -66,6 +70,7 @@ CA = r'''
 #include <stdio.h>
 #include <string.h>
 #include "fgpath.h"
+#include "busy_memo.h"   /* gbm_pool_yields: BETAFIX4 A, the real helper */
 typedef struct { int canvas, classic_boot, memo_boots, has_memo, np_install, forced_arm, np_on, fp; } Out;
 typedef struct { int m8, bench, neo, pro_try, cls, listed, pool, nopool, memo, autoc; } In;
 
@@ -98,14 +103,18 @@ static Out decide_base(const In *x)
     return o;
 }
 
-/* HEAD plugin_load: the fgpath.h helpers in its order */
+/* HEAD plugin_load: the fgpath.h helpers in its order; yield_on 0 = the same without BETAFIX4's np_yield */
+static int g_yield_on = 1, g_last_yield;
 static Out decide_head(const In *x, int want)
 {
     Out o; memset(&o, 0, sizeof(o));
     int m = x->m8 ? 8 : 0, np_canvas = 0;
     int fp = fgp_effective(want, x->neo, m, x->bench, 0);
     o.fp = fp;
-    if (fgp_np_install_ok(m, x->bench, fp)) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
+    int np_yield = g_yield_on && fp == FGP_AUTO && m == 8 && !x->bench && x->neo <= 0 && x->autoc &&
+                   gbm_pool_yields(x->memo, x->nopool, x->cls);
+    g_last_yield = np_yield;
+    if (!np_yield && fgp_np_install_ok(m, x->bench, fp)) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
     o.canvas = fgp_canvas_mode(m, x->bench, x->cls, np_canvas, fp);
     if (fgp_force_pool(x->neo, m, x->bench, np_canvas, x->autoc, x->cls, 1, 0, fp) && x->pool && (fp == FGP_NEW || !x->nopool)) {
         o.forced_arm = 1; o.np_on = 1; np_canvas = 1; o.canvas = 1;
@@ -125,17 +134,36 @@ static const char *path_of(const Out *o, int m8, int bench) { return !m8 || benc
 
 int main(void)
 {
-    int bad = 0, n = 0, honoured_new = 0, honoured_cls = 0;
+    int bad = 0, n = 0, honoured_new = 0, honoured_cls = 0, n_yield = 0, n_yield_diff = 0;
     for (int b = 0; b < 1024; b++) {
         In x = { b & 1, (b >> 1) & 1, (b >> 2) & 1, (b >> 3) & 1, (b >> 4) & 1, (b >> 5) & 1, (b >> 6) & 1, (b >> 7) & 1, (b >> 8) & 1, (b >> 9) & 1 };
         if (x.pro_try && !x.neo) continue;
         n++;
         Out r = decide_base(&x), h = decide_head(&x, FGP_AUTO);
+        int y = g_last_yield;
         h.fp = 0;
-        if (memcmp(&r, &h, sizeof(r))) { printf("FAIL AUTO differs at input %d\n", b); bad = 1; }
+        if (!y) {
+            if (memcmp(&r, &h, sizeof(r))) { printf("FAIL AUTO differs at input %d\n", b); bad = 1; }
+        } else {   /* BETAFIX4 A: the start decides as 2983c40 without the pool flag, np_install not called */
+            n_yield++;
+            In nl = x; nl.listed = 0;
+            Out e = decide_base(&nl); e.np_install = 0;
+            if (memcmp(&e, &h, sizeof(e))) { printf("FAIL yield case at input %d\n", b); bad = 1; }
+            if (!x.memo || !x.nopool || x.cls || x.neo || x.bench || !x.m8 || !x.autoc) { printf("FAIL yield outside its case %d\n", b); bad = 1; }
+            if (h.canvas || !h.has_memo || !h.classic_boot || h.np_on) { printf("FAIL yield does not boot classic at %d\n", b); bad = 1; }
+            if (x.listed) { n_yield_diff++; if (!r.canvas || r.has_memo) { printf("FAIL 2983c40 expected canvas at %d\n", b); bad = 1; } }
+            else if (memcmp(&r, &h, sizeof(r)) && (r.np_install != 1 || h.np_install != 0)) { printf("FAIL unlisted yield at %d\n", b); bad = 1; }
+        }
+        /* NEW ignores the yield, CLASSIC is unaffected by it */
+        for (int v = FGP_NEW; v <= FGP_CLASSIC; v++) {
+            g_yield_on = 1; Out with = decide_head(&x, v);
+            g_yield_on = 0; Out without = decide_head(&x, v);
+            g_yield_on = 1;
+            if (memcmp(&with, &without, sizeof(with))) { printf("FAIL value %d depends on the yield at %d\n", v, b); bad = 1; }
+        }
         /* an unknown value read from the file is AUTO too */
         Out u = decide_head(&x, 7); u.fp = 0;
-        if (memcmp(&r, &u, sizeof(r))) { printf("FAIL value 7 is not AUTO at input %d\n", b); bad = 1; }
+        if (memcmp(&h, &u, sizeof(h))) { printf("FAIL value 7 is not AUTO at input %d\n", b); bad = 1; }
         Out nw = decide_head(&x, FGP_NEW), cl = decide_head(&x, FGP_CLASSIC);
         int plain = x.m8 && !x.bench && !x.neo;
         if (plain) {
@@ -145,25 +173,28 @@ int main(void)
             if (cl.canvas || cl.np_install || cl.np_on || cl.memo_boots || cl.fp != FGP_CLASSIC) { printf("FAIL CLASSIC at %d\n", b); bad = 1; }
             if (x.autoc && !cl.classic_boot) { printf("FAIL CLASSIC ladder boot at %d\n", b); bad = 1; }
         } else {
-            nw.fp = cl.fp = 0;   /* not honoured: exactly AUTO */
-            if (memcmp(&r, &nw, sizeof(r)) || memcmp(&r, &cl, sizeof(r))) { printf("FAIL not-honoured != AUTO at %d\n", b); bad = 1; }
+            nw.fp = cl.fp = 0;   /* not honoured: exactly AUTO (HEAD's AUTO, yield included) */
+            if (memcmp(&h, &nw, sizeof(h)) || memcmp(&h, &cl, sizeof(h))) { printf("FAIL not-honoured != AUTO at %d\n", b); bad = 1; }
         }
     }
     /* the report table: plain base PS4 start (mode 8, auto_canvas on) unless the row says otherwise */
     const char *rows[] = { "nothing on disk, canvas title", "classic-<t>.auto present", ".nopool present (listed, pool)",
-                           "listed classic title, no pool", "listed classic title, pool", "PS4 Pro", "bench" };
-    In ins[7] = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 0, 0, 0, 0, 1, 1 }, { 1, 0, 0, 0, 1, 1, 1, 1, 0, 1 },
+                           "listed classic title, no pool", "listed classic title, pool", "PS4 Pro", "bench",
+                           "memo + .nopool, pool flag lists it", "memo + .nopool, not listed" };
+    In ins[9] = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 0, 0, 0, 0, 1, 1 }, { 1, 0, 0, 0, 1, 1, 1, 1, 0, 1 },
                   { 1, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 1, 0, 1, 0, 0, 1 }, { 1, 0, 1, 0, 0, 0, 0, 0, 1, 1 },
-                  { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1 } };
-    for (int i = 0; i < 7; i++) {
+                  { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1 }, { 1, 0, 0, 0, 0, 1, 1, 1, 1, 1 }, { 1, 0, 0, 0, 0, 0, 1, 1, 1, 1 } };
+    for (int i = 0; i < 9; i++) {
         Out a = decide_head(&ins[i], 0), nw = decide_head(&ins[i], 1), cl = decide_head(&ins[i], 2);
         printf("ROW | %-34s | AUTO %-7s%s | NEW %-7s%s | CLASSIC %-7s%s\n", rows[i],
                path_of(&a, ins[i].m8, ins[i].bench), a.np_on ? "+pool" : "",
                path_of(&nw, ins[i].m8, ins[i].bench), nw.fp != 1 ? " (AUTO)" : nw.np_on ? "+pool" : "",
                path_of(&cl, ins[i].m8, ins[i].bench), cl.fp != 2 ? " (AUTO)" : "");
     }
-    printf("A: %d inputs, AUTO == 2983c40 on all; NEW/CLASSIC honoured on %d / %d plain starts: %s\n", n, honoured_new, honoured_cls,
-           bad ? "FAILED" : "OK");
+    if (n_yield != 4 || n_yield_diff != 2) { printf("FAIL yield case count %d / %d\n", n_yield, n_yield_diff); bad = 1; }
+    printf("A: %d inputs, AUTO == 2983c40 except the BETAFIX4 yield (%d inputs, %d of them change the path: listed -> classic); "
+           "NEW/CLASSIC honoured on %d / %d plain starts, independent of the yield: %s\n", n, n_yield, n_yield_diff, honoured_new,
+           honoured_cls, bad ? "FAILED" : "OK");
     return bad;
 }
 '''
@@ -191,9 +222,12 @@ int main(void) {
 check("E: OK" in run_c("engsel_e", CE), "A: fgp_effective reasons")
 
 # ---------------------------------------------------------------------------------------------------------------- B
+MAIN_C = MAIN_C.replace("\r\n", "\n")   # main.c is CRLF in the repo
 pl = MAIN_C[MAIN_C.index("int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);"):]
 pl = pl[:pl.index("g_late60_done = 0;")]
-order = ["fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());",
+order = ["int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&\n"
+         "                       gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());",
+         "        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());\n",
          "g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);",
          "if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp) &&\n"
          "            np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {",
