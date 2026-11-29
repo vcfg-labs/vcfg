@@ -3993,15 +3993,19 @@ static void classic_memo_write(const char *why, uint32_t fmt)
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
 #endif
 
+static int (*g_late60_fallback)(uint32_t fmt) = 0;   // BETAFIX4 A: late60_fallback_write, set in plugin_load
 static void ladder_memo_classic_step4(const char *why)
 {
     uint32_t fmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     if (!g_cv_fail_tag[0]) snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "%s", why ? why : "CANVAS LOWMEM");
     if (g_late60_active) {
-        STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> skipping classic-%s.auto, staying native + scan-only",
-              g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id);
-        lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> no classic memo on late start\n",
-           g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short);
+        // BETAFIX4 A: late60_fallback_write (after this block) writes the frame-120 fallback for a memory refusal
+        if (!(g_late60_fallback && g_late60_fallback(fmt))) {
+            STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> skipping classic-%s.auto, staying native + scan-only",
+                  g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id);
+            lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> no classic memo on late start\n",
+               g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short);
+        }
         canvas_lite_drop();
         safe_refuse(why ? why : "CANVAS LOWMEM");
         return;
@@ -4539,7 +4543,28 @@ static void safe_try_activate(uint32_t handle)
 #endif
 }
 
+
 static uint64_t g_pace_next = 0;
+// BETAFIX4 A (busy_memo.h gbm_late_decide): a late60 start refused for memory writes the frame-120 fallback, so the next
+// start boots classic 2.36 (inert at 60 fps, FG at 30): classic-<title>.auto, netpool-<title>.nopool when the pool is
+// on (plugin_load then skips the pool: gbm_pool_yields), one notice. 1 = written (step4 then refuses as before).
+static int late60_fallback_write(uint32_t fmt)
+{
+    if (!gbm_late_decide(g_is_neo, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, "LOWMEM") != NULL)) return 0;
+    classic_memo_write(g_cv_fail_tag, fmt);
+    int nopool = 0;
+#ifdef VCFG_NETPOOL
+    if (g_np.on) { np_strike_write(GBM_LATE_WHY); nopool = 1; }
+#endif
+    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: classic 2.36 from the "
+          "next start (inert at 60 fps, FG at 30); native + scan-only this launch", g_flips, g_cv_fail_tag, g_cv_fail_short,
+          g_title_id, nopool ? " + .nopool" : "");
+    lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> classic-%s.auto%s written, "
+       "classic 2.36 from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+       g_title_id, nopool ? " + .nopool" : "");
+    vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, g_cv_fail_tag);
+    return 1;
+}
 // Refresh period for the pacers: the measured one (exact), or the rounded rate until the first window is measured.
 static uint32_t refresh_period_q8(void)
 {
@@ -10390,7 +10415,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                   : fp == FGP_CLASSIC ? ": classic 2.36 from plugin_load, no canvas, no netpool" : "");
         int np_canvas = 0;   // netpool: a listed classic-by-default title starts as a canvas title (netpool.h np_install)
 #ifdef VCFG_NETPOOL
-        if (fgp_np_install_ok(m, g_bench_enabled, fp)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
+        g_late60_fallback = late60_fallback_write;
+        // BETAFIX4 A (busy_memo.h): only under AUTO - NEW does not read the memos, CLASSIC installs no pool anyway
+        int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&
+                       gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());
+        if (np_yield) STAGE("netpool: skipped for %s: classic-%s.auto + netpool-%s.nopool (a late start was refused for memory) "
+                            "-> classic 2.36", g_title_id, g_title_id, g_title_id);
+        if (fgp_np_install_ok(m, g_bench_enabled, fp) && !np_yield)
+            np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
 #endif
         g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp);
         int cls_title = cv_classic_title();
