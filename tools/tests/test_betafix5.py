@@ -7,10 +7,11 @@ Console (dev beta16 4eeac93): auto-20261129-173437-CUSA05952 (classic by memo) a
 The tick glue below copies main.c's decisions; the cores (late60_win, fg60_step, fg60_probe_step) are main.c's own.
 1. memo classic, game at 60: inert (no FG, no lock) the whole time.
 2. it drops to the 30 class: FG on only after the late start's 8 s (16 windows); a loading stall does not arm it.
-3. back to 60 while FG runs (the game is paced to 30, cannot show it): the next probe (20 s, doubling to 60 s) shows 60 -> fg60 holds and
-   leaves within 5 s -> native 60 again.
+3. back to 60 while FG runs: FG STAYS ON for the session, no window without FG is ever inserted (lead's decision after
+   BETAFIX5_REPORT.md Round 2: classic's own CPU time cannot tell a GPU-bound 30 fps game from a 60 fps one, so no
+   probe until classic has a game-GPU-done marker; 2.36 kept FG on there too).
 4. fg_path CLASSIC (or manual config) with fps_lock 30: FG on the 60 fps game at once (today's behaviour).
-5. a 30 fps classic title (never seen at 60, CUSA10249): no probe, nothing changes.
+5. a 30 fps classic title (never seen at 60, CUSA10249): FG all the time, nothing changes.
 6. main.c wiring (static).
 """
 import json
@@ -45,29 +46,18 @@ typedef struct { int det60, fgon_t, leave_t, probes, fg_frames, locked; } out_t;
 static out_t run(const unsigned *own, int n, int auto_route, int fps_lock, int det60_at_120)
 {
     out_t o = { 0, -1, -1, 0, 0, 0 };
-    fg60_t f60; memset(&f60, 0, sizeof(f60)); fg60p_t p60; memset(&p60, 0, sizeof(p60));
-    int det60 = det60_at_120, wins30 = 0, low = 0, hold = 0, was60 = 0, cls_auto = auto_route;
+    int det60 = det60_at_120, wins30 = 0, low = 0, cls_auto = auto_route;
     for (int i = 0; i < n; i++) {
-        int want_fg = (!det60 || (fps_lock == 30 && !auto_route)) && !hold;
+        int want_fg = (!det60 || (fps_lock == 30 && !auto_route));   /* classic: no fg60 hold, no probe */
         unsigned seen = want_fg && own[i] > 300u ? 300u : own[i];       /* FG paces the game to 30 */
         int cls = (seen >= 480u && seen <= 750u) ? 60 : (seen >= 120u && seen < 400u ? 30 : 0);
         if (cls == 30) low++; else if (cls == 60) low = 0;
         wins30 = late60_win(wins30, cls, seen / 10.0);
-        int setup = (!det60) && (auto_route || fps_lock != 30) && cls_auto;
-        int fa = fg60_step(&f60, setup, seen);
-        if (fa == FG60_LEAVE) { det60 = 1; wins30 = 0; if (o.leave_t < 0) o.leave_t = i; }
-        if (cls_auto) {
-            if (det60) was60 = 1;
-            int was = p60.wins;
-            int probe = fg60_probe_step(&p60, setup && was60, f60.hold, (uint32_t)(i / 2));
-            if (probe && !was) o.probes++;
-            if (fa != FG60_LEAVE) hold = (f60.hold || probe) ? 1 : 0; else hold = 0;
-        }
         /* tick: the way back from native 60 (classic AUTO: the late start's 8 s; otherwise 2 windows) */
         if (det60 && low >= 2 && fps_lock != 60) {
             if (!(cls_auto && wins30 < LATE60_MIN_30_WINS)) { det60 = 0; if (o.fgon_t < 0) o.fgon_t = i; }
         }
-        if (want_fg) o.fg_frames++;
+        if (want_fg) o.fg_frames++; else if (o.fgon_t >= 0 && i > o.fgon_t && !det60) o.probes++;   /* an off-window inside FG */
         if (want_fg && own[i] > 450u) o.locked++;   /* FG ran while the game could do 45+ by itself */
         o.det60 = det60;
     }
@@ -86,15 +76,17 @@ int main(void)
     ASSERT(o.fgon_t < 0 && o.fg_frames == 0);
     printf("2 drop to 30: FG on after %d windows (8 s); a 3 s loading stall at 15 fps: never\n", LATE60_MIN_30_WINS);
     nw = 0; put(20, 599); put(60, 300); put(200, 599); o = run(w, nw, 1, 30, 1);
-    ASSERT(o.fgon_t > 0 && o.leave_t > 80 && o.leave_t <= 80 + 2 * (FG60_PROBE_GAPMX + FG60_PROBE_WINS) + FG60_WINS + 2 && o.det60);
-    printf("3 back to 60 under FG: probe shows it, native 60 again %d windows (%.1f s) after the game went back\n",
-           o.leave_t - 80, (o.leave_t - 80) / 2.0);
+    /* lead's decision (BETAFIX5_REPORT.md Round 2): no probe until classic has a game-GPU-done marker; once on, FG
+       stays on for the session (2.36's behaviour there), and no window without FG is ever inserted */
+    ASSERT(o.fgon_t == 20 + LATE60_MIN_30_WINS - 1 && o.leave_t < 0 && !o.det60 && o.probes == 0);
+    ASSERT(o.fg_frames == nw - o.fgon_t - 1);   /* every window after the one that switched FG on */
+    printf("3 back to 60 under FG: FG stays on (%d windows), no window without FG inserted\n", o.fg_frames);
     nw = 0; put(200, 599); o = run(w, nw, 0, 30, 1);
     ASSERT(o.fg_frames == 200 && o.locked == 200);
     printf("4 fg_path CLASSIC / manual with fps_lock 30: FG on the 60 fps game at once (today's behaviour)\n");
     nw = 0; put(600, 300); o = run(w, nw, 1, 30, 0);
     ASSERT(o.probes == 0 && o.fg_frames == 600 && o.leave_t < 0);
-    printf("5 a 30 fps classic title (never at 60): FG all the time, no probe\n");
+    printf("5 a 30 fps classic title (never at 60): FG all the time\n");
     return 0;
 }
 """
@@ -124,8 +116,8 @@ def static_checks() -> None:
     assert "g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;" in m and "g_cls_auto = g_auto_route;" in m
     tick = m[m.index("static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)"):]
     tick = tick[:tick.index("\n}\n")]
-    assert "(g_canvas_mode || g_cls_auto) && g_mbuf_state == 1 && !g_detected_60fps &&" in tick
-    assert "fg60_probe_step(&p60, setup && g_cls_was60, f60.hold," in tick
+    assert "int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&" in tick,         "fg60 on the canvas only (classic has no window without FG)"
+    assert "fg60_probe" not in m and "g_cls_was60" not in m, "no probe (Round 2 decision)"
     assert "(g_cls_auto && g_late60_30_wins < LATE60_MIN_30_WINS)" in tick
     lad = m[m.index("static void ladder_finish_frame120(uint32_t handle)"):]
     lad = lad[:lad.index("\n}\n")]
@@ -134,7 +126,7 @@ def static_checks() -> None:
     assert seg.index("if (g_cfg.fps_lock == 30 && !g_auto_route)") < seg.index("vn_event(VN_LADDER_NATIVE_60"), \
         "the 'not needed' text only where FG really stays off"
     assert "if (c->framegen && g_detected_60fps) g_auto_route = 0;" in m, "FG on at 60 from the game menu = the player's choice"
-    print("6 main.c: both want_fg sites, AUTO route, classic fg60 + probe, the 8 s way back, the classic 60 text")
+    print("6 main.c: both want_fg sites, AUTO route, no probe, fg60 canvas-only, the 8 s way back, the classic 60 text")
 
 
 def main() -> None:

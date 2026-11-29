@@ -786,36 +786,9 @@ static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t f
     if (++s->wins >= FG60_WINS) { s->wins = s->hold = 0; return FG60_LEAVE; }
     return FG60_HOLD;
 }
-/* BETAFIX5: classic has no governor, so nothing ever stops generating long enough to see a 60 fps game; while a
-   classic AUTO session generates, one probe of FG60_PROBE_WINS windows without generation every gap (20 s, doubling to
-   60 s) lets fg60_step see the game's own rate. 1 = keep FG off this window (probe running). */
-#define FG60_PROBE_WINS  3
-#define FG60_PROBE_GAP0  20u
-#define FG60_PROBE_GAPMX 60u
-typedef struct { int wins; uint32_t next_s, gap_s; } fg60p_t;
-static int __attribute__((unused)) fg60_probe_step(fg60p_t *p, int fg_on, int holding, uint32_t now_s)
-{
-    if (!fg_on || holding) {   /* not generating, or fg60 already watching: no probe; the next one a full gap later */
-        if (p->wins) p->wins = 0;
-        if (!fg_on) p->next_s = 0u;
-        return 0;
-    }
-    if (!p->next_s) { p->next_s = now_s + (p->gap_s ? p->gap_s : FG60_PROBE_GAP0); return 0; }
-    if (!p->wins) {
-        if (now_s < p->next_s) return 0;
-        p->wins = 1;
-        return 1;
-    }
-    if (++p->wins <= FG60_PROBE_WINS) return 1;
-    p->wins = 0;
-    p->gap_s = p->gap_s ? (p->gap_s * 2u > FG60_PROBE_GAPMX ? FG60_PROBE_GAPMX : p->gap_s * 2u) : FG60_PROBE_GAP0 * 2u;
-    p->next_s = now_s + p->gap_s;
-    return 0;
-}
 /* end fg60 core */
 static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO, not manual, no in-game FG-on at 60 */
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
-static int g_cls_was60 __attribute__((unused)) = 0;    /* BETAFIX5: this classic AUTO session saw the game at 60 */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
 static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
@@ -6232,7 +6205,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         }
         if (n > INJECT_AFTER_FLIPS) {   // fg60: FG set up on a title whose own rate is 60 (fg60 core)
             static fg60_t f60;
-            int setup = g_inject_on == 8 && (g_canvas_mode || g_cls_auto) && g_mbuf_state == 1 && !g_detected_60fps &&
+            int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&
                         (g_auto_route || g_cfg.fps_lock != 30) &&
                         !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
             int fa = fg60_step(&f60, setup, sm_rfps);
@@ -6253,14 +6226,6 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                    back ? "; FG comes back after >= 8 s at 12..40 fps" : "; fps_lock=60: stays off");
                 STAGE("fg60: native 60 after FG set-up at flip %u (%.1f fps)", n, rfps);
                 vn_event(VN_LADDER_NATIVE_60, back ? 1u : 0u, 0);
-            }
-            if (g_cls_auto) {   // BETAFIX5: classic's probe (fg60_probe_step); the canvas has the governor's windows
-                static fg60p_t p60;
-                int was = p60.wins;
-                if (g_detected_60fps) g_cls_was60 = 1;   // only a game seen at 60 is probed (30 fps titles: unchanged)
-                int probe = fg60_probe_step(&p60, setup && g_cls_was60, f60.hold, (uint32_t)((now - g_t0) / (g_freq ? g_freq : 1ull)));
-                if (probe && !was) lg("fg60 probe: classic FG off for %d windows to see the game's own rate (flip %u)\n", FG60_PROBE_WINS, n);
-                if (fa != FG60_LEAVE) __atomic_store_n(&g_fg60_hold, (f60.hold || probe) ? 1 : 0, __ATOMIC_RELEASE);
             }
         }
 #if VCFG_DEV_REMOTE
