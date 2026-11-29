@@ -592,6 +592,29 @@ static uint32_t cv_busy_seq;   /* GOVBUSY: the game frame of the last busy skip 
    generate have runs of >= 95 % copy windows of at most 12 (CUSA23264; 7 CUSA16195, 5 CUSA18534); the copies-only
    ones 146 (CUSA03041), 236 (CUSA00076), 85 (CUSA00419) */
 enum { CV_GOV_COPIES_RUN = 20u };
+/* GOVBUSY5 (RELREVIEW4 finding 1, console 2026-11-29 CUSA00411 auto-20261129-163327 :1847-1856: tier 0 -> 2 -> OFF
+   within 0.25 s on one burst; earlier runs auto-20261120-035146, -20261127-145851, -211734: bursts of 2 canvas windows
+   with 33-59 skips of 90 at the same place of the route, then 0). A busy step is judged on the frames of the new tier:
+   - after a busy step the next CV_GOV_BUSY_GUARD built frames add no busy evidence: the previous tier's frame is still
+     queued behind up to 4 pending flips (LATENCY "pending max 4") + the canvas frame in flight = 5, x 1.6 -> the
+     existing leaky threshold 8;
+   - after a busy step, the next busy step (to a cheaper tier or to OFF, outside a probe) needs CV_GOV_BUSY_WINS
+     completed canvas windows in a row on the new tier with busy skips >= a third of its built frames, then the leaky
+     count again: a 2-window burst steps once at most; the steady alternation of CUSA10249 (45 skips per 90, every
+     window) goes on after the third window. A window with fewer skips ends that (cv_gov_busy_stepped);
+   - a probe up from OFF that fails by busy skips steps back at once (its own frames: nothing is pending at a probe);
+   - the busy OFFs count as one chain (busy_memo.h: the 2nd OFF writes the classic memo) only while generation never
+     held for CV_GOV_HOLD_US (60 s) after a probe: two bursts far apart start a new chain each */
+enum { CV_GOV_BUSY_GUARD = 8u, CV_GOV_BUSY_WINS = 2u };
+static uint32_t cv_gov_busy_guard, cv_gov_busy_wins, cv_gov_busy_stepped;
+static uint64_t cv_gov_gen_t;   /* when a probe up from OFF was kept (0: not since the last OFF) */
+static void cv_gov_busy_off_count(uint64_t now)
+{
+    if (cv_gov_gen_t && now >= cv_gov_gen_t && now - cv_gov_gen_t >= CV_GOV_HOLD_US)
+        __atomic_store_n(&cv_gov_busy_off_n, 0u, __ATOMIC_RELEASE);   /* generation held a minute: a new chain */
+    __atomic_add_fetch(&cv_gov_busy_off_n, 1u, __ATOMIC_RELEASE);
+    cv_gov_gen_t = 0ull;
+}
 static uint32_t cv_copies_static, cv_win_stall, cv_gov_copies_run;
 static int32_t cv_gov_ceil_off;
 static uint32_t cv_gov_meas, cv_gov_meas_backoff, cv_gov_meas_tier;
@@ -657,6 +680,7 @@ static void cv_gov_reset(void)
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = 0;
     cv_gov_off_v = cv_gov_base_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_c236_dear = 0u;
+    cv_gov_busy_guard = cv_gov_busy_wins = cv_gov_busy_stepped = 0u; cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
 }
 /* the mean excess of the period over the game's own period t_nat in the last nb blocks (us; negative: faster) and
    the variance of that mean (us^2: the spread of the periods over the frame count) */
@@ -861,7 +885,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (!back && nb < CV_GOV_LONG) return;
         cv_gov_probing = 0u;
         if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u; }
-        else { if (cv_gov_backoff) cv_gov_backoff--; cv_gov_kept_up = up; }
+        else {
+            if (cv_gov_backoff) cv_gov_backoff--;
+            cv_gov_kept_up = up;
+            if (cv_gov_trial_from == CV_GOV_OFF) cv_gov_gen_t = now;   /* GOVBUSY5: generation held after a busy OFF */
+        }
         cv_gov_down_t = now; cv_gov_clear_win();
         if (back && cv_gov_tier == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
         lg("CANVAS: budget governor: probe of tier %u: %u.%u fps (%u of %u shown twice, gpu %u us%s) against %u.%u fps on "
@@ -2118,7 +2146,7 @@ static void cv_gov_copies_window(void)
     cv_gov_copies_run = 0u;
     uint32_t prev = cv_gov_down(CV_GOV_OFF, sceKernelGetProcessTime());
     cv_gov_bound = 1u; cv_gov_verdict = 0; cv_gov_trial = 0u;
-    __atomic_add_fetch(&cv_gov_busy_off_n, 1u, __ATOMIC_RELEASE);
+    cv_gov_busy_off_count(sceKernelGetProcessTime());
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
     lg("CANVAS: budget governor: %u windows in a row with >= 95 %% copies of the real frame (%u of %u, %u static): "
        "generation yields nothing: tier %u -> 3 (FG off, a probe up after the pause)\n", CV_GOV_COPIES_RUN, cp, n,
@@ -2533,6 +2561,10 @@ static void canvas_harvest(void)
     }
     memset(cv_pass_ticks, 0, sizeof(cv_pass_ticks));
     cv_gov_copies_window();
+    /* GOVBUSY5: a completed window after a busy step with busy skips >= a third of its built frames; a window with
+       fewer ends the episode (the next busy step is judged as the first one again) */
+    if (cv_gov_tier < CV_GOV_OFF && !cv_gov_probing && cv_busy_skips * 3u >= cv_samples) cv_gov_busy_wins++;
+    else { cv_gov_busy_wins = 0u; if (!cv_gov_probing) cv_gov_busy_stepped = 0u; }
     cv_samples = cv_copies = cv_busy_skips = 0;
     cv_copies_static = cv_win_stall = 0u;
     cv_fence_ticks = 0;
@@ -2568,7 +2600,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         /* a leaky count (betafix2): +2 per skip, -1 per built frame. 4 skips in a row step down as before; a strict
            alternation (every second game frame native because ours is still on the GPU: every canvas frame cold, the
            2.36 tier re-entered each time) reaches it after 7 skips; one skip per two built frames never does */
-        cv_gov_busy += 2u;
+        if (!cv_gov_busy_guard) cv_gov_busy += 2u;   /* GOVBUSY5: not during the guard after a busy step */
         /* GOVBUSY: on the cheapest generating tier the rule goes on to OFF for every title, a 30 fps one too (the
            late-frame rule keeps off for 60 fps / pc-lite only). A skip means our previous frame did not even finish
            before the game's next flip; a strict alternation there makes every built frame cold, so it only copies the
@@ -2577,12 +2609,18 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
            copy frames are not sampled. The probe up from OFF (15 s on time, doubling while it fails) tries again */
         uint32_t busy_next = cv_gov_cheaper(cv_gov_tier);
         if (busy_next == cv_gov_tier && cv_gov_tier < CV_GOV_OFF) busy_next = CV_GOV_OFF;
-        if (cv_gov_busy >= 8u && busy_next != cv_gov_tier) {
+        /* GOVBUSY5: after a busy step the next one needs CV_GOV_BUSY_WINS busy windows on the new tier first, except
+           on a probe up from OFF (its own frames failed at once) and the 60 fps / pc-lite step to OFF (as before) */
+        int busy_ok = !cv_gov_busy_stepped || cv_gov_probing || cv_gov_busy_wins >= CV_GOV_BUSY_WINS ||
+                      (busy_next == CV_GOV_OFF && cv_gov_cheaper(cv_gov_tier) == CV_GOV_OFF);
+        if (cv_gov_busy >= 8u && busy_next != cv_gov_tier && busy_ok) {
             uint32_t prev = cv_gov_down(busy_next, sceKernelGetProcessTime());
+            cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_wins = 0u;
+            cv_gov_busy_stepped = cv_gov_tier != CV_GOV_OFF;
             cv_gov_c236_track(prev);
             if (cv_gov_tier == CV_GOV_OFF) {
                 cv_gov_bound = 2u; cv_gov_trial = 0u;
-                __atomic_add_fetch(&cv_gov_busy_off_n, 1u, __ATOMIC_RELEASE);
+                cv_gov_busy_off_count(sceKernelGetProcessTime());
                 __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
             }
             lg("CANVAS: budget governor: 4 gpu_busy_skips: tier %u -> %u%s\n", prev, cv_gov_tier,
@@ -2596,6 +2634,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         return 0;
     }
     cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
+    if (cv_gov_busy_guard) cv_gov_busy_guard--;   /* GOVBUSY5: a frame built on the new tier */
     if (dt_us > 66667u) cv_win_stall++;   /* GOVBUSY4: a stalled game frame of this window (loading) */
     if (cv_gov_tier == CV_GOV_OFF) {
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
