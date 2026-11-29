@@ -635,6 +635,11 @@ def part_b() -> None:
         cb = [int(mc.search(x).group(1)) for x in lb if mc.search(x)]
         rest = [mc.sub("N memory checks", x) for x in rest]
         lbn = [mc.sub("N memory checks", x) for x in lb]
+        # CRASH2: the fresh readable check before a descriptor-table read adds system queries per scan: a cost
+        # counter like the memory checks, not a scanner result
+        sq = re.compile(r"(\d+) system queries")
+        rest = [sq.sub("N system queries", x) for x in rest]
+        lbn = [sq.sub("N system queries", x) for x in lbn]
         assert dn.split(":", 1)[1] == db.split(":", 1)[1], f"{sub}: decisions differ\n new  {dn}\n base {db}"
         assert rest == lbn, f"{sub}: log differs from the base beyond the GV TAA lines"
         extra = [a - b for a, b in zip(cn, cb)]

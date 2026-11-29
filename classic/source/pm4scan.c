@@ -720,7 +720,18 @@ static int tbl_seen(pm4_frame_t *f, uint64_t p)
     return 1;   // table full: treat as seen (bounds the work)
 }
 
+static uint32_t readable_table_dwords_(pm4_frame_t *f, const uint32_t *tb);
+// crash2: the span pm4_snap will read (rounded to 16 bytes at both ends, as pm4_snap does) is checked again without the
+// cache right before the read; a span that is gone or protected now is not read
 static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb)
+{
+    uint32_t n = readable_table_dwords_(f, tb);
+    if (!n || !f->readable_fresh) return n;
+    uintptr_t a = (uintptr_t)tb, s0 = a & ~(uintptr_t)15u, e0 = (a + (uintptr_t)n * 4u + 15u) & ~(uintptr_t)15u;
+    if (!f->readable_fresh((const void *)s0, (size_t)(e0 - s0), f->user)) { f->tables_gone++; return 0; }
+    return n;
+}
+static uint32_t readable_table_dwords_(pm4_frame_t *f, const uint32_t *tb)
 {
     if (!f->readable) return 0;
     if (f->readable(tb, 128u * 4u, f->user)) return 128u;
