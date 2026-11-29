@@ -53,6 +53,14 @@ static inline int gbm_pool_yields(int memo, int nopool, int cls_title)
     return memo && nopool && !cls_title;
 }
 
+// GOVBUSY6: the busy memo writes netpool-<title>.nopool whenever the pool is on in this session (np_on = g_np.on),
+// as BETAFIX4's late60 writer does. Without it a pool armed by the kit's flag for an unlisted title (np_install:
+// g_np.on = 1, g_np.forced = 0, no auto step 2) arms again at the next start, classic_memo_boots ignores the .auto and
+// the canvas starts again (console 2026-11-29 CUSA16799 auto-20261129-194953 -> -200403). With both files the next
+// start yields the pool (gbm_pool_yields) and boots classic from the .auto; a listed title boots classic because the
+// .nopool stops its forced pool. test_engsel feeds these files into the start model
+static inline int gbm_busy_nopool(int np_on) { return np_on != 0; }
+
 // a netpool-<title>.nopool written by this rule (and only that one) expires with a new plugin version, as
 // classic-<title>.auto does; a .nopool of a memory refusal stays until it is deleted by hand (unchanged)
 static inline int gbm_nopool_expires(const char *content)

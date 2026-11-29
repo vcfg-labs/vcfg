@@ -132,8 +132,39 @@ static Out decide_head(const In *x, int want)
 
 static const char *path_of(const Out *o, int m8, int bench) { return !m8 || bench ? "none" : o->canvas ? "canvas" : "classic"; }
 
+/* GOVBUSY6: the busy memo's files (main.c busy_memo_write: classic-.auto always, .nopool when gbm_busy_nopool(np_on))
+   fed into the next start under AUTO. Sessions on the canvas: listed title + pool (forced arm), unlisted + the kit's
+   pool flag, unlisted + auto step 2 (the pool armed at frame 120: np_on in the session, not at the next boot), unlisted
+   without a pool. Each must come out classic */
+static int busy_next_start_classic(void)
+{
+    struct { const char *name; int cls, listed, pool, step2; } c[] = {
+        { "listed title + pool", 1, 0, 1, 0 }, { "unlisted + kit pool flag", 0, 1, 1, 0 },
+        { "unlisted + auto step 2", 0, 0, 1, 1 }, { "unlisted, no pool", 0, 0, 0, 0 } };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        In s = { 1, 0, 0, 0, c[i].cls, c[i].listed, c[i].pool, 0, 0, 1 };
+        Out so = decide_head(&s, FGP_AUTO);
+        int np_on = so.np_on || c[i].step2;   /* step 2 arms the pool at frame 120 (g_auto_np_tried) */
+        In nx = s;
+        nx.memo = 1;
+        nx.nopool = gbm_busy_nopool(np_on);
+        Out no = decide_head(&nx, FGP_AUTO);
+        int ok = so.canvas && !no.canvas && no.classic_boot;
+        printf("busy memo, %s: session %s, files .auto%s -> next start %s%s\n", c[i].name, so.canvas ? "canvas" : "classic",
+               nx.nopool ? " + .nopool" : "", no.canvas ? "canvas" : "classic", ok ? "" : "  <-- WRONG");
+        if (!ok) bad++;
+        /* the old writer (2983c40..cb5f788): .nopool only with forced || auto step 2 */
+        In ox = s; ox.memo = 1; ox.nopool = np_on && (so.forced_arm || c[i].cls || c[i].step2);
+        Out oo = decide_head(&ox, FGP_AUTO);
+        printf("    old writer: .auto%s -> next start %s\n", ox.nopool ? " + .nopool" : "", oo.canvas ? "canvas" : "classic");
+    }
+    return bad;
+}
+
 int main(void)
 {
+    if (busy_next_start_classic()) { printf("GOVBUSY6: a busy memo that does not make the next start classic\n"); return 1; }
     int bad = 0, n = 0, honoured_new = 0, honoured_cls = 0, n_yield = 0, n_yield_diff = 0;
     for (int b = 0; b < 1024; b++) {
         In x = { b & 1, (b >> 1) & 1, (b >> 2) & 1, (b >> 3) & 1, (b >> 4) & 1, (b >> 5) & 1, (b >> 6) & 1, (b >> 7) & 1, (b >> 8) & 1, (b >> 9) & 1 };

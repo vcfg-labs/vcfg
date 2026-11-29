@@ -5244,7 +5244,7 @@ static void busy_memo_write(void)
     classic_memo_write(GBM_WHY, fmt);
     int nopool = 0;
 #ifdef VCFG_NETPOOL
-    if (g_np.on && (g_np.forced || g_auto_np_tried)) { np_strike_write(GBM_WHY); nopool = 1; }
+    if (gbm_busy_nopool(g_np.on)) { np_strike_write(GBM_WHY); nopool = 1; }   // GOVBUSY6: any pool of this session
 #endif
     STAGE("budget governor: %s (the busy-skip rule switched generation off twice) -> wrote classic-%s.auto%s%s%s: "
           "classic 2.36 from the next start (a new plugin version retries the canvas)", GBM_WHY, g_title_id,

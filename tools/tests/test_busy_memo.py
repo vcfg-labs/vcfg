@@ -88,8 +88,11 @@ def main() -> None:
     w = w[:w.index("\n}\n")]
     i_ss, i_auto, i_np = w.index("ss_on_refuse(GBM_WHY)"), w.index("classic_memo_write(GBM_WHY"), w.index("np_strike_write(GBM_WHY)")
     assert i_ss < i_auto < i_np, "scanout_share first, then classic-.auto, then .nopool (as the LOWMEM refusal)"
-    assert re.search(r"g_np\.on && \(g_np\.forced \|\| g_auto_np_tried\)\) \{ np_strike_write\(GBM_WHY\)", w), \
-        ".nopool only with the pool armed (safe_refuse's rule)"
+    # GOVBUSY6: .nopool whenever the pool is on in the session (was: only forced || auto step 2, "safe_refuse's
+    # rule": that left an unlisted title on the kit's pool flag on the canvas, CUSA16799 2026-11-29); test_engsel
+    # feeds the files into the start model
+    assert re.search(r"if \(gbm_busy_nopool\(g_np\.on\)\) \{ np_strike_write\(GBM_WHY\)", w), \
+           ".nopool whenever the pool is on (gbm_busy_nopool)"
     assert "safe_refuse" not in w, "the session goes on: no refusal"
     v = m[m.index("static void check_title_version_upgrade(void)"):]
     v = v[:v.index("\n}\n")]
