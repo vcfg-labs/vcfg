@@ -606,7 +606,11 @@ enum { CV_GOV_COPIES_RUN = 20u };
    - the busy OFFs count as one chain (busy_memo.h: the 2nd OFF writes the classic memo) only while generation never
      held for CV_GOV_HOLD_US (60 s) after a probe: two bursts far apart start a new chain each */
 enum { CV_GOV_BUSY_GUARD = 8u, CV_GOV_BUSY_WINS = 2u };
-static uint32_t cv_gov_busy_guard, cv_gov_busy_wins, cv_gov_busy_stepped;
+static uint32_t cv_gov_busy_guard, cv_gov_busy_wins, cv_gov_busy_stepped, cv_gov_busy_built, cv_gov_busy_skips;
+static void cv_gov_busy_clear(void)
+{
+    cv_gov_busy_guard = cv_gov_busy_wins = cv_gov_busy_stepped = cv_gov_busy_built = cv_gov_busy_skips = 0u;
+}
 static uint64_t cv_gov_gen_t;   /* when a probe up from OFF was kept (0: not since the last OFF) */
 static void cv_gov_busy_off_count(uint64_t now)
 {
@@ -680,7 +684,7 @@ static void cv_gov_reset(void)
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = 0;
     cv_gov_off_v = cv_gov_base_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_c236_dear = 0u;
-    cv_gov_busy_guard = cv_gov_busy_wins = cv_gov_busy_stepped = 0u; cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
+    cv_gov_busy_clear(); cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
 }
 /* the mean excess of the period over the game's own period t_nat in the last nb blocks (us; negative: faster) and
    the variance of that mean (us^2: the spread of the periods over the frame count) */
@@ -716,7 +720,7 @@ static uint32_t cv_gov_down(uint32_t next, uint64_t now)
     uint32_t prev = cv_gov_tier; cv_gov_tier = next;
     cv_gov_trial = 0u;   /* a step down from outside the trial ends it: its window would judge another tier (review) */
     if (cv_gov_probing && cv_gov_backoff < 4u) cv_gov_backoff++;
-    cv_gov_probing = 0u; cv_gov_down_t = now; cv_gov_clear_win();
+    cv_gov_probing = 0u; cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
     return prev;
 }
 static uint32_t cv_gov_route_id;
@@ -765,7 +769,7 @@ static void cv_gov_route(uint32_t r)
        own-flow CHEAP only where the 2.36 tier itself was measured too dear) */
     if (r == 0u && cv_gov_tier == CV_GOV_CHEAP && !cv_gov_c236_dear && cv_gov_c236_route()) {
         cv_gov_tier = CV_GOV_FULL;
-        cv_gov_bound = 0u; cv_gov_clear_win();
+        cv_gov_bound = 0u; cv_gov_clear_win(); cv_gov_busy_clear();
         lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier 2 was decided on the vector route, "
            "never measured on the 2.36 tier)\n");
     }
@@ -935,7 +939,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         }
         if (ours) { cv_gov_ceil = t; cv_gov_ceil_off = cv_gov_off_ex; }
         if (ours && next != t) {
-            cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_meas_backoff = 0u;
+            cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_meas_backoff = 0u; cv_gov_busy_clear();
             if (next != CV_GOV_OFF) { cv_gov_trial = 2u; cv_gov_trial_from = t; }
             else cv_gov_bound = 2u;
         } else if (ours || kind == 3u) {   /* a verdict that changes nothing: the next measurement waits longer */
@@ -1001,7 +1005,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
             cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm;
-            cv_gov_down_t = now; cv_gov_clear_win();
+            cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
             if (prev == CV_GOV_OFF) cv_gov_settle_t = now + CV_GOV_SETTLE_US;
             if (prev == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
             lg("CANVAS: budget governor: probe tier %u -> %u (%u.%u fps, pause %u s)\n", prev, cv_gov_tier, fps / 10u,
@@ -2561,10 +2565,6 @@ static void canvas_harvest(void)
     }
     memset(cv_pass_ticks, 0, sizeof(cv_pass_ticks));
     cv_gov_copies_window();
-    /* GOVBUSY5: a completed window after a busy step with busy skips >= a third of its built frames; a window with
-       fewer ends the episode (the next busy step is judged as the first one again) */
-    if (cv_gov_tier < CV_GOV_OFF && !cv_gov_probing && cv_busy_skips * 3u >= cv_samples) cv_gov_busy_wins++;
-    else { cv_gov_busy_wins = 0u; if (!cv_gov_probing) cv_gov_busy_stepped = 0u; }
     cv_samples = cv_copies = cv_busy_skips = 0;
     cv_copies_static = cv_win_stall = 0u;
     cv_fence_ticks = 0;
@@ -2600,7 +2600,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         /* a leaky count (betafix2): +2 per skip, -1 per built frame. 4 skips in a row step down as before; a strict
            alternation (every second game frame native because ours is still on the GPU: every canvas frame cold, the
            2.36 tier re-entered each time) reaches it after 7 skips; one skip per two built frames never does */
-        if (!cv_gov_busy_guard) cv_gov_busy += 2u;   /* GOVBUSY5: not during the guard after a busy step */
         /* GOVBUSY: on the cheapest generating tier the rule goes on to OFF for every title, a 30 fps one too (the
            late-frame rule keeps off for 60 fps / pc-lite only). A skip means our previous frame did not even finish
            before the game's next flip; a strict alternation there makes every built frame cold, so it only copies the
@@ -2609,14 +2608,19 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
            copy frames are not sampled. The probe up from OFF (15 s on time, doubling while it fails) tries again */
         uint32_t busy_next = cv_gov_cheaper(cv_gov_tier);
         if (busy_next == cv_gov_tier && cv_gov_tier < CV_GOV_OFF) busy_next = CV_GOV_OFF;
-        /* GOVBUSY5: after a busy step the next one needs CV_GOV_BUSY_WINS busy windows on the new tier first, except
-           on a probe up from OFF (its own frames failed at once) and the 60 fps / pc-lite step to OFF (as before) */
+        /* GOVBUSY5/7: after a busy step the next one needs CV_GOV_BUSY_WINS completed windows of CV_WINDOW built frames
+           on the new tier (after the guard) with skips >= a third of built frames, except on a probe up from OFF (its
+           own frames failed at once) and the 60 fps / pc-lite step to OFF (as before). Do not grow cv_gov_busy while
+           blocked by the window gate, so a light window ending the episode starts clean at 0 */
         int busy_ok = !cv_gov_busy_stepped || cv_gov_probing || cv_gov_busy_wins >= CV_GOV_BUSY_WINS ||
                       (busy_next == CV_GOV_OFF && cv_gov_cheaper(cv_gov_tier) == CV_GOV_OFF);
+        if (!cv_gov_busy_guard) {
+            if (cv_gov_busy_stepped && !cv_gov_probing && cv_gov_tier < CV_GOV_OFF) cv_gov_busy_skips++;
+            if (busy_ok) cv_gov_busy += 2u;   /* GOVBUSY5/7: not during the guard or before the new tier's windows */
+        }
         if (cv_gov_busy >= 8u && busy_next != cv_gov_tier && busy_ok) {
             uint32_t prev = cv_gov_down(busy_next, sceKernelGetProcessTime());
-            cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_wins = 0u;
-            cv_gov_busy_stepped = cv_gov_tier != CV_GOV_OFF;
+            if (cv_gov_tier != CV_GOV_OFF) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
             cv_gov_c236_track(prev);
             if (cv_gov_tier == CV_GOV_OFF) {
                 cv_gov_bound = 2u; cv_gov_trial = 0u;
@@ -2634,12 +2638,22 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         return 0;
     }
     cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
-    if (cv_gov_busy_guard) cv_gov_busy_guard--;   /* GOVBUSY5: a frame built on the new tier */
     if (dt_us > 66667u) cv_win_stall++;   /* GOVBUSY4: a stalled game frame of this window (loading) */
     if (cv_gov_tier == CV_GOV_OFF) {
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
         cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
         if (cv_gov_tier == CV_GOV_OFF) { cv_last_dt = dt_us; return 0; }
+    }
+    /* GOVBUSY5/7: guard and completed windows counted purely on frames built on the new tier (never straddling the
+       shared PASSES window of the old tier) */
+    if (cv_gov_busy_guard) cv_gov_busy_guard--;
+    else if (cv_gov_busy_stepped && !cv_gov_probing && ++cv_gov_busy_built >= CV_WINDOW) {
+        if (cv_gov_busy_skips * 3u >= cv_gov_busy_built) {
+            if (cv_gov_busy_wins < CV_GOV_BUSY_WINS) cv_gov_busy_wins++;
+        } else {
+            cv_gov_busy_wins = 0u; cv_gov_busy_stepped = 0u;
+        }
+        cv_gov_busy_built = cv_gov_busy_skips = 0u;
     }
     uint8_t *page = cv_ctl + slot * CV_SLOT_BYTES;
     uint32_t *t = (uint32_t *)page;

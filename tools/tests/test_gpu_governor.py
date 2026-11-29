@@ -730,6 +730,123 @@ int main(int argc, char **argv)
         ASSERT(cv_gov_busy_off_n <= 1u && cv_gov_tier != CV_GOV_OFF);
     }
 
+    /* GOVBUSY7 (console 2026-11-30 CUSA00411 auto-20261130-022125 probe.log L1584..2037):
+       PASSES windows between L1584 and L2037 have frames=90 and gpu_busy_skips={0, 0, 0, 0, 20, 1}:
+         L1610: 90/0, L1655: 90/0, L1710: 90/0, L1772: 90/0, L1827: 90/20 (step 0->2 at L1807), L1997: 90/1 (OFF at L1845).
+       (n) Replay of that exact per-window skip sequence on both the 3-tier ladder (FULL->LITE->CHEAP->OFF) and the
+           2-step ladder to OFF (LITE->CHEAP->OFF, same 2-step shape as the 2.36 ladder FULL->CHEAP->OFF): at most one
+           busy step down, never OFF.
+       (o) CUSA10249 steady 45 skips per 90 built frames in every window (both 2-step and 3-tier ladders): still reaches
+           OFF, probes up after 15 s, fails probe -> 2nd OFF (classic memo count). */
+    {
+        /* (o) CUSA10249 steady 45 skips per 90 built frames (45 alternating pairs + 45 clean per window when FG runs) */
+        for (int ladder = 0; ladder < 2; ladder++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            while (cv_samples != 0u) gb_frame(0, 33367u);
+            if (ladder == 1) (void)cv_gov_down(CV_GOV_LITE, sim_now);   /* 2-step ladder to OFF: LITE -> CHEAP -> OFF */
+            uint32_t off0 = cv_gov_busy_off_n, probes = 0u, built_in_win = 0u;
+            uint64_t ts = sim_now, t_off1 = 0ull, t_probe = 0ull, t_off2 = 0ull;
+            for (int k = 0; k < 40000 && cv_gov_busy_off_n - off0 < 2u; k++) {
+                uint32_t tp = cv_gov_tier;
+                if (cv_gov_tier == CV_GOV_OFF) {
+                    gb_frame(0, 33367u);
+                } else {
+                    gb_frame(0, 33367u);
+                    if (built_in_win < 45u && cv_gov_tier != CV_GOV_OFF) gb_frame(1, 33367u);
+                    built_in_win = (built_in_win + 1u) % 90u;
+                }
+                if (tp == CV_GOV_OFF && cv_gov_tier != CV_GOV_OFF) { probes++; if (!t_probe) t_probe = sim_now - ts; }
+                if (!t_off1 && cv_gov_busy_off_n - off0 == 1u) t_off1 = sim_now - ts;
+                if (!t_off2 && cv_gov_busy_off_n - off0 == 2u) t_off2 = sim_now - ts;
+            }
+            printf("govbusy7 o%d (%s, 45/90): OFF 1 %.1f s, probe %.1f s, OFF 2 (memo) %.1f s, probes %u\n", ladder,
+                   ladder == 0 ? "3-tier" : "2-step-to-OFF", t_off1 / 1e6, t_probe / 1e6, t_off2 / 1e6, probes);
+            ASSERT(t_off1 && probes >= 1u && t_off2 && cv_gov_busy_off_n - off0 == 2u);
+        }
+        static const unsigned c411_skips[6] = { 0u, 0u, 0u, 0u, 20u, 1u };   /* L1610, L1655, L1710, L1772, L1827, L1997 */
+        int n_ok = 1;
+        for (int ladder = 0; ladder < 2; ladder++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            while (cv_samples != 0u) gb_frame(0, 33367u);   /* align to PASSES window start */
+            if (ladder == 1) (void)cv_gov_down(CV_GOV_LITE, sim_now);   /* 2-step ladder to OFF: LITE -> CHEAP -> OFF */
+            uint32_t start_t = cv_gov_tier, off0 = cv_gov_busy_off_n, max_t = start_t, down_steps = 0u;
+            for (unsigned w = 0u; w < 6u; w++) {
+                unsigned m = c411_skips[w];
+                if (m == 0u) {
+                    for (unsigned b = 0u; b < 90u; b++) {
+                        uint32_t tp = cv_gov_tier;
+                        gb_frame(0, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                } else if (m == 20u) {
+                    /* L1805..1827: 71 clean built frames, then 19 built frames interleaved with 20 busy skips (4
+                       consecutive skips trigger step 1, then 8 guard pairs, 8 post-guard pairs, 2 clean = 90 built, 20 skips) */
+                    for (unsigned b = 0u; b < 71u; b++) {
+                        uint32_t tp = cv_gov_tier;
+                        gb_frame(0, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                    gb_frame(0, 33367u);
+                    for (unsigned s = 0u; s < 4u; s++) {
+                        uint32_t tp = cv_gov_tier;
+                        gb_frame(1, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                    for (unsigned b = 0u; b < 2u; b++) {
+                        uint32_t tp = cv_gov_tier;
+                        gb_frame(0, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                    for (unsigned p = 0u; p < 16u; p++) {
+                        uint32_t tp = cv_gov_tier;
+                        gb_frame(0, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                        tp = cv_gov_tier;
+                        gb_frame(1, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                } else {
+                    /* L1845/L1997: 1 busy skip right after L1827 PASSES, then 89 clean built frames */
+                    uint32_t tp = cv_gov_tier;
+                    gb_frame(0, 33367u);
+                    if (cv_gov_tier > tp) down_steps++;
+                    if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    for (unsigned s = 0u; s < m; s++) {
+                        tp = cv_gov_tier;
+                        gb_frame(1, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                    for (unsigned b = 1u; b < 90u; b++) {
+                        tp = cv_gov_tier;
+                        gb_frame(0, 33367u);
+                        if (cv_gov_tier > tp) down_steps++;
+                        if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+                    }
+                }
+            }
+            for (unsigned b = 0u; b < 6u * 90u; b++) {   /* recovery: 18 s clean -> probes back up */
+                uint32_t tp = cv_gov_tier;
+                gb_frame(0, 33367u);
+                if (cv_gov_tier > tp) down_steps++;
+                if (cv_gov_tier > max_t) max_t = cv_gov_tier;
+            }
+            printf("govbusy7 n%d (%s): start %u -> max %u -> end %u, down_steps %u, busy OFFs %u\n", ladder,
+                   ladder == 0 ? "3-tier" : "2-step-to-OFF", start_t, max_t, cv_gov_tier, down_steps,
+                   cv_gov_busy_off_n - off0);
+            if (!(down_steps <= 1u && cv_gov_busy_off_n == off0 && max_t <= start_t + 1u && max_t < CV_GOV_OFF)) n_ok = 0;
+        }
+        ASSERT(n_ok);
+    }
+
     /* GOVBUSY (console 2026-11-27 CUSA10249, auto-20261127-222600): on the cheapest generating tier a strict busy-skip
        alternation (every second flip ours still on the GPU) made every built frame cold: real copies only, 36 flips/s.
        (a) 30 fps, CHEAP, strict alternation -> OFF within 24 frames, the FG-off notice counter once;
