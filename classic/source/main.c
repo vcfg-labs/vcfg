@@ -1839,6 +1839,7 @@ static uint32_t build_dcb_post8(uint32_t *p0, uint64_t C, uint32_t w, uint32_t h
 
     fill_table8_wh(tb, C, C, C, w, h, pitch, tidx, seq & 1u, 0, 0, g_work, g_mon, NULL);
     fill_table8_ext(tb, g_gpu, slotb, rcas_con_bits, rcas_flags, osd_xy, osd_wh);
+    if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;
     *(volatile uint64_t *)(slotb + 0x900) = 0;
     *(volatile uint64_t *)(slotb + 0x908) = 0;
     // GPU time with FG off: this slot's timestamps are written here too (the reader took stale FG-on values of all four
@@ -4302,6 +4303,10 @@ static void safe_try_activate(uint32_t handle)
         STAGE("PRODIAG pro_try: armed startup strike " LOG_DIR "/pro_cls-%s.strike (conservative classic 1-mid late-alloc)", g_title_id);
     }
     if (g_is_neo > 0 && g_pro_cls_off && !g_canvas_mode) {
+        if (g_pro_cls_off == 2) {
+            safe_refuse("PRO_TRY STRIKE IO");
+            return;
+        }
         // PROPATH: classic already failed on this Pro title (pro_cls-<CUSA>.strike): FG off, native (plugin_load made
         // this start a deferred one, so this check runs before any of our display memory is taken)
         safe_refuse("PRO CLASSIC STRIKE");
@@ -6783,9 +6788,15 @@ static void prodiag_log_frame120(uint32_t handle)
           dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
     lg("PRODIAG mem: dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pool_mb=%u surf1=0x%zx need_cls1=0x%zx need_cls2=0x%zx fits_cv=%d fits_cls1=%d fits_cls2=%d\n",
        dm_tot, dm64, dm2m, flex, pool_mb, surf1, mf.need_cls1, mf.need_cls2, mf.fits_cv, mf.fits_cls1, mf.fits_cls2);
-    if (g_pro_cls && g_detected_60fps && __atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
-        pro_try_strike_clear();   // PROPATH: BETAFIX5 keeps a 60 fps game native: no strike for it (the watchdog stays on)
-        STAGE("PROPATH: classic on PS4 Pro, 60 fps native at frame 120 -> removed " LOG_DIR "/pro_cls-%s.strike", g_title_id);
+    if (g_pro_cls) {
+        int cls_unusable = !g_fmt_supported || !fg_res_supported(g_bw, g_bh) || g_inject_on != 8 || !mbufs_ready(handle);
+        int cls_native60 = g_detected_60fps && (g_fg_off || !(g_cfg.fps_lock == 30 && !g_auto_route));
+        if ((cls_unusable || cls_native60) && __atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
+            pro_try_strike_clear();
+            if (cls_unusable) __atomic_store_n(&g_pro_try_active, 0, __ATOMIC_RELEASE);
+            STAGE("PROPATH: classic on PS4 Pro, %s at frame 120 -> removed " LOG_DIR "/pro_cls-%s.strike",
+                  cls_unusable ? "FG not tried (unsupported/no buffers)" : "60 fps native", g_title_id);
+        }
     }
     // PROTRY: one line with everything the next step needs (boot-<CUSA>.txt via STAGE and the trace via lg, both in the
     // 06 BETA pack): the switch, the output, format, buffers, memory free vs the canvas need, the path, the result,
@@ -6816,14 +6827,19 @@ static void prodiag_wd_poll(uint32_t cur_flip)
     if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) return;
     if (!g_pro_wd_last_seq || !g_gpu || !g_work || !g_pro_wd_last_mid_va) return;
-    volatile uint32_t *lbl = (volatile uint32_t *)(g_gpu + SLOT0 + g_pro_wd_last_slot * SLOT_SZ + 0x900u);
-    int done = (*lbl == g_pro_wd_last_seq) ? 1 : 0;
+    uint32_t last_seq = g_pro_wd_last_seq;
+    uint32_t last_slot = g_pro_wd_last_slot;
+    uint64_t last_mid_va = g_pro_wd_last_mid_va;
+    size_t last_bytes = g_pro_wd_last_bytes;
+    g_pro_wd_last_seq = 0;   // PROPATH2 F1: consume each submitted FG seq once (do not re-poll stale seq while FG is off)
+    volatile uint32_t *lbl = (volatile uint32_t *)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0x900u);
+    int done = (*lbl == last_seq) ? 1 : 0;
     uint32_t luma = 0u, nz = 0u;
     if (done) {
         uint32_t l0 = *(const volatile uint32_t *)(g_work + W8_MISC + 8u);
         uint32_t l1 = *(const volatile uint32_t *)(g_work + W8_MISC + 12u);
         luma = l0 > l1 ? l0 : l1;
-        nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)g_pro_wd_last_mid_va, g_pro_wd_last_bytes, g_t_dfmt);
+        nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)last_mid_va, last_bytes, g_t_dfmt);
     }
     int ev = pro_wd_step(&g_pro_wd, done, luma, nz);
     if (ev == PRO_WD_CLEAR_ARMED) {
@@ -6840,10 +6856,10 @@ static void prodiag_wd_poll(uint32_t cur_flip)
         g_inject_on = 0;
         snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: PRO_TRY %s", why);
         pro_try_strike_write(why);
-        STAGE("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote pro_try-%s.strike",
-              why, cur_flip, luma, nz, g_title_id);
-        lg("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote pro_try-%s.strike\n",
-           why, cur_flip, luma, nz, g_title_id);
+        STAGE("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote %s-%s.strike",
+              why, cur_flip, luma, nz, g_pro_strike_kind, g_title_id);
+        lg("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote %s-%s.strike\n",
+           why, cur_flip, luma, nz, g_pro_strike_kind, g_title_id);
         if (g_pro_cls) vn_event_full(VN_PRO, PRO_N_CLS_WD, 0u, NULL);   // PROPATH: classic picture check failed, paused
         else vn_event_s(VN_INERT_OTHER, "PRO_TRY WATCHDOG");
     }
@@ -10528,12 +10544,19 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 has_memo = 0;
                 if (g_pro_cls_off) {
                     g_safe = 1;   // deferred start: safe_try_activate refuses before taking display memory
+                    g_vq_on = 0;
                 } else if (pro_try_strike_write("armed: classic did not reach the good-frame mark")) {
                     __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
                     memset(&g_pro_wd, 0, sizeof(g_pro_wd));
                     g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
                     STAGE("PROPATH: classic 2.36 on PS4 Pro (%s): armed " LOG_DIR "/pro_cls-%s.strike, watchdog on",
+                          g_pro_cls_why, g_title_id);
+                } else {
+                    g_pro_cls_off = 2;   // PROPATH2 F3b: strike write failed -> refuse at frame 120, never run unguarded
+                    g_safe = 1;
+                    g_vq_on = 0;
+                    STAGE("PROPATH: classic 2.36 on PS4 Pro (%s): failed to arm " LOG_DIR "/pro_cls-%s.strike -> refusing (FG off)",
                           g_pro_cls_why, g_title_id);
                 }
             } else {
@@ -10649,9 +10672,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             STAGE("canvas: 2_10_10_10 scanout %s for %s (%s)", g_cv_10bit ? "allowed" : "not allowed", g_title_id,
                   have_tf ? "file " CV_10BIT_FILE : "no " CV_10BIT_FILE ": off");
         }
-        int late_alloc = g_canvas_mode || (!g_bench_enabled &&
+        int late_alloc = g_canvas_mode || g_pro_cls_off || (!g_bench_enabled &&
                           (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2)));
-        if (!g_canvas_mode) s14_decide(m);
+        if (!g_canvas_mode && !g_pro_cls_off) s14_decide(m);
         if (late_alloc) {
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
@@ -10669,7 +10692,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 if (want) ss_take_reserve();
             }
         }
-        if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try) gv_load(alloc_gv_dm);
+        if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try && !g_pro_cls_off) gv_load(alloc_gv_dm);
         if (m == 8 && (g_canvas_mode || g_pro_try)) vn_fg_hold();   // the search messages wait for the frame-120 decision
         if (m == 8 && (g_canvas_mode || g_pro_try)) { GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
         if (m == 8 && (g_canvas_mode || g_pro_try)) camvec_boot();   // CAMPUB: the camera path's flag + strike (nothing mapped)

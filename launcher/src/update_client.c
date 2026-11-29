@@ -1835,10 +1835,11 @@ int vcfg_update_health(const char *log_dir, const char *version, const char *con
                 vb[k] = 0;
                 free(vr);
             }
-            char sp1[256], sp2[256];
+            char sp1[256], sp2[256], sp3[256];
             snprintf(sp1, sizeof(sp1), "%s/late60-%s.strike", log_dir, t);
             snprintf(sp2, sizeof(sp2), "%s/pro_try-%s.strike", log_dir, t);
-            if (strcmp(vb, version) == 0 && (upd_file_exists(sp1) || upd_file_exists(sp2))) {
+            snprintf(sp3, sizeof(sp3), "%s/pro_cls-%s.strike", log_dir, t);
+            if (strcmp(vb, version) == 0 && (upd_file_exists(sp1) || upd_file_exists(sp2) || upd_file_exists(sp3))) {
                 out->fg_short++;
                 bad = 1;
             }

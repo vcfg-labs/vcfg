@@ -386,6 +386,286 @@ int main(void) {
 outD = run_c("protry_d", CD)
 check("D: OK" in outD, "D: launcher option round trip")
 
+# ---------------------------------------------------------------------------------------------------------------- E
+# PROPATH2: F1 (watchdog stale-seq / post8 slot reuse), F2 (g_pro_cls_off zero early DM / no gv_load),
+#           F3 (pro_cls strike lifecycle: unsupported fmt/res, write I/O refusal, CLASSIC+fps_lock=30),
+#           F5a (update_client.c vcfg_update_health sees pro_cls- strike), F6b (watchdog log prints real strike kind).
+wd_poll_src = func(MAIN_C, "static void prodiag_wd_poll(uint32_t cur_flip)") + "\n}\n"
+wd_note_src = func(MAIN_C, "static void prodiag_wd_note_submit(uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)") + "\n}\n"
+post8_src = func(MAIN_C, "static uint32_t build_dcb_post8(")
+check("if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;" in post8_src,
+      "E/F1: build_dcb_post8 clears stale watchdog seq when reusing its slot (Pro only)")
+check("pro_try-%s.strike" not in wd_poll_src and "%s-%s.strike" in wd_poll_src and "g_pro_strike_kind" in wd_poll_src,
+      "E/F6b: prodiag_wd_poll logs g_pro_strike_kind instead of hardcoded pro_try")
+
+CE1 = r'''
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdarg.h>
+#include "prodiag.h"
+#define SLOT0   0x1000u
+#define SLOT_SZ 0x1000u
+#define W8_MISC 0x100u
+#define VN_PRO  99u
+#define VN_INERT_OTHER 98u
+static int g_is_neo = 1, g_pro_cls = 1, g_fg_off = 0, g_inject_on = 8;
+static volatile int g_pro_try_active = 1, g_pro_try_strike_armed = 1, g_pro_try_tripped = 0;
+static const char *volatile g_pro_strike_kind = "pro_cls";
+static char g_title_id[16] = "CUSA08519";
+static char g_inert_reason[64] = "";
+static uint32_t g_t_dfmt = 10u;
+static ProWdState g_pro_wd;
+static uint64_t g_pro_wd_last_mid_va = 0;
+static uint32_t g_pro_wd_last_slot = 0, g_pro_wd_last_seq = 0;
+static size_t g_pro_wd_last_bytes = 0;
+static uint8_t fake_gpu[SLOT0 + 4u * SLOT_SZ];
+static uint8_t fake_work[0x200];
+static uint32_t fake_mid[1024];
+static uint8_t *g_gpu = fake_gpu, *g_work = fake_work;
+static int g_strike_writes = 0, g_strike_clears = 0, g_vn_pro = 0;
+static char g_last_why[64] = "", g_last_stage[256] = "", g_last_lg[256] = "";
+static void pro_try_strike_clear(void) { g_strike_clears++; }
+static int pro_try_strike_write(const char *w) { g_strike_writes++; snprintf(g_last_why, sizeof(g_last_why), "%s", w ? w : ""); return 1; }
+static void STAGE(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(g_last_stage, sizeof(g_last_stage), fmt, ap); va_end(ap); }
+static void lg(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(g_last_lg, sizeof(g_last_lg), fmt, ap); va_end(ap); }
+static void vn_event_full(unsigned k, uint32_t a, uint32_t b, const char *s) { (void)a; (void)b; (void)s; if (k == VN_PRO) g_vn_pro++; }
+static void vn_event_s(unsigned k, const char *s) { (void)k; (void)s; }
+''' + wd_poll_src + wd_note_src + r'''
+static void reset_wd(void) {
+    memset(&g_pro_wd, 0, sizeof(g_pro_wd));
+    memset(fake_gpu, 0, sizeof(fake_gpu));
+    memset(fake_work, 0, sizeof(fake_work));
+    memset(fake_mid, 0, sizeof(fake_mid));
+    g_is_neo = 1; g_pro_cls = 1; g_fg_off = 0; g_inject_on = 8;
+    g_pro_try_active = 1; g_pro_try_strike_armed = 1; g_pro_try_tripped = 0;
+    g_pro_strike_kind = "pro_cls";
+    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+    g_strike_writes = 0; g_strike_clears = 0; g_vn_pro = 0;
+    g_last_why[0] = g_last_stage[0] = g_last_lg[0] = g_inert_reason[0] = 0;
+}
+static volatile uint32_t *slot_lbl(uint32_t slot) { return (volatile uint32_t *)(fake_gpu + SLOT0 + slot * SLOT_SZ + 0x900u); }
+static void set_luma(uint32_t v) { *(uint32_t *)(fake_work + W8_MISC + 8u) = v; *(uint32_t *)(fake_work + W8_MISC + 12u) = v; }
+static void post8_reuse(uint32_t slot, uint32_t seq) {
+    if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;
+    *slot_lbl(slot) = 0u;
+    *slot_lbl(slot) = seq;
+}
+int main(void) {
+    int bad = 0;
+    /* 1a: 5 healthy FG flips, then FG off for 20 flips while post8 reuses all 4 slots -> NO trip, good_frames == 5 */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 1000u);
+    for (int i = 0; i < 1024; i++) fake_mid[i] = 0x00112233u;
+    for (uint32_t f = 120u; f < 125u; f++) {
+        prodiag_wd_poll(f);
+        uint32_t s = f & 3u;
+        *slot_lbl(s) = f;   /* GPU completed FG frame f */
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, s, f, sizeof(fake_mid));
+    }
+    for (uint32_t f = 125u; f < 145u; f++) {
+        prodiag_wd_poll(f);
+        post8_reuse(f & 3u, f);   /* FG off: post8 draws OSD/RCAS into all 4 slots */
+    }
+    if (g_pro_try_tripped || !g_pro_try_active || g_pro_wd.hang_consec != 0u || g_pro_wd.good_frames != 5u || g_strike_writes != 0) {
+        printf("FAIL 1a: tripped=%d act=%d hang=%u good=%u wr=%d\n", g_pro_try_tripped, g_pro_try_active, g_pro_wd.hang_consec, g_pro_wd.good_frames, g_strike_writes);
+        bad = 1;
+    }
+    /* 1b: 1 black-fade FG frame followed by 20 flips with FG off -> black_consec stays 1, NO trip */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 5000u);
+    *slot_lbl(120u & 3u) = 120u;
+    prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, 120u & 3u, 120u, sizeof(fake_mid));
+    for (uint32_t f = 121u; f < 141u; f++) prodiag_wd_poll(f);
+    if (g_pro_try_tripped || g_pro_wd.black_consec != 1u || g_strike_writes != 0) {
+        printf("FAIL 1b: tripped=%d black=%u wr=%d\n", g_pro_try_tripped, g_pro_wd.black_consec, g_strike_writes);
+        bad = 1;
+    }
+    /* 1c: 1 healthy FG frame followed by 200 flips with FG off -> good_frames stays 1, strike NOT cleared */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 5000u);
+    for (int i = 0; i < 1024; i++) fake_mid[i] = 0x00445566u;
+    *slot_lbl(120u & 3u) = 120u;
+    prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, 120u & 3u, 120u, sizeof(fake_mid));
+    for (uint32_t f = 121u; f < 321u; f++) prodiag_wd_poll(f);
+    if (g_pro_wd.good_frames != 1u || g_strike_clears != 0 || !g_pro_try_strike_armed) {
+        printf("FAIL 1c: good=%u clears=%d armed=%d\n", g_pro_wd.good_frames, g_strike_clears, g_pro_try_strike_armed);
+        bad = 1;
+    }
+    /* 1d: post8 reuses the live FG slot before next poll -> stale seq invalidated, hang_consec stays 0 */
+    reset_wd();
+    *slot_lbl(2u) = 0u;
+    prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, 2u, 122u, sizeof(fake_mid));
+    post8_reuse(2u, 126u);
+    prodiag_wd_poll(127u);
+    if (g_pro_wd.hang_consec != 0u || g_pro_try_tripped) { printf("FAIL 1d\n"); bad = 1; }
+    /* 1e: Real GPU hang while FG frames keep submitting -> trips on 10th hung poll + F6b logs pro_cls- */
+    reset_wd();
+    for (uint32_t f = 200u; f < 211u; f++) {
+        prodiag_wd_poll(f);
+        if (!g_pro_try_tripped) {
+            uint32_t s = f & 3u;
+            *slot_lbl(s) = 0u;   /* GPU hung: never writes seq */
+            prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, s, f, sizeof(fake_mid));
+        }
+    }
+    if (!g_pro_try_tripped || g_pro_try_active || !g_fg_off || g_inject_on != 0 || g_strike_writes != 1 ||
+        strcmp(g_last_why, "gpu_timeout") != 0 || g_vn_pro != 1) {
+        printf("FAIL 1e hang: tripped=%d act=%d off=%d inj=%d wr=%d why=%s\n",
+               g_pro_try_tripped, g_pro_try_active, g_fg_off, g_inject_on, g_strike_writes, g_last_why);
+        bad = 1;
+    }
+    if (!strstr(g_last_stage, "pro_cls-CUSA08519.strike") || strstr(g_last_stage, "pro_try-CUSA08519.strike") ||
+        !strstr(g_last_lg, "pro_cls-CUSA08519.strike") || strstr(g_last_lg, "pro_try-CUSA08519.strike")) {
+        printf("FAIL 1e/F6b log: stage=[%s] lg=[%s]\n", g_last_stage, g_last_lg);
+        bad = 1;
+    }
+    /* 1f: Base PS4 (g_is_neo == 0): prodiag_wd_poll is a no-op */
+    reset_wd();
+    g_is_neo = 0; g_pro_wd_last_mid_va = (uint64_t)(uintptr_t)fake_mid; g_pro_wd_last_seq = 120u; g_pro_wd_last_bytes = sizeof(fake_mid);
+    for (uint32_t f = 121u; f < 140u; f++) prodiag_wd_poll(f);
+    if (g_pro_try_tripped || g_pro_wd.hang_consec != 0u || g_strike_writes != 0) { printf("FAIL 1f base\n"); bad = 1; }
+    printf(bad ? "E1: FAILED\n" : "E1: OK\n");
+    return bad;
+}
+'''
+outE1 = run_c("protry_e1", CE1)
+check("E1: OK" in outE1, "E/F1+F6b: watchdog stale-seq / post8 slot reuse / real hang / strike log")
+
+# F2 + F3: extract real plugin_load expressions (late_alloc, s14_decide, gv_load) and real prodiag_log_frame120 strike block
+e_late = grab(MAIN_C, r"int late_alloc = (g_canvas_mode \|\| g_pro_cls_off \|\| \(!g_bench_enabled &&[^;]+);", "F2 late_alloc expr")
+e_s14 = grab(MAIN_C, r"if \((!g_canvas_mode && !g_pro_cls_off)\) s14_decide\(m\);", "F2 s14_decide guard")
+e_gv = grab(MAIN_C, r"if \((m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try && !g_pro_cls_off)\) gv_load\(alloc_gv_dm\);", "F2 gv_load guard")
+f120_blk = grab(pl, r"(    if \(g_pro_cls\) \{.*?\n    \})", "F3 prodiag_log_frame120 g_pro_cls block")
+check("g_pro_cls_off = 2;" in MAIN_C and "if (g_pro_cls_off == 2) {" in sta and 'safe_refuse("PRO_TRY STRIKE IO");' in sta,
+      "E/F3b: strike write failure sets g_pro_cls_off=2 and refuses in safe_try_activate")
+check("if (g_pro_cls_off) {\n                    g_safe = 1;" in MAIN_C and "g_vq_on = 0;" in MAIN_C[MAIN_C.index("if (g_pro_cls_off) {"):MAIN_C.index("if (g_pro_cls_off) {") + 260],
+      "E/F2: g_pro_cls_off clears g_vq_on alongside g_safe=1")
+
+CE2 = r'''
+#include <stdio.h>
+#include <stdint.h>
+#define LOG_DIR "/data/bb_probe"
+struct { int shave_mode, reg_mode, fps_lock; } g_cfg;
+static int g_is_neo, g_canvas_mode, g_pro_cls_off, g_bench_enabled, g_pro_try, g_pro_cls;
+static int g_fmt_supported, g_inject_on, g_detected_60fps, g_fg_off, g_auto_route, g_res_ok, g_mbufs_ok;
+static volatile int g_pro_try_strike_armed, g_pro_try_active;
+static uint32_t g_bw, g_bh;
+static const char *g_title_id = "CUSA08519";
+static int g_clears = 0;
+static int fg_res_supported(uint32_t w, uint32_t h) { (void)w; (void)h; return g_res_ok; }
+static int mbufs_ready(uint32_t h) { (void)h; return g_mbufs_ok; }
+static void pro_try_strike_clear(void) { g_clears++; }
+#define STAGE(...) do { } while (0)
+static void run_f120_cls(uint32_t handle) {
+''' + f120_blk + r'''
+}
+int main(void) {
+    int bad = 0;
+    /* F2: Pro with g_pro_cls_off = 1 or 2 -> late_alloc=1, s14=0, gv_load=0 */
+    for (int off = 1; off <= 2; off++) {
+        int m = 8; g_is_neo = 1; g_canvas_mode = 0; g_bench_enabled = 0; g_pro_try = 0; g_pro_cls_off = off;
+        g_cfg.shave_mode = 0; g_cfg.reg_mode = 0;
+        int late_alloc = (@LATE@);
+        int do_s14 = (@S14@);
+        int do_gv = (@GV@);
+        if (!late_alloc || do_s14 || do_gv) { printf("FAIL F2 off=%d: late=%d s14=%d gv=%d\n", off, late_alloc, do_s14, do_gv); bad = 1; }
+    }
+    /* F2 base invariance: g_is_neo == 0 -> g_pro_cls_off == 0 -> identical to dc6c51c across all inputs */
+    g_is_neo = 0; g_pro_cls_off = 0;
+    int ms[2] = { 0, 8 };
+    for (int mi = 0; mi < 2; mi++) for (g_bench_enabled = 0; g_bench_enabled < 2; g_bench_enabled++)
+    for (g_canvas_mode = 0; g_canvas_mode < 2; g_canvas_mode++) for (g_pro_try = 0; g_pro_try < 2; g_pro_try++)
+    for (g_cfg.shave_mode = 0; g_cfg.shave_mode < 3; g_cfg.shave_mode++) for (g_cfg.reg_mode = 0; g_cfg.reg_mode < 3; g_cfg.reg_mode++) {
+        int m = ms[mi];
+        int l_new = !!(@LATE@), l_old = !!(g_canvas_mode || (!g_bench_enabled && (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2))));
+        int s_new = !!(@S14@),  s_old = !!(!g_canvas_mode);
+        int g_new = !!(@GV@),   g_old = !!(m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try);
+        if (l_new != l_old || s_new != s_old || g_new != g_old) { printf("FAIL F2 base invariance\n"); bad = 1; }
+    }
+    /* F3(a): unsupported format with mbufs_ready=1 (never ran safe_try_activate) -> strike removed, active=0 */
+    g_pro_cls = 1; g_pro_try_strike_armed = 1; g_pro_try_active = 1; g_clears = 0;
+    g_fmt_supported = 0; g_res_ok = 1; g_inject_on = 8; g_mbufs_ok = 1; g_detected_60fps = 0; g_fg_off = 0; g_cfg.fps_lock = 30; g_auto_route = 0;
+    run_f120_cls(0);
+    if (g_clears != 1 || g_pro_try_strike_armed != 0 || g_pro_try_active != 0) { printf("FAIL F3a fmt\n"); bad = 1; }
+    /* F3(a): unsupported resolution -> strike removed, active=0 */
+    g_pro_try_strike_armed = 1; g_pro_try_active = 1; g_clears = 0;
+    g_fmt_supported = 1; g_res_ok = 0;
+    run_f120_cls(0);
+    if (g_clears != 1 || g_pro_try_strike_armed != 0 || g_pro_try_active != 0) { printf("FAIL F3a res\n"); bad = 1; }
+    /* F3(a) negative: supported 30 fps -> strike STAYS armed */
+    g_pro_try_strike_armed = 1; g_pro_try_active = 1; g_clears = 0;
+    g_fmt_supported = 1; g_res_ok = 1; g_detected_60fps = 0;
+    run_f120_cls(0);
+    if (g_clears != 0 || g_pro_try_strike_armed != 1 || g_pro_try_active != 1) { printf("FAIL F3a 30fps\n"); bad = 1; }
+    /* F3(c): 60 fps + FG PATH CLASSIC (auto_route=0) + fps_lock=30 -> classic generates -> strike STAYS armed */
+    g_pro_try_strike_armed = 1; g_pro_try_active = 1; g_clears = 0;
+    g_detected_60fps = 1; g_fg_off = 0; g_cfg.fps_lock = 30; g_auto_route = 0;
+    run_f120_cls(0);
+    if (g_clears != 0 || g_pro_try_strike_armed != 1 || g_pro_try_active != 1) { printf("FAIL F3c classic+lock30\n"); bad = 1; }
+    /* F3(c): 60 fps + FG PATH AUTO (auto_route=1) + fps_lock=30 -> native 60 -> strike removed, watchdog stays on */
+    g_pro_try_strike_armed = 1; g_pro_try_active = 1; g_clears = 0;
+    g_auto_route = 1;
+    run_f120_cls(0);
+    if (g_clears != 1 || g_pro_try_strike_armed != 0 || g_pro_try_active != 1) { printf("FAIL F3c auto60\n"); bad = 1; }
+    /* F3(c): 60 fps + FG PATH CLASSIC (auto_route=0) + fps_lock=0 -> native 60 -> strike removed, watchdog stays on */
+    g_pro_try_strike_armed = 1; g_pro_try_active = 1; g_clears = 0;
+    g_auto_route = 0; g_cfg.fps_lock = 0;
+    run_f120_cls(0);
+    if (g_clears != 1 || g_pro_try_strike_armed != 0 || g_pro_try_active != 1) { printf("FAIL F3c classic+nolock\n"); bad = 1; }
+    printf(bad ? "E2: FAILED\n" : "E2: OK\n");
+    return bad;
+}
+'''
+CE2 = CE2.replace("@LATE@", e_late).replace("@S14@", e_s14).replace("@GV@", e_gv)
+outE2 = run_c("protry_e2", CE2)
+check("E2: OK" in outE2, "E/F2+F3: g_pro_cls_off late_alloc/gv_load/s14 + base invariance + pro_cls strike lifecycle")
+
+# F5a: compile real vcfg_update_health from launcher/src/update_client.c and verify pro_cls-<CUSA>.strike is detected
+UPD_C = (ROOT / "launcher" / "src" / "update_client.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+uh_helpers = UPD_C[UPD_C.index("static int upd_boot_version_is("):]
+CE3 = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+typedef struct { int started, bad, no_frame, fg_short; char first_bad[16]; } VcfgUpdHealth;
+static int g_has_cls_strike = 0;
+static const char *g_ver_file = "2.37-beta16\n";
+static unsigned char *upd_read_all(const char *p, size_t cap, size_t *out_n) {
+    (void)cap;
+    const char *s = strstr(p, "boot-") ? "version=2.37-beta16 [t:1 f:120]\n" : strstr(p, "vcfg_ver_") ? g_ver_file : NULL;
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    unsigned char *b = (unsigned char *)malloc(n + 1);
+    memcpy(b, s, n + 1);
+    if (out_n) *out_n = n;
+    return b;
+}
+static int upd_file_exists(const char *p) {
+    return g_has_cls_strike && strstr(p, "/pro_cls-CUSA08519.strike") != NULL;
+}
+''' + uh_helpers + r'''
+int main(void) {
+    int bad = 0;
+    const char *titles[1] = { "CUSA08519" };
+    VcfgUpdHealth h;
+    g_has_cls_strike = 0;
+    if (vcfg_update_health("/data/bb_probe", "2.37-beta16", titles, 1, &h) != 0 || h.bad != 0 || h.fg_short != 0) { printf("FAIL F5a clean\n"); bad = 1; }
+    g_has_cls_strike = 1;
+    if (vcfg_update_health("/data/bb_probe", "2.37-beta16", titles, 1, &h) != 1 || h.bad != 1 || h.fg_short != 1 || strcmp(h.first_bad, "CUSA08519") != 0) {
+        printf("FAIL F5a pro_cls strike: bad=%d short=%d first=%s\n", h.bad, h.fg_short, h.first_bad); bad = 1;
+    }
+    g_ver_file = "2.37-beta15\n";
+    if (vcfg_update_health("/data/bb_probe", "2.37-beta16", titles, 1, &h) != 0 || h.bad != 0) { printf("FAIL F5a old ver\n"); bad = 1; }
+    printf(bad ? "E3: FAILED\n" : "E3: OK\n");
+    return bad;
+}
+'''
+outE3 = run_c("protry_e3", CE3)
+check("E3: OK" in outE3, "E/F5a: vcfg_update_health detects pro_cls-<CUSA>.strike")
+
 if fails:
     print(f"test_protry: {len(fails)} FAILED")
     sys.exit(1)
