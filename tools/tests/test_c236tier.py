@@ -847,20 +847,20 @@ static void test_ownflow_tier(void)
     }
     ASSERT(cv_gov_tier == tier0 && cv_gov_n == CV_GOV_WIN);
     ASSERT(g_mvw_mov_us > 600u * 33367u);   /* moving frames counted */
-    /* gpu_busy_skips of a 2.36 frame: our cost, one tier cheaper = the own-flow CHEAP tier (never LITE) */
+    /* gpu_busy_skips of a 2.36 frame: NOCHEAP (owner decision 2026-12-01): 0 -> 1 (own-flow LITE), never tier 2 */
     log_clear();
     ASSERT(build_only(33367u) > 0u && cv_pend_c236);
     for (int i = 0; i < 6; i++) ASSERT(build_only(33367u) == 0u);
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && seen("4 gpu_busy_skips: tier 0 -> 2"));
+    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("4 gpu_busy_skips: tier 0 -> 1"));
     stamp_and_harvest(3000u, 6000u, 0.f);
-    ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u && cv_pend_c236 == 0u && cv_pend_order == cv_cheap_order);
+    ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u && cv_pend_c236 == 0u && cv_pend_order == cv_lite_order);
     {
         char want[64];
         snprintf(want, sizeof(want), "C236: seq %u: tier off: the budget governor", last_seq);
         ASSERT(seen(want));
     }
     printf("C236 own-flow title: tier on, own work, warm parity, entry clears, depth check, motion, governor sampled, "
-           "busy skips -> CHEAP: ok\n");
+           "busy skips -> LITE: ok\n");
 
     /* control: the tier off (override "0"): the own-flow ladder FULL -> LITE as before */
     g_cv_c236 = 0;
@@ -881,22 +881,23 @@ static void test_governor(void)
 {
     arm_ownflow();   /* the tier on: tier frames from here */
     ASSERT(g_cv_c236 == 2 && cv_pend_c236 && cv_gov_route_id == 0u);
-    ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_CHEAP && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_CHEAP);
-    ASSERT(cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_FULL && cv_gov_dearer(CV_GOV_LITE) == CV_GOV_FULL);
-    ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_CHEAP);   /* a 30 fps game: never off */
-    cv_gov_is60 = 1u; ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_CHEAP); cv_gov_is60 = 0u;
+    /* NOCHEAP (owner decision 2026-12-01): route 0 ladder is 0 (2.36) -> 1 (own-flow LITE) -> OFF, never tier 2 */
+    ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);
+    ASSERT(cv_gov_dearer(CV_GOV_LITE) == CV_GOV_FULL && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
+    ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_LITE);   /* a 30 fps game: stays on LITE (never CHEAP or OFF) */
+    cv_gov_is60 = 1u; ASSERT(cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_LITE); cv_gov_is60 = 0u;
     cv_gov_route_id = 1u;   /* game vectors: FULL -> LITE -> CHEAP as before */
     ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
     cv_gov_route_id = 0u;
     g_cv_c236 = 0;   /* the tier off: as before */
     ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
     g_cv_c236 = 2;
-    /* our cost: late with the tier, on time without it -> measured, then CHEAP judged by its own window */
+    /* our cost: late with the tier, on time without it -> measured, then LITE judged by its own window (never CHEAP) */
     uint32_t seen_t = 0u, own_lite = 0u, meas = 0u;
     log_clear();
-    for (int i = 0; i < 400 && !(cv_gov_tier == CV_GOV_CHEAP && !cv_gov_trial); i++) {
+    for (int i = 0; i < 400 && !(cv_gov_tier == CV_GOV_LITE && !cv_gov_trial); i++) {
         int off = cv_gov_tier == CV_GOV_OFF;
-        uint32_t dt = (cv_gov_tier < CV_GOV_CHEAP) ? 50050u : 33367u;   /* the tier costs the game its period */
+        uint32_t dt = (cv_gov_tier < CV_GOV_LITE) ? 50050u : 33367u;   /* the tier costs the game its period */
         if (off) meas = 1u;
         run_one(dt, 3000u, 1000u, 0.f);
         seen_t |= 1u << cv_gov_tier;
@@ -904,19 +905,19 @@ static void test_governor(void)
     }
     printf("  governor log:\n%s", logbuf);
     ASSERT(meas && seen("one window without FG to measure") && seen("measured tier 0"));
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && !(seen_t & (1u << CV_GOV_LITE)) && !own_lite && cv_gov_c236_dear == 1u);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && !(seen_t & (1u << CV_GOV_CHEAP)) && own_lite > 0u && cv_gov_c236_dear == 1u);
     for (int i = 0; i < 30; i++) {
-        ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u && cv_pend_c236 == 0u && cv_pend_order == cv_cheap_order);
-        ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+        ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u && cv_pend_c236 == 0u && cv_pend_order == cv_lite_order);
+        ASSERT(cv_gov_tier == CV_GOV_LITE);
     }
-    /* a probe up after 15 s on time: back to the tier (not LITE) */
+    /* a probe up after 15 s on time: back to the tier (1 -> 0, never CHEAP) */
     log_clear();
     for (int i = 0; i < 1200 && !cv_pend_c236; i++) {
-        run_one(33367u, cv_gov_tier < CV_GOV_CHEAP ? 3000u : 1500u, 6000u, 0.f);
-        ASSERT(cv_gov_tier != CV_GOV_LITE);
+        run_one(33367u, cv_gov_tier < CV_GOV_LITE ? 3000u : 2800u, 6000u, 0.f);
+        ASSERT(cv_gov_tier != CV_GOV_CHEAP);
     }
-    ASSERT(cv_pend_c236 && seen("probe tier 2 -> 0") && seen("tier on"));
-    printf("C236 governor: late on the tier -> measured -> our cost -> CHEAP (judged, never LITE), probe -> the tier: ok\n");
+    ASSERT(cv_pend_c236 && seen("probe tier 1 -> 0") && seen("tier on"));
+    printf("C236 governor: late on the tier -> measured -> our cost -> LITE (judged, never CHEAP), probe -> the tier: ok\n");
     /* the game's own load: late with and without -> the tier stays */
     arm_ownflow();
     log_clear();
@@ -1037,13 +1038,13 @@ static void test_route_reset(void)
     ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u && !cv_pend_c236);   /* built on CHEAP, sampled on route 0 */
     ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_FULL && seen("back to the 2.36 tier"));
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u && cv_pend_c236);
-    /* measured on the tier itself: CHEAP stays across a vector episode */
+    /* measured on the tier itself: NOCHEAP (owner decision 2026-12-01): tier 2 falls back to tier 1 (LITE), not 2 */
     cv_gov_route_id = 1u; cv_gov_tier = CV_GOV_CHEAP; cv_gov_c236_dear = 1u;
     ASSERT(run_one(33367u, 1500u, 6000u, 0.f) > 0u && !cv_pend_c236);
-    ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_CHEAP);
+    ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE);
     cv_gov_reset();
     ASSERT(cv_gov_c236_dear == 0u);
-    printf("C236 governor: CHEAP from the vector route -> the tier again on route 0; CHEAP measured on the tier stays: ok\n");
+    printf("C236 governor: CHEAP from the vector route -> the tier again on route 0; dear=1 falls back to LITE: ok\n");
 }
 
 static void test_vectors_and_switch(void)
@@ -1081,6 +1082,133 @@ static void test_vectors_and_switch(void)
     printf("C236 vector title: vector order kept, clean switches both ways: ok\n");
 }
 
+/* NOCHEAP (owner decision 2026-12-01) on the C236-armed route (CV_C236 == 1):
+   tier 0 = 2.36 passes, tier 1 = own-flow LITE (cv_lite_order, warm), OFF = tier 3; tier 2 (CHEAP) never runs. */
+static void test_nocheap_c236(void)
+{
+    /* (a) owner_1201_00207b L1391..1878 replay on C236-armed no-vector title -> 0 (C236) -> 1 (own-flow LITE) -> 0 */
+    arm_ownflow();
+    ASSERT(g_cv_c236 == 2 && cv_pend_c236 && cv_gov_route_id == 0u);
+    log_clear();
+    uint32_t seen_t = 0u, max_gen = 0u, lite_n = 0u, cheap_n = 0u, warm_t62 = 0u;
+    for (int i = 0; i < 200 && !cv_gov_meas; i++) {
+        run_one(35250u, 4400u, 10u, 0.f);
+        seen_t |= 1u << cv_gov_tier;
+    }
+    ASSERT(cv_gov_meas == 1u);
+    for (int i = 0; i < 100 && cv_gov_meas; i++) run_one(33113u, 0u, 10u, 0.f);
+    ASSERT(!cv_gov_meas && cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
+    for (int i = 0; i < 260 && !cv_gov_bound; i++) {
+        uint32_t dt = cv_gov_tier == CV_GOV_FULL ? 38300u : 35870u;
+        uint32_t g = cv_gov_tier == CV_GOV_FULL ? 4500u : (cv_gov_tier == CV_GOV_LITE ? 2800u : 1500u);
+        if (run_one(dt, g, 10u, 0.f) > 0u) {
+            if (!cv_pend_c236 && cv_pend_order == cv_lite_order) {
+                lite_n++;
+                const uint32_t *pg = (const uint32_t *)(cv_ctl + last_slot * CV_SLOT_BYTES);
+                if (lite_n == 1u && pg[60] == 0u && pg[61] == 0u && (pg[62] & 1u)) warm_t62 = 1u;
+            }
+            if (!cv_pend_c236 && cv_pend_order == cv_cheap_order) cheap_n++;
+        }
+        seen_t |= 1u << cv_gov_tier;
+        if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+    }
+    for (int i = 0; i < 700; i++) {
+        uint32_t g = cv_gov_tier == CV_GOV_FULL ? 3070u : (cv_gov_tier == CV_GOV_LITE ? 2800u : 1500u);
+        if (run_one(33650u, g, 10u, 0.f) > 0u) {
+            if (!cv_pend_c236 && cv_pend_order == cv_lite_order) lite_n++;
+            if (!cv_pend_c236 && cv_pend_order == cv_cheap_order) cheap_n++;
+        }
+        seen_t |= 1u << cv_gov_tier;
+        if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+    }
+    printf("C236 nocheap a (owner_1201_00207b): seen=0x%x max_gen=%u lite=%u cheap=%u warm_t62=%u end_tier=%u c236=%u\n",
+           seen_t, max_gen, lite_n, cheap_n, warm_t62, cv_gov_tier, cv_pend_c236);
+    ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u && warm_t62 == 1u);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u && seen("own-flow LITE") && seen("probe tier 1 -> 0"));
+
+    /* (b) GPU-busy burst on C236 title -> 0 -> 1 (own-flow LITE), never 2, never OFF, recovers 1 -> 0 (C236) */
+    arm_ownflow();
+    while (cv_samples != 0u) run_one(33367u, 3000u, 6000u, 0.f);
+    log_clear();
+    uint32_t off0 = cv_gov_busy_off_n;
+    seen_t = 0u; max_gen = 0u; lite_n = 0u; cheap_n = 0u;
+    ASSERT(build_only(33367u) > 0u && cv_pend_c236);
+    for (int k = 0; k < 4; k++) { ASSERT(build_only(33367u) == 0u); seen_t |= 1u << cv_gov_tier; }
+    stamp_and_harvest(3000u, 1000u, 0.f);
+    for (int k = 0; k < 40; k++) {
+        if (build_only(33367u) > 0u) {
+            if (!cv_pend_c236 && cv_pend_order == cv_lite_order) lite_n++;
+            if (!cv_pend_c236 && cv_pend_order == cv_cheap_order) cheap_n++;
+            if (k & 1) { ASSERT(build_only(33367u) == 0u); }
+            stamp_and_harvest(2800u, 1000u, 0.f);
+        }
+        seen_t |= 1u << cv_gov_tier;
+        if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+    }
+    for (int k = 0; k < 900; k++) {
+        run_one(33367u, 2800u, 6000u, 0.f);
+        seen_t |= 1u << cv_gov_tier;
+        if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+    }
+    printf("C236 nocheap b (busy burst): seen=0x%x max_gen=%u lite=%u cheap=%u end_tier=%u c236=%u offs=%u\n",
+           seen_t, max_gen, lite_n, cheap_n, cv_gov_tier, cv_pend_c236, cv_gov_busy_off_n - off0);
+    ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u);
+    ASSERT(cv_gov_busy_off_n == off0 && cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u &&
+           seen("4 gpu_busy_skips: tier 0 -> 1"));
+
+    /* (c) CUSA10249 steady 45/90 skips on C236 title -> 0 -> 1 -> OFF -> probe 3 -> 1 -> 2nd OFF (memo), never 2 */
+    arm_ownflow();
+    while (cv_samples != 0u) run_one(33367u, 3000u, 6000u, 0.f);
+    log_clear();
+    off0 = cv_gov_busy_off_n;
+    seen_t = 0u;
+    uint32_t probes = 0u, probe_to = 99u, built_in_win = 0u;
+    uint64_t ts = sim_now, t_off1 = 0ull, t_probe = 0ull, t_off2 = 0ull;
+    for (int k = 0; k < 40000 && cv_gov_busy_off_n - off0 < 2u; k++) {
+        uint32_t tp = cv_gov_tier;
+        if (cv_gov_tier == CV_GOV_OFF) {
+            run_one(33367u, 0u, 100u, 0.f);
+        } else {
+            uint32_t n = build_only(33367u);
+            if (n && built_in_win < 45u && cv_gov_tier != CV_GOV_OFF) {
+                (void)build_only(33367u);   /* busy skip: previous frame still pending */
+            }
+            if (cv_pending_seq) stamp_and_harvest(1000u, 100u, 0.f);
+            built_in_win = (built_in_win + 1u) % 90u;
+        }
+        seen_t |= 1u << cv_gov_tier;
+        if (tp == CV_GOV_OFF && cv_gov_tier != CV_GOV_OFF) {
+            probes++;
+            if (!t_probe) { t_probe = sim_now - ts; probe_to = cv_gov_tier; }
+        }
+        if (!t_off1 && cv_gov_busy_off_n - off0 == 1u) t_off1 = sim_now - ts;
+        if (!t_off2 && cv_gov_busy_off_n - off0 == 2u) t_off2 = sim_now - ts;
+    }
+    printf("C236 nocheap c (CUSA10249 45/90): OFF1 %.1f s, probe %.1f s (-> tier %u), OFF2 (memo) %.1f s, seen=0x%x\n",
+           t_off1 / 1e6, t_probe / 1e6, probe_to, t_off2 / 1e6, seen_t);
+    ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && t_off1 && probes >= 1u && probe_to == CV_GOV_LITE && t_off2 &&
+           cv_gov_busy_off_n - off0 == 2u);
+
+    /* (d) Vector title with C236 built in still reaches tier 2; losing vectors drops tier 2 cleanly (0 warm CHEAP) */
+    arm_std_mv();
+    for (int i = 0; i < 600 && cv_gov_tier != CV_GOV_CHEAP; i++) {
+        uint32_t dt = cv_gov_tier == CV_GOV_OFF ? 33367u : (cv_gov_tier < CV_GOV_CHEAP ? 42000u : 33367u);
+        run_one(dt, 4000u, 10u, 0.f);
+    }
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_route_id == 1u);
+    cv_gov_c236_dear = 1u;   /* even if 2.36 tier was previously marked dear, losing vectors falls back to tier 1, not 2 */
+    V.ok = 0;
+    cheap_n = 0u;
+    for (int i = 0; i < 6; i++) {
+        ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
+        if (!cv_pend_c236 && cv_pend_order == cv_cheap_order) cheap_n++;
+    }
+    printf("C236 nocheap d (vector tier 2 -> vectors lost, dear=1): tier=%u route=%u cheap=%u\n",
+           cv_gov_tier, cv_gov_route_id, cheap_n);
+    ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE && cheap_n == 0u && cv_pend_order == cv_lite_order);
+    cv_gov_reset();
+}
+
 #endif
 
 int main(int argc, char **argv)
@@ -1108,6 +1236,7 @@ int main(int argc, char **argv)
     test_egomo();
     test_route_reset();
     test_vectors_and_switch();
+    test_nocheap_c236();
     printf("test_c236tier: all checks passed\n");
 #endif
     return 0;

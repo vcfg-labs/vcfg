@@ -724,33 +724,39 @@ static uint32_t cv_gov_down(uint32_t next, uint64_t now)
     return prev;
 }
 static uint32_t cv_gov_route_id;
-/* C236T2: the tiers of the frames without game vectors (route 0) when the 2.36 tier can run: the 2.36 passes on the
-   top tier (FULL; LITE counts as it), then the own-flow CHEAP tier, then off where off is a tier. LITE and FULL of the
-   own flow never run there: the 2.36 passes cost less than both (console 2.5-3.9 ms against FULL 4.9 ms) and look
-   better to the owner; CHEAP is the cheapest generation there is. Route 1 (game vectors, pc-lite, c2) keeps FULL, LITE,
-   CHEAP. */
+/* NOCHEAP (owner decision 2026-12-01): frames without confirmed game vectors (route 0; confirmed game vectors,
+   confirmed cam_mv / egomo bound to the game-vector slot, pc-lite and c2 are route 1) use only tier 0 and tier 1
+   (ladder 0 -> 1 -> OFF); tier 2 (own-flow CHEAP) stays off on route 0 and unchanged on route 1. */
+static int cv_gov_no_vec(void)
+{
+    return cv_gov_route_id == 0u;
+}
+/* C236T2 / NOCHEAP: on frames without confirmed game vectors (route 0) when the 2.36 tier can run, tier 0 (FULL) runs
+   the 2.36 passes, tier 1 (LITE) runs own-flow LITE (cv_lite_order), then OFF where OFF is a tier (60 fps / busy).
+   Route 1 (confirmed game vectors, cam_mv / egomo, pc-lite, c2) keeps FULL, LITE, CHEAP unchanged. */
 static int cv_gov_c236_route(void)
 {
 #if CV_C236
-    return cv_gov_route_id == 0u && cv_c236_frame_ok();
+    return cv_gov_no_vec() && cv_c236_frame_ok();
 #else
     return 0;
 #endif
 }
-/* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, and off
-   is a tier only where the late-frame rule may switch generation off (a 60 fps game, pc-lite) */
+/* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, route 0
+   (no confirmed game vectors) has 0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite */
 static uint32_t cv_gov_cheaper(uint32_t t)
 {
-    uint32_t cheap = g_cv_lite >= 3 ? CV_GOV_FULL : CV_GOV_CHEAP;
-    if (t < cheap) return cv_gov_c236_route() ? (uint32_t)CV_GOV_CHEAP : t + 1u;
+    uint32_t cheap = g_cv_lite >= 3 ? CV_GOV_FULL : cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP;
+    if (t < cheap) return t + 1u;
     if (t >= CV_GOV_OFF) return t;
-    return (cv_gov_is60 || g_cv_lite >= 3) ? (uint32_t)CV_GOV_OFF : t;
+    return (cv_gov_is60 || g_cv_lite >= 3) ? (uint32_t)CV_GOV_OFF : cheap;
 }
 /* the next dearer tier (a probe up): the inverse of cv_gov_cheaper */
 static uint32_t cv_gov_dearer(uint32_t t)
 {
     if (t == CV_GOV_OFF && g_cv_lite >= 3) return CV_GOV_FULL;
-    if (t == CV_GOV_CHEAP && cv_gov_c236_route()) return CV_GOV_FULL;
+    if (t == CV_GOV_OFF && cv_gov_no_vec()) return CV_GOV_LITE;
+    if (t == CV_GOV_CHEAP && cv_gov_no_vec()) return CV_GOV_LITE;
     return t > CV_GOV_FULL ? t - 1u : t;
 }
 /* the motion source of the finished frame: 0 the own flow, 1 anything else (game vectors, pc-lite, c2). A trial or a
@@ -765,21 +771,27 @@ static void cv_gov_route(uint32_t r)
         if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
         cv_gov_trial = cv_gov_probing = 0u; cv_gov_clear_win();
     }
-    /* C236T2: frames without vectors again on a CHEAP that only the vector route measured: the 2.36 tier runs (the
-       own-flow CHEAP only where the 2.36 tier itself was measured too dear) */
-    if (r == 0u && cv_gov_tier == CV_GOV_CHEAP && !cv_gov_c236_dear && cv_gov_c236_route()) {
+    /* C236T2 / NOCHEAP: frames without confirmed vectors never stay on CHEAP (tier 2): back to the 2.36 tier if a
+       vector-route step was never measured on the 2.36 tier, else tier 1 (LITE). */
+    if (cv_gov_no_vec() && (cv_gov_tier == CV_GOV_LITE || cv_gov_tier == CV_GOV_CHEAP) &&
+        !cv_gov_c236_dear && cv_gov_c236_route()) {
+        uint32_t prev = cv_gov_tier;
         cv_gov_tier = CV_GOV_FULL;
         cv_gov_bound = 0u; cv_gov_clear_win(); cv_gov_busy_clear();
-        lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier 2 was decided on the vector route, "
-           "never measured on the 2.36 tier)\n");
+        lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier %u was decided on the vector route, "
+           "never measured on the 2.36 tier)\n", prev);
+    } else if (cv_gov_no_vec() && cv_gov_tier == CV_GOV_CHEAP) {
+        cv_gov_tier = CV_GOV_LITE;
+        cv_gov_bound = 0u; cv_gov_clear_win(); cv_gov_busy_clear();
+        lg("CANVAS: budget governor: no game vectors: tier 2 -> 1 (CHEAP disabled without game vectors)\n");
     }
 }
-/* after any governor decision on route 0: did it step from the 2.36 tier to CHEAP (a verdict on the tier) */
+/* after any governor decision on route 0: did it step from the 2.36 tier to its cheaper tier (a verdict on the tier) */
 static void cv_gov_c236_track(uint32_t t0)
 {
     if (!cv_gov_c236_route()) return;
-    if (cv_gov_tier < CV_GOV_CHEAP) cv_gov_c236_dear = 0u;
-    else if (cv_gov_tier == CV_GOV_CHEAP && t0 != CV_GOV_CHEAP) cv_gov_c236_dear = 1u;
+    if (cv_gov_tier == CV_GOV_FULL) cv_gov_c236_dear = 0u;
+    else if (cv_gov_tier == CV_GOV_LITE && t0 != CV_GOV_LITE) cv_gov_c236_dear = 1u;
 }
 /* test switch, live /data/bb_probe/govpin (any content; read by cv_gov_pin_io): the governor is held on tier 0 (FULL:
    the 2.36 tier on a title without game vectors) whatever the frame times say - to see the tier without its steps to
@@ -832,7 +844,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t p25 = 0u, med = cv_gov_med24(cv_gov_dt, &p25), gpu_med = cv_gov_med24(cv_gov_gpu, 0);
     uint32_t was60 = cv_gov_is60;
     if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
-    else if (cv_gov_tier >= CV_GOV_CHEAP && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
+    else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
     if (cv_gov_is60 != was60) {   /* the game's own rate changed: frames of the old rate do not count */
         /* a measurement, trial or probe across the change would compare periods of two different rates: it is
            cancelled, the tier it started from works again and the windows are collected anew (review) */
@@ -3154,9 +3166,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         }
     }
 #endif
+#if CV_MV_FG
+    if (cv_mv_prev && (!mvmode || shadow) && g_cv_lite < 3
+#if CV_C2
+        && !c2mode
+#endif
+        )
+        cv_gov_route(0u);
+#endif
 #if CV_C236
     /* the 2.36 tier: a frame without game vectors (no target, no cam_mv / egomo frame, no shadow check), no c2, and the
-       budget governor on its top tier (cv_gov_cheaper: below it the own-flow CHEAP tier) */
+       budget governor on its top tier (tier 0; tier 1 = own-flow LITE) */
     int c236 = 0, c236_cold = 0, c236_rep = 0, c236_fresh = 0, c236_exc = 0, c236_ladder = 0, c236_shx = 0;
     uint32_t c236_zd = 0u;
     uint32_t c236_par = 0u;
@@ -3169,7 +3189,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         c2 = (uint32_t)c2mode;
 #endif
         int ok = cv_c236_frame_ok();
-        c236_ladder = ok && cv_gov_tier < CV_GOV_CHEAP;
+        c236_ladder = ok && cv_gov_tier == CV_GOV_FULL;
         c236 = !vec && !c2 && c236_ladder;
         c236_shx = vec == 2u && !c2 && c236_ladder;   /* a shadow check on the tier's ladder */
         int cont = (cv_c236_prev || cv_c236_keep) && cv_c236_pseq + 1u == seq;   /* seq - 1 wrote the 2.36 pyramid */
@@ -3196,7 +3216,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
             lg("C236: seq %u: tier off: %s\n", seq,
                vec == 1u ? "game vectors (one real B: the net starts cold)" :
                vec == 2u ? "unconfirmed game vectors / egomo for longer than an excursion (warm, A = the history)" :
-               c2 ? "c2_nonvec (one real B)" : "the budget governor's cheaper tier: own-flow CHEAP (warm, A = the history)");
+               c2 ? "c2_nonvec (one real B)" :
+               cv_gov_tier == CV_GOV_LITE ? "the budget governor's cheaper tier: own-flow LITE (warm, A = the history)" :
+                                            "the budget governor's cheaper tier: own-flow CHEAP (warm, A = the history)");
         }
         if (c236_exc) cv_c236_exc_n++;
         if (!c236 && cv_c236_prev) {
