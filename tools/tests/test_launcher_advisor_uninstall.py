@@ -1833,7 +1833,7 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         g_exp = sb.select_game("CUSA91234", experimental=True)
         assert g_exp.s.fg == 1, "Experimental games must default to fg=1 in open beta"
         h.lib.harness_do_install(ctypes.byref(sb.app))
-        assert (sb.cfgdir / "egomo").read_text(encoding="utf-8").strip() == "*", "bb_probe/egomo must be synced with '*'"
+        assert (sb.cfgdir / "egomo").read_text(encoding="utf-8").strip() == "0", "bb_probe/egomo must be synced with '0' (owner 2026-12-01: camera ego-motion vectors off by default)"
         ini_on = (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
         assert "[default]" not in ini_on, f"[default] must never be written by VCFG:\n{ini_on}"
         assert ini_on.count("[CUSA91234]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n") == 1, ini_on
