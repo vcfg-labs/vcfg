@@ -291,11 +291,14 @@ int main(int argc, char **argv)
     g_gpu = gpu; g_work = work; g_pre_work = work;
     tail[0] = PKT3(0x10, 63, 0);
 
-    /* Optional CLI replay mode: governor_bin --stdin -> reads FTRACE rows from stdin */
-    if (argc == 2) {
+    /* Optional CLI replay mode: governor_bin --stdin [--novec] -> reads FTRACE rows from stdin */
+    if (argc >= 2 && strcmp(argv[1], "--stdin") == 0) {
         extern int scanf(const char *, ...);
-        arm_std_mv();
+        int novec = argc >= 3 && strcmp(argv[2], "--novec") == 0;
+        if (novec) arm_ownflow();
+        else arm_std_mv();
         cv_gov_reset();
+        cv_gov_route_id = novec ? 0u : 1u;
         unsigned t_ms = 0, dt = 0, gpu_u = 0, slk_u = 0, copy = 0;
         uint32_t prev_tier = cv_gov_tier, prev_bound = cv_gov_bound;
         while (scanf("%u %u %u %u %u", &t_ms, &dt, &gpu_u, &slk_u, &copy) == 5) {
@@ -546,7 +549,8 @@ int main(int argc, char **argv)
         cv_gov_route(cv_gov_route_id);
         ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_LITE);
         cv_gov_route(cv_gov_route_id ^ 1u);
-        ASSERT(!cv_gov_probing && cv_gov_tier == CV_GOV_CHEAP);
+        /* NOCHEAP (owner decision 2026-12-01): route 0 cannot hold tier 2 (CHEAP); falls back to tier 1 (LITE) */
+        ASSERT(!cv_gov_probing && cv_gov_tier == CV_GOV_LITE);
         cv_gov_route(cv_gov_route_id ^ 1u);
         cv_gov_tier = CV_GOV_LITE; cv_gov_trial = 2u; cv_gov_trial_from = CV_GOV_FULL;
         cv_gov_route(cv_gov_route_id ^ 1u);
@@ -1060,7 +1064,8 @@ int main(int argc, char **argv)
             uint32_t cur_slk = cur_gpu > 1800u ? 10u : 2200u, off = cv_gov_tier == CV_GOV_OFF;
             ASSERT(run_one(cur_dt, cur_gpu, cur_slk, 0.f) > 0u || off);
         }
-        ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_pend_order == cv_cheap_order && cv_copies == copies0);
+        /* NOCHEAP (owner decision 2026-12-01): route 0 (no game vectors) caps at tier 1 (LITE), never tier 2 (CHEAP) */
+        ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 2u && cv_pend_order == cv_lite_order && cv_copies == copies0);
     }
     /* 11c. Shadow game-vector checking (CUSA13323 pre-confirmation): steps 0 -> 1 -> 2 on cv_sh_*_order while checking V */
     canvas_forget_pool();
@@ -1104,6 +1109,126 @@ int main(int argc, char **argv)
     canvas_forget_pool();
     for (int i = 0; i < 4; i++) ASSERT(run_one(33367u, 4500u, 6000u, 0.f) > 0u && cv_pend_order == cv_pc_order);
     g_cv_lite = 0; g_pre_work_sz = CV_POOL_BYTES;
+
+    /* NOCHEAP (owner decision 2026-12-01): on a title without confirmed game vectors (route 0), the budget governor
+       uses only tier 0 and tier 1 (ladder 0 -> 1 -> OFF); tier 2 (CHEAP) is never selected.
+       (a) Replay of owner_1201_00207b L1391..1878 on route 0 -> never tier 2, at most tier 1, probes 1 -> 0.
+       (b) GPU-busy burst on route 0 -> 0 -> 1, never 2, never OFF, probes back 1 -> 0.
+       (c) Steady busy (CUSA10249 45/90 skips) on route 0 -> 0 -> 1 -> OFF -> probe 3 -> 1 -> 2nd OFF (memo), never 2.
+       (d) Vector title (route 1) still reaches tier 2 unchanged; losing vectors falls back 2 -> 1 (0 warm CHEAP). */
+    {
+        /* (a) owner_1201_00207b L1391..1878 segment replay on route 0 */
+        canvas_forget_pool();
+        arm_ownflow();
+        log_clear();
+        uint32_t seen_t = 0u, max_gen = 0u, lite_n = 0u, cheap_n = 0u;
+        /* pre-L1391 (28.2 fps, 35.25 ms) -> L1391 measurement; L1391..1402 OFF (30.2 fps, 33.11 ms) */
+        for (int i = 0; i < 200 && !cv_gov_meas; i++) {
+            run_one(35250u, 4400u, 10u, 0.f);
+            seen_t |= 1u << cv_gov_tier;
+        }
+        ASSERT(cv_gov_meas == 1u);
+        for (int i = 0; i < 100 && cv_gov_meas; i++) run_one(33113u, 0u, 10u, 0.f);
+        ASSERT(!cv_gov_meas && cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
+        /* L1402..1498 settle (2 s) + fresh window (26.1 fps, 38.3 ms) -> step down; L1498..1513 trial (27.9 fps, 35.87 ms) */
+        for (int i = 0; i < 260 && !cv_gov_bound; i++) {
+            uint32_t dt = cv_gov_tier == CV_GOV_FULL ? 38300u : 35870u;
+            uint32_t g = cv_gov_tier == CV_GOV_FULL ? 4500u : (cv_gov_tier == CV_GOV_LITE ? 2800u : 1500u);
+            if (run_one(dt, g, 10u, 0.f) > 0u) {
+                if (cv_pend_order == cv_lite_order) lite_n++;
+                if (cv_pend_order == cv_cheap_order) cheap_n++;
+            }
+            seen_t |= 1u << cv_gov_tier;
+            if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+        }
+        /* L1513..1878 recovery (29.7 fps, 33.65 ms -> probe up after 15 s -> kept on tier 0) */
+        for (int i = 0; i < 700; i++) {
+            uint32_t g = cv_gov_tier == CV_GOV_FULL ? 3070u : (cv_gov_tier == CV_GOV_LITE ? 2800u : 1500u);
+            if (run_one(33650u, g, 10u, 0.f) > 0u) {
+                if (cv_pend_order == cv_lite_order) lite_n++;
+                if (cv_pend_order == cv_cheap_order) cheap_n++;
+            }
+            seen_t |= 1u << cv_gov_tier;
+            if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+        }
+        printf("nocheap a (owner_1201_00207b route 0): seen_mask=0x%x max_gen=%u lite=%u cheap=%u end_tier=%u\n",
+               seen_t, max_gen, lite_n, cheap_n, cv_gov_tier);
+        ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u);
+        ASSERT(cv_gov_tier == CV_GOV_FULL && seen("probe tier 1 -> 0"));
+
+        /* (b) GPU-busy burst on route 0 -> 0 -> 1, never 2, never OFF, probes back 1 -> 0 */
+        canvas_forget_pool();
+        arm_ownflow();
+        while (cv_samples != 0u) gb_frame(0, 33367u);
+        log_clear();
+        uint32_t off0 = cv_gov_busy_off_n;
+        seen_t = 0u; max_gen = 0u;
+        for (int k = 0; k < 2 * 135; k++) {
+            gb_frame(k & 1, 33367u);
+            seen_t |= 1u << cv_gov_tier;
+            if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+        }
+        for (int k = 0; k < 900; k++) {
+            gb_frame(0, 33367u);
+            seen_t |= 1u << cv_gov_tier;
+            if (cv_gov_tier < CV_GOV_OFF && cv_gov_tier > max_gen) max_gen = cv_gov_tier;
+        }
+        printf("nocheap b (busy burst route 0): seen_mask=0x%x max_gen=%u end_tier=%u busy_offs=%u\n",
+               seen_t, max_gen, cv_gov_tier, cv_gov_busy_off_n - off0);
+        ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && cv_gov_busy_off_n == off0 &&
+               cv_gov_tier == CV_GOV_FULL && seen("4 gpu_busy_skips: tier 0 -> 1"));
+
+        /* (c) Steady busy (CUSA10249 45/90 skips) on route 0 -> 0 -> 1 -> OFF -> probe 3 -> 1 -> 2nd OFF (memo) */
+        canvas_forget_pool();
+        arm_ownflow();
+        while (cv_samples != 0u) gb_frame(0, 33367u);
+        log_clear();
+        off0 = cv_gov_busy_off_n;
+        seen_t = 0u;
+        uint32_t probes = 0u, probe_to = 99u, built_in_win = 0u;
+        uint64_t ts = sim_now, t_off1 = 0ull, t_probe = 0ull, t_off2 = 0ull;
+        for (int k = 0; k < 40000 && cv_gov_busy_off_n - off0 < 2u; k++) {
+            uint32_t tp = cv_gov_tier;
+            if (cv_gov_tier == CV_GOV_OFF) {
+                gb_frame(0, 33367u);
+            } else {
+                gb_frame(0, 33367u);
+                if (built_in_win < 45u && cv_gov_tier != CV_GOV_OFF) gb_frame(1, 33367u);
+                built_in_win = (built_in_win + 1u) % 90u;
+            }
+            seen_t |= 1u << cv_gov_tier;
+            if (tp == CV_GOV_OFF && cv_gov_tier != CV_GOV_OFF) {
+                probes++;
+                if (!t_probe) { t_probe = sim_now - ts; probe_to = cv_gov_tier; }
+            }
+            if (!t_off1 && cv_gov_busy_off_n - off0 == 1u) t_off1 = sim_now - ts;
+            if (!t_off2 && cv_gov_busy_off_n - off0 == 2u) t_off2 = sim_now - ts;
+        }
+        printf("nocheap c (CUSA10249 45/90 route 0): OFF1 %.1f s, probe %.1f s (-> tier %u), OFF2 (memo) %.1f s, seen=0x%x\n",
+               t_off1 / 1e6, t_probe / 1e6, probe_to, t_off2 / 1e6, seen_t);
+        ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && t_off1 && probes >= 1u && probe_to == CV_GOV_LITE && t_off2 &&
+               cv_gov_busy_off_n - off0 == 2u);
+
+        /* (d) Vector title (route 1) still reaches tier 2; losing vectors falls back 2 -> 1 (0 warm CHEAP); back -> 2 */
+        canvas_forget_pool();
+        arm_std_mv();
+        gov_cost(42000u, 38000u, 33367u, 33367u);
+        gs_clear();
+        while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(gs_frames < 5u * GOV_LONG_F); run_cost(); }
+        ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_route_id == 1u);
+        V.ok = 0;   /* vectors lost mid-session while on tier 2 */
+        cheap_n = 0u;
+        for (int i = 0; i < 6; i++) {
+            ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
+            if (cv_pend_order == cv_cheap_order) cheap_n++;
+        }
+        printf("nocheap d (vector tier 2 -> vectors lost): tier=%u route=%u cheap_frames=%u\n",
+               cv_gov_tier, cv_gov_route_id, cheap_n);
+        ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE && cheap_n == 0u && cv_pend_order == cv_lite_order);
+        V.ok = 1;   /* vectors confirmed again -> full 0/1/2 ladder restored */
+        for (int i = 0; i < 6; i++) run_one(33367u, 5300u, 6000u, 0.f);
+        ASSERT(cv_gov_route_id == 1u && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_CHEAP);
+    }
 
     printf("C governor unit, own-flow tiers (FULL/LITE/CHEAP), warm transitions & F1/F2 checks passed (F1: measurement "
            "after %.2f s, LITE after %.2f s)\n", (double)meas_us / 1e6, (double)down_us / 1e6);
@@ -1240,6 +1365,38 @@ def main() -> None:
             w = [b for a, b in smp2 if a <= int(line.split()[1])][-96:]
             assert sum(w) / 96.0 >= 33366 + 33366 // 24, f"Measurement without a felt window in F2: {line}"
         print(f"F2 CUSA08519 FTRACE replay: 0 steps to LITE/CHEAP across 117.6..140.0s & 145.3..147.5s")
+
+    nc_log = SCAN_DIR / "owner_1201_00207b/probe.log"
+    if nc_log.exists():
+        # NOCHEAP (a): verbatim FTRACE replay of owner_1201_00207b L1353..1878 (incl. 48 OFF frames @ 30.2 fps at L1391..1402)
+        nc_lines = nc_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        nc_rows: list[tuple[int, int, int, int, int]] = []
+        t_ms = 100000
+        for idx in range(1352, 1879):
+            ln = nc_lines[idx]
+            if idx == 1391:
+                for _ in range(48):
+                    t_ms += 33
+                    nc_rows.append((t_ms, 33113, 0, 10, 0))
+            m = re.match(r"^FTRACE\s+(\d+)\s+\|(.*)$", ln)
+            if not m:
+                continue
+            for r in m.group(2).strip().split(";"):
+                p = r.strip().split(",")
+                if len(p) == 6:
+                    dh = int(p[0])
+                    if 4000 <= dh <= 100000:
+                        t_ms += max(1, dh // 1000)
+                        nc_rows.append((t_ms, dh, 4400, 10, 0))
+        payload_nc = "\n".join(f"{a} {b} {c} {d} {e}" for a, b, c, d, e in nc_rows) + "\n"
+        ev_nc = run_lli(bc, ["--stdin", "--novec"], inp=payload_nc).splitlines()
+        tiers_hit = set()
+        for line in ev_nc:
+            ta, tb = (int(x) for x in re.search(r"tier=(\d)->(\d)", line).groups())
+            tiers_hit.update((ta, tb))
+        assert 2 not in tiers_hit, f"NOCHEAP violation in owner_1201_00207b replay: {ev_nc}"
+        assert 1 in tiers_hit, f"Expected tier 1 in owner_1201_00207b replay: {ev_nc}"
+        print(f"owner_1201_00207b L1391..1878 verbatim FTRACE replay (route 0): {len(ev_nc)} events, tiers={sorted(tiers_hit)} (never 2)")
 
     print("test_gpu_governor: all checks passed")
 
