@@ -612,13 +612,15 @@ int main(int argc, char **argv)
     }
 
     /* 10. review 4: the game late on its own (36 ms) and generation adds 9 ms (45 ms) on every tier: our cost by the
-       mean, down to the cheapest tier, which stays (a 30 fps title is never switched off) */
+       mean; a 30 fps title is never switched off. GOVTRIAL (owner 2026-12-01: the cheap picture is not worth it when
+       it buys nothing): the trial of the cheaper tier is no faster, so the tier it came from is restored (was: the
+       cheapest tier stays) */
     canvas_forget_pool();
     arm_std_mv();
     gov_cost(45000u, 45000u, 45000u, 36000u);
     gs_clear();
-    { int k = 0; while (cv_gov_bound != 2u) { ASSERT(++k <= 4 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && gs_meas == 1u && seen("staying on the cheapest tier"));
+    { int k = 0; while (!seen("no faster than tier")) { ASSERT(++k <= 4 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && gs_meas == 1u && !seen("staying on the cheapest tier"));
 
     /* 11. review: the game's own rate changes while the window without generation is collected (a 60 fps scene):
        the measurement is cancelled and the tier it started from works again */
