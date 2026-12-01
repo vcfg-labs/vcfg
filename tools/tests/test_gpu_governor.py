@@ -504,6 +504,113 @@ int main(int argc, char **argv)
     run_cost_for(120000000ull);
     ASSERT(cv_gov_tier == CV_GOV_FULL && gs_meas >= 1u && gs_meas <= 2u && !(gs_seen & 6u));
 
+    /* GOVTRIAL (console 2026-12-01 CUSA00207 owner_1201_00207b probe.log L1391..1878):
+       L1391: 28.2 fps (35461 us) for 96 f -> L1402: OFF 48 f at 30.2 fps (33113 us) -> L1403..1498: fresh tier 0 at
+       26.2 fps (38168 us) -> step to CHEAP -> L1498..1513: trial of tier 2 at 27.8 fps (35971 us, harm 2835 vs 2307:
+       no faster than tier 0) -> L1513..1833: ~563 f recovery at 29.9 fps (33445 us) -> L1833..1878: 96 f at 29.5 fps
+       (33898 us).
+       (a) 1-step-to-CHEAP ladder (tier 1 -> 2, matching route 0's 2.36 ladder 0 -> 2): CHEAP is left right after the
+           48-frame trial (total frames on tier 2 <= one trial window, never stuck for 20 s).
+       (b) 3-tier ladder (0 -> 1 -> 2, like owner_1201_00207 L1706..1850) + anti-loop: reverts 2 -> 0 right after the
+           trial, then stays late at 27.8 fps for 50 s with 0 re-trials (meas_backoff pause >= 60 s).
+       (c) Counter-case 1 (fits, like owner_1201_00207 L844..1016): trial of tier 2 at 29.8 fps (33557 us, harm < felt)
+           stays on tier 2.
+       (d) Counter-case 2 (helped, still ours): FULL 45 / LITE 42 / CHEAP 39 / OFF 36 ms -> CHEAP is 3 ms faster than
+           LITE, still 3 ms over OFF -> stays on tier 2 ("staying on the cheapest tier"). */
+    {
+        int gt_ok = 1;
+        /* (a) 00207b L1391..1878 replay on 1-step-to-CHEAP ladder (1 -> 2) */
+        canvas_forget_pool();
+        arm_ownflow();
+        (void)cv_gov_down(CV_GOV_LITE, sim_now);
+        log_clear();
+        uint32_t f_tier[4] = { 0u, 0u, 0u, 0u };
+        uint32_t tier_after_trial = 99u;
+        int saw_cheap = 0;
+        /* L1391: 28.2 fps until OFF measurement starts */
+        for (int k = 0; k < 200 && !cv_gov_meas; k++) {
+            uint32_t t = cv_gov_tier; f_tier[t]++;
+            run_one(35461u, 4403u, 10u, 0.f);
+        }
+        ASSERT(cv_gov_meas == 1u);
+        /* L1402: 48 frames without FG at 30.2 fps */
+        for (int k = 0; k < 100 && cv_gov_meas; k++) {
+            uint32_t t = cv_gov_tier; f_tier[t]++;
+            run_one(33113u, 0u, 10u, 0.f);
+        }
+        ASSERT(!cv_gov_meas && cv_gov_trial == 3u && cv_gov_tier == CV_GOV_LITE);
+        /* L1403..1498: settle (2 s) + 48 fresh frames at 26.2 fps -> steps to CHEAP */
+        for (int k = 0; k < 300 && cv_gov_tier != CV_GOV_CHEAP; k++) {
+            uint32_t t = cv_gov_tier; f_tier[t]++;
+            run_one(38168u, 4403u, 10u, 0.f);
+        }
+        ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_trial == 2u);
+        saw_cheap = 1;
+        /* L1498..1513: 48-frame trial on CHEAP at 27.8 fps */
+        for (int k = 0; k < 200 && cv_gov_trial == 2u; k++) {
+            uint32_t t = cv_gov_tier; f_tier[t]++;
+            run_one(35971u, 3215u, 10u, 0.f);
+        }
+        tier_after_trial = cv_gov_tier;
+        /* L1513..1833: 563 frames recovery at 29.9 fps, then L1833..1878: 96 frames at 29.5 fps */
+        for (int k = 0; k < 563; k++) {
+            uint32_t t = cv_gov_tier; f_tier[t]++;
+            run_one(33445u, t == CV_GOV_CHEAP ? 2567u : 3425u, 10u, 0.f);
+        }
+        for (int k = 0; k < 96; k++) {
+            uint32_t t = cv_gov_tier; f_tier[t]++;
+            run_one(33898u, 3071u, 10u, 0.f);
+        }
+        printf("govtrial a (00207b L1391-1878): frames by tier [t0=%u t1=%u t2=%u off=%u], after-trial tier=%u, end tier=%u\n",
+               f_tier[0], f_tier[1], f_tier[2], f_tier[3], tier_after_trial, cv_gov_tier);
+        if (!(saw_cheap && tier_after_trial == CV_GOV_LITE && f_tier[CV_GOV_CHEAP] <= GOV_LONG_F &&
+              f_tier[CV_GOV_CHEAP] == GOV_OFF_F && cv_gov_tier <= CV_GOV_LITE))
+            gt_ok = 0;
+
+        /* (b) 3-tier ladder (0 -> 1 -> 2) with 00207b numbers + 50 s continued lateness (no re-trial loop) */
+        canvas_forget_pool();
+        arm_ownflow();
+        log_clear();
+        uint32_t f3[4] = { 0u, 0u, 0u, 0u };
+        for (int k = 0; k < 200 && !cv_gov_meas; k++) { f3[cv_gov_tier]++; run_one(35461u, 4403u, 10u, 0.f); }
+        for (int k = 0; k < 100 && cv_gov_meas; k++) { f3[cv_gov_tier]++; run_one(33113u, 0u, 10u, 0.f); }
+        for (int k = 0; k < 300 && cv_gov_trial == 3u; k++) { f3[cv_gov_tier]++; run_one(38168u, 4403u, 10u, 0.f); }
+        for (int k = 0; k < 300 && cv_gov_trial == 2u; k++) { f3[cv_gov_tier]++; run_one(35971u, 2800u, 10u, 0.f); }
+        uint32_t tier_after_b = cv_gov_tier, cheap_after_b = f3[CV_GOV_CHEAP];
+        uint64_t t_hold = sim_now;
+        while (sim_now - t_hold < 50000000ull) { f3[cv_gov_tier]++; run_one(35971u, 4403u, 10u, 0.f); }
+        printf("govtrial b (3-tier + 50s hold): frames [t0=%u t1=%u t2=%u off=%u], after-trial=%u, cheap_trial=%u, end=%u\n",
+               f3[0], f3[1], f3[2], f3[3], tier_after_b, cheap_after_b, cv_gov_tier);
+        if (!(tier_after_b == CV_GOV_FULL && cheap_after_b == GOV_OFF_F && f3[CV_GOV_CHEAP] == cheap_after_b &&
+              cv_gov_tier == CV_GOV_FULL))
+            gt_ok = 0;
+
+        /* (c) Counter-case 1 (00207 L844..1016): trial of CHEAP fits at 29.8 fps -> stays on tier 2 */
+        canvas_forget_pool();
+        arm_ownflow();
+        (void)cv_gov_down(CV_GOV_LITE, sim_now);
+        log_clear();
+        for (int k = 0; k < 200 && !cv_gov_meas; k++) run_one(35461u, 4403u, 10u, 0.f);
+        for (int k = 0; k < 100 && cv_gov_meas; k++) run_one(33113u, 0u, 10u, 0.f);
+        for (int k = 0; k < 300 && cv_gov_tier != CV_GOV_CHEAP; k++) run_one(38168u, 4403u, 10u, 0.f);
+        for (int k = 0; k < 200 && cv_gov_trial == 2u; k++) run_one(33557u, 2837u, 10u, 0.f);
+        printf("govtrial c (counter-case fits 29.8 fps): tier=%u bound=%u\n", cv_gov_tier, cv_gov_bound);
+        if (!(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 0u && seen("fits, tier 2"))) gt_ok = 0;
+
+        /* (d) Counter-case 2 (helped vs origin, still ours vs OFF): 45 / 42 / 39 / 36 ms -> stays on tier 2 */
+        canvas_forget_pool();
+        arm_std_mv();
+        log_clear();
+        gov_cost(45000u, 42000u, 39000u, 36000u);
+        gs_clear();
+        { int k = 0; while (cv_gov_bound != 2u && k < 5 * GOV_LONG_F + GOV_SET_F) { k++; run_cost(); } }
+        printf("govtrial d (counter-case 45/42/39/36 ms): tier=%u bound=%u meas=%llu\n", cv_gov_tier, cv_gov_bound, gs_meas);
+        if (!(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && gs_meas == 1u && seen("staying on the cheapest tier")))
+            gt_ok = 0;
+
+        ASSERT(gt_ok);
+    }
+
     /* 10. review 4: the game late on its own (36 ms) and generation adds 9 ms (45 ms) on every tier: our cost by the
        mean, down to the cheapest tier, which stays (a 30 fps title is never switched off) */
     canvas_forget_pool();
