@@ -1124,7 +1124,8 @@ static void test_nocheap_c236(void)
     printf("C236 nocheap a (owner_1201_00207b): seen=0x%x max_gen=%u lite=%u cheap=%u warm_t62=%u end_tier=%u c236=%u\n",
            seen_t, max_gen, lite_n, cheap_n, warm_t62, cv_gov_tier, cv_pend_c236);
     ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u && warm_t62 == 1u);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u && seen("own-flow LITE") && seen("probe tier 1 -> 0"));
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u && seen("own-flow LITE") &&
+           (seen("probe tier 1 -> 0") || seen("no faster than tier 0")));   /* GOVTRIAL: a trial that buys nothing goes back at once */
 
     /* (b) GPU-busy burst on C236 title -> 0 -> 1 (own-flow LITE), never 2, never OFF, recovers 1 -> 0 (C236) */
     arm_ownflow();

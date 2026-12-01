@@ -524,7 +524,7 @@ int main(int argc, char **argv)
         int gt_ok = 1;
         /* (a) 00207b L1391..1878 replay on 1-step-to-CHEAP ladder (1 -> 2) */
         canvas_forget_pool();
-        arm_ownflow();
+        arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
         (void)cv_gov_down(CV_GOV_LITE, sim_now);
         log_clear();
         uint32_t f_tier[4] = { 0u, 0u, 0u, 0u };
@@ -572,7 +572,7 @@ int main(int argc, char **argv)
 
         /* (b) 3-tier ladder (0 -> 1 -> 2) with 00207b numbers + 50 s continued lateness (no re-trial loop) */
         canvas_forget_pool();
-        arm_ownflow();
+        arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
         log_clear();
         uint32_t f3[4] = { 0u, 0u, 0u, 0u };
         for (int k = 0; k < 200 && !cv_gov_meas; k++) { f3[cv_gov_tier]++; run_one(35461u, 4403u, 10u, 0.f); }
@@ -590,7 +590,7 @@ int main(int argc, char **argv)
 
         /* (c) Counter-case 1 (00207 L844..1016): trial of CHEAP fits at 29.8 fps -> stays on tier 2 */
         canvas_forget_pool();
-        arm_ownflow();
+        arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
         (void)cv_gov_down(CV_GOV_LITE, sim_now);
         log_clear();
         for (int k = 0; k < 200 && !cv_gov_meas; k++) run_one(35461u, 4403u, 10u, 0.f);
@@ -1174,7 +1174,8 @@ int main(int argc, char **argv)
             ASSERT(run_one(cur_dt, cur_gpu, cur_slk, 0.f) > 0u || off);
         }
         /* NOCHEAP (owner decision 2026-12-01): route 0 (no game vectors) caps at tier 1 (LITE), never tier 2 (CHEAP) */
-        ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 2u && cv_pend_order == cv_lite_order && cv_copies == copies0);
+        /* + GOVTRIAL: LITE is no faster than tier 0 here (36.1 ms on both), so the trial goes back to tier 0 */
+        ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && seen("no faster than tier 0") && cv_copies == copies0);
     }
     /* 11c. Shadow game-vector checking (CUSA13323 pre-confirmation): steps 0 -> 1 -> 2 on cv_sh_*_order while checking V */
     canvas_forget_pool();
@@ -1263,7 +1264,7 @@ int main(int argc, char **argv)
         printf("nocheap a (owner_1201_00207b route 0): seen_mask=0x%x max_gen=%u lite=%u cheap=%u end_tier=%u\n",
                seen_t, max_gen, lite_n, cheap_n, cv_gov_tier);
         ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u);
-        ASSERT(cv_gov_tier == CV_GOV_FULL && seen("probe tier 1 -> 0"));
+        ASSERT(cv_gov_tier == CV_GOV_FULL && (seen("probe tier 1 -> 0") || seen("no faster than tier 0")));   /* + GOVTRIAL */
 
         /* (b) GPU-busy burst on route 0 -> 0 -> 1, never 2, never OFF, probes back 1 -> 0 */
         canvas_forget_pool();
