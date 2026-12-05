@@ -286,6 +286,8 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     int ry = y + h - 98;
     if (g->dev.has_crash || g->dev.safe_state > 0 || g->dev.diag_kind >= DIAG_OOM_BOOT) {
         draw_text(c, &f->mono, x + p, ry - 14, "! CRASH: SEE 05 DEV", RED, 1);
+    } else if (g->dev.reg_deferred) {
+        draw_text(c, &f->mono, x + p, ry - 14, "EARLY REG DEFERRED", sub_ink, 1);
     }
     fill_rect(c, x + p, ry, isz, 4, bar_col);
     char lab[48] = "";
@@ -442,6 +444,8 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
         if (g->dev.has_crash || g->dev.safe_state > 0 || g->dev.diag_kind >= DIAG_OOM_BOOT) {
             draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "! CRASH DETECTED: PRESS TRIANGLE", RED, 0);
             if (g->dev.diag_advice[0]) draw_text_clip(c, &f->mono, M, ty + 72, left - 60, g->dev.diag_advice, a->dark_theme ? YEL : RED, 0);
+        } else if (g->dev.reg_deferred) {
+            draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "EARLY DISPLAY BUFFERS DID NOT FIT THIS CONSOLE'S MEMORY: THE LATE PATH IS USED", th.dim, 0);
         }
     }
     Row r[10]; int ids[10]; int lock20 = settings_lock20(a, g), n = settings_rows(s, lock20, r, ids);
