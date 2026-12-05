@@ -27,6 +27,7 @@ typedef struct {
     int safe_state;   // read from safe-<TITLE>.state: 0 EARLY, 1 DEFERRED, 2 PASSIVE
     int has_adapt;    // 1 if adapt-<TITLE>.ini exists
     int has_crash;    // 1 if crash-<TITLE>.txt exists
+    int reg_deferred; // 1 if regdefer-<TITLE> exists: the plugin found no room for the early display buffers and took the late path
     int diag_kind;    // DIAG_* analyzed from crash / boot / trace / safe files
     int rec_row;      // 1..7 primary Dev Mode row recommended (0 = none)
     int rec_mask;     // bitmask (1<<1 .. 1<<7) of rows differing from Advisor target recipe

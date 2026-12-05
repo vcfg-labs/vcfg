@@ -12,6 +12,7 @@ import json
 import pathlib
 import re
 import subprocess
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
@@ -21,6 +22,9 @@ TWO_BUF_H = (ROOT / "classic" / "source" / "two_buffer_test.h").read_text(encodi
 FG8_H = (ROOT / "classic" / "source" / "fg8_table.h").read_text(encoding="utf-8")
 FAMILIES_H = (ROOT / "overlay" / "title_families.h").read_text(encoding="utf-8")
 TRACES_PATH = ROOT / "tools" / "tests" / "real_traces.json"
+# Field crash traces of unfixed bugs: each must-succeed alloc carries "field_ret" (the ENOMEM seen in the field).
+# Replayed only with --open-bugs, one program per trace, reported as XFAIL/XPASS; never part of the gate.
+OPEN_BUGS_PATH = ROOT / "tools" / "tests" / "real_traces_open_bugs.json"
 
 
 def extract_between(src: str, start_marker: str, end_marker: str) -> str:
@@ -100,6 +104,11 @@ MAIN_ALLOC_PART2 = extract_between(
     MAIN_C,
     "static size_t dm_avail(size_t align)",
     "static void gpu_init(void)",
+)
+# The CUSA11456 family deferral check and the hook's own display-buffer allocation when no early block is held (top of the pool, else first fit): its
+# placement moves the game's post-RegisterBuffers arenas (CUSA11456 family, field CUSA13323 s1r1).
+ALLOC_MBUFS_FN = extract_between(
+    MAIN_C, "#define FAMILY_POST_REG_DM", "// End of the game's own display indices"
 )
 PCOPY_GATE_HAS_MAX_EXTRA = 1 if ("nm < 2 && max_extra >= 2" in MAIN_C or "nm < 2 && nm < max_extra" in MAIN_C) else 0
 HAS_CUSA10249_AUDIO_FIX = 1 if "cusa10249_audio_fix" in HOOKS_H else 0
@@ -199,6 +208,7 @@ static char g_title_id[16] = "UNKNOWN";
 static int g_known_game = 0;
 static int g_sim_neo = 0;
 static fg_config_t g_cfg = { 1, 0, 0, 0, 0, 0, 0 };
+static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;   // main.c declares these before cfg_apply_live, outside the extracted range
 static int g_dm_hooks = 1;
 static volatile int g_own_alloc = 0;
 static uint32_t g_dbg_allocs = 0;
@@ -621,8 +631,12 @@ static size_t g_af_preshave_len = 0;
 static inline int cusa04529_audio_fix(void) { return cusa10249_audio_fix(); }
 #endif
 
+static int g_sim_reg_deferred = 0;   // the hook deferred early display buffers to the late path (reg_early_must_defer)
+
 static void reset_shave_state(void)
 {
+    g_sim_reg_deferred = 0;
+    g_reg_deferred = 0;
     memset(g_shaves, 0, sizeof(g_shaves));
     g_shave_n = 0;
     g_shave_phys = 0;
@@ -870,6 +884,18 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
             : (stream_3buf ? 1 : ((hi_res || !g_known_game) ? 2 : 3));
         int max_extra = 16 - g_ngame;
         if (max_extra > cap_extra) max_extra = cap_extra;
+        int mem_tight = (g_shave_orig_len > 0) || g_mem_tight || (g_pre_mem && g_pre_size < 0x2000000u);
+        size_t rd_free = 0, rd_need = 0;
+        size_t rd_total = (one * (size_t)(mem_tight ? 1 : max_extra) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+        if (reg_early_must_defer(rd_total, &rd_free, &rd_need)) {
+            reg_early_defer_apply();
+            g_sim_reg_deferred = 1;
+            g_mbuf_state = 0;
+            g_vq_on = 0;
+            return;
+        }
+        for (int want = (mem_tight ? 1 : max_extra); !g_pre_mem && want >= 1; want--)
+            alloc_mbufs((one * (size_t)want + 0x1FFFFFu) & ~(size_t)0x1FFFFFu);
         if (g_pre_mem) {
             int nm = (int)(g_pre_size / one);
             if (nm > max_extra) nm = max_extra;
@@ -1681,8 +1707,9 @@ def generate_trace_c(traces: list[dict]) -> str:
         lines.append("    {")
         lines.append(f"        g_sim_neo = {int(tr.get('neo', 1 if int(dm_sz, 16) > 0x137200000 else 0))};")
         lines.append(f'        apply_title_defaults_sim("{tid}");')
-        if "shave_mode" in tr:
-            lines.append(f'        g_cfg.shave_mode = {int(tr["shave_mode"])};')
+        for cfg_key in ("shave_mode", "reg_mode"):
+            if cfg_key in tr:
+                lines.append(f"        g_cfg.{cfg_key} = {int(tr[cfg_key])};")
         lines.append(f"        setup_plugin_load_early({dm_sz}ULL, {pre_occ}LL);")
         if tkey in ("CUSA13323_0x13ca00000", "CUSA11456_0x13ca00000"):
             lines.append("        g_sim_flex_avail = 0x2C00000u;")
@@ -1760,6 +1787,10 @@ def generate_trace_c(traces: list[dict]) -> str:
             )
         if tkey == "CUSA13323_0x164a00000":
             lines.append(f'        ASSERT_MSG((g_pre_mem != NULL || dm_avail(0x200000u) >= 0x800000u) && g_pbuf == NULL && g_vq_on == 0 && g_dbg_alloc_fail == 0, "{tkey}", 997, g_dbg_alloc_fail);')
+        if tkey == "CUSA13323_0x13ca00000_cfg_s1_r1":   # field 184C6D: no room for early buffers -> late path, 2/2
+            lines.append(f'        ASSERT_MSG(g_sim_reg_deferred == 1 && g_cfg.reg_mode == 2 && g_cfg.shave_mode == 2 && g_mbuf_state == 0, "{tkey}", 994, g_cfg.shave_mode);')
+        if tkey == "CUSA13323_0x164a00000_cfg_s1_r1_synth":   # Pro pool: room left, reg_mode=1 kept
+            lines.append(f'        ASSERT_MSG(g_sim_reg_deferred == 0 && g_cfg.reg_mode == 1 && g_cfg.shave_mode == 1 && g_mbuf_state == 1 && g_pre_mem != NULL, "{tkey}", 994, g_mbuf_state);')
         lines.append("        for (int bi = 0; bi < 16; bi++) {")
         lines.append("            if (g_mbuf_state != 1) {")
         lines.append(f'                ASSERT_MSG(!IS_MID(bi) && !sim_on_our_buf(bi), "{tkey}", 996, bi);')
@@ -1851,11 +1882,31 @@ def generate_trace_c(traces: list[dict]) -> str:
 
 
 def main() -> None:
-    traces = json.loads(TRACES_PATH.read_text(encoding="utf-8"))
+    if "--open-bugs" in sys.argv[1:]:
+        run_open_bugs()
+        return
+    build_and_run(json.loads(TRACES_PATH.read_text(encoding="utf-8")), "test_real_traces", check=True)
+
+
+def run_open_bugs() -> None:
+    traces = json.loads(OPEN_BUGS_PATH.read_text(encoding="utf-8"))
+    xpass = 0
+    for tr in traces:
+        res = build_and_run([tr], f"open_bug_{tr['trace_key']}", check=False)
+        fail = [ln for ln in res.stdout.splitlines() if "TRACE ASSERT FAILED" in ln]
+        if res.returncode == 0:
+            xpass += 1
+            print(f"XPASS {tr['trace_key']}: replay passes; bug not reproduced by the sim")
+        else:
+            print(f"XFAIL {tr['trace_key']}: {fail[0] if fail else 'rc=%d' % res.returncode}")
+    print(f"open-bug traces: {len(traces) - xpass} XFAIL, {xpass} XPASS")
+
+
+def build_and_run(traces: list[dict], stem: str, check: bool) -> subprocess.CompletedProcess:
     out = ROOT / "build" / "tests"
     out.mkdir(parents=True, exist_ok=True)
-    source = out / "test_real_traces.c"
-    bitcode = out / "test_real_traces.bc"
+    source = out / f"{stem}.c"
+    bitcode = out / f"{stem}.bc"
     init_mbase_m = re.search(r"static int g_mbase\s*=\s*(\d+);", MAIN_MBASE_DECLS)
     init_mbase = init_mbase_m.group(1) if init_mbase_m else "3"
     harness_c = HARNESS_C.replace("__MAIN_MBASE_DECLS__", MAIN_MBASE_DECLS).replace("__INIT_G_MBASE__", init_mbase)
@@ -1889,6 +1940,8 @@ def main() -> None:
         + "\n"
         + MAIN_ALLOC_PART2
         + "\n"
+        + ALLOC_MBUFS_FN
+        + "\n"
         + BATCH_HARNESS_C
         + "\n"
         + replay_c
@@ -1919,7 +1972,9 @@ def main() -> None:
         ],
         check=True,
     )
-    subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bitcode)], check=True)
+    if check:
+        return subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bitcode)], check=True)
+    return subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bitcode)], capture_output=True, text=True)
 
 
 if __name__ == "__main__":

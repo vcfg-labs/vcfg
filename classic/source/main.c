@@ -2563,6 +2563,13 @@ static int save_adapt_ini(void)
         ac.two_buffer = 1;
         if (g_game_idx_hi > 2 && ac.reg_mode == 0) ac.reg_mode = 1;
     }
+    /* CUSA11456 family: an early (reg_mode=1) or partial-shave profile fragments
+       the DM pool this family fills to the last 64 MiB at boot (field CUSA13323
+       s1r1 crash). Persist only the family default 2/2, like the crash writer. */
+    if (vcfg_in_family(g_title_id, "CUSA11456")) {
+        if (ac.shave_mode != 0) ac.shave_mode = 2;
+        if (ac.reg_mode != 0)   ac.reg_mode   = 2;
+    }
     if (g_vout_fg_inited > 0 && g_injects == 0) {
         ac.vout_path = 1;
     }
@@ -2632,10 +2639,19 @@ static void cfg_slim(fg_config_t *c)
     c->shallow_queue = 0;
 }
 
+// reg_early_defer_apply (this boot only): runtime reg_mode/shave_mode are forced, the user's values live in g_user_*
+// and are what the menu shows and cfg_save_game_ini writes, so config-<CUSA>.ini never gets the forced ones.
+static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
 {
     fg_config_t slim = *c_in;
     cfg_slim(&slim);
+    if (g_reg_deferred) {
+        g_user_reg_mode = slim.reg_mode;
+        g_user_shave_mode = slim.shave_mode;
+        slim.reg_mode = 2;
+        if (!g_adapt_shave2_failed) slim.shave_mode = 2;
+    }
     if (g_is_neo > 0 && g_pro_try) {
         slim.shave_mode = 2;
         slim.reg_mode = 2;
@@ -2858,6 +2874,42 @@ static void load_early_adapt_cfg(void)
     g_cfg.fg_path       = c.fg_path;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_fg_off           = !c.framegen;
+}
+
+// CUSA11456 family: after RegisterBuffers the game takes 0x46000000 + 0x7400000 and then 0x4000000 (after giving back
+// its 0x800000 top pair) as one contiguous run up to the top of the pool. Field CUSA13323, dm=0x13ca00000: with 2/2
+// (27F6A5) the largest free block at that point is exactly 0x50c00000 and the 0x4000000 retry lands at 0x138a00000,
+// ending at the pool top; with s1r1 (184C6D) our 0x800000 display buffers sat at 0xeb600000, pushed the run up by
+// 0x800000 and both 0x4000000 allocations failed (released later, they only left a separate hole). 0x50c00000 rounded
+// up with ~52 MB margin: too high only defers a boot needlessly, too low brings the crash back.
+#define FAMILY_POST_REG_DM 0x54000000u
+// Early display buffers would not leave the family its post-RegisterBuffers run: defer them for this boot.
+static int reg_early_must_defer(size_t mbufs_total, size_t *free_out, size_t *need_out)
+{
+    if (!vcfg_in_family(g_title_id, "CUSA11456")) return 0;
+    if (canvas_release_blocked()) {   // the early releases would be skipped silently: keep the old path
+        lg("reg early defer skipped: canvas release blocked\n");
+        return 0;
+    }
+    size_t fr = dm_avail(0x200000), need = mbufs_total + FAMILY_POST_REG_DM;
+    *free_out = fr;
+    *need_out = need;
+    return fr < need;
+}
+// This boot only (never written to config-*.ini): the late path as reg_mode=2, shave_mode=2 so FG still gets its
+// memory, unless shave_mode=2 was rolled back (shave2_failed): then the user's shave stays.
+// Safe to release here: this runs inside the game's first RegisterBuffers, before any flip or GPU submit by the
+// plugin (the same condition safe_try_activate relies on).
+static void reg_early_defer_apply(void)
+{
+    g_user_reg_mode = g_cfg.reg_mode;
+    g_user_shave_mode = g_cfg.shave_mode;
+    g_reg_deferred = 1;
+    g_cfg.reg_mode = 2;
+    if (!g_adapt_shave2_failed) g_cfg.shave_mode = 2;
+    release_early_mem();
+    release_early_work();
+    release_early_gpu();
 }
 
 static void *alloc_mbufs(size_t total)
@@ -5137,6 +5189,7 @@ static void cfg_save_game_ini(void)
         return;
     }
     fg_config_t c = g_cfg;
+    if (g_reg_deferred) { c.reg_mode = g_user_reg_mode; c.shave_mode = g_user_shave_mode; }   // never the forced values
     fprintf(f, "[bb_probe]\n");
     fprintf(f, "; per-game profile for %s (saved from L3+R3 menu)\n", g_title_id);
     fprintf(f, "framegen = %d\n", c.framegen);
@@ -8540,6 +8593,18 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
 
 int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t attributeIndex);
 
+// regdefer-<title>: the launcher's note that the early display buffers did not fit this console; removed at plugin_load.
+static void reg_defer_marker(int on, size_t fr, size_t need)
+{
+    char path[64];
+    snprintf(path, sizeof(path), LOG_DIR "/regdefer-%s", g_title_id);
+    if (!on) { sceKernelUnlink(path); return; }
+    char b[64];
+    int n = snprintf(b, sizeof(b), "free=0x%zx need=0x%zx\n", fr, need);
+    int fd = sceKernelOpen(path, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd >= 0 && n > 0) { sceKernelWrite(fd, b, (size_t)n); sceKernelClose(fd); }
+}
+
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
     cusa10249_apply_deferred_tail_if_needed();
@@ -8748,6 +8813,23 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                    ? 1 : ((!g_known_game && g_dbg_allocs >= 32u) ? 2 : (hi_res ? 4 : 6)))
                 : (stream_3buf ? 1 : ((hi_res || !g_known_game) ? 2 : 3));
             if (max_extra > cap_extra) max_extra = cap_extra;
+            size_t rd_free = 0, rd_need = 0;
+            size_t rd_total = (one * (size_t)(mem_tight ? 1 : max_extra) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+            if (one && reg_early_must_defer(rd_total, &rd_free, &rd_need)) {
+                lg("reg_mode=%d deferred: free=0x%zx need=0x%zx\n", g_cfg.reg_mode, rd_free, rd_need);
+                STAGE("reg_mode=%d deferred: free=0x%zx need=0x%zx", g_cfg.reg_mode, rd_free, rd_need);
+                reg_early_defer_apply();
+                reg_defer_marker(1, rd_free, rd_need);
+                g_safe = 1;   // safe_try_activate takes the late separate group at frame INJECT_AFTER_FLIPS
+                g_mbuf_state = 0;
+                g_vq_on = 0;
+                int32_t rd = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
+                                           handle, startIndex, addresses, bufferNum, attr);
+                if (rd >= 0) g_game_attr_slot = rd;
+                STAGE("RegisterBuffers done (deferred to frame %d, shave_mode=%d) = 0x%08x", INJECT_AFTER_FLIPS, g_cfg.shave_mode,
+                      (unsigned)rd);
+                return rd;
+            }
             if (one && g_pre_mem) {
                 nm = (int)(g_pre_size / one);
                 if (nm > max_extra) nm = max_extra;
@@ -9733,6 +9815,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
             else if (!g_combo_fired && now > g_combo_t && now - g_combo_t >= hold_us) {
                 g_combo_fired = 1;
                 g_menu_edit = g_cfg;
+                if (g_reg_deferred) { g_menu_edit.reg_mode = g_user_reg_mode; g_menu_edit.shave_mode = g_user_shave_mode; }
                 g_menu_sel = 0;
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "MENU OPEN");
                 g_menu_open = 1;
@@ -10322,6 +10405,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_t_is_neo = (uint32_t)g_is_neo;
     check_title_version_upgrade();
     load_early_adapt_cfg();
+    if (vcfg_in_family(g_title_id, "CUSA11456")) reg_defer_marker(0, 0, 0);   // once per boot; written again only on a deferral
     STAGE("plugin_load enter: title=%s (family=%s) version=" VCFG_TRACE_VERSION " engine=classic neo=%d dm=0x%zx shave_mode=%d reg_mode=%d pace_order=%d post_mid=%d",
           g_title_id, vcfg_title_family(g_title_id), (int)g_is_neo, (size_t)sceKernelGetDirectMemorySize(),
           g_cfg.shave_mode, g_cfg.reg_mode, g_cfg.pace_order, g_cfg.post_mid);
