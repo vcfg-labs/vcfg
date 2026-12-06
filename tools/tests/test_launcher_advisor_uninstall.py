@@ -780,6 +780,15 @@ HARNESS_EXPORT char *harness_ini_update(App *a, const char *old_ini, int install
     return ini_update(old_ini, install, &outn);
 }}
 
+HARNESS_EXPORT void harness_seen_reset(int ok) {{ g_nseen = 0; g_seen_full = 0; g_seen_ok = ok; }}
+HARNESS_EXPORT void harness_seen_add(const char *id) {{ seen_add(id); }}
+HARNESS_EXPORT const char *harness_ini_events(void) {{ return g_ini_ev; }}
+HARNESS_EXPORT void harness_set_log(const char *path)
+{{
+    if (g_log) fclose(g_log);
+    g_log = path ? fopen(path, "w") : NULL;
+}}
+
 HARNESS_EXPORT void harness_free(void *p) {{ free(p); }}
 """
 
@@ -838,6 +847,14 @@ class LauncherHarness:
         self.lib.harness_draw_screen.restype = ctypes.c_char_p
         self.lib.harness_ini_update.argtypes = [ctypes.POINTER(App), ctypes.c_char_p, ctypes.c_int]
         self.lib.harness_ini_update.restype = ctypes.c_void_p
+        self.lib.harness_seen_reset.argtypes = [ctypes.c_int]
+        self.lib.harness_seen_reset.restype = None
+        self.lib.harness_seen_add.argtypes = [ctypes.c_char_p]
+        self.lib.harness_seen_add.restype = None
+        self.lib.harness_ini_events.argtypes = []
+        self.lib.harness_ini_events.restype = ctypes.c_char_p
+        self.lib.harness_set_log.argtypes = [ctypes.c_char_p]
+        self.lib.harness_set_log.restype = None
         self.lib.harness_free.argtypes = [ctypes.c_void_p]
         self.lib.harness_free.restype = None
         self.lib.harness_summarize.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
@@ -1943,6 +1960,69 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert (saved_zips[0].parent / (saved_zips[0].name + ".meta.txt")).exists()
 
 
+def test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h: LauncherHarness) -> None:
+    """FG off still unmaps a title, but each section a plugins.ini write adds or removes is logged with its reason,
+    and the GAMES tab says the plugin will not load. A title outside k_sup / the games list keeps its section while
+    the startup scan saw its folder or could not list /user/app; it is dropped only when confirmed uninstalled."""
+    P = "/data/GoldHEN/plugins/"
+    old_ini = (
+        f"[CUSA08519]\n{P}vcfg_classic51.prx\n"
+        f"[CUSA70001]\n{P}game_patch.prx\n{P}vcfg_classic51.prx\n"
+        f"[CUSA70002]\n{P}vcfg16.prx\n"
+        f"[CUSA99999]\n{P}AFR.prx\n"
+    )
+    with Sandbox(h) as sb:
+        g_off = sb.select_game("CUSA08519", experimental=False)
+        g_off.s.fg = 0
+        sb.select_game("CUSA91234", experimental=True)
+        try:
+            # the scan listed /user/app and saw CUSA70001 (installed, missed by load_meta); CUSA70002 is gone
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_seen_add(b"CUSA70001")
+            out = h.ini_update(sb.app, old_ini, 1)
+            ev = h.lib.harness_ini_events().decode("utf-8")
+            assert "[CUSA08519]" not in out, out
+            assert f"[CUSA70001]\n{P}game_patch.prx\n{P}vcfg_classic51.prx\n" in out, out
+            assert "[CUSA70002]" not in out, out
+            assert f"[CUSA99999]\n{P}AFR.prx\n" in out, out
+            assert f"[CUSA91234]\n{P}vcfg_classic51.prx\n" in out, out
+            assert "plugins.ini: CUSA08519 UNMAPPED (fg off)\n" in ev, ev
+            assert "plugins.ini: CUSA70002 UNMAPPED (not installed)\n" in ev, ev
+            assert "plugins.ini: CUSA91234 MAPPED vcfg_classic51.prx\n" in ev, ev
+            assert "CUSA70001" not in ev and "CUSA99999" not in ev, ev
+            # a second write changes nothing and logs nothing
+            assert h.ini_update(sb.app, out, 1) == out
+            assert h.lib.harness_ini_events() == b"", h.lib.harness_ini_events()
+
+            # /user/app could not be listed: nothing is confirmed uninstalled, CUSA70002 keeps its line
+            h.lib.harness_seen_reset(0)
+            out2 = h.ini_update(sb.app, old_ini, 1)
+            assert f"[CUSA70002]\n{P}vcfg16.prx\n" in out2, out2
+            assert "CUSA70002" not in h.lib.harness_ini_events().decode("utf-8")
+
+            # do_ini writes the reasons to /data/vcfg_launcher.log
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_seen_add(b"CUSA70001")
+            log = sb.root / "data" / "vcfg_launcher.log"
+            h.lib.harness_set_log(str(log).encode("utf-8"))
+            (sb.goldhen / "plugins.ini").write_text(old_ini, encoding="utf-8")
+            assert h.lib.harness_do_ini(ctypes.byref(sb.app), 1) == 0
+            h.lib.harness_set_log(None)
+            text = log.read_text(encoding="utf-8")
+            assert "plugins.ini: CUSA08519 UNMAPPED (fg off)\n" in text, text
+            assert "plugins.ini: CUSA70002 UNMAPPED (not installed)\n" in text, text
+            assert "[CUSA70001]" in (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
+        finally:
+            h.lib.harness_set_log(None)
+            h.lib.harness_seen_reset(0)
+
+        # GAMES tab: the FG-off title says its plugin will not load
+        idx = next(i for i in range(sb.app.ngames) if sb.app.games[i].id == b"CUSA08519")
+        sb.app.sel = idx
+        assert "FG OFF: NO PLUGIN" in h.draw_screen(sb.app, TAB_GAMES, 0, 0)
+        assert "NATIVE, PLUGIN NOT LOADED" in h.draw_screen(sb.app, TAB_GAMES, 1, 0)
+
+
 def test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h: LauncherHarness) -> None:
     """Verify:
     1. Archive shrinking keeps only the latest-session profile-*.bin, keeps ALL evpack-* files,
@@ -2145,6 +2225,7 @@ def main() -> int:
         test_summarize_strips_trailing_spaces_on_tracelite_header(h)
         test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h)
         test_default_mapping_all_games_and_beta_zip_server_roundtrip(h)
+        test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h)
         test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h)
     finally:
         h.close()

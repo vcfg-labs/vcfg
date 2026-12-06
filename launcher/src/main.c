@@ -1456,8 +1456,23 @@ static int is_cusa_id(const char *s)
     for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
     return 1;
 }
-typedef struct { char id[12]; const char *prx; } Map;
+typedef struct { char id[12]; const char *prx; const char *why; } Map;   // why: the reason prx is NULL, for the log
 static Map g_map[MAPMAX]; static int g_nmap;
+// CUSA folder names the startup scan saw under any user/app or appmeta listing, installed or not. A section of ours
+// for a title outside g_map is dropped only when the internal /user/app listing worked and the title was seen in no
+// listing (confirmed uninstalled); otherwise it is kept, so a title missed on one start keeps its mapping.
+static char g_seen[MAPMAX][12]; static int g_nseen, g_seen_ok, g_seen_full;
+static void seen_add(const char *id)
+{
+    for (int i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], id)) return;
+    if (g_nseen < MAPMAX) snprintf(g_seen[g_nseen++], sizeof(g_seen[0]), "%s", id); else g_seen_full = 1;
+}
+static int seen_gone(const char *id)
+{
+    if (!g_seen_ok || g_seen_full) return 0;
+    for (int i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], id)) return 0;
+    return 1;
+}
 static void build_map(const App *a)
 {
     g_nmap = 0;
@@ -1465,6 +1480,7 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
         m->prx = (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
+        m->why = k_sup[t].testing ? "testing" : "fg off";
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
         const char *id = k_vcfg_title_aliases[ai].id;
@@ -1478,6 +1494,7 @@ static void build_map(const App *a)
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
         m->prx = (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
+        m->why = sup->testing ? "testing" : "fg off";
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
         const Game *g = &a->games[i];
@@ -1487,6 +1504,7 @@ static void build_map(const App *a)
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
         m->prx = (!g->testing && g->s.fg) ? prx_of(game_engine(g)) : NULL;
+        m->why = g->testing ? "testing" : "fg off";
     }
 }
 /* ini state core */
@@ -1567,13 +1585,38 @@ static void emit(Out *w, const char *s)
     }
     memcpy(w->o + w->n, s, L); w->n += L;
 }
+// What the last ini_update changed, one line per section; do_ini writes it to the log once plugins.ini is written.
+static char g_ini_ev[MAPMAX * 64]; static size_t g_ini_evn;   // a first install maps every k_sup title
+static void ini_ev(const char *id, const char *what, const char *arg)
+{
+    int k = snprintf(g_ini_ev + g_ini_evn, sizeof(g_ini_ev) - g_ini_evn, "plugins.ini: %s %s%s%s%s\n", id, what,
+                     arg ? " (" : "", arg ? arg : "", arg ? ")" : "");
+    if (k > 0 && (size_t)k < sizeof(g_ini_ev) - g_ini_evn) g_ini_evn += (size_t)k; else g_ini_ev[g_ini_evn] = 0;
+}
 static void emit_new(Out *w, int t)
 {
     char b[128]; if (!g_map[t].prx) return;
     snprintf(b, sizeof(b), "[%s]\n" PLUG "%s\n", g_map[t].id, g_map[t].prx);
     emit(w, b);
+    char m[64]; snprintf(m, sizeof(m), "MAPPED %s", g_map[t].prx); ini_ev(g_map[t].id, m, NULL);
 }
-typedef struct { char hdr[512]; char body[8192]; size_t bn; int have, cur, is_def, had_ours; } Section;
+// mine: the section's lines of ours as read, each after a '\n' ("\nline\nline\n"), to keep them or see what changed
+typedef struct { char hdr[512]; char body[8192]; size_t bn; char mine[1024]; size_t mn; int have, cur, is_def, had_ours; } Section;
+static void sec_mine(Section *s, const char *line)
+{
+    size_t l = strlen(line);
+    if (!s->mn) s->mine[s->mn++] = '\n';
+    if (s->mn + l + 2 < sizeof(s->mine)) { memcpy(s->mine + s->mn, line, l); s->mn += l; s->mine[s->mn++] = '\n'; }
+    s->mine[s->mn] = 0;
+}
+// The CUSAxxxxx id of a '[CUSAxxxxx]' header line, or 0
+static int hdr_id(const char *hdr, char id[12])
+{
+    while (*hdr == ' ' || *hdr == '\t') hdr++;
+    if (*hdr != '[' || strlen(hdr) < 11 || hdr[10] != ']') return 0;
+    memcpy(id, hdr + 1, 9); id[9] = 0;
+    return is_cusa_id(id);
+}
 static void sec_add(Section *s, const char *line)
 {
     size_t l = strlen(line); if (s->bn + l + 1 < sizeof(s->body)) { memcpy(s->body + s->bn, line, l); s->bn += l; s->body[s->bn++] = '\n'; }
@@ -1587,13 +1630,24 @@ static void sec_flush(Out *w, Section *s, int install, int *done)
             if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
         } else {
             int dup = s->cur >= 0 && done[s->cur];
-            if (s->cur >= 0 && install && g_map[s->cur].prx && !dup) { char b[96]; snprintf(b, sizeof(b), PLUG "%s", g_map[s->cur].prx); sec_add(s, b); }
+            char id[12] = "";
+            if (s->cur >= 0) snprintf(id, sizeof(id), "%s", g_map[s->cur].id); else hdr_id(s->hdr, id);
+            if (s->cur >= 0 && install && g_map[s->cur].prx && !dup) {
+                char b[96]; snprintf(b, sizeof(b), PLUG "%s", g_map[s->cur].prx); sec_add(s, b);
+                char nl[100]; snprintf(nl, sizeof(nl), "\n%s\n", b);
+                if (!s->mn || !strstr(s->mine, nl)) { char m[64]; snprintf(m, sizeof(m), "MAPPED %s", g_map[s->cur].prx); ini_ev(id, m, NULL); }
+            } else if (s->cur >= 0 && s->had_ours && !dup) ini_ev(id, "UNMAPPED", install ? g_map[s->cur].why : "vcfg removed");
+            else if (s->cur < 0 && s->had_ours) {
+                // a title outside g_map (not detected this start): keep our lines unless it is confirmed uninstalled
+                if (install && is_cusa_id(id) && !seen_gone(id)) { for (char *q = s->mine + 1, *e; (e = strchr(q, '\n')); q = e + 1) { *e = 0; sec_add(s, q); } }
+                else ini_ev(is_cusa_id(id) ? id : s->hdr, "UNMAPPED", install ? "not installed" : "vcfg removed");
+            }
             int drop_empty = (s->cur >= 0) ? 1 : s->had_ours;
             if (!(s->bn == 0 && drop_empty)) { emit(w, s->hdr); emit(w, "\n"); s->body[s->bn] = 0; emit(w, s->body); }
             if (s->cur >= 0) done[s->cur] = 1;
         }
     }
-    s->have = 0; s->bn = 0; s->cur = -1; s->is_def = 0; s->had_ours = 0;
+    s->have = 0; s->bn = 0; s->mn = 0; s->cur = -1; s->is_def = 0; s->had_ours = 0;
 }
 static char *ini_update(const char *old, int install, size_t *outn)
 {
@@ -1601,6 +1655,7 @@ static char *ini_update(const char *old, int install, size_t *outn)
     Out w = { malloc(cap), 0, cap, 0 }; if (!w.o) return NULL;
     static Section sec; memset(&sec, 0, sizeof(sec)); sec.cur = -1;
     static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0; char line[512];
+    g_ini_evn = 0; g_ini_ev[0] = 0;
     for (const char *p = old; *p; ) {
         size_t L = strcspn(p, "\r\n"); if (L >= sizeof(line)) L = sizeof(line) - 1;
         memcpy(line, p, L); line[L] = 0; p += strcspn(p, "\r\n"); while (*p == '\r' || *p == '\n') p++;
@@ -1616,7 +1671,7 @@ static char *ini_update(const char *old, int install, size_t *outn)
             snprintf(sec.hdr, sizeof(sec.hdr), "%s", line); sec.have = 1; sec.cur = is_def ? -1 : map_of(s); sec.is_def = is_def;
             continue;
         }
-        if (ours(s)) { sec.had_ours = 1; continue; }
+        if (ours(s)) { sec.had_ours = 1; sec_mine(&sec, s); continue; }
         if (!sec.have) { emit(&w, line); emit(&w, "\n"); continue; }
         sec_add(&sec, line);
     }
@@ -1795,6 +1850,7 @@ static int do_ini(App *a, int install)
     size_t un = 0; char *u = ini_update((char *)ini, install, &un); free(ini);
     if (!u) { addlog(a, "PLUGINS.INI TOO LARGE"); return -1; }
     int rc = write_verified(INI, u, un); vlog("plugins.ini rc=%d\n%s\n", rc, u); free(u);
+    if (!rc) vlog("%s", g_ini_ev);
     addlog(a, rc ? "CANNOT WRITE PLUGINS.INI" : (install ? "PLUGINS.INI BACKED UP, GAMES MAPPED" : "VCFG REMOVED FROM PLUGINS.INI"));
     return rc;
 }
@@ -3682,9 +3738,11 @@ int main(void)
     if (dir) {
         struct dirent *e;
         sr->listed = 1;
+        if (r == 0) g_seen_ok = 1;   // the internal /user/app could be listed: a title seen nowhere is not installed
         while ((e = readdir(dir))) {
             if (!is_cusa_id(e->d_name)) continue;
             sr->found++;
+            seen_add(e->d_name);
             int known = 0; for (int i = 0; i < a->ngames; i++) if (!strcmp(a->games[i].id, e->d_name)) known = 1;
             if (known) { sr->known++; continue; }
             if (a->ngames >= (int)(sizeof(a->games) / sizeof(a->games[0]))) { sr->full++; continue; }   // counted, shown in the report
@@ -3706,7 +3764,8 @@ int main(void)
     }
     layout_snapshot();
     if (jrc == 0) vlog("unjailbreak rc=%d\n", sys_sdk_unjailbreak(&jb));
-    // Hide games that are not installed (plugins.ini keeps mapping them, see build_map).
+    // Hide games that are not installed. build_map still maps every k_sup title; any other title's section stays in
+    // plugins.ini until the scan confirms the title uninstalled (seen_gone).
     { int k = 0; for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) a->games[k++] = a->games[i]; a->ngames = k; }
     // Installed games first, keep the table order otherwise.
 #define RANK(g) ((g).installed * 2 + !(g).experimental)   // verified first, installed first
