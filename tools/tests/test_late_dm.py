@@ -2,7 +2,7 @@
 """late_dm (CUSA03173): alloc_mbufs reserve ladder and the profile flag, checked statically on plugin/source/main.c.
 
 1. CUSA03173 is a builtin profile with late_dm = 1; every other builtin profile has late_dm = 0.
-2. late_dm is parsed from plugins.ini like the other profile keys.
+2. late_dm is parsed from the profile ini (profiles/<TID>.ini) like the other profile keys.
 3. alloc_mbufs: late_dm titles walk the same reserve ladder as REF, 32/24/16/8 MiB (n = 4, so the 0 entry is never
    reached), then one last 4 MiB step, and never a 0 MiB reserve.
 4. late_dm defers the GPU/work DirectMemory allocation out of plugin_load.

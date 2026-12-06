@@ -1596,7 +1596,7 @@ static void *alloc_mbufs(size_t total)
     int is_ref = a22_runtime_title();
     int late_ref = is_ref && g_prof.late_mbuf_reg;
     int late_dm = g_prof.late_dm;
-    // late_dm: same ladder as REF (32/24/16/8 MiB), never the 0 entry. Retried by the caller every 5 s.
+    // late_dm: same ladder as REF (32/24/16/8 MiB), never the 0 entry. Retried by the caller every 5 s, at most MBUF_MAX_FAILS times, then INERT for the session.
     int n = late_ref ? 5 : ((is_ref || late_dm) ? 4 : 1);
     for (int i = 0; i < n; i++) {
         void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, reserves[i]);
