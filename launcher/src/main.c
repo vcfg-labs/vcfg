@@ -714,6 +714,8 @@ static void refresh_dev_status(Game *g)
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
     unsigned char *cb = read_all(path, &n);
     d->has_crash = cb != NULL;
+    snprintf(path, sizeof(path), CFGDIR "/regdefer-%s", g->id);
+    d->reg_deferred = file_exists(path);
 
     snprintf(path, sizeof(path), CFGDIR "/boot-%s.txt", g->id);
     unsigned char *bb = read_all(path, &bn);
@@ -1390,6 +1392,7 @@ static void do_reset_dev(App *a)
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
     snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);  remove(path);
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);  remove(path);
+    snprintf(path, sizeof(path), CFGDIR "/regdefer-%s", g->id);   remove(path);
     snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);       remove(path);
     save_settings(a);
     remap_if_changed(a);

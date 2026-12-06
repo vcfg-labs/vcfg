@@ -96,6 +96,7 @@ class DevCfg(ctypes.Structure):
         ("safe_state", ctypes.c_int),
         ("has_adapt", ctypes.c_int),
         ("has_crash", ctypes.c_int),
+        ("reg_deferred", ctypes.c_int),
         ("diag_kind", ctypes.c_int),
         ("rec_row", ctypes.c_int),
         ("rec_mask", ctypes.c_int),
