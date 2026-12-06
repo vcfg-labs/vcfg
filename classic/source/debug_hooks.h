@@ -599,7 +599,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 g_crash_game_oom = 1;
                 crash_write_both(fd_c, fd_b,
                     "  GAME_OOM: last AllocDM fail at %llu.%03llus (len=0x%zx, %llu ms before the crash, alloc_fail=%u), "
-                    "fault in prot=0 '%s' -> the game's own out-of-memory; SELF-ADAPT keeps the shave\n",
+                    "fault in prot=0 '%s' -> the game's own out-of-memory; SELF-ADAPT does not roll the shave back\n",
                     (unsigned long long)(oom_us / 1000000ull), (unsigned long long)(oom_us / 1000ull % 1000ull),
                     oom_len, (unsigned long long)((us - oom_us) / 1000ull), g_dbg_alloc_fail, vq_oom.name);
             }
