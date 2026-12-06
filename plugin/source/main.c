@@ -3254,6 +3254,7 @@ static int pad_got_patch(void)
     uintptr_t a3 = (uintptr_t)scePadReadStateExt, a4 = (uintptr_t)scePadReadExt;
     g_orig_pad_state_ext = (pad_state_fn)a3;
     g_orig_pad_read_ext = (pad_read_fn)a4;
+    uintptr_t self_addr = (uintptr_t)&g_orig_pad_state;
     uint32_t mods[256];
     size_t nmods = 0;
     if (sceKernelGetModuleList(mods, 256, &nmods) != 0 || nmods > 256) { lg("pad got: module list failed\n"); return 0; }
@@ -3264,6 +3265,12 @@ static int pad_got_patch(void)
         info.size = sizeof(info);
         if (sceKernelGetModuleInfo(mods[mi], &info) != 0) continue;
         if (strstr(info.name, "bb_probe") || strstr(info.name, "libScePad") || strstr(info.name, "GoldHEN")) continue;
+        int own = 0;
+        for (uint32_t si = 0; si < info.segmentCount && si < 4; si++) {
+            uintptr_t sb = (uintptr_t)info.segmentInfo[si].address;
+            if (self_addr >= sb && self_addr - sb < info.segmentInfo[si].size) own = 1;
+        }
+        if (own) continue; // our own GOT/data: patching it makes the wrappers call themselves
         for (uint32_t si = 0; si < info.segmentCount && si < 4; si++) {
             // 1.4: Scan any RW segment (including RWX segments used by some engines/some engines JIT/GOT tables), up to 64 MB
             if ((info.segmentInfo[si].prot & 3) != 3) continue;
