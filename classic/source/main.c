@@ -647,6 +647,7 @@ static int g_safe_early = 0;      // 1: this start takes its memory early (state
 static int g_safe_never = 0;      // 1: state 2, never touch the game
 static int g_ss_held;             // scanout_share: defined in debug_hooks.h (= 0), used by release_early_mem
 static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not reach frame 120 (boot marker)
+static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;   // mtime of that boot marker (-1 unknown)
 static int g_ss_enabled = 0;      // scanout_share: /data/bb_probe/scanout_share not '0' (read in plugin_load)
 static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load (a reserved start)
 static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
@@ -3037,6 +3038,26 @@ static void ss_memo_drop(void)
     char p[64];
     ss_memo_path(p, sizeof(p));
     sceKernelUnlink(p);
+}
+/* plugin_load, SS_DROP_CLASSIC: 1 = the previous start left crash-<title>.txt (crash_sig_handler writes it, an early
+   start that reaches frame 120 deletes it). A start that only did not reach frame 120 (user quit, no crash) has none.
+   The file is only deleted on that frame-120 path, so one from an OLDER start can survive: it counts only when it is
+   not older than safe-<title>.boot, which the previous start wrote in plugin_load before any crash could happen
+   (mtime taken before safe_marker(2); unknown mtime -> presence alone, as before). */
+static int ss_crash_is_fresh(int64_t c_sec, int64_t c_nsec, int64_t b_sec, int64_t b_nsec)
+{
+    if (b_sec < 0) return 1;
+    return c_sec > b_sec || (c_sec == b_sec && c_nsec >= b_nsec);
+}
+static int ss_prev_crash_read(void)
+{
+    char p[64];
+    snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+    OrbisKernelStat st;
+    memset(&st, 0, sizeof(st));
+    if (sceKernelStat(p, &st) != 0) return 0;
+    return ss_crash_is_fresh((int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec, g_ss_prev_boot_sec,
+                             g_ss_prev_boot_nsec);
 }
 /* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
    .nopool for this refusal) */
@@ -10443,6 +10464,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             int st = safe_state_read();
             if (safe_marker(0)) {
                 g_ss_prev_fail = 1;
+                {
+                    char bp[64];
+                    OrbisKernelStat bst;
+                    memset(&bst, 0, sizeof(bst));
+                    safe_path(bp, sizeof(bp), "boot");
+                    if (sceKernelStat(bp, &bst) == 0) {
+                        g_ss_prev_boot_sec = (int64_t)bst.st_mtim.tv_sec;
+                        g_ss_prev_boot_nsec = (int64_t)bst.st_mtim.tv_nsec;
+                    }
+                }
                 safe_marker(2);
                 st = (st < 2) ? (st + 1) : 2;
                 safe_state_write(st);
@@ -10528,7 +10559,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             g_ss_enabled = ss_flag_read();
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
-            if (st == SS_DROP_CLASSIC) {
+            if (st == SS_DROP_CLASSIC && !ss_prev_crash_read()) {
+                // no failure evidence (no crash-<title>.txt: a user quit looks the same, CUSA02299 12-04): only the
+                // early reserve goes, no classic memo / .nopool strike
+                ss_memo_drop();
+                STAGE("scanout_share: the reserved start did not reach frame %d, no crash report -> scanout-%s.early "
+                      "deleted only (no classic-%s.auto / netpool-%s.nopool)", INJECT_AFTER_FLIPS, g_title_id, g_title_id,
+                      g_title_id);
+            } else if (st == SS_DROP_CLASSIC) {
                 ss_memo_drop();
                 snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "SCANOUT_SHARE BOOT FAIL");
                 classic_memo_write(g_cv_fail_tag, 0);
@@ -10536,7 +10574,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 np_strike_write("SCANOUT_SHARE BOOT FAIL");
 #endif
                 g_cv_fail_tag[0] = 0;
-                STAGE("scanout_share: the reserved start did not reach frame %d -> scanout-%s.early deleted, classic-%s.auto "
+                STAGE("scanout_share: the reserved start crashed before frame %d -> scanout-%s.early deleted, classic-%s.auto "
                       "and netpool-%s.nopool written (classic from this start)", INJECT_AFTER_FLIPS, g_title_id, g_title_id,
                       g_title_id);
             } else if (st == SS_TAKE) {

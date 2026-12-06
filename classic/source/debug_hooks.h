@@ -613,6 +613,9 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             int next_shave = g_cfg.shave_mode;
             int next_reg = g_cfg.reg_mode;
             int rollback_shave2 = 0;
+            int enomem_keep2 = 0;   // shave-2 start failed on ENOMEM: keep 2/2, count it, FG off after 2 in a row
+            int enomem_early = 0;   // that ENOMEM crash came before frame INJECT_AFTER_FLIPS + 600 (a failed start)
+            int ec = g_adapt_early_crashes;
 #ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
 #define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
 #endif
@@ -620,6 +623,18 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 if (g_cfg.shave_mode <= 0) next_shave = 2;
                 if (g_cfg.reg_mode <= 0)   next_reg = 2;
                 g_adapt_shave2_failed = 0;
+            } else if (g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0) {
+                // ENOMEM under shave_mode=2: a rollback to 0 re-adds the early 32 MB g_pre_mem and makes the pressure
+                // worse (CUSA10237: 2->0->2 oscillation, 7 crashes in a row). Keep 2/2; after 2 consecutive failed
+                // starts write framegen = 0 (same rule as early_crashes >= 2 above). A late ENOMEM crash (a healthy
+                // session) is not a failed start: early_crashes stays as loaded (no increment, no reset), no framegen = 0.
+                enomem_early = g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600;
+                if (enomem_early) {
+                    ec = g_adapt_early_crashes + 1;
+                    g_adapt_early_crashes = ec;
+                }
+                enomem_keep2 = 1;
+                next_reg = 2;
             } else if (g_cfg.shave_mode == 2) {
                 next_shave = 0;
                 next_reg = 0;
@@ -629,12 +644,15 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 next_shave = 2;
                 next_reg = 2;
             }
-            if (next_shave != g_cfg.shave_mode || next_reg != g_cfg.reg_mode || rollback_shave2) {
+            if (next_shave != g_cfg.shave_mode || next_reg != g_cfg.reg_mode || rollback_shave2 || enomem_keep2) {
                 int keep_2buf = (g_cfg.present_copy != 2 && (g_cfg.two_buffer > 0 || g_ngame == 2)) ? 1 : 0;
                 int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
+                char ecbuf[40] = "";
+                if (enomem_keep2)
+                    snprintf(ecbuf, sizeof(ecbuf), "early_crashes = %d\n%s", ec, (enomem_early && ec >= 2) ? "framegen = 0\n" : "");
                 int an = snprintf(abuf, sizeof(abuf),
-                                  "; auto-generated on boot/alloc crash\nadapt_ver = 234\n%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
-                                  rollback_shave2 ? "shave2_failed = 1\n" : "",
+                                  "; auto-generated on boot/alloc crash\nadapt_ver = 234\n%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
+                                  rollback_shave2 ? "shave2_failed = 1\n" : "", ecbuf,
                                   next_shave, next_reg, g_cfg.pace_order,
                                   keep_2buf ? "two_buffer = 1\n" : "",
                                   keep_vout ? "vout_path = 1\n" : "");
@@ -647,10 +665,18 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                     snprintf(bmarker, sizeof(bmarker), LOG_DIR "/safe-%s.boot", g_title_id);
                     sceKernelUnlink(bmarker);
                 }
+                const char *note = "";
+                if (rollback_shave2)
+                    note = " (rollback shave2_failed=1)";
+                else if (enomem_keep2 && !enomem_early)
+                    note = " (late ENOMEM: kept shave2, early_crashes unchanged)";
+                else if (enomem_keep2 && ec >= 2)
+                    note = " (ENOMEM: kept shave2, framegen=0 after 2 failed starts)";
+                else if (enomem_keep2)
+                    note = " (ENOMEM: kept shave2, no rollback)";
                 crash_write_both(fd_c, fd_b,
                     "  SELF-ADAPT: crash (flips=%u alloc_fail=%u) -> wrote shave_mode=%d reg_mode=%d%s to %s for next start\n",
-                    g_flips, g_dbg_alloc_fail, next_shave, next_reg,
-                    rollback_shave2 ? " (rollback shave2_failed=1)" : "", apath);
+                    g_flips, g_dbg_alloc_fail, next_shave, next_reg, note, apath);
             }
         } else if ((g_flips >= INJECT_AFTER_FLIPS && g_flips < INJECT_AFTER_FLIPS + 600) ||
                    (g_vo_submit_flips >= INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600)) {
