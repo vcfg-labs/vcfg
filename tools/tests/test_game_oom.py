@@ -63,11 +63,14 @@ class TestGameOom(unittest.TestCase):
 
     def test_self_adapt_keeps_shave(self) -> None:
         src = self.src
-        a = src.index("} else if (g_cfg.shave_mode == 2 && g_crash_game_oom) {")
+        # GAME OOM is ENOMEM-class: it takes the shave-2 ENOMEM branch (keep 2/2, PR #1), not the 2->0 rollback.
+        a = src.index("} else if (g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0) {")
         b = src.index("} else if (g_cfg.shave_mode == 2) {")
         self.assertLess(a, b)
         branch = src[a:b]
-        self.assertIn("SELF-ADAPT: game OOM crash", branch)
+        self.assertIn("g_crash_game_oom", branch)
+        self.assertIn("enomem_keep2 = 1;", branch)
+        self.assertIn('(enomem_keep2 && g_crash_game_oom) ? "game OOM " : ""', src)   # "SELF-ADAPT: game OOM crash"
         self.assertNotRegex(branch, r"next_shave\s*=\s*0")
 
     def test_oom_stamp_same_clock(self) -> None:

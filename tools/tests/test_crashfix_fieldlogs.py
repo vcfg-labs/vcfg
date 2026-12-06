@@ -21,7 +21,7 @@ def rd(*p: str) -> str:
 class TestCrashfixFieldlogs(unittest.TestCase):
     def test_crash_report_rotated(self) -> None:
         main = rd("classic", "source", "main.c")
-        i = main.index('LOG_DIR "/crash-%s.txt", g_title_id);')
+        i = main.index('snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);')
         blk = main[i - 200:i + 900]
         self.assertIn('LOG_DIR "/crash-%s.prev.txt"', blk)
         self.assertIn("boot_rotate_prev(cpath, ppath)", blk)   # rotates only if crash-<id>.txt exists
@@ -31,7 +31,10 @@ class TestCrashfixFieldlogs(unittest.TestCase):
         h = h[:h.index("\n}\n")]
         self.assertNotIn("sceKernelUnlink", h)
         self.assertLess(h.index("sceKernelOpen(src"), h.index("sceKernelRename(src, dst)"))
-        self.assertEqual(main.count('LOG_DIR "/crash-%s.txt", g_title_id'), 1)
+        # the rotation site and ss_prev_crash_read (PR #1: sceKernelStat only, never deletes)
+        self.assertEqual(main.count('LOG_DIR "/crash-%s.txt", g_title_id'), 2)
+        rd_fn = main[main.index("static int ss_prev_crash_read(void)"):]
+        self.assertNotIn("sceKernelUnlink", rd_fn[:rd_fn.index("\n}\n")])
 
     def test_black_frame_ignores_dark_scene(self) -> None:
         h = rd("classic", "source", "prodiag.h")
