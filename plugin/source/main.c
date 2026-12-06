@@ -1610,6 +1610,14 @@ static void *alloc_mbufs(size_t total)
             return p;
         }
     }
+    // late_dm last step: console CUSA03173 has max ~14 MiB free, so 8 MiB buffer + 8 MiB reserve never fits.
+    if (late_dm && !is_ref) {
+        void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, 4ull << 20);
+        if (p) {
+            lg("alloc_mbufs: late_dm allocated with 4 MiB reserve (last step)\n");
+            return p;
+        }
+    }
     // Last REF-only option for its late-registration profile: Garlic anywhere
     // in DirectMemory. Native game buffers already exist; this never runs in plugin_load.
     if (late_ref && g_prof.high_mem_alloc) {
