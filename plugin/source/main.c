@@ -89,19 +89,21 @@ typedef struct {
     int high_mem_alloc;  // 1 = allocate GARLIC from upper half of DirectMemory pool
     int late_mbuf_reg;   // 1 = do not extend game's initial RegisterBuffers; register mid buffers lazily
     int target_fps;      // 30 or 60
+    int late_dm;         // 1 = no DirectMemory in plugin_load (GPU/work/velocity memory is allocated later from bb_io)
 } game_profile_t;
 
 static const game_profile_t g_builtin_profiles[] = {
-    { "CUSA08519", 1, 2, 1, 0, 30 }, // CUSA08519: 2 game bufs, 2 mid bufs (Fast 60Hz ready)
-    { "CUSA00411", 1, 2, 1, 0, 30 }, // CUSA00411: 3 game bufs, 2 mid bufs, 0x68750778 flip magic
-    { "CUSA00207", 0, 1, 1, 1, 30 }, // CUSA00207: tight GARLIC pool -> passive start, 1 mid buf from high mem, late reg
-    { "CUSA07439", 0, 1, 1, 1, 30 }, // CUSA07439: engine -> passive start, keep flipRate=1 until FG enabled
+    { "CUSA08519", 1, 2, 1, 0, 30, 0 }, // CUSA08519: 2 game bufs, 2 mid bufs (Fast 60Hz ready)
+    { "CUSA00411", 1, 2, 1, 0, 30, 0 }, // CUSA00411: 3 game bufs, 2 mid bufs, 0x68750778 flip magic
+    { "CUSA00207", 0, 1, 1, 1, 30, 0 }, // CUSA00207: tight GARLIC pool -> passive start, 1 mid buf from high mem, late reg
+    { "CUSA03173", 0, 1, 1, 1, 30, 1 }, // CUSA03173: passive start, late mbuf registration, no early DirectMemory (late_dm)
+    { "CUSA07439", 0, 1, 1, 1, 30, 0 }, // CUSA07439: engine -> passive start, keep flipRate=1 until FG enabled
 #if A22_UNIVERSAL
-    { "CUSA09171", 0, 1, 1, 1, 30 }, // CUSA09171: same passive REF-style profile (A22 runtime owns FG)
-    { "CUSA13801", 0, 1, 1, 1, 30 }, // CUSA13801: same passive REF-style profile
+    { "CUSA09171", 0, 1, 1, 1, 30, 0 }, // CUSA09171: same passive REF-style profile (A22 runtime owns FG)
+    { "CUSA13801", 0, 1, 1, 1, 30, 0 }, // CUSA13801: same passive REF-style profile
 #endif
 };
-static game_profile_t g_prof = { "DEFAULT", 0, 2, 1, 0, 30 };
+static game_profile_t g_prof = { "DEFAULT", 0, 2, 1, 0, 30, 0 };
 static volatile int g_passive_mode = 0, g_crash_fail_count = 0, g_boot_pending_dirty = 0;
 static volatile int g_game_flip_rate = 1, g_forced_flip_rate_zero = 0;
 static volatile int g_start_mode = 8, g_activation_done = 0, g_mbuf_reg_req = 0;
@@ -1410,6 +1412,7 @@ static void init_title_id(void)
                         else if (strcmp(key, "max_mid_bufs") == 0 && v >= 1 && v <= 3) g_prof.max_mid_bufs = v;
                         else if (strcmp(key, "high_mem_alloc") == 0) g_prof.high_mem_alloc = (v != 0);
                         else if (strcmp(key, "late_mbuf_reg") == 0) g_prof.late_mbuf_reg = (v != 0);
+                        else if (strcmp(key, "late_dm") == 0) g_prof.late_dm = (v != 0);
                         else if (strcmp(key, "target_fps") == 0) g_prof.target_fps = v;
                     }
                     if (!sv) break;
@@ -1592,14 +1595,26 @@ static void *alloc_mbufs(size_t total)
     const size_t reserves[] = { GARLIC_SAFETY_RESERVE, 24ull << 20, 16ull << 20, 8ull << 20, 0 };
     int is_ref = a22_runtime_title();
     int late_ref = is_ref && g_prof.late_mbuf_reg;
-    int n = late_ref ? 5 : (is_ref ? 4 : 1);
+    int late_dm = g_prof.late_dm;
+    // late_dm: same ladder as REF (32/24/16/8 MiB), never the 0 entry. Retried by the caller every 5 s, at most MBUF_MAX_FAILS times, then INERT for the session.
+    int n = late_ref ? 5 : ((is_ref || late_dm) ? 4 : 1);
     for (int i = 0; i < n; i++) {
         void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, reserves[i]);
         if (p) {
-            if (i && reserves[i])
+            if (late_dm && !is_ref)
+                lg("alloc_mbufs: late_dm allocated with %u MiB reserve (ladder step %d)\n", (unsigned)(reserves[i] >> 20), i);
+            else if (i && reserves[i])
                 lg("alloc_mbufs: REF used reduced reserve %u MiB (high-memory pool)\n", (unsigned)(reserves[i] >> 20));
             else if (is_ref && !reserves[i])
                 lg("alloc_mbufs: REF allocated with no free-memory reserve in the profiled range\n");
+            return p;
+        }
+    }
+    // late_dm last step: console CUSA03173 has max ~14 MiB free, so 8 MiB buffer + 8 MiB reserve never fits.
+    if (late_dm && !is_ref) {
+        void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, 4ull << 20);
+        if (p) {
+            lg("alloc_mbufs: late_dm allocated with 4 MiB reserve (last step)\n");
             return p;
         }
     }
@@ -2404,11 +2419,15 @@ static int ensure_mbufs_registered(int32_t handle)
            g_ngame, max_extra, g_mbuf_stride);
         // REF measurements: after its init only ~5 MiB of DirectMemory is free (2 MiB allocates, 4 MiB does not),
         // so an 8 MiB surface can never appear later. Stop the 5-second retry loop instead of probing forever.
-        if (a22_runtime_title() && ++g_mbuf_fail_n >= MBUF_MAX_FAILS) {
+        // late_dm titles share the counter and give-up state (same ladder, same retry loop).
+        if ((a22_runtime_title() || g_prof.late_dm) && ++g_mbuf_fail_n >= MBUF_MAX_FAILS) {
             g_mbuf_state = -2;
             snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO DMEM 8MB");
-            lg("mbufs lazy: REF gave up after %d attempts; VCFG stays native this session (see ANALYSIS: DirectMemory budget)\n",
-               g_mbuf_fail_n);
+            if (a22_runtime_title())
+                lg("mbufs lazy: REF gave up after %d attempts; VCFG stays native this session (see ANALYSIS: DirectMemory budget)\n",
+                   g_mbuf_fail_n);
+            else
+                lg("mbufs lazy: late_dm gave up after %d attempts; VCFG stays native this session\n", g_mbuf_fail_n);
         }
         return 0;
     }
@@ -3470,7 +3489,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_start_mode = m;
         // REF: no DirectMemory in plugin_load in ANY inject mode. Previously only mode 8 deferred, so
         // inject '1'..'7' still allocated GPU/work here - the exact pattern of the Dantelion2 panic crashes.
-        g_deferred_ref_gpu = (a22_runtime_title());
+        g_deferred_ref_gpu = (a22_runtime_title() || g_prof.late_dm);
         if (g_deferred_ref_gpu) {
             klog("[bb_probe] REF safe start: deferring GPU/work DirectMemory allocations (mode %d)\n", m);
         }
