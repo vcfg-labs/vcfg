@@ -292,7 +292,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     if (!g->installed) cat(lab, "NOT INSTALLED");
     else if (a->turned_off) cat(lab, "VCFG TURNED OFF");
     else if (g->testing) cat(lab, "UNSTABLE, OFF");
-    else if (!g->s.fg) cat(lab, "FG OFF: NO PLUGIN");   // FG off unmaps the title in plugins.ini (main.c build_map)
+    else if (!g->s.fg) cat(lab, "FG OFF/NO PLUGIN");   // FG off unmaps the title in plugins.ini (main.c build_map)
     else if (g->experimental) cat(lab, "EXPERIMENTAL");
     else cat(lab, mode_name(g->s.preset));
     draw_text(c, &f->mono, x + p, y + h - 30, lab, fg_ink, 1);
@@ -457,8 +457,9 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     ids[n - 1] = 7;
     int sel_i = n - 1;   // a->row is a row number (0..7): highlight where it is drawn
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
-    const char *sub = s->fg ? "FROM 30" : (g && g->installed) ? "NATIVE, PLUGIN NOT LOADED" : "NATIVE";
-    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, s->fg ? "60" : "30", sub, r, n, sel_i);
+    int noplug = g && g->installed && (g->testing || !s->fg);   // the card's rule: plugins.ini maps no plugin for it
+    const char *sub = noplug ? "NATIVE, PLUGIN NOT LOADED" : s->fg ? "FROM 30" : "NATIVE";
+    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (s->fg && !noplug) ? "60" : "30", sub, r, n, sel_i);
     int crash = g && (g->dev.has_crash || g->dev.safe_state > 0 || g->dev.diag_kind >= DIAG_OOM_BOOT);   // its lines use that space
     if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 4, settings_row_guide(a->row, g != 0), th.dim, 0);
 }
