@@ -1595,11 +1595,15 @@ static void *alloc_mbufs(size_t total)
     const size_t reserves[] = { GARLIC_SAFETY_RESERVE, 24ull << 20, 16ull << 20, 8ull << 20, 0 };
     int is_ref = a22_runtime_title();
     int late_ref = is_ref && g_prof.late_mbuf_reg;
-    int n = late_ref ? 5 : (is_ref ? 4 : 1);
+    int late_dm = g_prof.late_dm;
+    // late_dm: same ladder as REF (32/24/16/8 MiB), never the 0 entry. Retried by the caller every 5 s.
+    int n = late_ref ? 5 : ((is_ref || late_dm) ? 4 : 1);
     for (int i = 0; i < n; i++) {
         void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, reserves[i]);
         if (p) {
-            if (i && reserves[i])
+            if (late_dm && !is_ref)
+                lg("alloc_mbufs: late_dm allocated with %u MiB reserve (ladder step %d)\n", (unsigned)(reserves[i] >> 20), i);
+            else if (i && reserves[i])
                 lg("alloc_mbufs: REF used reduced reserve %u MiB (high-memory pool)\n", (unsigned)(reserves[i] >> 20));
             else if (is_ref && !reserves[i])
                 lg("alloc_mbufs: REF allocated with no free-memory reserve in the profiled range\n");
@@ -2407,11 +2411,15 @@ static int ensure_mbufs_registered(int32_t handle)
            g_ngame, max_extra, g_mbuf_stride);
         // REF measurements: after its init only ~5 MiB of DirectMemory is free (2 MiB allocates, 4 MiB does not),
         // so an 8 MiB surface can never appear later. Stop the 5-second retry loop instead of probing forever.
-        if (a22_runtime_title() && ++g_mbuf_fail_n >= MBUF_MAX_FAILS) {
+        // late_dm titles share the counter and give-up state (same ladder, same retry loop).
+        if ((a22_runtime_title() || g_prof.late_dm) && ++g_mbuf_fail_n >= MBUF_MAX_FAILS) {
             g_mbuf_state = -2;
             snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO DMEM 8MB");
-            lg("mbufs lazy: REF gave up after %d attempts; VCFG stays native this session (see ANALYSIS: DirectMemory budget)\n",
-               g_mbuf_fail_n);
+            if (a22_runtime_title())
+                lg("mbufs lazy: REF gave up after %d attempts; VCFG stays native this session (see ANALYSIS: DirectMemory budget)\n",
+                   g_mbuf_fail_n);
+            else
+                lg("mbufs lazy: late_dm gave up after %d attempts; VCFG stays native this session\n", g_mbuf_fail_n);
         }
         return 0;
     }
