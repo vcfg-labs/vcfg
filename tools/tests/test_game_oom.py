@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Source tests for the GAME OOM fixes in debug_hooks.h (field RCA 2026-12-06, no toolchain needed).
+
+1. A crash is a GAME_OOM only when all hold: the last refused AllocDM to the game was 16 MB or more, the crash comes
+   within 50 ms of it, SIGSEGV code=2 (SEGV_ACCERR), and the fault lies in a prot=0 anon region. SELF-ADAPT then
+   keeps the shave.
+2. Every 0x80020023 returned to the game counts in g_dbg_alloc_fail, also while another thread holds g_own_alloc.
+3. The plugin does not release its display reserve for a refused game chunk (removed after review).
+"""
+from __future__ import annotations
+
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source" / "debug_hooks.h"
+
+
+def func_body(src: str, sig: str) -> str:
+    i = src.index(sig)
+    j = src.index("\n{", i)
+    depth, k = 0, j + 1
+    while True:
+        c = src[k]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return src[i:k + 1]
+        k += 1
+
+
+class TestGameOom(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.src = SRC.read_text(encoding="utf-8")
+        cls.hook = func_body(cls.src, "int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t align, "
+                                      "int type, long *phys)\n{")
+        i = cls.src.index("    g_crash_game_oom = 0;")
+        cls.cls_blk = cls.src[i:cls.src.index("// Crash-driven self-adaptation", i)]
+
+    # ---- 1: crash classification, SELF-ADAPT keeps the shave ----
+    def test_classification_needs_all_conditions(self) -> None:
+        blk = self.cls_blk
+        self.assertIn("#define GAME_OOM_CRASH_WINDOW_US 50000ull", self.src)
+        self.assertIn("#define GAME_OOM_MIN_LEN         0x1000000u", self.src)
+        cond = blk[blk.index("if (sig == 11"):blk.index("g_crash_game_oom = 1;")]
+        for c in ("sig == 11", "si_code == 2", "oom_len >= GAME_OOM_MIN_LEN", "us - oom_us <= GAME_OOM_CRASH_WINDOW_US",
+                  "sceKernelVirtualQuery((const void *)si_addr", "vq_oom.unk04 == 0", "!vq_oom.isFlexibleMemory",
+                  "!vq_oom.isDirectMemory", 'strncmp(vq_oom.name, "anon", 4) == 0'):
+            self.assertIn(c, cond)
+        self.assertNotIn("||", cond)
+        self.assertNotIn("SAME_FRAME", self.src)
+        self.assertNotIn("g_game_oom_flip", self.src)
+        self.assertIn('"  GAME_OOM: last AllocDM fail at', blk)
+
+    def test_classification_after_si_fields(self) -> None:
+        h = func_body(self.src, "static void crash_sig_handler(int sig, void *info, void *uctx)\n{")
+        self.assertLess(h.index("uintptr_t si_addr = "), h.index("g_crash_game_oom = 0;"))
+        self.assertLess(h.index("uint64_t us = sceKernelGetProcessTime();"), h.index("g_crash_game_oom = 0;"))
+        self.assertLess(h.index("g_crash_game_oom = 1;"), h.index("char tp_mod[64]"))
+
+    def test_self_adapt_keeps_shave(self) -> None:
+        src = self.src
+        # GAME OOM is ENOMEM-class: it takes the shave-2 ENOMEM branch (keep 2/2, PR #1), not the 2->0 rollback.
+        a = src.index("} else if (g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0) {")
+        b = src.index("} else if (g_cfg.shave_mode == 2) {")
+        self.assertLess(a, b)
+        branch = src[a:b]
+        self.assertIn("g_crash_game_oom", branch)
+        self.assertIn("enomem_keep2 = 1;", branch)
+        self.assertIn('(enomem_keep2 && g_crash_game_oom) ? "game OOM " : ""', src)   # "SELF-ADAPT: game OOM crash"
+        self.assertNotRegex(branch, r"next_shave\s*=\s*0")
+
+    def test_oom_stamp_same_clock(self) -> None:
+        h = self.hook
+        helper = func_body(self.src, "static inline void game_oom_stamp(uint64_t len)\n{")
+        self.assertIn("g_game_oom_len = len;", helper)
+        self.assertIn("g_game_oom_us = sceKernelGetProcessTime();", helper)
+        self.assertNotIn("g_game_oom_us = ", h)   # the hook stamps only through the helper
+        self.assertEqual(h.count("game_oom_stamp(len);"), 2)   # AllocDM hook: normal and own_alloc branch
+        self.assertEqual(h[h.index("void *caller = __builtin_return_address(0);   // once"):].count("__builtin_return_address(0)"), 1)
+        p = h.index('api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p"')
+        self.assertLess(p, h.index("game_oom_stamp(len);"))
+        self.assertNotIn("g_api_ring_last_us", self.src)
+
+    def test_no_reserve_release_for_game_oom(self) -> None:
+        for gone in ("game_oom_release_reserve", "g_game_oom_retry", "g_game_oom_rel_"):
+            self.assertNotIn(gone, self.src)
+
+    # ---- 2: every ENOMEM to the game counts ----
+    def test_alloc_fail_counted_during_own_alloc(self) -> None:
+        h = self.hook
+        i = h.index("} else if ((uint32_t)r == 0x80020023u && g_self_mod_e > g_self_mod_s &&")
+        br = h[i:]
+        self.assertIn("__atomic_add_fetch(&g_dbg_alloc_fail, 1u", br)
+        self.assertIn("(game, own_alloc=%d)", br)
+        self.assertIn("game_oom_stamp(len);", br)
+        inst = func_body(self.src, "static void debug_hooks_install(void)\n{")
+        self.assertIn("g_self_mod_s = g_crash_mods[i].base0;", inst)
+        self.assertLess(inst.index("crash_load_modules();"), inst.index("g_self_mod_s = "))
+        self.assertIn("caller-check disabled", inst)
+
+    def test_self_bounds_vquery_fallback(self) -> None:
+        # field logs: the module list at plugin load holds only eboot.bin / libSceFios2 / libc, never our PRX
+        inst = func_body(self.src, "static void debug_hooks_install(void)\n{")
+        i_list, i_vq = inst.index("g_self_mod_s = g_crash_mods[i].base0;"), inst.index("sceKernelVirtualQuery((const void *)self, 0, &self_vq")
+        i_off, i_set = inst.index("caller-check disabled"), inst.index("vcfg_probe_set_self(g_self_mod_s, g_self_mod_e);")
+        self.assertLess(i_list, i_vq)
+        self.assertLess(i_vq, i_off)
+        self.assertLess(i_off, i_set)
+        vq = inst[inst.index("if (g_self_mod_e <= g_self_mod_s) {"):i_off]
+        for c in ("uintptr_t self = (uintptr_t)&debug_hooks_install;", "(uintptr_t)self_vq.unk01 <= self",
+                  "self < (uintptr_t)self_vq.unk02", "g_self_mod_s = (uintptr_t)self_vq.unk01;",
+                  "g_self_mod_e = (uintptr_t)self_vq.unk02;", 'self_src = "vquery";'):
+            self.assertIn(c, vq)
+        self.assertNotIn("vcfg_classic", inst)   # no lookup by the PRX file name
+        self.assertIn('STAGE("own module bounds 0x%lx..0x%lx (src=%s)"', inst[i_off:i_set])
+
+
+if __name__ == "__main__":
+    unittest.main()

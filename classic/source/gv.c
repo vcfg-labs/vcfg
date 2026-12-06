@@ -216,6 +216,16 @@ static int pm4_readable(const void *p, size_t n, void *u) { (void)u; return mem_
 // flip thread under g_lock, as g_mcw)
 static mcache_t g_mcf;
 static int pm4_readable_fresh(const void *p, size_t n, void *u) { (void)u; g_mcf.n = 0; return mem_okc(&g_mcf, (uintptr_t)p, n, PROT_CPU_READ); }
+// crashfix (CUSA29533): the end of the readable region holding p, from the walk's cache (pm4_readable just filled it
+// for this table; no system query). 0: not cached / not readable (no clamp; readable_fresh still checks the span)
+static uintptr_t pm4_region_end(const void *p, void *u)
+{
+    (void)u;
+    uintptr_t a = (uintptr_t)p;
+    for (uint32_t i = 0; i < g_mcw.n && i < GV_MC_MAX; i++)
+        if (a >= g_mcw.e[i].s && a < g_mcw.e[i].e) return (g_mcw.e[i].prot & PROT_CPU_READ) ? g_mcw.e[i].e : 0;
+    return 0;
+}
 static mcache_t g_mcp;   // profile copies (IO thread)
 static int prof_rd(const void *p, size_t n) { g_mcp.n = 0; return mem_okc(&g_mcp, (uintptr_t)p, n, PROT_CPU_READ); }
 const char *gv_appver(void) { return g_appver; }
@@ -1226,7 +1236,7 @@ int gv_load(void *(*alloc)(size_t, size_t, int))
     if (mode != 8) return 0;
     g_gv_alloc = alloc;
     memset(&R, 0, sizeof(R));
-    R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.clock = pm4_clock;
+    R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.region_end = pm4_region_end; R.pf.clock = pm4_clock;
     R.pf.budget_us = 3000; R.pf.max_dwords = 8u << 20;
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_armed = 1;
@@ -1528,7 +1538,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
     memset(&R, 0, sizeof(R));
-    R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.clock = pm4_clock;
+    R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.region_end = pm4_region_end; R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
     gvs_init_walk(1);
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
@@ -6210,7 +6220,7 @@ void gv_scan_only_start(void)
     g_pin_absent_scans = 0;
     g_last_scan_budget_us = 0;
     memset(&R, 0, sizeof(R));
-    R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.clock = pm4_clock;
+    R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.region_end = pm4_region_end; R.pf.clock = pm4_clock;
     R.pf.budget_us = GVS_WALK_MS * 1000u; R.pf.max_dwords = 8u << 20;
     gvs_init_walk(0);
     g_gv_neo = sceKernelIsNeoMode() ? 1 : 0;
@@ -6380,7 +6390,7 @@ int gv_egomo_load(void *(*alloc)(size_t len, size_t align, int type))
     if (!g_probe) {
         g_gv_alloc = alloc;
         memset(&R, 0, sizeof(R));
-        R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh;
+        R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.region_end = pm4_region_end;
         R.pf.clock = pm4_clock;
         R.pf.budget_us = 10000u;
         R.pf.max_dwords = 8u << 20;

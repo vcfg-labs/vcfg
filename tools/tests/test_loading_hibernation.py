@@ -48,11 +48,13 @@ MAIN_ALLOC_PART2 = extract_between(
     "static size_t dm_avail(size_t align)",
     "static void gpu_init(void)",
 )
-HOOKS_DECLS = extract_between(
+# GAME OOM stamp in the AllocDM hook (HOOKS_CORE): the time is not part of the replayed traces.
+HOOKS_DECLS = "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n" + extract_between(
     HOOKS_H,
     "#define SHAVE_MAX ",
     "// ---- Lock-free API flight ring buffer",
-)
+).replace(  # GAME OOM crash flag: read only by the crash handler, which this harness does not build
+    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom")
 HOOKS_VMAP = extract_between(
     HOOKS_H,
     "// ---- Tracked FlexibleMemory-backed virtual ranges ----",

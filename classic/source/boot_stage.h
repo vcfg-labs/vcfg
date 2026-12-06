@@ -15,6 +15,17 @@ static volatile int g_boot_lines = 0;
 static volatile uint32_t g_boot_lock = 0;
 static volatile int g_in_crash = 0;
 
+// Keep the previous file as dst: only when src exists (a start that wrote nothing must not wipe the older evidence in dst);
+// rename replaces dst, so there is no unlink before it. 0 = rotated, 1 = src absent (nothing done), <0 = rename failed (its code).
+static int boot_rotate_prev(const char *src, const char *dst)
+{
+    int fd = sceKernelOpen(src, 0 /*O_RDONLY*/, 0);
+    if (fd < 0) return 1;
+    sceKernelClose(fd);
+    int r = sceKernelRename(src, dst);
+    return r < 0 ? r : 0;
+}
+
 static void boot_stage(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void boot_stage(const char *fmt, ...)
 {
@@ -49,8 +60,7 @@ static void boot_stage(const char *fmt, ...)
     if (cur_line == 0) {   // the start before is kept as boot-<TITLE>.prev.txt (testers often start a game 2-3 times)
         snprintf(prev, sizeof(prev), LOG_DIR "/boot-%s.prev.txt", g_title_id);
         sceKernelMkdir(LOG_DIR, 0777);
-        sceKernelUnlink(prev);
-        sceKernelRename(path, prev);
+        boot_rotate_prev(path, prev);   // a failure is not loggable here (boot_lock held): the new file simply starts fresh
     }
     int fd = sceKernelOpen(path, cur_line == 0 ? 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/ : 0x209 /*O_WRONLY|O_CREAT|O_APPEND*/, 0666);
     if (fd >= 0) {

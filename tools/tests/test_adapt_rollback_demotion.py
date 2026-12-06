@@ -87,6 +87,7 @@ static fg_config_t g_cfg;
 static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0;
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0, g_dbg_alloc_fail = 0;
+static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set before the block) */
 static char vfs_adapt[1024], vfs_state[16];
 static int sceKernelOpen(const char *p, int flags, int mode) {
     (void)mode;
@@ -195,7 +196,7 @@ def check_fix2() -> None:
 def check_fix3() -> None:
     rd = c_function(MAIN_C, "ss_prev_crash_read")
     assert 'LOG_DIR "/crash-%s.txt"' in rd, "evidence = the crash report crash_sig_handler writes"
-    assert 'LOG_DIR "/crash-%s.txt", g_title_id' in HOOKS_H.split("static void crash_sig_handler", 1)[1][:800]
+    assert 'LOG_DIR "/crash-%s.txt", g_title_id' in HOOKS_H.split("static void crash_sig_handler", 1)[1][:1200]
     pl = MAIN_C[MAIN_C.find("plugin_load(s32 argc"):]
     blk = between(pl, "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);", "} else if (st == SS_TAKE) {")
     no_ev = between(blk, "if (st == SS_DROP_CLASSIC && !ss_prev_crash_read()) {", "} else if (st == SS_DROP_CLASSIC) {")

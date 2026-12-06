@@ -114,11 +114,13 @@ PCOPY_GATE_HAS_MAX_EXTRA = 1 if ("nm < 2 && max_extra >= 2" in MAIN_C or "nm < 2
 HAS_CUSA10249_AUDIO_FIX = 1 if "cusa10249_audio_fix" in HOOKS_H else 0
 HAS_FAMILY_AUDIO_FIX = 1 if "cusa04529_audio_fix" in HOOKS_H else 0
 HAS_CUSA10249_PRO_DEFAULT_AF2 = 1 if "(g_is_neo > 0) ? 2 : 1" in MAIN_C else 0
-HOOKS_DECLS = extract_between(
+# GAME OOM stamp in the AllocDM hook (HOOKS_CORE): the time is not part of the replayed traces.
+HOOKS_DECLS = "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n" + extract_between(
     HOOKS_H,
     "#define SHAVE_MAX ",
     "// ---- Lock-free API flight ring buffer",
-)
+).replace(  # GAME OOM crash flag: read only by the crash handler, which this harness does not build
+    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom")
 HOOKS_VMAP = extract_between(
     HOOKS_H,
     "// ---- Tracked FlexibleMemory-backed virtual ranges ----",

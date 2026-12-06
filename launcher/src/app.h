@@ -11,6 +11,8 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
 enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
 enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT };
+// crash-like findings only: DIAG_INERT (FG off on purpose, game fine) and DIAG_NONE / DIAG_OK are not crashes
+static inline int diag_is_crash(int k) { return k >= DIAG_OOM_BOOT && k != DIAG_INERT; }
 
 // preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1)
 typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq; } Settings;

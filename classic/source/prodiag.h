@@ -9,8 +9,8 @@
 #define PRO_TRY_FILE "/data/bb_probe/pro_try"
 
 // Watchdog thresholds for pro_try (classic 2.36 late-alloc conservative path on PS4 Pro)
-#define PRO_WD_LUMA_MIN       64800u  // mean L3 luma >= 2/255 across 240x135 = 32,400 pixels -> non-black input
-#define PRO_WD_BLACK_CONSEC   8u      // consecutive non-black-input + all-zero-output FG frames -> trip black_frame
+#define PRO_WD_LUMA_MIN       518400u // mean L3 luma >= 16/255 across 240x135 = 32,400 pixels -> clearly lit input (a dark scene at ~4/255 can legitimately give 16 zero mid samples)
+#define PRO_WD_BLACK_CONSEC   30u     // consecutive non-black-input + all-zero-output FG frames -> trip black_frame
 #define PRO_WD_ALLZERO_CONSEC 600u    // ~20 s continuously all-zero with 0 healthy frames ever seen -> trip black_allzero
 #define PRO_WD_HANG_CONSEC    10u     // consecutive FG frames whose previous GPU slot did not finish -> trip gpu_timeout
 #define PRO_WD_GOOD_CLEAR     180u    // healthy non-black FG frames before clearing the pre-armed startup strike

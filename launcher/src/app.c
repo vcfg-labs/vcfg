@@ -284,7 +284,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
         }
     }
     int ry = y + h - 98;
-    if (g->dev.has_crash || g->dev.safe_state > 0 || g->dev.diag_kind >= DIAG_OOM_BOOT) {
+    if (g->dev.has_crash || g->dev.safe_state > 0 || diag_is_crash(g->dev.diag_kind)) {
         draw_text(c, &f->mono, x + p, ry - 14, "! CRASH: SEE 05 DEV", RED, 1);
     } else if (g->dev.reg_deferred) {
         draw_text(c, &f->mono, x + p, ry - 14, "EARLY REG DEFERRED", sub_ink, 1);
@@ -441,7 +441,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
             cat(lab, game_buf(g) == BUF_2BUF ? " / 2-BUF" : " / 3-BUF");
         }
         draw_text_clip(c, &f->mono, M, ty, left - 60, lab, g->dev.manual_mode ? (a->dark_theme ? YEL : RED) : th.dim, 0);
-        if (g->dev.has_crash || g->dev.safe_state > 0 || g->dev.diag_kind >= DIAG_OOM_BOOT) {
+        if (g->dev.has_crash || g->dev.safe_state > 0 || diag_is_crash(g->dev.diag_kind)) {
             draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "! CRASH DETECTED: PRESS TRIANGLE", RED, 0);
             if (g->dev.diag_advice[0]) draw_text_clip(c, &f->mono, M, ty + 72, left - 60, g->dev.diag_advice, a->dark_theme ? YEL : RED, 0);
         } else if (g->dev.reg_deferred) {
@@ -462,7 +462,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     int sel_i = n - 1;   // a->row is a row number (0..7): highlight where it is drawn
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, s->fg ? "60" : "30", s->fg ? "FROM 30" : "NATIVE", r, n, sel_i);
-    int crash = g && (g->dev.has_crash || g->dev.safe_state > 0 || g->dev.diag_kind >= DIAG_OOM_BOOT);   // its lines use that space
+    int crash = g && (g->dev.has_crash || g->dev.safe_state > 0 || diag_is_crash(g->dev.diag_kind));   // its lines use that space
     if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 4, settings_row_guide(a->row, g != 0), th.dim, 0);
 }
 
@@ -798,7 +798,7 @@ static void draw_dev_expanded(Canvas *c, App *a, int top, Game *g, DevCfg *d)
     Fonts *f = a->f;
     int y = top + 58, w = c->w - 2 * M, h = 756;
     uint32_t sub_box = a->dark_theme ? 0xFF11141Bu : 0xFFE4E2DAu;
-    int has_issue = !d->rec_applied && (d->diag_kind >= DIAG_OOM_BOOT || d->has_crash || d->safe_state > 0 || d->rec_mask != 0);
+    int has_issue = !d->rec_applied && (diag_is_crash(d->diag_kind) || d->has_crash || d->safe_state > 0 || d->rec_mask != 0);
     uint32_t adv_col = has_issue ? RED : ((d->rec_applied || d->diag_kind == DIAG_OK) ? BLUE : th.div);
 
     fill_round(c, M, y, w, h, 22, th.panel);
@@ -938,7 +938,7 @@ static void draw_dev(Canvas *c, App *a, int top)
 
     // ---- Block 2: Crash & Log Advisor Box (y+142 .. y+482, height 340) ----
     int ay = y + 142, ah = 340;
-    int has_issue = !d->rec_applied && (d->diag_kind >= DIAG_OOM_BOOT || d->has_crash || d->safe_state > 0 || d->rec_mask != 0);
+    int has_issue = !d->rec_applied && (diag_is_crash(d->diag_kind) || d->has_crash || d->safe_state > 0 || d->rec_mask != 0);
     uint32_t adv_border = has_issue ? RED : ((d->rec_applied || d->diag_kind == DIAG_OK) ? BLUE : th.div);
     fill_round(c, M, ay, lw, ah, 18, th.panel);
     stroke_rect(c, M, ay, lw, ah, 3, adv_border);
@@ -949,7 +949,7 @@ static void draw_dev(Canvas *c, App *a, int top)
     draw_text_clip(c, &f->mono, M + 18, ay + 29, iw, adv_hdr,
                    has_issue || d->rec_applied || d->diag_kind == DIAG_OK ? CREAM : th.ink, 1);
 
-    static const char *st_names[3] = { "0 (EARLY)", "1 (DEFER)", "2 (SAFE)" };
+    static const char *st_names[3] = { "0 (NORMAL)", "1 (DEFER)", "2 (SAFE)" };
     char st_line[64] = "BOOT: ";
     cat(st_line, st_names[d->safe_state >= 0 && d->safe_state <= 2 ? d->safe_state : 0]);
     cat(st_line, d->manual_mode ? " | MODE: CUSTOM" : " | MODE: AUTO");
