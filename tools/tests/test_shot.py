@@ -46,7 +46,9 @@ import shot_convert  # noqa: E402
 def check_source_guards():
     for rel in ("classic/source/shot_live.h", "classic/source/canvas_live.h", "classic/source/main.c"):
         # main.c is stored with CRLF by design (never convert it): normalize before the checks
-        raw = (ROOT / rel).read_bytes().replace(b"\r\n", b"\n")
+        raw = (ROOT / rel).read_bytes()
+        if rel.endswith("main.c"):
+            raw = raw.replace(b"\r\n", b"\n")
         assert b"\r" not in raw, f"{rel} contains stray CR characters"
 
     for rel in ("classic/source/main.c", "classic/source/canvas_live.h"):
