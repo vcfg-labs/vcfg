@@ -264,6 +264,7 @@ int gv_cam_load(void *(*alloc)(size_t, size_t, int))
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable;
     R.pf.readable_fresh = pm4_readable_fresh;   // crash3: uncached check before a table read, as gv.c
+    R.pf.region_end = pm4_region_end;           // crashfix: table reads clamped to their VM region
     R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000u;
     R.pf.max_dwords = 8u << 20;
@@ -862,6 +863,7 @@ static void gvcam_resolve_slot(int bank, int s)
     memset(pf, 0, sizeof(*pf));
     pf->readable = pm4_readable;
     pf->readable_fresh = pm4_readable_fresh;   // crash3: uncached check before a table read
+    pf->region_end = pm4_region_end;           // crashfix: table reads clamped to their VM region
     pf->clock = pm4_clock;
     pf->mode = PM4_TRACK;
     pf->watch_only = 1u;

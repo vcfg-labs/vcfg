@@ -350,6 +350,8 @@ static uint32_t g_lock = 0;
 static uintptr_t g_hm0 = 0, g_hm1 = 0;
 static int mem_ok(uintptr_t a, size_t n, uint32_t flg) { (void)flg; return g_hm0 ? (a >= g_hm0 && a + n <= g_hm1) : (a >= 0x10000u); }
 static int pm4_readable(const void *p, size_t n, void *u) { (void)u; return mem_ok((uintptr_t)p, n, 0); }
+static int pm4_readable_fresh(const void *p, size_t n, void *u) { return pm4_readable(p, n, u); }
+static uintptr_t pm4_region_end(const void *p, void *u) { (void)p; (void)u; return 0; }   /* 0: region unknown */
 static uint64_t pm4_clock(void *u) { (void)u; static uint64_t t = 10; return t++; }
 static void lg(const char *fmt, ...) { (void)fmt; }
 """
@@ -712,6 +714,8 @@ static uint32_t g_lock = 0;
 static uintptr_t g_hm0 = 0, g_hm1 = 0;
 static int mem_ok(uintptr_t a, size_t n, uint32_t flg) { (void)flg; return g_hm0 ? (a >= g_hm0 && a + n <= g_hm1) : (a >= 0x10000u); }
 static int pm4_readable(const void *p, size_t n, void *u) { (void)u; return mem_ok((uintptr_t)p, n, 0); }
+static int pm4_readable_fresh(const void *p, size_t n, void *u) { return pm4_readable(p, n, u); }
+static uintptr_t pm4_region_end(const void *p, void *u) { (void)p; (void)u; return 0; }   /* 0: region unknown */
 static uint64_t pm4_clock(void *u) { (void)u; static uint64_t t = 10; return t++; }
 static void lg(const char *fmt, ...) { (void)fmt; }
 static void vn_event(int a, int b, int c) { (void)a; (void)b; (void)c; }

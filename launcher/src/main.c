@@ -424,12 +424,17 @@ static void add_tail_lines(DevCfg *d, const char *src)
     int lens[64];
     int cnt = 0;
     const char *p = src;
-    while (*p && cnt < 64) {
+    while (*p) {
         while (*p == '\r' || *p == '\n' || *p == ' ') p++;
         if (!*p) break;
         const char *e = p;
         while (*e && *e != '\r' && *e != '\n') e++;
         if (e - p >= 4) {
+            if (cnt == 64) {   // ring: keep the LAST 64 lines, the tail is what matters
+                memmove(lines, lines + 1, 63 * sizeof(lines[0]));
+                memmove(lens, lens + 1, 63 * sizeof(lens[0]));
+                cnt = 63;
+            }
             lines[cnt] = p;
             lens[cnt] = (int)(e - p);
             cnt++;
@@ -557,9 +562,12 @@ static const char *advisor_last(const char *s, const char *key)
     for (const char *p = s ? strstr(s, key) : NULL; p; p = strstr(p + 1, key)) last = p;
     return last;
 }
-static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char *ts)
+static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char *ts, int ts_prev)
 {
-    const char *l = advisor_last(bs, "LADDER step ");
+    // the verdict is written at frame 120, often after the boot log has stopped: the trace file is searched first,
+    // but only the current start's trace (ts_prev: ts is the previous start's .prev fallback, another boot than bs)
+    const char *l = ts_prev ? NULL : advisor_last(ts, "LADDER step ");
+    if (!l) l = advisor_last(bs, "LADDER step ");
     if (!l) return 0;
     char line[400];
     size_t n = 0;
@@ -724,10 +732,12 @@ static void refresh_dev_status(Game *g)
     }
     snprintf(path, sizeof(path), CFGDIR "/trace-%s.txt", g->id);
     unsigned char *tb = read_all(path, &tn);
+    int ts_prev = 0;   // the trace below is the previous start's .prev fallback
     if (!tb || tn < 8) {
         free(tb);
         snprintf(path, sizeof(path), CFGDIR "/trace-%s.prev.txt", g->id);
         tb = read_all(path, &tn);
+        ts_prev = 1;
     }
 
     d->diag_kind      = DIAG_NONE;
@@ -803,7 +813,7 @@ static void refresh_dev_status(Game *g)
     // alloc_dm logs a FAILED line for each range it tries; only a failure gpu_init never recovered from is OOM.
     int alloc_dm_oom   = (strstr(bs, "alloc_dm FAIL") != NULL && strstr(bs, "gpu_init ok") == NULL);
 
-    if (!cb && advisor_ladder(d, g->id, bs, ts)) {
+    if (!cb && advisor_ladder(d, g->id, bs, ts, ts_prev)) {
         // the plugin's own frame-120 verdict of the last start explains it better than the rules below (2.37+)
     } else if (cb) {
         const char *sig = strstr(cs, "SIGBUS") ? "SIGBUS" :
@@ -1037,7 +1047,8 @@ static void refresh_dev_status(Game *g)
             snprintf(d->step3, sizeof(d->step3), "3. Uncapped 35-45 FPS? Set FPS Lock -> 30 FPS.");
         }
     } else if (bb || tb) {
-        d->diag_kind = DIAG_INERT;
+        // INERT only when a log really says so; a plain "no FG frames yet" boot is not an inert verdict
+        d->diag_kind = has_inert_log ? DIAG_INERT : DIAG_NONE;
         if (has_hdr_inert) {
             d->rec_manual = 0;
             snprintf(d->diag_cause, sizeof(d->diag_cause), "PS4 HDR10 OUTPUT IS ENABLED");
@@ -1056,7 +1067,7 @@ static void refresh_dev_status(Game *g)
             d->rec_reg_mode   = 1;
             d->rec_pace_order = 2;
             d->rec_post_mid   = 1;
-            d->rec_fps_lock   = 0;
+            d->rec_fps_lock   = 0;   // dev index 0 = 30 FPS (k_dev_locks)
             d->rec_row        = 6;
             snprintf(d->diag_cause, sizeof(d->diag_cause), "UNLOCKED / 60 FPS NATIVE DETECTED");
             snprintf(d->diag_stage, sizeof(d->diag_stage), "FG AUTO-PAUSED ABOVE 48 FPS");

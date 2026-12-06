@@ -49,6 +49,7 @@ void prof_game_frame(uint32_t draws);                   // gv: a scan saw a game
 void prof_target(uint64_t addr, uint64_t bytes, const char *desc);   // gv: a candidate target to sample
 void prof_io_tick(const char *title, const char *ver, uint64_t now);
 int prof_enabled(void);
+void prof_stop(const char *why);                        // crashfix: FG inert this boot -> no more copies (IO thread)
 // readable check for the IO thread's copies (set by gv.c: its own VirtualQuery based check); NULL = nothing copied
 void prof_set_readable(int (*fn)(const void *p, size_t n));
 // the statistics line (calls / dw per frame: min, max, histogram), for the header / STATS records

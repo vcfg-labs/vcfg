@@ -2,6 +2,7 @@
 // entries, nested IBs, descriptor tables); every packet size is checked against the end of its buffer; the walk
 // stops at f->max_dwords or f->budget_us. Nothing here writes to game memory.
 #include "pm4scan.h"
+#include "probe_guard.h"
 #include <string.h>
 #include <emmintrin.h>
 #include <smmintrin.h>
@@ -13,7 +14,7 @@
 // The 16-byte rounding of both ends stays inside the pages the caller checked (page size is a multiple of 16).
 #define PM4_TBL_DW 128u
 __attribute__((target("sse4.1")))
-static void pm4_snap(uint32_t *dst, const uint32_t *src, uint32_t dw)
+static void pm4_snap_raw(uint32_t *dst, const uint32_t *src, uint32_t dw)
 {
     __m128i tmp[(PM4_TBL_DW * 4u + 32u) / 16u];
     if (dw > PM4_TBL_DW) dw = PM4_TBL_DW;
@@ -22,6 +23,19 @@ static void pm4_snap(uint32_t *dst, const uint32_t *src, uint32_t dw)
     if (n > sizeof(tmp) / sizeof(tmp[0])) n = (uint32_t)(sizeof(tmp) / sizeof(tmp[0]));
     for (uint32_t i = 0; i < n; i++) tmp[i] = _mm_stream_load_si128((__m128i *)(s0 + (uintptr_t)i * 16u));
     memcpy(dst, (const uint8_t *)tmp + (a - s0), (size_t)dw * 4u);
+}
+// crashfix (CUSA29533): every table read is pm4_snap_safe: pm4_snap_raw under the per-thread fault guard (probe_guard.h).
+// The game can release the table's memory between readable_fresh and the read (its submit thread). A fault there sets
+// the caller's dword count to 0 (nothing of the copy is used) and counts tables_gone. Inside pm4_walk_entry's guard
+// (below) the nested call runs unguarded and a fault ends the whole entry instead (probe_guard.c: no nested slots).
+typedef struct { uint32_t *d; const uint32_t *s; uint32_t dw; } pm4_snap_arg_t;
+static void pm4_snap_fn(void *a) { pm4_snap_arg_t *c = (pm4_snap_arg_t *)a; pm4_snap_raw(c->d, c->s, c->dw); }
+static void pm4_snap_safe(pm4_frame_t *f, uint32_t *dst, const uint32_t *src, uint32_t *dw)
+{
+    pm4_snap_arg_t c = { dst, src, *dw };
+    if (vcfg_probe_call(pm4_snap_fn, &c)) return;
+    f->tables_gone++;
+    *dw = 0;
 }
 
 #define PKT_TYPE(h)   ((h) >> 30)
@@ -443,7 +457,7 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
     const uint32_t *tb = (const uint32_t *)(uintptr_t)p;
     uint32_t max_dw = readable_table_dwords(f, tb);
     uint32_t tl[PM4_TBL_DW];
-    if (max_dw) { pm4_snap(tl, tb, max_dw); tb = tl; }
+    if (max_dw) { pm4_snap_safe(f, tl, tb, &max_dw); tb = tl; }
     for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) taa_tex_add(f, e, tb + j);
     for (uint32_t j = 0; j + 2u <= max_dw && j < 32u; j += 2u) {
         uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
@@ -453,7 +467,7 @@ static void taa_table(pm4_frame_t *f, uint64_t p)
         const uint32_t *tb2 = (const uint32_t *)(uintptr_t)p2;
         uint32_t max_dw2 = readable_table_dwords(f, tb2);
         uint32_t tl2[PM4_TBL_DW];
-        if (max_dw2) { pm4_snap(tl2, tb2, max_dw2); tb2 = tl2; }
+        if (max_dw2) { pm4_snap_safe(f, tl2, tb2, &max_dw2); tb2 = tl2; }
         for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) taa_tex_add(f, e, tb2 + k);
     }
 }
@@ -721,11 +735,15 @@ static int tbl_seen(pm4_frame_t *f, uint64_t p)
 }
 
 static uint32_t readable_table_dwords_(pm4_frame_t *f, const uint32_t *tb);
-// crash2: the span pm4_snap will read (rounded to 16 bytes at both ends, as pm4_snap does) is checked again without the
+// crash2: the span pm4_snap_raw will read (rounded to 16 bytes at both ends, as pm4_snap_raw does) is checked again without the
 // cache right before the read; a span that is gone or protected now is not read
 static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb)
 {
     uint32_t n = readable_table_dwords_(f, tb);
+    if (n && f->region_end) {   // crashfix (CUSA29533): never read past the end of the region the table starts in
+        uintptr_t re = f->region_end(tb, f->user), a0 = (uintptr_t)tb;
+        if (re > a0 && (re - a0) / 4u < n) n = (uint32_t)((re - a0) / 4u);
+    }
     if (!n || !f->readable_fresh) return n;
     uintptr_t a = (uintptr_t)tb, s0 = a & ~(uintptr_t)15u, e0 = (a + (uintptr_t)n * 4u + 15u) & ~(uintptr_t)15u;
     if (!f->readable_fresh((const void *)s0, (size_t)(e0 - s0), f->user)) { f->tables_gone++; return 0; }
@@ -1239,7 +1257,7 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
         uint32_t max_dw = readable_table_dwords(f, tb);
         if (!max_dw) continue;
         uint32_t tl[PM4_TBL_DW];
-        pm4_snap(tl, tb, max_dw); tb = tl;   // one read of the game's table; everything below works on the copy
+        pm4_snap_safe(f, tl, tb, &max_dw); tb = tl;   // one read of the game's table; everything below works on the copy
         f->tables_read++;
         uint32_t th_tb0 = f->tsharp_hits;
         for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) tsharp_match(f, tb + j, cs);
@@ -1275,7 +1293,7 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
             uint32_t max_dw2 = readable_table_dwords(f, tb2);
             if (!max_dw2) continue;
             uint32_t tl2[PM4_TBL_DW];
-            pm4_snap(tl2, tb2, max_dw2); tb2 = tl2;
+            pm4_snap_safe(f, tl2, tb2, &max_dw2); tb2 = tl2;
             f->tables_read++;
             uint32_t th_tb2 = f->tsharp_hits;
             uint32_t nvsh2 = 0;
@@ -1714,7 +1732,7 @@ static int pm4_jump_level_ok(const pm4_frame_t *f, int d, const uint32_t *base, 
     return 0;
 }
 
-int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t entry)
+static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t entry)
 {
     if (f->abort) return f->abort;
     f->entries++;
@@ -1953,6 +1971,31 @@ int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t en
             f->stop_dbase[k] = (uint64_t)(uintptr_t)st[k].base;
         }
     }
+    return f->abort;
+}
+
+// crashfix (CUSA29533): the walk reads the DCB, its IBs (headers, packet bodies, pm4_sync / chain scans, the stop
+// point), LOAD_*_REG sources and camera-watch V# / pointers in place, each after f->readable(); the game can decommit
+// such a page between that check and the read. The whole entry runs under one per-thread fault guard (probe_guard.h):
+// one setjmp + thread-id lookup per walked entry, no copy and no per-dword cost; a successful walk is unchanged. A fault
+// (here or in a nested pm4_snap_safe) ends this entry like an unreadable DCB: PM4_ABORT_UNREADABLE (never TIME, so the
+// resume cursor does not use the half-written stop point), tables_gone++, the entry's walk time still counted.
+typedef struct { pm4_frame_t *f; const uint32_t *dcb; uint32_t ndw; int32_t entry; int rc; } pm4_walk_arg_t;
+static void pm4_walk_fn(void *a)
+{
+    pm4_walk_arg_t *c = (pm4_walk_arg_t *)a;
+    c->rc = pm4_walk_entry_raw(c->f, c->dcb, c->ndw, c->entry);
+}
+int pm4_walk_entry(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw, int32_t entry)
+{
+    if (f->abort || f->xskip_now || !dcb || !ndw) return pm4_walk_entry_raw(f, dcb, ndw, entry);   // reads nothing
+    uint32_t us0 = f->us;
+    pm4_walk_arg_t c = { f, dcb, ndw, entry, PM4_OK };
+    if (vcfg_probe_call(pm4_walk_fn, &c)) return c.rc;
+    f->tables_gone++;
+    if (f->clock) f->us = us0 + (uint32_t)(f->clock(f->user) - f->t_start);
+    f->abort = PM4_ABORT_UNREADABLE; f->abort_at_dw = f->dwords;
+    f->stop_call = f->calls ? f->calls - 1u : 0u; f->stop_entry = entry >= 0 ? (uint32_t)entry : 0u;
     return f->abort;
 }
 

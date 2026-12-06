@@ -544,6 +544,9 @@ static volatile int g_pro_cv_cleared = 0;  // the strike was removed: the try su
 static int g_pro_gate_code = -1;           // prodiag.h PRO_G_* of this start's frame-120 check, -1 = not reached
 static int g_pro_gate_said = 0;            // the Pro reason was put on screen (VN_PRO): the ladder adds no second text
 static const char *g_ladder_tag_last = "none";   // the tag of the frame-120 ladder line (for the PROTRY line)
+// crashfix: 1 = the frame-120 ladder ruled that no FG runs this boot (classic_refused / scan_only / classic_memo); the
+// IO thread then stops the profile copier (its game-memory reads only risk a crash, CUSA37321 field crash in prof_copy)
+static volatile int g_prof_fg_none = 0;
 static uint32_t tile_idx_now(void)
 {
     uint32_t base = (g_attr.tilingMode == 0) ? 10u : 8u;
@@ -5408,7 +5411,13 @@ static void *io_thread(void *arg)
             vn_fg_decide(fg_live_now());
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
-            if (!gv_search_locked()) {
+            if (__atomic_load_n(&g_prof_fg_none, __ATOMIC_ACQUIRE)) {
+                static int prof_stopped = 0;   // crashfix: FG inert this boot -> no profile copies of game memory
+                if (!prof_stopped) {
+                    static const char pwhy[] = "FG inert this boot (LADDER): profile copier off";
+                    prof_stopped = 1; prof_stop(pwhy); lg("prof_stop: %s\n", pwhy);
+                }
+            } else if (!gv_search_locked()) {
                 prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
                 static int prof_hdr = 0; static uint64_t prof_state_t = 0;
                 uint32_t prof_flips = g_flips + g_vo_submit_flips;
@@ -5421,6 +5430,11 @@ static void *io_thread(void *arg)
                     prof_hdr = 1;
                 }
             }
+        }
+        {   // crashfix: recovered probe-guard faults (addr, RIP, tid), each logged once, the first VCFG_PROBE_NREC only
+            static unsigned pg_cur = 0;
+            char pgl[400];
+            if (vcfg_probe_fault_fmt(pgl, sizeof(pgl), &pg_cur)) lg("%s\n", pgl);
         }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
         int inert_due = g_cc_iolazy ? (!inert_checked && io_now - io_t0 >= CC_IO_INERT_US) : (poll_n == 5000);
@@ -7013,6 +7027,7 @@ static void ladder_finish_frame120(uint32_t handle)
             const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
             step = 4;
             tag = "classic_memo";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             if (g_cv_fail_short > 0u) {
                 snprintf(why_buf, sizeof(why_buf),
                          "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch",
@@ -7038,6 +7053,7 @@ static void ladder_finish_frame120(uint32_t handle)
             else if (!fg_res_supported(g_bw, g_bh)) cf = "CANVAS RES";
             step = 5;
             tag = "scan_only";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             if (g_cv_fail_short > 0u) {
                 // The player is told to restart only when the next start will really TRY the early display reserve: the
                 // memo is on the disk (a failed write leaves none, though g_ss_refused is 1) and the profile lets
@@ -7080,6 +7096,7 @@ static void ladder_finish_frame120(uint32_t handle)
                      cw[0] ? cw : "NO MBUF");
             step = 5;
             tag = "classic_refused";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             why = why_buf;
         } else if (g_detected_60fps) {
             step = 5;
@@ -7098,6 +7115,7 @@ static void ladder_finish_frame120(uint32_t handle)
                      cw[0] ? cw : "NO MBUF");
             step = 5;
             tag = "classic_refused";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             why = why_buf;
         }
     } else {
@@ -7140,11 +7158,15 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     char safe_reason[sizeof(g_inert_reason)];
     if (!g_late60_active && g_safe_early) {
         safe_marker(2);
-        char cpath[64];
+        char cpath[64], ppath[72];
         snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
-        sceKernelUnlink(cpath);
-        STAGE("safe mode: the early start reached frame %d (%s) -> marker & stale crash removed", INJECT_AFTER_FLIPS,
-              from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip");
+        snprintf(ppath, sizeof(ppath), LOG_DIR "/crash-%s.prev.txt", g_title_id);
+        // keep the previous start's crash report as .prev (field evidence) only if one exists: a healthy boot leaves .prev alone
+        int rot = boot_rotate_prev(cpath, ppath);
+        STAGE("safe mode: the early start reached frame %d (%s) -> marker set; crash report %s", INJECT_AFTER_FLIPS,
+              from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
+              rot == 0 ? "rotated to .prev" : rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
+        if (rot < 0) lg("crash rotate %s -> %s failed: ret 0x%x\n", cpath, ppath, (unsigned)rot);
     }
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
@@ -10471,11 +10493,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         g_fgp = fp;
         g_fgp_why = fgp_why;
+        // crashfix stopgap (debug_hooks.h cv_denied_title): AUTO never takes the canvas for a title on that list
+        int cv_denied = fp == FGP_AUTO && m == 8 && !g_bench_enabled && cv_denied_title();
+        if (cv_denied) STAGE("canvas denied for title %s (known GPU fault): AUTO starts classic 2.36", g_title_id);
         int fp_np = fp;   // PROPATH: the value the netpool / canvas helpers see (a Pro start on classic: CLASSIC)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             const char *pw = 0;
             int memo_now = (fp == FGP_AUTO) ? classic_memo_read(0, 0) : 0;
+            if (cv_denied) memo_now = 1;   // as a canvas refusal: classic 2.36 (cv_denied implies AUTO)
             int pp = g_pro_try ? FGP_PRO_CLASSIC : fgp_pro_start(fp, pro_cv_struck, pro_cls_struck, memo_now, &pw);
+            if (cv_denied && pp == FGP_PRO_CLASSIC && !g_pro_try) pw = "canvas denied for title (known GPU fault)";
             g_pro_auto = fp == FGP_AUTO;
             g_pro_cv_try = pp == FGP_PRO_CANVAS;
             g_pro_cv_struck = fp == FGP_NEW && pro_cv_struck;   // NEW: paused; AUTO: a struck canvas went to classic
@@ -10521,6 +10548,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_memo_boots = fgp_memo_boots(g_memo_boots, fp);   // ENGSEL: NEW / CLASSIC read no memo (AUTO: unchanged)
         int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;
         if (has_memo) g_canvas_mode = 0;
+        if (cv_denied) g_canvas_mode = 0;   // crashfix stopgap: classic 2.36, the pool is not requested (np_start)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             if (g_pro_try) {
                 // Opt-in Pro trial: most conservative classic 2.36 path (0 early DM, deferred f120 separate group, 1 mid buffer, Quality 2x, watchdog armed)
@@ -10583,6 +10611,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
                   fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :
+                  cv_denied ? "canvas denied for title (known GPU fault)" :
                   has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
         g_late60_done = 0;
         g_late60_req = 0;
