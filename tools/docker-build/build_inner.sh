@@ -78,7 +78,11 @@ rm -rf "$ST"; mkdir -p "$ST/sce_sys/about" "$ST/sce_module" "$ST/plugins" "$ST/a
 FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -O2 -Wall -Wno-unused-function -Werror=format
     -D_BSD_SOURCE=1 -D__BSD_VISIBLE=1 -D__PS4__=1 -DOO=1 "-DVCFG_VER=$PKGVER" -isysroot "$TC" -isystem "$TC/include" "-I$SDK/include")
 OBJS=()
-for f in main ui app; do clang "${FL[@]}" -c "$L/src/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
+for f in main ui app update_crypto update_client; do clang "${FL[@]}" -c "$L/src/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
+# Monocypher Ed25519 verifier used by update_crypto.c (required, as in build_pkg.ps1).
+for f in monocypher monocypher-ed25519; do
+  clang "${FL[@]}" "-I$L/third_party" -c "$L/third_party/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o")
+done
 ld.lld -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr "$TC/lib/crt1.o" "${OBJS[@]}" \
   -L "$TC/lib" -L "$SDK" -lGoldHEN_Hook -lc -lkernel -lSceVideoOut -lScePad -lSceUserService -lSceSysmodule -lSceSystemService \
   -o "$B/launcher.elf"
