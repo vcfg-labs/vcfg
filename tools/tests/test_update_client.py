@@ -1112,6 +1112,9 @@ def main() -> int:
         sys.stdout.flush()
         os.execve(sys.executable, [sys.executable, "-u", *sys.argv], env)
     print(f"[INFO] Host clang ASan+UBSan: {'ENABLED (' + str(san_dir) + ')' if san_dir else 'UNAVAILABLE'}")
+    if not san_dir and os.environ.get("VCFG_REQUIRE_SAN") == "1":
+        print("[FAIL] VCFG_REQUIRE_SAN=1 but no ASan/UBSan runtime was found")
+        return 1
 
     with tempfile.TemporaryDirectory() as td:
         base = pathlib.Path(td)

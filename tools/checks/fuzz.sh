@@ -11,8 +11,8 @@ TARGETS=("$@")
 IMAGE=${FUZZ_IMAGE:-vcfg-build:oo054-llvm18-hostc}
 
 if [ "${FUZZ_INSIDE:-0}" != 1 ]; then
-    exec docker run --rm --cpus=1.5 --memory=3g --memory-swap=3g -u "$(id -u):$(id -g)" -e HOME=/tmp -e FUZZ_INSIDE=1 \
-        -v "$WT":/src -w /src "$IMAGE" bash tools/checks/fuzz.sh /src "$SECS" "${TARGETS[@]}"
+    exec docker run --rm ${VCFG_DOCKER_LIMITS:---cpus=1.5 --memory=3g --memory-swap=3g} -u "$(id -u):$(id -g)" -e HOME=/tmp -e FUZZ_INSIDE=1 \
+        -v "$WT":/src -w /src "$IMAGE" bash tools/checks/fuzz.sh /src "$SECS" ${TARGETS[@]+"${TARGETS[@]}"}
 fi
 
 cd "$WT"

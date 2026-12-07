@@ -11,7 +11,7 @@ SEED=${3:-}
 IMAGE=${ASAN_IMAGE:-vcfg-build:oo054-llvm18-hostc}
 
 if [ "${ASAN_INSIDE:-0}" != 1 ]; then
-    exec docker run --rm --cpus=1.5 --memory=3g --memory-swap=3g -u "$(id -u):$(id -g)" -e HOME=/tmp -e ASAN_INSIDE=1 \
+    exec docker run --rm ${VCFG_DOCKER_LIMITS:---cpus=1.5 --memory=3g --memory-swap=3g} -u "$(id -u):$(id -g)" -e HOME=/tmp -e ASAN_INSIDE=1 \
         -v "$WT":/src -w /src "$IMAGE" bash tools/checks/asan.sh /src "$ITERS" $SEED
 fi
 
@@ -34,7 +34,7 @@ done
 
 # test_update_client.py needs git (part of the hostc image)
 if command -v git >/dev/null 2>&1; then
-    step "test_update_client.py (ASan+UBSan)" python3 tools/tests/test_update_client.py
+    step "test_update_client.py (ASan+UBSan)" env VCFG_REQUIRE_SAN=1 python3 tools/tests/test_update_client.py
 else
     echo "NOT RUN: test_update_client.py needs git, missing in this environment (rebuild the hostc image: tools/docker-build/build-images.sh)"; rc=1
 fi

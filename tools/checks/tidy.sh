@@ -37,5 +37,5 @@ if [ "${1:-}" = "--inner" ]; then
   exit
 fi
 R=$(cd "${1:?usage: tidy.sh <worktree>}" && pwd)
-exec docker run --rm --cpus=1.5 --memory=3g --memory-swap=3g -v "$R:$R:ro" -w "$R" \
+exec docker run --rm ${VCFG_DOCKER_LIMITS:---cpus=1.5 --memory=3g --memory-swap=3g} -v "$R:$R:ro" -w "$R" \
   "${TIDY_IMAGE:-vcfg-build:oo054-llvm18-hostc}" bash "$R/tools/checks/tidy.sh" --inner "$R"
