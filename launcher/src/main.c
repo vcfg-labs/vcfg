@@ -78,7 +78,7 @@ static const Supported k_sup[] = {
     { "CUSA08344", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA10454", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA11100", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
-    { "CUSA15090", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
+    { "CUSA15090", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
     { "CUSA18723", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA36375", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA06548", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
@@ -107,6 +107,7 @@ static const Supported k_sup[] = {
     { "CUSA02962", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA01004", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA19035", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // unsupported: crashes in the hook trampoline even in safe state 2
+    { "CUSA20133", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
 };
 #define NSUP (int)(sizeof(k_sup) / sizeof(k_sup[0]))
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
