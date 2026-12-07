@@ -634,6 +634,15 @@ static volatile uint32_t g_st_gv_frames = 0, g_st_gv_hits = 0;   // real frames 
 static volatile int g_st_gv_active = 0;      // more than half of the last ~0.25 s window (io thread)
 static void opt_state_now(const fg_config_t *c, OptState *s);
 static void opt_log_effective(const char *why);
+#include "fg_state.h"
+// FGSTATE (fg_state.h): the latest reason a real frame went out without a generated frame (FGW_NONE: generated) and
+// how many real frames reached that decision. Written by the flip hooks, read by the monitor thread only.
+static volatile uint32_t g_fgs_why = 0, g_fgs_noted = 0;
+static inline void fgs_note(uint32_t why)
+{
+    __atomic_store_n(&g_fgs_why, why, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_fgs_noted, 1u, __ATOMIC_RELAXED);
+}
 
 // FTRACE (pace_policy.h): one 3 x 32-bit record per real frame, only while the debug log is on. The hook writes the
 // hand-over / submit / own time, the monitor adds the time on screen and the vblanks held, the io thread prints them.
@@ -5774,11 +5783,28 @@ static void *mon_thread(void *arg)
             uint32_t cn_ = __atomic_exchange_n(&g_cpu_n, 0u, __ATOMIC_ACQ_REL);
             uint32_t csum_ = __atomic_exchange_n(&g_cpu_sum_us, 0u, __ATOMIC_ACQ_REL);
             uint32_t cmax_ = __atomic_exchange_n(&g_cpu_max_us, 0u, __ATOMIC_ACQ_REL);
+            // FGSTATE (#13): "on" only when generated frames were on screen in this window; set up but none shown ->
+            // "paused (<reason>)", one FGSTATE line per change. Not set up -> "off" as before.
+            static FgsTrack fgs_trk;
+            static uint32_t fgs_noted0, fgs_flips0;
+            uint32_t fgs_mids = g_hist[0][0] + g_hist[0][1] + g_hist[0][2] + g_hist[0][3];
+            uint32_t fgs_noted = __atomic_load_n(&g_fgs_noted, __ATOMIC_RELAXED), fgs_flips = g_flips + g_vo_submit_flips;
+            uint32_t fgs_why = fgs_window_why(__atomic_load_n(&g_fgs_why, __ATOMIC_RELAXED), fgs_flips != fgs_flips0,
+                                              fgs_noted != fgs_noted0);
+            fgs_noted0 = fgs_noted;
+            fgs_flips0 = fgs_flips;
+            if (fgs_step(&fgs_trk, fgs_mids != 0)) {
+                if (fgs_trk.on) lg("FGSTATE on f=%u n=%u\n", fgs_flips, fgs_trk.n);
+                else lg("FGSTATE off reason=%s f=%u n=%u\n", fgs_why_name(fgs_why), fgs_flips, fgs_trk.n);
+            }
+            int lat_fg_set = (g_cfg.framegen && !g_fg_off && g_fmt_supported && g_mbuf_state == 1 && !g_inert_reason[0]);
+            char lat_fg_b[32];
+            const char *lat_fg = fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why);
             lgd("LATENCY real frame hand-over -> on screen: avg %.1f max %.1f ms (pace %.1f/%.1f vout %.1f/%.1f) (%llu frames) | FG %s preset %d | pending max %d\n",
                g_lat_n ? (double)g_lat_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_max / 1000.0,
                g_lat_n ? (double)g_lat_pace_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_pace_max / 1000.0,
                g_lat_n ? (double)g_lat_vout_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_vout_max / 1000.0,
-               (unsigned long long)g_lat_n, (g_cfg.framegen && !g_fg_off && g_fmt_supported && g_mbuf_state == 1 && !g_inert_reason[0]) ? "on" : "off", g_cfg.preset, pend_max);
+               (unsigned long long)g_lat_n, lat_fg, g_cfg.preset, pend_max);
             g_lat_sum = g_lat_n = g_lat_max = 0;
             g_lat_pace_sum = g_lat_pace_max = g_lat_vout_sum = g_lat_vout_max = 0;
             lgd("CADENCE (vblanks on screen) mid 1:%u 2:%u 3:%u 4+:%u | real 1:%u 2:%u 3:%u 4+:%u | refresh %.3f Hz | "
@@ -7415,6 +7441,24 @@ static void late60_note_good_fg_frame(void)
     }
 }
 
+// FGSTATE: why can_fg8 && want_fg is false, from the same terms (read only: g_mbuf_state, not mbufs_ready, which
+// the gate already ran)
+static uint32_t fgs_gate_why_now(void)
+{
+    FgsGate g = {
+        g_inert_reason[0] ? (strncmp(g_inert_reason, "INERT: SAFE", 11) == 0 ? 2 : 1) : 0,
+        g_fg_off && !(!g_canvas_mode && g_ab_x_flag), g_cfg.framegen,
+        g_detected_60fps && !(g_cfg.fps_lock == 30 && !g_auto_route), __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE),
+        g_inject_on == 8, g_work != NULL, g_sh8_ok, g_fmt_supported, fg_res_supported(g_bw, g_bh),
+        g_prev_idx < game_idx_end(), g_mbuf_state == 1 };
+    return fgs_gate_why(&g);
+}
+static uint32_t fgs_canvas_why_now(void)
+{
+    return fgs_canvas_why(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE), __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0,
+                          cv_gov_tier == CV_GOV_OFF, cv_stop_why);
+}
+
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
@@ -7481,6 +7525,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         late60_flip_step(handle, 0);
 
     if (on_sub_hibernation_gate(g_flips)) {
+        fgs_note(FGW_HIBERNATION);
         g_prev2_idx = g_prev_idx;
         g_prev_idx = index;
         uint64_t t_sub_hib = sceKernelGetProcessTime();
@@ -7682,6 +7727,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
 
                 g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
+                fgs_note(can_fg8 && want_fg ? FGW_NONE : fgs_gate_why_now());
                 if (!(can_fg8 && want_fg)) {
                     pyr_cache_invalidate();
                 }
@@ -7696,7 +7742,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         second_flip = 1;
                         g_slot_three[slot] = 0;
                         __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE);
-                    }
+                    } else fgs_note(fgs_canvas_why_now());
                 } else if (can_fg8 && want_fg) {
                     g_inert_reason[0] = 0;
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
@@ -8396,6 +8442,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         late60_flip_step((uint32_t)handle, 1);
 
     if (on_sub_hibernation_gate(vf + g_flips)) {
+        fgs_note(FGW_HIBERNATION);
         g_prev2_idx = g_prev_idx;
         g_prev_idx = u_idx;
         uint64_t vo_t_hib = sceKernelGetProcessTime();
@@ -8426,6 +8473,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             g_st_fg_frames++; if (can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
+            fgs_note(can_fg8 && want_fg ? FGW_NONE : fgs_gate_why_now());
 
             if (can_fg8 && want_fg && g_canvas_mode) {
                 on_flip_2buf_track(u_idx);
@@ -8436,7 +8484,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     flip_idx = mid;
                     second_flip = 1;
                     __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE);
-                }
+                } else fgs_note(fgs_canvas_why_now());
             } else if (can_fg8 && want_fg) {
                 g_inert_reason[0] = 0;
                 uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
