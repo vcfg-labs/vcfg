@@ -23,8 +23,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUT = ROOT / "build" / "tests" / "update_client_host"
-CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-LLVM = pathlib.Path(CFG["llvm_bin"])
+# Windows (default): config.json llvm_bin, clang.exe, --target=x86_64-pc-windows-msvc, .dll, ASan runtime DLL dir.
+# Linux host build (sys.platform != win32, e.g. the vcfg-build hostc image): clang from $VCFG_HOST_CC (default clang-18),
+# native x86_64 Linux, -fsanitize=address,undefined -fno-sanitize-recover=all, .so; the python process runs with the ASan
+# + UBSan runtimes LD_PRELOADed (re-exec in main) because the ctypes-loaded .so is not the main executable.
+WIN_HOST = sys.platform == "win32"
+_cfg_path = ROOT / "config.json"
+CFG = json.loads(_cfg_path.read_text(encoding="utf-8")) if (WIN_HOST or _cfg_path.exists()) else {}
+LLVM = pathlib.Path(CFG["llvm_bin"]) if WIN_HOST else pathlib.Path("llvm-bin-unset")  # KeyError on Windows without config.json, as before
+CLANG = str(LLVM / "clang.exe") if WIN_HOST else os.environ.get("VCFG_HOST_CC", "clang-18")
+TARGET_ARGS = ["--target=x86_64-pc-windows-msvc"] if WIN_HOST else ["-fPIC"]
+NETLIBS = ["-lws2_32"] if WIN_HOST else []
+EXE = ".exe" if WIN_HOST else ".bin"
+DLL_EXT = ".dll" if WIN_HOST else ".so"
 sys.path.insert(0, str(ROOT / "tools" / "update"))
 import keygen  # noqa: E402
 import publish as pub  # noqa: E402
@@ -71,7 +82,11 @@ C_WRAPPER = r'''
 #include "update_sha256.h"
 #include "app.h"
 
+#ifdef _WIN32
 #define DLLEXPORT __declspec(dllexport)
+#else
+#define DLLEXPORT __attribute__((visibility("default")))
+#endif
 
 typedef int (*PyFsOpFn)(const char *op, const char *a, const char *b);
 typedef int (*PyWriteLimitFn)(const char *path, size_t nbytes);
@@ -542,7 +557,30 @@ FS_OP_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p,
 WL_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t)
 
 
+def host_san_flags(san_dir: pathlib.Path | None) -> list[str]:
+    if not san_dir:
+        return ["-O2"]
+    flags = ["-O1", "-g", "-fsanitize=address,undefined"]
+    if not WIN_HOST:
+        flags += ["-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+    return flags
+
+
+def linux_san_preload() -> str:
+    libs = []
+    for name in ("libclang_rt.asan-x86_64.so", "libclang_rt.ubsan_standalone-x86_64.so"):
+        r = subprocess.run([CLANG, f"-print-file-name={name}"], capture_output=True, text=True)
+        p = r.stdout.strip()
+        if r.returncode != 0 or not os.path.isabs(p) or not os.path.exists(p):
+            return ""
+        libs.append(p)
+    return ":".join(libs)
+
+
 def find_asan_runtime_dir() -> pathlib.Path | None:
+    if not WIN_HOST:
+        pre = linux_san_preload()
+        return pathlib.Path(pre.split(":")[0]).parent if pre else None
     clang_lib = LLVM.parent / "lib" / "clang"
     if not clang_lib.is_dir():
         return None
@@ -553,7 +591,11 @@ def find_asan_runtime_dir() -> pathlib.Path | None:
 
 def san_env(san_dir: pathlib.Path | None) -> dict[str, str]:
     env = os.environ.copy()
-    if san_dir:
+    if san_dir and not WIN_HOST:
+        env.pop("LD_PRELOAD", None)   # sanitized executables link their own runtime
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=0"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    elif san_dir:
         env["PATH"] = str(san_dir) + os.pathsep + env.get("PATH", "")
     return env
 
@@ -572,11 +614,11 @@ def build_dll(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path | None) -> ctyp
     OUT.mkdir(parents=True, exist_ok=True)
     wrap_c = OUT / "host_wrap.c"
     wrap_c.write_bytes(C_WRAPPER.encode("utf-8"))
-    dll_path = OUT / "vcfg_update_host.dll"
-    san_flags = ["-O1", "-g", "-fsanitize=address,undefined"] if san_dir else ["-O2"]
+    dll_path = OUT / ("vcfg_update_host" + DLL_EXT)
+    san_flags = host_san_flags(san_dir)
     cmd = [
-        str(LLVM / "clang.exe"),
-        "--target=x86_64-pc-windows-msvc",
+        CLANG,
+        *TARGET_ARGS,
         "-shared", *san_flags, "-Wall", "-Wextra", "-Wno-deprecated-declarations", "-Wno-unused-function",
         "-DVCFG_HOST_TEST=1",
         f'-DVCFG_TEST_KEYS_HEADER="{test_keys_hdr.name}"',
@@ -589,7 +631,7 @@ def build_dll(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path | None) -> ctyp
         str(ROOT / "launcher" / "src" / "ui.c"),
         str(ROOT / "launcher" / "third_party" / "monocypher.c"),
         str(ROOT / "launcher" / "third_party" / "monocypher-ed25519.c"),
-        "-lws2_32",
+        *NETLIBS,
         "-o", str(dll_path),
     ]
     subprocess.run(cmd, check=True)
@@ -651,24 +693,24 @@ def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path
     probe_c.write_bytes(b'#include "update_keys.h"\nint x(void){return k_update_pk_primary[0];}\n')
 
     r1 = subprocess.run([
-        str(LLVM / "clang.exe"), "-fsyntax-only", "-D__PS4__=1", "-DVCFG_HOST_TEST=1",
+        CLANG, "-fsyntax-only", "-D__PS4__=1", "-DVCFG_HOST_TEST=1",
         f'-DVCFG_TEST_KEYS_HEADER="{test_keys_hdr.name}"',
         f"-I{OUT}", f"-I{ROOT / 'launcher' / 'src'}", str(probe_c),
     ], capture_output=True, text=True)
     assert r1.returncode != 0 and "forbidden" in r1.stderr.lower(), r1.stderr
 
     r2 = subprocess.run([
-        str(LLVM / "clang.exe"), "-fsyntax-only",
+        CLANG, "-fsyntax-only",
         f'-DVCFG_TEST_KEYS_HEADER="{test_keys_hdr.name}"',
         f"-I{OUT}", f"-I{ROOT / 'launcher' / 'src'}", str(probe_c),
     ], capture_output=True, text=True)
     assert r2.returncode != 0 and "forbidden" in r2.stderr.lower(), r2.stderr
 
-    san_flags = ["-O1", "-g", "-fsanitize=address,undefined"] if san_dir else ["-O2"]
+    san_flags = host_san_flags(san_dir)
     env = san_env(san_dir)
 
     zero_c = OUT / "zero_key_guard.c"
-    zero_exe = OUT / "zero_key_guard.exe"
+    zero_exe = OUT / ("zero_key_guard" + EXE)
     zero_c.write_bytes(C_ZERO_KEY_TEST.encode("utf-8"))
     # The repository header carries the real public keys since 2026-11-19: the unconfigured (all-zero) case is
     # built from an explicit zero-key header, as a host test.
@@ -676,7 +718,7 @@ def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path
     zero_hdr.write_bytes(b"static const uint8_t k_update_pk_primary[32] = {0};\n"
                          b"static const uint8_t k_update_pk_next[32] = {0};\n")
     subprocess.run([
-        str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", *san_flags,
+        CLANG, *TARGET_ARGS, *san_flags,
         "-DVCFG_HOST_TEST=1", f'-DVCFG_TEST_KEYS_HEADER="{zero_hdr.name}"', f"-I{OUT}",
         "-Wall", "-Wextra", "-Wno-deprecated-declarations", "-Wno-unused-function",
         f"-I{ROOT / 'launcher' / 'src'}",
@@ -685,22 +727,22 @@ def verify_release_key_guards(test_keys_hdr: pathlib.Path, san_dir: pathlib.Path
         str(ROOT / "launcher" / "src" / "update_crypto.c"),
         str(ROOT / "launcher" / "third_party" / "monocypher.c"),
         str(ROOT / "launcher" / "third_party" / "monocypher-ed25519.c"),
-        "-lws2_32", "-o", str(zero_exe),
+        *NETLIBS, "-o", str(zero_exe),
     ], check=True)
     subprocess.run([str(zero_exe), str(plug), str(srv_port)], check=True, env=env)
 
     noc_c = OUT / "no_crypto_guard.c"
-    noc_exe = OUT / "no_crypto_guard.exe"
+    noc_exe = OUT / ("no_crypto_guard" + EXE)
     noc_c.write_bytes(C_NO_CRYPTO_TEST.encode("utf-8"))
     subprocess.run([
-        str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", *san_flags,
+        CLANG, *TARGET_ARGS, *san_flags,
         "-DVCFG_FORCE_NO_CRYPTO=1",
         "-Wall", "-Wextra", "-Wno-deprecated-declarations", "-Wno-unused-function",
         f"-I{ROOT / 'launcher' / 'src'}",
         str(noc_c),
         str(ROOT / "launcher" / "src" / "update_client.c"),
         str(ROOT / "launcher" / "src" / "update_crypto.c"),
-        "-lws2_32", "-o", str(noc_exe),
+        *NETLIBS, "-o", str(noc_exe),
     ], check=True)
     subprocess.run([str(noc_exe), str(plug), str(srv_port)], check=True, env=env)
 
@@ -720,10 +762,15 @@ def verify_beta_zip_active_plugin_version(san_dir: pathlib.Path | None) -> None:
 #include <stdarg.h>
 #include <time.h>
 #include <sys/stat.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <io.h>
-#include <fcntl.h>
 typedef ptrdiff_t ssize_t;
+#else
+#include <dirent.h>
+#include <unistd.h>
+#endif
+#include <fcntl.h>
 
 #define VCFG_VERSION "2.37-beta15"
 
@@ -770,6 +817,7 @@ static int write_all(const char *path, const void *buf, size_t len)
     fclose(f);
     return w == len ? 0 : -1;
 }
+#ifdef _WIN32
 static struct tm *gmtime_r(const time_t *t, struct tm *out)
 {
     struct tm *p = gmtime(t);
@@ -804,6 +852,7 @@ static struct dirent *readdir(DIR *d)
     return &ent;
 }
 static void closedir(DIR *d) { if (d) { FindClose(d->h); free(d); } }
+#endif
 ''' + beta_slice + r'''
 int main(int argc, char **argv)
 {
@@ -820,11 +869,11 @@ int main(int argc, char **argv)
 }
 '''
     bz_c = OUT / "beta_zip_ver_test.c"
-    bz_exe = OUT / "beta_zip_ver_test.exe"
+    bz_exe = OUT / ("beta_zip_ver_test" + EXE)
     bz_c.write_bytes(c_code.encode("utf-8"))
-    san_flags = ["-O1", "-g", "-fsanitize=address,undefined"] if san_dir else ["-O2"]
+    san_flags = host_san_flags(san_dir)
     subprocess.run([
-        str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", *san_flags,
+        CLANG, *TARGET_ARGS, *san_flags,
         "-Wall", "-Wno-deprecated-declarations", "-Wno-unused-function",
         str(bz_c), "-o", str(bz_exe),
     ], check=True)
@@ -856,11 +905,11 @@ int main(int argc, char **argv)
 
 def run_asan_ubsan_fuzzer(san_dir: pathlib.Path | None) -> str:
     fuzz_c = OUT / "update_fuzz.c"
-    fuzz_exe = OUT / "update_fuzz.exe"
+    fuzz_exe = OUT / ("update_fuzz" + EXE)
     fuzz_c.write_bytes(C_FUZZ_HARNESS.encode("utf-8"))
-    san_flags = ["-O1", "-g", "-fsanitize=address,undefined"] if san_dir else ["-O2"]
+    san_flags = host_san_flags(san_dir)
     subprocess.run([
-        str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", *san_flags,
+        CLANG, *TARGET_ARGS, *san_flags,
         "-Wall", "-Wextra", "-Wno-deprecated-declarations", "-Wno-unused-function",
         f"-I{ROOT / 'launcher' / 'src'}",
         str(fuzz_c),
@@ -868,7 +917,7 @@ def run_asan_ubsan_fuzzer(san_dir: pathlib.Path | None) -> str:
         str(ROOT / "launcher" / "src" / "update_crypto.c"),
         str(ROOT / "launcher" / "third_party" / "monocypher.c"),
         str(ROOT / "launcher" / "third_party" / "monocypher-ed25519.c"),
-        "-lws2_32", "-o", str(fuzz_exe),
+        *NETLIBS, "-o", str(fuzz_exe),
     ], check=True)
     r = subprocess.run([str(fuzz_exe)], check=True, capture_output=True, text=True, env=san_env(san_dir))
     return r.stdout.strip()
@@ -1054,6 +1103,14 @@ def clear_overrides(srv: LocalUpdateServer) -> None:
 
 def main() -> int:
     san_dir = find_asan_runtime_dir()
+    if san_dir and not WIN_HOST and "libclang_rt.asan" not in os.environ.get("LD_PRELOAD", ""):
+        # the ASan runtime must be the first library of the process that dlopens the instrumented .so
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = linux_san_preload()
+        env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=0"   # CPython itself leaks at exit
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        sys.stdout.flush()
+        os.execve(sys.executable, [sys.executable, "-u", *sys.argv], env)
     print(f"[INFO] Host clang ASan+UBSan: {'ENABLED (' + str(san_dir) + ')' if san_dir else 'UNAVAILABLE'}")
 
     with tempfile.TemporaryDirectory() as td:

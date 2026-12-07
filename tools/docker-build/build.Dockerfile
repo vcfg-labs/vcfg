@@ -22,5 +22,5 @@ RUN cd /opt/goldhen-sdk && make all && test -f build/crtprx.o && test -f libGold
 
 # Host-side C checks (run_checks.sh): clang-tidy and the ASan/UBSan/libFuzzer runtimes for Linux host builds.
 FROM base AS host-c
-RUN apt-get update && apt-get install -y --no-install-recommends clang-tidy-18 libclang-rt-18-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends clang-tidy-18 libclang-rt-18-dev git \
     && rm -rf /var/lib/apt/lists/* && ln -sf /usr/bin/clang-tidy-18 /usr/local/bin/clang-tidy

@@ -21,10 +21,12 @@
 #                          llc-22), classic/bench/build_id.py -> bench_build.h + bench_sources.json, classic compiled
 #                          with -DVCFG_BENCH=1 into build/classic-bench. Artifacts vcfg_classic_bench.{prx,elf} and
 #                          bench_sources.json; the PKG ships the capture PRX in place of vcfg_classic.prx.
+# Env: VCFG_DOCKER_LIMITS  extra `docker run` flags for the build container, e.g. "--cpus=1.5 --memory=3g --memory-swap=3g".
+#      VCFG_IMAGE, VCFG_SHADER_IMAGE, VCFG_TEST_SHIM  see above.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE=${VCFG_IMAGE:-vcfg-build:oo054-llvm18}
-[ $# -ge 3 ] || { sed -n '2,23p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,25p' "$0"; exit 2; }
 SRC=$(cd "$1" && pwd); mkdir -p "$2"; OUT=$(cd "$2" && pwd); VER=$3; shift 3
 REGEN=-; TESTS=0; KEEP=0; BENCH=0
 while [ $# -gt 0 ]; do
@@ -61,7 +63,7 @@ if [ "$BENCH" = 1 ]; then
 fi
 rm -f "$OUT/vcfg.prx" "$OUT/vcfg_classic.prx" "$OUT/vcfg_classic_bench.prx" "$OUT/VCFG_v$VER.pkg"
 set +e
-docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME=/tmp \
+docker run --rm ${VCFG_DOCKER_LIMITS:-} --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$HERE:$HERE:ro" -v "$OUT:$OUT" \
   "$IMAGE" bash "$HERE/build_inner.sh" "$WORK/src" "$OUT" "$VER" "$REGEN" "$TESTS" "$HERE/shim/${VCFG_TEST_SHIM:-host}" "$BENCH" 2>&1 | tee "$OUT/build.log"
 rc=${PIPESTATUS[0]}
