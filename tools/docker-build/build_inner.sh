@@ -15,6 +15,7 @@ lsort() { for f in "$@"; do printf '%s\n' "$f"; done | LC_ALL=C sort -f; }
 VERFILE=$(tr -d '\r\n\t ' < VERSION)                  # build.ps1: (Get-Content VERSION -Raw).Trim()
 VERCLASSIC=$(head -n 1 VERSION | tr -cd '0-9.')       # classic/build.ps1: first line, digits and dots
 [ "$PKGVER" = "$VERFILE" ] || echo "WARN: PKG version $PKGVER != VERSION file $VERFILE (plugins use VERSION, as the official scripts do)"
+WARN=(-Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-unused-function)
 COMMON_DEF=(-D_BSD_SOURCE=1 -D__BSD_VISIBLE=1 -D__PS4__=1 -DOO=1 -D__OPENORBIS__=1 -D__OOPS4__=1 -D__FINAL__=1 -D__USE_PRINTF__)
 PRXLIBS=(-lSceLibcInternal -lSceGnmDriver -lSceVideoOut -lScePad -lGoldHEN_Hook -lkernel -lSceSysmodule -lSceSystemService -lSceUserService)
 
@@ -23,7 +24,7 @@ log "plugin: build/vcfg/vcfg.prx"
 S=$R/plugin; B=$R/build/vcfg; mkdir -p "$B"
 DEF=("${COMMON_DEF[@]}" -DA21_SLAB2=1 -DA21_POST=1 -DA21_MENU=1 -DA21_SCHED=1 -DA22_UNIVERSAL=1 "-DVCFG_VER=$VERFILE")
 INC=(-isysroot "$TC" -isystem "$TC/include" "-I$SDK/include" "-I$S/common" "-I$S/source" "-I$R/overlay")
-FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -Wno-c99-designator -Werror=format)
+FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -Wno-c99-designator -Werror=format "${WARN[@]}")
 OBJS=()
 while IFS= read -r f; do
   o=$B/$(basename "$f" .c).o
@@ -50,7 +51,7 @@ if [ "$BENCH" = 1 ]; then
 fi
 FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -isysroot "$TC"
     -isystem "$TC/include" "-I$SDK/include" "-I$H/source" "-I$R/overlay"
-    -Wno-c99-designator "${COMMON_DEF[@]}" "-DVCFG_VER=$VERCLASSIC" -DVCFG_2BUF_TEST=0 "-DVCFG_BENCH=$BENCH" "-I$B")
+    -Wno-c99-designator "${WARN[@]}" "${COMMON_DEF[@]}" "-DVCFG_VER=$VERCLASSIC" -DVCFG_2BUF_TEST=0 "-DVCFG_BENCH=$BENCH" "-I$B")
 OBJS=()
 while IFS= read -r f; do
   o=$B/$(basename "$f" .c).o
@@ -75,10 +76,11 @@ L=$R/launcher; B=$R/build/launcher; ST=$B/pkgroot
 rm -rf "$ST"; mkdir -p "$ST/sce_sys/about" "$ST/sce_module" "$ST/plugins" "$ST/assets/fonts"
 # -ffile-prefix-map and the relative create-fself input are not in build_pkg.ps1: they keep the build path out of
 # eboot.bin (as the plugins already do), so the launcher is identical wherever it is built.
-FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -O2 -Wall -Wno-unused-function -Werror=format
+FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -O2 -Werror=format "${WARN[@]}"
     -D_BSD_SOURCE=1 -D__BSD_VISIBLE=1 -D__PS4__=1 -DOO=1 "-DVCFG_VER=$PKGVER" -isysroot "$TC" -isystem "$TC/include" "-I$SDK/include")
 OBJS=()
-for f in main ui app; do clang "${FL[@]}" -c "$L/src/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
+for f in main ui app update_crypto update_client; do clang "${FL[@]}" -c "$L/src/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
+for f in monocypher monocypher-ed25519; do clang "${FL[@]}" "-I$L/third_party" -c "$L/third_party/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
 ld.lld -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr "$TC/lib/crt1.o" "${OBJS[@]}" \
   -L "$TC/lib" -L "$SDK" -lGoldHEN_Hook -lc -lkernel -lSceVideoOut -lScePad -lSceUserService -lSceSysmodule -lSceSystemService \
   -o "$B/launcher.elf"

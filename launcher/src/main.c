@@ -574,7 +574,7 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
     size_t n = 0;
     while (l[n] && l[n] != '\n' && n + 1 < sizeof(line)) { line[n] = l[n]; n++; }
     line[n] = 0;
-    int step = line[12] >= '0' && line[12] <= '9' ? line[12] - '0' : -1;
+    int step = line[12] >= '0' && line[12] <= '9' ? line[12] - '0' : -1; // NOLINT(clang-analyzer-core.UndefinedBinaryOperatorResult): false positive: line[12] is set by the length check above
     const char *tag = strchr(line, '(');
     if (step < 0 || !tag) return 0;
     tag++;

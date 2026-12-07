@@ -377,7 +377,7 @@ static int j_expect(JsonCur *c, char ch)
 
 static int j_put_utf8(char *out, size_t cap, size_t *on, uint32_t cp)
 {
-    if (cp == 0 || cp < 0x20 || (cp >= 0xD800u && cp <= 0xDFFFu)) return -1;
+    if (cp < 0x20 || (cp >= 0xD800u && cp <= 0xDFFFu)) return -1;
     if (cp < 0x80) {
         if (*on + 1 >= cap) return -1;
         out[(*on)++] = (char)cp;

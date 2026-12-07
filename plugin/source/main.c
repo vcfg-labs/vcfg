@@ -202,7 +202,7 @@ static int32_t sceKernelMapNamedDirectMemory_hook(void **addr, size_t length, in
 
 static volatile int g_in_submit = 0;
 static volatile uint32_t g_wl_direct[2], g_wl_nested[2], g_vo_submit_flips = 0;
-static int g_diag_hooks = 0, g_pad_state_hooked = 0, g_pad_read_hooked = 0;
+static int g_diag_hooks = 0;
 
 static FILE *g_log = NULL;
 static uint64_t g_freq = 0, g_t0 = 0, g_last = 0, g_win_t = 0, g_fps_win_t = 0;
@@ -422,7 +422,7 @@ static uint32_t g_gpu_sz = GPU_SZ_BASE;
 #define DCB8_SZ  0x1000u
 static uint8_t *g_gpu = NULL;
 static uint8_t *g_work = NULL;
-static uint64_t g_slot_cpu[4], g_ts_slot_seen = 0, g_ts_first = 0, g_ts_cpu_first = 0, g_ts_last = 0, g_ts_cpu_last = 0, g_ts_sum = 0;
+static uint64_t g_slot_cpu[4], g_ts_slot_seen = 0, g_ts_first = 0, g_ts_cpu_first = 0, g_ts_last = 0, g_ts_cpu_last = 0;
 static uint32_t g_ts_n = 0;
 static uint64_t g_praw[12];
 static uint64_t g_ts_pass[4], g_pp[10], g_ts_span = 0, g_ts_span_max = 0;
@@ -469,8 +469,10 @@ static size_t g_mbuf_stride = 0;
 static volatile int g_ref_dmem_scan_done = 0;
 // REF may need the extra display surface reserved before the renderer fragments Garlic.
 // Perform this on bb_io after plugin_load returns; never allocate it on GoldHEN's loader thread.
+#if !BB_DIAG_ALLOC_A
 static volatile uint32_t g_ref_mbuf_prereserve_req = 0;
 static uint64_t g_ref_mbuf_prereserve_after_us = 0;
+#endif
 static void *pre_mem_load(void)
 {
     return __atomic_load_n(&g_pre_mem, __ATOMIC_ACQUIRE);
@@ -1336,32 +1338,7 @@ static int is_strict_cusa_id(const char *s)
     return 1;
 }
 
-static int ini_parse_kv_int(const char *s, char *key, size_t key_cap, int *val_out)
-{
-    while (*s == ' ' || *s == '\t') s++;
-    size_t k = 0;
-    while (*s && *s != '=' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') {
-        if (k + 1u < key_cap) key[k++] = *s;
-        s++;
-    }
-    key[k] = 0;
-    if (k == 0) return 0;
-    while (*s == ' ' || *s == '\t') s++;
-    if (*s != '=') return 0;
-    s++;
-    while (*s == ' ' || *s == '\t') s++;
-    int neg = 0;
-    if (*s == '-' || *s == '+') { neg = (*s == '-'); s++; }
-    if (*s < '0' || *s > '9') return 0;
-    int64_t v = 0;
-    while (*s >= '0' && *s <= '9') {
-        v = v * 10 + (*s - '0');
-        if (v > 0x7FFFFFFFLL) v = 0x7FFFFFFFLL;
-        s++;
-    }
-    *val_out = (int)(neg ? -v : v);
-    return 1;
-}
+#include "ini_kv.h"   // ini_parse_kv_int (moved out unchanged so tools/fuzz/ini_kv_fuzz.c can fuzz it)
 
 static void init_title_id(void)
 {
