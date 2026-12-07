@@ -2285,6 +2285,23 @@ def test_advisor_explains_the_plugins_frame120_verdict(h: LauncherHarness) -> No
                      "  120.0 [t:1 f:120] LADDER step 4 (classic_memo): canvas failed (CANVAS HDR PQ: fmt=0x88740000) -> classic-CUSA10249.auto written" + tail)
         h.lib.harness_refresh_dev_status(ctypes.byref(g))
         assert b"CLASSIC ENGINE IS USED" not in g.dev.diag_cause, g.dev.diag_cause
+    # NO MBUF (#40): classic from plugin_load was refused for display memory. The verdict is "not enough memory",
+    # not the DEV-profile advice of the safe-mode NO DISPLAY MEM line that is in the same boot log.
+    for ladder in ("LADDER step 5 (classic_refused): classic 2.36 from plugin_load also refused (SAFE NO DISPLAY MEM) "
+                   "-> native + scan-only",
+                   "LADDER step 5 (classic_refused): classic 2.36 from plugin_load also refused (NO MBUF (3)) -> native"):
+        with Sandbox(h) as sb:
+            g = sb.select_game("CUSA20133", experimental=False)
+            sb.write_cfg("boot-CUSA20133.txt", head % ("CUSA20133", "CUSA20133") +
+                         "  120.0 [t:1 f:120] NO MBUF: not enough display memory for FG on this title: need=0xc00000 "
+                         "largest free 2M=0x0 64K=0x0 surface=0x7f8000 1920x1080\n"
+                         "  120.0 [t:1 f:120] safe mode frame 120: refused (NO DISPLAY MEM) -> the game stays native\n"
+                         "  120.0 [t:1 f:120] " + ladder + tail)
+            h.lib.harness_refresh_dev_status(ctypes.byref(g))
+            assert g.dev.diag_kind == DIAG_INERT, (ladder, g.dev.diag_kind)
+            assert g.dev.rec_manual == 0, (ladder, "not enough memory is not a fault: no DEV profile")
+            assert b"NOT ENOUGH MEMORY FOR FRAME GENERATION" in g.dev.diag_cause, g.dev.diag_cause
+            assert b"NOTHING TO CHANGE" in g.dev.diag_advice, g.dev.diag_advice
 
 
 def main() -> int:

@@ -603,7 +603,9 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
         snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to start %s again.", id);
         snprintf(d->step3, sizeof(d->step3), "3. A problem? Send the logs (06 BETA).");
         is = 1;
-    } else if (TAG("scan_only") && strstr(line, "LOWMEM")) {
+    } else if ((TAG("scan_only") && strstr(line, "LOWMEM")) ||
+               (TAG("classic_refused") && (strstr(line, "DISPLAY MEM") || strstr(line, "NO MBUF")))) {
+        // classic_refused on display memory (NO MBUF): classic already ran from plugin_load, so no retry is offered
         // the plugin says in this very line whether a second start will try again (classic/source/main.c ladder:
         // "...; the player is told a restart retries FG" - the memo is on the disk and the reserve is allowed)
         // (the first wording, "is told to restart the game", was written by test builds of 2026-11-18 only)
