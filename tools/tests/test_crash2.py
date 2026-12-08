@@ -6,6 +6,8 @@ A. pm4scan.c on the host: readable_table_dwords asks the frame's uncached readab
    is not read, tables_gone counts it); fresh yes -> the same answer as before; readable_fresh NULL -> as before.
 B. static: every pm4_snap call takes its length from readable_table_dwords; gv.c gives every R.pf a readable_fresh that
    empties its own cache for each check (no per-frame cache on this path).
+A3. crashfix, the CUSA29533 layout: a table at region_end - 0x1b0, the next region cached readable but gone at read
+   time. With region_end the read is clamped to 108 dwords (0x1b0 bytes) and never touches the next region.
 """
 import json
 import pathlib
@@ -22,6 +24,8 @@ DRV = r"""
 #include "pm4scan.c"
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 static uintptr_t g_lo, g_hi, g_gone_lo, g_gone_hi; static int g_fresh_calls; static uintptr_t g_fs, g_fe;
+static uintptr_t g_reg_end;
+static uintptr_t reg_end(const void *p, void *u) { (void)u; return (uintptr_t)p < g_reg_end ? g_reg_end : 0; }
 static int cached_yes(const void *p, size_t n, void *u) { (void)u; uintptr_t a = (uintptr_t)p; return a >= g_lo && a + n <= g_hi; }
 static int fresh(const void *p, size_t n, void *u) {
     (void)u; uintptr_t a = (uintptr_t)p; g_fresh_calls++; g_fs = a; g_fe = a + n;
@@ -46,6 +50,19 @@ int main(void) {
     ASSERT(watch_rd(&f, (const void *)(mem + 10), 8u) == 1);
     f.readable_fresh = NULL;
     ASSERT(watch_rd(&f, (const void *)g_gone_lo, 16u) == 1);   /* no fresh check configured: as before */
+    /* A3 crashfix (CUSA29533 layout): table at region_end - 0x1b0; the next region was cached readable, now it is gone */
+    f.readable_fresh = fresh;
+    g_reg_end = ((uintptr_t)(mem + 8192) + 0xFFFu) & ~(uintptr_t)0xFFFu;
+    const uint32_t *t3 = (const uint32_t *)(g_reg_end - 0x1b0u);
+    g_gone_lo = g_reg_end; g_gone_hi = g_reg_end + 0x10000u;
+    uint32_t gone0 = f.tables_gone;
+    ASSERT(readable_table_dwords(&f, t3) == 0u && f.tables_gone == gone0 + 1u);   /* no clamp: the 128-dword span hits the gone region */
+    f.region_end = reg_end;
+    ASSERT(readable_table_dwords(&f, t3) == 0x1b0u / 4u && f.tables_gone == gone0 + 1u);   /* clamped to the region: read */
+    ASSERT(g_fe <= g_reg_end);                                                       /* the checked (= read) span stays inside */
+    ASSERT(readable_table_dwords(&f, tb) == 128u);                                   /* a table far from the end: as before */
+    f.region_end = NULL;
+    printf("A3 CUSA29533 layout: table at region_end - 0x1b0 clamped to %u dwords, next (gone) region not read\n", 0x1b0u / 4u);
     printf("A2 camera watch read: cached yes + gone now -> not read; fresh yes / no callback -> as before\n");
     return 0;
 }
@@ -67,11 +84,17 @@ def main() -> None:
         print(r.stderr[-2000:])
         raise SystemExit("test_crash2: FAILED")
     pm = (SRC / "pm4scan.c").read_text(encoding="utf-8")
-    for m in re.finditer(r"pm4_snap\((\w+), (\w+), (\w+)\)", pm):
+    # crashfix: table reads go through pm4_snap_safe (fault guard); the raw read only in its callback
+    assert "#define pm4_snap" not in pm
+    assert pm.count("pm4_snap_raw(") == 2, "pm4_snap_raw called outside pm4_snap_fn"
+    sites = list(re.finditer(r"pm4_snap_safe\(f, (\w+), (\w+), &(\w+)\)", pm))
+    assert len(sites) == 4, f"expected 4 pm4_snap_safe sites, got {len(sites)}"
+    for m in sites:
         dw = m.group(3)
         assert re.search(rf"\b{dw} = readable_table_dwords\(f, {m.group(2)}\)", pm), f"pm4_snap length {dw} not from readable_table_dwords"
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
     assert gv.count("R.pf.readable = pm4_readable;") == gv.count("R.pf.readable_fresh = pm4_readable_fresh")
+    assert gv.count("R.pf.readable = pm4_readable;") == gv.count("R.pf.region_end = pm4_region_end;")
     assert re.search(r"static int pm4_readable_fresh\([^)]*\) \{ \(void\)u; g_mcf\.n = 0;", gv)
     print("B every pm4_snap length from readable_table_dwords; every R.pf has an uncached readable_fresh")
     # C (crash3): every pm4 walker set-up in the plugin (scanner, camera search, camera follow, camraw) gets the check
@@ -84,7 +107,7 @@ def main() -> None:
             m = re.search(r"(\w+(?:\.|->))readable = pm4_readable;", ln)
             if m:
                 near = "\n".join(t[i:i + 3])
-                ok = f"{m.group(1)}readable_fresh = pm4_readable_fresh" in near
+                ok = f"{m.group(1)}readable_fresh = pm4_readable_fresh" in near and f"{m.group(1)}region_end = pm4_region_end;" in near
                 sites.append((p.name, i + 1, ok))
     bad = [s for s in sites if not s[2]]
     assert len(sites) >= 8 and not bad, f"walker set-ups without readable_fresh: {bad}"

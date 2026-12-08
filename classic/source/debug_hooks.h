@@ -31,6 +31,7 @@ HOOK_INIT(sceKernelMapNamedDirectMemory);
 
 #include "memprobe.h"   // read-only memory forensics, off unless /data/bb_probe/memprobe[_<TITLE>] exists
 #include "physhm_probe.h"   // physhm probe (stage A), off unless /data/bb_probe/physhm_probe lists the title
+#include "probe_guard.h"    // crashfix: fault-guarded reads of game memory (vcfg_probe_recover below)
 
 static int g_dbg_hooks;
 static int g_dm_hooks;
@@ -40,6 +41,30 @@ static volatile uint32_t g_dbg_maps;
 static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (after valve/shaving): one input of the safe-mode check
 
 #define SHAVE_MAX 512
+// GAME OOM (field RCA 2026-12-06: CUSA31991, CUSA34254, CUSA39369, CUSA45894): the game grows a pool in 16 MB
+// DirectMemory chunks, ignores the 0x80020023 of the last one and writes into its unbacked reservation (SIGSEGV
+// code=2 in a prot=0 anon region). The last refusal returned to the game is stamped here; the crash handler calls
+// such a crash right after it the game's own out-of-memory. SELF-ADAPT keeps shave_mode 2 / reg_mode 2 only for an
+// ENOMEM-class crash: a GAME OOM, or a crash within GAME_OOM_KEEP2_WINDOW_US of a refusal that came after the first
+// flip (CUSA10237: SIGILL ud2 3.3 s after the last refused AllocDM at f:242). Any other shave-2 crash rolls back to
+// 0/0 (shave2_failed = 1), even with refusals earlier in the session.
+#define GAME_OOM_CRASH_WINDOW_US 50000ull       // crash within 50 ms of the refusal
+#define GAME_OOM_MIN_LEN         0x1000000u     // refused chunk of 16 MB or more
+#define GAME_OOM_KEEP2_WINDOW_US 10000000ull    // SELF-ADAPT keep-2: crash within 10 s of the refusal
+static volatile uint64_t g_game_oom_us = 0;        // sceKernelGetProcessTime() of the last 0x80020023 to the game
+static volatile size_t g_game_oom_len = 0;         // the refused length
+static volatile uint32_t g_game_oom_flips = 0;     // max(g_flips, g_vo_submit_flips) at that refusal (0 = before the first flip)
+static int g_crash_game_oom = 0;                   // crash handler: this crash is a game OOM
+// The plugin's own module text (debug_hooks_install): a refused request whose caller lies outside it is the game's,
+// even while another thread holds g_own_alloc (CUSA31991 AC9370: alloc_fail=0, the failing call was not logged).
+static uintptr_t g_self_mod_s = 0, g_self_mod_e = 0;
+// GAME OOM stamp for the crash handler (same clock as its 'us'): the last 0x80020023 returned to the game
+static inline void game_oom_stamp(uint64_t len)
+{
+    g_game_oom_len = len;
+    g_game_oom_flips = g_flips > g_vo_submit_flips ? g_flips : g_vo_submit_flips;
+    g_game_oom_us = sceKernelGetProcessTime();
+}
 #ifndef MP_CALL
 #define MP_CALL(x) do { } while (0)   // memprobe.h not included (host replay harness)
 #endif
@@ -99,6 +124,13 @@ static inline int cv_boot_reserve_title(void)
 static inline int __attribute__((unused)) cv_classic_title(void)   // used by plugin_load (main.c), not by the hooks
 {
     return strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA10249") == 0;
+}
+// crashfix stopgap: titles whose canvas path GPU-faults (CUSA06534: PS4 Pro, AUTO canvas try with netpool, the game
+// dies ~100 ms after the first generated frame without crash handler output; classic 2.36 ran 15 min). Under AUTO
+// these start classic 2.36 from plugin_load as if the canvas had refused; an explicit FG PATH (NEW / CLASSIC) wins.
+static inline int __attribute__((unused)) cv_denied_title(void)   // used by plugin_load (main.c), not by the hooks
+{
+    return strcmp(g_title_id, "CUSA06534") == 0;
 }
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;
 static size_t g_shave_last_probe_len = 0;
@@ -411,6 +443,11 @@ static int crash_addr_readable(uintptr_t addr, size_t len)
 
 static void crash_sig_handler(int sig, void *info, void *uctx)
 {
+    // crashfix: a SIGSEGV / SIGBUS inside an armed vcfg_probe_call guard on THIS thread (a plugin read of a game page
+    // that vanished after its VirtualQuery check) jumps back to the guard and never returns here: no report, the game
+    // lives. Any other fault (unguarded, another thread, si_addr in the NULL page or in the plugin's own module) falls
+    // through to the normal report below.
+    vcfg_probe_recover(sig, info, uctx);
     if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) return;
     flush_map_run();
 
@@ -551,6 +588,28 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     for (uint32_t i = rstart; i < rw; i++) {
         crash_write_both(fd_c, fd_b, "    %s\n", g_api_ring[i % API_RING_N]);
     }
+    // GAME OOM: SIGSEGV code=2 (SEGV_ACCERR) in a prot=0 anon reservation within GAME_OOM_CRASH_WINDOW_US after a
+    // 0x80020023 for a chunk of 16 MB or more returned to the game: the game wrote into the chunk it did not get
+    // (its own out-of-memory), not a shave fault.
+    g_crash_game_oom = 0;
+    {
+        uint64_t oom_us = g_game_oom_us;
+        size_t oom_len = g_game_oom_len;
+        if (sig == 11 && si_code == 2 && si_addr && oom_us && oom_len >= GAME_OOM_MIN_LEN && us >= oom_us &&
+            us - oom_us <= GAME_OOM_CRASH_WINDOW_US) {
+            OrbisKernelVirtualQueryInfo vq_oom;
+            memset(&vq_oom, 0, sizeof(vq_oom));
+            if (sceKernelVirtualQuery((const void *)si_addr, 0, &vq_oom, sizeof(vq_oom)) == 0 && vq_oom.unk04 == 0 &&
+                !vq_oom.isFlexibleMemory && !vq_oom.isDirectMemory && strncmp(vq_oom.name, "anon", 4) == 0) {
+                g_crash_game_oom = 1;
+                crash_write_both(fd_c, fd_b,
+                    "  GAME_OOM: last AllocDM fail at %llu.%03llus (len=0x%zx, %llu ms before the crash, alloc_fail=%u), "
+                    "fault in prot=0 '%s' -> the game's own out-of-memory; SELF-ADAPT does not roll the shave back\n",
+                    (unsigned long long)(oom_us / 1000000ull), (unsigned long long)(oom_us / 1000ull % 1000ull),
+                    oom_len, (unsigned long long)((us - oom_us) / 1000ull), g_dbg_alloc_fail, vq_oom.name);
+            }
+        }
+    }
     // Crash-driven self-adaptation: persist automatic workaround in adapt-<TITLE>.ini for the next start.
     // Never mutate adapt-<TITLE>.ini when the fault originated inside a third-party PRX plugin (e.g. game_patch.prx, OxagonLite_156.prx).
     char tp_mod[64] = "";
@@ -576,7 +635,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 sig, g_flips, sp, g_title_id);
         }
 #endif
-        char apath[64], abuf[192];
+        char apath[64], abuf[256];
         snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);
         if (vcfg_in_family(g_title_id, "CUSA11456") &&
             ((g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600) || g_dbg_alloc_fail > 0)) {
@@ -613,6 +672,9 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             int next_shave = g_cfg.shave_mode;
             int next_reg = g_cfg.reg_mode;
             int rollback_shave2 = 0;
+            int enomem_keep2 = 0;   // shave-2 start failed on ENOMEM: keep 2/2, count it, FG off after 2 in a row
+            int enomem_early = 0;   // that ENOMEM crash came before frame INJECT_AFTER_FLIPS + 600 (a failed start)
+            int ec = g_adapt_early_crashes;
 #ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
 #define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
 #endif
@@ -620,6 +682,25 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 if (g_cfg.shave_mode <= 0) next_shave = 2;
                 if (g_cfg.reg_mode <= 0)   next_reg = 2;
                 g_adapt_shave2_failed = 0;
+            } else if (g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0 &&
+                       (g_crash_game_oom || (g_game_oom_us && us >= g_game_oom_us &&
+                                             us - g_game_oom_us <= GAME_OOM_KEEP2_WINDOW_US && g_game_oom_flips > 0))) {
+                // ENOMEM under shave_mode=2: a rollback to 0 re-adds the early 32 MB g_pre_mem and makes the pressure
+                // worse (CUSA10237: 2->0->2 oscillation, 7 crashes in a row). Keep 2/2; after 2 consecutive failed
+                // starts write framegen = 0 (same rule as early_crashes >= 2 above). A late ENOMEM crash (a healthy
+                // session) is not a failed start: early_crashes stays as loaded (no increment, no reset), no new framegen = 0.
+                // GAME OOM (g_crash_game_oom: the game ran out of DirectMemory on its own, field RCA 2026-12-06) is
+                // ENOMEM-class: the refused AllocDM it follows is counted in g_dbg_alloc_fail, so it takes this rule too.
+                // ENOMEM-class only: a GAME OOM, or a crash within GAME_OOM_KEEP2_WINDOW_US of a refusal stamped after
+                // the first flip (CUSA10237 20261206_123802: SIGILL 3.3 s after the refused AllocDM at f:242). A refusal
+                // long before the crash, or during boot before any flip, is no ENOMEM evidence: the base rollback below.
+                enomem_early = g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600;
+                if (enomem_early) {
+                    ec = g_adapt_early_crashes + 1;
+                    g_adapt_early_crashes = ec;
+                }
+                enomem_keep2 = 1;
+                next_reg = 2;
             } else if (g_cfg.shave_mode == 2) {
                 next_shave = 0;
                 next_reg = 0;
@@ -629,17 +710,22 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 next_shave = 2;
                 next_reg = 2;
             }
-            if (next_shave != g_cfg.shave_mode || next_reg != g_cfg.reg_mode || rollback_shave2) {
+            if (next_shave != g_cfg.shave_mode || next_reg != g_cfg.reg_mode || rollback_shave2 || enomem_keep2) {
                 int keep_2buf = (g_cfg.present_copy != 2 && (g_cfg.two_buffer > 0 || g_ngame == 2)) ? 1 : 0;
                 int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
+                char ecbuf[40] = "";
+                // as save_adapt_ini (main.c) writes them: O_TRUNC below would drop the loaded counter / framegen = 0
+                if (ec > 0)
+                    snprintf(ecbuf, sizeof(ecbuf), "early_crashes = %d\n%s", ec, (ec >= 2) ? "framegen = 0\n" : "");
                 int an = snprintf(abuf, sizeof(abuf),
-                                  "; auto-generated on boot/alloc crash\nadapt_ver = 234\n%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
-                                  rollback_shave2 ? "shave2_failed = 1\n" : "",
+                                  "; auto-generated on boot/alloc crash\nadapt_ver = 234\n%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
+                                  rollback_shave2 ? "shave2_failed = 1\n" : "", ecbuf,
                                   next_shave, next_reg, g_cfg.pace_order,
                                   keep_2buf ? "two_buffer = 1\n" : "",
                                   keep_vout ? "vout_path = 1\n" : "");
                 if (g_cfg.gv_conv >= 0 && an > 0 && an < (int)sizeof(abuf))
                     an += snprintf(abuf + an, sizeof(abuf) - (size_t)an, "gv_conv = %d\n", g_cfg.gv_conv);
+                if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;   // snprintf returns the untruncated length
                 int fd_a = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
                 if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); }
                 if (!rollback_shave2) {
@@ -647,24 +733,38 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                     snprintf(bmarker, sizeof(bmarker), LOG_DIR "/safe-%s.boot", g_title_id);
                     sceKernelUnlink(bmarker);
                 }
+                const char *note = "";
+                if (rollback_shave2)
+                    note = " (rollback shave2_failed=1)";
+                else if (enomem_keep2 && !enomem_early)
+                    note = " (late ENOMEM: kept shave2, early_crashes unchanged)";
+                else if (enomem_keep2 && ec >= 2)
+                    note = " (ENOMEM: kept shave2, framegen=0 after 2 failed starts)";
+                else if (enomem_keep2)
+                    note = " (ENOMEM: kept shave2, no rollback)";
                 crash_write_both(fd_c, fd_b,
-                    "  SELF-ADAPT: crash (flips=%u alloc_fail=%u) -> wrote shave_mode=%d reg_mode=%d%s to %s for next start\n",
-                    g_flips, g_dbg_alloc_fail, next_shave, next_reg,
-                    rollback_shave2 ? " (rollback shave2_failed=1)" : "", apath);
+                    "  SELF-ADAPT: %scrash (flips=%u alloc_fail=%u) -> wrote shave_mode=%d reg_mode=%d%s to %s for next start\n",
+                    (enomem_keep2 && g_crash_game_oom) ? "game OOM " : "", g_flips, g_dbg_alloc_fail, next_shave, next_reg,
+                    note, apath);
             }
         } else if ((g_flips >= INJECT_AFTER_FLIPS && g_flips < INJECT_AFTER_FLIPS + 600) ||
                    (g_vo_submit_flips >= INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600)) {
             int next_pace = (g_cfg.pace_order == 2) ? 3 : (g_last_pace_pre ? 2 : 1);
             int keep_2buf = (g_cfg.present_copy != 2 && (g_cfg.two_buffer > 0 || g_ngame == 2)) ? 1 : 0;
             int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
+            int pec = g_adapt_early_crashes;   // kept as save_adapt_ini (main.c) writes it: O_TRUNC would drop it
+            char pecbuf[40] = "";
+            if (pec > 0)
+                snprintf(pecbuf, sizeof(pecbuf), "early_crashes = %d\n%s", pec, (pec >= 2) ? "framegen = 0\n" : "");
             int an = snprintf(abuf, sizeof(abuf),
-                              "; auto-generated on early FG crash (flips=%u)\nadapt_ver = 234\n%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
-                              g_flips, g_adapt_shave2_failed ? "shave2_failed = 1\n" : "",
+                              "; auto-generated on early FG crash (flips=%u)\nadapt_ver = 234\n%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
+                              g_flips, g_adapt_shave2_failed ? "shave2_failed = 1\n" : "", pecbuf,
                               g_cfg.shave_mode, g_cfg.reg_mode, next_pace,
                               keep_2buf ? "two_buffer = 1\n" : "",
                               keep_vout ? "vout_path = 1\n" : "");
             if (g_cfg.gv_conv >= 0 && an > 0 && an < (int)sizeof(abuf))
                 an += snprintf(abuf + an, sizeof(abuf) - (size_t)an, "gv_conv = %d\n", g_cfg.gv_conv);
+            if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;   // snprintf returns the untruncated length
             int fd_a = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
             if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); }
             crash_write_both(fd_c, fd_b,
@@ -694,6 +794,22 @@ static void crash_handlers_install(void)
         if (sigaction(sig, &sa, &osa) == 0 && osa.sa_handler != crash_sig_handler)
             g_old_sa[sig] = osa;
     }
+}
+
+// crashfix: the probe guard (probe_guard.h) recovers only through crash_sig_handler. IO thread, about every 5 s while
+// the crash handlers are on (g_dbg_hooks): one query of the SIGSEGV action; a handler that is not ours (the game or
+// another plugin replaced it) is logged once. Nothing is reinstalled or chained.
+static void crash_handler_watch(uint64_t now_us)
+{
+    static uint64_t t_next;
+    static int logged;
+    if (logged || !g_dbg_hooks || now_us < t_next) return;
+    t_next = now_us + 5000000ull;
+    OrbisSigaction cur;
+    memset(&cur, 0, sizeof(cur));
+    if (sigaction(11 /*SIGSEGV*/, NULL, &cur) != 0 || cur.sa_handler == crash_sig_handler) return;
+    logged = 1;
+    lg("probe guard off: SIGSEGV handler replaced (now %p)\n", (void *)cur.sa_handler);
 }
 
 static int debug_log_on(void)               // raw kernel calls: stdio inside plugin_load faults
@@ -1511,13 +1627,16 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         g_shave_last_probe_len = 0;
         g_shave_last_probe_tid = -1;
     }
+    void *caller = __builtin_return_address(0);   // once: both branches below use it
     if (!g_own_alloc) {
         LATE60_NOTE_GAME_ALLOC();
         if (r != 0) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
-        void *caller = __builtin_return_address(0);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p",
                       len, align, type, (unsigned)r, (r == 0 && phys) ? *phys : 0L, caller);
+        if ((uint32_t)r == 0x80020023u) {   // GAME OOM stamp for the crash handler (same clock as its 'us')
+            game_oom_stamp(len);
+        }
         MP_CALL(mp_on_alloc(r, (r == 0 && phys) ? *phys : 0L, s, e, len, align, type, caller));
         int early_boot = (g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS);
         if (r != 0 || (early_boot && (len >= 0x100000u || acnt <= 48u)))
@@ -1545,6 +1664,16 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                   (r == 0) ? (is_syn ? "synthetic" : (is_partial ? "partial-flex" : "real")) : "failed", caller);
             a10249_log_budget("alloc5");
         }
+    } else if ((uint32_t)r == 0x80020023u && g_self_mod_e > g_self_mod_s &&
+               ((uintptr_t)caller < g_self_mod_s || (uintptr_t)caller >= g_self_mod_e)) {
+        // The game's refused request while another thread held g_own_alloc (the counter is global, not per thread):
+        // count and log it too, every 0x80020023 returned to the game is an alloc_fail (CUSA31991 AC9370 showed 0).
+        __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
+        api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x c=%p (game, own_alloc=%d)",
+                      len, align, type, (unsigned)r, caller, g_own_alloc);
+        game_oom_stamp(len);
+        STAGE("game AllocateDirectMemory(len=0x%zx align=0x%zx type=%d range=0x%lx..0x%lx) = 0x%08x caller=%p "
+              "(during a plugin request, own_alloc=%d)", len, align, type, s, e, (unsigned)r, caller, g_own_alloc);
     }
     return r;
 }
@@ -2368,6 +2497,34 @@ static void debug_hooks_install(void)
     HOOK32(sceKernelMapNamedDirectMemory);
     g_dm_hooks = 1;
     crash_load_modules();
+    for (int i = 0; i < g_crash_nmods; i++) {   // the plugin's own text: callers inside it are the plugin's requests
+        uintptr_t self = (uintptr_t)&debug_hooks_install;
+        if (self >= g_crash_mods[i].base0 && self < g_crash_mods[i].end0) {
+            g_self_mod_s = g_crash_mods[i].base0;
+            g_self_mod_e = g_crash_mods[i].end0;
+            break;
+        }
+    }
+    const char *self_src = "modlist";
+    if (g_self_mod_e <= g_self_mod_s) {
+        // crashfix: on hardware sceKernelGetModuleList at plugin load lists only eboot.bin/libSceFios2/libc (field
+        // crash logs: "LOADED MODULES (3)"), never the GoldHEN-loaded PRX, whatever its file name. Take the mapping
+        // that holds our own code instead (same source as memprobe's own-text range).
+        OrbisKernelVirtualQueryInfo self_vq;
+        memset(&self_vq, 0, sizeof(self_vq));
+        uintptr_t self = (uintptr_t)&debug_hooks_install;
+        if (sceKernelVirtualQuery((const void *)self, 0, &self_vq, sizeof(self_vq)) == 0 &&
+            (uintptr_t)self_vq.unk01 <= self && self < (uintptr_t)self_vq.unk02) {
+            g_self_mod_s = (uintptr_t)self_vq.unk01;
+            g_self_mod_e = (uintptr_t)self_vq.unk02;
+            self_src = "vquery";
+        }
+    }
+    if (g_self_mod_e <= g_self_mod_s) STAGE("GAME OOM caller-check disabled: the plugin's own module bounds were not found");
+    else {
+        STAGE("own module bounds 0x%lx..0x%lx (src=%s)", (unsigned long)g_self_mod_s, (unsigned long)g_self_mod_e, self_src);
+        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e);   // crashfix: guard faults inside our module are reported
+    }
     mp_install();
     ph_install();   // reads /data/bb_probe/physhm_probe only; the probe itself runs later on the io thread
     // Hook libkernel DirectMemory / BatchMap / VirtualQuery entrypoints directly via their resolved PLT/GOT symbols

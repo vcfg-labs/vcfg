@@ -544,7 +544,12 @@ def check_p1_static() -> None:
     assert "prof_parse(" not in prof_c and not re.search(r"\bsrc\[", prof_c), "unguarded live scan still present"
     assert "(const uint32_t *)(uintptr_t)x->a" not in prof_c, "live DCB parse still present"
     assert "(const uint32_t *)(uintptr_t)g_pq" not in prof_c, "live IB/table parse still present"
-    assert prof_c.index("if (!g_prd(src + o, (size_t)n * 4u))") < prof_c.index("vsrc[k]")
+    # crashfix: the post-slice sample (vsrc[k]) runs in prof_cmp_fn, called only after g_prd and under the fault guard
+    pc = prof_c[prof_c.index("static int prof_copy("):]
+    pc = pc[:pc.index("\n}\n")]   # this function only
+    assert "!g_prd(src + o, (size_t)n * 4u) || !vcfg_probe_call(prof_cmp_fn, &cs)" in pc, "sample not under the guard"
+    assert "vcfg_probe_copy(" not in pc and pc.count("!prof_pcopy(g_stage") == 2, "slice reads not via the counted guard"
+    assert "vsrc[k]" in prof_c[prof_c.index("static void prof_cmp_fn("):prof_c.index("static int prof_copy(")]
 
 
 def check_p3_flip_paths() -> None:

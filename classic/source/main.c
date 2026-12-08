@@ -544,6 +544,9 @@ static volatile int g_pro_cv_cleared = 0;  // the strike was removed: the try su
 static int g_pro_gate_code = -1;           // prodiag.h PRO_G_* of this start's frame-120 check, -1 = not reached
 static int g_pro_gate_said = 0;            // the Pro reason was put on screen (VN_PRO): the ladder adds no second text
 static const char *g_ladder_tag_last = "none";   // the tag of the frame-120 ladder line (for the PROTRY line)
+// crashfix: 1 = the frame-120 ladder ruled that no FG runs this boot (classic_refused / scan_only / classic_memo); the
+// IO thread then stops the profile copier (its game-memory reads only risk a crash, CUSA37321 field crash in prof_copy)
+static volatile int g_prof_fg_none = 0;
 static uint32_t tile_idx_now(void)
 {
     uint32_t base = (g_attr.tilingMode == 0) ? 10u : 8u;
@@ -647,8 +650,10 @@ static int g_safe_early = 0;      // 1: this start takes its memory early (state
 static int g_safe_never = 0;      // 1: state 2, never touch the game
 static int g_ss_held;             // scanout_share: defined in debug_hooks.h (= 0), used by release_early_mem
 static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not reach frame 120 (boot marker)
+static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;   // mtime of that boot marker (-1 unknown)
 static int g_ss_enabled = 0;      // scanout_share: /data/bb_probe/scanout_share not '0' (read in plugin_load)
 static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load (a reserved start)
+static int g_ss_miss_new = 0;     // scanout_share: this start wrote scanout-<title>.miss in plugin_load (kept at frame 120)
 static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
 static int g_ss_refused = -1;     // scanout_share: the frame-120 refusal step ran (-1 not yet, 1 wrote .early)
 static long g_low_sub2mb_end = 0x200000L; // end of initial partially-used sub-2MB region at boot
@@ -3001,6 +3006,11 @@ static int ss_refuse_step(int enabled, int canvas, int memo_boot, int scan_short
     if (memo_boot) return SS_DROP;
     return scan_short && lowmem ? SS_WRITE_EARLY : SS_NONE;
 }
+/* plugin_load, SS_DROP_CLASSIC: 1 = demote (classic memo + .nopool). crash = the previous start left a fresh
+   crash-<title>.txt; miss = scanout-<title>.miss exists: an earlier reserved start already ended before frame 120
+   without one. A silent end looks like a user quit, so the first one only drops .early and leaves .miss; the second in
+   a row demotes as a crash does (else the title loops .early -> silent end -> safe state 2, passive, never classic). */
+static int ss_boot_demote(int crash, int miss) { return crash || miss; }
 /* end scanout_share core */
 static int ss_flag_read(void)
 {
@@ -3038,6 +3048,55 @@ static void ss_memo_drop(void)
     ss_memo_path(p, sizeof(p));
     sceKernelUnlink(p);
 }
+/* scanout-<title>.miss (ss_boot_demote): left by the first silent end of a reserved start; removed when a later start
+   (any, not only a reserved one; not the start that wrote it) reaches frame 120, at SS_DROP and when the demotion is
+   written */
+static void ss_miss_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.miss", g_title_id); }
+static int ss_miss_read(void)
+{
+    char p[64];
+    ss_miss_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+static void ss_miss_write(void)
+{
+    static const char line[] = "the reserved start did not reach frame 120, no crash report\n";
+    char p[64];
+    ss_miss_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, line, sizeof(line) - 1u);
+    sceKernelClose(fd);
+}
+static void ss_miss_drop(void)
+{
+    char p[64];
+    ss_miss_path(p, sizeof(p));
+    sceKernelUnlink(p);
+}
+/* plugin_load, SS_DROP_CLASSIC: 1 = the previous start left crash-<title>.txt (crash_sig_handler writes it, an early
+   start that reaches frame 120 rotates it to crash-<title>.prev.txt). A start that only did not reach frame 120 (user quit, no crash) has none.
+   The file is only moved away on that frame-120 path, so one from an OLDER start can survive: it counts only when it is
+   not older than safe-<title>.boot, which the previous start wrote in plugin_load before any crash could happen
+   (mtime taken before safe_marker(2); unknown mtime -> presence alone, as before). */
+static int ss_crash_is_fresh(int64_t c_sec, int64_t c_nsec, int64_t b_sec, int64_t b_nsec)
+{
+    if (b_sec < 0) return 1;
+    return c_sec > b_sec || (c_sec == b_sec && c_nsec >= b_nsec);
+}
+static int ss_prev_crash_read(void)
+{
+    char p[64];
+    snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+    OrbisKernelStat st;
+    memset(&st, 0, sizeof(st));
+    if (sceKernelStat(p, &st) != 0) return 0;
+    return ss_crash_is_fresh((int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec, g_ss_prev_boot_sec,
+                             g_ss_prev_boot_nsec);
+}
 /* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
    .nopool for this refusal) */
 static int ss_on_refuse(const char *why)
@@ -3048,6 +3107,7 @@ static int ss_on_refuse(const char *why)
     int st = ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, lowmem);
     if (st == SS_DROP) {
         ss_memo_drop();
+        ss_miss_drop();   // decided at frame 120: no silent end of this reserved start to count
         STAGE("scanout_share: the reserved start was refused at frame %u (%s, reserve %s) -> " LOG_DIR "/scanout-%s.early "
               "deleted, classic memo / .nopool as before", g_flips, why ? why : "?",
               g_ss_held ? "held" : "not taken or given back", g_title_id);
@@ -5461,7 +5521,13 @@ static void *io_thread(void *arg)
             vn_fg_decide(fg_live_now());
             if (vn_io_tick(io_now, nm, sizeof(nm))) { lg("notify: %s\n", nm); busy = 1; }
             slog_io_tick(g_title_id, NULL, io_now);   // the scan log: file I/O on this thread only
-            if (!gv_search_locked()) {
+            if (__atomic_load_n(&g_prof_fg_none, __ATOMIC_ACQUIRE)) {
+                static int prof_stopped = 0;   // crashfix: FG inert this boot -> no profile copies of game memory
+                if (!prof_stopped) {
+                    static const char pwhy[] = "FG inert this boot (LADDER): profile copier off";
+                    prof_stopped = 1; prof_stop(pwhy); lg("prof_stop: %s\n", pwhy);
+                }
+            } else if (!gv_search_locked()) {
                 prof_io_tick(g_title_id, gv_appver(), io_now);   // the profile: game memory copies + file I/O, this thread
                 static int prof_hdr = 0; static uint64_t prof_state_t = 0;
                 uint32_t prof_flips = g_flips + g_vo_submit_flips;
@@ -5474,6 +5540,18 @@ static void *io_thread(void *arg)
                     prof_hdr = 1;
                 }
             }
+        }
+        {   // crashfix: recovered probe-guard faults (addr, RIP, tid), each logged once, the first VCFG_PROBE_NREC only
+            static unsigned pg_cur = 0;
+            char pgl[400];
+            if (vcfg_probe_fault_fmt(pgl, sizeof(pgl), &pg_cur)) lg("%s\n", pgl);
+            crash_handler_watch(io_now);   // the SIGSEGV handler is still crash_sig_handler (else logged once)
+#if VCFG_DEV_REMOTE
+            static int pgt_armed = 0;   // dev self-test: LOG_DIR/probe_selftest (one-shot) -> one PGTEST line
+            if (!pgt_armed) { pgt_armed = 1; vcfg_probe_selftest_arm(LOG_DIR "/probe_selftest", (uintptr_t)crash_sig_handler); }
+            if (g_flips + g_vo_submit_flips >= 300u) vcfg_probe_selftest_go();
+            if (vcfg_probe_selftest_fmt(pgl, sizeof(pgl))) lg("%s\n", pgl);
+#endif
         }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
         int inert_due = g_cc_iolazy ? (!inert_checked && io_now - io_t0 >= CC_IO_INERT_US) : (poll_n == 5000);
@@ -7066,6 +7144,7 @@ static void ladder_finish_frame120(uint32_t handle)
             const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
             step = 4;
             tag = "classic_memo";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             if (g_cv_fail_short > 0u) {
                 snprintf(why_buf, sizeof(why_buf),
                          "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch",
@@ -7091,6 +7170,7 @@ static void ladder_finish_frame120(uint32_t handle)
             else if (!fg_res_supported(g_bw, g_bh)) cf = "CANVAS RES";
             step = 5;
             tag = "scan_only";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             if (g_cv_fail_short > 0u) {
                 // The player is told to restart only when the next start will really TRY the early display reserve: the
                 // memo is on the disk (a failed write leaves none, though g_ss_refused is 1) and the profile lets
@@ -7133,6 +7213,7 @@ static void ladder_finish_frame120(uint32_t handle)
                      cw[0] ? cw : "NO MBUF");
             step = 5;
             tag = "classic_refused";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             why = why_buf;
         } else if (g_detected_60fps) {
             step = 5;
@@ -7151,6 +7232,7 @@ static void ladder_finish_frame120(uint32_t handle)
                      cw[0] ? cw : "NO MBUF");
             step = 5;
             tag = "classic_refused";
+            __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
             why = why_buf;
         }
     } else {
@@ -7193,11 +7275,18 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     char safe_reason[sizeof(g_inert_reason)];
     if (!g_late60_active && g_safe_early) {
         safe_marker(2);
-        char cpath[64];
+        // scanout_share: a start reached frame 120 -> the silent ends are no longer consecutive; the start that
+        // wrote .miss itself keeps it (it is the one after the silent end, its frame 120 says nothing about it)
+        if (!g_ss_miss_new) ss_miss_drop();
+        char cpath[64], ppath[72];
         snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
-        sceKernelUnlink(cpath);
-        STAGE("safe mode: the early start reached frame %d (%s) -> marker & stale crash removed", INJECT_AFTER_FLIPS,
-              from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip");
+        snprintf(ppath, sizeof(ppath), LOG_DIR "/crash-%s.prev.txt", g_title_id);
+        // keep the previous start's crash report as .prev (field evidence) only if one exists: a healthy boot leaves .prev alone
+        int rot = boot_rotate_prev(cpath, ppath);
+        STAGE("safe mode: the early start reached frame %d (%s) -> marker set; crash report %s", INJECT_AFTER_FLIPS,
+              from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
+              rot == 0 ? "rotated to .prev" : rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
+        if (rot < 0) lg("crash rotate %s -> %s failed: ret 0x%x\n", cpath, ppath, (unsigned)rot);
     }
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
@@ -10139,6 +10228,7 @@ static int pad_got_patch(void)
     uintptr_t a3 = (uintptr_t)scePadReadStateExt, a4 = (uintptr_t)scePadReadExt;
     g_orig_pad_state_ext = (pad_state_fn)a3;
     g_orig_pad_read_ext = (pad_read_fn)a4;
+    uintptr_t self_addr = (uintptr_t)&g_orig_pad_state;
     uint32_t mods[256];
     size_t nmods = 0;
     if (sceKernelGetModuleList(mods, 256, &nmods) != 0 || nmods > 256) { lg("pad got: module list failed\n"); return 0; }
@@ -10149,6 +10239,12 @@ static int pad_got_patch(void)
         info.size = sizeof(info);
         if (sceKernelGetModuleInfo(mods[mi], &info) != 0) continue;
         if (strstr(info.name, "bb_probe") || strstr(info.name, "libScePad") || strstr(info.name, "GoldHEN")) continue;
+        int own = 0;
+        for (uint32_t si = 0; si < info.segmentCount && si < 4; si++) {
+            uintptr_t sb = (uintptr_t)info.segmentInfo[si].address;
+            if (self_addr >= sb && self_addr - sb < info.segmentInfo[si].size) own = 1;
+        }
+        if (own) continue; // our own GOT/data: patching it makes the wrappers call themselves
         for (uint32_t si = 0; si < info.segmentCount && si < 4; si++) {
             // 1.4: Scan any RW segment (including RWX segments used by engine JIT/GOT tables), up to 64 MB
             if ((info.segmentInfo[si].prot & 3) != 3) continue;
@@ -10435,6 +10531,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #endif
     {
         int m = g_bench_enabled ? 8 : read_mode_raw();
+        const int m_cfg = m;   // before safe state 2 forces m = 0 (scanout_share demotion below still runs, file ops only)
         if (!g_bench_enabled) {
             // Progressive self-adapting boot pipeline for all titles:
             //   state 0 (default): full universal early pipeline (g_safe=0: inline RegisterBuffers + auto-relocate + SetFlipRate(0))
@@ -10443,6 +10540,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             int st = safe_state_read();
             if (safe_marker(0)) {
                 g_ss_prev_fail = 1;
+                {
+                    char bp[64];
+                    OrbisKernelStat bst;
+                    memset(&bst, 0, sizeof(bst));
+                    safe_path(bp, sizeof(bp), "boot");
+                    if (sceKernelStat(bp, &bst) == 0) {
+                        g_ss_prev_boot_sec = (int64_t)bst.st_mtim.tv_sec;
+                        g_ss_prev_boot_nsec = (int64_t)bst.st_mtim.tv_nsec;
+                    }
+                }
                 safe_marker(2);
                 st = (st < 2) ? (st + 1) : 2;
                 safe_state_write(st);
@@ -10524,21 +10631,41 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_ladder_memo_boot = 0;
         g_ladder_wrote_memo = 0;
         g_ladder_memo_line[0] = 0;
-        if (m == 8 && !g_bench_enabled) {
+        // safe state 2 (passive, m forced to 0 above) after a reserved start that did not reach frame 120: the
+        // .early / .miss / demotion file steps still run, nothing else (no reserve, g_ss_enabled stays 0)
+        int ss_passive = m != 8 && m_cfg == 8 && g_safe_never;
+        if ((m == 8 || ss_passive) && !g_bench_enabled) {
             g_ss_enabled = ss_flag_read();
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
-            if (st == SS_DROP_CLASSIC) {
+            if (ss_passive) {
+                g_ss_enabled = 0;
+                if (st == SS_TAKE) st = SS_NONE;   // passive start: no reserve, .early kept for a later active start
+            }
+            int ss_crash = st == SS_DROP_CLASSIC ? ss_prev_crash_read() : 0;
+            int ss_miss = st == SS_DROP_CLASSIC && !ss_crash ? ss_miss_read() : 0;
+            if (st == SS_DROP_CLASSIC && !ss_boot_demote(ss_crash, ss_miss)) {
+                // no failure evidence (no crash-<title>.txt: a user quit looks the same, CUSA02299 12-04): only the
+                // early reserve goes, no classic memo / .nopool strike; scanout-<title>.miss counts this silent end
                 ss_memo_drop();
+                ss_miss_write();
+                g_ss_miss_new = 1;
+                STAGE("scanout_share: the reserved start did not reach frame %d, no crash report -> scanout-%s.early "
+                      "deleted only (no classic-%s.auto / netpool-%s.nopool), scanout-%s.miss written", INJECT_AFTER_FLIPS,
+                      g_title_id, g_title_id, g_title_id, g_title_id);
+            } else if (st == SS_DROP_CLASSIC) {
+                ss_memo_drop();
+                ss_miss_drop();
                 snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "SCANOUT_SHARE BOOT FAIL");
                 classic_memo_write(g_cv_fail_tag, 0);
 #ifdef VCFG_NETPOOL
                 np_strike_write("SCANOUT_SHARE BOOT FAIL");
 #endif
                 g_cv_fail_tag[0] = 0;
-                STAGE("scanout_share: the reserved start did not reach frame %d -> scanout-%s.early deleted, classic-%s.auto "
-                      "and netpool-%s.nopool written (classic from this start)", INJECT_AFTER_FLIPS, g_title_id, g_title_id,
-                      g_title_id);
+                STAGE("scanout_share: the reserved start %s before frame %d -> scanout-%s.early deleted, classic-%s.auto "
+                      "and netpool-%s.nopool written (classic from this start%s)",
+                      ss_crash ? "crashed" : "ended silently again (scanout-.miss)", INJECT_AFTER_FLIPS, g_title_id,
+                      g_title_id, g_title_id, ss_passive ? "; passive now, safe state 2" : "");
             } else if (st == SS_TAKE) {
                 g_ss_memo_boot = 1;
                 STAGE("scanout_share: " LOG_DIR "/scanout-%s.early present -> this start tries the early display reserve",
@@ -10555,11 +10682,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         g_fgp = fp;
         g_fgp_why = fgp_why;
+        // crashfix stopgap (debug_hooks.h cv_denied_title): AUTO never takes the canvas for a title on that list
+        int cv_denied = fp == FGP_AUTO && m == 8 && !g_bench_enabled && cv_denied_title();
+        if (cv_denied) STAGE("canvas denied for title %s (known GPU fault): AUTO starts classic 2.36", g_title_id);
         int fp_np = fp;   // PROPATH: the value the netpool / canvas helpers see (a Pro start on classic: CLASSIC)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             const char *pw = 0;
             int memo_now = (fp == FGP_AUTO) ? classic_memo_read(0, 0) : 0;
+            if (cv_denied) memo_now = 1;   // as a canvas refusal: classic 2.36 (cv_denied implies AUTO)
             int pp = g_pro_try ? FGP_PRO_CLASSIC : fgp_pro_start(fp, pro_cv_struck, pro_cls_struck, memo_now, &pw);
+            if (cv_denied && pp == FGP_PRO_CLASSIC && !g_pro_try) pw = "canvas denied for title (known GPU fault)";
             g_pro_auto = fp == FGP_AUTO;
             g_pro_cv_try = pp == FGP_PRO_CANVAS;
             g_pro_cv_struck = fp == FGP_NEW && pro_cv_struck;   // NEW: paused; AUTO: a struck canvas went to classic
@@ -10605,6 +10737,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_memo_boots = fgp_memo_boots(g_memo_boots, fp);   // ENGSEL: NEW / CLASSIC read no memo (AUTO: unchanged)
         int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;
         if (has_memo) g_canvas_mode = 0;
+        if (cv_denied) g_canvas_mode = 0;   // crashfix stopgap: classic 2.36, the pool is not requested (np_start)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
             if (g_pro_try) {
                 // Opt-in Pro trial: most conservative classic 2.36 path (0 early DM, deferred f120 separate group, 1 mid buffer, Quality 2x, watchdog armed)
@@ -10667,6 +10800,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
                   fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :
+                  cv_denied ? "canvas denied for title (known GPU fault)" :
                   has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
         g_late60_done = 0;
         g_late60_req = 0;

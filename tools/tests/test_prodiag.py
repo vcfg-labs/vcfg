@@ -142,6 +142,13 @@ int main(void) {
     CHECK(w.tripped == 1);
     CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 0u) == PRO_WD_NONE);
 
+    // 5b. dark game scene (mean ~4/255, luma 139180 as in a field log) with all-zero mid samples must NOT trip black_frame
+    memset(&w, 0, sizeof(w));
+    for (uint32_t i = 0; i < 4u * PRO_WD_BLACK_CONSEC; i++)
+        CHECK(pro_wd_step(&w, 1, 139180u, 0u) == PRO_WD_NONE);
+    CHECK(w.tripped == 0 && w.black_consec == 0u);
+    CHECK(PRO_WD_LUMA_MIN > 139180u && PRO_WD_BLACK_CONSEC >= 30u);
+
     // 6. pro_wd_step: black loading screen < 20s does NOT trip, >= 600 frames with 0 good DOES trip
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < 300u; i++)
@@ -159,8 +166,8 @@ int main(void) {
     for (uint32_t i = 0; i < 700u; i++)
         CHECK(pro_wd_step(&w, 1, 0u, 0u) == PRO_WD_NONE);
     for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, 500000u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, 500000u, 0u) == PRO_WD_TRIP_BLACK);
+        CHECK(pro_wd_step(&w, 1, 600000u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, 600000u, 0u) == PRO_WD_TRIP_BLACK);
 
     // 8. pro_wd_step: GPU timeout trip
     memset(&w, 0, sizeof(w));
@@ -521,8 +528,8 @@ int main(void) {{
             g_has_strike = 0;
             // Now simulate 8 consecutive black frames -> trips watchdog, writes strike -> Launch 2 disables pro_try!
             for (uint32_t f = 0; f < PRO_WD_BLACK_CONSEC - 1u; f++)
-                CHECK(pro_wd_step(&wd, 1, 400000u, 0u) == PRO_WD_NONE);
-            CHECK(pro_wd_step(&wd, 1, 400000u, 0u) == PRO_WD_TRIP_BLACK);
+                CHECK(pro_wd_step(&wd, 1, 600000u, 0u) == PRO_WD_NONE);
+            CHECK(pro_wd_step(&wd, 1, 600000u, 0u) == PRO_WD_TRIP_BLACK);
             g_has_strike = 1; snprintf(g_strike_why, sizeof(g_strike_why), "black_frame");
             int e2 = 0, o2 = 0, fg2 = 0, l2 = 0;
             sim_boot_and_f120(&k_traces[i], "*", &e2, &o2, &fg2, &l2);

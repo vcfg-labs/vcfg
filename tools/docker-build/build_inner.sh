@@ -1,10 +1,11 @@
 #!/bin/bash
 # Runs INSIDE the vcfg-build container. Linux port of build.ps1, classic/build.ps1 and launcher/build_pkg.ps1.
-#   build_inner.sh <work_src> <out_dir> <pkg_version> <regen_label|-> <run_tests 0|1> [test_shim] [bench 0|1]
+#   build_inner.sh <work_src> <out_dir> <pkg_version> <regen_label|-> <run_tests 0|1> [test_shim] [bench 0|1] [dev 0|1]
 # <work_src> is a disposable copy of the source tree; only <work_src>/build and classic/source/{shaders.h,git_ver.h}
 # are written there (the same files the official scripts write).
 set -euo pipefail
-R=$1; OUT=$2; PKGVER=$3; REGEN=$4; TESTS=$5; TEST_SHIM=${6:-}; BENCH=${7:-0}
+R=$1; OUT=$2; PKGVER=$3; REGEN=$4; TESTS=$5; TEST_SHIM=${6:-}; BENCH=${7:-0}; DEV=${8:-0}
+[ "$BENCH" = 1 ] && [ "$DEV" = 1 ] && { echo "bench and dev-remote cannot be combined (the dev classic would be a bench build)" >&2; exit 2; }
 TC=$OO_PS4_TOOLCHAIN; SDK=/opt/goldhen-sdk; PY=python3
 BIN=$TC/bin/linux; PKGTOOL=$BIN/PkgTool.Core
 export DOTNET_ROLL_FORWARD=Major
@@ -59,6 +60,21 @@ done < <(lsort "$H"/source/*.c; echo "$R/overlay/vov.c")
 ld.lld "$SDK/build/crtprx.o" "${OBJS[@]}" -o "$B/vcfg_classic.elf" -m elf_x86_64 -pie -e _init --script "$TC/link.x" \
   --eh-frame-hdr "-L$TC/lib" "-L$SDK" "${PRXLIBS[@]}"
 (cd "$B" && "$BIN/create-fself" -in=vcfg_classic.elf -out=vcfg_classic.oelf -lib=vcfg_classic.prx --paid 0x3800000000000011)
+
+# 2b. Dev classic (classic/build.ps1 -DevRemote): the same flags plus -DVCFG_DEV_REMOTE=1, into build/classic-dev.
+# Only an extra artifact (vcfg_classic_dev.prx); the PKG below keeps the normal classic.
+if [ "$DEV" = 1 ]; then
+  log "classic dev: build/classic-dev/vcfg_classic.prx (-DVCFG_DEV_REMOTE=1)"
+  BD=$R/build/classic-dev; mkdir -p "$BD"
+  OBJS=()
+  while IFS= read -r f; do
+    o=$BD/$(basename "$f" .c).o
+    clang "${FL[@]}" -DVCFG_DEV_REMOTE=1 -c "$f" -o "$o"; OBJS+=("$o")
+  done < <(lsort "$H"/source/*.c; echo "$R/overlay/vov.c")
+  ld.lld "$SDK/build/crtprx.o" "${OBJS[@]}" -o "$BD/vcfg_classic.elf" -m elf_x86_64 -pie -e _init --script "$TC/link.x" \
+    --eh-frame-hdr "-L$TC/lib" "-L$SDK" "${PRXLIBS[@]}"
+  (cd "$BD" && "$BIN/create-fself" -in=vcfg_classic.elf -out=vcfg_classic.oelf -lib=vcfg_classic.prx --paid 0x3800000000000011)
+fi
 
 if [ "$TESTS" = 1 ]; then
   log "regression tests (gate in build.ps1 / classic/build.ps1), llvm_bin shim: $TEST_SHIM"
@@ -133,6 +149,8 @@ CNAME=vcfg_classic; [ "$BENCH" = 1 ] && CNAME=vcfg_classic_bench
 cp "$R/build/vcfg/vcfg.prx" "$B/VCFG_v$PKGVER.pkg" "$OUT/"
 cp "$R/build/$CLS/vcfg_classic.prx" "$OUT/$CNAME.prx"; cp "$R/build/$CLS/vcfg_classic.elf" "$OUT/$CNAME.elf"
 cp "$R/build/vcfg/vcfg.elf" "$OUT/"
+[ "$DEV" = 1 ] && cp "$R/build/classic-dev/vcfg_classic.prx" "$OUT/vcfg_classic_dev.prx" && cp "$R/build/classic-dev/vcfg_classic.elf" "$OUT/vcfg_classic_dev.elf"
 [ "$BENCH" = 1 ] && cp "$R/build/$CLS/bench_sources.json" "$R/build/$CLS/bench_build.h" "$OUT/"
 log "artifacts"
-(cd "$OUT" && for f in vcfg.prx "$CNAME.prx" "VCFG_v$PKGVER.pkg"; do printf '%s  %s bytes\n' "$(sha256sum "$f")" "$(stat -c %s "$f")"; done)
+DEVPRX=(); [ "$DEV" = 1 ] && DEVPRX=(vcfg_classic_dev.prx)
+(cd "$OUT" && for f in vcfg.prx "$CNAME.prx" "${DEVPRX[@]}" "VCFG_v$PKGVER.pkg"; do printf '%s  %s bytes\n' "$(sha256sum "$f")" "$(stat -c %s "$f")"; done)

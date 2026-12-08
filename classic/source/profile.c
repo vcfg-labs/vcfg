@@ -6,6 +6,7 @@
 //   CHUNK   = u64 addr, u32 kind, u32 frame, u32 round, u16 call, u16 entry, u32 ndw, u32 data[ndw], u32 flags
 //   END     = u64 t_us, char reason[]
 #include "profile.h"
+#include "probe_guard.h"   // crashfix: every read of game memory below runs under a fault guard
 #include "../../overlay/vcfg_build.h"
 #include <string.h>
 #include <stdio.h>
@@ -303,14 +304,24 @@ static uint32_t prof_i_hash(uint32_t h, const uint32_t *w, uint32_t n)
 }
 // the hash of a chunk larger than one slice, read in place (each slice g_prd-checked first; only hashed, never
 // parsed); 0 = a slice is not readable (no dedupe)
+typedef struct { const uint32_t *src; uint32_t n, h; } prof_hl_t;
+static void prof_i_hash_fn(void *a)   // under vcfg_probe_call: the page can vanish after g_prd said yes
+{
+    prof_hl_t *c = (prof_hl_t *)a;
+    const volatile uint32_t *v = (const volatile uint32_t *)c->src;
+    uint32_t h = c->h;
+    for (uint32_t i = 0; i < c->n; i++) h = (h ^ v[i]) * 16777619u;
+    c->h = h;
+}
 static uint32_t prof_i_hash_live(const uint32_t *src, uint32_t ndw)
 {
     uint32_t h = 2166136261u;
     for (uint32_t o = 0; o < ndw; o += 4096u) {
         uint32_t n = ndw - o < 4096u ? ndw - o : 4096u;
         if (!g_prd(src + o, (size_t)n * 4u)) return 0;
-        const volatile uint32_t *v = (const volatile uint32_t *)(src + o);
-        for (uint32_t i = 0; i < n; i++) h = (h ^ v[i]) * 16777619u;
+        prof_hl_t c = { src + o, n, h };
+        if (!vcfg_probe_call(prof_i_hash_fn, &c)) return 0;   // faulted mid-hash: no dedupe
+        h = c.h;
     }
     return h ? h : 1u;
 }
@@ -337,8 +348,31 @@ static void prof_i_dd_put(uint64_t a, uint32_t ndw, uint32_t hsh)
 }
 #endif
 
+// post-slice sample of the source against g_stage, under vcfg_probe_call (diff = 1: changed)
+typedef struct { const uint32_t *src, *stage; uint32_t n, diff; } prof_cmp_t;
+static void prof_cmp_fn(void *a)
+{
+    prof_cmp_t *c = (prof_cmp_t *)a;
+    const volatile uint32_t *vsrc = (const volatile uint32_t *)c->src;
+    uint32_t n = c->n, step = n > 16u ? (n + 15u) / 16u : 1u;
+    for (uint32_t k = 0; k < n; k += step)
+        if (vsrc[k] != c->stage[k]) { c->diff = 1; return; }
+    if (vsrc[n - 1u] != c->stage[n - 1u]) c->diff = 1;
+}
+
 // copy ndw dwords at a into a CHUNK record via <= 16 KB slices; g_prd checked right before each slice, parsed from g_stage.
 // Flags: PROF_F_CHANGED if a g_prd-guarded post-slice sample differs from g_stage; PROF_F_CUT if capped or unmapped mid-copy
+// crashfix: g_prd and the read are not atomic (the game decommits / re-protects pages while it streams), so every read
+// of src (first slice, later slices, the sample) runs under vcfg_probe_copy / vcfg_probe_call: a fault there is
+// recovered by the crash handler and counts as unmapped (no record yet: 0; mid-copy: PROF_F_CUT; sample: CHANGED)
+static volatile uint32_t g_pfault = 0;   // prof_copy source reads that faulted (recovered by the probe guard)
+static int prof_pcopy(void *d, const void *s, size_t n)
+{
+    if (vcfg_probe_copy(d, s, n)) return 1;
+    __atomic_add_fetch(&g_pfault, 1u, __ATOMIC_RELAXED);
+    return 0;
+}
+
 static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t entry, int depth)
 {
     if (!g_prd || !ndw || (a & 3u)) return 0;
@@ -350,8 +384,7 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
 #endif
     const uint32_t *src = (const uint32_t *)(uintptr_t)a;
     uint32_t n0 = ndw < 4096u ? ndw : 4096u;
-    if (!g_prd(src, (size_t)n0 * 4u)) return 0;
-    memcpy(g_stage, src, (size_t)n0 * 4u);
+    if (!g_prd(src, (size_t)n0 * 4u) || !prof_pcopy(g_stage, src, (size_t)n0 * 4u)) return 0;
     int same = 0;
     uint32_t hsh = 0, hw = 2166136261u;
 #ifdef PROF_I_EVR
@@ -375,9 +408,7 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
     for (uint32_t o = 0; o < ndw; o += 4096u) {
         uint32_t n = ndw - o < 4096u ? ndw - o : 4096u;
         if (o > 0) {
-            if (!cut_mid && g_prd(src + o, (size_t)n * 4u))
-                memcpy(g_stage, src + o, (size_t)n * 4u);
-            else {
+            if (cut_mid || !g_prd(src + o, (size_t)n * 4u) || !prof_pcopy(g_stage, src + o, (size_t)n * 4u)) {
                 cut_mid = 1;
                 flags |= PROF_F_CUT;
                 memset(g_stage, 0, (size_t)n * 4u);
@@ -388,16 +419,9 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
             { extern void prof_host_mid(void); prof_host_mid(); }   // test hook: rewrite or unmap between copy and check
 #endif
             if (!(flags & PROF_F_CHANGED)) {
-                if (!g_prd(src + o, (size_t)n * 4u))
+                prof_cmp_t cs = { src + o, g_stage, n, 0u };
+                if (!g_prd(src + o, (size_t)n * 4u) || !vcfg_probe_call(prof_cmp_fn, &cs) || cs.diff)
                     flags |= PROF_F_CHANGED;
-                else {
-                    const volatile uint32_t *vsrc = (const volatile uint32_t *)(src + o);
-                    uint32_t step = n > 16u ? (n + 15u) / 16u : 1u;
-                    for (uint32_t k = 0; k < n; k += step)
-                        if (vsrc[k] != g_stage[k]) { flags |= PROF_F_CHANGED; break; }
-                    if (!(flags & PROF_F_CHANGED) && vsrc[n - 1u] != g_stage[n - 1u])
-                        flags |= PROF_F_CHANGED;
-                }
             }
             if (!(flags & PROF_F_CHANGED)) {
                 if (kind == PROF_K_DCB || kind == PROF_K_IB)
@@ -441,12 +465,32 @@ static void prof_end(const char *why)
     prof_close(g_pfd); g_pfd = -1; g_pst8 = 2; g_parm = 0;
 }
 
+static void prof_i_quiesce_core(void)
+{
+    __atomic_store_n(&g_pon, 0, __ATOMIC_RELEASE);
+    g_parm = 0;
+    while (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) {}
+    __atomic_store_n(&g_plk, 0u, __ATOMIC_RELEASE);
+}
+
+#ifndef PROF_I_EVR
+// crashfix: FG is inert this boot (LADDER classic_refused / scan_only / classic_memo): the copier has no use and its reads
+// of game memory are a crash risk, so it ends for the rest of the boot (an open file gets its END record). IO thread.
+void prof_stop(const char *why)
+{
+    prof_i_quiesce_core();   // g_pon 0, g_parm 0, then the game thread's try-lock is taken once and released
+    if (g_pst8 == 1) prof_end(why && why[0] ? why : "stopped");
+    g_pst8 = 2;
+}
+#endif
+
 size_t prof_stats(char *out, size_t cap)
 {
     int k = snprintf(out, cap, "STATS frames %u, submit calls / frame %u..%u, entries recorded max %u, contended %u, dw / "
-                     "frame %llu..%llu (avg %llu) | calls hist:", g_pst.frames, g_pst.cmin, g_pst.cmax, g_pst.emax, g_pcont,
-                     (unsigned long long)g_pst.dwmin, (unsigned long long)g_pst.dwmax,
-                     (unsigned long long)(g_pst.frames ? g_pst.dwsum / g_pst.frames : 0));
+                     "frame %llu..%llu (avg %llu), faults guard %u copy %u | calls hist:", g_pst.frames, g_pst.cmin, g_pst.cmax, g_pst.emax,
+                     g_pcont, (unsigned long long)g_pst.dwmin, (unsigned long long)g_pst.dwmax,
+                     (unsigned long long)(g_pst.frames ? g_pst.dwsum / g_pst.frames : 0), vcfg_probe_hits(),
+                     __atomic_load_n(&g_pfault, __ATOMIC_RELAXED));
     size_t o = k > 0 ? (size_t)k : 0;
     for (uint32_t c = 0; c < 64u && o + 12u < cap; c++)
         if (g_pst.hc[c]) { k = snprintf(out + o, cap - o, " %u:%u", c, g_pst.hc[c]); if (k > 0) o += (size_t)k; }
@@ -641,13 +685,7 @@ void prof_i_attach(void *blk)
 }
 // the game thread stops touching this instance: g_pon 0, then the try-lock is taken once (held for microseconds by a
 // submit / flip in progress) and released
-void prof_i_quiesce(void)
-{
-    __atomic_store_n(&g_pon, 0, __ATOMIC_RELEASE);
-    g_parm = 0;
-    while (__atomic_exchange_n(&g_plk, 1u, __ATOMIC_ACQUIRE)) {}
-    __atomic_store_n(&g_plk, 0u, __ATOMIC_RELEASE);
-}
+void prof_i_quiesce(void) { prof_i_quiesce_core(); }
 // a new file: every capture state reset (rounds, queues, targets, statistics), magic + OPEN line; 1 = open
 int prof_i_open(const char *path, const char *old, const char *open_line)
 {

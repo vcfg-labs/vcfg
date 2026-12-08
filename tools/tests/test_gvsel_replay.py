@@ -1427,10 +1427,10 @@ int main(int argc, char **argv) {{
 def build_pm4_snap_c(direct_read: bool = False) -> str:
     pm4_c = (SRC / "pm4scan.c").read_text(encoding="utf-8")
     if direct_read:
-        old_fn = pm4_c[pm4_c.index("static void pm4_snap("):pm4_c.index("\n}\n", pm4_c.index("static void pm4_snap(")) + 3]
+        old_fn = pm4_c[pm4_c.index("static void pm4_snap_raw("):pm4_c.index("\n}\n", pm4_c.index("static void pm4_snap_raw(")) + 3]
         pm4_c = pm4_c.replace(
             old_fn,
-            "static void pm4_snap(uint32_t *dst, const uint32_t *src, uint32_t dw)\n{\n"
+            "static void pm4_snap_raw(uint32_t *dst, const uint32_t *src, uint32_t dw)\n{\n"
             "    if (dw > PM4_TBL_DW) dw = PM4_TBL_DW;\n"
             "    for (uint32_t i = 0; i < dw; ++i) dst[i] = src[i];\n"
             "}\n",
