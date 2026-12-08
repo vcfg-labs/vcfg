@@ -3,7 +3,7 @@
 
 1. A crash is a GAME_OOM only when all hold: the last refused AllocDM to the game was 16 MB or more, the crash comes
    within 50 ms of it, SIGSEGV code=2 (SEGV_ACCERR), and the fault lies in a prot=0 anon region. SELF-ADAPT then
-   keeps the shave.
+   keeps the shave; otherwise only a crash within 10 s of a refusal stamped after the first flip keeps it.
 2. Every 0x80020023 returned to the game counts in g_dbg_alloc_fail, also while another thread holds g_own_alloc.
 3. The plugin does not release its display reserve for a refused game chunk (removed after review).
 """
@@ -52,7 +52,7 @@ class TestGameOom(unittest.TestCase):
             self.assertIn(c, cond)
         self.assertNotIn("||", cond)
         self.assertNotIn("SAME_FRAME", self.src)
-        self.assertNotIn("g_game_oom_flip", self.src)
+        self.assertNotIn("g_game_oom_flip", cond)   # the flips stamp is SELF-ADAPT's keep-2 input, not the classification
         self.assertIn('"  GAME_OOM: last AllocDM fail at', blk)
 
     def test_classification_after_si_fields(self) -> None:
@@ -64,11 +64,14 @@ class TestGameOom(unittest.TestCase):
     def test_self_adapt_keeps_shave(self) -> None:
         src = self.src
         # GAME OOM is ENOMEM-class: it takes the shave-2 ENOMEM branch (keep 2/2, PR #1), not the 2->0 rollback.
-        a = src.index("} else if (g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0) {")
+        a = src.index("} else if (g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0 &&")
         b = src.index("} else if (g_cfg.shave_mode == 2) {")
         self.assertLess(a, b)
         branch = src[a:b]
-        self.assertIn("g_crash_game_oom", branch)
+        cond = branch[:branch.index(") {\n")]
+        self.assertIn("(g_crash_game_oom || (g_game_oom_us && us >= g_game_oom_us &&", cond)
+        self.assertIn("us - g_game_oom_us <= GAME_OOM_KEEP2_WINDOW_US && g_game_oom_flips > 0", cond)
+        self.assertIn("#define GAME_OOM_KEEP2_WINDOW_US 10000000ull", src)
         self.assertIn("enomem_keep2 = 1;", branch)
         self.assertIn('(enomem_keep2 && g_crash_game_oom) ? "game OOM " : ""', src)   # "SELF-ADAPT: game OOM crash"
         self.assertNotRegex(branch, r"next_shave\s*=\s*0")
@@ -78,6 +81,7 @@ class TestGameOom(unittest.TestCase):
         helper = func_body(self.src, "static inline void game_oom_stamp(uint64_t len)\n{")
         self.assertIn("g_game_oom_len = len;", helper)
         self.assertIn("g_game_oom_us = sceKernelGetProcessTime();", helper)
+        self.assertIn("g_game_oom_flips = g_flips > g_vo_submit_flips ? g_flips : g_vo_submit_flips;", helper)
         self.assertNotIn("g_game_oom_us = ", h)   # the hook stamps only through the helper
         self.assertEqual(h.count("game_oom_stamp(len);"), 2)   # AllocDM hook: normal and own_alloc branch
         self.assertEqual(h[h.index("void *caller = __builtin_return_address(0);   // once"):].count("__builtin_return_address(0)"), 1)

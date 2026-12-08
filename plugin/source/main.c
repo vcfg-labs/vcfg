@@ -89,7 +89,7 @@ typedef struct {
     int high_mem_alloc;  // 1 = allocate GARLIC from upper half of DirectMemory pool
     int late_mbuf_reg;   // 1 = do not extend game's initial RegisterBuffers; register mid buffers lazily
     int target_fps;      // 30 or 60
-    int late_dm;         // 1 = no DirectMemory in plugin_load (GPU/work/velocity memory is allocated later from bb_io)
+    int late_dm;         // 1 = no DirectMemory in plugin_load (GPU/work memory is allocated later from bb_io; game vectors stay off)
 } game_profile_t;
 
 static const game_profile_t g_builtin_profiles[] = {
@@ -701,7 +701,11 @@ static void gpu_init(void)
     }
     if (!g_pre_gpu) g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
     void *addr = g_pre_gpu ? g_pre_gpu : alloc_dm(g_gpu_sz, g_gpu_sz, 0 /*WB_ONION*/);
-    if (!addr) return;
+    if (!addr) {
+        snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO DMEM GPU");
+        lg("gpu_init: GPU memory unavailable; not retrying\n");
+        return;
+    }
     memset(addr, 0, g_gpu_sz);
     memcpy(addr, cs_code, sizeof(cs_code));
     memcpy((uint8_t *)addr + 0x100, ghost_code, sizeof(ghost_code));
@@ -753,7 +757,11 @@ static void gpu_init(void)
         }
     }
     g_work = (uint8_t *)(g_pre_work ? g_pre_work : alloc_dm(WORK_SZ, 0x10000, 0));
-    if (!g_work) lg("gpu_init: work memory unavailable, mode 6 disabled\n");
+    if (!g_work) {
+        // FG needs g_work (can_fg8); the mid-buffer request is gated on it too, so nothing more is allocated.
+        snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO DMEM GPU");
+        lg("gpu_init: work memory unavailable, mode 6/8 FG disabled\n");
+    }
     g_mon = (volatile uint32_t *)((uint8_t *)addr + MON_OFF);
     g_gpu = (uint8_t *)addr;
     __atomic_store_n(&g_gpu_state, 1, __ATOMIC_RELEASE);
@@ -1074,9 +1082,9 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
     snprintf(line, sizeof(line), " FPS COUNTER     %s", overlay_label(c.overlay));
     osd_set_row(st, gr, 5, sel == 4 ? 2 : 0, 17, c.overlay > 0 ? 1 : 3, 0, line);
 
-    const char *vn = !c.game_vectors ? "OFF" : (gv_armed() ? "ON  HYBRID" : "ON  AFTER REBOOT");
+    const char *vn = g_prof.late_dm ? "N/A" : (!c.game_vectors ? "OFF" : (gv_armed() ? "ON  HYBRID" : "ON  AFTER REBOOT"));
     snprintf(line, sizeof(line), " GAME VECTORS    %s", vn);
-    osd_set_row(st, gr, 6, sel == 5 ? 2 : 0, 17, c.game_vectors ? (gv_armed() ? 1 : 2) : 3, 0, line);
+    osd_set_row(st, gr, 6, sel == 5 ? 2 : 0, 17, (c.game_vectors && !g_prof.late_dm) ? (gv_armed() ? 1 : 2) : 3, 0, line);
 
     const char *hn = c.hud_protect <= 0 ? "OFF" : (c.hud_protect == 1 ? "CONSERVATIVE" : "AGGRESSIVE");
     snprintf(line, sizeof(line), " HUD PROTECT     %s", hn);
@@ -2610,7 +2618,8 @@ static int32_t flip_inner(uint32_t count, void *dcb[], uint32_t *dcbSz, void *cc
                 int want_fg = (!g_fg_off || g_ab_x_flag) && (!g_detected_60fps || cfg_cur.fps_lock == 30) && !g_passive_mode;
                 int can_fg8 = (g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
                                g_bw == 1920 && g_bh == 1080 && g_prev_idx < (uint32_t)g_ngame && mbufs_ready(handle));
-                if (want_fg && g_mbuf_state == 0)
+                // No work memory -> can_fg8 is never true; do not take a mid buffer for nothing.
+                if (want_fg && g_mbuf_state == 0 && g_work)
                     __atomic_store_n(&g_mbuf_reg_req, 1u, __ATOMIC_RELEASE);
                 // Do not force 60 Hz until the mid-buffer and all mode-8 resources are ready.
                 if (want_fg && can_fg8 && !g_forced_flip_rate_zero && g_handle >= 0) {
@@ -3491,7 +3500,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         // inject '1'..'7' still allocated GPU/work here - the exact pattern of the Dantelion2 panic crashes.
         g_deferred_ref_gpu = (a22_runtime_title() || g_prof.late_dm);
         if (g_deferred_ref_gpu) {
-            klog("[bb_probe] REF safe start: deferring GPU/work DirectMemory allocations (mode %d)\n", m);
+            klog("[bb_probe] %s safe start: deferring GPU/work DirectMemory allocations (mode %d)\n",
+                 a22_runtime_title() ? "REF" : "late_dm", m);
         }
         if (m == 8 && !g_passive_mode && !g_deferred_ref_gpu) gv_load(alloc_dm);
         if (m >= 1 && m <= 8 && !g_passive_mode && !g_deferred_ref_gpu) {

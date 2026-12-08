@@ -25,6 +25,7 @@
 #if GV_FIT
 #include "gvfit.h"
 #endif
+#include "probe_guard.h"   // dev self-test hook (vcfg_probe_selftest_submit, no-op outside VCFG_DEV_REMOTE)
 
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // main.c (queued, IO thread writes)
 static int g_gv_neo = 0;
@@ -218,6 +219,7 @@ static mcache_t g_mcf;
 static int pm4_readable_fresh(const void *p, size_t n, void *u) { (void)u; g_mcf.n = 0; return mem_okc(&g_mcf, (uintptr_t)p, n, PROT_CPU_READ); }
 // crashfix (CUSA29533): the end of the readable region holding p, from the walk's cache (pm4_readable just filled it
 // for this table; no system query). 0: not cached / not readable (no clamp; readable_fresh still checks the span)
+// 7a: readable_table_dwords (pm4scan.c) calls this again at the returned end to join adjacent readable ranges
 static uintptr_t pm4_region_end(const void *p, void *u)
 {
     (void)u;
@@ -1896,6 +1898,7 @@ out:
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,
                     void **od, uint32_t *os, void **oc, uint32_t *ocs, int is_flip)
 {
+    vcfg_probe_selftest_submit();   // dev builds: the probe-guard self-test, once, on this (the game's submit) thread
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && count && dcb && dcbSz) {
         prof_submit(count, dcb, dcbSz);   // profile: (pointer, size) per entry, statistics
         evp_submit(count, dcb, dcbSz);    // evidence pack, part A rounds only (one flag test otherwise)

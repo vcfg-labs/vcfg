@@ -7,6 +7,10 @@
    - CUSA10237 crashed 7 starts in a row oscillating shave 2 -> 0 -> 2: a shave_mode=2 start that failed with
      ENOMEM (g_dbg_alloc_fail > 0) keeps shave_mode=2 / reg_mode=2 (no shave2_failed), counts early_crashes and
      writes framegen = 0 at 2 consecutive failures. A non-ENOMEM shave-2 failure still rolls back.
+   - ENOMEM-class only (reviewer item 4): a GAME OOM, or a crash within 10 s of a refused AllocDM stamped after the
+     first flip (CUSA10237 20261206_123802: SIGILL 3.3 s after the refusal at f:242, flips=426). A refusal 20 s before
+     the crash or before the first flip -> base rollback 2 -> 0/0, shave2_failed = 1. Every crash writer keeps the
+     loaded early_crashes and framegen = 0 at >= 2 (as save_adapt_ini), the write clamped to abuf.
    Behavioural part: the real crash body + parse_ini_file_ex / load_adapt_ini compiled with the host C compiler
    (gcc / cc / clang on PATH; skipped with a message when none).
 2. launcher/src/main.c k_sup: CUSA10237 and CUSA19035 carry testing = 1 (no plugin line, FG forced off); docs say so.
@@ -14,6 +18,8 @@
    same: CUSA02299 12-04) only scanout-<title>.early is dropped; classic_memo_write / np_strike_write only with it.
    A crash file older than the previous start's safe-<title>.boot marker is stale and is no evidence.
    A late ENOMEM crash under shave 2 keeps 2/2 and leaves early_crashes unchanged (no framegen = 0).
+   scanout-<title>.miss (reviewer item 3): the first silent end of a reserved start drops .early and writes .miss; a
+   second one in a row demotes (classic memo + .nopool) and removes .miss; also with safe state 2 (passive, m = 0).
 """
 from __future__ import annotations
 
@@ -64,6 +70,11 @@ def check_fix1_static() -> None:
     assert "next_shave = 0" not in blk and "rollback_shave2 = 1" not in blk and "g_adapt_shave2_failed = 1" not in blk
     assert '"framegen = 0\\n"' in gen and "ec >= 2" in gen, "framegen = 0 after 2 consecutive ENOMEM failures"
     assert '"early_crashes = %d\\n' in gen, "consecutive-failure counter persisted (adapt file key early_crashes)"
+    cond = between(gen, "g_cfg.shave_mode == 2 && g_dbg_alloc_fail > 0", ") {")
+    assert "g_crash_game_oom ||" in cond and "GAME_OOM_KEEP2_WINDOW_US" in cond and "g_game_oom_flips > 0" in cond, \
+        "keep-2 only for an ENOMEM-class crash"
+    assert "g_game_oom_flips = " in between(HOOKS_H, "static inline void game_oom_stamp(", "\n}\n"), "refusal flips stamped"
+    assert "char apath[64], abuf[256];" in HOOKS_H and body.count("if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;") >= 2
     assert gen.count("adapt_ver = 234") == 1, "adapt file format unchanged"
     print("fix1 static: passed")
 
@@ -88,6 +99,11 @@ static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_nga
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0, g_dbg_alloc_fail = 0;
 static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set before the block) */
+#define GAME_OOM_KEEP2_WINDOW_US 10000000ull
+static uint64_t us = 0, g_game_oom_us = 0;   /* crash time / last refusal to the game (sceKernelGetProcessTime) */
+static uint32_t g_game_oom_flips = 0;        /* flips at that refusal */
+/* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
+static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
 static int sceKernelOpen(const char *p, int flags, int mode) {
     (void)mode;
@@ -122,10 +138,11 @@ int main(void) {
     /* CUSA10237: shave 2 / reg 2, ENOMEM before frame 120 -> keep 2/2, no rollback, count 1 */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
     boot(); ASSERT(g_cfg.shave_mode == 2 && g_cfg.reg_mode == 2 && g_cfg.framegen);
-    g_flips = 0; g_dbg_alloc_fail = 3; sim_crash();
+    cusa10237(); g_flips = 426; g_dbg_alloc_fail = 17; sim_crash();
     ASSERT(!strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "early_crashes = 1\n") && !strstr(vfs_adapt, "framegen"));
     boot(); ASSERT(g_cfg.shave_mode == 2 && g_cfg.reg_mode == 2 && g_cfg.framegen && !g_adapt_shave2_failed);
     /* late ENOMEM (healthy session, far past frame INJECT_AFTER_FLIPS + 600): keep 2/2, early_crashes unchanged */
+    g_game_oom_us = 99000000; g_game_oom_flips = 4990; us = 100000000;
     g_flips = 5000; g_vo_submit_flips = 0; g_dbg_alloc_fail = 1; sim_crash();
     ASSERT(!strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n") && strstr(vfs_adapt, "reg_mode = 2\n"));
     ASSERT(strstr(vfs_adapt, "early_crashes = 1\n") && !strstr(vfs_adapt, "framegen") && g_adapt_early_crashes == 1);
@@ -134,11 +151,41 @@ int main(void) {
     sim_crash(); ASSERT(strstr(vfs_adapt, "early_crashes = 1\n") && !strstr(vfs_adapt, "framegen"));
     boot(); ASSERT(g_cfg.framegen && g_adapt_early_crashes == 1);
     /* second ENOMEM in a row -> still 2/2, framegen = 0 */
-    g_flips = 5; g_dbg_alloc_fail = 1; sim_crash();
+    cusa10237(); g_flips = 426; g_dbg_alloc_fail = 17; sim_crash();
     ASSERT(!strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));
     boot(); ASSERT(g_cfg.shave_mode == 2 && g_cfg.reg_mode == 2 && !g_cfg.framegen && g_adapt_early_crashes == 2);
     /* the third one does not oscillate either */
-    sim_crash(); boot(); ASSERT(g_cfg.shave_mode == 2 && !g_cfg.framegen);
+    sim_crash(); ASSERT(strstr(vfs_adapt, "early_crashes = 3\n")); boot(); ASSERT(g_cfg.shave_mode == 2 && !g_cfg.framegen);
+    /* a late ENOMEM with early_crashes = 2 loaded keeps framegen = 0 (was dropped by the O_TRUNC rewrite) */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); ASSERT(g_adapt_early_crashes == 2 && !g_cfg.framegen);
+    g_game_oom_us = 99000000; g_game_oom_flips = 4990; us = 100000000; g_flips = 5000; sim_crash();
+    ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && !strstr(vfs_adapt, "early_crashes = 3\n"));   /* late: unchanged */
+    ASSERT(strstr(vfs_adapt, "framegen = 0\n")); boot(); ASSERT(!g_cfg.framegen);
+    /* GAME OOM (crash handler classification) keeps 2/2 whatever the stamp */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_game_oom_us = 0; g_game_oom_flips = 0; us = 5000000; g_crash_game_oom = 1; g_flips = 300; g_dbg_alloc_fail = 1;
+    sim_crash(); g_crash_game_oom = 0;
+    ASSERT(!strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n") && strstr(vfs_adapt, "early_crashes = 1\n"));
+    /* refusals not ENOMEM-class -> base rollback 2 -> 0/0, shave2_failed = 1, the loaded early_crashes kept */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 1\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_game_oom_us = 10000000; g_game_oom_flips = 242; us = 30000000; g_flips = 600; g_dbg_alloc_fail = 4;
+    sim_crash();   /* the last refusal 20 s before the crash */
+    ASSERT(strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n") && strstr(vfs_adapt, "reg_mode = 0\n"));
+    ASSERT(strstr(vfs_adapt, "early_crashes = 1\n") && !strstr(vfs_adapt, "framegen"));
+    boot(); ASSERT(g_cfg.shave_mode == 0 && g_adapt_shave2_failed && g_adapt_early_crashes == 1);
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_game_oom_us = 1000000; g_game_oom_flips = 0; us = 3000000; g_flips = 50; g_dbg_alloc_fail = 2;
+    sim_crash();   /* refused only during boot, before the first flip, 2 s before the crash */
+    ASSERT(strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
+    ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));
+    boot(); ASSERT(g_cfg.shave_mode == 0 && !g_cfg.framegen && g_adapt_early_crashes == 2);
+    /* early FG crash (pace writer, shave 0, no refusal) keeps early_crashes / framegen = 0 */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave2_failed = 1\n");
+    boot(); g_flips = 200; g_dbg_alloc_fail = 0; g_cfg.gv_conv = 3; g_cfg.vout_path = 1; g_cfg.two_buffer = 1; sim_crash();
+    ASSERT(strstr(vfs_adapt, "early FG crash") && strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));
+    ASSERT(strstr(vfs_adapt, "gv_conv = 3\n") && strstr(vfs_adapt, "pace_order = "));
+    boot(); ASSERT(!g_cfg.framegen && g_adapt_early_crashes == 2 && g_adapt_shave2_failed);
     /* non-ENOMEM shave-2 failure before frame 120: rollback kept (shave2_failed = 1 -> shave 0) */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
     boot(); g_flips = 10; g_dbg_alloc_fail = 0; sim_crash();
@@ -199,11 +246,26 @@ def check_fix3() -> None:
     assert 'LOG_DIR "/crash-%s.txt", g_title_id' in HOOKS_H.split("static void crash_sig_handler", 1)[1][:1200]
     pl = MAIN_C[MAIN_C.find("plugin_load(s32 argc"):]
     blk = between(pl, "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);", "} else if (st == SS_TAKE) {")
-    no_ev = between(blk, "if (st == SS_DROP_CLASSIC && !ss_prev_crash_read()) {", "} else if (st == SS_DROP_CLASSIC) {")
+    assert "int ss_crash = st == SS_DROP_CLASSIC ? ss_prev_crash_read() : 0;" in blk
+    assert "int ss_miss = st == SS_DROP_CLASSIC && !ss_crash ? ss_miss_read() : 0;" in blk
+    no_ev = between(blk, "if (st == SS_DROP_CLASSIC && !ss_boot_demote(ss_crash, ss_miss)) {", "} else if (st == SS_DROP_CLASSIC) {")
     assert "ss_memo_drop();" in no_ev and "STAGE(" in no_ev, "no evidence: the early reserve is still dropped and logged"
+    assert "ss_miss_write();" in no_ev, "the first silent end is remembered in scanout-<title>.miss"
     assert "classic_memo_write" not in no_ev and "np_strike_write" not in no_ev, "no evidence: no classic / netpool strike"
     ev = blk[blk.find("} else if (st == SS_DROP_CLASSIC) {"):]
     assert "ss_memo_drop();" in ev and "classic_memo_write(g_cv_fail_tag, 0);" in ev and 'np_strike_write("SCANOUT_SHARE BOOT FAIL")' in ev
+    assert "ss_miss_drop();" in ev
+    # safe state 2 forces m = 0: the demotion file steps still run, no reserve
+    gate = between(pl, "int ss_passive = ", "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);")
+    assert "m != 8 && m_cfg == 8 && g_safe_never;" in gate and "if ((m == 8 || ss_passive) && !g_bench_enabled) {" in gate
+    assert pl.find("const int m_cfg = m;") < pl.find("m = 0;") < pl.find("int ss_passive = ")
+    pas = between(pl, "if (ss_passive) {", "int ss_crash = ")
+    assert "g_ss_enabled = 0;" in pas and "if (st == SS_TAKE) st = SS_NONE;" in pas
+    # .miss is removed when any start reaches frame 120 (not the one that wrote it) or a reserved one is refused there
+    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        safe_marker(2);", "int rot = boot_rotate_prev(")
+    assert "if (!g_ss_miss_new) ss_miss_drop();" in f120 and "g_ss_memo_boot" not in f120
+    assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
+    assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")
     # the crash report survives to the next plugin_load unless the early start reached frame 120
     assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 2
     # stale-file rule: the boot marker mtime is taken before safe_marker(2) deletes it, before the SS decision
@@ -245,6 +307,86 @@ int main(void) {
 """
 
 
+MISS_HARNESS = r"""
+#include <stdio.h>
+__CORE__
+/* files of one title: early = scanout-<t>.early, miss = scanout-<t>.miss, classic / nopool = the demotion */
+static int early, miss, classic, nopool, state, last_reached = 1, last_crashed, memo_boot, passive, miss_new;
+static void reset(void) { early = miss = classic = nopool = state = last_crashed = memo_boot = passive = 0; last_reached = 1; }
+/* plugin_load (safe state + scanout_share block), then the start's outcome */
+static void launch(int reached, int crashed, int refused_scan) {
+    int prev = !last_reached;
+    if (prev) state = state < 2 ? state + 1 : 2;
+    passive = state == 2; memo_boot = 0; miss_new = 0;
+    int st = ss_boot_step(1, early, prev);
+    if (passive && st == SS_TAKE) st = SS_NONE;
+    int cr = st == SS_DROP_CLASSIC ? last_crashed : 0, mi = st == SS_DROP_CLASSIC && !cr ? miss : 0;
+    if (st == SS_DROP_CLASSIC && !ss_boot_demote(cr, mi)) { early = 0; miss = 1; miss_new = 1; }
+    else if (st == SS_DROP_CLASSIC) { early = 0; miss = 0; classic = 1; nopool = 1; }
+    else if (st == SS_TAKE) memo_boot = 1;
+    last_reached = reached; last_crashed = crashed;
+    if (reached && !passive && !miss_new) miss = 0;   /* vout_fg_ctx_init: any (early) start reached frame 120 */
+    if (reached && refused_scan && !passive) {
+        int r = ss_refuse_step(1, 1, memo_boot, 1, 1);
+        if (r == SS_DROP) { early = 0; miss = 0; classic = 1; nopool = 1; }
+        if (r == SS_WRITE_EARLY) early = 1;
+    }
+}
+#define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s (early=%d miss=%d classic=%d nopool=%d state=%d)\n", \
+    __LINE__, #c, early, miss, classic, nopool, state); return 1; } } while (0)
+int main(void) {
+    ASSERT(ss_boot_demote(0, 0) == 0 && ss_boot_demote(1, 0) == 1 && ss_boot_demote(0, 1) == 1);
+    /* the reviewer loop: scanout refusal -> .early -> reserved start ends silently -> again -> safe state 2 */
+    reset();
+    launch(1, 0, 1); ASSERT(early && !miss && !classic);            /* learns .early */
+    launch(0, 0, 0); ASSERT(early && !classic);                      /* reserved start, silent death */
+    launch(1, 0, 1); ASSERT(early && miss && !classic && state == 1); /* .early dropped, .miss, refused again -> .early */
+    launch(0, 0, 0); ASSERT(early && miss && !classic);              /* reserved start, silent death again */
+    launch(1, 0, 0); ASSERT(state == 2 && passive && !early && !miss && classic && nopool);   /* demoted in passive */
+    /* one silent end (a user quit), then a reserved start that works: .miss cleared, no demotion */
+    reset();
+    launch(1, 0, 1); launch(0, 0, 0);
+    launch(1, 0, 1); ASSERT(miss && early && !classic);
+    launch(1, 0, 0); ASSERT(!miss && early && !classic);             /* the reserved start reached frame 120 */
+    launch(0, 0, 0); launch(1, 0, 0); ASSERT(miss && !early && !classic);   /* a later silent end counts as the first */
+    /* not consecutive: silent end -> .miss, a later NON-reserved start reaches frame 120 -> .miss gone, the next
+       silent end of a reserved start only drops .early again (no demotion) */
+    reset();
+    launch(1, 0, 1); launch(0, 0, 0);
+    launch(1, 0, 0); ASSERT(miss && !early && !classic);             /* the writer start reaches frame 120: kept */
+    launch(1, 0, 0); ASSERT(!miss && !early && !classic);            /* non-reserved start reached frame 120 */
+    launch(1, 0, 1); ASSERT(early && !miss);                          /* learns .early again */
+    launch(0, 0, 0); launch(1, 0, 0); ASSERT(miss && !early && !classic && !nopool);
+    /* a crash report demotes at once, .miss or not */
+    reset();
+    launch(1, 0, 1); launch(0, 1, 0);
+    launch(1, 0, 0); ASSERT(!early && !miss && classic && nopool);
+    /* the reserved start refused at frame 120 (SS_DROP) clears .miss */
+    reset();
+    launch(1, 0, 1); launch(0, 0, 0); launch(1, 0, 1); ASSERT(miss && early);
+    launch(1, 0, 1); ASSERT(!miss && !early && classic);
+    printf("fix3 scanout .miss lifecycle: passed\n");
+    return 0;
+}
+"""
+
+
+def check_fix3_miss() -> int:
+    cc = next((c for c in ("gcc", "cc", "clang") if shutil.which(c)), None)
+    if not cc:
+        print("fix3 scanout .miss lifecycle: SKIPPED (no host C compiler on PATH)")
+        return 0
+    core = between(MAIN_C, "/* scanout_share core */", "/* end scanout_share core */")
+    core = core[core.find("#define SS_MEMO_STEPS"):]
+    out = pathlib.Path(tempfile.mkdtemp(prefix="ss_miss_"))
+    (out / "m.c").write_text(MISS_HARNESS.replace("__CORE__", core), encoding="utf-8")
+    subprocess.run([cc, "-std=gnu11", "-O0", "-Wall", "-Werror", "-Wno-unused-function", str(out / "m.c"), "-o", str(out / "m")],
+                   check=True)
+    r = subprocess.run([str(out / "m")], capture_output=True, text=True)
+    print(r.stdout, end="")
+    return r.returncode
+
+
 def check_fix3_stale() -> int:
     cc = next((c for c in ("gcc", "cc", "clang") if shutil.which(c)), None)
     if not cc:
@@ -265,6 +407,7 @@ def main() -> int:
     check_fix3()
     rc = check_fix1_behaviour()
     rc = check_fix3_stale() or rc
+    rc = check_fix3_miss() or rc
     print("adapt rollback / demotion: " + ("FAILED" if rc else "passed"))
     return rc
 

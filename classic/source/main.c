@@ -653,6 +653,7 @@ static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not r
 static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;   // mtime of that boot marker (-1 unknown)
 static int g_ss_enabled = 0;      // scanout_share: /data/bb_probe/scanout_share not '0' (read in plugin_load)
 static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load (a reserved start)
+static int g_ss_miss_new = 0;     // scanout_share: this start wrote scanout-<title>.miss in plugin_load (kept at frame 120)
 static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
 static int g_ss_refused = -1;     // scanout_share: the frame-120 refusal step ran (-1 not yet, 1 wrote .early)
 static long g_low_sub2mb_end = 0x200000L; // end of initial partially-used sub-2MB region at boot
@@ -3005,6 +3006,11 @@ static int ss_refuse_step(int enabled, int canvas, int memo_boot, int scan_short
     if (memo_boot) return SS_DROP;
     return scan_short && lowmem ? SS_WRITE_EARLY : SS_NONE;
 }
+/* plugin_load, SS_DROP_CLASSIC: 1 = demote (classic memo + .nopool). crash = the previous start left a fresh
+   crash-<title>.txt; miss = scanout-<title>.miss exists: an earlier reserved start already ended before frame 120
+   without one. A silent end looks like a user quit, so the first one only drops .early and leaves .miss; the second in
+   a row demotes as a crash does (else the title loops .early -> silent end -> safe state 2, passive, never classic). */
+static int ss_boot_demote(int crash, int miss) { return crash || miss; }
 /* end scanout_share core */
 static int ss_flag_read(void)
 {
@@ -3042,6 +3048,35 @@ static void ss_memo_drop(void)
     ss_memo_path(p, sizeof(p));
     sceKernelUnlink(p);
 }
+/* scanout-<title>.miss (ss_boot_demote): left by the first silent end of a reserved start; removed when a later start
+   (any, not only a reserved one; not the start that wrote it) reaches frame 120, at SS_DROP and when the demotion is
+   written */
+static void ss_miss_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.miss", g_title_id); }
+static int ss_miss_read(void)
+{
+    char p[64];
+    ss_miss_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+static void ss_miss_write(void)
+{
+    static const char line[] = "the reserved start did not reach frame 120, no crash report\n";
+    char p[64];
+    ss_miss_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, line, sizeof(line) - 1u);
+    sceKernelClose(fd);
+}
+static void ss_miss_drop(void)
+{
+    char p[64];
+    ss_miss_path(p, sizeof(p));
+    sceKernelUnlink(p);
+}
 /* plugin_load, SS_DROP_CLASSIC: 1 = the previous start left crash-<title>.txt (crash_sig_handler writes it, an early
    start that reaches frame 120 rotates it to crash-<title>.prev.txt). A start that only did not reach frame 120 (user quit, no crash) has none.
    The file is only moved away on that frame-120 path, so one from an OLDER start can survive: it counts only when it is
@@ -3072,6 +3107,7 @@ static int ss_on_refuse(const char *why)
     int st = ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, lowmem);
     if (st == SS_DROP) {
         ss_memo_drop();
+        ss_miss_drop();   // decided at frame 120: no silent end of this reserved start to count
         STAGE("scanout_share: the reserved start was refused at frame %u (%s, reserve %s) -> " LOG_DIR "/scanout-%s.early "
               "deleted, classic memo / .nopool as before", g_flips, why ? why : "?",
               g_ss_held ? "held" : "not taken or given back", g_title_id);
@@ -5509,6 +5545,13 @@ static void *io_thread(void *arg)
             static unsigned pg_cur = 0;
             char pgl[400];
             if (vcfg_probe_fault_fmt(pgl, sizeof(pgl), &pg_cur)) lg("%s\n", pgl);
+            crash_handler_watch(io_now);   // the SIGSEGV handler is still crash_sig_handler (else logged once)
+#if VCFG_DEV_REMOTE
+            static int pgt_armed = 0;   // dev self-test: LOG_DIR/probe_selftest (one-shot) -> one PGTEST line
+            if (!pgt_armed) { pgt_armed = 1; vcfg_probe_selftest_arm(LOG_DIR "/probe_selftest", (uintptr_t)crash_sig_handler); }
+            if (g_flips + g_vo_submit_flips >= 300u) vcfg_probe_selftest_go();
+            if (vcfg_probe_selftest_fmt(pgl, sizeof(pgl))) lg("%s\n", pgl);
+#endif
         }
         // Periodic jobs: by wake-up count as before (5000 x 2 ms, 250 x 2 ms), by elapsed time with iolazy.
         int inert_due = g_cc_iolazy ? (!inert_checked && io_now - io_t0 >= CC_IO_INERT_US) : (poll_n == 5000);
@@ -7232,6 +7275,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     char safe_reason[sizeof(g_inert_reason)];
     if (!g_late60_active && g_safe_early) {
         safe_marker(2);
+        // scanout_share: a start reached frame 120 -> the silent ends are no longer consecutive; the start that
+        // wrote .miss itself keeps it (it is the one after the silent end, its frame 120 says nothing about it)
+        if (!g_ss_miss_new) ss_miss_drop();
         char cpath[64], ppath[72];
         snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
         snprintf(ppath, sizeof(ppath), LOG_DIR "/crash-%s.prev.txt", g_title_id);
@@ -10485,6 +10531,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #endif
     {
         int m = g_bench_enabled ? 8 : read_mode_raw();
+        const int m_cfg = m;   // before safe state 2 forces m = 0 (scanout_share demotion below still runs, file ops only)
         if (!g_bench_enabled) {
             // Progressive self-adapting boot pipeline for all titles:
             //   state 0 (default): full universal early pipeline (g_safe=0: inline RegisterBuffers + auto-relocate + SetFlipRate(0))
@@ -10584,28 +10631,41 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_ladder_memo_boot = 0;
         g_ladder_wrote_memo = 0;
         g_ladder_memo_line[0] = 0;
-        if (m == 8 && !g_bench_enabled) {
+        // safe state 2 (passive, m forced to 0 above) after a reserved start that did not reach frame 120: the
+        // .early / .miss / demotion file steps still run, nothing else (no reserve, g_ss_enabled stays 0)
+        int ss_passive = m != 8 && m_cfg == 8 && g_safe_never;
+        if ((m == 8 || ss_passive) && !g_bench_enabled) {
             g_ss_enabled = ss_flag_read();
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
-            if (st == SS_DROP_CLASSIC && !ss_prev_crash_read()) {
+            if (ss_passive) {
+                g_ss_enabled = 0;
+                if (st == SS_TAKE) st = SS_NONE;   // passive start: no reserve, .early kept for a later active start
+            }
+            int ss_crash = st == SS_DROP_CLASSIC ? ss_prev_crash_read() : 0;
+            int ss_miss = st == SS_DROP_CLASSIC && !ss_crash ? ss_miss_read() : 0;
+            if (st == SS_DROP_CLASSIC && !ss_boot_demote(ss_crash, ss_miss)) {
                 // no failure evidence (no crash-<title>.txt: a user quit looks the same, CUSA02299 12-04): only the
-                // early reserve goes, no classic memo / .nopool strike
+                // early reserve goes, no classic memo / .nopool strike; scanout-<title>.miss counts this silent end
                 ss_memo_drop();
+                ss_miss_write();
+                g_ss_miss_new = 1;
                 STAGE("scanout_share: the reserved start did not reach frame %d, no crash report -> scanout-%s.early "
-                      "deleted only (no classic-%s.auto / netpool-%s.nopool)", INJECT_AFTER_FLIPS, g_title_id, g_title_id,
-                      g_title_id);
+                      "deleted only (no classic-%s.auto / netpool-%s.nopool), scanout-%s.miss written", INJECT_AFTER_FLIPS,
+                      g_title_id, g_title_id, g_title_id, g_title_id);
             } else if (st == SS_DROP_CLASSIC) {
                 ss_memo_drop();
+                ss_miss_drop();
                 snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "SCANOUT_SHARE BOOT FAIL");
                 classic_memo_write(g_cv_fail_tag, 0);
 #ifdef VCFG_NETPOOL
                 np_strike_write("SCANOUT_SHARE BOOT FAIL");
 #endif
                 g_cv_fail_tag[0] = 0;
-                STAGE("scanout_share: the reserved start crashed before frame %d -> scanout-%s.early deleted, classic-%s.auto "
-                      "and netpool-%s.nopool written (classic from this start)", INJECT_AFTER_FLIPS, g_title_id, g_title_id,
-                      g_title_id);
+                STAGE("scanout_share: the reserved start %s before frame %d -> scanout-%s.early deleted, classic-%s.auto "
+                      "and netpool-%s.nopool written (classic from this start%s)",
+                      ss_crash ? "crashed" : "ended silently again (scanout-.miss)", INJECT_AFTER_FLIPS, g_title_id,
+                      g_title_id, g_title_id, ss_passive ? "; passive now, safe state 2" : "");
             } else if (st == SS_TAKE) {
                 g_ss_memo_boot = 1;
                 STAGE("scanout_share: " LOG_DIR "/scanout-%s.early present -> this start tries the early display reserve",

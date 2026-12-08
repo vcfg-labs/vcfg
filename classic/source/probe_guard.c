@@ -8,7 +8,10 @@ int32_t scePthreadGetthreadid(void);
 int pthread_sigmask(int how, const void *set, void *oset);
 
 #define PG_SLOTS 4   // threads guarded at the same time (IO thread today); a busy table runs the read unguarded
-typedef struct { volatile int tid; void *jb[5]; } pg_slot_t;   // tid: 0 free, -1 reserved (not armed), > 0 armed
+// tid: 0 free, -1 reserved (not armed), > 0 armed. mxcsr / fcw: the guarded thread's SSE and x87 control words, saved
+// before the setjmp and restored on the recovery branch (the longjmp out of the signal handler skips sigreturn, so the
+// kernel's clean handler FPU state would otherwise stay on that thread, e.g. the game's DAZ / FTZ or x87 precision)
+typedef struct { volatile int tid; void *jb[5]; uint32_t mxcsr; uint16_t fcw; } pg_slot_t;
 static pg_slot_t g_pg[PG_SLOTS];
 static volatile uint32_t g_pg_hits;
 static volatile uintptr_t g_pg_self_s, g_pg_self_e;   // the plugin's own module (0, 0 = unknown: that check is skipped)
@@ -16,6 +19,11 @@ static volatile uintptr_t g_pg_self_s, g_pg_self_e;   // the plugin's own module
 typedef struct { uintptr_t addr, rip; int tid; volatile int ready; } pg_rec_t;
 static pg_rec_t g_pg_rec[VCFG_PROBE_NREC];            // the first recovered faults, written once in the handler
 static volatile uint32_t g_pg_nrec;                   // records claimed (may exceed VCFG_PROBE_NREC)
+
+static inline uint32_t pg_getcsr(void) { uint32_t v; __asm__ volatile("stmxcsr %0" : "=m"(v)); return v; }
+static inline void pg_setcsr(uint32_t v) { __asm__ volatile("ldmxcsr %0" : : "m"(v)); }
+static inline uint16_t pg_getcw(void) { uint16_t v; __asm__ volatile("fnstcw %0" : "=m"(v)); return v; }
+static inline void pg_setcw(uint16_t v) { __asm__ volatile("fldcw %0" : : "m"(v)); }
 
 static void pg_unblock(void)
 {
@@ -35,7 +43,11 @@ __attribute__((noinline)) int vcfg_probe_call(void (*fn)(void *), void *arg)
         if (__atomic_compare_exchange_n(&g_pg[i].tid, &z, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) s = &g_pg[i];
     }
     if (!s) { fn(arg); return 1; }
+    s->mxcsr = pg_getcsr();
+    s->fcw = pg_getcw();
     if (__builtin_setjmp(s->jb)) {   // back from vcfg_probe_recover: fn faulted on this thread
+        pg_setcsr(s->mxcsr);         // the FPU control state of before the fault (before the slot is released)
+        pg_setcw(s->fcw);
         __atomic_store_n(&s->tid, 0, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_pg_hits, 1u, __ATOMIC_RELAXED);
         pg_unblock();
@@ -99,4 +111,105 @@ size_t vcfg_probe_fault_fmt(char *out, size_t cap, unsigned *cursor)
     *cursor = c;
     return o < cap ? o : cap - 1;
 }
+
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// Dev self-test (see probe_guard.h). One guarded read of a PROT_NONE page on the game's submit thread, with the
+// thread's MXCSR / x87 control word set to values the kernel's handler state does not have (DAZ / FTZ and the x87
+// precision bits flipped), so a lost FPU state shows as a changed value. Original values restored afterwards.
+int32_t sceKernelOpen(const char *path, int flags, int mode);
+int32_t sceKernelClose(int fd);
+int32_t sceKernelUnlink(const char *path);
+int32_t sceKernelMmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off, void **res);
+int sigaction(int sig, const void *act, void *oact);
+typedef struct { void *h; int flags; uint32_t mask[4]; uint8_t pad[32]; } pg_sa_t;   // FreeBSD struct sigaction + slack
+
+static void *volatile g_pg_test_va;
+static volatile int g_pgt_state;   // 0 off, 1 armed, 2 go (flip >= 300), 3 claimed by a submit, 4 done
+static volatile uintptr_t g_pgt_expect;   // crash_sig_handler
+static int g_pgt_rc, g_pgt_skip;
+static uint32_t g_pgt_hits, g_pgt_mx0, g_pgt_mx1;
+static uint16_t g_pgt_cw0, g_pgt_cw1;
+static uintptr_t g_pgt_segv, g_pgt_bus;
+
+static uintptr_t pg_sa_handler(int sig)
+{
+    pg_sa_t cur;
+    memset(&cur, 0, sizeof(cur));
+    return sigaction(sig, NULL, &cur) == 0 ? (uintptr_t)cur.h : (uintptr_t)-1;
+}
+
+void vcfg_probe_selftest_arm(const char *path, uintptr_t expect_handler)
+{
+    if (g_pgt_state) return;
+    int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
+    if (fd < 0) return;
+    sceKernelClose(fd);
+    sceKernelUnlink(path);   // one-shot
+    void *va = NULL;
+    if (sceKernelMmap(NULL, 0x4000, 0 /*PROT_NONE*/, 0x1000 /*MAP_ANON*/ | 0x2 /*MAP_PRIVATE*/, -1, 0, &va) != 0 || !va) return;
+    g_pg_test_va = va;   // kept mapped: the fault address stays a valid-but-protected page
+    g_pgt_expect = expect_handler;
+    __atomic_store_n(&g_pgt_state, 1, __ATOMIC_RELEASE);
+}
+
+void vcfg_probe_selftest_go(void)
+{
+    int one = 1;
+    __atomic_compare_exchange_n(&g_pgt_state, &one, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+void vcfg_probe_selftest_submit(void)
+{
+    if (__atomic_load_n(&g_pgt_state, __ATOMIC_ACQUIRE) != 2) return;
+    int two = 2;
+    if (!__atomic_compare_exchange_n(&g_pgt_state, &two, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    g_pgt_segv = pg_sa_handler(11 /*SIGSEGV*/);
+    g_pgt_bus = pg_sa_handler(10 /*SIGBUS*/);
+    // the read faults for sure: without crash_sig_handler on both signals nothing would recover it (the game dies)
+    if (!g_pgt_expect || g_pgt_segv != g_pgt_expect || g_pgt_bus != g_pgt_expect) {
+        g_pgt_skip = 1;
+    } else {
+        uint32_t mx_orig = pg_getcsr(); uint16_t cw_orig = pg_getcw();
+        g_pgt_mx0 = mx_orig ^ 0x8040u;           // FTZ (bit 15) and DAZ (bit 6) flipped
+        g_pgt_cw0 = (uint16_t)(cw_orig ^ 0x0100u);   // x87 precision control bit 8 flipped
+        pg_setcsr(g_pgt_mx0); pg_setcw(g_pgt_cw0);
+        uint32_t v = 0;
+        g_pgt_rc = vcfg_probe_copy(&v, g_pg_test_va, 4);
+        g_pgt_mx1 = pg_getcsr(); g_pgt_cw1 = pg_getcw();
+        pg_setcsr(mx_orig); pg_setcw(cw_orig);
+        g_pgt_hits = vcfg_probe_hits();
+        g_pgt_segv = pg_sa_handler(11);
+    }
+    __atomic_store_n(&g_pgt_state, 4, __ATOMIC_RELEASE);
+}
+
+size_t vcfg_probe_selftest_fmt(char *out, size_t cap)
+{
+    static int logged;
+    if (!out || !cap || logged || __atomic_load_n(&g_pgt_state, __ATOMIC_ACQUIRE) != 4) return 0;
+    logged = 1;
+    uintptr_t ex = g_pgt_expect;
+    char hs[40];
+    if (g_pgt_segv == ex) snprintf(hs, sizeof(hs), "crash_sig_handler");
+    else snprintf(hs, sizeof(hs), "other(0x%lx)", (unsigned long)g_pgt_segv);
+    int k;
+    if (g_pgt_skip)
+        k = snprintf(out, cap, "PGTEST skipped: handlers not crash_sig_handler (segv 0x%lx bus 0x%lx expect 0x%lx) segv_handler=%s",
+                     (unsigned long)g_pgt_segv, (unsigned long)g_pgt_bus, (unsigned long)ex, hs);
+    else
+        k = snprintf(out, cap, "PGTEST rc=%d hits=%u mxcsr %08x->%08x fcw %04x->%04x segv_handler=%s va=0x%lx%s",
+                     g_pgt_rc, g_pgt_hits, g_pgt_mx0, g_pgt_mx1, (unsigned)g_pgt_cw0, (unsigned)g_pgt_cw1, hs,
+                     (unsigned long)(uintptr_t)g_pg_test_va,
+                     (g_pgt_rc == 0 && g_pgt_hits && g_pgt_mx0 == g_pgt_mx1 && g_pgt_cw0 == g_pgt_cw1 && g_pgt_segv == ex)
+                         ? " PASS" : " FAIL");
+    size_t o = k > 0 ? (size_t)k : 0;
+    if (o + 2u < cap) {
+        unsigned c = 0;
+        out[o++] = ' ';
+        size_t f = vcfg_probe_fault_fmt(out + o, cap - o, &c);
+        if (f) o += f; else out[--o] = 0;
+    }
+    return o < cap ? o : cap - 1;
+}
+#endif
 #endif

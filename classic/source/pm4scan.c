@@ -739,15 +739,27 @@ static uint32_t readable_table_dwords_(pm4_frame_t *f, const uint32_t *tb);
 // cache right before the read; a span that is gone or protected now is not read
 static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb)
 {
-    uint32_t n = readable_table_dwords_(f, tb);
-    if (n && f->region_end) {   // crashfix (CUSA29533): never read past the end of the region the table starts in
-        uintptr_t re = f->region_end(tb, f->user), a0 = (uintptr_t)tb;
+    uint32_t n = readable_table_dwords_(f, tb), n1 = n;
+    if (n && f->region_end) {   // crashfix (CUSA29533): never read past the end of the readable region(s) the table is in
+        uintptr_t a0 = (uintptr_t)tb, re = f->region_end(tb, f->user), re1 = re;
+        // 7a: a table that crosses into the next VM region (adjacent mappings, both readable) is not cut at the first one's
+        // end: follow region_end at each end while under the largest table read
+        while (re > a0 && re - a0 < 128u * 4u) {
+            uintptr_t nx = f->region_end((const void *)re, f->user);
+            if (nx <= re) break;
+            re = nx;
+        }
         if (re > a0 && (re - a0) / 4u < n) n = (uint32_t)((re - a0) / 4u);
+        if (re1 > a0 && (re1 - a0) / 4u < n1) n1 = (uint32_t)((re1 - a0) / 4u);
     }
     if (!n || !f->readable_fresh) return n;
-    uintptr_t a = (uintptr_t)tb, s0 = a & ~(uintptr_t)15u, e0 = (a + (uintptr_t)n * 4u + 15u) & ~(uintptr_t)15u;
-    if (!f->readable_fresh((const void *)s0, (size_t)(e0 - s0), f->user)) { f->tables_gone++; return 0; }
-    return n;
+    // 7a: the joined span first; when it is gone now, the first region's part alone, as before 7a
+    for (uint32_t m = n; m; m = n1 < m ? n1 : 0u) {
+        uintptr_t a = (uintptr_t)tb, s0 = a & ~(uintptr_t)15u, e0 = (a + (uintptr_t)m * 4u + 15u) & ~(uintptr_t)15u;
+        if (f->readable_fresh((const void *)s0, (size_t)(e0 - s0), f->user)) return m;
+    }
+    f->tables_gone++;
+    return 0;
 }
 static uint32_t readable_table_dwords_(pm4_frame_t *f, const uint32_t *tb)
 {

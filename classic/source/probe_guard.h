@@ -42,6 +42,20 @@ static inline void vcfg_probe_set_self(uintptr_t s, uintptr_t e) { (void)s; (voi
 static inline unsigned vcfg_probe_hits(void) { return 0u; }
 static inline size_t vcfg_probe_fault_fmt(char *out, size_t cap, unsigned *cursor) { (void)out; (void)cap; (void)cursor; return 0; }
 #endif
+// Dev self-test (VCFG_DEV_REMOTE builds, PS4 only; no-ops otherwise). arm: plugin start, IO thread: if path exists it
+// is unlinked (one-shot) and one PROT_NONE anonymous page is mapped. go: IO thread once flip >= 300. submit: the game's
+// submit thread (gv_rewrite), runs once after go: one guarded read of that page. fmt: IO thread, the PGTEST line once.
+#if VCFG_PROBE_GUARD && defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+void vcfg_probe_selftest_arm(const char *path, uintptr_t expect_handler);
+void vcfg_probe_selftest_go(void);
+void vcfg_probe_selftest_submit(void);
+size_t vcfg_probe_selftest_fmt(char *out, size_t cap);
+#else
+static inline void vcfg_probe_selftest_arm(const char *path, uintptr_t expect_handler) { (void)path; (void)expect_handler; }
+static inline void vcfg_probe_selftest_go(void) {}
+static inline void vcfg_probe_selftest_submit(void) {}
+static inline size_t vcfg_probe_selftest_fmt(char *out, size_t cap) { (void)out; (void)cap; return 0; }
+#endif
 #define VCFG_PROBE_NREC 8   // recovered faults kept for the log (the first 8; the rest only counted)
 
 typedef struct { void *d; const void *s; size_t n; } vcfg_probe_cp_t;
