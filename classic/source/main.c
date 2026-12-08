@@ -8047,7 +8047,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
 
                 g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
-                fgs_note(can_fg8 && want_fg ? FGW_NONE : fgs_gate_why_now());
+                fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());
                 if (!(can_fg8 && want_fg)) {
                     pyr_cache_invalidate();
                 }
@@ -8819,6 +8819,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
+            fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());
 
             if (g_canvas_mode) {
                 if (can_fg8 && want_fg) {
@@ -8840,7 +8841,6 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                     n = build_dcb_canvas_osd(&mine, g_buf[u_idx], g_bw, g_bh, g_pitch, tile_idx_now(), px * 4u, slot, vf, k_nop64_pkt);
                 }
-            fgs_note(can_fg8 && want_fg ? FGW_NONE : fgs_gate_why_now());
             } else if (can_fg8 && want_fg) {
                 g_inert_reason[0] = 0;
                 uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
