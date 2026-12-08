@@ -217,12 +217,12 @@ static const uint64_t AV_UNRM = 0x1526510000ull;   /* 1920x1080 16_16 UNORM */
 static const uint64_t AZ_MAIN = 0x1504a08000ull;   /* 1920x1080 Z32F */
 
 static const char *CACHE_F0 =
-    "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 0\n"
+    "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\n"
     "mv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score 100 src CB dec -1920:-1080:0:0 dn -uv\n"
     "z 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n";
 
 static const char *CACHE_F1 =
-    "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 1\n"
+    "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 1\n"
     "mv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score 100 src CB dec -1920:-1080:0:0 dn -uv\n"
     "z 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n";
 

@@ -96,7 +96,7 @@ int main(void)
 
     /* B. reversed Z from a menu frame; not taken; decided once */
     tg_reset_fs();
-    fs_put(F13323, "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 0\n"
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\n"
                    "z 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1080 tile 0 zrev 1\n");
     session("CUSA13323", "02.19");
     tick(0);
@@ -141,7 +141,7 @@ int main(void)
     printf("C pick: TAA-read depth first; geometry pass over a 20-draw copy pass; otherwise the score as before\n");
 
     /* D. gvcache: depth failures do not drop the velocity entry */
-    const char *both = "gvcache 1\ntitle CUSA08519\nver 01.32\nfails 0\n"
+    const char *both = "gvcache 2\ntitle CUSA08519\nver 01.32\nfails 0\n"
                        "mv 08c2610000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score 1080 src CB\n"
                        "z 08a2710000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n";
     tg_reset_fs(); fs_put(F08519, both);
