@@ -189,6 +189,7 @@ typedef struct {
 } pm4_cam_watch_t;
 
 typedef int      (*pm4_readable_fn)(const void *p, size_t n, void *user);   // 1: [p, p+n) is CPU-readable
+typedef uintptr_t (*pm4_region_end_fn)(const void *p, void *user);       // end of the readable VM region holding p, 0: unknown
 typedef uint64_t (*pm4_clock_us_fn)(void *user);
 
 enum { PM4_FULL = 1, PM4_TRACK = 2 };
@@ -233,6 +234,9 @@ typedef struct {
     // may answer from a per-frame cache; a table pointer is a guess from user data, and the game can protect or unmap
     // that memory later in the frame (CUSA29533 beta14: SIGSEGV in pm4_snap on a prot=0 anon page). NULL = as before.
     pm4_readable_fn readable_fresh;
+    // crashfix (CUSA29533): optional end of the VM region a descriptor table starts in. The table read is clamped to it
+    // (a table does not span regions; the fixed 128-dword read did, into a region the game released). NULL = no clamp.
+    pm4_region_end_fn region_end;
     uint32_t budget_us;         // walk time per frame (all calls), then abort
     uint32_t max_dwords;        // total dwords per frame
     uint64_t display[8]; uint32_t ndisplay;  // display buffer addresses (excluded from candidates)
@@ -244,7 +248,10 @@ typedef struct {
     int      top_chained; uint32_t top_chain_off, cur_top_end;
     // ---- per frame results ----
     uint32_t dwords, packets, ibs, ib_unreadable, draws, dispatches, passes, dma, loads, clear_state, tsharp_hits;
-    uint32_t tables_gone;       // crash2: table reads refused by readable_fresh (cached yes, gone now)
+    // crash2 / crashfix: game memory gone between check and read: a table or camera-watch read refused by
+    // readable_fresh (cached yes, gone now), a table copy that faulted (pm4_snap_safe), or a walked entry that
+    // faulted in its DCB / IB / LOAD_*_REG / watch reads (pm4_walk_entry guard: entry ends PM4_ABORT_UNREADABLE)
+    uint32_t tables_gone;
     uint32_t tables_read, rt_overflow, type0, depth_max, calls, entries, ce_entries;
     uint32_t tables_us;         // CPU time inside descriptor-table reading (scan_user_data with a table pointer)
     uint32_t mem_calls, mem_q, mem_gap, mem_us;   // filled by the caller (gv.c mem_ok): checks, system queries, gaps

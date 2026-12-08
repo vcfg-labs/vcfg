@@ -26873,5 +26873,424 @@
         "orig_phys": "0x0"
       }
     ]
+  },
+  {
+    "trace_key": "CUSA13323_0x13ca00000_cfg_s1_r1",
+    "title_id": "CUSA13323",
+    "log_version": "2.36",
+    "dm_size": "0x13ca00000",
+    "pre_occupied_low": "0x18010000",
+    "shave_mode": 1,
+    "reg_mode": 1,
+    "source": "CUSA13323/crash_184C6D",
+    "note": "Field v2.36 shave_mode=1 reg_mode=1: two top-range 0x200000 allocs and both 0x4000000 allocs failed at f:0. Step 14 also failed in the 2/2 field log (27F6A5); step 17 (after the 0x600000 + 0x200000 top blocks are released) must succeed.",
+    "events": [
+      {
+        "op": "alloc",
+        "id": 1,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x14c00000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18200000"
+      },
+      {
+        "op": "alloc",
+        "id": 2,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x56e00000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x2ce00000"
+      },
+      {
+        "op": "alloc",
+        "id": 3,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x43400000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x83c00000"
+      },
+      {
+        "op": "alloc",
+        "id": 4,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x24600000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xc7000000"
+      },
+      {
+        "op": "alloc",
+        "id": 5,
+        "flips": 0,
+        "s": "0x13c400000",
+        "e": "0x13ca00000",
+        "len": "0x600000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x13c400000"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x13c800000",
+        "e": "0x13ca00000",
+        "len": "0x200000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x80020023",
+        "orig_phys": "0x0"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x13c600000",
+        "e": "0x13ca00000",
+        "len": "0x200000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x80020023",
+        "orig_phys": "0x0"
+      },
+      {
+        "op": "alloc",
+        "id": 6,
+        "flips": 0,
+        "s": "0x13c200000",
+        "e": "0x13ca00000",
+        "len": "0x200000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x13c200000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 0,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 2,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 4,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "alloc",
+        "id": 7,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x20000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18010000"
+      },
+      {
+        "op": "alloc",
+        "id": 8,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x46000000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xebe00000"
+      },
+      {
+        "op": "alloc",
+        "id": 9,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x7400000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x131e00000"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x4000000",
+        "align": "0x10000",
+        "type": 0,
+        "orig_ret": "0x80020023",
+        "orig_phys": "0x0"
+      },
+      {
+        "op": "release_id",
+        "flips": 0,
+        "id": 5
+      },
+      {
+        "op": "release_id",
+        "flips": 0,
+        "id": 6
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x4000000",
+        "align": "0x10000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x0",
+        "field_ret": "0x80020023"
+      }
+    ]
+  },
+  {
+    "trace_key": "CUSA13323_0x164a00000_cfg_s1_r1_synth",
+    "title_id": "CUSA13323",
+    "log_version": "2.36",
+    "dm_size": "0x164a00000",
+    "pre_occupied_low": "0x18010000",
+    "shave_mode": 1,
+    "reg_mode": 1,
+    "source": "synthetic: CUSA13323/crash_184C6D on a Pro pool",
+    "note": "Synthetic: the field s1r1 boot (184C6D) on dm=0x164a00000, top-range allocations moved up by 0x28000000. The largest free block at RegisterBuffers exceeds mbufs + FAMILY_POST_REG_DM: reg_mode=1 is kept, no deferral.",
+    "events": [
+      {
+        "op": "alloc",
+        "id": 1,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x14c00000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18200000"
+      },
+      {
+        "op": "alloc",
+        "id": 2,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x56e00000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x2ce00000"
+      },
+      {
+        "op": "alloc",
+        "id": 3,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x43400000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x83c00000"
+      },
+      {
+        "op": "alloc",
+        "id": 4,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x24600000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xc7000000"
+      },
+      {
+        "op": "alloc",
+        "id": 5,
+        "flips": 0,
+        "s": "0x164400000",
+        "e": "0x164a00000",
+        "len": "0x600000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x164400000"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x164800000",
+        "e": "0x164a00000",
+        "len": "0x200000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x80020023",
+        "orig_phys": "0x0"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x164600000",
+        "e": "0x164a00000",
+        "len": "0x200000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x80020023",
+        "orig_phys": "0x0"
+      },
+      {
+        "op": "alloc",
+        "id": 6,
+        "flips": 0,
+        "s": "0x164200000",
+        "e": "0x164a00000",
+        "len": "0x200000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x164200000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 0,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 2,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 4,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "alloc",
+        "id": 7,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x20000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18010000"
+      },
+      {
+        "op": "alloc",
+        "id": 8,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x46000000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xebe00000"
+      },
+      {
+        "op": "alloc",
+        "id": 9,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x7400000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x131e00000"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x4000000",
+        "align": "0x10000",
+        "type": 0,
+        "orig_ret": "0x80020023",
+        "orig_phys": "0x0"
+      },
+      {
+        "op": "release_id",
+        "flips": 0,
+        "id": 5
+      },
+      {
+        "op": "release_id",
+        "flips": 0,
+        "id": 6
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x4000000",
+        "align": "0x10000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x0"
+      }
+    ]
   }
 ]

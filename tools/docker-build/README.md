@@ -34,7 +34,7 @@ Set the same variables when calling `build_all.sh` to use other tags.
 ## Build
 
 ```sh
-tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [--run-tests] [--keep-work] [--bench]
+tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [--run-tests] [--keep-work] [--bench] [--dev-remote]
 ```
 
 - `<src>` is any VCFG tree (a checkout or a `git worktree`). It is copied to `<out>/.work` and never written.
@@ -49,6 +49,8 @@ tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [
   `VCFG_TEST_SHIM=msvc` keeps the Windows arguments.
 - `--bench` is the capture build of `classic/build.ps1 -Bench`: the PKG ships `vcfg_classic_bench.prx` in place of
   `vcfg_classic.prx`.
+- `--dev-remote` also builds the dev classic of `classic/build.ps1 -DevRemote` (`-DVCFG_DEV_REMOTE=1`) as
+  `vcfg_classic_dev.prx` / `.elf`. It is never packed into the PKG. It cannot be combined with `--bench` (exit 2).
 - `--keep-work` keeps `<out>/.work`; `checks.sh <out>/.work/src host` then re-runs `tools/elf_arrays.py` and the
   tests on it.
 

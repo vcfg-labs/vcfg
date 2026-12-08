@@ -96,6 +96,7 @@ class DevCfg(ctypes.Structure):
         ("safe_state", ctypes.c_int),
         ("has_adapt", ctypes.c_int),
         ("has_crash", ctypes.c_int),
+        ("reg_deferred", ctypes.c_int),
         ("diag_kind", ctypes.c_int),
         ("rec_row", ctypes.c_int),
         ("rec_mask", ctypes.c_int),
@@ -780,6 +781,16 @@ HARNESS_EXPORT char *harness_ini_update(App *a, const char *old_ini, int install
     return ini_update(old_ini, install, &outn);
 }}
 
+HARNESS_EXPORT void harness_seen_reset(int ok) {{ g_nseen = 0; g_seen_full = 0; g_seen_ok = ok ? 7 : 0; }}
+HARNESS_EXPORT void harness_seen_listing(int which, int listed, int err) {{ seen_listing(which, listed, err); }}
+HARNESS_EXPORT void harness_seen_add(const char *id) {{ seen_add(id); }}
+HARNESS_EXPORT const char *harness_ini_events(void) {{ return g_ini_ev; }}
+HARNESS_EXPORT void harness_set_log(const char *path)
+{{
+    if (g_log) fclose(g_log);
+    g_log = path ? fopen(path, "w") : NULL;
+}}
+
 HARNESS_EXPORT void harness_free(void *p) {{ free(p); }}
 """
 
@@ -838,6 +849,16 @@ class LauncherHarness:
         self.lib.harness_draw_screen.restype = ctypes.c_char_p
         self.lib.harness_ini_update.argtypes = [ctypes.POINTER(App), ctypes.c_char_p, ctypes.c_int]
         self.lib.harness_ini_update.restype = ctypes.c_void_p
+        self.lib.harness_seen_reset.argtypes = [ctypes.c_int]
+        self.lib.harness_seen_reset.restype = None
+        self.lib.harness_seen_listing.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.lib.harness_seen_listing.restype = None
+        self.lib.harness_seen_add.argtypes = [ctypes.c_char_p]
+        self.lib.harness_seen_add.restype = None
+        self.lib.harness_ini_events.argtypes = []
+        self.lib.harness_ini_events.restype = ctypes.c_char_p
+        self.lib.harness_set_log.argtypes = [ctypes.c_char_p]
+        self.lib.harness_set_log.restype = None
         self.lib.harness_free.argtypes = [ctypes.c_void_p]
         self.lib.harness_free.restype = None
         self.lib.harness_summarize.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
@@ -1943,6 +1964,148 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert (saved_zips[0].parent / (saved_zips[0].name + ".meta.txt")).exists()
 
 
+def test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h: LauncherHarness) -> None:
+    """FG off still unmaps a title, but each section a plugins.ini write adds or removes is logged with its reason,
+    and the GAMES tab says the plugin will not load. A title outside k_sup / the games list keeps its section while
+    the startup scan saw its folder or could not list /user/app; it is dropped only when confirmed uninstalled."""
+    P = "/data/GoldHEN/plugins/"
+    old_ini = (
+        f"[CUSA08519]\n{P}vcfg_classic51.prx\n"
+        f"[CUSA70001]\n{P}game_patch.prx\n{P}vcfg_classic51.prx\n"
+        f"[CUSA70002]\n{P}vcfg16.prx\n"
+        f"[CUSA99999]\n{P}AFR.prx\n"
+    )
+    with Sandbox(h) as sb:
+        g_off = sb.select_game("CUSA08519", experimental=False)
+        g_off.s.fg = 0
+        sb.select_game("CUSA91234", experimental=True)
+        try:
+            # the scan listed /user/app and saw CUSA70001 (installed, missed by load_meta); CUSA70002 is gone
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_seen_add(b"CUSA70001")
+            out = h.ini_update(sb.app, old_ini, 1)
+            ev = h.lib.harness_ini_events().decode("utf-8")
+            assert "[CUSA08519]" not in out, out
+            assert f"[CUSA70001]\n{P}game_patch.prx\n{P}vcfg_classic51.prx\n" in out, out
+            assert "[CUSA70002]" not in out, out
+            assert f"[CUSA99999]\n{P}AFR.prx\n" in out, out
+            assert f"[CUSA91234]\n{P}vcfg_classic51.prx\n" in out, out
+            assert "plugins.ini: CUSA08519 UNMAPPED (fg off)\n" in ev, ev
+            assert "plugins.ini: CUSA70002 UNMAPPED (not installed)\n" in ev, ev
+            assert "plugins.ini: CUSA91234 MAPPED vcfg_classic51.prx\n" in ev, ev
+            assert "CUSA70001" not in ev and "CUSA99999" not in ev, ev
+            # a second write changes nothing and logs nothing
+            assert h.ini_update(sb.app, out, 1) == out
+            assert h.lib.harness_ini_events() == b"", h.lib.harness_ini_events()
+
+            # /user/app could not be listed: nothing is confirmed uninstalled, CUSA70002 keeps its line
+            h.lib.harness_seen_reset(0)
+            out2 = h.ini_update(sb.app, old_ini, 1)
+            assert f"[CUSA70002]\n{P}vcfg16.prx\n" in out2, out2
+            assert "CUSA70002" not in h.lib.harness_ini_events().decode("utf-8")
+
+            # the startup listings (seen_listing): internal /user/app and /user/appmeta must list; a missing
+            # /user/appmeta/external (ENOENT) means no extended-storage title, any other failure trusts nothing
+            import errno as _errno
+            for appmeta, ext, gone in (((1, 0), (1, 0), True), ((1, 0), (0, _errno.ENOENT), True),
+                                       ((0, _errno.ENOENT), (1, 0), False), ((0, _errno.EIO), (1, 0), False),
+                                       ((1, 0), (0, _errno.EACCES), False), ((1, 0), (0, _errno.EIO), False)):
+                h.lib.harness_seen_reset(0)
+                h.lib.harness_seen_listing(0, 1, 0)
+                h.lib.harness_seen_listing(1, *appmeta)
+                h.lib.harness_seen_listing(2, *ext)
+                h.lib.harness_seen_add(b"CUSA70001")
+                o = h.ini_update(sb.app, old_ini, 1)
+                assert ("[CUSA70002]" not in o) == gone, (appmeta, ext, o)
+            h.lib.harness_seen_reset(0)
+            h.lib.harness_seen_listing(0, 0, _errno.EIO)   # internal /user/app not listed
+            h.lib.harness_seen_listing(1, 1, 0)
+            h.lib.harness_seen_listing(2, 1, 0)
+            assert "[CUSA70002]" in h.ini_update(sb.app, old_ini, 1)
+
+            # a kept section whose lines of ours exceed the buffer says so in the log
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_seen_add(b"CUSA70001")
+            many = "".join(f"{P}vcfg16.prx\n" for _ in range(40))
+            o = h.ini_update(sb.app, f"[CUSA70001]\n{many}", 1)
+            assert f"[CUSA70001]\n{P}vcfg16.prx\n" in o, o
+            assert "plugins.ini: CUSA70001 KEPT, plugin lines truncated\n" in h.lib.harness_ini_events().decode("utf-8")
+
+            # more events than the buffer holds: one marker at the end
+            big = "".join(f"[CUSA{80000 + i:05d}]\n{P}vcfg16.prx\n" for i in range(1500))
+            h.ini_update(sb.app, big, 1)
+            ev = h.lib.harness_ini_events().decode("utf-8")
+            assert ev.endswith("plugins.ini: ... more events not logged\n"), ev[-200:]
+            assert ev.count("more events not logged") == 1
+
+            # do_ini writes the reasons to /data/vcfg_launcher.log
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_seen_add(b"CUSA70001")
+            log = sb.root / "data" / "vcfg_launcher.log"
+            h.lib.harness_set_log(str(log).encode("utf-8"))
+            (sb.goldhen / "plugins.ini").write_text(old_ini, encoding="utf-8")
+            assert h.lib.harness_do_ini(ctypes.byref(sb.app), 1) == 0
+            h.lib.harness_set_log(None)
+            text = log.read_text(encoding="utf-8")
+            assert "plugins.ini: CUSA08519 UNMAPPED (fg off)\n" in text, text
+            assert "plugins.ini: CUSA70002 UNMAPPED (not installed)\n" in text, text
+            assert "[CUSA70001]" in (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
+        finally:
+            h.lib.harness_set_log(None)
+            h.lib.harness_seen_reset(0)
+
+        # GAMES tab: the FG-off title says its plugin will not load
+        idx = next(i for i in range(sb.app.ngames) if sb.app.games[i].id == b"CUSA08519")
+        sb.app.sel = idx
+        assert "FG OFF/NO PLUGIN" in h.draw_screen(sb.app, TAB_GAMES, 0, 0)
+        assert "NATIVE, PLUGIN NOT LOADED" in h.draw_screen(sb.app, TAB_GAMES, 1, 0)
+        # a testing title (no plugin mapped) does not claim 60 FROM 30 on its detail panel, even with FG on
+        sb.app.games[idx].testing = 1
+        sb.app.games[idx].s.fg = 1
+        d = h.draw_screen(sb.app, TAB_GAMES, 1, 0)
+        assert "NATIVE, PLUGIN NOT LOADED" in d and "FROM 30" not in d, d
+        sb.app.games[idx].testing = 0
+        assert "FROM 30" in h.draw_screen(sb.app, TAB_GAMES, 1, 0)
+
+    _check_card_labels_fit()
+
+
+def _check_card_labels_fit() -> None:
+    """Every status label of a GAMES card fits left of the 30/60 number, measured with the real fonts and ui.c."""
+    import re
+    app_src = APP_C.read_text(encoding="utf-8")
+    card = app_src[app_src.index("static void draw_card("):app_src.index("static void draw_games(")]
+    assert "int p = 22" in card and "w = 403" in app_src, "card geometry changed: update this check"
+    labels = sorted(set(re.findall(r'cat\(lab, "([^"]+)"\)', card)))
+    assert "FG OFF/NO PLUGIN" in labels, labels
+    fonts = ROOT / "launcher" / "assets" / "fonts"
+    with tempfile.TemporaryDirectory(prefix="vcfg_tw_") as td:
+        c = Path(td) / "tw.c"
+        c.write_text(
+            '#include <stdio.h>\n#include <stdlib.h>\n#include "ui.h"\n'
+            "static unsigned char *rd(const char *p) { FILE *f = fopen(p, \"rb\"); if (!f) return 0; fseek(f, 0, 2);"
+            " long n = ftell(f); rewind(f); unsigned char *b = malloc((size_t)n);"
+            " if (fread(b, 1, (size_t)n, f) != (size_t)n) b = 0; fclose(f); return b; }\n"
+            "int main(int argc, char **argv) { Arena ar = { malloc(8 << 20), 8 << 20, 0 }; Face mono, num;\n"
+            " unsigned char *m = rd(argv[1]), *d = rd(argv[2]);\n"
+            " if (!m || !d || !face_init(&mono, m, 25, &ar) || !face_init(&num, d, 80, &ar)) return 2;\n"
+            ' printf("%d\\n", text_width(&num, "30", -3));\n'
+            ' for (int i = 3; i < argc; i++) printf("%d\\n", text_width(&mono, argv[i], 1));\n return 0; }\n',
+            encoding="utf-8")
+        exe = Path(td) / ("tw.exe" if os.name == "nt" else "tw")
+        cmd = [_find_clang(), "-O1", "-w", "-I", str(ROOT / "launcher" / "src"), str(c), str(ROOT / "launcher" / "src" / "ui.c"), "-o", str(exe)]
+        if os.name == "nt":
+            cmd += ["--target=x86_64-pc-windows-msvc", "-D_CRT_SECURE_NO_WARNINGS"]
+        else:
+            cmd += ["-lm"]
+        subprocess.run(cmd, check=True)
+        out = subprocess.run([str(exe), str(fonts / "JetBrainsMono-Medium.ttf"), str(fonts / "InterDisplay-Medium.ttf"), *labels],
+                             check=True, capture_output=True, text=True).stdout.split()
+    room = 403 - 2 * 22 - int(out[0]) - 8   # card width, both paddings, the number, a gap
+    for lab, wid in zip(labels, out[1:]):
+        assert int(wid) <= room, f"card label {lab!r} is {wid} px, only {room} px fit"
+
+
 def test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h: LauncherHarness) -> None:
     """Verify:
     1. Archive shrinking keeps only the latest-session profile-*.bin, keeps ALL evpack-* files,
@@ -2145,6 +2308,7 @@ def main() -> int:
         test_summarize_strips_trailing_spaces_on_tracelite_header(h)
         test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h)
         test_default_mapping_all_games_and_beta_zip_server_roundtrip(h)
+        test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h)
         test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h)
     finally:
         h.close()

@@ -161,6 +161,7 @@ static uint32_t g_last_adapt_sig = 0;
 static uint32_t g_flips = 0;
 static volatile uint32_t g_vo_submit_flips = 0;
 static volatile uint32_t g_dbg_alloc_fail = 0;
+static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set before the block) */
 static volatile int g_last_pace_pre = 0;
 static int g_shave_n = 0;
 static int g_ngame = 3;

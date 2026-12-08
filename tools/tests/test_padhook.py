@@ -61,7 +61,8 @@ assert poll.index("padhook_poll_yields(") < poll.index("REM_REC(REM_POLL")
 assert "g_padhook_poll_tid, scePthreadGetthreadid()" in poll
 
 block = src[src.index("/* padhook core */"):src.index("/* end padhook core */")]
-pi14 = common[common.index("static inline int vcfg_can_patch_pi14"):common.index("static inline void vcfg_write_pi14_jump")]
+l2 = common[common.index("static inline int vcfg_is_l2_thunk"):common.index("static inline void vcfg_build_stub")]
+pi14 = l2 + common[common.index("static inline int vcfg_can_patch_pi14"):common.index("static inline void vcfg_write_pi14_jump")]
 
 C = r'''
 #include <stdint.h>

@@ -11,6 +11,8 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
 enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
 enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT };
+// crash-like findings only: DIAG_INERT (FG off on purpose, game fine) and DIAG_NONE / DIAG_OK are not crashes
+static inline int diag_is_crash(int k) { return k >= DIAG_OOM_BOOT && k != DIAG_INERT; }
 
 // preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1)
 typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq; } Settings;
@@ -27,6 +29,7 @@ typedef struct {
     int safe_state;   // read from safe-<TITLE>.state: 0 EARLY, 1 DEFERRED, 2 PASSIVE
     int has_adapt;    // 1 if adapt-<TITLE>.ini exists
     int has_crash;    // 1 if crash-<TITLE>.txt exists
+    int reg_deferred; // 1 if regdefer-<TITLE> exists: the plugin found no room for the early display buffers and took the late path
     int diag_kind;    // DIAG_* analyzed from crash / boot / trace / safe files
     int rec_row;      // 1..7 primary Dev Mode row recommended (0 = none)
     int rec_mask;     // bitmask (1<<1 .. 1<<7) of rows differing from Advisor target recipe

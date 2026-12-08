@@ -215,6 +215,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
         memset(pf, 0, sizeof(*pf));
         pf->readable = pm4_readable;
         pf->readable_fresh = pm4_readable_fresh;   // crash3: uncached check before a table read
+        pf->region_end = pm4_region_end;           // crashfix: table reads clamped to their VM region
         pf->clock = pm4_clock;
         pf->mode = PM4_TRACK;
         pf->watch_only = 1u;

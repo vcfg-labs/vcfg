@@ -6,7 +6,7 @@ Tests:
    pro_wd_sample_mid, pro_wd_step black-frame / all-zero / hang / startup-strike clear).
 2. Real pm4scan.c display-buffer CB/T# capture (CB_COLOR0_INFO/ATTRIB tile/DCC/CMASK/allocH,
    T# tile/t[6] alt_tile_mode bit 24, pm4_merge & pm4_merge_add preservation).
-3. Real PS4 Pro boot traces replay from tools/tests/real_traces.json (all 9 Pro traces
+3. Real PS4 Pro boot traces replay from tools/tests/real_traces.json (all 10 Pro traces
    dm_size > 0x140000000 plus 5.0 GB neo=1 case):
    - Default (pro_try=0): 0 early DM, 0 alloc_fail, 0 shaves, refuses CANVAS NEO without
      writing classic-<CUSA>.auto, stays read-only on Launch 2, emits PRODIAG boot/reg/gate/mem.
@@ -142,6 +142,13 @@ int main(void) {
     CHECK(w.tripped == 1);
     CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 0u) == PRO_WD_NONE);
 
+    // 5b. dark game scene (mean ~4/255, luma 139180 as in a field log) with all-zero mid samples must NOT trip black_frame
+    memset(&w, 0, sizeof(w));
+    for (uint32_t i = 0; i < 4u * PRO_WD_BLACK_CONSEC; i++)
+        CHECK(pro_wd_step(&w, 1, 139180u, 0u) == PRO_WD_NONE);
+    CHECK(w.tripped == 0 && w.black_consec == 0u);
+    CHECK(PRO_WD_LUMA_MIN > 139180u && PRO_WD_BLACK_CONSEC >= 30u);
+
     // 6. pro_wd_step: black loading screen < 20s does NOT trip, >= 600 frames with 0 good DOES trip
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < 300u; i++)
@@ -159,8 +166,8 @@ int main(void) {
     for (uint32_t i = 0; i < 700u; i++)
         CHECK(pro_wd_step(&w, 1, 0u, 0u) == PRO_WD_NONE);
     for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, 500000u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, 500000u, 0u) == PRO_WD_TRIP_BLACK);
+        CHECK(pro_wd_step(&w, 1, 600000u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, 600000u, 0u) == PRO_WD_TRIP_BLACK);
 
     // 8. pro_wd_step: GPU timeout trip
     memset(&w, 0, sizeof(w));
@@ -278,7 +285,7 @@ int main(void) {
 def test_pro_trace_replay_and_base_parity() -> None:
     """Replay all 9 real PS4 Pro traces (>5GB) + 1 Base trace through real prodiag.h + simulated DM pool."""
     pro_traces = [t for t in TRACES if int(t["dm_size"], 16) > 0x140000000]
-    assert len(pro_traces) == 9, f"expected 9 Pro traces in real_traces.json, got {len(pro_traces)}"
+    assert len(pro_traces) == 10, f"expected 10 Pro traces in real_traces.json, got {len(pro_traces)}"
     base_trace = next(t for t in TRACES if t["title_id"] == "CUSA00411")
 
     trace_defs = []
@@ -483,9 +490,9 @@ static void sim_boot_and_f120(const SimTrace *tr, const char *pro_try_text,
 
 int main(void) {{
     uint32_t n_pro = (uint32_t)(sizeof(k_traces) / sizeof(k_traces[0])) - 1u;
-    CHECK(n_pro == 9u);
+    CHECK(n_pro == 10u);
 
-    // 3a. Default Pro (pro_try=0): all 9 Pro traces -> 0 early DM, 0 OOM, 0 FG, 0 classic.auto, Launch 2 also read-only
+    // 3a. Default Pro (pro_try=0): all 10 Pro traces -> 0 early DM, 0 OOM, 0 FG, 0 classic.auto, Launch 2 also read-only
     for (uint32_t i = 0; i < n_pro; i++) {{
         g_has_strike = 0; g_has_classic_memo = 0; g_prodiag_lines = 0; g_vout_res_calls = 0;
         int e_dm = 0, oom = 0, fg = 0, l_dm = 0;
@@ -498,8 +505,9 @@ int main(void) {{
         CHECK(e_dm == 0 && oom == 0 && fg == 0 && l_dm == 0);
     }}
 
-    // 3b. Opt-in Pro (pro_try="*"): all 9 Pro traces -> 0 early DM, 0 boot OOM;
+    // 3b. Opt-in Pro (pro_try="*"): all 10 Pro traces -> 0 early DM, 0 boot OOM;
     //     titles with >= surf1 + 4MB DM start conservative 1-mid FG; tight titles cleanly refuse & clear startup strike
+    // Trace 9 (CUSA13323 s1r1 synth, Pro-sized DM, 1920x1080) leaves ~568MB largest DM hole -> starts a Pro try.
     int pro_try_started = 0, pro_try_clean_refused = 0;
     for (uint32_t i = 0; i < n_pro; i++) {{
         g_has_strike = 0; g_strike_why[0] = 0;
@@ -520,8 +528,8 @@ int main(void) {{
             g_has_strike = 0;
             // Now simulate 8 consecutive black frames -> trips watchdog, writes strike -> Launch 2 disables pro_try!
             for (uint32_t f = 0; f < PRO_WD_BLACK_CONSEC - 1u; f++)
-                CHECK(pro_wd_step(&wd, 1, 400000u, 0u) == PRO_WD_NONE);
-            CHECK(pro_wd_step(&wd, 1, 400000u, 0u) == PRO_WD_TRIP_BLACK);
+                CHECK(pro_wd_step(&wd, 1, 600000u, 0u) == PRO_WD_NONE);
+            CHECK(pro_wd_step(&wd, 1, 600000u, 0u) == PRO_WD_TRIP_BLACK);
             g_has_strike = 1; snprintf(g_strike_why, sizeof(g_strike_why), "black_frame");
             int e2 = 0, o2 = 0, fg2 = 0, l2 = 0;
             sim_boot_and_f120(&k_traces[i], "*", &e2, &o2, &fg2, &l2);
@@ -531,7 +539,7 @@ int main(void) {{
             CHECK(g_has_strike == 0);
         }}
     }}
-    CHECK(pro_try_started == 5 && pro_try_clean_refused == 4);
+    CHECK(pro_try_started == 6 && pro_try_clean_refused == 4);
 
     // 3c. Crash during pre-armed startup (< 180 frames) leaves strike on disk -> Launch 2 disables pro_try!
     g_has_strike = 0; g_strike_why[0] = 0;
@@ -553,7 +561,7 @@ int main(void) {{
         CHECK(g_prodiag_lines == 0 && g_vout_res_calls == 0 && g_has_strike == 0);
     }}
 
-    printf("pro_trace_replay: 9/9 Pro traces passed (pro_try started=%d, clean_refused=%d) + base parity OK\\n",
+    printf("pro_trace_replay: 10/10 Pro traces passed (pro_try started=%d, clean_refused=%d) + base parity OK\\n",
            pro_try_started, pro_try_clean_refused);
     return 0;
 }}

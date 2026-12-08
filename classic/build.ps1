@@ -57,6 +57,8 @@ Get-Item "$out/vcfg_classic.prx" | Select-Object FullName, Length
 Write-Host "SHA256 $((Get-FileHash "$out/vcfg_classic.prx" -Algorithm SHA256).Hash)"
 if (-not $Bench -and -not $DevRemote -and $Test -eq 0) {
     Run $cfg.python @('-I', "$root/tools/tests/test_lowmem_valve.py")
+    Run $cfg.python @('-I', "$root/tools/tests/test_reg_defer_family.py")
+    Run $cfg.python @('-I', "$root/tools/tests/test_adapt_family_default.py")
     Run $cfg.python @('-I', "$root/tools/tests/test_real_traces.py")
     Run $cfg.python @('-I', "$root/tools/update/record_build.py", 'build/classic/vcfg_classic.prx')
 }
