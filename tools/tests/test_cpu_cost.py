@@ -342,7 +342,7 @@ class FlightRecorderLite(unittest.TestCase):
 
     def test_today_format_is_unchanged(self):
         snaps, _ = self.runs[0]
-        self.check_structure(snaps, 200)
+        self.check_structure(snaps, 1000)   # TRACE_TAIL
         hdr0s = {body.split("\n", 1)[0] for _, body in snaps}
         self.assertEqual(len(hdr0s), 1)
         for at, body in snaps:
@@ -350,7 +350,7 @@ class FlightRecorderLite(unittest.TestCase):
 
     def test_lite_same_structure(self):
         snaps, _ = self.runs[1]
-        self.check_structure(snaps, 400)
+        self.check_structure(snaps, 2000)
         for at, body in snaps:
             for hl in body.split("\n")[5:7]:
                 self.assertRegex(hl, r"^(log lines|seconds since start): \d+ *$")
@@ -369,7 +369,7 @@ class FlightRecorderLite(unittest.TestCase):
         self.assertLess(b1 * 10, b0, (b0, b1))
 
     def test_lite_switched_on_mid_start(self):
-        self.check_structure(self.runs[2][0], 400)
+        self.check_structure(self.runs[2][0], 2000)
 
 
 def c_format_len(fmt: str, values) -> int:
@@ -382,14 +382,14 @@ class CallSites(unittest.TestCase):
     def test_each_cut_has_its_own_file(self):
         fn = extract_function(MAIN_C, "static void cc_read_cuts(void)")
         for name, var in (("monev", "g_cc_monev"), ("iolazy", "g_cc_iolazy"), ("nospin", "g_cc_nospin"),
-                          ("tracelite", "g_tr_lite"), ("quietlog", "g_cc_quiet")):
+                          ("quietlog", "g_cc_quiet")):
             self.assertIn('%s = cc_file("%s")' % (var, name), fn)
         self.assertIn('snprintf(p, sizeof(p), LOG_DIR "/%s_%s", name, g_title_id)', extract_function(MAIN_C, "static int cc_file("))
         start = extract_function(MAIN_C, "static void io_start(void)")
         self.assertLess(start.index("cc_read_cuts();"), start.index("scePthreadCreate"))
         for v in ("g_cc_monev = 0", "g_cc_iolazy = 0", "g_cc_nospin = 0", "g_cc_quiet = 0"):
             self.assertIn(v, MAIN_C)
-        self.assertIn("static int g_tr_lite = 0;", TRACE_H.read_text(encoding="utf-8"))
+        self.assertIn("static int g_tr_lite = 1;", TRACE_H.read_text(encoding="utf-8"))   # lite is the default now
 
     def test_monitor_default_is_todays_poll(self):
         w = extract_function(MAIN_C, "static int cc_mon_wait(void)")

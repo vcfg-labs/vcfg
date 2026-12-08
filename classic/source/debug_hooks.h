@@ -777,6 +777,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 
     if (fd_c >= 0) sceKernelClose(fd_c);
     if (fd_b >= 0) sceKernelClose(fd_b);
+    vcfg_trace_crash_flush();   // the ring lines the IO thread has not written yet (raw syscalls, bounded lock tries)
 
     OrbisSigaction dsa;
     memset(&dsa, 0, sizeof(dsa));

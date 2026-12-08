@@ -333,6 +333,7 @@ static void log_open(void)
 }
 
 #define VCFG_ENGINE "classic"
+#define VCFG_TRACE_IO 1   // the trace file is written by io_thread (vcfg_trace_io_tick) once it runs
 #include "vcfg_trace.h"
 #include "cpu_cost.h"
 #include "rawsub_stat.h"
@@ -4777,7 +4778,7 @@ static void cc_read_cuts(void)
     g_cc_monev = cc_file("monev");
     g_cc_iolazy = cc_file("iolazy");
     g_cc_nospin = cc_file("nospin");
-    g_tr_lite = cc_file("tracelite");
+    // tracelite: lite is the trace default now (vcfg_trace.h); the old opt-in file changes nothing.
     g_cc_quiet = cc_file("quietlog");
     lg("cpu cuts: monev=%d iolazy=%d nospin=%d tracelite=%d quietlog=%d (files " LOG_DIR "/<cut>_%s)\n",
        g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, g_title_id);
@@ -5454,6 +5455,7 @@ static void *io_thread(void *arg)
         busy = 0;
         if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
         if (g_lgq_r != g_lgq_w) { lg_drain(); busy = 1; }
+        vcfg_trace_io_tick();   // the flight recorder file: written on this thread only (vcfg_trace.h)
         if (g_log) {   // FTRACE: 15 records per line, each at least 6 real frames old (the monitor has completed it)
             uint32_t w = __atomic_load_n(&g_ft_w, __ATOMIC_ACQUIRE);
             if (w - g_ft_r > FT_N - 8u) { g_ft_r = w - (FT_N - 8u); g_ft_prev_h = 0; }   // fell behind: skip, restart dh
