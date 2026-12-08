@@ -1010,6 +1010,12 @@ static void release_early_work(void)
 static void release_early_gpu(void)
 {
     if (canvas_release_blocked()) return;
+    // gpu_init() made g_pre_gpu the live g_gpu (g_mon/g_done point into it, the GPU may still write labels): freeing it
+    // here leaves them dangling (CUSA01004 be_fgflip SIGSEGV after safe_refuse on the flip thread). Keep the block.
+    if (g_pre_gpu && (g_gpu_state != 0 || g_gpu == (uint8_t *)g_pre_gpu)) {
+        STAGE("gpu block kept (live) va=%p", g_pre_gpu);
+        return;
+    }
     if (g_canvas_mode) canvas_forget_pool();
     size_t sz = g_pre_gpu ? (size_t)g_gpu_sz : 0;
     free_dm_block(&g_pre_gpu, &g_pre_gpu_phys, &sz, "gpu");
