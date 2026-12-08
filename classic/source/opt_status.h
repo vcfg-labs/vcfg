@@ -39,6 +39,17 @@ static inline int opt_menu_rows(int framegen, int preset, int fps_lock, int *ids
     for (int r = 0; r < OPT_ROW_N; r++) if (opt_row_visible(r, framegen, preset, fps_lock)) ids[n++] = r;
     return n;
 }
+// Canvas engine: the rows only the 2.36 engine reads (Mode, Sharpness, Anti-aliasing, Below 30 FPS, Low latency) are
+// hidden instead of being shown as dead switches; canvas == 0 gives exactly opt_menu_rows().
+static inline int opt_menu_rows_cv(int framegen, int preset, int fps_lock, int canvas, int *ids)
+{
+    int n = 0;
+    for (int r = 0; r < OPT_ROW_N; r++) {
+        if (canvas && (r == OPT_ROW_MODE || r == OPT_ROW_SHARP || r == OPT_ROW_AA || r == OPT_ROW_B30 || r == OPT_ROW_SHQ)) continue;
+        if (opt_row_visible(r, framegen, preset, fps_lock)) ids[n++] = r;
+    }
+    return n;
+}
 // Position of row in ids (the menu index), -1 when hidden.
 static inline int opt_menu_index_of(const int *ids, int n, int row)
 {

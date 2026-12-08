@@ -1776,13 +1776,13 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         // A row whose setting cannot act under the other settings is hidden (opt_row_visible); a shown row that can be
         // inert gets its live state (ACTIVE / READY / INERT / LIMITED) and, when selected, its reason in the header line.
         OptState os; opt_state_now(&c, &os);
-        int vis[OPT_ROW_N], nvis = opt_menu_rows(c.framegen, c.preset, c.fps_lock, vis);
+        int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
         if (m.sel >= nvis) m.sel = nvis ? nvis - 1 : 0;
 #define VIS(r) (opt_menu_index_of(vis, nvis, (r)) >= 0)
         vov_row(&m, "Frame generation", VOV_TOGGLE, c.framegen, 0, "");
         if (VIS(OPT_ROW_MODE)) vov_row(&m, "Mode", VOV_TEXT, 0, 0, c.preset == 1 ? "Fast" : (c.preset == 2 ? "Sharp" : "Quality"));
-        vov_row(&m, "Sharpness", VOV_SEGMENTS, 0, c.sharpness, "");
-        vov_row(&m, "Anti-aliasing", VOV_TEXT, 0, 0, c.upscale <= 0 ? "Off" : (c.upscale == 1 ? "Light" : "Strong"));
+        if (VIS(OPT_ROW_SHARP)) vov_row(&m, "Sharpness", VOV_SEGMENTS, 0, c.sharpness, "");
+        if (VIS(OPT_ROW_AA)) vov_row(&m, "Anti-aliasing", VOV_TEXT, 0, 0, c.upscale <= 0 ? "Off" : (c.upscale == 1 ? "Light" : "Strong"));
         vov_row(&m, "FPS counter", VOV_TEXT, 0, 0, overlay_label(c.overlay));
         if (VIS(OPT_ROW_GV)) vov_row(&m, "Game vectors", VOV_TOGGLE, c.game_vectors, 0, "");
         if (VIS(OPT_ROW_HUD)) vov_row(&m, "HUD protection", VOV_TEXT, 0, 0, c.hud_protect <= 0 ? "Off" : (c.hud_protect == 1 ? "Conservative" : "Aggressive"));
@@ -10195,7 +10195,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     }
     // g_menu_sel walks the visible rows only (opt_menu_rows: of the MENU_NROWS rows, those that apply to the current
     // settings); Left/Right change the row it points at, and the selection stays on that row when others appear or hide.
-    int vis[OPT_ROW_N], nvis = opt_menu_rows(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, vis);
+    int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
     if (g_menu_sel >= nvis) g_menu_sel = nvis ? nvis - 1 : 0;
     if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis;
     if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis;
@@ -10204,7 +10204,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         int row = vis[g_menu_sel];
         menu_adjust_row(&g_menu_edit, row, dir);
         { fg_config_t e = g_menu_edit; cfg_slim(&e); g_menu_edit = e; }   // SLIM: the menu shows what is applied, not a value the plugin drops (second review, B)
-        nvis = opt_menu_rows(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, vis);
+        nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         cfg_apply_live(&g_menu_edit, NULL);
@@ -10220,7 +10220,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
         g_menu_edit.present_copy = present_copy;  // profile-only option is not reset by the overlay
         cfg_apply_live(&g_menu_edit, "menu-defaults");
-        nvis = opt_menu_rows(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, vis);
+        nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");
     }
