@@ -36,7 +36,7 @@ $def += "-DVCFG_VER=$((Get-Content (Join-Path $root 'VERSION') -Raw).Trim())"   
 $gitSha = try { (& git -C $root rev-parse --short=7 HEAD 2>$null).Trim() } catch { '' }
 if (-not $gitSha) { $gitSha = 'unknown' }
 $def += "-DVCFG_GIT_SHA=$gitSha"
-$flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-mstackrealign', '-funwind-tables', "-ffile-prefix-map=$root=.", '-Wno-c99-designator', '-Werror=format')
+$flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-mstackrealign', '-funwind-tables', "-ffile-prefix-map=$root=.", '-Wno-c99-designator', '-Werror=format', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers', '-Wno-unused-function')
 $objs = @()
 $srcs = @(Get-ChildItem "$src\common\*.c") + @(Get-ChildItem "$src\source\*.c")
 if ($Target -eq 'plugin') { $srcs += Get-Item (Join-Path $root 'overlay/vov.c') }   # in-game overlay renderer

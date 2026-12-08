@@ -301,7 +301,7 @@ static inline void vcfg_in_submit_dec(void)
 }
 
 static volatile uint32_t g_wl_direct[2], g_wl_nested[2], g_vo_submit_flips = 0;
-static int g_diag_hooks = 0, g_pad_state_hooked = 0, g_pad_read_hooked = 0;
+static int g_diag_hooks = 0;
 
 static FILE *g_log = NULL;
 static uint64_t g_freq = 0, g_t0 = 0, g_last = 0, g_win_t = 0, g_fps_win_t = 0;
@@ -453,7 +453,7 @@ static uint32_t g_gpu_sz = GPU_SZ_BASE;
 #define DCB8_OFF 0x1C000u
 #define DCB8_SZ  0x1000u
 static uint8_t *g_gpu = NULL;
-static uint64_t g_slot_cpu[4], g_ts_slot_seen = 0, g_ts_first = 0, g_ts_cpu_first = 0, g_ts_last = 0, g_ts_cpu_last = 0, g_ts_sum = 0;
+static uint64_t g_slot_cpu[4], g_ts_slot_seen = 0, g_ts_first = 0, g_ts_cpu_first = 0, g_ts_last = 0, g_ts_cpu_last = 0;
 static uint32_t g_ts_n = 0;
 static uint64_t g_praw[12];
 static uint64_t g_ts_pass[4], g_pp[10], g_ts_span = 0, g_ts_span_max = 0;
@@ -503,7 +503,6 @@ static uint64_t g_st_cut_sum = 0, g_st_fg_sum = 0;
 static int32_t g_st_gmx = 0, g_st_gmy = 0;
 static uint64_t g_pyr_last_cur_base = 0;
 static uint32_t g_pyr_last_w = 0, g_pyr_last_h = 0, g_pyr_parity = 0;
-static uint32_t g_pyr_warm_hits = 0, g_pyr_cold_misses = 0;
 static inline void pyr_cache_invalidate(void)
 {
     g_pyr_last_cur_base = 0;
@@ -582,7 +581,6 @@ static void tile_hotkey(int dir)   // L3 + D-pad Right / Left while no menu is o
     lg("tile hotkey: idx=%d (saved to %s)\n", g_tile_override, p);
 }
 static int g_mbuf_state = 0; // 0 untried, 1 ok, -1 failed
-static void *g_mbuf_mem = NULL;
 static int g_nmid = 3;
 // Present copy (double-buffered games): the real frame is copied into one of two own buffers (g_ngame + 1, + 2) and
 // that copy is flipped, so the game's buffer is free right after the copy instead of one refresh later. Mid frames
@@ -2557,32 +2555,7 @@ static void cfg_defaults(fg_config_t *c)
     cfg_apply_title_defaults(c);
 }
 
-static int ini_parse_kv_int(const char *s, char *key, size_t key_cap, int *val_out)
-{
-    while (*s == ' ' || *s == '\t') s++;
-    size_t k = 0;
-    while (*s && *s != '=' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') {
-        if (k + 1u < key_cap) key[k++] = *s;
-        s++;
-    }
-    key[k] = 0;
-    if (k == 0) return 0;
-    while (*s == ' ' || *s == '\t') s++;
-    if (*s != '=') return 0;
-    s++;
-    while (*s == ' ' || *s == '\t') s++;
-    int neg = 0;
-    if (*s == '-' || *s == '+') { neg = (*s == '-'); s++; }
-    if (*s < '0' || *s > '9') return 0;
-    int64_t v = 0;
-    while (*s >= '0' && *s <= '9') {
-        v = v * 10 + (*s - '0');
-        if (v > 0x7FFFFFFFLL) v = 0x7FFFFFFFLL;
-        s++;
-    }
-    *val_out = (int)(neg ? -v : v);
-    return 1;
-}
+#include "ini_kv.h"   // ini_parse_kv_int (moved out unchanged so tools/fuzz/ini_kv_fuzz.c can fuzz it)
 
 static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io, int is_adapt)
 {
@@ -6192,7 +6165,7 @@ static uint32_t pll_predict_t_interp_q16(int32_t handle, uint64_t now_us, uint64
     pll_slot_phases_q16(vb_p_to_m, vb_m_to_c, &t_q16, &t2_q16);
     __atomic_store_n(&g_pll_t2_q16, t2_q16, __ATOMIC_RELEASE);
 
-    uint32_t t_permille = (vb_p_to_m * 1000u + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t_permille = (vb_p_to_m * 1000u + (vb_p_to_c >> 1)) / vb_p_to_c; // NOLINT(clang-analyzer-core.UndefinedBinaryOperatorResult): false positive: vb_p_to_c is nonzero on this path
     if (t_permille < 333u) t_permille = 333u;
     if (t_permille > 667u) t_permille = 667u;
 
@@ -10197,8 +10170,8 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     // settings); Left/Right change the row it points at, and the selection stays on that row when others appear or hide.
     int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
     if (g_menu_sel >= nvis) g_menu_sel = nvis ? nvis - 1 : 0;
-    if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis;
-    if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis;
+    if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
+    if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
     if (edge & (PAD_LEFT | PAD_RIGHT)) {
         int dir = (edge & PAD_RIGHT) ? 1 : -1;
         int row = vis[g_menu_sel];
@@ -10584,7 +10557,7 @@ int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
     }
     g_game_flip_rate = rate;   // safe mode: the game's own rate stays until the late set-up succeeded
     if (want4 && (!g_safe || g_safe_active)) rate = 0;
-    if (Detour_sceVideoOutSetFlipRate.StubPtr &&
+    if (!Detour_sceVideoOutSetFlipRate.StubPtr ||
         *(const uint16_t *)(uintptr_t)Detour_sceVideoOutSetFlipRate.StubPtr == 0x0000u) {
         return 0;
     }
@@ -10827,7 +10800,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_pro_cls_off = 0;
         g_pro_cls_why = 0;
         g_pro_strike_kind = "pro_try";
-        int pro_cv_struck = 0, pro_cls_struck = 0, pro_fmode = 0;
+        int pro_cv_struck = 0, pro_cls_struck = 0;
         g_pro_cv_src = 0;
         g_pro_cv_struck = 0;
         g_pro_cv_active = 0;
@@ -10851,7 +10824,6 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             g_pro_strike_kind = "pro_try";
             if (want_try && !pro_cls_struck) g_pro_try = 1;
             pro_cv_struck = struck;
-            pro_fmode = fmode;
             g_pro_cv_src = fmode ? 2 : 0;
             g_pro_cv_struck = struck;
             snprintf(g_pro_strike_why, sizeof(g_pro_strike_why), "%s", struck ? strike_why : "");

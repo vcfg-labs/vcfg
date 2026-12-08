@@ -34,6 +34,7 @@ LLVM = pathlib.Path(cfg["llvm_bin"])
 SRC = ROOT / "classic" / "source"
 OUT = ROOT / "build" / "tests" / "engsel"
 MAIN_C = (SRC / "main.c").read_text(encoding="utf-8")
+KV_H = (SRC / "ini_kv.h").read_text(encoding="utf-8") + "\n"   # ini_parse_kv_int lives here, shared with the fuzz harness
 LMAIN = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
 LAPP = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
 fails = []
@@ -348,7 +349,7 @@ check('if (c.fg_path) fprintf(f, "fg_path = %d\\n", c.fg_path);' in sv and 'if (
 # ---------------------------------------------------------------------------------------------------------------- C
 core = LMAIN[LMAIN.index("/* pro try core */"):LMAIN.index("/* end pro try core */")]
 ini_int = func(LMAIN, "static int ini_int(const char *text, const char *key, int def)") + "\n}\n"
-kv = func(MAIN_C, "static int ini_parse_kv_int(") + "\n}\n"
+kv = func(KV_H, "static int ini_parse_kv_int(") + "\n}\n"
 CC = r'''
 #include <stdio.h>
 #include <stdlib.h>

@@ -32,6 +32,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+KV_H = (ROOT / "classic" / "source" / "ini_kv.h").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
 LAUNCHER_C = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
 
@@ -210,7 +211,7 @@ def check_fix1_behaviour() -> int:
     sm = re.search(r"typedef struct \{.*?\} fg_config_t;", MAIN_C, re.S)
     assert sm, "fg_config_t not found"
     struct = sm.group(0)
-    funcs = "\n".join(c_function(MAIN_C, n) for n in ("fnv1a_bytes", "ini_parse_kv_int", "parse_ini_file_ex", "load_adapt_ini"))
+    funcs = "\n".join(c_function(KV_H if n == "ini_parse_kv_int" else MAIN_C, n) for n in ("fnv1a_bytes", "ini_parse_kv_int", "parse_ini_file_ex", "load_adapt_ini"))
     cm = re.search(r"(char tp_mod\[64\] = \"\";.*?)\n    crash_write_both\(fd_c, fd_b, \"=== END CRASH REPORT ===\\n\"\);",
                    HOOKS_H, re.S)
     assert cm, "crash SELF-ADAPT body not found"

@@ -387,6 +387,7 @@ static int prof_copy(uint64_t a, uint32_t ndw, int kind, uint16_t call, uint16_t
     if (!g_prd(src, (size_t)n0 * 4u) || !prof_pcopy(g_stage, src, (size_t)n0 * 4u)) return 0;
     int same = 0;
     uint32_t hsh = 0, hw = 2166136261u;
+    (void)hw;   // only read under PROF_I_EVR
 #ifdef PROF_I_EVR
     // evpack: a chunk whose address, size and content were already written in full in an earlier round becomes a
     // 36-byte SAME record (the reader takes the data from that CHUNK); it is still copied slice by slice and parsed
