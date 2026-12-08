@@ -3186,8 +3186,8 @@ static int mvfg_pick_wide(uint64_t now)
 #endif
     if (nreq) mvw_set_hyp(nreq, mvw_hyp(nreq) + 1);
     if (g_mvw_gaveup) return 0;
-    // an identified or gvcache-seeded target stays held while present / re-confirming (a canvas failure clears V.ok)
-    if (V.ok && V.wide && (__atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || V.seeded)) {
+    // an identified target stays held by identity until mv_collect sees it gone / changed or incompatibility revokes it
+    if (V.ok && V.wide && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
         V.want_scan = 0; g_mvfg_only_banned = 0; return 1;
     }
     for (int tries = 0; tries < MV_NC; tries++) {
@@ -4521,7 +4521,7 @@ static void gvc_v_unseed(void) { __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE); }
 static void gvc_v_seeded_ok(int conf)
 {
     V.seeded = conf ? 1 : 2;
-    v_arm_state(0, 0);   // gvtrust: seeded targets must re-confirm in the session before making frames
+    v_arm_state(conf, 0);
     if (__atomic_load_n(&g_mvban_req, __ATOMIC_ACQUIRE) == V.addr)
         __atomic_store_n(&g_mvban_req, 0ull, __ATOMIC_RELEASE);
 }
@@ -4632,7 +4632,7 @@ static int gvc_parse(const char *text, const char *title, const char *ver, gvc_e
     memset(v, 0, sizeof(*v)); memset(z, 0, sizeof(*z));
     *fails = 0;
     for (const char *l = text; *l; ) {
-        if (!strncmp(l, "gvcache 1", 9) && (l[9] == '\n' || l[9] == '\r' || !l[9])) magic = 1;
+        if (!strncmp(l, "gvcache 2", 9) && (l[9] == '\n' || l[9] == '\r' || !l[9])) magic = 1;
         else if (!strncmp(l, "title ", 6)) gvc_word(l, "title", ft, sizeof(ft));
         else if (!strncmp(l, "ver ", 4)) gvc_word(l, "ver", fv, sizeof(fv));
         else if (!strncmp(l, "fails ", 6) && gvc_kv(l, "fails", 0, &fl)) *fails = fl > 99u ? 99u : (uint32_t)fl;
@@ -4641,7 +4641,7 @@ static int gvc_parse(const char *text, const char *title, const char *ver, gvc_e
         while (*l && *l != '\n') l++;
         if (*l) l++;
     }
-    if (!magic) { *why = "not a gvcache 1 file"; return 0; }
+    if (!magic) { *why = "not a gvcache 2 file (older files predate the bad-check gate)"; return 0; }
     if (strcmp(ft, title) != 0) { *why = "another title id"; return 0; }
     if (!ver[0] || strcmp(fv, ver) != 0) { *why = "another app version"; return 0; }
     if (!v->ok && !z->ok) { *why = "no usable entry"; return 0; }
@@ -4652,7 +4652,7 @@ static int gvc_parse(const char *text, const char *title, const char *ver, gvc_e
 static int gvc_format(char *o, size_t n, const char *title, const char *ver, const gvc_ent_t *v, const gvc_ent_t *z,
                       uint32_t fails)
 {
-    int k = snprintf(o, n, "gvcache 1\ntitle %s\nver %s\nfails %u\n", title, ver, fails);
+    int k = snprintf(o, n, "gvcache 2\ntitle %s\nver %s\nfails %u\n", title, ver, fails);
     if (v->ok && k > 0 && (size_t)k < n)
         k += snprintf(o + k, n - (size_t)k, "mv %010llx fmt %u num %u w %u h %u pitch %u alloch %u tile %u score %d src %s",
                       (unsigned long long)v->addr, v->fmt, v->num, v->w, v->h, v->pitch, v->alloch, v->tile, v->score,
@@ -5744,7 +5744,10 @@ int gv_mvfg_trusted(uint32_t gen)
         g_tr_inf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE);
     }
     if (__atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED)) return 1;
-    if (!V.wide && !V.seeded && mv_profile_known()) {
+    // A gvcache target confirmed in an earlier session makes frames at once (keepvec: right vectors start with many
+    // bad checks in some titles); wrong entries are kept out at the door instead: the bad-ratio gate below, applied
+    // to the first trust and to the cache write, and the 'gvcache 2' file version that retires older files.
+    if (V.seeded == 1 || (!V.wide && mv_profile_known())) {
         __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE);
         if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();

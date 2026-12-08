@@ -1334,7 +1334,7 @@ int main(void) {
 
     // Verify gvc_load / gvc_store do NOT touch 'cam ' lines when g_camcb == 0
     snprintf(gvc_file_buf, sizeof(gvc_file_buf),
-             "gvcache 1\ntitle CUSA00207\nver 01.09\nfails 0\n"
+             "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n"
              "z 1100000000 fmt 3 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 2 zrev 1\n"
              "cam 08c8d62430 bytes 512 st vs ud 2 dw 8 kind 0 lay 0 z 2 off 16 prev -1 sc 200\n");
     gvc_has_file = 1;
@@ -1488,7 +1488,7 @@ int main(void) {
     cam_cache_ent_t ce = { 1, GVA(ring_cb[0]), 512, CAM_STAGE_VS, 2, 8, CAM_KIND_VSHARP, CAM_LAYOUT_ROW, CAM_Z_INF_REV, 16, -1, 200 };
     char cline[160];
     ASSERT(cam_cache_format(&ce, cline, sizeof(cline)));
-    snprintf(gvc_file_buf, sizeof(gvc_file_buf), "gvcache 1\ntitle CUSA00207\nver 01.09\nfails 0\n%s\n", cline);
+    snprintf(gvc_file_buf, sizeof(gvc_file_buf), "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n%s\n", cline);
     gvc_has_file = 1;
     memset(&GC, 0, sizeof(GC));
     memset(&GCAM, 0, sizeof(GCAM));
@@ -1730,6 +1730,15 @@ def part_f() -> None:
                     ["git", "-C", str(ROOT), "diff", "--stat", gs_own, "--", *only_cl],
                     capture_output=True, text=True, check=True
                 ).stdout.strip()
+        # gvtrust (2026-12-08): bad vector checks are reported to gv.c and the shadow drop counts them (canvas_harvest)
+        gt_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--", "tools/tests/test_gvtrust.py"],
+                                capture_output=True, text=True).stdout.strip()
+        if d and gt_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", gt_own, "HEAD"],
+                                           capture_output=True).returncode == 0:
+            only_gt = [ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]
+            if set(only_gt) <= {"classic/source/canvas_live.h"}:
+                d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", gt_own, "--", *only_gt],
+                                   capture_output=True, text=True, check=True).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available

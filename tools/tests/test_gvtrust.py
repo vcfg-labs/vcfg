@@ -184,84 +184,32 @@ int main(void)
     printf("2 clean cases: 30g/0b and 30g/4b trusted on exact 30th good check; 13 early bads age out at 32g/8b\n");
 
     /* =========================================================================
-       3. Cached decode (gvcache fails 0) + only 'no evidence':
-          3a. Still menu (moving=0): stays in shadow (no-vector tier makes all 300
-              frames), cache kept, re-confirms in 30 clean good checks on motion.
-          3b. Moving gameplay with stale/zero vectors (moving=1): 0 vector frames
-              used; drops on moving-without-evidence; 2nd failure deletes gvcache.
+       3. Cached decode: a 'gvcache 2' entry (written under the bad-ratio gate) makes
+          frames at once, as before (keepvec: right vectors of some titles start a
+          session with many bad checks); a 'gvcache 1' file from an older build is
+          not used at all.
        ========================================================================= */
     fs_reset();
     fs_put(FCACHE, CACHE_F0);
     reset_gvtrust("02.19", 0);
     io_tick();
     arm_z_direct();
-    ASSERT(V.ok && V.seeded == 1 && V.id == 0 && !gv_mvfg_trusted(V.gen));
-
-    /* 3a: 300 still 'no evidence' frames -> no-vector tier builds all frames, cache kept */
-    for (int i = 0; i < 300; i++) {
-        run_frame_ex(0, 0, 0.f);
-        ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen) && cv_mvn_used == 0u);
+    ASSERT(V.ok && V.seeded == 1 && V.id == 1 && gv_mvfg_trusted(V.gen) == 1);
+    printf("3a cached 'gvcache 2' entry: trusted at once\n");
+    {
+        static char old[4096];
+        ASSERT(strlen(CACHE_F0) < sizeof(old) && !strncmp(CACHE_F0, "gvcache 2", 9));
+        strcpy(old, CACHE_F0);
+        old[8] = '1';
+        fs_reset();
+        fs_put(FCACHE, old);
+        reset_gvtrust("02.19", 0);
+        io_tick();
+        ASSERT(!V.seeded && !GC.v.ok);
+        printf("3b 'gvcache 1' file of an older build: not used\n");
     }
-    ASSERT(fs_get(FCACHE) != 0 && GC.fails == 0u);
-    /* Motion begins: 30 clean good checks re-confirm cached decode */
-    for (int i = 0; i < 30; i++) run_frame_ex(1, 1, 0.f);
-    ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.id == 1 && GC.vconf == 1);
-    run_frame_ex(1, 1, 0.f);
-    ASSERT(cv_mvn_used >= 1u);
-    printf("3a cached + still 'no evidence' (300 frames): shadow/no-vector tier only, cache kept, re-confirms in 30 good\n");
 
-    /* 3b: Moving scene + only 'no evidence' (stale/zero cached buffer) */
-    fs_reset();
-    fs_put(FCACHE, CACHE_F0);
-    reset_gvtrust("02.19", 0);
-    io_tick();
-    arm_z_direct();
-    g_gvc_game_n++;   /* game scan seen after seed */
-    ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen));
-    for (int i = 0; i < 125 && V.ok; i++) {
-        run_frame_ex(0, 1, 0.f);
-        ASSERT(cv_mvn_used == 0u);
-    }
-    ASSERT(!V.ok && GC.fails == 1u && strstr(fs_get(FCACHE), "fails 1\n") != 0);
-    /* Retry after 10 s -> same moving no-evidence -> GVC_FAIL_MAX (2) -> cache dropped */
-    sim_now += 11000000u;
-    io_tick();
-    ASSERT(V.ok && V.seeded == 2 && !gv_mvfg_trusted(V.gen));
-    g_gvc_game_n++;
-    for (int i = 0; i < 125 && V.ok; i++) {
-        run_frame_ex(0, 1, 0.f);
-        ASSERT(cv_mvn_used == 0u);
-    }
-    ASSERT(!V.ok && !fs_get(FCACHE) && !GC.v.ok && cv_mvn_used == 0u);
-    printf("3b cached + moving 'no evidence' (stale buffer): 0 vector frames used, drops at 120, cache unlinked on retry\n");
-
-    /* =========================================================================
-       4. Cached decode (gvcache fails 0) + bad checks -> dropped & cache unlinked
-          (1st episode: 15 consecutive bad; retry episode: interleaved 10g/30b).
-       ========================================================================= */
-    fs_reset();
-    fs_put(FCACHE, CACHE_F0);
-    reset_gvtrust("02.19", 0);
-    io_tick();
-    arm_z_direct();
-    g_gvc_game_n++;
-    ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen));
-    for (int i = 0; i < 15; i++) run_frame_ex(-1, 1, 0.f);
-    ASSERT(!V.ok && GC.fails == 1u && cv_mvn_used == 0u && strstr(fs_get(FCACHE), "fails 1\n") != 0);
-
-    sim_now += 11000000u;
-    io_tick();
-    ASSERT(V.ok && V.seeded == 2 && !gv_mvfg_trusted(V.gen));
-    g_gvc_game_n++;
-    /* Interleaved 1 good + 3 bad x 10 (never >= 15 consecutive bad, hits sbad == 30 > 25%) */
-    for (int i = 0; i < 10 && V.ok; i++) {
-        run_frame_ex(1, 1, 0.f);
-        for (int k = 0; k < 3 && V.ok; k++) run_frame_ex(-1, 1, 0.f);
-    }
-    ASSERT(!V.ok && !fs_get(FCACHE) && !GC.v.ok && cv_mvn_used == 0u);
-    printf("4 cached + bad checks (15 streak, then 10g/30b): 0 vector frames used, gvcache entry dropped & unlinked\n");
-
-    printf("test_gvtrust: ALL 4 SUITES PASSED\n");
+    printf("test_gvtrust: ALL 3 SUITES PASSED\n");
     return 0;
 }
 """

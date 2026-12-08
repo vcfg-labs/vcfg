@@ -82,10 +82,10 @@ int  gv_mvfg_wide(float dec[4]);
 int  gv_mvfg_check_wide(const float *st);
 void gv_mvfg_wide_note(uint32_t good, uint32_t neutral, uint32_t bad);
 // gvwalk round 2 (NP11: unconfirmed near-zero vectors made every middle frame): gv_mvfg_trusted(gen) = 1 when the
-// velocity target of generation gen may make the middle frame: a measured profile (CUSA08519 path, non-seeded), or
-// GV_TRUST_GOOD good canvas checks of this generation with <= 20% bad over the recent GV_TRUST_WIN informative checks
-// (a target seeded from gvcache must also re-confirm in the session). 0 = shadow: the middle frame from the no-vector
-// tier, the gmv check passes still run so the decode can be judged.
+// velocity target of generation gen may make the middle frame: a measured profile (CUSA08519 path), a target seeded
+// from gvcache (confirmed in an earlier session under the same gate), or GV_TRUST_GOOD good canvas checks of this
+// generation with <= 20% bad over the recent GV_TRUST_WIN informative checks. 0 = shadow: the middle frame from the
+// no-vector tier, the gmv check passes still run so the decode can be judged.
 // gv_mvfg_moving(st): 1 = the picture moves on the check grid (a frame where a right decode must show evidence).
 // gv_mvfg_window: one line per PASSES window while the target is unconfirmed (and to /data/bb_probe/gvw-<CUSA>.txt).
 #define GV_HAS_TRUST 1
