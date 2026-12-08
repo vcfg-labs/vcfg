@@ -220,7 +220,7 @@ int main(void)
     goods(1, 1); tick();
     ASSERT(fs_writes == 1 && seen("gvcache stored " F08519));
     const char *f = fs_get(F08519);
-    ASSERT(f && strstr(f, "gvcache 1\ntitle CUSA08519\nver 01.32\nfails 0\n"));
+    ASSERT(f && strstr(f, "gvcache 2\ntitle CUSA08519\nver 01.32\nfails 0\n"));
     ASSERT(strstr(f, "mv 08c2610000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score "));
     ASSERT(strstr(f, " src CB\n"));
     ASSERT(strstr(f, "z 08a2710000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n"));
@@ -267,7 +267,7 @@ int main(void)
     goods(30, 0); tick();
     ASSERT(fs_writes == 3 && strstr(fs_get(F08519), "mv 08c5120000 ") && !strstr(fs_get(F08519), "\nz "));
     /* a confirmation resets the count */
-    fs_put(F08519, "gvcache 1\ntitle CUSA08519\nver 01.32\nfails 1\n"
+    fs_put(F08519, "gvcache 2\ntitle CUSA08519\nver 01.32\nfails 1\n"
                    "mv 08c2610000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score 1080 src CB\n");
     session("CUSA08519", "01.32", 1, 1);
     tick();
@@ -291,7 +291,7 @@ int main(void)
     printf("3 failed checks: counted in the file, velocity (fails 0) retried after 10 s, depth after 60 s, file deleted after %u in a row\n", GVC_FAIL_MAX);
 
     /* 4. version / title / family / content */
-    const char *good = "gvcache 1\ntitle CUSA08519\nver 01.32\nfails 0\n"
+    const char *good = "gvcache 2\ntitle CUSA08519\nver 01.32\nfails 0\n"
                        "mv 08c2610000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score 1080 src CB\n"
                        "z 08a2710000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n";
     fs_reset(); fs_put(F08519, good);
@@ -308,8 +308,8 @@ int main(void)
     fs_put(F08519, "garbage\n");
     session("CUSA08519", "01.32", 1, 1);
     tick();
-    ASSERT(!V.ok && seen("not used: not a gvcache 1 file"));
-    fs_put(F08519, "gvcache 1\ntitle CUSA08519\nver 01.32\nmv 08c2610000 fmt 12 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14\n"
+    ASSERT(!V.ok && seen("not used: not a gvcache 2 file"));
+    fs_put(F08519, "gvcache 2\ntitle CUSA08519\nver 01.32\nmv 08c2610000 fmt 12 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14\n"
                    "z 08a2710001 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n");
     session("CUSA08519", "01.32", 1, 1);
     tick();

@@ -745,7 +745,7 @@ int main(void)
        ========================================================================= */
     fs_reset();
     fs_put(FCACHE_13801,
-           "gvcache 1\\n"
+           "gvcache 2\\n"
            "title {b8['title']}\\n"
            "ver {b8['ver']}\\n"
            "vfails 2\\n"

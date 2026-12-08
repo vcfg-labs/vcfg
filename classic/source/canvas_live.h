@@ -1199,6 +1199,7 @@ static uint64_t cv_mv_addr_log;
 #if defined(GV_HAS_TRUST)
 #define CV_TRUST 1
 static uint32_t cv_mv_spend, cv_mv_pid, cv_mv_pgen, cv_mv_qgen, cv_mv_quiet, cv_mvn_shadow, cv_sh_count, cv_sh_ok;
+static uint32_t cv_mv_sgood, cv_mv_sbad;
 static uint32_t cv_mv_fb, cv_mv_fb_run, cv_mv_fb_gen = 0xffffffffu, cv_mv_id_good, cv_mv_id_bad;
 static uint8_t cv_sh_order[CV_BASE_COUNT + 8u];
 #ifdef CV_OTABLE
@@ -1311,7 +1312,7 @@ static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, c
 static uint32_t cv_passw_staged, cv_passw_flex_staged, cv_passw_warned;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
-static uint32_t cv_mv_subpx, cv_mv_sgood, cv_mv_sbad, cv_mv_dmov;
+static uint32_t cv_mv_subpx, cv_mv_dmov;
 #if CV_GMV_STATS_BYTES >= 3072u
 /* Shadow wide decode: 1 = screen has >= 8 cells of verified multi-pixel own flow (>= 2 px, e_own <= 0.5 e0) while
    almost no cells (< 8) have |decoded_v| >= 0.5 px (e.g. 'px' / '-px' on an NDC/UV buffer); -1 = vectors reach >= 0.5 px;
@@ -2387,19 +2388,23 @@ static void canvas_harvest(void)
                 } else cv_mv_zrun = 0;
 #if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
                 if (cv_mv_spend && cv_mv_wgood < 30u) {
-                    if (r > 0) { cv_mv_subpx = 0; cv_mv_sgood++; }
+                    if (r > 0) cv_mv_subpx = 0;
                     else if (r == 0) {
                         int sp = canvas_mv_subpx_moving(mst);
                         if (sp < 0) cv_mv_subpx = 0;
                         else if (sp > 0 && ++cv_mv_subpx >= 15u) { cv_mv_subpx = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }
-                    } else if (++cv_mv_sbad >= 30u && cv_mv_sbad >= 2u * cv_mv_sgood && cv_mv_bad < 14u)
-                        cv_mv_bad = 14u;
+                    }
                 }
 #endif
             }
 #endif
 #if CV_TRUST
-            if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; }
+            if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; cv_mv_sgood = cv_mv_sbad = 0; }
+            if (cv_mv_spend && !silent) {
+                if (r > 0) cv_mv_sgood++;
+                else if (r < 0 && ++cv_mv_sbad >= 30u && cv_mv_sbad * 3u > cv_mv_sgood && cv_mv_bad < 14u)
+                    cv_mv_bad = 14u;
+            }
             if (r > 0) cv_mv_quiet = 0;
             else if (r == 0 && !silent && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
                 lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
@@ -2413,6 +2418,9 @@ static void canvas_harvest(void)
             else if (r == 0) cv_mvn_neutral++;
             else {
                 cv_mvn_bad++;
+#if defined(GV_HAS_BAD)
+                if (!srep) gv_mvfg_bad();
+#endif
                 if (++cv_mv_bad == 15u) {
                     cv_mv_bad = 0;
                     if (!srep) {

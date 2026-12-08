@@ -620,7 +620,7 @@ int main(void)
     pm4_rt_t r8b[1] = { cbrow(AX, 1920, 1080, 114, 113) };
     scan_rows(r8b, 1);
     ASSERT(!V.ok);
-    fs_put(F13323, "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 0\nz 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 "
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\nz 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 "
                    "alloch 1152 tile 0 zrev 1\nvfails 1\n");
     session13323(1);
     tick();
@@ -680,7 +680,7 @@ int main(void)
     printf("C10 'sampled late' / writer: only from complete game-size scans\n");
 
     /* C11 (round 2): a depth target confirmed again by the scanner (not seeded) resets the cached failure count */
-    fs_put(F13323, "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 1\nz 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 "
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 1\nz 1504a08000 fmt 3 num 7 w 1920 h 1080 pitch 2048 "
                    "alloch 1152 tile 0 zrev 1\n");
     session13323(1);
     tick();
@@ -724,19 +724,19 @@ int main(void)
     gv_mvfg_invalid(); tick();
     ASSERT(!fs_get(F13323) && seen("gvcache dropped " F13323));
     /* without gv_wide (or with 'diag'): an entry with a decode is not seeded, the file is kept */
-    fs_put(F13323, "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 0\nmv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 "
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\nmv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 "
                    "alloch 1080 tile 14 score 80 src game dec 960:-540:0:0 dn +ndc\n");
     session13323(0);
     tick(); tick();
     ASSERT(!V.ok && seen("has a gv_wide decode '+ndc': not seeded") && fs_get(F13323));
     /* a file without a decode (CUSA08519 format) still seeds the standard target */
-    fs_put(F13323, "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 0\nmv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 "
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\nmv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 "
                    "alloch 1088 tile 14 score 100 src CB\n");
     session13323(1);
     tick();
     ASSERT(V.ok && V.seeded && !V.wide);
     /* garbage decode: not usable */
-    fs_put(F13323, "gvcache 1\ntitle CUSA13323\nver 02.19\nfails 0\nmv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 "
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\nmv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 "
                    "alloch 1080 tile 14 score 80 src game dec 0:x:0:0 dn bad\n");
     session13323(1);
     tick();

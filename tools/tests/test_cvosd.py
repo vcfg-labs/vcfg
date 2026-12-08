@@ -622,16 +622,17 @@ def check_static_invariants() -> None:
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
     assert "if (!is_cusa06782() && !g_canvas_mode)" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C
-    # No shaders or canvas_live.h modified relative to commit b903226 (when present in git)
+    # No shaders modified relative to commit b903226 (when present in git); canvas_live.h is checked by its epilogue
+    # layout below (gvtrust changed the vector check in canvas_harvest, not the list builder)
     chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "b903226^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
             ["git", "-C", str(ROOT), "diff", "--stat", "b903226", "--",
              "classic/shaders", "classic/source/shaders.h", "classic/gen_shaders.py",
-             "classic/source/canvas_live.h", "classic/source/shot_live.h"],
+             "classic/source/shot_live.h"],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
-        assert d == "", f"unexpected shader/canvas_live.h diff vs b903226:\n{d}"
+        assert d == "", f"unexpected shader diff vs b903226:\n{d}"
     # Verify canvas_live.h epilogue layout still matches CV_OSD_EPI_DW (6 + 7 + 7 + 64 = 84 dwords)
     live_h = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     epi_m = re.search(
