@@ -1636,33 +1636,70 @@ static uint32_t build_dcb_flow(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M,
 
 // VCFG overlay (overlay/vov.c): menu panel and corner FPS counter in the launcher design.
 // osd8 composites the bitmap; fill_table8_ext points V#palette / V#pixels at g_vov_pal / g_vov_pix.
-static int g_vov_state;   // 0 not tried, 1 ready, -1 no memory
+static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory
+static volatile int g_vov_req;     // canvas mode: submit/pad thread asks io_thread to run vov_ready() off the submit path
 static const uint8_t *g_vov_pal, *g_vov_pix;
 static char g_vov_title[48];
 
 static int vov_ready(void)
 {
-    if (g_vov_state) return g_vov_state > 0;
+    int st = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
+    if (st == 1) return 1;
+    if (st < 0 || st == 2) return 0;
+    int exp = 0;
+    if (!__atomic_compare_exchange_n(&g_vov_state, &exp, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return exp == 1;
     const size_t min_full_vsz = (VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; // 0x60000 (384 KB): full 720 px height (fits all 11 rows)
     const size_t dbl_full_vsz = (2u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
     size_t vsz = ((g_mem_tight ? dbl_full_vsz : VOV_MEM_SZ) + 0xFFFFu) & ~(size_t)0xFFFFu;
     void *mem = alloc_flex_gpu(vsz, 0x10000);
     if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     if (!mem) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
-    if (!is_cusa06782()) {
+    // Canvas mode keeps DirectMemory under the hard CV_LIMIT budget: never take DirectMemory for the overlay there.
+    if (!is_cusa06782() && !g_canvas_mode) {
         if (!mem && !g_mem_tight) { vsz = (VOV_MEM_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0 /*WB_ONION*/); }
         if (!mem && !g_mem_tight) { vsz = (4u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0); }
         if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
         if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u)) { vsz = min_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
     }
     if (!mem) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
-    if (!mem) { g_vov_state = -1; lg("overlay: no memory, menu disabled\n"); return 0; }
+    if (!mem) {
+        __atomic_store_n(&g_vov_state, -1, __ATOMIC_RELEASE);
+        lg("overlay: no memory, menu disabled\n");
+        return 0;
+    }
     vov_init_size((uint8_t *)mem, vsz);
     vov_read_title(g_vov_title, sizeof(g_vov_title));
     if (!g_vov_title[0]) vov_cpy(g_vov_title, g_title_id, sizeof(g_vov_title));
     lg("overlay: ready at %p, %u KB (%u bitmaps), title '%s'\n", mem, (unsigned)(vsz >> 10), (unsigned)(vsz >= 2u * VOV_BUF_SZ ? (vsz / VOV_BUF_SZ < VOV_NBUF ? vsz / VOV_BUF_SZ : VOV_NBUF) : 1u), g_vov_title);
-    g_vov_state = 1;
+    __atomic_store_n(&g_vov_state, 1, __ATOMIC_RELEASE);
     return 1;
+}
+
+static int cv_osd_want(void)
+{
+    if (g_menu_open || g_cfg.overlay > 0) return 1;
+    if (g_cfg.dbg_mark_gen && !g_fg_off) return 1;
+    uint64_t until = g_osd_toast_until;
+    return until && sceKernelGetProcessTime() < until;
+}
+
+static int cv_osd_pipeline_ok(void)
+{
+    return g_inject_on == 8 && g_gpu_state == 1 && g_sh8_ok && g_sh8_off[15] != 0 &&
+           g_fmt_supported && g_bw >= 640u && g_bh >= 360u && g_bw <= 3840u && g_bh <= 2160u &&
+           !g_bench_enabled && !g_bench_offscreen;
+}
+
+static int cv_menu_can_open(int *waiting_out)
+{
+    if (waiting_out) *waiting_out = 0;
+    if (!cv_osd_pipeline_ok()) return 0;
+    int vs = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
+    if (vs == 1) return 1;
+    if (vs < 0) return 0;
+    if (vs == 2) { if (waiting_out) *waiting_out = 1; return 0; }
+    return vov_ready();
 }
 
 static const char *overlay_label(int ov)
@@ -1694,7 +1731,16 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
     uint64_t now = sceKernelGetProcessTime();
     int ov = g_cfg.overlay, toast = !g_menu_open && now < g_osd_toast_until;
     if (!g_menu_open && !toast && ov <= 0) return;
-    if (!vov_ready()) return;
+    if (g_canvas_mode) {
+        // Canvas mode: never allocate overlay memory on the game's submit thread; io_thread handles g_vov_req.
+        int vs = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
+        if (vs != 1) {
+            if (vs == 0) __atomic_store_n(&g_vov_req, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    } else if (!vov_ready()) {
+        return;
+    }
     int op = g_menu_open ? g_menu_edit.menu_opacity : g_cfg.menu_opacity;
     if (op < 20) op = 20;
     if (op > 100) op = 100;
@@ -5499,6 +5545,9 @@ static void *io_thread(void *arg)
 #if CV_MV_FG
         if (g_canvas_mode && gv_mvfg_on()) canvas_mv_gate_io_tick(sceKernelGetProcessTime());
 #endif
+        if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL)) {
+            if (cv_osd_pipeline_ok()) (void)vov_ready();
+        }
         poll_n++;
         uint64_t io_now = sceKernelGetProcessTime();
         {   // notify: FG inert -> one message per reason kind; queued messages go out from this thread only (never the
@@ -9902,11 +9951,20 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
             if ((raw_btn & 0xFFFFu) == 0) g_pad_swallow_until = 0;
             else { pad_swallow(pkts, count); return; }
         }
-        // the canvas path has no overlay pass yet: a menu that cannot be drawn must not open and swallow the pad
-        if ((raw_btn & combo) == combo && !g_canvas_mode) {
+        // Canvas mode: open the menu only when pass 15, display format, and overlay memory can actually draw it.
+        if ((raw_btn & combo) == combo && (!g_canvas_mode || cv_osd_pipeline_ok())) {
+            if (g_canvas_mode && __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) == 0)
+                __atomic_store_n(&g_vov_req, 1, __ATOMIC_RELEASE);
             uint64_t hold_us = (uint64_t)(g_cfg.menu_hold_ms >= 500 ? g_cfg.menu_hold_ms : 3000) * 1000ull;
             if (!g_combo_t) g_combo_t = now;
             else if (!g_combo_fired && now > g_combo_t && now - g_combo_t >= hold_us) {
+                if (g_canvas_mode) {
+                    int waiting = 0;
+                    if (!cv_menu_can_open(&waiting)) {
+                        if (!waiting) g_combo_fired = 1;
+                        return;
+                    }
+                }
                 g_combo_fired = 1;
                 g_menu_edit = g_cfg;
                 if (g_reg_deferred) { g_menu_edit.reg_mode = g_user_reg_mode; g_menu_edit.shave_mode = g_user_shave_mode; }
@@ -9923,6 +9981,11 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
             g_combo_t = 0;
             g_combo_fired = 0;
         }
+        return;
+    }
+
+    if (g_canvas_mode && (!cv_osd_pipeline_ok() || __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) != 1)) {
+        g_menu_open = 0;
         return;
     }
 
