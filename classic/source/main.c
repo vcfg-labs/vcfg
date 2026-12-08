@@ -7715,14 +7715,17 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
         late60_flip_step(handle, 0);
 
-    int hib_skip = on_sub_hibernation_gate(g_flips);
-    if (hib_skip && !(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {
-        g_prev2_idx = g_prev_idx;
-        g_prev_idx = index;
-        uint64_t t_sub_hib = sceKernelGetProcessTime();
-        g_last_submit_enter_t = t_sub_hib;
-        lat_fifo_push(index, flipArg, t_hook_in, t_sub_hib, 0ull);
-        return gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
+    int hib_skip = 0;
+    if (on_sub_hibernation_gate(g_flips)) {
+        hib_skip = 1;
+        if (!(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {
+            g_prev2_idx = g_prev_idx;
+            g_prev_idx = index;
+            uint64_t t_sub_hib = sceKernelGetProcessTime();
+            g_last_submit_enter_t = t_sub_hib;
+            lat_fifo_push(index, flipArg, t_hook_in, t_sub_hib, 0ull);
+            return gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
+        }
     }
 
     if (g_inject_on && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
@@ -8646,18 +8649,21 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     if (__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
         late60_flip_step((uint32_t)handle, 1);
 
-    int hib_skip = on_sub_hibernation_gate(vf + g_flips);
-    if (hib_skip && !(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {
-        g_prev2_idx = g_prev_idx;
-        g_prev_idx = u_idx;
-        uint64_t vo_t_hib = sceKernelGetProcessTime();
-        g_vo_last_submit_enter_t = vo_t_hib;
-        lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
-        int32_t vr_hib = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
-        gv_note_flip_dt(t_hook_in);
-        if (!gv_search_locked()) prof_flip();
-        if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
-        return vr_hib;
+    int hib_skip = 0;
+    if (on_sub_hibernation_gate(vf + g_flips)) {
+        hib_skip = 1;
+        if (!(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {
+            g_prev2_idx = g_prev_idx;
+            g_prev_idx = u_idx;
+            uint64_t vo_t_hib = sceKernelGetProcessTime();
+            g_vo_last_submit_enter_t = vo_t_hib;
+            lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
+            int32_t vr_hib = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+            gv_note_flip_dt(t_hook_in);
+            if (!gv_search_locked()) prof_flip();
+            if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
+            return vr_hib;
+        }
     }
 
     if (g_inject_on && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
