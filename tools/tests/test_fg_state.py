@@ -104,7 +104,7 @@ def main() -> None:
     assert len(hib) == 2, "both flip hooks have the hibernation gate"
     for i in hib:
         assert m[i:i + 200].lstrip().startswith("fgs_note(FGW_HIBERNATION);"), "the gate notes hibernation first"
-    assert m.count("fgs_note(can_fg8 && want_fg ? FGW_NONE : fgs_gate_why_now());") == 2, "both hooks note the gate"
+    assert m.count("fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());") == 2, "both hooks note the gate"
     assert m.count("} else fgs_note(fgs_canvas_why_now());") == 2, "both hooks note an empty canvas build"
     mon = m[m.index("static FgsTrack fgs_trk;"):m.index('lgd("CADENCE')]
     assert 'lg("FGSTATE on f=%u n=%u\\n"' in mon and 'lg("FGSTATE off reason=%s f=%u n=%u\\n"' in mon

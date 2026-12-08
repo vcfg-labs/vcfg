@@ -1753,7 +1753,7 @@ static int cv_osd_pipeline_ok(void)
 {
     return g_inject_on == 8 && g_gpu_state == 1 && g_sh8_ok && g_sh8_off[15] != 0 &&
            g_fmt_supported && g_bw >= 640u && g_bh >= 360u && g_bw <= 3840u && g_bh <= 2160u &&
-           !g_bench_enabled && !g_bench_offscreen;
+           !g_bench_enabled && !g_bench_offscreen;   // NOLINT(misc-redundant-expression): both are 0 macros outside bench builds
 }
 
 static int cv_menu_can_open(int *waiting_out)
@@ -2194,7 +2194,7 @@ static uint32_t cv_osd_splice_canvas_dcb(uint32_t *mine, uint32_t n, uint64_t B,
 static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w, uint32_t h, uint32_t pitch,
                                      uint32_t tidx, uint32_t nbytes, uint32_t slot, uint32_t seq, const uint32_t *nop64)
 {
-    if (!out_mine || !C || !g_gpu || !g_sh8_off[15] || g_bench_enabled || g_bench_offscreen || !cv_osd_want())
+    if (!out_mine || !C || !g_gpu || !g_sh8_off[15] || g_bench_enabled || g_bench_offscreen || !cv_osd_want())   // NOLINT(misc-redundant-expression): both are 0 macros outside bench builds
         return 0;
     uint32_t dfmt = __atomic_load_n(&g_t_dfmt, __ATOMIC_ACQUIRE);
     if (dfmt != 10u && dfmt != 9u) return 0;
