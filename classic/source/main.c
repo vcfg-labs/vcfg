@@ -8359,6 +8359,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 } else if (second_flip) {
                     g_rel_t = t_s2e;
                 }
+                // Canvas frame that carries only the overlay (busy skip): keep the 30 fps lock of the plain path above.
+                if (g_canvas_mode && !cv_built && !hib_skip && g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg) pace_hz(30);
                 if (!second_flip) g_rel_t = sceKernelGetProcessTime();   // FG off: release -> submit is measured too
                 if (second_flip) {   // where the game's thread spends its time inside this hook (FG frames)
                     static uint64_t a_build, a_sub, a_hold, a_flip2, a_pace, a_n;

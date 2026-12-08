@@ -65,7 +65,7 @@ typedef struct {
     int detected_60fps, mode8, nmid, mem_tight_b30, mem_tight, pace_timer, b30_on, shq_on, rcas_shader, mid_only,
         real_aa, gv_active, hud_rect, pcopy_on, mid_lru, buf2_boot,
         fast_pace,       // LOG_DIR/fastpace_<TITLE> read at start (FG Fast 3rd-slot cut and phases)
-        canvas_mode;     // canvas engine active: 2.36-only rows (mode/sharp/aa/gv/b30/shq) are inert
+        canvas_mode;     // canvas engine active: 2.36-only rows (mode/sharp/aa/b30/shq) are inert
 } OptState;
 
 // g_inert_reason ("INERT: RES 1280x720", "60FPS NATIVE (FG OFF)") -> "res 1280x720", "60fps native (fg off)".
@@ -179,10 +179,10 @@ static inline OptStat opt_aa(const OptState *s)
 }
 static inline OptStat opt_gv(const OptState *s)
 {
-    if (s->canvas_mode) return opt_stat(OPT_INERT, "canvas mode");
     if (!s->game_vectors) return opt_stat(OPT_OFF, "");
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
     if (s->detected_60fps) return opt_stat(OPT_INERT, "60 fps game");
+    if (s->canvas_mode) return opt_stat(OPT_ACTIVE, "");   // the canvas engine reads the game's vectors too: the switch acts
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
     return s->gv_active ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_READY, "calibrating");

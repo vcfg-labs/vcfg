@@ -567,8 +567,11 @@ int main(void)
     g_canvas_mode = 1;
     opt_state_now(&cfg, &st);
     CHECK(opt_fg(&st).st == OPT_ACTIVE);
-    int inert_rows[6] = { OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_GV, OPT_ROW_B30, OPT_ROW_SHQ };
-    for (int i = 0; i < 6; ++i) {
+    /* Game vectors act in canvas mode too (the canvas engine reads them): off -> OFF, on -> ACTIVE, never "canvas mode" */
+    CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_OFF);
+    st.game_vectors = 1; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_ACTIVE); st.game_vectors = 0;
+    int inert_rows[5] = { OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_B30, OPT_ROW_SHQ };
+    for (int i = 0; i < 5; ++i) {
         OptStat r = opt_row_stat(&st, inert_rows[i]);
         CHECK(r.st == OPT_INERT && strcmp(r.why, "canvas mode") == 0);
         char det[64];
