@@ -84,7 +84,7 @@ class TestProbeGuard(unittest.TestCase):
         self.assertLess(own, jmp)                # faults in the plugin's own module too
         # bounds come from debug_hooks_install's self-module lookup; unknown (0, 0) skips only that check
         dh = body(rd("debug_hooks.h"), "static void debug_hooks_install(void)\n{")
-        self.assertIn("        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e);", dh)
+        self.assertIn("        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e, g_self_data_s, g_self_data_e);", dh)
         self.assertLess(dh.index("g_self_mod_e = g_crash_mods[i].end0;"), dh.index("vcfg_probe_set_self("))
         # same source as the GAME OOM caller check, including the VirtualQuery fallback (module list lacks our PRX)
         self.assertLess(dh.index("g_self_mod_e = (uintptr_t)self_vq.unk02;"), dh.index("vcfg_probe_set_self("))

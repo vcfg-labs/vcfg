@@ -58,6 +58,7 @@ static int g_crash_game_oom = 0;                   // crash handler: this crash 
 // The plugin's own module text (debug_hooks_install): a refused request whose caller lies outside it is the game's,
 // even while another thread holds g_own_alloc (CUSA31991 AC9370: alloc_fail=0, the failing call was not logged).
 static uintptr_t g_self_mod_s = 0, g_self_mod_e = 0;
+static uintptr_t g_self_data_s = 0, g_self_data_e = 0;   // the plugin's own data/bss (probe_guard only)
 // GAME OOM stamp for the crash handler (same clock as its 'us'): the last 0x80020023 returned to the game
 static inline void game_oom_stamp(uint64_t len)
 {
@@ -2502,6 +2503,8 @@ static void debug_hooks_install(void)
         if (self >= g_crash_mods[i].base0 && self < g_crash_mods[i].end0) {
             g_self_mod_s = g_crash_mods[i].base0;
             g_self_mod_e = g_crash_mods[i].end0;
+            g_self_data_s = g_crash_mods[i].base1;
+            g_self_data_e = g_crash_mods[i].end1;
             break;
         }
     }
@@ -2520,10 +2523,21 @@ static void debug_hooks_install(void)
             self_src = "vquery";
         }
     }
+    if (g_self_data_e <= g_self_data_s) {   // no data segment from the module list: the mapping that holds our own bss
+        OrbisKernelVirtualQueryInfo data_vq;
+        memset(&data_vq, 0, sizeof(data_vq));
+        uintptr_t dp = (uintptr_t)&g_self_data_s;
+        if (sceKernelVirtualQuery((const void *)dp, 0, &data_vq, sizeof(data_vq)) == 0 &&
+            (uintptr_t)data_vq.unk01 <= dp && dp < (uintptr_t)data_vq.unk02) {
+            g_self_data_s = (uintptr_t)data_vq.unk01;
+            g_self_data_e = (uintptr_t)data_vq.unk02;
+        }
+    }
     if (g_self_mod_e <= g_self_mod_s) STAGE("GAME OOM caller-check disabled: the plugin's own module bounds were not found");
     else {
         STAGE("own module bounds 0x%lx..0x%lx (src=%s)", (unsigned long)g_self_mod_s, (unsigned long)g_self_mod_e, self_src);
-        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e);   // crashfix: guard faults inside our module are reported
+        STAGE("own data/bss bounds 0x%lx..0x%lx", (unsigned long)g_self_data_s, (unsigned long)g_self_data_e);
+        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e, g_self_data_s, g_self_data_e);   // crashfix: guard faults inside our module are reported
     }
     mp_install();
     ph_install();   // reads /data/bb_probe/physhm_probe only; the probe itself runs later on the io thread
