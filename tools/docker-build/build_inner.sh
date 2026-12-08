@@ -91,16 +91,28 @@ fi
 log "launcher: build/launcher/VCFG_v$PKGVER.pkg"
 L=$R/launcher; B=$R/build/launcher; ST=$B/pkgroot
 rm -rf "$ST"; mkdir -p "$ST/sce_sys/about" "$ST/sce_module" "$ST/plugins" "$ST/assets/fonts"
+# Public PKG gate (build_pkg.ps1): fail fast if the update public key is all-zero or Monocypher is missing.
+KEYCHECK=(-I "$R/tools/update/check_pkg_keys.py" --keys-header "$L/src/update_keys.h" --third-party "$L/third_party")
+$PY "${KEYCHECK[@]}"
+# VCFG_BUILD_EPOCH: build time in Unix seconds, as build_pkg.ps1 sets it (the launcher's update sequence for a PKG set).
+EPOCH=$(date -u +%s)
 # -ffile-prefix-map and the relative create-fself input are not in build_pkg.ps1: they keep the build path out of
 # eboot.bin (as the plugins already do), so the launcher is identical wherever it is built.
 FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -O2 -Werror=format "${WARN[@]}"
-    -D_BSD_SOURCE=1 -D__BSD_VISIBLE=1 -D__PS4__=1 -DOO=1 "-DVCFG_VER=$PKGVER" -isysroot "$TC" -isystem "$TC/include" "-I$SDK/include")
+    -D_BSD_SOURCE=1 -D__BSD_VISIBLE=1 -D__PS4__=1 -DOO=1 "-DVCFG_VER=$PKGVER" "-DVCFG_BUILD_EPOCH=$EPOCH" -isysroot "$TC" -isystem "$TC/include" "-I$SDK/include")
 OBJS=()
 for f in main ui app update_crypto update_client; do clang "${FL[@]}" -c "$L/src/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
-for f in monocypher monocypher-ed25519; do clang "${FL[@]}" "-I$L/third_party" -c "$L/third_party/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o"); done
+# Monocypher Ed25519 verifier used by update_crypto.c (required, as in build_pkg.ps1).
+for f in monocypher monocypher-ed25519; do
+  clang "${FL[@]}" "-I$L/third_party" -c "$L/third_party/$f.c" -o "$B/$f.o"; OBJS+=("$B/$f.o")
+done
 ld.lld -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr "$TC/lib/crt1.o" "${OBJS[@]}" \
   -L "$TC/lib" -L "$SDK" -lGoldHEN_Hook -lc -lkernel -lSceVideoOut -lScePad -lSceUserService -lSceSysmodule -lSceSystemService \
   -o "$B/launcher.elf"
+# Verify crypto_ed25519_check is linked and the key bytes are embedded; prints the packaged key fingerprint.
+# llvm-nm of the same LLVM as clang (the image has no unversioned llvm-nm on PATH).
+$PY "${KEYCHECK[@]}" --elf "$B/launcher.elf" --llvm-nm "$(dirname "$(readlink -f "$(command -v clang)")")/llvm-nm"
+echo "launcher: VCFG_BUILD_EPOCH=$EPOCH"
 (cd "$B" && "$BIN/create-fself" -in=launcher.elf -out=launcher.oelf "--eboot=$ST/eboot.bin" --paid 0x3800000000000011)
 cp "$R/build/vcfg/vcfg.prx" "$ST/plugins/vcfg16.prx"
 cp "$R/build/$CLS/vcfg_classic.prx" "$ST/plugins/vcfg_classic51.prx"
@@ -112,10 +124,12 @@ cp "$SAMPLE/sce_sys/about/right.sprx" "$ST/sce_sys/about/"
 cp "$L/assets/icon0.png" "$ST/sce_sys/icon0.png"
 CID=IV0000-VCFG00001_00-VCFGINSTALLER000
 SFO=$ST/sce_sys/param.sfo
+# SFO APP_VER/VERSION max 8 bytes XX.YY (build_pkg.ps1).
+if [[ $PKGVER =~ ^([0-9]+\.[0-9]+) ]]; then SFOVER=${BASH_REMATCH[1]}; else echo "PKG version $PKGVER does not start with XX.YY (needed for SFO APP_VER/VERSION)" >&2; exit 1; fi
 "$PKGTOOL" sfo_new "$SFO"
 while read -r k t m v; do "$PKGTOOL" sfo_setentry "$SFO" "$k" --type "$t" --maxsize "$m" --value "$v"; done <<EOF
 APP_TYPE Integer 4 1
-APP_VER Utf8 8 $PKGVER
+APP_VER Utf8 8 $SFOVER
 ATTRIBUTE Integer 4 0
 CATEGORY Utf8 4 gd
 CONTENT_ID Utf8 48 $CID
@@ -123,7 +137,7 @@ DOWNLOAD_DATA_SIZE Integer 4 0
 SYSTEM_VER Integer 4 0
 TITLE Utf8 128 VCFG
 TITLE_ID Utf8 12 VCFG00001
-VERSION Utf8 8 $PKGVER
+VERSION Utf8 8 $SFOVER
 EOF
 FILES=(eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_sys/about/right.sprx sce_module/libc.prx sce_module/libSceFios2.prx
        plugins/vcfg16.prx plugins/vcfg_classic51.prx plugins/vcfg_alt_16.prx)
