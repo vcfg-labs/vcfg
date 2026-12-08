@@ -10,6 +10,7 @@ TC=$OO_PS4_TOOLCHAIN; SDK=/opt/goldhen-sdk; PY=python3
 BIN=$TC/bin/linux; PKGTOOL=$BIN/PkgTool.Core
 export DOTNET_ROLL_FORWARD=Major
 cd "$R"
+GITSHA=${VCFG_GIT_SHA:-unknown}; [[ $GITSHA =~ ^[0-9a-f]{7,40}(-dirty)?$ ]] || GITSHA=unknown   # from build_all.sh (no .git in the work copy)
 log() { printf '\n== %s\n' "$*"; }
 # PowerShell Get-ChildItem order (case-insensitive by name).
 lsort() { for f in "$@"; do printf '%s\n' "$f"; done | LC_ALL=C sort -f; }
@@ -23,7 +24,7 @@ PRXLIBS=(-lSceLibcInternal -lSceGnmDriver -lSceVideoOut -lScePad -lGoldHEN_Hook 
 # 1. New engine (build.ps1, Target=plugin, release stages).
 log "plugin: build/vcfg/vcfg.prx"
 S=$R/plugin; B=$R/build/vcfg; mkdir -p "$B"
-DEF=("${COMMON_DEF[@]}" -DA21_SLAB2=1 -DA21_POST=1 -DA21_MENU=1 -DA21_SCHED=1 -DA22_UNIVERSAL=1 "-DVCFG_VER=$VERFILE")
+DEF=("${COMMON_DEF[@]}" -DA21_SLAB2=1 -DA21_POST=1 -DA21_MENU=1 -DA21_SCHED=1 -DA22_UNIVERSAL=1 "-DVCFG_VER=$VERFILE" "-DVCFG_GIT_SHA=$GITSHA")
 INC=(-isysroot "$TC" -isystem "$TC/include" "-I$SDK/include" "-I$S/common" "-I$S/source" "-I$R/overlay")
 FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -Wno-c99-designator -Werror=format "${WARN[@]}")
 OBJS=()
@@ -52,7 +53,7 @@ if [ "$BENCH" = 1 ]; then
 fi
 FL=(--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables "-ffile-prefix-map=$R=." -isysroot "$TC"
     -isystem "$TC/include" "-I$SDK/include" "-I$H/source" "-I$R/overlay"
-    -Wno-c99-designator "${WARN[@]}" "${COMMON_DEF[@]}" "-DVCFG_VER=$VERCLASSIC" -DVCFG_2BUF_TEST=0 "-DVCFG_BENCH=$BENCH" "-I$B")
+    -Wno-c99-designator "${WARN[@]}" "${COMMON_DEF[@]}" "-DVCFG_VER=$VERCLASSIC" "-DVCFG_GIT_SHA=$GITSHA" -DVCFG_2BUF_TEST=0 "-DVCFG_BENCH=$BENCH" "-I$B")
 OBJS=()
 while IFS= read -r f; do
   o=$B/$(basename "$f" .c).o
