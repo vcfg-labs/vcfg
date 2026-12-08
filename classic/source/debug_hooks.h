@@ -1409,7 +1409,7 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
     if (g_pre_gpu && g_pre_gpu_phys > 0 && g_pre_gpu_phys < e && g_pre_gpu_phys + (long)g_gpu_sz > s &&
         !(eff_align >= 0x200000u && g_pre_gpu_phys + (long)g_gpu_sz <= g_low_sub2mb_end)) {
         release_early_gpu();
-        rel_any = 1;
+        if (!g_pre_gpu) rel_any = 1; // kept when live (release_early_gpu guard): game must not retry
     }
     g_own_alloc--;
     return rel_any;
