@@ -70,12 +70,11 @@ REG_FMT_BLOCK = extract_between(
     "uint32_t fam = attr->format >> 24",
     "vov_set_hdr(",
 )
-LATENCY_FG_EXPR_M = re.search(
-    r"\(unsigned long long\)g_lat_n,\s*(.+?),\s*g_cfg\.preset,\s*pend_max\);",
-    MAIN_C,
-)
+# The LATENCY "FG" token is "off" whenever FG is not set up (lat_fg_set); with it set up the token comes from the
+# generated frames on screen (fg_state.h, tools/tests/test_fg_state.py). The sim checks the set-up term.
+LATENCY_FG_EXPR_M = re.search(r"int lat_fg_set = (\(.+?\));", MAIN_C)
 assert LATENCY_FG_EXPR_M is not None, "Could not find LATENCY FG expression in classic/source/main.c"
-LATENCY_FG_EXPR = LATENCY_FG_EXPR_M.group(1)
+LATENCY_FG_EXPR = LATENCY_FG_EXPR_M.group(1) + ' ? "on" : "off"'
 REG_BUF_LOOP = extract_between(
     REG_HOOK_SRC,
     "for (int i = 0; addresses && i < bufferNum && startIndex + i < 16; i++) {",
