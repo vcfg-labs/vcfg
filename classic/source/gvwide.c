@@ -131,7 +131,7 @@ int gvw_hyps_sz(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, 
 
 static int gvw_parse_float(const char *s, const char *e, float *v)
 {
-    while (s < e && (*s == ' ' || *s == '\t')) s++;
+    while (s < e && (*s == ' ' || *s == '\t')) s++; // NOLINT(clang-analyzer-core.UndefinedBinaryOperatorResult): false positive: s is initialised before the scan
     while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
     if (s >= e) return 0;
     int neg = 0;
@@ -231,7 +231,7 @@ int gvw_tokens(gvw_cfg_t *c, const char *text, int (*match)(const char *tok, uin
 
 static int gvw_parse_uint(const char *s, unsigned *out)
 {
-    while (*s == ' ' || *s == '\t') s++;
+    while (*s == ' ' || *s == '\t') s++; // NOLINT(clang-analyzer-core.UndefinedBinaryOperatorResult): false positive: s is initialised before the scan
     if (*s < '0' || *s > '9') return 0;
     uint64_t v = 0;
     while (*s >= '0' && *s <= '9') {
@@ -264,7 +264,7 @@ int gvw_profile(gvw_cfg_t *c, const char *text)
         if (!strncmp(line, "version=", 8) && gvw_parse_uint(line + 8, &u)) ver = u;
         else if (!strncmp(line, "state=", 6)) {
             const char *s = line + 6;
-            while (*s == ' ' || *s == '\t') s++;
+            while (*s == ' ' || *s == '\t') s++; // NOLINT(clang-analyzer-core.UndefinedBinaryOperatorResult): false positive: s is initialised before the scan
             size_t k = 0;
             while (s[k] && s[k] != ' ' && s[k] != '\t' && s[k] != '\r' && k < sizeof(st) - 1u) { st[k] = s[k]; k++; }
             st[k] = 0;

@@ -70,8 +70,10 @@ def test_native_early_boot_guards() -> None:
 
     cusa_fn = extract_between(main_c, "static int is_strict_cusa_id(", "static void init_title_id(")
     guards_fn = extract_between(main_c, "static int vcfg_va_readable(", LOAD_SIG)
-    ini_kv_fn = extract_between(main_c, "static int ini_parse_kv_int(", "static int parse_ini_file_ex(")
-    pini_kv_fn = extract_between(pmain_c, "static int ini_parse_kv_int(", "static void init_title_id(")
+    kv_h = (ROOT / "classic" / "source" / "ini_kv.h").read_text(encoding="utf-8")
+    pkv_h = (ROOT / "plugin" / "source" / "ini_kv.h").read_text(encoding="utf-8")
+    ini_kv_fn = kv_h[kv_h.index("static int ini_parse_kv_int("):]
+    pini_kv_fn = pkv_h[pkv_h.index("static int ini_parse_kv_int("):]
     gv_kv_fn = extract_between(gv_c, "static int gv_parse_kv_uint(", "static int gv_ini_check(")
     assert ini_kv_fn == pini_kv_fn, "ini_parse_kv_int must stay identical between classic and plugin"
     gvw_body = "\n".join(l for l in gvw_c.splitlines() if not l.strip().startswith("int sscanf("))

@@ -31,6 +31,7 @@ LLVM = pathlib.Path(cfg["llvm_bin"])
 SRC = ROOT / "classic" / "source"
 OUT = ROOT / "build" / "tests" / "protry"
 MAIN_C = (SRC / "main.c").read_text(encoding="utf-8")
+KV_H = (SRC / "ini_kv.h").read_text(encoding="utf-8") + "\n"   # ini_parse_kv_int lives here, shared with the fuzz harness
 CANVAS_H = (SRC / "canvas_live.h").read_text(encoding="utf-8")
 HOOKS_H = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
 LMAIN = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
@@ -332,7 +333,7 @@ print(outC.strip())
 # ---------------------------------------------------------------------------------------------------------------- D
 core = LMAIN[LMAIN.index("/* pro try core */"):LMAIN.index("/* end pro try core */")]
 ini_int = func(LMAIN, "static int ini_int(const char *text, const char *key, int def)") + "\n}\n"
-kv = func(MAIN_C, "static int ini_parse_kv_int(") + "\n}\n"
+kv = func(KV_H, "static int ini_parse_kv_int(") + "\n}\n"
 check('strcmp(key, "pro_try") == 0) c->pro_try = (val != 0);' in MAIN_C, "D: the plugin reads the key pro_try")
 check('#define CFGDIR "/data/bb_probe"' in LMAIN and '#define LOG_DIR "/data/bb_probe"' in MAIN_C, "D: same folder")
 check('LOG_DIR "/pro_try-%s.strike"' in MAIN_C and '"%s/pro_try-%s.strike"' in core, "D: the launcher deletes the plugin's strike file")
