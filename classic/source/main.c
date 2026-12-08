@@ -5138,6 +5138,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->pcopy_on = g_pcopy_on;
     s->mid_lru = (c->below30 || c->preset == 1) && !(g_pcopy_on && g_pcopy_k >= 2) && g_nmid >= 2 && (uint32_t)g_nmid <= MID_LRU_MAX;
     s->fast_pace = g_fast_pace;
+    s->canvas_mode = g_canvas_mode;
     // The 2nd generated-frame buffer of the CUSA18723 family comes from shave14, decided at start from the preset and
     // below30 then in effect (s14_decide: no LOG_DIR/shave14_<TITLE> file, not Fast and below30 = 0 -> not even a
     // candidate).
@@ -5803,6 +5804,10 @@ static void *mon_thread(void *arg)
             uint32_t cur_out = (uint32_t)(out_fps * 10.0 + 0.5);
             uint32_t sm_out = prev_out ? (prev_out * 2u + cur_out * 2u) / 4u : cur_out;
             __atomic_store_n(&g_osd_out_fps_x10, sm_out, __ATOMIC_RELEASE);
+            if (g_canvas_mode) {
+                uint32_t cv_us = __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED);
+                if (cv_us) __atomic_store_n(&g_last_gpu_ms_x100, (cv_us + 5u) / 10u, __ATOMIC_RELEASE);
+            }
             osd_t = vs.processTime;
             osd_fcnt = fs.count;
         }
