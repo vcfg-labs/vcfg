@@ -108,6 +108,8 @@ static const Supported k_sup[] = {
     { "CUSA01004", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA19035", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // unsupported: crashes in the hook trampoline even in safe state 2
     { "CUSA20133", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
+    { "CUSA18097", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: DM pool full at plugin load, no display buffer fits
+    { "CUSA12771", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: DM pool full at plugin load, no display buffer fits
 };
 #define NSUP (int)(sizeof(k_sup) / sizeof(k_sup[0]))
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
