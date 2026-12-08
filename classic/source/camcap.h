@@ -494,8 +494,9 @@ static int camcap_cheap(uint32_t seq)
         CQ.misses++; return 0;
     }
     uint32_t w[16], wb[16];
-    memcpy(w, (const void *)(uintptr_t)a, 64u);
-    memcpy(wb, (const void *)(uintptr_t)b, 64u);
+    if (!vcfg_probe_copy(w, (const void *)(uintptr_t)a, 64u) || !vcfg_probe_copy(wb, (const void *)(uintptr_t)b, 64u)) {
+        CQ.misses++; return 0;
+    }
     int a_new = !CQ.seen[ia] || memcmp(w, CQ.seenw[ia], 64u) != 0, b_new = !CQ.seen[ib] || memcmp(wb, CQ.seenw[ib], 64u) != 0;
     memcpy(CQ.seenw[ia], w, 64u); memcpy(CQ.seenw[ib], wb, 64u); CQ.seen[ia] = CQ.seen[ib] = 1;
     int pr = cam_half_proof(gap, CQ.vchain > 0u, a_new, b_new, !memcmp(wb, CF.last_words, 64u), !memcmp(w, wb, 64u));
@@ -581,7 +582,7 @@ static int camcap_capture(uint32_t seq, cam_vp_t *prev_out, int *prev_ok, int al
     if (CQ.va[0] && CQ.va[1] && !(CF.last_layout & CAM_LAYOUT_SPLIT))   // what each half holds now (the next proof's base)
         for (int k = 0; k < 2; k++) {
             uint64_t ak = CQ.va[k] + (uint64_t)CF.last_od * 4ull;
-            if (mem_ok((uintptr_t)ak, 64u, CF_CPU_NEED)) { memcpy(CQ.seenw[k], (const void *)(uintptr_t)ak, 64u); CQ.seen[k] = 1; }
+            if (mem_ok((uintptr_t)ak, 64u, CF_CPU_NEED) && vcfg_probe_copy(CQ.seenw[k], (const void *)(uintptr_t)ak, 64u)) CQ.seen[k] = 1;
         }
     CQ.walks++; CQ.since_walk = 0;
     memcpy(CQ.prev2, okb, 64u); CQ.have_prev2 = 1;

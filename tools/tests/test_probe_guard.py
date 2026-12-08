@@ -136,6 +136,25 @@ class TestProbeGuard(unittest.TestCase):
         self.assertIn("g_pst8 = 2;", ps)
         self.assertIn("void prof_stop(const char *why);", rd("profile.h"))
 
+    def test_game_reads_census(self) -> None:
+        """No raw memcpy from a game va at the fixed sites (probe-copy only)."""
+        raw = re.compile(r"memcpy\([^;]*\(const (?:void|uint32_t) \*\)\(uintptr_t\)")
+        g = rd("gv.c")
+        for head in ("static void late_submit(", "static void late_flip("):
+            b = body(g, head)
+            self.assertIn("vcfg_probe_copy(", b)
+            self.assertNotIn("memcpy(", b)
+        cf = rd("camfollow.h")
+        for name, txt in (("camfollow.h", cf), ("gvcam.h", rd("gvcam.h")), ("camcap.h", rd("camcap.h")), ("camraw.h", rd("camraw.h"))):
+            self.assertIsNone(raw.search(txt), name)
+            self.assertIn("vcfg_probe_copy(", txt, name)
+        self.assertIn("static uint32_t s_cf_alt[1024];", cf)
+        self.assertIn("cam_refind_at(aw, andw", cf)
+        self.assertIn("const uint32_t *aw = s_cf_alt;", cf)
+        gc = rd("gvcam.h")
+        self.assertIn("cam_detect_vp(s_gc_alt, ab / 4u", gc)
+        self.assertIn("memcpy(dst, s_gc_alt, ab);", gc)
+
 
 if __name__ == "__main__":
     unittest.main()
