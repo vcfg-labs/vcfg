@@ -4646,6 +4646,11 @@ static void safe_try_activate(uint32_t handle)
             ladder_memo_classic_step4("NO DISPLAY MEM");
             return;
         }
+        // One explained line for the launcher and triage: the smallest start (1 buffer + 4 MB headroom) did not fit.
+        STAGE("NO MBUF: not enough display memory for FG on this title: need=0x%zx largest free 2M=0x%zx 64K=0x%zx "
+              "surface=0x%zx %ux%u",
+              ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + 0x400000u, dm_avail(0x200000), dm_avail(0x10000), one,
+              g_bw, g_bh);
         safe_refuse("NO DISPLAY MEM");
         return;
     }

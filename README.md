@@ -19,7 +19,7 @@ See [compatibility and known issues](docs/COMPATIBILITY.md) before enabling FG f
 
 Install **VCFG_v2.36.pkg** from [the release](https://github.com/Melnikoff07/vcfg/releases/tag/v2.36).
 Existing `config-<TITLE>.ini` settings remain valid; per-title `adapt-*` data resets on first run.
-Keep only one VCFG plugin active. Disable VCFG for **CUSA10237** and **CUSA19035**, which are currently unsupported (the launcher keeps them off).
+Keep only one VCFG plugin active. Disable VCFG for **CUSA10237**, **CUSA19035**, **CUSA20133** and **CUSA15090**, which are currently unsupported (the launcher keeps them off; CUSA20133 and CUSA15090 do not have enough display memory for frame generation).
 See the release notes for the full change list and limitations.
 
 Русское описание: [README_RU.md](README_RU.md).

@@ -78,7 +78,7 @@ static const Supported k_sup[] = {
     { "CUSA08344", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA10454", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA11100", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
-    { "CUSA15090", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
+    { "CUSA15090", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
     { "CUSA18723", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA36375", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA06548", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
@@ -107,6 +107,7 @@ static const Supported k_sup[] = {
     { "CUSA02962", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA01004", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA19035", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // unsupported: crashes in the hook trampoline even in safe state 2
+    { "CUSA20133", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
 };
 #define NSUP (int)(sizeof(k_sup) / sizeof(k_sup[0]))
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
@@ -603,7 +604,9 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
         snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to start %s again.", id);
         snprintf(d->step3, sizeof(d->step3), "3. A problem? Send the logs (06 BETA).");
         is = 1;
-    } else if (TAG("scan_only") && strstr(line, "LOWMEM")) {
+    } else if ((TAG("scan_only") && strstr(line, "LOWMEM")) ||
+               (TAG("classic_refused") && (strstr(line, "DISPLAY MEM") || strstr(line, "NO MBUF")))) {
+        // classic_refused on display memory (NO MBUF): classic already ran from plugin_load, so no retry is offered
         // the plugin says in this very line whether a second start will try again (classic/source/main.c ladder:
         // "...; the player is told a restart retries FG" - the memo is on the disk and the reserve is allowed)
         // (the first wording, "is told to restart the game", was written by test builds of 2026-11-18 only)
