@@ -569,18 +569,18 @@ int main(void)
     CHECK(opt_fg(&st).st == OPT_ACTIVE);
     /* Game vectors act in canvas mode too (the canvas engine reads them): off -> OFF, on -> ACTIVE, never "canvas mode" */
     CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_OFF);
-    st.game_vectors = 1; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_ACTIVE); st.game_vectors = 0;
+    st.game_vectors = 1; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_INERT); st.game_vectors = 0;
     {   /* canvas menu hides the five 2.36-only rows; canvas == 0 is exactly opt_menu_rows() */
         int a[OPT_ROW_N], b[OPT_ROW_N];
         int na = opt_menu_rows_cv(1, 0, 30, 1, a), nb = opt_menu_rows_cv(1, 0, 30, 0, b);
         CHECK(nb == opt_menu_rows(1, 0, 30, a + 0) && nb == OPT_ROW_N);
         na = opt_menu_rows_cv(1, 0, 30, 1, a);
-        CHECK(na == OPT_ROW_N - 5);
+        CHECK(na == OPT_ROW_N - 6);
         CHECK(opt_menu_index_of(a, na, OPT_ROW_FG) == 0 && opt_menu_index_of(a, na, OPT_ROW_COUNTER) == 1);
         CHECK(opt_menu_index_of(a, na, OPT_ROW_MODE) < 0 && opt_menu_index_of(a, na, OPT_ROW_SHARP) < 0 &&
               opt_menu_index_of(a, na, OPT_ROW_AA) < 0 && opt_menu_index_of(a, na, OPT_ROW_B30) < 0 &&
               opt_menu_index_of(a, na, OPT_ROW_SHQ) < 0);
-        CHECK(opt_menu_index_of(a, na, OPT_ROW_GV) >= 0 && opt_menu_index_of(a, na, OPT_ROW_HUD) >= 0 &&
+        CHECK(opt_menu_index_of(a, na, OPT_ROW_GV) < 0 && opt_menu_index_of(a, na, OPT_ROW_HUD) >= 0 &&
               opt_menu_index_of(a, na, OPT_ROW_LOCK) >= 0 && opt_menu_index_of(a, na, OPT_ROW_OPACITY) >= 0);
     }
     int inert_rows[5] = { OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_B30, OPT_ROW_SHQ };

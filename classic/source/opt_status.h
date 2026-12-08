@@ -39,13 +39,13 @@ static inline int opt_menu_rows(int framegen, int preset, int fps_lock, int *ids
     for (int r = 0; r < OPT_ROW_N; r++) if (opt_row_visible(r, framegen, preset, fps_lock)) ids[n++] = r;
     return n;
 }
-// Canvas engine: the rows only the 2.36 engine reads (Mode, Sharpness, Anti-aliasing, Below 30 FPS, Low latency) are
+// Canvas engine: the rows only the 2.36 engine reads (Mode, Sharpness, Anti-aliasing, Game vectors, Below 30 FPS, Low latency) are
 // hidden instead of being shown as dead switches; canvas == 0 gives exactly opt_menu_rows().
 static inline int opt_menu_rows_cv(int framegen, int preset, int fps_lock, int canvas, int *ids)
 {
     int n = 0;
     for (int r = 0; r < OPT_ROW_N; r++) {
-        if (canvas && (r == OPT_ROW_MODE || r == OPT_ROW_SHARP || r == OPT_ROW_AA || r == OPT_ROW_B30 || r == OPT_ROW_SHQ)) continue;
+        if (canvas && (r == OPT_ROW_MODE || r == OPT_ROW_SHARP || r == OPT_ROW_AA || r == OPT_ROW_GV || r == OPT_ROW_B30 || r == OPT_ROW_SHQ)) continue;
         if (opt_row_visible(r, framegen, preset, fps_lock)) ids[n++] = r;
     }
     return n;
@@ -193,7 +193,9 @@ static inline OptStat opt_gv(const OptState *s)
     if (!s->game_vectors) return opt_stat(OPT_OFF, "");
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
     if (s->detected_60fps) return opt_stat(OPT_INERT, "60 fps game");
-    if (s->canvas_mode) return opt_stat(OPT_ACTIVE, "");   // the canvas engine reads the game's vectors too: the switch acts
+    // The canvas engine searches and uses the game's vectors by itself, whatever this switch says (field logs of
+    // 2026-12-08: game_vectors=0 and "game vectors used 90 frames"): the row is hidden there (opt_menu_rows_cv).
+    if (s->canvas_mode) return opt_stat(OPT_INERT, "canvas mode");
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
     return s->gv_active ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_READY, "calibrating");
