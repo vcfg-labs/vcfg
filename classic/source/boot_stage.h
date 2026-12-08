@@ -27,6 +27,15 @@ static int boot_rotate_prev(const char *src, const char *dst)
 }
 
 static void boot_stage(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// The frame number stamped on every line: a title that presents through the video-out submit path never moves
+// g_flips (CUSA01113: every line said f:0), and the launcher reads "no line above f:0" as "the game did not reach
+// its first frame" and offers a rollback after an update. The larger of the two counters is the frame the game is at.
+static inline uint32_t boot_stage_flips(void)
+{
+    uint32_t a = g_flips, b = g_vo_submit_flips;
+    return a > b ? a : b;
+}
+
 static void boot_stage(const char *fmt, ...)
 {
     if (g_boot_lines >= BOOT_STAGE_MAX || strncmp(g_title_id, "CUSA", 4)) return;
@@ -45,7 +54,7 @@ static void boot_stage(const char *fmt, ...)
     }
     static char line[340], path[64], prev[64];
     int n = snprintf(line, sizeof(line), "%5llu.%03llu [t:%d f:%u] %s\n", (unsigned long long)(us / 1000000ull),
-                     (unsigned long long)(us / 1000ull % 1000ull), tid, g_flips, buf);
+                     (unsigned long long)(us / 1000ull % 1000ull), tid, boot_stage_flips(), buf);
     if (n <= 0) {
         if (got_lock) __atomic_store_n(&g_boot_lock, 0u, __ATOMIC_RELEASE);
         return;
