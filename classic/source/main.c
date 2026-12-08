@@ -4954,13 +4954,14 @@ static int32_t g_cc_clk_rc = 0;                             // last refusal of a
 #define CC_CLK_PROF    2    // FreeBSD CLOCK_PROF: user + system time of the process
 
 // CPU time of the calling thread or of the whole game process (us), through sceKernelClockGettime (declared without a
-// prototype in the toolchain header). 0, with the error code kept in g_cc_clk_rc, when the clock is refused.
+// prototype in the toolchain header, so it cannot be redeclared; the cast goes through void * to keep clang 19+
+// -Wcast-function-type-mismatch quiet). 0, with the error code kept in g_cc_clk_rc, when the clock is refused.
 static uint64_t cc_cpu_us(int32_t clk)
 {
     if (!g_log) return 0u;
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
-    int32_t rc = ((int32_t (*)(int32_t, struct timespec *))sceKernelClockGettime)(clk, &ts);
+    int32_t rc = ((int32_t (*)(int32_t, struct timespec *))(void *)sceKernelClockGettime)(clk, &ts);
     if (rc) { g_cc_clk_rc = rc; return 0u; }
     return cc_ts_us((int64_t)ts.tv_sec, (int64_t)ts.tv_nsec);
 }
