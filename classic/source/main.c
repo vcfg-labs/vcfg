@@ -333,8 +333,59 @@ static void log_open(void)
 }
 
 #define VCFG_ENGINE "classic"
+#define VCFG_TRACE_IO 1   // the trace file is written by io_thread (vcfg_trace_io_tick) once it runs
 #include "vcfg_trace.h"
 #include "cpu_cost.h"
+#include "rawsub_stat.h"
+
+// Freeze diagnostics: time inside the raw submit calls and in our own hook body (rawsub_stat.h). Ticks of the process
+// time counter; the io thread logs one RAWSUB line per 10 s and, at once, any single sample of 500 ms or more.
+static rawsub_t g_rs_gnm, g_rs_vo, g_rs_own;
+static volatile uint64_t g_raw_enter_t = 0;    // entry tick while a raw submit call runs, else 0
+static volatile uint64_t g_hook_enter_t = 0;   // entry tick while our flip hook body runs, else 0
+static volatile uint64_t g_raw_acc_t = 0;      // ticks spent in raw calls (hook total minus this = own time)
+static volatile uint32_t g_rs_slow_us = 0, g_rs_slow_kind = 0;   // latched slow sample (1 gnm, 2 vo, 3 own)
+static uint64_t rs_freq(void)
+{
+    if (!g_freq) g_freq = sceKernelGetProcessTimeCounterFrequency();
+    return g_freq;
+}
+static void rs_note(rawsub_t *r, uint32_t kind, uint64_t dt)
+{
+    uint32_t us = rawsub_note(r, dt, rs_freq());
+    if (us >= RS_SLOW_US) { __atomic_store_n(&g_rs_slow_kind, kind, __ATOMIC_RELAXED); __atomic_store_n(&g_rs_slow_us, us, __ATOMIC_RELAXED); }
+}
+static void rs_raw_end(rawsub_t *r, uint32_t kind, uint64_t t0)
+{
+    uint64_t dt = sceKernelGetProcessTimeCounter() - t0;
+    g_raw_enter_t = 0;
+    __atomic_fetch_add(&g_raw_acc_t, dt, __ATOMIC_RELAXED);
+    rs_note(r, kind, dt);
+}
+// Own hook time: declared first in a hook; the cleanup runs on every return. Hook total minus the raw calls inside it.
+typedef struct { uint64_t t0, acc0; int on; } rs_hook_t;
+static rs_hook_t rs_hook_begin(int on)
+{
+    rs_hook_t h = { 0u, 0u, on };
+    if (on) { h.t0 = sceKernelGetProcessTimeCounter(); h.acc0 = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED); g_hook_enter_t = h.t0; }
+    return h;
+}
+static void rs_hook_end(rs_hook_t *h)
+{
+    if (!h->on) return;
+    g_hook_enter_t = 0;
+    uint64_t tot = sceKernelGetProcessTimeCounter() - h->t0, raw = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED) - h->acc0;
+    rs_note(&g_rs_own, 3u, tot > raw ? tot - raw : 0u);
+}
+#define RS_HOOK_SCOPE(on) rs_hook_t rs_h __attribute__((cleanup(rs_hook_end))) = rs_hook_begin(on)
+static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
+{
+    uint64_t t0 = sceKernelGetProcessTimeCounter();
+    g_raw_enter_t = t0;
+    int32_t r = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+    rs_raw_end(&g_rs_vo, 2u, t0);
+    return r;
+}
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
@@ -532,6 +583,7 @@ static volatile int g_is_neo = -1;
 static volatile int g_pro_cv_try = 0;      // PROPATH: this Pro start runs the canvas try (FG PATH AUTO / NEW, fgpath.h fgp_pro_start)
 static volatile int g_pro_cls = 0;         // PROPATH: a Pro start on classic 2.36 with the classic strike + watchdog
 static int g_pro_cls_off = 0;              // PROPATH: ... whose classic strike is on the disk: FG off, native
+static int g_ladder_cv_denied = 0;         // canvas denied for the title (cv_denied_title): the frame-120 ladder reason
 static const char *g_pro_cls_why = 0;      // PROPATH: why this Pro start is classic (the ladder line, the notice)
 static const char *volatile g_pro_strike_kind = "pro_try";   // PROPATH: strike file of this start: pro_try (canvas) / pro_cls (classic)
 static int g_pro_cv_src = 0;               // where it came from: 0 off, 1 config-<CUSA>.ini / config.ini, 2 /data/bb_probe/pro_try
@@ -3920,7 +3972,7 @@ static int og2_copy(void *dst, const void *src, size_t n);   // CPU copy when bo
 
 static int32_t og2_flip(int32_t handle, int idx, int64_t arg)
 {
-    return HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, idx, 1u /*VSYNC*/, arg);
+    return vo_submit_flip_raw(handle, idx, 1u /*VSYNC*/, arg);
 }
 
 // Waits up to max_ms for a flip past count0 with nothing pending and idx on screen (any buffer for the blank, -1).
@@ -4912,7 +4964,7 @@ static void cc_read_cuts(void)
     g_cc_monev = cc_file("monev");
     g_cc_iolazy = cc_file("iolazy");
     g_cc_nospin = cc_file("nospin");
-    g_tr_lite = cc_file("tracelite");
+    // tracelite: lite is the trace default now (vcfg_trace.h); the old opt-in file changes nothing.
     g_cc_quiet = cc_file("quietlog");
     lg("cpu cuts: monev=%d iolazy=%d nospin=%d tracelite=%d quietlog=%d (files " LOG_DIR "/<cut>_%s)\n",
        g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, g_title_id);
@@ -5551,6 +5603,32 @@ static void busy_memo_write(void)
     vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, GBM_WHY);
 }
 
+// Stall detector, one step per 2 s window (monitor thread, or the io thread when the monitor is off).
+static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, const char *src)
+{
+    uint32_t win = 0;
+    int ev = stall_tick(s, cur_flips, &win);
+    if (ev == STALL_SNAP) {
+        size_t dm2m = dm_avail(0x200000), dm4k = dm_avail(0x4000);
+        uint32_t rw = __atomic_load_n(&g_api_ring_w, __ATOMIC_ACQUIRE);
+        const char *where = __atomic_load_n(&g_raw_enter_t, __ATOMIC_RELAXED) ? "raw_submit"
+                          : (__atomic_load_n(&g_hook_enter_t, __ATOMIC_RELAXED) ? "hook_body" : "game");
+        char sb[24] = "";
+        if (strcmp(src, "mon") != 0) snprintf(sb, sizeof(sb), " src=%s", src);
+        lg("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d | dm_free_2m=0x%zx dm_free_4k=0x%zx | allocs=%u(fail=%u) maps=%u rel=%u batch=%u | last_api='%s' | where=%s%s\n",
+           win * 2u, g_flips, g_vo_submit_flips, fs->currentBuffer, fs->flipPendingNum, fs->gcQueueNum,
+           dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
+           rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none", where, sb);
+        STAGE("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d dm_free_2m=0x%zx dm_free_4k=0x%zx allocs=%u(fail=%u) maps=%u rel=%u batch=%u last_api='%s' where=%s%s",
+              win * 2u, g_flips, g_vo_submit_flips, fs->currentBuffer, fs->flipPendingNum, fs->gcQueueNum,
+              dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
+              rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none", where, sb);
+    } else if (ev == STALL_RECOVERED) {
+        lg("STALL RECOVERED after %us (flips=%u)\n", win * 2u, cur_flips);
+        STAGE("STALL RECOVERED after %us (flips=%u)", win * 2u, cur_flips);
+    }
+}
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -5564,6 +5642,7 @@ static void *io_thread(void *arg)
         busy = 0;
         if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
         if (g_lgq_r != g_lgq_w) { lg_drain(); busy = 1; }
+        vcfg_trace_io_tick();   // the flight recorder file: written on this thread only (vcfg_trace.h)
         if (g_log) {   // FTRACE: 15 records per line, each at least 6 real frames old (the monitor has completed it)
             uint32_t w = __atomic_load_n(&g_ft_w, __ATOMIC_ACQUIRE);
             if (w - g_ft_r > FT_N - 8u) { g_ft_r = w - (FT_N - 8u); g_ft_prev_h = 0; }   // fell behind: skip, restart dh
@@ -5761,6 +5840,33 @@ static void *io_thread(void *arg)
             }
             lg("dump written: dump_prev/cur/mid.rgba (960x1080 RGBA8, left half of the screen) + dump_field.bin at frame %u\n", (unsigned)g_dump_frame);
             g_dump_frame = 0xFFFFFFFFu;
+        }
+        {   // freeze diagnostics: RAWSUB window (10 s), RAWSUB SLOW at once, scan-only stall detector (2 s)
+            static uint64_t rs_t = 0, st_t = 0;
+            static stall_t st_io;
+            if (!rs_t) rs_t = st_t = io_now;
+            uint32_t sl = __atomic_exchange_n(&g_rs_slow_us, 0u, __ATOMIC_RELAXED);
+            if (sl) {
+                uint32_t k = __atomic_load_n(&g_rs_slow_kind, __ATOMIC_RELAXED);
+                lg("RAWSUB SLOW %s %.1f ms (flips=%u vo=%u)\n", k == 1u ? "gnm" : (k == 2u ? "vo" : "own"), sl / 1000.0, g_flips, g_vo_submit_flips);
+            }
+            if (io_now - rs_t >= 10000000ull) {
+                rs_t = io_now;
+                rawsub_t a, b, c;
+                rawsub_take(&g_rs_gnm, &a); rawsub_take(&g_rs_vo, &b); rawsub_take(&g_rs_own, &c);
+                if (a.n || b.n || c.n)
+                    lg("RAWSUB 10s gnm n=%u hist[%u,%u,%u,%u,%u,%u,%u,%u] max=%.1f ms | vo n=%u hist[%u,%u,%u,%u,%u,%u,%u,%u] max=%.1f ms | own max=%.1f ms\n",
+                       a.n, a.hist[0], a.hist[1], a.hist[2], a.hist[3], a.hist[4], a.hist[5], a.hist[6], a.hist[7], a.max_t / 1000.0,
+                       b.n, b.hist[0], b.hist[1], b.hist[2], b.hist[3], b.hist[4], b.hist[5], b.hist[6], b.hist[7], b.max_t / 1000.0,
+                       c.max_t / 1000.0);
+            }
+            if (!g_mon_on && io_now - st_t >= 2000000ull) {   // scan-only: no monitor thread, so the detector runs here
+                st_t = io_now;
+                VoFlipStatus fs2;
+                memset(&fs2, 0, sizeof(fs2));
+                if (g_handle >= 0 && read_flip_status(g_handle, &fs2) != 0) memset(&fs2, 0, sizeof(fs2));
+                stall_step(&st_io, g_flips + g_vo_submit_flips, &fs2, "io");
+            }
         }
         __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
         // updnotice.h: at most one manifest GET per 24 h, after 3 min of play, this thread only. Outside g_io_gate:
@@ -6025,30 +6131,8 @@ static void *mon_thread(void *arg)
                 lp_window_reset(&g_lp);
             }
             {
-                static uint32_t stall_last_flips = 0, stall_win_cnt = 0;
-                uint32_t cur_flips = g_flips + g_vo_submit_flips;
-                if (cur_flips > 0 && cur_flips == stall_last_flips) {
-                    stall_win_cnt++;
-                    if (stall_win_cnt == 2 || stall_win_cnt == 5) {
-                        size_t dm2m = dm_avail(0x200000), dm4k = dm_avail(0x4000);
-                        uint32_t rw = __atomic_load_n(&g_api_ring_w, __ATOMIC_ACQUIRE);
-                        lg("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d | dm_free_2m=0x%zx dm_free_4k=0x%zx | allocs=%u(fail=%u) maps=%u rel=%u batch=%u | last_api='%s'\n",
-                           stall_win_cnt * 2u, g_flips, g_vo_submit_flips, fs.currentBuffer, fs.flipPendingNum, fs.gcQueueNum,
-                           dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
-                           rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none");
-                        STAGE("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d dm_free_2m=0x%zx dm_free_4k=0x%zx allocs=%u(fail=%u) maps=%u rel=%u batch=%u last_api='%s'",
-                              stall_win_cnt * 2u, g_flips, g_vo_submit_flips, fs.currentBuffer, fs.flipPendingNum, fs.gcQueueNum,
-                              dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
-                              rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none");
-                    }
-                } else {
-                    if (stall_win_cnt >= 2) {
-                        lg("STALL RECOVERED after %us (flips=%u)\n", stall_win_cnt * 2u, cur_flips);
-                        STAGE("STALL RECOVERED after %us (flips=%u)", stall_win_cnt * 2u, cur_flips);
-                    }
-                    stall_win_cnt = 0;
-                    stall_last_flips = cur_flips;
-                }
+                static stall_t stall_mon;
+                stall_step(&stall_mon, g_flips + g_vo_submit_flips, &fs, "mon");
             }
             pend_max = gcq_max = 0;
             g_mon_missed = g_pace_timeouts = g_pace_resync = g_pace_fix = g_mon_gaps = 0;
@@ -7279,7 +7363,8 @@ static void ladder_finish_frame120(uint32_t handle)
 #endif
             if (g_is_neo > 0 && g_pro_cls_why) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (PS4 Pro: %s)", g_pro_cls_why);
             else if (g_fgp == FGP_CLASSIC) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)");
-            else snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (cv_classic_title%s)",
+            else snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (%s%s)",
+                     g_ladder_cv_denied ? "canvas denied for title" : (cv_classic_title() ? "cv_classic_title" : "AUTO classic"),
                      strike ? ", .nopool" : ", no pool");
             if (g_is_neo > 0 && g_pro_auto && g_pro_cls) vn_event_full(VN_PRO, PRO_N_CLS_AUTO, 0u, NULL);   // PROPATH: AUTO fell back to classic
             else vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
@@ -7628,8 +7713,8 @@ static void late60_note_good_fg_frame(void)
     }
 }
 
-static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
-                                       void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
+static int32_t gnm_sf_raw_call(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
+                               void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
     if (has_wl) {
         return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffersForWorkload,
@@ -7641,8 +7726,19 @@ static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t c
                          count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
 }
 
+static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
+                                       void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
+{
+    uint64_t t0 = sceKernelGetProcessTimeCounter();
+    g_raw_enter_t = t0;
+    int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
+    rs_raw_end(&g_rs_gnm, 1u, t0);
+    return r;
+}
+
 static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
+    RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
     uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
     if (index < 16u) __atomic_store_n(&g_sub_t[index], t_hook_in, __ATOMIC_RELEASE);
@@ -8573,6 +8669,7 @@ static int32_t vout_submit_dcb(uint32_t *mine, uint32_t n_dwords)
 // Full FrameGen + OSD/RCAS pipeline for games that separate sceGnmSubmitCommandBuffers and sceVideoOutSubmitFlip.
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
+    RS_HOOK_SCOPE(!vcfg_in_submit_get());   // nested in a gnm hook: counted there
     if (g_vt_hooked && !vcfg_in_submit_get()) {
         if (g_vo_submit_flips + 1u >= VT_START_FLIP && !g_vt_dumped) g_vt_on = 1;
         vt_rec(VT_FLIP, (uint32_t)index, mode, (uint32_t)arg, (uint32_t)handle, NULL, 0);
@@ -8582,7 +8679,11 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                            (t_hook_in - g_last_submit_enter_t) < 250000ull);
     // If called from inside sceGnmSubmitAndFlipCommandBuffers (or while SubmitAndFlip is actively used), pass through.
     if (vcfg_in_submit_get() || gnm_flip_active || index < 0) {
-        int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+        // Nested in a gnm hook: that hook already times the whole raw call (g_raw_enter_t, g_raw_acc_t, gnm
+        // histogram), so call the entry directly instead of counting the same time twice.
+        int32_t vr = vcfg_in_submit_get()
+            ? HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg)
+            : vo_submit_flip_raw(handle, index, mode, arg);
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
@@ -8638,7 +8739,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             uint64_t vo_t_hib = sceKernelGetProcessTime();
             g_vo_last_submit_enter_t = vo_t_hib;
             lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
-            int32_t vr_hib = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+            int32_t vr_hib = vo_submit_flip_raw(handle, index, mode, arg);
             gv_note_flip_dt(t_hook_in);
             if (!gv_search_locked()) prof_flip();
             if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
@@ -8826,20 +8927,17 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (!second_flip) {
                     lat_fifo_push(flip_idx, arg, t_hook_in, vo_t_s1, pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull);
                 }
-                int32_t vr1 = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
-                                            handle, (int32_t)flip_idx, mode, arg);
+                int32_t vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);
                 uint64_t vo_t_s1e = sceKernelGetProcessTime();
                 if (third_flip) {
-                    HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
-                                  handle, (int32_t)mid2_flip_idx, mode, arg);
+                    vo_submit_flip_raw(handle, (int32_t)mid2_flip_idx, mode, arg);
                 }
                 if (second_flip) {
                     if (hold_mid_us > 0) sceKernelUsleep(hold_mid_us);
                     uint64_t vo_t_hold = sceKernelGetProcessTime();
                     uint64_t vo_pace_us = (pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull) + (vo_t_hold - vo_t_s1e);
                     lat_fifo_push(show_idx, arg, t_hook_in, vo_t_hold, vo_pace_us);
-                    int32_t vr2 = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
-                                                handle, (int32_t)show_idx, mode, arg);
+                    int32_t vr2 = vo_submit_flip_raw(handle, (int32_t)show_idx, mode, arg);
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) late60_note_good_fg_frame();
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && s_rc == 0 && vr1 == 0 && vr2 == 0) pro_cv_note_good_fg_frame();
@@ -8876,7 +8974,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t vo_t_fb = sceKernelGetProcessTime();
     g_vo_last_submit_enter_t = vo_t_fb;
     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_fb, 0ull);
-    int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+    int32_t vr = vo_submit_flip_raw(handle, index, mode, arg);
     gv_note_flip_dt(t_hook_in);
     if (!gv_search_locked()) prof_flip();
     if (gv_scan_only_on()) gv_scan_only_flip();
@@ -10401,6 +10499,7 @@ static void padhook_install(void)
            ok_s ? "" : " scePadReadState (", ok_s ? "" : ws, ok_s ? "" : ")", ok_r ? "" : " scePadRead (", ok_r ? "" : wr,
            ok_r ? "" : ")", hs, hr, hse, hre);
 }
+#include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
 #endif
 
 typedef int32_t (*pad_state_fn)(int32_t, void *);
@@ -10902,6 +11001,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_fgp_why = fgp_why;
         // crashfix stopgap (debug_hooks.h cv_denied_title): AUTO never takes the canvas for a title on that list
         int cv_denied = fp == FGP_AUTO && m == 8 && !g_bench_enabled && cv_denied_title();
+        g_ladder_cv_denied = cv_denied;
         if (cv_denied) STAGE("canvas denied for title %s (known GPU fault): AUTO starts classic 2.36", g_title_id);
         int fp_np = fp;   // PROPATH: the value the netpool / canvas helpers see (a Pro start on classic: CLASSIC)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
@@ -11249,6 +11349,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     STAGE("hooks installed");
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
+    voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
 #endif
     {
         int ff = file_flags();
@@ -11290,6 +11391,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     // the pad library must not keep a jump into a plugin that is going away
     if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
     if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
+    voev_remove();
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);

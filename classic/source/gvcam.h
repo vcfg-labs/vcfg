@@ -774,11 +774,11 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
                     if (z1 > cb_ndw) z1 = cb_ndw;
                     if (z1 > z0) memset(dst + z0 * 4u, 0, (size_t)(z1 - z0) * 4u);
                 }
-                memcpy(dst + (uint32_t)pd * 4u, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
+                if (!vcfg_probe_copy(dst + (uint32_t)pd * 4u, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u)) continue;
             }
-            memcpy(dst + od * 4u, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
+            if (!vcfg_probe_copy(dst + od * 4u, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u)) continue;
             if (has_w) {
-                memcpy(dst + (uint64_t)swd * 4u, (const void *)(uintptr_t)(va + (uint64_t)swd * 4ull), 64u);
+                if (!vcfg_probe_copy(dst + (uint64_t)swd * 4u, (const void *)(uintptr_t)(va + (uint64_t)swd * 4ull), 64u)) continue;
                 if ((uint32_t)swd + 16u > end_dw) end_dw = (uint32_t)swd + 16u;
             }
             GCAM.slot_cpu_bytes[bank][s][w] = end_dw * 4u;
@@ -788,7 +788,7 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
         } else {
             if (cpu_used + cb_b > GVCAM_CPU_MAX_BYTES) continue;
             if (!mem_ok((uintptr_t)va, (size_t)cb_b, PROT_CPU_READ | MEM_WB_ONION)) continue;
-            memcpy(dst, (const void *)(uintptr_t)va, cb_b);
+            if (!vcfg_probe_copy(dst, (const void *)(uintptr_t)va, cb_b)) continue;
             // CAMLIVE2: if draw #1 of this pass bound an empty or cam_rel per-shader CB, prefer a world VP in later draws
             uint32_t nalt = GCAM.slot_nalt[bank][s][w];
             if (nalt > 0u) {
@@ -802,10 +802,12 @@ static void gvcam_snap_cpu_slot(int bank, int s, const gvcam_plan_t *pl)
                     if (ava < 0x100000ull || ava >= (1ull << 47) || (ava & 3ull) || ab < 64u) continue;
                     if (cpu_used + ab > GVCAM_CPU_MAX_BYTES) continue;
                     if (!mem_ok((uintptr_t)ava, (size_t)ab, PROT_CPU_READ | MEM_WB_ONION)) continue;
-                    int nha = cam_detect_vp((const uint32_t *)(uintptr_t)ava, ab / 4u, vh, 8), qa = nha > 0 ? 1 : 0;
+                    static uint32_t s_gc_alt[1024];   // 4 KiB scratch (ab <= 4096); submit thread only
+                    if (!vcfg_probe_copy(s_gc_alt, (const void *)(uintptr_t)ava, ab)) continue;
+                    int nha = cam_detect_vp(s_gc_alt, ab / 4u, vh, 8), qa = nha > 0 ? 1 : 0;
                     for (int h = 0; h < nha; h++) if (!vh[h].cam_rel) qa = 2;
                     if (qa > best_q) {
-                        memcpy(dst, (const void *)(uintptr_t)ava, ab);
+                        memcpy(dst, s_gc_alt, ab);
                         GCAM.slot_va[bank][s][w] = ava;
                         GCAM.slot_bytes[bank][s][w] = ab;
                         cb_b = ab;

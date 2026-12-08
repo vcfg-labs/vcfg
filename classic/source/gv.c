@@ -290,7 +290,7 @@ static void late_submit(void *const dcb[], const uint32_t *dcbSz)
     uint32_t cmp = sz / 4u < GV_LATE_DW ? sz / 4u : GV_LATE_DW;
     if (((uintptr_t)dcb[0] & 3u) || !pm4_readable(dcb[0], (size_t)cmp * 4u, NULL)) return;
     g_late.p = (const uint32_t *)dcb[0]; g_late.ndw = sz / 4u; g_late.cmp = cmp;
-    memcpy(g_late.sub, dcb[0], (size_t)cmp * 4u);
+    if (!vcfg_probe_copy(g_late.sub, dcb[0], (size_t)cmp * 4u)) return;   // game page gone between mem_ok and read: state stays 0
     g_late.t_sub = sceKernelGetProcessTime();
     g_late.t_flip = 0;
     g_late.state = 1;
@@ -299,7 +299,7 @@ static void late_flip(void)
 {
     if (g_late.state != 1) return;
     if (!pm4_readable(g_late.p, (size_t)g_late.cmp * 4u, NULL)) { g_late.state = 0; return; }
-    memcpy(g_late.flip, g_late.p, (size_t)g_late.cmp * 4u);
+    if (!vcfg_probe_copy(g_late.flip, g_late.p, (size_t)g_late.cmp * 4u)) { g_late.state = 0; return; }
     g_late.t_flip = sceKernelGetProcessTime();
     uint32_t ch = 0;
     for (uint32_t i = 0; i < g_late.cmp; i++) ch += g_late.sub[i] != g_late.flip[i];

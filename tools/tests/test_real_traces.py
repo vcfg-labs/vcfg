@@ -120,7 +120,10 @@ HOOKS_DECLS = "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n" + 
     "#define SHAVE_MAX ",
     "// ---- Lock-free API flight ring buffer",
 ).replace(  # GAME OOM crash flag: read only by the crash handler, which this harness does not build
-    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom")
+    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom",
+).replace(  # own data bounds: their user (vcfg_probe_set_self in debug_hooks_install) is not extracted
+    "static uintptr_t g_self_data_s = 0, g_self_data_e = 0;",
+    "static uintptr_t __attribute__((unused)) g_self_data_s = 0, __attribute__((unused)) g_self_data_e = 0;")
 HOOKS_VMAP = extract_between(
     HOOKS_H,
     "// ---- Tracked FlexibleMemory-backed virtual ranges ----",

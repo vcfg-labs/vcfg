@@ -110,7 +110,7 @@ class TestGameOom(unittest.TestCase):
         # field logs: the module list at plugin load holds only eboot.bin / libSceFios2 / libc, never our PRX
         inst = func_body(self.src, "static void debug_hooks_install(void)\n{")
         i_list, i_vq = inst.index("g_self_mod_s = g_crash_mods[i].base0;"), inst.index("sceKernelVirtualQuery((const void *)self, 0, &self_vq")
-        i_off, i_set = inst.index("caller-check disabled"), inst.index("vcfg_probe_set_self(g_self_mod_s, g_self_mod_e);")
+        i_off, i_set = inst.index("caller-check disabled"), inst.index("vcfg_probe_set_self(g_self_mod_s, g_self_mod_e, g_self_data_s, g_self_data_e);")
         self.assertLess(i_list, i_vq)
         self.assertLess(i_vq, i_off)
         self.assertLess(i_off, i_set)

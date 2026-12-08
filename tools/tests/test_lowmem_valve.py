@@ -69,7 +69,10 @@ HOOKS_DECLS = "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n" + 
     "#define SHAVE_MAX ",
     "// ---- Lock-free API flight ring buffer",
 ).replace(  # GAME OOM crash flag: read only by the crash handler, which this harness does not build
-    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom")
+    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom",
+).replace(  # own data bounds: their user (vcfg_probe_set_self in debug_hooks_install) is not extracted
+    "static uintptr_t g_self_data_s = 0, g_self_data_e = 0;",
+    "static uintptr_t __attribute__((unused)) g_self_data_s = 0, __attribute__((unused)) g_self_data_e = 0;")
 HOOKS_VMAP = extract_between(
     HOOKS_H,
     "// ---- Tracked FlexibleMemory-backed virtual ranges ----",
@@ -1783,6 +1786,9 @@ def main() -> None:
         + "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
         + "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"
         + "static int ss_on_refuse(const char *w) { (void)w; return 0; }\n"
+        # vo_submit_flip_raw (main.c, wraps the raw VideoOut call + RAWSUB timing from rawsub_stat.h): stubbed to the raw call
+        + "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);\n"
+        + "static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }\n"
         + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
         + "\n"
         + LIVE_TENBIT   # canvas_10bit gate (cv_dfmt_ok) used by safe_try_activate
