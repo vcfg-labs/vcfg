@@ -299,6 +299,12 @@ static int g_sim_map_dm_calls = 0;
 static int g_sim_map_flex_calls = 0;
 static int g_sim_last_flex_flags = 0;
 static uintptr_t g_sim_fake_va_cursor = 0x550000000000ULL;
+/* VideoOut keeps the pages of registered display buffers: a release of them returns 0 but frees nothing
+   until the buffers are unregistered (field: valve release with free_2mb unchanged). Opt-in per trace. */
+#define SIM_MAX_PINS 2
+static int g_sim_pin_display = 0;
+static int g_sim_npins = 0;
+static struct { long start, end; } g_sim_pins[SIM_MAX_PINS];
 
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out)
 {
@@ -337,6 +343,8 @@ static void sim_reset(size_t dm_total)
     g_sim_map_flex_calls = 0;
     g_sim_last_flex_flags = 0;
     g_sim_fake_va_cursor = 0x550000000000ULL;
+    g_sim_pin_display = 0;
+    g_sim_npins = 0;
 
     g_dm_hooks = 1;
     g_own_alloc = 0;
@@ -477,7 +485,7 @@ static int32_t raw_sceKernelAllocateDirectMemory(long s, long e, size_t len, siz
     return (int32_t)0x80020023u;
 }
 
-static int32_t raw_sceKernelReleaseDirectMemory(long phys, size_t len)
+static int32_t sim_release_dm_range(long phys, size_t len)
 {
     long rel_end = phys + (long)len;
     for (int i = 0; i < MAX_DM_BLOCKS; i++) {
@@ -499,6 +507,22 @@ static int32_t raw_sceKernelReleaseDirectMemory(long phys, size_t len)
         }
     }
     return 0;
+}
+static int32_t raw_sceKernelReleaseDirectMemory(long phys, size_t len)
+{
+    long rel_end = phys + (long)len;
+    if (g_sim_pin_display && g_mbuf_state == 1) {
+        for (int i = 0; i < g_sim_npins; i++) {
+            long ps = g_sim_pins[i].start, pe = g_sim_pins[i].end;
+            if (rel_end <= ps || phys >= pe) continue;
+            printf("SIM: release 0x%lx..0x%lx of VideoOut-registered display 0x%lx..0x%lx kept pinned\n", phys, rel_end, ps, pe);
+            /* head and tail may overlap another pin */
+            if (phys < ps) raw_sceKernelReleaseDirectMemory(phys, (size_t)(ps - phys));
+            if (rel_end > pe) raw_sceKernelReleaseDirectMemory(pe, (size_t)(rel_end - pe));
+            return 0;
+        }
+    }
+    return sim_release_dm_range(phys, len);
 }
 
 static int32_t sceKernelUsleep(uint32_t usec)
@@ -710,6 +734,17 @@ static void apply_title_defaults_sim(const char *tid)
     }
 }
 
+static void sim_pin_add(long phys, size_t len)
+{
+    if (len == 0) return;
+    if (g_sim_npins >= SIM_MAX_PINS) {
+        printf("SIM ASSERT FAILED: more than %d registered display ranges to pin (0x%lx len 0x%zx)\n", SIM_MAX_PINS, phys, len);
+        exit(1);
+    }
+    g_sim_pins[g_sim_npins].start = phys;
+    g_sim_pins[g_sim_npins].end = phys + (long)len;
+    g_sim_npins++;
+}
 static void setup_plugin_load_early(size_t dm_sz, long pre_occ)
 {
     sim_reset(dm_sz);
@@ -874,7 +909,9 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
     size_t calc = (size_t)pitch * (size_t)((bh + 63u) & ~63u) * 4u;
     size_t one = (calc + 0x7FFFFu) & ~(size_t)0x7FFFFu;
     if (one >= 0x100000u && one <= 0x4000000u && bw >= 1280u && bh >= 720u && bw <= 3840u && bh <= 2160u) {
-        int want_pcopy = (g_ngame == 2);
+        /* main.c RegisterBuffers hook rule; the sim has no ini files, so g_cfg.present_copy stands in for
+           read_present_copy_raw() (title defaults only) */
+        int want_pcopy = (g_cfg.present_copy == 1) || (g_cfg.present_copy == 0 && g_ngame == 2);
         int hi_res = (bw > 1920u || bh > 1080u);
         int stream_3buf = (!want_pcopy &&
                            ((!g_known_game && g_dbg_allocs >= 32u) ||
@@ -909,6 +946,8 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
                     shrink_early_mem_to_ex(used_pre, 0);
                 }
                 void *m2_va = NULL;
+                long m2_pin_phys = 0;
+                size_t m2_pin_len = 0;
                 int nm2 = 0;
                 if (want_pcopy && nm < 2 && (__PCOPY_HAS_MAX_EXTRA__ ? (nm < max_extra) : 1) && one < 0x1000000u) {
                     size_t need2 = (one * (size_t)(2 - nm) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
@@ -922,7 +961,7 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
                         if (r2 != 0) r2 = sceKernelAllocateDirectMemory(0, (long)range, need2, 0x200000u, 3, &m2_phys);
                         if (r2 == 0) {
                             sceKernelMapDirectMemory(&m2_va, need2, 0x33, 0, m2_phys, 0x200000u);
-                            if (m2_va) nm2 = 2 - nm;
+                            if (m2_va) { nm2 = 2 - nm; m2_pin_phys = m2_phys; m2_pin_len = need2; }
                         }
                         g_own_alloc--;
                     }
@@ -935,6 +974,11 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
                     g_buf[base + i] = 0x881200000ULL + (uint64_t)i * one;
                 g_nbuf = base + nm;
                 g_mbuf_state = 1;
+                g_sim_npins = 0;
+                if (g_sim_pin_display) {
+                    sim_pin_add(g_pre_mem_phys, g_pre_size);
+                    sim_pin_add(m2_pin_phys, m2_pin_len);
+                }
                 on_register_buffers_2buf(g_ngame, calc);
                 return;
             }
@@ -1713,7 +1757,10 @@ def generate_trace_c(traces: list[dict]) -> str:
             if cfg_key in tr:
                 lines.append(f"        g_cfg.{cfg_key} = {int(tr[cfg_key])};")
         lines.append(f"        setup_plugin_load_early({dm_sz}ULL, {pre_occ}LL);")
-        if tkey in ("CUSA13323_0x13ca00000", "CUSA11456_0x13ca00000"):
+        lines.append(f"        g_sim_pin_display = {int(tr.get('pin_registered_display', 0))};")
+        if "flex_avail" in tr:
+            lines.append(f"        g_sim_flex_avail = {tr['flex_avail']}u;")
+        elif tkey in ("CUSA13323_0x13ca00000", "CUSA11456_0x13ca00000"):
             lines.append("        g_sim_flex_avail = 0x2C00000u;")
         elif tkey == "CUSA10249_0x137200000":
             lines.append("        g_sim_flex_avail = 0xE00000u;")
