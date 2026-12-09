@@ -10202,7 +10202,7 @@ static void ap_io_tick(uint64_t now)
         __atomic_store_n(&g_ap_until, now + AP_PRESS_MS * 1000ull, __ATOMIC_RELEASE);
         if (ap_tap_logged(g_ap.taps)) lg("AUTOPILOT: tap %s t=%u\n", o.btn == AP_BTN_OPTIONS ? "options" : "cross", el / 1000u);
     }
-    if (o.state == AP_GAMEPLAY) { ap_end(); lg("AUTOPILOT: gameplay t=%u class=%u\n", el / 1000u, cls); }
+    if (o.state == AP_GAMEPLAY) { ap_end(); lg("AUTOPILOT: gameplay t=%u class=%u fg=%d\n", el / 1000u, cls, (int)__atomic_load_n(&g_ap_fg_on, __ATOMIC_ACQUIRE)); }
     else if (o.state == AP_GIVEUP) { ap_end(); lg("AUTOPILOT: giveup t=%u class=%u\n", el / 1000u, cls); }
 }
 static void shot_io_tick(uint64_t now); static void shot_handle_cmd(const char *arg, uint64_t now); static void shot_on_quit(void);

@@ -3,9 +3,10 @@
 // ap_step twice a second) and, unchanged, into tools/tests/test_autopilot.py.
 //
 // Inputs: ms since the 'auto' command, the game-state class of the remote detector (0 unknown, 1 stalled < 10 fps,
-// 2 about 24 fps, 3 about 30 fps, 4 about 60 fps), whether generated frames are on screen (FGSTATE on), and ms since
+// 2 about 24 fps, 3 about 30 fps, 4 about 60 fps), whether generated frames are on screen (FGSTATE on; not used by the verdict), and ms since
 // the class last changed. Output: the button to tap now (the caller holds it for AP_PRESS_MS) and the state.
-// Gameplay: class 3 or 4 held for AP_GAMEPLAY_HOLD_MS and FG on; a shorter 30/60 fps stretch (a cutscene) is not.
+// Gameplay: class 3 or 4 held for AP_GAMEPLAY_HOLD_MS, whatever the FG state (a native 60 fps title runs with FG off by
+// design; fg_on is kept for the caller's log); a shorter 30/60 fps stretch (a cutscene) is not. No tap after it.
 #pragma once
 #include <stdint.h>
 
@@ -26,9 +27,10 @@ typedef struct { uint32_t btn, state; } ApOut;
 // Options takes the place of one Cross tap, once per stall (a class change re-arms it).
 static inline ApOut ap_step(ApState *s, uint32_t el_ms, uint32_t cls, int fg_on, uint32_t since_change_ms)
 {
+    (void)fg_on;
     ApOut o = { AP_BTN_NONE, s->state };
     if (s->state != AP_RUNNING) return o;
-    if ((cls == 3u || cls == 4u) && fg_on && since_change_ms >= AP_GAMEPLAY_HOLD_MS) {
+    if ((cls == 3u || cls == 4u) && since_change_ms >= AP_GAMEPLAY_HOLD_MS) {
         s->state = AP_GAMEPLAY;
         o.state = s->state;
         return o;

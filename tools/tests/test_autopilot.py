@@ -3,7 +3,7 @@
 the way the IO thread drives it (one ap_step every 500 ms), plus static checks on classic/source/main.c:
 
 1. menu at class 2: Cross every 2 s; 30 s without a class change: Options once, then Cross again;
-2. class 3 held 20 s with FG on: gameplay, no tap after it; class 3 with FG off: keeps tapping;
+2. class 3 or 4 held 20 s: gameplay (FG on or off), no tap after it;
 3. a 10 s cutscene at class 3, then class 2: not gameplay; 5 min: giveup;
 4. every autopilot use in main.c is inside #if VCFG_DEV_REMOTE; in a release build REM_AUTO is a no-op;
 5. the log lines the host parser reads.
@@ -106,13 +106,22 @@ def test_gameplay_after_20s_at_30fps_with_fg():
         assert first_state(res, GIVEUP) is None
 
 
-def test_fg_off_keeps_going():
-    res = run(lambda t: 2 if t < 10_000 else 3, fg=lambda t: 0)
-    assert first_state(res, GAMEPLAY) is None
-    assert taps(res)[-1] > 200_000
-    assert first_state(res, GIVEUP) == 300_000
+def test_fg_off_is_still_gameplay():
+    for cls in (3, 4):
+        res = run(lambda t: 2 if t < 10_000 else cls, fg=lambda t: 0)
+        assert first_state(res, GAMEPLAY) == 30_000, cls
+        assert not [t for t in taps(res) if t >= 30_000], "no tap after gameplay"
+        assert first_state(res, GIVEUP) is None
+    res = run(lambda t: 4, fg=lambda t: 0)                 # class 4 from the start, FG off: held 20 s -> gameplay
+    assert first_state(res, GAMEPLAY) == 20_000
     res2 = run(lambda t: 2 if t < 10_000 else 3, fg=lambda t: int(t >= 50_000))
-    assert first_state(res2, GAMEPLAY) == 50_000
+    assert first_state(res2, GAMEPLAY) == 30_000
+
+
+def test_class3_10s_then_change_keeps_running():
+    res = run(lambda t: 3 if 10_000 <= t < 20_000 else 2, fg=lambda t: 0, until_ms=60_000)
+    assert first_state(res, GAMEPLAY) is None
+    assert taps(res)[-1] >= 58_000
 
 
 def test_cutscene_is_not_gameplay():
@@ -184,7 +193,7 @@ def test_pad_bits_match_main():
 
 def test_log_lines():
     for fmt in ('"AUTOPILOT: start title=%s\\n", g_title_id', '"AUTOPILOT: tap %s t=%u\\n"',
-                '"AUTOPILOT: gameplay t=%u class=%u\\n"', '"AUTOPILOT: giveup t=%u class=%u\\n"'):
+                '"AUTOPILOT: gameplay t=%u class=%u fg=%d\\n"', '"AUTOPILOT: giveup t=%u class=%u\\n"'):
         assert fmt in MAIN, fmt
     assert '"options" : "cross"' in MAIN
     cmd = MAIN[MAIN.index('} else if (!strcmp(cmd, "auto")) {'):]
