@@ -2756,6 +2756,7 @@ static void do_dump(void)
 static struct {
     uint64_t t_stat, t_scan, t_trig, t_dump0;
     uint32_t scans, retries, run, written, ringfull0, empty;   // empty: complete scans in a row without the target
+    uint32_t small;   // scan_small_note
     uint64_t gz_ticks, gc_ticks; uint32_t gz_n, gc_n, walk_sum, walk_max, walk_n, zok;
     uint64_t gb_ticks; uint32_t gb_n, bok;
     int active;
@@ -3819,6 +3820,28 @@ static void walk_log(const pm4_resume_t *rs)
 
 static int evp_wants_scan(void);
 
+// #83 (CUSA16596 beta19: loading frames of 5-9 draws walked 5 times on consecutive frames every 1-4 s, 157 scans
+// and 10.65 s walk CPU in 480 s): complete scans in a row whose small frame was fully walked. From the second one on
+// a small frame is not retried on the next frame and the next scan waits 2, 4, 8, then 16 s; a frame of >= 16 draws
+// ends the run
+static uint64_t scan_small_pause_us(uint32_t n)
+{
+    return n < 2u ? 0u : n < 5u ? 2000000ull << (n - 2u) : 16000000ull;
+}
+static void scan_small_note(uint32_t draws, int miss)
+{
+    if (draws >= 16u) {
+        if (P.small >= 2u)
+            lg("GVP a frame of %u draws after %u small ones: the normal scan pause again\n", draws, P.small);
+        P.small = 0;
+        return;
+    }
+    if (miss || P.small >= 64u) return;
+    P.small++;
+    if (P.small >= 2u && P.small <= 5u)
+        lg("GVP small frame in %u scans in a row (logo / menu / loading?): no retry on the next frame, next scan in "
+           "%u s at the earliest\n", P.small, (unsigned)(scan_small_pause_us(P.small) / 1000000u));
+}
 static void probe_scan(void)
 {
     late_report();
@@ -3866,11 +3889,12 @@ static void probe_scan(void)
     if (g_mvsearch && !(g_sum_said & 1) && !g_scan_done && f->draws >= GVW_GAME_DRAWS &&
         (g_scan_rs.result == PM4_RS_STUCK || g_scan_rs.result == PM4_RS_CHANGED))   // notify, once per session
         vn_event(g_scan_rs.result == PM4_RS_STUCK ? VN_WALK_STUCK : VN_WALK_CHANGED, 0, 0);
-    if (!g_scan_only && f->draws < 16u && P.retries < 4u) {
+    // betafix G2: the hooks' own count of the same frame says whether the walker missed calls / entries; a frame
+    // whose every call and entry was walked is a small frame (logo / menu / loading), not a miss
+    int miss = g_sc_hcalls > f->calls || g_sc_hentries > f->entries;
+    if (!g_scan_only && f->draws < 16u && P.retries < 4u && (miss || !P.small)) {
         P.retries++;
-        // betafix G2: the hooks' own count of the same frame says whether the walker missed calls / entries; a frame
-        // whose every call and entry was walked is a small frame (logo / menu / loading), not a miss
-        if (g_sc_hcalls > f->calls || g_sc_hentries > f->entries)
+        if (miss)
             lg("GVP scan %u saw only %u draws in %u submit calls / %u entries of %u calls / %u entries at the hooks "
                "(%u calls > %u entries): the walker missed part of the frame; retrying on the next frame\n", P.scans,
                f->draws, f->calls, f->entries, g_sc_hcalls, g_sc_hentries, g_sc_hbig, (unsigned)PM4_MAX_ENTRY);
@@ -3881,6 +3905,7 @@ static void probe_scan(void)
         return;
     }
     P.retries = 0;
+    if (!g_scan_only) scan_small_note(f->draws, miss);
     if (gv_resumable_walk() && f->draws >= 16u) {
         if (g_scan_rs.result == PM4_RS_STUCK && !g_walk_stuck_capped &&
             !(g_zero_slow || __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))) {
@@ -4353,6 +4378,8 @@ static void probe_tick(void)
                           (g_mvfg && (!V.ok || v_unconf_want) && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (g_cam_only_scan && g_camcb && GCAM.scans_seen >= 2u && GCAM.ncand >= 4) every = ZFG_RESCAN_US;
+        uint64_t small_pause = g_scan_only || g_probe_diag ? 0u : scan_small_pause_us(P.small);
+        if (every < small_pause) every = small_pause;
         if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
     }
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && now - P.t_stat > 4000000u) {

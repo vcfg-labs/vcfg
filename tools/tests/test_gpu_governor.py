@@ -615,15 +615,45 @@ int main(int argc, char **argv)
     }
 
     /* 10. review 4: the game late on its own (36 ms) and generation adds 9 ms (45 ms) on every tier: our cost by the
-       mean; a 30 fps title is never switched off. GOVTRIAL (owner 2026-12-01: the cheap picture is not worth it when
-       it buys nothing): the trial of the cheaper tier is no faster, so the tier it came from is restored (was: the
-       cheapest tier stays) */
+       mean. #83: the cheapest tier costs as much (9 ms > 4 x felt), so every tier costs: FG off for the session, one
+       window without FG and no re-trial afterwards (was GOVTRIAL: back to tier 0, measured and tried again) */
     canvas_forget_pool();
     arm_std_mv();
     gov_cost(45000u, 45000u, 45000u, 36000u);
     gs_clear();
-    { int k = 0; while (!seen("no faster than tier")) { ASSERT(++k <= 4 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && gs_meas == 1u && !seen("staying on the cheapest tier"));
+    { int k = 0; while (!seen("FG off for the session")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 1u && !seen("no faster than tier"));
+    {
+        uint64_t ch = gs_changes;
+        log_clear();
+        run_cost_for(600000000ull);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 1u && gs_changes == ch && !seen("budget governor"));
+    }
+
+    /* 10b. #83 (CUSA16596 beta19 probe.log:1668-1769, route 0, 30 fps): 20 fps with FG on tier 0 and on tier 1,
+       29.7 fps without: tier 1 is no faster than tier 0 and both cost 16 ms. Was: back on tier 0 as "the game's own
+       load", then a window without FG and the same trial again every few minutes (18 C236 tier changes). Now: OFF for
+       the session after the first trial; cv_gov_reset (canvas set up again) clears it */
+    canvas_forget_pool();
+    arm_ownflow();
+    ASSERT(cv_gov_no_vec() && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);
+    gov_cost(50000u, 50000u, 50000u, 33670u);
+    gs_clear();
+    log_clear();
+    { int k = 0; while (!seen("FG off for the session")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 1u && gs_changes <= 4u);
+    ASSERT(seen("trial of tier 1") && !seen("no faster than tier 0, back"));
+    {
+        uint64_t ch = gs_changes, off0 = gs_off, fr0 = gs_frames;
+        log_clear();
+        run_cost_for(900000000ull);
+        printf("gov 83 (CUSA16596 route 0): changes=%llu meas=%llu off=%llu/%llu\n", gs_changes, gs_meas,
+               gs_off - off0, gs_frames - fr0);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 1u && gs_changes == ch && gs_off - off0 == gs_frames - fr0);
+        ASSERT(!seen("probe tier") && !seen("one window without FG") && !seen("budget governor"));
+    }
+    cv_gov_reset();
+    ASSERT(!cv_gov_off_all && cv_gov_tier == CV_GOV_FULL);
 
     /* 11. review: the game's own rate changes while the window without generation is collected (a 60 fps scene):
        the measurement is cancelled and the tier it started from works again */

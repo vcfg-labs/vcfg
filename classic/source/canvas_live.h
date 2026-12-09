@@ -572,6 +572,12 @@ static uint32_t cv_gov_dt[CV_GOV_WIN], cv_gov_gpu[CV_GOV_WIN], cv_gov_slack[CV_G
 /* bound: the verdict of the last measurement: 1 the game's own load, 2 our cost on the cheapest tier there is */
 static uint32_t cv_gov_n, cv_gov_pos, cv_gov_hold, cv_gov_tier, cv_gov_is60, cv_gov_bound;
 static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_busy, cv_gov_pend_cold;
+/* #83 (CUSA16596, beta19): the cheapest tier was tried after our cost and cost as much (20 fps with FG on both tiers,
+   29.7 without): the revert called it the game's own load, so every later window without FG measured tier 0 again and
+   tried tier 1 again (18 tier changes, the picture changing every few minutes). Such a verdict, by more than 4 x the
+   felt margin, switches generation off for the session: no measurement, no probe up until cv_gov_reset (canvas set
+   up again, govpin) */
+static uint32_t cv_gov_off_all;
 /* RELREVIEW2 S2: the tier a probe up raised to and kept (4: none). A measurement that later finds our cost on that very
    tier makes it a failed probe after all: the probe pause doubles (a game late by itself with a borderline cost went
    LITE -> FULL -> LITE every ~43 s: 42 tier changes and 14 windows without FG in 600 s) */
@@ -683,7 +689,7 @@ static void cv_gov_reset(void)
     cv_gov_trial = cv_gov_trial_from = 0u;
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = cv_gov_from_ex = 0;
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
-    cv_gov_c236_dear = 0u;
+    cv_gov_c236_dear = 0u; cv_gov_off_all = 0u;
     cv_gov_busy_clear(); cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
 }
 /* the mean excess of the period over the game's own period t_nat in the last nb blocks (us; negative: faster) and
@@ -834,6 +840,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_pin_was = 0u; cv_gov_reset();
         lg("CANVAS: budget governor: pin removed, starting again from tier 0\n");
     }
+    if (cv_gov_off_all) return;
     if (dt_us < 4000u || dt_us > 100000u) return;
     cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us;
     cv_gov_holdr[cv_gov_pos] = cv_gov_tier == CV_GOV_OFF ? 0u : __atomic_load_n(&cv_gov_hold_now, __ATOMIC_RELAXED);
@@ -958,7 +965,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
            measurably faster than the tier it came from (gain >= felt and >= 2 SE); if the trial did not help, go back
            to cv_gov_trial_from at once and treat the load as not ours for this episode */
         int fits = kind == 2u && !ours && (harm < felt || helped);
-        int revert = kind == 2u && !fits && !(ours && next != t) && !(ours && helped);
+        int all_dear = kind == 2u && ours && next == t && !helped && harm > 4 * felt;
+        int revert = kind == 2u && !fits && !(ours && next != t) && !(ours && helped) && !all_dear;
         if (ours && (next == CV_GOV_OFF || (next == t && (kind == 3u || helped)))) {
             cv_gov_ceil = t; cv_gov_ceil_off = cv_gov_off_ex;
         } else if (kind == 2u && (fits || helped)) {
@@ -969,6 +977,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_busy_clear();
             if (next != CV_GOV_OFF) cv_gov_trial = 2u;
             else { cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; }
+        } else if (all_dear) {
+            cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = 1u; cv_gov_bound = 2u;
+            cv_gov_down_t = now; cv_gov_busy_clear();
         } else if (revert) {
             cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
             cv_gov_verdict = ex > cv_gov_from_ex ? ex : cv_gov_from_ex;
@@ -986,7 +997,13 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_bound = 0u; cv_gov_meas_backoff = 0u;
         }
         cv_gov_clear_win();
-        if (revert)
+        if (all_dear)
+            lg("CANVAS: budget governor: trial of tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without "
+               "FG: FG costs %d us, %d us faster than tier %u (felt from %d us): every tier costs the game's frame "
+               "rate: FG off for the session (until the canvas is set up again)\n", t, fps / 10u, fps % 10u, nd,
+               nb * CV_GOV_WIN, cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u, cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u,
+               harm, gain, cv_gov_trial_from, felt);
+        else if (revert)
             lg("CANVAS: budget governor: trial of tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without "
                "FG: FG costs %d us, %d us faster than tier %u (felt from %d us, noise %u us): no faster than tier %u, "
                "back, tier %u\n", t, fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN,
