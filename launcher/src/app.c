@@ -111,6 +111,12 @@ static int draw_header(Canvas *c, App *a)
     if (a->version[0]) { char v[24] = "V"; cat(v, a->version); draw_text(c, &f->mono, M + lw + 56 + 34, bottom - 82, v, th.dim, 1); }
     draw_text(c, &f->mono, M + lw + 56 + 34, bottom - 46, "VIBE CODED", th.ink, 1);
     draw_text(c, &f->mono, M + lw + 56 + 34, bottom - 10, "FRAME GENERATOR", th.ink, 1);
+    if (a->console_id[0]) {   // testers paste this id in Discord; lookup.py --cid finds their sessions and crash files
+        static const char *hint = "Paste this ID in Discord when you report a problem";
+        char id[24] = "VCFG ID: "; cat(id, a->console_id);
+        draw_text(c, &f->mono, c->w - M - text_width(&f->mono, id, 1), bottom - 82, id, th.ink, 1);
+        draw_text(c, &f->mono, c->w - M - text_width(&f->mono, hint, 1), bottom - 50, hint, th.dim, 1);
+    }
     static const char *tabs[TAB_COUNT] = { "01 GAMES", "02 DEFAULTS", "03 OVERLAY", "04 PLUGIN", "05 DEV", "06 BETA" };
     int x = c->w - M;
     for (int i = TAB_COUNT - 1; i >= 0; i--) {

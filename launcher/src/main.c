@@ -3853,6 +3853,9 @@ int main(void)
     struct jailbreak_backup jb; memset(&jb, 0, sizeof(jb));
     int jrc = sys_sdk_jailbreak(&jb);           // fonts are loaded already: /app0 is not reachable while jailbroken
     vlog("jailbreak rc=%d\n", jrc);
+    get_anon_console_id(a->console_id, sizeof(a->console_id));
+    for (char *p = a->console_id; *p; p++) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 32);
+    vlog("VCFG ID: %s\n", a->console_id);
     for (int i = 0; i < NSUP; i++) {
         Game *g = &a->games[a->ngames++]; memset(g, 0, sizeof(*g));
         snprintf(g->id, sizeof(g->id), "%s", k_sup[i].id); g->engine = k_sup[i].engine; g->def_buf = auto_2buf(k_sup[i].id) ? BUF_2BUF : BUF_STD; g->testing = k_sup[i].testing;
