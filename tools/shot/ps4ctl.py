@@ -62,15 +62,53 @@ def stand_dir() -> Path:
 
 
 STAND = stand_dir()
-sys.path.insert(0, str(STAND))      # console address, ports, data dirs and the vctl worktree come from stand.json
-import stand_config as C   # noqa: E402
-
-HOST, FTP_PORT = C.get("host"), C.get("ftp_port")
 DIR = "/data/bb_probe"
-ROUTES = C.path("telemetry_dir") / "routes"
-LIVE = C.path("telemetry_dir") / "live"
-SHOT_ROOT = C.path("scan_dir")
-VCTL_BIN = C.worktree(C.get("auto_worktree")) / "build/vctl/vctl.bin"
+
+
+_cfg_mod = None
+
+
+def stand_cfg():
+    """stand_config of the vcfg-lab stand, imported on first use: importing ps4ctl needs no stand."""
+    global _cfg_mod
+    if _cfg_mod is None:
+        sys.path.insert(0, str(STAND))      # console address, ports, data dirs and the vctl worktree come from stand.json
+        import stand_config
+        _cfg_mod = stand_config
+    return _cfg_mod
+
+
+def _auto_tree() -> Path:
+    c = stand_cfg()
+    return c.worktree(c.get("auto_worktree"))
+
+
+_LAZY = {
+    "HOST": lambda: stand_cfg().get("host"),
+    "BINLOADER_PORT": lambda: stand_cfg().get("binloader_port"),
+    "FTP_PORT": lambda: stand_cfg().get("ftp_port"),
+    "ROUTES": lambda: stand_cfg().path("telemetry_dir") / "routes",
+    "LIVE": lambda: stand_cfg().path("telemetry_dir") / "live",
+    "SHOT_ROOT": lambda: stand_cfg().path("scan_dir"),
+    "VCTL_BIN": lambda: _auto_tree() / "build/vctl/vctl.bin",
+    "VCTL_SRC": lambda: _auto_tree() / "tools/vctl/vctl.c",
+    "VCTL_REC": lambda: _auto_tree() / "tools/vctl/BUILD.sha256",
+}
+
+
+def _v(name: str):
+    g = globals()
+    if name not in g:
+        g[name] = _LAZY[name]()
+    return g[name]
+
+
+def __getattr__(name: str):
+    if name in _LAZY:
+        return _v(name)
+    raise AttributeError(name)
+
+
 OWNER_PORT, KLOG_PORT = 32322, 32321      # local mutexes: this console's control owner / its one klog receiver
 TITLE_RE = re.compile(r"CUSA\d{5}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -113,13 +151,13 @@ def status() -> dict:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(3)
     try:
-        s.sendto(b"SRCH * HTTP/1.1\ndevice-discovery-protocol-version:00020020\n", (HOST, 987))
+        s.sendto(b"SRCH * HTTP/1.1\ndevice-discovery-protocol-version:00020020\n", (_v("HOST"), 987))
         data, sender = s.recvfrom(2048)
     except OSError:
         return {}
     finally:
         s.close()
-    if sender[0] != HOST or not data.startswith(b"HTTP/1.1 "):
+    if sender[0] != _v("HOST") or not data.startswith(b"HTTP/1.1 "):
         return {}                      # not the console's own answer: the state is unknown
     out = {"state": data.split(b"\n", 1)[0].decode("ascii", "replace").strip()}
     out["code"] = (out["state"].split(" ") + ["", ""])[1]        # 'HTTP/1.1 200 Ok' -> '200' (awake), '620' = rest mode
@@ -171,7 +209,7 @@ def running(title: str, st: dict = None) -> bool:
 
 def _ftp() -> ftplib.FTP:
     ftp = ftplib.FTP()
-    ftp.connect(HOST, FTP_PORT, timeout=10)
+    ftp.connect(_v("HOST"), _v("FTP_PORT"), timeout=10)
     ftp.login()
     return ftp
 
@@ -207,7 +245,7 @@ def clear_commands() -> list:
 def live_mark() -> tuple:
     """A position in today's live plugin log (klog_live.py writes it); live_since() returns what came after."""
     day = time.strftime("%Y%m%d")
-    p = LIVE / f"vcfg-{day}.log"
+    p = _v("LIVE") / f"vcfg-{day}.log"
     return (day, p.stat().st_size if p.exists() else 0)
 
 
@@ -217,7 +255,7 @@ def live_since(mark: tuple) -> str:
     out = []
     d = datetime.datetime.strptime(day, "%Y%m%d").date()
     while d <= datetime.date.today():            # a run over midnight continues in the next day's file
-        p = LIVE / f"vcfg-{d.strftime('%Y%m%d')}.log"
+        p = _v("LIVE") / f"vcfg-{d.strftime('%Y%m%d')}.log"
         if p.exists():
             with open(p, "rb") as f:
                 f.seek(pos if d.strftime("%Y%m%d") == day else 0)
@@ -226,8 +264,7 @@ def live_since(mark: tuple) -> str:
     return "".join(out)
 
 
-VCTL_SRC = C.worktree(C.get("auto_worktree")) / "tools/vctl/vctl.c"
-VCTL_REC = C.worktree(C.get("auto_worktree")) / "tools/vctl/BUILD.sha256"     # tracked in git: sha256 of source, build; slot offset
+# VCTL_REC is tracked in git: sha256 of source, build; slot offset
 VCTL_MARK = b"@VCTL-COMMAND-SLOT@"      # vc_slot in vctl.c: 128 bytes, the marker then zeros in the built binary
 VCTL_SLOT = 128
 
@@ -249,12 +286,12 @@ def vctl_bin_verified():
     the file."""
     import hashlib
     try:
-        lines = [ln.split() for ln in VCTL_REC.read_text(encoding="ascii").splitlines() if ln.strip()]
+        lines = [ln.split() for ln in _v("VCTL_REC").read_text(encoding="ascii").splitlines() if ln.strip()]
         if [ln[1:] for ln in lines] != [["vctl.c"], ["vctl.bin"], ["slot"]]:
             return None
         rec = {ln[1]: ln[0] for ln in lines}
-        data = VCTL_BIN.read_bytes()
-        if (rec["vctl.c"] != hashlib.sha256(VCTL_SRC.read_bytes()).hexdigest()
+        data = _v("VCTL_BIN").read_bytes()
+        if (rec["vctl.c"] != hashlib.sha256(_v("VCTL_SRC").read_bytes()).hexdigest()
                 or rec["vctl.bin"] != hashlib.sha256(data).hexdigest()):
             return None
         if not re.fullmatch(r"[0-9]+", rec["slot"]):
@@ -303,8 +340,8 @@ def vctl(verb: str, title: str = "", arg: str = "") -> dict:
     own_console()
     v = vctl_bin_verified()
     if v is None:
-        print(f"{VCTL_BIN} is not the recorded build of the current {VCTL_SRC.name} (or its command slot is not where "
-              f"{VCTL_REC.name} says, or not unique): run tools/vctl/build.ps1. Nothing was sent.")
+        print(f"{_v('VCTL_BIN')} is not the recorded build of the current {_v('VCTL_SRC').name} (or its command slot is not where "
+              f"{_v('VCTL_REC').name} says, or not unique): run tools/vctl/build.ps1. Nothing was sent.")
         return {"code": "NOT-SENT", "value": None, "text": ""}
     base, slot = v
     req = secrets.token_hex(4)
@@ -323,7 +360,7 @@ def vctl(verb: str, title: str = "", arg: str = "") -> dict:
         ftp.quit()
     sent = False
     try:
-        s = socket.create_connection((HOST, C.get("binloader_port")), timeout=10)
+        s = socket.create_connection((_v("HOST"), _v("BINLOADER_PORT")), timeout=10)
         try:
             s.sendall(payload)
             sent = True
@@ -681,7 +718,7 @@ def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = Non
         print(f"shot FAILED: invalid range saved={saved} first={first} last={last} | {done_ln.strip()}")
         return 1
 
-    out_dir = out if out is not None else (SHOT_ROOT / f"shot-{time.strftime('%Y%m%d-%H%M%S')}-{title}")
+    out_dir = out if out is not None else (_v("SHOT_ROOT") / f"shot-{time.strftime('%Y%m%d-%H%M%S')}-{title}")
     ok, note, _ = _download_and_verify_shot(title, req, first, last, out_dir)
     if not ok:
         print(f"shot download/verify FAILED (console files kept): {note}")
@@ -758,14 +795,14 @@ def main() -> int:
             k, tier, out, convert = parsed
             return shot(k=k, tier=tier, out=out, convert=convert)
         if a[:1] == ["route"] and len(a) == 2 and TITLE_RE.match(a[1]):
-            ROUTES.mkdir(parents=True, exist_ok=True)
+            _v("ROUTES").mkdir(parents=True, exist_ok=True)
             buf = io.BytesIO()
             ftp = _ftp()
             try:
                 ftp.retrbinary(f"RETR {DIR}/route-{a[1]}.bin", buf.write)
             finally:
                 ftp.quit()
-            p = ROUTES / f"route-{a[1]}.bin"
+            p = _v("ROUTES") / f"route-{a[1]}.bin"
             p.write_bytes(buf.getvalue())
             print("saved", p, len(buf.getvalue()), "bytes")
             return 0

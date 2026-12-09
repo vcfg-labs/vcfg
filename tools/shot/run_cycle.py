@@ -42,7 +42,6 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "pipeline" / "l3"))   # gameplay.py
 import ps4ctl   # noqa: E402  (also puts the vcfg-lab stand dir on sys.path: $VCFG_STAND or ../vcfg-lab/stand)
 import gameplay   # noqa: E402
-import stand_config as C   # noqa: E402
 
 def parse_shot_at(spec: str) -> list:
     """Parse '--shot-at SEC[,SEC...]' into a sorted list of unique non-negative floats."""
@@ -62,6 +61,11 @@ def parse_shot_at(spec: str) -> list:
 
 DEFAULT_ROUTES = "/home/user/Desktop/ps/telemetry/routes"
 DEV_LINE = "REMOTE: dev build"
+PADHOOK_LINE = "PADHOOK: hooked"
+PAD_HOOK = "pad_hook"
+LAUNCHER_BUILD = "launcher_build"
+PROBE_POLL = 5.0       # probe.log is read over FTP at most this often, across all waits
+_last_probe = [0.0]
 
 
 def collect(title: str, out: Path) -> tuple:
@@ -148,6 +152,84 @@ def wait_log(mark, pred, seconds: float, poll: float = 2.0) -> bool:
         if time.time() >= end:
             return False
         time.sleep(poll)
+
+
+def probe_log() -> str:
+    """/data/bb_probe/probe.log as text; '' when it cannot be read (the live log may still show the line)."""
+    import io
+    buf = io.BytesIO()
+    try:
+        ftp = ps4ctl._ftp()
+        try:
+            ftp.retrbinary(f"RETR {ps4ctl.DIR}/probe.log", buf.write)
+        finally:
+            try:
+                ftp.quit()
+            except ftplib.all_errors:
+                pass
+    except ftplib.all_errors:
+        return ""
+    return buf.getvalue().decode("utf-8", "replace")
+
+
+def probe_since(base: str, text: str) -> str:
+    """What probe.log gained since `base` was read (the whole text when the log was rotated meanwhile)."""
+    return text[len(base):] if base and text.startswith(base) else text
+
+
+def has_line(text: str, key: str, title: str = "") -> bool:
+    return any(key in ln and (not title or f"title={title}" in ln) for ln in text.splitlines())
+
+
+def wait_line(mark, key: str, title: str, seconds: float, base: str = "", poll: float = 2.0) -> str:
+    """Wait for a plugin line containing `key`; returns the source that showed it ('live', 'probe.log') or ''.
+
+    The live log (this run's part) is read every `poll` s; probe.log, whose lines come from every run, only for
+    this launch (what it gained since `base`) and for `title=<title>`, and over FTP every PROBE_POLL s at most."""
+    end = time.time() + seconds
+    while True:
+        if key in ps4ctl.live_since(mark):
+            return "live"
+        if time.time() - _last_probe[0] >= max(PROBE_POLL, poll):
+            _last_probe[0] = time.time()
+            if has_line(probe_since(base, probe_log()), key, title):
+                return "probe.log"
+        if time.time() >= end:
+            return ""
+        time.sleep(poll)
+
+
+def ensure_pad_hook(journal: dict) -> None:
+    """Drive runs need the launcher build marker and the pad_hook flag file on the console; creates the flag when absent.
+    Raises RuntimeError (clear message) when launcher_build is missing."""
+    ftp = ps4ctl._ftp()
+    try:
+        names = ps4ctl._names(ftp)
+        if LAUNCHER_BUILD not in names:
+            raise RuntimeError(f"{ps4ctl.DIR}/{LAUNCHER_BUILD} is missing on the console: the launcher is not "
+                               "installed or is too old, nothing launched")
+        if PAD_HOOK in names:
+            journal["pad_hook"] = "already there"
+        else:
+            import io
+            ftp.storbinary(f"STOR {ps4ctl.DIR}/{PAD_HOOK}", io.BytesIO(b""))
+            journal["pad_hook"] = "created"
+    finally:
+        try:
+            ftp.quit()
+        except ftplib.all_errors:
+            pass
+
+
+def remove_pad_hook() -> None:
+    ftp = ps4ctl._ftp()
+    try:
+        ftp.delete(f"{ps4ctl.DIR}/{PAD_HOOK}")
+    finally:
+        try:
+            ftp.quit()
+        except ftplib.all_errors:
+            pass
 
 
 def shot_record(sdir: Path, rc: int) -> dict:
@@ -248,7 +330,7 @@ def main() -> int:
             return 2
     else:
         how, route = "none", None
-    out = Path(a.out) if a.out else C.path("scan_dir") / f"auto-{time.strftime('%Y%m%d-%H%M%S')}-{a.title}"
+    out = Path(a.out) if a.out else ps4ctl.SHOT_ROOT / f"auto-{time.strftime('%Y%m%d-%H%M%S')}-{a.title}"
     out.mkdir(parents=True, exist_ok=True)
     journal = {"title": a.title, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": [], "result": "running"}
 
@@ -286,9 +368,20 @@ def main() -> int:
         if not step("plugins pushed", rc == 0, a.push + (" --dev" if dev else "")):
             return finish("the plugin push failed: nothing launched", 1)
 
+    probe_base = ""
+    if how != "none":
+        try:
+            ensure_pad_hook(journal)
+        except (RuntimeError, *ftplib.all_errors) as e:
+            step("pad hook flag", False, str(e))
+            return finish("FAILED: the console is not ready for a drive run", 1)
+        step("pad hook flag", True, f"{PAD_HOOK} {journal['pad_hook']}")
+        probe_base = probe_log()
+
     mark = ps4ctl.live_mark()
     failed = False
     unknown_launch = False
+    no_pad = False
     started = {}      # 'app_id' appears the moment the launch answers: an interrupted wait still knows what to close
     try:
         rc, _ = ps4ctl.sys_launch(a.title, state=started)
@@ -309,8 +402,13 @@ def main() -> int:
             left = a.seconds
             t_launch = time.time()
             if how != "none":
-                if not step("dev build line", wait_log(mark, lambda t: DEV_LINE in t, min(150, left)), DEV_LINE):
+                src = wait_line(mark, DEV_LINE, a.title, min(150, left), probe_base)
+                if not step("dev build line", bool(src), f"{DEV_LINE} (seen in {src})" if src else DEV_LINE):
                     failed = True        # a command sent before this line is deleted unread
+                elif not wait_line(mark, PADHOOK_LINE, "", 30, probe_base):
+                    journal["no_gameplay"] = "pad hook not installed"
+                    step("pad hook line", True, f"no `{PADHOOK_LINE}`: NO GAMEPLAY, pad hook not installed; the game is closed without driving it")
+                    no_pad = True
                 elif route is not None:
                     upload_route(a.title, route)
                     sent = ps4ctl.remote("play", expect_title=a.title) == 0
@@ -320,7 +418,7 @@ def main() -> int:
                     sent = ps4ctl.remote("auto", expect_title=a.title) == 0
                     step("autopilot started", sent, f"auto {a.title}")
                     failed = failed or not sent
-                if not failed:
+                if not failed and not no_pad:
                     drive_loop(a, out, mark, journal, step, t_launch, how)
                     left = 0
             if not failed and a.play_after > 0 and how == "none":
@@ -329,7 +427,7 @@ def main() -> int:
                 if not step("route replay started", ps4ctl.remote("play", expect_title=a.title) == 0):
                     failed = True        # the log would show a standing menu, not the route
             if not failed:
-                if how == "none":
+                if how == "none" and not no_pad:
                     run_end = t_launch + a.seconds
                     phase_t0 = time.time()
                     for idx, sec in enumerate(shot_times):
@@ -368,6 +466,13 @@ def main() -> int:
             ps4ctl.clear_commands()
         except ftplib.all_errors:
             pass
+        if journal.get("pad_hook") == "created":
+            try:
+                remove_pad_hook()
+                step("pad hook flag removed", True, PAD_HOOK)
+            except ftplib.all_errors as e:
+                step("pad hook flag removed", False, str(e))
+                failed = True
 
     try:
         got, lost = collect(a.title, out)

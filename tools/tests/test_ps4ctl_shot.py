@@ -118,6 +118,8 @@ class Console:
                 self.live("REMOTE: playing route: 5 events, 900 ms")
                 self.later.append((self.ticks + 1, "REMOTE: route played to the end (5 events, 900 ms, ended by a pad read): the real pad again"))
                 self.later.append((self.ticks + 1, "REMOTE: 2 game-state markers passed: the route waited 0 ms for the game in all, jumped 0 ms in all"))
+            elif cmd == "auto":
+                self.live(f"AUTOPILOT: start title={self.title}")
             elif cmd == "shot":
                 k = int(toks[2]) if len(toks) >= 3 and toks[2].isdigit() else 3
                 req = next((t[4:] for t in toks if t.startswith("req=")), "none")
@@ -238,6 +240,7 @@ ps4ctl.klog_receiver_alive = lambda: alive[0]
 
 tmp = Path(tempfile.mkdtemp(prefix="ps4ctl-shot-test-"))
 ps4ctl.LIVE = tmp
+ps4ctl.HOST, ps4ctl.BINLOADER_PORT = "127.0.0.1", 9021
 LIVE_FILE = tmp / f"vcfg-{clock.strftime('%Y%m%d')}.log"
 LIVE_FILE.write_bytes(b"00:00:00.000 REMOTE: shot done req=oldold00 saved=3 first=0 last=2 trigger=immediate tier=0 dir=/data/bb_probe\n")
 T = "CUSA08519"
@@ -293,4 +296,51 @@ assert (run_out / "shot_01_t15s" / "png" / f"shot-{T}-2-strip.png").exists()
 assert not any(n.startswith("shot-") for n in C.files)
 assert C.title == ""
 
-print("test_ps4ctl_shot: all 7 suites (req, sha256, corrupt-keep, refuse, timeout-3, owner-lock, run_cycle --shot-at): OK")
+# 8. --drive auto: pad_hook flag, launcher_build check, dev + PADHOOK lines from live log or probe.log
+def drive_run(tag, probe_script, files=None, seconds=20):
+    C.reset()
+    C.files.update(files or {})
+    C.later.append((2, "BOOT: some other plugin line"))
+    calls = []
+
+    def probe_stub():
+        calls.append(clock.time())
+        return probe_script(len(calls))
+    run_cycle.probe_log = probe_stub
+    out = tmp / tag
+    sys.argv = ["run_cycle.py", T, "--seconds", str(seconds), "--drive", "auto", "--routes-dir", str(tmp / "noroutes"),
+                "--after-gameplay", "0", "--out", str(out)]
+    rc = run_cycle.main()
+    return rc, json.loads((out / "run.json").read_text(encoding="utf-8")), calls
+
+
+STALE = f"REMOTE: dev build title={T}\nPADHOOK: hooked\n"
+NEW = f"REMOTE: dev build title={T}\n"
+script = lambda n: STALE if n == 1 else STALE + NEW + ("PADHOOK: hooked\n" if n >= 3 else "")
+rc, j, calls = drive_run("drive_ok", script)
+st = {x["step"]: x for x in j["steps"]}
+assert rc == 0 and j["pad_hook"] == "created" and "no_gameplay" not in j, (rc, j)
+assert "probe.log" in st["dev build line"]["note"] and st["autopilot started"]["ok"], st
+assert C.log and C.log[0] == f"auto {T}" and "pad_hook" not in C.files, (C.log, C.files.keys())
+assert all(b - a >= 5.0 for a, b in zip(calls[1:], calls[2:])), calls
+assert st["pad hook flag removed"]["ok"]
+
+rc, j, _ = drive_run("drive_nohook", lambda n: STALE if n == 1 else STALE + NEW)
+assert rc == 0 and j["no_gameplay"] == "pad hook not installed" and C.log == [], (rc, j, C.log)
+assert "pad_hook" not in C.files and C.title == ""
+
+rc, j, _ = drive_run("drive_stale", lambda n: STALE, seconds=200)
+assert rc == 1 and not {x["step"]: x["ok"] for x in j["steps"]}["dev build line"], j
+
+rc, j, _ = drive_run("drive_there", lambda n: STALE if n == 1 else STALE + NEW + "PADHOOK: hooked\n", files={"pad_hook": b""})
+assert rc == 0 and j["pad_hook"] == "already there" and "pad_hook" in C.files
+assert "pad hook flag removed" not in {x["step"] for x in j["steps"]}
+
+C.reset(); C.files.pop("launcher_build")
+run_cycle.probe_log = lambda: ""
+sys.argv = ["run_cycle.py", T, "--seconds", "20", "--drive", "auto", "--routes-dir", str(tmp / "noroutes"), "--out", str(tmp / "drive_nolb")]
+assert run_cycle.main() == 1
+j = json.loads((tmp / "drive_nolb" / "run.json").read_text(encoding="utf-8"))
+assert "launcher_build" in j["steps"][-1]["note"] and not j["steps"][-1]["ok"] and C.title == "" and "pad_hook" not in C.files
+
+print("test_ps4ctl_shot: all 7 suites (req, sha256, corrupt-keep, refuse, timeout-3, owner-lock, run_cycle --shot-at) + drive auto pad_hook/probe.log cases: OK")
