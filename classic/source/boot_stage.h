@@ -44,6 +44,7 @@ static void boot_stage(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    vs_note_stage(buf);   // session summary: boot_stage (vcfg_session.h)
     uint64_t us = sceKernelGetProcessTime();
     int tid = scePthreadGetthreadid();
     int got_lock = 0;

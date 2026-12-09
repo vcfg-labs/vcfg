@@ -234,6 +234,8 @@ static void log_open(void)
 
 #define VCFG_ENGINE "new"
 #include "vcfg_trace.h"
+#include "vcfg_session.h"   // session summary (docs/telemetry/session-v1.md)
+static void ses_collect(VcfgSession *s, uint64_t now_us);
 
 static void lg_write(const char *buf)
 {
@@ -1910,6 +1912,39 @@ static void cfg_save_game_ini(void)
 }
 
 static void pad_poll_start(void);
+// Session summary fields of this engine (vcfg_session.h fills ids, run time, fps, counters and fg_state). Called by
+// the IO thread and plugin_unload: reads only, no I/O. This engine has no crash handler: its files end "running" or
+// "exit". Not here: fg_path, below30, shallow_queue, the AUTO recipe, ladder, rate_changes, boot_stage.
+static void ses_collect(VcfgSession *s, uint64_t now_us)
+{
+    (void)now_us;
+    fg_config_t c;
+    fg_cfg_read(&c);
+    vs_str(s->cusa, sizeof(s->cusa), g_title_id);
+    vs_str(s->app_ver, sizeof(s->app_ver), gv_appver());
+    vs_str(s->vcfg_ver, sizeof(s->vcfg_ver), VCFG_TRACE_VERSION);
+    vs_str(s->engine, sizeof(s->engine), "pro");
+    s->neo = sceKernelIsNeoMode() ? 1 : 0;
+    if (g_bw && g_bh) {
+        s->w = (int)g_bw;
+        s->h = (int)g_bh;
+        snprintf(s->fmt, sizeof(s->fmt), "0x%08x", (unsigned)g_attr.format);
+        s->hdr = g_attr.format == 0x88740000u;   // HDR10 PQ
+    }
+    s->fg = c.framegen;
+    s->mode = c.mode;
+    vs_str(s->preset, sizeof(s->preset), c.preset == 1 ? "fast" : c.preset == 2 ? "sharp" : "quality");
+    s->sharp = c.sharpness;
+    s->enhance = c.upscale;
+    s->overlay = c.overlay;
+    s->fps_lock = c.fps_lock;
+    char inert[sizeof(g_inert_reason)];
+    snprintf(inert, sizeof(inert), "%.*s", (int)sizeof(g_inert_reason) - 1, g_inert_reason);   // may change under us
+    vs_str(s->inert, sizeof(s->inert), inert);
+    if (g_fg_off || g_detected_60fps) vs_str(s->fg_state, sizeof(s->fg_state), "off");
+    if (g_fg_off || g_detected_60fps || inert[0]) vs_str(s->fg_reason, sizeof(s->fg_reason), inert[0] ? inert : "FG OFF");
+}
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -1953,6 +1988,7 @@ static void *io_thread(void *arg)
             }
         }
         dcb_mem_process_queue();
+        vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         if (a22_runtime_title()) a20_worker_tick();
 #if !BB_DIAG_ALLOC_A
         if (__atomic_load_n(&g_ref_mbuf_prereserve_req, __ATOMIC_ACQUIRE) &&
@@ -2307,6 +2343,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
     g_last = now;
     g_win_n++;
     g_fps_win_n++;
+    vs_frame();
     if (dt > g_win_max) g_win_max = dt;
 
     // 1.1: Update 3-tap median filter + EMA of real game frame interval (in us)
@@ -2330,6 +2367,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         uint32_t prev_rfps = __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE);
         uint32_t sm_rfps = prev_rfps ? (prev_rfps + cur_rfps) / 2u : cur_rfps;
         __atomic_store_n(&g_osd_real_fps_x10, sm_rfps, __ATOMIC_RELEASE);
+        vs_window(sm_rfps);
         // 1.4: Auto-detect 60 fps games during warmup (flips 30..120) before FG pacing begins
         if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && !g_detected_60fps) {
             g_detected_60fps = 1;
@@ -2682,6 +2720,8 @@ static int32_t flip_inner(uint32_t count, void *dcb[], uint32_t *dcbSz, void *cc
                     lg("SetFlipRate: restored handle=%d to game rate=%d (FG off/resources pending)\n", g_handle, g_game_flip_rate);
                 }
 
+                __atomic_fetch_add(&g_vs.fg_frames, 1u, __ATOMIC_RELAXED);   // session summary: frames / FG hits
+                if (can_fg8 && want_fg) __atomic_fetch_add(&g_vs.fg_hits, 1u, __ATOMIC_RELAXED);
                 if (can_fg8 && want_fg) {
                     g_inert_reason[0] = 0;
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
@@ -3528,6 +3568,15 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         diag_capture_dmem(&g_diag_early);
     // Start the asynchronous logger before startup checks/configuration can call lg().
     // plugin_load runs on GoldHEN's loader thread; opening probe.log there can SIGBUS.
+    {   // session summary: launch nonce, console id, firmware, DM at start (raw kernel calls), before the IO thread
+        vs_start(sceKernelGetProcessTime());
+        size_t dm_sz = sceKernelGetDirectMemorySize();
+        off_t dm_at = 0;
+        size_t dm_free = 0;
+        g_vs.dm_tot = (int)(dm_sz >> 20);
+        if (sceKernelAvailableDirectMemorySize(0, (off_t)dm_sz, 0x10000, (off_t)(uintptr_t)&dm_at, (size_t)(uintptr_t)&dm_free) == 0)
+            g_vs.dm_free = (int)(dm_free >> 20);
+    }
     io_start();
     crash_guard_check_on_load();
     cfg_reload_from_disk(1);
@@ -3640,6 +3689,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
         UNHOOK(sceKernelWaitEqueue);
     }
 #endif
+    vs_exit(sceKernelGetProcessTime(), ses_collect);   // session summary, end "exit"
     if (g_log) { fclose(g_log); g_log = NULL; }
     return 0;
 }
