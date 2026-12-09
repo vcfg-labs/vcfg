@@ -2742,7 +2742,7 @@ static void bundle_build(Buf *r, const char *cusa, const char *cid, const char *
 // A session answer asked for a bundle: keep the ask (it replaces an older one) until it is sent.
 static void bundle_ask(const unsigned char *sess, size_t sn)
 {
-    char cusa[16];
+    char cusa[16] = {0};
     bundle_json_str((const char *)sess, "cusa", cusa, sizeof(cusa));
     if (!is_cusa_id(cusa)) return;
     Buf b = { malloc(SESSION_MAX_BYTES + 32), 0, SESSION_MAX_BYTES + 32 };
