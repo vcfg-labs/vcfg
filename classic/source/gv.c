@@ -5414,7 +5414,7 @@ static void searchmode_set_locked(int locked)
         pm4_resume_policy(&R.rs, mv_done ? PM4_RS_PIECES : PM4_RS_PIECES_MAX, mv_done ? PM4_RS_GAP : GVS_SEARCH_GAP);
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (!mv_done && !__atomic_load_n(&Z.want_scan, __ATOMIC_ACQUIRE)) P.t_scan = 0;
-    P.empty = 0;
+    P.empty = 0; P.small = 0;
     g_scan_t_last = sceKernelGetProcessTime();
     lg("GVS LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)\n");
     gvw_note("LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)\n");
@@ -6067,7 +6067,7 @@ static void gvs_tick(uint64_t now)
             if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
             pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
             __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
-            P.empty = 0; P.t_scan = 0;
+            P.empty = 0; P.small = 0; P.t_scan = 0;
             lg("GVM pinned velocity %010llx not found within bound (%s): pin invalidated for this session, falling back to %s\n",
                (unsigned long long)p0, why, wcode ? "normal search" : "standard search without gv_wide (code slot empty)");
             gvw_note("PIN %010llx invalid for this session (%s): %s\n", (unsigned long long)p0, why,
@@ -6246,7 +6246,7 @@ void gv_probe_idle(int idle)
     idle = idle != 0;
     if (idle == g_probe_idle) return;
     g_probe_idle = idle;
-    if (!idle) P.empty = 0;
+    if (!idle) { P.empty = 0; P.small = 0; }
     lg("GVP frame-generator scans %s\n", idle ? "paused: the canvas does not run (FG off or canvas stopped)" : "resumed");
 }
 

@@ -93,6 +93,7 @@ void gv_egomo_cpu_stats(uint32_t *a, uint32_t *m, uint32_t *n) { *a = 400u; *m =
 """
 
 C_BODY = r"""
+static float gs_mv_m = 0.5f;   /* 0: every check of the game vectors says nothing (no trust is earned) */
 static uint32_t run_one(uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us, float reset)
 {
     sim_now += dt_us;
@@ -112,7 +113,7 @@ static uint32_t run_one(uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us, floa
     }
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
-        st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f;
+        st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = gs_mv_m;
         st[512 + 4 * j + 1] = 0.10f;
     }
     *(float *)(g_work + CV_RESET_OFFSET) = reset;
@@ -622,12 +623,12 @@ int main(int argc, char **argv)
     gov_cost(45000u, 45000u, 45000u, 36000u);
     gs_clear();
     { int k = 0; while (!seen("FG off for the session")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 1u && !seen("no faster than tier"));
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 2u && !seen("no faster than tier"));
     {
         uint64_t ch = gs_changes;
         log_clear();
         run_cost_for(600000000ull);
-        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 1u && gs_changes == ch && !seen("budget governor"));
+        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 2u && gs_changes == ch && !seen("budget governor"));
     }
 
     /* 10b. #83 (CUSA16596 beta19 probe.log:1668-1769, route 0, 30 fps): 20 fps with FG on tier 0 and on tier 1,
@@ -641,19 +642,67 @@ int main(int argc, char **argv)
     gs_clear();
     log_clear();
     { int k = 0; while (!seen("FG off for the session")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 1u && gs_changes <= 4u);
-    ASSERT(seen("trial of tier 1") && !seen("no faster than tier 0, back"));
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 2u && gs_changes <= 5u);
+    ASSERT(seen("trial of tier 1") && seen("of its own to confirm") && !seen("no faster than tier 0, back"));
     {
         uint64_t ch = gs_changes, off0 = gs_off, fr0 = gs_frames;
         log_clear();
         run_cost_for(900000000ull);
         printf("gov 83 (CUSA16596 route 0): changes=%llu meas=%llu off=%llu/%llu\n", gs_changes, gs_meas,
                gs_off - off0, gs_frames - fr0);
-        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 1u && gs_changes == ch && gs_off - off0 == gs_frames - fr0);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 2u && gs_changes == ch && gs_off - off0 == gs_frames - fr0);
         ASSERT(!seen("probe tier") && !seen("one window without FG") && !seen("budget governor"));
     }
     cv_gov_reset();
     ASSERT(!cv_gov_off_all && cv_gov_tier == CV_GOV_FULL);
+
+    /* 10c. review of #83 (finding 2): the verdict needs a window without FG of its own. The scene gets slower by
+       itself between the measurement and the trial (29.7 -> 20 fps without FG): the confirming window sees it, back
+       on tier 0 as before #83, FG stays on */
+    canvas_forget_pool();
+    arm_ownflow();
+    gov_cost(50000u, 50000u, 50000u, 33670u);
+    gs_clear();
+    log_clear();
+    { int k = 0; while (!cv_gov_dear) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    gov_cost(50000u, 50000u, 50000u, 50000u);
+    { int k = 0; while (cv_gov_dear) { ASSERT(++k <= GOV_OFF_F + 24u); run_cost(); } }
+    ASSERT(!cv_gov_off_all && cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
+    ASSERT(seen("not confirmed") && !seen("FG off for the session"));
+
+    /* 10d. review of #83 (finding 2): a change of the game's own rate after the verdict ends it (the rate-change reset
+       runs while FG is off for the session) */
+    gov_cost(50000u, 50000u, 50000u, 33670u);
+    cv_gov_reset();
+    { int k = 0; while (!cv_gov_off_all) { ASSERT(++k <= 8 * GOV_LONG_F + 2u * GOV_SET_F); run_cost(); } }
+    log_clear();
+    gov_cost(16683u, 16683u, 16683u, 16683u);
+    for (int i = 0; i < 2 * (int)CV_GOV_WIN; i++) run_cost();
+    ASSERT(!cv_gov_off_all && cv_gov_is60 == 1u && seen("rate changed: FG is no longer off"));
+    cv_gov_reset();
+
+    /* 10e. review of #81 (finding 1): a gvcache target waits for trust in the shadow, so its frames are route 0
+       and tier 1 is the cheapest. Every tier costs as in 10b, but FG never goes off for the session: with FG off no
+       shadow check would run and the target could never be trusted (route 1). As before #83: back on tier 0 */
+    canvas_forget_pool();
+    arm_std_mv();
+    V.seeded = 1; __atomic_add_fetch(&V.gen, 2u, __ATOMIC_ACQ_REL);
+    gs_mv_m = 0.f;
+    for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    ASSERT(V.ok && !gv_mvfg_trusted(V.gen) && cv_gov_vpend && cv_gov_route_id == 0u);
+    cv_gov_reset();
+    gov_cost(50000u, 50000u, 50000u, 33670u);
+    gs_clear();
+    log_clear();
+    { int k = 0; while (!seen("no faster than tier 0, back")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    ASSERT(V.ok && cv_gov_vpend && !cv_gov_off_all && !cv_gov_dear && cv_gov_tier == CV_GOV_FULL);
+    ASSERT(!seen("of its own to confirm") && !seen("FG off for the session"));
+    /* the motion source changes while off for the session: the verdict ends */
+    cv_gov_off_all = 1u; cv_gov_tier = CV_GOV_OFF;
+    cv_gov_route(cv_gov_route_id ^ 1u);
+    ASSERT(!cv_gov_off_all);
+    gs_mv_m = 0.5f;
+    cv_gov_reset();
 
     /* 11. review: the game's own rate changes while the window without generation is collected (a 60 fps scene):
        the measurement is cancelled and the tier it started from works again */
