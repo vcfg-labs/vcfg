@@ -193,6 +193,9 @@ class App(ctypes.Structure):
         ("update_path", ctypes.c_char * 64),
         ("upd_can_rollback", ctypes.c_int),
         ("upd_prev_ver", ctypes.c_char * 32),
+        ("pro_try", ctypes.c_int),
+        ("fg_path", ctypes.c_int),
+        ("console_id", ctypes.c_char * 12),
     ]
 
 

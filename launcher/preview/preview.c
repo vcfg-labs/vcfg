@@ -31,6 +31,7 @@ __declspec(dllexport) int vcfg_preview(uint32_t *px, int w, int h, const uint8_t
     }
     a->ngames = ngames;
     ui_memcpy(a->version, "2.26", 5);
+    ui_memcpy(a->console_id, "A1B2C3D4", 9);
     a->dark_theme = (scene == 9) ? 0 : 1;
     a->tab = scene == 2 ? TAB_DEFAULTS : scene == 3 ? TAB_OVERLAY : scene == 4 ? TAB_INSTALL :
              (scene >= 6 && scene <= 9) ? TAB_DEV : (scene >= 10 && scene <= 12) ? TAB_BETA : TAB_GAMES;

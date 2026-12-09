@@ -1767,7 +1767,7 @@ static int vov_ready(void)
     vov_init_size((uint8_t *)mem, vsz);
     vov_read_title(g_vov_title, sizeof(g_vov_title));
     if (!g_vov_title[0]) vov_cpy(g_vov_title, g_title_id, sizeof(g_vov_title));
-    lg("overlay: ready at %p, %u KB (%u bitmaps), title '%s'\n", mem, (unsigned)(vsz >> 10), (unsigned)(vsz >= 2u * VOV_BUF_SZ ? (vsz / VOV_BUF_SZ < VOV_NBUF ? vsz / VOV_BUF_SZ : VOV_NBUF) : 1u), g_vov_title);
+    lg("overlay: ready at %p, %u KB (%u bitmaps), title %s\n", mem, (unsigned)(vsz >> 10), (unsigned)(vsz >= 2u * VOV_BUF_SZ ? (vsz / VOV_BUF_SZ < VOV_NBUF ? vsz / VOV_BUF_SZ : VOV_NBUF) : 1u), g_title_id);   // the id, never the game's name
     __atomic_store_n(&g_vov_state, 1, __ATOMIC_RELEASE);
     return 1;
 }
@@ -5781,6 +5781,17 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE), on = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED);
     vs_str(s->fg_state, sizeof(s->fg_state), hold ? "hold" : on ? "on" : "off");
     if (!on) vs_str(s->fg_reason, sizeof(s->fg_reason), hold ? "FG60 HOLD" : inert);
+    // apply_reason (session-v1.md "Apply reasons"): the first rule that holds; none: the launcher's token (vs_fill_rt)
+    char ar[33] = "";
+    if (!g_known_game && !c.framegen) vs_str(ar, sizeof(ar), "UNSUPPORTED_TITLE");
+    else if (g_adapt_early_crashes >= 2 && !c.framegen) vs_str(ar, sizeof(ar), "CRASH_GUARD_FG_OFF");
+    else if (g_safe_never) vs_str(ar, sizeof(ar), "SAFE_GIVEN_UP");
+    else if (g_pro_cls_off) vs_str(ar, sizeof(ar), "PRO_CLASSIC_STRIKE");
+    else if (g_bw && g_bh && !fg_res_supported(g_bw, g_bh)) snprintf(ar, sizeof(ar), "RES_REJECT_%uX%u", g_bw, g_bh);
+    else if (g_pro_cls && !strcmp(g_cv_fail_tag, "CANVAS RES")) vs_str(ar, sizeof(ar), "PRO_RES_TO_CLASSIC");
+    else if (g_cfg.fg_path == FGP_NEW && g_fgp_want == FGP_CLASSIC && g_is_neo > 0) vs_str(ar, sizeof(ar), "FG_PIN_CLASSIC");
+    else if (!on && !hold) vs_reason_from_inert(ar, inert, s->w, s->h);
+    vs_str(s->apply_reason, sizeof(s->apply_reason), ar);
 }
 
 static void *io_thread(void *arg)
@@ -10942,7 +10953,7 @@ static void *pad_poll_thread(void *arg)
             if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
             handle = scePadGetHandle(uid, 0, 0);
             if (handle < 0) { sceKernelUsleep(1000000); continue; }
-            lg("pad poll: user %d handle %d\n", (int)uid, (int)handle);
+            lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             errs = 0;
         }
 #if VCFG_DEV_REMOTE

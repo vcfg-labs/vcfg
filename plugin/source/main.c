@@ -1952,6 +1952,13 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     vs_str(s->inert, sizeof(s->inert), inert);
     if (g_fg_off || g_detected_60fps) vs_str(s->fg_state, sizeof(s->fg_state), "off");
     if (g_fg_off || g_detected_60fps || inert[0]) vs_str(s->fg_reason, sizeof(s->fg_reason), inert[0] ? inert : "FG OFF");
+    // apply_reason (session-v1.md "Apply reasons"): the first rule that holds; none: the launcher's token (vs_fill_rt).
+    // The crash guard also clears g_known_game, so it goes first.
+    char ar[33] = "";
+    if (g_passive_mode && g_crash_fail_count > 0) vs_str(ar, sizeof(ar), "CRASH_GUARD_FG_OFF");
+    else if (!g_known_game && !c.framegen) vs_str(ar, sizeof(ar), "UNSUPPORTED_TITLE");
+    else vs_reason_from_inert(ar, inert, s->w, s->h);
+    vs_str(s->apply_reason, sizeof(s->apply_reason), ar);
 }
 
 static void *io_thread(void *arg)
@@ -3450,7 +3457,7 @@ static void *pad_poll_thread(void *arg)
             if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
             handle = scePadGetHandle(uid, 0, 0);
             if (handle < 0) { sceKernelUsleep(1000000); continue; }
-            lg("pad poll: user %d handle %d\n", (int)uid, (int)handle);
+            lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             errs = 0;
         }
         PadDataRaw st;

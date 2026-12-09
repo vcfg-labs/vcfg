@@ -36,7 +36,7 @@ def main() -> int:
     assert len(rm) == 3, "expected exactly 3 remove calls"
     assert "n == 0 || n > SESSION_MAX_BYTES" in sess[: rm[0]], "first remove must be the empty/oversize branch"
     assert re.search(r"if \(rc == 0\) \{ remove\(p\); sent\+\+;", sess), "delete not tied to rc == 0"
-    assert re.search(r"if \(rc != -10\) \{ kept\+\+; break; \}", sess), "no stop on network failure"
+    assert re.search(r"if \(rc != -10\) \{ kept\+\+; (net_down = 1; )?break; \}", sess), "no stop on network failure"
     refuse = sess[sess.index("rc != -10"):]
     assert re.search(r"g_net_last_status == 400 \|\| g_net_last_status == 413\) \{[^}]*remove\(p\);", refuse), \
         "400/413 must drop the file"
