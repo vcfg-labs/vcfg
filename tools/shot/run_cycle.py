@@ -32,6 +32,7 @@ Exit codes: 0 = every step confirmed; 1 = a step failed (run.json says which); 2
 import argparse
 import ftplib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -178,19 +179,22 @@ def probe_since(base: str, text: str) -> str:
 
 
 def has_line(text: str, key: str, title: str = "") -> bool:
-    return any(key in ln and (not title or f"title={title}" in ln) for ln in text.splitlines())
+    """A line with `key` and, when `title` is given, the title id as a token ('... remote control on for CUSA03173')."""
+    tok = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(title)}(?![A-Za-z0-9_])") if title else None
+    return any(key in ln and (tok is None or tok.search(ln)) for ln in text.splitlines())
 
 
-def wait_line(mark, key: str, title: str, seconds: float, base: str = "", poll: float = 2.0) -> str:
+def wait_line(mark, key: str, title: str, seconds: float, base="", poll: float = 2.0) -> str:
     """Wait for a plugin line containing `key`; returns the source that showed it ('live', 'probe.log') or ''.
 
     The live log (this run's part) is read every `poll` s; probe.log, whose lines come from every run, only for
-    this launch (what it gained since `base`) and for `title=<title>`, and over FTP every PROBE_POLL s at most."""
+    this launch (what it gained since `base`) and for the title id, and over FTP every PROBE_POLL s at most.
+    base None (probe.log was not readable before the launch): probe.log is not used."""
     end = time.time() + seconds
     while True:
         if key in ps4ctl.live_since(mark):
             return "live"
-        if time.time() - _last_probe[0] >= max(PROBE_POLL, poll):
+        if base is not None and time.time() - _last_probe[0] >= max(PROBE_POLL, poll):
             _last_probe[0] = time.time()
             if has_line(probe_since(base, probe_log()), key, title):
                 return "probe.log"
@@ -219,6 +223,10 @@ def ensure_pad_hook(journal: dict) -> None:
             ftp.quit()
         except ftplib.all_errors:
             pass
+
+
+class _NotReady(Exception):
+    pass
 
 
 def remove_pad_hook() -> None:
@@ -368,22 +376,26 @@ def main() -> int:
         if not step("plugins pushed", rc == 0, a.push + (" --dev" if dev else "")):
             return finish("the plugin push failed: nothing launched", 1)
 
-    probe_base = ""
-    if how != "none":
-        try:
-            ensure_pad_hook(journal)
-        except (RuntimeError, *ftplib.all_errors) as e:
-            step("pad hook flag", False, str(e))
-            return finish("FAILED: the console is not ready for a drive run", 1)
-        step("pad hook flag", True, f"{PAD_HOOK} {journal['pad_hook']}")
-        probe_base = probe_log()
-
-    mark = ps4ctl.live_mark()
+    probe_base = None
+    mark = None
     failed = False
     unknown_launch = False
     no_pad = False
+    not_ready = False
     started = {}      # 'app_id' appears the moment the launch answers: an interrupted wait still knows what to close
     try:
+        if how != "none":
+            try:
+                ensure_pad_hook(journal)
+            except (RuntimeError, *ftplib.all_errors) as e:
+                step("pad hook flag", False, str(e))
+                not_ready = True
+                raise _NotReady
+            step("pad hook flag", True, f"{PAD_HOOK} {journal['pad_hook']}")
+            probe_base = probe_log() or None
+            if probe_base is None:
+                print("note: probe.log could not be read before the launch: only the live log is used for the dev and pad hook lines", flush=True)
+        mark = ps4ctl.live_mark()
         rc, _ = ps4ctl.sys_launch(a.title, state=started)
         note = f"app id {started['app_id']:08x}" if started.get("app_id") else "no app id"
         if rc == 3:
@@ -445,6 +457,8 @@ def main() -> int:
                     time.sleep(max(run_end - time.time(), 0))
                 if not step("still the running title", ps4ctl.running(a.title)):
                     failed = True
+    except _NotReady:
+        pass
     except KeyboardInterrupt:
         step("interrupted", False, "Ctrl+C")
         failed = True
@@ -452,6 +466,13 @@ def main() -> int:
         step("error", False, repr(e))
         failed = True
     finally:
+        if journal.get("pad_hook") == "created":
+            try:
+                remove_pad_hook()
+                step("pad hook flag removed", True, PAD_HOOK)
+            except Exception as e:
+                step("pad hook flag removed", False, repr(e))
+                failed = True
         app_id = started.get("app_id", 0)
         if app_id:
             try:
@@ -466,13 +487,9 @@ def main() -> int:
             ps4ctl.clear_commands()
         except ftplib.all_errors:
             pass
-        if journal.get("pad_hook") == "created":
-            try:
-                remove_pad_hook()
-                step("pad hook flag removed", True, PAD_HOOK)
-            except ftplib.all_errors as e:
-                step("pad hook flag removed", False, str(e))
-                failed = True
+
+    if not_ready:
+        return finish("FAILED: the console is not ready for a drive run", 1)
 
     try:
         got, lost = collect(a.title, out)
@@ -481,7 +498,7 @@ def main() -> int:
     journal["files"] = got
     if not step("logs downloaded", bool(got) and not lost, f"{len(got)} received" + ("; failed: " + "; ".join(lost) if lost else "")):
         failed = True
-    part = ps4ctl.live_since(mark)
+    part = ps4ctl.live_since(mark) if mark else ""
     (out / "live-vcfg.log").write_text(part, encoding="utf-8")
     if not step("live log part", bool(part.strip()), f"{len(part.splitlines())} lines"):
         failed = True
