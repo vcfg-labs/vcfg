@@ -70,12 +70,11 @@ REG_FMT_BLOCK = extract_between(
     "uint32_t fam = attr->format >> 24",
     "vov_set_hdr(",
 )
-LATENCY_FG_EXPR_M = re.search(
-    r"\(unsigned long long\)g_lat_n,\s*(.+?),\s*g_cfg\.preset,\s*pend_max\);",
-    MAIN_C,
-)
+# The LATENCY "FG" token is "off" whenever FG is not set up (lat_fg_set); with it set up the token comes from the
+# generated frames on screen (fg_state.h, tools/tests/test_fg_state.py). The sim checks the set-up term.
+LATENCY_FG_EXPR_M = re.search(r"int lat_fg_set = (\(.+?\));", MAIN_C)
 assert LATENCY_FG_EXPR_M is not None, "Could not find LATENCY FG expression in classic/source/main.c"
-LATENCY_FG_EXPR = LATENCY_FG_EXPR_M.group(1)
+LATENCY_FG_EXPR = LATENCY_FG_EXPR_M.group(1) + ' ? "on" : "off"'
 REG_BUF_LOOP = extract_between(
     REG_HOOK_SRC,
     "for (int i = 0; addresses && i < bufferNum && startIndex + i < 16; i++) {",
@@ -120,7 +119,10 @@ HOOKS_DECLS = "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n" + 
     "#define SHAVE_MAX ",
     "// ---- Lock-free API flight ring buffer",
 ).replace(  # GAME OOM crash flag: read only by the crash handler, which this harness does not build
-    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom")
+    "static int g_crash_game_oom", "static int __attribute__((unused)) g_crash_game_oom",
+).replace(  # own data bounds: their user (vcfg_probe_set_self in debug_hooks_install) is not extracted
+    "static uintptr_t g_self_data_s = 0, g_self_data_e = 0;",
+    "static uintptr_t __attribute__((unused)) g_self_data_s = 0, __attribute__((unused)) g_self_data_e = 0;")
 HOOKS_VMAP = extract_between(
     HOOKS_H,
     "// ---- Tracked FlexibleMemory-backed virtual ranges ----",

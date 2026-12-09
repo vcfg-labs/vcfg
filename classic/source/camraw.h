@@ -250,8 +250,8 @@ static void camraw_frame_end(void)
                 // R6b: round 6 asked for WB_ONION and refused the camera buffer (DirectMemory of another memory type)
                 uint32_t how = !okv ? 0u : mem_ok((uintptr_t)va, cb, PROT_CPU_READ | MEM_WB_ONION) ? 1u
                              : mem_ok((uintptr_t)va, cb, PROT_CPU_READ) ? 2u : mem_ok((uintptr_t)va, cb, PROT_GPU_READ) ? 3u : 0u;
+                if ((how == 1u || how == 2u) && !vcfg_probe_copy(fr->data[fr->nbuf], (const void *)(uintptr_t)va, cb)) how = 0u;   // page gone: skip buffer
                 if (how == 1u || how == 2u) {
-                    memcpy(fr->data[fr->nbuf], (const void *)(uintptr_t)va, cb);
                     bh->bytes = cb;
                     fr->copied++;
                 }

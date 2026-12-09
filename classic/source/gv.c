@@ -290,7 +290,7 @@ static void late_submit(void *const dcb[], const uint32_t *dcbSz)
     uint32_t cmp = sz / 4u < GV_LATE_DW ? sz / 4u : GV_LATE_DW;
     if (((uintptr_t)dcb[0] & 3u) || !pm4_readable(dcb[0], (size_t)cmp * 4u, NULL)) return;
     g_late.p = (const uint32_t *)dcb[0]; g_late.ndw = sz / 4u; g_late.cmp = cmp;
-    memcpy(g_late.sub, dcb[0], (size_t)cmp * 4u);
+    if (!vcfg_probe_copy(g_late.sub, dcb[0], (size_t)cmp * 4u)) return;   // game page gone between mem_ok and read: state stays 0
     g_late.t_sub = sceKernelGetProcessTime();
     g_late.t_flip = 0;
     g_late.state = 1;
@@ -299,7 +299,7 @@ static void late_flip(void)
 {
     if (g_late.state != 1) return;
     if (!pm4_readable(g_late.p, (size_t)g_late.cmp * 4u, NULL)) { g_late.state = 0; return; }
-    memcpy(g_late.flip, g_late.p, (size_t)g_late.cmp * 4u);
+    if (!vcfg_probe_copy(g_late.flip, g_late.p, (size_t)g_late.cmp * 4u)) { g_late.state = 0; return; }
     g_late.t_flip = sceKernelGetProcessTime();
     uint32_t ch = 0;
     for (uint32_t i = 0; i < g_late.cmp; i++) ch += g_late.sub[i] != g_late.flip[i];
@@ -3311,7 +3311,7 @@ static int mvfg_pick_wide(uint64_t now)
         int same = V.ok && V.wide && V.hyp == hi && V.addr == c->base && V.d.pitch == c->cap.pitch &&
                    V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h;
 #if GV_FIT
-        same = same && !memcmp(&V.dec, &h[hi], sizeof(V.dec));   // the fit put another decode at this index
+        same = same && !memcmp(&V.dec, &h[hi], sizeof(V.dec));   // the fit put another decode at this index // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: gvw_dec_t compared bytewise on purpose
 #endif
         if (!same) {
             __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
@@ -3786,8 +3786,11 @@ static void walk_slog(const pm4_resume_t *rs)
 // every 10th) and a summary whenever the scan took more than one frame or restarted
 static void walk_log(const pm4_resume_t *rs)
 {
-    static const char *why[] = { "one frame", "complete", "piece limit", "no progress (the part before the cursor alone "
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wstring-concatenation"   // intentional: one message split over two lines
+    static const char *why[] = { "one frame", "complete", "piece limit", "no progress (the part before the cursor alone " // NOLINT(bugprone-suspicious-missing-comma): false positive: literal concatenation is intended
                                  "takes the budget)", "the frame structure changed", "another abort" };
+#pragma clang diagnostic pop
     if (rs->npiece <= 1u && !rs->restarts && rs->result != PM4_RS_CHANGED) return;
     uint32_t cov = 0, maxus = 0, sum = 0;
     int detail = P.scans <= 20u || P.scans % 10u == 0u;
@@ -4981,7 +4984,7 @@ static void gvc_confirm(void)
             if (g_mvsearch) g_sum_found_req = 1;   // the FOUND SUMMARY (gvs_tick)
             vn_event(VN_CONF, 0, 0);
             if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile ||
-                GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0))
+                GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0)) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: bitwise float compare on purpose
                 dirty = 1;
             GC.v = e;
             GC.v_f0 = 1; gvc_v_confirmed();

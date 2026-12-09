@@ -263,7 +263,9 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     if (ok && srt_full) {
         ok = mem_ok((uintptr_t)va, (size_t)ndw * 4u, CF_CPU_NEED);
         if (ok) {
-            memcpy(words, (const void *)(uintptr_t)va, (size_t)ndw * 4u);
+            ok = vcfg_probe_copy(words, (const void *)(uintptr_t)va, (size_t)ndw * 4u);
+        }
+        if (ok) {
             if (nalt > 0u && cfx > 0.f) {
                 uint32_t tod = od; uint8_t tlay = layout; cam_vp_t tvp;
                 int want_w = !GCAM.cand[ci].cam_rel;
@@ -275,7 +277,10 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
                     if (andw > 1024u) andw = 1024u;
                     if (alt_va[a] < 0x100000ull || alt_va[a] >= (1ull << 47) || (alt_va[a] & 3ull) || andw < 16u) continue;
                     if (!mem_ok((uintptr_t)alt_va[a], (size_t)andw * 4u, CF_CPU_NEED)) continue;
-                    const uint32_t *aw = (const uint32_t *)(uintptr_t)alt_va[a];
+                    // game memory: probe-copy into the static scratch (g_lock held here, single user), run on the copy
+                    static uint32_t s_cf_alt[1024];
+                    if (!vcfg_probe_copy(s_cf_alt, (const void *)(uintptr_t)alt_va[a], (size_t)andw * 4u)) continue;
+                    const uint32_t *aw = s_cf_alt;
                     if (cam_refind_at(aw, andw, cfx, cfy, czm, &tod, &tlay)) {
                         int qa = (!want_w || (cam_extract_vp_at(aw, andw, tod, tlay, &tvp) && !tvp.cam_rel)) ? 2 : 1;
                         if (qa > best_q) {
@@ -292,15 +297,15 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
              mem_ok((uintptr_t)(va + (uint64_t)od * 4ull), 64u, CF_CPU_NEED) &&
              (!pair || mem_ok((uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u, PROT_CPU_READ | MEM_WB_ONION));
         if (ok) {
-            memcpy(words + od, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
-            if (pair) memcpy(words + pd, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
+            ok = vcfg_probe_copy(words + od, (const void *)(uintptr_t)(va + (uint64_t)od * 4ull), 64u);
+            if (ok && pair) ok = vcfg_probe_copy(words + pd, (const void *)(uintptr_t)(va + (uint64_t)(uint32_t)pd * 4ull), 64u);
         }
     }
     if (ok && (layout & CAM_LAYOUT_SPLIT)) {   // camsplit: the World block of the per-object buffer too
         int64_t wd = (int64_t)od + 4 * (int64_t)CAM_SPLIT_K(layout);
         ok = wd >= 0 && (uint64_t)wd + 16u <= ndw && (uint64_t)wd + 16u <= 1024u &&
              mem_ok((uintptr_t)(va + (uint64_t)wd * 4ull), 64u, CF_CPU_NEED);
-        if (ok) memcpy(words + wd, (const void *)(uintptr_t)(va + (uint64_t)wd * 4ull), 64u);
+        if (ok) ok = vcfg_probe_copy(words + wd, (const void *)(uintptr_t)(va + (uint64_t)wd * 4ull), 64u);
     }
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     if (!ok) { CF.nocopy++; CF.ok = 0; return 0; }

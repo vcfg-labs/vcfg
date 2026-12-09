@@ -14,7 +14,7 @@ int pthread_sigmask(int how, const void *set, void *oset);
 typedef struct { volatile int tid; void *jb[5]; uint32_t mxcsr; uint16_t fcw; } pg_slot_t;
 static pg_slot_t g_pg[PG_SLOTS];
 static volatile uint32_t g_pg_hits;
-static volatile uintptr_t g_pg_self_s, g_pg_self_e;   // the plugin's own module (0, 0 = unknown: that check is skipped)
+static volatile uintptr_t g_pg_self_s, g_pg_self_e, g_pg_self_ds, g_pg_self_de;   // the plugin's own module (0, 0 = unknown: that check is skipped)
 #define PG_MIN_ADDR 0x10000u                          // below: NULL page (a NULL-based deref), never the race
 typedef struct { uintptr_t addr, rip; int tid; volatile int ready; } pg_rec_t;
 static pg_rec_t g_pg_rec[VCFG_PROBE_NREC];            // the first recovered faults, written once in the handler
@@ -74,6 +74,8 @@ void vcfg_probe_recover(int sig, const void *info, const void *uctx)
     if (addr < PG_MIN_ADDR) return;                                                   // NULL page / no siginfo: a bug
     uintptr_t ss = __atomic_load_n(&g_pg_self_s, __ATOMIC_RELAXED), se = __atomic_load_n(&g_pg_self_e, __ATOMIC_RELAXED);
     if (se > ss && addr >= ss && addr < se) return;                                   // the plugin's own module: a bug
+    uintptr_t ds = __atomic_load_n(&g_pg_self_ds, __ATOMIC_RELAXED), de = __atomic_load_n(&g_pg_self_de, __ATOMIC_RELAXED);
+    if (de > ds && addr >= ds && addr < de) return;                                   // own data/bss: a bug as well
     uint32_t k = __atomic_fetch_add(&g_pg_nrec, 1u, __ATOMIC_RELAXED);
     if (k < VCFG_PROBE_NREC) {
         g_pg_rec[k].addr = addr;
@@ -84,8 +86,10 @@ void vcfg_probe_recover(int sig, const void *info, const void *uctx)
     __builtin_longjmp(g_pg[slot].jb, 1);
 }
 
-void vcfg_probe_set_self(uintptr_t s, uintptr_t e)
+void vcfg_probe_set_self(uintptr_t s, uintptr_t e, uintptr_t ds, uintptr_t de)
 {
+    __atomic_store_n(&g_pg_self_ds, ds, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pg_self_de, de, __ATOMIC_RELAXED);
     __atomic_store_n(&g_pg_self_s, s, __ATOMIC_RELAXED);
     __atomic_store_n(&g_pg_self_e, e, __ATOMIC_RELAXED);
 }

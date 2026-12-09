@@ -6,7 +6,7 @@
 // callback, the crash signal handler (debug_hooks.h crash_sig_handler -> vcfg_probe_recover) jumps back here, no
 // crash report is written, and vcfg_probe_call returns 0 (the caller treats the data as gone). A fault outside an
 // armed guard, or on any other thread, keeps the normal crash report. So does a guarded fault that does not look like
-// that race: si_addr below 0x10000 (NULL page) or inside the plugin's own module (a plugin bug, e.g. in a pm4 walker
+// that race: si_addr below 0x10000 (NULL page) or inside the plugin's own module, text or data/bss (a plugin bug, e.g. in a pm4 walker
 // callback) is reported, not hidden. Plugin heap blocks come from the game's libc malloc (no own range): not
 // distinguishable cheaply, so a plugin bug on its own heap is still recovered (logged: vcfg_probe_fault_fmt).
 //
@@ -29,7 +29,7 @@ int vcfg_probe_call(void (*fn)(void *), void *arg);   // 1 = fn ran to the end, 
 // signal handler only: longjmps if this thread is guarded AND the fault looks like the vanished-game-page race
 // (SIGSEGV / SIGBUS, si_addr >= 0x10000, si_addr outside the plugin's own module). info = siginfo, uctx = ucontext.
 void vcfg_probe_recover(int sig, const void *info, const void *uctx);
-void vcfg_probe_set_self(uintptr_t s, uintptr_t e);   // the plugin's own module bounds (debug_hooks_install)
+void vcfg_probe_set_self(uintptr_t s, uintptr_t e, uintptr_t ds, uintptr_t de);   // own module: text s..e, data/bss ds..de (0, 0 = unknown); debug_hooks_install
 unsigned vcfg_probe_hits(void);                        // faults recovered so far (diagnostics)
 // Not signal context: formats the recovered-fault records (the first VCFG_PROBE_NREC ever) not yet returned through
 // *cursor (the caller's own cursor, start 0). Returns the length written, 0 = nothing new.
@@ -38,7 +38,7 @@ size_t vcfg_probe_fault_fmt(char *out, size_t cap, unsigned *cursor);
 #define VCFG_PROBE_GUARD 0
 static inline int vcfg_probe_call(void (*fn)(void *), void *arg) { fn(arg); return 1; }
 static inline void vcfg_probe_recover(int sig, const void *info, const void *uctx) { (void)sig; (void)info; (void)uctx; }
-static inline void vcfg_probe_set_self(uintptr_t s, uintptr_t e) { (void)s; (void)e; }
+static inline void vcfg_probe_set_self(uintptr_t s, uintptr_t e, uintptr_t ds, uintptr_t de) { (void)s; (void)e; (void)ds; (void)de; }
 static inline unsigned vcfg_probe_hits(void) { return 0u; }
 static inline size_t vcfg_probe_fault_fmt(char *out, size_t cap, unsigned *cursor) { (void)out; (void)cap; (void)cursor; return 0; }
 #endif

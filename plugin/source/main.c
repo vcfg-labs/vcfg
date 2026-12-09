@@ -202,7 +202,7 @@ static int32_t sceKernelMapNamedDirectMemory_hook(void **addr, size_t length, in
 
 static volatile int g_in_submit = 0;
 static volatile uint32_t g_wl_direct[2], g_wl_nested[2], g_vo_submit_flips = 0;
-static int g_diag_hooks = 0, g_pad_state_hooked = 0, g_pad_read_hooked = 0;
+static int g_diag_hooks = 0;
 
 static FILE *g_log = NULL;
 static uint64_t g_freq = 0, g_t0 = 0, g_last = 0, g_win_t = 0, g_fps_win_t = 0;
@@ -422,7 +422,7 @@ static uint32_t g_gpu_sz = GPU_SZ_BASE;
 #define DCB8_SZ  0x1000u
 static uint8_t *g_gpu = NULL;
 static uint8_t *g_work = NULL;
-static uint64_t g_slot_cpu[4], g_ts_slot_seen = 0, g_ts_first = 0, g_ts_cpu_first = 0, g_ts_last = 0, g_ts_cpu_last = 0, g_ts_sum = 0;
+static uint64_t g_slot_cpu[4], g_ts_slot_seen = 0, g_ts_first = 0, g_ts_cpu_first = 0, g_ts_last = 0, g_ts_cpu_last = 0;
 static uint32_t g_ts_n = 0;
 static uint64_t g_praw[12];
 static uint64_t g_ts_pass[4], g_pp[10], g_ts_span = 0, g_ts_span_max = 0;
@@ -435,6 +435,13 @@ static int g_deferred_ref_gpu = 0;
 
 static void *g_pre_gpu = NULL, *g_pre_work = NULL;
 #define WORK_SZ 0x220000u
+// late_dm work DirectMemory return after the mbuf give-up. Only a gpu_init allocation is returned (g_pre_work keeps phys -1).
+// g_work_retire: 0 none, 1 requested (bb_io), 2 detached (submit thread set g_work = NULL), 3 released, 4 retained.
+static long g_work_phys = -1;
+static void *g_work_va = NULL;
+static volatile uint32_t g_work_retire = 0;
+static uint32_t g_work_retire_flip = 0;
+static int g_mbuf_fail_test = 0; // test-only profile key mbuf_fail_test=1: alloc_mbufs returns NULL so the ladder gives up
 _Static_assert(W8_END <= WORK_SZ, "mode 8 work memory layout does not fit WORK_SZ");
 _Static_assert(DCB8_OFF + 4 * DCB8_SZ <= GPU_SZ, "mode 8 DCB areas do not fit GPU_SZ");
 
@@ -469,8 +476,10 @@ static size_t g_mbuf_stride = 0;
 static volatile int g_ref_dmem_scan_done = 0;
 // REF may need the extra display surface reserved before the renderer fragments Garlic.
 // Perform this on bb_io after plugin_load returns; never allocate it on GoldHEN's loader thread.
+#if !BB_DIAG_ALLOC_A
 static volatile uint32_t g_ref_mbuf_prereserve_req = 0;
 static uint64_t g_ref_mbuf_prereserve_after_us = 0;
+#endif
 static void *pre_mem_load(void)
 {
     return __atomic_load_n(&g_pre_mem, __ATOMIC_ACQUIRE);
@@ -503,7 +512,8 @@ static void fg_cfg_read(fg_config_t *out)
 _Static_assert(sizeof(long) == 8 && sizeof(size_t) == 8 && sizeof(void *) == 8,
                "bb_probe DirectMemory declarations require the console LP64 ABI");
 
-static void *alloc_dm_ex(size_t len, size_t align, int type, int high_mem, size_t min_free_after)
+// phys_out (may be NULL) receives the physical base only after a successful map, so the caller can release it later.
+static void *alloc_dm_core(size_t len, size_t align, int type, int high_mem, size_t min_free_after, long *phys_out)
 {
 #if BB_DIAG_ALLOC_A
     if (a22_runtime_title()) return NULL;
@@ -548,7 +558,12 @@ static void *alloc_dm_ex(size_t len, size_t align, int type, int high_mem, size_
     lg("dm OK range=[0x%lx,0x%zx) phys=0x%lx len=0x%zx align=0x%zx type=%d reserve=0x%zx va=%p\n",
        (unsigned long)start_hi, dm_sz, (unsigned long)phys, len, align, type, min_free_after, addr);
     memset(addr, 0, len);
+    if (phys_out) *phys_out = phys;
     return addr;
+}
+static void *alloc_dm_ex(size_t len, size_t align, int type, int high_mem, size_t min_free_after)
+{
+    return alloc_dm_core(len, align, type, high_mem, min_free_after, NULL);
 }
 void *alloc_dm(size_t len, size_t align, int type);
 void *alloc_dm(size_t len, size_t align, int type)
@@ -756,7 +771,14 @@ static void gpu_init(void)
             }
         }
     }
-    g_work = (uint8_t *)(g_pre_work ? g_pre_work : alloc_dm(WORK_SZ, 0x10000, 0));
+    if (g_pre_work) {
+        g_work = (uint8_t *)g_pre_work;
+    } else {
+        // Same arguments as alloc_dm(WORK_SZ, 0x10000, 0); the physical base is kept for the late_dm return.
+        long wphys = -1;
+        g_work = (uint8_t *)alloc_dm_core(WORK_SZ, 0x10000, 0, g_prof.high_mem_alloc, 0, &wphys);
+        if (g_work) { g_work_phys = wphys; g_work_va = g_work; }
+    }
     if (!g_work) {
         // FG needs g_work (can_fg8); the mid-buffer request is gated on it too, so nothing more is allocated.
         snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO DMEM GPU");
@@ -1344,32 +1366,7 @@ static int is_strict_cusa_id(const char *s)
     return 1;
 }
 
-static int ini_parse_kv_int(const char *s, char *key, size_t key_cap, int *val_out)
-{
-    while (*s == ' ' || *s == '\t') s++;
-    size_t k = 0;
-    while (*s && *s != '=' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') {
-        if (k + 1u < key_cap) key[k++] = *s;
-        s++;
-    }
-    key[k] = 0;
-    if (k == 0) return 0;
-    while (*s == ' ' || *s == '\t') s++;
-    if (*s != '=') return 0;
-    s++;
-    while (*s == ' ' || *s == '\t') s++;
-    int neg = 0;
-    if (*s == '-' || *s == '+') { neg = (*s == '-'); s++; }
-    if (*s < '0' || *s > '9') return 0;
-    int64_t v = 0;
-    while (*s >= '0' && *s <= '9') {
-        v = v * 10 + (*s - '0');
-        if (v > 0x7FFFFFFFLL) v = 0x7FFFFFFFLL;
-        s++;
-    }
-    *val_out = (int)(neg ? -v : v);
-    return 1;
-}
+#include "ini_kv.h"   // ini_parse_kv_int (moved out unchanged so tools/fuzz/ini_kv_fuzz.c can fuzz it)
 
 static void init_title_id(void)
 {
@@ -1421,6 +1418,7 @@ static void init_title_id(void)
                         else if (strcmp(key, "high_mem_alloc") == 0) g_prof.high_mem_alloc = (v != 0);
                         else if (strcmp(key, "late_mbuf_reg") == 0) g_prof.late_mbuf_reg = (v != 0);
                         else if (strcmp(key, "late_dm") == 0) g_prof.late_dm = (v != 0);
+                        else if (strcmp(key, "mbuf_fail_test") == 0) g_mbuf_fail_test = (v != 0);
                         else if (strcmp(key, "target_fps") == 0) g_prof.target_fps = v;
                     }
                     if (!sv) break;
@@ -1546,6 +1544,8 @@ static int parse_ini_file(const char *path, fg_config_t *c, uint32_t *hash_io)
                 else if (strcmp(key, "menu_hold_ms") == 0) c->menu_hold_ms = val < 500 ? 500 : (val > 10000 ? 10000 : val);
                 else if (strcmp(key, "menu_opacity") == 0) c->menu_opacity = val < 20 ? 20 : (val > 100 ? 100 : val);
                 else if (strcmp(key, "overlay") == 0) c->overlay = val < 0 ? 0 : (val > 8 ? 8 : val);
+                // test-only (L2 seeds only config ini): latch on, a later file never clears the profile key
+                else if (strcmp(key, "mbuf_fail_test") == 0 && val) g_mbuf_fail_test = 1;
             }
         }
         if (!saved) break;
@@ -1606,6 +1606,10 @@ static void *alloc_mbufs(size_t total)
     int late_dm = g_prof.late_dm;
     // late_dm: same ladder as REF (32/24/16/8 MiB), never the 0 entry. Retried by the caller every 5 s, at most MBUF_MAX_FAILS times, then INERT for the session.
     int n = late_ref ? 5 : ((is_ref || late_dm) ? 4 : 1);
+    if (g_mbuf_fail_test) {
+        lg("STAGE mbuf_fail_test=1: alloc_mbufs forced to fail len=0x%zx (test only)\n", total);
+        return NULL;
+    }
     for (int i = 0; i < n; i++) {
         void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, reserves[i]);
         if (p) {
@@ -1914,6 +1918,9 @@ static void *io_thread(void *arg)
     int no_flip_logged = 0;
     int crash_cleared = 0;
     uint64_t diag_window_next = 0;
+    uint32_t work_ret_flips = 0;
+    uint64_t work_ret_flip_t = 0;
+    uint64_t work_ret_t0 = 0;   // first io pass in state 2 (start of the 10 s release deadline)
     for (;;) {
         sceKernelUsleep(2000);
         if (g_lgq_r != g_lgq_w) lg_drain();
@@ -1983,6 +1990,38 @@ static void *io_thread(void *arg)
                     g_mbuf_retry_after_us = mbuf_now + 5000000ull;
                     lg("mbufs lazy: allocation not available; retrying in 5 seconds\n");
                 }
+            }
+        }
+        if (__atomic_load_n(&g_work_retire, __ATOMIC_ACQUIRE) == 2u && g_handle >= 0) {
+            // Return the detached work DirectMemory once the GPU can no longer read it: no pending flip and an empty GC
+            // queue, and either 8 flips after the detach or (flips stopped) 2 s without a flip. Until both hold the
+            // memory stays retained (state 2, checked again on the next pass); after 10 s in state 2 without a release
+            // it is kept for the session (state 4, no more checks).
+            uint64_t wr_now = sceKernelGetProcessTime();
+            if (!work_ret_t0) work_ret_t0 = wr_now;
+            uint32_t wr_flips = __atomic_load_n(&g_flips, __ATOMIC_RELAXED);
+            if (wr_flips != work_ret_flips) { work_ret_flips = wr_flips; work_ret_flip_t = wr_now; }
+            VoFlipStatus wr_fs;
+            memset(&wr_fs, 0, sizeof(wr_fs));
+            int wr_st = sceVideoOutGetFlipStatus(g_handle, &wr_fs);
+            if (wr_st == 0 && wr_fs.gcQueueNum == 0 && wr_fs.flipPendingNum == 0 &&
+                (wr_flips - g_work_retire_flip >= 8u || (work_ret_flip_t && wr_now - work_ret_flip_t >= 2000000ull))) {
+                int um = sceKernelMunmap(g_work_va, WORK_SZ);
+                int rr = -1;
+                if (um == 0) rr = sceKernelReleaseDirectMemory(g_work_phys, WORK_SZ);
+                lg("late_dm: work DirectMemory returned va=%p phys=0x%lx len=0x220000 unmap=0x%08x release=0x%08x\n",
+                   g_work_va, (unsigned long)g_work_phys, (unsigned)um, (unsigned)rr);
+                if (um == 0 && rr == 0) {
+                    __atomic_store_n(&g_work_retire, 3u, __ATOMIC_RELEASE);
+                } else {
+                    __atomic_store_n(&g_work_retire, 4u, __ATOMIC_RELEASE);
+                    lg("late_dm: work DirectMemory retained (unmap=0x%08x release=0x%08x); no retry this session\n",
+                       (unsigned)um, (unsigned)rr);
+                }
+            } else if (wr_now - work_ret_t0 >= 10000000ull) {
+                __atomic_store_n(&g_work_retire, 4u, __ATOMIC_RELEASE);
+                lg("late_dm: work DirectMemory retained (gpu busy 10 s: status=0x%08x gc=%d pending=%d); no retry this session\n",
+                   (unsigned)wr_st, (int)wr_fs.gcQueueNum, (int)wr_fs.flipPendingNum);
             }
         }
         if (!g_activation_done && g_flips >= INJECT_AFTER_FLIPS) {
@@ -2434,8 +2473,12 @@ static int ensure_mbufs_registered(int32_t handle)
             if (a22_runtime_title())
                 lg("mbufs lazy: REF gave up after %d attempts; VCFG stays native this session (see ANALYSIS: DirectMemory budget)\n",
                    g_mbuf_fail_n);
-            else
+            else {
                 lg("mbufs lazy: late_dm gave up after %d attempts; VCFG stays native this session\n", g_mbuf_fail_n);
+                // FG can never run now: ask the submit thread to detach the work DirectMemory, bb_io returns it later.
+                if (g_prof.late_dm && g_work_phys >= 0)
+                    __atomic_store_n(&g_work_retire, 1u, __ATOMIC_RELEASE);
+            }
         }
         return 0;
     }
@@ -2478,6 +2521,12 @@ static int32_t flip_inner(uint32_t count, void *dcb[], uint32_t *dcbSz, void *cc
         if (us < 1000000) { g_cpu_n++; g_cpu_sum_us += (uint32_t)us; if (us > g_cpu_max_us) g_cpu_max_us = (uint32_t)us; }
     }
     tick(g_flips, handle, index, flipMode);
+    // late_dm give-up: this thread is the only g_work reader, so it detaches the work memory before any use.
+    if (__atomic_load_n(&g_work_retire, __ATOMIC_ACQUIRE) == 1u) {
+        g_work = NULL;
+        g_work_retire_flip = g_flips;
+        __atomic_store_n(&g_work_retire, 2u, __ATOMIC_RELEASE);
+    }
     int32_t a20_rc;
     if (a20_try_submit(count,dcb,dcbSz,ccb,ccbSz,handle,index,flipMode,flipArg,&a20_rc)) return a20_rc;
     if (a22_runtime_title())

@@ -84,7 +84,7 @@ class TestProbeGuard(unittest.TestCase):
         self.assertLess(own, jmp)                # faults in the plugin's own module too
         # bounds come from debug_hooks_install's self-module lookup; unknown (0, 0) skips only that check
         dh = body(rd("debug_hooks.h"), "static void debug_hooks_install(void)\n{")
-        self.assertIn("        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e);", dh)
+        self.assertIn("        vcfg_probe_set_self(g_self_mod_s, g_self_mod_e, g_self_data_s, g_self_data_e);", dh)
         self.assertLess(dh.index("g_self_mod_e = g_crash_mods[i].end0;"), dh.index("vcfg_probe_set_self("))
         # same source as the GAME OOM caller check, including the VirtualQuery fallback (module list lacks our PRX)
         self.assertLess(dh.index("g_self_mod_e = (uintptr_t)self_vq.unk02;"), dh.index("vcfg_probe_set_self("))
@@ -135,6 +135,25 @@ class TestProbeGuard(unittest.TestCase):
         self.assertIn("__atomic_store_n(&g_pon, 0, __ATOMIC_RELEASE)", body(p, "static void prof_i_quiesce_core(void)"))
         self.assertIn("g_pst8 = 2;", ps)
         self.assertIn("void prof_stop(const char *why);", rd("profile.h"))
+
+    def test_game_reads_census(self) -> None:
+        """No raw memcpy from a game va at the fixed sites (probe-copy only)."""
+        raw = re.compile(r"memcpy\([^;]*\(const (?:void|uint32_t) \*\)\(uintptr_t\)")
+        g = rd("gv.c")
+        for head in ("static void late_submit(", "static void late_flip("):
+            b = body(g, head)
+            self.assertIn("vcfg_probe_copy(", b)
+            self.assertNotIn("memcpy(", b)
+        cf = rd("camfollow.h")
+        for name, txt in (("camfollow.h", cf), ("gvcam.h", rd("gvcam.h")), ("camcap.h", rd("camcap.h")), ("camraw.h", rd("camraw.h"))):
+            self.assertIsNone(raw.search(txt), name)
+            self.assertIn("vcfg_probe_copy(", txt, name)
+        self.assertIn("static uint32_t s_cf_alt[1024];", cf)
+        self.assertIn("cam_refind_at(aw, andw", cf)
+        self.assertIn("const uint32_t *aw = s_cf_alt;", cf)
+        gc = rd("gvcam.h")
+        self.assertIn("cam_detect_vp(s_gc_alt, ab / 4u", gc)
+        self.assertIn("memcpy(dst, s_gc_alt, ab);", gc)
 
 
 if __name__ == "__main__":
