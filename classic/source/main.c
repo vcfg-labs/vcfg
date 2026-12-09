@@ -5629,6 +5629,7 @@ static size_t evp_state_line(char *out, size_t cap) { return prof_state_line(out
 #if VCFG_DEV_REMOTE
 static void remote_io_tick(uint64_t now);
 #define REM_IO_TICK(now) remote_io_tick(now)
+static volatile uint32_t g_ap_fg_on;   // autopilot: FGSTATE on in the last window (monitor thread -> IO thread)
 #else
 #define REM_IO_TICK(now) ((void)0)
 #endif
@@ -6229,6 +6230,9 @@ static void *mon_thread(void *arg)
                 if (fgs_trk.on) lg("FGSTATE on f=%u n=%u\n", fgs_flips, fgs_trk.n);
                 else lg("FGSTATE off reason=%s f=%u n=%u\n", fgs_why_name(fgs_why), fgs_flips, fgs_trk.n);
             }
+#if VCFG_DEV_REMOTE
+            __atomic_store_n(&g_ap_fg_on, (uint32_t)fgs_trk.on, __ATOMIC_RELEASE);
+#endif
             int lat_fg_set = (g_cfg.framegen && !g_fg_off && g_fmt_supported && g_mbuf_state == 1 && !g_inert_reason[0]);
             char lat_fg_b[32];
             const char *lat_fg = fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why);
@@ -9644,6 +9648,8 @@ _Static_assert(sizeof(PadDataRaw) == 0x78, "PadDataRaw size must equal ScePadDat
 //   play  replay LOG_DIR/route-<TITLE>.bin: the game reads the recorded pad instead of the real one until the
 //         recorded length has passed, then the real pad again
 //   quit  close the game (to the home screen)
+//   auto  autopilot (autopilot.h): tap Cross every 2 s (Options once per 30 s stall) until 30/60 fps has held 20 s
+//         with FG on (gameplay) or 5 min have passed (giveup); the real pad between taps. Mode 4: rec/play wait.
 // Ownership (finding 6): the pad threads only touch the route between rem_enter / rem_leave; the IO thread changes
 // the mode first and then waits until nobody is inside, so a route is saved or loaded only while it cannot change.
 // One recorder at a time (g_rem_wr), one controller per session (the first handle that reads after the command).
@@ -9989,6 +9995,20 @@ static void remote_play(int32_t handle, PadDataRaw *pkts, int count)
     rem_leave();
 }
 /* end remote pad core */
+#include "autopilot.h"
+#define REM_MODE_AUTO 4u
+static ApState g_ap;                               // IO thread only
+static uint32_t g_ap_cls, g_ap_cls_ms;             // IO thread only: the class and when it last changed
+static volatile uint32_t g_ap_btn;                 // the pad mask held until g_ap_until (process time, us)
+static volatile uint64_t g_ap_until;
+// autopilot: while a tap is held the game's reads get that button alone (sticks stay real); else the real pad
+static void remote_auto(PadDataRaw *pkts, int count)
+{
+    if (__atomic_load_n(&g_rem_mode, __ATOMIC_ACQUIRE) != REM_MODE_AUTO) return;
+    if (sceKernelGetProcessTime() >= __atomic_load_n(&g_ap_until, __ATOMIC_ACQUIRE)) return;
+    uint32_t b = __atomic_load_n(&g_ap_btn, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++) pkts[i].buttons = b;
+}
 static uint32_t rem_game_flips(void)   // the game's own flips: a 32-bit counter the flip hooks bump, read without a lock
 {
     return __atomic_load_n(&g_flips, __ATOMIC_RELAXED) + __atomic_load_n(&g_vo_submit_flips, __ATOMIC_RELAXED);
@@ -10108,6 +10128,30 @@ static void rem_report(const char *how)
     if (late > 50u) lg("REMOTE: the replay was SHIFTED: a change reached the game up to %u ms of route time after its recorded time\n", late);
     if (missed) lg("REMOTE: %u pad reads kept the REAL pad during the replay (another thread held the route)\n", missed);
 }
+static void ap_end(void)
+{
+    __atomic_store_n(&g_ap_until, 0ull, __ATOMIC_RELEASE);
+    uint32_t four = REM_MODE_AUTO;
+    __atomic_compare_exchange_n(&g_rem_mode, &four, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+// IO thread, every 500 ms in mode 4: the game state from the flip rate (rem_gs_feed: no pad read is inside the
+// route in mode 4), one ap_step, a tap handed to the pad reads
+static void ap_io_tick(uint64_t now)
+{
+    if (__atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) != REM_MODE_AUTO) return;
+    uint64_t el64 = rem_elapsed_ms();
+    uint32_t el = el64 > 0xfffffff0ull ? 0xfffffff0u : (uint32_t)el64;
+    uint32_t cls = rem_gs_feed(el, rem_game_flips());
+    if (cls != g_ap_cls) { g_ap_cls = cls; g_ap_cls_ms = el; }
+    ApOut o = ap_step(&g_ap, el, cls, (int)__atomic_load_n(&g_ap_fg_on, __ATOMIC_ACQUIRE), el - g_ap_cls_ms);
+    if (o.btn != AP_BTN_NONE) {
+        __atomic_store_n(&g_ap_btn, o.btn == AP_BTN_OPTIONS ? AP_PAD_OPTIONS : AP_PAD_CROSS, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ap_until, now + AP_PRESS_MS * 1000ull, __ATOMIC_RELEASE);
+        if (ap_tap_logged(g_ap.taps)) lg("AUTOPILOT: tap %s t=%u\n", o.btn == AP_BTN_OPTIONS ? "options" : "cross", el / 1000u);
+    }
+    if (o.state == AP_GAMEPLAY) { ap_end(); lg("AUTOPILOT: gameplay t=%u class=%u\n", el / 1000u, cls); }
+    else if (o.state == AP_GIVEUP) { ap_end(); lg("AUTOPILOT: giveup t=%u class=%u\n", el / 1000u, cls); }
+}
 static void shot_io_tick(uint64_t now); static void shot_handle_cmd(const char *arg, uint64_t now); static void shot_on_quit(void);
 static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, twice a second
     if (now - g_rem_poll_t < 500000u) return;
@@ -10183,6 +10227,7 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
         }
         g_rem_wait_said = w;
     }
+    ap_io_tick(now);
     uint32_t mode = __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST);
     uint32_t full = __atomic_load_n(&g_rem_full, __ATOMIC_ACQUIRE);
     if (mode == 1u && full && !g_rem_full_said) {
@@ -10236,6 +10281,9 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
             }
         } else if (mode == 2u || mode == 3u) {
             g_rem_rep_how = "stopped by a command";
+        } else if (mode == REM_MODE_AUTO) {
+            ap_end();
+            lg("REMOTE: stop: autopilot stopped (t=%u)\n", (uint32_t)(el / 1000u));
         } else lg("REMOTE: stop (mode was %u)\n", mode);
     } else if (!strcmp(cmd, "play")) {
         if (mode) { lg("REMOTE: play ignored (busy, mode %u)\n", mode); return; }
@@ -10274,7 +10322,18 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
             lg("REMOTE: the route has %u game-state markers: its time stops at each one until the game is in the recorded "
                "state%s\n", nm, nm ? "" : " (none: the replay runs on the clock alone)");
         }
+    } else if (!strcmp(cmd, "auto")) {
+        if (mode) { lg("REMOTE: auto ignored (busy, mode %u)\n", mode); return; }
+        if (!hooked) { lg("REMOTE: auto ignored: the game's pad reads do not pass through the plugin here, a tap cannot reach the game\n"); return; }
+        memset(&g_ap, 0, sizeof(g_ap));
+        g_ap_cls = 0; g_ap_cls_ms = 0;
+        __atomic_store_n(&g_ap_until, 0ull, __ATOMIC_RELEASE);
+        rem_gs_reset();
+        __atomic_store_n(&g_rem_t0, now, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_mode, REM_MODE_AUTO, __ATOMIC_SEQ_CST);
+        lg("AUTOPILOT: start title=%s\n", g_title_id);
     } else if (!strcmp(cmd, "quit")) { shot_on_quit();
+        if (mode == REM_MODE_AUTO) ap_end();
         if (mode == 1u) lg("REMOTE: quit during a recording: the recording is DROPPED (send stop first to keep it)\n");
         lg("REMOTE: quit: closing the game\n");
         lg_drain();
@@ -10284,9 +10343,11 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
 }
 #define REM_REC(handle, pkts, count) remote_rec((handle), (pkts), (count))
 #define REM_PLAY(handle, pkts, count) remote_play((handle), (pkts), (count))
+#define REM_AUTO(pkts, count) remote_auto((pkts), (count))
 #else
 #define REM_REC(handle, pkts, count) ((void)(handle))
 #define REM_PLAY(handle, pkts, count) ((void)(handle))
+#define REM_AUTO(pkts, count) ((void)(pkts))
 #define REM_POLL 0
 #endif
 
@@ -10484,6 +10545,7 @@ static void pad_menu_step(int32_t handle, PadDataRaw *pkts, int count)
     REM_REC(handle, pkts, count);
     pad_menu_real(pkts, count);
     REM_PLAY(handle, pkts, count);
+    REM_AUTO(pkts, count);
 }
 
 int32_t scePadReadState_hook(int32_t handle, void *data)
