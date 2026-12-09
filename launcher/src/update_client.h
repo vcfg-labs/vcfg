@@ -124,6 +124,11 @@ uint64_t vcfg_update_download_bytes(const VcfgUpdManifest *m);
 // Inspect installed plugin version, previous (.old) version, and rollback availability.
 int vcfg_update_get_info(const VcfgUpdateEnv *env, VcfgUpdInfo *out);
 
+// vcfg_update_active_set_ok's answer (0 when check_live is 0: nothing is hashed then) and, when out is given, a
+// "plugin_state: OTA ..." diagnostics line from the same scan (no second hashing): the verdict and the presence of
+// vcfg_plugins.ver / .ver.old / .ver.new. Changes nothing.
+int vcfg_update_active_set_diag(const VcfgUpdateEnv *env, int check_live, char *out, size_t cap);
+
 // Returns 1 if live plugins are a valid self-updated set for env->launcher_build.
 int vcfg_update_active_set_ok(const VcfgUpdateEnv *env);
 

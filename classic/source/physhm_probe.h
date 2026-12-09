@@ -1029,6 +1029,17 @@ static int ph_hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' &
    127.0.0.1:9090 failed (refused, SO_ERROR or no answer in 2 s: send_local -2), nothing sent, so no creator can come;
    FAILED any other send error (socket, or a part of the .bin went out) */
 enum { PH_SEND_SENT = 0, PH_SEND_REFUSED, PH_SEND_NOCONN, PH_SEND_FAILED };
+/* send_local's reason for -2 is ECONNREFUSED (errno 61): "connect (98) errno 61" or "connect (98) SO_ERROR 61 ..." */
+static int ph_conn_refused(const char *m)
+{
+    static const char *const pre[] = { "connect (98) errno 61", "connect (98) SO_ERROR 61 " };
+    for (int k = 0; k < 2; k++) {
+        int i = 0;
+        while (pre[k][i] && m[i] == pre[k][i]) i++;
+        if (!pre[k][i] && (k == 1 || !m[i])) return 1;
+    }
+    return 0;
+}
 static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin, int *res)
 {
     *res = PH_SEND_REFUSED;
@@ -1082,6 +1093,10 @@ static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin, int *res)
     if (rc == 0) ph_log(o, "AUTOSTART SENT %d bytes to 127.0.0.1:%d", n, PH_D_PORT);
     else ph_log(o, "AUTOSTART SEND FAILED rc %d at %s (the game process may not reach 127.0.0.1:%d; nothing else tried)", rc,
                 m, PH_D_PORT);
+    if (rc == -2 && ph_conn_refused(m))
+        ph_log(o, "AUTOSTART HINT: nothing listens on 127.0.0.1:%d (errno 61 = connection refused). Check: GoldHEN BinLoader is ON (Settings > GoldHEN > BinLoader Server) and no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
+    else if (rc == -2)   // SO_ERROR other than 61, or no answer in 2 s: the reason is the one in the line above
+        ph_log(o, "AUTOSTART HINT: no connection to 127.0.0.1:%d (see the reason above). Check: GoldHEN BinLoader is ON (Settings > GoldHEN > BinLoader Server) and no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
     *res = rc == 0 ? PH_SEND_SENT : rc == -2 ? PH_SEND_NOCONN : PH_SEND_FAILED;
 }
 static int ph_d_autostart(const PhOps *o)

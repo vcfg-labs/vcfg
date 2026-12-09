@@ -917,10 +917,70 @@ int vcfg_update_get_info(const VcfgUpdateEnv *env, VcfgUpdInfo *out)
     return 1;
 }
 
+// the state of one record file for the diagnostics line: absent / no hashes (legacy or unreadable) / its version
+static const char *upd_rec_word(const UpdScan *s, int r)
+{
+    if (!s->rec_ex[r]) return "absent";
+    if (!s->rec_ok[r]) return "no-hashes";
+    return s->rec[r].version[0] ? s->rec[r].version : "?";
+}
+
+// The active-set check (vcfg_update_active_set_ok) and, when out is given, its diagnostics line from the SAME scan:
+// every live plugin is hashed at most once per call (upd_dg_match caches each digest), so the line costs no second
+// hashing. check_live 0 (a pushed dev set decides the live files): the records are reported, nothing is hashed, 0 is
+// returned. The line is always filled (also when the live set is the OTA one): the verdict, then the presence of
+// vcfg_plugins.ver / .ver.old / .ver.new. Changes nothing.
+int vcfg_update_active_set_diag(const VcfgUpdateEnv *env, int check_live, char *out, size_t cap)
+{
+    UpdScan s;
+    if (out && cap) out[0] = 0;
+    if (!env || upd_scan(env, &s) != 0) {
+        if (out && cap) snprintf(out, cap, "plugin_state: OTA records not readable (plugin dir paths)");
+        return 0;
+    }
+    const VerMeta *cur = &s.rec[REC_CUR];
+    int build_ok = env->launcher_build == 0 || cur->for_build == env->launcher_build;
+    int ok = check_live && s.rec_ok[REC_CUR] && build_ok && upd_loc_is_set(&s, LOC_LIVE, REC_CUR);
+    if (!out || !cap) return ok;
+    const char *ota = cur->version[0] ? cur->version : "?";
+    char v[200];
+    if (!check_live) {
+        snprintf(v, sizeof(v), "live set not checked against the OTA records (pushed dev set)");
+    } else if (!s.rec_ex[REC_CUR]) {
+        snprintf(v, sizeof(v), "no OTA record (vcfg_plugins.ver absent): live set is not an OTA set");
+    } else if (!s.rec_ok[REC_CUR]) {
+        snprintf(v, sizeof(v), "OTA record %s unreadable or without hashes: live set unverified", ota);
+    } else if (!build_ok) {
+        snprintf(v, sizeof(v), "OTA set %s is for build %llu, this package is build %llu: package installed over it, "
+                 "OTA set not used", ota, (unsigned long long)cur->for_build, (unsigned long long)env->launcher_build);
+    } else if (ok && cur->skip_seq) {
+        snprintf(v, sizeof(v), "live set is OTA set %s after a manual rollback (left seq %llu)", ota,
+                 (unsigned long long)cur->skip_seq);
+    } else if (ok) {
+        snprintf(v, sizeof(v), "live set is OTA set %s", ota);
+    } else {
+        const char *bad = "?";
+        for (int i = 0; i < VCFG_UPD_NFILES; i++)
+            if (!upd_dg_match(&s.dg[LOC_LIVE][i], s.p.live[i], &cur->files[i])) {   // cached digests: no new hashing
+                const char *sl = strrchr(s.p.live[i], '/');
+                bad = sl ? sl + 1 : s.p.live[i];
+                break;
+            }
+        const char *src = "matches no OTA record (the package's files or other files over the OTA set)";
+        if (s.rec_ok[REC_OLD] && upd_loc_is_set(&s, LOC_LIVE, REC_OLD))
+            src = "matches vcfg_plugins.ver.old (older set put back)";
+        else if (s.rec_ok[REC_NEW] && upd_loc_is_set(&s, LOC_LIVE, REC_NEW))
+            src = "matches vcfg_plugins.ver.new (interrupted switch)";
+        snprintf(v, sizeof(v), "live plugins differ from OTA set %s: first mismatch %s, live set %s", ota, bad, src);
+    }
+    snprintf(out, cap, "plugin_state: OTA %s; vcfg_plugins.ver=%s ver.old=%s ver.new=%s", v,
+             upd_rec_word(&s, REC_CUR), upd_rec_word(&s, REC_OLD), upd_rec_word(&s, REC_NEW));
+    return ok;
+}
+
 int vcfg_update_active_set_ok(const VcfgUpdateEnv *env)
 {
-    VcfgUpdInfo info;
-    return vcfg_update_get_info(env, &info) && info.is_updated;
+    return vcfg_update_active_set_diag(env, 1, NULL, 0);
 }
 
 // ---- interrupted-switch recovery: the three plugins switch as one set ----

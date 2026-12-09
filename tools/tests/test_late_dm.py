@@ -158,13 +158,18 @@ def test_work_reader_census():
 
 
 def test_mbuf_fail_test_default_off():
-    assert re.search(r"static int g_mbuf_fail_test = 0;", SRC)
-    assert 'strcmp(key, "mbuf_fail_test") == 0) g_mbuf_fail_test = (v != 0);' in SRC
+    # test-only: every use of the key / global sits inside #ifdef VCFG_TEST_HOOKS, so a release build cannot read it
+    assert "#ifdef VCFG_TEST_HOOKS\nstatic int g_mbuf_fail_test = 0;" in SRC
+    assert 'strcmp(key, "mbuf_fail_test") == 0) g_mbuf_fail_test = (v != 0);\n#endif\n' in SRC
+    assert '#ifdef VCFG_TEST_HOOKS\n                        else if (strcmp(key, "mbuf_fail_test") == 0) g_mbuf_fail_test = (v != 0);' in SRC
     # profile key and config ini (L2 seeds config-<CUSA>.ini) only; the config key latches on, never clears
-    assert 'strcmp(key, "mbuf_fail_test") == 0 && val) g_mbuf_fail_test = 1;' in any_body("parse_ini_file")
+    ini = any_body("parse_ini_file")
+    assert '#ifdef VCFG_TEST_HOOKS\n                else if (strcmp(key, "mbuf_fail_test") == 0 && val) g_mbuf_fail_test = 1;\n#endif\n' in ini
     assert len(re.findall(r"(?<!int )g_mbuf_fail_test = ", SRC)) == 2
+    assert SRC.count("g_mbuf_fail_test") == 4 and SRC.count("#ifdef VCFG_TEST_HOOKS") == 4
     body = func_body("alloc_mbufs")
-    assert re.search(r"if \(g_mbuf_fail_test\) \{\n\s*lg\(\"STAGE mbuf_fail_test=1[^\n]*\n\s*return NULL;", body)
+    assert re.search(r"#ifdef VCFG_TEST_HOOKS\n    if \(g_mbuf_fail_test\) \{\n\s*lg\(\"STAGE mbuf_fail_test=1[^\n]*\n\s*return NULL;\n    \}\n#endif\n", body)
+    assert "-DVCFG_TEST_HOOKS" not in (ROOT / "tools" / "docker-build" / "build_inner.sh").read_text(encoding="utf-8")
 
 
 def test_no_stale_work_vsharps():

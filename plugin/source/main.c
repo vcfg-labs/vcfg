@@ -441,7 +441,10 @@ static long g_work_phys = -1;
 static void *g_work_va = NULL;
 static volatile uint32_t g_work_retire = 0;
 static uint32_t g_work_retire_flip = 0;
+// VCFG_TEST_HOOKS: test-only, never set in release builds (pass -DVCFG_TEST_HOOKS for a test build).
+#ifdef VCFG_TEST_HOOKS
 static int g_mbuf_fail_test = 0; // test-only profile key mbuf_fail_test=1: alloc_mbufs returns NULL so the ladder gives up
+#endif
 _Static_assert(W8_END <= WORK_SZ, "mode 8 work memory layout does not fit WORK_SZ");
 _Static_assert(DCB8_OFF + 4 * DCB8_SZ <= GPU_SZ, "mode 8 DCB areas do not fit GPU_SZ");
 
@@ -1418,7 +1421,9 @@ static void init_title_id(void)
                         else if (strcmp(key, "high_mem_alloc") == 0) g_prof.high_mem_alloc = (v != 0);
                         else if (strcmp(key, "late_mbuf_reg") == 0) g_prof.late_mbuf_reg = (v != 0);
                         else if (strcmp(key, "late_dm") == 0) g_prof.late_dm = (v != 0);
+#ifdef VCFG_TEST_HOOKS
                         else if (strcmp(key, "mbuf_fail_test") == 0) g_mbuf_fail_test = (v != 0);
+#endif
                         else if (strcmp(key, "target_fps") == 0) g_prof.target_fps = v;
                     }
                     if (!sv) break;
@@ -1545,7 +1550,9 @@ static int parse_ini_file(const char *path, fg_config_t *c, uint32_t *hash_io)
                 else if (strcmp(key, "menu_opacity") == 0) c->menu_opacity = val < 20 ? 20 : (val > 100 ? 100 : val);
                 else if (strcmp(key, "overlay") == 0) c->overlay = val < 0 ? 0 : (val > 8 ? 8 : val);
                 // test-only (L2 seeds only config ini): latch on, a later file never clears the profile key
+#ifdef VCFG_TEST_HOOKS
                 else if (strcmp(key, "mbuf_fail_test") == 0 && val) g_mbuf_fail_test = 1;
+#endif
             }
         }
         if (!saved) break;
@@ -1606,10 +1613,12 @@ static void *alloc_mbufs(size_t total)
     int late_dm = g_prof.late_dm;
     // late_dm: same ladder as REF (32/24/16/8 MiB), never the 0 entry. Retried by the caller every 5 s, at most MBUF_MAX_FAILS times, then INERT for the session.
     int n = late_ref ? 5 : ((is_ref || late_dm) ? 4 : 1);
+#ifdef VCFG_TEST_HOOKS
     if (g_mbuf_fail_test) {
         lg("STAGE mbuf_fail_test=1: alloc_mbufs forced to fail len=0x%zx (test only)\n", total);
         return NULL;
     }
+#endif
     for (int i = 0; i < n; i++) {
         void *p = alloc_dm_ex(total, 0x200000, 3 /*WC_GARLIC*/, g_prof.high_mem_alloc, reserves[i]);
         if (p) {

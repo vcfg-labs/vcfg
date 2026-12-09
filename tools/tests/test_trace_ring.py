@@ -13,6 +13,7 @@
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -147,6 +148,7 @@ int main(void)
 """
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "host C build needs POSIX (unistd.h); runs on Linux only")
 class HostRing(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -99,6 +99,7 @@ typedef struct {
     int old_ready;       /* a stage D ready text from an older session lies there before ready_at */
     int no_bin, no_sig, bin_n, send_rc, no_binbuf;
     const char *sig;
+    const char *send_why;   /* send_local's reason when send_rc != 0 (0: "connect (98) errno 61") */
 } World;
 static World W;
 static int64_t flex_now, dm_now;
@@ -415,7 +416,7 @@ static int f_read_bin(const char *path, uint8_t *buf, int n) {
 static int f_send_local(uint16_t port, const uint8_t *buf, int n, char *why, int whyn) {
     n_send++; send_frame = cur_frame; ev('N');
     ASSERT(port == 9090); ASSERT(n == 18000); int same = 1; for (int i = 0; i < n; i++) if (buf[i] != g_bin[i]) same = 0; ASSERT(same);
-    put(why, whyn, W.send_rc ? "connect (98) errno 61" : "sent");
+    put(why, whyn, W.send_rc ? (W.send_why ? W.send_why : "connect (98) errno 61") : "sent");
     return W.send_rc;
 }
 static const PhOps OPS = { f_read_flag, f_open, f_unlink, f_trunc, f_map, f_unmap, f_close, f_flex, f_dm, f_vq, f_pid, f_log, f_fstat, f_fd_used,
@@ -1197,6 +1198,19 @@ int main(void) {
         drive("CUSA05571", PH_FRAME + PH_C_WAIT + 100);
         ASSERT(n_send == 1); ASSERT(has_line("AUTOSTART SEND FAILED rc -2 at connect (98) errno 61"));
         ASSERT(has_line("RESULT D-NO-CREATOR")); ASSERT(n_open == 0);
+        ASSERT(has_line("errno 61 = connection refused")); ASSERT(!has_line("no connection to 127.0.0.1"));
+    }
+    {   /* -2 without ECONNREFUSED (no answer in 2 s; SO_ERROR 60): a hint without the errno-61 claim */
+        const char *whys[] = { "connect (98) poll 0 errno 0", "connect (98) SO_ERROR 60 errno 0", "connect (98) errno 610" };
+        for (int k = 0; k < 3; k++) {
+            World w = a0; w.send_rc = -2; w.send_why = whys[k]; w.ready_at = 0; make_bin(1); reset(w);
+            drive("CUSA05571", PH_FRAME + PH_C_WAIT + 100);
+            ASSERT(n_send == 1); ASSERT(has_line("no connection to 127.0.0.1:9090 (see the reason above)"));
+            ASSERT(!has_line("errno 61 = connection refused"));
+        }
+        World w = a0; w.send_rc = -2; w.send_why = "connect (98) SO_ERROR 61 errno 0"; w.ready_at = 0; make_bin(1); reset(w);
+        drive("CUSA05571", PH_FRAME + PH_C_WAIT + 100);
+        ASSERT(has_line("errno 61 = connection refused"));
     }
     {   /* a ready file of an older session is spoiled before the send, so the plugin waits for the new creator */
         World w = a0; w.old_ready = 1; w.ready_at = 600; make_bin(1); reset(w);

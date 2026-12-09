@@ -1840,21 +1840,25 @@ static int dev_plugins_state(void)
 // 0 nothing installed, 1 in place, 2 the package's files must be installed, 3 a valid pushed set whose plugins.ini
 // lines are wrong (the mapping is repaired, the pushed files stay), 4 a pushed set that could not be checked now
 // (nothing is installed or replaced at this start)
-static int upd_active_set_ok(void)
+// g_upd_diag: the last plugin_state's OTA diagnostics line (from the same scan that hashed the live plugins)
+static char g_upd_diag[400];
+static int upd_active_set_ok(int dev)
 {
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
     VcfgUpdateEnv env = { "/data/GoldHEN/plugins", NULL, 80, "/vcfg/beta",
                           (uint64_t)VCFG_BUILD_EPOCH, NULL,
                           k_update_pk_primary, k_update_pk_next };
-    return vcfg_update_active_set_ok(&env);
+    return vcfg_update_active_set_diag(&env, dev == 0, g_upd_diag, sizeof(g_upd_diag));   // dev != 0: no hashing
 #else
+    (void)dev;
+    snprintf(g_upd_diag, sizeof(g_upd_diag), "plugin_state: OTA off in this build");
     return 0;
 #endif
 }
 static int plugin_state(void)
 {
     int st = 1, unknown = 0, dev = g_dev_state = dev_plugins_state();
-    int upd_ok = (dev == 0 && upd_active_set_ok());
+    int upd_ok = upd_active_set_ok(dev);   // 0 unless dev == 0 (a pushed set is not hashed against the records)
     int eff_dev = (dev == 1 || upd_ok) ? 1 : dev;
     for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
         char src[96], dst[96]; size_t n1, n2;
@@ -3816,6 +3820,11 @@ int main(void)
     a->debug_log = file_exists(CFGDIR "/debug_log");
     g_exp_written = exp_sig(a);
     a->plugin_state = plugin_state();
+    // diagnostics only (rollback beta18 -> beta17 seen in the field): plugin_state's own answer and OTA line (one
+    // hashing of the live plugins, inside plugin_state), the dev_plugins marker always named
+    vlog("plugin_state=%d dev=%d dev_plugins=%s package=%s; %s\n", a->plugin_state, g_dev_state,
+         g_dev_other ? "removed (for another package)" : path_state(DEVFILE) > 0 ? "present" : "absent",
+         VCFG_VERSION, g_upd_diag);
     {   // the build number of this package, for the PC's push; then what became of a pushed set
         char bn[32]; int bl = snprintf(bn, sizeof(bn), "%lld\n", (long long)VCFG_BUILD_EPOCH);
         write_all(BUILDFILE, bn, (size_t)bl);

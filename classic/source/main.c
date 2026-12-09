@@ -834,23 +834,32 @@ static int __attribute__((unused)) late60_fire_check(int flag, int scope_ok, int
    frame 120 fell into a slow boot / logo phase. With FG running the game is paced to 30 and cannot show it; it does in
    any window FG does not generate (the governor's window without FG, its OFF tier, hibernation). One such window at
    >= 48 game submits/s (tick counts the game's own flips, never ours) starts a HOLD: FG stays off and the game's own
-   rate is watched; >= 45 for 10 windows (5 s) -> LEAVE (native 60, late60 armed); a window under 45 -> RESUME (FG on
-   as before). The way back after a LEAVE is the 30-class streak of the late start (8 s at 12..40 fps). */
+   rate is watched; >= 53 for 10 windows (5 s) -> LEAVE (native 60, late60 armed); a window under 53 -> RESUME (FG on
+   as before). The way back after a LEAVE is the 30-class streak of the late start (8 s at 12..40 fps).
+   C2 (beta18, CUSA00411): KEEP 45 let a 41-52 fps game LEAVE; it then sat at native ~46 fps (judder on 60 Hz, the
+   "already 60 fps" text) because the way back needs < 40. KEEP is 53: only a game that delivers ~60 (164653: 59.9)
+   leaves, one under 53 is paced to 30 with FG again. START stays 48: the governor's window without generation is 48
+   frames (0.8 s at 60) and sm_rfps averages it with the paced 30 before it (one 60 window after 30 reads 45), so a
+   higher START would miss a real 60 fps game there; the HOLD itself keeps FG off, so KEEP judges the game's own rate.
+   KEEP judges the raw window rate (raw10 = tick's cur_rfps), not sm_rfps: sm_rfps still holds the paced-30 history, so
+   a HOLD started at 48.0 would need a raw 58 to read 53, and a 53-57 fps game would flip HOLD/RESUME forever (a cold
+   canvas frame on each RESUME). START stays on the smoothed rate (fps10). */
 #define FG60_START_X10 480u
-#define FG60_KEEP_X10  450u
+#define FG60_KEEP_X10  530u
 #define FG60_WINS      10
 typedef struct { int wins, hold; } fg60_t;
 enum { FG60_NONE = 0, FG60_HOLD, FG60_RESUME, FG60_LEAVE };
-static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t fps10)
+static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t fps10, uint32_t raw10)
 {
     if (!fg_setup) { int was = s->hold; s->wins = s->hold = 0; return was ? FG60_RESUME : FG60_NONE; }
     if (fps10 > 750u) fps10 = 0u;   /* an uncapped loading spin is no frame rate */
+    if (raw10 > 750u) raw10 = 0u;
     if (!s->hold) {
         if (fps10 < FG60_START_X10) return FG60_NONE;
         s->hold = 1; s->wins = 1;
         return FG60_HOLD;
     }
-    if (fps10 < FG60_KEEP_X10) { s->wins = s->hold = 0; return FG60_RESUME; }
+    if (raw10 < FG60_KEEP_X10) { s->wins = s->hold = 0; return FG60_RESUME; }
     if (++s->wins >= FG60_WINS) { s->wins = s->hold = 0; return FG60_LEAVE; }
     return FG60_HOLD;
 }
@@ -2969,6 +2978,25 @@ static int read_two_buffer_raw(void)
     return 0;
 }
 
+// C1 (beta18 field logs: CUSA16596 / CUSA11456 / CUSA11454 / CUSA00917 on a Pro lost one launch after each update):
+// a classic-<TITLE>.auto whose reason is the Pro frame itself (CANVAS RES: 1440p / 4K buffers, CANVAS NEO) gives the
+// same answer under any version as long as the console is still in Pro mode, so an upgrade keeps it - only when the
+// memo was written with neo=1 and this start is neo=1 too (the version check runs in plugin_load, before any frame:
+// the console state is the one fact known here). HDR PQ and FORMAT follow the player's display settings (HDR on/off),
+// and a base-PS4 memo follows its output resolution: those still retry the canvas once per update, as before C1, so a
+// memo is never kept for good after the setting changed. Memory and GPU reasons (CANVAS LOWMEM, CANVAS GPU BUSY,
+// SCANOUT_SHARE BOOT FAIL, late60 ...) always retry. When the canvas learns Pro frames, drop the reason from the list.
+static int classic_memo_keeps_on_upgrade(const char *line, int neo)
+{
+    static const char *const keep[] = { "CANVAS RES ", "CANVAS NEO " };
+    if (!line || neo <= 0) return 0;
+    const char *t = strstr(line, " neo=1");   // classic_memo_write ends the line with " neo=%d"
+    if (!t || (t[6] != 0 && t[6] != '\n' && t[6] != '\r')) return 0;
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
+        if (strncmp(line, keep[i], strlen(keep[i])) == 0) return 1;
+    return 0;
+}
+
 // Clear stale adapt-<TITLE>.ini / safe-<TITLE>.state / safe-<TITLE>.boot when the plugin version changes so games
 // that hit a boot issue on an older version automatically get a clean run under the new version.
 static void check_title_version_upgrade(void)
@@ -3006,8 +3034,14 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/gridmix_%s", g_title_id);
     sceKernelUnlink(p);
-    snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);   // auto canvas memo: a new version retries canvas
-    sceKernelUnlink(p);
+    {   // auto canvas memo: a new version retries canvas, unless the reason does not depend on the version (C1)
+        snprintf(p, sizeof(p), LOG_DIR "/classic-%s.auto", g_title_id);
+        char mb[192] = {0};   // the whole line: the reason first, " neo=%d" last
+        int mfd = sceKernelOpen(p, 0 /*O_RDONLY*/, 0);
+        long mn = -1;
+        if (mfd >= 0) { mn = (long)sceKernelRead(mfd, mb, sizeof(mb) - 1); sceKernelClose(mfd); }
+        if (!(mn > 0 && classic_memo_keeps_on_upgrade(mb, g_is_neo))) sceKernelUnlink(p);
+    }
     snprintf(p, sizeof(p), LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
@@ -6647,13 +6681,13 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&
                         (g_auto_route || g_cfg.fps_lock != 30) &&
                         !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
-            int fa = fg60_step(&f60, setup, sm_rfps);
+            int fa = fg60_step(&f60, setup, sm_rfps, cur_rfps);   // START on the smoothed rate, KEEP on the raw one
             if (fa == FG60_HOLD && f60.wins == 1) {
                 __atomic_store_n(&g_fg60_hold, 1, __ATOMIC_RELEASE);
                 lg("fg60: game delivers %.1f fps of its own with FG set up (flip %u) -> FG held off, watching 5 s\n", rfps, n);
             } else if (fa == FG60_RESUME) {
                 __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);   // the canvas sees the seq gap: its next frame is cold
-                lg("fg60: game at %.1f fps (< 45) -> FG on again (flip %u)\n", rfps, n);
+                lg("fg60: game at %.1f fps (< 53) -> FG on again (flip %u)\n", rfps, n);
             } else if (fa == FG60_LEAVE) {
                 g_detected_60fps = 1;   // the native-60 state: want_fg 0, the canvas stays resident for the way back
                 snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
@@ -6661,7 +6695,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                 g_late60_30_wins = 0;
                 __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);
                 int back = fg_auto_reenable_allowed(g_cfg.fps_lock);
-                lg("fg60: game held >= 45 fps for 5 s with FG set up -> native 60 (FG off)%s\n",
+                lg("fg60: game held >= 53 fps for 5 s with FG set up -> native 60 (FG off)%s\n",
                    back ? "; FG comes back after >= 8 s at 12..40 fps" : "; fps_lock=60: stays off");
                 STAGE("fg60: native 60 after FG set-up at flip %u (%.1f fps)", n, rfps);
                 vn_event(VN_LADDER_NATIVE_60, back ? 1u : 0u, 0);
