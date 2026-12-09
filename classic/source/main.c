@@ -6799,6 +6799,16 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                    (int)g_detected_60fps, (int)g_game_flip_rate);
             }
         }
+#if VCFG_DEV_REMOTE
+        {
+            static uint64_t devfps_t;
+            if (sm_rfps && (!devfps_t || now - devfps_t >= 10ull * g_freq)) {
+                devfps_t = now;
+                uint32_t sec = (uint32_t)((now - g_t0) / (g_freq ? g_freq : 1ull));
+                lg("DEVFPS: sec=%u now=%u.%u fg=%d\n", sec, sm_rfps / 10u, sm_rfps % 10u, __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) ? 1 : 0);
+            }
+        }
+#endif
         {   // Track frame rate class transitions (e.g. 60 fps menu/splash -> 30 fps gameplay) and auto-re-enable FG.
             static int rate_class;
             static int low_fps_wins;
@@ -7734,6 +7744,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
     if (g_inject_on >= 6 && mbufs_ready(handle)) mon_start();
+#if VCFG_DEV_REMOTE
+    io_start();   // dev: remote.txt is polled on the io thread even when injection is off
+#endif
     gv_set_display(g_buf, g_nbuf, g_bw, g_bh);
     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh) && !g_detected_60fps);
     LADDER_CALL(ladder_finish_frame120(handle));

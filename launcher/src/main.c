@@ -2583,10 +2583,9 @@ static void send_pending_sessions(App *a)
     closedir(d);
     qsort(fl, (size_t)nf, sizeof(fl[0]), sess_cmp);
 
-    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0, out_of_time = 0, net_failed = 0;
+    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0, out_of_time = 0;
     g_net_cap_ms = net_now_ms() + SESSION_BUDGET_MS;
-    int i;
-    for (i = 0; i < nf && tried < SESSION_MAX_SEND; i++) {
+    for (int i = 0; i < nf && tried < SESSION_MAX_SEND; i++) {
         if (net_now_ms() >= g_net_cap_ms) { out_of_time = nf - i; break; }
         char p[96]; snprintf(p, sizeof(p), SESSION_DIR "/%s", fl[i].name);
         size_t n = 0;
@@ -2604,7 +2603,8 @@ static void send_pending_sessions(App *a)
                                   NULL, NULL, b, n, 0, 15, NULL, NULL, NULL, 0);
         free(b);
         if (rc == 0) { remove(p); sent++; continue; }
-        if (rc != -10) { kept++; net_failed = 1; break; }   // network failure: stop, keep the rest
+        if (rc != 0 && rc != -10 && net_now_ms() >= g_net_cap_ms) { out_of_time = nf - i; break; }   // budget ran out inside the POST
+        if (rc != -10) { kept++; break; }   // network failure: stop, keep the rest
         // the server answered, not 200
         if (g_net_last_status == 400 || g_net_last_status == 413) {   // this file is refused for good: drop it
             remove(p);
@@ -2613,10 +2613,6 @@ static void send_pending_sessions(App *a)
             kept++;   // 429, 503, 5xx, no status: keep it for a later start
         }
         if (++refused >= SESSION_MAX_REFUSED) break;
-    }
-    if (!out_of_time && net_now_ms() >= g_net_cap_ms) {   // the budget ran out inside a POST: not a network failure
-        out_of_time = nf - i;
-        if (net_failed) kept--;
     }
     g_net_cap_ms = 0;
     vlog("session_send: sent %d, kept %d, skipped %d, dropped %d (refused), left %d (time budget)\n", sent, kept,
