@@ -493,7 +493,7 @@ static int a21_vov_ready(void)
     vov_init_size(mem,A20_OVL_BYTES);
     vov_read_title(a21_vov_title,sizeof(a21_vov_title));
     if (!a21_vov_title[0]) vov_cpy(a21_vov_title,g_title_id,sizeof(a21_vov_title));
-    lg("A21_OVERLAY ready %p title '%s'\n",mem,a21_vov_title);
+    lg("A21_OVERLAY ready %p title %s\n",mem,g_title_id);   // the id, never the game's name
     a21_vov_state=1;return 1;
 }
 static void a21_vov_row(VovMenu *m,const char *label,int kind,int on,int pct,const char *value)

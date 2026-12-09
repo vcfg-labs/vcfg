@@ -2374,6 +2374,9 @@ static int g_net_last_status;
 // Absolute net_now_ms() limit for every wait inside net_send_payload (connect, send, read); 0 = none. Set by a caller
 // with a total time budget (send_pending_sessions), on the UI thread only.
 static uint64_t g_net_cap_ms;
+// 1 when the body of the last net_send_payload answer holds "bundle=1": the server asks for one log bundle
+// (docs/telemetry/session-v1.md "Log bundle"). Same thread rule as g_net_last_status.
+static int g_net_last_bundle;
 
 static uint64_t net_cap(uint64_t deadline_ms)
 {
@@ -2387,6 +2390,7 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
                             char *id_out, size_t id_cap)
 {
     g_net_last_status = 0;
+    g_net_last_bundle = 0;
     if (id_out && id_cap) id_out[0] = 0;
     if (!host || !host[0] || !body || !len) return -1;
     if (port <= 0 || port > 65535) port = 8765;
@@ -2472,6 +2476,8 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
     if (rlen >= 12 && strncmp(resp, "HTTP/1.", 7) == 0 && resp[8] == ' ' && resp[9] >= '1' && resp[9] <= '5' &&
         resp[10] >= '0' && resp[10] <= '9' && resp[11] >= '0' && resp[11] <= '9')
         g_net_last_status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
+    const char *rbody = strstr(resp, "\r\n\r\n");
+    g_net_last_bundle = rbody && strstr(rbody + 4, "bundle=1") != NULL;
     if (!strstr(resp, "200")) return -10;
     const char *hash = strchr(resp, '#');
     if (hash && id_out && id_cap >= 8) {
@@ -2614,12 +2620,157 @@ static int sess_cmp(const void *x, const void *y)
     if (p->mt != q->mt) return p->mt < q->mt ? -1 : 1;
     return strcmp(p->name, q->name);
 }
+
+// ---- log bundle (docs/telemetry/session-v1.md "Log bundle") ----
+// The server answers a session that shows a hidden failure with "bundle=1" (at most once per console + game a day).
+// The launcher then sends one text bundle of that game's logs, in the same start and time budget as the sessions;
+// when the budget is spent, the ask waits in BUNDLE_PENDING (CUSA line, then the session JSON) for a later start.
+#define BUNDLE_PENDING CFGDIR "/bundle_pending"
+#define BUNDLE_MAX_BYTES (256u << 10)
+#define BUNDLE_MIN_MS 1500   // budget left under this: keep the ask for the next start
+
+// Lines a bundle never carries, written by older builds: the user number from sceUserServiceGetInitialUser
+// ("pad poll: user N", the launcher's "uid=") and the game's name ("title '...'").
+static int bundle_line_private(const char *l, size_t n)
+{
+    static const char *const k[] = { "pad poll: user ", "uid=", "title '" };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        size_t kl = strlen(k[i]);
+        for (size_t j = 0; j + kl <= n; j++)
+            if (!memcmp(l + j, k[i], kl)) return 1;
+    }
+    return 0;
+}
+
+static int bundle_digit(char c) { return c >= '0' && c <= '9'; }
+
+// Every dotted quad of 1-3 digit groups (an IPv4 address) has each digit replaced by x.
+static void bundle_mask_ipv4(char *l, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!bundle_digit(l[i]) || (i && (bundle_digit(l[i - 1]) || l[i - 1] == '.'))) continue;
+        size_t j = i;
+        int parts = 0;
+        while (parts < 4) {
+            size_t d = 0;
+            while (j < n && bundle_digit(l[j]) && d < 4) { j++; d++; }
+            if (d == 0 || d > 3) break;
+            if (++parts < 4) { if (j < n && l[j] == '.') j++; else break; }
+        }
+        if (parts == 4 && !(j < n && (bundle_digit(l[j]) || l[j] == '.'))) {
+            for (size_t k = i; k < j; k++) if (l[k] != '.') l[k] = 'x';
+            i = j;
+        }
+    }
+}
+
+// The last cap bytes of CFGDIR/name (from a line start), without private lines, within the room left in r.
+static void bundle_file(Buf *r, const char *name, size_t cap)
+{
+    char p[96];
+    snprintf(p, sizeof(p), CFGDIR "/%s", name);
+    size_t room = r->cap > r->n + 256 ? r->cap - r->n - 256 : 0;
+    if (cap > room) cap = room;
+    size_t n = 0;
+    unsigned char *d = read_all(p, &n);
+    if (!d) { bprintf(r, "\n--- %s: missing ---\n", name); return; }
+    size_t off = n > cap ? n - cap : 0;
+    if (off) while (off < n && d[off - 1] != '\n') off++;
+    bprintf(r, "\n--- %s (%zu bytes%s) ---\n", name, n, off ? ", last part" : "");
+    int left_out = 0;
+    while (off < n) {
+        size_t e = off;
+        while (e < n && d[e] != '\n') e++;
+        size_t l = e - off + (e < n);
+        if (bundle_line_private((const char *)d + off, e - off)) left_out++;
+        else { bundle_mask_ipv4((char *)d + off, e - off); bput(r, (const char *)d + off, l); }
+        off += l;
+    }
+    if (left_out) bprintf(r, "(%d private line%s left out)\n", left_out, left_out == 1 ? "" : "s");
+    free(d);
+}
+
+// The JSON string value of "key" (only [0-9A-Za-z.-], at most cap - 1 chars); "" when absent.
+static void bundle_json_str(const char *j, const char *key, char *out, size_t cap)
+{
+    char k[24];
+    snprintf(k, sizeof(k), "\"%s\":\"", key);
+    const char *v = j ? strstr(j, k) : NULL;
+    size_t n = 0;
+    if (v) {
+        v += strlen(k);
+        while (n + 1 < cap && (bundle_digit(v[n]) || (v[n] >= 'A' && v[n] <= 'Z') || (v[n] >= 'a' && v[n] <= 'z') ||
+                               v[n] == '.' || v[n] == '-')) { out[n] = v[n]; n++; }
+    }
+    out[n] = 0;
+}
+
+// Body: header lines (Title, Version, Console, Plugin), the session JSON, then probe.log, trace, boot, config and
+// adapt of this game only, each cut to its own cap; BUNDLE_MAX_BYTES in all.
+static void bundle_build(Buf *r, const char *cusa, const char *cid, const char *sess, size_t sn)
+{
+    char pv[25], f[48];
+    bundle_json_str(sess, "vcfg_ver", pv, sizeof(pv));
+    bprintf(r, "VCFG LOG BUNDLE\nTitle: %s\nVersion: %s\nConsole: %s\nPlugin: %s\n", cusa, VCFG_VERSION,
+            cid && cid[0] ? cid : "unknown", pv[0] ? pv : "unknown");
+    bprintf(r, "\n--- session (%zu bytes) ---\n", sn);
+    bput(r, sess, sn);
+    bprintf(r, "\n");
+    bundle_file(r, "probe.log", 96u << 10);
+    snprintf(f, sizeof(f), "trace-%s.txt", cusa);  bundle_file(r, f, 64u << 10);
+    snprintf(f, sizeof(f), "boot-%s.txt", cusa);   bundle_file(r, f, 32u << 10);
+    snprintf(f, sizeof(f), "config-%s.ini", cusa); bundle_file(r, f, 8u << 10);
+    snprintf(f, sizeof(f), "adapt-%s.ini", cusa);  bundle_file(r, f, 8u << 10);
+}
+
+// A session answer asked for a bundle: keep the ask (it replaces an older one) until it is sent.
+static void bundle_ask(const unsigned char *sess, size_t sn)
+{
+    char cusa[16];
+    bundle_json_str((const char *)sess, "cusa", cusa, sizeof(cusa));
+    if (!is_cusa_id(cusa)) return;
+    Buf b = { malloc(SESSION_MAX_BYTES + 32), 0, SESSION_MAX_BYTES + 32 };
+    if (!b.b) return;
+    bprintf(&b, "%s\n", cusa);
+    bput(&b, (const char *)sess, sn);
+    if (write_all(BUNDLE_PENDING, b.b, b.n) != 0) vlog("bundle_send: cannot keep the ask for %s\n", cusa);
+    free(b.b);
+}
+
+// Sends the kept ask, if any, inside the time budget already set in g_net_cap_ms (send_pending_sessions).
+static void send_log_bundle(App *a)
+{
+    size_t pn = 0;
+    unsigned char *pend = read_all(BUNDLE_PENDING, &pn);
+    if (!pend) return;
+    char cusa[16] = "";
+    size_t cl = strcspn((const char *)pend, "\n");
+    if (cl < sizeof(cusa)) { memcpy(cusa, pend, cl); cusa[cl] = 0; }
+    if (!is_cusa_id(cusa) || cl >= pn) { free(pend); remove(BUNDLE_PENDING); vlog("bundle_send: bad ask, deleted\n"); return; }
+    if (net_now_ms() + BUNDLE_MIN_MS > g_net_cap_ms) { free(pend); vlog("bundle_send: %s kept (time budget)\n", cusa); return; }
+    Buf b = { malloc(BUNDLE_MAX_BYTES), 0, BUNDLE_MAX_BYTES };
+    if (!b.b) { free(pend); return; }
+    bundle_build(&b, cusa, a->console_id, (const char *)pend + cl + 1, pn - cl - 1);
+    free(pend);
+    int rc = net_send_payload(a->telemetry_host, a->telemetry_port, cusa, "bundle", "text/plain; charset=utf-8",
+                              a->console_id, NULL, b.b, b.n, BUNDLE_MAX_BYTES, 15, NULL, NULL, NULL, 0);
+    if (rc == 0 || (rc == -10 && (g_net_last_status == 400 || g_net_last_status == 413))) remove(BUNDLE_PENDING);
+    vlog("bundle_send: %s %s (%zu B, rc=%d, status %d)\n", cusa, rc == 0 ? "sent" : "kept", b.n, rc, g_net_last_status);
+    free(b.b);
+}
+// ---- end log bundle ----
+
 static void send_pending_sessions(App *a)
 {
     // same gate as check_auto_send_crashes (auto_send=1 + host; the in-app L2 toggle just flips auto_send)
     if (!a->net_telemetry || !a->telemetry_host[0]) return;
     DIR *d = opendir(SESSION_DIR);
-    if (!d) return;
+    if (!d) {   // no session to send: a bundle ask kept from an earlier start may still go
+        g_net_cap_ms = net_now_ms() + SESSION_BUDGET_MS;
+        send_log_bundle(a);
+        g_net_cap_ms = 0;
+        return;
+    }
     SessFile fl[256];
     int nf = 0;
     struct dirent *e;
@@ -2637,7 +2788,7 @@ static void send_pending_sessions(App *a)
     closedir(d);
     qsort(fl, (size_t)nf, sizeof(fl[0]), sess_cmp);
 
-    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0, out_of_time = 0;
+    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0, out_of_time = 0, asked = 0, net_down = 0;
     g_net_cap_ms = net_now_ms() + SESSION_BUDGET_MS;
     for (int i = 0; i < nf && tried < SESSION_MAX_SEND; i++) {
         if (net_now_ms() >= g_net_cap_ms) { out_of_time = nf - i; break; }
@@ -2655,10 +2806,11 @@ static void send_pending_sessions(App *a)
         tried++;
         int rc = net_send_payload(a->telemetry_host, a->telemetry_port, NULL, "session", "application/json",
                                   NULL, NULL, b, n, 0, 15, NULL, NULL, NULL, 0);
+        if (rc == 0 && g_net_last_bundle && !asked) { bundle_ask(b, n); asked = 1; }   // one bundle per start
         free(b);
         if (rc == 0) { remove(p); sent++; continue; }
         if (rc != 0 && rc != -10 && net_now_ms() >= g_net_cap_ms) { out_of_time = nf - i; break; }   // budget ran out inside the POST
-        if (rc != -10) { kept++; break; }   // network failure: stop, keep the rest
+        if (rc != -10) { kept++; net_down = 1; break; }   // network failure: stop, keep the rest
         // the server answered, not 200
         if (g_net_last_status == 400 || g_net_last_status == 413) {   // this file is refused for good: drop it
             remove(p);
@@ -2668,6 +2820,7 @@ static void send_pending_sessions(App *a)
         }
         if (++refused >= SESSION_MAX_REFUSED) break;
     }
+    if (!net_down) send_log_bundle(a);
     g_net_cap_ms = 0;
     vlog("session_send: sent %d, kept %d, skipped %d, dropped %d (refused), left %d (time budget)\n", sent, kept,
          skipped, dropped, out_of_time);
@@ -4011,7 +4164,7 @@ int main(void)
     if (video_init()) { vlog("video init failed\n"); quit(); }
     int uid = 0; sceUserServiceInitialize(NULL); sceUserServiceGetInitialUser(&uid); g_uid = uid;
     scePadInit(); int pad = scePadOpen(uid, 0, 0, NULL);
-    vlog("pad=%d uid=%d\n", pad, uid);
+    vlog("pad=%d\n", pad);   // never the user number: it is private (docs/telemetry/session-v1.md "Never sent")
 
     uint32_t *back = malloc((size_t)W * H * 4); Canvas c = { back, W, H, W };
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE

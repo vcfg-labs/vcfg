@@ -3457,7 +3457,7 @@ static void *pad_poll_thread(void *arg)
             if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
             handle = scePadGetHandle(uid, 0, 0);
             if (handle < 0) { sceKernelUsleep(1000000); continue; }
-            lg("pad poll: user %d handle %d\n", (int)uid, (int)handle);
+            lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             errs = 0;
         }
         PadDataRaw st;

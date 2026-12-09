@@ -1747,7 +1747,7 @@ static int vov_ready(void)
     vov_init_size((uint8_t *)mem, vsz);
     vov_read_title(g_vov_title, sizeof(g_vov_title));
     if (!g_vov_title[0]) vov_cpy(g_vov_title, g_title_id, sizeof(g_vov_title));
-    lg("overlay: ready at %p, %u KB (%u bitmaps), title '%s'\n", mem, (unsigned)(vsz >> 10), (unsigned)(vsz >= 2u * VOV_BUF_SZ ? (vsz / VOV_BUF_SZ < VOV_NBUF ? vsz / VOV_BUF_SZ : VOV_NBUF) : 1u), g_vov_title);
+    lg("overlay: ready at %p, %u KB (%u bitmaps), title %s\n", mem, (unsigned)(vsz >> 10), (unsigned)(vsz >= 2u * VOV_BUF_SZ ? (vsz / VOV_BUF_SZ < VOV_NBUF ? vsz / VOV_BUF_SZ : VOV_NBUF) : 1u), g_title_id);   // the id, never the game's name
     __atomic_store_n(&g_vov_state, 1, __ATOMIC_RELEASE);
     return 1;
 }
@@ -10912,7 +10912,7 @@ static void *pad_poll_thread(void *arg)
             if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
             handle = scePadGetHandle(uid, 0, 0);
             if (handle < 0) { sceKernelUsleep(1000000); continue; }
-            lg("pad poll: user %d handle %d\n", (int)uid, (int)handle);
+            lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             errs = 0;
         }
 #if VCFG_DEV_REMOTE
