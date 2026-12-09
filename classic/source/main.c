@@ -9183,6 +9183,42 @@ static void reg_defer_marker(int on, size_t fr, size_t need)
     if (fd >= 0 && n > 0) { sceKernelWrite(fd, b, (size_t)n); sceKernelClose(fd); }
 }
 
+#ifdef PRODIAG_ENABLED
+// #84 (prodiag.h pro_res_to_classic): classic 2.36 from here, deferred to frame 120 as a reg_mode=2 start (np_start sees
+// no canvas launch and requests no pool), guarded by the classic strike and watchdog as in plugin_load. The memo keeps
+// the next launch on classic from plugin_load, as the frame-120 refusal would.
+static void pro_res_classic_now(uint32_t fmt)
+{
+    g_canvas_mode = 0;
+    g_pro_cv_try = 0;
+    g_pro_cls = 1;
+    g_pro_cls_why = "the new mode cannot take this resolution";
+    g_pro_strike_kind = "pro_cls";
+    g_ladder_canvas_boot = 0;
+    g_ladder_classic_boot = 1;
+    g_cls_auto = g_auto_route;
+    reg_early_defer_apply();
+    g_safe = 1;
+    g_vq_on = 0;
+    snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "CANVAS RES");
+    classic_memo_write(g_cv_fail_tag, fmt);
+    lg("PROPATH: RegisterBuffers %ux%u fmt=0x%x: the new mode takes only 1920x1080 -> classic 2.36 in this launch, "
+       "classic-%s.auto written\n", g_bw, g_bh, fmt, g_title_id);
+    if (pro_try_strike_write("armed: classic did not reach the good-frame mark")) {
+        __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
+        memset(&g_pro_wd, 0, sizeof(g_pro_wd));
+        g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+        STAGE("PROPATH: %ux%u is not 1920x1080 -> classic 2.36 in this launch (deferred to frame %d): armed " LOG_DIR
+              "/pro_cls-%s.strike, watchdog on", g_bw, g_bh, INJECT_AFTER_FLIPS, g_title_id);
+    } else {
+        g_pro_cls_off = 2;
+        STAGE("PROPATH: %ux%u is not 1920x1080 -> classic 2.36: failed to arm " LOG_DIR "/pro_cls-%s.strike -> refusing (FG off)",
+              g_bw, g_bh, g_title_id);
+    }
+}
+#endif
+
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
     cusa10249_apply_deferred_tail_if_needed();
@@ -9245,6 +9281,10 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
            attr->format, g_fmt_supported, attr->tilingMode, attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
 #ifdef PRODIAG_ENABLED
         if (g_is_neo > 0) prodiag_log_reg(handle, startIndex, bufferNum, addresses, attr);
+        if (startIndex == 0 &&
+            pro_res_to_classic(g_is_neo, g_pro_auto, g_pro_cv_try, g_canvas_mode && g_ladder_canvas_boot, g_pro_try, g_flips,
+                               g_bw, g_bh, dfmt, attr->format, fg_res_supported(g_bw, g_bh), bufferNum))
+            pro_res_classic_now(attr->format);
 #endif
     }
     int overlapped_our_mbase = 0;
