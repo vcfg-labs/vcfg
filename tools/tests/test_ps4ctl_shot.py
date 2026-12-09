@@ -97,9 +97,14 @@ class Console:
         self.log = []
         self.later = []
         self.ticks = 0
+        self.sink = "live"           # "live", "probe" (the live klog gets nothing, as on some consoles) or "none"
+        self.gameplay_after_auto = False
+        self.on_launch = []          # plugin lines the launched game writes, one per tick
 
     def live(self, line: str):
-        if LIVE_FILE is not None:
+        if self.sink == "probe":
+            self.files["probe.log"] = self.files.get("probe.log", b"") + line.encode() + b"\n"
+        elif self.sink == "live" and LIVE_FILE is not None:
             with open(LIVE_FILE, "ab") as f:
                 f.write(b"00:00:00.000 " + line.encode() + b"\n")
 
@@ -120,6 +125,8 @@ class Console:
                 self.later.append((self.ticks + 1, "REMOTE: 2 game-state markers passed: the route waited 0 ms for the game in all, jumped 0 ms in all"))
             elif cmd == "auto":
                 self.live(f"AUTOPILOT: start title={self.title}")
+                if self.gameplay_after_auto:
+                    self.later.append((self.ticks + 2, "AUTOPILOT: gameplay t=5 class=3"))
             elif cmd == "shot":
                 k = int(toks[2]) if len(toks) >= 3 and toks[2].isdigit() else 3
                 req = next((t[4:] for t in toks if t.startswith("req=")), "none")
@@ -151,6 +158,7 @@ class Console:
             self.next_id += 0x200
             self.app_id = self.next_id
             self.title = raw[2]
+            self.later += [(self.ticks + i + 1, ln) for i, ln in enumerate(self.on_launch)]
             out.append(f"RESULT VCTL-LAUNCHED 0x{self.app_id:08x}")
         elif raw[1:2] == ["kill"]:
             self.title, self.app_id = "", 0
@@ -280,6 +288,16 @@ assert ps4ctl._parse_shot_cli(["3", "tier"]) == (3, True, None, True)
 assert ps4ctl._parse_shot_cli(["tier"]) == (3, True, None, True)
 assert ps4ctl._parse_shot_cli(["9"]) is None
 
+# 1b. Silent live klog: remote() and shot() are confirmed by the new lines of probe.log
+real_probe_log = ps4ctl.probe_log
+C.reset(); C.title = T; C.sink = "probe"
+assert ps4ctl.remote("auto", expect_title=T) == 0
+assert ps4ctl.shot(k=1, out=tmp / "shot1b") == 0 and (tmp / "shot1b" / f"shot-{T}-0.json").exists()
+C.reset(); C.title = T; C.sink = "none"; C.files["probe.log"] = f"AUTOPILOT: start title={T}\n".encode()
+assert ps4ctl.remote("auto", expect_title=T) == 1       # a line probe.log had before the command does not count
+C.files["probe.log"] += f"REMOTE: shot done req=oldold01 saved=1 first=0 last=0 trigger=immediate tier=0 dir=/data/bb_probe\n".encode()
+assert ps4ctl.shot(k=1, out=tmp / "shot1c") == 3
+
 # 7. run_cycle.py --play-after 10 --shot-at 5,15 --shot-count 2 --shot-tier
 C.reset()
 run_out = tmp / "cycle1"
@@ -306,7 +324,7 @@ def drive_run(tag, probe_script, files=None, seconds=20):
     def probe_stub():
         calls.append(clock.time())
         return probe_script(len(calls))
-    run_cycle.probe_log = probe_stub
+    ps4ctl.probe_log = probe_stub
     out = tmp / tag
     sys.argv = ["run_cycle.py", T, "--seconds", str(seconds), "--drive", "auto", "--routes-dir", str(tmp / "noroutes"),
                 "--after-gameplay", "0", "--out", str(out)]
@@ -323,7 +341,7 @@ st = {x["step"]: x for x in j["steps"]}
 assert rc == 0 and j["pad_hook"] == "created" and "no_gameplay" not in j, (rc, j)
 assert "probe.log" in st["dev build line"]["note"] and st["autopilot started"]["ok"], st
 assert C.log and C.log[0] == f"auto {T}" and "pad_hook" not in C.files, (C.log, C.files.keys())
-assert all(b - a >= 5.0 for a, b in zip(calls[1:], calls[2:])), calls
+assert sum(b - a < 5.0 for a, b in zip(calls[1:], calls[2:])) <= 1, calls    # one: remote()'s base read right before `auto`
 assert st["pad hook flag removed"]["ok"]
 
 rc, j, _ = drive_run("drive_nohook", lambda n: STALE if n == 1 else STALE + NEW)
@@ -338,22 +356,36 @@ assert rc == 0 and j["pad_hook"] == "already there" and "pad_hook" in C.files
 assert "pad hook flag removed" not in {x["step"] for x in j["steps"]}
 
 C.reset(); C.files.pop("launcher_build")
-run_cycle.probe_log = lambda: ""
+ps4ctl.probe_log = lambda: ""
 sys.argv = ["run_cycle.py", T, "--seconds", "20", "--drive", "auto", "--routes-dir", str(tmp / "noroutes"), "--out", str(tmp / "drive_nolb")]
 assert run_cycle.main() == 1
 j = json.loads((tmp / "drive_nolb" / "run.json").read_text(encoding="utf-8"))
 assert "launcher_build" in j["steps"][-1]["note"] and not j["steps"][-1]["ok"] and C.title == "" and "pad_hook" not in C.files
 
-assert run_cycle.has_line(NEW, run_cycle.DEV_LINE, T) and not run_cycle.has_line(NEW, run_cycle.DEV_LINE, T + "9")
-assert not run_cycle.has_line(NEW, run_cycle.DEV_LINE, "CUSA00000")
+assert ps4ctl.has_line(NEW, run_cycle.DEV_LINE, T) and not ps4ctl.has_line(NEW, run_cycle.DEV_LINE, T + "9")
+assert not ps4ctl.has_line(NEW, run_cycle.DEV_LINE, "CUSA00000")
 
 rc, j, calls = drive_run("drive_nobase", lambda n: "" if n == 1 else STALE, seconds=200)
 st = {x["step"]: x for x in j["steps"]}
 assert rc == 1 and not st["dev build line"]["ok"] and len(calls) == 1 and "pad_hook" not in C.files, (rc, j, calls)
 
+# 9. Silent live klog: dev/PADHOOK lines, the autopilot confirmation, gameplay and the shots all come from probe.log
+C.reset(); C.sink = "probe"; C.gameplay_after_auto = True
+C.on_launch = [NEW.strip(), PH.strip()]
+ps4ctl.probe_log = real_probe_log
+out9 = tmp / "drive_probe"
+sys.argv = ["run_cycle.py", T, "--seconds", "60", "--drive", "auto", "--routes-dir", str(tmp / "noroutes"),
+            "--after-gameplay", "0", "--out", str(out9)]
+rc = run_cycle.main()
+j = json.loads((out9 / "run.json").read_text(encoding="utf-8"))
+st = {x["step"]: x for x in j["steps"]}
+assert st["autopilot started"]["ok"] and j["drive"]["outcome"] == "gameplay", (rc, j)
+shots9 = json.loads((out9 / "shots.json").read_text(encoding="utf-8"))
+assert shots9 and all(x["rc"] == 0 for x in shots9), shots9
+
 def drive_raise(tag, exc, patch):
     C.reset()
-    run_cycle.probe_log = lambda: ""
+    ps4ctl.probe_log = lambda: ""
     old = getattr(*patch[:2])
     setattr(patch[0], patch[1], patch[2](exc))
     sys.argv = ["run_cycle.py", T, "--seconds", "20", "--drive", "auto", "--routes-dir", str(tmp / "noroutes"), "--out", str(tmp / tag)]
@@ -376,4 +408,4 @@ rc, j = drive_raise("drive_busy", ps4ctl.Busy("busy"), (run_cycle, "remove_pad_h
 rm = [x for x in j["steps"] if x["step"] == "pad hook flag removed"]
 assert rc == 1 and rm and not rm[0]["ok"] and C.title == "", (rc, j)
 
-print("test_ps4ctl_shot: all 7 suites (req, sha256, corrupt-keep, refuse, timeout-3, owner-lock, run_cycle --shot-at) + drive auto pad_hook/probe.log cases: OK")
+print("test_ps4ctl_shot: all 7 suites (req, sha256, corrupt-keep, refuse, timeout-3, owner-lock, run_cycle --shot-at) + probe.log confirmation (remote, shot, drive gameplay) + drive auto pad_hook/probe.log cases: OK")

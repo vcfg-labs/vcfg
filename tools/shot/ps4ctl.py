@@ -264,6 +264,47 @@ def live_since(mark: tuple) -> str:
     return "".join(out)
 
 
+PROBE_POLL = 5.0       # probe.log is read over FTP at most this often, across all waits
+_last_probe = [0.0]
+
+
+def probe_log() -> str:
+    """/data/bb_probe/probe.log as text; '' when it cannot be read (the live log may still show the line)."""
+    buf = io.BytesIO()
+    try:
+        ftp = _ftp()
+        try:
+            ftp.retrbinary(f"RETR {DIR}/probe.log", buf.write)
+        finally:
+            try:
+                ftp.quit()
+            except ftplib.all_errors:
+                pass
+    except ftplib.all_errors:
+        return ""
+    return buf.getvalue().decode("utf-8", "replace")
+
+
+def probe_since(base: str, text: str) -> str:
+    """What probe.log gained since `base` was read (the whole text when the log was rotated meanwhile)."""
+    return text[len(base):] if base and text.startswith(base) else text
+
+
+def probe_new(base, poll: float = PROBE_POLL, force: bool = False):
+    """What probe.log gained since `base`; None when base is None (probe.log was not readable before) or when it was
+    read less than `poll` s ago and not `force`d (one FTP read per PROBE_POLL s across all waits)."""
+    if base is None or (not force and time.time() - _last_probe[0] < poll):
+        return None
+    _last_probe[0] = time.time()
+    return probe_since(base, probe_log())
+
+
+def has_line(text: str, key: str, title: str = "") -> bool:
+    """A line with `key` and, when `title` is given, the title id as a token ('... remote control on for CUSA03173')."""
+    tok = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(title)}(?![A-Za-z0-9_])") if title else None
+    return any(key in ln and (tok is None or tok.search(ln)) for ln in text.splitlines())
+
+
 # VCTL_REC is tracked in git: sha256 of source, build; slot offset
 VCTL_MARK = b"@VCTL-COMMAND-SLOT@"      # vc_slot in vctl.c: 128 bytes, the marker then zeros in the built binary
 VCTL_SLOT = 128
@@ -530,6 +571,7 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
         return 1
     live = klog_receiver_alive()
     mark = live_mark()
+    base = probe_log() or None
     ftp = _ftp()
     try:
         _publish(ftp, "remote.txt", f"{cmd} {st['title']}\n")
@@ -552,19 +594,23 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
         print(f"{cmd}: read by the plugin; effect NOT confirmed (klog_live.py is not running)")
         return 1
     end = time.time() + (15.0 if cmd in ("stop", "auto") else 6.0)     # a stop may wait for a pad read before it writes
+    probe = ""
     while True:
-        lines = [ln for ln in live_since(mark).splitlines() if ("REMOTE:" in ln or "AUTOPILOT: start" in ln)
+        last = time.time() >= end
+        got = probe_new(base, force=last)
+        probe = probe if got is None else got
+        lines = [ln for ln in (live_since(mark) + "\n" + probe).splitlines() if ("REMOTE:" in ln or "AUTOPILOT: start" in ln)
                  and "is written as soon as" not in ln]
         if any(remote_confirms(cmd, ln) for ln in lines):
             ok = True
             break
         final = [ln for ln in lines if remote_final(cmd, ln)]
-        if final or time.time() >= end:
+        if final or last:
             ok = False
             break
         time.sleep(0.5)
     shown = [ln for ln in lines if remote_final(cmd, ln)] or lines
-    print(f"{cmd}:", "confirmed" if ok else "NOT confirmed", "|", (shown[-1] if shown else "no REMOTE line in the live log"))
+    print(f"{cmd}:", "confirmed" if ok else "NOT confirmed", "|", (shown[-1] if shown else "no REMOTE line in the live log or probe.log"))
     if ok and cmd == "quit" and not wait_title("", 20.0):
         print("quit: the game is still the running title")
         return 1
@@ -667,6 +713,7 @@ def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = Non
     req = secrets.token_hex(4)
     cmd_line = f"shot {title} {k}{' tier' if tier else ''} req={req}\n"
     mark = live_mark()
+    base = probe_log() or None
     ftp = _ftp()
     try:
         _publish(ftp, "remote.txt", cmd_line)
@@ -691,8 +738,12 @@ def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = Non
     end = time.time() + budget_s
     done_match = None
     fail_line = ""
+    probe = ""
     while True:
-        text = live_since(mark)
+        last = time.time() >= end
+        got = probe_new(base, force=last)
+        probe = probe if got is None else got
+        text = live_since(mark) + "\n" + probe
         for ln in text.splitlines():
             m = SHOT_DONE_RE.search(ln)
             if m and m.group(1) == req:
@@ -704,7 +755,7 @@ def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = Non
                 break
         if done_match or fail_line:
             break
-        if time.time() >= end:
+        if last:
             print(f"shot: outcome UNKNOWN (no answer for req={req} in {budget_s:.0f} s): not repeated")
             return 3
         time.sleep(0.5)

@@ -65,8 +65,6 @@ DEV_LINE = "REMOTE: dev build"
 PADHOOK_LINE = "PADHOOK: hooked"
 PAD_HOOK = "pad_hook"
 LAUNCHER_BUILD = "launcher_build"
-PROBE_POLL = 5.0       # probe.log is read over FTP at most this often, across all waits
-_last_probe = [0.0]
 
 
 def collect(title: str, out: Path) -> tuple:
@@ -155,49 +153,19 @@ def wait_log(mark, pred, seconds: float, poll: float = 2.0) -> bool:
         time.sleep(poll)
 
 
-def probe_log() -> str:
-    """/data/bb_probe/probe.log as text; '' when it cannot be read (the live log may still show the line)."""
-    import io
-    buf = io.BytesIO()
-    try:
-        ftp = ps4ctl._ftp()
-        try:
-            ftp.retrbinary(f"RETR {ps4ctl.DIR}/probe.log", buf.write)
-        finally:
-            try:
-                ftp.quit()
-            except ftplib.all_errors:
-                pass
-    except ftplib.all_errors:
-        return ""
-    return buf.getvalue().decode("utf-8", "replace")
-
-
-def probe_since(base: str, text: str) -> str:
-    """What probe.log gained since `base` was read (the whole text when the log was rotated meanwhile)."""
-    return text[len(base):] if base and text.startswith(base) else text
-
-
-def has_line(text: str, key: str, title: str = "") -> bool:
-    """A line with `key` and, when `title` is given, the title id as a token ('... remote control on for CUSA03173')."""
-    tok = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(title)}(?![A-Za-z0-9_])") if title else None
-    return any(key in ln and (tok is None or tok.search(ln)) for ln in text.splitlines())
-
-
 def wait_line(mark, key: str, title: str, seconds: float, base="", poll: float = 2.0) -> str:
     """Wait for a plugin line containing `key`; returns the source that showed it ('live', 'probe.log') or ''.
 
     The live log (this run's part) is read every `poll` s; probe.log, whose lines come from every run, only for
-    this launch (what it gained since `base`) and for the title id, and over FTP every PROBE_POLL s at most.
+    this launch (what it gained since `base`) and for the title id, and over FTP every ps4ctl.PROBE_POLL s at most.
     base None (probe.log was not readable before the launch): probe.log is not used."""
     end = time.time() + seconds
     while True:
         if key in ps4ctl.live_since(mark):
             return "live"
-        if base is not None and time.time() - _last_probe[0] >= max(PROBE_POLL, poll):
-            _last_probe[0] = time.time()
-            if has_line(probe_since(base, probe_log()), key, title):
-                return "probe.log"
+        got = ps4ctl.probe_new(base, max(ps4ctl.PROBE_POLL, poll))
+        if got is not None and ps4ctl.has_line(got, key, title):
+            return "probe.log"
         if time.time() >= end:
             return ""
         time.sleep(poll)
@@ -252,14 +220,19 @@ def shot_record(sdir: Path, rc: int) -> dict:
     return rec
 
 
-def drive_loop(a, out: Path, mark, journal: dict, step, t_launch: float, how: str) -> None:
+def drive_loop(a, out: Path, mark, journal: dict, step, t_launch: float, how: str, probe_base=None) -> None:
     """Wait for gameplay / giveup, take the shots, hold the run open until the deadline. Writes journal['drive']
-    and <out>/shots.json; never fails the run for a game that did not reach gameplay (that is NO GAMEPLAY)."""
+    and <out>/shots.json; never fails the run for a game that did not reach gameplay (that is NO GAMEPLAY).
+    The state is read from this run's live log plus what probe.log gained since `probe_base` (taken before the
+    launch): on some consoles the plugin lines reach probe.log only."""
     deadline = t_launch + a.seconds
     hard = t_launch + a.seconds + 180
     shots, t_play, last_shot, tries, outcome = [], None, 0.0, 0, "timeout"
+    probe = ""
     while time.time() < deadline:
-        text = ps4ctl.live_since(mark)
+        got = ps4ctl.probe_new(probe_base)
+        probe = probe if got is None else got
+        text = ps4ctl.live_since(mark) + "\n" + probe
         st = gameplay.state(text)
         if st == "giveup":
             outcome = "giveup"
@@ -392,7 +365,7 @@ def main() -> int:
                 not_ready = True
                 raise _NotReady
             step("pad hook flag", True, f"{PAD_HOOK} {journal['pad_hook']}")
-            probe_base = probe_log() or None
+            probe_base = ps4ctl.probe_log() or None
             if probe_base is None:
                 print("note: probe.log could not be read before the launch: only the live log is used for the dev and pad hook lines", flush=True)
         mark = ps4ctl.live_mark()
@@ -431,7 +404,7 @@ def main() -> int:
                     step("autopilot started", sent, f"auto {a.title}")
                     failed = failed or not sent
                 if not failed and not no_pad:
-                    drive_loop(a, out, mark, journal, step, t_launch, how)
+                    drive_loop(a, out, mark, journal, step, t_launch, how, probe_base)
                     left = 0
             if not failed and a.play_after > 0 and how == "none":
                 time.sleep(min(a.play_after, left))
