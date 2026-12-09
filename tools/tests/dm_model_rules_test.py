@@ -87,6 +87,36 @@ def rule_open_bug_traces() -> None:
               f" at step {','.join(str(a.step) for a in must)}")
 
 
+PLUGIN_OWNERS = ("pre_mem", "pre_gpu", "pre_work")
+
+
+def plugin_dm(pl: m.Plugin) -> int:
+    return sum(b.len for b in pl.pool.blocks if b.owner in PLUGIN_OWNERS)
+
+
+def rule_full_pool_at_plugin_load() -> None:
+    """NO MBUF (#40 CUSA20133, #9 CUSA15090): the game holds (nearly) the whole pool before plugin_load.
+    Full pool: the plugin must hold 0 bytes of DM (gpu/work go to FlexibleMemory on the console) and no display
+    buffers. Near-full (6 MB free, #9 field log): one 1080p buffer is 8 MB, so even with the plugin's gpu/work
+    blocks returned it cannot fit; a smaller-mbuf or late_dm fallback has nothing to work with."""
+    base = 0x128000000
+    pl = m.Plugin(pool=m.Pool(base), tid="CUSA20133")
+    pl.boot(base)
+    pl.register_buffers(0, 3, 1920, 1080, 1920, 10)
+    check("full pool at plugin_load: plugin holds 0 DM and no mbufs", plugin_dm(pl) == 0 and pl.mbuf_state == 0,
+          f"plugin DM 0x{plugin_dm(pl):x}, mbuf_state={pl.mbuf_state}, largest free 0x{pl.pool.avail()[1]:x}")
+    pl = m.Plugin(pool=m.Pool(base), tid="CUSA15090")
+    pl.boot(base - 0x600000)
+    held = plugin_dm(pl)
+    pl.register_buffers(0, 3, 1920, 1080, 1920, 10)
+    one = m._au(1920 * m._au(1080, 64) * 4, 0x80000)
+    largest_if_released = 0x600000
+    check("near-full pool (6 MB free): no mbufs; 1 buffer does not fit even without the plugin's own blocks",
+          pl.mbuf_state == 0 and m._au(one, m.MB2) > largest_if_released,
+          f"plugin DM 0x{held:x} (field #9: gpu+work 0x1b0000, released at refusal), one buffer "
+          f"0x{m._au(one, m.MB2):x} > free 0x{largest_if_released:x}")
+
+
 TODO = [
     "bug5 shave tails: the traces hold no field free-block map after an arena shave, so a tail left by a shave "
     "cannot be checked against the field. The model check (sub-2MB free block next to a real shave) runs in "
@@ -101,6 +131,7 @@ def main() -> int:
     rule_pro_synth_no_defer()
     rule_bug4b_cusa10237_small_runtime()
     rule_open_bug_traces()
+    rule_full_pool_at_plugin_load()
     for t in TODO:
         print(f"TODO  {t}")
     print("dm_model rules: " + (f"FAIL ({', '.join(FAILS)})" if FAILS else "PASS"))
