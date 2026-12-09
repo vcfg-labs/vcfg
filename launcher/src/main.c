@@ -2344,12 +2344,17 @@ static int net_send_all(int s, const void *buf, size_t len, uint64_t deadline_ms
     return 0;
 }
 
+// HTTP status of the last net_send_payload answer ("HTTP/1.x NNN"), 0 when there was no parsable status line.
+// Read right after the call on the same thread (all sends run on the UI thread).
+static int g_net_last_status;
+
 static int net_send_payload(const char *host, int port, const char *title_id, const char *kind,
                             const char *ctype, const char *cid, const char *fname,
                             const void *body, size_t len, size_t max_bytes,
                             int total_timeout_sec, net_prog_fn prog_cb, void *prog_ud,
                             char *id_out, size_t id_cap)
 {
+    g_net_last_status = 0;
     if (id_out && id_cap) id_out[0] = 0;
     if (!host || !host[0] || !body || !len) return -1;
     if (port <= 0 || port > 65535) port = 8765;
@@ -2430,6 +2435,9 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
     net_close_sock(s);
     if (rlen == 0) return -9;
     resp[rlen] = 0;
+    if (rlen >= 12 && strncmp(resp, "HTTP/1.", 7) == 0 && resp[8] == ' ' && resp[9] >= '1' && resp[9] <= '5' &&
+        resp[10] >= '0' && resp[10] <= '9' && resp[11] >= '0' && resp[11] <= '9')
+        g_net_last_status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
     if (!strstr(resp, "200")) return -10;
     const char *hash = strchr(resp, '#');
     if (hash && id_out && id_cap >= 8) {
@@ -2526,6 +2534,74 @@ static void check_auto_send_crashes(App *a)
         snprintf(a->status, sizeof(a->status), "%s", msg);
     }
 }
+
+// ---- session summary upload (docs/telemetry/session-v1.md, Flow step 2) ----
+#define SESSION_DIR "/data/bb_probe/sessions"
+#define SESSION_MAX_SEND 50
+#define SESSION_MAX_BYTES 8192
+#define SESSION_LIVE_SECS 60
+#define SESSION_MAX_REFUSED 3   // non-200 answers in one run: stop (the server is unhappy; try again next start)
+typedef struct { char name[48]; int64_t mt; } SessFile;
+static int sess_cmp(const void *x, const void *y)
+{
+    const SessFile *p = x, *q = y;
+    if (p->mt != q->mt) return p->mt < q->mt ? -1 : 1;
+    return strcmp(p->name, q->name);
+}
+static void send_pending_sessions(App *a)
+{
+    // same gate as check_auto_send_crashes (auto_send=1 + host; the in-app L2 toggle just flips auto_send)
+    if (!a->net_telemetry || !a->telemetry_host[0]) return;
+    DIR *d = opendir(SESSION_DIR);
+    if (!d) return;
+    SessFile fl[256];
+    int nf = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nf < 256) {
+        size_t nl = strlen(e->d_name);
+        if (strncmp(e->d_name, "session-", 8) != 0 || nl < 13 || nl >= sizeof(fl[0].name)) continue;
+        if (strcmp(e->d_name + nl - 5, ".json") != 0) continue;
+        char p[96]; snprintf(p, sizeof(p), SESSION_DIR "/%s", e->d_name);
+        struct stat sb;
+        if (stat(p, &sb) != 0) continue;
+        snprintf(fl[nf].name, sizeof(fl[nf].name), "%s", e->d_name);
+        fl[nf].mt = (int64_t)sb.st_mtime;
+        nf++;
+    }
+    closedir(d);
+    qsort(fl, (size_t)nf, sizeof(fl[0]), sess_cmp);
+
+    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0;
+    for (int i = 0; i < nf && tried < SESSION_MAX_SEND; i++) {
+        char p[96]; snprintf(p, sizeof(p), SESSION_DIR "/%s", fl[i].name);
+        size_t n = 0;
+        unsigned char *b = read_all(p, &n);
+        if (!b) { kept++; continue; }
+        if (n == 0 || n > SESSION_MAX_BYTES) {   // empty (a write cut short) or too big: never sendable
+            if (!skipped) vlog("session_send: %s has %zu B, deleted\n", fl[i].name, n);
+            free(b); remove(p); skipped++; continue;
+        }
+        if (strstr((const char *)b, "\"end\":\"running\"") && (int64_t)time(NULL) - fl[i].mt < SESSION_LIVE_SECS) {
+            free(b); skipped++; continue;
+        }
+        tried++;
+        int rc = net_send_payload(a->telemetry_host, a->telemetry_port, NULL, "session", "application/json",
+                                  NULL, NULL, b, n, 0, 15, NULL, NULL, NULL, 0);
+        free(b);
+        if (rc == 0) { remove(p); sent++; continue; }
+        if (rc != -10) { kept++; break; }   // network failure: stop, keep the rest
+        // the server answered, not 200
+        if (g_net_last_status == 400 || g_net_last_status == 413) {   // this file is refused for good: drop it
+            remove(p);
+            dropped++;
+        } else {
+            kept++;   // 429, 503, 5xx, no status: keep it for a later start
+        }
+        if (++refused >= SESSION_MAX_REFUSED) break;
+    }
+    vlog("session_send: sent %d, kept %d, skipped %d, dropped %d (refused)\n", sent, kept, skipped, dropped);
+}
+// ---- end session summary upload ----
 
 static void do_telemetry_toggle(App *a)
 {
@@ -3852,6 +3928,7 @@ int main(void)
         remap_if_changed(a);
     }
     check_auto_send_crashes(a);
+    send_pending_sessions(a);
 
     if (video_init()) { vlog("video init failed\n"); quit(); }
     int uid = 0; sceUserServiceInitialize(NULL); sceUserServiceGetInitialUser(&uid); g_uid = uid;

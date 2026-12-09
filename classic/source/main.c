@@ -335,6 +335,8 @@ static void log_open(void)
 #define VCFG_ENGINE "classic"
 #define VCFG_TRACE_IO 1   // the trace file is written by io_thread (vcfg_trace_io_tick) once it runs
 #include "vcfg_trace.h"
+#include "vcfg_session.h"   // session summary (docs/telemetry/session-v1.md)
+static void ses_collect(VcfgSession *s, uint64_t now_us);
 #include "cpu_cost.h"
 #include "rawsub_stat.h"
 
@@ -5447,6 +5449,8 @@ static void opt_status_tick(uint64_t now)
     if (fr) __atomic_store_n(&g_st_gv_active, hit * 2u > fr, __ATOMIC_RELAXED);
     uint32_t ff = __atomic_exchange_n(&g_st_fg_frames, 0u, __ATOMIC_RELAXED), fh = __atomic_exchange_n(&g_st_fg_hits, 0u, __ATOMIC_RELAXED);
     if (ff) __atomic_store_n(&g_st_fg_on, fh * 2u > ff, __ATOMIC_RELAXED);
+    g_vs.fg_frames += ff;   // session totals (vcfg_session.h), this thread only
+    g_vs.fg_hits += fh;
     if (!__atomic_load_n(&g_opt_last_t, __ATOMIC_ACQUIRE)) return;   // nothing logged yet: the init line comes first
     if (now - __atomic_load_n(&g_opt_last_t, __ATOMIC_ACQUIRE) < OPT_MIN_GAP_US) return;
     OptState s;
@@ -5679,6 +5683,45 @@ static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, c
     }
 }
 
+// Session summary fields of this engine (vcfg_session.h fills ids, run time, fps and counters). Called by the IO
+// thread, plugin_unload and the crash handler: reads only, snprintf into the caller's struct, no locks, no I/O.
+static void ses_collect(VcfgSession *s, uint64_t now_us)
+{
+    (void)now_us;
+    fg_config_t c = g_cfg;
+    vs_str(s->cusa, sizeof(s->cusa), g_title_id);
+    vs_str(s->app_ver, sizeof(s->app_ver), gv_appver());
+    vs_str(s->vcfg_ver, sizeof(s->vcfg_ver), VCFG_TRACE_VERSION);
+    vs_str(s->engine, sizeof(s->engine), "classic");
+    if (g_is_neo >= 0) s->neo = g_is_neo > 0;
+    if (g_bw && g_bh) {
+        s->w = (int)g_bw;
+        s->h = (int)g_bh;
+        snprintf(s->fmt, sizeof(s->fmt), "0x%08x", (unsigned)g_attr.format);
+        s->hdr = g_attr.format == 0x88740000u;   // HDR10 PQ
+    }
+    s->fg = c.framegen;
+    s->mode = c.mode;
+    vs_str(s->preset, sizeof(s->preset), opt_preset_name(c.preset));
+    s->sharp = c.sharpness;
+    s->enhance = c.upscale;
+    s->overlay = c.overlay;
+    s->fps_lock = c.fps_lock;
+    s->below30 = c.below30;
+    s->shallow_queue = c.shallow_queue;
+    vs_str(s->fg_path, sizeof(s->fg_path), fgp_name(g_fgp));
+    char inert[sizeof(g_inert_reason)];
+    snprintf(inert, sizeof(inert), "%.*s", (int)sizeof(g_inert_reason) - 1, g_inert_reason);   // may change under us
+    vs_str(s->inert, sizeof(s->inert), inert);
+    s->two_buffer = c.two_buffer;
+    s->shave = c.shave_mode;
+    s->reg = c.reg_mode;
+    s->pace = c.pace_order;
+    int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE), on = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED);
+    vs_str(s->fg_state, sizeof(s->fg_state), hold ? "hold" : on ? "on" : "off");
+    if (!on) vs_str(s->fg_reason, sizeof(s->fg_reason), hold ? "FG60 HOLD" : inert);
+}
+
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -5709,6 +5752,7 @@ static void *io_thread(void *arg)
         bench_io_tick();
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         opt_status_tick(sceKernelGetProcessTime());
+        vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
 #ifdef VCFG_NETPOOL
@@ -6646,6 +6690,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
     g_last = now;
     g_win_n++;
     g_fps_win_n++;
+    vs_frame();
     if (dt > g_win_max) g_win_max = dt;
 
     // 1.1: Update 3-tap median filter + EMA of real game frame interval (in us)
@@ -6669,6 +6714,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         uint32_t prev_rfps = __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE);
         uint32_t sm_rfps = prev_rfps ? (prev_rfps + cur_rfps) / 2u : cur_rfps;
         __atomic_store_n(&g_osd_real_fps_x10, sm_rfps, __ATOMIC_RELEASE);
+        vs_window(sm_rfps);
         // 1.4: Auto-detect 60 fps games during warmup (flips 60..120) before FG pacing begins.
         // Ignore uncapped loading spin-loops (> 75 fps, e.g. CUSA15090 at 754 fps) and games that explicitly set flipRate >= 1.
         if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && sm_rfps <= 750u && !g_detected_60fps && g_game_flip_rate <= 0) {
@@ -6726,6 +6772,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             else if (cls == 60) low_fps_wins = 0;
             g_late60_30_wins = late60_win(g_late60_30_wins, cls, rfps);
             if (n >= 30 && cls && cls != rate_class) {
+                if (rate_class) g_vs.rate_changes++;
                 if (rate_class) lg("rate change: %d -> %d fps class at flip %u (%.1f fps, detected_60=%d)\n", rate_class, cls, n, rfps, g_detected_60fps);
                 rate_class = cls;
             }
@@ -7569,6 +7616,7 @@ static void ladder_finish_frame120(uint32_t handle)
        step, tag, fgp_pre, why, dm64, dm2m, ours, flex_av, pool_mb, fmt, g_bw, g_bh, g_detected_60fps);
     STAGE("LADDER step %d (%s): %s%s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x",
           step, tag, fgp_pre, why, dm64, dm2m, ours, flex_av, pool_mb, fmt);
+    g_vs.ladder = step;
 }
 
 // Shared FG context initializer at frame INJECT_AFTER_FLIPS for both sceGnmSubmitAndFlipCommandBuffers and
@@ -10920,6 +10968,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     BLOG("bench_bootstrap ok");
 #endif
     g_boot_t0 = sceKernelGetProcessTime();
+    vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
+    g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
+    g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();
     // Always install sceVideoOutGetFlipStatus hook unless present_copy=2 (Standard forced) so any 2-buffer game
@@ -11484,6 +11535,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
+    vs_exit(sceKernelGetProcessTime(), ses_collect);   // session summary, end "exit"
     if (g_log) { fclose(g_log); g_log = NULL; }
     return 0;
 }

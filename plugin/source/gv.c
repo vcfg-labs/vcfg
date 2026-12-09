@@ -395,6 +395,7 @@ int gv_load(void *(*alloc)(size_t, size_t, int))
     return 1;
 }
 int gv_armed(void) { return g_armed; }
+const char *gv_appver(void) { return g_appver; }
 
 static volatile int g_started = 0;
 void gv_set_shaders(uint8_t *gpu, uint32_t o_gv8, uint32_t o_gvc8, uint32_t o_warp8g, uint32_t o_gvz8)

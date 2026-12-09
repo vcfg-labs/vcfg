@@ -778,6 +778,30 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     if (fd_c >= 0) sceKernelClose(fd_c);
     if (fd_b >= 0) sceKernelClose(fd_b);
     vcfg_trace_crash_flush();   // the ring lines the IO thread has not written yet (raw syscalls, bounded lock tries)
+    {   // session summary, end "crash", after the trace flush (the report and trace come first): integer snprintf into
+        // static buffers and raw kernel I/O only, as this report above
+        VcfgSession *ss = &g_vs_s_crash;
+        vs_init(ss);
+        ses_collect(ss, us);
+        ss->sig = sig;
+        ss->code = si_code;
+        vs_str(ss->thread, sizeof(ss->thread), tname);
+        char rs[96];
+        uintptr_t rip = uctx ? (uintptr_t)((const uint64_t *)uctx)[28] : 0;
+        if (rip && crash_resolve_addr(rip, rs, sizeof(rs))) {   // "module+0xoff" (module[seg1]+0x.. kept as the module)
+            char *plus = strstr(rs, "+0x");
+            if (plus) {
+                *plus = 0;
+                char *sp = strchr(plus + 1, ' ');
+                if (sp) *sp = 0;
+                vs_str(ss->module, sizeof(ss->module), rs);
+                vs_str(ss->off, sizeof(ss->off), plus + 1);
+            }
+        }
+        if (us >= g_vs.t0_us) ss->t_crash = (int)((us - g_vs.t0_us) / 1000000ull);
+        ss->game_oom = g_crash_game_oom != 0;
+        vs_crash(ss, us);
+    }
 
     OrbisSigaction dsa;
     memset(&dsa, 0, sizeof(dsa));
