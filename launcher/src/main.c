@@ -1876,6 +1876,30 @@ static int plugin_state(void)
     if ((dev == -2 || unknown) && st) st = 4;
     return st;
 }
+// apply_reason fallback (docs/telemetry/session-v1.md "Apply reasons"): the last plugin change of a launcher start, one
+// token ([A-Z0-9_], at most 32) and a newline. The plugins read it at load and send it when they have no reason of
+// their own. A start that changes nothing removes it. Logged, so the app log names the reason too (BACKLOG: rollback).
+#define REASONFILE CFGDIR "/plugin_reason"
+static void plugin_reason_set(const char *tok)
+{
+    if (!tok) { remove(REASONFILE); vlog("plugin_reason=none\n"); return; }
+    char l[40];
+    int n = snprintf(l, sizeof(l), "%s\n", tok);
+    if (n > 0 && n < (int)sizeof(l)) write_all(REASONFILE, l, (size_t)n);
+    vlog("plugin_reason=%s\n", tok);
+}
+// The start's token from plugin_state's answer (st) and the pushed-set check (dev, other: g_dev_state, g_dev_other).
+// 2 without a pushed set: the live plugins were neither the package's nor a verified OTA set, and the package's
+// overwrite them (an older PKG over an OTA update looks like this).
+static const char *plugin_reason_of(int off, int st, int dev, int other)
+{
+    if (off) return NULL;
+    if (st == 4) return "PLUGIN_UNCHECKED";
+    if (st == 3) return "PLUGIN_INI_REPAIR";
+    if (st == 0) return "PLUGIN_INSTALL";
+    if (st == 2) return dev == -1 ? "DEV_PUSH_BAD" : other ? "DEV_PUSH_OTHER" : "PKG_OVER_LIVE";
+    return dev == 1 ? "DEV_PUSH" : NULL;
+}
 // "Turned off" marker: the app installs and maps the plugin by itself at every start, so a plain Square (remove from plugins.ini) was undone
 // by the next start. While this file exists the app neither installs nor maps anything; Cross (install) removes it.
 #define OFFFILE CFGDIR "/vcfg_off"
@@ -3770,6 +3794,7 @@ static void do_update_install(App *a, Canvas *c, uint32_t *back)
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
         upd_refresh_info(a);
         a->plugin_state = plugin_state();
+        plugin_reason_set("OTA_UPDATED");
         upd_write_notice(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg),
                  ru ? "УСТАНОВЛЕНО %s (ПРЕДЫДУЩУЮ ВЕРСИЮ МОЖНО ВЕРНУТЬ НА 06 BETA)"
@@ -3816,6 +3841,7 @@ static void upd_health_check(App *a)
                                      : "stopped frame generation before 600 good frames",
              h.bad > 1 ? " Other games too." : "");
     a->upd_prompt = 2;
+    plugin_reason_set("UPDATE_HEALTH_BAD");
     addlog(a, "UPDATE MAY HAVE BROKEN A GAME: CROSS RESTORES THE PREVIOUS VERSION");
 }
 
@@ -3844,6 +3870,7 @@ static void do_update_rollback(App *a)
         static const char *const clean_pfx[] = { "vcfg_ver_", "safe-", "adapt-" };
         clean_dir(CFGDIR, clean_pfx, 3, NULL);
         a->plugin_state = plugin_state();
+        plugin_reason_set("ROLLBACK_USER");
         upd_write_notice(a);
         snprintf(a->upd_msg, sizeof(a->upd_msg),
                  ru ? "ВОЗВРАЩЕНА ПРЕДЫДУЩАЯ ВЕРСИЯ: %s"
@@ -3961,6 +3988,7 @@ int main(void)
         else if (g_dev_other) { addlog(a, "PUSHED PLUGINS WERE FOR ANOTHER PACKAGE: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins of another build\n"); }
     }
     a->turned_off = is_off();
+    plugin_reason_set(plugin_reason_of(a->turned_off, a->plugin_state, g_dev_state, g_dev_other));
     if (a->turned_off) {
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
         addlog(a, "VCFG IS TURNED OFF. CROSS TURNS IT ON.");

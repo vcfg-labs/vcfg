@@ -22,6 +22,9 @@
 #ifndef VS_CID_PATH
 #define VS_CID_PATH "/data/vcfg_cid"
 #endif
+#ifndef VS_REASON_PATH
+#define VS_REASON_PATH "/data/bb_probe/plugin_reason"   // the launcher's token of its last plugin change (apply_reason)
+#endif
 #define VS_MAX_FILES 200
 #define VS_SCAN_MAX 512
 #define VS_PERIOD_US 30000000ull
@@ -98,6 +101,7 @@ typedef struct {
     int secs, rate_changes;
     double first_frame_s;
     char fg_state[8], fg_reason[33];
+    char apply_reason[33];   // token [A-Z0-9_]{1,32}, session-v1.md "Apply reasons"
     // fps
     double native_fps_avg, native_fps_min, native_fps_max, output_fps_avg;
     int le35, mid, ge48;
@@ -115,6 +119,7 @@ typedef struct {
 // (single-writer fields, torn reads only cost one frame of accuracy).
 typedef struct {
     char boot[17], cid[17], fw[9];
+    char launcher_reason[33];                 // VS_REASON_PATH at plugin load ("": none or not a valid token)
     int64_t start_ts;                         // unix seconds at plugin load, -1 when the clock is not plausible
     uint64_t t0_us, next_us;
     volatile uint64_t first_us;               // first presented game frame (0: none yet)
@@ -335,6 +340,7 @@ static inline int vs_json(const VcfgSession *s, char *buf, size_t cap)
     vs_j_f(&j, "first_frame_s", s->first_frame_s);
     vs_j_s(&j, "fg_state", s->fg_state, 4);
     vs_j_s(&j, "fg_reason", s->fg_reason, 32);
+    vs_j_s(&j, "apply_reason", s->apply_reason, 32);
     vs_j_i(&j, "rate_changes", s->rate_changes);
     vs_j_f(&j, "native_fps_avg", s->native_fps_avg);
     vs_j_f(&j, "native_fps_min", s->native_fps_min);
@@ -523,6 +529,66 @@ static inline void vs_cid_load(const char *path, uint64_t salt, char out[17])
     if (w != 9 || VS_RENAME(tmp, path) != 0) VS_UNLINK(tmp);
 }
 
+// apply_reason tokens (docs/telemetry/session-v1.md "Apply reasons"): [A-Z0-9_], 1..32 chars.
+static inline int vs_is_token(const char *s)
+{
+    size_t n = 0;
+    for (; s[n]; n++)
+        if (!((s[n] >= 'A' && s[n] <= 'Z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_')) return 0;
+    return n >= 1 && n <= 32;
+}
+
+// The launcher's token file: one token and a newline. Anything else (missing, empty, odd bytes) gives "".
+static inline void vs_reason_load(const char *path, char out[33])
+{
+    char b[40];
+    out[0] = 0;
+    int fd = VS_OPEN(path, VS_O_RD, 0);
+    if (fd < 0) return;
+    long r = (long)VS_READ(fd, b, sizeof(b) - 1);
+    VS_CLOSE(fd);
+    if (r <= 0) return;
+    b[r] = 0;
+    size_t n = strcspn(b, "\r\n");
+    b[n] = 0;
+    if (vs_is_token(b)) memcpy(out, b, n + 1);
+}
+
+// "tag" alone, or "tag <digit>..." (the size follows): "RES 3360x1890" is RES, "PRO RES HDR" is not PRO RES.
+static inline int vs_tag_is(const char *p, const char *tag)
+{
+    size_t n = strlen(tag);
+    return !strncmp(p, tag, n) && (!p[n] || (p[n] == ' ' && p[n + 1] >= '0' && p[n + 1] <= '9'));
+}
+
+// An engine's inert text ("INERT: NO MBUF (3)", "INERT: SAFE CANVAS LOWMEM", "SAFE MODE (CRASH #2)") -> a token.
+// w x h: the output size (<= 0: unknown), named in the resolution token. "" for an empty text.
+static inline void vs_reason_from_inert(char out[33], const char *inert, int w, int h)
+{
+    out[0] = 0;
+    if (!inert || !inert[0]) return;
+    const char *p = inert;
+    if (!strncmp(p, "INERT: ", 7)) p += 7;
+    if (!strncmp(p, "SAFE ", 5)) p += 5;
+    if (!strncmp(p, "NO MBUF", 7)) { vs_str(out, 33, "NO_MBUF"); return; }
+    if (strstr(p, "LOWMEM")) { vs_str(out, 33, "LOWMEM"); return; }
+    if (!strncmp(p, "MODE (CRASH", 11)) { vs_str(out, 33, "CRASH_GUARD_FG_OFF"); return; }
+    if (vs_tag_is(p, "RES") || vs_tag_is(p, "PRO RES") || vs_tag_is(p, "CANVAS RES")) {
+        if (w > 0 && h > 0 && w < 100000 && h < 100000) snprintf(out, 33, "RES_REJECT_%dX%d", w, h);
+        else vs_str(out, 33, "RES_REJECT");
+        return;
+    }
+    size_t o = 0;   // any other text: upper case, each run of other chars one '_', no '_' at either end
+    for (; *p && o < 32; p++) {
+        char c = *p;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out[o++] = c;
+        else if (o && out[o - 1] != '_') out[o++] = '_';
+    }
+    while (o && out[o - 1] == '_') o--;
+    out[o] = 0;
+}
+
 // ---- runtime hooks (engines) ----
 static inline int vs_trylock(int spins)
 {
@@ -554,6 +620,7 @@ static inline void vs_start(uint64_t now_us)
     g_vs.start_ts = (ts >= VS_TS_MIN && ts <= VS_TS_MAX) ? ts : -1;
     vs_hex16(vs_rand64(now_us), g_vs.boot);
     vs_cid_load(VS_CID_PATH, now_us, g_vs.cid);
+    vs_reason_load(VS_REASON_PATH, g_vs.launcher_reason);
 #ifdef __PS4__
     OrbisKernelSwVersion sw;
     memset(&sw, 0, sizeof(sw));
@@ -620,6 +687,7 @@ static inline void vs_fill_rt(VcfgSession *s, uint64_t now_us)
     s->dm_tot = g_vs.dm_tot;
     s->dm_free = g_vs.dm_free;
     vs_str(s->boot_stage, sizeof(s->boot_stage), g_vs.boot_stage);
+    if (!s->apply_reason[0]) vs_str(s->apply_reason, sizeof(s->apply_reason), g_vs.launcher_reason);   // engine first
     if (!s->fg_state[0]) {   // engines without a status flag: more than half of the frames since the last write
         uint64_t df = ff - g_vs.last_frames, dh = fh - g_vs.last_hits;
         vs_str(s->fg_state, sizeof(s->fg_state), df && dh * 2u > df ? "on" : "off");
