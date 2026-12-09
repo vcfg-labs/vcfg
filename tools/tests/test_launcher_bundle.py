@@ -48,13 +48,64 @@ int main(void)
 '''
 
 
+C_REPORT = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+%FNS%
+int main(void)
+{
+    Buf b = { malloc(1 << 16), 0, 1 << 16 };
+    bfile_ex(&b, "plugin log", TMPDIR "/probe.log", 1 << 15, 1);
+    bfile_ex(&b, "raw", TMPDIR "/probe.log", 1 << 15, 0);
+    fwrite(b.b, 1, b.n, stdout);
+    free(b.b);
+    return 0;
+}
+'''
+
+
+def run_report(tmp):
+    """The manual report's bfile_ex: filtered with priv=1, untouched with priv=0 (crash upload)."""
+    src = read(LAU)
+    parts = [fn(src, "static unsigned char *read_all("), "typedef struct { char *b; size_t n, cap; } Buf;",
+             fn(src, "static void bput("), fn(src, "static void bprintf("), fn(src, "static int bundle_line_private("),
+             "static int bundle_digit(char c) { return c >= '0' && c <= '9'; }",
+             fn(src, "static void bundle_mask_ipv4("), fn(src, "static int bundle_filter_put("),
+             fn(src, "static void bfile_ex(")]
+    (tmp / "probe.log").write_text("ok line\npad poll: user 268435456 handle 3\nA21 title 'Some Game'\nhost 192.168.1.20 up\n")
+    c = tmp / "r.c"
+    c.write_text(C_REPORT.replace("%FNS%", "\n".join(parts)))
+    exe = tmp / "r"
+    cc = next(shutil.which(x) for x in ("cc", "gcc", "clang") if shutil.which(x))
+    r = subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", '-DTMPDIR="%s"' % tmp, str(c), "-o", str(exe)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    out = subprocess.run([str(exe)], capture_output=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.decode()
+
+
+def check_report(t):
+    f, raw = t.split("==== raw ", 1)
+    assert "ok line" in f and "268435456" not in f and "Some Game" not in f, "private lines dropped"
+    assert "(2 private lines left out)" in f and "host xxx.xxx.x.xx up" in f, "IPv4 masked"
+    assert "268435456" in raw and "192.168.1.20" in raw, "unfiltered when priv=0"
+    src = read(LAU)
+    rep = fn(src, "static void do_report(App *a)")
+    assert "bfile(&r" not in rep and 'bfile_ex(&r, "plugin log, last game start"' in rep, "report filters its logs"
+
+
 def run_c(tmp):
     src = read(LAU)
     defs = "\n".join(re.findall(r"^#define BUNDLE_\w+ .*$", src, re.M))
     parts = [defs, fn(src, "static unsigned char *read_all("), "typedef struct { char *b; size_t n, cap; } Buf;",
              fn(src, "static void bput("), fn(src, "static void bprintf("), fn(src, "static int bundle_line_private("),
              "static int bundle_digit(char c) { return c >= '0' && c <= '9'; }",
-             fn(src, "static void bundle_mask_ipv4("), fn(src, "static void bundle_file("),
+             fn(src, "static void bundle_mask_ipv4("), fn(src, "static int bundle_filter_put("),
+             fn(src, "static void bundle_file("),
              fn(src, "static void bundle_json_str("), fn(src, "static void bundle_build(")]
     probe = "".join("line %06d padding padding padding padding padding padding\n" % i for i in range(4000))
     probe += "pad poll: user 268435456 handle 3\nA21_OVERLAY ready 0x1 title 'Some Game'\nhost 192.168.1.20 up, v 2.37\n"
@@ -118,6 +169,7 @@ def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="vcfg_bundle_"))
     try:
         check_body(run_c(tmp))
+        check_report(run_report(tmp))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_launcher_bundle: OK")
