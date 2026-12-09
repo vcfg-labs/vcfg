@@ -4401,7 +4401,7 @@ static void classic_memo_res_check(void)
 }
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
-static void classic_memo_res_check(void) {}
+#define classic_memo_res_check() ((void)0)
 #endif
 
 static int (*g_late60_fallback)(uint32_t fmt) = 0;   // BETAFIX4 A: late60_fallback_write, set in plugin_load
