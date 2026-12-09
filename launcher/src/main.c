@@ -2152,16 +2152,72 @@ static void bprintf(Buf *r, const char *fmt, ...)
     char t[512]; va_list v; va_start(v, fmt); int n = vsnprintf(t, sizeof(t), fmt, v); va_end(v);
     if (n > 0) bput(r, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1);
 }
-static void bfile(Buf *r, const char *title, const char *path, size_t tail)
+// Lines a bundle never carries, written by older builds: the user number from sceUserServiceGetInitialUser
+// ("pad poll: user N", the launcher's "uid=") and the game's name ("title '...'").
+static int bundle_line_private(const char *l, size_t n)
+{
+    static const char *const k[] = { "pad poll: user ", "uid=", "title '" };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        size_t kl = strlen(k[i]);
+        for (size_t j = 0; j + kl <= n; j++)
+            if (!memcmp(l + j, k[i], kl)) return 1;
+    }
+    return 0;
+}
+
+static int bundle_digit(char c) { return c >= '0' && c <= '9'; }
+
+// Every dotted quad of 1-3 digit groups (an IPv4 address) has each digit replaced by x.
+static void bundle_mask_ipv4(char *l, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!bundle_digit(l[i]) || (i && (bundle_digit(l[i - 1]) || l[i - 1] == '.'))) continue;
+        size_t j = i;
+        int parts = 0;
+        while (parts < 4) {
+            size_t d = 0;
+            while (j < n && bundle_digit(l[j]) && d < 4) { j++; d++; }
+            if (d == 0 || d > 3) break;
+            if (++parts < 4) { if (j < n && l[j] == '.') j++; else break; }
+        }
+        if (parts == 4 && !(j < n && (bundle_digit(l[j]) || l[j] == '.'))) {
+            for (size_t k = i; k < j; k++) if (l[k] != '.') l[k] = 'x';
+            i = j;
+        }
+    }
+}
+
+// Appends d[off..n) to r line by line, leaving out private lines and masking IPv4 addresses in the rest (d is
+// changed). Returns how many lines were left out.
+static int bundle_filter_put(Buf *r, unsigned char *d, size_t off, size_t n)
+{
+    int left_out = 0;
+    while (off < n) {
+        size_t e = off;
+        while (e < n && d[e] != '\n') e++;
+        size_t l = e - off + (e < n);
+        if (bundle_line_private((const char *)d + off, e - off)) left_out++;
+        else { bundle_mask_ipv4((char *)d + off, e - off); bput(r, (const char *)d + off, l); }
+        off += l;
+    }
+    return left_out;
+}
+
+// priv: leave out private lines and mask IPv4 addresses (the manual report), as the log bundle does.
+static void bfile_ex(Buf *r, const char *title, const char *path, size_t tail, int priv)
 {
     size_t n = 0; unsigned char *d = read_all(path, &n);
     bprintf(r, "\n==== %s (%s, %zu bytes%s) ====\n", title, path, n, d && n > tail ? ", last part" : "");
     if (!d) { bprintf(r, "(missing)\n"); return; }
     size_t off = n > tail ? n - tail : 0;
     if (off) while (off < n && d[off - 1] != '\n') off++;   // start at a line
-    bput(r, (const char *)d + off, n - off);
+    int left_out = 0;
+    if (priv) left_out = bundle_filter_put(r, d, off, n);
+    else bput(r, (const char *)d + off, n - off);
+    if (left_out) bprintf(r, "(%d private line%s left out)\n", left_out, left_out == 1 ? "" : "s");
     free(d);
 }
+static void bfile(Buf *r, const char *title, const char *path, size_t tail) { bfile_ex(r, title, path, tail, 0); }
 // One paragraph per trace: how far the game start got, whether FG ran, the first refusal / failure lines, the end.
 static const char *find_line(const char *t, const char *key, char *out, size_t on)
 {
@@ -2632,41 +2688,6 @@ static int sess_cmp(const void *x, const void *y)
 #define BUNDLE_MAX_BYTES (256u << 10)
 #define BUNDLE_MIN_MS 1500   // budget left under this: keep the ask for the next start
 
-// Lines a bundle never carries, written by older builds: the user number from sceUserServiceGetInitialUser
-// ("pad poll: user N", the launcher's "uid=") and the game's name ("title '...'").
-static int bundle_line_private(const char *l, size_t n)
-{
-    static const char *const k[] = { "pad poll: user ", "uid=", "title '" };
-    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
-        size_t kl = strlen(k[i]);
-        for (size_t j = 0; j + kl <= n; j++)
-            if (!memcmp(l + j, k[i], kl)) return 1;
-    }
-    return 0;
-}
-
-static int bundle_digit(char c) { return c >= '0' && c <= '9'; }
-
-// Every dotted quad of 1-3 digit groups (an IPv4 address) has each digit replaced by x.
-static void bundle_mask_ipv4(char *l, size_t n)
-{
-    for (size_t i = 0; i < n; i++) {
-        if (!bundle_digit(l[i]) || (i && (bundle_digit(l[i - 1]) || l[i - 1] == '.'))) continue;
-        size_t j = i;
-        int parts = 0;
-        while (parts < 4) {
-            size_t d = 0;
-            while (j < n && bundle_digit(l[j]) && d < 4) { j++; d++; }
-            if (d == 0 || d > 3) break;
-            if (++parts < 4) { if (j < n && l[j] == '.') j++; else break; }
-        }
-        if (parts == 4 && !(j < n && (bundle_digit(l[j]) || l[j] == '.'))) {
-            for (size_t k = i; k < j; k++) if (l[k] != '.') l[k] = 'x';
-            i = j;
-        }
-    }
-}
-
 // The last cap bytes of CFGDIR/name (from a line start), without private lines, within the room left in r.
 static void bundle_file(Buf *r, const char *name, size_t cap)
 {
@@ -2680,15 +2701,7 @@ static void bundle_file(Buf *r, const char *name, size_t cap)
     size_t off = n > cap ? n - cap : 0;
     if (off) while (off < n && d[off - 1] != '\n') off++;
     bprintf(r, "\n--- %s (%zu bytes%s) ---\n", name, n, off ? ", last part" : "");
-    int left_out = 0;
-    while (off < n) {
-        size_t e = off;
-        while (e < n && d[e] != '\n') e++;
-        size_t l = e - off + (e < n);
-        if (bundle_line_private((const char *)d + off, e - off)) left_out++;
-        else { bundle_mask_ipv4((char *)d + off, e - off); bput(r, (const char *)d + off, l); }
-        off += l;
-    }
+    int left_out = bundle_filter_put(r, d, off, n);
     if (left_out) bprintf(r, "(%d private line%s left out)\n", left_out, left_out == 1 ? "" : "s");
     free(d);
 }
@@ -2903,28 +2916,28 @@ static void do_report(App *a)
         char p[96]; size_t n = 0; snprintf(p, sizeof(p), PLUG "%s", k_files[i]);
         unsigned char *d = read_all(p, &n); bprintf(&r, "%s %s %zu bytes\n", p, d ? "present" : "MISSING", n); free(d);
     }
-    bfile(&r, "plugins.ini", INI, 64u << 10);
-    bfile(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10);
-    bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
-    bfile(&r, "engine choice per game", ENGFILE, 8u << 10);
-    bfile(&r, "buffer choice per game", BUFFILE, 8u << 10);
+    bfile_ex(&r, "plugins.ini", INI, 64u << 10, 1);
+    bfile_ex(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10, 1);
+    bfile_ex(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10, 1);
+    bfile_ex(&r, "engine choice per game", ENGFILE, 8u << 10, 1);
+    bfile_ex(&r, "buffer choice per game", BUFFILE, 8u << 10, 1);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
-        if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
+        if (file_exists(p)) bfile_ex(&r, "game settings", p, 8u << 10, 1);
         snprintf(p, sizeof(p), CFGDIR "/adapt-%s.ini", a->games[i].id);
-        if (file_exists(p)) bfile(&r, "auto-adapted settings", p, 8u << 10);
+        if (file_exists(p)) bfile_ex(&r, "auto-adapted settings", p, 8u << 10, 1);
         snprintf(p, sizeof(p), CFGDIR "/crash-%s.txt", a->games[i].id);
-        if (file_exists(p)) bfile(&r, "crash dump", p, 32u << 10);
+        if (file_exists(p)) bfile_ex(&r, "crash dump", p, 32u << 10, 1);
     }
     for (int k = 0; k < nt; k++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/trace-%s%s.txt", tf[k].id, tf[k].prev ? ".prev" : "");
-        if (file_exists(p)) bfile(&r, tf[k].prev ? "flight recorder, game start before" : "flight recorder, last game start", p, 96u << 10);
+        if (file_exists(p)) bfile_ex(&r, tf[k].prev ? "flight recorder, game start before" : "flight recorder, last game start", p, 96u << 10, 1);
         snprintf(p, sizeof(p), CFGDIR "/boot-%s%s.txt", tf[k].id, tf[k].prev ? ".prev" : "");
-        if (file_exists(p)) bfile(&r, tf[k].prev ? "early start stages (classic), game start before" : "early start stages (classic), last game start", p, 48u << 10);
+        if (file_exists(p)) bfile_ex(&r, tf[k].prev ? "early start stages (classic), game start before" : "early start stages (classic), last game start", p, 48u << 10, 1);
     }
-    bfile(&r, "plugin log, last game start", CFGDIR "/probe.log", 1536u << 10);
-    bfile(&r, "plugin log, the start before", CFGDIR "/probe.prev.log", 1024u << 10);
-    bfile(&r, "app log", "/data/vcfg_launcher.log", 64u << 10);
+    bfile_ex(&r, "plugin log, last game start", CFGDIR "/probe.log", 1536u << 10, 1);
+    bfile_ex(&r, "plugin log, the start before", CFGDIR "/probe.prev.log", 1024u << 10, 1);
+    bfile_ex(&r, "app log", "/data/vcfg_launcher.log", 64u << 10, 1);
     if (!a->debug_log) bprintf(&r, "\nNOTE: the debug log was off. Switch it on in the app (PLUGIN tab, triangle), reproduce, save again.\n");
 
     int rc = write_all("/data/vcfg_report.txt", r.b, r.n);
