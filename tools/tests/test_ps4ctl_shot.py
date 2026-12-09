@@ -314,9 +314,10 @@ def drive_run(tag, probe_script, files=None, seconds=20):
     return rc, json.loads((out / "run.json").read_text(encoding="utf-8")), calls
 
 
-STALE = f"REMOTE: dev build title={T}\nPADHOOK: hooked\n"
-NEW = f"REMOTE: dev build title={T}\n"
-script = lambda n: STALE if n == 1 else STALE + NEW + ("PADHOOK: hooked\n" if n >= 3 else "")
+PH = "PADHOOK: hooked scePadReadState (aa bb): the game's pad reads pass through the plugin (delete /data/bb_probe/pad_hook to turn off); first bytes were ReadState aa Read bb\n"
+STALE = f"REMOTE: dev build, remote control on for {T}\n" + PH
+NEW = f"REMOTE: dev build, remote control on for {T}\n"
+script = lambda n: STALE if n == 1 else STALE + NEW + (PH if n >= 3 else "")
 rc, j, calls = drive_run("drive_ok", script)
 st = {x["step"]: x for x in j["steps"]}
 assert rc == 0 and j["pad_hook"] == "created" and "no_gameplay" not in j, (rc, j)
@@ -332,7 +333,7 @@ assert "pad_hook" not in C.files and C.title == ""
 rc, j, _ = drive_run("drive_stale", lambda n: STALE, seconds=200)
 assert rc == 1 and not {x["step"]: x["ok"] for x in j["steps"]}["dev build line"], j
 
-rc, j, _ = drive_run("drive_there", lambda n: STALE if n == 1 else STALE + NEW + "PADHOOK: hooked\n", files={"pad_hook": b""})
+rc, j, _ = drive_run("drive_there", lambda n: STALE if n == 1 else STALE + NEW + PH, files={"pad_hook": b""})
 assert rc == 0 and j["pad_hook"] == "already there" and "pad_hook" in C.files
 assert "pad hook flag removed" not in {x["step"] for x in j["steps"]}
 
@@ -342,5 +343,37 @@ sys.argv = ["run_cycle.py", T, "--seconds", "20", "--drive", "auto", "--routes-d
 assert run_cycle.main() == 1
 j = json.loads((tmp / "drive_nolb" / "run.json").read_text(encoding="utf-8"))
 assert "launcher_build" in j["steps"][-1]["note"] and not j["steps"][-1]["ok"] and C.title == "" and "pad_hook" not in C.files
+
+assert run_cycle.has_line(NEW, run_cycle.DEV_LINE, T) and not run_cycle.has_line(NEW, run_cycle.DEV_LINE, T + "9")
+assert not run_cycle.has_line(NEW, run_cycle.DEV_LINE, "CUSA00000")
+
+rc, j, calls = drive_run("drive_nobase", lambda n: "" if n == 1 else STALE, seconds=200)
+st = {x["step"]: x for x in j["steps"]}
+assert rc == 1 and not st["dev build line"]["ok"] and len(calls) == 1 and "pad_hook" not in C.files, (rc, j, calls)
+
+def drive_raise(tag, exc, patch):
+    C.reset()
+    run_cycle.probe_log = lambda: ""
+    old = getattr(*patch[:2])
+    setattr(patch[0], patch[1], patch[2](exc))
+    sys.argv = ["run_cycle.py", T, "--seconds", "20", "--drive", "auto", "--routes-dir", str(tmp / "noroutes"), "--out", str(tmp / tag)]
+    try:
+        rc = run_cycle.main()
+    finally:
+        setattr(patch[0], patch[1], old)
+    return rc, json.loads((tmp / tag / "run.json").read_text(encoding="utf-8"))
+
+def raiser(exc):
+    def f(*a, **k):
+        raise exc
+    return f
+
+rc, j = drive_raise("drive_ctrlc", KeyboardInterrupt(), (ps4ctl, "live_mark", raiser))
+assert rc == 1 and "pad_hook" not in C.files and C.title == "", (rc, j, C.files.keys())
+assert "interrupted" in [x["step"] for x in j["steps"]] and "pad hook flag removed" in [x["step"] for x in j["steps"]]
+
+rc, j = drive_raise("drive_busy", ps4ctl.Busy("busy"), (run_cycle, "remove_pad_hook", raiser))
+rm = [x for x in j["steps"] if x["step"] == "pad hook flag removed"]
+assert rc == 1 and rm and not rm[0]["ok"] and C.title == "", (rc, j)
 
 print("test_ps4ctl_shot: all 7 suites (req, sha256, corrupt-keep, refuse, timeout-3, owner-lock, run_cycle --shot-at) + drive auto pad_hook/probe.log cases: OK")
