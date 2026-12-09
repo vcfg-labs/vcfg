@@ -508,6 +508,9 @@ int main(void)
     io_tick();
     arm_z_direct();
     ASSERT(V.ok && V.id == 1 && V.addr == AV_MAIN);
+    run_frames(32, 1);   /* #81: a seeded target is trusted in the shadow first */
+    ASSERT(gv_mvfg_trusted(V.gen));
+    cv_mv_id_good = cv_mv_id_bad = 0u;
     run_frames(10, 1);
     run_frames(349, -1);   /* 359 informative checks (< 360): still held */
     ASSERT(V.ok && V.id == 1);

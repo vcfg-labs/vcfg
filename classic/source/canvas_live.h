@@ -2421,7 +2421,10 @@ static void canvas_harvest(void)
 #if defined(GV_HAS_BAD)
                 if (!srep) gv_mvfg_bad();
 #endif
-                if (++cv_mv_bad == 15u) {
+                /* #81: a gvcache entry with fails 0 stays in the shadow through a bad streak (CUSA13323: 15 bad in a row
+                   on right vectors); the rules above that set cv_mv_bad = 14 still drop it */
+                if (gv_mvfg_seeded() == 1 && cv_mv_bad < 14u) {}
+                else if (++cv_mv_bad == 15u) {
                     cv_mv_bad = 0;
                     if (!srep) {
 #if CV_WIDE

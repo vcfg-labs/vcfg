@@ -5731,8 +5731,8 @@ void gv_zfg_stale(uint32_t gen, int on)
 // ---- mv_fg: the canvas reads the game's motion vectors (submit thread) ----
 int gv_mvfg_on(void) { return g_mvfg; }
 // gvcache: one good canvas check of the velocity target / one plausible frame of the game depth (IO thread counts)
-// 1 = the current velocity target came from gvcache (its failure is handled there, not a canvas drop)
-int gv_mvfg_seeded(void) { return g_mvfg && V.ok && V.seeded; }
+// 1 / 2 = the current velocity target came from gvcache with fails 0 / > 0 (its failure is handled there)
+int gv_mvfg_seeded(void) { return g_mvfg && V.ok ? V.seeded : 0; }
 // gvwalk round 2 (gv.h GV_HAS_TRUST): may the target of generation gen make the middle frame? Submit thread.
 static uint32_t g_tr_gen = 0xffffffffu, g_tr_good0 = 0, g_tr_inf0 = 0; static int g_tr_ok = 0;
 int gv_mvfg_trusted(uint32_t gen)
@@ -5747,10 +5747,9 @@ int gv_mvfg_trusted(uint32_t gen)
         g_tr_inf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE);
     }
     if (__atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED)) return 1;
-    // A gvcache target confirmed in an earlier session makes frames at once (keepvec: right vectors start with many
-    // bad checks in some titles); wrong entries are kept out at the door instead: the bad-ratio gate below, applied
-    // to the first trust and to the cache write, and the 'gvcache 2' file version that retires older files.
-    if (V.seeded == 1 || (!V.wide && mv_profile_known())) {
+    // #81: a gvcache target is checked in the shadow like a found one (CUSA18723: a '-uv' entry with 28 of 90 checks
+    // bad made the loading frames); it skips only the search, and a bad streak does not drop it (canvas_live.h)
+    if (!V.wide && !V.seeded && mv_profile_known()) {
         __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE);
         if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();

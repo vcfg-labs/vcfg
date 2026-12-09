@@ -7,13 +7,10 @@ the real canvas_live.h (canvas_build + canvas_harvest) via clang -> lli and veri
     no-vector tier makes every middle frame, and drops at 30 bad (> 25% bad) advancing to the next decode.
  2. Clean decode (30 good / 0 bad, and 30 good / 4 bad): trusted on the exact 30th good check (as fast
     as before); early noise (12 bad) ages out of the 40-check window once 32 clean good checks arrive.
- 3. Cached decode (gvcache fails 0) + only 'no evidence':
-    3a. Still menu (not moving): stays in shadow (no-vector tier makes every frame), cache entry kept,
-        and re-confirms in 30 clean good frames when motion begins.
-    3b. Moving scene with stale/zero vectors (CUSA18723 session 2): stays in shadow (0 vector frames
-        used), drops on moving-without-evidence, and loses the cache entry after GVC_FAIL_MAX failures.
- 4. Cached decode (gvcache fails 0) + bad checks: starts untrusted (no-vector tier makes frames),
-    15 consecutive bad -> fails 1, retry + 10g/30b (shadow > 25% bad) -> cache file unlinked.
+ 3. Cached decode (gvcache fails 0):
+    (#81) starts in the shadow, trusted on the 30th clean good check; a CUSA18723-like 26g/28b entry never
+    makes a frame and drops at 30 bad (gvcache fails 1); 15 bad in a row keep a right entry in the shadow;
+    a 'gvcache 1' file is not used.
 """
 import importlib.util
 import pathlib
@@ -184,18 +181,62 @@ int main(void)
     printf("2 clean cases: 30g/0b and 30g/4b trusted on exact 30th good check; 13 early bads age out at 32g/8b\n");
 
     /* =========================================================================
-       3. Cached decode: a 'gvcache 2' entry (written under the bad-ratio gate) makes
-          frames at once, as before (keepvec: right vectors of some titles start a
-          session with many bad checks); a 'gvcache 1' file from an older build is
-          not used at all.
+       3. Cached decode (#81): a 'gvcache 2' entry starts in the shadow and is
+          trusted under the same rule as a found target (30 good, <= 20% bad);
+          the search is skipped and a bad streak does not drop it.
        ========================================================================= */
     fs_reset();
     fs_put(FCACHE, CACHE_F0);
     reset_gvtrust("02.19", 0);
     io_tick();
     arm_z_direct();
-    ASSERT(V.ok && V.seeded == 1 && V.id == 1 && gv_mvfg_trusted(V.gen) == 1);
-    printf("3a cached 'gvcache 2' entry: trusted at once\n");
+    ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen));
+    for (int i = 0; i < 29; i++) run_frame_ex(1, 1, 0.f);
+    ASSERT(!gv_mvfg_trusted(V.gen) && cv_mvn_used == 0u);
+    run_frame_ex(1, 1, 0.f);
+    ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.id == 1 && V.seeded == 1);
+    run_frame_ex(1, 1, 0.f);
+    ASSERT(cv_mvn_used >= 1u);
+    printf("3a cached 'gvcache 2' entry: shadow first, trusted on the 30th clean good check\n");
+
+    /* CUSA18723 (#81): a seeded '-uv' entry with 26 good / 28 bad never makes a frame, drops at 30 bad, counted */
+    fs_reset();
+    fs_put(FCACHE, CACHE_F0);
+    reset_gvtrust("02.19", 0);
+    io_tick();
+    arm_z_direct();
+    g_gvc_game_n++;
+    ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen));
+    for (int i = 0; i < 13; i++) {
+        run_frame_ex(1, 1, 0.f);
+        run_frame_ex(1, 1, 0.f);
+        run_frame_ex(-1, 1, 0.f);
+        run_frame_ex(-1, 1, 0.f);
+        if (i < 12) for (int k = 0; k < 3; k++) run_frame_ex(0, 0, 0.f);
+    }
+    run_frame_ex(-1, 1, 0.f);
+    run_frame_ex(-1, 1, 0.f);
+    for (int i = 0; i < 4; i++) run_frame_ex(1, 1, 0.f);
+    ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen) && cv_mvn_used == 0u);
+    run_frame_ex(-1, 1, 0.f);
+    run_frame_ex(-1, 1, 0.f);
+    ASSERT(!(V.ok && V.seeded) && cv_mvn_used == 0u && GC.fails == 1u && strstr(fs_get(FCACHE), "fails 1\n") != 0);
+    printf("3b CUSA18723 seeded '-uv' 30g/28b: never trusted, 0 vector frames, dropped at 30 bad, gvcache fails 1\n");
+
+    /* CUSA13323: 15 bad in a row on a right cached entry keep it in the shadow; trusted once 8 of 40 recent are bad */
+    fs_reset();
+    fs_put(FCACHE, CACHE_F0);
+    reset_gvtrust("02.19", 0);
+    io_tick();
+    arm_z_direct();
+    g_gvc_game_n++;
+    for (int i = 0; i < 15; i++) run_frame_ex(-1, 1, 0.f);
+    ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen) && GC.fails == 0u && cv_mvn_used == 0u);
+    for (int i = 0; i < 31; i++) run_frame_ex(1, 1, 0.f);
+    ASSERT(!gv_mvfg_trusted(V.gen));
+    run_frame_ex(1, 1, 0.f);
+    ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.ok && V.seeded == 1);
+    printf("3c cached entry + 15 bad in a row: kept in the shadow, trusted at 32g/8b\n");
     {
         static char old[4096];
         ASSERT(strlen(CACHE_F0) < sizeof(old) && !strncmp(CACHE_F0, "gvcache 2", 9));
@@ -206,7 +247,7 @@ int main(void)
         reset_gvtrust("02.19", 0);
         io_tick();
         ASSERT(!V.seeded && !GC.v.ok);
-        printf("3b 'gvcache 1' file of an older build: not used\n");
+        printf("3d 'gvcache 1' file of an older build: not used\n");
     }
 
     printf("test_gvtrust: ALL 3 SUITES PASSED\n");
