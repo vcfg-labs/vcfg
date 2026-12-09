@@ -309,6 +309,7 @@ extern void exit(int);
 static int g_late60_test, g_detected_60fps, g_game_flip_rate, nlog;
 static char g_inert_reason[32];
 static void lg(const char *f, ...) { (void)f; nlog++; }
+static int fg_forced(void) { return 0; }   /* FORCEFG: force_fg = 0 (test_forcefg covers 1) */
 static void win(uint32_t n, double rfps)
 {
 @LINE@

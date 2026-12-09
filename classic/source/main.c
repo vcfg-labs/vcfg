@@ -47,7 +47,7 @@ int gv_search_locked(void);
 #define INJECT 1
 #define FG8_PAD 0   /* inline hooks on libScePad stay OFF (crash at ~frame 27-30); GOT patch + poll thread used */
 #define INJECT_AFTER_FLIPS 120
-#define MENU_NROWS 11
+#define MENU_NROWS 12
 
 typedef struct {
     int framegen;        // 0 = off, 1 = on
@@ -81,6 +81,7 @@ typedef struct {
     int shallow_queue;   // 0 = off (default: the game is handed back with 3-4 flips pending, as before), 1 = on
     int pro_try;         // 0 = off (default), 1 = opt-in per-title PS4 Pro conservative classic FG trial
     int fg_path;         // ENGSEL: 0 = AUTO (default), 1 = NEW (canvas), 2 = CLASSIC 2.36 (fgpath.h), read at start
+    int force_fg;        // 0 = off (default), 1 = FG even on a game that runs a stable native 60 (paced to 30, forcefg core)
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
@@ -866,6 +867,25 @@ static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t f
     return FG60_HOLD;
 }
 /* end fg60 core */
+/* forcefg core (host-tested: tools/tests/test_forcefg.py). force_fg = 1 in config-<CUSA>.ini: frame generation also on a
+   game that runs a stable native 60. The game is paced to 30 by the player's fps_lock = 30 path (fps_lock 30,
+   g_auto_route 0: pace_hz(30) / the FG pairs) and FG generates up to 60. The native-60 decisions (frame-120
+   auto-detect, fg60 LEAVE, late60 at 60 class, dev late60_test) then leave g_detected_60fps at 0, so the frame-120
+   ladder never takes its native_60fps step and late60 / LADDER 60->30 never has to bring FG back. Only while FG is
+   on: every safety exit that turns FG off (early_crashes and pro_try_tripped: framegen 0, the menu) ends the override,
+   and the ones that never start FG (NO MBUF, CANVAS LOWMEM, the governor's OFF tier, a late60 strike-write failure)
+   keep their own state. fps_lock 20 stays 20. */
+static int __attribute__((unused)) forcefg_active(int force_fg, int fg_off) { return force_fg && !fg_off; }
+static int __attribute__((unused)) forcefg_fg60_setup(int setup, int forced) { return setup && !forced; }   /* fg60 never HOLDs / LEAVEs */
+static int __attribute__((unused)) forcefg_lock(int force_fg, int framegen, int lock) { return (force_fg && framegen && lock != 20) ? 30 : lock; }
+/* end forcefg core */
+static volatile uint32_t g_forcefg_seen = 0;   /* FORCEFG: one bit per native-60 decision force_fg overrode this boot */
+static int __attribute__((unused)) fg_forced(void) { return forcefg_active(g_cfg.force_fg, g_fg_off); }
+static void __attribute__((unused)) forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n)
+{
+    if (__atomic_fetch_or(&g_forcefg_seen, bit, __ATOMIC_ACQ_REL) & bit) return;   /* one line per decision */
+    lg("FORCEFG: native 60 seen (%s, %.1f fps, flip %u), FG kept on (force_fg=1)\n", what, rfps, n);
+}
 static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO, not manual, no in-game FG-on at 60 */
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
@@ -1864,6 +1884,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_HUD)) vov_row(&m, "HUD protection", VOV_TEXT, 0, 0, c.hud_protect <= 0 ? "Off" : (c.hud_protect == 1 ? "Conservative" : "Aggressive"));
         char lock[16]; if (c.fps_lock <= 0) vov_cpy(lock, "Auto", sizeof(lock)); else snprintf(lock, sizeof(lock), "%d", c.fps_lock);
         vov_row(&m, "FPS lock", VOV_TEXT, 0, 0, lock);
+        if (VIS(OPT_ROW_FORCE)) vov_row(&m, "Force FG", VOV_TOGGLE, c.force_fg, 0, "");
         if (VIS(OPT_ROW_B30)) vov_row(&m, "Below 30 FPS", VOV_TOGGLE, c.below30, 0, "");
         if (VIS(OPT_ROW_SHQ)) vov_row(&m, "Low latency", VOV_TOGGLE, c.shallow_queue, 0, "");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
@@ -2630,6 +2651,7 @@ static void cfg_defaults(fg_config_t *c)
     c->dbg_rec_shift  = 0;
     c->pro_try        = 0;   // was never set: a stack copy without the key kept garbage (read only on a Pro)
     c->fg_path        = 0;
+    c->force_fg       = 0;
     cfg_apply_title_defaults(c);
 }
 
@@ -2685,6 +2707,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "tile_sweep") == 0) g_tile_sweep = val ? 1 : 0;
                 else if (strcmp(key, "t6_bit") == 0) g_t6_bit_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "fps_lock") == 0) c->fps_lock = (val == 20 || val == 30 || val == 60) ? val : 0;
+                else if (strcmp(key, "force_fg") == 0) c->force_fg = (val != 0);
                 else if (strcmp(key, "below30") == 0) c->below30 = (val != 0);
                 else if (strcmp(key, "shallow_queue") == 0) c->shallow_queue = (val != 0);
                 else if (strcmp(key, "pro_try") == 0) c->pro_try = (val != 0);
@@ -2897,6 +2920,8 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
         if (__atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
+    slim.fps_lock = forcefg_lock(slim.force_fg, slim.framegen, slim.fps_lock);   // FORCEFG: the player's 30 lock
+    if (forcefg_active(slim.force_fg, !slim.framegen)) g_auto_route = 0;
     const fg_config_t *c = &slim;
     g_cfg = *c;
     g_fg_off = !c->framegen;
@@ -2911,9 +2936,9 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     else if (!(g_gv_letters_base & GVL_ON)) gl &= ~GVL_ON;
     gv_set_letters(gl);
     if (reason) {
-        lg("config (%s): framegen=%d mode=%d preset=%d sharpness=%d enhance=%d hud_protect=%d game_vectors=%d fps_lock=%d overlay=%d opacity=%d%% below30=%d shallow_queue=%d\n",
+        lg("config (%s): framegen=%d mode=%d preset=%d sharpness=%d enhance=%d hud_protect=%d game_vectors=%d fps_lock=%d overlay=%d opacity=%d%% below30=%d shallow_queue=%d force_fg=%d\n",
            reason, c->framegen, c->mode, c->preset, c->sharpness, c->upscale,
-           c->hud_protect, c->game_vectors, c->fps_lock, c->overlay, c->menu_opacity, c->below30, c->shallow_queue);
+           c->hud_protect, c->game_vectors, c->fps_lock, c->overlay, c->menu_opacity, c->below30, c->shallow_queue, c->force_fg);
         if (c->dbg_mark_gen || c->dbg_rec_shift || strcmp(reason, "init") == 0 || strcmp(reason, "hot-reload") == 0)
             lg("debug rec (%s): dbg_mark_gen=%d dbg_rec_shift=%d\n", reason, c->dbg_mark_gen, c->dbg_rec_shift);
         opt_log_effective(reason);
@@ -3134,7 +3159,8 @@ static void load_early_adapt_cfg(void)
     apply_adapt_ini(&c, NULL);
     g_cfg.framegen     = c.framegen;
     g_cfg.mode         = c.mode;
-    g_cfg.fps_lock     = c.fps_lock;
+    g_cfg.fps_lock     = forcefg_lock(c.force_fg, c.framegen, c.fps_lock);   // FORCEFG: as cfg_apply_live
+    g_cfg.force_fg     = c.force_fg;
     g_cfg.present_copy = c.present_copy;
     g_cfg.manual_mode  = c.manual_mode;
     g_cfg.two_buffer   = c.two_buffer;
@@ -5417,6 +5443,8 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     memcpy(why, g_inert_reason, sizeof(why)); why[sizeof(why) - 1] = 0;
     opt_norm_reason(s->fg_why, sizeof(s->fg_why), why);
     s->detected_60fps = g_detected_60fps;
+    s->force_fg = c->force_fg;
+    s->forced60 = __atomic_load_n(&g_forcefg_seen, __ATOMIC_RELAXED) != 0;   // FORCEFG: a native-60 decision overridden
     s->mode8 = g_inject_on == 8;
     s->nmid = g_nmid;
     s->mem_tight_b30 = g_mem_tight && g_s14_state != 2;   // as the b30_available call in the flip hook
@@ -5570,6 +5598,7 @@ static void cfg_save_game_ini(void)
     fprintf(f, "hud_protect = %d\n", c.hud_protect);
     fprintf(f, "game_vectors = %d\n", c.game_vectors);
     fprintf(f, "fps_lock = %d\n", c.fps_lock);
+    fprintf(f, "force_fg = %d\n", c.force_fg);
     fprintf(f, "below30 = %d\n", c.below30);
     fprintf(f, "shallow_queue = %d\n", c.shallow_queue);
     fprintf(f, "menu_hold_ms = %d\n", c.menu_hold_ms);
@@ -6753,15 +6782,19 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         // 1.4: Auto-detect 60 fps games during warmup (flips 60..120) before FG pacing begins.
         // Ignore uncapped loading spin-loops (> 75 fps, e.g. CUSA15090 at 754 fps) and games that explicitly set flipRate >= 1.
         if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && sm_rfps <= 750u && !g_detected_60fps && g_game_flip_rate <= 0) {
-            g_detected_60fps = 1;
-            snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
-            lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
+            if (fg_forced()) forcefg_note(1u, "frame-120 auto-detect", rfps, n);
+            else {
+                g_detected_60fps = 1;
+                snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
+            }
         }
         if (n > INJECT_AFTER_FLIPS) {   // fg60: FG set up on a title whose own rate is 60 (fg60 core)
             static fg60_t f60;
             int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&
                         (g_auto_route || g_cfg.fps_lock != 30) &&
                         !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
+            setup = forcefg_fg60_setup(setup, fg_forced());   // FORCEFG: no HOLD, no LEAVE
             int fa = fg60_step(&f60, setup, sm_rfps, cur_rfps);   // START on the smoothed rate, KEEP on the raw one
             if (fa == FG60_HOLD && f60.wins == 1) {
                 __atomic_store_n(&g_fg60_hold, 1, __ATOMIC_RELEASE);
@@ -6783,7 +6816,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
         }
 #if VCFG_DEV_REMOTE
-        if (g_late60_test && n >= 60 && n <= INJECT_AFTER_FLIPS && !g_detected_60fps) {   /* any flip rate: 30 fps titles set 1 */ g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); lg("late60_test (dev): game runs at %.1f fps, treated as 60 fps for the frame-120 decision -> native_60fps exit; the late start then needs >= 8 s at 12..40 fps\n",
+        if (g_late60_test && n >= 60 && n <= INJECT_AFTER_FLIPS && !g_detected_60fps && !fg_forced()) {   /* any flip rate: 30 fps titles set 1 */ g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); lg("late60_test (dev): game runs at %.1f fps, treated as 60 fps for the frame-120 decision -> native_60fps exit; the late start then needs >= 8 s at 12..40 fps\n",
            rfps); }
 #endif
         if (g_is_neo > 0) {
@@ -6823,8 +6856,11 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
             static int lock60_logged;
             if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !g_detected_60fps && cls == 60 && g_game_flip_rate <= 0) {
-                g_detected_60fps = 1;
-                snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                if (fg_forced()) forcefg_note(2u, "late60 at 60 class", rfps, n);
+                else {
+                    g_detected_60fps = 1;
+                    snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+                }
             }
             if (g_detected_60fps && n > INJECT_AFTER_FLIPS && low_fps_wins >= 2) {
                 if (g_inject_on == 0) {
@@ -10435,18 +10471,18 @@ static void pad_swallow(PadDataRaw *pkts, int count)
 static void menu_adjust_row(fg_config_t *c, int row, int dir)
 {
     switch (row) {
-    case 0:
+    case OPT_ROW_FG:
         c->framegen = !c->framegen;
         if (c->framegen && g_detected_60fps && c->fps_lock != 30) c->fps_lock = 30;
         if (c->framegen && g_detected_60fps) g_auto_route = 0;   // BETAFIX5: FG on a 60 fps game, asked in game
         break;
-    case 1: c->preset = (c->preset + (dir > 0 ? 1 : 2)) % 3; break;
-    case 2: c->sharpness += dir * 5; if (c->sharpness < 0) c->sharpness = 0; if (c->sharpness > 100) c->sharpness = 100; break;
-    case 3: c->upscale = (c->upscale + (dir > 0 ? 1 : 2)) % 3; break;
-    case 4: c->overlay = (c->overlay + (dir > 0 ? 1 : 8)) % 9; break;
-    case 5: c->game_vectors = !c->game_vectors; break;
-    case 6: c->hud_protect = (c->hud_protect + (dir > 0 ? 1 : 2)) % 3; break;
-    case 7: {
+    case OPT_ROW_MODE: c->preset = (c->preset + (dir > 0 ? 1 : 2)) % 3; break;
+    case OPT_ROW_SHARP: c->sharpness += dir * 5; if (c->sharpness < 0) c->sharpness = 0; if (c->sharpness > 100) c->sharpness = 100; break;
+    case OPT_ROW_AA: c->upscale = (c->upscale + (dir > 0 ? 1 : 2)) % 3; break;
+    case OPT_ROW_COUNTER: c->overlay = (c->overlay + (dir > 0 ? 1 : 8)) % 9; break;
+    case OPT_ROW_GV: c->game_vectors = !c->game_vectors; break;
+    case OPT_ROW_HUD: c->hud_protect = (c->hud_protect + (dir > 0 ? 1 : 2)) % 3; break;
+    case OPT_ROW_LOCK: {
         static const int locks[4] = { 0, 20, 30, 60 };
         int idx = 0;
         for (int i = 0; i < 4; i++) if (locks[i] == c->fps_lock) idx = i;
@@ -10454,9 +10490,14 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
         c->fps_lock = locks[idx];
         break;
     }
-    case 8: c->below30 = !c->below30; break;
-    case 9: c->shallow_queue = !c->shallow_queue; break;
-    case 10: c->menu_opacity += dir * 5; if (c->menu_opacity < 20) c->menu_opacity = 20; if (c->menu_opacity > 100) c->menu_opacity = 100; break;
+    case OPT_ROW_FORCE:   // FORCEFG: FG on a native 60 fps game, paced to 30 (the player's lock path)
+        c->force_fg = !c->force_fg;
+        if (c->force_fg && c->fps_lock != 20) c->fps_lock = 30;
+        if (c->force_fg) g_auto_route = 0;
+        break;
+    case OPT_ROW_B30: c->below30 = !c->below30; break;
+    case OPT_ROW_SHQ: c->shallow_queue = !c->shallow_queue; break;
+    case OPT_ROW_OPACITY: c->menu_opacity += dir * 5; if (c->menu_opacity < 20) c->menu_opacity = 20; if (c->menu_opacity > 100) c->menu_opacity = 100; break;
     default: break;
     }
 }
@@ -11286,6 +11327,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
         g_fgp_want = fg_want;
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
+        if (fg_forced()) g_auto_route = 0;   // FORCEFG: the player's 30 lock path, FG on at 60
         g_fgp = fp;
         g_fgp_why = fgp_why;
         // crashfix stopgap (debug_hooks.h cv_denied_title): AUTO never takes the canvas for a title on that list

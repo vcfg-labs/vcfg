@@ -77,6 +77,11 @@ regenerates `classic/source/shaders.h` on every build.
    Rows that cannot act under the other settings are hidden (Below 30 FPS needs Quality or Sharp, in the app too). An
    option that can be inert shows what it does now (ACTIVE, READY, INERT or LIMITED) and the header gives the reason of
    the selected row; `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
+   **Force FG** (shown only with FG on; `force_fg = 0|1` in `/data/bb_probe/config-<TITLE>.ini`, default 0) keeps
+   frame generation on in a game that runs a stable native 60: the game is paced to 30 (as FPS lock 30; a lock of 20
+   stays 20) and FG generates up to 60. The FG row then says `forced on 60 fps game` and `probe.log` gets one
+   `FORCEFG: native 60 seen ..., FG kept on (force_fg=1)` line. Safety exits still win (no FG buffers, low memory,
+   crash counter, the GPU budget governor). The app keeps the key when it saves the game's settings.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in

@@ -196,6 +196,7 @@ typedef struct {
     int present_copy;
     int two_buffer;
     int audio_fix;
+    int force_fg;   /* main.c fg_forced (forcefg core) */
 } fg_config_t;
 
 typedef struct {
@@ -211,7 +212,7 @@ typedef struct {
 static char g_title_id[16] = "UNKNOWN";
 static int g_known_game = 0;
 static int g_sim_neo = 0;
-static fg_config_t g_cfg = { 1, 0, 0, 0, 0, 0, 0 };
+static fg_config_t g_cfg = { 1, 0, 0, 0, 0, 0, 0, 0 };
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;   // main.c declares these before cfg_apply_live, outside the extracted range
 static int g_dm_hooks = 1;
 static volatile int g_own_alloc = 0;

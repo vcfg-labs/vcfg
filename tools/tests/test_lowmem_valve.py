@@ -125,6 +125,7 @@ typedef struct {
     int overlay;
     int present_copy;
     int audio_fix;
+    int force_fg;   /* main.c fg_forced (forcefg core) */
 } fg_config_t;
 
 typedef struct {

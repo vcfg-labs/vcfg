@@ -1354,14 +1354,16 @@ static void save_settings(App *a)
             int lk = d->manual_mode ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < 4 ? d->fps_lock : 0] : 30;
             int ti = d->manual_mode ? k_dev_tiles[d->tile_mode >= 0 && d->tile_mode < 7 ? d->tile_mode : 0] : -1;
             snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id);
-            if (!d->manual_mode && pm == 0) {
+            int ff = 0;   // FORCEFG: force_fg = 1 (in-game menu or by hand) has no app row: this save keeps it
+            {
                 size_t cn = 0;
                 unsigned char *cb = read_all(path, &cn);
                 if (cb) {
-                    if (ini_int((const char *)cb, "post_mid", 0) == 3) {
+                    if (!d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
                         pm = 3;
                         d->post_mid = 3;
                     }
+                    ff = ini_int((const char *)cb, "force_fg", 0) != 0;
                     free(cb);
                 }
             }
@@ -1373,6 +1375,7 @@ static void save_settings(App *a)
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
+            if (ff) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "force_fg=1\n"); }
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
