@@ -1475,7 +1475,7 @@ static void do_apply_advice(App *a)
 // Instead, VCFG maps every verified + installed CUSAxxxxx title explicitly and strips any stale VCFG entry from [default].
 static int is_cusa_id(const char *s)
 {
-    if (!s || strncmp(s, "CUSA", 4) != 0 || s[9] != 0) return 0;
+    if (!s || strlen(s) != 9 || strncmp(s, "CUSA", 4) != 0) return 0;
     for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
     return 1;
 }
