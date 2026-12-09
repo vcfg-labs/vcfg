@@ -2462,11 +2462,35 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
     return 0;
 }
 
-static int net_send_report(const char *host, int port, const char *title_id, const char *kind,
+// cid: the VCFG ID (X-VCFG-Console); the server puts it into the report file name (vcfg_server.py)
+static int net_send_report(const char *host, int port, const char *title_id, const char *kind, const char *cid,
                            const char *body, size_t len, char *id_out, size_t id_cap)
 {
     return net_send_payload(host, port, title_id, kind, "text/plain; charset=utf-8",
-                            NULL, NULL, body, len, 500u << 10, 15, NULL, NULL, id_out, id_cap);
+                            cid, NULL, body, len, 500u << 10, 15, NULL, NULL, id_out, id_cap);
+}
+
+// The plugin version a crash file names: "  plugin_version: X" (2.37+), else the "  BUILD: version=X" line.
+// out = "" when the file names none. Only [0-9A-Za-z.-], at most 24 chars (the server's file-name rule).
+static void crash_plugin_version(const unsigned char *b, size_t n, char *out, size_t cap)
+{
+    out[0] = 0;
+    char head[2048];
+    size_t hn = n < sizeof(head) - 1 ? n : sizeof(head) - 1;
+    memcpy(head, b, hn);
+    head[hn] = 0;
+    for (size_t i = 0; i < hn; i++) if (!head[i]) head[i] = ' ';
+    const char *v = strstr(head, "plugin_version: ");
+    if (v) v += 16;
+    else if ((v = strstr(head, "BUILD: version=")) != NULL) v += 15;
+    if (!v) return;
+    size_t k = 0;
+    while (k + 1 < cap && k < 24 && ((v[k] >= '0' && v[k] <= '9') || (v[k] >= 'A' && v[k] <= 'Z') ||
+                                     (v[k] >= 'a' && v[k] <= 'z') || v[k] == '.' || v[k] == '-')) {
+        out[k] = v[k];
+        k++;
+    }
+    out[k] = 0;
 }
 // ---- end resilient HTTP uploader ----
 
@@ -2489,12 +2513,18 @@ static void check_auto_send_crashes(App *a)
         unsigned char *cb = read_all(cp, &cn);
         if (!cb || !cn) { free(cb); continue; }
         int h_val = (int)(fnv1a_buf(cb, cn) & 0x7FFFFFFFu);
+        char pver[32];
+        crash_plugin_version(cb, cn, pver, sizeof(pver));
         free(cb);
         if (ini_int(sent_buf, g->id, 0) == h_val) continue;
 
         Buf b = { malloc(256u << 10), 0, 256u << 10 };
         if (!b.b) break;
-        bprintf(&b, "VCFG AUTO CRASH REPORT\nTitle: %s\nVersion: %s\n", g->id, VCFG_VERSION);
+        // Console / Plugin: the server names the file <ts>_crash_<cid>_<plugin version>_<ID>.txt from them
+        bprintf(&b, "VCFG AUTO CRASH REPORT\nTitle: %s\nVersion: %s\nConsole: %s\n", g->id, VCFG_VERSION,
+                a->console_id[0] ? a->console_id : "unknown");
+        if (pver[0]) bprintf(&b, "Plugin: %s\n", pver);
+        else bprintf(&b, "Plugin: %s (launcher version)\n", VCFG_VERSION);
         bfile(&b, "crash dump", cp, 32u << 10);
         char p[96];
         snprintf(p, sizeof(p), CFGDIR "/boot-%s.txt", g->id);
@@ -2511,7 +2541,7 @@ static void check_auto_send_crashes(App *a)
         if (file_exists(p)) bfile(&b, "game config", p, 8u << 10);
 
         char rep_id[16] = "";
-        int rc = net_send_report(a->telemetry_host, a->telemetry_port, g->id, "crash", b.b, b.n, rep_id, sizeof(rep_id));
+        int rc = net_send_report(a->telemetry_host, a->telemetry_port, g->id, "crash", a->console_id, b.b, b.n, rep_id, sizeof(rep_id));
         free(b.b);
         vlog("auto-send crash %s -> rc=%d id=%s\n", g->id, rc, rep_id);
         if (rc == 0) {
@@ -2735,7 +2765,7 @@ static void do_report(App *a)
     if (a->net_telemetry && a->telemetry_host[0]) {
         const char *tid = (a->ngames && a->sel >= 0 && a->sel < a->ngames) ? a->games[a->sel].id : "GLOBAL";
         char rep_id[16] = "";
-        int nrc = net_send_report(a->telemetry_host, a->telemetry_port, tid, "manual", r.b, r.n, rep_id, sizeof(rep_id));
+        int nrc = net_send_report(a->telemetry_host, a->telemetry_port, tid, "manual", a->console_id, r.b, r.n, rep_id, sizeof(rep_id));
         if (nrc == 0) {
             snprintf(m, sizeof(m), "REPORT SENT TO VPS! ID: #%s", rep_id[0] ? rep_id : "OK");
             addlog(a, m);

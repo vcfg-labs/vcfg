@@ -476,14 +476,23 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     char addr_sym[96] = "?";
     crash_resolve_addr(si_addr, addr_sym, sizeof(addr_sym));
 
+    char cid_up[17] = "unknown";   /* the VCFG ID as the launcher header shows it: upper-case hex */
+    if (g_vs.cid[0]) {
+        int k = 0;
+        for (; k < 16 && g_vs.cid[k]; k++) cid_up[k] = (g_vs.cid[k] >= 'a' && g_vs.cid[k] <= 'f') ? (char)(g_vs.cid[k] - 32) : g_vs.cid[k];
+        cid_up[k] = 0;
+    }
+
     crash_write_both(fd_c, fd_b,
         "\n=== CRASH %s (sig=%d code=%d) at %llu.%03llus | flips=%u vo_flips=%u in_submit=%d alloc_fail=%u shave=%d tight=%d | tid=%d '%s' ===\n"
         "  BUILD: version=" VCFG_TRACE_VERSION " engine=classic\n"   /* a crash file outlives the version that wrote it */
+        "  console_id: %s\n"                                           /* the launcher's VCFG ID (lookup.py --cid) */
+        "  plugin_version: " VCFG_TRACE_VERSION "\n"                   /* the launcher's crash upload header reads it */
         "  FAULT_ADDR: si_addr=0x%016lx (%s)\n",
         sig_name_str(sig), sig, si_code,
         (unsigned long long)(us / 1000000ull), (unsigned long long)(us / 1000ull % 1000ull),
         g_flips, g_vo_submit_flips, vcfg_in_submit_get(), g_dbg_alloc_fail, g_shave_n, g_mem_tight, tid, tname,
-        (unsigned long)si_addr, addr_sym);
+        cid_up, (unsigned long)si_addr, addr_sym);
 
     {
         OrbisKernelVirtualQueryInfo vq_si;
