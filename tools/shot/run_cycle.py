@@ -2,23 +2,30 @@
 """One unattended test run of a game on the PS4.
 
   run_cycle.py CUSAxxxxx [--seconds 180] [--play-after 60] [--shot-at SEC[,SEC...]] [--shot-count K] [--shot-tier]
-                         [--push E:/ngfg/work/neonshot] [--out DIR]
+                         [--push <worktree>/scan2] [--out DIR]
+                         [--drive auto|route|none] [--routes-dir DIR] [--shots 2] [--shot-gap 15] [--after-gameplay 150]
 
   1. the console must answer and NOTHING may be running on it: a busy console means the run is skipped (exit 2);
      an application somebody else opened is never closed;
   2. unread command files of an earlier run are removed; the live log receiver (klog_live.py) must be running;
-  3. --push: put the freshly built plugins on the console (E:/ngfg/deploy/push_plugins.py);
+  3. --push: put the freshly built plugins on the console (stand/deploy/push_plugins.py);
   4. sys launch CUSAxxxxx (vctl through the BinLoader, no dialog); the run keeps the app id of ITS launch and waits
      (bounded) until the console names the title; if it does not: stop and say to look at the screen;
   5. --play-after N: N seconds later the plugin replays route-<TITLE>.bin; the run goes on only when the plugin's
      log confirms the replay started;
   6. --shot-at SEC[,SEC...]: at those seconds of the route replay (or after launch if --play-after 0), sends
      `shot K [tier]` via ps4ctl.shot(), downloads SHA-verified raw triples into out/shot_XX/, removes them from
-     the console after verification, and converts them to PNG + 3-up strip + heat map;
-  7. after --seconds, and also after any error or Ctrl+C once the game was launched: sys kill with that app id
+     the console after verification, and converts them to PNG + 3-up strip + heat map (not combined with --drive);
+  6a. after --seconds, and also after any error or Ctrl+C once the game was launched: sys kill with that app id
      (another app in front is left alone), then the console must name no running title;
-  8. /data/bb_probe/{probe.log,probe.prev.log,*-<TITLE>*} and the run's part of the live plugin log go to
-     E:/ngfg/port/scan/auto-<date>-<time>-<TITLE>/, with run.json: every step, its result, the files really received.
+  7. /data/bb_probe/{probe.log,probe.prev.log,*-<TITLE>*} and the run's part of the live plugin log go to
+     <scan_dir>/auto-<date>-<time>-<TITLE>/, with run.json: every step, its result, the files really received.
+  8. --drive (dev build only): after the launch wait for `REMOTE: dev build` in the live log, then drive the game to
+     gameplay: `route` uploads <routes-dir>/route-<TITLE>.bin and sends `play` (error if the file is missing); `auto`
+     does the same when that file exists, else sends `auto <TITLE>` (the plugin's autopilot). Once the log says
+     gameplay (or the route ended) `shot 1` is taken --shots times, --shot-gap s apart (PNGs in <out>/shots/, hashes in
+     <out>/shots.json) and the run is kept open --after-gameplay s longer (at most --seconds + 180 in total). A giveup
+     line ends the wait early. Reaching gameplay is NOT judged here: stand_queue applies l3/gameplay.py to the logs.
 Exit codes: 0 = every step confirmed; 1 = a step failed (run.json says which); 2 = skipped, the console was busy;
 3 = the launch outcome is unknown (a game may be open and was not closed): the owner must look at the console.
 """
@@ -32,8 +39,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import ps4ctl   # noqa: E402
-
+sys.path.insert(0, str(HERE.parent / "pipeline" / "l3"))   # gameplay.py
+import ps4ctl   # noqa: E402  (also puts the vcfg-lab stand dir on sys.path: $VCFG_STAND or ../vcfg-lab/stand)
+import gameplay   # noqa: E402
+import stand_config as C   # noqa: E402
 
 def parse_shot_at(spec: str) -> list:
     """Parse '--shot-at SEC[,SEC...]' into a sorted list of unique non-negative floats."""
@@ -51,13 +60,17 @@ def parse_shot_at(spec: str) -> list:
     return sorted(set(out))
 
 
+DEFAULT_ROUTES = "/home/user/Desktop/ps/telemetry/routes"
+DEV_LINE = "REMOTE: dev build"
+
+
 def collect(title: str, out: Path) -> tuple:
     """Download the run's files. Returns (received names, failed names); a partial file is not left behind."""
     got, failed = [], []
     ftp = ps4ctl._ftp()
     try:
         names = ps4ctl._names(ftp)
-        want = [n for n in names if n in ("probe.log", "probe.prev.log") or (title in n and not n.startswith("config-") and not n.startswith("shot-"))]
+        want = [n for n in names if n in ("probe.log", "probe.prev.log") or (title in n and not n.startswith(("config-", "route-", "shot-")))]
         for n in want:
             p = out / n
             try:
@@ -76,6 +89,12 @@ def collect(title: str, out: Path) -> tuple:
 
 
 def replay_outcome(live: str) -> tuple:
+    """How the route replay ended, by the plugin's own lines in the live log of this run: (ok, note).
+
+    ok only when the plugin said the route was played to its end and neither lost the game at a marker nor left
+    events undelivered. No end line at all (the run was shorter than the route, or the log was lost) is NOT ok:
+    a replay nobody saw the end of is not a confirmed replay (the runs of 2026-11-18 17:57 and 20:26 returned 0
+    while the game stood in the main menu)."""
     rem = [ln for ln in live.splitlines() if "REMOTE:" in ln]
     end = [ln for ln in rem if "route played to the end" in ln]
     lost = [ln for ln in rem if "LOST THE GAME" in ln]
@@ -91,21 +110,125 @@ def replay_outcome(live: str) -> tuple:
     return True, tail(passed[-1]) if passed else tail(end[-1])
 
 
+def pick_drive(drive: str, title: str, routes_dir: str) -> tuple:
+    """('route', path) | ('auto', None) | ('none', None). `route` needs the file; `auto` uses it when it exists."""
+    if drive == "none":
+        return "none", None
+    p = Path(routes_dir) / f"route-{title}.bin"
+    if p.is_file():
+        return "route", p
+    if drive == "route":
+        raise FileNotFoundError(f"drive=route but {p} does not exist")
+    return "auto", None
+
+
+def upload_route(title: str, path: Path) -> None:
+    """Put the route on the console whole (temporary name, then rename), where the plugin's `play` reads it."""
+    import io
+    ftp = ps4ctl._ftp()
+    try:
+        name = f"route-{title}.bin"
+        tmp = f"{name}.{ps4ctl.secrets.token_hex(4)}.tmp"
+        ftp.storbinary(f"STOR {ps4ctl.DIR}/{tmp}", io.BytesIO(path.read_bytes()))
+        if name in ps4ctl._names(ftp):
+            ftp.delete(f"{ps4ctl.DIR}/{name}")
+        ftp.rename(f"{ps4ctl.DIR}/{tmp}", f"{ps4ctl.DIR}/{name}")
+    finally:
+        try:
+            ftp.quit()
+        except ftplib.all_errors:
+            pass
+
+
+def wait_log(mark, pred, seconds: float, poll: float = 2.0) -> bool:
+    end = time.time() + seconds
+    while True:
+        if pred(ps4ctl.live_since(mark)):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(poll)
+
+
+def shot_record(sdir: Path, rc: int) -> dict:
+    """One shot's entry for shots.json: capture time, the real frame's (plane a) SHA-256, PNG names."""
+    rec = {"t": time.time(), "rc": rc, "sha": "", "dir": sdir.name, "png": []}
+    try:
+        meta = json.loads(sorted(sdir.glob("shot-*.json"))[0].read_text(encoding="utf-8"))
+        rec["sha"] = meta["planes"]["a"]["sha256"] if rc == 0 else ""
+    except (OSError, IndexError, KeyError, ValueError):
+        pass
+    rec["png"] = sorted(p.name for p in sdir.rglob("*.png"))
+    return rec
+
+
+def drive_loop(a, out: Path, mark, journal: dict, step, t_launch: float, how: str) -> None:
+    """Wait for gameplay / giveup, take the shots, hold the run open until the deadline. Writes journal['drive']
+    and <out>/shots.json; never fails the run for a game that did not reach gameplay (that is NO GAMEPLAY)."""
+    deadline = t_launch + a.seconds
+    hard = t_launch + a.seconds + 180
+    shots, t_play, last_shot, tries, outcome = [], None, 0.0, 0, "timeout"
+    while time.time() < deadline:
+        text = ps4ctl.live_since(mark)
+        st = gameplay.state(text)
+        if st == "giveup":
+            outcome = "giveup"
+            break
+        if st == "gameplay" and t_play is None:
+            t_play = time.time()
+            outcome = "gameplay"
+            deadline = min(max(deadline, t_play + a.after_gameplay), hard)
+        got = [s for s in shots if s["sha"]]
+        if (t_play is not None and len(got) < a.shots and tries < a.shots + 3
+                and time.time() - t_play >= 3 and time.time() - last_shot >= a.shot_gap
+                and deadline - time.time() > 5):
+            sdir = out / "shots" / f"shot_{len(shots):02d}"
+            tries += 1
+            try:
+                rc = ps4ctl.shot(k=1, expect_title=a.title, out=sdir, convert=True)
+            except ftplib.all_errors as e:
+                print("shot FTP error:", e)
+                rc = 1
+            except Exception as e:      # noqa: BLE001 - the PNG conversion failed after the verified download
+                print("shot: PNG conversion failed:", e)
+                rc = 0 if list(sdir.glob("shot-*.json")) else 1
+            last_shot = time.time()
+            shots.append(shot_record(sdir, rc))
+            (out / "shots.json").write_text(json.dumps(shots, indent=1), encoding="utf-8")
+            if rc == 3:
+                tries = 99       # outcome unknown: not repeated
+        time.sleep(3.0)
+    journal["drive"] = {"how": how, "outcome": outcome, "shots": len(shots)}
+    step("drive " + how, True, f"{outcome}; {len([s for s in shots if s['sha']])} shot(s) with hashes")
+    (out / "shots.json").write_text(json.dumps(shots, indent=1), encoding="utf-8")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("title")
     ap.add_argument("--seconds", type=int, default=180)
     ap.add_argument("--play-after", type=int, default=0)
+    ap.add_argument("--push", default="")
     ap.add_argument("--shot-at", default="", help="comma-separated seconds into the replay (or run) to trigger shot")
     ap.add_argument("--shot-count", type=int, default=3, help="frames per shot (1..8, default 3)")
     ap.add_argument("--shot-tier", action="store_true", help="wait up to 20 s for governor tier > 0 before each shot")
-    ap.add_argument("--push", default="")
     ap.add_argument("--dev", action="store_true", help="push the dev build of the classic plugin (needed for --play-after / --shot-at)")
     ap.add_argument("--out", default="")
+    ap.add_argument("--drive", choices=("auto", "route", "none"), default="none")
+    ap.add_argument("--routes-dir", default=DEFAULT_ROUTES)
+    ap.add_argument("--shots", type=int, default=2)
+    ap.add_argument("--shot-gap", type=float, default=15.0)
+    ap.add_argument("--after-gameplay", type=int, default=150)
     a = ap.parse_args()
     if not ps4ctl.TITLE_RE.match(a.title):
         print("a title id is CUSA and five digits")
         return 2
+    try:
+        ps4ctl.own_console()
+    except ps4ctl.Busy as e:
+        print(e)
+        return 2
+
     if not (1 <= a.shot_count <= 8):
         print("--shot-count must be 1..8")
         return 2
@@ -114,13 +237,18 @@ def main() -> int:
     except ValueError as e:
         print(e)
         return 2
-    try:
-        ps4ctl.own_console()
-    except ps4ctl.Busy as e:
-        print(e)
+    if shot_times and a.drive != "none":
+        print("--shot-at cannot be combined with --drive (use --shots)")
         return 2
-
-    out = Path(a.out) if a.out else Path("E:/ngfg/port/scan") / f"auto-{time.strftime('%Y%m%d-%H%M%S')}-{a.title}"
+    if a.drive != "none":
+        try:
+            how, route = pick_drive(a.drive, a.title, a.routes_dir)
+        except FileNotFoundError as e:
+            print(e)
+            return 2
+    else:
+        how, route = "none", None
+    out = Path(a.out) if a.out else C.path("scan_dir") / f"auto-{time.strftime('%Y%m%d-%H%M%S')}-{a.title}"
     out.mkdir(parents=True, exist_ok=True)
     journal = {"title": a.title, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": [], "result": "running"}
 
@@ -140,7 +268,9 @@ def main() -> int:
     st = ps4ctl.status()
     if not step("console awake", ps4ctl.awake(st), st.get("state", "no answer")):
         return finish("the console does not answer or is in rest mode", 1)
-    if not step("console free", not st.get("title"), st.get("title", "")):
+    big = 0 if st.get("title") else ps4ctl.big_app_id()
+    busy = st.get("title", "") or (f"app id {big:08x} (the status names no title)" if big else "")
+    if not step("console free", not busy, busy):
         return finish("skipped: an application is running, it is not ours to close", 2)
     if not step("live log receiver", ps4ctl.klog_receiver_alive(), "klog_live.py"):
         return finish("klog_live.py is not running: the run would not be seen", 1)
@@ -150,19 +280,22 @@ def main() -> int:
         step("stale commands removed", False, str(e))
         return finish("FTP error before the launch", 1)
     if a.push:
-        dev = ["--dev"] if (a.dev or a.play_after > 0 or bool(shot_times)) else []
-        rc = subprocess.run([sys.executable, str(Path("E:/ngfg/deploy/push_plugins.py")), a.push, *dev]).returncode
+        # a route can only be replayed by the dev build: a push before a replay is a push of the dev build
+        dev = ["--dev"] if (a.dev or a.play_after > 0 or a.drive != "none" or bool(shot_times)) else []
+        rc = subprocess.run([sys.executable, str(ps4ctl.STAND / "deploy" / "push_plugins.py"), a.push, *dev]).returncode
         if not step("plugins pushed", rc == 0, a.push + (" --dev" if dev else "")):
             return finish("the plugin push failed: nothing launched", 1)
 
     mark = ps4ctl.live_mark()
     failed = False
     unknown_launch = False
-    started = {}
+    started = {}      # 'app_id' appears the moment the launch answers: an interrupted wait still knows what to close
     try:
         rc, _ = ps4ctl.sys_launch(a.title, state=started)
         note = f"app id {started['app_id']:08x}" if started.get("app_id") else "no app id"
         if rc == 3:
+            # the launch may have happened, but nothing proves which app is ours: it is NOT closed by its title and
+            # the launch is not repeated. The journal says so, with what the console shows now.
             unknown_launch = True
             seen = ps4ctl.status()
             shows = ("NO ANSWER from the console (its state was not observed)" if not seen
@@ -173,32 +306,46 @@ def main() -> int:
         if not step("launch", rc == 0, note):
             failed = True
         else:
-            run_end = time.time() + a.seconds
-            if a.play_after > 0:
-                w = min(float(a.play_after), max(run_end - time.time(), 0.0))
-                if w > 0:
-                    time.sleep(w)
+            left = a.seconds
+            t_launch = time.time()
+            if how != "none":
+                if not step("dev build line", wait_log(mark, lambda t: DEV_LINE in t, min(150, left)), DEV_LINE):
+                    failed = True        # a command sent before this line is deleted unread
+                elif route is not None:
+                    upload_route(a.title, route)
+                    sent = ps4ctl.remote("play", expect_title=a.title) == 0
+                    step("route uploaded + play", sent, str(route))
+                    failed = failed or not sent
+                else:
+                    sent = ps4ctl.remote("auto", expect_title=a.title) == 0
+                    step("autopilot started", sent, f"auto {a.title}")
+                    failed = failed or not sent
+                if not failed:
+                    drive_loop(a, out, mark, journal, step, t_launch, how)
+                    left = 0
+            if not failed and a.play_after > 0 and how == "none":
+                time.sleep(min(a.play_after, left))
+                left -= min(a.play_after, left)
                 if not step("route replay started", ps4ctl.remote("play", expect_title=a.title) == 0):
-                    failed = True
+                    failed = True        # the log would show a standing menu, not the route
             if not failed:
-                phase_t0 = time.time()
-                for idx, sec in enumerate(shot_times):
-                    target_t = phase_t0 + sec
-                    if target_t > run_end:
-                        step(f"shot #{idx + 1} at +{sec:g}s", False, "scheduled past --seconds")
-                        failed = True
-                        break
-                    wait_s = target_t - time.time()
-                    if wait_s > 0:
-                        time.sleep(wait_s)
-                    sdir = out / f"shot_{idx:02d}_t{int(round(sec))}s"
-                    src = ps4ctl.shot(k=a.shot_count, tier=a.shot_tier, expect_title=a.title, out=sdir, convert=True)
-                    if not step(f"shot #{idx + 1} at +{sec:g}s", src == 0, f"K={a.shot_count} tier={int(a.shot_tier)} rc={src} dir={sdir.name}"):
-                        failed = True
-                rem_s = run_end - time.time()
-                if rem_s > 0:
-                    time.sleep(rem_s)
-                if not step("still the running title", ps4ctl.status().get("title", "") == a.title):
+                if how == "none":
+                    run_end = t_launch + a.seconds
+                    phase_t0 = time.time()
+                    for idx, sec in enumerate(shot_times):
+                        target_t = phase_t0 + sec
+                        if target_t > run_end:
+                            step(f"shot #{idx + 1} at +{sec:g}s", False, "scheduled past --seconds")
+                            failed = True
+                            break
+                        if target_t > time.time():
+                            time.sleep(target_t - time.time())
+                        sdir = out / f"shot_{idx:02d}_t{int(round(sec))}s"
+                        src = ps4ctl.shot(k=a.shot_count, tier=a.shot_tier, expect_title=a.title, out=sdir, convert=True)
+                        if not step(f"shot #{idx + 1} at +{sec:g}s", src == 0, f"K={a.shot_count} tier={int(a.shot_tier)} rc={src} dir={sdir.name}"):
+                            failed = True
+                    time.sleep(max(run_end - time.time(), 0))
+                if not step("still the running title", ps4ctl.running(a.title)):
                     failed = True
     except KeyboardInterrupt:
         step("interrupted", False, "Ctrl+C")
@@ -233,7 +380,7 @@ def main() -> int:
     (out / "live-vcfg.log").write_text(part, encoding="utf-8")
     if not step("live log part", bool(part.strip()), f"{len(part.splitlines())} lines"):
         failed = True
-    if a.play_after > 0 and "route replay started" in [s["step"] for s in journal["steps"] if s["ok"]]:
+    if a.play_after > 0 and how == "none" and "route replay started" in [s["step"] for s in journal["steps"] if s["ok"]]:
         ok, note = replay_outcome(part)
         if not step("route replayed to its end", ok, note):
             failed = True

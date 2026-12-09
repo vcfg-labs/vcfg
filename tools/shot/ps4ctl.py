@@ -4,6 +4,10 @@
   ps4ctl.py status              is the console up, which title is running (the console's own discovery answer)
   ps4ctl.py rec | stop | play   the plugin (a dev build: push_plugins.py --dev) in the running game: record the pad /
                                 stop / replay route-<TITLE>.bin
+  ps4ctl.py auto                the plugin (dev build) drives the running game to gameplay: taps Cross every 2 s
+                                (Options once per 30 s without a game-state change); the log says
+                                'AUTOPILOT: gameplay' (30/60 fps held 20 s with FG on) or 'AUTOPILOT: giveup' (5 min);
+                                'stop' / 'quit' end it
   ps4ctl.py shot [K] [tier] [--out DIR] [--no-convert]
                                 capture K (1..8, default 3) consecutive live generated triples (A, G, B) + JSON,
                                 optionally waiting up to 20 s for governor tier > 0; downloads into DIR, verifies
@@ -49,12 +53,24 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-HOST, FTP_PORT = "192.168.1.21", 2121
+
+
+def stand_dir() -> Path:
+    """The vcfg-lab stand (stand_config.py): $VCFG_STAND, else ../vcfg-lab/stand next to this repo (as stand_queue.py)."""
+    import os
+    return Path(os.environ["VCFG_STAND"]) if os.environ.get("VCFG_STAND") else HERE.parents[2] / "vcfg-lab" / "stand"
+
+
+STAND = stand_dir()
+sys.path.insert(0, str(STAND))      # console address, ports, data dirs and the vctl worktree come from stand.json
+import stand_config as C   # noqa: E402
+
+HOST, FTP_PORT = C.get("host"), C.get("ftp_port")
 DIR = "/data/bb_probe"
-ROUTES = Path("E:/ngfg/telemetry/routes")
-LIVE = Path("E:/ngfg/telemetry/live")
-SHOT_ROOT = Path("E:/ngfg/port/scan")
-VCTL_BIN = Path("E:/ngfg/work/auto/build/vctl/vctl.bin")
+ROUTES = C.path("telemetry_dir") / "routes"
+LIVE = C.path("telemetry_dir") / "live"
+SHOT_ROOT = C.path("scan_dir")
+VCTL_BIN = C.worktree(C.get("auto_worktree")) / "build/vctl/vctl.bin"
 OWNER_PORT, KLOG_PORT = 32322, 32321      # local mutexes: this console's control owner / its one klog receiver
 TITLE_RE = re.compile(r"CUSA\d{5}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -130,6 +146,29 @@ def wait_title(want: str, seconds: float) -> bool:
         time.sleep(1.0)
 
 
+_OURS = {}      # title -> app id of the launch this process made (sys_launch)
+
+
+def big_app_id(title: str = "CUSA00000") -> int:
+    """The app id of the running game by vctl (0 = none or unknown). For a console whose discovery answer names no
+    running title (seen 27.11 after a reboot: 'running-app-titleid' absent while a game ran)."""
+    rel = lnc_rel()
+    if not rel:
+        return 0
+    r = vctl("appid", title, rel)
+    v = r.get("value")
+    return v if r["code"] == "VCTL-APPID" and v and 0 < v < 0x80000000 else 0
+
+
+def running(title: str, st: dict = None) -> bool:
+    """True when `title` runs: the console names it, or it names nothing and the running game's app id is the one
+    this process launched for that title."""
+    st = status() if st is None else st
+    if st.get("title"):
+        return st["title"] == title
+    return bool(awake(st) and _OURS.get(title) and big_app_id(title) == _OURS[title])
+
+
 def _ftp() -> ftplib.FTP:
     ftp = ftplib.FTP()
     ftp.connect(HOST, FTP_PORT, timeout=10)
@@ -187,8 +226,8 @@ def live_since(mark: tuple) -> str:
     return "".join(out)
 
 
-VCTL_SRC = Path("E:/ngfg/work/auto/tools/vctl/vctl.c")
-VCTL_REC = Path("E:/ngfg/work/auto/tools/vctl/BUILD.sha256")     # tracked in git: sha256 of source, build; slot offset
+VCTL_SRC = C.worktree(C.get("auto_worktree")) / "tools/vctl/vctl.c"
+VCTL_REC = C.worktree(C.get("auto_worktree")) / "tools/vctl/BUILD.sha256"     # tracked in git: sha256 of source, build; slot offset
 VCTL_MARK = b"@VCTL-COMMAND-SLOT@"      # vc_slot in vctl.c: 128 bytes, the marker then zeros in the built binary
 VCTL_SLOT = 128
 
@@ -203,7 +242,12 @@ def _find_all(data: bytes, sub: bytes) -> list:
 
 
 def vctl_bin_verified():
-    """(the bytes of vctl.bin, the slot offset), or None."""
+    """(the bytes of vctl.bin, the slot offset), or None. Only the recorded build of the current source is ever sent:
+    the file is read ONCE, and the sha256 of exactly those bytes and of the source must be the pair
+    tools/vctl/build.ps1 wrote into the tracked file (a reviewer can rebuild and compare it); the marker must be at
+    the recorded offset, followed by zeros to the slot's end, and nowhere else. The caller sends these bytes, not
+    the file."""
+    import hashlib
     try:
         lines = [ln.split() for ln in VCTL_REC.read_text(encoding="ascii").splitlines() if ln.strip()]
         if [ln[1:] for ln in lines] != [["vctl.c"], ["vctl.bin"], ["slot"]]:
@@ -225,6 +269,10 @@ def vctl_bin_verified():
 
 
 def lnc_rel() -> str:
+    """The distance (8 hex digits) from the exported launch function to the launch utility's own one, measured by
+    the VCFG launcher in its own process and written to /data/bb_probe/lnc_rel. '' when it is not there or not
+    a distance the launcher's search can produce: then nothing that needs it is sent. Also '' when its 'build=<n>'
+    is not the number in /data/bb_probe/launcher_build: only the launcher installed now has measured it."""
     buf, bbuf = io.BytesIO(), io.BytesIO()
     ftp = _ftp()
     try:
@@ -249,7 +297,9 @@ NO_REL = ("no usable /data/bb_probe/lnc_rel: start any game ONCE from the VCFG l
 
 
 def vctl(verb: str, title: str = "", arg: str = "") -> dict:
-    """One vctl run. Returns {'code': 'VCTL-...' | 'NO-ANSWER' | 'NOT-SENT', 'value': int | None, 'text': the log}."""
+    """One vctl run. Returns {'code': 'VCTL-...' | 'NO-ANSWER' | 'NOT-SENT', 'value': int | None, 'text': the log}.
+    Never repeated automatically: with NO-ANSWER the outcome is unknown."""
+    import hashlib
     own_console()
     v = vctl_bin_verified()
     if v is None:
@@ -262,6 +312,7 @@ def vctl(verb: str, title: str = "", arg: str = "") -> dict:
     if len(line) > VCTL_SLOT - 1:
         print(f"the command is longer than the payload's slot ({len(line)} > {VCTL_SLOT - 1} bytes). Nothing was sent.")
         return {"code": "NOT-SENT", "value": None, "text": ""}
+    # the command goes into the slot of the in-memory copy that was verified; exactly these bytes are sent
     payload = base[:slot] + line + bytes(VCTL_SLOT - len(line)) + base[slot + VCTL_SLOT:]
     print(f"vctl.bin sha256 {hashlib.sha256(base).hexdigest()} (the recorded build), command in its slot at {slot}")
     ftp = _ftp()
@@ -272,7 +323,7 @@ def vctl(verb: str, title: str = "", arg: str = "") -> dict:
         ftp.quit()
     sent = False
     try:
-        s = socket.create_connection((HOST, 9090), timeout=10)
+        s = socket.create_connection((HOST, C.get("binloader_port")), timeout=10)
         try:
             s.sendall(payload)
             sent = True
@@ -292,7 +343,7 @@ def vctl(verb: str, title: str = "", arg: str = "") -> dict:
                         ftp.retrbinary(f"RETR {DIR}/vctl.txt", buf.write)
                 finally:
                     ftp.quit()
-            except ftplib.all_errors as e:
+            except ftplib.all_errors as e:      # the payload may have run: keep asking, the outcome is not 'refused'
                 print("reading the answer:", e)
                 continue
             text = buf.getvalue().decode("ascii", "replace")
@@ -324,6 +375,9 @@ def sys_probe() -> int:
 
 
 def sys_launch(title: str, wait_s: float = 45.0, state: dict = None) -> tuple:
+    """(exit code, app id). The app id belongs to this launch: only it may be given to sys_kill by an unattended run.
+    `state['app_id']` is set as soon as the launch answers - before the wait for the title - so a caller interrupted
+    during the wait (Ctrl+C) still knows what it started and can close it."""
     st = status()
     if not awake(st):
         print("the console does not answer or is in rest mode:", st.get("state", "no answer"))
@@ -339,6 +393,7 @@ def sys_launch(title: str, wait_s: float = 45.0, state: dict = None) -> tuple:
     if not rel:
         print(NO_REL)
         return 1, 0
+    mark = live_mark()
     r = vctl("launch", title, f"{uid} {rel}")
     if r["code"] != "VCTL-LAUNCHED" or not r["value"] or r["value"] >= 0x80000000:
         if r["code"] == "NO-ANSWER":
@@ -348,7 +403,14 @@ def sys_launch(title: str, wait_s: float = 45.0, state: dict = None) -> tuple:
         return 1, 0
     if state is not None:
         state["app_id"] = r["value"]
-    if not wait_title(title, wait_s):
+    _OURS[title] = r["value"]
+    shown = wait_title(title, wait_s)
+    # the status names no title at all (27.11): the launch counts only when the running game's app id is this launch's
+    # AND the plugin's live log names the title since the launch (a launch waiting behind a system dialog loads nothing)
+    if not shown and not status().get("title") and title in live_since(mark) and running(title):
+        print(f"launched {title}, app id {r['value']:08x}: the status names no title; confirmed by the app id and the live log")
+        return 0, r["value"]
+    if not shown:
         print(f"launch answered, but {title} is not the running title after {wait_s:.0f} s (running: "
               f"{status().get('title', '-')}). LOOK AT THE SCREEN: a system dialog may be open.")
         return 1, r["value"]
@@ -357,6 +419,8 @@ def sys_launch(title: str, wait_s: float = 45.0, state: dict = None) -> tuple:
 
 
 def sys_kill(title: str, app_id: int = 0, wait_s: float = 20.0) -> int:
+    """Close `title`. With app_id (from this run's launch) only that instance is closed. Without it the id is read
+    while the console names the title before and after the reading; anything else in front is left alone."""
     st = status()
     if not st:
         print("the console does not answer")
@@ -364,6 +428,8 @@ def sys_kill(title: str, app_id: int = 0, wait_s: float = 20.0) -> int:
     if st.get("title", "") != title and (st.get("title") or not app_id):
         print(f"{title} is not the running title (running: {st.get('title') or '-'}): nothing closed")
         return 0 if not st.get("title") else 1
+    # with this run's app id and no title named yet (a launch that is still starting, or waits behind a dialog) the
+    # kill is still sent: vctl closes only that id, and the game must not open after the run has gone
     rel = lnc_rel()
     if not rel:
         print(NO_REL)
@@ -395,26 +461,30 @@ def sys_kill(title: str, app_id: int = 0, wait_s: float = 20.0) -> int:
 
 
 REMOTE_OK = {"rec": "REMOTE: recording the pad", "stop": "REMOTE: recording stopped", "play": "REMOTE: playing ",
-             "quit": "REMOTE: quit"}
+             "quit": "REMOTE: quit", "auto": "AUTOPILOT: start title="}
 
 
 def remote_confirms(cmd: str, line: str) -> bool:
     if REMOTE_OK[cmd] not in line:
         return False
-    return cmd != "stop" or "(written" in line
+    return cmd != "stop" or "(written" in line or "autopilot stopped" in line
 
 
-STOP_FINAL = ("REMOTE: recording stopped", "REMOTE: stop (mode", "REMOTE: recording LOST",
+STOP_FINAL = ("REMOTE: recording stopped", "REMOTE: stop (mode", "REMOTE: stop: autopilot stopped", "REMOTE: recording LOST",
               "REMOTE: route played to the end")
 
 
 def remote_final(cmd: str, line: str) -> bool:
+    if cmd == "auto":
+        return "AUTOPILOT:" in line      # the autopilot's own line ends the wait; an unrelated REMOTE line does not
     return cmd != "stop" or any(f in line for f in STOP_FINAL)
 
 
 def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
     own_console()
     st = status()
+    if expect_title and not st.get("title") and running(expect_title, st):
+        st["title"] = expect_title      # the status names nothing; the app id says it is the caller's game
     if not TITLE_RE.match(st.get("title", "")):
         print(f"{cmd}: no game is running (running: {st.get('title') or '-'}): nothing sent")
         return 1
@@ -444,9 +514,10 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
     if not live:
         print(f"{cmd}: read by the plugin; effect NOT confirmed (klog_live.py is not running)")
         return 1
-    end = time.time() + (15.0 if cmd == "stop" else 6.0)
+    end = time.time() + (15.0 if cmd in ("stop", "auto") else 6.0)     # a stop may wait for a pad read before it writes
     while True:
-        lines = [ln for ln in live_since(mark).splitlines() if "REMOTE:" in ln and "is written as soon as" not in ln]
+        lines = [ln for ln in live_since(mark).splitlines() if ("REMOTE:" in ln or "AUTOPILOT: start" in ln)
+                 and "is written as soon as" not in ln]
         if any(remote_confirms(cmd, ln) for ln in lines):
             ok = True
             break
@@ -543,6 +614,8 @@ def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = Non
         return 2
     own_console()
     st = status()
+    if expect_title and not st.get("title") and running(expect_title, st):
+        st["title"] = expect_title      # the status names nothing; the app id says it is the caller's game
     title = st.get("title", "")
     if not TITLE_RE.match(title):
         print(f"shot: no game is running (running: {title or '-'}): nothing sent")
@@ -675,7 +748,7 @@ def main() -> int:
             if a[1] == "kill":
                 return sys_kill(a[2])
             return sys_launch(a[2])[0]
-        if a[:1] in (["rec"], ["stop"], ["play"], ["quit"]) and len(a) == 1:
+        if a[:1] in (["rec"], ["stop"], ["play"], ["quit"], ["auto"]) and len(a) == 1:
             return remote(a[0])
         if a[:1] == ["shot"]:
             parsed = _parse_shot_cli(a[1:])
