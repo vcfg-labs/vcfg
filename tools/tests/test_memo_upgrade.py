@@ -14,9 +14,14 @@ with CANVAS RES at frame 120 and wrote the same memo again.
 3. classic_memo_write puts the reason first ("%s need=..."), so the prefix match sees it.
 4. check_title_version_upgrade reads the memo and deletes it only when the reason is not kept; the version-dependent
    files (adapt, safe, late60 strike, ...) are still deleted unconditionally.
+5. The way out of a kept memo: at frame INJECT_AFTER_FLIPS on a Pro, a CANVAS RES memo written for another size is
+   deleted when this start's frame is 1920x1080 (classic_memo_res_stale, host-compiled), with one STAGE line.
 """
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -98,6 +103,48 @@ def test_upgrade_keeps_memo_by_reason():
     for f in ("adapt-%s.ini", "safe-%s.state", "late60-%s.strike", "camvec-%s.strike"):
         j = up.index('"/' + f + '"')
         assert up[j:j + 120].split("\n")[1].strip() == "sceKernelUnlink(p);", f
+
+
+def test_res_memo_cleared_when_output_changes():
+    fn = body("static int classic_memo_res_stale(const char *line, int neo, uint32_t w, uint32_t h)") + "\n}\n"
+    cases = [
+        # (memo line, neo, w, h, stale)
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=1", 1, 1920, 1080, 1),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 2560x1440 neo=1\n", 1, 1920, 1080, 1),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=1", 1, 3840, 2160, 0),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=1", 1, 2560, 1440, 0),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=1", 0, 1920, 1080, 0),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 1280x720 neo=0", 1, 1920, 1080, 0),
+        ("CANVAS NEO need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=1", 1, 1920, 1080, 0),
+        ("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 3840x2160 neo=1", 1, 1920, 1080, 0),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=10", 1, 1920, 1080, 0),
+        ("CANVAS RES need=0x0 free=0x0", 1, 1920, 1080, 0),
+        ("CANVAS RES neo=1", 1, 1920, 1080, 0),
+        ("CANVAS RES need=0x0 fmt=0x80000000 0x0 neo=1", 1, 1920, 1080, 0),
+        ("CANVAS RES need=0x0 fmt=0x80000000 junk neo=1", 1, 1920, 1080, 0),
+    ]
+    drv = ["#include <stdio.h>", "#include <stdint.h>", "#include <string.h>", fn, "int main(void)", "{"]
+    for line, neo, w, h, _ in cases:
+        esc = line.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        drv.append(f'    printf("%d\\n", classic_memo_res_stale("{esc}", {neo}, {w}u, {h}u));')
+    drv += ['    printf("%d\\n", classic_memo_res_stale(0, 1, 1920u, 1080u));', "    return 0;", "}"]
+    cc = next((shutil.which(c) for c in ("clang", "cc", "gcc") if shutil.which(c)), None)
+    assert cc, "no host C compiler"
+    with tempfile.TemporaryDirectory() as d:
+        src = pathlib.Path(d) / "res.c"
+        src.write_text("\n".join(drv) + "\n")
+        exe = pathlib.Path(d) / "res"
+        subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.split()
+    assert out == [str(c[4]) for c in cases] + ["0"], out
+
+    fc = body("static void vout_fg_ctx_init(uint32_t handle, int from_vout)")
+    assert "    if (g_is_neo > 0) classic_memo_res_check();\n" in fc, "checked at frame INJECT_AFTER_FLIPS on a Pro"
+    ck = body("static void classic_memo_res_check(void)")
+    assert "classic_memo_read(line, sizeof(line))" in ck and "classic_memo_res_stale(line, g_is_neo, g_bw, g_bh)" in ck
+    assert ck.count("sceKernelUnlink(p)") == 1 and ck.count("STAGE(") == 1
+    m = re.search(r"char line\[(\d+)\]", ck)
+    assert m and int(m.group(1)) >= 160, "the whole memo line as classic_memo_read keeps it"
 
 
 def main():

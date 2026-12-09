@@ -2347,6 +2347,14 @@ static int net_send_all(int s, const void *buf, size_t len, uint64_t deadline_ms
 // HTTP status of the last net_send_payload answer ("HTTP/1.x NNN"), 0 when there was no parsable status line.
 // Read right after the call on the same thread (all sends run on the UI thread).
 static int g_net_last_status;
+// Absolute net_now_ms() limit for every wait inside net_send_payload (connect, send, read); 0 = none. Set by a caller
+// with a total time budget (send_pending_sessions), on the UI thread only.
+static uint64_t g_net_cap_ms;
+
+static uint64_t net_cap(uint64_t deadline_ms)
+{
+    return g_net_cap_ms && g_net_cap_ms < deadline_ms ? g_net_cap_ms : deadline_ms;
+}
 
 static int net_send_payload(const char *host, int port, const char *title_id, const char *kind,
                             const char *ctype, const char *cid, const char *fname,
@@ -2369,7 +2377,8 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
     if (crc == -2) { net_close_sock(s); return -2; }
     if (crc < 0) { net_close_sock(s); return -4; }
     if (crc > 0) {
-        if (net_wait_io(s, 1, 2500) <= 0) { net_close_sock(s); return -5; }
+        uint64_t cnow = net_now_ms(), cdead = net_cap(cnow + 2500ULL);
+        if (cdead <= cnow || net_wait_io(s, 1, (int)(cdead - cnow)) <= 0) { net_close_sock(s); return -5; }
         if (net_finish_connect(s) != 0) { net_close_sock(s); return -6; }
     }
 
@@ -2400,7 +2409,7 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
                         VCFG_VERSION, extra, send_len);
     if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { net_close_sock(s); return -7; }
 
-    uint64_t deadline_ms = net_now_ms() + (uint64_t)(total_timeout_sec > 0 ? total_timeout_sec : 15) * 1000ULL;
+    uint64_t deadline_ms = net_cap(net_now_ms() + (uint64_t)(total_timeout_sec > 0 ? total_timeout_sec : 15) * 1000ULL);
     if (net_send_all(s, hdr, (size_t)hlen, deadline_ms, NULL, NULL, 0, 0) != 0) {
         net_close_sock(s);
         return -7;
@@ -2413,6 +2422,7 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
 
     uint64_t rdead_ms = net_now_ms() + 30000ULL;
     if (deadline_ms > rdead_ms) rdead_ms = deadline_ms;
+    rdead_ms = net_cap(rdead_ms);
     char resp[512];
     size_t rlen = 0;
     while (rlen < sizeof(resp) - 1) {
@@ -2541,6 +2551,8 @@ static void check_auto_send_crashes(App *a)
 #define SESSION_MAX_BYTES 8192
 #define SESSION_LIVE_SECS 60
 #define SESSION_MAX_REFUSED 3   // non-200 answers in one run: stop (the server is unhappy; try again next start)
+#define SESSION_BUDGET_MS 5000  // whole upload, every wait included: it runs before video_init (black screen); files not
+                                // reached stay for the next start
 typedef struct { char name[48]; int64_t mt; } SessFile;
 static int sess_cmp(const void *x, const void *y)
 {
@@ -2571,8 +2583,10 @@ static void send_pending_sessions(App *a)
     closedir(d);
     qsort(fl, (size_t)nf, sizeof(fl[0]), sess_cmp);
 
-    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0;
+    int sent = 0, kept = 0, skipped = 0, tried = 0, refused = 0, dropped = 0, out_of_time = 0;
+    g_net_cap_ms = net_now_ms() + SESSION_BUDGET_MS;
     for (int i = 0; i < nf && tried < SESSION_MAX_SEND; i++) {
+        if (net_now_ms() >= g_net_cap_ms) { out_of_time = nf - i; break; }
         char p[96]; snprintf(p, sizeof(p), SESSION_DIR "/%s", fl[i].name);
         size_t n = 0;
         unsigned char *b = read_all(p, &n);
@@ -2599,7 +2613,9 @@ static void send_pending_sessions(App *a)
         }
         if (++refused >= SESSION_MAX_REFUSED) break;
     }
-    vlog("session_send: sent %d, kept %d, skipped %d, dropped %d (refused)\n", sent, kept, skipped, dropped);
+    g_net_cap_ms = 0;
+    vlog("session_send: sent %d, kept %d, skipped %d, dropped %d (refused), left %d (time budget)\n", sent, kept,
+         skipped, dropped, out_of_time);
 }
 // ---- end session summary upload ----
 

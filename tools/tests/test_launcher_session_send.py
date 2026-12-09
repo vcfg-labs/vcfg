@@ -49,6 +49,21 @@ def main() -> int:
     assert "session_send: sent %d, kept %d, skipped %d, dropped %d" in sess, "summary log"
     assert "qsort(" in sess, "oldest first"
 
+    # total time budget (~5 s, the loop runs on a black screen before video_init): checked before each file, and the
+    # same absolute limit caps every wait inside net_send_payload (connect, send, read), then is cleared
+    assert "#define SESSION_BUDGET_MS 5000" in src, "budget 5 s"
+    assert "g_net_cap_ms = net_now_ms() + SESSION_BUDGET_MS;" in sess.split("for (int i = 0; i < nf")[0], "budget set"
+    loop = sess[sess.index("for (int i = 0; i < nf"):]
+    assert loop.split("\n")[1].strip() == "if (net_now_ms() >= g_net_cap_ms) { out_of_time = nf - i; break; }", \
+        "budget check must be the first thing per file"
+    assert re.search(r"remove\(p\)", loop.split("out_of_time = nf - i; break;")[0]) is None
+    assert "g_net_cap_ms = 0;\n    vlog(" in sess, "cap cleared after the loop"
+    assert "left %d (time budget)" in sess, "budget log"
+    assert "static uint64_t g_net_cap_ms;" in src
+    assert "uint64_t cnow = net_now_ms(), cdead = net_cap(cnow + 2500ULL);" in send, "connect wait capped"
+    assert "uint64_t deadline_ms = net_cap(net_now_ms() +" in send, "send deadline capped"
+    assert "rdead_ms = net_cap(rdead_ms);" in send, "read deadline capped"
+
     # called at launcher start right after crash auto-send
     assert re.search(r"check_auto_send_crashes\(a\);\n\s*send_pending_sessions\(a\);\n\s*\n\s*if \(video_init\(\)\)", src), "call site"
     print("test_launcher_session_send: OK")

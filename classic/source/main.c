@@ -2999,6 +2999,23 @@ static int classic_memo_keeps_on_upgrade(const char *line, int neo)
     return 0;
 }
 
+// The other end of C1: a Pro CANVAS RES memo is kept across updates, so a Pro player who moved the output from 4K to
+// 1080p would stay on classic for good. 1 when the memo is a Pro "CANVAS RES ... <W>x<H> neo=1" line, this start is
+// neo=1 and its frame is the 1920x1080 the canvas takes, at a size other than the memo's: the memo is stale. Another
+// non-1080p size gives CANVAS RES again (one launch lost for nothing), so that memo stays.
+static int classic_memo_res_stale(const char *line, int neo, uint32_t w, uint32_t h)
+{
+    if (!line || neo <= 0 || w != 1920u || h != 1080u || strncmp(line, "CANVAS RES ", 11) != 0) return 0;
+    const char *t = strstr(line, " neo=1");
+    if (!t || (t[6] != 0 && t[6] != '\n' && t[6] != '\r')) return 0;
+    const char *b = t;
+    while (b > line && b[-1] != ' ') b--;
+    unsigned mw = 0, mh = 0;
+    char x = 0;
+    if (b == t || sscanf(b, "%u%c%u", &mw, &x, &mh) != 3 || x != 'x' || !mw || !mh) return 0;
+    return mw != w || mh != h;
+}
+
 // Clear stale adapt-<TITLE>.ini / safe-<TITLE>.state / safe-<TITLE>.boot when the plugin version changes so games
 // that hit a boot issue on an older version automatically get a clean run under the new version.
 static void check_title_version_upgrade(void)
@@ -4369,8 +4386,22 @@ static void classic_memo_write(const char *why, uint32_t fmt)
         sceKernelClose(fd);
     }
 }
+
+// Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo (classic_memo_res_stale) is deleted; this start keeps
+// its engine, the next one decides again.
+static void classic_memo_res_check(void)
+{
+    char line[160];
+    if (!classic_memo_read(line, sizeof(line)) || !classic_memo_res_stale(line, g_is_neo, g_bw, g_bh)) return;
+    char p[96];
+    classic_memo_path(p, sizeof(p));
+    int r = sceKernelUnlink(p);
+    STAGE("auto_canvas: frame %u output %ux%u differs from classic-%s.auto (%s) -> memo deleted (ret 0x%x), the next "
+          "start tries the canvas", g_flips, g_bw, g_bh, g_title_id, line, (unsigned)r);
+}
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
+static void classic_memo_res_check(void) {}
 #endif
 
 static int (*g_late60_fallback)(uint32_t fmt) = 0;   // BETAFIX4 A: late60_fallback_write, set in plugin_load
@@ -7655,6 +7686,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
               rot == 0 ? "rotated to .prev" : rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
         if (rot < 0) lg("crash rotate %s -> %s failed: ret 0x%x\n", cpath, ppath, (unsigned)rot);
     }
+    if (g_is_neo > 0) classic_memo_res_check();
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
     if (g_safe && !g_safe_done) {

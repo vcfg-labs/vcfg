@@ -15,7 +15,7 @@ log() { printf '\n== %s\n' "$*"; }
 # PowerShell Get-ChildItem order (case-insensitive by name).
 lsort() { for f in "$@"; do printf '%s\n' "$f"; done | LC_ALL=C sort -f; }
 VERFILE=$(tr -d '\r\n\t ' < VERSION)                  # build.ps1: (Get-Content VERSION -Raw).Trim()
-VERCLASSIC=$(head -n 1 VERSION | tr -cd '0-9.')       # classic/build.ps1: first line, digits and dots
+VERCLASSIC=$(head -n 1 VERSION | tr -cd 'A-Za-z0-9._-')   # classic/build.ps1: first line, [^0-9A-Za-z._-] removed
 [ "$PKGVER" = "$VERFILE" ] || echo "WARN: PKG version $PKGVER != VERSION file $VERFILE (plugins use VERSION, as the official scripts do)"
 WARN=(-Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-unused-function)
 COMMON_DEF=(-D_BSD_SOURCE=1 -D__BSD_VISIBLE=1 -D__PS4__=1 -DOO=1 -D__OPENORBIS__=1 -D__OOPS4__=1 -D__FINAL__=1 -D__USE_PRINTF__)

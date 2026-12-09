@@ -6,7 +6,7 @@ j() { "$PY" -c "import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])
 PY=$(python -c "import json;print(json.load(open('$R/config.json'))['python'])")
 TC=$(j openorbis_toolchain); SDK=$(j goldhen_sdk); LL=$(j llvm_bin); LLC=$(j llc_gfx700)
 export OO_PS4_TOOLCHAIN="$TC" DOTNET_ROLL_FORWARD=Major
-VER=$(head -n 1 "$R/VERSION" | tr -cd "0-9.")
+VER=$(head -n 1 "$R/VERSION" | tr -cd "A-Za-z0-9._-")
 GITSHA=$(git -C "$R" rev-parse --short=7 HEAD 2>/dev/null || true); GITSHA=${GITSHA:-unknown}
 TEST=${VCFG_2BUF_TEST:-0}
 case "$TEST" in 0|1|2|3|4) ;; *) echo 'VCFG_2BUF_TEST must be 0 (normal), 1 (observe), 2 (argument), 3 (pulldown) or 4 (virtual queue)' >&2; exit 1 ;; esac

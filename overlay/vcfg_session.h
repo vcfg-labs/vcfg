@@ -205,20 +205,54 @@ static inline void vs_j_key(VsJson *j, const char *k)
     vs_j_raw(j, "\":", 2);
 }
 
-// A JSON string of at most max source bytes. Quote and backslash are escaped; control bytes (< 0x20) and bytes >= 0x7f
-// become '?', so the output is always printable ASCII (the server accepts only 0x20..0x7e in a string) whatever the
-// game or the kernel put in the source.
+// A JSON string of at most max source bytes, always inside the server's free-text set (TEXT_RE in
+// tools/telemetry_server/telemetry_db.py): control bytes (< 0x20) and bytes >= 0x7f become '?', and the printable
+// characters the server refuses (quote, apostrophe, backslash, backtick, < > &) become '_'. The output therefore
+// needs no JSON escape, whatever the game or the kernel put in the source.
+static inline char vs_j_text_char(unsigned char c)
+{
+    if (c < 0x20 || c >= 0x7f) return '?';
+    if (c == '"' || c == '\\' || c == '\'' || c == '`' || c == '<' || c == '>' || c == '&') return '_';
+    return (char)c;
+}
+
 static inline void vs_j_esc(VsJson *j, const char *s, size_t max)
 {
     vs_j_raw(j, "\"", 1);
     for (size_t i = 0; s && i < max && s[i]; i++) {
-        unsigned char c = (unsigned char)s[i];
-        char e[8];
-        if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; vs_j_raw(j, e, 2); }
-        else if (c < 0x20 || c >= 0x7f) vs_j_raw(j, "?", 1);
-        else { e[0] = (char)c; vs_j_raw(j, e, 1); }
+        char c = vs_j_text_char((unsigned char)s[i]);
+        vs_j_raw(j, &c, 1);
     }
     vs_j_raw(j, "\"", 1);
+}
+
+// The crash module in the server's MODULE_RE form: a name of at most 40 chars of [A-Za-z0-9_.-] (anything else
+// becomes '_'), then an optional "[segN]" or "[N]" suffix as crash_resolve_addr writes it ("lib.sprx[seg1]",
+// "flex_vmap[12]"); any other suffix is dropped.
+static inline void vs_j_module(VsJson *j, const char *k, const char *v)
+{
+    char out[49];
+    size_t n = 0, i = 0;
+    if (!v || !v[0] || v[0] == '[') return;
+    for (; v[i] && v[i] != '['; i++) {
+        unsigned char c = (unsigned char)v[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+                 c == '-';
+        if (n < 40) out[n++] = ok ? (char)c : '_';
+    }
+    if (v[i] == '[') {
+        size_t p = i + 1, d = 0;
+        if (strncmp(v + p, "seg", 3) == 0) p += 3;
+        while (v[p + d] >= '0' && v[p + d] <= '9') d++;
+        int seg = p == i + 4;
+        if (d >= 1 && d <= (seg ? 1u : 3u) && v[p + d] == ']' && v[p + d + 1] == 0) {
+            memcpy(out + n, v + i, p + d + 1 - i);
+            n += p + d + 1 - i;
+        }
+    }
+    out[n] = 0;
+    vs_j_key(j, k);
+    vs_j_esc(j, out, sizeof(out) - 1);
 }
 
 static inline void vs_j_s(VsJson *j, const char *k, const char *v, size_t max)
@@ -271,7 +305,7 @@ static inline int vs_json(const VcfgSession *s, char *buf, size_t cap)
     vs_j_sreq(&j, "cusa", s->cusa, 9);
     vs_j_s(&j, "app_ver", s->app_ver, 16);
     vs_j_s(&j, "vcfg_ver", s->vcfg_ver, 32);
-    vs_j_s(&j, "engine", s->engine, 7);
+    vs_j_s(&j, "engine", s->engine, 8);
     vs_j_s(&j, "fw", s->fw, 8);
     vs_j_b(&j, "neo", s->neo);
     vs_j_sreq(&j, "console_id", s->console_id, 16);
@@ -279,18 +313,18 @@ static inline int vs_json(const VcfgSession *s, char *buf, size_t cap)
     vs_j_i64(&j, "start_ts", s->start_ts);
     vs_j_i(&j, "w", s->w);
     vs_j_i(&j, "h", s->h);
-    vs_j_s(&j, "fmt", s->fmt, 16);
+    vs_j_s(&j, "fmt", s->fmt, 10);
     vs_j_b(&j, "hdr", s->hdr);
     vs_j_i(&j, "fg", s->fg);
     vs_j_i(&j, "mode", s->mode);
-    vs_j_s(&j, "preset", s->preset, 16);
+    vs_j_s(&j, "preset", s->preset, 8);
     vs_j_i(&j, "sharp", s->sharp);
     vs_j_i(&j, "enhance", s->enhance);
     vs_j_i(&j, "overlay", s->overlay);
     vs_j_i(&j, "fps_lock", s->fps_lock);
     vs_j_i(&j, "below30", s->below30);
     vs_j_i(&j, "shallow_queue", s->shallow_queue);
-    vs_j_s(&j, "fg_path", s->fg_path, 16);
+    vs_j_s(&j, "fg_path", s->fg_path, 8);
     vs_j_s(&j, "inert", s->inert, 64);
     vs_j_i(&j, "two_buffer", s->two_buffer);
     vs_j_i(&j, "shave", s->shave);
@@ -318,7 +352,7 @@ static inline int vs_json(const VcfgSession *s, char *buf, size_t cap)
     vs_j_i(&j, "sig", s->sig);
     vs_j_i(&j, "code", s->code);
     vs_j_s(&j, "thread", s->thread, 32);
-    vs_j_s(&j, "module", s->module, 48);
+    vs_j_module(&j, "module", s->module);
     vs_j_s(&j, "off", s->off, 18);
     vs_j_i(&j, "t_crash", s->t_crash);
     vs_j_b(&j, "game_oom", s->game_oom);
