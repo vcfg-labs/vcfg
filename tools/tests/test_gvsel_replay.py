@@ -1458,14 +1458,18 @@ static uint8_t *alloc_guarded_16k(uintptr_t *out_end) {
 static void free_guarded_16k(uint8_t *p) { VirtualFree(p, 0, 0x8000u); }
 #else
 #include <sys/mman.h>
+/* mmap only guarantees 4 KB alignment: map 48 KB and align to 16 KB inside it */
+static uint8_t *g_guard_base = NULL;
 static uint8_t *alloc_guarded_16k(uintptr_t *out_end) {
-    uint8_t *p = (uint8_t *)mmap(NULL, 0x8000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return NULL;
+    uint8_t *base = (uint8_t *)mmap(NULL, 0xC000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return NULL;
+    uint8_t *p = (uint8_t *)(((uintptr_t)base + 0x3FFFu) & ~(uintptr_t)0x3FFFu);
     if (mprotect(p + 0x4000u, 0x4000u, PROT_NONE) != 0) return NULL;
+    g_guard_base = base;
     *out_end = (uintptr_t)(p + 0x4000u);
     return p;
 }
-static void free_guarded_16k(uint8_t *p) { munmap(p, 0x8000u); }
+static void free_guarded_16k(uint8_t *p) { (void)p; munmap(g_guard_base, 0xC000u); g_guard_base = NULL; }
 #endif
 
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); fflush(stdout); exit(1); } } while (0)
