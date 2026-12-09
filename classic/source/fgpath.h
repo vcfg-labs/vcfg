@@ -38,6 +38,15 @@ static inline int fgp_effective(int want, int neo, int m, int bench, const char 
     return w ? FGP_AUTO : want;
 }
 
+// PS4 Pro, title pinned to classic 2.36 (cv_pro_classic_pin_title): a launcher NEW would start the canvas the title never
+// ran on; the start asks CLASSIC instead. *why set only when NEW was dropped.
+static inline int fgp_pin_classic(int want, int neo, int pinned, const char **why)
+{
+    int drop = want == FGP_NEW && neo > 0 && pinned;
+    if (why) *why = drop ? "title pinned to classic" : 0;
+    return drop ? FGP_CLASSIC : want;
+}
+
 // plugin_load, in its order. AUTO gives the expressions of 2983c40 (test_engsel.py proves it on every input).
 static inline int fgp_np_install_ok(int m, int bench, int fp) { return m == 8 && !bench && fp != FGP_CLASSIC; }
 static inline int fgp_canvas_mode(int m, int bench, int cls_title, int np_canvas, int fp)

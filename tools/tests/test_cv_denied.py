@@ -19,7 +19,7 @@ class TestCvDenied(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.dh = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
         cls.main = (SRC / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
-        i = cls.main.index("int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);")
+        i = cls.main.index("int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);")
         cls.pl = cls.main[i:cls.main.index("g_late60_done = 0;", i)]
 
     def test_list(self) -> None:
