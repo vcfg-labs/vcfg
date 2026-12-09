@@ -11240,9 +11240,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         // ENGSEL (fgpath.h): the launcher's FG path for this title, once, before the canvas / classic choice; AUTO when
         // not honoured (Pro, bench, no mode 8 pipeline). AUTO = the decision of 2983c40 unchanged (test_engsel.py).
-        const char *fgp_why = 0;
-        int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);
-        g_fgp_want = g_cfg.fg_path;
+        const char *fgp_why = 0, *fgp_pin_why = 0;
+        int fg_want = fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why);
+        if (fgp_pin_why) STAGE("fg_path NEW ignored: %s (PS4 Pro): classic 2.36", fgp_pin_why);
+        int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
+        g_fgp_want = fg_want;
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         g_fgp = fp;
         g_fgp_why = fgp_why;

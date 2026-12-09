@@ -126,6 +126,12 @@ static inline int __attribute__((unused)) cv_classic_title(void)   // used by pl
 {
     return strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA10249") == 0;
 }
+// Launcher engine pin ENGINE_CLASSIC (launcher/src/main.c): on a PS4 Pro the canvas never ran these titles (CUSA13801:
+// PRO RES 3200x1800, FG impossible), so a launcher FG PATH NEW is ignored there (fgp_pin_classic).
+static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)
+{
+    return strcmp(g_title_id, "CUSA13801") == 0;
+}
 // crashfix stopgap: titles whose canvas path GPU-faults (CUSA06534: PS4 Pro, AUTO canvas try with netpool, the game
 // dies ~100 ms after the first generated frame without crash handler output; classic 2.36 ran 15 min). Under AUTO
 // these start classic 2.36 from plugin_load as if the canvas had refused; an explicit FG PATH (NEW / CLASSIC) wins.

@@ -306,9 +306,31 @@ int main(void) {
 '''
 check("E: OK" in run_c("engsel_e", CE), "A: fgp_effective reasons")
 
+CP = r'''
+#include <stdio.h>
+#include <string.h>
+#include "fgpath.h"
+int main(void)
+{
+    const char *w; int bad = 0;
+    if (fgp_pin_classic(FGP_NEW, 1, 1, &w) != FGP_CLASSIC || !w || strcmp(w, "title pinned to classic")) bad = 1;
+    if (fgp_pin_classic(FGP_NEW, 0, 1, &w) != FGP_NEW || w) bad = 1;       /* base PS4: unchanged */
+    if (fgp_pin_classic(FGP_NEW, 1, 0, &w) != FGP_NEW || w) bad = 1;       /* not pinned */
+    if (fgp_pin_classic(FGP_AUTO, 1, 1, &w) != FGP_AUTO || w) bad = 1;
+    if (fgp_pin_classic(FGP_CLASSIC, 1, 1, &w) != FGP_CLASSIC || w) bad = 1;
+    printf(bad ? "P: FAILED\n" : "P: OK\n");
+    return bad;
+}
+'''
+check("P: OK" in run_c("engsel_pin", CP), "A: fgp_pin_classic drops NEW only on a Pro pinned title")
+_dh = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
+check('strcmp(g_title_id, "CUSA13801") == 0' in _dh.split("cv_pro_classic_pin_title")[1][:120], "A: CUSA13801 is pinned to classic on Pro")
+check("fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why)" in MAIN_C.replace("\r\n", "\n"), "B: plugin_load applies the pin before fgp_effective")
+check("fg_path NEW ignored: %s" in MAIN_C.replace("\r\n", "\n"), "B: the pin is logged")
+
 # ---------------------------------------------------------------------------------------------------------------- B
 MAIN_C = MAIN_C.replace("\r\n", "\n")   # main.c is CRLF in the repo
-pl = MAIN_C[MAIN_C.index("int fp = fgp_effective(g_cfg.fg_path, g_is_neo, m, g_bench_enabled, &fgp_why);"):]
+pl = MAIN_C[MAIN_C.index("int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);"):]
 pl = pl[:pl.index("g_late60_done = 0;")]
 order = ["int pp = g_pro_try ? FGP_PRO_CLASSIC : fgp_pro_start(fp, pro_cv_struck, pro_cls_struck, memo_now, &pw);",
          "if (pp != FGP_PRO_CANVAS) { fp_np = FGP_CLASSIC; g_pro_strike_kind = \"pro_cls\"; }",
