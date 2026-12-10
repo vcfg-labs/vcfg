@@ -292,9 +292,12 @@ class IR:
         lds=f'@norms = internal addrspace(3) global [{size} x float] undef, align 16\n' if getattr(self,'lds',False) else ''
         decls=DECLS+getattr(self,'decls','')
         body='\n'.join(self.entry+self.code)
-        for name,line in LOWBIT_DECLS.items():      # lowbit intrinsics: declared only where used, once
-            if f'@{name}(' in body and f'@{name}(' not in decls:
-                decls+=line+'\n'
+        # lowbit / int8w intrinsics: declared only where used, once, and only in those builds (the default .ll stays
+        # byte-identical; LLVM declares the intrinsics a default kernel calls without a declare, e.g. depth_near)
+        if getattr(self,'int8w',False) or any(getattr(b,'itemsize',0)==1 for b in self.buffers.values()):
+            for name,line in LOWBIT_DECLS.items():
+                if f'@{name}(' in body and f'@{name}(' not in decls:
+                    decls+=line+'\n'
         return ('; user_sgprs=2\n; tgid_y=1\n'+decls+lds+
             'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
             body+
@@ -524,6 +527,7 @@ def convolution(k,s):
         nw=ci*taps_n
         if 'w8' in s:
             # build.py --int8w: int8 weights [phase][co][ci][tap] and one FP32 scale per (phase, co), decoded here
+            k.int8w=True
             scale=k.v(f'call float @llvm.amdgcn.s.buffer.load.f32(<4 x i32> {wd},i32 {k.op("add",k.op("shl",group_index,2),s["w8s"])},i32 0)')
             wbase8=k.op('add',k.op('mul',group_index,nw),s['w8'])
         for j in range((nw+63)//64):

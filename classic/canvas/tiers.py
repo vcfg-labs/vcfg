@@ -847,9 +847,32 @@ def check_tiers_layout(buffers, steps, work, gmv=None, pcb=None):
                 if s['name'] == 'gmv_resolve':
                     after_gmv = True
             touched_all = set()
-            for si in order:
+            spans = {}
+            for pos, si in enumerate(order):
                 s = steps[si]
-                touched_all.update(t for t in (*s['inputs'], *s['outputs'], *extra_uses.get(s['name'], ())) if t in reg)
+                if s['kind'] == 'warp_prepare':
+                    continue
+                for t in dict.fromkeys([*s['inputs'], *s['outputs'], *extra_uses.get(s['name'], ())]):
+                    if t in reg:
+                        touched_all.add(t)
+                        lo, hi = spans.get(t, (pos, pos))
+                        spans[t] = (min(lo, pos), max(hi, pos))
+            # live-interval disjointness of the private tr: V#s (as C2.check_c2_layout): a tr: buffer and any other
+            # one live at the same time along this order (first to last touch) must not share bytes
+            for p in persistent:
+                if p in spans:
+                    spans[p] = (0, len(order))
+            by_off = sorted(spans, key=lambda t: reg[t][0])
+            for i, a in enumerate(by_off):
+                oa, sa = reg[a]
+                la, ha = spans[a]
+                for b in by_off[i + 1:]:
+                    ob, sb = reg[b]
+                    if ob >= oa + sa:
+                        break
+                    if sa and sb and (a.startswith('tr:') or b.startswith('tr:')):
+                        lb, hb = spans[b]
+                        assert hb < la or ha < lb, (olabel, 'live overlap', a, (oa, oa + sa), spans[a], b, (ob, ob + sb), spans[b])
             for p in persistent:
                 op, sp = reg[p]
                 for t in touched_all:
