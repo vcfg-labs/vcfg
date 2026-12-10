@@ -87,11 +87,11 @@ class TestAvailNeed(unittest.TestCase):
         fit_in = between(self.np, "typedef struct {\n    uint64_t scan;", "/* the rule of main.c canvas_dm_fits")
         fits = between(self.np, "static int np_dm_fits(const NpFitIn *in, uint64_t rest)\n{", "\n}\n") + "\n}\n"
         fit = between(self.np, "static int np_fit(const NpPlan *p, const NpFitIn *in)\n{", "\n}\n") + "\n}\n"
-        need_of = between(self.main, "static size_t avail_need_of(size_t one, size_t rest)\n{", "\n}\n") + "\n}\n"
+        need_of = between(self.main, "static size_t avail_need_of(size_t one, size_t rest, int slim)\n{", "\n}\n") + "\n}\n"
         need_rest = between(self.main, "static size_t avail_need_rest(uint32_t mask)\n{", "\n}\n") + "\n}\n"
         src = (
             "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n" + defs
-            + f"#define CV_CTL_BYTES {ctl}\n#define GPU_SZ_BASE {base}\n" + lite + np_defs + plan_t + fit_in + fits + fit
+            + f"#define CV_CTL_BYTES {ctl}\n#define GPU_SZ_BASE {base}\n#define NP_SLIM_MARGIN 0x40000u\n" + lite + np_defs + plan_t + fit_in + fits + fit
             + need_of + need_rest +
             "static int fits_at(uint32_t mask, size_t one, uint64_t free) {\n"
             "    NpPlan p = {0}; p.mask = mask;\n"
@@ -106,7 +106,7 @@ class TestAvailNeed(unittest.TestCase):
             "    const uint32_t masks[3] = {NP_ALL, NP_ALL & ~(1u << NP_G_HISTORY), 1u << NP_G_HISTORY};\n"
             "    for (int m = 0; m < 3; ++m)\n"
             "        for (int i = 0; i < 3; ++i) {\n"
-            "            size_t n = avail_need_of(ones[i], avail_need_rest(masks[m]));\n"
+            "            size_t n = avail_need_of(ones[i], avail_need_rest(masks[m]), 0);\n"
             "            printf(\"0x%zx %d %d\\n\", n, fits_at(masks[m], ones[i], n), fits_at(masks[m], ones[i], n - 0x10000u));\n"
             "        }\n"
             "    printf(\"%d\\n\", avail_need_rest(1u << NP_G_SCRATCH) == (size_t)-1);\n"

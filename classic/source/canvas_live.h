@@ -2105,8 +2105,21 @@ static void canvas_ego_window(int frames)
 }
 #endif
 
+/* np_slim (main.c np_slim_note sets it to alloc_flex_gpu): the control block in FlexibleMemory first, game
+   DirectMemory only when that fails; 0 = no flag, the block stays in game DirectMemory as before */
+static void *(*cv_ctl_flex_fn)(size_t sz, size_t align) = 0;
+static void canvas_ctl_flex(void)
+{
+    if (cv_ctl || !cv_ctl_flex_fn) return;
+    cv_ctl = (uint8_t *)cv_ctl_flex_fn(CV_CTL_BYTES, 0x10000u);
+    if (!cv_ctl) return;
+    cv_ctl_phys = -1L;
+    memset(cv_ctl, 0, CV_CTL_BYTES);
+}
+
 static int canvas_ctl_alloc(void)
 {
+    canvas_ctl_flex();
     if (!cv_ctl) {
         g_dm_no_flex = 1;
         cv_ctl = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CTL_BYTES, 0x10000u, 0, &cv_ctl_phys);
@@ -2129,6 +2142,7 @@ static int canvas_setup(void)
         __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
         return 0;
     }
+    canvas_ctl_flex();
     if (!cv_ctl) {
         g_dm_no_flex = 1;   /* DirectMemory only */
         cv_ctl = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CTL_BYTES, 0x10000u, 0, &cv_ctl_phys);

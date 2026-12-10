@@ -56,6 +56,7 @@ MAIN_SAFE_ACTIVATE = (
     "typedef struct vcfg_no_file FILE;   /* no stdio here: scan_lin_want's flag file is absent */\n"
     "static FILE *fopen(const char *p, const char *m) { (void)p; (void)m; return 0; }\n"
     "static int fclose(FILE *f) { (void)f; return 0; }\n"
+    "static int g_cv_np = 0;   /* np_slim's 64 KB np720 scanout: no netpool here */\n"
     "static int g_t_is_neo = 0, g_inject_on = 8;   /* base PS4: scan_lin (the linear Neo late group) is off */\n"
     "static uint32_t tile_idx_now(void) { return 8u; }\n"
     "static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;\n"
