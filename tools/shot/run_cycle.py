@@ -223,6 +223,14 @@ def shot_record(sdir: Path, rc: int, refused: str = "") -> dict:
     return rec
 
 
+def ps4ctl_running_title(title: str, st) -> str:
+    """The CUSA the status names as running. A status that names none while our title runs (ps4ctl.running falls back
+    to the launched app id) counts as `title`, so classify does not call it a CRASH."""
+    if not st:
+        return ""
+    return st.get("title", "") or (title if ps4ctl.running(title, st) else "")
+
+
 STATE_WAIT = 60.0     # s the state gate waits for a state that is not `unknown` (DEVFPS lines come every 10 s)
 
 
@@ -234,7 +242,7 @@ def state_gate(a, mark, kmark, probe_base, journal: dict, step) -> bool:
         got = ps4ctl.probe_new(probe_base, force=True)
         return gstate.Evidence(a.title, klog=ps4ctl.klog_since(kmark),
                                probe=ps4ctl.live_since(mark) + "\n" + (got or ""),
-                               running=st.get("title", "") if st else "", status_ok=bool(st))
+                               running=ps4ctl_running_title(a.title, st), status_ok=bool(st))
     end = time.time() + STATE_WAIT
     while True:
         s, why, pressed = gstate.settle(evidence, lambda: ps4ctl.tap_cross(a.title))
@@ -253,7 +261,7 @@ def post_run_crash(a, mark, kmark, probe_base, journal: dict, step) -> bool:
     st = ps4ctl.status()
     got = ps4ctl.probe_new(probe_base)    # rate-limited like the drive loop's reads; the klog is the crash evidence
     ev = gstate.Evidence(a.title, klog=ps4ctl.klog_since(kmark), probe=ps4ctl.live_since(mark) + "\n" + (got or ""),
-                         running=st.get("title", "") if st else "", status_ok=bool(st))
+                         running=ps4ctl_running_title(a.title, st), status_ok=bool(st))
     s, why = gstate.classify(ev)
     if s != gstate.CRASH:
         return False
