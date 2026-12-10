@@ -754,6 +754,14 @@ def verify_beta_zip_active_plugin_version(san_dir: pathlib.Path | None) -> None:
     b0 = src.index("static uint32_t zip_crc32(")
     b1 = src.index("typedef struct {\n    App *a;\n    Canvas *c;\n    uint32_t *back;\n    int last_pct;\n    uint64_t last_ms;\n} BetaProgCtx;")
     beta_slice = src[b0:b1]
+
+    def fn(sig):
+        i = src.index(sig)
+        return src[i:src.index("\n}\n", i)] + "\n}\n"
+    # the pack filters its text files with the log bundle's line filter
+    filt = "\n".join([fn("static void bput("), fn("static int bundle_line_private("),
+                      "static int bundle_digit(char c) { return c >= '0' && c <= '9'; }",
+                      fn("static void bundle_mask_ipv4("), fn("static int bundle_filter_put(")])
     c_code = r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -853,7 +861,7 @@ static struct dirent *readdir(DIR *d)
 }
 static void closedir(DIR *d) { if (d) { FindClose(d->h); free(d); } }
 #endif
-''' + beta_slice + r'''
+''' + filt + beta_slice + r'''
 int main(int argc, char **argv)
 {
     if (argc < 4) return 10;
@@ -888,7 +896,8 @@ int main(int argc, char **argv)
         (cfg / "crash-CUSA00001.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta15 engine=classic\n")
         # Active self-updated plugin logs (2.37-beta16) - MUST be included!
         (cfg / "boot-CUSA00002.txt").write_bytes(b"1.0 [t:1 f:0] plugin_load enter: version=2.37-beta16 engine=classic\n")
-        (cfg / "trace-CUSA00002.txt").write_bytes(b"VCFG trace\nversion: 2.37-beta16\nengine: classic\ntitle: CUSA00002\n")
+        (cfg / "trace-CUSA00002.txt").write_bytes(b"VCFG trace\nversion: 2.37-beta16\nengine: classic\ntitle: CUSA00002\n"
+                                                  b"pad poll: user 268435456 handle 3\nhost 192.168.1.20 up\n")
         (cfg / "crash-CUSA00002.txt").write_bytes(b"=== CRASH ===\n  BUILD: version=2.37-beta16 engine=classic\n")
 
         r = subprocess.run([str(bz_exe), str(cfg), "2.37-beta16", str(out_zip)],
@@ -898,6 +907,9 @@ int main(int argc, char **argv)
             names = set(zf.namelist())
             assert "boot-CUSA00002.txt" in names and "trace-CUSA00002.txt" in names and "crash-CUSA00002.txt" in names, names
             assert "boot-CUSA00001.txt" not in names and "trace-CUSA00001.txt" not in names and "crash-CUSA00001.txt" not in names, names
+            tr = zf.read("trace-CUSA00002.txt").decode("utf-8")
+            assert "268435456" not in tr and "host xxx.xxx.x.xx up\n" in tr and "(1 private line left out)" in tr, tr
+            assert "title: CUSA00002\n" in tr, tr
             mf = zf.read("manifest.txt").decode("utf-8")
             assert "version=2.37-beta16\n" in mf, mf
             assert "launcher_version=2.37-beta15\n" in mf, mf

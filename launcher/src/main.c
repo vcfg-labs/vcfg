@@ -2203,21 +2203,18 @@ static int bundle_filter_put(Buf *r, unsigned char *d, size_t off, size_t n)
     return left_out;
 }
 
-// priv: leave out private lines and mask IPv4 addresses (the manual report), as the log bundle does.
-static void bfile_ex(Buf *r, const char *title, const char *path, size_t tail, int priv)
+// Leaves out private lines and masks IPv4 addresses, as the log bundle does (manual report and crash upload).
+static void bfile(Buf *r, const char *title, const char *path, size_t tail)
 {
     size_t n = 0; unsigned char *d = read_all(path, &n);
     bprintf(r, "\n==== %s (%s, %zu bytes%s) ====\n", title, path, n, d && n > tail ? ", last part" : "");
     if (!d) { bprintf(r, "(missing)\n"); return; }
     size_t off = n > tail ? n - tail : 0;
     if (off) while (off < n && d[off - 1] != '\n') off++;   // start at a line
-    int left_out = 0;
-    if (priv) left_out = bundle_filter_put(r, d, off, n);
-    else bput(r, (const char *)d + off, n - off);
+    int left_out = bundle_filter_put(r, d, off, n);
     if (left_out) bprintf(r, "(%d private line%s left out)\n", left_out, left_out == 1 ? "" : "s");
     free(d);
 }
-static void bfile(Buf *r, const char *title, const char *path, size_t tail) { bfile_ex(r, title, path, tail, 0); }
 // One paragraph per trace: how far the game start got, whether FG ran, the first refusal / failure lines, the end.
 static const char *find_line(const char *t, const char *key, char *out, size_t on)
 {
@@ -2706,6 +2703,28 @@ static void bundle_file(Buf *r, const char *name, size_t cap)
     free(d);
 }
 
+// The title a probe log (CFGDIR/name) was written for: the first "title CUSAnnnnn" or "title=CUSAnnnnn" (the
+// injection and first flip lines), else the first CUSA id in it; "" when it names none. 0 when the file is missing.
+static int probe_title(const char *name, char out[12])
+{
+    char p[96];
+    snprintf(p, sizeof(p), CFGDIR "/%s", name);
+    size_t n = 0;
+    unsigned char *d = read_all(p, &n);
+    out[0] = 0;
+    if (!d) return 0;
+    for (size_t i = 0; i + 9 <= n; i++) {
+        char id[12];
+        memcpy(id, d + i, 9); id[9] = 0;
+        if (!is_cusa_id(id) || (i + 9 < n && bundle_digit((char)d[i + 9]))) continue;
+        int titled = i >= 6 && !memcmp(d + i - 6, "title", 5) && (d[i - 1] == ' ' || d[i - 1] == '=');
+        if (titled || !out[0]) memcpy(out, id, 10);
+        if (titled) break;
+    }
+    free(d);
+    return 1;
+}
+
 // The JSON string value of "key" (only [0-9A-Za-z.-], at most cap - 1 chars); "" when absent.
 static void bundle_json_str(const char *j, const char *key, char *out, size_t cap)
 {
@@ -2722,7 +2741,8 @@ static void bundle_json_str(const char *j, const char *key, char *out, size_t ca
 }
 
 // Body: header lines (Title, Version, Console, Plugin), the session JSON, then probe.log, trace, boot, config and
-// adapt of this game only, each cut to its own cap; BUNDLE_MAX_BYTES in all.
+// adapt of this game only, each cut to its own cap; BUNDLE_MAX_BYTES in all. probe.log holds the last start of any
+// game: it goes in only when it names this game, else probe.prev.log when that one does, else a note.
 static void bundle_build(Buf *r, const char *cusa, const char *cid, const char *sess, size_t sn)
 {
     char pv[25], f[48];
@@ -2732,7 +2752,12 @@ static void bundle_build(Buf *r, const char *cusa, const char *cid, const char *
     bprintf(r, "\n--- session (%zu bytes) ---\n", sn);
     bput(r, sess, sn);
     bprintf(r, "\n");
-    bundle_file(r, "probe.log", 96u << 10);
+    char pt[12];
+    int has_probe = probe_title("probe.log", pt);
+    if (!strcmp(pt, cusa)) bundle_file(r, "probe.log", 96u << 10);
+    else if (probe_title("probe.prev.log", pt) && !strcmp(pt, cusa)) bundle_file(r, "probe.prev.log", 96u << 10);
+    else if (!has_probe) bprintf(r, "\n--- probe.log: missing ---\n");
+    else bprintf(r, "\n--- probe.log is from another title, left out ---\n");
     snprintf(f, sizeof(f), "trace-%s.txt", cusa);  bundle_file(r, f, 64u << 10);
     snprintf(f, sizeof(f), "boot-%s.txt", cusa);   bundle_file(r, f, 32u << 10);
     snprintf(f, sizeof(f), "config-%s.ini", cusa); bundle_file(r, f, 8u << 10);
@@ -2916,28 +2941,28 @@ static void do_report(App *a)
         char p[96]; size_t n = 0; snprintf(p, sizeof(p), PLUG "%s", k_files[i]);
         unsigned char *d = read_all(p, &n); bprintf(&r, "%s %s %zu bytes\n", p, d ? "present" : "MISSING", n); free(d);
     }
-    bfile_ex(&r, "plugins.ini", INI, 64u << 10, 1);
-    bfile_ex(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10, 1);
-    bfile_ex(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10, 1);
-    bfile_ex(&r, "engine choice per game", ENGFILE, 8u << 10, 1);
-    bfile_ex(&r, "buffer choice per game", BUFFILE, 8u << 10, 1);
+    bfile(&r, "plugins.ini", INI, 64u << 10);
+    bfile(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10);
+    bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
+    bfile(&r, "engine choice per game", ENGFILE, 8u << 10);
+    bfile(&r, "buffer choice per game", BUFFILE, 8u << 10);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
-        if (file_exists(p)) bfile_ex(&r, "game settings", p, 8u << 10, 1);
+        if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
         snprintf(p, sizeof(p), CFGDIR "/adapt-%s.ini", a->games[i].id);
-        if (file_exists(p)) bfile_ex(&r, "auto-adapted settings", p, 8u << 10, 1);
+        if (file_exists(p)) bfile(&r, "auto-adapted settings", p, 8u << 10);
         snprintf(p, sizeof(p), CFGDIR "/crash-%s.txt", a->games[i].id);
-        if (file_exists(p)) bfile_ex(&r, "crash dump", p, 32u << 10, 1);
+        if (file_exists(p)) bfile(&r, "crash dump", p, 32u << 10);
     }
     for (int k = 0; k < nt; k++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/trace-%s%s.txt", tf[k].id, tf[k].prev ? ".prev" : "");
-        if (file_exists(p)) bfile_ex(&r, tf[k].prev ? "flight recorder, game start before" : "flight recorder, last game start", p, 96u << 10, 1);
+        if (file_exists(p)) bfile(&r, tf[k].prev ? "flight recorder, game start before" : "flight recorder, last game start", p, 96u << 10);
         snprintf(p, sizeof(p), CFGDIR "/boot-%s%s.txt", tf[k].id, tf[k].prev ? ".prev" : "");
-        if (file_exists(p)) bfile_ex(&r, tf[k].prev ? "early start stages (classic), game start before" : "early start stages (classic), last game start", p, 48u << 10, 1);
+        if (file_exists(p)) bfile(&r, tf[k].prev ? "early start stages (classic), game start before" : "early start stages (classic), last game start", p, 48u << 10);
     }
-    bfile_ex(&r, "plugin log, last game start", CFGDIR "/probe.log", 1536u << 10, 1);
-    bfile_ex(&r, "plugin log, the start before", CFGDIR "/probe.prev.log", 1024u << 10, 1);
-    bfile_ex(&r, "app log", "/data/vcfg_launcher.log", 64u << 10, 1);
+    bfile(&r, "plugin log, last game start", CFGDIR "/probe.log", 1536u << 10);
+    bfile(&r, "plugin log, the start before", CFGDIR "/probe.prev.log", 1024u << 10);
+    bfile(&r, "app log", "/data/vcfg_launcher.log", 64u << 10);
     if (!a->debug_log) bprintf(&r, "\nNOTE: the debug log was off. Switch it on in the app (PLUGIN tab, triangle), reproduce, save again.\n");
 
     int rc = write_all("/data/vcfg_report.txt", r.b, r.n);
@@ -3469,7 +3494,14 @@ static int build_beta_zip_ver(const char *cfgdir, const char *cid, const char *f
             fn = head_sz + ml + tail_sz;
         }
         size_t cap_fn = fn > (16u << 20) ? (16u << 20) : fn;
-        zp_add(zp, names[i], fb, cap_fn);
+        if (is_text) {   // private lines left out and IPv4 addresses masked, as in the log bundle and the reports
+            Buf t = { (char *)malloc(cap_fn + 64), 0, cap_fn + 64 };
+            if (!t.b) { free(fb); continue; }
+            int left_out = bundle_filter_put(&t, fb, 0, cap_fn);
+            if (left_out) bprintf(&t, "(%d private line%s left out)\n", left_out, left_out == 1 ? "" : "s");
+            zp_add(zp, names[i], (const uint8_t *)t.b, t.n);
+            free(t.b);
+        } else zp_add(zp, names[i], fb, cap_fn);
         free(fb);
     }
     if (zp_finish(zp) != 0 || zp->bad || !zp->buf || !zp->len) { free(zp->buf); zp->buf = NULL; return -4; }
