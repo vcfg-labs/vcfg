@@ -269,6 +269,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     g_cfg = slim;
     g_fg_off = !slim.framegen;
 }
+static int forcefg_player_lock(void) { return g_cfg.fps_lock; }   /* FORCEFG: force_fg = 0 (test_forcefg covers 1) */
 
 static volatile int g_vov_state;
 static volatile int g_vov_req;

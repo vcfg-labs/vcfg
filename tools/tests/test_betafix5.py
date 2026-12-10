@@ -116,7 +116,7 @@ def static_checks() -> None:
     assert "g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;" in m and "g_cls_auto = g_auto_route;" in m
     tick = m[m.index("static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)"):]
     tick = tick[:tick.index("\n}\n")]
-    assert "int setup = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&" in tick,         "fg60 on the canvas only (classic has no window without FG)"
+    assert "int base = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&" in tick,         "fg60 on the canvas only (classic has no window without FG)"
     assert "fg60_probe" not in m and "g_cls_was60" not in m, "no probe (Round 2 decision)"
     assert "(g_cls_auto && g_late60_30_wins < LATE60_MIN_30_WINS)" in tick
     lad = m[m.index("static void ladder_finish_frame120(uint32_t handle)"):]
