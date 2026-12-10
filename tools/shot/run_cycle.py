@@ -43,6 +43,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "pipeline" / "l3"))   # gameplay.py
 import ps4ctl   # noqa: E402  (also puts the vcfg-lab stand dir on sys.path: $VCFG_STAND or ../vcfg-lab/stand)
 import gameplay   # noqa: E402
+import state as gstate   # noqa: E402
 
 def parse_shot_at(spec: str) -> list:
     """Parse '--shot-at SEC[,SEC...]' into a sorted list of unique non-negative floats."""
@@ -222,6 +223,30 @@ def shot_record(sdir: Path, rc: int, refused: str = "") -> dict:
     return rec
 
 
+STATE_WAIT = 60.0     # s the state gate waits for a state that is not `unknown` (DEVFPS lines come every 10 s)
+
+
+def state_gate(a, mark, kmark, probe_base, journal: dict, step) -> bool:
+    """Before the drive: classify the game (l3/state.py). menu / gameplay -> True (drive on). A dialog gets one Cross press
+    and one more look. crash / unknown -> False; journal["state"] = {state, reason, pressed} is what stand_queue acts on."""
+    def evidence():
+        st = ps4ctl.status()
+        got = ps4ctl.probe_new(probe_base, force=True)
+        return gstate.Evidence(a.title, klog=ps4ctl.klog_since(kmark),
+                               probe=ps4ctl.live_since(mark) + "\n" + (got or ""),
+                               running=st.get("title", "") if st else "", status_ok=bool(st))
+    end = time.time() + STATE_WAIT
+    while True:
+        s, why, pressed = gstate.settle(evidence, lambda: ps4ctl.tap_cross(a.title))
+        if s != gstate.UNKNOWN or pressed or time.time() >= end:
+            break
+        time.sleep(5.0)
+    journal["state"] = {"state": s, "reason": why, "pressed": pressed}
+    ok = s in (gstate.MENU, gstate.GAMEPLAY)
+    step("game state", ok, f"{s}: {why}")
+    return ok
+
+
 def drive_loop(a, out: Path, mark, journal: dict, step, t_launch: float, how: str, probe_base=None) -> None:
     """Wait for gameplay / giveup, take the shots, hold the run open until the deadline. Writes journal['drive']
     and <out>/shots.json; never fails the run for a game that did not reach gameplay (that is NO GAMEPLAY).
@@ -371,6 +396,7 @@ def main() -> int:
             if probe_base is None:
                 print("note: probe.log could not be read before the launch: only the live log is used for the dev and pad hook lines", flush=True)
         mark = ps4ctl.live_mark()
+        kmark = ps4ctl.klog_mark()
         rc, _ = ps4ctl.sys_launch(a.title, state=started)
         note = f"app id {started['app_id']:08x}" if started.get("app_id") else "no app id"
         if rc == 3:
@@ -396,6 +422,8 @@ def main() -> int:
                     journal["no_gameplay"] = "pad hook not installed"
                     step("pad hook line", True, f"no `{PADHOOK_LINE}`: NO GAMEPLAY, pad hook not installed; the game is closed without driving it")
                     no_pad = True
+                elif not state_gate(a, mark, kmark, probe_base, journal, step):
+                    failed = True        # crash / unknown: the drive is not started; stand_queue reads journal["state"]
                 elif route is not None:
                     upload_route(a.title, route)
                     sent = ps4ctl.remote("play", expect_title=a.title) == 0

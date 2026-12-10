@@ -314,6 +314,10 @@ assert (run_out / "shot_01_t15s" / "png" / f"shot-{T}-2-strip.png").exists()
 assert not any(n.startswith("shot-") for n in C.files)
 assert C.title == ""
 
+# the state gate (l3/state.py) has its own tests (l3/test_state.py); here the drive path is the subject
+GATE_CALLS = []
+run_cycle.state_gate = lambda a, mark, kmark, pb, journal, step: GATE_CALLS.append(a.title) or journal.update(state={"state": "menu"}) or True
+
 # 8. --drive auto: pad_hook flag, launcher_build check, dev + PADHOOK lines from live log or probe.log
 def drive_run(tag, probe_script, files=None, seconds=20):
     C.reset()

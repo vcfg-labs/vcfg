@@ -12,6 +12,7 @@
                                 capture K (1..8, default 3) consecutive live generated triples (A, G, B) + JSON,
                                 optionally waiting up to 20 s for governor tier > 0; downloads into DIR, verifies
                                 SHA-256 before removing console files, and converts to PNG + 3-up strip + heat map
+  ps4ctl.py tap                 press Cross once in the running game (dev build): `auto`, then `stop` at the first tap
   ps4ctl.py quit                the plugin closes the running game (to the home screen)
   ps4ctl.py route CUSAxxxxx     download the recorded route to E:/ngfg/telemetry/routes/
   ps4ctl.py sys probe           vctl through the console's BinLoader (9090): resolve the exported names; reads no
@@ -256,6 +257,28 @@ def live_since(mark: tuple) -> str:
     d = datetime.datetime.strptime(day, "%Y%m%d").date()
     while d <= datetime.date.today():            # a run over midnight continues in the next day's file
         p = _v("LIVE") / f"vcfg-{d.strftime('%Y%m%d')}.log"
+        if p.exists():
+            with open(p, "rb") as f:
+                f.seek(pos if d.strftime("%Y%m%d") == day else 0)
+                out.append(f.read().decode("utf-8", "replace"))
+        d += datetime.timedelta(days=1)
+    return "".join(out)
+
+
+def klog_mark() -> tuple:
+    """A position in today's klog file (every line of the console, klog_live.py writes it); klog_since() reads from it."""
+    day = time.strftime("%Y%m%d")
+    p = _v("LIVE") / f"klog-{day}.log"
+    return (day, p.stat().st_size if p.exists() else 0)
+
+
+def klog_since(mark: tuple) -> str:
+    import datetime
+    day, pos = mark
+    out = []
+    d = datetime.datetime.strptime(day, "%Y%m%d").date()
+    while d <= datetime.date.today():
+        p = _v("LIVE") / f"klog-{d.strftime('%Y%m%d')}.log"
         if p.exists():
             with open(p, "rb") as f:
                 f.seek(pos if d.strftime("%Y%m%d") == day else 0)
@@ -617,6 +640,14 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
     return 0 if ok else 1
 
 
+def tap_cross(expect_title: str = "") -> int:
+    """One Cross press in the running game: the autopilot taps Cross at its first step, then `stop` ends it. 0 = both
+    confirmed, 1 = refused / not confirmed. Needs a dev build with the pad hook (the same as `auto`)."""
+    if remote("auto", expect_title=expect_title) != 0:
+        return 1
+    return remote("stop", expect_title=expect_title)
+
+
 SHOT_DONE_RE = re.compile(
     r"REMOTE:\s+shot done req=([0-9a-zA-Z_-]+)\s+saved=(\d+)\s+first=(\d+)\s+last=(\d+)"
 )
@@ -845,6 +876,8 @@ def main() -> int:
             return sys_launch(a[2])[0]
         if a[:1] in (["rec"], ["stop"], ["play"], ["quit"], ["auto"]) and len(a) == 1:
             return remote(a[0])
+        if a == ["tap"]:
+            return tap_cross()
         if a[:1] == ["shot"]:
             parsed = _parse_shot_cli(a[1:])
             if parsed is None:
