@@ -171,12 +171,17 @@ def pack_raw(steps,checkpoint,buffers,full_last_head):
         return repack32_already(buffers,steps,raw),True
     return raw,False
 
-def repack32(buffers,steps,blob):
+def repack32(buffers,steps,blob,int8w=False):
     """Convolution weights become FP32 in the scalar-load order of emit.conv_plan.
 
     FP16 -> FP32 is exact, so the kernels multiply by the same values. Bias and
     beta stay FP16 in front. Steps that share a tensor (encode_0/encode_1) share
-    one copy."""
+    one copy.
+
+    int8w (--int8w): small-path convs (LDS-staged weights) store int8 per output
+    channel instead, symmetric, scale = FP16(amax / 127) kept as FP32, one scale per
+    (phase, co) group; emit.py decodes them during the LDS fill. Big-path convs
+    (s_buffer_load) stay FP32."""
     from emit import conv_plan,conv_weights32,conv_dims
     chunks=[]
     total=0
@@ -209,11 +214,24 @@ def repack32(buffers,steps,blob):
         kk=16 if step['deconv'] else 9
         plan=conv_plan(buffers,step)
         old=step.pop('weight')
-        key=(old,plan['M'],plan['phases'])
+        key=(old,plan['M'],plan['phases'])+((plan['small'],) if int8w else ())
         if key not in large:
             weight=blob[old:old+co*ci*kk].view('<f2').reshape(co,ci,kk)
-            large[key]=put(conv_weights32(weight,plan,step).astype('<f4'))*2
-        step['w32']=large[key]
+            w32=conv_weights32(weight,plan,step).astype('<f4')
+            if int8w and plan['small']:
+                assert plan['M']==1
+                w=w32.reshape(plan['phases'],co,-1)
+                scale=(np.abs(w).max(axis=(0,2))/127).astype('<f2').astype('<f4')
+                scale[scale==0]=1
+                q=np.clip(np.rint(w/scale[None,:,None]),-128,127).astype('i1').ravel()
+                large[key]=('w8',put(np.pad(q,(0,len(q)&1)).view('<u2'))*2,
+                            put(np.tile(scale,plan['phases']).astype('<f4'))*2)
+            else:
+                large[key]=('w32',put(w32)*2)
+        if large[key][0]=='w8':
+            step['w8'],step['w8s']=large[key][1:]
+        else:
+            step['w32']=large[key][1]
     return np.concatenate(chunks)
 
 def check_disjoint(buffers,steps):
@@ -545,12 +563,15 @@ def build(args):
     floor=EGOMO_FLOOR if lowbit else 0
     check_disjoint(buffers,steps)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
+    int8w=bool(getattr(args,'int8w',False))
     if packed:
         weights,already=pack_raw(steps,args.weights,buffers,full_last_head)
+        if already and int8w:
+            raise SystemExit('--int8w needs unpacked weights (FP16 source), not an already repacked blob')
         if not already:
-            weights=repack32(buffers,steps,weights)
+            weights=repack32(buffers,steps,weights,int8w)
     else:
-        weights=repack32(buffers,steps,pack_torch(buffers,steps,loaded,full_last_head))
+        weights=repack32(buffers,steps,pack_torch(buffers,steps,loaded,full_last_head),int8w)
     if args.pack_only:
         args.out.parent.mkdir(parents=True,exist_ok=True)
         weights.tofile(args.out)
@@ -741,6 +762,7 @@ def build(args):
           f'#define CV_STEADY_ANCHOR {int(args.stationary)}u',
           f'#define CV_EDGE_HISTORY {int(args.edge_history)}u',
           f'#define CV_LOWBIT {int(lowbit)}u',
+          f'#define CV_INT8W {int(int8w)}u',
           f'#define CV_GUIDE_OFFSET {buffers["edge_guide4"].offset if args.edge_history else 0}u',
           f'#define CV_HISTORY_OFFSET {history}u',f'#define CV_CODE_OFFSET {code}u',f'#define CV_POOL_BYTES {pool}u',
           f'#define CV_WEIGHT_OFFSET {work}u',f'#define CV_WEIGHT_BYTES {weights.nbytes}u',
@@ -963,4 +985,5 @@ if __name__=='__main__':
     p.add_argument('--pcfeat-wg4',action='store_true',help='pc_feat: 4-wave workgroup (256 thr = 64 cells) for 64/64-lane l0')
     p.add_argument('--pcfeat-ab',action='store_true',help='emit canvas_pcfeat_ab.h with runtime-selectable pc_feat variants in free code tail')
     p.add_argument('--lowbit',action='store_true',help='UNORM8 masks / a4 / b4, FP16 flow fields and RIFE state (graph.LOWBIT)')
+    p.add_argument('--int8w',action='store_true',help='int8 per-output-channel weights for small-path convs (LDS fill decode)')
     build(p.parse_args())

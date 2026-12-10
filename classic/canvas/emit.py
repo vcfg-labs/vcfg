@@ -491,7 +491,7 @@ def convolution(k,s):
     wstride=taps_n*M*4
     groups=plan['co']//M
     group_index=k.op('add',k.op('mul',phase,groups),'%gy') if plan['phases']>1 else '%gy'
-    wbase=k.op('add',k.op('mul',group_index,ci*wstride),s['w32'])
+    wbase=k.op('add',k.op('mul',group_index,ci*wstride),s['w32']) if 'w32' in s else None
     def expand(bits):
         return k.cast('fpext',k.cast('bitcast',bits,'i16','half'),'half','float')
     def fmad(p,wv,a):
@@ -522,9 +522,17 @@ def convolution(k,s):
         # The channel's weights to LDS, every lane a share (clamped duplicates
         # write the same value to the same slot).
         nw=ci*taps_n
+        if 'w8' in s:
+            # build.py --int8w: int8 weights [phase][co][ci][tap] and one FP32 scale per (phase, co), decoded here
+            scale=k.v(f'call float @llvm.amdgcn.s.buffer.load.f32(<4 x i32> {wd},i32 {k.op("add",k.op("shl",group_index,2),s["w8s"])},i32 0)')
+            wbase8=k.op('add',k.op('mul',group_index,nw),s['w8'])
         for j in range((nw+63)//64):
             i=k.v(f'call i32 @llvm.smin.i32(i32 {k.op("add","%tid",64*j) if j else "%tid"},i32 {nw-1})')
-            v=k.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {wd},i32 {k.op("shl",i,2)},i32 {wbase},i32 0)')
+            if 'w8' in s:
+                q=k.v(f'call i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> {wd},i32 {i},i32 {wbase8},i32 0)')
+                v=k.fm(k.cast('sitofp',k.cast('sext',q,'i8','i32'),'i32','float'),scale)
+            else:
+                v=k.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {wd},i32 {k.op("shl",i,2)},i32 {wbase},i32 0)')
             k.lds_store(i,v)
         k.barrier()
         steps=(ci+K-1)//K
