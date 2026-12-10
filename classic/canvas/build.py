@@ -281,7 +281,7 @@ GMV_USES={'depth_near':('zidx',),'gmv_clear':('gmv_key',),'gmv_splat':('gmv_key'
           'gmv_resolve':('gmv_key','gmv_vec','gmv_mask','gmv_stats','corrected_flow','edge_guide4','a4','b4','reset_flag'),
           'gmv_post':('zero_weight',),'gmv_gather':GMV.GATHER_INPUTS+('gmv_mask','a4','b4')}
 
-def place_pc(buffers,steps,work,gmv):
+def place_pc(buffers,steps,work,gmv,floor=0):
     """pcnet buffers in work-region bytes (first fit, persistent first, then largest first). A within-frame buffer may
     share bytes with a buffer whose live span in the net order does not meet its own; persistent ones (graph buffers
     live across frames, gmv_stats read by the CPU after the frame, vprev) are never shared, and vprev also avoids every
@@ -325,6 +325,8 @@ def place_pc(buffers,steps,work,gmv):
         busy.sort()
         starts=[0]+[(hi+255)&~255 for _,hi in busy]
         for at in sorted(set(starts)):
+            if keep and at<floor:      # lowbit: persistent ones above the egomo scratch (EGOMO_FLOOR)
+                continue
             if at+b>work or any(lo<at+b and at<hi for lo,hi in busy):
                 continue
             out[name]=(at,b,(lo_,hi_))
@@ -377,7 +379,7 @@ def place_pcl(buffers,steps,gmv,pcb):
                 assert oa+ba<=oc or oc+bc<=oa,('pcl overlap',a,c)
     return out,scratch
 
-def place_gmv(buffers,steps,work):
+def place_gmv(buffers,steps,work,floor=0):
     """gmv buffers in work-region bytes no buffer of an mv-mode pass (or a persistent one) uses"""
     order=mv_order(steps)
     live=set()
@@ -394,7 +396,7 @@ def place_gmv(buffers,steps,work):
     used=[(n,buffers[n].offset,buffers[n].offset+buffers[n].size) for n in live if buffers[n].offset<work]
     out={}
     for n,b in sorted(GMV_SIZES,key=lambda v:-v[1]):      # first fit, largest first
-        at=0
+        at=floor
         for lo,hi in sorted((lo,hi) for m,lo,hi in used if (n,m) not in share):
             if at+b<=lo:
                 break
@@ -408,6 +410,103 @@ def place_gmv(buffers,steps,work):
         for g,(go,gb) in out.items():
             assert e<=go or go+gb<=o or (g,n) in share,(n,g)
     return out
+
+# canvas_live.h egomo: its pyramids and raw vectors use pool bytes [0, 0xC8000) before box8 in the same frame (garlic
+# scratch); nothing that lives across frames may sit there, nor HUD / A4 / gmv_vec (its _Static_assert)
+EGOMO_FLOOR=0xC8000
+LOWBIT_PRIVATE=(C2.C2_VBUF_SPEC,C2.C2_PC_BUF,(*TR.TR_VBUF_SPEC,TR.TR_LOWBIT_BASE_Q))     # place_private's input
+
+def allocate_lowbit(buffers,steps):
+    """lowbit layout: graph.allocate's first fit with the persistent buffers first (they pin the low end, the
+    within-frame ones pack around them), those and protect4 / a4 at or above EGOMO_FLOOR"""
+    base=base_count(steps)
+    persist=lambda v:v.first==0 and v.last>=base
+    placed=[]
+    for b in sorted(buffers.values(),key=lambda v:(not persist(v),-v.size,v.first)):
+        offset=EGOMO_FLOOR if persist(b) or b.name in ('protect4','a4') else 0
+        for v in sorted((v for v in placed if b.first<=v.last and v.first<=b.last),key=lambda v:v.offset):
+            if v.offset+v.size<=offset:
+                continue
+            if offset+b.size<=v.offset:
+                break
+            offset=max(offset,(v.offset+v.size+255)&~255)
+        b.offset=offset
+        placed.append(b)
+    return (max(v.offset+v.size for v in placed)+65535)&~65535
+
+def place_private(buffers,steps,work,gmv,pcb):
+    """lowbit: offsets of the C2 / tiers private V#s (C2_VBUF_SPEC, C2_PC_BUF, TR_VBUF_SPEC + base_q), hand-placed in
+    the default layout. Greedy first fit (persistent first, then largest first) over the offsets where a placed region
+    starts or ends, each accepted by C2.check_c2_layout / TR.check_tiers_layout; an unplaced entry waits at `work`
+    with 0 bytes. Sets the module specs (same names and order, so every descriptor index is unchanged); False if one
+    does not fit."""
+    fake=dict(buffers)
+    fake['depth_a']=Buffer('depth_a',(1,270,480),2,0,len(steps),1<<30)       # qfp_by keeps the depth tail
+    sizes={}
+    specs={key:[(n,o,sz,k) if o=='depth_a' else (n,work,0,k) for n,o,sz,k in src] for key,src in zip(('c2v','c2p','tr'),LOWBIT_PRIVATE)}
+    for key,src in zip(('c2v','c2p','tr'),LOWBIT_PRIVATE):
+        for j,(n,o,sz,k) in enumerate(src):
+            if o!='depth_a':
+                sizes[(key,j)]=(sz,k)
+    def install():
+        C2.C2_VBUF_SPEC,C2.C2_PC_BUF,TR.TR_VBUF_SPEC=tuple(specs['c2v']),tuple(specs['c2p']),tuple(specs['tr'])
+    def ok(key):
+        install()
+        try:
+            if key=='tr':
+                TR.check_tiers_layout(buffers,steps,work,gmv,pcb)
+            else:
+                C2.check_c2_layout(fake,steps,work,1<<31)
+            return True
+        except AssertionError:
+            return False
+    regions=[(b.offset,b.size) for b in buffers.values() if b.offset<work]+list(gmv.values())+list(pcb.values())
+    order=sorted(sizes,key=lambda kj:(not sizes[kj][1],-sizes[kj][0]))
+    budget=[400000]
+    deepest=[-1,None]
+    def solve(d):
+        """depth-first over the candidate offsets (first fit order), as place_pc"""
+        if d==len(order):
+            return True
+        key,j=order[d]
+        sz,keep=sizes[(key,j)]
+        n=specs[key][j][0]
+        if key=='c2p' and n=='zidx':
+            specs[key][j]=(n,pcb['zidx'][0],sz,keep)       # the same V# slot as PC_BUFFERS zidx
+            return solve(d+1)
+        placed=[(o,s) for spec in specs.values() for _,o,s,_ in spec if o!='depth_a' and s]
+        for at in sorted({0,EGOMO_FLOOR}|{o for o,_ in regions+placed}|{(o+s+255)&~255 for o,s in regions+placed}):
+            if at+sz>work or (keep and at<EGOMO_FLOOR) or budget[0]<=0:
+                continue
+            budget[0]-=1
+            specs[key][j]=(n,at,sz,keep)
+            if ok(key) and solve(d+1):
+                return True
+        specs[key][j]=(n,work,0,keep)
+        if d>deepest[0]:
+            deepest[:]=[d,(n,sz,work)]
+        return False
+    ok_all=solve(0)
+    place_private.failed=None if ok_all else deepest[1]     # the deepest entry the search could not place
+    if not ok_all:
+        install()
+        return False
+    install()
+    return ok('c2v') and ok('tr')
+
+def lowbit_layout(buffers,steps,work):
+    """lowbit: the graph layout grown by 64 KB until gmv, pcnet, zidx, pc-lite and the private V#s fit"""
+    while True:
+        try:
+            gmv=place_gmv(buffers,steps,work,EGOMO_FLOOR)
+            pcb=place_pc(buffers,steps,work,gmv,EGOMO_FLOOR)
+            gend=max(v.offset+v.size for v in buffers.values() if v.offset<work)
+            if pcb['zidx'][0]>=gend and pcb['zidx'][0]+pcb['zidx'][1]<=work and place_pcl(buffers,steps,gmv,pcb)[1]<=work:
+                if place_private(buffers,steps,work,gmv,pcb):
+                    return work
+        except AssertionError:
+            pass
+        work+=65536
 
 def build(args):
     PC.PCFEAT_OPTS.update(
@@ -438,8 +537,12 @@ def build(args):
         raise ValueError('--mv-fg requires --depth-fg')
     if args.pcnet and not args.mv_fg:
         raise ValueError('--pcnet requires --mv-fg')
-    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history,depth,args.mv_fg,args.pcnet)
-    work=allocate(buffers)
+    lowbit=bool(getattr(args,'lowbit',False))
+    if lowbit and not args.pcnet:
+        raise SystemExit('--lowbit needs --pcnet')
+    buffers,steps=make_graph(widths,residuals,args.stationary,args.edge_history,depth,args.mv_fg,args.pcnet,lowbit=lowbit)
+    work=lowbit_layout(buffers,steps,allocate_lowbit(buffers,steps)) if lowbit else allocate(buffers)
+    floor=EGOMO_FLOOR if lowbit else 0
     check_disjoint(buffers,steps)
     full_last_head=tuple(widths)==(192,128,96,64,24) and tuple(residuals)==(8,8,8,8,8)
     if packed:
@@ -486,7 +589,7 @@ def build(args):
             if s['kind']=='gmv_splat':
                 # F1q (depth.f1q_sample): the nearest depth sample from the game depth T# (gflags2.y, zflags.x)
                 s.update(f1q=True,zflags=zflags,ztex=ztex)
-        gmv=place_gmv(buffers,steps,work)
+        gmv=place_gmv(buffers,steps,work,floor)
     pcb=None
     if args.pcnet:
         # after gflags2: flags 16 B, the 3 logit T#s at +32, V#s of PC_BUFFERS at +128, V# of pc_wb after them,
@@ -511,7 +614,7 @@ def build(args):
                 # depth.f1q_sample)
                 s['zidx']=ptable+128+16*[n for n,_,_ in PC.PC_BUFFERS].index('zidx')
                 s.setdefault('gtable',gtable)
-        pcb=place_pc(buffers,steps,work,gmv)
+        pcb=place_pc(buffers,steps,work,gmv,floor)
         # depth_near writes zidx in every mv frame, the shadow too (base order, net buffers live): only past every graph buffer
         gend=max(v.offset+v.size for k_,v in buffers.items() if v.offset<work)
         assert pcb['zidx'][0]>=gend and pcb['zidx'][0]+pcb['zidx'][1]<=work,('zidx inside the graph buffers',pcb['zidx'],gend)
@@ -637,6 +740,7 @@ def build(args):
           f'#define CV_BUFFER_BASE {BUFFER_BASE}u',
           f'#define CV_STEADY_ANCHOR {int(args.stationary)}u',
           f'#define CV_EDGE_HISTORY {int(args.edge_history)}u',
+          f'#define CV_LOWBIT {int(lowbit)}u',
           f'#define CV_GUIDE_OFFSET {buffers["edge_guide4"].offset if args.edge_history else 0}u',
           f'#define CV_HISTORY_OFFSET {history}u',f'#define CV_CODE_OFFSET {code}u',f'#define CV_POOL_BYTES {pool}u',
           f'#define CV_WEIGHT_OFFSET {work}u',f'#define CV_WEIGHT_BYTES {weights.nbytes}u',
@@ -858,4 +962,5 @@ if __name__=='__main__':
     p.add_argument('--pcfeat-batch',action='store_true',help='pc_feat: batch stream() colour texture fetches')
     p.add_argument('--pcfeat-wg4',action='store_true',help='pc_feat: 4-wave workgroup (256 thr = 64 cells) for 64/64-lane l0')
     p.add_argument('--pcfeat-ab',action='store_true',help='emit canvas_pcfeat_ab.h with runtime-selectable pc_feat variants in free code tail')
+    p.add_argument('--lowbit',action='store_true',help='UNORM8 masks / a4 / b4, FP16 flow fields and RIFE state (graph.LOWBIT)')
     build(p.parse_args())
