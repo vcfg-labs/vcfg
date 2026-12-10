@@ -729,10 +729,23 @@ static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)
     g_scan_lin_lo = 0; g_scan_lin_hi = 0;   // the linear scanout range (fg8_table.h) goes with the buffers
 }
 #define VCFG_HAS_RESET_MBUF_ON_EARLY_RELEASE 1
+// release_early_mem, before g_pre_mem is freed: a linear scanout range (fg8_table.h) inside the reserve goes with it,
+// whatever g_mbuf_state is (a relocation failure leaves it at -1 with the buffers still in the reserve)
+static inline void __attribute__((unused)) scan_lin_forget_pre_mem(void)
+{
+    if (g_pre_mem && g_scan_lin_lo < (uint64_t)(uintptr_t)g_pre_mem + g_pre_size &&
+        g_scan_lin_hi > (uint64_t)(uintptr_t)g_pre_mem) {
+        g_scan_lin_lo = 0; g_scan_lin_hi = 0;
+    }
+}
+#define VCFG_HAS_SCAN_LIN_FORGET_PRE_MEM 1
 
 #define FLEX_GPU_MAX 8
 #ifndef VCFG_HAS_RESET_MBUF_ON_EARLY_RELEASE
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void) {}
+#endif
+#ifndef VCFG_HAS_SCAN_LIN_FORGET_PRE_MEM
+static inline void __attribute__((unused)) scan_lin_forget_pre_mem(void) {}
 #endif
 #define g_work_phys  g_pre_work_phys
 #define g_extra_phys g_pre_mem_phys
@@ -1031,6 +1044,7 @@ static void release_early_mem(void)
               (unsigned long long)g_cv_np_scan);
     g_np_mem = 0;
 #endif
+    scan_lin_forget_pre_mem();
     free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "display");
     if (!g_pre_mem && g_ss_held) {
         g_ss_held = 0;
@@ -3792,8 +3806,8 @@ static void safe_refuse(const char *why)
 // buffer we write with the game's tiled T# on a Neo. 0 = not one (base PS4, or a linear surface): the align64 size stands.
 // Since then the late scanout group on a Neo is linear (scan_lin below, 0x800000 at 1080p: the 8 MB reserves fit). The
 // floor stays (safe_surface_stride) for what is still tiled: the RegisterBuffers-time mbufs (ours share the game's
-// group, one attribute set), the 2-buffer history g_pbuf (alloc_pbuf_history), the onegroup copy size, and the late
-// group when scan_lin is off (the /data/bb_probe/scan_tiled switch, canvas_720, a mode other than 8).
+// group, one attribute set), the 2-buffer history g_pbuf (alloc_pbuf_history; safe_try_activate passes it the floor, not
+// the linear one), the onegroup copy size, and the late group when scan_lin is off (the /data/bb_probe/scan_tiled switch, canvas_720, a mode other than 8).
 static size_t neo_tiled_scan_bytes(void)
 {
     if (!g_t_is_neo || tile_idx_now() == 8u || g_pitch < 640 || g_bh < 360) return 0;
@@ -4562,6 +4576,7 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
     if (r1 < 0) {
         g_mbuf_state = -1;
         g_ext_attr_slot = -1;
+        g_scan_lin_lo = 0; g_scan_lin_hi = 0;   // ours are no longer registered: no linear range
         if (g_nbuf > game_hi) g_nbuf = game_hi;
         return 0;
     }
@@ -5090,7 +5105,7 @@ static void safe_try_activate(uint32_t handle)
         }
         m = (uint8_t *)g_pre_mem;
     }
-    if (!m && g_pre_mem && g_pre_size < one) {
+    if (!m && g_t_is_neo && g_pre_mem && g_pre_size < one) {   // Neo only: base PS4 keeps its reserve as before
         // a reserve smaller than one scanout (a Neo path that stays tiled: 0xa00000 against an 8 MB reserve) cannot hold
         // it: given back to the game here instead of staying pinned beside the fresh allocation below
         lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
@@ -5296,7 +5311,8 @@ static void safe_try_activate(uint32_t handle)
     g_pcopy_k = nm >= 6 ? 3 : (nm >= 4 ? 2 : 1);
     g_nmid = g_pcopy_avail ? g_pcopy_k : (nm < 3 ? nm : 3);
     g_mbuf_state = 1;
-    on_register_buffers_2buf(g_ngame, one);
+    // the 2-buffer history g_pbuf is not in the linear range: written tiled (fill_pcopy8_table), it keeps the Neo floor
+    on_register_buffers_2buf(g_ngame, g_scan_lin ? safe_surface_stride() : one);
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), (int32_t)handle, 0);
     g_safe_active = 1;
     if (g_canvas_mode && g_ss_memo_boot)
@@ -9729,6 +9745,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             }
         }
         g_mbuf_state = -1;
+        g_scan_lin_lo = 0; g_scan_lin_hi = 0;   // ours are no longer registered: no linear range
         return r0;
     }
     if (g_bench_enabled) {
@@ -9829,7 +9846,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             }
             if (g_t_is_neo && one)
                 lg("SCANOUT: neo linear=0 one=0x%zx path=regbuf (ours share the game's group: tiled)\n", one);
-            if (one && g_pre_mem && g_pre_size < one) {
+            if (g_t_is_neo && one && g_pre_mem && g_pre_size < one) {   // Neo only: base PS4 keeps its reserve as before
                 // a reserve smaller than one scanout (Neo tiled: 0xa00000 against an 8 MB reserve) cannot hold it: given
                 // back to the game instead of staying pinned beside the allocation below
                 lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);

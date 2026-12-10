@@ -109,7 +109,8 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertIn("alloc_pbuf_history(safe_surface_stride())", self.main)
         act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
                         self.main.index("\nstatic uint64_t g_pace_next = 0;")]
-        self.assertNotIn("safe_surface_stride()", act)
+        # the only floor in the late activation: the history g_pbuf, written tiled outside the linear range
+        self.assertEqual(act.count("safe_surface_stride()"), 1)
         self.assertEqual(act.count("scan_surface_stride()"), 10)
         self.assertIn("size_t surf1 = scan_surface_stride();", self.block("static void prodiag_log_frame120(uint32_t handle)"))
 
@@ -141,16 +142,60 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertIn("g_scan_lin_lo = 0; g_scan_lin_hi = 0;", self.block("static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)"))
         self.assertEqual(self.main.count("scan_lin_attr(&g_ext_attr);"), 2)
 
+    def test_history_keeps_tiled_floor(self) -> None:
+        # g_pbuf is not in [g_scan_lin_lo, g_scan_lin_hi): fill_pcopy8_table writes it tiled, so on a Neo its size is
+        # the tiled floor (0x900000 at 1080p), never the linear 0x800000 of the late group
+        act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
+                        self.main.index("\nstatic uint64_t g_pace_next = 0;")]
+        call = "on_register_buffers_2buf(g_ngame, g_scan_lin ? safe_surface_stride() : one);"
+        self.assertEqual(act.count(call), 1)
+        self.assertEqual(act.count("on_register_buffers_2buf("), 1)
+        self.assertGreater(act.index(call), act.index("g_scan_lin_hi = g_scan_lin_lo + (uint64_t)nm * (uint64_t)one;"))
+        self.assertGreater(surface_stride(True, 10, 1920, 1080, 0x1100000),
+                           surface_stride(True, 10, 1920, 1080, 0x1100000, neo_floor=False))
+        # every other caller passes a size that already holds the floor (RegisterBuffers path: neo_one) or none
+        for c in self.main.split("on_register_buffers_2buf(")[1:]:
+            arg = c[:c.index(")")]
+            self.assertIn(arg, ("int count, size_t surf_sz", "g_ngame, one", "0, 0", "g_ngame, g_scan_lin ? safe_surface_stride("),
+                          arg)
+        hist = self.block("static void on_register_buffers_2buf(int count, size_t surf_sz)\n{")
+        self.assertIn("alloc_pbuf_history(surf_sz)", hist)
+
+    def test_linear_range_cleared(self) -> None:
+        clear = "g_scan_lin_lo = 0; g_scan_lin_hi = 0;"
+        # release_early_mem: cleared before the reserve is freed when the range lies in it, whatever g_mbuf_state is
+        fg = self.block("static inline void __attribute__((unused)) scan_lin_forget_pre_mem(void)\n{")
+        self.assertIn("if (g_pre_mem && g_scan_lin_lo < (uint64_t)(uintptr_t)g_pre_mem + g_pre_size &&", fg)
+        self.assertIn("g_scan_lin_hi > (uint64_t)(uintptr_t)g_pre_mem) {", fg)
+        self.assertIn(clear, fg)
+        self.assertNotIn("g_mbuf_state", fg)
+        self.assertIn("#ifndef VCFG_HAS_SCAN_LIN_FORGET_PRE_MEM\n"
+                      "static inline void __attribute__((unused)) scan_lin_forget_pre_mem(void) {}\n#endif", self.main)
+        rel = self.block("static void release_early_mem(void)\n{")
+        call = rel.index("scan_lin_forget_pre_mem();")
+        self.assertLess(call, rel.index('free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "display");'))
+        self.assertLess(call, rel.index("if (g_mbuf_state == 1) reset_mbuf_on_early_release();"))
+        # the overlapped_our_mbase relocation failure (g_mbuf_state 1 -> -1)
+        ov = self.main.index("if (overlapped_our_mbase && g_ext_nm >= 1) {")
+        fail = self.main.index("        g_mbuf_state = -1;\n", self.main.index("RegisterBuffers auto-relocated our", ov))
+        self.assertTrue(self.main.startswith("        g_mbuf_state = -1;\n        " + clear, fail))
+        # the onegroup re-registration failure
+        og2 = self.block("static int og2_game_reregistered(")
+        self.assertIn("g_mbuf_state = -1;\n        g_ext_attr_slot = -1;\n        " + clear, og2)
+
     def test_release_fallback(self) -> None:
         act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
                         self.main.index("\nstatic uint64_t g_pace_next = 0;")]
-        fb = act.index("if (!m && g_pre_mem && g_pre_size < one) {")
+        fb = act.index("if (!m && g_t_is_neo && g_pre_mem && g_pre_size < one) {")
         self.assertGreater(fb, act.index("if (!m && g_pre_mem && g_pre_size >= one)"))
         self.assertLess(fb, act.index("for (int n = want; !m && n >= 1;"))
         self.assertLess(fb, act.index("release_early_mem();", fb))
         # RegisterBuffers mbufs path (tiled, shares the game's group): logged and the same release
         rb = self.main.index('path=regbuf')
-        rel = self.main.index("if (one && g_pre_mem && g_pre_size < one) {", rb)
+        rel = self.main.index("if (g_t_is_neo && one && g_pre_mem && g_pre_size < one) {", rb)
+        # base PS4 keeps its reserve: no ungated release on g_pre_size < one anywhere
+        self.assertNotIn("if (!m && g_pre_mem && g_pre_size < one)", self.main)
+        self.assertNotIn("if (one && g_pre_mem && g_pre_size < one)", self.main)
         self.assertLess(rel, self.main.index("if (one && g_pre_mem) {", rel))
         self.assertLess(self.main.index("release_early_mem();", rel), self.main.index("if (one && g_pre_mem) {", rel))
 
