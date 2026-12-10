@@ -3782,6 +3782,27 @@ static void safe_refuse(const char *why)
         STAGE("safe mode: state saved -> the next start takes its memory early (a start that does not reach frame %d is then given up)", INJECT_AFTER_FLIPS);
     }
 }
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// scanpad (dev builds only): every PS4 Pro 1080p canvas start so far ended in a TC write fault at our scanout + 0x800000
+// or + 0x833000, just past the align64-sized buffer. On Neo the T# carries alt_tile_mode (fg8_table.h), whose macro tiles
+// may span more than align64(height) rows. /data/bb_probe/scanpad sizes our scanout to a padded Neo footprint
+// (align256(pitch) * align128(height) * 4) so one console run can prove or rule out the overrun. Read once.
+static int scanpad_on(void)
+{
+    static int s = -1;
+    if (s < 0) {
+        FILE *f = fopen("/data/bb_probe/scanpad", "r");
+        s = f ? 1 : 0;
+        if (f) fclose(f);
+    }
+    return s;
+}
+static size_t scanpad_neo_bytes(void)
+{
+    size_t raw = (size_t)((g_pitch + 255u) & ~255u) * (size_t)((g_bh + 127u) & ~127u) * 4u;
+    return (raw + 0x7FFFFu) & ~(size_t)0x7FFFFu;
+}
+#endif
 // Surface size of one game display buffer: the VA gap between the game's buffers if it matches a single surface,
 // clamped to pitch * aligned_height * 4 so interleaved depth/GBuffer allocations (e.g. CUSA14209 / CUSA36375 16 MB gap,
 // CUSA32836 31.7 MB gap) never over-size our scanout buffers.
@@ -3799,6 +3820,12 @@ static size_t safe_surface_stride(void)
         int clamp_interleaved = (!one || one > surf_sz + 0x100000u || (g_pre_mem && g_pre_size >= surf_sz && g_pre_size < one));
         if (surf_sz >= 0x100000 && clamp_interleaved) one = surf_sz;
     }
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+    if (one && g_t_is_neo && tile_idx_now() != 8u && g_pitch >= 640 && g_bh >= 360 && scanpad_on()) {
+        size_t pad = scanpad_neo_bytes();
+        if (pad > one) one = pad;
+    }
+#endif
     return (one < 0x100000 || one > 0x4000000 || (one & 0x7FFF)) ? 0 : one;
 }
 
@@ -4180,8 +4207,62 @@ static void canvas_np_report(size_t one, int nm)
 
 static void *g_ext_va[8];
 static int g_ext_nm = 0;
+static size_t g_ext_one = 0;   // bytes of each of our scanout buffers (safe_try_activate's one)
 static int g_ext_attr_slot = -1;
 static VoAttr g_ext_attr;
+
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// cvmap (dev builds only): the PS4 Pro canvas fault hunt. On the first CVMAP_FRAMES canvas frames, log every buffer the
+// canvas passes write (our scanout "mid", the control page, the pool groups, the history, the work block) and the
+// game's flip buffer, with VirtualQuery of the scanout's mapping and of the bytes just past it. A GPU fault VA from the
+// klog then maps to one of these ranges. Bounded: nothing after CVMAP_FRAMES frames.
+#define CVMAP_FRAMES 8u
+static uint32_t g_cvmap_n;
+static void cvmap_vq(const char *what, uint64_t a, uint64_t len)
+{
+    OrbisKernelVirtualQueryInfo vq;
+    memset(&vq, 0, sizeof(vq));
+    int rc = a ? sceKernelVirtualQuery((const void *)(uintptr_t)a, 0, &vq, sizeof(vq)) : -1;
+    uint64_t lo = rc == 0 ? (uint64_t)(uintptr_t)vq.unk01 : 0, hi = rc == 0 ? (uint64_t)(uintptr_t)vq.unk02 : 0;
+    lg("CVMAP   %-10s va=0x%llx len=0x%llx vq=%d map=[0x%llx,0x%llx) prot=0x%x%s\n", what, (unsigned long long)a,
+       (unsigned long long)len, rc, (unsigned long long)lo, (unsigned long long)hi, rc == 0 ? (unsigned)vq.unk04 : 0u,
+       rc == 0 && len && hi < a + len ? " MAP-ENDS-INSIDE" : "");
+}
+static void cvmap_note(uint32_t path, uint32_t game_idx, uint32_t mid, uint32_t tidx, uint32_t slot, uint32_t n)
+{
+    if (g_cvmap_n >= CVMAP_FRAMES) return;
+    if (g_cvmap_n++ == 0) {
+        size_t a64 = (size_t)g_pitch * (size_t)((g_bh + 63u) & ~63u) * 4u;
+        size_t neo = (size_t)((g_pitch + 255u) & ~255u) * (size_t)((g_bh + 127u) & ~127u) * 4u;
+        uint64_t m = g_buf[mid];
+        lg("CVMAP start: neo=%d t_neo=%d tidx=%u alt_tile=%d %ux%u pitch=%u one=0x%zx align64=0x%zx neo_pad=0x%zx "
+           "scanpad=%d mbase=%d ngame=%d ext_nm=%d lite=%d np=0x%x\n", g_is_neo, g_t_is_neo, tidx,
+           (g_t_is_neo && tidx != 8u) ? 1 : 0, g_bw, g_bh, g_pitch, g_ext_one, a64, neo, scanpad_on(), g_mbase, g_ngame,
+           g_ext_nm, (int)g_cv_lite, (unsigned)g_cv_np);
+        for (int i = 0; i < g_ngame && i < 16; i++) lg("CVMAP   game[%d] 0x%llx\n", i, (unsigned long long)g_buf[i]);
+        for (int i = 0; i < g_ext_nm; i++) {
+            char w[16];
+            snprintf(w, sizeof(w), "ext[%d]", i);
+            cvmap_vq(w, (uint64_t)(uintptr_t)g_ext_va[i], g_ext_one);
+        }
+        cvmap_vq("mid", m, g_ext_one);
+        cvmap_vq("mid+one", m + g_ext_one, 0);       // the first byte past our scanout: unmapped = an overrun faults
+        cvmap_vq("mid+0x833k", m + 0x833000u, 0);    // the CUSA04865 fault offset (runs B / forcefg60)
+        cvmap_vq("ctl", (uint64_t)(uintptr_t)cv_ctl, CV_CTL_BYTES);
+        static const char *const grp[5] = { "pool.scr", "pool.wgt", "pool.hist", "pool.code", "pool.depth" };
+        for (int g = 0; g < 5; g++) cvmap_vq(grp[g], cv_addr(cv_np_start[g]), cv_np_start[g + 1] - cv_np_start[g]);
+        cvmap_vq("cv_hist", (uint64_t)(uintptr_t)g_cv_hist, g_cv_hist_sz);
+        cvmap_vq("work", (uint64_t)(uintptr_t)g_work, 0);
+        cvmap_vq("pre_gpu", (uint64_t)(uintptr_t)g_pre_gpu, g_gpu_sz);
+        lg("CVMAP   label=0x%llx\n", (unsigned long long)(uintptr_t)cv_label);
+    }
+    lg("CVMAP #%u path%u flip=%u game B[%u]=0x%llx mid[%u]=0x%llx slot=%u ctl_slot=0x%llx dwords=%u\n", g_cvmap_n, path,
+       g_flips, game_idx, (unsigned long long)g_buf[game_idx], mid, (unsigned long long)g_buf[mid], slot,
+       (unsigned long long)(uintptr_t)(cv_ctl ? cv_ctl + (size_t)slot * CV_SLOT_BYTES : NULL), n);
+}
+#else
+#define cvmap_note(path, game_idx, mid, tidx, slot, n) ((void)0)
+#endif
 
 // One display group (CUSA02299). With reg_mode = 2 the late activation at frame 120 registered our buffer as a group of
 // its own at the top index; the game's group carries the output format the game set on it (HDR10 PQ, 0x88740000, set
@@ -5116,6 +5197,7 @@ static void safe_try_activate(uint32_t handle)
     g_ext_attr_slot = one_grp ? -1 : r1;   // -1: ours share the game's group (never unregistered on their own)
     g_ext_nm = nm <= 8 ? nm : 8;
     for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[i];
+    g_ext_one = one;
     g_ext_attr = g_attr;
     g_attr = game_attr;
     for (int i = 0; i < nm; i++) g_buf[base + i] = (uint64_t)(uintptr_t)ext[i];
@@ -8385,6 +8467,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         uint32_t tidx = tile_idx_now();
                         n = canvas_build(&mine, g_buf[index], g_buf[mid], g_pitch, tidx,
                                          slot, g_flips, (uint32_t)raw_dt_us, 1u, (int32_t)handle, mid, tail64);
+                        cvmap_note(1u, index, mid, tidx, slot, n);
                         if (n) {
                             cv_built = 1;
                             g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED);
@@ -9154,6 +9237,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t tidx = tile_idx_now();
                     n = canvas_build(&mine, g_buf[u_idx], g_buf[mid], g_pitch, tidx,
                                      slot, vf, (uint32_t)raw_dt_us, 2u, handle, mid, k_nop64_pkt);
+                    cvmap_note(2u, u_idx, mid, tidx, slot, n);
                     if (n) {
                         cv_built = 1;
                         g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED);
