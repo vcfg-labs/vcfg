@@ -689,9 +689,14 @@ def _download_and_verify_shot(title: str, req: str, first: int, last: int, out_d
     return True, f"{last - first + 1} triples verified and removed from console", remote_files
 
 
+LAST_SHOT_REFUSAL = ""      # the plugin's "shot refused" reason of the last shot() call ("" when it was not refused)
+
+
 def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = None,
          convert: bool = True, wait_read_s: float = 8.0) -> int:
     """Capture K (1..8) consecutive live generated frames, verify SHA-256 on download, remove remote files, convert to PNG."""
+    global LAST_SHOT_REFUSAL
+    LAST_SHOT_REFUSAL = ""
     if not (1 <= k <= 8):
         print("shot: K must be 1..8")
         return 2
@@ -761,6 +766,8 @@ def shot(k: int = 3, tier: bool = False, expect_title: str = "", out: Path = Non
         time.sleep(0.5)
 
     if fail_line:
+        rm = re.search(r"shot refused req=\S+:\s*(.*)", fail_line)
+        LAST_SHOT_REFUSAL = rm.group(1).strip() if rm else ""
         print("shot FAILED:", fail_line.strip())
         return 1
 

@@ -208,9 +208,11 @@ def remove_pad_hook() -> None:
             pass
 
 
-def shot_record(sdir: Path, rc: int) -> dict:
+def shot_record(sdir: Path, rc: int, refused: str = "") -> dict:
     """One shot's entry for shots.json: capture time, the real frame's (plane a) SHA-256, PNG names."""
     rec = {"t": time.time(), "rc": rc, "sha": "", "dir": sdir.name, "png": []}
+    if refused:
+        rec["refused"] = refused      # the plugin refused the shot (not a failed capture): its reason
     try:
         meta = json.loads(sorted(sdir.glob("shot-*.json"))[0].read_text(encoding="utf-8"))
         rec["sha"] = meta["planes"]["a"]["sha256"] if rc == 0 else ""
@@ -256,7 +258,7 @@ def drive_loop(a, out: Path, mark, journal: dict, step, t_launch: float, how: st
                 print("shot: PNG conversion failed:", e)
                 rc = 0 if list(sdir.glob("shot-*.json")) else 1
             last_shot = time.time()
-            shots.append(shot_record(sdir, rc))
+            shots.append(shot_record(sdir, rc, ps4ctl.LAST_SHOT_REFUSAL if rc == 1 else ""))
             (out / "shots.json").write_text(json.dumps(shots, indent=1), encoding="utf-8")
             if rc == 3:
                 tries = 99       # outcome unknown: not repeated
