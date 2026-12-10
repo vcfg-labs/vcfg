@@ -247,6 +247,30 @@ def state_gate(a, mark, kmark, probe_base, journal: dict, step) -> bool:
     return ok
 
 
+def post_run_crash(a, mark, kmark, probe_base, journal: dict, step) -> bool:
+    """After the drive: classify again from the klog since the launch. A crash replaces journal["state"] (same shape as the
+    gate's, plus post_run) so stand_queue does its CRASH handling; True = crashed. Anything else leaves the gate's state."""
+    st = ps4ctl.status()
+    got = ps4ctl.probe_new(probe_base)    # rate-limited like the drive loop's reads; the klog is the crash evidence
+    ev = gstate.Evidence(a.title, klog=ps4ctl.klog_since(kmark), probe=ps4ctl.live_since(mark) + "\n" + (got or ""),
+                         running=st.get("title", "") if st else "", status_ok=bool(st))
+    s, why = gstate.classify(ev)
+    if s != gstate.CRASH:
+        return False
+    journal["state"] = {"state": s, "reason": why, "pressed": False, "post_run": True}
+    step("game state after the run", False, f"{s}: {why}")
+    return True
+
+
+def dev_plugin_answers(a) -> bool:
+    """The `REMOTE: dev build` line can be lost by the plugin's log queue. A `stop` that the plugin reads and answers
+    (`REMOTE: stop (mode ...`) proves the same: the dev plugin is there and obeys commands."""
+    try:
+        return ps4ctl.remote("ping", expect_title=a.title) == 0
+    except (*ftplib.all_errors, ps4ctl.Busy):
+        return False
+
+
 def drive_loop(a, out: Path, mark, journal: dict, step, t_launch: float, how: str, probe_base=None) -> None:
     """Wait for gameplay / giveup, take the shots, hold the run open until the deadline. Writes journal['drive']
     and <out>/shots.json; never fails the run for a game that did not reach gameplay (that is NO GAMEPLAY).
@@ -416,6 +440,8 @@ def main() -> int:
             t_launch = time.time()
             if how != "none":
                 src = wait_line(mark, DEV_LINE, a.title, min(150, left), probe_base)
+                if not src and dev_plugin_answers(a):
+                    src = "a stop probe (the line was lost, the dev plugin answers)"
                 if not step("dev build line", bool(src), f"{DEV_LINE} (seen in {src})" if src else DEV_LINE):
                     failed = True        # a command sent before this line is deleted unread
                 elif not wait_line(mark, PADHOOK_LINE, "", 30, probe_base):
@@ -436,6 +462,8 @@ def main() -> int:
                 if not failed and not no_pad:
                     drive_loop(a, out, mark, journal, step, t_launch, how, probe_base)
                     left = 0
+                    if post_run_crash(a, mark, kmark, probe_base, journal, step):
+                        failed = True    # stand_queue reads journal["state"] (crash): excerpt, coredumps, CRASH row, next title
             if not failed and a.play_after > 0 and how == "none":
                 time.sleep(min(a.play_after, left))
                 left -= min(a.play_after, left)

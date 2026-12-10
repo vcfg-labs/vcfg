@@ -10376,6 +10376,7 @@ static ApState g_ap;                               // IO thread only
 static uint32_t g_ap_cls, g_ap_cls_ms;             // IO thread only: the class and when it last changed
 static volatile uint32_t g_ap_btn;                 // the pad mask held until g_ap_until (process time, us)
 static volatile uint64_t g_ap_until;
+static int g_ap_once;                              // IO thread only: mode 4 is one `tap` (a single press), not the autopilot
 // autopilot: while a tap is held the game's reads get that button alone (sticks stay real); else the real pad
 static void remote_auto(PadDataRaw *pkts, int count)
 {
@@ -10506,6 +10507,7 @@ static void rem_report(const char *how)
 static void ap_end(void)
 {
     __atomic_store_n(&g_ap_until, 0ull, __ATOMIC_RELEASE);
+    g_ap_once = 0;
     uint32_t four = REM_MODE_AUTO;
     __atomic_compare_exchange_n(&g_rem_mode, &four, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
@@ -10514,6 +10516,10 @@ static void ap_end(void)
 static void ap_io_tick(uint64_t now)
 {
     if (__atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) != REM_MODE_AUTO) return;
+    if (g_ap_once) {   // `tap`: the press is over once its hold time has passed; no autopilot step
+        if (now >= __atomic_load_n(&g_ap_until, __ATOMIC_ACQUIRE)) { ap_end(); lg("REMOTE: tap done\n"); }
+        return;
+    }
     uint64_t el64 = rem_elapsed_ms();
     uint32_t el = el64 > 0xfffffff0ull ? 0xfffffff0u : (uint32_t)el64;
     uint32_t cls = rem_gs_feed(el, rem_game_flips());
@@ -10543,7 +10549,11 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
             return;
         }
         g_rem_seen = 1;
-        lg("REMOTE: dev build, remote control on for %s%s\n", g_title_id, stale ? " (a command left from before this start was removed unread)" : "");
+        {   // one-shot line the harness waits for: written at once, not through the 32-slot queue that can drop it
+            char db[384];
+            snprintf(db, sizeof(db), "REMOTE: dev build, remote control on for %s%s\n", g_title_id, stale ? " (a command left from before this start was removed unread)" : "");
+            lg_write(db);
+        }
         return;
     }
     rem_pass_log();   // one line per marker recorded or passed
@@ -10697,10 +10707,19 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
             lg("REMOTE: the route has %u game-state markers: its time stops at each one until the game is in the recorded "
                "state%s\n", nm, nm ? "" : " (none: the replay runs on the clock alone)");
         }
+    } else if (!strcmp(cmd, "tap")) {   // one Cross press (AP_PRESS_MS) through the autopilot's pad path, then back to the real pad
+        if (mode) { lg("REMOTE: tap ignored (busy, mode %u)\n", mode); return; }
+        if (!hooked) { lg("REMOTE: tap ignored: the game's pad reads do not pass through the plugin here, a tap cannot reach the game\n"); return; }
+        g_ap_once = 1;
+        __atomic_store_n(&g_ap_btn, AP_PAD_CROSS, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ap_until, now + AP_PRESS_MS * 1000ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rem_mode, REM_MODE_AUTO, __ATOMIC_SEQ_CST);
+        lg("REMOTE: tap started (Cross, %u ms)\n", (unsigned)AP_PRESS_MS);
     } else if (!strcmp(cmd, "auto")) {
         if (mode) { lg("REMOTE: auto ignored (busy, mode %u)\n", mode); return; }
         if (!hooked) { lg("REMOTE: auto ignored: the game's pad reads do not pass through the plugin here, a tap cannot reach the game\n"); return; }
         memset(&g_ap, 0, sizeof(g_ap));
+        g_ap_once = 0;
         g_ap_cls = 0; g_ap_cls_ms = 0;
         __atomic_store_n(&g_ap_until, 0ull, __ATOMIC_RELEASE);
         rem_gs_reset();

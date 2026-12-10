@@ -204,6 +204,21 @@ def test_log_lines():
     assert "ap_end();" in stop and "ap_end();" in quit_[:200]
 
 
+def test_tap_command_and_sync_dev_line():
+    tap = MAIN[MAIN.index('} else if (!strcmp(cmd, "tap")) {'):MAIN.index('} else if (!strcmp(cmd, "auto")) {')]
+    assert "if (mode)" in tap[:200] and "if (!hooked)" in tap[:500], "tap: busy / unhooked refusals"
+    assert "AP_PAD_CROSS" in tap and "AP_PRESS_MS * 1000ull" in tap and "g_ap_once = 1;" in tap
+    assert tap.index("g_ap_until") < tap.index("g_rem_mode"), "the press is armed before the mode is switched on"
+    assert '"REMOTE: tap started' in tap
+    tick = MAIN[MAIN.index("static void ap_io_tick("):MAIN.index("static void shot_io_tick(uint64_t now);")]
+    assert tick.index("if (g_ap_once)") < tick.index("ap_step("), "a tap never runs the autopilot step"
+    assert 'ap_end(); lg("REMOTE: tap done\\n");' in tick
+    assert "g_ap_once = 0;" in MAIN[MAIN.index("static void ap_end("):MAIN.index("static void ap_io_tick(")]
+    # the one-shot dev line goes straight to the log, not through the 32-slot queue
+    i = MAIN.index("REMOTE: dev build, remote control on for")
+    assert "lg_write(db);" in MAIN[i:i + 400] and 'lg("REMOTE: dev build' not in MAIN
+
+
 def main():
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

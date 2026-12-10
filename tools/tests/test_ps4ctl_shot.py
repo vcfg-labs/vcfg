@@ -100,6 +100,7 @@ class Console:
         self.sink = "live"           # "live", "probe" (the live klog gets nothing, as on some consoles) or "none"
         self.gameplay_after_auto = False
         self.on_launch = []          # plugin lines the launched game writes, one per tick
+        self.answer_stop = False     # a `stop` with nothing to stop is answered (the dev plugin is there)
 
     def live(self, line: str):
         if self.sink == "probe":
@@ -127,6 +128,11 @@ class Console:
                 self.live(f"AUTOPILOT: start title={self.title}")
                 if self.gameplay_after_auto:
                     self.later.append((self.ticks + 2, "AUTOPILOT: gameplay t=5 class=3"))
+            elif cmd == "stop" and self.answer_stop:
+                self.live("REMOTE: stop (mode was 0)")
+            elif cmd == "tap":
+                self.live(f"REMOTE: tap started (Cross, 100 ms)")
+                self.later.append((self.ticks + 1, "REMOTE: tap done"))
             elif cmd == "shot":
                 k = int(toks[2]) if len(toks) >= 3 and toks[2].isdigit() else 3
                 req = next((t[4:] for t in toks if t.startswith("req=")), "none")
@@ -298,6 +304,10 @@ assert ps4ctl.remote("auto", expect_title=T) == 1       # a line probe.log had b
 C.files["probe.log"] += f"REMOTE: shot done req=oldold01 saved=1 first=0 last=0 trigger=immediate tier=0 dir=/data/bb_probe\n".encode()
 assert ps4ctl.shot(k=1, out=tmp / "shot1c") == 3
 
+# a single Cross tap: the plugin's own `tap` command, confirmed by its `tap done` line
+C.reset(); C.title = T
+assert ps4ctl.tap_cross(T) == 0 and C.log == [f"tap {T}"], C.log
+
 # 7. run_cycle.py --play-after 10 --shot-at 5,15 --shot-count 2 --shot-tier
 C.reset()
 run_out = tmp / "cycle1"
@@ -319,8 +329,9 @@ GATE_CALLS = []
 run_cycle.state_gate = lambda a, mark, kmark, pb, journal, step: GATE_CALLS.append(a.title) or journal.update(state={"state": "menu"}) or True
 
 # 8. --drive auto: pad_hook flag, launcher_build check, dev + PADHOOK lines from live log or probe.log
-def drive_run(tag, probe_script, files=None, seconds=20):
+def drive_run(tag, probe_script, files=None, seconds=20, stop_ok=False):
     C.reset()
+    C.answer_stop = stop_ok
     C.files.update(files or {})
     C.later.append((2, "BOOT: some other plugin line"))
     calls = []
@@ -371,7 +382,14 @@ assert not ps4ctl.has_line(NEW, run_cycle.DEV_LINE, "CUSA00000")
 
 rc, j, calls = drive_run("drive_nobase", lambda n: "" if n == 1 else STALE, seconds=200)
 st = {x["step"]: x for x in j["steps"]}
-assert rc == 1 and not st["dev build line"]["ok"] and len(calls) == 1 and "pad_hook" not in C.files, (rc, j, calls)
+assert rc == 1 and not st["dev build line"]["ok"] and "pad_hook" not in C.files, (rc, j, calls)
+assert C.log == [f"stop {T}"], C.log      # the lost line was probed once (a `stop`), not trusted
+
+# the `REMOTE: dev build` line was lost by the plugin's queue but the dev plugin answers a stop probe: the run goes on
+rc, j, calls = drive_run("drive_lostline", lambda n: "BOOT: x\n" + (PH if n >= 3 else ""), seconds=200, stop_ok=True)
+st = {x["step"]: x for x in j["steps"]}
+assert st["dev build line"]["ok"] and "stop probe" in st["dev build line"]["note"], st
+assert st["autopilot started"]["ok"] and C.log[:2] == [f"stop {T}", f"auto {T}"], (C.log, st)
 
 # 9. Silent live klog: dev/PADHOOK lines, the autopilot confirmation, gameplay and the shots all come from probe.log
 C.reset(); C.sink = "probe"; C.gameplay_after_auto = True

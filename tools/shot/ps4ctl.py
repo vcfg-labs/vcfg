@@ -12,7 +12,7 @@
                                 capture K (1..8, default 3) consecutive live generated triples (A, G, B) + JSON,
                                 optionally waiting up to 20 s for governor tier > 0; downloads into DIR, verifies
                                 SHA-256 before removing console files, and converts to PNG + 3-up strip + heat map
-  ps4ctl.py tap                 press Cross once in the running game (dev build): `auto`, then `stop` at the first tap
+  ps4ctl.py tap                 press Cross once in the running game (dev build): the `tap` remote command, one ~100 ms press
   ps4ctl.py quit                the plugin closes the running game (to the home screen)
   ps4ctl.py route CUSAxxxxx     download the recorded route to E:/ngfg/telemetry/routes/
   ps4ctl.py sys probe           vctl through the console's BinLoader (9090): resolve the exported names; reads no
@@ -562,13 +562,14 @@ def sys_kill(title: str, app_id: int = 0, wait_s: float = 20.0) -> int:
 
 
 REMOTE_OK = {"rec": "REMOTE: recording the pad", "stop": "REMOTE: recording stopped", "play": "REMOTE: playing ",
-             "quit": "REMOTE: quit", "auto": "AUTOPILOT: start title="}
+             "quit": "REMOTE: quit", "auto": "AUTOPILOT: start title=",
+             "tap": "REMOTE: tap done", "ping": "REMOTE: stop (mode"}   # ping = a `stop` sent only to see the plugin answer
 
 
 def remote_confirms(cmd: str, line: str) -> bool:
     if REMOTE_OK[cmd] not in line:
         return False
-    return cmd != "stop" or "(written" in line or "autopilot stopped" in line
+    return cmd not in ("stop",) or "(written" in line or "autopilot stopped" in line
 
 
 STOP_FINAL = ("REMOTE: recording stopped", "REMOTE: stop (mode", "REMOTE: stop: autopilot stopped", "REMOTE: recording LOST",
@@ -578,6 +579,10 @@ STOP_FINAL = ("REMOTE: recording stopped", "REMOTE: stop (mode", "REMOTE: stop: 
 def remote_final(cmd: str, line: str) -> bool:
     if cmd == "auto":
         return "AUTOPILOT:" in line      # the autopilot's own line ends the wait; an unrelated REMOTE line does not
+    if cmd == "tap":
+        return "REMOTE: tap done" in line or "REMOTE: tap ignored" in line or "REMOTE: 'tap' ignored" in line
+    if cmd == "ping":
+        return "REMOTE: stop" in line or "REMOTE: unknown command" in line
     return cmd != "stop" or any(f in line for f in STOP_FINAL)
 
 
@@ -597,7 +602,7 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
     base = probe_log() or None
     ftp = _ftp()
     try:
-        _publish(ftp, "remote.txt", f"{cmd} {st['title']}\n")
+        _publish(ftp, "remote.txt", f"{'stop' if cmd == 'ping' else cmd} {st['title']}\n")
     finally:
         ftp.quit()
     read = False
@@ -616,7 +621,7 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
     if not live:
         print(f"{cmd}: read by the plugin; effect NOT confirmed (klog_live.py is not running)")
         return 1
-    end = time.time() + (15.0 if cmd in ("stop", "auto") else 6.0)     # a stop may wait for a pad read before it writes
+    end = time.time() + (15.0 if cmd in ("stop", "auto", "tap") else 6.0)     # a stop may wait for a pad read before it writes
     probe = ""
     while True:
         last = time.time() >= end
@@ -641,11 +646,9 @@ def remote(cmd: str, wait_s: float = 8.0, expect_title: str = "") -> int:
 
 
 def tap_cross(expect_title: str = "") -> int:
-    """One Cross press in the running game: the autopilot taps Cross at its first step, then `stop` ends it. 0 = both
-    confirmed, 1 = refused / not confirmed. Needs a dev build with the pad hook (the same as `auto`)."""
-    if remote("auto", expect_title=expect_title) != 0:
-        return 1
-    return remote("stop", expect_title=expect_title)
+    """One Cross press (about 100 ms) in the running game: the plugin's `tap` command. 0 = the plugin confirmed the press
+    is over, 1 = refused / not confirmed. Needs a dev build with the pad hook (the same as `auto`)."""
+    return remote("tap", expect_title=expect_title)
 
 
 SHOT_DONE_RE = re.compile(
