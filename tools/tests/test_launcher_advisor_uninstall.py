@@ -1896,6 +1896,11 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         sb.write_cfg("gvcache-CUSA08519.txt", "cam slot=3\n")
         sb.write_cfg("evpack-CUSA91234-01.00-a.bin", b"\x56\x43\x46\x47" * 512)
         sb.write_cfg("profile-CUSA91234-01.00.bin", b"\x01\x02\x03\x04" * 256)
+        # Privacy filter: every admitted non-.bin/.done file is filtered, .bin stays byte-identical
+        sb.write_cfg("scan-x.txt", "keep line\npad poll: user 7\nhost 192.168.1.23 up\n")
+        sb.write_cfg("gvcache-x.dat", "uid=12345\npeer 10.20.30.40:99\nok\n")
+        raw_bin = b"\x00\xffuid=1\n10.20.30.40\n\x80\x81"
+        sb.write_cfg("evpack-x-01.00-a.bin", raw_bin)
         # Excluded files:
         sb.write_cfg("pairs-CUSA91234-01.00.bin", b"\xFF" * 1024)
         sb.write_cfg("trace-CUSA91234.prev.txt", "prev trace\n")
@@ -1932,6 +1937,13 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
             assert not any(m.startswith("pairs-") for m in members), members
             assert not any(".old" in m or ".prev" in m for m in members), members
             assert zf.read("scan-CUSA08519.txt").decode("utf-8").startswith("scan line ")
+            scan_x = zf.read("scan-x.txt").decode("utf-8")
+            assert "pad poll: user" not in scan_x and "192.168.1.23" not in scan_x, scan_x
+            assert "host xxx.xxx.x.xx up\n" in scan_x and "keep line\n" in scan_x, scan_x
+            assert "(1 private line left out)" in scan_x, scan_x
+            gv_x = zf.read("gvcache-x.dat").decode("utf-8")
+            assert "uid=" not in gv_x and "10.20.30.40" not in gv_x and "peer xx.xx.xx.xx:99\n" in gv_x, gv_x
+            assert zf.read("evpack-x-01.00-a.bin") == raw_bin
 
         # HTTP POST round-trip to vcfg_server.py
         srv_dir = sb.root / "vps_reports"
