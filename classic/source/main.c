@@ -3468,6 +3468,18 @@ static int ss_flag_read(void)
     w[n] = 0;
     return ss_flag_text(w);
 }
+// classic_lean (/data/bb_probe/classic_lean, any content; absent = off): classic takes at most one mid buffer (the
+// stream_3buf / CUSA11456 families already do; not with present copy, at RegisterBuffers and in the late
+// safe_try_activate) and, on a base PS4 only, the 8 MB early display reserve instead of 32 MB. Read once in
+// plugin_load, before the early reserve.
+static int g_classic_lean = 0;
+static int classic_lean_read(void)
+{
+    int fd = sceKernelOpen(LOG_DIR "/classic_lean", 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
 static void ss_memo_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.early", g_title_id); }
 static int ss_memo_read(void)
 {
@@ -5073,6 +5085,10 @@ static void safe_try_activate(uint32_t handle)
     }
     int avail_idx = free_end - free_base;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
+    if (g_classic_lean && !want_pcopy && want > 1) {   // classic_lean: one mid buffer, as at RegisterBuffers
+        lg("classic_lean: late mid buffers capped at 1 (was %d)\n", want);
+        want = 1;
+    }
 #ifdef PRODIAG_ENABLED
     if (g_is_neo > 0 && g_pro_try && !g_canvas_mode) {
         want = 1;
@@ -9875,6 +9891,10 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                    ? 1 : ((!g_known_game && g_dbg_allocs >= 32u) ? 2 : (hi_res ? 4 : 6)))
                 : (stream_3buf ? 1 : ((hi_res || !g_known_game) ? 2 : 3));
             if (max_extra > cap_extra) max_extra = cap_extra;
+            if (g_classic_lean && !want_pcopy && max_extra > 1) {   // classic_lean: one mid buffer (present copy keeps its mids)
+                lg("classic_lean: mid buffers capped at 1 (was %d)\n", max_extra);
+                max_extra = 1;
+            }
             size_t rd_free = 0, rd_need = 0;
             size_t rd_total = (one * (size_t)(mem_tight ? 1 : max_extra) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
             if (one && reg_early_must_defer(rd_total, &rd_free, &rd_need)) {
@@ -12025,6 +12045,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int stream_3buf_early = (vcfg_in_family(g_title_id, "CUSA09311") ||
                                  vcfg_in_family(g_title_id, "CUSA18534") ||
                                  vcfg_in_family(g_title_id, "CUSA10123"));
+        g_classic_lean = classic_lean_read();
+        // classic_lean's 8 MB early reserve only where the scanout fits it: on a Pro the scanout can exceed 8 MB
+        // (hi_res, Neo tiled 0x900000+), the reserve would be released at RegisterBuffers and the game keeps none
+        int lean_early = g_classic_lean && g_is_neo <= 0;
+        if (g_classic_lean)
+            STAGE("classic_lean: " LOG_DIR "/classic_lean present -> %s, at most 1 mid buffer (present copy: unchanged)",
+                  lean_early ? "8 MB early display reserve" : "Pro: early display reserve unchanged");
         if ((m == 4 || m >= 6) && !g_bench_enabled && !late_alloc) {
             // Allocate g_pre_mem FIRST at the top of the DirectMemory pool before g_pre_gpu and g_pre_work so
             // physical address 0x0 remains 100% unfragmented and g_pre_gpu + g_pre_work can pack together into the
@@ -12032,7 +12059,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             size_t dm_sz = sceKernelGetDirectMemorySize();
             long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
             const size_t try_sz[3] = { 0x2000000u, 0x1000000u, 0x800000u };
-            int start_ti = (stream_3buf_early || cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
+            int start_ti = (lean_early || stream_3buf_early || cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
             int r = -1;
             for (int ti = start_ti; ti < 3 && !g_pre_mem; ti++) {
                 size_t total = try_sz[ti];

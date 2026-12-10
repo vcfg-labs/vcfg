@@ -1788,6 +1788,7 @@ def main() -> None:
         HARNESS_C
         + "\n/* The existing trace corpus exercises the legacy allocator. */\n"
         + "static int g_canvas_mode, g_is_neo;\n"
+        + "static int g_classic_lean;   /* classic_lean (test_classic_lean): flag absent here */\n"
         + "static unsigned g_t_dfmt = 10;\n"
         + "static int canvas_release_blocked(void) { return 0; }\n"
         + "static void canvas_forget_pool(void) {}\n"
