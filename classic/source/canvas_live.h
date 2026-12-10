@@ -191,6 +191,7 @@ static __attribute__((unused)) int g_log = 0;
 #define CV_720_SURFACE ((1280u * 720u * 4u + 0x7FFFu) & ~0x7FFFu)
 _Static_assert(CV_WEIGHT_OFFSET + CV_WEIGHT_BYTES <= CV_HISTORY_OFFSET && CV_HISTORY_OFFSET < CV_CODE_OFFSET &&
                CV_CODE_OFFSET < CV_DEPTH_A_OFFSET && CV_DEPTH_A_OFFSET < CV_DEPTH_B_OFFSET, "canvas pool layout");
+_Static_assert(CV_CODE_ALL_BYTES <= CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, "np720: the 720p passes fit the full code group");
 _Static_assert(CV_RETAIN_PASS == CV_BASE_COUNT - 1u, "ring mode drops the last pass: retain_b must be last (build.py checks the mv / pc orders)");
 static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
@@ -231,6 +232,21 @@ static inline void cv_np_fresh(const volatile void *p, uint32_t bytes)
         const volatile char *q = c + (i < bytes ? i : bytes - 1u);
         __asm__ volatile("clflush (%0)" :: "r"(q) : "memory");
     }
+#else
+    (void)p; (void)bytes;
+#endif
+}
+/* The CPU wrote a range of a pool group after the netpool thread's stage (np720: the 720p passes in the code group).
+   The pool view is not coherent with the GPU: the written lines go back to memory before the GPU reads them, as
+   netpool.h does after its own stage (o->cache_flush = ph_ps4_cache_flush: mfence, clflush per line, mfence). */
+static inline void cv_np_writeback(const volatile void *p, uint32_t bytes)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!bytes) return;
+    __asm__ volatile("mfence" ::: "memory");
+    for (uint64_t a = (uint64_t)(uintptr_t)p & ~63ull, e = (uint64_t)(uintptr_t)p + bytes; a < e; a += 64u)
+        __asm__ volatile("clflush (%0)" :: "r"((const void *)(uintptr_t)a) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
 #else
     (void)p; (void)bytes;
 #endif
@@ -2166,6 +2182,13 @@ static int canvas_setup(void)
         gv_wide_code_ready((int)cv_passw_staged);
 #endif
 #endif
+        if (g_cv_720 && !g_cv_lite)   /* np720 (main.c canvas_np_choose): the full layout's code group (in the pool or
+                                         not) gets the 720p passes after the main code; the group has room for them */
+            for (uint32_t i = 0; i < CV_720_COUNT; ++i) {
+                memcpy(cv_ptr(CV_CODE_OFFSET) + cv_pass720[i].offset, cv_pass720[i].code, cv_pass720[i].bytes);
+                if (g_cv_np & CV_NP_CODE)   /* the code group in the non-coherent pool view: write the lines back */
+                    cv_np_writeback(cv_ptr(CV_CODE_OFFSET) + cv_pass720[i].offset, cv_pass720[i].bytes);
+            }
         if (g_cv_lite && g_cv_lite < 3) cv_initialized_flex = g_cv_flex;
         CV_SFENCE();
         __atomic_store_n(&cv_initialized_pool, g_work, __ATOMIC_RELEASE);

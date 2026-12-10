@@ -4063,7 +4063,9 @@ static void canvas_np_c236(const NpPlan *pl, uint64_t va, uint64_t size)
 #endif
 
 // netpool thread, once, before the pool is published: the CPU-written groups. The main passes and gmv_splat_w; the
-// 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
+// Y + CoCg variants live only in the pc-lite code block, which is never in the pool. The 720p passes are not staged
+// here: np720 decides g_cv_720 later (canvas_np_choose), so canvas_setup writes them into the full layout's code
+// group, and writes their lines back (cv_np_writeback) when that group is in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
 {
     if (weights) canvas_stage_weights(weights);
@@ -4105,8 +4107,24 @@ static int canvas_np_stats(char *buf, int n)
                     canvas_mode_name(), net, g_cv_np);
 }
 
+// np720 (/data/bb_probe/np720, any content; absent = off, the old decision): the 1280x720 generated frame as a netpool
+// rung. canvas_np_choose gets the 720p scanout with the canvas_720 flag, and when the 1080p scanout does not fit beside
+// the pool (NP_FIT_NONE) it tries the 720p one once and sets g_cv_720 (scan_lin then stays off: the 720p group is
+// linear and a group of its own). Read once per launch.
+static int np_720_flag(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        int fd = sceKernelOpen(LOG_DIR "/np720", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+    }
+    return on;
+}
+
 // The canvas decision (safe_try_activate, once per launch): a ready pool first, game memory for what is left.
-// one = 0: the canvas_720 / pc-lite-force experiments keep their own layouts, the pool is not used.
+// one = 0: the canvas_720 / pc-lite-force experiments keep their own layouts, the pool is not used (canvas_720 with
+// np720: one is the 720p scanout).
 // Returns 1 when the netpool layout was taken (g_cv_np, and g_cv_lite 1 for the history-only form).
 static int canvas_np_choose(size_t one)
 {
@@ -4166,6 +4184,21 @@ static int canvas_np_choose(size_t one)
                             (unsigned long long)in.own, (unsigned long long)NP_SCAN_MARGIN, (unsigned long long)in.flex);
                 }
             }
+        }
+        if (np_720_flag() && (one == CV_720_SURFACE || form == NP_FIT_NONE)) {
+            // np720: the 720p scanout (3.5 MB, 4 MB rounded) beside the pool when the 1080p one does not fit
+            int retry = one != CV_720_SURFACE;
+            if (retry) {
+                in.scan = ((uint64_t)CV_720_SURFACE + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;
+                in.have_reserve = g_pre_mem && g_pre_size >= CV_720_SURFACE;
+                form = np_fit(pl, &in);
+                if (form != NP_FIT_NONE) g_cv_720 = 1;
+            }
+            np_logf("NETPOOL 720 rung at frame %u: %s, game DirectMemory dm_big 0x%llx dm_64k 0x%llx, 720p scanout 0x%llx "
+                    "-> %s", g_flips, retry ? "the 1080p scanout does not fit beside the pool" : "canvas_720 flag",
+                    (unsigned long long)in.dm_big, (unsigned long long)in.dm_64k, (unsigned long long)in.scan,
+                    form != NP_FIT_NONE ? "the 1280x720 generated frame with the netpool" :
+                    "does not fit either: game memory as before");
         }
         np_logf("NETPOOL canvas decision at frame %u: pool %u MB (groups 0x%02x), game DirectMemory free 0x%llx (2 MB blocks "
                 "0x%llx), display reserve %s, FlexibleMemory 0x%llx, scanout 0x%llx -> %s", g_flips, (unsigned)(size >> 20),
@@ -4947,7 +4980,7 @@ static void safe_try_activate(uint32_t handle)
         int np_layout = 0;
 #ifdef VCFG_NETPOOL
         // netpool: a ready pool takes the canvas groups first; the fit is then pool + free game memory (np_fit)
-        if (g_np.on) np_layout = canvas_np_choose(g_cv_720 || force_pcl ? 0 : one_cv);
+        if (g_np.on) np_layout = canvas_np_choose(force_pcl || (g_cv_720 && !np_720_flag()) ? 0 : one_cv);
 #endif
         if (np_layout) {
             // the pool holds the canvas: no full / lite / pc-lite choice in game memory
