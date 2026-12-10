@@ -182,7 +182,9 @@ static __attribute__((unused)) int g_log = 0;
    g_gpu / g_work there); DirectMemory pool = scratch | depth A/B [| history]. g_cv_lite 1: with the history (the same
    data as the full canvas); 2: no history, A is read from the game's previous buffer on a 3/4-buffer ring that rotates
    in turn (v2.36 pbuf_skip: the game renders into it again only after this DCB on the same ring), retain_b is not
-   dispatched, any other frame is cold (real B). Every pool address goes through cv_addr(): pool + offset in the full
+   dispatched, any other frame is cold (real B). With ring_auto also on a 2-buffer ring: the canvas DCB ends with EOP +
+   WAIT_REG_MEM, so the game's next frame cannot write A before the canvas reads finish (the mid flip comes after the
+   canvas). Every pool address goes through cv_addr(): pool + offset in the full
    layout, so the full canvas builds the same descriptors as before. */
 #define CV_LITE 1
 #define CV_LITE_POOL_RING (CV_WEIGHT_OFFSET + (CV_POOL_BYTES - CV_DEPTH_A_OFFSET))
@@ -195,6 +197,7 @@ _Static_assert(CV_CODE_ALL_BYTES <= CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, "np720: 
 _Static_assert(CV_RETAIN_PASS == CV_BASE_COUNT - 1u, "ring mode drops the last pass: retain_b must be last (build.py checks the mv / pc orders)");
 static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
+static int g_cv_ring_auto;   /* 1: ring_auto is on for this title (canvas_ring_auto, main.c): the ring may be 2 buffers */
 static size_t cv_pool_need(void);
 
 /* netpool (netpool.h): groups of the full layout that live in the external physhm pool instead of game memory, chosen
@@ -512,11 +515,16 @@ static __attribute__((unused)) void canvas_stage_weights(uint8_t *dst)
 }
 
 /* lite ring: the game buffer index of A (the real frame flipped before B) when the last flips rotate over 3 or 4
-   distinct buffers in turn and the ring is not a 2-buffer one; -1 otherwise */
+   distinct buffers in turn and the ring is not a 2-buffer one, or (ring_auto only) over 2 buffers on a 2-buffer ring
+   (g_ngame 2 or g_runtime_2buf); -1 otherwise */
 static int canvas_ring_a(uint32_t b_index)
 {
     uint32_t n = (uint32_t)g_ngame, c = g_flip_ring_cnt;
-    if (n < 3u || n > 4u || g_runtime_2buf || c < 2u * n) return -1;
+    if (n == 2u || g_runtime_2buf) {
+        if (!g_cv_ring_auto) return -1;
+        n = 2u;   /* A = hist[c - 2], needs c >= 4 */
+    }
+    if (n < 2u || n > 4u || c < 2u * n) return -1;
     if (g_flip_ring_hist[(c - 1u) & 7u] != b_index) return -1;
     for (uint32_t k = 0; k < n; ++k) {
         uint32_t v = g_flip_ring_hist[(c - 1u - k) & 7u];
@@ -2199,12 +2207,12 @@ static int canvas_setup(void)
         if (g_cv_lite >= 3)
             lg("CANVAS: pc-lite pool (%s): the net order only (game vectors), DirectMemory pool %zu (scratch %u, depth, code, "
                "history %u) instead of %u + FlexibleMemory, no frame without the game's vectors, scanout %s\n",
-               g_cv_lite == 3 ? "frame A as Y 1080p + CoCg 540p" : "no history: A from the game's previous buffer on its 3/4-buffer ring",
+               g_cv_lite == 3 ? "frame A as Y 1080p + CoCg 540p" : "no history: A from the game's previous buffer on its 2/3/4-buffer ring",
                cv_pool_need(), CV_PCL_SCRATCH_BYTES, g_cv_lite == 3 ? CV_PCL_HIST_BYTES : 0u, CV_POOL_BYTES,
                g_cv_720 ? "1280x720 (canvas_720 flag)" : "1080p");
         else if (g_cv_lite)
             lg("CANVAS: lite pool (%s): weights + code in FlexibleMemory %p (%u bytes), DirectMemory pool %zu instead of %u, scanout %s\n",
-               g_cv_lite == 1 ? "1080p history kept" : "no history: A from the game's previous buffer on its 3/4-buffer ring",
+               g_cv_lite == 1 ? "1080p history kept" : "no history: A from the game's previous buffer on its 2/3/4-buffer ring",
                g_cv_flex, CV_LITE_FLEX_BYTES, cv_pool_need(), CV_POOL_BYTES, g_cv_720 ? "1280x720 (canvas_720 flag)" : "1080p");
         if (g_cv_np)
             lg("CANVAS: netpool layout: groups 0x%02x in the external pool (scratch %s, weights %s, history %s, code %s, depth %s), "
@@ -2797,7 +2805,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     int hitch = dt_us > 66667u || (cv_last_dt &&
                  ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
                   (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
-    if (ringm && ring_a < 0 && seq % CV_WINDOW == 0) lg("CANVAS: lite ring: the flips do not rotate over 3/4 buffers in turn: real B\n");
+    if (ringm && ring_a < 0 && seq % CV_WINDOW == 0) lg("CANVAS: lite ring: the flips do not rotate over 2/3/4 buffers in turn: real B\n");
     if (g_cv_lite == 3) {   /* pc-lite: A = Y plane + CoCg plane of the history, also cold (pc_out copies B then) */
         canvas_unorm_texture(t, history, 1920u, 1080u, 1920u, 1u);
         canvas_unorm_texture(t + 24, history + CV_PCL_HIST_Y, 960u, 540u, 960u, 3u);

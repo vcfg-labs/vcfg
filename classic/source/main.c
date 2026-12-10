@@ -2293,7 +2293,8 @@ static uint32_t cv_osd_splice_canvas_dcb(uint32_t *mine, uint32_t n, uint64_t B,
 
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint32_t osd_xy = 0, osd_wh = 0;
-    osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, 3u /*mid + B*/);
+    // ring mode (lite 2 / pc-lite 4): B is the next frame's A (read in place, no history), so the overlay goes on mid only
+    osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, (g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : 3u /*mid + B*/);
     if (((osd_wh >> 24) & OSD_FLAG_DBG_MARK) && (cv_gov_pend_cold || B == mid)) { osd_xy = 0u; osd_wh = 0u; }
     if (!osd_wh) return n;
 
@@ -3837,7 +3838,7 @@ static size_t surface_stride_ex(int neo_floor)
 static size_t safe_surface_stride(void) { return surface_stride_ex(1); }
 
 // Lite canvas (canvas_live.h CV_LITE_*): the weights and the code in one FlexibleMemory block, scratch + depth (+ the 1080p
-// history in mode 1) in DirectMemory; mode 2 needs a 3/4-buffer game ring. Chosen only where the full pool does not fit
+// history in mode 1) in DirectMemory; mode 2 needs a 3/4-buffer game ring (2/3/4 with ring_auto). Chosen only where the full pool does not fit
 // in DirectMemory (checked before the scanout is allocated). The full pool and every other part of the canvas stay
 // DirectMemory only (no FlexibleMemory fallback). Test builds of this part without canvas_live.h: no lite pool.
 #ifndef CV_LITE
@@ -3847,6 +3848,7 @@ static size_t safe_surface_stride(void) { return surface_stride_ex(1); }
 #define CV_720_SURFACE 0u
 static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
+static int g_cv_ring_auto;
 static int canvas_720_flag(void) { return 0; }
 static int canvas_ring_listed(void) { return 0; }
 static int canvas_ctl_alloc(void) { return 1; }
@@ -3902,8 +3904,10 @@ static int canvas_dm_fits(size_t one, size_t pool)
     return big >= scan + 0x400000u && big >= scan + rest;
 }
 // ring_auto (/data/bb_probe/ring_auto, any content; absent = off): the ring modes (lite 2 / pc-lite 4) also for titles
-// not in canvas_ring, on a 3/4-buffer ring, when neither the full nor the lite-with-history pool fits (canvas_lite_choose
-// tries the ring only after both). LOG_DIR/ring_deny-<CUSA> keeps a title off. canvas_ring stays a force.
+// not in canvas_ring, on a 2/3/4-buffer ring (a 2-buffer one too: the canvas DCB ends with EOP + WAIT_REG_MEM, so the
+// game's next frame cannot write A before our reads finish), when neither the full nor the lite-with-history pool fits
+// (canvas_lite_choose tries the ring only after both, unless ring_prefer). LOG_DIR/ring_deny-<CUSA> keeps a title off.
+// canvas_ring stays a force (3/4-buffer rings only, as before).
 static int canvas_ring_auto(void)
 {
     static int on = -1;
@@ -3920,9 +3924,28 @@ static int canvas_ring_auto(void)
                 sceKernelClose(fd);
                 on = 0;
             }
-            lg("canvas ring_auto: %s\n", on ? "on, the ring modes without canvas_ring on a 3/4-buffer ring" :
+            lg("canvas ring_auto: %s\n", on ? "on, the ring modes without canvas_ring on a 2/3/4-buffer ring" :
                "off for this title (ring_deny file)");
         }
+#else
+        on = 0;
+#endif
+        g_cv_ring_auto = on;
+    }
+    return on;
+}
+// ring_prefer (/data/bb_probe/ring_prefer, any content; absent = off): where the ring is allowed (canvas_ring_ok),
+// canvas_lite_choose tries the ring layout (lite 2 / pc-lite 4) before the one with the history (1 / 3), so the game
+// keeps the 8 MB of the history
+static int canvas_ring_prefer(void)
+{
+    static int on = -1;
+    if (on < 0) {
+#ifdef LOG_DIR
+        int fd = sceKernelOpen(LOG_DIR "/ring_prefer", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+        if (on) lg("canvas ring_prefer: on, the ring layout before the lite history where the ring is allowed\n");
 #else
         on = 0;
 #endif
@@ -3931,33 +3954,39 @@ static int canvas_ring_auto(void)
 }
 static int canvas_ring_ok(void)
 {
-    return g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && (canvas_ring_listed() || canvas_ring_auto());
+    if (g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed()) return 1;
+    return g_ngame >= 2 && g_ngame <= 4 && canvas_ring_auto();
 }
 // 1 lite with history, 2 lite ring, 3 pc-lite (Y + CoCg history), 4 pc-lite ring, 0 nothing fits (DirectMemory, or
-// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring (or ring_auto)
+// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring (or ring_auto),
+// before the history forms (1, 3) only with ring_prefer
 static int canvas_lite_choose(size_t one, int force_pcl)
 {
     if (!CV_LITE_FLEX_BYTES || !one) return 0;
     int ring_ok = canvas_ring_ok(), mode = 0;   // modes 2 and 4
+    int prefer = ring_ok && canvas_ring_prefer();
     if (force_pcl) {   // 'force' in /data/bb_probe/canvas_pcl: pc-lite Y + CoCg (the console check), else nothing forced
         int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : 0;
         lg("canvas pc-lite FORCED at frame %u: pool 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY, pm ? "pc-lite, A as Y + CoCg" : "does not fit");
         if (pm) return pm;
     }
-    if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
+    if (prefer && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
+    else if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
     else if (ring_ok && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
     size_t flex_av = 0;
     int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
     int flex_ok = fq == 0 && flex_av >= CV_LITE_FLEX_BYTES + CV_LITE_FLEX_MARGIN;
     lg("canvas lite at frame %u: scanout 0x%zx, DirectMemory free 0x%zx (2 MB blocks 0x%zx), lite history needs 0x%x, "
-       "ring needs 0x%x (game buffers %d, 2-buffer ring %d), FlexibleMemory 0x%zx of 0x%x + 0x%x -> %s\n", g_flips, one,
-       dm_avail(0x10000u), dm_avail(0x200000u), CV_LITE_POOL_HIST, CV_LITE_POOL_RING, g_ngame, g_runtime_2buf, flex_av,
+       "ring needs 0x%x (game buffers %d, 2-buffer ring %d, ring %s), FlexibleMemory 0x%zx of 0x%x + 0x%x -> %s\n", g_flips,
+       one, dm_avail(0x10000u), dm_avail(0x200000u), CV_LITE_POOL_HIST, CV_LITE_POOL_RING, g_ngame, g_runtime_2buf,
+       prefer ? "preferred" : ring_ok ? "allowed" : "off", flex_av,
        CV_LITE_FLEX_BYTES, CV_LITE_FLEX_MARGIN, !mode ? "does not fit" : !flex_ok ? "FlexibleMemory short" :
        mode == 1 ? "lite with history" : "lite ring");
     if (mode && flex_ok) return mode;
     // pc-lite (canvas_live.h, flag /data/bb_probe/canvas_pcl, titles listed in mv_fg): the net order alone, no FlexibleMemory
     if (!CV_PCL_POOL_HY || !canvas_pcl_flag()) return 0;
-    int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : (ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0;
+    int pm = (prefer && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 :
+             (ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0;
     lg("canvas pc-lite at frame %u: Y + CoCg history needs 0x%x, ring 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY,
        CV_PCL_POOL_RING, pm == 3 ? "pc-lite, A as Y + CoCg" : pm == 4 ? "pc-lite ring" : "does not fit");
     return pm;

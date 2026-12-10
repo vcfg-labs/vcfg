@@ -233,6 +233,7 @@ static uint32_t cv_pending_slot = 0;
 static uint32_t cv_last_dfmt = 10u;
 static uint32_t cv_gov_pend_cold = 0u;
 static int g_cv_720 = 0;
+static int g_cv_lite = 0;   /* 2 / 4: ring mode, the overlay on mid only */
 
 static uint8_t g_gpu_mem[GPU_SZ] __attribute__((aligned(4096)));
 static uint8_t *g_gpu = g_gpu_mem;
@@ -519,6 +520,17 @@ int main(void)
     CHECK(((tb_m720[138] >> 12) & 0xFu) == 2u); /* scale s=2 (2/3) for 720p mid */
     CHECK((tb_m720[10] & 0x3FFFu) == 1279u && ((tb_m720[10] >> 14) & 0x3FFFu) == 719u);
     g_cv_720 = 0;
+
+    /* 2g: ring mode (g_cv_lite 2 / 4): B is the next A, the overlay goes on mid only (out flags 1) */
+    g_cv_lite = 2;
+    n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
+    n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
+    CHECK(n_osd == n0 + 33u && (tb_osd[139] >> 24) == 1u);
+    g_cv_720 = 1; g_cv_lite = 4;   /* 720p: the B pass is dropped, the 720p mid pass stays */
+    n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
+    n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
+    CHECK(n_osd == n0 + 33u && (tb_m720[139] >> 24) == 1u);
+    g_cv_720 = 0; g_cv_lite = 0;
     printf("2 canvas_splice: OK\n");
 
     /* ---- TEST 3: Native frames in a canvas session (build_dcb_canvas_osd) ---- */

@@ -6,8 +6,8 @@ Full canvas at frame 120: 2 MB-aligned 1080p scanout + CV_POOL_BYTES (scratch | 
 DirectMemory and moves the weights and the code (read-only for the GPU) into one FlexibleMemory block, as 2.36 kept g_gpu /
 g_work there (alloc_flex_gpu). Two lite modes:
   1 history: the 1080p history stays (DirectMemory, after the depth buffers): same data as the full canvas;
-  2 ring: no history; on a 3/4-buffer ring A is read from the game's previous buffer (v2.36 pbuf_skip), retain_b is not
-    dispatched; a frame whose ring does not rotate in turn is a cold frame (real B).
+  2 ring: no history; on a 3/4-buffer ring (2/3/4 with ring_auto) A is read from the game's previous buffer (v2.36
+    pbuf_skip), retain_b is not dispatched; a frame whose ring does not rotate in turn is a cold frame (real B).
 The lite pool is chosen only where the full canvas does not fit DirectMemory at frame 120 (memory tight or not);
 history first, ring second (listed titles only), CANVAS LOWMEM when neither fits or FlexibleMemory is short (no
 generic classic fallback, variant B e627cd5; CUSA13323 / CUSA10249 start classic from plugin_load).
@@ -46,7 +46,7 @@ static void canvas_forget_pool(void) {{}}
 #define CV_LIMIT {lm.CV_LIMIT}
 #define CV_LITE 1
 {LITE_DEFS}
-static int g_cv_lite, g_cv_720, g_test_720;
+static int g_cv_lite, g_cv_720, g_test_720, g_cv_ring_auto;
 static void *g_cv_flex;
 static int canvas_720_flag(void) {{ return g_test_720; }}
 static int g_test_ring, g_test_ctl_ok = 1, g_test_ctl_n;
