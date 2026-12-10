@@ -4198,17 +4198,31 @@ static int np_720_flag(void)
 // avail_need (/data/bb_probe/avail_need, any content; absent = off, the flat 8 MB): the generic late branch of the
 // AvailableDirectMemorySize hook (debug_hooks.h, g_avail_need_fn) keeps from the game what the netpool rung that will
 // be tried needs in game DirectMemory, instead of a flat 8 MB. Netpool titles only (g_np.on); others: 0, the flat 8 MB.
-// The need is the np_dm_fits rule without a display reserve: the 2 MB-rounded scanout + max(the 4 MB margin, control
-// + base). Scanout: 1080p linear 0x800000 (the late group is linear on a Neo too, scan_lin) -> 12 MB; Neo tiled
-// (/data/bb_probe/scan_tiled) 0xa00000 -> 14 MB; np720 the 720p one (CV_720_SURFACE, 4 MB rounded) -> 8 MB.
-static size_t avail_need_of(size_t one)
+// The need is the np_dm_fits rule without a display reserve for the form np_fit will take (netpool.h): the 2 MB-rounded
+// scanout + max(the 4 MB margin, control + base + rest), rest = 0 (NP_FIT_ALL), the history (NP_FIT_NOHIST) or the lite
+// ring (NP_FIT_HIST). The form is the ready pool's plan; before the pool is ready, NP_ALL (the 32 MB pool the plugin
+// asks for). A ready plan of no form (pool too small): 0, the flat 8 MB.
+// Scanout: once the game registered its buffers (pitch / height known), scan_surface_stride's rule (scan_lin_want with
+// the flag read here: linear on a Neo for a tiled game in mode 8, else the tiled floor). Before that: 1080p linear
+// 0x800000 on a base PS4 -> 12 MB; on a Neo the larger tiled 0xa00000 -> 14 MB (the linear rule needs the attributes).
+// np720: the 720p one (CV_720_SURFACE, 4 MB rounded) -> 8 MB.
+static size_t avail_need_of(size_t one, size_t rest)
 {
-    size_t scan = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu, own = CV_CTL_BYTES + GPU_SZ_BASE;
-    return scan + (own > 0x400000u ? own : 0x400000u);
+    size_t scan = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    rest += CV_CTL_BYTES + GPU_SZ_BASE;
+    return scan + (rest > 0x400000u ? rest : 0x400000u);
+}
+// the rest beside the scanout for a plan mask (np_fit's forms); (size_t)-1: no form
+static size_t avail_need_rest(uint32_t mask)
+{
+    const uint32_t hist = 1u << NP_G_HISTORY;
+    return mask == NP_ALL ? 0u : mask == (NP_ALL & ~hist) ? (size_t)(CV_CODE_OFFSET - CV_HISTORY_OFFSET) :
+           mask == hist ? (size_t)CV_LITE_POOL_RING : (size_t)-1;
 }
 static size_t avail_need_bytes(void)
 {
-    static int on = -1, tiled = 0, logged = 0;
+    static int on = -1, tiled = 0;
+    static size_t logged = 0;
     if (on < 0) {
         int fd = sceKernelOpen(LOG_DIR "/avail_need", 0, 0);
         on = fd >= 0;
@@ -4220,12 +4234,26 @@ static size_t avail_need_bytes(void)
         }
     }
     if (!on || !g_np.on) return 0;
-    int np720 = np_720_flag(), neo_tiled = !np720 && g_is_neo == 1 && tiled;
-    size_t need = avail_need_of(np720 ? CV_720_SURFACE : neo_tiled ? 0xA00000u : 0x800000u);
-    if (!logged) {
-        logged = 1;
-        lg("avail_need: on, the late AvailableDirectMemorySize cut is 0x%zx (netpool rung: %s scanout + margin / own)\n",
-           need, np720 ? "np720 720p" : neo_tiled ? "Neo tiled 1080p" : "1080p linear");
+    uint64_t va = 0, size = 0;
+    uint32_t staged = 0;
+    const NpPlan *pl = np_ready_plan(&va, &size, &staged);
+    size_t rest = avail_need_rest(pl ? pl->mask : NP_ALL);
+    if (rest == (size_t)-1) return 0;
+    int np720 = np_720_flag(), neo = g_is_neo >= 0 ? g_is_neo : (sceKernelIsNeoMode() ? 1 : 0), known = 0;
+    size_t one = np720 ? CV_720_SURFACE : 0u;
+    if (!one && g_pitch >= 640 && g_bh >= 360) {   // scan_lin_want's rule without its fopen / log
+        int lin = neo && g_attr.tilingMode == 0 && tile_idx_now() != 8u && g_inject_on == 8 && !g_cv_720 && !tiled;
+        one = surface_stride_ex(!lin);
+        known = one != 0;
+    }
+    if (!one) one = neo ? 0xA00000u : 0x800000u;
+    size_t need = avail_need_of(one, rest);
+    if (logged != need) {
+        logged = need;
+        lg("avail_need: on, the late AvailableDirectMemorySize cut is 0x%zx (netpool form %s, scanout 0x%zx: %s)\n", need,
+           !pl ? "all groups (pool not ready)" : rest == 0u ? "all groups" : pl->mask == (1u << NP_G_HISTORY) ? "history" :
+           "all but the history", one, np720 ? "np720 720p" : known ? "the registered surface" :
+           neo ? "Neo, tiled until the attributes are known" : "1080p linear");
     }
     return need;
 }

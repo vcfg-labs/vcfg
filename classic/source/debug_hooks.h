@@ -1254,7 +1254,9 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
             size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;
             size_t base = need ? need : 0x800000u;
-            if (out_lo + out_hi < base) {
+            // avail_need: the rung needs ONE 2 MB-grid block (np_dm_fits), so the largest side counts, not the sum
+            size_t outside = need ? (out_lo > out_hi ? out_lo : out_hi) : out_lo + out_hi;
+            if (outside < base) {
                 size_t keep = (align > base) ? align : base;
                 if (*sizeOut > keep) {
                     *sizeOut -= keep;
