@@ -654,13 +654,17 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #endif
         char apath[64], abuf[256];
         snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);
-        // A non-OOM crash before FG injection after this boot's audio_fix pre-shave (CUSA07820 base PS4: SIGBUS ~40 ms
-        // after it, alloc_fail=0, flips=0) latches audio_fix_off = 1; adapt_audio_fix_latch (main.c) then boots without
-        // audio_fix. CUSA10249 is excluded: its audio_fix also drives the boot budget (cusa10249_audio_fix). Only a crash
-        // within 2 s of the pre-shave counts: other early crashes must not silence base-PS4 audio for good.
-        int af_off_new = g_af_preshave_len && g_af_preshave_us && us >= g_af_preshave_us && us - g_af_preshave_us <= 2000000ull && !g_adapt_audio_fix_off && strcmp(g_title_id, "CUSA10249") != 0 &&
+        // The field signature only (CUSA07820 base PS4, 10 crashes: SIGBUS in game code ~40 ms after this boot's audio_fix
+        // pre-shave, alloc_fail=0, flips=0) latches audio_fix_off = 1; adapt_audio_fix_latch (main.c) then boots without
+        // the default audio_fix. CUSA10249 is excluded: its audio_fix also drives the boot budget (cusa10249_audio_fix).
+        // Only a SIGBUS within 2 s of the pre-shave, before FG injection, with no refused game allocation this boot
+        // (g_dbg_alloc_fail: an out-of-memory crash, not the pre-shave's) and no game OOM counts: other early crashes
+        // must not silence base-PS4 audio for good.
+        int af_off_new = sig == 10 /*SIGBUS*/ && g_af_preshave_len && g_af_preshave_us && us >= g_af_preshave_us &&
+                         us - g_af_preshave_us <= 2000000ull && !g_adapt_audio_fix_off && strcmp(g_title_id, "CUSA10249") != 0 &&
                          vcfg_in_family(g_title_id, "CUSA04529") &&
-                         g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom;
+                         g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom &&
+                         g_dbg_alloc_fail == 0u;
         if (af_off_new) g_adapt_audio_fix_off = 1;
         const char *afoff = g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "";   // every O_TRUNC writer below keeps it
         int adapt_written = 0;

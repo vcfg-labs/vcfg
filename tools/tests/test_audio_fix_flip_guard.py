@@ -37,7 +37,7 @@ PRELUDE = r"""
 #include <stddef.h>
 #include <string.h>
 __FAMILIES__
-typedef struct { int audio_fix, present_copy, two_buffer, shave_mode, reg_mode, pace_order, fps_lock, post_mid, game_vectors; } fg_config_t;
+typedef struct { int audio_fix, present_copy, two_buffer, shave_mode, reg_mode, pace_order, fps_lock, post_mid, game_vectors, audio_fix_ini; } fg_config_t;
 static char g_title_id[16];
 static int g_is_neo;
 static fg_config_t g_cfg;
@@ -53,6 +53,7 @@ static size_t g_af_preshave_len;
 static uint64_t g_af_preshave_us = 10000000, us = 10040000;   /* field: crash ~40 ms after the pre-shave */
 static uint32_t g_flips, g_vo_submit_flips, g_dbg_alloc_fail;
 static int g_crash_game_oom;
+static int sig = 10;   /* the crash handler's signal: SIGBUS, as in the field crashes */
 /* vfs: one adapt file, append-only open as the crash handler uses it */
 static char vfs[512]; static int vfs_opens, vfs_flags;
 static int sceKernelOpen(const char *p, int f, int m) { (void)p; (void)m; vfs_opens++; vfs_flags = f; if (!(f & 0x8)) vfs[0] = 0; return 3; }
@@ -91,11 +92,11 @@ static int title_default(const char *t, int neo)
     return c.audio_fix;
 }
 
-/* boot: title default, then an ini audio_fix (-1: none), then the adapt latch */
+/* boot: title default, then an ini audio_fix (-1: none; set: the user's, audio_fix_ini), then the adapt latch */
 static int boot(const char *t, int ini_af, int latch)
 {
-    g_cfg.audio_fix = title_default(t, 0);
-    if (ini_af >= 0) g_cfg.audio_fix = ini_af;
+    g_cfg.audio_fix = title_default(t, 0); g_cfg.audio_fix_ini = 0;
+    if (ini_af >= 0) { g_cfg.audio_fix = ini_af; g_cfg.audio_fix_ini = 1; }
     g_adapt_audio_fix_off = latch; g_af_adapt_overridden = 0;
     boot_latch();
     return cusa04529_audio_fix();
@@ -112,6 +113,7 @@ int main(void)
     printf("boot_07820_ini1_nolatch %d\n", boot("CUSA07820", 1, 0));
     { int v = boot("CUSA07820", 1, 1); printf("boot_07820_ini1_latch %d %d\n", v, g_af_adapt_overridden); }
     { int v = boot("CUSA07820", 2, 1); printf("boot_07820_ini2_latch %d %d\n", v, g_af_adapt_overridden); }
+    { int v = boot("CUSA00341", 1, 1); printf("boot_00341_ini1_latch %d %d\n", v, g_af_adapt_overridden); }
     { int v = boot("CUSA10249", -1, 1); printf("boot_10249_latch %d %d\n", v, g_af_adapt_overridden); }
 
     /* crash gate */
@@ -136,6 +138,18 @@ int main(void)
     g_crash_game_oom = 1; vfs_opens = 0; crash(0);
     printf("gate_oom %d opens=%d\n", (int)g_adapt_audio_fix_off, vfs_opens);
     g_crash_game_oom = 0;
+    /* a refused game allocation this boot (alloc_fail > 0): an out-of-memory crash, not the pre-shave's */
+    g_dbg_alloc_fail = 1; vfs_opens = 0; crash(0);
+    printf("gate_allocfail %d opens=%d\n", (int)g_adapt_audio_fix_off, vfs_opens);
+    g_dbg_alloc_fail = 0;
+    /* not the field signal (SIGBUS): SIGSEGV, SIGABRT, SIGILL */
+    sig = 11; vfs_opens = 0; crash(0);
+    printf("gate_sigsegv %d opens=%d\n", (int)g_adapt_audio_fix_off, vfs_opens);
+    sig = 6; vfs_opens = 0; crash(0);
+    printf("gate_sigabrt %d opens=%d\n", (int)g_adapt_audio_fix_off, vfs_opens);
+    sig = 4; vfs_opens = 0; crash(0);
+    printf("gate_sigill %d opens=%d\n", (int)g_adapt_audio_fix_off, vfs_opens);
+    sig = 10;
     /* crash more than 2 s after the pre-shave: unrelated to it */
     us = g_af_preshave_us + 2000001ull; vfs_opens = 0; crash(0);
     printf("gate_stale %d opens=%d\n", (int)g_adapt_audio_fix_off, vfs_opens);
@@ -219,10 +233,11 @@ class AudioFixLatch(unittest.TestCase):
     def test_boot_latch(self) -> None:
         self.assertEqual(self.r["boot_00341_nolatch"], ["1"])
         self.assertEqual(self.r["boot_00341_latch"], ["0", "1"])
-        # an explicit ini audio_fix=1 opts CUSA07820 in, the adapt latch wins over it (the value is kept for the log)
+        # an explicit ini audio_fix=1/2 opts CUSA07820 in and wins over the adapt latch (fe270cc review, low 2)
         self.assertEqual(self.r["boot_07820_ini1_nolatch"], ["1"])
-        self.assertEqual(self.r["boot_07820_ini1_latch"], ["0", "1"])
-        self.assertEqual(self.r["boot_07820_ini2_latch"], ["0", "2"])
+        self.assertEqual(self.r["boot_07820_ini1_latch"], ["1", "0"])
+        self.assertEqual(self.r["boot_07820_ini2_latch"], ["2", "0"])
+        self.assertEqual(self.r["boot_00341_ini1_latch"], ["1", "0"])
         # CUSA10249: its audio_fix also drives the boot budget, the latch does not apply
         self.assertEqual(self.r["boot_10249_latch"], ["1", "0"])
 
@@ -231,7 +246,9 @@ class AudioFixLatch(unittest.TestCase):
         self.assertEqual(self.r["gate_early"], ["1", "opens=1", "append=1", "keep=1", "has=1"])
         self.assertEqual(self.r["gate_written"], ["1", "opens=0"])
         self.assertEqual(self.r["gate_already"], ["1", "opens=0"])
-        for k in ("gate_late", "gate_late_vo", "gate_oom", "gate_stale", "gate_nopre", "gate_10249", "gate_other"):
+        # fe270cc review, low 1: only the field signature (SIGBUS, no refused game allocation) latches
+        for k in ("gate_late", "gate_late_vo", "gate_oom", "gate_allocfail", "gate_sigsegv", "gate_sigabrt", "gate_sigill",
+                  "gate_stale", "gate_nopre", "gate_10249", "gate_other"):
             self.assertEqual(self.r[k], ["0", "opens=0"], k)
 
     def test_every_adapt_writer_keeps_the_key(self) -> None:
@@ -247,6 +264,9 @@ class AudioFixLatch(unittest.TestCase):
         self.assertNotIn("g_adapt_audio_fix_off = 0", save)   # not reset after 600 flips
         parse = extract_function(MAIN, "static int parse_ini_file_ex(")
         self.assertIn('strcmp(key, "audio_fix_off") == 0', parse)
+        # the user's audio_fix (config.ini / config-<TITLE>.ini, not the adapt file) is marked, cfg_defaults clears it
+        self.assertIn("if (!is_adapt) c->audio_fix_ini = 1;", parse)
+        self.assertIn("c->audio_fix_ini  = 0;", extract_function(MAIN, "static void cfg_defaults(fg_config_t *c)"))
         self.assertIn("g_adapt_audio_fix_off = raw_audio_fix_off;", between(parse, "if (is_adapt) {", "}"))
 
 
@@ -266,9 +286,9 @@ static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_p
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
 static uint32_t g_hud_packed, g_hud_file_packed;
 static volatile uint32_t g_gv_letters_base;
-static int g_ini_af;   /* audio_fix every config file read gives (title default or the user's ini) */
+static int g_ini_af, g_ini_user;   /* audio_fix every config file read gives; g_ini_user: the user's ini sets it (else title default) */
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); }
-static int parse_ini_file(const char *p, fg_config_t *c, uint32_t *h) { (void)p; (void)h; c->audio_fix = g_ini_af; return 1; }
+static int parse_ini_file(const char *p, fg_config_t *c, uint32_t *h) { (void)p; (void)h; c->audio_fix = g_ini_af; c->audio_fix_ini = g_ini_user; return 1; }
 static void apply_adapt_ini(fg_config_t *c, void *x) { (void)c; (void)x; }
 static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
 static void gv_set_letters(uint32_t l) { (void)l; }
@@ -276,24 +296,26 @@ static void lg(const char *f, ...) { (void)f; }
 static void opt_log_effective(const char *why) { (void)why; }
 __FNS__
 
-static void run(const char *t, int ini_af, int latch)
+static void run(const char *t, int ini_af, int user, int latch)
 {
     snprintf(g_title_id, sizeof(g_title_id), "%s", t);
-    g_ini_af = ini_af; g_adapt_audio_fix_off = latch; g_af_adapt_overridden = 0;
+    g_ini_af = ini_af; g_ini_user = user; g_adapt_audio_fix_off = latch; g_af_adapt_overridden = 0;
     load_early_adapt_cfg();
     int boot = g_cfg.audio_fix;
-    fg_config_t c; cfg_defaults(&c); c.audio_fix = ini_af == 1 ? 2 : ini_af;   /* reloaded file: a different value */
+    fg_config_t c; cfg_defaults(&c); c.audio_fix = ini_af == 1 ? 2 : ini_af; c.audio_fix_ini = user;   /* reloaded file: a different value */
     cfg_apply_live(&c, NULL);   /* hot-reload / menu save */
-    printf("%s_%d_%d %d %d %d\n", t, ini_af, latch, boot, g_cfg.audio_fix, g_af_adapt_overridden);
+    printf("%s_%d%s_%d %d %d %d\n", t, ini_af, user ? "u" : "", latch, boot, g_cfg.audio_fix, g_af_adapt_overridden);
 }
 
 int main(void)
 {
-    run("CUSA07820", 1, 1);
-    run("CUSA07820", 1, 0);
-    run("CUSA00341", 1, 1);
-    run("CUSA10249", 1, 1);
-    run("CUSA00265", 1, 1);
+    run("CUSA07820", 1, 0, 1);
+    run("CUSA07820", 1, 0, 0);
+    run("CUSA00341", 1, 0, 1);
+    run("CUSA10249", 1, 0, 1);
+    run("CUSA00265", 1, 0, 1);
+    run("CUSA07820", 1, 1, 1);
+    run("CUSA00341", 1, 1, 1);
     return 0;
 }
 """
@@ -323,6 +345,11 @@ class AudioFixReload(unittest.TestCase):
         self.assertEqual(self.r["CUSA07820_1_0"], ["1", "2", "0"])
         self.assertEqual(self.r["CUSA10249_1_1"], ["1", "2", "0"])
         self.assertEqual(self.r["CUSA00265_1_1"], ["1", "2", "0"])
+
+    def test_user_ini_wins_over_latch(self) -> None:
+        # audio_fix in the user's ini (audio_fix_ini): the latch keeps it at boot and on reload (fe270cc review, low 2)
+        self.assertEqual(self.r["CUSA07820_1u_1"], ["1", "2", "0"])
+        self.assertEqual(self.r["CUSA00341_1u_1"], ["1", "2", "0"])
 
 
 class SetFlipRateGuard(unittest.TestCase):

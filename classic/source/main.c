@@ -82,6 +82,7 @@ typedef struct {
     int pro_try;         // 0 = off (default), 1 = opt-in per-title PS4 Pro conservative classic FG trial
     int fg_path;         // ENGSEL: 0 = AUTO (default), 1 = NEW (canvas), 2 = CLASSIC 2.36 (fgpath.h), read at start
     int force_fg;        // 0 = off (default), 1 = FG even on a game that runs a stable native 60 (paced to 30, forcefg core)
+    int audio_fix_ini;   // 1 = audio_fix set in config.ini / config-<TITLE>.ini (the user's): wins over the adapt audio_fix_off latch
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
@@ -1092,8 +1093,9 @@ static void release_early_gpu(void)
 static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
-// every adapt writer until the user deletes adapt-<TITLE>.ini or a title version upgrade unlinks it
-// (check_title_version_upgrade: the new game version retries audio_fix); adapt_audio_fix_latch turns audio_fix off.
+// every adapt writer until the user deletes adapt-<TITLE>.ini or a new plugin version unlinks it
+// (check_title_version_upgrade compares VCFG_TRACE_VERSION, the plugin version, not the game's: a game update alone
+// keeps the latch). adapt_audio_fix_latch turns the title default audio_fix off; an audio_fix in the user's ini wins.
 static volatile int g_adapt_audio_fix_off __attribute__((unused)) = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
@@ -2183,7 +2185,8 @@ static void forcefg_sync_ex(int plock, int proute, int wait)
     __atomic_clear(&g_ff_spin, __ATOMIC_RELEASE);
     if (r == 1) lg("FORCEFG: on: fps_lock %d (player %d), auto route 0 (player %d)\n", lock, plk, prt);
     if (r != 2) return;
-    if (g_menu_open) g_menu_edit.fps_lock = lock;   // FORCEFG: a block ended the force with the menu open: its lock back
+    // the menu copy already holds the player's lock (forcefg_player_lock at menu open and after each apply), never the
+    // forced 30: a block that ends the force with the menu open leaves it alone (no write racing a Lock row press)
     uint32_t seen = __atomic_exchange_n(&g_forcefg_seen, 0u, __ATOMIC_ACQ_REL);
     lg("FORCEFG: off (force_fg=%d framegen=%d fg_off=%d mbuf=%d inert='%s' gov_off=%u gov_end=%d): fps_lock %d, auto route %d\n",
        g_cfg.force_fg, g_cfg.framegen, g_fg_off, g_mbuf_state, g_inert_reason, cv_gov_off_all, gov_end, lock, route);
@@ -2211,13 +2214,20 @@ static int forcefg_player_lock(void)
     __atomic_clear(&g_ff_spin, __ATOMIC_RELEASE);
     return lock;
 }
-/* FORCEFG: fg60 is off while forced (its set-up needs the player's lock path off, and forcefg_fg60_setup). base: fg60's
-   set-up without the lock / route term; on the player's lock and route fg60 would have set up and the game is at a 60
-   rate: the native-60 decision the force overrode (bit 4), taken as fg60's LEAVE when the force ends (forcefg_sync_ex) */
-static void forcefg_fg60_seen(int base, uint32_t sm_rfps, double rfps, uint32_t n)
+/* FORCEFG: fg60 is off while forced (its set-up needs the player's lock path off, and forcefg_fg60_setup). A shadow of
+   fg60 (g_ff_f60, fg60_step) runs instead on the player's lock and route (g_ff.lock / g_ff.route, read only while
+   g_ff.on): its LEAVE (START at 48 smoothed, then 10 raw windows >= 53, > 75 fps no rate) is the native-60 decision
+   the force overrode (bit 4), taken as fg60's LEAVE when the force ends (forcefg_sync_ex). base: fg60's set-up without
+   the lock / route term, 0 when not forced (the shadow resets). Called every 0.5 s window from tick (monitor thread
+   only); g_ff_spin held by another thread: this window is skipped, never waited for. */
+static fg60_t g_ff_f60;
+static void forcefg_fg60_seen(int base, uint32_t sm_rfps, uint32_t raw_rfps, double rfps, uint32_t n)
 {
-    int route = __atomic_load_n(&g_ff.route, __ATOMIC_RELAXED), lock = __atomic_load_n(&g_ff.lock, __ATOMIC_RELAXED);
-    if (base && (route || lock != 30) && sm_rfps >= FG60_START_X10) forcefg_note(4u, "fg60 at 60 class", rfps, n);
+    if (__atomic_test_and_set(&g_ff_spin, __ATOMIC_ACQUIRE)) return;
+    int on = g_ff.on, route = g_ff.route, lock = g_ff.lock;
+    __atomic_clear(&g_ff_spin, __ATOMIC_RELEASE);
+    int setup = base && on && (route || lock != 30);
+    if (fg60_step(&g_ff_f60, setup, sm_rfps, raw_rfps) == FG60_LEAVE) forcefg_note(4u, "fg60 at 60 class", rfps, n);
 }
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 #include "fgpath.h"      // ENGSEL: the launcher's FG path choice (plugin_load)
@@ -2676,7 +2686,8 @@ static void cfg_apply_title_defaults(fg_config_t *c)
         // PS4 Pro stays at 0 (audio_fix=1 still opts in): no Pro boot of these titles has been verified with the fix, and the
         // upstream v2.35 notes report a startup crash with the CUSA10249 fix on PS4 Pro.
         // CUSA07820 (dm=0x137200000): SIGBUS ~40 ms after the pre-shave in 10 field crashes, so it defaults to 0
-        // (an explicit audio_fix=1 in the ini still opts in).
+        // (an explicit audio_fix=1 in config.ini / config-<TITLE>.ini still opts in, also over the adapt audio_fix_off
+        // latch: adapt_audio_fix_latch skips a value set in the ini, c->audio_fix_ini).
         c->audio_fix = strcmp(g_title_id, "CUSA07820") == 0 ? 0 : 1;
     }
     if (vcfg_in_family(g_title_id, "CUSA11456")) {
@@ -2761,6 +2772,7 @@ static void cfg_defaults(fg_config_t *c)
     c->pro_try        = 0;   // was never set: a stack copy without the key kept garbage (read only on a Pro)
     c->fg_path        = 0;
     c->force_fg       = 0;
+    c->audio_fix_ini  = 0;
     cfg_apply_title_defaults(c);
 }
 
@@ -2810,7 +2822,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "audio_fix_off") == 0) raw_audio_fix_off = (val != 0);
                 else if (strcmp(key, "vout_path") == 0) c->vout_path = (val != 0);
                 else if (strcmp(key, "gv_conv") == 0) c->gv_conv = val < -1 ? -1 : (val > 15 ? 15 : val);
-                else if (strcmp(key, "audio_fix") == 0) c->audio_fix = val < 0 ? 0 : (val > 2 ? 2 : val);
+                else if (strcmp(key, "audio_fix") == 0) { c->audio_fix = val < 0 ? 0 : (val > 2 ? 2 : val); if (!is_adapt) c->audio_fix_ini = 1; }
                 else if (strcmp(key, "hud_protect") == 0) c->hud_protect = val < 0 ? 0 : (val > 2 ? 2 : val);
                 else if (strcmp(key, "game_vectors") == 0) c->game_vectors = (val != 0);
                 else if (strcmp(key, "tile_idx") == 0) g_tile_override = val < 0 ? -1 : (val > 31 ? 31 : val);
@@ -3018,11 +3030,12 @@ static void cfg_slim(fg_config_t *c)
 // and are what the menu shows and cfg_save_game_ini writes, so config-<CUSA>.ini never gets the forced ones.
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_af_adapt_overridden = 0;   // audio_fix value the adapt audio_fix_off latch turned off this boot
-// Adapt audio_fix_off wins over the title default and an explicit audio_fix in the ini. Applied at early load and on
-// every cfg_apply_live (reload / menu save), so a config reload cannot bring the pre-shave back this boot.
+// Adapt audio_fix_off wins over the title default, not over an audio_fix the user set in config.ini / config-<TITLE>.ini
+// (c->audio_fix_ini: that value is the user's choice, kept). Applied at early load and on every cfg_apply_live (reload /
+// menu save), so a config reload cannot bring the default pre-shave back this boot.
 static void adapt_audio_fix_latch(fg_config_t *c)
 {
-    if (!g_adapt_audio_fix_off || !c->audio_fix || strcmp(g_title_id, "CUSA10249") == 0 ||
+    if (!g_adapt_audio_fix_off || !c->audio_fix || c->audio_fix_ini || strcmp(g_title_id, "CUSA10249") == 0 ||
         !vcfg_in_family(g_title_id, "CUSA04529"))
         return;
     if (!g_af_adapt_overridden) g_af_adapt_overridden = c->audio_fix;   // logged in plugin_load (STAGE): lg()'s stdio faults this early
@@ -6935,7 +6948,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int base = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&
                        !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
             int setup = base && (g_auto_route || g_cfg.fps_lock != 30), forced = fg_forced();
-            if (forced) forcefg_fg60_seen(base, sm_rfps, rfps, n);   // FORCEFG: recorded, taken when the force ends
+            forcefg_fg60_seen(forced ? base : 0, sm_rfps, cur_rfps, rfps, n);   // FORCEFG: fg60's shadow, taken when the force ends
             setup = forcefg_fg60_setup(setup, forced);   // FORCEFG: no HOLD, no LEAVE
             int fa = fg60_step(&f60, setup, sm_rfps, cur_rfps);   // START on the smoothed rate, KEEP on the raw one
             if (fa == FG60_HOLD && f60.wins == 1) {
@@ -11301,8 +11314,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
           g_cfg.shave_mode, g_cfg.reg_mode, g_cfg.pace_order, g_cfg.post_mid);
     if (cusa04529_audio_title()) {
         if (g_af_adapt_overridden)
-            STAGE("AUDIO_FIX off: crashed after pre-shave (adapt audio_fix_off=1), audio_fix=%d ignored; delete adapt-%s.ini to retry",
-                  g_af_adapt_overridden, g_title_id);
+            STAGE("AUDIO_FIX off: crashed after pre-shave (adapt audio_fix_off=1), default audio_fix=%d off; audio_fix in config-%s.ini or deleting adapt-%s.ini retries",
+                  g_af_adapt_overridden, g_title_id, g_title_id);
+        else if (g_adapt_audio_fix_off && g_cfg.audio_fix && strcmp(g_title_id, "CUSA10249") != 0)
+            STAGE("AUDIO_FIX kept: adapt audio_fix_off=1, but audio_fix=%d is set in the ini (the user's value wins)", g_cfg.audio_fix);
         STAGE("audio_fix=%d", g_cfg.audio_fix);
     }
 #if VCFG_BENCH
