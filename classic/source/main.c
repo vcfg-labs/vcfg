@@ -4195,6 +4195,41 @@ static int np_720_flag(void)
     return on;
 }
 
+// avail_need (/data/bb_probe/avail_need, any content; absent = off, the flat 8 MB): the generic late branch of the
+// AvailableDirectMemorySize hook (debug_hooks.h, g_avail_need_fn) keeps from the game what the netpool rung that will
+// be tried needs in game DirectMemory, instead of a flat 8 MB. Netpool titles only (g_np.on); others: 0, the flat 8 MB.
+// The need is the np_dm_fits rule without a display reserve: the 2 MB-rounded scanout + max(the 4 MB margin, control
+// + base). Scanout: 1080p linear 0x800000 (the late group is linear on a Neo too, scan_lin) -> 12 MB; Neo tiled
+// (/data/bb_probe/scan_tiled) 0xa00000 -> 14 MB; np720 the 720p one (CV_720_SURFACE, 4 MB rounded) -> 8 MB.
+static size_t avail_need_of(size_t one)
+{
+    size_t scan = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu, own = CV_CTL_BYTES + GPU_SZ_BASE;
+    return scan + (own > 0x400000u ? own : 0x400000u);
+}
+static size_t avail_need_bytes(void)
+{
+    static int on = -1, tiled = 0, logged = 0;
+    if (on < 0) {
+        int fd = sceKernelOpen(LOG_DIR "/avail_need", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+        if (on) {
+            fd = sceKernelOpen("/data/bb_probe/scan_tiled", 0, 0);
+            tiled = fd >= 0;
+            if (fd >= 0) sceKernelClose(fd);
+        }
+    }
+    if (!on || !g_np.on) return 0;
+    int np720 = np_720_flag(), neo_tiled = !np720 && g_is_neo == 1 && tiled;
+    size_t need = avail_need_of(np720 ? CV_720_SURFACE : neo_tiled ? 0xA00000u : 0x800000u);
+    if (!logged) {
+        logged = 1;
+        lg("avail_need: on, the late AvailableDirectMemorySize cut is 0x%zx (netpool rung: %s scanout + margin / own)\n",
+           need, np720 ? "np720 720p" : neo_tiled ? "Neo tiled 1080p" : "1080p linear");
+    }
+    return need;
+}
+
 // The canvas decision (safe_try_activate, once per launch): a ready pool first, game memory for what is left.
 // one = 0: the canvas_720 / pc-lite-force experiments keep their own layouts, the pool is not used (canvas_720 with
 // np720: one is the 720p scanout).
@@ -11661,6 +11696,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
+    g_avail_need_fn = avail_need_bytes;   // avail_need flag: the late AvailableDirectMemorySize cut (debug_hooks.h)
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();
     // Always install sceVideoOutGetFlipStatus hook unless present_copy=2 (Standard forced) so any 2-buffer game

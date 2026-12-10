@@ -1177,6 +1177,11 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
     return 0;
 }
 
+// avail_need (main.c avail_need_bytes, flag /data/bb_probe/avail_need): what the generic late branch of the
+// AvailableDirectMemorySize hook below keeps from the game, sized to the canvas rung that will be tried (netpool: scanout
+// + control + base with the activation margin). NULL or 0: the flat 8 MB (1 mid buffer), as before.
+static size_t (*g_avail_need_fn)(void);
+
 // In shave_mode=2 (LATE ALLOC), plugin_load skipped early DirectMemory allocations. Right when the game's allocations
 // are about to consume the final 8 MB of DirectMemory, claim 8 MB at the top of the remaining free range so our
 // 1 mid display buffer is preserved and Arena Shaving can back the game's final 8 MB tail with FlexibleMemory.
@@ -1242,18 +1247,21 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
             }
         // If g_pre_mem is not yet held (e.g. shave_mode=2 LATE ALLOC) and the game queries the remaining pool,
         // reserve 8 MB (0x800000) in the reported size when < 8 MB is free outside [s, e) so the game leaves 8 MB for 1 mid buffer.
+        // avail_need: the need of the canvas rung that will be tried instead of the flat 8 MB.
         } else if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && *sizeOut >= 0x1000000u) {
             size_t dm_sz = sceKernelGetDirectMemorySize();
             size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
-            if (out_lo + out_hi < 0x800000u) {
-                size_t keep = (align > 0x800000u) ? align : 0x800000u;
+            size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;
+            size_t base = need ? need : 0x800000u;
+            if (out_lo + out_hi < base) {
+                size_t keep = (align > base) ? align : base;
                 if (*sizeOut > keep) {
                     *sizeOut -= keep;
                     g_mem_tight = 1;
                     g_avail_reserve_n++;
-                    STAGE("AvailableDirectMemorySize reserve: reported 0x%zx (reserved 0x%zx for 1 mid buffer in range 0x%lx..0x%lx)",
-                          *sizeOut, keep, (long)s, (long)e);
+                    STAGE("AvailableDirectMemorySize reserve: reported 0x%zx (reserved 0x%zx for %s in range 0x%lx..0x%lx)",
+                          *sizeOut, keep, need ? "the canvas rung (avail_need)" : "1 mid buffer", (long)s, (long)e);
                 }
             }
         }
