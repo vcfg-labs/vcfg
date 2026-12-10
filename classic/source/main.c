@@ -3889,12 +3889,44 @@ static int canvas_dm_fits(size_t one, size_t pool)
     size_t big = dm_avail(0x200000u);
     return big >= scan + 0x400000u && big >= scan + rest;
 }
+// ring_auto (/data/bb_probe/ring_auto, any content; absent = off): the ring modes (lite 2 / pc-lite 4) also for titles
+// not in canvas_ring, on a 3/4-buffer ring, when neither the full nor the lite-with-history pool fits (canvas_lite_choose
+// tries the ring only after both). LOG_DIR/ring_deny-<CUSA> keeps a title off. canvas_ring stays a force.
+static int canvas_ring_auto(void)
+{
+    static int on = -1;
+    if (on < 0) {
+#ifdef LOG_DIR
+        char p[64];
+        int fd = sceKernelOpen(LOG_DIR "/ring_auto", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+        if (on) {
+            snprintf(p, sizeof(p), LOG_DIR "/ring_deny-%s", g_title_id);
+            fd = sceKernelOpen(p, 0, 0);
+            if (fd >= 0) {
+                sceKernelClose(fd);
+                on = 0;
+            }
+            lg("canvas ring_auto: %s\n", on ? "on, the ring modes without canvas_ring on a 3/4-buffer ring" :
+               "off for this title (ring_deny file)");
+        }
+#else
+        on = 0;
+#endif
+    }
+    return on;
+}
+static int canvas_ring_ok(void)
+{
+    return g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && (canvas_ring_listed() || canvas_ring_auto());
+}
 // 1 lite with history, 2 lite ring, 3 pc-lite (Y + CoCg history), 4 pc-lite ring, 0 nothing fits (DirectMemory, or
-// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring
+// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring (or ring_auto)
 static int canvas_lite_choose(size_t one, int force_pcl)
 {
     if (!CV_LITE_FLEX_BYTES || !one) return 0;
-    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed(), mode = 0;   // modes 2 and 4
+    int ring_ok = canvas_ring_ok(), mode = 0;   // modes 2 and 4
     if (force_pcl) {   // 'force' in /data/bb_probe/canvas_pcl: pc-lite Y + CoCg (the console check), else nothing forced
         int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : 0;
         lg("canvas pc-lite FORCED at frame %u: pool 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY, pm ? "pc-lite, A as Y + CoCg" : "does not fit");
@@ -4663,7 +4695,7 @@ static void ladder_record_cv_shortfall(size_t one, const char *why)
     size_t flex_av = 0;
     int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
     int flex_ok = CV_LITE_FLEX_BYTES && fq == 0 && flex_av >= CV_LITE_FLEX_BYTES + CV_LITE_FLEX_MARGIN;
-    int ring_ok = flex_ok && g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed();
+    int ring_ok = flex_ok && canvas_ring_ok();
     size_t min_pool = ring_ok ? CV_LITE_POOL_RING : (flex_ok ? CV_LITE_POOL_HIST : CV_POOL_BYTES);
     size_t rest = min_pool + CV_CTL_BYTES + GPU_SZ_BASE;
     size_t need = 0, have = 0;
