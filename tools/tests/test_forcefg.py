@@ -83,7 +83,7 @@ PROG = r"""
 extern void exit(int);
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 """ + FAMILIES + r"""
-static int g_known_game = 1, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes;
+static int g_known_game = 1, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes, g_adapt_audio_fix_off;
 static int g_is_neo = 0;
 static char g_title_id[16] = "CUSA00265";
 static char g_family_id[16] = "CUSA00265";

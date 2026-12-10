@@ -193,6 +193,7 @@ static inline int is_cusa06782(void)
 static size_t g_af_main_t0_len = 0;      // largest type 0 game arena allocated at boot
 static int g_af_t3_arenas = 0;           // >= 1 GB type 3 game arenas allocated at boot
 static size_t g_af_preshave_len = 0;     // game length of the last audio pre-shaved arena
+static volatile uint64_t g_af_preshave_us = 0;   // sceKernelGetProcessTime() of that pre-shave
 
 static inline __attribute__((unused)) int cusa04529_audio_title(void)
 {
@@ -653,6 +654,16 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #endif
         char apath[64], abuf[256];
         snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);
+        // A non-OOM crash before FG injection after this boot's audio_fix pre-shave (CUSA07820 base PS4: SIGBUS ~40 ms
+        // after it, alloc_fail=0, flips=0) latches audio_fix_off = 1; adapt_audio_fix_latch (main.c) then boots without
+        // audio_fix. CUSA10249 is excluded: its audio_fix also drives the boot budget (cusa10249_audio_fix). Only a crash
+        // within 2 s of the pre-shave counts: other early crashes must not silence base-PS4 audio for good.
+        int af_off_new = g_af_preshave_len && g_af_preshave_us && us >= g_af_preshave_us && us - g_af_preshave_us <= 2000000ull && !g_adapt_audio_fix_off && strcmp(g_title_id, "CUSA10249") != 0 &&
+                         vcfg_in_family(g_title_id, "CUSA04529") &&
+                         g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom;
+        if (af_off_new) g_adapt_audio_fix_off = 1;
+        const char *afoff = g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "";   // every O_TRUNC writer below keeps it
+        int adapt_written = 0;
         if (vcfg_in_family(g_title_id, "CUSA11456") &&
             ((g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600) || g_dbg_alloc_fail > 0)) {
             // CUSA13323 / CUSA11456 always crash at f:0 under shave_mode=0 (early 32 MB g_pre_mem starves BatchMap arenas).
@@ -661,13 +672,13 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             g_adapt_early_crashes = ec;
             int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
             int an = snprintf(abuf, sizeof(abuf),
-                              "; auto-generated on early crash\nadapt_ver = 234\nearly_crashes = %d\n%sshave_mode = 2\nreg_mode = 2\npace_order = 3\n%s",
-                              ec, (ec >= 2) ? "framegen = 0\n" : "",
+                              "; auto-generated on early crash\nadapt_ver = 234\nearly_crashes = %d\n%s%sshave_mode = 2\nreg_mode = 2\npace_order = 3\n%s",
+                              ec, (ec >= 2) ? "framegen = 0\n" : "", afoff,
                               keep_vout ? "vout_path = 1\n" : "");
             if (g_cfg.gv_conv >= 0 && an > 0 && an < (int)sizeof(abuf))
                 an += snprintf(abuf + an, sizeof(abuf) - (size_t)an, "gv_conv = %d\n", g_cfg.gv_conv);
             int fd_a = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-            if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); }
+            if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); adapt_written = 1; }
             char bmarker[64];
             snprintf(bmarker, sizeof(bmarker), LOG_DIR "/safe-%s.boot", g_title_id);
             sceKernelUnlink(bmarker);
@@ -734,8 +745,8 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 if (ec > 0)
                     snprintf(ecbuf, sizeof(ecbuf), "early_crashes = %d\n%s", ec, (ec >= 2) ? "framegen = 0\n" : "");
                 int an = snprintf(abuf, sizeof(abuf),
-                                  "; auto-generated on boot/alloc crash\nadapt_ver = 234\n%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
-                                  rollback_shave2 ? "shave2_failed = 1\n" : "", ecbuf,
+                                  "; auto-generated on boot/alloc crash\nadapt_ver = 234\n%s%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
+                                  rollback_shave2 ? "shave2_failed = 1\n" : "", ecbuf, afoff,
                                   next_shave, next_reg, g_cfg.pace_order,
                                   keep_2buf ? "two_buffer = 1\n" : "",
                                   keep_vout ? "vout_path = 1\n" : "");
@@ -743,7 +754,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                     an += snprintf(abuf + an, sizeof(abuf) - (size_t)an, "gv_conv = %d\n", g_cfg.gv_conv);
                 if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;   // snprintf returns the untruncated length
                 int fd_a = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-                if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); }
+                if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); adapt_written = 1; }
                 if (!rollback_shave2) {
                     char bmarker[64];
                     snprintf(bmarker, sizeof(bmarker), LOG_DIR "/safe-%s.boot", g_title_id);
@@ -773,8 +784,8 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             if (pec > 0)
                 snprintf(pecbuf, sizeof(pecbuf), "early_crashes = %d\n%s", pec, (pec >= 2) ? "framegen = 0\n" : "");
             int an = snprintf(abuf, sizeof(abuf),
-                              "; auto-generated on early FG crash (flips=%u)\nadapt_ver = 234\n%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
-                              g_flips, g_adapt_shave2_failed ? "shave2_failed = 1\n" : "", pecbuf,
+                              "; auto-generated on early FG crash (flips=%u)\nadapt_ver = 234\n%s%s%sshave_mode = %d\nreg_mode = %d\npace_order = %d\n%s%s",
+                              g_flips, g_adapt_shave2_failed ? "shave2_failed = 1\n" : "", pecbuf, afoff,
                               g_cfg.shave_mode, g_cfg.reg_mode, next_pace,
                               keep_2buf ? "two_buffer = 1\n" : "",
                               keep_vout ? "vout_path = 1\n" : "");
@@ -782,10 +793,20 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 an += snprintf(abuf + an, sizeof(abuf) - (size_t)an, "gv_conv = %d\n", g_cfg.gv_conv);
             if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;   // snprintf returns the untruncated length
             int fd_a = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-            if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); }
+            if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); adapt_written = 1; }
             crash_write_both(fd_c, fd_b,
                 "  SELF-ADAPT: crash during early FG (flips=%u, pace_pre=%d) -> wrote pace_order=%d to %s for next start\n",
                 g_flips, g_last_pace_pre, next_pace, apath);
+        }
+        if (af_off_new) {
+            if (!adapt_written) {   // no rule above rewrote the file: append, the keys already in it stay
+                static const char k_af_off[] = "\naudio_fix_off = 1\n";   // leading \n: the file may lack a final newline
+                int fd_a = sceKernelOpen(apath, 0x209 /*O_WRONLY|O_CREAT|O_APPEND*/, 0666);
+                if (fd_a >= 0) { sceKernelWrite(fd_a, k_af_off, sizeof(k_af_off) - 1u); sceKernelClose(fd_a); }
+            }
+            crash_write_both(fd_c, fd_b,
+                "  SELF-ADAPT: early crash after the audio_fix pre-shave (flips=%u alloc_fail=%u) -> audio_fix_off = 1 in %s for next start\n",
+                g_flips, g_dbg_alloc_fail, apath);
         }
     }
     crash_write_both(fd_c, fd_b, "=== END CRASH REPORT ===\n");
@@ -1506,6 +1527,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             LATE60_NOTE_GAME_ALLOC();
             record_shave_entry(*phys, real_len, len, type);
             g_af_preshave_len = len;
+            g_af_preshave_us = sceKernelGetProcessTime();
             g_mem_tight = 1;
             uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
             (void)acnt;

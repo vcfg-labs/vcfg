@@ -657,6 +657,7 @@ static inline void cusa10249_apply_deferred_tail_if_needed(void) {}
 static size_t g_af_main_t0_len = 0;
 static int g_af_t3_arenas = 0;
 static size_t g_af_preshave_len = 0;
+static uint64_t g_af_preshave_us = 0;
 static inline int cusa04529_audio_fix(void) { return cusa10249_audio_fix(); }
 #endif
 
@@ -711,9 +712,10 @@ static void apply_title_defaults_sim(const char *tid)
     g_cfg.reg_mode = 0;
     g_cfg.pace_order = 0;
     /* cfg_apply_title_defaults: CUSA10249 defaults to 1 on both base PS4 and PS4 Pro (audio_fix=2 is opt-in via config-CUSA10249.ini),
-     * the rest of the CUSA04529 family defaults to 1 on base PS4 only. */
+     * the rest of the CUSA04529 family defaults to 1 on base PS4 only, except CUSA07820 (0: SIGBUS after the pre-shave). */
     g_cfg.audio_fix = (strcmp(g_title_id, "CUSA10249") == 0) ? ((__HAS_CUSA10249_PRO_DEFAULT_AF2__ && g_sim_neo) ? 2 : 1) : 0;
-    if (__HAS_FAMILY_AUDIO_FIX__ && !g_cfg.audio_fix && vcfg_in_family(g_title_id, "CUSA04529") && !g_sim_neo) g_cfg.audio_fix = 1;
+    if (__HAS_FAMILY_AUDIO_FIX__ && !g_cfg.audio_fix && vcfg_in_family(g_title_id, "CUSA04529") && !g_sim_neo &&
+        strcmp(g_title_id, "CUSA07820") != 0) g_cfg.audio_fix = 1;
     if (vcfg_in_family(g_title_id, "CUSA11456")) {
         g_cfg.present_copy = 2;
         g_cfg.two_buffer = 0;
@@ -1199,6 +1201,9 @@ def generate_family_audio_c(traces: list[dict]) -> list[str]:
             reg_i = next(i for i, ev in enumerate(events) if ev["op"] == "reg_buffers")
             first = events[:reg_i] + [events[audio_i]] + [ev for i, ev in enumerate(events[reg_i:], reg_i) if i != audio_i]
             modes.append(("audio_first", 0, None, first))
+        if tid == "CUSA07820":
+            # Defaults to audio_fix=0: an explicit audio_fix=1 keeps the Variant C pre-shave path covered.
+            modes.append(("af1", 0, 1, events))
         for mode, neo, af, evs in modes:
             tag = f"{tkey}_audio_{mode}"
             lines.append(f"    /* Family audio_fix: {tkey} [{mode}] */")
@@ -1292,7 +1297,9 @@ def generate_family_audio_c(traces: list[dict]) -> list[str]:
                         )
                         lines.append(f"            if (r == 0) sceKernelReleaseDirectMemory(p, {elen}ULL);")
                     lines.append("        }")
-            fix_on = mode in ("default", "af2", "audio_first") or (mode == "neo" and tid == "CUSA10249")
+            # CUSA07820 defaults to audio_fix=0 (cfg_apply_title_defaults): only an explicit audio_fix turns it on.
+            default_on = tid != "CUSA07820"
+            fix_on = mode in ("af1", "af2") or (mode in ("default", "audio_first") and default_on) or (mode == "neo" and tid == "CUSA10249")
             if fix_on:
                 variant = 2 if mode == "af2" else 1
                 engaged = expected_preshave(tr, variant)
@@ -1341,7 +1348,7 @@ def generate_family_audio_c(traces: list[dict]) -> list[str]:
                     )
                     if variant == 2:
                         lines.append(f'        ASSERT_MSG(g_sim_map_flex_calls == flex_calls_boot, "{tag}", 907, g_sim_map_flex_calls);')
-                if console_boot and mode in ("default", "audio_first"):
+                if console_boot and mode in ("default", "audio_first", "af1"):
                     # Console boot with the fix: the audio allocation sits right below the 8 MB display buffer at the top.
                     top = int(dm_sz, 16) - 0x800000 - AUDIO_LEN
                     lines.append(f'        ASSERT_MSG(audio_p_last == {hex(top)}LL && g_pre_mem_phys == {hex(top + AUDIO_LEN)}LL, "{tag}", 909, audio_p_last);')

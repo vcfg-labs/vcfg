@@ -65,6 +65,7 @@ def test_classic_adapt_ini_roundtrip() -> None:
         "read_present_copy_raw",
         "read_two_buffer_raw",
         "check_title_version_upgrade",
+        "adapt_audio_fix_latch",
         "load_early_adapt_cfg",
         "safe_path",
         "safe_state_read",
@@ -155,6 +156,10 @@ static volatile int g_fg_off = 0;
 static volatile uint32_t g_mem_hibernate_count = 0;
 static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
+static volatile int g_adapt_audio_fix_off = 0;
+static int g_af_adapt_overridden = 0;
+static size_t g_af_preshave_len = 0;
+static uint64_t g_af_preshave_us = 0, us = 0;
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
 static uint32_t g_last_adapt_sig = 0;

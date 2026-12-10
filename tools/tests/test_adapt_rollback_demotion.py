@@ -97,7 +97,9 @@ __STRUCT__
 static char g_title_id[16] = "CUSA10237";
 static fg_config_t g_cfg;
 static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0;
-static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1;
+static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0;
+static size_t g_af_preshave_len = 0;
+static uint64_t g_af_preshave_us = 0;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0, g_dbg_alloc_fail = 0;
 static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set before the block) */
 #define GAME_OOM_KEEP2_WINDOW_US 10000000ull

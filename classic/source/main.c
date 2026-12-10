@@ -1091,6 +1091,10 @@ static void release_early_gpu(void)
 
 static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
+// adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
+// every adapt writer until the user deletes adapt-<TITLE>.ini or a title version upgrade unlinks it
+// (check_title_version_upgrade: the new game version retries audio_fix); adapt_audio_fix_latch turns audio_fix off.
+static volatile int g_adapt_audio_fix_off __attribute__((unused)) = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
 // ---- late60 game-allocation quiescence recorder ----
@@ -2671,7 +2675,9 @@ static void cfg_apply_title_defaults(fg_config_t *c)
         // without the pre-shave the 0x600000 audio allocation gets a FlexibleMemory-backed chunk and the game is silent.
         // PS4 Pro stays at 0 (audio_fix=1 still opts in): no Pro boot of these titles has been verified with the fix, and the
         // upstream v2.35 notes report a startup crash with the CUSA10249 fix on PS4 Pro.
-        c->audio_fix = 1;
+        // CUSA07820 (dm=0x137200000): SIGBUS ~40 ms after the pre-shave in 10 field crashes, so it defaults to 0
+        // (an explicit audio_fix=1 in the ini still opts in).
+        c->audio_fix = strcmp(g_title_id, "CUSA07820") == 0 ? 0 : 1;
     }
     if (vcfg_in_family(g_title_id, "CUSA11456")) {
         // CUSA11456 / CUSA13323: verified profile M2-R2-P3-T0-F30-TLA (sessions 75649443a28fb1c2 / 3b554846995065e6).
@@ -2772,7 +2778,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     if (hash_io) *hash_io = fnv1a_bytes(*hash_io, buf, (size_t)n);
     int file_manual = is_adapt ? 1 : (strstr(buf, "; per-game profile") ? 0 : 1);
     int raw_pace = -1, raw_shave = -1, raw_reg = -1, raw_post = -1;
-    int raw_adapt_ver = 0, raw_shave2_failed = 0, raw_early_crashes = 0;
+    int raw_adapt_ver = 0, raw_shave2_failed = 0, raw_early_crashes = 0, raw_audio_fix_off = 0;
     char *p = buf;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -2801,6 +2807,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "adapt_ver") == 0) raw_adapt_ver = val;
                 else if (strcmp(key, "shave2_failed") == 0) raw_shave2_failed = (val != 0);
                 else if (strcmp(key, "early_crashes") == 0) raw_early_crashes = val < 0 ? 0 : (val > 99 ? 99 : val);
+                else if (strcmp(key, "audio_fix_off") == 0) raw_audio_fix_off = (val != 0);
                 else if (strcmp(key, "vout_path") == 0) c->vout_path = (val != 0);
                 else if (strcmp(key, "gv_conv") == 0) c->gv_conv = val < -1 ? -1 : (val > 15 ? 15 : val);
                 else if (strcmp(key, "audio_fix") == 0) c->audio_fix = val < 0 ? 0 : (val > 2 ? 2 : val);
@@ -2828,6 +2835,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     }
     if (is_adapt) {
         g_adapt_early_crashes = raw_early_crashes;
+        g_adapt_audio_fix_off = raw_audio_fix_off;
         if (raw_early_crashes >= 2) {
             c->framegen = 0;
             c->mode = 0;
@@ -2940,8 +2948,9 @@ static int save_adapt_ini(void)
         ac.gv_conv = g_gv_cal_winner;
     }
     int cur_ec = g_adapt_early_crashes;
+    int af_off = g_adapt_audio_fix_off ? 1 : 0;   // not reset after 600 flips: a pre-shave crash is a title/console property
     if (!ac.two_buffer && !ac.shave_mode && !ac.reg_mode && !ac.pace_order &&
-        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec) {
+        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !af_off) {
         return 0;
     }
     uint32_t sig = 2166136261u;
@@ -2953,6 +2962,7 @@ static int save_adapt_ini(void)
     sig = fnv1a_bytes(sig, &ac.vout_path, sizeof(ac.vout_path));
     sig = fnv1a_bytes(sig, &ac.gv_conv, sizeof(ac.gv_conv));
     sig = fnv1a_bytes(sig, &cur_ec, sizeof(cur_ec));
+    sig = fnv1a_bytes(sig, &af_off, sizeof(af_off));
     if (sig == g_last_adapt_sig) return 0;
     g_last_adapt_sig = sig;
 
@@ -2965,6 +2975,8 @@ static int save_adapt_ini(void)
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "framegen = 0\n");
     if (g_adapt_shave2_failed > 0 && pos < (int)sizeof(abuf))
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "shave2_failed = 1\n");
+    if (af_off && pos < (int)sizeof(abuf))
+        pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "audio_fix_off = 1\n");
     if (ac.two_buffer > 0 && pos < (int)sizeof(abuf))
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "two_buffer = %d\n", ac.two_buffer);
     if (ac.shave_mode > 0 && pos < (int)sizeof(abuf))
@@ -3005,6 +3017,17 @@ static void cfg_slim(fg_config_t *c)
 // reg_early_defer_apply (this boot only): runtime reg_mode/shave_mode are forced, the user's values live in g_user_*
 // and are what the menu shows and cfg_save_game_ini writes, so config-<CUSA>.ini never gets the forced ones.
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
+static int g_af_adapt_overridden = 0;   // audio_fix value the adapt audio_fix_off latch turned off this boot
+// Adapt audio_fix_off wins over the title default and an explicit audio_fix in the ini. Applied at early load and on
+// every cfg_apply_live (reload / menu save), so a config reload cannot bring the pre-shave back this boot.
+static void adapt_audio_fix_latch(fg_config_t *c)
+{
+    if (!g_adapt_audio_fix_off || !c->audio_fix || strcmp(g_title_id, "CUSA10249") == 0 ||
+        !vcfg_in_family(g_title_id, "CUSA04529"))
+        return;
+    if (!g_af_adapt_overridden) g_af_adapt_overridden = c->audio_fix;   // logged in plugin_load (STAGE): lg()'s stdio faults this early
+    c->audio_fix = 0;
+}
 static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
 {
     fg_config_t slim = *c_in;
@@ -3023,6 +3046,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
         if (__atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
+    adapt_audio_fix_latch(&slim);
     const fg_config_t *c = &slim;
     g_cfg = *c;
     g_fg_off = !c->framegen;
@@ -3272,6 +3296,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.post_mid     = c.post_mid;
     g_cfg.vout_path    = c.vout_path;
     g_cfg.gv_conv      = c.gv_conv;
+    adapt_audio_fix_latch(&c);
     g_cfg.audio_fix    = c.audio_fix;
     g_cfg.below30      = 0;   // SLIM (cfg_slim): no below-30 mode, whatever the file says
     g_cfg.shallow_queue = 0;   // SLIM (cfg_slim): no shallow queue, whatever the file says
@@ -11092,6 +11117,12 @@ static void pad_poll_start(void)
 int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
 {
     if (g_dbg_hooks) crash_handlers_install();
+    if (rate < 0 || rate > 2) {   // valid rates are 0, 1, 2: the kernel's 0x80290001 makes the game assert
+        static int s_sfr_bad_logged;
+        if (!__atomic_exchange_n(&s_sfr_bad_logged, 1, __ATOMIC_RELAXED))
+            lg("SETFLIPRATE bad rate=0x%08x -> ignored\n", (unsigned)rate);
+        return 0;
+    }
     if (g_bench_enabled) return HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), handle, rate);
     int m_raw = read_mode_raw();
     int want4 = (m_raw == 4 || m_raw == 6 || m_raw == 7 || m_raw == 8);
@@ -11269,6 +11300,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
           g_title_id, vcfg_title_family(g_title_id), (int)g_is_neo, (size_t)sceKernelGetDirectMemorySize(),
           g_cfg.shave_mode, g_cfg.reg_mode, g_cfg.pace_order, g_cfg.post_mid);
     if (cusa04529_audio_title()) {
+        if (g_af_adapt_overridden)
+            STAGE("AUDIO_FIX off: crashed after pre-shave (adapt audio_fix_off=1), audio_fix=%d ignored; delete adapt-%s.ini to retry",
+                  g_af_adapt_overridden, g_title_id);
         STAGE("audio_fix=%d", g_cfg.audio_fix);
     }
 #if VCFG_BENCH
