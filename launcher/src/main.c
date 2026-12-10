@@ -3494,7 +3494,9 @@ static int build_beta_zip_ver(const char *cfgdir, const char *cid, const char *f
             fn = head_sz + ml + tail_sz;
         }
         size_t cap_fn = fn > (16u << 20) ? (16u << 20) : fn;
-        if (is_text) {   // private lines left out and IPv4 addresses masked, as in the log bundle and the reports
+        // binary kinds (.bin, .done) stay raw; every other admitted file gets the privacy filter
+        int is_bin = (nl >= 4 && !strcmp(names[i] + nl - 4, ".bin")) || (nl >= 5 && !strcmp(names[i] + nl - 5, ".done"));
+        if (!is_bin) {   // private lines left out and IPv4 addresses masked, as in the log bundle and the reports
             Buf t = { (char *)malloc(cap_fn + 64), 0, cap_fn + 64 };
             if (!t.b) { free(fb); continue; }
             int left_out = bundle_filter_put(&t, fb, 0, cap_fn);
