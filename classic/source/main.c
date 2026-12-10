@@ -11969,9 +11969,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             size_t dm_sz = sceKernelGetDirectMemorySize();
             long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
             const size_t try_sz[3] = { 0x2000000u, 0x1000000u, 0x800000u };
-            // memdiet experiment E2: the early display reserve is 8 MB for every title (one 1080p mid), not 32 MB
-            int start_ti = 2;
-            (void)stream_3buf_early;
+            int start_ti = (stream_3buf_early || cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
             int r = -1;
             for (int ti = start_ti; ti < 3 && !g_pre_mem; ti++) {
                 size_t total = try_sz[ti];
