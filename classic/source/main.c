@@ -1187,7 +1187,7 @@ static int g_np_slim = 0;
 #define NP_SLIM_MARGIN 0x40000u
 // the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
 // (a title without the pool keeps the 4 MB beside its scanout)
-static int g_np_slim_own_flex = 0;   // canvas_np_choose: control + base go to FlexibleMemory (np_slim_own_in_flex held)
+static int g_np_slim_own_flex __attribute__((unused)) = 0;   // canvas_np_choose: control + base go to FlexibleMemory (np_slim_own_in_flex held)
 static inline size_t scan_margin(void) { return g_np_slim && g_cv_np ? (size_t)NP_SLIM_MARGIN : (size_t)0x400000u; }
 static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, long *phys_out)
 {
