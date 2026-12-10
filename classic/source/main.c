@@ -3311,6 +3311,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.gv_conv      = c.gv_conv;
     adapt_audio_fix_latch(&c);
     g_cfg.audio_fix    = c.audio_fix;
+    g_cfg.audio_fix_ini = c.audio_fix_ini;   // the menu can open before cfg_reload_from_disk(1) (pad hook): its Apply keeps the user's value
     g_cfg.below30      = 0;   // SLIM (cfg_slim): no below-30 mode, whatever the file says
     g_cfg.shallow_queue = 0;   // SLIM (cfg_slim): no shallow queue, whatever the file says
     g_cfg.dbg_mark_gen  = c.dbg_mark_gen;
@@ -5749,6 +5750,7 @@ static void cfg_save_game_ini(void)
     fprintf(f, "menu_combo = %u\n", (unsigned)menu_combo_sanitize(c.menu_combo));
     if (c.pro_try) fprintf(f, "pro_try = 1\n");                      // launcher 06 BETA keys: kept by a menu save
     if (c.fg_path) fprintf(f, "fg_path = %d\n", c.fg_path);
+    if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
     fflush(f);
     fclose(f);
     rename(tmp, path);
@@ -10772,9 +10774,12 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     }
     if (edge & PAD_SQUARE) {
         int present_copy = g_cfg.present_copy;
+        int audio_fix = g_cfg.audio_fix, audio_fix_ini = g_cfg.audio_fix_ini;
         cfg_defaults(&g_menu_edit);
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
         g_menu_edit.present_copy = present_copy;  // profile-only option is not reset by the overlay
+        g_menu_edit.audio_fix = audio_fix;            // not a menu row, and the pre-shave already ran: kept, as present_copy
+        g_menu_edit.audio_fix_ini = audio_fix_ini;    // kept too: without it the adapt latch turns the user's audio_fix off
         cfg_apply_live(&g_menu_edit, "menu-defaults");
         g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);

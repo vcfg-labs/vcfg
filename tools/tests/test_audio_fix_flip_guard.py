@@ -5,6 +5,7 @@ the host compiler (config.json llvm_bin, else host clang/cc), as test_shave14.py
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
@@ -350,6 +351,182 @@ class AudioFixReload(unittest.TestCase):
         # audio_fix in the user's ini (audio_fix_ini): the latch keeps it at boot and on reload (fe270cc review, low 2)
         self.assertEqual(self.r["CUSA07820_1u_1"], ["1", "2", "0"])
         self.assertEqual(self.r["CUSA00341_1u_1"], ["1", "2", "0"])
+
+
+SAVE = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include "ini_kv.h"
+__FAMILIES__
+#define LOG_DIR "__LOG_DIR__"
+#define GVL_ON 0x01u
+#define MENU_COMBO_DEFAULT 0x0006u
+#define PAD_SQUARE 0x8000u
+__CFG_T__
+static volatile fg_config_t g_cfg;
+static fg_config_t g_menu_edit;
+static volatile int g_menu_open, g_menu_sel;
+static char g_title_id[16];
+static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
+static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
+static volatile int g_detected_60fps, g_gv_cal_winner = -1;
+static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
+static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
+static volatile int g_opt_notex, g_opt_notpg, g_opt_noanc, g_opt_notp, g_opt_nomf, g_opt_nofgk;
+static volatile int g_dump_mem, g_dump_req;
+static volatile uint32_t g_dump_frame;
+static uint32_t g_hud_packed, g_hud_file_packed;
+static volatile uint32_t g_gv_letters_base;
+static char g_osd_toast[64];
+static uint64_t g_osd_toast_until;
+static int sceKernelOpen(const char *p, int f, int m) { (void)f; (void)m; return open(p, O_RDONLY); }
+static long sceKernelRead(int fd, void *b, size_t n) { return (long)read(fd, b, n); }
+static int sceKernelClose(int fd) { return close(fd); }
+static int sceKernelMkdir(const char *p, int m) { return mkdir(p, (mode_t)m); }
+static uint64_t sceKernelGetProcessTime(void) { return 0; }
+static uint32_t menu_combo_sanitize(uint32_t c) { return c ? c : MENU_COMBO_DEFAULT; }
+static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
+static int file_flags_ex(uint32_t *h) { (void)h; return -1; }
+static int opt_menu_rows_cv(int a, int b, int c, int d, int *vis) { (void)a; (void)b; (void)c; (void)d; vis[0] = 0; return 1; }
+static uint32_t fnv1a_bytes(uint32_t h, const void *data, size_t n)
+{
+    const uint8_t *q = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) { h ^= q[i]; h *= 16777619u; }
+    return h;
+}
+static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
+static void gv_set_letters(uint32_t l) { (void)l; }
+static void lg(const char *f, ...) { (void)f; }
+static void opt_log_effective(const char *why) { (void)why; }
+__FNS__
+
+static void menu_defaults(void)
+{
+    uint32_t edge = PAD_SQUARE;
+    int vis[4], nvis = 1;
+__SQUARE__
+}
+
+static void put(const char *name, const char *text)
+{
+    char p[128]; snprintf(p, sizeof(p), LOG_DIR "/%s", name);
+    FILE *f = fopen(p, "w"); fputs(text, f); fclose(f);
+}
+
+static int ini_af(void)   /* audio_fix in config-<TITLE>.ini: -1 = no key */
+{
+    char p[128], ln[128]; int v = -1;
+    snprintf(p, sizeof(p), LOG_DIR "/config-%s.ini", g_title_id);
+    FILE *f = fopen(p, "r");
+    while (f && fgets(ln, sizeof(ln), f)) if (sscanf(ln, "audio_fix = %d", &v) == 1) break;
+    if (f) fclose(f);
+    return v;
+}
+
+/* boot on CUSA00341 (base PS4, title default audio_fix=1) with adapt audio_fix_off=1 and config-<TITLE>.ini `game` */
+static void boot(const char *game)
+{
+    snprintf(g_title_id, sizeof(g_title_id), "CUSA00341");
+    put("adapt-CUSA00341.ini", "adapt_ver = 234\naudio_fix_off = 1\n");
+    put("config-CUSA00341.ini", game);
+    g_af_adapt_overridden = 0; g_last_disk_hash = 0; g_menu_open = 0;
+    load_early_adapt_cfg();
+}
+
+int main(void)
+{
+    /* the user's audio_fix=1 at boot: kept over the latch */
+    boot("[bb_probe]\naudio_fix = 1\n");
+    printf("early %d %d\n", g_cfg.audio_fix, g_cfg.audio_fix_ini);
+    /* menu opened before the first cfg_reload_from_disk(1), then Apply */
+    g_menu_edit = g_cfg; cfg_apply_live(&g_menu_edit, "menu-apply");
+    printf("early_apply %d\n", g_cfg.audio_fix);
+    cfg_reload_from_disk(1);
+    printf("init %d %d\n", g_cfg.audio_fix, g_cfg.audio_fix_ini);
+    /* (1) the user deletes the key, hot reload: the latch applies again */
+    put("config-CUSA00341.ini", "[bb_probe]\nframegen = 1\n");
+    cfg_reload_from_disk(0);
+    printf("deleted %d %d\n", g_cfg.audio_fix, g_cfg.audio_fix_ini);
+
+    /* (2) menu Save with the user's key: written, and the value after the reload */
+    boot("[bb_probe]\naudio_fix = 1\n");
+    cfg_reload_from_disk(1);
+    g_menu_edit = g_cfg; cfg_apply_live(&g_menu_edit, "menu-save");
+    cfg_save_game_ini();
+    printf("save %d %d %d\n", ini_af(), g_cfg.audio_fix, g_cfg.audio_fix_ini);
+    /* next boot reads the saved file */
+    g_af_adapt_overridden = 0; g_last_disk_hash = 0;
+    load_early_adapt_cfg();
+    printf("save_nextboot %d\n", g_cfg.audio_fix);
+    /* without the user's key: the save writes none, the latch holds */
+    boot("[bb_probe]\nframegen = 1\n");
+    cfg_reload_from_disk(1);
+    cfg_save_game_ini();
+    printf("save_nokey %d %d\n", ini_af(), g_cfg.audio_fix);
+
+    /* (3) menu Defaults keeps the user's audio_fix */
+    boot("[bb_probe]\naudio_fix = 2\n");
+    cfg_reload_from_disk(1);
+    g_menu_open = 1; g_menu_edit = g_cfg;
+    menu_defaults();
+    printf("defaults %d %d %d\n", g_cfg.audio_fix, g_cfg.audio_fix_ini, g_menu_edit.audio_fix);
+    /* Defaults without the user's key: the latched 0 stays */
+    boot("[bb_probe]\nframegen = 1\n");
+    cfg_reload_from_disk(1);
+    g_menu_open = 1; g_menu_edit = g_cfg;
+    menu_defaults();
+    printf("defaults_nokey %d %d\n", g_cfg.audio_fix, g_cfg.audio_fix_ini);
+    return 0;
+}
+"""
+
+
+class AudioFixMenu(unittest.TestCase):
+    """The real config path (parse_ini_file_ex, cfg_reload_from_disk, cfg_save_game_ini, the menu Defaults block) on
+    files in a temp LOG_DIR: the user's audio_fix survives a menu Save and Defaults, a deleted key gives the latch back."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cfg_t = MAIN[MAIN.index("typedef struct {\n    int framegen;"):]
+        cfg_t = cfg_t[:cfg_t.index("} fg_config_t;") + len("} fg_config_t;")]
+        defs = [next(ln for ln in MAIN.splitlines() if ln.startswith(p)) for p in (
+            "static int g_reg_deferred = 0", "static int g_af_adapt_overridden = 0", "static uint32_t g_last_disk_hash = 0")]
+        fns = "\n".join(defs + [extract_function(MAIN, sig) for sig in (
+            "static void cfg_apply_title_defaults(fg_config_t *c)", "static void cfg_defaults(fg_config_t *c)",
+            "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(",
+            "static void apply_adapt_ini(", "static void cfg_slim(fg_config_t *c)",
+            "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(",
+            "static void load_early_adapt_cfg(", "static void cfg_reload_from_disk(int force)",
+            "static void cfg_save_game_ini(void)")])
+        square = braced_block(MAIN, "    if (edge & PAD_SQUARE) {")
+        with tempfile.TemporaryDirectory() as td:
+            src = (SAVE.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns)
+                   .replace("__SQUARE__", square).replace("__LOG_DIR__", td))
+            cls.r = rows(compile_and_run(src))
+
+    def test_early_window(self) -> None:
+        # load_early_adapt_cfg carries audio_fix_ini: a menu Apply before cfg_reload_from_disk(1) keeps the user's value
+        self.assertEqual(self.r["early"], ["1", "1"])
+        self.assertEqual(self.r["early_apply"], ["1"])
+        self.assertEqual(self.r["init"], ["1", "1"])
+
+    def test_deleted_key_latch_applies(self) -> None:
+        self.assertEqual(self.r["deleted"], ["0", "0"])
+
+    def test_menu_save_keeps_user_key(self) -> None:
+        # written to config-<TITLE>.ini, and audio_fix stays 1 after the save's reload
+        self.assertEqual(self.r["save"], ["1", "1", "1"])
+        self.assertEqual(self.r["save_nextboot"], ["1"])
+        self.assertEqual(self.r["save_nokey"], ["-1", "0"])
+
+    def test_menu_defaults_keeps_user_key(self) -> None:
+        self.assertEqual(self.r["defaults"], ["2", "1", "2"])
+        self.assertEqual(self.r["defaults_nokey"], ["0", "0"])
 
 
 class SetFlipRateGuard(unittest.TestCase):
