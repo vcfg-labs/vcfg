@@ -3443,7 +3443,7 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
     while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
     return *t != '0';
 }
-// GOVDEPTH boot flag: 1 when the file exists and its text is on (ss_flag_text), read once in plugin_load
+// GOVDEPTH / OOMADAPT boot flags: 1 when the file exists and its text is on (ss_flag_text), read once in plugin_load
 static int boot_flag_on(const char *path)
 {
     char t[8] = {0};
@@ -11917,11 +11917,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
 #endif
         }
-        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts) and OOMADAPT (debug_hooks.h crash handler): present = on, "0" = off
         if (boot_flag_on(LOG_DIR "/gov_depth")) {
             __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
             STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
                   "canvas GPU time is over 25%% of the game period");
+        }
+        if (boot_flag_on(LOG_DIR "/oom_adapt")) {
+            __atomic_store_n(&g_oom_adapt_on, 1, __ATOMIC_RELEASE);
+            STAGE("oom_adapt: ON (" LOG_DIR "/oom_adapt): a SIGSEGV within 30 s of a refused AllocDM of 16 MB+ writes "
+                  "shave_mode=0 for the next start, a second one framegen=0");
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {

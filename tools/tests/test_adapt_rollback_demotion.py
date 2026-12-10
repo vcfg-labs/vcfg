@@ -105,6 +105,10 @@ static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set
 #define GAME_OOM_KEEP2_WINDOW_US 10000000ull
 static uint64_t us = 0, g_game_oom_us = 0;   /* crash time / last refusal to the game (sceKernelGetProcessTime) */
 static uint32_t g_game_oom_flips = 0;        /* flips at that refusal */
+static size_t g_game_oom_len = 0;
+static int g_oom_adapt_on = 0;               /* OOMADAPT flag (/data/bb_probe/oom_adapt) */
+static uint64_t g_oom_big_us = 0;            /* last refusal of 16 MB or more */
+#define OOM_ADAPT_WINDOW_US 30000000ull
 /* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
 static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
@@ -194,6 +198,27 @@ int main(void) {
     boot(); g_flips = 10; g_dbg_alloc_fail = 0; sim_crash();
     ASSERT(strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
     boot(); ASSERT(g_cfg.shave_mode == 0 && g_adapt_shave2_failed);
+    /* OOMADAPT flag: a SIGSEGV 15 s after a 16 MB+ refusal (late, under shave 2) -> shave 0 (shave2_failed = 1) */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_adapt_on = 1; g_oom_big_us = 10000000; g_game_oom_us = 10000000; g_game_oom_flips = 2900;
+    us = 25000000; g_flips = 3000; g_dbg_alloc_fail = 3; g_cfg.gv_conv = 2; sim_crash();
+    ASSERT(strstr(vfs_adapt, "oom_adapt") && strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
+    ASSERT(!strstr(vfs_adapt, "framegen") && strstr(vfs_adapt, "gv_conv = 2\n"));
+    boot(); ASSERT(g_cfg.shave_mode == 0 && g_cfg.framegen && g_adapt_shave2_failed);
+    /* a second one on that rollback -> FG off as well */
+    sim_crash();
+    ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
+    ASSERT(strcmp(vfs_state, "2\n") == 0);
+    boot(); ASSERT(g_cfg.shave_mode == 0 && !g_cfg.framegen && g_adapt_shave2_failed);
+    /* refusal 40 s before the crash: outside the window, the base rules decide */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_big_us = 10000000; us = 50000000; sim_crash();
+    ASSERT(!strstr(vfs_adapt, "oom_adapt"));
+    /* flag off: unchanged (late ENOMEM under shave 2 keeps 2/2) */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_adapt_on = 0; g_oom_big_us = 10000000; g_game_oom_us = 20000000; us = 25000000; sim_crash();
+    ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n"));
+    g_oom_big_us = 0; g_game_oom_us = 0; g_game_oom_flips = 0; g_cfg.gv_conv = -1;
     /* CUSA13323 at f:0 with alloc_fail > 0 under shave 0: next start shave 2 / reg 2 */
     snprintf(g_title_id, sizeof(g_title_id), "CUSA13323"); vfs_adapt[0] = 0;
     boot(); ASSERT(g_cfg.shave_mode == 0);

@@ -217,7 +217,7 @@ class AudioFixLatch(unittest.TestCase):
         audio = "\n".join(extract_function(HOOKS_H, "static inline __attribute__((unused)) int %s(" % f)
                           for f in ("cusa04529_audio_title", "cusa04529_audio_fix"))
         latch = extract_function(MAIN, "static void adapt_audio_fix_latch(fg_config_t *c)")
-        gate = between(HOOKS_H, "        int af_off_new =", "        if (vcfg_in_family(g_title_id, \"CUSA11456\") &&")
+        gate = between(HOOKS_H, "        int af_off_new =", "        uint64_t big_us = g_oom_big_us;")
         append = braced_block(HOOKS_H, "        if (af_off_new) {")
         src = (AUDIO.replace("__FAMILIES__", FAMILIES)
                .replace("__TITLE_DEFAULTS__", extract_function(MAIN, "static void cfg_apply_title_defaults(fg_config_t *c)"))
@@ -255,9 +255,10 @@ class AudioFixLatch(unittest.TestCase):
     def test_every_adapt_writer_keeps_the_key(self) -> None:
         crash = between(HOOKS_H, 'snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);',
                         '"=== END CRASH REPORT ===\\n"')
-        self.assertEqual(crash.count("sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/"), 3)
-        self.assertEqual(crash.count("adapt_written = 1;"), 3)
-        self.assertEqual(crash.count(", afoff,"), 3)
+        # 4 writers: oom_adapt (flag), CUSA11456 early crash, boot/alloc rollback, early FG crash
+        self.assertEqual(crash.count("sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/"), 4)
+        self.assertEqual(crash.count("adapt_written = 1;"), 4)
+        self.assertEqual(crash.count(", afoff,"), 4)
         save = extract_function(MAIN, "static int save_adapt_ini(void)")
         self.assertIn('"audio_fix_off = 1\\n"', save)
         self.assertIn("!af_off)", save)
