@@ -9810,8 +9810,6 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                    ? 1 : ((!g_known_game && g_dbg_allocs >= 32u) ? 2 : (hi_res ? 4 : 6)))
                 : (stream_3buf ? 1 : ((hi_res || !g_known_game) ? 2 : 3));
             if (max_extra > cap_extra) max_extra = cap_extra;
-            // memdiet experiment E1: one mid buffer for every classic title (as the stream_3buf / CUSA11456 families already run)
-            if (max_extra > 1) max_extra = 1;
             size_t rd_free = 0, rd_need = 0;
             size_t rd_total = (one * (size_t)(mem_tight ? 1 : max_extra) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
             if (one && reg_early_must_defer(rd_total, &rd_free, &rd_need)) {
