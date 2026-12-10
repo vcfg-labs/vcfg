@@ -35,6 +35,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 int gv_search_locked(void);
 #include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
 #include "scanlog.h"   // persistent scan log /data/bb_probe/scan-<CUSA>.txt (queued anywhere, written by io_thread)
+#include "thumb_live.h"   // dev builds only: 64x36 frame thumbnail + motion in probe.log (THUMB), thumb.pgm
 #include "profile_pairs.h"   // pp_pool_tail (motion pairs)
 #include "profile.h"   // one-run game profile /data/bb_probe/profile-<CUSA>-<ver>.bin (copies on io_thread)
 #include "vov_glue.h"
@@ -4205,6 +4206,51 @@ static void canvas_np_report(size_t one, int nm)
 }
 #endif
 
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// thumb (dev builds only): about once a second (every THUMB_EVERY flips) sample the game's flip buffer on the CPU into a
+// 64x36 luma grid and log its mean and the motion against the previous grid, so a test can tell menu / gameplay / a
+// frozen frame (see thumb_live.h; a tiled buffer still gives a stable motion signal). Every THUMB_PGM_EVERY-th grid is
+// also written to /data/bb_probe/thumb.pgm. Statics only; never reads a buffer that VirtualQuery does not show mapped
+// for its whole pitch * height * 4 bytes.
+#define THUMB_EVERY 60u
+#define THUMB_PGM_EVERY 5u
+static uint8_t g_thumb_prev[THUMB_N], g_thumb_cur[THUMB_N];
+static uint32_t g_thumb_n;
+static int g_thumb_have_prev, g_thumb_pgm_warned;
+static void thumb_note(uint32_t idx, const char *src)
+{
+    if (g_flips % THUMB_EVERY || idx >= 16u || !g_bw || !g_bh || g_pitch < g_bw || g_bw > 3840u || g_bh > 2160u) return;
+    uint64_t a = g_buf[idx];
+    size_t bytes = (size_t)g_pitch * (size_t)g_bh * 4u;
+    if (!a || (a & 3u)) return;
+    OrbisKernelVirtualQueryInfo vq;
+    memset(&vq, 0, sizeof(vq));
+    if (sceKernelVirtualQuery((const void *)(uintptr_t)a, 0, &vq, sizeof(vq)) != 0) return;
+    if ((uint64_t)(uintptr_t)vq.unk02 < a + bytes || !(vq.unk04 & 1u)) return;   // not mapped for the whole surface / not readable
+    if (!thumb_sample((const volatile uint32_t *)(uintptr_t)a, g_bw, g_bh, g_pitch, g_thumb_cur)) return;
+    uint32_t motion = g_thumb_have_prev ? thumb_motion_x100(g_thumb_prev, g_thumb_cur) : 0u;
+    g_thumb_n++;
+    lg("THUMB f=%u t=%llu luma=%u motion=%u src=%s\n", g_flips, (unsigned long long)(sceKernelGetProcessTime() / 1000ull),
+       thumb_mean(g_thumb_cur), motion, src);
+    if (g_thumb_n % THUMB_PGM_EVERY == 0) {
+        FILE *f = fopen(LOG_DIR "/thumb.pgm", "wb");
+        if (f) {
+            fprintf(f, "P5\n%u %u\n255\n", THUMB_W, THUMB_H);
+            fwrite(g_thumb_cur, 1, THUMB_N, f);
+            fclose(f);
+        } else if (!g_thumb_pgm_warned) {
+            g_thumb_pgm_warned = 1;
+            lg("THUMB: cannot open %s\n", LOG_DIR "/thumb.pgm");
+        }
+    }
+    memcpy(g_thumb_prev, g_thumb_cur, THUMB_N);
+    g_thumb_have_prev = 1;
+}
+#define THUMB_NOTE(idx, src) thumb_note((idx), (src))
+#else
+#define THUMB_NOTE(idx, src) ((void)0)
+#endif
+
 static void *g_ext_va[8];
 static int g_ext_nm = 0;
 static size_t g_ext_one = 0;   // bytes of each of our scanout buffers (safe_try_activate's one)
@@ -8203,6 +8249,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     uint64_t prev_flip_t = g_last;
     g_flips++;
     MP_CALL(mp_tick(g_flips));   // memprobe summaries (frames 120, 1800, 9000, then every 18000)
+    THUMB_NOTE(index, "game");   // dev builds: frame thumbnail every 60 flips
     if (g_flips == 1) {
 #ifdef VCFG_NETPOOL
         NP_CALL(np_start());   // netpool service thread, once (off unless /data/bb_probe/netpool lists the title)
