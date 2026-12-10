@@ -52,6 +52,7 @@ MAIN_SAFE_ACTIVATE = (
     "        if (alloc_pbuf_history(surf_sz)) g_pcopy_avail = 1;\n"
     "    }\n"
     "}\n"
+    "static size_t neo_tiled_scan_bytes(void) { return 0; }   /* base PS4: the Neo tiled floor is off */\n"
     + extract_between(
         MAIN_C,
         "static size_t safe_surface_stride(void)\n{",

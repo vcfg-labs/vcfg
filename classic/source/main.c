@@ -3783,27 +3783,18 @@ static void safe_refuse(const char *why)
         STAGE("safe mode: state saved -> the next start takes its memory early (a start that does not reach frame %d is then given up)", INJECT_AFTER_FLIPS);
     }
 }
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-// scanpad (dev builds only): every PS4 Pro 1080p canvas start so far ended in a TC write fault at our scanout + 0x800000
-// or + 0x833000, just past the align64-sized buffer. On Neo the T# carries alt_tile_mode (fg8_table.h), whose macro tiles
-// may span more than align64(height) rows. /data/bb_probe/scanpad sizes our scanout to a padded Neo footprint
-// (align256(pitch) * align128(height) * 4) so one console run can prove or rule out the overrun. Read once.
-static int scanpad_on(void)
+// Neo tiled scanout (CUSA04865 console run, 2026-12-10): on a PS4 Pro the T# of a tiled surface carries alt_tile_mode
+// (fg8_table.h), whose macro tiles span more rows than align64(height). The GPU wrote our 1080p scanout at +0x800000,
+// +0x833000 and +0x855000, past the 0x800000 that pitch * align64(height) * 4 gives, and faulted (TC write, App Crash).
+// The game's own colour buffer has 1152 rows (PRODIAG disp cb_alloch). Sized as align256(pitch) * align128(height) * 4
+// (0x900000 at 1080p, 0xa00000 once rounded to 2 MB) the same start ran without a fault. This size is a floor for every
+// scanout we allocate on a Neo tiled surface. 0 = not one (base PS4, or a linear surface): the align64 size stands.
+static size_t neo_tiled_scan_bytes(void)
 {
-    static int s = -1;
-    if (s < 0) {
-        FILE *f = fopen("/data/bb_probe/scanpad", "r");
-        s = f ? 1 : 0;
-        if (f) fclose(f);
-    }
-    return s;
-}
-static size_t scanpad_neo_bytes(void)
-{
+    if (!g_t_is_neo || tile_idx_now() == 8u || g_pitch < 640 || g_bh < 360) return 0;
     size_t raw = (size_t)((g_pitch + 255u) & ~255u) * (size_t)((g_bh + 127u) & ~127u) * 4u;
     return (raw + 0x7FFFFu) & ~(size_t)0x7FFFFu;
 }
-#endif
 // Surface size of one game display buffer: the VA gap between the game's buffers if it matches a single surface,
 // clamped to pitch * aligned_height * 4 so interleaved depth/GBuffer allocations (e.g. CUSA14209 / CUSA36375 16 MB gap,
 // CUSA32836 31.7 MB gap) never over-size our scanout buffers.
@@ -3821,12 +3812,8 @@ static size_t safe_surface_stride(void)
         int clamp_interleaved = (!one || one > surf_sz + 0x100000u || (g_pre_mem && g_pre_size >= surf_sz && g_pre_size < one));
         if (surf_sz >= 0x100000 && clamp_interleaved) one = surf_sz;
     }
-#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-    if (one && g_t_is_neo && tile_idx_now() != 8u && g_pitch >= 640 && g_bh >= 360 && scanpad_on()) {
-        size_t pad = scanpad_neo_bytes();
-        if (pad > one) one = pad;
-    }
-#endif
+    size_t neo = neo_tiled_scan_bytes();   // Neo tiled: never below its footprint (the game's VA gap can be smaller)
+    if (one && neo > one) one = neo;
     return (one < 0x100000 || one > 0x4000000 || (one & 0x7FFF)) ? 0 : one;
 }
 
@@ -4282,8 +4269,8 @@ static void cvmap_note(uint32_t path, uint32_t game_idx, uint32_t mid, uint32_t 
         size_t neo = (size_t)((g_pitch + 255u) & ~255u) * (size_t)((g_bh + 127u) & ~127u) * 4u;
         uint64_t m = g_buf[mid];
         lg("CVMAP start: neo=%d t_neo=%d tidx=%u alt_tile=%d %ux%u pitch=%u one=0x%zx align64=0x%zx neo_pad=0x%zx "
-           "scanpad=%d mbase=%d ngame=%d ext_nm=%d lite=%d np=0x%x\n", g_is_neo, g_t_is_neo, tidx,
-           (g_t_is_neo && tidx != 8u) ? 1 : 0, g_bw, g_bh, g_pitch, g_ext_one, a64, neo, scanpad_on(), g_mbase, g_ngame,
+           "neo_tiled=0x%zx mbase=%d ngame=%d ext_nm=%d lite=%d np=0x%x\n", g_is_neo, g_t_is_neo, tidx,
+           (g_t_is_neo && tidx != 8u) ? 1 : 0, g_bw, g_bh, g_pitch, g_ext_one, a64, neo, neo_tiled_scan_bytes(), g_mbase, g_ngame,
            g_ext_nm, (int)g_cv_lite, (unsigned)g_cv_np);
         for (int i = 0; i < g_ngame && i < 16; i++) lg("CVMAP   game[%d] 0x%llx\n", i, (unsigned long long)g_buf[i]);
         for (int i = 0; i < g_ext_nm; i++) {
@@ -7634,8 +7621,9 @@ static void prodiag_log_frame120(uint32_t handle)
     int bit10  = ((fmt >> 24) == 0x88u) ? 1 : 0;
     size_t surf1 = safe_surface_stride();
     ProMemFit mf;
-    size_t cv_full = 0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
-    size_t cv_lite = 0x800000u + CV_LITE_POOL_HIST + CV_CTL_BYTES + GPU_SZ;
+    size_t cv_scan = surf1 > 0x800000u ? ((surf1 + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) : 0x800000u;   // Neo tiled: 0xa00000
+    size_t cv_full = cv_scan + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
+    size_t cv_lite = cv_scan + CV_LITE_POOL_HIST + CV_CTL_BYTES + GPU_SZ;
     pro_mem_forecast(dm64, dm2m, flex, pool_mb, surf1, cv_full, cv_lite, WORK_SZ_8 + GPU_SZ, g_bw, g_bh, &mf);
     const char *mode_s = (g_inject_on == 8 && mbufs_ready(handle) && !g_detected_60fps)
                          ? (g_pro_try ? "pro_try_classic" : (g_canvas_mode ? "canvas" : "classic"))
@@ -7669,7 +7657,7 @@ static void prodiag_log_frame120(uint32_t handle)
         const char *res = fg_on ? "FG on" : (g_inert_reason[0] ? g_inert_reason : (g_detected_60fps ? "60 fps native" : "FG off"));
         const char *st = g_pro_cv_struck ? "paused" : __atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) ? "armed"
                          : __atomic_load_n(&g_pro_cv_cleared, __ATOMIC_ACQUIRE) ? "cleared" : "none";
-        size_t need = 0x800000u + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
+        size_t need = cv_scan + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
         char pa[200], pb[200];   // the state half and the frame / memory half (STAGE lines hold 259 bytes, lg 383)
         snprintf(pa, sizeof(pa), "try=%d src=%s gate=%s path=%s canvas=%d result='%.48s' strike=%s%s%.40s%s",
                  (int)g_pro_cv_try, g_pro_cv_src == 2 ? "flag" : g_pro_cv_src == 1 ? "switch" : "off",
@@ -9727,6 +9715,11 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                     one = surf_sz;
                     lg("mbufs: using computed surface size 0x%zx from %ux%u (pitch %u)\n", one, g_bw, g_bh, g_pitch);
                 }
+            }
+            size_t neo_one = neo_tiled_scan_bytes();   // Neo tiled: the same floor as safe_surface_stride
+            if (one && neo_one > one) {
+                lg("mbufs: Neo tiled surface: 0x%zx -> 0x%zx (align256(pitch) * align128(height) * 4)\n", one, neo_one);
+                one = neo_one;
             }
             if (one < 0x100000 || one > 0x4000000 || (one & 0x7FFF)) {
                 lg("mbufs: unexpected buffer stride 0x%zx, not extending\n", one);
