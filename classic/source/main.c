@@ -3443,6 +3443,16 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
     while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
     return *t != '0';
 }
+// GOVDEPTH boot flag: 1 when the file exists and its text is on (ss_flag_text), read once in plugin_load
+static int boot_flag_on(const char *path)
+{
+    char t[8] = {0};
+    int fd = sceKernelOpen(path, 0, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
+    sceKernelClose(fd);
+    return ss_flag_text(n > 0 ? t : "");
+}
 static int ss_want(int flag, int canvas, int np_on, int bench, int shave_mode, int reg_mode, int prev_fail, int have_pre)
 {
     if (!flag || !canvas || !np_on || bench || prev_fail || have_pre) return 0;
@@ -11906,6 +11916,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                           "file after the test", g_title_id);
             }
 #endif
+        }
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off
+        if (boot_flag_on(LOG_DIR "/gov_depth")) {
+            __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
+            STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
+                  "canvas GPU time is over 25%% of the game period");
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
