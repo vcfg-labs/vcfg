@@ -41,7 +41,7 @@ class TestNpSlim(unittest.TestCase):
     def test_flag(self) -> None:
         self.assertIn("static int g_np_slim = 0;", self.main)
         self.assertIn("#define NP_SLIM_MARGIN 0x40000u", self.main)
-        self.assertIn("static inline size_t scan_margin(void) { return g_np_slim ? (size_t)NP_SLIM_MARGIN : (size_t)0x400000u; }",
+        self.assertIn("static inline size_t scan_margin(void) { return g_np_slim && g_cv_np ? (size_t)NP_SLIM_MARGIN : (size_t)0x400000u; }",
                       self.main)
         fn = between(self.main, "static void np_slim_note(void)\n{", "\n}\n")
         self.assertIn('sceKernelOpen(LOG_DIR "/np_slim", 0, 0)', fn)
@@ -66,7 +66,9 @@ class TestNpSlim(unittest.TestCase):
     def test_choose(self) -> None:
         ch = between(self.main, "static int canvas_np_choose(size_t one)\n{", "\n}\n")
         self.assertIn("in.margin = g_np_slim ? NP_SLIM_MARGIN : 0u;", ch)
-        own = ch.index("if (g_np_slim && in.flex >= in.own + CV_LITE_FLEX_MARGIN) {")
+        self.assertIn("in.flex = np_flex_avail();", ch)
+        self.assertIn("g_np_slim_own_flex = np_slim_own_in_flex(in.flex);", ch)
+        own = ch.index("if (g_np_slim_own_flex) {")
         self.assertIn("in.lite_flex += in.own;\n            in.own = 0;", ch[own:own + 300])
         self.assertLess(ch.index("in.lite_flex = CV_LITE_FLEX_BYTES;"), own)
         self.assertLess(own, ch.index("form = np_fit(pl, &in);"))
@@ -76,13 +78,13 @@ class TestNpSlim(unittest.TestCase):
 
     def test_own_in_flex(self) -> None:
         act = between(self.main, "static void safe_try_activate(uint32_t handle)", "static uint64_t g_pace_next = 0;")
-        self.assertIn("if (!g_pre_gpu && (stream_3buf || g_np_slim)) {", act)
+        self.assertIn("if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {", act)
         flex = between(self.live, "static void canvas_ctl_flex(void)\n{", "\n}\n")
         self.assertIn("static void *(*cv_ctl_flex_fn)(size_t sz, size_t align) = 0;", self.live)
         self.assertIn("if (cv_ctl || !cv_ctl_flex_fn) return;", flex)
         self.assertIn("cv_ctl = (uint8_t *)cv_ctl_flex_fn(CV_CTL_BYTES, 0x10000u);", flex)
         note = between(self.main, "static void np_slim_note(void)\n{", "\n}\n")
-        self.assertLess(note.index("if (fd < 0) return;"), note.index("cv_ctl_flex_fn = alloc_flex_gpu;"))
+        self.assertLess(note.index("if (fd < 0) return;"), note.index("cv_ctl_flex_fn = np_slim_ctl_flex;"))
         self.assertIn("cv_ctl_phys = -1L;", flex)   # free_dm_block unmaps it as FlexibleMemory
         alloc = between(self.live, "static int canvas_ctl_alloc(void)\n{", "\n}\n")
         self.assertLess(alloc.index("canvas_ctl_flex();"), alloc.index("alloc_dm_range("))
@@ -165,6 +167,108 @@ int main(void) {
         for m in range(3):
             for i in range(3):
                 self.assertLess(got[(1, m, i)][0], got[(0, m, i)][0])
+
+    def test_runtime_gates(self) -> None:
+        """Compiled: the flex test shared by need / fit / allocation sites, and scan_margin per netpool state."""
+        cc = next((shutil.which(c) for c in ("clang", "cc", "gcc") if shutil.which(c)), None)
+        if not cc:
+            self.skipTest("no host C compiler")
+        plan = read("canvas_plan.h")
+        defs = "".join(m.group(0) + "\n" for m in re.finditer(r"^#define CV_[A-Z0-9_]+ [0-9]+u$", plan, re.M))
+        ctl = re.search(r"^#define CV_CTL_BYTES (0x[0-9a-fA-F]+u)$", self.live, re.M).group(1)
+        base = re.search(r"^#define GPU_SZ_BASE (0x[0-9a-fA-F]+u)$", self.main, re.M).group(1)
+        lite = "".join(re.search(rf"^#define {n} .*$", self.live, re.M).group(0) + "\n"
+                       for n in ("CV_LITE_POOL_RING", "CV_720_SURFACE"))
+        margin = re.search(r"^#define CV_LITE_FLEX_MARGIN .*$", self.main, re.M).group(0)
+        scan = re.search(r"^static inline size_t scan_margin\(void\).*$", self.main, re.M).group(0)
+        src = (
+            "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n" + defs
+            + f"#define CV_CTL_BYTES {ctl}\n#define GPU_SZ_BASE {base}\n#define NP_SLIM_MARGIN 0x40000u\n" + lite
+            + margin + "\nstatic int g_np_slim, g_np_slim_own_flex; static uint32_t g_cv_np; static int flex_calls;\n"
+            + "static void *alloc_flex_gpu(size_t sz, size_t al) { (void)sz; (void)al; flex_calls++; return (void *)1; }\n"
+            + scan + "\n"
+            + between(self.main, "static inline int np_slim_own_in_flex(size_t flex)\n{", "\n}\n") + "\n}\n"
+            + between(self.main, "static void *np_slim_ctl_flex(size_t sz, size_t align)\n{", "\n}\n") + "\n}\n"
+            + between(self.np, "#define NP_NG 5", "#define NP_ALIGN")
+            + between(self.np, "typedef struct {\n    uint32_t mask;", "} NpPlan;") + "} NpPlan;\n"
+            + between(self.np, "typedef struct {\n    uint64_t scan;", "/* the rule of main.c canvas_dm_fits")
+            + between(self.np, "static int np_dm_fits(const NpFitIn *in, uint64_t rest)\n{", "\n}\n") + "\n}\n"
+            + between(self.np, "static int np_fit(const NpPlan *p, const NpFitIn *in)\n{", "\n}\n") + "\n}\n"
+            + between(self.main, "static size_t avail_need_of(size_t one, size_t rest, int slim)\n{", "\n}\n") + "\n}\n"
+            + between(self.main, "static size_t avail_need_rest(uint32_t mask)\n{", "\n}\n") + "\n}\n"
+            + between(self.main, "static size_t avail_need_flex(size_t one, size_t rest, size_t flex)\n{", "\n}\n") + "\n}\n"
+            + r"""
+/* canvas_np_choose's fill of the fit input, flex given */
+static int fits(size_t one, uint64_t free, uint64_t flex, uint32_t mask) {
+    NpPlan p = {0}; p.mask = mask;
+    NpFitIn in = {0};
+    in.scan = ((uint64_t)one + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;
+    in.dm_big = in.dm_64k = free; in.own = CV_CTL_BYTES + GPU_SZ_BASE;
+    in.hist = CV_CODE_OFFSET - CV_HISTORY_OFFSET; in.lite_ring = CV_LITE_POOL_RING;
+    in.flex = flex; in.lite_flex = 0x10000u; in.flex_margin = CV_LITE_FLEX_MARGIN;
+    in.margin = g_np_slim ? NP_SLIM_MARGIN : 0u;
+    g_np_slim_own_flex = np_slim_own_in_flex(in.flex);
+    if (g_np_slim_own_flex) { in.lite_flex += in.own; in.own = 0; }
+    return np_fit(&p, &in) != NP_FIT_NONE;
+}
+int main(void) {
+    const size_t one = 0x800000u, own = CV_CTL_BYTES + GPU_SZ_BASE;
+    const size_t ok = 1ull << 32, lo = own + CV_LITE_FLEX_MARGIN - 1u;
+    g_np_slim = 1;
+    /* flex short: own in the need, np_fit on DM own, at the need and 64 KB below */
+    size_t n = avail_need_flex(one, 0, lo);
+    printf("short %d 0x%zx %d %d\n", np_slim_own_in_flex(lo), n, fits(one, n, lo, NP_ALL), fits(one, n - 0x10000u, lo, NP_ALL));
+    /* history-only form: the rest is big, so own in the need shows */
+    const uint32_t hm = 1u << NP_G_HISTORY;
+    size_t hs = avail_need_flex(one, avail_need_rest(hm), lo), ho = avail_need_flex(one, avail_need_rest(hm), ok);
+    printf("hist 0x%zx 0x%zx %d %d %d %d\n", hs, ho, fits(one, hs, lo, hm), fits(one, hs - 0x10000u, lo, hm),
+           fits(one, ho, ok, hm), fits(one, ho - 0x10000u, ok, hm));
+    /* flex ok: the current behaviour (own out of the need) */
+    n = avail_need_flex(one, 0, ok);
+    printf("ok %d 0x%zx %d %d\n", np_slim_own_in_flex(ok), n, fits(one, n, ok, NP_ALL), fits(one, n - 0x10000u, ok, NP_ALL));
+    /* flex exactly at the test */
+    printf("edge %d %d\n", np_slim_own_in_flex(own + CV_LITE_FLEX_MARGIN), np_slim_own_in_flex(lo));
+    /* scan_margin: slim + non-netpool title, slim + netpool, no flag */
+    g_cv_np = 0; printf("margin_non_np 0x%zx\n", scan_margin());
+    g_cv_np = 1; printf("margin_np 0x%zx\n", scan_margin());
+    g_np_slim = 0; printf("margin_off 0x%zx\n", scan_margin());
+    /* control / base block: flex only on the netpool layout whose fit counted them there */
+    g_np_slim = 1; g_cv_np = 0; g_np_slim_own_flex = 1; flex_calls = 0;
+    void *a = np_slim_ctl_flex(1, 1);
+    g_cv_np = 1; g_np_slim_own_flex = 0; void *b = np_slim_ctl_flex(1, 1);
+    g_np_slim_own_flex = 1; void *c = np_slim_ctl_flex(1, 1);
+    printf("ctl %d %d %d calls %d\n", a != 0, b != 0, c != 0, flex_calls);
+    /* slim off: the need as before the flag */
+    g_np_slim = 0; printf("off 0x%zx 0x%zx\n", avail_need_flex(one, 0, ok), avail_need_of(one, 0, 0));
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as d:
+            c = pathlib.Path(d) / "np_slim_rt.c"
+            c.write_text(src, encoding="utf-8")
+            exe = pathlib.Path(d) / "np_slim_rt"
+            r = subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o",
+                                str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30).stdout.strip().split("\n")
+        short = out[0].split()
+        okl = out[2].split()
+        # flex short: not in flex, own counted (need = scan 8 MB + max(margin, own)), fits at the need only
+        self.assertEqual(short[:2], ["short", "0"])
+        self.assertEqual((short[3], short[4]), ("1", "0"))
+        # flex ok: in flex, own not counted (8 MB + NP_SLIM_MARGIN), fits at the need only
+        hist = out[1].split()
+        self.assertEqual(int(hist[1], 16) - int(hist[2], 16), 0x20000 + 0x20000)   # short: control + base counted
+        self.assertEqual(hist[3:], ["1", "0", "1", "0"])                           # fits at its need, not 64 KB below
+        self.assertEqual(okl[:3], ["ok", "1", "0x840000"])
+        self.assertEqual((okl[3], okl[4]), ("1", "0"))
+        self.assertEqual(out[3], "edge 1 0")
+        self.assertEqual(out[4], "margin_non_np 0x400000")
+        self.assertEqual(out[5], "margin_np 0x40000")
+        self.assertEqual(out[6], "margin_off 0x400000")
+        self.assertEqual(out[7], "ctl 0 0 1 calls 1")
+        self.assertEqual(out[8], "off 0xc00000 0xc00000")
 
 
 if __name__ == "__main__":

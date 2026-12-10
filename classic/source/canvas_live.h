@@ -2105,8 +2105,9 @@ static void canvas_ego_window(int frames)
 }
 #endif
 
-/* np_slim (main.c np_slim_note sets it to alloc_flex_gpu): the control block in FlexibleMemory first, game
-   DirectMemory only when that fails; 0 = no flag, the block stays in game DirectMemory as before */
+/* np_slim (main.c np_slim_note sets it to np_slim_ctl_flex): the control block in FlexibleMemory first, game
+   DirectMemory when that fails or returns 0 (no netpool layout, or FlexibleMemory short: np_slim_own_in_flex);
+   0 = no flag, the block stays in game DirectMemory as before */
 static void *(*cv_ctl_flex_fn)(size_t sz, size_t align) = 0;
 static void canvas_ctl_flex(void)
 {

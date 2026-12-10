@@ -1185,7 +1185,10 @@ static int g_dm_no_flex = 0;
 // of 2 MB (VideoOut 64 KB alignment unproven: logged). 0: every rule as before.
 static int g_np_slim = 0;
 #define NP_SLIM_MARGIN 0x40000u
-static inline size_t scan_margin(void) { return g_np_slim ? (size_t)NP_SLIM_MARGIN : (size_t)0x400000u; }
+// the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
+// (a title without the pool keeps the 4 MB beside its scanout)
+static int g_np_slim_own_flex = 0;   // canvas_np_choose: control + base go to FlexibleMemory (np_slim_own_in_flex held)
+static inline size_t scan_margin(void) { return g_np_slim && g_cv_np ? (size_t)NP_SLIM_MARGIN : (size_t)0x400000u; }
 static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, long *phys_out)
 {
     long phys = 0; void *addr = NULL;
@@ -4215,12 +4218,35 @@ static int np_720_flag(void)
 // 0x800000 on a base PS4 -> 12 MB; on a Neo the larger tiled 0xa00000 -> 14 MB (the linear rule needs the attributes).
 // np720: the 720p one (CV_720_SURFACE, 4 MB rounded) -> 8 MB.
 // slim (np_slim): NP_SLIM_MARGIN, control + base in FlexibleMemory, the np720 scanout 64 KB-rounded.
+// np_slim: control + base leave game DirectMemory only when FlexibleMemory holds them with the lite margin (flex = the
+// available FlexibleMemory); canvas_np_choose, avail_need_bytes and the allocation sites use this one test
+static inline int np_slim_own_in_flex(size_t flex)
+{
+    return g_np_slim && flex >= (size_t)CV_CTL_BYTES + GPU_SZ_BASE + CV_LITE_FLEX_MARGIN;
+}
+static size_t np_flex_avail(void)
+{
+    size_t flex_av = 0;
+    int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
+    return fq == 0 ? flex_av : 0;
+}
+// control + base in the netpool allocation sites: FlexibleMemory first only on the netpool layout whose fit counted them there
+static void *np_slim_ctl_flex(size_t sz, size_t align)
+{
+    return g_cv_np && g_np_slim_own_flex ? alloc_flex_gpu(sz, align) : NULL;
+}
 static size_t avail_need_of(size_t one, size_t rest, int slim)
 {
     size_t al = slim && one == CV_720_SURFACE ? 0x10000u : 0x200000u;
     size_t scan = (one + al - 1u) & ~(al - 1u), margin = slim ? NP_SLIM_MARGIN : 0x400000u;
     if (!slim) rest += CV_CTL_BYTES + GPU_SZ_BASE;
     return scan + (rest > margin ? rest : margin);
+}
+// the need for the flag as it is: np_slim counts control + base unless FlexibleMemory holds them (canvas_np_choose's test)
+static size_t avail_need_flex(size_t one, size_t rest, size_t flex)
+{
+    if (g_np_slim && !np_slim_own_in_flex(flex)) rest += CV_CTL_BYTES + GPU_SZ_BASE;
+    return avail_need_of(one, rest, g_np_slim);
 }
 // the rest beside the scanout for a plan mask (np_fit's forms); (size_t)-1: no form
 static size_t avail_need_rest(uint32_t mask)
@@ -4257,7 +4283,7 @@ static size_t avail_need_bytes(void)
         known = one != 0;
     }
     if (!one) one = neo ? 0xA00000u : 0x800000u;
-    size_t need = avail_need_of(one, rest, g_np_slim);
+    size_t need = avail_need_flex(one, rest, np_flex_avail());
     if (logged != need) {
         logged = need;
         lg("avail_need: on, the late AvailableDirectMemorySize cut is 0x%zx (netpool form %s, scanout 0x%zx: %s)\n", need,
@@ -4275,7 +4301,7 @@ static void np_slim_note(void)
     g_np_slim = fd >= 0;
     if (fd < 0) return;
     sceKernelClose(fd);
-    cv_ctl_flex_fn = alloc_flex_gpu;
+    cv_ctl_flex_fn = np_slim_ctl_flex;
     lg("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000), control + base 0x%x in FlexibleMemory "
        "first, np720 scanout on the 64 KB grid; netpool rung needs in game DirectMemory: 1080p linear 0x%zx (was 0x%zx), "
        "Neo tiled 0x%zx (was 0x%zx), np720 0x%zx (was 0x%zx)\n", NP_SLIM_MARGIN, CV_CTL_BYTES + GPU_SZ_BASE,
@@ -4301,12 +4327,10 @@ static int canvas_np_choose(size_t one)
                 st == NP_PENDING ? "the pool is not there yet" : "the service did not start");
     } else {
         NpFitIn in;
-        size_t flex_av = 0;
-        int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         in.scan = ((uint64_t)one + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;
         in.dm_big = dm_avail(0x200000u);
         in.dm_64k = dm_avail(0x10000u);
-        in.flex = fq == 0 ? flex_av : 0;
+        in.flex = np_flex_avail();
         in.own = CV_CTL_BYTES + GPU_SZ_BASE;
         in.hist = CV_CODE_OFFSET - CV_HISTORY_OFFSET;
         in.lite_ring = CV_LITE_POOL_RING;
@@ -4314,7 +4338,8 @@ static int canvas_np_choose(size_t one)
         in.flex_margin = CV_LITE_FLEX_MARGIN;
         in.have_reserve = g_pre_mem && g_pre_size >= one;
         in.margin = g_np_slim ? NP_SLIM_MARGIN : 0u;   // np_slim: NP_SLIM_MARGIN beside the scanout (0: the 4 MB)
-        if (g_np_slim && in.flex >= in.own + CV_LITE_FLEX_MARGIN) {
+        g_np_slim_own_flex = np_slim_own_in_flex(in.flex);
+        if (g_np_slim_own_flex) {
             // np_slim: control + base go to FlexibleMemory first (canvas_ctl_alloc, safe_try_activate): not in game DM
             in.lite_flex += in.own;
             in.own = 0;
@@ -5369,7 +5394,7 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
-    if (!g_pre_gpu && (stream_3buf || g_np_slim)) {   // np_slim: the base block in FlexibleMemory first
+    if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
         g_pre_gpu_phys = -1;
     }
