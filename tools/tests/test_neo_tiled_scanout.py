@@ -122,6 +122,19 @@ class TestNeoTiledScanout(unittest.TestCase):
         i = self.main.index("static int scan_lin_want(void)")
         self.assertGreater(self.main.rfind("#endif", 0, i), self.main.rfind(DEV, 0, i), "scan_lin must not be dev-gated")
 
+    def test_scan_lin_size_format_gate(self) -> None:
+        fn = self.block("static int scan_lin_want(void)\n{")
+        gate = "if (g_bw > 1920 || g_bh > 1080 || (g_attr.format >> 24) == 0x88u) return 0;"
+        self.assertIn(gate, fn)
+        self.assertGreater(fn.index(gate), fn.index("g_cv_720) return 0;"))
+        self.assertLess(fn.index(gate), fn.index("fopen("))
+
+        def want(w: int, h: int, fmt: int) -> int:   # model of the gate, Neo tiled mode 8 title
+            return 0 if w > 1920 or h > 1080 or (fmt >> 24) == 0x88 else 1
+        self.assertEqual(want(3200, 1800, 0x88000000), 0)   # CUSA00557: VideoOut refused linear 0x80290001
+        self.assertEqual(want(1920, 1080, 0x80000000), 1)   # CUSA04865
+        self.assertEqual(want(1920, 1080, 0x88000000), 0)
+
     def test_late_group_linear(self) -> None:
         act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
                         self.main.index("\nstatic uint64_t g_pace_next = 0;")]

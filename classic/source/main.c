@@ -3868,6 +3868,8 @@ static int scan_lin_want(void)
     static int off = -1;
     uint32_t tidx = tile_idx_now();   // also sets g_t_is_neo
     if (!g_t_is_neo || g_attr.tilingMode != 0 || tidx == 8u || g_inject_on != 8 || g_cv_720) return 0;
+    // linear scanout is validated only at 1080p 8-bit: VideoOut refused 3200x1800 10-bit linear (0x80290001)
+    if (g_bw > 1920 || g_bh > 1080 || (g_attr.format >> 24) == 0x88u) return 0;
     if (off < 0) {
         FILE *f = fopen("/data/bb_probe/scan_tiled", "r");
         off = f ? 1 : 0;
