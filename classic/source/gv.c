@@ -2092,7 +2092,7 @@ out:
 uint32_t *gv_emit_eof(uint32_t *p, uint32_t seq, uint32_t slot)
 {
     (void)seq;
-    if (!g_live || !R.begun || g_freeze) return p;
+    if (!g_live || !R.begun || g_freeze || !g_gvo) return p;
     if (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) return p;
     volatile uint64_t *ts = (volatile uint64_t *)GVO(GVO_TS + slot * 32u);
     p = ts_eop(p, &ts[0]);

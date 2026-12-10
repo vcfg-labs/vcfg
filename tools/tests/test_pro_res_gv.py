@@ -178,6 +178,8 @@ int main(void) {
     /* the classic pass would now emit into GVO(GVO_TS + slot * 32) */
     ASSERT(g_live == 1 && g_gvo == NULL);
     ASSERT((uintptr_t)GVO(GVO_TS + 1u * 32u) == 0x59520u);
+    /* gv_emit_eof must not touch GVO memory when g_gvo is NULL: returns p unchanged (was the CUSA00557 fault 0x59520) */
+    ASSERT(gv_emit_eof(dcb, 1u, 1u) == dcb);
     printf("MECH_OK\n");
     return 0;
 }
@@ -219,6 +221,7 @@ int main(void) {
     g_started = 0; g_live = 0;
     gv_scan_only_start();
     ASSERT(gv_scan_only_on() == 1 && gv_canvas_disarm() == 0);
+
     printf("FIXED_OK\n");
     return 0;
 }
