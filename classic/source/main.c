@@ -587,6 +587,7 @@ static volatile int g_is_neo = -1;
 static volatile int g_pro_cv_try = 0;      // PROPATH: this Pro start runs the canvas try (FG PATH AUTO / NEW, fgpath.h fgp_pro_start)
 static volatile int g_pro_cls = 0;         // PROPATH: a Pro start on classic 2.36 with the classic strike + watchdog
 static int g_pro_cls_off = 0;              // PROPATH: ... whose classic strike is on the disk: FG off, native
+static int g_gv_boot_m8 = 0;               // plugin_load: mode 8 outside bench; pro_res_classic_now re-arms gv with it
 static int g_ladder_cv_denied = 0;         // canvas denied for the title (cv_denied_title): the frame-120 ladder reason
 static const char *g_pro_cls_why = 0;      // PROPATH: why this Pro start is classic (the ladder line, the notice)
 static const char *volatile g_pro_strike_kind = "pro_try";   // PROPATH: strike file of this start: pro_try (canvas) / pro_cls (classic)
@@ -9409,6 +9410,10 @@ static void pro_res_classic_now(uint32_t fmt)
         STAGE("PROPATH: %ux%u is not 1920x1080 -> classic 2.36: failed to arm " LOG_DIR "/pro_cls-%s.strike -> refusing (FG off)",
               g_bw, g_bh, g_title_id);
     }
+    // plugin_load armed gv for the canvas (probe: no GVO memory, yet gv_start sets g_live); the classic pass emits into
+    // GVO (gv_emit_eof faulted at 0x59520, CUSA00557 force_fg): the classic boot's arming instead
+    gv_canvas_disarm();
+    if (g_gv_boot_m8 && !g_pro_cls_off) gv_load(alloc_gv_dm);
 }
 #endif
 
@@ -11733,6 +11738,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 if (want) ss_take_reserve();
             }
         }
+#ifdef PRODIAG_ENABLED
+        g_gv_boot_m8 = m == 8 && !g_bench_enabled;   // pro_res_classic_now re-arms gv for classic with it
+#endif
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try && !g_pro_cls_off) gv_load(alloc_gv_dm);
         if (m == 8 && (g_canvas_mode || g_pro_try)) vn_fg_hold();   // the search messages wait for the frame-120 decision
         if (m == 8 && (g_canvas_mode || g_pro_try)) { GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)

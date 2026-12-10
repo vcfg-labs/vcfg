@@ -6311,13 +6311,11 @@ void gv_scan_only_start(void)
        g_title, g_appver, GV_SCAN_ONLY_GAMES);
 }
 
-void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
+// the probe arming of gv_probe_load / gv_cam_load / gv_egomo_load and the scan state after it, back to a fresh load
+// (g_lock held by the caller); gv_scan_only_stop and gv_canvas_disarm
+static void gv_probe_reset_locked(void)
 {
-    if (!g_scan_only) return;
-    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     __atomic_store_n(&g_live, 0, __ATOMIC_RELEASE);
-    g_scan_only = 0;
-    g_scan_only_t0 = 0;
     g_started = 0;
     g_probe = 0;
     g_armed = 0;
@@ -6364,9 +6362,34 @@ void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
     g_mvw_gaveup = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
+}
+
+void gv_scan_only_stop(void *(*alloc)(size_t len, size_t align, int type))
+{
+    if (!g_scan_only) return;
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    __atomic_store_n(&g_live, 0, __ATOMIC_RELEASE);
+    g_scan_only = 0;
+    g_scan_only_t0 = 0;
+    gv_probe_reset_locked();
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     lg("GVS scan-only stop: title %s -> restoring live canvas probe state\n", g_title);
     if (alloc) { gv_probe_load(alloc); gv_egomo_load(alloc); }
+}
+
+// #84 PROPATH: plugin_load armed the canvas probe (no GVO memory: gv_start's probe branch sets g_live without it), then
+// RegisterBuffers moved the launch to classic 2.36. The classic pass emits into GVO (gv_emit_eof), so the canvas arming
+// is dropped here and main.c arms classic with gv_load, as a classic boot does. Before gv_start only.
+int gv_canvas_disarm(void)
+{
+    if (g_started || g_scan_only) return 0;
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    int was = g_probe || g_armed;
+    gv_probe_reset_locked();
+    g_camcb = 0; g_cammv = 0; g_camcap = 0; g_camrun = 0; g_camraw = 0;
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    if (was) lg("GV: canvas probe disarmed (the launch moved to classic 2.36 before its first flip)\n");
+    return was;
 }
 
 // ---- camnet (cam_mv): the canvas side of the camera follow (gvcam.h) ----
