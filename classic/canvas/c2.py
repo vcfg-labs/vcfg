@@ -232,6 +232,16 @@ def _ld4f(k, d, byte):
     return [a0, a1, b0, b1]
 
 
+# lowbit (graph.LOWBIT): corrected_flow is FP16 (8 B per texel); these take the texel index and read / write it through
+# IR.read / store_vector. The FP32 path keeps its original instruction order.
+def _cf_half(k):
+    return k.buffers['corrected_flow'].itemsize == 2
+
+
+def _cf_ld(k, t, chans=range(4)):
+    return [k.read('corrected_flow', k.op('add', k.op('shl', t, 2), c)) for c in chans]
+
+
 def _st4f(k, d, byte, vals):
     vec = k.vec(vals)
     k.e(f'  call void @llvm.amdgcn.raw.buffer.store.v4f32(<4 x float> {vec},<4 x i32> {d},i32 {byte},i32 0,i32 0)')
@@ -301,6 +311,8 @@ def _anchor_later(k, cx, cy, tap_b, tap_all):
 
 
 def _anchor_cf(k, cx, cy):
+    if _cf_half(k):
+        return _anchor_later(k, cx, cy, lambda t: _cf_ld(k, t, (2, 3)), lambda t: _cf_ld(k, t))
     cf = k.vd('corrected_flow')
     return _anchor_later(k, cx, cy,
                          lambda t: _ld2f(k, cf, k.op('add', k.op('shl', t, 4), 8)),
@@ -545,7 +557,7 @@ def c2_tp_cost(k, s):
     qt = _qfp_ld4(k, s, ti)
     _st4f(k, _cdesc(k, s, 'tp_qt'), k.op('shl', i, 4), qt)
 
-    q = _ld4f(k, k.vd('corrected_flow'), k.op('shl', i, 4))
+    q = _cf_ld(k, i) if _cf_half(k) else _ld4f(k, k.vd('corrected_flow'), k.op('shl', i, 4))
 
     def pix_cost(fv):
         wa = q_sample(k, 'a4', x, y, fv[0], fv[1], 7)
@@ -643,7 +655,10 @@ def c2_tp_pick(k, s):
     k.e('tp_write:')
     pos = k.index(0, x, y, QW, QH)
     b16 = k.op('shl', pos, 4)
-    _st4f(k, k.vd('corrected_flow'), b16, _ld4f(k, _cdesc(k, s, 'tp_qt'), b16))
+    if _cf_half(k):
+        k.store_vector('corrected_flow', pos, _ld4f(k, _cdesc(k, s, 'tp_qt'), b16))
+    else:
+        _st4f(k, k.vd('corrected_flow'), b16, _ld4f(k, _cdesc(k, s, 'tp_qt'), b16))
 
 
 def c2_anchor(k, s):
@@ -674,7 +689,7 @@ def c2_anchor(k, s):
 def c2_splat(k, s):
     _setup(k)
     i, x, y = PC._reset_gate(k, QW, QH)
-    qf = _ld4f(k, k.vd('corrected_flow'), k.op('shl', i, 4))
+    qf = _cf_ld(k, i) if _cf_half(k) else _ld4f(k, k.vd('corrected_flow'), k.op('shl', i, 4))
     _st2f(k, _cdesc(k, s, 'qfp_a'), k.op('shl', i, 3), qf[0], qf[1])
     b4 = k.op('shl', i, 2)
     PC._stf(k, _cdesc(k, s, 'qfp_bx'), b4, qf[2])
@@ -702,8 +717,11 @@ def c2_resolve(k, s):
     dxb, dyb = _vec_d(k, vbx, vby)
     vax, vay = PC._vprev(k, s, src_a, None)
     dxa, dya = _vec_d(k, k.fs(f(0), vax), k.fs(f(0), vay))
-    _st4f(k, k.vd('corrected_flow'), k.op('shl', i, 4),
-          [k.fm(dxb, f(.5)), k.fm(dyb, f(.5)), k.fm(dxa, f(.5)), k.fm(dya, f(.5))])
+    if _cf_half(k):
+        k.store_vector('corrected_flow', i, [k.fm(dxb, f(.5)), k.fm(dyb, f(.5)), k.fm(dxa, f(.5)), k.fm(dya, f(.5))])
+    else:
+        _st4f(k, k.vd('corrected_flow'), k.op('shl', i, 4),
+              [k.fm(dxb, f(.5)), k.fm(dyb, f(.5)), k.fm(dxa, f(.5)), k.fm(dya, f(.5))])
 
 
 def c2_feat(k, s):
@@ -857,8 +875,11 @@ def c2_cf(k, s):
     dxb, dyb = _vec_d(k, vbx, vby)
     vax, vay = PC._vprev(k, s, src_a, None)
     dxa, dya = _vec_d(k, k.fs(f(0), vax), k.fs(f(0), vay))
-    _st4f(k, k.vd('corrected_flow'), k.op('shl', i, 4),
-          [k.fm(dxb, f(.5)), k.fm(dyb, f(.5)), k.fm(dxa, f(.5)), k.fm(dya, f(.5))])
+    if _cf_half(k):
+        k.store_vector('corrected_flow', i, [k.fm(dxb, f(.5)), k.fm(dyb, f(.5)), k.fm(dxa, f(.5)), k.fm(dya, f(.5))])
+    else:
+        _st4f(k, k.vd('corrected_flow'), k.op('shl', i, 4),
+              [k.fm(dxb, f(.5)), k.fm(dyb, f(.5)), k.fm(dxa, f(.5)), k.fm(dya, f(.5))])
 
 
 def c2_out(k, s):

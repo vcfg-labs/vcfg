@@ -16,6 +16,7 @@ class Buffer:
     first: int
     last: int
     offset: int = 0
+    signed: bool = False      # itemsize 1 only: SNORM8 instead of UNORM8 (emit.py read8 / pack8)
 
     @property
     def count(self):
@@ -26,8 +27,16 @@ class Buffer:
     def size(self):
         return self.count*self.itemsize
 
+# lowbit (build.py --lowbit): narrower storage of the buffers whose range allows it. Masks UNORM8 (still_history4 SNORM8:
+# the -1 sentinel of the hud pass), a4 / b4 RGBA8 UNORM, the flow fields and the RIFE state FP16. ga4 / gb4 (unbounded),
+# flowtex and changed8 (signed, +-1.1) keep their formats.
+LOWBIT={**{n:1 for n in ('protect4','zero_cost4','lk_confidence','zero_evidence4','zero_weight','masktex','static4',
+                         'previous_static4','still_history4','a4','b4')},
+        **{n:2 for n in ('corrected_flow','half0','half1','half2','state')}}
+LOWBIT_SIGNED=('still_history4',)
+
 def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, edge_history=False, depth=None, mv=False,
-               pc=False):
+               pc=False, lowbit=False):
     buffers={}
     steps=[]
     def tensor(name,shape,itemsize=4):
@@ -180,6 +189,11 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
             step(name,name,[],[])
         for name in TR_PASSES:
             step(name,name,[],[],steady=steady)
+    if lowbit:
+        for name,itemsize in LOWBIT.items():
+            if name in buffers:
+                buffers[name].itemsize=itemsize
+                buffers[name].signed=name in LOWBIT_SIGNED
     return buffers,steps
 
 def allocate(buffers):

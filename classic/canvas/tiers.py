@@ -94,6 +94,27 @@ def _st16f(k, d, idx, val):
     k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i16(i16 {bits},<4 x i32> {d},i32 {off},i32 0,i32 0)')
 
 
+# lowbit (graph.LOWBIT): zero_cost4 is UNORM8 there and cannot hold the base_q flow; base_q gets its own FP16 V#
+# (TR_LOWBIT_BASE_Q, appended to TR_VBUF_SPEC by build.py) at the same element index
+TR_LOWBIT_BASE_Q = ('base_q', 0, QN * 4 * 2, False)
+TR_LOWBIT_USES = ('tr_up240_q', 'tr_lite_base', 'tr_pair_cost', 'tr_mix_mask')
+
+
+def _lowbit(k):
+    return k.buffers['zero_cost4'].itemsize == 1
+
+
+def _bq_ld(k, s, idx):
+    return _ld16f(k, _odesc(k, s, 'base_q'), idx) if _lowbit(k) else k.read('zero_cost4', idx)
+
+
+def _bq_st(k, s, idx, val):
+    if _lowbit(k):
+        _st16f(k, _odesc(k, s, 'base_q'), idx, val)
+    else:
+        k.store('zero_cost4', idx, val)
+
+
 def _ld32f(k, d, idx):
     return k.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {d},i32 {k.op("shl", idx, 2)},i32 0,i32 0)')
 
@@ -524,7 +545,7 @@ def tr_up240_q(k, s):
     k.e('u_cheap:')
     cx, cy = _bilerp_const(k, car_d, 120, 68, x, y, QW, QH)
     for c, val in enumerate([k.fs(f(0), cx), k.fs(f(0), cy), cx, cy]):
-        k.store('zero_cost4', k.op('add', i, c * QN), val)
+        _bq_st(k, s, k.op('add', i, c * QN), val)
 
 
 def _trust_box3(k, x, y):
@@ -549,7 +570,7 @@ def tr_lite_base(k, s):
     rif = q_flow(k, x, y)
     base = [k.lerp(r, c, t) for r, c in zip(rif, car)]
     for c, val in enumerate(base):
-        k.store('zero_cost4', k.op('add', i, c * QN), val)
+        _bq_st(k, s, k.op('add', i, c * QN), val)
     b_rd = [_half_round(k, val) for val in base]
     k.store('half0', i, k.fm(k.fs(b_rd[2], b_rd[0]), f(.5)))
     k.store('half0', k.op('add', i, QN), k.fm(k.fs(b_rd[3], b_rd[1]), f(.5)))
@@ -560,7 +581,7 @@ def tr_pair_cost(k, s):
     i, x, y = k.init(QW, QH, 1, 'reset_flag')
     dx = k.read('half1', i)
     dy = k.read('half1', k.op('add', i, QN))
-    base = [k.read('zero_cost4', k.op('add', i, c * QN)) for c in range(4)]
+    base = [_bq_ld(k, s, k.op('add', i, c * QN)) for c in range(4)]
     pairs = [[k.fs(f(0), dx), k.fs(f(0), dy), dx, dy], base]
     for c, (ax, ay, bx, by) in enumerate(pairs):
         a = q_sample(k, 'a4', x, y, ax, ay, 7)
@@ -577,7 +598,7 @@ def tr_mix_mask(k, s):
     dx = k.read('half1', i)
     dy = k.read('half1', k.op('add', i, QN))
     sym = [k.fs(f(0), dx), k.fs(f(0), dy), dx, dy]
-    base = [k.read('zero_cost4', k.op('add', i, c * QN)) for c in range(4)]
+    base = [_bq_ld(k, s, k.op('add', i, c * QN)) for c in range(4)]
     q = [k.lerp(b, sv, t) for b, sv in zip(base, sym)]
     k.store_vector('corrected_flow', i, q)
 
@@ -785,6 +806,9 @@ def check_tiers_layout(buffers, steps, work, gmv=None, pcb=None):
         if keep:
             persistent.add(tag)
     extra_uses = dict(TR_USES)
+    if 'tr:base_q' in reg:
+        for n in TR_LOWBIT_USES:
+            extra_uses[n] += ('tr:base_q',)
     if gmv:
         for g, (o, b) in gmv.items():
             reg[g] = (o, b)
