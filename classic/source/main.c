@@ -872,15 +872,42 @@ static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t f
    g_auto_route 0: pace_hz(30) / the FG pairs) and FG generates up to 60. The native-60 decisions (frame-120
    auto-detect, fg60 LEAVE, late60 at 60 class, dev late60_test) then leave g_detected_60fps at 0, so the frame-120
    ladder never takes its native_60fps step and late60 / LADDER 60->30 never has to bring FG back. Only while FG is
-   on: every safety exit that turns FG off (early_crashes and pro_try_tripped: framegen 0, the menu) ends the override,
-   and the ones that never start FG (NO MBUF, CANVAS LOWMEM, the governor's OFF tier, a late60 strike-write failure)
-   keep their own state. fps_lock 20 stays 20. */
+   on: every safety block ends the override, and then force_fg behaves as if it were off (a native 60 stays 60):
+   FG off (early_crashes and pro_try_tripped: framegen 0, the menu), NO MBUF (g_mbuf_state -1), an INERT reason
+   (CANVAS LOWMEM and the other safe-mode refusals, NO MBUF, PRO_TRY), the governor's OFF verdict for the session
+   (all tiers dear). forcefg_sync_core keeps the player's lock and auto route while the force is on and gives them back
+   when it ends (a block, the menu); a native-60 decision the force overrode is then taken (forcefg_sync). A late60
+   strike-write failure keeps its own state. fps_lock 20 stays 20. */
 static int __attribute__((unused)) forcefg_active(int force_fg, int fg_off) { return force_fg && !fg_off; }
 static int __attribute__((unused)) forcefg_fg60_setup(int setup, int forced) { return setup && !forced; }   /* fg60 never HOLDs / LEAVEs */
 static int __attribute__((unused)) forcefg_lock(int force_fg, int framegen, int lock) { return (force_fg && framegen && lock != 20) ? 30 : lock; }
+static int __attribute__((unused)) forcefg_blocked(int fg_off, int mbuf_state, int inert, int gov_off_all)
+{
+    return fg_off || mbuf_state < 0 || inert || gov_off_all;   /* inert: g_inert_reason starts with "INERT" */
+}
+/* on: the force is applied; lock / route: the player's fps_lock and auto route under it; applied: the lock it set */
+typedef struct { int on, lock, route, applied; } forcefg_t;
+/* want: force_fg, FG on, no block. Returns 1 when the force started, 2 when it ended (lock and route given back; the
+   lock only if nobody changed it since), 0 otherwise. A lock other than the applied one while on is the player's. */
+static int __attribute__((unused)) forcefg_sync_core(forcefg_t *s, int want, int *lock, int *route)
+{
+    if (want) {
+        int start = !s->on;
+        if (start) { s->on = 1; s->lock = *lock; s->route = *route; }
+        else if (*lock != s->applied) s->lock = *lock;
+        *lock = forcefg_lock(1, 1, s->lock);
+        s->applied = *lock;
+        *route = 0;
+        return start;
+    }
+    if (!s->on) return 0;
+    s->on = 0;
+    if (*lock == s->applied) *lock = s->lock;
+    *route = s->route;
+    return 2;
+}
 /* end forcefg core */
 static volatile uint32_t g_forcefg_seen = 0;   /* FORCEFG: one bit per native-60 decision force_fg overrode this boot */
-static int __attribute__((unused)) fg_forced(void) { return forcefg_active(g_cfg.force_fg, g_fg_off); }
 static void __attribute__((unused)) forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n)
 {
     if (__atomic_fetch_or(&g_forcefg_seen, bit, __ATOMIC_ACQ_REL) & bit) return;   /* one line per decision */
@@ -2112,6 +2139,30 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #define g_is_neo (g_is_neo && !g_pro_cv_active)
 #include "canvas_live.h"
 #undef g_is_neo
+/* FORCEFG: the force applied (forcefg core); fg_forced: force_fg with FG on and no safety block */
+static forcefg_t g_ff;
+static int fg_forced(void)
+{
+    int fg_off = g_fg_off || !g_cfg.framegen || (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE));
+    return forcefg_active(g_cfg.force_fg, forcefg_blocked(fg_off, g_mbuf_state, strncmp(g_inert_reason, "INERT", 5) == 0,
+                                                         cv_gov_off_all != 0u));
+}
+/* FORCEFG: the player's 30 lock path (fps_lock 30, g_auto_route 0) while fg_forced(), the player's lock and route
+   back when it ends; a native-60 decision it overrode is taken then (as the frame-120 auto-detect would have) */
+static void forcefg_sync(void)
+{
+    int r = forcefg_sync_core(&g_ff, fg_forced(), &g_cfg.fps_lock, &g_auto_route);
+    if (r == 1) lg("FORCEFG: on: fps_lock %d (player %d), auto route 0 (player %d)\n", g_cfg.fps_lock, g_ff.lock, g_ff.route);
+    if (r != 2) return;
+    uint32_t seen = __atomic_exchange_n(&g_forcefg_seen, 0u, __ATOMIC_ACQ_REL);
+    lg("FORCEFG: off (force_fg=%d framegen=%d fg_off=%d mbuf=%d inert='%s' gov_off=%u): fps_lock %d, auto route %d\n",
+       g_cfg.force_fg, g_cfg.framegen, g_fg_off, g_mbuf_state, g_inert_reason, cv_gov_off_all, g_cfg.fps_lock, g_auto_route);
+    if (seen && !g_detected_60fps) {
+        g_detected_60fps = 1;
+        if (!g_inert_reason[0]) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+        lg("FORCEFG: the native 60 it overrode is taken now -> FrameGen auto-disabled (60 Hz output limit)\n");
+    }
+}
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 #include "fgpath.h"      // ENGSEL: the launcher's FG path choice (plugin_load)
 #include "busy_memo.h"   // GOVBUSY3: the canvas cannot generate -> classic 2.36 from the next start (IO thread)
@@ -2920,11 +2971,10 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
         if (__atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
-    slim.fps_lock = forcefg_lock(slim.force_fg, slim.framegen, slim.fps_lock);   // FORCEFG: the player's 30 lock
-    if (forcefg_active(slim.force_fg, !slim.framegen)) g_auto_route = 0;
     const fg_config_t *c = &slim;
     g_cfg = *c;
     g_fg_off = !c->framegen;
+    forcefg_sync();   // FORCEFG: the player's 30 lock after the safety lines; the player's lock back when it ends
     g_opt_fast = (c->preset == 1) ? 1 : 0;
     if (c->preset == 1) { g_opt_nostr = 0; g_opt_sharp = 0; }      // Fast 60 Hz pulldown keeps straddle guard active
     else if (c->preset == 2) { g_opt_nostr = 0; g_opt_sharp = 1; } // Sharp 2x cubic C=0.75
@@ -3159,7 +3209,7 @@ static void load_early_adapt_cfg(void)
     apply_adapt_ini(&c, NULL);
     g_cfg.framegen     = c.framegen;
     g_cfg.mode         = c.mode;
-    g_cfg.fps_lock     = forcefg_lock(c.force_fg, c.framegen, c.fps_lock);   // FORCEFG: as cfg_apply_live
+    g_cfg.fps_lock     = c.fps_lock;   // FORCEFG: forced by forcefg_sync below, as cfg_apply_live
     g_cfg.force_fg     = c.force_fg;
     g_cfg.present_copy = c.present_copy;
     g_cfg.manual_mode  = c.manual_mode;
@@ -3179,6 +3229,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.fg_path       = c.fg_path;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_fg_off           = !c.framegen;
+    forcefg_sync();
 }
 
 // CUSA11456 family: after RegisterBuffers the game takes 0x46000000 + 0x7400000 and then 0x4000000 (after giving back
@@ -5575,6 +5626,7 @@ static void cfg_save_game_ini(void)
     }
     fg_config_t c = g_cfg;
     if (g_reg_deferred) { c.reg_mode = g_user_reg_mode; c.shave_mode = g_user_shave_mode; }   // never the forced values
+    if (g_ff.on) c.fps_lock = g_ff.lock;   // FORCEFG: the player's lock, never the forced 30
     fprintf(f, "[bb_probe]\n");
     fprintf(f, "; per-game profile for %s (saved from L3+R3 menu)\n", g_title_id);
     fprintf(f, "framegen = %d\n", c.framegen);
@@ -6790,6 +6842,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         uint32_t sm_rfps = prev_rfps ? (prev_rfps + cur_rfps) / 2u : cur_rfps;
         __atomic_store_n(&g_osd_real_fps_x10, sm_rfps, __ATOMIC_RELEASE);
         vs_window(sm_rfps);
+        forcefg_sync();   // FORCEFG: a safety block that appeared since ends the force before the native-60 decisions
         // 1.4: Auto-detect 60 fps games during warmup (flips 60..120) before FG pacing begins.
         // Ignore uncapped loading spin-loops (> 75 fps, e.g. CUSA15090 at 754 fps) and games that explicitly set flipRate >= 1.
         if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && sm_rfps <= 750u && !g_detected_60fps && g_game_flip_rate <= 0) {
@@ -10501,10 +10554,8 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
         c->fps_lock = locks[idx];
         break;
     }
-    case OPT_ROW_FORCE:   // FORCEFG: FG on a native 60 fps game, paced to 30 (the player's lock path)
-        c->force_fg = !c->force_fg;
-        if (c->force_fg && c->fps_lock != 20) c->fps_lock = 30;
-        if (c->force_fg) g_auto_route = 0;
+    case OPT_ROW_FORCE:   // FORCEFG: FG on a native 60 fps game, paced to 30 (the player's lock path: forcefg_sync in
+        c->force_fg = !c->force_fg;   // cfg_apply_live sets it and gives the player's lock and route back on Off)
         break;
     case OPT_ROW_B30: c->below30 = !c->below30; break;
     case OPT_ROW_SHQ: c->shallow_queue = !c->shallow_queue; break;
@@ -10619,10 +10670,12 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         cfg_apply_live(&g_menu_edit, NULL);
+        g_menu_edit.fps_lock = g_cfg.fps_lock;   // FORCEFG: the lock forcefg_sync set or gave back
         snprintf(g_osd_toast, sizeof(g_osd_toast), "LIVE ([/\\] SAVE)");
     }
     if (edge & PAD_CROSS) {
         cfg_apply_live(&g_menu_edit, "menu-apply");
+        g_menu_edit.fps_lock = g_cfg.fps_lock;   // FORCEFG: the lock forcefg_sync set or gave back
         snprintf(g_osd_toast, sizeof(g_osd_toast), "APPLIED");
     }
     if (edge & PAD_SQUARE) {
@@ -10631,12 +10684,14 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
         g_menu_edit.present_copy = present_copy;  // profile-only option is not reset by the overlay
         cfg_apply_live(&g_menu_edit, "menu-defaults");
+        g_menu_edit.fps_lock = g_cfg.fps_lock;   // FORCEFG: the lock forcefg_sync set or gave back
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");
     }
     if (edge & PAD_TRIANGLE) {
         cfg_apply_live(&g_menu_edit, "menu-save");
+        g_menu_edit.fps_lock = g_cfg.fps_lock;   // FORCEFG: the lock forcefg_sync set or gave back
         __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);
         snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVING INI...");
     }
@@ -11338,7 +11393,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
         g_fgp_want = fg_want;
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
-        if (fg_forced()) g_auto_route = 0;   // FORCEFG: the player's 30 lock path, FG on at 60
+        if (g_ff.on) { g_ff.route = g_auto_route; g_auto_route = 0; }   // FORCEFG: the player's route under the force
+        forcefg_sync();   // FORCEFG: the player's 30 lock path, FG on at 60
         g_fgp = fp;
         g_fgp_why = fgp_why;
         // crashfix stopgap (debug_hooks.h cv_denied_title): AUTO never takes the canvas for a title on that list

@@ -11,7 +11,12 @@ fps_lock = 30 path and FG generates up to 60; the native-60 decisions leave FG o
 3. safety: early_crashes >= 2 in adapt-<CUSA>.ini (framegen = 0) ends the override and leaves the lock alone.
 4. lock: force_fg maps the lock to 30 (auto / 30 / 60) and keeps 20; nothing without FG.
 5. menu: the Force FG row only with framegen on (classic and canvas); status texts say FG is forced.
-6. static: each native-60 site of tick is gated (the late60 strike-write failure is not), the ladder's native_60fps
+6. blocks (review M3 / L3), run on main.c's own fg_forced / forcefg_sync / menu_adjust_row, the frame-120 auto-detect
+   block of tick and its want_fg / nothing-injected pace_hz(30) condition: with NO MBUF, an INERT reason (CANVAS LOWMEM),
+   the governor's OFF verdict, pro_try_tripped or framegen 0 force_fg behaves as if off (native 60 stays 60, no 30
+   pacing); a block that appears after the lock was set gives the player's lock and route back and takes the native 60;
+   Force FG Off in the menu does the same, and the save writes the player's lock.
+7. static: each native-60 site of tick is gated (the late60 strike-write failure is not), the ladder's native_60fps
    steps still need g_detected_60fps, the safety lines of cfg_apply_live come first, plugin_load takes the player's
    lock path, the FORCEFG log line, the menu row, the launcher keeps force_fg = 1.
 """
@@ -87,7 +92,35 @@ static int sceKernelClose(int fd) { (void)fd; return 0; }
 @FUNCS@
 @SAVE@
 @FG60@
+@STUBS@
 @FORCEFG@
+static forcefg_t g_ff;
+@FFRT@
+/* tick's 0.5 s window: forcefg_sync, then the frame-120 auto-detect block of tick (main.c text) */
+static int frame120(double rfps, uint32_t n)
+{
+    uint32_t sm_rfps = (uint32_t)(rfps * 10.0 + 0.5);
+    forcefg_sync();
+@DETECT@
+    return g_detected_60fps;
+}
+/* the nothing-injected path of the flip hook: want_fg and its 30 fps pacing condition (main.c text) */
+static int paced30(void)
+{
+    @WANT@
+    return @PACE@;
+}
+/* cfg_apply_live's tail (static check below) */
+static void apply(fg_config_t c) { g_cfg = c; g_fg_off = !c.framegen; forcefg_sync(); }
+static int saved_lock(void) { fg_config_t c = g_cfg; @SAVELOCK@ return c.fps_lock; }
+/* a boot with force_fg = 1, FG on, the player's lock and route, mbuf state and inert reason at the config read */
+static void boot(int lock, int route, int mbuf, const char *inert)
+{
+    memset(&g_ff, 0, sizeof(g_ff)); g_forcefg_seen = 0; g_detected_60fps = 0; g_fg_off = 0; g_mbuf_state = mbuf;
+    strcpy(g_inert_reason, inert); cv_gov_off_all = 0; g_pro_try_tripped = 0; g_is_neo = 0; g_auto_route = route;
+    fg_config_t c; cfg_defaults(&c); c.framegen = 1; c.force_fg = 1; c.fps_lock = lock;
+    apply(c);
+}
 /* tick's fg60 call for one window sequence: returns the first LEAVE window (-1 none), counts HOLDs */
 static int fg60_run(const uint32_t *w, int n, int force_fg, int fg_off, int *holds)
 {
@@ -169,6 +202,51 @@ int main(void)
     fg_on(&s); s.force_fg = 1; s.started = 0; ASSERT(opt_force(&s).st == OPT_READY);
     OptState a, b; fg_on(&a); a.force_fg = 1; b = a; b.framegen = 0; ASSERT(opt_changes(line, sizeof(line), &a, &b) && strstr(line, "force_fg active->inert"));
     printf("5 menu: Force FG row only with FG on (classic, canvas); \"%s\"; status says forced\n", d);
+
+    /* 6. blocks. M3: NO MBUF from the start: no force, the native 60 is detected, no 30 fps pacing */
+    boot(0, 1, -1, "");
+    ASSERT(!g_ff.on && g_cfg.fps_lock == 0 && g_auto_route == 1 && !fg_forced());
+    ASSERT(frame120(59.9, 100) == 1 && strcmp(g_inert_reason, "60FPS NATIVE (FG OFF)") == 0 && !paced30());
+    boot(0, 1, 0, "INERT: NO MBUF (2)");
+    ASSERT(!g_ff.on && g_cfg.fps_lock == 0 && frame120(59.9, 100) == 1 && !paced30());
+    /* without a block: forced, the native 60 overridden, FG paced to 30 (the feature itself) */
+    boot(0, 1, 0, "");
+    ASSERT(g_ff.on && g_cfg.fps_lock == 30 && g_auto_route == 0 && frame120(59.9, 100) == 0 && g_forcefg_seen == 1u && paced30());
+    /* M3: CANVAS LOWMEM at frame 120, after the lock was set: lock and route back, the native 60 taken, no 30 pacing */
+    strcpy(g_inert_reason, "INERT: SAFE CANVAS LOWMEM");
+    ASSERT(frame120(59.9, 140) == 1 && !g_ff.on && g_cfg.fps_lock == 0 && g_auto_route == 1 && !paced30());
+    ASSERT(strcmp(g_inert_reason, "INERT: SAFE CANVAS LOWMEM") == 0 && g_forcefg_seen == 0u && saved_lock() == 0);
+    /* NO MBUF later (mbuf -1), the governor's OFF verdict, pro_try_tripped, crash counter (framegen 0) */
+    for (int k = 0; k < 4; k++) {
+        boot(60, 0, 0, ""); ASSERT(g_ff.on && g_cfg.fps_lock == 30 && frame120(60.0, 110) == 0 && paced30());
+        if (k == 0) g_mbuf_state = -1;
+        if (k == 1) cv_gov_off_all = 1u;
+        if (k == 2) { g_is_neo = 1; g_pro_try_tripped = 1; }
+        if (k == 3) { fg_config_t c = g_cfg; c.framegen = 0; apply(c); }
+        frame120(60.0, 400);
+        ASSERT(!g_ff.on && g_cfg.fps_lock == 60 && g_auto_route == 0 && g_detected_60fps == 1 && !paced30());
+    }
+    /* a block that clears (hibernation gave the buffers back): the force comes back on the player's lock */
+    boot(0, 1, -1, ""); ASSERT(!g_ff.on); g_mbuf_state = 1; frame120(30.0, 500);
+    ASSERT(g_ff.on && g_cfg.fps_lock == 30 && g_ff.lock == 0 && g_ff.route == 1);
+    boot(20, 1, 1, ""); ASSERT(g_ff.on && g_cfg.fps_lock == 20);   /* 20 stays 20 */
+    printf("6a blocks: NO MBUF / INERT / governor OFF / pro_try / framegen 0 -> force off, native 60 stays 60, lock and route back\n");
+
+    /* L3: Force FG Off in the menu gives the lock and route back and takes the native 60; the save keeps the player's */
+    boot(0, 1, 0, ""); ASSERT(frame120(59.9, 100) == 0 && paced30() && saved_lock() == 0);
+    fg_config_t e = g_cfg; ASSERT(e.fps_lock == 30);
+    menu_adjust_row(&e, OPT_ROW_FORCE, 1); ASSERT(e.force_fg == 0 && e.fps_lock == 30);
+    apply(e); e.fps_lock = g_cfg.fps_lock;
+    ASSERT(!g_ff.on && g_cfg.fps_lock == 0 && e.fps_lock == 0 && g_auto_route == 1 && g_detected_60fps == 1 && !paced30() && saved_lock() == 0);
+    menu_adjust_row(&e, OPT_ROW_FORCE, 1); apply(e); e.fps_lock = g_cfg.fps_lock;   /* on again: the 30 lock path */
+    ASSERT(g_ff.on && g_cfg.fps_lock == 30 && e.fps_lock == 30 && g_auto_route == 0 && g_ff.lock == 0 && saved_lock() == 0);
+    e.fps_lock = 60; apply(e); e.fps_lock = g_cfg.fps_lock;   /* the lock row while forced: the player's 60 under it */
+    ASSERT(g_cfg.fps_lock == 30 && g_ff.lock == 60 && saved_lock() == 60);
+    fg_config_t h; cfg_defaults(&h); h.framegen = 1; h.force_fg = 1; h.fps_lock = 0; apply(h);   /* hot-reload */
+    ASSERT(g_cfg.fps_lock == 30 && g_ff.lock == 0);
+    e = g_cfg; menu_adjust_row(&e, OPT_ROW_FORCE, 1); apply(e);
+    ASSERT(!g_ff.on && g_cfg.fps_lock == 0 && g_auto_route == 1);
+    printf("6b menu: Force FG Off -> lock and route back, native 60 taken, the save writes the player's lock\n");
     return 0;
 }
 """
@@ -194,7 +272,7 @@ def compile_run(text: str) -> str:
 
 def static_checks() -> None:
     tick = function("tick")
-    check(MAIN_C.count("g_detected_60fps = 1;") == 5, "static: 5 native-60 sites (a new one needs its force_fg decision)")
+    check(MAIN_C.count("g_detected_60fps = 1;") == 6, "static: 6 native-60 sites (a new one needs its force_fg decision)")
     check('if (fg_forced()) forcefg_note(1u, "frame-120 auto-detect", rfps, n);\n            else {\n                g_detected_60fps = 1;' in tick,
           "static: frame-120 auto-detect gated")
     check('if (fg_forced()) forcefg_note(2u, "late60 at 60 class", rfps, n);\n                else {\n                    g_detected_60fps = 1;' in tick,
@@ -209,19 +287,25 @@ def static_checks() -> None:
     check("} else if (g_ladder_canvas_boot && g_adapt_early_crashes < 2 && g_detected_60fps &&" in lad and
           "} else if (g_detected_60fps) {" in lad, "static: the ladder's native_60fps steps need g_detected_60fps")
     live = function("cfg_apply_live")
-    k = live.find("slim.fps_lock = forcefg_lock(slim.force_fg, slim.framegen, slim.fps_lock);")
-    check(0 < k and live.rfind("slim.framegen = 0;") < k and live.find("g_fg_off = !c->framegen;") > k,
-          "static: cfg_apply_live forces the lock after the safety lines, before g_fg_off")
-    check("if (forcefg_active(slim.force_fg, !slim.framegen)) g_auto_route = 0;" in live, "static: cfg_apply_live takes the player's lock path")
+    k = live.find("    g_cfg = *c;\n    g_fg_off = !c->framegen;\n    forcefg_sync();")
+    check(0 < k and live.rfind("slim.framegen = 0;") < k and "forcefg_lock" not in live,
+          "static: cfg_apply_live syncs the force after the safety lines (the apply() of the host program)")
     check("force_fg=%d\\n" in live and "c->shallow_queue, c->force_fg);" in live, "static: config log line has force_fg")
     early = function("load_early_adapt_cfg")
-    check("g_cfg.force_fg     = c.force_fg;" in early and "forcefg_lock(c.force_fg, c.framegen, c.fps_lock)" in early, "static: early copy")
+    check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync();\n}"),
+          "static: early copy syncs the force")
     check("c->force_fg       = 0;" in function("cfg_defaults"), "static: cfg_defaults")
     pl = MAIN_C[MAIN_C.index("g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;"):][:300]
-    check("if (fg_forced()) g_auto_route = 0;" in pl, "static: plugin_load takes the player's lock path")
+    check("if (g_ff.on) { g_ff.route = g_auto_route; g_auto_route = 0; }" in pl and "forcefg_sync();" in pl,
+          "static: plugin_load keeps the player's route under the force")
+    w = tick.index("forcefg_sync();")
+    check(0 <= w < tick.index('forcefg_note(1u, "frame-120 auto-detect"'), "static: tick syncs the force before the frame-120 decision")
+    pm = function("pad_menu_real")
+    check(pm.count("cfg_apply_live(&g_menu_edit,") == 4 and
+          pm.count("g_menu_edit.fps_lock = g_cfg.fps_lock;   // FORCEFG: the lock forcefg_sync set or gave back") == 4,
+          "static: every menu apply copies the lock forcefg_sync set back into the menu")
     check('lg("FORCEFG: native 60 seen (%s, %.1f fps, flip %u), FG kept on (force_fg=1)\\n", what, rfps, n);' in MAIN_C,
           "static: FORCEFG log line")
-    check("static int __attribute__((unused)) fg_forced(void) { return forcefg_active(g_cfg.force_fg, g_fg_off); }" in MAIN_C, "static: fg_forced on g_fg_off")
     check("#define MENU_NROWS 12" in MAIN_C, "static: MENU_NROWS")
     m = function("menu_adjust_row")
     check("case OPT_ROW_FORCE:" in m and "c->force_fg = !c->force_fg;" in m and not re.search(r"case \d+:", m), "static: menu row by enum")
@@ -231,11 +315,51 @@ def static_checks() -> None:
     check('ff = ini_int((const char *)cb, "force_fg", 0) != 0;' in ss and '"force_fg=1\\n"' in ss, "static: launcher save keeps force_fg = 1")
 
 
+STUBS = r"""
+#define lg(...) ((void)0)
+#define INJECT_AFTER_FLIPS 120
+static int g_game_flip_rate;
+static fg_config_t g_cfg;
+static int g_fg_off, g_mbuf_state, g_auto_route, g_canvas_mode, g_ab_x_flag, g_fg60_hold, g_pro_try_tripped;
+static uint32_t cv_gov_off_all, g_forcefg_seen;
+static char g_inert_reason[32];
+"""
+
+
+def detect_block() -> str:
+    """tick's frame-120 auto-detect decision, as in main.c"""
+    tick = function("tick")
+    i = tick.index("        if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && sm_rfps <= 750u && !g_detected_60fps")
+    j = tick.index('if (fg_forced()) forcefg_note(1u, "frame-120 auto-detect", rfps, n);', i)
+    return tick[i:tick.index("\n        }\n", j) + 10]
+
+
+def want_fg() -> str:
+    m = re.search(r"int want_fg = \(!g_fg_off.*?;", MAIN_C, re.S)
+    return m[0]
+
+
+def pace_cond() -> str:
+    m = re.search(r"else if \((g_cfg\.fps_lock == 30 && !g_detected_60fps && want_fg)\) pace_hz\(30\);", MAIN_C)
+    check(m is not None, "nothing-injected pace_hz(30) condition found")
+    return m[1] if m else "0"
+
+
+def save_lock() -> str:
+    line = "    if (g_ff.on) c.fps_lock = g_ff.lock;   // FORCEFG: the player's lock, never the forced 30"
+    check(line in function("cfg_save_game_ini"), "static: cfg_save_game_ini writes the player's lock under the force")
+    return line.strip().split("//")[0]
+
+
 def main() -> None:
     funcs = "\n".join(function(n) for n in ("fnv1a_bytes", "cfg_apply_title_defaults", "cfg_defaults", "parse_ini_file_ex", "parse_ini_file"))
     prog = (PROG.replace("@STRUCT@", STRUCT).replace("@FUNCS@", funcs).replace("@SAVE@", save_line())
             .replace("@FG60@", between("/* fg60 core", "/* end fg60 core */"))
-            .replace("@FORCEFG@", between("/* forcefg core", "/* end forcefg core */")))
+            .replace("@FORCEFG@", between("/* forcefg core", "/* end forcefg core */"))
+            .replace("@STUBS@", STUBS)
+            .replace("@FFRT@", "\n".join(function(n) for n in ("fg_forced", "forcefg_note", "forcefg_sync", "menu_adjust_row")))
+            .replace("@DETECT@", detect_block()).replace("@WANT@", want_fg()).replace("@PACE@", pace_cond())
+            .replace("@SAVELOCK@", save_lock()))
     print(compile_run(prog), end="")
     static_checks()
     if fails:
