@@ -2151,7 +2151,7 @@ void gv_fill_table(uint32_t *tb, uint32_t seq, uint32_t slot)
 {
     for (int i = 100; i < 128; i++) tb[i] = 0;
     R.gflags = 0;
-    if (!g_live) return;
+    if (!g_live || !g_gvo || !g_gvw) return;   // probe / scan-only live without GV memory (H2): no T#, no GVO writes
     // merged build: the anchor experiment and the debug view also work without a captured game buffer
     uint32_t anchor = (g_letters & GVL_ANCHOR) ? GVF_ANCHOR : 0u;
     {
@@ -2210,6 +2210,7 @@ uint32_t *gv_emit_ts(uint32_t *p, uint32_t slot, int i)
 uint32_t *gv_emit_after_gv8(uint32_t *p, uint32_t seq, uint32_t slot)
 {
     (void)slot;
+    if (!g_live || !g_gvo || !g_gvw) return p;   // H2: no GVO memory, no snapshot label
     if (R.gflags & GVF_SNAP) {   // snapshot complete: label = seq (CPU reads it in the IO thread)
         uint64_t a = GVA(GVO(GVO_SNAPL));
         *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;
