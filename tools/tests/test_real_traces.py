@@ -48,7 +48,7 @@ ON_OUR_BUF_LINE = extract_between(
 FG8_RESOLVE_FN = extract_between(
     FG8_H,
     "static inline void fg8_resolve_2buf_history(",
-    "static inline void make_t_ex(",
+    "static uint64_t g_scan_lin_lo",
 )
 FLIP_PCOPY_BLOCK = extract_between(
     MAIN_C,
@@ -214,6 +214,7 @@ static int g_known_game = 0;
 static int g_sim_neo = 0;
 static fg_config_t g_cfg = { 1, 0, 0, 0, 0, 0, 0, 0 };
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;   // main.c declares these before cfg_apply_live, outside the extracted range
+static void scan_lin_attr(VoAttr *a) { (void)a; }   // main.c: the linear Neo late group (off in this harness)
 static int g_dm_hooks = 1;
 static volatile int g_own_alloc = 0;
 static uint32_t g_dbg_allocs = 0;

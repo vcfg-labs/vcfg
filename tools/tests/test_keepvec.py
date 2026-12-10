@@ -664,7 +664,7 @@ def main() -> None:
     gv_mfg = between("int gv_mvfg_target(", "int gv_scan_only_on(")
     gvc_blk = between("// ---- gvcache: IO thread", "// ---- gvcache end")
     dfix = between("// ---- depthfix:", "// ---- depthfix end")
-    fg_tbl = DESC[DESC.index("static inline void make_t_ex"):DESC.index("static inline void fill_pcopy8_table")]
+    fg_tbl = DESC[DESC.index("static uint64_t g_scan_lin_lo"):DESC.index("static inline void fill_pcopy8_table")]
     funcs = fn("mk_t_target") + fn("mv_score") + fn("mv_collect") + wide + fn("mvfg_pick") + fn("mvw_target")
     code = (macro("PKT3") + HARNESS + fg_tbl + macro("PASS_BARRIER") + macro("SET_PASS") +
             decls + pstruct + funcs + gv_dfg + gv_mfg + gvc_blk + dfix + TEST_MAIN)

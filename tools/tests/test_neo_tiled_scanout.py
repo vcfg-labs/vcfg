@@ -5,6 +5,11 @@ On a PS4 Pro with a tiled surface (alt_tile_mode in the T#) the GPU wrote our 10
 +0x855000, past the 0x800000 that pitch * align64(height) * 4 gives, and faulted (CUSA04865 console run, 2026-12-10).
 The scanout is now sized align256(pitch) * align128(height) * 4 (0x900000 at 1080p) on Neo + tiled, in every build.
 Base PS4 and linear surfaces keep the align64 size. cvmap (the per-frame buffer map) stays dev-only.
+
+0xa00000 once rounded to 2 MB broke every 8 MB early reserve, so the late scanout group on a Neo is now linear (scan_lin):
+registered with tilingMode 1 in a group of its own, every T# into it linear (fg8_table.h make_t_ex), sized without the
+Neo floor (0x800000 at 1080p). The floor stays for what is still tiled (RegisterBuffers-time mbufs, the 2-buffer history,
+the late group when scan_lin is off). A reserve smaller than one scanout is released instead of staying pinned.
 """
 from __future__ import annotations
 
@@ -28,14 +33,14 @@ def neo_tiled_scan_bytes(neo: bool, tidx: int, pitch: int, h: int) -> int:
     return align(align(pitch, 256) * align(h, 128) * 4, 0x80000)
 
 
-def surface_stride(neo: bool, tidx: int, pitch: int, h: int, gap: int) -> int:
-    """Model of main.c safe_surface_stride() for two game buffers `gap` bytes apart (no early reserve)."""
+def surface_stride(neo: bool, tidx: int, pitch: int, h: int, gap: int, neo_floor: bool = True) -> int:
+    """Model of main.c surface_stride_ex() for two game buffers `gap` bytes apart (no early reserve)."""
     one = gap if 0x100000 <= gap <= 0x4000000 and not gap & 0x7FFF else 0
     if pitch >= 640 and h >= 360:
         surf = align(pitch * align(h, 64) * 4, 0x80000)
         if surf >= 0x100000 and (not one or one > surf + 0x100000):
             one = surf
-    neo_b = neo_tiled_scan_bytes(neo, tidx, pitch, h)
+    neo_b = neo_tiled_scan_bytes(neo, tidx, pitch, h) if neo_floor else 0
     if one and neo_b > one:
         one = neo_b
     return 0 if one < 0x100000 or one > 0x4000000 or one & 0x7FFF else one
@@ -75,8 +80,8 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertNotIn("/data/bb_probe/scanpad", self.main)
 
     def test_floor_in_both_allocations(self) -> None:
-        fn = self.block("static size_t safe_surface_stride(void)\n{")
-        i = fn.index("size_t neo = neo_tiled_scan_bytes();")
+        fn = self.block("static size_t surface_stride_ex(int neo_floor)\n{")
+        i = fn.index("size_t neo = neo_floor ? neo_tiled_scan_bytes() : 0;")
         self.assertGreater(i, fn.index("one = surf_sz;"))
         self.assertIn("if (one && neo > one) one = neo;", fn)
         self.assertLess(i, fn.index("return (one < 0x100000"))
@@ -85,6 +90,79 @@ class TestNeoTiledScanout(unittest.TestCase):
         j = self.main.index("size_t neo_one = neo_tiled_scan_bytes();")
         self.assertGreater(j, self.main.index('lg("mbufs: using computed surface size'))
         self.assertLess(j, self.main.index('lg("mbufs: unexpected buffer stride'))
+
+    def test_linear_sizes(self) -> None:
+        # scan_lin on a Neo tiled 1080p title: no floor, 0x800000 fits an 8 MB early reserve (2 MB rounding keeps it)
+        for gap in (0x1100000, 0x800000):
+            one = surface_stride(True, 10, 1920, 1080, gap, neo_floor=False)
+            self.assertEqual(one, 0x800000, hex(gap))
+            self.assertEqual(align(one, 0x200000), 0x800000)
+            self.assertEqual(0x800000 // one, 1)
+        # the tiled floor rounded to 2 MB does not fit: the reason for scan_lin and the release fallback
+        self.assertEqual(align(surface_stride(True, 10, 1920, 1080, 0x1100000), 0x200000), 0xA00000)
+        self.assertEqual(0x800000 // 0xA00000, 0)
+
+    def test_stride_split(self) -> None:
+        self.assertIn("static size_t safe_surface_stride(void) { return surface_stride_ex(1); }", self.main)
+        self.assertIn("static size_t scan_surface_stride(void) { return surface_stride_ex(!scan_lin_want()); }", self.main)
+        # still tiled: the 2-buffer history and the onegroup copy keep the floor
+        self.assertIn("alloc_pbuf_history(safe_surface_stride())", self.main)
+        act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
+                        self.main.index("\nstatic uint64_t g_pace_next = 0;")]
+        self.assertNotIn("safe_surface_stride()", act)
+        self.assertEqual(act.count("scan_surface_stride()"), 10)
+        self.assertIn("size_t surf1 = scan_surface_stride();", self.block("static void prodiag_log_frame120(uint32_t handle)"))
+
+    def test_scan_lin_want(self) -> None:
+        fn = self.block("static int scan_lin_want(void)\n{")
+        self.assertLess(fn.index("tile_idx_now()"), fn.index("g_t_is_neo"))
+        self.assertIn("if (!g_t_is_neo || g_attr.tilingMode != 0 || tidx == 8u || g_inject_on != 8 || g_cv_720) return 0;", fn)
+        self.assertIn('fopen("/data/bb_probe/scan_tiled", "r")', fn)
+        i = self.main.index("static int scan_lin_want(void)")
+        self.assertGreater(self.main.rfind("#endif", 0, i), self.main.rfind(DEV, 0, i), "scan_lin must not be dev-gated")
+
+    def test_late_group_linear(self) -> None:
+        act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
+                        self.main.index("\nstatic uint64_t g_pace_next = 0;")]
+        want = act.index("g_scan_lin = scan_lin_want();")
+        one = act.index("size_t one = scan_surface_stride();")
+        log = act.index('lg("SCANOUT: neo linear=%d one=0x%zx path=%s\\n"')
+        self.assertLess(want, one)
+        self.assertLess(one, log)
+        reg = act.index("if (g_scan_lin) g_attr.tilingMode = 1u;")
+        self.assertGreater(reg, act.index("g_attr.tilingMode = 1u; }"))   # after the canvas_720 attributes
+        refused = act.index("if (r1 < 0 && g_scan_lin) {")
+        self.assertLess(reg, refused)
+        self.assertLess(refused, act.index('safe_refuse("REGISTER FAILED")'))
+        rng = act.index("g_scan_lin_hi = g_scan_lin_lo + (uint64_t)nm * (uint64_t)one;")
+        self.assertGreater(rng, act.index('safe_refuse("REGISTER FAILED")'))
+        self.assertLess(rng, act.index("g_mbuf_state = 1;"))
+        self.assertIn("if (g_scan_lin) return 0;", self.block("static int safe_one_group("))
+        self.assertIn("g_scan_lin_lo = 0; g_scan_lin_hi = 0;", self.block("static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)"))
+        self.assertEqual(self.main.count("scan_lin_attr(&g_ext_attr);"), 2)
+
+    def test_release_fallback(self) -> None:
+        act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
+                        self.main.index("\nstatic uint64_t g_pace_next = 0;")]
+        fb = act.index("if (!m && g_pre_mem && g_pre_size < one) {")
+        self.assertGreater(fb, act.index("if (!m && g_pre_mem && g_pre_size >= one)"))
+        self.assertLess(fb, act.index("for (int n = want; !m && n >= 1;"))
+        self.assertLess(fb, act.index("release_early_mem();", fb))
+        # RegisterBuffers mbufs path (tiled, shares the game's group): logged and the same release
+        rb = self.main.index('path=regbuf')
+        rel = self.main.index("if (one && g_pre_mem && g_pre_size < one) {", rb)
+        self.assertLess(rel, self.main.index("if (one && g_pre_mem) {", rel))
+        self.assertLess(self.main.index("release_early_mem();", rel), self.main.index("if (one && g_pre_mem) {", rel))
+
+    def test_make_t_linear_range(self) -> None:
+        desc = (SRC / "fg8_table.h").read_text(encoding="utf-8")
+        self.assertIn("static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;", desc)
+        i = desc.index("static inline void make_t_ex(")
+        fn = desc[i:desc.index("\n}\n", i)]
+        remap = fn.index("if (a >= g_scan_lin_lo && a < g_scan_lin_hi) tidx = 8u;")
+        self.assertLess(remap, fn.index("tidx != 8"))   # before alt_tile_mode and the tile index field
+        canvas = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+        self.assertIn("} else if (mid >= g_scan_lin_lo && mid < g_scan_lin_hi) {", canvas)
 
     def test_prodiag_need_uses_surface(self) -> None:
         fn = self.block("static void prodiag_log_frame120(uint32_t handle)")

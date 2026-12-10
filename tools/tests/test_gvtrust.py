@@ -265,7 +265,7 @@ def main() -> None:
     gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
     dfix = KV.between("// ---- depthfix:", "// ---- depthfix end")
     fg_tbl = KV.DESC[
-        KV.DESC.index("static inline void make_t_ex") : KV.DESC.index("static inline void fill_pcopy8_table")
+        KV.DESC.index("static uint64_t g_scan_lin_lo") : KV.DESC.index("static inline void fill_pcopy8_table")
     ]
     funcs = (
         KV.fn("mk_t_target")

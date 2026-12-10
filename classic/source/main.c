@@ -726,6 +726,7 @@ static long g_low_sub2mb_end = 0x200000L; // end of initial partially-used sub-2
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)
 {
     g_mbase = 16; g_nmid = 0; g_pcopy_avail = 0; g_pcopy_on = 0; g_vq_on = 0; g_runtime_2buf = 0;
+    g_scan_lin_lo = 0; g_scan_lin_hi = 0;   // the linear scanout range (fg8_table.h) goes with the buffers
 }
 #define VCFG_HAS_RESET_MBUF_ON_EARLY_RELEASE 1
 
@@ -3788,7 +3789,11 @@ static void safe_refuse(const char *why)
 // +0x833000 and +0x855000, past the 0x800000 that pitch * align64(height) * 4 gives, and faulted (TC write, App Crash).
 // The game's own colour buffer has 1152 rows (PRODIAG disp cb_alloch). Sized as align256(pitch) * align128(height) * 4
 // (0x900000 at 1080p, 0xa00000 once rounded to 2 MB) the same start ran without a fault. This size is a floor for every
-// scanout we allocate on a Neo tiled surface. 0 = not one (base PS4, or a linear surface): the align64 size stands.
+// buffer we write with the game's tiled T# on a Neo. 0 = not one (base PS4, or a linear surface): the align64 size stands.
+// Since then the late scanout group on a Neo is linear (scan_lin below, 0x800000 at 1080p: the 8 MB reserves fit). The
+// floor stays (safe_surface_stride) for what is still tiled: the RegisterBuffers-time mbufs (ours share the game's
+// group, one attribute set), the 2-buffer history g_pbuf (alloc_pbuf_history), the onegroup copy size, and the late
+// group when scan_lin is off (the /data/bb_probe/scan_tiled switch, canvas_720, a mode other than 8).
 static size_t neo_tiled_scan_bytes(void)
 {
     if (!g_t_is_neo || tile_idx_now() == 8u || g_pitch < 640 || g_bh < 360) return 0;
@@ -3798,7 +3803,7 @@ static size_t neo_tiled_scan_bytes(void)
 // Surface size of one game display buffer: the VA gap between the game's buffers if it matches a single surface,
 // clamped to pitch * aligned_height * 4 so interleaved depth/GBuffer allocations (e.g. CUSA14209 / CUSA36375 16 MB gap,
 // CUSA32836 31.7 MB gap) never over-size our scanout buffers.
-static size_t safe_surface_stride(void)
+static size_t surface_stride_ex(int neo_floor)
 {
     size_t one = 0;
     for (int i = 0; i + 1 < g_ngame; i++) {
@@ -3812,10 +3817,12 @@ static size_t safe_surface_stride(void)
         int clamp_interleaved = (!one || one > surf_sz + 0x100000u || (g_pre_mem && g_pre_size >= surf_sz && g_pre_size < one));
         if (surf_sz >= 0x100000 && clamp_interleaved) one = surf_sz;
     }
-    size_t neo = neo_tiled_scan_bytes();   // Neo tiled: never below its footprint (the game's VA gap can be smaller)
+    size_t neo = neo_floor ? neo_tiled_scan_bytes() : 0;   // Neo tiled: never below its footprint (the game's VA gap can be smaller)
     if (one && neo > one) one = neo;
     return (one < 0x100000 || one > 0x4000000 || (one & 0x7FFF)) ? 0 : one;
 }
+// a buffer written with the game's tiled T# (the Neo floor applies)
+static size_t safe_surface_stride(void) { return surface_stride_ex(1); }
 
 // Lite canvas (canvas_live.h CV_LITE_*): the weights and the code in one FlexibleMemory block, scratch + depth (+ the 1080p
 // history in mode 1) in DirectMemory; mode 2 needs a 3/4-buffer game ring. Chosen only where the full pool does not fit
@@ -3835,6 +3842,33 @@ static int canvas_ctl_alloc(void) { return 1; }
 #define CV_PCL_POOL_RING 0u
 static int canvas_pcl_flag(void) { return 0; }
 #endif
+// Linear scanout on a PS4 Pro (scan_lin): the late group (safe_try_activate) of a Neo title with a tiled surface is
+// registered linear (tilingMode 1) in a group of its own, and every T# into it is linear (fg8_table.h g_scan_lin_lo/hi),
+// so it is pitch * height * 4 (0x800000 at 1080p) instead of the Neo tiled floor (0xa00000 rounded) and the 8 MB early
+// reserves hold it. Only our own GPU passes write it (canvas output, classic FG mids and present copies, overlay), all
+// through make_t. Off: /data/bb_probe/scan_tiled (any content), canvas_720 (already linear), a mode other than 8 (the
+// debug ghost modes copy the game's tiled bytes raw). The game's own group stays as the game registered it.
+static int g_scan_lin = 0;   // 1: this start's late group is linear (set in safe_try_activate)
+static int scan_lin_want(void)
+{
+    static int off = -1;
+    uint32_t tidx = tile_idx_now();   // also sets g_t_is_neo
+    if (!g_t_is_neo || g_attr.tilingMode != 0 || tidx == 8u || g_inject_on != 8 || g_cv_720) return 0;
+    if (off < 0) {
+        FILE *f = fopen("/data/bb_probe/scan_tiled", "r");
+        off = f ? 1 : 0;
+        if (f) fclose(f);
+        if (off) lg("SCANOUT: /data/bb_probe/scan_tiled present: the Neo late scanout stays tiled\n");
+    }
+    return !off;
+}
+// the late group's scanout: linear on a Neo (no tiled floor) when scan_lin is on, else the same as safe_surface_stride
+static size_t scan_surface_stride(void) { return surface_stride_ex(!scan_lin_want()); }
+// the attributes of our late group after a re-registration copied the game's into g_ext_attr
+static void scan_lin_attr(VoAttr *a)
+{
+    if (g_scan_lin && a) a->tilingMode = 1u;
+}
 #define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
 static size_t cv_pool_need(void)
 {
@@ -4269,9 +4303,10 @@ static void cvmap_note(uint32_t path, uint32_t game_idx, uint32_t mid, uint32_t 
         size_t neo = (size_t)((g_pitch + 255u) & ~255u) * (size_t)((g_bh + 127u) & ~127u) * 4u;
         uint64_t m = g_buf[mid];
         lg("CVMAP start: neo=%d t_neo=%d tidx=%u alt_tile=%d %ux%u pitch=%u one=0x%zx align64=0x%zx neo_pad=0x%zx "
-           "neo_tiled=0x%zx mbase=%d ngame=%d ext_nm=%d lite=%d np=0x%x\n", g_is_neo, g_t_is_neo, tidx,
-           (g_t_is_neo && tidx != 8u) ? 1 : 0, g_bw, g_bh, g_pitch, g_ext_one, a64, neo, neo_tiled_scan_bytes(), g_mbase, g_ngame,
-           g_ext_nm, (int)g_cv_lite, (unsigned)g_cv_np);
+           "neo_tiled=0x%zx mbase=%d ngame=%d ext_nm=%d lite=%d np=0x%x scan_lin=%d lin=[0x%llx,0x%llx)\n", g_is_neo,
+           g_t_is_neo, tidx, (g_t_is_neo && tidx != 8u) ? 1 : 0, g_bw, g_bh, g_pitch, g_ext_one, a64, neo, neo_tiled_scan_bytes(),
+           g_mbase, g_ngame, g_ext_nm, (int)g_cv_lite, (unsigned)g_cv_np, g_scan_lin, (unsigned long long)g_scan_lin_lo,
+           (unsigned long long)g_scan_lin_hi);
         for (int i = 0; i < g_ngame && i < 16; i++) lg("CVMAP   game[%d] 0x%llx\n", i, (unsigned long long)g_buf[i]);
         for (int i = 0; i < g_ext_nm; i++) {
             char w[16];
@@ -4359,6 +4394,7 @@ static int safe_one_group(uint32_t handle, void *const *ext, int nm, int base, i
     if (g_og2 < 0) g_og2 = vcfg_in_family(g_title_id, "CUSA02299") ? 1 : 0;
     if (!g_og2) return 0;
     if (g_cv_720) return 0;   // canvas_720: the 1280x720 surface is a group of its own
+    if (g_scan_lin) return 0;   // scan_lin: the linear scanout is a group of its own (one group = one attribute set)
     int32_t h = (int32_t)handle;
     int n = g_ngame + nm;
     const char *why = NULL;
@@ -4515,7 +4551,7 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
         if (old + i >= game_hi && g_buf[old + i] == (uint64_t)(uintptr_t)g_ext_va[i]) g_buf[old + i] = 0;
     int32_t r1 = -1;
     if (g_ext_nm >= 1 && base >= game_hi) {
-        if (attr) g_ext_attr = *attr;
+        if (attr) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }
         r1 = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
                            handle, base, g_ext_va, g_ext_nm, &g_ext_attr);
     }
@@ -4903,7 +4939,7 @@ static void safe_try_activate(uint32_t handle)
     g_cv_lite = 0;
     g_cv_720 = g_canvas_mode && canvas_720_flag();   // experiment, /data/bb_probe/canvas_720: generated frame 1280x720
     if (g_canvas_mode) {
-        size_t one_cv = g_cv_720 ? CV_720_SURFACE : safe_surface_stride();
+        size_t one_cv = g_cv_720 ? CV_720_SURFACE : scan_surface_stride();
         // the full pool is DirectMemory only, checked here (before the scanout): full whenever it fits (also when the
         // memory is marked tight), else lite, else pc-lite (flag canvas_pcl), else CANVAS LOWMEM (no generic classic
         // fallback, variant B; CUSA13323 and CUSA10249 start classic from plugin_load, cv_classic_title)
@@ -4917,7 +4953,7 @@ static void safe_try_activate(uint32_t handle)
             // the pool holds the canvas: no full / lite / pc-lite choice in game memory
         } else if (g_cv_720 || force_pcl || !one_cv || !canvas_dm_fits(one_cv, CV_POOL_BYTES)) {
             g_cv_lite = canvas_lite_choose(one_cv, force_pcl);
-            int full_fits = canvas_dm_fits(safe_surface_stride(), CV_POOL_BYTES);   // also when tight
+            int full_fits = canvas_dm_fits(scan_surface_stride(), CV_POOL_BYTES);   // also when tight
             if (!g_cv_lite && force_pcl && !g_cv_720 && full_fits) {
                 lg("canvas pc-lite force: no room for it, full canvas\n");
             } else if (!g_cv_lite && g_cv_720 && full_fits) {
@@ -4930,7 +4966,7 @@ static void safe_try_activate(uint32_t handle)
 #endif
             } else if (!g_cv_lite && g_auto_canvas && g_ladder_canvas_boot) {
                 g_cv_720 = 0;
-                ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
+                ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
                 ladder_memo_classic_step4("CANVAS LOWMEM");
                 return;
             } else if (!g_cv_lite) {
@@ -4942,9 +4978,13 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
-    size_t one = safe_surface_stride();
+    g_scan_lin = scan_lin_want();
+    size_t one = scan_surface_stride();
     if (!one) { safe_refuse("SURFACE SIZE"); return; }
     if (g_cv_720) one = CV_720_SURFACE;
+    if (g_t_is_neo)
+        lg("SCANOUT: neo linear=%d one=0x%zx path=%s\n", (g_scan_lin || g_cv_720) ? 1 : 0, one,
+           g_cv_720 ? "late_canvas720" : g_canvas_mode ? "late_canvas" : "late_classic");
     int hi = g_game_idx_hi > g_ngame ? g_game_idx_hi : g_ngame;
     int want_pcopy = !g_canvas_mode && ((g_cfg.present_copy == 1) || (g_cfg.present_copy == 0 && g_ngame == 2));
     int hi_res = (g_bw > 1920 || g_bh > 1080);
@@ -5017,7 +5057,7 @@ static void safe_try_activate(uint32_t handle)
 #endif
     if (g_canvas_mode && ((one + 0x1fffffu) & ~(size_t)0x1fffffu) + cv_pool_need() + CV_CTL_BYTES + GPU_SZ > CV_LIMIT) {
         if (g_auto_canvas && g_ladder_canvas_boot) {
-            ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS DISPLAY BUDGET");
+            ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS DISPLAY BUDGET");
             ladder_memo_classic_step4("CANVAS DISPLAY BUDGET");
             return;
         }
@@ -5050,6 +5090,13 @@ static void safe_try_activate(uint32_t handle)
         }
         m = (uint8_t *)g_pre_mem;
     }
+    if (!m && g_pre_mem && g_pre_size < one) {
+        // a reserve smaller than one scanout (a Neo path that stays tiled: 0xa00000 against an 8 MB reserve) cannot hold
+        // it: given back to the game here instead of staying pinned beside the fresh allocation below
+        lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
+        STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
+        release_early_mem();
+    }
     for (int n = want; !m && n >= 1; n = (n == 6 ? 4 : n - 1)) {   // 6, 4, 3, 2, 1
         size_t need = (one * (size_t)n + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
         if (n > 1 && dm_avail(0x200000) < need + (128ull << 20)) continue;
@@ -5059,7 +5106,7 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!m) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
-            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
+            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
             ladder_memo_classic_step4("NO DISPLAY MEM");
             return;
         }
@@ -5082,7 +5129,7 @@ static void safe_try_activate(uint32_t handle)
         dm_avail(0x10000) < WORK_SZ_8 &&
         safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
-            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(safe_surface_stride(), "NO WORK MEM");
+            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "NO WORK MEM");
             ladder_memo_classic_step4("NO WORK MEM");
             return;
         }
@@ -5101,7 +5148,7 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_pre_gpu) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
-            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(safe_surface_stride(), "NO GPU MEM");
+            if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "NO GPU MEM");
             ladder_memo_classic_step4("NO GPU MEM");
             return;
         }
@@ -5160,7 +5207,7 @@ static void safe_try_activate(uint32_t handle)
             lg("canvas: pool 0x%zx (lite %d) or control not in DirectMemory (free 0x%zx), FlexibleMemory block %p\n",
                cv_pool_need(), g_cv_lite, dm_avail(0x10000u), g_cv_flex);
             if (g_auto_canvas && g_ladder_canvas_boot) {
-                ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS POOL");
+                ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS POOL");
                 ladder_memo_classic_step4("CANVAS POOL");
                 return;
             }
@@ -5190,6 +5237,7 @@ static void safe_try_activate(uint32_t handle)
     // attributes only for the RegisterBuffers below and g_ext_attr, the game's are restored right after
     VoAttr game_attr = g_attr;
     if (g_cv_720) { g_attr.width = 1280u; g_attr.height = 720u; g_attr.pitchInPixel = 1280u; g_attr.tilingMode = 1u; }
+    if (g_scan_lin) g_attr.tilingMode = 1u;   // scan_lin: the game's size and pitch, linear (safe_one_group returns 0)
 #ifdef VCFG_NETPOOL
     int og = g_np_mem ? 0 : safe_one_group(handle, ext, nm, base, &r1);   // poolbig: the pool scanout never joins the game's group
 #else
@@ -5220,13 +5268,21 @@ static void safe_try_activate(uint32_t handle)
         np_logf("NETPOOL POOLBIG RegisterBuffers of the pool scanout = 0x%08x: refused by VideoOut, %s written, this "
                 "launch ends as CANVAS LOWMEM", (unsigned)r1, glob ? NP_SCAN_REFUSED " (every title: scanout in game memory)" :
                 "netpool_scan-<title>.refused (this title only: not the memory-type code 0x80290013)");
-        ladder_record_cv_shortfall(safe_surface_stride(), "CANVAS LOWMEM");
+        ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
         if (g_auto_canvas && g_ladder_canvas_boot) { ladder_memo_classic_step4("CANVAS LOWMEM"); return; }
         safe_refuse("CANVAS LOWMEM");
         return;
     }
 #endif
+    if (r1 < 0 && g_scan_lin) {
+        lg("SCANOUT: VideoOut refused the linear group (0x%08x); /data/bb_probe/scan_tiled turns it off\n", (unsigned)r1);
+        g_scan_lin = 0;
+    }
     if (r1 < 0) { g_attr = game_attr; canvas_lite_drop(); safe_refuse("REGISTER FAILED"); return; }
+    if (g_scan_lin) {   // from here every T# into our buffers is linear (fg8_table.h make_t_ex)
+        g_scan_lin_lo = (uint64_t)(uintptr_t)m;
+        g_scan_lin_hi = g_scan_lin_lo + (uint64_t)nm * (uint64_t)one;
+    }
     g_ext_attr_slot = one_grp ? -1 : r1;   // -1: ours share the game's group (never unregistered on their own)
     g_ext_nm = nm <= 8 ? nm : 8;
     for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[i];
@@ -7619,7 +7675,7 @@ static void prodiag_log_frame120(uint32_t handle)
     uint32_t fmt = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     int hdr_pq = (fmt == 0x88740000u) ? 1 : 0;
     int bit10  = ((fmt >> 24) == 0x88u) ? 1 : 0;
-    size_t surf1 = safe_surface_stride();
+    size_t surf1 = scan_surface_stride();
     ProMemFit mf;
     size_t cv_scan = surf1 > 0x800000u ? ((surf1 + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) : 0x800000u;   // Neo tiled: 0xa00000
     size_t cv_full = cv_scan + CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ;
@@ -9584,6 +9640,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             g_fmt_supported = 1;
             g_attr = *attr;
             g_ext_attr = *attr;
+            scan_lin_attr(&g_ext_attr);
             pyr_cache_invalidate();
             if (g_mbuf_state == 1 && g_ext_nm >= 1 && g_mbase >= startIndex + bufferNum) {
                 need_rereg_ext_fmt = 1;
@@ -9769,6 +9826,15 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                 STAGE("RegisterBuffers done (deferred to frame %d, shave_mode=%d) = 0x%08x", INJECT_AFTER_FLIPS, g_cfg.shave_mode,
                       (unsigned)rd);
                 return rd;
+            }
+            if (g_t_is_neo && one)
+                lg("SCANOUT: neo linear=0 one=0x%zx path=regbuf (ours share the game's group: tiled)\n", one);
+            if (one && g_pre_mem && g_pre_size < one) {
+                // a reserve smaller than one scanout (Neo tiled: 0xa00000 against an 8 MB reserve) cannot hold it: given
+                // back to the game instead of staying pinned beside the allocation below
+                lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
+                STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
+                release_early_mem();
             }
             if (one && g_pre_mem) {
                 nm = (int)(g_pre_size / one);

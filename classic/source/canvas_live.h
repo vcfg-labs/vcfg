@@ -3419,6 +3419,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
         if (g_cv_720) {
             shot_fi.g_w = 1280u; shot_fi.g_h = 720u; shot_fi.g_pitch = 1280u;
             shot_fi.g_tiling = 1u; shot_fi.g_tile_idx = 8u; shot_fi.g_bytes = 1280u * 720u * 4u;
+        } else if (mid >= g_scan_lin_lo && mid < g_scan_lin_hi) {   /* main.c scan_lin: our linear Neo scanout */
+            shot_fi.g_w = 1920u; shot_fi.g_h = 1080u; shot_fi.g_pitch = pitch;
+            shot_fi.g_tiling = 1u; shot_fi.g_tile_idx = 8u; shot_fi.g_bytes = pitch * 1080u * 4u;
         } else {
             shot_fi.g_w = 1920u; shot_fi.g_h = 1080u; shot_fi.g_pitch = pitch;
             shot_fi.g_tiling = g_attr.tilingMode; shot_fi.g_tile_idx = tile; shot_fi.g_bytes = scan_bytes;
