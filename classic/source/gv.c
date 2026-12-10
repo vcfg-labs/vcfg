@@ -2151,7 +2151,7 @@ void gv_fill_table(uint32_t *tb, uint32_t seq, uint32_t slot)
 {
     for (int i = 100; i < 128; i++) tb[i] = 0;
     R.gflags = 0;
-    if (!g_live || !g_gvo || !g_gvw) return;   // probe / scan-only live without GV memory (H2): no T#, no GVO writes
+    if (!g_live) return;
     // merged build: the anchor experiment and the debug view also work without a captured game buffer
     uint32_t anchor = (g_letters & GVL_ANCHOR) ? GVF_ANCHOR : 0u;
     {
@@ -2159,6 +2159,8 @@ void gv_fill_table(uint32_t *tb, uint32_t seq, uint32_t slot)
         memcpy(tb + 124, &c->vax, 4); memcpy(tb + 125, &c->vay, 4); memcpy(tb + 126, &c->vbx, 4); memcpy(tb + 127, &c->vby, 4);
     }
     if (!R.begun || !R.vcaptured || g_freeze) { tb[112] = anchor; R.gflags = anchor; return; }
+    // probe / scan-only live without GV memory (H2): anchor only, no T#, no GVO writes
+    if (!g_gvo || !g_gvw) { tb[112] = anchor; R.gflags = anchor; return; }
     const gv_cfg_t *c = &R.cfg;
     uint32_t f = GVF_VALID | anchor;
     int apply = c->apply && !(g_letters & GVL_NOAPPLY) && !S.shadow;

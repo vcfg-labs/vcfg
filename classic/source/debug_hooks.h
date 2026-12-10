@@ -674,18 +674,25 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                          g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom &&
                          g_dbg_alloc_fail == 0u;
         if (af_off_new) g_adapt_audio_fix_off = 1;
-        const char *afoff = g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "";   // every O_TRUNC writer below keeps it
+        // every O_TRUNC writer below keeps audio_fix_off and oom_adapt (the latter marks that an OOMADAPT rollback ran)
+        char afbuf[48];
+        snprintf(afbuf, sizeof(afbuf), "%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "",
+                 g_adapt_oom_adapt ? "oom_adapt = 1\n" : "");
+        const char *afoff = afbuf;
         int adapt_written = 0;
         uint64_t big_us = g_oom_big_us;
         if (g_oom_adapt_on && sig == 11 && big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US &&
             !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782")) {
             // OOMADAPT: the CUSA11456 family never runs shave 0 and CUSA06782 maps shave2_failed back to 2: both keep
             // their own rules. A crash already on the shave-0 rollback is the second one: FG off as well.
-            int second = g_adapt_shave2_failed > 0;
+            // second = an earlier OOMADAPT rollback ran (oom_adapt key): shave2_failed alone also comes from a non-OOM rollback
+            int second = g_adapt_oom_adapt > 0;
             int ec = g_adapt_early_crashes;
             if (second) ec = ec + 1 < 2 ? 2 : ec + 1;
             g_adapt_early_crashes = ec;
             g_adapt_shave2_failed = 1;
+            g_adapt_oom_adapt = 1;
+            snprintf(afbuf, sizeof(afbuf), "%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "", "oom_adapt = 1\n");
             int keep_2buf = (g_cfg.present_copy != 2 && (g_cfg.two_buffer > 0 || g_ngame == 2)) ? 1 : 0;
             int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
             char ecbuf[40] = "";

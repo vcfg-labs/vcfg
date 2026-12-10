@@ -124,7 +124,7 @@ class TestGameOom(unittest.TestCase):
         # shave_mode=0 alone is ignored by load_adapt_ini: the rollback needs shave2_failed = 1
         self.assertIn("shave2_failed = 1\\n%s%s", branch)
         self.assertIn("shave_mode = 0\\nreg_mode = 0", branch)
-        self.assertIn("int second = g_adapt_shave2_failed > 0;", branch)
+        self.assertIn("int second = g_adapt_oom_adapt > 0;", branch)
         self.assertIn('(ec >= 2) ? "framegen = 0\\n" : ""', branch)
         self.assertIn("adapt_written = 1;", branch)
         self.assertIn('"  SELF-ADAPT: oom_adapt: SIGSEGV %llu ms after a refused AllocDM', branch)

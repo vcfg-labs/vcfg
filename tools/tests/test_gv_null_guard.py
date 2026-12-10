@@ -37,9 +37,16 @@ static void check_no_mem_guard(const char *what) {
     ASSERT(g_live == 1 && g_gvo == NULL && g_gvw == NULL);
     arm_frame();
     gv_fill_table(tb, 7u, 1u);   /* was: NULL + GVO_SNAPL store, T# from NULL */
-    for (int i = 100; i < 128; i++) ASSERT(tb[i] == 0u);
-    ASSERT(R.gflags == 0u && g_snap_state == 1);
-    ASSERT(gv_pass_active() == 0 && gv_warp_active() == 0);
+    /* the anchor experiment needs no GV memory: T# stays empty, tb[112] / R.gflags carry GVF_ANCHOR only, no GVO write */
+    for (int i = 100; i < 124; i++) if (i != 112) ASSERT(tb[i] == 0u);
+    ASSERT(tb[112] == GVF_ANCHOR && R.gflags == GVF_ANCHOR && (R.gflags & GVF_SNAP) == 0u);
+    ASSERT(g_snap_state == 1);   /* the snapshot hand-off (GVO_SNAPL store) was not reached */
+    ASSERT(gv_pass_active() == 0);
+    /* without the anchor letter: all clear */
+    gv_set_letters(0);
+    gv_fill_table(tb, 7u, 1u);
+    ASSERT(tb[112] == 0u && R.gflags == 0u && g_snap_state == 1);
+    gv_set_letters(GVL_ANCHOR);
     R.gflags = GVF_SNAP;         /* a stale flag must not emit a label write to NULL + GVO_SNAPL */
     ASSERT(gv_emit_after_gv8(dcb, 7u, 1u) == dcb);
     R.gflags = 0;

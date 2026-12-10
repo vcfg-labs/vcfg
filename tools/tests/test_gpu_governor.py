@@ -939,6 +939,13 @@ int main(int argc, char **argv)
         for (int k = 0; k < 20000 && cv_gov_busy_off_n == off0; k++) { cv_lp_canvas_us = 12000u; gb_frame(k & 1, 33367u); }
         printf("govdepth: canvas 12 ms of 33.4 ms: OFF after %.1f s\n", (sim_now - ts) / 1e6);
         ASSERT(cv_gov_busy_off_n == off0 + 1u && sim_now - ts <= 30000000ull);
+        /* cv_lp_canvas_us 0 = unknown (cleared on a tier change / forget_pool): the skip counts, as without the flag */
+        cv_lp_canvas_us = 0u;
+        ASSERT(cv_gov_depth_counts(33367u) == 1);
+        cv_lp_canvas_us = 861u;
+        ASSERT(cv_gov_depth_counts(33367u) == 0);
+        canvas_forget_pool();
+        ASSERT(cv_lp_canvas_us == 0u && cv_gov_depth_counts(33367u) == 1);
         __atomic_store_n(&cv_gov_depth_on, 0, __ATOMIC_RELEASE);
     }
 

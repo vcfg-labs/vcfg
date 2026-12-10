@@ -97,7 +97,7 @@ __STRUCT__
 static char g_title_id[16] = "CUSA10237";
 static fg_config_t g_cfg;
 static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0;
-static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0;
+static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static size_t g_af_preshave_len = 0;
 static uint64_t g_af_preshave_us = 0;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0, g_dbg_alloc_fail = 0;
@@ -109,6 +109,9 @@ static size_t g_game_oom_len = 0;
 static int g_oom_adapt_on = 0;               /* OOMADAPT flag (/data/bb_probe/oom_adapt) */
 static uint64_t g_oom_big_us = 0;            /* last refusal of 16 MB or more */
 #define OOM_ADAPT_WINDOW_US 30000000ull
+#define GAME_OOM_MIN_LEN 0x1000000u
+static uint64_t g_now_us = 0;
+static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
 /* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
 static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
@@ -131,6 +134,7 @@ static int sceKernelUnlink(const char *p) { (void)p; return 0; }
 static void crash_write_both(int a, int b, const char *f, ...) { (void)a; (void)b; (void)f; }
 static int crash_resolve_third_party_mod(uintptr_t a, char *o, size_t n) { (void)a; (void)o; (void)n; return 0; }
 __FUNCS__
+__STAMP__
 static void sim_crash(void) {
     int fd_c = -1, fd_b = -1, sig = 11; const void *uctx = NULL; uintptr_t si_addr = 0; (void)sig;
     __CRASH__
@@ -138,7 +142,7 @@ static void sim_crash(void) {
 /* next start: load the adapt file into a default config (shave/reg 0, FG on) */
 static void boot(void) {
     memset(&g_cfg, 0, sizeof(g_cfg)); g_cfg.framegen = 1; g_cfg.mode = 8; g_cfg.gv_conv = -1;
-    g_adapt_shave2_failed = 0; g_adapt_early_crashes = 0;
+    g_adapt_shave2_failed = 0; g_adapt_early_crashes = 0; g_adapt_oom_adapt = 0;
     load_adapt_ini(&g_cfg, NULL);
 }
 int main(void) {
@@ -210,6 +214,21 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
     ASSERT(strcmp(vfs_state, "2\n") == 0);
     boot(); ASSERT(g_cfg.shave_mode == 0 && !g_cfg.framegen && g_adapt_shave2_failed);
+    /* a non-OOM rollback already set shave2_failed = 1 (no oom_adapt key): the first OOMADAPT crash is NOT the second */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\nshave_mode = 0\nreg_mode = 0\n");
+    boot(); g_oom_adapt_on = 1; g_oom_big_us = 10000000; g_game_oom_us = 10000000; g_game_oom_flips = 2900;
+    us = 25000000; g_flips = 3000; g_dbg_alloc_fail = 3; sim_crash();
+    ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && !strstr(vfs_adapt, "framegen") && !strstr(vfs_adapt, "early_crashes = 2"));
+    boot(); ASSERT(g_adapt_oom_adapt == 1 && g_cfg.framegen);
+    sim_crash();   /* the second OOMADAPT crash: FG off, oom_adapt kept */
+    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "early_crashes = 2\n"));
+    /* refusals below 16 MB never arm OOMADAPT (game_oom_stamp leaves g_oom_big_us 0) */
+    g_oom_big_us = 0; g_now_us = 5000000;
+    game_oom_stamp(0x800000u);
+    ASSERT(g_oom_big_us == 0 && g_game_oom_us == 5000000);
+    game_oom_stamp(0x1000000u);
+    ASSERT(g_oom_big_us == 5000000);
+    g_oom_big_us = 0;
     /* refusal 40 s before the crash: outside the window, the base rules decide */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
     boot(); g_oom_big_us = 10000000; us = 50000000; sim_crash();
@@ -243,7 +262,8 @@ def check_fix1_behaviour() -> int:
                    HOOKS_H, re.S)
     assert cm, "crash SELF-ADAPT body not found"
     crash = cm.group(1)
-    src = HARNESS.replace("__STRUCT__", struct).replace("__FUNCS__", funcs).replace("__CRASH__", crash)
+    stamp = c_function(HOOKS_H, "game_oom_stamp")
+    src = HARNESS.replace("__STAMP__", stamp).replace("__STRUCT__", struct).replace("__FUNCS__", funcs).replace("__CRASH__", crash)
     out = pathlib.Path(tempfile.mkdtemp(prefix="adapt_rollback_"))
     (out / "t.c").write_text(src, encoding="utf-8")
     subprocess.run([cc, "-std=gnu11", "-O0", "-w", "-I", str(ROOT / "overlay"), str(out / "t.c"), "-o", str(out / "t")],

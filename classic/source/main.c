@@ -1114,6 +1114,9 @@ static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 // (check_title_version_upgrade compares VCFG_TRACE_VERSION, the plugin version, not the game's: a game update alone
 // keeps the latch). adapt_audio_fix_latch turns the title default audio_fix off; an audio_fix in the user's ini wins.
 static volatile int g_adapt_audio_fix_off __attribute__((unused)) = 0;
+// adapt key oom_adapt: an OOMADAPT rollback (game OOM crash) already ran. The 2nd one also writes framegen = 0; shave2_failed
+// alone cannot tell, a non-OOM rollback sets it too. Kept by every adapt writer.
+static volatile int g_adapt_oom_adapt __attribute__((unused)) = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
 // ---- late60 game-allocation quiescence recorder ----
@@ -2807,7 +2810,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     if (hash_io) *hash_io = fnv1a_bytes(*hash_io, buf, (size_t)n);
     int file_manual = is_adapt ? 1 : (strstr(buf, "; per-game profile") ? 0 : 1);
     int raw_pace = -1, raw_shave = -1, raw_reg = -1, raw_post = -1;
-    int raw_adapt_ver = 0, raw_shave2_failed = 0, raw_early_crashes = 0, raw_audio_fix_off = 0;
+    int raw_adapt_ver = 0, raw_shave2_failed = 0, raw_early_crashes = 0, raw_audio_fix_off = 0, raw_oom_adapt = 0;
     char *p = buf;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -2837,6 +2840,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "shave2_failed") == 0) raw_shave2_failed = (val != 0);
                 else if (strcmp(key, "early_crashes") == 0) raw_early_crashes = val < 0 ? 0 : (val > 99 ? 99 : val);
                 else if (strcmp(key, "audio_fix_off") == 0) raw_audio_fix_off = (val != 0);
+                else if (strcmp(key, "oom_adapt") == 0) raw_oom_adapt = (val != 0);
                 else if (strcmp(key, "vout_path") == 0) c->vout_path = (val != 0);
                 else if (strcmp(key, "gv_conv") == 0) c->gv_conv = val < -1 ? -1 : (val > 15 ? 15 : val);
                 else if (strcmp(key, "audio_fix") == 0) { c->audio_fix = val < 0 ? 0 : (val > 2 ? 2 : val); if (!is_adapt) c->audio_fix_ini = 1; }
@@ -2865,6 +2869,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     if (is_adapt) {
         g_adapt_early_crashes = raw_early_crashes;
         g_adapt_audio_fix_off = raw_audio_fix_off;
+        g_adapt_oom_adapt = raw_oom_adapt;
         if (raw_early_crashes >= 2) {
             c->framegen = 0;
             c->mode = 0;
@@ -2977,9 +2982,10 @@ static int save_adapt_ini(void)
         ac.gv_conv = g_gv_cal_winner;
     }
     int cur_ec = g_adapt_early_crashes;
+    int oom_ad = g_adapt_oom_adapt ? 1 : 0;
     int af_off = g_adapt_audio_fix_off ? 1 : 0;   // not reset after 600 flips: a pre-shave crash is a title/console property
     if (!ac.two_buffer && !ac.shave_mode && !ac.reg_mode && !ac.pace_order &&
-        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !af_off) {
+        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !oom_ad && !af_off) {
         return 0;
     }
     uint32_t sig = 2166136261u;
@@ -2992,6 +2998,7 @@ static int save_adapt_ini(void)
     sig = fnv1a_bytes(sig, &ac.gv_conv, sizeof(ac.gv_conv));
     sig = fnv1a_bytes(sig, &cur_ec, sizeof(cur_ec));
     sig = fnv1a_bytes(sig, &af_off, sizeof(af_off));
+    sig = fnv1a_bytes(sig, &oom_ad, sizeof(oom_ad));
     if (sig == g_last_adapt_sig) return 0;
     g_last_adapt_sig = sig;
 
@@ -3006,6 +3013,8 @@ static int save_adapt_ini(void)
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "shave2_failed = 1\n");
     if (af_off && pos < (int)sizeof(abuf))
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "audio_fix_off = 1\n");
+    if (oom_ad && pos < (int)sizeof(abuf))
+        pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "oom_adapt = 1\n");
     if (ac.two_buffer > 0 && pos < (int)sizeof(abuf))
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "two_buffer = %d\n", ac.two_buffer);
     if (ac.shave_mode > 0 && pos < (int)sizeof(abuf))

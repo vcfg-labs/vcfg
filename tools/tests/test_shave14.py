@@ -595,7 +595,7 @@ __FAMILIES__
 __CFG_T__
 static char g_title_id[16] = "CUSA18723";
 static int g_known_game = 1, g_detected_60fps, g_is_neo, g_fg_off, g_adapt_early_crashes, g_adapt_shave2_failed;
-static int g_adapt_audio_fix_off, g_af_adapt_overridden;
+static int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_af_adapt_overridden;
 static int g_bench_enabled, g_safe_never, g_s14_on, g_s14_opt;
 static const char *g_s14_why;
 /* parse_ini_file_ex also reads dev keys into these */
