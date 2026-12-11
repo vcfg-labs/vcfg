@@ -1195,6 +1195,17 @@ static void *alloc_flex_gpu(size_t sz, size_t align)
 
 // 1: alloc_dm_range never falls back to FlexibleMemory (the canvas pool and control: DirectMemory only)
 static int g_dm_no_flex = 0;
+// np_slim (/data/bb_probe/np_slim, any content; absent = off; read once in plugin_load, np_slim_note): 1. the 4 MB margin
+// beside a fresh scanout drops to NP_SLIM_MARGIN (np_dm_fits, canvas_dm_fits, avail_need, the one-buffer scanout rule);
+// 2. the control and base blocks (CV_CTL_BYTES + GPU_SZ_BASE) take FlexibleMemory first, so the netpool fit no longer
+// counts them in game DirectMemory when FlexibleMemory holds them; 3. the np720 scanout goes on the 64 KB grid instead
+// of 2 MB (VideoOut 64 KB alignment unproven: logged). 0: every rule as before.
+static int g_np_slim = 0;
+#define NP_SLIM_MARGIN 0x40000u
+// the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
+// (a title without the pool keeps the 4 MB beside its scanout)
+static int g_np_slim_own_flex __attribute__((unused)) = 0;   // canvas_np_choose: control + base go to FlexibleMemory (np_slim_own_in_flex held)
+static inline size_t scan_margin(void) { return g_np_slim && g_cv_np ? (size_t)NP_SLIM_MARGIN : (size_t)0x400000u; }
 static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, long *phys_out)
 {
     long phys = 0; void *addr = NULL;
@@ -2310,7 +2321,8 @@ static uint32_t cv_osd_splice_canvas_dcb(uint32_t *mine, uint32_t n, uint64_t B,
 
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint32_t osd_xy = 0, osd_wh = 0;
-    osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, 3u /*mid + B*/);
+    // ring mode (lite 2 / pc-lite 4): B is the next frame's A (read in place, no history), so the overlay goes on mid only
+    osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, (g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : 3u /*mid + B*/);
     if (((osd_wh >> 24) & OSD_FLAG_DBG_MARK) && (cv_gov_pend_cold || B == mid)) { osd_xy = 0u; osd_wh = 0u; }
     if (!osd_wh) return n;
 
@@ -3501,6 +3513,18 @@ static int ss_flag_read(void)
     w[n] = 0;
     return ss_flag_text(w);
 }
+// classic_lean (/data/bb_probe/classic_lean, any content; absent = off): classic takes at most one mid buffer (the
+// stream_3buf / CUSA11456 families already do; not with present copy, at RegisterBuffers and in the late
+// safe_try_activate) and, on a base PS4 only, the 8 MB early display reserve instead of 32 MB. Read once in
+// plugin_load, before the early reserve.
+static int g_classic_lean = 0;
+static int classic_lean_read(void)
+{
+    int fd = sceKernelOpen(LOG_DIR "/classic_lean", 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
 static void ss_memo_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.early", g_title_id); }
 static int ss_memo_read(void)
 {
@@ -3858,7 +3882,7 @@ static size_t surface_stride_ex(int neo_floor)
 static size_t safe_surface_stride(void) { return surface_stride_ex(1); }
 
 // Lite canvas (canvas_live.h CV_LITE_*): the weights and the code in one FlexibleMemory block, scratch + depth (+ the 1080p
-// history in mode 1) in DirectMemory; mode 2 needs a 3/4-buffer game ring. Chosen only where the full pool does not fit
+// history in mode 1) in DirectMemory; mode 2 needs a 3/4-buffer game ring (2/3/4 with ring_auto). Chosen only where the full pool does not fit
 // in DirectMemory (checked before the scanout is allocated). The full pool and every other part of the canvas stay
 // DirectMemory only (no FlexibleMemory fallback). Test builds of this part without canvas_live.h: no lite pool.
 #ifndef CV_LITE
@@ -3868,6 +3892,7 @@ static size_t safe_surface_stride(void) { return surface_stride_ex(1); }
 #define CV_720_SURFACE 0u
 static int g_cv_lite, g_cv_720;
 static void *g_cv_flex;
+static int g_cv_ring_auto;
 static int canvas_720_flag(void) { return 0; }
 static int canvas_ring_listed(void) { return 0; }
 static int canvas_ctl_alloc(void) { return 1; }
@@ -3922,33 +3947,92 @@ static int canvas_dm_fits(size_t one, size_t pool)
     size_t scan = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu, rest = pool + CV_CTL_BYTES + GPU_SZ_BASE;
     if (g_pre_mem && g_pre_size >= one) return dm_avail(0x10000u) >= rest;
     size_t big = dm_avail(0x200000u);
-    return big >= scan + 0x400000u && big >= scan + rest;
+    return big >= scan + scan_margin() && big >= scan + rest;   // np_slim: NP_SLIM_MARGIN instead of the 4 MB
+}
+// ring_auto (/data/bb_probe/ring_auto, any content; absent = off): the ring modes (lite 2 / pc-lite 4) also for titles
+// not in canvas_ring, on a 2/3/4-buffer ring (a 2-buffer one too: the canvas DCB ends with EOP + WAIT_REG_MEM, so the
+// game's next frame cannot write A before our reads finish), when neither the full nor the lite-with-history pool fits
+// (canvas_lite_choose tries the ring only after both, unless ring_prefer). LOG_DIR/ring_deny-<CUSA> keeps a title off.
+// canvas_ring stays a force (3/4-buffer rings only, as before).
+static int canvas_ring_auto(void)
+{
+    static int on = -1;
+    if (on < 0) {
+#ifdef LOG_DIR
+        char p[64];
+        int fd = sceKernelOpen(LOG_DIR "/ring_auto", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+        if (on) {
+            snprintf(p, sizeof(p), LOG_DIR "/ring_deny-%s", g_title_id);
+            fd = sceKernelOpen(p, 0, 0);
+            if (fd >= 0) {
+                sceKernelClose(fd);
+                on = 0;
+            }
+            lg("canvas ring_auto: %s\n", on ? "on, the ring modes without canvas_ring on a 2/3/4-buffer ring" :
+               "off for this title (ring_deny file)");
+        }
+#else
+        on = 0;
+#endif
+        g_cv_ring_auto = on;
+    }
+    return on;
+}
+// ring_prefer (/data/bb_probe/ring_prefer, any content; absent = off): where the ring is allowed (canvas_ring_ok),
+// canvas_lite_choose tries the ring layout (lite 2 / pc-lite 4) before the one with the history (1 / 3), so the game
+// keeps the 8 MB of the history
+static int canvas_ring_prefer(void)
+{
+    static int on = -1;
+    if (on < 0) {
+#ifdef LOG_DIR
+        int fd = sceKernelOpen(LOG_DIR "/ring_prefer", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+        if (on) lg("canvas ring_prefer: on, the ring layout before the lite history where the ring is allowed\n");
+#else
+        on = 0;
+#endif
+    }
+    return on;
+}
+static int canvas_ring_ok(void)
+{
+    if (g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed()) return 1;
+    return g_ngame >= 2 && g_ngame <= 4 && canvas_ring_auto();
 }
 // 1 lite with history, 2 lite ring, 3 pc-lite (Y + CoCg history), 4 pc-lite ring, 0 nothing fits (DirectMemory, or
-// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring
+// FlexibleMemory for weights + code + 8 MB margin); the rings (2, 4) only for titles in canvas_ring (or ring_auto),
+// before the history forms (1, 3) only with ring_prefer
 static int canvas_lite_choose(size_t one, int force_pcl)
 {
     if (!CV_LITE_FLEX_BYTES || !one) return 0;
-    int ring_ok = g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed(), mode = 0;   // modes 2 and 4
+    int ring_ok = canvas_ring_ok(), mode = 0;   // modes 2 and 4
+    int prefer = ring_ok && canvas_ring_prefer();
     if (force_pcl) {   // 'force' in /data/bb_probe/canvas_pcl: pc-lite Y + CoCg (the console check), else nothing forced
         int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : 0;
         lg("canvas pc-lite FORCED at frame %u: pool 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY, pm ? "pc-lite, A as Y + CoCg" : "does not fit");
         if (pm) return pm;
     }
-    if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
+    if (prefer && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
+    else if (canvas_dm_fits(one, CV_LITE_POOL_HIST)) mode = 1;
     else if (ring_ok && canvas_dm_fits(one, CV_LITE_POOL_RING)) mode = 2;
     size_t flex_av = 0;
     int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
     int flex_ok = fq == 0 && flex_av >= CV_LITE_FLEX_BYTES + CV_LITE_FLEX_MARGIN;
     lg("canvas lite at frame %u: scanout 0x%zx, DirectMemory free 0x%zx (2 MB blocks 0x%zx), lite history needs 0x%x, "
-       "ring needs 0x%x (game buffers %d, 2-buffer ring %d), FlexibleMemory 0x%zx of 0x%x + 0x%x -> %s\n", g_flips, one,
-       dm_avail(0x10000u), dm_avail(0x200000u), CV_LITE_POOL_HIST, CV_LITE_POOL_RING, g_ngame, g_runtime_2buf, flex_av,
+       "ring needs 0x%x (game buffers %d, 2-buffer ring %d, ring %s), FlexibleMemory 0x%zx of 0x%x + 0x%x -> %s\n", g_flips,
+       one, dm_avail(0x10000u), dm_avail(0x200000u), CV_LITE_POOL_HIST, CV_LITE_POOL_RING, g_ngame, g_runtime_2buf,
+       prefer ? "preferred" : ring_ok ? "allowed" : "off", flex_av,
        CV_LITE_FLEX_BYTES, CV_LITE_FLEX_MARGIN, !mode ? "does not fit" : !flex_ok ? "FlexibleMemory short" :
        mode == 1 ? "lite with history" : "lite ring");
     if (mode && flex_ok) return mode;
     // pc-lite (canvas_live.h, flag /data/bb_probe/canvas_pcl, titles listed in mv_fg): the net order alone, no FlexibleMemory
     if (!CV_PCL_POOL_HY || !canvas_pcl_flag()) return 0;
-    int pm = canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 : (ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0;
+    int pm = (prefer && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3 :
+             (ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0;
     lg("canvas pc-lite at frame %u: Y + CoCg history needs 0x%x, ring 0x%x -> %s\n", g_flips, CV_PCL_POOL_HY,
        CV_PCL_POOL_RING, pm == 3 ? "pc-lite, A as Y + CoCg" : pm == 4 ? "pc-lite ring" : "does not fit");
     return pm;
@@ -4098,7 +4182,9 @@ static void canvas_np_c236(const NpPlan *pl, uint64_t va, uint64_t size)
 #endif
 
 // netpool thread, once, before the pool is published: the CPU-written groups. The main passes and gmv_splat_w; the
-// 720p and Y + CoCg variants live only in the lite / pc-lite code blocks, which are never in the pool.
+// Y + CoCg variants live only in the pc-lite code block, which is never in the pool. The 720p passes are not staged
+// here: np720 decides g_cv_720 later (canvas_np_choose), so canvas_setup writes them into the full layout's code
+// group, and writes their lines back (cv_np_writeback) when that group is in the pool.
 static void canvas_np_stage(uint8_t *weights, uint8_t *code)
 {
     if (weights) canvas_stage_weights(weights);
@@ -4140,8 +4226,127 @@ static int canvas_np_stats(char *buf, int n)
                     canvas_mode_name(), net, g_cv_np);
 }
 
+// np720 (/data/bb_probe/np720, any content; absent = off, the old decision): the 1280x720 generated frame as a netpool
+// rung. canvas_np_choose gets the 720p scanout with the canvas_720 flag, and when the 1080p scanout does not fit beside
+// the pool (NP_FIT_NONE) it tries the 720p one once and sets g_cv_720 (scan_lin then stays off: the 720p group is
+// linear and a group of its own). Read once per launch.
+static int np_720_flag(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        int fd = sceKernelOpen(LOG_DIR "/np720", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+    }
+    return on;
+}
+
+// avail_need (/data/bb_probe/avail_need, any content; absent = off, the flat 8 MB): the generic late branch of the
+// AvailableDirectMemorySize hook (debug_hooks.h, g_avail_need_fn) keeps from the game what the netpool rung that will
+// be tried needs in game DirectMemory, instead of a flat 8 MB. Netpool titles only (g_np.on); others: 0, the flat 8 MB.
+// The need is the np_dm_fits rule without a display reserve for the form np_fit will take (netpool.h): the 2 MB-rounded
+// scanout + max(the 4 MB margin, control + base + rest), rest = 0 (NP_FIT_ALL), the history (NP_FIT_NOHIST) or the lite
+// ring (NP_FIT_HIST). The form is the ready pool's plan; before the pool is ready, NP_ALL (the 32 MB pool the plugin
+// asks for). A ready plan of no form (pool too small): 0, the flat 8 MB.
+// Scanout: once the game registered its buffers (pitch / height known), scan_surface_stride's rule (scan_lin_want with
+// the flag read here: linear on a Neo for a tiled game in mode 8, else the tiled floor). Before that: 1080p linear
+// 0x800000 on a base PS4 -> 12 MB; on a Neo the larger tiled 0xa00000 -> 14 MB (the linear rule needs the attributes).
+// np720: the 720p one (CV_720_SURFACE, 4 MB rounded) -> 8 MB.
+// slim (np_slim): NP_SLIM_MARGIN, control + base in FlexibleMemory, the np720 scanout 64 KB-rounded.
+// np_slim: control + base leave game DirectMemory only when FlexibleMemory holds them with the lite margin (flex = the
+// available FlexibleMemory); canvas_np_choose, avail_need_bytes and the allocation sites use this one test
+static inline int np_slim_own_in_flex(size_t flex)
+{
+    return g_np_slim && flex >= (size_t)CV_CTL_BYTES + GPU_SZ_BASE + CV_LITE_FLEX_MARGIN;
+}
+static size_t np_flex_avail(void)
+{
+    size_t flex_av = 0;
+    int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
+    return fq == 0 ? flex_av : 0;
+}
+// control + base in the netpool allocation sites: FlexibleMemory first only on the netpool layout whose fit counted them there
+static void *np_slim_ctl_flex(size_t sz, size_t align)
+{
+    return g_cv_np && g_np_slim_own_flex ? alloc_flex_gpu(sz, align) : NULL;
+}
+static size_t avail_need_of(size_t one, size_t rest, int slim)
+{
+    size_t al = slim && one == CV_720_SURFACE ? 0x10000u : 0x200000u;
+    size_t scan = (one + al - 1u) & ~(al - 1u), margin = slim ? NP_SLIM_MARGIN : 0x400000u;
+    if (!slim) rest += CV_CTL_BYTES + GPU_SZ_BASE;
+    return scan + (rest > margin ? rest : margin);
+}
+// the need for the flag as it is: np_slim counts control + base unless FlexibleMemory holds them (canvas_np_choose's test)
+static size_t avail_need_flex(size_t one, size_t rest, size_t flex)
+{
+    if (g_np_slim && !np_slim_own_in_flex(flex)) rest += CV_CTL_BYTES + GPU_SZ_BASE;
+    return avail_need_of(one, rest, g_np_slim);
+}
+// the rest beside the scanout for a plan mask (np_fit's forms); (size_t)-1: no form
+static size_t avail_need_rest(uint32_t mask)
+{
+    const uint32_t hist = 1u << NP_G_HISTORY;
+    return mask == NP_ALL ? 0u : mask == (NP_ALL & ~hist) ? (size_t)(CV_CODE_OFFSET - CV_HISTORY_OFFSET) :
+           mask == hist ? (size_t)CV_LITE_POOL_RING : (size_t)-1;
+}
+static size_t avail_need_bytes(void)
+{
+    static int on = -1, tiled = 0;
+    static size_t logged = 0;
+    if (on < 0) {
+        int fd = sceKernelOpen(LOG_DIR "/avail_need", 0, 0);
+        on = fd >= 0;
+        if (fd >= 0) sceKernelClose(fd);
+        if (on) {
+            fd = sceKernelOpen("/data/bb_probe/scan_tiled", 0, 0);
+            tiled = fd >= 0;
+            if (fd >= 0) sceKernelClose(fd);
+        }
+    }
+    if (!on || !g_np.on) return 0;
+    uint64_t va = 0, size = 0;
+    uint32_t staged = 0;
+    const NpPlan *pl = np_ready_plan(&va, &size, &staged);
+    size_t rest = avail_need_rest(pl ? pl->mask : NP_ALL);
+    if (rest == (size_t)-1) return 0;
+    int np720 = np_720_flag(), neo = g_is_neo >= 0 ? g_is_neo : (sceKernelIsNeoMode() ? 1 : 0), known = 0;
+    size_t one = np720 ? CV_720_SURFACE : 0u;
+    if (!one && g_pitch >= 640 && g_bh >= 360) {   // scan_lin_want's rule without its fopen / log
+        int lin = neo && g_attr.tilingMode == 0 && tile_idx_now() != 8u && g_inject_on == 8 && !g_cv_720 && !tiled;
+        one = surface_stride_ex(!lin);
+        known = one != 0;
+    }
+    if (!one) one = neo ? 0xA00000u : 0x800000u;
+    size_t need = avail_need_flex(one, rest, np_flex_avail());
+    if (logged != need) {
+        logged = need;
+        lg("avail_need: on, the late AvailableDirectMemorySize cut is 0x%zx (netpool form %s, scanout 0x%zx: %s)\n", need,
+           !pl ? "all groups (pool not ready)" : rest == 0u ? "all groups" : pl->mask == (1u << NP_G_HISTORY) ? "history" :
+           "all but the history", one, np720 ? "np720 720p" : known ? "the registered surface" :
+           neo ? "Neo, tiled until the attributes are known" : "1080p linear");
+    }
+    return need;
+}
+// np_slim flag (g_np_slim): read once in plugin_load; one line with the netpool rung needs in game DirectMemory
+// (all groups in the pool, no display reserve: np_dm_fits) before and after.
+static void np_slim_note(void)
+{
+    int fd = sceKernelOpen(LOG_DIR "/np_slim", 0, 0);
+    g_np_slim = fd >= 0;
+    if (fd < 0) return;
+    sceKernelClose(fd);
+    cv_ctl_flex_fn = np_slim_ctl_flex;
+    lg("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000), control + base 0x%x in FlexibleMemory "
+       "first, np720 scanout on the 64 KB grid; netpool rung needs in game DirectMemory: 1080p linear 0x%zx (was 0x%zx), "
+       "Neo tiled 0x%zx (was 0x%zx), np720 0x%zx (was 0x%zx)\n", NP_SLIM_MARGIN, CV_CTL_BYTES + GPU_SZ_BASE,
+       avail_need_of(0x800000u, 0, 1), avail_need_of(0x800000u, 0, 0), avail_need_of(0xA00000u, 0, 1),
+       avail_need_of(0xA00000u, 0, 0), avail_need_of(CV_720_SURFACE, 0, 1), avail_need_of(CV_720_SURFACE, 0, 0));
+}
+
 // The canvas decision (safe_try_activate, once per launch): a ready pool first, game memory for what is left.
-// one = 0: the canvas_720 / pc-lite-force experiments keep their own layouts, the pool is not used.
+// one = 0: the canvas_720 / pc-lite-force experiments keep their own layouts, the pool is not used (canvas_720 with
+// np720: one is the 720p scanout).
 // Returns 1 when the netpool layout was taken (g_cv_np, and g_cv_lite 1 for the history-only form).
 static int canvas_np_choose(size_t one)
 {
@@ -4157,18 +4362,31 @@ static int canvas_np_choose(size_t one)
                 st == NP_PENDING ? "the pool is not there yet" : "the service did not start");
     } else {
         NpFitIn in;
-        size_t flex_av = 0;
-        int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         in.scan = ((uint64_t)one + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;
         in.dm_big = dm_avail(0x200000u);
         in.dm_64k = dm_avail(0x10000u);
-        in.flex = fq == 0 ? flex_av : 0;
+        in.flex = np_flex_avail();
         in.own = CV_CTL_BYTES + GPU_SZ_BASE;
         in.hist = CV_CODE_OFFSET - CV_HISTORY_OFFSET;
         in.lite_ring = CV_LITE_POOL_RING;
         in.lite_flex = CV_LITE_FLEX_BYTES;
         in.flex_margin = CV_LITE_FLEX_MARGIN;
         in.have_reserve = g_pre_mem && g_pre_size >= one;
+        in.margin = g_np_slim ? NP_SLIM_MARGIN : 0u;   // np_slim: NP_SLIM_MARGIN beside the scanout (0: the 4 MB)
+        g_np_slim_own_flex = np_slim_own_in_flex(in.flex);
+        if (g_np_slim_own_flex) {
+            // np_slim: control + base go to FlexibleMemory first (canvas_ctl_alloc, safe_try_activate): not in game DM
+            in.lite_flex += in.own;
+            in.own = 0;
+        }
+        if (g_np_slim && one == CV_720_SURFACE) {   // np_slim: the 720p scanout on the 64 KB grid (safe_try_activate)
+            in.scan = ((uint64_t)one + 0xFFFFu) & ~(uint64_t)0xFFFFu;
+            in.dm_big = in.dm_64k;
+        }
+        if (g_np_slim)
+            np_logf("NETPOOL np_slim at frame %u: margin 0x%llx, control + base in game DirectMemory 0x%llx (0: FlexibleMemory),"
+                    " scanout 0x%llx", g_flips, (unsigned long long)NP_SLIM_MARGIN, (unsigned long long)in.own,
+                    (unsigned long long)in.scan);
         form = np_fit(pl, &in);
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
         if (form == NP_FIT_NONE && !np_scan_refused()) {   // poolbig: the scanout into the pool too (np_fit_scan)
@@ -4201,6 +4419,25 @@ static int canvas_np_choose(size_t one)
                             (unsigned long long)in.own, (unsigned long long)NP_SCAN_MARGIN, (unsigned long long)in.flex);
                 }
             }
+        }
+        if (np_720_flag() && (one == CV_720_SURFACE || form == NP_FIT_NONE)) {
+            // np720: the 720p scanout (3.5 MB, 4 MB rounded) beside the pool when the 1080p one does not fit
+            int retry = one != CV_720_SURFACE;
+            if (retry) {
+                in.scan = ((uint64_t)CV_720_SURFACE + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;
+                if (g_np_slim) {   // np_slim: the 720p scanout on the 64 KB grid, so a 64 KB-grid block holds it
+                    in.scan = ((uint64_t)CV_720_SURFACE + 0xFFFFu) & ~(uint64_t)0xFFFFu;
+                    in.dm_big = in.dm_64k;
+                }
+                in.have_reserve = g_pre_mem && g_pre_size >= CV_720_SURFACE;
+                form = np_fit(pl, &in);
+                if (form != NP_FIT_NONE) g_cv_720 = 1;
+            }
+            np_logf("NETPOOL 720 rung at frame %u: %s, game DirectMemory dm_big 0x%llx dm_64k 0x%llx, 720p scanout 0x%llx "
+                    "-> %s", g_flips, retry ? "the 1080p scanout does not fit beside the pool" : "canvas_720 flag",
+                    (unsigned long long)in.dm_big, (unsigned long long)in.dm_64k, (unsigned long long)in.scan,
+                    form != NP_FIT_NONE ? "the 1280x720 generated frame with the netpool" :
+                    "does not fit either: game memory as before");
         }
         np_logf("NETPOOL canvas decision at frame %u: pool %u MB (groups 0x%02x), game DirectMemory free 0x%llx (2 MB blocks "
                 "0x%llx), display reserve %s, FlexibleMemory 0x%llx, scanout 0x%llx -> %s", g_flips, (unsigned)(size >> 20),
@@ -4666,7 +4903,7 @@ static void ladder_record_cv_shortfall(size_t one, const char *why)
     size_t flex_av = 0;
     int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
     int flex_ok = CV_LITE_FLEX_BYTES && fq == 0 && flex_av >= CV_LITE_FLEX_BYTES + CV_LITE_FLEX_MARGIN;
-    int ring_ok = flex_ok && g_ngame >= 3 && g_ngame <= 4 && !g_runtime_2buf && canvas_ring_listed();
+    int ring_ok = flex_ok && canvas_ring_ok();
     size_t min_pool = ring_ok ? CV_LITE_POOL_RING : (flex_ok ? CV_LITE_POOL_HIST : CV_POOL_BYTES);
     size_t rest = min_pool + CV_CTL_BYTES + GPU_SZ_BASE;
     size_t need = 0, have = 0;
@@ -4983,7 +5220,7 @@ static void safe_try_activate(uint32_t handle)
         int np_layout = 0;
 #ifdef VCFG_NETPOOL
         // netpool: a ready pool takes the canvas groups first; the fit is then pool + free game memory (np_fit)
-        if (g_np.on) np_layout = canvas_np_choose(g_cv_720 || force_pcl ? 0 : one_cv);
+        if (g_np.on) np_layout = canvas_np_choose(force_pcl || (g_cv_720 && !np_720_flag()) ? 0 : one_cv);
 #endif
         if (np_layout) {
             // the pool holds the canvas: no full / lite / pc-lite choice in game memory
@@ -5044,6 +5281,10 @@ static void safe_try_activate(uint32_t handle)
     }
     int avail_idx = free_end - free_base;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
+    if (g_classic_lean && !want_pcopy && want > 1) {   // classic_lean: one mid buffer, as at RegisterBuffers
+        lg("classic_lean: late mid buffers capped at 1 (was %d)\n", want);
+        want = 1;
+    }
 #ifdef PRODIAG_ENABLED
     if (g_is_neo > 0 && g_pro_try && !g_canvas_mode) {
         want = 1;
@@ -5133,11 +5374,27 @@ static void safe_try_activate(uint32_t handle)
         STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
         release_early_mem();
     }
+    // np_slim on the np720 netpool layout: the 720p scanout on the 64 KB grid (np_fit checked it there); alloc_mbufs
+    // itself stays 2 MB. Everything else: 2 MB, as before.
+    size_t mb_al = (g_np_slim && g_cv_720 && g_cv_np && one == CV_720_SURFACE) ? 0x10000u : 0x200000u;
     for (int n = want; !m && n >= 1; n = (n == 6 ? 4 : n - 1)) {   // 6, 4, 3, 2, 1
-        size_t need = (one * (size_t)n + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+        size_t need = (one * (size_t)n + mb_al - 1u) & ~(mb_al - 1u);
         if (n > 1 && dm_avail(0x200000) < need + (128ull << 20)) continue;
-        if (n == 1 && dm_avail(0x200000) < need + 0x400000u) continue;
-        m = (uint8_t *)alloc_mbufs(need);
+        if (n == 1 && dm_avail(mb_al) < need + scan_margin()) continue;   // np_slim: NP_SLIM_MARGIN, not 4 MB
+        if (mb_al != 0x200000u) {
+            long ph = 0;
+            g_dm_no_flex = 1;   // a scanout is DirectMemory only
+            m = (uint8_t *)alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, mb_al, 3 /*WC_GARLIC*/, &ph);
+            g_dm_no_flex = 0;
+            lg("np_slim: np720 scanout on the 64 KB grid: len 0x%zx align 0x%zx -> %p phys 0x%lx (VideoOut 64 KB alignment "
+               "unproven)\n", need, mb_al, (void *)m, m ? ph : 0L);
+            if (m) {
+                memset(m, 0, need);
+                if (!g_pre_mem) { g_pre_mem = m; g_pre_size = need; g_pre_mem_phys = ph; }
+            }
+        } else {
+            m = (uint8_t *)alloc_mbufs(need);
+        }
         if (m) nm = n;
     }
     if (!m) {
@@ -5149,7 +5406,7 @@ static void safe_try_activate(uint32_t handle)
         // One explained line for the launcher and triage: the smallest start (1 buffer + 4 MB headroom) did not fit.
         STAGE("NO MBUF: not enough display memory for FG on this title: need=0x%zx largest free 2M=0x%zx 64K=0x%zx "
               "surface=0x%zx %ux%u",
-              ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + 0x400000u, dm_avail(0x200000), dm_avail(0x10000), one,
+              ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + scan_margin(), dm_avail(0x200000), dm_avail(0x10000), one,
               g_bw, g_bh);
         safe_refuse("NO DISPLAY MEM");
         return;
@@ -5173,7 +5430,7 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
-    if (!g_pre_gpu && stream_3buf) {
+    if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
         g_pre_gpu_phys = -1;
     }
@@ -9848,6 +10105,10 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                    ? 1 : ((!g_known_game && g_dbg_allocs >= 32u) ? 2 : (hi_res ? 4 : 6)))
                 : (stream_3buf ? 1 : ((hi_res || !g_known_game) ? 2 : 3));
             if (max_extra > cap_extra) max_extra = cap_extra;
+            if (g_classic_lean && !want_pcopy && max_extra > 1) {   // classic_lean: one mid buffer (present copy keeps its mids)
+                lg("classic_lean: mid buffers capped at 1 (was %d)\n", max_extra);
+                max_extra = 1;
+            }
             size_t rd_free = 0, rd_need = 0;
             size_t rd_total = (one * (size_t)(mem_tight ? 1 : max_extra) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
             if (one && reg_early_must_defer(rd_total, &rd_free, &rd_need)) {
@@ -11585,6 +11846,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
+    np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+    g_avail_need_fn = avail_need_bytes;   // avail_need flag: the late AvailableDirectMemorySize cut (debug_hooks.h)
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();
     // Always install sceVideoOutGetFlipStatus hook unless present_copy=2 (Standard forced) so any 2-buffer game
@@ -12009,6 +12272,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int stream_3buf_early = (vcfg_in_family(g_title_id, "CUSA09311") ||
                                  vcfg_in_family(g_title_id, "CUSA18534") ||
                                  vcfg_in_family(g_title_id, "CUSA10123"));
+        g_classic_lean = classic_lean_read();
+        // classic_lean's 8 MB early reserve only where the scanout fits it: on a Pro the scanout can exceed 8 MB
+        // (hi_res, Neo tiled 0x900000+), the reserve would be released at RegisterBuffers and the game keeps none
+        int lean_early = g_classic_lean && g_is_neo <= 0;
+        if (g_classic_lean)
+            STAGE("classic_lean: " LOG_DIR "/classic_lean present -> %s, at most 1 mid buffer (present copy: unchanged)",
+                  lean_early ? "8 MB early display reserve" : "Pro: early display reserve unchanged");
         if ((m == 4 || m >= 6) && !g_bench_enabled && !late_alloc) {
             // Allocate g_pre_mem FIRST at the top of the DirectMemory pool before g_pre_gpu and g_pre_work so
             // physical address 0x0 remains 100% unfragmented and g_pre_gpu + g_pre_work can pack together into the
@@ -12016,7 +12286,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             size_t dm_sz = sceKernelGetDirectMemorySize();
             long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
             const size_t try_sz[3] = { 0x2000000u, 0x1000000u, 0x800000u };
-            int start_ti = (stream_3buf_early || cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
+            int start_ti = (lean_early || stream_3buf_early || cusa10249_audio_fix() || is_cusa06782()) ? 2 : 0;
             int r = -1;
             for (int ti = start_ti; ti < 3 && !g_pre_mem; ti++) {
                 size_t total = try_sz[ti];

@@ -1994,6 +1994,7 @@ def build_and_run(traces: list[dict], stem: str, check: bool) -> subprocess.Comp
         + "\n"
         + HOOKS_VMAP
         + "\n"
+        + "static uint32_t g_cv_np = 0;   /* np_slim: scan_margin (main.c), no netpool here */\n"
         + MAIN_ALLOC_PART1
         + "\n"
         + HOOKS_CORE
