@@ -256,7 +256,10 @@ def gmv_resolve(k, s):
     k.e('own_pre:')
     k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')
     k.e('own_ld:')
-    own_l = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]
+    if k.buffers['corrected_flow'].itemsize == 2:      # lowbit (graph.LOWBIT): FP16, same element index
+        own_l = [k.read('corrected_flow', k.op('add', k.op('shl', i, 2), c)) for c in range(4)]
+    else:
+        own_l = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]
     k.e('  br label %own_done')
     k.e('own_done:')
     own = [k.v(f'phi float [{v},%own_ld],[0.0,%own_pre]') for v in own_l]

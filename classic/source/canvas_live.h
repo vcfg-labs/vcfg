@@ -324,7 +324,7 @@ static const char *canvas_mode_name(void)
     return g_cv_lite >= 3 ? "pcl" : g_cv_lite ? "lite" : "full";
 }
 
-/* an 8-bit UNORM texture of the pc-lite history: dfmt 1 (8) or 3 (8_8), linear (tile 8) */
+/* an 8-bit UNORM texture, linear (tile 8): the pc-lite history (dfmt 1 = 8, 3 = 8_8); CV_LOWBIT buffers (1, 10 = 8_8_8_8) */
 static void canvas_unorm_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t dfmt)
 {
     make_t_ex(t, a, w, h, pitch, 8u, 0);
@@ -2868,15 +2868,27 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
                          g_cv_720 ? 8u : tile, dfmt);
     /* pc-lite: the names the net order never reads (flow, ga4, gb4, zero_weight, the RIFE mask) point at its pool start */
     canvas_float_texture(t + 32, pool + CV_O(FLOW), 256u, 128u, 256u, 14u);
+#if CV_LOWBIT
+    /* build.py --lowbit: masktex / zero_weight R8, protect4 / a4 / b4 RGBA8 (UNORM), corrected_flow RGBA16F */
+    canvas_unorm_texture(t + 40, pool + CV_O(MASK), 256u, 128u, 256u, 1u);
+    canvas_unorm_texture(t + 48, pool + CV_O(HUD), 480u, 270u, 512u, CV_STEADY_ANCHOR ? 10u : 1u);
+    canvas_unorm_texture(t + 64, pool + CV_O(A4), 480u, 270u, 480u, 10u);
+    canvas_unorm_texture(t + 72, pool + CV_O(B4), 480u, 270u, 480u, 10u);
+#else
     canvas_float_texture(t + 40, pool + CV_O(MASK), 256u, 128u, 256u, 4u);
     canvas_float_texture(t + 48, pool + CV_O(HUD), 480u, 270u, 512u, CV_STEADY_ANCHOR ? 12u : 2u);
     canvas_float_texture(t + 64, pool + CV_O(A4), 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 72, pool + CV_O(B4), 480u, 270u, 480u, 12u);
+#endif
     canvas_float_texture(t + 80, pool + CV_O(GA4), 480u, 270u, 480u, 12u);
     canvas_float_texture(t + 88, pool + CV_O(GB4), 480u, 270u, 480u, 12u);
-    canvas_float_texture(t + 96, pool + CV_O(CORRECTED_FLOW), 480u, 270u, 480u, 14u);
+    canvas_float_texture(t + 96, pool + CV_O(CORRECTED_FLOW), 480u, 270u, 480u, CV_LOWBIT ? 12u : 14u);
     if (CV_EDGE_HISTORY) canvas_float_texture(t + 104, pool + CV_O(GUIDE), 480u, 270u, 480u, 12u);
+#if CV_LOWBIT
+    canvas_unorm_texture(t + 112, pool + CV_O(ZERO_WEIGHT), 480u, 270u, 480u, 1u);
+#else
     canvas_float_texture(t + 112, pool + CV_O(ZERO_WEIGHT), 480u, 270u, 480u, 4u);
+#endif
     t[56] = 2u | (2u << 3) | (2u << 6);   // normalized UV: every canvas sample passes [0,1] coordinates
     t[57] = 0; t[58] = (1u << 20) | (1u << 22); t[59] = 0;
     t[60] = (uint32_t)(cold || hitch);

@@ -37,6 +37,12 @@ declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg,i32,i32,<8 x
 declare void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float>,i32 immarg,i32,i32,<8 x i32>,i32 immarg,i32 immarg)
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg,float,float,<8 x i32>,<4 x i32>,i1 immarg,i32 immarg,i32 immarg)
 """
+LOWBIT_DECLS={
+    'llvm.amdgcn.raw.buffer.load.i8':'declare i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32>,i32,i32,i32 immarg)',
+    'llvm.amdgcn.raw.buffer.store.i8':'declare void @llvm.amdgcn.raw.buffer.store.i8(i8,<4 x i32>,i32,i32,i32 immarg)',
+    'llvm.amdgcn.raw.buffer.store.i32':'declare void @llvm.amdgcn.raw.buffer.store.i32(i32,<4 x i32>,i32,i32,i32 immarg)',
+    'llvm.rint.f32':'declare float @llvm.rint.f32(float)',
+}
 
 def f(value):
     v=struct.unpack('<f',struct.pack('<f',value))[0]
@@ -88,6 +94,8 @@ class IR:
     def vd(self,name):return self.desc(BUFFER_BASE+self.idx[name]*16)
 
     def read(self,name,index):
+        if self.buffers[name].itemsize==1:
+            return self.read8(name,index)
         half=self.buffers[name].itemsize==2
         d=self.vd(name)
         offset=self.op('shl',index,1 if half else 2)
@@ -97,6 +105,10 @@ class IR:
         return self.cast('fpext',self.cast('bitcast',bits,'i16','half'),'half','float')
 
     def store(self,name,index,value):
+        if self.buffers[name].itemsize==1:
+            d=self.vd(name)
+            self.e(f'  call void @llvm.amdgcn.raw.buffer.store.i8(i8 {self.pack8(name,value)},<4 x i32> {d},i32 {index},i32 0,i32 0)')
+            return
         half=self.buffers[name].itemsize==2
         d=self.vd(name)
         offset=self.op('shl',index,1 if half else 2)
@@ -105,6 +117,20 @@ class IR:
             self.e(f'  call void @llvm.amdgcn.raw.buffer.store.i16(i16 {bits},<4 x i32> {d},i32 {offset},i32 0,i32 0)')
         else:
             self.e(f'  call void @llvm.amdgcn.raw.buffer.store.f32(float {value},<4 x i32> {d},i32 {offset},i32 0,i32 0)')
+
+    # lowbit (build.py --lowbit): 1-byte buffers, UNORM8 (x * 255 in [0, 1]) or SNORM8 (x * 127 in [-1, 1], signed); the
+    # same values the RGBA8 / R8 UNORM T# of a texture-read buffer (canvas_live.h CV_LOWBIT) returns
+    def read8(self,name,index):
+        signed=self.buffers[name].signed
+        bits=self.v(f'call i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> {self.vd(name)},i32 {index},i32 0,i32 0)')
+        x=self.cast('sext' if signed else 'zext',bits,'i8','i32')
+        x=self.cast('sitofp' if signed else 'uitofp',x,'i32','float')
+        return self.fm(x,f(1/127 if signed else 1/255))
+
+    def pack8(self,name,value,width='i8'):
+        signed=self.buffers[name].signed
+        q=self.fn('rint',self.fm(self.clampf(value,-1 if signed else 0,1),f(127 if signed else 255)))
+        return self.cast('fptosi' if signed else 'fptoui',q,'float',width)
 
     def tex(self,name,x,y,sample=False,mask=15):
         assert mask in (1,3,7,15),f'non-contiguous dmask {mask} shifts packed channel indices'
@@ -168,6 +194,14 @@ class IR:
         return self.v(f'call float @llvm.minnum.f32(float {lo},float {f(hi)})')
 
     def store_vector(self,name,id,values):
+        if self.buffers[name].itemsize==1:
+            word=None
+            for c,val in enumerate(values):
+                b=self.op('and',self.pack8(name,val,'i32'),255)
+                b=self.op('shl',b,8*c) if c else b
+                word=self.op('or',word,b) if word else b
+            self.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {word},<4 x i32> {self.vd(name)},i32 {self.op("shl",id,2)},i32 0,i32 0)')
+            return
         if self.buffers[name].itemsize==2:
             for c,val in enumerate(values):
                 self.store(name,self.op('add',self.op('shl',id,2),c),val)
@@ -256,9 +290,17 @@ class IR:
     def finish(self):
         size=getattr(self,'lds_floats',720)
         lds=f'@norms = internal addrspace(3) global [{size} x float] undef, align 16\n' if getattr(self,'lds',False) else ''
-        return ('; user_sgprs=2\n; tgid_y=1\n'+DECLS+getattr(self,'decls','')+lds+
+        decls=DECLS+getattr(self,'decls','')
+        body='\n'.join(self.entry+self.code)
+        # lowbit / int8w intrinsics: declared only where used, once, and only in those builds (the default .ll stays
+        # byte-identical; LLVM declares the intrinsics a default kernel calls without a declare, e.g. depth_near)
+        if getattr(self,'int8w',False) or any(getattr(b,'itemsize',0)==1 for b in self.buffers.values()):
+            for name,line in LOWBIT_DECLS.items():
+                if f'@{name}(' in body and f'@{name}(' not in decls:
+                    decls+=line+'\n'
+        return ('; user_sgprs=2\n; tgid_y=1\n'+decls+lds+
             'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {\nentry:\n'+
-            '\n'.join(self.entry+self.code)+
+            body+
             '\n  br label %exit\nexit:\n  ret void\n}\n!0 = !{}\n'+
             'attributes #0 = { nounwind "amdgpu-flat-work-group-size"="64,64" '+
             # pc-lite Y + CoCg variants: two samples per A candidate; the 64-VGPR budget (build.py) as an allocation target
@@ -452,7 +494,7 @@ def convolution(k,s):
     wstride=taps_n*M*4
     groups=plan['co']//M
     group_index=k.op('add',k.op('mul',phase,groups),'%gy') if plan['phases']>1 else '%gy'
-    wbase=k.op('add',k.op('mul',group_index,ci*wstride),s['w32'])
+    wbase=k.op('add',k.op('mul',group_index,ci*wstride),s['w32']) if 'w32' in s else None
     def expand(bits):
         return k.cast('fpext',k.cast('bitcast',bits,'i16','half'),'half','float')
     def fmad(p,wv,a):
@@ -483,9 +525,18 @@ def convolution(k,s):
         # The channel's weights to LDS, every lane a share (clamped duplicates
         # write the same value to the same slot).
         nw=ci*taps_n
+        if 'w8' in s:
+            # build.py --int8w: int8 weights [phase][co][ci][tap] and one FP32 scale per (phase, co), decoded here
+            k.int8w=True
+            scale=k.v(f'call float @llvm.amdgcn.s.buffer.load.f32(<4 x i32> {wd},i32 {k.op("add",k.op("shl",group_index,2),s["w8s"])},i32 0)')
+            wbase8=k.op('add',k.op('mul',group_index,nw),s['w8'])
         for j in range((nw+63)//64):
             i=k.v(f'call i32 @llvm.smin.i32(i32 {k.op("add","%tid",64*j) if j else "%tid"},i32 {nw-1})')
-            v=k.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {wd},i32 {k.op("shl",i,2)},i32 {wbase},i32 0)')
+            if 'w8' in s:
+                q=k.v(f'call i8 @llvm.amdgcn.raw.buffer.load.i8(<4 x i32> {wd},i32 {i},i32 {wbase8},i32 0)')
+                v=k.fm(k.cast('sitofp',k.cast('sext',q,'i8','i32'),'i32','float'),scale)
+            else:
+                v=k.v(f'call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> {wd},i32 {k.op("shl",i,2)},i32 {wbase},i32 0)')
             k.lds_store(i,v)
         k.barrier()
         steps=(ci+K-1)//K

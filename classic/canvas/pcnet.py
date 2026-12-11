@@ -714,8 +714,12 @@ def pc_resolve(k, s):
     dx, dy = _splat_d(k, s, src, scale)
     cf = k.vd('corrected_flow')
     b = k.op('shl', i, 4)
-    _stf(k, cf, k.op('add', b, 8), k.fm(dx, f(.5)))
-    _stf(k, cf, k.op('add', b, 12), k.fm(dy, f(.5)))
+    if k.buffers['corrected_flow'].itemsize == 2:      # lowbit (graph.LOWBIT): FP16, element index 4 i + c
+        k.store('corrected_flow', k.op('add', k.op('shl', i, 2), 2), k.fm(dx, f(.5)))
+        k.store('corrected_flow', k.op('add', k.op('shl', i, 2), 3), k.fm(dy, f(.5)))
+    else:
+        _stf(k, cf, k.op('add', b, 8), k.fm(dx, f(.5)))
+        _stf(k, cf, k.op('add', b, 12), k.fm(dy, f(.5)))
     d = _vdesc(k, s, 'cellstat')
     hb = k.op('add', b, 12)
     _stf(k, d, hb, k.fa(_ldf(k, d, hb), k.fm(is_hole, f(2))))
