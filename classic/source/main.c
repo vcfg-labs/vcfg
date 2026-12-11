@@ -659,6 +659,14 @@ static int g_game_idx_hi = 0;
 static void *g_pre_mem = NULL;
 static size_t g_pre_size = 0, g_pre_work_sz = 0;
 static long g_pre_gpu_phys = 0, g_pre_work_phys = 0, g_pre_mem_phys = 0, g_dump_phys = 0;
+// scan_tail (canvas_live.h cv_addr, scan_tail_arm): pool groups in the tail slack of our scanout allocation (g_pre_mem);
+// release_early_mem clears g_cv_tail with the display, so cv_pool_need no longer matches the pool and canvas_setup stops
+#ifndef VCFG_SCAN_TAIL_STATE
+#define VCFG_SCAN_TAIL_STATE
+static uint64_t g_cv_tail __attribute__((unused));
+static uint32_t g_cv_tail_lo __attribute__((unused)), g_cv_tail_hi __attribute__((unused)), g_cv_tail_cut __attribute__((unused));
+static int g_cv_fence0 __attribute__((unused));
+#endif
 
 #include "two_buffer_test.h"
 #include "pace_policy.h"
@@ -1045,6 +1053,9 @@ static void release_early_mem(void)
     g_np_mem = 0;
 #endif
     scan_lin_forget_pre_mem();
+#ifdef VCFG_SCAN_TAIL_STATE
+    g_cv_tail = 0u;   // scan_tail: the pool groups in the display tail go with it
+#endif
     free_dm_block(&g_pre_mem, &g_pre_mem_phys, &g_pre_size, "display");
     if (!g_pre_mem && g_ss_held) {
         g_ss_held = 0;
@@ -3930,14 +3941,80 @@ static void scan_lin_attr(VoAttr *a)
     if (g_scan_lin && a) a->tilingMode = 1u;
 }
 #define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
+// scan_tail (/data/bb_probe/scan_tail, any content; absent = off; read once in plugin_load, scan_tail_note; H1 a): the
+// canvas pool groups that fit the tail slack of our own scanout allocation (the 2 MB rounding past the nm registered
+// surfaces: 1 MB beside a Neo tiled 1080p 0x900000, none beside a linear 0x800000) live there instead of in the pool.
+// The tail is our WC_GARLIC DirectMemory mapped CPU rw + GPU rw like the pool; VideoOut reads only [0, nm * one).
+#ifdef VCFG_SCAN_TAIL_STATE   // defined above (main.c state); absent in the extracted test harnesses
+static int g_scan_tail = 0;
+// The full-layout offsets [*lo, *hi) the tail holds and the pool bytes saved (0: none). Full layout (lite 0): code +
+// depth, else depth, else the code alone (the depth then sits where the code was); lite 1 / 2: the depth (the lite 1
+// history then sits where the depth was). pc-lite and the netpool forms: none.
+__attribute__((unused)) static uint32_t scan_tail_plan(int lite, size_t tail, uint32_t *lo, uint32_t *hi)
+{
+    const uint32_t code = CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, depth = CV_POOL_BYTES - CV_DEPTH_A_OFFSET;
+    *lo = *hi = 0u;
+    if (lite == 0 && tail >= (size_t)code + depth) { *lo = CV_CODE_OFFSET; *hi = CV_POOL_BYTES; }
+    else if (lite >= 0 && lite <= 2 && tail >= depth) { *lo = CV_DEPTH_A_OFFSET; *hi = CV_POOL_BYTES; }
+    else if (lite == 0 && tail >= code) { *lo = CV_CODE_OFFSET; *hi = CV_DEPTH_A_OFFSET; }
+    return *hi - *lo;
+}
+// safe_try_activate, after our scanout m (nm surfaces of `one`) and before the canvas pool is allocated: sets or clears
+// the tail for this start (a pool from an earlier start keeps its size: no tail then)
+__attribute__((unused)) static void scan_tail_arm(const uint8_t *m, int nm, size_t one)
+{
+    size_t was = 0;
+    g_cv_tail = 0u;
+    g_cv_tail_lo = g_cv_tail_hi = g_cv_tail_cut = 0u;
+    if (!g_scan_tail || !g_canvas_mode) return;
+    was = cv_pool_need();
+    size_t used = (size_t)nm * one;
+    if (!m || m != (const uint8_t *)g_pre_mem || g_pre_mem_phys < 0 || nm < 1 || g_pre_size <= used || g_pre_work ||
+        g_cv_np || g_cv_lite > 2) {
+        lg("scan_tail: off for this start (scanout %p reserve %p 0x%zx, %d x 0x%zx, pool %p, netpool 0x%x, lite %d)\n",
+           (const void *)m, g_pre_mem, g_pre_size, nm, one, g_pre_work, (unsigned)g_cv_np, g_cv_lite);
+        return;
+    }
+    uint32_t lo = 0u, hi = 0u, cut = scan_tail_plan(g_cv_lite, g_pre_size - used, &lo, &hi);
+    if (cut) {
+        g_cv_tail_lo = lo; g_cv_tail_hi = hi; g_cv_tail_cut = cut;
+        g_cv_tail = (uint64_t)(uintptr_t)(m + used);
+    }
+    lg("scan_tail: mode %s, tail 0x%zx at %p (%d x 0x%zx in 0x%zx), offsets 0x%x..0x%x, saved 0x%x bytes: canvas pool "
+       "0x%zx (was 0x%zx), lite %d\n", !cut ? "none" : hi - lo == CV_POOL_BYTES - CV_CODE_OFFSET ? "code+depth" :
+       lo == CV_DEPTH_A_OFFSET ? "depth" : "code", g_pre_size - used, (const void *)(m + used), nm, one, g_pre_size, lo, hi,
+       cut, cv_pool_need(), was, g_cv_lite);
+}
+__attribute__((unused)) static void scan_tail_note(void)
+{
+    int fd = sceKernelOpen(LOG_DIR "/scan_tail", 0, 0);
+    g_scan_tail = fd >= 0;
+    if (fd >= 0) {
+        sceKernelClose(fd);
+        lg("scan_tail: on (" LOG_DIR "/scan_tail): canvas pool groups in the scanout tail slack (code 0x%x, depth 0x%x)\n",
+           CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, CV_POOL_BYTES - CV_DEPTH_A_OFFSET);
+    }
+    fd = sceKernelOpen(LOG_DIR "/cv_fence0", 0, 0);
+    g_cv_fence0 = fd >= 0;
+    if (fd >= 0) {
+        sceKernelClose(fd);
+        lg("cv_fence0: on (" LOG_DIR "/cv_fence0): WaitFlipDone(mid) also before the first canvas pass (H1 b probe, saves "
+           "0 bytes)\n");
+    }
+}
+#endif
 static size_t cv_pool_need(void)
 {
 #ifdef VCFG_NETPOOL
     if (g_cv_np & CV_NP_SCRATCH) return CV_WEIGHT_OFFSET;    // netpool: g_pre_work is the pool's scratch group
     if (g_cv_np & CV_NP_HISTORY) return CV_LITE_POOL_RING;   // netpool: the lite canvas without its history
 #endif
-    return g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : g_cv_lite == 3 ? CV_PCL_POOL_HY :
-           g_cv_lite == 4 ? CV_PCL_POOL_RING : CV_POOL_BYTES;
+    size_t need = g_cv_lite == 1 ? CV_LITE_POOL_HIST : g_cv_lite == 2 ? CV_LITE_POOL_RING : g_cv_lite == 3 ? CV_PCL_POOL_HY :
+                  g_cv_lite == 4 ? CV_PCL_POOL_RING : CV_POOL_BYTES;
+#ifdef VCFG_SCAN_TAIL_STATE
+    need -= g_cv_tail ? g_cv_tail_cut : 0u;   // scan_tail: the groups in the scanout tail
+#endif
+    return need;
 }
 // Does a canvas pool of `pool` bytes fit in DirectMemory with its scanout (`one`, from the late reserve or a free 2 MB
 // block with the 4 MB margin of the one-buffer rule below), control and base? Conservative: from free memory the scanout
@@ -5429,6 +5506,9 @@ static void safe_try_activate(uint32_t handle)
         safe_refuse("NO WORK MEM");
         return;
     }
+#ifdef VCFG_SCAN_TAIL_STATE
+    scan_tail_arm(m, nm, one);   // scan_tail: before the canvas pool is sized
+#endif
     g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
     if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
@@ -11850,6 +11930,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+#ifdef VCFG_SCAN_TAIL_STATE
+    scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
+#endif
     g_avail_need_fn = avail_need_bytes;   // avail_need flag: the late AvailableDirectMemorySize cut (debug_hooks.h)
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();

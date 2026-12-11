@@ -223,6 +223,18 @@ static size_t g_cv_hist_sz;
 #define CV_NP_CODE 8u
 #define CV_NP_DEPTH 16u
 static const uint32_t cv_np_start[6] = { 0u, CV_WEIGHT_OFFSET, CV_HISTORY_OFFSET, CV_CODE_OFFSET, CV_DEPTH_A_OFFSET, CV_POOL_BYTES };
+/* scan_tail (main.c scan_tail_arm, /data/bb_probe/scan_tail; absent = off): the full-layout offsets [g_cv_tail_lo,
+   g_cv_tail_hi) (code + depth, depth, or code) live in the tail slack of our own scanout allocation at g_cv_tail, past
+   the nm registered surfaces, and the canvas pool is g_cv_tail_cut bytes smaller: in the full layout the offsets from
+   g_cv_tail_hi on (depth, when only the code moved), in the lite 1 layout the history, sit g_cv_tail_cut lower.
+   g_cv_tail 0: every address as before. cv_fence0 (/data/bb_probe/cv_fence0): WaitFlipDone(mid) also before the first
+   pass of the order (H1 b probe). main.c defines these first (the same guard). */
+#ifndef VCFG_SCAN_TAIL_STATE
+#define VCFG_SCAN_TAIL_STATE
+static uint64_t g_cv_tail __attribute__((unused));
+static uint32_t g_cv_tail_lo __attribute__((unused)), g_cv_tail_hi __attribute__((unused)), g_cv_tail_cut __attribute__((unused));
+static int g_cv_fence0 __attribute__((unused));
+#endif
 /* The CPU reads a few bytes the GPU wrote (reset flag, vector check, 64 depth samples). In the pool they are read
    after a clflush of their lines, as the stage C / D probe read the pool after a GPU write (physhm_probe.h); for
    memory that is not cached at all the flush does nothing. */
@@ -342,13 +354,14 @@ static int canvas_720_flag(void)
 static uint64_t cv_addr(uint32_t off)
 {
     uint64_t pool = (uint64_t)(uintptr_t)g_work;
+    if (g_cv_tail && off >= g_cv_tail_lo && off < g_cv_tail_hi) return g_cv_tail + (off - g_cv_tail_lo);   /* scan_tail */
     if (g_cv_np) {   /* netpool: a group in the pool; the others below, as without it */
         uint32_t g = off < CV_WEIGHT_OFFSET ? 0u : off < CV_HISTORY_OFFSET ? 1u : off < CV_CODE_OFFSET ? 2u :
                      off < CV_DEPTH_A_OFFSET ? 3u : 4u;
         if (g_cv_np & (1u << g)) return g_cv_np_base[g] + (off - cv_np_start[g]);
         if (g == 2u && g_cv_hist) return (uint64_t)(uintptr_t)g_cv_hist + (off - CV_HISTORY_OFFSET);
     }
-    if (!g_cv_lite) return pool + off;
+    if (!g_cv_lite) return pool + off - (g_cv_tail && off >= g_cv_tail_hi ? g_cv_tail_cut : 0u);
     if (g_cv_lite >= 3) {   /* pc-lite: a scratch offset here is a pc-lite one (cv_buffer_pcl, CV_O) */
         if (off >= CV_DEPTH_A_OFFSET) return pool + CV_PCL_DEPTH + (off - CV_DEPTH_A_OFFSET);
         if (off >= CV_CODE_OFFSET) return pool + CV_PCL_CODE + (off - CV_CODE_OFFSET);
@@ -358,7 +371,7 @@ static uint64_t cv_addr(uint32_t off)
     uint64_t flex = (uint64_t)(uintptr_t)g_cv_flex;
     if (off < CV_WEIGHT_OFFSET) return pool + off;
     if (off < CV_HISTORY_OFFSET) return flex + (off - CV_WEIGHT_OFFSET);
-    if (off < CV_CODE_OFFSET) return pool + CV_LITE_POOL_RING + (off - CV_HISTORY_OFFSET);
+    if (off < CV_CODE_OFFSET) return pool + CV_LITE_POOL_RING - (g_cv_tail ? g_cv_tail_cut : 0u) + (off - CV_HISTORY_OFFSET);
     if (off < CV_DEPTH_A_OFFSET) return flex + (CV_HISTORY_OFFSET - CV_WEIGHT_OFFSET) + (off - CV_CODE_OFFSET);
     return pool + CV_WEIGHT_OFFSET + (off - CV_DEPTH_A_OFFSET);
 }
@@ -3754,7 +3767,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, uint64_t mid, ui
     for (uint32_t k = 0; k < count; ++k) {
 #endif
         uint32_t i = order ? order[k] : k;
-        if (k == wait) {
+        if (k == wait || (k == 0u && g_cv_fence0)) {   /* cv_fence0: also before the first pass (stamp rewritten at wait) */
             int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);
             if (status != 0) {
                 lg("CANVAS: WaitFlipDone rejected 0x%08x, native only\n", (unsigned)status);
