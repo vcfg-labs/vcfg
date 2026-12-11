@@ -155,7 +155,8 @@ def detile_u32(raw_bytes: bytes, width: int, height: int, pitch: int, tiling_mod
     """De-tile a 32-bpp surface into a linear (height, width) uint32 array.
 
     alt_tile: True = Neo alt_tile_mode table, False = Base table, "auto" = the table with less 8-row blockiness.
-    A raw shorter than the surface is zero-padded (its missing rows decode black).
+    A Neo raw cut at pitch * align64(h) (older captures) is zero-padded, its missing rows decode black; any other
+    short raw raises.
     """
     is_linear = (tiling_mode == 1) or (tile_idx == 8)
     if is_linear:
@@ -171,6 +172,9 @@ def detile_u32(raw_bytes: bytes, width: int, height: int, pitch: int, tiling_mod
             # Base unless the Neo table is clearly cleaner (a wrong table gives 3-10x, noise gives about 1 for both)
             return neo if blockiness_y8(neo) < 0.8 * blockiness_y8(base) else base
         h_al, idx = _tiled_layout(height, pitch, variant, bool(alt_tile))
+        floor = ((height + 63) & ~63) * pitch  # older Neo captures stopped at pitch * align64(h); anything less is broken
+        if len(raw_bytes) // 4 < (floor if alt_tile else h_al * pitch):
+            raise ValueError(f"tiled surface too small: {len(raw_bytes)} < {(floor if alt_tile else h_al * pitch) * 4}")
         u32 = _padded_u32(raw_bytes, h_al * pitch)
         return u32[idx][:height, :width].copy()
     raise ValueError(f"unsupported tiling_mode={tiling_mode} tile_idx={tile_idx}")

@@ -826,8 +826,14 @@ def test_converter():
     have = (shot_convert._neo_2dthin_map(1152, 1920) < 0x7F8000 // 4)[:h, :w]
     assert np.array_equal(det_s[have], u8_rgba[have]) and not det_s[~have].any()
     assert have[:1024].all() and not have.all()
-    det_bs = shot_convert.detile_u32(tiled[:len(tiled) - 4096], w, h, pitch, 0, 10)
-    assert det_bs.shape == (h, w) and np.array_equal(det_bs[:1024], u8_rgba[:1024])
+    # Anything shorter is a broken capture and raises: a short Base raw, or a Neo raw below pitch * align64(h)
+    for bad, alt in ((tiled[:len(tiled) - 4096], False), (neo_tiled[:0x7F8000 - 4096], True)):
+        try:
+            shot_convert.detile_u32(bad, w, h, pitch, 0, 10, alt_tile=alt)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"short tiled raw decoded without error (alt_tile={alt})")
 
     y_plane = np.full((h, w), 128, dtype=np.uint8)
     cc_plane = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
