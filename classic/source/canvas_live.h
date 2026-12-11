@@ -666,17 +666,24 @@ static uint32_t cv_copies_static, cv_win_stall, cv_gov_copies_run;
    the last PASSES window) is over a quarter of the game period; otherwise the frame stays native (the CPU skip), the
    tier, the busy OFF count and so the classic memo / .nopool stay. No window measured yet (cv_lp_canvas_us 0: cleared on
    a tier change and in canvas_forget_pool, so the cost is unknown): counted, as without the flag. Without the
-   file every skip counts, as before */
+   file every skip counts, as before.
+   GOVDEPTH2 (console 2026-12-11 pro-final15 b1, CUSA04865): the probe up (and every tier change) clears cv_lp_canvas_us,
+   so its first skips counted as unknown and 4 of them took the probe straight back to OFF: the 2nd busy OFF wrote
+   classic-<title>.auto + .nopool all the same. With the flag the last measured cost of this pool (cv_gov_depth_last_us,
+   kept at the PASSES line, cleared in canvas_forget_pool) stands in for an unknown one. cv_gov_depth_win: skips not
+   counted in the running canvas window (read by the GOVBUSY4 copy rule) */
 static volatile int cv_gov_depth_on = 0;
 static uint64_t cv_gov_depth_t;
-static uint32_t cv_gov_depth_n;
+static uint32_t cv_gov_depth_n, cv_gov_depth_last_us, cv_gov_depth_win;
 static int cv_gov_depth_counts(uint32_t dt_us)
 {
     if (!__atomic_load_n(&cv_gov_depth_on, __ATOMIC_RELAXED)) return 1;
     uint32_t per = (dt_us >= 4000u && dt_us <= 100000u) ? dt_us : 33333u;
     uint32_t cv_us = __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED);
+    if (!cv_us) cv_us = cv_gov_depth_last_us;   /* GOVDEPTH2: unknown after a probe / tier change: the last known cost */
     if (!cv_us || (uint64_t)cv_us * 4u > per) return 1;   /* unknown = count (conservative, the old behaviour) */
     cv_gov_depth_n++;
+    cv_gov_depth_win++;
     uint64_t now = sceKernelGetProcessTime();
     if (!cv_gov_depth_t || now - cv_gov_depth_t >= 10000000ull) {   /* one line per 10 s at most */
         cv_gov_depth_t = now;
@@ -1729,6 +1736,7 @@ static void canvas_forget_pool(void)
 {
     __atomic_store_n(&cv_initialized_pool, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&cv_lp_canvas_us, 0u, __ATOMIC_RELAXED);   /* the pool (and its tier) is gone: cost unknown */
+    cv_gov_depth_last_us = cv_gov_depth_win = 0u;   /* GOVDEPTH2: no last known cost either */
 #if CV_C236
     cv_c236_release("canvas_forget_pool");   /* review canvas_live.h:2365: its FlexibleMemory goes back with the pool */
 #endif
@@ -2313,10 +2321,15 @@ static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t 
 /* GOVBUSY4: one canvas window is complete (canvas_harvest, at the PASSES line). Generation that yields only copies for
    CV_GOV_COPIES_RUN windows in a row goes off like the busy rule (the same counter: the FG-off notice and, the second
    time, the classic memo of busy_memo.h), with the verdict "the game's own load" so that the probe up runs on the
-   normal pause also while the game is late without generation (a 20-27 fps title would never be on time) */
+   normal pause also while the game is late without generation (a 20-27 fps title would never be on time).
+   GOVDEPTH2: with the gov_depth flag, a run whose last window had busy skips not counted (cheap canvas, the game keeps
+   frames in flight: every built frame cold after a skip, so copies) still switches FG off, but not as a busy OFF: no
+   cv_gov_busy_off_count, so no classic memo / .nopool from busy_memo.h (the cheapest tier is not too slow there) */
 static void cv_gov_copies_window(void)
 {
     uint32_t n = cv_samples, cp = cv_copies > cv_copies_static ? cv_copies - cv_copies_static : 0u;
+    uint32_t dwin = cv_gov_depth_win;
+    cv_gov_depth_win = 0u;
     int ok = n >= CV_WINDOW && cp * 100u >= n * 95u && cv_win_stall * 10u <= n && g_cv_lite < 3 && !cv_gov_is60 &&
              cv_gov_tier != CV_GOV_OFF && !__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE);
     cv_gov_copies_run = ok ? cv_gov_copies_run + 1u : 0u;
@@ -2324,7 +2337,11 @@ static void cv_gov_copies_window(void)
     cv_gov_copies_run = 0u;
     uint32_t prev = cv_gov_down(CV_GOV_OFF, sceKernelGetProcessTime());
     cv_gov_bound = 1u; cv_gov_verdict = 0; cv_gov_trial = 0u;
-    cv_gov_busy_off_count(sceKernelGetProcessTime());
+    if (__atomic_load_n(&cv_gov_depth_on, __ATOMIC_RELAXED) && dwin)
+        lg("CANVAS: gov_depth: copies OFF without memo (%u busy skips not counted in the last window: the game keeps "
+           "frames in flight, not the canvas cost)\n", dwin);
+    else
+        cv_gov_busy_off_count(sceKernelGetProcessTime());
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
     lg("CANVAS: budget governor: %u windows in a row with >= 95 %% copies of the real frame (%u of %u, %u static): "
        "generation yields nothing: tier %u -> 3 (FG off, a probe up after the pause)\n", CV_GOV_COPIES_RUN, cp, n,
@@ -2657,6 +2674,8 @@ static void canvas_harvest(void)
     cv_c236_win = 0;
 #endif
     __atomic_store_n(&cv_lp_canvas_us, (uint32_t)(total * 1000.0), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&cv_gov_depth_on, __ATOMIC_RELAXED) && total > 0.0)
+        cv_gov_depth_last_us = (uint32_t)(total * 1000.0);   /* GOVDEPTH2: the last known cost of this pool */
     double sg_ticks = (double)cv_pass_ticks[CV_WAIT_PASS];
 #ifdef CV_OTABLE
     sg_ticks += (double)cv_pass_ticks[cv_lite_order[CV_LITE_WAIT]];
