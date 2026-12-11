@@ -163,13 +163,14 @@ static void run_cost_for(uint64_t us) { uint64_t t0 = sim_now; while (sim_now - 
 /* GOVBUSY: one game frame with a choice: busy = our previous canvas frame is still on the GPU at this flip (a busy
    skip), else it finished (its stamps and label are written and harvested first). Counts tier changes */
 static uint64_t gb_changes;
+static float gb_reset;   /* GOVDEPTH2: the reset of a finished frame (3: a cold copy), 0 elsewhere */
 static void gb_done(void)
 {
     if (!cv_pending_seq) return;
     volatile uint64_t *ts = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
     for (unsigned q = 0; q <= cv_pend_count; q++) ts[q] = sim_now - 30000u + 1000u * q / (cv_pend_count ? cv_pend_count : 1u);
     ts[cv_pend_wait] = sim_now - 29500u; ts[CV_COUNT + 1u] = ts[cv_pend_wait] + 100u; ts[cv_pend_count] = sim_now - 28800u;
-    *(float *)(g_work + CV_RESET_OFFSET) = 0.f;
+    *(float *)(g_work + CV_RESET_OFFSET) = gb_reset;
     *cv_label = cv_pending_seq;
     canvas_harvest();
 }
@@ -939,14 +940,84 @@ int main(int argc, char **argv)
         for (int k = 0; k < 20000 && cv_gov_busy_off_n == off0; k++) { cv_lp_canvas_us = 12000u; gb_frame(k & 1, 33367u); }
         printf("govdepth: canvas 12 ms of 33.4 ms: OFF after %.1f s\n", (sim_now - ts) / 1e6);
         ASSERT(cv_gov_busy_off_n == off0 + 1u && sim_now - ts <= 30000000ull);
-        /* cv_lp_canvas_us 0 = unknown (cleared on a tier change / forget_pool): the skip counts, as without the flag */
-        cv_lp_canvas_us = 0u;
+        /* cv_lp_canvas_us 0 = unknown (cleared on a tier change / forget_pool): without a last known cost the skip
+           counts, as without the flag (GOVDEPTH2: with one, see below) */
+        cv_lp_canvas_us = 0u; cv_gov_depth_last_us = 0u;
         ASSERT(cv_gov_depth_counts(33367u) == 1);
         cv_lp_canvas_us = 861u;
         ASSERT(cv_gov_depth_counts(33367u) == 0);
         canvas_forget_pool();
         ASSERT(cv_lp_canvas_us == 0u && cv_gov_depth_counts(33367u) == 1);
         __atomic_store_n(&cv_gov_depth_on, 0, __ATOMIC_RELEASE);
+    }
+
+    /* GOVDEPTH2 (console 2026-12-11 pro-final15 b1, CUSA04865 + gov_depth): the alternation makes every built frame a
+       cold copy (reset 3), the GOVBUSY4 copy rule took tier 1 -> OFF and counted a busy OFF; the probe up cleared the
+       cost, its unknown skips counted, OFF again = the 2nd busy OFF -> classic memo + .nopool.
+       (p) unknown cost after a probe / tier change: the last known cost decides with the flag; without it, counted.
+       (q) flag off: the cold-copy alternation still ends in busy OFFs (unchanged).
+       (r) flag on: the copy rule switches FG off without a busy OFF ("copies OFF without memo"), and 4 minutes with
+           probes up never reach the busy-off counter */
+    {
+        canvas_forget_pool();
+        arm_std_mv();
+        __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
+        cv_lp_canvas_us = 0u; cv_gov_depth_last_us = 861u;
+        ASSERT(cv_gov_depth_counts(33367u) == 0);   /* (p) the last known cost: not counted */
+        cv_gov_depth_last_us = 12000u;
+        ASSERT(cv_gov_depth_counts(33367u) == 1);   /* the last known cost is over a quarter: counted */
+        __atomic_store_n(&cv_gov_depth_on, 0, __ATOMIC_RELEASE);
+        cv_gov_depth_last_us = 861u;
+        ASSERT(cv_gov_depth_counts(33367u) == 1);   /* flag off: every skip counts */
+        canvas_forget_pool();
+        ASSERT(cv_gov_depth_last_us == 0u);
+
+        /* (q) flag off */
+        arm_std_mv();
+        gb_reset = 3.f;
+        uint32_t off0 = cv_gov_busy_off_n;
+        for (int k = 0; k < 240 * 30 && cv_gov_busy_off_n == off0; k++) gb_frame(cv_gov_tier != CV_GOV_OFF && (k & 1), 33367u);
+        printf("govdepth2 q: flag off, cold-copy alternation: busy OFFs %u\n", cv_gov_busy_off_n - off0);
+        ASSERT(cv_gov_busy_off_n > off0);
+
+        /* (r) flag on */
+        canvas_forget_pool();
+        arm_std_mv();
+        log_clear();
+        __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
+        off0 = cv_gov_busy_off_n;
+        uint32_t offs = 0u, t_prev = cv_gov_tier;
+        uint64_t ts = sim_now;
+        while (sim_now - ts < 240000000ull) {
+            gb_frame(cv_gov_tier != CV_GOV_OFF && (seq & 1u), 33367u);
+            if (cv_gov_tier == CV_GOV_OFF && t_prev != CV_GOV_OFF) offs++;
+            t_prev = cv_gov_tier;
+        }
+        printf("govdepth2 r: flag on, 240 s cold-copy alternation: FG offs %u, busy OFFs %u, last known cost %u us\n",
+               offs, cv_gov_busy_off_n - off0, cv_gov_depth_last_us);
+        ASSERT(offs >= 1u && seen("gov_depth: copies OFF without memo") && cv_gov_busy_off_n == off0);
+        ASSERT(!seen("4 gpu_busy_skips: tier 1 -> 3") && !seen("4 gpu_busy_skips: tier 2 -> 3"));
+        ASSERT(cv_gov_depth_off_n >= 1u);   /* the FG-off notice still comes (main.c), without the memo count */
+        /* (s) the 20th copies window direct: no memo only when it had skips not counted and none counted; such an OFF
+           clears cv_gov_gen_t like a busy OFF (a later failed probe must not start a new chain) */
+        for (int c = 0; c < 3; c++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            cv_gov_tier = CV_GOV_LITE;
+            uint32_t b0 = cv_gov_busy_off_n, d0 = cv_gov_depth_off_n;
+            cv_gov_copies_run = CV_GOV_COPIES_RUN - 1u;
+            cv_samples = CV_WINDOW; cv_copies = CV_WINDOW; cv_copies_static = cv_win_stall = 0u;
+            cv_gov_depth_win = c == 2 ? 0u : 40u; cv_gov_depth_cwin = c == 1 ? 1u : 0u;
+            cv_gov_gen_t = c == 0 ? 123ull : 0ull;   /* a busy OFF with gen_t set starts a new chain (resets the count) */
+            cv_gov_copies_window();
+            ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_gen_t == 0ull);
+            if (c == 0) ASSERT(cv_gov_depth_off_n == d0 + 1u && cv_gov_busy_off_n == b0);
+            else ASSERT(cv_gov_depth_off_n == d0 && cv_gov_busy_off_n == b0 + 1u);
+            cv_samples = cv_copies = 0u;
+        }
+        __atomic_store_n(&cv_gov_depth_on, 0, __ATOMIC_RELEASE);
+        gb_reset = 0.f;
+        canvas_forget_pool();
     }
 
     /* GOVBUSY7 (console 2026-11-30 CUSA00411 auto-20261130-022125 probe.log L1584..2037):

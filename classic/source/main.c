@@ -6480,10 +6480,13 @@ static void *io_thread(void *arg)
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
-            static uint32_t s_busy_off_seen;
+            static uint32_t s_busy_off_seen, s_depth_off_seen;
             static int s_busy_memo;
             uint32_t n = __atomic_load_n(&cv_gov_busy_off_n, __ATOMIC_ACQUIRE);
-            if (n != s_busy_off_seen) { if (!s_busy_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
+            // GOVDEPTH2: a copies OFF without memo (gov_depth flag) shows the same notice once; the memo count stays n
+            uint32_t dn = __atomic_load_n(&cv_gov_depth_off_n, __ATOMIC_ACQUIRE);
+            if (dn != s_depth_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_depth_off_seen = dn; }
+            if (n != s_busy_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
             // GOVBUSY3: the second busy OFF (the first probe up failed the same way): classic 2.36 from the next start
             const char *skip = 0;
             int d = gbm_decide(n, s_busy_memo, g_is_neo > 0 && !g_pro_auto, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
