@@ -22,7 +22,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cpuir
 
-BUFFER_BASE = 448
+BUFFER_BASE = 480     # emit.BUFFER_BASE / CV_BUFFER_BASE (448 predates the 'zero' T# at 448)
 FLAGS = 240
 TEXTURES = {'a': 0, 'b': 32}
 
@@ -36,12 +36,16 @@ def linker(work):
     return tool
 
 class Graph:
-    def __init__(self, build, work, upto='texture_fields'):
+    def __init__(self, build, work, upto='texture_fields', order=None):
+        """order: step indices to compile instead of every step up to `upto` (a dispatch order may repeat a step)"""
         self.build = Path(build)
         self.man = json.loads((self.build / 'manifest.json').read_text())
         steps = self.man['steps']
-        last = next(i for i, s in enumerate(steps) if s['name'] == upto)
-        self.steps = steps[:last + 1]
+        if order is None:
+            last = next(i for i, s in enumerate(steps) if s['name'] == upto)
+            self.steps = steps[:last + 1]
+        else:
+            self.steps = [steps[i] for i in dict.fromkeys(order)]
         names = [s['name'] for s in self.steps]
         dll = cpuir.build_dll(self.build / 'ir', names, Path(work), linker(Path(work).parent))
         self.lib = ctypes.CDLL(str(dll))
