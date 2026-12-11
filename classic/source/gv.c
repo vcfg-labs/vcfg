@@ -2159,6 +2159,8 @@ void gv_fill_table(uint32_t *tb, uint32_t seq, uint32_t slot)
         memcpy(tb + 124, &c->vax, 4); memcpy(tb + 125, &c->vay, 4); memcpy(tb + 126, &c->vbx, 4); memcpy(tb + 127, &c->vby, 4);
     }
     if (!R.begun || !R.vcaptured || g_freeze) { tb[112] = anchor; R.gflags = anchor; return; }
+    // probe / scan-only live without GV memory (H2): anchor only, no T#, no GVO writes
+    if (!g_gvo || !g_gvw) { tb[112] = anchor; R.gflags = anchor; return; }
     const gv_cfg_t *c = &R.cfg;
     uint32_t f = GVF_VALID | anchor;
     int apply = c->apply && !(g_letters & GVL_NOAPPLY) && !S.shadow;
@@ -2210,6 +2212,7 @@ uint32_t *gv_emit_ts(uint32_t *p, uint32_t slot, int i)
 uint32_t *gv_emit_after_gv8(uint32_t *p, uint32_t seq, uint32_t slot)
 {
     (void)slot;
+    if (!g_live || !g_gvo || !g_gvw) return p;   // H2: no GVO memory, no snapshot label
     if (R.gflags & GVF_SNAP) {   // snapshot complete: label = seq (CPU reads it in the IO thread)
         uint64_t a = GVA(GVO(GVO_SNAPL));
         *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;

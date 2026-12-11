@@ -106,6 +106,29 @@ class TestGameOom(unittest.TestCase):
         self.assertLess(inst.index("crash_load_modules();"), inst.index("g_self_mod_s = "))
         self.assertIn("caller-check disabled", inst)
 
+    # ---- OOMADAPT (stability 2026-12-10, flag /data/bb_probe/oom_adapt) ----
+    def test_oom_adapt_flag_branch(self) -> None:
+        src = self.src
+        self.assertIn("#define OOM_ADAPT_WINDOW_US 30000000ull", src)
+        helper = func_body(src, "static inline void game_oom_stamp(uint64_t len)\n{")
+        self.assertIn("if (len >= GAME_OOM_MIN_LEN) g_oom_big_us = g_game_oom_us;", helper)
+        a = src.index("        if (g_oom_adapt_on && sig == 11 && big_us")
+        b = src.index('} else if (vcfg_in_family(g_title_id, "CUSA11456") &&')
+        self.assertLess(src.index("    if (is_tp_fault) {"), a)   # a third-party PRX fault skips it
+        self.assertLess(a, b)                                       # first rule of the chain, flag-gated
+        branch = src[a:b]
+        cond = branch[:branch.index(") {\n")]
+        for c in ("g_oom_adapt_on", "sig == 11", "us - big_us <= OOM_ADAPT_WINDOW_US",
+                  '!vcfg_in_family(g_title_id, "CUSA11456")', '!VCFG_TITLE_IS(g_title_id, "CUSA06782")'):
+            self.assertIn(c, cond)
+        # shave_mode=0 alone is ignored by load_adapt_ini: the rollback needs shave2_failed = 1
+        self.assertIn("shave2_failed = 1\\n%s%s", branch)
+        self.assertIn("shave_mode = 0\\nreg_mode = 0", branch)
+        self.assertIn("int second = g_adapt_oom_adapt > 0;", branch)
+        self.assertIn('(ec >= 2) ? "framegen = 0\\n" : ""', branch)
+        self.assertIn("adapt_written = 1;", branch)
+        self.assertIn('"  SELF-ADAPT: oom_adapt: SIGSEGV %llu ms after a refused AllocDM', branch)
+
     def test_self_bounds_vquery_fallback(self) -> None:
         # field logs: the module list at plugin load holds only eboot.bin / libSceFios2 / libc, never our PRX
         inst = func_body(self.src, "static void debug_hooks_install(void)\n{")

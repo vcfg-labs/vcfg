@@ -922,6 +922,33 @@ int main(int argc, char **argv)
         ASSERT(cv_gov_busy_off_n <= 1u && cv_gov_tier != CV_GOV_OFF);
     }
 
+    /* GOVDEPTH (stability 2026-12-10, console CUSA04865: the game keeps 2 frames in flight, gpu_busy_skips 89 of 90 with
+       the canvas at 0.861 ms of 33.3 ms). With the gov_depth flag the alternation of (l) on a cheap canvas never steps
+       down (no busy OFF: no classic memo / .nopool); a canvas over 25 % of the period steps down to OFF as before */
+    {
+        canvas_forget_pool();
+        arm_std_mv();
+        uint32_t off0 = cv_gov_busy_off_n;
+        __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
+        uint64_t ts = sim_now;
+        for (int k = 0; k < 180 * 30; k++) { cv_lp_canvas_us = 861u; gb_frame(k & 1, 33367u); }
+        printf("govdepth: cheap canvas, 180 s alternation: busy OFFs %u, tier %u, %.1f s\n", cv_gov_busy_off_n - off0,
+               cv_gov_tier, (sim_now - ts) / 1e6);
+        ASSERT(cv_gov_busy_off_n == off0 && cv_gov_tier != CV_GOV_OFF && seen("gov_depth: busy step-down suppressed"));
+        ts = sim_now;
+        for (int k = 0; k < 20000 && cv_gov_busy_off_n == off0; k++) { cv_lp_canvas_us = 12000u; gb_frame(k & 1, 33367u); }
+        printf("govdepth: canvas 12 ms of 33.4 ms: OFF after %.1f s\n", (sim_now - ts) / 1e6);
+        ASSERT(cv_gov_busy_off_n == off0 + 1u && sim_now - ts <= 30000000ull);
+        /* cv_lp_canvas_us 0 = unknown (cleared on a tier change / forget_pool): the skip counts, as without the flag */
+        cv_lp_canvas_us = 0u;
+        ASSERT(cv_gov_depth_counts(33367u) == 1);
+        cv_lp_canvas_us = 861u;
+        ASSERT(cv_gov_depth_counts(33367u) == 0);
+        canvas_forget_pool();
+        ASSERT(cv_lp_canvas_us == 0u && cv_gov_depth_counts(33367u) == 1);
+        __atomic_store_n(&cv_gov_depth_on, 0, __ATOMIC_RELEASE);
+    }
+
     /* GOVBUSY7 (console 2026-11-30 CUSA00411 auto-20261130-022125 probe.log L1584..2037):
        PASSES windows between L1584 and L2037 have frames=90 and gpu_busy_skips={0, 0, 0, 0, 20, 1}:
          L1610: 90/0, L1655: 90/0, L1710: 90/0, L1772: 90/0, L1827: 90/20 (step 0->2 at L1807), L1997: 90/1 (OFF at L1845).
