@@ -997,6 +997,24 @@ int main(int argc, char **argv)
                offs, cv_gov_busy_off_n - off0, cv_gov_depth_last_us);
         ASSERT(offs >= 1u && seen("gov_depth: copies OFF without memo") && cv_gov_busy_off_n == off0);
         ASSERT(!seen("4 gpu_busy_skips: tier 1 -> 3") && !seen("4 gpu_busy_skips: tier 2 -> 3"));
+        ASSERT(cv_gov_depth_off_n >= 1u);   /* the FG-off notice still comes (main.c), without the memo count */
+        /* (s) the 20th copies window direct: no memo only when it had skips not counted and none counted; such an OFF
+           clears cv_gov_gen_t like a busy OFF (a later failed probe must not start a new chain) */
+        for (int c = 0; c < 3; c++) {
+            canvas_forget_pool();
+            arm_std_mv();
+            cv_gov_tier = CV_GOV_LITE;
+            uint32_t b0 = cv_gov_busy_off_n, d0 = cv_gov_depth_off_n;
+            cv_gov_copies_run = CV_GOV_COPIES_RUN - 1u;
+            cv_samples = CV_WINDOW; cv_copies = CV_WINDOW; cv_copies_static = cv_win_stall = 0u;
+            cv_gov_depth_win = c == 2 ? 0u : 40u; cv_gov_depth_cwin = c == 1 ? 1u : 0u;
+            cv_gov_gen_t = c == 0 ? 123ull : 0ull;   /* a busy OFF with gen_t set starts a new chain (resets the count) */
+            cv_gov_copies_window();
+            ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_gen_t == 0ull);
+            if (c == 0) ASSERT(cv_gov_depth_off_n == d0 + 1u && cv_gov_busy_off_n == b0);
+            else ASSERT(cv_gov_depth_off_n == d0 && cv_gov_busy_off_n == b0 + 1u);
+            cv_samples = cv_copies = 0u;
+        }
         __atomic_store_n(&cv_gov_depth_on, 0, __ATOMIC_RELEASE);
         gb_reset = 0.f;
         canvas_forget_pool();
