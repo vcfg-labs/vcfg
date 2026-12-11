@@ -16,6 +16,7 @@
        per-frame and per-file dev logs, and exact terminal line invariant (done / aborted / refused).
   3. Converter (tools/shot/shot_convert.py):
      - Bijection + round-trip on synthetic tiled 8-bit (0x80002200, 0x80000000) & 10-bit (0x88000000, 0x88002200)
+     - Neo alt_tile table (128x128 macro tiles, align128) round-trip, auto table pick, short-raw zero padding
      - ycocg420 history decoding
      - 3-up strip, |G-(A+B)/2| heat map, automatic B[0] tiled vs A[1] linear DETILE-CHECK
      - Real triple from E:/ngfg/cap08519/run/bench_0000.json (both rgba16le and quantized tiled raw round-trip)
@@ -210,6 +211,8 @@ static void shot_hud_state(uint32_t *file_p, uint32_t *act_p, int32_t *prot)
     *file_p = m_hud_file; *act_p = m_hud_act; *prot = m_hud_prot;
 }
 static const char *shot_title(void) { return m_title; }
+static uint32_t m_t_neo = 0u;
+static uint32_t shot_t_neo(void) { return m_t_neo; }
 static void shot_unlink(const char *p) { shot_unlink_impl(p); }
 static void shot_usleep(uint32_t us) { m_now += us; }
 /* Mirrors real shot_log_io(): drains g_lgq first and writes directly via lg_write. */
@@ -546,6 +549,7 @@ int main(int argc, char **argv)
         ShotFrameInfo fi;
         make_fi(&fi, 800u, 0u, "pc_out", big_a, big_g, big_b, 8355840u);
         fi.a_bytes = 8294400u;
+        ASSERT(g_shot_plane_stride == 0x800000u); /* Base: pitch * align64(1080) * 4 = 0x7F8000 -> 8 MB floor */
         int entered = 0;
         uint32_t *p = shot_emit_pre(dcb, dcb + 6056u, &fi, &entered);
         ASSERT(entered == 1);
@@ -650,6 +654,49 @@ int main(int argc, char **argv)
         ASSERT(terminal_count("tmo00001") == 1 && logs_contain("gov_tier=3, retired=1"));
     }
 
+    /* 11. Neo (T# alt_tile_mode): a tiled plane spans pitch * align128(1080) * 4 = 0x870000; the shot copies all of it
+     * (canvas_live.h passes the align64 size 0x7F8000) and marks the JSON alt_tile=1. A linear plane keeps its size. */
+    {
+        clear_logs();
+        m_gov_tier = 1u;
+        m_reset_reason = 0u;
+        m_t_neo = 1u;
+        int before_free = m_free_calls;
+        const uint32_t neo_bytes = 0x870000u;
+        shot_handle_cmd("CUSA08519 1 req=neo00001", m_now);
+        ASSERT(g_shot_state == SHOT_CAPTURING && g_shot_plane_stride == neo_bytes);
+        uint8_t *big_a = (uint8_t *)malloc(8294400u);
+        uint8_t *big_g = (uint8_t *)malloc(neo_bytes);
+        uint8_t *big_b = (uint8_t *)malloc(neo_bytes);
+        ASSERT(big_a && big_g && big_b);
+        memset(big_a, 0x44, 8294400u);
+        memset(big_g, 0x55, neo_bytes);
+        memset(big_b, 0x66, neo_bytes);
+        ShotFrameInfo fi;
+        make_fi(&fi, 1100u, 1u, "gmv_gather", big_a, big_g, big_b, 8355840u);
+        fi.a_bytes = 8294400u;
+        int entered = 0;
+        uint32_t *p = shot_emit_pre(dcb, dcb + 6056u, &fi, &entered);
+        ASSERT(entered == 1);
+        uint32_t *mid_p = p;
+        int active = entered;
+        p = shot_emit_post(p, dcb + 6056u, &fi, &active);
+        ASSERT(active == 1);
+        volatile uint32_t *lbl = &m_slots[1100u & 3u];
+        *lbl = 0u;
+        shot_on_submit(1100u, lbl, active);
+        ASSERT(g_shot_state == SHOT_WAIT_GPU);
+        size_t c1 = 0, c2 = 0; int ts1 = 0, ts2 = 0;
+        ASSERT(exec_dma_dcb(dcb, mid_p, &c1, &ts1) == 8 && c1 == 8294400u && ts1 == 2);
+        ASSERT(exec_dma_dcb(mid_p, p, &c2, &ts2) == 18 && c2 == 2u * neo_bytes && ts2 == 2);
+        *lbl = 1100u;
+        pump_io_until_idle(1, 400, NULL);
+        ASSERT(m_free_calls == before_free + 1 && terminal_count("neo00001") == 1);
+        ASSERT(logs_contain("shot done req=neo00001 saved=1"));
+        m_t_neo = 0u;
+        free(big_a); free(big_g); free(big_b);
+    }
+
     free(surf_a); free(surf_g); free(surf_b);
     printf("C harness (-O0) OK: alloc=%d free=%d next_n=%u\n", m_alloc_calls, m_free_calls, g_shot_next_n);
     return 0;
@@ -688,6 +735,7 @@ def run_c_harness():
             assert meta["title"] == "CUSA08519" and meta["index"] == idx
             assert meta["reset_reason"] == 0, f"saved real-B copy with reset_reason={meta['reset_reason']}"
             assert meta["dma_us"] > 0, f"missing GPU dma_us timestamp on index {idx}"
+            assert meta["alt_tile"] == 0, f"Base capture marked alt_tile on index {idx}"
             for part in ("a", "g", "b"):
                 rp = tdp / f"shot-CUSA08519-{idx}-{part}.raw"
                 raw = rp.read_bytes()
@@ -704,6 +752,15 @@ def run_c_harness():
         assert (m5["seq"], m5["gov_tier"], m5["out_pass"], m5["trigger"], m5["reset_reason"]) == (705, 0, "pc_out", "tier", 0)
         m6 = json.loads((tdp / "shot-CUSA08519-6.json").read_text(encoding="utf-8"))
         assert m6["trigger"] == "tier_timeout" and m6["gov_tier"] == 0 and m6["reset_reason"] == 0
+        # Case 11 (Neo alt_tile): the newest triple, tiled planes copied in full (0x870000), the linear A as passed
+        neo = [m for m in (json.loads(j.read_text(encoding="utf-8")) for j in tdp.glob("shot-CUSA08519-*.json"))
+               if m["req"] == "neo00001"]
+        assert len(neo) == 1 and neo[0]["alt_tile"] == 1, neo
+        nb = {part: neo[0]["planes"][part]["bytes"] for part in ("a", "g", "b")}
+        assert nb == {"a": 8294400, "g": 0x870000, "b": 0x870000}, nb
+        for part in ("a", "g", "b"):
+            raw = (tdp / f"shot-CUSA08519-{neo[0]['index']}-{part}.raw").read_bytes()
+            assert len(raw) == nb[part] and set(raw[-4096:]) == {0x44 + 0x11 * "agb".index(part)}
         print("shot test 2/3: C shot_live.h (-O0) chunked IO + CRC-32 + reset-skip + 25MB DCB + JSON:", run.stdout.strip())
 
 
@@ -746,6 +803,31 @@ def test_converter():
     u10_rgb = (r10 | (g10 << 10) | (b10 << 20) | (np.uint32(3) << 30)).astype("<u4")
     rgb10_2 = shot_convert.decode_pixels_float(u10_rgb, 0x88002200, 9)
     assert np.allclose(rgb10_2, rgb10)
+
+    # Neo (T# alt_tile_mode) table: 128x128 macro tiles, bijection over align128(1080) = 1152 rows, round trip
+    nidx = shot_convert._neo_2dthin_map(1152, 1920).ravel()
+    assert np.unique(nidx).size == nidx.size == 1920 * 1152 and nidx.min() == 0 and nidx.max() == nidx.size - 1
+    neo_tiled = shot_convert.tile_u32(u8_rgba, pitch, 0, 10, alt_tile=True)
+    assert len(neo_tiled) == 1920 * 1152 * 4 == 0x870000
+    assert np.array_equal(shot_convert.detile_u32(neo_tiled, w, h, pitch, 0, 10, alt_tile=True), u8_rgba)
+    assert not np.array_equal(shot_convert.detile_u32(neo_tiled, w, h, pitch, 0, 10, alt_tile=False), u8_rgba)
+    # auto picks the table with less 8-row blockiness (both tables, smooth gradient image)
+    assert np.array_equal(shot_convert.detile_u32(neo_tiled, w, h, pitch, 0, 10, alt_tile="auto"), u8_rgba)
+    assert np.array_equal(shot_convert.detile_u32(tiled, w, h, pitch, 0, 10, alt_tile="auto"), u8_rgba)
+    # JSON alt_tile wins; old JSON without it falls back to the tile_table option
+    assert shot_convert.shot_alt_tile({"alt_tile": 1}, "base") is True
+    assert shot_convert.shot_alt_tile({"alt_tile": 0}, "neo") is False
+    assert shot_convert.shot_alt_tile({}, "neo") is True and shot_convert.shot_alt_tile({}) is False
+    assert shot_convert.shot_alt_tile({}, "auto") == "auto"
+    # Short raw (older captures copied pitch * align64(h) * 4 = 0x7F8000 of a 0x870000 Neo surface): zero-padded,
+    # every pixel whose tiled index lies in the copied part decodes exactly, the rest is black
+    short = neo_tiled[:0x7F8000]
+    det_s = shot_convert.detile_u32(short, w, h, pitch, 0, 10, alt_tile=True)
+    have = (shot_convert._neo_2dthin_map(1152, 1920) < 0x7F8000 // 4)[:h, :w]
+    assert np.array_equal(det_s[have], u8_rgba[have]) and not det_s[~have].any()
+    assert have[:1024].all() and not have.all()
+    det_bs = shot_convert.detile_u32(tiled[:len(tiled) - 4096], w, h, pitch, 0, 10)
+    assert det_bs.shape == (h, w) and np.array_equal(det_bs[:1024], u8_rgba[:1024])
 
     y_plane = np.full((h, w), 128, dtype=np.uint8)
     cc_plane = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)

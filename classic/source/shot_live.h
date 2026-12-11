@@ -77,7 +77,7 @@ typedef struct {
     uint32_t seq;
     uint64_t time_us;
     uint32_t format, dfmt;
-    uint32_t width, height, pitch, tiling_mode, tile_idx, neo;
+    uint32_t width, height, pitch, tiling_mode, tile_idx, neo, alt_tile;
     uint32_t gov_tier;
     int32_t  lite_level, cv_720;
     uint32_t pcmode, mvmode, shadow, c2mode, cammode, egomode;
@@ -198,6 +198,9 @@ static inline void shot_hud_state(uint32_t *file_p, uint32_t *act_p, int32_t *pr
     *prot   = g_cfg.hud_protect;
 }
 static inline const char *shot_title(void) { return g_title_id; }
+/* T# alt_tile_mode (fg8_table.h): on a Neo every tiled surface uses the P16 macro-tile table (128x128 px macro tiles,
+ * height aligned to 128), not the Base P8 one. g_is_neo is wrapped for canvas_live.h (main.c), so read g_t_is_neo. */
+static inline uint32_t shot_t_neo(void) { return g_t_is_neo ? 1u : 0u; }
 static inline void shot_unlink(const char *p) { sceKernelUnlink(p); }
 static inline void shot_usleep(uint32_t us) { sceKernelUsleep(us); }
 /* IO-thread-only direct log: drains g_lgq first and writes via lg_write so a shot status line can NEVER be
@@ -452,7 +455,8 @@ static void shot_handle_cmd(const char *arg, uint64_t now)
         return;
     }
 
-    size_t h_al = ((size_t)bh + 63u) & ~(size_t)63u;
+    /* Neo: a tiled plane spans pitch * align128(h) * 4 (alt_tile_mode macro tiles), Base: align64 */
+    size_t h_al = shot_t_neo() ? (((size_t)bh + 127u) & ~(size_t)127u) : (((size_t)bh + 63u) & ~(size_t)63u);
     size_t plane_bytes = (size_t)pitch * h_al * 4u;
     size_t plane_stride = (plane_bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
     if (plane_stride < 0x800000u) plane_stride = 0x800000u;
@@ -548,6 +552,18 @@ static uint32_t *shot_emit_dma(uint32_t *p, uint32_t *end, uint64_t src, uint64_
     return p;
 }
 
+/* Bytes to copy for one plane. On a Neo a tiled plane (tile index != 8, alt_tile_mode) spans pitch * align128(h) * 4;
+ * canvas_live.h passes the align64-based size (0x7F8000 at 1080p), which loses the last macro-tile row (rows 1024-1079).
+ * Raised to the full footprint, capped by the plane stride. Base PS4 and linear planes: the size as passed. */
+static uint32_t shot_plane_copy_bytes(uint32_t bytes, uint32_t pitch, uint32_t h, uint32_t tiling, uint32_t tile_idx,
+                                      uint8_t layout)
+{
+    if (!shot_t_neo() || tiling == 1u || tile_idx == 8u || layout != 0u) return bytes;
+    size_t full = (size_t)pitch * (((size_t)h + 127u) & ~(size_t)127u) * 4u;
+    if (full > g_shot_plane_stride) full = g_shot_plane_stride;
+    return full > bytes ? (uint32_t)full : bytes;
+}
+
 static void shot_note_skip(uint32_t seq, uint32_t reason, uint32_t tier)
 {
     __atomic_store_n(&g_shot_last_skip_seq, seq, __ATOMIC_RELAXED);
@@ -634,6 +650,7 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
     m->tiling_mode = fi->tiling_mode;
     m->tile_idx = fi->tile_idx;
     m->neo = fi->neo;
+    m->alt_tile = (shot_t_neo() && fi->tile_idx != 8u) ? 1u : 0u;
     m->gov_tier = fi->gov_tier;
     m->lite_level = fi->lite_level;
     m->cv_720 = fi->cv_720;
@@ -653,15 +670,18 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
 
     m->plane[0].width = fi->a_w; m->plane[0].height = fi->a_h; m->plane[0].pitch = fi->a_pitch;
     m->plane[0].tiling_mode = fi->a_tiling; m->plane[0].tile_idx = fi->a_tile_idx;
-    m->plane[0].bytes = fi->a_bytes; m->plane[0].layout = fi->a_layout;
+    m->plane[0].bytes = shot_plane_copy_bytes(fi->a_bytes, fi->a_pitch, fi->a_h, fi->a_tiling, fi->a_tile_idx, fi->a_layout);
+    m->plane[0].layout = fi->a_layout;
 
     m->plane[1].width = fi->g_w; m->plane[1].height = fi->g_h; m->plane[1].pitch = fi->g_pitch;
     m->plane[1].tiling_mode = fi->g_tiling; m->plane[1].tile_idx = fi->g_tile_idx;
-    m->plane[1].bytes = fi->g_bytes; m->plane[1].layout = 0u;
+    m->plane[1].bytes = shot_plane_copy_bytes(fi->g_bytes, fi->g_pitch, fi->g_h, fi->g_tiling, fi->g_tile_idx, 0u);
+    m->plane[1].layout = 0u;
 
     m->plane[2].width = fi->b_w; m->plane[2].height = fi->b_h; m->plane[2].pitch = fi->b_pitch;
     m->plane[2].tiling_mode = fi->b_tiling; m->plane[2].tile_idx = fi->b_tile_idx;
-    m->plane[2].bytes = fi->b_bytes; m->plane[2].layout = 0u;
+    m->plane[2].bytes = shot_plane_copy_bytes(fi->b_bytes, fi->b_pitch, fi->b_h, fi->b_tiling, fi->b_tile_idx, 0u);
+    m->plane[2].layout = 0u;
 
     size_t base_off = (size_t)idx * 3u * g_shot_plane_stride;
     m->buf_off[0] = base_off + 0u * g_shot_plane_stride;
@@ -676,7 +696,7 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
     uint64_t dst_a = (uint64_t)(uintptr_t)(mem + m->buf_off[0]);
     p = shot_emit_ts(p, dcb_end, ts_addr + 0u);
     if (!p) { __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST); return p0; }
-    p = shot_emit_dma(p, dcb_end, fi->a_addr, dst_a, fi->a_bytes);
+    p = shot_emit_dma(p, dcb_end, fi->a_addr, dst_a, m->plane[0].bytes);
     if (!p) { __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST); return p0; }
     p = shot_emit_ts(p, dcb_end, ts_addr + 8u);
     if (!p) { __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST); return p0; }
@@ -706,9 +726,9 @@ static uint32_t *shot_emit_post(uint32_t *p, uint32_t *dcb_end, const ShotFrameI
 
     uint64_t dst_g = (uint64_t)(uintptr_t)(mem + m->buf_off[1]);
     uint64_t dst_b = (uint64_t)(uintptr_t)(mem + m->buf_off[2]);
-    p = shot_emit_dma(p, dcb_end - 13, fi->g_addr, dst_g, fi->g_bytes);
+    p = shot_emit_dma(p, dcb_end - 13, fi->g_addr, dst_g, m->plane[1].bytes);
     if (!p) { *active_io = 0; return p0; }
-    p = shot_emit_dma(p, dcb_end - 13, fi->b_addr, dst_b, fi->b_bytes);
+    p = shot_emit_dma(p, dcb_end - 13, fi->b_addr, dst_b, m->plane[2].bytes);
     if (!p) { *active_io = 0; return p0; }
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1u; *p++ = 0u; *p++ = 0u; *p++ = 0u; *p++ = 0x0Au;
     p = shot_emit_ts(p, dcb_end, ts_addr + 24u);
@@ -816,7 +836,7 @@ static int shot_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint3
         "\"schema\":1,\"title\":\"%s\",\"req\":\"%s\",\"index\":%u,\"shot_frame\":%u,\"shot_count\":%u,\n"
         "\"trigger\":\"%s\",\"seq\":%u,\"time_us\":%llu,\"dma_us\":%u,\"cap_us\":%u,\n"
         "\"format\":%u,\"format_hex\":\"0x%08x\",\"dfmt\":%u,\n"
-        "\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"neo\":%u,\n"
+        "\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"neo\":%u,\"alt_tile\":%u,\n"
         "\"out_pass\":\"%s\",\"gov_tier\":%u,\"lite_level\":%d,\"cv_720\":%d,\n"
         "\"pcmode\":%u,\"mvmode\":%u,\"shadow\":%u,\"c2mode\":%u,\"cammode\":%u,\"egomode\":%u,\n"
         "\"cold\":%u,\"hitch_or_cold\":%u,\"reset_reason\":%u,\n"
@@ -831,7 +851,7 @@ static int shot_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint3
         title, req, m->index, m->shot_frame, want_k,
         shot_trigger_name(trig), m->seq, (unsigned long long)m->time_us, m->dma_us, m->cap_us,
         m->format, m->format, m->dfmt,
-        m->width, m->height, m->pitch, m->tiling_mode, m->tile_idx, m->neo,
+        m->width, m->height, m->pitch, m->tiling_mode, m->tile_idx, m->neo, m->alt_tile,
         m->out_pass, m->gov_tier, m->lite_level, m->cv_720,
         m->pcmode, m->mvmode, m->shadow, m->c2mode, m->cammode, m->egomode,
         m->cold, m->hitch_or_cold, m->reset_reason,

@@ -9,8 +9,13 @@ Per triple writes:
 Also runs an automatic detile self-check whenever two consecutive frames in a folder have
 a tiled B[i-1] (tile_idx=10) and a linear A[i] (tile_idx=8, from retain_b history).
 
+Tiled planes use the Base PS4 table (P8, 128x64 macro tiles) or, on a PS4 Pro whose T# carries alt_tile_mode,
+the Neo table (P16, 128x128 macro tiles, height aligned to 128). The shot JSON field "alt_tile" picks it; JSON
+written before that field existed is decoded with --tile-table (default auto: the table with less 8-row blockiness).
+
 Usage:
   python tools/shot/shot_convert.py <shot_dir_or_json> [--out DIR] [--strip-scale 1.0] [--heat-max 0.25] [--swap-rb]
+                                    [--tile-table auto|base|neo] [--neo]
 """
 import argparse
 import json
@@ -75,28 +80,104 @@ def _display_2dthin_map(height_al: int, pitch: int, variant: str = "liverpool") 
     return (mt_idx << 13) | (bank << 9) | (pipe << 6) | elem
 
 
+def _neo_2dthin_map(height_al: int, pitch: int) -> np.ndarray:
+    """Precompute linear (y, x) -> tiled uint32 element index for a PS4 Pro (Neo) alt_tile_mode 2D-thin surface (32 bpp).
+
+    Neo (T# alt_tile_mode, 16 pipes, 16 banks, bw=1, bh=1, aspect=1):
+      - Micro-tile: 8x8 pixels (256 B), same element order as the Base table.
+      - Macro-tile: 128x128 pixels (16 pipes x 16 banks x 256 B = 64 KiB), raster order, height aligned to 128.
+      - pipe = (x3^x4^y3, x4^y4, x5^y5, x6^y5), bank = (x7^y6, x8^y5^y6, x9^y4, y3).
+    Fitted from console captures (scanout plane vs its linear copy, pixel-clean on every capture). Generic AMD addrlib
+    P16_32x32_16x16 differs (pipe bit 2 = x5^y6, bank bit 3 = x10^y3) and does not decode them, just as the Base
+    table above differs from addrlib P8_32x32_8x16.
+    """
+    if pitch % 128 != 0 or height_al % 128 != 0:
+        raise ValueError(f"Neo 2D-thin requires pitch%128==0 and height_al%128==0 (got {pitch}x{height_al})")
+    y = np.arange(height_al, dtype=np.int32)[:, None]
+    x = np.arange(pitch, dtype=np.int32)[None, :]
+
+    def bit(v, k):
+        return (v >> k) & 1
+
+    elem = (
+        (x & 1)
+        | (x & 2)
+        | ((y & 1) << 2)
+        | ((x & 4) << 1)
+        | ((y & 2) << 3)
+        | ((y & 4) << 3)
+    )
+    pipe = ((bit(x, 3) ^ bit(x, 4) ^ bit(y, 3))
+            | ((bit(x, 4) ^ bit(y, 4)) << 1)
+            | ((bit(x, 5) ^ bit(y, 5)) << 2)
+            | ((bit(x, 6) ^ bit(y, 5)) << 3))
+    bank = ((bit(x, 7) ^ bit(y, 6))
+            | ((bit(x, 8) ^ bit(y, 5) ^ bit(y, 6)) << 1)
+            | ((bit(x, 9) ^ bit(y, 4)) << 2)
+            | (bit(y, 3) << 3))
+    mt_idx = (y >> 7) * (pitch >> 7) + (x >> 7)
+    return (mt_idx << 14) | (bank << 10) | (pipe << 6) | elem
+
+
+def _tiled_layout(height: int, pitch: int, variant: str, alt_tile: bool) -> tuple:
+    """(aligned height, index map) of a tiled 32-bpp surface: Neo alt_tile table or the Base table."""
+    if alt_tile:
+        h_al = (height + 127) & ~127
+        return h_al, _neo_2dthin_map(h_al, pitch)
+    h_al = (height + 63) & ~63
+    return h_al, _display_2dthin_map(h_al, pitch, variant=variant)
+
+
+def _padded_u32(raw_bytes: bytes, need: int) -> np.ndarray:
+    """uint32 view of a raw plane, zero-padded to `need` elements (older captures copied less than the surface)."""
+    u32 = np.frombuffer(raw_bytes, dtype="<u4", count=len(raw_bytes) // 4)
+    if u32.size >= need:
+        return u32
+    out = np.zeros(need, dtype="<u4")
+    out[:u32.size] = u32
+    return out
+
+
+def blockiness_y8(u32: np.ndarray) -> float:
+    """Mean |dy| across 8-row boundaries over the mean elsewhere (about 1.0 when clean, >> 1 for a wrong tile table)."""
+    lum = (((u32 & 0xFF) + ((u32 >> 8) & 0xFF) + ((u32 >> 16) & 0xFF)).astype(np.float32)) * (1.0 / 3.0)
+    dy = np.abs(np.diff(lum, axis=0)).mean(axis=1)
+    r = np.arange(dy.size)
+    edge = dy[(r % 8) == 7]
+    rest = dy[(r % 8) != 7]
+    if edge.size == 0 or rest.size == 0:
+        return 1.0
+    return float(edge.mean() / max(float(rest.mean()), 1e-3))
+
+
 def detile_u32(raw_bytes: bytes, width: int, height: int, pitch: int, tiling_mode: int, tile_idx: int,
-               variant: str = "liverpool") -> np.ndarray:
-    """De-tile a 32-bpp surface into a linear (height, width) uint32 array."""
+               variant: str = "liverpool", alt_tile=False) -> np.ndarray:
+    """De-tile a 32-bpp surface into a linear (height, width) uint32 array.
+
+    alt_tile: True = Neo alt_tile_mode table, False = Base table, "auto" = the table with less 8-row blockiness.
+    A raw shorter than the surface is zero-padded (its missing rows decode black).
+    """
     is_linear = (tiling_mode == 1) or (tile_idx == 8)
-    u32 = np.frombuffer(raw_bytes, dtype="<u4")
     if is_linear:
         need = height * pitch
+        u32 = np.frombuffer(raw_bytes, dtype="<u4", count=len(raw_bytes) // 4)
         if u32.size < need:
             raise ValueError(f"linear surface too small: {len(raw_bytes)} < {need * 4}")
         return u32[:need].reshape(height, pitch)[:, :width].copy()
     if tile_idx == 10 or tiling_mode == 0:
-        h_al = (height + 63) & ~63
-        need = h_al * pitch
-        if u32.size < need:
-            raise ValueError(f"tiled surface too small: {len(raw_bytes)} < {need * 4}")
-        idx = _display_2dthin_map(h_al, pitch, variant=variant)
+        if alt_tile == "auto":
+            base, neo = (detile_u32(raw_bytes, width, height, pitch, tiling_mode, tile_idx, variant=variant, alt_tile=a)
+                         for a in (False, True))
+            # Base unless the Neo table is clearly cleaner (a wrong table gives 3-10x, noise gives about 1 for both)
+            return neo if blockiness_y8(neo) < 0.8 * blockiness_y8(base) else base
+        h_al, idx = _tiled_layout(height, pitch, variant, bool(alt_tile))
+        u32 = _padded_u32(raw_bytes, h_al * pitch)
         return u32[idx][:height, :width].copy()
     raise ValueError(f"unsupported tiling_mode={tiling_mode} tile_idx={tile_idx}")
 
 
 def tile_u32(linear_u32: np.ndarray, pitch: int, tiling_mode: int, tile_idx: int,
-             variant: str = "liverpool") -> bytes:
+             variant: str = "liverpool", alt_tile: bool = False) -> bytes:
     """Inverse of detile_u32 (used by synthetic host tests)."""
     h, w = linear_u32.shape
     is_linear = (tiling_mode == 1) or (tile_idx == 8)
@@ -105,10 +186,9 @@ def tile_u32(linear_u32: np.ndarray, pitch: int, tiling_mode: int, tile_idx: int
         out[:, :w] = linear_u32
         return out.tobytes()
     if tile_idx == 10 or tiling_mode == 0:
-        h_al = (h + 63) & ~63
+        h_al, idx = _tiled_layout(h, pitch, variant, bool(alt_tile))
         padded = np.zeros((h_al, pitch), dtype="<u4")
         padded[:h, :w] = linear_u32
-        idx = _display_2dthin_map(h_al, pitch, variant=variant)
         tiled = np.empty(h_al * pitch, dtype="<u4")
         tiled[idx] = padded
         return tiled.tobytes()
@@ -178,7 +258,15 @@ def resize_float_rgb(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
     return np.asarray(im, dtype=np.float32) / 255.0
 
 
-def load_shot_plane(meta: dict, part: str, path: Path, swap_rb: bool = False, variant: str = "liverpool") -> np.ndarray:
+def shot_alt_tile(meta: dict, tile_table: str = "base"):
+    """Tile table of the shot's tiled planes: the JSON "alt_tile" field, else tile_table (auto / base / neo)."""
+    if "alt_tile" in meta:
+        return bool(int(meta["alt_tile"]))
+    return {"base": False, "neo": True}.get(tile_table, "auto")
+
+
+def load_shot_plane(meta: dict, part: str, path: Path, swap_rb: bool = False, variant: str = "liverpool",
+                    tile_table: str = "base") -> np.ndarray:
     raw = path.read_bytes()
     if meta.get("encoding") == "rgba16le":
         return decode_bench_rgba16le_float(raw, int(meta["width"]), int(meta["height"]), int(meta["format"]), swap_rb=swap_rb)
@@ -186,7 +274,8 @@ def load_shot_plane(meta: dict, part: str, path: Path, swap_rb: bool = False, va
     if p.get("layout") == "ycocg420":
         return decode_ycocg420_float(raw, int(p["width"]), int(p["height"]))
     u32 = detile_u32(raw, int(p["width"]), int(p["height"]), int(p["pitch"]),
-                     int(p["tiling_mode"]), int(p["tile_idx"]), variant=variant)
+                     int(p["tiling_mode"]), int(p["tile_idx"]), variant=variant,
+                     alt_tile=shot_alt_tile(meta, tile_table))
     return decode_pixels_float(u32, int(meta["format"]), int(meta.get("dfmt", 0)), swap_rb=swap_rb)
 
 
@@ -221,7 +310,7 @@ def make_heatmap(a: np.ndarray, g: np.ndarray, b: np.ndarray, heat_max: float = 
 
 
 def convert_triple(json_path: Path, out_dir: Path, strip_scale: float = 1.0, heat_max: float = 0.25,
-                   swap_rb: bool = False, variant: str = "liverpool") -> dict:
+                   swap_rb: bool = False, variant: str = "liverpool", tile_table: str = "base") -> dict:
     meta = json.loads(json_path.read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = json_path.stem
@@ -232,7 +321,8 @@ def convert_triple(json_path: Path, out_dir: Path, strip_scale: float = 1.0, hea
                  "b": json_path.with_name(f"{stem}_b.rgba")}
     else:
         paths = {part: json_path.with_name(f"{stem}-{part}.raw") for part in ("a", "g", "b")}
-    imgs = {part: load_shot_plane(meta, part, paths[part], swap_rb=swap_rb, variant=variant) for part in ("a", "g", "b")}
+    imgs = {part: load_shot_plane(meta, part, paths[part], swap_rb=swap_rb, variant=variant, tile_table=tile_table)
+            for part in ("a", "g", "b")}
 
     written = {}
     for part in ("a", "g", "b"):
@@ -254,7 +344,7 @@ def convert_triple(json_path: Path, out_dir: Path, strip_scale: float = 1.0, hea
 
 
 def convert_path(target: Path, out_dir: Path = None, strip_scale: float = 1.0, heat_max: float = 0.25,
-                 swap_rb: bool = False, variant: str = "liverpool") -> list:
+                 swap_rb: bool = False, variant: str = "liverpool", tile_table: str = "base") -> list:
     if target.is_file():
         jsons = [target]
         out = out_dir or target.parent / "png"
@@ -268,7 +358,8 @@ def convert_path(target: Path, out_dir: Path = None, strip_scale: float = 1.0, h
 
     results = []
     for jp in jsons:
-        r = convert_triple(jp, out, strip_scale=strip_scale, heat_max=heat_max, swap_rb=swap_rb, variant=variant)
+        r = convert_triple(jp, out, strip_scale=strip_scale, heat_max=heat_max, swap_rb=swap_rb, variant=variant,
+                           tile_table=tile_table)
         st = r["stats"]
         m = r["meta"]
         print(f"{r['stem']}: pass={m.get('out_pass', 'bench')} tier={m.get('gov_tier', '-')} "
@@ -306,9 +397,13 @@ def main() -> int:
     ap.add_argument("--swap-rb", action="store_true", help="invert R/B channel order")
     ap.add_argument("--tile-variant", default="liverpool", choices=("liverpool", "liverpool_b"),
                     help="Liverpool P8 pipe variant (default: liverpool)")
+    ap.add_argument("--tile-table", default="auto", choices=("auto", "base", "neo"),
+                    help="tile table for JSON without the alt_tile field: auto (less 8-row blockiness), base "
+                         "(Base PS4 P8) or neo (PS4 Pro alt_tile P16); default auto")
+    ap.add_argument("--neo", action="store_true", help="same as --tile-table neo")
     a = ap.parse_args()
     convert_path(a.target, out_dir=a.out, strip_scale=a.strip_scale, heat_max=a.heat_max,
-                 swap_rb=a.swap_rb, variant=a.tile_variant)
+                 swap_rb=a.swap_rb, variant=a.tile_variant, tile_table="neo" if a.neo else a.tile_table)
     return 0
 
 
