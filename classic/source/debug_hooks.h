@@ -443,6 +443,7 @@ static void crash_write_both(int fd_crash, int fd_boot, const char *fmt, ...)
     if (fd_boot >= 0)  sceKernelWrite(fd_boot, buf, (size_t)n);
 }
 
+static int32_t dm_avail_query(long s, long e, size_t align, off_t *start_out, size_t *size_out);
 static size_t
 dm_avail_range(long s, long e, size_t align, off_t *start_out);
 static size_t total_shaved_bytes(void);
@@ -939,10 +940,12 @@ static int debug_log_on(void)               // raw kernel calls: stdio inside pl
     return 1;
 }
 
-static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out)
+// sceKernelAvailableDirectMemorySize over [s, e): its return code (0 = ok, 0x8002000c ENOMEM = no free range of this
+// alignment, anything else = the query failed). *size_out is 0 and *start_out 0 unless it returned 0.
+static int32_t dm_avail_query(long s, long e, size_t align, off_t *start_out, size_t *size_out)
 {
     off_t start = 0; size_t size = 0;
-    int r;
+    int32_t r;
     if (g_dm_hooks) {
         r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
                           int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
@@ -952,7 +955,16 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out)
             (off_t)s, (off_t)e, align, &start, &size);
     }
     if (start_out) *start_out = r == 0 ? start : 0;
-    return r == 0 ? size : 0;
+    if (size_out) *size_out = r == 0 ? size : 0;
+    return r;
+}
+
+// As dm_avail_query, 0 bytes on any error (a failed query and "no memory" look the same: logs and estimates only).
+static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out)
+{
+    size_t size = 0;
+    dm_avail_query(s, e, align, start_out, &size);
+    return size;
 }
 
 static void a10249_log_budget(const char *tag)

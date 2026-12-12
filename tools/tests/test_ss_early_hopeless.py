@@ -8,6 +8,7 @@ DirectMemory (largest 2 MB aligned block); below SS_RESERVE the frame-120 scanou
 the classic memo / .nopool at once. Titles with enough DirectMemory are unchanged.
 
 1. The real ss_refuse_step / ss_early_hopeless (host C compiler): the field numbers, the edge, "not measured".
+   ss_load_measured: only a query that answered (0, or ENOMEM = no free range) counts as measured (review L3).
 2. Source wiring: measured in plugin_load before the memo step and the reserve; checked in ss_on_refuse before the
    .early write, returns 0 (the callers write the classic memo / .nopool); one line with the measured value; the player
    text "restart retries FG" needs .early on the disk.
@@ -32,10 +33,16 @@ def between(src: str, a: str, b: str) -> str:
 
 def check_sources() -> None:
     pl = MAIN[MAIN.find("plugin_load(s32 argc, const char *argv[])"):]
-    meas = pl.find("g_ss_load_free_2m = dm_avail(0x200000u);")
+    meas = pl.find("int32_t ss_dm_rc = dm_avail_query(0, (long)sceKernelGetDirectMemorySize(), 0x200000u, NULL, "
+                   "&g_ss_load_free_2m);")
     assert 0 < meas < pl.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)"), "measured before the memo step"
     assert meas < pl.find("if (want) ss_take_reserve();"), "measured before the reserve"
-    assert "g_ss_load_measured = 1;" in pl[meas:meas + 200]
+    assert "g_ss_load_measured = ss_load_measured(ss_dm_rc);" in pl[meas:meas + 200], "measured only if it answered"
+    assert "g_ss_load_measured = 1;" not in MAIN
+    dh = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    sig = "static int32_t dm_avail_query(long s, long e, size_t align, off_t *start_out, size_t *size_out)\n{"
+    q = between(dh, sig, "\n}\n")
+    assert "if (size_out) *size_out = r == 0 ? size : 0;" in q and "return r;" in q
     orf = between(MAIN, "static int ss_on_refuse(const char *why)", "\n}\n")
     hp = orf.find("if (st == SS_WRITE_EARLY && ss_early_hopeless(g_ss_load_measured, g_ss_load_free_2m)) {")
     assert 0 < hp < orf.find("ss_memo_write(line);"), "checked before .early is written"
@@ -55,6 +62,7 @@ def check_sources() -> None:
 C_MAIN = r"""
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 %DEFS%
 /* ss_on_refuse's decision: 2 = .early written, 1 = classic memo + .nopool (callers), 0 = nothing learned */
@@ -78,6 +86,11 @@ int main(void)
     CHECK(refuse(0, 1, 1, 0, 0x0) == 2);
     CHECK(refuse(1, 1, 1, 1, 0x0) == 1);                     /* the reserved start refused again: SS_DROP as before */
     CHECK(refuse(0, 0, 1, 1, 0x0) == 1);                     /* not a scanout shortfall: as before */
+    CHECK(ss_load_measured(0) == 1);                         /* the query answered with a size */
+    CHECK(ss_load_measured((int32_t)0x8002000cu) == 1);      /* ENOMEM: no free 2 MB range, 0 bytes is real */
+    CHECK(ss_load_measured((int32_t)0x80020016u) == 0);      /* EINVAL: a failed query is not "no memory" */
+    CHECK(ss_load_measured(-1) == 0);
+    CHECK(refuse(0, 1, 1, ss_load_measured((int32_t)0x80020016u), 0x0) == 2);   /* failed query: .early as before */
     printf("OK\n");
     return 0;
 }
@@ -94,6 +107,7 @@ def run_c() -> None:
         between(MAIN, "enum { SS_NONE = 0,", "\n"),
         between(MAIN, "static int ss_refuse_step(", "\n}\n") + "\n}",
         between(MAIN, "static int ss_early_hopeless(", "\n"),
+        between(MAIN, "static int ss_load_measured(", "\n"),
     ])
     with tempfile.TemporaryDirectory() as d:
         src = pathlib.Path(d) / "t.c"
