@@ -43,6 +43,11 @@ case "$1" in
     : > "$user/l2-start"
     if [ -n "${FAKE_HANG:-}" ]; then echo started > "$FAKE_HANG"; sleep 30; fi
     if [ -n "$FAKE_LOG" ]; then echo "$FAKE_LOG" > "$user/log/shad_log.txt"; fi
+    if [ -n "${FAKE_BOOT:-}" ]; then
+      # the plugin's stage log, last written FAKE_BOOT_AT s after the start marker
+      mkdir -p "$user/data/bb_probe"; printf '%b' "$FAKE_BOOT" > "$user/data/bb_probe/boot-CUSA00000.txt"
+      touch -d "@$(( $(stat -c %Y "$user/l2-start") + FAKE_BOOT_AT ))" "$user/data/bb_probe/boot-CUSA00000.txt"
+    fi
     if [ "$FAKE_MS" != none ]; then echo "$FAKE_RC $FAKE_MS" > "$user/l2-run-ms"; fi
     exit "$FAKE_RC";;
   inspect) if [ "$FAKE_OOM" = fail ]; then echo "Error: No such object" >&2; exit 1; fi; echo "$FAKE_OOM";;
@@ -71,12 +76,13 @@ class RunGameVerdict(unittest.TestCase):
         (self.tmp / "game" / "eboot.bin").write_bytes(b"")
         self.n = 0
 
-    def run_game(self, rc: int, ms: str, oom: str = "false", log: str = "", hang_ok: bool = False) -> tuple[int, str]:
+    def run_game(self, rc: int, ms: str, oom: str = "false", log: str = "", hang_ok: bool = False,
+                 boot: str = "", boot_at: int = 0) -> tuple[int, str]:
         self.n += 1
         out = self.tmp / f"out{self.n}"
         calls = self.tmp / f"calls{self.n}"
         env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "FAKE_RC": str(rc), "FAKE_MS": ms,
-               "FAKE_OOM": oom, "FAKE_LOG": log, "FAKE_CALLS": str(calls)}
+               "FAKE_OOM": oom, "FAKE_LOG": log, "FAKE_CALLS": str(calls), "FAKE_BOOT": boot, "FAKE_BOOT_AT": str(boot_at)}
         env.pop("DOCKER_LIMITS", None)
         args = ["bash", str(L2 / "run_game.sh"), "--title", "CUSA00000", "--game", str(self.tmp / "game"),
                 "--seconds", "60", "--out", str(out)] + (["--stop-hang-ok"] if hang_ok else [])
@@ -130,14 +136,14 @@ class RunGameVerdict(unittest.TestCase):
         rc, v = self.run_game(137, "75020")
         self.assertEqual(rc, 4, v)
         self.assertIn("BAD: killed after 75.020s without the known stop assert", v)
-        rc, v = self.run_game(137, "75020", hang_ok=True)
+        rc, v = self.run_game(137, "75020", hang_ok=True, boot=HANG_AT_STOP, boot_at=71)
         self.assertEqual(rc, 0, v)
         self.assertIn("ok: hung at the stop signal", v)
         # a kill before the grace ran out (crash, OOM of a child): BAD even with --stop-hang-ok
-        rc, v = self.run_game(137, "70000", hang_ok=True)
+        rc, v = self.run_game(137, "70000", hang_ok=True, boot=HANG_AT_STOP, boot_at=71)
         self.assertEqual(rc, 4, v)
         # OOM-killed late in the grace: BAD whatever the time, the assert or the opt-in
-        rc, v = self.run_game(137, "75020", oom="true", log=assert_line, hang_ok=True)
+        rc, v = self.run_game(137, "75020", oom="true", log=assert_line, hang_ok=True, boot=HANG_AT_STOP, boot_at=71)
         self.assertEqual(rc, 4, v)
         self.assertIn("BAD: the kernel OOM-killed a process in the container", v)
         rc, v = self.run_game(124, "60010", oom="true")
@@ -152,6 +158,35 @@ class RunGameVerdict(unittest.TestCase):
         rc, v = self.run_game(137, "none", log=assert_line, hang_ok=True)
         self.assertEqual(rc, 4, v)
         self.assertIn("after unknowns", v)
+
+
+    def test_stop_hang_needs_proof_of_life(self) -> None:
+        # --stop-hang-ok accepts the 137 only when the plugin's boot-<TITLE>.txt shows frames up to the stop signal
+        # (start + 60 s here); a deadlock earlier in the run that also ends in the kill after the grace is BAD.
+        def hang(boot: str, boot_at: int) -> tuple[int, str]:
+            return self.run_game(137, "75020", hang_ok=True, boot=boot, boot_at=boot_at)
+
+        self.assertEqual(hang(HANG_AT_STOP, 71)[0], 0)
+        self.assertEqual(hang(RECOVERED + HANG_AT_STOP, 71)[0], 0)      # a stall that recovered mid-run is fine
+        rc, v = hang("", 0)                                              # no boot file at all
+        self.assertEqual(rc, 4, v)
+        self.assertIn("not a hang at the stop: no boot-CUSA00000.txt", v)
+        rc, v = hang(DEADLOCK_20, 31)                                    # nothing written after the stall
+        self.assertEqual(rc, 4, v)
+        self.assertIn("boot-CUSA00000.txt was last written 29 s before the stop signal", v)
+        rc, v = hang(DEADLOCK_20 + "   70.000 [t:9 f:1200] a later line of another thread\n", 71)
+        self.assertEqual(rc, 4, v)
+        self.assertIn("the frames stopped about 39 s before the stop signal", v)
+        rc, v = hang("no stage line here\n", 71)
+        self.assertEqual(rc, 4, v)
+        self.assertIn("has no stage line", v)
+
+
+# boot-<TITLE>.txt stage lines (seconds since the plugin start; the file's mtime is set in the fake docker run)
+STALL = "{t:9.3f} [t:54 f:1200] STALL SNAPSHOT ({n}s no flip at flips=1200 vo=0): curBuf=2 where=game src=io\n"
+HANG_AT_STOP = ("    5.000 [t:2 f:1] VideoOutSubmitFlip #1\n" + STALL.format(t=64.057, n=4) + STALL.format(t=70.061, n=10))
+RECOVERED = STALL.format(t=24.0, n=4) + "   26.000 [t:54 f:900] stall over\n"
+DEADLOCK_20 = "    5.000 [t:2 f:1] VideoOutSubmitFlip #1\n" + STALL.format(t=24.0, n=4) + STALL.format(t=30.0, n=10)
 
 
 class Sources(unittest.TestCase):
