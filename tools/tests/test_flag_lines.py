@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""FLAGLINE: one "FLAG <name>=<value> read" boot line per flag file in /data/bb_probe (classic main.c flags_note).
+"""FLAGLINE: one "FLAG <name>=<value> read" boot line per present flag file of the nine named ones (main.c flags_note).
 
 On the Slim (logs 20261211-slim-beta20) np720, avail_need and ring_* printed nothing when their rung did not run, so a
-run could not tell "flag read" from "flag not read". plugin_load now writes one boot line per flag file present.
+run could not tell "flag read" from "flag not read". plugin_load now writes one boot line for each of the nine flag
+files in /data/bb_probe (k_boot_flags) that is present.
 Host-compiled: flag_line_fmt (main.c) on empty, "1", blank-padded, long and binary texts. Source checks: the table
 names exactly the nine flags, each has its own reader in the plugin, flags_note runs in plugin_load before the first
 flag reader. L2: run_jobs.py passes the job key l2.flags to run_game.sh as --flag, and run_game.sh refuses a bad name.

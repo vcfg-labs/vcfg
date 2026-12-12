@@ -3487,8 +3487,9 @@ static int boot_flag_on(const char *path)
     sceKernelClose(fd);
     return ss_flag_text(n > 0 ? t : "");
 }
-// FLAGLINE: one boot line per flag file present in LOG_DIR, written once in plugin_load (flags_note), so a run shows the
-// flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
+// FLAGLINE: one boot line for each of the nine flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
+// classic_lean, gov_depth, oom_adapt, scan_tail) that is present in LOG_DIR; other flag files get no line. Written once
+// in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
 // a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt).
 static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
                                            "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
@@ -3553,6 +3554,9 @@ static int ss_boot_demote(int crash, int miss) { return crash || miss; }
    refusal goes to the classic memo / .nopool at once instead of one wasted launch (beta19 triage K2). */
 /* end scanout_share core */
 static int ss_early_hopeless(int measured, size_t load_free_2m) { return measured && load_free_2m < SS_RESERVE; }
+// plugin_load's free DirectMemory counts as measured only when the query answered: 0 (a size) or 0x8002000c (ENOMEM:
+// no free 2 MB range, so 0 bytes is the real answer). Any other error is "not measured" (ss_early_hopeless: as before).
+static int ss_load_measured(int32_t rc) { return rc == 0 || rc == (int32_t)0x8002000cu; }
 static int ss_flag_read(void)
 {
     char w[16];
@@ -11975,7 +11979,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
-    flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per flag file present
+    flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
@@ -12103,8 +12107,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int ss_passive = m != 8 && m_cfg == 8 && g_safe_never;
         if ((m == 8 || ss_passive) && !g_bench_enabled) {
             g_ss_enabled = ss_flag_read();
-            g_ss_load_free_2m = dm_avail(0x200000u);   // ss_early_hopeless: can a later plugin_load reserve 8 MB at all
-            g_ss_load_measured = 1;
+            // ss_early_hopeless: can a later plugin_load reserve 8 MB at all
+            int32_t ss_dm_rc = dm_avail_query(0, (long)sceKernelGetDirectMemorySize(), 0x200000u, NULL, &g_ss_load_free_2m);
+            g_ss_load_measured = ss_load_measured(ss_dm_rc);
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
             if (ss_passive) {
