@@ -729,6 +729,8 @@ static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existe
 static int g_ss_miss_new = 0;     // scanout_share: this start wrote scanout-<title>.miss in plugin_load (kept at frame 120)
 static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
 static int g_ss_refused = -1;     // scanout_share: the frame-120 refusal step ran (-1 not yet, 1 wrote .early)
+static int g_ss_load_measured = 0;   // scanout_share: plugin_load measured g_ss_load_free_2m (ss_early_hopeless)
+static size_t g_ss_load_free_2m = 0; // scanout_share: free DirectMemory at plugin_load, largest 2 MB aligned block
 static long g_low_sub2mb_end = 0x200000L; // end of initial partially-used sub-2MB region at boot
 
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)
@@ -3545,7 +3547,12 @@ static int ss_refuse_step(int enabled, int canvas, int memo_boot, int scan_short
    without one. A silent end looks like a user quit, so the first one only drops .early and leaves .miss; the second in
    a row demotes as a crash does (else the title loops .early -> silent end -> safe state 2, passive, never classic). */
 static int ss_boot_demote(int crash, int miss) { return crash || miss; }
+/* SS_WRITE_EARLY: 1 = do not write .early, the 8 MB reserve cannot be taken. measured = plugin_load read the free
+   DirectMemory (largest 2 MB aligned block, load_free_2m) of this start; below SS_RESERVE the next start's plugin_load
+   reserve fails as well (field 7c34ebc4 CUSA35016 / CUSA07211: r=0x80020023, free 2M 0x0 at plugin_load), so the
+   refusal goes to the classic memo / .nopool at once instead of one wasted launch (beta19 triage K2). */
 /* end scanout_share core */
+static int ss_early_hopeless(int measured, size_t load_free_2m) { return measured && load_free_2m < SS_RESERVE; }
 static int ss_flag_read(void)
 {
     char w[16];
@@ -3651,6 +3658,12 @@ static int ss_on_refuse(const char *why)
     g_ss_refused = 0;
     int lowmem = why && strstr(why, "LOWMEM") != NULL;
     int st = ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, lowmem);
+    if (st == SS_WRITE_EARLY && ss_early_hopeless(g_ss_load_measured, g_ss_load_free_2m)) {
+        STAGE("scanout_share: frame %u refused %s only for the scanout, but free DirectMemory at plugin_load was 2M 0x%zx "
+              "< the 0x%x reserve -> no " LOG_DIR "/scanout-%s.early (the reserve cannot be taken), classic memo / .nopool "
+              "as before", g_flips, why, g_ss_load_free_2m, SS_RESERVE, g_title_id);
+        return g_ss_refused;
+    }
     if (st == SS_DROP) {
         ss_memo_drop();
         ss_miss_drop();   // decided at frame 120: no silent end of this reserved start to count
@@ -12090,6 +12103,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int ss_passive = m != 8 && m_cfg == 8 && g_safe_never;
         if ((m == 8 || ss_passive) && !g_bench_enabled) {
             g_ss_enabled = ss_flag_read();
+            g_ss_load_free_2m = dm_avail(0x200000u);   // ss_early_hopeless: can a later plugin_load reserve 8 MB at all
+            g_ss_load_measured = 1;
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
             if (ss_passive) {

@@ -2281,6 +2281,21 @@ static int list_traces(TraceFile *out, int cap, int *err)
     }
     return n;
 }
+// Title of the newest game start: the trace-/boot-<TITLE>.txt (not .prev) with the latest mtime; "" when there is none.
+// list_traces sorts by title ID, so tf[0] is not the last game; a manual report is filed under this title, not the list row.
+static void newest_trace_title(const TraceFile *tf, int nt, char *out, size_t on)
+{
+    int64_t best = -1;
+    out[0] = 0;
+    for (int k = 0; k < nt; k++) {
+        if (tf[k].prev) continue;
+        for (int f = 0; f < 2; f++) {
+            char p[96]; struct stat sb;
+            snprintf(p, sizeof(p), CFGDIR "/%s-%s.txt", f ? "boot" : "trace", tf[k].id);
+            if (stat(p, &sb) == 0 && (int64_t)sb.st_mtime > best) { best = (int64_t)sb.st_mtime; snprintf(out, on, "%s", tf[k].id); }
+        }
+    }
+}
 // Last non-empty line of a text buffer (used for boot-<TITLE>.txt: the last stage reached before a start stopped).
 static int last_line(const char *t, size_t n, char *out, size_t on)
 {
@@ -2981,7 +2996,9 @@ static void do_report(App *a)
     if (!usb) addlog(a, "NO USB STICK: SAVED TO /DATA/VCFG_REPORT.TXT");
 
     if (a->net_telemetry && a->telemetry_host[0]) {
-        const char *tid = (a->ngames && a->sel >= 0 && a->sel < a->ngames) ? a->games[a->sel].id : "GLOBAL";
+        // File the report under the game that ran last (newest trace), not the row selected in the list (K9).
+        char last[sizeof(tf[0].id)]; newest_trace_title(tf, nt, last, sizeof(last));
+        const char *tid = last[0] ? last : (a->ngames && a->sel >= 0 && a->sel < a->ngames) ? a->games[a->sel].id : "GLOBAL";
         char rep_id[16] = "";
         int nrc = net_send_report(a->telemetry_host, a->telemetry_port, tid, "manual", a->console_id, r.b, r.n, rep_id, sizeof(rep_id));
         if (nrc == 0) {
