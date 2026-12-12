@@ -3485,6 +3485,39 @@ static int boot_flag_on(const char *path)
     sceKernelClose(fd);
     return ss_flag_text(n > 0 ? t : "");
 }
+// FLAGLINE: one boot line per flag file present in LOG_DIR, written once in plugin_load (flags_note), so a run shows the
+// flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
+// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt).
+static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
+                                           "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
+// "FLAG <name>=<value> read": value = the file's first line without the blanks around it (at most 15 characters, a
+// non-printable one as '?'), "(empty)" when there is none; t holds n bytes (n <= 0: an empty file or a failed read)
+static int flag_line_fmt(char *out, size_t cap, const char *name, const char *t, long n)
+{
+    char v[16];
+    size_t k = 0;
+    long i = 0, e = 0;
+    while (i < n && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n')) i++;
+    while (i + e < n && t[i + e] != '\r' && t[i + e] != '\n') e++;
+    while (e > 0 && (t[i + e - 1] == ' ' || t[i + e - 1] == '\t')) e--;
+    for (; e > 0 && k < sizeof(v) - 1u; i++, e--)
+        v[k++] = (t[i] >= 0x20 && t[i] < 0x7f) ? t[i] : '?';
+    v[k] = 0;
+    return snprintf(out, cap, "FLAG %s=%s read", name, k ? v : "(empty)");
+}
+static void flags_note(void)
+{
+    for (size_t i = 0; i < sizeof(k_boot_flags) / sizeof(k_boot_flags[0]); i++) {
+        char path[64], t[32], line[64];
+        snprintf(path, sizeof(path), LOG_DIR "/%s", k_boot_flags[i]);
+        int fd = sceKernelOpen(path, 0, 0);
+        if (fd < 0) continue;
+        long n = (long)sceKernelRead(fd, t, sizeof(t));
+        sceKernelClose(fd);
+        flag_line_fmt(line, sizeof(line), k_boot_flags[i], t, n);
+        STAGE("%s", line);
+    }
+}
 static int ss_want(int flag, int canvas, int np_on, int bench, int shave_mode, int reg_mode, int prev_fail, int have_pre)
 {
     if (!flag || !canvas || !np_on || bench || prev_fail || have_pre) return 0;
@@ -11929,6 +11962,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
+    flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per flag file present
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
