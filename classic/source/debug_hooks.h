@@ -940,6 +940,10 @@ static int debug_log_on(void)               // raw kernel calls: stdio inside pl
     return 1;
 }
 
+// The host test harnesses (test_lowmem_valve, test_real_traces, ...) extract from this line on: keep it the first
+// line of the dm_avail_query / dm_avail_range block.
+static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out);
+
 // sceKernelAvailableDirectMemorySize over [s, e): its return code (0 = ok, 0x8002000c ENOMEM = no free range of this
 // alignment, anything else = the query failed). *size_out is 0 and *start_out 0 unless it returned 0.
 static int32_t dm_avail_query(long s, long e, size_t align, off_t *start_out, size_t *size_out)
