@@ -21,7 +21,7 @@ __declspec(dllexport) float norms[8192];
 __declspec(dllexport) u64 g_oob, g_oob_first;   /* count, (base<<32)|offset of the first */
 __declspec(dllexport) u64 g_loads, g_slds, g_nan_stores;
 
-/* textures: id -> u16 RGBA frame (unorm) or float RGBA surface */
+/* textures: id -> kind 0 u16 RGBA frame (unorm), 1 float RGBA surface, 2 FP16 RGBA, 3 R32F */
 struct tex { void *p; u32 w, h, pitch, kind; };
 static struct tex g_tex[16];
 __declspec(dllexport) void rt_set_texture(u32 id, void *p, u32 w, u32 h, u32 pitch, u32 kind)
@@ -109,6 +109,9 @@ static void fetch(u32 id, int x, int y, float *o)
     } else if (t->kind == 2) {      /* FP16 RGBA (pcnet logits) */
         __fp16 *p = (__fp16 *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
         for (int i = 0; i < 4; i++) o[i] = (float)p[i];
+    } else if (t->kind == 3) {      /* R32F (canvas_float_texture format 4: masktex, zero_weight): (r, 0, 0, 1) */
+        o[0] = ((float *)t->p)[(u64)y * t->pitch + (u32)x];
+        o[1] = o[2] = 0.0f; o[3] = 1.0f;
     } else {
         float *p = (float *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
         for (int i = 0; i < 4; i++) o[i] = p[i];
@@ -237,6 +240,45 @@ static void a64_switch(void *to) { struct a64_ctx *prev = g_a64_cur; g_a64_cur =
 static void a64_delete(void *f) { (void)f; }
 static ConvertThreadToFiber_t pConvert = a64_convert; static ConvertFiberToThread_t pBack = a64_back;
 static CreateFiber_t pCreate = a64_create; static SwitchToFiber_t pSwitch = a64_switch; static DeleteFiber_t pDelete = a64_delete;
+#elif !defined(_WIN32) && defined(__x86_64__)
+/* SysV x86-64: a context is its saved stack pointer; the stack holds mxcsr/x87 cw, r15..r12, rbx, rbp, return rip */
+struct x64_ctx { u64 sp; };
+static struct x64_ctx g_x64_main, g_x64_fib[64], *g_x64_cur;
+static u8 g_x64_stk[64][65536] __attribute__((aligned(16)));
+static u32 g_x64_used;
+__attribute__((naked)) static void x64_tramp(void)
+{ __asm__ volatile("mov %rbx, %rdi\n\tcall *%rbp\n\tud2\n"); }
+__attribute__((naked, noinline)) void x64_ctx_sw(u64 *from_sp, u64 to_sp)
+{
+    __asm__ volatile(
+        "push %rbp\n\tpush %rbx\n\tpush %r12\n\tpush %r13\n\tpush %r14\n\tpush %r15\n\t"
+        "sub $8, %rsp\n\tstmxcsr (%rsp)\n\tfnstcw 4(%rsp)\n\t"
+        "mov %rsp, (%rdi)\n\tmov %rsi, %rsp\n\t"
+        "ldmxcsr (%rsp)\n\tfldcw 4(%rsp)\n\tadd $8, %rsp\n\t"
+        "pop %r15\n\tpop %r14\n\tpop %r13\n\tpop %r12\n\tpop %rbx\n\tpop %rbp\n\t"
+        "ret\n");
+}
+static void *x64_convert(void *p) { (void)p; g_x64_used = 0; g_x64_cur = &g_x64_main; return &g_x64_main; }
+static int x64_back(void) { g_x64_used = 0; g_x64_cur = 0; return 1; }
+static void *x64_create(u64 sz, void (*proc)(void *), void *arg)
+{
+    (void)sz;
+    u32 i = g_x64_used++;
+    u64 *top = (u64 *)(g_x64_stk[i] + sizeof(g_x64_stk[i]));
+    u64 *s = top - 10;                       /* tramp at top - 3: rsp is 16-aligned at its call */
+    u32 csr; u16 cw;
+    __asm__ volatile("stmxcsr %0\n\tfnstcw %1" : "=m"(csr), "=m"(cw));
+    s[0] = csr | ((u64)cw << 32);            /* the caller's mxcsr (rt_run's FTZ/DAZ), x87 control word */
+    s[1] = s[2] = s[3] = s[4] = 0;           /* r15 r14 r13 r12 */
+    s[5] = (u64)arg; s[6] = (u64)proc;       /* rbx rbp */
+    s[7] = (u64)x64_tramp;
+    g_x64_fib[i].sp = (u64)s;
+    return &g_x64_fib[i];
+}
+static void x64_switch(void *to) { struct x64_ctx *prev = g_x64_cur; g_x64_cur = (struct x64_ctx *)to; x64_ctx_sw(&prev->sp, g_x64_cur->sp); }
+static void x64_delete(void *f) { (void)f; }
+static ConvertThreadToFiber_t pConvert = x64_convert; static ConvertFiberToThread_t pBack = x64_back;
+static CreateFiber_t pCreate = x64_create; static SwitchToFiber_t pSwitch = x64_switch; static DeleteFiber_t pDelete = x64_delete;
 #else
 static ConvertThreadToFiber_t pConvert; static ConvertFiberToThread_t pBack;
 static CreateFiber_t pCreate; static SwitchToFiber_t pSwitch; static DeleteFiber_t pDelete;
