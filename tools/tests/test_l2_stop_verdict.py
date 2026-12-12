@@ -4,7 +4,9 @@
 run_game.sh: the run time comes from inside the container (user/l2-run-ms, written around `timeout`), not the host
 wall time with docker start and teardown; a container with State.OOMKilled=true is BAD whatever the exit code, and so
 is one whose OOMKilled cannot be read (anything but "false"); a 137 after the stop signal plus the 15 s kill grace without the stop assert is ok only with --stop-hang-ok. The container
-is kept (no --rm) until OOMKilled is read, then removed. Checked with a fake `docker` on PATH.
+is kept (no --rm) until OOMKilled is read, then removed; it is named vcfg-l2-<title>-<pid>, so the EXIT trap removes it
+also when run_game.sh is stopped during docker run. The run time uses the monotonic /proc/uptime, not date +%s%N.
+Checked with a fake `docker` on PATH.
 run_jobs.py: "l2"."memory" sets the limits when DOCKER_LIMITS is unset, a lower DOCKER_LIMITS memory is SKIP;
 "l2"."stop_hang_ok" becomes --stop-hang-ok, set only on the cusa03173-classic-* jobs.
 """
@@ -12,10 +14,12 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -23,20 +27,21 @@ L2 = ROOT / "tools" / "pipeline" / "l2"
 RUN_GAME = (L2 / "run_game.sh").read_text(encoding="utf-8")
 
 FAKE_DOCKER = r"""#!/bin/bash
-# fake docker for test_l2_stop_verdict.py: run writes the cid file and user/l2-run-ms, inspect prints FAKE_OOM
+# fake docker for test_l2_stop_verdict.py: run writes user/l2-start and user/l2-run-ms, inspect prints FAKE_OOM
 echo "$*" >> "$FAKE_CALLS"
 case "$1" in
   run)
-    shift; cid=""; user=""
+    shift; user=""
     while [ $# -gt 0 ]; do
       case "$1" in
-        --cidfile) cid=$2; shift 2;;
+        --name) echo "$2" > "$FAKE_CALLS.name"; shift 2;;
         -v) case "$2" in *:/work/user) user=${2%:/work/user};; esac; shift 2;;
         *) shift;;
       esac
     done
-    echo fakecid > "$cid"
     mkdir -p "$user/log"
+    : > "$user/l2-start"
+    if [ -n "${FAKE_HANG:-}" ]; then echo started > "$FAKE_HANG"; sleep 30; fi
     if [ -n "$FAKE_LOG" ]; then echo "$FAKE_LOG" > "$user/log/shad_log.txt"; fi
     if [ "$FAKE_MS" != none ]; then echo "$FAKE_RC $FAKE_MS" > "$user/l2-run-ms"; fi
     exit "$FAKE_RC";;
@@ -78,12 +83,41 @@ class RunGameVerdict(unittest.TestCase):
         r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
         verdict = (out / "emulator-exit").read_text(encoding="utf-8").strip()
         c = calls.read_text(encoding="utf-8").splitlines()
-        self.assertTrue(c[0].startswith("run --init --cidfile "), c[0])
+        name = pathlib.Path(f"{calls}.name").read_text(encoding="utf-8").strip()
+        self.assertRegex(name, r"^vcfg-l2-CUSA00000-[0-9]+$")
+        self.assertTrue(c[0].startswith(f"run --init --name {name} "), c[0])
         self.assertNotIn("--rm", c[0])
-        self.assertEqual(c[-1], "rm -f fakecid", c)                 # removed after inspect
-        self.assertTrue(any(x.startswith("inspect -f {{.State.OOMKilled}} fakecid") for x in c), c)
-        self.assertFalse((out / "container.id").exists())
+        i_inspect = c.index(f"inspect -f {{{{.State.OOMKilled}}}} {name}")
+        self.assertIn(f"rm -f {name}", c[i_inspect + 1:])          # removed after inspect
+        self.assertEqual(c[-1], f"rm -f {name}", c)                 # and again by the EXIT trap
         return r.returncode, verdict
+
+    def test_killed_runner_removes_container(self) -> None:
+        # run_game.sh stopped (SIGTERM) while docker run is still running: the EXIT trap removes the named container
+        out, calls, hang = self.tmp / "outk", self.tmp / "callsk", self.tmp / "hang"
+        env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "FAKE_RC": "0", "FAKE_MS": "1",
+               "FAKE_OOM": "false", "FAKE_LOG": "", "FAKE_CALLS": str(calls), "FAKE_HANG": str(hang)}
+        env.pop("DOCKER_LIMITS", None)
+        p = subprocess.Popen(["bash", str(L2 / "run_game.sh"), "--title", "CUSA00000", "--game", str(self.tmp / "game"),
+                              "--seconds", "60", "--out", str(out)], env=env, stdout=subprocess.DEVNULL,
+                             start_new_session=True)
+        try:
+            for _ in range(200):
+                if hang.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(hang.exists(), "fake docker run did not start")
+            p.terminate()
+            p.wait(timeout=20)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            try:
+                os.killpg(p.pid, signal.SIGKILL)   # the fake docker's sleep, left behind in the session
+            except ProcessLookupError:
+                pass
+        name = pathlib.Path(f"{calls}.name").read_text(encoding="utf-8").strip()
+        self.assertIn(f"rm -f {name}", calls.read_text(encoding="utf-8").splitlines())
 
     def test_verdicts(self) -> None:
         assert_line = "vk_swapchain.cpp:227 assert"
@@ -123,8 +157,14 @@ class RunGameVerdict(unittest.TestCase):
 class Sources(unittest.TestCase):
     def test_run_game_wiring(self) -> None:
         self.assertNotIn("docker run --rm", RUN_GAME)
-        self.assertIn("docker run --init --cidfile \"$CIDFILE\"", RUN_GAME)
-        self.assertIn("docker inspect -f '{{.State.OOMKilled}}'", RUN_GAME)
+        self.assertIn("CNAME=vcfg-l2-$TITLE-$$", RUN_GAME)
+        self.assertIn('docker run --init --name "$CNAME"', RUN_GAME)
+        self.assertIn('remove_container() { docker rm -f "$CNAME"', RUN_GAME)
+        self.assertIn("trap remove_container EXIT", RUN_GAME)
+        self.assertIn("docker inspect -f '{{.State.OOMKilled}}' \"$CNAME\"", RUN_GAME)
+        # the in-container run time is monotonic (/proc/uptime), not the wall clock
+        self.assertNotIn("date +%s%N", RUN_GAME)
+        self.assertEqual(RUN_GAME.count("< /proc/uptime"), 2)
         self.assertIn('elif [ "$STOP_HANG_OK" = 1 ] && [ "$RAN_MS" -ge $(((SECONDS_RUN + KILL_AFTER) * 1000)) ]', RUN_GAME)
         self.assertNotIn("RAN=$((SECONDS - T0))", RUN_GAME)
 
