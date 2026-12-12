@@ -3487,8 +3487,9 @@ static int boot_flag_on(const char *path)
     sceKernelClose(fd);
     return ss_flag_text(n > 0 ? t : "");
 }
-// FLAGLINE: one boot line per flag file present in LOG_DIR, written once in plugin_load (flags_note), so a run shows the
-// flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
+// FLAGLINE: one boot line for each of the nine flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
+// classic_lean, gov_depth, oom_adapt, scan_tail) that is present in LOG_DIR; other flag files get no line. Written once
+// in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
 // a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt).
 static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
                                            "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
@@ -11978,7 +11979,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
-    flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per flag file present
+    flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
