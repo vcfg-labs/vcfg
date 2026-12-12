@@ -56,6 +56,9 @@ esac
 """
 
 
+LIMITS = "--cpus 1 --memory 2g --memory-swap=2g"   # both forms: --x VALUE and --x=VALUE
+
+
 class RunGameVerdict(unittest.TestCase):
     def setUp(self) -> None:
         if not (shutil.which("bash") and shutil.which("git")):
@@ -83,7 +86,7 @@ class RunGameVerdict(unittest.TestCase):
         calls = self.tmp / f"calls{self.n}"
         env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "FAKE_RC": str(rc), "FAKE_MS": ms,
                "FAKE_OOM": oom, "FAKE_LOG": log, "FAKE_CALLS": str(calls), "FAKE_BOOT": boot, "FAKE_BOOT_AT": str(boot_at)}
-        env.pop("DOCKER_LIMITS", None)
+        env["DOCKER_LIMITS"] = LIMITS   # 2g: the RAM check needs only its 4 GB floor
         args = ["bash", str(L2 / "run_game.sh"), "--title", "CUSA00000", "--game", str(self.tmp / "game"),
                 "--seconds", "60", "--out", str(out)] + (["--stop-hang-ok"] if hang_ok else [])
         r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
@@ -96,6 +99,7 @@ class RunGameVerdict(unittest.TestCase):
         i_inspect = c.index(f"inspect -f {{{{.State.OOMKilled}}}} {name}")
         self.assertIn(f"rm -f {name}", c[i_inspect + 1:])          # removed after inspect
         self.assertEqual(c[-1], f"rm -f {name}", c)                 # and again by the EXIT trap
+        self.assertIn(" --cpus 1 --memory 2g --memory-swap=2g ", c[0])
         return r.returncode, verdict
 
     def test_killed_runner_removes_container(self) -> None:
@@ -103,7 +107,7 @@ class RunGameVerdict(unittest.TestCase):
         out, calls, hang = self.tmp / "outk", self.tmp / "callsk", self.tmp / "hang"
         env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "FAKE_RC": "0", "FAKE_MS": "1",
                "FAKE_OOM": "false", "FAKE_LOG": "", "FAKE_CALLS": str(calls), "FAKE_HANG": str(hang)}
-        env.pop("DOCKER_LIMITS", None)
+        env["DOCKER_LIMITS"] = LIMITS   # 2g: the RAM check needs only its 4 GB floor
         p = subprocess.Popen(["bash", str(L2 / "run_game.sh"), "--title", "CUSA00000", "--game", str(self.tmp / "game"),
                               "--seconds", "60", "--out", str(out)], env=env, stdout=subprocess.DEVNULL,
                              start_new_session=True)
@@ -159,6 +163,29 @@ class RunGameVerdict(unittest.TestCase):
         self.assertEqual(rc, 4, v)
         self.assertIn("after unknowns", v)
 
+
+    def limits_run(self, limits: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "DOCKER_LIMITS": limits,
+               "FAKE_RC": "0", "FAKE_MS": "1", "FAKE_OOM": "false", "FAKE_LOG": "", "FAKE_CALLS": str(self.tmp / "cl")}
+        self.n += 1
+        return subprocess.run(["bash", str(L2 / "run_game.sh"), "--title", "CUSA00000", "--game", str(self.tmp / "game"),
+                               "--seconds", "1", "--out", str(self.tmp / f"lim{self.n}")],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_limits_forms_and_ram_check(self) -> None:
+        for ok in ("--cpus=1 --memory=2g --memory-swap=2g", "--cpus 1 --memory 2048m --memory-swap 2g",
+                   "--memory-swap=3g --cpus=1 --memory 3G"):
+            r = self.limits_run(ok)
+            self.assertEqual(r.returncode, 0, (ok, r.stdout))
+        for bad in ("--cpus=1 --memory-swap=2g", "--cpus=1 --memory= --memory-swap=2g", "--memory=2g --memory-swap=2g",
+                    "--cpus=1 --memory=2g", "--cpus=1 --memory=2x --memory-swap=2g", "--cpus=1 --memory=g --memory-swap=2g",
+                    "--cpus=1 --memory --memory-swap=2g"):
+            r = self.limits_run(bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stdout))
+        # the RAM check is on the container's --memory, not a fixed 4 GB
+        r = self.limits_run("--cpus=1 --memory=1048576g --memory-swap=1048576g")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("RAM available (--memory=1048576g, at least 4 GB): stop", r.stdout)
 
     def test_stop_hang_needs_proof_of_life(self) -> None:
         # --stop-hang-ok accepts the 137 only when the plugin's boot-<TITLE>.txt shows frames up to the stop signal
@@ -223,6 +250,15 @@ class RunJobs(unittest.TestCase):
         self.assertIn("needs --memory=10g", skip)
         self.assertEqual(jl({"memory": "8g"}, "--cpus=4 --memory=10g --memory-swap=10g")[1], None)
         self.assertEqual(jl({"memory": "10240m"}, "--cpus=4 --memory=10g --memory-swap=10g")[1], None)
+        # --memory X is read like --memory=X (as run_game.sh and run.sh take it); --memory-swap is not --memory
+        self.assertEqual(jl({"memory": "8g"}, "--cpus 4 --memory 10g --memory-swap 10g")[1], None)
+        self.assertIn("needs --memory=10g, DOCKER_LIMITS gives 4g", jl({"memory": "10g"}, "--cpus 2 --memory 4g")[1])
+        lm = self.rj.limits_memory
+        self.assertEqual([lm("--memory=6g"), lm("--cpus 1 --memory 6g"), lm("--memory-swap=6g"), lm("--memory")],
+                         ["6g", "6g", None, None])
+        for bad in ("--cpus=2 --memory-swap=4g", "--cpus=2 --memory"):
+            with self.assertRaises(SystemExit):
+                jl({}, bad)
         for bad in (10, "ten"):
             with self.assertRaises(SystemExit):
                 jl({"memory": bad}, None)
