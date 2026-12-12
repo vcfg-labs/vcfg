@@ -13,6 +13,7 @@ run_jobs.py: "l2"."memory" sets the limits when DOCKER_LIMITS is unset, a lower 
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import stat
@@ -278,7 +279,18 @@ class RunJobs(unittest.TestCase):
         # the oom_adapt ON line holds "SIGSEGV within 30 s": the lookahead only where oom_adapt is on
         for n, j in jobs.items():
             crash = next(r["absent"] for r in j["assert"] if r["name"] == "no crash")
-            self.assertEqual("(?! within 30 s)" in crash, "oom_adapt=1" in j["l2"].get("flags", []), n)
+            self.assertEqual("within 30 s" in crash, "oom_adapt=1" in j["l2"].get("flags", []), n)
+        # debug_hooks.h logs "probe guard off: SIGSEGV handler replaced" without a crash; a real crash still matches
+        src = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8", errors="replace")
+        note = re.search(r'lg\("(probe guard off: SIGSEGV handler replaced[^"]*)\\n"', src)
+        self.assertIsNotNone(note)
+        note_line = note.group(1).replace("%p", "0x8000123")
+        crash_line = "=== CRASH SIGSEGV (sig=11 code=1) at 12.345s | flips=3 ==="
+        for n, j in jobs.items():
+            crash = next(r["absent"] for r in j["assert"] if r["name"] == "no crash")
+            self.assertIsNone(re.search(crash, note_line), n)
+            self.assertIsNotNone(re.search(crash, crash_line), n)
+            self.assertIsNotNone(re.search(crash, "Segmentation fault"), n)
 
 
 if __name__ == "__main__":
