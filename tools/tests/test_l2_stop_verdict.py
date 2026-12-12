@@ -2,8 +2,8 @@
 """L2 emulator-exit verdict and per-job container limits (beta21 review M1, L7).
 
 run_game.sh: the run time comes from inside the container (user/l2-run-ms, written around `timeout`), not the host
-wall time with docker start and teardown; a container with State.OOMKilled=true is BAD whatever the exit code; a 137
-after the stop signal plus the 15 s kill grace without the stop assert is ok only with --stop-hang-ok. The container
+wall time with docker start and teardown; a container with State.OOMKilled=true is BAD whatever the exit code, and so
+is one whose OOMKilled cannot be read (anything but "false"); a 137 after the stop signal plus the 15 s kill grace without the stop assert is ok only with --stop-hang-ok. The container
 is kept (no --rm) until OOMKilled is read, then removed. Checked with a fake `docker` on PATH.
 run_jobs.py: "l2"."memory" sets the limits when DOCKER_LIMITS is unset, a lower DOCKER_LIMITS memory is SKIP;
 "l2"."stop_hang_ok" becomes --stop-hang-ok, set only on the cusa03173-classic-* jobs.
@@ -40,7 +40,7 @@ case "$1" in
     if [ -n "$FAKE_LOG" ]; then echo "$FAKE_LOG" > "$user/log/shad_log.txt"; fi
     if [ "$FAKE_MS" != none ]; then echo "$FAKE_RC $FAKE_MS" > "$user/l2-run-ms"; fi
     exit "$FAKE_RC";;
-  inspect) echo "$FAKE_OOM";;
+  inspect) if [ "$FAKE_OOM" = fail ]; then echo "Error: No such object" >&2; exit 1; fi; echo "$FAKE_OOM";;
   rm) exit 0;;
 esac
 """
@@ -108,6 +108,12 @@ class RunGameVerdict(unittest.TestCase):
         self.assertIn("BAD: the kernel OOM-killed a process in the container", v)
         rc, v = self.run_game(124, "60010", oom="true")
         self.assertEqual(rc, 4, v)
+        # OOMKilled not readable (docker inspect failed or printed something else): BAD, even for a clean 124 or 0
+        for oom in ("fail", "", "<no value>"):
+            for code in (124, 0):
+                rc, v = self.run_game(code, "60010", oom=oom)
+                self.assertEqual(rc, 4, (oom, code, v))
+                self.assertIn("BAD: the container's OOMKilled state is unknown", v)
         # no in-container time (the wrapper did not finish): a 137 is BAD
         rc, v = self.run_game(137, "none", log=assert_line, hang_ok=True)
         self.assertEqual(rc, 4, v)
