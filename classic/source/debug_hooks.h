@@ -51,15 +51,18 @@ static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (
 #define GAME_OOM_CRASH_WINDOW_US 50000ull       // crash within 50 ms of the refusal
 #define GAME_OOM_MIN_LEN         0x1000000u     // refused chunk of 16 MB or more
 #define GAME_OOM_KEEP2_WINDOW_US 10000000ull    // SELF-ADAPT keep-2: crash within 10 s of the refusal
-// OOMADAPT (opt-in: flag LOG_DIR/oom_adapt present and not "0", read once in plugin_load): Unity-style
-// self-adapt for a game that runs out of DirectMemory. A SIGSEGV, SIGILL or SIGBUS within OOM_ADAPT_WINDOW_US of a
-// refused AllocDM of GAME_OOM_MIN_LEN or more, or after OOM_ADAPT_MIN_FAILS refused AllocDM this boot (g_dbg_alloc_fail,
-// beta19 field: CUSA01967 / CUSA10211 / CUSA28561 crash minutes after the last big refusal), writes the adapt ini so the
-// next start runs shave_mode 0 (shave2_failed = 1); the next such crash, already on that rollback, also writes
-// framegen = 0 (early_crashes = 2, as the CUSA11456 rule). Off: the rules below are unchanged.
+// OOMADAPT (default on; flag LOG_DIR/oom_adapt whose first line starts with "0" = off, read once in plugin_load):
+// Unity-style self-adapt for a game that runs out of DirectMemory. A SIGSEGV, SIGILL or SIGBUS within
+// OOM_ADAPT_WINDOW_US of a refused AllocDM of GAME_OOM_MIN_LEN or more, or after OOM_ADAPT_MIN_BIG_FAILS such refusals
+// this boot (g_oom_big_fail: size probes below 16 MB do not count; beta19 field: CUSA01967 / CUSA10211 / CUSA28561 crash
+// minutes after the last big refusal), writes the adapt ini so the next start runs shave_mode 0 (shave2_failed = 1).
+// The next such crash, already on that rollback, also turns FG off (adapt key oom_fg_off, framegen = 0, safe state 2)
+// until a start reaches INJECT_AFTER_FLIPS + 600 flips without a crash (oom_fg_off_expire, main.c). Off: the rules
+// below are unchanged.
 #define OOM_ADAPT_WINDOW_US 30000000ull         // crash within 30 s of the last big refusal
-#define OOM_ADAPT_MIN_FAILS 8u                  // or any time after this many refused AllocDM
+#define OOM_ADAPT_MIN_BIG_FAILS 8u              // or any time after this many refused AllocDM of 16 MB+
 static volatile int g_oom_adapt_on __attribute__((unused)) = 0;
+static volatile uint32_t g_oom_big_fail __attribute__((unused)) = 0;      // refusals >= GAME_OOM_MIN_LEN returned to the game
 static volatile uint64_t g_oom_big_us __attribute__((unused)) = 0;          // sceKernelGetProcessTime() of the last refusal >= GAME_OOM_MIN_LEN
 static volatile uint64_t g_game_oom_us = 0;        // sceKernelGetProcessTime() of the last 0x80020023 to the game
 static volatile size_t g_game_oom_len = 0;         // the refused length
@@ -75,7 +78,10 @@ static inline void game_oom_stamp(uint64_t len)
     g_game_oom_len = len;
     g_game_oom_flips = g_flips > g_vo_submit_flips ? g_flips : g_vo_submit_flips;
     g_game_oom_us = sceKernelGetProcessTime();
-    if (len >= GAME_OOM_MIN_LEN) g_oom_big_us = g_game_oom_us;   // OOMADAPT
+    if (len >= GAME_OOM_MIN_LEN) {   // OOMADAPT
+        g_oom_big_us = g_game_oom_us;
+        __atomic_add_fetch(&g_oom_big_fail, 1u, __ATOMIC_RELAXED);
+    }
 }
 #ifndef MP_CALL
 #define MP_CALL(x) do { } while (0)   // memprobe.h not included (host replay harness)
@@ -664,7 +670,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 sig, g_flips, sp, g_title_id);
         }
 #endif
-        char apath[64], abuf[256];
+        char apath[64], abuf[384];
         snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);
         // The field signature only (CUSA07820 base PS4, 10 crashes: SIGBUS in game code ~40 ms after this boot's audio_fix
         // pre-shave, alloc_fail=0, flips=0) latches audio_fix_off = 1; adapt_audio_fix_latch (main.c) then boots without
@@ -678,39 +684,49 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                          g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom &&
                          g_dbg_alloc_fail == 0u;
         if (af_off_new) g_adapt_audio_fix_off = 1;
-        // every O_TRUNC writer below keeps audio_fix_off and oom_adapt (the latter: an OOMADAPT rollback ran).
+        // every O_TRUNC writer below keeps audio_fix_off, oom_adapt (an OOMADAPT rollback ran) and oom_fg_off /
+        // oom_safe_prev (the 2nd OOMADAPT crash turned FG off; oom_fg_off_expire in main.c has not cleared it yet).
         // oom_adapt as save_adapt_ini (main.c) keeps it: not after a healthy session (600 flips past injection), which
         // dropped it from the file; g_adapt_oom_adapt stays set for this boot and is no longer cleared by a reload.
         int oom_keep = g_adapt_oom_adapt && g_flips < INJECT_AFTER_FLIPS + 600 &&
                        g_vo_submit_flips < INJECT_AFTER_FLIPS + 600;
-        char afbuf[48];
-        snprintf(afbuf, sizeof(afbuf), "%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "",
-                 oom_keep ? "oom_adapt = 1\n" : "");
+        char afbuf[96], fgoff[40] = "";
+        if (g_adapt_oom_fg_off) snprintf(fgoff, sizeof(fgoff), "oom_fg_off = 1\noom_safe_prev = %d\n", g_adapt_oom_safe_prev);
+        snprintf(afbuf, sizeof(afbuf), "%s%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "",
+                 oom_keep ? "oom_adapt = 1\n" : "", fgoff);
         const char *afoff = afbuf;
         int adapt_written = 0;
         uint64_t big_us = g_oom_big_us;
         int oom_win = big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US;
-        if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10) && (oom_win || g_dbg_alloc_fail >= OOM_ADAPT_MIN_FAILS) &&
+        if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10) && (oom_win || g_oom_big_fail >= OOM_ADAPT_MIN_BIG_FAILS) &&
             !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782") &&
             !VCFG_TITLE_IS(g_title_id, "CUSA10237") && !(g_cfg.shave_mode < 2 && !g_adapt_shave2_failed)) {
             // OOMADAPT: the CUSA11456 family never runs shave 0 and CUSA06782 maps shave2_failed back to 2: both keep
             // their own rules. CUSA10237 keeps the ENOMEM keep-2 rule below (a rollback to 0 re-adds the 32 MB g_pre_mem:
             // the 2->0->2 oscillation). A start below shave 2 that never failed on 2 takes the base 0->2 step below
             // first (OOMADAPT would leave it on 0 and turn FG off on the next crash). A crash already on the shave-0
-            // rollback is the second one: FG off as well.
+            // rollback is the second one: FG off as well, under its own key oom_fg_off (not early_crashes, which never
+            // expires on an FG-off start): oom_fg_off_expire (main.c) clears it and puts the safe state back to
+            // oom_safe_prev once a start reaches INJECT_AFTER_FLIPS + 600 flips without a crash.
             // second = an earlier OOMADAPT rollback ran (oom_adapt key): shave2_failed alone also comes from a non-OOM rollback
             int second = g_adapt_oom_adapt > 0;
-            int ec = g_adapt_early_crashes;
-            if (second) ec = ec + 1 < 2 ? 2 : ec + 1;
-            g_adapt_early_crashes = ec;
+            int ec = g_adapt_early_crashes;   // the loaded count, kept as is (framegen = 0 at >= 2, as save_adapt_ini)
             g_adapt_shave2_failed = 1;
             g_adapt_oom_adapt = 1;
-            snprintf(afbuf, sizeof(afbuf), "%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "", "oom_adapt = 1\n");
+            if (second) {
+                if (!g_adapt_oom_fg_off) g_adapt_oom_safe_prev = g_safe_st_boot;   // already FG off: keep the first one
+                g_adapt_oom_fg_off = 1;
+                snprintf(fgoff, sizeof(fgoff), "oom_fg_off = 1\noom_safe_prev = %d\n", g_adapt_oom_safe_prev);
+            }
+            int fg_off = ec >= 2 || g_adapt_oom_fg_off;
+            snprintf(afbuf, sizeof(afbuf), "%s%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "", "oom_adapt = 1\n", fgoff);
             int keep_2buf = (g_cfg.present_copy != 2 && (g_cfg.two_buffer > 0 || g_ngame == 2)) ? 1 : 0;
             int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
             char ecbuf[40] = "";
             if (ec > 0)
-                snprintf(ecbuf, sizeof(ecbuf), "early_crashes = %d\n%s", ec, (ec >= 2) ? "framegen = 0\n" : "");
+                snprintf(ecbuf, sizeof(ecbuf), "early_crashes = %d\n", ec);
+            if (fg_off)
+                snprintf(ecbuf + strlen(ecbuf), sizeof(ecbuf) - strlen(ecbuf), "framegen = 0\n");
             int an = snprintf(abuf, sizeof(abuf),
                               "; auto-generated on game OOM crash (oom_adapt)\nadapt_ver = 234\nshave2_failed = 1\n%s%s"
                               "shave_mode = 0\nreg_mode = 0\npace_order = %d\n%s%s",
@@ -721,7 +737,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;   // snprintf returns the untruncated length
             int fd_a = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
             if (fd_a >= 0 && an > 0) { sceKernelWrite(fd_a, abuf, (size_t)an); sceKernelClose(fd_a); adapt_written = 1; }
-            if (ec >= 2) {
+            if (fg_off) {
                 char bmarker[64], spath[64];
                 snprintf(bmarker, sizeof(bmarker), LOG_DIR "/safe-%s.boot", g_title_id);
                 sceKernelUnlink(bmarker);
@@ -733,12 +749,13 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             if (oom_win)
                 snprintf(why, sizeof(why), "%llu ms after a refused AllocDM of 16 MB+", (unsigned long long)((us - big_us) / 1000ull));
             else
-                snprintf(why, sizeof(why), "after %u refused AllocDM", (unsigned)g_dbg_alloc_fail);
+                snprintf(why, sizeof(why), "after %u refused AllocDM of 16 MB+", (unsigned)g_oom_big_fail);
             crash_write_both(fd_c, fd_b,
-                "  SELF-ADAPT: oom_adapt: %s %s (last refusal len=0x%zx, flips=%u alloc_fail=%u) "
+                "  SELF-ADAPT: oom_adapt: %s %s (last refusal len=0x%zx, flips=%u alloc_fail=%u big=%u) "
                 "-> shave_mode=0 (shave2_failed=1)%s in %s for next start\n",
-                sig_name_str(sig), why, (size_t)g_game_oom_len, g_flips, g_dbg_alloc_fail,
-                (ec >= 2) ? " framegen=0 (2nd OOM crash)" : "", apath);
+                sig_name_str(sig), why, (size_t)g_game_oom_len, g_flips, g_dbg_alloc_fail, (unsigned)g_oom_big_fail,
+                g_adapt_oom_fg_off ? " framegen=0 until a start without a crash (oom_fg_off, 2nd OOM crash)"
+                                   : (ec >= 2) ? " framegen=0 (early_crashes)" : "", apath);
         } else if (vcfg_in_family(g_title_id, "CUSA11456") &&
             ((g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600) || g_dbg_alloc_fail > 0)) {
             // CUSA13323 / CUSA11456 always crash at f:0 under shave_mode=0 (early 32 MB g_pre_mem starves BatchMap arenas).

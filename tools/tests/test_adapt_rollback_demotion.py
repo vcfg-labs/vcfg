@@ -75,7 +75,7 @@ def check_fix1_static() -> None:
     assert "g_crash_game_oom ||" in cond and "GAME_OOM_KEEP2_WINDOW_US" in cond and "g_game_oom_flips > 0" in cond, \
         "keep-2 only for an ENOMEM-class crash"
     assert "g_game_oom_flips = " in between(HOOKS_H, "static inline void game_oom_stamp(", "\n}\n"), "refusal flips stamped"
-    assert "char apath[64], abuf[256];" in HOOKS_H and body.count("if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;") >= 2
+    assert "char apath[64], abuf[384];" in HOOKS_H and body.count("if (an >= (int)sizeof(abuf)) an = (int)sizeof(abuf) - 1;") >= 2
     assert gen.count("adapt_ver = 234") == 1, "adapt file format unchanged"
     print("fix1 static: passed")
 
@@ -98,6 +98,8 @@ static char g_title_id[16] = "CUSA10237";
 static fg_config_t g_cfg;
 static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0;
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
+static volatile int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0;
+static int g_safe_st_boot = 0;               /* safe state of this start (plugin_load) */
 static size_t g_af_preshave_len = 0;
 static uint64_t g_af_preshave_us = 0;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0, g_dbg_alloc_fail = 0;
@@ -108,8 +110,9 @@ static uint32_t g_game_oom_flips = 0;        /* flips at that refusal */
 static size_t g_game_oom_len = 0;
 static int g_oom_adapt_on = 0;               /* OOMADAPT flag (/data/bb_probe/oom_adapt) */
 static uint64_t g_oom_big_us = 0;            /* last refusal of 16 MB or more */
+static volatile uint32_t g_oom_big_fail = 0; /* refusals of 16 MB or more this boot */
 #define OOM_ADAPT_WINDOW_US 30000000ull
-#define OOM_ADAPT_MIN_FAILS 8u
+#define OOM_ADAPT_MIN_BIG_FAILS 8u
 #define GAME_OOM_MIN_LEN 0x1000000u
 static int g_sig = 11;                       /* the crash signal sim_crash reports */
 static uint64_t g_now_us = 0;
@@ -119,13 +122,14 @@ static uint32_t g_last_adapt_sig = 0, g_mem_hibernate_count = 0, g_injects = 0;
 static int g_game_idx_hi = 0, g_vout_fg_inited = 0, g_gv_cal_locked = 0;
 static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 #define STAGE(...) ((void)0)
+static void lg(const char *f, ...) { (void)f; }
 /* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
 static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
 static int sceKernelOpen(const char *p, int flags, int mode) {
     (void)mode;
     if (strstr(p, "adapt-")) { if (flags) vfs_adapt[0] = 0; else if (!vfs_adapt[0]) return -1; return 10; }
-    if (strstr(p, ".state")) { if (flags) vfs_state[0] = 0; return 13; }
+    if (strstr(p, ".state")) { if (flags) vfs_state[0] = 0; else if (!vfs_state[0]) return -1; return 13; }
     return -1;
 }
 static long sceKernelRead(int fd, void *b, size_t n) {
@@ -137,12 +141,13 @@ static long sceKernelWrite(int fd, const void *b, size_t n) {
     if (!d) return -1; if (n >= cap) n = cap - 1; memcpy(d, b, n); d[n] = 0; return (long)n;
 }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
-static int sceKernelUnlink(const char *p) { (void)p; return 0; }
+static int sceKernelUnlink(const char *p) { if (strstr(p, ".state")) vfs_state[0] = 0; return 0; }
 static void crash_write_both(int a, int b, const char *f, ...) { (void)a; (void)b; (void)f; }
 static int crash_resolve_third_party_mod(uintptr_t a, char *o, size_t n) { (void)a; (void)o; (void)n; return 0; }
 __FUNCS__
 __STAMP__
 __SIGNAME__
+__EXPIRE__
 static void sim_crash(void) {
     int fd_c = -1, fd_b = -1, sig = g_sig; const void *uctx = NULL; uintptr_t si_addr = 0; (void)sig;
     __CRASH__
@@ -151,6 +156,7 @@ static void sim_crash(void) {
 static void boot(void) {
     memset(&g_cfg, 0, sizeof(g_cfg)); g_cfg.framegen = 1; g_cfg.mode = 8; g_cfg.gv_conv = -1;
     g_adapt_shave2_failed = 0; g_adapt_early_crashes = 0; g_adapt_oom_adapt = 0; g_last_adapt_sig = 0;
+    g_adapt_oom_fg_off = 0; g_adapt_oom_safe_prev = 0; g_oom_fg_off_expired = 0;
     load_adapt_ini(&g_cfg, NULL);
 }
 int main(void) {
@@ -219,11 +225,11 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "oom_adapt") && strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
     ASSERT(!strstr(vfs_adapt, "framegen") && strstr(vfs_adapt, "gv_conv = 2\n"));
     boot(); ASSERT(g_cfg.shave_mode == 0 && g_cfg.framegen && g_adapt_shave2_failed);
-    /* a second one on that rollback -> FG off as well */
+    /* a second one on that rollback -> FG off as well, under oom_fg_off (early_crashes unchanged) */
     sim_crash();
-    ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
-    ASSERT(strcmp(vfs_state, "2\n") == 0);
-    boot(); ASSERT(g_cfg.shave_mode == 0 && !g_cfg.framegen && g_adapt_shave2_failed);
+    ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 0\n") && strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
+    ASSERT(!strstr(vfs_adapt, "early_crashes") && strcmp(vfs_state, "2\n") == 0);
+    boot(); ASSERT(g_cfg.shave_mode == 0 && !g_cfg.framegen && g_adapt_shave2_failed && g_adapt_oom_fg_off);
     /* a non-OOM rollback already set shave2_failed = 1 (no oom_adapt key): the first OOMADAPT crash is NOT the second */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\nshave_mode = 0\nreg_mode = 0\n");
     boot(); g_oom_adapt_on = 1; g_oom_big_us = 10000000; g_game_oom_us = 10000000; g_game_oom_flips = 2900;
@@ -231,7 +237,7 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && !strstr(vfs_adapt, "framegen") && !strstr(vfs_adapt, "early_crashes = 2"));
     boot(); ASSERT(g_adapt_oom_adapt == 1 && g_cfg.framegen);
     sim_crash();   /* the second OOMADAPT crash: FG off, oom_adapt kept */
-    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "early_crashes = 2\n"));
+    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "oom_fg_off = 1\n"));
     /* refusals below 16 MB never arm OOMADAPT (game_oom_stamp leaves g_oom_big_us 0) */
     g_oom_big_us = 0; g_now_us = 5000000;
     game_oom_stamp(0x800000u);
@@ -253,9 +259,11 @@ int main(void) {
     us = 109300000; g_flips = 3100; g_dbg_alloc_fail = 433; sim_crash();
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
     boot(); ASSERT(g_cfg.shave_mode == 0 && g_cfg.framegen && g_adapt_oom_adapt == 1);
-    /* SIGSEGV 17 min after the last big refusal, alloc_fail=577 (CUSA01967): the count arms it -> 2nd: FG off */
-    g_sig = 11; us = 1007800000; g_dbg_alloc_fail = 577; sim_crash();
-    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "early_crashes = 2\n") && strcmp(vfs_state, "2\n") == 0);
+    /* SIGSEGV 17 min after the last big refusal, alloc_fail=577 of which 12 were 16 MB+ (CUSA01967): the big count
+       arms it -> 2nd: FG off */
+    g_sig = 11; us = 1007800000; g_dbg_alloc_fail = 577; g_oom_big_fail = 12; sim_crash();
+    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_fg_off = 1\n") && strcmp(vfs_state, "2\n") == 0);
+    g_oom_big_fail = 0;
     /* SIGSEGV with no big refusal at all, alloc_fail=29 (CUSA10211 2.33, shave 0, never failed on 2): the base 0 -> 2
        step first (OOMADAPT would keep 0 and turn FG off on the next crash), OOMADAPT on the next OOM crash under 2 */
     snprintf(g_title_id, sizeof(g_title_id), "CUSA10211");
@@ -264,7 +272,7 @@ int main(void) {
     ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n"));
     ASSERT(!strstr(vfs_adapt, "framegen"));
     boot(); ASSERT(g_cfg.shave_mode == 2 && g_cfg.framegen && !g_adapt_shave2_failed && !g_adapt_oom_adapt);
-    g_game_oom_us = 0; sim_crash();   /* alloc_fail=29 again, no ENOMEM-class stamp: OOMADAPT 2 -> 0 */
+    g_game_oom_us = 0; g_oom_big_fail = 8; sim_crash();   /* 8 refusals of 16 MB+, no ENOMEM-class stamp: OOMADAPT 2 -> 0 */
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave2_failed = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
     ASSERT(!strstr(vfs_adapt, "framegen"));
     boot(); sim_crash();   /* the second OOMADAPT crash on that rollback: FG off */
@@ -274,16 +282,17 @@ int main(void) {
     boot(); g_game_oom_us = 13000000; sim_crash();
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n") && !strstr(vfs_adapt, "framegen"));
     snprintf(g_title_id, sizeof(g_title_id), "CUSA01967");
-    /* SIGBUS after 8 refusals; 7 refusals and no big one: not OOMADAPT */
+    /* SIGBUS after 8 refusals of 16 MB+ (no window); 7 big ones: not OOMADAPT */
+    g_oom_big_fail = 0;
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
-    boot(); g_sig = 10; g_dbg_alloc_fail = 8; sim_crash();
+    boot(); g_sig = 10; g_dbg_alloc_fail = 8; g_oom_big_fail = 8; sim_crash();
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n"));
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
-    boot(); g_dbg_alloc_fail = 7; g_game_oom_us = 99000000; g_game_oom_flips = 4990; us = 100000000; g_flips = 5000; sim_crash();
+    boot(); g_dbg_alloc_fail = 7; g_oom_big_fail = 7; g_game_oom_us = 99000000; g_game_oom_flips = 4990; us = 100000000; g_flips = 5000; sim_crash();
     ASSERT(!strstr(vfs_adapt, "oom_adapt") && strstr(vfs_adapt, "shave_mode = 2\n"));   /* late ENOMEM keep-2 as before */
     /* SIGABRT (or SIGFPE) after 8+ refusals or in the window: never OOMADAPT */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
-    boot(); g_sig = 6; g_dbg_alloc_fail = 50; g_oom_big_us = 95000000; sim_crash();
+    boot(); g_sig = 6; g_dbg_alloc_fail = 50; g_oom_big_fail = 50; g_oom_big_us = 95000000; sim_crash();
     ASSERT(!strstr(vfs_adapt, "oom_adapt"));
     /* flag file "0": SIGILL after 433 refusals -> the base rules (late ENOMEM under shave 2 keeps 2/2) */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
@@ -317,14 +326,60 @@ int main(void) {
         g_game_oom_us = 0; g_game_oom_flips = 0;
     }
     /* an OOM crash later in that same session (CUSA01967: 17 min) is still the second one */
-    us = 1007800000; g_flips = 30000; g_dbg_alloc_fail = 577; sim_crash();
-    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "early_crashes = 2\n"));
+    us = 1007800000; g_flips = 30000; g_dbg_alloc_fail = 577; g_oom_big_fail = 12; sim_crash();
+    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "oom_fg_off = 1\n"));
     /* healthy sessions in between: the next OOM crash is a first one again (shave 0, FG kept) */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\noom_adapt = 1\n");
     boot(); g_flips = 720; save_adapt_ini();
     boot(); ASSERT(!g_adapt_oom_adapt && g_adapt_shave2_failed && g_cfg.framegen);
     g_flips = 30000; sim_crash();
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave_mode = 0\n") && !strstr(vfs_adapt, "framegen"));
+    /* size probes: 500 refusals below 16 MB, none of 16 MB+, then a SIGSEGV 5 s after the last one under shave 2:
+       no OOMADAPT rollback (the ENOMEM keep-2 rule keeps 2/2) */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_adapt_on = 1; g_sig = 11; g_oom_big_us = 0; g_oom_big_fail = 0; g_flips = 900; g_now_us = 95000000;
+    for (int i = 0; i < 500; i++) game_oom_stamp(0x10000u + (size_t)i * 0x1000u);
+    g_dbg_alloc_fail = 500; us = 100000000;
+    ASSERT(g_oom_big_fail == 0 && g_oom_big_us == 0);
+    sim_crash();
+    ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n"));
+    ASSERT(!strstr(vfs_adapt, "framegen"));
+    game_oom_stamp(0x1000000u); ASSERT(g_oom_big_fail == 1);
+    /* step 2 expires: crash, crash, a clean start (720 flips, FG off), then FG is offered again */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n"); vfs_state[0] = 0;
+    boot(); g_safe_st_boot = 1; g_oom_big_us = 10000000; g_oom_big_fail = 1; g_dbg_alloc_fail = 3; us = 25000000; g_flips = 3000;
+    sim_crash();
+    ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && !strstr(vfs_adapt, "oom_fg_off") && !strstr(vfs_adapt, "framegen") && !vfs_state[0]);
+    boot(); ASSERT(g_cfg.shave_mode == 0 && g_cfg.framegen);
+    sim_crash();
+    ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 1\n") && strstr(vfs_adapt, "framegen = 0\n") && strcmp(vfs_state, "2\n") == 0);
+    boot(); ASSERT(!g_cfg.framegen && g_adapt_oom_fg_off && g_adapt_oom_safe_prev == 1);
+    g_safe_st_boot = 2;
+    /* an early crash on the FG-off start (another writer) keeps the keys */
+    g_oom_adapt_on = 0; g_oom_big_us = 0; g_oom_big_fail = 0; g_dbg_alloc_fail = 0; g_flips = 200; sim_crash();
+    ASSERT(strstr(vfs_adapt, "early FG crash") && strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 1\n"));
+    boot(); ASSERT(!g_cfg.framegen && g_adapt_oom_fg_off);
+    g_oom_adapt_on = 1;
+    /* the clean start: nothing before 720 flips, then the verdict expires (with FG off, no save_adapt_ini) */
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 599);
+    ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\n") && g_adapt_oom_fg_off);
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(!strstr(vfs_adapt, "oom_fg_off") && !strstr(vfs_adapt, "oom_safe_prev") && !strstr(vfs_adapt, "framegen"));
+    ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave2_failed = 1\n") && !g_adapt_oom_fg_off);
+    ASSERT(strcmp(vfs_state, "1") == 0);   /* the safe state of the start that crashed */
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 600);   /* the other counter: once per boot */
+    boot(); ASSERT(g_cfg.framegen && g_cfg.mode == 8 && !g_adapt_oom_fg_off && g_adapt_oom_adapt && g_cfg.shave_mode == 0);
+    /* oom_adapt kept: the next OOM crash with FG on turns FG off again after one crash */
+    g_safe_st_boot = 0; g_oom_big_us = 10000000; us = 25000000; g_flips = 3000; sim_crash();
+    ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 0\n") && strcmp(vfs_state, "2\n") == 0);
+    boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(!vfs_state[0] && !strstr(vfs_adapt, "framegen"));   /* safe state 0: the file is removed */
+    /* early_crashes >= 2 from another rule keeps its framegen = 0 through the expiry */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave2_failed = 1\noom_adapt = 1\noom_fg_off = 1\noom_safe_prev = 0\n");
+    boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "early_crashes = 2\n") && !strstr(vfs_adapt, "oom_fg_off"));
+    boot(); ASSERT(!g_cfg.framegen);
+    g_oom_big_us = 0; g_oom_big_fail = 0;
     /* CUSA10237 (testing = 1 in the launcher) with the default: SIGILL, alloc_fail=17 -> keep-2, not OOMADAPT (a rollback
        to 0 re-adds the 32 MB g_pre_mem: the 2->0->2 oscillation) */
     snprintf(g_title_id, sizeof(g_title_id), "CUSA10237");
@@ -359,7 +414,11 @@ def check_fix1_behaviour() -> int:
     assert cm, "crash SELF-ADAPT body not found"
     crash = cm.group(1)
     stamp = c_function(HOOKS_H, "game_oom_stamp")
-    src = HARNESS.replace("__SIGNAME__", c_function(HOOKS_H, "sig_name_str")).replace("__STAMP__", stamp).replace("__STRUCT__", struct).replace("__FUNCS__", funcs).replace("__CRASH__", crash)
+    exp_a = MAIN_C.index("static void safe_path(char *buf, size_t n, const char *ext)")
+    exp_b = MAIN_C.index("static void safe_refuse(const char *why)")
+    expire = MAIN_C[exp_a:exp_b]
+    expire = re.sub(r"^static int safe_marker\(int op\).*?^}\n", "", expire, flags=re.S | re.M)
+    src = HARNESS.replace("__SIGNAME__", c_function(HOOKS_H, "sig_name_str")).replace("__STAMP__", stamp).replace("__STRUCT__", struct).replace("__FUNCS__", funcs).replace("__CRASH__", crash).replace("__EXPIRE__", expire)
     out = pathlib.Path(tempfile.mkdtemp(prefix="adapt_rollback_"))
     (out / "t.c").write_text(src, encoding="utf-8")
     subprocess.run([cc, "-std=gnu11", "-O0", "-w", "-I", str(ROOT / "overlay"), str(out / "t.c"), "-o", str(out / "t")],

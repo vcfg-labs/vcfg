@@ -48,7 +48,7 @@ static void set_title(const char *t) { snprintf(g_title_id, sizeof(g_title_id), 
 AUDIO = PRELUDE + r"""
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120
-static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt;
+static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev;
 static int g_af_adapt_overridden;
 static size_t g_af_preshave_len;
 static uint64_t g_af_preshave_us = 10000000, us = 10040000;   /* field: crash ~40 ms after the pre-shave */
@@ -261,7 +261,7 @@ class AudioFixLatch(unittest.TestCase):
         self.assertEqual(crash.count(", afoff,"), 4)
         save = extract_function(MAIN, "static int save_adapt_ini(void)")
         self.assertIn('"audio_fix_off = 1\\n"', save)
-        self.assertIn("!af_off)", save)
+        self.assertIn("!oom_drop && !af_off && !oom_fgo)", save)   # empty check: the key alone keeps the file
         self.assertIn("sig = fnv1a_bytes(sig, &af_off, sizeof(af_off));", save)
         self.assertNotIn("g_adapt_audio_fix_off = 0", save)   # not reset after 600 flips
         parse = extract_function(MAIN, "static int parse_ini_file_ex(")
@@ -375,7 +375,7 @@ static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
-static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
+static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static volatile int g_detected_60fps, g_gv_cal_winner = -1;
 static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;

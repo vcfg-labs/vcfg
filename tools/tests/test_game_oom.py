@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -111,8 +112,11 @@ class TestGameOom(unittest.TestCase):
         src = self.src
         self.assertIn("#define OOM_ADAPT_WINDOW_US 30000000ull", src)
         helper = func_body(src, "static inline void game_oom_stamp(uint64_t len)\n{")
-        self.assertIn("if (len >= GAME_OOM_MIN_LEN) g_oom_big_us = g_game_oom_us;", helper)
-        self.assertIn("#define OOM_ADAPT_MIN_FAILS 8u", src)
+        big = helper[helper.index("if (len >= GAME_OOM_MIN_LEN) {"):]
+        self.assertIn("g_oom_big_us = g_game_oom_us;", big)
+        self.assertIn("__atomic_add_fetch(&g_oom_big_fail, 1u", big)   # only refusals of 16 MB+ count
+        self.assertIn("#define OOM_ADAPT_MIN_BIG_FAILS 8u", src)
+        self.assertNotIn("OOM_ADAPT_MIN_FAILS", src)
         self.assertIn("int oom_win = big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US;", src)
         a = src.index("        if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10)")
         b = src.index('} else if (vcfg_in_family(g_title_id, "CUSA11456") &&')
@@ -120,31 +124,50 @@ class TestGameOom(unittest.TestCase):
         self.assertLess(a, b)                                       # first rule of the chain, flag-gated
         branch = src[a:b]
         cond = branch[:branch.index(") {\n")]
-        # beta19 field: SIGILL / SIGBUS too, and a crash long after the last big refusal once 8+ were refused
+        # beta19 field: SIGILL / SIGBUS too, and a crash long after the last big refusal once 8+ big ones were refused
+        # (size probes below 16 MB do not count)
         for c in ("g_oom_adapt_on", "(sig == 11 || sig == 4 || sig == 10)",
-                  "(oom_win || g_dbg_alloc_fail >= OOM_ADAPT_MIN_FAILS)",
+                  "(oom_win || g_oom_big_fail >= OOM_ADAPT_MIN_BIG_FAILS)",
                   '!vcfg_in_family(g_title_id, "CUSA11456")', '!VCFG_TITLE_IS(g_title_id, "CUSA06782")'):
             self.assertIn(c, cond)
         # shave_mode=0 alone is ignored by load_adapt_ini: the rollback needs shave2_failed = 1
         self.assertIn("shave2_failed = 1\\n%s%s", branch)
         self.assertIn("shave_mode = 0\\nreg_mode = 0", branch)
         self.assertIn("int second = g_adapt_oom_adapt > 0;", branch)
-        self.assertIn('(ec >= 2) ? "framegen = 0\\n" : ""', branch)
+        # the 2nd one: FG off under its own key (oom_fg_off_expire clears it), not early_crashes
+        self.assertIn("g_adapt_oom_fg_off = 1;", branch)
+        self.assertIn('"oom_fg_off = 1\\noom_safe_prev = %d\\n"', branch)
+        self.assertIn("int fg_off = ec >= 2 || g_adapt_oom_fg_off;", branch)
+        self.assertNotIn("g_adapt_early_crashes = ec;", branch)
         self.assertIn("adapt_written = 1;", branch)
         self.assertIn('"  SELF-ADAPT: oom_adapt: %s %s (last refusal len=0x%zx', branch)
         self.assertIn('"%llu ms after a refused AllocDM of 16 MB+"', branch)
-        self.assertIn('"after %u refused AllocDM"', branch)
+        self.assertIn('"after %u refused AllocDM of 16 MB+"', branch)
 
-    def test_oom_adapt_opt_in(self) -> None:
-        # opt-in like the other memory experiments: one crash after 8 refused AllocDM (size probes count) writes
-        # shave_mode=0 for good and a second one framegen=0, with no automatic way back
+    def test_oom_adapt_default_on(self) -> None:
+        # default on again now that the FG-off verdict expires (oom_fg_off_expire): no file or any text = on, a first
+        # line starting with "0" = off; exactly one boot line either way
         main = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
-        self.assertIn('int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", 0);', main)   # no file: off
+        self.assertIn('int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", 1);', main)   # no file: on
         self.assertIn("__atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);", main)
-        self.assertNotIn('boot_flag_read(LOG_DIR "/oom_adapt", -1)', main)
-        on = main[main.index('STAGE("oom_adapt: ON ('):]
-        on = on[:on.index(";")]
-        self.assertNotIn("SIGSEGV", on)   # the L2 "no crash" rule matches SIGSEGV in every classic boot log
+        self.assertEqual(main.count('STAGE("oom_adapt: %s", oom_ad ? "ON (default)" : "OFF");'), 1)
+        self.assertEqual(len(re.findall(r'STAGE\("oom_adapt: (?:ON|OFF)', main)), 0)
+        # valve_flex stays opt-in
+        self.assertIn('g_valve_flex_on = boot_flag_on(LOG_DIR "/valve_flex");', main)
+
+    def test_oom_adapt_fg_off_expiry(self) -> None:
+        main = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+        flip = func_body(main, "static void oom_adapt_flip(uint32_t n)\n{")
+        self.assertIn("if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();", flip)   # the healthy-session mark
+        # both flip counters, so an FG-off start (no save_adapt_ini) clears it too
+        self.assertIn("g_flips++;\n    oom_adapt_flip(g_flips);", main)
+        self.assertIn("uint32_t vf = ++g_vo_submit_flips;\n    oom_adapt_flip(vf);", main)
+        exp = func_body(main, "static void oom_fg_off_expire(void)\n{")
+        for k in ('"oom_fg_off"', '"oom_safe_prev"', '"framegen"', "safe_state_write(prev);", "sceKernelUnlink(sp);"):
+            self.assertIn(k, exp)
+        # the test flag: forces OOM_ADAPT_MIN_BIG_FAILS big refusals and a write fault
+        self.assertIn('g_oom_adapt_test = boot_flag_on(LOG_DIR "/oom_adapt_test");', main)
+        self.assertIn("__atomic_store_n(&g_oom_big_fail, OOM_ADAPT_MIN_BIG_FAILS, __ATOMIC_RELEASE);", flip)
 
     def test_self_bounds_vquery_fallback(self) -> None:
         # field logs: the module list at plugin load holds only eboot.bin / libSceFios2 / libc, never our PRX
