@@ -432,9 +432,26 @@ static int lgq_trylock(void)
 }
 static void lgq_unlock(void) { __atomic_store_n(&g_lgq_lock, 0u, __ATOMIC_RELEASE); }
 
+// PLLOG: plugin_load runs before libc's stdio is usable (boot_stage.h: stdio there faults in libSceLibcInternal), and
+// lg_write opens the debug log with fopen. While plugin_load runs (g_pl_in, set by PL_SCOPE), a line from lg() / lgd()
+// on any path goes to the kernel log and boot-<TITLE>.txt with raw kernel calls instead, so a helper that logs (e.g.
+// forcefg_sync_ex with a saved Force FG) cannot fault the game start.
+static volatile int g_pl_in = 0;
+static void boot_stage(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void pl_scope_end(int *on) { if (*on) __atomic_store_n(&g_pl_in, 0, __ATOMIC_RELEASE); }
+#define PL_SCOPE() int pl_scope __attribute__((cleanup(pl_scope_end))) = (__atomic_store_n(&g_pl_in, 1, __ATOMIC_RELEASE), 1)
+static void lg_put_boot(char *buf)
+{
+    if (buf[0] == CC_QUIET_MARK) return;   // a periodic diagnostic line: nothing to keep from the start
+    size_t n = strlen(buf);
+    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+    klog("[bb_probe] %s\n", buf);
+    boot_stage("%s", buf);
+}
 // buf is a 384-byte line buffer (the size of a queue slot), so the whole slot is copied.
 static void lg_put(char *buf)
 {
+    if (__atomic_load_n(&g_pl_in, __ATOMIC_ACQUIRE)) { lg_put_boot(buf); return; }
     if (g_lg_async && !lg_sync_window()) {
         if (lgq_trylock()) {
             if (g_lgq_w - g_lgq_r < LGQ_N) { memcpy(g_lgq[g_lgq_w % LGQ_N], buf, sizeof(g_lgq[0])); g_lgq_w++; } else g_lgq_drop++;
@@ -943,6 +960,12 @@ static int __attribute__((unused)) forcefg_sync_core(forcefg_t *s, int want, int
     *route = proute >= 0 ? proute : s->route;
     return 2;
 }
+/* what one sync did, for its caller to log (forcefg_sync_do): r as forcefg_sync_core, took60 = the native 60 it overrode is taken */
+typedef struct { int r, lock, route, plk, prt, gov_end, took60; } forcefg_ev_t;
+#define FORCEFG_ON_FMT   "FORCEFG: on: fps_lock %d (player %d), auto route 0 (player %d)"
+#define FORCEFG_OFF_FMT  "FORCEFG: off (force_fg=%d framegen=%d fg_off=%d mbuf=%d inert='%s' gov_off=%u gov_end=%d): fps_lock %d, auto route %d"
+#define FORCEFG_60_FMT   "FORCEFG: the native 60 it overrode is taken now -> FrameGen auto-disabled (60 Hz output limit)"
+#define FORCEFG_OFF_ARGS(e) g_cfg.force_fg, g_cfg.framegen, g_fg_off, g_mbuf_state, g_inert_reason, cv_gov_off_all, (e).gov_end, (e).lock, (e).route
 /* end forcefg core */
 static volatile uint32_t g_forcefg_seen = 0;   /* FORCEFG: one bit per native-60 decision force_fg overrode this boot */
 static void __attribute__((unused)) forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n)
@@ -1102,6 +1125,7 @@ static int g_valve_work_yielded = 0;
 // release_early_work clears 1 once the block is gone; hibernate_flex_work sets 2 before its release (1 again if the
 // block stays).
 static int g_valve_flex_work = 0;
+static int g_valve_flex_on __attribute__((unused)) = 0;   // VALVEFLEX: LOG_DIR/valve_flex, read once in plugin_load; 0 = the path above never starts
 static void release_early_work(void)
 {
     if (canvas_release_blocked()) return;
@@ -2277,22 +2301,23 @@ static int fg_forced(void)
    back when it ends; a native-60 decision it overrode is taken then (as the frame-120 auto-detect or fg60 would have).
    plock / proute: see forcefg_sync_core. wait 0 (tick): when another thread holds g_ff_spin, nothing now (the next
    0.5 s window syncs), so the tick never blocks; the other callers spin over the few lines below (no I/O, no log). */
-static void forcefg_sync_ex(int plock, int proute, int wait)
+// The sync itself, without a log line: plugin_load calls it too, and lg() ends in stdio, which faults there
+// (boot_stage.h; the binary audit of test_beta3_early_boot.py walks the call graph from plugin_load). The callers log
+// what it returns: forcefg_sync_ex with lg(), forcefg_sync_boot with STAGE.
+static forcefg_ev_t forcefg_sync_do(int plock, int proute, int wait)
 {
+    forcefg_ev_t e = { 0, 0, 0, 0, 0, 0, 0 };
     while (__atomic_test_and_set(&g_ff_spin, __ATOMIC_ACQUIRE))
-        if (!wait) return;
+        if (!wait) return e;
     if (!g_cfg.force_fg) __atomic_store_n(&g_ff.gov_end, 0, __ATOMIC_RELEASE);
     else if (cv_gov_off_all) __atomic_store_n(&g_ff.gov_end, 1, __ATOMIC_RELEASE);
-    int r = forcefg_sync_core(&g_ff, fg_forced(), plock, proute, &g_cfg.fps_lock, &g_auto_route);
-    int lock = g_cfg.fps_lock, route = g_auto_route, plk = g_ff.lock, prt = g_ff.route, gov_end = g_ff.gov_end;
+    e.r = forcefg_sync_core(&g_ff, fg_forced(), plock, proute, &g_cfg.fps_lock, &g_auto_route);
+    e.lock = g_cfg.fps_lock; e.route = g_auto_route; e.plk = g_ff.lock; e.prt = g_ff.route; e.gov_end = g_ff.gov_end;
     __atomic_clear(&g_ff_spin, __ATOMIC_RELEASE);
-    if (r == 1) lg("FORCEFG: on: fps_lock %d (player %d), auto route 0 (player %d)\n", lock, plk, prt);
-    if (r != 2) return;
+    if (e.r != 2) return e;
     // the menu copy already holds the player's lock (forcefg_player_lock at menu open and after each apply), never the
     // forced 30: a block that ends the force with the menu open leaves it alone (no write racing a Lock row press)
     uint32_t seen = __atomic_exchange_n(&g_forcefg_seen, 0u, __ATOMIC_ACQ_REL);
-    lg("FORCEFG: off (force_fg=%d framegen=%d fg_off=%d mbuf=%d inert='%s' gov_off=%u gov_end=%d): fps_lock %d, auto route %d\n",
-       g_cfg.force_fg, g_cfg.framegen, g_fg_off, g_mbuf_state, g_inert_reason, cv_gov_off_all, gov_end, lock, route);
     if (seen && !g_detected_60fps) {
         g_detected_60fps = 1;
         if (!g_inert_reason[0]) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
@@ -2301,8 +2326,26 @@ static void forcefg_sync_ex(int plock, int proute, int wait)
             g_late60_30_wins = 0;
             __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);
         }
-        lg("FORCEFG: the native 60 it overrode is taken now -> FrameGen auto-disabled (60 Hz output limit)\n");
+        e.took60 = 1;
     }
+    return e;
+}
+static void forcefg_sync_ex(int plock, int proute, int wait)
+{
+    forcefg_ev_t e = forcefg_sync_do(plock, proute, wait);
+    if (e.r == 1) lg(FORCEFG_ON_FMT "\n", e.lock, e.plk, e.prt);
+    if (e.r != 2) return;
+    lg(FORCEFG_OFF_FMT "\n", FORCEFG_OFF_ARGS(e));
+    if (e.took60) lg(FORCEFG_60_FMT "\n");
+}
+/* plugin_load only: the same sync, its lines through STAGE (boot-<TITLE>.txt, raw kernel calls) */
+static void forcefg_sync_boot(int plock, int proute)
+{
+    forcefg_ev_t e = forcefg_sync_do(plock, proute, 1);
+    if (e.r == 1) STAGE(FORCEFG_ON_FMT, e.lock, e.plk, e.prt);
+    if (e.r != 2) return;
+    STAGE(FORCEFG_OFF_FMT, FORCEFG_OFF_ARGS(e));
+    if (e.took60) STAGE(FORCEFG_60_FMT);
 }
 /* FORCEFG: tick: a block that appeared or cleared since the last window */
 static void forcefg_sync(void)
@@ -3437,7 +3480,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.fg_path       = c.fg_path;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_fg_off           = !c.framegen;
-    forcefg_sync_ex(c.fps_lock, -1, 1);
+    forcefg_sync_boot(c.fps_lock, -1);
 }
 
 // CUSA11456 family: after RegisterBuffers the game takes 0x46000000 + 0x7400000 and then 0x4000000 (after giving back
@@ -4110,15 +4153,15 @@ __attribute__((unused)) static void scan_tail_note(void)
     g_scan_tail = fd >= 0;
     if (fd >= 0) {
         sceKernelClose(fd);
-        lg("scan_tail: on (" LOG_DIR "/scan_tail): canvas pool groups in the scanout tail slack (code 0x%x, depth 0x%x)\n",
+        STAGE("scan_tail: on (" LOG_DIR "/scan_tail): canvas pool groups in the scanout tail slack (code 0x%x, depth 0x%x)",
            CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, CV_POOL_BYTES - CV_DEPTH_A_OFFSET);
     }
     fd = sceKernelOpen(LOG_DIR "/cv_fence0", 0, 0);
     g_cv_fence0 = fd >= 0;
     if (fd >= 0) {
         sceKernelClose(fd);
-        lg("cv_fence0: on (" LOG_DIR "/cv_fence0): WaitFlipDone(mid) also before the first canvas pass (H1 b probe, saves "
-           "0 bytes)\n");
+        STAGE("cv_fence0: on (" LOG_DIR "/cv_fence0): WaitFlipDone(mid) also before the first canvas pass (H1 b probe, saves "
+           "0 bytes)");
     }
 }
 #endif
@@ -4533,9 +4576,9 @@ static void np_slim_note(void)
     if (fd < 0) return;
     sceKernelClose(fd);
     cv_ctl_flex_fn = np_slim_ctl_flex;
-    lg("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000), control + base 0x%x in FlexibleMemory "
+    STAGE("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000), control + base 0x%x in FlexibleMemory "
        "first, np720 scanout on the 64 KB grid; netpool rung needs in game DirectMemory: 1080p linear 0x%zx (was 0x%zx), "
-       "Neo tiled 0x%zx (was 0x%zx), np720 0x%zx (was 0x%zx)\n", NP_SLIM_MARGIN, CV_CTL_BYTES + GPU_SZ_BASE,
+       "Neo tiled 0x%zx (was 0x%zx), np720 0x%zx (was 0x%zx)", NP_SLIM_MARGIN, CV_CTL_BYTES + GPU_SZ_BASE,
        avail_need_of(0x800000u, 0, 1), avail_need_of(0x800000u, 0, 0), avail_need_of(0xA00000u, 0, 1),
        avail_need_of(0xA00000u, 0, 0), avail_need_of(CV_720_SURFACE, 0, 1), avail_need_of(CV_720_SURFACE, 0, 0));
 }
@@ -5623,7 +5666,7 @@ static void safe_try_activate(uint32_t handle)
 #endif
         dm_avail(0x10000) < WORK_SZ_8 &&
         safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u &&
-        !(valve_work_flex = !g_canvas_mode && g_valve_work_yielded && safe_flex_av >= flex_need)) {
+        !(valve_work_flex = g_valve_flex_on && !g_canvas_mode && g_valve_work_yielded && safe_flex_av >= flex_need)) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "NO WORK MEM");
             ladder_memo_classic_step4("NO WORK MEM");
@@ -12011,6 +12054,7 @@ static int ini_overrides_with_new_engine(const char *tid)
 s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, const char *argv[])
 {
     (void)argc; (void)argv;
+    PL_SCOPE();   // PLLOG: lg() from here to every return goes to boot-<TITLE>.txt, never through stdio
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     boot_ver();
     init_title_id();
@@ -12237,7 +12281,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
         g_fgp_want = fg_want;
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
-        forcefg_sync_ex(-1, g_auto_route, 1);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
+        forcefg_sync_boot(-1, g_auto_route);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
         g_fgp = fp;
         g_fgp_why = fgp_why;
         // crashfix stopgap (debug_hooks.h cv_denied_title): AUTO never takes the canvas for a title on that list
@@ -12418,16 +12462,23 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
                   "canvas GPU time is over 25%% of the game period");
         }
-        // OOMADAPT (debug_hooks.h crash handler): on by default (no file = -1), the file holding "0" = off. The ON line
-        // names no signal: the L2 "no crash" rule matches the text SIGSEGV in boot-<title>.txt
-        int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", -1);
+        // OOMADAPT (debug_hooks.h crash handler): opt-in, as the other memory experiments: present = on, "0" / no file
+        // = off. One crash after 8 refused AllocDM (size probes count) writes shave_mode=0 for good and a second one
+        // framegen=0 with no way back but the app's AUTO reset: not a default until that verdict can expire. The ON
+        // line names no signal: the L2 "no crash" rule matches the text SIGSEGV in boot-<title>.txt
+        int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", 0);
         __atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);
         if (oom_ad)
-            STAGE("oom_adapt: ON (%s): a segfault, illegal instruction or bus error within 30 s of a refused AllocDM of "
-                  "16 MB+, or after 8 refused AllocDM, writes shave_mode=0 for the next start, a second one framegen=0",
-                  oom_ad < 0 ? "default" : LOG_DIR "/oom_adapt");
-        else
-            STAGE("oom_adapt: OFF (" LOG_DIR "/oom_adapt holds 0)");
+            STAGE("oom_adapt: ON (" LOG_DIR "/oom_adapt): a segfault, illegal instruction or bus error within 30 s of "
+                  "a refused AllocDM of 16 MB+, or after 8 refused AllocDM, writes shave_mode=0 for the next start, a "
+                  "second one framegen=0");
+        // VALVEFLEX (safe_try_activate): the work block from FlexibleMemory without the 8 MB headroom after the memory
+        // valve, opt-in: present = on. It leaves the game 0x48000..0x70000 of FlexibleMemory, and only the AllocDM shave
+        // hook gives it back (the game's own MapFlexibleMemory is not hooked). Off: "NO WORK MEM" as before.
+        g_valve_flex_on = boot_flag_on(LOG_DIR "/valve_flex");
+        if (g_valve_flex_on)
+            STAGE("valve_flex: ON (" LOG_DIR "/valve_flex): after the memory valve the work block may come from "
+                  "FlexibleMemory without the 8 MB headroom");
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
             // C236T2 (c236tier.h): the 2.36 tier inside the canvas is ON by default on a base PS4 (frames without trusted

@@ -1239,7 +1239,12 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         //  unmap there cannot tell the two retries apart: that row is not simulated)
         {1, 1, 0x110000u, 0x200000u, 0, 0, 0x200000u, "CANVAS POOL"},   // canvas mode, flag set: no flex work block
     };
+    // VALVEFLEX: the path is opt-in (LOG_DIR/valve_flex). vf 0 = no file: every row refuses as before the valve path
+    // existed and no FlexibleMemory is taken; vf 1 = the rows as written.
+    for (int vf = 0; vf < 2; vf++)
     for (unsigned ci = 0; ci < sizeof(c9b) / sizeof(c9b[0]); ci++) {
+        g_valve_flex_on = vf;
+        int row_on = c9b[ci].on && vf;
         sim_reset(0x40000000u);
         reset_shave_state();
         g_cfg.shave_mode = 2;
@@ -1278,8 +1283,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         safe_try_activate(1u);
         g_canvas_mode = 0;
         g_sim_force_misaligned_flex = 0;
-        if (!c9b[ci].on) {
-            ASSERT(g_safe_active == 0 && strcmp(g_last_safe_refuse, c9b[ci].refuse) == 0 && g_pre_work == NULL);
+        if (!row_on) {
+            ASSERT(g_safe_active == 0 && g_pre_work == NULL);
+            ASSERT(strcmp(g_last_safe_refuse, c9b[ci].on ? "NO WORK MEM" : c9b[ci].refuse) == 0);
             ASSERT(g_valve_flex_work == 0);
         } else {
             ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_last_safe_refuse[0] == 0);
@@ -1287,8 +1293,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             ASSERT(g_valve_flex_work == 1);
             ASSERT((g_pre_gpu_phys < 0) == (c9b[ci].dm_free < GPU_SZ_BASE));
         }
-        ASSERT(g_sim_flex_avail == c9b[ci].flex_left);
+        ASSERT(g_sim_flex_avail == (row_on || !c9b[ci].on ? c9b[ci].flex_left : c9b[ci].flex));
     }
+    g_valve_flex_on = 1;   // 9b2 below starts from the CUSA17722 shape with the flag file present
 
     // 9b2. After 9b (CUSA17722 shape), a later game arena whose FlexibleMemory tail does not fit in the 0x70000 left.
     //      sc 0: shave_game_alloc gives the flex work block back (FG paused, hibernating) and the tail fits. Recovery

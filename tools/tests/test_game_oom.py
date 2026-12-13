@@ -135,13 +135,14 @@ class TestGameOom(unittest.TestCase):
         self.assertIn('"%llu ms after a refused AllocDM of 16 MB+"', branch)
         self.assertIn('"after %u refused AllocDM"', branch)
 
-    def test_oom_adapt_default_on(self) -> None:
+    def test_oom_adapt_opt_in(self) -> None:
+        # opt-in like the other memory experiments: one crash after 8 refused AllocDM (size probes count) writes
+        # shave_mode=0 for good and a second one framegen=0, with no automatic way back
         main = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
-        self.assertIn('int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", -1);', main)   # no file: on
+        self.assertIn('int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", 0);', main)   # no file: off
         self.assertIn("__atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);", main)
-        self.assertIn('STAGE("oom_adapt: OFF (" LOG_DIR "/oom_adapt holds 0)");', main)
-        self.assertIn('oom_ad < 0 ? "default" : LOG_DIR "/oom_adapt"', main)
-        on = main[main.index('STAGE("oom_adapt: ON (%s)'):]
+        self.assertNotIn('boot_flag_read(LOG_DIR "/oom_adapt", -1)', main)
+        on = main[main.index('STAGE("oom_adapt: ON ('):]
         on = on[:on.index(";")]
         self.assertNotIn("SIGSEGV", on)   # the L2 "no crash" rule matches SIGSEGV in every classic boot log
 

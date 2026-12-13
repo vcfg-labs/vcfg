@@ -46,7 +46,7 @@ class TestNpSlim(unittest.TestCase):
         fn = between(self.main, "static void np_slim_note(void)\n{", "\n}\n")
         self.assertIn('sceKernelOpen(LOG_DIR "/np_slim", 0, 0)', fn)
         self.assertIn("g_np_slim = fd >= 0;", fn)
-        self.assertIn('lg("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000)', fn)
+        self.assertIn('STAGE("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000)', fn)
         self.assertEqual(len(re.findall(r"^\s+g_np_slim = ", self.main, re.M)), 1, "set once, in np_slim_note")
         i = self.main.index("    np_slim_note();")
         self.assertLess(i, self.main.index("g_avail_need_fn = avail_need_bytes;", i))

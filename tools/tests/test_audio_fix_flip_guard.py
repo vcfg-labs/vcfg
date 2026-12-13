@@ -293,6 +293,7 @@ static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); }
 static int parse_ini_file(const char *p, fg_config_t *c, uint32_t *h) { (void)p; (void)h; c->audio_fix = g_ini_af; c->audio_fix_ini = g_ini_user; return 1; }
 static void apply_adapt_ini(fg_config_t *c, void *x) { (void)c; (void)x; }
 static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
+static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }
 static void gv_set_letters(uint32_t l) { (void)l; }
 static void lg(const char *f, ...) { (void)f; }
 static void opt_log_effective(const char *why) { (void)why; }
@@ -401,6 +402,7 @@ static uint32_t fnv1a_bytes(uint32_t h, const void *data, size_t n)
     return h;
 }
 static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
+static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }
 static void gv_set_letters(uint32_t l) { (void)l; }
 static void lg(const char *f, ...) { (void)f; }
 static void opt_log_effective(const char *why) { (void)why; }

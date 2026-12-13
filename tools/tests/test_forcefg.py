@@ -365,8 +365,12 @@ def compile_run(text: str) -> str:
 def static_checks() -> None:
     tick = function("tick")
     check(MAIN_C.count("g_detected_60fps = 1;") == 6, "static: 6 native-60 sites (a new one needs its force_fg decision)")
-    check(MAIN_C.count("forcefg_sync_core(") == 2 and "&g_cfg.fps_lock, &g_auto_route);" in function("forcefg_sync_ex"),
-          "static: forcefg_sync_core only from forcefg_sync_ex (under g_ff_spin)")
+    check(MAIN_C.count("forcefg_sync_core(") == 2 and "&g_cfg.fps_lock, &g_auto_route);" in function("forcefg_sync_do"),
+          "static: forcefg_sync_core only from forcefg_sync_do (under g_ff_spin)")
+    # plugin_load must not reach lg() (stdio faults there): the sync itself logs nothing, the boot caller uses STAGE
+    check("lg(" not in function("forcefg_sync_do") and "lg(" not in function("forcefg_sync_boot") and
+          "STAGE(FORCEFG_ON_FMT" in function("forcefg_sync_boot") and "lg(FORCEFG_ON_FMT" in function("forcefg_sync_ex"),
+          "static: forcefg_sync_do logs nothing; forcefg_sync_boot logs through STAGE, forcefg_sync_ex through lg")
     check(len(re.findall(r"\bg_ff\.(?:on|lock|route|applied|gov_end)\s*=[^=]", MAIN_C)) == 0, "static: g_ff written only by the core / atomics")
     check('if (fg_forced()) forcefg_note(1u, "frame-120 auto-detect", rfps, n);\n            else {\n                g_detected_60fps = 1;' in tick,
           "static: frame-120 auto-detect gated")
@@ -376,7 +380,7 @@ def static_checks() -> None:
           "static: fg60's shadow runs every window (reset when not forced), START smoothed, KEEP raw")
     check(tick.index("forcefg_fg60_seen(forced ? base : 0,") < tick.index("setup = forcefg_fg60_setup(setup, forced);"),
           "static: the shadow sees the set-up before forcefg_fg60_setup clears it")
-    check("g_menu_edit" not in function("forcefg_sync_ex"), "static: the tick does not write the menu copy (round 3 L2)")
+    check("g_menu_edit" not in function("forcefg_sync_ex") and "g_menu_edit" not in function("forcefg_sync_do"), "static: the tick does not write the menu copy (round 3 L2)")
     seen = function("forcefg_fg60_seen")
     check("fg60_step(&g_ff_f60," in seen and "FG60_LEAVE" in seen and "FG60_START_X10" not in seen,
           "static: forcefg_fg60_seen is fg60_step's LEAVE, not one window over START")
@@ -395,11 +399,11 @@ def static_checks() -> None:
           "static: cfg_apply_live syncs the force after the safety lines (the apply() of the host program)")
     check("force_fg=%d\\n" in live and "c->shallow_queue, c->force_fg);" in live, "static: config log line has force_fg")
     early = function("load_early_adapt_cfg")
-    check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync_ex(c.fps_lock, -1, 1);\n}"),
+    check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync_boot(c.fps_lock, -1);\n}"),
           "static: early copy syncs the force")
     check("c->force_fg       = 0;" in function("cfg_defaults"), "static: cfg_defaults")
     pl = MAIN_C[MAIN_C.index("g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;"):][:300]
-    check("forcefg_sync_ex(-1, g_auto_route, 1);" in pl,
+    check("forcefg_sync_boot(-1, g_auto_route);" in pl,
           "static: plugin_load keeps the player's route under the force")
     w = tick.index("forcefg_sync();")
     check(0 <= w < tick.index('forcefg_note(1u, "frame-120 auto-detect"'), "static: tick syncs the force before the frame-120 decision")
@@ -463,7 +467,7 @@ def main() -> None:
             .replace("@FORCEFG@", between("/* forcefg core", "/* end forcefg core */"))
             .replace("@STUBS@", STUBS)
             .replace("@F60DECL@", next(ln for ln in MAIN_C.splitlines() if ln.startswith("static fg60_t g_ff_f60;")))
-            .replace("@FFRT@", "\n".join(function(n) for n in ("fg_forced", "forcefg_note", "forcefg_sync_ex", "forcefg_sync", "forcefg_player_lock", "forcefg_fg60_seen",
+            .replace("@FFRT@", "\n".join(function(n) for n in ("fg_forced", "forcefg_note", "forcefg_sync_do", "forcefg_sync_ex", "forcefg_sync", "forcefg_player_lock", "forcefg_fg60_seen",
                                                     "menu_adjust_row")))
             .replace("@DETECT@", detect_block()).replace("@WANT@", want_fg()).replace("@PACE@", pace_cond())
             .replace("@SAVELOCK@", save_lock()))
