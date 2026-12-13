@@ -51,7 +51,7 @@ static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (
 #define GAME_OOM_CRASH_WINDOW_US 50000ull       // crash within 50 ms of the refusal
 #define GAME_OOM_MIN_LEN         0x1000000u     // refused chunk of 16 MB or more
 #define GAME_OOM_KEEP2_WINDOW_US 10000000ull    // SELF-ADAPT keep-2: crash within 10 s of the refusal
-// OOMADAPT (on by default; flag LOG_DIR/oom_adapt holding "0" turns it off, read once in plugin_load): Unity-style
+// OOMADAPT (opt-in: flag LOG_DIR/oom_adapt present and not "0", read once in plugin_load): Unity-style
 // self-adapt for a game that runs out of DirectMemory. A SIGSEGV, SIGILL or SIGBUS within OOM_ADAPT_WINDOW_US of a
 // refused AllocDM of GAME_OOM_MIN_LEN or more, or after OOM_ADAPT_MIN_FAILS refused AllocDM this boot (g_dbg_alloc_fail,
 // beta19 field: CUSA01967 / CUSA10211 / CUSA28561 crash minutes after the last big refusal), writes the adapt ini so the

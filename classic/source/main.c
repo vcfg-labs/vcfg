@@ -961,11 +961,11 @@ static int __attribute__((unused)) forcefg_sync_core(forcefg_t *s, int want, int
     return 2;
 }
 /* what one sync did, for its caller to log (forcefg_sync_do): r as forcefg_sync_core, took60 = the native 60 it overrode is taken */
-typedef struct { int r, lock, route, plk, prt, gov_end, took60; } forcefg_ev_t;
+typedef struct { int r, lock, route, plk, prt, gov_end, took60; char inert[40]; } forcefg_ev_t;
 #define FORCEFG_ON_FMT   "FORCEFG: on: fps_lock %d (player %d), auto route 0 (player %d)"
 #define FORCEFG_OFF_FMT  "FORCEFG: off (force_fg=%d framegen=%d fg_off=%d mbuf=%d inert='%s' gov_off=%u gov_end=%d): fps_lock %d, auto route %d"
 #define FORCEFG_60_FMT   "FORCEFG: the native 60 it overrode is taken now -> FrameGen auto-disabled (60 Hz output limit)"
-#define FORCEFG_OFF_ARGS(e) g_cfg.force_fg, g_cfg.framegen, g_fg_off, g_mbuf_state, g_inert_reason, cv_gov_off_all, (e).gov_end, (e).lock, (e).route
+#define FORCEFG_OFF_ARGS(e) g_cfg.force_fg, g_cfg.framegen, g_fg_off, g_mbuf_state, (e).inert, cv_gov_off_all, (e).gov_end, (e).lock, (e).route /* (e).inert: the reason before took60 set its own */
 /* end forcefg core */
 static volatile uint32_t g_forcefg_seen = 0;   /* FORCEFG: one bit per native-60 decision force_fg overrode this boot */
 static void __attribute__((unused)) forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n)
@@ -2283,7 +2283,7 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 #include "canvas_live.h"
 #undef g_is_neo
 /* FORCEFG: the force applied (forcefg core); fg_forced: force_fg with FG on and no safety block. g_ff is changed only
-   under g_ff_spin (forcefg_sync_ex): tick (monitor thread), the pad menu thread (cfg_apply_live) and plugin_load. */
+   under g_ff_spin (forcefg_sync_do): tick (monitor thread), the pad menu thread (cfg_apply_live) and plugin_load. */
 static forcefg_t g_ff;
 static char g_ff_spin;
 /* The governor's OFF verdict (cv_gov_off_all) is cleared by canvas_live.h when the game's own rate class changes
@@ -2306,7 +2306,7 @@ static int fg_forced(void)
 // what it returns: forcefg_sync_ex with lg(), forcefg_sync_boot with STAGE.
 static forcefg_ev_t forcefg_sync_do(int plock, int proute, int wait)
 {
-    forcefg_ev_t e = { 0, 0, 0, 0, 0, 0, 0 };
+    forcefg_ev_t e = { 0, 0, 0, 0, 0, 0, 0, {0} };
     while (__atomic_test_and_set(&g_ff_spin, __ATOMIC_ACQUIRE))
         if (!wait) return e;
     if (!g_cfg.force_fg) __atomic_store_n(&g_ff.gov_end, 0, __ATOMIC_RELEASE);
@@ -2315,6 +2315,7 @@ static forcefg_ev_t forcefg_sync_do(int plock, int proute, int wait)
     e.lock = g_cfg.fps_lock; e.route = g_auto_route; e.plk = g_ff.lock; e.prt = g_ff.route; e.gov_end = g_ff.gov_end;
     __atomic_clear(&g_ff_spin, __ATOMIC_RELEASE);
     if (e.r != 2) return e;
+    snprintf(e.inert, sizeof(e.inert), "%s", g_inert_reason);   // the OFF line prints it as it was before the note below
     // the menu copy already holds the player's lock (forcefg_player_lock at menu open and after each apply), never the
     // forced 30: a block that ends the force with the menu open leaves it alone (no write racing a Lock row press)
     uint32_t seen = __atomic_exchange_n(&g_forcefg_seen, 0u, __ATOMIC_ACQ_REL);
@@ -3601,8 +3602,7 @@ static int boot_flag_on(const char *path) { return boot_flag_read(path, 0); }
 // FLAGLINE: one boot line for each of the nine flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
 // classic_lean, gov_depth, oom_adapt, scan_tail) that is present in LOG_DIR; other flag files get no line. Written once
 // in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
-// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt;
-// oom_adapt is on without its file).
+// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt).
 static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
                                            "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
 // "FLAG <name>=<value> read": value = the file's first line without the blanks around it (at most 15 characters, a
