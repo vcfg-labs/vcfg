@@ -86,7 +86,8 @@ class TestGameOom(unittest.TestCase):
         self.assertNotIn("g_game_oom_us = ", h)   # the hook stamps only through the helper
         # AllocDM hook: normal branch (a descending-size probe is no OOMADAPT refusal) and own_alloc branch
         self.assertEqual(h.count("game_oom_stamp(len, desc_probe);"), 1)
-        self.assertEqual(h.count("game_oom_stamp(len, 0);"), 1)
+        self.assertEqual(h.count("game_oom_stamp(len, oom_own_desc_probe(scePthreadGetthreadid(), s, e, len));"), 1)
+        self.assertNotIn("game_oom_stamp(len, 0);", h)
         self.assertIn("desc_probe = is_desc_probe;", h)
         self.assertEqual(h[h.index("void *caller = __builtin_return_address(0);   // once"):].count("__builtin_return_address(0)"), 1)
         p = h.index('api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p"')
@@ -104,7 +105,7 @@ class TestGameOom(unittest.TestCase):
         br = h[i:]
         self.assertIn("__atomic_add_fetch(&g_dbg_alloc_fail, 1u", br)
         self.assertIn("(game, own_alloc=%d)", br)
-        self.assertIn("game_oom_stamp(len, 0);", br)
+        self.assertIn("game_oom_stamp(len, oom_own_desc_probe(scePthreadGetthreadid(), s, e, len));", br)
         inst = func_body(self.src, "static void debug_hooks_install(void)\n{")
         self.assertIn("g_self_mod_s = g_crash_mods[i].base0;", inst)
         self.assertLess(inst.index("crash_load_modules();"), inst.index("g_self_mod_s = "))
@@ -115,7 +116,8 @@ class TestGameOom(unittest.TestCase):
         src = self.src
         self.assertIn("#define OOM_ADAPT_WINDOW_US 30000000ull", src)
         helper = func_body(src, "static inline void game_oom_stamp(uint64_t len, int desc_probe)\n{")
-        big = helper[helper.index("if (len >= GAME_OOM_MIN_LEN && !desc_probe) {"):]   # probes do not count
+        # probes and passive starts (safe state 2) do not count
+        big = helper[helper.index("if (len >= GAME_OOM_MIN_LEN && !desc_probe && !g_safe_never) {"):]
         self.assertIn("g_oom_big_us = g_game_oom_us;", big)
         self.assertIn("__atomic_add_fetch(&g_oom_big_fail, 1u", big)   # only refusals of 16 MB+ count
         self.assertIn("#define OOM_ADAPT_MIN_BIG_FAILS 8u", src)

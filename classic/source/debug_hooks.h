@@ -74,13 +74,16 @@ static uintptr_t g_self_mod_s = 0, g_self_mod_e = 0;
 static uintptr_t g_self_data_s = 0, g_self_data_e = 0;   // the plugin's own data/bss (probe_guard only)
 // GAME OOM stamp for the crash handler (same clock as its 'us'): the last 0x80020023 returned to the game.
 // desc_probe: a descending-size probe (smaller than the last refused request of the same thread and range), refused on
-// purpose by the shave path: stamped as above, but not an OOMADAPT refusal (neither g_oom_big_us nor g_oom_big_fail).
+// purpose by the shave path or seen in the own_alloc branch (oom_own_desc_probe): stamped as above, but not an OOMADAPT
+// refusal (neither g_oom_big_us nor g_oom_big_fail). Nor is any refusal on a passive start (safe state 2, g_safe_never:
+// also the FG-off start right after OOMADAPT step 2): the plugin did not touch the game's memory there, so its probe
+// ladder must not turn FG off again on a later unrelated crash.
 static inline void game_oom_stamp(uint64_t len, int desc_probe)
 {
     g_game_oom_len = len;
     g_game_oom_flips = g_flips > g_vo_submit_flips ? g_flips : g_vo_submit_flips;
     g_game_oom_us = sceKernelGetProcessTime();
-    if (len >= GAME_OOM_MIN_LEN && !desc_probe) {   // OOMADAPT
+    if (len >= GAME_OOM_MIN_LEN && !desc_probe && !g_safe_never) {   // OOMADAPT
         g_oom_big_us = g_game_oom_us;
         __atomic_add_fetch(&g_oom_big_fail, 1u, __ATOMIC_RELAXED);
     }
@@ -161,6 +164,24 @@ static inline int __attribute__((unused)) cv_denied_title(void)   // used by plu
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;
 static size_t g_shave_last_probe_len = 0;
 static int g_shave_last_probe_tid = -1;
+// OOMADAPT, own_alloc branch of the AllocDM hook (a game request refused while another thread holds g_own_alloc): the
+// shave path does not run there and does not update its record, so this branch keeps its own record of the last such
+// refusal. A request of the same thread and range smaller than either record is a descending-size probe (game_oom_stamp).
+// Cleared with the shave record when the game's request succeeds.
+static long g_oom_own_probe_s = -1, g_oom_own_probe_e = -1;
+static size_t g_oom_own_probe_len = 0;
+static int g_oom_own_probe_tid = -1;
+static inline int oom_own_desc_probe(int tid, long s, long e, size_t len)
+{
+    int desc = (tid == g_oom_own_probe_tid && s == g_oom_own_probe_s && e == g_oom_own_probe_e && g_oom_own_probe_len > len) ||
+               (tid == g_shave_last_probe_tid && s == g_shave_last_probe_s && e == g_shave_last_probe_e &&
+                g_shave_last_probe_len > len);
+    g_oom_own_probe_s = s;
+    g_oom_own_probe_e = e;
+    g_oom_own_probe_len = len;
+    g_oom_own_probe_tid = tid;
+    return desc;
+}
 
 // ---- Loading-Screen Memory Hibernation & GPU Drain state ----
 static volatile int g_mem_hibernating = 0;
@@ -1864,6 +1885,8 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     if (!g_own_alloc && r == 0) {
         g_shave_last_probe_len = 0;
         g_shave_last_probe_tid = -1;
+        g_oom_own_probe_len = 0;
+        g_oom_own_probe_tid = -1;
     }
     void *caller = __builtin_return_address(0);   // once: both branches below use it
     if (!g_own_alloc) {
@@ -1909,7 +1932,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x c=%p (game, own_alloc=%d)",
                       len, align, type, (unsigned)r, caller, g_own_alloc);
-        game_oom_stamp(len, 0);
+        game_oom_stamp(len, oom_own_desc_probe(scePthreadGetthreadid(), s, e, len));
         STAGE("game AllocateDirectMemory(len=0x%zx align=0x%zx type=%d range=0x%lx..0x%lx) = 0x%08x caller=%p "
               "(during a plugin request, own_alloc=%d)", len, align, type, s, e, (unsigned)r, caller, g_own_alloc);
     }

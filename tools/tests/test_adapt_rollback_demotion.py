@@ -115,6 +115,10 @@ static volatile uint32_t g_oom_big_fail = 0; /* refusals of 16 MB or more this b
 #define OOM_ADAPT_WINDOW_US 30000000ull
 #define OOM_ADAPT_MIN_BIG_FAILS 8u
 #define GAME_OOM_MIN_LEN 0x1000000u
+static int g_safe_never = 0;                 /* safe state 2 (passive): refusals do not count for OOMADAPT */
+static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;   /* shave path probe record (AllocDM hook) */
+static size_t g_shave_last_probe_len = 0;
+static int g_shave_last_probe_tid = -1;
 static int g_sig = 11;                       /* the crash signal sim_crash reports */
 static uint64_t g_now_us = 0;
 static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
@@ -356,6 +360,44 @@ int main(void) {
     sim_crash();
     ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n"));
     ASSERT(!strstr(vfs_adapt, "framegen"));
+    /* passive start (safe state 2, as the FG-off start right after step 2): an 8-rung probe ladder of 16 MB+ refused
+       to the game (the shave path does not run, desc_probe 0), then a SIGSEGV: no rollback */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_adapt_on = 1; g_sig = 11; g_oom_big_us = 0; g_oom_big_fail = 0; g_flips = 900; g_now_us = 95000000;
+    g_safe_never = 1;
+    for (int i = 0; i < 8; i++) game_oom_stamp(0x8000000u - (size_t)i * 0x800000u, 0);
+    g_safe_never = 0;
+    g_dbg_alloc_fail = 8; us = 100000000;   /* 5 s after the last rung: inside the 30 s window, if it counted */
+    ASSERT(g_oom_big_fail == 0 && g_oom_big_us == 0 && g_game_oom_len == 0x4800000u && g_game_oom_us == 95000000);
+    sim_crash();
+    ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && !strstr(vfs_adapt, "framegen"));
+    /* the same with the oom_adapt key loaded (a 2nd OOMADAPT crash would turn FG off): still no rollback */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\nshave_mode = 0\nreg_mode = 0\noom_adapt = 1\n");
+    boot(); g_oom_big_us = 0; g_oom_big_fail = 0; g_now_us = 95000000; g_safe_never = 1;
+    for (int i = 0; i < 8; i++) game_oom_stamp(0x8000000u - (size_t)i * 0x800000u, 0);
+    g_safe_never = 0; us = 400000000; sim_crash();
+    ASSERT(g_oom_big_fail == 0 && !strstr(vfs_adapt, "framegen") && !strstr(vfs_adapt, "oom_fg_off"));
+    /* own_alloc branch: the same 8-rung ladder refused while another thread holds g_own_alloc (oom_own_desc_probe), then
+       a SIGSEGV minutes later: only the first rung counts, no OOMADAPT rollback */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_big_us = 0; g_oom_big_fail = 0; g_flips = 900; g_now_us = 95000000;
+    g_oom_own_probe_tid = -1; g_oom_own_probe_len = 0; g_shave_last_probe_tid = -1; g_shave_last_probe_len = 0;
+    for (int i = 0; i < 8; i++) {
+        size_t l = 0x8000000u - (size_t)i * 0x800000u;
+        game_oom_stamp(l, oom_own_desc_probe(77, 0, 0x120000000L, l));
+    }
+    g_dbg_alloc_fail = 8; us = 400000000; g_flips = 20000;   /* minutes later, outside the first rung's 30 s window */
+    ASSERT(g_oom_big_fail == 1 && g_oom_big_us == 95000000 && g_game_oom_len == 0x4800000u);
+    sim_crash();   /* only the generic shave-2 rollback (not ENOMEM-class), no OOMADAPT */
+    ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "framegen") && strstr(vfs_adapt, "on boot/alloc crash"));
+    /* own_alloc branch: a rung below the shave path's last refused probe is a probe too; another thread or range is not */
+    g_oom_own_probe_tid = -1; g_shave_last_probe_tid = 5; g_shave_last_probe_s = 0; g_shave_last_probe_e = 0x120000000L;
+    g_shave_last_probe_len = 0x8000000u;
+    ASSERT(oom_own_desc_probe(5, 0, 0x120000000L, 0x4000000u) == 1);
+    ASSERT(oom_own_desc_probe(6, 0, 0x120000000L, 0x2000000u) == 0);
+    ASSERT(oom_own_desc_probe(6, 0, 0x100000000L, 0x1000000u) == 0);
+    ASSERT(oom_own_desc_probe(6, 0, 0x100000000L, 0x2000000u) == 0);   /* larger: a new request, not a probe */
+    g_oom_own_probe_tid = -1; g_oom_own_probe_len = 0; g_shave_last_probe_tid = -1; g_shave_last_probe_len = 0;
     /* step 2 expires: crash, crash, a clean start (720 flips, FG off), then FG is offered again */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n"); vfs_state[0] = 0;
     boot(); g_safe_st_boot = 1; g_oom_big_us = 10000000; g_oom_big_fail = 1; g_dbg_alloc_fail = 3; us = 25000000; g_flips = 3000;
@@ -438,6 +480,9 @@ def check_fix1_behaviour() -> int:
     assert cm, "crash SELF-ADAPT body not found"
     crash = cm.group(1)
     stamp = c_function(HOOKS_H, "game_oom_stamp")
+    oa = HOOKS_H.index("static long g_oom_own_probe_s = -1")
+    stamp += "\n" + HOOKS_H[oa:HOOKS_H.index("\n", HOOKS_H.index("static int g_oom_own_probe_tid = -1;"))] + "\n" + \
+        c_function(HOOKS_H, "oom_own_desc_probe")
     exp_a = MAIN_C.index("static void safe_path(char *buf, size_t n, const char *ext)")
     exp_b = MAIN_C.index("static void safe_refuse(const char *why)")
     expire = MAIN_C[exp_a:exp_b]
