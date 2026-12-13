@@ -1283,10 +1283,16 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         ASSERT(g_sim_flex_avail == c9b[ci].flex_left);
     }
 
-    // 9b2. After 9b (CUSA17722 shape), a later game arena whose FlexibleMemory tail does not fit in the 0x70000 left:
-    //      shave_game_alloc gives the flex work block back (FG paused, hibernating) and the tail fits. Recovery then
-    //      takes the work block from DirectMemory only, never from the game's FlexibleMemory.
-    {
+    // 9b2. After 9b (CUSA17722 shape), a later game arena whose FlexibleMemory tail does not fit in the 0x70000 left.
+    //      sc 0: shave_game_alloc gives the flex work block back (FG paused, hibernating) and the tail fits. Recovery
+    //            takes the work block from DirectMemory only, never from the game's FlexibleMemory; once DirectMemory
+    //            is free again it comes back there and both flags clear.
+    //      sc 1: an intermediate step of a descending-size probe (refused anyway): the work block stays (state 1).
+    //      sc 2: after boot, no plugin DirectMemory block in the range (the refusal is the game's own): it stays too.
+    //      sc 3: the release does not happen (hibernate_flex_work "NOT released"): refused, FG paused, then resumed
+    //            on the kept block after 180 flips.
+    //      sc 4: the work block goes another way (safe_refuse, ladder_enter_scan_only): flag 1 clears.
+    for (int sc = 0; sc < 5; sc++) {
         sim_reset(0x40000000u);
         reset_shave_state();
         g_cfg.shave_mode = 2;
@@ -1306,14 +1312,49 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         g_sim_flex_avail = 0x200000u;
         safe_try_activate(1u);
         ASSERT(g_safe_active == 1 && g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
-        size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+        void *flex_work = g_pre_work;
         long p_tail = 0;
-        ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) == 0);
-        ASSERT(g_pre_work == NULL && g_valve_flex_work == 2 && g_mem_hibernating == 1);
-        ASSERT(g_sim_flex_avail == 0x200000u);   // the tail is mapped later (MapDirectMemory), from these 0x200000
-        uint32_t hib = g_hibernated_at_flip;
-        ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
-        ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
+        if (sc == 0) {
+            size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+            ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) == 0);
+            ASSERT(g_pre_work == NULL && g_valve_flex_work == 2 && g_mem_hibernating == 1);
+            ASSERT(g_sim_flex_avail == 0x200000u);   // the tail is mapped later (MapDirectMemory), from these 0x200000
+            uint32_t hib = g_hibernated_at_flip;
+            ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
+            ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
+            // the game frees its real part and 1 MiB more: the work block comes back from DirectMemory
+            ASSERT(raw_sceKernelReleaseDirectMemory(p_tail, real_av) == 0);
+            ASSERT(raw_sceKernelReleaseDirectMemory(fill_tail, 0x100000u) == 0);
+            ASSERT(try_recover_hibernated_work_at(hib + 400u) == 1 && g_pre_work && g_pre_work_phys >= 0);
+            ASSERT(g_valve_flex_work == 0 && g_valve_work_yielded == 0 && g_mem_hibernating == 0);
+            ASSERT(g_sim_flex_avail == 0x200000u);
+        } else if (sc == 1 || sc == 2) {
+            // 3 MiB more DirectMemory above the old free part: a real part over 0x40000 and len over 4 MiB with a
+            // tail of 1 MiB, which the work block's 0x190000 would cover
+            ASSERT(raw_sceKernelReleaseDirectMemory(fill_tail, 0x300000u) == 0);
+            long s = sc == 1 ? 0 : 0x110000L;
+            size_t real_av = dm_avail_range(s, 0x3E000000L, 0x10000u, NULL);
+            ASSERT(real_av >= 0x300000u && (sc == 2 || real_av + 0x100000u > 0x400000u));   // sc 1: a probe step
+            ASSERT(shave_game_alloc(s, 0x3E000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, sc == 1, sc == 1) ==
+                   (int32_t)0x80020023u);
+            ASSERT(g_pre_work == flex_work && g_valve_flex_work == 1 && g_mem_hibernating == 0);
+            ASSERT(g_sim_flex_avail == 0x70000u);
+        } else if (sc == 3) {
+            g_sim_release_blocked = 1;
+            size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+            ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) ==
+                   (int32_t)0x80020023u);
+            g_sim_release_blocked = 0;
+            ASSERT(g_pre_work == flex_work && g_valve_flex_work == 1 && g_mem_hibernating == 1);
+            uint32_t hib = g_hibernated_at_flip;
+            ASSERT(try_recover_hibernated_work_at(hib + 180u) == 1 && g_pre_work == flex_work && g_mem_hibernating == 0);
+            ASSERT(g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
+        } else {
+            g_own_alloc++;
+            release_early_work();
+            g_own_alloc--;
+            ASSERT(g_pre_work == NULL && g_valve_flex_work == 0 && g_sim_flex_avail == 0x200000u);
+        }
         __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
     }
     g_valve_work_yielded = 0;
@@ -1905,7 +1946,9 @@ def main() -> None:
         + "static int g_canvas_mode, g_is_neo;\n"
         + "static int g_classic_lean;   /* classic_lean (test_classic_lean): flag absent here */\n"
         + "static unsigned g_t_dfmt = 10;\n"
-        + "static int canvas_release_blocked(void) { return 0; }\n"
+        # 9b2 sc 3: the work block stays (canvas frame on the GPU in the real plugin)
+        + "static int g_sim_release_blocked;\n"
+        + "static int canvas_release_blocked(void) { return g_sim_release_blocked; }\n"
         + "static void canvas_forget_pool(void) {}\n"
         + "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
         + "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"

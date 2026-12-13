@@ -408,8 +408,16 @@ int main(void)
     CHECK(g_flex_calls == 0 && g_dm_calls == 1);
     reset_pad_state();
     g_valve_flex_work = 2; g_canvas_mode = 1;
-    CHECK(vov_ready() == 0 && g_vov_state == -1);
+    CHECK(vov_ready() == 0 && g_vov_state == 0);   /* not for good: it waits for the flag to clear */
     CHECK(g_flex_calls == 0 && g_dm_calls == 0);
+    /* classic, no DirectMemory either: the menu waits too; once the work block is gone (flag cleared) it takes
+       FlexibleMemory */
+    reset_pad_state();
+    g_valve_flex_work = 1; g_canvas_mode = 0; g_flex_fail = 0; g_dm_fail = 1;
+    CHECK(vov_ready() == 0 && g_vov_state == 0 && g_flex_calls == 0);
+    g_valve_flex_work = 0;
+    CHECK(vov_ready() == 1 && g_vov_state == 1 && g_flex_calls == 1);
+    g_dm_fail = 0; g_canvas_mode = 1;
     g_valve_flex_work = 0;
 
     /* 1f: canvas mode drawable -> opens menu, allocates FlexMem only (0 DM), sets g_vov_req during hold */

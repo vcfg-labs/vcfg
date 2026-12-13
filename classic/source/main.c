@@ -1093,6 +1093,14 @@ static void canvas_np_drop(void)
     g_cv_np_scan = 0; g_np_mem = 0;   // poolbig: the pool scanout is forgotten with the layout (the pool stays mapped)
 }
 #endif
+// memory valve step 1 (yield_early_dm_in_range, debug_hooks.h) gave the boot work block to the game this start. At frame
+// 120 safe_try_activate may then take the work block from FlexibleMemory without the 8 MB headroom (CUSA17722 base PS4:
+// the valve fired at boot, free DirectMemory at frame 120 0x110000 against WORK_SZ_8 0x190000, FlexibleMemory 0x200000).
+static int g_valve_work_yielded = 0;
+// The work block came from FlexibleMemory on that path (1); 2: it was given back to a game allocation (shave_game_alloc
+// tail) and stays out of FlexibleMemory. While set, the overlay takes no FlexibleMemory either (vov_ready).
+// release_early_work clears 1 once the block is gone; hibernate_flex_work then sets 2.
+static int g_valve_flex_work = 0;
 static void release_early_work(void)
 {
     if (canvas_release_blocked()) return;
@@ -1105,6 +1113,9 @@ static void release_early_work(void)
     g_work = NULL;
     g_work_garlic = 0;
     pyr_cache_invalidate();
+    // safe_refuse, ladder_enter_scan_only, shutdown: the FlexibleMemory work block is gone, the overlay may use
+    // FlexibleMemory again. 2 stays: the game holds that memory (hibernate_flex_work).
+    if (!g_pre_work && g_valve_flex_work == 1) g_valve_flex_work = 0;
 }
 static void release_early_gpu(void)
 {
@@ -1130,13 +1141,6 @@ static volatile int g_adapt_audio_fix_off __attribute__((unused)) = 0;
 // adapt key oom_adapt: an OOMADAPT rollback (game OOM crash) already ran. The 2nd one also writes framegen = 0; shave2_failed
 // alone cannot tell, a non-OOM rollback sets it too. Kept by every adapt writer.
 static volatile int g_adapt_oom_adapt __attribute__((unused)) = 0;
-// memory valve step 1 (yield_early_dm_in_range, debug_hooks.h) gave the boot work block to the game this start. At frame
-// 120 safe_try_activate may then take the work block from FlexibleMemory without the 8 MB headroom (CUSA17722 base PS4:
-// the valve fired at boot, free DirectMemory at frame 120 0x110000 against WORK_SZ_8 0x190000, FlexibleMemory 0x200000).
-static int g_valve_work_yielded = 0;
-// The work block came from FlexibleMemory on that path (1); 2: it was given back to a game allocation (shave_game_alloc
-// tail) and stays out of FlexibleMemory. While set, the overlay takes no FlexibleMemory either (vov_ready).
-static int g_valve_flex_work = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
 // ---- late60 game-allocation quiescence recorder ----
@@ -1867,6 +1871,15 @@ static int vov_ready(void)
         if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u)) { vsz = min_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
     }
     if (!mem && !no_flex) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
+    if (!mem && no_flex) {   // not for good: the flag clears when the work block goes (release_early_work, work_dm_got)
+        static int s_noflex_logged;
+        if (!s_noflex_logged) {
+            s_noflex_logged = 1;
+            lg("overlay: no DirectMemory, FlexibleMemory kept for the game: menu waits\n");
+        }
+        __atomic_store_n(&g_vov_state, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (!mem) {
         __atomic_store_n(&g_vov_state, -1, __ATOMIC_RELEASE);
         lg("overlay: no memory, menu disabled\n");

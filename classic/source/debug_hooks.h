@@ -1477,8 +1477,29 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
             release_pbuf();
             fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         }
-        if (fq == 0 && flex_av < need_tail && g_valve_flex_work == 1 && g_pre_work && g_pre_work_phys < 0 &&
-            flex_av + g_pre_work_sz >= need_tail && hibernate_flex_work()) {
+        // Which shave below runs (real part + tail, or the tail-only chunk), decided before the FlexibleMemory work
+        // block goes to the game: a shave refused after the give-back (descending-size probe, no plugin DirectMemory
+        // block in the range, shave14) would leave FG paused for the session (second Fable review). Both helpers
+        // look at DirectMemory blocks only: releasing the FlexibleMemory work block does not change them.
+        int real_shave = shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
+                         (boot_phase || post_menu_world_arena || shave_plugin_holds_dm_in(s, e)) &&
+                         !(cusa04529_audio_fix() && len == AUDIO_FIX_TAIL && type == 0) &&
+                         !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
+        int tail_only = !real_shave && shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
+                        !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
+                        (g_pre_mem || g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) &&
+                        ((g_pre_mem && len <= g_pre_size && already_shaved + len <= g_pre_size) ||
+                         ((g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) && len <= 0x1000000u &&
+                          already_shaved + len <= max_total_shave)) &&
+                        (!is_desc_probe || len <= 0x400000u);
+        int s14_on = g_s14_state == 1 && g_pre_size >= S14_KEEP;
+        int s14_shape = boot_phase && shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
+                        !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
+        int gave_work = 0;
+        if (fq == 0 && flex_av < need_tail && (real_shave || tail_only) && g_valve_flex_work == 1 && g_pre_work &&
+            g_pre_work_phys < 0 && flex_av + g_pre_work_sz >= need_tail &&
+            (!s14_on || (s14_shape && flex_av + g_pre_work_sz >= need_tail + S14_FLEX_FLOOR)) &&
+            (gave_work = hibernate_flex_work()) != 0) {
             fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         }
         int flex_ok = (fq != 0 || flex_av >= need_tail);
@@ -1493,10 +1514,8 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         // flex_av >= need_tail + 0x1800000 - S14_EXTRA = need_tail + S14_FLEX_FLOOR. A query error or a shorter pool
         // falls back: step 5 shrinks the reserve to 8 MiB and shaves as without shave14. Only a real shave (not the
         // synthetic tail-only chunk) uses it.
-        if (g_s14_state == 1 && g_pre_size >= S14_KEEP) {
-            int s14_ok = boot_phase && fq == 0 && flex_av >= need_tail + S14_FLEX_FLOOR &&
-                         shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
-                         !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
+        if (s14_on) {
+            int s14_ok = s14_shape && fq == 0 && flex_av >= need_tail + S14_FLEX_FLOOR;
             if (!s14_ok) {
                 g_s14_state = -1;
                 STAGE("shave14: FlexibleMemory 0x%zx (q=0x%08x) for tail 0x%zx + floor 0x%x, real part 0x%zx -> back to the "
@@ -1510,10 +1529,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         // plugin's reserve) and later only when a DirectMemory block the plugin really holds lies in the range the
         // game asked: otherwise the refusal is the game's own (second review, A1 d; 109 boot traces and 46 audio_fix
         // cases do not need more).
-        if (shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
-            (boot_phase || post_menu_world_arena || shave_plugin_holds_dm_in(s, e)) &&
-            !(cusa04529_audio_fix() && len == AUDIO_FIX_TAIL && type == 0) &&
-            !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u)) {
+        if (real_shave) {
             int32_t sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                        s, e, shave_av, align, type, phys);
             if (sr == 0 && phys) {
@@ -1530,12 +1546,10 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                       len, shave_av, *phys, len - shave_av, reserve);
                 return 0;
             }
-        } else if (shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
-                   !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
-                   (g_pre_mem || g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) &&
-                   ((g_pre_mem && len <= g_pre_size && already_shaved + len <= g_pre_size) ||
-                    ((g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) && len <= 0x1000000u && already_shaved + len <= max_total_shave)) &&
-                   (!is_desc_probe || len <= 0x400000u)) {
+            // The kernel refused the real part after the work block went to the game: the game gets the refusal, and
+            // recovery may take FlexibleMemory again after 180 flips (state 1, not 2) so FG does not stay paused.
+            if (gave_work) g_valve_flex_work = 1;
+        } else if (tail_only) {
             {
                 // Exact final chunk (or runtime streaming chunk up to 16 MB) when 0 bytes of unallocated DirectMemory
                 // remain outside our scanout buffers, and not an intermediate step of a descending-size probe loop:
