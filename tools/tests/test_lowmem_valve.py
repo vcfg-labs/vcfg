@@ -610,9 +610,14 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
 
 static int32_t sceKernelMunmap(void *addr, size_t len)
 {
-    (void)len;
     if (!addr) return -1;
+    // Own maps share one backing address (g_backing_buf): a DirectMemory map and a flex map can both start there.
+    // The record of the same length is the one unmapped; else the first at that address.
+    int hit = -1;
+    for (int i = 0; i < MAX_FLEX_BLOCKS && hit < 0; i++)
+        if (g_sim_flex[i].in_use && g_sim_flex[i].va == (uintptr_t)addr && g_sim_flex[i].len == len) hit = i;
     for (int i = 0; i < MAX_FLEX_BLOCKS; i++) {
+        if (hit >= 0 && i != hit) continue;
         if (g_sim_flex[i].in_use && g_sim_flex[i].va == (uintptr_t)addr) {
             if (g_sim_flex[i].is_flex) g_sim_flex_avail += g_sim_flex[i].len;
             g_sim_flex[i].in_use = 0;
