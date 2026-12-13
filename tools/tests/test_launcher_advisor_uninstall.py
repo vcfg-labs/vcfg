@@ -1897,8 +1897,9 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         sb.write_cfg("evpack-CUSA91234-01.00-a.bin", b"\x56\x43\x46\x47" * 512)
         sb.write_cfg("profile-CUSA91234-01.00.bin", b"\x01\x02\x03\x04" * 256)
         # Privacy filter: every admitted non-.bin/.done file is filtered, .bin stays byte-identical
-        sb.write_cfg("scan-x.txt", "keep line\npad poll: user 7\nhost 192.168.1.23 up\n")
-        sb.write_cfg("gvcache-x.dat", "uid=12345\npeer 10.20.30.40:99\nok\n")
+        # bytes, not text: write_text would put CRLF on a Windows host, the console's files have LF
+        sb.write_cfg("scan-x.txt", b"keep line\npad poll: user 7\nhost 192.168.1.23 up\n")
+        sb.write_cfg("gvcache-x.dat", b"uid=12345\npeer 10.20.30.40:99\nok\n")
         raw_bin = b"\x00\xffuid=1\n10.20.30.40\n\x80\x81"
         sb.write_cfg("evpack-x-01.00-a.bin", raw_bin)
         # Excluded files:
