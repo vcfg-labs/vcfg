@@ -13,6 +13,7 @@ the classic memo / .nopool at once. Titles with enough DirectMemory are unchange
    .early write, returns 0 (the callers write the classic memo / .nopool); one line with the measured value; the player
    text "restart retries FG" needs .early on the disk.
 """
+import os
 import pathlib
 import shutil
 import subprocess
@@ -97,6 +98,17 @@ int main(void)
 """
 
 
+def san_env(cc: str) -> dict[str, str]:
+    """Windows clang links the ASan runtime as a DLL beside clang, not on PATH: put its folder first."""
+    env = os.environ.copy()
+    if sys.platform == "win32":
+        r = subprocess.run([cc, "-print-file-name=clang_rt.asan_dynamic-x86_64.dll"], capture_output=True, text=True)
+        dll = pathlib.Path(r.stdout.strip())
+        if r.returncode == 0 and dll.is_absolute() and dll.exists():
+            env["PATH"] = str(dll.parent) + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def run_c() -> None:
     cc = next((shutil.which(c) for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
     if not cc:
@@ -115,7 +127,7 @@ def run_c() -> None:
         src.write_text(C_MAIN.replace("%DEFS%", defs), encoding="utf-8")
         subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-o", str(exe),
                         str(src)], check=True)
-        out = subprocess.run([str(exe)], capture_output=True, text=True)
+        out = subprocess.run([str(exe)], capture_output=True, text=True, env=san_env(cc))
         assert out.returncode == 0 and out.stdout.strip() == "OK", out.stdout + out.stderr
 
 

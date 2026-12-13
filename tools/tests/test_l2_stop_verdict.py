@@ -66,6 +66,8 @@ class RunGameVerdict(unittest.TestCase):
             self.skipTest("needs bash and git")
         if not (ROOT / ".git").exists():
             self.skipTest("run_game.sh needs the git work tree")
+        if not os.path.exists("/proc/meminfo"):
+            self.skipTest("run_game.sh reads /proc/meminfo: Linux host only")
         with open("/proc/meminfo", encoding="utf-8") as f:
             avail = next((int(x.split()[1]) for x in f if x.startswith("MemAvailable")), 0)
         if avail < 4 * 1048576:

@@ -83,6 +83,17 @@ def touch(d: pathlib.Path, name: str, t: int) -> None:
     os.utime(p, (t, t))
 
 
+def san_env(cc: str) -> dict[str, str]:
+    """Windows clang links the ASan runtime as a DLL beside clang, not on PATH: put its folder first."""
+    env = os.environ.copy()
+    if sys.platform == "win32":
+        r = subprocess.run([cc, "-print-file-name=clang_rt.asan_dynamic-x86_64.dll"], capture_output=True, text=True)
+        dll = pathlib.Path(r.stdout.strip())
+        if r.returncode == 0 and dll.is_absolute() and dll.exists():
+            env["PATH"] = str(dll.parent) + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def run_c() -> None:
     cc = next((shutil.which(c) for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
     if not cc:
@@ -97,11 +108,15 @@ def run_c() -> None:
         src = dp / "t.c"
         exe = dp / "t"
         src.write_text(C_MAIN.replace("%TYPE%", typ).replace("%FN%", fn), encoding="utf-8")
-        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                        f'-DCFGDIR="{cfg}"', "-o", str(exe), str(src)], check=True)
+        # CFGDIR goes into a C string: forward slashes (backslashes of a Windows path are C escapes); the MSVC headers of a
+        # Windows clang mark strcpy/sscanf deprecated, an error under -Werror
+        win = ["-D_CRT_SECURE_NO_WARNINGS"] if sys.platform == "win32" else []
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", *win,
+                        f'-DCFGDIR="{cfg.as_posix()}"', "-o", str(exe), str(src)], check=True)
+        env = san_env(cc)
 
         def expect(*args: str) -> None:
-            out = subprocess.run([str(exe), *map(str, args)], capture_output=True, text=True)
+            out = subprocess.run([str(exe), *map(str, args)], capture_output=True, text=True, env=env)
             assert out.returncode == 0 and out.stdout.strip() == "OK", (args, out.stdout + out.stderr)
 
         base = 1_765_000_000
