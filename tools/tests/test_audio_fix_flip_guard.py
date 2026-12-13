@@ -255,7 +255,7 @@ class AudioFixLatch(unittest.TestCase):
     def test_every_adapt_writer_keeps_the_key(self) -> None:
         crash = between(HOOKS_H, 'snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);',
                         '"=== END CRASH REPORT ===\\n"')
-        # 4 writers: oom_adapt (flag), CUSA11456 early crash, boot/alloc rollback, early FG crash
+        # 4 writers: oom_adapt (default on), CUSA11456 early crash, boot/alloc rollback, early FG crash
         self.assertEqual(crash.count("sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/"), 4)
         self.assertEqual(crash.count("adapt_written = 1;"), 4)
         self.assertEqual(crash.count(", afoff,"), 4)

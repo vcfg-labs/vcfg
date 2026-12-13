@@ -687,9 +687,13 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         uint64_t big_us = g_oom_big_us;
         int oom_win = big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US;
         if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10) && (oom_win || g_dbg_alloc_fail >= OOM_ADAPT_MIN_FAILS) &&
-            !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782")) {
+            !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782") &&
+            !VCFG_TITLE_IS(g_title_id, "CUSA10237") && !(g_cfg.shave_mode < 2 && !g_adapt_shave2_failed)) {
             // OOMADAPT: the CUSA11456 family never runs shave 0 and CUSA06782 maps shave2_failed back to 2: both keep
-            // their own rules. A crash already on the shave-0 rollback is the second one: FG off as well.
+            // their own rules. CUSA10237 keeps the ENOMEM keep-2 rule below (a rollback to 0 re-adds the 32 MB g_pre_mem:
+            // the 2->0->2 oscillation). A start below shave 2 that never failed on 2 takes the base 0->2 step below
+            // first (OOMADAPT would leave it on 0 and turn FG off on the next crash). A crash already on the shave-0
+            // rollback is the second one: FG off as well.
             // second = an earlier OOMADAPT rollback ran (oom_adapt key): shave2_failed alone also comes from a non-OOM rollback
             int second = g_adapt_oom_adapt > 0;
             int ec = g_adapt_early_crashes;

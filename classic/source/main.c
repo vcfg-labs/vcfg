@@ -2982,7 +2982,8 @@ static int save_adapt_ini(void)
     ac.gv_conv = -1;
     load_adapt_ini(&ac, NULL);
     int prev_ec = g_adapt_early_crashes;
-    if (g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600) {
+    int healthy = g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600;
+    if (healthy) {
         g_adapt_early_crashes = 0;
     }
     if (g_mem_hibernate_count > 0 && !g_adapt_shave2_failed) {
@@ -3007,10 +3008,14 @@ static int save_adapt_ini(void)
         ac.gv_conv = g_gv_cal_winner;
     }
     int cur_ec = g_adapt_early_crashes;
-    int oom_ad = g_adapt_oom_adapt ? 1 : 0;
+    // oom_adapt leaves the file after a healthy session (600 flips past injection), as early_crashes does, so a later
+    // OOM crash is a first one again. g_adapt_oom_adapt stays set for this boot: an OOM crash later in this same session
+    // (CUSA01967: 17 min) is still the second one, and the crash writer puts the key back.
+    int oom_ad = (g_adapt_oom_adapt && !healthy) ? 1 : 0;
+    int oom_drop = g_adapt_oom_adapt && healthy;   // the loaded file holds the key: rewrite it even if nothing else is left
     int af_off = g_adapt_audio_fix_off ? 1 : 0;   // not reset after 600 flips: a pre-shave crash is a title/console property
     if (!ac.two_buffer && !ac.shave_mode && !ac.reg_mode && !ac.pace_order &&
-        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !oom_ad && !af_off) {
+        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !oom_ad && !oom_drop && !af_off) {
         return 0;
     }
     uint32_t sig = 2166136261u;
