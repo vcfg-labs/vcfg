@@ -314,8 +314,10 @@ static int g_sim_checked_release_dm_calls = 0;
 static int g_sim_last_flex_flags = 0;
 static uintptr_t g_sim_fake_va_cursor = 0x330000000000ULL;
 
+static int g_sim_flex_q_zero_nowork = 0;   // 1: once g_pre_work is gone the next query reports 0 free (the game took it)
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out)
 {
+    if (g_sim_flex_q_zero_nowork && !g_pre_work) { g_sim_flex_q_zero_nowork = 0; if (out) *out = 0; return 0; }
     if (out) *out = g_sim_flex_avail;
     return 0;
 }
@@ -1299,7 +1301,7 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     //      sc 4: the work block goes another way (safe_refuse, ladder_enter_scan_only): flag 1 clears.
     //      sc 5: the kernel refuses the real part after the give-back (state 1, no block); the game's next arena gets
     //            its tail from that FlexibleMemory, so recovery must not take it back (state 2).
-    for (int sc = 0; sc < 6; sc++) {
+    for (int sc = 0; sc < 7; sc++) {
         sim_reset(0x40000000u);
         reset_shave_state();
         g_cfg.shave_mode = 2;
@@ -1358,6 +1360,14 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             uint32_t hib = g_hibernated_at_flip;
             ASSERT(try_recover_hibernated_work_at(hib + 180u) == 1 && g_pre_work == flex_work && g_mem_hibernating == 0);
             ASSERT(g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
+        } else if (sc == 6) {
+            //      sc 6: FlexibleMemory reads 0 after the give-back (!flex_ok): refused, the block was released, but the
+            //            tail was not placed, so the flag goes back to 1 (not stuck at 2).
+            size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+            g_sim_flex_q_zero_nowork = 1;
+            ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) ==
+                   (int32_t)0x80020023u);
+            ASSERT(g_sim_flex_q_zero_nowork == 0 && g_pre_work == NULL && g_valve_flex_work == 1 && g_mem_hibernating == 1);
         } else if (sc == 5) {
             size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
             g_sim_alloc_fail = 1;

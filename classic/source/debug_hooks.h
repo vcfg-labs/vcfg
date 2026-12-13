@@ -1511,6 +1511,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         }
         int flex_ok = (fq != 0 || flex_av >= need_tail);
         if (!flex_ok) {
+            if (gave_work) g_valve_flex_work = 1;
             return (int32_t)0x80020023u;
         }
         // shave14 FlexibleMemory budget. With an 8 MiB reserve this tail would be need_tail - S14_EXTRA (at least 0) and,
@@ -1527,6 +1528,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                 g_s14_state = -1;
                 STAGE("shave14: FlexibleMemory 0x%zx (q=0x%08x) for tail 0x%zx + floor 0x%x, real part 0x%zx -> back to the "
                       "8 MiB display reserve and today's shave", flex_av, (unsigned)fq, need_tail, S14_FLEX_FLOOR, shave_av);
+                if (gave_work) g_valve_flex_work = 1;
                 return (int32_t)0x80020023u;
             }
             g_s14_flex_before = flex_av;
