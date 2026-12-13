@@ -276,10 +276,13 @@ class RunJobs(unittest.TestCase):
         self.assertEqual(hang, ["cusa03173-classic-base", "cusa03173-classic-flags", "cusa03173-classic-neo"])
         self.assertEqual(jobs["gnmdummy-vcfg-fg1"]["l2"]["memory"], "10g")
         self.assertEqual(jobs["sample-noprx"]["l2"]["memory"], "8g")
-        # the oom_adapt ON line holds "SIGSEGV within 30 s": the lookahead only where oom_adapt is on
+        # oom_adapt is on by default: its ON line in every classic boot log names no signal, so no job needs a lookahead
         for n, j in jobs.items():
             crash = next(r["absent"] for r in j["assert"] if r["name"] == "no crash")
-            self.assertEqual("within 30 s" in crash, "oom_adapt=1" in j["l2"].get("flags", []), n)
+            self.assertNotIn("within 30 s", crash, n)
+        main = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8", errors="replace")
+        on = main[main.index('STAGE("oom_adapt: ON (%s)'):]
+        self.assertNotRegex(on[:on.index(";")], "SIGSEGV|Segmentation fault")
         # debug_hooks.h logs "probe guard off: SIGSEGV handler replaced" without a crash; a real crash still matches
         src = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8", errors="replace")
         note = re.search(r'lg\("(probe guard off: SIGSEGV handler replaced[^"]*)\\n"', src)

@@ -3477,20 +3477,23 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
     while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
     return *t != '0';
 }
-// GOVDEPTH / OOMADAPT boot flags: 1 when the file exists and its text is on (ss_flag_text), read once in plugin_load
-static int boot_flag_on(const char *path)
+// GOVDEPTH / OOMADAPT boot flags, read once in plugin_load: the file's text decides (ss_flag_text); no file = absent
+static int boot_flag_read(const char *path, int absent)
 {
     char t[8] = {0};
     int fd = sceKernelOpen(path, 0, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return absent;
     long n = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
     sceKernelClose(fd);
     return ss_flag_text(n > 0 ? t : "");
 }
+// GOVDEPTH: 1 when the file exists and its text is on
+static int boot_flag_on(const char *path) { return boot_flag_read(path, 0); }
 // FLAGLINE: one boot line for each of the nine flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
 // classic_lean, gov_depth, oom_adapt, scan_tail) that is present in LOG_DIR; other flag files get no line. Written once
 // in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
-// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt).
+// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt;
+// oom_adapt is on without its file).
 static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
                                            "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
 // "FLAG <name>=<value> read": value = the file's first line without the blanks around it (at most 15 characters, a
@@ -12331,17 +12334,22 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
 #endif
         }
-        // GOVDEPTH (canvas_live.h cv_gov_depth_counts) and OOMADAPT (debug_hooks.h crash handler): present = on, "0" = off
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off
         if (boot_flag_on(LOG_DIR "/gov_depth")) {
             __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
             STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
                   "canvas GPU time is over 25%% of the game period");
         }
-        if (boot_flag_on(LOG_DIR "/oom_adapt")) {
-            __atomic_store_n(&g_oom_adapt_on, 1, __ATOMIC_RELEASE);
-            STAGE("oom_adapt: ON (" LOG_DIR "/oom_adapt): a SIGSEGV within 30 s of a refused AllocDM of 16 MB+ writes "
-                  "shave_mode=0 for the next start, a second one framegen=0");
-        }
+        // OOMADAPT (debug_hooks.h crash handler): on by default (no file = -1), the file holding "0" = off. The ON line
+        // names no signal: the L2 "no crash" rule matches the text SIGSEGV in boot-<title>.txt
+        int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", -1);
+        __atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);
+        if (oom_ad)
+            STAGE("oom_adapt: ON (%s): a segfault, illegal instruction or bus error within 30 s of a refused AllocDM of "
+                  "16 MB+, or after 8 refused AllocDM, writes shave_mode=0 for the next start, a second one framegen=0",
+                  oom_ad < 0 ? "default" : LOG_DIR "/oom_adapt");
+        else
+            STAGE("oom_adapt: OFF (" LOG_DIR "/oom_adapt holds 0)");
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
             // C236T2 (c236tier.h): the 2.36 tier inside the canvas is ON by default on a base PS4 (frames without trusted

@@ -51,11 +51,14 @@ static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (
 #define GAME_OOM_CRASH_WINDOW_US 50000ull       // crash within 50 ms of the refusal
 #define GAME_OOM_MIN_LEN         0x1000000u     // refused chunk of 16 MB or more
 #define GAME_OOM_KEEP2_WINDOW_US 10000000ull    // SELF-ADAPT keep-2: crash within 10 s of the refusal
-// OOMADAPT (flag LOG_DIR/oom_adapt, read once in plugin_load): Unity-style self-adapt for a game that runs out of
-// DirectMemory. A SIGSEGV within OOM_ADAPT_WINDOW_US of a refused AllocDM of GAME_OOM_MIN_LEN or more writes the
-// adapt ini so the next start runs shave_mode 0 (shave2_failed = 1); the next such crash, already on that rollback,
-// also writes framegen = 0 (early_crashes = 2, as the CUSA11456 rule). Off: the rules below are unchanged.
+// OOMADAPT (on by default; flag LOG_DIR/oom_adapt holding "0" turns it off, read once in plugin_load): Unity-style
+// self-adapt for a game that runs out of DirectMemory. A SIGSEGV, SIGILL or SIGBUS within OOM_ADAPT_WINDOW_US of a
+// refused AllocDM of GAME_OOM_MIN_LEN or more, or after OOM_ADAPT_MIN_FAILS refused AllocDM this boot (g_dbg_alloc_fail,
+// beta19 field: CUSA01967 / CUSA10211 / CUSA28561 crash minutes after the last big refusal), writes the adapt ini so the
+// next start runs shave_mode 0 (shave2_failed = 1); the next such crash, already on that rollback, also writes
+// framegen = 0 (early_crashes = 2, as the CUSA11456 rule). Off: the rules below are unchanged.
 #define OOM_ADAPT_WINDOW_US 30000000ull         // crash within 30 s of the last big refusal
+#define OOM_ADAPT_MIN_FAILS 8u                  // or any time after this many refused AllocDM
 static volatile int g_oom_adapt_on __attribute__((unused)) = 0;
 static volatile uint64_t g_oom_big_us __attribute__((unused)) = 0;          // sceKernelGetProcessTime() of the last refusal >= GAME_OOM_MIN_LEN
 static volatile uint64_t g_game_oom_us = 0;        // sceKernelGetProcessTime() of the last 0x80020023 to the game
@@ -682,7 +685,8 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         const char *afoff = afbuf;
         int adapt_written = 0;
         uint64_t big_us = g_oom_big_us;
-        if (g_oom_adapt_on && sig == 11 && big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US &&
+        int oom_win = big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US;
+        if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10) && (oom_win || g_dbg_alloc_fail >= OOM_ADAPT_MIN_FAILS) &&
             !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782")) {
             // OOMADAPT: the CUSA11456 family never runs shave 0 and CUSA06782 maps shave2_failed back to 2: both keep
             // their own rules. A crash already on the shave-0 rollback is the second one: FG off as well.
@@ -717,10 +721,15 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 int fd_s = sceKernelOpen(spath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
                 if (fd_s >= 0) { sceKernelWrite(fd_s, "2\n", 2); sceKernelClose(fd_s); }
             }
+            char why[64];
+            if (oom_win)
+                snprintf(why, sizeof(why), "%llu ms after a refused AllocDM of 16 MB+", (unsigned long long)((us - big_us) / 1000ull));
+            else
+                snprintf(why, sizeof(why), "after %u refused AllocDM", (unsigned)g_dbg_alloc_fail);
             crash_write_both(fd_c, fd_b,
-                "  SELF-ADAPT: oom_adapt: SIGSEGV %llu ms after a refused AllocDM of 16 MB+ (last refusal len=0x%zx, flips=%u alloc_fail=%u) "
+                "  SELF-ADAPT: oom_adapt: %s %s (last refusal len=0x%zx, flips=%u alloc_fail=%u) "
                 "-> shave_mode=0 (shave2_failed=1)%s in %s for next start\n",
-                (unsigned long long)((us - big_us) / 1000ull), (size_t)g_game_oom_len, g_flips, g_dbg_alloc_fail,
+                sig_name_str(sig), why, (size_t)g_game_oom_len, g_flips, g_dbg_alloc_fail,
                 (ec >= 2) ? " framegen=0 (2nd OOM crash)" : "", apath);
         } else if (vcfg_in_family(g_title_id, "CUSA11456") &&
             ((g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600) || g_dbg_alloc_fail > 0)) {

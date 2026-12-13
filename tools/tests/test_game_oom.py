@@ -112,13 +112,17 @@ class TestGameOom(unittest.TestCase):
         self.assertIn("#define OOM_ADAPT_WINDOW_US 30000000ull", src)
         helper = func_body(src, "static inline void game_oom_stamp(uint64_t len)\n{")
         self.assertIn("if (len >= GAME_OOM_MIN_LEN) g_oom_big_us = g_game_oom_us;", helper)
-        a = src.index("        if (g_oom_adapt_on && sig == 11 && big_us")
+        self.assertIn("#define OOM_ADAPT_MIN_FAILS 8u", src)
+        self.assertIn("int oom_win = big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US;", src)
+        a = src.index("        if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10)")
         b = src.index('} else if (vcfg_in_family(g_title_id, "CUSA11456") &&')
         self.assertLess(src.index("    if (is_tp_fault) {"), a)   # a third-party PRX fault skips it
         self.assertLess(a, b)                                       # first rule of the chain, flag-gated
         branch = src[a:b]
         cond = branch[:branch.index(") {\n")]
-        for c in ("g_oom_adapt_on", "sig == 11", "us - big_us <= OOM_ADAPT_WINDOW_US",
+        # beta19 field: SIGILL / SIGBUS too, and a crash long after the last big refusal once 8+ were refused
+        for c in ("g_oom_adapt_on", "(sig == 11 || sig == 4 || sig == 10)",
+                  "(oom_win || g_dbg_alloc_fail >= OOM_ADAPT_MIN_FAILS)",
                   '!vcfg_in_family(g_title_id, "CUSA11456")', '!VCFG_TITLE_IS(g_title_id, "CUSA06782")'):
             self.assertIn(c, cond)
         # shave_mode=0 alone is ignored by load_adapt_ini: the rollback needs shave2_failed = 1
@@ -127,7 +131,19 @@ class TestGameOom(unittest.TestCase):
         self.assertIn("int second = g_adapt_oom_adapt > 0;", branch)
         self.assertIn('(ec >= 2) ? "framegen = 0\\n" : ""', branch)
         self.assertIn("adapt_written = 1;", branch)
-        self.assertIn('"  SELF-ADAPT: oom_adapt: SIGSEGV %llu ms after a refused AllocDM', branch)
+        self.assertIn('"  SELF-ADAPT: oom_adapt: %s %s (last refusal len=0x%zx', branch)
+        self.assertIn('"%llu ms after a refused AllocDM of 16 MB+"', branch)
+        self.assertIn('"after %u refused AllocDM"', branch)
+
+    def test_oom_adapt_default_on(self) -> None:
+        main = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+        self.assertIn('int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", -1);', main)   # no file: on
+        self.assertIn("__atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);", main)
+        self.assertIn('STAGE("oom_adapt: OFF (" LOG_DIR "/oom_adapt holds 0)");', main)
+        self.assertIn('oom_ad < 0 ? "default" : LOG_DIR "/oom_adapt"', main)
+        on = main[main.index('STAGE("oom_adapt: ON (%s)'):]
+        on = on[:on.index(";")]
+        self.assertNotIn("SIGSEGV", on)   # the L2 "no crash" rule matches SIGSEGV in every classic boot log
 
     def test_self_bounds_vquery_fallback(self) -> None:
         # field logs: the module list at plugin load holds only eboot.bin / libSceFios2 / libc, never our PRX
