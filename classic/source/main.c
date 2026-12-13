@@ -2898,7 +2898,9 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     if (is_adapt) {
         g_adapt_early_crashes = raw_early_crashes;
         g_adapt_audio_fix_off = raw_audio_fix_off;
-        g_adapt_oom_adapt = raw_oom_adapt;
+        // Only raised here, never cleared: a reload after save_adapt_ini dropped the key (healthy session) must not turn
+        // this boot's latch off. An OOM crash later in the same session is still the second one (CUSA01967: 17 min).
+        if (raw_oom_adapt) g_adapt_oom_adapt = 1;
         if (raw_early_crashes >= 2) {
             c->framegen = 0;
             c->mode = 0;

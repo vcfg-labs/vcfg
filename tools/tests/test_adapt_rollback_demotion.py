@@ -297,6 +297,11 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "shave2_failed = 1\n"));
     g_flips = 720; save_adapt_ini();
     ASSERT(!strstr(vfs_adapt, "oom_adapt") && strstr(vfs_adapt, "shave2_failed = 1\n") && g_adapt_oom_adapt == 1);
+    /* the io thread reloads the config after each save (cfg_reload_from_disk -> apply_adapt_ini) and the next save
+       reads the file again: the file has no key now, the boot latch stays */
+    { fg_config_t rc; memset(&rc, 0, sizeof(rc)); rc.gv_conv = -1; apply_adapt_ini(&rc, NULL); }
+    g_flips = 800; save_adapt_ini();
+    ASSERT(!strstr(vfs_adapt, "oom_adapt") && g_adapt_oom_adapt == 1);
     /* an OOM crash later in that same session (CUSA01967: 17 min) is still the second one */
     us = 1007800000; g_flips = 30000; g_dbg_alloc_fail = 577; sim_crash();
     ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "early_crashes = 2\n"));
@@ -334,7 +339,7 @@ def check_fix1_behaviour() -> int:
     sm = re.search(r"typedef struct \{.*?\} fg_config_t;", MAIN_C, re.S)
     assert sm, "fg_config_t not found"
     struct = sm.group(0)
-    funcs = "\n".join(c_function(KV_H if n == "ini_parse_kv_int" else MAIN_C, n) for n in ("fnv1a_bytes", "ini_parse_kv_int", "parse_ini_file_ex", "load_adapt_ini", "save_adapt_ini"))
+    funcs = "\n".join(c_function(KV_H if n == "ini_parse_kv_int" else MAIN_C, n) for n in ("fnv1a_bytes", "ini_parse_kv_int", "parse_ini_file_ex", "load_adapt_ini", "apply_adapt_ini", "save_adapt_ini"))
     cm = re.search(r"(char tp_mod\[64\] = \"\";.*?)\n    crash_write_both\(fd_c, fd_b, \"=== END CRASH REPORT ===\\n\"\);",
                    HOOKS_H, re.S)
     assert cm, "crash SELF-ADAPT body not found"
