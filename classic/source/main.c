@@ -1130,6 +1130,10 @@ static volatile int g_adapt_audio_fix_off __attribute__((unused)) = 0;
 // adapt key oom_adapt: an OOMADAPT rollback (game OOM crash) already ran. The 2nd one also writes framegen = 0; shave2_failed
 // alone cannot tell, a non-OOM rollback sets it too. Kept by every adapt writer.
 static volatile int g_adapt_oom_adapt __attribute__((unused)) = 0;
+// memory valve step 1 (yield_early_dm_in_range, debug_hooks.h) gave the boot work block to the game this start. At frame
+// 120 safe_try_activate may then take the work block from FlexibleMemory without the 8 MB headroom (CUSA17722 base PS4:
+// the valve fired at boot, free DirectMemory at frame 120 0x110000 against WORK_SZ_8 0x190000, FlexibleMemory 0x200000).
+static int g_valve_work_yielded = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
 // ---- late60 game-allocation quiescence recorder ----
@@ -5549,13 +5553,18 @@ static void safe_try_activate(uint32_t handle)
     // Use early pre-reserved buffers if they survived boot; otherwise use FlexibleMemory first for stream_3buf titles
     // so late activation consumes 0 extra bytes of DirectMemory.
     size_t safe_flex_av = 0;
+    // The memory valve gave our boot work block to the game (g_valve_work_yielded): the game's allocation is placed and
+    // the work block no longer fits in DirectMemory. Classic then takes it from FlexibleMemory (below) without the 8 MB
+    // headroom beside it (CUSA17722 base PS4: DirectMemory 0x110000, FlexibleMemory 0x200000 at frame 120).
+    int valve_work_flex = 0;
     int safe_fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&safe_flex_av);
     if (!g_pre_work &&
 #ifdef VCFG_NETPOOL
         !(g_cv_np & CV_NP_SCRATCH) &&   // netpool: the work block is the pool's scratch group (np_fit checked the rest)
 #endif
         dm_avail(0x10000) < WORK_SZ_8 &&
-        safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u) {
+        safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u &&
+        !(valve_work_flex = !g_canvas_mode && g_valve_work_yielded && safe_flex_av >= WORK_SZ_8)) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "NO WORK MEM");
             ladder_memo_classic_step4("NO WORK MEM");
@@ -5564,6 +5573,10 @@ static void safe_try_activate(uint32_t handle)
         safe_refuse("NO WORK MEM");
         return;
     }
+    if (valve_work_flex)
+        STAGE("safe mode frame %u: work block after the memory valve: DirectMemory 0x%zx < 0x%x, from FlexibleMemory "
+              "(free 0x%zx, 0x%zx left; no 8 MB headroom)", g_flips, dm_avail(0x10000), WORK_SZ_8, safe_flex_av,
+              safe_flex_av - WORK_SZ_8);
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_arm(m, nm, one);   // scan_tail: before the canvas pool is sized
 #endif
@@ -5647,7 +5660,7 @@ static void safe_try_activate(uint32_t handle)
             return;
         }
     }
-    if (!g_canvas_mode && !g_pre_work && stream_3buf) {
+    if (!g_canvas_mode && !g_pre_work && (stream_3buf || valve_work_flex)) {
         g_pre_work = alloc_flex_gpu(WORK_SZ_8, 0x10000);
         g_pre_work_phys = -1;
         g_pre_work_sz = g_pre_work ? WORK_SZ_8 : 0;

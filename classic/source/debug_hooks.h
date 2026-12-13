@@ -1560,6 +1560,7 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
     if (g_pre_work && g_pre_work_phys > 0 && g_pre_work_phys < e && g_pre_work_phys + (long)g_pre_work_sz > s &&
         !(eff_align >= 0x200000u && g_pre_work_phys + (long)g_pre_work_sz <= g_low_sub2mb_end)) {
         release_early_work();
+        if (!g_pre_work) g_valve_work_yielded = 1;   // safe_try_activate: the work block may come from FlexibleMemory
         rel_any = 1;
     }
     if (g_pre_gpu && g_pre_gpu_phys > 0 && g_pre_gpu_phys < e && g_pre_gpu_phys + (long)g_gpu_sz > s &&

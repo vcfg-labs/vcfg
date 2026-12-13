@@ -1206,6 +1206,56 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_cfg.shave_mode = 0;
     g_sim_flex_avail = 0x10000000u;
 
+    // 9b. CUSA17722 base PS4 (server report 20261212_100359): the memory valve gave the boot work + gpu blocks to the
+    //     game (step 1, yield_early_dm_in_range). At frame 120 DirectMemory had 0x110000 free (< WORK_SZ_8 = 0x190000)
+    //     and FlexibleMemory 0x200000 (< WORK_SZ_8 + 8 MB): classic refused with NO WORK MEM. After the valve has
+    //     yielded the work block, the work block comes from FlexibleMemory (0x70000 left) and FG turns on. Without the
+    //     valve the gate is unchanged (NO WORK MEM).
+    for (int valve = 0; valve < 2; valve++) {
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        g_cfg.shave_mode = 2;
+        g_safe_done = 0;
+        g_safe_active = 0;
+        g_last_safe_refuse[0] = 0;
+        g_mbuf_state = 0;
+        g_pbuf = NULL;
+        g_valve_work_yielded = 0;
+        g_bw = 1920; g_bh = 1080; g_pitch = 1920;
+        g_fmt_supported = 1; g_ngame = 2; g_game_idx_hi = 6;
+        memset(g_buf, 0, sizeof(g_buf));
+        g_buf[0] = 0x100000000ULL;
+        g_buf[1] = 0x100800000ULL;
+        setup_early_buffers_top_first();
+        ASSERT(g_pre_gpu_phys == 0x3DE00000L && g_pre_work_phys == 0x3DE00000L + (long)GPU_SZ_BASE);
+        if (valve) {
+            ASSERT(yield_early_dm_in_range(0x3DE00000L, 0x3E000000L, 0x10000u) == 1);
+            ASSERT(g_pre_work == NULL && g_pre_gpu == NULL && g_valve_work_yielded == 1);
+        } else {
+            release_early_gpu();
+            release_early_work();
+            ASSERT(g_pre_work == NULL && g_pre_gpu == NULL && g_valve_work_yielded == 0);
+        }
+        long fill_17722 = 0;
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0x110000L, 0x3E000000L, 0x3DEF0000u, 0x10000u, 3, &fill_17722) == 0);
+        g_own_alloc--;
+        ASSERT(dm_avail(0x10000u) == 0x110000u);
+        g_sim_flex_avail = 0x200000u;
+        safe_try_activate(1u);
+        if (!valve) {
+            ASSERT(g_safe_active == 0 && strcmp(g_last_safe_refuse, "NO WORK MEM") == 0 && g_pre_work == NULL);
+            ASSERT(g_sim_flex_avail == 0x200000u);
+        } else {
+            ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_last_safe_refuse[0] == 0);
+            ASSERT(g_pre_work != NULL && g_pre_work_phys == -1L && g_pre_work_sz == WORK_SZ_8);
+            ASSERT(g_sim_flex_avail == 0x70000u);
+        }
+    }
+    g_valve_work_yielded = 0;
+    g_cfg.shave_mode = 0;
+    g_sim_flex_avail = 0x10000000u;
+
     // 9c. One display group (CUSA02299, g_og2): the game's buffer goes off the screen before its group is dropped.
     //     sc 0: temporary group (ours alone at 15, a copy of the game's buffer on screen), CPU flip to it, drop the game's
     //           slot, one group 0..2, flip the game's buffer back, drop the temporary slot.
