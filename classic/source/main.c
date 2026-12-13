@@ -1171,7 +1171,16 @@ static volatile int g_adapt_oom_adapt __attribute__((unused)) = 0;
 // both once a start reaches INJECT_AFTER_FLIPS + 600 flips without a crash (FG off included) and puts the state back.
 static volatile int g_adapt_oom_fg_off __attribute__((unused)) = 0;
 static volatile int g_adapt_oom_safe_prev __attribute__((unused)) = 0;
-static int g_safe_st_boot __attribute__((unused)) = 0;   // safe state this start runs in (plugin_load, after the marker step)
+// safe state this start runs in (plugin_load, after the marker step); oom_fg_off_expire sets it to the state it puts
+// back, so an OOM crash later in the same session records that one as oom_safe_prev. Atomic: the crash handler reads it.
+static int g_safe_st_boot __attribute__((unused)) = 0;
+// the adapt keys of OOMADAPT step 2 (a printf format: oom_safe_prev), one text for every adapt writer
+#define ADAPT_OOM_FG_OFF_KEYS "oom_fg_off = 1\noom_safe_prev = %d\n"
+// FG forced off by the adapt file: 2 consecutive early crashes, or the 2nd OOMADAPT crash (until oom_fg_off_expire)
+static inline __attribute__((unused)) int adapt_fg_forced_off(void)
+{
+    return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off;
+}
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
 // ---- late60 game-allocation quiescence recorder ----
@@ -3012,7 +3021,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
         // the file decides: oom_fg_off_expire removes the key, the crash handler sets the flag and the key together
         g_adapt_oom_fg_off = raw_oom_fg_off;
         g_adapt_oom_safe_prev = raw_oom_fg_off ? raw_oom_safe_prev : 0;
-        if (raw_early_crashes >= 2 || raw_oom_fg_off) {
+        if (adapt_fg_forced_off()) {
             c->framegen = 0;
             c->mode = 0;
         }
@@ -3166,7 +3175,7 @@ static int save_adapt_ini(void)
     if (oom_ad && pos < (int)sizeof(abuf))
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "oom_adapt = 1\n");
     if (oom_fgo && pos < (int)sizeof(abuf))
-        pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "oom_fg_off = 1\noom_safe_prev = %d\n", oom_sp);
+        pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, ADAPT_OOM_FG_OFF_KEYS, oom_sp);
     if (ac.two_buffer > 0 && pos < (int)sizeof(abuf))
         pos += snprintf(abuf + pos, sizeof(abuf) - (size_t)pos, "two_buffer = %d\n", ac.two_buffer);
     if (ac.shave_mode > 0 && pos < (int)sizeof(abuf))
@@ -3994,24 +4003,37 @@ static int safe_marker(int op)   // 0 = exists?, 1 = create, 2 = remove
     return 1;
 }
 
-// OOMADAPT step 2 expiry (adapt key oom_fg_off, written by the 2nd OOMADAPT crash in debug_hooks.h): the first start that
-// reaches INJECT_AFTER_FLIPS + 600 flips without a crash, the "healthy session" of save_adapt_ini, clears the FG-off
-// verdict. Called from both flip counters (gnm and VideoOut), so it also runs on the FG-off start itself, where
-// save_adapt_ini never runs. It drops oom_fg_off / oom_safe_prev and the framegen line (kept with early_crashes >= 2) from
-// the adapt ini and puts the safe state back to oom_safe_prev: the next start offers FG again. oom_adapt stays: a game
-// that still runs out of memory with FG on goes FG off again after one crash. Raw kernel I/O, once per boot.
+// adapt ini line l sets key (oom_fg_off_expire)
 static int adapt_line_key(const char *l, const char *key)
 {
     size_t k = strlen(key);
     return strncmp(l, key, k) == 0 && (l[k] == ' ' || l[k] == '\t' || l[k] == '=');
 }
 static int g_oom_fg_off_expired = 0;   // once per boot
+// OOMADAPT step 2 expiry (adapt key oom_fg_off, written by the 2nd OOMADAPT crash in debug_hooks.h): the first start that
+// reaches INJECT_AFTER_FLIPS + 600 flips without a crash, the "healthy session" of save_adapt_ini, clears the FG-off
+// verdict. Called from both flip counters (gnm and VideoOut), so it also runs on the FG-off start itself, where
+// save_adapt_ini never runs. It drops oom_fg_off / oom_safe_prev and the framegen line (kept with early_crashes >= 2) from
+// the adapt ini and puts the safe state back to oom_safe_prev: the next start offers FG again. oom_adapt stays: a game
+// that still runs out of memory with FG on goes FG off again after one crash. Raw kernel I/O, once per boot. The safe
+// state goes back first and the ini second: a start that dies between them still finds oom_fg_off and runs the
+// expiry again.
 static void oom_fg_off_expire(void)
 {
     if (!g_adapt_oom_fg_off || __atomic_exchange_n(&g_oom_fg_off_expired, 1, __ATOMIC_ACQ_REL)) return;
     int prev = g_adapt_oom_safe_prev;
+    // this session now runs in state prev: a later OOM crash records it as oom_safe_prev, not 2. Stored before the flag
+    // is cleared, so a crash in between keeps the loaded oom_safe_prev (also prev).
+    __atomic_store_n(&g_safe_st_boot, prev, __ATOMIC_RELEASE);
     g_adapt_oom_fg_off = 0;
     g_adapt_oom_safe_prev = 0;
+    if (prev > 0) {
+        safe_state_write(prev);
+    } else {
+        char sp[64];
+        safe_path(sp, sizeof(sp), "state");
+        sceKernelUnlink(sp);
+    }
     char apath[96], in[512], out[512];
     snprintf(apath, sizeof(apath), LOG_DIR "/adapt-%s.ini", g_title_id);
     int fd = sceKernelOpen(apath, 0, 0);
@@ -4035,32 +4057,29 @@ static void oom_fg_off_expire(void)
             sceKernelClose(fd);
         }
     }
-    if (prev > 0) {
-        safe_state_write(prev);
-    } else {
-        char sp[64];
-        safe_path(sp, sizeof(sp), "state");
-        sceKernelUnlink(sp);
-    }
     STAGE("oom_adapt: %u flips without a crash -> the FG-off verdict of the 2nd OOM crash expires (oom_fg_off cleared, "
           "safe state %d): FG is offered again next start", (unsigned)(INJECT_AFTER_FLIPS + 600), prev);
 }
-// OOMADAPT test (LOG_DIR/oom_adapt_test present and not "0", read once in plugin_load): at frame INJECT_AFTER_FLIPS +
-// 180 the start records OOM_ADAPT_MIN_BIG_FAILS refusals of 16 MB+ (the last one now) and writes to address 0x10, so the
-// OOMADAPT crash path runs on a console without a game that runs out of memory. Every start crashes while the file
-// exists; remove it to see the clean start that clears oom_fg_off.
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// OOMADAPT test (dev builds only; LOG_DIR/oom_adapt_test present and not "0", read once in plugin_load): at frame
+// INJECT_AFTER_FLIPS + 180 the start records OOM_ADAPT_MIN_BIG_FAILS refusals of 16 MB+ (the last one now) and writes to
+// address 0x10, so the OOMADAPT crash path runs on a console without a game that runs out of memory. Every start crashes
+// while the file exists; remove it to see the clean start that clears oom_fg_off.
 static int g_oom_adapt_test = 0;
+#endif
 // once per boot from both flip counters: n = that counter after this flip
 static void oom_adapt_flip(uint32_t n)
 {
     if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (g_oom_adapt_test && n == INJECT_AFTER_FLIPS + 180 && __atomic_exchange_n(&g_oom_adapt_test, 0, __ATOMIC_ACQ_REL)) {
         lg("oom_adapt_test: frame %u -> %u refusals of 16 MB+ recorded, writing to 0x10\n", n, OOM_ADAPT_MIN_BIG_FAILS);
         __atomic_store_n(&g_oom_big_fail, OOM_ADAPT_MIN_BIG_FAILS, __ATOMIC_RELEASE);
-        game_oom_stamp(GAME_OOM_MIN_LEN);
+        game_oom_stamp(GAME_OOM_MIN_LEN, 0);
         volatile uintptr_t bad = 0x10;
         *(volatile int *)bad = 1;
     }
+#endif
 }
 
 static void safe_refuse(const char *why)
@@ -6735,7 +6754,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     // apply_reason (session-v1.md "Apply reasons"): the first rule that holds; none: the launcher's token (vs_fill_rt)
     char ar[33] = "";
     if (!g_known_game && !c.framegen) vs_str(ar, sizeof(ar), "UNSUPPORTED_TITLE");
-    else if ((g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off) && !c.framegen) vs_str(ar, sizeof(ar), "CRASH_GUARD_FG_OFF");
+    else if (adapt_fg_forced_off() && !c.framegen) vs_str(ar, sizeof(ar), "CRASH_GUARD_FG_OFF");
     else if (g_safe_never) vs_str(ar, sizeof(ar), "SAFE_GIVEN_UP");
     else if (g_pro_cls_off) vs_str(ar, sizeof(ar), "PRO_CLASSIC_STRIKE");
     else if (g_bw && g_bh && !fg_res_supported(g_bw, g_bh)) snprintf(ar, sizeof(ar), "RES_REJECT_%uX%u", g_bw, g_bh);
@@ -12560,11 +12579,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", 1);
         __atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);
         STAGE("oom_adapt: %s", oom_ad ? "ON (default)" : "OFF");
-        // OOMADAPT test (oom_adapt_flip): opt-in, present = on; forces the crash path at frame INJECT_AFTER_FLIPS + 180
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+        // OOMADAPT test (oom_adapt_flip, dev builds only): opt-in, present = on; forces the crash path at frame
+        // INJECT_AFTER_FLIPS + 180
         g_oom_adapt_test = boot_flag_on(LOG_DIR "/oom_adapt_test");
         if (g_oom_adapt_test)
             STAGE("oom_adapt_test: ON (" LOG_DIR "/oom_adapt_test): this start records %u refused AllocDM of 16 MB+ and "
                   "stops at frame %d to test oom_adapt", OOM_ADAPT_MIN_BIG_FAILS, INJECT_AFTER_FLIPS + 180);
+#endif
         // VALVEFLEX (safe_try_activate): the work block from FlexibleMemory without the 8 MB headroom after the memory
         // valve, opt-in: present = on. It leaves the game 0x48000..0x70000 of FlexibleMemory, and only the AllocDM shave
         // hook gives it back (the game's own MapFlexibleMemory is not hooked). Off: "NO WORK MEM" as before.

@@ -72,13 +72,15 @@ static int g_crash_game_oom = 0;                   // crash handler: this crash 
 // even while another thread holds g_own_alloc (CUSA31991 AC9370: alloc_fail=0, the failing call was not logged).
 static uintptr_t g_self_mod_s = 0, g_self_mod_e = 0;
 static uintptr_t g_self_data_s = 0, g_self_data_e = 0;   // the plugin's own data/bss (probe_guard only)
-// GAME OOM stamp for the crash handler (same clock as its 'us'): the last 0x80020023 returned to the game
-static inline void game_oom_stamp(uint64_t len)
+// GAME OOM stamp for the crash handler (same clock as its 'us'): the last 0x80020023 returned to the game.
+// desc_probe: a descending-size probe (smaller than the last refused request of the same thread and range), refused on
+// purpose by the shave path: stamped as above, but not an OOMADAPT refusal (neither g_oom_big_us nor g_oom_big_fail).
+static inline void game_oom_stamp(uint64_t len, int desc_probe)
 {
     g_game_oom_len = len;
     g_game_oom_flips = g_flips > g_vo_submit_flips ? g_flips : g_vo_submit_flips;
     g_game_oom_us = sceKernelGetProcessTime();
-    if (len >= GAME_OOM_MIN_LEN) {   // OOMADAPT
+    if (len >= GAME_OOM_MIN_LEN && !desc_probe) {   // OOMADAPT
         g_oom_big_us = g_game_oom_us;
         __atomic_add_fetch(&g_oom_big_fail, 1u, __ATOMIC_RELAXED);
     }
@@ -691,7 +693,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         int oom_keep = g_adapt_oom_adapt && g_flips < INJECT_AFTER_FLIPS + 600 &&
                        g_vo_submit_flips < INJECT_AFTER_FLIPS + 600;
         char afbuf[96], fgoff[40] = "";
-        if (g_adapt_oom_fg_off) snprintf(fgoff, sizeof(fgoff), "oom_fg_off = 1\noom_safe_prev = %d\n", g_adapt_oom_safe_prev);
+        if (g_adapt_oom_fg_off) snprintf(fgoff, sizeof(fgoff), ADAPT_OOM_FG_OFF_KEYS, g_adapt_oom_safe_prev);
         snprintf(afbuf, sizeof(afbuf), "%s%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "",
                  oom_keep ? "oom_adapt = 1\n" : "", fgoff);
         const char *afoff = afbuf;
@@ -714,11 +716,12 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             g_adapt_shave2_failed = 1;
             g_adapt_oom_adapt = 1;
             if (second) {
-                if (!g_adapt_oom_fg_off) g_adapt_oom_safe_prev = g_safe_st_boot;   // already FG off: keep the first one
+                // already FG off: keep the first one. g_safe_st_boot: after oom_fg_off_expire, the state it put back
+                if (!g_adapt_oom_fg_off) g_adapt_oom_safe_prev = __atomic_load_n(&g_safe_st_boot, __ATOMIC_ACQUIRE);
                 g_adapt_oom_fg_off = 1;
-                snprintf(fgoff, sizeof(fgoff), "oom_fg_off = 1\noom_safe_prev = %d\n", g_adapt_oom_safe_prev);
+                snprintf(fgoff, sizeof(fgoff), ADAPT_OOM_FG_OFF_KEYS, g_adapt_oom_safe_prev);
             }
-            int fg_off = ec >= 2 || g_adapt_oom_fg_off;
+            int fg_off = adapt_fg_forced_off();   // ec is the loaded g_adapt_early_crashes
             snprintf(afbuf, sizeof(afbuf), "%s%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "", "oom_adapt = 1\n", fgoff);
             int keep_2buf = (g_cfg.present_copy != 2 && (g_cfg.two_buffer > 0 || g_ngame == 2)) ? 1 : 0;
             int keep_vout = (g_cfg.vout_path > 0) ? 1 : 0;
@@ -1712,6 +1715,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         }
     }
 
+    int desc_probe = 0;   // this refused request is a descending-size probe (is_desc_probe below; game_oom_stamp)
     int32_t r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
     if (!g_own_alloc && !g_safe_never && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
@@ -1780,6 +1784,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                              g_shave_last_probe_s == s &&
                              g_shave_last_probe_e == e &&
                              g_shave_last_probe_len > len);
+        desc_probe = is_desc_probe;
         if ((uint32_t)r == 0x80020023u) {
             r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
             if ((uint32_t)r == 0x80020023u && !boot_phase && g_pre_work && g_pre_work_phys >= 0 &&
@@ -1868,7 +1873,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p",
                       len, align, type, (unsigned)r, (r == 0 && phys) ? *phys : 0L, caller);
         if ((uint32_t)r == 0x80020023u) {   // GAME OOM stamp for the crash handler (same clock as its 'us')
-            game_oom_stamp(len);
+            game_oom_stamp(len, desc_probe);
         }
         MP_CALL(mp_on_alloc(r, (r == 0 && phys) ? *phys : 0L, s, e, len, align, type, caller));
         int early_boot = (g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS);
@@ -1904,7 +1909,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x c=%p (game, own_alloc=%d)",
                       len, align, type, (unsigned)r, caller, g_own_alloc);
-        game_oom_stamp(len);
+        game_oom_stamp(len, 0);
         STAGE("game AllocateDirectMemory(len=0x%zx align=0x%zx type=%d range=0x%lx..0x%lx) = 0x%08x caller=%p "
               "(during a plugin request, own_alloc=%d)", len, align, type, s, e, (unsigned)r, caller, g_own_alloc);
     }

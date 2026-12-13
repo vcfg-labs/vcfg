@@ -100,6 +100,7 @@ static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_nga
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static volatile int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0;
 static int g_safe_st_boot = 0;               /* safe state of this start (plugin_load) */
+__HELPERS__
 static size_t g_af_preshave_len = 0;
 static uint64_t g_af_preshave_us = 0;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0, g_dbg_alloc_fail = 0;
@@ -240,9 +241,9 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "oom_fg_off = 1\n"));
     /* refusals below 16 MB never arm OOMADAPT (game_oom_stamp leaves g_oom_big_us 0) */
     g_oom_big_us = 0; g_now_us = 5000000;
-    game_oom_stamp(0x800000u);
+    game_oom_stamp(0x800000u, 0);
     ASSERT(g_oom_big_us == 0 && g_game_oom_us == 5000000);
-    game_oom_stamp(0x1000000u);
+    game_oom_stamp(0x1000000u, 0);
     ASSERT(g_oom_big_us == 5000000);
     g_oom_big_us = 0;
     /* refusal 40 s before the crash: outside the window, the base rules decide */
@@ -338,13 +339,23 @@ int main(void) {
        no OOMADAPT rollback (the ENOMEM keep-2 rule keeps 2/2) */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
     boot(); g_oom_adapt_on = 1; g_sig = 11; g_oom_big_us = 0; g_oom_big_fail = 0; g_flips = 900; g_now_us = 95000000;
-    for (int i = 0; i < 500; i++) game_oom_stamp(0x10000u + (size_t)i * 0x1000u);
+    for (int i = 0; i < 500; i++) game_oom_stamp(0x10000u + (size_t)i * 0x1000u, 0);
     g_dbg_alloc_fail = 500; us = 100000000;
     ASSERT(g_oom_big_fail == 0 && g_oom_big_us == 0);
     sim_crash();
     ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n"));
     ASSERT(!strstr(vfs_adapt, "framegen"));
-    game_oom_stamp(0x1000000u); ASSERT(g_oom_big_fail == 1);
+    game_oom_stamp(0x1000000u, 0); ASSERT(g_oom_big_fail == 1);
+    /* 8 descending-size probes of 16 MB+ refused on purpose by the shave path (is_desc_probe), then a SIGSEGV 5 s after
+       the last one under shave 2: not OOMADAPT refusals, no rollback (the ENOMEM keep-2 rule keeps 2/2) */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n");
+    boot(); g_oom_adapt_on = 1; g_sig = 11; g_oom_big_us = 0; g_oom_big_fail = 0; g_flips = 900; g_now_us = 95000000;
+    for (int i = 0; i < 8; i++) game_oom_stamp(0x8000000u - (size_t)i * 0x800000u, 1);
+    g_dbg_alloc_fail = 8; us = 100000000;
+    ASSERT(g_oom_big_fail == 0 && g_oom_big_us == 0 && g_game_oom_len == 0x4800000u && g_game_oom_us == 95000000);
+    sim_crash();
+    ASSERT(!strstr(vfs_adapt, "oom_adapt") && !strstr(vfs_adapt, "shave2_failed") && strstr(vfs_adapt, "shave_mode = 2\n"));
+    ASSERT(!strstr(vfs_adapt, "framegen"));
     /* step 2 expires: crash, crash, a clean start (720 flips, FG off), then FG is offered again */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave_mode = 2\nreg_mode = 2\n"); vfs_state[0] = 0;
     boot(); g_safe_st_boot = 1; g_oom_big_us = 10000000; g_oom_big_fail = 1; g_dbg_alloc_fail = 3; us = 25000000; g_flips = 3000;
@@ -379,6 +390,19 @@ int main(void) {
     boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
     ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "early_crashes = 2\n") && !strstr(vfs_adapt, "oom_fg_off"));
     boot(); ASSERT(!g_cfg.framegen);
+    /* expiry, then a 2nd OOM crash in the same session (no boot in between): oom_safe_prev is the state the expiry put
+       back, not 2, so the next expiry offers FG again */
+    snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\nshave_mode = 0\nreg_mode = 0\noom_adapt = 1\nframegen = 0\noom_fg_off = 1\noom_safe_prev = 1\n");
+    snprintf(vfs_state, sizeof(vfs_state), "2\n");
+    boot(); g_safe_st_boot = 2; ASSERT(!g_cfg.framegen && g_adapt_oom_fg_off && g_adapt_oom_safe_prev == 1);
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(g_safe_st_boot == 1 && strcmp(vfs_state, "1") == 0 && !strstr(vfs_adapt, "oom_fg_off") && !strstr(vfs_adapt, "framegen"));
+    g_oom_big_us = 10000000; us = 25000000; g_flips = 30000; sim_crash();
+    ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 1\n") && strstr(vfs_adapt, "framegen = 0\n") && strcmp(vfs_state, "2\n") == 0);
+    boot(); g_safe_st_boot = 2; ASSERT(!g_cfg.framegen && g_adapt_oom_safe_prev == 1);
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(strcmp(vfs_state, "1") == 0 && !strstr(vfs_adapt, "oom_fg_off"));
+    boot(); ASSERT(g_cfg.framegen);
     g_oom_big_us = 0; g_oom_big_fail = 0;
     /* CUSA10237 (testing = 1 in the launcher) with the default: SIGILL, alloc_fail=17 -> keep-2, not OOMADAPT (a rollback
        to 0 re-adds the 32 MB g_pre_mem: the 2->0->2 oscillation) */
@@ -418,7 +442,10 @@ def check_fix1_behaviour() -> int:
     exp_b = MAIN_C.index("static void safe_refuse(const char *why)")
     expire = MAIN_C[exp_a:exp_b]
     expire = re.sub(r"^static int safe_marker\(int op\).*?^}\n", "", expire, flags=re.S | re.M)
-    src = HARNESS.replace("__SIGNAME__", c_function(HOOKS_H, "sig_name_str")).replace("__STAMP__", stamp).replace("__STRUCT__", struct).replace("__FUNCS__", funcs).replace("__CRASH__", crash).replace("__EXPIRE__", expire)
+    km = re.search(r"^#define ADAPT_OOM_FG_OFF_KEYS [^\n]+", MAIN_C, re.M)
+    assert km, "ADAPT_OOM_FG_OFF_KEYS not found"
+    helpers = km.group(0) + "\n" + c_function(MAIN_C, "adapt_fg_forced_off")
+    src = HARNESS.replace("__SIGNAME__", c_function(HOOKS_H, "sig_name_str")).replace("__STAMP__", stamp).replace("__STRUCT__", struct).replace("__FUNCS__", funcs).replace("__CRASH__", crash).replace("__EXPIRE__", expire).replace("__HELPERS__", helpers)
     out = pathlib.Path(tempfile.mkdtemp(prefix="adapt_rollback_"))
     (out / "t.c").write_text(src, encoding="utf-8")
     subprocess.run([cc, "-std=gnu11", "-O0", "-w", "-I", str(ROOT / "overlay"), str(out / "t.c"), "-o", str(out / "t")],

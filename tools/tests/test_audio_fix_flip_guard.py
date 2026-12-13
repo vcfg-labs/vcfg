@@ -49,6 +49,7 @@ AUDIO = PRELUDE + r"""
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev;
+#define ADAPT_OOM_FG_OFF_KEYS "oom_fg_off = 1\noom_safe_prev = %d\n"   /* main.c */
 static int g_af_adapt_overridden;
 static size_t g_af_preshave_len;
 static uint64_t g_af_preshave_us = 10000000, us = 10040000;   /* field: crash ~40 ms after the pre-shave */
@@ -376,6 +377,7 @@ static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
+static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static volatile int g_detected_60fps, g_gv_cal_winner = -1;
 static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
