@@ -1865,11 +1865,35 @@ static int vov_ready(void)
     if (!mem && !no_flex && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     if (!mem && !no_flex) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     // Canvas mode keeps DirectMemory under the hard CV_LIMIT budget: never take DirectMemory for the overlay there.
-    if (!is_cusa06782() && !g_canvas_mode) {
-        if (!mem && !g_mem_tight) { vsz = (VOV_MEM_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0 /*WB_ONION*/); }
-        if (!mem && !g_mem_tight) { vsz = (4u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0); }
-        if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
-        if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u)) { vsz = min_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
+    int dm_try = !is_cusa06782() && !g_canvas_mode;
+    size_t dm_cap = (size_t)-1;
+    if (dm_try && no_flex) {
+        // Retried while the flag is set (the menu waits), and every failed alloc_dm writes klog + STAGE: one round per
+        // 60 flips at most, and only the sizes the largest free DirectMemory block holds (third Fable review).
+        static int s_nf_tried;
+        static uint32_t s_nf_at;
+        uint32_t now = __atomic_load_n(&g_flips, __ATOMIC_ACQUIRE);
+        if (s_nf_tried && now - s_nf_at < 60u) {
+            dm_try = 0;
+        } else {
+            s_nf_tried = 1;
+            s_nf_at = now;
+            dm_cap = dm_avail(0x10000);
+        }
+    }
+    if (dm_try) {
+        int prev_no_flex = g_dm_no_flex;
+        if (no_flex) g_dm_no_flex = 1;   // alloc_dm_range falls back to FlexibleMemory otherwise
+        const size_t big_vsz = (VOV_MEM_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
+        const size_t quad_vsz = (4u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
+        if (!mem && !g_mem_tight && big_vsz <= dm_cap) { vsz = big_vsz; mem = alloc_dm(vsz, 0x10000, 0 /*WB_ONION*/); }
+        if (!mem && !g_mem_tight && quad_vsz <= dm_cap) { vsz = quad_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
+        if (!mem && !g_mem_tight && dbl_full_vsz <= dm_cap) { vsz = dbl_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
+        if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u) && min_full_vsz <= dm_cap) {
+            vsz = min_full_vsz;
+            mem = alloc_dm(vsz, 0x10000, 0);
+        }
+        g_dm_no_flex = prev_no_flex;
     }
     if (!mem && !no_flex) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
     if (!mem && no_flex) {   // not for good: the flag clears when the work block goes (release_early_work, work_dm_got)
