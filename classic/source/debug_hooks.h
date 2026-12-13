@@ -51,11 +51,14 @@ static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (
 #define GAME_OOM_CRASH_WINDOW_US 50000ull       // crash within 50 ms of the refusal
 #define GAME_OOM_MIN_LEN         0x1000000u     // refused chunk of 16 MB or more
 #define GAME_OOM_KEEP2_WINDOW_US 10000000ull    // SELF-ADAPT keep-2: crash within 10 s of the refusal
-// OOMADAPT (flag LOG_DIR/oom_adapt, read once in plugin_load): Unity-style self-adapt for a game that runs out of
-// DirectMemory. A SIGSEGV within OOM_ADAPT_WINDOW_US of a refused AllocDM of GAME_OOM_MIN_LEN or more writes the
-// adapt ini so the next start runs shave_mode 0 (shave2_failed = 1); the next such crash, already on that rollback,
-// also writes framegen = 0 (early_crashes = 2, as the CUSA11456 rule). Off: the rules below are unchanged.
+// OOMADAPT (on by default; flag LOG_DIR/oom_adapt holding "0" turns it off, read once in plugin_load): Unity-style
+// self-adapt for a game that runs out of DirectMemory. A SIGSEGV, SIGILL or SIGBUS within OOM_ADAPT_WINDOW_US of a
+// refused AllocDM of GAME_OOM_MIN_LEN or more, or after OOM_ADAPT_MIN_FAILS refused AllocDM this boot (g_dbg_alloc_fail,
+// beta19 field: CUSA01967 / CUSA10211 / CUSA28561 crash minutes after the last big refusal), writes the adapt ini so the
+// next start runs shave_mode 0 (shave2_failed = 1); the next such crash, already on that rollback, also writes
+// framegen = 0 (early_crashes = 2, as the CUSA11456 rule). Off: the rules below are unchanged.
 #define OOM_ADAPT_WINDOW_US 30000000ull         // crash within 30 s of the last big refusal
+#define OOM_ADAPT_MIN_FAILS 8u                  // or any time after this many refused AllocDM
 static volatile int g_oom_adapt_on __attribute__((unused)) = 0;
 static volatile uint64_t g_oom_big_us __attribute__((unused)) = 0;          // sceKernelGetProcessTime() of the last refusal >= GAME_OOM_MIN_LEN
 static volatile uint64_t g_game_oom_us = 0;        // sceKernelGetProcessTime() of the last 0x80020023 to the game
@@ -675,17 +678,26 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                          g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom &&
                          g_dbg_alloc_fail == 0u;
         if (af_off_new) g_adapt_audio_fix_off = 1;
-        // every O_TRUNC writer below keeps audio_fix_off and oom_adapt (the latter marks that an OOMADAPT rollback ran)
+        // every O_TRUNC writer below keeps audio_fix_off and oom_adapt (the latter: an OOMADAPT rollback ran).
+        // oom_adapt as save_adapt_ini (main.c) keeps it: not after a healthy session (600 flips past injection), which
+        // dropped it from the file; g_adapt_oom_adapt stays set for this boot and is no longer cleared by a reload.
+        int oom_keep = g_adapt_oom_adapt && g_flips < INJECT_AFTER_FLIPS + 600 &&
+                       g_vo_submit_flips < INJECT_AFTER_FLIPS + 600;
         char afbuf[48];
         snprintf(afbuf, sizeof(afbuf), "%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "",
-                 g_adapt_oom_adapt ? "oom_adapt = 1\n" : "");
+                 oom_keep ? "oom_adapt = 1\n" : "");
         const char *afoff = afbuf;
         int adapt_written = 0;
         uint64_t big_us = g_oom_big_us;
-        if (g_oom_adapt_on && sig == 11 && big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US &&
-            !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782")) {
+        int oom_win = big_us && us >= big_us && us - big_us <= OOM_ADAPT_WINDOW_US;
+        if (g_oom_adapt_on && (sig == 11 || sig == 4 || sig == 10) && (oom_win || g_dbg_alloc_fail >= OOM_ADAPT_MIN_FAILS) &&
+            !vcfg_in_family(g_title_id, "CUSA11456") && !VCFG_TITLE_IS(g_title_id, "CUSA06782") &&
+            !VCFG_TITLE_IS(g_title_id, "CUSA10237") && !(g_cfg.shave_mode < 2 && !g_adapt_shave2_failed)) {
             // OOMADAPT: the CUSA11456 family never runs shave 0 and CUSA06782 maps shave2_failed back to 2: both keep
-            // their own rules. A crash already on the shave-0 rollback is the second one: FG off as well.
+            // their own rules. CUSA10237 keeps the ENOMEM keep-2 rule below (a rollback to 0 re-adds the 32 MB g_pre_mem:
+            // the 2->0->2 oscillation). A start below shave 2 that never failed on 2 takes the base 0->2 step below
+            // first (OOMADAPT would leave it on 0 and turn FG off on the next crash). A crash already on the shave-0
+            // rollback is the second one: FG off as well.
             // second = an earlier OOMADAPT rollback ran (oom_adapt key): shave2_failed alone also comes from a non-OOM rollback
             int second = g_adapt_oom_adapt > 0;
             int ec = g_adapt_early_crashes;
@@ -717,10 +729,15 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 int fd_s = sceKernelOpen(spath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
                 if (fd_s >= 0) { sceKernelWrite(fd_s, "2\n", 2); sceKernelClose(fd_s); }
             }
+            char why[64];
+            if (oom_win)
+                snprintf(why, sizeof(why), "%llu ms after a refused AllocDM of 16 MB+", (unsigned long long)((us - big_us) / 1000ull));
+            else
+                snprintf(why, sizeof(why), "after %u refused AllocDM", (unsigned)g_dbg_alloc_fail);
             crash_write_both(fd_c, fd_b,
-                "  SELF-ADAPT: oom_adapt: SIGSEGV %llu ms after a refused AllocDM of 16 MB+ (last refusal len=0x%zx, flips=%u alloc_fail=%u) "
+                "  SELF-ADAPT: oom_adapt: %s %s (last refusal len=0x%zx, flips=%u alloc_fail=%u) "
                 "-> shave_mode=0 (shave2_failed=1)%s in %s for next start\n",
-                (unsigned long long)((us - big_us) / 1000ull), (size_t)g_game_oom_len, g_flips, g_dbg_alloc_fail,
+                sig_name_str(sig), why, (size_t)g_game_oom_len, g_flips, g_dbg_alloc_fail,
                 (ec >= 2) ? " framegen=0 (2nd OOM crash)" : "", apath);
         } else if (vcfg_in_family(g_title_id, "CUSA11456") &&
             ((g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600) || g_dbg_alloc_fail > 0)) {
@@ -1060,6 +1077,32 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     g_own_alloc--;
     STAGE("memory valve (step 2 hibernation): drained GPU (waits=%u) and released g_work_phys at flip %u",
           g_gpu_drain_waits, g_hibernated_at_flip);
+    return 1;
+}
+
+// The work block safe_try_activate took from FlexibleMemory after the memory valve (g_valve_flex_work 1) goes back to a
+// game FlexibleMemory tail that does not fit otherwise: FG pauses like in hibernate_work_dm, and
+// try_recover_hibernated_work_at brings it back from DirectMemory only (state 2). Returns 1 when it was released.
+static int hibernate_flex_work(void)
+{
+    if (g_valve_flex_work != 1 || !g_pre_work || g_pre_work_phys >= 0) return 0;
+    g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
+    valve_hibernate_and_drain_gpu();
+    __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
+    // 2 before the release: release_early_work clears 1 once the block is gone, and the flag must not read 0 (the
+    // overlay or recovery taking FlexibleMemory) while the block goes to the game (third Fable review).
+    g_valve_flex_work = 2;
+    g_own_alloc++;
+    release_early_work();
+    g_own_alloc--;
+    if (g_pre_work) {   // the GPU still reads it: FG stays paused, recovery hands it back after 180 flips
+        g_valve_flex_work = 1;
+        STAGE("memory valve: FlexibleMemory work block NOT released for the game tail at flip %u (waits=%u)",
+              g_hibernated_at_flip, g_gpu_drain_waits);
+        return 0;
+    }
+    STAGE("memory valve: FlexibleMemory work block released for the game tail at flip %u (waits=%u), FG paused",
+          g_hibernated_at_flip, g_gpu_drain_waits);
     return 1;
 }
 
@@ -1441,6 +1484,31 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
             release_pbuf();
             fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         }
+        // Which shave below runs (real part + tail, or the tail-only chunk), decided before the FlexibleMemory work
+        // block goes to the game: a shave refused after the give-back (descending-size probe, no plugin DirectMemory
+        // block in the range, shave14) would leave FG paused for the session (second Fable review). Both helpers
+        // look at DirectMemory blocks only: releasing the FlexibleMemory work block does not change them.
+        int real_shave = shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
+                         (boot_phase || post_menu_world_arena || shave_plugin_holds_dm_in(s, e)) &&
+                         !(cusa04529_audio_fix() && len == AUDIO_FIX_TAIL && type == 0) &&
+                         !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
+        int tail_only = !real_shave && shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
+                        !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
+                        (g_pre_mem || g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) &&
+                        ((g_pre_mem && len <= g_pre_size && already_shaved + len <= g_pre_size) ||
+                         ((g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) && len <= 0x1000000u &&
+                          already_shaved + len <= max_total_shave)) &&
+                        (!is_desc_probe || len <= 0x400000u);
+        int s14_on = g_s14_state == 1 && g_pre_size >= S14_KEEP;
+        int s14_shape = boot_phase && shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
+                        !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
+        int gave_work = 0;
+        if (fq == 0 && flex_av < need_tail && (real_shave || tail_only) && g_valve_flex_work == 1 && g_pre_work &&
+            g_pre_work_phys < 0 && flex_av + g_pre_work_sz >= need_tail &&
+            (!s14_on || (s14_shape && flex_av + g_pre_work_sz >= need_tail + S14_FLEX_FLOOR)) &&
+            (gave_work = hibernate_flex_work()) != 0) {
+            fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
+        }
         int flex_ok = (fq != 0 || flex_av >= need_tail);
         if (!flex_ok) {
             return (int32_t)0x80020023u;
@@ -1453,10 +1521,8 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         // flex_av >= need_tail + 0x1800000 - S14_EXTRA = need_tail + S14_FLEX_FLOOR. A query error or a shorter pool
         // falls back: step 5 shrinks the reserve to 8 MiB and shaves as without shave14. Only a real shave (not the
         // synthetic tail-only chunk) uses it.
-        if (g_s14_state == 1 && g_pre_size >= S14_KEEP) {
-            int s14_ok = boot_phase && fq == 0 && flex_av >= need_tail + S14_FLEX_FLOOR &&
-                         shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
-                         !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
+        if (s14_on) {
+            int s14_ok = s14_shape && fq == 0 && flex_av >= need_tail + S14_FLEX_FLOOR;
             if (!s14_ok) {
                 g_s14_state = -1;
                 STAGE("shave14: FlexibleMemory 0x%zx (q=0x%08x) for tail 0x%zx + floor 0x%x, real part 0x%zx -> back to the "
@@ -1470,15 +1536,15 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         // plugin's reserve) and later only when a DirectMemory block the plugin really holds lies in the range the
         // game asked: otherwise the refusal is the game's own (second review, A1 d; 109 boot traces and 46 audio_fix
         // cases do not need more).
-        if (shave_av >= 0x4000u && (len >= 0x100000u || has_large_arena_shave) &&
-            (boot_phase || post_menu_world_arena || shave_plugin_holds_dm_in(s, e)) &&
-            !(cusa04529_audio_fix() && len == AUDIO_FIX_TAIL && type == 0) &&
-            !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u)) {
+        if (real_shave) {
             int32_t sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                        s, e, shave_av, align, type, phys);
             if (sr == 0 && phys) {
                 record_shave_entry(*phys, shave_av, len, type);
                 g_mem_tight = 1;
+                // The work block went to an earlier tail whose real part the kernel refused (state 1, no block): this
+                // tail now maps that FlexibleMemory, so recovery must not take it back (third Fable review).
+                if (g_valve_flex_work == 1 && !g_pre_work && len > shave_av) g_valve_flex_work = 2;
                 if (g_s14_state == 1) {
                     g_s14_tail_extra = (len - shave_av) < S14_EXTRA ? (len - shave_av) : S14_EXTRA;
                     STAGE("shave14: arena tail 0x%zx = 0x%zx with an 8 MiB reserve + 0x%zx for the 2nd buffer; flex_av "
@@ -1490,12 +1556,10 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                       len, shave_av, *phys, len - shave_av, reserve);
                 return 0;
             }
-        } else if (shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
-                   !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
-                   (g_pre_mem || g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) &&
-                   ((g_pre_mem && len <= g_pre_size && already_shaved + len <= g_pre_size) ||
-                    ((g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) && len <= 0x1000000u && already_shaved + len <= max_total_shave)) &&
-                   (!is_desc_probe || len <= 0x400000u)) {
+            // The kernel refused the real part after the work block went to the game: the game gets the refusal, and
+            // recovery may take FlexibleMemory again after 180 flips (state 1, not 2) so FG does not stay paused.
+            if (gave_work) g_valve_flex_work = 1;
+        } else if (tail_only) {
             {
                 // Exact final chunk (or runtime streaming chunk up to 16 MB) when 0 bytes of unallocated DirectMemory
                 // remain outside our scanout buffers, and not an intermediate step of a descending-size probe loop:
@@ -1524,6 +1588,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                 if (phys) *phys = syn_phys;
                 record_shave_entry(syn_phys, 0, len, type);
                 g_mem_tight = 1;
+                if (g_valve_flex_work == 1 && !g_pre_work) g_valve_flex_work = 2;   // as for the real shave above
                 STAGE("arena shave #%d (tail-only chunk) OK: game asked len=0x%zx, synthetic phys=0x%lx (backed by flex on map)",
                       g_shave_n, len, syn_phys);
                 return 0;
@@ -1547,6 +1612,9 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
     if (g_pre_work && g_pre_work_phys > 0 && g_pre_work_phys < e && g_pre_work_phys + (long)g_pre_work_sz > s &&
         !(eff_align >= 0x200000u && g_pre_work_phys + (long)g_pre_work_sz <= g_low_sub2mb_end)) {
         release_early_work();
+        // safe_try_activate: the work block may come from FlexibleMemory. Not after the canvas pool (g_pre_work in
+        // canvas mode).
+        if (!g_pre_work && !g_canvas_mode) g_valve_work_yielded = 1;
         rel_any = 1;
     }
     if (g_pre_gpu && g_pre_gpu_phys > 0 && g_pre_gpu_phys < e && g_pre_gpu_phys + (long)g_gpu_sz > s &&

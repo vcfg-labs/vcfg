@@ -1093,6 +1093,15 @@ static void canvas_np_drop(void)
     g_cv_np_scan = 0; g_np_mem = 0;   // poolbig: the pool scanout is forgotten with the layout (the pool stays mapped)
 }
 #endif
+// memory valve step 1 (yield_early_dm_in_range, debug_hooks.h) gave the boot work block to the game this start. At frame
+// 120 safe_try_activate may then take the work block from FlexibleMemory without the 8 MB headroom (CUSA17722 base PS4:
+// the valve fired at boot, free DirectMemory at frame 120 0x110000 against WORK_SZ_8 0x190000, FlexibleMemory 0x200000).
+static int g_valve_work_yielded = 0;
+// The work block came from FlexibleMemory on that path (1); 2: it was given back to a game allocation (shave_game_alloc
+// tail) and stays out of FlexibleMemory. While set, the overlay takes no FlexibleMemory either (vov_ready).
+// release_early_work clears 1 once the block is gone; hibernate_flex_work sets 2 before its release (1 again if the
+// block stays).
+static int g_valve_flex_work = 0;
 static void release_early_work(void)
 {
     if (canvas_release_blocked()) return;
@@ -1105,6 +1114,9 @@ static void release_early_work(void)
     g_work = NULL;
     g_work_garlic = 0;
     pyr_cache_invalidate();
+    // safe_refuse, ladder_enter_scan_only, shutdown: the FlexibleMemory work block is gone, the overlay may use
+    // FlexibleMemory again. 2 stays: the game holds that memory (hibernate_flex_work).
+    if (!g_pre_work && g_valve_flex_work == 1) g_valve_flex_work = 0;
 }
 static void release_early_gpu(void)
 {
@@ -1380,6 +1392,16 @@ static void *alloc_pbuf_history(size_t surf_sz)
     return NULL;
 }
 
+// A DirectMemory work block again: the FlexibleMemory path after the memory valve (safe_try_activate, vov_ready,
+// try_recover_hibernated_work_at) is over.
+static void *work_dm_got(void *w, size_t wsz)
+{
+    g_pre_work_sz = wsz;
+    g_work = (uint8_t *)w;
+    g_valve_work_yielded = g_valve_flex_work = 0;
+    return w;
+}
+
 static void *alloc_work_early(size_t wsz, int type)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
@@ -1390,24 +1412,25 @@ static void *alloc_work_early(size_t wsz, int type)
         long page_base = g_pre_gpu_phys & ~0x1FFFFFL;
         if (g_pre_gpu_phys - page_base >= (long)wsz) {
             void *w = alloc_dm_range(page_base, g_pre_gpu_phys, wsz, 0x10000, type, &g_pre_work_phys);
-            if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+            if (w) return work_dm_got(w, wsz);
         }
         long end_gpu = g_pre_gpu_phys + (long)g_gpu_sz;
         long next_2mb = (end_gpu + 0x1FFFFFL) & ~0x1FFFFFL;
         if (next_2mb - end_gpu >= (long)wsz) {
             void *w = alloc_dm_range(end_gpu, next_2mb, wsz, 0x10000, type, &g_pre_work_phys);
-            if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+            if (w) return work_dm_got(w, wsz);
         }
     }
     // 2. Otherwise, if g_pre_mem was placed at the top of the pool (e.g. CUSA17419), place work right below g_pre_mem
     //    at the top so the game's contiguous arena from 0 upward is not fragmented at its start.
     if (g_pre_mem && g_pre_mem_phys >= 0x200000L) {
         void *w = alloc_dm_range(g_pre_mem_phys - 0x200000L, g_pre_mem_phys, wsz, 0x10000, type, &g_pre_work_phys);
-        if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+        if (w) return work_dm_got(w, wsz);
     }
     // 3. Fallback: anywhere in the pool (or FlexibleMemory via alloc_flex_gpu if DirectMemory is exhausted).
     void *w = alloc_dm_range(0, (long)dm_sz, wsz, 0x10000, type, &g_pre_work_phys);
-    if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+    if (w) return work_dm_got(w, wsz);
+    if (g_valve_flex_work == 2) return NULL;   // that FlexibleMemory went to a game tail (hibernate_flex_work)
     w = alloc_flex_gpu(wsz, 0x10000);
     if (w) { g_pre_work_phys = -1L; g_pre_work_sz = wsz; g_work = (uint8_t *)w; }
     return w;
@@ -1457,7 +1480,7 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
     } else if (dm2m >= 0x400000u || dm_avail(0x10000u) >= wsz) {
         w = alloc_work_early(wsz, 3 /*WC_GARLIC*/);
         if (!w) w = alloc_work_early(wsz, 0 /*WB_ONION*/);
-    } else {
+    } else if (g_valve_flex_work != 2) {   // 2: the game holds that FlexibleMemory now (shave_game_alloc tail)
         w = alloc_flex_gpu(wsz, 0x10000u);
         if (w) {
             g_pre_work_phys = -1L;
@@ -1835,17 +1858,53 @@ static int vov_ready(void)
     const size_t min_full_vsz = (VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; // 0x60000 (384 KB): full 720 px height (fits all 11 rows)
     const size_t dbl_full_vsz = (2u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
     size_t vsz = ((g_mem_tight ? dbl_full_vsz : VOV_MEM_SZ) + 0xFFFFu) & ~(size_t)0xFFFFu;
-    void *mem = alloc_flex_gpu(vsz, 0x10000);
-    if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
-    if (!mem) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
+    // The work block took FlexibleMemory without headroom after the memory valve (g_valve_flex_work): what is left
+    // is the game's. The overlay then comes from DirectMemory or not at all.
+    int no_flex = g_valve_flex_work != 0;
+    void *mem = no_flex ? NULL : alloc_flex_gpu(vsz, 0x10000);
+    if (!mem && !no_flex && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
+    if (!mem && !no_flex) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     // Canvas mode keeps DirectMemory under the hard CV_LIMIT budget: never take DirectMemory for the overlay there.
-    if (!is_cusa06782() && !g_canvas_mode) {
-        if (!mem && !g_mem_tight) { vsz = (VOV_MEM_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0 /*WB_ONION*/); }
-        if (!mem && !g_mem_tight) { vsz = (4u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0); }
-        if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
-        if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u)) { vsz = min_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
+    int dm_try = !is_cusa06782() && !g_canvas_mode;
+    size_t dm_cap = (size_t)-1;
+    if (dm_try && no_flex) {
+        // Retried while the flag is set (the menu waits), and every failed alloc_dm writes klog + STAGE: one round per
+        // 60 flips at most, and only the sizes the largest free DirectMemory block holds (third Fable review).
+        static int s_nf_tried;
+        static uint32_t s_nf_at;
+        uint32_t now = __atomic_load_n(&g_flips, __ATOMIC_ACQUIRE);
+        if (s_nf_tried && now - s_nf_at < 60u) {
+            dm_try = 0;
+        } else {
+            s_nf_tried = 1;
+            s_nf_at = now;
+            dm_cap = dm_avail(0x10000);
+        }
     }
-    if (!mem) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
+    if (dm_try) {
+        int prev_no_flex = g_dm_no_flex;
+        if (no_flex) g_dm_no_flex = 1;   // alloc_dm_range falls back to FlexibleMemory otherwise
+        const size_t big_vsz = (VOV_MEM_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
+        const size_t quad_vsz = (4u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
+        if (!mem && !g_mem_tight && big_vsz <= dm_cap) { vsz = big_vsz; mem = alloc_dm(vsz, 0x10000, 0 /*WB_ONION*/); }
+        if (!mem && !g_mem_tight && quad_vsz <= dm_cap) { vsz = quad_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
+        if (!mem && !g_mem_tight && dbl_full_vsz <= dm_cap) { vsz = dbl_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
+        if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u) && min_full_vsz <= dm_cap) {
+            vsz = min_full_vsz;
+            mem = alloc_dm(vsz, 0x10000, 0);
+        }
+        g_dm_no_flex = prev_no_flex;
+    }
+    if (!mem && !no_flex) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
+    if (!mem && no_flex) {   // not for good: the flag clears when the work block goes (release_early_work, work_dm_got)
+        static int s_noflex_logged;
+        if (!s_noflex_logged) {
+            s_noflex_logged = 1;
+            lg("overlay: no DirectMemory, FlexibleMemory kept for the game: menu waits\n");
+        }
+        __atomic_store_n(&g_vov_state, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (!mem) {
         __atomic_store_n(&g_vov_state, -1, __ATOMIC_RELEASE);
         lg("overlay: no memory, menu disabled\n");
@@ -2894,7 +2953,9 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     if (is_adapt) {
         g_adapt_early_crashes = raw_early_crashes;
         g_adapt_audio_fix_off = raw_audio_fix_off;
-        g_adapt_oom_adapt = raw_oom_adapt;
+        // Only raised here, never cleared: a reload after save_adapt_ini dropped the key (healthy session) must not turn
+        // this boot's latch off. An OOM crash later in the same session is still the second one (CUSA01967: 17 min).
+        if (raw_oom_adapt) g_adapt_oom_adapt = 1;
         if (raw_early_crashes >= 2) {
             c->framegen = 0;
             c->mode = 0;
@@ -2982,7 +3043,8 @@ static int save_adapt_ini(void)
     ac.gv_conv = -1;
     load_adapt_ini(&ac, NULL);
     int prev_ec = g_adapt_early_crashes;
-    if (g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600) {
+    int healthy = g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600;
+    if (healthy) {
         g_adapt_early_crashes = 0;
     }
     if (g_mem_hibernate_count > 0 && !g_adapt_shave2_failed) {
@@ -3007,10 +3069,14 @@ static int save_adapt_ini(void)
         ac.gv_conv = g_gv_cal_winner;
     }
     int cur_ec = g_adapt_early_crashes;
-    int oom_ad = g_adapt_oom_adapt ? 1 : 0;
+    // oom_adapt leaves the file after a healthy session (600 flips past injection), as early_crashes does, so a later
+    // OOM crash is a first one again. g_adapt_oom_adapt stays set for this boot: an OOM crash later in this same session
+    // (CUSA01967: 17 min) is still the second one, and the crash writer puts the key back.
+    int oom_ad = (g_adapt_oom_adapt && !healthy) ? 1 : 0;
+    int oom_drop = g_adapt_oom_adapt && healthy;   // the loaded file holds the key: rewrite it even if nothing else is left
     int af_off = g_adapt_audio_fix_off ? 1 : 0;   // not reset after 600 flips: a pre-shave crash is a title/console property
     if (!ac.two_buffer && !ac.shave_mode && !ac.reg_mode && !ac.pace_order &&
-        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !oom_ad && !af_off) {
+        !ac.post_mid && !ac.vout_path && ac.gv_conv < 0 && !cur_ec && !prev_ec && !oom_ad && !oom_drop && !af_off) {
         return 0;
     }
     uint32_t sig = 2166136261u;
@@ -3477,20 +3543,23 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
     while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
     return *t != '0';
 }
-// GOVDEPTH / OOMADAPT boot flags: 1 when the file exists and its text is on (ss_flag_text), read once in plugin_load
-static int boot_flag_on(const char *path)
+// GOVDEPTH / OOMADAPT boot flags, read once in plugin_load: the file's text decides (ss_flag_text); no file = absent
+static int boot_flag_read(const char *path, int absent)
 {
     char t[8] = {0};
     int fd = sceKernelOpen(path, 0, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return absent;
     long n = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
     sceKernelClose(fd);
     return ss_flag_text(n > 0 ? t : "");
 }
+// GOVDEPTH: 1 when the file exists and its text is on
+static int boot_flag_on(const char *path) { return boot_flag_read(path, 0); }
 // FLAGLINE: one boot line for each of the nine flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
 // classic_lean, gov_depth, oom_adapt, scan_tail) that is present in LOG_DIR; other flag files get no line. Written once
 // in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
-// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt).
+// a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt;
+// oom_adapt is on without its file).
 static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
                                            "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
 // "FLAG <name>=<value> read": value = the file's first line without the blanks around it (at most 15 characters, a
@@ -5541,13 +5610,20 @@ static void safe_try_activate(uint32_t handle)
     // Use early pre-reserved buffers if they survived boot; otherwise use FlexibleMemory first for stream_3buf titles
     // so late activation consumes 0 extra bytes of DirectMemory.
     size_t safe_flex_av = 0;
+    // The memory valve gave our boot work block to the game (g_valve_work_yielded): the game's allocation is placed and
+    // the work block no longer fits in DirectMemory. Classic then takes it from FlexibleMemory (below) without the 8 MB
+    // headroom beside it (CUSA17722 base PS4: DirectMemory 0x110000, FlexibleMemory 0x200000 at frame 120). 0x48000
+    // more covers the alignment retry of the work map (0x19C000) and a gpu block that falls back to flex (0x3C000).
+    int valve_work_flex = 0;
+    const size_t flex_need = WORK_SZ_8 + 0x48000u;
     int safe_fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&safe_flex_av);
     if (!g_pre_work &&
 #ifdef VCFG_NETPOOL
         !(g_cv_np & CV_NP_SCRATCH) &&   // netpool: the work block is the pool's scratch group (np_fit checked the rest)
 #endif
         dm_avail(0x10000) < WORK_SZ_8 &&
-        safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u) {
+        safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u &&
+        !(valve_work_flex = !g_canvas_mode && g_valve_work_yielded && safe_flex_av >= flex_need)) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "NO WORK MEM");
             ladder_memo_classic_step4("NO WORK MEM");
@@ -5556,6 +5632,10 @@ static void safe_try_activate(uint32_t handle)
         safe_refuse("NO WORK MEM");
         return;
     }
+    if (valve_work_flex)
+        STAGE("safe mode frame %u: work block after the memory valve: DirectMemory 0x%zx < 0x%x, from FlexibleMemory "
+              "(free 0x%zx, 0x%zx left; no 8 MB headroom)", g_flips, dm_avail(0x10000), WORK_SZ_8, safe_flex_av,
+              safe_flex_av - WORK_SZ_8);
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_arm(m, nm, one);   // scan_tail: before the canvas pool is sized
 #endif
@@ -5639,7 +5719,7 @@ static void safe_try_activate(uint32_t handle)
             return;
         }
     }
-    if (!g_canvas_mode && !g_pre_work && stream_3buf) {
+    if (!g_canvas_mode && !g_pre_work && (stream_3buf || valve_work_flex)) {
         g_pre_work = alloc_flex_gpu(WORK_SZ_8, 0x10000);
         g_pre_work_phys = -1;
         g_pre_work_sz = g_pre_work ? WORK_SZ_8 : 0;
@@ -5651,6 +5731,7 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_canvas_mode && !g_pre_work) g_pre_work = alloc_work_early(WORK_SZ_8, 0);
     if (!g_pre_work) { safe_refuse("NO WORK MEM"); return; }
+    if (valve_work_flex && g_pre_work_phys < 0) g_valve_flex_work = 1;
     int base = free_end - nm;   // top of the available index range: the game's own indices stay free
     if (base < free_base) { canvas_lite_drop(); safe_refuse("NO INDICES"); return; }
     void *ext[8];
@@ -12331,17 +12412,22 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
 #endif
         }
-        // GOVDEPTH (canvas_live.h cv_gov_depth_counts) and OOMADAPT (debug_hooks.h crash handler): present = on, "0" = off
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off
         if (boot_flag_on(LOG_DIR "/gov_depth")) {
             __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
             STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
                   "canvas GPU time is over 25%% of the game period");
         }
-        if (boot_flag_on(LOG_DIR "/oom_adapt")) {
-            __atomic_store_n(&g_oom_adapt_on, 1, __ATOMIC_RELEASE);
-            STAGE("oom_adapt: ON (" LOG_DIR "/oom_adapt): a SIGSEGV within 30 s of a refused AllocDM of 16 MB+ writes "
-                  "shave_mode=0 for the next start, a second one framegen=0");
-        }
+        // OOMADAPT (debug_hooks.h crash handler): on by default (no file = -1), the file holding "0" = off. The ON line
+        // names no signal: the L2 "no crash" rule matches the text SIGSEGV in boot-<title>.txt
+        int oom_ad = boot_flag_read(LOG_DIR "/oom_adapt", -1);
+        __atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);
+        if (oom_ad)
+            STAGE("oom_adapt: ON (%s): a segfault, illegal instruction or bus error within 30 s of a refused AllocDM of "
+                  "16 MB+, or after 8 refused AllocDM, writes shave_mode=0 for the next start, a second one framegen=0",
+                  oom_ad < 0 ? "default" : LOG_DIR "/oom_adapt");
+        else
+            STAGE("oom_adapt: OFF (" LOG_DIR "/oom_adapt holds 0)");
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
             // C236T2 (c236tier.h): the 2.36 tier inside the canvas is ON by default on a base PS4 (frames without trusted

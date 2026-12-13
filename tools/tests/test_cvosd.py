@@ -182,15 +182,20 @@ static void *alloc_flex_gpu(size_t sz, size_t align)
     memset(g_flex_arena, 0, sz);
     return g_flex_arena;
 }
+static int g_dm_no_flex = 0;   /* main.c: alloc_dm_range never falls back to FlexibleMemory */
+static uint32_t g_flips = 0;
+/* main.c alloc_dm -> alloc_dm_range: a failed DirectMemory allocation falls back to FlexibleMemory
+   unless g_dm_no_flex */
 static void *alloc_dm(size_t sz, size_t align, int type)
 {
-    (void)align; (void)type;
+    (void)type;
     g_dm_calls++;
-    if (g_dm_fail || sz > VOV_MEM_SZ + 0x10000u) return NULL;
+    if (g_dm_fail || sz > VOV_MEM_SZ + 0x10000u) return g_dm_no_flex ? NULL : alloc_flex_gpu(sz, align);
     memset(g_dm_arena, 0, sz);
     return g_dm_arena;
 }
-static size_t dm_avail(size_t align) { (void)align; return 0x1000000u; }
+static size_t g_dm_av = 0x1000000u;
+static size_t dm_avail(size_t align) { (void)align; return g_dm_av; }
 static int is_cusa06782(void) { return 0; }
 
 static char g_log_buf[4096];
@@ -207,6 +212,7 @@ static void lg(const char *fmt, ...)
 static char g_title_id[16] = "CUSA07820";
 
 static int g_mem_tight = 0;
+static int g_valve_flex_work = 0;   /* main.c: work block from FlexibleMemory after the memory valve */
 static int g_canvas_mode = 1;
 static int g_inject_on = 8;
 static int g_gpu_state = 1;
@@ -398,6 +404,38 @@ int main(void)
     CHECK(vov_ready() == 1);
     CHECK(g_dm_calls == 1);
     g_canvas_mode = 1;
+
+    /* 1e2: the work block took FlexibleMemory after the memory valve (CUSA17722): the overlay takes no FlexibleMemory.
+     *      Classic: DirectMemory only. Canvas: no DirectMemory either, the overlay is off. */
+    reset_pad_state();
+    g_valve_flex_work = 1; g_canvas_mode = 0;
+    CHECK(vov_ready() == 1);
+    CHECK(g_flex_calls == 0 && g_dm_calls == 1);
+    reset_pad_state();
+    g_valve_flex_work = 2; g_canvas_mode = 1;
+    CHECK(vov_ready() == 0 && g_vov_state == 0);   /* not for good: it waits for the flag to clear */
+    CHECK(g_flex_calls == 0 && g_dm_calls == 0);
+    /* classic, no DirectMemory either: the menu waits too, and the failed DirectMemory tries do not fall back to
+       FlexibleMemory (g_dm_no_flex); once the work block is gone (flag cleared) it takes FlexibleMemory */
+    reset_pad_state();
+    g_flips += 60u;
+    g_valve_flex_work = 1; g_canvas_mode = 0; g_flex_fail = 0; g_dm_fail = 1;
+    CHECK(vov_ready() == 0 && g_vov_state == 0 && g_flex_calls == 0 && g_dm_calls == 4 && g_dm_no_flex == 0);
+    /* the retry (every frame while the menu waits) tries DirectMemory once per 60 flips only: alloc_dm logs each
+       failure */
+    g_flips += 59u;
+    CHECK(vov_ready() == 0 && g_vov_state == 0 && g_dm_calls == 4);
+    /* and only the sizes the largest free DirectMemory block holds */
+    g_flips += 1u; g_dm_av = 0x10000u;
+    CHECK(vov_ready() == 0 && g_vov_state == 0 && g_dm_calls == 4);
+    g_flips += 60u; g_dm_av = (VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; g_dm_fail = 0;
+    CHECK(vov_ready() == 1 && g_vov_state == 1 && g_dm_calls == 5 && g_flex_calls == 0);
+    reset_pad_state();
+    g_dm_av = 0x1000000u; g_dm_fail = 1;
+    g_valve_flex_work = 0;
+    CHECK(vov_ready() == 1 && g_vov_state == 1 && g_flex_calls == 1);
+    g_dm_fail = 0; g_canvas_mode = 1;
+    g_valve_flex_work = 0;
 
     /* 1f: canvas mode drawable -> opens menu, allocates FlexMem only (0 DM), sets g_vov_req during hold */
     reset_pad_state();
@@ -633,7 +671,7 @@ def check_static_invariants() -> None:
     assert "if (cv_built && s_rc != 0) canvas_submit_error(s_rc);" in MAIN_C
     assert "if (cv_built && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
-    assert "if (!is_cusa06782() && !g_canvas_mode)" in MAIN_C
+    assert "int dm_try = !is_cusa06782() && !g_canvas_mode;" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C
     # No shaders modified relative to commit b903226 (when present in git; shot_live.h left the list when the shot
     # capture learned the Neo alt_tile footprint); canvas_live.h is checked by its epilogue
