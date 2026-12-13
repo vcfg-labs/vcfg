@@ -1099,7 +1099,8 @@ static void canvas_np_drop(void)
 static int g_valve_work_yielded = 0;
 // The work block came from FlexibleMemory on that path (1); 2: it was given back to a game allocation (shave_game_alloc
 // tail) and stays out of FlexibleMemory. While set, the overlay takes no FlexibleMemory either (vov_ready).
-// release_early_work clears 1 once the block is gone; hibernate_flex_work then sets 2.
+// release_early_work clears 1 once the block is gone; hibernate_flex_work sets 2 before its release (1 again if the
+// block stays).
 static int g_valve_flex_work = 0;
 static void release_early_work(void)
 {

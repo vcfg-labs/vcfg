@@ -465,8 +465,13 @@ static int32_t raw_sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a
     return 0;
 }
 
+static int g_sim_alloc_fail = 0;   // > 0: the next raw allocations are refused (the kernel's own refusal)
 static int32_t raw_sceKernelAllocateDirectMemory(long s, long e, size_t len, size_t align, int type, long *phys)
 {
+    if (g_sim_alloc_fail > 0) {
+        g_sim_alloc_fail--;
+        return (int32_t)0x80020023u;
+    }
     if (s < 0) s = 0;
     if ((size_t)e > g_sim_dm_total) e = (long)g_sim_dm_total;
     if (align == 0) align = 0x4000u;
@@ -1292,7 +1297,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     //      sc 3: the release does not happen (hibernate_flex_work "NOT released"): refused, FG paused, then resumed
     //            on the kept block after 180 flips.
     //      sc 4: the work block goes another way (safe_refuse, ladder_enter_scan_only): flag 1 clears.
-    for (int sc = 0; sc < 5; sc++) {
+    //      sc 5: the kernel refuses the real part after the give-back (state 1, no block); the game's next arena gets
+    //            its tail from that FlexibleMemory, so recovery must not take it back (state 2).
+    for (int sc = 0; sc < 6; sc++) {
         sim_reset(0x40000000u);
         reset_shave_state();
         g_cfg.shave_mode = 2;
@@ -1316,8 +1323,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         long p_tail = 0;
         if (sc == 0) {
             size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+            g_sim_flag_at_release = -1;
             ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) == 0);
             ASSERT(g_pre_work == NULL && g_valve_flex_work == 2 && g_mem_hibernating == 1);
+            ASSERT(g_sim_flag_at_release == 2);   // never 0 while the block goes to the game
             ASSERT(g_sim_flex_avail == 0x200000u);   // the tail is mapped later (MapDirectMemory), from these 0x200000
             uint32_t hib = g_hibernated_at_flip;
             ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
@@ -1349,6 +1358,19 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             uint32_t hib = g_hibernated_at_flip;
             ASSERT(try_recover_hibernated_work_at(hib + 180u) == 1 && g_pre_work == flex_work && g_mem_hibernating == 0);
             ASSERT(g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
+        } else if (sc == 5) {
+            size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+            g_sim_alloc_fail = 1;
+            ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) ==
+                   (int32_t)0x80020023u);
+            ASSERT(g_sim_alloc_fail == 0);   // the refusal was the real part's
+            ASSERT(g_pre_work == NULL && g_valve_flex_work == 1 && g_mem_hibernating == 1);
+            ASSERT(g_sim_flex_avail == 0x200000u);
+            ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) == 0);
+            ASSERT(g_valve_flex_work == 2 && g_pre_work == NULL);
+            uint32_t hib = g_hibernated_at_flip;
+            ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
+            ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
         } else {
             g_own_alloc++;
             release_early_work();
@@ -1948,7 +1970,13 @@ def main() -> None:
         + "static unsigned g_t_dfmt = 10;\n"
         # 9b2 sc 3: the work block stays (canvas frame on the GPU in the real plugin)
         + "static int g_sim_release_blocked;\n"
-        + "static int canvas_release_blocked(void) { return g_sim_release_blocked; }\n"
+        + "static int g_valve_flex_work;   /* main.c defines it below */\n"
+        + "static int g_sim_flag_at_release = -1;   /* g_valve_flex_work when release_early_work runs */\n"
+        + "static int canvas_release_blocked(void)\n"
+        + "{\n"
+        + "    g_sim_flag_at_release = g_valve_flex_work;\n"
+        + "    return g_sim_release_blocked;\n"
+        + "}\n"
         + "static void canvas_forget_pool(void) {}\n"
         + "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
         + "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"

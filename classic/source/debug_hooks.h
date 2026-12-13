@@ -1089,15 +1089,18 @@ static int hibernate_flex_work(void)
     g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
     valve_hibernate_and_drain_gpu();
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
+    // 2 before the release: release_early_work clears 1 once the block is gone, and the flag must not read 0 (the
+    // overlay or recovery taking FlexibleMemory) while the block goes to the game (third Fable review).
+    g_valve_flex_work = 2;
     g_own_alloc++;
     release_early_work();
     g_own_alloc--;
     if (g_pre_work) {   // the GPU still reads it: FG stays paused, recovery hands it back after 180 flips
+        g_valve_flex_work = 1;
         STAGE("memory valve: FlexibleMemory work block NOT released for the game tail at flip %u (waits=%u)",
               g_hibernated_at_flip, g_gpu_drain_waits);
         return 0;
     }
-    g_valve_flex_work = 2;
     STAGE("memory valve: FlexibleMemory work block released for the game tail at flip %u (waits=%u), FG paused",
           g_hibernated_at_flip, g_gpu_drain_waits);
     return 1;
@@ -1539,6 +1542,9 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
             if (sr == 0 && phys) {
                 record_shave_entry(*phys, shave_av, len, type);
                 g_mem_tight = 1;
+                // The work block went to an earlier tail whose real part the kernel refused (state 1, no block): this
+                // tail now maps that FlexibleMemory, so recovery must not take it back (third Fable review).
+                if (g_valve_flex_work == 1 && !g_pre_work && len > shave_av) g_valve_flex_work = 2;
                 if (g_s14_state == 1) {
                     g_s14_tail_extra = (len - shave_av) < S14_EXTRA ? (len - shave_av) : S14_EXTRA;
                     STAGE("shave14: arena tail 0x%zx = 0x%zx with an 8 MiB reserve + 0x%zx for the 2nd buffer; flex_av "
@@ -1582,6 +1588,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                 if (phys) *phys = syn_phys;
                 record_shave_entry(syn_phys, 0, len, type);
                 g_mem_tight = 1;
+                if (g_valve_flex_work == 1 && !g_pre_work) g_valve_flex_work = 2;   // as for the real shave above
                 STAGE("arena shave #%d (tail-only chunk) OK: game asked len=0x%zx, synthetic phys=0x%lx (backed by flex on map)",
                       g_shave_n, len, syn_phys);
                 return 0;
