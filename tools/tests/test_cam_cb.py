@@ -18,7 +18,7 @@ E. Stage-1 runtime glue (gvcam.h + gvpairs.h + vnotify.c + gv.c gvcache): flag a
    0 logs; 'active' clamped to shadow (displayed image untouched); race-free GPU DMA_DATA (PKT3 0x50) into FlexibleMemory
    (0 DirectMemory); watch_only ring-VA tracking; both gvpairs KEEP and 80x45 standalone probes -> 30/30 confirmation ->
    VN_CAM ('VCFG: camera found') -> gvcache 'cam ...' persistence and next-session seeding -> 15-bad reset.
-F. Static checks: canvas / shader / netpool files untouched vs base 0911d13, 7-bit ASCII, and 0 libm undefined symbols.
+F. Static checks: canvas / shader / netpool files untouched vs base 6884a8c, 7-bit ASCII, and 0 libm undefined symbols.
 """
 import importlib.util
 import json
@@ -37,7 +37,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
 SRC = ROOT / "classic" / "source"
 OUT = pathlib.Path(os.environ.get("VCFG_TEST_OUT", str(ROOT / "build" / "tests" / "cam_cb"))).resolve()
-BASE = "0911d13"
+BASE = "6884a8c"
 
 # Real hardware 128-dword (512 B) TABLE chunks captured in wave3 on PS4:
 # CUSA00207 rec 273 (08c8d62430): Prev ViewProj at +0x180 (yaw -30.348) + Curr ViewProj at +0x1c0 (yaw -20.484)
@@ -788,7 +788,7 @@ int main(void) {
     ASSERT(fw.cam_watch[0].resolved_base == va_ring_new && fw.cam_watch[0].resolved_bytes == 512u);
     ASSERT(fw.draws < 205u);   // stopped immediately on the first matching main-DB z-draw
 
-    // 5. CAM1b 1.1: !cam_on preserves 0911d13 PS -> VS table scan order at tables_read == 4095
+    // 5. CAM1b 1.1: !cam_on preserves 6884a8c PS -> VS table scan order at tables_read == 4095
     memset(eud_shadow, 0, sizeof(eud_shadow));
     memset(eud_main, 0, sizeof(eud_main));
     uint64_t va_vs_z = 0x1A10000000ull, va_ps_z = 0x1A20000000ull;
@@ -812,7 +812,7 @@ int main(void) {
     pm4_frame_begin(&fo1); fo1.tables_read = 4095u; pm4_call_begin(&fo1); pm4_walk_entry(&fo1, cmd1, ndw_ord, 0);
     ASSERT(fo1.tables_read == 4096u && fo1.tsharp_hits == 1u && fo1.rt[1].samp_ps == 0u);
 
-    printf("D pm4scan: cam_on=0 -> PS->VS 0911d13 parity + 0 cam work; cam_on=1 -> main CB 80/100 zdraws #1 (score=%d), CS TAA + SRT, watch_only: OK\n",
+    printf("D pm4scan: cam_on=0 -> PS->VS 6884a8c parity + 0 cam work; cam_on=1 -> main CB 80/100 zdraws #1 (score=%d), CS TAA + SRT, watch_only: OK\n",
            f1.cam_cb[0].score);
     printf("DRIVER OK\n");
     return 0;
@@ -1632,7 +1632,13 @@ def part_f() -> None:
     vn_c = (SRC / "vnotify.c").read_text(encoding="utf-8")
     assert "VN_CAM" in vn_c and "VCFG: camera found" in vn_c
 
-    # Verify zero canvas / shader / netpool changes vs base 0911d13 when git history has BASE
+    # Verify zero canvas / shader / netpool changes vs base 6884a8c when git history has BASE
+    # Every pinned SHA must be an ancestor of HEAD. A missing one (shallow clone, rewritten history) FAILS: a silent skip
+    # let this guard pass with no check at all after the 2026-12-13 history rewrite (old SHAs became unreachable).
+    for pin in (BASE, "250c443", "eb45982", "c96ffa6", "50e7a61", "b14562f", "c4e8b6b"):
+        r = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", pin, "HEAD"], capture_output=True)
+        assert r.returncode == 0, (f"pinned commit {pin} is not an ancestor of HEAD (shallow clone or rewritten history?); "
+                                   "fetch full history or re-pin")
     chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{BASE}^{{commit}}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
@@ -1642,36 +1648,36 @@ def part_f() -> None:
              "classic/source/canvas_live.h", "classic/source/net_shaders.h", "classic/source/netpool.h"],
             capture_output=True, text=True, check=True
         ).stdout.strip()
-        # work-night3 merges this line into work-night2 (e82ce57, owns canvas_live.h from auto-canvas/logfix): a file
-        # counts as touched by cam_cb only when it differs from BOTH 0911d13 and the night base
-        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "e82ce57^{commit}"],
+        # work-night3 merges this line into work-night2 (250c443, owns canvas_live.h from auto-canvas/logfix): a file
+        # counts as touched by cam_cb only when it differs from BOTH 6884a8c and the night base
+        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "250c443^{commit}"],
                                 capture_output=True).returncode == 0:
             d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "e82ce57", "--",
+                ["git", "-C", str(ROOT), "diff", "--stat", "250c443", "--",
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # work-night5 also merges carbon-c2port (fcc31cd, owns the canvas files): compare against it too
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "fcc31cd", "HEAD"],
+        # work-night5 also merges carbon-c2port (eb45982, owns the canvas files): compare against it too
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "eb45982", "HEAD"],
                                 capture_output=True).returncode == 0:
             d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "fcc31cd", "--",
+                ["git", "-C", str(ROOT), "diff", "--stat", "eb45982", "--",
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # carbon-keepvec (a684a7e) owns the confirmed-target check tolerance in canvas_live.h
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "a684a7e", "HEAD"],
+        # carbon-keepvec (c96ffa6) owns the confirmed-target check tolerance in canvas_live.h
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "c96ffa6", "HEAD"],
                                 capture_output=True).returncode == 0:
             d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "a684a7e", "--",
+                ["git", "-C", str(ROOT), "diff", "--stat", "c96ffa6", "--",
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # opus-depthfix (54758c8, DEPTHFIX-b 8030091) owns the depth drop hysteresis (cv_zcheck, cv_zstale_step) in canvas_live.h
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "8030091", "HEAD"],
+        # opus-depthfix (54758c8, DEPTHFIX-b 50e7a61) owns the depth drop hysteresis (cv_zcheck, cv_zstale_step) in canvas_live.h
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "50e7a61", "HEAD"],
                                 capture_output=True).returncode == 0:
             d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "8030091", "--",
+                ["git", "-C", str(ROOT), "diff", "--stat", "50e7a61", "--",
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
@@ -1685,11 +1691,11 @@ def part_f() -> None:
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
-        # work-night8 merge c232935 combines depthfix + slow13323 edits of canvas_live.h (both owners above)
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "c232935", "HEAD"],
+        # work-night8 merge b14562f combines depthfix + slow13323 edits of canvas_live.h (both owners above)
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "b14562f", "HEAD"],
                                 capture_output=True).returncode == 0:
             d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "c232935", "--",
+                ["git", "-C", str(ROOT), "diff", "--stat", "b14562f", "--",
                  *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
                 capture_output=True, text=True, check=True
             ).stdout.strip()
@@ -1739,6 +1745,12 @@ def part_f() -> None:
             if set(only_gt) <= {"classic/source/canvas_live.h"}:
                 d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", gt_own, "--", *only_gt],
                                    capture_output=True, text=True, check=True).stdout.strip()
+        # beta20 canvas work (lowbit, np_slim, gov_depth, scan_tail H1; merge c4e8b6b) is the last owner of the canvas files
+        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "c4e8b6b", "HEAD"],
+                                capture_output=True).returncode == 0:
+            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", "c4e8b6b", "--",
+                                *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
+                               capture_output=True, text=True, check=True).stdout.strip()
         assert d == "", f"unexpected diff vs {BASE}:\n{d}"
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available
@@ -1765,7 +1777,7 @@ def part_f() -> None:
         assert "GVCAM_PERIOD_OK" not in gvcam_txt and "trusted_idx" not in gvcam_txt, "dead post-30/30 Stage-1 code left in gvcam.h"
         assert "movntdqa" not in gvcam_txt, "WC_GARLIC CPU copy left in gvcam.h"
 
-    print("F static: 7-bit ASCII clean, VN_CAM present, 0 canvas/shader/netpool diffs vs 0911d13, 0 libm symbols: OK")
+    print("F static: 7-bit ASCII clean, VN_CAM present, 0 canvas/shader/netpool diffs vs 6884a8c, 0 libm symbols: OK")
 
 
 def verify_base_fails() -> None:
