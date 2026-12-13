@@ -1134,6 +1134,9 @@ static volatile int g_adapt_oom_adapt __attribute__((unused)) = 0;
 // 120 safe_try_activate may then take the work block from FlexibleMemory without the 8 MB headroom (CUSA17722 base PS4:
 // the valve fired at boot, free DirectMemory at frame 120 0x110000 against WORK_SZ_8 0x190000, FlexibleMemory 0x200000).
 static int g_valve_work_yielded = 0;
+// The work block came from FlexibleMemory on that path (1); 2: it was given back to a game allocation (shave_game_alloc
+// tail) and stays out of FlexibleMemory. While set, the overlay takes no FlexibleMemory either (vov_ready).
+static int g_valve_flex_work = 0;
 static int g_pbuf_skip_logged __attribute__((unused)) = 0;
 
 // ---- late60 game-allocation quiescence recorder ----
@@ -1384,6 +1387,16 @@ static void *alloc_pbuf_history(size_t surf_sz)
     return NULL;
 }
 
+// A DirectMemory work block again: the FlexibleMemory path after the memory valve (safe_try_activate, vov_ready,
+// try_recover_hibernated_work_at) is over.
+static void *work_dm_got(void *w, size_t wsz)
+{
+    g_pre_work_sz = wsz;
+    g_work = (uint8_t *)w;
+    g_valve_work_yielded = g_valve_flex_work = 0;
+    return w;
+}
+
 static void *alloc_work_early(size_t wsz, int type)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
@@ -1394,24 +1407,25 @@ static void *alloc_work_early(size_t wsz, int type)
         long page_base = g_pre_gpu_phys & ~0x1FFFFFL;
         if (g_pre_gpu_phys - page_base >= (long)wsz) {
             void *w = alloc_dm_range(page_base, g_pre_gpu_phys, wsz, 0x10000, type, &g_pre_work_phys);
-            if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+            if (w) return work_dm_got(w, wsz);
         }
         long end_gpu = g_pre_gpu_phys + (long)g_gpu_sz;
         long next_2mb = (end_gpu + 0x1FFFFFL) & ~0x1FFFFFL;
         if (next_2mb - end_gpu >= (long)wsz) {
             void *w = alloc_dm_range(end_gpu, next_2mb, wsz, 0x10000, type, &g_pre_work_phys);
-            if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+            if (w) return work_dm_got(w, wsz);
         }
     }
     // 2. Otherwise, if g_pre_mem was placed at the top of the pool (e.g. CUSA17419), place work right below g_pre_mem
     //    at the top so the game's contiguous arena from 0 upward is not fragmented at its start.
     if (g_pre_mem && g_pre_mem_phys >= 0x200000L) {
         void *w = alloc_dm_range(g_pre_mem_phys - 0x200000L, g_pre_mem_phys, wsz, 0x10000, type, &g_pre_work_phys);
-        if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+        if (w) return work_dm_got(w, wsz);
     }
     // 3. Fallback: anywhere in the pool (or FlexibleMemory via alloc_flex_gpu if DirectMemory is exhausted).
     void *w = alloc_dm_range(0, (long)dm_sz, wsz, 0x10000, type, &g_pre_work_phys);
-    if (w) { g_pre_work_sz = wsz; g_work = (uint8_t *)w; return w; }
+    if (w) return work_dm_got(w, wsz);
+    if (g_valve_flex_work == 2) return NULL;   // that FlexibleMemory went to a game tail (hibernate_flex_work)
     w = alloc_flex_gpu(wsz, 0x10000);
     if (w) { g_pre_work_phys = -1L; g_pre_work_sz = wsz; g_work = (uint8_t *)w; }
     return w;
@@ -1461,7 +1475,7 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
     } else if (dm2m >= 0x400000u || dm_avail(0x10000u) >= wsz) {
         w = alloc_work_early(wsz, 3 /*WC_GARLIC*/);
         if (!w) w = alloc_work_early(wsz, 0 /*WB_ONION*/);
-    } else {
+    } else if (g_valve_flex_work != 2) {   // 2: the game holds that FlexibleMemory now (shave_game_alloc tail)
         w = alloc_flex_gpu(wsz, 0x10000u);
         if (w) {
             g_pre_work_phys = -1L;
@@ -1839,9 +1853,12 @@ static int vov_ready(void)
     const size_t min_full_vsz = (VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; // 0x60000 (384 KB): full 720 px height (fits all 11 rows)
     const size_t dbl_full_vsz = (2u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu;
     size_t vsz = ((g_mem_tight ? dbl_full_vsz : VOV_MEM_SZ) + 0xFFFFu) & ~(size_t)0xFFFFu;
-    void *mem = alloc_flex_gpu(vsz, 0x10000);
-    if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
-    if (!mem) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
+    // The work block took FlexibleMemory without headroom after the memory valve (g_valve_flex_work): what is left
+    // is the game's. The overlay then comes from DirectMemory or not at all.
+    int no_flex = g_valve_flex_work != 0;
+    void *mem = no_flex ? NULL : alloc_flex_gpu(vsz, 0x10000);
+    if (!mem && !no_flex && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
+    if (!mem && !no_flex) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     // Canvas mode keeps DirectMemory under the hard CV_LIMIT budget: never take DirectMemory for the overlay there.
     if (!is_cusa06782() && !g_canvas_mode) {
         if (!mem && !g_mem_tight) { vsz = (VOV_MEM_SZ + 0xFFFFu) & ~(size_t)0xFFFFu; mem = alloc_dm(vsz, 0x10000, 0 /*WB_ONION*/); }
@@ -1849,7 +1866,7 @@ static int vov_ready(void)
         if (!mem && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
         if (!mem && (!g_mem_tight || dm_avail(0x10000) >= 0x100000u)) { vsz = min_full_vsz; mem = alloc_dm(vsz, 0x10000, 0); }
     }
-    if (!mem) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
+    if (!mem && !no_flex) { vsz = 0x30000u; mem = alloc_flex_gpu(vsz, 0x10000); }
     if (!mem) {
         __atomic_store_n(&g_vov_state, -1, __ATOMIC_RELEASE);
         lg("overlay: no memory, menu disabled\n");
@@ -5557,8 +5574,10 @@ static void safe_try_activate(uint32_t handle)
     size_t safe_flex_av = 0;
     // The memory valve gave our boot work block to the game (g_valve_work_yielded): the game's allocation is placed and
     // the work block no longer fits in DirectMemory. Classic then takes it from FlexibleMemory (below) without the 8 MB
-    // headroom beside it (CUSA17722 base PS4: DirectMemory 0x110000, FlexibleMemory 0x200000 at frame 120).
+    // headroom beside it (CUSA17722 base PS4: DirectMemory 0x110000, FlexibleMemory 0x200000 at frame 120). 0x48000
+    // more covers the alignment retry of the work map (0x19C000) and a gpu block that falls back to flex (0x3C000).
     int valve_work_flex = 0;
+    const size_t flex_need = WORK_SZ_8 + 0x48000u;
     int safe_fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&safe_flex_av);
     if (!g_pre_work &&
 #ifdef VCFG_NETPOOL
@@ -5566,7 +5585,7 @@ static void safe_try_activate(uint32_t handle)
 #endif
         dm_avail(0x10000) < WORK_SZ_8 &&
         safe_fq == 0 && safe_flex_av < WORK_SZ_8 + 0x800000u &&
-        !(valve_work_flex = !g_canvas_mode && g_valve_work_yielded && safe_flex_av >= WORK_SZ_8)) {
+        !(valve_work_flex = !g_canvas_mode && g_valve_work_yielded && safe_flex_av >= flex_need)) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "NO WORK MEM");
             ladder_memo_classic_step4("NO WORK MEM");
@@ -5674,6 +5693,7 @@ static void safe_try_activate(uint32_t handle)
     }
     if (!g_canvas_mode && !g_pre_work) g_pre_work = alloc_work_early(WORK_SZ_8, 0);
     if (!g_pre_work) { safe_refuse("NO WORK MEM"); return; }
+    if (valve_work_flex && g_pre_work_phys < 0) g_valve_flex_work = 1;
     int base = free_end - nm;   // top of the available index range: the game's own indices stay free
     if (base < free_base) { canvas_lite_drop(); safe_refuse("NO INDICES"); return; }
     void *ext[8];

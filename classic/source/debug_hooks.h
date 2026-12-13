@@ -1076,6 +1076,29 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     return 1;
 }
 
+// The work block safe_try_activate took from FlexibleMemory after the memory valve (g_valve_flex_work 1) goes back to a
+// game FlexibleMemory tail that does not fit otherwise: FG pauses like in hibernate_work_dm, and
+// try_recover_hibernated_work_at brings it back from DirectMemory only (state 2). Returns 1 when it was released.
+static int hibernate_flex_work(void)
+{
+    if (g_valve_flex_work != 1 || !g_pre_work || g_pre_work_phys >= 0) return 0;
+    g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
+    valve_hibernate_and_drain_gpu();
+    __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
+    g_own_alloc++;
+    release_early_work();
+    g_own_alloc--;
+    if (g_pre_work) {   // the GPU still reads it: FG stays paused, recovery hands it back after 180 flips
+        STAGE("memory valve: FlexibleMemory work block NOT released for the game tail at flip %u (waits=%u)",
+              g_hibernated_at_flip, g_gpu_drain_waits);
+        return 0;
+    }
+    g_valve_flex_work = 2;
+    STAGE("memory valve: FlexibleMemory work block released for the game tail at flip %u (waits=%u), FG paused",
+          g_hibernated_at_flip, g_gpu_drain_waits);
+    return 1;
+}
+
 static void shrink_early_mem_to_ex(size_t keep, int mark_tight)
 {
     if (!g_pre_mem || g_pre_size <= keep) return;
@@ -1454,6 +1477,10 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
             release_pbuf();
             fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         }
+        if (fq == 0 && flex_av < need_tail && g_valve_flex_work == 1 && g_pre_work && g_pre_work_phys < 0 &&
+            flex_av + g_pre_work_sz >= need_tail && hibernate_flex_work()) {
+            fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
+        }
         int flex_ok = (fq != 0 || flex_av >= need_tail);
         if (!flex_ok) {
             return (int32_t)0x80020023u;
@@ -1560,7 +1587,9 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
     if (g_pre_work && g_pre_work_phys > 0 && g_pre_work_phys < e && g_pre_work_phys + (long)g_pre_work_sz > s &&
         !(eff_align >= 0x200000u && g_pre_work_phys + (long)g_pre_work_sz <= g_low_sub2mb_end)) {
         release_early_work();
-        if (!g_pre_work) g_valve_work_yielded = 1;   // safe_try_activate: the work block may come from FlexibleMemory
+        // safe_try_activate: the work block may come from FlexibleMemory. Not after the canvas pool (g_pre_work in
+        // canvas mode).
+        if (!g_pre_work && !g_canvas_mode) g_valve_work_yielded = 1;
         rel_any = 1;
     }
     if (g_pre_gpu && g_pre_gpu_phys > 0 && g_pre_gpu_phys < e && g_pre_gpu_phys + (long)g_gpu_sz > s &&

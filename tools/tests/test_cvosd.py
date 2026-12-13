@@ -207,6 +207,7 @@ static void lg(const char *fmt, ...)
 static char g_title_id[16] = "CUSA07820";
 
 static int g_mem_tight = 0;
+static int g_valve_flex_work = 0;   /* main.c: work block from FlexibleMemory after the memory valve */
 static int g_canvas_mode = 1;
 static int g_inject_on = 8;
 static int g_gpu_state = 1;
@@ -398,6 +399,18 @@ int main(void)
     CHECK(vov_ready() == 1);
     CHECK(g_dm_calls == 1);
     g_canvas_mode = 1;
+
+    /* 1e2: the work block took FlexibleMemory after the memory valve (CUSA17722): the overlay takes no FlexibleMemory.
+     *      Classic: DirectMemory only. Canvas: no DirectMemory either, the overlay is off. */
+    reset_pad_state();
+    g_valve_flex_work = 1; g_canvas_mode = 0;
+    CHECK(vov_ready() == 1);
+    CHECK(g_flex_calls == 0 && g_dm_calls == 1);
+    reset_pad_state();
+    g_valve_flex_work = 2; g_canvas_mode = 1;
+    CHECK(vov_ready() == 0 && g_vov_state == -1);
+    CHECK(g_flex_calls == 0 && g_dm_calls == 0);
+    g_valve_flex_work = 0;
 
     /* 1f: canvas mode drawable -> opens menu, allocates FlexMem only (0 DM), sets g_vov_req during hold */
     reset_pad_state();

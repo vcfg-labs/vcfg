@@ -1210,8 +1210,24 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     //     game (step 1, yield_early_dm_in_range). At frame 120 DirectMemory had 0x110000 free (< WORK_SZ_8 = 0x190000)
     //     and FlexibleMemory 0x200000 (< WORK_SZ_8 + 8 MB): classic refused with NO WORK MEM. After the valve has
     //     yielded the work block, the work block comes from FlexibleMemory (0x70000 left) and FG turns on. Without the
-    //     valve the gate is unchanged (NO WORK MEM).
-    for (int valve = 0; valve < 2; valve++) {
+    //     valve the gate is unchanged (NO WORK MEM). The overlay then takes no FlexibleMemory (test_cvosd 1e2).
+    // valve, canvas, DirectMemory free, FlexibleMemory free, misaligned FlexibleMemory maps -> expected FG on:
+    //   the gate needs WORK_SZ_8 + 0x48000: the work map's alignment retry (0x19C000) plus a gpu block that falls back
+    //   to FlexibleMemory and retries too (0x3C000). Canvas mode (the canvas pool is g_pre_work) never takes this path.
+    static const struct {
+        int valve, canvas; size_t dm_free, flex; int misal, on; size_t flex_left; const char *refuse;
+    } c9b[] = {
+        {0, 0, 0x110000u, 0x200000u, 0, 0, 0x200000u, "NO WORK MEM"},   // no valve: NO WORK MEM as before
+        {1, 0, 0x110000u, 0x200000u, 0, 1, 0x70000u, ""},    // CUSA17722: gpu block in DirectMemory, work from flex
+        {1, 0, 0x110000u, 0x1D8000u, 0, 1, 0x48000u, ""},    // exactly the threshold
+        {1, 0, 0x110000u, 0x1D7FFFu, 0, 0, 0x1D7FFFu, "NO WORK MEM"},   // one byte below it
+        {1, 0, 0x110000u, 0x1D8000u, 1, 1, 0x3C000u, ""},    // work map alignment retry (0x19C000)
+        {1, 0, 0x10000u, 0x1D8000u, 0, 1, 0x28000u, ""},     // gpu block from flex (DirectMemory < 0x20000) + work
+        // (gpu and work retries together use all 0x1D8000; the simulator gives every own flex map one address, so an
+        //  unmap there cannot tell the two retries apart: that row is not simulated)
+        {1, 1, 0x110000u, 0x200000u, 0, 0, 0x200000u, "CANVAS POOL"},   // canvas mode, flag set: no flex work block
+    };
+    for (unsigned ci = 0; ci < sizeof(c9b) / sizeof(c9b[0]); ci++) {
         sim_reset(0x40000000u);
         reset_shave_state();
         g_cfg.shave_mode = 2;
@@ -1221,6 +1237,8 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         g_mbuf_state = 0;
         g_pbuf = NULL;
         g_valve_work_yielded = 0;
+        g_valve_flex_work = 0;
+        g_vo_slots = 1u;   // the game's group holds slot 0; earlier rows registered ours
         g_bw = 1920; g_bh = 1080; g_pitch = 1920;
         g_fmt_supported = 1; g_ngame = 2; g_game_idx_hi = 6;
         memset(g_buf, 0, sizeof(g_buf));
@@ -1228,7 +1246,7 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         g_buf[1] = 0x100800000ULL;
         setup_early_buffers_top_first();
         ASSERT(g_pre_gpu_phys == 0x3DE00000L && g_pre_work_phys == 0x3DE00000L + (long)GPU_SZ_BASE);
-        if (valve) {
+        if (c9b[ci].valve) {
             ASSERT(yield_early_dm_in_range(0x3DE00000L, 0x3E000000L, 0x10000u) == 1);
             ASSERT(g_pre_work == NULL && g_pre_gpu == NULL && g_valve_work_yielded == 1);
         } else {
@@ -1238,21 +1256,63 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         }
         long fill_17722 = 0;
         g_own_alloc++;
-        ASSERT(raw_sceKernelAllocateDirectMemory(0x110000L, 0x3E000000L, 0x3DEF0000u, 0x10000u, 3, &fill_17722) == 0);
+        ASSERT(raw_sceKernelAllocateDirectMemory((long)c9b[ci].dm_free, 0x3E000000L, 0x3E000000u - c9b[ci].dm_free,
+                                                 0x10000u, 3, &fill_17722) == 0);
         g_own_alloc--;
-        ASSERT(dm_avail(0x10000u) == 0x110000u);
-        g_sim_flex_avail = 0x200000u;
+        ASSERT(dm_avail(0x10000u) == c9b[ci].dm_free);
+        g_sim_flex_avail = c9b[ci].flex;
+        g_sim_force_misaligned_flex = c9b[ci].misal;
+        g_canvas_mode = c9b[ci].canvas;
         safe_try_activate(1u);
-        if (!valve) {
-            ASSERT(g_safe_active == 0 && strcmp(g_last_safe_refuse, "NO WORK MEM") == 0 && g_pre_work == NULL);
-            ASSERT(g_sim_flex_avail == 0x200000u);
+        g_canvas_mode = 0;
+        g_sim_force_misaligned_flex = 0;
+        if (!c9b[ci].on) {
+            ASSERT(g_safe_active == 0 && strcmp(g_last_safe_refuse, c9b[ci].refuse) == 0 && g_pre_work == NULL);
+            ASSERT(g_valve_flex_work == 0);
         } else {
             ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_last_safe_refuse[0] == 0);
             ASSERT(g_pre_work != NULL && g_pre_work_phys == -1L && g_pre_work_sz == WORK_SZ_8);
-            ASSERT(g_sim_flex_avail == 0x70000u);
+            ASSERT(g_valve_flex_work == 1);
+            ASSERT((g_pre_gpu_phys < 0) == (c9b[ci].dm_free < GPU_SZ_BASE));
         }
+        ASSERT(g_sim_flex_avail == c9b[ci].flex_left);
+    }
+
+    // 9b2. After 9b (CUSA17722 shape), a later game arena whose FlexibleMemory tail does not fit in the 0x70000 left:
+    //      shave_game_alloc gives the flex work block back (FG paused, hibernating) and the tail fits. Recovery then
+    //      takes the work block from DirectMemory only, never from the game's FlexibleMemory.
+    {
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        g_cfg.shave_mode = 2;
+        g_safe_done = 0; g_safe_active = 0; g_last_safe_refuse[0] = 0; g_mbuf_state = 0; g_pbuf = NULL;
+        g_valve_work_yielded = 0; g_valve_flex_work = 0; g_vo_slots = 1u;
+        g_bw = 1920; g_bh = 1080; g_pitch = 1920;
+        g_fmt_supported = 1; g_ngame = 2; g_game_idx_hi = 6;
+        memset(g_buf, 0, sizeof(g_buf));
+        g_buf[0] = 0x100000000ULL;
+        g_buf[1] = 0x100800000ULL;
+        setup_early_buffers_top_first();
+        ASSERT(yield_early_dm_in_range(0x3DE00000L, 0x3E000000L, 0x10000u) == 1);
+        long fill_tail = 0;
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0x110000L, 0x3E000000L, 0x3DEF0000u, 0x10000u, 3, &fill_tail) == 0);
+        g_own_alloc--;
+        g_sim_flex_avail = 0x200000u;
+        safe_try_activate(1u);
+        ASSERT(g_safe_active == 1 && g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
+        size_t real_av = dm_avail_range(0, 0x40000000L, 0x10000u, NULL);
+        long p_tail = 0;
+        ASSERT(shave_game_alloc(0, 0x40000000L, real_av + 0x100000u, 0x10000u, 3, &p_tail, 1, 0) == 0);
+        ASSERT(g_pre_work == NULL && g_valve_flex_work == 2 && g_mem_hibernating == 1);
+        ASSERT(g_sim_flex_avail == 0x200000u);   // the tail is mapped later (MapDirectMemory), from these 0x200000
+        uint32_t hib = g_hibernated_at_flip;
+        ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
+        ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
+        __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
     }
     g_valve_work_yielded = 0;
+    g_valve_flex_work = 0;
     g_cfg.shave_mode = 0;
     g_sim_flex_avail = 0x10000000u;
 
