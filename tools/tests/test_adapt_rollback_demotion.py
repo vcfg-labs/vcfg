@@ -302,6 +302,20 @@ int main(void) {
     { fg_config_t rc; memset(&rc, 0, sizeof(rc)); rc.gv_conv = -1; apply_adapt_ini(&rc, NULL); }
     g_flips = 800; save_adapt_ini();
     ASSERT(!strstr(vfs_adapt, "oom_adapt") && g_adapt_oom_adapt == 1);
+    /* a crash in that healthy session that is not an OOMADAPT one (flag off, late ENOMEM keep-2) rewrites the file:
+       oom_adapt stays out of it, as save_adapt_ini left it; the latch is kept for this boot */
+    {
+        int on0 = g_oom_adapt_on, ec0 = g_adapt_early_crashes, s2f0 = g_adapt_shave2_failed;
+        int sm0 = g_cfg.shave_mode, rm0 = g_cfg.reg_mode;
+        uint32_t af0 = g_dbg_alloc_fail;
+        g_cfg.shave_mode = 2; g_cfg.reg_mode = 2;
+        g_oom_adapt_on = 0; g_game_oom_us = 900000000; g_game_oom_flips = 790; us = 901000000; g_dbg_alloc_fail = 1;
+        vfs_adapt[0] = 0; sim_crash();
+        ASSERT(strstr(vfs_adapt, "auto-generated") && !strstr(vfs_adapt, "oom_adapt") && g_adapt_oom_adapt == 1);
+        g_cfg.shave_mode = sm0; g_cfg.reg_mode = rm0;
+        g_oom_adapt_on = on0; g_adapt_early_crashes = ec0; g_adapt_shave2_failed = s2f0; g_dbg_alloc_fail = af0;
+        g_game_oom_us = 0; g_game_oom_flips = 0;
+    }
     /* an OOM crash later in that same session (CUSA01967: 17 min) is still the second one */
     us = 1007800000; g_flips = 30000; g_dbg_alloc_fail = 577; sim_crash();
     ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "oom_adapt = 1\n") && strstr(vfs_adapt, "early_crashes = 2\n"));

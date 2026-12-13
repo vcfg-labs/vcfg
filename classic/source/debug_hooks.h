@@ -678,10 +678,14 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                          g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS && !g_crash_game_oom &&
                          g_dbg_alloc_fail == 0u;
         if (af_off_new) g_adapt_audio_fix_off = 1;
-        // every O_TRUNC writer below keeps audio_fix_off and oom_adapt (the latter marks that an OOMADAPT rollback ran)
+        // every O_TRUNC writer below keeps audio_fix_off and oom_adapt (the latter: an OOMADAPT rollback ran).
+        // oom_adapt as save_adapt_ini (main.c) keeps it: not after a healthy session (600 flips past injection), which
+        // dropped it from the file; g_adapt_oom_adapt stays set for this boot and is no longer cleared by a reload.
+        int oom_keep = g_adapt_oom_adapt && g_flips < INJECT_AFTER_FLIPS + 600 &&
+                       g_vo_submit_flips < INJECT_AFTER_FLIPS + 600;
         char afbuf[48];
         snprintf(afbuf, sizeof(afbuf), "%s%s", g_adapt_audio_fix_off ? "audio_fix_off = 1\n" : "",
-                 g_adapt_oom_adapt ? "oom_adapt = 1\n" : "");
+                 oom_keep ? "oom_adapt = 1\n" : "");
         const char *afoff = afbuf;
         int adapt_written = 0;
         uint64_t big_us = g_oom_big_us;
