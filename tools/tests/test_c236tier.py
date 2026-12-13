@@ -1424,7 +1424,7 @@ def build(on: int) -> pathlib.Path:
     gv_mfg = KV.between("int gv_mvfg_target(", "int gv_scan_only_on(")
     gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
     dfix = KV.between("// ---- depthfix:", "// ---- depthfix end")
-    fg_tbl = DESC[DESC.index("static inline void make_t_ex"):DESC.index("static inline void fill_pcopy8_table")]
+    fg_tbl = DESC[DESC.index("static uint64_t g_scan_lin_lo"):DESC.index("static inline void fill_pcopy8_table")]
     funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
     src = (f"#define C236_ON {on}\n" + KV.macro("PKT3") + h + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") +
            decls + pstruct + funcs + gv_dfg + gv_mfg + gvc_blk + dfix + gov + tm + C_BODY).replace("@WORK@", hex(WORK))
