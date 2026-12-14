@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""FLAGLINE: one "FLAG <name>=<value> read" boot line per present flag file of the nine named ones (main.c flags_note).
+"""FLAGLINE: one "FLAG <name>=<value> read" boot line per present flag file of the ten named ones (main.c flags_note).
 
 On the Slim (logs 20261211-slim-beta20) np720, avail_need and ring_* printed nothing when their rung did not run, so a
-run could not tell "flag read" from "flag not read". plugin_load now writes one boot line for each of the nine flag
+run could not tell "flag read" from "flag not read". plugin_load now writes one boot line for each of the ten flag
 files in /data/bb_probe (k_boot_flags) that is present.
 Host-compiled: flag_line_fmt (main.c) on empty, "1", blank-padded, long and binary texts. Source checks: the table
-names exactly the nine flags, each has its own reader in the plugin, flags_note runs in plugin_load before the first
+names exactly the ten flags, each has its own reader in the plugin, flags_note runs in plugin_load before the first
 flag reader. L2: run_jobs.py passes the job key l2.flags to run_game.sh as --flag, and run_game.sh refuses a bad name.
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 L2 = ROOT / "tools" / "pipeline" / "l2"
 FLAGS = ["np720", "np_slim", "avail_need", "ring_auto", "ring_prefer", "classic_lean", "gov_depth", "oom_adapt",
-         "scan_tail"]
+         "scan_tail", "load_gate"]
 
 
 def read(name: str) -> str:
@@ -54,7 +54,7 @@ class TestFlagLines(unittest.TestCase):
     def test_called_first_in_plugin_load(self) -> None:
         load = self.main[self.main.index("plugin_load enter: title=%s"):]
         i = load.index("flags_note();")
-        for reader in ("np_slim_note();", "debug_hooks_install();", 'boot_flag_on(LOG_DIR "/gov_depth")',
+        for reader in ("np_slim_note();", "debug_hooks_install();", 'sceKernelOpen(LOG_DIR "/gov_depth", 0, 0)',
                        "g_classic_lean = classic_lean_read();"):
             self.assertLess(i, load.index(reader), reader)
         self.assertEqual(self.main.count("flags_note();"), 1)

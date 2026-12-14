@@ -161,6 +161,18 @@ static inline int __attribute__((unused)) cv_denied_title(void)   // used by plu
 {
     return strcmp(g_title_id, "CUSA06534") == 0;
 }
+// Issue #61 (CUSA24705, 2.36 field reports 819BD5 / B939CE): a runtime real shave gives the game 0x6c000 of 0x100000 and
+// leaves the tail free in the kernel; the kernel then hands the game real blocks inside that tail, and the tail path
+// (BatchMap tail-only, ReleaseDM shave-tail-sub) unmapped a live game VA -> SIGSEGV. The game falls back to smaller
+// requests itself when one is refused. CUSA28561 is the same eboot (overlay/title_families.h).
+static inline int shave_no_runtime_real_title(void)
+{
+#ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
+#define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
+#endif
+    return strcmp(g_title_id, "CUSA24705") == 0 || VCFG_TITLE_IS(g_title_id, "CUSA28561");
+}
+static int g_shave_rt_refused_logged = 0;
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;
 static size_t g_shave_last_probe_len = 0;
 static int g_shave_last_probe_tid = -1;
@@ -306,6 +318,7 @@ typedef struct {
     uintptr_t arena_va_start;
     uintptr_t arena_va_end;
     long arena_phys_start;
+    long alias_owner;   // shave phys + 1 when SHAVE ALIAS cut this phys part out of the shave tail; 0 = phys-keyed
 } FlexVmapEntry;
 static FlexVmapEntry g_flex_vmap[FLEX_VMAP_MAX];
 static volatile uint32_t g_flex_vmap_n = 0;
@@ -328,6 +341,7 @@ static void record_flex_vmap_ex(void *va, size_t len, long phys, int prot, int t
             g_flex_vmap[i].arena_va_start = arena_vs;
             g_flex_vmap[i].arena_va_end = arena_ve;
             g_flex_vmap[i].arena_phys_start = arena_phys;
+            g_flex_vmap[i].alias_owner = 0;
             return;
         }
     }
@@ -342,6 +356,47 @@ static void record_flex_vmap_ex(void *va, size_t len, long phys, int prot, int t
         g_flex_vmap[idx].arena_va_start = arena_vs;
         g_flex_vmap[idx].arena_va_end = arena_ve;
         g_flex_vmap[idx].arena_phys_start = arena_phys;
+        g_flex_vmap[idx].alias_owner = 0;
+    }
+}
+
+// SHAVE ALIAS trimmed a shave tail to end at phys_s: the FlexibleMemory backing the game already has over the cut part
+// [phys_s, phys_e) stays mapped (the game's arena VA still uses it) but leaves the phys keying, so a release or tail-sub
+// of the game's real block there never unmaps it. The shave's Case A release (owner) unmaps it. An entry straddling
+// phys_s is split; with no free slot for the split the whole entry goes to the owner.
+static void detach_shave_flex_vmaps(long owner_phys, long phys_s, long phys_e)
+{
+    if (phys_e <= phys_s) return;
+    uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
+        FlexVmapEntry *fv = &g_flex_vmap[i];
+        if (fv->va_end <= fv->va_start || fv->phys_start < 0 || fv->alias_owner) continue;
+        long vp_s = fv->phys_start;
+        long vp_e = vp_s + (long)(fv->va_end - fv->va_start);
+        if (vp_e <= phys_s || vp_s >= phys_e) continue;
+        if (vp_s < phys_s) {
+            uintptr_t split = fv->va_start + (uintptr_t)(phys_s - vp_s);
+            uintptr_t old_end = fv->va_end;
+            FlexVmapEntry keep = *fv;
+            fv->va_end = split;
+            record_flex_vmap_ex((void *)split, (size_t)(old_end - split), phys_s, keep.prot, keep.type,
+                                keep.arena_va_start, keep.arena_va_end, keep.arena_phys_start);
+            int found = 0;
+            uint32_t n2 = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
+            for (uint32_t j = 0; j < n2 && j < FLEX_VMAP_MAX; j++) {
+                if (j != i && g_flex_vmap[j].va_start == split && g_flex_vmap[j].va_end == old_end) {
+                    g_flex_vmap[j].alias_owner = owner_phys + 1;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                *fv = keep;
+                fv->alias_owner = owner_phys + 1;
+            }
+        } else {
+            fv->alias_owner = owner_phys + 1;
+        }
     }
 }
 
@@ -1247,6 +1302,70 @@ static void record_shave_entry(long phys, size_t real_len, size_t orig_len, int 
     }
 }
 
+// A shave tail [cut, end) stays free in the kernel. When the kernel hands the game a real block [a_s, a_e) there, the
+// tail must end before it, or Map / BatchMap / Release of the real block take the tail path (FlexibleMemory backing,
+// 'shave-tail-sub' unmap of the game's live VA, issue #61). Returns the new tail end: end when the block misses the
+// tail, else a_s (cut when the block starts at or below cut: the tail is retired).
+static inline long shave_alias_tail_end(long cut, long end, long a_s, long a_e)
+{
+    if (a_e <= a_s || end <= cut || a_e <= cut || a_s >= end) return end;
+    return a_s > cut ? a_s : cut;
+}
+
+static long g_shave_alias_logged[SHAVE_MAX];   // entry phys already logged per slot (slots are reused)
+// A guard step that would leave a shave slot with orig_len 0 (a tail-only shave, real_len 0, retired; or a Case C
+// release from its start of a trimmed shave) is not taken: the slot keeps the base (pre-guard) behaviour. Logged once.
+static void shave_alias_tailonly_note(int si, long phys, const char *where)
+{
+    static int logged;
+    if (logged) return;
+    logged = 1;
+    STAGE("SHAVE ALIAS: tail-only shave, guard skipped (shave #%d phys=0x%lx, %s)", si + 1, phys, where);
+}
+
+// A game AllocateDirectMemory succeeded at phys (len asked). Only the real part a shave took from the kernel counts:
+// the entry just recorded for this request (same phys and length) names it; a tail-only chunk (real 0) is skipped.
+// Not with audio_fix: Alloc 5 is placed in the pre-shaved tail by design.
+// Not in the boot phase (no flip, no GPU yet): boot arenas are allocated first and mapped later, and the valve hands the
+// next allocation the freed tail by design (test_lowmem_valve multi-arena: Alloc 5 at the cut). The arena's own Map then
+// needs the full tail for its straddle (real part + FlexibleMemory tail); a retired tail sends the whole length to the
+// kernel, which maps the game block's pages into the arena VA or fails. Issue #61 is a runtime shave.
+static void shave_alias_guard(long phys, size_t len)
+{
+    if (phys < 0 || !len || !g_shave_n || cusa04529_audio_fix()) return;
+    if (g_flips == 0 && g_gpu_state == 0) return;
+    size_t klen = len;
+    for (int si = 0; si < g_shave_n; si++) {
+        if (g_shaves[si].orig_len == len && g_shaves[si].phys == phys) {
+            klen = g_shaves[si].real_len;
+            break;
+        }
+    }
+    if (!klen) return;
+    int changed = 0;
+    for (int si = 0; si < g_shave_n; si++) {
+        ShaveEntry *se = &g_shaves[si];
+        if (!se->orig_len) continue;
+        long cut = se->phys + (long)se->real_len;
+        long end = se->phys + (long)se->orig_len;
+        long ne = shave_alias_tail_end(cut, end, phys, phys + (long)klen);
+        if (ne == end) continue;
+        if (ne <= se->phys) {   // real_len 0: retiring would leave orig_len 0, a dead slot (its release goes to the kernel)
+            shave_alias_tailonly_note(si, se->phys, "retire");
+            continue;
+        }
+        if (g_shave_alias_logged[si] != se->phys) {
+            g_shave_alias_logged[si] = se->phys;
+            STAGE("SHAVE ALIAS: game block phys=0x%lx len=0x%zx inside shave #%d tail [0x%lx..0x%lx) -> tail %s",
+                  phys, klen, si + 1, cut, end, ne > cut ? "trimmed" : "retired");
+        }
+        detach_shave_flex_vmaps(se->phys, ne, end);
+        se->orig_len = (size_t)(ne - se->phys);
+        changed = 1;
+    }
+    if (changed) refresh_shave_globals();
+}
+
 // Relocate or trim g_pre_mem out of a range-constrained [avoid_s, avoid_e) request when free 2MB-aligned DirectMemory
 // exists outside that range, preserving our scanout buffer without blocking the game's fixed-range request.
 static int relocate_early_mem_outside(long avoid_s, long avoid_e)
@@ -1493,6 +1612,16 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
     if (!boot_phase && len >= 0x1000000u && shave_av > 0 && shave_av < 0x200000u &&
         av_start + (long)len <= (long)sceKernelGetDirectMemorySize() - 0x2000000L) {
         shave_av = 0;
+    }
+    // Only a real shave can have shave_av >= 0x4000 here (the tail-only chunk needs 0): refuse it before release_pbuf /
+    // the work block give-back below change anything.
+    if (!boot_phase && shave_av >= 0x4000u && shave_av < len && shave_no_runtime_real_title()) {
+        if (!g_shave_rt_refused_logged) {
+            g_shave_rt_refused_logged = 1;
+            STAGE("arena shave refused: %s takes no runtime real shave (issue #61), game asked len=0x%zx, 0x%zx free in "
+                  "range -> game gets 0x80020023 (logged once)", g_title_id, len, shave_av);
+        }
+        return (int32_t)0x80020023u;
     }
     if ((g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) && max_total_shave < 0x2400000u)
         max_total_shave = 0x2400000u;
@@ -1936,6 +2065,11 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         STAGE("game AllocateDirectMemory(len=0x%zx align=0x%zx type=%d range=0x%lx..0x%lx) = 0x%08x caller=%p "
               "(during a plugin request, own_alloc=%d)", len, align, type, s, e, (unsigned)r, caller, g_own_alloc);
     }
+    // A game block (also one granted while another thread held g_own_alloc) inside a live shave tail: trim the tail.
+    if (r == 0 && phys &&
+        (!g_own_alloc ||
+         (g_self_mod_e > g_self_mod_s && ((uintptr_t)caller < g_self_mod_s || (uintptr_t)caller >= g_self_mod_e))))
+        shave_alias_guard(*phys, len);
     return r;
 }
 
@@ -2347,7 +2481,8 @@ static void unmap_shave_flex_vmaps(long phys_s, long phys_e)
 {
     uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
-        if (g_flex_vmap[i].va_end <= g_flex_vmap[i].va_start || g_flex_vmap[i].phys_start < 0) continue;
+        if (g_flex_vmap[i].va_end <= g_flex_vmap[i].va_start || g_flex_vmap[i].phys_start < 0 ||
+            g_flex_vmap[i].alias_owner) continue;
         size_t vlen = (size_t)(g_flex_vmap[i].va_end - g_flex_vmap[i].va_start);
         long vp_s = g_flex_vmap[i].phys_start;
         long vp_e = vp_s + (long)vlen;
@@ -2388,6 +2523,38 @@ static void unmap_shave_flex_vmaps(long phys_s, long phys_e)
     }
 }
 
+// Undo detach_shave_flex_vmaps for owner: its entries are phys-keyed again (the base behaviour). 1 = any entry was.
+static int reattach_alias_flex_vmaps(long owner_phys)
+{
+    int n = 0;
+    uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
+        if (g_flex_vmap[i].alias_owner != owner_phys + 1) continue;
+        g_flex_vmap[i].alias_owner = 0;
+        n = 1;
+    }
+    return n;
+}
+
+// The full release of a shave: unmap the FlexibleMemory SHAVE ALIAS took out of its phys keying (detach_shave_flex_vmaps).
+static void unmap_alias_flex_vmaps(long owner_phys)
+{
+    uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
+        if (g_flex_vmap[i].alias_owner != owner_phys + 1 || g_flex_vmap[i].va_end <= g_flex_vmap[i].va_start) continue;
+        void *va = (void *)g_flex_vmap[i].va_start;
+        size_t vlen = (size_t)(g_flex_vmap[i].va_end - g_flex_vmap[i].va_start);
+        g_flex_vmap[i].va_start = 0;
+        g_flex_vmap[i].va_end = 0;
+        g_flex_vmap[i].arena_va_start = 0;
+        g_flex_vmap[i].arena_va_end = 0;
+        g_flex_vmap[i].alias_owner = 0;
+        g_own_alloc++;
+        sceKernelMunmap(va, vlen);
+        g_own_alloc--;
+    }
+}
+
 static Detour Detour_sceKernelReleaseDirectMemory __attribute__((unused));
 static int g_rel_dm_hooked __attribute__((unused)) = 0;
 static Detour Detour_sceKernelCheckedReleaseDirectMemory __attribute__((unused));
@@ -2419,6 +2586,7 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
                 long real_phys = se->phys;
                 if (g_af_preshave_len && se->orig_len == g_af_preshave_len) g_c10249_tail_pending = 0;
                 unmap_shave_flex_vmaps(shave_cut, se_end);
+                unmap_alias_flex_vmaps(se->phys);
                 se->orig_len = 0;
                 se->real_len = 0;
                 refresh_shave_globals();
@@ -2453,6 +2621,10 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
             // clamp len to [rel_s, shave_cut) so we NEVER release our own g_pre_gpu_phys / g_pre_mem_phys at shave_cut!
             if (rel_s >= se->phys && rel_s < shave_cut && rel_e > shave_cut && rel_e <= se_end) {
                 unmap_shave_flex_vmaps(shave_cut, rel_e);
+                // from the start of a trimmed shave: the slot goes to orig_len 0, so its detached flex part goes back
+                // to the phys keying first (base behaviour), never left with a dead owner
+                if (rel_s == se->phys && reattach_alias_flex_vmaps(se->phys))
+                    shave_alias_tailonly_note(si, se->phys, "case C");
                 len = (size_t)(shave_cut - rel_s);
                 se->real_len = (size_t)(rel_s - se->phys);
                 se->orig_len = se->real_len;

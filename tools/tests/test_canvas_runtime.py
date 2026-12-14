@@ -100,6 +100,8 @@ static void gv_mvfg_good(void) { mvfg_good_calls++; }
 static void gv_zfg_good(void) { zfg_good_calls++; }
 static int mvfg_seeded=0;   /* gvcache: the target came from the cache */
 static int gv_mvfg_seeded(void) { return mvfg_seeded; }
+static int gv_loading_now(void) { return 0; }   /* loading-screen probe (#81): never loading in this harness */
+static void gv_loading_info(uint32_t *dw, uint32_t *held) { *dw = *held = 0u; }
 /* main.c state the lite pool reads (canvas_live.h: cv_addr, canvas_ring_a) */
 static int g_ngame=2, g_runtime_2buf=0, g_mbase=15, g_dm_no_flex=0;
 static char g_title_id[16]="CUSA00000";

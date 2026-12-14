@@ -141,6 +141,22 @@ void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
 // flip hooks, before gv_frame_end: the flipped display index, scanout pitch / tile index / data format, GPU ticks per ms
 void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms);
 void gv_note_flip_dt(uint64_t t_now);
+// loading-screen gate (#81): hook dwords per game frame (every submit kind, also while the search is locked). Pure
+// hysteresis: on after GV_LOAD_ON_FRAMES consecutive frames below GV_LOAD_DW, off after GV_LOAD_OFF_FRAMES consecutive
+// frames at or above it (a loading screen is 0.8-2.7k dwords a frame, gameplay 22k and up: probe.log a736bf79).
+#define GV_LOAD_DW         8192u
+#define GV_LOAD_ON_FRAMES  6u
+#define GV_LOAD_OFF_FRAMES 2u
+static inline int gv_load_step(int on, uint32_t dw, uint32_t *low_run, uint32_t *high_run)
+{
+    if (dw < GV_LOAD_DW) { if (*low_run < 0xFFFFu) (*low_run)++; *high_run = 0u; }
+    else { if (*high_run < 0xFFFFu) (*high_run)++; *low_run = 0u; }
+    if (!on) return *low_run >= GV_LOAD_ON_FRAMES;
+    return *high_run < GV_LOAD_OFF_FRAMES;
+}
+// 1 while the gate is on; 0 when the probe is not armed (fail open). dw / held (the run that decided) may be NULL
+int  gv_loading_now(void);
+void gv_loading_info(uint32_t *dw, uint32_t *held);
 // both submit hooks: walk the game's entries and possibly insert our fragments. Returns the new entry count
 // (arrays od/os/oc/ocs filled, max GV_MAXE) or 0 = pass the game's arrays unchanged.
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,

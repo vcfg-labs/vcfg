@@ -3613,7 +3613,52 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
     while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
     return *t != '0';
 }
-// GOVDEPTH / OOMADAPT boot flags, read once in plugin_load: the file's text decides (ss_flag_text); no file = absent
+// BETADEF: a beta build (the version string has "-beta", e.g. 2.37-beta21; a release or "dev" build has none) turns
+// the opt-in flags of k_beta_on on without a file. A file still decides: "0" or "off" (blanks first ignored) = off,
+// any other text = the flag's own value. A release build keeps every flag's own rule (np_slim / ring_auto / scan_tail:
+// present = on whatever the text; gov_depth: "0" = off; load_gate: no file = the CUSA18723 family). Not here:
+// np720 (stays opt-in), valve_flex (opt-in: the game's own MapFlexibleMemory is not hooked, see plugin_load),
+// oom_adapt (on by default in every build). Host-tested: tools/tests/test_beta_defaults.py.
+#ifndef VCFG_IS_BETA
+#define VCFG_IS_BETA (strstr(VCFG_TRACE_VERSION, "-beta") != NULL)
+#endif
+static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "gov_depth", "scan_tail"};
+// 1: this build is a beta and name is in k_beta_on
+static int beta_default(const char *name)
+{
+    if (!(VCFG_IS_BETA)) return 0;
+    for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]); i++)
+        if (strcmp(k_beta_on[i], name) == 0) return 1;
+    return 0;
+}
+// the effective on/off of a flag: t = the file's text (NULL = no file), def = beta_default, zero_off = the flag's own
+// rule makes "0" off (gov_depth); with def, "0" and "off" are off for every flag
+static int beta_flag_eff(const char *t, int def, int zero_off)
+{
+    if (!t) return def;
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    if (*t == '0' && (zero_off || def)) return 0;
+    if (def && strncmp(t, "off", 3) == 0) return 0;
+    return 1;
+}
+// reads (at most cap - 1 bytes, NUL-terminated) and closes fd; 0 = no file (fd < 0)
+static int flag_fd_text(int fd, char *t, size_t cap)
+{
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, t, cap - 1u);
+    sceKernelClose(fd);
+    t[n > 0 ? n : 0] = 0;
+    return 1;
+}
+// a flag reader's open fd (fd < 0 = no file; closed here) -> the effective value (beta_flag_eff)
+static int beta_flag_fd(int fd, const char *name, int zero_off)
+{
+    char t[8];
+    int has = flag_fd_text(fd, t, sizeof(t));
+    return beta_flag_eff(has ? t : NULL, beta_default(name), zero_off);
+}
+// OOMADAPT / oom_adapt_test / valve_flex boot flags, read once in plugin_load: the file's text decides (ss_flag_text);
+// no file = absent (gov_depth has its own reader, beta_flag_fd)
 static int boot_flag_read(const char *path, int absent)
 {
     char t[8] = {0};
@@ -3623,15 +3668,40 @@ static int boot_flag_read(const char *path, int absent)
     sceKernelClose(fd);
     return ss_flag_text(n > 0 ? t : "");
 }
-// GOVDEPTH: 1 when the file exists and its text is on
+// issue #81 titles: the load_gate default family (release) and the scanout_share first-start seed (ss_seed_title)
+#define ISSUE81_FAMILY "CUSA18723"
+// loading-screen gate (canvas_live.h g_load_gate): the flag text decides, no file = the CUSA18723 family only
+static int load_gate_mode(const char *t, int fam)
+{
+    if (!t) return fam;
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    if (*t == '0') return 0;
+    return strncmp(t, "all", 3) == 0 ? 1 : fam;
+}
+// load_gate: release (def_all 0) = load_gate_mode as before; beta: "0" / "off" = off, no file or any other text
+// ("1", "on", "all", ...) = every title (a file never narrows the beta default to the family)
+static int load_gate_eff(const char *t, int fam, int def_all)
+{
+    if (!def_all) return load_gate_mode(t, fam);
+    return beta_flag_eff(t, 1, 1);
+}
+static int load_gate_read(void)
+{
+    char t[8] = {0};
+    int fam = vcfg_in_family(g_title_id, ISSUE81_FAMILY);
+    int fd = sceKernelOpen(LOG_DIR "/load_gate", 0, 0);
+    int has = flag_fd_text(fd, t, sizeof(t));
+    return load_gate_eff(has ? t : NULL, fam, beta_default("load_gate"));   // BETADEF: beta = all without a file
+}
+// opt-in boot flags (oom_adapt_test, valve_flex): 1 when the file exists and its text is on
 static int boot_flag_on(const char *path) { return boot_flag_read(path, 0); }
-// FLAGLINE: one boot line for each of the nine flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
-// classic_lean, gov_depth, oom_adapt, scan_tail) that is present in LOG_DIR; other flag files get no line. Written once
+// FLAGLINE: one boot line for each of the ten flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
+// classic_lean, gov_depth, oom_adapt, scan_tail, load_gate) that is present in LOG_DIR; other flag files get no line. Written once
 // in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
 // a log line: each flag keeps its own reader and its own rule for the text ("0" = off for gov_depth / oom_adapt;
 // oom_adapt is on without a file as well).
 static const char *const k_boot_flags[] = {"np720", "np_slim", "avail_need", "ring_auto", "ring_prefer",
-                                           "classic_lean", "gov_depth", "oom_adapt", "scan_tail"};
+                                           "classic_lean", "gov_depth", "oom_adapt", "scan_tail", "load_gate"};
 // "FLAG <name>=<value> read": value = the file's first line without the blanks around it (at most 15 characters, a
 // non-printable one as '?'), "(empty)" when there is none; t holds n bytes (n <= 0: an empty file or a failed read)
 static int flag_line_fmt(char *out, size_t cap, const char *name, const char *t, long n)
@@ -3660,11 +3730,42 @@ static void flags_note(void)
         STAGE("%s", line);
     }
 }
+// BETADEF: one boot line with the effective state of each k_beta_on flag and oom_adapt, and where it comes from
+// (file / default); the flags' own readers decide the same way (beta_flag_fd, load_gate_eff, boot_flag_read)
+static void beta_defaults_note(void)
+{
+    char line[256];
+    int k = snprintf(line, sizeof(line), "beta defaults: %s build (" VCFG_TRACE_VERSION "):",
+                     (VCFG_IS_BETA) ? "beta" : "release");
+    for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
+        const char *nm = k_beta_on[i];
+        char path[64], t[8];
+        snprintf(path, sizeof(path), LOG_DIR "/%s", nm);
+        int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
+        int on = strcmp(nm, "load_gate") == 0
+                     ? load_gate_eff(has ? t : NULL, vcfg_in_family(g_title_id, ISSUE81_FAMILY), def)
+                     : beta_flag_eff(has ? t : NULL, def, strcmp(nm, "gov_depth") == 0);
+        k += snprintf(line + k, sizeof(line) - (size_t)k, " %s=%s(%s)", nm, on ? "on" : "off", has ? "file" : "default");
+    }
+    char t[8];
+    int has = flag_fd_text(sceKernelOpen(LOG_DIR "/oom_adapt", 0, 0), t, sizeof(t));
+    if (k > 0 && (size_t)k < sizeof(line))
+        snprintf(line + k, sizeof(line) - (size_t)k, " oom_adapt=%s(%s)", ss_flag_text(has ? t : NULL) ? "on" : "off",
+                 has ? "file" : "default");
+    STAGE("%s", line);
+}
 static int ss_want(int flag, int canvas, int np_on, int bench, int shave_mode, int reg_mode, int prev_fail, int have_pre)
 {
     if (!flag || !canvas || !np_on || bench || prev_fail || have_pre) return 0;
     if (shave_mode == 2 || (shave_mode == 1 && reg_mode == 2)) return 0;
     return 1;
+}
+/* plugin_load, first start of a listed title (Elden Ring CUSA18723, issue #81): 1 = write .early + the .seeded stamp
+   although no refusal taught it. Base PS4 only, never again once the stamp exists (the stamp is never deleted by us, so
+   SS_DROP / SS_DROP_CLASSIC take the reserve away for good), not after a failed start, not in passive safe state 2. */
+static int ss_seed_step(int enabled, int fam, int neo, int memo, int stamp, int prev_fail, int passive)
+{
+    return enabled && fam && !neo && !memo && !stamp && !prev_fail && !passive;
 }
 #define SS_MEMO_STEPS 1   /* scanout-<title>.early lifecycle (SCANOUT-b) */
 enum { SS_NONE = 0, SS_TAKE, SS_DROP_CLASSIC, SS_WRITE_EARLY, SS_DROP };
@@ -3737,6 +3838,29 @@ static void ss_memo_write(const char *line)
     if (fd < 0) return;
     sceKernelWrite(fd, line, strlen(line));
     sceKernelClose(fd);
+}
+// the titles that take the early reserve on their first start (issue #81, Elden Ring CUSA18723); house pattern: vcfg_in_family
+static int ss_seed_title(void) { return vcfg_in_family(g_title_id, ISSUE81_FAMILY); }
+static void ss_seed_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.seeded", g_title_id); }
+static int ss_seed_stamp_read(void)
+{
+    char p[64];
+    ss_seed_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+// 1 = the stamp is on disk; 0 = it could not be written (the seed then skips .early: else it would reseed every start)
+static int ss_seed_stamp_write(void)
+{
+    char p[64];
+    ss_seed_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return 0;
+    long w = (long)sceKernelWrite(fd, "seeded\n", 7);
+    sceKernelClose(fd);
+    return w == 7;
 }
 static void ss_memo_drop(void)
 {
@@ -4256,9 +4380,8 @@ __attribute__((unused)) static void scan_tail_arm(const uint8_t *m, int nm, size
 __attribute__((unused)) static void scan_tail_note(void)
 {
     int fd = sceKernelOpen(LOG_DIR "/scan_tail", 0, 0);
-    g_scan_tail = fd >= 0;
-    if (fd >= 0) {
-        sceKernelClose(fd);
+    g_scan_tail = beta_flag_fd(fd, "scan_tail", 0);   // BETADEF: beta = on without a file, "0" / "off" = off
+    if (g_scan_tail) {
         STAGE("scan_tail: on (" LOG_DIR "/scan_tail): canvas pool groups in the scanout tail slack (code 0x%x, depth 0x%x)",
            CV_DEPTH_A_OFFSET - CV_CODE_OFFSET, CV_POOL_BYTES - CV_DEPTH_A_OFFSET);
     }
@@ -4306,8 +4429,7 @@ static int canvas_ring_auto(void)
 #ifdef LOG_DIR
         char p[64];
         int fd = sceKernelOpen(LOG_DIR "/ring_auto", 0, 0);
-        on = fd >= 0;
-        if (fd >= 0) sceKernelClose(fd);
+        on = beta_flag_fd(fd, "ring_auto", 0);   // BETADEF: beta = on without a file, "0" / "off" = off
         if (on) {
             snprintf(p, sizeof(p), LOG_DIR "/ring_deny-%s", g_title_id);
             fd = sceKernelOpen(p, 0, 0);
@@ -4678,9 +4800,8 @@ static size_t avail_need_bytes(void)
 static void np_slim_note(void)
 {
     int fd = sceKernelOpen(LOG_DIR "/np_slim", 0, 0);
-    g_np_slim = fd >= 0;
-    if (fd < 0) return;
-    sceKernelClose(fd);
+    g_np_slim = beta_flag_fd(fd, "np_slim", 0);   // BETADEF: beta = on without a file, "0" / "off" = off
+    if (!g_np_slim) return;
     cv_ctl_flex_fn = np_slim_ctl_flex;
     STAGE("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000), control + base 0x%x in FlexibleMemory "
        "first, np720 scanout on the 64 KB grid; netpool rung needs in game DirectMemory: 1080p linear 0x%zx (was 0x%zx), "
@@ -12213,6 +12334,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
+    beta_defaults_note();                 // BETADEF: "beta defaults: ..." effective state + source of the beta default flags
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
@@ -12344,6 +12466,17 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             // ss_early_hopeless: can a later plugin_load reserve 8 MB at all
             int32_t ss_dm_rc = dm_avail_query(0, (long)sceKernelGetDirectMemorySize(), 0x200000u, NULL, &g_ss_load_free_2m);
             g_ss_load_measured = ss_load_measured(ss_dm_rc);
+            if (ss_seed_step(g_ss_enabled, ss_seed_title(), g_is_neo > 0, g_ss_enabled ? ss_memo_read() : 0,
+                             g_ss_enabled ? ss_seed_stamp_read() : 0, g_ss_prev_fail, ss_passive)) {
+                if (!ss_seed_stamp_write()) {
+                    STAGE("scanout_share: preseed of %s skipped: " LOG_DIR "/scanout-%s.seeded cannot be written (no "
+                          ".early, else every start would seed again)", g_title_id, g_title_id);
+                } else {
+                    ss_memo_write("preseeded: built-in list\n");
+                    STAGE("scanout_share: preseeded %s (built-in list, base PS4) -> this start takes the early display reserve",
+                          g_title_id);
+                }
+            }
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
             if (ss_passive) {
@@ -12565,8 +12698,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
 #endif
         }
-        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off
-        if (boot_flag_on(LOG_DIR "/gov_depth")) {
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off; BETADEF: beta = on without a file, "off" = off
+        if (beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_depth", 0, 0), "gov_depth", 1)) {
             __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
             STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
                   "canvas GPU time is over 25%% of the game period");
@@ -12665,6 +12798,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                                  vcfg_in_family(g_title_id, "CUSA18534") ||
                                  vcfg_in_family(g_title_id, "CUSA10123"));
         g_classic_lean = classic_lean_read();
+        g_load_gate = load_gate_read();
         // classic_lean's 8 MB early reserve only where the scanout fits it: on a Pro the scanout can exceed 8 MB
         // (hi_res, Neo tiled 0x900000+), the reserve would be released at RegisterBuffers and the game keeps none
         int lean_early = g_classic_lean && g_is_neo <= 0;

@@ -1132,11 +1132,16 @@ static void probe_frame_end(void)
     g_pd_cur = -1;
 }
 
+// loading-screen gate (gv.h gv_load_step): dwords of this frame's hooks, latched at the flip
+static volatile uint32_t g_load_frame_dw = 0, g_load_last_dw = 0, g_load_on = 0, g_load_low = 0, g_load_high = 0;
+
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz)
 {
-    if (!g_probe || __atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) || kind < 0 || kind > 4) return;
+    if (!g_probe || kind < 0 || kind > 4) return;
     uint32_t dw = 0;
     for (uint32_t i = 0; dcbSz && i < count && i < 4096u; i++) dw += dcbSz[i] / 4u;   // betafix G: every entry (was 64)
+    __atomic_add_fetch(&g_load_frame_dw, dw, __ATOMIC_RELAXED);   // before the locked return: the gate runs after the lock
+    if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     if (count > __atomic_load_n(&g_ps_emax, __ATOMIC_RELAXED)) __atomic_store_n(&g_ps_emax, count, __ATOMIC_RELAXED);
     if (count > __atomic_load_n(&g_ps_emax_all, __ATOMIC_RELAXED)) __atomic_store_n(&g_ps_emax_all, count, __ATOMIC_RELAXED);
     if (count > PM4_MAX_ENTRY) { __atomic_add_fetch(&g_ps_big, 1u, __ATOMIC_RELAXED); __atomic_add_fetch(&g_ps_big_all, 1u, __ATOMIC_RELAXED); }
@@ -1164,8 +1169,26 @@ void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt,
     g_pd_flip_idx = index; g_pd_dpitch = pitch; g_pd_dtile = tile; g_pd_dfmt = dfmt;
     if (ticks_per_ms) g_pd_rate = ticks_per_ms;
     gv_note_flip_dt(sceKernelGetProcessTime());
+    {
+        uint32_t dw = __atomic_exchange_n(&g_load_frame_dw, 0u, __ATOMIC_RELAXED), low = g_load_low, high = g_load_high;
+        int on = gv_load_step((int)g_load_on, dw, &low, &high);
+        g_load_low = low; g_load_high = high;
+        __atomic_store_n(&g_load_last_dw, dw, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_load_on, (uint32_t)on, __ATOMIC_RELEASE);
+    }
     if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     __atomic_add_fetch(&g_ps_frames, 1u, __ATOMIC_RELAXED);
+}
+
+int gv_loading_now(void)
+{
+    return g_probe && __atomic_load_n(&g_load_on, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+void gv_loading_info(uint32_t *dw, uint32_t *held)
+{
+    if (dw) *dw = __atomic_load_n(&g_load_last_dw, __ATOMIC_RELAXED);
+    if (held) *held = g_load_on ? g_load_low : g_load_high;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

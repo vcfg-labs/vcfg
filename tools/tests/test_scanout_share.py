@@ -12,7 +12,9 @@ arenas, as classic 2.36 does (boot-CUSA10249.prev.txt: pre_mem 0x800000 @0x136a0
 2. SCANOUT-b memo lifecycle (ss_boot_step / ss_refuse_step, files modelled): refusal only for the scanout ->
    scanout-<title>.early (no classic memo, no .nopool) -> reserved start -> success keeps the memo / refused again ->
    memo deleted + classic memo + .nopool / no frame 120 -> next start deletes it, classic memo + .nopool. "0" = off.
-3. Source guards: the reserve only with the memo, the learning before .nopool and the classic memo, g_ss_held reset on
+3. First-start seed (ss_seed_step, issue #81): truth table, and the LAUNCH model with the seed (refused -> classic memo,
+   no reseed; silent end twice -> demotion path); static check that the seed runs before ss_boot_step.
+4. Source guards: the reserve only with the memo, the learning before .nopool and the classic memo, g_ss_held reset on
    release, the flag read with sceKernelOpen; the debug hook reduces to the 571903c expression when g_ss_held is 0.
 SS_REV=<rev> runs 1 + 2 against that revision (571903c: no core; 4e2a6fc: no memo steps -> both FAIL).
 """
@@ -136,6 +138,49 @@ int main(void)
         ASSERT(ss_refuse_step(1, 0, 0, 1, 1) == SS_NONE);   /* not canvas */
         printf("memo lifecycle: passed\n");
     }
+    /* first-start seed (ss_seed_step, issue #81): truth table over the seven inputs */
+    {
+        long seeds = 0;
+        for (int m = 0; m < 128; m++) {
+            int en = m & 1, fam = (m >> 1) & 1, neo = (m >> 2) & 1, memo = (m >> 3) & 1, st = (m >> 4) & 1,
+                pf = (m >> 5) & 1, pa = (m >> 6) & 1;
+            int w = ss_seed_step(en, fam, neo, memo, st, pf, pa);
+            ASSERT(w == (en && fam && !neo && !memo && !st && !pf && !pa));
+            seeds += w;
+        }
+        ASSERT(seeds == 1);
+        /* LAUNCH model with the seed: memo / stamp / classic / nopool / miss files of one title */
+        int memo = 0, stamp = 0, classic = 0, nopool = 0, miss = 0, last_reached = 1, reserve = 0, crash = 0;
+#define LAUNCH_SEED(REACHED, REFUSED, LOWMEM, SHORT) do { \
+            int prev = !last_reached; reserve = 0; \
+            if (ss_seed_step(1, 1, 0, memo, stamp, prev, 0)) { memo = 1; stamp = 1; } \
+            int st = ss_boot_step(1, memo, prev), memo_boot = 0; \
+            if (st == SS_DROP_CLASSIC) { \
+                memo = 0; \
+                if (ss_boot_demote(crash, miss)) { classic = 1; nopool = 1; miss = 0; } else miss = 1; \
+            } else if (st == SS_TAKE) { memo_boot = 1; reserve = ss_want(1, 1, 1, 0, 0, 0, prev, 0); } \
+            last_reached = (REACHED); \
+            if ((REACHED) && (REFUSED)) { \
+                int r = ss_refuse_step(1, 1, memo_boot, SHORT, LOWMEM); \
+                if (r == SS_DROP) memo = 0; \
+                if (r == SS_WRITE_EARLY) memo = 1; else { classic = 1; nopool = 1; } \
+            } else if (REACHED) miss = 0; \
+        } while (0)
+        /* seed, then the reserved start is refused: memo 0, classic memo + .nopool, the stamp keeps it from reseeding */
+        LAUNCH_SEED(1, 1, 1, 0);
+        ASSERT(reserve == 1 && memo == 0 && stamp == 1 && classic == 1 && nopool == 1);
+        LAUNCH_SEED(1, 0, 0, 0);
+        ASSERT(reserve == 0 && memo == 0 && stamp == 1);    /* no reseed: no loop */
+        /* seed, then a silent end twice: the first leaves .miss (no demotion), the second demotes */
+        memo = 0; stamp = 0; classic = 0; nopool = 0; miss = 0; last_reached = 1;
+        LAUNCH_SEED(0, 0, 0, 0);                            /* seeded start dies before frame 120, no crash report */
+        ASSERT(reserve == 1 && memo == 1 && stamp == 1);
+        LAUNCH_SEED(0, 0, 0, 0);                            /* next start: .early dropped, .miss written, no seed (stamp) */
+        ASSERT(reserve == 0 && memo == 0 && miss == 1 && classic == 0 && stamp == 1);
+        LAUNCH_SEED(0, 0, 0, 0);                            /* a plain start that ends silently again */
+        ASSERT(memo == 0 && reserve == 0 && stamp == 1);
+        printf("seed lifecycle: passed\n");
+    }
 #endif
     printf(g_fail ? "scanout_share decision: FAILED\n" : "scanout_share decision: passed\n");
     return g_fail;
@@ -167,6 +212,31 @@ def run_decision(rev):
     r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True)
     print(r.stdout, end="")
     return r.returncode
+
+
+def seed_static_checks():
+    # issue #81: the first-start seed runs before ss_boot_step reads the memo, only for the listed family
+    m = tn.MAIN_C
+    pl81 = m[m.find("plugin_load(s32 argc"):]
+    seed = pl81.find("ss_seed_step(g_ss_enabled, ss_seed_title(), g_is_neo > 0")
+    assert 0 < seed < pl81.find("int memo = g_ss_enabled ? ss_memo_read() : 0;") < pl81.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)"), \
+        "seed before the memo read and ss_boot_step"
+    assert pl81.find("g_is_neo = sceKernelIsNeoMode()") < seed, "g_is_neo is set before the seed"
+    assert 'return vcfg_in_family(g_title_id, ISSUE81_FAMILY);' in tn.between(m, "static int ss_seed_title(void)", "\n")
+    assert '#define ISSUE81_FAMILY "CUSA18723"' in m
+    sblk = tn.between(m, "if (ss_seed_step(g_ss_enabled,", "int memo = g_ss_enabled")
+    assert "if (!ss_seed_stamp_write()) {" in sblk and 'ss_memo_write("preseeded: built-in list' in sblk
+    assert sblk.find("ss_seed_stamp_write()") < sblk.find("ss_memo_write("), "stamp first: a crash between never loops"
+    # a stamp that cannot be written: one line, no .early (else every start would seed again)
+    skip = sblk[sblk.find("if (!ss_seed_stamp_write()) {"):sblk.find("} else {")]
+    assert skip.count("STAGE(") == 1 and "ss_memo_write(" not in skip and "preseed of %s skipped" in skip
+    stamp = tn.between(m, "static int ss_seed_stamp_write(void)", "\n}\n")
+    assert "if (fd < 0) return 0;" in stamp and "return w == 7;" in stamp
+    assert "scanout_share: preseeded %s (built-in list, base PS4) -> this start takes the early display reserve" in sblk
+    assert "scanout-%s.seeded" in m, "stamp path"
+    seed_unlink = tn.between(m, "static void ss_seed_path(", "static void ss_memo_drop(void)")
+    assert "Unlink" not in seed_unlink, "the stamp is never deleted by us"
+    print("scanout_share seed static checks: passed")
 
 
 def static_checks():
@@ -227,6 +297,7 @@ def main():
         rc = run_decision(rev)
         print(f"revision {rev}: exit {rc}")
         sys.exit(rc)
+    seed_static_checks()
     static_checks()
     rc = run_decision(None)
     if rc:
