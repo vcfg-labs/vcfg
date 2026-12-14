@@ -2,9 +2,9 @@
 
 This file is automatically loaded by the agent whenever working in the `vcfg-alt` repository. All rules below are **strict and non-negotiable**.
 
-## 1. Strict Naming Policy (`CUSAxxxxx` Only)
-- **NEVER** write or mention any game names anywhere: not in source code, comments, commit messages, documentation, test files, release notes, or chat responses.
-- Refer to titles **exclusively** by their `CUSAxxxxx` Title ID (e.g., `CUSA07820`, `CUSA00552`, `CUSA03041`).
+## 1. Naming Policy (Game Name + `CUSAxxxxx`)
+- Game names are allowed in source code, comments, commit messages, documentation, test files, release notes and chat. They help users find their game.
+- Always pair a name with its `CUSAxxxxx` Title ID (e.g., `Elden Ring CUSA18723`). Identifiers, title lists, file names and machine-read data (traces, job files, telemetry fields) use the Title ID only.
 
 ## 2. Log Triage Pipeline (When User Drops Logs / Discord Reports)
 Whenever the user provides a new batch of logs, `.zip` archives, or Discord bug reports:
