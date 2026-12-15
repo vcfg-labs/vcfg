@@ -3625,13 +3625,14 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETADEF: a beta build (the version string has "-beta", e.g. 2.37-beta21; a release or "dev" build has none) turns
 // the opt-in flags of k_beta_on on without a file. A file still decides: "0" or "off" (blanks first ignored) = off,
 // any other text = the flag's own value. A release build keeps every flag's own rule (np_slim / ring_auto / scan_tail:
-// present = on whatever the text; gov_depth: "0" = off; load_gate: no file = the CUSA18723 family). Not here:
-// np720 (stays opt-in), valve_flex (opt-in: the game's own MapFlexibleMemory is not hooked, see plugin_load),
+// present = on whatever the text; load_gate: no file = the CUSA18723 family). Not here: np720 (stays opt-in),
+// gov_depth (opt-in: on CUSA00512 it kept a canvas of ~93% copies at ~40 fps with 2-1 judder), valve_flex (opt-in:
+// the game's own MapFlexibleMemory is not hooked, see plugin_load),
 // oom_adapt (on by default in every build). Host-tested: tools/tests/test_beta_defaults.py.
 #ifndef VCFG_IS_BETA
 #define VCFG_IS_BETA (strstr(VCFG_TRACE_VERSION, "-beta") != NULL)
 #endif
-static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "gov_depth", "scan_tail"};
+static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail"};
 // 1: this build is a beta and name is in k_beta_on
 static int beta_default(const char *name)
 {
@@ -3641,13 +3642,13 @@ static int beta_default(const char *name)
     return 0;
 }
 // the effective on/off of a flag: t = the file's text (NULL = no file), def = beta_default, zero_off = the flag's own
-// rule makes "0" off (gov_depth); with def, "0" and "off" are off for every flag
+// rule makes "0" and "off" off without a beta default (gov_depth); with def they are off for every flag
 static int beta_flag_eff(const char *t, int def, int zero_off)
 {
     if (!t) return def;
     while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
     if (*t == '0' && (zero_off || def)) return 0;
-    if (def && strncmp(t, "off", 3) == 0) return 0;
+    if ((zero_off || def) && strncmp(t, "off", 3) == 0) return 0;
     return 1;
 }
 // reads (at most cap - 1 bytes, NUL-terminated) and closes fd; 0 = no file (fd < 0)
@@ -3753,7 +3754,7 @@ static void beta_defaults_note(void)
         int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
         int on = strcmp(nm, "load_gate") == 0
                      ? load_gate_eff(has ? t : NULL, vcfg_in_family(g_title_id, ISSUE81_FAMILY), def)
-                     : beta_flag_eff(has ? t : NULL, def, strcmp(nm, "gov_depth") == 0);
+                     : beta_flag_eff(has ? t : NULL, def, 0);
         k += snprintf(line + k, sizeof(line) - (size_t)k, " %s=%s(%s)", nm, on ? "on" : "off", has ? "file" : "default");
     }
     char t[8];
@@ -12746,7 +12747,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
 #endif
         }
-        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" = off; BETADEF: beta = on without a file, "off" = off
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): opt-in in every build: present = on, "0" / "off" = off
         if (beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_depth", 0, 0), "gov_depth", 1)) {
             __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
             STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "

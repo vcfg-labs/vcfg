@@ -2,8 +2,8 @@
 """BETADEF: a beta build turns the opt-in flags of k_beta_on (main.c) on without a file in /data/bb_probe.
 
 Beta = the version string has "-beta" (VCFG_IS_BETA, from VCFG_TRACE_VERSION). In a beta a file "0" or "off" turns the
-flag off and any other text keeps the flag's own value; a release build keeps every flag's own rule. np720 and
-valve_flex stay opt-in, oom_adapt is on in every build.
+flag off and any other text keeps the flag's own value; a release build keeps every flag's own rule. np720, gov_depth
+and valve_flex stay opt-in, oom_adapt is on in every build.
 Host-compiled: beta_default, beta_flag_eff, load_gate_mode, load_gate_eff for a beta and a release build, and the
 VCFG_IS_BETA rule on three version strings. Source checks: the table, each reader's wiring, the boot line.
 """
@@ -18,7 +18,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
-BETA_ON = ["load_gate", "np_slim", "ring_auto", "gov_depth", "scan_tail"]
+BETA_ON = ["load_gate", "np_slim", "ring_auto", "scan_tail"]
 
 
 def read(name: str) -> str:
@@ -67,21 +67,21 @@ CASES = [
     ("load_gate", "all", 0), ("load_gate", "fam", 0), ("load_gate", "fam", 1), ("load_gate", "", 0),
     ("load_gate", "1", 0), ("load_gate", "on", 0), ("load_gate", " OFF", 0), ("load_gate", "off\n", 0),
 ]
-# release: today's rules (np_slim / ring_auto / scan_tail present = on; gov_depth "0" = off; load_gate family default)
+# release: today's rules (np_slim / ring_auto / scan_tail present = on; gov_depth "0" / "off" = off; load_gate family default)
 RELEASE = [0, 1, 1, 1, 1, 1, 1,
            0, 1, 1,
            0, 1,
-           0, 1, 0, 1, 1,
+           0, 1, 0, 0, 1,
            0, 1, 0, 1,
            0, 1, 0, 1,
            1, 0, 1, 0,
            0, 0, 0, 0]
-# beta: on without a file, "0" / "off" = off, other text = the flag's value; np720 / valve_flex as release;
+# beta: on without a file, "0" / "off" = off, other text = the flag's value; np720 / gov_depth / valve_flex as release;
 # load_gate: any text other than "0" / "off" = every title ("1" / "on" / "fam" never narrow it to the family)
 BETA = [1, 1, 0, 0, 0, 1, 1,
         1, 0, 1,
         1, 0,
-        1, 1, 0, 0, 1,
+        0, 1, 0, 0, 1,
         0, 1, 0, 1,
         1, 1, 0, 0,
         1, 1, 1, 1,
@@ -101,7 +101,7 @@ class TestBetaDefaults(unittest.TestCase):
                  fn(m, "static int load_gate_mode(const char *t, int fam)"),
                  fn(m, "static int load_gate_eff(const char *t, int fam, int def_all)")]
         # the readers' rule: load_gate -> load_gate_eff; gov_depth zero_off 1; others zero_off 0; a flag that is not
-        # in k_beta_on gets def 0 (np720 / valve_flex: present = on, as their readers)
+        # in k_beta_on gets def 0 (np720 / gov_depth / valve_flex: present = on, as their readers)
         body = "".join(
             f'    printf("%d\\n", {"load_gate_eff(" + lit(t) + ", " + str(f) + ", beta_default(\"load_gate\"))" if n == "load_gate" else "beta_flag_eff(" + lit(t) + ", beta_default(\"" + n + "\"), " + ("1" if n == "gov_depth" else "0") + ")"});\n'
             for n, t, f in CASES)
@@ -128,6 +128,7 @@ class TestBetaDefaults(unittest.TestCase):
         names = re.findall(r'"([a-z0-9_]+)"', table)
         self.assertEqual(names, BETA_ON)
         self.assertNotIn("np720", names)        # np720 stays opt-in
+        self.assertNotIn("gov_depth", names)    # ~93% copies with judder on CUSA00512: opt-in
         self.assertNotIn("valve_flex", names)   # game MapFlexibleMemory not hooked: opt-in
         self.assertEqual(self.main.count("static const char *const k_beta_on[]"), 1)
 
