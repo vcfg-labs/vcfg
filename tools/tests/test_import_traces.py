@@ -170,6 +170,78 @@ class Extraction(unittest.TestCase):
         self.assertNotIn("passive", trs[0])
 
 
+class RankedFallback(unittest.TestCase):
+    def test_richer_boot_failing_replay_does_not_hide_one_that_passes(self):
+        rich = trace("CUSA00001_0x120000000", n_alloc=3, extra_events=5)
+        poor = trace("CUSA00001_0x120000000", n_alloc=3)
+        passes = lambda t: len(t["events"]) < len(rich["events"])  # noqa: E731
+        for order in ([rich, poor], [poor, rich]):
+            rows = import_traces.plan(order, [], passes)
+            self.assertEqual([(r["verdict"], r["reason"]) for r in rows], [("import", "ok")])
+            self.assertEqual(rows[0]["trace"], poor)
+            self.assertEqual(rows[0]["also_failed"], [len(rich["events"])])
+
+    def test_all_boots_failing_gives_one_replay_failed_row_for_the_top_ranked(self):
+        rich = trace("CUSA00001_0x120000000", n_alloc=3, extra_events=5)
+        poor = trace("CUSA00001_0x120000000", n_alloc=3)
+        rows = import_traces.plan([poor, rich], [], bad)
+        self.assertEqual([(r["verdict"], r["reason"]) for r in rows], [("drop", "replay_failed")])
+        self.assertEqual(rows[0]["trace"], rich)
+
+    def test_replay_runs_in_rank_order_and_stops_at_first_pass(self):
+        a = trace("CUSA00001_0x120000000", n_alloc=3, extra_events=5)
+        b = trace("CUSA00001_0x120000000", n_alloc=3, extra_events=2)
+        c = trace("CUSA00001_0x120000000", n_alloc=3)
+        seen = []
+        import_traces.plan([c, a, b], [], lambda t: seen.append(len(t["events"])) or len(t["events"]) == len(b["events"]))
+        self.assertEqual(seen, [len(a["events"]), len(b["events"])])
+
+    def test_report_lists_failed_higher_ranked_boots(self):
+        rich = trace("CUSA00001_0x120000000", n_alloc=3, extra_events=5)
+        poor = trace("CUSA00001_0x120000000", n_alloc=3)
+        rows = import_traces.plan([rich, poor], [], lambda t: t is poor)
+        md = import_traces.make_report(rows, 0, 1, 0, 1, False, {})
+        self.assertIn("also failed replay", md)
+
+
+class OpenBugsAndMultiBoot(unittest.TestCase):
+    def test_duplicate_found_in_open_bugs_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            tp, ob = d / "real_traces.json", d / "open.json"
+            tp.write_text("[]\n")
+            ob.write_text(json.dumps([trace("CUSA00007_0x120000000")]) + "\n")
+            res = import_traces.run_import([trace("CUSA00007_0x120000000")], tp, ob, ok, apply=True, report=None)
+            self.assertEqual(res["counts"]["duplicate"], 1)
+            self.assertEqual(json.loads(tp.read_text()), [])
+
+    def test_one_title_passive_and_active_boot_in_one_log_imports_the_active_one(self):
+        import triage_logs
+        log = boot_section("CUSA00001", True) + "\n==== flight recorder (x) ====\nx\n\n" + boot_section("CUSA00001", False)
+        cands = triage_logs.extract_all_boot_traces(log, mark_passive=True)
+        self.assertEqual(sorted(bool(c["passive"]) for c in cands), [False, True])
+        rows = import_traces.plan(cands, [], ok)
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["trace"]["passive"])
+
+
+class MainErrors(unittest.TestCase):
+    def test_missing_input_path_is_an_error_not_zero_candidates(self):
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit) as cm:
+            import_traces.main([str(Path(d) / "no-such-logs")])
+        self.assertNotIn(cm.exception.code, (0, None))
+
+
+class CalibrateUpdate(unittest.TestCase):
+    def test_update_keeps_hand_written_cause_for_keys_that_still_mismatch(self):
+        sys.path.insert(0, str(REPO_ROOT / "tools" / "tests"))
+        import dm_model_calibrate as cal
+        old = {"A#1": "hand written cause", "B#2": "gone now"}
+        new = {"A#1": "generic tool text", "C#3": "generic tool text"}
+        self.assertEqual(cal.merge_result_causes(old, new),
+                         {"A#1": "hand written cause", "C#3": "generic tool text"})
+
+
 def r_richer(row):
     return bool(row.get("richer_than_existing"))
 

@@ -96,28 +96,50 @@ def classify(candidate: dict, existing: list[dict], replay: Callable[[dict], boo
     return ("import", "ok") if passed else ("drop", "replay_failed")
 
 
-def pick_richest(cands: list[dict]) -> list[dict]:
-    """One candidate per trace_key: most events, ties broken by content, so the result does not depend on log order."""
-    best: dict[str, dict] = {}
+def _rank(t: dict) -> tuple:
+    return (not t.get("passive"), len(t["events"]), json.dumps(t, sort_keys=True))
+
+
+def ranked_by_key(cands: list[dict]) -> dict[str, list[dict]]:
+    """Candidates grouped by trace_key, best first (non-passive, most events, then content: independent of log order)."""
+    groups: dict[str, list[dict]] = {}
     for c in cands:
-        k = c["trace_key"]
-        p = best.get(k)
-        rank = lambda t: (not t.get("passive"), len(t["events"]), json.dumps(t, sort_keys=True))  # noqa: E731
-        if p is None or rank(c) > rank(p):
-            best[k] = c
-    return [best[k] for k in sorted(best)]
+        groups.setdefault(c["trace_key"], []).append(c)
+    return {k: sorted(groups[k], key=_rank, reverse=True) for k in sorted(groups)}
+
+
+def pick_richest(cands: list[dict]) -> list[dict]:
+    """One candidate per trace_key: the best ranked."""
+    return [g[0] for g in ranked_by_key(cands).values()]
 
 
 def plan(cands: list[dict], existing: list[dict], replay: Callable[[dict], bool]) -> list[dict]:
+    """One row per trace_key. Boots of one key are tried in rank order and the first that qualifies is imported;
+    higher-ranked boots that failed replay are listed in `also_failed` (their event counts). If none qualifies the
+    row is the best ranked boot with its own verdict."""
     rows = []
-    for c in pick_richest(cands):
-        verdict, reason = classify(c, existing, replay)
-        row: dict[str, Any] = {"trace": c, "verdict": verdict, "reason": reason}
-        if reason == "duplicate":
+    for group in ranked_by_key(cands).values():
+        failed: list[int] = []
+        chosen = None
+        for c in group:
+            verdict, reason = classify(c, existing, replay)
+            chosen = {"trace": c, "verdict": verdict, "reason": reason}
+            if verdict == "import":
+                break
+            if reason != "replay_failed":
+                break  # duplicate / held_out / passive / thin: the lower-ranked boots cannot do better
+            failed.append(len(c["events"]))
+        assert chosen is not None
+        if chosen["verdict"] == "import":
+            chosen["also_failed"] = failed
+        elif failed:
+            chosen = {"trace": group[0], "verdict": "drop", "reason": "replay_failed"}
+        c = chosen["trace"]
+        if chosen["reason"] == "duplicate":
             same = [e for e in existing if e["trace_key"] == c["trace_key"]]
             # reported only: the existing entry is never replaced
-            row["richer_than_existing"] = bool(same) and len(c["events"]) > max(len(e["events"]) for e in same)
-        rows.append(row)
+            chosen["richer_than_existing"] = bool(same) and len(c["events"]) > max(len(e["events"]) for e in same)
+        rows.append(chosen)
     return rows
 
 
@@ -164,6 +186,11 @@ def make_report(rows: list[dict], before: int, after: int, ids_before: int, ids_
     section("Held out", "held_out", lambda x: HELD_OUT.get(x["trace"]["trace_key"], ""))
     section("Thin: needs a better log", "thin",
             lambda x: f"allocs={game_allocs(x['trace'])} reg_buffers={'yes' if has_reg_buffers(x['trace']) else 'no'}")
+    also = [x for x in rows if x.get("also_failed")]
+    L.append(f"## Imported although a richer boot of the same key also failed replay ({len(also)})")
+    L += [f"- `{x['trace']['trace_key']}` imported events={len(x['trace']['events'])}, also failed replay: "
+          f"events={x['also_failed']}" for x in also] or ["- none"]
+    L.append("")
     section("Replay failed", "replay_failed", lambda x: failures.get(x["trace"]["trace_key"], ""))
     richer = [x for x in rows if x.get("richer_than_existing")]
     L.append(f"## Duplicates where the new trace is richer than the existing one, not replaced ({len(richer)})")
@@ -228,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--apply", action="store_true", help="write new traces to real_traces.json (default: dry run)")
     ap.add_argument("--report", type=pathlib.Path, default=None)
     args = ap.parse_args(argv)
+    missing = [str(p) for p in args.paths if not p.exists()]
+    if missing:
+        ap.error("input path does not exist: " + ", ".join(missing))
     failures: dict[str, str] = {}
     cands = collect_candidates(args.paths)
     res = run_import(cands, TRACES_PATH, OPEN_BUGS_PATH, make_sim_replay(failures), args.apply, args.report, failures)
