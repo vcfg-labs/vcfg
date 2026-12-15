@@ -46233,5 +46233,149 @@
         "orig_phys": "0x9feb8000"
       }
     ]
+  },
+  {
+    "trace_key": "CUSA16972_0x164a00000",
+    "title_id": "CUSA16972",
+    "log_version": "2.36",
+    "dm_size": "0x164a00000",
+    "pre_occupied_low": "0x18010000",
+    "shave_mode": 0,
+    "reg_mode": 1,
+    "flex_avail": "0x1520000",
+    "pin_registered_display": 1,
+    "source": "CUSA16972/crash_76055D",
+    "note": "Field v2.36 shave_mode=0 reg_mode=1 (config at crash; own family then): the 0x4000000 alloc (caller d1f6ab) got ENOMEM right after the valve released pbuf/work/gpu, with a 0x2000000 display block held next to 0x2000000 free and shaves=0; SIGSEGV 9 ms later. The last alloc must succeed. Fixed by mapping CUSA16972 into the CUSA11456 family (overlay/title_families.h), which defers the early display buffers: with that line removed the replay fails at flex_avail <= 0x1e00000. flex_avail 0x1520000 is an assumption (the dump has no FlexibleMemory figure; same figure as CUSA11456_0x13cc00000_cfg_s2_r1); with the family line it passes at every flex_avail tried (0x500000..0x6000000).",
+    "assumed": true,
+    "assumed_why": "flex_avail 0x1520000 is assumed (the dump has no FlexibleMemory figure); the gate only fails without the family line at flex_avail <= 0x1e00000",
+    "events": [
+      {
+        "op": "alloc",
+        "id": 1,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x14c00000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18200000"
+      },
+      {
+        "op": "alloc",
+        "id": 2,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x77400000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x2ce00000"
+      },
+      {
+        "op": "alloc",
+        "id": 3,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x46600000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0xa4200000"
+      },
+      {
+        "op": "alloc",
+        "id": 4,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x28e00000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xea800000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 0,
+        "num": 2,
+        "w": 3840,
+        "h": 2160,
+        "pitch": 3840,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 2,
+        "num": 2,
+        "w": 3840,
+        "h": 2160,
+        "pitch": 3840,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 4,
+        "num": 2,
+        "w": 3840,
+        "h": 2160,
+        "pitch": 3840,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "alloc",
+        "id": 5,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x20000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18010000"
+      },
+      {
+        "op": "alloc",
+        "id": 6,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x46000000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x113600000"
+      },
+      {
+        "op": "alloc",
+        "id": 7,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x7400000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x159600000"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x164a00000",
+        "len": "0x4000000",
+        "align": "0x10000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x0",
+        "field_ret": "0x80020023"
+      }
+    ]
   }
 ]

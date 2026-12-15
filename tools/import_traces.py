@@ -55,14 +55,6 @@ HELD_OUT: dict[str, str] = {
         "the model shaves the held display block, the field did not; the game survived to frame 120, why the plugin did "
         "not shave is not shown by the log"
     ),
-    "CUSA16972_0x164a00000": (
-        "candidate plugin bug: the 0x4000000 alloc got ENOMEM while the plugin held a 0x2000000 display block next to "
-        "0x2000000 free (shaves=0), the game crashed 9 ms later (SIGSEGV on the unmapped arena VA); the model would shave"
-    ),
-    "CUSA32709_0x13ca00000": (
-        "candidate plugin bug: same pattern as CUSA16972_0x164a00000, 0x4000000 alloc ENOMEM at the same caller with "
-        "shaves=0 and a 0x2000000 display block held, SIGSEGV 10 ms later"
-    ),
 }
 
 

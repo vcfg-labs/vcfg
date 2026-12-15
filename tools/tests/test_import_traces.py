@@ -76,6 +76,14 @@ class Classify(unittest.TestCase):
             self.assertRegex(k, r"^CUSA\d{5}_0x[0-9a-f]+")
             self.assertGreater(len(why), 20, k)
 
+    def test_starved_alloc_traces_are_duplicates_not_held_out(self):
+        # CUSA16972 is a gate trace, CUSA32709 an open-bug trace: both files count as already imported.
+        existing = (json.loads(import_traces.TRACES_PATH.read_text(encoding="utf-8")) +
+                    json.loads(import_traces.OPEN_BUGS_PATH.read_text(encoding="utf-8")))
+        for k in ("CUSA16972_0x164a00000", "CUSA32709_0x13ca00000"):
+            self.assertNotIn(k, import_traces.HELD_OUT)
+            self.assertEqual(import_traces.classify(trace(k), existing, ok), ("drop", "duplicate"), k)
+
     def test_thin_few_allocs(self):
         self.assertEqual(import_traces.classify(trace("CUSA00002_0x120000000", n_alloc=2), [], ok), ("drop", "thin"))
 
