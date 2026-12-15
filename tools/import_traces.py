@@ -7,7 +7,11 @@ Default is a dry run: nothing is written except the optional --report. With --ap
 filters are appended to real_traces.json; existing entries are never changed or reordered.
 
 Each candidate (extracted by triage_logs.extract_all_boot_traces, richest per trace_key) gets one verdict:
-  duplicate      trace_key (or a variant "<key>_...") is already in real_traces.json or real_traces_open_bugs.json
+  duplicate      exact trace_key is already in real_traces.json or real_traces_open_bugs.json
+                 (a "<key>_shave2" style entry is another configuration and does not count)
+  passive        the boot section says "passive state" / "hooks only observe": the plugin held no memory, the sim
+                 models an active plugin, so a replay pass means nothing
+  held_out       listed in HELD_OUT below with a cause (a later run must not import it again)
   thin           fewer than 3 successful game allocs, or no reg_buffers event (passes trivially, is not coverage)
   replay_failed  the C sim replay of the single trace fails
   ok             imported
@@ -32,7 +36,34 @@ sys.path.insert(0, str(HERE))
 TRACES_PATH = ROOT / "tools" / "tests" / "real_traces.json"
 OPEN_BUGS_PATH = ROOT / "tools" / "tests" / "real_traces_open_bugs.json"
 MIN_GAME_ALLOCS = 3
-REASONS = ("ok", "duplicate", "thin", "replay_failed")
+REASONS = ("ok", "duplicate", "passive", "held_out", "thin", "replay_failed")
+
+# Traces that replay and pass but must stay out of real_traces.json: trace_key -> evidence-based cause.
+HELD_OUT: dict[str, str] = {
+    "CUSA00129_0x60000000": (
+        "dm_size 0x60000000 is far below every other title pool and 49 of its 69 allocs differ in address because the model "
+        "holds pre_occupied_low where the field placed the game block: the pool size or pre_occupied value looks "
+        "mis-extracted, not verified against the log"
+    ),
+    "CUSA10211_0x12aa00000": (
+        "v2.33 boot: the game retries the same 0x80000 alloc 112 times after the valve released the 0x190000 work block "
+        "(log: 'memory valve (step 2 hibernation)' then ENOMEM x29 up to the crash); the cause of the field ENOMEM "
+        "is not shown by the log and the current model replays it as success"
+    ),
+    "CUSA16972_0x13ce00000": (
+        "boot with no arena shave (shave_mode=0): the 0x6e00000 alloc got ENOMEM right after the valve released work/gpu, "
+        "the model shaves the held display block, the field did not; the game survived to frame 120, why the plugin did "
+        "not shave is not shown by the log"
+    ),
+    "CUSA16972_0x164a00000": (
+        "candidate plugin bug: the 0x4000000 alloc got ENOMEM while the plugin held a 0x2000000 display block next to "
+        "0x2000000 free (shaves=0), the game crashed 9 ms later (SIGSEGV on the unmapped arena VA); the model would shave"
+    ),
+    "CUSA32709_0x13ca00000": (
+        "candidate plugin bug: same pattern as CUSA16972_0x164a00000, 0x4000000 alloc ENOMEM at the same caller with "
+        "shaves=0 and a 0x2000000 display block held, SIGSEGV 10 ms later"
+    ),
+}
 
 
 def game_allocs(tr: dict) -> int:
@@ -44,13 +75,18 @@ def has_reg_buffers(tr: dict) -> bool:
 
 
 def _is_duplicate(key: str, existing: list[dict]) -> bool:
-    return any(e["trace_key"] == key or e["trace_key"].startswith(key + "_") for e in existing)
+    return any(e["trace_key"] == key for e in existing)
 
 
-def classify(candidate: dict, existing: list[dict], replay: Callable[[dict], bool]) -> tuple[str, str]:
-    """Return (import|drop, reason). `replay` is only called for a non-duplicate, non-thin candidate."""
+def classify(candidate: dict, existing: list[dict], replay: Callable[[dict], bool],
+             held_out: dict[str, str] | None = None) -> tuple[str, str]:
+    """Return (import|drop, reason). `replay` is only called for a candidate that passes every other filter."""
     if _is_duplicate(candidate["trace_key"], existing):
         return "drop", "duplicate"
+    if candidate["trace_key"] in (HELD_OUT if held_out is None else held_out):
+        return "drop", "held_out"
+    if candidate.get("passive"):
+        return "drop", "passive"
     if game_allocs(candidate) < MIN_GAME_ALLOCS or not has_reg_buffers(candidate):
         return "drop", "thin"
     try:
@@ -66,7 +102,8 @@ def pick_richest(cands: list[dict]) -> list[dict]:
     for c in cands:
         k = c["trace_key"]
         p = best.get(k)
-        if p is None or (len(c["events"]), json.dumps(c, sort_keys=True)) > (len(p["events"]), json.dumps(p, sort_keys=True)):
+        rank = lambda t: (not t.get("passive"), len(t["events"]), json.dumps(t, sort_keys=True))  # noqa: E731
+        if p is None or rank(c) > rank(p):
             best[k] = c
     return [best[k] for k in sorted(best)]
 
@@ -85,7 +122,8 @@ def plan(cands: list[dict], existing: list[dict], replay: Callable[[dict], bool]
 
 
 def merge(existing: list[dict], rows: list[dict]) -> list[dict]:
-    return list(existing) + [r["trace"] for r in rows if r["verdict"] == "import"]
+    return list(existing) + [{k: v for k, v in r["trace"].items() if k != "passive"}
+                             for r in rows if r["verdict"] == "import"]
 
 
 def collect_candidates(paths: list[pathlib.Path]) -> list[dict]:
@@ -97,7 +135,7 @@ def collect_candidates(paths: list[pathlib.Path]) -> list[dict]:
     for _name, text in triage_logs.iter_log_texts(paths):
         if not triage_logs._has_telemetry_content(text):
             continue
-        out.extend(triage_logs.extract_all_boot_traces(text))
+        out.extend(triage_logs.extract_all_boot_traces(text, mark_passive=True))
     return out
 
 
@@ -122,6 +160,8 @@ def make_report(rows: list[dict], before: int, after: int, ids_before: int, ids_
         L.append("")
 
     section("Imported", "ok", lambda x: f"allocs={game_allocs(x['trace'])}")
+    section("Passive boot (plugin held no memory)", "passive", lambda x: f"allocs={game_allocs(x['trace'])}")
+    section("Held out", "held_out", lambda x: HELD_OUT.get(x["trace"]["trace_key"], ""))
     section("Thin: needs a better log", "thin",
             lambda x: f"allocs={game_allocs(x['trace'])} reg_buffers={'yes' if has_reg_buffers(x['trace']) else 'no'}")
     section("Replay failed", "replay_failed", lambda x: failures.get(x["trace"]["trace_key"], ""))

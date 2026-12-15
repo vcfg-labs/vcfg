@@ -38,9 +38,9 @@ class Classify(unittest.TestCase):
         ex = [trace("CUSA00001_0x120000000")]
         self.assertEqual(import_traces.classify(trace("CUSA00001_0x120000000"), ex, ok), ("drop", "duplicate"))
 
-    def test_duplicate_of_variant_key(self):
-        ex = [trace("CUSA00001_0x120000000_cfg_s0")]
-        self.assertEqual(import_traces.classify(trace("CUSA00001_0x120000000"), ex, ok), ("drop", "duplicate"))
+    def test_variant_key_is_a_different_configuration_not_a_duplicate(self):
+        ex = [trace("CUSA00001_0x120000000_shave2")]
+        self.assertEqual(import_traces.classify(trace("CUSA00001_0x120000000"), ex, ok), ("import", "ok"))
 
     def test_similar_key_is_not_duplicate(self):
         ex = [trace("CUSA00001_0x1200000000")]
@@ -52,6 +52,29 @@ class Classify(unittest.TestCase):
         r = import_traces.classify(trace("CUSA00001_0x120000000", n_alloc=1), ex, lambda t: calls.append(1) or True)
         self.assertEqual(r, ("drop", "duplicate"))
         self.assertEqual(calls, [])
+
+    def test_passive_boot_dropped_without_replay(self):
+        calls = []
+        t = trace("CUSA00004_0x120000000")
+        t["passive"] = True
+        self.assertEqual(import_traces.classify(t, [], lambda x: calls.append(1) or True), ("drop", "passive"))
+        self.assertEqual(calls, [])
+
+    def test_duplicate_wins_over_passive(self):
+        t = trace("CUSA00004_0x120000000")
+        t["passive"] = True
+        self.assertEqual(import_traces.classify(t, [t], ok), ("drop", "duplicate"))
+
+    def test_held_out_key(self):
+        t = trace("CUSA00004_0x120000000")
+        held = {"CUSA00004_0x120000000": "cause"}
+        self.assertEqual(import_traces.classify(t, [], ok, held_out=held), ("drop", "held_out"))
+        self.assertEqual(import_traces.classify(trace("CUSA00005_0x120000000"), [], ok, held_out=held), ("import", "ok"))
+
+    def test_held_out_list_entries_have_a_reason(self):
+        for k, why in import_traces.HELD_OUT.items():
+            self.assertRegex(k, r"^CUSA\d{5}_0x[0-9a-f]+")
+            self.assertGreater(len(why), 20, k)
 
     def test_thin_few_allocs(self):
         self.assertEqual(import_traces.classify(trace("CUSA00002_0x120000000", n_alloc=2), [], ok), ("drop", "thin"))
@@ -85,6 +108,19 @@ class Plan(unittest.TestCase):
         self.assertEqual(import_traces.pick_richest([a, b]), [b])
         self.assertEqual(import_traces.pick_richest([b, a]), [b])
 
+    def test_non_passive_boot_preferred_over_richer_passive_one(self):
+        a = trace("CUSA00001_0x120000000", n_alloc=3)
+        b = trace("CUSA00001_0x120000000", n_alloc=3, extra_events=4)
+        b["passive"] = True
+        self.assertEqual(import_traces.pick_richest([a, b]), [a])
+
+    def test_passive_flag_never_written_to_the_file(self):
+        t = trace("CUSA00004_0x120000000")
+        t["passive"] = False
+        rows = import_traces.plan([t], [], ok)
+        merged = import_traces.merge([], rows)
+        self.assertNotIn("passive", merged[0])
+
     def test_newer_shorter_does_not_replace_existing(self):
         rich = trace("CUSA00001_0x120000000", n_alloc=8)
         short = trace("CUSA00001_0x120000000", n_alloc=3)
@@ -104,6 +140,34 @@ class Plan(unittest.TestCase):
         merged = import_traces.merge(ex, rows)
         self.assertEqual(json.dumps(merged[:2]), before)
         self.assertEqual(merged[2:], [new])
+
+
+def boot_section(tid, passive):
+    state = (f"safe mode: title {tid} is in passive state=2 -> no early memory, hooks only observe"
+             if passive else f"safe mode: title {tid} in state=0 -> universal early pipeline active")
+    lines = [f"==== boot stages (/data/bb_probe/boot-{tid}.txt, 100 bytes) ====",
+             f"    1.000 [t:1 f:0] plugin_load enter: title={tid} (family={tid}) version=2.36 engine=classic neo=0 dm=0x128000000 shave_mode=0 reg_mode=0 pace_order=0 post_mid=0",
+             f"    1.001 [t:1 f:0] {state}"]
+    ph = 0x200000
+    for i in range(3):
+        lines.append(f"    2.00{i} [t:1 f:0] game AllocateDirectMemory(len=0x1000000 align=0x200000 type=0 range=0x0..0x128000000) = 0x00000000 phys=0x{ph:x} caller=1")
+        ph += 0x1000000
+    return "\n".join(lines) + "\n"
+
+
+class Extraction(unittest.TestCase):
+    def test_passive_is_decided_per_boot_section_not_per_log(self):
+        import triage_logs
+        log = boot_section("CUSA00001", True) + "\n==== flight recorder (x) ====\nx\n\n" + boot_section("CUSA00002", False)
+        trs = triage_logs.extract_all_boot_traces(log, mark_passive=True)
+        flags = {t["title_id"]: t["passive"] for t in trs}
+        self.assertEqual(flags, {"CUSA00001": True, "CUSA00002": False})
+
+    def test_default_extraction_format_unchanged(self):
+        import triage_logs
+        trs = triage_logs.extract_all_boot_traces(boot_section("CUSA00001", True))
+        self.assertEqual(len(trs), 1)
+        self.assertNotIn("passive", trs[0])
 
 
 def r_richer(row):
