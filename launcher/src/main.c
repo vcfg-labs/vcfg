@@ -711,28 +711,59 @@ static const char *strstr_trace_key(const char *t, const char *key)
     }
     return NULL;
 }
+static void crash_plugin_version(const unsigned char *b, size_t n, char *out, size_t cap);
+// Installed plugin version ("" = unknown). Set at startup and by the update check; not the launcher version.
+static char g_plugin_ver[32];
+static long file_mtime(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_mtime : 0; }
+// A failure memo the plugin keeps for a game: strikes, a no-pool mark, a state file that still says "failed", or an
+// adapt file that switched FG off after failed starts.
+static int game_fail_memo(const char *id)
+{
+    static const char *const k_strike[] = { "late60", "camvec", "pro_try", "pro_cls" };
+    char path[112];
+    for (size_t i = 0; i < sizeof(k_strike) / sizeof(k_strike[0]); i++) {
+        snprintf(path, sizeof(path), CFGDIR "/%s-%s.strike", k_strike[i], id);
+        if (file_exists(path)) return 1;
+    }
+    snprintf(path, sizeof(path), CFGDIR "/netpool-%s.nopool", id);
+    if (file_exists(path)) return 1;
+    snprintf(path, sizeof(path), CFGDIR "/state-%s.ini", id);
+    size_t n = 0;
+    unsigned char *b = read_all(path, &n);
+    int bad = b && (ini_int((const char *)b, "boot_pending", 0) > 0 || ini_int((const char *)b, "fail_count", 0) > 0);
+    free(b);
+    if (bad) return 1;
+    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", id);
+    b = read_all(path, &n);
+    bad = b && ini_int((const char *)b, "framegen", 1) == 0;
+    free(b);
+    return bad;
+}
 static void refresh_dev_status(Game *g)
 {
     char path[96]; size_t n = 0, an = 0, bn = 0, tn = 0;
     DevCfg *d = &g->dev;
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id);
     unsigned char *sb = read_all(path, &n);
-    int raw_safe = (sb && n >= 1 && sb[0] >= '0' && sb[0] <= '2') ? (sb[0] - '0') : 0;
+    d->safe_state = (sb && n >= 1 && sb[0] >= '0' && sb[0] <= '2') ? (sb[0] - '0') : 0;
     free(sb);
-    if (raw_safe > 0) d->had_watchdog = raw_safe;
-    d->safe_state = raw_safe > 0 ? raw_safe : d->had_watchdog;
 
     snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);
     unsigned char *ab = read_all(path, &an);
     d->has_adapt = ab != NULL;
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
     unsigned char *cb = read_all(path, &n);
-    d->has_crash = cb != NULL;
+    int crash_exists = cb != NULL;
+    long crash_t = crash_exists ? file_mtime(path) : 0;
+    char crash_ver[32] = "";
+    if (cb) crash_plugin_version(cb, n, crash_ver, sizeof(crash_ver));
     snprintf(path, sizeof(path), CFGDIR "/regdefer-%s", g->id);
     d->reg_deferred = file_exists(path);
 
     snprintf(path, sizeof(path), CFGDIR "/boot-%s.txt", g->id);
     unsigned char *bb = read_all(path, &bn);
+    long proof_t = 0;   // newest current log that shows a start past frame 120
+    if (bb && bn >= 8 && dv_log_proves_start((const char *)bb)) proof_t = file_mtime(path);
     if (!bb || bn < 8) {
         free(bb);
         snprintf(path, sizeof(path), CFGDIR "/boot-%s.prev.txt", g->id);
@@ -740,6 +771,10 @@ static void refresh_dev_status(Game *g)
     }
     snprintf(path, sizeof(path), CFGDIR "/trace-%s.txt", g->id);
     unsigned char *tb = read_all(path, &tn);
+    if (tb && tn >= 8 && dv_log_proves_start((const char *)tb)) {
+        long t = file_mtime(path);
+        if (t > proof_t) proof_t = t;
+    }
     int ts_prev = 0;   // the trace below is the previous start's .prev fallback
     if (!tb || tn < 8) {
         free(tb);
@@ -748,6 +783,8 @@ static void refresh_dev_status(Game *g)
         ts_prev = 1;
     }
 
+    // An old crash file that a later good start outlived is not this game's current state (older plugins never rotate it).
+    if (cb && dv_crash_superseded(crash_t, proof_t)) { free(cb); cb = NULL; }
     d->diag_kind      = DIAG_NONE;
     d->rec_row        = 0;
     d->rec_mask       = 0;
@@ -950,14 +987,14 @@ static void refresh_dev_status(Game *g)
         d->rec_post_mid   = 1;
         d->rec_row        = 2;
         snprintf(d->diag_cause, sizeof(d->diag_cause),
-                 d->safe_state >= 2 ? "REPEATED BOOT ABORT -> PASSIVE" : "PREVIOUS BOOT STOPPED EARLY");
+                 d->safe_state >= 2 ? "SAFE MODE: FG PAUSED FOR THIS GAME" : "SAFE MODE: LATE START (FRAME 120)");
         snprintf(d->diag_stage, sizeof(d->diag_stage),
-                 d->safe_state >= 2 ? "FG PAUSED BY SAFE WATCHDOG" : "AUTO-DEFERRED TO FRAME 120");
+                 d->safe_state >= 2 ? "PLUGIN SAFE MODE 2 (PASSIVE)" : "PLUGIN SAFE MODE 1 (DEFERRED)");
         snprintf(d->diag_advice, sizeof(d->diag_advice), "ALT + %s + TOP GROUP (R2: APPLY)",
                  rec_shave_label(d->rec_shave_mode));
         snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "Watchdog detected %s before frame 120 (safe_state=%d). Press R2 to apply the full Boot-Safe Advisor profile and clear watchdog.",
-                 d->safe_state >= 2 ? "2+ incomplete boots" : "an incomplete boot", d->safe_state);
+                 "The plugin runs this game in safe mode (safe_state=%d) after %s before frame 120. Not a crash. R2 applies the Boot-Safe profile, R3 forgets the notes and retries.",
+                 d->safe_state, d->safe_state >= 2 ? "2+ incomplete starts" : "an incomplete start");
         snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply ALT + %s + TOP GROUP.",
                  rec_shave_label(d->rec_shave_mode));
         snprintf(d->step2, sizeof(d->step2), "2. Or press TRIANGLE to restore AUTO (ALGORITHM).");
@@ -1108,6 +1145,42 @@ static void refresh_dev_status(Game *g)
                      d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
             snprintf(d->step2, sizeof(d->step2), "2. Isolates loading-screen buffer resets and flip pacing.");
             snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch and play past the menu.");
+        }
+    }
+
+    {
+        char gv[32] = "";
+        size_t vn = 0;
+        snprintf(path, sizeof(path), CFGDIR "/vcfg_ver_%s", g->id);
+        unsigned char *vb = read_all(path, &vn);
+        if (vb) {
+            size_t k = 0;
+            while (k < vn && k + 1 < sizeof(gv) && vb[k] > ' ') { gv[k] = (char)vb[k]; k++; }
+            gv[k] = 0;
+            free(vb);
+        }
+        DevVerdictIn vi;
+        vi.has_crash = crash_exists; vi.crash_t = crash_t; vi.proof_t = proof_t;
+        vi.safe_state = d->safe_state;
+        vi.fail_memo = game_fail_memo(g->id);
+        vi.hint_diag = d->diag_kind == DIAG_OOM_BOOT || d->diag_kind == DIAG_2BUF_NEEDED || d->diag_kind == DIAG_FLIP_STALL;
+        vi.crash_ver = crash_ver; vi.game_ver = gv; vi.inst_ver = g_plugin_ver;
+        DevVerdict v = dev_verdict(&vi);
+        d->has_crash = v.crash_live;
+        d->dv_state = v.state;
+        d->can_retry = v.can_retry;
+        if (v.state == DV_NEWVER) {
+            char old[64];
+            snprintf(old, sizeof(old), "%s", d->diag_cause);
+            snprintf(d->diag_cause, sizeof(d->diag_cause), "NEW VERSION: TRY AGAIN");
+            snprintf(d->diag_stage, sizeof(d->diag_stage), "BEFORE: %.50s", old);
+            snprintf(d->diag_advice, sizeof(d->diag_advice), "R3: RETRY, THEN SQUARE");
+            snprintf(d->diag_detail, sizeof(d->diag_detail),
+                     "The last failure of %s was on an older plugin than the installed one. Launch it again with SQUARE. R3 first forgets the old failure notes.",
+                     g->id);
+            snprintf(d->step1, sizeof(d->step1), "1. Press R3 to forget the old failure notes.");
+            snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to launch %s again.", g->id);
+            snprintf(d->step3, sizeof(d->step3), "3. If it fails again, return here and press R2.");
         }
     }
 
@@ -1418,6 +1491,36 @@ static void do_reset_dev(App *a)
     remap_if_changed(a);
     refresh_dev_status(g);
     snprintf(a->status, sizeof(a->status), "AUTO (ALGORITHM) RESTORED FOR %s", g->id);
+    addlog(a, a->status);
+}
+// R3: forget the plugin's failure notes of the selected game so it tries again. Settings (config-, tile_) stay.
+static void do_retry_game(App *a)
+{
+    if (!a->ngames) return;
+    if (file_exists(CFGDIR "/vcfg_off")) {
+        a->turned_off = 1;
+        snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
+        addlog(a, a->status);
+        return;
+    }
+    static const char *const k_gone[] = {
+        "safe-%s.state", "safe-%s.boot", "regdefer-%s", "adapt-%s.ini", "state-%s.ini", "classic-%s.auto",
+        "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
+        "netpool_scan-%s.refused", "scanout-%s.miss" };
+    Game *g = &a->games[a->sel];
+    char path[128], fmt[64], prev[128];
+    int left = 0;
+    for (size_t i = 0; i < sizeof(k_gone) / sizeof(k_gone[0]); i++) {
+        snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_gone[i]);
+        snprintf(path, sizeof(path), fmt, g->id);
+        if (file_exists(path) && remove(path) != 0) left++;
+    }
+    snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
+    snprintf(prev, sizeof(prev), CFGDIR "/crash-%s.prev.txt", g->id);
+    if (file_exists(path)) { remove(prev); if (rename(path, prev) != 0) left++; }
+    refresh_dev_status(g);
+    if (left) snprintf(a->status, sizeof(a->status), "RETRY: %d FAILURE NOTES OF %s COULD NOT BE CLEARED", left, g->id);
+    else snprintf(a->status, sizeof(a->status), "RETRY: OLD FAILURE NOTES CLEARED FOR %s - LAUNCH WITH SQUARE", g->id);
     addlog(a, a->status);
 }
 static void do_apply_advice(App *a)
@@ -3816,7 +3919,11 @@ static void upd_refresh_info(App *a)
 {
     VcfgUpdateEnv env = upd_make_env(a);
     VcfgUpdInfo info;
+    char old_ver[sizeof(g_plugin_ver)];
+    snprintf(old_ver, sizeof(old_ver), "%s", g_plugin_ver);
     if (vcfg_update_get_info(&env, &info)) {
+        // a pushed dev set carries no version record: installed_ver would be this PKG's version, so it is unknown here
+        snprintf(g_plugin_ver, sizeof(g_plugin_ver), "%s", dev_plugins_state() == 1 ? "" : info.installed_ver);
         snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s",
                  info.installed_ver[0] ? info.installed_ver : a->version);
         snprintf(a->upd_prev_ver, sizeof(a->upd_prev_ver), "%s", info.prev_ver);
@@ -3825,7 +3932,10 @@ static void upd_refresh_info(App *a)
         snprintf(a->upd_cur_ver, sizeof(a->upd_cur_ver), "%s", a->version);
         a->upd_prev_ver[0] = 0;
         a->upd_can_rollback = 0;
+        g_plugin_ver[0] = 0;
     }
+    if (strcmp(old_ver, g_plugin_ver) != 0)
+        for (int i = 0; i < a->ngames; i++) refresh_dev_status(&a->games[i]);
 }
 
 // Hand-off for a once-a-day "VCFG update available - open the launcher" notice inside a game (plugin side not
@@ -4141,6 +4251,7 @@ int main(void)
     g_log = fopen("/data/vcfg_launcher.log", "w");
     vlog("VCFG launcher start\n");
     static Fonts fonts; static App app; App *a = &app; a->f = &fonts; snprintf(a->version, sizeof(a->version), "%s", VCFG_VERSION);
+    snprintf(g_plugin_ver, sizeof(g_plugin_ver), "%s", VCFG_VERSION);
     {
         int32_t sys_lang = ORBIS_SYSTEM_PARAM_LANG_ENGLISH_US;
         if (sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG, &sys_lang) == 0 &&
@@ -4290,6 +4401,7 @@ int main(void)
             else if (act == ACT_REPORT) do_report(a);
             else if (act == ACT_RESET_DEV) do_reset_dev(a);
             else if (act == ACT_APPLY_ADVICE) do_apply_advice(a);
+            else if (act == ACT_RETRY_GAME) do_retry_game(a);
             else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); }
             else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);

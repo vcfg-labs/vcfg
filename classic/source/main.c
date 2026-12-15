@@ -733,6 +733,7 @@ static volatile uint32_t g_ft_slot[16];   // per display buffer: record index + 
 static uint32_t g_ft_r, g_ft_prev_h;      // io thread: next record to print, hand-over time of the last one printed
 #include "bench_state.h"
 #include "boot_stage.h"
+#include "pace_resync.h"
 
 static int g_safe = 0;            // 1: the title is not verified, observe first
 static int g_safe_active = 0;     // 1: the late set-up succeeded, FG may run
@@ -3384,6 +3385,14 @@ static void check_title_version_upgrade(void)
         }
     }
     char p[96];
+    {   // a crash report of the old version is evidence, not state: keep it as .prev (boot_rotate_prev, like frame 120)
+        char pp[104];
+        snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+        snprintf(pp, sizeof(pp), LOG_DIR "/crash-%s.prev.txt", g_title_id);
+        boot_rotate_prev(p, pp);
+    }
+    snprintf(p, sizeof(p), LOG_DIR "/regdefer-%s", g_title_id);   // only the launcher's "EARLY REG DEFERRED" label; written again on a deferral
+    sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/adapt-%s.ini", g_title_id);
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/safe-%s.state", g_title_id);
@@ -6418,6 +6427,7 @@ static void pace_30(void) { pace_hz(30); }
 static volatile int g_mon_on = 0;
 static volatile uint64_t g_reals_shown = 0;
 static volatile uint64_t g_mids_shown = 0;
+static int64_t g_pace_off = 0;
 static volatile int g_last_real_buf = -1;
 static uint32_t g_hist[2][4];
 static uint32_t g_mon_missed = 0, g_pace_timeouts = 0, g_pace_resync = 0, g_pace_fix = 0, g_mon_gaps = 0;
@@ -7378,9 +7388,9 @@ static void *mon_thread(void *arg)
             g_lat_sum = g_lat_n = g_lat_max = 0;
             g_lat_pace_sum = g_lat_pace_max = g_lat_vout_sum = g_lat_vout_max = 0;
             lgd("CADENCE (vblanks on screen) mid 1:%u 2:%u 3:%u 4+:%u | real 1:%u 2:%u 3:%u 4+:%u | refresh %.3f Hz | "
-               "pending max %d gcq max %d | missed %u (gaps %u) | pace timeouts %u resync %u fix %u | game cpu release->submit avg %.1f max %.1f ms\n",
+               "pending max %d gcq max %d | missed %u (gaps %u) | pace timeouts %u resync %u fix %u off %lld | game cpu release->submit avg %.1f max %.1f ms\n",
                g_hist[0][0], g_hist[0][1], g_hist[0][2], g_hist[0][3], g_hist[1][0], g_hist[1][1], g_hist[1][2], g_hist[1][3],
-               hz, pend_max, gcq_max, g_mon_missed, g_mon_gaps, g_pace_timeouts, g_pace_resync, g_pace_fix,
+               hz, pend_max, gcq_max, g_mon_missed, g_mon_gaps, g_pace_timeouts, g_pace_resync, g_pace_fix, (long long)g_pace_off,
                cn_ ? csum_ / 1000.0 / cn_ : 0.0, cmax_ / 1000.0);
             lgd("VB_PARITY (vs.count mod 2) mid even:%u odd:%u | real even:%u odd:%u | shift=%d(applied=%d) mark=%d\n",
                vb_par[0][0], vb_par[0][1], vb_par[1][0], vb_par[1][1],
@@ -7595,7 +7605,7 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
 }
 
 static uint64_t g_dbl_frames = 0;
-static int64_t g_pace_off = 0;
+static uint32_t g_pace_gap_run = 0;
 // Present-copy state as the pacers see it. With two_buffer or present_copy forced, the history buffer makes
 // g_pcopy_avail 1 (on_register_buffers_2buf), so g_pcopy_on = g_pcopy_avail && present_copy != 2 picks timer pacing,
 // post-submit release and the deeper drain threshold for that title. shave14 withholds that history buffer
@@ -7619,11 +7629,13 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
     int64_t target = (int64_t)g_dbl_frames - step + g_pace_off;
     int64_t have = (int64_t)*cnt;
     if (have > target) {
-        g_pace_off = have - ((int64_t)g_dbl_frames - step);
+        int64_t excess = have - ((int64_t)g_dbl_frames - step);
+        if (pace_resync_adopt(step, &g_pace_gap_run)) g_pace_off = excess;
         g_pace_resync++;
         g_rel_t = sceKernelGetProcessTime();
         return;
     }
+    g_pace_gap_run = 0;
     if (!g_cfg.dbg_rec_shift) g_rec_shift_applied = 0;
     int do_rec_shift = (g_cfg.dbg_rec_shift && g_rec_shift_applied <= 0 && target >= 1);
     if (do_rec_shift && pace_pre && target < (int64_t)g_dbl_frames - step) {
@@ -8808,6 +8820,43 @@ static void ladder_finish_frame120(uint32_t handle)
     g_vs.ladder = step;
 }
 
+// A crash report that an EARLIER start left is moved to .prev once this start reaches frame 120, whatever its safe
+// state (passive, deferred, late60 too). g_crash_old_* is the report's mtime at plugin_load: a report with another
+// mtime was written by this start and stays.
+static int g_crash_old_seen = 0;
+static int64_t g_crash_old_sec = 0, g_crash_old_nsec = 0;
+static int g_crash_rot_done = 0, g_crash_rot_ret = 1;
+static void crash_old_snapshot(void)
+{
+    char p[64];
+    OrbisKernelStat st;
+    memset(&st, 0, sizeof(st));
+    snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+    g_crash_old_seen = sceKernelStat(p, &st) == 0;
+    if (g_crash_old_seen) { g_crash_old_sec = (int64_t)st.st_mtim.tv_sec; g_crash_old_nsec = (int64_t)st.st_mtim.tv_nsec; }
+}
+static int crash_report_is_old(int seen, int64_t old_sec, int64_t old_nsec, int64_t sec, int64_t nsec)
+{
+    return seen && sec == old_sec && nsec == old_nsec;
+}
+// 0 rotated, 1 nothing to rotate, <0 rename failed. Once per start; later calls give the same answer.
+static int crash_rotate_stale(void)
+{
+    if (g_crash_rot_done) return g_crash_rot_ret;
+    g_crash_rot_done = 1;
+    g_crash_rot_ret = 1;
+    char cpath[64], ppath[72];
+    OrbisKernelStat st;
+    memset(&st, 0, sizeof(st));
+    snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
+    snprintf(ppath, sizeof(ppath), LOG_DIR "/crash-%s.prev.txt", g_title_id);
+    if (sceKernelStat(cpath, &st) != 0) return 1;
+    if (!crash_report_is_old(g_crash_old_seen, g_crash_old_sec, g_crash_old_nsec, (int64_t)st.st_mtim.tv_sec,
+                             (int64_t)st.st_mtim.tv_nsec)) return 1;
+    if (__atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return 1;   // another thread is writing this start's report now
+    return g_crash_rot_ret = boot_rotate_prev(cpath, ppath);
+}
+
 // Shared FG context initializer at frame INJECT_AFTER_FLIPS for both sceGnmSubmitAndFlipCommandBuffers and
 // decoupled sceVideoOutSubmitFlip games.
 static void vout_fg_ctx_init(uint32_t handle, int from_vout)
@@ -8829,20 +8878,16 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (!g_late60_active && g_dbg_hooks) { crash_load_modules(); crash_handlers_install(); }
     cfg_reload_from_disk(1);
     char safe_reason[sizeof(g_inert_reason)];
+    int crash_rot = crash_rotate_stale();
+    if (crash_rot < 0) lg("crash rotate failed: ret 0x%x\n", (unsigned)crash_rot);
     if (!g_late60_active && g_safe_early) {
         safe_marker(2);
         // scanout_share: a start reached frame 120 -> the silent ends are no longer consecutive; the start that
         // wrote .miss itself keeps it (it is the one after the silent end, its frame 120 says nothing about it)
         if (!g_ss_miss_new) ss_miss_drop();
-        char cpath[64], ppath[72];
-        snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
-        snprintf(ppath, sizeof(ppath), LOG_DIR "/crash-%s.prev.txt", g_title_id);
-        // keep the previous start's crash report as .prev (field evidence) only if one exists: a healthy boot leaves .prev alone
-        int rot = boot_rotate_prev(cpath, ppath);
         STAGE("safe mode: the early start reached frame %d (%s) -> marker set; crash report %s", INJECT_AFTER_FLIPS,
               from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
-              rot == 0 ? "rotated to .prev" : rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
-        if (rot < 0) lg("crash rotate %s -> %s failed: ret 0x%x\n", cpath, ppath, (unsigned)rot);
+              crash_rot == 0 ? "rotated to .prev" : crash_rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
     }
     if (g_is_neo > 0) classic_memo_res_check();
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
@@ -9102,6 +9147,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 #endif
 
 #if INJECT
+    if (g_flips == INJECT_AFTER_FLIPS) crash_rotate_stale();   // also when the set-up below is skipped (late60 active)
 #ifdef VCFG_NETPOOL
     // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
     // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
@@ -10050,6 +10096,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 
 #if INJECT
+    if (vf == INJECT_AFTER_FLIPS) crash_rotate_stale();
     if (((vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
           (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) &&
          !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
@@ -12312,6 +12359,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_is_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_t_is_neo = (uint32_t)g_is_neo;
     check_title_version_upgrade();
+    crash_old_snapshot();
     load_early_adapt_cfg();
     if (vcfg_in_family(g_title_id, "CUSA11456")) reg_defer_marker(0, 0, 0);   // once per boot; written again only on a deferral
     STAGE("plugin_load enter: title=%s (family=%s) version=" VCFG_TRACE_VERSION " engine=classic neo=%d dm=0x%zx shave_mode=%d reg_mode=%d pace_order=%d post_mid=%d",

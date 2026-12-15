@@ -137,6 +137,18 @@ static int draw_header(Canvas *c, App *a)
 
 // ---- footer: pixel strip + black hint bar ----
 typedef struct { int btn; const char *label; } Hint;
+#define BTN_R3 100   // app-local footer key: the stick click, drawn as a text box like R2 / L2
+// The calm or alarm note under a game card / on its detail page. NULL = nothing to say.
+static const char *dv_note(const DevCfg *d, int detail)
+{
+    if (d->dv_state == DV_CRASH) return detail ? "! CRASH DETECTED: PRESS TRIANGLE" : "! CRASH: SEE 05 DEV";
+    if (d->dv_state == DV_NEWVER) return detail ? "NEW VERSION: TRY AGAIN (05 DEV, R3: RETRY)" : "NEW VERSION: TRY AGAIN";
+    if (d->dv_state == DV_HINT) {
+        if (d->safe_state > 0) return detail ? "SAFE MODE: THE PLUGIN STARTS THIS GAME CAREFULLY (SEE 05 DEV)" : "SAFE MODE: SEE 05 DEV";
+        return detail ? "HINT: THE LAST START HAD A MEMORY OR PACING NOTE (SEE 05 DEV)" : "HINT: SEE 05 DEV";
+    }
+    return NULL;
+}
 static void draw_footer(Canvas *c, App *a, const Hint *h, int n)
 {
     Theme th = theme_of(a);
@@ -150,6 +162,9 @@ static void draw_footer(Canvas *c, App *a, const Hint *h, int n)
         if (h[i].btn == BTN_R2) {
             fill_round(c, x - 4, y + FOOT / 2 - 16, 40, 32, 8, YEL);
             draw_text(c, &f->mono, x + 2, y + FOOT / 2 + 9, "R2", INK, 0);
+        } else if (h[i].btn == BTN_R3) {
+            fill_round(c, x - 4, y + FOOT / 2 - 16, 40, 32, 8, YEL);
+            draw_text(c, &f->mono, x + 2, y + FOOT / 2 + 9, "R3", INK, 0);
         } else if (h[i].btn == BTN_L2) {
             fill_round(c, x - 4, y + FOOT / 2 - 16, 40, 32, 8, YEL);
             draw_text(c, &f->mono, x + 2, y + FOOT / 2 + 9, "L2", INK, 0);
@@ -290,8 +305,8 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
         }
     }
     int ry = y + h - 98;
-    if (g->dev.has_crash || g->dev.safe_state > 0 || diag_is_crash(g->dev.diag_kind)) {
-        draw_text(c, &f->mono, x + p, ry - 14, "! CRASH: SEE 05 DEV", RED, 1);
+    if (dv_note(&g->dev, 0)) {
+        draw_text(c, &f->mono, x + p, ry - 14, dv_note(&g->dev, 0), g->dev.dv_state == DV_CRASH ? RED : sub_ink, 1);
     } else if (g->dev.reg_deferred) {
         draw_text(c, &f->mono, x + p, ry - 14, "EARLY REG DEFERRED", sub_ink, 1);
     }
@@ -447,9 +462,10 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
             cat(lab, game_buf(g) == BUF_2BUF ? " / 2-BUF" : " / 3-BUF");
         }
         draw_text_clip(c, &f->mono, M, ty, left - 60, lab, g->dev.manual_mode ? (a->dark_theme ? YEL : RED) : th.dim, 0);
-        if (g->dev.has_crash || g->dev.safe_state > 0 || diag_is_crash(g->dev.diag_kind)) {
-            draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "! CRASH DETECTED: PRESS TRIANGLE", RED, 0);
-            if (g->dev.diag_advice[0]) draw_text_clip(c, &f->mono, M, ty + 72, left - 60, g->dev.diag_advice, a->dark_theme ? YEL : RED, 0);
+        if (dv_note(&g->dev, 1)) {
+            int bad = g->dev.dv_state == DV_CRASH;
+            draw_text_clip(c, &f->mono, M, ty + 38, left - 60, dv_note(&g->dev, 1), bad ? RED : th.dim, 0);
+            if (g->dev.diag_advice[0]) draw_text_clip(c, &f->mono, M, ty + 72, left - 60, g->dev.diag_advice, bad ? (a->dark_theme ? YEL : RED) : th.ink, 0);
         } else if (g->dev.reg_deferred) {
             draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "EARLY DISPLAY BUFFERS DID NOT FIT THIS CONSOLE'S MEMORY: THE LATE PATH IS USED", th.dim, 0);
         }
@@ -470,7 +486,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     int noplug = g && g->installed && (g->testing || !s->fg);   // the card's rule: plugins.ini maps no plugin for it
     const char *sub = noplug ? "NATIVE, PLUGIN NOT LOADED" : s->fg ? "FROM 30" : "NATIVE";
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (s->fg && !noplug) ? "60" : "30", sub, r, n, sel_i);
-    int crash = g && (g->dev.has_crash || g->dev.safe_state > 0 || diag_is_crash(g->dev.diag_kind));   // its lines use that space
+    int crash = g && dv_note(&g->dev, 1);   // its lines use that space
     if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 4, settings_row_guide(a->row, g != 0), th.dim, 0);
 }
 
@@ -806,7 +822,7 @@ static void draw_dev_expanded(Canvas *c, App *a, int top, Game *g, DevCfg *d)
     Fonts *f = a->f;
     int y = top + 58, w = c->w - 2 * M, h = 756;
     uint32_t sub_box = a->dark_theme ? 0xFF11141Bu : 0xFFE4E2DAu;
-    int has_issue = !d->rec_applied && (diag_is_crash(d->diag_kind) || d->has_crash || d->safe_state > 0 || d->rec_mask != 0);
+    int has_issue = !d->rec_applied && d->dv_state == DV_CRASH;
     uint32_t adv_col = has_issue ? RED : ((d->rec_applied || d->diag_kind == DIAG_OK) ? BLUE : th.div);
 
     fill_round(c, M, y, w, h, 22, th.panel);
@@ -946,22 +962,24 @@ static void draw_dev(Canvas *c, App *a, int top)
 
     // ---- Block 2: Crash & Log Advisor Box (y+142 .. y+482, height 340) ----
     int ay = y + 142, ah = 340;
-    int has_issue = !d->rec_applied && (diag_is_crash(d->diag_kind) || d->has_crash || d->safe_state > 0 || d->rec_mask != 0);
+    int has_issue = !d->rec_applied && d->dv_state == DV_CRASH;
     uint32_t adv_border = has_issue ? RED : ((d->rec_applied || d->diag_kind == DIAG_OK) ? BLUE : th.div);
     fill_round(c, M, ay, lw, ah, 18, th.panel);
     stroke_rect(c, M, ay, lw, ah, 3, adv_border);
     fill_rect(c, M, ay, lw, 42, adv_border);
-    const char *adv_hdr = has_issue ? "CRASH ADVISOR [ISSUE]" :
+    const char *adv_hdr = d->dv_state == DV_NEWVER ? "ADVISOR [NEW VERSION]" :
+                          d->dv_state == DV_HINT ? "ADVISOR [HINT]" :
+                          has_issue ? "CRASH ADVISOR [ISSUE]" :
                           (d->rec_applied && d->rec_manual ? "CRASH ADVISOR [FIX APPLIED]" :
                           (d->diag_kind == DIAG_OK ? "CRASH ADVISOR [HEALTHY]" : "CRASH ADVISOR [READY]"));
     draw_text_clip(c, &f->mono, M + 18, ay + 29, iw, adv_hdr,
                    has_issue || d->rec_applied || d->diag_kind == DIAG_OK ? CREAM : th.ink, 1);
 
-    static const char *st_names[3] = { "0 (NORMAL)", "1 (DEFER)", "2 (SAFE)" };
-    char st_line[64] = "BOOT: ";
+    static const char *st_names[3] = { "0 (NORMAL)", "1 (SAFE MODE: LATE START)", "2 (SAFE MODE: FG PAUSED)" };
+    char st_line[80] = "BOOT: ";
     cat(st_line, st_names[d->safe_state >= 0 && d->safe_state <= 2 ? d->safe_state : 0]);
     cat(st_line, d->manual_mode ? " | MODE: CUSTOM" : " | MODE: AUTO");
-    draw_text_clip(c, &f->mono, M + 18, ay + 72, iw, st_line, d->safe_state ? RED : th.dim, 0);
+    draw_text_clip(c, &f->mono, M + 18, ay + 72, iw, st_line, d->dv_state == DV_CRASH ? RED : (d->safe_state ? (a->dark_theme ? YEL : th.ink) : th.dim), 0);
 
     draw_text_clip(c, &f->mono, M + 18, ay + 106, iw,
                    d->diag_cause[0] ? d->diag_cause : "NO CRASH RECORDED", has_issue ? RED : th.ink, 0);
@@ -974,7 +992,8 @@ static void draw_dev(Canvas *c, App *a, int top)
                    (d->rec_applied && d->rec_manual ? "ADVISOR FIX ACTIVE (SQ: LAUNCH):" : "ADVISOR STATUS:"), th.dim, 0);
     draw_wrapped(c, &f->mono, M + 18, ay + 220, 32, iw, 2,
                  d->diag_advice[0] ? d->diag_advice : "DEFAULT SETTINGS ARE OK",
-                 !d->rec_applied && (d->rec_row > 0 || d->rec_mask) ? (a->dark_theme ? YEL : RED) : BLUE, 0);
+                 !d->rec_applied && (d->rec_row > 0 || d->rec_mask) ?
+                     (d->dv_state == DV_HINT || d->dv_state == DV_NEWVER ? th.ink : (a->dark_theme ? YEL : RED)) : BLUE, 0);
 
     fill_round(c, M + 14, ay + 280, lw - 28, 46, 12, a->dark_theme ? 0xFF222836u : INK);
     draw_button(c, BTN_CIRCLE, M + 28, ay + 303, 24, YEL);
@@ -1092,8 +1111,9 @@ void app_draw(Canvas *c, App *a)
         draw_footer(c, a, h, a->row == 3 ? 3 : 2);
     } else if (a->tab == TAB_DEV) {
         draw_dev(c, a, top);
-        Hint h[] = { { BTN_LR, "CHANGE" }, { BTN_CIRCLE, a->dev_expand ? "BACK" : "ADVISOR" }, { BTN_R2, "APPLY FIX" }, { BTN_TRIANGLE, "RESET" }, { BTN_CROSS, "SAVE" }, { BTN_SQUARE, "LAUNCH" } };
-        draw_footer(c, a, h, 6);
+        Hint h[] = { { BTN_LR, "CHANGE" }, { BTN_CIRCLE, a->dev_expand ? "BACK" : "ADVISOR" }, { BTN_R2, "APPLY FIX" }, { BTN_TRIANGLE, "RESET" }, { BTN_CROSS, "SAVE" }, { BTN_SQUARE, "LAUNCH" }, { BTN_R3, "RETRY" } };
+        int can_retry = a->ngames && a->games[a->sel].dev.can_retry;
+        draw_footer(c, a, h, can_retry ? 7 : 6);
     } else if (a->tab == TAB_BETA) {
         draw_beta(c, a, top);
         Hint h[7];
@@ -1219,6 +1239,7 @@ int app_input(App *a, uint32_t b)
             a->status[0] = 0;
             return ACT_NONE;
         }
+        if ((b & PAD_R3) && d->can_retry) return ACT_RETRY_GAME;
         if (b & PAD_CIRCLE) {
             a->dev_expand = !a->dev_expand;
             if (a->dev_expand && a->row == 0)

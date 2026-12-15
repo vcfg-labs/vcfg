@@ -1,6 +1,7 @@
 // VCFG launcher: model, screens and input. Freestanding like ui.c (the platform layer does all IO).
 #pragma once
 #include "ui.h"
+#include "dev_verdict.h"
 
 enum { ENGINE_NEW, ENGINE_CLASSIC, ENGINE_CLASSIC_BB, ENGINE_CLASSIC_ALT };
 // Engine choice per game in the app: AUTO = the table / verified default, CLASSIC (vcfg_classic24t8.prx),
@@ -11,8 +12,6 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
 enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
 enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT };
-// crash-like findings only: DIAG_INERT (FG off on purpose, game fine) and DIAG_NONE / DIAG_OK are not crashes
-static inline int diag_is_crash(int k) { return k >= DIAG_OOM_BOOT && k != DIAG_INERT; }
 
 // preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1)
 typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq; } Settings;
@@ -26,15 +25,16 @@ typedef struct {
     int post_mid;     // 0 AUTO, 1 MID ONLY, 2 MID + REAL
     int fps_lock;     // 0 = 30 FPS (default), 1 = 20 FPS, 2 = 60 FPS, 3 = UNLOCKED
     int tile_mode;    // 0 = AUTO, 1..6 = IDX 10, 14, 13, 9, 12, 11
-    int safe_state;   // read from safe-<TITLE>.state: 0 EARLY, 1 DEFERRED, 2 PASSIVE
+    int safe_state;   // safe-<TITLE>.state as it is now: 0 none, 1 DEFERRED (late start), 2 PASSIVE (FG paused)
     int has_adapt;    // 1 if adapt-<TITLE>.ini exists
-    int has_crash;    // 1 if crash-<TITLE>.txt exists
+    int has_crash;    // 1 if crash-<TITLE>.txt exists and no later good start superseded it (the last start crashed)
     int reg_deferred; // 1 if regdefer-<TITLE> exists: the plugin found no room for the early display buffers and took the late path
     int diag_kind;    // DIAG_* analyzed from crash / boot / trace / safe files
     int rec_row;      // 1..7 primary Dev Mode row recommended (0 = none)
     int rec_mask;     // bitmask (1<<1 .. 1<<7) of rows differing from Advisor target recipe
     int rec_applied;  // 1 if current settings already match the full Advisor target recipe
-    int had_watchdog; // sticky safe_state > 0 seen in this launcher session
+    int dv_state;     // DV_* from dev_verdict(): crash / calm hint / new version, try again
+    int can_retry;    // 1 when R3 RETRY has something to forget
     int rec_manual;   // target manual_mode (0 = AUTO, 1 = CUSTOM)
     int rec_eng_sel;  // target SEL_*
     int rec_buf_sel;  // target BUF_*
@@ -162,10 +162,10 @@ typedef struct {
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
        ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK,
-       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP, ACT_FG_PATH_CYCLE };
+       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP, ACT_FG_PATH_CYCLE, ACT_RETRY_GAME };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
-       PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };
+       PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200, PAD_R3 = 0x04 };
 
 void app_draw(Canvas *c, App *a);
 int  app_input(App *a, uint32_t pressed);      // edge-triggered buttons -> ACT_*

@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Launcher failure notes: dev_verdict() decisions and the R3 retry action (launcher/src).
+
+dev_verdict.h is pure C, host-compiled here. do_retry_game() is cut out of main.c and run against a temp directory.
+"""
+import ctypes
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
+SRC = ROOT / "launcher" / "src"
+
+DV_NONE, DV_CRASH, DV_HINT, DV_NEWVER = 0, 1, 2, 3
+
+
+def _cc() -> str:
+    for name in ("gcc", "cc", "clang"):
+        found = shutil.which(name)
+        if found and not found.endswith(".exe"):
+            return found
+    raise unittest.SkipTest("no host C compiler")
+
+
+def _build(code: str, tmp: pathlib.Path, name: str, extra=()):
+    c = tmp / (name + ".c")
+    c.write_text(code, encoding="utf-8")
+    so = tmp / (name + ".so")
+    subprocess.run([_cc(), "-shared", "-fPIC", "-Wall", "-Werror", "-I", str(SRC), *extra, str(c), "-o", str(so)],
+                   check=True, capture_output=True, text=True)
+    return ctypes.CDLL(str(so))
+
+
+class In(ctypes.Structure):
+    _fields_ = [("has_crash", ctypes.c_int), ("crash_t", ctypes.c_long), ("proof_t", ctypes.c_long),
+                ("safe_state", ctypes.c_int), ("fail_memo", ctypes.c_int), ("hint_diag", ctypes.c_int),
+                ("crash_ver", ctypes.c_char_p), ("game_ver", ctypes.c_char_p), ("inst_ver", ctypes.c_char_p)]
+
+
+class Out(ctypes.Structure):
+    _fields_ = [("crash_live", ctypes.c_int), ("state", ctypes.c_int), ("can_retry", ctypes.c_int)]
+
+
+WRAP = r'''
+#include "dev_verdict.h"
+DevVerdict wrap_verdict(const DevVerdictIn *in) { return dev_verdict(in); }
+long wrap_flips(const char *s) { return dv_max_flips(s); }
+int wrap_proves(const char *s) { return dv_log_proves_start(s); }
+'''
+
+
+class TestDevVerdict(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = pathlib.Path(tempfile.mkdtemp())
+        cls.lib = _build(WRAP, cls.tmp, "verdict")
+        cls.lib.wrap_verdict.argtypes = [ctypes.POINTER(In)]
+        cls.lib.wrap_verdict.restype = Out
+        cls.lib.wrap_flips.argtypes = [ctypes.c_char_p]
+        cls.lib.wrap_flips.restype = ctypes.c_long
+        cls.lib.wrap_proves.argtypes = [ctypes.c_char_p]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def v(self, **kw) -> Out:
+        d = dict(has_crash=0, crash_t=0, proof_t=0, safe_state=0, fail_memo=0, hint_diag=0,
+                 crash_ver=b"", game_ver=b"", inst_ver=b"")
+        d.update(kw)
+        return self.lib.wrap_verdict(ctypes.byref(In(**d)))
+
+    def test_fresh_crash(self) -> None:
+        r = self.v(has_crash=1, crash_t=100, proof_t=0)
+        self.assertEqual((r.crash_live, r.state, r.can_retry), (1, DV_CRASH, 1))
+
+    def test_crash_with_unknown_times_stays_a_crash(self) -> None:
+        self.assertEqual(self.v(has_crash=1, crash_t=0, proof_t=500).state, DV_CRASH)
+        self.assertEqual(self.v(has_crash=1, crash_t=500, proof_t=0).state, DV_CRASH)
+
+    def test_old_crash_then_good_start(self) -> None:
+        r = self.v(has_crash=1, crash_t=100, proof_t=200)
+        self.assertEqual((r.crash_live, r.state), (0, DV_NONE))
+        self.assertEqual(r.can_retry, 1)   # the stale file can still be put aside with R3
+        self.assertEqual(self.v(has_crash=1, crash_t=200, proof_t=200).state, DV_CRASH)   # not strictly later
+        # the crash handler flushes the same start's trace right after the report: not a later good start
+        self.assertEqual(self.v(has_crash=1, crash_t=200, proof_t=203).state, DV_CRASH)
+
+    def test_memory_refusal_is_a_hint(self) -> None:
+        r = self.v(hint_diag=1)
+        self.assertEqual((r.crash_live, r.state, r.can_retry), (0, DV_HINT, 1))
+
+    def test_safe_state_one_and_two_are_hints(self) -> None:
+        for s in (1, 2):
+            r = self.v(safe_state=s)
+            self.assertEqual((r.crash_live, r.state, r.can_retry), (0, DV_HINT, 1))
+        self.assertEqual(self.v(safe_state=0).state, DV_NONE)
+
+    def test_safe_state_with_live_crash_is_a_crash(self) -> None:
+        self.assertEqual(self.v(safe_state=2, has_crash=1, crash_t=5).state, DV_CRASH)
+
+    def test_failure_on_older_plugin_says_try_again(self) -> None:
+        r = self.v(has_crash=1, crash_ver=b"2.36", inst_ver=b"2.37-beta21")
+        self.assertEqual(r.state, DV_NEWVER)
+        self.assertEqual(self.v(safe_state=1, game_ver=b"2.36", inst_ver=b"2.37").state, DV_NEWVER)
+        self.assertEqual(self.v(fail_memo=1, game_ver=b"2.36", inst_ver=b"2.37").state, DV_NEWVER)
+        self.assertEqual(self.v(has_crash=1, crash_ver=b"2.37", inst_ver=b"2.37").state, DV_CRASH)
+
+    def test_rollback_is_not_a_new_version(self) -> None:
+        order = [b"2.36", b"2.37-beta9", b"2.37-beta21", b"2.37", b"2.38-beta1", b"2.38", b"2.100"]
+        for i, old in enumerate(order):
+            for j, inst in enumerate(order):
+                want = DV_NEWVER if j > i else DV_CRASH
+                self.assertEqual(self.v(has_crash=1, crash_ver=old, inst_ver=inst).state, want, f"{old} -> {inst}")
+
+    def test_crash_version_wins_over_game_version(self) -> None:
+        r = self.v(has_crash=1, crash_ver=b"2.37", game_ver=b"2.36", inst_ver=b"2.37")
+        self.assertEqual(r.state, DV_CRASH)
+
+    def test_unknown_version_never_claims_new(self) -> None:
+        self.assertEqual(self.v(has_crash=1, crash_ver=b"2.36", inst_ver=b"").state, DV_CRASH)
+        self.assertEqual(self.v(has_crash=1, crash_ver=b"", game_ver=b"", inst_ver=b"2.37").state, DV_CRASH)
+        self.assertEqual(self.v(safe_state=1, game_ver=b"2.36", inst_ver=b"dev").state, DV_HINT)
+        self.assertEqual(self.v(safe_state=1, game_ver=b"dev", inst_ver=b"2.37").state, DV_HINT)
+
+    def test_no_failure_no_new_version(self) -> None:
+        self.assertEqual(self.v(game_ver=b"2.36", inst_ver=b"2.37").state, DV_NONE)
+
+    def test_launcher_version_is_not_the_plugin_version(self) -> None:
+        # only the installed plugin version reaches the verdict, never the launcher's own version
+        r = self.v(has_crash=1, crash_ver=b"2.37-beta20", inst_ver=b"2.37-beta20")
+        self.assertEqual(r.state, DV_CRASH)
+        main_c = (SRC / "main.c").read_text(encoding="utf-8")
+        self.assertIn("vi.inst_ver = g_plugin_ver;", main_c)
+        self.assertNotIn("inst_ver = a->version", main_c)
+        # a pushed dev set has no version record: unknown, not the PKG's version
+        self.assertIn('snprintf(g_plugin_ver, sizeof(g_plugin_ver), "%s", dev_plugins_state() == 1 ? "" : info.installed_ver);', main_c)
+
+    def test_frame_stamps(self) -> None:
+        self.assertEqual(self.lib.wrap_flips(b"1.0 [t:1 f:30] a\n6.6 [t:2 f:121] b\n"), 121)
+        self.assertEqual(self.lib.wrap_flips(b"no stamps"), -1)
+        self.assertEqual(self.lib.wrap_proves(b"[t:1 f:119] x"), 0)
+        self.assertEqual(self.lib.wrap_proves(b"[t:1 f:120] x"), 1)
+        self.assertEqual(self.lib.wrap_proves(b"LADDER step 2 ..."), 1)
+
+
+RETRY_STUBS = r'''
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+typedef struct { char id[12]; } Game;
+typedef struct { int ngames, sel, turned_off; char status[160]; Game games[2]; } App;
+static int g_refreshed;
+static char g_status[160];
+const char *last_status(void) { return g_status; }
+static void addlog(App *a, const char *m) { (void)a; (void)m; }
+static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
+static void refresh_dev_status(Game *g) { (void)g; g_refreshed++; }
+@BODY@
+void run_retry(const char *id, int *turned_off, int *refreshed)
+{
+    App a; memset(&a, 0, sizeof(a)); g_refreshed = 0;
+    a.ngames = 1; snprintf(a.games[0].id, sizeof(a.games[0].id), "%s", id);
+    do_retry_game(&a);
+    snprintf(g_status, sizeof(g_status), "%s", a.status);
+    *turned_off = a.turned_off; *refreshed = g_refreshed;
+}
+'''
+
+
+class TestRetryAction(unittest.TestCase):
+    ID = "CUSA03173"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        src = (SRC / "main.c").read_text(encoding="utf-8")
+        m = re.search(r"static void do_retry_game\(App \*a\)\n\{.*?\n\}\n", src, re.S)
+        assert m, "do_retry_game not found"
+        cls.body = m.group(0)
+        cls.tmp = pathlib.Path(tempfile.mkdtemp())
+        cls.cfg = cls.tmp / "cfg"
+        code = RETRY_STUBS.replace("@BODY@", cls.body)
+        cls.lib = _build(code, cls.tmp, "retry", extra=[f'-DCFGDIR="{cls.cfg}"'])
+        cls.lib.run_retry.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+        cls.lib.last_status.restype = ctypes.c_char_p
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self) -> None:
+        shutil.rmtree(self.cfg, ignore_errors=True)
+        self.cfg.mkdir()
+
+    def put(self, *names: str) -> None:
+        for n in names:
+            (self.cfg / n.replace("<id>", self.ID)).write_text("x\n")
+
+    def run_retry(self):
+        off, ref = ctypes.c_int(), ctypes.c_int()
+        self.lib.run_retry(self.ID.encode(), ctypes.byref(off), ctypes.byref(ref))
+        return off.value, ref.value
+
+    def test_clears_notes_keeps_settings(self) -> None:
+        gone = ["safe-<id>.state", "safe-<id>.boot", "regdefer-<id>", "adapt-<id>.ini", "state-<id>.ini",
+                "classic-<id>.auto", "late60-<id>.strike", "camvec-<id>.strike", "pro_try-<id>.strike",
+                "pro_cls-<id>.strike", "netpool-<id>.nopool", "netpool_scan-<id>.refused",
+                "scanout-<id>.miss"]
+        kept = ["config-<id>.ini", "tile_<id>", "boot-<id>.txt", "trace-<id>.txt", "vcfg_ver_<id>",
+                "scanout-<id>.early", "vcfg_launcher.ini", "config-CUSA00001.ini", "safe-CUSA00001.state"]
+        self.put(*gone, *kept, "crash-<id>.txt")
+        self.assertEqual(self.run_retry(), (0, 1))
+        for n in gone:
+            self.assertFalse((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+        for n in kept:
+            self.assertTrue((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+
+    def test_crash_file_is_renamed_not_deleted(self) -> None:
+        (self.cfg / f"crash-{self.ID}.txt").write_text("new crash\n")
+        (self.cfg / f"crash-{self.ID}.prev.txt").write_text("older crash\n")
+        self.run_retry()
+        self.assertFalse((self.cfg / f"crash-{self.ID}.txt").exists())
+        self.assertEqual((self.cfg / f"crash-{self.ID}.prev.txt").read_text(), "new crash\n")
+
+    def test_a_note_that_stays_is_reported(self) -> None:
+        d = self.cfg / f"safe-{self.ID}.state"   # a non-empty directory: remove() fails
+        d.mkdir()
+        (d / "x").write_text("x")
+        self.run_retry()
+        self.assertIn("COULD NOT BE CLEARED", self.lib.last_status().decode())
+        self.put("safe-CUSA00001.state")
+        shutil.rmtree(d)
+        self.run_retry()
+        self.assertIn("NOTES CLEARED", self.lib.last_status().decode())
+
+    def test_does_nothing_when_vcfg_is_off(self) -> None:
+        self.put("vcfg_off", "safe-<id>.state", "crash-<id>.txt", "config-<id>.ini")
+        self.assertEqual(self.run_retry(), (1, 0))
+        for n in ("safe-<id>.state", "crash-<id>.txt", "config-<id>.ini"):
+            self.assertTrue((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+
+    def test_never_names_user_settings_and_do_reset_dev_is_unchanged(self) -> None:
+        self.assertNotIn("config-", self.body)
+        self.assertNotIn("tile_", self.body)
+        src = (SRC / "main.c").read_text(encoding="utf-8")
+        reset = src[src.index("static void do_reset_dev(App *a)"):]
+        reset = reset[:reset.index("\n}\n")]
+        self.assertIn('CFGDIR "/crash-%s.txt", g->id);  remove(path);', reset)
+        self.assertIn('CFGDIR "/tile_%s", g->id);       remove(path);', reset)
+
+    def test_wired_to_r3_only_when_there_is_something_to_retry(self) -> None:
+        app_c = (SRC / "app.c").read_text(encoding="utf-8")
+        app_h = (SRC / "app.h").read_text(encoding="utf-8")
+        main_c = (SRC / "main.c").read_text(encoding="utf-8")
+        self.assertIn("PAD_R3 = 0x04", app_h)
+        self.assertIn("(b & PAD_R3) && d->can_retry) return ACT_RETRY_GAME", app_c)
+        self.assertIn("act == ACT_RETRY_GAME) do_retry_game(a)", main_c)
+
+
+if __name__ == "__main__":
+    unittest.main()

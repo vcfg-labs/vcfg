@@ -79,7 +79,7 @@ def run_c() -> None:
     if not cc:
         print("test_launcher_crash_upload: no host C compiler, function check skipped")
         return
-    fn = between(MAIN, "static void crash_plugin_version(", "\n}\n") + "\n}\n"
+    fn = between(MAIN, "static void crash_plugin_version(const unsigned char *b, size_t n, char *out, size_t cap)\n{", "\n}\n") + "\n}\n"
     with tempfile.TemporaryDirectory() as d:
         src = pathlib.Path(d) / "t.c"
         exe = pathlib.Path(d) / "t"
