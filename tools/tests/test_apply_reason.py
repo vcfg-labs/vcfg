@@ -172,9 +172,10 @@ def test_launcher(tmp):
 def test_engines():
     cls = body(read(CLS), "static void ses_collect(VcfgSession *s, uint64_t now_us)\n{")
     for tok in ("UNSUPPORTED_TITLE", "CRASH_GUARD_FG_OFF", "SAFE_GIVEN_UP", "PRO_CLASSIC_STRIKE", "RES_REJECT_%uX%u",
-                "PRO_RES_TO_CLASSIC", "FG_PIN_CLASSIC"):
+                "PRO_RES_TO_CLASSIC", "FG_PIN_CLASSIC", "FG_BASE_CLASSIC"):
         assert '"%s"' % tok in cls, tok
     assert "vs_reason_from_inert(ar, inert, s->w, s->h);" in cls
+    assert cls.index("vs_reason_from_inert(ar, inert") < cls.index('"FG_BASE_CLASSIC"'), "a not-running reason wins"
     assert cls.index("UNSUPPORTED_TITLE") < cls.index("RES_REJECT_") < cls.index("vs_reason_from_inert")
     assert "vs_str(s->apply_reason, sizeof(s->apply_reason), ar);" in cls
     pro = body(read(PRO), "static void ses_collect(VcfgSession *s, uint64_t now_us)\n{")
@@ -185,7 +186,7 @@ def test_engines():
     assert "vs_reason_load(VS_REASON_PATH, g_vs.launcher_reason);" in body(hdr, "static inline void vs_start(")
     doc = read(ROOT / "docs" / "telemetry" / "session-v1.md")
     assert "| `apply_reason` |" in doc and "### Apply reasons" in doc
-    for tok in ("UNSUPPORTED_TITLE", "RES_REJECT_3360X1890", "PRO_RES_TO_CLASSIC", "FG_PIN_CLASSIC", "CRASH_GUARD_FG_OFF",
+    for tok in ("UNSUPPORTED_TITLE", "RES_REJECT_3360X1890", "PRO_RES_TO_CLASSIC", "FG_PIN_CLASSIC", "FG_BASE_CLASSIC", "CRASH_GUARD_FG_OFF",
                 "NO_MBUF", "LOWMEM", "PKG_OVER_LIVE", "ROLLBACK_USER"):
         assert "`%s`" % tok in doc, tok
 

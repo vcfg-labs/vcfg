@@ -154,6 +154,14 @@ static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)
 {
     return strcmp(g_title_id, "CUSA13801") == 0;
 }
+// Base PS4 classic default (fgp_base_classic): CUSA18723 family. Slim retest 2026-12-15 (#81): the canvas path starts
+// 25.1 MB short (CANVAS LOWMEM, FG off) without the .early memo, and when it runs the budget governor drops FG for
+// measuring windows (15 % repeated frames) and every 2nd frame shows a doubled outline. FG PATH CLASSIC on the same
+// console matched 2.36 in cadence and image.
+static inline int __attribute__((unused)) cv_base_classic_title(void)   // used by plugin_load (main.c), not by the hooks
+{
+    return VCFG_TITLE_IS(g_title_id, "CUSA18723");
+}
 // crashfix stopgap: titles whose canvas path GPU-faults (CUSA06534: PS4 Pro, AUTO canvas try with netpool, the game
 // dies ~100 ms after the first generated frame without crash handler output; classic 2.36 ran 15 min). Under AUTO
 // these start classic 2.36 from plugin_load as if the canvas had refused; an explicit FG PATH (NEW / CLASSIC) wins.
