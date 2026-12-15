@@ -1627,9 +1627,10 @@ static int ph_ps4_write_text(const char *path, const char *text)
 {
     int fd = sceKernelOpen(path, 0x601, 0666);
     if (fd < 0) return fd;
-    sceKernelWrite(fd, text, strlen(text));
+    size_t len = strlen(text);
+    int64_t w = (int64_t)sceKernelWrite(fd, text, len);
     sceKernelClose(fd);
-    return 0;
+    return w == (int64_t)len ? 0 : -1;
 }
 static int ph_ps4_fd_used(int fd)
 {

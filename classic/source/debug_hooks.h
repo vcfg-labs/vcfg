@@ -590,6 +590,15 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         (unsigned long long)(us / 1000000ull), (unsigned long long)(us / 1000ull % 1000ull),
         g_flips, g_vo_submit_flips, vcfg_in_submit_get(), g_dbg_alloc_fail, g_shave_n, g_mem_tight, tid, tname,
         cid_up, (unsigned long)si_addr, addr_sym);
+    {   // beta21 memory items (BETA21_MEMORY_DESIGN 8.3, 0.4): plain globals only. armed= is the strike input of the next
+        // boot (main.c mem_strikes_read); sf_probe= the sysflex probe stage that was running (0 none).
+        size_t odm, oflex, osys;
+        own_footprint(&odm, &oflex, &osys);
+        crash_write_both(fd_c, fd_b,
+            "  MEM: neo=%d stage=%d plan=%.31s rung=%d sysflex=%uK own_dm=%uK own_flex=%uK own_sys=%uK sf_probe=%d armed=0x%x\n",
+            g_is_neo, g_mem_stage, g_mem_plan_str, g_gf_rung, (unsigned)(g_sf_kb > 0 ? g_sf_kb : 0), (unsigned)(odm >> 10),
+            (unsigned)(oflex >> 10), (unsigned)(osys >> 10), g_sf_probe_stage, (unsigned)g_mem_armed);
+    }
 
     {
         OrbisKernelVirtualQueryInfo vq_si;

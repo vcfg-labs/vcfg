@@ -542,7 +542,7 @@ def check_fix3() -> None:
     assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
     assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")
     # the crash report survives to the next plugin_load unless the early start reached frame 120
-    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 4   # + upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale)
+    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 5   # + upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only)
     # stale-file rule: the boot marker mtime is taken before safe_marker(2) deletes it, before the SS decision
     mark = between(pl, "if (safe_marker(0)) {", "safe_marker(2);")
     assert 'safe_path(bp, sizeof(bp), "boot");' in mark and "g_ss_prev_boot_sec = " in mark

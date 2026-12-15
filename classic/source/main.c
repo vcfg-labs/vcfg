@@ -600,6 +600,16 @@ static VoAttr g_attr;
 // pins one index (any console), tile_sweep=1 forces the sweep. Remove once the right Neo mode is known.
 static volatile int g_tile_override = -1, g_tile_sweep = -1;   // sweep: -1 auto (Neo only), 0 off, 1 on
 static volatile int g_is_neo = -1;
+// beta21 memory items (BETA21_MEMORY_DESIGN 0.1, 0.4, 8): plain globals, because the crash handler (debug_hooks.h, MEM:
+// line) and the session summary read them. g_mem_armed: one bit per item (MEM_* below) that changed memory this session;
+// g_mem_plan_str is written by the planner before FG starts; g_sf_probe_stage: the sysflex probe stage that runs (0 none).
+static volatile uint32_t g_mem_armed = 0;
+static int g_mem_stage = 7;
+static char g_mem_plan_str[32] = "none";
+static volatile int g_gf_rung = -1;       // -1 until the ladder sets it (session telemetry: NA)
+static volatile int g_sf_kb = -1;         // -1 until item 1b sets it (session telemetry: NA)
+static volatile int g_sf_probe_stage = 0;
+static void own_footprint(size_t *dm, size_t *flex, size_t *sys);   // crash handler MEM: line (debug_hooks.h)
 // PROTRY (2026-11-27): the PS4 Pro try mode. Every one of these is set / read only behind g_is_neo > 0; on a base PS4
 // they stay 0 and each branch that reads them is the old one (prodiag.h pro_gate, tools/tests/test_protry.py).
 static volatile int g_pro_cv_try = 0;      // PROPATH: this Pro start runs the canvas try (FG PATH AUTO / NEW, fgpath.h fgp_pro_start)
@@ -1197,6 +1207,7 @@ static inline void late60_note_game_alloc(void)
 
 #include "debug_hooks.h"
 #include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
+#include "mem_fit.h"     // beta21 fit margins for new plugin allocations after boot (MemAvail, mem_avail_now)
 
 // Largest free direct-memory range for an alignment, for the logs: a refused allocation is a refused request (length,
 // alignment, type), not proof that no memory is left. OpenOrbis declares this call with by-value outputs, hence the cast.
@@ -3425,6 +3436,8 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
     sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/memstrike-%s.ini", g_title_id);   // beta21 memory item strikes: a new version retries
+    sceKernelUnlink(p);
     {   // GOVBUSY3: a .nopool written by the busy-skip rule ("CANVAS GPU BUSY") retries the canvas on a new version;
         // a .nopool of a memory refusal stays until it is deleted (unchanged)
         snprintf(p, sizeof(p), LOG_DIR "/netpool-%s.nopool", g_title_id);
@@ -3632,7 +3645,10 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 #ifndef VCFG_IS_BETA
 #define VCFG_IS_BETA (strstr(VCFG_TRACE_VERSION, "-beta") != NULL)
 #endif
-static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail"};
+// beta21: the nine memory item flags (mem gate core below) are beta defaults too; mem_stage is a number, not a flag.
+static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
+                                        "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
+                                        "borrow", "acq_probe", "load_pause", "pool_log"};
 // 1: this build is a beta and name is in k_beta_on
 static int beta_default(const char *name)
 {
@@ -3667,6 +3683,135 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
     int has = flag_fd_text(fd, t, sizeof(t));
     return beta_flag_eff(has ? t : NULL, beta_default(name), zero_off);
 }
+/* mem gate core */
+// beta21 memory items (BETA21_MEMORY_DESIGN 0.1, 0.4, 8.2). Pure (string.h only); host-tested by
+// tools/tests/test_mem_stage.py and tools/tests/test_mem_strikes.py.
+// Flag file LOG_DIR/<name>: no file = the beta default (on in a beta, off in a release); "0" or "off" = off; a text with
+// CUSA ids = on for the listed titles only; any other text = on. mem_stage (LOG_DIR/mem_stage, 0..7, default 7) caps
+// every item: an item runs only when its flag is on, it is not struck for this title, and mem_stage >= its stage.
+enum { MEM_SYSFLEX_PROBE, MEM_SYSFLEX, MEM_EARLY_FIRST, MEM_GF_LADDER, MEM_RES_PLAN, MEM_BORROW, MEM_ACQ_PROBE,
+       MEM_LOAD_PAUSE, MEM_POOL_LOG, MEM_N };
+typedef struct { const char *name; int stage; } MemItem;
+static const MemItem k_mem_items[MEM_N] = {
+    {"sysflex_probe", 1}, {"sysflex", 4}, {"early_first", 3}, {"gf_ladder", 5}, {"res_plan", 2},
+    {"borrow", 7},        {"acq_probe", 0}, {"load_pause", 7}, {"pool_log", 0},
+};
+#define MEM_STAGE_MAX 7
+static int mem_item_idx(const char *name)
+{
+    for (int i = 0; i < MEM_N; i++)
+        if (strcmp(k_mem_items[i].name, name) == 0) return i;
+    return -1;
+}
+// t = the flag file's text (NULL = no file), def = the build's default, title = this game's CUSA id
+static int mem_flag_eff(const char *t, int def, const char *title)
+{
+    if (!t) return def;
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    if (*t == '0' || strncmp(t, "off", 3) == 0) return 0;
+    if (strstr(t, "CUSA")) return title && strncmp(title, "CUSA", 4) == 0 && strstr(t, title) != NULL;
+    return 1;
+}
+// mem_stage file text -> 0..7 (NULL, empty or not a number = 7; above 7 = 7)
+static int mem_stage_parse(const char *t)
+{
+    if (!t) return MEM_STAGE_MAX;
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    if (*t < '0' || *t > '9') return MEM_STAGE_MAX;
+    int v = 0;
+    while (*t >= '0' && *t <= '9' && v <= MEM_STAGE_MAX) v = v * 10 + (*t++ - '0');
+    return v > MEM_STAGE_MAX ? MEM_STAGE_MAX : v;
+}
+static int mem_gate(int flag, int struck, int stage, int item)
+{
+    return flag && !struck && item >= 0 && item < MEM_N && stage >= k_mem_items[item].stage;
+}
+// the item a crash with these armed bits strikes: the armed, not yet struck item with the highest stage (the newest
+// change); equal stages: the later item. -1 = none.
+static int mem_strike_pick(uint32_t armed, uint32_t struck)
+{
+    int best = -1;
+    for (int i = 0; i < MEM_N; i++) {
+        if (!(armed & (1u << i)) || (struck & (1u << i))) continue;
+        if (best < 0 || k_mem_items[i].stage >= k_mem_items[best].stage) best = i;
+    }
+    return best;
+}
+static uint32_t mem_hex_u32(const char *p)
+{
+    uint32_t v = 0;
+    for (int n = 0; n < 8; n++, p++) {
+        int d = (*p >= '0' && *p <= '9') ? *p - '0' : (*p >= 'a' && *p <= 'f') ? *p - 'a' + 10
+              : (*p >= 'A' && *p <= 'F') ? *p - 'A' + 10 : -1;
+        if (d < 0) break;
+        v = (v << 4) | (uint32_t)d;
+    }
+    return v;
+}
+// crash-<TITLE>.txt, one line at a time (no '\n'): the last "=== CRASH" block wins; its "MEM:" line gives the armed bits
+typedef struct { uint32_t flips, armed; int crashes, has_mem; } MemCrashScan;
+static void mem_crash_line(MemCrashScan *s, const char *line)
+{
+    const char *p = strstr(line, "=== CRASH ");
+    if (p) {
+        s->crashes++;
+        s->armed = 0;
+        s->has_mem = 0;
+        s->flips = 0;
+        const char *f = strstr(p, "flips=");
+        if (f)
+            for (f += 6; *f >= '0' && *f <= '9'; f++) s->flips = s->flips * 10u + (uint32_t)(*f - '0');
+        return;
+    }
+    while (*line == ' ') line++;
+    if (s->crashes && strncmp(line, "MEM:", 4) == 0) {
+        const char *a = strstr(line, " armed=0x");
+        s->has_mem = 1;
+        s->armed = a ? mem_hex_u32(a + 9) & ((1u << MEM_N) - 1u) : 0u;
+    }
+}
+// memstrike-<TITLE>.ini: "<item>_off = 1" lines and "crash = <mtime>" (the crash file already counted)
+static uint32_t mem_strike_parse(const char *t, long long *crash_sec)
+{
+    uint32_t struck = 0;
+    *crash_sec = 0;
+    while (t && *t) {
+        const char *e = t;
+        while (*e && *e != '\n') e++;
+        if (strncmp(t, "crash = ", 8) == 0) {
+            long long v = 0;
+            for (const char *q = t + 8; q < e && *q >= '0' && *q <= '9'; q++) v = v * 10 + (*q - '0');
+            *crash_sec = v;
+        }
+        for (int i = 0; i < MEM_N; i++) {
+            size_t n = strlen(k_mem_items[i].name);
+            if (strncmp(t, k_mem_items[i].name, n) == 0 && strncmp(t + n, "_off = 1", 8) == 0) struck |= 1u << i;
+        }
+        t = *e ? e + 1 : e;
+    }
+    return struck;
+}
+static int mem_strike_format(char *out, size_t cap, uint32_t struck, long long crash_sec)
+{
+    int k = snprintf(out, cap, "crash = %lld\n", crash_sec);
+    for (int i = 0; i < MEM_N && k > 0 && (size_t)k < cap; i++)
+        if (struck & (1u << i)) k += snprintf(out + k, cap - (size_t)k, "%s_off = 1\n", k_mem_items[i].name);
+    return k;
+}
+// "a+b+c" of the armed items, for the strike line
+static void mem_names(char *out, size_t cap, uint32_t bits)
+{
+    size_t k = 0;
+    out[0] = 0;
+    for (int i = 0; i < MEM_N; i++) {
+        if (!(bits & (1u << i))) continue;
+        int n = snprintf(out + k, cap - k, "%s%s", k ? "+" : "", k_mem_items[i].name);
+        if (n < 0 || (size_t)n >= cap - k) break;
+        k += (size_t)n;
+    }
+    if (!k) snprintf(out, cap, "none");
+}
+/* end mem gate core */
 // OOMADAPT / oom_adapt_test / valve_flex boot flags, read once in plugin_load: the file's text decides (ss_flag_text);
 // no file = absent (gov_depth has its own reader, beta_flag_fd)
 static int boot_flag_read(const char *path, int absent)
@@ -3749,6 +3894,7 @@ static void beta_defaults_note(void)
                      (VCFG_IS_BETA) ? "beta" : "release");
     for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
         const char *nm = k_beta_on[i];
+        if (mem_item_idx(nm) >= 0) continue;   // the memory items have their own line (mem_defaults_note)
         char path[64], t[8];
         snprintf(path, sizeof(path), LOG_DIR "/%s", nm);
         int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
@@ -4099,6 +4245,104 @@ static int is_verified_title(void)
 {
     return vcfg_is_verified_family(g_title_id);
 }
+
+// beta21 memory items for this title, read once in plugin_load (mem_flags_read): flag (file / default), the source,
+// the per-title strikes (memstrike-<TITLE>.ini) and mem_stage. mem_on(item) is the one gate every item asks.
+static int g_mem_flag[MEM_N];
+static uint8_t g_mem_from_file[MEM_N];
+static int g_mem_stage_file = 0;
+static uint32_t g_mem_struck = 0;
+static int mem_on(int item)
+{
+    return item >= 0 && item < MEM_N && mem_gate(g_mem_flag[item], (int)((g_mem_struck >> item) & 1u), g_mem_stage, item);
+}
+static void mem_arm(int item) { __atomic_or_fetch(&g_mem_armed, 1u << item, __ATOMIC_RELAXED); }
+static void mem_disarm(int item) { __atomic_and_fetch(&g_mem_armed, ~(1u << item), __ATOMIC_RELAXED); }
+// small text file -> t (NUL-terminated); 0 = no file
+static int mem_read_text(const char *path, char *t, size_t cap)
+{
+    return flag_fd_text(sceKernelOpen(path, 0, 0), t, cap);
+}
+// STRIKE (design 0.4): a crash-<TITLE>.txt this file has not counted yet whose last crash block has a MEM: line with
+// armed items strikes one item (mem_strike_pick: the newest change first); a second crash strikes the next one. The
+// strike stays until the user deletes memstrike-<TITLE>.ini or the plugin version changes (check_title_version_upgrade).
+// Its own file, not adapt-<TITLE>.ini: the adapt writers rewrite that file with their own keys only.
+static void mem_strikes_read(void)
+{
+    char sp[64], cp[64], t[512];
+    snprintf(sp, sizeof(sp), LOG_DIR "/memstrike-%s.ini", g_title_id);
+    snprintf(cp, sizeof(cp), LOG_DIR "/crash-%s.txt", g_title_id);
+    long long counted = 0;
+    g_mem_struck = mem_read_text(sp, t, sizeof(t)) ? mem_strike_parse(t, &counted) : 0u;
+    OrbisKernelStat st;
+    memset(&st, 0, sizeof(st));
+    if (sceKernelStat(cp, &st) != 0 || (long long)st.st_mtim.tv_sec == counted) return;
+    int fd = sceKernelOpen(cp, 0, 0);
+    if (fd < 0) return;
+    MemCrashScan cs;
+    memset(&cs, 0, sizeof(cs));
+    char buf[1024];
+    size_t have = 0;
+    for (;;) {   // line by line; a line longer than the buffer is skipped (no MEM: or CRASH header is that long)
+        long n = (long)sceKernelRead(fd, buf + have, sizeof(buf) - 1u - have);
+        if (n <= 0) break;
+        have += (size_t)n;
+        buf[have] = 0;
+        char *ln = buf, *e;
+        while ((e = strchr(ln, '\n')) != NULL) {
+            *e = 0;
+            mem_crash_line(&cs, ln);
+            ln = e + 1;
+        }
+        have = (size_t)(buf + have - ln);
+        if (have == sizeof(buf) - 1u) have = 0;
+        else memmove(buf, ln, have);
+    }
+    if (have) { buf[have] = 0; mem_crash_line(&cs, buf); }
+    sceKernelClose(fd);
+    int pick = cs.has_mem ? mem_strike_pick(cs.armed, g_mem_struck) : -1;
+    if (pick >= 0) {
+        char names[160];
+        mem_names(names, sizeof(names), cs.armed);
+        g_mem_struck |= 1u << pick;
+        STAGE("strike: %s off for %s (crash at flip %u with %s armed)", k_mem_items[pick].name, g_title_id, cs.flips, names);
+    }
+    int n = mem_strike_format(t, sizeof(t), g_mem_struck, (long long)st.st_mtim.tv_sec);
+    int wfd = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (wfd >= 0) {
+        if (n > 0) sceKernelWrite(wfd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
+        sceKernelClose(wfd);
+    }
+}
+static void mem_flags_read(void)
+{
+    char t[256];
+    for (int i = 0; i < MEM_N; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), LOG_DIR "/%s", k_mem_items[i].name);
+        int has = mem_read_text(path, t, sizeof(t));
+        g_mem_from_file[i] = (uint8_t)has;
+        g_mem_flag[i] = mem_flag_eff(has ? t : NULL, beta_default(k_mem_items[i].name), g_title_id);
+    }
+    g_mem_stage_file = mem_read_text(LOG_DIR "/mem_stage", t, sizeof(t));
+    g_mem_stage = mem_stage_parse(g_mem_stage_file ? t : NULL);
+    mem_strikes_read();
+}
+// BETADEF (memory items): "beta defaults mem: stage=N(file|default) <item>=on|off(file|default|strike|stage) ..."
+static void mem_defaults_note(void)
+{
+    char line[256];
+    int k = snprintf(line, sizeof(line), "beta defaults mem: stage=%d(%s)", g_mem_stage, g_mem_stage_file ? "file" : "default");
+    for (int i = 0; i < MEM_N && k > 0 && (size_t)k < sizeof(line); i++) {
+        int struck = (int)((g_mem_struck >> i) & 1u);
+        const char *src = struck && g_mem_flag[i] ? "strike"
+                        : g_mem_flag[i] && !mem_on(i) ? "stage"
+                        : g_mem_from_file[i] ? "file" : "default";
+        k += snprintf(line + k, sizeof(line) - (size_t)k, " %s=%s(%s)", k_mem_items[i].name, mem_on(i) ? "on" : "off", src);
+    }
+    STAGE("%s", line);
+}
+#include "sysflex_probe.h"   // beta21 item 1a: sysflex probe, once per console (sysflex.ok), io thread only
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
 // 0/none = observe, then try to take memory late; 1 = the late set-up found no free memory (a game that claims the whole
@@ -6846,6 +7090,55 @@ static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, c
     }
 }
 
+// beta21 (design 0.2): the free memory a NEW plugin allocation after boot is measured against (mem_fit.h margins).
+// sysflex: the budget of item 1b, 0 until that pool exists.
+static void mem_avail_now(MemAvail *a)
+{
+    size_t fa = 0;
+    ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa);
+    a->dm_big2m = dm_avail(0x200000u);
+    a->dm_big64k = dm_avail(0x10000u);
+    a->flex = fa;
+    a->sysflex = 0;
+}
+// what the plugin holds itself: DirectMemory (the scanout / canvas pool g_pre_mem, the work group), game FlexibleMemory
+// (alloc_flex_gpu slots) and system flexible memory (item 1b; g_sf_kb)
+static void own_footprint(size_t *dm, size_t *flex, size_t *sys)
+{
+    *dm = (g_pre_mem && g_pre_mem_phys ? g_pre_size : 0u) + (g_pre_work && g_pre_work_phys ? g_pre_work_sz : 0u);
+    *flex = 0;
+    for (int i = 0; i < FLEX_GPU_MAX; i++)
+        if (g_flex_gpu_slots[i].aligned_va) *flex += g_flex_gpu_slots[i].raw_sz;
+    *sys = g_sf_kb > 0 ? (size_t)g_sf_kb << 10 : 0u;
+}
+// POOL (design 8.1, flag pool_log): one memory state line, every 30 s on the io thread and once when the game
+// registers its buffers. A periodic line: probe.log only with quietlog (lgd).
+static void pool_line(void)
+{
+    MemAvail a;
+    size_t odm, oflex, osys;
+    mem_avail_now(&a);
+    own_footprint(&odm, &oflex, &osys);
+    int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE), on = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED);
+    lgd("[pool] t=%us flips=%u dm_free=%uK dm_big2m=%uK flex=%uK sysflex=%uK | own dm=%uK flex=%uK sys=%uK | rsv=%uK "
+        "plan=%s rung=L%d fg=%s",
+        (unsigned)((sceKernelGetProcessTime() - g_boot_t0) / 1000000ull), g_flips, (unsigned)(a.dm_big64k >> 10),
+        (unsigned)(a.dm_big2m >> 10), (unsigned)(a.flex >> 10), (unsigned)(a.sysflex >> 10), (unsigned)(odm >> 10),
+        (unsigned)(oflex >> 10), (unsigned)(osys >> 10), g_ss_held ? SS_RESERVE >> 10 : 0u, g_mem_plan_str, g_gf_rung,
+        hold ? "hold" : on ? "on" : "off");
+}
+// io thread: every 30 s, and once as soon as the game's buffers are registered (g_bw set)
+static void pool_io_tick(uint64_t now_us)
+{
+    static uint64_t next_us = 0;
+    static int at_reg = 0;
+    if (!mem_on(MEM_POOL_LOG)) return;
+    if (!at_reg && g_bw) { at_reg = 1; pool_line(); next_us = now_us + 30000000ull; return; }
+    if (now_us < next_us) return;
+    next_us = now_us + 30000000ull;
+    pool_line();
+}
+
 // Session summary fields of this engine (vcfg_session.h fills ids, run time, fps and counters). Called by the IO
 // thread, plugin_unload and the crash handler: reads only, snprintf into the caller's struct, no locks, no I/O.
 static void ses_collect(VcfgSession *s, uint64_t now_us)
@@ -6894,6 +7187,12 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     else if (g_cfg.fg_path == FGP_NEW && g_fgp_want == FGP_CLASSIC && g_is_neo > 0) vs_str(ar, sizeof(ar), "FG_PIN_CLASSIC");
     else if (!on && !hold) vs_reason_from_inert(ar, inert, s->w, s->h);
     vs_str(s->apply_reason, sizeof(s->apply_reason), ar);
+    char plan[sizeof(g_mem_plan_str)];   // beta21 memory items (BETA21_MEMORY_DESIGN 8.3)
+    snprintf(plan, sizeof(plan), "%.*s", (int)sizeof(g_mem_plan_str) - 1, g_mem_plan_str);
+    vs_str(s->mem_plan, sizeof(s->mem_plan), plan);
+    s->mem_stage = g_mem_stage;
+    s->sf_kb = g_sf_kb >= 0 ? g_sf_kb : VS_NA;
+    s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
 }
 
 static void *io_thread(void *arg)
@@ -6929,6 +7228,8 @@ static void *io_thread(void *arg)
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
+        SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
+        pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
 #ifdef VCFG_NETPOOL
         np_loader_notice();
 #endif
@@ -12384,6 +12685,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     beta_defaults_note();                 // BETADEF: "beta defaults: ..." effective state + source of the beta default flags
+    mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
+    mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)

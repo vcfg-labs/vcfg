@@ -18,7 +18,10 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
-BETA_ON = ["load_gate", "np_slim", "ring_auto", "scan_tail"]
+BETA_ON = ["load_gate", "np_slim", "ring_auto", "scan_tail",
+           "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
+           "borrow", "acq_probe", "load_pause", "pool_log"]
+MEM_ITEMS = BETA_ON[4:]
 
 
 def read(name: str) -> str:
@@ -95,7 +98,7 @@ class TestBetaDefaults(unittest.TestCase):
 
     def harness(self) -> str:
         m = self.main
-        table = between(m, "static const char *const k_beta_on[]", "\n") + "\n"
+        table = between(m, "static const char *const k_beta_on[]", "};") + "};\n"
         parts = [table, fn(m, "static int beta_default(const char *name)"),
                  fn(m, "static int beta_flag_eff(const char *t, int def, int zero_off)"),
                  fn(m, "static int load_gate_mode(const char *t, int fam)"),
@@ -114,6 +117,25 @@ class TestBetaDefaults(unittest.TestCase):
         src = self.harness()
         self.assertEqual([int(x) for x in run_c(src, "-DVCFG_IS_BETA=0")], RELEASE)
         self.assertEqual([int(x) for x in run_c(src, "-DVCFG_IS_BETA=1")], BETA)
+
+    def test_mem_items(self) -> None:
+        # beta21 memory items: on in a beta without a file, "0" / "off" = off, other text = on; off in a release
+        # unless a file turns them on (mem_flag_eff with def = beta_default)
+        if not cc():
+            self.skipTest("no host C compiler")
+        m = self.main
+        core = between(m, "/* mem gate core */", "/* end mem gate core */")
+        texts = [None, "0", "off\n", "1", "CUSA00512", "CUSA00001"]
+        body = "".join(f'    printf("%d\\n", mem_flag_eff({lit(t)}, beta_default("{n}"), "CUSA00512"));\n'
+                       for n in MEM_ITEMS for t in texts)
+        src = ("#include <stdio.h>\n#include <string.h>\n#include <stddef.h>\n#include <stdint.h>\n" +
+               between(m, "static const char *const k_beta_on[]", "};") + "};\n" +
+               fn(m, "static int beta_default(const char *name)") + core +
+               "int main(void) {\n" + body + "    return 0;\n}\n")
+        self.assertEqual([int(x) for x in run_c(src, "-DVCFG_IS_BETA=1")], [1, 0, 0, 1, 1, 0] * len(MEM_ITEMS))
+        self.assertEqual([int(x) for x in run_c(src, "-DVCFG_IS_BETA=0")], [0, 0, 0, 1, 1, 0] * len(MEM_ITEMS))
+        reader = fn(m, "static void mem_flags_read(void)")
+        self.assertIn("mem_flag_eff(has ? t : NULL, beta_default(k_mem_items[i].name), g_title_id)", reader)
 
     def test_beta_from_version(self) -> None:
         if not cc():
@@ -156,6 +178,10 @@ class TestBetaDefaults(unittest.TestCase):
         self.assertLess(load.index("flags_note();"), load.index("beta_defaults_note();"))
         self.assertLess(load.index("beta_defaults_note();"), load.index("np_slim_note();"))
         self.assertEqual(m.count("    beta_defaults_note();"), 1)
+        # the memory items get their own BETADEF line (one STAGE line is capped at 260 chars)
+        self.assertLess(load.index("beta_defaults_note();"), load.index("mem_flags_read();"))
+        self.assertLess(load.index("mem_flags_read();"), load.index("mem_defaults_note();"))
+        self.assertIn('"beta defaults mem: stage=%d(%s)"', fn(m, "static void mem_defaults_note(void)"))
 
 
 if __name__ == "__main__":

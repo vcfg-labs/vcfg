@@ -109,6 +109,8 @@ typedef struct {
     // memory and boot
     int dm_tot, dm_free;
     char boot_stage[33];
+    char mem_plan[33];                  // beta21 memory planner token (classic; "" = not sent)
+    int mem_stage, sf_kb, gf_rung;      // beta21 mem_stage 0..7, system flexible KiB held, release ladder rung
     // end
     char end[8];
     int sig, code, t_crash, game_oom;
@@ -181,6 +183,7 @@ static inline void vs_init(VcfgSession *s)
     s->two_buffer = s->shave = s->reg = s->pace = s->ladder = VS_NA;
     s->secs = s->rate_changes = s->le35 = s->mid = s->ge48 = VS_NA;
     s->dm_tot = s->dm_free = VS_NA;
+    s->mem_stage = s->sf_kb = s->gf_rung = VS_NA;
     s->sig = s->code = s->t_crash = s->game_oom = VS_NA;
     s->first_frame_s = s->native_fps_avg = s->native_fps_min = s->native_fps_max = s->output_fps_avg = -1.0;
     s->fg_hits = s->fg_frames = -1;
@@ -354,6 +357,10 @@ static inline int vs_json(const VcfgSession *s, char *buf, size_t cap)
     vs_j_i(&j, "dm_tot", s->dm_tot);
     vs_j_i(&j, "dm_free", s->dm_free);
     vs_j_s(&j, "boot_stage", s->boot_stage, 32);
+    vs_j_s(&j, "mem_plan", s->mem_plan, 32);
+    vs_j_i(&j, "mem_stage", s->mem_stage);
+    vs_j_i(&j, "sf_kb", s->sf_kb);
+    vs_j_i(&j, "gf_rung", s->gf_rung);
     vs_j_sreq(&j, "end", s->end[0] ? s->end : "running", 7);
     vs_j_i(&j, "sig", s->sig);
     vs_j_i(&j, "code", s->code);
