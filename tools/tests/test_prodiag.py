@@ -210,7 +210,23 @@ int main(void) {
     CHECK(pro_wd_step(&w, 0, 0u, 0u, 0u) == PRO_WD_TRIP_HANG);
     CHECK(strcmp(pro_wd_reason(PRO_WD_TRIP_HANG), "gpu_timeout") == 0);
 
-    printf("unit_prodiag_h: all 8 checks passed\n");
+    // 9. pro_wd_pending_check: label late by 1 frame for 20+ polls (33 ms apart, never >= 500 ms old) -> no trip
+    memset(&w, 0, sizeof(w));
+    for (uint32_t i = 0; i < 25u; i++) {
+        CHECK(pro_wd_pending_check(&w, 0, 33333u * 2u) == PRO_WD_NONE);   // still unwritten at this poll, ~2 frames old
+        CHECK(pro_wd_pending_check(&w, 1, 33333u * 2u) == PRO_WD_NONE);   // written just after
+    }
+    CHECK(!w.tripped && w.hang_consec == 0u);
+    // 10. label never written: not counted below 500 ms, trips only after PRO_WD_HANG_STALE stale checks -> gpu_timeout
+    memset(&w, 0, sizeof(w));
+    for (uint32_t i = 0; i < 30u; i++) CHECK(pro_wd_pending_check(&w, 0, PRO_WD_HANG_US - 1u) == PRO_WD_NONE);
+    CHECK(w.hang_consec == 0u && !w.tripped);
+    for (uint32_t i = 0; i < PRO_WD_HANG_STALE - 1u; i++) CHECK(pro_wd_pending_check(&w, 0, PRO_WD_HANG_US) == PRO_WD_NONE);
+    CHECK(pro_wd_pending_check(&w, 1, 600000u) == PRO_WD_NONE && w.hang_consec == 0u);   // late completion resets
+    for (uint32_t i = 0; i < PRO_WD_HANG_STALE - 1u; i++) CHECK(pro_wd_pending_check(&w, 0, 600000u) == PRO_WD_NONE);
+    CHECK(pro_wd_pending_check(&w, 0, 600000u) == PRO_WD_TRIP_HANG && w.tripped);
+
+    printf("unit_prodiag_h: all 10 checks passed\n");
     return 0;
 }
 """

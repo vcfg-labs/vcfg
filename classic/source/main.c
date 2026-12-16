@@ -712,6 +712,12 @@ static ProWdState g_pro_wd __attribute__((unused));
 static uint64_t g_pro_wd_last_mid_va __attribute__((unused)) = 0;
 static uint32_t g_pro_wd_last_slot __attribute__((unused)) = 0;
 static uint32_t g_pro_wd_last_seq __attribute__((unused)) = 0;
+static uint64_t g_pro_wd_last_t __attribute__((unused)) = 0;
+static uint64_t g_pro_wd_pend_mid_va __attribute__((unused)) = 0, g_pro_wd_pend_t __attribute__((unused)) = 0;   // oldest submit not yet seen done
+static uint32_t g_pro_wd_pend_slot __attribute__((unused)) = 0, g_pro_wd_pend_seq __attribute__((unused)) = 0, g_pro_wd_pend_fresh __attribute__((unused)) = 0;
+static size_t g_pro_wd_pend_bytes __attribute__((unused)) = 0;
+// A builder that zeroes a slot label for a non-FG draw: a pending FG submit on that slot can never complete -> not a hang.
+static inline void pro_wd_pend_drop(uint32_t slot) { if (g_pro_wd_pend_seq && g_pro_wd_pend_slot == slot) g_pro_wd_pend_seq = 0; }
 static size_t g_pro_wd_last_bytes __attribute__((unused)) = 0;
 _Static_assert(MENU_NROWS == OPT_ROW_N, "in-game menu rows and opt_status.h rows");
 
@@ -1719,6 +1725,7 @@ static uint32_t build_dcb(uint32_t *p0, uint64_t out_addr, uint32_t groups, uint
     vs[1] = (uint32_t)(out_addr >> 32) & 0xFFFFu;
     vs[2] = nrec;
     vs[3] = 0x00027FAC;
+    pro_wd_pend_drop(slot);
     *(volatile uint64_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900) = 0;
 
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(pgm >> 8); *p++ = (uint32_t)(pgm >> 40);
@@ -1746,6 +1753,7 @@ static uint32_t build_dcb_ghost(uint32_t *p0, uint64_t prev, uint64_t cur, uint6
         vs[i * 4 + 2] = nbytes;
         vs[i * 4 + 3] = 0x00027FAC;
     }
+    pro_wd_pend_drop(slot);
     *(volatile uint64_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900) = 0;
     {
         uint64_t lbl2 = lbl + 8;
@@ -1777,6 +1785,7 @@ static uint32_t build_dcb_rect(uint32_t *p0, uint64_t surf, uint32_t w, uint32_t
     uint64_t lbl2 = lbl + 8;
     uint32_t t[8];
     make_t_ex(t, surf, w, h, pitch, tile_idx, g_is_neo > 0 ? 1 : 0);
+    pro_wd_pend_drop(slot);
     *(volatile uint64_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900) = 0;
     *(volatile uint64_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x908) = 0;
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;
@@ -1828,6 +1837,7 @@ static uint32_t build_dcb_flow(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M,
     make_v(tb + 52, l4Cur, 160 * 90 * 4);
     make_v(tb + 56, l4Prev, 160 * 90 * 4);
     { uint32_t sx_ = w / 640; tb[48] = sx_; tb[49] = w; tb[50] = h; tb[51] = sx_ * 8; }
+    pro_wd_pend_drop(slot);
     *(volatile uint64_t *)(slotb + 0x900) = 0;
     *(volatile uint64_t *)(slotb + 0x908) = 0;
     for (int i = 0; i < 5; i++) *(volatile uint64_t *)(slotb + 0x910 + i * 8) = 0;
@@ -2185,6 +2195,7 @@ static uint32_t build_dcb_post8(uint32_t *p0, uint64_t C, uint32_t w, uint32_t h
     fill_table8_wh(tb, C, C, C, w, h, pitch, tidx, seq & 1u, 0, 0, g_work, g_mon, NULL);
     fill_table8_ext(tb, g_gpu, slotb, rcas_con_bits, rcas_flags, osd_xy, osd_wh);
     if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;
+    if (g_is_neo > 0 && g_pro_wd_pend_seq && g_pro_wd_pend_slot == slot) g_pro_wd_pend_seq = 0;   // FG-off draw zeroes this label; not a hang
     *(volatile uint64_t *)(slotb + 0x900) = 0;
     *(volatile uint64_t *)(slotb + 0x908) = 0;
     // GPU time with FG off: this slot's timestamps are written here too (the reader took stale FG-on values of all four
@@ -6204,7 +6215,7 @@ static void safe_try_activate(uint32_t handle)
         __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
         memset(&g_pro_wd, 0, sizeof(g_pro_wd));
-        g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+        g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0; g_pro_wd_pend_seq = 0;
         STAGE("PRODIAG pro_try: armed startup strike " LOG_DIR "/pro_cls-%s.strike (conservative classic 1-mid late-alloc)", g_title_id);
     }
     if (g_is_neo > 0 && g_pro_cls_off && !g_canvas_mode) {
@@ -9010,26 +9021,56 @@ static void prodiag_wd_poll(uint32_t cur_flip)
 {
     if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) return;
-    if (!g_pro_wd_last_seq || !g_gpu || !g_work || !g_pro_wd_last_mid_va) return;
-    uint32_t last_seq = g_pro_wd_last_seq;
-    uint32_t last_slot = g_pro_wd_last_slot;
-    uint64_t last_mid_va = g_pro_wd_last_mid_va;
-    size_t last_bytes = g_pro_wd_last_bytes;
-    g_pro_wd_last_seq = 0;   // PROPATH2 F1: consume each submitted FG seq once (do not re-poll stale seq while FG is off)
-    volatile uint32_t *lbl = (volatile uint32_t *)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0x900u);
-    int done = (*lbl == last_seq) ? 1 : 0;
-    uint32_t luma = 0u, nz = 0u, src_nz = 0u;
-    if (done) {
-        uint32_t l0 = *(const volatile uint32_t *)(g_work + W8_MISC + 8u);
-        uint32_t l1 = *(const volatile uint32_t *)(g_work + W8_MISC + 12u);
-        luma = l0 < l1 ? l0 : l1;   // min: a fade (one source frame black) must not look like lit input
-        // our own L3 ping-pong planes in g_work (never the game's buffers); both must be lit
-        uint32_t sa = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3A), 240u * 135u);
-        uint32_t sb = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3B), 240u * 135u);
-        src_nz = sa < sb ? sa : sb;
-        nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)last_mid_va, last_bytes, g_t_dfmt);
+    if (!g_gpu || !g_work) return;
+    // Track the OLDEST submit not yet seen done: a label that is only late must not be dropped and counted as a miss.
+    if (!g_pro_wd_pend_seq && g_pro_wd_last_seq && g_pro_wd_last_mid_va) {
+        g_pro_wd_pend_mid_va = g_pro_wd_last_mid_va; g_pro_wd_pend_slot = g_pro_wd_last_slot;
+        g_pro_wd_pend_seq = g_pro_wd_last_seq; g_pro_wd_pend_bytes = g_pro_wd_last_bytes;
+        g_pro_wd_pend_t = g_pro_wd_last_t; g_pro_wd_pend_fresh = 1;
+        g_pro_wd_last_seq = 0;   // PROPATH2 F1: consume each submitted FG seq once (do not re-poll stale seq while FG is off)
     }
-    int ev = pro_wd_step(&g_pro_wd, done, luma, src_nz, nz);
+    if (!g_pro_wd_pend_seq) return;
+    uint32_t last_seq = g_pro_wd_pend_seq;
+    uint32_t last_slot = g_pro_wd_pend_slot;
+    uint64_t last_mid_va = g_pro_wd_pend_mid_va;
+    size_t last_bytes = g_pro_wd_pend_bytes;
+    int fresh = (int)g_pro_wd_pend_fresh;
+    uint64_t now_us = sceKernelGetProcessTime();
+    uint64_t age_us = now_us >= g_pro_wd_pend_t ? now_us - g_pro_wd_pend_t : 0u;
+    volatile uint32_t *lbl = (volatile uint32_t *)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0x900u);
+    uint32_t lbl_v = *lbl;
+    int done = (lbl_v == last_seq) ? 1 : 0;
+    uint32_t luma = 0u, nz = 0u, src_nz = 0u;
+    int ev;
+    if (done) {
+        g_pro_wd_pend_seq = 0;   // the next poll adopts the next submit (if any)
+        if (fresh) {
+            // on time: normal done-path sampling (our mid buffer is still the one this submit wrote)
+            uint32_t l0 = *(const volatile uint32_t *)(g_work + W8_MISC + 8u);
+            uint32_t l1 = *(const volatile uint32_t *)(g_work + W8_MISC + 12u);
+            luma = l0 < l1 ? l0 : l1;   // min: a fade (one source frame black) must not look like lit input
+            // our own L3 ping-pong planes in g_work (never the game's buffers); both must be lit
+            uint32_t sa = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3A), 240u * 135u);
+            uint32_t sb = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3B), 240u * 135u);
+            src_nz = sa < sb ? sa : sb;
+            nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)last_mid_va, last_bytes, g_t_dfmt);
+            ev = pro_wd_step(&g_pro_wd, 1, luma, src_nz, nz);
+        } else {
+            ev = pro_wd_late_good(&g_pro_wd);   // finished late: no sampling (mid/L3 moved on), credit a good frame
+        }
+    } else {
+        ev = pro_wd_pending_check(&g_pro_wd, 0, age_us);   // counts only once the label is >= PRO_WD_HANG_US old
+        g_pro_wd_pend_fresh = 0;
+        if (g_pro_wd_last_seq) {
+            if (g_pro_wd_last_slot == last_slot && g_pro_wd_last_mid_va) {
+                // slot reused (flip&3, 4 flips later) while still unwritten: the stale check above was its last chance
+                g_pro_wd_pend_mid_va = g_pro_wd_last_mid_va; g_pro_wd_pend_slot = g_pro_wd_last_slot;
+                g_pro_wd_pend_seq = g_pro_wd_last_seq; g_pro_wd_pend_bytes = g_pro_wd_last_bytes;
+                g_pro_wd_pend_fresh = 1;   // pend_t stays the OLDEST submit's time: the GPU ring is in order, age runs from it
+            }
+            g_pro_wd_last_seq = 0;   // otherwise keep the older pending one; newer submit is not tracked
+        }
+    }
     if (ev == PRO_WD_CLEAR_ARMED) {
         if (__atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1)
             pro_try_strike_clear();
@@ -9044,10 +9085,10 @@ static void prodiag_wd_poll(uint32_t cur_flip)
         g_inject_on = 0;
         snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: PRO_TRY %s", why);
         pro_try_strike_write(why);
-        STAGE("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote %s-%s.strike",
-              why, cur_flip, luma, nz, g_pro_strike_kind, g_title_id);
-        lg("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u) -> FG off & wrote %s-%s.strike\n",
-           why, cur_flip, luma, nz, g_pro_strike_kind, g_title_id);
+        STAGE("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u label=0x%x want=0x%x age_ms=%u) -> FG off & wrote %s-%s.strike",
+              why, cur_flip, luma, nz, (unsigned)lbl_v, (unsigned)last_seq, (unsigned)(age_us / 1000u), g_pro_strike_kind, g_title_id);
+        lg("PRODIAG watchdog: tripped (%s) at flip %u (luma=%u mid_nz=%u label=0x%x want=0x%x age_ms=%u) -> FG off & wrote %s-%s.strike\n",
+           why, cur_flip, luma, nz, (unsigned)lbl_v, (unsigned)last_seq, (unsigned)(age_us / 1000u), g_pro_strike_kind, g_title_id);
         if (g_pro_cls) vn_event_full(VN_PRO, PRO_N_CLS_WD, 0u, NULL);   // PROPATH: classic picture check failed, paused
         else vn_event_s(VN_INERT_OTHER, "PRO_TRY WATCHDOG");
     }
@@ -9060,6 +9101,7 @@ static void prodiag_wd_note_submit(uint64_t mid_va, uint32_t slot, uint32_t seq,
     g_pro_wd_last_slot   = slot;
     g_pro_wd_last_seq    = seq;
     g_pro_wd_last_bytes  = surf_bytes;
+    g_pro_wd_last_t      = sceKernelGetProcessTime();
 }
 
 static size_t ladder_ours_dm(void)
@@ -10898,7 +10940,7 @@ static void pro_res_classic_now(uint32_t fmt)
         __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
         memset(&g_pro_wd, 0, sizeof(g_pro_wd));
-        g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+        g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0; g_pro_wd_pend_seq = 0;
         STAGE("PROPATH: %ux%u is not 1920x1080 -> classic 2.36 in this launch (deferred to frame %d): armed " LOG_DIR
               "/pro_cls-%s.strike, watchdog on", g_bw, g_bh, INJECT_AFTER_FLIPS, g_title_id);
     } else {
@@ -13155,7 +13197,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                     __atomic_store_n(&g_pro_try_strike_armed, 1, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_pro_try_active, 1, __ATOMIC_RELEASE);
                     memset(&g_pro_wd, 0, sizeof(g_pro_wd));
-                    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+                    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0; g_pro_wd_pend_seq = 0;
                     STAGE("PROPATH: classic 2.36 on PS4 Pro (%s): armed " LOG_DIR "/pro_cls-%s.strike, watchdog on",
                           g_pro_cls_why, g_title_id);
                 } else {

@@ -423,6 +423,11 @@ static ProWdState g_pro_wd;
 static uint64_t g_pro_wd_last_mid_va = 0;
 static uint32_t g_pro_wd_last_slot = 0, g_pro_wd_last_seq = 0;
 static size_t g_pro_wd_last_bytes = 0;
+static uint64_t g_pro_wd_last_t = 0, g_pro_wd_pend_mid_va = 0, g_pro_wd_pend_t = 0;
+static uint32_t g_pro_wd_pend_slot = 0, g_pro_wd_pend_seq = 0, g_pro_wd_pend_fresh = 0;
+static size_t g_pro_wd_pend_bytes = 0;
+static uint64_t g_now_us = 1000000u;
+static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
 static uint8_t fake_gpu[SLOT0 + 4u * SLOT_SZ];
 static uint8_t fake_work[0x11000];
 static uint32_t fake_mid[1024];
@@ -444,7 +449,7 @@ static void reset_wd(void) {
     g_is_neo = 1; g_pro_cls = 1; g_fg_off = 0; g_inject_on = 8;
     g_pro_try_active = 1; g_pro_try_strike_armed = 1; g_pro_try_tripped = 0;
     g_pro_strike_kind = "pro_cls";
-    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0; g_pro_wd_pend_seq = 0; g_now_us = 1000000u;
     g_strike_writes = 0; g_strike_clears = 0; g_vn_pro = 0;
     g_last_why[0] = g_last_stage[0] = g_last_lg[0] = g_inert_reason[0] = 0;
 }
@@ -452,6 +457,7 @@ static volatile uint32_t *slot_lbl(uint32_t slot) { return (volatile uint32_t *)
 static void set_luma(uint32_t v) { memset(fake_work + W8_L3A, 40, 240u * 135u); memset(fake_work + W8_L3B, 40, 240u * 135u); *(uint32_t *)(fake_work + W8_MISC + 8u) = v; *(uint32_t *)(fake_work + W8_MISC + 12u) = v; }
 static void post8_reuse(uint32_t slot, uint32_t seq) {
     if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;
+    if (g_is_neo > 0 && g_pro_wd_pend_seq && g_pro_wd_pend_slot == slot) g_pro_wd_pend_seq = 0;
     *slot_lbl(slot) = 0u;
     *slot_lbl(slot) = seq;
 }
@@ -503,9 +509,10 @@ int main(void) {
     post8_reuse(2u, 126u);
     prodiag_wd_poll(127u);
     if (g_pro_wd.hang_consec != 0u || g_pro_try_tripped) { printf("FAIL 1d\n"); bad = 1; }
-    /* 1e: Real GPU hang while FG frames keep submitting -> trips on 10th hung poll + F6b logs pro_cls- */
+    /* 1e: Real GPU hang while FG frames keep submitting (100 ms flips) -> trips after 3 stale (>= 500 ms) polls + F6b logs pro_cls- */
     reset_wd();
-    for (uint32_t f = 200u; f < 211u; f++) {
+    for (uint32_t f = 200u; f < 230u; f++) {
+        g_now_us += 100000u;   /* 100 ms per flip: stale (>= 500 ms) checks start at the 6th poll, trip on the 3rd */
         prodiag_wd_poll(f);
         if (!g_pro_try_tripped) {
             uint32_t s = f & 3u;
@@ -522,6 +529,61 @@ int main(void) {
     if (!strstr(g_last_stage, "pro_cls-CUSA08519.strike") || strstr(g_last_stage, "pro_try-CUSA08519.strike") ||
         !strstr(g_last_lg, "pro_cls-CUSA08519.strike") || strstr(g_last_lg, "pro_try-CUSA08519.strike")) {
         printf("FAIL 1e/F6b log: stage=[%s] lg=[%s]\n", g_last_stage, g_last_lg);
+        bad = 1;
+    }
+    if (!strstr(g_last_lg, "label=0x0 want=0x") || !strstr(g_last_lg, "age_ms=")) { printf("FAIL 1e label log: [%s]\n", g_last_lg); bad = 1; }
+    /* 1h: label always ~1 frame late (written after the next poll) for 30 flips at 33 ms -> NO trip, then good frames still credited */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 1000u);
+    for (int i = 0; i < 1024; i++) fake_mid[i] = 0x00112233u;
+    for (uint32_t f = 300u; f < 800u; f++) {
+        g_now_us += 33333u;
+        prodiag_wd_poll(f);
+        if (f > 300u) *slot_lbl((f - 1u) & 3u) = f - 1u;   /* previous submit completes just after this poll */
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, f & 3u, f, sizeof(fake_mid));
+    }
+    if (g_pro_try_tripped || !g_pro_try_active || g_pro_wd.hang_consec != 0u || g_strike_writes != 0 ||
+        !g_pro_wd.armed_cleared || g_strike_clears != 1 || g_pro_try_strike_armed) {
+        printf("FAIL 1h late label: tripped=%d act=%d hang=%u wr=%d good=%u cleared=%d clears=%d armed=%d\n", g_pro_try_tripped, g_pro_try_active, g_pro_wd.hang_consec, g_strike_writes, g_pro_wd.good_frames, g_pro_wd.armed_cleared, g_strike_clears, g_pro_try_strike_armed);
+        bad = 1;
+    }
+    /* 1e2/1e3: real hang at 30 fps (33.3 ms) and 60 fps (16.7 ms) flips with a submit every flip -> must still trip within ~1 s */
+    for (int hz = 0; hz < 2; hz++) {
+        uint64_t step = hz ? 16667u : 33333u, t_start;
+        reset_wd();
+        t_start = g_now_us;
+        for (uint32_t f = 500u; f < 700u && !g_pro_try_tripped; f++) {
+            g_now_us += step;
+            prodiag_wd_poll(f);
+            if (!g_pro_try_tripped) {
+                *slot_lbl(f & 3u) = 0u;   /* GPU hung: never writes seq */
+                prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, f & 3u, f, sizeof(fake_mid));
+            }
+        }
+        if (!g_pro_try_tripped || strcmp(g_last_why, "gpu_timeout") != 0 || g_now_us - t_start > 1000000u + 2u * step) {
+            printf("FAIL 1e%d hang at %s: tripped=%d why=%s elapsed_us=%llu\n", hz + 2, hz ? "60fps" : "30fps", g_pro_try_tripped, g_last_why, (unsigned long long)(g_now_us - t_start));
+            bad = 1;
+        }
+    }
+    /* 1i: label never written, polls every 100 ms: no trip while < 500 ms old, trips only after 3 stale checks */
+    reset_wd();
+    *slot_lbl(1u) = 0u;
+    prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, 1u, 401u, sizeof(fake_mid));
+    for (uint32_t i = 0; i < 4u; i++) {   /* age 100..400 ms; follow-up submits (slot 1 again after 4 flips = handoff) keep arriving */
+        g_now_us += 100000u; prodiag_wd_poll(402u + i);
+        *slot_lbl((402u + i) & 3u) = 0u;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, (402u + i) & 3u, 402u + i, sizeof(fake_mid));
+    }
+    if (g_pro_try_tripped) { printf("FAIL 1i early trip\n"); bad = 1; }
+    for (uint32_t i = 0; i < 2u; i++) {
+        g_now_us += 100000u; prodiag_wd_poll(410u + i);
+        *slot_lbl((410u + i) & 3u) = 0u;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, (410u + i) & 3u, 410u + i, sizeof(fake_mid));
+    }   /* age 500, 600 ms: 2 stale */
+    if (g_pro_try_tripped) { printf("FAIL 1i trip before 3 stale\n"); bad = 1; }
+    g_now_us += 100000u; prodiag_wd_poll(420u);   /* 700 ms: 3rd stale */
+    if (!g_pro_try_tripped || strcmp(g_last_why, "gpu_timeout") != 0 || !strstr(g_last_lg, "age_ms=700")) {
+        printf("FAIL 1i never written: tripped=%d why=%s lg=[%s]\n", g_pro_try_tripped, g_last_why, g_last_lg);
         bad = 1;
     }
     /* 1f: Base PS4 (g_is_neo == 0): prodiag_wd_poll is a no-op */
