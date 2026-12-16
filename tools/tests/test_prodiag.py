@@ -136,44 +136,78 @@ int main(void) {
     ProWdState w;
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 0u) == PRO_WD_TRIP_BLACK);
+        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_TRIP_BLACK);
     CHECK(strcmp(pro_wd_reason(PRO_WD_TRIP_BLACK), "black_frame") == 0);
     CHECK(w.tripped == 1);
-    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
 
     // 5b. dark game scene (mean ~4/255, luma 139180 as in a field log) with all-zero mid samples must NOT trip black_frame
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < 4u * PRO_WD_BLACK_CONSEC; i++)
-        CHECK(pro_wd_step(&w, 1, 139180u, 0u) == PRO_WD_NONE);
+        CHECK(pro_wd_step(&w, 1, 139180u, 16u, 0u) == PRO_WD_NONE);
     CHECK(w.tripped == 0 && w.black_consec == 0u);
     CHECK(PRO_WD_LUMA_MIN > 139180u && PRO_WD_BLACK_CONSEC >= 30u);
 
     // 6. pro_wd_step: black loading screen < 20s does NOT trip, >= 600 frames with 0 good DOES trip
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < 300u; i++)
-        CHECK(pro_wd_step(&w, 1, 0u, 0u) == PRO_WD_NONE);
+        CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
     for (uint32_t i = 300u; i < PRO_WD_ALLZERO_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, 0u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, 0u, 0u) == PRO_WD_TRIP_ALLZERO);
+        CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_TRIP_ALLZERO);
 
     // 7. pro_wd_step: 180 good frames clear armed strike; black loading screen after healthy frame does NOT false-trip;
     //    then genuine 8-frame black_frame still trips!
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < PRO_WD_GOOD_CLEAR - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, 500000u, 12u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, 500000u, 12u) == PRO_WD_CLEAR_ARMED);
+        CHECK(pro_wd_step(&w, 1, 500000u, 16u, 12u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, 500000u, 16u, 12u) == PRO_WD_CLEAR_ARMED);
     for (uint32_t i = 0; i < 700u; i++)
-        CHECK(pro_wd_step(&w, 1, 0u, 0u) == PRO_WD_NONE);
+        CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
+    for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC_GOOD - 1u; i++)
+        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_TRIP_BLACK);
+
+    // 7b. dim loading screen (CUSA14876: luma 595288 = min of two lit-by-logo frames, mean ~18/255) never trips
+    memset(&w, 0, sizeof(w));
+    for (uint32_t i = 0; i < 4u * PRO_WD_BLACK_CONSEC; i++)
+        CHECK(pro_wd_step(&w, 1, 595288u, 16u, 0u) == PRO_WD_NONE);
+    CHECK(w.tripped == 0 && PRO_WD_LUMA_MIN == 1296000u);
+    // fade: caller feeds min(l0,l1) = 0 while max is lit; source samples black -> no trip
+    for (uint32_t i = 0; i < 4u * PRO_WD_BLACK_CONSEC; i++)
+        CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
+    CHECK(w.tripped == 0);
+    // lit luma but sparse source probes mostly black (small logo): < 8 non-zero -> no trip
+    for (uint32_t i = 0; i < 4u * PRO_WD_BLACK_CONSEC; i++)
+        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, PRO_WD_SRC_NZ_MIN - 1u, 0u) == PRO_WD_NONE);
+    CHECK(w.tripped == 0);
+    // real black output: both frames lit, source nz 16, mid 0 -> trips at 30 with no good frames ever
+    memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, 600000u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, 600000u, 0u) == PRO_WD_TRIP_BLACK);
+        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_TRIP_BLACK);
+    // after good frames: 149 bad frames no trip, a good frame resets, then 150 trips
+    memset(&w, 0, sizeof(w));
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 12u) == PRO_WD_NONE && w.ever_good == 1u);
+    for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC_GOOD - 1u; i++)
+        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 12u) == PRO_WD_NONE && w.black_consec == 0u);
+    for (uint32_t i = 0; i < PRO_WD_BLACK_CONSEC_GOOD - 1u; i++)
+        CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_TRIP_BLACK);
+    // pro_wd_sample_src: black plane 0, lit plane 16, NULL/short 0
+    static uint8_t l3[240 * 135];
+    CHECK(pro_wd_sample_src(l3, sizeof(l3)) == 0u);
+    memset(l3, 40, sizeof(l3));
+    CHECK(pro_wd_sample_src(l3, sizeof(l3)) == PRO_WD_SAMPLES);
+    CHECK(pro_wd_sample_src(NULL, sizeof(l3)) == 0u && pro_wd_sample_src(l3, 4u) == 0u);
 
     // 8. pro_wd_step: GPU timeout trip
     memset(&w, 0, sizeof(w));
     for (uint32_t i = 0; i < PRO_WD_HANG_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 0, 0u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 0, 0u, 0u) == PRO_WD_TRIP_HANG);
+        CHECK(pro_wd_step(&w, 0, 0u, 0u, 0u) == PRO_WD_NONE);
+    CHECK(pro_wd_step(&w, 0, 0u, 0u, 0u) == PRO_WD_TRIP_HANG);
     CHECK(strcmp(pro_wd_reason(PRO_WD_TRIP_HANG), "gpu_timeout") == 0);
 
     printf("unit_prodiag_h: all 8 checks passed\n");
@@ -523,13 +557,13 @@ int main(void) {{
             // Simulate 180 good frames -> clears armed strike
             ProWdState wd; memset(&wd, 0, sizeof(wd));
             for (uint32_t f = 0; f < PRO_WD_GOOD_CLEAR - 1u; f++)
-                CHECK(pro_wd_step(&wd, 1, 400000u, 8u) == PRO_WD_NONE);
-            CHECK(pro_wd_step(&wd, 1, 400000u, 8u) == PRO_WD_CLEAR_ARMED);
+                CHECK(pro_wd_step(&wd, 1, 400000u, 16u, 8u) == PRO_WD_NONE);
+            CHECK(pro_wd_step(&wd, 1, 400000u, 16u, 8u) == PRO_WD_CLEAR_ARMED);
             g_has_strike = 0;
             // Now simulate 8 consecutive black frames -> trips watchdog, writes strike -> Launch 2 disables pro_try!
-            for (uint32_t f = 0; f < PRO_WD_BLACK_CONSEC - 1u; f++)
-                CHECK(pro_wd_step(&wd, 1, 600000u, 0u) == PRO_WD_NONE);
-            CHECK(pro_wd_step(&wd, 1, 600000u, 0u) == PRO_WD_TRIP_BLACK);
+            for (uint32_t f = 0; f < PRO_WD_BLACK_CONSEC_GOOD - 1u; f++)
+                CHECK(pro_wd_step(&wd, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_NONE);
+            CHECK(pro_wd_step(&wd, 1, PRO_WD_LUMA_MIN + 1000u, 16u, 0u) == PRO_WD_TRIP_BLACK);
             g_has_strike = 1; snprintf(g_strike_why, sizeof(g_strike_why), "black_frame");
             int e2 = 0, o2 = 0, fg2 = 0, l2 = 0;
             sim_boot_and_f120(&k_traces[i], "*", &e2, &o2, &fg2, &l2);

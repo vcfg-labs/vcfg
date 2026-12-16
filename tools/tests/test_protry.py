@@ -409,6 +409,8 @@ CE1 = r'''
 #define SLOT0   0x1000u
 #define SLOT_SZ 0x1000u
 #define W8_MISC 0x100u
+#define W8_L3A  0x1000u
+#define W8_L3B  0x9000u
 #define VN_PRO  99u
 #define VN_INERT_OTHER 98u
 static int g_is_neo = 1, g_pro_cls = 1, g_fg_off = 0, g_inject_on = 8;
@@ -422,7 +424,7 @@ static uint64_t g_pro_wd_last_mid_va = 0;
 static uint32_t g_pro_wd_last_slot = 0, g_pro_wd_last_seq = 0;
 static size_t g_pro_wd_last_bytes = 0;
 static uint8_t fake_gpu[SLOT0 + 4u * SLOT_SZ];
-static uint8_t fake_work[0x200];
+static uint8_t fake_work[0x11000];
 static uint32_t fake_mid[1024];
 static uint8_t *g_gpu = fake_gpu, *g_work = fake_work;
 static int g_strike_writes = 0, g_strike_clears = 0, g_vn_pro = 0;
@@ -447,7 +449,7 @@ static void reset_wd(void) {
     g_last_why[0] = g_last_stage[0] = g_last_lg[0] = g_inert_reason[0] = 0;
 }
 static volatile uint32_t *slot_lbl(uint32_t slot) { return (volatile uint32_t *)(fake_gpu + SLOT0 + slot * SLOT_SZ + 0x900u); }
-static void set_luma(uint32_t v) { *(uint32_t *)(fake_work + W8_MISC + 8u) = v; *(uint32_t *)(fake_work + W8_MISC + 12u) = v; }
+static void set_luma(uint32_t v) { memset(fake_work + W8_L3A, 40, 240u * 135u); memset(fake_work + W8_L3B, 40, 240u * 135u); *(uint32_t *)(fake_work + W8_MISC + 8u) = v; *(uint32_t *)(fake_work + W8_MISC + 12u) = v; }
 static void post8_reuse(uint32_t slot, uint32_t seq) {
     if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;
     *slot_lbl(slot) = 0u;

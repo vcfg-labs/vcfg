@@ -8919,14 +8919,18 @@ static void prodiag_wd_poll(uint32_t cur_flip)
     g_pro_wd_last_seq = 0;   // PROPATH2 F1: consume each submitted FG seq once (do not re-poll stale seq while FG is off)
     volatile uint32_t *lbl = (volatile uint32_t *)(g_gpu + SLOT0 + last_slot * SLOT_SZ + 0x900u);
     int done = (*lbl == last_seq) ? 1 : 0;
-    uint32_t luma = 0u, nz = 0u;
+    uint32_t luma = 0u, nz = 0u, src_nz = 0u;
     if (done) {
         uint32_t l0 = *(const volatile uint32_t *)(g_work + W8_MISC + 8u);
         uint32_t l1 = *(const volatile uint32_t *)(g_work + W8_MISC + 12u);
-        luma = l0 > l1 ? l0 : l1;
+        luma = l0 < l1 ? l0 : l1;   // min: a fade (one source frame black) must not look like lit input
+        // our own L3 ping-pong planes in g_work (never the game's buffers); both must be lit
+        uint32_t sa = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3A), 240u * 135u);
+        uint32_t sb = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3B), 240u * 135u);
+        src_nz = sa < sb ? sa : sb;
         nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)last_mid_va, last_bytes, g_t_dfmt);
     }
-    int ev = pro_wd_step(&g_pro_wd, done, luma, nz);
+    int ev = pro_wd_step(&g_pro_wd, done, luma, src_nz, nz);
     if (ev == PRO_WD_CLEAR_ARMED) {
         if (__atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1)
             pro_try_strike_clear();
