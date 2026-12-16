@@ -529,6 +529,33 @@ int main(void) {
     g_is_neo = 0; g_pro_wd_last_mid_va = (uint64_t)(uintptr_t)fake_mid; g_pro_wd_last_seq = 120u; g_pro_wd_last_bytes = sizeof(fake_mid);
     for (uint32_t f = 121u; f < 140u; f++) prodiag_wd_poll(f);
     if (g_pro_try_tripped || g_pro_wd.hang_consec != 0u || g_strike_writes != 0) { printf("FAIL 1f base\n"); bad = 1; }
+    /* 1g: lit luma but W8_L3B (source plane) black, mid all zero, 500 polls (> 150 good-blip limit, < 600 allzero limit)
+     * -> src_nz = 0 -> NO black_frame trip, no strike; control: both planes lit -> black_frame trips */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 5000u);
+    memset(fake_work + W8_L3B, 0, 240u * 135u);
+    for (uint32_t f = 300u; f < 800u; f++) {
+        uint32_t s = f & 3u;
+        *slot_lbl(s) = f;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, s, f, sizeof(fake_mid));
+        prodiag_wd_poll(f);
+    }
+    if (g_pro_try_tripped || !g_pro_try_active || g_pro_wd.black_consec != 0u || g_strike_writes != 0) {
+        printf("FAIL 1g black src plane: tripped=%d act=%d black=%u wr=%d\n", g_pro_try_tripped, g_pro_try_active, g_pro_wd.black_consec, g_strike_writes);
+        bad = 1;
+    }
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 5000u);
+    for (uint32_t f = 300u; f < 800u; f++) {
+        uint32_t s = f & 3u;
+        *slot_lbl(s) = f;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, s, f, sizeof(fake_mid));
+        prodiag_wd_poll(f);
+    }
+    if (!g_pro_try_tripped || g_strike_writes != 1 || strcmp(g_last_why, "black_frame") != 0) {
+        printf("FAIL 1g control lit planes: tripped=%d wr=%d why=%s\n", g_pro_try_tripped, g_strike_writes, g_last_why);
+        bad = 1;
+    }
     printf(bad ? "E1: FAILED\n" : "E1: OK\n");
     return bad;
 }
