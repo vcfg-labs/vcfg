@@ -5384,6 +5384,105 @@ static int32_t og2_game_back(int32_t h, void *const *all, int32_t game_slot)
     return rr;
 }
 
+// mid1080_probe (/data/bb_probe/mid1080_probe, text "720" = 1280x720, else 1920x1080; absent = off; the marker
+// mid1080_probe.armed is created before the run, so it runs once until that marker is deleted by hand): does VideoOut
+// accept flips between the game's scanout group and a group of ours with other dimensions? Registers one grey buffer as its
+// own group, flips ours / the game's buffer 60 times (the game's flipArg), holds 500 ms on the game's buffer, drops the
+// group. Diagnostic only; on the first failed flip it stops and puts the game's buffer back (the blank screen if that fails).
+static void mid1080_probe(int32_t h)
+{
+    int fd = sceKernelOpen(LOG_DIR "/mid1080_probe", 0, 0);
+    if (fd < 0) return;
+    char t[8] = {0};
+    long tn = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
+    sceKernelClose(fd);
+    int afd = sceKernelOpen(LOG_DIR "/mid1080_probe.armed", 0, 0);
+    if (afd >= 0) { sceKernelClose(afd); lg("MID1080: skip armed\n"); return; }
+    afd = sceKernelOpen(LOG_DIR "/mid1080_probe.armed", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (afd >= 0) sceKernelClose(afd);
+    uint32_t w = 1920u, ht = 1080u;
+    if (tn >= 3 && t[0] == '7' && t[1] == '2' && t[2] == '0') { w = 1280u; ht = 720u; }
+    VoAttr pa = g_attr;
+    pa.width = w; pa.height = ht; pa.pitchInPixel = w;
+    lg("MID1080: start w=%d h=%d fmt=0x%x tiling=%d\n", (int)w, (int)ht, (unsigned)pa.format, (int)pa.tilingMode);
+    size_t sz = (size_t)w * ((ht + 127u) & ~127u) * 4u;   // rows on the 128 grid: 0x870000 for 1080p
+    sz = (sz + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    int idx = 15;
+    if (g_buf[idx]) { for (idx = 14; idx >= 0 && g_buf[idx]; idx--) {} lg("MID1080: index 15 used, picked idx=%d\n", idx); }
+    void *va = NULL; long phys = 0; size_t vsz = 0;
+    int32_t slot = -1, rr = -1, first_err = 0, gidx = -1;
+    int ok = 0, reg_ok = 0, stop = 0;
+    uint64_t max_gap = 0;
+    int64_t farg = 0;
+    VoFlipStatus fs;
+    int waited;
+    memset(&fs, 0, sizeof(fs));
+    if (idx >= 0 && read_flip_status(h, &fs) == 0) { gidx = fs.currentBuffer; farg = fs.flipArg; }
+    if (idx >= 0 && gidx >= 0 && gidx < 16 && g_buf[gidx]) {
+        va = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), sz, 0x200000u, 3 /*WC_GARLIC*/, &phys);
+        if (va) lg("MID1080: buffer va=%p phys=0x%lx size=0x%zx\n", va, phys, sz);
+        if (va && phys < 0) { lg("MID1080: FlexibleMemory fallback, abort\n"); vsz = sz; free_dm_block(&va, &phys, &vsz, "mid1080"); }
+    }
+    if (va) {
+        vsz = sz;
+        uint32_t *px = (uint32_t *)va;
+        for (size_t i = 0; i < sz / 4u; i++) px[i] = 0xFF808080u;
+        void *addr[1] = { va };
+        rr = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
+                           h, idx, addr, 1, &pa);
+        reg_ok = rr >= 0;
+        slot = rr;
+    } else {
+        rr = (int32_t)0x80000000u;   // no memory / no game buffer: nothing registered
+    }
+    lg("MID1080: register idx=%d ret=0x%08x %s\n", idx, (unsigned)rr, reg_ok ? "PASS" : "FAIL");
+    if (!reg_ok) first_err = rr;
+    uint64_t last = sceKernelGetProcessTime();
+    for (int i = 0; reg_ok && i < 60 && !stop; i++) {
+        for (int k = 0; k < 2 && !stop; k++) {
+            int fi = k == 0 ? idx : gidx;
+            memset(&fs, 0, sizeof(fs));
+            uint64_t c0 = read_flip_status(h, &fs) == 0 ? fs.count : 0;
+            int32_t fr = og2_flip(h, fi, farg);
+            if (fr == 0) og2_wait(h, fi, c0, 50, &fs, &waited);
+            uint64_t now = sceKernelGetProcessTime();
+            if (i * 2 + k > 0 && now - last > max_gap) max_gap = now - last;
+            last = now;
+            if (i * 2 + k < 4 || fr != 0) lg("MID1080: flip[%d] ret=0x%08x\n", i * 2 + k, (unsigned)fr);
+            if (fr == 0) ok++;
+            else { if (!first_err) first_err = fr; stop = 1; }
+        }
+    }
+    if (reg_ok && gidx >= 0) {   // never leave the game on our buffer
+        memset(&fs, 0, sizeof(fs));
+        uint64_t c0 = read_flip_status(h, &fs) == 0 ? fs.count : 0;
+        int32_t br = og2_flip(h, gidx, farg);
+        int bok = br == 0 && og2_wait(h, gidx, c0, 100, &fs, &waited);
+        lg("MID1080: game buffer %d back ret=0x%08x done=%d\n", gidx, (unsigned)br, bok);
+        if (!bok) {
+            memset(&fs, 0, sizeof(fs));
+            c0 = read_flip_status(h, &fs) == 0 ? fs.count : 0;
+            int32_t kr = og2_flip(h, -1, farg);
+            int kok = kr == 0 && og2_wait(h, -1, c0, 100, &fs, &waited);
+            lg("MID1080: blank fallback ret=0x%08x done=%d\n", (unsigned)kr, kok);
+        }
+    }
+    if (reg_ok) {
+        lg("MID1080: hold 500ms\n");
+        sceKernelUsleep(500000u);
+    }
+    int32_t cr = 0;
+    if (slot >= 0) cr = sceVideoOutUnregisterBuffers(h, slot);
+    if (va) {
+        if (cr == 0) free_dm_block(&va, &phys, &vsz, "mid1080");
+        else lg("MID1080: unregister ret=0x%08x, buffer leaked\n", (unsigned)cr);
+    }
+    int pass = reg_ok && !first_err;
+    lg("MID1080: RESULT %s reg=%s flips_ok=%d/120 first_err=0x%08x max_gap_us=%llu\n", pass ? "PASS" : "FAIL",
+       reg_ok ? "PASS" : "FAIL", ok, (unsigned)first_err, (unsigned long long)max_gap);
+    lg("MID1080: cleanup ret=0x%08x\n", (unsigned)cr);
+}
+
 // Returns 1: one group at 0..ngame+nm-1 (*slot); 2: ours alone at base, registered here (*slot); 0: nothing of ours
 // registered here (other title, or stopped before any change, or the game's group put back), the caller goes on as before.
 static int safe_one_group(uint32_t handle, void *const *ext, int nm, int base, int32_t *slot)
@@ -9534,6 +9633,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us; }
     }
     tick(g_flips, handle, index, flipMode);
+    if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 #if VCFG_BENCH
