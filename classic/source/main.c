@@ -4343,6 +4343,7 @@ static void mem_defaults_note(void)
     STAGE("%s", line);
 }
 #include "sysflex_probe.h"   // beta21 item 1a: sysflex probe, once per console (sysflex.ok), io thread only
+#include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
 // 0/none = observe, then try to take memory late; 1 = the late set-up found no free memory (a game that claims the whole
@@ -5109,7 +5110,8 @@ static int canvas_np_choose(size_t one)
                     (unsigned long long)in.scan);
         form = np_fit(pl, &in);
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
-        if (form == NP_FIT_NONE && !np_scan_refused()) {   // poolbig: the scanout into the pool too (np_fit_scan)
+        // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
+        if (form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) && !np_scan_refused()) {
             form = np_fit_scan(pl, &in, va, size, one);
             if (form == NP_FIT_SCAN && vcfg_in_family(g_title_id, "CUSA02299")) {
                 // one-group titles re-register the game's own buffers together with ours (safe_one_group): a refusal
@@ -5140,7 +5142,9 @@ static int canvas_np_choose(size_t one)
                 }
             }
         }
-        if (np_720_flag() && (one == CV_720_SURFACE || form == NP_FIT_NONE)) {
+        // beta21 res_plan: the 720p rung without the np720 flag (the only lower tier with a canvas layout)
+        int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN);
+        if ((np_720_flag() || rp720) && (one == CV_720_SURFACE || form == NP_FIT_NONE)) {
             // np720: the 720p scanout (3.5 MB, 4 MB rounded) beside the pool when the 1080p one does not fit
             int retry = one != CV_720_SURFACE;
             if (retry) {
@@ -5152,9 +5156,10 @@ static int canvas_np_choose(size_t one)
                 in.have_reserve = g_pre_mem && g_pre_size >= CV_720_SURFACE;
                 form = np_fit(pl, &in);
                 if (form != NP_FIT_NONE) g_cv_720 = 1;
+                if (form != NP_FIT_NONE && rp720) mem_arm(MEM_RES_PLAN);
             }
             np_logf("NETPOOL 720 rung at frame %u: %s, game DirectMemory dm_big 0x%llx dm_64k 0x%llx, 720p scanout 0x%llx "
-                    "-> %s", g_flips, retry ? "the 1080p scanout does not fit beside the pool" : "canvas_720 flag",
+                    "-> %s", g_flips, retry ? "the 1080p scanout does not fit beside the pool" : rp720 ? "res_plan" : "canvas_720 flag",
                     (unsigned long long)in.dm_big, (unsigned long long)in.dm_64k, (unsigned long long)in.scan,
                     form != NP_FIT_NONE ? "the 1280x720 generated frame with the netpool" :
                     "does not fit either: game memory as before");
@@ -5593,6 +5598,17 @@ static void np_auto_arm(int forced)
     g_np.title[i] = 0;
 }
 
+static void np_auto_defer_go(void)
+{
+    g_auto_np_tried = 1;
+    g_np_hold_t0 = 0;
+    g_np_hold_over = 0;
+    np_auto_arm(0);
+    np_start();
+    g_safe_done = 0;
+    g_np_deferred = 1;
+    g_auto_np_waiting = 1;
+}
 static int np_auto_step2_defer(void)
 {
     if (!g_auto_canvas || g_np.on || g_auto_np_tried) return 0;
@@ -5604,18 +5620,85 @@ static int np_auto_step2_defer(void)
         STAGE("safe mode frame %u: step 2 skipped netpool (no external physhm pool/creator installed)", g_flips);
         return 0;
     }
-    g_auto_np_tried = 1;
-    g_np_hold_t0 = 0;
-    g_np_hold_over = 0;
-    np_auto_arm(0);
-    np_start();
-    g_safe_done = 0;
-    g_np_deferred = 1;
-    g_auto_np_waiting = 1;
+    np_auto_defer_go();
     STAGE("safe mode frame %u: step 2 CANVAS LOWMEM -> starting netpool and deferring activation", g_flips);
     lg("safe mode: frame %u CANVAS LOWMEM -> auto step 2 trying external netpool\n", g_flips);
     return 1;
 }
+#endif
+
+// beta21 (BETA21_MEMORY_DESIGN 0.3, 1c, 4): one line per canvas placement decision; g_mem_plan_str feeds the [pool]
+// line and the session line. Only with the planner on (beta defaults; release builds: flags off, no line).
+#ifdef VCFG_NETPOOL
+static int mem_planner_on(void) { return mem_on(MEM_SYSFLEX) || mem_on(MEM_RES_PLAN); }
+static void mem_plan_note(const char *where, const char *why, size_t need)
+{
+    snprintf(g_mem_plan_str, sizeof(g_mem_plan_str), "%s", where);
+    lg("MEMPLAN canvas where=%s why=%s need=0x%zx dm_big2m=0x%zx dm_64k=0x%zx sysflex=%zuK frame %u\n", where, why, need,
+       dm_avail(0x200000u), dm_avail(0x10000u), sfp_avail() >> 10, g_flips);
+}
+// CANVAS LOWMEM, the canvas groups (never the scanout) into a pool: sysflex when sysflex.ok says PASS (gpu=0) and the
+// budget holds it, else the physhm pool (np_auto_step2_defer, as before). 1 = a pool is on its way (deferred).
+static int mem_pool_step2(void)
+{
+    if (!mem_planner_on()) return np_auto_step2_defer();   // release builds: exactly as before
+    if (!g_auto_canvas || g_np.on || g_auto_np_tried) return 0;
+    int nopool = np_strike_read();
+    MpIn in;
+    memset(&in, 0, sizeof(in));
+    in.need = SFP_BYTES;
+    in.sf_on = mem_on(MEM_SYSFLEX) && !nopool;
+    in.sf_pass = in.sf_on && sfp_ok_read();
+    in.avail.sysflex = sfp_avail();
+    in.physhm = !nopool && np_pool_present();
+    MpOut o = mp_place(&in);
+    if (o.where != MP_SYSFLEX) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
+        if (!np_auto_step2_defer()) return 0;
+        mem_plan_note("physhm", o.why, in.need);
+        return 1;
+    }
+    g_sfp.src = 1;
+    g_sfp.physhm_after = in.physhm;
+    g_np_thread_fn = sfp_thread;   // g_mem_plan_str = "sysflex" only once sfp_open has the pool
+    np_auto_defer_go();
+    STAGE("safe mode frame %u: step 2 CANVAS LOWMEM -> sysflex pool (%s, fallback %s), deferring activation", g_flips,
+          o.why, in.physhm ? "physhm" : "none");
+    return 1;
+}
+// CANVAS LOWMEM with no pool: res_plan's lower tier, the 1280x720 generated frame with the lite layout in game
+// DirectMemory (900p has no canvas layout). 1 = g_cv_720 and g_cv_lite set.
+static int mem_tier_720(void)
+{
+    if (!mem_on(MEM_RES_PLAN) || !CV_720_SURFACE || g_cv_720) return 0;
+    MpIn in;
+    memset(&in, 0, sizeof(in));
+    in.rp_on = 1;
+    int lite = canvas_lite_choose(CV_720_SURFACE, 0);
+    in.tier_fits = lite != 0;
+    in.need = CV_720_SURFACE;
+    MpOut o = mp_place(&in);
+    if (o.where != MP_TIER) {
+        mem_plan_note("none", "none fits (1080p, 720p; 900p has no canvas layout)", CV_720_SURFACE);
+        return 0;
+    }
+    g_cv_720 = 1;
+    g_cv_lite = lite;
+    mem_arm(MEM_RES_PLAN);
+    return 1;
+}
+// After the canvas memory choice: where the canvas went (DirectMemory, a pool, the 720p tier).
+static void mem_plan_canvas_done(int np_layout)
+{
+    if (!mem_planner_on()) return;
+    const char *w = np_layout ? (g_sfp.src ? (g_cv_720 ? "sysflex+720p" : "sysflex") : (g_cv_720 ? "physhm+720p" : "physhm"))
+                              : g_cv_720 ? "720p" : "dm";
+    mem_plan_note(w, np_layout ? "canvas groups in the pool, scanout in DirectMemory" :
+                     g_cv_720 ? "dm short: 720p lite" : g_cv_lite ? "dm fits (lite)" : "dm fits",
+                  g_cv_720 ? CV_720_SURFACE : scan_surface_stride());
+}
+#else
+static int mem_tier_720(void) { return 0; }   // no netpool build: no planner, as before
+static void mem_plan_canvas_done(int np_layout) { (void)np_layout; }
 #endif
 
 static void ladder_record_cv_shortfall(size_t one, const char *why)
@@ -5953,10 +6036,12 @@ static void safe_try_activate(uint32_t handle)
                 lg("canvas_720: no room for the lite layout, full 1080p canvas\n");
                 g_cv_720 = 0;
 #ifdef VCFG_NETPOOL
-            } else if (!g_cv_lite && np_auto_step2_defer()) {
+            } else if (!g_cv_lite && mem_pool_step2()) {
                 g_cv_720 = 0;
                 return;
 #endif
+            } else if (!g_cv_lite && mem_tier_720()) {
+                // beta21 res_plan: the 720p generated frame, lite layout, in game DirectMemory
             } else if (!g_cv_lite && g_auto_canvas && g_ladder_canvas_boot) {
                 g_cv_720 = 0;
                 ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
@@ -5968,6 +6053,7 @@ static void safe_try_activate(uint32_t handle)
                 return;
             }
         }
+        mem_plan_canvas_done(np_layout);
     }
     if (!fg_res_supported(g_bw, g_bh)) { char w[24]; snprintf(w, sizeof(w), "RES %ux%u", g_bw, g_bh); safe_refuse(w); return; }
     if (g_ngame < 2 || g_ngame > 8) { safe_refuse("BUFFERS"); return; }
@@ -7091,7 +7177,7 @@ static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, c
 }
 
 // beta21 (design 0.2): the free memory a NEW plugin allocation after boot is measured against (mem_fit.h margins).
-// sysflex: the budget of item 1b, 0 until that pool exists.
+// sysflex: the budget of item 1b (best= of a PASS sysflex.ok) less the pool held, 0 until sysflex.ok was read.
 static void mem_avail_now(MemAvail *a)
 {
     size_t fa = 0;
@@ -7099,7 +7185,7 @@ static void mem_avail_now(MemAvail *a)
     a->dm_big2m = dm_avail(0x200000u);
     a->dm_big64k = dm_avail(0x10000u);
     a->flex = fa;
-    a->sysflex = 0;
+    a->sysflex = sfp_avail();
 }
 // what the plugin holds itself: DirectMemory (the scanout / canvas pool g_pre_mem, the work group), game FlexibleMemory
 // (alloc_flex_gpu slots) and system flexible memory (item 1b; g_sf_kb)
