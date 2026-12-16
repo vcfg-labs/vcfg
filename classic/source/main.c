@@ -666,6 +666,7 @@ static void tile_hotkey(int dir)   // L3 + D-pad Right / Left while no menu is o
     lg("tile hotkey: idx=%d (saved to %s)\n", g_tile_override, p);
 }
 static int g_mbuf_state = 0; // 0 untried, 1 ok, -1 failed
+static int g_mid1080;         // mid1080 (defined with its helpers before build_dcb_flow8): reset wherever g_mbuf_state goes -1
 static int g_nmid = 3;
 // Present copy (double-buffered games): the real frame is copied into one of two own buffers (g_ngame + 1, + 2) and
 // that copy is flipped, so the game's buffer is free right after the copy instead of one refresh later. Mid frames
@@ -1105,7 +1106,7 @@ static void release_early_mem(void)
     }
     s14_reserve_now(0, "released");
     if (g_mbuf_state == 1) reset_mbuf_on_early_release();
-    if (g_mbuf_state == 1) g_mbuf_state = -1;
+    if (g_mbuf_state == 1) { g_mbuf_state = -1; g_mid1080 = 0; }
     pyr_cache_invalidate();
 }
 #ifdef VCFG_NP_STATE_DEFINED
@@ -1503,7 +1504,7 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
 #else
     if (g_mbuf_state == 1 && g_pre_mem == NULL) {
 #endif
-        g_mbuf_state = -1;
+        g_mbuf_state = -1; g_mid1080 = 0;
     }
     if (g_mbuf_state < 0) return 0;
     if (g_pre_work) {
@@ -2568,6 +2569,41 @@ static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w
     return (uint32_t)(p - p0);
 }
 
+// mid1080 (/data/bb_probe/mid1080; no file = on, "0" or "off" = off; read once in plugin_load): a classic title with
+// a large game buffer (even W x H, W >= 2560, H >= 1440: 3200x1800 CUSA13801, 3840x2160) whose native mids do not fit
+// in DirectMemory (NO MBUF) gets one 1920x1080 pitch 1920 mid in a VideoOut group of its own (mid1080_probe: flips
+// between the game's group and a 1920x1080 pitch 1920 group of ours, 3200x1800 HDR included; VideoOut refused a
+// 1600x900 group with 0x80290005). The real frames stay the game's buffers; only the warp's T#out is 1920x1080
+// (warp8 / warp8g sample the nearest native pixel floor(out * W / 1920), floor(out * H / 1080) with the fixed-point
+// scale of mid1080_scale at fg8_table.h +0x230). rcas8 and osd8 address a mid in native pixels: in this mode they
+// run on the real frame only.
+static int g_mid1080_on = 1;   // the flag
+static int g_mid1080 = 0;      // 1: this start's late group holds the 1920x1080 mid (set in safe_try_activate)
+static uint32_t g_mid1080_w, g_mid1080_h, g_mid1080_pitch;   // the mid's size (set with g_mid1080)
+static uint32_t g_mid1080_bw, g_mid1080_bh;   // the game buffer size the mid was set up for
+// a game buffer that takes the 1920x1080 mid: only large buffers need it (even sides, as the 3840x2160 exact 2x)
+static int mid1080_fit(uint32_t bw, uint32_t bh)
+{
+    return bw >= 2560u && bh >= 1440u && !(bw & 1u) && !(bh & 1u);
+}
+// the mid's pitch: on the 128 grid (VideoOut refuses a tiled pitch off it; see the RegisterBuffers hook's pitch fix)
+static uint32_t mid1080_pitch(uint32_t w) { return (w + 127u) & ~127u; }
+// bytes of one mid: rows on the 128 grid (as mid1080_probe), the pitch on the 256 grid on a Neo tiled surface
+static size_t mid1080_stride(uint32_t pitch, uint32_t h, int neo_tiled)
+{
+    size_t raw = (size_t)(neo_tiled ? ((pitch + 255u) & ~255u) : pitch) * (size_t)((h + 127u) & ~127u) * 4u;
+    return (raw + 0x7FFFFu) & ~(size_t)0x7FFFFu;
+}
+// generated frames can be written: the game still scans out the size the mid was set up for
+static int mid1080_res_ok(void) { return !g_mid1080 || (g_bw == g_mid1080_bw && g_bh == g_mid1080_bh); }
+// the warp's nearest-pixel scale: src = mulhi(4 * out, S) = floor(out * cur / out_n) for cur < 4 * out_n, out_n < 2^15
+// (S = ceil(cur * 2^30 / out_n); 3840 -> 1920: 2^31, exactly 2x; test_mid1080 checks every size and coord)
+static uint32_t mid1080_scale(uint32_t cur, uint32_t out_n)
+{
+    return (uint32_t)((((uint64_t)cur << 30) + out_n - 1u) / out_n);
+}
+// an rcas8 / osd8 target mask (bit 0 = the mid, bit 1 = the real frame) without the mid in mid1080
+static uint32_t mid1080_mask(uint32_t mask) { return g_mid1080 ? (mask & ~1u) : mask; }
 static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M1, uint64_t M2,
                                 uint32_t pitch, uint32_t tidx, uint32_t nbytes, uint32_t slot, uint32_t seq,
                                 const uint32_t *nop64, int32_t vo_handle, uint32_t mid1_idx, uint32_t mid2_idx,
@@ -2616,13 +2652,20 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     }
 
     fill_table8_wh(tb, P, C, M1, g_bw, g_bh, pitch, tidx, r, mid1_packed, base_flags, g_work, g_mon, stats);
+    if (g_mid1080) {   // T#out = the 1920x1080 mid, the warp's scale at +0x230 (tb[140..141])
+        make_t(tb + 16, M1, g_mid1080_w, g_mid1080_h, g_mid1080_pitch, tidx);
+        tb[140] = mid1080_scale(g_bw, g_mid1080_w);
+        tb[141] = mid1080_scale(g_bh, g_mid1080_h);
+    }
 
     uint32_t rcas_con_bits = 0, rcas_flags1 = 0, rcas_pre1 = 0, osd_xy = 0, osd_wh1 = 0;
     const int sharp_pre_warp = (g_cfg.preset == 2 && !post_mid_only() && !g_bench_offscreen);
     uint32_t mask1 = two_mids ? 1u /*mid1 only; mid2+cur done in pass 2*/ : 3u /*mid1 + cur*/;
     if (g_bench_offscreen) mask1 = 1u;  // never post-process the game's B/scanout surface during capture
+    mask1 = mid1080_mask(mask1);
     if (!g_mem_tight || g_cfg.upscale > 0)
-        calc_rcas_params(sharp_pre_warp ? 2u /*cur before warp*/ : ((post_mid_only() || g_bench_offscreen) ? 1u /*mid1 only*/ : mask1), &rcas_con_bits, &rcas_flags1);
+        calc_rcas_params(sharp_pre_warp ? 2u /*cur before warp*/ : ((post_mid_only() || g_bench_offscreen) ? mid1080_mask(1u) /*mid1 only*/ : mask1), &rcas_con_bits, &rcas_flags1);
+    if (!(rcas_flags1 & 3u)) rcas_flags1 = 0u;   // mid1080: no target left
     if (g_sh8_off[15] && !g_bench_offscreen) osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh1, mask1);
     if ((force_repeat || P == C || M1 == C) && ((osd_wh1 >> 24) & OSD_FLAG_DBG_MARK)) { osd_xy = 0u; osd_wh1 = 0u; }
     rcas_flags1 = rcas_static_flag(rcas_flags1);
@@ -2636,6 +2679,7 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     for (int i = 0; i < 11; i++) *(volatile uint64_t *)(slotb + 0x980 + i * 8) = 0;
 #define DISPATCH(x, y) do { *p++ = PKT3(0x15, 4, 1); *p++ = (x); *p++ = (y); *p++ = 1; *p++ = 1; } while (0)
     const FgDim D = fg_dim(g_bw, g_bh);   // 1080p: the literals that stood here (30 x 68, 240 x 135, ...), see fg_res.h
+    const uint32_t wwx = g_mid1080 ? (g_mid1080_w + 7u) / 8u : D.wx, wwy = g_mid1080 ? (g_mid1080_h + 7u) / 8u : D.wy;   // warp: the mid's 8x8 grid
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x0000002E;
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;
     *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)lbl2; *p++ = 0x40000000u | ((uint32_t)(lbl2 >> 32) & 0xFFFFu); *p++ = seq; *p++ = 0;
@@ -2689,7 +2733,7 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     }
     if (gv_warp_active()) { SET_PASS(g_sh8_off[12], WARP8G_RSRC1, WARP8G_RSRC2); }
     else { SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2); }
-    DISPATCH(D.wx, D.wy);
+    DISPATCH(wwx, wwy);
     PASS_BARRIER(); TS2(5);
 #define EMIT_PCOPY8() do { \
         uint32_t *tb3 = (uint32_t *)(slotb + OSD_SLOT_OFF);   /* old text-grid OSD area, unused since the bitmap overlay */ \
@@ -2744,7 +2788,7 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
             *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tbl; *p++ = (uint32_t)(tbl >> 32);
         }
     }
-    if (gv_viz_active()) {
+    if (gv_viz_active() && !g_mid1080) {   // the debug view draws into the mid in native pixels
         PASS_BARRIER();
         SET_PASS(g_sh8_off[13], GVZ8_RSRC1, GVZ8_RSRC2); DISPATCH(D.zx, D.zy);
     }
@@ -2759,12 +2803,18 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
         uint32_t *tb2 = (uint32_t *)(slotb + SLOT_TB2_OFF);
         uint64_t tbl2 = (uint64_t)(uintptr_t)tb2;
         memcpy(tb2, tb, 140 * sizeof(uint32_t));
-        make_t(tb2 + 16, M2, g_bw, g_bh, pitch, tidx); // T#out = M2
+        if (g_mid1080) {   // T#out = M2 (1920x1080) and the scale past the 140 copied dwords (+0x230, free in slotb)
+            make_t(tb2 + 16, M2, g_mid1080_w, g_mid1080_h, g_mid1080_pitch, tidx);
+            tb2[140] = tb[140];
+            tb2[141] = tb[141];
+        }
+        else make_t(tb2 + 16, M2, g_bw, g_bh, pitch, tidx); // T#out = M2
         tb2[29] = (mid2_idx & 0x7FFFu) | 0x8000u /*skip_st*/ | ((t2_q16 & 0xFFFFu) << 16);
         uint32_t rcas_con2 = 0, rcas_flags2 = 0;
-        uint32_t osd_wh2 = ((osd_wh1 >> 24) & OSD_FLAG_DBG_MARK) ? osd_wh1 : ((osd_wh1 & 0x00FFFFFFu) | (3u << 24));
+        uint32_t osd_wh2 = ((osd_wh1 >> 24) & OSD_FLAG_DBG_MARK) ? osd_wh1 : ((osd_wh1 & 0x00FFFFFFu) | (mid1080_mask(3u) << 24));
         if ((!g_mem_tight || g_cfg.upscale > 0) && !sharp_pre_warp)
-            calc_rcas_params(post_mid_only() ? 1u /*mid2 only*/ : 3u /*mid2 + cur*/, &rcas_con2, &rcas_flags2);
+            calc_rcas_params(mid1080_mask(post_mid_only() ? 1u /*mid2 only*/ : 3u /*mid2 + cur*/), &rcas_con2, &rcas_flags2);
+        if (!(rcas_flags2 & 3u)) rcas_flags2 = 0u;   // mid1080: no target left
         rcas_flags2 = rcas_static_flag(rcas_flags2);
         rcas_flags2 = rcas_precise_flag(rcas_flags2);
         fill_table8_ext(tb2, g_gpu, slotb, rcas_con2, rcas_flags2, osd_xy, osd_wh1 ? osd_wh2 : 0u);
@@ -2780,7 +2830,7 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
         PASS_BARRIER();
         if (gv_warp_active()) { SET_PASS(g_sh8_off[12], WARP8G_RSRC1, WARP8G_RSRC2); }
         else { SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2); }
-        DISPATCH(D.wx, D.wy);
+        DISPATCH(wwx, wwy);
         PASS_BARRIER();
         TS2(10);  // t2[9]..t2[10] = phase8 + warp8 of the 2nd mid, t2[10]..t2[7] = its rcas8 + osd8
         if (rcas_flags2) {
@@ -4156,7 +4206,7 @@ static int mbufs_ready(uint32_t handle)
 #else
     if (g_mbuf_state == 1 && !g_pre_mem) {
 #endif
-        g_mbuf_state = -1;
+        g_mbuf_state = -1; g_mid1080 = 0;
         g_pcopy_avail = (g_pbuf != NULL) ? 1 : 0;
         g_pcopy_on = 0;
         return 0;
@@ -4474,6 +4524,7 @@ static void oom_adapt_flip(uint32_t n)
 
 static void safe_refuse(const char *why)
 {
+    g_mid1080 = 0;   // mid1080: a refused start (NO WORK MEM, NO GPU MEM, NO INDICES, ...) holds no 1920x1080 mid group
     snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why);
     STAGE("safe mode frame %u: refused (%s) -> the game stays native", g_flips, why);
     lg("safe mode: refused at frame %u (%s)\n", g_flips, why);
@@ -4597,6 +4648,7 @@ static size_t scan_surface_stride(void) { return surface_stride_ex(!scan_lin_wan
 static void scan_lin_attr(VoAttr *a)
 {
     if (g_scan_lin && a) a->tilingMode = 1u;
+    if (g_mid1080 && a) { a->width = g_mid1080_w; a->height = g_mid1080_h; a->pitchInPixel = g_mid1080_pitch; }   // mid1080
 }
 #define CV_LITE_FLEX_MARGIN 0x800000u   // FlexibleMemory left to the game after the weights + code block
 // scan_tail (/data/bb_probe/scan_tail, any content; absent = off; read once in plugin_load, scan_tail_note; H1 a): the
@@ -5502,6 +5554,7 @@ static int safe_one_group(uint32_t handle, void *const *ext, int nm, int base, i
     if (!g_og2) return 0;
     if (g_cv_720) return 0;   // canvas_720: the 1280x720 surface is a group of its own
     if (g_scan_lin) return 0;   // scan_lin: the linear scanout is a group of its own (one group = one attribute set)
+    if (g_mid1080) return 0;   // mid1080: the 1080p mids are a group of their own
     int32_t h = (int32_t)handle;
     int n = g_ngame + nm;
     const char *why = NULL;
@@ -5667,7 +5720,7 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
     lg("onegroup: the game registered 0..%d again, ours (were at %d) registered alone at %d = 0x%08x\n", game_hi - 1, old, base,
        (unsigned)r1);
     if (r1 < 0) {
-        g_mbuf_state = -1;
+        g_mbuf_state = -1; g_mid1080 = 0;
         g_ext_attr_slot = -1;
         g_scan_lin_lo = 0; g_scan_lin_hi = 0;   // ours are no longer registered: no linear range
         if (g_nbuf > game_hi) g_nbuf = game_hi;
@@ -6044,6 +6097,7 @@ static void pro_gate_refuse(void)
 static void safe_try_activate(uint32_t handle)
 {
     g_safe_done = 1;
+    g_mid1080 = 0;
     if (!g_auto_np_tried) g_auto_10bit_used = 0;
     g_ladder_wrote_memo = 0;
     g_cv_fail_tag[0] = 0;
@@ -6313,6 +6367,21 @@ static void safe_try_activate(uint32_t handle)
         }
         if (m) nm = n;
     }
+    // mid1080: the native mids did not fit; a classic start with a large buffer tries one 1920x1080 mid (same
+    // DirectMemory rules)
+    if (!m && g_mid1080_on && !g_canvas_mode && g_inject_on == 8 && mid1080_fit(g_bw, g_bh) && !g_scan_lin && !g_cv_720) {
+        uint32_t hw = 1920u, hh = 1080u, hp = mid1080_pitch(hw);   // the size and pitch mid1080_probe showed VideoOut takes
+        size_t one8 = mid1080_stride(hp, hh, neo_tiled_scan_bytes() != 0);
+        size_t need = (one8 + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+        size_t free2m = dm_avail(0x200000);
+        if (free2m >= need + scan_margin()) m = (uint8_t *)alloc_mbufs(need);
+        STAGE("MID1080: native %ux%u mids do not fit (surface=0x%zx largest free 2M=0x%zx): one %ux%u mid pitch %u 0x%zx %s",
+              g_bw, g_bh, one, free2m, hw, hh, hp, one8, m ? "allocated" : "does not fit either");
+        if (m) {
+            nm = 1; one = one8; g_mid1080 = 1; g_mid1080_w = hw; g_mid1080_h = hh; g_mid1080_pitch = hp;
+            g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;
+        }
+    }
     if (!m) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
@@ -6462,6 +6531,7 @@ static void safe_try_activate(uint32_t handle)
     VoAttr game_attr = g_attr;
     if (g_cv_720) { g_attr.width = 1280u; g_attr.height = 720u; g_attr.pitchInPixel = 1280u; g_attr.tilingMode = 1u; }
     if (g_scan_lin) g_attr.tilingMode = 1u;   // scan_lin: the game's size and pitch, linear (safe_one_group returns 0)
+    scan_lin_attr(&g_attr);   // mid1080: 1920x1080 pitch 1920, the game's format and tiling
 #ifdef VCFG_NETPOOL
     int og = g_np_mem ? 0 : safe_one_group(handle, ext, nm, base, &r1);   // poolbig: the pool scanout never joins the game's group
 #else
@@ -6502,6 +6572,10 @@ static void safe_try_activate(uint32_t handle)
         lg("SCANOUT: VideoOut refused the linear group (0x%08x); /data/bb_probe/scan_tiled turns it off\n", (unsigned)r1);
         g_scan_lin = 0;
     }
+    if (r1 < 0 && g_mid1080) {
+        STAGE("MID1080: VideoOut refused the %ux%u group (0x%08x)", g_mid1080_w, g_mid1080_h, (unsigned)r1);
+        g_mid1080 = 0;
+    }
     if (r1 < 0) { g_attr = game_attr; canvas_lite_drop(); safe_refuse("REGISTER FAILED"); return; }
     if (g_scan_lin) {   // from here every T# into our buffers is linear (fg8_table.h make_t_ex)
         g_scan_lin_lo = (uint64_t)(uintptr_t)m;
@@ -6521,7 +6595,7 @@ static void safe_try_activate(uint32_t handle)
     g_nmid = g_pcopy_avail ? g_pcopy_k : (nm < 3 ? nm : 3);
     g_mbuf_state = 1;
     // the 2-buffer history g_pbuf is not in the linear range: written tiled (fill_pcopy8_table), it keeps the Neo floor
-    on_register_buffers_2buf(g_ngame, g_scan_lin ? safe_surface_stride() : one);
+    on_register_buffers_2buf(g_ngame, (g_scan_lin || g_mid1080) ? safe_surface_stride() : one);   // history: native
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), (int32_t)handle, 0);
     g_safe_active = 1;
     if (g_canvas_mode && g_ss_memo_boot)
@@ -9902,7 +9976,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int cv_built = 0;
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(g_flips);
                 int can_fg8 = (!hib_skip && g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
-                               fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready(handle));
+                               fg_res_supported(g_bw, g_bh) && mid1080_res_ok() && g_prev_idx < game_idx_end() && mbufs_ready(handle));
                 int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
 
@@ -10102,7 +10176,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
-                        prodiag_wd_note_submit(g_buf[mi1], slot, g_flips, (size_t)px * 4u);
+                        prodiag_wd_note_submit(g_buf[mi1], slot, g_flips, g_mid1080 ? g_ext_one : (size_t)px * 4u);
                     flip_idx = mi1;
                     second_flip = 1;
                 } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
@@ -10678,7 +10752,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
 
             if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(vf);
             int can_fg8 = (!hib_skip && g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
-                           fg_res_supported(g_bw, g_bh) && g_prev_idx < game_idx_end() && mbufs_ready((uint32_t)handle));
+                           fg_res_supported(g_bw, g_bh) && mid1080_res_ok() && g_prev_idx < game_idx_end() && mbufs_ready((uint32_t)handle));
             int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
@@ -10771,7 +10845,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                                     tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
-                    prodiag_wd_note_submit(g_buf[mi1], slot, vf, (size_t)px * 4u);
+                    prodiag_wd_note_submit(g_buf[mi1], slot, vf, g_mid1080 ? g_ext_one : (size_t)px * 4u);
                 flip_idx = mi1;
                 second_flip = 1;
             } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
@@ -11028,7 +11102,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
     if (addresses && bufferNum > 0 && !is_aux_plane) {
         if (startIndex >= 14) {
             if (g_mbuf_state == 1 && startIndex + bufferNum > g_mbase) {
-                g_mbuf_state = -1; g_mbase = 16; g_nmid = 0; g_pcopy_avail = 0; g_pcopy_on = 0;
+                g_mbuf_state = -1; g_mid1080 = 0; g_mbase = 16; g_nmid = 0; g_pcopy_avail = 0; g_pcopy_on = 0;
                 snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: DUAL PLUGIN CONFLICT");
             }
         } else {
@@ -11091,7 +11165,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                 return r0;
             }
         }
-        g_mbuf_state = -1;
+        g_mbuf_state = -1; g_mid1080 = 0;
         g_scan_lin_lo = 0; g_scan_lin_hi = 0;   // ours are no longer registered: no linear range
         return r0;
     }
@@ -11110,7 +11184,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         int m_raw = read_mode_raw();
         int want4 = (m_raw == 4 || m_raw == 6 || m_raw == 7 || m_raw == 8);
         if (want4) {
-            g_mbuf_state = -1;
+            g_mbuf_state = -1; g_mid1080 = 0;
             size_t one = 0;
             // Find minimum positive stride between any pair of game buffers (handles reverse-order allocations)
             for (int i = 0; i + 1 < bufferNum; i++) {
@@ -11284,6 +11358,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                 g_ext_nm = nm <= 8 ? nm : 8;
                 for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[g_ngame + i];
                 g_ext_attr = *attr;
+                g_mid1080 = 0;   // RegisterBuffers-time mids: the game's size
                 g_pcopy_avail = (want_pcopy && nm >= 4);
                 g_pcopy_k = nm >= 6 ? 3 : (nm >= 4 ? 2 : 1);
                 if (g_pcopy_avail) g_nmid = g_pcopy_k;
@@ -11418,8 +11493,9 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             sceVideoOutUnregisterBuffers(handle, g_ext_attr_slot);
             g_ext_attr_slot = -1;
         }
+        if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }   // mid1080: the new format, 1920x1080 kept
         int32_t r_ext = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
-                                      handle, g_mbase, g_ext_va, g_ext_nm, attr);
+                                      handle, g_mbase, g_ext_va, g_ext_nm, g_mid1080 ? &g_ext_attr : attr);
         if (r_ext >= 0) g_ext_attr_slot = r_ext;
         if (g_fmt_supported && fg_res_supported(g_bw, g_bh) &&
             strncmp(g_inert_reason, "INERT: HDR/FMT", 14) == 0) {
@@ -13313,6 +13389,15 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (g_valve_flex_on)
             STAGE("valve_flex: ON (" LOG_DIR "/valve_flex): after the memory valve the work block may come from "
                   "FlexibleMemory without the 8 MB headroom");
+        // mid1080 (safe_try_activate): one 1920x1080 mid when a large-buffer title's native mids do not fit. Default on in
+        // every build; "0" / "off" in the file = off (NO MBUF as before)
+        {
+            char mt[8];
+            int mhas = flag_fd_text(sceKernelOpen(LOG_DIR "/mid1080", 0, 0), mt, sizeof(mt));
+            g_mid1080_on = beta_flag_eff(mhas ? mt : NULL, 1, 1);
+            STAGE("mid1080: %s", g_mid1080_on ? (mhas ? "ON (" LOG_DIR "/mid1080)" : "ON (default)")
+                                              : "OFF (" LOG_DIR "/mid1080)");
+        }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
             // C236T2 (c236tier.h): the 2.36 tier inside the canvas is ON by default on a base PS4 (frames without trusted

@@ -215,6 +215,7 @@ static int g_sim_neo = 0;
 static fg_config_t g_cfg = { 1, 0, 0, 0, 0, 0, 0, 0 };
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;   // main.c declares these before cfg_apply_live, outside the extracted range
 static void scan_lin_attr(VoAttr *a) { (void)a; }   // main.c: the linear Neo late group (off in this harness)
+static int g_mid1080 = 0;   // main.c: the 1920x1080 mid (cleared with g_mbuf_state = -1; off in this harness)
 static int g_dm_hooks = 1;
 static volatile int g_own_alloc = 0;
 static uint32_t g_dbg_allocs = 0;
