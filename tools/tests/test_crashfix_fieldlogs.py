@@ -45,6 +45,17 @@ class TestCrashfixFieldlogs(unittest.TestCase):
         self.assertGreaterEqual(luma_min, 16 * 32400)  # >= 16/255 mean over 240x135
         self.assertGreaterEqual(consec, 30)
 
+    def test_inert_reason_names_real_cause_before_no_mbuf(self) -> None:
+        main = rd("classic", "source", "main.c")
+        i = main.index('"INERT: HDR/FMT 0x%x"')
+        blk = main[i:i + 1800]
+        a = blk.index('"60FPS NATIVE (FG OFF)"')
+        b = blk.index('"FG OFF (CONFIG)"')
+        c = blk.index('"INERT: NO MBUF (%d)"')
+        self.assertLess(a, c)   # framegen=0 / det60 with mbufs never tried must not read as NO MBUF
+        self.assertLess(b, c)
+        self.assertIn("g_mbuf_state == 0", blk[:c])
+
     def test_build_embeds_git_sha(self) -> None:
         self.assertIn("-DVCFG_GIT_SHA=$GITSHA", rd("classic", "build.sh"))
 

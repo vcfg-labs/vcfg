@@ -9310,6 +9310,8 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_safe && !g_safe_active) g_inject_on = 0;   // unverified title that was refused: observe only
     if (!g_fmt_supported) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: HDR/FMT 0x%x", g_attr.format);
     else if (!fg_res_supported(g_bw, g_bh)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: RES %ux%u", g_bw, g_bh);
+    else if (g_detected_60fps && g_fg_off && g_inject_on != 8 && g_mbuf_state == 0) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");   // never tried: the real cause, not NO MBUF
+    else if (!g_cfg.framegen && g_fg_off && g_inject_on != 8 && g_mbuf_state == 0) snprintf(g_inert_reason, sizeof(g_inert_reason), "FG OFF (CONFIG)");   // framegen=0 in the config: mbufs were never tried
     else if (!mbufs_ready(handle)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO MBUF (%d)", g_nbuf);
     else if (g_detected_60fps && g_fg_off) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
     else g_inert_reason[0] = 0;
