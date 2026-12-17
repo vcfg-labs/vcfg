@@ -502,11 +502,13 @@ def check_fix1_behaviour() -> int:
 
 # ---------------------------------------------------------------- 2. launcher
 def check_fix2() -> None:
-    rows = dict(re.findall(r'\{ "(CUSA\d{5})", "[^"]+", ENGINE_\w+, (\d) \}', between(LAUNCHER_C, "k_sup[] = {", "};")))
+    rows = dict(re.findall(r'\{ "(CUSA\d{5})", "[^"]+", ENGINE_\w+, (\w+) \}', between(LAUNCHER_C, "k_sup[] = {", "};")))
     for t in ("CUSA10237", "CUSA19035"):
-        assert rows.get(t) == "1", f"{t} must be in k_sup with testing = 1 (no plugin line, FG off)"
+        assert rows.get(t) == "TESTING_UNSTABLE", f"{t} must be in k_sup with TESTING_UNSTABLE (no plugin line, FG off)"
     bm = between(LAUNCHER_C, "static void build_map(const App *a)", "/* ini state core */")
-    assert bm.count("testing ||") >= 2 and "!g->testing" in bm, "testing titles get no plugin line"
+    assert "(testing_blocks(k_sup[t].testing) ||" in bm, "k_sup gate: testing titles get no plugin line"
+    assert "(testing_blocks(sup->testing) ||" in bm, "alias gate: testing titles get no plugin line"
+    assert "!testing_blocks(g->testing)" in bm, "listed-game gate: testing titles get no plugin line"
     for doc in ("README.md", "README_RU.md", "docs/COMPATIBILITY.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
         assert "CUSA10237" in text and "CUSA19035" in text, f"{doc} must list CUSA10237 and CUSA19035 as unsupported"

@@ -96,7 +96,7 @@ def check_report(t):
     assert 'bfile(&r, "plugin log, last game start"' in fn(src, "static void do_report(App *a)")
     i = src.index('bprintf(&b, "VCFG AUTO CRASH REPORT')
     crash = src[i:src.index("net_send_report(", i)]
-    assert crash.count("bfile(&b, ") == 7, "crash upload reads its logs through the filter"
+    assert crash.count("bfile(&b, ") == 8, "crash upload reads its logs through the filter"
 
 
 TITLED = "injection mode 1 (classic, title %s, flips 0)\n"

@@ -53,6 +53,26 @@ typedef struct {
     int n_tail;
 } DevCfg;
 
+// Game.testing / Supported.testing: why a title gets no plugin line. 0 = supported.
+enum { TESTING_NONE = 0, TESTING_UNSTABLE = 1, TESTING_NO_MEMORY = 2 };
+
+// VCFG_DM_DIAG (compile-time, off by default, build_all.sh --dm-diag): the TESTING_NO_MEMORY titles get the normal classic
+// plugin line and the memprobe flag file, only to record how much DirectMemory the game leaves unmapped. This is the one
+// place that knows the switch; the rest of the launcher asks these helpers.
+#ifdef VCFG_DM_DIAG
+#define DM_DIAG 1
+#else
+#define DM_DIAG 0
+#endif
+static inline int testing_blocks(int t) { return t && !(DM_DIAG && t == TESTING_NO_MEMORY); }   // no plugin line, FG forced off
+static inline int fg_locked(int t) { return DM_DIAG && t == TESTING_NO_MEMORY; }                // FG stays on: the plugin must be mapped
+enum { NM_CARD, NM_SUB, NM_GUIDE };
+static inline const char *no_memory_text(int which)
+{
+    if (DM_DIAG) return which == NM_CARD ? "MEMORY TEST" : which == NM_SUB ? "RECORDS MEMORY ONLY" : "THIS TEST BUILD ONLY RECORDS MEMORY. THE GAME LEAVES NO ROOM FOR GENERATED FRAMES.";
+    return which == NM_CARD ? "NO FREE MEMORY" : which == NM_SUB ? "NATIVE, PLUGIN NOT LOADED" : "THIS GAME LEAVES NO MEMORY FOR GENERATED FRAMES.";
+}
+
 typedef struct {
     char id[12], title[64], version[16];   // version: APP_VER of the installed game (with its update)
     int engine, def_buf, installed, testing, experimental;   // experimental: not verified, plugin only when switched on

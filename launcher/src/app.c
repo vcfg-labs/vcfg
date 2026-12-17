@@ -262,8 +262,8 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     Theme th = theme_of(a);
     Fonts *f = a->f;
     uint32_t accent = k_card[idx % 3];
-    int fg_on = !a->turned_off && g->installed && g->s.fg;
-    int active_fg = !a->turned_off && g->installed && !g->testing && (!g->experimental || g->s.fg);
+    int fg_on = !a->turned_off && g->installed && !g->testing && g->s.fg;   // a testing title shows no generated frames, whatever framegen says
+    int active_fg = !a->turned_off && g->installed && !testing_blocks(g->testing) && (!g->experimental || g->s.fg);
     uint32_t bg, fg_ink, sub_ink, bar_col, num_col;
     if (a->dark_theme) {
         bg = active_fg ? (sel ? 0xFF1F2430u : th.panel) : th.card_off;
@@ -273,9 +273,9 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
         num_col = fg_on ? accent : RED;
         if (sel) { fill_round(c, x, y, w, h, 22, active_fg ? accent : YEL); fill_round(c, x + 7, y + 7, w - 14, h - 14, 16, bg); }
         else fill_round(c, x, y, w, h, 22, bg);
-        if (!sel && (a->turned_off || g->testing || !g->installed || g->experimental)) dashed_rect(c, x, y, w, h, 4, 14, th.div);
+        if (!sel && (a->turned_off || testing_blocks(g->testing) || !g->installed || g->experimental)) dashed_rect(c, x, y, w, h, 4, 14, th.div);
     } else {
-        bg = (a->turned_off || g->testing) ? CREAM : accent;
+        bg = (a->turned_off || testing_blocks(g->testing)) ? CREAM : accent;
         if (!g->installed || (g->experimental && !g->s.fg)) bg = CREAM;
         fg_ink = INK;
         sub_ink = INK;
@@ -283,7 +283,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
         num_col = fg_on ? INK : RED;
         if (sel) { fill_round(c, x, y, w, h, 22, INK); fill_round(c, x + 8, y + 8, w - 16, h - 16, 15, bg); }
         else fill_round(c, x, y, w, h, 22, bg);
-        if (!sel && (a->turned_off || g->testing || !g->installed || g->experimental)) dashed_rect(c, x, y, w, h, 4, 14, INK);
+        if (!sel && (a->turned_off || testing_blocks(g->testing) || !g->installed || g->experimental)) dashed_rect(c, x, y, w, h, 4, 14, INK);
     }
     int p = 22, isz = w - 2 * p;
     if (g->icon) blit_scaled(c, g->icon, g->iw, g->ih, x + p, y + p, isz, isz, 11);
@@ -314,6 +314,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     char lab[48] = "";
     if (!g->installed) cat(lab, "NOT INSTALLED");
     else if (a->turned_off) cat(lab, "VCFG TURNED OFF");
+    else if (g->testing == TESTING_NO_MEMORY) cat(lab, no_memory_text(NM_CARD));   // the game takes the whole DirectMemory pool
     else if (g->testing) cat(lab, "UNSTABLE, OFF");
     else if (!g->s.fg) cat(lab, "FG OFF/NO PLUGIN");   // FG off unmaps the title in plugins.ini (main.c build_map)
     else if (g->experimental) cat(lab, "EXPERIMENTAL");
@@ -483,11 +484,13 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     ids[n - 1] = 7;
     int sel_i = n - 1;   // a->row is a row number (0..7): highlight where it is drawn
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
-    int noplug = g && g->installed && (g->testing || !s->fg);   // the card's rule: plugins.ini maps no plugin for it
-    const char *sub = noplug ? "NATIVE, PLUGIN NOT LOADED" : s->fg ? "FROM 30" : "NATIVE";
-    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (s->fg && !noplug) ? "60" : "30", sub, r, n, sel_i);
+    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg);   // the card's rule: plugins.ini maps no plugin for it
+    int nm = g && g->installed && g->testing == TESTING_NO_MEMORY;
+    const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : s->fg ? "FROM 30" : "NATIVE";
+    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (s->fg && !noplug && !nm) ? "60" : "30", sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space
-    if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 4, settings_row_guide(a->row, g != 0), th.dim, 0);
+    const char *guide = nm ? no_memory_text(NM_GUIDE) : settings_row_guide(a->row, g != 0);
+    if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 4, guide, th.dim, 0);
 }
 
 // ---- install tab ----
@@ -1195,7 +1198,7 @@ int app_input(App *a, uint32_t b)
     if (a->tab == TAB_GAMES && !a->detail) {
         if (b & PAD_LEFT && a->sel > 0) a->sel--;
         if (b & PAD_RIGHT && a->sel + 1 < a->ngames) a->sel++;
-        if (b & PAD_CROSS && a->ngames && a->games[a->sel].installed) { a->games[a->sel].s.fg = !a->games[a->sel].s.fg; a->dirty = 1; }
+        if (b & PAD_CROSS && a->ngames && a->games[a->sel].installed && !fg_locked(a->games[a->sel].testing)) { a->games[a->sel].s.fg = !a->games[a->sel].s.fg; a->dirty = 1; }
         if (b & PAD_TRIANGLE && a->ngames) { a->detail = 1; a->row = 0; }
         if (b & PAD_L2) { a->tab = TAB_BETA; return ACT_BETA_SEND; }
         if (b & PAD_SQUARE) return a->ngames ? ACT_LAUNCH : ACT_SAVE_EXIT;
@@ -1292,7 +1295,7 @@ int app_input(App *a, uint32_t b)
             if (!g->dev.manual_mode) return ACT_RESET_DEV;
         }
         else if (a->tab == TAB_DEFAULTS && a->row == 7) a->dark_theme = !a->dark_theme;
-        else change(s, a->row, dir);
+        else if (!(a->row == 0 && a->tab == TAB_GAMES && fg_locked(a->games[a->sel].testing))) change(s, a->row, dir);
         a->dirty = 1;
     }
     if (a->tab == TAB_GAMES && (b & PAD_TRIANGLE)) {
