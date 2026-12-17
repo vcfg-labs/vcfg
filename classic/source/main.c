@@ -1580,6 +1580,107 @@ static int on_sub(void)
     return (g_work != NULL) ? 1 : 0;
 }
 
+// Attribute slot VideoOut returned for our own late group (safe mode RegisterBuffers); -1 while ours share the game's
+// group or nothing of ours is registered. Defined here for the crisis release below.
+static int g_ext_attr_slot = -1;
+
+// Last-resort runtime memory valve (PR #38, CUSA01967 boot ENOMEM storm at flip ~265): the step-2 work hibernation
+// frees only the work block, and a title whose parallel streamers re-consume freed pages through unhooked paths stays
+// at ENOMEM. While the registered mid reserve (g_pre_mem, g_mbuf_state == 1) is held, steps 2/3/5/6 are gated off, so
+// the game's loader dies. This gives the whole reserve back for the rest of the session (oom_adapt decides the next
+// start):
+// 1) gate FG submission and drain in-flight GPU command buffers (valve_hibernate_and_drain_gpu);
+// 2) wait for scanout retirement before unregistering: read_flip_status is the un-virtualized status, and the reserve
+//    is retired once flipPendingNum == 0 and currentBuffer is outside g_mbase..g_nbuf (bounded ~2 flip periods; the
+//    game's submit thread may be stalled on the same ENOMEM, so flip progress alone proves nothing);
+// 3) unregister our own VideoOut slot (only a reserve in its own group qualifies), retrying 0x80290009 / 0x80290010 (pending flips, busy group) inside the call;
+//    a refused unregister keeps the reserve owned and registered for a retry on a later storm allocation;
+// 4) release through release_early_mem (same bookkeeping as every other valve release).
+// Canvas and netpool/flex reserves are not handled here (their pools own other state). Transient refusals do not end
+// the crisis; after VCFG_CRISIS_MAX_ATTEMPTS refused attempts the reserve stays and no further attempts run. On
+// release the hibernation gate is cleared: with g_work == NULL and g_mbuf_state < 0 try_recover can never lift it,
+// and the gate would keep the submit hooks short-circuited, hiding the native post8 path (menu / OSD / RCAS) for the
+// session. FG stays off through g_work == NULL. Returns 1 when the reserve was released (the caller retries).
+static volatile int g_crisis_release_busy = 0;     // one storm allocation at a time
+static volatile int g_crisis_release_done = 0;     // finalized: released, or every attempt refused
+static volatile int g_crisis_release_attempts = 0;
+#define VCFG_CRISIS_MAX_ATTEMPTS 3
+
+static int crisis_release_mid_reserve(void)
+{
+    if (__atomic_load_n(&g_crisis_release_done, __ATOMIC_ACQUIRE)) return 0;
+    if (g_mbuf_state != 1 || !g_pre_mem || g_pre_mem_phys <= 0 || g_canvas_mode) return 0;
+    // Only buffers in our own VideoOut group: their registration can be removed before the memory goes. Mids in the
+    // game's group stay registered whatever we do, so freeing them is the scanout use-after-free the valve refuses
+    // everywhere else (test_lowmem_valve 14b).
+    if (g_handle < 0 || g_ext_attr_slot < 0) return 0;
+    if (g_flips == 0 && g_gpu_state == 0) return 0;   // boot phase: the boot valve steps own this, never the crisis
+    if (__atomic_load_n(&g_crisis_release_attempts, __ATOMIC_ACQUIRE) >= VCFG_CRISIS_MAX_ATTEMPTS) {
+        if (__atomic_exchange_n(&g_crisis_release_done, 1, __ATOMIC_ACQ_REL) == 0)
+            STAGE("memory valve (crisis): all %d attempts refused (transient unregister errors) -> the mid reserve "
+                  "stays held and registered, hibernation stays on its normal recovery path", VCFG_CRISIS_MAX_ATTEMPTS);
+        return 0;
+    }
+    if (__atomic_test_and_set(&g_crisis_release_busy, __ATOMIC_ACQ_REL)) {
+        STAGE("memory valve (crisis): attempt %d in flight (busy) -> skipping this storm allocation", g_crisis_release_attempts);
+        return 0;
+    }
+    int attempt = __atomic_add_fetch(&g_crisis_release_attempts, 1, __ATOMIC_ACQ_REL);
+    STAGE("memory valve (crisis): entry attempt %d/%d flips=%u fg_on=%d mbuf_state=%d pre_mem=0x%lx(0x%zx) handle=%d slot=%d",
+          attempt, VCFG_CRISIS_MAX_ATTEMPTS, g_flips, g_st_fg_on, g_mbuf_state, g_pre_mem_phys, g_pre_size, g_handle,
+          g_ext_attr_slot);
+    lg("memory valve (crisis): entry attempt %d flips=%u fg_on=%d\n", attempt, g_flips, g_st_fg_on);
+    valve_hibernate_and_drain_gpu();
+    STAGE("memory valve (crisis): FG gated + GPU drained (waits=%u)", g_gpu_drain_waits);
+    int retired = 0;
+    int fs_buf = -2, fs_pending = -2;
+    for (int i = 0; i < 134 && !retired; i++) {   // up to ~67 ms: ~2 flip periods at 30 fps
+        VoFlipStatus fs;
+        if (read_flip_status(g_handle, &fs) == 0) {
+            fs_buf = fs.currentBuffer;
+            fs_pending = fs.flipPendingNum;
+            if (fs.flipPendingNum == 0 && !(g_mbase > 0 && fs.currentBuffer >= g_mbase && fs.currentBuffer < g_nbuf))
+                retired = 1;
+        }
+        if (!retired) sceKernelUsleep(500);
+    }
+    STAGE("memory valve (crisis): scanout retired=%d (last status buf=%d pending=%d, g_mbase=%d)", retired, fs_buf,
+          fs_pending, g_mbase);
+    lg("memory valve (crisis): scanout retired=%d buf=%d pending=%d\n", retired, fs_buf, fs_pending);
+    int32_t ur = -1;
+    for (int i = 0; i < 4; i++) {
+        ur = sceVideoOutUnregisterBuffers(g_handle, g_ext_attr_slot);
+        if (ur == 0 || ((uint32_t)ur != 0x80290009u && (uint32_t)ur != 0x80290010u)) break;
+        sceKernelUsleep(2000);
+    }
+    STAGE("memory valve (crisis): unregister(slot %d) = 0x%08x", g_ext_attr_slot, (unsigned)ur);
+    lg("memory valve (crisis): unregister(slot %d) = 0x%08x\n", g_ext_attr_slot, (unsigned)ur);
+    if (ur != 0) {
+        STAGE("memory valve (crisis): unregister refused (retired=%d, attempt %d/%d) -> the mid reserve stays held "
+              "for a retry on the next storm allocation", retired, attempt, VCFG_CRISIS_MAX_ATTEMPTS);
+        __atomic_store_n(&g_crisis_release_busy, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    g_ext_attr_slot = -1;
+    long p = g_pre_mem_phys;
+    size_t sz = g_pre_size;
+    for (int i = 0; g_mbase + i < 16 && g_mbase + i < g_nbuf; i++)
+        if (g_mbase + i >= g_ngame) g_buf[g_mbase + i] = 0;
+    g_own_alloc++;
+    release_early_mem();   // frees g_pre_mem (+ pbuf), resets the mid state, g_mbuf_state = -1, s14, pyr cache
+    g_own_alloc--;
+    g_mbuf_state = -1;
+    __atomic_store_n(&g_crisis_release_busy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_crisis_release_done, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
+    STAGE("memory valve (crisis): released the registered mid reserve phys=0x%lx len=0x%zx at flip %u (retired=%d, "
+          "attempt %d) -> the title keeps its memory, FG stays native, menu/OSD/RCAS (post8) stays available",
+          p, sz, g_flips, retired, attempt);
+    lg("memory valve (crisis): released the registered mid reserve phys=0x%lx len=0x%zx (FG native for this session)\n",
+       p, sz);
+    return 1;
+}
+
 static void gpu_init(void)
 {
     STAGE("gpu_init enter pre_gpu=%p pre_work=%p", g_pre_gpu, g_pre_work);
@@ -5342,7 +5443,6 @@ static void thumb_note(uint32_t idx, const char *src)
 static void *g_ext_va[8];
 static int g_ext_nm = 0;
 static size_t g_ext_one = 0;   // bytes of each of our scanout buffers (safe_try_activate's one)
-static int g_ext_attr_slot = -1;
 static VoAttr g_ext_attr;
 
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
@@ -6833,6 +6933,15 @@ static void cc_window_log(uint64_t dt_us)
             (double)spin * k, pn ? (double)psum / pn : 0.0, pmax, pn, cc_per_s(shq, dt_us),
             trf - last_tr_flushes, cc_per_s(trb - last_tr_bytes, dt_us), cc_per_s(lines, dt_us), cc_per_s(kb, dt_us),
             g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, (unsigned)g_cc_clk_rc, g_cpu_ema_us / 1000.0);
+        // DirectMemory headroom trend, ~10 s cadence (queries only, never an allocation): shows on hardware whether the
+        // mid reserve + g_work + a streaming margin ever free up again after a crisis release (PR #38, CUSA01967).
+        static unsigned dm_log_div;
+        if (++dm_log_div >= 5) {
+            dm_log_div = 0;
+            lgd("DM_AVAIL dm2m=0x%zx dm4k=0x%zx crisis_done=%d fg_path=%d work=%d mbuf_state=%d\n",
+                dm_avail(0x200000u), dm_avail(0x10000u), __atomic_load_n(&g_crisis_release_done, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&g_st_fg_path, __ATOMIC_RELAXED), g_work != NULL, g_mbuf_state);
+        }
     }
     primed = 1;
     last_mon = mon; last_io = io; last_pad = pad; last_proc = proc; last_prof = prof; last_tr_flushes = trf; last_tr_bytes = trb;
@@ -7060,6 +7169,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->hud_protect = c->hud_protect; s->game_vectors = c->game_vectors; s->fps_lock = c->fps_lock; s->below30 = c->below30;
     s->shallow_queue = c->shallow_queue; s->post_mid = g_cfg.post_mid; s->present_copy = g_cfg.present_copy;
     s->started = g_flips >= INJECT_AFTER_FLIPS || g_vo_submit_flips >= INJECT_AFTER_FLIPS;
+    s->crisis_native = __atomic_load_n(&g_crisis_release_done, __ATOMIC_ACQUIRE) && g_mbuf_state < 0 && g_work == NULL;
     s->fg_path = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) ? __atomic_load_n(&g_st_fg_path, __ATOMIC_RELAXED) : 0;
     char why[sizeof(g_inert_reason)];
     memcpy(why, g_inert_reason, sizeof(why)); why[sizeof(why) - 1] = 0;

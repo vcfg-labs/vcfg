@@ -629,6 +629,36 @@ static int32_t sceKernelMunmap(void *addr, size_t len)
 
 static int32_t raw_sceVideoOutOpen(int32_t u, int32_t bus, int32_t idx, const void *p) { (void)u; (void)bus; (void)idx; (void)p; return 1; }
 static int32_t raw_sceVideoOutClose(int32_t h) { (void)h; return 0; }
+static int32_t g_handle = -1;   /* the game's VideoOut handle, as g_handle in main.c (the sim never opens a real one) */
+static volatile int g_st_fg_on = 0;   /* as g_st_fg_on in main.c (crisis entry breadcrumb) */
+typedef struct {
+    uint64_t count, processTime, tsc;
+    int64_t flipArg;
+    uint64_t submitTsc, reserved0;
+    int32_t gcQueueNum, flipPendingNum, currentBuffer;
+    uint32_t reserved1;
+} VoFlipStatus;
+static uint32_t g_sim_unregister_fail_left = 0;   /* transient 0x80290009 refusals before the unregister succeeds */
+static int32_t g_sim_unregister_last = 0;
+static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t slot)
+{
+    (void)h;
+    (void)slot;
+    if (g_sim_unregister_fail_left > 0) {
+        g_sim_unregister_fail_left--;
+        g_sim_unregister_last = (int32_t)0x80290009u;
+        return g_sim_unregister_last;
+    }
+    g_sim_unregister_last = 0;
+    return 0;
+}
+static int32_t read_flip_status(int32_t h, VoFlipStatus *st)   /* raw status: clean game buffer, nothing pending */
+{
+    (void)h;
+    memset(st, 0, sizeof(*st));
+    st->count = 100;   /* currentBuffer 0: outside g_mbase..g_nbuf, scanout is on the game's own buffer */
+    return 0;
+}
 
 #define HOOK_CONTINUE(sym, fn_t, ...) raw_##sym(__VA_ARGS__)
 
@@ -701,6 +731,11 @@ static void reset_shave_state(void)
     g_af_main_t0_len = 0;
     g_af_t3_arenas = 0;
     g_af_preshave_len = 0;
+    g_crisis_release_busy = 0;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_sim_unregister_fail_left = 0;
+    g_sim_unregister_last = 0;
 }
 
 static void apply_title_defaults_sim(const char *tid)

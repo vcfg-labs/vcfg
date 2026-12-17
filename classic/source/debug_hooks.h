@@ -1142,6 +1142,7 @@ int32_t sceVideoOutClose_hook(int32_t h)
 }
 
 static int try_recover_hibernated_work(void);
+static int crisis_release_mid_reserve(void);
 
 // Atomically gate FG submission (g_mem_hibernating = 1) and wait up to 25 ms (50 x 500 us) for any
 // in-flight FG command buffer (*g_done != g_last_seq) to finish writing g_work / g_mid before
@@ -1896,6 +1897,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     if (!g_own_alloc && !g_safe_never && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
+        int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
         if (pre_gpu_phase && g_dump_mem) {
             g_own_alloc++;
             release_early_dump();
@@ -1923,6 +1925,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                 : (len < 0x10000000u || cur_av + 0x200000u >= len || g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3);
             if (allow_work_hib) {
                 if (hibernate_work_dm(s, e, eff_align)) {
+                    work_hibernated_here = 1;
                     r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                       s, e, len, align, type, phys);
                 }
@@ -1966,12 +1969,23 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                 (!is_cusa06782() || (dm_avail_range(s, e, eff_align, NULL) + 0x200000u >= len &&
                                      (s == 0 || dm_avail_range(0, (long)sceKernelGetDirectMemorySize(), eff_align, NULL) < len)))) {
                 if (hibernate_work_dm(s, e, eff_align)) {
+                    work_hibernated_here = 1;
                     r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                       s, e, len, align, type, phys);
                     if ((uint32_t)r == 0x80020023u)
                         r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
                 }
             }
+        }
+        // Step 4b (PR #38, runtime loading crisis, e.g. CUSA01967 ENOMEM storm at flip ~265): the work hibernation
+        // above freed its block, the title's parallel streamers took the pages back at once, and while the registered
+        // mid reserve (g_mbuf_state == 1) is held every later step is gated off. Last resort: give the whole reserve
+        // back for this session and retry once (crisis_release_mid_reserve; FG stays native).
+        if (!boot_phase && (uint32_t)r == 0x80020023u && g_mbuf_state == 1 && g_pre_mem &&
+            (work_hibernated_here || (!g_pre_work && g_mem_hibernate_count > 0))) {
+            if (crisis_release_mid_reserve())
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
         }
         // Step 5: Memory valve fallback if the allocation still failed.
         if (pre_gpu_phase && (uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > 0x800000u) {
