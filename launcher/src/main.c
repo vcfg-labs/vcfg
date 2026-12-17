@@ -157,6 +157,10 @@ static const Game *find_game(const App *a, const char *id)
 }
 // The new engine keeps its settings in one vcfg.ini (its verified title); any other game uses config-<TITLE>.ini.
 static int uses_vcfg_ini(const Game *g) { return g->engine == ENGINE_NEW && game_engine(g) == ENGINE_NEW; }
+// Overlay only (issue #41, 03 OVERLAY "With FG off"): a game with FG off and its overlay on stays mapped, to the classic
+// engine (the new engine has no such mode), and its config-<TITLE>.ini says overlay_only=1: no FG set-up, the counter only.
+static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
+static const char *ov_prx(const Game *g) { return prx_of(game_engine(g) == ENGINE_NEW ? ENGINE_CLASSIC : game_engine(g)); }
 
 static FILE *g_log;
 static void vlog(const char *fmt, ...)
@@ -1235,6 +1239,7 @@ static void load_settings(App *a)
     a->defaults = (Settings){ ini_int(t, "fg", 1), ini_int(t, "preset", 0), ini_int(t, "sharp", 40), ini_int(t, "enhance", 1), ini_int(t, "overlay", 0),
                               ini_int(t, "below30", 0) != 0, ini_int(t, "shallow_queue", 0) != 0 };
     a->overlay_pos = ini_int(t, "overlay_pos", 4); a->overlay_opacity = ini_int(t, "overlay_opacity", 80);
+    a->overlay_only = ini_int(t, "overlay_only", 0) != 0;
     a->menu_combo = menu_combo_sanitize((uint32_t)ini_int(t, "menu_combo", (int)MENU_COMBO_DEFAULT));   // preset or recorded mask, else L3 + R3
     a->dark_theme = ini_int(t, "dark_theme", 1);
     a->pro_try = pro_try_from_ini(t);   // PROTRY switch (06 BETA, L2)
@@ -1376,12 +1381,12 @@ static void save_settings(App *a)
     const unsigned combo = menu_combo_sanitize(a->menu_combo);   // validated mask, written to every file the plugins read
     snprintf(buf, sizeof(buf),
              "fg=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nbelow30=%d\nshallow_queue=%d\n"
-             "overlay_pos=%d\noverlay_opacity=%d\nmenu_combo=%u\n"
+             "overlay_pos=%d\noverlay_opacity=%d\noverlay_only=%d\nmenu_combo=%u\n"
              "dark_theme=%d\nauto_send=%d\ntelemetry_host=%s\ntelemetry_port=%d\n"
              "update_never_check=%d\nupdate_host=%s\nupdate_port=%d\nupdate_path=%s\n",
              a->defaults.fg, a->defaults.preset, a->defaults.sharp, a->defaults.enhance, a->defaults.overlay,
              a->defaults.b30, a->defaults.shq,
-             a->overlay_pos, a->overlay_opacity, combo, a->dark_theme,
+             a->overlay_pos, a->overlay_opacity, a->overlay_only ? 1 : 0, combo, a->dark_theme,
              a->net_telemetry, a->telemetry_host, a->telemetry_port > 0 ? a->telemetry_port : 8765,
              a->update_never_check ? 1 : 0,
              a->update_host[0] ? a->update_host : "SERVER",
@@ -1413,7 +1418,7 @@ static void save_settings(App *a)
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; Settings *s = &g->s; DevCfg *d = &g->dev;
         if (!g->installed) continue;
-        if (uses_vcfg_ini(g)) {
+        if (uses_vcfg_ini(g) && !ov_only(a, g)) {   // overlay only maps the classic engine: config-<TITLE>.ini below
             snprintf(buf, sizeof(buf), "enabled=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nopacity=%d\nmenu_combo=%u\n",
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo);
             write_all(CFGDIR "/vcfg.ini", buf, strlen(buf));
@@ -1449,6 +1454,7 @@ static void save_settings(App *a)
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
             if (ff) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "force_fg=1\n"); }
+            if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
@@ -1613,7 +1619,7 @@ static void build_map(const App *a)
     for (int t = 0; t < NSUP && g_nmap < MAPMAX; t++) {
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
+        m->prx = ov_only(a, g) ? ov_prx(g) : (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
         m->why = k_sup[t].testing ? "testing" : "fg off";
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
@@ -1627,7 +1633,7 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
+        m->prx = (!sup->testing && ov_only(a, g)) ? ov_prx(g) : (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
         m->why = sup->testing ? "testing" : "fg off";
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
@@ -1637,7 +1643,7 @@ static void build_map(const App *a)
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = (!g->testing && g->s.fg) ? prx_of(game_engine(g)) : NULL;
+        m->prx = (!g->testing && g->s.fg) ? prx_of(game_engine(g)) : ov_only(a, g) ? ov_prx(g) : NULL;
         m->why = g->testing ? "testing" : "fg off";
     }
 }
@@ -2211,6 +2217,7 @@ static uint64_t exp_sig(const App *a)
         for (const char *c = a->games[i].id; *c; c++) { h ^= (uint64_t)(unsigned char)*c; h *= 1099511628211ull; }
         h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
         h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
+        h ^= (uint64_t)ov_only(a, &a->games[i]) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay only keeps a FG-off game mapped
     }
     return h;
 }
