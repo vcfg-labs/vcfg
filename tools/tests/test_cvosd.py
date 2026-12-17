@@ -754,7 +754,8 @@ def check_warp_baseline() -> None:
     was = shader_blocks(git_show("classic/source/shaders.h"))
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
-    assert diff <= set(WARP_BLOCK_SHA), f"shaders.h: other shaders changed vs b903226: {diff}"
+    # #35 fade_hi: me1 and me1c read a new flag bit; with it off they keep the old thresholds
+    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c"}, f"shaders.h: other shaders changed vs b903226: {diff}"
     print("5a warp_baseline: OK")
 
 
