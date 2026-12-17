@@ -218,7 +218,7 @@ def seed_static_checks():
     # issue #81: the first-start seed runs before ss_boot_step reads the memo, only for the listed family
     m = tn.MAIN_C
     pl81 = m[m.find("plugin_load(s32 argc"):]
-    seed = pl81.find("ss_seed_step(g_ss_enabled, ss_seed_title(), g_is_neo > 0")
+    seed = pl81.find("ss_seed_step(g_ss_enabled, ss_seed_title() && fp != FGP_CLASSIC, g_is_neo > 0")
     assert 0 < seed < pl81.find("int memo = g_ss_enabled ? ss_memo_read() : 0;") < pl81.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)"), \
         "seed before the memo read and ss_boot_step"
     assert pl81.find("g_is_neo = sceKernelIsNeoMode()") < seed, "g_is_neo is set before the seed"

@@ -13123,6 +13123,17 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_ladder_memo_boot = 0;
         g_ladder_wrote_memo = 0;
         g_ladder_memo_line[0] = 0;
+        // ENGSEL (fgpath.h): the launcher's FG path for this title, once, before the canvas / classic choice; AUTO when
+        // not honoured (Pro, bench, no mode 8 pipeline). AUTO = the decision of 2983c40 unchanged (test_engsel.py).
+        const char *fgp_why = 0, *fgp_pin_why = 0;
+        int fg_want = fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why);
+        if (fgp_pin_why) STAGE("fg_path NEW ignored: %s (PS4 Pro): classic 2.36", fgp_pin_why);
+        const char *fgp_base_why = 0;
+        fg_want = fgp_base_classic(fg_want, g_is_neo, m == 8 && !g_bench_enabled && cv_base_classic_title(), &fgp_base_why);
+        if (fgp_base_why) STAGE("fg_path AUTO -> CLASSIC for %s: %s (built-in list): classic 2.36 from plugin_load, "
+                                "no canvas, no netpool", g_title_id, fgp_base_why);
+        g_fgp_base = fgp_base_why != 0;
+        int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
         // safe state 2 (passive, m forced to 0 above) after a reserved start that did not reach frame 120: the
         // .early / .miss / demotion file steps still run, nothing else (no reserve, g_ss_enabled stays 0)
         int ss_passive = m != 8 && m_cfg == 8 && g_safe_never;
@@ -13131,7 +13142,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             // ss_early_hopeless: can a later plugin_load reserve 8 MB at all
             int32_t ss_dm_rc = dm_avail_query(0, (long)sceKernelGetDirectMemorySize(), 0x200000u, NULL, &g_ss_load_free_2m);
             g_ss_load_measured = ss_load_measured(ss_dm_rc);
-            if (ss_seed_step(g_ss_enabled, ss_seed_title(), g_is_neo > 0, g_ss_enabled ? ss_memo_read() : 0,
+            // fp: the seed is for a canvas start only. A classic one (base PS4 AUTO of a listed title, or the launcher's
+            // CLASSIC) never takes the reserve, and the one-shot .seeded stamp must stay for a later NEW start.
+            if (ss_seed_step(g_ss_enabled, ss_seed_title() && fp != FGP_CLASSIC, g_is_neo > 0, g_ss_enabled ? ss_memo_read() : 0,
                              g_ss_enabled ? ss_seed_stamp_read() : 0, g_ss_prev_fail, ss_passive)) {
                 if (!ss_seed_stamp_write()) {
                     STAGE("scanout_share: preseed of %s skipped: " LOG_DIR "/scanout-%s.seeded cannot be written (no "
@@ -13180,17 +13193,6 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 STAGE("scanout_share: off (" SS_FILE " says 0)");
             }
         }
-        // ENGSEL (fgpath.h): the launcher's FG path for this title, once, before the canvas / classic choice; AUTO when
-        // not honoured (Pro, bench, no mode 8 pipeline). AUTO = the decision of 2983c40 unchanged (test_engsel.py).
-        const char *fgp_why = 0, *fgp_pin_why = 0;
-        int fg_want = fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why);
-        if (fgp_pin_why) STAGE("fg_path NEW ignored: %s (PS4 Pro): classic 2.36", fgp_pin_why);
-        const char *fgp_base_why = 0;
-        fg_want = fgp_base_classic(fg_want, g_is_neo, m == 8 && !g_bench_enabled && cv_base_classic_title(), &fgp_base_why);
-        if (fgp_base_why) STAGE("fg_path AUTO -> CLASSIC for %s: %s (built-in list): classic 2.36 from plugin_load, "
-                                "no canvas, no netpool", g_title_id, fgp_base_why);
-        g_fgp_base = fgp_base_why != 0;
-        int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
         g_fgp_want = fg_want;
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         forcefg_sync_boot(-1, g_auto_route);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
