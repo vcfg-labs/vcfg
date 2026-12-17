@@ -43,6 +43,20 @@ MAIN_ALLOC_PART2 = extract_between(
     "static size_t dm_avail(size_t align)",
     "static void gpu_init(void)",
 )
+# mid1080: the state and the size rules of the 1920x1080 mid (safe_try_activate, release_early_mem)
+MAIN_MID1080 = extract_between(
+    MAIN_C,
+    "static int g_mid1080_on = 1;",
+    "// generated frames can be written: the game still scans out",
+)
+
+
+def without_function(src: str, start_marker: str) -> str:
+    """src without the one static function that starts at start_marker."""
+    s = src.index(start_marker)
+    return src[:s] + src[src.index("\n}\n", s) + 3:]
+
+
 MAIN_SAFE_ACTIVATE = (
     "static void *alloc_mbufs(size_t need) {\n"
     "    return alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, 0x200000, 3, &g_pre_mem_phys);\n"
@@ -59,10 +73,14 @@ MAIN_SAFE_ACTIVATE = (
     "static int g_t_is_neo = 0, g_inject_on = 8;   /* base PS4: scan_lin (the linear Neo late group) is off */\n"
     "static uint32_t tile_idx_now(void) { return 8u; }\n"
     "static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;\n"
-    + extract_between(
-        MAIN_C,
-        "static size_t surface_stride_ex(int neo_floor)\n{",
-        "static uint64_t g_pace_next = 0;",
+    # mid1080_probe: a console diagnostic with its own flag file, called from the flip hook and not from here
+    + without_function(
+        extract_between(
+            MAIN_C,
+            "static size_t surface_stride_ex(int neo_floor)\n{",
+            "static uint64_t g_pace_next = 0;",
+        ),
+        "static void mid1080_probe(int32_t h)\n{",
     )
 )
 LIVE_TENBIT = extract_between(
@@ -175,6 +193,7 @@ static int gv_armed(void) { return 0; }
 static int32_t g_vo_log[16][5];
 static int g_vo_log_n = 0, g_vo_fail_count = 0, g_vo_fail2_left = 0, g_vo_force_n3 = -1, g_vo_unreg_fail_slot = -1;
 static uint32_t g_vo_slots = 1u;
+static VoAttr g_vo_attr;   // the attributes of the last RegisterBuffers
 static void vo_log(int k, int32_t a, int32_t b, int32_t c, int32_t rc)
 {
     if (g_vo_log_n < 16) {
@@ -185,7 +204,8 @@ static void vo_log(int k, int32_t a, int32_t b, int32_t c, int32_t rc)
 }
 static int32_t raw_sceVideoOutRegisterBuffers(int32_t h, int32_t s, void *const *a, int32_t n, const VoAttr *attr)
 {
-    (void)h; (void)attr;
+    (void)h;
+    if (attr) g_vo_attr = *attr;
     int32_t c = (a && n > 0) ? (int32_t)((uintptr_t)a[n - 1] >> 20) : 0;
     int32_t rc = -1;
     if (g_vo_fail_count && n == g_vo_fail_count) rc = (int32_t)0x80290001;
@@ -1558,6 +1578,81 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_og2 = 0; g_og2_active = 0; g_sf_stall = 0; g_og2_copy_ok = 1; g_fs_cur = 0; g_vo_fail_count = 0; g_fs_pending_polls = 0;
     g_vo_fail2_left = 0; g_vo_force_n3 = -1; g_vo_unreg_fail_slot = -1; g_vo_slots = 1u;
 
+    // 9d. mid1080 (/data/bb_probe/mid1080): a 3200x1800 game buffer whose native mids (0x1700000) do not fit in
+    //     DirectMemory. Flag off: NO DISPLAY MEM and nothing taken, as before mid1080. Flag on: one 1920x1080 mid
+    //     (0x880000, 0xa00000 allocated) in a group of its own with its own attributes; the history stays native size.
+    //     The same 4 MB margin guards both sizes, and every row that does not take the mid leaves the mode off.
+    static const struct {
+        int flag; uint32_t w, h; int canvas, vo_fail; size_t dm_free; int mid; const char *refuse;
+    } c9d[] = {
+        {0, 3200, 1800, 0, 0, 0x1000000u, 0, "NO DISPLAY MEM"},    // flag off
+        {1, 3200, 1800, 0, 0, 0x1000000u, 1, ""},
+        {1, 3200, 1800, 0, 0, 0xE00000u, 1, ""},                   // exactly the mid + 4 MB
+        {1, 3200, 1800, 0, 0, 0xC00000u, 0, "NO DISPLAY MEM"},     // 2 MB less
+        {1, 3200, 1800, 0, 1, 0x1000000u, 0, "REGISTER FAILED"},   // VideoOut refuses the 1920x1080 group
+        {1, 3200, 1800, 1, 0, 0x1000000u, 0, "CANVAS FORMAT"},     // a canvas start takes 1920x1080 only
+        {1, 1920, 1080, 0, 0, 0xA00000u, 0, "NO DISPLAY MEM"},     // a 1080p buffer never takes it
+        {0, 3200, 1800, 0, 0, 0x2000000u, 0, ""},                  // the native mid fits: the flag changes nothing
+        {1, 3200, 1800, 0, 0, 0x2000000u, 0, ""},
+    };
+    const uint32_t flips_9d = g_flips;
+    for (unsigned ci = 0; ci < sizeof(c9d) / sizeof(c9d[0]); ci++) {
+        const size_t native = c9d[ci].w == 3200u ? 0x1700000u : 0x800000u;
+        const size_t pool = 0x10000000u;
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        g_flips = INJECT_AFTER_FLIPS;   // as in the flip hook (alloc_pbuf_history holds a large history back before it)
+        g_safe_done = 0; g_safe_active = 0; g_last_safe_refuse[0] = 0; g_mbuf_state = 0;
+        g_pre_gpu = NULL; g_pre_work = NULL; g_pre_mem = NULL; g_pre_size = 0; g_pbuf = NULL; g_pbuf_sz = 0; g_pcopy_avail = 0;
+        g_valve_work_yielded = 0; g_valve_flex_work = 0;
+        g_vo_slots = 1u; g_vo_log_n = 0;
+        g_vo_fail_count = c9d[ci].vo_fail;
+        g_bw = c9d[ci].w; g_bh = c9d[ci].h; g_pitch = c9d[ci].w;
+        g_attr.width = g_bw; g_attr.height = g_bh; g_attr.pitchInPixel = g_pitch;
+        g_fmt_supported = 1; g_ngame = 2; g_game_idx_hi = 2;
+        memset(g_buf, 0, sizeof(g_buf));
+        g_buf[0] = 0x100000000ULL;
+        g_buf[1] = 0x100000000ULL + native;
+        long fill_9d = 0;
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory((long)c9d[ci].dm_free, 0x40000000L, 0x40000000u - c9d[ci].dm_free,
+                                                 0x10000u, 3, &fill_9d) == 0);
+        g_own_alloc--;
+        ASSERT(dm_avail(0x200000u) == c9d[ci].dm_free);
+        g_sim_flex_avail = pool;
+        g_mid1080_on = c9d[ci].flag;
+        g_mid1080 = 1;   // a stale mode of an earlier start
+        g_canvas_mode = c9d[ci].canvas;
+        safe_try_activate(1u);
+        g_canvas_mode = 0;
+        ASSERT(g_mid1080 == c9d[ci].mid);
+        ASSERT(g_attr.width == g_bw && g_attr.height == g_bh && g_attr.pitchInPixel == g_pitch);   // the game's are back
+        ASSERT(strcmp(g_last_safe_refuse, c9d[ci].refuse) == 0);
+        if (c9d[ci].refuse[0]) {
+            ASSERT(g_safe_active == 0 && g_mbuf_state != 1);
+            if (c9d[ci].vo_fail) ASSERT(g_vo_log_n >= 1 && g_vo_attr.width == 1920u && g_vo_attr.height == 1080u);
+            else ASSERT(g_vo_log_n == 0 && dm_avail(0x200000u) == c9d[ci].dm_free && g_sim_flex_avail == pool);
+            continue;
+        }
+        ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_vo_log_n == 1);
+        ASSERT(g_vo_log[0][0] == 1 && g_vo_log[0][1] == 15 && g_vo_log[0][2] == 1 && g_mbase == 15 && g_nbuf == 16);
+        ASSERT(g_vo_attr.width == (c9d[ci].mid ? 1920u : 3200u) && g_vo_attr.height == (c9d[ci].mid ? 1080u : 1800u));
+        ASSERT(g_vo_attr.pitchInPixel == (c9d[ci].mid ? 1920u : 3200u) && g_vo_attr.format == g_attr.format);
+        ASSERT(g_ext_one == (c9d[ci].mid ? 0x880000u : native));
+        ASSERT(g_pbuf != NULL && g_pbuf_sz == native);   // the history holds the native frame in both modes
+        if (c9d[ci].mid) {
+            // the valve takes the display memory back: the mode ends with the group
+            g_pre_mem = g_ext_va[0]; g_pre_size = 0xA00000u;
+            release_early_mem();
+            ASSERT(g_pre_mem == NULL && g_mbuf_state == -1 && g_mid1080 == 0);
+        }
+    }
+    g_flips = flips_9d;
+    g_mid1080_on = 1; g_mid1080 = 0; g_vo_fail_count = 0; g_vo_slots = 1u; g_vo_log_n = 0; g_mbuf_state = 0;
+    g_bw = 1920; g_bh = 1080; g_pitch = 1920;
+    g_attr.width = 0; g_attr.height = 0; g_attr.pitchInPixel = 0;
+    g_pbuf = NULL; g_pbuf_sz = 0; g_pcopy_avail = 0;
+
     // 10. CUSA12605 (9ca764c82f) / CUSA10213 (784c644c00) partial top-tail ReleaseDirectMemory + VirtualQuery q_va < ave:
     //     When the game releases a sub-range at the top end of a shaved tail (Case B) and later queries VirtualQuery(q_va)
     //     at an address >= arena_va_end whose kernel VMA start_va was merged into [arena_va_start, arena_va_end),
@@ -2010,6 +2105,8 @@ def main() -> None:
         + HOOKS_VMAP
         + "\n"
         + "static int g_cv_np = 0;   /* np_slim: scan_margin and the 64 KB np720 scanout, no netpool here */\n"
+        + MAIN_MID1080
+        + "\n"
         + MAIN_ALLOC_PART1
         + "\n"
         + HOOKS_CORE
