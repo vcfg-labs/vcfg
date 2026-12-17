@@ -1832,6 +1832,18 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
     return rel_any;
 }
 
+// PR #38: CUSA01967's post-boot cache sub-allocator probes DirectMemory with small requests (type 0, align <= 16 KiB,
+// 16 KiB < len <= 2 MiB) and steps down on ENOMEM by itself. Such a refusal goes back to the game untouched: no valve
+// step (work, display reserve and the arena shave stay as they are), and it is kept out of g_dbg_alloc_fail and the
+// GAME OOM stamp, so the crash self-adapt (keep-2 / rollback, OOMADAPT) never counts a probe the game expected to fail.
+// Larger, more aligned or other-type requests (the 0x400000 one that really dies) still run every valve step.
+static volatile uint32_t g_c01967_cache_skips = 0;
+static int c01967_cache_probe_req(size_t len, size_t align, int type)
+{
+    return !(g_flips == 0 && g_gpu_state == 0) && type == 0 && align <= 0x4000u && len > 0x4000u &&
+           len <= 0x200000u && strcmp(g_title_id, "CUSA01967") == 0;
+}
+
 int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t align, int type, long *phys)
 {
     if (!g_own_alloc) flush_map_run();
@@ -1902,7 +1914,14 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     int desc_probe = 0;   // this refused request is a descending-size probe (is_desc_probe below; game_oom_stamp)
     int32_t r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
-    if (!g_own_alloc && !g_safe_never && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
+    int c01967_cache_probe = (!g_own_alloc && (uint32_t)r == 0x80020023u && c01967_cache_probe_req(len, align, type));
+    if (c01967_cache_probe) {
+        uint32_t n = __atomic_add_fetch(&g_c01967_cache_skips, 1u, __ATOMIC_RELAXED);
+        if (n == 1u || (n % 256u) == 0u)
+            STAGE("memory valve: CUSA01967 cache-probe pass-through #%u (len=0x%zx align=0x%zx flips=%u), work and "
+                  "display reserve kept", n, len, align, g_flips);
+    }
+    if (!g_own_alloc && !g_safe_never && !c01967_cache_probe && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
@@ -2067,11 +2086,11 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     void *caller = __builtin_return_address(0);   // once: both branches below use it
     if (!g_own_alloc) {
         LATE60_NOTE_GAME_ALLOC();
-        if (r != 0) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
+        if (r != 0 && !c01967_cache_probe) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p",
                       len, align, type, (unsigned)r, (r == 0 && phys) ? *phys : 0L, caller);
-        if ((uint32_t)r == 0x80020023u) {   // GAME OOM stamp for the crash handler (same clock as its 'us')
+        if ((uint32_t)r == 0x80020023u && !c01967_cache_probe) {   // GAME OOM stamp for the crash handler (same clock as its 'us')
             game_oom_stamp(len, desc_probe);
         }
         MP_CALL(mp_on_alloc(r, (r == 0 && phys) ? *phys : 0L, s, e, len, align, type, caller));
