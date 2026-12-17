@@ -158,9 +158,17 @@ static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)
 // 25.1 MB short (CANVAS LOWMEM, FG off) without the .early memo, and when it runs the budget governor drops FG for
 // measuring windows (15 % repeated frames) and every 2nd frame shows a doubled outline. FG PATH CLASSIC on the same
 // console matched 2.36 in cadence and image.
+// Added for 2.37 from beta20 runs on base consoles, AUTO / NEW against CLASSIC:
+//   CUSA08519 family  6.0 % repeated frames against 0.0 % (Slim, one run each)
+//   CUSA17419 family  CANVAS LOWMEM and FG off on some cold starts; CLASSIC runs FG (Slim)
+//   CUSA16490         budget governor keeps FG off: 29.6 -> 33.0 fps against 28.4 -> 56.9 (same console)
+//   CUSA16596         budget governor keeps FG off: 30.2 -> 32.3 fps in 910 s; the tester has FG on 2.36
+// CUSA16596 is matched exactly, not its CUSA16734 family: a CUSA16734 start on 2.36 stalled at flip 281 (2026-12-17).
 static inline int __attribute__((unused)) cv_base_classic_title(void)   // used by plugin_load (main.c), not by the hooks
 {
-    return VCFG_TITLE_IS(g_title_id, "CUSA18723");
+    return VCFG_TITLE_IS(g_title_id, "CUSA18723") || VCFG_TITLE_IS(g_title_id, "CUSA08519") ||
+           VCFG_TITLE_IS(g_title_id, "CUSA17419") || strcmp(g_title_id, "CUSA16490") == 0 ||
+           strcmp(g_title_id, "CUSA16596") == 0;
 }
 // crashfix stopgap: titles whose canvas path GPU-faults (CUSA06534: PS4 Pro, AUTO canvas try with netpool, the game
 // dies ~100 ms after the first generated frame without crash handler output; classic 2.36 ran 15 min). Under AUTO

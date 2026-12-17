@@ -343,8 +343,27 @@ int main(void)
 """
 check("BC: OK" in run_c("engsel_base", CB), "A: fgp_base_classic turns AUTO into CLASSIC only on a base PS4 listed title")
 _dh0 = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
-check('return VCFG_TITLE_IS(g_title_id, "CUSA18723");' in _dh0.split("int __attribute__((unused)) cv_base_classic_title(void)")[1][:200],
-      "A: CUSA18723 family is the base PS4 classic default")
+_i_bct = _dh0.index("static inline int __attribute__((unused)) cv_base_classic_title(void)")
+BCT = r"""
+#include <stdio.h>
+#include <string.h>
+#include "../../overlay/title_families.h"
+static const char *g_title_id;
+""" + _dh0[_i_bct:_dh0.index("\n}\n", _i_bct) + 3] + r"""
+int main(void)
+{
+    static const char *const on[] = { "CUSA18723", "CUSA18742", "CUSA28863", "CUSA08519", "CUSA03041", "CUSA08532",
+                                      "CUSA08568", "CUSA17419", "CUSA17416", "CUSA18007", "CUSA16490", "CUSA16596" };
+    static const char *const off[] = { "CUSA16734", "CUSA16725", "CUSA18278", "CUSA16579", "CUSA13801", "CUSA05571", "" };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) { g_title_id = on[i]; bad |= !cv_base_classic_title(); }
+    for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) { g_title_id = off[i]; bad |= cv_base_classic_title(); }
+    printf(bad ? "BCT: FAILED\n" : "BCT: OK\n");
+    return bad;
+}
+"""
+check("BCT: OK" in run_c("engsel_base_list", BCT),
+      "A: the base PS4 classic default lists four more titles; CUSA16596 without the rest of its family")
 _m0 = MAIN_C.replace("\r\n", "\n")
 _i_pin = _m0.find("fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why)")
 _i_base = _m0.find("fg_want = fgp_base_classic(fg_want, g_is_neo, m == 8 && !g_bench_enabled && cv_base_classic_title(), &fgp_base_why);")
