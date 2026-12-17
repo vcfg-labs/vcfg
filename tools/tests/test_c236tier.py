@@ -88,7 +88,7 @@ sys.path.insert(0, str(HERE))
 import test_keepvec as KV  # noqa: E402
 import test_gpu_governor as GOV  # noqa: E402
 
-FLOW8_SHA_59459D3 = "251aba87383816a5d9a6bba6857c12e61aeeda40478206e1733f0d5c0323f148"
+FLOW8_SHA_59459D3 = "80e1947afaffa4e02ca99314d80030d8cdb97d0c45394e3902afd47ebac01c26"
 # c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added
 SHADERS_43B78D6_SHA = "d6b7e7afcf0c89834f37e7aeddcff9ca1c48b93e5b72113af2b11f1e8c9992c1"
 WORK = 0x583000   # CV_C236_WORK_BYTES: ..., the pm8 map, ORDGPU code (80 KB), fields, events / order map, 2 L3 + 2 L2 slots, A3 state

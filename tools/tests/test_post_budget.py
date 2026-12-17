@@ -421,7 +421,7 @@ class ConfigDefault(unittest.TestCase):
 """ + combo + fam + ini_kv + r"""
 static char g_dir[512];
 #define LOG_DIR "%s"
-static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0;
+static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0, g_late_tail = 0;
 static int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0, g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_is_neo = 0;
 static char g_title_id[16] = "CUSA02299";
