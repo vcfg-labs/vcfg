@@ -43,6 +43,11 @@
 #define INI "/data/GoldHEN/plugins.ini"
 #define CFGDIR "/data/bb_probe"
 
+// Supported.testing: TESTING_UNSTABLE = no plugin line and FG forced off (unstable on this title); TESTING_NO_MEMORY =
+// the same, because the game leaves no DirectMemory for display buffers (NO MBUF). The values are in app.h.
+// VCFG_DM_DIAG (see app.h; set only by build_all.sh --dm-diag): a TESTING_NO_MEMORY title gets the normal classic plugin
+// line and the memprobe flag file, to learn from a field report whether its DirectMemory pool leaves >= 8 MiB not seen
+// mapped (classic/source/memprobe.h POOL lines, /data/bb_probe/mem-<TITLE>.txt in the report).
 typedef struct { const char *id, *prx; int engine, testing; } Supported;
 // Titles verified on hardware (docs/COMPATIBILITY.md); the classic engine is the older v1.16 plugin line.
 static const Supported k_sup[] = {
@@ -78,11 +83,11 @@ static const Supported k_sup[] = {
     { "CUSA08344", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA10454", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA11100", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
-    { "CUSA15090", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
+    { "CUSA15090", "vcfg_classic51.prx", ENGINE_CLASSIC, TESTING_NO_MEMORY },   // NO MBUF: not enough display memory for frame generation on this title
     { "CUSA18723", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA36375", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA06548", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
-    { "CUSA10237", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // unsupported: testing = no plugin line, FG forced off
+    { "CUSA10237", "vcfg_classic51.prx", ENGINE_CLASSIC, TESTING_UNSTABLE },   // unsupported: testing = no plugin line, FG forced off
     { "CUSA11260", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA32946", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA28561", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
@@ -106,10 +111,10 @@ static const Supported k_sup[] = {
     { "CUSA42311", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA02962", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
     { "CUSA01004", "vcfg_classic51.prx", ENGINE_CLASSIC, 0 },
-    { "CUSA19035", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // unsupported: crashes in the hook trampoline even in safe state 2
-    { "CUSA20133", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: not enough display memory for frame generation on this title
-    { "CUSA18097", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: DM pool full at plugin load, no display buffer fits
-    { "CUSA12771", "vcfg_classic51.prx", ENGINE_CLASSIC, 1 },   // NO MBUF: DM pool full at plugin load, no display buffer fits
+    { "CUSA19035", "vcfg_classic51.prx", ENGINE_CLASSIC, TESTING_UNSTABLE },   // unsupported: crashes in the hook trampoline even in safe state 2
+    { "CUSA20133", "vcfg_classic51.prx", ENGINE_CLASSIC, TESTING_NO_MEMORY },   // NO MBUF: not enough display memory for frame generation on this title
+    { "CUSA18097", "vcfg_classic51.prx", ENGINE_CLASSIC, TESTING_NO_MEMORY },   // NO MBUF: DM pool full at plugin load, no display buffer fits
+    { "CUSA12771", "vcfg_classic51.prx", ENGINE_CLASSIC, TESTING_NO_MEMORY },   // NO MBUF: DM pool full at plugin load, no display buffer fits
 };
 #define NSUP (int)(sizeof(k_sup) / sizeof(k_sup[0]))
 static const char *k_files[] = { "vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx" };
@@ -1299,7 +1304,7 @@ static void load_settings(App *a)
     }
     free(bf);
     for (int i = 0; i < a->ngames; i++) {
-        Game *g = &a->games[i]; g->s = a->defaults; if (g->testing) g->s.fg = 0;
+        Game *g = &a->games[i]; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0;
         memset(&g->dev, 0, sizeof(g->dev));
         if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) g->dev.manual_mode = 1;
         int shave2_failed = 0;
@@ -1352,6 +1357,7 @@ static void load_settings(App *a)
                 free(b);
             }
         }
+        if (fg_locked(g->testing)) g->s.fg = 1;   // a saved framegen=0 must not keep the diagnostic plugin unmapped
         refresh_dev_status(g);
     }
     a->turned_off = file_exists(CFGDIR "/vcfg_off");
@@ -1613,8 +1619,8 @@ static void build_map(const App *a)
     for (int t = 0; t < NSUP && g_nmap < MAPMAX; t++) {
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = (k_sup[t].testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
-        m->why = k_sup[t].testing ? "testing" : "fg off";
+        m->prx = (testing_blocks(k_sup[t].testing) || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
+        m->why = testing_blocks(k_sup[t].testing) ? "testing" : "fg off";
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
         const char *id = k_vcfg_title_aliases[ai].id;
@@ -1627,8 +1633,8 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = (sup->testing || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
-        m->why = sup->testing ? "testing" : "fg off";
+        m->prx = (testing_blocks(sup->testing) || (g && !g->s.fg)) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
+        m->why = testing_blocks(sup->testing) ? "testing" : "fg off";
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
         const Game *g = &a->games[i];
@@ -1637,8 +1643,8 @@ static void build_map(const App *a)
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = (!g->testing && g->s.fg) ? prx_of(game_engine(g)) : NULL;
-        m->why = g->testing ? "testing" : "fg off";
+        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : NULL;
+        m->why = testing_blocks(g->testing) ? "testing" : "fg off";
     }
 }
 /* ini state core */
@@ -2011,12 +2017,35 @@ static const char *plugin_reason_of(int off, int st, int dev, int other)
 #define OFFFILE CFGDIR "/vcfg_off"
 static int is_off(void) { FILE *f = fopen(OFFFILE, "rb"); if (f) { fclose(f); return 1; } return 0; }
 static void set_off(int on) { if (on) write_all(OFFFILE, "1\n", 2); else remove(OFFFILE); }
+#ifdef VCFG_DM_DIAG
+// Switches memprobe on for the TESTING_NO_MEMORY titles and their regional aliases (classic/source/memprobe.h reads
+// CFGDIR/memprobe_<TITLE> with the title id the game runs under, so every alias id needs its own file).
+static void dm_diag_flag(const char *id)
+{
+    char p[96]; snprintf(p, sizeof(p), CFGDIR "/memprobe_%s", id);
+    write_all(p, "1\n", 2);
+}
+static void dm_diag_flags(void)
+{
+    sceKernelMkdir(CFGDIR, 0777);
+    for (int i = 0; i < NSUP; i++)
+        if (k_sup[i].testing == TESTING_NO_MEMORY) dm_diag_flag(k_sup[i].id);
+    for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]); ai++) {
+        const char *id = k_vcfg_title_aliases[ai].id;
+        const Supported *sup = is_cusa_id(id) ? sup_for_title(id) : NULL;
+        if (sup && sup->testing == TESTING_NO_MEMORY) dm_diag_flag(id);
+    }
+}
+#endif
 static int do_ini(App *a, int install)
 {
     size_t n = 0; unsigned char *ini = read_all(INI, &n);
     if (!ini) { ini = (unsigned char *)strdup(""); n = 0; }
     else { char bk[128]; snprintf(bk, sizeof(bk), INI ".vcfg_backup_%lld", (long long)time(NULL)); if (write_all(bk, ini, n)) { free(ini); addlog(a, "CANNOT BACK UP PLUGINS.INI"); return -1; } }
     build_map(a);
+#ifdef VCFG_DM_DIAG
+    if (install) dm_diag_flags();
+#endif
     size_t un = 0; char *u = ini_update((char *)ini, install, &un); free(ini);
     if (!u) { addlog(a, "PLUGINS.INI TOO LARGE"); return -1; }
     int rc = write_verified(INI, u, un); vlog("plugins.ini rc=%d\n%s\n", rc, u); free(u);
@@ -2196,7 +2225,8 @@ static void do_clean(App *a)
         g->buf_sel = BUF_AUTO;
         memset(&g->dev, 0, sizeof(g->dev));
         g->s = a->defaults;
-        if (g->testing) g->s.fg = 0;
+        if (testing_blocks(g->testing)) g->s.fg = 0;
+        if (fg_locked(g->testing)) g->s.fg = 1;
         refresh_dev_status(g);
     }
     char m[96]; snprintf(m, sizeof(m), "WIPED %d PLUGINS + %d FILES & RESET RAM.", np, nc); addlog(a, m);
@@ -2766,6 +2796,8 @@ static void check_auto_send_crashes(App *a)
         if (file_exists(p)) bfile(&b, "adapt recipe", p, 8u << 10);
         snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", g->id);
         if (file_exists(p)) bfile(&b, "game config", p, 8u << 10);
+        snprintf(p, sizeof(p), CFGDIR "/mem-%s.txt", g->id);
+        if (file_exists(p)) bfile(&b, "memory probe", p, 64u << 10);
 
         char rep_id[16] = "";
         int rc = net_send_report(a->telemetry_host, a->telemetry_port, g->id, "crash", a->console_id, b.b, b.n, rep_id, sizeof(rep_id));
@@ -2903,6 +2935,7 @@ static void bundle_build(Buf *r, const char *cusa, const char *cid, const char *
     snprintf(f, sizeof(f), "boot-%s.txt", cusa);   bundle_file(r, f, 32u << 10);
     snprintf(f, sizeof(f), "config-%s.ini", cusa); bundle_file(r, f, 8u << 10);
     snprintf(f, sizeof(f), "adapt-%s.ini", cusa);  bundle_file(r, f, 8u << 10);
+    snprintf(f, sizeof(f), "mem-%s.txt", cusa);    bundle_file(r, f, 64u << 10);
 }
 
 // A session answer asked for a bundle: keep the ask (it replaces an older one) until it is sent.
@@ -3100,6 +3133,8 @@ static void do_report(App *a)
         if (file_exists(p)) bfile(&r, "auto-adapted settings", p, 8u << 10);
         snprintf(p, sizeof(p), CFGDIR "/crash-%s.txt", a->games[i].id);
         if (file_exists(p)) bfile(&r, "crash dump", p, 32u << 10);
+        snprintf(p, sizeof(p), CFGDIR "/mem-%s.txt", a->games[i].id);
+        if (file_exists(p)) bfile(&r, "memory probe", p, 64u << 10);
     }
     for (int k = 0; k < nt; k++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/trace-%s%s.txt", tf[k].id, tf[k].prev ? ".prev" : "");
