@@ -88,9 +88,10 @@ sys.path.insert(0, str(HERE))
 import test_keepvec as KV  # noqa: E402
 import test_gpu_governor as GOV  # noqa: E402
 
-FLOW8_SHA_59459D3 = "80e1947afaffa4e02ca99314d80030d8cdb97d0c45394e3902afd47ebac01c26"
-# c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added
-SHADERS_43B78D6_SHA = "d6b7e7afcf0c89834f37e7aeddcff9ca1c48b93e5b72113af2b11f1e8c9992c1"
+FLOW8_SHA_59459D3 = "5998f8d8b5744374f1402bbb742be95cbd658d58679d64d411b43c37518f491b"
+# c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added.
+# beta21 #35: me1 gains the fade_hi branch (consts.flags bit 13, off unless the option sets it), so the pin moves.
+SHADERS_43B78D6_SHA = "eaea4c946af68ca22ad5c3c91019220c2dbd5ee1ea9be71f92751c024df2881c"
 WORK = 0x583000   # CV_C236_WORK_BYTES: ..., the pm8 map, ORDGPU code (80 KB), fields, events / order map, 2 L3 + 2 L2 slots, A3 state
 
 C236_PRE = r"""

@@ -176,6 +176,7 @@ static void gv_fill_table(uint32_t *p, uint32_t s, uint32_t k) {{ (void)p; (void
 static int gv_pass_active(void) {{ return 0; }}
 static int gv_warp_active(void) {{ return 0; }}
 static int gv_viz_active(void) {{ return 0; }}
+static volatile int g_fade_hi = 0;   /* option fade_hi, default off (build_dcb_flow8 sets FG8_FLAG_FADE_HI) */
 static void pyr_cache_invalidate(void) {{ g_pyr_last_cur_base = 0; }}
 static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_t i) {{
     (void)n; (void)h; (void)i;

@@ -102,6 +102,7 @@ static int g_post_both = 0, g_osd_on = 0, g_rcas_bit5 = 0;
 static uint32_t g_hud_packed = 0;
 static int g_canvas_mode = 0;                       /* calc_rcas_params: no post budget in canvas mode */
 static volatile int g_pb_level = 0;                 /* post_budget.h: 0 = the player's settings */
+static volatile int g_fade_hi = 0;                  /* option fade_hi: off, base_flags without FG8_FLAG_FADE_HI */
 static int g_mid1080 = 0;                           /* beta21: 1080p mid off, the DCB keeps the frame's size */
 static uint32_t g_mid1080_w, g_mid1080_h, g_mid1080_pitch;
 
@@ -520,7 +521,7 @@ class TestLateTail(unittest.TestCase):
 """ + combo + fam + ini_kv + r"""
 static char g_dir[512];
 #define LOG_DIR "%s"
-static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0, g_late_tail = 0;
+static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0, g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_is_neo = 0;
 static char g_title_id[16] = "CUSA02299";

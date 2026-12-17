@@ -89,6 +89,9 @@ regenerates `classic/source/shaders.h` on every build.
    - `late_tail`: in FG modes on 2-buffer games, the history copy (and, with Sharpness / Enhance AA on both frames,
      the real frame's half of them) moves from the generated frame's GPU work into the real frame's own flip, so the
      generated frame flips earlier (`late tail:` line in `probe.log`, `real dcb` / `fb` on the `TAIL` line).
+   - `fade_hi`: a frame whose overall brightness changes by more than 8 % is blended as a fade even while the camera
+     moves (a dark fade with noisy motion vectors is no longer warped with them). `fade_hi:` line in `probe.log`,
+     `fade_hi frames` on the `FRAMES` lines.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in

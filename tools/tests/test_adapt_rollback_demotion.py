@@ -96,7 +96,7 @@ HARNESS = r"""
 __STRUCT__
 static char g_title_id[16] = "CUSA10237";
 static fg_config_t g_cfg;
-static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0, g_post_budget = 0, g_late_tail = 0;
+static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static volatile int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0;
 static int g_safe_st_boot = 0;               /* safe state of this start (plugin_load) */
