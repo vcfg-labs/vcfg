@@ -92,6 +92,7 @@ regenerates `classic/source/shaders.h` on every build.
    - `fade_hi`: a frame whose overall brightness changes by more than 8 % is blended as a fade even while the camera
      moves (a dark fade with noisy motion vectors is no longer warped with them). `fade_hi:` line in `probe.log`,
      `fade_hi frames` on the `FRAMES` lines.
+   The app keeps these keys (and `force_fg`) when it saves the game's settings.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in
