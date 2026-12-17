@@ -95,9 +95,9 @@ int main(void)
     {
         /* files of one title: memo = scanout-<t>.early, classic = classic-<t>.auto, nopool = netpool-<t>.nopool */
         int memo = 0, classic = 0, nopool = 0, reserve = 0;
-        /* the launch: boot step; reached = got to frame 120; refused / why_lowmem / short = its frame-120 outcome */
+        /* the launch (base PS4: a failed start counts only if it held the reserve, g_ss_prev_took): boot step; reached = got to frame 120; refused / why_lowmem / short = its frame-120 outcome */
 #define LAUNCH(EN, REACHED, REFUSED, LOWMEM, SHORT) do { \
-            int prev = !last_reached, st = ss_boot_step(EN, memo, prev), memo_boot = 0; reserve = 0; \
+            int prev = !last_reached && reserve, st = ss_boot_step(EN, memo, prev), memo_boot = 0; reserve = 0; \
             if (st == SS_DROP_CLASSIC) { memo = 0; classic = 1; nopool = 1; } \
             else if (st == SS_TAKE) { memo_boot = 1; reserve = ss_want(1, 1, 1, 0, 0, 0, prev, 0); } \
             last_reached = (REACHED); \
@@ -125,6 +125,10 @@ int main(void)
         ASSERT(memo == 1 && reserve == 1);
         LAUNCH(1, 1, 0, 0, 0);                         /* next start */
         ASSERT(memo == 0 && classic == 1 && nopool == 1 && reserve == 0);
+        /* 4b: a start without the reserve dies (FG path CLASSIC, memo kept): the memo is not blamed, the next start takes it */
+        memo = 1; classic = 0; nopool = 0; last_reached = 0; reserve = 0;
+        LAUNCH(1, 1, 0, 0, 0);
+        ASSERT(memo == 1 && classic == 0 && nopool == 0 && reserve == 1);
         /* 5: a refusal that is not the scanout (pool did not hold every group / not LOWMEM): as before */
         memo = 0; classic = 0; nopool = 0; last_reached = 1;
         LAUNCH(1, 1, 1, 1, 0); ASSERT(memo == 0 && classic == 1);
@@ -152,8 +156,8 @@ int main(void)
         /* LAUNCH model with the seed: memo / stamp / classic / nopool / miss files of one title */
         int memo = 0, stamp = 0, classic = 0, nopool = 0, miss = 0, last_reached = 1, reserve = 0, crash = 0;
 #define LAUNCH_SEED(REACHED, REFUSED, LOWMEM, SHORT) do { \
-            int prev = !last_reached; reserve = 0; \
-            if (ss_seed_step(1, 1, 0, memo, stamp, prev, 0)) { memo = 1; stamp = 1; } \
+            int fail = !last_reached, prev = fail && reserve; reserve = 0; \
+            if (ss_seed_step(1, 1, 0, memo, stamp, fail, 0)) { memo = 1; stamp = 1; } \
             int st = ss_boot_step(1, memo, prev), memo_boot = 0; \
             if (st == SS_DROP_CLASSIC) { \
                 memo = 0; \
@@ -192,7 +196,11 @@ def core_at(rev):
     main = tn.MAIN_C if rev is None else tp.show(rev, "classic/source/main.c")
     core = tp.np_core_at(rev)
     if "/* scanout_share core */" in main:
-        core += tn.between(main, "/* scanout_share core */", "/* end scanout_share core */")
+        ss = tn.between(main, "/* scanout_share core */", "/* end scanout_share core */")
+        if "// BETADEF: a beta build" in ss:
+            # the flag readers (kernel file calls) now sit between ss_flag_text and ss_want: only the pure steps here
+            ss = tn.between(ss, "/* scanout_share core */", "// BETADEF: a beta build") + ss[ss.index("static int ss_want("):]
+        core += ss
     return core
 
 
@@ -239,15 +247,25 @@ def seed_static_checks():
     print("scanout_share seed static checks: passed")
 
 
+def ordered(src, *anchors):
+    """Every anchor exists exactly once in src and they come in this order (a missing one fails, never a find() of -1)."""
+    for a in anchors:
+        assert src.count(a) == 1, f"{src.count(a)} x {a!r}"
+    pos = [src.find(a) for a in anchors]
+    return pos == sorted(pos)
+
+
 def static_checks():
     m = tn.MAIN_C
+    pl = m[m.index("plugin_load(s32 argc, const char *argv[])"):]
+    np_install = "np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());"
     # SCANOUT-b: the reserve is taken only with the learned memo
     blk0 = tn.between(m, "        {\n            int ss_flag = ", "if (want) ss_take_reserve();")
     assert "g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0" in blk0, "reserve only with scanout-<title>.early"
-    pl0 = m[m.find("s32 attr_public plugin_load("):]
-    assert 0 < pl0.find("ss_boot_step(g_ss_enabled, memo, ss_fail)") < pl0.find("np_install(cv_classic_title())"), \
-        "a crashed reserved start goes classic before the netpool / canvas choice"
-    assert pl0.find("g_ss_prev_fail = 1;") < pl0.find("ss_boot_step("), "boot marker first"
+    assert ordered(pl, "g_ss_prev_fail = 1;", "g_ss_prev_took = safe_marker(0) == 2;",
+                   "int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;",
+                   "int st = ss_boot_step(g_ss_enabled, memo, ss_fail);", np_install), \
+        "boot marker first, then a crashed reserved start goes classic before the netpool / canvas choice"
     rf = tn.between(m, "static void safe_refuse(const char *why)", "\n}\n")
     assert rf.find("ss_on_refuse(why)") < rf.find("release_early_mem();"), "learn before the reserve is released"
     assert "strcmp(why, \"60FPS NATIVE\") != 0 && !ss_early) {" in rf, "no .nopool when .early was written"
@@ -263,23 +281,27 @@ def static_checks():
     assert "g_safe_active = 1;\n    if (g_canvas_mode && g_ss_memo_boot)" in m, "success line keeps the memo"
     h = (tn.SRC / "debug_hooks.h").read_text(encoding="utf-8")
     base_h = tp.show(BASE, "classic/source/debug_hooks.h")
-    # with g_ss_held == 0 the hook is the base expression
-    off = h.replace("(!g_pre_mem || g_ss_held) && g_cfg.shave_mode != 1", "!g_pre_mem && g_cfg.shave_mode != 1")
-    off = off.replace("CV_BOOT_RESERVE - ((g_ss_held && g_pre_mem) ? g_pre_size : 0u);", "CV_BOOT_RESERVE;")
-    for add in ("// scanout_share (main.c \"scanout_share core\"): 1 once plugin_load took the 8 MB display reserve of a canvas start\n"
-                "// (g_pre_mem). The canvas boot reserve below then reports only the rest of the canvas budget.\n"
-                "static int g_ss_held = 0;\n",
-                "                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported\n"):
-        assert off.count(add) == 1, add
-        off = off.replace(add, "")
-    assert off == base_h, "debug_hooks.h: with g_ss_held 0 the base code"
+    # With g_ss_held == 0 the canvas reserve is the base expression. Compared: the hook from its first line to the end of
+    # the canvas branch. The rest of the file moved on since BASE for other features, so there g_ss_held must not occur.
+    hook = ("int32_t sceKernelAvailableDirectMemorySize_hook(", "        // If g_pre_mem is not yet held (e.g. shave_mode=2")
+    now = tn.between(h, *hook)
+    off = now
+    for new, old in (("(!g_pre_mem || g_ss_held) && g_cfg.shave_mode != 1", "!g_pre_mem && g_cfg.shave_mode != 1"),
+                     ("CV_BOOT_RESERVE - ((g_ss_held && g_pre_mem) ? g_pre_size : 0u);", "CV_BOOT_RESERVE;"),
+                     ("                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported\n", "")):
+        assert off.count(new) == 1, new
+        off = off.replace(new, old)
+    assert off == tn.between(base_h, *hook), "debug_hooks.h: with g_ss_held 0 the base canvas reserve"
+    decl = "static int g_ss_held = 0;\n"
+    assert h.count(decl) == 1 and now.count("g_ss_held") == 2
+    assert h.count("g_ss_held") == 3, "debug_hooks.h: g_ss_held only in its definition and the canvas reserve"
     assert h.count("g_ss_held = 1") == 0 and m.count("g_ss_held = 1;") == 1, "set only after the reserve was mapped"
     blk = tn.between(m, "        {\n            int ss_flag = ", "if (want) ss_take_reserve();")
     assert "(m == 8 && !g_bench_enabled && g_canvas_mode && g_ss_memo_boot)" in blk and "if (ss_flag) {" in blk
-    pl = m[m.find("s32 attr_public plugin_load("):]
-    assert pl.find("ss_take_reserve();") > pl.find("dev override: late_alloc active") > 0
-    assert pl.find("ss_take_reserve();") < pl.find("early display memory try"), "before the classic early block"
-    assert pl.find("ss_take_reserve();") > pl.find("np_install(cv_classic_title())"), "after the netpool is armed"
+    assert ordered(pl, np_install, "dev override: late_alloc active", "if (want) ss_take_reserve();",
+                   "if (g_ss_held) safe_marker(3);", "early display memory try"), \
+        "the reserve: after the netpool is armed, before the classic early block, marked for the next start once held"
+    assert pl.count("ss_take_reserve();") == 1
     take = tn.between(m, "static void ss_take_reserve(void)", "static int mbufs_ready(")
     assert "0x200000, 3 /*WC_GARLIC*/" in take and "0x33, 0, phys, 0x200000" in take and "g_own_alloc++" in take
     assert "sceKernelReleaseDirectMemory(phys, SS_RESERVE)" in take, "a failed map gives the block back"
