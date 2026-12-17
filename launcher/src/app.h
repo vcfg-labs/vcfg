@@ -139,6 +139,7 @@ typedef struct {
     int tab, sel, detail, row;
     Settings defaults;
     int overlay_pos, overlay_detail, overlay_opacity;   // shared overlay style
+    int overlay_only;                                    // 1 = a game with FG off and its overlay on keeps the classic plugin for the counter only (issue #41)
     uint32_t menu_combo;                                 // in-game menu hotkey: pad button mask (overlay/menu_combo.h), preset or recorded, L3 + R3 by default
     int rec; uint32_t rec_prev, rec_peak;                // recording of the hotkey: Cross starts, Cross saves; buttons held last frame / largest set of the latest press
     char rec_msg[64];                                    // result of the last recording, shown next to the hotkey

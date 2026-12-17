@@ -84,6 +84,7 @@ typedef struct {
     int fg_path;         // ENGSEL: 0 = AUTO (default), 1 = NEW (canvas), 2 = CLASSIC 2.36 (fgpath.h), read at start
     int force_fg;        // 0 = off (default), 1 = FG even on a game that runs a stable native 60 (paced to 30, forcefg core)
     int audio_fix_ini;   // 1 = audio_fix set in config.ini / config-<TITLE>.ini (the user's): wins over the adapt audio_fix_off latch
+    int overlay_only;    // 0 = off (default), 1 = with framegen=0 and overlay>0: only the counter overlay, no FG set-up (issue #41)
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
@@ -586,6 +587,10 @@ static inline void pyr_cache_invalidate(void)
 static int g_sh8_ok = 0;
 static int g_opt_phase = 0, g_opt_early = 0, g_opt_marker = 0;
 static volatile int g_fg_off = 0;
+// Overlay-only start (issue #41, config overlay_only=1 with framegen=0 and overlay>0): plugin_load takes no early memory
+// and no FG path, frame 120 activates without display buffers or SetFlipRate(0), and only the post-only pass draws the
+// counter on the game's own buffer (GPU block + work block from gpu_init). Read once at start, never changes.
+static int g_ov_only = 0;
 static uint8_t *g_dump_mem = NULL;
 static volatile int g_dump_req = 0;
 static volatile uint32_t g_dump_frame = 0;
@@ -3136,6 +3141,7 @@ static void cfg_defaults(fg_config_t *c)
     c->fg_path        = 0;
     c->force_fg       = 0;
     c->audio_fix_ini  = 0;
+    c->overlay_only   = 0;
     cfg_apply_title_defaults(c);
 }
 
@@ -3206,6 +3212,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "menu_hold_ms") == 0) c->menu_hold_ms = val < 500 ? 500 : (val > 10000 ? 10000 : val);
                 else if (strcmp(key, "menu_opacity") == 0) c->menu_opacity = val < 20 ? 20 : (val > 100 ? 100 : val);
                 else if (strcmp(key, "overlay") == 0) c->overlay = val < 0 ? 0 : (val > 8 ? 8 : val);
+                else if (strcmp(key, "overlay_only") == 0) c->overlay_only = (val != 0);
                 else if (strcmp(key, "menu_combo") == 0) c->menu_combo = menu_combo_sanitize((uint32_t)val);   // table only, else L3+R3
             }
         }
@@ -3715,7 +3722,9 @@ static void load_early_adapt_cfg(void)
     g_cfg.dbg_rec_shift = c.dbg_rec_shift;
     g_cfg.pro_try       = c.pro_try;
     g_cfg.fg_path       = c.fg_path;
+    g_cfg.overlay_only  = c.overlay_only;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
+    g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
     g_fg_off           = !c.framegen;
     forcefg_sync_boot(c.fps_lock, -1);
 }
@@ -6247,6 +6256,15 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (!g_fmt_supported) { char w[24]; snprintf(w, sizeof(w), "FMT 0x%x", g_attr.format); safe_refuse(w); return; }
+    if (g_ov_only) {
+        // overlay_only: no display buffers, no RegisterBuffers, the game's flip rate stays; gpu_init takes the GPU and
+        // work blocks on the next submit and the post-only pass draws the counter on the game's own buffer
+        release_early_mem();
+        g_safe_active = 1;
+        STAGE("safe mode frame %u: overlay_only -> counter overlay only, no FG set-up (no display buffers)", g_flips);
+        lg("safe mode: overlay_only at frame %u: counter overlay only, no FG buffers\n", g_flips);
+        return;
+    }
     int pro_cv_ok = 0;   // PROTRY: a Pro start the normal canvas path may take (prodiag.h pro_gate); always 0 on a base PS4
 #ifdef PRODIAG_ENABLED
     if (g_is_neo > 0 && g_canvas_mode) {
@@ -7365,6 +7383,7 @@ static void cfg_save_game_ini(void)
     fprintf(f, "menu_combo = %u\n", (unsigned)menu_combo_sanitize(c.menu_combo));
     if (c.pro_try) fprintf(f, "pro_try = 1\n");                      // launcher 06 BETA keys: kept by a menu save
     if (c.fg_path) fprintf(f, "fg_path = %d\n", c.fg_path);
+    if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
     fflush(f);
     fclose(f);
@@ -8779,7 +8798,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                     g_fg60_left = 0;
                     g_detected_60fps = 0;
                     g_inert_reason[0] = 0;
-                    if (g_known_game && !g_menu_open) { g_cfg.framegen = 1; g_fg_off = 0; }
+                    if (g_known_game && !g_menu_open && !g_ov_only) { g_cfg.framegen = 1; g_fg_off = 0; }
                     g_last_disk_hash = 0;
                     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh));
                     lg("auto-detect: game dropped to %.1f fps (30 fps class) -> FrameGen auto-enabled\n", rfps);
@@ -9685,6 +9704,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     else if (!fg_res_supported(g_bw, g_bh)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: RES %ux%u", g_bw, g_bh);
     else if (g_detected_60fps && g_fg_off && g_inject_on != 8 && g_mbuf_state == 0) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");   // never tried: the real cause, not NO MBUF
     else if (!g_cfg.framegen && g_fg_off && g_inject_on != 8 && g_mbuf_state == 0) snprintf(g_inert_reason, sizeof(g_inert_reason), "FG OFF (CONFIG)");   // framegen=0 in the config: mbufs were never tried
+    else if (g_ov_only && g_inject_on == 8) snprintf(g_inert_reason, sizeof(g_inert_reason), "OVERLAY ONLY");   // FG never set up
     else if (!mbufs_ready(handle)) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO MBUF (%d)", g_nbuf);
     else if (g_detected_60fps && g_fg_off) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
     else g_inert_reason[0] = 0;
@@ -9958,7 +9978,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 break;
             }
         }
-        if (!hib_skip && dcb_valid && g_gpu_state == 0 && mbufs_ready(handle)) gpu_init();
+        if (!hib_skip && dcb_valid && g_gpu_state == 0 && (mbufs_ready(handle) || (g_ov_only && g_safe_active))) gpu_init();
         if (cusa04529_audio_title() && (g_flips == INJECT_AFTER_FLIPS || g_flips == 600u))
             a10249_log_budget(g_flips == INJECT_AFTER_FLIPS ? "f:120" : "f:600");
         if (dcb_valid && g_gpu_state == 1) {
@@ -10933,7 +10953,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     }
 
     if (g_inject_on && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
-        if (!hib_skip && g_gpu_state == 0 && mbufs_ready((uint32_t)handle)) gpu_init();
+        if (!hib_skip && g_gpu_state == 0 && (mbufs_ready((uint32_t)handle) || (g_ov_only && g_safe_active))) gpu_init();
         if (g_gpu_state == 1) {
             uint32_t slot = vf & 3u;
             int dcb8 = g_inject_on == 8 && g_gpu_sz == GPU_SZ;
@@ -13037,14 +13057,14 @@ int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
     static uint32_t s_sfr_n;   // some games call SetFlipRate every frame: only the first calls (or rate changes) are logged
     int sfr_log = (s_sfr_n < 4 || rate != g_game_flip_rate) ? (int)++s_sfr_n : 0;
     if (sfr_log) {
-        lg("SetFlipRate handle=%d rate=%d%s\n", handle, rate, (want4 && (!g_safe || g_safe_active)) ? " -> forced 0 (mode 4/8: 60 Hz output, we pace the game ourselves)" : "");
-        STAGE("SetFlipRate enter: handle=%d rate=%d%s", handle, rate, (want4 && (!g_safe || g_safe_active)) ? " -> 0" : "");
+        lg("SetFlipRate handle=%d rate=%d%s\n", handle, rate, (want4 && !g_ov_only && (!g_safe || g_safe_active)) ? " -> forced 0 (mode 4/8: 60 Hz output, we pace the game ourselves)" : "");
+        STAGE("SetFlipRate enter: handle=%d rate=%d%s", handle, rate, (want4 && !g_ov_only && (!g_safe || g_safe_active)) ? " -> 0" : "");
     }
     if (vcfg_in_family(g_title_id, "CUSA18534") && g_game_flip_rate >= 0 && rate == g_game_flip_rate) {
         return 0;
     }
     g_game_flip_rate = rate;   // safe mode: the game's own rate stays until the late set-up succeeded
-    if (want4 && (!g_safe || g_safe_active)) rate = 0;
+    if (want4 && !g_ov_only && (!g_safe || g_safe_active)) rate = 0;   // overlay_only: no pacing, the game's rate
     if (!Detour_sceVideoOutSetFlipRate.StubPtr ||
         *(const uint16_t *)(uintptr_t)Detour_sceVideoOutSetFlipRate.StubPtr == 0x0000u) {
         return 0;
@@ -13295,6 +13315,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 safe_marker(1);
                 STAGE("safe mode: title %s in state=0 -> universal early pipeline active (boot marker armed until frame %d)",
                       g_title_id, INJECT_AFTER_FLIPS);
+            }
+            if (g_ov_only && m == 8 && !g_safe_never) {
+                // overlay_only (issue #41): m = 0 skips every FG boot step below (Pro try, FG path, netpool, canvas,
+                // game vectors, shave14, early display / GPU / work memory); frame 120 reads the mode again
+                g_safe = 1;
+                g_vq_on = 0;
+                m = 0;
+                STAGE("overlay_only: framegen=0 with the overlay on -> no FG set-up, no early memory, counter overlay only");
             }
         }
         g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();

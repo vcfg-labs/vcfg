@@ -82,6 +82,14 @@ regenerates `classic/source/shaders.h` on every build.
    stays 20) and FG generates up to 60. The FG row then says `forced on 60 fps game` and `probe.log` gets one
    `FORCEFG: native 60 seen ..., FG kept on (force_fg=1)` line. Safety exits still win (no FG buffers, low memory,
    crash counter, the GPU budget governor). The app keeps the key when it saves the game's settings.
+5. **Overlay only** (FPS counter with FG off): in the app, **03 OVERLAY → With FG off** switches between
+   `NO PLUGIN` (default, the game runs without VCFG) and `OVERLAY ONLY` (`overlay_only = 0|1` in
+   `vcfg_launcher.ini`, default 0). With `OVERLAY ONLY`, a game whose FG is off and whose overlay is on keeps the
+   classic plugin mapped (also for new-engine games); the app writes `overlay_only = 1` to
+   `/data/bb_probe/config-<TITLE>.ini`. The plugin then sets up no frame generation: no FG buffers, no early memory
+   reserve, no flip-rate change, and FG cannot be turned on from the in-game menu. It only draws the counter
+   (a GPU block of ~128 KB, a work block of ~1.6 MB and the overlay bitmap). `probe.log` gets an `overlay_only:` line
+   at start. The game card shows `OVERLAY ONLY`.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in
