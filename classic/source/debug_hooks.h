@@ -220,6 +220,8 @@ static int g_hib_cv_vain = 0;   // this hibernation already waited in vain for a
 static volatile uint32_t *g_done = NULL;
 static volatile uint32_t g_last_seq = 0;
 static volatile uint32_t g_gpu_drain_waits = 0;
+// Render threads inside the FG submit critical section (fg_submit_try_enter .. fg_submit_leave in main.c).
+static volatile int g_fg_submitting = 0;
 
 // ---- audio_fix deferred tail & helper state (the Variant C deferred tail is CUSA10249 only; see handle_game_map_inner) ----
 static int g_c10249_tail_pending = 0;
@@ -1153,6 +1155,12 @@ static void valve_hibernate_and_drain_gpu(void)
     __atomic_store_n(&g_hibernated_at_flip, tot_flips ? tot_flips : 1u, __ATOMIC_RELEASE);
     g_hibernated_releases_base = __atomic_load_n(&g_dbg_releases, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_mem_hibernating, 1, __ATOMIC_SEQ_CST);
+    // A render thread that passed the hibernation gate before the store above may still be building or queueing
+    // a command buffer that reads g_work. Wait until it has published g_last_seq and left, then drain.
+    for (int sub_i = 0; sub_i < 160; sub_i++) {
+        if (__atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST) == 0) break;
+        sceKernelUsleep(500);
+    }
     if (tot_flips > 0 || g_gpu_state > 0) {
         for (int wait_i = 0; wait_i < 50; wait_i++) {
             volatile uint32_t *done_ptr = (volatile uint32_t *)__atomic_load_n(&g_done, __ATOMIC_ACQUIRE);

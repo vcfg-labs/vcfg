@@ -1149,12 +1149,13 @@ static void release_early_work(void)
 {
     if (canvas_release_blocked()) return;
     if (g_canvas_mode) canvas_forget_pool();
+    // Clear g_work before the block goes away, so fg_submit_try_enter never sees a pointer to freed memory.
+    __atomic_store_n(&g_work, (uint8_t *)NULL, __ATOMIC_RELEASE);
 #ifdef VCFG_NP_STATE_DEFINED
     canvas_work_free("work");
 #else
     free_dm_block(&g_pre_work, &g_pre_work_phys, &g_pre_work_sz, "work");
 #endif
-    g_work = NULL;
     g_work_garlic = 0;
     pyr_cache_invalidate();
     // safe_refuse, ladder_enter_scan_only, shutdown: the FlexibleMemory work block is gone, the overlay may use
@@ -1569,6 +1570,29 @@ static int on_sub_hibernation_gate(uint32_t cur_flips)
     if (try_recover_hibernated_work_at(cur_flips)) return 0;
     pyr_cache_invalidate();
     return 1;
+}
+
+// Enter the FG command-buffer submit critical section after the pre-submit pacing. The counter goes up before the
+// SEQ_CST re-check of the gate, paired with the gate store and the g_fg_submitting wait in
+// valve_hibernate_and_drain_gpu: either this thread sees the gate and passes the game frame through, or the valve
+// waits for it to leave and then drains its work before it frees g_work. hib_entered: the entry gate already saw
+// hibernation and chose to go on (canvas OSD), so only g_work is re-checked. Returns 0 when the caller must submit
+// the untouched game frame.
+static int __attribute__((unused)) fg_submit_try_enter(int needs_work, int hib_entered)
+{
+    __atomic_add_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST);
+    int hib = !hib_entered && __atomic_load_n(&g_mem_hibernating, __ATOMIC_SEQ_CST);
+    int no_work = needs_work && __atomic_load_n(&g_work, __ATOMIC_ACQUIRE) == NULL;
+    if (hib || no_work) {
+        __atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return 1;
+}
+
+static void __attribute__((unused)) fg_submit_leave(void)
+{
+    __atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_RELEASE);
 }
 
 // Fast-path FG submit entry helper used by the rendering hook and unit-test harness:
@@ -10463,6 +10487,15 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     t_p1 = sceKernelGetProcessTime();
                 }
+                if (!fg_submit_try_enter(can_fg8, hib_skip)) {
+                    pyr_cache_invalidate();
+                    uint64_t t_sub_hib = sceKernelGetProcessTime();
+                    g_last_submit_enter_t = t_sub_hib;
+                    lat_fifo_push(index, flipArg, t_hook_in, t_sub_hib, pace_pre ? (t_p1 - t_p0) : 0ull);
+                    int32_t rc_hib = gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
+                    g_rel_t = sceKernelGetProcessTime();
+                    return rc_hib;
+                }
                 uint64_t t_s1 = t_p1;
                 if ((!g_canvas_mode || cv_built) && can_fg8 && want_fg && !g_fg_off && raw_dt_us <= 66667ull) {
                     if (!g_canvas_mode && (g_cfg.preset != 1 || !g_fast_pace) && !(VCFG_2BUF_TEST == 3 && tb_title() && g_pcopy_on)) {
@@ -10527,6 +10560,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     if (g_is_neo > 0 && rc == 0 && r2 == 0) pro_cv_note_good_fg_frame();
                     if (g_flips < INJECT_AFTER_FLIPS + 12) lg("mode4 #%u: gnm flip(mid idx %u)=0x%08x, gnm flip(cur idx %u)=0x%08x\n", g_flips, flip_idx, (unsigned)rc, index, (unsigned)r2);
                 }
+                fg_submit_leave();
                 if (!pace_pre) {
                     if (g_cfg.fps_lock == 20) pace_hz(20);
                     else if (g_cfg.fps_lock == 60 && !second_flip) pace_hz(60);
@@ -11012,6 +11046,17 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                     vo_t_p1 = sceKernelGetProcessTime();
                 }
+                if (!fg_submit_try_enter(can_fg8, hib_skip)) {
+                    pyr_cache_invalidate();
+                    uint64_t vo_t_hib = sceKernelGetProcessTime();
+                    g_vo_last_submit_enter_t = vo_t_hib;
+                    lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull);
+                    int32_t vr_hib = vo_submit_flip_raw(handle, index, mode, arg);
+                    gv_note_flip_dt(t_hook_in);
+                    gv_frame_end();
+                    if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
+                    return vr_hib;
+                }
                 uint64_t vo_t_s1 = vo_t_p1;
                 if ((!g_canvas_mode || cv_built) && can_fg8 && want_fg && !g_fg_off && raw_dt_us <= 66667ull) {
                     if (!g_canvas_mode && g_cfg.preset != 1) {
@@ -11057,6 +11102,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                         lg("vout fg #%u: flip(mid %u)=0x%08x flip(real %u)=0x%08x\n",
                            vf, flip_idx, (unsigned)vr1, show_idx, (unsigned)vr2);
                 }
+                fg_submit_leave();
                 if (!pace_pre) {
                     if (g_cfg.fps_lock == 20) pace_hz(20);
                     else if (g_cfg.fps_lock == 60 && !second_flip) pace_hz(60);
