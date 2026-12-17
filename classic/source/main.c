@@ -5903,6 +5903,7 @@ static void classic_memo_path(char *out, size_t cap)
 static int g_memo_boots = 0;
 // ENGSEL (fgpath.h): the launcher's FG path asked (fg_path in config-<CUSA>.ini), the one this start uses, why not
 static int g_fgp_want = 0, g_fgp = 0;
+static int g_fgp_base = 0;   // CLASSIC came from fgp_base_classic (built-in list, base PS4), not from the launcher
 static const char *g_fgp_why = 0;
 static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title, int np_armed)
 {
@@ -7456,6 +7457,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     else if (g_pro_cls && !strcmp(g_cv_fail_tag, "CANVAS RES")) vs_str(ar, sizeof(ar), "PRO_RES_TO_CLASSIC");
     else if (g_cfg.fg_path == FGP_NEW && g_fgp_want == FGP_CLASSIC && g_is_neo > 0) vs_str(ar, sizeof(ar), "FG_PIN_CLASSIC");
     else if (!on && !hold) vs_reason_from_inert(ar, inert, s->w, s->h);
+    else if (g_fgp_base) vs_str(ar, sizeof(ar), "FG_BASE_CLASSIC");
     vs_str(s->apply_reason, sizeof(s->apply_reason), ar);
     char plan[sizeof(g_mem_plan_str)];   // beta21 memory items (BETA21_MEMORY_DESIGN 8.3)
     snprintf(plan, sizeof(plan), "%.*s", (int)sizeof(g_mem_plan_str) - 1, g_mem_plan_str);
@@ -9284,6 +9286,7 @@ static void ladder_finish_frame120(uint32_t handle)
             strike = np_strike_read();
 #endif
             if (g_is_neo > 0 && g_pro_cls_why) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (PS4 Pro: %s)", g_pro_cls_why);
+            else if (g_fgp == FGP_CLASSIC && g_fgp_base) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (built-in classic default, base PS4)");
             else if (g_fgp == FGP_CLASSIC) snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)");
             else snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (%s%s)",
                      g_ladder_cv_denied ? "canvas denied for title" : (cv_classic_title() ? "cv_classic_title" : "AUTO classic"),
@@ -9417,7 +9420,7 @@ static void ladder_finish_frame120(uint32_t handle)
     // ENGSEL: a launcher FG path other than AUTO is named at the front of the reason (AUTO lines stay as they were)
     char fgp_pre[64];
     fgp_pre[0] = 0;
-    if (g_fgp_want != FGP_AUTO)
+    if (g_fgp_want != FGP_AUTO && !g_fgp_base)   // the built-in base PS4 default names itself in the reason
         snprintf(fgp_pre, sizeof(fgp_pre), "[fg_path %s %s%s] ", fgp_name(g_fgp_want),
                  g_fgp == g_fgp_want ? "honoured" : "-> AUTO: ", g_fgp == g_fgp_want ? "" : (g_fgp_why ? g_fgp_why : "?"));
     lg("LADDER step %d (%s): %s%s | DM free 64K=0x%zx 2M=0x%zx ours=0x%zx flex=0x%zx pool=%uMB fmt=0x%x %ux%u 60fps=%d\n",
@@ -13182,6 +13185,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         const char *fgp_why = 0, *fgp_pin_why = 0;
         int fg_want = fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why);
         if (fgp_pin_why) STAGE("fg_path NEW ignored: %s (PS4 Pro): classic 2.36", fgp_pin_why);
+        const char *fgp_base_why = 0;
+        fg_want = fgp_base_classic(fg_want, g_is_neo, m == 8 && !g_bench_enabled && cv_base_classic_title(), &fgp_base_why);
+        if (fgp_base_why) STAGE("fg_path AUTO -> CLASSIC for %s: %s (built-in list): classic 2.36 from plugin_load, "
+                                "no canvas, no netpool", g_title_id, fgp_base_why);
+        g_fgp_base = fgp_base_why != 0;
         int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);
         g_fgp_want = fg_want;
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
@@ -13306,6 +13314,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
+                  fp == FGP_CLASSIC && g_fgp_base ? "built-in classic default, base PS4" :
                   fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :
                   cv_denied ? "canvas denied for title (known GPU fault)" :
                   has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
