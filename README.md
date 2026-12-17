@@ -82,6 +82,10 @@ regenerates `classic/source/shaders.h` on every build.
    stays 20) and FG generates up to 60. The FG row then says `forced on 60 fps game` and `probe.log` gets one
    `FORCEFG: native 60 seen ..., FG kept on (force_fg=1)` line. Safety exits still win (no FG buffers, low memory,
    crash counter, the GPU budget governor). The app keeps the key when it saves the game's settings.
+   **Experimental keys** (no menu row, default 0 = off; set `key = 1` by hand in
+   `/data/bb_probe/config-<TITLE>.ini`):
+   - `post_budget`: while real frames come late in FG Quality, Enhance AA and Sharpness step down by themselves and
+     come back when the lateness stops (`post budget:` lines in `probe.log`). Never in canvas mode.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in
