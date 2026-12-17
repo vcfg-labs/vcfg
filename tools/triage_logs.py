@@ -387,8 +387,15 @@ def _extract_single_boot_section(boot_txt: str) -> dict[str, Any] | None:
     }
 
 
-def extract_all_boot_traces(text: str) -> list[dict[str, Any]]:
-    """Extract all deterministic DirectMemory + RegisterBuffers boot traces from a log or bundle."""
+PASSIVE_BOOT_RE = re.compile(r"passive state|hooks only observe")
+
+
+def extract_all_boot_traces(text: str, mark_passive: bool = False) -> list[dict[str, Any]]:
+    """Extract all deterministic DirectMemory + RegisterBuffers boot traces from a log or bundle.
+
+    With mark_passive, each trace gets "passive": True/False, decided from its own boot section only
+    (the plugin held no memory in a passive boot, so a replay of it with an active plugin is meaningless).
+    The flag is off by default: the exported trace format is unchanged."""
     results: list[dict[str, Any]] = []
     boot_sec_re = re.compile(
         r"====\s*(?:boot stages|early start stages[^=]*)\s*\(/data/bb_probe/boot-(CUSA\d{5})\.txt[^=]*====\n(.*?)(?=\n[ \t]*====\s+|\Z)",
@@ -399,11 +406,15 @@ def extract_all_boot_traces(text: str) -> list[dict[str, Any]]:
         for m in matches:
             tr = _extract_single_boot_section(m.group(2))
             if tr and tr["title_id"] != "UNKNOWN":
+                if mark_passive:
+                    tr["passive"] = bool(PASSIVE_BOOT_RE.search(m.group(2)))
                 results.append(tr)
         return results
 
     tr = _extract_single_boot_section(text)
     if tr and tr["title_id"] != "UNKNOWN":
+        if mark_passive:
+            tr["passive"] = bool(PASSIVE_BOOT_RE.search(text))
         results.append(tr)
     return results
 
