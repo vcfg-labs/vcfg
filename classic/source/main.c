@@ -758,9 +758,10 @@ static int g_safe_early = 0;      // 1: this start takes its memory early (state
 static int g_safe_never = 0;      // 1: state 2, never touch the game
 static int g_ss_held;             // scanout_share: defined in debug_hooks.h (= 0), used by release_early_mem
 static int g_ss_prev_fail = 0;    // scanout_share: the previous start did not reach frame 120 (boot marker)
+static int g_ss_prev_took = 0;    // scanout_share: that failed start had taken the 8 MB reserve (boot marker says 'R')
 static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;   // mtime of that boot marker (-1 unknown)
 static int g_ss_enabled = 0;      // scanout_share: /data/bb_probe/scanout_share not '0' (read in plugin_load)
-static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load (a reserved start)
+static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load of a start that may take the reserve
 static int g_ss_miss_new = 0;     // scanout_share: this start wrote scanout-<title>.miss in plugin_load (kept at frame 120)
 static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
 static int g_ss_refused = -1;     // scanout_share: the frame-120 refusal step ran (-1 not yet, 1 wrote .early)
@@ -3986,7 +3987,9 @@ static int ss_seed_step(int enabled, int fam, int neo, int memo, int stamp, int 
 }
 #define SS_MEMO_STEPS 1   /* scanout-<title>.early lifecycle (SCANOUT-b) */
 enum { SS_NONE = 0, SS_TAKE, SS_DROP_CLASSIC, SS_WRITE_EARLY, SS_DROP };
-/* plugin_load: memo = scanout-<title>.early exists, prev_fail = the previous start did not reach frame 120 */
+/* plugin_load: memo = scanout-<title>.early exists, prev_fail = the previous start did not reach frame 120 and the
+   failure counts against the reserve. Base PS4: only when that start had really taken it (g_ss_prev_took). A CLASSIC
+   start, or a canvas one whose reserve failed, says nothing about the reserve, so .early stays. */
 static int ss_boot_step(int enabled, int memo, int prev_fail)
 {
     if (!enabled || !memo) return SS_NONE;
@@ -4431,16 +4434,20 @@ static void safe_state_write(int st)
     sceKernelWrite(fd, &c, 1);
     sceKernelClose(fd);
 }
-static int safe_marker(int op)   // 0 = exists?, 1 = create, 2 = remove
+// The marker's one byte says what the start did: '1' = armed, 'R' = it also took the scanout_share display reserve. It
+// lives and dies with the marker, so the next start of any FG path reads it once, and a frame-120 start removes it.
+static int safe_marker(int op)   // 0 = exists? (2 = with 'R'), 1 = create, 2 = remove, 3 = create with 'R'
 {
     char p[64];
     safe_path(p, sizeof(p), "boot");
     if (op == 2) { sceKernelUnlink(p); return 0; }
-    int fd = sceKernelOpen(p, op == 1 ? 0x601 : 0, 0666);
+    int fd = sceKernelOpen(p, op ? 0x601 : 0, 0666);
     if (fd < 0) return 0;
-    if (op == 1) sceKernelWrite(fd, "1", 1);
+    char c = op == 3 ? 'R' : '1';
+    if (op) sceKernelWrite(fd, &c, 1);
+    else if ((long)sceKernelRead(fd, &c, 1) != 1) c = '1';
     sceKernelClose(fd);
-    return 1;
+    return c == 'R' ? 2 : 1;
 }
 
 // adapt ini line l sets key (oom_fg_off_expire)
@@ -13032,6 +13039,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             int st = safe_state_read();
             if (safe_marker(0)) {
                 g_ss_prev_fail = 1;
+                g_ss_prev_took = safe_marker(0) == 2;
                 {
                     char bp[64];
                     OrbisKernelStat bst;
@@ -13156,7 +13164,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
             int memo = g_ss_enabled ? ss_memo_read() : 0;
-            int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);
+            // a Pro never takes the reserve: there every failed start counts, as before
+            int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;
+            int st = ss_boot_step(g_ss_enabled, memo, ss_fail);
             if (ss_passive) {
                 g_ss_enabled = 0;
                 if (st == SS_TAKE) st = SS_NONE;   // passive start: no reserve, .early kept for a later active start
@@ -13185,10 +13195,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                       "and netpool-%s.nopool written (classic from this start%s)",
                       ss_crash ? "crashed" : "ended silently again (scanout-.miss)", INJECT_AFTER_FLIPS, g_title_id,
                       g_title_id, g_title_id, ss_passive ? "; passive now, safe state 2" : "");
+            } else if (st == SS_TAKE && fp == FGP_CLASSIC && g_is_neo <= 0) {
+                STAGE("scanout_share: " LOG_DIR "/scanout-%s.early present, FG path CLASSIC -> no early display reserve, "
+                      ".early kept for a canvas start", g_title_id);
             } else if (st == SS_TAKE) {
                 g_ss_memo_boot = 1;
-                STAGE("scanout_share: " LOG_DIR "/scanout-%s.early present -> this start tries the early display reserve",
-                      g_title_id);
+                STAGE("scanout_share: " LOG_DIR "/scanout-%s.early present -> early display reserve if this start takes "
+                      "the canvas", g_title_id);
             } else if (!g_ss_enabled) {
                 STAGE("scanout_share: off (" SS_FILE " says 0)");
             }
@@ -13458,12 +13471,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             int ss_np = 1;   // the memo is the pool's evidence (it may be armed only at frame 120, auto step 2)
             if (ss_flag) {
                 int want = ss_want(ss_flag, g_canvas_mode, ss_np, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode,
-                                   g_ss_prev_fail, g_pre_mem != NULL);
+                                   g_ss_prev_took, g_pre_mem != NULL);
                 STAGE("scanout_share: memo + flag on (%s), canvas %d, netpool %d, shave_mode %d reg_mode %d, previous start %s -> %s",
                       SS_FILE, g_canvas_mode, ss_np, g_cfg.shave_mode, g_cfg.reg_mode,
-                      g_ss_prev_fail ? "did not reach frame 120" : "ok",
+                      g_ss_prev_took ? "did not reach frame 120 with the reserve" :
+                      g_ss_prev_fail ? "did not reach frame 120 (no reserve taken)" : "ok",
                       want ? "taking the 8 MB display reserve now" : "no early reserve");
                 if (want) ss_take_reserve();
+                if (g_ss_held) safe_marker(3);   // the next start counts a failure of this one against the reserve
             }
         }
 #ifdef PRODIAG_ENABLED

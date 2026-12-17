@@ -219,7 +219,7 @@ def seed_static_checks():
     m = tn.MAIN_C
     pl81 = m[m.find("plugin_load(s32 argc"):]
     seed = pl81.find("ss_seed_step(g_ss_enabled, ss_seed_title() && fp != FGP_CLASSIC, g_is_neo > 0")
-    assert 0 < seed < pl81.find("int memo = g_ss_enabled ? ss_memo_read() : 0;") < pl81.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)"), \
+    assert 0 < seed < pl81.find("int memo = g_ss_enabled ? ss_memo_read() : 0;") < pl81.find("ss_boot_step(g_ss_enabled, memo, ss_fail)"), \
         "seed before the memo read and ss_boot_step"
     assert pl81.find("g_is_neo = sceKernelIsNeoMode()") < seed, "g_is_neo is set before the seed"
     assert 'return vcfg_in_family(g_title_id, ISSUE81_FAMILY);' in tn.between(m, "static int ss_seed_title(void)", "\n")
@@ -245,7 +245,7 @@ def static_checks():
     blk0 = tn.between(m, "        {\n            int ss_flag = ", "if (want) ss_take_reserve();")
     assert "g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0" in blk0, "reserve only with scanout-<title>.early"
     pl0 = m[m.find("s32 attr_public plugin_load("):]
-    assert 0 < pl0.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)") < pl0.find("np_install(cv_classic_title())"), \
+    assert 0 < pl0.find("ss_boot_step(g_ss_enabled, memo, ss_fail)") < pl0.find("np_install(cv_classic_title())"), \
         "a crashed reserved start goes classic before the netpool / canvas choice"
     assert pl0.find("g_ss_prev_fail = 1;") < pl0.find("ss_boot_step("), "boot marker first"
     rf = tn.between(m, "static void safe_refuse(const char *why)", "\n}\n")

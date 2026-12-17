@@ -520,7 +520,7 @@ def check_fix3() -> None:
     assert 'LOG_DIR "/crash-%s.txt"' in rd, "evidence = the crash report crash_sig_handler writes"
     assert 'LOG_DIR "/crash-%s.txt", g_title_id' in HOOKS_H.split("static void crash_sig_handler", 1)[1][:1200]
     pl = MAIN_C[MAIN_C.find("plugin_load(s32 argc"):]
-    blk = between(pl, "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);", "} else if (st == SS_TAKE) {")
+    blk = between(pl, "int st = ss_boot_step(g_ss_enabled, memo, ss_fail);", "} else if (st == SS_TAKE) {")
     assert "int ss_crash = st == SS_DROP_CLASSIC ? ss_prev_crash_read() : 0;" in blk
     assert "int ss_miss = st == SS_DROP_CLASSIC && !ss_crash ? ss_miss_read() : 0;" in blk
     no_ev = between(blk, "if (st == SS_DROP_CLASSIC && !ss_boot_demote(ss_crash, ss_miss)) {", "} else if (st == SS_DROP_CLASSIC) {")
@@ -531,7 +531,7 @@ def check_fix3() -> None:
     assert "ss_memo_drop();" in ev and "classic_memo_write(g_cv_fail_tag, 0);" in ev and 'np_strike_write("SCANOUT_SHARE BOOT FAIL")' in ev
     assert "ss_miss_drop();" in ev
     # safe state 2 forces m = 0: the demotion file steps still run, no reserve
-    gate = between(pl, "int ss_passive = ", "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);")
+    gate = between(pl, "int ss_passive = ", "int st = ss_boot_step(g_ss_enabled, memo, ss_fail);")
     assert "m != 8 && m_cfg == 8 && g_safe_never;" in gate and "if ((m == 8 || ss_passive) && !g_bench_enabled) {" in gate
     assert pl.find("const int m_cfg = m;") < pl.find("m = 0;") < pl.find("int ss_passive = ")
     pas = between(pl, "if (ss_passive) {", "int ss_crash = ")
