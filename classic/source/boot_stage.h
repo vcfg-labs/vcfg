@@ -1,6 +1,6 @@
 // Crash-safe marks of the early game start (plugin_load, allocations, RegisterBuffers, SetFlipRate, GPU init, first
 // submits): LOG_DIR/boot-<TITLE>.txt, rewritten at every game start, always on (also with the debug log off).
-// One open/append/close per line with raw kernel calls (stdio inside plugin_load faults in libSceLibcInternal), at
+// One kept-open handle with raw kernel calls (stdio inside plugin_load faults in libSceLibcInternal), at
 // most BOOT_STAGE_MAX lines, so only the start is covered and frames never pay for it. If the game dies before
 // its first frame, the last line is how far the start got (the lg() queue and the flight recorder may not have
 // reached the disk). The app's bug report includes these files. Include after LOG_DIR and g_title_id.
@@ -14,6 +14,11 @@
 static volatile int g_boot_lines = 0;
 static volatile uint32_t g_boot_lock = 0;
 static volatile int g_in_crash = 0;
+// One handle per session, reused for every line: per-line opens fail once the title's asset loader has used up its
+// fds (CUSA01967: the boot log stopped mid-crisis while the klog and trace, both kept open, ran on). g_boot_opened
+// is set after the first successful open: every later (re)open appends, so a lost handle never truncates the log.
+static int g_boot_fd = -1;
+static int g_boot_opened = 0;
 
 // Keep the previous file as dst: only when src exists (a start that wrote nothing must not wipe the older evidence in dst);
 // rename replaces dst, so there is no unlink before it. 0 = rotated, 1 = src absent (nothing done), <0 = rename failed (its code).
@@ -71,12 +76,24 @@ static void boot_stage(const char *fmt, ...)
         snprintf(prev, sizeof(prev), LOG_DIR "/boot-%s.prev.txt", g_title_id);
         sceKernelMkdir(LOG_DIR, 0777);
         boot_rotate_prev(path, prev);   // a failure is not loggable here (boot_lock held): the new file simply starts fresh
+        if (g_boot_fd >= 0) { sceKernelClose(g_boot_fd); g_boot_fd = -1; }
+        g_boot_opened = 0;   // a new start: the first open truncates
     }
-    int fd = sceKernelOpen(path, cur_line == 0 ? 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/ : 0x209 /*O_WRONLY|O_CREAT|O_APPEND*/, 0666);
-    if (fd >= 0) {
-        sceKernelWrite(fd, line, (size_t)n);
-        if (cur_line + 1 == BOOT_STAGE_MAX) sceKernelWrite(fd, "(boot stage limit reached)\n", 27);
-        sceKernelClose(fd);
+    if (g_boot_fd < 0) {
+        g_boot_fd = sceKernelOpen(path, !g_boot_opened ? 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/ : 0x209 /*O_WRONLY|O_CREAT|O_APPEND*/, 0666);
+        if (g_boot_fd >= 0) g_boot_opened = 1;
+    }
+    if (g_boot_fd >= 0) {
+        if (sceKernelWrite(g_boot_fd, line, (size_t)n) < 0) {   // the handle went bad: reopen (append) once and retry this line
+            sceKernelClose(g_boot_fd);
+            g_boot_fd = sceKernelOpen(path, 0x209 /*O_WRONLY|O_CREAT|O_APPEND*/, 0666);
+            if (g_boot_fd >= 0) sceKernelWrite(g_boot_fd, line, (size_t)n);
+        }
+        if (g_boot_fd >= 0 && cur_line + 1 == BOOT_STAGE_MAX) {
+            sceKernelWrite(g_boot_fd, "(boot stage limit reached)\n", 27);
+            sceKernelClose(g_boot_fd);   // no line follows the limit: give the fd back to the title
+            g_boot_fd = -1;
+        }
     }
     if (got_lock) __atomic_store_n(&g_boot_lock, 0u, __ATOMIC_RELEASE);
 }
