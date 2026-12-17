@@ -752,10 +752,44 @@ def check_warp_baseline() -> None:
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
     assert diff <= set(WARP_BLOCK_SHA), f"shaders.h: other shaders changed vs b903226: {diff}"
+    print("5a warp_baseline: OK")
+
+
+def find_llc() -> "str | None":
+    """llc 22.1.8, the one shaders.h is generated with (VCFG_LLC, PATH or the LLVM 22 package); another version makes
+    other code for the same .ll, so it cannot check the header."""
+    for llc in (os.environ.get("VCFG_LLC"), shutil.which("llc"), shutil.which("llc-22"), "/usr/lib/llvm-22/bin/llc"):
+        if llc and pathlib.Path(llc).exists():
+            ver = subprocess.run([llc, "--version"], capture_output=True, text=True).stdout
+            if re.search(r"LLVM version 22\.1\.8\b", ver):
+                return llc
+    return None
+
+
+def check_warp_blocks() -> None:
+    """warp8 / warp8g in shaders.h: the pinned blocks, and what llc makes of the .ll files when llc 22.1.8 is here."""
+    cur = shader_blocks((SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"))
     for name, sha in WARP_BLOCK_SHA.items():
         got = hashlib.sha256(cur[name].encode()).hexdigest()
         assert got == sha, f"shaders.h: {name} is not the block generated from the proven {name}.ll ({got})"
-    print("5a warp_baseline: OK")
+    print("5b warp_blocks pinned: OK")
+    llc = find_llc()
+    if not llc:
+        print("5c warp_blocks rebuild: NOT RUN (no llc 22.1.8 here)")
+        return
+    ll_dir = OUT / "warp_ll"
+    shutil.rmtree(ll_dir, ignore_errors=True)
+    ll_dir.mkdir(parents=True)
+    for name in WARP_BLOCK_SHA:
+        shutil.copy(ROOT / "classic" / "shaders" / f"{name}.ll", ll_dir)
+    out = OUT / "warp_rebuilt.h"
+    r = subprocess.run([sys.executable, str(ROOT / "classic" / "gen_shaders.py"), llc, str(ll_dir), str(out)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"gen_shaders.py failed:\n{r.stdout}\n{r.stderr}"
+    new = shader_blocks(out.read_text(encoding="utf-8"))
+    for name in WARP_BLOCK_SHA:
+        assert new[name] == cur[name], f"shaders.h: {name} differs from what llc 22.1.8 makes of {name}.ll"
+    print("5c warp_blocks rebuild: OK")
 
 
 def check_static_invariants() -> None:
@@ -782,6 +816,9 @@ def check_static_invariants() -> None:
         assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h"}, \
             f"unexpected shader diff vs b903226: {d}"
         check_warp_baseline()
+    else:
+        print("5a warp_baseline: NOT RUN (commit b903226 is not in this clone)")
+    check_warp_blocks()
     # Verify canvas_live.h epilogue layout still matches CV_OSD_EPI_DW (6 + 7 + 7 + 64 = 84 dwords)
     live_h = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     epi_m = re.search(
