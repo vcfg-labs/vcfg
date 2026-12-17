@@ -721,7 +721,10 @@ def check_warp_baseline() -> None:
     assert re.search(r"if \(g_mid1080\) \{[^\n]*\n\s*make_t\(tb \+ 16, M1,", flow)
     assert re.search(r"if \(g_mid1080\) \{[^\n]*\n\s*make_t\(tb2 \+ 16, M2, g_mid1080_w.*?\}\s*else make_t\(tb2 \+ 16, M2, g_bw",
                      flow, re.S)
-    assert "*p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;" in flow and flow.count("0x207") == 1
+    # beta21 #34 late_tail: DCB2 (the real frame's own flip) sets the compute state again before its passes
+    assert "*p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;" in flow and flow.count("0x207") == 2
+    assert re.search(r"PASS_BARRIER\(\);\s*\*p\+\+ = PKT3\(0x76, 4, 1\); \*p\+\+ = 0x207; \*p\+\+ = 64; \*p\+\+ = 1; "
+                     r"\*p\+\+ = 1;\s*EMIT_REAL_WORK\(\);", flow), "the second 0x207 is DCB2's (late_tail)"
     table_h = (SRC / "fg8_table.h").read_text(encoding="utf-8").replace("\r\n", "\n")
     wh = extract_func(table_h, "static inline void fill_table8_wh(")
     assert "make_t(tb + 8, C, w, h, pitch, tidx);" in wh and "make_t(tb + 16, M, w, h, pitch, tidx);" in wh
