@@ -113,6 +113,11 @@ circle (**save report**). Attach `vcfg_report.txt` (USB stick, or `/data/vcfg_re
 the last two game starts. A small flight recorder (`/data/bb_probe/trace-<TITLE>.txt`: first and last 80 log lines of
 each game start) is always on, so even a report saved with the debug log off shows where a game start stopped.
 
+**Beta builds (`-beta` in the version):** a beta turns its test features on by default. If a game crashes or
+freezes, just restart the game. VCFG then turns the beta experiments off for that game by itself (`probe.log`:
+`BETA EXPERIMENTS OFF after crash #1`) and keeps them off until the next VCFG version. You do not need to turn
+anything off in the menu.
+
 ## Contributing
 
 The most useful contribution right now is a reproducible current-version report with `vcfg_report.txt`.

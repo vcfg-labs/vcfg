@@ -157,8 +157,8 @@ class TestGameOom(unittest.TestCase):
         self.assertIn("__atomic_store_n(&g_oom_adapt_on, oom_ad ? 1 : 0, __ATOMIC_RELEASE);", main)
         self.assertEqual(main.count('STAGE("oom_adapt: %s", oom_ad ? "ON (default)" : "OFF");'), 1)
         self.assertEqual(len(re.findall(r'STAGE\("oom_adapt: (?:ON|OFF)', main)), 0)
-        # valve_flex stays opt-in
-        self.assertIn('g_valve_flex_on = boot_flag_on(LOG_DIR "/valve_flex");', main)
+        # valve_flex: present = on, "0" / "off" = off; a beta default since beta21 (test_beta_defaults.py)
+        self.assertIn('g_valve_flex_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/valve_flex", 0, 0), "valve_flex", 1);', main)
 
     def test_oom_adapt_fg_off_expiry(self) -> None:
         main = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")

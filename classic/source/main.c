@@ -3633,6 +3633,8 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/memstrike-%s.ini", g_title_id);   // beta21 memory item strikes: a new version retries
     sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/betaexp-%s.ini", g_title_id);   // BETAHEAL: a new version retries the beta defaults
+    sceKernelUnlink(p);
     {   // GOVBUSY3: a .nopool written by the busy-skip rule ("CANVAS GPU BUSY") retries the canvas on a new version;
         // a .nopool of a memory refusal stays until it is deleted (unchanged)
         snprintf(p, sizeof(p), LOG_DIR "/netpool-%s.nopool", g_title_id);
@@ -3835,21 +3837,29 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETADEF: a beta build (the version string has "-beta", e.g. 2.37-beta21; a release or "dev" build has none) turns
 // the opt-in flags of k_beta_on on without a file. A file still decides: "0" or "off" (blanks first ignored) = off,
 // any other text = the flag's own value. A release build keeps every flag's own rule (np_slim / ring_auto / scan_tail:
-// present = on whatever the text; load_gate: no file = the CUSA18723 family). Not here: np720 (stays opt-in),
-// gov_depth (opt-in: on CUSA00512 it kept a canvas of ~93% copies at ~40 fps with 2-1 judder), valve_flex (opt-in:
-// the game's own MapFlexibleMemory is not hooked, see plugin_load),
-// oom_adapt (on by default in every build). Host-tested: tools/tests/test_beta_defaults.py.
+// present = on whatever the text; load_gate: no file = the CUSA18723 family; np720 / valve_flex / gov_depth: present =
+// on). beta21 (owner 2026-12-18: a hypothesis-testing release) also turns on np720, valve_flex and gov_depth (on
+// CUSA00512 Pro gov_depth kept a canvas of ~93% copies at ~40 fps with 2-1 judder: a cadence cost, no crash), guarded
+// by BETAHEAL: a start of a title with the beta defaults on that crashes, or that never reaches the steady mark
+// (hung or killed), turns every beta default off for that title from the next start (g_beta_exp_off, beta_exp_heal).
+// oom_adapt is on by default in every build. Host-tested: tools/tests/test_beta_defaults.py, test_beta_heal.py.
 #ifndef VCFG_IS_BETA
 #define VCFG_IS_BETA (strstr(VCFG_TRACE_VERSION, "-beta") != NULL)
 #endif
+// BETAHEAL: 1 = this title's last beta-default start crashed or hung: no beta default this start (the release rules,
+// files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
+static int g_beta_exp_off = 0;
 // beta21: the nine memory item flags (mem gate core below) are beta defaults too; mem_stage is a number, not a flag.
+// TODO(beta21): add "post_budget" and "late_tail" (merge pending) and "fade_hi" (#35 port, separate branch) here once
+// their readers are in this tree; each reader must take its default from beta_default(name) so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
-                                        "borrow", "acq_probe", "load_pause", "pool_log"};
-// 1: this build is a beta and name is in k_beta_on
+                                        "borrow", "acq_probe", "load_pause", "pool_log",
+                                        "np720", "valve_flex", "gov_depth"};
+// 1: this build is a beta, BETAHEAL has not turned the beta defaults off for this title, and name is in k_beta_on
 static int beta_default(const char *name)
 {
-    if (!(VCFG_IS_BETA)) return 0;
+    if (!(VCFG_IS_BETA) || g_beta_exp_off) return 0;
     for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]); i++)
         if (strcmp(k_beta_on[i], name) == 0) return 1;
     return 0;
@@ -3880,6 +3890,64 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
     int has = flag_fd_text(fd, t, sizeof(t));
     return beta_flag_eff(has ? t : NULL, beta_default(name), zero_off);
 }
+/* beta heal core */
+// BETAHEAL (owner 2026-12-18): a beta turns risky experiments on by default, and a restart of the game must be all a
+// user needs when one of them breaks it. State: LOG_DIR/betaexp-<TITLE>.ini, its own file (the adapt writers rewrite
+// adapt-<TITLE>.ini with their own keys only), deleted on a new version (check_title_version_upgrade):
+//   exp = 1    the last start ran with the beta defaults on
+//   run = 1    that start has not reached the steady mark (INJECT_AFTER_FLIPS + 600 flips) yet
+//   off = N    the beta defaults are off for this title: N bad starts (stays until a new version; no retry, since a
+//              hang may need a power cycle)
+//   crash = S  the mtime of crash-<TITLE>.txt this file has already seen (the crash handler rewrites that file)
+//   keys = ..  the beta defaults that start ran with (flags without a file), for the log
+// A bad start: exp = 1 and either a crash report newer than crash (a crash at any time, also after the steady mark),
+// or run = 1 left behind (hung, killed, or a crash before the crash handler wrote its report).
+// Pure (string.h only); host-tested by tools/tests/test_beta_heal.py.
+#define BETA_EXP_KEYS_CAP 200
+typedef struct { int exp, run, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
+static void beta_exp_parse(const char *t, BetaExpState *s)
+{
+    memset(s, 0, sizeof(*s));
+    while (t && *t) {
+        const char *e = t;
+        while (*e && *e != '\n') e++;
+        const char *v = NULL;
+        if (strncmp(t, "keys = ", 7) == 0) {
+            size_t n = (size_t)(e - (t + 7));
+            while (n > 0 && (t[7 + n - 1] == '\r' || t[7 + n - 1] == ' ')) n--;
+            if (n >= sizeof(s->keys)) n = sizeof(s->keys) - 1u;
+            memcpy(s->keys, t + 7, n);
+            s->keys[n] = 0;
+        } else {
+            long long x = 0;
+            int *dst = NULL;
+            if (strncmp(t, "exp = ", 6) == 0) { v = t + 6; dst = &s->exp; }
+            else if (strncmp(t, "run = ", 6) == 0) { v = t + 6; dst = &s->run; }
+            else if (strncmp(t, "off = ", 6) == 0) { v = t + 6; dst = &s->off; }
+            else if (strncmp(t, "crash = ", 8) == 0) v = t + 8;
+            if (v) {
+                for (const char *q = v; q < e && *q >= '0' && *q <= '9' && x < 100000000000LL; q++) x = x * 10 + (*q - '0');
+                if (dst) *dst = x > 99 ? 99 : (int)x;
+                else s->crash_sec = x;
+            }
+        }
+        t = *e ? e + 1 : e;
+    }
+}
+// the last start went bad: 0 = no, 1 = a new crash report, 2 = no crash report but the run marker is left (hung or killed)
+static int beta_exp_bad(const BetaExpState *s, long long crash_sec)
+{
+    if (s->off || !s->exp) return 0;   // already off, or the last start ran without the beta defaults
+    if (crash_sec && crash_sec != s->crash_sec) return 1;
+    return s->run ? 2 : 0;
+}
+static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const char *title)
+{
+    return snprintf(out, cap, "; VCFG beta experiments auto-heal for %s (deleted on a new version)\n"
+                    "exp = %d\nrun = %d\noff = %d\ncrash = %lld\nkeys = %s\n",
+                    title, s->exp, s->run, s->off, s->crash_sec, s->keys[0] ? s->keys : "none");
+}
+/* end beta heal core */
 /* mem gate core */
 // beta21 memory items (BETA21_MEMORY_DESIGN 0.1, 0.4, 8.2). Pure (string.h only); host-tested by
 // tools/tests/test_mem_stage.py and tools/tests/test_mem_strikes.py.
@@ -4009,8 +4077,8 @@ static void mem_names(char *out, size_t cap, uint32_t bits)
     if (!k) snprintf(out, cap, "none");
 }
 /* end mem gate core */
-// OOMADAPT / oom_adapt_test / valve_flex boot flags, read once in plugin_load: the file's text decides (ss_flag_text);
-// no file = absent (gov_depth has its own reader, beta_flag_fd)
+// OOMADAPT / oom_adapt_test boot flags, read once in plugin_load: the file's text decides (ss_flag_text);
+// no file = absent (gov_depth / valve_flex / np720 have their own reader, beta_flag_fd)
 static int boot_flag_read(const char *path, int absent)
 {
     char t[8] = {0};
@@ -4045,8 +4113,8 @@ static int load_gate_read(void)
     int has = flag_fd_text(fd, t, sizeof(t));
     return load_gate_eff(has ? t : NULL, fam, beta_default("load_gate"));   // BETADEF: beta = all without a file
 }
-// opt-in boot flags (oom_adapt_test, valve_flex): 1 when the file exists and its text is on
-static int boot_flag_on(const char *path) { return boot_flag_read(path, 0); }
+// opt-in boot flag (oom_adapt_test): 1 when the file exists and its text is on
+static int __attribute__((unused)) boot_flag_on(const char *path) { return boot_flag_read(path, 0); }   // dev builds only
 // FLAGLINE: one boot line for each of the ten flag files below (np720, np_slim, avail_need, ring_auto, ring_prefer,
 // classic_lean, gov_depth, oom_adapt, scan_tail, load_gate) that is present in LOG_DIR; other flag files get no line. Written once
 // in plugin_load (flags_note), so a run shows the flag was read even when its rung never runs (np720, avail_need and ring_* print their own line only when used). Only
@@ -4082,13 +4150,15 @@ static void flags_note(void)
         STAGE("%s", line);
     }
 }
+// the flag's own reader makes "0" / "off" off in a release too (beta_flag_fd's zero_off)
+static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0; }
 // BETADEF: one boot line with the effective state of each k_beta_on flag and oom_adapt, and where it comes from
 // (file / default); the flags' own readers decide the same way (beta_flag_fd, load_gate_eff, boot_flag_read)
 static void beta_defaults_note(void)
 {
     char line[256];
     int k = snprintf(line, sizeof(line), "beta defaults: %s build (" VCFG_TRACE_VERSION "):",
-                     (VCFG_IS_BETA) ? "beta" : "release");
+                     !(VCFG_IS_BETA) ? "release" : g_beta_exp_off ? "beta, healed off" : "beta");
     for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
         const char *nm = k_beta_on[i];
         if (mem_item_idx(nm) >= 0) continue;   // the memory items have their own line (mem_defaults_note)
@@ -4097,7 +4167,7 @@ static void beta_defaults_note(void)
         int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
         int on = strcmp(nm, "load_gate") == 0
                      ? load_gate_eff(has ? t : NULL, vcfg_in_family(g_title_id, ISSUE81_FAMILY), def)
-                     : beta_flag_eff(has ? t : NULL, def, 0);
+                     : beta_flag_eff(has ? t : NULL, def, beta_zero_off(nm));
         k += snprintf(line + k, sizeof(line) - (size_t)k, " %s=%s(%s)", nm, on ? "on" : "off", has ? "file" : "default");
     }
     char t[8];
@@ -4649,10 +4719,83 @@ static void oom_fg_off_expire(void)
 // while the file exists; remove it to see the clean start that clears oom_fg_off.
 static int g_oom_adapt_test = 0;
 #endif
+// BETAHEAL (beta heal core above): the state of this start, kept for beta_exp_steady
+static BetaExpState g_bx;
+static int g_bx_armed = 0, g_bx_steady = 0;
+static void beta_exp_write(void)
+{
+    char sp[64], t[384];
+    snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
+    int n = beta_exp_format(t, sizeof(t), &g_bx, g_title_id);
+    sceKernelMkdir(LOG_DIR, 0777);
+    int fd = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return;
+    if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
+    sceKernelClose(fd);
+}
+// plugin_load, once, before the first flag reader (flags_note): decides g_beta_exp_off for this start and arms the run
+// marker when the beta defaults are on. Beta builds only; a release build has no beta default to turn off.
+static void beta_exp_heal(void)
+{
+    if (!(VCFG_IS_BETA) || strncmp(g_title_id, "CUSA", 4) != 0 || g_bench_enabled) return;
+    char sp[64], cp[64], t[512];
+    snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
+    snprintf(cp, sizeof(cp), LOG_DIR "/crash-%s.txt", g_title_id);
+    if (mem_read_text(sp, t, sizeof(t))) beta_exp_parse(t, &g_bx);
+    else memset(&g_bx, 0, sizeof(g_bx));
+    OrbisKernelStat st;
+    memset(&st, 0, sizeof(st));
+    long long csec = sceKernelStat(cp, &st) == 0 ? (long long)st.st_mtim.tv_sec : 0;
+    int why = beta_exp_bad(&g_bx, csec);
+    g_bx.crash_sec = csec;
+    if (why) {
+        g_bx.off++;
+        STAGE("BETA EXPERIMENTS OFF after crash #%d (%s) for %s: the beta defaults stay off for this title until a new "
+              "VCFG version, nothing to change in the menu", g_bx.off,
+              why == 1 ? "crash report" : "the last start never reached the steady mark: hung or killed", g_title_id);
+        STAGE("BETA EXPERIMENTS OFF: that start ran with %s", g_bx.keys[0] ? g_bx.keys : "none");
+    }
+    g_beta_exp_off = g_bx.off > 0;
+    if (g_beta_exp_off) {
+        g_bx.exp = 0;
+        g_bx.run = 0;
+        if (!why)
+            STAGE("BETA EXPERIMENTS OFF for %s (crash #%d on this version): release defaults, flag files still decide",
+                  g_title_id, g_bx.off);
+    } else {
+        g_bx.exp = 1;
+        g_bx.run = 1;
+        size_t k = 0;
+        g_bx.keys[0] = 0;
+        for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]); i++) {
+            char path[64];
+            snprintf(path, sizeof(path), LOG_DIR "/%s", k_beta_on[i]);
+            int fd = sceKernelOpen(path, 0, 0);
+            if (fd >= 0) { sceKernelClose(fd); continue; }   // a file decides this flag: not the heal's to turn off
+            int w = snprintf(g_bx.keys + k, sizeof(g_bx.keys) - k, "%s%s", k ? "+" : "", k_beta_on[i]);
+            if (w < 0 || (size_t)w >= sizeof(g_bx.keys) - k) { g_bx.keys[k] = 0; break; }
+            k += (size_t)w;
+        }
+        g_bx_armed = 1;
+        STAGE("beta experiments: ON for %s, run marker armed until %u flips (a crash or a hang turns them off next start)",
+              g_title_id, (unsigned)(INJECT_AFTER_FLIPS + 600));
+    }
+    beta_exp_write();
+}
+// the steady mark (oom_adapt_flip, once per boot): this start no longer counts as hung or killed; a crash later still
+// counts through its crash report
+static void beta_exp_steady(void)
+{
+    if (!g_bx_armed || __atomic_exchange_n(&g_bx_steady, 1, __ATOMIC_ACQ_REL)) return;
+    g_bx.run = 0;
+    beta_exp_write();
+    STAGE("beta experiments: %u flips -> steady, run marker cleared", (unsigned)(INJECT_AFTER_FLIPS + 600));
+}
 // once per boot from both flip counters: n = that counter after this flip
 static void oom_adapt_flip(uint32_t n)
 {
     if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();
+    if (n == INJECT_AFTER_FLIPS + 600) beta_exp_steady();   // BETAHEAL: steady, the run marker goes away
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (g_oom_adapt_test && n == INJECT_AFTER_FLIPS + 180 && __atomic_exchange_n(&g_oom_adapt_test, 0, __ATOMIC_ACQ_REL)) {
         lg("oom_adapt_test: frame %u -> %u refusals of 16 MB+ recorded, writing to 0x10\n", n, OOM_ADAPT_MIN_BIG_FAILS);
@@ -5153,7 +5296,8 @@ static int canvas_np_stats(char *buf, int n)
                     canvas_mode_name(), net, g_cv_np);
 }
 
-// np720 (/data/bb_probe/np720, any content; absent = off, the old decision): the 1280x720 generated frame as a netpool
+// np720 (/data/bb_probe/np720; release: any content = on, absent = off, the old decision; beta: on without a file,
+// "0" / "off" = off, BETADEF beta_flag_fd): the 1280x720 generated frame as a netpool
 // rung. canvas_np_choose gets the 720p scanout with the canvas_720 flag, and when the 1080p scanout does not fit beside
 // the pool (NP_FIT_NONE) it tries the 720p one once and sets g_cv_720 (scan_lin then stays off: the 720p group is
 // linear and a group of its own). Read once per launch.
@@ -5161,9 +5305,7 @@ static int np_720_flag(void)
 {
     static int on = -1;
     if (on < 0) {
-        int fd = sceKernelOpen(LOG_DIR "/np720", 0, 0);
-        on = fd >= 0;
-        if (fd >= 0) sceKernelClose(fd);
+        on = beta_flag_fd(sceKernelOpen(LOG_DIR "/np720", 0, 0), "np720", 0);
     }
     return on;
 }
@@ -13245,6 +13387,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
+    beta_exp_heal();                      // BETAHEAL: beta defaults off after a crashed / hung start (before any flag reader)
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     beta_defaults_note();                 // BETADEF: "beta defaults: ..." effective state + source of the beta default flags
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
@@ -13634,10 +13777,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
 #endif
         }
-        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): opt-in in every build: present = on, "0" / "off" = off
+        // GOVDEPTH (canvas_live.h cv_gov_depth_counts): present = on, "0" / "off" = off; a beta: on without a file
+        // (BETADEF, BETAHEAL turns it off with the other beta defaults)
         if (beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_depth", 0, 0), "gov_depth", 1)) {
             __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
-            STAGE("gov_depth: ON (" LOG_DIR "/gov_depth): a busy skip steps the canvas tier down only when the "
+            STAGE("gov_depth: ON (" LOG_DIR "/gov_depth or the beta default): a busy skip steps the canvas tier down only when the "
                   "canvas GPU time is over 25%% of the game period");
         }
         // OOMADAPT (debug_hooks.h crash handler): default on; a file whose first line starts with "0" = off, no file or
@@ -13658,10 +13802,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #endif
         // VALVEFLEX (safe_try_activate): the work block from FlexibleMemory without the 8 MB headroom after the memory
         // valve, opt-in: present = on. It leaves the game 0x48000..0x70000 of FlexibleMemory, and only the AllocDM shave
-        // hook gives it back (the game's own MapFlexibleMemory is not hooked). Off: "NO WORK MEM" as before.
-        g_valve_flex_on = boot_flag_on(LOG_DIR "/valve_flex");
+        // hook gives it back (the game's own MapFlexibleMemory is not hooked). Off: "NO WORK MEM" as before. A beta: on
+        // without a file (BETADEF; a crash it causes turns it off with the other beta defaults, BETAHEAL).
+        g_valve_flex_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/valve_flex", 0, 0), "valve_flex", 1);
         if (g_valve_flex_on)
-            STAGE("valve_flex: ON (" LOG_DIR "/valve_flex): after the memory valve the work block may come from "
+            STAGE("valve_flex: ON (" LOG_DIR "/valve_flex or the beta default): after the memory valve the work block may come from "
                   "FlexibleMemory without the 8 MB headroom");
         // mid1080 (safe_try_activate): one 1920x1080 mid when a large-buffer title's native mids do not fit. Default on in
         // every build; "0" / "off" in the file = off (NO MBUF as before)

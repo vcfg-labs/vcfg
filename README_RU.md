@@ -52,6 +52,10 @@ VCFG (vibe coded frame generator): генерация промежуточных
 снова в приложении кружок (**save report**). Приложите `vcfg_report.txt` (на флешке или `/data/vcfg_report.txt`
 по FTP) к [issue](https://github.com/Melnikoff07/vcfg/issues/new?template=bug_report.md).
 
+**Бета-версии (`-beta` в номере версии):** в бете тестовые функции включены по умолчанию. Если игра вылетела или
+зависла, просто перезапустите её. VCFG сам выключит бета-эксперименты для этой игры (в `probe.log`:
+`BETA EXPERIMENTS OFF after crash #1`) и не включит их до следующей версии VCFG. Ничего выключать в меню не нужно.
+
 ## Быстрый старт (для разработчиков)
 
 ```powershell
