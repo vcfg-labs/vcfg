@@ -287,6 +287,7 @@ static char g_title_id[16];
 static int g_is_neo, g_boot_preset;
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
+static volatile int g_fade_hi;   /* option fade_hi: cfg_apply_live logs it */
 static uint32_t g_hud_packed, g_hud_file_packed;
 static volatile uint32_t g_gv_letters_base;
 static int g_ini_af, g_ini_user;   /* audio_fix every config file read gives; g_ini_user: the user's ini sets it (else title default) */
@@ -379,7 +380,7 @@ static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static volatile int g_detected_60fps, g_gv_cal_winner = -1;
-static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
+static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
 static volatile int g_opt_notex, g_opt_notpg, g_opt_noanc, g_opt_notp, g_opt_nomf, g_opt_nofgk;
 static volatile int g_dump_mem, g_dump_req;

@@ -156,6 +156,9 @@ static int g_bench_enabled=1, g_bench_offscreen, g_gpu_state=1, g_sh8_ok=1;
 static uint32_t g_bench_pack_off=0x17000, g_bw=1920,g_bh=1080,g_pitch=1920,g_ema_frame_us=16683;
 // the capture needs a 1920x1080 scanout, where mid1080 never sets up (mid1080_fit): always off here
 static int g_mid1080;static uint32_t g_mid1080_w,g_mid1080_h,g_mid1080_pitch;
+// beta21 options, all off here: post budget level 0 (post_budget.h), fade_hi clear (no FG8_FLAG_FADE_HI), late_tail.h
+// declares g_late_tail = 0 and the DCB2 state build_dcb_flow8 resets
+static int g_canvas_mode;static volatile int g_pb_level, g_fade_hi;
 static int g_fmt_supported=1,g_handle=1,g_ngame=3,g_runtime_2buf=0,g_inject_on;
 static uint32_t g_osd_real_fps_x10=600;
 static uint64_t g_buf[16]={0x210000000ull,0x210800000ull,0x211000000ull};
@@ -181,7 +184,7 @@ static int test_submit(uint32_t count, void **d, uint32_t *z, void **c, uint32_t
 struct = re.search(r'typedef struct \{.*?\} fg_config_t;', text, re.S)[0]
 attr = re.search(r'typedef struct \{\s*uint32_t format,.*?\} VoAttr;', text, re.S)[0]
 pieces = [prefix, struct, attr, 'static fg_config_t g_cfg; static VoAttr g_attr;',
-          '#include "title_families.h"', '#include "shaders.h"', '#include "bench_shaders.h"', '#include "fg_res.h"', '#include "fg8_table.h"',
+          '#include "title_families.h"', '#include "shaders.h"', '#include "bench_shaders.h"', '#include "fg_res.h"', '#include "fg8_table.h"', '#include "post_budget.h"', '#include "late_tail.h"',
           'const uint8_t *vov_pal_ptr(void) {return NULL;} const uint8_t *vov_pix_ptr(void){return NULL;}']
 pieces += [define(n) for n in ['SLOT0', 'SLOT_SZ', 'STATS_OFF', 'WORK_SZ', 'DUMP_DONE_OFF', 'DCB8_OFF', 'DCB8_SZ',
                               'PKT3', 'TS_EOP', 'TS2', 'PASS_BARRIER', 'SET_PASS']]

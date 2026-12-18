@@ -504,6 +504,9 @@ static void gv_fill_table(uint32_t *p, uint32_t s, uint32_t k) {{ (void)p; (void
 static int gv_pass_active(void) {{ return 0; }}
 static int gv_warp_active(void) {{ return 0; }}
 static int gv_viz_active(void) {{ return 0; }}
+static volatile int g_fade_hi = 0;   /* option fade_hi, default off (build_dcb_flow8 sets FG8_FLAG_FADE_HI) */
+static volatile int g_pb_level = 0;   /* post budget level (post_budget.h): 0 = the player's settings */
+#include "post_budget.h"
 
 static int g_mon_started_cnt = 0;
 static int g_gv_started_on = -1;
@@ -533,6 +536,7 @@ static int save_adapt_ini(void) {{ return 0; }}
 #include "shaders.h"
 #include "fg_res.h"
 #include "fg8_table.h"
+#include "late_tail.h"
 static int vcfg_in_family(const char *t, const char *f) {{ return strcmp(t, f) == 0; }}
 __attribute__((weak)) void vq_on_cadence_window(uint32_t m, uint32_t r, uint32_t ms) {{ (void)m; (void)r; (void)ms; }}
 #include "two_buffer_test.h"

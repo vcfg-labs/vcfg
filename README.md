@@ -82,6 +82,17 @@ regenerates `classic/source/shaders.h` on every build.
    stays 20) and FG generates up to 60. The FG row then says `forced on 60 fps game` and `probe.log` gets one
    `FORCEFG: native 60 seen ..., FG kept on (force_fg=1)` line. Safety exits still win (no FG buffers, low memory,
    crash counter, the GPU budget governor). The app keeps the key when it saves the game's settings.
+   **Experimental keys** (no menu row, default 0 = off; set `key = 1` by hand in
+   `/data/bb_probe/config-<TITLE>.ini`):
+   - `post_budget`: while real frames come late in FG Quality, Enhance AA and Sharpness step down by themselves and
+     come back when the lateness stops (`post budget:` lines in `probe.log`). Never in canvas mode.
+   - `late_tail`: in FG modes on 2-buffer games, the history copy (and, with Sharpness / Enhance AA on both frames,
+     the real frame's half of them) moves from the generated frame's GPU work into the real frame's own flip, so the
+     generated frame flips earlier (`late tail:` line in `probe.log`, `real dcb` / `fb` on the `TAIL` line).
+   - `fade_hi`: a frame whose overall brightness changes by more than 8 % is blended as a fade even while the camera
+     moves (a dark fade with noisy motion vectors is no longer warped with them). `fade_hi:` line in `probe.log`,
+     `fade_hi frames` on the `FRAMES` lines.
+   The app keeps these keys (and `force_fg`) when it saves the game's settings.
 5. **Overlay only** (FPS counter with FG off): in the app, **03 OVERLAY → With FG off** switches between
    `NO PLUGIN` (default, the game runs without VCFG) and `OVERLAY ONLY` (`overlay_only = 0|1` in
    `vcfg_launcher.ini`, default 0). With `OVERLAY ONLY`, a game whose FG is off and whose overlay is on keeps the

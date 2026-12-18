@@ -383,6 +383,24 @@ static void ini_str(const char *text, const char *key, char *out, size_t cap, co
     }
 }
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
+/* keep keys core */
+// Per-title keys the app has no row for (beta21): the in-game menu or a hand edit sets them in config-<CUSA>.ini, and
+// save_settings rewrites that file from its own rows. keep_keys_append copies each one that is on (non-zero) in the
+// old file text into the new one as key=1, so an app save does not turn it off. Absent or 0 = off: nothing is written.
+// force_fg: FORCEFG; post_budget, late_tail, fade_hi: the experimental keys (README, default 0).
+static const char *const k_keep_keys[] = { "force_fg", "post_budget", "late_tail", "fade_hi" };
+static size_t keep_keys_append(char *buf, size_t cap, const char *old)
+{
+    size_t n = strlen(buf);
+    if (!old) return n;
+    for (size_t i = 0; i < sizeof(k_keep_keys) / sizeof(k_keep_keys[0]); i++) {
+        if (ini_int(old, k_keep_keys[i], 0) == 0) continue;
+        size_t need = strlen(k_keep_keys[i]) + 3u;   // "=1\n"
+        if (n + need < cap) n += (size_t)snprintf(buf + n, cap - n, "%s=1\n", k_keep_keys[i]);
+    }
+    return n;
+}
+/* end keep keys core */
 /* pro try core */
 // PROTRY (2026-11-27), PROPATH (2026-11-29): the old 06 BETA L2 Pro switch is gone; pro_try is still carried (pro_try=0/1,
 // absent = 0) in vcfg_launcher.ini and every config-<CUSA>.ini, harmless: the plugin ignores it since PROPATH (FG PATH
@@ -1563,18 +1581,13 @@ static void save_settings(App *a)
             int lk = d->manual_mode ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < 4 ? d->fps_lock : 0] : 30;
             int ti = d->manual_mode ? k_dev_tiles[d->tile_mode >= 0 && d->tile_mode < 7 ? d->tile_mode : 0] : -1;
             snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id);
-            int ff = 0;   // FORCEFG: force_fg = 1 (in-game menu or by hand) has no app row: this save keeps it
-            {
-                size_t cn = 0;
-                unsigned char *cb = read_all(path, &cn);
-                if (cb) {
-                    if (!d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
-                        pm = 3;
-                        d->post_mid = 3;
-                    }
-                    ff = ini_int((const char *)cb, "force_fg", 0) != 0;
-                    free(cb);
-                }
+            // FORCEFG and the experimental keys (force_fg, post_budget, late_tail, fade_hi) have no app row: the old
+            // file text is kept until the new text is built, and keep_keys_append carries each key that is on.
+            size_t cn = 0;
+            unsigned char *cb = read_all(path, &cn);
+            if (cb && !d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
+                pm = 3;
+                d->post_mid = 3;
             }
             snprintf(buf, sizeof(buf),
                      "framegen=%d\npreset=%d\nsharpness=%d\nenhance=%d\noverlay=%d\nmenu_opacity=%d\nmenu_combo=%u\n"
@@ -1584,7 +1597,8 @@ static void save_settings(App *a)
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
-            if (ff) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "force_fg=1\n"); }
+            keep_keys_append(buf, sizeof(buf), (const char *)cb);
+            free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);

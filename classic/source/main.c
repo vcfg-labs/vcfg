@@ -538,6 +538,15 @@ static uint32_t g_pp_split_n = 0;
 static uint64_t g_pp_g2[3];      // 2nd generated frame (two_mids): osd + flip wait t2[8]..t2[9], phase8 + warp8 t2[9]..t2[10],
 static uint32_t g_pp_g2_n = 0;   // rcas8 + osd t2[10]..t2[7]; frames that had it
 static uint32_t g_ts_span_n = 0;
+// TAIL (mode 8, per GPU window): when our first pass starts after the game hands the frame over (lag = GPU start in
+// ms minus hand-over CPU time in ms, offset by the window's smallest lag, so a constant submit latency cancels), our
+// own time to the generated frame's flip packet, and their sum. A sum past ~13 ms misses the refresh after the
+// hand-over, which delays the generated frame and the real one behind it by one refresh.
+static double g_tl_lag_min = 1e18, g_tl_lag_max = -1e18, g_tl_ours_max = 0.0, g_tl_end_max = -1e18;
+static double g_tl_lag[96], g_tl_ours[96];
+static uint32_t g_tl_n = 0;
+static double g_tl_rd_sum = 0.0, g_tl_rd_max = 0.0;   // late_tail.h: the real frame's DCB2 (start -> end), frames that had it
+static uint32_t g_tl_rd_n = 0;
 static uint32_t g_pend_seq = 0, g_pend_slot = 0;
 static int g_inject_on = 0;
 static int g_canvas_mode = 0;
@@ -573,7 +582,7 @@ static uint32_t g_sh8_off[17];
 static uint32_t g_xcam_off = 0;   // camnet: xcam8 (cam_mv) code offset in g_gpu, 0 = not placed (cam_mv off)         // code offsets in g_gpu: 0..9 pyr8..mf8, 10..13 gv8..gvz8, 14 rcas8, 15 osd8, 16 pcopy8
 #define STATS_OFF 0x960u
 #define CUT_BLOCKS 5600u
-static uint32_t g_st_n = 0, g_st_cut_max = 0, g_st_cuts = 0, g_st_fgf = 0, g_st_fades = 0;
+static uint32_t g_st_n = 0, g_st_cut_max = 0, g_st_cuts = 0, g_st_fgf = 0, g_st_fades = 0, g_st_fades_hi = 0;
 static uint64_t g_st_cut_sum = 0, g_st_fg_sum = 0;
 static int32_t g_st_gmx = 0, g_st_gmy = 0;
 static uint64_t g_pyr_last_cur_base = 0;
@@ -726,6 +735,8 @@ static size_t g_pro_wd_pend_bytes __attribute__((unused)) = 0;
 // A builder that zeroes a slot label for a non-FG draw: a pending FG submit on that slot can never complete -> not a hang.
 static inline void pro_wd_pend_drop(uint32_t slot) { if (g_pro_wd_pend_seq && g_pro_wd_pend_slot == slot) g_pro_wd_pend_seq = 0; }
 static size_t g_pro_wd_last_bytes __attribute__((unused)) = 0;
+#include "post_budget.h"
+#include "late_tail.h"
 _Static_assert(MENU_NROWS == OPT_ROW_N, "in-game menu rows and opt_status.h rows");
 
 // Option status (opt_status.h): copies of what the flip hooks already decided, read by the menu and the
@@ -736,6 +747,18 @@ static volatile int g_st_fg_on = 0;          // more than half of the last ~0.25
 static volatile int g_st_shq_on = 0, g_st_pace_timer = 0;
 static volatile uint32_t g_st_gv_frames = 0, g_st_gv_hits = 0;   // real frames / of them with warp8g (game vectors applied)
 static volatile int g_st_gv_active = 0;      // more than half of the last ~0.25 s window (io thread)
+// Post-process budget (post_budget.h): option post_budget (config-<TITLE>.ini, default 0 = off), the level the flip hook
+// decides once per STAT window, and the rcas8 time of the last GPU timing line it reads.
+static volatile int g_post_budget = 0;
+// Option fade_hi (config-<TITLE>.ini, default 0 = off): me1 also takes a frame luma-sum change above 8 % as a fade while
+// the camera vector moves (consts.flags bit 13, FG8_FLAG_FADE_HI); the FRAMES line counts those frames as fade_hi frames.
+static volatile int g_fade_hi = 0;
+static volatile int g_pb_level = 0;
+static volatile uint32_t g_last_rcas_ms_x100 = 0, g_last_warppost_ms_x100 = 0;
+// Monotonic counts the budget turns into per-window deltas: frames with GPU stats, of them with a scene cut or a fade,
+// their unmatched blocks and frames with foreground; real frames and of them through frame generation.
+static volatile uint32_t g_pb_st_n = 0, g_pb_st_dist = 0, g_pb_st_unm = 0, g_pb_st_fg = 0, g_pb_real = 0, g_pb_gen = 0;
+static PostBudget g_pb;
 static void opt_state_now(const fg_config_t *c, OptState *s);
 static void opt_log_effective(const char *why);
 #include "fg_state.h"
@@ -2250,6 +2273,8 @@ static void calc_rcas_params(uint32_t target_mask, uint32_t *con_bits_out, uint3
     if (enh_mode < 0) enh_mode = 0;
     if (enh_mode > 2) enh_mode = 2;
     if (g_cfg.preset == 2) sharp_pct = (sharp_pct > 0) ? (sharp_pct + 35) : 50;
+    // 0 = as set; never in canvas mode: fg8_c236_post calls this too, and the canvas GPU governor already sheds the post
+    pb_eff(g_canvas_mode ? 0 : __atomic_load_n(&g_pb_level, __ATOMIC_ACQUIRE), sharp_pct, enh_mode, &sharp_pct, &enh_mode);
     if ((sharp_pct > 0 || enh_mode > 0) && g_sh8_off[14]) {
         if (sharp_pct > 100) sharp_pct = 100;
         if (sharp_pct > 0) {
@@ -2426,7 +2451,7 @@ static uint32_t fg8_c236_flags(int pyr_warm, int force_repeat)
                         | (g_opt_notp ? 64u : 0u) | (g_opt_nomf ? 128u : 0u) | (g_opt_notex ? 256u : 0u)
                         | (g_opt_notpg ? 512u : 0u) | (g_opt_sharp ? 1024u : 0u) | (g_opt_nostr ? 2048u : 0u)
                         | (pyr_warm ? FG8_FLAG_PYR_WARM : 0u)
-                        | ((g_opt_fast || g_cfg.preset == 1) ? FG8_FLAG_FAST : 0u)
+                        | ((g_opt_fast || g_cfg.preset == 1) ? FG8_FLAG_FAST : 0u) | (g_fade_hi ? FG8_FLAG_FADE_HI : 0u)
                         | (cut_blocks8() << 16);
 }
 static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
@@ -2743,6 +2768,7 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
                                 uint64_t copy_dst, uint32_t copy_idx)
 {
     uint32_t *p = p0;
+    g_lt_n[slot & 3u] = 0;   // late_tail.h: no DCB2 unless this call builds one
     int pyr_warm = (P != 0 && P != C && P == g_pyr_last_cur_base && g_bw == g_pyr_last_w && g_bh == g_pyr_last_h);
     uint32_t r = pyr_warm ? (g_pyr_parity ^ 1u) : 0u;
     g_pyr_parity = r;
@@ -2762,7 +2788,7 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
                         | (g_opt_notp ? 64u : 0u) | (g_opt_nomf ? 128u : 0u) | (g_opt_notex ? 256u : 0u)
                         | (g_opt_notpg ? 512u : 0u) | (g_opt_sharp ? 1024u : 0u) | (g_opt_nostr ? 2048u : 0u)
                         | (pyr_warm ? FG8_FLAG_PYR_WARM : 0u)
-                        | ((g_opt_fast || g_cfg.preset == 1) ? FG8_FLAG_FAST : 0u)
+                        | ((g_opt_fast || g_cfg.preset == 1) ? FG8_FLAG_FAST : 0u) | (g_fade_hi ? FG8_FLAG_FADE_HI : 0u)
                         | (cut_blocks8() << 16);
     uint32_t mid1_packed = (mid1_idx & 0x7FFFu) | ((t1_q16 & 0xFFFFu) << 16);
     // History copy on a 3-buffer ring (CUSA18723 only for now): the game flips its buffers strictly in turn, so the
@@ -2802,8 +2828,33 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     if ((force_repeat || P == C || M1 == C) && ((osd_wh1 >> 24) & OSD_FLAG_DBG_MARK)) { osd_xy = 0u; osd_wh1 = 0u; }
     rcas_flags1 = rcas_static_flag(rcas_flags1);
     rcas_flags1 = rcas_precise_flag(rcas_flags1);
+    // late_tail.h: the real frame's work (history copy; with rcas8 on both frames, its half of rcas8 and of the overlay)
+    // moves to DCB2. Eligibility as listed there; the split keeps every flag bit but the target mask (bits 0..1).
+    const int lt_real_aa_pass = g_cfg.post_mid == 2 && post_mid_only() && !g_mem_tight && !two_mids && g_sh8_off[14] && g_cfg.upscale > 0;
+    const int lt = g_lt_req && !two_mids && !g_bench_offscreen && !g_dump_req && copy_dst && copy_idx == 0xFFFFu && g_sh8_off[16] &&
+                   !(rcas_flags1 & 32u) && !lt_real_aa_pass;
+    const int lt_rcas = lt && (rcas_flags1 & 3u) == 3u;
+    uint32_t lt_rcas_cur = 0, lt_osd_cur = 0;
+    if (lt_rcas) {
+        lt_rcas_cur = (rcas_flags1 & ~3u) | 2u;
+        rcas_flags1 = (rcas_flags1 & ~3u) | 1u;
+        if (osd_wh1 & (2u << 24)) {
+            lt_osd_cur = osd_wh1 & ~(1u << 24);
+            osd_wh1 &= ~(2u << 24);
+        }
+    }
     fill_table8_ext(tb, g_gpu, slotb, rcas_con_bits, rcas_flags1, osd_xy, osd_wh1);
     if (sharp_pre_warp) { rcas_pre1 = rcas_flags1; rcas_flags1 = 0u; }
+    uint32_t *lt_tbr = (uint32_t *)(slotb + SLOT_TB2_OFF);   // the real frame's table (DCB2), with lt_rcas only
+    uint64_t lt_tblr = (uint64_t)(uintptr_t)lt_tbr;
+    if (lt_rcas) {
+        memcpy(lt_tbr, tb, 140 * sizeof(uint32_t));
+        fill_table8_ext(lt_tbr, g_gpu, slotb, rcas_con_bits, lt_rcas_cur, osd_xy, lt_osd_cur);
+    }
+    if (lt) {
+        *(volatile uint64_t *)(slotb + LT_LBL_OFF) = 0;
+        for (int i = 0; i < 2; i++) *(volatile uint64_t *)(slotb + LT_TS_OFF + i * 8) = 0;
+    }
 
     *(volatile uint64_t *)(slotb + 0x900) = 0;
     *(volatile uint64_t *)(slotb + 0x908) = 0;
@@ -2888,8 +2939,9 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     // buffer (copy_idx 0xFFFF, read only by the next warp) now takes C right after this warp read P from it; a present
     // copy that goes to the screen (copy_idx != 0xFFFF) and the 3-slot pair (its second warp still reads P) keep the
     // copy at the end. CUSA02299 only for now (the title it was measured on).
-    const int pcopy_early = copy_dst && g_sh8_off[16] && copy_idx == 0xFFFFu && !two_mids && rcas_flags1 &&
-                            !g_bench_offscreen && !post_mid_only() && vcfg_in_family(g_title_id, "CUSA02299");
+    const int pcopy_early_c = copy_dst && g_sh8_off[16] && copy_idx == 0xFFFFu && !two_mids && rcas_flags1 &&
+                              !g_bench_offscreen && !post_mid_only() && vcfg_in_family(g_title_id, "CUSA02299");
+    const int pcopy_early = pcopy_early_c && !lt;   // late_tail: the copy goes to DCB2, still before the real's rcas8
     if (pcopy_early) {
         EMIT_PCOPY8();
         uint64_t tbl0 = (uint64_t)(uintptr_t)tb;   // back to this slot's table for the passes below
@@ -2989,10 +3041,61 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
         g_dump_req = 0;
         g_dump_frame = seq;
     }
-    TS2(7);   // t2[5]..t2[7] = rcas8 (+ osd8 / FG Fast mid2), t2[7]..t2[6] = pcopy8 (0 when no copy runs)
-    if (copy_dst && g_sh8_off[16] && !pcopy_early) {   // present copy: finished real frame -> own display or history buffer (see g_pcopy_avail / g_pbuf)
+    TS2(7);   // t2[5]..t2[7] = rcas8 (+ osd8 / FG Fast mid2), t2[7]..t2[6] = pcopy8 (0 when no copy runs; CUSA02299's early
+              // history copy runs before rcas8, inside t2[5]..t2[8])
+    if (copy_dst && g_sh8_off[16] && !pcopy_early && !lt) {   // present copy: finished real frame -> own display or history buffer (see g_pcopy_avail / g_pbuf)
         EMIT_PCOPY8();
     }
+    // late_tail.h: the real frame's work, in the order the DCB had it (early history copy before the real's rcas8).
+#define EMIT_REAL_WORK() do { \
+        if (pcopy_early_c || !lt_rcas) EMIT_PCOPY8(); \
+        if (lt_rcas) { \
+            *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; /* inv scalar cache */ \
+            *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)lt_tblr; *p++ = (uint32_t)(lt_tblr >> 32); \
+            SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); DISPATCH(D.wx, D.wy); \
+            PASS_BARRIER(); \
+            if (lt_osd_cur) { \
+                PASS_BARRIER(); \
+                SET_PASS(g_sh8_off[15], OSD8_RSRC1, OSD8_RSRC2); \
+                DISPATCH((lt_osd_cur & 0xFFu) * 2u, ((lt_osd_cur >> 8) & 0xFFu) * 2u); \
+            } \
+            if (!pcopy_early_c) EMIT_PCOPY8(); \
+        } \
+    } while (0)
+#define LT_TS(off) do { uint64_t al_ = (uint64_t)(uintptr_t)(slotb + (off)); \
+        *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)al_; *p++ = 0x60000000u | ((uint32_t)(al_ >> 32) & 0xFFFFu); *p++ = 0; *p++ = 0; } while (0)
+    if (lt) {
+        // room: DCB1 still takes TS2(6), TS_EOP(4), the end-of-pipe label, its wait, a cache action and the flip packet
+        // (up to 128 dwords); DCB2 has DCB8_SZ / 4 - LT_DCB2_DW dwords (384) for ~150 + its own flip packet
+        if ((uint32_t)(p - p0) + 6u + 6u + 6u + 7u + 7u + 128u <= LT_DCB2_DW) {
+            uint32_t *p_d1 = p, *q0 = p0 + LT_DCB2_DW;
+            uint64_t lbl3 = (uint64_t)(uintptr_t)(slotb + LT_LBL_OFF);
+            p = q0;
+            LT_TS(LT_TS_OFF);
+            // a separate submission: set again what our passes rely on (thread count here, then per pass the user data,
+            // the shader address and resources), and make the writes of DCB1 visible
+            PASS_BARRIER();
+            *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
+            EMIT_REAL_WORK();
+            LT_TS(LT_TS_OFF + 8);
+            *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)lbl3; *p++ = 0x40000000u | ((uint32_t)(lbl3 >> 32) & 0xFFFFu); *p++ = seq; *p++ = 0;
+            *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13; *p++ = (uint32_t)lbl3; *p++ = (uint32_t)(lbl3 >> 32); *p++ = seq; *p++ = 0xFFFFFFFFu; *p++ = 0x0A;
+            *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A;
+            uint32_t lt_n = (uint32_t)(p - q0);
+            p = p_d1;
+            if (lt_n + g_lt_tail_dw <= DCB8_SZ / 4u - LT_DCB2_DW) {
+                g_lt_n[slot & 3u] = lt_n;
+            } else {   // DCB2 + the game's flip packet would not fit: the history copy stays in DCB1, never dropped
+                g_lt_fallbacks++;
+                EMIT_REAL_WORK();
+            }
+        } else {
+            g_lt_fallbacks++;
+            EMIT_REAL_WORK();
+        }
+    }
+#undef LT_TS
+#undef EMIT_REAL_WORK
     TS2(6);
     TS_EOP(4);
 #undef EMIT_PCOPY8
@@ -3111,6 +3214,9 @@ static void cfg_apply_title_defaults(fg_config_t *c)
 static void cfg_defaults(fg_config_t *c)
 {
     c->framegen       = (g_known_game && !g_detected_60fps) ? 1 : 0;
+    g_post_budget     = 0;   // option post_budget: every load starts from the default, a file without the key means off
+    g_late_tail       = 0;   // option late_tail (late_tail.h): the same, a file without the key means off
+    g_fade_hi         = 0;   // option fade_hi: the same, a file without the key means off
     c->mode           = 8;
     c->preset         = 0;
     c->sharpness      = 40;
@@ -3200,6 +3306,9 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "game_vectors") == 0) c->game_vectors = (val != 0);
                 else if (strcmp(key, "tile_idx") == 0) g_tile_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "tile_sweep") == 0) g_tile_sweep = val ? 1 : 0;
+                else if (strcmp(key, "post_budget") == 0) g_post_budget = (val != 0);
+                else if (strcmp(key, "late_tail") == 0) g_late_tail = (val != 0);
+                else if (strcmp(key, "fade_hi") == 0) g_fade_hi = (val != 0);
                 else if (strcmp(key, "t6_bit") == 0) g_t6_bit_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "fps_lock") == 0) c->fps_lock = (val == 20 || val == 30 || val == 60) ? val : 0;
                 else if (strcmp(key, "force_fg") == 0) c->force_fg = (val != 0);
@@ -3474,6 +3583,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
            c->hud_protect, c->game_vectors, c->fps_lock, c->overlay, c->menu_opacity, c->below30, c->shallow_queue, c->force_fg);
         if (c->dbg_mark_gen || c->dbg_rec_shift || strcmp(reason, "init") == 0 || strcmp(reason, "hot-reload") == 0)
             lg("debug rec (%s): dbg_mark_gen=%d dbg_rec_shift=%d\n", reason, c->dbg_mark_gen, c->dbg_rec_shift);
+        lg("fade_hi: %s (option fade_hi; FRAMES lines count its fades as fade_hi frames)\n", g_fade_hi ? "on" : "off");
         opt_log_effective(reason);
     }
 }
@@ -7519,6 +7629,9 @@ static void cfg_save_game_ini(void)
     fprintf(f, "force_fg = %d\n", c.force_fg);
     fprintf(f, "below30 = %d\n", c.below30);
     fprintf(f, "shallow_queue = %d\n", c.shallow_queue);
+    fprintf(f, "post_budget = %d\n", g_post_budget ? 1 : 0);
+    fprintf(f, "late_tail = %d\n", g_late_tail ? 1 : 0);
+    fprintf(f, "fade_hi = %d\n", g_fade_hi ? 1 : 0);
     fprintf(f, "menu_hold_ms = %d\n", c.menu_hold_ms);
     fprintf(f, "menu_opacity = %d\n", c.menu_opacity);
     fprintf(f, "overlay = %d\n", c.overlay);
@@ -8295,6 +8408,8 @@ static void *mon_thread(void *arg)
                 vq_on_cadence_window(mid_w, real_w, win_missed);
             }
             memset(g_hist, 0, sizeof(g_hist));
+            // The CADENCE row passes 198 characters, so the flight recorder cuts its CPU field: repeat it on a short row.
+            if (!tb_title() && cn_) lgd("CPU release->submit avg %.1f max %.1f ms\n", csum_ / 1000.0 / cn_, cmax_ / 1000.0);
             // Keep the CPU measurement visible in the 200-byte flight-recorder rows.
             if (tb_title()) {
                 lgd("CPU release->submit avg %.1f max %.1f ms | test=%d FG=%d pcopy=%d preset=%d\n",
@@ -8751,6 +8866,65 @@ static int late60_can_start(void)
            g_canvas_mode && !__atomic_load_n(&g_late60_done, __ATOMIC_ACQUIRE) && g_mbuf_state == 0 && !g_safe_active &&
            g_adapt_early_crashes < 2;
 }
+// Post-process budget, once per STAT window (post_budget.h). The detector runs while frames are generated (mode 8,
+// more than half of the last 0.25 s) with the menu closed, never in canvas mode (its GPU governor owns the post);
+// the level steps down only in Quality, outside below 30.
+static void post_budget_window(double secs)
+{
+    static int s_init;
+    if (!s_init) { s_init = 1; pb_reset(&g_pb); lg("post budget: %s (option post_budget)\n", g_post_budget ? "on" : "off"); }
+    uint32_t q8 = __atomic_load_n(&g_vb_win_q8, __ATOMIC_RELAXED), hz10 = __atomic_load_n(&g_last_hz_x10, __ATOMIC_RELAXED);
+    PbIn in;
+    in.enabled = g_post_budget;
+    in.diag = g_inject_on == 8 && !g_canvas_mode && __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) && !g_menu_open && !g_detected_60fps;
+    in.active = in.diag && g_cfg.preset == 0 && !g_b30.on;   // FG Fast and Sharp never step
+    in.win_n = g_win_n;
+    in.win_us = (uint32_t)(secs * 1e6);
+    in.maxdt_us = g_win_max < 4000.0 ? (uint32_t)(g_win_max * 1000.0) : 4000000u;
+    in.vb_us = q8 ? (q8 + 128u) >> 8 : (hz10 ? 10000000u / hz10 : 16683u);
+    in.cost_x100 = __atomic_load_n(&g_last_rcas_ms_x100, __ATOMIC_ACQUIRE);
+    in.warp_x100 = __atomic_load_n(&g_last_warppost_ms_x100, __ATOMIC_ACQUIRE);
+    {   // this window's deltas of the frame counts
+        static uint32_t p_n, p_dist, p_unm, p_fg, p_real, p_gen;
+        uint32_t c_n = __atomic_load_n(&g_pb_st_n, __ATOMIC_RELAXED), c_dist = __atomic_load_n(&g_pb_st_dist, __ATOMIC_RELAXED);
+        uint32_t c_unm = __atomic_load_n(&g_pb_st_unm, __ATOMIC_RELAXED), c_fg = __atomic_load_n(&g_pb_st_fg, __ATOMIC_RELAXED);
+        uint32_t c_real = __atomic_load_n(&g_pb_real, __ATOMIC_RELAXED), c_gen = __atomic_load_n(&g_pb_gen, __ATOMIC_RELAXED);
+        uint32_t dn = c_n - p_n, dreal = c_real - p_real, dgen = c_gen - p_gen;
+        in.disturbed = (c_dist - p_dist) > 0u || (dreal >= 10u && (uint64_t)dgen * 10u < (uint64_t)dreal * 9u);
+        in.motion = dn > 0u && ((uint64_t)(c_unm - p_unm) >= 20ull * dn || (uint64_t)(c_fg - p_fg) * 10u >= (uint64_t)dn * 3u);
+        p_n = c_n; p_dist = c_dist; p_unm = c_unm; p_fg = c_fg; p_real = c_real; p_gen = c_gen;
+    }
+    in.sharp = g_cfg.sharpness < 0 ? 0 : (g_cfg.sharpness > 100 ? 100 : g_cfg.sharpness);
+    in.enh = g_cfg.upscale < 0 ? 0 : (g_cfg.upscale > 2 ? 2 : g_cfg.upscale);
+    PbEvt e;
+    if (!pb_window(&g_pb, &in, &e)) return;
+    __atomic_store_n(&g_pb_level, e.to, __ATOMIC_RELEASE);
+    static const char *const enh_name[3] = { "off", "light", "strong" };
+    if (e.why == PB_NOPOST) {   // the same lateness with no post-process to cede: the warp or the game, said once per episode
+        lg("post budget: real frame late in %u of the last 3 windows (max dt %.1f ms > %.1f), nothing to cede (%s: Sharpness %d, "
+           "Enhance AA %s, rcas8 %.2f ms), our warp/post %.2f ms: not the post-process\n", e.late3, e.maxdt_us / 1000.0,
+           e.thr_us / 1000.0, e.sub == PB_NOPOST_REGIME ? "FG Fast / Sharp / below 30 never step" : "no post-process", in.sharp,
+           enh_name[in.enh], e.cost_x100 / 100.0, e.warp_x100 / 100.0);
+        return;
+    }
+    char lv[64];
+    if (e.to == 0) snprintf(lv, sizeof(lv), "Sharpness %d, Enhance AA %s as set", in.sharp, enh_name[in.enh]);
+    else if (e.to == 1) snprintf(lv, sizeof(lv), "Enhance AA off, Sharpness %d kept", in.sharp);
+    else snprintf(lv, sizeof(lv), "Sharpness and Enhance AA off");
+    if (e.why == PB_LATE)
+        lg("post budget: level %d -> %d (%s): real frame late in %u of the last 3 windows (max dt %.1f ms > %.1f), rcas8 %.2f ms\n",
+           e.from, e.to, lv, e.late3, e.maxdt_us / 1000.0, e.thr_us / 1000.0, e.cost_x100 / 100.0);
+    else if (e.why == PB_CLEAN)
+        lg("post budget: level %d -> %d (%s): %u windows in a row without a late real frame\n", e.from, e.to, lv, e.hold);
+    else if (e.why == PB_NOGAIN)
+        lg("post budget: level %d -> %d (%s): no gain, real frame still late in %u of %u windows, no step down for %u s\n",
+           e.from, e.to, lv, e.late_since, e.dwell, e.lock * 2u);
+    else
+        lg("post budget: level %d -> %d (%s): %s\n", e.from, e.to, lv,
+           e.why == PB_SETTINGS ? "Sharpness / Enhance AA changed" :
+           (!in.enabled ? "option post_budget = 0" : "frames not generated, menu, canvas, FG Fast, Sharp or below 30"));
+}
+
 static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
 {
     (void)handle;
@@ -8959,6 +9133,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
     if (now - g_win_t >= g_freq * 2) {
         double secs = (now - g_win_t) / (double)g_freq;
         lgd("STAT gnm: %.1f flips/s, max dt %.1f ms (window %.1fs)\n", g_win_n / secs, g_win_max, secs);
+        post_budget_window(secs);
         if (!g_mon_on) cc_fgoff_log();
         g_win_t = now; g_win_n = 0; g_win_max = 0.0;
     }
@@ -10174,6 +10349,20 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         if (!g_ts_first) { g_ts_first = ts[0]; g_ts_cpu_first = g_slot_cpu[ps]; }
                         g_ts_last = ts[0]; g_ts_cpu_last = g_slot_cpu[ps];
                         for (int i = 0; i < 4; i++) g_ts_pass[i] += (ts[i + 1] > ts[i]) ? ts[i + 1] - ts[i] : 0;
+                        if (g_inject_on == 8 && g_ts_ticks_per_ms && g_freq && g_slot_cpu[ps] && g_tl_n < 96u) {   // TAIL
+                            double lag = (double)ts[0] / (double)g_ts_ticks_per_ms - (double)g_slot_cpu[ps] * 1000.0 / (double)g_freq;
+                            g_tl_lag[g_tl_n] = lag;
+                            g_tl_ours[g_tl_n] = (double)(ts[4] - ts[0]) / (double)g_ts_ticks_per_ms;
+                            g_tl_n++;
+                            if (lag < g_tl_lag_min) g_tl_lag_min = lag;
+                            volatile uint64_t *lts = (volatile uint64_t *)(g_gpu + SLOT0 + ps * SLOT_SZ + LT_TS_OFF);
+                            if (lts[0] && lts[1] > lts[0]) {
+                                double rd = (double)(lts[1] - lts[0]) / (double)g_ts_ticks_per_ms;
+                                g_tl_rd_sum += rd; g_tl_rd_n++;
+                                if (rd > g_tl_rd_max) g_tl_rd_max = rd;
+                            }
+                            lts[0] = 0;   // the DCB2 sample is read once
+                        }
                         {
                             volatile uint64_t *t2 = (volatile uint64_t *)(g_gpu + SLOT0 + ps * SLOT_SZ + 0x980);
                             for (int i = 0; i < 5; i++) g_praw[i] = ts[i];
@@ -10221,7 +10410,13 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                 uint32_t cb_thr = cut_blocks8() ? cut_blocks8() * 8u : CUT_BLOCKS;
                                 if (cn > cb_thr) g_st_cuts++;
                                 if (fgn) g_st_fgf++;
-                                if (stv[4] == 1u) g_st_fades++;
+                                // me1 fade flag: 1 = 2 % fade with a still camera, 2 = fade_hi only (option fade_hi)
+                                if (stv[4] == 1u || stv[4] == 2u) g_st_fades++;
+                                if (stv[4] == 2u) g_st_fades_hi++;
+                                __atomic_fetch_add(&g_pb_st_n, 1u, __ATOMIC_RELAXED);
+                                __atomic_fetch_add(&g_pb_st_unm, cn, __ATOMIC_RELAXED);
+                                if (fgn) __atomic_fetch_add(&g_pb_st_fg, 1u, __ATOMIC_RELAXED);
+                                if (cn > cb_thr || stv[4] == 1u || stv[4] == 2u) __atomic_fetch_add(&g_pb_st_dist, 1u, __ATOMIC_RELAXED);
                                 g_st_gmx = (int32_t)stv[1]; g_st_gmy = (int32_t)stv[2];
                             }
                         }
@@ -10246,8 +10441,29 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             if (g_inject_on == 8) {
                                 double gpu_act = ms[0] + ms[1] + ms[3];
                                 g_last_gpu_ms_x100 = (uint32_t)(gpu_act * 100.0 + 0.5);
+                                {
+                                    double rc = g_pp_split_n ? (double)g_pp_split[3] / g_pp_split_n / unit * 1000.0 : 0.0;
+                                    __atomic_store_n(&g_last_rcas_ms_x100, (uint32_t)(rc * 100.0 + 0.5), __ATOMIC_RELEASE);
+                                    __atomic_store_n(&g_last_warppost_ms_x100, (uint32_t)(ms[3] * 100.0 + 0.5), __ATOMIC_RELEASE);
+                                }
                                 lgd("GPU time of our passes: pyramid %.2f + motion %.2f + warp/post %.2f = %.2f ms (+ fence wait %.2f) | "
                                    "game span avg %.1f max %.1f ms\n", ms[0], ms[1], ms[3], gpu_act, ms[2], span, spanmax);
+                                if (g_tl_n) {   // separate short line (200-byte trace rows): see g_tl_* above
+                                    uint32_t l3 = 0, l6 = 0, e12 = 0, e14 = 0;
+                                    for (uint32_t i = 0; i < g_tl_n; i++) {
+                                        double l = g_tl_lag[i] - g_tl_lag_min, e = l + g_tl_ours[i];
+                                        if (l > g_tl_lag_max) g_tl_lag_max = l;
+                                        if (g_tl_ours[i] > g_tl_ours_max) g_tl_ours_max = g_tl_ours[i];
+                                        if (e > g_tl_end_max) g_tl_end_max = e;
+                                        l3 += l > 3.0; l6 += l > 6.0; e12 += e > 12.0; e14 += e > 14.0;
+                                    }
+                                    lgd("TAIL ms after hand-over (%u fr): gpu start max %.1f >3:%u >6:%u | ours max %.1f | end max %.1f >12:%u >14:%u"
+                                       " | real dcb %u avg %.2f max %.2f fb %u\n",
+                                       g_tl_n, g_tl_lag_max, l3, l6, g_tl_ours_max, g_tl_end_max, e12, e14,
+                                       g_tl_rd_n, g_tl_rd_n ? g_tl_rd_sum / g_tl_rd_n : 0.0, g_tl_rd_max, g_lt_fallbacks);
+                                }
+                                g_tl_rd_sum = g_tl_rd_max = 0.0; g_tl_rd_n = 0;
+                                g_tl_n = 0; g_tl_lag_min = 1e18; g_tl_lag_max = -1e18; g_tl_ours_max = 0.0; g_tl_end_max = -1e18;
                                 lgd("PASSES ms: pyr8 %.2f me3 %.2f me2 %.2f gm8+fgs8 %.2f me1 %.2f mf8 %.2f fence %.2f phase8 %.2f warp8+rcas+osd %.2f\n",
                                    (double)g_pp[0] / g_ts_n / unit * 1000.0, (double)g_pp[1] / g_ts_n / unit * 1000.0, (double)g_pp[2] / g_ts_n / unit * 1000.0,
                                    (double)g_pp[3] / g_ts_n / unit * 1000.0, (double)g_pp[4] / g_ts_n / unit * 1000.0, (double)g_pp[5] / g_ts_n / unit * 1000.0,
@@ -10271,10 +10487,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                 g_pp_split_n = 0; g_pp_g2_n = 0;
                                 if (g_st_n)
                                     lgd("FRAMES %u: unmatched blocks avg %.0f max %u, scene-cut frames %u, fade frames %u | foreground: "
-                                       "in %u frames, avg %.1f L2 blocks | camera %d,%d L2 px | log lines dropped %u\n", g_st_n,
+                                       "in %u frames, avg %.1f L2 blocks | camera %d,%d L2 px | log lines dropped %u | fade_hi frames %u\n", g_st_n,
                                        (double)g_st_cut_sum / g_st_n, g_st_cut_max, g_st_cuts, g_st_fades, g_st_fgf,
-                                       (double)g_st_fg_sum / g_st_n, g_st_gmx, g_st_gmy, g_lgq_drop);
-                                g_st_n = g_st_cut_max = g_st_cuts = g_st_fgf = g_st_fades = 0; g_st_cut_sum = g_st_fg_sum = 0;
+                                       (double)g_st_fg_sum / g_st_n, g_st_gmx, g_st_gmy, g_lgq_drop, g_st_fades_hi);
+                                g_st_n = g_st_cut_max = g_st_cuts = g_st_fgf = g_st_fades = g_st_fades_hi = 0; g_st_cut_sum = g_st_fg_sum = 0;
                             }
                             else
                                 lgd("GPU time of our passes: total %.2f ms = luma %.2f + search %.2f + refine %.2f + warp %.2f\n", tot, ms[0], ms[1], ms[2], ms[3]);
@@ -10293,6 +10509,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int tb_fast = 0;
                 uint32_t hold_mid_us = 0;
 
+                g_lt_n[slot & 3u] = 0;   // late_tail.h: a DCB2 exists only when build_dcb_flow8 makes one for this frame
                 int cv_built = 0;
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(g_flips);
                 int can_fg8 = (!hib_skip && g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
@@ -10301,6 +10518,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
 
                 g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
+                __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
                 fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());
                 if (!(can_fg8 && want_fg)) {
                     pyr_cache_invalidate();
@@ -10492,9 +10710,20 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         mid_lru_flipped(&g_mid_lru, mi1 - (uint32_t)g_mbase, third_flip && mid2_flip_idx == mi2 && mi2 >= (uint32_t)g_mbase &&
                                         mi2 < (uint32_t)g_mbase + (uint32_t)g_nmid, mi2 - (uint32_t)g_mbase);
                     g_slot_three[slot] = (uint8_t)(third_flip ? 1 : 0);
+                    {   // late_tail.h: this path submits DCB2 as the real frame's flip (DCB8 region only, no 3-slot pair)
+                        static int s_lt_logged = -1;
+                        int lt_on = g_late_tail ? 1 : 0;
+                        if (lt_on != s_lt_logged) {
+                            s_lt_logged = lt_on;
+                            lg("late tail: %s (option late_tail)\n", lt_on ? "on, history copy and the real frame's post-process ride its own flip" : "off");
+                        }
+                        g_lt_req = lt_on && dcb8 && !third_flip;
+                        g_lt_tail_dw = tail_dw;   // DCB2 must leave room for the game's flip packet
+                    }
                     n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[index], g_buf[mi1], g_buf[mi2], g_pitch,
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
+                    g_lt_req = 0;
                     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
                         prodiag_wd_note_submit(g_buf[mi1], slot, g_flips, g_mid1080 ? g_ext_one : (size_t)px * 4u);
                     flip_idx = mi1;
@@ -10718,6 +10947,16 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     t_hold = sceKernelGetProcessTime();
                     void *d3[1] = { fb };
                     uint32_t s3[1] = { tail_dw * 4u };
+                    uint32_t lt_n = dcb8 ? g_lt_n[slot & 3u] : 0u;
+                    if (lt_n && lt_n + tail_dw <= DCB8_SZ / 4u - LT_DCB2_DW) {   // late_tail.h: DCB2 + the game's flip packet
+                        uint32_t *q = mine + LT_DCB2_DW;
+                        for (uint32_t i = 0; i < tail_dw; i++) q[lt_n + i] = tail[i];
+                        d3[0] = q;
+                        s3[0] = (lt_n + tail_dw) * 4u;
+                    } else if (lt_n) {   // build_dcb_flow8 sizes DCB2 with g_lt_tail_dw, so this cannot happen; never silent
+                        static int lt_warned = 0;
+                        if (!lt_warned) { lt_warned = 1; lg("ERROR: late tail DCB2 %u + flip %u dwords do not fit, history copy lost\n", lt_n, tail_dw); }
+                    }
                     // Experiment 2: the first mid keeps the game's opaque argument;
                     // tag only the real copy. This does not virtualize status or labels.
                     int64_t real_arg = flipArg;
@@ -11113,6 +11352,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) && (!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
+            __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
             fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());
 
             if (g_canvas_mode) {

@@ -721,7 +721,10 @@ def check_warp_baseline() -> None:
     assert re.search(r"if \(g_mid1080\) \{[^\n]*\n\s*make_t\(tb \+ 16, M1,", flow)
     assert re.search(r"if \(g_mid1080\) \{[^\n]*\n\s*make_t\(tb2 \+ 16, M2, g_mid1080_w.*?\}\s*else make_t\(tb2 \+ 16, M2, g_bw",
                      flow, re.S)
-    assert "*p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;" in flow and flow.count("0x207") == 1
+    # beta21 #34 late_tail: DCB2 (the real frame's own flip) sets the compute state again before its passes
+    assert "*p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;" in flow and flow.count("0x207") == 2
+    assert re.search(r"PASS_BARRIER\(\);\s*\*p\+\+ = PKT3\(0x76, 4, 1\); \*p\+\+ = 0x207; \*p\+\+ = 64; \*p\+\+ = 1; "
+                     r"\*p\+\+ = 1;\s*EMIT_REAL_WORK\(\);", flow), "the second 0x207 is DCB2's (late_tail)"
     table_h = (SRC / "fg8_table.h").read_text(encoding="utf-8").replace("\r\n", "\n")
     wh = extract_func(table_h, "static inline void fill_table8_wh(")
     assert "make_t(tb + 8, C, w, h, pitch, tidx);" in wh and "make_t(tb + 16, M, w, h, pitch, tidx);" in wh
@@ -751,7 +754,8 @@ def check_warp_baseline() -> None:
     was = shader_blocks(git_show("classic/source/shaders.h"))
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
-    assert diff <= set(WARP_BLOCK_SHA), f"shaders.h: other shaders changed vs b903226: {diff}"
+    # #35 fade_hi: me1 and me1c read a new flag bit; with it off they keep the old thresholds
+    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c"}, f"shaders.h: other shaders changed vs b903226: {diff}"
     print("5a warp_baseline: OK")
 
 
@@ -813,7 +817,10 @@ def check_static_invariants() -> None:
              "classic/shaders", "classic/source/shaders.h", "classic/gen_shaders.py"],
             capture_output=True, text=True, check=True,
         ).stdout.split()
-        assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h"}, \
+        # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
+        # the option sets it, so their output is b903226's by default
+        assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
+                          "classic/shaders/me1.ll", "classic/shaders/me1c.ll"}, \
             f"unexpected shader diff vs b903226: {d}"
         check_warp_baseline()
     else:
