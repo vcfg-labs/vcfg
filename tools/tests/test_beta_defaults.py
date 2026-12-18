@@ -189,14 +189,26 @@ class TestBetaDefaults(unittest.TestCase):
     def test_ini_keys_wired(self) -> None:
         m = self.main
         d = fn(m, "static void cfg_defaults(fg_config_t *c)")
-        self.assertIn("g_beta_ini_set    = 0;", d)
-        for n, g in zip(INI_KEYS, ("g_post_budget", "g_late_tail", "g_fade_hi")):
-            self.assertRegex(d, rf'{g}\s*= beta_default\("{n}"\);')
+        self.assertIn("c->beta_ini_set   = 0;", d)
+        for n, g in zip(INI_KEYS, ("post_budget", "late_tail", "fade_hi")):
+            self.assertRegex(d, rf'c->{g}\s*= beta_default\("{n}"\);')
+            self.assertNotIn(f"g_{g}", d)   # a load never writes the global default between two parses (the flip thread reads it)
+        self.assertNotIn("g_beta_ini_set", d)
+        commit = fn(m, "static void beta_ini_commit(const fg_config_t *c)")
+        for g in ("post_budget", "late_tail", "fade_hi"):
+            self.assertIn(f"g_{g} = c->{g};", commit)
+        self.assertIn("g_beta_ini_set = c->beta_ini_set;", commit)
+        rel = fn(m, "static void cfg_reload_from_disk(int force)")
+        # once per poll, after the files, before the unchanged-hash return
+        self.assertLess(rel.index("apply_adapt_ini(&c, &h);"), rel.index("beta_ini_commit(&c);"))
+        self.assertLess(rel.index("beta_ini_commit(&c);"), rel.index("if (!force && h == g_last_disk_hash) return;"))
+        early = fn(m, "static void load_early_adapt_cfg(void)")
+        self.assertLess(early.index("apply_adapt_ini(&c, NULL);"), early.index("beta_ini_commit(&c);"))
         parse = fn(m, "static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io, int is_adapt)")
         save = fn(m, "static void cfg_save_game_ini(void)")
         for (n, g), bit in zip(zip(INI_KEYS, ("g_post_budget", "g_late_tail", "g_fade_hi")), (1, 2, 4)):
             # a key in the file decides (= 0 off in a beta too) and marks itself set
-            self.assertIn(f'else if (strcmp(key, "{n}") == 0) {{ {g} = (val != 0); g_beta_ini_set |= {bit}; }}', parse)
+            self.assertIn(f'else if (strcmp(key, "{n}") == 0) {{ c->{g[2:]} = (val != 0); c->beta_ini_set |= {bit}; }}', parse)
             # the menu save writes only a set key: a beta default never lands in the file (BETAHEAL can turn it off)
             self.assertIn(f'if (g_beta_ini_set & {bit}) fprintf(f, "{n} = %d\\n", {g} ? 1 : 0);', save)
         note = fn(m, "static void beta_ini_note(void)")

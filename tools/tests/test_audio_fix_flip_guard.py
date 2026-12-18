@@ -296,6 +296,7 @@ static int g_ini_af, g_ini_user;   /* audio_fix every config file read gives; g_
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); }
 static int parse_ini_file(const char *p, fg_config_t *c, uint32_t *h) { (void)p; (void)h; c->audio_fix = g_ini_af; c->audio_fix_ini = g_ini_user; return 1; }
 static void apply_adapt_ini(fg_config_t *c, void *x) { (void)c; (void)x; }
+static void beta_ini_commit(const fg_config_t *c) { (void)c; }
 static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
 static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }
 static void gv_set_letters(uint32_t l) { (void)l; }
@@ -510,7 +511,8 @@ class AudioFixMenu(unittest.TestCase):
         fns = "\n".join(defs + [extract_function(MAIN, sig) for sig in (
             "static void cfg_apply_title_defaults(fg_config_t *c)", "static void cfg_defaults(fg_config_t *c)",
             "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(",
-            "static void apply_adapt_ini(", "static void cfg_slim(fg_config_t *c)",
+            "static void apply_adapt_ini(", "static void beta_ini_commit(const fg_config_t *c)",
+            "static void cfg_slim(fg_config_t *c)",
             "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(",
             "static void load_early_adapt_cfg(", "static void cfg_reload_from_disk(int force)",
             "static void cfg_save_game_ini(void)")])

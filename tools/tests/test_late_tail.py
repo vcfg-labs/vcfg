@@ -496,11 +496,12 @@ class TestLateTail(unittest.TestCase):
         # option: every load resets it (hot reload), the key sets it, a profile save keeps it; the hook asks for DCB2
         # only from the option, so late_tail = 0 is g_lt_req = 0, the case test_dcb_off_identical_on_split_and_ring_order
         # proves byte for byte equal to the reference
-        self.assertIn('g_late_tail       = beta_default("late_tail");', extract_function(MAIN_C, "cfg_defaults"))
-        self.assertIn('else if (strcmp(key, "late_tail") == 0) { g_late_tail = (val != 0); g_beta_ini_set |= 2; }', MAIN_C)
+        self.assertIn('c->late_tail      = beta_default("late_tail");', extract_function(MAIN_C, "cfg_defaults"))
+        self.assertIn('else if (strcmp(key, "late_tail") == 0) { c->late_tail = (val != 0); c->beta_ini_set |= 2; }', MAIN_C)
+        self.assertIn("g_late_tail = c->late_tail;", extract_function(MAIN_C, "beta_ini_commit"))
         self.assertIn('if (g_beta_ini_set & 2) fprintf(f, "late_tail = %d\\n", g_late_tail ? 1 : 0);', MAIN_C)
         self.assertEqual(flip.count("int lt_on = g_late_tail ? 1 : 0;"), 1)
-        self.assertEqual(MAIN_C.count("g_late_tail"), 5)   # cfg_defaults, parse, save, the hook, beta_ini_note
+        self.assertEqual(MAIN_C.count("g_late_tail"), 5)   # fg_config_t comment, beta_ini_commit, save, the hook, beta_ini_note
 
     def test_option_default_off_key_one_on_and_saved(self) -> None:
         """beta21 opt-in: a file without the key turns it off, late_tail = 1 turns it on, the menu save writes the key either way."""
@@ -512,7 +513,8 @@ class TestLateTail(unittest.TestCase):
         combo = (ROOT / "overlay" / "menu_combo.h").read_text().replace("#pragma once", "")
         ini_kv = (SRC / "ini_kv.h").read_text().replace("#pragma once", "")
         funcs = "\n".join(function(M, n) for n in ("fnv1a_bytes", "cfg_apply_title_defaults", "cfg_defaults",
-                                                   "parse_ini_file_ex", "parse_ini_file", "cfg_save_game_ini"))
+                                                   "parse_ini_file_ex", "parse_ini_file", "beta_ini_commit",
+                                                   "cfg_save_game_ini"))
         src = r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -554,21 +556,21 @@ int main(int argc, char **argv) {
     char path[600]; snprintf(path, sizeof(path), "%s/config-CUSA02299.ini", g_dir);
     fg_config_t c;
     g_late_tail = 1; put(path, BASE);
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("absent %d\n", g_late_tail);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("absent %d\n", g_late_tail);
     put(path, BASE "late_tail = 0\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("off %d\n", g_late_tail);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("off %d\n", g_late_tail);
     g_cfg = c; cfg_save_game_ini();
     printf("saved0 line %d\n", has(path, "late_tail = 0\n"));
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("saved0 %d\n", g_late_tail);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("saved0 %d\n", g_late_tail);
     put(path, BASE "late_tail = 1\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c);
     g_cfg = c; cfg_save_game_ini();
     printf("saved1 line %d\n", has(path, "late_tail = 1\n"));
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("saved1 %d\n", g_late_tail);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("saved1 %d\n", g_late_tail);
     put(path, BASE "late_tail = 0\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c);
     put(path, BASE "late_tail = 1\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("on %d\n", g_late_tail);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("on %d\n", g_late_tail);
     return 0;
 }
 """

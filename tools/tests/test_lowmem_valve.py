@@ -2139,6 +2139,46 @@ static void test_fg_submit_hibernation_race(void)
     ASSERT(g_fg_submitting == 0);
 }
 
+// The valve wait for g_fg_submitting times out (a submitter that never leaves): nothing is freed, the caller reports
+// "not released", and the next call in the same stuck state does not wait the 80 ms again.
+static uint32_t g_sim_stuck_sleeps = 0;
+static void sim_stuck_usleep_cb(uint32_t usec) { (void)usec; g_sim_stuck_sleeps++; }
+
+static void test_valve_submitter_timeout_frees_nothing(void)
+{
+    sim_reset(0x40000000u);
+    g_flips = 400;
+    g_gpu_state = 1;
+    g_mem_hibernating = 0;
+    g_fg_submitting = 0;
+    g_hib_sub_vain = 0;
+    g_work = (uint8_t *)(uintptr_t)0x330080000000ULL;   // fg_submit_try_enter(1, ...) needs the work buffer
+    void *const work = (void *)(uintptr_t)0x330080000000ULL;
+    g_pre_work = work;
+    g_pre_work_phys = 0x1000000L;
+    g_pre_work_sz = 0x800000u;
+    ASSERT(fg_submit_try_enter(1, 0) == 1);   // the render thread is inside and never leaves during the valve
+    g_sim_stuck_sleeps = 0;
+    g_sim_usleep_cb = sim_stuck_usleep_cb;
+    ASSERT(hibernate_work_dm(0, 0x40000000L, 0x10000u) == 0);   // NOT released
+    ASSERT(g_pre_work == work && g_pre_work_phys == 0x1000000L);  // still ours: no use-after-free for the submitter
+    ASSERT(g_mem_hibernating == 1);                               // FG stays gated
+    ASSERT(g_sim_stuck_sleeps == 160u);                           // one 80 ms wait
+    ASSERT(g_hib_sub_vain == 1);
+    g_sim_stuck_sleeps = 0;
+    ASSERT(valve_hibernate_and_drain_gpu() == 0);                 // still stuck: no second 80 ms stall
+    ASSERT(g_sim_stuck_sleeps == 0u);
+    fg_submit_leave();
+    ASSERT(valve_hibernate_and_drain_gpu() == 1);                 // the submitter left: the valve may free again
+    ASSERT(g_hib_sub_vain == 0);
+    g_sim_usleep_cb = NULL;
+    g_pre_work = NULL;
+    g_pre_work_phys = -1L;
+    g_pre_work_sz = 0;
+    g_work = NULL;
+    g_mem_hibernating = 0;
+}
+
 static void drain_dm_to_empty(void)
 {
     long p = 0;
@@ -2398,6 +2438,7 @@ int main(void)
     test_runtime_streaming_and_batchmap_guards();
     test_crisis_release_guards();
     test_fg_submit_hibernation_race();
+    test_valve_submitter_timeout_frees_nothing();
     test_cusa01967_cache_probe_passthrough();
     printf("lowmem valve & alloc_flex_gpu unit tests: all 10 suites passed\n");
     return 0;

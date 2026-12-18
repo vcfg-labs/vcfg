@@ -222,6 +222,7 @@ static volatile uint32_t g_last_seq = 0;
 static volatile uint32_t g_gpu_drain_waits = 0;
 // Render threads inside the FG submit critical section (fg_submit_try_enter .. fg_submit_leave in main.c).
 static volatile int g_fg_submitting = 0;
+static int g_hib_sub_vain = 0;   // the last valve wait for g_fg_submitting timed out; cleared once it reads 0 again
 
 // ---- audio_fix deferred tail & helper state (the Variant C deferred tail is CUSA10249 only; see handle_game_map_inner) ----
 static int g_c10249_tail_pending = 0;
@@ -1149,7 +1150,12 @@ static int crisis_release_mid_reserve(void);
 // Atomically gate FG submission (g_mem_hibernating = 1) and wait up to 25 ms (50 x 500 us) for any
 // in-flight FG command buffer (*g_done != g_last_seq) to finish writing g_work / g_mid before
 // releasing physical DirectMemory at runtime (g_flips > 0).
-static void valve_hibernate_and_drain_gpu(void)
+// Returns 1 when the caller may free: no FG submitter is in flight any more. Returns 0 when one still is after the
+// 80 ms wait: it may still build a command buffer that reads g_work / g_pre_mem, so every caller frees nothing
+// (the memory stays ours, FG stays gated; try_recover_hibernated_work_at lifts the gate as usual). After one timeout
+// the next calls do not wait again until the submitter has left (g_hib_sub_vain): a stuck submitter must not stall
+// every allocation of the game by 80 ms.
+static int valve_hibernate_and_drain_gpu(void)
 {
     uint32_t tot_flips = g_flips + g_vo_submit_flips;
     __atomic_store_n(&g_hibernated_at_flip, tot_flips ? tot_flips : 1u, __ATOMIC_RELEASE);
@@ -1157,10 +1163,19 @@ static void valve_hibernate_and_drain_gpu(void)
     __atomic_store_n(&g_mem_hibernating, 1, __ATOMIC_SEQ_CST);
     // A render thread that passed the hibernation gate before the store above may still be building or queueing
     // a command buffer that reads g_work. Wait until it has published g_last_seq and left, then drain.
-    for (int sub_i = 0; sub_i < 160; sub_i++) {
-        if (__atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST) == 0) break;
-        sceKernelUsleep(500);
+    int sub_left = 1;
+    for (int sub_i = 0; sub_i < (g_hib_sub_vain ? 1 : 160); sub_i++) {
+        if (__atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST) == 0) { sub_left = 0; break; }
+        if (!g_hib_sub_vain) sceKernelUsleep(500);
     }
+    if (sub_left) {
+        if (!g_hib_sub_vain)
+            STAGE("memory valve: FG submitter still in flight after 80 ms at flip %u -> nothing released, FG stays "
+                  "gated", g_hibernated_at_flip);
+        g_hib_sub_vain = 1;
+        return 0;
+    }
+    g_hib_sub_vain = 0;
     if (tot_flips > 0 || g_gpu_state > 0) {
         for (int wait_i = 0; wait_i < 50; wait_i++) {
             volatile uint32_t *done_ptr = (volatile uint32_t *)__atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
@@ -1170,6 +1185,7 @@ static void valve_hibernate_and_drain_gpu(void)
             sceKernelUsleep(500);
         }
     }
+    return 1;
 }
 
 static int hibernate_work_dm(long s, long e, size_t eff_align)
@@ -1180,7 +1196,7 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     if (!has_work_dm) return 0;
     long work_2mb_page = g_pre_work_phys & ~0x1FFFFFL;
     g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
-    valve_hibernate_and_drain_gpu();
+    if (!valve_hibernate_and_drain_gpu()) return 0;   // a submitter may still read g_work: NOT released, no retry
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
     // Canvas (review item 8): release_early_work frees nothing while the canvas frame is still on the GPU (it reads
     // and writes the pool). Wait up to 100 ms more for it, once per hibernation (a frame that never finishes, e.g.
@@ -1217,7 +1233,7 @@ static int hibernate_flex_work(void)
 {
     if (g_valve_flex_work != 1 || !g_pre_work || g_pre_work_phys >= 0) return 0;
     g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
-    valve_hibernate_and_drain_gpu();
+    if (!valve_hibernate_and_drain_gpu()) return 0;   // g_valve_flex_work stays 1: recovery hands the block back
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
     // 2 before the release: release_early_work clears 1 once the block is gone, and the flag must not read 0 (the
     // overlay or recovery taking FlexibleMemory) while the block goes to the game (third Fable review).
@@ -1239,7 +1255,7 @@ static int hibernate_flex_work(void)
 static void shrink_early_mem_to_ex(size_t keep, int mark_tight)
 {
     if (!g_pre_mem || g_pre_size <= keep) return;
-    if (g_flips > 0 || g_gpu_state > 0) valve_hibernate_and_drain_gpu();
+    if ((g_flips > 0 || g_gpu_state > 0) && !valve_hibernate_and_drain_gpu()) return;   // submitter in flight: keep it
     size_t drop = g_pre_size - keep;
     long new_phys = g_pre_mem_phys + (long)drop;
     int um = sceKernelMunmap(g_pre_mem, g_pre_size);
@@ -1408,7 +1424,7 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
     long pm_s = g_pre_mem_phys;
     long pm_e = g_pre_mem_phys + (long)g_pre_size;
     if (pm_e <= avoid_s || pm_s >= avoid_e) return 0;
-    if (g_flips > 0 || g_gpu_state > 0) valve_hibernate_and_drain_gpu();
+    if ((g_flips > 0 || g_gpu_state > 0) && !valve_hibernate_and_drain_gpu()) return 0;   // submitter in flight
 
     // If [avoid_s, avoid_e) only overlaps the upper tail of g_pre_mem (e.g. CUSA08809/CUSA08034 requesting top 2.125 MB
     // 0x127de0000..0x128000000), trim the overlapping tail in-place so g_pre_mem keeps its non-overlapping prefix
@@ -2035,9 +2051,9 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
              (!boot_phase && (g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3))) &&
             !(non_2mb_giant_bundle && g_cfg.shave_mode == 2 && !is_exact_fixed_range) && total_shaved_bytes() < g_pre_size) {
             size_t cur_av = dm_avail_range(s, e, eff_align, NULL);
-            if (cur_av + g_pre_size >= len || (boot_phase && len >= 0x4000000u)) {
+            if ((cur_av + g_pre_size >= len || (boot_phase && len >= 0x4000000u)) &&
+                (boot_phase || valve_hibernate_and_drain_gpu())) {   // submitter in flight: g_pre_mem stays, no retry
                 if (!boot_phase) {
-                    valve_hibernate_and_drain_gpu();
                     uint32_t tot_f = g_flips + g_vo_submit_flips;
                     g_hibernated_at_flip = tot_f ? tot_f : 1u;
                     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
@@ -2056,8 +2072,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         if (!boot_phase && (uint32_t)r == 0x80020023u && !is_cusa06782() && g_mbuf_state <= 0 &&
             g_pre_mem && g_pre_mem_phys > 0 && len >= 0x1000000u) {
             size_t cur_av = dm_avail_range(s, e, eff_align, NULL);
-            if (cur_av + g_pre_size >= len) {
-                valve_hibernate_and_drain_gpu();
+            if (cur_av + g_pre_size >= len && valve_hibernate_and_drain_gpu()) {   // in flight: g_pre_mem stays
                 uint32_t tot_f = g_flips + g_vo_submit_flips;
                 g_hibernated_at_flip = tot_f ? tot_f : 1u;
                 g_own_alloc++;

@@ -413,7 +413,8 @@ class ConfigDefault(unittest.TestCase):
         combo = (ROOT / "overlay" / "menu_combo.h").read_text().replace("#pragma once", "")
         ini_kv = (ROOT / "classic" / "source" / "ini_kv.h").read_text().replace("#pragma once", "")
         funcs = "\n".join(function(M, n) for n in ("fnv1a_bytes", "cfg_apply_title_defaults", "cfg_defaults",
-                                                   "parse_ini_file_ex", "parse_ini_file", "cfg_save_game_ini"))
+                                                   "parse_ini_file_ex", "parse_ini_file", "beta_ini_commit",
+                                                   "cfg_save_game_ini"))
         src = r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -450,23 +451,23 @@ int main(int argc, char **argv) {
     char path[600]; snprintf(path, sizeof(path), "%s/config-CUSA02299.ini", g_dir);
     fg_config_t c;
     put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\npost_budget = 1\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("on %d\n", g_post_budget);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("on %d\n", g_post_budget);
     put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("absent %d\n", g_post_budget);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("absent %d\n", g_post_budget);
     put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\npost_budget = 1\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c);
     g_cfg = c; cfg_save_game_ini();
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("saved %d\n", g_post_budget);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("saved %d\n", g_post_budget);
     g_beta_build = 1;   /* a beta: on without the key, post_budget = 0 still wins, a save without the key writes none */
     put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("beta absent %d\n", g_post_budget);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("beta absent %d\n", g_post_budget);
     g_cfg = c; cfg_save_game_ini();
     { char b[4096]; FILE *f = fopen(path, "r"); size_t n = fread(b, 1, sizeof(b) - 1, f); fclose(f); b[n] = 0;
       printf("beta saved key %d\n", strstr(b, "post_budget") != NULL); }
     put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\npost_budget = 0\n");
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("beta off %d\n", g_post_budget);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("beta off %d\n", g_post_budget);
     g_cfg = c; cfg_save_game_ini();
-    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("beta saved off %d\n", g_post_budget);
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); beta_ini_commit(&c); printf("beta saved off %d\n", g_post_budget);
     return 0;
 }
 """
@@ -558,7 +559,7 @@ class LevelsAndWiring(unittest.TestCase):
     def test_main_wiring(self):
         self.assertIn('#include "post_budget.h"', MAIN_C)
         self.assertIn("static volatile int g_post_budget = 0;", MAIN_C)
-        self.assertIn('else if (strcmp(key, "post_budget") == 0) { g_post_budget = (val != 0); g_beta_ini_set |= 1; }', MAIN_C)
+        self.assertIn('else if (strcmp(key, "post_budget") == 0) { c->post_budget = (val != 0); c->beta_ini_set |= 1; }', MAIN_C)
         stat = MAIN_C.index('lgd("STAT gnm: %.1f flips/s, max dt %.1f ms (window %.1fs)\\n"')
         self.assertIn("post_budget_window(secs);", MAIN_C[stat:stat + 200])
         fn = extract_function(MAIN_C, "static void post_budget_window(")

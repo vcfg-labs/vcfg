@@ -919,7 +919,7 @@ class TestR18LifecycleFuzzer(unittest.TestCase):
             without checking g_pre_mem != NULL or g_dm_blocks_n > 0.
         """
         self.assertIn("Step 6: Runtime memory hibernation", self.debug_hooks_h)
-        self.assertIn("valve_hibernate_and_drain_gpu();", self.debug_hooks_h)
+        self.assertIn("valve_hibernate_and_drain_gpu())", self.debug_hooks_h)
         self.assertIn("release_early_mem();", self.debug_hooks_h)
 
         # Verify release_early_mem in main.c

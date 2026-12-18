@@ -267,6 +267,7 @@ static uint32_t menu_combo_sanitize(int c) { return c ? (uint32_t)c : (PAD_L3 | 
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; vov_cpy(o, "L3+R3", n); }
 static void tile_hotkey(int d) { (void)d; }
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); c->framegen = 1; c->mode = 8; c->menu_opacity = 85; c->menu_hold_ms = 3000; }
+static void beta_ini_commit(const fg_config_t *c) { (void)c; }
 
 """ + fn_cfg_slim + r"""
 

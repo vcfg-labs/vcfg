@@ -85,6 +85,10 @@ typedef struct {
     int force_fg;        // 0 = off (default), 1 = FG even on a game that runs a stable native 60 (paced to 30, forcefg core)
     int audio_fix_ini;   // 1 = audio_fix set in config.ini / config-<TITLE>.ini (the user's): wins over the adapt audio_fix_off latch
     int overlay_only;    // 0 = off (default), 1 = with framegen=0 and overlay>0: only the counter overlay, no FG set-up (issue #41)
+    // BETADEF: the post_budget / late_tail / fade_hi of this load (cfg_defaults, then the files); they reach the globals
+    // g_post_budget / g_late_tail / g_fade_hi / g_beta_ini_set only through beta_ini_commit, once after the parse
+    int beta_ini_set;    // the k_beta_ini keys a config file set (post_budget 1, late_tail 2, fade_hi 4)
+    int post_budget, late_tail, fade_hi;
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
@@ -1689,7 +1693,12 @@ static int crisis_release_mid_reserve(void)
           attempt, VCFG_CRISIS_MAX_ATTEMPTS, g_flips, g_st_fg_on, g_mbuf_state, g_pre_mem_phys, g_pre_size, g_handle,
           g_ext_attr_slot);
     lg("memory valve (crisis): entry attempt %d flips=%u fg_on=%d\n", attempt, g_flips, g_st_fg_on);
-    valve_hibernate_and_drain_gpu();
+    if (!valve_hibernate_and_drain_gpu()) {   // an FG submitter may still read the mid reserve: free nothing
+        STAGE("memory valve (crisis): FG submitter still in flight (attempt %d/%d) -> the mid reserve stays held",
+              attempt, VCFG_CRISIS_MAX_ATTEMPTS);
+        __atomic_store_n(&g_crisis_release_busy, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     STAGE("memory valve (crisis): FG gated + GPU drained (waits=%u)", g_gpu_drain_waits);
     int retired = 0;
     int fs_buf = -2, fs_pending = -2;
@@ -3220,10 +3229,10 @@ static void cfg_apply_title_defaults(fg_config_t *c)
 static void cfg_defaults(fg_config_t *c)
 {
     c->framegen       = (g_known_game && !g_detected_60fps) ? 1 : 0;
-    g_beta_ini_set    = 0;   // BETADEF: no file has set post_budget / late_tail / fade_hi yet on this load
-    g_post_budget     = beta_default("post_budget");   // option post_budget: every load starts from the default (off, on in a beta)
-    g_late_tail       = beta_default("late_tail");     // option late_tail (late_tail.h): the same
-    g_fade_hi         = beta_default("fade_hi");       // option fade_hi: the same
+    c->beta_ini_set   = 0;   // BETADEF: no file has set post_budget / late_tail / fade_hi yet on this load
+    c->post_budget    = beta_default("post_budget");   // option post_budget: every load starts from the default (off, on in a beta)
+    c->late_tail      = beta_default("late_tail");     // option late_tail (late_tail.h): the same
+    c->fade_hi        = beta_default("fade_hi");       // option fade_hi: the same
     c->mode           = 8;
     c->preset         = 0;
     c->sharpness      = 40;
@@ -3313,9 +3322,9 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "game_vectors") == 0) c->game_vectors = (val != 0);
                 else if (strcmp(key, "tile_idx") == 0) g_tile_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "tile_sweep") == 0) g_tile_sweep = val ? 1 : 0;
-                else if (strcmp(key, "post_budget") == 0) { g_post_budget = (val != 0); g_beta_ini_set |= 1; }
-                else if (strcmp(key, "late_tail") == 0) { g_late_tail = (val != 0); g_beta_ini_set |= 2; }
-                else if (strcmp(key, "fade_hi") == 0) { g_fade_hi = (val != 0); g_beta_ini_set |= 4; }
+                else if (strcmp(key, "post_budget") == 0) { c->post_budget = (val != 0); c->beta_ini_set |= 1; }
+                else if (strcmp(key, "late_tail") == 0) { c->late_tail = (val != 0); c->beta_ini_set |= 2; }
+                else if (strcmp(key, "fade_hi") == 0) { c->fade_hi = (val != 0); c->beta_ini_set |= 4; }
                 else if (strcmp(key, "t6_bit") == 0) g_t6_bit_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "fps_lock") == 0) c->fps_lock = (val == 20 || val == 30 || val == 60) ? val : 0;
                 else if (strcmp(key, "force_fg") == 0) c->force_fg = (val != 0);
@@ -3421,6 +3430,16 @@ static int load_adapt_ini(fg_config_t *c, uint32_t *hash_io)
 static void apply_adapt_ini(fg_config_t *c, uint32_t *hash_io)
 {
     load_adapt_ini(c, hash_io);
+}
+// BETADEF: the post_budget / late_tail / fade_hi a load computed in c (cfg_defaults + the files) go to the globals here,
+// once, after the parse. The globals never hold a default between two loads, so the flip thread (post budget, late
+// tail) and the menu save (cfg_save_game_ini) never see an explicit "= 0" flip to on and back, or lose the key.
+static void beta_ini_commit(const fg_config_t *c)
+{
+    g_post_budget = c->post_budget;
+    g_late_tail = c->late_tail;
+    g_fade_hi = c->fade_hi;
+    g_beta_ini_set = c->beta_ini_set;
 }
 
 static int save_adapt_ini(void)
@@ -3819,6 +3838,7 @@ static void load_early_adapt_cfg(void)
         parse_ini_file(gpath, &c, NULL);
     }
     apply_adapt_ini(&c, NULL);
+    beta_ini_commit(&c);   // BETADEF: the boot values; beta_ini_note fixes the defaults after BETAHEAL
     g_cfg.framegen     = c.framegen;
     g_cfg.mode         = c.mode;
     g_cfg.fps_lock     = c.fps_lock;   // FORCEFG: forced by forcefg_sync below, as cfg_apply_live
@@ -7694,6 +7714,7 @@ static void cfg_reload_from_disk(int force)
         has_game = parse_ini_file(gpath, &c, &h);
     }
     apply_adapt_ini(&c, &h);
+    beta_ini_commit(&c);   // BETADEF: final values only (every poll, as before; no default in between)
     if (!g_known_game && !has_game && !has_global) c.framegen = 0;
     if (g_detected_60fps && !has_game) c.framegen = 0;
     if (!force && h == g_last_disk_hash) return;
@@ -13198,6 +13219,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_menu_edit.present_copy = present_copy;  // profile-only option is not reset by the overlay
         g_menu_edit.audio_fix = audio_fix;            // not a menu row, and the pre-shave already ran: kept, as present_copy
         g_menu_edit.audio_fix_ini = audio_fix_ini;    // kept too: without it the adapt latch turns the user's audio_fix off
+        beta_ini_commit(&g_menu_edit);   // BETADEF: as before, the menu defaults also reset post_budget / late_tail / fade_hi
         cfg_apply_live(&g_menu_edit, "menu-defaults");
         g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
