@@ -156,6 +156,7 @@ class App(ctypes.Structure):
         ("overlay_pos", ctypes.c_int),
         ("overlay_detail", ctypes.c_int),
         ("overlay_opacity", ctypes.c_int),
+        ("overlay_only", ctypes.c_int),
         ("menu_combo", ctypes.c_uint32),
         ("rec", ctypes.c_int),
         ("rec_prev", ctypes.c_uint32),

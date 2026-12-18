@@ -100,6 +100,7 @@ static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_nga
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static volatile int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0;
 static int g_safe_st_boot = 0;               /* safe state of this start (plugin_load) */
+static volatile int g_beta_ini_set = 0;      /* BETADEF: config keys of k_beta_on set by a file (parse_ini_file_ex) */
 __HELPERS__
 static size_t g_af_preshave_len = 0;
 static uint64_t g_af_preshave_us = 0;
@@ -487,6 +488,10 @@ def check_fix1_behaviour() -> int:
     exp_b = MAIN_C.index("static void safe_refuse(const char *why)")
     expire = MAIN_C[exp_a:exp_b]
     expire = re.sub(r"^static int safe_marker\(int op\).*?^}\n", "", expire, flags=re.S | re.M)
+    # beta21 BETAHEAL (test_beta_heal.py covers it) sits in this span: its I/O block becomes a no-op steady mark
+    bh_a = expire.index("// BETAHEAL (beta heal core above): the state of this start")
+    bh_b = expire.index("// once per boot from both flip counters")
+    expire = expire[:bh_a] + "static void beta_exp_steady(void) {}\n" + expire[bh_b:]
     km = re.search(r"^#define ADAPT_OOM_FG_OFF_KEYS [^\n]+", MAIN_C, re.M)
     assert km, "ADAPT_OOM_FG_OFF_KEYS not found"
     helpers = km.group(0) + "\n" + c_function(MAIN_C, "adapt_fg_forced_off")
@@ -506,9 +511,12 @@ def check_fix2() -> None:
     for t in ("CUSA10237", "CUSA19035"):
         assert rows.get(t) == "TESTING_UNSTABLE", f"{t} must be in k_sup with TESTING_UNSTABLE (no plugin line, FG off)"
     bm = between(LAUNCHER_C, "static void build_map(const App *a)", "/* ini state core */")
-    assert "(testing_blocks(k_sup[t].testing) ||" in bm, "k_sup gate: testing titles get no plugin line"
-    assert "(testing_blocks(sup->testing) ||" in bm, "alias gate: testing titles get no plugin line"
-    assert "!testing_blocks(g->testing)" in bm, "listed-game gate: testing titles get no plugin line"
+    # issue #41 overlay only: the gates moved into ?: chains; testing still wins over the overlay-only prx
+    assert "m->prx = testing_blocks(k_sup[t].testing) ? NULL :" in bm, "k_sup gate: testing titles get no plugin line"
+    assert "m->prx = testing_blocks(sup->testing) ? NULL :" in bm, "alias gate: testing titles get no plugin line"
+    assert "m->prx = (!testing_blocks(g->testing) && g->s.fg) ?" in bm, "listed-game gate: testing titles get no plugin line"
+    ov = between(LAUNCHER_C, "static int ov_only(const App *a, const Game *g)", "\n")
+    assert "!g->testing" in ov, "overlay only never maps a testing title"
     for doc in ("README.md", "README_RU.md", "docs/COMPATIBILITY.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
         assert "CUSA10237" in text and "CUSA19035" in text, f"{doc} must list CUSA10237 and CUSA19035 as unsupported"
@@ -544,7 +552,9 @@ def check_fix3() -> None:
     assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
     assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")
     # the crash report survives to the next plugin_load unless the early start reached frame 120
-    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 5   # + upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only)
+    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 6   # + upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only), beta21 beta_exp_heal (stat only)
+    heal = c_function(MAIN_C, "beta_exp_heal")
+    assert 'LOG_DIR "/crash-%s.txt"' in heal and "sceKernelStat(cp, &st)" in heal and "sceKernelUnlink" not in heal
     # stale-file rule: the boot marker mtime is taken before safe_marker(2) deletes it, before the SS decision
     mark = between(pl, "if (safe_marker(0)) {", "safe_marker(2);")
     assert 'safe_path(bp, sizeof(bp), "boot");' in mark and "g_ss_prev_boot_sec = " in mark

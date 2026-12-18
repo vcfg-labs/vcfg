@@ -82,6 +82,7 @@ static struct { int fg_path, reg_mode, shave_mode; } g_cfg;
 static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_safe_early, g_safe_st_boot, g_fgp_base, g_canvas_mode;
 static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_held, g_ss_load_measured;
 static int g_adapt_early_crashes, g_adapt_oom_fg_off;
+static int g_ov_only, g_vq_on;   /* issue #41 overlay only (main.c): off here, as before the port */
 static int64_t g_ss_prev_boot_sec, g_ss_prev_boot_nsec;
 static size_t g_ss_load_free_2m;
 static void *g_pre_mem;

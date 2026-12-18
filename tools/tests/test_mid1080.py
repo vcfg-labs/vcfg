@@ -188,9 +188,12 @@ check(re.search(r"g_ext_attr = \*attr;[^\n]*\n(?:[^\n]*\n){0,6}?\s*g_mid1080 = 0
 check("if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }" in MAIN_C and
       "g_mbase, g_ext_va, g_ext_nm, g_mid1080 ? &g_ext_attr : attr);" in MAIN_C, "B: the format re-register: new format, 1080p kept")
 check("g_mid1080 = 0;" in func(MAIN_C, "static void safe_refuse(const char *why)"), "B: every refusal (NO WORK MEM / GPU MEM / INDICES) clears g_mid1080")
-check(len(re.findall(r"\n\s*g_mbuf_state = -1;\n", MAIN_C)) == 2 and
+check(len(re.findall(r"\n\s*g_mbuf_state = -1;\n", MAIN_C)) == 3 and
       MAIN_C.count("g_mbuf_state = -1; g_mid1080 = 0;") == 7 and "{ g_mbuf_state = -1; g_mid1080 = 0; }" in MAIN_C,
-      "B: g_mid1080 cleared where g_mbuf_state goes -1 (the 2 others follow the RegisterBuffers-time reset)")
+      "B: g_mid1080 cleared where g_mbuf_state goes -1 (2 others follow the RegisterBuffers-time reset, 1 the crisis release)")
+# #38 crisis release: release_early_mem() clears g_mid1080 (its mbuf_state == 1 branch) before the bare -1
+check(re.search(r"release_early_mem\(\);[^\n]*\n\s*g_own_alloc--;\n\s*g_mbuf_state = -1;\n", MAIN_C) is not None,
+      "B: the crisis release's bare -1 follows release_early_mem (which clears g_mid1080)")
 check('flag_fd_text(sceKernelOpen(LOG_DIR "/mid1080", 0, 0), mt, sizeof(mt));' in MAIN_C and
       "g_mid1080_on = beta_flag_eff(mhas ? mt : NULL, 1, 1);" in MAIN_C, "B: plugin_load reads the flag, default on")
 check(MAIN_C.count('"mid1080: %s"') == 1, "B: the flag state is logged")

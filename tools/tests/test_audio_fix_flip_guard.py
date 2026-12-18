@@ -42,6 +42,7 @@ typedef struct { int audio_fix, present_copy, two_buffer, shave_mode, reg_mode, 
 static char g_title_id[16];
 static int g_is_neo;
 static fg_config_t g_cfg;
+static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static void set_title(const char *t) { snprintf(g_title_id, sizeof(g_title_id), "%s", t); }
 """
 
@@ -285,6 +286,7 @@ __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset;
+static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
 static volatile int g_fade_hi;   /* option fade_hi: cfg_apply_live logs it */
@@ -377,6 +379,9 @@ static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
+static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
+static int beta_default(const char *name) { (void)name; return 0; }
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static volatile int g_detected_60fps, g_gv_cal_winner = -1;

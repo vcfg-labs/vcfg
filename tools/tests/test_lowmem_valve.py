@@ -160,6 +160,7 @@ typedef struct {
 static char g_title_id[16] = "CUSA13323";
 static int g_known_game = 1;
 static int g_safe_done = 0, g_safe_active = 0;
+static int g_ov_only = 0;   /* issue #41 overlay only (main.c safe check): off in these runs */
 static int32_t g_game_flip_rate = 0;
 static int32_t g_handle = -1;   /* the game's VideoOut handle, as g_handle in main.c (the sim never opens a real one) */
 static volatile int g_st_fg_on = 0;   /* as g_st_fg_on in main.c (crisis entry breadcrumb) */

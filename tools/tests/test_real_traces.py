@@ -1483,7 +1483,7 @@ def generate_cusa00917_crash_order_c() -> list[str]:
 # probes (hundreds of harmless 0x80020023 calls even with 0 VCFG DM held). Those probes must pass through naturally
 # keeping g_work and mbufs intact for 60fps FG, while any critical non-cache failure (>0x200000, align>0x4000, or
 # type!=0) still retains full Step 2 work hibernation + Step 4b crisis_release_mid_reserve protection.
-CRISIS_KEY = "CUSA01967_0x14aa00000"
+CRISIS_KEY = "CUSA01967_0x14aa00000_pr38"   # the #38 crisis trace; the merge left the plain key to an 8-event boot trace
 CRISIS_PREAMBLE = """        /* CUSA01967 runtime state (gpu_init ok at frame 120 on hardware), our late group registered as slot 1,
          * transient 0x80290009 unregister refusal armed, and DM exhausted down to a <= 0x50000 scrap. */
         g_gpu_state = 1;
