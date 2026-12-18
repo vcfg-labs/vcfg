@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""BETAHEAL: a beta start with the beta defaults on that crashes, or never reaches the steady mark (hung / killed),
-turns every beta default off for that title from the next start (classic/source/main.c "beta heal core",
-beta_exp_heal, beta_exp_steady; state in LOG_DIR/betaexp-<TITLE>.ini).
+"""BETAHEAL: a beta start with the beta defaults on that crashes, hangs after the steady mark (the flip watchdog saw
+no flip for BETA_EXP_STALL_TICKS s), or ends before the steady mark for the second start in a row, turns every beta
+default off for that title from the next start (classic/source/main.c "beta heal core", beta_exp_heal,
+beta_exp_steady, beta_exp_io_tick; state in LOG_DIR/betaexp-<TITLE>.ini). The run marker stays for the whole session:
+plugin_unload does not run when the user closes a game, so a quit while the game still flips must not count.
 
-Host-compiled: the core (parse / bad / format) and beta_exp_heal + beta_exp_steady on an in-memory file system
-(sceKernel* stubs), driven start by start: clean start, hang, crash after the steady mark, an old crash report on the
-first start, a crash on an already healed title, a flag file or a config key (not listed in keys), a release build
-(no state).
+Host-compiled: the core (parse / bad / format / watchdog) and beta_exp_heal + beta_exp_steady + beta_exp_io_tick on an
+in-memory file system (sceKernel* stubs), driven start by start: clean starts, one early quit, two early ends in a
+row, a late hang, a stall that recovers, a short stall, a rest-mode gap, crashes, an old crash report on the first
+start, a crash on an already healed title, an unwritable state file, a state file of the previous format, a flag file
+or a config key (not listed in keys), a release build (no state).
 Source checks: plugin_load runs beta_exp_heal before the first flag reader, both flip counters reach beta_exp_steady,
-beta_default honours g_beta_exp_off, a new version deletes the state, the adapt writers are untouched.
+the IO thread runs the watchdog before its I/O gate, beta_default honours g_beta_exp_off, a new version deletes the
+state, the adapt writers are untouched.
 """
 from __future__ import annotations
 
@@ -58,6 +62,7 @@ static F g_fs[32];
 static long long g_now = 1000;
 typedef struct { int f; long pos; int used; } FD;
 static FD g_fd[16];
+static int g_fail_write = 0;   /* 1: opening a file for writing fails (a full or read-only /data) */
 static F *fs_find(const char *p) { for (int i = 0; i < 32; i++) if (g_fs[i].used && !strcmp(g_fs[i].path, p)) return &g_fs[i]; return NULL; }
 static F *fs_make(const char *p)
 {
@@ -69,6 +74,7 @@ static F *fs_make(const char *p)
 static int sceKernelOpen(const char *p, int flags, int mode)
 {
     (void)mode;
+    if (flags && g_fail_write) return -1;
     F *f = flags ? fs_make(p) : fs_find(p);
     if (!f) return -1;
     if (flags & 0x400) { f->n = 0; f->mtime = ++g_now; }
@@ -107,21 +113,40 @@ static void fs_rm(const char *p) { F *f = fs_find(p); if (f) f->used = 0; }
 """
 
 DRIVER = r"""
+static uint64_t g_t = 0;
+static uint32_t g_fl = 0;
 static void boot(void)
 {
     g_beta_exp_off = 0;
     g_bx_armed = 0;
     g_bx_steady = 0;
+    g_bx_watch = 0;
+    g_bx_w_t = 0;
+    memset(&g_bx_w, 0, sizeof(g_bx_w));
     memset(&g_bx, 0, sizeof(g_bx));
+    g_fl = 0;
     printf("BOOT\n");
     beta_exp_heal();
     F *f = fs_find(LOG_DIR "/betaexp-CUSA00512.ini");
     printf("OFF %d np720_default %d\n", g_beta_exp_off, beta_default("np720"));
-    if (f) { f->data[f->n] = 0; printf("FILE exp=%d run=%d off=%d\n", g_bx.exp, g_bx.run, g_bx.off); printf("KEYS %s\n", g_bx.keys); }
-    else printf("FILE none\n");
+    if (f) {
+        BetaExpState d;
+        f->data[f->n] = 0;
+        beta_exp_parse(f->data, &d);
+        printf("FILE exp=%d run=%d off=%d early=%d\n", d.exp, d.run, d.off, d.early);
+        printf("KEYS %s\n", d.keys);
+    } else printf("FILE none\n");
 }
 static void crash(void) { fs_put(LOG_DIR "/crash-CUSA00512.txt", "=== CRASH SIGSEGV flips=900\n"); printf("CRASH\n"); }
 static void steady(void) { beta_exp_steady(); beta_exp_steady(); }
+/* the IO thread: one watchdog second, the game flipping (flip = 1) or not; many passes inside one second */
+static void sec(int flip)
+{
+    for (int i = 0; i < 4; i++) { g_t += 250000ull; if (flip) g_fl += 15; beta_exp_io_tick(g_t, g_fl); }
+}
+static void play(int s) { for (int i = 0; i < s; i++) sec(1); }
+static void hang(int s) { for (int i = 0; i < s; i++) sec(0); }
+static void dump(void) { F *f = fs_find(LOG_DIR "/betaexp-CUSA00512.ini"); BetaExpState d; f->data[f->n] = 0; beta_exp_parse(f->data, &d); printf("DISK steady=%d stall=%d early=%d\n", d.steady, d.stall, d.early); }
 static void reset(void) { memset(g_fs, 0, sizeof(g_fs)); printf("RESET\n"); }
 int main(void)
 {
@@ -166,29 +191,81 @@ ALL_KEYS = ("load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_f
 
 @unittest.skipUnless(cc(), "no host C compiler")
 class TestBetaHealRuns(unittest.TestCase):
+    ON = "OFF 0 np720_default 1"
+    HEALED = "OFF 1 np720_default 0"
+
     def test_clean_starts_stay_on(self) -> None:
-        out = run("boot(); steady(); boot(); steady(); boot();")
-        self.assertEqual(states(out), ["OFF 0 np720_default 1", "FILE exp=1 run=1 off=0"] * 3)
+        # steady, then the user closes the game while it still flips (no exit hook runs): never counts
+        out = run("boot(); steady(); play(60); boot(); steady(); play(3); boot();")
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"] * 3)
         self.assertIn("KEYS " + ALL_KEYS, out)
-        self.assertEqual(sum("steady, run marker cleared" in ln for ln in out), 2)   # once per start
+        self.assertEqual(sum("flip watchdog armed" in ln for ln in out), 2)   # once per start
+        self.assertFalse(any("BETA EXPERIMENTS OFF" in ln for ln in out))
+        self.assertFalse(any("stall marker" in ln for ln in out))
+
+    def test_run_marker_stays_after_steady(self) -> None:
+        out = run("boot(); steady(); play(5); dump();")
+        self.assertIn("DISK steady=1 stall=0 early=0", out)
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
+    def test_one_early_quit_does_not_count(self) -> None:
+        # a quit at the title screen (before the steady mark) once, then a normal start: stays on, early back to 0
+        out = run("boot(); boot(); steady(); play(2); boot();")
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0",
+                                       self.ON, "FILE exp=1 run=1 off=0 early=1",
+                                       self.ON, "FILE exp=1 run=1 off=0 early=0"])
+        self.assertTrue(any("ended before the steady mark (1 in a row" in ln for ln in out))
         self.assertFalse(any("BETA EXPERIMENTS OFF" in ln for ln in out))
 
-    def test_hang_turns_off(self) -> None:
-        out = run("boot(); boot(); boot(); steady(); boot();")
-        self.assertEqual(states(out), ["OFF 0 np720_default 1", "FILE exp=1 run=1 off=0",
-                                       "OFF 1 np720_default 0", "FILE exp=0 run=0 off=1",
-                                       "OFF 1 np720_default 0", "FILE exp=0 run=0 off=1",
-                                       "OFF 1 np720_default 0", "FILE exp=0 run=0 off=1"])
+    def test_two_early_ends_turn_off(self) -> None:
+        # hung (or killed) before the steady mark on two starts in a row: off from the third start, for good
+        out = run("boot(); boot(); boot(); boot(); steady(); boot();")
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0",
+                                       self.ON, "FILE exp=1 run=1 off=0 early=1",
+                                       self.HEALED, "FILE exp=0 run=0 off=1 early=0",
+                                       self.HEALED, "FILE exp=0 run=0 off=1 early=0",
+                                       self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
         off = [ln for ln in out if "BETA EXPERIMENTS OFF after crash #" in ln]
         self.assertEqual(len(off), 1)
-        self.assertIn("after crash #1 (the last start never reached the steady mark: hung or killed)", off[0])
+        self.assertIn("after crash #1 (the second start in a row that ended before the steady mark", off[0])
         self.assertIn("STAGE BETA EXPERIMENTS OFF: that start ran with " + ALL_KEYS, out)
-        self.assertEqual(out.count("KEYS " + ALL_KEYS), 4)   # the healed state keeps the keys of the bad start
-        self.assertEqual(sum("steady, run marker cleared" in ln for ln in out), 0)   # not armed while off
+        self.assertEqual(out.count("KEYS " + ALL_KEYS), 5)   # the healed state keeps the keys of the bad start
+        self.assertEqual(sum("flip watchdog armed" in ln for ln in out), 0)   # not armed while off
+
+    def test_late_hang_turns_off(self) -> None:
+        # review HIGH 1: a hang long after the steady mark (no crash report), then the user closes the game
+        out = run("boot(); steady(); play(1800); hang(10); dump(); boot(); boot();")
+        self.assertIn("DISK steady=1 stall=1 early=0", out)
+        self.assertEqual(states(out)[2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"] * 2)
+        self.assertTrue(any("after crash #1 (the last start stopped flipping after the steady mark: hung)" in ln for ln in out))
+        self.assertEqual(sum("stall marker set" in ln for ln in out), 1)
+
+    def test_stall_that_recovers_does_not_count(self) -> None:
+        # a long load without flips: the marker goes back to 0 when the flips resume, a later quit is normal
+        out = run("boot(); steady(); hang(15); play(5); dump(); boot();")
+        self.assertIn("DISK steady=1 stall=0 early=0", out)
+        self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+        self.assertEqual(sum("stall marker set" in ln for ln in out), 1)
+        self.assertEqual(sum("stall marker cleared" in ln for ln in out), 1)
+
+    def test_short_stall_does_not_count(self) -> None:
+        out = run("boot(); steady(); play(30); hang(9); boot();")
+        self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
+    def test_rest_mode_gap_is_one_second(self) -> None:
+        # rest mode suspends every thread: one IO pass after an hour sees the same flip count once, then flips go on
+        out = run("boot(); steady(); play(5); g_t += 3600000000ull; beta_exp_io_tick(g_t, g_fl); play(5); dump(); boot();")
+        self.assertIn("DISK steady=1 stall=0 early=0", out)
+        self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
+    def test_watchdog_off_before_steady(self) -> None:
+        # before the steady mark the boot may load without flips: no watchdog, the early rule covers it
+        out = run("boot(); hang(60); dump();")
+        self.assertIn("DISK steady=0 stall=0 early=0", out)
 
     def test_crash_after_steady(self) -> None:
-        out = run("boot(); steady(); crash(); boot();")
-        self.assertEqual(states(out)[2:], ["OFF 1 np720_default 0", "FILE exp=0 run=0 off=1"])
+        out = run("boot(); steady(); play(10); crash(); boot();")
+        self.assertEqual(states(out)[2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
         self.assertTrue(any("after crash #1 (crash report)" in ln for ln in out))
 
     def test_crash_before_steady_counts_once(self) -> None:
@@ -199,17 +276,30 @@ class TestBetaHealRuns(unittest.TestCase):
     def test_old_crash_report_on_first_start(self) -> None:
         # a crash report from before this state existed (older session / no beta defaults): not counted
         out = run("crash(); boot(); steady(); boot();")
-        self.assertEqual(states(out), ["OFF 0 np720_default 1", "FILE exp=1 run=1 off=0"] * 2)
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"] * 2)
 
     def test_crash_while_healed(self) -> None:
-        out = run("boot(); boot(); crash(); boot();")
-        self.assertEqual(states(out)[-2:], ["OFF 1 np720_default 0", "FILE exp=0 run=0 off=1"])
+        out = run("boot(); boot(); boot(); crash(); boot();")
+        self.assertEqual(states(out)[-2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
         self.assertEqual(sum("after crash #" in ln for ln in out), 1)
 
     def test_new_version_retries(self) -> None:
         # check_title_version_upgrade deletes the state file (source check below): the next start is a first one
-        out = run('boot(); boot(); fs_rm(LOG_DIR "/betaexp-CUSA00512.ini"); boot();')
-        self.assertEqual(states(out)[-2:], ["OFF 0 np720_default 1", "FILE exp=1 run=1 off=0"])
+        out = run('boot(); boot(); boot(); fs_rm(LOG_DIR "/betaexp-CUSA00512.ini"); boot();')
+        self.assertEqual(states(out)[-2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
+    def test_unwritable_state_turns_off_this_start(self) -> None:
+        # review MED 5: no run marker on disk -> no beta default this start (a hang could never be seen)
+        out = run("g_fail_write = 1; boot(); steady(); g_fail_write = 0; boot();")
+        self.assertEqual(states(out), [self.HEALED, "FILE none", self.ON, "FILE exp=1 run=1 off=0 early=0"])
+        self.assertEqual(sum("BETA EXPERIMENTS OFF for this start:" in ln and "not writable" in ln for ln in out), 1)
+        self.assertEqual(sum("flip watchdog armed" in ln for ln in out), 0)   # disarmed: its steady() does nothing
+
+    def test_previous_format_state(self) -> None:
+        # a state of the first beta21 build (run cleared at the steady mark; run = 1 = hung or killed early): one
+        # early end, not off
+        out = run('fs_put(LOG_DIR "/betaexp-CUSA00512.ini", "exp = 1\\nrun = 1\\noff = 0\\ncrash = 0\\nkeys = np720\\n"); boot();')
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=1"])
 
     def test_flag_file_not_in_keys(self) -> None:
         out = run('fs_put(LOG_DIR "/np720", "0"); boot();')
@@ -233,18 +323,19 @@ class TestBetaHealRuns(unittest.TestCase):
         out = run(r'''
     BetaExpState s, r;
     memset(&s, 0, sizeof(s));
-    s.exp = 1; s.run = 1; s.off = 2; s.crash_sec = 1734567890LL;
-    snprintf(s.keys, sizeof(s.keys), "np720+gov_depth");
+    s.exp = 1; s.run = 1; s.steady = 1; s.stall = 1; s.early = 3; s.off = 2; s.crash_sec = 1734567890LL;
+    snprintf(s.keys, sizeof(s.keys), "%s", "load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+"
+             "gf_ladder+res_plan+borrow+acq_probe+load_pause+pool_log+np720+valve_flex+gov_depth+post_budget+late_tail+fade_hi");
     char t[384];
-    beta_exp_format(t, sizeof(t), &s, "CUSA00512");
+    int n = beta_exp_format(t, sizeof(t), &s, "CUSA00512");
     beta_exp_parse(t, &r);
-    printf("RT %d %d %d %lld %s\n", r.exp, r.run, r.off, r.crash_sec, r.keys);
+    printf("RT %d %d %d %d %d %d %lld %d\n", r.exp, r.run, r.steady, r.stall, r.early, r.off, r.crash_sec, n < 384 && !strcmp(r.keys, s.keys));
     beta_exp_parse("exp = 1\r\nrun = 0\r\nkeys = a+b\r\n", &r);
     printf("CRLF %d %d %s\n", r.exp, r.run, r.keys);
     beta_exp_parse(NULL, &r);
     printf("NULL %d %d %d\n", r.exp, r.run, r.off);
 ''')
-        self.assertIn("RT 1 1 2 1734567890 np720+gov_depth", out)
+        self.assertIn("RT 1 1 1 1 3 2 1734567890 1", out)   # the longest keys still fit the write buffer
         self.assertIn("CRLF 1 0 a+b", out)
         self.assertIn("NULL 0 0 0", out)
 
@@ -272,6 +363,18 @@ class TestBetaHealSource(unittest.TestCase):
         self.assertIn("if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();", flip)   # OOMADAPT unchanged
         self.assertIn("g_flips++;\n    oom_adapt_flip(g_flips);", self.main)
         self.assertIn("uint32_t vf = ++g_vo_submit_flips;\n    oom_adapt_flip(vf);", self.main)
+
+    def test_watchdog_on_io_thread_before_gate(self) -> None:
+        io = fn(self.main, "static void *io_thread(void *arg)")
+        tick = "beta_exp_io_tick(sceKernelGetProcessTime(), g_flips + g_vo_submit_flips);"
+        self.assertEqual(self.main.count(tick), 1)
+        self.assertLess(io.index(tick), io.index("if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;"))
+
+    def test_no_run_clear_in_session(self) -> None:
+        # the run marker is only ever set or cleared by beta_exp_heal: no exit hook runs on a normal quit
+        io = between(self.main, "// BETAHEAL (beta heal core above): the state of this start", "// once per boot from both flip counters")
+        self.assertEqual(io.count("g_bx.run = "), 2)   # beta_exp_heal: 0 when off, 1 when armed
+        self.assertNotIn("g_bx.run", fn(self.main, "static void beta_exp_steady(void)"))
 
     def test_new_version_deletes_state(self) -> None:
         up = fn(self.main, "static void check_title_version_upgrade(void)")

@@ -129,7 +129,9 @@ each game start) is always on, so even a report saved with the debug log off sho
 **Beta builds (`-beta` in the version):** a beta turns its test features on by default. If a game crashes or
 freezes, just restart the game. VCFG then turns the beta experiments off for that game by itself (`probe.log`:
 `BETA EXPERIMENTS OFF after crash #1`) and keeps them off until the next VCFG version. You do not need to turn
-anything off in the menu.
+anything off in the menu. A freeze counts when the game showed no new frame for 10 seconds before you closed it. A
+game that stops during its first seconds counts on the second such start in a row, so one quit at the title screen
+does not turn anything off.
 
 ## Contributing
 

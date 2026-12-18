@@ -3957,8 +3957,9 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // present = on whatever the text; load_gate: no file = the CUSA18723 family; np720 / valve_flex / gov_depth: present =
 // on). beta21 (owner 2026-12-18: a hypothesis-testing release) also turns on np720, valve_flex and gov_depth (on
 // CUSA00512 Pro gov_depth kept a canvas of ~93% copies at ~40 fps with 2-1 judder: a cadence cost, no crash), guarded
-// by BETAHEAL: a start of a title with the beta defaults on that crashes, or that never reaches the steady mark
-// (hung or killed), turns every beta default off for that title from the next start (g_beta_exp_off, beta_exp_heal).
+// by BETAHEAL: a start of a title with the beta defaults on that crashes, hangs after the steady mark (flip watchdog),
+// or ends before the steady mark twice in a row, turns every beta default off for that title from the next start
+// (g_beta_exp_off, beta_exp_heal).
 // post_budget, late_tail and fade_hi are beta defaults too, but they are config-<TITLE>.ini keys, not flag files
 // (k_beta_ini): cfg_defaults takes beta_default, a key in the file decides ("= 0" = off), beta_ini_note fixes the
 // defaults of this start after BETAHEAL.
@@ -4024,16 +4025,24 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 // user needs when one of them breaks it. State: LOG_DIR/betaexp-<TITLE>.ini, its own file (the adapt writers rewrite
 // adapt-<TITLE>.ini with their own keys only), deleted on a new version (check_title_version_upgrade):
 //   exp = 1    the last start ran with the beta defaults on
-//   run = 1    that start has not reached the steady mark (INJECT_AFTER_FLIPS + 600 flips) yet
+//   run = 1    that start was running: set at the start and kept for the whole session. There is no clean-exit hook
+//              to clear it: plugin_unload does not run when the user closes a game (755 of 760 console session files
+//              end "running", 5 "crash", none "exit"), so run = 1 alone cannot tell a quit from a hang.
+//   steady = 1 that start reached the steady mark (INJECT_AFTER_FLIPS + 600 flips)
+//   stall = 1  after the steady mark the game made no flip for BETA_EXP_STALL_TICKS seconds (the IO thread's flip
+//              watchdog, beta_watch_tick; back to 0 when the flips resume): the start was hung when it ended
+//   early = N  beta-default starts in a row that ended before the steady mark without a crash report
 //   off = N    the beta defaults are off for this title: N bad starts (stays until a new version; no retry, since a
 //              hang may need a power cycle)
 //   crash = S  the mtime of crash-<TITLE>.txt this file has already seen (the crash handler rewrites that file)
 //   keys = ..  the beta defaults that start ran with (flags without a file), for the log
-// A bad start: exp = 1 and either a crash report newer than crash (a crash at any time, also after the steady mark),
-// or run = 1 left behind (hung, killed, or a crash before the crash handler wrote its report).
-// Pure (string.h only); host-tested by tools/tests/test_beta_heal.py.
+// A bad start (exp = 1 and run = 1 left behind): a crash report newer than crash (a crash at any time); or stall = 1
+// (hung after the steady mark, then closed or killed); or no steady mark for the second start in a row (hung or killed
+// early twice). One quit before the steady mark (title screen) and any quit while the game still flips do not count.
+// Pure (string.h / stdint.h only); host-tested by tools/tests/test_beta_heal.py.
 #define BETA_EXP_KEYS_CAP 200
-typedef struct { int exp, run, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
+#define BETA_EXP_STALL_TICKS 10   // seconds without a flip after the steady mark that count as a hang
+typedef struct { int exp, run, steady, stall, early, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
 static void beta_exp_parse(const char *t, BetaExpState *s)
 {
     memset(s, 0, sizeof(*s));
@@ -4052,6 +4061,9 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
             int *dst = NULL;
             if (strncmp(t, "exp = ", 6) == 0) { v = t + 6; dst = &s->exp; }
             else if (strncmp(t, "run = ", 6) == 0) { v = t + 6; dst = &s->run; }
+            else if (strncmp(t, "steady = ", 9) == 0) { v = t + 9; dst = &s->steady; }
+            else if (strncmp(t, "stall = ", 8) == 0) { v = t + 8; dst = &s->stall; }
+            else if (strncmp(t, "early = ", 8) == 0) { v = t + 8; dst = &s->early; }
             else if (strncmp(t, "off = ", 6) == 0) { v = t + 6; dst = &s->off; }
             else if (strncmp(t, "crash = ", 8) == 0) v = t + 8;
             if (v) {
@@ -4063,18 +4075,47 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
         t = *e ? e + 1 : e;
     }
 }
-// the last start went bad: 0 = no, 1 = a new crash report, 2 = no crash report but the run marker is left (hung or killed)
+// the last start went bad: 0 = no, 1 = a new crash report, 2 = it was hung after the steady mark (stall marker),
+// 3 = the second start in a row that ended before the steady mark (hung or killed early)
 static int beta_exp_bad(const BetaExpState *s, long long crash_sec)
 {
     if (s->off || !s->exp) return 0;   // already off, or the last start ran without the beta defaults
     if (crash_sec && crash_sec != s->crash_sec) return 1;
-    return s->run ? 2 : 0;
+    if (!s->run) return 0;
+    if (s->stall) return 2;
+    return !s->steady && s->early >= 1 ? 3 : 0;
+}
+// the early count of this start's state when beta_exp_bad said 0: one more after a start without the steady mark,
+// 0 after one that reached it
+static int beta_exp_early_next(const BetaExpState *s)
+{
+    if (!s->exp || !s->run || s->steady) return 0;
+    return s->early < 98 ? s->early + 1 : 99;
 }
 static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const char *title)
 {
     return snprintf(out, cap, "; VCFG beta experiments auto-heal for %s (deleted on a new version)\n"
-                    "exp = %d\nrun = %d\noff = %d\ncrash = %lld\nkeys = %s\n",
-                    title, s->exp, s->run, s->off, s->crash_sec, s->keys[0] ? s->keys : "none");
+                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\ncrash = %lld\nkeys = %s\n",
+                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->crash_sec,
+                    s->keys[0] ? s->keys : "none");
+}
+// the flip watchdog, one call per second after the steady mark; seq = the flip count now. Seconds are calls, not clock
+// time, so a rest-mode suspension (no thread runs) is one second, not a stall. Returns the new stall state (0 / 1)
+// when it changes, -1 when it stays.
+typedef struct { uint32_t seq; int idle, stall; } BetaWatch;
+static int beta_watch_tick(BetaWatch *w, uint32_t seq)
+{
+    if (seq != w->seq) {
+        w->seq = seq;
+        w->idle = 0;
+        if (!w->stall) return -1;
+        w->stall = 0;
+        return 0;
+    }
+    if (w->idle < BETA_EXP_STALL_TICKS) w->idle++;
+    if (w->idle < BETA_EXP_STALL_TICKS || w->stall) return -1;
+    w->stall = 1;
+    return 1;
 }
 /* end beta heal core */
 /* mem gate core */
@@ -4865,19 +4906,27 @@ static void oom_fg_off_expire(void)
 // while the file exists; remove it to see the clean start that clears oom_fg_off.
 static int g_oom_adapt_test = 0;
 #endif
-// BETAHEAL (beta heal core above): the state of this start, kept for beta_exp_steady
+// BETAHEAL (beta heal core above): the state of this start, kept for beta_exp_steady and the flip watchdog.
+// Writers: beta_exp_heal (plugin_load), beta_exp_steady (the flip thread, once), then only the IO thread
+// (beta_exp_io_tick, after g_bx_watch).
 static BetaExpState g_bx;
-static int g_bx_armed = 0, g_bx_steady = 0;
-static void beta_exp_write(void)
+static int g_bx_armed = 0, g_bx_steady = 0, g_bx_watch = 0;
+static BetaWatch g_bx_w;
+static uint64_t g_bx_w_t = 0;
+// 1 = the state file holds g_bx; 0 = it could not be written (open or write refused)
+static int beta_exp_write(void)
 {
     char sp[64], t[384];
     snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
     int n = beta_exp_format(t, sizeof(t), &g_bx, g_title_id);
+    if (n <= 0) return 0;
+    size_t len = (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u;
     sceKernelMkdir(LOG_DIR, 0777);
     int fd = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0) return;
-    if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
+    if (fd < 0) return 0;
+    long w = (long)sceKernelWrite(fd, t, len);
     sceKernelClose(fd);
+    return w == (long)len;
 }
 // plugin_load, once, before the first flag reader (flags_note): decides g_beta_exp_off for this start and arms the run
 // marker when the beta defaults are on. Beta builds only; a release build has no beta default to turn off.
@@ -4893,15 +4942,24 @@ static void beta_exp_heal(void)
     memset(&st, 0, sizeof(st));
     long long csec = sceKernelStat(cp, &st) == 0 ? (long long)st.st_mtim.tv_sec : 0;
     int why = beta_exp_bad(&g_bx, csec);
+    int early = why ? 0 : beta_exp_early_next(&g_bx);
     g_bx.crash_sec = csec;
     if (why) {
         g_bx.off++;
         STAGE("BETA EXPERIMENTS OFF after crash #%d (%s) for %s: the beta defaults stay off for this title until a new "
               "VCFG version, nothing to change in the menu", g_bx.off,
-              why == 1 ? "crash report" : "the last start never reached the steady mark: hung or killed", g_title_id);
+              why == 1 ? "crash report" : why == 2 ? "the last start stopped flipping after the steady mark: hung"
+                                                   : "the second start in a row that ended before the steady mark: hung or killed",
+              g_title_id);
         STAGE("BETA EXPERIMENTS OFF: that start ran with %s", g_bx.keys[0] ? g_bx.keys : "none");
+    } else if (early) {
+        STAGE("beta experiments: the last start ended before the steady mark (%d in a row; one quit at the title screen "
+              "is fine, the second in a row turns the beta defaults off)", early);
     }
     g_beta_exp_off = g_bx.off > 0;
+    g_bx.steady = 0;
+    g_bx.stall = 0;
+    g_bx.early = early;
     if (g_beta_exp_off) {
         g_bx.exp = 0;
         g_bx.run = 0;
@@ -4928,25 +4986,50 @@ static void beta_exp_heal(void)
             k += (size_t)w;
         }
         g_bx_armed = 1;
-        STAGE("beta experiments: ON for %s, run marker armed until %u flips (a crash or a hang turns them off next start)",
-              g_title_id, (unsigned)(INJECT_AFTER_FLIPS + 600));
+        STAGE("beta experiments: ON for %s, run marker armed for the session (steady mark at %u flips, then a %d s flip "
+              "watchdog; a crash or a hang turns them off next start)", g_title_id, (unsigned)(INJECT_AFTER_FLIPS + 600),
+              BETA_EXP_STALL_TICKS);
     }
-    beta_exp_write();
+    if (!beta_exp_write() && g_bx_armed) {   // no run marker on disk: a hang of this start would never be seen
+        g_bx_armed = 0;
+        g_beta_exp_off = 1;
+        STAGE("BETA EXPERIMENTS OFF for this start: " LOG_DIR "/betaexp-%s.ini not writable, the run marker cannot be "
+              "kept (release defaults, flag files still decide)", g_title_id);
+    }
 }
-// the steady mark (oom_adapt_flip, once per boot): this start no longer counts as hung or killed; a crash later still
-// counts through its crash report
+// the steady mark (oom_adapt_flip, once per boot): the run marker stays (see the core), steady = 1 so a quit from here
+// on is not an early end; the flip watchdog (beta_exp_io_tick) takes the file over from here
 static void beta_exp_steady(void)
 {
     if (!g_bx_armed || __atomic_exchange_n(&g_bx_steady, 1, __ATOMIC_ACQ_REL)) return;
-    g_bx.run = 0;
+    g_bx.steady = 1;
+    g_bx.early = 0;
     beta_exp_write();
-    STAGE("beta experiments: %u flips -> steady, run marker cleared", (unsigned)(INJECT_AFTER_FLIPS + 600));
+    __atomic_store_n(&g_bx_watch, 1, __ATOMIC_RELEASE);
+    STAGE("beta experiments: %u flips -> steady, the run marker stays for the session, flip watchdog armed (%d s)",
+          (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_STALL_TICKS);
+}
+// IO thread, every pass before its I/O gate (a hang must not hide behind it), now = process time in us, flips = both
+// flip counters: once per second after the steady mark, the flip watchdog; the state file is written on a change only
+static void beta_exp_io_tick(uint64_t now, uint32_t flips)
+{
+    if (!__atomic_load_n(&g_bx_watch, __ATOMIC_ACQUIRE) || now - g_bx_w_t < 1000000ull) return;
+    g_bx_w_t = now;
+    int st = beta_watch_tick(&g_bx_w, flips);
+    if (st < 0) return;
+    g_bx.stall = st;
+    int ok = beta_exp_write();
+    if (st)
+        STAGE("beta experiments: no flip for %d s after the steady mark -> stall marker set%s (a game closed now counts "
+              "as hung: beta defaults off next start)", BETA_EXP_STALL_TICKS, ok ? "" : " (NOT written)");
+    else
+        STAGE("beta experiments: flips resumed -> stall marker cleared%s", ok ? "" : " (NOT written)");
 }
 // once per boot from both flip counters: n = that counter after this flip
 static void oom_adapt_flip(uint32_t n)
 {
     if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();
-    if (n == INJECT_AFTER_FLIPS + 600) beta_exp_steady();   // BETAHEAL: steady, the run marker goes away
+    if (n == INJECT_AFTER_FLIPS + 600) beta_exp_steady();   // BETAHEAL: steady mark, the flip watchdog arms
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (g_oom_adapt_test && n == INJECT_AFTER_FLIPS + 180 && __atomic_exchange_n(&g_oom_adapt_test, 0, __ATOMIC_ACQ_REL)) {
         lg("oom_adapt_test: frame %u -> %u refusals of 16 MB+ recorded, writing to 0x10\n", n, OOM_ADAPT_MIN_BIG_FAILS);
@@ -7936,6 +8019,7 @@ static void *io_thread(void *arg)
         sceKernelUsleep(cc_io_sleep_us(g_cc_iolazy, busy || g_cfg.game_vectors));   // 2 ms; iolazy 10 ms while idle
         g_cc_io_wakes++;
         busy = 0;
+        beta_exp_io_tick(sceKernelGetProcessTime(), g_flips + g_vo_submit_flips);   // BETAHEAL flip watchdog (before the gate)
         if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
         if (g_lgq_r != g_lgq_w) { lg_drain(); busy = 1; }
         vcfg_trace_io_tick();   // the flight recorder file: written on this thread only (vcfg_trace.h)
