@@ -4,7 +4,9 @@
 save_settings (launcher/src/main.c) rewrites config-<CUSA>.ini from the app's own rows. Before beta21 it carried only
 force_fg = 1 from the old file; post_budget, late_tail and fade_hi (the experimental keys, set by hand) were dropped on
 every app save. keep_keys_append (the 'keep keys core' block, compiled for the host here) now copies each of the four
-that is on (non-zero) in the old text as key=1; absent or 0 writes nothing (the plugin default is off).
+that is on (non-zero) in the old text as key=1. post_budget, late_tail and fade_hi are on by default in a beta build
+(plugin BETADEF), so an explicit 0 is kept as key=0; absent writes nothing (the plugin default decides). force_fg = 0
+writes nothing.
 
 Checks:
 1. sources: the key list, save_settings reads the old file once, appends after pro_try / fg_path, frees the text after;
@@ -73,9 +75,13 @@ int main(void)
     /* all four, in any order in the old file: written in the table order */
     CHECK(strcmp(save("fade_hi=1\nlate_tail=1\nframegen=0\npost_budget=1\nforce_fg=1\n"),
                  "framegen=1\npreset=0\nforce_fg=1\npost_budget=1\nlate_tail=1\nfade_hi=1\n") == 0);
-    /* 0 = off: nothing written; the last value of a key wins (as the plugin parser) */
-    CHECK(strcmp(save("force_fg=0\npost_budget=0\nlate_tail=0\nfade_hi=0\n"), base) == 0);
-    CHECK(strcmp(save("post_budget=1\npost_budget=0\n"), base) == 0);
+    /* force_fg = 0: nothing written; an experimental key = 0 is kept (a beta turns it on when absent);
+       the last value of a key wins (as the plugin parser) */
+    CHECK(strcmp(save("force_fg=0\n"), base) == 0);
+    CHECK(strcmp(save("force_fg=0\npost_budget=0\nlate_tail = 0\r\nfade_hi=0\n"),
+                 "framegen=1\npreset=0\npost_budget=0\nlate_tail=0\nfade_hi=0\n") == 0);
+    CHECK(strcmp(save("post_budget=1\npost_budget=0\n"), "framegen=1\npreset=0\npost_budget=0\n") == 0);
+    CHECK(strcmp(save("fade_hi=0\nlate_tail=1\n"), "framegen=1\npreset=0\nlate_tail=1\nfade_hi=0\n") == 0);
     CHECK(strcmp(save("late_tail=0\nlate_tail=1\n"), "framegen=1\npreset=0\nlate_tail=1\n") == 0);
     /* a key that only starts with a kept name is not that key */
     CHECK(strcmp(save("fade_hi_x=1\nlate_tail2=1\n"), base) == 0);

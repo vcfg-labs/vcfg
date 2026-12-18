@@ -3,8 +3,9 @@
 
 Beta = the version string has "-beta" (VCFG_IS_BETA, from VCFG_TRACE_VERSION). In a beta a file "0" or "off" turns the
 flag off and any other text keeps the flag's own value; a release build keeps every flag's own rule. beta21 turns
-np720, valve_flex and gov_depth on as well (BETAHEAL, test_beta_heal.py, turns them all off after a bad start: the
-release rules then), oom_adapt is on in every build.
+np720, valve_flex and gov_depth on as well, and the config keys post_budget, late_tail and fade_hi (k_beta_ini: no
+key in config.ini / config-<TITLE>.ini = beta_default, a key decides, "= 0" = off). BETAHEAL (test_beta_heal.py) turns
+them all off after a bad start: the release rules then. oom_adapt is on in every build.
 Host-compiled: beta_default, beta_flag_eff, load_gate_mode, load_gate_eff for a beta and a release build, and the
 VCFG_IS_BETA rule on three version strings. Source checks: the table, each reader's wiring, the boot line.
 """
@@ -22,7 +23,9 @@ SRC = ROOT / "classic" / "source"
 BETA_ON = ["load_gate", "np_slim", "ring_auto", "scan_tail",
            "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
            "borrow", "acq_probe", "load_pause", "pool_log",
-           "np720", "valve_flex", "gov_depth"]
+           "np720", "valve_flex", "gov_depth",
+           "post_budget", "late_tail", "fade_hi"]
+INI_KEYS = BETA_ON[16:]
 MEM_ITEMS = BETA_ON[4:13]
 ZERO_OFF = ("gov_depth", "valve_flex")   # their readers make "0" / "off" off in a release too
 # BETAHEAL global beta_default reads; -DBETA_EXP_OFF=1 = this title's beta defaults were healed off
@@ -161,11 +164,49 @@ class TestBetaDefaults(unittest.TestCase):
         for n in ("np720", "valve_flex", "gov_depth"):
             self.assertIn(n, names)
         self.assertNotIn("oom_adapt", names)    # on in every build, not a beta experiment
-        # pending ports: a marked TODO until their readers are in this tree
-        todo = between(self.main, "// TODO(beta21): add", "static const char *const k_beta_on[]")
-        for n in ("post_budget", "late_tail", "fade_hi"):
-            self.assertIn(f'"{n}"', todo)
+        self.assertNotIn("TODO(beta21): add", self.main)   # the ported keys are in the table now
         self.assertEqual(self.main.count("static const char *const k_beta_on[]"), 1)
+        ini = between(self.main, "static const char *const k_beta_ini[] = {", "};")
+        self.assertEqual(re.findall(r'"([a-z0-9_]+)"', ini), INI_KEYS)
+
+    def test_ini_keys_default(self) -> None:
+        # the config keys: no key = beta_default (on in a beta, off in a release or on a healed title)
+        if not cc():
+            self.skipTest("no host C compiler")
+        m = self.main
+        src = ("#include <stdio.h>\n#include <string.h>\n#include <stddef.h>\n" + HEAL_GLOBAL +
+               between(m, "static const char *const k_beta_on[]", "};") + "};\n" +
+               between(m, "static const char *const k_beta_ini[]", "};") + "};\n" +
+               fn(m, "static int beta_default(const char *name)") + fn(m, "static int beta_ini_bit(const char *name)") +
+               "int main(void) {\n" +
+               "".join(f'    printf("%d %d\\n", beta_default("{n}"), beta_ini_bit("{n}"));\n' for n in INI_KEYS) +
+               '    printf("%d %d\\n", beta_default("np720"), beta_ini_bit("np720"));\n    return 0;\n}\n')
+        bits = ["1", "2", "4"]
+        self.assertEqual(run_c(src, "-DVCFG_IS_BETA=1"), [x for b in bits for x in ("1", b)] + ["1", "0"])
+        self.assertEqual(run_c(src, "-DVCFG_IS_BETA=0"), [x for b in bits for x in ("0", b)] + ["0", "0"])
+        self.assertEqual(run_c(src, "-DVCFG_IS_BETA=1", "-DBETA_EXP_OFF=1"), [x for b in bits for x in ("0", b)] + ["0", "0"])
+
+    def test_ini_keys_wired(self) -> None:
+        m = self.main
+        d = fn(m, "static void cfg_defaults(fg_config_t *c)")
+        self.assertIn("g_beta_ini_set    = 0;", d)
+        for n, g in zip(INI_KEYS, ("g_post_budget", "g_late_tail", "g_fade_hi")):
+            self.assertRegex(d, rf'{g}\s*= beta_default\("{n}"\);')
+        parse = fn(m, "static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io, int is_adapt)")
+        save = fn(m, "static void cfg_save_game_ini(void)")
+        for (n, g), bit in zip(zip(INI_KEYS, ("g_post_budget", "g_late_tail", "g_fade_hi")), (1, 2, 4)):
+            # a key in the file decides (= 0 off in a beta too) and marks itself set
+            self.assertIn(f'else if (strcmp(key, "{n}") == 0) {{ {g} = (val != 0); g_beta_ini_set |= {bit}; }}', parse)
+            # the menu save writes only a set key: a beta default never lands in the file (BETAHEAL can turn it off)
+            self.assertIn(f'if (g_beta_ini_set & {bit}) fprintf(f, "{n} = %d\\n", {g} ? 1 : 0);', save)
+        note = fn(m, "static void beta_ini_note(void)")
+        self.assertIn("if (!has) *v[i] = beta_default(k_beta_ini[i]);", note)
+        self.assertIn('has ? "config" : "default"', note)
+        load = m[m.index("plugin_load enter: title=%s"):]
+        self.assertLess(load.index("beta_exp_heal();"), load.index("beta_ini_note();"))
+        self.assertLess(load.index("beta_ini_note();"), load.index("debug_hooks_install();"))
+        self.assertEqual(m.count("    beta_ini_note();"), 1)
+        self.assertIn("if (beta_ini_bit(nm)) continue;", fn(m, "static void beta_defaults_note(void)"))
 
     def test_readers_wired(self) -> None:
         m = self.main

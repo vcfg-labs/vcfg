@@ -34,7 +34,7 @@
 #define LT_LBL_OFF 0x9D8u    // in each slotb, after t2[0..10] (0x980..0x9D7): DCB2 end-of-pipe label
 #define LT_TS_OFF  0x9E0u    // DCB2 timestamps: +0 start, +8 end (0x9E0..0x9EF; the 0xA00 scratch stays free)
 
-static volatile int g_late_tail = 0;   // option late_tail, default off
+static volatile int g_late_tail = 0;   // option late_tail, default off (on in a beta: main.c BETADEF)
 static int g_lt_req = 0;               // set by the caller that submits DCB2, around its build_dcb_flow8 call
 static uint32_t g_lt_n[4];             // per slot: DCB2 body in dwords (0: no DCB2 this frame), without the flip packet
 static uint32_t g_lt_tail_dw = 128u;  // set by the same caller: the game's flip packet in dwords, which DCB2 must leave room for

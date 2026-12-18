@@ -496,11 +496,11 @@ class TestLateTail(unittest.TestCase):
         # option: every load resets it (hot reload), the key sets it, a profile save keeps it; the hook asks for DCB2
         # only from the option, so late_tail = 0 is g_lt_req = 0, the case test_dcb_off_identical_on_split_and_ring_order
         # proves byte for byte equal to the reference
-        self.assertIn('g_late_tail       = 0;', extract_function(MAIN_C, "cfg_defaults"))
-        self.assertIn('else if (strcmp(key, "late_tail") == 0) g_late_tail = (val != 0);', MAIN_C)
-        self.assertIn('fprintf(f, "late_tail = %d\\n", g_late_tail ? 1 : 0);', MAIN_C)
+        self.assertIn('g_late_tail       = beta_default("late_tail");', extract_function(MAIN_C, "cfg_defaults"))
+        self.assertIn('else if (strcmp(key, "late_tail") == 0) { g_late_tail = (val != 0); g_beta_ini_set |= 2; }', MAIN_C)
+        self.assertIn('if (g_beta_ini_set & 2) fprintf(f, "late_tail = %d\\n", g_late_tail ? 1 : 0);', MAIN_C)
         self.assertEqual(flip.count("int lt_on = g_late_tail ? 1 : 0;"), 1)
-        self.assertEqual(MAIN_C.count("g_late_tail"), 4)   # cfg_defaults, parse, save, the hook
+        self.assertEqual(MAIN_C.count("g_late_tail"), 5)   # cfg_defaults, parse, save, the hook, beta_ini_note
 
     def test_option_default_off_key_one_on_and_saved(self) -> None:
         """beta21 opt-in: a file without the key turns it off, late_tail = 1 turns it on, the menu save writes the key either way."""
@@ -524,6 +524,8 @@ static char g_dir[512];
 static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0, g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_is_neo = 0;
+static int g_beta_ini_set = 0, g_beta_build = 0;   /* main.c BETADEF: beta_default() is 1 in a beta build */
+static int beta_default(const char *name) { (void)name; return g_beta_build; }
 static char g_title_id[16] = "CUSA02299";
 static char g_family_id[16] = "CUSA02299";
 static char g_osd_toast[32]; static uint64_t g_osd_toast_until; static uint32_t g_last_disk_hash;

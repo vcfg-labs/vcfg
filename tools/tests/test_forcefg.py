@@ -88,6 +88,8 @@ extern void exit(int);
 static int g_known_game = 1, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes, g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_post_budget, g_late_tail, g_fade_hi;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static int g_is_neo = 0;
+static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
+static int beta_default(const char *name) { (void)name; return 0; }
 static char g_title_id[16] = "CUSA00265";
 static char g_family_id[16] = "CUSA00265";
 static void tile_load(int idx) { (void)idx; }

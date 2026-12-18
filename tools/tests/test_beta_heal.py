@@ -5,7 +5,8 @@ beta_exp_heal, beta_exp_steady; state in LOG_DIR/betaexp-<TITLE>.ini).
 
 Host-compiled: the core (parse / bad / format) and beta_exp_heal + beta_exp_steady on an in-memory file system
 (sceKernel* stubs), driven start by start: clean start, hang, crash after the steady mark, an old crash report on the
-first start, a crash on an already healed title, a flag file (not listed in keys), a release build (no state).
+first start, a crash on an already healed title, a flag file or a config key (not listed in keys), a release build
+(no state).
 Source checks: plugin_load runs beta_exp_heal before the first flag reader, both flip counters reach beta_exp_steady,
 beta_default honours g_beta_exp_off, a new version deletes the state, the adapt writers are untouched.
 """
@@ -50,6 +51,7 @@ typedef struct { struct { long long tv_sec, tv_nsec; } st_mtim; } OrbisKernelSta
 static char g_title_id[16] = "CUSA00512";
 static int g_bench_enabled = 0;
 static int g_beta_exp_off = 0;
+static int g_beta_ini_set = 0;   /* BETADEF: the config keys a config file set (post_budget 1, late_tail 2, fade_hi 4) */
 /* in-memory file system: path, bytes, mtime */
 typedef struct { char path[96]; char data[1024]; long n; long long mtime; int used; } F;
 static F g_fs[32];
@@ -134,7 +136,9 @@ def run(scenario: str, beta: int = 1) -> list[str]:
     table = between(m, "static const char *const k_beta_on[]", "};") + "};\n"
     io = between(m, "// BETAHEAL (beta heal core above): the state of this start",
                  "// once per boot from both flip counters")
-    src = (STUBS + f"#define VCFG_IS_BETA {beta}\n" + table + fn(m, "static int beta_default(const char *name)") +
+    ini = between(m, "static const char *const k_beta_ini[]", "};") + "};\n"
+    src = (STUBS + f"#define VCFG_IS_BETA {beta}\n" + table + ini + fn(m, "static int beta_ini_bit(const char *name)") +
+           fn(m, "static int beta_default(const char *name)") +
            fn(m, "static int flag_fd_text(int fd, char *t, size_t cap)") +
            fn(m, "static int mem_read_text(const char *path, char *t, size_t cap)") +
            between(m, "/* beta heal core */", "/* end beta heal core */") + io +
@@ -143,7 +147,9 @@ def run(scenario: str, beta: int = 1) -> list[str]:
         c = pathlib.Path(d) / "t.c"
         c.write_text(src, encoding="utf-8")
         exe = pathlib.Path(d) / "t"
-        r = subprocess.run([cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
+        compiler = cc()
+        assert compiler is not None, "no host C compiler"
+        r = subprocess.run([compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30).stdout
@@ -155,7 +161,7 @@ def states(lines: list[str]) -> list[str]:
 
 
 ALL_KEYS = ("load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+gf_ladder+res_plan+borrow+"
-            "acq_probe+load_pause+pool_log+np720+valve_flex+gov_depth")
+            "acq_probe+load_pause+pool_log+np720+valve_flex+gov_depth+post_budget+late_tail+fade_hi")
 
 
 @unittest.skipUnless(cc(), "no host C compiler")
@@ -210,6 +216,14 @@ class TestBetaHealRuns(unittest.TestCase):
         keys = next(ln for ln in out if ln.startswith("KEYS "))
         self.assertNotIn("np720", keys.split()[1].split("+"))
         self.assertIn("gov_depth", keys)
+
+    def test_config_key_not_in_keys(self) -> None:
+        # late_tail = 0 / 1 in config-<TITLE>.ini (g_beta_ini_set bit 2): the key decides, not the heal's to turn off
+        out = run('g_beta_ini_set = 2; boot();')
+        keys = next(ln for ln in out if ln.startswith("KEYS ")).split()[1].split("+")
+        self.assertNotIn("late_tail", keys)
+        self.assertIn("post_budget", keys)
+        self.assertIn("fade_hi", keys)
 
     def test_release_build_no_state(self) -> None:
         out = run("boot(); boot();", beta=0)

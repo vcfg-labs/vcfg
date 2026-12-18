@@ -402,7 +402,8 @@ class LoadingAndDwell(unittest.TestCase):
 
 
 class ConfigDefault(unittest.TestCase):
-    """post_budget = 1 in one file, then a file without the key: the option is back off (default 0); the menu save writes it."""
+    """post_budget = 1 in one file, then a file without the key: the option is back off (default 0); the menu save writes it.
+    In a beta (BETADEF) a file without the key is on, post_budget = 0 still wins, and the save writes only a key the file had."""
 
     def test_default_off_every_load_and_saved(self):
         import re as _re
@@ -424,6 +425,8 @@ static char g_dir[512];
 static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0, g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_is_neo = 0;
+static int g_beta_ini_set = 0, g_beta_build = 0;   /* main.c BETADEF: beta_default() is 1 in a beta build */
+static int beta_default(const char *name) { (void)name; return g_beta_build; }
 static char g_title_id[16] = "CUSA02299";
 static char g_family_id[16] = "CUSA02299";
 static char g_osd_toast[32]; static uint64_t g_osd_toast_until; static uint32_t g_last_disk_hash;
@@ -454,6 +457,16 @@ int main(int argc, char **argv) {
     cfg_defaults(&c); parse_ini_file(path, &c, 0);
     g_cfg = c; cfg_save_game_ini();
     cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("saved %d\n", g_post_budget);
+    g_beta_build = 1;   /* a beta: on without the key, post_budget = 0 still wins, a save without the key writes none */
+    put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\n");
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("beta absent %d\n", g_post_budget);
+    g_cfg = c; cfg_save_game_ini();
+    { char b[4096]; FILE *f = fopen(path, "r"); size_t n = fread(b, 1, sizeof(b) - 1, f); fclose(f); b[n] = 0;
+      printf("beta saved key %d\n", strstr(b, "post_budget") != NULL); }
+    put(path, "[bb_probe]\nframegen = 1\nmode = 8\npreset = 2\nsharpness = 70\nupscale = 2\npost_budget = 0\n");
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("beta off %d\n", g_post_budget);
+    g_cfg = c; cfg_save_game_ini();
+    cfg_defaults(&c); parse_ini_file(path, &c, 0); printf("beta saved off %d\n", g_post_budget);
     return 0;
 }
 """
@@ -463,6 +476,10 @@ int main(int argc, char **argv) {
         self.assertIn("on 1", out)
         self.assertIn("absent 0", out)        # without the reset in cfg_defaults: "absent 1", the option stayed on until the game restarted
         self.assertIn("saved 1", out)         # the menu save keeps the player's choice
+        self.assertIn("beta absent 1", out)   # BETADEF: a beta turns it on without the key
+        self.assertIn("beta saved key 0", out)  # the menu save does not pin the beta default into the file
+        self.assertIn("beta off 0", out)      # post_budget = 0 in config-<TITLE>.ini still wins in a beta
+        self.assertIn("beta saved off 0", out)  # and the menu save keeps it
 
 
 LEVEL_HARNESS = r"""
@@ -541,7 +558,7 @@ class LevelsAndWiring(unittest.TestCase):
     def test_main_wiring(self):
         self.assertIn('#include "post_budget.h"', MAIN_C)
         self.assertIn("static volatile int g_post_budget = 0;", MAIN_C)
-        self.assertIn('else if (strcmp(key, "post_budget") == 0) g_post_budget = (val != 0);', MAIN_C)
+        self.assertIn('else if (strcmp(key, "post_budget") == 0) { g_post_budget = (val != 0); g_beta_ini_set |= 1; }', MAIN_C)
         stat = MAIN_C.index('lgd("STAT gnm: %.1f flips/s, max dt %.1f ms (window %.1fs)\\n"')
         self.assertIn("post_budget_window(secs);", MAIN_C[stat:stat + 200])
         fn = extract_function(MAIN_C, "static void post_budget_window(")

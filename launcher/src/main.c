@@ -386,17 +386,20 @@ static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(
 /* keep keys core */
 // Per-title keys the app has no row for (beta21): the in-game menu or a hand edit sets them in config-<CUSA>.ini, and
 // save_settings rewrites that file from its own rows. keep_keys_append copies each one that is on (non-zero) in the
-// old file text into the new one as key=1, so an app save does not turn it off. Absent or 0 = off: nothing is written.
-// force_fg: FORCEFG; post_budget, late_tail, fade_hi: the experimental keys (README, default 0).
+// old file text into the new one as key=1, so an app save does not turn it off. force_fg: absent or 0 = off, nothing
+// is written. post_budget, late_tail, fade_hi (the experimental keys, README) are on by default in a beta build
+// (plugin BETADEF), so an explicit 0 is kept as key=0 too; absent writes nothing (the plugin default decides).
 static const char *const k_keep_keys[] = { "force_fg", "post_budget", "late_tail", "fade_hi" };
 static size_t keep_keys_append(char *buf, size_t cap, const char *old)
 {
     size_t n = strlen(buf);
     if (!old) return n;
     for (size_t i = 0; i < sizeof(k_keep_keys) / sizeof(k_keep_keys[0]); i++) {
-        if (ini_int(old, k_keep_keys[i], 0) == 0) continue;
-        size_t need = strlen(k_keep_keys[i]) + 3u;   // "=1\n"
-        if (n + need < cap) n += (size_t)snprintf(buf + n, cap - n, "%s=1\n", k_keep_keys[i]);
+        int on = ini_int(old, k_keep_keys[i], 0) != 0;
+        int present = on || ini_int(old, k_keep_keys[i], 1) == 0;   // the last value is 0 (not absent)
+        if (!on && (i == 0 || !present)) continue;                   // force_fg = 0 writes nothing (its default)
+        size_t need = strlen(k_keep_keys[i]) + 3u;   // "=1\n" / "=0\n"
+        if (n + need < cap) n += (size_t)snprintf(buf + n, cap - n, "%s=%d\n", k_keep_keys[i], on);
     }
     return n;
 }

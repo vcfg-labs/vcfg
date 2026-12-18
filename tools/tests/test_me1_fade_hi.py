@@ -98,9 +98,9 @@ class Me1FadeHiTest(unittest.TestCase):
 
     def test_option_default_load_and_save(self):
         self.assertIn("static volatile int g_fade_hi = 0;", MAIN_C)
-        self.assertIn("    g_fade_hi         = 0;   // option fade_hi", MAIN_C)
-        self.assertIn('else if (strcmp(key, "fade_hi") == 0) g_fade_hi = (val != 0);', MAIN_C)
-        self.assertIn('fprintf(f, "fade_hi = %d\\n", g_fade_hi ? 1 : 0);', MAIN_C)
+        self.assertIn('    g_fade_hi         = beta_default("fade_hi");       // option fade_hi', MAIN_C)
+        self.assertIn('else if (strcmp(key, "fade_hi") == 0) { g_fade_hi = (val != 0); g_beta_ini_set |= 4; }', MAIN_C)
+        self.assertIn('if (g_beta_ini_set & 4) fprintf(f, "fade_hi = %d\\n", g_fade_hi ? 1 : 0);', MAIN_C)
         self.assertIn('lg("fade_hi: %s (option fade_hi;', MAIN_C)
         self.assertEqual(vm.FADE_HI_DEFAULT, 0)
         self.assertEqual(MAIN_C.count("(g_fade_hi ? FG8_FLAG_FADE_HI : 0u)"), 2)   # build_dcb_flow8 and fg8_c236_flags

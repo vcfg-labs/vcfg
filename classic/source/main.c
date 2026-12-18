@@ -747,12 +747,18 @@ static volatile int g_st_fg_on = 0;          // more than half of the last ~0.25
 static volatile int g_st_shq_on = 0, g_st_pace_timer = 0;
 static volatile uint32_t g_st_gv_frames = 0, g_st_gv_hits = 0;   // real frames / of them with warp8g (game vectors applied)
 static volatile int g_st_gv_active = 0;      // more than half of the last ~0.25 s window (io thread)
-// Post-process budget (post_budget.h): option post_budget (config-<TITLE>.ini, default 0 = off), the level the flip hook
-// decides once per STAT window, and the rcas8 time of the last GPU timing line it reads.
+// Post-process budget (post_budget.h): option post_budget (config-<TITLE>.ini, default 0 = off; on in a beta, BETADEF),
+// the level the flip hook decides once per STAT window, and the rcas8 time of the last GPU timing line it reads.
 static volatile int g_post_budget = 0;
-// Option fade_hi (config-<TITLE>.ini, default 0 = off): me1 also takes a frame luma-sum change above 8 % as a fade while
-// the camera vector moves (consts.flags bit 13, FG8_FLAG_FADE_HI); the FRAMES line counts those frames as fade_hi frames.
+// Option fade_hi (config-<TITLE>.ini, default 0 = off; on in a beta, BETADEF): me1 also takes a frame luma-sum change
+// above 8 % as a fade while the camera vector moves (consts.flags bit 13, FG8_FLAG_FADE_HI); the FRAMES line counts those
+// frames as fade_hi frames.
 static volatile int g_fade_hi = 0;
+// BETADEF: the config keys of k_beta_on (k_beta_ini: bit 0 post_budget, bit 1 late_tail, bit 2 fade_hi) that
+// config.ini / config-<TITLE>.ini set on this load. A set key decides (0 = off in a beta too); an unset key takes
+// beta_default. The menu save writes only the set keys, so a beta default never lands in the file.
+static volatile int g_beta_ini_set = 0;
+static int beta_default(const char *);   // BETADEF (k_beta_on below; unnamed: the tests find the definition by its head)
 static volatile int g_pb_level = 0;
 static volatile uint32_t g_last_rcas_ms_x100 = 0, g_last_warppost_ms_x100 = 0;
 // Monotonic counts the budget turns into per-window deltas: frames with GPU stats, of them with a scene cut or a fade,
@@ -3214,9 +3220,10 @@ static void cfg_apply_title_defaults(fg_config_t *c)
 static void cfg_defaults(fg_config_t *c)
 {
     c->framegen       = (g_known_game && !g_detected_60fps) ? 1 : 0;
-    g_post_budget     = 0;   // option post_budget: every load starts from the default, a file without the key means off
-    g_late_tail       = 0;   // option late_tail (late_tail.h): the same, a file without the key means off
-    g_fade_hi         = 0;   // option fade_hi: the same, a file without the key means off
+    g_beta_ini_set    = 0;   // BETADEF: no file has set post_budget / late_tail / fade_hi yet on this load
+    g_post_budget     = beta_default("post_budget");   // option post_budget: every load starts from the default (off, on in a beta)
+    g_late_tail       = beta_default("late_tail");     // option late_tail (late_tail.h): the same
+    g_fade_hi         = beta_default("fade_hi");       // option fade_hi: the same
     c->mode           = 8;
     c->preset         = 0;
     c->sharpness      = 40;
@@ -3306,9 +3313,9 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "game_vectors") == 0) c->game_vectors = (val != 0);
                 else if (strcmp(key, "tile_idx") == 0) g_tile_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "tile_sweep") == 0) g_tile_sweep = val ? 1 : 0;
-                else if (strcmp(key, "post_budget") == 0) g_post_budget = (val != 0);
-                else if (strcmp(key, "late_tail") == 0) g_late_tail = (val != 0);
-                else if (strcmp(key, "fade_hi") == 0) g_fade_hi = (val != 0);
+                else if (strcmp(key, "post_budget") == 0) { g_post_budget = (val != 0); g_beta_ini_set |= 1; }
+                else if (strcmp(key, "late_tail") == 0) { g_late_tail = (val != 0); g_beta_ini_set |= 2; }
+                else if (strcmp(key, "fade_hi") == 0) { g_fade_hi = (val != 0); g_beta_ini_set |= 4; }
                 else if (strcmp(key, "t6_bit") == 0) g_t6_bit_override = val < 0 ? -1 : (val > 31 ? 31 : val);
                 else if (strcmp(key, "fps_lock") == 0) c->fps_lock = (val == 20 || val == 30 || val == 60) ? val : 0;
                 else if (strcmp(key, "force_fg") == 0) c->force_fg = (val != 0);
@@ -3952,6 +3959,9 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // CUSA00512 Pro gov_depth kept a canvas of ~93% copies at ~40 fps with 2-1 judder: a cadence cost, no crash), guarded
 // by BETAHEAL: a start of a title with the beta defaults on that crashes, or that never reaches the steady mark
 // (hung or killed), turns every beta default off for that title from the next start (g_beta_exp_off, beta_exp_heal).
+// post_budget, late_tail and fade_hi are beta defaults too, but they are config-<TITLE>.ini keys, not flag files
+// (k_beta_ini): cfg_defaults takes beta_default, a key in the file decides ("= 0" = off), beta_ini_note fixes the
+// defaults of this start after BETAHEAL.
 // oom_adapt is on by default in every build. Host-tested: tools/tests/test_beta_defaults.py, test_beta_heal.py.
 #ifndef VCFG_IS_BETA
 #define VCFG_IS_BETA (strstr(VCFG_TRACE_VERSION, "-beta") != NULL)
@@ -3960,12 +3970,21 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
 static int g_beta_exp_off = 0;
 // beta21: the nine memory item flags (mem gate core below) are beta defaults too; mem_stage is a number, not a flag.
-// TODO(beta21): add "post_budget" and "late_tail" (merge pending) and "fade_hi" (#35 port, separate branch) here once
-// their readers are in this tree; each reader must take its default from beta_default(name) so BETAHEAL covers it.
+// Each reader takes its default from beta_default(name), so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
                                         "borrow", "acq_probe", "load_pause", "pool_log",
-                                        "np720", "valve_flex", "gov_depth"};
+                                        "np720", "valve_flex", "gov_depth",
+                                        "post_budget", "late_tail", "fade_hi"};
+// the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
+static const char *const k_beta_ini[] = {"post_budget", "late_tail", "fade_hi"};
+// the g_beta_ini_set bit of name; 0 = not a config key (a flag file in LOG_DIR)
+static int beta_ini_bit(const char *name)
+{
+    for (size_t i = 0; i < sizeof(k_beta_ini) / sizeof(k_beta_ini[0]); i++)
+        if (strcmp(k_beta_ini[i], name) == 0) return 1 << i;
+    return 0;
+}
 // 1: this build is a beta, BETAHEAL has not turned the beta defaults off for this title, and name is in k_beta_on
 static int beta_default(const char *name)
 {
@@ -4272,6 +4291,7 @@ static void beta_defaults_note(void)
     for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
         const char *nm = k_beta_on[i];
         if (mem_item_idx(nm) >= 0) continue;   // the memory items have their own line (mem_defaults_note)
+        if (beta_ini_bit(nm)) continue;        // the config keys too (beta_ini_note)
         char path[64], t[8];
         snprintf(path, sizeof(path), LOG_DIR "/%s", nm);
         int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
@@ -4285,6 +4305,22 @@ static void beta_defaults_note(void)
     if (k > 0 && (size_t)k < sizeof(line))
         snprintf(line + k, sizeof(line) - (size_t)k, " oom_adapt=%s(%s)", ss_flag_text(has ? t : NULL) ? "on" : "off",
                  has ? "file" : "default");
+    STAGE("%s", line);
+}
+// BETADEF: the config keys of k_beta_on (post_budget, late_tail, fade_hi). load_early_adapt_cfg parsed the files before
+// beta_exp_heal decided g_beta_exp_off, so a key no file sets takes beta_default again here (off on a healed title)
+// before any reader runs; one boot line with the effective state and where it comes from (config / default).
+static void beta_ini_note(void)
+{
+    volatile int *const v[3] = {&g_post_budget, &g_late_tail, &g_fade_hi};   // k_beta_ini order
+    char line[160];
+    int k = snprintf(line, sizeof(line), "beta defaults ini:");
+    for (size_t i = 0; i < sizeof(k_beta_ini) / sizeof(k_beta_ini[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
+        int has = (g_beta_ini_set >> i) & 1;
+        if (!has) *v[i] = beta_default(k_beta_ini[i]);
+        k += snprintf(line + k, sizeof(line) - (size_t)k, " %s=%s(%s)", k_beta_ini[i], *v[i] ? "on" : "off",
+                      has ? "config" : "default");
+    }
     STAGE("%s", line);
 }
 static int ss_want(int flag, int canvas, int np_on, int bench, int shave_mode, int reg_mode, int prev_fail, int have_pre)
@@ -4878,10 +4914,15 @@ static void beta_exp_heal(void)
         size_t k = 0;
         g_bx.keys[0] = 0;
         for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]); i++) {
-            char path[64];
-            snprintf(path, sizeof(path), LOG_DIR "/%s", k_beta_on[i]);
-            int fd = sceKernelOpen(path, 0, 0);
-            if (fd >= 0) { sceKernelClose(fd); continue; }   // a file decides this flag: not the heal's to turn off
+            int bit = beta_ini_bit(k_beta_on[i]);
+            if (bit) {
+                if (g_beta_ini_set & bit) continue;   // the config key decides it: not the heal's to turn off
+            } else {
+                char path[64];
+                snprintf(path, sizeof(path), LOG_DIR "/%s", k_beta_on[i]);
+                int fd = sceKernelOpen(path, 0, 0);
+                if (fd >= 0) { sceKernelClose(fd); continue; }   // a file decides this flag: not the heal's to turn off
+            }
             int w = snprintf(g_bx.keys + k, sizeof(g_bx.keys) - k, "%s%s", k ? "+" : "", k_beta_on[i]);
             if (w < 0 || (size_t)w >= sizeof(g_bx.keys) - k) { g_bx.keys[k] = 0; break; }
             k += (size_t)w;
@@ -7629,9 +7670,10 @@ static void cfg_save_game_ini(void)
     fprintf(f, "force_fg = %d\n", c.force_fg);
     fprintf(f, "below30 = %d\n", c.below30);
     fprintf(f, "shallow_queue = %d\n", c.shallow_queue);
-    fprintf(f, "post_budget = %d\n", g_post_budget ? 1 : 0);
-    fprintf(f, "late_tail = %d\n", g_late_tail ? 1 : 0);
-    fprintf(f, "fade_hi = %d\n", g_fade_hi ? 1 : 0);
+    // BETADEF: only the keys a file set (g_beta_ini_set); a beta default is never saved, so BETAHEAL can turn it off
+    if (g_beta_ini_set & 1) fprintf(f, "post_budget = %d\n", g_post_budget ? 1 : 0);
+    if (g_beta_ini_set & 2) fprintf(f, "late_tail = %d\n", g_late_tail ? 1 : 0);
+    if (g_beta_ini_set & 4) fprintf(f, "fade_hi = %d\n", g_fade_hi ? 1 : 0);
     fprintf(f, "menu_hold_ms = %d\n", c.menu_hold_ms);
     fprintf(f, "menu_opacity = %d\n", c.menu_opacity);
     fprintf(f, "overlay = %d\n", c.overlay);
@@ -13630,6 +13672,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     beta_exp_heal();                      // BETAHEAL: beta defaults off after a crashed / hung start (before any flag reader)
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     beta_defaults_note();                 // BETADEF: "beta defaults: ..." effective state + source of the beta default flags
+    beta_ini_note();                      // BETADEF: post_budget / late_tail / fade_hi defaults after BETAHEAL + their line
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
     mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
