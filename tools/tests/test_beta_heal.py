@@ -51,7 +51,7 @@ STUBS = r"""
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120
 #define STAGE(...) (printf("STAGE "), printf(__VA_ARGS__), printf("\n"))
-typedef struct { struct { long long tv_sec, tv_nsec; } st_mtim; } OrbisKernelStat;
+typedef struct { struct { long long tv_sec, tv_nsec; } st_mtim; long long st_size; } OrbisKernelStat;
 static char g_title_id[16] = "CUSA00512";
 static int g_bench_enabled = 0;
 static int g_beta_exp_off = 0;
@@ -106,6 +106,7 @@ static int sceKernelStat(const char *p, OrbisKernelStat *st)
     F *f = fs_find(p);
     if (!f) return -1;
     st->st_mtim.tv_sec = f->mtime;
+    st->st_size = f->n;
     return 0;
 }
 static void fs_put(const char *p, const char *t) { F *f = fs_make(p); f->n = (long)strlen(t); memcpy(f->data, t, (size_t)f->n); f->mtime = ++g_now; }
@@ -278,6 +279,24 @@ class TestBetaHealRuns(unittest.TestCase):
         out = run("crash(); boot(); steady(); boot();")
         self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"] * 2)
 
+    def test_crash_report_with_zero_mtime(self) -> None:
+        # BUG 1 (base Slim 12-18): a report written over FTP after the steady mark read mtime 0; it still counts
+        out = run('boot(); steady(); play(10); crash(); fs_find(LOG_DIR "/crash-CUSA00512.txt")->mtime = 0; boot(); boot();')
+        self.assertEqual(states(out)[2:4], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
+        self.assertEqual(sum("after crash #" in ln for ln in out), 1)
+        self.assertTrue(any("crash report /data/bb_probe/crash-CUSA00512.txt stat=0x0 mtime=0" in ln for ln in out))
+
+    def test_crash_report_absent_logs_stat(self) -> None:
+        out = run("boot();")
+        self.assertTrue(any("crash report /data/bb_probe/crash-CUSA00512.txt stat=0xffffffff" in ln and "sig=0" in ln
+                            for ln in out))
+
+    def test_older_build_state_mtime_seen(self) -> None:
+        # a state of a build up to 6dfb10f8 stored the plain mtime of the report it had seen: not a new crash
+        out = run('crash(); fs_put(LOG_DIR "/betaexp-CUSA00512.ini", "exp = 1\\nrun = 1\\nsteady = 1\\noff = 0\\ncrash = 1001\\n"); '
+                  'fs_find(LOG_DIR "/crash-CUSA00512.txt")->mtime = 1001; boot();')
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
     def test_crash_while_healed(self) -> None:
         out = run("boot(); boot(); boot(); crash(); boot();")
         self.assertEqual(states(out)[-2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
@@ -323,7 +342,7 @@ class TestBetaHealRuns(unittest.TestCase):
         out = run(r'''
     BetaExpState s, r;
     memset(&s, 0, sizeof(s));
-    s.exp = 1; s.run = 1; s.steady = 1; s.stall = 1; s.early = 3; s.off = 2; s.crash_sec = 1734567890LL;
+    s.exp = 1; s.run = 1; s.steady = 1; s.stall = 1; s.early = 3; s.off = 2; s.crash_sec = 4503601362037587LL;
     snprintf(s.keys, sizeof(s.keys), "%s", "load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+"
              "gf_ladder+res_plan+borrow+acq_probe+load_pause+pool_log+np720+valve_flex+gov_depth+post_budget+late_tail+fade_hi");
     char t[384];
@@ -335,7 +354,7 @@ class TestBetaHealRuns(unittest.TestCase):
     beta_exp_parse(NULL, &r);
     printf("NULL %d %d %d\n", r.exp, r.run, r.off);
 ''')
-        self.assertIn("RT 1 1 1 1 3 2 1734567890 1", out)   # the longest keys still fit the write buffer
+        self.assertIn("RT 1 1 1 1 3 2 4503601362037587 1", out)   # the longest keys still fit the write buffer
         self.assertIn("CRLF 1 0 a+b", out)
         self.assertIn("NULL 0 0 0", out)
 

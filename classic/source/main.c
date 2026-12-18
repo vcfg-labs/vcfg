@@ -3604,9 +3604,10 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     else if (!(g_gv_letters_base & GVL_ON)) gl &= ~GVL_ON;
     gv_set_letters(gl);
     if (reason) {
-        lg("config (%s): framegen=%d mode=%d preset=%d sharpness=%d enhance=%d hud_protect=%d game_vectors=%d fps_lock=%d overlay=%d opacity=%d%% below30=%d shallow_queue=%d force_fg=%d\n",
+        lg("config (%s): framegen=%d mode=%d preset=%d sharpness=%d enhance=%d hud_protect=%d game_vectors=%d fps_lock=%d overlay=%d opacity=%d%% below30=%d shallow_queue=%d force_fg=%d overlay_only=%d\n",
            reason, c->framegen, c->mode, c->preset, c->sharpness, c->upscale,
-           c->hud_protect, c->game_vectors, c->fps_lock, c->overlay, c->menu_opacity, c->below30, c->shallow_queue, c->force_fg);
+           c->hud_protect, c->game_vectors, c->fps_lock, c->overlay, c->menu_opacity, c->below30, c->shallow_queue, c->force_fg,
+           c->overlay_only);
         if (c->dbg_mark_gen || c->dbg_rec_shift || strcmp(reason, "init") == 0 || strcmp(reason, "hot-reload") == 0)
             lg("debug rec (%s): dbg_mark_gen=%d dbg_rec_shift=%d\n", reason, c->dbg_mark_gen, c->dbg_rec_shift);
         lg("fade_hi: %s (option fade_hi; FRAMES lines count its fades as fade_hi frames)\n", g_fade_hi ? "on" : "off");
@@ -3634,7 +3635,11 @@ static int read_mode_raw(void)
         if (parse_ini_file(gpath, &c, NULL)) have = 1;
     }
     load_adapt_ini(&c, NULL);
-    if (!c.framegen || g_adapt_early_crashes >= 2) return 0;
+    if (g_adapt_early_crashes >= 2) return 0;
+    // overlay_only (issue #41, framegen=0 with the overlay on): mode 8, so plugin_load takes its m == 8 branch and frame
+    // 120 runs safe_try_activate (counter only, no FG set-up). Before, framegen=0 gave mode 0 here and overlay_only
+    // never took effect (base Slim 12-18: 'injection mode 0 ... FG OFF (CONFIG)', no overlay_only line).
+    if (!c.framegen) return c.overlay_only && c.overlay > 0 ? 8 : 0;
     return have ? c.mode : 8;
 }
 // two_buffer / present_copy in config.ini / config-<TITLE>.ini: read once at start,
@@ -4054,7 +4059,9 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 //   early = N  beta-default starts in a row that ended before the steady mark without a crash report
 //   off = N    the beta defaults are off for this title: N bad starts (stays until a new version; no retry, since a
 //              hang may need a power cycle)
-//   crash = S  the mtime of crash-<TITLE>.txt this file has already seen (the crash handler rewrites that file)
+//   crash = S  the signature (beta_crash_sig: size + mtime, never 0) of the crash-<TITLE>.txt this file has already
+//              seen (the crash handler rewrites that file); 0 = there was none. Builds up to 6dfb10f8 stored the
+//              plain mtime seconds, also accepted as seen.
 //   keys = ..  the beta defaults that start ran with (flags without a file), for the log
 // A bad start (exp = 1 and run = 1 left behind): a crash report newer than crash (a crash at any time); or stall = 1
 // (hung after the steady mark, then closed or killed); or no steady mark for the second start in a row (hung or killed
@@ -4087,7 +4094,7 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
             else if (strncmp(t, "off = ", 6) == 0) { v = t + 6; dst = &s->off; }
             else if (strncmp(t, "crash = ", 8) == 0) v = t + 8;
             if (v) {
-                for (const char *q = v; q < e && *q >= '0' && *q <= '9' && x < 100000000000LL; q++) x = x * 10 + (*q - '0');
+                for (const char *q = v; q < e && *q >= '0' && *q <= '9' && x < 100000000000000000LL; q++) x = x * 10 + (*q - '0');
                 if (dst) *dst = x > 99 ? 99 : (int)x;
                 else s->crash_sec = x;
             }
@@ -4095,12 +4102,21 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
         t = *e ? e + 1 : e;
     }
 }
+// the crash-<TITLE>.txt signature for "crash = ": 0 = no file; else never 0, so an existing file counts even when its
+// mtime reads 0 (BUG 1, base Slim 12-18: a report put there over FTP gave mtime 0, the mtime-only check never fired).
+// size (low 20 bits) and mtime seconds (low 32 bits) both go in: a rewritten report differs in one of them.
+static long long beta_crash_sig(int present, long long sec, long long size)
+{
+    if (!present) return 0;
+    return ((size & 0xFFFFFLL) << 32) + (sec & 0xFFFFFFFFLL) + 1;
+}
 // the last start went bad: 0 = no, 1 = a new crash report, 2 = it was hung after the steady mark (stall marker),
-// 3 = the second start in a row that ended before the steady mark (hung or killed early)
-static int beta_exp_bad(const BetaExpState *s, long long crash_sec)
+// 3 = the second start in a row that ended before the steady mark (hung or killed early). crash_sig = beta_crash_sig
+// of the report now, crash_sec = its mtime seconds (a state of an older build stored those).
+static int beta_exp_bad(const BetaExpState *s, long long crash_sig, long long crash_sec)
 {
     if (s->off || !s->exp) return 0;   // already off, or the last start ran without the beta defaults
-    if (crash_sec && crash_sec != s->crash_sec) return 1;
+    if (crash_sig && crash_sig != s->crash_sec && !(crash_sec && crash_sec == s->crash_sec)) return 1;
     if (!s->run) return 0;
     if (s->stall) return 2;
     return !s->steady && s->early >= 1 ? 3 : 0;
@@ -4960,10 +4976,15 @@ static void beta_exp_heal(void)
     else memset(&g_bx, 0, sizeof(g_bx));
     OrbisKernelStat st;
     memset(&st, 0, sizeof(st));
-    long long csec = sceKernelStat(cp, &st) == 0 ? (long long)st.st_mtim.tv_sec : 0;
-    int why = beta_exp_bad(&g_bx, csec);
+    int crc = sceKernelStat(cp, &st);
+    long long csec = crc == 0 ? (long long)st.st_mtim.tv_sec : 0;
+    long long csig = beta_crash_sig(crc == 0, csec, crc == 0 ? (long long)st.st_size : 0);
+    STAGE("beta experiments: crash report %s stat=0x%x mtime=%lld size=%lld sig=%lld seen=%lld (exp=%d run=%d off=%d)",
+          cp, (unsigned)crc, csec, crc == 0 ? (long long)st.st_size : -1LL, csig, g_bx.crash_sec, g_bx.exp, g_bx.run,
+          g_bx.off);
+    int why = beta_exp_bad(&g_bx, csig, csec);
     int early = why ? 0 : beta_exp_early_next(&g_bx);
-    g_bx.crash_sec = csec;
+    g_bx.crash_sec = csig;
     if (why) {
         g_bx.off++;
         STAGE("BETA EXPERIMENTS OFF after crash #%d (%s) for %s: the beta defaults stay off for this title until a new "
@@ -10174,9 +10195,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     else g_inert_reason[0] = 0;
 
     if (g_safe && !g_safe_active && safe_reason[0]) memcpy(g_inert_reason, safe_reason, sizeof(g_inert_reason));
-    lg("injection mode %d (%s, title %s, known=%d, fg_off=%d, preset=%d, sharpness=%d%%, enhance=%d, overlay=%d, inert='%s'), work memory %s\n",
+    lg("injection mode %d (%s, title %s, known=%d, fg_off=%d, preset=%d, sharpness=%d%%, enhance=%d, overlay=%d, overlay_only=%d, inert='%s'), work memory %s\n",
        g_inject_on, from_vout ? "vout_flip" : "gnm_flip", g_title_id, g_known_game, g_fg_off, g_cfg.preset, g_cfg.sharpness,
-       g_cfg.upscale, g_cfg.overlay, g_inert_reason, g_work_garlic ? "garlic" : "onion");
+       g_cfg.upscale, g_cfg.overlay, g_ov_only, g_inert_reason, g_work_garlic ? "garlic" : "onion");
     if (g_is_neo < 0) { g_is_neo = sceKernelIsNeoMode() ? 1 : 0; g_t_is_neo = (uint32_t)g_is_neo; }
     lg("console: neo=%d (T# alt_tile_mode t[6]=0x%08x), output %ux%u pitch %u tiling %u, tile index %u, overlay bitmaps %u\n",
        (int)g_is_neo, (unsigned)(g_is_neo && g_attr.tilingMode == 0 ? GNM_T6_ALT_TILE_MODE_NEO : 0u), g_bw, g_bh, g_pitch,

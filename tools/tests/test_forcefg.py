@@ -400,7 +400,7 @@ def static_checks() -> None:
     k = live.find("    g_cfg = *c;\n    g_fg_off = !c->framegen;\n    forcefg_sync_ex(c->fps_lock, -1, 1);")
     check(0 < k and live.rfind("slim.framegen = 0;") < k and "forcefg_lock" not in live,
           "static: cfg_apply_live syncs the force after the safety lines (the apply() of the host program)")
-    check("force_fg=%d\\n" in live and "c->shallow_queue, c->force_fg);" in live, "static: config log line has force_fg")
+    check("force_fg=%d overlay_only=%d\\n" in live and "c->shallow_queue, c->force_fg," in live, "static: config log line has force_fg")
     early = function("load_early_adapt_cfg")
     check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync_boot(c.fps_lock, -1);\n}"),
           "static: early copy syncs the force")
