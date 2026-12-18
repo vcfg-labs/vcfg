@@ -3,7 +3,7 @@
 ; warp8g = warp8 + per-pixel game motion vectors (velocity buffer subsystem, inject letter 'v').
 ; Updated with fractional phase advection (t - 0.5) * v_center on the t=0.5 mid-grid F/GK (0 when t == 0.5),
 ; phase-aware scene-cut handling (prev when t < 0.5, cur when t >= 0.5), and Fixed-Pyramid multi-res scaling
-; (960x540 L1 / 120x68 MV grid -> native W x H read from T#out dword 2).
+; (960x540 L1 / 120x68 MV grid -> native W x H read from T#cur dword 2).
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
 declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
@@ -12,6 +12,8 @@ declare <2 x float> @llvm.amdgcn.raw.buffer.load.v2f32(<4 x i32>, i32, i32, i32 
 declare <4 x float> @llvm.amdgcn.raw.buffer.load.v4f32(<4 x i32>, i32, i32, i32 immarg)
 declare <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32>, i32, i32, i32 immarg)
 declare i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32>, i32, i32, i32 immarg)
+declare i32 @llvm.amdgcn.mbcnt.lo(i32, i32)
+declare i32 @llvm.amdgcn.mbcnt.hi(i32, i32)
 declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.smin.i32(i32, i32)
 declare float @llvm.floor.f32(float)
@@ -521,9 +523,18 @@ entry:
   %vf = load <4 x i32>, ptr addrspace(4) %pf, align 16, !invariant.load !0
   %pm = getelementptr i8, ptr addrspace(4) %tbl, i64 288
   %vm = load <4 x i32>, ptr addrspace(4) %pm, align 16, !invariant.load !0
-  ; Read native target dimensions W, H from T#out dword 2 (bits 0..13 = W-1, bits 14..27 = H-1)
-  %tw2 = extractelement <8 x i32> %to, i32 2
+  ; Read native target dimensions W, H from T#cur dword 2 (bits 0..13 = W-1, bits 14..27 = H-1).
+  ; mid1080: T#out narrower than T#cur -> sample the nearest native pixel of each output pixel, store at the output coord.
+  %tw2 = extractelement <8 x i32> %tc, i32 2
   %wm1 = and i32 %tw2, 16383
+  %tow = extractelement <8 x i32> %to, i32 2
+  %tow_w = and i32 %tow, 16383
+  %dne = icmp ne i32 %tow_w, %wm1
+  ; mid1080 scale (fg8_table.h +0x230, written only with a smaller T#out): S = ceil(Wcur * 2^30 / Wout) per axis
+  %mscp = getelementptr i8, ptr addrspace(4) %tbl, i64 560
+  %mscv = load <2 x i32>, ptr addrspace(4) %mscp, align 8, !invariant.load !0
+  %mscx = extractelement <2 x i32> %mscv, i32 0
+  %mscy = extractelement <2 x i32> %mscv, i32 1
   %hm1s = lshr i32 %tw2, 14
   %hm1 = and i32 %hm1s, 16383
   %wi = add i32 %wm1, 1
@@ -538,8 +549,23 @@ entry:
   %ly = lshr i32 %tid, 3
   %bxp = shl i32 %gx, 3
   %byp = shl i32 %gy, 3
-  %x = add i32 %bxp, %lx
-  %y = add i32 %byp, %ly
+  %xo = add i32 %bxp, %lx
+  %yo = add i32 %byp, %ly
+  ; mid1080: nearest source pixel floor(out * Wcur / Wout) = mulhi(4 * out, S) (exact for Wout < 2^15, Wcur < 4 Wout)
+  %xo4 = shl i32 %xo, 2
+  %yo4 = shl i32 %yo, 2
+  %xo4w = zext i32 %xo4 to i64
+  %yo4w = zext i32 %yo4 to i64
+  %mscxw = zext i32 %mscx to i64
+  %mscyw = zext i32 %mscy to i64
+  %xmw = mul i64 %xo4w, %mscxw
+  %ymw = mul i64 %yo4w, %mscyw
+  %xmh = lshr i64 %xmw, 32
+  %ymh = lshr i64 %ymw, 32
+  %xm = trunc i64 %xmh to i32
+  %ym = trunc i64 %ymh to i32
+  %x = select i1 %dne, i32 %xm, i32 %xo
+  %y = select i1 %dne, i32 %ym, i32 %yo
   %xf = uitofp i32 %x to float
   %yf = uitofp i32 %y to float
   %u = fadd float %xf, 0.5
@@ -1062,7 +1088,14 @@ merge:
   %out2 = select i1 %mk, <4 x float> <float 1.0, float 0.0, float 1.0, float 1.0>, <4 x float> %out1h
   %alpha = extractelement <4 x float> %sc, i32 3
   %out = insertelement <4 x float> %out2, float %alpha, i32 3
-  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %x, i32 %y, <8 x i32> %to, i32 0, i32 0)
+  ; output coord rebuilt from the lane id (one wave64 = the 8x8 group, lane == tid) so xo/yo need no VGPR to the store
+  %mlo = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)
+  %lane = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 %mlo)
+  %slx = and i32 %lane, 7
+  %sly = lshr i32 %lane, 3
+  %xst = add i32 %bxp, %slx
+  %yst = add i32 %byp, %sly
+  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %xst, i32 %yst, <8 x i32> %to, i32 0, i32 0)
   ret void
 }
 

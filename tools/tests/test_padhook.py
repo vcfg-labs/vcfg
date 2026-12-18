@@ -46,7 +46,7 @@ for no, line in enumerate(src.splitlines(), 1):
 assert not stack
 inst = src[src.index("static void padhook_install(void)"):]
 inst = inst[:inst.index("\n}\n")]
-assert inst.index('sceKernelStat(LOG_DIR "/pad_hook"') < inst.index("padhook_try(")
+assert inst.index('ps4_stat(LOG_DIR "/pad_hook"') < inst.index("padhook_try(")
 assert src.index('STAGE("hooks installed");') < src.index("    padhook_install();")
 tri = src[src.index("static int padhook_try("):]
 tri = tri[:tri.index("\n}\n")]

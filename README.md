@@ -82,6 +82,27 @@ regenerates `classic/source/shaders.h` on every build.
    stays 20) and FG generates up to 60. The FG row then says `forced on 60 fps game` and `probe.log` gets one
    `FORCEFG: native 60 seen ..., FG kept on (force_fg=1)` line. Safety exits still win (no FG buffers, low memory,
    crash counter, the GPU budget governor). The app keeps the key when it saves the game's settings.
+   **Experimental keys** (no menu row, default 0 = off; set `key = 1` by hand in
+   `/data/bb_probe/config-<TITLE>.ini`). A beta build turns all three on by default; `key = 0` in that file still
+   turns one off. If a game crashes or freezes with them on, just restart it: VCFG turns them off for that game by
+   itself (see **Beta builds** below), nothing to switch off in the menu. `probe.log`: `beta defaults ini:` line.
+   - `post_budget`: while real frames come late in FG Quality, Enhance AA and Sharpness step down by themselves and
+     come back when the lateness stops (`post budget:` lines in `probe.log`). Never in canvas mode.
+   - `late_tail`: in FG modes on 2-buffer games, the history copy (and, with Sharpness / Enhance AA on both frames,
+     the real frame's half of them) moves from the generated frame's GPU work into the real frame's own flip, so the
+     generated frame flips earlier (`late tail:` line in `probe.log`, `real dcb` / `fb` on the `TAIL` line).
+   - `fade_hi`: a frame whose overall brightness changes by more than 8 % is blended as a fade even while the camera
+     moves (a dark fade with noisy motion vectors is no longer warped with them). `fade_hi:` line in `probe.log`,
+     `fade_hi frames` on the `FRAMES` lines.
+   The app keeps these keys (`= 1` and `= 0`) and `force_fg` when it saves the game's settings.
+5. **Overlay only** (FPS counter with FG off): in the app, **03 OVERLAY → With FG off** switches between
+   `NO PLUGIN` (default, the game runs without VCFG) and `OVERLAY ONLY` (`overlay_only = 0|1` in
+   `vcfg_launcher.ini`, default 0). With `OVERLAY ONLY`, a game whose FG is off and whose overlay is on keeps the
+   classic plugin mapped (also for new-engine games); the app writes `overlay_only = 1` to
+   `/data/bb_probe/config-<TITLE>.ini`. The plugin then sets up no frame generation: no FG buffers, no early memory
+   reserve, no flip-rate change, and FG cannot be turned on from the in-game menu. It only draws the counter
+   (a GPU block of ~128 KB, a work block of ~1.6 MB and the overlay bitmap). `probe.log` gets an `overlay_only:` line
+   at start. The game card shows `OVERLAY ONLY`.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in
@@ -104,6 +125,13 @@ circle (**save report**). Attach `vcfg_report.txt` (USB stick, or `/data/vcfg_re
 `plugins.ini`, firmware and game versions, settings, plugin files, an automatic summary per game and the plugin logs of
 the last two game starts. A small flight recorder (`/data/bb_probe/trace-<TITLE>.txt`: first and last 80 log lines of
 each game start) is always on, so even a report saved with the debug log off shows where a game start stopped.
+
+**Beta builds (`-beta` in the version):** a beta turns its test features on by default. If a game crashes or
+freezes, just restart the game. VCFG then turns the beta experiments off for that game by itself (`probe.log`:
+`BETA EXPERIMENTS OFF after crash #1`) and keeps them off until the next VCFG version. You do not need to turn
+anything off in the menu. A freeze counts when the game showed no new frame for 10 seconds before you closed it. A
+game that stops during its first seconds counts on the second such start in a row, so one quit at the title screen
+does not turn anything off.
 
 ## Contributing
 

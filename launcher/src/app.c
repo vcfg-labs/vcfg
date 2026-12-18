@@ -316,6 +316,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     else if (a->turned_off) cat(lab, "VCFG TURNED OFF");
     else if (g->testing == TESTING_NO_MEMORY) cat(lab, no_memory_text(NM_CARD));   // the game takes the whole DirectMemory pool
     else if (g->testing) cat(lab, "UNSTABLE, OFF");
+    else if (!g->s.fg && a->overlay_only && g->s.overlay > 0) cat(lab, "OVERLAY ONLY");   // main.c ov_only: classic, counter only
     else if (!g->s.fg) cat(lab, "FG OFF/NO PLUGIN");   // FG off unmaps the title in plugins.ini (main.c build_map)
     else if (g->experimental) cat(lab, "EXPERIMENTAL");
     else cat(lab, mode_name(g->s.preset));
@@ -484,9 +485,10 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     ids[n - 1] = 7;
     int sel_i = n - 1;   // a->row is a row number (0..7): highlight where it is drawn
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
-    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg);   // the card's rule: plugins.ini maps no plugin for it
+    int ovo = g && !g->testing && !s->fg && a->overlay_only && s->overlay > 0;   // main.c ov_only: mapped, counter only
+    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo;   // the card's rule: plugins.ini maps no plugin for it
     int nm = g && g->installed && g->testing == TESTING_NO_MEMORY;
-    const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : s->fg ? "FROM 30" : "NATIVE";
+    const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : s->fg ? "FROM 30" : ovo ? "NATIVE, OVERLAY ONLY" : "NATIVE";
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (s->fg && !noplug && !nm) ? "60" : "30", sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space
     const char *guide = nm ? no_memory_text(NM_GUIDE) : settings_row_guide(a->row, g != 0);
@@ -825,7 +827,7 @@ static void draw_dev_expanded(Canvas *c, App *a, int top, Game *g, DevCfg *d)
     Fonts *f = a->f;
     int y = top + 58, w = c->w - 2 * M, h = 756;
     uint32_t sub_box = a->dark_theme ? 0xFF11141Bu : 0xFFE4E2DAu;
-    int has_issue = !d->rec_applied && d->dv_state == DV_CRASH;
+    int has_issue = d->diag_kind == DIAG_GPU_HEADROOM || (!d->rec_applied && d->dv_state == DV_CRASH);
     uint32_t adv_col = has_issue ? RED : ((d->rec_applied || d->diag_kind == DIAG_OK) ? BLUE : th.div);
 
     fill_round(c, M, y, w, h, 22, th.panel);
@@ -965,7 +967,7 @@ static void draw_dev(Canvas *c, App *a, int top)
 
     // ---- Block 2: Crash & Log Advisor Box (y+142 .. y+482, height 340) ----
     int ay = y + 142, ah = 340;
-    int has_issue = !d->rec_applied && d->dv_state == DV_CRASH;
+    int has_issue = d->diag_kind == DIAG_GPU_HEADROOM || (!d->rec_applied && d->dv_state == DV_CRASH);
     uint32_t adv_border = has_issue ? RED : ((d->rec_applied || d->diag_kind == DIAG_OK) ? BLUE : th.div);
     fill_round(c, M, ay, lw, ah, 18, th.panel);
     stroke_rect(c, M, ay, lw, ah, 3, adv_border);
@@ -1086,7 +1088,7 @@ void app_draw(Canvas *c, App *a)
         draw_footer(c, a, h, 3);
     } else if (a->tab == TAB_OVERLAY) {
         Settings s = a->defaults;
-        Row r[4];
+        Row r[5];
         r[0] = (Row){ "Position", "", 0, 0 }; cat(r[0].value, corner_name(a->overlay_pos ? a->overlay_pos : 0));
         r[1] = (Row){ "Opacity", "", 2, a->overlay_opacity / 10 };
         r[2] = (Row){ "Shown in", "", 0, 0 }; cat(r[2].value, "ALL GAMES");
@@ -1096,8 +1098,9 @@ void app_draw(Canvas *c, App *a)
             else for (int i = 0; i < 6; i++) if (a->rec_peak & k_menu_combo_bits[i]) { if (r[3].value[0]) cat(r[3].value, "+"); cat(r[3].value, k_menu_combo_btn[i]); }
         }
         else menu_combo_name(a->menu_combo, r[3].value, (int)sizeof(r[3].value));
+        r[4] = (Row){ "With FG off", "", 0, 0 }; cat(r[4].value, a->overlay_only ? "OVERLAY ONLY" : "NO PLUGIN");
         (void)s;
-        draw_rows(c, a, M + 520, top + 58, c->w - 2 * M - 520, "PERFORMANCE OVERLAY", "60", "GAME 30 / GPU 1.7 MS", r, 4, a->row);
+        draw_rows(c, a, M + 520, top + 58, c->w - 2 * M - 520, "PERFORMANCE OVERLAY", "60", "GAME 30 / GPU 1.7 MS", r, 5, a->row);
         draw_text(c, &a->f->mono, M, top + 120, "SHOWS GAME FPS,", th.ink, 1);
         draw_text(c, &a->f->mono, M, top + 162, "FRAMES ON SCREEN", th.ink, 1);
         draw_text(c, &a->f->mono, M, top + 204, "AND GPU TIME", th.ink, 1);
@@ -1213,7 +1216,7 @@ int app_input(App *a, uint32_t b)
         return ACT_NONE;
     }
     Settings *s = a->tab == TAB_GAMES ? &a->games[a->sel].s : &a->defaults;
-    int rows = a->tab == TAB_OVERLAY ? 4 : 8;
+    int rows = a->tab == TAB_OVERLAY ? 5 : 8;
     if (a->tab == TAB_INSTALL) {
         if (b & PAD_R2) {
             if (armed) { a->status[0] = 0; return ACT_CLEAN; }
@@ -1285,6 +1288,7 @@ int app_input(App *a, uint32_t b)
         if (a->tab == TAB_OVERLAY) {
             if (a->row == 0) step(&a->overlay_pos, dir, 1, 8, 1);
             else if (a->row == 1) step(&a->overlay_opacity, dir * 10, 20, 100, 0);
+            else if (a->row == 4) a->overlay_only = !a->overlay_only;   // issue #41: FG-off games keep the counter
             else if (a->row == 3) {   // presets; a recorded combination continues from the start / the end of the list
                 int i = menu_combo_index(a->menu_combo); if (i < 0) i = dir > 0 ? -1 : MENU_COMBO_COUNT;
                 step(&i, dir, 0, MENU_COMBO_COUNT - 1, 1); a->menu_combo = menu_combo_from_index(i); set_msg(a, "");

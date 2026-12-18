@@ -170,7 +170,8 @@ int main(void) {{
             extract_c_function(MAIN_C, n)
             for n in (
                 "calc_rcas_params", "real_aa_on", "rcas_static_flag",
-                "rcas_precise_flag", "post_mid_only", "build_dcb_flow8",
+                "rcas_precise_flag", "post_mid_only", "mid1080_scale",
+                "mid1080_mask", "build_dcb_flow8",
             )
         )
         harness = f"""
@@ -186,6 +187,8 @@ static int g_fg_off = 0, g_ngame = 3, g_runtime_2buf = 0;
 static uint64_t g_pyr_last_cur_base = 0;
 static uint32_t g_pyr_last_w = 0, g_pyr_last_h = 0, g_pyr_parity = 0;
 static uint32_t g_bw = 1920u, g_bh = 1080u;
+static int g_mid1080 = 0;
+static uint32_t g_mid1080_w, g_mid1080_h, g_mid1080_pitch;
 static uint32_t g_hud_packed = 0, g_dump_frame = 0;
 static int g_dump_req = 0, g_fence_logged = 0;
 static void *g_dump_mem = NULL;
@@ -213,6 +216,7 @@ static void gv_fill_table(uint32_t *p, uint32_t s, uint32_t k) {{ (void)p; (void
 static int gv_pass_active(void) {{ return 0; }}
 static int gv_warp_active(void) {{ return 0; }}
 static int gv_viz_active(void) {{ return 0; }}
+static volatile int g_fade_hi = 0;   /* option fade_hi, default off (build_dcb_flow8 sets FG8_FLAG_FADE_HI) */
 static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_t i) {{
     (void)n; (void)h; (void)i;
     memset(p, 0, 28);
@@ -222,6 +226,10 @@ static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_
 #include "shaders.h"
 #include "fg_res.h"
 #include "fg8_table.h"
+static volatile int g_pb_level = 0;   /* post budget level (post_budget.h): 0 = the player's settings */
+static int g_canvas_mode = 0;          /* calc_rcas_params ignores the post budget level in canvas mode */
+#include "post_budget.h"
+#include "late_tail.h"
 {defines}
 {fns}
 
@@ -240,6 +248,20 @@ static void scan_passes(const uint32_t *mt, uint32_t n, int *pos_warp1, int *pos
             k++;
         }}
     }}
+}}
+
+// the group counts of the k-th dispatch of the pass at shader offset off; 0 = no such dispatch
+static int pass_groups(const uint32_t *mt, uint32_t n, uint32_t off, int k, uint32_t *x, uint32_t *y) {{
+    int in_pass = 0;
+    for (uint32_t i = 0; i + 4 < n; i++) {{
+        if (mt[i] == PKT3(0x76, 3, 1) && mt[i + 1] == 0x20Cu)
+            in_pass = ((mt[i + 2] - (uint32_t)((uintptr_t)g_gpu >> 8)) << 8) == off;
+        else if (mt[i] == PKT3(0x15, 4, 1) && in_pass) {{
+            in_pass = 0;
+            if (k-- == 0) {{ *x = mt[i + 1]; *y = mt[i + 2]; return 1; }}
+        }}
+    }}
+    return 0;
 }}
 
 int main(void) {{
@@ -295,6 +317,54 @@ int main(void) {{
                                       32768u, 32768u, 0, 0, 0x50000000ULL, 0xFFFFu);
     scan_passes(mt, n2_cap, &pw, &pr, &pp, &rcnt);
     if (!(pw >= 0 && pr > pw && rcnt == 1 && (tb[137] & 3u) == 1u)) return 8;
+
+    // 6. mid1080 (3200x1800 game buffer, one 1920x1080 mid): the passes that address the mid in native pixels leave it
+    // out, the warp runs on the mid's own grid, and the pre-warp RCAS8 on the real frame stays as in case 2
+    uint32_t x, y, want_out[8];
+    g_bench_offscreen = 0; g_bw = 3200u; g_bh = 1800u;
+    g_mid1080 = 1; g_mid1080_w = 1920u; g_mid1080_h = 1080u; g_mid1080_pitch = 1920u;
+    g_mid_only = -1;
+    uint32_t n6 = build_dcb_flow8(mt, 0x10000000ULL, 0x20000000ULL, 0x30000000ULL, 0x40000000ULL,
+                                  3200u, 10u, 3200u * 1800u * 4u, 0u, 15u, nop64, 1, 2u, 3u,
+                                  32768u, 32768u, 0, 0, 0x50000000ULL, 0xFFFFu);
+    scan_passes(mt, n6, &pw, &pr, &pp, &rcnt);
+    if (!(pr >= 0 && pw > pr && pp > pw && rcnt == 1)) return 9;
+    if ((tb[137] & 3u) != 2u || (tb[137] & 64u) == 0u || (tb[137] & 128u) == 0u) return 10;
+    if (!pass_groups(mt, n6, g_sh8_off[14], 0, &x, &y) || x != 400u || y != 225u) return 11;
+    if (!pass_groups(mt, n6, g_sh8_off[5], 0, &x, &y) || x != 240u || y != 135u) return 12;
+    make_t(want_out, 0x30000000ULL, 1920u, 1080u, 1920u, 10u);
+    if (memcmp(tb + 16, want_out, sizeof want_out)) return 13;
+    if (tb[140] != mid1080_scale(3200u, 1920u) || tb[141] != mid1080_scale(1800u, 1080u)) return 14;
+
+    // 7. the same with two_mids: both warps on the mid's grid into their own T#out, tb2 carries the scale, no 2nd RCAS8
+    g_mid_only = -1;
+    uint32_t n7 = build_dcb_flow8(mt, 0x10000000ULL, 0x20000000ULL, 0x30000000ULL, 0x40000000ULL,
+                                  3200u, 10u, 3200u * 1800u * 4u, 0u, 16u, nop64, 1, 2u, 3u,
+                                  21845u, 43690u, 1, 0, 0x50000000ULL, 0xFFFFu);
+    scan_passes(mt, n7, &pw, &pr, &pp, &rcnt);
+    if (!(pr >= 0 && pw > pr && rcnt == 1) || tb2[137] != 0u) return 15;
+    if (!pass_groups(mt, n7, g_sh8_off[5], 1, &x, &y) || x != 240u || y != 135u) return 16;
+    make_t(want_out, 0x40000000ULL, 1920u, 1080u, 1920u, 10u);
+    if (memcmp(tb2 + 16, want_out, sizeof want_out) || tb2[140] != tb[140] || tb2[141] != tb[141]) return 17;
+
+    // 8. Quality with post_mid=1 (RCAS8 on the mid only): no target is left, so no RCAS8 pass at all
+    g_cfg.preset = 0; g_opt_sharp = 0; g_cfg.post_mid = 1; g_mid_only = -1;
+    uint32_t n8 = build_dcb_flow8(mt, 0x10000000ULL, 0x20000000ULL, 0x30000000ULL, 0x40000000ULL,
+                                  3200u, 10u, 3200u * 1800u * 4u, 0u, 17u, nop64, 1, 2u, 3u,
+                                  32768u, 32768u, 0, 0, 0x50000000ULL, 0xFFFFu);
+    scan_passes(mt, n8, &pw, &pr, &pp, &rcnt);
+    if (!(pw >= 0 && pr < 0 && rcnt == 0 && tb[137] == 0u)) return 18;
+
+    // 9. the same 3200x1800 without mid1080 (native mids): RCAS8 on the mid, the native warp grid, no scale words
+    g_mid1080 = 0; g_mid_only = -1; tb[140] = tb[141] = 0u;
+    uint32_t n9 = build_dcb_flow8(mt, 0x10000000ULL, 0x20000000ULL, 0x30000000ULL, 0x40000000ULL,
+                                  3200u, 10u, 3200u * 1800u * 4u, 0u, 18u, nop64, 1, 2u, 3u,
+                                  32768u, 32768u, 0, 0, 0x50000000ULL, 0xFFFFu);
+    scan_passes(mt, n9, &pw, &pr, &pp, &rcnt);
+    if (!(pw >= 0 && pr > pw && rcnt == 1 && (tb[137] & 3u) == 1u)) return 19;
+    if (!pass_groups(mt, n9, g_sh8_off[5], 0, &x, &y) || x != 400u || y != 225u) return 20;
+    make_t(want_out, 0x30000000ULL, 3200u, 1800u, 3200u, 10u);
+    if (memcmp(tb + 16, want_out, sizeof want_out) || tb[140] || tb[141]) return 21;
 
     printf("PM4_FLOW8_OK\\n");
     return 0;

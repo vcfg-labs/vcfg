@@ -11,7 +11,7 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 // 2-BUFFER = force present copy + virtual flip queue (two_buffer=1, present_copy=1), STANDARD = force standard mid buffers (present_copy=2).
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
 enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
-enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT };
+enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT, DIAG_GPU_HEADROOM };
 
 // preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1)
 typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq; } Settings;
@@ -139,6 +139,7 @@ typedef struct {
     int tab, sel, detail, row;
     Settings defaults;
     int overlay_pos, overlay_detail, overlay_opacity;   // shared overlay style
+    int overlay_only;                                    // 1 = a game with FG off and its overlay on keeps the classic plugin for the counter only (issue #41)
     uint32_t menu_combo;                                 // in-game menu hotkey: pad button mask (overlay/menu_combo.h), preset or recorded, L3 + R3 by default
     int rec; uint32_t rec_prev, rec_peak;                // recording of the hotkey: Cross starts, Cross saves; buttons held last frame / largest set of the latest press
     char rec_msg[64];                                    // result of the last recording, shown next to the hotkey

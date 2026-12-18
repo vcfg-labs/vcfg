@@ -599,7 +599,7 @@ static int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_af_adapt_overridden;
 static int g_bench_enabled, g_safe_never, g_s14_on, g_s14_opt;
 static const char *g_s14_why;
 /* parse_ini_file_ex also reads dev keys into these */
-static volatile int g_gv_cal_winner = -1, g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
+static volatile int g_gv_cal_winner = -1, g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 __G_CFG__
 /* a tiny file system: the files plugin_load reads (config.ini, config-<TITLE>.ini, adapt-<TITLE>.ini, shave14_<TITLE>) */
 static const char *g_fs_path[4], *g_fs_text[4];

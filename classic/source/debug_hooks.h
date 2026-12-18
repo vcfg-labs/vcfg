@@ -154,6 +154,22 @@ static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)
 {
     return strcmp(g_title_id, "CUSA13801") == 0;
 }
+// Base PS4 classic default (fgp_base_classic): CUSA18723 family. Slim retest 2026-12-15 (#81): the canvas path starts
+// 25.1 MB short (CANVAS LOWMEM, FG off) without the .early memo, and when it runs the budget governor drops FG for
+// measuring windows (15 % repeated frames) and every 2nd frame shows a doubled outline. FG PATH CLASSIC on the same
+// console matched 2.36 in cadence and image.
+// Added for 2.37 from beta20 runs on base consoles, AUTO / NEW against CLASSIC:
+//   CUSA08519 family  6.0 % repeated frames against 0.0 % (Slim, one run each)
+//   CUSA17419 family  CANVAS LOWMEM and FG off on some cold starts; CLASSIC runs FG (Slim)
+//   CUSA16490         budget governor keeps FG off: 29.6 -> 33.0 fps against 28.4 -> 56.9 (same console)
+//   CUSA16596         budget governor keeps FG off: 30.2 -> 32.3 fps in 910 s; the tester has FG on 2.36
+// CUSA16596 is matched exactly, not its CUSA16734 family: a CUSA16734 start on 2.36 stalled at flip 281 (2026-12-17).
+static inline int __attribute__((unused)) cv_base_classic_title(void)   // used by plugin_load (main.c), not by the hooks
+{
+    return VCFG_TITLE_IS(g_title_id, "CUSA18723") || VCFG_TITLE_IS(g_title_id, "CUSA08519") ||
+           VCFG_TITLE_IS(g_title_id, "CUSA17419") || strcmp(g_title_id, "CUSA16490") == 0 ||
+           strcmp(g_title_id, "CUSA16596") == 0;
+}
 // crashfix stopgap: titles whose canvas path GPU-faults (CUSA06534: PS4 Pro, AUTO canvas try with netpool, the game
 // dies ~100 ms after the first generated frame without crash handler output; classic 2.36 ran 15 min). Under AUTO
 // these start classic 2.36 from plugin_load as if the canvas had refused; an explicit FG PATH (NEW / CLASSIC) wins.
@@ -204,6 +220,9 @@ static int g_hib_cv_vain = 0;   // this hibernation already waited in vain for a
 static volatile uint32_t *g_done = NULL;
 static volatile uint32_t g_last_seq = 0;
 static volatile uint32_t g_gpu_drain_waits = 0;
+// Render threads inside the FG submit critical section (fg_submit_try_enter .. fg_submit_leave in main.c).
+static volatile int g_fg_submitting = 0;
+static int g_hib_sub_vain = 0;   // the last valve wait for g_fg_submitting timed out; cleared once it reads 0 again
 
 // ---- audio_fix deferred tail & helper state (the Variant C deferred tail is CUSA10249 only; see handle_game_map_inner) ----
 static int g_c10249_tail_pending = 0;
@@ -590,6 +609,15 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         (unsigned long long)(us / 1000000ull), (unsigned long long)(us / 1000ull % 1000ull),
         g_flips, g_vo_submit_flips, vcfg_in_submit_get(), g_dbg_alloc_fail, g_shave_n, g_mem_tight, tid, tname,
         cid_up, (unsigned long)si_addr, addr_sym);
+    {   // beta21 memory items (BETA21_MEMORY_DESIGN 8.3, 0.4): plain globals only. armed= is the strike input of the next
+        // boot (main.c mem_strikes_read); sf_probe= the sysflex probe stage that was running (0 none).
+        size_t odm, oflex, osys;
+        own_footprint(&odm, &oflex, &osys);
+        crash_write_both(fd_c, fd_b,
+            "  MEM: neo=%d stage=%d plan=%.31s rung=%d sysflex=%uK own_dm=%uK own_flex=%uK own_sys=%uK sf_probe=%d armed=0x%x\n",
+            g_is_neo, g_mem_stage, g_mem_plan_str, g_gf_rung, (unsigned)(g_sf_kb > 0 ? g_sf_kb : 0), (unsigned)(odm >> 10),
+            (unsigned)(oflex >> 10), (unsigned)(osys >> 10), g_sf_probe_stage, (unsigned)g_mem_armed);
+    }
 
     {
         OrbisKernelVirtualQueryInfo vq_si;
@@ -1117,16 +1145,37 @@ int32_t sceVideoOutClose_hook(int32_t h)
 }
 
 static int try_recover_hibernated_work(void);
+static int crisis_release_mid_reserve(void);
 
 // Atomically gate FG submission (g_mem_hibernating = 1) and wait up to 25 ms (50 x 500 us) for any
 // in-flight FG command buffer (*g_done != g_last_seq) to finish writing g_work / g_mid before
 // releasing physical DirectMemory at runtime (g_flips > 0).
-static void valve_hibernate_and_drain_gpu(void)
+// Returns 1 when the caller may free: no FG submitter is in flight any more. Returns 0 when one still is after the
+// 80 ms wait: it may still build a command buffer that reads g_work / g_pre_mem, so every caller frees nothing
+// (the memory stays ours, FG stays gated; try_recover_hibernated_work_at lifts the gate as usual). After one timeout
+// the next calls do not wait again until the submitter has left (g_hib_sub_vain): a stuck submitter must not stall
+// every allocation of the game by 80 ms.
+static int valve_hibernate_and_drain_gpu(void)
 {
     uint32_t tot_flips = g_flips + g_vo_submit_flips;
     __atomic_store_n(&g_hibernated_at_flip, tot_flips ? tot_flips : 1u, __ATOMIC_RELEASE);
     g_hibernated_releases_base = __atomic_load_n(&g_dbg_releases, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_mem_hibernating, 1, __ATOMIC_SEQ_CST);
+    // A render thread that passed the hibernation gate before the store above may still be building or queueing
+    // a command buffer that reads g_work. Wait until it has published g_last_seq and left, then drain.
+    int sub_left = 1;
+    for (int sub_i = 0; sub_i < (g_hib_sub_vain ? 1 : 160); sub_i++) {
+        if (__atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST) == 0) { sub_left = 0; break; }
+        if (!g_hib_sub_vain) sceKernelUsleep(500);
+    }
+    if (sub_left) {
+        if (!g_hib_sub_vain)
+            STAGE("memory valve: FG submitter still in flight after 80 ms at flip %u -> nothing released, FG stays "
+                  "gated", g_hibernated_at_flip);
+        g_hib_sub_vain = 1;
+        return 0;
+    }
+    g_hib_sub_vain = 0;
     if (tot_flips > 0 || g_gpu_state > 0) {
         for (int wait_i = 0; wait_i < 50; wait_i++) {
             volatile uint32_t *done_ptr = (volatile uint32_t *)__atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
@@ -1136,6 +1185,7 @@ static void valve_hibernate_and_drain_gpu(void)
             sceKernelUsleep(500);
         }
     }
+    return 1;
 }
 
 static int hibernate_work_dm(long s, long e, size_t eff_align)
@@ -1146,7 +1196,7 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     if (!has_work_dm) return 0;
     long work_2mb_page = g_pre_work_phys & ~0x1FFFFFL;
     g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
-    valve_hibernate_and_drain_gpu();
+    if (!valve_hibernate_and_drain_gpu()) return 0;   // a submitter may still read g_work: NOT released, no retry
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
     // Canvas (review item 8): release_early_work frees nothing while the canvas frame is still on the GPU (it reads
     // and writes the pool). Wait up to 100 ms more for it, once per hibernation (a frame that never finishes, e.g.
@@ -1183,7 +1233,7 @@ static int hibernate_flex_work(void)
 {
     if (g_valve_flex_work != 1 || !g_pre_work || g_pre_work_phys >= 0) return 0;
     g_hibernated_work_sz = g_pre_work_sz ? g_pre_work_sz : WORK_SZ_8;
-    valve_hibernate_and_drain_gpu();
+    if (!valve_hibernate_and_drain_gpu()) return 0;   // g_valve_flex_work stays 1: recovery hands the block back
     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
     // 2 before the release: release_early_work clears 1 once the block is gone, and the flag must not read 0 (the
     // overlay or recovery taking FlexibleMemory) while the block goes to the game (third Fable review).
@@ -1205,7 +1255,7 @@ static int hibernate_flex_work(void)
 static void shrink_early_mem_to_ex(size_t keep, int mark_tight)
 {
     if (!g_pre_mem || g_pre_size <= keep) return;
-    if (g_flips > 0 || g_gpu_state > 0) valve_hibernate_and_drain_gpu();
+    if ((g_flips > 0 || g_gpu_state > 0) && !valve_hibernate_and_drain_gpu()) return;   // submitter in flight: keep it
     size_t drop = g_pre_size - keep;
     long new_phys = g_pre_mem_phys + (long)drop;
     int um = sceKernelMunmap(g_pre_mem, g_pre_size);
@@ -1374,7 +1424,7 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
     long pm_s = g_pre_mem_phys;
     long pm_e = g_pre_mem_phys + (long)g_pre_size;
     if (pm_e <= avoid_s || pm_s >= avoid_e) return 0;
-    if (g_flips > 0 || g_gpu_state > 0) valve_hibernate_and_drain_gpu();
+    if ((g_flips > 0 || g_gpu_state > 0) && !valve_hibernate_and_drain_gpu()) return 0;   // submitter in flight
 
     // If [avoid_s, avoid_e) only overlaps the upper tail of g_pre_mem (e.g. CUSA08809/CUSA08034 requesting top 2.125 MB
     // 0x127de0000..0x128000000), trim the overlapping tail in-place so g_pre_mem keeps its non-overlapping prefix
@@ -1798,6 +1848,18 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
     return rel_any;
 }
 
+// PR #38: CUSA01967's post-boot cache sub-allocator probes DirectMemory with small requests (type 0, align <= 16 KiB,
+// 16 KiB < len <= 2 MiB) and steps down on ENOMEM by itself. Such a refusal goes back to the game untouched: no valve
+// step (work, display reserve and the arena shave stay as they are), and it is kept out of g_dbg_alloc_fail and the
+// GAME OOM stamp, so the crash self-adapt (keep-2 / rollback, OOMADAPT) never counts a probe the game expected to fail.
+// Larger, more aligned or other-type requests (the 0x400000 one that really dies) still run every valve step.
+static volatile uint32_t g_c01967_cache_skips = 0;
+static int c01967_cache_probe_req(size_t len, size_t align, int type)
+{
+    return !(g_flips == 0 && g_gpu_state == 0) && type == 0 && align <= 0x4000u && len > 0x4000u &&
+           len <= 0x200000u && strcmp(g_title_id, "CUSA01967") == 0;
+}
+
 int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t align, int type, long *phys)
 {
     if (!g_own_alloc) flush_map_run();
@@ -1868,9 +1930,17 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     int desc_probe = 0;   // this refused request is a descending-size probe (is_desc_probe below; game_oom_stamp)
     int32_t r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
-    if (!g_own_alloc && !g_safe_never && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
+    int c01967_cache_probe = (!g_own_alloc && (uint32_t)r == 0x80020023u && c01967_cache_probe_req(len, align, type));
+    if (c01967_cache_probe) {
+        uint32_t n = __atomic_add_fetch(&g_c01967_cache_skips, 1u, __ATOMIC_RELAXED);
+        if (n == 1u || (n % 256u) == 0u)
+            STAGE("memory valve: CUSA01967 cache-probe pass-through #%u (len=0x%zx align=0x%zx flips=%u), work and "
+                  "display reserve kept", n, len, align, g_flips);
+    }
+    if (!g_own_alloc && !g_safe_never && !c01967_cache_probe && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
+        int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
         if (pre_gpu_phase && g_dump_mem) {
             g_own_alloc++;
             release_early_dump();
@@ -1898,6 +1968,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                 : (len < 0x10000000u || cur_av + 0x200000u >= len || g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3);
             if (allow_work_hib) {
                 if (hibernate_work_dm(s, e, eff_align)) {
+                    work_hibernated_here = 1;
                     r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                       s, e, len, align, type, phys);
                 }
@@ -1941,12 +2012,23 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                 (!is_cusa06782() || (dm_avail_range(s, e, eff_align, NULL) + 0x200000u >= len &&
                                      (s == 0 || dm_avail_range(0, (long)sceKernelGetDirectMemorySize(), eff_align, NULL) < len)))) {
                 if (hibernate_work_dm(s, e, eff_align)) {
+                    work_hibernated_here = 1;
                     r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                       s, e, len, align, type, phys);
                     if ((uint32_t)r == 0x80020023u)
                         r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
                 }
             }
+        }
+        // Step 4b (PR #38, runtime loading crisis, e.g. CUSA01967 ENOMEM storm at flip ~265): the work hibernation
+        // above freed its block, the title's parallel streamers took the pages back at once, and while the registered
+        // mid reserve (g_mbuf_state == 1) is held every later step is gated off. Last resort: give the whole reserve
+        // back for this session and retry once (crisis_release_mid_reserve; FG stays native).
+        if (!boot_phase && (uint32_t)r == 0x80020023u && g_mbuf_state == 1 && g_pre_mem &&
+            (work_hibernated_here || (!g_pre_work && g_mem_hibernate_count > 0))) {
+            if (crisis_release_mid_reserve())
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
         }
         // Step 5: Memory valve fallback if the allocation still failed.
         if (pre_gpu_phase && (uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > 0x800000u) {
@@ -1969,9 +2051,9 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
              (!boot_phase && (g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3))) &&
             !(non_2mb_giant_bundle && g_cfg.shave_mode == 2 && !is_exact_fixed_range) && total_shaved_bytes() < g_pre_size) {
             size_t cur_av = dm_avail_range(s, e, eff_align, NULL);
-            if (cur_av + g_pre_size >= len || (boot_phase && len >= 0x4000000u)) {
+            if ((cur_av + g_pre_size >= len || (boot_phase && len >= 0x4000000u)) &&
+                (boot_phase || valve_hibernate_and_drain_gpu())) {   // submitter in flight: g_pre_mem stays, no retry
                 if (!boot_phase) {
-                    valve_hibernate_and_drain_gpu();
                     uint32_t tot_f = g_flips + g_vo_submit_flips;
                     g_hibernated_at_flip = tot_f ? tot_f : 1u;
                     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
@@ -1990,8 +2072,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         if (!boot_phase && (uint32_t)r == 0x80020023u && !is_cusa06782() && g_mbuf_state <= 0 &&
             g_pre_mem && g_pre_mem_phys > 0 && len >= 0x1000000u) {
             size_t cur_av = dm_avail_range(s, e, eff_align, NULL);
-            if (cur_av + g_pre_size >= len) {
-                valve_hibernate_and_drain_gpu();
+            if (cur_av + g_pre_size >= len && valve_hibernate_and_drain_gpu()) {   // in flight: g_pre_mem stays
                 uint32_t tot_f = g_flips + g_vo_submit_flips;
                 g_hibernated_at_flip = tot_f ? tot_f : 1u;
                 g_own_alloc++;
@@ -2020,11 +2101,11 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     void *caller = __builtin_return_address(0);   // once: both branches below use it
     if (!g_own_alloc) {
         LATE60_NOTE_GAME_ALLOC();
-        if (r != 0) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
+        if (r != 0 && !c01967_cache_probe) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p",
                       len, align, type, (unsigned)r, (r == 0 && phys) ? *phys : 0L, caller);
-        if ((uint32_t)r == 0x80020023u) {   // GAME OOM stamp for the crash handler (same clock as its 'us')
+        if ((uint32_t)r == 0x80020023u && !c01967_cache_probe) {   // GAME OOM stamp for the crash handler (same clock as its 'us')
             game_oom_stamp(len, desc_probe);
         }
         MP_CALL(mp_on_alloc(r, (r == 0 && phys) ? *phys : 0L, s, e, len, align, type, caller));

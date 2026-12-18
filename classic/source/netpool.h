@@ -692,6 +692,7 @@ static void *np_thread(void *arg)
     }
     return NULL;
 }
+static void *(*g_np_thread_fn)(void *) = np_thread;   // beta21 sysflex.h: sfp_thread for an in-process sysflex pool
 
 // The game's first flip (either flip hook): start the service thread once. Only for a canvas title: the classic path
 // has no use for the pool.
@@ -712,12 +713,16 @@ static void np_start(void)
     g_np.grp[NP_G_CODE] = CV_DEPTH_A_OFFSET - CV_CODE_OFFSET;
     g_np.grp[NP_G_DEPTH] = CV_POOL_BYTES - CV_DEPTH_A_OFFSET;
     __atomic_store_n(&g_np.st, NP_PENDING, __ATOMIC_RELEASE);
-    np_logf("NETPOOL service start: title %s%s; one attempt: creator to 127.0.0.1:%d unless one is alive, ready file "
-            "within %u s, the frame-120 set-up waits at most %u s for it", g_title_id,
-            g_np.forced ? " (classic by default, canvas because of the pool)" : "", PH_D_PORT,
-            (unsigned)(NP_READY_US / 1000000u), (unsigned)(NP_HOLD_US / 1000000u));
+    if (g_np_thread_fn != np_thread)
+        np_logf("NETPOOL service start: title %s; in-process pool (no creator), the frame-120 set-up waits at most %u s "
+                "for it", g_title_id, (unsigned)(NP_HOLD_US / 1000000u));
+    else
+        np_logf("NETPOOL service start: title %s%s; one attempt: creator to 127.0.0.1:%d unless one is alive, ready file "
+                "within %u s, the frame-120 set-up waits at most %u s for it", g_title_id,
+                g_np.forced ? " (classic by default, canvas because of the pool)" : "", PH_D_PORT,
+                (unsigned)(NP_READY_US / 1000000u), (unsigned)(NP_HOLD_US / 1000000u));
     OrbisPthread th;
-    int r = scePthreadCreate(&th, NULL, np_thread, NULL, "bb_np");
+    int r = scePthreadCreate(&th, NULL, g_np_thread_fn, NULL, "bb_np");
     if (r != 0) {
         np_logf("NETPOOL RESULT NP-NO-THREAD (scePthreadCreate 0x%08x): the canvas decides as without the pool", (unsigned)r);
         g_np.phase = NP_P_END;

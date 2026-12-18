@@ -111,12 +111,12 @@ def _run_model(cases):
 #include <string.h>
 #include <stdint.h>
 #define LOG_DIR "/d"
-typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } OrbisKernelStat;
+typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } Ps4Stat;
 static char g_title_id[] = "CUSA00001";
 static int have_c, have_p; static int64_t c_s, c_n;
 static int g_crash_old_seen = 0, g_crash_rot_done = 0, g_crash_rot_ret = 1;
 static int64_t g_crash_old_sec = 0, g_crash_old_nsec = 0;
-static int sceKernelStat(const char *p, OrbisKernelStat *s) { if (!have_c) return -1; s->st_mtim.tv_sec = c_s; s->st_mtim.tv_nsec = c_n; return 0; }
+static int ps4_stat(const char *p, Ps4Stat *s) { if (!have_c) return -1; s->st_mtim.tv_sec = c_s; s->st_mtim.tv_nsec = c_n; return 0; }
 static int boot_rotate_prev(const char *a, const char *b) { if (!have_c) return 1; have_p = 1; have_c = 0; return 0; }
 """ + body("static int crash_report_is_old(int seen, int64_t old_sec, int64_t old_nsec, int64_t sec, int64_t nsec)") + "\n}\n" + fn + r"""
 int main(void)

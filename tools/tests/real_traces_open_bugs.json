@@ -242,5 +242,150 @@
         "orig_phys": "0x129200000"
       }
     ]
+  },
+  {
+    "trace_key": "CUSA32709_0x13ca00000",
+    "title_id": "CUSA32709",
+    "log_version": "2.36",
+    "dm_size": "0x13ca00000",
+    "pre_occupied_low": "0x18010000",
+    "shave_mode": 0,
+    "reg_mode": 0,
+    "neo": 0,
+    "flex_avail": "0x1520000",
+    "pin_registered_display": 1,
+    "source": "CUSA32709/crash_0216C6",
+    "note": "Field v2.36 shave_mode=0 reg_mode=0, base PS4: the 0x4000000 alloc (caller d1f6ab) got ENOMEM right after the valve released work/gpu, with a 0x2000000 display block held next to 0x2000000 free and shaves=0; SIGSEGV 10 ms later. Same pattern as CUSA16972_0x164a00000, which the CUSA11456 family mapping fixes; CUSA32709 is in no family. The last alloc must succeed. ASSUMED INPUT: flex_avail 0x1520000 (FlexibleMemory was not logged); the replay fails at flex_avail 0x1520000 and 0x1e00000 and passes at 0x2c00000, so whether the current build still hits this in the field is unproven.",
+    "assumed": true,
+    "assumed_why": "flex_avail is assumed (FlexibleMemory not logged): the replay fails at 0x1e00000 and passes at 0x2c00000; field exposure on the current build is unproven",
+    "events": [
+      {
+        "op": "alloc",
+        "id": 1,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x14c00000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18200000"
+      },
+      {
+        "op": "alloc",
+        "id": 2,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x56e00000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x2ce00000"
+      },
+      {
+        "op": "alloc",
+        "id": 3,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x43400000",
+        "align": "0x200000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x83c00000"
+      },
+      {
+        "op": "alloc",
+        "id": 4,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x24600000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xc7000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 0,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 2,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "reg_buffers",
+        "flips": 0,
+        "start": 4,
+        "num": 2,
+        "w": 1920,
+        "h": 1080,
+        "pitch": 1920,
+        "fmt": "0x80000000"
+      },
+      {
+        "op": "alloc",
+        "id": 5,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x20000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x18010000"
+      },
+      {
+        "op": "alloc",
+        "id": 6,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x46000000",
+        "align": "0x200000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0xeb600000"
+      },
+      {
+        "op": "alloc",
+        "id": 7,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x7400000",
+        "align": "0x10000",
+        "type": 3,
+        "orig_ret": "0x0",
+        "orig_phys": "0x131600000"
+      },
+      {
+        "op": "alloc",
+        "id": 0,
+        "flips": 0,
+        "s": "0x0",
+        "e": "0x13ca00000",
+        "len": "0x4000000",
+        "align": "0x10000",
+        "type": 0,
+        "orig_ret": "0x0",
+        "orig_phys": "0x0",
+        "field_ret": "0x80020023"
+      }
+    ]
   }
 ]

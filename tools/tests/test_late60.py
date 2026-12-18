@@ -1402,7 +1402,7 @@ def test_4_late60c_items_1_to_3(root: pathlib.Path, tmpdir: pathlib.Path) -> Non
     hooks_decls = between(hooks_h, "#define SHAVE_MAX ", "// ---- Lock-free API flight ring buffer")
     alloc_hook_fn = extract_fn(hooks_h, r"^int32_t sceKernelAllocateDirectMemory_hook\(")
     main_alloc_hook_fn = extract_fn(hooks_h, r"^int32_t sceKernelAllocateMainDirectMemory_hook\(")
-    valve_fn = extract_fn(hooks_h, r"^static void valve_hibernate_and_drain_gpu\(void\)\n\{")
+    valve_fn = extract_fn(hooks_h, r"^static int valve_hibernate_and_drain_gpu\(void\)\n\{")
     batch_slice = between(hooks_h, "typedef struct {\n    void *start;",
                           "static Detour Detour_sceKernelVirtualQuery;")
 

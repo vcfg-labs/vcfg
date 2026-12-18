@@ -42,6 +42,7 @@ typedef struct { int audio_fix, present_copy, two_buffer, shave_mode, reg_mode, 
 static char g_title_id[16];
 static int g_is_neo;
 static fg_config_t g_cfg;
+static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static void set_title(const char *t) { snprintf(g_title_id, sizeof(g_title_id), "%s", t); }
 """
 
@@ -285,14 +286,17 @@ __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset;
+static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
+static volatile int g_fade_hi;   /* option fade_hi: cfg_apply_live logs it */
 static uint32_t g_hud_packed, g_hud_file_packed;
 static volatile uint32_t g_gv_letters_base;
 static int g_ini_af, g_ini_user;   /* audio_fix every config file read gives; g_ini_user: the user's ini sets it (else title default) */
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); }
 static int parse_ini_file(const char *p, fg_config_t *c, uint32_t *h) { (void)p; (void)h; c->audio_fix = g_ini_af; c->audio_fix_ini = g_ini_user; return 1; }
 static void apply_adapt_ini(fg_config_t *c, void *x) { (void)c; (void)x; }
+static void beta_ini_commit(const fg_config_t *c) { (void)c; }
 static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
 static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }
 static void gv_set_letters(uint32_t l) { (void)l; }
@@ -376,10 +380,13 @@ static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
+static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
+static int beta_default(const char *name) { (void)name; return 0; }
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static volatile int g_detected_60fps, g_gv_cal_winner = -1;
-static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
+static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
 static volatile int g_opt_notex, g_opt_notpg, g_opt_noanc, g_opt_notp, g_opt_nomf, g_opt_nofgk;
 static volatile int g_dump_mem, g_dump_req;
@@ -504,7 +511,8 @@ class AudioFixMenu(unittest.TestCase):
         fns = "\n".join(defs + [extract_function(MAIN, sig) for sig in (
             "static void cfg_apply_title_defaults(fg_config_t *c)", "static void cfg_defaults(fg_config_t *c)",
             "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(",
-            "static void apply_adapt_ini(", "static void cfg_slim(fg_config_t *c)",
+            "static void apply_adapt_ini(", "static void beta_ini_commit(const fg_config_t *c)",
+            "static void cfg_slim(fg_config_t *c)",
             "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(",
             "static void load_early_adapt_cfg(", "static void cfg_reload_from_disk(int force)",
             "static void cfg_save_game_ini(void)")])

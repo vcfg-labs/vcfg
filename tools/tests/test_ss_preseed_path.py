@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""scanout_share in plugin_load against the FG path of the start: first-start preseed and the memo step.
+
+The preseed (scanout-<title>.early + the one-shot scanout-<title>.seeded stamp, CUSA18723 family, issue #81) is for the
+canvas path only. The base PS4 default of the same family is CLASSIC (cv_base_classic_title), so the path must be decided
+before the preseed. The code of plugin_load is compiled here unchanged on files held in memory: the boot marker step, the
+block from the path decision to the end of the memo step, and the reserve step. Only the canvas choice between the last
+two is a model: base PS4 NEW = canvas, every other start = no canvas or no reserve.
+
+  base PS4 AUTO / CLASSIC   no .early, no .seeded, no reserved start
+  base PS4 NEW              preseed as before, once; not after a failed start, in safe state 2 or with the flag off
+  PS4 Pro (every FG PATH)   never a preseed
+  .early after a failed start, base PS4: dropped only when the failed start had taken the reserve (safe-<title>.boot says
+  'R'), whatever path the current start has; on a Pro every failed start counts, as before
+"""
+import json
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source"
+OUT = ROOT / "build" / "tests" / "ss_preseed_path"
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
+MAIN = (SRC / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+HOOKS = (SRC / "debug_hooks.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def cut(text, a, b):
+    i = text.index(a)
+    return text[i:text.index(b, i)]
+
+
+def func(text, head):
+    return cut(text, head, "\n}\n") + "\n}\n"
+
+
+PRELUDE = r"""
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "../../../overlay/title_families.h"
+#include "fgpath.h"
+#define LOG_DIR "/data/bb_probe"
+#define SS_FILE LOG_DIR "/scanout_share"
+#define INJECT_AFTER_FLIPS 120
+#define VCFG_NETPOOL 1
+static char logbuf[16384];
+static void STAGE(const char *f, ...)
+{
+    size_t n = strlen(logbuf);
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(logbuf + n, sizeof(logbuf) - n, f, ap);
+    va_end(ap);
+}
+/* the files: one byte of content is enough, mtime = the clock at the write */
+static struct { char path[64]; char c; int64_t t; int used; } vf[16];
+static int64_t now;
+static int deny_stamp;
+typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } Ps4Stat;
+static int vf_find(const char *p) { for (int i = 0; i < 16; i++) if (vf[i].used && !strcmp(vf[i].path, p)) return i; return -1; }
+static int sceKernelOpen(const char *p, int fl, int mode)
+{
+    (void)mode;
+    int i = vf_find(p);
+    if (!fl) return i;
+    if (deny_stamp && strstr(p, ".seeded")) return -1;
+    for (int k = 0; i < 0 && k < 16; k++) if (!vf[k].used) i = k;
+    vf[i].used = 1; vf[i].c = 0; vf[i].t = ++now; snprintf(vf[i].path, sizeof(vf[i].path), "%s", p);
+    return i;
+}
+static long sceKernelWrite(int fd, const void *b, size_t n) { if (n && !vf[fd].c) vf[fd].c = *(const char *)b; return (long)n; }
+static long sceKernelRead(int fd, void *b, size_t n) { if (!n || !vf[fd].c) return 0; *(char *)b = vf[fd].c; return 1; }
+static int sceKernelClose(int fd) { (void)fd; return 0; }
+static int sceKernelUnlink(const char *p) { int i = vf_find(p); if (i < 0) return -1; vf[i].used = 0; return 0; }
+static int ps4_stat(const char *p, Ps4Stat *st) { int i = vf_find(p); if (i < 0) return -1; st->st_mtim.tv_sec = vf[i].t; return 0; }
+
+static const char *g_title_id = "";
+static struct { int fg_path, reg_mode, shave_mode; } g_cfg;
+static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_safe_early, g_safe_st_boot, g_fgp_base, g_canvas_mode;
+static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_held, g_ss_load_measured;
+static int g_adapt_early_crashes, g_adapt_oom_fg_off;
+static int g_ov_only, g_vq_on;   /* issue #41 overlay only (main.c): off here, as before the port */
+static int64_t g_ss_prev_boot_sec, g_ss_prev_boot_nsec;
+static size_t g_ss_load_free_2m;
+static void *g_pre_mem;
+static char g_cv_fail_tag[64];
+static int flag_on = 1, seen_fp, reserve_ok = 1;
+static int ss_flag_read(void) { return flag_on; }
+static int ss_load_measured(int32_t rc) { return rc == 0; }
+static size_t sceKernelGetDirectMemorySize(void) { return 0x100000000ull; }
+static int32_t dm_avail_query(long s, long e, size_t a, long *p, size_t *z) { (void)s; (void)e; (void)a; (void)p; *z = 0x1000000; return 0; }
+static void ss_take_reserve(void) { if (reserve_ok) g_ss_held = 1; }
+static void put(const char *fmt) { char p[64]; snprintf(p, sizeof(p), fmt, g_title_id); sceKernelWrite(sceKernelOpen(p, 1, 0), "x", 1); }
+static void classic_memo_write(const char *t, int f) { (void)t; (void)f; put(LOG_DIR "/classic-%s.auto"); }
+static void np_strike_write(const char *t) { (void)t; put(LOG_DIR "/netpool-%s.nopool"); }
+"""
+
+TAIL = r"""
+static int fails;
+static int has(const char *fmt) { char p[64]; snprintf(p, sizeof(p), fmt, g_title_id); return vf_find(p) >= 0; }
+#define EARLY has(LOG_DIR "/scanout-%s.early")
+#define STAMP has(LOG_DIR "/scanout-%s.seeded")
+#define MISS has(LOG_DIR "/scanout-%s.miss")
+#define AUTOMEMO has(LOG_DIR "/classic-%s.auto")
+#define NOPOOL has(LOG_DIR "/netpool-%s.nopool")
+#define CHECK(c) do { if (!(c)) { fails++; printf("FAIL line %d: %s: title %s neo %d fg_path %d early %d stamp %d miss %d auto %d " \
+        "nopool %d fp %d held %d\n%s", __LINE__, #c, g_title_id, g_is_neo, g_cfg.fg_path, EARLY, STAMP, MISS, AUTOMEMO, NOPOOL, \
+        seen_fp, g_ss_held, logbuf); } } while (0)
+enum { OK, SILENT, CRASH };
+static void fresh(const char *title, int neo, int early)
+{
+    memset(vf, 0, sizeof(vf));
+    g_title_id = title; g_is_neo = neo;
+    if (early) put(LOG_DIR "/scanout-%s.early");
+}
+/* one start of the title on the FG PATH of the launcher, and how it ends */
+static void start(int fg_path, int end)
+{
+    g_cfg.fg_path = fg_path;
+    g_safe = g_safe_never = g_safe_early = g_fgp_base = g_ss_enabled = g_ss_prev_fail = g_ss_prev_took = g_ss_memo_boot = 0;
+    g_ss_miss_new = g_ss_held = g_canvas_mode = 0; g_ss_prev_boot_sec = -1; logbuf[0] = 0; seen_fp = -1;
+    boot(8);
+    if (end == OK && g_safe_early) { safe_marker(2); if (!g_ss_miss_new) ss_miss_drop(); }   /* frame 120 */
+    if (end == CRASH) put(LOG_DIR "/crash-%s.txt");
+}
+static void preseed(const char *title)
+{
+    static const int base_classic[] = { FGP_AUTO, FGP_CLASSIC };
+    for (int i = 0; i < 2; i++) {
+        fresh(title, 0, 0);
+        start(base_classic[i], OK);
+        CHECK(seen_fp == FGP_CLASSIC && !EARLY && !STAMP && !g_ss_memo_boot && !g_ss_held);
+        start(FGP_NEW, OK);   /* the stamp is still unused when the player picks NEW */
+        CHECK(seen_fp == FGP_NEW && EARLY && STAMP && g_ss_held);
+    }
+    ss_memo_drop(); start(FGP_NEW, OK);
+    CHECK(!EARLY && STAMP && !g_ss_held);    /* once only */
+    fresh(title, 0, 0);
+    start(FGP_AUTO, SILENT); start(FGP_NEW, OK);
+    CHECK(!EARLY && !STAMP && !g_ss_held);   /* not after a failed start ... */
+    start(FGP_NEW, OK);
+    CHECK(EARLY && STAMP && g_ss_held);      /* ... but the next one */
+    fresh(title, 0, 0);
+    safe_state_write(2); start(FGP_NEW, OK);
+    CHECK(g_safe_never && !EARLY && !STAMP);
+    fresh(title, 0, 0);
+    deny_stamp = 1; start(FGP_NEW, OK); deny_stamp = 0;
+    CHECK(!EARLY && !g_ss_held);
+    flag_on = 0; start(FGP_NEW, OK); flag_on = 1;
+    CHECK(!EARLY && !STAMP && !g_ss_held);
+    for (int path = FGP_AUTO; path <= FGP_CLASSIC; path++) {
+        fresh(title, 1, 0);
+        start(path, OK);
+        CHECK(seen_fp == path && !g_fgp_base && !EARLY && !STAMP);
+    }
+}
+static void memo_step(const char *title)
+{
+    static const int ends[] = { SILENT, CRASH };
+    for (int i = 0; i < 2; i++) {
+        int end = ends[i];
+        /* CLASSIC fails, then CLASSIC: .early stays, nothing is demoted, no reserve is claimed */
+        fresh(title, 0, 1);
+        start(FGP_CLASSIC, end);
+        CHECK(!g_ss_memo_boot && !strstr(logbuf, "early display reserve if") && strstr(logbuf, "kept for a canvas start"));
+        start(FGP_CLASSIC, end);
+        CHECK(EARLY && !MISS && !AUTOMEMO && !NOPOOL && !g_ss_held);
+        /* a second failure in a row: the passive start (safe state 2) keeps .early as well */
+        start(FGP_CLASSIC, OK);
+        CHECK(g_safe_never && EARLY && !MISS && !AUTOMEMO && !NOPOOL && !g_ss_held);
+        /* CLASSIC fails, then NEW: the reserve is taken */
+        fresh(title, 0, 1);
+        start(FGP_CLASSIC, end); start(FGP_NEW, OK);
+        CHECK(EARLY && !MISS && !AUTOMEMO && !NOPOOL && g_ss_held);
+        /* a NEW start that could not take the reserve proves nothing about it */
+        fresh(title, 0, 1);
+        reserve_ok = 0; start(FGP_NEW, end); reserve_ok = 1;
+        CHECK(!g_ss_held);
+        start(FGP_NEW, OK);
+        CHECK(EARLY && !MISS && !AUTOMEMO && !NOPOOL && g_ss_held);
+        /* NEW with the reserve fails, then NEW or CLASSIC: the evidence is used at once, on either path */
+        for (int path = FGP_NEW; path <= FGP_CLASSIC; path++) {
+            fresh(title, 0, 1);
+            start(FGP_NEW, end);
+            CHECK(g_ss_held);
+            start(path, OK);
+            CHECK(!EARLY && !g_ss_held && MISS == (end == SILENT) && AUTOMEMO == (end == CRASH) && NOPOOL == (end == CRASH));
+        }
+        /* the passive start after a failed NEW: the file steps still run */
+        fresh(title, 0, 1);
+        safe_state_write(1);
+        start(FGP_NEW, end);
+        CHECK(g_ss_held);
+        start(FGP_NEW, OK);
+        CHECK(g_safe_never && !EARLY && !g_ss_held && MISS == (end == SILENT) && AUTOMEMO == (end == CRASH));
+        /* Pro: never a reserve, a failed start counts on every path, as before */
+        for (int path = FGP_AUTO; path <= FGP_CLASSIC; path++) {
+            fresh(title, 1, 1);
+            start(path, end);
+            CHECK(EARLY && !g_ss_held);
+            start(path, OK);
+            CHECK(!EARLY && !g_ss_held && MISS == (end == SILENT) && AUTOMEMO == (end == CRASH));
+        }
+    }
+    /* a good start between a failed CLASSIC one and NEW, and a good reserved start: nothing is remembered */
+    fresh(title, 0, 1);
+    start(FGP_CLASSIC, SILENT); start(FGP_CLASSIC, OK); start(FGP_NEW, OK); start(FGP_CLASSIC, SILENT); start(FGP_NEW, OK);
+    CHECK(EARLY && !MISS && !AUTOMEMO && (g_ss_held || g_safe_never));
+    /* the second silent end of a reserved start demotes; a silent CLASSIC end in between is not the second one */
+    fresh(title, 0, 1);
+    start(FGP_NEW, SILENT); start(FGP_CLASSIC, SILENT);
+    CHECK(MISS && !AUTOMEMO);
+    safe_state_write(0); put(LOG_DIR "/scanout-%s.early"); start(FGP_NEW, SILENT);
+    CHECK(MISS && !AUTOMEMO && g_ss_held);
+    start(FGP_NEW, OK);
+    CHECK(!EARLY && !MISS && AUTOMEMO && NOPOOL);
+}
+int main(void)
+{
+    static const char *const fam[] = { "CUSA18723", "CUSA18742", "CUSA28863" };
+    for (unsigned i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) { preseed(fam[i]); memo_step(fam[i]); }
+    memo_step("CUSA08519");   /* the memo step is for every title, the preseed is not */
+    for (int path = FGP_AUTO; path <= FGP_CLASSIC; path++) {
+        fresh("CUSA08519", 0, 0);
+        start(path, OK);
+        CHECK(!EARLY && !STAMP);
+    }
+    printf(fails ? "ss_preseed_path: FAILED\n" : "ss_preseed_path: OK\n");
+    return fails != 0;
+}
+"""
+
+
+def main():
+    pl = MAIN[MAIN.index("plugin_load(s32 argc"):]
+    marker = cut(pl, "            int st = safe_state_read();", "        }\n        g_auto_canvas = ")
+    block = cut(pl, "const char *fgp_why = 0, *fgp_pin_why = 0;", "        g_fgp_want = fg_want;")
+    reserve = cut(pl, "        {\n            int ss_flag = ", "#ifdef PRODIAG_ENABLED")
+    assert pl.index("g_is_neo = sceKernelIsNeoMode()") < pl.index(block), "the console model is known before the path"
+    assert pl.index(marker) < pl.index(block) < pl.index(reserve)
+    # the canvas choice of the model: on a Pro each path clears g_ss_memo_boot, so no start takes the reserve
+    pro = cut(pl, "            if (g_pro_try) {\n", "        if (g_auto_canvas && m == 8 && !g_bench_enabled) {")
+    assert pro.count("g_ss_memo_boot = 0;") == 3 and pro.count("g_canvas_mode = ") == 3
+    src = (PRELUDE + cut(MAIN, "static int ss_want(", "#define SS_MEMO_STEPS") + cut(MAIN, "enum { SS_NONE = 0,", "/* frame-120 refusal:")
+           + cut(MAIN, "static int ss_boot_demote(", "\n") + "\n" + '#define ISSUE81_FAMILY "CUSA18723"\n'
+           + func(HOOKS, "static inline int __attribute__((unused)) cv_base_classic_title(void)")
+           + func(HOOKS, "static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)")
+           + cut(MAIN, "static void ss_memo_path(", "/* safe_refuse / ladder_memo_classic_step4, once per launch")
+           + cut(MAIN, "static void safe_path(", "\n// adapt ini line l sets key")
+           + "static void boot(int m)\n{\n        const int m_cfg = m;\n        {\n" + marker + "        }\n        " + block
+           + "        seen_fp = fp;\n        if (g_is_neo > 0) g_ss_memo_boot = 0;\n"
+           + "        g_canvas_mode = m == 8 && fp == FGP_NEW;\n" + reserve + "}\n" + TAIL)
+    OUT.mkdir(parents=True, exist_ok=True)
+    c, bc = OUT / "t.c", OUT / "t.bc"
+    c.write_text(src, encoding="utf-8", newline="\n")
+    subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w", "-I", str(SRC),
+                    "-emit-llvm", "-c", str(c), "-o", str(bc)], check=True)
+    r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True)
+    print(r.stdout, end="")
+    if r.returncode != 0 or "ss_preseed_path: OK" not in r.stdout:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

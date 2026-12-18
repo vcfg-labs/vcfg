@@ -13,8 +13,10 @@ fg8_table.h, opt_status.h, canvas_live.h, c236tier.h, and overlay/vov.c on the h
   4. Menu status & FG OFF/ON toggle: opt_status.h marks canvas-inert rows as OPT_INERT
      ("canvas mode") while keeping 2.36 (canvas_mode=0) unchanged; cfg_apply_live + want_fg
      stops and resumes canvas generation in the same session.
-  5. Static source checks: both submit paths wired, canvas_live.h and shaders.h untouched.
+  5. Static source checks: both submit paths wired, canvas_live.h untouched, shaders untouched except warp8 / warp8g,
+     which are proven equal to their b903226 version when mid1080 is not used.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -265,6 +267,7 @@ static uint32_t menu_combo_sanitize(int c) { return c ? (uint32_t)c : (PAD_L3 | 
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; vov_cpy(o, "L3+R3", n); }
 static void tile_hotkey(int d) { (void)d; }
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); c->framegen = 1; c->mode = 8; c->menu_opacity = 85; c->menu_hold_ms = 3000; }
+static void beta_ini_commit(const fg_config_t *c) { (void)c; }
 
 """ + fn_cfg_slim + r"""
 
@@ -663,6 +666,137 @@ int main(void)
 """
 
 
+# shaders.h blocks of the two warps, as llc 22.1.8 generates them from the .ll files proven below.
+WARP_BLOCK_SHA = {
+    "warp8": "41d1f7fbd7ad89f58b6613767b3040a3891ae393b74e322b8ecfedf076eebc30",
+    "warp8g": "b24b0809d82401517e42ef9775cf5d31ac0c0cac1715d4627e2a27eae283e387",
+}
+
+
+def git_show(path: str) -> str:
+    r = subprocess.run(["git", "-C", str(ROOT), "show", f"b903226:{path}"], capture_output=True, check=True)
+    return r.stdout.decode("utf-8").replace("\r\n", "\n")
+
+
+def shader_blocks(header: str) -> dict:
+    """name -> text of one shader in shaders.h (its three defines and its code array); "" -> everything else."""
+    blocks = {}
+    pat = re.compile(r"#define (\w+)_RSRC1 .*?\n\};\n", re.S)
+    for m in pat.finditer(header):
+        blocks[m.group(1).lower()] = m.group(0)
+    blocks[""] = pat.sub("", header)
+    return blocks
+
+
+def optimized_ir(name: str, ir: str) -> str:
+    """The shader after -O2 for gfx700, with values and labels numbered by first appearance and without comments."""
+    clang = find_toolchain()[1]
+    OUT.mkdir(parents=True, exist_ok=True)
+    src = OUT / f"{name}.ll"
+    src.write_text(ir, encoding="utf-8", newline="\n")
+    r = subprocess.run([clang, "--target=amdgcn--", "-mcpu=gfx700", "-nogpulib", "-O2", "-w", "-S", "-emit-llvm",
+                        "-x", "ir", str(src), "-o", "-"], capture_output=True, text=True)
+    assert r.returncode == 0, f"{name}: clang cannot optimise amdgcn IR:\n{r.stderr[-2000:]}"
+    out = [ln.split(" ; preds")[0].rstrip() for ln in r.stdout.splitlines()
+           if not ln.startswith(("; ModuleID", "source_filename"))]
+    assert sum("llvm.amdgcn.image.store" in ln for ln in out) >= 2, f"{name}: no image store left"
+    names = {}
+    number = lambda m: "%" + str(names.setdefault(m.group(1), len(names)))
+    text = re.sub(r"^([\w.$-]+):", r"%\1:", "\n".join(out), flags=re.M)   # labels are written without the %
+    return re.sub(r"%([\w.$-]+)", number, text)
+
+
+def check_warp_baseline() -> None:
+    """warp8 / warp8g with mid1080 not used are the b903226 shaders.
+
+    Outside mid1080 every table gives T#out the W and H of T#cur (checked on the source first), and the shader reads only
+    W-1 and H-1 of that dword. Reading them from T#out again must make the optimiser drop the whole mid1080 mapping and
+    leave the b903226 shader, instruction for instruction. warp8g also rebuilds the store coordinate from the lane number:
+    the dispatch is 64 x 1 x 1 threads in one wave64, so the lane is the thread id."""
+    flow = extract_func(MAIN_C, "static uint32_t build_dcb_flow8(")
+    assert "fill_table8_wh(tb, P, C, M1, g_bw, g_bh, pitch, tidx," in flow
+    assert re.findall(r"make_t\((tb2? \+ (?:8|16), [^)]*)\)", flow) == [
+        "tb + 16, M1, g_mid1080_w, g_mid1080_h, g_mid1080_pitch, tidx",     # inside if (g_mid1080), next assert
+        "tb2 + 16, M2, g_mid1080_w, g_mid1080_h, g_mid1080_pitch, tidx",
+        "tb2 + 16, M2, g_bw, g_bh, pitch, tidx"]
+    assert re.search(r"if \(g_mid1080\) \{[^\n]*\n\s*make_t\(tb \+ 16, M1,", flow)
+    assert re.search(r"if \(g_mid1080\) \{[^\n]*\n\s*make_t\(tb2 \+ 16, M2, g_mid1080_w.*?\}\s*else make_t\(tb2 \+ 16, M2, g_bw",
+                     flow, re.S)
+    # beta21 #34 late_tail: DCB2 (the real frame's own flip) sets the compute state again before its passes
+    assert "*p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;" in flow and flow.count("0x207") == 2
+    assert re.search(r"PASS_BARRIER\(\);\s*\*p\+\+ = PKT3\(0x76, 4, 1\); \*p\+\+ = 0x207; \*p\+\+ = 64; \*p\+\+ = 1; "
+                     r"\*p\+\+ = 1;\s*EMIT_REAL_WORK\(\);", flow), "the second 0x207 is DCB2's (late_tail)"
+    table_h = (SRC / "fg8_table.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    wh = extract_func(table_h, "static inline void fill_table8_wh(")
+    assert "make_t(tb + 8, C, w, h, pitch, tidx);" in wh and "make_t(tb + 16, M, w, h, pitch, tidx);" in wh
+    tier_h = (SRC / "c236tier.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    tier_t = re.findall(r"canvas_scene_texture\(tb \+ (8|16), \w+, ([^)]*)\);", tier_h)
+    assert tier_t == [("8", "1920u, 1080u, pitch, tile, dfmt"), ("16", "1920u, 1080u, pitch, tile, dfmt")] * 2
+    users = {p.name: len(re.findall(r"\bWARP8G?_RSRC1\b", p.read_text(encoding="utf-8", errors="replace")))
+             for p in SRC.glob("*.[ch]") if p.name != "shaders.h"}
+    assert {k: v for k, v in users.items() if v} == {"main.c": 5, "c236tier.h": 1}, users   # 4 passes + gv_rsrc_warp8g
+
+    for name, dim in (("warp8", "%to2"), ("warp8g", "%tw2")):
+        ir = (ROOT / "classic" / "shaders" / f"{name}.ll").read_text(encoding="utf-8").replace("\r\n", "\n")
+        assert sorted(re.findall(rf"= (\w+ i32 {dim}, \d+)\n", ir)) == [f"and i32 {dim}, 16383", f"lshr i32 {dim}, 14"]
+        assert len(re.findall(rf"{dim}\b", ir)) == 3, f"{name}: another use of T#cur dword 2"
+        new = optimized_ir(f"{name}_new", ir)
+        base = optimized_ir(f"{name}_base", git_show(f"classic/shaders/{name}.ll"))
+        assert new != base   # with the mapping still reachable the two differ: the comparison below is not empty
+        swaps = [(f"{dim} = extractelement <8 x i32> %tc, i32 2\n", f"{dim} = extractelement <8 x i32> %to, i32 2\n")]
+        if name == "warp8g":
+            swaps.append(("%lane = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 %mlo)\n", "%lane = add i32 %tid, 0\n"))
+        for a, b in swaps:
+            assert ir.count(a) == 1, f"{name}: {a.strip()}"
+            ir = ir.replace(a, b)
+        assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the b903226 shader when mid1080 is not used"
+
+    cur = shader_blocks((SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"))
+    was = shader_blocks(git_show("classic/source/shaders.h"))
+    assert cur.keys() == was.keys()
+    diff = {k for k in cur if cur[k] != was[k]}
+    # #35 fade_hi: me1 and me1c read a new flag bit; with it off they keep the old thresholds
+    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c"}, f"shaders.h: other shaders changed vs b903226: {diff}"
+    print("5a warp_baseline: OK")
+
+
+def find_llc() -> "str | None":
+    """llc 22.1.8, the one shaders.h is generated with (VCFG_LLC, PATH or the LLVM 22 package); another version makes
+    other code for the same .ll, so it cannot check the header."""
+    for llc in (os.environ.get("VCFG_LLC"), shutil.which("llc"), shutil.which("llc-22"), "/usr/lib/llvm-22/bin/llc"):
+        if llc and pathlib.Path(llc).exists():
+            ver = subprocess.run([llc, "--version"], capture_output=True, text=True).stdout
+            if re.search(r"LLVM version 22\.1\.8\b", ver):
+                return llc
+    return None
+
+
+def check_warp_blocks() -> None:
+    """warp8 / warp8g in shaders.h: the pinned blocks, and what llc makes of the .ll files when llc 22.1.8 is here."""
+    cur = shader_blocks((SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"))
+    for name, sha in WARP_BLOCK_SHA.items():
+        got = hashlib.sha256(cur[name].encode()).hexdigest()
+        assert got == sha, f"shaders.h: {name} is not the block generated from the proven {name}.ll ({got})"
+    print("5b warp_blocks pinned: OK")
+    llc = find_llc()
+    if not llc:
+        print("5c warp_blocks rebuild: NOT RUN (no llc 22.1.8 here)")
+        return
+    ll_dir = OUT / "warp_ll"
+    shutil.rmtree(ll_dir, ignore_errors=True)
+    ll_dir.mkdir(parents=True)
+    for name in WARP_BLOCK_SHA:
+        shutil.copy(ROOT / "classic" / "shaders" / f"{name}.ll", ll_dir)
+    out = OUT / "warp_rebuilt.h"
+    r = subprocess.run([sys.executable, str(ROOT / "classic" / "gen_shaders.py"), llc, str(ll_dir), str(out)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"gen_shaders.py failed:\n{r.stdout}\n{r.stderr}"
+    new = shader_blocks(out.read_text(encoding="utf-8"))
+    for name in WARP_BLOCK_SHA:
+        assert new[name] == cur[name], f"shaders.h: {name} differs from what llc 22.1.8 makes of {name}.ll"
+    print("5c warp_blocks rebuild: OK")
+
+
 def check_static_invariants() -> None:
     # Both submit paths must splice canvas OSD and build native canvas OSD, and guard canvas_submit_error / wait_screen by cv_built
     assert MAIN_C.count("cv_osd_splice_canvas_dcb(") >= 3, "expected def + 2 submit call sites for cv_osd_splice_canvas_dcb"
@@ -673,17 +807,26 @@ def check_static_invariants() -> None:
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
     assert "int dm_try = !is_cusa06782() && !g_canvas_mode;" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C
-    # No shaders modified relative to commit b903226 (when present in git; shot_live.h left the list when the shot
-    # capture learned the Neo alt_tile footprint); canvas_live.h is checked by its epilogue
+    # No shaders modified relative to commit b903226 (when present in git), except warp8 / warp8g, which mid1080 changed
+    # (2bc964e3): check_warp_baseline proves those two equal b903226 when T#out has the size of T#cur. shot_live.h left
+    # the list when the shot capture learned the Neo alt_tile footprint; canvas_live.h is checked by its epilogue
     # layout below (gvtrust changed the vector check in canvas_harvest, not the list builder)
     chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "b903226^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--stat", "b903226", "--",
+            ["git", "-C", str(ROOT), "diff", "--name-only", "b903226", "--",
              "classic/shaders", "classic/source/shaders.h", "classic/gen_shaders.py"],
             capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        assert d == "", f"unexpected shader diff vs b903226:\n{d}"
+        ).stdout.split()
+        # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
+        # the option sets it, so their output is b903226's by default
+        assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
+                          "classic/shaders/me1.ll", "classic/shaders/me1c.ll"}, \
+            f"unexpected shader diff vs b903226: {d}"
+        check_warp_baseline()
+    else:
+        print("5a warp_baseline: NOT RUN (commit b903226 is not in this clone)")
+    check_warp_blocks()
     # Verify canvas_live.h epilogue layout still matches CV_OSD_EPI_DW (6 + 7 + 7 + 64 = 84 dwords)
     live_h = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     epi_m = re.search(

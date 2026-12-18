@@ -85,9 +85,11 @@ PROG = r"""
 extern void exit(int);
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 """ + FAMILIES + r"""
-static int g_known_game = 1, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes, g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev;
+static int g_known_game = 1, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes, g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_post_budget, g_late_tail, g_fade_hi;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static int g_is_neo = 0;
+static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
+static int beta_default(const char *name) { (void)name; return 0; }
 static char g_title_id[16] = "CUSA00265";
 static char g_family_id[16] = "CUSA00265";
 static void tile_load(int idx) { (void)idx; }
@@ -398,7 +400,7 @@ def static_checks() -> None:
     k = live.find("    g_cfg = *c;\n    g_fg_off = !c->framegen;\n    forcefg_sync_ex(c->fps_lock, -1, 1);")
     check(0 < k and live.rfind("slim.framegen = 0;") < k and "forcefg_lock" not in live,
           "static: cfg_apply_live syncs the force after the safety lines (the apply() of the host program)")
-    check("force_fg=%d\\n" in live and "c->shallow_queue, c->force_fg);" in live, "static: config log line has force_fg")
+    check("force_fg=%d overlay_only=%d\\n" in live and "c->shallow_queue, c->force_fg," in live, "static: config log line has force_fg")
     early = function("load_early_adapt_cfg")
     check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync_boot(c.fps_lock, -1);\n}"),
           "static: early copy syncs the force")
@@ -420,7 +422,8 @@ def static_checks() -> None:
     check('if (VIS(OPT_ROW_FORCE)) vov_row(&m, "Force FG", VOV_TOGGLE, c.force_fg, 0, "");' in MAIN_C, "static: menu draws the row")
     ss = LMAIN[LMAIN.index("static void save_settings(App *a)"):]
     ss = ss[:ss.index("\n}\n")]
-    check('ff = ini_int((const char *)cb, "force_fg", 0) != 0;' in ss and '"force_fg=1\\n"' in ss, "static: launcher save keeps force_fg = 1")
+    check("keep_keys_append(buf, sizeof(buf), (const char *)cb);" in ss and
+          '"force_fg", "post_budget", "late_tail", "fade_hi"' in LMAIN, "static: launcher save keeps force_fg = 1 (test_launcher_keep_keys)")
 
 
 STUBS = r"""
