@@ -554,12 +554,12 @@ def check_fix3() -> None:
     # the crash report survives to the next plugin_load unless the early start reached frame 120
     assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 6   # + upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only), beta21 beta_exp_heal (stat only)
     heal = c_function(MAIN_C, "beta_exp_heal")
-    assert 'LOG_DIR "/crash-%s.txt"' in heal and "sceKernelStat(cp, &st)" in heal and "sceKernelUnlink" not in heal
+    assert 'LOG_DIR "/crash-%s.txt"' in heal and "ps4_stat(cp, &st)" in heal and "sceKernelUnlink" not in heal
     # stale-file rule: the boot marker mtime is taken before safe_marker(2) deletes it, before the SS decision
     mark = between(pl, "if (safe_marker(0)) {", "safe_marker(2);")
     assert 'safe_path(bp, sizeof(bp), "boot");' in mark and "g_ss_prev_boot_sec = " in mark
     assert pl.find("g_ss_prev_boot_sec = ") < pl.find("ss_prev_crash_read()")
-    assert "ss_crash_is_fresh(" in rd and "sceKernelStat(p, &st)" in rd
+    assert "ss_crash_is_fresh(" in rd and "ps4_stat(p, &st)" in rd
     print("fix3 demotion: passed")
 
 
@@ -569,11 +569,11 @@ STALE_HARNESS = r"""
 #include <string.h>
 #define LOG_DIR "/data/bb_probe"
 typedef struct { int64_t tv_sec; int64_t tv_nsec; } ts_t;
-typedef struct { ts_t st_mtim; } OrbisKernelStat;
+typedef struct { ts_t st_mtim; } Ps4Stat;
 static char g_title_id[16] = "CUSA02299";
 static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;
 static int crash_exists = 0; static ts_t crash_mt;
-static int sceKernelStat(const char *p, OrbisKernelStat *st) {
+static int ps4_stat(const char *p, Ps4Stat *st) {
     if (!strstr(p, "/crash-CUSA02299.txt") || !crash_exists) return -1;
     st->st_mtim = crash_mt; return 0;
 }

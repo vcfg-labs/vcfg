@@ -1634,18 +1634,17 @@ static int ph_ps4_write_text(const char *path, const char *text)
 }
 static int ph_ps4_fd_used(int fd)
 {
-    union { OrbisKernelStat st; uint8_t raw[512]; } u;
-    memset(&u, 0, sizeof(u));
-    int rc = sceKernelFstat(fd, &u.st);
+    Ps4Stat st;
+    int rc = ps4_fstat(fd, &st);
     return rc == (int)0x80020009 ? 0 : 1;
 }
 static int ph_ps4_fstat(int fd, int64_t *size, int *mode)
 {
-    union { OrbisKernelStat st; uint8_t raw[512]; } u;   // room to spare if the kernel struct is larger
-    memset(&u, 0, sizeof(u));
-    int rc = sceKernelFstat(fd, &u.st);
-    *size = rc == 0 ? (int64_t)u.st.st_size : -1;
-    *mode = rc == 0 ? (int)u.st.st_mode : 0;
+    Ps4Stat st;   // the kernel's FreeBSD-9 layout (ps4_stat.h): OrbisKernelStat's st_size is the real st_blocks
+    int rc = ps4_fstat(fd, &st);
+    *size = rc == 0 ? (int64_t)st.st_size : -1;
+    *mode = rc == 0 ? (int)st.st_mode : 0;
+
     return rc;
 }
 static int64_t ph_ps4_flex(void)

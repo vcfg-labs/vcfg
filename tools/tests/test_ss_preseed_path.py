@@ -59,7 +59,7 @@ static void STAGE(const char *f, ...)
 static struct { char path[64]; char c; int64_t t; int used; } vf[16];
 static int64_t now;
 static int deny_stamp;
-typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } OrbisKernelStat;
+typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } Ps4Stat;
 static int vf_find(const char *p) { for (int i = 0; i < 16; i++) if (vf[i].used && !strcmp(vf[i].path, p)) return i; return -1; }
 static int sceKernelOpen(const char *p, int fl, int mode)
 {
@@ -75,7 +75,7 @@ static long sceKernelWrite(int fd, const void *b, size_t n) { if (n && !vf[fd].c
 static long sceKernelRead(int fd, void *b, size_t n) { if (!n || !vf[fd].c) return 0; *(char *)b = vf[fd].c; return 1; }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
 static int sceKernelUnlink(const char *p) { int i = vf_find(p); if (i < 0) return -1; vf[i].used = 0; return 0; }
-static int sceKernelStat(const char *p, OrbisKernelStat *st) { int i = vf_find(p); if (i < 0) return -1; st->st_mtim.tv_sec = vf[i].t; return 0; }
+static int ps4_stat(const char *p, Ps4Stat *st) { int i = vf_find(p); if (i < 0) return -1; st->st_mtim.tv_sec = vf[i].t; return 0; }
 
 static const char *g_title_id = "";
 static struct { int fg_path, reg_mode, shave_mode; } g_cfg;

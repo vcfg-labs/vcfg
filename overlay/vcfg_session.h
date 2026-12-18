@@ -34,6 +34,7 @@
 // Raw file I/O. The PS4 build uses the kernel calls (stdio is unsafe in plugin_load and in the crash handler); the
 // host test gets POSIX.
 #ifdef __PS4__
+#include "ps4_stat.h"   // ps4_stat: the kernel's FreeBSD-9 struct stat (OrbisKernelStat has another layout)
 #define VS_O_RD 0x0
 #define VS_O_WCT 0x601                 // O_WRONLY | O_CREAT | O_TRUNC
 #define VS_O_DIR 0x20000               // O_RDONLY | O_DIRECTORY
@@ -444,8 +445,9 @@ static inline void vs_scan_one(const char *dir, const char *cur_boot, const char
     if (*n >= VS_SCAN_MAX) return;
     int64_t mt;
 #ifdef __PS4__
-    OrbisKernelStat st;
-    if (sceKernelStat(path, &st) != 0) return;
+    Ps4Stat st;   // ps4_stat.h: OrbisKernelStat's st_mtim.tv_sec is the real tv_nsec
+    if (ps4_stat(path, &st) != 0) return;
+
     mt = (int64_t)st.st_mtim.tv_sec;
 #else
     struct stat st;

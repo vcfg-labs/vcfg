@@ -24,6 +24,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
+OVERLAY = ROOT / "overlay"
 
 
 def read(name: str) -> str:
@@ -51,13 +52,18 @@ STUBS = r"""
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120
 #define STAGE(...) (printf("STAGE "), printf(__VA_ARGS__), printf("\n"))
-typedef struct { struct { long long tv_sec, tv_nsec; } st_mtim; long long st_size; } OrbisKernelStat;
+/* the real overlay/ps4_stat.h on a stub sceKernelStat that fills the FreeBSD-9 bytes the PS4 kernel writes */
+#define PS4_STAT_WRAPPERS 1
+typedef struct OrbisKernelStat OrbisKernelStat;
+static int sceKernelStat(const char *p, OrbisKernelStat *st);
+static int sceKernelFstat(int fd, OrbisKernelStat *st) { (void)fd; (void)st; return -1; }
+#include "ps4_stat.h"
 static char g_title_id[16] = "CUSA00512";
 static int g_bench_enabled = 0;
 static int g_beta_exp_off = 0;
 static int g_beta_ini_set = 0;   /* BETADEF: the config keys a config file set (post_budget 1, late_tail 2, fade_hi 4) */
-/* in-memory file system: path, bytes, mtime */
-typedef struct { char path[96]; char data[1024]; long n; long long mtime; int used; } F;
+/* in-memory file system: path, bytes, mtime (seconds, nanoseconds), 512-byte blocks */
+typedef struct { char path[96]; char data[1024]; long n; long long mtime; int used; long long nsec, blocks; } F;
 static F g_fs[32];
 static long long g_now = 1000;
 typedef struct { int f; long pos; int used; } FD;
@@ -105,10 +111,16 @@ static int sceKernelStat(const char *p, OrbisKernelStat *st)
 {
     F *f = fs_find(p);
     if (!f) return -1;
-    st->st_mtim.tv_sec = f->mtime;
-    st->st_size = f->n;
+    unsigned char *b = (unsigned char *)st;
+    long long size = f->n, blocks = f->blocks ? f->blocks : 8;
+    memset(b, 0xEE, 120);   /* garbage around the fields read */
+    memcpy(b + 40, &f->mtime, 8);   /* st_mtim.tv_sec */
+    memcpy(b + 48, &f->nsec, 8);    /* st_mtim.tv_nsec */
+    memcpy(b + 72, &size, 8);       /* st_size */
+    memcpy(b + 80, &blocks, 8);     /* st_blocks */
     return 0;
 }
+
 static void fs_put(const char *p, const char *t) { F *f = fs_make(p); f->n = (long)strlen(t); memcpy(f->data, t, (size_t)f->n); f->mtime = ++g_now; }
 static void fs_rm(const char *p) { F *f = fs_find(p); if (f) f->used = 0; }
 """
@@ -175,7 +187,8 @@ def run(scenario: str, beta: int = 1) -> list[str]:
         exe = pathlib.Path(d) / "t"
         compiler = cc()
         assert compiler is not None, "no host C compiler"
-        r = subprocess.run([compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
+        r = subprocess.run([compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(OVERLAY),
+                            str(c), "-o", str(exe)],
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30).stdout
@@ -296,6 +309,33 @@ class TestBetaHealRuns(unittest.TestCase):
         out = run('crash(); fs_put(LOG_DIR "/betaexp-CUSA00512.ini", "exp = 1\\nrun = 1\\nsteady = 1\\noff = 0\\ncrash = 1001\\n"); '
                   'fs_find(LOG_DIR "/crash-CUSA00512.txt")->mtime = 1001; boot();')
         self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
+    def test_state_of_build_before_stat_fix_seen(self) -> None:
+        # builds up to 4066ebfb read st_mtim.tv_sec from byte 48 (the real nsec) and st_size from byte 80 (the real
+        # blocks) and stored beta_crash_sig of those: the same report is not a new crash after the update
+        old_sig = (8 << 32) + 777 + 1
+        out = run('crash(); F *c = fs_find(LOG_DIR "/crash-CUSA00512.txt"); c->mtime = 5000; c->nsec = 777; c->blocks = 8; '
+                  f'fs_put(LOG_DIR "/betaexp-CUSA00512.ini", "exp = 1\\nrun = 1\\nsteady = 1\\noff = 0\\ncrash = {old_sig}\\n"); '
+                  'boot(); steady(); boot();')
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"] * 2)
+        self.assertTrue(any(f"old-sig={old_sig}" in ln for ln in out))
+
+    def test_plain_mtime_state_of_build_before_stat_fix_seen(self) -> None:
+        # a state of a build up to 6dfb10f8 holds the plain "mtime" those builds read: the real nsec
+        out = run('crash(); F *c = fs_find(LOG_DIR "/crash-CUSA00512.txt"); c->mtime = 5000; c->nsec = 777; '
+                  'fs_put(LOG_DIR "/betaexp-CUSA00512.ini", "exp = 1\\nrun = 1\\nsteady = 1\\noff = 0\\ncrash = 777\\n"); boot();')
+        self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0"])
+
+    def test_real_mtime_and_size_in_signature(self) -> None:
+        # the stat fields come from the FreeBSD-9 offsets: mtime 5000 s, size 28 bytes, not nsec or blocks
+        out = run('crash(); F *c = fs_find(LOG_DIR "/crash-CUSA00512.txt"); c->mtime = 5000; c->nsec = 777; c->blocks = 8; boot();')
+        sig = (28 << 32) + 5000 + 1
+        self.assertTrue(any("stat=0x0 mtime=5000 size=28 " in ln and f"sig={sig} " in ln for ln in out), out)
+
+    def test_new_crash_after_stat_fix_state_counts(self) -> None:
+        # the state now holds the real signature: a rewritten report (new mtime) is a new crash
+        out = run('boot(); steady(); play(10); crash(); F *c = fs_find(LOG_DIR "/crash-CUSA00512.txt"); c->nsec = 777; boot();')
+        self.assertEqual(states(out)[2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
 
     def test_crash_while_healed(self) -> None:
         out = run("boot(); boot(); boot(); crash(); boot();")

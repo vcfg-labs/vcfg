@@ -41,6 +41,7 @@ int gv_search_locked(void);
 #include "vov_glue.h"
 #include "menu_combo.h"
 #include "title_families.h"
+#include "ps4_stat.h"   // sceKernelStat / sceKernelFstat with the kernel's FreeBSD-9 struct stat (not OrbisKernelStat)
 
 #define PLUGIN_NAME "bb_probe"
 #define LOG_DIR "/data/bb_probe"
@@ -4104,7 +4105,8 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
 }
 // the crash-<TITLE>.txt signature for "crash = ": 0 = no file; else never 0, so an existing file counts even when its
 // mtime reads 0 (BUG 1, base Slim 12-18: a report put there over FTP gave mtime 0, the mtime-only check never fired).
-// size (low 20 bits) and mtime seconds (low 32 bits) both go in: a rewritten report differs in one of them.
+// size (low 20 bits) and mtime seconds (low 32 bits) both go in: a rewritten report differs in one of them. Builds up to
+// 4066ebfb built it from the wrong stat fields (ps4_stat_legacy_*): beta_exp_bad takes that signature as "seen" too.
 static long long beta_crash_sig(int present, long long sec, long long size)
 {
     if (!present) return 0;
@@ -4112,11 +4114,15 @@ static long long beta_crash_sig(int present, long long sec, long long size)
 }
 // the last start went bad: 0 = no, 1 = a new crash report, 2 = it was hung after the steady mark (stall marker),
 // 3 = the second start in a row that ended before the steady mark (hung or killed early). crash_sig = beta_crash_sig
-// of the report now, crash_sec = its mtime seconds (a state of an older build stored those).
-static int beta_exp_bad(const BetaExpState *s, long long crash_sig, long long crash_sec)
+// of the report now, crash_sec = its mtime seconds (a state of an older build stored those). old_sig / old_sec: the
+// same two as a build before the ps4_stat fix read them (ps4_stat_legacy_mtime / _size): its state names this report.
+static int beta_exp_bad(const BetaExpState *s, long long crash_sig, long long crash_sec, long long old_sig,
+                        long long old_sec)
 {
     if (s->off || !s->exp) return 0;   // already off, or the last start ran without the beta defaults
-    if (crash_sig && crash_sig != s->crash_sec && !(crash_sec && crash_sec == s->crash_sec)) return 1;
+    if (crash_sig && crash_sig != s->crash_sec && !(crash_sec && crash_sec == s->crash_sec) &&
+        !(old_sig && old_sig == s->crash_sec) && !(old_sec && old_sec == s->crash_sec))
+        return 1;
     if (!s->run) return 0;
     if (s->stall) return 2;
     return !s->steady && s->early >= 1 ? 3 : 0;
@@ -4559,9 +4565,8 @@ static int ss_prev_crash_read(void)
 {
     char p[64];
     snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
-    OrbisKernelStat st;
-    memset(&st, 0, sizeof(st));
-    if (sceKernelStat(p, &st) != 0) return 0;
+    Ps4Stat st;
+    if (ps4_stat(p, &st) != 0) return 0;
     return ss_crash_is_fresh((int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec, g_ss_prev_boot_sec,
                              g_ss_prev_boot_nsec);
 }
@@ -4766,9 +4771,10 @@ static void mem_strikes_read(void)
     snprintf(cp, sizeof(cp), LOG_DIR "/crash-%s.txt", g_title_id);
     long long counted = 0;
     g_mem_struck = mem_read_text(sp, t, sizeof(t)) ? mem_strike_parse(t, &counted) : 0u;
-    OrbisKernelStat st;
-    memset(&st, 0, sizeof(st));
-    if (sceKernelStat(cp, &st) != 0 || (long long)st.st_mtim.tv_sec == counted) return;
+    Ps4Stat st;
+    if (ps4_stat(cp, &st) != 0 || (long long)st.st_mtim.tv_sec == counted) return;
+    // a memstrike file of a build before the ps4_stat fix stored the wrong stat field: that crash is counted already
+    if (counted && (long long)ps4_stat_legacy_mtime(&st) == counted) return;
     int fd = sceKernelOpen(cp, 0, 0);
     if (fd < 0) return;
     MemCrashScan cs;
@@ -4974,15 +4980,17 @@ static void beta_exp_heal(void)
     snprintf(cp, sizeof(cp), LOG_DIR "/crash-%s.txt", g_title_id);
     if (mem_read_text(sp, t, sizeof(t))) beta_exp_parse(t, &g_bx);
     else memset(&g_bx, 0, sizeof(g_bx));
-    OrbisKernelStat st;
-    memset(&st, 0, sizeof(st));
-    int crc = sceKernelStat(cp, &st);
+    Ps4Stat st;
+    int crc = ps4_stat(cp, &st);
     long long csec = crc == 0 ? (long long)st.st_mtim.tv_sec : 0;
     long long csig = beta_crash_sig(crc == 0, csec, crc == 0 ? (long long)st.st_size : 0);
-    STAGE("beta experiments: crash report %s stat=0x%x mtime=%lld size=%lld sig=%lld seen=%lld (exp=%d run=%d off=%d)",
-          cp, (unsigned)crc, csec, crc == 0 ? (long long)st.st_size : -1LL, csig, g_bx.crash_sec, g_bx.exp, g_bx.run,
-          g_bx.off);
-    int why = beta_exp_bad(&g_bx, csig, csec);
+    long long osec = crc == 0 ? (long long)ps4_stat_legacy_mtime(&st) : 0;   // as builds up to 4066ebfb saw it
+    long long osig = beta_crash_sig(crc == 0, osec, crc == 0 ? (long long)ps4_stat_legacy_size(&st) : 0);
+    STAGE("beta experiments: crash report %s stat=0x%x mtime=%lld size=%lld sig=%lld old-sig=%lld seen=%lld (exp=%d "
+          "run=%d off=%d)",
+          cp, (unsigned)crc, csec, crc == 0 ? (long long)st.st_size : -1LL, csig, osig, g_bx.crash_sec, g_bx.exp,
+          g_bx.run, g_bx.off);
+    int why = beta_exp_bad(&g_bx, csig, csec, osig, osec);
     int early = why ? 0 : beta_exp_early_next(&g_bx);
     g_bx.crash_sec = csig;
     if (why) {
@@ -7831,8 +7839,8 @@ static size_t prof_state_line(char *h, size_t cap, const char *kind)
                                 "canvas_10bit", "gmv_flags", "depth_probe", "late60", "cam_cb", "evpack" };
     for (size_t i = 0; i < sizeof(fn) / sizeof(fn[0]); i++) {
         char pth[64]; snprintf(pth, sizeof(pth), "/data/bb_probe/%s", fn[i]);
-        OrbisKernelStat st;
-        if (sceKernelStat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
+        Ps4Stat st;
+        if (ps4_stat(pth, &st) == 0 && fo + 16u < sizeof(fl)) {
             int k = snprintf(fl + fo, sizeof(fl) - fo, "%s%s", fo ? "," : "", fn[i]); if (k > 0) fo += (size_t)k;
         }
     }
@@ -10098,10 +10106,9 @@ static int g_crash_rot_done = 0, g_crash_rot_ret = 1;
 static void crash_old_snapshot(void)
 {
     char p[64];
-    OrbisKernelStat st;
-    memset(&st, 0, sizeof(st));
+    Ps4Stat st;
     snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
-    g_crash_old_seen = sceKernelStat(p, &st) == 0;
+    g_crash_old_seen = ps4_stat(p, &st) == 0;
     if (g_crash_old_seen) { g_crash_old_sec = (int64_t)st.st_mtim.tv_sec; g_crash_old_nsec = (int64_t)st.st_mtim.tv_nsec; }
 }
 static int crash_report_is_old(int seen, int64_t old_sec, int64_t old_nsec, int64_t sec, int64_t nsec)
@@ -10115,11 +10122,10 @@ static int crash_rotate_stale(void)
     g_crash_rot_done = 1;
     g_crash_rot_ret = 1;
     char cpath[64], ppath[72];
-    OrbisKernelStat st;
-    memset(&st, 0, sizeof(st));
+    Ps4Stat st;
     snprintf(cpath, sizeof(cpath), LOG_DIR "/crash-%s.txt", g_title_id);
     snprintf(ppath, sizeof(ppath), LOG_DIR "/crash-%s.prev.txt", g_title_id);
-    if (sceKernelStat(cpath, &st) != 0) return 1;
+    if (ps4_stat(cpath, &st) != 0) return 1;
     if (!crash_report_is_old(g_crash_old_seen, g_crash_old_sec, g_crash_old_nsec, (int64_t)st.st_mtim.tv_sec,
                              (int64_t)st.st_mtim.tv_nsec)) return 1;
     if (__atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return 1;   // another thread is writing this start's report now
@@ -12759,8 +12765,8 @@ static int rem_quiesce(void)
 // 1 the command file is there, 0 it is proven absent, -1 not known (an error that is not 'no such file')
 static int rem_cmd_state(void)
 {
-    OrbisKernelStat st;
-    int r = sceKernelStat(LOG_DIR "/remote.txt", &st);
+    Ps4Stat st;
+    int r = ps4_stat(LOG_DIR "/remote.txt", &st);
     return r == 0 ? 1 : r == (int)0x80020002 ? 0 : -1;
 }
 // the recording is complete and nobody can change it: write it whole under another name, then replace the old route
@@ -13425,8 +13431,8 @@ static int padhook_try(Detour *d, uintptr_t fn, void *hk, const char *name, char
 // first bytes of these functions while they are rewritten
 static void padhook_install(void)
 {
-    OrbisKernelStat st;
-    if (sceKernelStat(LOG_DIR "/pad_hook", &st) != 0) return;   // off: this dev build behaves as without this code
+    Ps4Stat st;
+    if (ps4_stat(LOG_DIR "/pad_hook", &st) != 0) return;   // off: this dev build behaves as without this code
     uintptr_t fs = (uintptr_t)scePadReadState, fr = (uintptr_t)scePadRead;
     char hs[36], hr[36], hse[36], hre[36], ws[64], wr[64];
     padhook_hex(fs, hs, sizeof(hs)); padhook_hex(fr, hr, sizeof(hr));
@@ -13837,10 +13843,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 g_ss_prev_took = safe_marker(0) == 2;
                 {
                     char bp[64];
-                    OrbisKernelStat bst;
-                    memset(&bst, 0, sizeof(bst));
+                    Ps4Stat bst;
                     safe_path(bp, sizeof(bp), "boot");
-                    if (sceKernelStat(bp, &bst) == 0) {
+                    if (ps4_stat(bp, &bst) == 0) {
+
                         g_ss_prev_boot_sec = (int64_t)bst.st_mtim.tv_sec;
                         g_ss_prev_boot_nsec = (int64_t)bst.st_mtim.tv_nsec;
                     }

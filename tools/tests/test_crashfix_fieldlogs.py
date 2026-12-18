@@ -31,9 +31,9 @@ class TestCrashfixFieldlogs(unittest.TestCase):
         h = h[:h.index("\n}\n")]
         self.assertNotIn("sceKernelUnlink", h)
         self.assertLess(h.index("sceKernelOpen(src"), h.index("sceKernelRename(src, dst)"))
-        # the rotation site and ss_prev_crash_read (PR #1: sceKernelStat only, never deletes)
+        # the rotation site and ss_prev_crash_read (PR #1: ps4_stat only, never deletes)
         # upgrade rotation, plugin_load mtime snapshot, frame-120 rotation, ss_prev_crash_read: all stat or rename, never unlink
-        # + beta21 mem_strikes_read and beta_exp_heal (sceKernelStat mtime only)
+        # + beta21 mem_strikes_read and beta_exp_heal (ps4_stat mtime only)
         self.assertEqual(main.count('LOG_DIR "/crash-%s.txt", g_title_id'), 6)
         bx = main[main.index("static void beta_exp_heal(void)"):]
         self.assertNotIn("sceKernelUnlink", bx[:bx.index("\n}\n")])
