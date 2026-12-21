@@ -6632,14 +6632,15 @@ static void classic_memo_path(char *out, size_t cap)
 // with it, and the frame-120 ladder uses this launch's answer (g_memo_boots) as the forecast for the next launch: the
 // player is told "classic next launch" only when the next launch with the same console state would honour the memo
 // (beta14: the memo was ignored whenever netpool was armed, and 'classic next launch' was shown 14 times for nothing).
+// An armed pool does not hide the memo any more: plugin_load skips the pool of a title with a memo (gbm_pool_yields).
 static int g_memo_boots = 0;
 // ENGSEL (fgpath.h): the launcher's FG path asked (fg_path in config-<CUSA>.ini), the one this start uses, why not
 static int g_fgp_want = 0, g_fgp = 0;
 static int g_fgp_base = 0;   // CLASSIC came from fgp_base_classic (built-in list, base PS4), not from the launcher
 static const char *g_fgp_why = 0;
-static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title, int np_armed)
+static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title)
 {
-    return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title && !np_armed;
+    return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title;
 }
 
 static int classic_memo_read(char *out, size_t cap)
@@ -15583,14 +15584,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_late60_fallback = late60_fallback_write;
         // BETAFIX4 A (busy_memo.h): only under AUTO - NEW does not read the memos, CLASSIC installs no pool anyway
         int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&
-                       gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());
-        if (np_yield) STAGE("netpool: skipped for %s: classic-%s.auto + netpool-%s.nopool (a late start was refused for memory) "
-                            "-> classic 2.36", g_title_id, g_title_id, g_title_id);
+                       gbm_pool_yields(classic_memo_read(0, 0), cv_classic_title());
+        if (np_yield) STAGE("netpool: skipped for %s: classic-%s.auto (the canvas could not run here) -> classic 2.36",
+                            g_title_id, g_title_id);
         if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp_np)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());
 #endif
         g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp_np);
         int cls_title = cv_classic_title();
-        int np_armed = 0;
 #ifdef VCFG_NETPOOL
         if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp_np) &&
             np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {
@@ -15600,20 +15600,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             STAGE("auto_canvas: %s (cv_classic_title) -> pool present & no .nopool, starting on canvas with forced netpool",
                   g_title_id);
         }
-        np_armed = g_np.on;
 #endif
-        g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);
+        g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title);
         g_memo_boots = fgp_memo_boots(g_memo_boots, fp);   // ENGSEL: NEW / CLASSIC read no memo (AUTO: unchanged)
         int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;
-        int sess_cv = (g_cfg.fg_ver == 1 || g_cfg.target_hz >= 100 || g_cfg.fg_mult >= 3);
-        if (sess_cv && fp == FGP_AUTO && !g_fgp_base && g_is_neo <= 0 && !cv_denied &&
-            m == 8 && !g_bench_enabled && (!cls_title || np_canvas)) {
-            if (has_memo)
-                STAGE("auto_canvas: session override (fg_ver=%d hz=%d mult=%d): classic-%s.auto kept on disk, canvas tried this session",
-                      g_cfg.fg_ver, g_cfg.target_hz, g_cfg.fg_mult, g_title_id);
-            has_memo = 0;
-            g_canvas_mode = 1;
-        }
         if (has_memo) g_canvas_mode = 0;
         if (cv_denied) g_canvas_mode = 0;   // crashfix stopgap: classic 2.36, the pool is not requested (np_start)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {

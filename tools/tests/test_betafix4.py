@@ -4,10 +4,10 @@
 busy_memo.h gbm_late_decide / gbm_pool_yields and main.c classic_memo_boots, compiled on the host:
 1. decide: late60 + LOWMEM -> write; not on a PS4 Pro, not in bench, not without auto_canvas, not for a format
    refusal, not for a frame-120 refusal (that path writes its own memo as before).
-2. the next start (console 2026-11-27 CUSA05952: the launcher kit's netpool flag '*' arms the pool for every title,
-   and an armed pool makes plugin_load ignore classic-<title>.auto): memo + .nopool on a title off the classic list ->
-   the pool yields -> classic_memo_boots(np_armed = 0) = 1 -> classic. Without the .nopool, or on a classic-list
-   title (np_install honours .nopool there already), nothing changes.
+2. the next start (console 2026-11-27 CUSA05952: the launcher kit's netpool flag '*' arms the pool for every title):
+   a memo on a title off the classic list -> the pool yields -> the memo boots classic, with or without the .nopool
+   (owner 2026-12-22: every title is AUTO, memo always honoured; before, the .nopool was needed and an armed pool hid
+   the memo). On a classic-list title (np_install honours .nopool there already) nothing changes.
 3. main.c wiring: the late branch of ladder_memo_classic_step4 writes classic-.auto, the .nopool only with the pool
    on, one notice (VN_LADDER_CLASSIC, a once-kind), then refuses as before (one shot: g_late60_done); plugin_load
    asks gbm_pool_yields before np_install, only on a base PS4 with auto_canvas outside bench.
@@ -40,14 +40,11 @@ int main(void)
     ASSERT(!gbm_late_decide(0, 0, 1, 0, 1));      /* frame 120: its own path */
     printf("1 late LOWMEM -> fallback; not Pro / bench / auto off / format refusal / frame-120\n");
     /* 2. the next start: neo 0, auto 1, m 8, bench 0 */
-    int cls = 0, memo = 1, nopool = 1, np_flag = 1;
-    int yields = gbm_pool_yields(memo, nopool, cls);
-    int np_armed = np_flag && !yields;
-    ASSERT(yields && classic_memo_boots(0, 1, 8, 0, cls, np_armed));
-    ASSERT(!classic_memo_boots(0, 1, 8, 0, cls, 1));                       /* before: the armed pool hid the memo */
-    ASSERT(!gbm_pool_yields(1, 0, 0) && !gbm_pool_yields(0, 1, 0) && !gbm_pool_yields(1, 1, 1));
-    ASSERT(!classic_memo_boots(1, 1, 8, 0, 0, 0));                         /* never on a Pro */
-    printf("2 next start: memo + .nopool -> pool yields -> classic 2.36; else unchanged; never on Pro\n");
+    /* owner 2026-12-22 (memo always honoured): no .nopool and no np_armed argument any more */
+    ASSERT(gbm_pool_yields(1, 0) && classic_memo_boots(0, 1, 8, 0, 0));
+    ASSERT(!gbm_pool_yields(0, 0) && !gbm_pool_yields(1, 1) && !classic_memo_boots(0, 1, 8, 0, 1));
+    ASSERT(!classic_memo_boots(1, 1, 8, 0, 0));                            /* a Pro start: fgp_pro_start reads the memo */
+    printf("2 next start: memo -> pool yields -> classic 2.36; a classic-list title unchanged\n");
     return 0;
 }
 """
@@ -95,7 +92,7 @@ def static_checks() -> None:
     assert "if (g_np.on) { np_strike_write(GBM_LATE_WHY); nopool = 1; }" in w, ".nopool only with the pool on"
     assert "g_late60_fallback = late60_fallback_write;" in m
     pl = m[m.index("plugin_load(s32 argc"):]
-    i_y, i_inst = pl.index("gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title())"), pl.index("np_install(")
+    i_y, i_inst = pl.index("gbm_pool_yields(classic_memo_read(0, 0), cv_classic_title())"), pl.index("np_install(")
     # PROPATH: the helpers see fp_np (= fp, CLASSIC only for a Pro start that runs classic) - was fp
     assert i_y < i_inst and "!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp_np)) np_canvas = np_install(" in pl   # merged with ENGSEL's gate
     assert "int fp_np = fp;" in pl and "if (pp != FGP_PRO_CANVAS) { fp_np = FGP_CLASSIC;" in pl and pl.count("fp_np = FGP_CLASSIC") == 1

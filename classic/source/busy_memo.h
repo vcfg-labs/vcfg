@@ -45,20 +45,19 @@ static inline int gbm_late_decide(int neo, int bench, int auto_canvas, int late6
 {
     return late60 && lowmem && neo <= 0 && !bench && auto_canvas;
 }
-// plugin_load: the pool flag (the launcher kit lists '*') arms the pool for every title, and an armed pool makes
-// plugin_load ignore classic-<title>.auto (classic_memo_boots). A title off the classic list with both a memo and a
-// .nopool (only the late LOWMEM fallback writes both for such a title) skips the pool, so the memo boots classic.
-static inline int gbm_pool_yields(int memo, int nopool, int cls_title)
+// plugin_load: the pool flag (the launcher kit lists '*') arms the pool for every title. A title off the classic list with
+// a classic-<title>.auto skips the pool, so the memo boots classic (owner 2026-12-22: under FG PATH AUTO the memo is
+// always honoured). Until then a .nopool was needed too: a frame-120 refusal under the kit's flag writes only the memo,
+// the pool was armed again and the canvas refused on every start. A listed title has the .nopool rule of np_install.
+static inline int gbm_pool_yields(int memo, int cls_title)
 {
-    return memo && nopool && !cls_title;
+    return memo && !cls_title;
 }
 
 // GOVBUSY6: the busy memo writes netpool-<title>.nopool whenever the pool is on in this session (np_on = g_np.on),
-// as BETAFIX4's late60 writer does. Without it a pool armed by the kit's flag for an unlisted title (np_install:
-// g_np.on = 1, g_np.forced = 0, no auto step 2) arms again at the next start, classic_memo_boots ignores the .auto and
-// the canvas starts again (console 2026-11-29 CUSA16799 auto-20261129-194953 -> -200403). With both files the next
-// start yields the pool (gbm_pool_yields) and boots classic from the .auto; a listed title boots classic because the
-// .nopool stops its forced pool. test_engsel feeds these files into the start model
+// as BETAFIX4's late60 writer does. A listed title boots classic because the .nopool stops its forced pool; an unlisted
+// one boots classic from the .auto alone (gbm_pool_yields; before 2026-12-22 it needed the .nopool too, console
+// 2026-11-29 CUSA16799 auto-20261129-194953 -> -200403). test_engsel feeds these files into the start model
 static inline int gbm_busy_nopool(int np_on) { return np_on != 0; }
 
 // a netpool-<title>.nopool written by this rule (and only that one) expires with a new plugin version, as

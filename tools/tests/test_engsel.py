@@ -7,8 +7,9 @@ A. The start decision of plugin_load as a model over every input (mode 8 or not,
    main.c of 2983c40, plugin_load lines "int np_canvas = 0;" .. "g_ladder_classic_boot = 1"). AUTO must give the same
    outputs (canvas, classic boot, memo boots / read, np_install called, forced pool armed, netpool on) on every input.
    The decision table of the report is printed from the same run.
-   BETAFIX4 A changed AUTO on purpose (ad02e06 plugin_load np_yield, busy_memo.h gbm_pool_yields, compiled here): a title
-   off the classic list with classic-<title>.auto AND .nopool skips the pool, so the memo boots classic. AUTO == 2983c40
+   BETAFIX4 A changed AUTO on purpose (ad02e06 plugin_load np_yield, busy_memo.h gbm_pool_yields, compiled here), and the
+   owner's decision of 2026-12-22 ("every title is AUTO, memo always honoured") widened it: a title off the classic list
+   with classic-<title>.auto skips the pool, with or without a .nopool, so the memo boots classic. AUTO == 2983c40
    everywhere except there; there the decision equals 2983c40's for the same start without the pool flag, with no
    np_install call (classic boots when the flag listed the title). NEW ignores the yield, CLASSIC is unaffected.
    PROPATH (2026-11-29): on a PS4 Pro the FG PATH is honoured; fgp_pro_start picks the start (AUTO: canvas try, classic
@@ -20,6 +21,8 @@ B. Static: plugin_load uses the helpers exactly in that order and form (so the m
    parsed, copied at start and kept by the in-game menu save.
 C. Launcher: fg_path round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini -> the plugin's own key parser; R2 on 06 BETA
    cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files; the advisor names a CLASSIC choice.
+D. The real decision block of plugin_load, compiled unchanged, plays starts of one title on files held in memory: under
+   AUTO a memo boots classic for every fg_ver / target_hz / fg_mult, with and without the pool flag, base PS4 and Pro.
 """
 import json
 import pathlib
@@ -126,14 +129,14 @@ static Out decide_head(const In *x, int want)
         if (pp != FGP_PRO_CANVAS) fp_np = FGP_CLASSIC;
     }
     int np_yield = g_yield_on && fp == FGP_AUTO && m == 8 && !x->bench && x->neo <= 0 && x->autoc &&
-                   gbm_pool_yields(x->memo, x->nopool, x->cls);
+                   gbm_pool_yields(x->memo, x->cls);
     g_last_yield = np_yield;
     if (!np_yield && fgp_np_install_ok(m, x->bench, fp_np)) { o.np_install = 1; np_canvas = np_install_model(x, x->neo > 0 ? 0 : x->cls, &o.np_on); }
     o.canvas = fgp_canvas_mode(m, x->bench, x->cls, np_canvas, fp_np);
     if (fgp_force_pool(x->neo, m, x->bench, np_canvas, x->autoc, x->cls, 1, 0, fp_np) && x->pool && (fp == FGP_NEW || !x->nopool)) {
         o.forced_arm = 1; o.np_on = 1; np_canvas = 1; o.canvas = 1;
     }
-    int base_boots = x->neo <= 0 && x->autoc && m == 8 && !x->bench && !x->cls && !o.np_on;
+    int base_boots = x->neo <= 0 && x->autoc && m == 8 && !x->bench && !x->cls;
     o.memo_boots = fgp_memo_boots(base_boots, fp);
     o.has_memo = o.memo_boots ? x->memo : 0;
     if (o.has_memo) o.canvas = 0;
@@ -220,6 +223,12 @@ int main(void)
         Out r = decide_base(&x), h = decide_head(&x, FGP_AUTO);
         int y = g_last_yield;
         h.fp = 0;
+        /* memo_boots is also the forecast "the next start honours a memo": with an armed pool 2983c40 said 0, now it is 1
+           (owner 2026-12-22: memo always honoured). No memo is on the disk in that case, the start itself is unchanged */
+        if (!y && r.np_on && !x.cls && x.autoc) {
+            if (r.memo_boots || !h.memo_boots || x.memo) { printf("FAIL forecast at input %d\n", b); bad = 1; }
+            r.memo_boots = 1;
+        }
         if (!y) {
             if (memcmp(&r, &h, sizeof(r))) { printf("FAIL AUTO differs at input %d\n", b); bad = 1; }
         } else {   /* BETAFIX4 A: the start decides as 2983c40 without the pool flag, np_install not called */
@@ -227,7 +236,8 @@ int main(void)
             In nl = x; nl.listed = 0;
             Out e = decide_base(&nl); e.np_install = 0;
             if (memcmp(&e, &h, sizeof(e))) { printf("FAIL yield case at input %d\n", b); bad = 1; }
-            if (!x.memo || !x.nopool || x.cls || x.neo || x.bench || !x.m8 || !x.autoc) { printf("FAIL yield outside its case %d\n", b); bad = 1; }
+            /* owner 2026-12-22, memo always honoured: was !x.memo || !x.nopool || ... */
+            if (!x.memo || x.cls || x.neo || x.bench || !x.m8 || !x.autoc) { printf("FAIL yield outside its case %d\n", b); bad = 1; }
             if (h.canvas || !h.has_memo || !h.classic_boot || h.np_on) { printf("FAIL yield does not boot classic at %d\n", b); bad = 1; }
             if (x.listed) { n_yield_diff++; if (!r.canvas || r.has_memo) { printf("FAIL 2983c40 expected canvas at %d\n", b); bad = 1; } }
             else if (memcmp(&r, &h, sizeof(r)) && (r.np_install != 1 || h.np_install != 0)) { printf("FAIL unlisted yield at %d\n", b); bad = 1; }
@@ -258,12 +268,12 @@ int main(void)
     /* the report table: plain base PS4 start (mode 8, auto_canvas on) unless the row says otherwise */
     const char *rows[] = { "nothing on disk, canvas title", "classic-<t>.auto present", ".nopool present (listed, pool)",
                            "listed classic title, no pool", "listed classic title, pool", "PS4 Pro", "bench",
-                           "memo + .nopool, pool flag lists it", "memo + .nopool, not listed",
+                           "memo + .nopool, pool flag lists it", "memo alone, pool flag lists it",
                            "Pro, nothing on disk", "Pro, classic-<t>.auto (canvas failed)", "Pro, canvas strike pro_try-",
                            "Pro, classic strike pro_cls-", "Pro, both strikes", "Pro, flag 'classic' (dev trial)" };
     In ins[15] = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0 }, { 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0 },
                    { 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0 }, { 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0 }, { 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0 },
-                   { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0 }, { 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0 }, { 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0 },
+                   { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0 }, { 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0 }, { 1, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0 },
                    { 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0 }, { 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0 }, { 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0 },
                    { 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1 }, { 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1 }, { 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0 } };
     for (int i = 0; i < 15; i++) {
@@ -273,7 +283,7 @@ int main(void)
                path_of(&nw, ins[i].m8, ins[i].bench), nw.pro_off ? " FG off" : "", nw.fp != 1 ? " (AUTO)" : nw.np_on ? "+pool" : "",
                path_of(&cl, ins[i].m8, ins[i].bench), cl.pro_off ? " FG off" : "", cl.fp != 2 ? " (AUTO)" : "");
     }
-    if (n_yield != 4 || n_yield_diff != 2) { printf("FAIL yield case count %d / %d\n", n_yield, n_yield_diff); bad = 1; }
+    if (n_yield != 8 || n_yield_diff != 4) {   /* was 4 / 2 with the .nopool condition (owner 2026-12-22) */ printf("FAIL yield case count %d / %d\n", n_yield, n_yield_diff); bad = 1; }
     if (n_pro != 2048 / 8 * 2) { printf("FAIL Pro input count %d\n", n_pro); bad = 1; }
     printf("A: %d base inputs, AUTO == 2983c40 except the BETAFIX4 yield (%d inputs, %d of them change the path: listed -> classic); "
            "NEW/CLASSIC honoured on %d / %d plain starts, independent of the yield; base independent of the Pro strikes; "
@@ -386,12 +396,12 @@ pl = pl[:pl.index("g_late60_done = 0;")]
 order = ["int pp = g_pro_try ? FGP_PRO_CLASSIC : fgp_pro_start(fp, pro_cv_struck, pro_cls_struck, memo_now, &pw);",
          "if (pp != FGP_PRO_CANVAS) { fp_np = FGP_CLASSIC; g_pro_strike_kind = \"pro_cls\"; }",
          "int np_yield = fp == FGP_AUTO && m == 8 && !g_bench_enabled && g_is_neo <= 0 && g_auto_canvas &&\n"
-         "                       gbm_pool_yields(classic_memo_read(0, 0), np_strike_read(), cv_classic_title());",
+         "                       gbm_pool_yields(classic_memo_read(0, 0), cv_classic_title());",
          "        if (!np_yield && fgp_np_install_ok(m, g_bench_enabled, fp_np)) np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());\n",
          "g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp_np);",
          "if (fgp_force_pool(g_is_neo, m, g_bench_enabled, np_canvas, g_auto_canvas, cls_title, 1, 0, fp_np) &&\n"
          "            np_pool_present() && (fp == FGP_NEW || !np_strike_read())) {",
-         "g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);",
+         "g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title);",
          "g_memo_boots = fgp_memo_boots(g_memo_boots, fp);",
          "int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;",
          "if (has_memo) g_canvas_mode = 0;",
@@ -402,8 +412,9 @@ for o in order:
     i = pl.find(o)
     check(i > pos, f"B: plugin_load step in order: {o[:60]}")
     pos = max(pos, i)
-check("static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title, int np_armed)\n{\n"
-      "    return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title && !np_armed;" in MAIN_C, "B: classic_memo_boots as in the model")
+check("static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cls_title)\n{\n"
+      "    return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title;" in MAIN_C, "B: classic_memo_boots as in the model")
+check("fg_ver" not in pl and "target_hz" not in pl and "fg_mult" not in pl, "B: no picture / output setting in the engine choice")
 io = MAIN_C[MAIN_C.index("int d = gbm_decide(n, s_busy_memo"):]
 io = io[:io.index("#if defined(CV_C236)")]
 check("if (d == GBM_WRITE && g_fgp == FGP_NEW)" in io and io.index("g_fgp == FGP_NEW") < io.index("busy_memo_write()"),
@@ -467,6 +478,228 @@ check("if (b & PAD_R2) return ACT_FG_PATH_CYCLE;" in func(LAPP, "int app_input(A
 check("else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);" in LMAIN, "C: dispatched")
 check("fg_path_next(a->fg_path)" in func(LMAIN, "static void do_fg_path_cycle(App *a)"), "C: cycles")
 check('strstr(line, "[fg_path CLASSIC honoured]")' in LMAIN and '"[fg_path %s %s%s] "' in MAIN_C, "C: advisor reads the plugin's tag")
+
+# ---------------------------------------------------------------------------------------------------------------- D
+# The engine decision block of plugin_load, compiled unchanged (from the fg_path line to the end of the ladder flags) with the
+# real memo / pool helpers, on files held in memory: a start is played with a given ini, the next one sees its files.
+# The scanout_share step in front of it is switched off here (test_ss_preseed_path.py runs it).
+HOOKS_H = (SRC / "debug_hooks.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+NETPOOL_H = (SRC / "netpool.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+_pl = MAIN_C[MAIN_C.index("plugin_load(s32 argc"):]
+BLOCK = _pl[_pl.index("        const char *fgp_why = 0, *fgp_pin_why = 0;"):_pl.index("        g_late60_done = 0;\n")]
+# one process plays many starts: the once-per-launch statics of np_install become file statics the harness clears
+NP_INSTALL = (func(NETPOOL_H, "static int np_install(int classic_title)") + "\n}\n").replace(
+    "    static int done = 0, forced = 0;\n", "")
+D_PRELUDE = r'''
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "../../../overlay/title_families.h"
+#include "fgpath.h"
+#include "busy_memo.h"
+#include "opt_status.h"
+#define LOG_DIR "/data/bb_probe"
+#define SS_FILE LOG_DIR "/scanout_share"
+#define NP_FLAG LOG_DIR "/netpool"
+#define VCFG_NETPOOL 1
+#define VCFG_TITLE_FAMILIES 1
+#define INJECT_AFTER_FLIPS 120
+static char boot_log[16384];
+static void STAGE(const char *f, ...)
+{
+    size_t n = strlen(boot_log);
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(boot_log + n, sizeof(boot_log) - n - 1, f, ap);
+    va_end(ap);
+    strcat(boot_log, "\n");
+}
+/* the disk */
+static struct { char path[96], body[512]; int len, used; } vf[16];
+static int vf_find(const char *p) { for (int i = 0; i < 16; i++) if (vf[i].used && !strcmp(vf[i].path, p)) return i; return -1; }
+static int sceKernelOpen(const char *p, int fl, int mode)
+{
+    (void)mode;
+    int i = vf_find(p);
+    if (!fl) return i;
+    for (int k = 0; i < 0 && k < 16; k++) if (!vf[k].used) i = k;
+    vf[i].used = 1; vf[i].len = 0; vf[i].body[0] = 0; snprintf(vf[i].path, sizeof(vf[i].path), "%s", p);
+    return i;
+}
+static long sceKernelWrite(int fd, const void *b, size_t n)
+{
+    if (n > sizeof(vf[fd].body) - 1u - (size_t)vf[fd].len) n = sizeof(vf[fd].body) - 1u - (size_t)vf[fd].len;
+    memcpy(vf[fd].body + vf[fd].len, b, n); vf[fd].len += (int)n; vf[fd].body[vf[fd].len] = 0;
+    return (long)n;
+}
+static long sceKernelRead(int fd, void *b, size_t n) { if (n > (size_t)vf[fd].len) n = (size_t)vf[fd].len; memcpy(b, vf[fd].body, n); return (long)n; }
+static int sceKernelClose(int fd) { (void)fd; return 0; }
+static char g_title_id[16];
+static void put(const char *fmt, const char *body)
+{
+    char p[96]; snprintf(p, sizeof(p), fmt, g_title_id);
+    sceKernelWrite(sceKernelOpen(p, 1, 0), body, strlen(body));
+}
+static const char *get(const char *fmt) { char p[96]; snprintf(p, sizeof(p), fmt, g_title_id); int i = vf_find(p); return i < 0 ? NULL : vf[i].body; }
+#define MEMO LOG_DIR "/classic-%s.auto"
+#define NOPOOL LOG_DIR "/netpool-%s.nopool"
+
+static struct { int fg_path, manual_mode, shave_mode, reg_mode, present_copy, preset, fg_ver, target_hz, fg_mult, fps_lock; } g_cfg;
+static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_vq_on, g_canvas_mode, g_auto_canvas = 1, g_auto_route, g_cls_auto;
+static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_load_measured;
+static size_t g_ss_load_free_2m;
+static int g_pro_try, g_pro_try_active, g_pro_try_strike_armed, g_pro_cv_try, g_pro_auto, g_pro_cv_struck, g_pro_cls, g_pro_cls_off;
+static const char *g_pro_cls_why, *g_pro_strike_kind;
+static struct { int x; } g_pro_wd;
+static uint64_t g_pro_wd_last_mid_va; static int g_pro_wd_last_slot, g_pro_wd_last_seq, g_pro_wd_last_bytes, g_pro_wd_pend_seq;
+static int g_ladder_canvas_boot, g_ladder_classic_boot, g_ladder_memo_boot, g_ladder_cv_denied, g_ladder_wrote_memo;
+static char g_ladder_memo_line[192], g_cv_fail_tag[64];
+static size_t g_cv_fail_need, g_cv_fail_free, g_cv_fail_short;
+static uint32_t g_cv_short_10th_mb, g_bw, g_bh;
+static int g_fgp_base __attribute__((unused));
+static int (*g_late60_fallback)(uint32_t);
+static int late60_fallback_write(uint32_t f) { (void)f; return 0; }
+enum { SS_NONE = 0, SS_TAKE, SS_DROP, SS_DROP_CLASSIC };
+static int ss_flag_read(void) { return 0; }
+static int ss_load_measured(int32_t rc) { return rc == 0; }
+static size_t sceKernelGetDirectMemorySize(void) { return 0x128000000ull; }
+static int32_t dm_avail_query(long s, long e, size_t a, long *p, size_t *z) { (void)s; (void)e; (void)a; (void)p; *z = 0; return 0; }
+static int ss_seed_step(int a, int b, int c, int d, int e, int f, int g) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return 0; }
+static int ss_boot_step(int en, int memo, int fail) { (void)en; (void)memo; (void)fail; return SS_NONE; }
+static int ss_seed_title(void) { return 0; }
+static int ss_memo_read(void) { return 0; }
+static int ss_seed_stamp_read(void) { return 0; }
+static int ss_seed_stamp_write(void) { return 0; }
+static void ss_memo_write(const char *t) { (void)t; }
+static int ss_prev_crash_read(void) { return 0; }
+static int ss_miss_read(void) { return 0; }
+static int ss_boot_demote(int c, int m) { (void)c; (void)m; return 0; }
+static void ss_memo_drop(void) {}
+static void ss_miss_write(void) {}
+static void ss_miss_drop(void) {}
+static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }
+static int pro_try_strike_write(const char *w) { put(LOG_DIR "/pro_cls-%s.strike", w); return 1; }
+enum { NP_OFF = 0, NP_READY = 3 };
+static struct { int on, forced, st; size_t size; char title[16]; } g_np;
+static int done, forced, pool_present, g_ph_on, g_ph_stage_d;
+static void np_reset_state(void) { memset(&g_np, 0, sizeof(g_np)); }
+static int ph_ps4_read_text(const char *p, char *b, int n) { int i = vf_find(p); if (i < 0) return -1; snprintf(b, (size_t)n, "%s", vf[i].body); return vf[i].len; }
+static int np_flag_on(const char *b, const char *t, int (*same)(const char *, const char *)) { (void)t; (void)same; return strchr(b, '*') != NULL; }
+static int np_pool_present(void) { return pool_present; }
+'''
+D_REAL = "\n}\n".join(func(HOOKS_H, f"static inline int __attribute__((unused)) {n}(void)")
+                      for n in ("cv_classic_title", "cv_pro_classic_pin_title", "cv_denied_title")) + "\n}\n"
+if "cv_base_classic_title" in BLOCK:   # the sources before the list was removed: the same starts can be played on them
+    D_REAL += func(HOOKS_H, "static inline int __attribute__((unused)) cv_base_classic_title(void)") + "\n}\n"
+D_REAL += "".join(func(NETPOOL_H, s) + "\n}\n" for s in ("static int np_same_title(const char *a, const char *b)",
+                                                        "static int np_strike_read(void)")).replace(
+    "static int np_strike_read(void)", "static void np_strike_path(char *p, size_t n) { snprintf(p, n, NOPOOL, g_title_id); }\n"
+    "static int np_strike_read(void)")
+D_REAL += func(NETPOOL_H, "static void np_strike_write(const char *why)") + "\n}\n" + NP_INSTALL
+D_REAL += func(MAIN_C, "static void np_auto_arm(int forced)") + "\n}\n"
+D_REAL += MAIN_C[MAIN_C.index("static int g_memo_boots = 0;"):MAIN_C.index("// Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo")]
+D_REAL = "static void classic_memo_path(char *out, size_t cap) { snprintf(out, cap, MEMO, g_title_id); }\n" + D_REAL
+D_BOOT = r'''
+/* one start of the title: the ini and the disk decide */
+static void boot(void)
+{
+    const int m = 8, m_cfg = 8;
+    int pro_cv_struck = get(LOG_DIR "/pro_try-%s.strike") != NULL, pro_cls_struck = get(LOG_DIR "/pro_cls-%s.strike") != NULL;
+    boot_log[0] = 0; done = forced = 0; np_reset_state();
+    g_canvas_mode = g_safe = g_ladder_canvas_boot = g_ladder_classic_boot = g_ladder_memo_boot = g_ladder_wrote_memo = 0;
+    g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
+    g_pro_cls_why = 0; g_pro_strike_kind = "pro_try";
+@BLOCK@
+    if (g_canvas_mode) g_safe = 1;
+}
+static void fresh(const char *title, int neo, int pool_flag)
+{
+    memset(vf, 0, sizeof(vf));
+    snprintf(g_title_id, sizeof(g_title_id), "%s", title);
+    g_is_neo = neo; pool_present = pool_flag;
+    if (pool_flag) put(NP_FLAG "%.0s", "*\n");
+}
+static void ini(int fg_path, int fg_ver, int hz, int mult)
+{
+    memset(&g_cfg, 0, sizeof(g_cfg));
+    g_cfg.fg_path = fg_path; g_cfg.fg_ver = fg_ver; g_cfg.target_hz = hz; g_cfg.fg_mult = mult; g_cfg.fps_lock = 30;
+}
+static int fails;
+#define CHECK(c) do { if (!(c) && ++fails <= 12) { printf("D FAIL line %d: %s | title %s neo %d fg_path %d fg_ver %d hz %d x%d pool flag %d " \
+        "memo %d nopool %d -> %s\n", __LINE__, #c, g_title_id, g_is_neo, g_cfg.fg_path, g_cfg.fg_ver, g_cfg.target_hz, g_cfg.fg_mult, \
+        pool_present, get(MEMO) != NULL, get(NOPOOL) != NULL, g_canvas_mode ? "canvas" : "classic"); } } while (0)
+#define MEMO_LINE "CANVAS FORMAT need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88000000 1920x1080 neo=0\n"
+/* every picture / output setting of the ini */
+#define EACH_INI(p) for (int v = 0; v < 3; v++) for (int h = 0; h < 3; h++) for (int x = 2; x <= 4; x++) \
+        if (ini((p), v, h == 0 ? 60 : h == 1 ? 100 : 120, x), 1)
+'''
+D_MAIN1 = r'''
+/* AUTO-1: the memo is honoured by AUTO whatever the picture / output settings, with and without the pool flag; NEW ignores it */
+static void memo_rule(void)
+{
+    for (int neo = 0; neo <= 1; neo++) for (int pf = 0; pf <= 1; pf++) for (int np = 0; np <= 1; np++) {
+        EACH_INI(FGP_AUTO) {
+            fresh("CUSA09171", neo, pf);
+            boot();   /* nothing on disk: the new mode, on the pool when the flag lists the title */
+            CHECK(g_canvas_mode && g_ladder_canvas_boot && g_np.on == pf && (neo || g_memo_boots));
+            put(MEMO, MEMO_LINE);
+            if (np) put(NOPOOL, "CANVAS GPU BUSY");
+            boot();
+            CHECK(!g_canvas_mode && g_ladder_classic_boot && !g_np.on && g_fgp == FGP_AUTO && get(MEMO));
+            CHECK(neo || (g_ladder_memo_boot && strstr(boot_log, "has " LOG_DIR "/classic-CUSA09171.auto (CANVAS FORMAT")));
+        }
+        EACH_INI(FGP_NEW) {   /* the explicit NEW: the canvas, memo not read, kept for AUTO; as in the base */
+            fresh("CUSA09171", neo, pf);
+            put(MEMO, MEMO_LINE);
+            if (np) put(NOPOOL, "x");
+            boot();
+            CHECK(g_canvas_mode && !g_memo_boots && !g_ladder_memo_boot && g_np.on == pf && get(MEMO));
+        }
+        EACH_INI(FGP_CLASSIC) {
+            fresh("CUSA09171", neo, pf);
+            boot();
+            CHECK(!g_canvas_mode && !g_memo_boots && !g_np.on && g_ladder_classic_boot);
+        }
+    }
+    /* a cv_classic_title title: the pool and its .nopool decide, never the memo (as before) */
+    for (int memo = 0; memo <= 1; memo++) EACH_INI(FGP_AUTO) {
+        fresh("CUSA13323", 0, 1);
+        if (memo) put(MEMO, MEMO_LINE);
+        boot();
+        CHECK(g_canvas_mode && g_np.on && g_np.forced);
+        put(NOPOOL, "CANVAS LOWMEM");
+        boot();
+        CHECK(!g_canvas_mode && !g_np.on);
+    }
+    /* the crash guard list stays: classic without a memo */
+    for (int neo = 0; neo <= 1; neo++) EACH_INI(FGP_AUTO) { fresh("CUSA06534", neo, 1); boot(); CHECK(!g_canvas_mode); }
+}
+/* classic runs, the ini asks for L3 x4 at 120 Hz: the menu rows and the "options effective" line name what really runs */
+static void classic_status(void)
+{
+    OptState s; char b[384 - 19 - 2];   /* what opt_log_line leaves of one log slot, before the cause */
+    memset(&s, 0, sizeof(s));
+    s.framegen = 1; s.fg_ver = 1; s.target_hz = s.out_hz = 120; s.fg_mult = 4; s.eff_mult = 2; s.nmid = 3; s.started = 1; s.fg_path = 1;
+    s.mode8 = 1; s.detected_60fps = 1; s.fps_lock = 30; s.hud_protect = 1; s.game_vectors = 1; s.active_ver = 2;   /* canvas_mode 0 */
+    opt_format(b, sizeof(b), &s);
+    printf("D status: %s\n", b);
+    if (!strstr(b, "fg_ver=l3(limited: classic path: 2.37)") || !strstr(b, "fg_mult=x4(limited: classic -> x2 max)") ||
+        !strstr(b, "target_hz=120(active: 120 hz rgb 24b)") || !strstr(b, "framegen=on(active: 60 -> 120 fps)")) { fails++; printf("D FAIL status\n"); }
+}
+'''
+D_MAIN = r'''
+int main(void)
+{
+    memo_rule();
+    classic_status();
+    printf(fails ? "D: FAILED (%d)\n" : "D: OK\n", fails);
+    return fails != 0;
+}
+'''
+outD = run_c("engsel_d", D_PRELUDE + D_REAL + D_BOOT.replace("@BLOCK@", BLOCK) + D_MAIN1 + D_MAIN)
+print("\n".join(outD.strip().splitlines()[-12:]))
+check("D: OK" in outD, "D: starts played with the real decision block")
 
 if fails:
     print(f"test_engsel: {len(fails)} FAILED")
