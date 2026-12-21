@@ -17,6 +17,7 @@ D. canvas (F4 first: against d092dc3 only the code of the pcnet kernels that rea
    gmv_splat_w fits the main code region; the real canvas_build dispatches gmv_splat_w and writes the decode only for
    a gv_wide target, and leaves the table, the code region and the order as before otherwise.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -485,6 +486,11 @@ def shader_arrays(text: str) -> dict:
             re.finditer(r"static const uint32_t cv_(\w+)\[\] = \{(.*?)\};", text, re.S)}
 
 
+def words_hash(words: str) -> str:
+    dw = [int(w, 16) for w in re.findall(r"0x([0-9a-fA-F]+)", words)]
+    return hashlib.sha256(b"".join(w.to_bytes(4, "little") for w in dw)).hexdigest()[:12]
+
+
 def defines(text: str) -> dict:
     return dict(re.findall(r"^#define (\w+) (\S+)", text, re.M))
 
@@ -753,15 +759,27 @@ B22_NEW_DEFS = {
     "CV_LOWBIT", "CV_INT8W", "CV_FT_VBUF", "CV_FT_CTRL", "CV_FT_MID0", "CV_FT_MID1",
     "CV_FLOW_T_PASS", "CV_GATHER_T_PASS", "CV_FLOW_T_CLEAR_PASS", "CV_FT_KEY_BYTES", "CV_FT_BUF_BYTES",
 }
+# word hashes of the shaders changed since 36c863fa: 2.37-beta22, head 3b6beaa + review round 4; a mismatch = regenerated
+# or edited shader: update the pin together with the reason
 B22_CHANGED_SHADERS = {
-    "block0_down0", "block1_down0", "block1_down1", "block1_head", "block1_res0", "block1_res1", "block1_res2",
-    "block1_res3", "block1_res4", "block1_res5", "block1_res6", "block1_res7", "block2_down0", "block2_down1",
-    "block2_head", "block2_res0", "block2_res1", "block2_res2", "block2_res3", "block2_res4", "block2_res5",
-    "block2_res6", "block2_res7", "block3_down1", "block3_res0", "block3_res1", "block3_res2", "block3_res3",
-    "block3_res4", "block3_res5", "block3_res6", "block3_res7", "c2_out", "c2_out_720", "depth_near",
-    "gmv_gather", "gmv_gather_720", "gmv_resolve", "gmv_splat", "gmv_splat_w", "hud_anchor", "pc_cell",
-    "pc_feat", "pc_feat_y", "pc_out", "pc_out_720", "pc_out_720_y", "pc_out_y", "screen_gather",
-    "screen_gather_720", "tr_gather_fast", "tr_gather_fast_720", "tr_mix_mask", "zero_q",
+    "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
+    "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
+    "block1_res2": "86bc04c43400", "block1_res3": "93be5b884581", "block1_res4": "38452054c82d",
+    "block1_res5": "d1cc081c0013", "block1_res6": "2d4110862849", "block1_res7": "80a90e2b90a1",
+    "block2_down0": "c4b3d8f95330", "block2_down1": "8532aa8acadb", "block2_head": "1b9a9a0c9dbe",
+    "block2_res0": "eb7d5630fd18", "block2_res1": "077a2ab48954", "block2_res2": "272e69aa0f11",
+    "block2_res3": "db45e6d41c1b", "block2_res4": "6e6deb574050", "block2_res5": "99afc2392e67",
+    "block2_res6": "0456c7e55bf5", "block2_res7": "f3c250174fc9", "block3_down1": "cf34b59b7ee7",
+    "block3_res0": "b7b19438bf85", "block3_res1": "0a56d9d0d43e", "block3_res2": "cae106839a9f",
+    "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
+    "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "17ecce70823a",
+    "c2_out_720": "847aee057798", "depth_near": "00dbbc9b8d85", "gmv_gather": "ae430b5382cc",
+    "gmv_gather_720": "e5eff9c47bca", "gmv_resolve": "53a2ce8b9dd5", "gmv_splat": "f4e9063af35d",
+    "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
+    "pc_feat_y": "fc47e693937e", "pc_out": "0340877d1534", "pc_out_720": "7293cc4a0d1f",
+    "pc_out_720_y": "3652ae9b7261", "pc_out_y": "821bc268cd86", "screen_gather": "4b2b651adede",
+    "screen_gather_720": "879981235a95", "tr_gather_fast": "673c11fa9270", "tr_gather_fast_720": "d45fff2bef94",
+    "tr_mix_mask": "2d60893bd236", "zero_q": "9199dc91b6a4",
 }
 B22_CHANGED_DEFS = {
     "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES", "CV_COUNT", "CV_DEPTH_A_OFFSET",
@@ -780,7 +798,9 @@ def b22_post_ownflow_delta(plan_cur: str, sh_cur: dict) -> tuple:
     assert set(sh_cur) - set(sh_b) == B22_HFR_NEW_SHADERS and not (set(sh_b) - set(sh_cur)), set(sh_cur) ^ set(sh_b)
     # P2 #21b: pin exact set of modified shaders (prevents silent unintended shader changes vs 36c863fa)
     changed = sorted(k for k in sh_b if sh_b[k] != sh_cur[k])
-    assert set(changed) == B22_CHANGED_SHADERS, (set(changed) ^ B22_CHANGED_SHADERS)
+    assert set(changed) == set(B22_CHANGED_SHADERS), (set(changed) ^ set(B22_CHANGED_SHADERS))
+    edited = [k for k in changed if words_hash(sh_cur[k]) != B22_CHANGED_SHADERS[k]]
+    assert not edited, f"shader words differ from the pin (regenerated or edited): {', '.join(edited)}"
     for sname, words in sh_cur.items():
         assert "0x7fc00000" not in words.lower(), f"{sname}: compiled qNaN literal 0x7fc00000"
     db, dc = defines(plan_b), defines(plan_cur)
