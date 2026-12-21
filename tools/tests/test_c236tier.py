@@ -545,6 +545,16 @@ static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
     check_c236_frame_f(expect_rcas, expect_cold, expect_rep, expect_cold);
 }
 
+/* main.c, plugin_load: what the override file says, then the pick (the text of main.c: engine_pick) */
+static int want_l3_for(const char *text, int fv)
+{
+    int cfd = text ? 3 : -1;
+    const char *ct = text ? text : "", *g_title_id = "CUSA08519";
+    int g_c236_file_on, g_c236_file_present;
+    @FILE_STATE@
+    return @WANT_L3@;
+}
+
 static void test_parser(void)
 {
     ASSERT(cv_c236_on(0, "CUSA08519"));                 /* no file: on (the default) */
@@ -560,6 +570,13 @@ static void test_parser(void)
     ASSERT(!cv_c236_on("off", "CUSA08519") && !cv_c236_on("OFF\n", "CUSA08519") && !cv_c236_on("Off", "CUSA00207"));
     ASSERT(!cv_c236_on("CUSA085190", "CUSA08519") == 0);   /* not a CUSA id: no list, the default */
     printf("C236 override: no file / empty / all / on / listed -> on; 0 / off / a list without the title -> off: ok\n");
+    /* the engine pick: file text x FG version (0 Auto, 1 L3, 2 2.37) -> L3? Auto without a file: L3 */
+    static const struct { const char *file; int l3[3]; } pick[] = {
+        { 0, { 1, 1, 0 } }, { "0", { 1, 1, 0 } }, { "CUSA00207", { 1, 1, 0 } },
+        { "", { 0, 1, 0 } }, { "all", { 0, 1, 0 } }, { "CUSA08519", { 0, 1, 0 } } };
+    for (unsigned i = 0; i < sizeof(pick) / sizeof(pick[0]); i++)
+        for (int fv = 0; fv < 3; fv++) ASSERT(want_l3_for(pick[i].file, fv) == pick[i].l3[fv]);
+    printf("C236 engine pick: Auto = L3 unless the override file turns the tier on, 1 = L3, 2 = the tier: ok\n");
     /* c236fix: /data/bb_probe/c236tr, the transport arbiter inside the tier */
     ASSERT(cv_c236_tr_on(0) == 2 && cv_c236_tr_on("") == 2 && cv_c236_tr_on("\n") == 2 && cv_c236_tr_on("1") == 2);
     ASSERT(cv_c236_tr_on("on") == 2 && cv_c236_tr_on("ext") == 2 && cv_c236_tr_on("10") == 2 && cv_c236_tr_on("trpx") == 2);
@@ -1246,6 +1263,16 @@ int main(int argc, char **argv)
 """
 
 
+def engine_pick() -> tuple[str, str]:
+    """(plugin_load's reading of the override file, the pick) from main.c; the pick is the same expression at all three
+    places that make it: plugin_load, the live config change (apply) and the output mode change (hz_sync_fg_ver)."""
+    picks = [re.sub(r"\b(?:c->|g_cfg\.)fg_ver\b", "fv", e) for e in re.findall(r"int want_l3 = ([^;]*);", MAIN_C)]
+    assert len(picks) == 3 and len(set(picks)) == 1, picks
+    state = re.findall(r"g_c236_file_on = \(cfd >= 0\)[^;]*;\s*g_c236_file_present = [^;]*;", MAIN_C)
+    assert len(state) == 1, state
+    return state[0], picks[0]
+
+
 def fn_text(src: str, sig: str) -> str:
     return src.split(sig, 1)[1].split("\n}\n", 1)[0]
 
@@ -1270,11 +1297,14 @@ def static_checks() -> None:
     assert 0 <= i_def < i_inc, "main.c: CV_C236 1 before canvas_live.h"
     live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     assert "#ifndef CV_C236\n#define CV_C236 0" in live
-    # plugin_load: no override file = on (cv_c236_on(NULL)), base PS4 only, the memory never there
+    # plugin_load: the engine pick (engine_pick below, test_engine_pick), base PS4 only, the memory never there. Until
+    # b22 (5043112) "no override file" meant the 2.36 tier; now FG version Auto is L3 (README: fg_ver) and only an
+    # override file or FG version 2.37 turns the tier on
     pl = MAIN_C[MAIN_C.find("s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load("):]
     blk = pl[pl.find("g_cv_c236 = 0;"):pl.find("if (g_canvas_mode) {", pl.find("g_cv_c236 = 0;"))]
     assert "if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {" in blk and "sceKernelOpen(CV_C236_FILE, 0, 0)" in blk
-    assert "g_cv_c236 = cv_c236_on(cfd >= 0 ? ct : NULL, g_title_id) ? 1 : 0;" in blk, "no file: on"
+    assert "g_cv_c236 = want_l3 ? 0 : 1;" in blk, "plugin_load: the tier is armed by the engine pick"
+    engine_pick()
     assert "alloc" not in re.sub(r"//[^\n]*", "", blk), "plugin_load takes no tier memory"
     # the work is taken at the canvas set-up (safe_try_activate, the io thread), never by canvas_build_locked
     build_fn = live[live.find("static uint32_t canvas_build_locked("):]
@@ -1458,6 +1488,8 @@ def build(on: int) -> pathlib.Path:
     funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
     src = (f"#define C236_ON {on}\n" + KV.macro("PKT3") + h + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") +
            decls + pstruct + funcs + gv_dfg + gv_mfg + gvc_blk + dfix + gov + tm + C_BODY).replace("@WORK@", hex(WORK))
+    state, pick = engine_pick()
+    src = src.replace("@FILE_STATE@", state).replace("@WANT_L3@", pick)
     c_path, bc_path = OUT / f"c236_{on}.c", OUT / f"c236_{on}.bc"
     c_path.write_text(src, encoding="utf-8")
     subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
