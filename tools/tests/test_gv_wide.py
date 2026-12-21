@@ -415,7 +415,7 @@ int main(void)
     reset(1);
     pm4_rt_t s32 = cand(A, 1920, 1080, 1, 500); s32.d.fmt = 11u;
     g_taa_vel = 0u; scan(&s32, 1); ASSERT(!V.ok);
-    g_taa_vel = A;  scan(&s32, 1); ASSERT(V.ok && V.wide && V.addr == A && V.nhyp == 8);
+    g_taa_vel = A;  scan(&s32, 1); ASSERT(!V.ok);   /* 32_32 SNORM refused even with TAA (A.5) */
     g_taa_vel = 0u;
     reset(1);
     pm4_rt_t rgba16 = cand(A, 1920, 1080, 7, 500); rgba16.d.fmt = 12u;
@@ -1031,6 +1031,23 @@ def part_d_runtime() -> None:
     import test_canvas_runtime as tcr
     text = (ROOT / "tools" / "tests" / "test_canvas_runtime.py").read_text(encoding="utf-8")
     pre = between(text, "pre=r'''", "'''\n    checks=")[len("pre=r'''"):]
+    pre = pre.replace(
+        "static int g_canvas_mode=1, fail_wait=0;",
+        "static int g_canvas_mode=1, fail_wait=0;\nstatic uint64_t g_scan_lin_lo, g_scan_lin_hi;",
+    )
+    pre = pre.replace(
+        "static unsigned flags_file[5], flags_n=3; static int flags_have;",
+        "#include <stdarg.h>\nstatic unsigned flags_file[7], flags_n=3; static int flags_have;",
+    )
+    pre = pre.replace(
+        "static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c,unsigned *d,unsigned *e) {\n"
+        "    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];if (flags_n>3) *d=flags_file[3];\n"
+        "    if (flags_n>4) *e=flags_file[4];return (int)flags_n;\n}",
+        "static int fscanf(FILE *f,const char *fmt,...) {\n"
+        "    (void)f;(void)fmt;va_list ap;va_start(ap,fmt);\n"
+        "    for (unsigned i=0;i<flags_n && i<7u;i++) { unsigned *p=va_arg(ap,unsigned *); if (p) *p=flags_file[i]; }\n"
+        "    va_end(ap);return (int)flags_n;\n}",
+    )
     code = tcr.macro('PKT3') + pre + tcr.DESC[tcr.DESC.index('static inline void make_t_ex'):
                                                tcr.DESC.index('static inline void fill_pcopy8_table')]
     code += tcr.macro('PASS_BARRIER') + tcr.macro('SET_PASS') + CANVAS_MAIN
@@ -1100,7 +1117,7 @@ def part_e(gv_new: str) -> None:
     assert "08ba2b0000" in lines[1] and "standard: score" in lines[1] and "gv_wide: ok" in lines[1], lines[1]
     assert "standard: format" in lines[2] and "gv_wide: format (16_16 only)" in lines[2], lines[2]
     assert "standard: format" in lines[3] and "bpp 8" in lines[3], lines[3]
-    assert "4 vector-like targets; depth 08aac30000" in log and "1408x792" in log and "NOT 1920x1080" in log, log
+    assert "4 vector-like targets; depth 08aac30000" in log and "1408x792" in log and "the canvas can read it (mv mode possible)" in log, log
     assert "GVW" not in between(out, "--- scan 21", "--- end") and "GVW scan 30" in between(out, "--- scan 30", "--- end")
     print("gv_wide diagnostics: candidate table with both gates' reasons and the depth size, read only, scans 1-20 + every 10th")
 
@@ -1111,14 +1128,15 @@ def part_g_ext_formats() -> None:
 int main(void) {
     ASSERT(gvw_bpp_ext(5u, 7u) == 4u);
     ASSERT(gvw_bpp_ext(11u, 7u) == 8u);
-    ASSERT(gvw_bpp_ext(11u, 1u) == 8u);
+    ASSERT(gvw_bpp_ext(11u, 1u) == 0u);   /* 32_32 SNORM refused (A.5) */
     ASSERT(gvw_bpp_ext(12u, 7u) == 8u);
     ASSERT(gvw_bpp_ext(12u, 1u) == 8u);
     ASSERT(gvw_bpp_ext(12u, 0u) == 8u);
-    ASSERT(gvw_eligible_ext(0u, 11u, 1u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) == GVW_OK);
+    ASSERT(gvw_eligible_ext(0u, 11u, 1u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) == GVW_NUM);
+    ASSERT(gvw_eligible_ext(0u, 11u, 1u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 1) == GVW_NUM);
     ASSERT(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) != GVW_OK);
     ASSERT(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 1) == GVW_OK);
-    ASSERT(gvw_target_ok_ext(0u, 11u, 1u, 1920u, 1080u, 1920u, 1088u, 1920u, 1080u) == 1);
+    ASSERT(gvw_target_ok_ext(0u, 11u, 1u, 1920u, 1080u, 1920u, 1088u, 1920u, 1080u) == 0);
     gvw_cfg_t c = {0};
     gvw_dec_t h[GVW_MAXH_EXT];
     int nh = gvw_hyps_ext(&c, 12u, 7u, 1920u, 1920u, 1080u, 1920u, 1080u, h, GVW_MAXH_EXT);
@@ -1128,7 +1146,7 @@ int main(void) {
 }
 """)
     assert "EXT_OK" in out, out
-    print("gv_wide extended formats (32_32 SNORM, 16_16_16_16 TAA-gated): ok")
+    print("gv_wide extended formats (32_32 SNORM refused, 16_16_16_16 TAA-gated): ok")
 
 
 def main() -> None:
