@@ -118,9 +118,15 @@ class TestProbeGuard(unittest.TestCase):
         m = rd("main.c")
         i = m.index("g_ladder_tag_last = tag;   // PROTRY line")
         self.assertNotIn('!strcmp(tag, "classic_refused")', m[i:i + 400])   # flag set at the tag assignment sites
-        for tag, n in (("classic_refused", 2), ("scan_only", 1), ("classic_memo", 1)):
+        for tag, n in (("classic_refused", 2), ("scan_only", 1)):
             sites = re.findall(r'tag = "%s";\r?\n\s*__atomic_store_n\(&g_prof_fg_none, 1, __ATOMIC_RELEASE\)' % tag, m)
             self.assertEqual(len(sites), n, tag)
+        # rev22 r5 (AUTO-2): the classic_memo tag is assigned in one common block now (the native-60 refusal reaches it
+        # too); the scan-only branch that leads there still stops the copier at its own site, right after memo_next = 1.
+        # The native-60 branch does not set the flag, as before: late60 may still start FG in that launch.
+        sites = re.findall(r'memo_next = 1;\r?\n\s*__atomic_store_n\(&g_prof_fg_none, 1, __ATOMIC_RELEASE\)', m)
+        self.assertEqual(len(sites), 1, "classic_memo")
+        self.assertEqual(len(re.findall(r'tag = "classic_memo";', m)), 1, "classic_memo tag")
         j = m.index("if (__atomic_load_n(&g_prof_fg_none, __ATOMIC_ACQUIRE)) {")
         io = m[j:j + 600]
         self.assertIn("prof_stop(pwhy)", io)
