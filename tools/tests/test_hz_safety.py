@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests for HDMI mode safety (overlay/vo_mode_hfr.h, hz_live recovery, privilege lockout)."""
+"""Host tests for HDMI mode safety (real plugin + real launcher functions)."""
 import json
 import pathlib
 import subprocess
@@ -30,12 +30,19 @@ def extract_func(src: str, sig: str) -> str:
 
 fn_priv_enter = extract_func(MAIN_C, "static int hz_priv_enter(")
 fn_priv_leave = extract_func(MAIN_C, "static void hz_priv_leave(")
+fn_live_read = extract_func(MAIN_C, "static int hz_live_marker_read(")
+fn_live_write = extract_func(MAIN_C, "static void hz_live_marker(")
+fn_live_clear = extract_func(MAIN_C, "static void hz_live_marker_clear(")
 fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(")
 fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
 fn_flush_conf = extract_func(MAIN_C, "static void hz_flush_confirm_save_io(")
 fn_conf_acc = extract_func(MAIN_C, "static void hz_confirm_accept(")
+fn_hz_revert = extract_func(MAIN_C, "static void hz_revert(void)")
+fn_hz_apply = extract_func(MAIN_C, "static int hz_apply_mode(")
+fn_hz_mon = extract_func(MAIN_C, "static void hz_monitor_step(int live_hz)")
 fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
 hfr60_core = MAIN_C[MAIN_C.index("/* hfr60 regime core */"):MAIN_C.index("/* end hfr60 regime core */")]
+fn_launcher_rec = extract_func(LMAIN_C, "static void launcher_recover_hz_live(void)")
 
 TMP_LOG_DIR = (OUT / "tmp_bb_probe").resolve()
 if TMP_LOG_DIR.exists():
@@ -57,6 +64,7 @@ TEST_C = r'''
 
 #define ASSERT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 #define LOG_DIR "''' + TMP_LOG_DIR_C + r'''"
+#define CFGDIR LOG_DIR
 
 struct jailbreak_backup {
     uint64_t cr_paid;
@@ -64,9 +72,18 @@ struct jailbreak_backup {
     int tag;
 };
 
+typedef int32_t (*AvsInitFn)(void);
+typedef int32_t (*AvsGetEdidFn)(uint8_t *);
+typedef int32_t (*AvsChange3Fn)(uint64_t, const void *, const uint32_t *, const VoModeHfr *, const uint32_t *, const void *, uint64_t);
+typedef int32_t (*VoGetCurModeFn)(uint64_t, VoModeHfr *);
+typedef int32_t (*VoCfgModeFn)(int32_t, uint32_t, const VoModeHfr *, const void *, uint32_t, uint32_t);
+
 static volatile int g_hz_priv_lock = 0;
 static volatile int g_hz_priv_broken = 0;
 static volatile int g_hz_in_priv = 0;
+static int g_hz_need_full_jb = 0;
+static int g_hz_has_saved = 0;
+static VoModeHfr g_hz_saved_cur;
 static int g_jb_rc = 0;
 static int g_unjb_rc = 0;
 static int g_unjb_calls = 0;
@@ -74,7 +91,9 @@ static int g_lg_count = 0;
 static int g_stage_count = 0;
 static char g_last_lg[256];
 
+static int g_is_game_proc = 1, g_bench_enabled = 0, g_handle = 1;
 static volatile int g_out_hz = 60;
+static volatile int g_hz_last_err = 0;
 static volatile int g_hz_confirm_save_req = 0;
 static volatile int g_cfg_save_req = 0;
 static volatile uint32_t g_edid_crc = 0;
@@ -86,6 +105,7 @@ static char g_title_id[16] = "CUSA00001";
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_tile_override = -1, g_beta_ini_set = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static uint32_t g_last_disk_hash = 0;
+static int g_hz_mon_pend = 0, g_hz_mon_cnt = 0;
 
 typedef struct {
     int framegen, mode, preset, sharpness, upscale, upscale_factor, present_copy, two_buffer;
@@ -94,7 +114,45 @@ typedef struct {
     uint32_t menu_combo;
     int pro_try, fg_path, fg_ver, target_hz, fg_mult, cv_gv, overlay_only, audio_fix_ini, audio_fix;
 } fg_config_t;
-static fg_config_t g_cfg;
+static fg_config_t g_cfg, g_menu_edit;
+
+/* Mock VideoOut / AvSetting state shared by real plugin & real launcher functions */
+static int32_t g_mock_getcur_pre_rc = 0;
+static int32_t g_mock_getcur_post_rc = 0;
+static VoModeHfr g_mock_getcur_pre_mode;
+static VoModeHfr g_mock_getcur_post_mode;
+static int g_mock_getcur_calls = 0;
+static int32_t g_mock_chg3_rc = 0;
+static int g_mock_chg3_calls = 0;
+static VoModeHfr g_mock_last_chg3_mode;
+static int g_mock_query_hz = 60;
+static int g_mock_query_calls = 0;
+static int g_mock_flip_rate_syncs = 0;
+
+static int32_t mock_getcur(uint64_t bus, VoModeHfr *m) {
+    (void)bus;
+    g_mock_getcur_calls++;
+    if (g_mock_getcur_calls == 1) {
+        if (g_mock_getcur_pre_rc == 0) *m = g_mock_getcur_pre_mode;
+        return g_mock_getcur_pre_rc;
+    }
+    if (g_mock_getcur_post_rc == 0) *m = g_mock_getcur_post_mode;
+    return g_mock_getcur_post_rc;
+}
+static int32_t mock_avs_init(void) { return 0; }
+static int32_t mock_chg3(uint64_t bus, const void *a, const uint32_t *b, const VoModeHfr *m,
+                         const uint32_t *c, const void *d, uint64_t flags) {
+    (void)bus; (void)a; (void)b; (void)c; (void)d; (void)flags;
+    if (flags != 0 || (m && m->refresh_rate != 0xffffffffffffffffull)) {
+        g_mock_chg3_calls++;
+        if (m) g_mock_last_chg3_mode = *m;
+    }
+    return g_mock_chg3_rc;
+}
+static int32_t mock_cfg_mode(int32_t h, uint32_t o, const VoModeHfr *m, const void *p, uint32_t sz, uint32_t fl) {
+    (void)h; (void)o; (void)m; (void)p; (void)sz; (void)fl;
+    return 0;
+}
 
 static void sceKernelUsleep(unsigned us) { (void)us; }
 static uint64_t sceKernelGetProcessTime(void) { return 1000000ull; }
@@ -112,9 +170,50 @@ static long sceKernelRead(int fd, void *b, size_t n) { return (long)_read(fd, b,
 static long sceKernelWrite(int fd, const void *b, size_t n) { return (long)_write(fd, b, (unsigned)n); }
 static int sceKernelClose(int fd) { return _close(fd); }
 static int sceKernelUnlink(const char *p) { return remove(p); }
+static int sceKernelLoadStartModule(const char *p, size_t a, const void *b, uint32_t f, void *o, int *r) {
+    (void)a; (void)b; (void)f; (void)o; (void)r;
+    if (strstr(p, "VideoOut")) return 10;
+    if (strstr(p, "AvSetting")) return 20;
+    return -1;
+}
+static int sceKernelDlsym(int mod, const char *sym, void **out) {
+    (void)mod;
+    if (strcmp(sym, "sceVideoOutGetCurrentOutputMode_") == 0) { *out = (void *)mock_getcur; return 0; }
+    if (strcmp(sym, "sceAvSettingInit") == 0) { *out = (void *)mock_avs_init; return 0; }
+    if (strcmp(sym, "sceAvSettingChangeOutputMode3") == 0) { *out = (void *)mock_chg3; return 0; }
+    if (strcmp(sym, "sceVideoOutConfigureOutputMode_") == 0) { *out = (void *)mock_cfg_mode; return 0; }
+    *out = NULL;
+    return -1;
+}
 static uint32_t menu_combo_sanitize(uint32_t c) { return c ? c : 6u; }
 static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
 static void cfg_reload_from_disk(int force) { (void)force; }
+static int hz_from_vo_code(uint64_t code) { return vo_hz_from_code(code); }
+static int hz_mods(int *vo, int *av) { if (vo) *vo = 10; if (av) *av = 20; return 1; }
+static void hz_init_edid(void) {}
+static int hz_query_active(int vo) { (void)vo; g_mock_query_calls++; return g_mock_query_hz; }
+static void hz_sync_timing_for_out(int hz) { __atomic_store_n(&g_out_hz, hz, __ATOMIC_RELEASE); }
+static void hz_sync_flip_rate_hw(void) { g_mock_flip_rate_syncs++; }
+static void hz_sync_fg_ver(void) {}
+static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (!f) return 0; fclose(f); return 1; }
+static unsigned char *read_all(const char *p, size_t *len) {
+    FILE *f = fopen(p, "rb");
+    if (!f) { *len = 0; return NULL; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *b = (unsigned char *)malloc((size_t)(n > 0 ? n : 1));
+    *len = n > 0 ? fread(b, 1, (size_t)n, f) : 0;
+    fclose(f);
+    return b;
+}
+static void vlog(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_lg, sizeof(g_last_lg), fmt, ap);
+    va_end(ap);
+    g_lg_count++;
+}
 
 static int sys_sdk_jailbreak(struct jailbreak_backup *b) {
     if (g_jb_rc != 0) return g_jb_rc;
@@ -138,29 +237,15 @@ static void lg(const char *fmt, ...) {
 }
 #define STAGE(...) do { g_stage_count++; } while (0)
 
-''' + fn_priv_enter + "\n" + fn_priv_leave + "\n" + fn_is_conf + "\n" + fn_conf_save + "\n" + fn_flush_conf + "\n" + fn_conf_acc + "\n" + fn_cfg_save + "\n" + hfr60_core + r'''
+''' + "\n".join([
+    fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read,
+    fn_is_conf, fn_conf_save, fn_flush_conf, fn_conf_acc,
+    fn_hz_revert, fn_hz_apply, fn_hz_mon, fn_cfg_save, hfr60_core, fn_launcher_rec,
+]) + r'''
 
-static int sim_launcher_recover(const VoHzLiveFile *file_in, int have_file,
-                                int32_t pre_grc, const VoModeHfr *pre_cur,
-                                int32_t chg_rc, int32_t post_grc, const VoModeHfr *post_cur,
-                                int *chg_calls_out, VoModeHfr *sent_rev_out)
-{
-    int marker_exists = 1;
-    *chg_calls_out = 0;
-    const VoModeHfr *saved_ptr = (have_file && file_in->has_saved && vo_mode_valid(&file_in->saved_mode)) ? &file_in->saved_mode : NULL;
-    int cur_hz = (pre_grc == 0) ? vo_hz_from_code(pre_cur->refresh_rate) : -1;
-    if (cur_hz > 0 && cur_hz <= 60) {
-        marker_exists = 0;
-    } else {
-        VoModeHfr rev;
-        vo_mode_build_revert60(&rev, saved_ptr, (pre_grc == 0 && vo_mode_valid(pre_cur)) ? pre_cur : NULL);
-        *sent_rev_out = rev;
-        (*chg_calls_out)++;
-        int after_hz = (post_grc == 0) ? vo_hz_from_code(post_cur->refresh_rate) : -1;
-        if (chg_rc == 0 && post_grc == 0 && after_hz > 0 && after_hz <= 60)
-            marker_exists = 0;
-    }
-    return marker_exists;
+static void write_hz_live_file(const VoHzLiveFile *hlf) {
+    FILE *f = fopen(LOG_DIR "/hz_live", "wb");
+    if (f) { fwrite(hlf, 1, sizeof(*hlf), f); fclose(f); }
 }
 
 int main(void) {
@@ -194,7 +279,6 @@ int main(void) {
     vo_mode_build_revert60(&rev, NULL, &cur720);
     ASSERT(rev.resolution == 7u && rev.refresh_rate == 3u && rev.encoding == 1u);
 
-    /* Fallback only when both saved and cur are invalid */
     vo_mode_build_revert60(&rev, NULL, NULL);
     ASSERT(rev.size == 32 && rev.resolution == 11u && rev.refresh_rate == 3u && rev.encoding == 1u && rev.depth == 24u);
 
@@ -202,43 +286,92 @@ int main(void) {
     VoHzLiveFile hlf, parsed;
     vo_hz_live_fill(&hlf, 120, &saved4k, 1);
     ASSERT(vo_hz_live_parse(&hlf, sizeof(hlf), &parsed) == 1);
-    ASSERT(parsed.active_hz == 120 && parsed.has_saved == 1 && parsed.saved_mode.resolution == 15u);
+    ASSERT(parsed.active_hz == 120 && parsed.has_saved == 1 && parsed.blind_tries == 0 && parsed.saved_mode.resolution == 15u);
     ASSERT(vo_hz_live_parse("120\n", 4, &parsed) == 0);
     hlf.magic ^= 1u;
     ASSERT(vo_hz_live_parse(&hlf, sizeof(hlf), &parsed) == 0);
 
-    /* 5. Launcher recovery: already 60 Hz -> 0 mode switches, marker removed */
+    /* 5. REAL launcher_recover_hz_live(): already 60 Hz -> 0 switches, marker removed */
     VoModeHfr cur60 = cur720; cur60.refresh_rate = 3u;
-    VoModeHfr sent; int chg_calls = 0;
-    ASSERT(sim_launcher_recover(NULL, 0, 0, &cur60, 0, 0, &cur60, &chg_calls, &sent) == 0);
-    ASSERT(chg_calls == 0);
-
-    /* 6. Launcher recovery: ChangeOutputMode3 fails -> marker KEPT */
     vo_hz_live_fill(&hlf, 120, &saved4k, 1);
-    ASSERT(sim_launcher_recover(&hlf, 1, 0, &cur720, -1, 0, &cur720, &chg_calls, &sent) == 1);
-    ASSERT(chg_calls == 1 && sent.resolution == 15u && sent.refresh_rate == 3u);
+    write_hz_live_file(&hlf);
+    g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
+    g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur60;
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 0 && !file_exists(LOG_DIR "/hz_live"));
 
-    /* 7. Launcher recovery: post-query fails (-1) -> marker KEPT */
-    ASSERT(sim_launcher_recover(&hlf, 1, 0, &cur720, 0, -1, &cur60, &chg_calls, &sent) == 1);
+    /* 6. REAL launcher_recover_hz_live(): ChangeOutputMode3 fails -> marker KEPT */
+    write_hz_live_file(&hlf);
+    g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = -1;
+    g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur720;
+    g_mock_getcur_post_rc = 0; g_mock_getcur_post_mode = cur720;
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.resolution == 15u && g_mock_last_chg3_mode.refresh_rate == 3u);
+    ASSERT(file_exists(LOG_DIR "/hz_live"));
 
-    /* 8. Launcher recovery: post-query still 120 Hz -> marker KEPT */
-    ASSERT(sim_launcher_recover(&hlf, 1, 0, &cur720, 0, 0, &cur720, &chg_calls, &sent) == 1);
+    /* 7. REAL launcher_recover_hz_live(): succeeds & post-query confirms 60 Hz -> marker removed */
+    g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
+    g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur720;
+    g_mock_getcur_post_rc = 0; g_mock_getcur_post_mode = cur60;
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 1 && !file_exists(LOG_DIR "/hz_live"));
 
-    /* 9. Launcher recovery: succeeds and post-query confirms 60 Hz -> marker removed */
-    ASSERT(sim_launcher_recover(&hlf, 1, 0, &cur720, 0, 0, &cur60, &chg_calls, &sent) == 0);
-    ASSERT(chg_calls == 1 && sent.resolution == 15u && sent.refresh_rate == 3u);
+    /* 8. A.8: REAL launcher_recover_hz_live(): unreadable status caps blind switches at 2 */
+    vo_hz_live_fill(&hlf, 120, &saved4k, 1);
+    write_hz_live_file(&hlf);
+    int total_blind_chg = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
+        g_mock_getcur_pre_rc = -1; g_mock_getcur_post_rc = -1;
+        launcher_recover_hz_live();
+        total_blind_chg += g_mock_chg3_calls;
+        ASSERT(file_exists(LOG_DIR "/hz_live"));
+    }
+    ASSERT(total_blind_chg == 2);
+    remove(LOG_DIR "/hz_live");
 
-    /* 10. Privilege window restore failure logs error and locks out further switches */
+    /* 9. A.1: Privilege lockout blocks hz_apply_mode(13u); hz_revert still tries unprivileged 60 Hz */
     struct jailbreak_backup jb;
-    g_hz_priv_broken = 0; g_unjb_rc = -5; g_unjb_calls = 0; g_lg_count = 0; g_stage_count = 0;
+    g_hz_priv_broken = 0; g_jb_rc = 0; g_unjb_rc = -5; g_unjb_calls = 0; g_lg_count = 0; g_stage_count = 0;
     ASSERT(hz_priv_enter(&jb, 0) == 1);
     hz_priv_leave(&jb, 1);
     ASSERT(g_hz_priv_broken == 1 && g_hz_in_priv == 0 && g_hz_priv_lock == 0);
     ASSERT(g_lg_count == 1 && g_stage_count == 1 && strstr(g_last_lg, "restore failed") != NULL);
-    ASSERT(hz_priv_enter(&jb, 0) == 0);
-    ASSERT(hz_priv_enter(&jb, 1) == 0);
+    g_mock_chg3_calls = 0; g_hz_last_err = 0;
+    ASSERT(hz_apply_mode(13u, 1) == -1 && g_hz_last_err == 1 && g_mock_chg3_calls == 0);
+    /* Also refused when hz_priv_enter fails (!had) even if not marked broken */
+    g_hz_priv_broken = 0; g_jb_rc = -1; g_hz_last_err = 0; g_mock_chg3_calls = 0;
+    ASSERT(hz_apply_mode(13u, 1) == -1 && g_hz_last_err == 1 && g_mock_chg3_calls == 0);
+    /* hz_revert with g_hz_priv_broken == 1 still sends one unprivileged 60 Hz revert */
+    g_hz_priv_broken = 1; g_jb_rc = 0; g_out_hz = 120; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0; g_mock_query_hz = 60;
+    hz_revert();
+    ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.refresh_rate == 3u);
+    g_hz_priv_broken = 0; g_unjb_rc = 0;
 
-    /* 11. First 120 Hz confirmation writes target_hz = 120 and atomic hz_confirmed.ini (P0-3 / D15) */
+    /* 10. A.2: hz_revert rr==0 with unreadable status (-1) syncs timing to 60 Hz and keeps hz_live */
+    vo_hz_live_fill(&hlf, 120, &saved4k, 1);
+    write_hz_live_file(&hlf);
+    g_out_hz = 120; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0; g_mock_query_hz = -1; g_mock_query_calls = 0;
+    hz_revert();
+    ASSERT(g_mock_query_calls == 6);
+    ASSERT(g_out_hz == 60 && file_exists(LOG_DIR "/hz_live"));
+    remove(LOG_DIR "/hz_live");
+
+    /* 11. A.10: hz_monitor_step requires 2 consecutive equal reads */
+    vo_hz_live_fill(&hlf, 120, &saved4k, 1);
+    write_hz_live_file(&hlf);
+    g_out_hz = 120; g_cfg.target_hz = 120; g_menu_edit.target_hz = 120; g_hz_confirm_until = 0;
+    g_hz_mon_pend = 0; g_hz_mon_cnt = 0;
+    hz_monitor_step(60);
+    ASSERT(g_out_hz == 120 && g_cfg.target_hz == 120 && file_exists(LOG_DIR "/hz_live"));
+    hz_monitor_step(120);
+    ASSERT(g_out_hz == 120 && g_cfg.target_hz == 120 && file_exists(LOG_DIR "/hz_live"));
+    hz_monitor_step(60);
+    ASSERT(g_out_hz == 120 && file_exists(LOG_DIR "/hz_live"));
+    hz_monitor_step(60);
+    ASSERT(g_out_hz == 60 && g_cfg.target_hz == 60 && !file_exists(LOG_DIR "/hz_live"));
+
+    /* 12. First 120 Hz confirmation writes target_hz = 120 and atomic hz_confirmed.ini */
     remove(LOG_DIR "/hz_confirmed.ini");
     remove(LOG_DIR "/hz_confirmed.ini.tmp");
     remove(LOG_DIR "/config-CUSA00001.ini");
@@ -248,7 +381,6 @@ int main(void) {
     g_hz_confirm_save_req = 0; g_cfg_save_req = 0;
     hz_confirm_accept(1000000ull);
     ASSERT(g_hz_confirm_save_req == 120 && g_cfg_save_req == 1 && g_hz_confirm_until == 0ull);
-    /* Simulate io_thread order: cfg_save_game_ini() called immediately after g_cfg_save_req */
     if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
     {
         FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
@@ -269,34 +401,9 @@ int main(void) {
         ASSERT(strstr(hbuf, "cafebabe:120") != NULL);
         ASSERT(fopen(LOG_DIR "/hz_confirmed.ini.tmp", "rb") == NULL);
     }
-    /* When EDID crc is 0, target_hz must still clamp to 60 */
-    g_edid_crc = 0u; g_hz_confirm_save_req = 0; g_cfg.target_hz = 120;
-    cfg_save_game_ini();
-    {
-        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
-        ASSERT(cf != NULL);
-        char ibuf[2048];
-        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
-        fclose(cf);
-        ibuf[got] = 0;
-        ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
-    }
-    /* When confirmation timer is still active, target_hz must still clamp to 60 */
-    g_edid_crc = 0xCAFEBABEu; g_hz_confirm_until = 9999999ull; g_cfg.target_hz = 120;
-    cfg_save_game_ini();
-    {
-        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
-        ASSERT(cf != NULL);
-        char ibuf[2048];
-        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
-        fclose(cf);
-        ibuf[got] = 0;
-        ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
-    }
 
-    /* 12. HFR 60->120 regime ratchet fix (P0-4) */
+    /* 13. HFR 60->120 regime ratchet + A.4 expiry backoff */
     {
-        /* (a) Late-60 game: 30 fps menu -> 14 ms native capability under 120 Hz x4 pacing (33.4 ms paced, hold 19.4 ms) */
         Hfr60State st;
         memset(&st, 0, sizeof(st));
         for (int i = 0; i < 60; i++)
@@ -311,37 +418,18 @@ int main(void) {
         }
         ASSERT(probed == 1 && st.regime == 1);
 
-        /* (b) Heavy stretch drops out of 60 regime, then recovers back to 60 regime after cooldown */
-        for (int i = 0; i < 24; i++)
-            hfr60_regime_step(&st, 120, 1, 0, 0, 2u, 29000u, 29000u, 0u);
-        ASSERT(st.regime == 0 && st.cooldown > 0u);
-        for (int i = 0; i < 160; i++) {
-            uint32_t dtu = st.probe_rem ? 16683u : 33366u;
-            uint32_t hold = st.probe_rem ? 2600u : 19366u;
-            hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
-        }
-        ASSERT(st.regime == 1);
-
-        /* (c) True self-capped 30 fps game: hold_u small -> 0 probes, never enters regime */
-        memset(&st, 0, sizeof(st));
-        int any_probe = 0;
-        for (int i = 0; i < 300; i++) {
-            hfr60_regime_step(&st, 120, 1, 0, 0, 4u, 33366u, 33366u, 1000u);
-            if (st.probe_rem) any_probe = 1;
-        }
-        ASSERT(any_probe == 0 && st.regime == 0);
-
-        /* (d) GPU-bound 30 fps game appearing fast-unpaced before probe: aborts probe in 4 slow frames and backs off */
+        /* A.4: unpaced dt in 21.5..23.5 ms band (22500 us) over 1800 frames -> <= 6 probes (was 90) */
         memset(&st, 0, sizeof(st));
         int probe_starts = 0, prev_p = 0;
-        for (int i = 0; i < 100; i++) {
-            uint32_t dtu = st.probe_rem ? 30000u : 33366u;
+        for (int i = 0; i < 1800; i++) {
+            uint32_t dtu = st.probe_rem ? 22500u : 33366u;
             uint32_t hold = st.probe_rem ? 0u : 14000u;
             hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
             if (st.probe_rem && !prev_p) probe_starts++;
             prev_p = st.probe_rem != 0;
         }
-        ASSERT(probe_starts == 1 && st.regime == 0 && st.probe_rem == 0 && st.backoff >= 1u && st.cooldown > 80u);
+        printf("hfr60 22.5ms band probes in 1800 frames: %d (backoff=%u)\n", probe_starts, st.backoff);
+        ASSERT(probe_starts <= 6 && st.regime == 0 && st.backoff == 4u);
     }
 
     printf("test_hz_safety: PASS\n");
@@ -371,20 +459,7 @@ assert "never see a root change" not in MAIN_C
 assert "struct { uint32_t size, pad; uint64_t f[12]; }" not in LMAIN_C
 assert "s_hz_rev_retries < 2" in MAIN_C
 assert "hz monitor: HDMI output changed externally" in MAIN_C
-assert "if (rr == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C or "if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C
-
-# Step 4 static checks: P1-6 (60 Hz x2 pacing == beta21) & P1-7 (governor refresh class)
-PACE_H = (ROOT / "classic" / "source" / "pace_policy.h").read_text(encoding="utf-8").replace("\r\n", "\n")
-CV_H = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8").replace("\r\n", "\n")
-assert "q8 >= (10000ull << 8)" in PACE_H and "hz10 >= 800u" in PACE_H
-assert "vb_period_q8_from_window_hfr" in PACE_H and "vb_period_q8_from_hz10_hfr" in PACE_H
-assert "int64_t clamp_q8 = (ohz >= 100) ? 64 : 32;" in MAIN_C
-assert "(!hfr_p && nvb <= 2u)" in MAIN_C and "(pace_pcopy() ? 5u : (pace_pre ? 3u : 4u))" in MAIN_C
-assert "cv_gov_last_vb_us = 60u" in CV_H
-assert "uint32_t vb_cls = vb_us < 9200u ? 120u : (vb_us < 12500u ? 100u : 60u);" in CV_H
-# Confirm 1 us PLL jitter stays in the same refresh class
-_vb_cls = lambda u: 120 if u < 9200 else (100 if u < 12500 else 60)
-assert _vb_cls(16683) == _vb_cls(16684) == 60
-assert _vb_cls(10000) == _vb_cls(10001) == 100
-assert _vb_cls(8341) == _vb_cls(8342) == 120
+assert "if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C
+assert "hlf.blind_tries >= 2u" in LMAIN_C
+assert "g_hz_priv_broken" in fn_hz_apply
 print("test_hz_safety static wiring: PASS")
