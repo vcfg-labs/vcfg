@@ -10208,12 +10208,18 @@ static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int
         st->out_cnt = 0u;
         st->fast_unp = 0u;
         st->probe_slow = 0u;
-        if (st->probe_rem > 0u) st->probe_rem--;
+        int had_probe = (st->probe_rem > 0u);
+        if (had_probe) st->probe_rem--;
         if (++st->in_cnt >= 8u) {
             st->regime = 1;
             st->probe_rem = 0u;
             st->cooldown = 0u;
             st->backoff = 0u;
+        } else if (had_probe && st->probe_rem == 0u && !st->regime) {
+            uint32_t cd = 180u << (st->backoff < 4u ? st->backoff : 4u);
+            if (cd > 1200u) cd = 1200u;
+            st->cooldown = cd;
+            if (st->backoff < 4u) st->backoff++;
         }
         return;
     }
@@ -10253,6 +10259,14 @@ static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int
             }
         } else {
             st->probe_slow = 0u;
+        }
+        /* Expired without entering regime (e.g. unpaced dt in 21.5..23.5 ms): apply same cooldown/backoff. */
+        if (st->probe_rem == 0u && !st->regime && st->cooldown == 0u) {
+            st->probe_slow = 0u;
+            uint32_t cd = 180u << (st->backoff < 4u ? st->backoff : 4u);
+            if (cd > 1200u) cd = 1200u;
+            st->cooldown = cd;
+            if (st->backoff < 4u) st->backoff++;
         }
         return;
     }
