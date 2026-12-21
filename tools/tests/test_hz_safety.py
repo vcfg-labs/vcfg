@@ -870,6 +870,7 @@ static int case_hz4_pro_memo_fallback(void) {
 
 /* HZ-5: FG version L3 -> 2.37 at every point of the two-phase release: one work block, never a second one over it */
 static int case_hz5_c236_toggle_while_draining(void) {
+    g_is_neo = 0;   /* the tier is base PS4 only */
     for (int wait = 0; wait < 8; wait++) {
         g_canvas_mode = 1; g_cfg.fg_ver = 2; g_mock_gpu_busy = 0; cv_last_used_c236 = 0u;
         g_flex_allocs = g_flex_frees = 0;
