@@ -8615,9 +8615,12 @@ static void hz_io_tick(uint64_t now)
                     if (cur_hz > 0 && cur_hz <= 60) {
                         hz_live_marker_clear();
                         lg("hz recover: stale hz_live marker found, output already %d Hz -> cleared marker without mode switch\n", cur_hz);
-                    } else {
+                    } else if (cur_hz > 60) {
                         lg("hz recover: stale hz_live marker with target_hz=%d active=%dHz -> restoring 60 Hz\n", thz0, cur_hz);
+                        hz_init_edid();   // the EDID crc: without it the marker's own 60 Hz mode is not used
                         hz_revert();
+                    } else {
+                        lg("hz recover: hz_live marker found, output status unreadable -> no mode switch, marker kept\n");
                     }
                 }
             }

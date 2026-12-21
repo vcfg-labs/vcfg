@@ -30,8 +30,7 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     int32_t  active_hz;
-    uint16_t has_saved;
-    uint16_t blind_tries;
+    uint16_t has_saved, reserved0;
     uint32_t edid_crc;       /* the display saved_mode belongs to (plugin g_edid_crc), 0 = unknown: saved_mode not used */
     uint32_t reserved1;
     VoModeHfr saved_mode;

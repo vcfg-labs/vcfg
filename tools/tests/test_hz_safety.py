@@ -35,6 +35,9 @@ fn_live_write = extract_func(MAIN_C, "static void hz_live_marker(")
 fn_live_clear = extract_func(MAIN_C, "static void hz_live_marker_clear(")
 fn_fnv = extract_func(MAIN_C, "static uint32_t fnv1a_bytes(")
 fn_init_edid = extract_func(MAIN_C, "static void hz_init_edid(void)")
+fn_io_tick = extract_func(MAIN_C, "static void hz_io_tick(uint64_t now)")
+# the stale-marker check runs once per process (a static): one renamed copy of the real function per simulated start
+io_ticks = "\n".join(fn_io_tick.replace("hz_io_tick(", f"hz_io_tick_{k}(") for k in range(5))
 fn_conf_to = extract_func(MAIN_C, "static void hz_confirm_timeout_io(")
 fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(")
 fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
@@ -109,6 +112,10 @@ static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
 static int g_tile_override = -1, g_beta_ini_set = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static uint32_t g_last_disk_hash = 0;
 static int g_hz_mon_pend = 0, g_hz_mon_cnt = 0;
+#define INJECT_AFTER_FLIPS 120
+static uint32_t g_flips = 1000, g_vo_submit_flips = 0;
+static int g_safe = 0, g_safe_done = 0, g_hz_vo_mod = 10;
+static volatile int g_hz_apply_req = 0;
 
 typedef struct {
     int framegen, mode, preset, sharpness, upscale, upscale_factor, present_copy, two_buffer;
@@ -205,6 +212,7 @@ static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
 static void cfg_reload_from_disk(int force) { (void)force; }
 static int hz_from_vo_code(uint64_t code) { return vo_hz_from_code(code); }
 static int hz_mods(int *vo, int *av) { if (vo) *vo = 10; if (av) *av = 20; return 1; }
+static int hz_vo_mod_only(void) { return g_hz_vo_mod; }
 static int hz_query_active(int vo) { (void)vo; g_mock_query_calls++; return g_mock_query_hz; }
 static void hz_sync_timing_for_out(int hz) { __atomic_store_n(&g_out_hz, hz, __ATOMIC_RELEASE); }
 static void hz_sync_flip_rate_hw(void) { g_mock_flip_rate_syncs++; }
@@ -254,7 +262,7 @@ static void lg(const char *fmt, ...) {
 ''' + "\n".join([
     fn_fnv, fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read, fn_init_edid,
     fn_is_conf, fn_conf_save, fn_flush_conf, fn_conf_acc,
-    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, fn_cfg_save, hfr60_core, fn_launcher_rec,
+    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, io_ticks, fn_cfg_save, hfr60_core, fn_launcher_rec,
 ]) + r'''
 
 static void write_hz_live_file(const VoHzLiveFile *hlf) {
@@ -300,7 +308,7 @@ static int case_core(void) {
     VoHzLiveFile hlf, parsed;
     vo_hz_live_fill(&hlf, 120, &saved4k, 1);
     ASSERT(vo_hz_live_parse(&hlf, sizeof(hlf), &parsed) == 1);
-    ASSERT(parsed.active_hz == 120 && parsed.has_saved == 1 && parsed.blind_tries == 0 && parsed.saved_mode.resolution == 15u);
+    ASSERT(parsed.active_hz == 120 && parsed.has_saved == 1 && parsed.edid_crc == 0u && parsed.saved_mode.resolution == 15u);
     ASSERT(vo_hz_live_parse("120\n", 4, &parsed) == 0);
     hlf.magic ^= 1u;
     ASSERT(vo_hz_live_parse(&hlf, sizeof(hlf), &parsed) == 0);
@@ -344,19 +352,7 @@ static int case_core(void) {
     launcher_recover_hz_live();
     ASSERT(g_mock_chg3_calls == 1 && !file_exists(LOG_DIR "/hz_live"));
 
-    /* 8. A.8: REAL launcher_recover_hz_live(): unreadable status caps blind switches at 2 */
-    vo_hz_live_fill(&hlf, 120, &saved4k, 1);
-    write_hz_live_file(&hlf);
-    int total_blind_chg = 0;
-    for (int attempt = 0; attempt < 4; attempt++) {
-        g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
-        g_mock_getcur_pre_rc = -1; g_mock_getcur_post_rc = -1;
-        launcher_recover_hz_live();
-        total_blind_chg += g_mock_chg3_calls;
-        ASSERT(file_exists(LOG_DIR "/hz_live"));
-    }
-    ASSERT(total_blind_chg == 2);
-    remove(LOG_DIR "/hz_live");
+    /* 8. (was: an unreadable status allows two blind switches) -> case_hz2_launcher: none, the system restores 60 Hz */
 
     /* 9. A.1: Privilege lockout blocks hz_apply_mode(13u); hz_revert still tries unprivileged 60 Hz */
     struct jailbreak_backup jb;
@@ -646,6 +642,66 @@ static int case_hz1_timeout_revert_and_marker(void) {
     return 0;
 }
 
+/* HZ-2 a: the stale-marker check of a target-60 start acts only on what it can read */
+static int case_hz2_plugin_stale_marker(void) {
+    static void (*const tick[5])(uint64_t) = { hz_io_tick_0, hz_io_tick_1, hz_io_tick_2, hz_io_tick_3, hz_io_tick_4 };
+    uint32_t crc = display_crc(1), other = display_crc(2);
+    /* status unreadable: nothing is sent, the marker stays, one log line; the later ticks add nothing */
+    hz_reset();
+    put_marker(mode_of(15u, 3u, 2u, 0u), crc);
+    live_mode(-1, mode_of(11u, 3u, 1u, 1u));
+    g_mock_query_hz = -1; g_lg_count = 0;
+    for (int i = 0; i < 6; i++) tick[0](1000000ull + 3000000ull * (uint64_t)i);
+    ASSERT(g_mock_chg3_calls == 0 && file_exists(LOG_DIR "/hz_live"));
+    ASSERT(g_out_hz == 60 && g_lg_count == 1 && strstr(g_last_lg, "unreadable") != NULL);
+    /* reads 60: the marker goes, nothing is sent */
+    hz_reset();
+    put_marker(mode_of(15u, 3u, 2u, 0u), crc);
+    for (int i = 0; i < 6; i++) tick[1](1000000ull + 3000000ull * (uint64_t)i);
+    ASSERT(g_mock_chg3_calls == 0 && !file_exists(LOG_DIR "/hz_live"));
+    /* reads 120: one revert, to the marker's mode of this display, or to the current mode at 60 Hz for a foreign marker */
+    for (int k = 2; k < 4; k++) {
+        hz_reset();
+        put_marker(mode_of(15u, 3u, 2u, 0u), k == 2 ? crc : other);
+        live_mode(0, mode_of(11u, 13u, 1u, 1u));
+        g_mock_query_hz = 120;
+        for (int i = 0; i < 6; i++) tick[k](1000000ull + 3000000ull * (uint64_t)i);
+        ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.refresh_rate == 3u);
+        ASSERT(g_mock_last_chg3_mode.resolution == (k == 2 ? 15u : 11u));
+        ASSERT(g_out_hz == 60 && !file_exists(LOG_DIR "/hz_live"));
+    }
+    /* no marker (the default 60 Hz player): neither a query nor a switch */
+    hz_reset();
+    for (int i = 0; i < 6; i++) tick[4](1000000ull + 3000000ull * (uint64_t)i);
+    ASSERT(g_mock_chg3_calls == 0 && g_mock_query_calls == 0 && g_mock_getcur_calls == 0 && g_mock_edid_calls == 0);
+    return 0;
+}
+/* HZ-2 b: the launcher, the same: unreadable status -> no switch on any start, the marker unchanged */
+static int case_hz2_launcher(void) {
+    VoHzLiveFile f0, f1;
+    hz_reset();
+    put_marker(mode_of(15u, 3u, 2u, 0u), 0x1234u);
+    ASSERT(get_marker(&f0));
+    live_mode(-1, mode_of(11u, 3u, 1u, 1u));
+    for (int start = 0; start < 4; start++) {
+        g_mock_getcur_calls = 0;
+        launcher_recover_hz_live();
+        ASSERT(g_mock_chg3_calls == 0 && get_marker(&f1) && memcmp(&f0, &f1, sizeof(f0)) == 0);
+    }
+    /* a marker that does not parse (an old dev build): the same three answers */
+    FILE *f = fopen(LOG_DIR "/hz_live", "wb");
+    ASSERT(f != NULL);
+    fwrite("120\n", 1, 4, f); fclose(f);
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 0 && file_exists(LOG_DIR "/hz_live"));
+    live_mode(0, mode_of(11u, 13u, 1u, 1u));
+    g_mock_getcur_calls = 0; g_mock_getcur_post_mode = mode_of(11u, 3u, 1u, 1u);
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.resolution == 11u && g_mock_last_chg3_mode.refresh_rate == 3u);
+    ASSERT(!file_exists(LOG_DIR "/hz_live"));
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         { "core", case_core },
@@ -653,6 +709,8 @@ int main(void) {
         { "hz1_marker_same_display", case_hz1_marker_same_display },
         { "hz1_foreign_marker_ignored", case_hz1_foreign_marker_ignored },
         { "hz1_timeout_revert_and_marker", case_hz1_timeout_revert_and_marker },
+        { "hz2_plugin_stale_marker", case_hz2_plugin_stale_marker },
+        { "hz2_launcher", case_hz2_launcher },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -689,7 +747,7 @@ assert "struct { uint32_t size, pad; uint64_t f[12]; }" not in LMAIN_C
 assert "s_hz_rev_retries < 2" in MAIN_C
 assert "hz monitor: HDMI output changed externally" in MAIN_C
 assert "if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C
-assert "hlf.blind_tries >= 2u" in LMAIN_C
+assert "blind_tries" not in LMAIN_C and "blind_tries" not in MAIN_C   # no blind mode switch left to count
 assert "g_hz_priv_broken" in fn_hz_apply
 
 # 60 Hz x2 pacing == beta21 (P1-6) and the governor's refresh class (P1-7)

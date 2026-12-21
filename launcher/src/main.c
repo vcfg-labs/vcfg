@@ -4489,11 +4489,6 @@ static void launcher_recover_hz_live(void)
     VoHzLiveFile hlf;
     int have_hlf = hbuf && vo_hz_live_parse(hbuf, hlen, &hlf);
     free(hbuf);
-    if (!have_hlf) {
-        memset(&hlf, 0, sizeof(hlf));
-        hlf.magic = VO_HZ_LIVE_MAGIC;
-        hlf.version = VO_HZ_LIVE_VERSION;
-    }
     const VoModeHfr *saved_ptr = (have_hlf && hlf.has_saved && vo_mode_valid(&hlf.saved_mode)) ? &hlf.saved_mode : NULL;
 
     typedef int32_t (*VoGetCurFn)(uint64_t, VoModeHfr *);
@@ -4520,12 +4515,10 @@ static void launcher_recover_hz_live(void)
         remove(CFGDIR "/hz_live");
         return;
     }
-    if (cur_hz < 0 && hlf.blind_tries >= 2u) {
-        vlog("hz_live: status unreadable after %u blind revert attempts, skipping mode switch\n",
-             (unsigned)hlf.blind_tries);
+    if (cur_hz < 0) {   /* the system itself goes back to 60 Hz when a game leaves the screen: never switch blind */
+        vlog("hz_live: output status unreadable (grc=0x%08x), no mode switch, marker kept\n", (unsigned)grc);
         return;
     }
-    if (cur_hz < 0) hlf.blind_tries++;
 
     int32_t rc1 = -1, rc2 = -1, grc2 = -1;
     int after_hz = -1;
@@ -4556,23 +4549,14 @@ static void launcher_recover_hz_live(void)
             after_hz = (grc2 == 0) ? vo_hz_from_code(after.refresh_rate) : -1;
         }
     }
-    vlog("hz_live: revert pre_hz=%d blind_tries=%u rc1=0x%08x rc2=0x%08x post_grc=0x%08x post_hz=%d ref=%llu res=%llu saved=%d\n",
-         cur_hz, (unsigned)hlf.blind_tries, (unsigned)rc1, (unsigned)rc2, (unsigned)grc2, after_hz,
+    vlog("hz_live: revert pre_hz=%d rc1=0x%08x rc2=0x%08x post_grc=0x%08x post_hz=%d ref=%llu res=%llu saved=%d\n",
+         cur_hz, (unsigned)rc1, (unsigned)rc2, (unsigned)grc2, after_hz,
          (unsigned long long)after.refresh_rate, (unsigned long long)after.resolution, saved_ptr != NULL);
     if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60) {
         remove(CFGDIR "/hz_live");
         vlog("hz_live: confirmed %d Hz output, marker removed\n", after_hz);
     } else {
-        if (cur_hz < 0) {
-            FILE *wf = fopen(CFGDIR "/hz_live.tmp", "wb");
-            if (wf) {
-                size_t nw = fwrite(&hlf, 1, sizeof(hlf), wf);
-                fclose(wf);
-                if (nw == sizeof(hlf)) (void)rename(CFGDIR "/hz_live.tmp", CFGDIR "/hz_live");
-            }
-        }
-        vlog("hz_live: revert not confirmed as <=60 Hz, keeping marker for retry (blind_tries=%u)\n",
-             (unsigned)hlf.blind_tries);
+        vlog("hz_live: revert not confirmed as <=60 Hz, keeping marker for retry\n");
     }
 }
 
