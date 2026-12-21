@@ -15321,10 +15321,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_avail_need_fn = avail_need_bytes;   // avail_need flag: the late AvailableDirectMemorySize cut (debug_hooks.h)
     if (g_is_neo > 0 && g_title_id[0]) {
         static char s_phi_ld[64];
+        static char s_memo_ld[128];
         snprintf(s_phi_ld, sizeof(s_phi_ld), LOG_DIR "/pro_hi_%s", g_title_id);
         int pfd = sceKernelOpen(s_phi_ld, 0, 0);
         if (pfd >= 0) { sceKernelClose(pfd); g_pro_res_gt1080 = 1; }
-        else if (strstr(g_ladder_memo_line, "CANVAS RES:")) g_pro_res_gt1080 = 1;
+        else if (classic_memo_read(s_memo_ld, sizeof(s_memo_ld)) && strstr(s_memo_ld, "CANVAS RES:")) g_pro_res_gt1080 = 1;
     }
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();
