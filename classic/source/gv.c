@@ -5127,32 +5127,15 @@ static void gvc_seed_v(void)
     memset(&d, 0, sizeof(d));
     d.fmt = GC.v.fmt; d.num = GC.v.num; d.pitch = GC.v.pitch; d.alloc_h = GC.v.alloch; d.tile = GC.v.tile;
     if (GC.v.dec) {   // a gv_wide decode: needs the wide pass of the canvas (the title listed in gv_wide without 'diag')
-#ifdef MVW_DEAD_N
-        if (!g_gvwide_fg && g_mvfg && !g_gvwc.diag && __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) > 0) {
-            g_mv_npin = 0; g_mv_pin_hint = 0; g_pin_absent_scans = 0;
-            memset(&g_gvwc, 0, sizeof(g_gvwc));
-#ifdef GVCAM_MAX_CAND
-            mvw_profile_load();
-#endif
-            g_gvwide = 1;
-            g_gvwide_fg = 1;
-            mvw_reset_cand(GC.v.addr);
-#ifdef GVCAM_MAX_CAND
-            while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-            g_mvsearch = 1;
-            if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
-            pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
-            __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
-#endif
-            lg("gvcache: enabling gv_wide for stored decode '%s' of %010llx\n", GC.v.dname, (unsigned long long)GC.v.addr);
-        }
-#endif
         if (!g_gvwide_fg) {
             GC.v_unread = GVC_UNREAD_MAX;   // no more tries this session; the file is kept for a run with gv_wide
             lg("gvcache: the stored velocity target %010llx has a gv_wide decode '%s': not seeded (the title is not listed "
                "in gv_wide, or with 'diag')\n", (unsigned long long)GC.v.addr, GC.v.dname);
             return;
         }
+#ifdef MVW_DEAD_N
+        mvw_reset_cand(GC.v.addr);
+#endif
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = 1.0f; V.wide = 1; V.hyp = 0; V.nhyp = 1;
         memset(&V.dec, 0, sizeof(V.dec));
