@@ -12,6 +12,8 @@ Compiles the real headers on the PC (host cc) and checks against an independent 
 from __future__ import annotations
 import os, pathlib, subprocess, sys
 
+import host_cc  # noqa: E402  (tools/tests)
+
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
 SRC = ROOT / "classic" / "source"
@@ -55,7 +57,7 @@ def buf(w, h, tiled):
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "t.c").write_text(C, encoding="utf-8")
 exe = OUT / "t"
-subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-I", str(SRC), str(OUT / "t.c"), "-o", str(exe)], check=True)
+subprocess.run(host_cc.cmd("-O1", "-Wall", "-Werror", "-I", str(SRC), str(OUT / "t.c"), "-o", str(exe)), check=True)
 
 def run(*a): return subprocess.run([str(exe), *map(str, a)], check=True, capture_output=True, text=True).stdout.split()
 def plan(w, h, neo, tiled, big, res=0):

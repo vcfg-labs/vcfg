@@ -19,9 +19,10 @@ with CANVAS RES at frame 120 and wrote the same memo again.
 """
 import pathlib
 import re
-import shutil
 import subprocess
 import tempfile
+
+import host_cc  # noqa: E402  (tools/tests)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -118,6 +119,7 @@ def test_res_memo_cleared_when_output_changes():
         ("CANVAS NEO need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=1", 1, 1920, 1080, 0),
         ("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 3840x2160 neo=1", 1, 1920, 1080, 0),
         ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 3840x2160 neo=10", 1, 1920, 1080, 0),
+        ("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 1920x1080 neo=1", 1, 1920, 1080, 0),
         ("CANVAS RES need=0x0 free=0x0", 1, 1920, 1080, 0),
         ("CANVAS RES neo=1", 1, 1920, 1080, 0),
         ("CANVAS RES need=0x0 fmt=0x80000000 0x0 neo=1", 1, 1920, 1080, 0),
@@ -128,13 +130,11 @@ def test_res_memo_cleared_when_output_changes():
         esc = line.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         drv.append(f'    printf("%d\\n", classic_memo_res_stale("{esc}", {neo}, {w}u, {h}u));')
     drv += ['    printf("%d\\n", classic_memo_res_stale(0, 1, 1920u, 1080u));', "    return 0;", "}"]
-    cc = next((shutil.which(c) for c in ("clang", "cc", "gcc") if shutil.which(c)), None)
-    assert cc, "no host C compiler"
     with tempfile.TemporaryDirectory() as d:
         src = pathlib.Path(d) / "res.c"
         src.write_text("\n".join(drv) + "\n")
         exe = pathlib.Path(d) / "res"
-        subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+        subprocess.run(host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)), check=True)
         out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.split()
     assert out == [str(c[4]) for c in cases] + ["0"], out
 
