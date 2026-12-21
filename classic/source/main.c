@@ -8281,7 +8281,7 @@ static int hz_is_confirmed(uint32_t crc, int hz)
     if (!crc) return 0;
     int fd = sceKernelOpen(LOG_DIR "/hz_confirmed.ini", 0, 0);
     if (fd < 0) return 0;
-    char b[256];
+    char b[1024];
     long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
     sceKernelClose(fd);
     if (n <= 0) return 0;
@@ -8294,7 +8294,7 @@ static int hz_is_confirmed(uint32_t crc, int hz)
 static void hz_confirm_save(uint32_t crc, int hz)
 {
     if (!crc || hz <= 60 || hz_is_confirmed(crc, hz)) return;
-    char b[256];
+    char b[1024];
     memset(b, 0, sizeof(b));
     int fd = sceKernelOpen(LOG_DIR "/hz_confirmed.ini", 0, 0);
     long n = 0;
@@ -8307,12 +8307,26 @@ static void hz_confirm_save(uint32_t crc, int hz)
     int k = snprintf(b + n, sizeof(b) - (size_t)n, "%08x:%d\n", (unsigned)crc, hz);
     if (k > 0) {
         sceKernelMkdir(LOG_DIR, 0777);
-        int wfd = sceKernelOpen(LOG_DIR "/hz_confirmed.ini", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+        int wfd = sceKernelOpen(LOG_DIR "/hz_confirmed.ini.tmp", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (wfd >= 0) {
-            sceKernelWrite(wfd, b, (size_t)(n + k));
+            long wr = (long)sceKernelWrite(wfd, b, (size_t)(n + k));
             sceKernelClose(wfd);
+            if (wr == (long)(n + k)) {
+                if (rename(LOG_DIR "/hz_confirmed.ini.tmp", LOG_DIR "/hz_confirmed.ini") != 0) {
+                    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini");
+                    (void)rename(LOG_DIR "/hz_confirmed.ini.tmp", LOG_DIR "/hz_confirmed.ini");
+                }
+            } else {
+                sceKernelUnlink(LOG_DIR "/hz_confirmed.ini.tmp");
+            }
         }
     }
+}
+
+static void hz_flush_confirm_save_io(void)
+{
+    int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
+    if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
 }
 
 static void hz_sync_flip_rate_hw(void)
@@ -8584,8 +8598,7 @@ static void hz_io_tick(uint64_t now)
             }
         }
     }
-    int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
-    if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
+    hz_flush_confirm_save_io();
 
     if (__atomic_exchange_n(&g_hz_apply_req, 0, __ATOMIC_ACQ_REL)) {
         int thz = (g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60;
@@ -8817,6 +8830,7 @@ static void cfg_reload_from_disk(int force)
 
 static void cfg_save_game_ini(void)
 {
+    hz_flush_confirm_save_io();
     char path[96], tmp[104];
     snprintf(path, sizeof(path), LOG_DIR "/config-%s.ini", g_title_id);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -9150,6 +9164,7 @@ static void *io_thread(void *arg)
             }
         }
         bench_io_tick();
+        hz_flush_confirm_save_io();
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         hz_io_tick(sceKernelGetProcessTime());
         opt_status_tick(sceKernelGetProcessTime());

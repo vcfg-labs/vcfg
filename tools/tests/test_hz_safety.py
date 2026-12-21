@@ -30,16 +30,32 @@ def extract_func(src: str, sig: str) -> str:
 
 fn_priv_enter = extract_func(MAIN_C, "static int hz_priv_enter(")
 fn_priv_leave = extract_func(MAIN_C, "static void hz_priv_leave(")
+fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(")
+fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
+fn_flush_conf = extract_func(MAIN_C, "static void hz_flush_confirm_save_io(")
+fn_conf_acc = extract_func(MAIN_C, "static void hz_confirm_accept(")
+fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
+
+TMP_LOG_DIR = (OUT / "tmp_bb_probe").resolve()
+if TMP_LOG_DIR.exists():
+    for _p in TMP_LOG_DIR.glob("*"):
+        _p.unlink()
+TMP_LOG_DIR.mkdir(parents=True, exist_ok=True)
+TMP_LOG_DIR_C = str(TMP_LOG_DIR).replace("\\", "/")
 
 TEST_C = r'''
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <stdarg.h>
+#include <fcntl.h>
+#include <io.h>
 #include "vo_mode_hfr.h"
 
 #define ASSERT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+#define LOG_DIR "''' + TMP_LOG_DIR_C + r'''"
 
 struct jailbreak_backup {
     uint64_t cr_paid;
@@ -57,7 +73,48 @@ static int g_lg_count = 0;
 static int g_stage_count = 0;
 static char g_last_lg[256];
 
+static volatile int g_out_hz = 60;
+static volatile int g_hz_confirm_save_req = 0;
+static volatile int g_cfg_save_req = 0;
+static volatile uint32_t g_edid_crc = 0;
+static volatile uint64_t g_hz_confirm_until = 0;
+static int g_hz_confirm_sec_shown = -1;
+static char g_osd_toast[64];
+static uint64_t g_osd_toast_until = 0;
+static char g_title_id[16] = "CUSA00001";
+static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
+static int g_tile_override = -1, g_beta_ini_set = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
+static uint32_t g_last_disk_hash = 0;
+
+typedef struct {
+    int framegen, mode, preset, sharpness, upscale, upscale_factor, present_copy, two_buffer;
+    int manual_mode, pace_order, shave_mode, reg_mode, post_mid, hud_protect, game_vectors;
+    int fps_lock, force_fg, below30, shallow_queue, menu_hold_ms, menu_opacity, overlay;
+    uint32_t menu_combo;
+    int pro_try, fg_path, fg_ver, target_hz, fg_mult, cv_gv, overlay_only, audio_fix_ini, audio_fix;
+} fg_config_t;
+static fg_config_t g_cfg;
+
 static void sceKernelUsleep(unsigned us) { (void)us; }
+static uint64_t sceKernelGetProcessTime(void) { return 1000000ull; }
+static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
+static int win_rename(const char *src, const char *dst) {
+    remove(dst);
+    return rename(src, dst);
+}
+#define rename win_rename
+static int sceKernelOpen(const char *p, int flags, int mode) {
+    int wf = (flags & 0x601) ? (_O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY) : (_O_RDONLY | _O_BINARY);
+    return _open(p, wf, mode ? 0666 : 0);
+}
+static long sceKernelRead(int fd, void *b, size_t n) { return (long)_read(fd, b, (unsigned)n); }
+static long sceKernelWrite(int fd, const void *b, size_t n) { return (long)_write(fd, b, (unsigned)n); }
+static int sceKernelClose(int fd) { return _close(fd); }
+static int sceKernelUnlink(const char *p) { return remove(p); }
+static uint32_t menu_combo_sanitize(uint32_t c) { return c ? c : 6u; }
+static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
+static void cfg_reload_from_disk(int force) { (void)force; }
+
 static int sys_sdk_jailbreak(struct jailbreak_backup *b) {
     if (g_jb_rc != 0) return g_jb_rc;
     b->cr_paid = 0x1234ULL;
@@ -80,7 +137,7 @@ static void lg(const char *fmt, ...) {
 }
 #define STAGE(...) do { g_stage_count++; } while (0)
 
-''' + fn_priv_enter + "\n" + fn_priv_leave + r'''
+''' + fn_priv_enter + "\n" + fn_priv_leave + "\n" + fn_is_conf + "\n" + fn_conf_save + "\n" + fn_flush_conf + "\n" + fn_conf_acc + "\n" + fn_cfg_save + r'''
 
 static int sim_launcher_recover(const VoHzLiveFile *file_in, int have_file,
                                 int32_t pre_grc, const VoModeHfr *pre_cur,
@@ -180,6 +237,62 @@ int main(void) {
     ASSERT(hz_priv_enter(&jb, 0) == 0);
     ASSERT(hz_priv_enter(&jb, 1) == 0);
 
+    /* 11. First 120 Hz confirmation writes target_hz = 120 and atomic hz_confirmed.ini (P0-3 / D15) */
+    remove(LOG_DIR "/hz_confirmed.ini");
+    remove(LOG_DIR "/hz_confirmed.ini.tmp");
+    remove(LOG_DIR "/config-CUSA00001.ini");
+    memset(&g_cfg, 0, sizeof(g_cfg));
+    g_cfg.framegen = 1; g_cfg.mode = 8; g_cfg.target_hz = 120; g_cfg.fg_mult = 2;
+    g_out_hz = 120; g_edid_crc = 0xCAFEBABEu; g_hz_confirm_until = 9999999ull;
+    g_hz_confirm_save_req = 0; g_cfg_save_req = 0;
+    hz_confirm_accept(1000000ull);
+    ASSERT(g_hz_confirm_save_req == 120 && g_cfg_save_req == 1 && g_hz_confirm_until == 0ull);
+    /* Simulate io_thread order: cfg_save_game_ini() called immediately after g_cfg_save_req */
+    if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
+    {
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL);
+        char ibuf[2048];
+        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
+        fclose(cf);
+        ibuf[got] = 0;
+        ASSERT(strstr(ibuf, "target_hz = 120") != NULL);
+    }
+    {
+        FILE *hf = fopen(LOG_DIR "/hz_confirmed.ini", "rb");
+        ASSERT(hf != NULL);
+        char hbuf[256];
+        size_t got = fread(hbuf, 1, sizeof(hbuf) - 1, hf);
+        fclose(hf);
+        hbuf[got] = 0;
+        ASSERT(strstr(hbuf, "cafebabe:120") != NULL);
+        ASSERT(fopen(LOG_DIR "/hz_confirmed.ini.tmp", "rb") == NULL);
+    }
+    /* When EDID crc is 0, target_hz must still clamp to 60 */
+    g_edid_crc = 0u; g_hz_confirm_save_req = 0; g_cfg.target_hz = 120;
+    cfg_save_game_ini();
+    {
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL);
+        char ibuf[2048];
+        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
+        fclose(cf);
+        ibuf[got] = 0;
+        ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
+    }
+    /* When confirmation timer is still active, target_hz must still clamp to 60 */
+    g_edid_crc = 0xCAFEBABEu; g_hz_confirm_until = 9999999ull; g_cfg.target_hz = 120;
+    cfg_save_game_ini();
+    {
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL);
+        char ibuf[2048];
+        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
+        fclose(cf);
+        ibuf[got] = 0;
+        ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
+    }
+
     printf("test_hz_safety: PASS\n");
     return 0;
 }
@@ -190,6 +303,7 @@ bc_file = OUT / "test_hz_safety.bc"
 c_file.write_text(TEST_C, encoding="utf-8", newline="\n")
 subprocess.run([
     str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin",
+    "-D_CRT_SECURE_NO_WARNINGS",
     "-I", str(ROOT / "overlay"), "-emit-llvm", "-c", str(c_file), "-o", str(bc_file)
 ], check=True)
 r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc_file)], capture_output=True, text=True)
