@@ -78,6 +78,14 @@ def without(src: str, *heads: str) -> str:
     return src
 
 
+def lp64(body: str) -> str:
+    """C text for the host with the console's 64-bit `long` (Windows has 32 bits)."""
+    body = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", body)
+    body = re.sub(r"\b(\d+)L\b", r"\1LL", body)
+    body = body.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
+    return re.sub(r"\blong\b", "int64_t", body)
+
+
 def define_line(src: str, name: str) -> str:
     m = re.search(rf"^#define {name} (.+)$", src, re.M)
     assert m, f"missing #define {name}"
@@ -2010,11 +2018,7 @@ int main(int argc, char **argv) {{
 }}
 """
     head, body = c_code.split("/* __LLP64_BODY_START__ */", 1)
-    body = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", body)
-    body = re.sub(r"\b(\d+)L\b", r"\1LL", body)
-    body = body.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    body = re.sub(r"\blong\b", "int64_t", body)
-    c_code = head + "/* __LLP64_BODY_START__ */" + body
+    c_code = head + "/* __LLP64_BODY_START__ */" + lp64(body)
 
     slog_dir = tmpdir / "slog"
     prof_dir = tmpdir / "prof"
