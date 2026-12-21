@@ -5413,11 +5413,14 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
         uint32_t r_pitch = tok ? r_tp : r->d.pitch;
         uint32_t r_tile = tok ? r_tt : r->d.tile;
-        // the published target is single-sample (Z.ok needs it): an MSAA / different-layout surface at the address is another one
-        if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt && r_pitch == Z.d.pitch && r_tile == Z.d.tile) {
+        // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one. The T#
+        // pitch / tile decide only whether another size is the same allocation (DRS): the game may bind the same depth
+        // through a T# with another pitch (tester logs: 1920x1080, DB pitch 2048, T# pitch 1024 or 6152)
+        if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt) {
             if (r->w == Z.w && r->h == Z.h) {
                 exact_match = 1;
-            } else if (z_tested(r) > 0u && z_rev_peek(r) == Z.zrev && z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
+            } else if (r_pitch == Z.d.pitch && r_tile == Z.d.tile && z_tested(r) > 0u && z_rev_peek(r) == Z.zrev &&
+                       z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
                 if (!drs_cand) {
                     drs_cand = 1;
                     drs_w = r->w;

@@ -23,6 +23,7 @@ zp_rearm, gv_zfg_target / gv_zfg_invalid, mv_confirmed_holding) and the real can
     its own run of the driver:
     locked: LOCKED at 1080p, 600 frames / 20 s, the last 10 s a menu without the scene depth: no scan starts, the
             target, its generation and 'proven' stay.
+    tsharp: a complete scan where the game binds the same 1920x1080 depth through a T# with another pitch / tile: kept.
 """
 import pathlib
 import re
@@ -382,12 +383,33 @@ static void h_locked(void)
     printf("H locked: 600 frames / 20 s LOCKED (10 s of it a menu without the depth): no scan started, target and proven kept\n");
 }
 
+static void h_tsharp(void)
+{
+    static const uint32_t pt[3][2] = { { 6152u, 0u }, { H_PITCH, 14u }, { 6152u, 14u } };
+    for (int k = 0; k < 3; k++) {
+        uint32_t w, h, gen, tile = 0, pitch = 0;
+        h_start();
+        uint32_t zgen = Z.gen, seq = Z.drs_seq;
+        log_clear();
+        h_scan(1920u, 1080u, pt[k][0], pt[k][1]);
+        const pm4_rt_t *r = NULL;
+        for (uint32_t i = 0; i < g_scan.nrt; i++) if (g_scan.rt[i].base == SIM_Z_ADDR) r = &g_scan.rt[i];
+        ASSERT(r && r->w == 1920u && r->h == 1080u && r->d.pitch == H_PITCH && !(r->flags & PM4RT_MSAA));
+        ASSERT(pm4_rt_game_tsharp(r, &tile, &pitch) == 1 && pitch == pt[k][0] && tile == pt[k][1]);
+        ASSERT(!log_seen("lost identity"));
+        ASSERT(Z.ok == 1 && Z.id == 1 && Z.gen == zgen && Z.drs_seq == seq && Z.d.pitch == H_PITCH && Z.d.tile == 0u);
+        ASSERT(h_zread(&w, &h, &gen) && w == 1920u && h == 1080u && gen == zgen);
+    }
+    printf("H tsharp: T# pitch 6152 / tile 14 over the same 1920x1080 depth in one complete scan: target kept, same generation\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
     ASSERT(argc > 2);
     g_host_lo1 = (uintptr_t)h_dcb; g_host_hi1 = g_host_lo1 + sizeof(h_dcb);
     if (!strcmp(argv[2], "locked")) h_locked();
+    else if (!strcmp(argv[2], "tsharp")) h_tsharp();
     else ASSERT(0 && "unknown case");
     return 0;
 }
@@ -401,7 +423,7 @@ def part_h() -> None:
     sm.DRIVER_C = sm.DRIVER_C[:sm.DRIVER_C.index(cut)] + H_MAIN
     built = sm.build_driver()
     failed = []
-    for case in ("locked",):
+    for case in ("locked", "tsharp"):
         bb = sm.OUT / f"bb_{case}"
         shutil.rmtree(bb, ignore_errors=True)   # gvcache / gvw files of the run before
         bb.mkdir(parents=True)
