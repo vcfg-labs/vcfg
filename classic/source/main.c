@@ -3864,6 +3864,20 @@ static int classic_memo_res_stale(const char *line, int neo, uint32_t w, uint32_
     return mw != w || mh != h;
 }
 
+// 1 when the memo is a Pro "CANVAS RES ... <W>x<H> neo=1" line for a frame above 1920x1080 (plugin_load: the first start
+// without a pro_hi_<TITLE> file). No sscanf: libc's stdio faults that early.
+static int classic_memo_res_gt1080(const char *line, int neo)
+{
+    if (!classic_memo_keeps_on_upgrade(line, neo) || strncmp(line, "CANVAS RES ", 11) != 0) return 0;
+    const char *t = strstr(line, " neo=1"), *b = t;
+    while (b > line && b[-1] != ' ') b--;
+    unsigned w = 0, h = 0;
+    for (; *b >= '0' && *b <= '9'; b++) w = w * 10u + (unsigned)(*b - '0');
+    if (*b++ != 'x') return 0;
+    for (; *b >= '0' && *b <= '9'; b++) h = h * 10u + (unsigned)(*b - '0');
+    return b == t && (w > 1920u || h > 1080u);
+}
+
 // Clear stale adapt-<TITLE>.ini / safe-<TITLE>.state / safe-<TITLE>.boot when the plugin version changes so games
 // that hit a boot issue on an older version automatically get a clean run under the new version.
 static void check_title_version_upgrade(void)
@@ -15325,7 +15339,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         snprintf(s_phi_ld, sizeof(s_phi_ld), LOG_DIR "/pro_hi_%s", g_title_id);
         int pfd = sceKernelOpen(s_phi_ld, 0, 0);
         if (pfd >= 0) { sceKernelClose(pfd); g_pro_res_gt1080 = 1; }
-        else if (classic_memo_read(s_memo_ld, sizeof(s_memo_ld)) && strstr(s_memo_ld, "CANVAS RES:")) g_pro_res_gt1080 = 1;
+        else if (classic_memo_read(s_memo_ld, sizeof(s_memo_ld)) && classic_memo_res_gt1080(s_memo_ld, g_is_neo)) g_pro_res_gt1080 = 1;
     }
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();

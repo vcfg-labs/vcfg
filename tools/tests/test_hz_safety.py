@@ -47,6 +47,16 @@ fn_hz_revert = extract_func(MAIN_C, "static void hz_revert(void)")
 fn_hz_apply = extract_func(MAIN_C, "static int hz_apply_mode(")
 fn_hz_mon = extract_func(MAIN_C, "static void hz_monitor_step(int live_hz)")
 fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
+memo_fns = "\n".join([
+    extract_func(MAIN_C, "static int classic_memo_keeps_on_upgrade("),
+    extract_func(MAIN_C, "static int classic_memo_res_gt1080(") if "static int classic_memo_res_gt1080(" in MAIN_C else "",
+    extract_func(MAIN_C, "static void classic_memo_path("),
+    extract_func(MAIN_C, "static int classic_memo_read("),
+    extract_func(MAIN_C, "static void classic_memo_write("),
+])
+# plugin_load's block that fills g_pro_res_gt1080 before the game registers its buffers
+_i = MAIN_C.rindex("    if (", 0, MAIN_C.index("static char s_phi_ld["))
+fn_pro_hi = "static void plugin_load_pro_hi(void)\n{\n" + extract_func(MAIN_C[_i:], "    if (") + "\n}"
 fn_med3 = extract_func(MAIN_C, "static uint32_t med3_u32(")
 hfr60_core = MAIN_C[MAIN_C.index("/* hfr60 regime core */"):MAIN_C.index("/* end hfr60 regime core */")]
 fn_launcher_rec = extract_func(LMAIN_C, "static void launcher_recover_hz_live(void)")
@@ -126,6 +136,11 @@ typedef struct {
     int pro_try, fg_path, fg_ver, target_hz, fg_mult, cv_gv, overlay_only, audio_fix_ini, audio_fix;
 } fg_config_t;
 static fg_config_t g_cfg, g_menu_edit;
+
+/* plugin_load's Pro > 1080p fallback */
+static int g_is_neo = 0, g_pro_res_gt1080 = 0;
+static uint32_t g_bw = 1920, g_bh = 1080, g_cv_short_10th_mb = 0;
+static size_t g_cv_fail_need = 0, g_cv_fail_free = 0, g_cv_fail_short = 0;
 
 /* Mock VideoOut / AvSetting state shared by real plugin & real launcher functions */
 static int32_t g_mock_getcur_pre_rc = 0;
@@ -263,7 +278,7 @@ static void lg(const char *fmt, ...) {
 ''' + "\n".join([
     fn_fnv, fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read, fn_init_edid,
     fn_is_conf, fn_conf_save, fn_flush_conf, fn_conf_acc,
-    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, io_ticks, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
+    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, io_ticks, memo_fns, fn_pro_hi, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
 ]) + r'''
 
 static void write_hz_live_file(const VoHzLiveFile *hlf) {
@@ -787,6 +802,35 @@ static int case_hz3_inert_at_60hz(void) {
     return 0;
 }
 
+/* HZ-4: plugin_load learns "frame above 1080p" from the line the real memo writer wrote on the start before */
+static int pro_hi_after_memo(const char *why, uint32_t w, uint32_t h, int neo_then, int neo_now) {
+    remove(LOG_DIR "/pro_hi_CUSA00001");
+    remove(LOG_DIR "/classic-CUSA00001.auto");
+    g_bw = w; g_bh = h; g_is_neo = neo_then;
+    if (why) classic_memo_write(why, 0x80000000u);
+    g_is_neo = neo_now; g_pro_res_gt1080 = 0;
+    plugin_load_pro_hi();
+    remove(LOG_DIR "/classic-CUSA00001.auto");
+    return g_pro_res_gt1080;
+}
+static int case_hz4_pro_memo_fallback(void) {
+    ASSERT(pro_hi_after_memo("CANVAS RES", 3840u, 2160u, 1, 1) == 1);
+    ASSERT(pro_hi_after_memo("CANVAS RES", 2560u, 1440u, 1, 1) == 1);
+    ASSERT(pro_hi_after_memo("CANVAS RES", 1920u, 1200u, 1, 1) == 1);
+    g_cv_fail_need = 0x12345678u; g_cv_fail_free = 0x12345678u; g_cv_fail_short = 0x12345678u; g_cv_short_10th_mb = 2913u;
+    ASSERT(pro_hi_after_memo("CANVAS RES", 3840u, 2160u, 1, 1) == 1);   /* the longest line still fits the buffer */
+    g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0; g_cv_short_10th_mb = 0;
+    ASSERT(pro_hi_after_memo("CANVAS RES", 1280u, 720u, 1, 1) == 0);    /* the same tag, a small frame */
+    ASSERT(pro_hi_after_memo("CANVAS RES", 1600u, 900u, 1, 1) == 0);
+    ASSERT(pro_hi_after_memo("CANVAS NEO", 3840u, 2160u, 1, 1) == 0);
+    ASSERT(pro_hi_after_memo("CANVAS LOWMEM", 3840u, 2160u, 1, 1) == 0);
+    ASSERT(pro_hi_after_memo("CANVAS RES", 3840u, 2160u, 0, 1) == 0);   /* written outside Pro mode */
+    ASSERT(pro_hi_after_memo("CANVAS RES", 3840u, 2160u, 1, 0) == 0);   /* a base PS4 never looks */
+    ASSERT(pro_hi_after_memo(NULL, 3840u, 2160u, 1, 1) == 0);
+    g_is_neo = 0;
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         { "core", case_core },
@@ -799,6 +843,7 @@ int main(void) {
         { "hz3_band_title_probe_count", case_hz3_band_title_probe_count },
         { "hz3_60fps_title_back_within_5s", case_hz3_60fps_title_back_within_5s },
         { "hz3_inert_at_60hz", case_hz3_inert_at_60hz },
+        { "hz4_pro_memo_fallback", case_hz4_pro_memo_fallback },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
