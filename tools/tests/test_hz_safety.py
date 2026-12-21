@@ -47,6 +47,7 @@ fn_hz_revert = extract_func(MAIN_C, "static void hz_revert(void)")
 fn_hz_apply = extract_func(MAIN_C, "static int hz_apply_mode(")
 fn_hz_mon = extract_func(MAIN_C, "static void hz_monitor_step(int live_hz)")
 fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
+fn_med3 = extract_func(MAIN_C, "static uint32_t med3_u32(")
 hfr60_core = MAIN_C[MAIN_C.index("/* hfr60 regime core */"):MAIN_C.index("/* end hfr60 regime core */")]
 fn_launcher_rec = extract_func(LMAIN_C, "static void launcher_recover_hz_live(void)")
 
@@ -262,7 +263,7 @@ static void lg(const char *fmt, ...) {
 ''' + "\n".join([
     fn_fnv, fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read, fn_init_edid,
     fn_is_conf, fn_conf_save, fn_flush_conf, fn_conf_acc,
-    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, io_ticks, fn_cfg_save, hfr60_core, fn_launcher_rec,
+    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, io_ticks, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
 ]) + r'''
 
 static void write_hz_live_file(const VoHzLiveFile *hlf) {
@@ -489,7 +490,8 @@ static int case_core(void) {
         }
         ASSERT(any_probe == 0 && st.regime == 0);
 
-        /* (d) GPU-bound 30 fps game appearing fast-unpaced before probe: aborts probe in 4 slow frames and backs off */
+        /* (d) GPU-bound 30 fps game appearing fast-unpaced before probe: aborts probe in 4 slow frames and cools down
+           (r4 HZ-3: a fixed 120-frame cool-down, no back-off: 88 calls after the abort it has 32 frames left, not > 80) */
         memset(&st, 0, sizeof(st));
         int slow_starts = 0, prev_s = 0;
         for (int i = 0; i < 100; i++) {
@@ -499,9 +501,10 @@ static int case_core(void) {
             if (st.probe_rem && !prev_s) slow_starts++;
             prev_s = st.probe_rem != 0;
         }
-        ASSERT(slow_starts == 1 && st.regime == 0 && st.probe_rem == 0 && st.backoff >= 1u && st.cooldown > 80u);
+        ASSERT(slow_starts == 1 && st.regime == 0 && st.probe_rem == 0 && st.cooldown > 0u);
 
-        /* A.4: unpaced dt in 21.5..23.5 ms band (22500 us) over 1800 frames -> <= 6 probes (was 90) */
+        /* A.4: unpaced dt in 21.5..23.5 ms band (22500 us) over 1800 frames (was 90 probes). r4 HZ-3: <= 14, not <= 6:
+           the back-off that gave 4 also held a real 60 fps title at 30 for up to 40 s */
         memset(&st, 0, sizeof(st));
         int probe_starts = 0, prev_p = 0;
         for (int i = 0; i < 1800; i++) {
@@ -511,8 +514,8 @@ static int case_core(void) {
             if (st.probe_rem && !prev_p) probe_starts++;
             prev_p = st.probe_rem != 0;
         }
-        printf("hfr60 22.5ms band probes in 1800 frames: %d (backoff=%u)\n", probe_starts, st.backoff);
-        ASSERT(probe_starts <= 6 && st.regime == 0 && st.backoff == 4u);
+        printf("hfr60 22.5ms band probes in 1800 frames: %d\n", probe_starts);
+        ASSERT(probe_starts <= 14 && st.regime == 0);
     }
 
     return 0;
@@ -702,6 +705,88 @@ static int case_hz2_launcher(void) {
     return 0;
 }
 
+/* HZ-3: one game frame as tick() sees it. paced_own / free_own: the title's own time (us) at the 30 fps pace and when the
+   regime or a probe lifts it (a 30 fps title in the band looks faster while paced). Returns the frame's length. */
+typedef struct { Hfr60State st; uint32_t ring[3]; } HfrSim;
+static uint32_t hfr_frame(HfrSim *s, int ohz, uint32_t paced_own, uint32_t free_own) {
+    int lifted = s->st.regime || s->st.probe_rem;
+    uint32_t own = lifted ? free_own : paced_own, pace = lifted ? 16683u : 33366u;
+    uint32_t dtu = own > pace ? own : pace;
+    s->ring[0] = s->ring[1]; s->ring[1] = s->ring[2]; s->ring[2] = dtu;
+    hfr60_regime_step(&s->st, ohz, 1, 0, 0, lifted ? 2u : 4u, dtu, med3_u32(s->ring[0], s->ring[1], s->ring[2]), dtu - own);
+    return dtu;
+}
+static void hfr_sim_reset(HfrSim *s) {
+    memset(s, 0, sizeof(*s));
+    s->ring[0] = s->ring[1] = s->ring[2] = 33366u;
+}
+static int case_hz3_band_title_probe_count(void) {
+    static const uint32_t free_own[4] = { 21500u, 22500u, 23500u, 30000u };   /* the band, and the 4-slow-frames abort */
+    for (int k = 0; k < 4; k++) {
+        HfrSim s;
+        hfr_sim_reset(&s);
+        int starts = 0;
+        for (int i = 0; i < 1800; i++) {
+            uint32_t was = s.st.probe_rem;
+            (void)hfr_frame(&s, 120, 19366u, free_own[k]);
+            starts += s.st.probe_rem && !was;
+            ASSERT(s.st.regime == 0);
+        }
+        printf("hfr60 30 fps title, %u us unpaced: %d probes in 1800 frames\n", free_own[k], starts);
+        ASSERT(starts >= 1 && starts <= 14);
+    }
+    return 0;
+}
+static int case_hz3_60fps_title_back_within_5s(void) {
+    static const uint32_t free_own[3] = { 22500u, 30000u, 23500u };
+    uint64_t worst_us = 0;
+    int worst_fr = 0;
+    for (int k = 0; k < 3; k++) {
+        HfrSim base;
+        hfr_sim_reset(&base);
+        for (int i = 0; i < 6000; i++) (void)hfr_frame(&base, 120, 19366u, free_own[k]);   /* every probe has failed */
+        for (int phase = 0; phase < 1400; phase++) {   /* the title turns to a steady 16.7 ms at every phase of the cycle */
+            HfrSim s = base;
+            uint64_t t = 0;
+            int n = 0;
+            while (!s.st.regime && n < 5000) { t += hfr_frame(&s, 120, 16700u, 16700u); n++; }
+            if (t > worst_us) worst_us = t;
+            if (n > worst_fr) worst_fr = n;
+            for (int i = 0; i < 300; i++) (void)hfr_frame(&s, 120, 16700u, 16700u);
+            ASSERT(s.st.regime == 1);   /* and it stays there */
+            (void)hfr_frame(&base, 120, 19366u, free_own[k]);
+        }
+    }
+    /* after a heavy stretch threw it out of the regime */
+    HfrSim s;
+    hfr_sim_reset(&s);
+    s.st.regime = 1;
+    while (s.st.regime) (void)hfr_frame(&s, 120, 29000u, 29000u);
+    uint64_t t = 0;
+    while (!s.st.regime && t < 60000000ull) t += hfr_frame(&s, 120, 16700u, 16700u);
+    if (t > worst_us) worst_us = t;
+    printf("hfr60 60 fps title back in the regime: worst %.2f s, %d frames\n", (double)worst_us / 1e6, worst_fr);
+    ASSERT(worst_us <= 5000000ull && worst_fr <= 300);
+    return 0;
+}
+static int case_hz3_inert_at_60hz(void) {
+    Hfr60State zero;
+    memset(&zero, 0, sizeof(zero));
+    for (uint32_t own = 8000u; own <= 40000u; own += 500u) {
+        HfrSim s;
+        hfr_sim_reset(&s);
+        for (int i = 0; i < 400; i++) {
+            (void)hfr_frame(&s, 60, own, own);
+            ASSERT(memcmp(&s.st, &zero, sizeof(zero)) == 0);
+        }
+        /* a state left from 120 Hz is gone with the first 60 Hz frame */
+        for (int i = 0; i < 200; i++) (void)hfr_frame(&s, 120, own, own);
+        (void)hfr_frame(&s, 60, own, own);
+        ASSERT(memcmp(&s.st, &zero, sizeof(zero)) == 0);
+    }
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         { "core", case_core },
@@ -711,6 +796,9 @@ int main(void) {
         { "hz1_timeout_revert_and_marker", case_hz1_timeout_revert_and_marker },
         { "hz2_plugin_stale_marker", case_hz2_plugin_stale_marker },
         { "hz2_launcher", case_hz2_launcher },
+        { "hz3_band_title_probe_count", case_hz3_band_title_probe_count },
+        { "hz3_60fps_title_back_within_5s", case_hz3_60fps_title_back_within_5s },
+        { "hz3_inert_at_60hz", case_hz3_inert_at_60hz },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

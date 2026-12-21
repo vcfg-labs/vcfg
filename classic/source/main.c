@@ -10211,6 +10211,10 @@ static uint32_t b30_feed(uint64_t own_us)
 }
 
 /* hfr60 regime core */
+/* Game frames without a probe after a failed one or after leaving the regime. Fixed, no back-off: at the 33.4 ms pace a
+   game that turns to 60 fps is back in the regime in about 4.5 s at worst, and a 30 fps game that keeps failing the
+   probe spends 12 of 140 frames in it. */
+#define HFR60_COOLDOWN 120u
 typedef struct {
     int regime;
     uint32_t probe_rem;
@@ -10219,7 +10223,6 @@ typedef struct {
     uint32_t fast_unp;
     uint32_t probe_slow;
     uint32_t cooldown;
-    uint32_t backoff;
 } Hfr60State;
 
 static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int lock30_manual,
@@ -10231,7 +10234,6 @@ static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int
         st->probe_rem = 0u;
         st->in_cnt = st->out_cnt = st->fast_unp = st->probe_slow = 0u;
         st->cooldown = 0u;
-        st->backoff = 0u;
         return;
     }
     if (m3 < 21500u) {
@@ -10244,12 +10246,8 @@ static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int
             st->regime = 1;
             st->probe_rem = 0u;
             st->cooldown = 0u;
-            st->backoff = 0u;
         } else if (had_probe && st->probe_rem == 0u && !st->regime) {
-            uint32_t cd = 180u << (st->backoff < 4u ? st->backoff : 4u);
-            if (cd > 1200u) cd = 1200u;
-            st->cooldown = cd;
-            if (st->backoff < 4u) st->backoff++;
+            st->cooldown = HFR60_COOLDOWN;
         }
         return;
     }
@@ -10259,7 +10257,7 @@ static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int
             if (++st->out_cnt >= 16u) {
                 st->regime = 0;
                 st->out_cnt = 0u;
-                st->cooldown = 120u;
+                st->cooldown = HFR60_COOLDOWN;
                 st->fast_unp = 0u;
                 st->probe_slow = 0u;
             }
@@ -10282,21 +10280,15 @@ static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int
             if (++st->probe_slow >= 4u) {
                 st->probe_rem = 0u;
                 st->probe_slow = 0u;
-                uint32_t cd = 180u << (st->backoff < 4u ? st->backoff : 4u);
-                if (cd > 1200u) cd = 1200u;
-                st->cooldown = cd;
-                if (st->backoff < 4u) st->backoff++;
+                st->cooldown = HFR60_COOLDOWN;
             }
         } else {
             st->probe_slow = 0u;
         }
-        /* Expired without entering regime (e.g. unpaced dt in 21.5..23.5 ms): apply same cooldown/backoff. */
+        /* Expired without entering regime (e.g. unpaced dt in 21.5..23.5 ms): apply same cooldown. */
         if (st->probe_rem == 0u && !st->regime && st->cooldown == 0u) {
             st->probe_slow = 0u;
-            uint32_t cd = 180u << (st->backoff < 4u ? st->backoff : 4u);
-            if (cd > 1200u) cd = 1200u;
-            st->cooldown = cd;
-            if (st->backoff < 4u) st->backoff++;
+            st->cooldown = HFR60_COOLDOWN;
         }
         return;
     }
