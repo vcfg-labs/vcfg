@@ -24,6 +24,8 @@ zp_rearm, gv_zfg_target / gv_zfg_invalid, mv_confirmed_holding) and the real can
     locked: LOCKED at 1080p, 600 frames / 20 s, the last 10 s a menu without the scene depth: no scan starts, the
             target, its generation and 'proven' stay.
     tsharp: a complete scan where the game binds the same 1920x1080 depth through a T# with another pitch / tile: kept.
+    drs:    another size in each of 3 complete scans: dropped once and not taken again (scanner, gvcache) until two
+            scans in a row show the same size; two scans with one new size take it in place.
 """
 import pathlib
 import re
@@ -276,6 +278,12 @@ H_MAIN = r"""
 #define H_PITCH 2048u
 #define H_ALLOC 1152u
 static uint32_t h_dcb[8192], h_ndw;
+static uint32_t h_count(const char *s)
+{
+    uint32_t n = 0;
+    for (const char *p = g_log; (p = strstr(p, s)) != NULL; p++) n++;
+    return n;
+}
 /* one game frame: depth w x h (0 = none) in a 2048x1152 allocation + 16_16 FLOAT velocity, 140 GREATER draws, then a
    colour pass that samples both; tpitch / ttile: the T# the depth is sampled through (0 = not sampled) */
 static void h_build(uint32_t w, uint32_t h, uint32_t tpitch, uint32_t ttile)
@@ -403,6 +411,43 @@ static void h_tsharp(void)
     printf("H tsharp: T# pitch 6152 / tile 14 over the same 1920x1080 depth in one complete scan: target kept, same generation\n");
 }
 
+static void h_drs(void)
+{
+    static const uint32_t sz[5][2] = { { 1728u, 972u }, { 1600u, 900u }, { 1792u, 1008u }, { 1664u, 936u }, { 1536u, 864u } };
+    uint32_t w, h, gen;
+    h_start();
+    uint32_t zgen = Z.gen, lost = Z.lost;
+    log_clear();
+    for (int k = 0; k < 2; k++) {                    /* two sizes in two scans: nothing is decided yet */
+        h_scan(sz[k][0], sz[k][1], H_PITCH, 0u);
+        ASSERT(Z.ok == 1 && Z.gen == zgen && Z.w == 1920u && Z.h == 1080u && !log_seen("lost identity"));
+    }
+    h_scan(sz[2][0], sz[2][1], H_PITCH, 0u);         /* the third: dropped, not taken again by the same scan */
+    ASSERT(Z.ok == 0 && Z.id == 0 && !ZP.ok && Z.lost == lost + 1u && !h_zread(&w, &h, &gen));
+    for (int k = 3; k < 7; k++) {                    /* it goes on: the canvas stays without the depth */
+        h_scan(sz[k % 5][0], sz[k % 5][1], H_PITCH, 0u);
+        for (int i = 0; i < 100; i++) { g_now += 10000u; gv_io_tick(); ASSERT(!Z.ok && !h_zread(&w, &h, &gen)); }
+    }
+    ASSERT(Z.lost == lost + 1u && h_count("lost identity") == 1u);
+    ASSERT(h_count("lost identity (another size in each of 3 game scans)") == 1u);
+    h_scan(1472u, 828u, H_PITCH, 0u);                /* the size settles: taken in the second scan that shows it */
+    ASSERT(!Z.ok);
+    h_scan(1472u, 828u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.drs_n == 0u && h_zread(&w, &h, &gen) && w == 1472u && h == 828u);
+    /* two scans with one new size: resized in place, same generation (the rule before this case) */
+    h_start();
+    zgen = Z.gen;
+    uint32_t seq = Z.drs_seq;
+    log_clear();
+    h_scan(1728u, 972u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.w == 1920u && Z.gen == zgen && Z.drs_seq == seq);
+    h_scan(1728u, 972u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.w == 1728u && Z.h == 972u && Z.gen == zgen && Z.drs_seq == seq + 2u);
+    ASSERT(h_count("DRS resized in place") == 1u && !log_seen("lost identity"));
+    printf("H drs: another size in each of 3 scans -> dropped once, not taken again until two scans agree; one new size "
+           "in two scans -> resized in place\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
@@ -410,6 +455,7 @@ int main(int argc, char **argv)
     g_host_lo1 = (uintptr_t)h_dcb; g_host_hi1 = g_host_lo1 + sizeof(h_dcb);
     if (!strcmp(argv[2], "locked")) h_locked();
     else if (!strcmp(argv[2], "tsharp")) h_tsharp();
+    else if (!strcmp(argv[2], "drs")) h_drs();
     else ASSERT(0 && "unknown case");
     return 0;
 }
@@ -423,7 +469,7 @@ def part_h() -> None:
     sm.DRIVER_C = sm.DRIVER_C[:sm.DRIVER_C.index(cut)] + H_MAIN
     built = sm.build_driver()
     failed = []
-    for case in ("locked", "tsharp"):
+    for case in ("locked", "tsharp", "drs"):
         bb = sm.OUT / f"bb_{case}"
         shutil.rmtree(bb, ignore_errors=True)   # gvcache / gvw files of the run before
         bb.mkdir(parents=True)

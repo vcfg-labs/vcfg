@@ -551,7 +551,7 @@ static struct {
     volatile uint32_t drs_seq;                   // even = stable (in-place DRS w/h updates keep Z.gen)
     volatile int ok, want_scan, id;
     pm4_desc_t d; uint64_t addr; uint32_t w, h; int zrev;
-    uint32_t drs_w, drs_h, drs_n;                // IO thread: 2-scan DRS hysteresis
+    uint32_t drs_w, drs_h, drs_n;                // IO thread: DRS size seen but not taken yet, different sizes in a row
     uint32_t found, lost, id_miss;
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
     int seeded;                                              // the target came from gvcache (IO thread writes)
@@ -4304,7 +4304,13 @@ static void probe_scan(void)
         int cur_use = cur_ok && z_drs_usable_wh(Z.w, Z.h, Z.d.fmt);
         const char *zkeep = NULL;
         if (same) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = zg_cur; Z.id_miss = 0u; }
-        else if (cur_use || (cur_ok && !new_use)) {
+        else if (Z.drs_n && z->base == Z.addr && (cur_ok || z->w != Z.drs_w || z->h != Z.drs_h)) {
+            // DRS, the size is not settled: gvz_check_identity decides while the target is there; after it dropped the
+            // target, the address is taken again once two scans in a row show the same size
+            if (!cur_ok) { Z.drs_w = z->w; Z.drs_h = z->h; }
+            g_zsw_addr = 0; g_zsw_n = 0;
+            zkeep = "its size changes from scan to scan (DRS)";
+        } else if (cur_use || (cur_ok && !new_use)) {
             int cur_here = 0;
             for (uint32_t i = 0; i < f->nrt; i++)
                 cur_here |= f->rt[i].d.depth && f->rt[i].base == Z.addr && z_tested(&f->rt[i]) > 0u;
@@ -5321,7 +5327,8 @@ static void gvc_tick(uint64_t now)
     if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
     if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
-    if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
+    if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
+        !(Z.drs_n && GC.z.addr == Z.addr)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }
 // ---- gvcache end
 
@@ -5406,6 +5413,7 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
     if (!g_zfg || !complete_game_scan || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
     int exact_match = 0, diff_d = 0, drs_cand = 0;
     uint32_t drs_w = 0u, drs_h = 0u;
+    const char *why = NULL;   // set: the target is dropped
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         if (!r->d.depth || r->base != Z.addr) continue;
@@ -5438,9 +5446,10 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u;
     } else if (drs_cand) {
         Z.id_miss = 0u;
-        if (Z.drs_w == drs_w && Z.drs_h == drs_h) Z.drs_n++;
-        else { Z.drs_w = drs_w; Z.drs_h = drs_h; Z.drs_n = 1u; }
-        if (Z.drs_n >= 2u) {
+        if (Z.drs_w != drs_w || Z.drs_h != drs_h) {
+            Z.drs_w = drs_w; Z.drs_h = drs_h;
+            if (++Z.drs_n >= 3u) why = "another size in each of 3 game scans";
+        } else {
             /* Update w/h under Z.drs_seq without bumping Z.gen so cv_zcheck preserves CV_Z_PROVEN across DRS resizes. */
             __atomic_add_fetch(&Z.drs_seq, 1u, __ATOMIC_ACQ_REL);
             Z.w = drs_w;
@@ -5457,15 +5466,18 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
                (unsigned long long)Z.addr, drs_w, drs_h);
         }
     } else if (diff_d || ++Z.id_miss >= 2u) {
+        why = diff_d ? "another size / format at its address" : "absent in 2 game scans";
+        Z.drs_n = 0u;
+    }
+    if (why) {   // Z.drs_n stays 3 after a size that never settled: see probe_scan and gvc_tick
         uint32_t zg = z_write_begin();
         __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
-        Z.seeded = 0; Z.id_miss = 0u; Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u; ZP.ok = 0;
+        Z.seeded = 0; Z.id_miss = 0u; Z.drs_w = 0u; Z.drs_h = 0u; ZP.ok = 0;
         uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
         z_write_end(zg);
-        lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr,
-           diff_d ? "another size / format at its address" : "absent in 2 game scans", lost);
+        lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
     }
 }
 // usable_only: 1 = 1920x1080 first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
