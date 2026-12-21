@@ -439,6 +439,7 @@ static void vp_resolve_kernel_fns(FnPthreadCreate *out_create, FnPthreadDetach *
         }
     }
 }
+#endif /* !VP_HOST_TEST */
 
 typedef struct {
     VpJbBackup jb_orig;
@@ -495,6 +496,7 @@ typedef struct {
     uint64_t seq_step_end_us;
 } VpDaemon;
 
+#ifndef VP_HOST_TEST
 static void vp_notify(VpDaemon *d, const char *text)
 {
     if (!d->fn_notif || !text) return;
@@ -816,6 +818,14 @@ static void vp_pump_pad(VpDaemon *d, uint64_t now)
     d->last_sent_l2 = d->cur_l2; d->last_sent_r2 = d->cur_r2;
     d->has_sent_first = 1;
 }
+#else
+static uint64_t vp_now_us(void) { return 1000000ULL; }
+static int vp_init_subsys(VpDaemon *d) { (void)d; return 0; }
+static int vp_open_pad(VpDaemon *d, int merge, int pulse) { (void)d; (void)merge; (void)pulse; return 0; }
+static void vp_close_pad(VpDaemon *d) { d->vhandle = -1; }
+static void vp_pump_pad(VpDaemon *d, uint64_t now) { (void)d; (void)now; }
+static void vp_notify(VpDaemon *d, const char *text) { (void)d; (void)text; }
+#endif /* !VP_HOST_TEST */
 
 static void vp_handle_cmd(VpDaemon *d, char *cmd, char *reply, int reply_cap, int *quit_out)
 {
@@ -965,6 +975,7 @@ static void vp_handle_cmd(VpDaemon *d, char *cmd, char *reply, int reply_cap, in
     sb_s(&sb, "ERR UNKNOWN_CMD\n");
 }
 
+#ifndef VP_HOST_TEST
 static const char k_thr_name[] = "vcfg_vpad";
 
 static void *vp_worker_thread(void *arg)

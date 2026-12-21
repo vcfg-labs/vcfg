@@ -4054,13 +4054,8 @@ static void scan_small_note(uint32_t draws, int miss)
         lg("GVP small frame in %u scans in a row (logo / menu / loading?): no retry on the next frame, next scan in "
            "%u s at the earliest\n", P.small, (unsigned)(scan_small_pause_us(P.small) / 1000000u));
 }
-static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt)
-{
-    if (fmt < 1u || fmt > 3u) return 0;
-    if (w < 1280u || w > 3840u || h < 720u || h > 2160u) return 0;
-    uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
-    return (a >= b ? a - b : b - a) * 10u <= b;
-}
+static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt);
+static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan);
 static void probe_scan(void)
 {
     late_report();
@@ -4255,58 +4250,7 @@ static void probe_scan(void)
     // the canvas cannot read, kept the old address for as long as its memory stayed mapped). The same address with the
     // same size and format: present. The same address with another size or format: a different surface, dropped at
     // once (the canvas would read the new resource by the old descriptor). Absent: two complete scans in a row.
-    if (g_zfg && !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
-        int same_d = 0, diff_d = 0, did_drs = 0;
-        uint32_t drs_w = 0u, drs_h = 0u;
-        for (uint32_t i = 0; i < f->nrt; i++) {
-            const pm4_rt_t *r = &f->rt[i];
-            if (!r->d.depth || r->base != Z.addr) continue;
-            // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one
-            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) {
-                same_d = 1;
-            } else {
-                uint32_t r_tt = 0u, r_tp = 0u;
-                int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
-                uint32_t r_pitch = tok ? r_tp : r->d.pitch;
-                uint32_t r_tile = tok ? r_tt : r->d.tile;
-                if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt &&
-                    r_pitch == Z.d.pitch && r_tile == Z.d.tile &&
-                    z_tested(r) > 0u && z_rev_of(r) == Z.zrev &&
-                    (r->w != Z.w || r->h != Z.h) && z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
-                    same_d = 1;
-                    did_drs = 1;
-                    drs_w = r->w;
-                    drs_h = r->h;
-                } else {
-                    diff_d = 1;
-                }
-            }
-        }
-        if (same_d) {
-            Z.id_miss = 0u;
-            if (did_drs) {
-                uint32_t zg = z_write_begin();
-                Z.w = drs_w;
-                Z.h = drs_h;
-                Z.id_miss = 0u;
-                z_write_end(zg);
-                g_zsw_addr = 0; g_zsw_n = 0;
-                g_zsw_gen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-                lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (Z.id kept)\n",
-                   (unsigned long long)Z.addr, drs_w, drs_h);
-            }
-        } else if (diff_d || ++Z.id_miss >= 2u) {
-            uint32_t zg = z_write_begin();
-            __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
-            Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
-            uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
-            z_write_end(zg);
-            lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr,
-               diff_d ? "another size / format at its address" : "absent in 2 game scans", lost);
-        }
-    }
+    gvz_check_identity(f, !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS);
     int bz = z_pick(f);   // depthfix: TAA-read depth first, then the geometry pass / score
     if (bz < 0) {
         if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0; }
@@ -5435,13 +5379,70 @@ static int z_usable_1080(const pm4_rt_t *z)
 {
     return !(z->flags & PM4RT_MSAA) && z->w == 1920u && z->h == 1080u && (z->d.fmt >= 1u && z->d.fmt <= 3u);
 }
+static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt)
+{
+    if (fmt < 1u || fmt > 3u) return 0;
+    if (w < 1280u || w > 3840u || h < 720u || h > 2160u) return 0;
+    uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
+    return (a >= b ? a - b : b - a) * 10u <= b;
+}
 static int z_usable(const pm4_rt_t *z)
 {
-    if (z->flags & PM4RT_MSAA) return 0;
-    if (z->d.fmt < 1u || z->d.fmt > 3u) return 0;
-    if (z->w < 1280u || z->w > 3840u || z->h < 720u || z->h > 2160u) return 0;
-    uint64_t a = (uint64_t)z->w * 9u, b = (uint64_t)z->h * 16u;
-    return (a >= b ? a - b : b - a) * 10u <= b;
+    return !(z->flags & PM4RT_MSAA) && z_drs_usable_wh(z->w, z->h, z->d.fmt);
+}
+static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
+{
+    if (!g_zfg || !complete_game_scan || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
+    int same_d = 0, diff_d = 0, did_drs = 0;
+    uint32_t drs_w = 0u, drs_h = 0u;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if (!r->d.depth || r->base != Z.addr) continue;
+        // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one
+        if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) {
+            same_d = 1;
+        } else {
+            uint32_t r_tt = 0u, r_tp = 0u;
+            int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
+            uint32_t r_pitch = tok ? r_tp : r->d.pitch;
+            uint32_t r_tile = tok ? r_tt : r->d.tile;
+            if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt &&
+                r_pitch == Z.d.pitch && r_tile == Z.d.tile &&
+                z_tested(r) > 0u && z_rev_of(r) == Z.zrev &&
+                (r->w != Z.w || r->h != Z.h) && z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
+                same_d = 1;
+                did_drs = 1;
+                drs_w = r->w;
+                drs_h = r->h;
+            } else {
+                diff_d = 1;
+            }
+        }
+    }
+    if (same_d) {
+        Z.id_miss = 0u;
+        if (did_drs) {
+            uint32_t zg = z_write_begin();
+            Z.w = drs_w;
+            Z.h = drs_h;
+            Z.id_miss = 0u;
+            z_write_end(zg);
+            g_zsw_addr = 0; g_zsw_n = 0;
+            g_zsw_gen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+            lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (Z.id kept)\n",
+               (unsigned long long)Z.addr, drs_w, drs_h);
+        }
+    } else if (diff_d || ++Z.id_miss >= 2u) {
+        uint32_t zg = z_write_begin();
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+        Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
+        uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+        z_write_end(zg);
+        lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr,
+           diff_d ? "another size / format at its address" : "absent in 2 game scans", lost);
+    }
 }
 // usable_only: 1 = 1920x1080 first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)

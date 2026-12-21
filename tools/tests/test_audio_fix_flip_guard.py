@@ -381,15 +381,15 @@ static volatile fg_config_t g_cfg;
 static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
-static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_cv_c236;
+static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
 static volatile int g_ov_only, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static uint32_t fg_eff_mult_now(void) { return 2u; }
 static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
 static int beta_default(const char *name) { (void)name; return 0; }
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
-static volatile int g_detected_60fps, g_gv_cal_winner = -1;
-static int native60_blocks_fg(void) { return g_detected_60fps && g_cfg.fps_lock != 30; }
+static volatile int g_detected_60fps, g_gv_cal_winner = -1, g_out_hz = 60, g_hz_last_err, g_auto_route;
+__REAL_N60__
 static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
 static volatile int g_opt_notex, g_opt_notpg, g_opt_noanc, g_opt_notp, g_opt_nomf, g_opt_nofgk;
@@ -521,9 +521,10 @@ class AudioFixMenu(unittest.TestCase):
             "static void load_early_adapt_cfg(", "static void cfg_reload_from_disk(int force)",
             "static void cfg_save_game_ini(void)")])
         square = braced_block(MAIN, "    if (edge & PAD_SQUARE) {")
+        n60 = extract_function(MAIN, "static inline int hfr_allows_60fps_fg(void)") + "\n" + extract_function(MAIN, "static inline int native60_blocks_fg(void)")
         with tempfile.TemporaryDirectory() as td:
             src = (SAVE.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns)
-                   .replace("__SQUARE__", square).replace("__LOG_DIR__", td))
+                   .replace("__REAL_N60__", n60).replace("__SQUARE__", square).replace("__LOG_DIR__", td))
             cls.r = rows(compile_and_run(src))
 
     def test_early_window(self) -> None:

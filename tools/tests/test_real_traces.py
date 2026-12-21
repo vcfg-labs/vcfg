@@ -18,9 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
-_oa_s = HOOKS_H.index("#ifndef VCFG_OWN_ALLOC_DEFINED")
-_oa_e = HOOKS_H.index("#endif", _oa_s) + len("#endif")
-REAL_OWN_ALLOC_C = HOOKS_H[_oa_s:_oa_e]
+REAL_OWN_ALLOC_C = (ROOT / "classic" / "source" / "own_alloc.h").read_text(encoding="utf-8")
 TWO_BUF_H = (ROOT / "classic" / "source" / "two_buffer_test.h").read_text(encoding="utf-8")
 FG8_H = (ROOT / "classic" / "source" / "fg8_table.h").read_text(encoding="utf-8")
 FAMILIES_H = (ROOT / "overlay" / "title_families.h").read_text(encoding="utf-8")
@@ -2111,7 +2109,8 @@ def build_and_run(traces: list[dict], stem: str, check: bool) -> subprocess.Comp
     full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
     full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
     full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c.replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
+    full_c = re.sub(r'#define OWN_ALLOC_ON_OVERFLOW\(\)[^\n]*\n', '', full_c)
+    source.write_text(full_c.replace('#include "own_alloc.h"', REAL_OWN_ALLOC_C).replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(
         [

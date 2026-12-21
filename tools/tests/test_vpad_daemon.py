@@ -16,6 +16,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 TEST_C = r'''
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 #define VP_HOST_TEST 1
 #include "vpad_daemon.c"
 #include "pad.h"
@@ -52,14 +53,22 @@ int main(void) {
         printf("FAIL vp_fill_pad_packet\n");
         bad = 1;
     }
-    /* Atomic SEQ parse: malformed token must leave existing output array untouched */
-    VpStep saved[2];
-    saved[0].hold_ms = 777; saved[0].buttons = DS4_BTN_CROSS;
-    saved[1].hold_ms = 888; saved[1].buttons = DS4_BTN_CIRCLE;
-    VpStep tmp[8];
-    int nbad = vp_parse_seq("2 100,4000,128,128,128,128,0,0 BOGUS", tmp, 8);
-    if (nbad > 0 || saved[0].hold_ms != 777 || saved[1].hold_ms != 888) {
-        printf("FAIL atomic seq parse\n");
+    /* Atomic SEQ via real vp_handle_cmd on a live VpDaemon with an active 2-step SEQ */
+    VpDaemon d;
+    vp_zero(&d, sizeof(d));
+    d.vhandle = 1;
+    d.seq[0].hold_ms = 777; d.seq[0].buttons = DS4_BTN_CROSS;
+    d.seq[1].hold_ms = 888; d.seq[1].buttons = DS4_BTN_CIRCLE;
+    d.seq_len = 2; d.seq_idx = 0; d.cur_btn = DS4_BTN_CROSS;
+    char cmd[] = "SEQ 2 100,4000,128,128,128,128,0,0 BOGUS";
+    char reply[256];
+    int quit = 0;
+    vp_handle_cmd(&d, cmd, reply, sizeof(reply), &quit);
+    if (strncmp(reply, "ERR SEQ syntax", 14) != 0 ||
+        d.seq_len != 2 || d.seq[0].hold_ms != 777 || d.seq[0].buttons != DS4_BTN_CROSS ||
+        d.seq[1].hold_ms != 888 || d.seq[1].buttons != DS4_BTN_CIRCLE ||
+        d.cur_btn != DS4_BTN_CROSS || quit != 0) {
+        printf("FAIL live vp_handle_cmd atomic seq: reply=%s len=%d\n", reply, d.seq_len);
         bad = 1;
     }
     printf(bad ? "test_vpad_daemon: FAIL\n" : "test_vpad_daemon: PASS (OrbisPadData=%zu bytes exact)\n", sizeof(VpPadData));

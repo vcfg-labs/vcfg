@@ -23,10 +23,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
-# Real own_alloc block from debug_hooks.h
-_oa_s = HOOKS_H.index("#ifndef VCFG_OWN_ALLOC_DEFINED")
-_oa_e = HOOKS_H.index("#endif", _oa_s) + len("#endif")
-REAL_OWN_ALLOC_C = HOOKS_H[_oa_s:_oa_e]
+# Single shared own_alloc implementation from classic/source/own_alloc.h
+REAL_OWN_ALLOC_C = (ROOT / "classic" / "source" / "own_alloc.h").read_text(encoding="utf-8")
 
 
 def extract_between(src: str, start_marker: str, end_marker: str) -> str:
@@ -124,7 +122,10 @@ HARNESS_C = r"""
 
 typedef int64_t off_t;
 typedef struct { void *FunctionPtr; } Detour;
-static int scePthreadGetthreadid(void) { return 1001; }
+static int g_fake_tid = 1001;
+static int g_ovf_log_calls = 0;
+static int scePthreadGetthreadid(void) { return g_fake_tid; }
+#define OWN_ALLOC_ON_OVERFLOW() (g_ovf_log_calls++)
 int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize);
 
 extern void *memset(void *, int, size_t);
@@ -2445,6 +2446,71 @@ static void test_crisis_release_guards(void)
     g_vo_unreg_fail_slot = -1;
 }
 
+static void test_own_alloc_multithread_and_shave_tail(void)
+{
+    /* 1) 2-thread isolation: tid 1001 active does NOT mark tid 2002 as own */
+    g_fake_tid = 1001;
+    own_alloc_inc();
+    ASSERT(own_alloc_now() == 1);
+    g_fake_tid = 2002;
+    ASSERT(own_alloc_now() == 0);
+    g_fake_tid = 1001;
+    own_alloc_dec();
+    ASSERT(own_alloc_now() == 0 && g_own_alloc == 0 && g_own_alloc_ovf == 0);
+
+    /* 2) 17-thread overflow + once-latched callback + full drain */
+    g_ovf_log_calls = 0;
+    g_own_alloc_ovf_logged = 0;
+    for (int t = 100; t < 118; t++) {
+        g_fake_tid = t;
+        own_alloc_inc();
+    }
+    ASSERT(g_own_alloc_ovf == 2 && g_ovf_log_calls == 1);
+    g_fake_tid = 999;
+    ASSERT(own_alloc_now() == 1); /* global fallback active during overflow */
+    for (int t = 117; t >= 100; t--) {
+        g_fake_tid = t;
+        own_alloc_dec();
+    }
+    ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
+    g_fake_tid = 999;
+    ASSERT(own_alloc_now() == 0);
+    g_fake_tid = 1001;
+
+    /* 3) E1 live shave-tail regression: release_early_mem / free_dm_block and crisis_release_mid_reserve
+       inside an active shaved arena tail must NOT steal or corrupt the game's shaved flex tail */
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
+    ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
+    g_pre_size = 0x800000u;
+    long pre_e1 = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F008000u, 0x4000u, 3, &pre_e1) == 0);
+    own_alloc_dec();
+    long p_e1 = 0;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0xDFE000u, 0x4000u, 3, &p_e1) == 0);
+    ASSERT(g_shave_n == 1 && g_shaves[0].real_len == 0x7F8000u && g_shaves[0].orig_len == 0xDFE000u);
+    void *va_e1 = (void *)0x1209000000ULL;
+    ASSERT(sceKernelMapDirectMemory(&va_e1, 0xDFE000u, 0x33, 0x10, p_e1, 0x4000u) == 0);
+    ASSERT(g_flex_vmap_n == 1);
+    long tail_phys_before = g_flex_vmap[0].phys_start;
+    uintptr_t tail_va_before = g_flex_vmap[0].va_start;
+    uintptr_t tail_ve_before = g_flex_vmap[0].va_end;
+    g_mbuf_state = 1;
+    release_early_mem();
+    ASSERT(g_pre_mem == NULL && g_own_alloc == 0 && g_own_alloc_ovf == 0);
+    ASSERT(g_shave_n == 1 && g_flex_vmap_n == 1 &&
+           g_flex_vmap[0].phys_start == tail_phys_before &&
+           g_flex_vmap[0].va_start == tail_va_before &&
+           g_flex_vmap[0].va_end == tail_ve_before);
+    crisis_release_mid_reserve();
+    ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
+    ASSERT(g_shave_n == 1 && g_flex_vmap_n == 1 &&
+           g_flex_vmap[0].phys_start == tail_phys_before &&
+           g_flex_vmap[0].va_end == tail_ve_before);
+}
+
 int main(void)
 {
     test_flex_gpu_fallback_and_alignment();
@@ -2458,7 +2524,8 @@ int main(void)
     test_fg_submit_hibernation_race();
     test_valve_submitter_timeout_frees_nothing();
     test_cusa01967_cache_probe_passthrough();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 10 suites passed\n");
+    test_own_alloc_multithread_and_shave_tail();
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 11 suites passed\n");
     return 0;
 }
 """
@@ -2518,7 +2585,8 @@ def main() -> None:
     full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
     full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
     full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c.replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
+    full_c = re.sub(r'#define OWN_ALLOC_ON_OVERFLOW\(\)\s*STAGE\([^\n]*\n', '', full_c)
+    source.write_text(full_c.replace('#include "own_alloc.h"', REAL_OWN_ALLOC_C).replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     clang_exe = llvm / "clang.exe"
     if clang_exe.exists():

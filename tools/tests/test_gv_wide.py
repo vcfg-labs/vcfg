@@ -322,6 +322,9 @@ int main(void)
     uint32_t t[8], by, gen; uint64_t ad; float sc, dd[4];
 
     /* without the flag: the half-resolution candidate is refused, as on the console (CUSA05571 trace) */
+    /* Base gvw_hyps_sz path (g_gvwide_ext = 0): gv.c now defaults g_gvwide_ext = 1, so verify the base
+       8/6/2 hypothesis table unchanged with g_gvwide_ext = 0 first, then test g_gvwide_ext = 1 below. */
+    g_gvwide_ext = 0;
     reset(0);
     scan(&half, 1);
     ASSERT(!V.ok && !gv_mvfg_target(t, &ad, &by, &gen, &sc) && gv_mvfg_wide(dd) == 0);
@@ -394,6 +397,32 @@ int main(void)
     no[2].flags |= 0x80u;
     scan(no, 3);
     ASSERT(!V.ok);
+    /* P2 #17: exercise real gv.c *_ext paths (g_gvwide_ext = 1) end-to-end */
+    g_gvwide_ext = 1;
+    reset(1);
+    scan(&half, 1);
+    ASSERT(V.ok && V.wide && V.addr == A && V.nhyp == 15);
+    for (int k = 1; k < 15; k++) { gv_mvfg_invalid(); sim_now += 2000000u; scan(&half, 1); ASSERT(V.ok && V.hyp == k); }
+    gv_mvfg_invalid(); sim_now += 2000000u; scan(&half, 1);
+    ASSERT(!V.ok && g_mvw_gaveup);
+    reset(1);
+    pm4_rt_t disp_f = cand(B, 1920, 1080, 7, 500);
+    scan(&disp_f, 1);
+    ASSERT(V.ok && V.wide && V.addr == B && V.nhyp == 11);
+    reset(1);
+    scan(&un, 1);
+    ASSERT(V.ok && V.wide && V.nhyp == 6);
+    reset(1);
+    pm4_rt_t s32 = cand(A, 1920, 1080, 1, 500); s32.d.fmt = 11u;
+    g_taa_vel = 0u; scan(&s32, 1); ASSERT(!V.ok);
+    g_taa_vel = A;  scan(&s32, 1); ASSERT(V.ok && V.wide && V.addr == A && V.nhyp == 8);
+    g_taa_vel = 0u;
+    reset(1);
+    pm4_rt_t rgba16 = cand(A, 1920, 1080, 7, 500); rgba16.d.fmt = 12u;
+    g_taa_vel = 0u; scan(&rgba16, 1); ASSERT(!V.ok);
+    g_taa_vel = A;  scan(&rgba16, 1); ASSERT(V.ok && V.wide && V.addr == A && V.nhyp == 11);
+    g_taa_vel = 0u;
+    g_gvwide_ext = 0;
     /* the zero-vector check */
     float st[256];
     for (int j = 0; j < 64; j++) { st[4*j] = .1f; st[4*j+1] = .1f; st[4*j+2] = 0.f; st[4*j+3] = .5f; }
@@ -724,28 +753,51 @@ B22_NEW_DEFS = {
     "CV_LOWBIT", "CV_INT8W", "CV_FT_VBUF", "CV_FT_CTRL", "CV_FT_MID0", "CV_FT_MID1",
     "CV_FLOW_T_PASS", "CV_GATHER_T_PASS", "CV_FLOW_T_CLEAR_PASS", "CV_FT_KEY_BYTES", "CV_FT_BUF_BYTES",
 }
+B22_CHANGED_SHADERS = {
+    "block0_down0", "block1_down0", "block1_down1", "block1_head", "block1_res0", "block1_res1", "block1_res2",
+    "block1_res3", "block1_res4", "block1_res5", "block1_res6", "block1_res7", "block2_down0", "block2_down1",
+    "block2_head", "block2_res0", "block2_res1", "block2_res2", "block2_res3", "block2_res4", "block2_res5",
+    "block2_res6", "block2_res7", "block3_down1", "block3_res0", "block3_res1", "block3_res2", "block3_res3",
+    "block3_res4", "block3_res5", "block3_res6", "block3_res7", "c2_out", "c2_out_720", "depth_near",
+    "gmv_gather", "gmv_gather_720", "gmv_resolve", "gmv_splat", "gmv_splat_w", "hud_anchor", "pc_cell",
+    "pc_feat", "pc_feat_y", "pc_out", "pc_out_720", "pc_out_720_y", "pc_out_y", "screen_gather",
+    "screen_gather_720", "tr_gather_fast", "tr_gather_fast_720", "tr_mix_mask", "zero_q",
+}
+B22_CHANGED_DEFS = {
+    "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES", "CV_COUNT", "CV_DEPTH_A_OFFSET",
+    "CV_DEPTH_B_OFFSET", "CV_HY_COUNT", "CV_PC_WB_PCL_OFFSET", "CV_POOL_BYTES", "CV_TABLE_BYTES",
+}
 
 
 def b22_post_ownflow_delta(plan_cur: str, sh_cur: dict) -> tuple:
     """Post-36c863fa validation: pc_feat geom1+batch, SUB3, depth_mbs chunked barrier, sf_kind stationary protection,
-    and 6 arbitrary-t HFR shaders (flow_t / gather_t + 720 / _y variants), then step back to 36c863fa so the full
-    historical delta chain down to 3121338 continues to verify."""
+    and 7 arbitrary-t HFR shaders (flow_t / gather_t + 720 / _y variants + flow_t_clear), then step back to 36c863fa
+    so the full historical delta chain down to 3121338 continues to verify."""
     plan_b = git_show("classic/source/canvas_plan.h", POST_OWNFLOW_BASE)
     sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", POST_OWNFLOW_BASE))
     if plan_b == plan_cur and sh_b == sh_cur:
         return plan_b, sh_b
     assert set(sh_cur) - set(sh_b) == B22_HFR_NEW_SHADERS and not (set(sh_b) - set(sh_cur)), set(sh_cur) ^ set(sh_b)
+    # P2 #21b: pin exact set of modified shaders (prevents silent unintended shader changes vs 36c863fa)
+    changed = sorted(k for k in sh_b if sh_b[k] != sh_cur[k])
+    assert set(changed) == B22_CHANGED_SHADERS, (set(changed) ^ B22_CHANGED_SHADERS)
     for sname, words in sh_cur.items():
         assert "0x7fc00000" not in words.lower(), f"{sname}: compiled qNaN literal 0x7fc00000"
     db, dc = defines(plan_b), defines(plan_cur)
     assert set(dc) - set(db) == B22_NEW_DEFS and not (set(db) - set(dc)), (set(dc) - set(db), set(db) - set(dc))
+    chg_defs = {k for k in db if db[k] != dc[k]}
+    assert chg_defs == B22_CHANGED_DEFS, (chg_defs ^ B22_CHANGED_DEFS)
+    for b in ("static const uint8_t cv_mv_order[]", "static const uint8_t cv_pc_order[]",
+              "static const uint8_t cv_c2_order[]", "static const uint32_t cv_pc_buf[][2]",
+              "static const uint32_t cv_pc_buf_pcl[][2]"):
+        assert block(plan_b, b) == block(plan_cur, b), b
     d_head = defines(git_show("classic/source/canvas_plan.h", "ca09fce"))
     assert dc["CV_POOL_BYTES"] == d_head["CV_POOL_BYTES"], (dc["CV_POOL_BYTES"], d_head["CV_POOL_BYTES"])
     assert u(dc["CV_TABLE_BYTES"]) <= 0xE80, dc["CV_TABLE_BYTES"]
     main_end = max(int(x[6]) + int(x[1]) for x in re.findall(PASS_RE, block(plan_cur, "cv_pass[]") + block(plan_cur, "cv_passw[]")))
     assert main_end <= u(dc["CV_DEPTH_A_OFFSET"]) - u(dc["CV_CODE_OFFSET"]), main_end
     print(f"canvas plan / shaders vs {POST_OWNFLOW_BASE}: +{len(B22_HFR_NEW_SHADERS)} HFR arbitrary-t shaders, "
-          f"main code {main_end} <= {u(dc['CV_DEPTH_A_OFFSET']) - u(dc['CV_CODE_OFFSET'])}, pool {dc['CV_POOL_BYTES']} == ca09fce")
+          f"{len(changed)} pinned modified, main code {main_end} <= {u(dc['CV_DEPTH_A_OFFSET']) - u(dc['CV_CODE_OFFSET'])}, pool {dc['CV_POOL_BYTES']} == ca09fce")
     return plan_b, sh_b
 
 
@@ -1057,19 +1109,20 @@ def part_g_ext_formats() -> None:
     gv_src = (SRC / "gvwide.c").read_text(encoding="utf-8")
     out = run_c("gvwide_ext", HARNESS + gv_src + r"""
 int main(void) {
-    assert(gvw_bpp_ext(5u, 7u) == 4u);
-    assert(gvw_bpp_ext(11u, 7u) == 8u);
-    assert(gvw_bpp_ext(11u, 1u) == 8u);
-    assert(gvw_bpp_ext(12u, 7u) == 8u);
-    assert(gvw_bpp_ext(12u, 1u) == 8u);
-    assert(gvw_bpp_ext(12u, 0u) == 8u);
-    assert(gvw_eligible_ext(0u, 11u, 1u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) == GVW_OK);
-    assert(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) != GVW_OK);
-    assert(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 1) == GVW_OK);
+    ASSERT(gvw_bpp_ext(5u, 7u) == 4u);
+    ASSERT(gvw_bpp_ext(11u, 7u) == 8u);
+    ASSERT(gvw_bpp_ext(11u, 1u) == 8u);
+    ASSERT(gvw_bpp_ext(12u, 7u) == 8u);
+    ASSERT(gvw_bpp_ext(12u, 1u) == 8u);
+    ASSERT(gvw_bpp_ext(12u, 0u) == 8u);
+    ASSERT(gvw_eligible_ext(0u, 11u, 1u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) == GVW_OK);
+    ASSERT(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) != GVW_OK);
+    ASSERT(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 1) == GVW_OK);
+    ASSERT(gvw_target_ok_ext(0u, 11u, 1u, 1920u, 1080u, 1920u, 1088u, 1920u, 1080u) == 1);
     gvw_cfg_t c = {0};
-    gvw_hyp_t h[GVW_MAXH_EXT];
+    gvw_dec_t h[GVW_MAXH_EXT];
     int nh = gvw_hyps_ext(&c, 12u, 7u, 1920u, 1920u, 1080u, 1920u, 1080u, h, GVW_MAXH_EXT);
-    assert(nh > 0 && nh <= GVW_MAXH_EXT);
+    ASSERT(nh > 0 && nh <= GVW_MAXH_EXT);
     printf("EXT_OK nh=%d\n", nh);
     return 0;
 }

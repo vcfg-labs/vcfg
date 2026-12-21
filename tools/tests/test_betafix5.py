@@ -41,6 +41,10 @@ extern void exit(int);
 @DEFS@
 @LATE@
 @FG60@
+static struct { int fps_lock, target_hz; } g_cfg;
+static volatile int g_detected_60fps, g_out_hz = 60, g_hz_last_err;
+static int g_auto_route;
+@N60@
 typedef struct { int det60, fgon_t, leave_t, probes, fg_frames, locked; } out_t;
 /* one session: own[i] = the game's own rate x10 in window i (0.5 s); classic AUTO (auto_route) or not */
 static out_t run(const unsigned *own, int n, int auto_route, int fps_lock, int det60_at_120)
@@ -87,6 +91,18 @@ int main(void)
     nw = 0; put(600, 300); o = run(w, nw, 1, 30, 0);
     ASSERT(o.probes == 0 && o.fg_frames == 600 && o.leave_t < 0);
     printf("5 a 30 fps classic title (never at 60): FG all the time\n");
+    /* P2 #21c: exhaustive 60 Hz equivalence against exact beta21 expression */
+    const int locks[4] = { 0, 20, 30, 60 };
+    g_out_hz = 60; g_cfg.target_hz = 60; g_hz_last_err = 0;
+    for (int d60 = 0; d60 <= 1; d60++)
+        for (int li = 0; li < 4; li++)
+            for (int ar = 0; ar <= 1; ar++) {
+                g_detected_60fps = d60; g_cfg.fps_lock = locks[li]; g_auto_route = ar;
+                int want_new = !native60_blocks_fg();
+                int want_b21 = (!d60 || (locks[li] == 30 && !ar));
+                ASSERT(want_new == want_b21);
+            }
+    printf("6 exhaustive 60 Hz equivalence (16 cases): identical to beta21\n");
     return 0;
 }
 """
@@ -95,8 +111,11 @@ int main(void)
 def run() -> str:
     i, j = MAIN_C.index("/* fg60 core"), MAIN_C.index("/* end fg60 core */")
     a, b = MAIN_C.index("/* late60 core"), MAIN_C.index("/* end late60 core */")
+    ns = MAIN_C.index("static inline int hfr_allows_60fps_fg(void)")
+    ne = MAIN_C.index("static volatile uint32_t g_vb_win_q8")
+    n60 = MAIN_C[ns:ne].replace("static int g_auto_route __attribute__((unused));", "")
     prog = (PROG.replace("@DEFS@", define("LATE60_MIN_30_WINS")).replace("@LATE@", MAIN_C[a:b])
-            .replace("@FG60@", MAIN_C[i:j]))
+            .replace("@FG60@", MAIN_C[i:j]).replace("@N60@", n60))
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     llvm = pathlib.Path(cfg["llvm_bin"])
     out = pathlib.Path(tempfile.mkdtemp(prefix="betafix5_"))

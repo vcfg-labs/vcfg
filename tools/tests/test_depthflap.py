@@ -218,6 +218,26 @@ int main(void)
     ASSERT(!z_stale_now() && mv_confirmed_holding() == 1);
     printf("F stale: proven target implausible 90 frames -> rescan allowed (target kept), 30 plausible end it; "
            "another generation clears it; MSAA geometry pass not picked\n");
+    /* G. P1 #9: DRS in-place depth resize keeps Z.id and updates Z.w/Z.h on complete game scans; fmt/MSAA drop identity */
+    log_clear();
+    Z.ok = 1; Z.id = 1; Z.addr = 0x8a2710000ull; Z.w = 1920u; Z.h = 1080u; Z.zrev = 1;
+    Z.d.depth = 1; Z.d.fmt = 3u; Z.d.pitch = 1920u; Z.d.tile = 0u; Z.id_miss = 1u;
+    uint32_t g0 = Z.gen;
+    pm4_frame_t df;
+    memset(&df, 0, sizeof(df));
+    df.nrt = 1u;
+    df.rt[0].base = Z.addr; df.rt[0].w = 1728u; df.rt[0].h = 972u;
+    df.rt[0].d = Z.d;
+    df.rt[0].zfunc[6] = 10u; /* GEQUAL z-tested draws */
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 1 && Z.id == 1 && Z.w == 1728u && Z.h == 972u && Z.id_miss == 0u && Z.gen == g0 + 2u);
+    ASSERT(seen("DRS resized in place") && !seen("lost identity"));
+    /* Same address with MSAA flag must drop identity */
+    log_clear();
+    df.rt[0].flags = PM4RT_MSAA;
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 0 && Z.id == 0 && seen("lost identity"));
+    printf("G DRS resize: 1920x1080 -> 1728x972 updates Z.w/Z.h and keeps Z.id; MSAA at same address drops identity\n");
     printf("test_depthflap: all checks passed\n");
     return 0;
 }

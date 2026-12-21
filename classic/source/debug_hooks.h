@@ -56,64 +56,7 @@ static inline int32_t mp_vquery_raw(const void *va, OrbisKernelVirtualQueryInfo 
 
 static int g_dbg_hooks;
 static int g_dm_hooks;
-#ifndef VCFG_OWN_ALLOC_DEFINED
-#define VCFG_OWN_ALLOC_DEFINED 1
-static volatile int g_own_alloc;            // total active own-alloc depth (diag/logs); ownership checks are per-TID
-static volatile int g_own_alloc_ovf;        // overflow fallback when > OWN_ALLOC_SLOTS threads allocate concurrently
-#define OWN_ALLOC_SLOTS 16
-static volatile int g_own_alloc_tid[OWN_ALLOC_SLOTS];
-static volatile int g_own_alloc_cnt[OWN_ALLOC_SLOTS];
-static inline void own_alloc_inc(void)
-{
-    int tid = scePthreadGetthreadid();
-    if (tid <= 0) tid = 1;
-    __atomic_add_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
-    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
-        if (__atomic_load_n(&g_own_alloc_tid[i], __ATOMIC_ACQUIRE) == tid) {
-            __atomic_add_fetch(&g_own_alloc_cnt[i], 1, __ATOMIC_ACQ_REL);
-            return;
-        }
-    }
-    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
-        int exp = 0;
-        if (__atomic_compare_exchange_n(&g_own_alloc_tid[i], &exp, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&g_own_alloc_cnt[i], 1, __ATOMIC_RELEASE);
-            return;
-        }
-    }
-    __atomic_add_fetch(&g_own_alloc_ovf, 1, __ATOMIC_ACQ_REL);
-}
-static inline void own_alloc_dec(void)
-{
-    int tid = scePthreadGetthreadid();
-    if (tid <= 0) tid = 1;
-    int found = 0;
-    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
-        if (__atomic_load_n(&g_own_alloc_tid[i], __ATOMIC_ACQUIRE) == tid) {
-            found = 1;
-            if (__atomic_sub_fetch(&g_own_alloc_cnt[i], 1, __ATOMIC_ACQ_REL) <= 0) {
-                __atomic_store_n(&g_own_alloc_cnt[i], 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_own_alloc_tid[i], 0, __ATOMIC_RELEASE);
-            }
-            break;
-        }
-    }
-    if (!found && __atomic_load_n(&g_own_alloc_ovf, __ATOMIC_ACQUIRE) > 0)
-        __atomic_sub_fetch(&g_own_alloc_ovf, 1, __ATOMIC_ACQ_REL);
-    __atomic_sub_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
-}
-static inline int own_alloc_now(void)
-{
-    int tid = scePthreadGetthreadid();
-    if (tid <= 0) tid = 1;
-    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
-        if (__atomic_load_n(&g_own_alloc_tid[i], __ATOMIC_ACQUIRE) == tid &&
-            __atomic_load_n(&g_own_alloc_cnt[i], __ATOMIC_RELAXED) > 0)
-            return 1;
-    }
-    return __atomic_load_n(&g_own_alloc_ovf, __ATOMIC_ACQUIRE) > 0;
-}
-#endif
+#include "own_alloc.h"
 static volatile uint32_t g_dbg_allocs;
 static volatile uint32_t g_dbg_maps;
 static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (after valve/shaving): one input of the safe-mode check
@@ -1006,16 +949,10 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 enomem_keep2 = 1;
                 next_reg = 2;
             } else if (g_cfg.shave_mode == 2) {
-                if ((g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600) &&
-                    g_dbg_alloc_fail == 0 && g_shave_n == 0 && total_shaved_bytes() == 0) {
-                    next_shave = 2;
-                    next_reg = 2;
-                } else {
-                    next_shave = 0;
-                    next_reg = 0;
-                    rollback_shave2 = 1;
-                    g_adapt_shave2_failed = 1;
-                }
+                next_shave = 0;
+                next_reg = 0;
+                rollback_shave2 = 1;
+                g_adapt_shave2_failed = 1;
             } else if (!g_adapt_shave2_failed && (g_cfg.shave_mode < 2 || g_cfg.reg_mode < 2)) {
                 next_shave = 2;
                 next_reg = 2;
