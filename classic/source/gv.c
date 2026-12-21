@@ -1689,9 +1689,9 @@ static void taa_load(void);
 static volatile int g_depthless_gv_flag;
 static void gv_read_depthless_flag(void)
 {
-    FILE *f = fopen(GV_DIR "/depthless_gv", "r");
-    __atomic_store_n(&g_depthless_gv_flag, f != NULL ? 1 : 0, __ATOMIC_RELEASE);
-    if (f) fclose(f);
+    int fd = sceKernelOpen(GV_DIR "/depthless_gv", 0, 0);
+    __atomic_store_n(&g_depthless_gv_flag, fd >= 0 ? 1 : 0, __ATOMIC_RELEASE);
+    if (fd >= 0) sceKernelClose(fd);
 }
 static uint32_t stuck_esc_us(uint32_t fdt, uint32_t boost)
 {
