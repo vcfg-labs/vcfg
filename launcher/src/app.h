@@ -131,6 +131,9 @@ static inline void game_set_pipe_preset(Game *g, int p)
     }
 }
 
+// The new engine keeps its settings in one vcfg.ini (its verified title); any other game uses config-<TITLE>.ini.
+static inline int uses_vcfg_ini(const Game *g) { return g->engine == ENGINE_NEW && game_engine(g) == ENGINE_NEW; }
+
 typedef struct {
     Face logo, title, mono, num, big;
 } Fonts;
@@ -180,6 +183,7 @@ typedef struct {
     int  pro_try;                                        // PROTRY: 1 = "TRY ON PS4 PRO (EXPERIMENTAL)" (06 BETA, L2), pro_try=1 in config-<CUSA>.ini
     int  fg_path;                                        // ENGSEL: FG path 0 AUTO / 1 NEW / 2 CLASSIC 2.36 (06 BETA, R2), fg_path=N in config-<CUSA>.ini
     char console_id[12];                                 // VCFGID: anonymous console id from /data/vcfg_cid, uppercase hex 8, shown in the header
+    int  opacity_dirty;                                  // F9: 1 only after global Opacity row edited; preserves per-title menu_opacity otherwise
 } App;
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,

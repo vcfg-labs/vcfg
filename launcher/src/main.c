@@ -161,8 +161,6 @@ static const Game *find_game(const App *a, const char *id)
     for (int i = 0; i < a->ngames; i++) if (!strcmp(a->games[i].id, id)) return &a->games[i];
     return NULL;
 }
-// The new engine keeps its settings in one vcfg.ini (its verified title); any other game uses config-<TITLE>.ini.
-static int uses_vcfg_ini(const Game *g) { return g->engine == ENGINE_NEW && game_engine(g) == ENGINE_NEW; }
 // Overlay only (issue #41, 03 OVERLAY "With FG off"): a game with FG off and its overlay on stays mapped, to the classic
 // engine (the new engine has no such mode), and its config-<TITLE>.ini says overlay_only=1: no FG set-up, the counter only.
 static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
@@ -1629,11 +1627,16 @@ static void save_settings(App *a)
                 pm = 3;
                 d->post_mid = 3;
             }
+            int op = a->overlay_opacity;
+            if (cb && !a->opacity_dirty) {
+                int old_op = ini_int((const char *)cb, "menu_opacity", -1);
+                if (old_op >= 20 && old_op <= 100) op = old_op;
+            }
             snprintf(buf, sizeof(buf),
                      "framegen=%d\npreset=%d\nsharpness=%d\nenhance=%d\noverlay=%d\nmenu_opacity=%d\nmenu_combo=%u\n"
                      "manual_mode=%d\ntwo_buffer=%d\npresent_copy=%d\nshave_mode=%d\nreg_mode=%d\npace_order=%d\npost_mid=%d\nfps_lock=%d\ntile_idx=%d\n"
                      "below30=%d\nshallow_queue=%d\nfg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n",
-                     s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo,
+                     s->fg, s->preset, s->sharp, s->enhance, s->overlay, op, combo,
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,
                      s->fg_ver, s->target_hz, s->fg_mult);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
@@ -1653,6 +1656,7 @@ static void save_settings(App *a)
             }
         }
     }
+    a->opacity_dirty = 0;
     vlog("settings saved\n");
 }
 static void addlog(App *a, const char *msg);
@@ -4685,6 +4689,21 @@ int main(void)
     if (!a->upd_prompt) upd_health_check(a);   // safety net after an update (offers the rollback, never silent)
     upd_write_notice(a);
 #endif
+    typedef struct {
+        int32_t eventNum;
+        uint8_t isSystemUiOverlaid;
+        uint8_t isInBackgroundExecution;
+        uint8_t isCpuMode7CpuNormal;
+        uint8_t isGameLiveStreamingOnAir;
+        uint8_t isOutOfVrPlayArea;
+        uint8_t reserved[247];
+    } VcfgSysServiceStatus;
+    typedef int32_t (*GetSysStatusFn)(VcfgSysServiceStatus *);
+    GetSysStatusFn fn_sys_status = NULL;
+    {
+        int sm = sceKernelLoadStartModule("/system/common/lib/libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
+        if (sm >= 0) sceKernelDlsym(sm, "sceSystemServiceGetStatus", (void **)&fn_sys_status);
+    }
     uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
     dirty_since = 0;
     for (;;) {
@@ -4731,8 +4750,15 @@ int main(void)
             }
         }
         if (a->dirty && !a->rec) {
+            int flush_now = 0;
+            if (fn_sys_status) {
+                VcfgSysServiceStatus st;
+                memset(&st, 0, sizeof(st));
+                if (fn_sys_status(&st) == 0 && (st.isSystemUiOverlaid || st.isInBackgroundExecution || st.eventNum > 0))
+                    flush_now = 1;
+            }
             if (!dirty_since) dirty_since = now;
-            else if (now >= dirty_since + 450000ULL) {
+            if (flush_now || now >= dirty_since + 450000ULL) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
                 a->dirty = 0;
                 dirty_since = 0;

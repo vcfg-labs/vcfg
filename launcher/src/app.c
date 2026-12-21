@@ -332,12 +332,13 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     else if (!g->s.fg && (g->s.target_hz == 100 || g->s.target_hz == 120)) cat(lab, g->s.target_hz == 120 ? "120 HZ IN GAME" : "100 HZ IN GAME");
     else if (!g->s.fg) cat(lab, "FG OFF/NO PLUGIN");   // FG off unmaps the title in plugins.ini (main.c build_map)
     else if (g->experimental) cat(lab, "EXPERIMENTAL");
+    else if (uses_vcfg_ini(g)) cat(lab, "NEW ENGINE");
     else {
         cat(lab, fg_ver_name(g->s.fg_ver));
         if (g->s.target_hz == 100 || g->s.target_hz == 120) { cat(lab, " / "); cat(lab, hz_name(g->s.target_hz)); }
     }
     draw_text(c, &f->mono, x + p, y + h - 30, lab, fg_ink, 1);
-    const char *num = target_fps_str(&g->s, fg_on);
+    const char *num = (uses_vcfg_ini(g) && fg_on) ? "60" : target_fps_str(&g->s, fg_on);
     int nw = text_width(&f->num, num, -3);
     draw_text(c, &f->num, x + w - p - nw, y + h - 26, num, num_col, -3);
 }
@@ -420,7 +421,7 @@ static int settings_lock20(const App *a, const Game *g)
 {
     int flags = 0;
     if (a->tab == TAB_GAMES && g && g->dev.manual_mode && g->dev.fps_lock == 1) flags |= 1;   // DEV fps_lock 1 = 20 FPS
-    if (a->tab == TAB_GAMES && g && g->engine == ENGINE_NEW && g->eng_sel != SEL_CLASSIC && a->fg_path != 2) flags |= 2;
+    if (a->tab == TAB_GAMES && g && uses_vcfg_ini(g)) flags |= 2;
     return flags;
 }
 // Next visible row from row in direction dir (wraps over rows 0..10).
@@ -515,7 +516,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
                        : s->target_hz == 100 ? (s->fg ? "FROM 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
                        : (s->fg ? "FROM 30" : ovo ? "NATIVE, OVERLAY ONLY" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
-    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
+    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space
     const char *guide = nm ? no_memory_text(NM_GUIDE) : settings_row_guide(a->row, g != 0);
     if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 4, guide, th.dim, 0);
@@ -1240,7 +1241,11 @@ int app_input(App *a, uint32_t b)
     if (a->tab == TAB_GAMES && !a->detail) {
         if (b & PAD_LEFT && a->sel > 0) a->sel--;
         if (b & PAD_RIGHT && a->sel + 1 < a->ngames) a->sel++;
-        if (b & PAD_CROSS && a->ngames && a->games[a->sel].installed && !fg_locked(a->games[a->sel].testing)) { a->games[a->sel].s.fg = !a->games[a->sel].s.fg; a->dirty = 1; }
+        if (b & PAD_CROSS && a->ngames && a->games[a->sel].installed && !fg_locked(a->games[a->sel].testing)) {
+            a->games[a->sel].s.fg = !a->games[a->sel].s.fg;
+            if (!a->games[a->sel].s.fg) a->games[a->sel].s.target_hz = 60;   // F4: turning FG off resets target_hz so plugin won't load & switch TV
+            a->dirty = 1;
+        }
         if (b & PAD_TRIANGLE && a->ngames) { a->detail = 1; a->row = 0; }
         if (b & PAD_L2) { a->tab = TAB_BETA; return ACT_BETA_SEND; }
         if (b & PAD_SQUARE) return a->ngames ? ACT_LAUNCH : ACT_SAVE_EXIT;
@@ -1296,7 +1301,7 @@ int app_input(App *a, uint32_t b)
                 d->manual_mode = !d->manual_mode;
                 if (!d->manual_mode) return ACT_RESET_DEV;
                 a->dirty = 1; a->status[0] = 0;
-                cat(a->status, "CUSTOM MODE ON (PRESS CROSS TO SAVE)");
+                cat(a->status, "CUSTOM MODE ON (AUTO-SAVES; CROSS SAVES NOW)");
                 return ACT_NONE;
             }
             d->manual_mode = 1;
@@ -1311,7 +1316,7 @@ int app_input(App *a, uint32_t b)
             else if (a->row == 5) step(&d->post_mid, dir, 0, 3, 1);
             else if (a->row == 6) step(&d->fps_lock, dir, 0, 3, 1);
             else if (a->row == 7) step(&d->tile_mode, dir, 0, 6, 1);
-            a->dirty = 1; a->status[0] = 0; cat(a->status, "CUSTOM OVERRIDE (PRESS CROSS TO SAVE)");
+            a->dirty = 1; a->status[0] = 0; cat(a->status, "CUSTOM OVERRIDE (AUTO-SAVES; CROSS SAVES NOW)");
         }
         if (b & PAD_R2) return ACT_APPLY_ADVICE;
         if (b & PAD_TRIANGLE) return ACT_RESET_DEV;
@@ -1327,11 +1332,12 @@ int app_input(App *a, uint32_t b)
         if (a->tab == TAB_OVERLAY) {
             if (a->row == 0) {
                 step(&a->overlay_pos, dir, 1, 8, 1);
-                if (a->defaults.overlay > 0) a->defaults.overlay = a->overlay_pos;
+                int corner = (a->overlay_pos - 1) / 2;
+                if (a->defaults.overlay > 0) a->defaults.overlay = corner * 2 + ((a->defaults.overlay - 1) & 1) + 1;
                 for (int i = 0; i < a->ngames; i++)
-                    if (a->games[i].s.overlay > 0) a->games[i].s.overlay = a->overlay_pos;
+                    if (a->games[i].s.overlay > 0) a->games[i].s.overlay = corner * 2 + ((a->games[i].s.overlay - 1) & 1) + 1;
             }
-            else if (a->row == 1) step(&a->overlay_opacity, dir * 10, 20, 100, 0);
+            else if (a->row == 1) { step(&a->overlay_opacity, dir * 10, 20, 100, 0); a->opacity_dirty = 1; }
             else if (a->row == 4) a->overlay_only = !a->overlay_only;   // issue #41: FG-off games keep the counter
             else if (a->row == 3) {   // presets; a recorded combination continues from the start / the end of the list
                 int i = menu_combo_index(a->menu_combo); if (i < 0) i = dir > 0 ? -1 : MENU_COMBO_COUNT;
