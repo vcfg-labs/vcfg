@@ -2467,7 +2467,7 @@ static void test_own_alloc_multithread_and_shave_tail(void)
     }
     ASSERT(g_own_alloc_ovf == 2 && g_ovf_log_calls == 1);
     g_fake_tid = 999;
-    ASSERT(own_alloc_now() == 1); /* global fallback active during overflow */
+    ASSERT(own_alloc_now() == 0); /* unknown tids stay "not ours" even during overflow */
     for (int t = 117; t >= 100; t--) {
         g_fake_tid = t;
         own_alloc_dec();

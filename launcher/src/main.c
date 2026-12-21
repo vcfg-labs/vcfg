@@ -4780,7 +4780,7 @@ int main(void)
             if (fn_sys_status) {
                 VcfgSysServiceStatus st;
                 memset(&st, 0, sizeof(st));
-                if (fn_sys_status(&st) == 0 && (st.isSystemUiOverlaid || st.isInBackgroundExecution || st.eventNum > 0))
+                if (fn_sys_status(&st) == 0 && (st.isSystemUiOverlaid || st.isInBackgroundExecution))
                     flush_now = 1;
             }
             if (!dirty_since) dirty_since = now;

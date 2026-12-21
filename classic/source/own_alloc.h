@@ -61,6 +61,6 @@ static inline int own_alloc_now(void)
             __atomic_load_n(&g_own_alloc_cnt[i], __ATOMIC_RELAXED) > 0)
             return 1;
     }
-    return __atomic_load_n(&g_own_alloc_ovf, __ATOMIC_ACQUIRE) > 0;
+    return 0;
 }
 #endif

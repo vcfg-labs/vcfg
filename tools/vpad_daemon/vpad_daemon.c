@@ -650,6 +650,7 @@ static int vp_init_subsys(VpDaemon *d)
     vp_log_line(msg, 0);
     if (lr != 0 || h_pad <= 0) {
         vp_log_line("INIT ERR: libScePad load failed", 0);
+        vp_priv_leave(d);
         return -1;
     }
     vp_dlsym(h_pad, "scePadInit", (void **)&d->fn_pad_init);
@@ -674,6 +675,7 @@ static int vp_init_subsys(VpDaemon *d)
 
     if (!d->fn_virt_add || !d->fn_virt_ins) {
         vp_log_line("INIT ERR: VirtualDevice symbols missing", 0);
+        vp_priv_leave(d);
         return -2;
     }
     d->subsys_ready = 1;
@@ -767,7 +769,10 @@ static int vp_open_pad(VpDaemon *d, int merge_phys, int pulse_ps)
         vp.type = 1; // DualShock 4
         int vh = -1;
         int ar = d->fn_virt_add(&vp, &vh);
-        if (ar < 0 || vh < 0) return ar < 0 ? ar : -3;
+        if (ar < 0 || vh < 0) {
+            vp_priv_leave(d);
+            return ar < 0 ? ar : -3;
+        }
         d->vhandle = vh;
     }
     d->bound_uid = uid;

@@ -2699,7 +2699,7 @@ static inline int shot_osd_suppress(uint32_t seq) { (void)seq; return 0; }
 #endif
 
 // Canvas-mode overlay pass (pass 15, osd8): uses WC/UC tables in cv_ctl + slot * CV_SLOT_BYTES (0x7400..0x7D00)
-// disjoint from c236tier multi-mid tables (0x6E00..0x7400) and shot_dcb_end / CV_DCB_END (0x6E00).
+// disjoint from shot_dcb_end / CV_DCB_END (0x6E00).
 #define CV_OSD_LBL_OFF 0x240u
 #define CV_OSD_EPI_DW  84u   // canvas_build_locked epilogue: stamp(6) + wait(7) + L2 wb/inv(7) + tail(64)
 _Static_assert(SLOT_TB2_OFF + 140u * 4u <= CV_OSD_LBL_OFF && CV_OSD_LBL_OFF + 16u <= SLOT_FB2_OFF,
@@ -2751,7 +2751,6 @@ static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *mine, uint32_t n, uint6
         return n;
 
     const uint32_t max_dw = (CV_DCB_END - CV_DCB) / 4u;
-    const uint32_t extra_mids = (((osd_wh >> 24) & 1u) && n_mids_out > 1u) ? (n_mids_out - 1u) : 0u;
     const uint32_t need_dw = (1u + n_mids_out) * 33u;
     if (n + need_dw > max_dw) return n;
 
@@ -2799,7 +2798,6 @@ static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *mine, uint32_t n, uint6
             }
         }
     }
-    (void)extra_mids;
     memcpy(p, epi, sizeof(epi));
     p += CV_OSD_EPI_DW;
     CV_SFENCE();
@@ -8184,6 +8182,15 @@ static void hz_init_edid(void)
 {
     int vo = 0, av = 0;
     if (!hz_mods(&vo, &av)) return;
+    if (!g_hz_has_saved) {
+        VoModeHfr m_live;
+        if (hz_live_marker_read(&m_live) && vo_mode_valid(&m_live)) {
+            g_hz_saved_cur = m_live;
+            if (g_hz_saved_cur.refresh_rate == 12u || g_hz_saved_cur.refresh_rate == 13u)
+                g_hz_saved_cur.refresh_rate = 3u;
+            g_hz_has_saved = 1;
+        }
+    }
     if (!g_hz_has_saved) {
         void *fn = NULL;
         if (sceKernelDlsym(vo, "sceVideoOutGetCurrentOutputMode_", &fn) == 0 && fn) {

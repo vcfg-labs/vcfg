@@ -806,11 +806,15 @@ def build(args):
             assert wait_k is not None,('FT_USES missing wait pass',label)
             span=_uses(steps,order,extra_uses)
             def ov(a,b): return a[0]<b[0]+b[1] and b[0]<a[0]+a[1]
-            # 1) No other buffer overlapping gmv_vec may stay live across wait_k
+            # 1) No other buffer overlapping gmv_vec may stay live across wait_k (inclusive endpoints)
             for nm,rng in span.items():
                 if nm=='gmv_vec' or nm not in reg: continue
-                if rng[0]<=wait_k<rng[1] or (rng[0]==0 and rng[1]>=len(order)-1) or nm in ('vprev','reset_flag','gmv_stats'):
+                if rng[0]<=wait_k<=rng[1] or (rng[0]==0 and rng[1]>=len(order)-1) or nm in ('vprev','reset_flag','gmv_stats'):
                     assert not ov(reg[nm],(ft_o,ft_s)),('FT_USES gmv_vec overlap',label,nm,rng,wait_k,reg[nm],(ft_o,ft_s))
+            # 1b) Unconditional static non-overlap check per order: every FT input in reg must not overlap gmv_vec
+            for inp in ft_inputs:
+                if inp in reg:
+                    assert not ov(reg[inp],(ft_o,ft_s)),('FT_USES static input overlap gmv_vec',label,inp,reg[inp],(ft_o,ft_s))
             # 2) For every FT input used in this order, no overlapping buffer may overwrite it between last_w and wait_k
             writes={}
             for k,i in enumerate(order):
