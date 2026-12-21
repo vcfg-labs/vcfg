@@ -69,7 +69,10 @@ class TestRingAuto(unittest.TestCase):
                         lite.index("(ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0"))
 
     def test_osd_mid_only_in_ring(self) -> None:
-        fn = between(self.main, "static uint32_t cv_osd_splice_canvas_dcb(", "\n}\n")
+        # Check the real multi-mid implementation (wrapper forwards to it; no dead ring_m copy needed).
+        wrap = between(self.main, "static uint32_t cv_osd_splice_canvas_dcb(", "\n}\n")
+        self.assertIn("return cv_osd_splice_canvas_dcb_multi(", wrap)
+        fn = between(self.main, "static uint32_t cv_osd_splice_canvas_dcb_multi(", "\n}\n")
         self.assertIn("(g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : 3u /*mid + B*/", fn)
 
     def test_ring_a_two_buffers(self) -> None:
