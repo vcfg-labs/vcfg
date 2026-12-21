@@ -111,6 +111,7 @@ volatile int g_gv_cal_winner = -1;
 volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
+static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
 static volatile uint64_t g_osd_toast_until = 0;
@@ -772,6 +773,8 @@ static int g_cv_fence0 __attribute__((unused));
 
 #define VCFG_EFF_MULT_NOW() (__atomic_load_n(&g_eff_mult, __ATOMIC_RELAXED))
 #define VCFG_SUB_MULT_NOW() (__atomic_load_n(&g_last_sub_mult, __ATOMIC_RELAXED))
+static inline int32_t ups_status_map(int32_t cur);   // upscale.h: our upscaled buffer -> the buffer it was made from
+#define VCFG_STATUS_MAP(cur) ups_status_map(cur)
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "opt_status.h"
@@ -9250,6 +9253,7 @@ static void *io_thread(void *arg)
         // FlexibleMemory), here and not on the submit path
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
+        ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
             static uint32_t s_busy_off_seen, s_depth_off_seen;
             static int s_busy_memo;
@@ -11721,9 +11725,18 @@ static uint32_t fgs_canvas_why_now(void)
                           cv_gov_tier == CV_GOV_OFF, cv_stop_why);
 }
 
+#include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
+
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
+    UpsList ups;
+    if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&
+        ups_take(&ups, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, &index)) {
+        dcb = ups.d; dcbSz = ups.s;
+        if (ccb) ccb = ups.c;
+        if (ccbSz) ccbSz = ups.cs;
+    }
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);

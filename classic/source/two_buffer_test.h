@@ -41,11 +41,17 @@ static void tb_on_game_submit(void)
     tb_hist(g_tb_exit_vp, __atomic_exchange_n(&g_tb_last_vp, -1, __ATOMIC_RELAXED));
     tb_hist(g_tb_exit_vg, __atomic_exchange_n(&g_tb_last_vg, -1, __ATOMIC_RELAXED));
 }
+#ifndef VCFG_STATUS_MAP
+#define VCFG_STATUS_MAP(cur) (cur)   // main.c: a buffer of the upscaler's ring -> the buffer it was made from (upscale.h)
+#endif
 // Our monitor calls the original entry, so its own observations are neither counted nor virtualized.
 static int32_t read_flip_status(int32_t h, VoFlipStatus *s)
 {
-    if (g_status_hooked) return HOOK_CONTINUE(sceVideoOutGetFlipStatus, int32_t (*)(int32_t, VoFlipStatus *), h, s);
-    return sceVideoOutGetFlipStatus(h, s);
+    int32_t r;
+    if (g_status_hooked) r = HOOK_CONTINUE(sceVideoOutGetFlipStatus, int32_t (*)(int32_t, VoFlipStatus *), h, s);
+    else r = sceVideoOutGetFlipStatus(h, s);
+    if (!r) s->currentBuffer = VCFG_STATUS_MAP(s->currentBuffer);
+    return r;
 }
 
 #if VCFG_2BUF_TEST
@@ -70,6 +76,7 @@ int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
 {
     int32_t r = HOOK_CONTINUE(sceVideoOutGetFlipStatus, int32_t (*)(int32_t, VoFlipStatus *), h, s);
     if (h == g_handle) {
+        if (!r && s) s->currentBuffer = VCFG_STATUS_MAP(s->currentBuffer);
         uint32_t n = __atomic_add_fetch(&g_tb_status_calls, 1u, __ATOMIC_RELAXED);
 #if VCFG_2BUF_TEST
         if (r) __atomic_add_fetch(&g_tb_status_errors, 1u, __ATOMIC_RELAXED);
