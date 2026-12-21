@@ -899,7 +899,7 @@ typedef struct {
 } FlexGpuSlot;
 static FlexGpuSlot g_flex_gpu_slots[FLEX_GPU_MAX];
 
-#define OWN_ALLOC_ON_OVERFLOW() STAGE("own_alloc: thread table full (>16 concurrent threads), global fallback active")
+#define OWN_ALLOC_ON_OVERFLOW() STAGE("own_alloc: thread table full (>16 concurrent threads), a thread without a slot is treated as the game's, not ours")
 #include "own_alloc.h"
 #ifndef VCFG_PBUF_STATE_DEFINED
 #define VCFG_PBUF_STATE_DEFINED
