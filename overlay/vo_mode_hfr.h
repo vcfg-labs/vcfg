@@ -24,7 +24,7 @@ typedef struct {
 } VoResStatusHfr;
 
 #define VO_HZ_LIVE_MAGIC   0x485A4C56u /* 'HZLV' */
-#define VO_HZ_LIVE_VERSION 1u
+#define VO_HZ_LIVE_VERSION 2u          /* 2: edid_crc; a version-1 file does not parse = marker present, no stored mode */
 
 typedef struct {
     uint32_t magic;
@@ -32,10 +32,14 @@ typedef struct {
     int32_t  active_hz;
     uint16_t has_saved;
     uint16_t blind_tries;
+    uint32_t edid_crc;       /* the display saved_mode belongs to (plugin g_edid_crc), 0 = unknown: saved_mode not used */
+    uint32_t reserved1;
     VoModeHfr saved_mode;
 } VoHzLiveFile;
 
-_Static_assert(sizeof(VoHzLiveFile) == 48, "VoHzLiveFile must be 48 bytes");
+_Static_assert(sizeof(VoHzLiveFile) == 56, "VoHzLiveFile must be 56 bytes");
+_Static_assert(offsetof(VoHzLiveFile, edid_crc) == 16, "VoHzLiveFile.edid_crc offset");
+_Static_assert(offsetof(VoHzLiveFile, saved_mode) == 24, "VoHzLiveFile.saved_mode offset");
 
 /* Returns 120, 100, 60, or -1 on unknown/invalid refresh code. Never maps error to 60. */
 static inline int vo_hz_from_code(uint64_t code)

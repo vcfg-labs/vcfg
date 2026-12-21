@@ -7955,6 +7955,7 @@ static void hz_live_marker(int on)
         sceKernelMkdir(LOG_DIR, 0777);
         VoHzLiveFile f;
         vo_hz_live_fill(&f, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), &g_hz_saved_cur, g_hz_has_saved);
+        f.edid_crc = __atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE);
         int fd = sceKernelOpen(LOG_DIR "/hz_live.tmp", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd >= 0) {
             long wr = (long)sceKernelWrite(fd, &f, sizeof(f));
@@ -7973,15 +7974,19 @@ static void hz_live_marker(int on)
     }
 }
 
+// The mode stored in the marker. A marker normally outlives its 120 Hz session, so the mode counts only for the display
+// that is connected now: the same, known EDID crc.
 static int hz_live_marker_read(VoModeHfr *saved_out)
 {
+    uint32_t crc = __atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE);
+    if (!crc) return 0;
     int fd = sceKernelOpen(LOG_DIR "/hz_live", 0, 0);
     if (fd < 0) return 0;
     uint8_t buf[64];
     long n = (long)sceKernelRead(fd, buf, sizeof(buf));
     sceKernelClose(fd);
     VoHzLiveFile f;
-    if (n > 0 && vo_hz_live_parse(buf, (size_t)n, &f) && f.has_saved && vo_mode_valid(&f.saved_mode)) {
+    if (n > 0 && vo_hz_live_parse(buf, (size_t)n, &f) && f.edid_crc == crc && f.has_saved && vo_mode_valid(&f.saved_mode)) {
         if (saved_out) *saved_out = f.saved_mode;
         return 1;
     }
@@ -8173,19 +8178,12 @@ static int hz_query_active(int vo)
     return (r == 0) ? hz_from_vo_code(rs.st.refreshRate) : -1;
 }
 
+// The display's EDID crc and the mode every revert goes back to (g_hz_saved_cur): the live output mode when it reads as
+// 60 Hz, else the marker's mode for this display, else none (vo_mode_build_revert60 has its own defaults).
 static void hz_init_edid(void)
 {
     int vo = 0, av = 0;
     if (!hz_mods(&vo, &av)) return;
-    if (!g_hz_has_saved) {
-        VoModeHfr m_live;
-        if (hz_live_marker_read(&m_live) && vo_mode_valid(&m_live)) {
-            g_hz_saved_cur = m_live;
-            if (g_hz_saved_cur.refresh_rate == 12u || g_hz_saved_cur.refresh_rate == 13u)
-                g_hz_saved_cur.refresh_rate = 3u;
-            g_hz_has_saved = 1;
-        }
-    }
     if (!g_hz_has_saved) {
         void *fn = NULL;
         if (sceKernelDlsym(vo, "sceVideoOutGetCurrentOutputMode_", &fn) == 0 && fn) {
@@ -8202,10 +8200,8 @@ static void hz_init_edid(void)
                 hz_priv_leave(&jb, had);
                 if (grc == 0) g_hz_need_full_jb = 1;
             }
-            if (grc == 0) {
+            if (grc == 0 && hz_from_vo_code(cur.refresh_rate) == 60) {
                 g_hz_saved_cur = cur;
-                if (g_hz_saved_cur.refresh_rate == 12u || g_hz_saved_cur.refresh_rate == 13u)
-                    g_hz_saved_cur.refresh_rate = 3u;
                 g_hz_has_saved = 1;
             }
         }
@@ -8232,6 +8228,11 @@ static void hz_init_edid(void)
                 __atomic_store_n(&g_edid_crc, h ? h : 1u, __ATOMIC_RELEASE);
             }
         }
+    }
+    // The live read failed or the output is still at 100/120 Hz from an earlier process.
+    if (!g_hz_has_saved && hz_live_marker_read(&g_hz_saved_cur)) {
+        g_hz_saved_cur.refresh_rate = 3u;
+        g_hz_has_saved = 1;
     }
 }
 

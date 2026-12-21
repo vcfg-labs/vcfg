@@ -33,6 +33,9 @@ fn_priv_leave = extract_func(MAIN_C, "static void hz_priv_leave(")
 fn_live_read = extract_func(MAIN_C, "static int hz_live_marker_read(")
 fn_live_write = extract_func(MAIN_C, "static void hz_live_marker(")
 fn_live_clear = extract_func(MAIN_C, "static void hz_live_marker_clear(")
+fn_fnv = extract_func(MAIN_C, "static uint32_t fnv1a_bytes(")
+fn_init_edid = extract_func(MAIN_C, "static void hz_init_edid(void)")
+fn_conf_to = extract_func(MAIN_C, "static void hz_confirm_timeout_io(")
 fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(")
 fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
 fn_flush_conf = extract_func(MAIN_C, "static void hz_flush_confirm_save_io(")
@@ -49,7 +52,7 @@ if TMP_LOG_DIR.exists():
     for _p in TMP_LOG_DIR.glob("*"):
         _p.unlink()
 TMP_LOG_DIR.mkdir(parents=True, exist_ok=True)
-TMP_LOG_DIR_C = str(TMP_LOG_DIR).replace("\\", "/")
+TMP_LOG_DIR_C = TMP_LOG_DIR.name   # relative (run with cwd=OUT): the product builds paths in char[96]
 
 TEST_C = r'''
 #include <stdio.h>
@@ -128,6 +131,11 @@ static VoModeHfr g_mock_last_chg3_mode;
 static int g_mock_query_hz = 60;
 static int g_mock_query_calls = 0;
 static int g_mock_flip_rate_syncs = 0;
+static int g_mock_follow = 0;           /* 1: an accepted mode change moves what hz_query_active reads */
+static int32_t g_mock_edid_rc = 0;
+static uint8_t g_mock_edid_serial = 1;  /* another value = another display */
+static int g_mock_edid_calls = 0;
+static int g_mock_edid_at_chg3 = -1;    /* EDID reads before the first mode change */
 
 static int32_t mock_getcur(uint64_t bus, VoModeHfr *m) {
     (void)bus;
@@ -140,12 +148,18 @@ static int32_t mock_getcur(uint64_t bus, VoModeHfr *m) {
     return g_mock_getcur_post_rc;
 }
 static int32_t mock_avs_init(void) { return 0; }
+static int32_t mock_get_edid(uint8_t *e) {
+    g_mock_edid_calls++;
+    if (g_mock_edid_rc == 0) { e[0x7e] = 1; e[12] = g_mock_edid_serial; e[0x80] = 2; }
+    return g_mock_edid_rc;
+}
 static int32_t mock_chg3(uint64_t bus, const void *a, const uint32_t *b, const VoModeHfr *m,
                          const uint32_t *c, const void *d, uint64_t flags) {
     (void)bus; (void)a; (void)b; (void)c; (void)d; (void)flags;
     if (flags != 0 || (m && m->refresh_rate != 0xffffffffffffffffull)) {
-        g_mock_chg3_calls++;
+        if (!g_mock_chg3_calls++) g_mock_edid_at_chg3 = g_mock_edid_calls;
         if (m) g_mock_last_chg3_mode = *m;
+        if (m && g_mock_follow && g_mock_chg3_rc == 0) g_mock_query_hz = vo_hz_from_code(m->refresh_rate);
     }
     return g_mock_chg3_rc;
 }
@@ -179,6 +193,7 @@ static int sceKernelLoadStartModule(const char *p, size_t a, const void *b, uint
 static int sceKernelDlsym(int mod, const char *sym, void **out) {
     (void)mod;
     if (strcmp(sym, "sceVideoOutGetCurrentOutputMode_") == 0) { *out = (void *)mock_getcur; return 0; }
+    if (strcmp(sym, "sceAvSettingGetHdmiRawEdid") == 0) { *out = (void *)mock_get_edid; return 0; }
     if (strcmp(sym, "sceAvSettingInit") == 0) { *out = (void *)mock_avs_init; return 0; }
     if (strcmp(sym, "sceAvSettingChangeOutputMode3") == 0) { *out = (void *)mock_chg3; return 0; }
     if (strcmp(sym, "sceVideoOutConfigureOutputMode_") == 0) { *out = (void *)mock_cfg_mode; return 0; }
@@ -190,7 +205,6 @@ static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
 static void cfg_reload_from_disk(int force) { (void)force; }
 static int hz_from_vo_code(uint64_t code) { return vo_hz_from_code(code); }
 static int hz_mods(int *vo, int *av) { if (vo) *vo = 10; if (av) *av = 20; return 1; }
-static void hz_init_edid(void) {}
 static int hz_query_active(int vo) { (void)vo; g_mock_query_calls++; return g_mock_query_hz; }
 static void hz_sync_timing_for_out(int hz) { __atomic_store_n(&g_out_hz, hz, __ATOMIC_RELEASE); }
 static void hz_sync_flip_rate_hw(void) { g_mock_flip_rate_syncs++; }
@@ -238,9 +252,9 @@ static void lg(const char *fmt, ...) {
 #define STAGE(...) do { g_stage_count++; } while (0)
 
 ''' + "\n".join([
-    fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read,
+    fn_fnv, fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read, fn_init_edid,
     fn_is_conf, fn_conf_save, fn_flush_conf, fn_conf_acc,
-    fn_hz_revert, fn_hz_apply, fn_hz_mon, fn_cfg_save, hfr60_core, fn_launcher_rec,
+    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, fn_cfg_save, hfr60_core, fn_launcher_rec,
 ]) + r'''
 
 static void write_hz_live_file(const VoHzLiveFile *hlf) {
@@ -255,7 +269,7 @@ static int case_core(void) {
     ASSERT(offsetof(VoModeHfr, depth) == 7);
     ASSERT(offsetof(VoModeHfr, refresh_rate) == 8);
     ASSERT(offsetof(VoModeHfr, resolution) == 16);
-    ASSERT(sizeof(VoHzLiveFile) == 48);
+    ASSERT(sizeof(VoHzLiveFile) == 56 && sizeof(VoHzLiveFile) % 8 == 0);   /* 48 before edid_crc (version 2) */
 
     /* 2. vo_hz_from_code distinguishes unknown from 60 */
     ASSERT(vo_hz_from_code(13u) == 120);
@@ -508,9 +522,137 @@ static int case_core(void) {
     return 0;
 }
 
+/* A new game process on a readable 60 Hz output, no marker on disk */
+static void hz_reset(void) {
+    g_hz_has_saved = 0; memset(&g_hz_saved_cur, 0, sizeof(g_hz_saved_cur));
+    g_hz_need_full_jb = 0; g_hz_priv_broken = 0; g_jb_rc = 0; g_unjb_rc = 0;
+    g_edid_crc = 0; g_out_hz = 60; g_cfg.target_hz = 60; g_menu_edit.target_hz = 60;
+    g_hz_confirm_until = 0; g_hz_last_err = 0; g_cfg_save_req = 0;
+    g_mock_edid_rc = 0; g_mock_edid_serial = 1; g_mock_edid_calls = 0; g_mock_edid_at_chg3 = -1;
+    g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0; g_mock_query_hz = 60; g_mock_query_calls = 0;
+    g_mock_follow = 1;
+    memset(&g_mock_last_chg3_mode, 0, sizeof(g_mock_last_chg3_mode));
+    remove(LOG_DIR "/hz_live");
+}
+static VoModeHfr mode_of(uint64_t resolution, uint64_t refresh, uint8_t encoding, uint8_t range) {
+    VoModeHfr m;
+    memset(&m, 0xff, sizeof(m));
+    m.size = sizeof(m); m.encoding = encoding; m.range = range; m.colorimetry = 1u; m.depth = 24u;
+    m.refresh_rate = refresh; m.resolution = resolution; m.reserved[0] = 0u;
+    return m;
+}
+static void live_mode(int32_t rc, VoModeHfr m) {   /* what sceVideoOutGetCurrentOutputMode_ answers, every call */
+    g_mock_getcur_pre_rc = g_mock_getcur_post_rc = rc;
+    g_mock_getcur_pre_mode = g_mock_getcur_post_mode = m;
+}
+static void put_marker(VoModeHfr saved, uint32_t crc) {
+    VoHzLiveFile f;
+    vo_hz_live_fill(&f, 120, &saved, 1);
+    f.edid_crc = crc;
+    write_hz_live_file(&f);
+}
+static int get_marker(VoHzLiveFile *f) {
+    size_t n = 0;
+    unsigned char *b = read_all(LOG_DIR "/hz_live", &n);
+    int ok = b && vo_hz_live_parse(b, n, f);
+    free(b);
+    return ok;
+}
+static uint32_t display_crc(uint8_t serial) {   /* the crc hz_init_edid computes for that display */
+    hz_reset();
+    g_mock_edid_serial = serial;
+    live_mode(0, mode_of(11u, 3u, 1u, 1u));
+    hz_init_edid();
+    uint32_t crc = g_edid_crc;
+    hz_reset();
+    return crc;
+}
+
+/* HZ-1: the saved mode is the live one; the marker counts only when the live mode is no 60 Hz mode, for the same EDID */
+static int case_hz1_live_mode_wins(void) {
+    uint32_t crc = display_crc(1);
+    ASSERT(crc != 0u);
+    hz_reset();
+    put_marker(mode_of(15u, 3u, 2u, 0u), crc);   /* stale: the settings changed from 2160p YUV to 1080p RGB since */
+    live_mode(0, mode_of(11u, 3u, 1u, 1u));
+    hz_init_edid();
+    ASSERT(g_edid_crc == crc && g_hz_has_saved == 1);
+    ASSERT(g_hz_saved_cur.resolution == 11u && g_hz_saved_cur.encoding == 1u && g_hz_saved_cur.refresh_rate == 3u);
+    return 0;
+}
+static int case_hz1_marker_same_display(void) {
+    uint32_t crc = display_crc(1);
+    for (int fail = 0; fail < 2; fail++) {   /* the live mode still 120 Hz, then the live read failing */
+        hz_reset();
+        put_marker(mode_of(15u, 13u, 2u, 0u), crc);
+        live_mode(fail ? -1 : 0, mode_of(11u, 13u, 1u, 1u));
+        hz_init_edid();
+        ASSERT(g_hz_has_saved == 1 && g_hz_saved_cur.resolution == 15u && g_hz_saved_cur.encoding == 2u);
+        ASSERT(g_hz_saved_cur.refresh_rate == 3u);
+    }
+    return 0;
+}
+static int case_hz1_foreign_marker_ignored(void) {
+    uint32_t crc = display_crc(1), other = display_crc(2);
+    ASSERT(crc && other && crc != other);
+    for (int k = 0; k < 6; k++) {   /* live high / failing x other display / marker crc unknown / own EDID unreadable */
+        hz_reset();
+        put_marker(mode_of(15u, 3u, 2u, 0u), (k >> 1) == 0 ? other : 0u);
+        if ((k >> 1) == 2) g_mock_edid_rc = -1;
+        live_mode((k & 1) ? -1 : 0, mode_of(11u, 13u, 1u, 1u));
+        hz_init_edid();
+        ASSERT(g_hz_has_saved == 0);
+        ASSERT(((k >> 1) == 2) == (g_edid_crc == 0u));
+    }
+    /* a version-1 file (48 bytes) is a marker without a stored mode */
+    hz_reset();
+    {
+        uint8_t v1[48];
+        VoModeHfr m = mode_of(15u, 3u, 2u, 0u);
+        uint32_t head[4] = { VO_HZ_LIVE_MAGIC, 1u, 120u, 1u };
+        memcpy(v1, head, 16); memcpy(v1 + 16, &m, 32);
+        FILE *f = fopen(LOG_DIR "/hz_live", "wb");
+        ASSERT(f != NULL);
+        fwrite(v1, 1, sizeof(v1), f); fclose(f);
+    }
+    live_mode(-1, mode_of(11u, 13u, 1u, 1u));
+    hz_init_edid();
+    ASSERT(g_hz_has_saved == 0 && file_exists(LOG_DIR "/hz_live"));
+    return 0;
+}
+/* HZ-1 end to end: a stale marker of the old TV, 120 Hz on the new one, nobody confirms: the 15 s revert goes to the mode
+   the new TV showed; the marker written meanwhile names this display (EDID read before the switch), crc 0 when unknown */
+static int case_hz1_timeout_revert_and_marker(void) {
+    uint32_t crc = display_crc(1), other = display_crc(2);
+    VoHzLiveFile f;
+    for (int same = 0; same < 2; same++) {
+        hz_reset();
+        put_marker(mode_of(15u, 3u, 2u, 0u), same ? crc : other);
+        live_mode(0, mode_of(11u, 3u, 1u, 0u));
+        g_cfg.target_hz = 120;
+        ASSERT(hz_apply_mode(13u, 1) == 0 && g_out_hz == 120 && g_hz_confirm_until != 0ull);
+        ASSERT(g_mock_edid_at_chg3 >= 1);
+        ASSERT(get_marker(&f) && f.edid_crc == crc && f.has_saved && f.saved_mode.resolution == 11u);
+        hz_confirm_timeout_io(99000000ull);
+        ASSERT(g_mock_last_chg3_mode.resolution == 11u && g_mock_last_chg3_mode.encoding == 1u);
+        ASSERT(g_mock_last_chg3_mode.range == 0u && g_mock_last_chg3_mode.refresh_rate == 3u);
+        ASSERT(g_out_hz == 60 && g_cfg.target_hz == 60 && !file_exists(LOG_DIR "/hz_live"));
+    }
+    hz_reset();
+    g_mock_edid_rc = -1;
+    live_mode(0, mode_of(11u, 3u, 1u, 1u));
+    ASSERT(hz_apply_mode(13u, 1) == 0 && get_marker(&f) && f.edid_crc == 0u && f.has_saved);
+    hz_reset();
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         { "core", case_core },
+        { "hz1_live_mode_wins", case_hz1_live_mode_wins },
+        { "hz1_marker_same_display", case_hz1_marker_same_display },
+        { "hz1_foreign_marker_ignored", case_hz1_foreign_marker_ignored },
+        { "hz1_timeout_revert_and_marker", case_hz1_timeout_revert_and_marker },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -532,7 +674,7 @@ subprocess.run([
     "-D_CRT_SECURE_NO_WARNINGS",
     "-I", str(ROOT / "overlay"), "-emit-llvm", "-c", str(c_file), "-o", str(bc_file)
 ], check=True)
-r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc_file)], capture_output=True, text=True)
+r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc_file)], capture_output=True, text=True, cwd=OUT)
 print(r.stdout.strip())
 if r.stderr:
     print(r.stderr.strip())
