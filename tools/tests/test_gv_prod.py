@@ -573,7 +573,8 @@ def probe_decide() -> str:
     body = body[:body.index("\n}\n") + 3]
     s = body.index("    gv_read_title();")
     e = body.index("    g_gv_alloc = alloc;")
-    return ("static int probe_decide(void)\n{\n" + body[s:e] + "    return 1;\n}\n")
+    return ("static volatile int g_depthless_gv_flag;\n" + fn("gv_read_depthless_flag") +
+            "static int probe_decide(void)\n{\n" + body[s:e] + "    return 1;\n}\n")
 
 
 def part_b() -> None:
@@ -589,20 +590,25 @@ def part_b() -> None:
 # ---------------------------------------------------------------------------------------------------------- C
 def part_c() -> None:
     fb = GV[GV.index("static void frame_begin(void)"):GV.index("static void cs_now(")]
-    assert fb.count("pm4_resume_arm(") == 1 and "if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);" in fb
+    # since 6a62999 a pinned mv_fg / depth_fg scan resumes too (gv_resumable_walk); the search still does, the depth
+    # probe's log-only scan never. The arm and the step must ask the same question
+    assert "    return g_mvsearch || (!g_probe_diag && (g_mvfg || g_zfg));\n" in fn("gv_resumable_walk")
+    assert fb.count("pm4_resume_arm(") == 1 and "if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) pm4_resume_arm(&R.rs, &R.pf);" in fb
     assert "R.pf.rs_on = 0;" in fb and fb.index("R.pf.rs_on = 0;") < fb.index("pm4_resume_arm(")
     assert GV.count("pm4_resume_step(") == 1
-    assert "if (R.mode == PM4_FULL && g_probe && g_mvsearch) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);" in GV
+    assert "if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);" in GV
     assert "else { memcpy(&g_scan, &R.pf, sizeof(g_scan)); memset(&R.rs, 0, sizeof(R.rs)); }" in GV
-    # R.rs is written only by pm4_resume_step / that memset (and the memset of R): wait / active stay 0 without search
+    # R.rs: wait / active are written only by pm4_resume_step / that memset (and the memset of R), so they stay 0 without
+    # a resumable walk; gv.c itself sets the walk options (xcall .. jump) and the piece count of the long search
     writes = re.findall(r"R\.rs\.[a-z_]+\s*(?:=|\+\+|--|\+=|-=)(?!=)|R\.rs\.wait--", GV)
-    assert writes == ["R.rs.wait--"], writes
+    assert [w for w in writes if not re.match(r"R\.rs\.(xcall|weak|fine|jump|pieces) =", w)] == ["R.rs.wait--"], writes
     assert "if (scan && R.rs.wait) { R.rs.wait--; scan = 0; }" in fb
-    assert len(re.findall(r"g_mvsearch\s*=[^=]", GV)) == 2 and "g_mvsearch = wide;" in GV   # the static init + the decision
+    # the static init + the decision + the disarm, and the two fallbacks of a pin that no scan sees (search again)
+    assert sorted(re.findall(r"g_mvsearch\s*= (\w+);", GV)) == ["0", "0", "1", "1", "wide"]
     # no gvdiag collector left (code, .bss, tokens beyond 'diag' itself)
     for f in ("gv.c", "pm4scan.c", "pm4scan.h", "gvwide.c", "gvwide.h"):
         t = (SRC / f).read_text(encoding="utf-8")
-        bad = re.findall(r"pm4_diag_t|pm4d_|\bdg\b|g_gvd|GVD|gvd_|walk_diag|tables_skipped|PM4_SEEN_TBL", t)
+        bad = re.findall(r"pm4_diag_t|pm4d_|\bdg\b|g_gvd\b|GVD\b|gvd_|walk_diag|tables_skipped|PM4_SEEN_TBL", t)
         assert not bad, (f, bad[:5])
     h = (SRC / "pm4scan.h").read_text(encoding="utf-8")
     assert "uint64_t seen_tbl[256];" in h
