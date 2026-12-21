@@ -109,14 +109,16 @@ int main(void)
     ASSERT(vn_inert_kind("INERT: NO GNM FLIP") == VN_INERT_OTHER);
     {
         char lt[VN_LEN];
+        /* owner 2026-12-22 (AUTO-2): was "classic next launch"; the player is told what to do */
+#define NEXT "restart the game for FG (classic 2.36)"
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "17.2 MB") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "17.2 MB") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "CANVAS NEO");
-        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 3840, 2160, "CANVAS RES");
-        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "3840x2160") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "PLUGIN_LOAD");
         ASSERT(strstr(lt, "classic 2.36") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 1, 0x80000000u, "PLUGIN_LOAD");
@@ -241,7 +243,8 @@ def part_d() -> None:
     assert "vn_fg_hold();" in main and "g_fg_decided, 1, __ATOMIC_RELEASE" in main
     assert re.search(r"vn_event\(VN_LADDER_CV_POOL, [^;]*g_mem_tight", main), "pool text must carry the memory check"
     assert "g_memo_boots = classic_memo_boots(" in main and "has_memo = g_memo_boots ? classic_memo_read(" in main
-    assert "if (g_ladder_wrote_memo && g_memo_boots)" in main, "'classic next launch' only when the next launch reads the memo"
+    assert main.count("if (g_ladder_wrote_memo && g_memo_boots)") == 2 and main.count("memo_next = ") == 3, \
+        "'restart the game for FG' only when the next launch reads the memo (at 30 and at 60 fps)"
     print("F main.c: FG gate fed by fg_live_now in io_thread; pool text from g_mem_tight; memo forecast = plugin_load rule")
 
 

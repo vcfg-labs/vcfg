@@ -23,6 +23,7 @@ C. Launcher: fg_path round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini ->
    cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files; the advisor names a CLASSIC choice.
 D. The real decision block of plugin_load, compiled unchanged, plays starts of one title on files held in memory: under
    AUTO a memo boots classic for every fg_ver / target_hz / fg_mult, with and without the pool flag, base PS4 and Pro.
+   The CUSA09171 case is replayed with the real frame-120 gate, refusal and ladder: memo, toast, classic at the next start.
 """
 import json
 import pathlib
@@ -688,17 +689,132 @@ static void classic_status(void)
         !strstr(b, "target_hz=120(active: 120 hz rgb 24b)") || !strstr(b, "framegen=on(active: 60 -> 120 fps)")) { fails++; printf("D FAIL status\n"); }
 }
 '''
+# frame 120 of the same starts: the 60 fps / 10-bit / format gate cut out of safe_try_activate, ladder_memo_classic_step4,
+# safe_refuse and ladder_finish_frame120 as they are, the texts from vnotify.c. The memory set-up behind the gate is not
+# played: a canvas that passes the gate counts as running, a classic start as set up at RegisterBuffers.
+LIVE_H = (SRC / "canvas_live.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+_sta = func(MAIN_C, "static void safe_try_activate(uint32_t handle)\n{")
+GATE = _sta[_sta.index("    if (g_auto_canvas && g_canvas_mode && g_detected_60fps && !hfr_allows_60fps_fg()) {"):
+            _sta.index("    if (g_canvas_mode && g_t_dfmt == 9u)\n")]
+D_F120 = r'''
+enum { PRO_N_CLS_AUTO = 9 };   /* prodiag.h */
+#define VN_HOST 1
+#include "vnotify.c"
+static uint64_t vn_clock = 1;
+uint64_t vn_now(void) { return vn_clock; }
+void vn_host_send(const char *t) { (void)t; }
+int vn_host_flag(char *b, int cap) { (void)b; (void)cap; return 0; }
+static char trace[4096];
+static void lg(const char *f, ...)
+{
+    size_t n = strlen(trace);
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(trace + n, sizeof(trace) - n - 1, f, ap);
+    va_end(ap);
+}
+#define np_logf lg
+#define CV_10BIT_FORMAT 0x88000000u
+#define CV_POOL_BYTES 0x17c0000u
+#define CV_CTL_BYTES 0x40000u
+#define GPU_SZ 0x40000u
+static int g_cv_10bit, g_auto_10bit_used, g_detected_60fps, g_out_hz = 60, g_hz_last_err, g_fmt_supported = 1, g_mbuf_state, g_mid1080;
+static int g_inject_on, g_safe_active, g_adapt_early_crashes, g_fg_off, g_mem_tight, g_cv_lite, g_cv_np, g_auto_np_tried, g_shave_n, g_ss_held;
+static int g_late60_active, g_late60_done, g_late60_flag = 1, g_ladder_notified, g_ladder_inert_ik, g_ladder_native60, g_ladder_60to30_logged;
+static int g_prof_fg_none, g_ss_refused, g_pro_gate_said;
+static uint32_t g_t_dfmt, g_cv_scanout_fmt, g_flips = 120, g_ngame = 3, g_avail_reserve_n, g_cv_boot_reserve_n;
+static size_t g_pre_size; static void *g_pre_mem; static long g_pre_mem_phys;
+static struct { uint32_t format; } g_attr;
+static struct { int ladder; } g_vs;
+static char g_inert_reason[32];
+static const char *g_ladder_tag_last;
+static size_t dm_avail(size_t a) { (void)a; return 0x7000000; }
+static size_t total_shaved_bytes(void) { return 0; }
+static size_t ladder_ours_dm(void) { return 0; }
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *f) { *f = 0x2c00000; return 0; }
+static int fg_res_supported(uint32_t w, uint32_t h) { (void)w; (void)h; return 1; }
+static int mbufs_ready(uint32_t h) { (void)h; return g_mbuf_state == 1; }
+static int ss_on_refuse(const char *w) { (void)w; return 0; }
+static int ss_want(int a, int b, int c, int d, int e, int f, int g, int h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0; }
+static void release_early_mem(void) {}
+static void release_early_work(void) {}
+static void release_early_gpu(void) {}
+static void canvas_np_drop(void) {}
+static void canvas_lite_drop(void) {}
+static void safe_state_write(int s) { (void)s; }
+static void ladder_enter_scan_only(void) { g_inject_on = 0; }
+static int late60_can_start(void) { return g_late60_flag && g_canvas_mode; }
+static int late60_scope_ok(int neo, uint32_t w, uint32_t h, int f, uint32_t d, uint32_t s) { (void)neo; (void)w; (void)h; (void)f; (void)d; (void)s; return 1; }
+static int late60_gate(int flag, int scope) { return flag && scope; }
+''' + "".join(func(s, h) + "\n}\n" for s, h in (
+    (LIVE_H, "static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)"),
+    (MAIN_C, "static inline int hfr_allows_60fps_fg(void)"), (MAIN_C, "static inline int native60_blocks_fg(void)"),
+    (MAIN_C, "static void safe_refuse(const char *why)"), (MAIN_C, "static void ladder_memo_classic_step4(const char *why)"),
+    (MAIN_C, "static void ladder_finish_frame120(uint32_t handle)"))) + r'''
+static void frame120_gate(void)
+{
+    int pro_cv_ok = 0;
+@GATE@
+    g_safe_active = 1; g_mbuf_state = 1;
+}
+/* the game reaches frame 120 at 60 or 30 fps with a 2_10_10_10 1920x1080 scanout; toast = the one message on screen */
+static void frame120(int fps60, char *toast, size_t cap)
+{
+    g_bw = 1920; g_bh = 1080; g_attr.format = g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+    g_cv_10bit = g_auto_10bit_used = g_safe_active = g_ladder_native60 = 0; g_detected_60fps = fps60;
+    g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0; g_cv_short_10th_mb = 0;
+    g_mbuf_state = !g_canvas_mode; g_inject_on = 8; g_inert_reason[0] = trace[0] = 0;
+    memset(&g_vn, 0, sizeof(g_vn)); vn_clock += 60000000ull;
+    if (g_canvas_mode) frame120_gate();
+    if (g_canvas_mode && !g_safe_active) g_inject_on = 0;   /* vout_fg_ctx_init */
+    ladder_finish_frame120(1);
+    toast[0] = 0;
+    vn_io_tick(vn_clock, toast, cap);
+    CHECK(!vn_io_tick(vn_clock + 60000000ull, trace + sizeof(trace) - 200, 199));   /* one message, not two */
+}
+/* CUSA09171, the owner's console 2026-12-22 (boot-CUSA09171.prev.txt, boot-CUSA09171.txt, classic-CUSA09171.auto): 2_10_10_10
+   scanout, 60 fps at frame 120, the kit's pool flag. Start 1 with the default ini, then L3 / 120 Hz / x4 from the menu */
+static void case_09171(void)
+{
+    char t[VN_LEN];
+    fresh("CUSA09171", 0, 1);
+    ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
+    CHECK(g_canvas_mode && !get(MEMO) && !strcmp(g_inert_reason, "INERT: SAFE 60FPS NATIVE"));   /* 60 Hz: as before, no memo */
+    CHECK(!strcmp(t, "VCFG: already 60 fps - FG starts if it drops to 30") && strstr(trace, "LADDER step 5 (native_60fps): "));
+    ini(FGP_AUTO, 1, 120, 4); boot(); frame120(1, t, sizeof(t));
+    CHECK(g_canvas_mode && !g_safe_active && !strcmp(g_inert_reason, "INERT: SAFE CANVAS FORMAT") && g_ladder_native60);
+    CHECK(get(MEMO) && !strcmp(get(MEMO), MEMO_LINE) && !get(NOPOOL));   /* the file the console has */
+    printf("D start 1 (120 Hz x4): '%s'\n   %s", t, strstr(trace, "LADDER") ? strstr(trace, "LADDER") : "no LADDER line\n");
+    CHECK(strstr(t, "restart the game for FG (classic 2.36)"));
+    CHECK(strstr(trace, "LADDER step 4 (classic_memo): canvas failed (CANVAS FORMAT: ") && strstr(trace, "restart the game for FG (classic 2.36); late60 armed"));
+    boot(); frame120(1, t, sizeof(t));
+    CHECK(!g_canvas_mode && !g_np.on && !native60_blocks_fg());   /* classic, 60 -> 120 allowed */
+    printf("D start 2 (120 Hz x4): '%s'\n   %s", t, strstr(trace, "LADDER") ? strstr(trace, "LADDER") : "no LADDER line\n");
+    CHECK(strstr(trace, "LADDER step 4 (classic_236): classic 2.36 from plugin_load (memo: CANVAS FORMAT") && strstr(t, "classic 2.36 active"));
+    /* back to 60 Hz: still classic, inert at 60 fps, FG when the game drops to 30 */
+    ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
+    CHECK(!g_canvas_mode && native60_blocks_fg() && !strcmp(t, "VCFG: already 60 fps - FG starts if it drops to 30"));
+    /* the explicit NEW tries the canvas again; its refusal promises no restart, because NEW never reads the memo */
+    ini(FGP_NEW, 1, 120, 4); boot(); frame120(1, t, sizeof(t));
+    CHECK(g_canvas_mode && !g_safe_active && !strstr(t, "restart the game"));
+    /* the same scanout at ~30 fps: the canvas takes it (ladder step 3), no refusal and no memo */
+    fresh("CUSA09171", 0, 1);
+    ini(FGP_AUTO, 1, 120, 4); boot(); frame120(0, t, sizeof(t));
+    CHECK(g_canvas_mode && g_safe_active && g_cv_10bit && !get(MEMO));
+}
+'''
 D_MAIN = r'''
 int main(void)
 {
     memo_rule();
     classic_status();
+    case_09171();
     printf(fails ? "D: FAILED (%d)\n" : "D: OK\n", fails);
     return fails != 0;
 }
 '''
-outD = run_c("engsel_d", D_PRELUDE + D_REAL + D_BOOT.replace("@BLOCK@", BLOCK) + D_MAIN1 + D_MAIN)
-print("\n".join(outD.strip().splitlines()[-12:]))
+outD = run_c("engsel_d", D_PRELUDE + D_REAL + D_BOOT.replace("@BLOCK@", BLOCK) + D_MAIN1 + D_F120.replace("@GATE@", GATE) + D_MAIN)
+print("\n".join(outD.strip().splitlines()[-20:]))
 check("D: OK" in outD, "D: starts played with the real decision block")
 
 if fails:

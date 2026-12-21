@@ -160,20 +160,20 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
                                      : "VCFG: classic 2.36 active");
         } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
                          strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
-            if (a > 0u) snprintf(t, sizeof(t), "VCFG: canvas short %u.%u MB - classic next launch", a / 10u, a % 10u);
-            else snprintf(t, sizeof(t), "VCFG: canvas low memory - classic next launch");
+            if (a > 0u) snprintf(t, sizeof(t), "VCFG: canvas short %u.%u MB - restart the game for FG (classic 2.36)", a / 10u, a % 10u);
+            else snprintf(t, sizeof(t), "VCFG: canvas low memory - restart the game for FG (classic 2.36)");
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - classic next launch", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - restart the game for FG (classic 2.36)", b ? b : 0x88740000u);
         } else if (s && strstr(s, "GPU BUSY")) {   // GOVBUSY3: the canvas could not generate (busy-skip rule)
-            snprintf(t, sizeof(t), "VCFG: GPU too busy - classic 2.36 next launch");
+            snprintf(t, sizeof(t), "VCFG: GPU too busy - restart the game for FG (classic 2.36)");
         } else if (s && strstr(s, "NEO")) {
-            snprintf(t, sizeof(t), "VCFG: PS4 Pro - classic next launch");
+            snprintf(t, sizeof(t), "VCFG: PS4 Pro - restart the game for FG (classic 2.36)");
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
-            snprintf(t, sizeof(t), "VCFG: %ux%u - classic next launch", a, b);
+            snprintf(t, sizeof(t), "VCFG: %ux%u - restart the game for FG (classic 2.36)", a, b);
         } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT"))) {
-            snprintf(t, sizeof(t), "VCFG: format 0x%08x - classic next launch", b);
+            snprintf(t, sizeof(t), "VCFG: format 0x%08x - restart the game for FG (classic 2.36)", b);
         } else {
-            snprintf(t, sizeof(t), "VCFG: canvas off (%s) - classic next launch", vn_reason_en(s));
+            snprintf(t, sizeof(t), "VCFG: canvas off (%s) - restart the game for FG (classic 2.36)", vn_reason_en(s));
         }
         break;
     case VN_LADDER_NATIVE_60:   // a = 1: late60 armed for this launch (main.c ladder_finish_frame120)

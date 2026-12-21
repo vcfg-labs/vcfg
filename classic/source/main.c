@@ -11248,8 +11248,9 @@ static void ladder_finish_frame120(uint32_t handle)
     int step = 0;
     const char *tag = "unknown";
     const char *why = "";
-    char why_buf[224];
+    char why_buf[256];
     why_buf[0] = 0;
+    int memo_next = 0;   // 1: this start's canvas refusal wrote the memo and the next start reads it; 2: also late60 armed
     int late_start = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);   // the late set-up (late60_flip_step)
     if (fg_live && g_canvas_mode) {
         int tb10 = (g_auto_10bit_used || g_t_dfmt == 9u);
@@ -11315,7 +11316,9 @@ static void ladder_finish_frame120(uint32_t handle)
             int late_on = late60_can_start() && fg_auto_reenable_allowed(g_cfg.fps_lock) &&
                           late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
             if (late_on) why = "game already ~60 fps -> native + scan-only; late60 armed: FG starts after >= 8 s at 30 fps";
-            vn_event(VN_LADDER_NATIVE_60, late_on ? 1u : 0u, 0);
+            // 100 / 120 Hz: the canvas was tried at ~60 fps too and refused. "FG not needed" would hide that.
+            if (g_ladder_wrote_memo && g_memo_boots) memo_next = late_on ? 2 : 1;
+            else vn_event(VN_LADDER_NATIVE_60, late_on ? 1u : 0u, 0);
         }
         g_ladder_notified = 1;
         g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
@@ -11323,27 +11326,8 @@ static void ladder_finish_frame120(uint32_t handle)
                !g_fg_off && !g_safe_never && strcmp(g_inert_reason, "INERT: SAFE MODE") != 0) {
         ladder_enter_scan_only();
         if (g_ladder_wrote_memo && g_memo_boots) {   // else the memo will not be read: say what this launch does
-            const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
-            step = 4;
-            tag = "classic_memo";
+            memo_next = 1;
             __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
-            if (g_cv_fail_short > 0u) {
-                snprintf(why_buf, sizeof(why_buf),
-                         "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch",
-                         cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                         g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id);
-                vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
-            } else if (strstr(cf, "RES")) {
-                snprintf(why_buf, sizeof(why_buf),
-                         "canvas failed (%s: %ux%u fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch",
-                         cf, g_bw, g_bh, fmt, g_title_id);
-                vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, cf);
-            } else {
-                snprintf(why_buf, sizeof(why_buf),
-                         "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic-%s.auto written; native + scan-only this launch",
-                         cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id);
-                vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
-            }
         } else {
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
             if (!cw[0]) cw = "REFUSED";
@@ -11419,6 +11403,33 @@ static void ladder_finish_frame120(uint32_t handle)
         }
     } else {
         return;
+    }
+    if (memo_next) {
+        const char *cf = g_cv_fail_tag[0] ? g_cv_fail_tag : "CANVAS LOWMEM";
+        const char *late = memo_next == 2 ? "; late60 armed" : "";
+        step = 4;
+        tag = "classic_memo";
+        if (g_cv_fail_short > 0u) {
+            snprintf(why_buf, sizeof(why_buf),
+                     "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + "
+                     "scan-only this launch, restart the game for FG (classic 2.36)%s",
+                     cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, late);
+            vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
+        } else if (strstr(cf, "RES")) {
+            snprintf(why_buf, sizeof(why_buf),
+                     "canvas failed (%s: %ux%u fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch, "
+                     "restart the game for FG (classic 2.36)%s",
+                     cf, g_bw, g_bh, fmt, g_title_id, late);
+            vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, cf);
+        } else {
+            snprintf(why_buf, sizeof(why_buf),
+                     "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic-%s.auto written; native + scan-only this launch, "
+                     "restart the game for FG (classic 2.36)%s",
+                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, late);
+            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
+        }
+        why = why_buf;
     }
     g_ladder_tag_last = tag;   // PROTRY line (prodiag_log_frame120)
     size_t dm64 = dm_avail(0x10000u), dm2m = dm_avail(0x200000u), ours = ladder_ours_dm();
