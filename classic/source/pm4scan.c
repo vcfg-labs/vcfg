@@ -379,7 +379,7 @@ static void track_alias(pm4_frame_t *f, uint64_t b, uint64_t s)
 static uint32_t taa_class(uint32_t dfmt, uint32_t nfmt)
 {
     if (dfmt == 5u && (nfmt == 7u || nfmt == 1u || nfmt == 0u)) return TAA_VEL;   // 16_16 FLOAT / SNORM / UNORM (UE4)
-    if (dfmt == 11u && (nfmt == 7u || nfmt == 1u)) return TAA_VEL;                // 32_32 FLOAT / SNORM
+    if (dfmt == 11u && nfmt == 7u) return TAA_VEL;                                // 32_32 FLOAT only (as gvwide.c)
     if (((dfmt == 4u || dfmt == 22u) && nfmt == 7u) ||
         ((dfmt == 2u || dfmt == 20u || dfmt == 21u) && nfmt == 0u)) return TAA_DEPTH; // Z32F / Z16 / Z24
     if (dfmt == 12u || dfmt == 10u || dfmt == 6u || dfmt == 7u || dfmt == 9u || dfmt == 13u || dfmt == 14u)
@@ -505,8 +505,7 @@ static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
     // composed / dilated velocity made from the geometry velocity): remember the pair for gv.c (taa_scan)
     // taa2-b: every 2-channel FLOAT input (Z3: not only the first); whether it was written this frame by geometry is
     // judged on the merged table in gv.c taa_scan (Z2: its writes may be in an earlier piece of the walk)
-    if (!cs && n == 1 && t[0].slot < 8u && (t[0].d.fmt == 5u || t[0].d.fmt == 11u) &&
-        (t[0].d.num == 7u || t[0].d.num == 1u || t[0].d.num == 0u)) {
+    if (!cs && n == 1 && t[0].slot < 8u && taa_class(t[0].d.fmt, t[0].d.num) == TAA_VEL) {
         for (uint32_t i = 0; i < nev && f->ntaa_src < 4u; i++) {
             const pm4_taa_tex_t *x = &f->taa_ev[i];
             if (taa_class(x->dfmt, x->nfmt) != TAA_VEL || x->base == t[0].base) continue;
