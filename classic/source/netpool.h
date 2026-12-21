@@ -254,14 +254,25 @@ static void np_beat(const PhOps *o, uint64_t now)
     o->write_text(NP_DIR "/physhm-d.alive", t);
 }
 
+/* pool_fallback (main.c, plugin_load): an armed pool whose creator cannot come gives its place to another source */
+static int g_np_fb = 0;
+
 static void np_send(const PhOps *o, uint64_t now)
 {
     Np *n = &g_np;
     n->sent = 1;
-    ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
+    int r = ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
     n->phase = NP_P_WAIT;
     n->t_wait = now;
     n->t_poll = 0;
+    /* nothing was sent, so no ready file can appear: the answer is known now, not after NP_READY_US */
+    if (g_np_fb && r != PH_SEND_SENT) np_end(o, "NP-NO-CREATOR", "the creator was not sent; nothing was taken");
+}
+
+/* the armed service ended without a pool and holds nothing */
+static int np_lost(void)
+{
+    return g_np.on && __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_FAILED && !g_np.vg && g_np.fd < 0;
 }
 
 /* Open by name, check, map for the GPU, charge check, attach, place and write the CPU-written groups, publish. */
@@ -631,8 +642,10 @@ static const NpX g_np_x = { canvas_np_stage, canvas_np_stats };
 // (no pool, or the canvas refused), /data/bb_probe/netpool-<TITLE>.nopool is left behind and the next launches are
 // classic again, as before this file, until the owner deletes it.
 static void np_strike_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/netpool-%s.nopool", g_title_id); }
+static int g_np_retry = 0;   // pool_fallback: this start tries the canvas once more, the strike stays on the disk (main.c)
 static int np_strike_read(void)
 {
+    if (g_np_retry) return 0;
     char p[64];
     np_strike_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0, 0);
@@ -696,10 +709,17 @@ static void *(*g_np_thread_fn)(void *) = np_thread;   // beta21 sysflex.h: sfp_t
 
 // The game's first flip (either flip hook): start the service thread once. Only for a canvas title: the classic path
 // has no use for the pool.
+static int g_np_started = 0;   // both flip hooks call np_start; their first flips may run at once on two threads
+// pool_fallback: np_start may run once more, with another g_np_thread_fn. Only after np_lost(): that thread has set
+// NP_P_END, nothing sets the phase back, so all it can still do is leave its loop.
+static void np_rearm(void)
+{
+    __atomic_store_n(&g_np.decided, 0, __ATOMIC_RELEASE);   // the canvas decision runs again, with the new pool
+    __atomic_store_n(&g_np_started, 0, __ATOMIC_RELEASE);
+}
 static void np_start(void)
 {
-    static int started = 0;   // both flip hooks call this; their first flips may run at once on two threads
-    if (!g_np.on || __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    if (!g_np.on || __atomic_exchange_n(&g_np_started, 1, __ATOMIC_ACQ_REL)) return;
     if (!g_canvas_mode) {
         g_np.on = 0;
         lg("netpool: listed, but this launch is not a canvas launch: the pool is not requested\n");

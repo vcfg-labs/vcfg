@@ -112,7 +112,8 @@ def part_c4() -> None:
     code = re.sub(r"//[^\n]*", "", m)
     holds = re.findall(r"[^\n]*\bNP_HOLD\(\)[^\n]*", code)
     assert holds and all("NP_HOLD() && !np_loader_gone()" in h for h in holds), holds
-    assert "static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0; }" in m
+    # pool_fallback (2026-12-22): "&& !g_sfp.src" - the in-process pool that took over needs no loader and is waited for
+    assert "static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }" in m
     ph = tn.PH_H.replace("\r\n", "\n")
     auto = ph[ph.index("static int ph_d_autostart(const PhOps *o)"):]
     auto = auto[:auto.index("\n}\n")]

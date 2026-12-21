@@ -10,6 +10,7 @@
 // armed), once per session, only where the next start would honour it and classic can start.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 
 enum { GBM_NONE = 0, GBM_WRITE = 1, GBM_SKIP = 2 };
 #define GBM_WHY "CANVAS GPU BUSY"
@@ -52,6 +53,19 @@ static inline int gbm_late_decide(int neo, int bench, int auto_canvas, int late6
 static inline int gbm_pool_yields(int memo, int cls_title)
 {
     return memo && !cls_title;
+}
+
+// pool_fallback: CANVAS LOWMEM in a launch without any pool says "no pool was there", not "the title does not fit". The
+// memo then carries " pool=0 ", and the first start that can have a pool (sysflex.ok says PASS) tries the canvas once more:
+// plugin_load turns the 0 into a 1 on the disk before that start, so a start that is refused, crashes or is closed early
+// leaves an ordinary memo and the next one is classic. The canvas set-up removes the file when it succeeds.
+#define GBM_POOL0 " pool=0 "
+static inline int gbm_memo_retry(const char *memo, int pool_now)
+{
+    const char *w = "CANVAS LOWMEM ";
+    if (!memo || !pool_now || !strstr(memo, GBM_POOL0)) return 0;
+    while (*w && *memo == *w) { w++; memo++; }
+    return *w == 0;
 }
 
 // GOVBUSY6: the busy memo writes netpool-<title>.nopool whenever the pool is on in this session (np_on = g_np.on),

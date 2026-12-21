@@ -542,6 +542,13 @@ static void np_reset_state(void) { memset(&g_np, 0, sizeof(g_np)); }
 static int ph_ps4_read_text(const char *p, char *b, int n) { int i = vf_find(p); if (i < 0) return -1; snprintf(b, (size_t)n, "%s", vf[i].body); return vf[i].len; }
 static int np_flag_on(const char *b, const char *t, int (*same)(const char *, const char *)) { (void)t; (void)same; return strchr(b, '*') != NULL; }
 static int np_pool_present(void) { return pool_present; }
+/* pool_fallback: off everywhere but in memo_retry() */
+static int g_np_fb, g_np_retry, sf_pass;
+enum { MEM_SYSFLEX = 1 };
+static int mem_on(int i) { return i == MEM_SYSFLEX; }
+static int sfp_ok_read(void) { return sf_pass; }
+static int sceKernelUnlink(const char *p) { int i = vf_find(p); if (i < 0) return -1; vf[i].used = 0; return 0; }
+static uint32_t g_flips;
 '''
 D_REAL = "\n}\n".join(func(HOOKS_H, f"static inline int __attribute__((unused)) {n}(void)")
                       for n in ("cv_classic_title", "cv_pro_classic_pin_title", "cv_denied_title")) + "\n}\n"
@@ -561,7 +568,7 @@ static void boot(void)
 {
     const int m = 8, m_cfg = 8;
     int pro_cv_struck = get(LOG_DIR "/pro_try-%s.strike") != NULL, pro_cls_struck = get(LOG_DIR "/pro_cls-%s.strike") != NULL;
-    boot_log[0] = 0; done = forced = 0; np_reset_state();
+    boot_log[0] = 0; done = forced = 0; np_reset_state(); g_memo_retry = g_np_retry = 0;
     g_canvas_mode = g_safe = g_ladder_canvas_boot = g_ladder_classic_boot = g_ladder_memo_boot = g_ladder_wrote_memo = 0;
     g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
     g_pro_cls_why = 0; g_pro_strike_kind = "pro_try";
@@ -644,6 +651,30 @@ static void former_list(void)
         ini(FGP_CLASSIC, 0, 60, 2); fresh(t[i], 0, pf); boot();
         CHECK(!g_canvas_mode && strstr(boot_log, "the launcher's FG path CLASSIC 2.36"));
     }
+}
+/* pool_fallback: a LOWMEM memo written without a pool is retried once, when sysflex.ok says PASS */
+static void memo_retry(void)
+{
+#define LOWMEM0 "CANVAS LOWMEM need=0x1310000 free=0x400000 short=0xf10000 (15.1MB) pool=0 fmt=0x80000000 1920x1080 neo=0\n"
+    static const char *const t[] = { "CUSA08155", "CUSA13323" };   /* an ordinary title; one of cv_classic_title (its .nopool decides) */
+    for (int i = 0; i < 2; i++) for (int neo = 0; neo <= (i == 0); neo++) for (int fb = 0; fb <= 1; fb++) for (int pass = 0; pass <= 1; pass++) {
+        int go = fb && pass;
+        g_np_fb = fb; sf_pass = pass;
+        ini(FGP_AUTO, 0, 120, 4); fresh(t[i], neo, 1);
+        put(MEMO, LOWMEM0); put(NOPOOL, "CANVAS LOWMEM");
+        boot();
+        CHECK(g_canvas_mode == go && g_np.on == go && g_memo_retry == go && get(MEMO) && get(NOPOOL));
+        CHECK((strstr(get(MEMO), " pool=1 ") != NULL) == go);
+        if (!go) continue;
+        boot();   /* that start crashed or was closed before frame 120: classic, and no further retry */
+        CHECK(!g_canvas_mode && !g_memo_retry && strstr(get(MEMO), " pool=1 "));
+        fresh(t[i], neo, 1); put(MEMO, LOWMEM0); put(NOPOOL, "CANVAS LOWMEM");
+        boot(); classic_memo_retry_done(); boot();   /* it reached the canvas: the new mode from now on */
+        CHECK(g_canvas_mode && !g_memo_retry && !get(MEMO) && !get(NOPOOL));
+        ini(FGP_CLASSIC, 0, 60, 2); fresh(t[i], neo, 1); put(MEMO, LOWMEM0); boot();
+        CHECK(!g_canvas_mode && strstr(get(MEMO), " pool=0 "));   /* the player's CLASSIC: nothing is touched */
+    }
+    g_np_fb = sf_pass = 0;
 }
 /* classic runs, the ini asks for L3 x4 at 120 Hz: the menu rows and the "options effective" line name what really runs */
 static void classic_status(void)
@@ -777,6 +808,7 @@ int main(void)
 {
     memo_rule();
     former_list();
+    memo_retry();
     classic_status();
     case_09171();
     printf(fails ? "D: FAILED (%d)\n" : "D: OK\n", fails);
