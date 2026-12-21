@@ -9173,6 +9173,9 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
 }
 
+#if VCFG_DEV_REMOTE
+static void upsrep_dump_io(uint64_t now);   // ups_report.h
+#endif
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9208,6 +9211,9 @@ static void *io_thread(void *arg)
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
+#if VCFG_DEV_REMOTE
+        upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
+#endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
@@ -13323,8 +13329,14 @@ static void pro_res_classic_now(uint32_t fmt)
 }
 #endif
 
+#if VCFG_DEV_REMOTE
+static void upsrep_note(const char *where);   // ups_report.h (dev): how often the game has asked for the display size
+#endif
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
+#if VCFG_DEV_REMOTE
+    upsrep_note("RegisterBuffers");
+#endif
     cusa10249_apply_deferred_tail_if_needed();
     flush_map_run();
     if (g_dbg_hooks) crash_handlers_install();
@@ -14996,6 +15008,7 @@ static void padhook_install(void)
            ok_r ? "" : ")", hs, hr, hse, hre);
 }
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
+#include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
 typedef int32_t (*pad_state_fn)(int32_t, void *);
@@ -15983,6 +15996,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
+    upsrep_install();    // dev build with LOG_DIR/ups_report only: the display size the game is told (ups_report.h)
 #endif
     {
         int ff = file_flags();
@@ -16026,6 +16040,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
     if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
     voev_remove();
+    upsrep_remove();
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
