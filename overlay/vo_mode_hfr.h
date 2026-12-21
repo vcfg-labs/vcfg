@@ -30,7 +30,8 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     int32_t  active_hz;
-    uint32_t has_saved;
+    uint16_t has_saved;
+    uint16_t blind_tries;
     VoModeHfr saved_mode;
 } VoHzLiveFile;
 

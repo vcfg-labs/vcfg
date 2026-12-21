@@ -4481,6 +4481,101 @@ static void do_update_rollback(App *a)
 }
 #endif
 
+static void launcher_recover_hz_live(void)
+{
+    if (!file_exists(CFGDIR "/hz_live")) return;
+    size_t hlen = 0;
+    unsigned char *hbuf = read_all(CFGDIR "/hz_live", &hlen);
+    VoHzLiveFile hlf;
+    int have_hlf = hbuf && vo_hz_live_parse(hbuf, hlen, &hlf);
+    free(hbuf);
+    if (!have_hlf) {
+        memset(&hlf, 0, sizeof(hlf));
+        hlf.magic = VO_HZ_LIVE_MAGIC;
+        hlf.version = VO_HZ_LIVE_VERSION;
+    }
+    const VoModeHfr *saved_ptr = (have_hlf && hlf.has_saved && vo_mode_valid(&hlf.saved_mode)) ? &hlf.saved_mode : NULL;
+
+    typedef int32_t (*VoGetCurFn)(uint64_t, VoModeHfr *);
+    typedef int32_t (*AvsInitFn)(void);
+    typedef int32_t (*AvsChg3Fn)(uint64_t, const void *, const uint32_t *, const VoModeHfr *, const uint32_t *, const void *, uint64_t);
+
+    VoModeHfr cur;
+    memset(&cur, 0xff, sizeof(cur));
+    cur.size = (uint32_t)sizeof(cur);
+    VoGetCurFn f_getcur = NULL;
+    int32_t grc = -1;
+    int vo = (int)sceKernelLoadStartModule("/system/common/lib/libSceVideoOut.sprx", 0, NULL, 0, NULL, NULL);
+    if (vo > 0) {
+        void *p = NULL;
+        if (sceKernelDlsym(vo, "sceVideoOutGetCurrentOutputMode_", &p) == 0 && p) {
+            f_getcur = (VoGetCurFn)p;
+            grc = f_getcur(0x7000, &cur);
+        }
+    }
+    int cur_hz = (grc == 0) ? vo_hz_from_code(cur.refresh_rate) : -1;
+    if (cur_hz > 0 && cur_hz <= 60) {
+        vlog("hz_live: output already %d Hz (ref=%llu res=%llu), cleared stale marker without mode switch\n",
+             cur_hz, (unsigned long long)cur.refresh_rate, (unsigned long long)cur.resolution);
+        remove(CFGDIR "/hz_live");
+        return;
+    }
+    if (cur_hz < 0 && hlf.blind_tries >= 2u) {
+        vlog("hz_live: status unreadable after %u blind revert attempts, skipping mode switch\n",
+             (unsigned)hlf.blind_tries);
+        return;
+    }
+    if (cur_hz < 0) hlf.blind_tries++;
+
+    int32_t rc1 = -1, rc2 = -1, grc2 = -1;
+    int after_hz = -1;
+    int av = (int)sceKernelLoadStartModule("/system/common/lib/libSceAvSetting.sprx", 0, NULL, 0, NULL, NULL);
+    if (av > 0) {
+        void *f_init = NULL, *f_chg3 = NULL;
+        if (sceKernelDlsym(av, "sceAvSettingInit", &f_init) == 0 && f_init) ((AvsInitFn)f_init)();
+        if (sceKernelDlsym(av, "sceAvSettingChangeOutputMode3", &f_chg3) == 0 && f_chg3) {
+            VoModeHfr rev, anym;
+            memset(&anym, 0xff, sizeof(anym));
+            anym.size = (uint32_t)sizeof(anym);
+            vo_mode_build_revert60(&rev, saved_ptr, (grc == 0 && vo_mode_valid(&cur)) ? &cur : NULL);
+            rc1 = ((AvsChg3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
+            rc2 = ((AvsChg3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
+        }
+    }
+    VoModeHfr after;
+    memset(&after, 0xff, sizeof(after));
+    after.size = (uint32_t)sizeof(after);
+    if (f_getcur) {
+        grc2 = f_getcur(0x7000, &after);
+        after_hz = (grc2 == 0) ? vo_hz_from_code(after.refresh_rate) : -1;
+        for (int wp = 0; rc1 == 0 && after_hz > 60 && wp < 5; wp++) {
+            sceKernelUsleep(10000);
+            memset(&after, 0xff, sizeof(after));
+            after.size = (uint32_t)sizeof(after);
+            grc2 = f_getcur(0x7000, &after);
+            after_hz = (grc2 == 0) ? vo_hz_from_code(after.refresh_rate) : -1;
+        }
+    }
+    vlog("hz_live: revert pre_hz=%d blind_tries=%u rc1=0x%08x rc2=0x%08x post_grc=0x%08x post_hz=%d ref=%llu res=%llu saved=%d\n",
+         cur_hz, (unsigned)hlf.blind_tries, (unsigned)rc1, (unsigned)rc2, (unsigned)grc2, after_hz,
+         (unsigned long long)after.refresh_rate, (unsigned long long)after.resolution, saved_ptr != NULL);
+    if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60) {
+        remove(CFGDIR "/hz_live");
+        vlog("hz_live: confirmed %d Hz output, marker removed\n", after_hz);
+    } else {
+        if (cur_hz < 0) {
+            FILE *wf = fopen(CFGDIR "/hz_live.tmp", "wb");
+            if (wf) {
+                size_t nw = fwrite(&hlf, 1, sizeof(hlf), wf);
+                fclose(wf);
+                if (nw == sizeof(hlf)) (void)rename(CFGDIR "/hz_live.tmp", CFGDIR "/hz_live");
+            }
+        }
+        vlog("hz_live: revert not confirmed as <=60 Hz, keeping marker for retry (blind_tries=%u)\n",
+             (unsigned)hlf.blind_tries);
+    }
+}
+
 static uint64_t dirty_since = 0;
 int main(void)
 {
@@ -4505,77 +4600,7 @@ int main(void)
     struct jailbreak_backup jb; memset(&jb, 0, sizeof(jb));
     int jrc = sys_sdk_jailbreak(&jb);           // fonts are loaded already: /app0 is not reachable while jailbroken
     vlog("jailbreak rc=%d\n", jrc);
-    if (file_exists(CFGDIR "/hz_live")) {
-        size_t hlen = 0;
-        unsigned char *hbuf = read_all(CFGDIR "/hz_live", &hlen);
-        VoHzLiveFile hlf;
-        int have_hlf = hbuf && vo_hz_live_parse(hbuf, hlen, &hlf);
-        free(hbuf);
-        const VoModeHfr *saved_ptr = (have_hlf && hlf.has_saved && vo_mode_valid(&hlf.saved_mode)) ? &hlf.saved_mode : NULL;
-
-        typedef int32_t (*VoGetCurFn)(uint64_t, VoModeHfr *);
-        typedef int32_t (*AvsInitFn)(void);
-        typedef int32_t (*AvsChg3Fn)(uint64_t, const void *, const uint32_t *, const VoModeHfr *, const uint32_t *, const void *, uint64_t);
-
-        VoModeHfr cur;
-        memset(&cur, 0xff, sizeof(cur));
-        cur.size = (uint32_t)sizeof(cur);
-        VoGetCurFn f_getcur = NULL;
-        int32_t grc = -1;
-        int vo = (int)sceKernelLoadStartModule("/system/common/lib/libSceVideoOut.sprx", 0, NULL, 0, NULL, NULL);
-        if (vo > 0) {
-            void *p = NULL;
-            if (sceKernelDlsym(vo, "sceVideoOutGetCurrentOutputMode_", &p) == 0 && p) {
-                f_getcur = (VoGetCurFn)p;
-                grc = f_getcur(0x7000, &cur);
-            }
-        }
-        int cur_hz = (grc == 0) ? vo_hz_from_code(cur.refresh_rate) : -1;
-        if (cur_hz > 0 && cur_hz <= 60) {
-            vlog("hz_live: output already %d Hz (ref=%llu res=%llu), cleared stale marker without mode switch\n",
-                 cur_hz, (unsigned long long)cur.refresh_rate, (unsigned long long)cur.resolution);
-            remove(CFGDIR "/hz_live");
-        } else {
-            int32_t rc1 = -1, rc2 = -1, grc2 = -1;
-            int after_hz = -1;
-            int av = (int)sceKernelLoadStartModule("/system/common/lib/libSceAvSetting.sprx", 0, NULL, 0, NULL, NULL);
-            if (av > 0) {
-                void *f_init = NULL, *f_chg3 = NULL;
-                if (sceKernelDlsym(av, "sceAvSettingInit", &f_init) == 0 && f_init) ((AvsInitFn)f_init)();
-                if (sceKernelDlsym(av, "sceAvSettingChangeOutputMode3", &f_chg3) == 0 && f_chg3) {
-                    VoModeHfr rev, anym;
-                    memset(&anym, 0xff, sizeof(anym));
-                    anym.size = (uint32_t)sizeof(anym);
-                    vo_mode_build_revert60(&rev, saved_ptr, (grc == 0 && vo_mode_valid(&cur)) ? &cur : NULL);
-                    rc1 = ((AvsChg3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
-                    rc2 = ((AvsChg3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
-                }
-            }
-            VoModeHfr after;
-            memset(&after, 0xff, sizeof(after));
-            after.size = (uint32_t)sizeof(after);
-            if (f_getcur) {
-                grc2 = f_getcur(0x7000, &after);
-                after_hz = (grc2 == 0) ? vo_hz_from_code(after.refresh_rate) : -1;
-                for (int wp = 0; rc1 == 0 && after_hz > 60 && wp < 5; wp++) {
-                    sceKernelUsleep(10000);
-                    memset(&after, 0xff, sizeof(after));
-                    after.size = (uint32_t)sizeof(after);
-                    grc2 = f_getcur(0x7000, &after);
-                    after_hz = (grc2 == 0) ? vo_hz_from_code(after.refresh_rate) : -1;
-                }
-            }
-            vlog("hz_live: revert pre_hz=%d rc1=0x%08x rc2=0x%08x post_grc=0x%08x post_hz=%d ref=%llu res=%llu saved=%d\n",
-                 cur_hz, (unsigned)rc1, (unsigned)rc2, (unsigned)grc2, after_hz,
-                 (unsigned long long)after.refresh_rate, (unsigned long long)after.resolution, saved_ptr != NULL);
-            if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60) {
-                remove(CFGDIR "/hz_live");
-                vlog("hz_live: confirmed %d Hz output, marker removed\n", after_hz);
-            } else {
-                vlog("hz_live: revert not confirmed as <=60 Hz, keeping marker for retry\n");
-            }
-        }
-    }
+    launcher_recover_hz_live();
     get_anon_console_id(a->console_id, sizeof(a->console_id));
     for (char *p = a->console_id; *p; p++) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 32);
     vlog("VCFG ID: %s\n", a->console_id);
