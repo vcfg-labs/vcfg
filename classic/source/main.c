@@ -41,6 +41,7 @@ int gv_search_locked(void);
 #include "vov_glue.h"
 #include "menu_combo.h"
 #include "title_families.h"
+#include "vo_mode_hfr.h"
 #include "ps4_stat.h"   // sceKernelStat / sceKernelFstat with the kernel's FreeBSD-9 struct stat (not OrbisKernelStat)
 
 #define PLUGIN_NAME "bb_probe"
@@ -7905,19 +7906,7 @@ static int file_flags(void) { return file_flags_ex(NULL); }
 // ---- Deferred HDMI High-Refresh Output (60 / 100 / 120 Hz) & Multi-Mid Multiplier (x2 / x3 / x4) ----
 // Never runs in the launcher app or before frame INJECT_AFTER_FLIPS in a CUSA game. Symbols are resolved via
 // sceKernelLoadStartModule + sceKernelDlsym so vcfg_classic.prx carries zero extra link-time ELF imports.
-typedef struct {
-    uint32_t size;
-    uint8_t encoding, range, colorimetry, depth;
-    uint64_t refresh_rate, resolution;
-    uint8_t reserved[8];
-} VoModeHfr;
-typedef struct {
-    uint32_t width, height, paneWidth, paneHeight;
-    uint64_t refreshRate;
-    float screenSize;
-    uint16_t flags, reserved0;
-    uint32_t reserved1[3];
-} VoResStatusHfr;
+// VoModeHfr, VoResStatusHfr, and VoHzLiveFile come from overlay/vo_mode_hfr.h (shared with launcher).
 typedef int32_t (*AvsInitFn)(void);
 typedef int32_t (*AvsGetEdidFn)(uint8_t *);
 typedef int32_t (*AvsChange3Fn)(uint64_t, const void *, const uint32_t *, const VoModeHfr *, const uint32_t *, const void *, uint64_t);
@@ -7932,7 +7921,7 @@ static uint64_t g_pair_next;
 
 static int hz_from_vo_code(uint64_t code)
 {
-    return code == 13u ? 120 : (code == 12u ? 100 : 60);
+    return vo_hz_from_code(code);
 }
 
 static uint32_t fg_eff_mult_now(void)
@@ -8002,30 +7991,66 @@ static void hz_sync_fg_ver(void)
 
 static int g_hz_need_full_jb = 0;
 static volatile int g_hz_priv_lock = 0;
+static volatile int g_hz_priv_broken = 0;
+
+static void hz_live_marker_clear(void)
+{
+    sceKernelUnlink(LOG_DIR "/hz_live");
+}
 
 static void hz_live_marker(int on)
 {
     if (on) {
         sceKernelMkdir(LOG_DIR, 0777);
-        int fd = sceKernelOpen(LOG_DIR "/hz_live", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+        VoHzLiveFile f;
+        vo_hz_live_fill(&f, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), &g_hz_saved_cur, g_hz_has_saved);
+        int fd = sceKernelOpen(LOG_DIR "/hz_live.tmp", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd >= 0) {
-            char b[32];
-            int n = snprintf(b, sizeof(b), "%d\n", __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
-            if (n > 0) sceKernelWrite(fd, b, (size_t)n);
+            long wr = (long)sceKernelWrite(fd, &f, sizeof(f));
             sceKernelClose(fd);
+            if (wr == (long)sizeof(f)) {
+                if (rename(LOG_DIR "/hz_live.tmp", LOG_DIR "/hz_live") != 0) {
+                    sceKernelUnlink(LOG_DIR "/hz_live");
+                    (void)rename(LOG_DIR "/hz_live.tmp", LOG_DIR "/hz_live");
+                }
+            } else {
+                sceKernelUnlink(LOG_DIR "/hz_live.tmp");
+            }
         }
     } else {
-        sceKernelUnlink(LOG_DIR "/hz_live");
+        hz_live_marker_clear();
     }
 }
 
+static int hz_live_marker_read(VoModeHfr *saved_out)
+{
+    int fd = sceKernelOpen(LOG_DIR "/hz_live", 0, 0);
+    if (fd < 0) return 0;
+    uint8_t buf[64];
+    long n = (long)sceKernelRead(fd, buf, sizeof(buf));
+    sceKernelClose(fd);
+    VoHzLiveFile f;
+    if (n > 0 && vo_hz_live_parse(buf, (size_t)n, &f) && f.has_saved && vo_mode_valid(&f.saved_mode)) {
+        if (saved_out) *saved_out = f.saved_mode;
+        return 1;
+    }
+    return 0;
+}
+
 // Temporary credential elevation for libSceAvSetting IPC inside a sandboxed game process.
-// Mode 0 (full_fs == 0): upgrades ONLY ucred (cr_paid = SceShellCore 0x3800000000010003, cr_caps = ~0) via GoldHEN
-// syscall 500 while keeping the game's exact fd_rdir / fd_jdir / cr_prison untouched so concurrent /app0 file opens
-// never see a root change. Mode 1 (full_fs == 1): full jailbreak window for <2 ms if /dev/av_control requires prison0.
+// Mode 0 (full_fs == 0): upgrades only ucred (cr_paid = SceShellCore 0x3800000000010003, cr_caps = ~0) via GoldHEN
+// syscall 500 while leaving fd_rdir / fd_jdir / cr_prison untouched.
+// Mode 1 (full_fs == 1): full jailbreak (real root/prison0) held for the duration of the AvSetting call when mode 0
+// fails; serialized under g_hz_priv_lock. If credential restore fails after retry, g_hz_priv_broken disables all
+// further Hz privilege switches for the rest of the session and logs the error.
 static int hz_priv_enter(struct jailbreak_backup *jb_orig, int full_fs)
 {
+    if (__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) return 0;
     while (__atomic_exchange_n(&g_hz_priv_lock, 1, __ATOMIC_ACQUIRE)) sceKernelUsleep(100);
+    if (__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_hz_priv_lock, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     __atomic_store_n(&g_hz_in_priv, 1, __ATOMIC_RELEASE);
     memset(jb_orig, 0, sizeof(*jb_orig));
     if (sys_sdk_jailbreak(jb_orig) != 0) {
@@ -8050,7 +8075,13 @@ static int hz_priv_enter(struct jailbreak_backup *jb_orig, int full_fs)
 static void hz_priv_leave(struct jailbreak_backup *jb_orig, int active)
 {
     if (active) {
-        if (sys_sdk_unjailbreak(jb_orig) != 0) (void)sys_sdk_unjailbreak(jb_orig);
+        int urc = sys_sdk_unjailbreak(jb_orig);
+        if (urc != 0) urc = sys_sdk_unjailbreak(jb_orig);
+        if (urc != 0) {
+            __atomic_store_n(&g_hz_priv_broken, 1, __ATOMIC_RELEASE);
+            lg("hz priv: ERROR credential restore failed (rc=%d), locking out Hz switches for session\n", urc);
+            STAGE("hz priv: credential restore failed (rc=%d) -> Hz switching disabled", urc);
+        }
         __atomic_store_n(&g_hz_in_priv, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_hz_priv_lock, 0, __ATOMIC_RELEASE);
     }
@@ -8170,16 +8201,25 @@ static void hz_sync_timing_for_out(int hz)
     hz_sync_fg_ver();
 }
 
+static int hz_vo_mod_only(void)
+{
+    if (g_hz_vo_mod <= 0)
+        g_hz_vo_mod = hz_try_load_sprx("libSceVideoOut.sprx", "sceVideoOutGetResolutionStatus");
+    return g_hz_vo_mod;
+}
+
 static int hz_query_active(int vo)
 {
-    if (g_handle < 0 || vo <= 0) return __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
+    if (g_handle < 0) return -1;
+    if (vo <= 0) vo = hz_vo_mod_only();
+    if (vo <= 0) return -1;
     void *fn = NULL;
     if (sceKernelDlsym(vo, "sceVideoOutGetResolutionStatus", &fn) != 0 || !fn)
-        return __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
+        return -1;
     union { VoResStatusHfr st; uint8_t pad[256]; } rs;
     memset(&rs, 0, sizeof(rs));
     int32_t r = ((VoGetResStFn)fn)(g_handle, &rs.st);
-    return (r == 0) ? hz_from_vo_code(rs.st.refreshRate) : 60;
+    return (r == 0) ? hz_from_vo_code(rs.st.refreshRate) : -1;
 }
 
 static void hz_init_edid(void)
@@ -8293,32 +8333,49 @@ static void hz_revert(void)
     g_hz_confirm_sec_shown = -1;
     int vo = 0, av = 0;
     hz_mods(&vo, &av);
+    VoModeHfr file_saved;
+    memset(&file_saved, 0, sizeof(file_saved));
+    int have_file_saved = (!g_hz_has_saved) ? hz_live_marker_read(&file_saved) : 0;
+    VoModeHfr cur_mode;
+    memset(&cur_mode, 0xff, sizeof(cur_mode));
+    cur_mode.size = (uint32_t)sizeof(cur_mode);
+    int have_cur = 0;
+    void *f_getcur = NULL;
+    if (vo > 0) (void)sceKernelDlsym(vo, "sceVideoOutGetCurrentOutputMode_", &f_getcur);
     VoModeHfr anym;
     memset(&anym, 0xff, sizeof(anym));
     anym.size = (uint32_t)sizeof(anym);
     void *f_chg3 = NULL;
+    int32_t rr = -1;
     if (av > 0 && sceKernelDlsym(av, "sceAvSettingChangeOutputMode3", &f_chg3) == 0 && f_chg3) {
         VoModeHfr rev;
-        memset(&rev, 0xff, sizeof(rev));
-        if (g_hz_has_saved) rev = g_hz_saved_cur;
-        else {
-            rev.encoding = 1; rev.range = 1; rev.colorimetry = 1; rev.depth = 24;
-            rev.refresh_rate = 3u; rev.resolution = 11u; rev.reserved[0] = 0;
-        }
-        rev.size = (uint32_t)sizeof(rev);
-        rev.refresh_rate = 3u;
-        if (rev.resolution == ~0ull || rev.resolution == 0) rev.resolution = 11u;
-        memset(&rev.reserved[1], 0xff, 7);
         struct jailbreak_backup jb;
         int had = hz_priv_enter(&jb, g_hz_need_full_jb);
-        int32_t rr = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
-        ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
-        hz_priv_leave(&jb, had);
-        if (rr != 0 && !g_hz_need_full_jb) {
-            had = hz_priv_enter(&jb, 1);
-            ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
+        if (had) {
+            if (!g_hz_has_saved && !have_file_saved && f_getcur) {
+                if (((VoGetCurModeFn)f_getcur)(0x7000, &cur_mode) == 0 && vo_mode_valid(&cur_mode))
+                    have_cur = 1;
+            }
+            vo_mode_build_revert60(&rev, g_hz_has_saved ? &g_hz_saved_cur : (have_file_saved ? &file_saved : NULL),
+                                   have_cur ? &cur_mode : NULL);
+            rr = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
             ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
             hz_priv_leave(&jb, had);
+        }
+        if (rr != 0 && !g_hz_need_full_jb && !__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) {
+            had = hz_priv_enter(&jb, 1);
+            if (had) {
+                if (!g_hz_has_saved && !have_file_saved && !have_cur && f_getcur) {
+                    if (((VoGetCurModeFn)f_getcur)(0x7000, &cur_mode) == 0 && vo_mode_valid(&cur_mode))
+                        have_cur = 1;
+                }
+                vo_mode_build_revert60(&rev, g_hz_has_saved ? &g_hz_saved_cur : (have_file_saved ? &file_saved : NULL),
+                                       have_cur ? &cur_mode : NULL);
+                rr = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
+                ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
+                hz_priv_leave(&jb, had);
+                if (rr == 0) g_hz_need_full_jb = 1;
+            }
         }
     }
     if (vo > 0 && g_handle >= 0) {
@@ -8326,36 +8383,44 @@ static void hz_revert(void)
         if (sceKernelDlsym(vo, "sceVideoOutConfigureOutputMode_", &f_cfg) == 0 && f_cfg)
             ((VoCfgModeFn)f_cfg)(g_handle, 0, &anym, NULL, (uint32_t)sizeof(anym), 0);
     }
-    int cur_hz = (vo > 0 && g_handle >= 0) ? hz_query_active(vo) : 60;
-    hz_sync_timing_for_out(cur_hz);
-    hz_sync_flip_rate_hw();
-    if (cur_hz <= 60) hz_live_marker(0);
+    int cur_hz = (vo > 0 && g_handle >= 0) ? hz_query_active(vo) : -1;
+    for (int wp = 0; rr == 0 && cur_hz > 60 && wp < 5; wp++) {
+        sceKernelUsleep(10000);
+        cur_hz = hz_query_active(vo);
+    }
+    lg("hz revert: rr=0x%08x active=%dHz (saved=%d file_saved=%d cur=%d)\n",
+       (unsigned)rr, cur_hz, g_hz_has_saved, have_file_saved, have_cur);
+    if (cur_hz > 0) {
+        hz_sync_timing_for_out(cur_hz);
+        hz_sync_flip_rate_hw();
+        if (cur_hz <= 60) hz_live_marker_clear();
+    }
 }
 
 static void hz_crash_revert(void)
 {
     if (__atomic_load_n(&g_hz_in_priv, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) <= 60) return;
+    int32_t rr = -1;
     AvsChange3Fn f_chg3 = g_hz_fn_chg3;
     if (f_chg3) {
         VoModeHfr rev, anym;
-        memset(&rev, 0xff, sizeof(rev));
         memset(&anym, 0xff, sizeof(anym));
         anym.size = (uint32_t)sizeof(anym);
-        if (g_hz_has_saved) rev = g_hz_saved_cur;
-        else { rev.encoding = 1; rev.range = 1; rev.colorimetry = 1; rev.depth = 24; rev.resolution = 11u; rev.reserved[0] = 0; }
-        rev.size = (uint32_t)sizeof(rev);
-        rev.refresh_rate = 3u;
-        if (rev.resolution == ~0ull || rev.resolution == 0) rev.resolution = 11u;
-        memset(&rev.reserved[1], 0xff, 7);
+        vo_mode_build_revert60(&rev, g_hz_has_saved ? &g_hz_saved_cur : NULL, NULL);
         struct jailbreak_backup jb;
         int had = hz_priv_enter(&jb, g_hz_need_full_jb);
-        f_chg3(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
-        f_chg3(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
-        hz_priv_leave(&jb, had);
+        if (had) {
+            rr = f_chg3(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
+            f_chg3(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
+            hz_priv_leave(&jb, had);
+        }
     }
-    __atomic_store_n(&g_out_hz, 60, __ATOMIC_RELAXED);
-    sceKernelUnlink(LOG_DIR "/hz_live");
+    if (rr == 0) {
+        __atomic_store_n(&g_out_hz, 60, __ATOMIC_RELAXED);
+        hz_live_marker_clear();
+    }
 }
 
 static int hz_apply_mode(unsigned target_code, int require_confirm)
@@ -8427,8 +8492,8 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
           want_hz, (unsigned)r0, (unsigned)r, cur_hz, require_confirm);
     if (r != 0 || cur_hz != want_hz) {
         __atomic_store_n(&g_hz_last_err, 1, __ATOMIC_RELEASE);
-        if (r == 0 || cur_hz != 60) hz_revert();
-        else { hz_sync_timing_for_out(60); hz_sync_flip_rate_hw(); hz_live_marker(0); }
+        if (r == 0 || cur_hz > 60 || cur_hz < 0) hz_revert();
+        else { hz_sync_timing_for_out(60); hz_sync_flip_rate_hw(); hz_live_marker_clear(); }
         snprintf(g_osd_toast, sizeof(g_osd_toast), "ERR: %dHZ REFUSED", want_hz);
         g_osd_toast_until = sceKernelGetProcessTime() + 3000000ull;
         return -1;
@@ -8506,8 +8571,15 @@ static void hz_io_tick(uint64_t now)
                 int mfd = sceKernelOpen(LOG_DIR "/hz_live", 0, 0);
                 if (mfd >= 0) {
                     sceKernelClose(mfd);
-                    lg("hz recover: stale hz_live marker with target_hz=%d -> restoring 60 Hz\n", thz0);
-                    hz_revert();
+                    int vo = hz_vo_mod_only();
+                    int cur_hz = hz_query_active(vo);
+                    if (cur_hz > 0 && cur_hz <= 60) {
+                        hz_live_marker_clear();
+                        lg("hz recover: stale hz_live marker found, output already %d Hz -> cleared marker without mode switch\n", cur_hz);
+                    } else {
+                        lg("hz recover: stale hz_live marker with target_hz=%d active=%dHz -> restoring 60 Hz\n", thz0, cur_hz);
+                        hz_revert();
+                    }
                 }
             }
         }
@@ -8530,11 +8602,32 @@ static void hz_io_tick(uint64_t now)
         }
     }
 
+    static uint64_t s_hz_poll_t = 0;
+    if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) > 60 &&
+        !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) &&
+        (!s_hz_poll_t || now >= s_hz_poll_t + 2000000ull)) {
+        s_hz_poll_t = now;
+        int live_hz = hz_query_active(g_hz_vo_mod);
+        int ohz_now = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
+        if (live_hz > 0 && live_hz != ohz_now) {
+            lg("hz monitor: HDMI output changed externally %d -> %d Hz -> resyncing timing\n", ohz_now, live_hz);
+            STAGE("hz monitor: output changed %d -> %d Hz -> resynced", ohz_now, live_hz);
+            hz_sync_timing_for_out(live_hz);
+            hz_sync_flip_rate_hw();
+            if (live_hz <= 60) {
+                hz_live_marker_clear();
+                g_cfg.target_hz = 60;
+                g_menu_edit.target_hz = 60;
+            }
+        }
+    }
+
     static uint64_t s_hz_rev_retry_t = 0;
     static int s_hz_rev_retries = 0;
     if (g_cfg.target_hz <= 60 && __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) > 60 &&
-        !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) {
-        if (s_hz_rev_retries < 5 && (!s_hz_rev_retry_t || now >= s_hz_rev_retry_t + 1000000ull)) {
+        !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) {
+        if (s_hz_rev_retries < 2 && (!s_hz_rev_retry_t || now >= s_hz_rev_retry_t + 1000000ull)) {
             s_hz_rev_retry_t = now;
             s_hz_rev_retries++;
             lg("hz recover: retry revert #%d (target=%d out=%d)\n", s_hz_rev_retries, g_cfg.target_hz, __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE));
