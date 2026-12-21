@@ -248,7 +248,7 @@ static void write_hz_live_file(const VoHzLiveFile *hlf) {
     if (f) { fwrite(hlf, 1, sizeof(*hlf), f); fclose(f); }
 }
 
-int main(void) {
+static int case_core(void) {
     /* 1. Shared ABI layout checks */
     ASSERT(sizeof(VoModeHfr) == 32);
     ASSERT(offsetof(VoModeHfr, encoding) == 4);
@@ -309,6 +309,20 @@ int main(void) {
     ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.resolution == 15u && g_mock_last_chg3_mode.refresh_rate == 3u);
     ASSERT(file_exists(LOG_DIR "/hz_live"));
 
+    /* 6b. REAL launcher_recover_hz_live(): post-query unreadable -> marker KEPT */
+    write_hz_live_file(&hlf);
+    g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
+    g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur720;
+    g_mock_getcur_post_rc = -1;
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 1 && file_exists(LOG_DIR "/hz_live"));
+
+    /* 6c. REAL launcher_recover_hz_live(): post-query still 120 Hz -> marker KEPT */
+    g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
+    g_mock_getcur_post_rc = 0; g_mock_getcur_post_mode = cur720;
+    launcher_recover_hz_live();
+    ASSERT(g_mock_chg3_calls == 1 && file_exists(LOG_DIR "/hz_live"));
+
     /* 7. REAL launcher_recover_hz_live(): succeeds & post-query confirms 60 Hz -> marker removed */
     g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = 0;
     g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur720;
@@ -337,6 +351,8 @@ int main(void) {
     hz_priv_leave(&jb, 1);
     ASSERT(g_hz_priv_broken == 1 && g_hz_in_priv == 0 && g_hz_priv_lock == 0);
     ASSERT(g_lg_count == 1 && g_stage_count == 1 && strstr(g_last_lg, "restore failed") != NULL);
+    ASSERT(hz_priv_enter(&jb, 0) == 0);
+    ASSERT(hz_priv_enter(&jb, 1) == 0);
     g_mock_chg3_calls = 0; g_hz_last_err = 0;
     ASSERT(hz_apply_mode(13u, 1) == -1 && g_hz_last_err == 1 && g_mock_chg3_calls == 0);
     /* Also refused when hz_priv_enter fails (!had) even if not marked broken */
@@ -401,6 +417,31 @@ int main(void) {
         ASSERT(strstr(hbuf, "cafebabe:120") != NULL);
         ASSERT(fopen(LOG_DIR "/hz_confirmed.ini.tmp", "rb") == NULL);
     }
+    /* 12b. When EDID crc is 0, target_hz must still clamp to 60 */
+    g_edid_crc = 0u; g_hz_confirm_save_req = 0; g_cfg.target_hz = 120;
+    cfg_save_game_ini();
+    {
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL);
+        char ibuf[2048];
+        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
+        fclose(cf);
+        ibuf[got] = 0;
+        ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
+    }
+    /* 12c. When confirmation timer is still active, target_hz must still clamp to 60 */
+    g_edid_crc = 0xCAFEBABEu; g_hz_confirm_until = 9999999ull; g_cfg.target_hz = 120;
+    cfg_save_game_ini();
+    {
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL);
+        char ibuf[2048];
+        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
+        fclose(cf);
+        ibuf[got] = 0;
+        ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
+    }
+    g_hz_confirm_until = 0ull;
 
     /* 13. HFR 60->120 regime ratchet + A.4 expiry backoff */
     {
@@ -418,6 +459,38 @@ int main(void) {
         }
         ASSERT(probed == 1 && st.regime == 1);
 
+        /* (b) Heavy stretch drops out of 60 regime, then recovers back to 60 regime after cooldown */
+        for (int i = 0; i < 24; i++)
+            hfr60_regime_step(&st, 120, 1, 0, 0, 2u, 29000u, 29000u, 0u);
+        ASSERT(st.regime == 0 && st.cooldown > 0u);
+        for (int i = 0; i < 160; i++) {
+            uint32_t dtu = st.probe_rem ? 16683u : 33366u;
+            uint32_t hold = st.probe_rem ? 2600u : 19366u;
+            hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
+        }
+        ASSERT(st.regime == 1);
+
+        /* (c) True self-capped 30 fps game: hold_u small -> 0 probes, never enters regime */
+        memset(&st, 0, sizeof(st));
+        int any_probe = 0;
+        for (int i = 0; i < 300; i++) {
+            hfr60_regime_step(&st, 120, 1, 0, 0, 4u, 33366u, 33366u, 1000u);
+            if (st.probe_rem) any_probe = 1;
+        }
+        ASSERT(any_probe == 0 && st.regime == 0);
+
+        /* (d) GPU-bound 30 fps game appearing fast-unpaced before probe: aborts probe in 4 slow frames and backs off */
+        memset(&st, 0, sizeof(st));
+        int slow_starts = 0, prev_s = 0;
+        for (int i = 0; i < 100; i++) {
+            uint32_t dtu = st.probe_rem ? 30000u : 33366u;
+            uint32_t hold = st.probe_rem ? 0u : 14000u;
+            hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
+            if (st.probe_rem && !prev_s) slow_starts++;
+            prev_s = st.probe_rem != 0;
+        }
+        ASSERT(slow_starts == 1 && st.regime == 0 && st.probe_rem == 0 && st.backoff >= 1u && st.cooldown > 80u);
+
         /* A.4: unpaced dt in 21.5..23.5 ms band (22500 us) over 1800 frames -> <= 6 probes (was 90) */
         memset(&st, 0, sizeof(st));
         int probe_starts = 0, prev_p = 0;
@@ -432,6 +505,20 @@ int main(void) {
         ASSERT(probe_starts <= 6 && st.regime == 0 && st.backoff == 4u);
     }
 
+    return 0;
+}
+
+int main(void) {
+    static const struct { const char *name; int (*fn)(void); } cases[] = {
+        { "core", case_core },
+    };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int r = cases[i].fn();
+        printf("%s %s\n", r ? "FAIL" : "ok  ", cases[i].name);
+        bad += r != 0;
+    }
+    if (bad) return 1;
     printf("test_hz_safety: PASS\n");
     return 0;
 }
@@ -462,4 +549,19 @@ assert "hz monitor: HDMI output changed externally" in MAIN_C
 assert "if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C
 assert "hlf.blind_tries >= 2u" in LMAIN_C
 assert "g_hz_priv_broken" in fn_hz_apply
+
+# 60 Hz x2 pacing == beta21 (P1-6) and the governor's refresh class (P1-7)
+PACE_H = (ROOT / "classic" / "source" / "pace_policy.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+CV_H = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+assert "q8 >= (10000ull << 8)" in PACE_H and "hz10 >= 800u" in PACE_H
+assert "vb_period_q8_from_window_hfr" in PACE_H and "vb_period_q8_from_hz10_hfr" in PACE_H
+assert "int64_t clamp_q8 = (ohz >= 100) ? 64 : 32;" in MAIN_C
+assert "(!hfr_p && nvb <= 2u)" in MAIN_C and "(pace_pcopy() ? 5u : (pace_pre ? 3u : 4u))" in MAIN_C
+assert "cv_gov_last_vb_us = 60u" in CV_H
+assert "uint32_t vb_cls = vb_us < 9200u ? 120u : (vb_us < 12500u ? 100u : 60u);" in CV_H
+# 1 us of PLL jitter stays in the same refresh class
+_vb_cls = lambda u: 120 if u < 9200 else (100 if u < 12500 else 60)
+assert _vb_cls(16683) == _vb_cls(16684) == 60
+assert _vb_cls(10000) == _vb_cls(10001) == 100
+assert _vb_cls(8341) == _vb_cls(8342) == 120
 print("test_hz_safety static wiring: PASS")
