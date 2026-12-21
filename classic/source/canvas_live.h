@@ -3067,6 +3067,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #ifdef CV_FT_VBUF
     if (n_mids_out > 1u) make_v(t + CV_FT_VBUF / 4u, pool + CV_O(GMV_VEC), CV_FT_BUF_BYTES);
 #endif
+    int z1080 = 0;
 #if CV_DEPTH_FG
     uint64_t zaddr = 0;
     uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
@@ -3079,6 +3080,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         c2prev = cv_c2_prev;
 #endif
         zread = 1;
+        z1080 = ((t[CV_ZTEX / 4u + 2u] & 0x0FFFFFFFu) == ((1079u << 14) | 1919u));
         zuse = !cold && !c2prev && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
@@ -3149,7 +3151,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_TRUST
     cv_gov_vpend = vtgt && !v_id;
 #endif
-    int z1080 = zread && ((t[CV_ZTEX / 4u + 2u] & 0x0FFFFFFFu) == ((1079u << 14) | 1919u));
     int cammode = 0;
 #if CV_CAMMV
     float camh[16];
@@ -3602,7 +3603,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (c236) {
 #if CV_DEPTH_FG
             /* depth_near runs after retain_b (review canvas_live.h:2896: the plausibility check goes on); depth_mbs not */
-            if (zread && cv_c236_depth_pass() >= CV_COUNT) { cv_zn_read--; zread = 0u; zf[0] = 0u; }
+            if (zread && cv_c236_depth_pass() >= CV_COUNT) { cv_zn_read--; zread = 0u; z1080 = 0; zf[0] = 0u; }
             c236_zd = zread ? 1u + (zuse ? 1u : 0u) : 0u;   /* ZCAM: B's depth this frame (1), A's too (2: the frame before read it) */
             cv_zn_used -= zuse; zuse = 0u; zf[1] = 0u;
 #endif
@@ -3898,7 +3899,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         }
 #endif
 #if CV_CAMCAP
-        cv_c236_cv_zt = zread ? t + CV_ZTEX / 4u : NULL;   /* CAMVEC (dev): the game depth T# of this build */
+        cv_c236_cv_zt = z1080 ? t + CV_ZTEX / 4u : NULL;   /* CAMVEC (dev): 1080p game depth T# (cv8 loads at display px) */
         cv_c236_cv_zrev = (uint32_t)(zrev != 0);
         cv_c236_cv_page = page;   /* R7b: the cv8 table + counters live in the canvas page (0xF00..0xFC0) */
 #endif

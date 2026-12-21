@@ -1142,10 +1142,10 @@ static volatile uint32_t g_load_frame_dw = 0, g_load_last_dw = 0, g_load_on = 0,
 #define GV_LOAD_MAX_PKTS 16384u
 #define GV_LOAD_MAX_HOPS 64u
 #define GV_LOAD_MAX_STEPS 65536u
-typedef struct { const uint32_t *p; uint32_t dw; } gv_load_dcb_t;
+typedef struct { const uint32_t *p; uint32_t dw; uint32_t seq; } gv_load_dcb_t;
 typedef struct { gv_load_dcb_t e[GV_LOAD_MAX_DCB]; uint32_t n; uint32_t dw; mcache_t mcl; } gv_load_ctx_t;
 static gv_load_dcb_t g_load_dcb[GV_LOAD_MAX_DCB];
-static volatile uint32_t g_load_ndcb = 0, g_load_lock = 0;
+static volatile uint32_t g_load_ndcb = 0, g_load_lock = 0, g_load_seq = 1u;
 
 static int gv_load_ib_seen(const uint64_t *seen, uint32_t nseen, uint64_t a)
 {
@@ -1226,27 +1226,31 @@ static void gv_load_ib_walk_cb(void *arg)
 
 static volatile int g_gv_load_gate = 1;
 void gv_set_load_gate(int on) { __atomic_store_n(&g_gv_load_gate, on ? 1 : 0, __ATOMIC_RELEASE); }
-static volatile uint32_t g_load_clear_pend = 0u;
 static uint32_t gv_load_resolve_ibs(uint32_t dw)
 {
     if (!__atomic_load_n(&g_gv_load_gate, __ATOMIC_RELAXED)) return dw;
     static gv_load_ctx_t ctx;   /* single flip-thread consumer, off fiber stack */
     ctx.n = 0;
     ctx.dw = dw;
+    uint32_t cur_seq = __atomic_fetch_add(&g_load_seq, 1u, __ATOMIC_ACQ_REL);
     int got = 0;
     for (int sp = 0; sp < 512; sp++) {
         if (__atomic_exchange_n(&g_load_lock, 1u, __ATOMIC_ACQUIRE) == 0u) { got = 1; break; }
     }
     if (got) {
-        __atomic_store_n(&g_load_clear_pend, 0u, __ATOMIC_RELAXED);
         uint32_t n = __atomic_load_n(&g_load_ndcb, __ATOMIC_RELAXED);
         if (n > GV_LOAD_MAX_DCB) n = GV_LOAD_MAX_DCB;
-        for (uint32_t i = 0; i < n; i++) ctx.e[i] = g_load_dcb[i];
-        ctx.n = n;
-        __atomic_store_n(&g_load_ndcb, 0u, __ATOMIC_RELAXED);
+        uint32_t keep = 0u, out_n = 0u;
+        for (uint32_t i = 0; i < n; i++) {
+            if (g_load_dcb[i].seq <= cur_seq) {
+                if (g_load_dcb[i].seq == cur_seq) ctx.e[out_n++] = g_load_dcb[i];
+            } else {
+                g_load_dcb[keep++] = g_load_dcb[i];
+            }
+        }
+        ctx.n = out_n;
+        __atomic_store_n(&g_load_ndcb, keep, __ATOMIC_RELAXED);
         __atomic_store_n(&g_load_lock, 0u, __ATOMIC_RELEASE);
-    } else {
-        __atomic_store_n(&g_load_clear_pend, 1u, __ATOMIC_RELEASE);
     }
     if (ctx.dw >= GV_LOAD_DW || ctx.n == 0u) return ctx.dw;
     (void)vcfg_probe_call(gv_load_ib_walk_cb, &ctx);
@@ -1262,13 +1266,19 @@ void gv_note_submit_dcb(uint32_t count, void *const *dcb, const uint32_t *dcbSz)
         if (__atomic_exchange_n(&g_load_lock, 1u, __ATOMIC_ACQUIRE) == 0u) { got = 1; break; }
     }
     if (!got) return;
-    if (__atomic_exchange_n(&g_load_clear_pend, 0u, __ATOMIC_ACQ_REL))
-        __atomic_store_n(&g_load_ndcb, 0u, __ATOMIC_RELAXED);
+    uint32_t seq = __atomic_load_n(&g_load_seq, __ATOMIC_RELAXED);
     uint32_t n = __atomic_load_n(&g_load_ndcb, __ATOMIC_RELAXED);
+    if (n > GV_LOAD_MAX_DCB) n = GV_LOAD_MAX_DCB;
+    uint32_t keep = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_load_dcb[i].seq >= seq) g_load_dcb[keep++] = g_load_dcb[i];
+    }
+    n = keep;
     for (uint32_t i = 0; i < count && i < 64u && n < GV_LOAD_MAX_DCB; i++) {
         if (dcb[i] && !((uintptr_t)dcb[i] & 3u) && dcbSz[i] >= 16u) {
             g_load_dcb[n].p = (const uint32_t *)dcb[i];
             g_load_dcb[n].dw = dcbSz[i] / 4u;
+            g_load_dcb[n].seq = seq;
             n++;
         }
     }
@@ -1676,9 +1686,22 @@ static void taa_reset(void);
 static void taa_load(void);
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
+static volatile int g_depthless_gv_flag;
+static void gv_read_depthless_flag(void)
+{
+    FILE *f = fopen(GV_DIR "/depthless_gv", "r");
+    __atomic_store_n(&g_depthless_gv_flag, f != NULL ? 1 : 0, __ATOMIC_RELEASE);
+    if (f) fclose(f);
+}
+static uint32_t stuck_esc_us(uint32_t fdt, uint32_t boost)
+{
+    return (fdt > 0u && fdt < 22000u) ? 7000u : (boost >= 2u ? GVS_SEARCH_WALK_US : 12000u);
+}
+
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
 {
     gv_read_title();
+    gv_read_depthless_flag();
     g_mv_npin = 0; g_mv_pin_hint = 0;
     int split = 0, mv = 0;
     int pfam = 0, mfam = 0;
@@ -2023,7 +2046,7 @@ static void frame_begin(void)
                GVS_STUCK_BOOST_MAX);
         } else {
             uint32_t fdt3 = __atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED);
-            uint32_t esc = (fdt3 > 0u && fdt3 < 22000u) ? 7000u : (g_walk_stuck_boost >= 2u ? GVS_SEARCH_WALK_US : 12000u);
+            uint32_t esc = stuck_esc_us(fdt3, g_walk_stuck_boost);
             if (R.pf.budget_us < esc) {
                 R.pf.budget_us = esc;
                 g_walk_stuck_total++;
@@ -4031,6 +4054,13 @@ static void scan_small_note(uint32_t draws, int miss)
         lg("GVP small frame in %u scans in a row (logo / menu / loading?): no retry on the next frame, next scan in "
            "%u s at the earliest\n", P.small, (unsigned)(scan_small_pause_us(P.small) / 1000000u));
 }
+static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt)
+{
+    if (fmt < 1u || fmt > 3u) return 0;
+    if (w < 1280u || w > 3840u || h < 720u || h > 2160u) return 0;
+    uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
+    return (a >= b ? a - b : b - a) * 10u <= b;
+}
 static void probe_scan(void)
 {
     late_report();
@@ -4110,7 +4140,8 @@ static void probe_scan(void)
                      : (g_scan_only ? GVS_WALK_MS : (g_cam_only_scan ? GVS_CAM_WALK_US / 1000u : GVS_SEARCH_WALK_US / 1000u));
         uint32_t nms = (g_walk_stuck_boost && !g_scan_only && !g_cam_only_scan && !g_walk_stuck_capped &&
                         !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
-                     ? (g_walk_stuck_boost >= 2u ? GVS_SEARCH_WALK_US / 1000u : 12u) : GVS_WALK_MS;
+                     ? (stuck_esc_us(__atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED), g_walk_stuck_boost) + 500u) / 1000u
+                     : GVS_WALK_MS;
         lg("GVS scan %u stuck at %u ms per piece (the part of the cursor's submit call before it takes the budget): "
            "partial result, stuck-cursor piece budget %u ms\n", P.scans, wms, nms);
         gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stuck-cursor %u ms\n", wms, nms);
@@ -4225,15 +4256,46 @@ static void probe_scan(void)
     // same size and format: present. The same address with another size or format: a different surface, dropped at
     // once (the canvas would read the new resource by the old descriptor). Absent: two complete scans in a row.
     if (g_zfg && !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
-        int same_d = 0, diff_d = 0;
+        int same_d = 0, diff_d = 0, did_drs = 0;
+        uint32_t drs_w = 0u, drs_h = 0u;
         for (uint32_t i = 0; i < f->nrt; i++) {
             const pm4_rt_t *r = &f->rt[i];
             if (!r->d.depth || r->base != Z.addr) continue;
             // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one
-            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) same_d = 1; else diff_d = 1;
+            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) {
+                same_d = 1;
+            } else {
+                uint32_t r_tt = 0u, r_tp = 0u;
+                int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
+                uint32_t r_pitch = tok ? r_tp : r->d.pitch;
+                uint32_t r_tile = tok ? r_tt : r->d.tile;
+                if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt &&
+                    r_pitch == Z.d.pitch && r_tile == Z.d.tile &&
+                    z_tested(r) > 0u && z_rev_of(r) == Z.zrev &&
+                    (r->w != Z.w || r->h != Z.h) && z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
+                    same_d = 1;
+                    did_drs = 1;
+                    drs_w = r->w;
+                    drs_h = r->h;
+                } else {
+                    diff_d = 1;
+                }
+            }
         }
-        if (same_d) Z.id_miss = 0u;
-        else if (diff_d || ++Z.id_miss >= 2u) {
+        if (same_d) {
+            Z.id_miss = 0u;
+            if (did_drs) {
+                uint32_t zg = z_write_begin();
+                Z.w = drs_w;
+                Z.h = drs_h;
+                Z.id_miss = 0u;
+                z_write_end(zg);
+                g_zsw_addr = 0; g_zsw_n = 0;
+                g_zsw_gen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+                lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (Z.id kept)\n",
+                   (unsigned long long)Z.addr, drs_w, drs_h);
+            }
+        } else if (diff_d || ++Z.id_miss >= 2u) {
             uint32_t zg = z_write_begin();
             __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
@@ -4283,10 +4345,6 @@ static void probe_scan(void)
         int same_alloc = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt &&
                          Z.d.pitch == S.zcap.pitch && Z.d.tile == S.zcap.tile && Z.zrev == S.zrev;
         int same = same_alloc && Z.w == z->w && Z.h == z->h;
-        int drs_resize = same_alloc && !same && ok && z->w >= 1280u && z->w <= 3840u && z->h >= 720u && z->h <= 2160u &&
-                         ((uint64_t)z->w * 9u >= (uint64_t)z->h * 16u ? (uint64_t)z->w * 9u - (uint64_t)z->h * 16u
-                                                                      : (uint64_t)z->h * 16u - (uint64_t)z->w * 9u) * 10u <= (uint64_t)z->h * 16u &&
-                         (S.zcap.fmt >= 1u && S.zcap.fmt <= 3u);
         // zkeep: a working depth target is not replaced on the word of one scan. beta9 logs: CUSA13323 swapped the
         // 1920x1080 target for a 960x540 one seen in a 36-draw frame (canvas: z_size, checks idle for the rest of the
         // session); CUSA00207 changed between three targets (one a 2048x2048 shadow map) 26 times in 4 minutes, each
@@ -4296,24 +4354,10 @@ static void probe_scan(void)
         int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
         uint32_t zg_cur = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         int cur_ok = !(zg_cur & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE);
-        uint64_t nza = (uint64_t)z->w * 9u, nzb = (uint64_t)z->h * 16u;
-        uint64_t cza = (uint64_t)Z.w * 9u, czb = (uint64_t)Z.h * 16u;
-        int new_use = ok && z->w >= 1280u && z->w <= 3840u && z->h >= 720u && z->h <= 2160u &&
-                      (nza >= nzb ? nza - nzb : nzb - nza) * 10u <= nzb && (S.zcap.fmt >= 1u && S.zcap.fmt <= 3u);
-        int cur_use = cur_ok && Z.w >= 1280u && Z.w <= 3840u && Z.h >= 720u && Z.h <= 2160u &&
-                      (cza >= czb ? cza - czb : czb - cza) * 10u <= czb && (Z.d.fmt >= 1u && Z.d.fmt <= 3u);
+        int new_use = ok && z_drs_usable_wh(z->w, z->h, S.zcap.fmt);
+        int cur_use = cur_ok && z_drs_usable_wh(Z.w, Z.h, Z.d.fmt);
         const char *zkeep = NULL;
         if (same) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = zg_cur; Z.id_miss = 0u; }
-        else if (drs_resize) {
-            uint32_t zg = z_write_begin();
-            Z.w = z->w; Z.h = z->h; Z.id_miss = 0u;
-            z_write_end(zg);
-            g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = zg_cur;
-            __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
-            lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (Z.id kept)\n",
-               (unsigned long long)z->base, z->w, z->h);
-            return;
-        }
         else if (cur_use || (cur_ok && !new_use)) {
             int cur_here = 0;
             for (uint32_t i = 0; i < f->nrt; i++)
@@ -5141,9 +5185,21 @@ static void gvc_seed_v(void)
     if (GC.v.dec) {   // a gv_wide decode: needs the wide pass of the canvas (the title listed in gv_wide without 'diag')
 #ifdef MVW_DEAD_N
         if (!g_gvwide_fg && g_mvfg && !g_gvwc.diag && __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) > 0) {
+            g_mv_npin = 0; g_mv_pin_hint = 0; g_pin_absent_scans = 0;
+            memset(&g_gvwc, 0, sizeof(g_gvwc));
+#ifdef GVCAM_MAX_CAND
+            mvw_profile_load();
+#endif
             g_gvwide = 1;
             g_gvwide_fg = 1;
             mvw_reset_cand(GC.v.addr);
+#ifdef GVCAM_MAX_CAND
+            while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+            g_mvsearch = 1;
+            if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+            pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+            __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+#endif
             lg("gvcache: enabling gv_wide for stored decode '%s' of %010llx\n", GC.v.dname, (unsigned long long)GC.v.addr);
         }
 #endif
@@ -5952,15 +6008,10 @@ int gv_zfg_on(void) { return g_zfg; }
 
 // T# of the cached depth target for a 1920x1080 frame; 0 = no target / not mapped / not GPU-readable (FG without
 // depth). The GPU range is re-checked every 60 frames and whenever the address changes.
+static volatile int g_depthless_gv_flag = 0;
 int gv_zfg_depthless_ok(void)
 {
-    static int s_flag = -1;
-    if (s_flag < 0) {
-        FILE *f = fopen("/data/bb_probe/depthless_gv", "r");
-        s_flag = f != NULL;
-        if (f) fclose(f);
-    }
-    if (!s_flag) return 0;
+    if (!__atomic_load_n(&g_depthless_gv_flag, __ATOMIC_ACQUIRE)) return 0;
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || Z.seeded) return 0;
     return __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE) >= 2u;
@@ -6030,6 +6081,7 @@ void gv_zfg_stale(uint32_t gen, int on)
     if (!g_zfg) return;
     __atomic_store_n(&g_zst_gen, gen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_zst_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (on) __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
     lg("GVZ proven depth %s (target generation %u)\n", on ? "implausible for 90 frames: depth rescan allowed"
                                                         : "plausible again: rescan request ended", gen);
 }
