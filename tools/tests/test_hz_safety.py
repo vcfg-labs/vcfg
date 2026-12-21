@@ -381,8 +381,23 @@ static int case_core(void) {
     g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur720;
     g_mock_getcur_post_rc = 0; g_mock_getcur_post_mode = cur720;
     launcher_recover_hz_live();
-    ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.resolution == 15u && g_mock_last_chg3_mode.refresh_rate == 3u);
+    /* rev22 r4 (lead): the revert goes to the LIVE mode at 60 Hz (resolution 7), not to the marker's stored mode
+       (resolution 15): the launcher has no EDID crc and cannot tell whether a leftover marker belongs to the display
+       connected now. Before: the marker's mode won (asserted resolution 15). */
+    ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.resolution == 7u && g_mock_last_chg3_mode.refresh_rate == 3u);
     ASSERT(file_exists(LOG_DIR "/hz_live"));
+
+    /* 6a. live descriptor not usable (resolution 0) although it reads as 120 Hz: the marker's mode is the fallback */
+    {
+        VoModeHfr cur_bad = cur720; cur_bad.resolution = 0u;
+        write_hz_live_file(&hlf);
+        g_mock_getcur_calls = 0; g_mock_chg3_calls = 0; g_mock_chg3_rc = -1;
+        g_mock_getcur_pre_rc = 0; g_mock_getcur_pre_mode = cur_bad;
+        g_mock_getcur_post_rc = 0; g_mock_getcur_post_mode = cur_bad;
+        launcher_recover_hz_live();
+        ASSERT(g_mock_chg3_calls == 1 && g_mock_last_chg3_mode.resolution == 15u && g_mock_last_chg3_mode.refresh_rate == 3u);
+        ASSERT(file_exists(LOG_DIR "/hz_live"));
+    }
 
     /* 6b. REAL launcher_recover_hz_live(): post-query unreadable -> marker KEPT */
     write_hz_live_file(&hlf);

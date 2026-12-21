@@ -4530,7 +4530,11 @@ static void launcher_recover_hz_live(void)
             VoModeHfr rev, anym;
             memset(&anym, 0xff, sizeof(anym));
             anym.size = (uint32_t)sizeof(anym);
-            vo_mode_build_revert60(&rev, saved_ptr, (grc == 0 && vo_mode_valid(&cur)) ? &cur : NULL);
+            /* The live mode (it read as > 60 Hz) with the refresh set to 60 Hz wins: the launcher does not know the
+               EDID crc, so it cannot tell whether the marker's stored mode belongs to the display connected now. The
+               marker's mode is the fallback only when the live descriptor is not usable. */
+            const VoModeHfr *live_ptr = (grc == 0 && vo_mode_valid(&cur)) ? &cur : NULL;
+            vo_mode_build_revert60(&rev, live_ptr ? NULL : saved_ptr, live_ptr);
             rc1 = ((AvsChg3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
             rc2 = ((AvsChg3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
         }
