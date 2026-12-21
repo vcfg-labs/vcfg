@@ -26,10 +26,10 @@ def trace(cpu, gpu, jc=0.0, jg=0.0, seed=7):
 
 def phase_error(r, free=lambda n, k: True):
     """(rms of made-for minus due, share of generated frames more than 1/50 of a pair off) over the frames that have a
-    phase input."""
+    phase input. t = 1 is a copy of the new real frame (the pair after a native frame): it has no phase."""
     e = []
     for n, mids in rig.pairs(r, N // 3, N - 4):
-        e += [t - s / n for k, (s, t) in enumerate(mids) if free(len(mids), k)]
+        e += [t - s / n for k, (s, t) in enumerate(mids) if free(len(mids), k) and t < 1.0]
     return math.sqrt(sum(x * x for x in e) / len(e)), sum(abs(x) > 0.02 for x in e) / len(e)
 
 
@@ -64,9 +64,20 @@ class TestSlotPhases(unittest.TestCase):
         self.check(100, trace(10000, 6000), dict(mult=2, nmid=3, c236=1, c1=3000, **OWN30), 0.02, 0.05)
 
     def test_even_pairs_keep_their_phases(self) -> None:
-        for kw in (dict(mult=4, nmid=4, c3=6650, **OWN30), dict(mult=4, nmid=4, c3=6650), dict(mult=3, nmid=3),
-                   dict(mult=2, nmid=4, **OWN30)):
-            self.check(120, trace(10000, 6000), kw, 0.001, 0.0)
+        # 3 ms of GPU time after the hand-over: finished before the next one, as on the console (no busy skips)
+        for kw in (dict(mult=4, nmid=4, c3=6650, **OWN30), dict(mult=4, nmid=4, c3=6650), dict(mult=2, nmid=4, **OWN30)):
+            self.check(120, trace(10000, 3000), kw, 0.001, 0.0)
+        self.check(120, trace(25025, 3000), dict(mult=3, nmid=3), 0.001, 0.0)
+
+    def test_a_pair_finished_right_at_a_vblank(self) -> None:
+        # The finish time crosses the vblank grid in steps of 0.25 ms: whichever side a steady pair lands on, the phases
+        # must follow. A plain average of the measured time stays on the wrong side for good there (x4 at 30 fps: made
+        # for 0.4 / 0.8, shown at 0.25 / 0.75).
+        for mult, nmid in ((3, 3), (4, 4)):
+            for gpu in range(1000, 9500, 250):
+                r = rig.run(self.exe, 120, trace(10000, gpu), mult=mult, nmid=nmid, c3=6650, **OWN30)
+                got = phase_error(r)
+                self.assertLessEqual(got[1], 0.02, f"x{mult}, game GPU {gpu} us: rms {got[0]:.4f}, {got[1]:.1%} off")
 
     def test_classic_behind_a_long_flip_queue(self) -> None:
         # flip rate 1: a flip lasts two refreshes, so the first generated frame is never one refresh after the real
