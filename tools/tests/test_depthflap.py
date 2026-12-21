@@ -19,15 +19,21 @@ zp_rearm, gv_zfg_target / gv_zfg_invalid, mv_confirmed_holding) and the real can
     (mv_confirmed_holding 0, target kept); 30 plausible frames or another generation end it; MSAA geometry not picked.
  E. CUSA08519: a seeded depth failing in each of its 12 menu seeds (one per 10 s, 120 s) is never counted; the file,
     the velocity and the depth stay, LOCK holds once gameplay starts (before: file dropped at the 5th failure).
+ H. rev22 round 4, the whole real gv.c (driver of test_searchmode: PM4 frames -> gv_rewrite -> gv_io_tick); each case is
+    its own run of the driver:
+    locked: LOCKED at 1080p, 600 frames / 20 s, the last 10 s a menu without the scene depth: no scan starts, the
+            target, its generation and 'proven' stay.
 """
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import test_gvcache as tg  # noqa: E402  (harness, LLVM paths, gv.c slicers)
+import test_searchmode as sm  # noqa: E402  (driver around the whole gv.c)
 
 CL = (tg.SRC / "canvas_live.h").read_text(encoding="utf-8")
 OUT = tg.ROOT / "build" / "tests" / "depthflap"
@@ -264,6 +270,148 @@ int main(void)
 }
 """
 
+# part H: after the helpers of test_searchmode's driver (memory, files, log, emit_*, reset_runtime)
+H_MAIN = r"""
+#define H_PITCH 2048u
+#define H_ALLOC 1152u
+static uint32_t h_dcb[8192], h_ndw;
+/* one game frame: depth w x h (0 = none) in a 2048x1152 allocation + 16_16 FLOAT velocity, 140 GREATER draws, then a
+   colour pass that samples both; tpitch / ttile: the T# the depth is sampled through (0 = not sampled) */
+static void h_build(uint32_t w, uint32_t h, uint32_t tpitch, uint32_t ttile)
+{
+    uint32_t n = 0;
+    for (uint32_t s = 0x00Cu; s <= 0x014u; s += 8u) {   /* user data of the frame before: no T# */
+        emit_tsharp_sample(h_dcb, &n, s, 0u, 1u, 1u);
+        memset(h_dcb + n - 8u, 0, 8u * sizeof(uint32_t));
+    }
+    if (w) {
+        emit_ctx(h_dcb, &n, CTX_DB_Z_INFO, 3u);
+        emit_ctx(h_dcb, &n, CTX_DB_Z_READ_BASE, (uint32_t)(SIM_Z_ADDR >> 8));
+        emit_ctx(h_dcb, &n, CTX_DB_Z_WRITE_BASE, (uint32_t)(SIM_Z_ADDR >> 8));
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_SIZE, (H_PITCH / 8u - 1u) | ((H_ALLOC / 8u - 1u) << 11));
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_SIZE + 1u, H_PITCH * H_ALLOC / 64u - 1u);
+        emit_ctx(h_dcb, &n, CTX_PA_SC_SCREEN_SCISSOR_BR, w | (h << 16));
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_CONTROL, (1u << 1) | (1u << 2) | (4u << 4));
+        emit_draws(h_dcb, &n, 70);
+        emit_cb0(h_dcb, &n, SIM_VEL_ADDR, 1920u, 1080u, 5u, 7u);
+        emit_draws(h_dcb, &n, 70);
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_CONTROL, 0u);
+    }
+    emit_ctx(h_dcb, &n, CTX_PA_SC_SCREEN_SCISSOR_BR, 1920u | (1080u << 16));
+    emit_cb0(h_dcb, &n, SIM_COL_ADDR, 1920u, 1080u, 10u, 4u);
+    if (w) emit_tsharp_sample(h_dcb, &n, 0x00Cu, SIM_VEL_ADDR, 1920u, 1080u);
+    if (tpitch) {
+        emit_tsharp_sample(h_dcb, &n, 0x014u, SIM_Z_ADDR, w, h);
+        uint32_t *t = h_dcb + n - 8u;
+        t[1] = (t[1] & 0x3Fu) | (4u << 20) | (7u << 26);
+        t[3] = (9u << 28) | (ttile << 20);
+        t[4] = (tpitch - 1u) << 13;
+    }
+    emit_draws(h_dcb, &n, w ? 10 : 200);
+    ASSERT(n < 8192u);
+    h_ndw = n;
+}
+static void h_submit(void)
+{
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    void *dcbs[1] = { h_dcb };
+    uint32_t szs[1] = { h_ndw * 4u };
+    gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+    gv_frame_end();
+}
+/* one complete scan of the frame, judged by the IO thread */
+static void h_scan(uint32_t w, uint32_t h, uint32_t tpitch, uint32_t ttile)
+{
+    uint32_t scans = P.scans;
+    h_build(w, h, tpitch, ttile);
+    g_now += 2500000u;
+    g_scan_state = 1;
+    h_submit();
+    ASSERT(g_scan_state == 2 && g_scan_rs.result <= 1 && !g_scan.abort && g_scan.draws >= GVW_GAME_DRAWS);
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(P.scans == scans + 1u);
+}
+static int h_zread(uint32_t *w, uint32_t *h, uint32_t *gen)   /* what the canvas gets */
+{
+    uint32_t t[8], b; uint64_t a; int rev;
+    if (!gv_zfg_target(t, &a, &b, &rev, gen)) return 0;
+    ASSERT(a == SIM_Z_ADDR);
+    *w = (t[2] & 0x3FFFu) + 1u; *h = ((t[2] >> 14) & 0x3FFFu) + 1u;
+    return 1;
+}
+/* 1920x1080 depth found by a scan and proven by the canvas (30 plausible frames; it is then in gvcache too) */
+static void h_start(void)
+{
+    uint32_t w, h, gen;
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    ASSERT(g_zfg == 1 && g_mvfg == 1 && g_mvsearch == 1);
+    h_scan(1920u, 1080u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.addr == SIM_Z_ADDR && Z.w == 1920u && Z.h == 1080u && Z.d.pitch == H_PITCH && Z.d.tile == 0u);
+    g_now += 10000u; gv_io_tick();
+    ASSERT(h_zread(&w, &h, &gen) && w == 1920u && h == 1080u);
+    for (int i = 0; i < 30; i++) gv_zfg_good();
+    g_now += 10000u; gv_io_tick(); g_now += 10000u; gv_io_tick();
+    ASSERT(Z.id == 1 && ZP.ok && GC.z.ok && !gv_search_locked());
+}
+
+static void h_locked(void)
+{
+    uint32_t w, h, gen, bad = 0;
+    h_start();
+    ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
+    for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
+    g_now += 10000u; gv_io_tick();
+    ASSERT(gv_search_locked() == 1 && g_scan_state == 0);
+    uint32_t zgen = Z.gen, seq = Z.drs_seq, scans = P.scans, walked = R.walked;
+    log_clear();
+    for (int f = 0; f < 600; f++) {
+        if (f == 0) h_build(1920u, 1080u, H_PITCH, 0u);
+        if (f == 300) h_build(0u, 0u, 0u, 0u);       /* a menu / map: 200 draws, no scene depth */
+        h_submit();
+        if (h_zread(&w, &h, &gen) && f < 300) gv_zfg_good();
+        g_now += 33333u;
+        gv_io_tick();
+        if (g_scan_state != 0 && !bad++)
+            printf("locked: a scan was started %u ms after LOCKED (frame %d)\n", (unsigned)((f + 1) * 33333u / 1000u), f);
+    }
+    ASSERT(bad == 0);
+    ASSERT(gv_search_locked() == 1 && P.scans == scans && R.walked == walked);
+    ASSERT(Z.ok == 1 && Z.id == 1 && ZP.ok && Z.gen == zgen && Z.drs_seq == seq && Z.w == 1920u && Z.h == 1080u);
+    ASSERT(!log_seen("lost identity") && !log_seen("LOCKED -> SEARCH"));
+    printf("H locked: 600 frames / 20 s LOCKED (10 s of it a menu without the depth): no scan started, target and proven kept\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
+    ASSERT(argc > 2);
+    g_host_lo1 = (uintptr_t)h_dcb; g_host_hi1 = g_host_lo1 + sizeof(h_dcb);
+    if (!strcmp(argv[2], "locked")) h_locked();
+    else ASSERT(0 && "unknown case");
+    return 0;
+}
+"""
+
+
+def part_h() -> None:
+    cut = "static void run_t5_r1("
+    assert sm.DRIVER_C.count(cut) == 1, "test_searchmode driver layout changed"
+    sm.OUT = OUT / "locked"
+    sm.DRIVER_C = sm.DRIVER_C[:sm.DRIVER_C.index(cut)] + H_MAIN
+    built = sm.build_driver()
+    failed = []
+    for case in ("locked",):
+        bb = sm.OUT / f"bb_{case}"
+        shutil.rmtree(bb, ignore_errors=True)   # gvcache / gvw files of the run before
+        bb.mkdir(parents=True)
+        r = sm.invoke_driver(built, bb, case)
+        print(f"-- H {case}: exit {r.returncode}\n{r.stdout[-3000:].rstrip()}")
+        if r.returncode:
+            print(r.stderr[-2000:])
+            failed.append(case)
+    assert not failed, f"depthflap part H failed: {', '.join(failed)}"
+
 
 def main() -> None:
     decls = tg.between("#define PD_SLOTS", "// descriptors (same encodings")
@@ -290,6 +438,8 @@ def main() -> None:
     if r.stderr:
         print(r.stderr[-3000:])
     assert r.returncode == 0, f"depthflap: exit {r.returncode}"
+    part_h()
+    print("test_depthflap: parts A-H passed")
 
 
 if __name__ == "__main__":

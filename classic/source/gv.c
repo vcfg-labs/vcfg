@@ -545,9 +545,7 @@ static int g_probe_diag = 0;                    // depth_probe lists the title: 
 // ZFG_REFRESH_US. Written by the IO thread (probe_scan), read by the submit thread: gen odd while being updated.
 #define ZFG_RESCAN_US   10000000u
 #define ZFG_REFRESH_US 120000000u
-#define ZDRS_POLL_US     5000000u
 static int g_zfg = 0;
-static volatile int g_zdrs_poll = 0;
 static struct {
     volatile uint32_t gen;                       // even = stable (identity changes)
     volatile uint32_t drs_seq;                   // even = stable (in-place DRS w/h updates keep Z.gen)
@@ -1981,7 +1979,7 @@ static void frame_begin(void)
     g_mcw.n = 0;                                 // memory-protection cache lives for one frame only
     // gv_scan: a scan in pieces stops at once when the search gave up or main gates it (FG inert / off, canvas stopped)
     if ((g_gvscan && g_scan_state == 1 && (g_scan_done || g_scan_blocked)) ||
-        (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE) && g_scan_state == 1)) {
+        (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && g_scan_state == 1)) {
         pm4_resume_abort(&R.rs); g_scan_state = 0;
     }
     int scan = g_scan_state == 1;
@@ -2087,7 +2085,7 @@ static void cs_now(pm4_csregs_t *o)
 // call is rewritten (returns 0). Calls of <= PM4_MAX_ENTRY entries do not come here: their path is the one before.
 static uint32_t gv_big_call(uint32_t count, void *dcb[], uint32_t *dcbSz, int is_flip)
 {
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE)) {
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
         if (CF_RUN()) camfol_defer(count, dcb, dcbSz);
         if (g_camraw) camraw_defer(count, dcb, dcbSz);
         return 0;
@@ -2136,7 +2134,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     }
     if (!g_live || !count || !dcb || !dcbSz) return 0;
     if (count > PM4_MAX_ENTRY) return gv_big_call(count, dcb, dcbSz, is_flip);   // betafix G1 (was: return 0)
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE)) {
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
         if (CF_RUN()) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
         if (g_camraw) camraw_defer(count, dcb, dcbSz);   // camraw: the burst's list
         return 0;
@@ -2441,7 +2439,7 @@ void gv_scan_only_flip(void)
 
 static void gv_frame_end_walk(void)
 {
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE)) {
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
         if (g_camcb && (g_gcm || g_gcg)) __atomic_add_fetch(&R.frames, 1u, __ATOMIC_RELAXED);
         return;
     }
@@ -5746,7 +5744,6 @@ static void searchmode_set_locked(int locked)
     int mv_done = __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) || __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED);
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     __atomic_store_n(&g_search_locked, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_zdrs_poll, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GPS[0].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GPS[1].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GCS[0].st, 0, __ATOMIC_RELEASE);
@@ -5820,20 +5817,6 @@ void gv_io_tick(void)
                 locked = __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE);
             }
             if (!locked || P.active) probe_tick();
-            else if (g_zfg && !g_scan_only && !g_scan_done && !g_probe_idle && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
-                int zst = __atomic_load_n(&g_scan_state, __ATOMIC_ACQUIRE);
-                if (__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE) && zst == 2) {
-                    int full = !g_scan.abort && g_scan_rs.result <= 1 && g_scan.draws >= GVW_GAME_DRAWS;
-                    gvz_check_identity(&g_scan, full);
-                    __atomic_store_n(&g_scan_state, 0, __ATOMIC_RELEASE);
-                    __atomic_store_n(&g_zdrs_poll, 0, __ATOMIC_RELEASE);
-                } else if (!__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE) && zst == 0 &&
-                           (!P.t_scan || io_now - P.t_scan >= ZDRS_POLL_US)) {
-                    P.t_scan = io_now;
-                    __atomic_store_n(&g_zdrs_poll, 1, __ATOMIC_RELEASE);
-                    __atomic_store_n(&g_scan_state, 1, __ATOMIC_RELEASE);
-                }
-            }
         }
         // motion pairs (gvpairs.h): probes, PAIR records; never in scan-only, cam-only, post-giveup or LOCKED
         if (g_live && !g_scan_only && !g_cam_only_scan && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
