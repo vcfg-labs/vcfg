@@ -1,4 +1,5 @@
 /* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */
+/* conv_plan_sig: 2c528c8354aaca60 */
 #pragma once
 #include <stdint.h>
 static const uint16_t cv_weights[] = {

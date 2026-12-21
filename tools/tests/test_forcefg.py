@@ -406,7 +406,8 @@ def static_checks() -> None:
     check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync_boot(c.fps_lock, -1);\n}"),
           "static: early copy syncs the force")
     check("c->force_fg       = 0;" in function("cfg_defaults"), "static: cfg_defaults")
-    pl = MAIN_C[MAIN_C.index("g_auto_route = (fp == FGP_AUTO || orig_auto_path) && !g_cfg.manual_mode;"):][:300]
+    # P1 #12: restored exact ca09fce check (removed orig_auto_path bypass so built-in classic titles stay classic under AUTO)
+    pl = MAIN_C[MAIN_C.index("g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;"):][:300]
     check("forcefg_sync_boot(-1, g_auto_route);" in pl,
           "static: plugin_load keeps the player's route under the force")
     w = tick.index("forcefg_sync();")

@@ -1525,6 +1525,7 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
 // AvailableDirectMemorySize hook below keeps from the game, sized to the canvas rung that will be tried (netpool: scanout
 // + control + base with the activation margin). NULL or 0: the flat 8 MB (1 mid buffer), as before.
 static size_t (*g_avail_need_fn)(void);
+static int g_pro_res_gt1080;
 
 // In shave_mode=2 (LATE ALLOC), plugin_load skipped early DirectMemory allocations. Right when the game's allocations
 // are about to consume the final 8 MB of DirectMemory, claim 8 MB at the top of the remaining free range so our
@@ -1599,7 +1600,7 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
             size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;
             // On PS4 Pro 4K/hi-res scanouts (>1920x1080) without a canvas avail_need, one tiled surface is 0x2100000+,
             // so a flat 8 MB cut cannot fit a mid buffer and only under-sizes the game's contiguous DM arena (report 94E35F).
-            if (!need && dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u)) return r;
+            if (!need && dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u || (g_bw == 0u && g_pro_res_gt1080))) return r;
             size_t base = need ? need : 0x800000u;
             // avail_need: the rung needs ONE 2 MB-grid block (np_dm_fits), so the largest side counts, not the sum
             size_t outside = need ? (out_lo > out_hi ? out_lo : out_hi) : out_lo + out_hi;

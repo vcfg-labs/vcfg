@@ -39,18 +39,25 @@ def _default_host() -> str:
     env = os.environ.get("PS4_HOST", "").strip()
     if env:
         return env
-    cfg_p = HERE / "shot" / "config.json"
-    if cfg_p.is_file():
-        try:
-            h = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("ps4_host", "")).strip()
-            if h:
-                return h
-        except Exception:
-            pass
-    return "192.168.1.21"
+    for cfg_p in (ROOT / "config.json", HERE / "shot" / "config.json"):
+        if cfg_p.is_file():
+            try:
+                data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                h = str(data.get("console_host") or data.get("ps4_host") or "").strip()
+                if h:
+                    return h
+            except Exception:
+                pass
+    return ""
 
 
 HOST = _default_host()
+
+
+def _require_host() -> str:
+    if not HOST:
+        raise RuntimeError("PS4 host not configured: pass --host, set PS4_HOST, or set console_host in config.json")
+    return HOST
 BINLOADER_PORT = 9090
 VPAD_PORT = 6969
 FTP_PORT = 2121
@@ -98,7 +105,7 @@ def ddp_status(timeout: float = 2.0) -> dict:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
     try:
-        s.sendto(b"SRCH * HTTP/1.1\r\ndevice-discovery-protocol-version:00020020\r\n\r\n", (HOST, 987))
+        s.sendto(b"SRCH * HTTP/1.1\r\ndevice-discovery-protocol-version:00020020\r\n\r\n", (_require_host(), 987))
         data, _ = s.recvfrom(2048)
     except OSError as e:
         return {"awake": False, "raw": str(e)}
@@ -123,7 +130,7 @@ def udp_cmd(cmd: str, timeout: float = 1.5) -> str | None:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
     try:
-        s.sendto((cmd.strip() + "\n").encode("utf-8"), (HOST, VPAD_PORT))
+        s.sendto((cmd.strip() + "\n").encode("utf-8"), (_require_host(), VPAD_PORT))
         data, _ = s.recvfrom(2048)
         return data.decode("utf-8", errors="replace").strip()
     except OSError:
@@ -134,7 +141,7 @@ def udp_cmd(cmd: str, timeout: float = 1.5) -> str | None:
 
 def ftp_read_text(remote_path: str, tail: int = 4000) -> str:
     f = ftplib.FTP()
-    f.connect(HOST, FTP_PORT, timeout=8)
+    f.connect(_require_host(), FTP_PORT, timeout=8)
     f.login()
     b = io.BytesIO()
     try:
@@ -172,9 +179,10 @@ def ensure_daemon(mode: str = "bind", force_push: bool = False) -> str:
         payload = VPAD_BIN.read_bytes()
         if len(payload) < 16:
             raise RuntimeError(f"Refusing to send empty/tiny payload ({len(payload)} B) to :{BINLOADER_PORT}")
-        print(f"[pilot] Pushing vpad_daemon.bin ({len(payload)} B) to {HOST}:{BINLOADER_PORT}...")
+        host = _require_host()
+        print(f"[pilot] Pushing vpad_daemon.bin ({len(payload)} B) to {host}:{BINLOADER_PORT}...")
         try:
-            with socket.create_connection((HOST, BINLOADER_PORT), timeout=10) as s:
+            with socket.create_connection((host, BINLOADER_PORT), timeout=10) as s:
                 s.sendall(payload)
                 try:
                     s.shutdown(socket.SHUT_WR)

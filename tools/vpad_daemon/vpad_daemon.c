@@ -443,7 +443,10 @@ static void vp_resolve_kernel_fns(FnPthreadCreate *out_create, FnPthreadDetach *
 
 typedef struct {
     VpJbBackup jb_orig;
+    VpJbBackup jb_elev;
     int jb_have_orig;
+    int jb_have_elev;
+    int jb_active;
     FnSendNotif fn_notif;
     FnLoadStartMod fn_load_mod;
     FnUserInit fn_user_init;
@@ -558,6 +561,25 @@ static void vp_ensure_hid(VpDaemon *d)
     }
 }
 
+static void vp_priv_enter(VpDaemon *d)
+{
+    int e = 0;
+    if (d->jb_have_elev && !d->jb_active) {
+        VpJbBackup tmp = d->jb_elev;
+        VP_SYS(500, 3 /* GOLDHEN_SDK_CMD_UNJAILBREAK */, &tmp, 0, 0, 0, 0, &e);
+        d->jb_active = 1;
+    }
+}
+static void vp_priv_leave(VpDaemon *d)
+{
+    int e = 0;
+    if (d->jb_have_orig && d->jb_active && d->vhandle < 0) {
+        VpJbBackup tmp = d->jb_orig;
+        VP_SYS(500, 3 /* GOLDHEN_SDK_CMD_UNJAILBREAK */, &tmp, 0, 0, 0, 0, &e);
+        d->jb_active = 0;
+    }
+}
+
 static int vp_init_subsys(VpDaemon *d)
 {
     if (d->subsys_ready) return 0;
@@ -578,9 +600,14 @@ static int vp_init_subsys(VpDaemon *d)
                 jb2.cr_paid = 0x3800000000010003ULL;
                 jb2.cr_caps[0] = ~0ULL;
                 jb2.cr_caps[1] = ~0ULL;
+                d->jb_elev = jb2;
+                d->jb_have_elev = 1;
+                d->jb_active = 1;
                 VP_SYS(500, 3 /* GOLDHEN_SDK_CMD_UNJAILBREAK */, &jb2, 0, 0, 0, 0, &e);
             }
         }
+    } else {
+        vp_priv_enter(d);
     }
 
     int h_us = 0, h_mb = 0, h_pad = 0, h_vo = 0;
@@ -650,6 +677,7 @@ static int vp_init_subsys(VpDaemon *d)
         return -2;
     }
     d->subsys_ready = 1;
+    vp_priv_leave(d);
     vp_log_line("INIT OK subsys_ready=1", 0);
     return 0;
 }
@@ -719,12 +747,14 @@ static void vp_close_pad(VpDaemon *d)
     d->cur_btn = 0;
     d->cur_lx = d->cur_ly = d->cur_rx = d->cur_ry = 128;
     d->cur_l2 = d->cur_r2 = 0;
+    vp_priv_leave(d);
 }
 
 static int vp_open_pad(VpDaemon *d, int merge_phys, int pulse_ps)
 {
     int rc = vp_init_subsys(d);
     if (rc != 0) return rc;
+    vp_priv_enter(d);
     int32_t uid = vp_find_user(d);
     if (merge_phys && uid > 0) {
         vp_close_pad(d);
@@ -824,6 +854,8 @@ static int vp_init_subsys(VpDaemon *d) { (void)d; return 0; }
 static int vp_open_pad(VpDaemon *d, int merge, int pulse) { (void)d; (void)merge; (void)pulse; return 0; }
 static void vp_close_pad(VpDaemon *d) { d->vhandle = -1; }
 static void vp_pump_pad(VpDaemon *d, uint64_t now) { (void)d; (void)now; }
+static void vp_priv_enter(VpDaemon *d) { (void)d; }
+static void vp_priv_leave(VpDaemon *d) { (void)d; }
 static void vp_notify(VpDaemon *d, const char *text) { (void)d; (void)text; }
 #endif /* !VP_HOST_TEST */
 
@@ -841,6 +873,7 @@ static void vp_handle_cmd(VpDaemon *d, char *cmd, char *reply, int reply_cap, in
         int hz = 60;
         uint64_t rcode = 0, rescode = 0;
         if (d->fn_vo_cur) {
+            vp_priv_enter(d);
             VpVoMode cur;
             vp_zero(&cur, sizeof(cur));
             cur.size = sizeof(cur);
@@ -849,6 +882,7 @@ static void vp_handle_cmd(VpDaemon *d, char *cmd, char *reply, int reply_cap, in
                 rescode = cur.resolution;
                 hz = (rcode == 13u) ? 120 : (rcode == 12u) ? 100 : 60;
             }
+            vp_priv_leave(d);
         }
         sb_s(&sb, "OK PONG active="); sb_i(&sb, d->vhandle >= 0 ? 1 : 0);
         sb_s(&sb, " handle="); sb_x(&sb, (uint64_t)(uint32_t)d->vhandle);
@@ -949,10 +983,12 @@ static void vp_handle_cmd(VpDaemon *d, char *cmd, char *reply, int reply_cap, in
             sb_s(&sb, "ERR AVSTAT no_vo\n");
             return;
         }
+        vp_priv_enter(d);
         VpVoMode cur;
         vp_zero(&cur, sizeof(cur));
         cur.size = sizeof(cur);
         int r = d->fn_vo_cur(0x7000, &cur);
+        vp_priv_leave(d);
         sb_s(&sb, "OK AVSTAT rc="); sb_x(&sb, (uint64_t)(uint32_t)r);
         sb_s(&sb, " refresh="); sb_i(&sb, (int64_t)cur.refresh_rate);
         sb_s(&sb, " res="); sb_i(&sb, (int64_t)cur.resolution);

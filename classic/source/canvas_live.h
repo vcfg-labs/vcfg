@@ -4136,8 +4136,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;
     for (uint32_t i = 0; i < 64u; ++i) *p++ = tail[i];
     if ((uint32_t)((uint8_t *)p - page) > CV_DCB_END) {
-        lg("CANVAS: ERROR DCB overflow (%u > %u), aborting frame\n",
-           (unsigned)((uint8_t *)p - page), (unsigned)CV_DCB_END);
+        static int s_dcb_ovf_logged = 0;
+        if (!s_dcb_ovf_logged) {
+            s_dcb_ovf_logged = 1;
+            lg("CANVAS: ERROR DCB overflow (%u > %u), latching canvas fault\n",
+               (unsigned)((uint8_t *)p - page), (unsigned)CV_DCB_END);
+        }
+        cv_fault = 1;
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
         if (shot_active) shot_on_build_abort(&shot_active);
 #endif

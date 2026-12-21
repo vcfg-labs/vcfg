@@ -2699,7 +2699,7 @@ static inline int shot_osd_suppress(uint32_t seq) { (void)seq; return 0; }
 #endif
 
 // Canvas-mode overlay pass (pass 15, osd8): uses WC/UC tables in cv_ctl + slot * CV_SLOT_BYTES (0x7400..0x7D00)
-// disjoint from c236tier multi-mid tables (0x6E00..0x7400) and shot_dcb_end (0x7EA0).
+// disjoint from c236tier multi-mid tables (0x6E00..0x7400) and shot_dcb_end / CV_DCB_END (0x6E00).
 #define CV_OSD_LBL_OFF 0x240u
 #define CV_OSD_EPI_DW  84u   // canvas_build_locked epilogue: stamp(6) + wait(7) + L2 wb/inv(7) + tail(64)
 _Static_assert(SLOT_TB2_OFF + 140u * 4u <= CV_OSD_LBL_OFF && CV_OSD_LBL_OFF + 16u <= SLOT_FB2_OFF,
@@ -2809,8 +2809,6 @@ static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *mine, uint32_t n, uint6
 static uint32_t cv_osd_splice_canvas_dcb(uint32_t *mine, uint32_t n, uint64_t B, uint64_t mid,
                                          uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq)
 {
-    uint32_t ring_m = (g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : 3u /*mid + B*/;
-    (void)ring_m;
     return cv_osd_splice_canvas_dcb_multi(mine, n, B, &mid, 1u, pitch, tile, slot, seq);
 }
 
@@ -3396,7 +3394,11 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
     if (fd < 0) return 0;
     static volatile char s_ini_lock = 0;
-    while (__atomic_test_and_set(&s_ini_lock, __ATOMIC_ACQUIRE)) { }
+    while (__atomic_test_and_set(&s_ini_lock, __ATOMIC_ACQUIRE)) {
+#ifdef __PS4__
+        sceKernelUsleep(50);
+#endif
+    }
     static char buf[1024];
     long n = (long)sceKernelRead(fd, buf, sizeof(buf) - 1);
     sceKernelClose(fd);
@@ -10884,6 +10886,18 @@ static void prodiag_log_reg(int32_t handle, int32_t startIndex, int32_t bufferNu
         g_pro_res_ok = 0;
         g_pro_downscale = 0;
     }
+    if (g_title_id[0]) {
+        static char s_phi[64];
+        snprintf(s_phi, sizeof(s_phi), LOG_DIR "/pro_hi_%s", g_title_id);
+        if (attr->width > 1920u || attr->height > 1080u) {
+            int pfd = sceKernelOpen(s_phi, 0x601 /* O_WRONLY|O_CREAT|O_TRUNC */, 0666);
+            if (pfd >= 0) { char b = '1'; (void)sceKernelWrite(pfd, &b, 1); sceKernelClose(pfd); }
+            g_pro_res_gt1080 = 1;
+        } else if (g_pro_res_gt1080) {
+            sceKernelUnlink(s_phi);
+            g_pro_res_gt1080 = 0;
+        }
+    }
     size_t gap = 0;
     uint32_t align_lo = 0;
     if (addresses && bufferNum > 0 && addresses[0]) {
@@ -15243,6 +15257,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
 #endif
     g_avail_need_fn = avail_need_bytes;   // avail_need flag: the late AvailableDirectMemorySize cut (debug_hooks.h)
+    if (g_is_neo > 0 && g_title_id[0]) {
+        static char s_phi_ld[64];
+        snprintf(s_phi_ld, sizeof(s_phi_ld), LOG_DIR "/pro_hi_%s", g_title_id);
+        int pfd = sceKernelOpen(s_phi_ld, 0, 0);
+        if (pfd >= 0) { sceKernelClose(pfd); g_pro_res_gt1080 = 1; }
+        else if (strstr(g_ladder_memo_line, "CANVAS RES:")) g_pro_res_gt1080 = 1;
+    }
     if (!g_bench_enabled) debug_hooks_install();
     g_vq_on = !g_bench_enabled && read_two_buffer_raw();
     // Always install sceVideoOutGetFlipStatus hook unless present_copy=2 (Standard forced) so any 2-buffer game

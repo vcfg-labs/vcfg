@@ -4689,6 +4689,7 @@ int main(void)
     if (!a->upd_prompt) upd_health_check(a);   // safety net after an update (offers the rollback, never silent)
     upd_write_notice(a);
 #endif
+    // OpenOrbis SystemService.h declares void sceSystemServiceGetStatus() with no struct; use zeroed 256 B buffer.
     typedef struct {
         int32_t eventNum;
         uint8_t isSystemUiOverlaid;

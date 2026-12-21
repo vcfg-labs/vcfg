@@ -110,6 +110,18 @@ def pack_torch(buffers,steps,loaded,full_last_head):
     assert all(key.startswith(('teacher.','caltime.')) for key in unexpected),unexpected
     return np.concatenate(chunks)
 
+def conv_plan_signature(buffers,steps):
+    import hashlib
+    from emit import conv_plan,conv_dims
+    payload=[]
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        p=conv_plan(buffers,step)
+        payload.append((step['name'],step['key'],bool(step['deconv']),bool(step['skip']),
+                        conv_dims(buffers,step),p['small'],p['K'],p['M'],p['gx'],p['gy'],p['phases']))
+    return hashlib.sha256(json.dumps(payload,separators=(',',':')).encode('utf-8')).hexdigest()[:16]
+
 def repack32_already(buffers,steps,raw):
     from emit import conv_plan,conv_dims
     total=0
@@ -173,6 +185,21 @@ def pack_raw(steps,checkpoint,buffers,full_last_head):
             beta=key.removesuffix('.conv')+'.beta'
             step['beta']=put_n(beta,co)
     if total!=len(raw):
+        want_sig=conv_plan_signature(buffers,steps)
+        cp=Path(checkpoint)
+        got_sig=None
+        if cp.suffix=='.h':
+            m=re.search(r'/\*\s*conv_plan_sig:\s*([0-9a-f]+)\s*\*/',cp.read_text(encoding='utf-8'))
+            got_sig=m.group(1) if m else None
+        else:
+            mf=cp.parent/'manifest.json'
+            wh=cp.parent/'canvas_weights.h'
+            if mf.is_file():
+                got_sig=json.loads(mf.read_text(encoding='utf-8')).get('conv_plan_sig')
+            elif wh.is_file():
+                m=re.search(r'/\*\s*conv_plan_sig:\s*([0-9a-f]+)\s*\*/',wh.read_text(encoding='utf-8'))
+                got_sig=m.group(1) if m else None
+        assert got_sig==want_sig,('repack32_already conv_plan_sig mismatch',got_sig,want_sig,str(cp))
         return repack32_already(buffers,steps,raw),True
     return raw,False
 
@@ -772,16 +799,57 @@ def build(args):
         C2.check_c2_layout(buffers,steps,work,pool)
         c2vb=C2.c2_vbuf(buffers,pool)
         TR.check_tiers_layout(buffers,steps,work,gmv,pcb)
-        ft_o,ft_s=gmv['gmv_vec']
-        ft_uses=('a4','b4','ga4','gb4','corrected_flow','zero_weight','protect4','reset_flag','edge_guide4')
-        for nm in ft_uses:
-            bo,bs=buffers[nm].offset,buffers[nm].size
-            assert bo+bs<=ft_o or ft_o+ft_s<=bo,('FT_USES overlap (main)',nm,(bo,bs),(ft_o,ft_s))
-        pft_o,pft_s=pcl['gmv_vec']
-        for nm in ('a4','b4','corrected_flow','protect4','reset_flag','edge_guide4'):
-            if nm in pcl:
-                po,ps=pcl[nm]
-                assert po+ps<=pft_o or pft_o+pft_s<=po,('FT_USES overlap (pcl)',nm,(po,ps),(pft_o,pft_s))
+        def check_ft_liveness(label,reg,order,extra_uses,ft_inputs,require_all=False):
+            ft_o,ft_s=reg['gmv_vec']
+            wait_names=('tr_gather_fast','pc_out','c2_out','gmv_gather','screen_gather')
+            wait_k=next((k for k,i in enumerate(order) if steps[i]['name'] in wait_names),None)
+            assert wait_k is not None,('FT_USES missing wait pass',label)
+            span=_uses(steps,order,extra_uses)
+            def ov(a,b): return a[0]<b[0]+b[1] and b[0]<a[0]+a[1]
+            # 1) No other buffer overlapping gmv_vec may stay live across wait_k
+            for nm,rng in span.items():
+                if nm=='gmv_vec' or nm not in reg: continue
+                if rng[0]<=wait_k<rng[1] or (rng[0]==0 and rng[1]>=len(order)-1) or nm in ('vprev','reset_flag','gmv_stats'):
+                    assert not ov(reg[nm],(ft_o,ft_s)),('FT_USES gmv_vec overlap',label,nm,rng,wait_k,reg[nm],(ft_o,ft_s))
+            # 2) For every FT input used in this order, no overlapping buffer may overwrite it between last_w and wait_k
+            writes={}
+            for k,i in enumerate(order):
+                if k>wait_k: break
+                s=steps[i]
+                for out_nm in s['outputs']:
+                    writes.setdefault(out_nm,[]).append(k)
+            for inp in ft_inputs:
+                if inp not in reg:
+                    if require_all: assert False,('FT_USES missing required input',label,inp)
+                    continue
+                if inp not in span: continue
+                last_w=max((k for k in writes.get(inp,()) if k<wait_k),default=None)
+                if last_w is None: continue
+                for k,i in enumerate(order):
+                    if k<=last_w or k>wait_k: continue
+                    for out_nm in steps[i]['outputs']:
+                        if out_nm==inp or out_nm not in reg: continue
+                        assert not ov(reg[out_nm],reg[inp]),('FT_USES input clobbered',label,inp,last_w,wait_k,out_nm,k,reg[out_nm],reg[inp])
+        all_uses=dict(GMV_USES); all_uses.update(PC.USES)
+        tr_uses=dict(all_uses); tr_uses.update(TR.TR_USES)
+        if any(n=='tr:base_q' for n,_,_,_ in TR.TR_VBUF_SPEC):
+            for nm in TR.TR_LOWBIT_USES: tr_uses[nm]=tr_uses.get(nm,())+('tr:base_q',)
+        main_reg={k:(b.offset,b.size) for k,b in buffers.items() if k not in ('weights',)}
+        for g,(o,b) in gmv.items(): main_reg[g]=(o,b)
+        for g,(o,b) in pcb.items(): main_reg[g]=(o,b)
+        for nm,off,sz,_ in c2vb: main_reg[nm]=(off,sz)
+        for nm,off,sz,_ in TR.TR_VBUF_SPEC: main_reg[f'tr:{nm}']=(off,sz)
+        # Per-ft_mode inputs matching emit.py:flow_t/gather_t (pc_order intentionally reuses mask/zero/edge_guide4).
+        ft_m0=('corrected_flow','masktex','zero_weight','edge_guide4','protect4','reset_flag','a4','b4')
+        ft_m1=('corrected_flow','zero_weight','protect4','reset_flag','a4','b4')
+        ft_m2=('corrected_flow','protect4','reset_flag','a4','b4')
+        check_ft_liveness('base',main_reg,list(range(base_count(steps))),all_uses,ft_m0)
+        check_ft_liveness('mv',main_reg,mv_order(steps),all_uses,ft_m0)
+        check_ft_liveness('pc',main_reg,pc_order(steps),all_uses,ft_m2)
+        check_ft_liveness('c2',main_reg,C2.c2_order(steps),all_uses,ft_m2)
+        check_ft_liveness('lite',main_reg,TR.lite_order(steps),tr_uses,ft_m1)
+        check_ft_liveness('cheap',main_reg,TR.cheap_order(steps),tr_uses,ft_m1)
+        check_ft_liveness('pcl',pcl,pc_order(steps),all_uses,ft_m2,require_all=True)
     plan=['/* generated by classic/canvas/build.py */','#pragma once','#include "canvas_shaders.h"',
           f'#define CV_COUNT {len(steps)}u',f'#define CV_TABLE_BYTES {table}u',
           f'#define CV_BUFFER_BASE {BUFFER_BASE}u',
@@ -984,13 +1052,15 @@ def build(args):
             ab_lines.append(f'    {{ "{vname}", cv_pcfeat_ab_{vname}, {nb}u, 0x{r1:08x}u, 0x{r2:08x}u, {gx}u, {gy}u, {wg}u, {off}u }},')
         ab_lines.append('};')
         (out/'canvas_pcfeat_ab.h').write_text('\n'.join(ab_lines)+'\n',newline='\n')
+    cp_sig=conv_plan_signature(buffers,steps)
     with (out/'canvas_weights.h').open('w',newline='\n') as file:
-        file.write('/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {\n')
+        file.write(f'/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n/* conv_plan_sig: {cp_sig} */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {{\n')
         for i in range(0,len(weights),32):
             file.write('    '+','.join(f'0x{x:04x}' for x in weights[i:i+32])+',\n')
         file.write('};\n')
     weights.tofile(out/'weights.fp16')
     (out/'manifest.json').write_text(json.dumps(dict(widths=widths,residuals=residuals,steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
+                                                      conv_plan_sig=cp_sig,
                                                       pc_buffers=pcb,gmv_buffers=gmv,
                                                       pcl_buffers=pcl if args.pcnet else None,
                                                       weight_bytes=weights.nbytes,work_bytes=work,code_bytes=sizes,

@@ -34,3 +34,6 @@ Run "$ll/ld.lld.exe" @("$out/vpad_daemon.o", '-o', "$out/vpad_daemon.bin", '-m',
 
 $bin = Get-Item "$out/vpad_daemon.bin"
 Write-Host ("{0}  {1} bytes  SHA256 {2}" -f $bin.Name, $bin.Length, (Get-FileHash $bin -Algorithm SHA256).Hash)
+
+$py = if ($cfg.python) { $cfg.python } else { 'python' }
+Run $py @((Join-Path (Split-Path $PSScriptRoot -Parent) 'tests/test_vpad_daemon.py'))
