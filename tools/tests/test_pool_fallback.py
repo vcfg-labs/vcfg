@@ -264,7 +264,7 @@ int main(void)
 def main() -> None:
     # order in plugin_load and at frame 120
     load = MAIN_C[MAIN_C.index("plugin_load(s32 argc"):]
-    assert load.index('"pool_fallback", 1)') < load.index("classic_memo_retry_check();") < load.index("classic_memo_read(0, 0)"), \
+    assert load.index('beta_default("pool_fallback")') < load.index("classic_memo_retry_check();") < load.index("classic_memo_read(0, 0)"), \
         "the flag, then the retry decision, then every reader of the memo"
     act = MAIN_C[MAIN_C.index("static void safe_try_activate(uint32_t handle)\n{"):]
     assert act.index("g_safe_active = 1;\n    if (g_canvas_mode && g_ss_memo_boot)") < act.index("if (g_canvas_mode) classic_memo_retry_done();"), \

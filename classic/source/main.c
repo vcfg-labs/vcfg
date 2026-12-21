@@ -15415,8 +15415,15 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #ifdef VCFG_NETPOOL
     // pool_fallback (LOG_DIR/pool_fallback, no file or "0" = off): the in-process pool after an armed pool whose creator
     // did not come, no scanout tried in a pool, one retry of a LOWMEM memo that was written without a pool
-    g_np_fb = beta_flag_fd(sceKernelOpen(LOG_DIR "/pool_fallback", 0, 0), "pool_fallback", 1);
-    if (g_np_fb) STAGE("pool_fallback: ON");
+    {
+        char t[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/pool_fallback", 0, 0), t, sizeof(t));
+        g_np_fb = beta_flag_eff(has ? t : NULL, beta_default("pool_fallback"), 1);
+#if VCFG_DEV_REMOTE
+        if (g_np_fb && has && t[0] == '2') g_np_fb = 2;   // dev build: "2" = the creator is not sent (a console with BinLoader off)
+#endif
+        if (g_np_fb) STAGE("pool_fallback: ON%s", g_np_fb == 2 ? " (test: the pool creator is not sent)" : "");
+    }
 #endif
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)

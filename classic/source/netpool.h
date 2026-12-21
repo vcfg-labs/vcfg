@@ -254,14 +254,15 @@ static void np_beat(const PhOps *o, uint64_t now)
     o->write_text(NP_DIR "/physhm-d.alive", t);
 }
 
-/* pool_fallback (main.c, plugin_load): an armed pool whose creator cannot come gives its place to another source */
+/* pool_fallback (main.c, plugin_load): an armed pool whose creator cannot come gives its place to another source;
+   2 (dev builds): a test, the creator is not sent */
 static int g_np_fb = 0;
 
 static void np_send(const PhOps *o, uint64_t now)
 {
     Np *n = &g_np;
     n->sent = 1;
-    int r = ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
+    int r = g_np_fb == 2 ? PH_SEND_REFUSED : ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
     n->phase = NP_P_WAIT;
     n->t_wait = now;
     n->t_poll = 0;
