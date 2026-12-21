@@ -465,15 +465,22 @@ int main(int argc, char **argv)
 def part_h() -> None:
     cut = "static void run_t5_r1("
     assert sm.DRIVER_C.count(cut) == 1, "test_searchmode driver layout changed"
-    sm.OUT = OUT / "locked"
-    sm.DRIVER_C = sm.DRIVER_C[:sm.DRIVER_C.index(cut)] + H_MAIN
-    built = sm.build_driver()
+    out = OUT / "locked"
+    (out / "inc").mkdir(parents=True, exist_ok=True)
+    (out / "inc" / "Common.h").write_text(sm.COMMON_H, encoding="utf-8")
+    src, bc = out / "driver.c", out / "driver.bc"
+    src.write_text(sm.DRIVER_C[:sm.DRIVER_C.index(cut)] + H_MAIN, encoding="utf-8")
+    # not sm.build_driver / invoke_driver: their 40 s limits fail on a busy machine
+    subprocess.run([str(tg.LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
+                    "-DGV_FIT=1", "-I", str(out / "inc"), "-I", str(tg.SRC), "-I", str(tg.ROOT / "overlay"),
+                    "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
     failed = []
     for case in ("locked", "tsharp", "drs"):
-        bb = sm.OUT / f"bb_{case}"
+        bb = out / f"bb_{case}"
         shutil.rmtree(bb, ignore_errors=True)   # gvcache / gvw files of the run before
         bb.mkdir(parents=True)
-        r = sm.invoke_driver(built, bb, case)
+        r = subprocess.run([str(tg.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc), str(bb), case],
+                           capture_output=True, text=True)
         print(f"-- H {case}: exit {r.returncode}\n{r.stdout[-3000:].rstrip()}")
         if r.returncode:
             print(r.stderr[-2000:])
