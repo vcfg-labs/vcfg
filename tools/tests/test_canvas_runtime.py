@@ -7,6 +7,9 @@ ROOT=Path(__file__).resolve().parents[2]
 SRC=ROOT/'classic/source'
 MAIN=(SRC/'main.c').read_text(encoding='utf-8')
 DESC=(SRC/'fg8_table.h').read_text(encoding='utf-8')
+# the T# / V# writers of fg8_table.h with the linear scanout range they read (g_scan_lin_lo / hi, #106): the harness
+# of every suite that compiles canvas_live.h takes this slice
+T_SRC=DESC[DESC.index('static uint64_t g_scan_lin_lo'):DESC.index('static inline void fill_pcopy8_table')]
 
 def macro(name):
     lines=MAIN.splitlines()
@@ -29,6 +32,7 @@ def run():
     pre=r'''
 #include <stdint.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include "canvas_plan.h"
 #define GPU_SZ 0x20000u
 #define SLOT0 0x1000u
@@ -64,7 +68,7 @@ static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
     (void)tag;*p=0;*a=0;*b=0;
 }
 typedef struct { int dummy; } FILE;
-static unsigned flags_file[5], flags_n=3; static int flags_have;
+static unsigned flags_file[7], flags_n=3; static int flags_have;
 static FILE dummy_file;
 static FILE *fopen(const char *path,const char *mode) { (void)path;(void)mode; return flags_have ? &dummy_file : 0; }
 static int fclose(FILE *f) { (void)f; return 0; }
@@ -74,9 +78,10 @@ static char *fgets(char *s,int n,FILE *f) {
     int i=0; for (;pcl_file_word[i] && i<n-1;i++) s[i]=pcl_file_word[i];
     s[i]=0; return s;
 }
-static int fscanf(FILE *f,const char *fmt,unsigned *a,unsigned *b,unsigned *c,unsigned *d,unsigned *e) {
-    (void)f;(void)fmt;*a=flags_file[0];*b=flags_file[1];*c=flags_file[2];if (flags_n>3) *d=flags_file[3];
-    if (flags_n>4) *e=flags_file[4];return (int)flags_n;
+static int fscanf(FILE *f,const char *fmt,...) {   /* gmv_flags: up to 7 fields (gatherfix, subfix) */
+    (void)f;(void)fmt;va_list ap;va_start(ap,fmt);
+    for (unsigned i=0;i<flags_n && i<7u;i++) *va_arg(ap,unsigned *)=flags_file[i];
+    va_end(ap);return (int)flags_n;
 }
 static int zfg_mode=0;
 static int gv_zfg_on(void) { return zfg_mode; }
@@ -437,20 +442,28 @@ int main(void) {
 #ifdef CV_GFLAGS2
         CHECK(((uint32_t *)ctl)[CV_GFLAGS2/4u]==CV_GMV_FLAGS_DEFAULT);
         const uint32_t NET=CV_PC ? 16u : 0u;
-        canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));                  /* no file: best of 4, guards off, hud on (+ net) */
+        /* the default (no file / an invalid one) is '1 1 1 1 0 1 1' = 413: 8bfd552 made the guards and gatherfix (128)
+           default, 10f801f added subfix (256); before them it was 9|NET */
+        const uint32_t DEF=1u|4u|8u|128u|256u|NET;
+        canvas_flags_io(); CHECK(cv_gmv_flags==DEF);                  /* no file: best of 4, guards, hud, gatherfix, subfix on (+ net) */
         flags_have=1; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0;
         simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET));   /* f2596069 gather (net default on) */
-        flags_file[0]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
-        flags_file[0]=2; flags_file[1]=0; flags_file[2]=1; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* < 2 s */
+        flags_file[0]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==DEF);   /* invalid -> default */
+        flags_file[0]=2; flags_file[1]=0; flags_file[2]=1; canvas_flags_io(); CHECK(cv_gmv_flags==DEF);   /* < 2 s */
         simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(10u|NET));
         flags_n=4; flags_file[0]=0; flags_file[1]=1; flags_file[2]=0; flags_file[3]=0;
         simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==4u);   /* '0 1 0 0': net off, f2596069 exactly */
         flags_file[3]=1; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET));
         flags_n=5; flags_file[3]=1; flags_file[4]=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|NET|(CV_PC ? 96u : 0u)));
-        flags_file[4]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
+        flags_file[4]=4; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==DEF);   /* invalid -> default */
         flags_n=4;
-        flags_file[3]=2; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));   /* invalid -> default */
-        flags_have=0; flags_n=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(9u|NET));
+        flags_file[3]=2; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==DEF);   /* invalid -> default */
+        flags_n=6; flags_file[3]=1; flags_file[4]=0; flags_file[5]=1;     /* 6th field gatherfix, 7th subfix */
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|128u|NET));
+        flags_n=7; flags_file[5]=0; flags_file[6]=1;
+        simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==(4u|256u|NET));
+        flags_file[6]=2; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==DEF);   /* invalid -> default */
+        flags_have=0; flags_n=3; simulated_us+=3000000u; canvas_flags_io(); CHECK(cv_gmv_flags==DEF);
 #endif
 #ifdef CV_F1Q
         /* F1q: gflags2.y = /data/bb_probe/f1q ('0' off, anything else or no file on), re-read with gmv_flags every 2 s */
@@ -506,16 +519,20 @@ int main(void) {
 #endif
         uint32_t *t5=(uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES);
         CHECK(t5[60]==1 && t5[61]==1 && t5[CV_GTABLE/4u]==0);
-        CHECK(cv_mv_drops==1);
-        /* a seeded (gvcache) target that fails: invalid as before, but no canvas drop used up (review GVP Zh1) */
-        mvfg_mode=1; mvfg_seeded=1;
-        for (unsigned f=0;f<16u;f++) {
-            for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
-            finish(seq,0.f);
-            seq++;
-            CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+        /* seeded (gvcache) targets that fail. The canvas has no drop count and no session-off any more (cv_mv_drops /
+           cv_mv_off were removed on purpose by 177e4b2: gv owns the search), so vectors come back after a drop.
+           Since c67271d (#81) a confirmed cache entry (seeded 1) stays through a bad streak;
+           an unconfirmed one (2) is dropped after 15 bad frames like a found target. */
+        for (int sd=1;sd<=2;sd++) {
+            mvfg_mode=1; mvfg_seeded=sd;
+            for (unsigned f=0;f<20u;f++) {
+                for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
+                finish(seq,0.f);
+                seq++;
+                CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+            }
+            CHECK(mvfg_invalid_calls==sd && mvfg_mode==(sd==1));
         }
-        CHECK(mvfg_invalid_calls==2 && !mvfg_mode && cv_mv_drops==1 && !cv_mv_off);
         mvfg_seeded=0;
         /* good check resets the counter */
         CHECK(canvas_mv_check(st)==-1);
@@ -593,7 +610,7 @@ int main(void) {
     return 0;
 }
 '''
-    code=macro('PKT3')+pre+DESC[DESC.index('static inline void make_t_ex'):DESC.index('static inline void fill_pcopy8_table')]
+    code=macro('PKT3')+pre+T_SRC
     code+=macro('PASS_BARRIER')+macro('SET_PASS')+checks
     out=ROOT/'build/tests'
     out.mkdir(parents=True,exist_ok=True)

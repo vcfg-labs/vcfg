@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = (ROOT / "launcher/src/main.c").read_text(encoding="utf-8")
 APP_C = (ROOT / "launcher/src/app.c").read_text(encoding="utf-8")
@@ -52,7 +54,7 @@ int main(void){
             src.write_text(drv)
             for flag, want in (([], "011|000|NO FREE MEMORY|NATIVE, PLUGIN NOT LOADED|THIS GAME LEAVES NO MEMORY FOR GENERATED FRAMES."),
                                (["-DVCFG_DM_DIAG=1"], "010|001|MEMORY TEST|RECORDS MEMORY ONLY|THIS TEST BUILD ONLY RECORDS MEMORY.")):
-                subprocess.run(["cc", "-Wall", "-Werror", *flag, str(src), "-o", f"{d}/t"], check=True)
+                subprocess.run(host_cc.cmd("-Wall", "-Werror", *flag, str(src), "-o", f"{d}/t"), check=True)
                 out = subprocess.run([f"{d}/t"], capture_output=True, text=True).stdout.strip()
                 self.assertTrue(out.startswith(want), out)
                 self.assertLessEqual(len(out.split("|")[2]), len("FG OFF/NO PLUGIN"))   # card label fits the card

@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 
@@ -64,7 +66,7 @@ def main():
         c = pathlib.Path(tmp) / "m.c"
         c.write_text(HARNESS, encoding="utf-8")
         exe = pathlib.Path(tmp) / "m"
-        subprocess.run(["cc", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)], check=True)
+        subprocess.run(host_cc.cmd("-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)), check=True)
         out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines()
 
     items = [ln.split()[1:] for ln in out if ln.startswith("ITEM ")]

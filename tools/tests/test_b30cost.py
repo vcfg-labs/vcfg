@@ -193,10 +193,10 @@ class TestB30CostMainC(unittest.TestCase):
         for gone in ("b30lru_", "b30corr_", "g_b30lru", "g_b30corr", "b30cost_opts"):
             self.assertNotIn(gone, MAIN_C)
         init = extract_function(MAIN_C, "static void b30cost_init(")
-        self.assertIn("mid_lru_reset(&g_mid_lru, (uint32_t)g_nmid);", init)
+        self.assertIn("mid_lru_reset(&g_mid_lru, (uint32_t)(g_nmid <= 3 ? g_nmid : 3));", init)   # x4 canvas: up to 3 mids (5043112)
         self.assertIn("b30x_reset(&g_b30x);", init)
         self.assertIn("b30cost_init();", self.FLIP)
-        self.assertNotIn("b30cost_init", extract_function(MAIN_C, "s32 attr_public plugin_load("))
+        self.assertNotIn("b30cost_init", extract_function(MAIN_C, "plugin_load(s32 argc"))
 
     def test_feed_is_own_minus_extra(self):
         feed = extract_function(MAIN_C, "static uint32_t b30_feed(")

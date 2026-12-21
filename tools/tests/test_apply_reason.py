@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HDR = ROOT / "overlay" / "vcfg_session.h"
 CLS = ROOT / "classic" / "source" / "main.c"
@@ -34,19 +36,12 @@ def body(src, sig):
     return src[i:src.index("\n}\n", i)]
 
 
-def cc():
-    for c in ("clang", "cc", "gcc"):
-        if shutil.which(c):
-            return shutil.which(c)
-    raise AssertionError("no host C compiler found")
-
-
 def build_run(tmp, name, src, args=(), inc=()):
     c = tmp / (name + ".c")
     c.write_text(src, encoding="utf-8")
     exe = tmp / name
-    cmd = [cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-fsanitize=address,undefined",
-           *inc, str(c), "-o", str(exe)]
+    cmd = host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
+                      "-fsanitize=address,undefined", *inc, str(c), "-o", str(exe), posix=True)
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:   # no sanitizer runtime on this host: plain build
         r = subprocess.run([x for x in cmd if not x.startswith("-fsanitize")], capture_output=True, text=True)
@@ -118,7 +113,7 @@ def test_header(tmp):
                           ("bad token\n", ""), ("A" * 33 + "\n", ""), ("OK\r\n", "OK")):
         rp = tmp / "plugin_reason"
         rp.write_text(content, encoding="utf-8")
-        out = build_run(tmp, "hdr", C_HDR, args, ["-I", str(ROOT / "overlay"), '-DREASON_PATH="%s"' % rp])
+        out = build_run(tmp, "hdr", C_HDR, args, ["-I", str(ROOT / "overlay"), '-DREASON_PATH="%s"' % pathlib.Path(rp).as_posix()])
         rows = {}
         for r in out:
             rows.setdefault(r[0], []).append(r[1] if len(r) > 1 else "")

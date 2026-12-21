@@ -29,6 +29,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from test_pace_policy import MAIN_C, ROOT, compile_and_run, extract_function, rows
 
+import host_cc  # noqa: E402  (tools/tests)
+
 _CPU_COST_H_PATH = ROOT / "classic" / "source" / "cpu_cost.h"
 CPU_COST_H = _CPU_COST_H_PATH.read_text(encoding="utf-8") if _CPU_COST_H_PATH.exists() else ""
 TRACE_H = ROOT / "overlay" / "vcfg_trace.h"
@@ -65,6 +67,9 @@ def pll_globals() -> str:
     for name in ("g_pll_phi_us", "g_pll_vb_cnt", "g_pll_period_q8", "g_pll_lock"):
         m = re.search(r"^static volatile [^\n]*\b%s\b = [^;]+;" % name, MAIN_C, re.M)
         out.append(m.group(0))
+    # the output refresh rate (b22 100 / 120 Hz output): vblank_pll_update takes its period limits from it; 60 Hz here
+    assert re.search(r"^static volatile int g_out_hz = 60\b", MAIN_C, re.M), "main.c: the output starts at 60 Hz"
+    out.append("static volatile int g_out_hz = 60;")
     return "\n".join(out)
 
 
@@ -199,14 +204,13 @@ int main(int argc, char **argv)
 
 
 def trace_run(mode: int):
-    cc = shutil.which("clang") or shutil.which("cc")
-    if cc is None:
+    if not host_cc.find():
         raise unittest.SkipTest("no host C compiler")
     with tempfile.TemporaryDirectory() as td:
         src = pathlib.Path(td) / "trace.c"
-        src.write_text(TRACE_HARNESS % {"dir": td}, encoding="utf-8")
+        src.write_text(TRACE_HARNESS % {"dir": pathlib.Path(td).as_posix()}, encoding="utf-8")
         exe = pathlib.Path(td) / "trace"
-        subprocess.run([cc, "-O0", "-w", "-I" + str(TRACE_H.parent), str(src), "-o", str(exe)], check=True)
+        subprocess.run(host_cc.cmd("-O0", "-w", "-I" + str(TRACE_H.parent), str(src), "-o", str(exe), posix=True), check=True)
         out = subprocess.run([str(exe), str(mode)], check=True, capture_output=True).stdout.decode("latin-1")
     snaps, stats = [], None
     for part in out.split("@@SNAP ")[1:]:
