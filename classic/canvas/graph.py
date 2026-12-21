@@ -189,6 +189,8 @@ def make_graph(widths=(192,128,96,64,24), residuals=(8,8,8,8,8), steady=False, e
             step(name,name,[],[])
         for name in TR_PASSES:
             step(name,name,[],[],steady=steady)
+        for name in ('flow_t','gather_t','flow_t_clear'):
+            step(name,name,[],[],steady=steady,edge_history=edge_history)
     if lowbit:
         for name,itemsize in LOWBIT.items():
             if name in buffers:

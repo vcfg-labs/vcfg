@@ -17,11 +17,44 @@ Flags (16 bytes at step['zflags']): x = depth read this frame, y = depth A and B
 from emit import f, QW, QH, QN, q_sample
 
 HMAX = 8
+DW, DH = 1920, 1080
+T2_1080 = ((DH - 1) << 14) | (DW - 1)
 
 
 def _flags(k, s):
     d = k.desc(s['zflags'])
     return [k.v(f'extractelement <4 x i32> {d},i32 {i}') for i in range(3)]
+
+
+def _zload4(k, t, x, y, tag):
+    t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
+    same = k.compare('eq', t2, T2_1080)
+    k.e(f'  br i1 {same},label %{tag}_1080,label %{tag}_scale')
+    k.e(f'{tag}_1080:')
+    v0 = []
+    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
+        px = k.op('add', k.op('shl', x, 2), ox)
+        py = k.op('add', k.op('shl', y, 2), oy)
+        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
+        v0.append(k.channel(c, 0))
+    k.e(f'  br label %{tag}_join')
+    k.e(f'{tag}_scale:')
+    tw = k.op('add', k.op('and', t2, 16383), 1)
+    th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
+    sx = k.fm(k.cf(tw), f(1 / DW))
+    sy = k.fm(k.cf(th), f(1 / DH))
+    mw, mh = k.op('sub', tw, 1), k.op('sub', th, 1)
+    v1 = []
+    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
+        px = k.op('add', k.op('shl', x, 2), ox)
+        py = k.op('add', k.op('shl', y, 2), oy)
+        tx = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(px), f(.5)), sx)), 'float', 'i32'), 0, mw)
+        ty = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(py), f(.5)), sy)), 'float', 'i32'), 0, mh)
+        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {tx},i32 {ty},<8 x i32> {t},i32 0,i32 0)')
+        v1.append(k.channel(c, 0))
+    k.e(f'  br label %{tag}_join')
+    k.e(f'{tag}_join:')
+    return [k.v(f'phi float [{a},%{tag}_1080],[{b},%{tag}_scale]') for a, b in zip(v0, v1)]
 
 
 def depth_near(k, s):
@@ -31,12 +64,7 @@ def depth_near(k, s):
     k.e(f'  br i1 {on},label %zread,label %exit')
     k.e('zread:')
     t = k.desc(s['ztex'], 8)
-    vals = []
-    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
-        px = k.op('add', k.op('shl', x, 2), ox)
-        py = k.op('add', k.op('shl', y, 2), oy)
-        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
-        vals.append(k.channel(c, 0))
+    vals = _zload4(k, t, x, y, 'zn')
     mx, mn = vals[0], vals[0]
     for v in vals[1:]:
         mx = k.v(f'call float @llvm.maxnum.f32(float {mx},float {v})')
@@ -340,12 +368,7 @@ def f1q_sample(k, s, i, x, y, mode='compute'):
 def _f1q_index(k, s, x, y, zf):
     rev = k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 2'), 0)
     t = k.desc(s['ztex'], 8)
-    vals = []
-    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
-        px = k.op('add', k.op('shl', x, 2), ox)
-        py = k.op('add', k.op('shl', y, 2), oy)
-        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
-        vals.append(k.channel(c, 0))
+    vals = _zload4(k, t, x, y, 'zf1q')
     return _f1q_pick(k, rev, vals)
 
 

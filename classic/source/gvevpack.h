@@ -29,12 +29,6 @@ static void evp_flip(void)
 static int evp_hold_lock(void) { return g_evp_hold; }
 static int evp_wants_scan(void) { return g_evo && (!g_evp_init || !evp_quiet(&EVP)); }
 
-static void evp_say(const char *s)
-{
-    lg("%s\n", s);
-    if (g_evo && g_evo->is_open()) g_evo->text(s);
-}
-
 static void evp_marker_path(char *p, size_t n) { snprintf(p, n, GV_DIR "/evpack-%s.done", g_title); }
 // EVPACK-b (review M1): the whole file, in 512-byte pieces (it grows with every build); bits as evp_mscan_t.has
 static uint32_t evp_marker_read(void)

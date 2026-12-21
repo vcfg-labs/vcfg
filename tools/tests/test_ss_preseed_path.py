@@ -78,7 +78,7 @@ static int sceKernelUnlink(const char *p) { int i = vf_find(p); if (i < 0) retur
 static int ps4_stat(const char *p, Ps4Stat *st) { int i = vf_find(p); if (i < 0) return -1; st->st_mtim.tv_sec = vf[i].t; return 0; }
 
 static const char *g_title_id = "";
-static struct { int fg_path, reg_mode, shave_mode; } g_cfg;
+static struct { int fg_path, reg_mode, shave_mode, fg_ver, target_hz, fg_mult; } g_cfg;
 static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_safe_early, g_safe_st_boot, g_fgp_base, g_canvas_mode;
 static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_held, g_ss_load_measured;
 static int g_adapt_early_crashes, g_adapt_oom_fg_off;

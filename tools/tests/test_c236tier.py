@@ -1333,9 +1333,38 @@ def static_checks() -> None:
     assert "'tr8'" not in gen and "'warp8t'" not in gen
     sdir = ROOT / "classic" / "shaders"
     w8, w8t = (sdir / "warp8.ll").read_text(encoding="utf-8").splitlines(), (sdir / "warp8t.ll").read_text(encoding="utf-8").splitlines()
-    gone = {"  %ws0_s = fmul float %ws0, %ws_keep", "  %ws = call float @llvm.maxnum.f32(float %ws0_s, float %w_hud)"}
+    gone = {
+        "  %ws0_s = fmul float %ws0, %ws_keep",
+        "  %ws = call float @llvm.maxnum.f32(float %ws0_s, float %w_hud)",
+        # mid1080 (#106, 2bc964e3): PS4 Pro 4K/1800p -> 1080p mid on classic warp8 only; 2.36 tier is Base 1080p (+0x230 = V#ZA)
+        "  %to2 = extractelement <8 x i32> %tc, i32 2",
+        "  %tow = extractelement <8 x i32> %to, i32 2",
+        "  %tow_w = and i32 %tow, 16383",
+        "  %dne = icmp ne i32 %tow_w, %wm1",
+        "  %mscp = getelementptr i8, ptr addrspace(4) %tbl, i64 560",
+        "  %mscv = load <2 x i32>, ptr addrspace(4) %mscp, align 8, !invariant.load !0",
+        "  %mscx = extractelement <2 x i32> %mscv, i32 0",
+        "  %mscy = extractelement <2 x i32> %mscv, i32 1",
+        "  %xo = add i32 %bxp, %lx",
+        "  %yo = add i32 %byp, %ly",
+        "  %xo4 = shl i32 %xo, 2",
+        "  %yo4 = shl i32 %yo, 2",
+        "  %xo4w = zext i32 %xo4 to i64",
+        "  %yo4w = zext i32 %yo4 to i64",
+        "  %mscxw = zext i32 %mscx to i64",
+        "  %mscyw = zext i32 %mscy to i64",
+        "  %xmw = mul i64 %xo4w, %mscxw",
+        "  %ymw = mul i64 %yo4w, %mscyw",
+        "  %xmh = lshr i64 %xmw, 32",
+        "  %ymh = lshr i64 %ymw, 32",
+        "  %xm = trunc i64 %xmh to i32",
+        "  %ym = trunc i64 %ymh to i32",
+        "  %x = select i1 %dne, i32 %xm, i32 %xo",
+        "  %y = select i1 %dne, i32 %ym, i32 %yo",
+        "  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %xo, i32 %yo, <8 x i32> %to, i32 0, i32 0)",
+    }
     it = iter(w8t)
-    assert all(any(l == m for m in it) for l in w8 if l not in gone and not l.startswith(";")), "warp8t.ll: warp8.ll + the arbiter only"
+    assert all(any(l == m for m in it) for l in w8 if l not in gone and not l.lstrip().startswith(";")), "warp8t.ll: warp8.ll + the arbiter only"
     assert "  %ws_a = call float @llvm.maxnum.f32(float %ws_t, float %w_hud)" in w8t
     assert "  %ws = call float @llvm.maxnum.f32(float %ws_a, float %wsp)" in w8t, "warp8t: PERS on top (phase 6)"
     pm8 = (sdir / "pm8.ll").read_text(encoding="utf-8")

@@ -281,6 +281,7 @@ static inline void fill_table8(uint32_t *tb, uint64_t P, uint64_t C, uint64_t M,
 #define SLOT_TB2_OFF 0x0000u   // in each slotb (0x000..0x22F): second descriptor table for FG Fast 3-step mid2
 #define SLOT_FB2_OFF 0x0280u   // in each slotb (0x280..0x37F): 64-dword flip command buffer for FG Fast mid2
 #define OSD_SLOT_OFF 0x0400u   // in each slotb (0x400..0x63F): 64 B styles (16 rows) + 512 B chars (16x32)
+#define SLOT_FB3_OFF 0x0700u   // in each slotb (0x700..0x7FF): 64-dword flip command buffer for x4 3rd mid frame
 
 static const uint32_t g_font8x8[192] = {
     0x00000000u, 0x00000000u, /* 0x20 ' ' */ 0x183C3C18u, 0x00180018u, /* 0x21 '!' */

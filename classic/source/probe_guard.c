@@ -7,11 +7,19 @@
 int32_t scePthreadGetthreadid(void);
 int pthread_sigmask(int how, const void *set, void *oset);
 
-#define PG_SLOTS 4   // threads guarded at the same time (IO thread today); a busy table runs the read unguarded
+#include <string.h>
+#define PG_SLOTS 16  // threads guarded at the same time; supports 1 nested guard level per slot (pm4_walk_entry -> pm4_snap_safe)
 // tid: 0 free, -1 reserved (not armed), > 0 armed. mxcsr / fcw: the guarded thread's SSE and x87 control words, saved
 // before the setjmp and restored on the recovery branch (the longjmp out of the signal handler skips sigreturn, so the
 // kernel's clean handler FPU state would otherwise stay on that thread, e.g. the game's DAZ / FTZ or x87 precision)
-typedef struct { volatile int tid; void *jb[5]; uint32_t mxcsr; uint16_t fcw; } pg_slot_t;
+typedef struct {
+    volatile int tid;
+    void *jb[5];
+    void *jb_outer[5];
+    volatile int nested;
+    uint32_t mxcsr, mxcsr_outer;
+    uint16_t fcw, fcw_outer;
+} pg_slot_t;
 static pg_slot_t g_pg[PG_SLOTS];
 static volatile uint32_t g_pg_hits;
 static volatile uintptr_t g_pg_self_s, g_pg_self_e, g_pg_self_ds, g_pg_self_de;   // the plugin's own module (0, 0 = unknown: that check is skipped)
@@ -34,20 +42,54 @@ static void pg_unblock(void)
 __attribute__((noinline)) int vcfg_probe_call(void (*fn)(void *), void *arg)
 {
     int tid = (int)scePthreadGetthreadid();
-    if (tid <= 0) { fn(arg); return 1; }
-    for (int i = 0; i < PG_SLOTS; i++)
-        if (__atomic_load_n(&g_pg[i].tid, __ATOMIC_ACQUIRE) == tid) { fn(arg); return 1; }   // nested: the outer guard
+    if (tid <= 0) return 0;
+    for (int i = 0; i < PG_SLOTS; i++) {
+        if (__atomic_load_n(&g_pg[i].tid, __ATOMIC_ACQUIRE) == tid) {
+            pg_slot_t *volatile ns = &g_pg[i];
+            if (ns->nested) { fn(arg); return 1; }   // >= 3rd level: covered by the inner guard
+            __atomic_store_n(&ns->tid, -1, __ATOMIC_RELEASE);
+            memcpy((void *)ns->jb_outer, (const void *)ns->jb, sizeof(ns->jb));
+            ns->mxcsr_outer = ns->mxcsr;
+            ns->fcw_outer = ns->fcw;
+            ns->mxcsr = pg_getcsr();
+            ns->fcw = pg_getcw();
+            ns->nested = 1;
+            if (__builtin_setjmp(ns->jb)) {
+                pg_setcsr(ns->mxcsr);
+                pg_setcw(ns->fcw);
+                memcpy((void *)ns->jb, (const void *)ns->jb_outer, sizeof(ns->jb));
+                ns->mxcsr = ns->mxcsr_outer;
+                ns->fcw = ns->fcw_outer;
+                ns->nested = 0;
+                __atomic_store_n(&ns->tid, tid, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_pg_hits, 1u, __ATOMIC_RELAXED);
+                pg_unblock();
+                return 0;
+            }
+            __atomic_store_n(&ns->tid, tid, __ATOMIC_RELEASE);
+            fn(arg);
+            __atomic_store_n(&ns->tid, -1, __ATOMIC_RELEASE);
+            memcpy((void *)ns->jb, (const void *)ns->jb_outer, sizeof(ns->jb));
+            ns->mxcsr = ns->mxcsr_outer;
+            ns->fcw = ns->fcw_outer;
+            ns->nested = 0;
+            __atomic_store_n(&ns->tid, tid, __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
     pg_slot_t *volatile s = NULL;
     for (int i = 0; i < PG_SLOTS && !s; i++) {
         int z = 0;
         if (__atomic_compare_exchange_n(&g_pg[i].tid, &z, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) s = &g_pg[i];
     }
-    if (!s) { fn(arg); return 1; }
+    if (!s) return 0;   // all 16 slots busy: refuse read cleanly rather than running unguarded
+    s->nested = 0;
     s->mxcsr = pg_getcsr();
     s->fcw = pg_getcw();
     if (__builtin_setjmp(s->jb)) {   // back from vcfg_probe_recover: fn faulted on this thread
         pg_setcsr(s->mxcsr);         // the FPU control state of before the fault (before the slot is released)
         pg_setcw(s->fcw);
+        s->nested = 0;
         __atomic_store_n(&s->tid, 0, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_pg_hits, 1u, __ATOMIC_RELAXED);
         pg_unblock();

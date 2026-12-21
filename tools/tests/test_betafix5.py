@@ -112,8 +112,8 @@ def run() -> str:
 
 def static_checks() -> None:
     m = MAIN_C
-    assert m.count("(!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&") == 2, "both want_fg sites"
-    assert "g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;" in m and "g_cls_auto = g_auto_route;" in m
+    assert m.count("(!native60_blocks_fg()) &&") == 2 and "return !(g_cfg.fps_lock == 30 && !g_auto_route);" in m, "both want_fg sites"
+    assert "g_auto_route = (fp == FGP_AUTO || orig_auto_path) && !g_cfg.manual_mode;" in m and "g_cls_auto = g_auto_route;" in m
     tick = m[m.index("static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)"):]
     tick = tick[:tick.index("\n}\n")]
     assert "int base = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&" in tick,         "fg60 on the canvas only (classic has no window without FG)"
@@ -125,7 +125,7 @@ def static_checks() -> None:
     seg = lad[i:i + 600]
     assert seg.index("if (g_cfg.fps_lock == 30 && !g_auto_route)") < seg.index("vn_event(VN_LADDER_NATIVE_60"), \
         "the 'not needed' text only where FG really stays off"
-    assert "if (c->framegen && g_detected_60fps) g_auto_route = 0;" in m, "FG on at 60 from the game menu = the player's choice"
+    assert "if (c->framegen && g_detected_60fps && c->target_hz < 100 && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100)" in m and "g_auto_route = 0;   // BETAFIX5:" in m, "FG on at 60 from the game menu = the player's choice"
     print("6 main.c: both want_fg sites, AUTO route, no probe, fg60 canvas-only, the 8 s way back, the classic 60 text")
 
 

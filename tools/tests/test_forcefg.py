@@ -203,7 +203,7 @@ int main(void)
     /* 5. menu */
     int ids[OPT_ROW_N];
     ASSERT(opt_row_visible(OPT_ROW_FORCE, 1, 0, 30) && !opt_row_visible(OPT_ROW_FORCE, 0, 0, 30));
-    ASSERT(opt_menu_index_of(ids, opt_menu_rows(1, 0, 30, ids), OPT_ROW_FORCE) == OPT_ROW_FORCE);
+    ASSERT(opt_menu_index_of(ids, opt_menu_rows(1, 0, 30, ids), OPT_ROW_FORCE) == 8);
     ASSERT(opt_menu_index_of(ids, opt_menu_rows(0, 0, 30, ids), OPT_ROW_FORCE) < 0);
     ASSERT(opt_menu_index_of(ids, opt_menu_rows_cv(1, 0, 30, 1, ids), OPT_ROW_FORCE) >= 0);
     ASSERT(opt_menu_index_of(ids, opt_menu_rows_cv(0, 0, 30, 1, ids), OPT_ROW_FORCE) < 0);
@@ -367,7 +367,7 @@ def compile_run(text: str) -> str:
 
 def static_checks() -> None:
     tick = function("tick")
-    check(MAIN_C.count("g_detected_60fps = 1;") == 6, "static: 6 native-60 sites (a new one needs its force_fg decision)")
+    check(MAIN_C.count("g_detected_60fps = 1;") == 7, "static: 7 native-60 sites (6 base + HFR 60->120 regime)")
     check(MAIN_C.count("forcefg_sync_core(") == 2 and "&g_cfg.fps_lock, &g_auto_route);" in function("forcefg_sync_do"),
           "static: forcefg_sync_core only from forcefg_sync_do (under g_ff_spin)")
     # plugin_load must not reach lg() (stdio faults there): the sync itself logs nothing, the boot caller uses STAGE
@@ -375,7 +375,8 @@ def static_checks() -> None:
           "STAGE(FORCEFG_ON_FMT" in function("forcefg_sync_boot") and "lg(FORCEFG_ON_FMT" in function("forcefg_sync_ex"),
           "static: forcefg_sync_do logs nothing; forcefg_sync_boot logs through STAGE, forcefg_sync_ex through lg")
     check(len(re.findall(r"\bg_ff\.(?:on|lock|route|applied|gov_end)\s*=[^=]", MAIN_C)) == 0, "static: g_ff written only by the core / atomics")
-    check('if (fg_forced()) forcefg_note(1u, "frame-120 auto-detect", rfps, n);\n            else {\n                g_detected_60fps = 1;' in tick,
+    check('if (fg_forced()) forcefg_note(1u, "frame-120 auto-detect", rfps, n);\n            else if (g_cfg.target_hz >= 100 && !__atomic_load_n(&g_hz_last_err, __ATOMIC_RELAXED)) {\n                __atomic_store_n(&g_hfr_60_regime, 1, __ATOMIC_RELEASE);\n                g_detected_60fps = 1;' in tick and
+          '            } else {\n                g_detected_60fps = 1;' in tick,
           "static: frame-120 auto-detect gated")
     check('if (fg_forced()) forcefg_note(2u, "late60 at 60 class", rfps, n);\n                else {\n                    g_detected_60fps = 1;' in tick,
           "static: late60 60-class gated")
@@ -405,7 +406,7 @@ def static_checks() -> None:
     check("g_cfg.force_fg     = c.force_fg;" in early and early.rstrip().endswith("g_fg_off           = !c.framegen;\n    forcefg_sync_boot(c.fps_lock, -1);\n}"),
           "static: early copy syncs the force")
     check("c->force_fg       = 0;" in function("cfg_defaults"), "static: cfg_defaults")
-    pl = MAIN_C[MAIN_C.index("g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;"):][:300]
+    pl = MAIN_C[MAIN_C.index("g_auto_route = (fp == FGP_AUTO || orig_auto_path) && !g_cfg.manual_mode;"):][:300]
     check("forcefg_sync_boot(-1, g_auto_route);" in pl,
           "static: plugin_load keeps the player's route under the force")
     w = tick.index("forcefg_sync();")
@@ -416,7 +417,7 @@ def static_checks() -> None:
           "static: menu open and every menu apply give the menu the player's lock")
     check('lg("FORCEFG: native 60 seen (%s, %.1f fps, flip %u), FG kept on (force_fg=1)\\n", what, rfps, n);' in MAIN_C,
           "static: FORCEFG log line")
-    check("#define MENU_NROWS 12" in MAIN_C, "static: MENU_NROWS")
+    check("#define MENU_NROWS 15" in MAIN_C, "static: MENU_NROWS")
     m = function("menu_adjust_row")
     check("case OPT_ROW_FORCE:" in m and "c->force_fg = !c->force_fg;" in m and not re.search(r"case \d+:", m), "static: menu row by enum")
     check('if (VIS(OPT_ROW_FORCE)) vov_row(&m, "Force FG", VOV_TOGGLE, c.force_fg, 0, "");' in MAIN_C, "static: menu draws the row")
@@ -432,6 +433,19 @@ STUBS = r"""
 static int g_game_flip_rate;
 static fg_config_t g_cfg;
 static int g_fg_off, g_mbuf_state, g_auto_route, g_canvas_mode, g_ab_x_flag, g_fg60_hold, g_pro_try_tripped;
+static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hfr_60_regime = 0;
+static inline int hfr_allows_60fps_fg(void)
+{
+    return __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 ||
+           (g_cfg.target_hz >= 100 && !__atomic_load_n(&g_hz_last_err, __ATOMIC_RELAXED));
+}
+static inline int native60_blocks_fg(void)
+{
+    if (!g_detected_60fps) return 0;
+    if (g_cfg.fps_lock == 60) return 1;
+    if (hfr_allows_60fps_fg()) return 0;
+    return !(g_cfg.fps_lock == 30 && !g_auto_route);
+}
 static uint32_t cv_gov_off_all, g_forcefg_seen;
 static int g_menu_open, g_fg60_left, g_late60_30_wins;
 static fg_config_t g_menu_edit;

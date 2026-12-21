@@ -175,6 +175,7 @@ FLIP = PRELUDE + r"""
 #include <stdarg.h>
 static int g_dbg_hooks, g_bench_enabled, g_safe, g_safe_active, g_mode_raw = 8;
 static int32_t g_game_flip_rate = -1;
+static int32_t hfr_desired_flip_rate(void) { return 0; }
 static int kcalls, klast_rate, lg_bad;
 static uint16_t k_stub_code = 0x25ff;
 static struct { void *StubPtr; } Detour_sceVideoOutSetFlipRate = { &k_stub_code };
@@ -285,8 +286,9 @@ __FAMILIES__
 __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
-static int g_is_neo, g_boot_preset;
-static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static int g_is_neo, g_boot_preset, g_canvas_mode, g_c236_file_present, g_cv_c236;
+static volatile int g_ov_only, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static uint32_t fg_eff_mult_now(void) { return 2u; }
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
 static volatile int g_fade_hi;   /* option fade_hi: cfg_apply_live logs it */
@@ -379,13 +381,15 @@ static volatile fg_config_t g_cfg;
 static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
-static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
-static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_cv_c236;
+static volatile int g_ov_only, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static uint32_t fg_eff_mult_now(void) { return 2u; }
 static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
 static int beta_default(const char *name) { (void)name; return 0; }
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
 static volatile int g_detected_60fps, g_gv_cal_winner = -1;
+static int native60_blocks_fg(void) { return g_detected_60fps && g_cfg.fps_lock != 30; }
 static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
 static volatile int g_opt_notex, g_opt_notpg, g_opt_noanc, g_opt_notp, g_opt_nomf, g_opt_nofgk;

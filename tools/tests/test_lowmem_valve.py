@@ -23,6 +23,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
+# Real own_alloc block from debug_hooks.h
+_oa_s = HOOKS_H.index("#ifndef VCFG_OWN_ALLOC_DEFINED")
+_oa_e = HOOKS_H.index("#endif", _oa_s) + len("#endif")
+REAL_OWN_ALLOC_C = HOOKS_H[_oa_s:_oa_e]
 
 
 def extract_between(src: str, start_marker: str, end_marker: str) -> str:
@@ -151,7 +155,15 @@ typedef struct {
     int present_copy;
     int audio_fix;
     int force_fg;   /* main.c fg_forced (forcefg core) */
+    int target_hz;
+    int fg_mult;
 } fg_config_t;
+#ifndef CV_NP_SCRATCH
+#define CV_NP_SCRATCH 16u
+#endif
+static volatile int g_hz_apply_req = 0;
+static volatile int g_out_hz = 60, g_hz_last_err = 0;
+static int32_t hfr_desired_flip_rate(void) { return 0; }
 
 typedef struct {
     uint32_t format, tilingMode, aspectRatio, width, height, pitchInPixel, option, reserved0;   // main.c VoAttr fields
@@ -272,8 +284,14 @@ static int32_t raw_sceVideoOutSetFlipRate(int32_t h, int32_t r) { (void)h; (void
 #define snprintf(b, s, ...) stage_nop(__VA_ARGS__)
 
 static fg_config_t g_cfg = { 0 };
+static volatile int g_hw_flip_rate_applied = -1;
+static void *cv_ctl = NULL;
+static inline int hfr_allows_60fps_fg(void) {
+    return g_out_hz >= 100 || (g_cfg.target_hz >= 100 && !g_hz_last_err);
+}
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+/* Real per-TID own_alloc_* extracted from debug_hooks.h (never stubbed) */
+__REAL_OWN_ALLOC__
 static uint32_t g_dbg_allocs = 0;
 static uint32_t g_dbg_maps = 0;
 static uint32_t g_dbg_alloc_fail = 0;
@@ -398,7 +416,7 @@ static void sim_reset(size_t dm_total)
 
     g_cfg.shave_mode = 0;
     g_dm_hooks = 1;
-    g_own_alloc = 0;
+    g_own_alloc = 0; g_own_alloc_ovf = 0; memset((void *)g_own_alloc_tid, 0, sizeof(g_own_alloc_tid)); memset((void *)g_own_alloc_cnt, 0, sizeof(g_own_alloc_cnt));
     g_dbg_allocs = 0;
     g_dbg_maps = 0;
     g_dbg_alloc_fail = 0;
@@ -576,7 +594,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
         return (int32_t)0x80020016u;
     g_sim_map_dm_calls++;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x40000u) {   // the base is aligned up by up to 256 KB
+    if (own_alloc_now() && len <= sizeof(g_backing_buf) - 0x40000u) {   // the base is aligned up by up to 256 KB
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {
@@ -621,7 +639,7 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
     uintptr_t base = 0;
     if ((flags & 0x10) && *addr != NULL) {
         base = (uintptr_t)(*addr);
-    } else if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x100000u) {
+    } else if (own_alloc_now() && len <= sizeof(g_backing_buf) - 0x100000u) {
         base = ((uintptr_t)g_backing_buf + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
         if (g_sim_force_misaligned_flex) {
             base += 0x4000u; // 16KB aligned, NOT 64KB/256KB aligned
@@ -724,12 +742,12 @@ static void setup_early_buffers_top_first(void)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
     long phys = 0; void *addr = NULL;
-    g_own_alloc++;
+    own_alloc_inc();
     int r = sceKernelAllocateDirectMemory((long)(dm_sz - 0x2000000u), (long)dm_sz, 0x2000000u, 0x200000u, 3, &phys);
     ASSERT(r == 0);
     r = sceKernelMapDirectMemory(&addr, 0x2000000u, 0x33, 0, phys, 0x200000u);
     ASSERT(r == 0 && addr != NULL);
-    g_own_alloc--;
+    own_alloc_dec();
     g_pre_mem = addr;
     g_pre_size = 0x2000000u;
     g_pre_mem_phys = phys;
@@ -748,9 +766,9 @@ static void test_flex_gpu_fallback_and_alignment(void)
     reset_shave_state();
 
     long game_phys = 0;
-    g_own_alloc = 1;
+    own_alloc_inc();
     int r = raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x40000000u, 0x200000u, 3, &game_phys);
-    g_own_alloc = 0;
+    own_alloc_dec();
     ASSERT(r == 0);
     ASSERT(dm_avail(0x4000u) == 0);
 
@@ -1237,13 +1255,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_buf[0] = 0x100000000ULL;
     g_buf[1] = 0x100800000ULL;
     // Allocate 8 MB g_pre_mem at top [0x3F800000, 0x40000000), and occupy [0x1D0000, 0x3F800000) so dm_avail(0x10000) == 0x1D0000:
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
     g_pre_size = 0x800000u;
     long fill_38c = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0x1D0000L, 0x3F800000L, 0x3F630000u, 0x10000u, 3, &fill_38c) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x10000u) == 0x1D0000u);
     g_sim_flex_avail = 0x400000u;
     safe_try_activate(1u);
@@ -1305,10 +1323,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             ASSERT(g_pre_work == NULL && g_pre_gpu == NULL && g_valve_work_yielded == 0);
         }
         long fill_17722 = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory((long)c9b[ci].dm_free, 0x3E000000L, 0x3E000000u - c9b[ci].dm_free,
                                                  0x10000u, 3, &fill_17722) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         ASSERT(dm_avail(0x10000u) == c9b[ci].dm_free);
         g_sim_flex_avail = c9b[ci].flex;
         g_sim_force_misaligned_flex = c9b[ci].misal;
@@ -1355,9 +1373,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         setup_early_buffers_top_first();
         ASSERT(yield_early_dm_in_range(0x3DE00000L, 0x3E000000L, 0x10000u) == 1);
         long fill_tail = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory(0x110000L, 0x3E000000L, 0x3DEF0000u, 0x10000u, 3, &fill_tail) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         g_sim_flex_avail = 0x200000u;
         safe_try_activate(1u);
         ASSERT(g_safe_active == 1 && g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
@@ -1422,9 +1440,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
             ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
         } else {
-            g_own_alloc++;
+            own_alloc_inc();
             release_early_work();
-            g_own_alloc--;
+            own_alloc_dec();
             ASSERT(g_pre_work == NULL && g_valve_flex_work == 0 && g_sim_flex_avail == 0x200000u);
         }
         __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
@@ -1462,13 +1480,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         memset(g_buf, 0, sizeof(g_buf));
         g_buf[0] = 0x100000000ULL;
         g_buf[1] = 0x100800000ULL;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
         g_pre_size = 0x800000u;
         long fill_9c = 0;
         ASSERT(raw_sceKernelAllocateDirectMemory(0x1D0000L, 0x3F800000L, 0x3F630000u, 0x10000u, 3, &fill_9c) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         g_sim_flex_avail = 0x400000u;
         uintptr_t mid_va = (uintptr_t)g_pre_mem;
         g_og2 = (sc == 5) ? 0 : 1;
@@ -1627,10 +1645,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         g_buf[0] = 0x100000000ULL;
         g_buf[1] = 0x100000000ULL + native;
         long fill_9d = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory((long)c9d[ci].dm_free, 0x40000000L, 0x40000000u - c9d[ci].dm_free,
                                                  0x10000u, 3, &fill_9d) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         ASSERT(dm_avail(0x200000u) == c9d[ci].dm_free);
         g_sim_flex_avail = pool;
         g_mid1080_on = c9d[ci].flag;
@@ -1673,13 +1691,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     //     info->unk02 with ave <= q_va (which caused negative ReleaseDirectMemory len = ave - q_va = -0x604000 / -0x8000):
     sim_reset(0x40000000u);
     reset_shave_state();
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
     g_pre_size = 0x800000u;
     long pre_12605 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F008000u, 0x4000u, 3, &pre_12605) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_mbuf_state = 1;
     // 0x40000000 - 0x3F008000 - 0x800000 (g_pre_mem) = 0x7F8000 free outside g_pre_mem.
     // Game requests 0xDFE000 -> allocated real_len = 0x7F8000, shaved tail = 0x606000:
@@ -1733,10 +1751,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_mbuf_state = 1;
     g_flips = 1012;
     g_sim_flex_avail = 0x20000000u;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_06548 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F800000u, 0x200000u, 3, &fill_06548) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x4000u) == 0);
     // First 4 x 16 MB chunks (64 MB = 0x4000000) succeed up to max_total_shave = 0x4000000:
     for (int k = 0; k < 4; k++) {
@@ -1769,12 +1787,12 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_mbuf_state = 1;
     g_flips = 500;
     g_sim_flex_avail = 0x20000000u;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_lo_26967 = 0, fill_hi_26967 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x10000000L, 0x10000000u, 0x4000u, 3, &fill_lo_26967) == 0);
     // Leave a 16 KB (0x4000) hole at [0x10000000, 0x10004000) and occupy [0x10004000, 0x3F800000):
     ASSERT(raw_sceKernelAllocateDirectMemory(0x10004000L, 0x3F800000L, 0x2F7FC000u, 0x4000u, 3, &fill_hi_26967) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x4000u) == 0x4000u);
     long p_26967 = 0;
     ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x1000000u, 0x4000u, 3, &p_26967) == 0);
@@ -1807,11 +1825,11 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_mbuf_state = 1;
     g_flips = 500;
     g_sim_flex_avail = 0x20000000u;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_lo_06548 = 0, fill_hi_06548 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x10000000L, 0x10000000u, 0x4000u, 3, &fill_lo_06548) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x10004000L, 0x3F800000L, 0x2F7FC000u, 0x4000u, 3, &fill_hi_06548) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x4000u) == 0x4000u);
     for (int k = 0; k < 4; k++) {
         long pc4 = 0;
@@ -1879,7 +1897,7 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     sim_reset(0x164a00000ULL);
     reset_shave_state();
     for (int i = 0; i < 10; i++) g_title_id[i] = t13323[i];
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x162a00000L, 0x164a00000L, 0x2000000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x2000000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
     g_pre_size = 0x2000000u;
@@ -1890,7 +1908,7 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_pre_work_sz = 0x190000u;
     long fill_a9a = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x160a00000L, 0x160a00000ULL, 0x10000u, 3, &fill_a9a) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_flips = 0;
     g_vo_submit_flips = 0;
     g_gpu_state = 0;
@@ -1920,10 +1938,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     shrink_early_mem_to(0x800000u);
     g_mbuf_state = 1;
     g_flips = 536;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_02636 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F800000u, 0x200000u, 3, &fill_02636) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_sim_flex_avail = 0; // no flex for shaving
     long p_lump = 0;
     ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x40000u, 0x10000u, 3, &p_lump) == (int32_t)0x80020023u);
@@ -1962,11 +1980,11 @@ static void test_runtime_streaming_and_batchmap_guards(void)
                g_pbuf_last_seq == 77u && g_pbuf_prev_va == 0x1122334455ULL);
 
         // (b) release_early_dump() must NOT free g_pbuf:
-        g_own_alloc++;
+        own_alloc_inc();
         void *dump_va = NULL;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x20000000L, DUMP_SZ, 0x200000u, 0, &g_dump_phys) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&dump_va, DUMP_SZ, 0x33, 0, g_dump_phys, 0x200000u) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         g_dump_mem = (uint8_t *)dump_va;
         release_early_dump();
         ASSERT(g_dump_mem == NULL);
@@ -2008,13 +2026,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         const char *t10249 = "CUSA10249";
         for (int i = 0; i < 10; i++) g_title_id[i] = t10249[i];
         g_cfg.audio_fix = 1;
-        g_own_alloc++;
+        own_alloc_inc();
         long pre_low = 0;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x200000L, 0x200000u, 0x4000u, 0, &pre_low) == 0);
         ASSERT(raw_sceKernelAllocateDirectMemory(0x136a00000L, 0x137200000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
         g_pre_size = 0x800000u;
-        g_own_alloc--;
+        own_alloc_dec();
         g_sim_flex_avail = 0xE00000u;
 
         // Two early 0x400000 top-down blocks from libkernel.sprx:
@@ -2500,7 +2518,7 @@ def main() -> None:
     full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
     full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
     full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    source.write_text(full_c.replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     clang_exe = llvm / "clang.exe"
     if clang_exe.exists():

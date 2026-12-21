@@ -352,9 +352,10 @@ static const char *g_title_id;
 """ + _dh0[_i_bct:_dh0.index("\n}\n", _i_bct) + 3] + r"""
 int main(void)
 {
-    static const char *const on[] = { "CUSA18723", "CUSA18742", "CUSA28863", "CUSA08519", "CUSA03041", "CUSA08532",
-                                      "CUSA08568", "CUSA17419", "CUSA17416", "CUSA18007", "CUSA16490", "CUSA16596" };
-    static const char *const off[] = { "CUSA16734", "CUSA16725", "CUSA18278", "CUSA16579", "CUSA13801", "CUSA05571", "" };
+    static const char *const on[] = { "CUSA18723", "CUSA18742", "CUSA28863",
+                                      "CUSA17419", "CUSA17416", "CUSA18007", "CUSA16490", "CUSA16596" };
+    static const char *const off[] = { "CUSA08519", "CUSA03041", "CUSA08532", "CUSA08568",
+                                       "CUSA16734", "CUSA16725", "CUSA18278", "CUSA16579", "CUSA13801", "CUSA05571", "" };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) { g_title_id = on[i]; bad |= !cv_base_classic_title(); }
     for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) { g_title_id = off[i]; bad |= cv_base_classic_title(); }

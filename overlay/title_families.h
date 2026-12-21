@@ -293,6 +293,7 @@ static inline int vcfg_is_verified_family(const char *id)
     static const char *const k_ver[] = {
         "CUSA07439", "CUSA08519", "CUSA00411", "CUSA00207", "CUSA04529", "CUSA17419",
         "CUSA05571", "CUSA08809", "CUSA00557", "CUSA09171", "CUSA13801", "CUSA11456",
+        "CUSA12555",
         "CUSA14209", "CUSA12054", "CUSA16734", "CUSA36842", "CUSA01015", "CUSA33388",
         "CUSA34384", "CUSA15778", "CUSA00083", "CUSA02320", "CUSA03388", "CUSA02299",
         "CUSA09311", "CUSA18534", "CUSA10123", "CUSA08364", "CUSA08344", "CUSA10454",

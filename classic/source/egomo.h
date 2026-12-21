@@ -34,9 +34,6 @@ typedef struct {
 } ego_pose_t;
 
 /* ---- Self-contained math (0 libm symbols even at -O0 -fno-builtin) ---- */
-static inline float ego_fabsf(float x) { return x < 0.0f ? -x : x; }
-static inline double ego_fabsd(double x) { return x < 0.0 ? -x : x; }
-
 static inline float ego_sqrtf(float x)
 {
     if (!(x > 0.0f)) return 0.0f;
@@ -127,33 +124,6 @@ static inline void ego_rodrigues(const double w[3], double R[9])
     R[6] = c02 - s1;
     R[7] = c12 + s0;
     R[8] = 1.0 - cc * (x00 + x11);
-}
-
-static inline void ego_log_so3(const double R[9], double w[3])
-{
-    double vx = R[7] - R[5], vy = R[2] - R[6], vz = R[3] - R[1];
-    double s2 = vx * vx + vy * vy + vz * vz;
-    double tr = (R[0] + R[4] + R[8] - 1.0) * 0.5;
-    if (s2 < 1e-16) {
-        w[0] = 0.5 * vx; w[1] = 0.5 * vy; w[2] = 0.5 * vz;
-        return;
-    }
-    double s = 0.5 * ego_sqrtd(s2);
-    if (s > 1.0) s = 1.0;
-    double ang;
-    if (tr >= 0.0) {
-        double t = s / (1.0 + tr);
-        double t2 = t * t, p = t, a = t;
-        for (int i = 1; i <= 6; ++i) { p *= -t2; a += p / (double)(2 * i + 1); }
-        ang = 2.0 * a;
-    } else {
-        double t = s / (1.0 - tr);
-        double t2 = t * t, p = t, a = t;
-        for (int i = 1; i <= 6; ++i) { p *= -t2; a += p / (double)(2 * i + 1); }
-        ang = 3.14159265358979323846 - 2.0 * a;
-    }
-    double k = ang / (2.0 * s);
-    w[0] = k * vx; w[1] = k * vy; w[2] = k * vz;
 }
 
 /* Known title family default horizontal FOV (degrees); 0 = unknown -> 75 deg + IO auto-calibration */

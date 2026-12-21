@@ -291,6 +291,7 @@ def static_checks():
                      ("                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported\n", "")):
         assert off.count(new) == 1, new
         off = off.replace(new, old)
+    off = off.replace("if (!own_alloc_now())", "if (!g_own_alloc)").replace("if (!own_alloc_now() &&", "if (!g_own_alloc &&")
     assert off == tn.between(base_h, *hook), "debug_hooks.h: with g_ss_held 0 the base canvas reserve"
     decl = "static int g_ss_held = 0;\n"
     assert h.count(decl) == 1 and now.count("g_ss_held") == 2
@@ -303,7 +304,7 @@ def static_checks():
         "the reserve: after the netpool is armed, before the classic early block, marked for the next start once held"
     assert pl.count("ss_take_reserve();") == 1
     take = tn.between(m, "static void ss_take_reserve(void)", "static int mbufs_ready(")
-    assert "0x200000, 3 /*WC_GARLIC*/" in take and "0x33, 0, phys, 0x200000" in take and "g_own_alloc++" in take
+    assert "0x200000, 3 /*WC_GARLIC*/" in take and "0x33, 0, phys, 0x200000" in take and "own_alloc_inc()" in take
     assert "sceKernelReleaseDirectMemory(phys, SS_RESERVE)" in take, "a failed map gives the block back"
     # the frame-120 consumers of the reserve are the existing ones
     act = tn.between(m, "static void safe_try_activate(uint32_t handle)", "static uint64_t g_pace_next")

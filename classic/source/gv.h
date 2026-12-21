@@ -52,12 +52,17 @@ int  gv_cam_load(void *(*alloc)(size_t len, size_t align, int type));
 // canvas found the depth invalid: drop it and rescan.
 int  gv_zfg_on(void);
 int  gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen);
+#define GV_HAS_DEPTHLESS_OK 1
+int  gv_zfg_depthless_ok(void);
 void gv_zfg_invalid(uint32_t gen);
+#define GV_HAS_ZSTALE 1
 void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames
 // mv_fg (canvas build): /data/bb_probe/mv_fg lists the title (it also arms depth_fg). gv_mvfg_target fills the T# of
 // the cached game velocity target (1920x1080 16_16 FLOAT) and its decode scale (value x scale = display px current ->
 // previous), or returns 0 = the canvas runs its own flow. gv_mvfg_invalid: the canvas check failed, rescan.
 int  gv_mvfg_on(void);
+#define GV_HAS_CANVAS_VEC_STATE 1
+int  gv_canvas_vec_state(void);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible
@@ -138,6 +143,8 @@ int  gv_canvas_disarm(void);
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
+void gv_set_load_gate(int on);
+void gv_note_submit_dcb(uint32_t count, void *const *dcb, const uint32_t *dcbSz);
 // flip hooks, before gv_frame_end: the flipped display index, scanout pitch / tile index / data format, GPU ticks per ms
 void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms);
 void gv_note_flip_dt(uint64_t t_now);

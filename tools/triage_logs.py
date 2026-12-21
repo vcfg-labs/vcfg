@@ -686,6 +686,17 @@ LIVE_SESSION_FILE_RE = re.compile(r"(?:^|/)probe(?:\.[a-z]+)?\.log$|(?:^|/)trace
 
 def _downgrade_live_oom(entries: list[dict[str, Any]]) -> None:
     """Reclassify terminal-burst ENOMEM verdicts that a paired/own flip progression proves non-fatal (in place)."""
+    max_live_flips_by_tid: dict[str, int] = {}
+    for s in entries:
+        tid = s.get("title_id")
+        if not tid or s.get("crash") != "NONE":
+            continue
+        if not LIVE_SESSION_FILE_RE.search("/" + s.get("file", "")):
+            continue
+        fl = int(s.get("flips") or 0)
+        if fl > max_live_flips_by_tid.get(tid, -1):
+            max_live_flips_by_tid[tid] = fl
+
     for e in entries:
         if e.get("oom_reason") != "terminal_burst" or e.get("crash") != "ENOMEM":
             continue
@@ -695,14 +706,8 @@ def _downgrade_live_oom(entries: list[dict[str, Any]]) -> None:
         burst = int(e.get("oom_burst_flip") or 0)
         live = burst > 0 and e["flips"] >= burst + OOM_LIVE_MARGIN
         if not live:
-            for s in entries:
-                if s is e or s.get("title_id") != e.get("title_id") or s.get("crash") != "NONE":
-                    continue
-                if not LIVE_SESSION_FILE_RE.search("/" + s.get("file", "")):
-                    continue
-                if s["flips"] >= e["flips"] + OOM_LIVE_MARGIN:
-                    live = True
-                    break
+            tid = e.get("title_id") or ""
+            live = max_live_flips_by_tid.get(tid, -1) >= e["flips"] + OOM_LIVE_MARGIN
         if live:
             e["crash"] = "NONE"
             e["oom_reason"] = ""

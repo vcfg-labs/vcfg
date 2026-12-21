@@ -79,9 +79,13 @@ def _start_f1q(k, s, on):
     """_start, then the F1q sample; with a zidx buffer (pcnet builds) the index depth_near stored this frame.
     speed4: B's near depth of the cell (depth_b, the splat key) is loaded first: it does not depend on the F1q index or
     the vector, so it no longer costs a memory round trip of its own after them (same value, read before the f1q
-    branch; only the load moved). Returns i, x, y, (ox, oy), the depth_b value"""
+    branch; only the load moved). When zflags.x == 0 (depthless mvmode), uses neutral 0.5f instead of stale depth_b.
+    Returns i, x, y, (ox, oy), the depth_b value"""
     i, x, y = _start(k, on)
     zb = k.read('depth_b', i)
+    if s.get('zflags') is not None:
+        zread_on = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 0'), 0)
+        zb = k.sel(zread_on, zb, f(.5))
     return i, x, y, f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute'), zb
 
 
@@ -299,7 +303,7 @@ def gmv_resolve(k, s):
     jby = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(pby, -1, QH), f(.5))), 'float', 'i32'), 0, QH - 1)
     near_b = zany_nearer('depth_b', jbx, jby)
     occl_a = k.op('and', k.op('and', near_a, zuse_on, 'i1'), not_hole, 'i1')
-    occl_b = k.op('and', near_b, not_hole, 'i1')
+    occl_b = k.op('and', k.op('and', near_b, zuse_on, 'i1'), not_hole, 'i1')
     m_gf = k.sel(is_hole, f(1), f(.5))
     m_gf = k.sel(occl_b, f(1), m_gf)
     m_gf = k.sel(occl_a, f(0), m_gf)
@@ -313,6 +317,9 @@ def gmv_resolve(k, s):
     aa = k.tex('a4', x, y)
     bb = k.tex('b4', x, y)
     if s.get('edge_history'):
+        need_eg = k.compare('eq', k.v(f'extractelement <4 x i32> {g2},i32 2'), 0)
+        k.e(f'  br i1 {need_eg},label %eg_work,label %eg_done')
+        k.e('eg_work:')
         la = k.gray([k.channel(aa, c) for c in range(3)])
         # Unboosted 3x3 stride-1 (12x12 px) local contrast score in the unused 4th channel of edge_guide4:
         # 0 on flat moving sky (immune to still_history4 boost), 1 on HUD icons / subtitles / edges.
@@ -331,6 +338,8 @@ def gmv_resolve(k, s):
         vbb = _max(k, k.fs(sbb, k.fm(mb, mb)), f(0))
         sc_con = _sat(k, k.fm(k.fs(_min(k, k.fn('sqrt', vaa), k.fn('sqrt', vbb)), f(.008)), f(1 / .020)))
         k.store_vector('edge_guide4', i, [la, k.channel(bb, 3), m, sc_con])
+        k.e('  br label %eg_done')
+        k.e('eg_done:')
     # photometric check on 64 fixed cells (x = 7 + 59 j, y = 5 + 33 j, as canvas_depth_plausible)
     k.e(f'  br i1 {on_grid},label %stat,label %exit')
     k.e('stat:')
@@ -473,6 +482,9 @@ def hud236(k, s, x, y, d, mov):
     zmax = _max(k, _max(k, _max(k, zs[0], zs[1]), _max(k, zs[2], zs[3])), zs[4])
     zmin = _min(k, _min(k, _min(k, zs[0], zs[1]), _min(k, zs[2], zs[3])), zs[4])
     hasfg = k.compare('ogt', zmax, k.fa(k.fm(zmin, f(1 + ZTOL)), f(1e-4)), 'float')
+    if s.get('zflags') is not None:
+        zread_on = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 0'), 0)
+        hasfg = k.op('and', zread_on, hasfg, 'i1')
     w_hud = k.sel(hasfg, f(0), k.fm(pre, w_hv))
     guarded = [k.lerp(m, t, w_hud) for m, t in zip(mov, stat)]
     k.e('  br label %hud236_done')

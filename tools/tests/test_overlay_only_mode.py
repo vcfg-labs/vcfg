@@ -33,7 +33,7 @@ STUBS = r"""
 #include <stdio.h>
 #include <string.h>
 #define LOG_DIR "/data/bb_probe"
-typedef struct { int framegen, mode, overlay, overlay_only; } fg_config_t;
+typedef struct { int framegen, mode, overlay, overlay_only, target_hz; } fg_config_t;
 static char g_title_id[16] = "CUSA18723";
 static int g_adapt_early_crashes = 0;
 static fg_config_t g_file;   /* what config-<TITLE>.ini says */

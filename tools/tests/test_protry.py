@@ -639,9 +639,10 @@ CE2 = r'''
 #include <stdio.h>
 #include <stdint.h>
 #define LOG_DIR "/data/bb_probe"
-struct { int shave_mode, reg_mode, fps_lock; } g_cfg;
+struct { int shave_mode, reg_mode, fps_lock, target_hz; } g_cfg;
 static int g_is_neo, g_canvas_mode, g_pro_cls_off, g_bench_enabled, g_pro_try, g_pro_cls;
 static int g_fmt_supported, g_inject_on, g_detected_60fps, g_fg_off, g_auto_route, g_res_ok, g_mbufs_ok;
+static inline int native60_blocks_fg(void) { return g_detected_60fps && !(g_cfg.fps_lock == 30 && !g_auto_route) && g_cfg.target_hz < 100; }
 static volatile int g_pro_try_strike_armed, g_pro_try_active;
 static uint32_t g_bw, g_bh;
 static const char *g_title_id = "CUSA08519";

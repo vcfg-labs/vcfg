@@ -697,7 +697,7 @@ def ownflow_tiers_delta(plan_cur: str, sh_cur: dict) -> tuple:
         if db[k] == dc[k]:
             continue
         assert k in ("CV_COUNT", "CV_TABLE_BYTES", "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_PC_WB_PCL_OFFSET"), (k, db[k], dc[k])
-    assert u(dc["CV_TABLE_BYTES"]) <= 0xE00, dc["CV_TABLE_BYTES"]
+    assert u(dc["CV_TABLE_BYTES"]) <= 0xE80, dc["CV_TABLE_BYTES"]
     r64 = lambda x: (x + 0xFFFF) & ~0xFFFF   # noqa: E731
     hb, hc = u(db["CV_CODE_HY_BYTES"]), u(dc["CV_CODE_HY_BYTES"])
     ab, ac = u(db["CV_CODE_ALL_BYTES"]), u(dc["CV_CODE_ALL_BYTES"])
@@ -714,10 +714,46 @@ def ownflow_tiers_delta(plan_cur: str, sh_cur: dict) -> tuple:
     return plan_b, sh_b
 
 
+POST_OWNFLOW_BASE = "36c863fa"  # own-flow tiers commit before pc_feat geom1+batch, SUB3, lowbit/int8w defs, and HFR arbitrary-t
+B22_HFR_NEW_SHADERS = {
+    "flow_t", "gather_t", "gather_t_720",
+    "flow_t_y", "gather_t_y", "gather_t_720_y",
+    "flow_t_clear",
+}
+B22_NEW_DEFS = {
+    "CV_LOWBIT", "CV_INT8W", "CV_FT_VBUF", "CV_FT_CTRL", "CV_FT_MID0", "CV_FT_MID1",
+    "CV_FLOW_T_PASS", "CV_GATHER_T_PASS", "CV_FLOW_T_CLEAR_PASS", "CV_FT_KEY_BYTES", "CV_FT_BUF_BYTES",
+}
+
+
+def b22_post_ownflow_delta(plan_cur: str, sh_cur: dict) -> tuple:
+    """Post-36c863fa validation: pc_feat geom1+batch, SUB3, depth_mbs chunked barrier, sf_kind stationary protection,
+    and 6 arbitrary-t HFR shaders (flow_t / gather_t + 720 / _y variants), then step back to 36c863fa so the full
+    historical delta chain down to 3121338 continues to verify."""
+    plan_b = git_show("classic/source/canvas_plan.h", POST_OWNFLOW_BASE)
+    sh_b = shader_arrays(git_show("classic/source/canvas_shaders.h", POST_OWNFLOW_BASE))
+    if plan_b == plan_cur and sh_b == sh_cur:
+        return plan_b, sh_b
+    assert set(sh_cur) - set(sh_b) == B22_HFR_NEW_SHADERS and not (set(sh_b) - set(sh_cur)), set(sh_cur) ^ set(sh_b)
+    for sname, words in sh_cur.items():
+        assert "0x7fc00000" not in words.lower(), f"{sname}: compiled qNaN literal 0x7fc00000"
+    db, dc = defines(plan_b), defines(plan_cur)
+    assert set(dc) - set(db) == B22_NEW_DEFS and not (set(db) - set(dc)), (set(dc) - set(db), set(db) - set(dc))
+    d_head = defines(git_show("classic/source/canvas_plan.h", "ca09fce"))
+    assert dc["CV_POOL_BYTES"] == d_head["CV_POOL_BYTES"], (dc["CV_POOL_BYTES"], d_head["CV_POOL_BYTES"])
+    assert u(dc["CV_TABLE_BYTES"]) <= 0xE80, dc["CV_TABLE_BYTES"]
+    main_end = max(int(x[6]) + int(x[1]) for x in re.findall(PASS_RE, block(plan_cur, "cv_pass[]") + block(plan_cur, "cv_passw[]")))
+    assert main_end <= u(dc["CV_DEPTH_A_OFFSET"]) - u(dc["CV_CODE_OFFSET"]), main_end
+    print(f"canvas plan / shaders vs {POST_OWNFLOW_BASE}: +{len(B22_HFR_NEW_SHADERS)} HFR arbitrary-t shaders, "
+          f"main code {main_end} <= {u(dc['CV_DEPTH_A_OFFSET']) - u(dc['CV_CODE_OFFSET'])}, pool {dc['CV_POOL_BYTES']} == ca09fce")
+    return plan_b, sh_b
+
+
 def part_d_static() -> int:
     plan_old, plan_new = git_show("classic/source/canvas_plan.h"), (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     sh_old = shader_arrays(git_show("classic/source/canvas_shaders.h"))
     sh_new = shader_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    plan_new, sh_new = b22_post_ownflow_delta(plan_new, sh_new)
     plan_new, sh_new = ownflow_tiers_delta(plan_new, sh_new)
     plan_new, sh_new = es_delta(plan_new, sh_new)
     plan_new, sh_new = c2port_delta(plan_new, sh_new)
@@ -1017,6 +1053,31 @@ def part_e(gv_new: str) -> None:
     print("gv_wide diagnostics: candidate table with both gates' reasons and the depth size, read only, scans 1-20 + every 10th")
 
 
+def part_g_ext_formats() -> None:
+    gv_src = (SRC / "gvwide.c").read_text(encoding="utf-8")
+    out = run_c("gvwide_ext", HARNESS + gv_src + r"""
+int main(void) {
+    assert(gvw_bpp_ext(5u, 7u) == 4u);
+    assert(gvw_bpp_ext(11u, 7u) == 8u);
+    assert(gvw_bpp_ext(11u, 1u) == 8u);
+    assert(gvw_bpp_ext(12u, 7u) == 8u);
+    assert(gvw_bpp_ext(12u, 1u) == 8u);
+    assert(gvw_bpp_ext(12u, 0u) == 8u);
+    assert(gvw_eligible_ext(0u, 11u, 1u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) == GVW_OK);
+    assert(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 0) != GVW_OK);
+    assert(gvw_eligible_ext(0u, 12u, 7u, 1920u, 1080u, 0u, GVW_MIN_SCORE, 1920u, 1080u, 1) == GVW_OK);
+    gvw_cfg_t c = {0};
+    gvw_hyp_t h[GVW_MAXH_EXT];
+    int nh = gvw_hyps_ext(&c, 12u, 7u, 1920u, 1920u, 1080u, 1920u, 1080u, h, GVW_MAXH_EXT);
+    assert(nh > 0 && nh <= GVW_MAXH_EXT);
+    printf("EXT_OK nh=%d\n", nh);
+    return 0;
+}
+""")
+    assert "EXT_OK" in out, out
+    print("gv_wide extended formats (32_32 SNORM, 16_16_16_16 TAA-gated): ok")
+
+
 def main() -> None:
     gv_new = (SRC / "gv.c").read_text(encoding="utf-8")
     part_a()
@@ -1026,6 +1087,7 @@ def main() -> None:
     part_d_runtime()
     part_e(gv_new)
     part_f(gv_new)
+    part_g_ext_formats()
     print("test_gv_wide: all checks passed")
 
 

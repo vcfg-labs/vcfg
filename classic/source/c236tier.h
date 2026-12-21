@@ -191,6 +191,7 @@ _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the
 
 static int g_cv_c236;          /* 0 off, 1 on, memory at the canvas set-up, 2 on with its work, 3 on, the work given back
                                   with the canvas pool (the io thread takes it again) */
+static volatile int cv_c236_user_off; /* 1: FG version L3 selected live in main.c -> bypass 2.36 tier without freeing work */
 static uint8_t *cv_c236_work;  /* the tier's own 2.36 work memory */
 static uint32_t cv_c236_flex;  /* 1: cv_c236_work is FlexibleMemory of its own (given back), 0: the netpool block */
 static uint64_t cv_c236_pool;  /* main.c canvas_np_c236: the netpool block for the work (0: none) */
@@ -246,8 +247,8 @@ static uint32_t cv_c236_zc_okprev;
    at 0x1000); me3c / me1c read +0x2A0 V#CAM3, +0x2B0 V#CAM1, +0x2D0 V#CAMST of the 2.36 table: ORDSEL's slots, which
    nothing writes or reads in trp 1..3. R7b: round 7 had them at +0x300.. = g_gpu slot + 0xE00.., where main.c copies the
    flip tail (main.c:7215) after the build: the V#s, the cv8 table and the counters were overwritten by PM4 words. */
-#define CV_C236_CVT_OFF 0xF00u   /* in the canvas page */
-#define CV_C236_CVS_OFF 0xFA0u
+#define CV_C236_CVT_OFF 0xF80u   /* in the canvas page (after bumped CV_EGO_TAB 0xE80..0xF80) */
+#define CV_C236_CVS_OFF 0x1020u
 /* R11 (review 2): CAMVEC's data and code in gv_camvec_block() (camcap.h, DirectMemory mapped at plugin load, never part of
    the tier's work): round 7-10 had them at A3 + 0xD0000, inside ORDSEL's FMP[1], which gd8 / rs8 rewrite in ord / ordA */
 #define CV_C236_CVB_CAM1 0x0u                       /* 120 x 68 float2 = 65,280 B */
@@ -568,7 +569,8 @@ static void cv_c236_release(const char *why)
 /* may this frame run the tier (the caller decided: no vectors / shadow / c2, the governor's top tier) */
 static int cv_c236_frame_ok(void)
 {
-    return __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_work && (g_cv_lite == 0 || g_cv_lite == 1) &&
+    return !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_work && (g_cv_lite == 0 || g_cv_lite == 1) &&
            !g_cv_720 && g_sh8_ok && g_sh8_off[0] && g_sh8_off[9] && g_sh8_off[5];
 }
 
@@ -596,12 +598,19 @@ static int cv_c236_moving(uint32_t slot)
 
 /* the 2.36 passes of build_dcb_flow8 into the canvas DCB (stamps ts[k + 1] after pass k, ts[CV_COUNT + 1] after the
    wait, as the canvas order loop). fresh: a tier entry, the field history is cleared first. NULL: WaitFlipDone refused
-   (status in *wait_status) */
-static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t history, uint64_t mid, uint32_t pitch,
-                              uint32_t tile, uint32_t dfmt, uint32_t slot, uint32_t seq, int32_t handle,
-                              uint32_t mid_index, int cold, int repeat, int fresh, uint32_t *par_out, int32_t *wait_status,
-                              const cv_c236_zc_t *zc)
+   (status in *wait_status). Multi-mid (n_mids_out 1..3): pyr8..tr8 run once; phase8 + warp8 [+ rcas8] emit per mid. */
+static uint32_t *cv_c236_emit_multi(uint32_t *p, uint64_t ts, uint64_t B, uint64_t history, const uint64_t *mid_addrs,
+                                    uint32_t n_mids_out, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t slot,
+                                    uint32_t seq, int32_t handle, const uint32_t *mid_indices, int cold, int repeat,
+                                    int fresh, uint32_t *par_out, int32_t *wait_status, const cv_c236_zc_t *zc)
 {
+    if (n_mids_out < 1u) n_mids_out = 1u;
+    if (n_mids_out > 3u) n_mids_out = 3u;
+    static const uint32_t k_t3[2] = { 21845u, 43691u };
+    static const uint32_t k_t4[3] = { 16384u, 32768u, 49152u };
+    uint64_t mid = mid_addrs[0];
+    uint32_t mid_index = mid_indices[0];
+    uint32_t t0_q16 = repeat ? 0u : (n_mids_out == 2u ? k_t3[0] : (n_mids_out == 3u ? k_t4[0] : 0u));
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint32_t *tb = (uint32_t *)(slotb + 0xB00u);   /* the slot's 2.36 table, as build_dcb_flow8 (unused by the canvas) */
     uint64_t tbl = (uint64_t)(uintptr_t)tb, gb = (uint64_t)(uintptr_t)g_gpu;
@@ -611,7 +620,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     uint32_t r = warm ? (cv_c236_par ^ 1u) : 0u;
     uint64_t P = cold ? B : history;
     uint32_t flags = fg8_c236_flags(warm, repeat);
-    fill_table8_wh(tb, P, B, mid, 1920u, 1080u, pitch, tile, r, mid_index & 0x7FFFu, flags, cv_c236_work, g_mon, stats);
+    fill_table8_wh(tb, P, B, mid, 1920u, 1080u, pitch, tile, r, (mid_index & 0x7FFFu) | (t0_q16 << 16), flags, cv_c236_work, g_mon, stats);
     uint32_t trp = __atomic_load_n(&cv_c236_tr, __ATOMIC_ACQUIRE);
     uint64_t wk = (uint64_t)(uintptr_t)cv_c236_work;
     make_v(tb + 88, wk + CV_C236_W16, 120u * 68u * 4u);   /* +0x160 V#W16: tr8 writes, warp8t reads (c236fix) */
@@ -623,9 +632,9 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     uint32_t tbl_on = tbm == 2u || (tbm == 1u && cv_c236_tb_on);
     tb[100] = pm_prev | (r << 1) | ((uint32_t)pm_on << 2) | (tbl_on << 3);
     cv_c236_tb_sent = tbl_on;
-    /* the CPU addresses of this pair's F cur / F prev (V# dword 0 + the low byte of dword 1) for the harvest */
-    cv_c236_tb_fc = tbm && warm ? (uint64_t)tb[64] | ((uint64_t)(tb[65] & 0xFFu) << 32) : 0u;
-    cv_c236_tb_fp = tbm && warm ? (uint64_t)tb[68] | ((uint64_t)(tb[69] & 0xFFu) << 32) : 0u;
+    /* the CPU addresses of this pair's F cur / F prev (V# dword 0 + low 16 bits of dword 1 = 48-bit VA) for the harvest */
+    cv_c236_tb_fc = tbm && warm ? (uint64_t)tb[64] | ((uint64_t)(tb[65] & 0xFFFFu) << 32) : 0u;
+    cv_c236_tb_fp = tbm && warm ? (uint64_t)tb[68] | ((uint64_t)(tb[69] & 0xFFFFu) << 32) : 0u;
     if (!tbm || !warm) cv_c236_tb_on = 0u;
 #if CV_CAMCAP
     cv_c236_cr_seq = seq;   /* camraw: pyr8's V#L2cur (+0xA0), F cur (+0x100), ZCAM's depth_near of B (when on) */
@@ -679,6 +688,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     const FgDim D = fg_dim(1920u, 1080u);
     if (fresh) {   /* the 2.36 field history of an older episode (or of new memory) is zeroed before me1 / fgs8 read it */
         uint64_t a = (uint64_t)(uintptr_t)cv_c236_work + CV_C236_CLEAR_AT;
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;   /* pre-DMA L2 wb + inv */
         *p++ = PKT3(0x50, 6, 0);   /* DMA_DATA: CP_SYNC, SRC_SEL data (the fill word), DST_SEL memory, engine ME */
         *p++ = 0xC0000000u; *p++ = 0u; *p++ = 0u;
         *p++ = (uint32_t)a; *p++ = (uint32_t)(a >> 32) & 0xFFFFu;
@@ -758,12 +768,13 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     C236_STAMP(8u);
     /* ZCAM: the camera model of this pair from the final field (after xc8) and B's near depth, on the slot's egomo
        table (free on a tier frame): zs8 -> ego_samp, egomo_solve (17 x 1, then 1 x 2) -> ego_pose, zm8 -> ZCM */
-    uint32_t zcm = zc && zc->depth && trp && trp <= 3u ? zc->mode : 0u;
+    uint32_t zcm = (zc && zc->depth && trp && trp <= 3u && n_mids_out == 1u) ? zc->mode : 0u;
     cv_c236_zcp = zcm;
     if (!zcm) cv_c236_zc_okprev = 0u;
     /* warp8z + zd8 + zg8 + zc8: both depth maps, and a model on the frame before (the CPU sees a model one frame
-       late; zc8 itself checks this frame's). Stretches without a model (fast turns, riding) pay for the fit only */
-    int zc8on = zcm == 2u && zc->depth == 2u && cv_c236_zc_okprev;
+       late; zc8 itself checks this frame's). Stretches without a model (fast turns, riding) pay for the fit only.
+       zc8 hardcodes midpoint t = 0.5, so multi-mid HFR (n_mids_out > 1) keeps warp8t / warp8 instead. */
+    int zc8on = zcm == 2u && zc->depth == 2u && cv_c236_zc_okprev && n_mids_out == 1u;
     if (zcm) {
         uint32_t *et = zc->et;
         uint64_t etab = (uint64_t)(uintptr_t)et;
@@ -784,6 +795,7 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
         tb[188] = (uint32_t)warm | ((zcm == 2u && zc->depth == 2u) ? 2u : 0u);
         if (!zwarm) {   /* no pose of the pair before: the pose, the solver's scratch and the model start from zero */
             uint64_t a = wk + CV_C236_ZPOSE;
+            *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
             *p++ = PKT3(0x50, 6, 0);
             *p++ = 0xC0000000u; *p++ = 0u; *p++ = 0u;
             *p++ = (uint32_t)a; *p++ = (uint32_t)(a >> 32) & 0xFFFFu;
@@ -838,9 +850,11 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     C236_STAMP(9u);
     if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */
     C236_STAMP(10u);
-    int32_t status = insert_wait_flip_done(p, 7, handle, mid_index);   /* the mid is off screen before it is written */
-    if (status != 0) { *wait_status = status; return NULL; }
-    p += 7;
+    for (uint32_t m = 0u; m < n_mids_out; ++m) {   /* all mids off screen before gpu timestamp span starts */
+        int32_t status = insert_wait_flip_done(p, 7, handle, mid_indices[m]);
+        if (status != 0) { *wait_status = status; return NULL; }
+        p += 7;
+    }
     p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
     if (flags & 1u) { *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; }
     SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1);       PASS_BARRIER(); C236_STAMP(11u);
@@ -850,10 +864,29 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
     C236_DISPATCH(D.wx, D.wy);   PASS_BARRIER(); C236_STAMP(12u);
     if (zc8on) {   /* ZCAM: the static-world / depth rule rewrites the mid in place (each lane its own px) */
         p = canvas_stamp(p, ts + (CV_C236_ZST + 4u) * 8u, 1, 0);
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;   /* inv K$ so zc8 reads fresh zg8 open-tile count */
         C236_SET_ABS(wk + CV_C236_ZC8_AT, ZC8_RSRC1, ZC8_RSRC2); C236_DISPATCH(128u, 16u); PASS_BARRIER();   /* round 2: 2048 groups over zg8.s open-tile list */
         p = canvas_stamp(p, ts + (CV_C236_ZST + 5u) * 8u, 1, 0);
     }
     if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
+    uint8_t *cpage = cv_ctl + slot * CV_SLOT_BYTES;
+    for (uint32_t m = 1u; m < n_mids_out; ++m) {
+        uint32_t tm_q16 = repeat ? 0u : (n_mids_out == 2u ? k_t3[m] : k_t4[m]);
+        uint32_t *tbm = (uint32_t *)(cpage + 0x6E00u + (m - 1u) * 0x300u);   /* pre-populated in WC/UC cv_ctl: no CPU-WB DMA_DATA hazard */
+        uint64_t tblm = (uint64_t)(uintptr_t)tbm;
+        memcpy(tbm, tb, 189u * 4u);
+        canvas_scene_texture(tbm + 16, mid_addrs[m], 1920u, 1080u, pitch, tile, dfmt);
+        tbm[29] = (mid_indices[m] & 0x7FFFu) | 0x8000u /*skip_st*/ | (tm_q16 << 16);
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tblm; *p++ = (uint32_t)(tblm >> 32);
+        SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1); PASS_BARRIER();
+        if (zc8on) C236_SET_ABS(wk + CV_C236_W8Z_AT, WARP8Z_RSRC1, WARP8Z_RSRC2);
+        else if (trp) C236_SET_ABS(wk + CV_C236_W8T_AT, WARP8T_RSRC1, WARP8T_RSRC2);
+        else SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2);
+        C236_DISPATCH(D.wx, D.wy); PASS_BARRIER();
+        if (zc8on) { C236_SET_ABS(wk + CV_C236_ZC8_AT, ZC8_RSRC1, ZC8_RSRC2); C236_DISPATCH(128u, 16u); PASS_BARRIER(); }
+        if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
+    }
     if (zc8on) cv_c236_zcp = 3u;
     C236_STAMP(13u);
 #undef C236_SET_ABS
@@ -861,6 +894,15 @@ static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t his
 #undef C236_DISPATCH
     *par_out = r;
     return p;
+}
+
+static uint32_t *cv_c236_emit(uint32_t *p, uint64_t ts, uint64_t B, uint64_t history, uint64_t mid, uint32_t pitch,
+                              uint32_t tile, uint32_t dfmt, uint32_t slot, uint32_t seq, int32_t handle,
+                              uint32_t mid_index, int cold, int repeat, int fresh, uint32_t *par_out,
+                              int32_t *wait_status, const cv_c236_zc_t *zc)
+{
+    return cv_c236_emit_multi(p, ts, B, history, &mid, 1u, pitch, tile, dfmt, slot, seq, handle, &mid_index, cold,
+                              repeat, fresh, par_out, wait_status, zc);
 }
 
 /* an excursion frame (a shadow check while the governor is on the tier): pyr8 alone into the 2.36 table, after the

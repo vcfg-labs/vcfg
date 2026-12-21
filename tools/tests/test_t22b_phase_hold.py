@@ -216,6 +216,7 @@ static uint64_t g_rec_last_shift_us = 0;
 static const char * volatile g_rec_last_event = NULL;
 static const char * volatile g_rec_shift_reason = "init";
 static uint32_t g_pace_resync = 0, g_pace_timeouts = 0, g_pace_fix = 0;
+static int g_out_hz = 60;
 static volatile uint64_t g_mids_shown = 0, g_reals_shown = 0;
 static volatile uint64_t g_rel_t = 0;
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u;

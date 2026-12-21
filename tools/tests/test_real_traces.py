@@ -18,6 +18,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
+_oa_s = HOOKS_H.index("#ifndef VCFG_OWN_ALLOC_DEFINED")
+_oa_e = HOOKS_H.index("#endif", _oa_s) + len("#endif")
+REAL_OWN_ALLOC_C = HOOKS_H[_oa_s:_oa_e]
 TWO_BUF_H = (ROOT / "classic" / "source" / "two_buffer_test.h").read_text(encoding="utf-8")
 FG8_H = (ROOT / "classic" / "source" / "fg8_table.h").read_text(encoding="utf-8")
 FAMILIES_H = (ROOT / "overlay" / "title_families.h").read_text(encoding="utf-8")
@@ -217,7 +220,8 @@ static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;   // 
 static void scan_lin_attr(VoAttr *a) { (void)a; }   // main.c: the linear Neo late group (off in this harness)
 static int g_mid1080 = 0;   // main.c: the 1920x1080 mid (cleared with g_mbuf_state = -1; off in this harness)
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+/* Real per-TID own_alloc_* extracted from debug_hooks.h (never stubbed) */
+__REAL_OWN_ALLOC__
 static uint32_t g_dbg_allocs = 0;
 static uint32_t g_dbg_maps = 0;
 static uint32_t g_dbg_alloc_fail = 0;
@@ -352,7 +356,7 @@ static void sim_reset(size_t dm_total)
     g_sim_npins = 0;
 
     g_dm_hooks = 1;
-    g_own_alloc = 0;
+    g_own_alloc = 0; g_own_alloc_ovf = 0; memset((void *)g_own_alloc_tid, 0, sizeof(g_own_alloc_tid)); memset((void *)g_own_alloc_cnt, 0, sizeof(g_own_alloc_cnt));
     g_dbg_allocs = 0;
     g_dbg_maps = 0;
     g_dbg_alloc_fail = 0;
@@ -544,7 +548,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
         return (int32_t)0x80020016u;
     g_sim_map_dm_calls++;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (own_alloc_now() && len <= sizeof(g_backing_buf)) {
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {
@@ -588,7 +592,7 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
     uintptr_t base = 0;
     if ((flags & 0x10) && *addr != NULL) {
         base = (uintptr_t)(*addr);
-    } else if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x100000u) {
+    } else if (own_alloc_now() && len <= sizeof(g_backing_buf) - 0x100000u) {
         base = ((uintptr_t)g_backing_buf + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
     } else {
         uintptr_t mask = g_sim_force_misaligned_flex ? 0x3FFFu : 0xFFFFu;
@@ -793,9 +797,9 @@ static void setup_plugin_load_early(size_t dm_sz, long pre_occ)
     reset_shave_state();
     if (pre_occ > 0) {
         long dummy = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         raw_sceKernelAllocateDirectMemory(0, pre_occ, (size_t)pre_occ, 0x4000u, 0, &dummy);
-        g_own_alloc--;
+        own_alloc_dec();
         if ((pre_occ & 0x1FFFFFLL) != 0) {
             g_low_sub2mb_end = (pre_occ + 0x1FFFFFLL) & ~0x1FFFFFLL;
         }
@@ -805,12 +809,12 @@ static void setup_plugin_load_early(size_t dm_sz, long pre_occ)
     long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
     size_t want_pre = skip_gpu_work ? 0x800000u : 0x2000000u;
     long top_s = top_e - (long)want_pre;
-    g_own_alloc++;
+    own_alloc_inc();
     if (raw_sceKernelAllocateDirectMemory(top_s, top_e, want_pre, 0x200000u, 3, &g_pre_mem_phys) == 0) {
         raw_sceKernelMapDirectMemory(&g_pre_mem, want_pre, 0x33, 0, g_pre_mem_phys, 0x200000u);
         g_pre_size = want_pre;
     }
-    g_own_alloc--;
+    own_alloc_dec();
     if (skip_gpu_work) return;
     if (g_low_sub2mb_end > 0) {
         g_pre_gpu = alloc_dm_range(0, g_low_sub2mb_end, g_gpu_sz, g_gpu_sz, 0, &g_pre_gpu_phys);
@@ -998,14 +1002,14 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
                         size_t range = sceKernelGetDirectMemorySize();
                         long top_e = (long)(range & ~(size_t)0x1FFFFFu);
                         long top_s = (top_e > (long)need2) ? (top_e - (long)need2) : 0L;
-                        g_own_alloc++;
+                        own_alloc_inc();
                         int r2 = (top_s > 0) ? sceKernelAllocateDirectMemory(top_s, top_e, need2, 0x200000u, 3, &m2_phys) : -1;
                         if (r2 != 0) r2 = sceKernelAllocateDirectMemory(0, (long)range, need2, 0x200000u, 3, &m2_phys);
                         if (r2 == 0) {
                             sceKernelMapDirectMemory(&m2_va, need2, 0x33, 0, m2_phys, 0x200000u);
                             if (m2_va) { nm2 = 2 - nm; m2_pin_phys = m2_phys; m2_pin_len = need2; }
                         }
-                        g_own_alloc--;
+                        own_alloc_dec();
                     }
                 }
                 nm += nm2;
@@ -1104,7 +1108,7 @@ def generate_cusa02299_pool_c(traces: list[dict]) -> list[str]:
             # block is occupied after the plugin_load placement instead; the simulator packs gpu and work in the other
             # order inside the same 2 MB page.
             f"        setup_plugin_load_early({hex(dm)}ULL, 0LL);",
-            "        { long lo = 0; g_own_alloc++; raw_sceKernelAllocateDirectMemory(0, " + hex(pre_occ) + "LL, " + hex(pre_occ) + "u, 0x4000u, 0, &lo); g_own_alloc--; }",
+            "        { long lo = 0; own_alloc_inc(); raw_sceKernelAllocateDirectMemory(0, " + hex(pre_occ) + "LL, " + hex(pre_occ) + "u, 0x4000u, 0, &lo); own_alloc_dec(); }",
             f'        ASSERT_MSG(g_pre_mem_phys == 0x139400000LL && g_pre_size == 0x2000000ULL && (g_pre_gpu_phys & ~0x1FFFFFLL) == 0x139200000LL && (g_pre_work_phys & ~0x1FFFFFLL) == 0x139200000LL, "{tag}", 1, g_pre_mem_phys);',
             f"        g_sim_flex_avail = {hex(flex)}u;",
             "        size_t flex_boot = g_sim_flex_avail;",
@@ -1496,9 +1500,9 @@ CRISIS_PREAMBLE = """        /* CUSA01967 runtime state (gpu_init ok at frame 12
                 size_t av = dm_avail(0x4000u);
                 if (av <= 0x40000u) break;
                 size_t take = av - 0x40000u;
-                g_own_alloc++;
+                own_alloc_inc();
                 int32_t ar = raw_sceKernelAllocateDirectMemory(0LL, (long)sceKernelGetDirectMemorySize(), take, 0x4000u, 0, &p);
-                g_own_alloc--;
+                own_alloc_dec();
                 if (ar != 0) break;
             }
             ASSERT_MSG(dm_avail(0x4000u) <= 0x50000u, "CUSA01967_0x14aa00000_crisis", 900, dm_avail(0x4000u));
@@ -1537,9 +1541,9 @@ def generate_trace_c(traces: list[dict]) -> str:
         g_sim_flex_avail = 0xF00000u;
         shrink_early_mem_to_ex(0x800000u, 1);
         long p_fill = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         raw_sceKernelAllocateDirectMemory(0, 0x15ea00000LL, 0x2800000u, 0x200000u, 3, &p_fill);
-        g_own_alloc--;
+        own_alloc_dec();
         replay_register_buffers(0, 2, 1920u, 1080u, 1920u);
         ASSERT_MSG(g_mbuf_state == 1 && g_mbase == 2 && g_nbuf == 3 && IS_MID(2) && sim_on_our_buf(2), "CUSA10249_615a072258", 1, g_mbase);
         ASSERT_MSG(g_runtime_2buf == 1 && g_vq_on == 1 && g_pbuf != NULL && g_pbuf_ycocg == 1, "CUSA10249_615a072258", 2, g_pbuf_sz);
@@ -2107,7 +2111,7 @@ def build_and_run(traces: list[dict], stem: str, check: bool) -> subprocess.Comp
     full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
     full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
     full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    source.write_text(full_c.replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(
         [

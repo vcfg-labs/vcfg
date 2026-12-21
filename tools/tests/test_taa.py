@@ -640,6 +640,10 @@ def part_b() -> None:
         sq = re.compile(r"(\d+) system queries")
         rest = [sq.sub("N system queries", x) for x in rest]
         lbn = [sq.sub("N system queries", x) for x in lbn]
+        # g_gvwide_ext is enabled unconditionally (6 -> 11 decode hypotheses); compare decode index & formula identically
+        dc = re.compile(r"decode (\d+)/\d+ ")
+        rest = [dc.sub(r"decode \1/N ", x) for x in rest]
+        lbn = [dc.sub(r"decode \1/N ", x) for x in lbn]
         assert dn.split(":", 1)[1] == db.split(":", 1)[1], f"{sub}: decisions differ\n new  {dn}\n base {db}"
         assert rest == lbn, f"{sub}: log differs from the base beyond the GV TAA lines"
         extra = [a - b for a, b in zip(cn, cb)]

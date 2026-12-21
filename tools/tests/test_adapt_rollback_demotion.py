@@ -120,6 +120,8 @@ static int g_safe_never = 0;                 /* safe state 2 (passive): refusals
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;   /* shave path probe record (AllocDM hook) */
 static size_t g_shave_last_probe_len = 0;
 static int g_shave_last_probe_tid = -1;
+static int g_shave_n = 0;
+static size_t total_shaved_bytes(void) { return 0; }
 static int g_sig = 11;                       /* the crash signal sim_crash reports */
 static uint64_t g_now_us = 0;
 static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }

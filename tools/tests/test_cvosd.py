@@ -104,6 +104,7 @@ def build_runtime_harness() -> str:
     fn_cv_menu_open = extract_func(MAIN_C, "static int cv_menu_can_open(int *waiting_out)")
     fn_osd_build = extract_func(MAIN_C, "static void osd_build_slot(")
     fn_cv_emit_one = extract_func(MAIN_C, "static uint32_t *cv_osd_emit_one(")
+    fn_cv_splice_multi = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb_multi(")
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
     fn_cv_native = extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
@@ -134,6 +135,7 @@ def build_runtime_harness() -> str:
 #define CV_CTL_BYTES 0x20000u
 #define CV_SLOT_BYTES 0x8000u
 #define CV_DCB 0x2000u
+#define CV_DCB_END 0x6E00u
 #define CV_OSD_LBL_OFF 0x240u
 #define CV_OSD_EPI_DW 84u
 #define CV_SFENCE() __atomic_thread_fence(__ATOMIC_RELEASE)
@@ -246,6 +248,7 @@ static int g_cv_lite = 0;   /* 2 / 4: ring mode, the overlay on mid only */
 static uint8_t g_gpu_mem[GPU_SZ] __attribute__((aligned(4096)));
 static uint8_t *g_gpu = g_gpu_mem;
 static uint8_t g_cv_ctl_mem[CV_CTL_BYTES] __attribute__((aligned(4096)));
+static uint8_t *cv_ctl = g_cv_ctl_mem;
 
 static void canvas_scene_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t tidx, uint32_t dfmt)
 {
@@ -253,20 +256,42 @@ static void canvas_scene_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h
     t[1] = (t[1] & ~(63u << 20)) | (dfmt << 20);
 }
 
+static int g_cv_c236 = 0;
+static uint32_t cv_last_seq = 0;
+static volatile uint32_t cv_last_used_c236 = 0;
+static volatile int g_out_hz = 60, cv_c236_user_off = 0, g_cv_gv_state = 0;
+static volatile int g_cv_gv_on = 1, g_cv_hud_on = 1;
+static volatile uint32_t cv_mvg_mvmode = 0, cv_mvg_shadow = 0, cv_mvg_vtgt = 0;
+static int gv_canvas_vec_state(void) { return g_cv_gv_state; }
+static volatile uint64_t g_hz_confirm_until = 0;
+static uint32_t fg_eff_mult_now(void)
+{
+    return (g_out_hz >= 100 && g_cfg.fg_mult >= 3) ? (g_out_hz >= 115 && g_cfg.fg_mult >= 4 ? 4u : 3u) : 2u;
+}
+static void hz_confirm_accept(uint64_t now) { (void)now; g_hz_confirm_until = 0; }
+static void hz_confirm_cancel_pad(uint64_t now) { (void)now; g_hz_confirm_until = 0; g_cfg.target_hz = 60; g_menu_edit.target_hz = 60; }
+
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
     memset(s, 0, sizeof(*s));
     s->framegen = c->framegen; s->preset = c->preset; s->sharpness = c->sharpness; s->upscale = c->upscale;
-    s->hud_protect = c->hud_protect; s->game_vectors = c->game_vectors; s->fps_lock = c->fps_lock;
+    s->hud_protect = c->hud_protect; s->game_vectors = g_canvas_mode ? c->cv_gv : c->game_vectors; s->fps_lock = c->fps_lock;
     s->below30 = c->below30; s->shallow_queue = c->shallow_queue;
     s->started = 1; s->fg_path = 1; s->mode8 = 1; s->nmid = 1; s->rcas_shader = 1;
     s->canvas_mode = g_canvas_mode;
+    s->cv_gv_state = g_cv_gv_state;
+    s->fg_ver = c->fg_ver;
+    s->target_hz = (c->target_hz == 100 || c->target_hz == 120) ? c->target_hz : 60;
+    s->fg_mult = (c->fg_mult >= 3 && c->fg_mult <= 4) ? c->fg_mult : 2;
+    s->out_hz = g_out_hz;
+    s->eff_mult = (int)fg_eff_mult_now();
+    s->active_ver = (!g_canvas_mode || (g_cv_c236 == 2 && !cv_c236_user_off)) ? 2 : 1;
 }
 
 static uint32_t menu_combo_sanitize(int c) { return c ? (uint32_t)c : (PAD_L3 | PAD_R3); }
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; vov_cpy(o, "L3+R3", n); }
 static void tile_hotkey(int d) { (void)d; }
-static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); c->framegen = 1; c->mode = 8; c->menu_opacity = 85; c->menu_hold_ms = 3000; }
+static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); c->framegen = 1; c->mode = 8; c->menu_opacity = 85; c->menu_hold_ms = 3000; c->target_hz = 60; c->fg_mult = 2; }
 static void beta_ini_commit(const fg_config_t *c) { (void)c; }
 
 """ + fn_cfg_slim + r"""
@@ -288,7 +313,7 @@ static char g_vov_title[48];
 
 """ + fn_vov_ready + "\n" + fn_cv_osd_want + "\n" + fn_cv_osd_pipe + "\n" + fn_cv_menu_open + "\n" + \
         fn_overlay_label + "\n" + fn_vov_row + "\n" + fn_osd_build + "\n" + fn_cv_emit_one + "\n" + \
-        fn_cv_splice + "\n" + fn_cv_native + r"""
+        fn_cv_splice_multi + "\n" + fn_cv_splice + "\n" + fn_cv_native + r"""
 
 static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0, g_pad_swallow_until = 0;
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
@@ -514,8 +539,8 @@ int main(void)
     CHECK(memcmp(slotb + 0xB00u, c236_snap, sizeof(c236_snap)) == 0);
     CHECK(memcmp(slotb + STATS_OFF, stats_snap, sizeof(stats_snap)) == 0);
     CHECK(*(volatile uint64_t *)(slotb + 0x900u) == 0x1122334455667788ull);
-    /* Verify SLOT_TB2_OFF descriptors: T#cur=B, T#out=mid, flags=3 (both mid & B), dfmt=10 */
-    uint32_t *tb_osd = (uint32_t *)(slotb + SLOT_TB2_OFF);
+    /* Verify distinct WC/UC cpage table descriptors: T#cur=B, T#out=mid, flags=3 (both mid & B), dfmt=10 */
+    uint32_t *tb_osd = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + 0x7400u);
     CHECK(tb_osd[8] == (uint32_t)(B_VA >> 8));
     CHECK(tb_osd[16] == (uint32_t)(MID_VA >> 8));
     CHECK(((tb_osd[9] >> 20) & 63u) == 10u && ((tb_osd[17] >> 20) & 63u) == 10u);
@@ -550,12 +575,12 @@ int main(void)
     CHECK(tb_osd[14] == GNM_T6_ALT_TILE_MODE_NEO && tb_osd[22] == GNM_T6_ALT_TILE_MODE_NEO);
     g_t_is_neo = 0; cv_last_dfmt = 10u; g_t_dfmt = 10u;
 
-    /* 2f: g_cv_720 == 1 -> two passes (B 1080p in SLOT_TB2_OFF, mid 720p s=2 in OSD_SLOT_OFF) */
+    /* 2f: g_cv_720 == 1 -> two passes (B 1080p at cpage+0x7400, mid 720p s=2 at cpage+0x7640) */
     g_cv_720 = 1;
     n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
     CHECK(n_osd == n0 + 66u);
-    uint32_t *tb_m720 = (uint32_t *)(slotb + OSD_SLOT_OFF);
+    uint32_t *tb_m720 = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + 0x7640u);
     CHECK((tb_osd[139] >> 24) == 2u);
     CHECK((tb_m720[139] >> 24) == 1u);
     CHECK(((tb_m720[138] >> 12) & 0xFu) == 2u); /* scale s=2 (2/3) for 720p mid */
@@ -621,22 +646,35 @@ int main(void)
     g_canvas_mode = 1;
     opt_state_now(&cfg, &st);
     CHECK(opt_fg(&st).st == OPT_ACTIVE);
-    /* Game vectors act in canvas mode too (the canvas engine reads them): off -> OFF, on -> ACTIVE, never "canvas mode" */
+    /* Game vectors act in canvas mode too (the canvas engine reads cv_gv): off -> OFF, on -> live state */
     CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_OFF);
-    st.game_vectors = 1; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_INERT); st.game_vectors = 0;
-    {   /* canvas menu hides the five 2.36-only rows; canvas == 0 is exactly opt_menu_rows() */
+    st.game_vectors = 1;
+    st.cv_gv_state = 0; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_INERT && strcmp(opt_row_stat(&st, OPT_ROW_GV).why, "not found") == 0);
+    st.cv_gv_state = 1; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_READY && strcmp(opt_row_stat(&st, OPT_ROW_GV).why, "searching") == 0);
+    st.cv_gv_state = 2; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_READY && strcmp(opt_row_stat(&st, OPT_ROW_GV).why, "verifying") == 0);
+    st.cv_gv_state = 3; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_GV).why, "locked") == 0);
+    st.cv_gv_state = 4; CHECK(opt_row_stat(&st, OPT_ROW_GV).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_GV).why, "camera vectors") == 0);
+    st.game_vectors = 0; st.cv_gv_state = 0;
+    {   /* both canvas and classic hide the five dead SLIM rows (10 visible with FG on, 4 with FG off) */
         int a[OPT_ROW_N], b[OPT_ROW_N];
         int na = opt_menu_rows_cv(1, 0, 30, 1, a), nb = opt_menu_rows_cv(1, 0, 30, 0, b);
-        CHECK(nb == opt_menu_rows(1, 0, 30, a + 0) && nb == OPT_ROW_N);
-        na = opt_menu_rows_cv(1, 0, 30, 1, a);
-        CHECK(na == OPT_ROW_N - 6);
-        CHECK(opt_menu_index_of(a, na, OPT_ROW_FG) == 0 && opt_menu_index_of(a, na, OPT_ROW_COUNTER) == 1);
+        CHECK(nb == opt_menu_rows(1, 0, 30, b) && nb == OPT_ROW_N - 5);
+        CHECK(na == OPT_ROW_N - 5);
+        CHECK(opt_menu_index_of(a, na, OPT_ROW_FG) == 0 && opt_menu_index_of(a, na, OPT_ROW_FG_VER) == 1 &&
+              opt_menu_index_of(a, na, OPT_ROW_HZ) == 2 && opt_menu_index_of(a, na, OPT_ROW_MULT) == 3 &&
+              opt_menu_index_of(a, na, OPT_ROW_COUNTER) == 4 && opt_menu_index_of(a, na, OPT_ROW_GV) == 5);
         CHECK(opt_menu_index_of(a, na, OPT_ROW_MODE) < 0 && opt_menu_index_of(a, na, OPT_ROW_SHARP) < 0 &&
               opt_menu_index_of(a, na, OPT_ROW_AA) < 0 && opt_menu_index_of(a, na, OPT_ROW_B30) < 0 &&
               opt_menu_index_of(a, na, OPT_ROW_SHQ) < 0);
-        CHECK(opt_menu_index_of(a, na, OPT_ROW_GV) < 0 && opt_menu_index_of(a, na, OPT_ROW_HUD) >= 0 &&
-              opt_menu_index_of(a, na, OPT_ROW_LOCK) >= 0 && opt_menu_index_of(a, na, OPT_ROW_OPACITY) >= 0);
+        CHECK(opt_menu_index_of(a, na, OPT_ROW_HUD) == 6 && opt_menu_index_of(a, na, OPT_ROW_LOCK) == 7 &&
+              opt_menu_index_of(a, na, OPT_ROW_FORCE) == 8 && opt_menu_index_of(a, na, OPT_ROW_OPACITY) == 9);
+        CHECK(opt_menu_rows_cv(0, 0, 30, 1, a) == 5);
     }
+    /* HUD protection: real ON/OFF toggle */
+    st.hud_protect = 0; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_OFF);
+    st.hud_protect = 1; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_HUD).why, "static ui guard") == 0);
+    st.hud_rect = 1; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_HUD).why, "static + hud rect") == 0);
+    st.hud_protect = 0; st.hud_rect = 0;
     int inert_rows[5] = { OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_B30, OPT_ROW_SHQ };
     for (int i = 0; i < 5; ++i) {
         OptStat r = opt_row_stat(&st, inert_rows[i]);

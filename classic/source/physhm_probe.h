@@ -1712,9 +1712,9 @@ static void ph_ps4_log(const char *msg)
 static int ph_ps4_own_alloc(uint64_t len, void **va)
 {
     *va = NULL;
-    __atomic_add_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);   // io thread: atomic, the game's threads read it (review C4)
+    own_alloc_inc();   // io thread: per-TID atomic, game threads read it
     int rc = sceKernelMapFlexibleMemory(va, (size_t)len, 0x33 /*PROT_CPU_RW | PROT_GPU_RW*/, 0);
-    __atomic_sub_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
+    own_alloc_dec();
     return rc;
 }
 static int ph_ps4_own_free(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }

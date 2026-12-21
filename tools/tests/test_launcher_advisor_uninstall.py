@@ -81,6 +81,9 @@ class Settings(ctypes.Structure):
         ("overlay", ctypes.c_int),
         ("b30", ctypes.c_int),
         ("shq", ctypes.c_int),
+        ("fg_ver", ctypes.c_int),
+        ("target_hz", ctypes.c_int),
+        ("fg_mult", ctypes.c_int),
     ]
 
 
@@ -638,6 +641,8 @@ HARNESS_EXPORT void harness_startup(App *a)
 
 HARNESS_EXPORT void harness_dispatch_act(App *a, int act)
 {{
+    uint64_t dirty_since = 0;
+    (void)dirty_since;
 {act_slice}
 }}
 
@@ -2272,7 +2277,7 @@ def test_advisor_explains_the_plugins_frame120_verdict(h: LauncherHarness) -> No
                       "classic-CUSA00900.auto written; native + scan-only this launch",
          DIAG_INERT, b"RESOLUTION", b"START IT AGAIN"),
         ("CUSA04437", "LADDER step 5 (native_60fps): game already ~60 fps -> native + scan-only",
-         DIAG_OK, b"60 FPS", b"NOTHING TO CHANGE"),
+         DIAG_OK, b"60 FPS", b"SET OUTPUT HZ TO 100/120 FOR 2X FG"),
         ("CUSA02412", "LADDER step 2 (netpool): canvas in the external pool",
          DIAG_OK, b"FRAME GENERATION RAN", b"NOTHING TO CHANGE"),
     ]

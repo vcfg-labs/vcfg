@@ -29,13 +29,91 @@ HOOK_INIT(sceKernelAvailableDirectMemorySize);
 HOOK_INIT(sceKernelMapDirectMemory);
 HOOK_INIT(sceKernelMapNamedDirectMemory);
 
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 #include "memprobe.h"   // read-only memory forensics, off unless /data/bb_probe/memprobe[_<TITLE>] exists
+#else
+typedef struct { uint64_t start, end; int32_t type; uint32_t pad; } MpDmq;
+static Detour Detour_sceKernelVirtualQuery;
+static int g_vquery_hooked;
+static inline void mp_install(void) {}
+static inline void mp_remove(void) {}
+static inline size_t mp_flex_av(void)
+{
+    size_t fa = 0;
+    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0) return (size_t)-1;
+    return fa;
+}
+static inline int32_t mp_vquery_raw(const void *va, OrbisKernelVirtualQueryInfo *vq)
+{
+    if (g_vquery_hooked)
+        return ((int32_t (*)(const void *, int, OrbisKernelVirtualQueryInfo *, size_t))Detour_sceKernelVirtualQuery.StubPtr)(
+            va, 0, vq, sizeof(*vq));
+    return sceKernelVirtualQuery(va, 0, vq, sizeof(*vq));
+}
+#endif
 #include "physhm_probe.h"   // physhm probe (stage A), off unless /data/bb_probe/physhm_probe lists the title
 #include "probe_guard.h"    // crashfix: fault-guarded reads of game memory (vcfg_probe_recover below)
 
 static int g_dbg_hooks;
 static int g_dm_hooks;
-static volatile int g_own_alloc;            // our own requests are logged by alloc_dm / alloc_mbufs themselves
+#ifndef VCFG_OWN_ALLOC_DEFINED
+#define VCFG_OWN_ALLOC_DEFINED 1
+static volatile int g_own_alloc;            // total active own-alloc depth (diag/logs); ownership checks are per-TID
+static volatile int g_own_alloc_ovf;        // overflow fallback when > OWN_ALLOC_SLOTS threads allocate concurrently
+#define OWN_ALLOC_SLOTS 16
+static volatile int g_own_alloc_tid[OWN_ALLOC_SLOTS];
+static volatile int g_own_alloc_cnt[OWN_ALLOC_SLOTS];
+static inline void own_alloc_inc(void)
+{
+    int tid = scePthreadGetthreadid();
+    if (tid <= 0) tid = 1;
+    __atomic_add_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
+    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
+        if (__atomic_load_n(&g_own_alloc_tid[i], __ATOMIC_ACQUIRE) == tid) {
+            __atomic_add_fetch(&g_own_alloc_cnt[i], 1, __ATOMIC_ACQ_REL);
+            return;
+        }
+    }
+    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
+        int exp = 0;
+        if (__atomic_compare_exchange_n(&g_own_alloc_tid[i], &exp, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_own_alloc_cnt[i], 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    __atomic_add_fetch(&g_own_alloc_ovf, 1, __ATOMIC_ACQ_REL);
+}
+static inline void own_alloc_dec(void)
+{
+    int tid = scePthreadGetthreadid();
+    if (tid <= 0) tid = 1;
+    int found = 0;
+    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
+        if (__atomic_load_n(&g_own_alloc_tid[i], __ATOMIC_ACQUIRE) == tid) {
+            found = 1;
+            if (__atomic_sub_fetch(&g_own_alloc_cnt[i], 1, __ATOMIC_ACQ_REL) <= 0) {
+                __atomic_store_n(&g_own_alloc_cnt[i], 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_own_alloc_tid[i], 0, __ATOMIC_RELEASE);
+            }
+            break;
+        }
+    }
+    if (!found && __atomic_load_n(&g_own_alloc_ovf, __ATOMIC_ACQUIRE) > 0)
+        __atomic_sub_fetch(&g_own_alloc_ovf, 1, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
+}
+static inline int own_alloc_now(void)
+{
+    int tid = scePthreadGetthreadid();
+    if (tid <= 0) tid = 1;
+    for (int i = 0; i < OWN_ALLOC_SLOTS; i++) {
+        if (__atomic_load_n(&g_own_alloc_tid[i], __ATOMIC_ACQUIRE) == tid &&
+            __atomic_load_n(&g_own_alloc_cnt[i], __ATOMIC_RELAXED) > 0)
+            return 1;
+    }
+    return __atomic_load_n(&g_own_alloc_ovf, __ATOMIC_ACQUIRE) > 0;
+}
+#endif
 static volatile uint32_t g_dbg_allocs;
 static volatile uint32_t g_dbg_maps;
 static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (after valve/shaving): one input of the safe-mode check
@@ -159,14 +237,14 @@ static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)
 // measuring windows (15 % repeated frames) and every 2nd frame shows a doubled outline. FG PATH CLASSIC on the same
 // console matched 2.36 in cadence and image.
 // Added for 2.37 from beta20 runs on base consoles, AUTO / NEW against CLASSIC:
-//   CUSA08519 family  6.0 % repeated frames against 0.0 % (Slim, one run each)
 //   CUSA17419 family  CANVAS LOWMEM and FG off on some cold starts; CLASSIC runs FG (Slim)
 //   CUSA16490         budget governor keeps FG off: 29.6 -> 33.0 fps against 28.4 -> 56.9 (same console)
 //   CUSA16596         budget governor keeps FG off: 30.2 -> 32.3 fps in 910 s; the tester has FG on 2.36
+// CUSA08519 family moved back to Canvas (netpool + L3 + HFR x3/x4 + pcnet vq game vectors) in 2.37-beta22.
 // CUSA16596 is matched exactly, not its CUSA16734 family: a CUSA16734 start on 2.36 stalled at flip 281 (2026-12-17).
 static inline int __attribute__((unused)) cv_base_classic_title(void)   // used by plugin_load (main.c), not by the hooks
 {
-    return VCFG_TITLE_IS(g_title_id, "CUSA18723") || VCFG_TITLE_IS(g_title_id, "CUSA08519") ||
+    return VCFG_TITLE_IS(g_title_id, "CUSA18723") ||
            VCFG_TITLE_IS(g_title_id, "CUSA17419") || strcmp(g_title_id, "CUSA16490") == 0 ||
            strcmp(g_title_id, "CUSA16596") == 0;
 }
@@ -762,7 +840,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             "  THIRD_PARTY_PRX_FAULT: module='%s' (external plugin crash; SELF-ADAPT skipped)\n", tp_mod);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
-        if (g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) {   // PROTRY: a canvas try before it survived
+        if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !g_crash_game_oom && g_mbuf_state != 2) {   // PROTRY: skip strike on game OOM or native NO MBUF
             char sp[96], sb[64];
             snprintf(sp, sizeof(sp), LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
             int sn = snprintf(sb, sizeof(sb), "crash sig=%d flips=%u\n", sig, g_flips);
@@ -928,10 +1006,16 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 enomem_keep2 = 1;
                 next_reg = 2;
             } else if (g_cfg.shave_mode == 2) {
-                next_shave = 0;
-                next_reg = 0;
-                rollback_shave2 = 1;
-                g_adapt_shave2_failed = 1;
+                if ((g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600) &&
+                    g_dbg_alloc_fail == 0 && g_shave_n == 0 && total_shaved_bytes() == 0) {
+                    next_shave = 2;
+                    next_reg = 2;
+                } else {
+                    next_shave = 0;
+                    next_reg = 0;
+                    rollback_shave2 = 1;
+                    g_adapt_shave2_failed = 1;
+                }
             } else if (!g_adapt_shave2_failed && (g_cfg.shave_mode < 2 || g_cfg.reg_mode < 2)) {
                 next_shave = 2;
                 next_reg = 2;
@@ -1037,6 +1121,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         ss->game_oom = g_crash_game_oom != 0;
         vs_crash(ss, us);
     }
+    hz_crash_revert();
 
     OrbisSigaction dsa;
     memset(&dsa, 0, sizeof(dsa));
@@ -1206,11 +1291,11 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
         __atomic_add_fetch(&g_gpu_drain_waits, 1u, __ATOMIC_RELAXED);
         sceKernelUsleep(500);
     }
-    g_own_alloc++;
+    own_alloc_inc();
     release_early_work();
     if (g_pre_work) {   // nothing was given back: say so, the caller does not retry the game's allocation with it
         g_hib_cv_vain = 1;
-        g_own_alloc--;
+        own_alloc_dec();
         STAGE("memory valve (step 2 hibernation): work memory NOT released at flip %u (canvas frame still on the GPU, "
               "waits=%u): FG paused, the memory stays ours", g_hibernated_at_flip, g_gpu_drain_waits);
         return 0;
@@ -1220,7 +1305,7 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
         (g_pre_gpu_phys & ~0x1FFFFFL) == work_2mb_page && eff_align >= 0x200000u) {
         release_early_gpu();
     }
-    g_own_alloc--;
+    own_alloc_dec();
     STAGE("memory valve (step 2 hibernation): drained GPU (waits=%u) and released g_work_phys at flip %u",
           g_gpu_drain_waits, g_hibernated_at_flip);
     return 1;
@@ -1238,9 +1323,9 @@ static int hibernate_flex_work(void)
     // 2 before the release: release_early_work clears 1 once the block is gone, and the flag must not read 0 (the
     // overlay or recovery taking FlexibleMemory) while the block goes to the game (third Fable review).
     g_valve_flex_work = 2;
-    g_own_alloc++;
+    own_alloc_inc();
     release_early_work();
-    g_own_alloc--;
+    own_alloc_dec();
     if (g_pre_work) {   // the GPU still reads it: FG stays paused, recovery hands it back after 180 flips
         g_valve_flex_work = 1;
         STAGE("memory valve: FlexibleMemory work block NOT released for the game tail at flip %u (waits=%u)",
@@ -1259,11 +1344,11 @@ static void shrink_early_mem_to_ex(size_t keep, int mark_tight)
     size_t drop = g_pre_size - keep;
     long new_phys = g_pre_mem_phys + (long)drop;
     int um = sceKernelMunmap(g_pre_mem, g_pre_size);
-    g_own_alloc++;
+    own_alloc_inc();
     int rr = um == 0 ? sceKernelReleaseDirectMemory(g_pre_mem_phys, drop) : -1;
     void *new_va = NULL;
     int mr = (um == 0 && rr == 0) ? sceKernelMapDirectMemory(&new_va, keep, 0x33, 0, new_phys, 0x200000) : -1;
-    g_own_alloc--;
+    own_alloc_dec();
     if (mr == 0 && new_va) {
         STAGE("memory valve: shrunk display 0x%zx -> 0x%zx (released phys=0x%lx..0x%lx, kept phys=0x%lx va=%p)",
               g_pre_size, keep, g_pre_mem_phys, new_phys, new_phys, new_va);
@@ -1274,9 +1359,9 @@ static void shrink_early_mem_to_ex(size_t keep, int mark_tight)
         if (mark_tight) s14_reserve_now(keep, "valve");   // not the RegisterBuffers trim to nm buffers
     } else {
         if (um == 0) {
-            g_own_alloc++;
+            own_alloc_inc();
             sceKernelReleaseDirectMemory(new_phys, keep);
-            g_own_alloc--;
+            own_alloc_dec();
         }
         g_pre_mem = NULL;
         g_pre_mem_phys = 0;
@@ -1438,9 +1523,9 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
                 size_t rel_sz = g_pre_size - keep_prefix;
                 long rel_phys = pm_s + (long)keep_prefix;
                 int um = sceKernelMunmap((uint8_t *)g_pre_mem + keep_prefix, rel_sz);
-                g_own_alloc++;
+                own_alloc_inc();
                 int rr = (um == 0) ? sceKernelReleaseDirectMemory(rel_phys, rel_sz) : -1;
-                g_own_alloc--;
+                own_alloc_dec();
                 if (um == 0 && rr == 0) {
                     STAGE("memory valve: trimmed overlapping tail of g_pre_mem in-place 0x%zx->0x%zx (kept phys=0x%lx..0x%lx, freed 0x%lx..0x%lx for 0x%lx..0x%lx)",
                           g_pre_size, keep_prefix, pm_s, rel_phys, rel_phys, pm_e, avoid_s, avoid_e);
@@ -1467,19 +1552,19 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
         if (re <= rs || (size_t)(re - rs) < keep) continue;
         long new_phys = 0;
         void *new_va = NULL;
-        g_own_alloc++;
+        own_alloc_inc();
         int ar = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                rs, re, keep, 0x200000u, 3 /*WC_GARLIC*/, &new_phys);
         int mr = (ar == 0) ? HOOK_CONTINUE(sceKernelMapDirectMemory, int32_t (*)(void **, size_t, int, int, long, size_t),
                                            &new_va, keep, 0x33, 0, new_phys, 0x200000u) : -1;
-        g_own_alloc--;
+        own_alloc_dec();
         if (ar == 0 && mr == 0 && new_va) {
             memset(new_va, 0, keep);
             int um = sceKernelMunmap(g_pre_mem, g_pre_size);
             if (um == 0) {
-                g_own_alloc++;
+                own_alloc_inc();
                 sceKernelReleaseDirectMemory(g_pre_mem_phys, g_pre_size);
-                g_own_alloc--;
+                own_alloc_dec();
             }
             STAGE("memory valve: relocated display 0x%zx->0x%zx from phys=0x%lx to phys=0x%lx va=%p (outside 0x%lx..0x%lx)",
                   g_pre_size, keep, g_pre_mem_phys, new_phys, new_va, avoid_s, avoid_e);
@@ -1491,9 +1576,9 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
             return 1;
         }
         if (ar == 0) {
-            g_own_alloc++;
+            own_alloc_inc();
             sceKernelReleaseDirectMemory(new_phys, keep);
-            g_own_alloc--;
+            own_alloc_dec();
         }
     }
     return 0;
@@ -1519,12 +1604,12 @@ static void claim_late_pre_mem_8mb(long s, long e)
     if (top_s < s || top_e > e) return;
     long phys = 0;
     void *va = NULL;
-    g_own_alloc++;
+    own_alloc_inc();
     int ar = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                            top_s, top_e, keep, 0x200000u, 3 /*WC_GARLIC*/, &phys);
     int mr = (ar == 0) ? HOOK_CONTINUE(sceKernelMapDirectMemory, int32_t (*)(void **, size_t, int, int, long, size_t),
                                        &va, keep, 0x33, 0, phys, 0x200000u) : -1;
-    g_own_alloc--;
+    own_alloc_dec();
     if (ar == 0 && mr == 0 && va) {
         memset(va, 0, keep);
         g_pre_mem = va;
@@ -1542,9 +1627,9 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
     int32_t r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
                               int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
                               s, e, align, startOut, sizeOut);
-    if (!g_own_alloc)
+    if (!own_alloc_now())
         MP_CALL(mp_on_avail(r, s, e, align, startOut ? *startOut : 0, sizeOut ? *sizeOut : 0, __builtin_return_address(0)));
-    if (!g_own_alloc && !g_safe_never && !g_fg_off && r == 0 && sizeOut &&
+    if (!own_alloc_now() && !g_safe_never && !g_fg_off && r == 0 && sizeOut &&
         g_gpu_state == 0 && g_mbuf_state <= 0) {
         // Canvas boot reserve (cv_boot_reserve_title): the canvas takes all of its memory at frame 120, so the game is told
         // about the whole canvas budget. Reported, not held, and not "tight": a real shortage later (arena shave) still
@@ -1575,6 +1660,9 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
             size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
             size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;
+            // On PS4 Pro 4K/hi-res scanouts (>1920x1080) without a canvas avail_need, one tiled surface is 0x2100000+,
+            // so a flat 8 MB cut cannot fit a mid buffer and only under-sizes the game's contiguous DM arena (report 94E35F).
+            if (!need && dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u)) return r;
             size_t base = need ? need : 0x800000u;
             // avail_need: the rung needs ONE 2 MB-grid block (np_dm_fits), so the largest side counts, not the sum
             size_t outside = need ? (out_lo > out_hi ? out_lo : out_hi) : out_lo + out_hi;
@@ -1826,7 +1914,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
 static int yield_early_dm_in_range(long s, long e, size_t eff_align)
 {
     int rel_any = 0;
-    g_own_alloc++;
+    own_alloc_inc();
     if (g_pbuf && g_pbuf_phys > 0 && g_pbuf_phys < e && g_pbuf_phys + (long)g_pbuf_sz > s) {
         release_pbuf();
         rel_any = 1;
@@ -1844,7 +1932,7 @@ static int yield_early_dm_in_range(long s, long e, size_t eff_align)
         release_early_gpu();
         if (!g_pre_gpu) rel_any = 1; // kept when live (release_early_gpu guard): game must not retry
     }
-    g_own_alloc--;
+    own_alloc_dec();
     return rel_any;
 }
 
@@ -1862,14 +1950,14 @@ static int c01967_cache_probe_req(size_t len, size_t align, int type)
 
 int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t align, int type, long *phys)
 {
-    if (!g_own_alloc) flush_map_run();
+    if (!own_alloc_now()) flush_map_run();
     size_t eff_align = align ? align : 0x4000u;
 
     // In shave_mode=2 (LATE ALLOC), if this allocation would leave < 8 MB of 2MB-aligned DirectMemory in the pool,
     // claim our 8 MB g_pre_mem at the top of the free range first so Arena Shaving preserves 1 mid buffer.
     // Never claim inside a constrained fixed subrange [s, e) when rng_av < len + 8 MB (e.g. CUSA08809 [0x40100000, 0x1275e0000)):
     // only try claiming outside [s, e) so the game's exact subrange allocation is not starved.
-    if (!g_own_alloc && !g_safe_never && !g_fg_off && !g_pre_mem && g_cfg.shave_mode == 2 &&
+    if (!own_alloc_now() && !g_safe_never && !g_fg_off && !g_pre_mem && g_cfg.shave_mode == 2 &&
         g_gpu_state == 0 && g_mbuf_state <= 0 &&
         len >= 0x400000u && total_shaved_bytes() < 0x800000u) {
         size_t dm_sz = sceKernelGetDirectMemorySize();
@@ -1891,7 +1979,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     // (CUSA10249 0x136400000..0x136a00000, CUSA00341 base PS4 0x11f200000..0x11f800000) remains free for Alloc 5
     // (audio engine 0x600000, type==0) while the 8 MB display buffer stays in real DirectMemory.
     int af_pre = cusa04529_audio_fix();
-    if (!g_own_alloc && !g_safe_never && !g_fg_off &&
+    if (!own_alloc_now() && !g_safe_never && !g_fg_off &&
         g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 &&
         g_flips == 0 && g_gpu_state == 0 && g_shave_n == 0 &&
         af_pre != 0 && audio_fix_preshave_arena(af_pre, len, type) &&
@@ -1930,21 +2018,21 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     int desc_probe = 0;   // this refused request is a descending-size probe (is_desc_probe below; game_oom_stamp)
     int32_t r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
-    int c01967_cache_probe = (!g_own_alloc && (uint32_t)r == 0x80020023u && c01967_cache_probe_req(len, align, type));
+    int c01967_cache_probe = (!own_alloc_now() && (uint32_t)r == 0x80020023u && c01967_cache_probe_req(len, align, type));
     if (c01967_cache_probe) {
         uint32_t n = __atomic_add_fetch(&g_c01967_cache_skips, 1u, __ATOMIC_RELAXED);
         if (n == 1u || (n % 256u) == 0u)
             STAGE("memory valve: CUSA01967 cache-probe pass-through #%u (len=0x%zx align=0x%zx flips=%u), work and "
                   "display reserve kept", n, len, align, g_flips);
     }
-    if (!g_own_alloc && !g_safe_never && !c01967_cache_probe && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
+    if (!own_alloc_now() && !g_safe_never && !c01967_cache_probe && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
         if (pre_gpu_phase && g_dump_mem) {
-            g_own_alloc++;
+            own_alloc_inc();
             release_early_dump();
-            g_own_alloc--;
+            own_alloc_dec();
             r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
         }
@@ -2058,9 +2146,9 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                     g_hibernated_at_flip = tot_f ? tot_f : 1u;
                     __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
                 }
-                g_own_alloc++;
+                own_alloc_inc();
                 release_early_mem();
-                g_own_alloc--;
+                own_alloc_dec();
                 r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                   s, e, len, align, type, phys);
                 if ((uint32_t)r == 0x80020023u && boot_phase)
@@ -2075,9 +2163,9 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             if (cur_av + g_pre_size >= len && valve_hibernate_and_drain_gpu()) {   // in flight: g_pre_mem stays
                 uint32_t tot_f = g_flips + g_vo_submit_flips;
                 g_hibernated_at_flip = tot_f ? tot_f : 1u;
-                g_own_alloc++;
+                own_alloc_inc();
                 release_early_mem();
-                g_own_alloc--;
+                own_alloc_dec();
                 __atomic_add_fetch(&g_mem_hibernate_count, 1u, __ATOMIC_ACQ_REL);
                 STAGE("memory hibernate #%u: released display DirectMemory at flip=%u for post-menu arena len=0x%zx",
                       g_mem_hibernate_count, g_flips, len);
@@ -2092,14 +2180,14 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             g_shave_last_probe_tid = cur_tid;
         }
     }
-    if (!g_own_alloc && r == 0) {
+    if (!own_alloc_now() && r == 0) {
         g_shave_last_probe_len = 0;
         g_shave_last_probe_tid = -1;
         g_oom_own_probe_len = 0;
         g_oom_own_probe_tid = -1;
     }
     void *caller = __builtin_return_address(0);   // once: both branches below use it
-    if (!g_own_alloc) {
+    if (!own_alloc_now()) {
         LATE60_NOTE_GAME_ALLOC();
         if (r != 0 && !c01967_cache_probe) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
@@ -2148,7 +2236,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     }
     // A game block (also one granted while another thread held g_own_alloc) inside a live shave tail: trim the tail.
     if (r == 0 && phys &&
-        (!g_own_alloc ||
+        (!own_alloc_now() ||
          (g_self_mod_e > g_self_mod_s && ((uintptr_t)caller < g_self_mod_s || (uintptr_t)caller >= g_self_mod_e))))
         shave_alias_guard(*phys, len);
     return r;
@@ -2256,13 +2344,13 @@ static int32_t map_flex_at_va(void *want_va, size_t len, int prot)
 static int32_t map_shaved_flex_tail(void *want_va, size_t tail_part, long shave_cut, int prot, int type,
                                     uintptr_t arena_vs, uintptr_t arena_ve, long arena_phys)
 {
-    g_own_alloc++;
+    own_alloc_inc();
     int32_t rf = map_flex_at_va(want_va, tail_part, prot);
     if (rf != 0 && g_pbuf) {
         release_pbuf();
         rf = map_flex_at_va(want_va, tail_part, prot);
     }
-    g_own_alloc--;
+    own_alloc_dec();
     if (rf == 0) {
         record_flex_vmap_ex(want_va, tail_part, shave_cut, prot, type, arena_vs, arena_ve, arena_phys);
         return 0;
@@ -2297,17 +2385,17 @@ static int32_t map_flex_aligned(void **addr, void *orig_addr_in, size_t len, int
     // on Orbis OS, bare MAP_FIXED (0x10) calls vm_map_delete(orig_addr_in, len) BEFORE checking if
     // FlexibleMemory pages are available, which would unmap existing PRX modules (e.g. libc.prx at
     // 0x80190000 in CUSA07820) when the game probes candidate VAs with flags=0x90!
-    g_own_alloc++;
+    own_alloc_inc();
     int32_t rf;
     if (orig_addr_in) {
         rf = map_flex_at_va(orig_addr_in, len, prot);
         if (rf == 0) {
             *addr = orig_addr_in;
-            g_own_alloc--;
+            own_alloc_dec();
             return 0;
         }
         if (flags & 0x90) {
-            g_own_alloc--;
+            own_alloc_dec();
             return rf;
         }
         *addr = NULL;
@@ -2335,7 +2423,7 @@ static int32_t map_flex_aligned(void **addr, void *orig_addr_in, size_t len, int
             rf = sceKernelMapFlexibleMemory(addr, len, prot, 0);
         }
     }
-    g_own_alloc--;
+    own_alloc_dec();
     return rf;
 }
 
@@ -2353,7 +2441,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
         g_shave_end = 0;
     }
 
-    if (!g_own_alloc && g_shave_n > 0) {
+    if (!own_alloc_now() && g_shave_n > 0) {
         long req_end = dmStart + (long)len;
         for (int si = g_shave_n - 1; si >= 0; si--) {
             ShaveEntry *se = &g_shaves[si];
@@ -2418,9 +2506,9 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
                 }
                 if (addr) *addr = orig_addr_in;
                 if (dmStart == se->phys && g_flips == 0 && g_gpu_state == 0 && g_mbuf_state <= 0) {
-                    g_own_alloc++;
+                    own_alloc_inc();
                     int rr = sceKernelReleaseDirectMemory(se->phys, se->real_len);
-                    g_own_alloc--;
+                    own_alloc_dec();
                     release_early_mem();
                     release_early_work();
                     long full_phys = 0;
@@ -2464,7 +2552,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
     }
 
     int32_t r = call_orig_map(addr, len, type, prot, flags, dmStart, maxPageSize, name, map_kind);
-    if (r != 0 && !g_own_alloc && g_shave_n > 0 && addr) {
+    if (r != 0 && !own_alloc_now() && g_shave_n > 0 && addr) {
         long req_end = dmStart + (long)len;
         for (int si = g_shave_n - 1; si >= 0; si--) {
             ShaveEntry *se = &g_shaves[si];
@@ -2488,7 +2576,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
             }
         }
     }
-    if (!g_own_alloc) {
+    if (!own_alloc_now()) {
         uintptr_t va_out = (r == 0 && addr && *addr) ? (uintptr_t)(*addr) : 0;
         uint32_t mcnt = __atomic_add_fetch(&g_dbg_maps, 1u, __ATOMIC_RELAXED);
         MP_CALL(mp_on_map(r, dmStart, len, va_out, prot, caller));
@@ -2543,7 +2631,7 @@ int32_t sceKernelMapNamedDirectMemory_hook(void **addr, size_t len, int prot, in
 int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize)
 {
     int tid = scePthreadGetthreadid();
-    if (g_own_alloc > 0 || tid_guard_active(g_in_map_tids, tid)) {
+    if (own_alloc_now() || tid_guard_active(g_in_map_tids, tid)) {
         return HOOK_CONTINUE(sceKernelMapDirectMemory2,
                              int32_t (*)(void **, size_t, int, int, int, long, size_t),
                              addr, len, type, prot, flags, dmStart, maxPageSize);
@@ -2573,9 +2661,9 @@ static void unmap_shave_flex_vmaps(long phys_s, long phys_e)
             g_flex_vmap[i].va_end = 0;
             g_flex_vmap[i].arena_va_start = 0;
             g_flex_vmap[i].arena_va_end = 0;
-            g_own_alloc++;
+            own_alloc_inc();
             sceKernelMunmap(va, vlen);
-            g_own_alloc--;
+            own_alloc_dec();
         } else if (vp_s < phys_s && phys_s < vp_e && phys_e >= vp_e) {
             size_t keep_len = (size_t)(phys_s - vp_s);
             size_t trim_len = (size_t)(vp_e - phys_s);
@@ -2584,9 +2672,9 @@ static void unmap_shave_flex_vmaps(long phys_s, long phys_e)
             if (g_flex_vmap[i].arena_va_end > g_flex_vmap[i].va_end) {
                 g_flex_vmap[i].arena_va_end = g_flex_vmap[i].va_end;
             }
-            g_own_alloc++;
+            own_alloc_inc();
             sceKernelMunmap(trim_va, trim_len);
-            g_own_alloc--;
+            own_alloc_dec();
         } else if (phys_s <= vp_s && phys_e > vp_s && phys_e < vp_e) {
             size_t trim_len = (size_t)(phys_e - vp_s);
             void *trim_va = (void *)g_flex_vmap[i].va_start;
@@ -2597,9 +2685,9 @@ static void unmap_shave_flex_vmaps(long phys_s, long phys_e)
                 g_flex_vmap[i].arena_va_start = g_flex_vmap[i].va_start;
                 g_flex_vmap[i].arena_phys_start = phys_e;
             }
-            g_own_alloc++;
+            own_alloc_inc();
             sceKernelMunmap(trim_va, trim_len);
-            g_own_alloc--;
+            own_alloc_dec();
         }
     }
 }
@@ -2630,9 +2718,9 @@ static void unmap_alias_flex_vmaps(long owner_phys)
         g_flex_vmap[i].arena_va_start = 0;
         g_flex_vmap[i].arena_va_end = 0;
         g_flex_vmap[i].alias_owner = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         sceKernelMunmap(va, vlen);
-        g_own_alloc--;
+        own_alloc_dec();
     }
 }
 
@@ -2653,7 +2741,7 @@ static inline int32_t __attribute__((unused)) fallback_raw_checked_release_dm(of
 
 static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked, void *caller)
 {
-    if (!g_own_alloc && g_shave_n > 0) {
+    if (!own_alloc_now() && g_shave_n > 0) {
         long rel_s = (long)start;
         long rel_e = rel_s + (long)len;
         for (int si = g_shave_n - 1; si >= 0; si--) {
@@ -2716,7 +2804,7 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
     }
     // Hard physical-range guard: never allow a game ReleaseDirectMemory call (!g_own_alloc) to release
     // physical pages owned by our live g_pre_gpu, g_pre_work, or g_pre_mem blocks.
-    if (!g_own_alloc && len > 0) {
+    if (!own_alloc_now() && len > 0) {
         long rel_s = (long)start;
         long rel_e = rel_s + (long)len;
         long prot_s[3] = {
@@ -2741,7 +2829,7 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
             }
         }
     }
-    int is_ours = (g_own_alloc > 0) ||
+    int is_ours = own_alloc_now() ||
                   (g_pre_mem && start >= (off_t)g_pre_mem_phys && start < (off_t)(g_pre_mem_phys + (long)g_pre_size)) ||
                   (g_pre_work && start == (off_t)g_pre_work_phys) ||
                   (g_pre_gpu && start == (off_t)g_pre_gpu_phys) ||
@@ -2827,7 +2915,7 @@ static ShaveEntry *find_shave_for_batch_entry(const OrbisBatchMapEntry *e, int *
 static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut, int flags, int is_bm2, void *caller)
 {
     const char *bname = is_bm2 ? "BatchMap2" : "BatchMap";
-    if (!g_own_alloc) flush_map_run();
+    if (!own_alloc_now()) flush_map_run();
     if (g_shave_orig_len > 0 && g_shave_n == 0) {
         record_shave_entry(g_shave_phys, g_shave_real_len, g_shave_orig_len, g_shave_type);
     } else if (g_shave_orig_len == 0 && g_shave_n > 0) {
@@ -2838,7 +2926,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
     int slot = tid_guard_enter(g_in_batch_tids, tid);
     OrbisBatchMapEntry *ent = (OrbisBatchMapEntry *)entries;
     int has_shave_hit = 0;
-    if (!g_own_alloc && g_shave_n > 0 && ent && numEntries > 0 && numEntries <= 4096) {
+    if (!own_alloc_now() && g_shave_n > 0 && ent && numEntries > 0 && numEntries <= 4096) {
         for (int i = 0; i < numEntries; i++) {
             if (find_shave_for_batch_entry(&ent[i], NULL)) {
                 has_shave_hit = 1;
@@ -2897,7 +2985,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
             } else {
                 void *orig_va = ent[i].start;
                 void *got_va = orig_va;
-                g_own_alloc++;
+                own_alloc_inc();
                 int32_t rf;
                 if (orig_va) {
                     rf = map_flex_at_va(orig_va, orig_len, prot);
@@ -2908,7 +2996,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
                 } else {
                     rf = sceKernelMapFlexibleMemory(&got_va, orig_len, prot, 0);
                 }
-                g_own_alloc--;
+                own_alloc_dec();
                 if (rf != 0 || !got_va) {
                     r = rf ? rf : -1;
                     break;
@@ -2929,7 +3017,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
     }
     tid_guard_leave(g_in_batch_tids, slot);
 
-    if (!g_own_alloc) {
+    if (!own_alloc_now()) {
         int has_flex_op = has_shave_hit;
         if (!has_flex_op && ent && numEntries > 0 && numEntries <= 4096) {
             for (int bi = 0; bi < numEntries; bi++) {
@@ -2958,7 +3046,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
 int32_t sceKernelBatchMap_hook(void *entries, int numEntries, int *numOut, int flags)
 {
     int tid = scePthreadGetthreadid();
-    if (g_own_alloc > 0 || tid_guard_active(g_in_batch_tids, tid)) {
+    if (own_alloc_now() || tid_guard_active(g_in_batch_tids, tid)) {
         return HOOK_CONTINUE(sceKernelBatchMap, int32_t (*)(void *, int, int *, int), entries, numEntries, numOut, flags);
     }
     return handle_game_batch_map(entries, numEntries, numOut, flags, 0, __builtin_return_address(0));
@@ -2967,7 +3055,7 @@ int32_t sceKernelBatchMap_hook(void *entries, int numEntries, int *numOut, int f
 int32_t sceKernelBatchMap2_hook(void *entries, int numEntries, int *numOut, int flags)
 {
     int tid = scePthreadGetthreadid();
-    if (g_own_alloc > 0 || tid_guard_active(g_in_batch_tids, tid)) {
+    if (own_alloc_now() || tid_guard_active(g_in_batch_tids, tid)) {
         return HOOK_CONTINUE(sceKernelBatchMap2, int32_t (*)(void *, int, int *, int), entries, numEntries, numOut, flags);
     }
     return handle_game_batch_map(entries, numEntries, numOut, flags, 1, __builtin_return_address(0));
@@ -2980,7 +3068,7 @@ int32_t sceKernelVirtualQuery_hook(const void *addr, int flags, OrbisKernelVirtu
     int32_t r = HOOK_CONTINUE(sceKernelVirtualQuery,
                               int32_t (*)(const void *, int, OrbisKernelVirtualQueryInfo *, size_t),
                               addr, flags, info, infoSize);
-    if (r == 0 && !g_in_crash && !g_own_alloc && info && infoSize >= sizeof(OrbisKernelVirtualQueryInfo)) {
+    if (r == 0 && !g_in_crash && !own_alloc_now() && info && infoSize >= sizeof(OrbisKernelVirtualQueryInfo)) {
         uintptr_t q_va = (uintptr_t)addr;
         uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
         for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
@@ -3116,6 +3204,13 @@ static void debug_hooks_remove(void)
         g_dm_hooks = 0;
     }
     if (!g_dbg_hooks) return;
+    for (size_t i = 0; i < sizeof(k_crash_sigs) / sizeof(k_crash_sigs[0]); i++) {
+        int sig = k_crash_sigs[i];
+        OrbisSigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction(sig, NULL, &cur) == 0 && cur.sa_handler == crash_sig_handler)
+            sigaction(sig, &g_old_sa[sig], NULL);
+    }
     UNHOOK(sceVideoOutOpen);
     UNHOOK(sceVideoOutClose);
     g_dbg_hooks = 0;

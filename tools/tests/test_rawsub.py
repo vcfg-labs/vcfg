@@ -93,10 +93,10 @@ class MainCallSites(unittest.TestCase):
     def test_no_bare_raw_vo_calls(self):
         calls = re.findall(r"HOOK_CONTINUE\(sceVideoOutSubmitFlip,", self.src)
         self.assertEqual(len(calls), 2, "vo_submit_flip_raw and the nested pass-through call the raw entry")
-        # 9: the definition, the vblank re-flip, the pass-through, two hibernation-style early returns (the gate, and
-        # beta21 #38: fg_submit_try_enter refused while the valve owns g_work), the injected real / mid2 / shown
+        # 10: the definition, the vblank re-flip, the pass-through, two hibernation-style early returns (the gate, and
+        # beta21 #38: fg_submit_try_enter refused while the valve owns g_work), the injected real / mid2 / mid3 / shown
         # flips and the plain flip
-        self.assertEqual(len(re.findall(r"vo_submit_flip_raw\(", self.src)), 9)
+        self.assertEqual(len(re.findall(r"vo_submit_flip_raw\(", self.src)), 10)
 
     def test_nested_pass_through_not_double_counted(self):
         # Inside a gnm hook the raw time is already counted there: the nested VideoOut flip must not go

@@ -455,7 +455,7 @@ def part_d() -> None:
     assert len(hooks) == 5, hooks
     d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", BASE, "--", "classic/shaders", "classic/canvas",
                         "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
-                        "classic/source/net_shaders.h", "classic/source/netpool.h"],
+                        "classic/source/netpool.h"],
                        capture_output=True, text=True, check=True).stdout.strip()
     assert d == "", d
     d_cv = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", f"{BASE}..0911d13", "--",

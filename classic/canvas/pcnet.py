@@ -371,9 +371,29 @@ def _lz(k, z):
 
 
 def _zfull(k, s, px, py):
-    """the game's depth (full res) as reverse Z"""
-    c = _img_load(k, k.desc(s['ztex'], 8), px, py, 1)
-    z = k.channel(c, 0)
+    """the game's depth (full res, scaled when ztex is not 1920x1080) as reverse Z"""
+    t = k.desc(s['ztex'], 8)
+    t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
+    same = k.compare('eq', t2, ((1080 - 1) << 14) | (1920 - 1))
+    k.blocks = getattr(k, 'blocks', 0) + 1
+    tg = f'zf{k.blocks}'
+    k.e(f'  br i1 {same},label %{tg}_1080,label %{tg}_scale')
+    k.e(f'{tg}_1080:')
+    c0 = _img_load(k, t, px, py, 1)
+    z0 = k.channel(c0, 0)
+    k.e(f'  br label %{tg}_join')
+    k.e(f'{tg}_scale:')
+    tw = k.op('add', k.op('and', t2, 16383), 1)
+    th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
+    sx = k.fm(k.cf(tw), f(1 / 1920))
+    sy = k.fm(k.cf(th), f(1 / 1080))
+    tx = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(px), f(.5)), sx)), 'float', 'i32'), 0, k.op('sub', tw, 1))
+    ty = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(py), f(.5)), sy)), 'float', 'i32'), 0, k.op('sub', th, 1))
+    c1 = _img_load(k, t, tx, ty, 1)
+    z1 = k.channel(c1, 0)
+    k.e(f'  br label %{tg}_join')
+    k.e(f'{tg}_join:')
+    z = k.v(f'phi float [{z0},%{tg}_1080],[{z1},%{tg}_scale]')
     rev = k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 2')
     return k.sel(k.compare('ne', rev, 0), z, k.fs(f(1), z))
 
@@ -1495,7 +1515,7 @@ def pc_out(k, s):
     da_pc, db_pc, sm_pc = subfix_source_drop(
         k, s, cf0_pc, cf1_pc, au_pc, av_pc, bu_pc, bv_pc, c_a1, c_b1, dab_pc, shA, shB,
         k.fm(wa_sum, inv_ws), k.fm(wb_sum, inv_ws), has_hist=True, has_box4=False,
-        rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv),
+        rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv), has_onesided_gate=False,
     )
     a0_sf = _rgb_at(k, 'a', x, y)
     b0_sf = _rgb_at(k, 'b', x, y)

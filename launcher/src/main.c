@@ -164,7 +164,11 @@ static const Game *find_game(const App *a, const char *id)
 static int uses_vcfg_ini(const Game *g) { return g->engine == ENGINE_NEW && game_engine(g) == ENGINE_NEW; }
 // Overlay only (issue #41, 03 OVERLAY "With FG off"): a game with FG off and its overlay on stays mapped, to the classic
 // engine (the new engine has no such mode), and its config-<TITLE>.ini says overlay_only=1: no FG set-up, the counter only.
+static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
+static int mult_sanitize(int m) { return (m >= 3 && m <= 4) ? m : 2; }
+static int fg_ver_sanitize(int v) { return (v == 1 || v == 2) ? v : 0; }
 static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
+static int hz_only(const Game *g) { return g && !g->testing && !testing_blocks(g->testing) && !g->s.fg && hz_sanitize(g->s.target_hz) > 60; }
 static const char *ov_prx(const Game *g) { return prx_of(game_engine(g) == ENGINE_NEW ? ENGINE_CLASSIC : game_engine(g)); }
 
 static FILE *g_log;
@@ -404,6 +408,21 @@ static size_t keep_keys_append(char *buf, size_t cap, const char *old)
     return n;
 }
 /* end keep keys core */
+// Preserve in-game OSD per-title settings that have no row in the launcher UI so saving in the app never resets them.
+static size_t keep_osd_keys_append(char *buf, size_t cap, const char *old)
+{
+    static const char *const k_osd_keys[] = { "hud_protect", "game_vectors", "cv_gv", "dbg_mark_gen", "dbg_rec_shift", "menu_hold_ms", "audio_fix" };
+    size_t n = strlen(buf);
+    if (!old) return n;
+    for (size_t i = 0; i < sizeof(k_osd_keys) / sizeof(k_osd_keys[0]); i++) {
+        int v = ini_int(old, k_osd_keys[i], -99999);
+        if (v == -99999) continue;
+        char tmp[32];
+        int tl = snprintf(tmp, sizeof(tmp), "%s=%d\n", k_osd_keys[i], v);
+        if (tl > 0 && n + (size_t)tl < cap) { memcpy(buf + n, tmp, (size_t)tl + 1u); n += (size_t)tl; }
+    }
+    return n;
+}
 /* pro try core */
 // PROTRY (2026-11-27), PROPATH (2026-11-29): the old 06 BETA L2 Pro switch is gone; pro_try is still carried (pro_try=0/1,
 // absent = 0) in vcfg_launcher.ini and every config-<CUSA>.ini, harmless: the plugin ignores it since PROPATH (FG PATH
@@ -777,12 +796,12 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
     } else if (TAG("native_60fps")) {
         d->diag_kind = DIAG_OK;
         snprintf(d->diag_cause, sizeof(d->diag_cause), "THE GAME ALREADY RUNS AT 60 FPS");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "FRAME GENERATION IS NOT NEEDED");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE");
+        snprintf(d->diag_stage, sizeof(d->diag_stage), "60 HZ BYPASS (SET 100/120 HZ FOR FG)");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), "SET OUTPUT HZ TO 100/120 FOR 2X FG");
         snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "%s renders 60 frames per second by itself, so VCFG stays out of the way. If it drops to 30 later, frame generation starts on the next start.", id);
-        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set.");
-        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to play.");
+                 "%s renders 60 FPS natively. At 60 Hz output VCFG stays out of the way; set Target Hz to 100 or 120 to enable 60 -> 100/120 FPS (x2) frame generation.", id);
+        snprintf(d->step1, sizeof(d->step1), "1. Keep 60 Hz for native 60 FPS.");
+        snprintf(d->step2, sizeof(d->step2), "2. Or select 100/120 Hz for x2 frame gen.");
         snprintf(d->step3, sizeof(d->step3), "3. Not really 60 FPS? Send the logs (06 BETA).");
         is = 1;
     } else if (step >= 1 && step <= 3) {
@@ -1270,12 +1289,12 @@ static void refresh_dev_status(Game *g)
             d->rec_fps_lock   = 0;   // dev index 0 = 30 FPS (k_dev_locks)
             d->rec_row        = 6;
             snprintf(d->diag_cause, sizeof(d->diag_cause), "UNLOCKED / 60 FPS NATIVE DETECTED");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "FG AUTO-PAUSED ABOVE 48 FPS");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "30 FPS LOCK + POST-SUBMIT (R2)");
+            snprintf(d->diag_stage, sizeof(d->diag_stage), "60 HZ BYPASS (SET 100/120 HZ FOR 2X FG)");
+            snprintf(d->diag_advice, sizeof(d->diag_advice), "100/120 HZ OR 30 FPS LOCK (R2)");
             snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Game ran unlocked above 48 FPS so native 60Hz bypass engaged. Press R2 to lock game cadence to 30 FPS and generate 60Hz FG.");
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to lock game to 30 FPS + POST-SUBMIT.");
-            snprintf(d->step2, sizeof(d->step2), "2. Sets TOP GROUP + MID ONLY automatically.");
+                     "Game ran above 48 FPS so 60 Hz bypass engaged. Select 100/120 Hz for 60 -> 100/120 FPS (x2), or press R2 to lock to 30 FPS for 60 Hz FG.");
+            snprintf(d->step1, sizeof(d->step1), "1. Set Output Hz to 100/120 for 60 -> 120 FG.");
+            snprintf(d->step2, sizeof(d->step2), "2. Or press R2 to lock 30 FPS at 60 Hz.");
             snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch.");
         } else {
             d->rec_manual     = 1;
@@ -1388,7 +1407,8 @@ static void load_settings(App *a)
     unsigned char *l = read_all(CFGDIR "/vcfg_launcher.ini", &n);
     const char *t = l ? (const char *)l : "";
     a->defaults = (Settings){ ini_int(t, "fg", 1), ini_int(t, "preset", 0), ini_int(t, "sharp", 40), ini_int(t, "enhance", 1), ini_int(t, "overlay", 0),
-                              ini_int(t, "below30", 0) != 0, ini_int(t, "shallow_queue", 0) != 0 };
+                              ini_int(t, "below30", 0) != 0, ini_int(t, "shallow_queue", 0) != 0,
+                              fg_ver_sanitize(ini_int(t, "fg_ver", 0)), hz_sanitize(ini_int(t, "target_hz", 60)), mult_sanitize(ini_int(t, "fg_mult", 2)) };
     a->overlay_pos = ini_int(t, "overlay_pos", 4); a->overlay_opacity = ini_int(t, "overlay_opacity", 80);
     a->overlay_only = ini_int(t, "overlay_only", 0) != 0;
     a->menu_combo = menu_combo_sanitize((uint32_t)ini_int(t, "menu_combo", (int)MENU_COMBO_DEFAULT));   // preset or recorded mask, else L3 + R3
@@ -1455,7 +1475,7 @@ static void load_settings(App *a)
     }
     free(bf);
     for (int i = 0; i < a->ngames; i++) {
-        Game *g = &a->games[i]; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0;
+        Game *g = &a->games[i]; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
         if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) g->dev.manual_mode = 1;
         int shave2_failed = 0;
@@ -1481,7 +1501,8 @@ static void load_settings(App *a)
             unsigned char *b = read_all(CFGDIR "/vcfg.ini", &n);
             if (b) {
                 const char *s = (const char *)b;
-                g->s = (Settings){ ini_int(s, "enabled", 1), ini_int(s, "preset", 0), ini_int(s, "sharp", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0), 0, 0 };
+                g->s = (Settings){ ini_int(s, "enabled", 1), ini_int(s, "preset", 0), ini_int(s, "sharp", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0), 0, 0,
+                                   fg_ver_sanitize(ini_int(s, "fg_ver", a->defaults.fg_ver)), hz_sanitize(ini_int(s, "target_hz", a->defaults.target_hz)), mult_sanitize(ini_int(s, "fg_mult", a->defaults.fg_mult)) };
                 free(b);
             }
         } else {
@@ -1490,7 +1511,8 @@ static void load_settings(App *a)
             if (b) {
                 const char *s = (const char *)b;
                 g->s = (Settings){ ini_int(s, "framegen", a->defaults.fg), ini_int(s, "preset", 0), ini_int(s, "sharpness", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0),
-                                   ini_int(s, "below30", 0) != 0, ini_int(s, "shallow_queue", 0) != 0 };   // absent = plugin default
+                                   ini_int(s, "below30", 0) != 0, ini_int(s, "shallow_queue", 0) != 0,
+                                   fg_ver_sanitize(ini_int(s, "fg_ver", a->defaults.fg_ver)), hz_sanitize(ini_int(s, "target_hz", a->defaults.target_hz)), mult_sanitize(ini_int(s, "fg_mult", a->defaults.fg_mult)) };   // absent = plugin default
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
@@ -1517,10 +1539,16 @@ static void load_settings(App *a)
 // SLIM (owner, 2026-11-18; second review, B): the five options the app no longer offers are written as off, whatever
 // an old vcfg_launcher.ini / config file brought in - CROSS on Defaults, the advisor's R2 and a plain overlay change
 // all save the whole profile, and the bundled new-engine plugin reads preset / sharp / enhance from that file itself.
-static void settings_slim(Settings *s) { s->preset = 0; s->sharp = 0; s->enhance = 0; s->b30 = 0; s->shq = 0; }
+static void settings_slim(Settings *s)
+{
+    s->preset = 0; s->sharp = 0; s->enhance = 0; s->b30 = 0; s->shq = 0;
+    s->fg_ver = fg_ver_sanitize(s->fg_ver);
+    s->target_hz = hz_sanitize(s->target_hz);
+    s->fg_mult = mult_sanitize(s->fg_mult);
+}
 static void save_settings(App *a)
 {
-    char buf[768], path[96];
+    char buf[1024], path[96];
     settings_slim(&a->defaults);
     for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s);
     if (file_exists(CFGDIR "/vcfg_off")) {
@@ -1533,11 +1561,12 @@ static void save_settings(App *a)
     const unsigned combo = menu_combo_sanitize(a->menu_combo);   // validated mask, written to every file the plugins read
     snprintf(buf, sizeof(buf),
              "fg=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nbelow30=%d\nshallow_queue=%d\n"
+             "fg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n"
              "overlay_pos=%d\noverlay_opacity=%d\noverlay_only=%d\nmenu_combo=%u\n"
              "dark_theme=%d\nauto_send=%d\ntelemetry_host=%s\ntelemetry_port=%d\n"
              "update_never_check=%d\nupdate_host=%s\nupdate_port=%d\nupdate_path=%s\n",
              a->defaults.fg, a->defaults.preset, a->defaults.sharp, a->defaults.enhance, a->defaults.overlay,
-             a->defaults.b30, a->defaults.shq,
+             a->defaults.b30, a->defaults.shq, a->defaults.fg_ver, a->defaults.target_hz, a->defaults.fg_mult,
              a->overlay_pos, a->overlay_opacity, a->overlay_only ? 1 : 0, combo, a->dark_theme,
              a->net_telemetry, a->telemetry_host, a->telemetry_port > 0 ? a->telemetry_port : 8765,
              a->update_never_check ? 1 : 0,
@@ -1570,24 +1599,31 @@ static void save_settings(App *a)
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; Settings *s = &g->s; DevCfg *d = &g->dev;
         if (!g->installed) continue;
-        if (uses_vcfg_ini(g) && !ov_only(a, g)) {   // overlay only maps the classic engine: config-<TITLE>.ini below
-            snprintf(buf, sizeof(buf), "enabled=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nopacity=%d\nmenu_combo=%u\n",
-                     s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo);
+        if (uses_vcfg_ini(g)) {
+            snprintf(buf, sizeof(buf), "enabled=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nopacity=%d\nmenu_combo=%u\nfg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n",
+                     s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo, s->fg_ver, s->target_hz, s->fg_mult);
             write_all(CFGDIR "/vcfg.ini", buf, strlen(buf));
-        } else {
+        }
+        if (!uses_vcfg_ini(g) || ov_only(a, g) || hz_only(g)) {   // overlay/hz-only also writes config-<TITLE>.ini for the classic engine
             int bmode = game_buf(g);
             int pcopy = d->manual_mode ? ((g->buf_sel == BUF_2BUF) ? 1 : (g->buf_sel == BUF_STD) ? 2 : 0) : 0;
             int sm = d->manual_mode ? d->shave_mode : 0;
             int rm = d->manual_mode ? d->reg_mode   : 0;
             int po = d->manual_mode ? d->pace_order : 0;
             int pm = (d->manual_mode || d->post_mid == 3) ? d->post_mid : 0;
-            int lk = d->manual_mode ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < 4 ? d->fps_lock : 0] : 30;
             int ti = d->manual_mode ? k_dev_tiles[d->tile_mode >= 0 && d->tile_mode < 7 ? d->tile_mode : 0] : -1;
             snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id);
             // FORCEFG and the experimental keys (force_fg, post_budget, late_tail, fade_hi) have no app row: the old
             // file text is kept until the new text is built, and keep_keys_append carries each key that is on.
             size_t cn = 0;
             unsigned char *cb = read_all(path, &cn);
+            int lk = 30;
+            if (d->manual_mode) {
+                lk = k_dev_locks[d->fps_lock >= 0 && d->fps_lock < 4 ? d->fps_lock : 0];
+            } else if (cb) {
+                int old_lk = ini_int((const char *)cb, "fps_lock", -1);
+                if (old_lk == 0 || old_lk == 20 || old_lk == 30 || old_lk == 60) lk = old_lk;
+            }
             if (cb && !d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
                 pm = 3;
                 d->post_mid = 3;
@@ -1595,12 +1631,14 @@ static void save_settings(App *a)
             snprintf(buf, sizeof(buf),
                      "framegen=%d\npreset=%d\nsharpness=%d\nenhance=%d\noverlay=%d\nmenu_opacity=%d\nmenu_combo=%u\n"
                      "manual_mode=%d\ntwo_buffer=%d\npresent_copy=%d\nshave_mode=%d\nreg_mode=%d\npace_order=%d\npost_mid=%d\nfps_lock=%d\ntile_idx=%d\n"
-                     "below30=%d\nshallow_queue=%d\n",
+                     "below30=%d\nshallow_queue=%d\nfg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n",
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo,
-                     d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq);
+                     d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,
+                     s->fg_ver, s->target_hz, s->fg_mult);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
+            keep_osd_keys_append(buf, sizeof(buf), (const char *)cb);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
             write_all(path, buf, strlen(buf));
@@ -1770,9 +1808,12 @@ static void build_map(const App *a)
 {
     g_nmap = 0;
     for (int t = 0; t < NSUP && g_nmap < MAPMAX; t++) {
+        int dup = 0;
+        for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, k_sup[t].id)) { dup = 1; break; }
+        if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = testing_blocks(k_sup[t].testing) ? NULL : ov_only(a, g) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
+        m->prx = testing_blocks(k_sup[t].testing) ? NULL : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
         m->why = testing_blocks(k_sup[t].testing) ? "testing" : "fg off";
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
@@ -1786,7 +1827,7 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = testing_blocks(sup->testing) ? NULL : ov_only(a, g) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
+        m->prx = testing_blocks(sup->testing) ? NULL : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
         m->why = testing_blocks(sup->testing) ? "testing" : "fg off";
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
@@ -1796,7 +1837,7 @@ static void build_map(const App *a)
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : ov_only(a, g) ? ov_prx(g) : NULL;
+        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : NULL;
         m->why = testing_blocks(g->testing) ? "testing" : "fg off";
     }
 }
@@ -2394,7 +2435,7 @@ static uint64_t exp_sig(const App *a)
         for (const char *c = a->games[i].id; *c; c++) { h ^= (uint64_t)(unsigned char)*c; h *= 1099511628211ull; }
         h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
         h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
-        h ^= (uint64_t)ov_only(a, &a->games[i]) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay only keeps a FG-off game mapped
+        h ^= (uint64_t)(ov_only(a, &a->games[i]) || hz_only(&a->games[i])) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay/hz-only keeps a FG-off game mapped
     }
     return h;
 }
@@ -2674,6 +2715,7 @@ static int net_connect_ipv4(int s, const char *host, int port)
 
 static int net_wait_io(int s, int for_write, int wait_ms)
 {
+    if (s < 0 || s >= FD_SETSIZE) return -1;
     if (wait_ms < 0) wait_ms = 0;
     for (;;) {
         fd_set fds;
@@ -2859,7 +2901,7 @@ static int net_send_payload(const char *host, int port, const char *title_id, co
         g_net_last_status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
     const char *rbody = strstr(resp, "\r\n\r\n");
     g_net_last_bundle = rbody && strstr(rbody + 4, "bundle=1") != NULL;
-    if (!strstr(resp, "200")) return -10;
+    if (g_net_last_status ? (g_net_last_status < 200 || g_net_last_status >= 300) : !strstr(resp, "200")) return -10;
     const char *hash = strchr(resp, '#');
     if (hash && id_out && id_cap >= 8) {
         size_t k = 0;
@@ -3266,9 +3308,9 @@ static void do_report(App *a)
     bprintf(&r, "\n==== games ====\n");
     for (int i = 0; i < a->ngames; i++) {
         const Game *g = &a->games[i];
-        bprintf(&r, "%s version=%s installed=%d experimental=%d fg=%d preset=%d sharp=%d enhance=%d overlay=%d engine_choice=%d engine=%d buf_choice=%d buf=%d title='%s'\n", g->id,
+        bprintf(&r, "%s version=%s installed=%d experimental=%d fg=%d preset=%d sharp=%d enhance=%d overlay=%d fg_ver=%d target_hz=%d fg_mult=%d engine_choice=%d engine=%d buf_choice=%d buf=%d title='%s'\n", g->id,
                 g->version[0] ? g->version : "?", g->installed, g->experimental, g->s.fg, g->s.preset, g->s.sharp, g->s.enhance,
-                g->s.overlay, g->eng_sel, game_engine(g), g->buf_sel, game_buf(g), g->title);
+                g->s.overlay, g->s.fg_ver, g->s.target_hz, g->s.fg_mult, g->eng_sel, game_engine(g), g->buf_sel, game_buf(g), g->title);
     }
     bprintf(&r, "\n==== plugin files ====\n");
     for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
@@ -4434,6 +4476,7 @@ static void do_update_rollback(App *a)
 }
 #endif
 
+static uint64_t dirty_since = 0;
 int main(void)
 {
     sceKernelMkdir(CFGDIR, 0777);
@@ -4457,6 +4500,23 @@ int main(void)
     struct jailbreak_backup jb; memset(&jb, 0, sizeof(jb));
     int jrc = sys_sdk_jailbreak(&jb);           // fonts are loaded already: /app0 is not reachable while jailbroken
     vlog("jailbreak rc=%d\n", jrc);
+    if (file_exists(CFGDIR "/hz_live")) {
+        int av = (int)sceKernelLoadStartModule("/system/common/lib/libSceAvSetting.sprx", 0, NULL, 0, NULL, NULL);
+        if (av > 0) {
+            void *f_init = NULL, *f_chg3 = NULL;
+            if (sceKernelDlsym(av, "sceAvSettingInit", &f_init) == 0 && f_init) ((int32_t (*)(void))f_init)();
+            if (sceKernelDlsym(av, "sceAvSettingChangeOutputMode3", &f_chg3) == 0 && f_chg3) {
+                struct { uint32_t size, pad; uint64_t f[12]; } rev, anym;
+                memset(&rev, 0xff, sizeof(rev)); memset(&anym, 0xff, sizeof(anym));
+                rev.size = (uint32_t)sizeof(rev); anym.size = (uint32_t)sizeof(anym);
+                rev.f[0] = 1; rev.f[1] = 1; rev.f[2] = 1; rev.f[3] = 24; rev.f[4] = 3u; rev.f[5] = 11u;
+                ((int32_t (*)(uint32_t, void *, void *, void *, void *, void *, uint64_t))f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
+                ((int32_t (*)(uint32_t, void *, void *, void *, void *, void *, uint64_t))f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
+                vlog("hz_live: restored 1080p 60 Hz output\n");
+            }
+        }
+        remove(CFGDIR "/hz_live");
+    }
     get_anon_console_id(a->console_id, sizeof(a->console_id));
     for (char *p = a->console_id; *p; p++) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 32);
     vlog("VCFG ID: %s\n", a->console_id);
@@ -4571,6 +4631,7 @@ int main(void)
     upd_write_notice(a);
 #endif
     uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
+    dirty_since = 0;
     for (;;) {
         OrbisPadData d; memset(&d, 0, sizeof(d));
         uint32_t btn = (pad >= 0 && scePadReadState(pad, &d) == 0 && d.connected) ? d.buttons : 0;
@@ -4583,16 +4644,17 @@ int main(void)
         if (app_pad(a, btn)) redraw = 1;   // hotkey recording needs the held buttons, not only the presses
         if (edge) {
             int act = app_input(a, edge); redraw = 1;
-            if (act == ACT_INSTALL) do_install(a);
-            else if (act == ACT_REMOVE || act == ACT_CLEAN) do_clean(a);
+            if (a->dirty) dirty_since = now;
+            if (act == ACT_INSTALL) { do_install(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_REMOVE || act == ACT_CLEAN) { do_clean(a); a->dirty = 0; dirty_since = 0; }
             else if (act == ACT_DEBUG) do_debug_toggle(a);
             else if (act == ACT_TELEMETRY_TOGGLE) do_telemetry_toggle(a);
             else if (act == ACT_REPORT) do_report(a);
-            else if (act == ACT_RESET_DEV) do_reset_dev(a);
-            else if (act == ACT_APPLY_ADVICE) do_apply_advice(a);
+            else if (act == ACT_RESET_DEV) { do_reset_dev(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_APPLY_ADVICE) { do_apply_advice(a); a->dirty = 0; dirty_since = 0; }
             else if (act == ACT_RETRY_GAME) do_retry_game(a);
-            else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); }
-            else if (act == ACT_LAUNCH) do_launch_game(a, &c, back);
+            else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_LAUNCH) { a->dirty = 0; dirty_since = 0; do_launch_game(a, &c, back); }
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
             else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
@@ -4608,8 +4670,17 @@ int main(void)
 #endif
             else if (act == ACT_SAVE_EXIT) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
+                a->dirty = 0; dirty_since = 0;
                 snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
                 app_draw(&c, a); present(back); sceKernelUsleep(900000); quit();
+            }
+        }
+        if (a->dirty && !a->rec) {
+            if (!dirty_since) dirty_since = now;
+            else if (now >= dirty_since + 450000ULL) {
+                if (!is_off()) { save_settings(a); remap_if_changed(a); }
+                a->dirty = 0;
+                dirty_since = 0;
             }
         }
         if (redraw) { app_draw(&c, a); present(back); redraw = 0; }

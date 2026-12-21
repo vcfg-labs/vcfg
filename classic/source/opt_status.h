@@ -21,15 +21,18 @@
 #include <stdio.h>
 #include "pace_policy.h"
 
-enum { OPT_ROW_FG, OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_COUNTER, OPT_ROW_GV, OPT_ROW_HUD, OPT_ROW_LOCK,
-       OPT_ROW_FORCE, OPT_ROW_B30, OPT_ROW_SHQ, OPT_ROW_OPACITY, OPT_ROW_N };
+enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_COUNTER,
+       OPT_ROW_GV, OPT_ROW_HUD, OPT_ROW_LOCK, OPT_ROW_FORCE, OPT_ROW_B30, OPT_ROW_SHQ, OPT_ROW_OPACITY, OPT_ROW_N };
 
 static inline int opt_row_visible(int row, int framegen, int preset, int fps_lock)
 {
+    (void)preset;
+    (void)fps_lock;
     switch (row) {
-    case OPT_ROW_MODE: case OPT_ROW_GV: case OPT_ROW_HUD: case OPT_ROW_FORCE: return framegen != 0;
-    case OPT_ROW_B30: return framegen != 0 && preset != 1 && fps_lock != 20;
-    case OPT_ROW_SHQ: return framegen != 0 && fps_lock != 20;
+    case OPT_ROW_MODE: case OPT_ROW_SHARP: case OPT_ROW_AA:
+    case OPT_ROW_B30: case OPT_ROW_SHQ: return 0;
+    case OPT_ROW_FG_VER: case OPT_ROW_MULT:
+    case OPT_ROW_GV: case OPT_ROW_HUD: case OPT_ROW_FORCE: return framegen != 0;
     default: return row >= 0 && row < OPT_ROW_N;
     }
 }
@@ -40,16 +43,11 @@ static inline int opt_menu_rows(int framegen, int preset, int fps_lock, int *ids
     for (int r = 0; r < OPT_ROW_N; r++) if (opt_row_visible(r, framegen, preset, fps_lock)) ids[n++] = r;
     return n;
 }
-// Canvas engine: the rows only the 2.36 engine reads (Mode, Sharpness, Anti-aliasing, Game vectors, Below 30 FPS, Low latency) are
-// hidden instead of being shown as dead switches; canvas == 0 gives exactly opt_menu_rows().
+// Both Canvas and Classic show the exact same active rows (dead SLIM options hidden everywhere).
 static inline int opt_menu_rows_cv(int framegen, int preset, int fps_lock, int canvas, int *ids)
 {
-    int n = 0;
-    for (int r = 0; r < OPT_ROW_N; r++) {
-        if (canvas && (r == OPT_ROW_MODE || r == OPT_ROW_SHARP || r == OPT_ROW_AA || r == OPT_ROW_GV || r == OPT_ROW_B30 || r == OPT_ROW_SHQ)) continue;
-        if (opt_row_visible(r, framegen, preset, fps_lock)) ids[n++] = r;
-    }
-    return n;
+    (void)canvas;
+    return opt_menu_rows(framegen, preset, fps_lock, ids);
 }
 // Position of row in ids (the menu index), -1 when hidden.
 static inline int opt_menu_index_of(const int *ids, int n, int row)
@@ -69,7 +67,7 @@ typedef struct { int st; const char *why; } OptStat;   // why: short lowercase r
 typedef struct {
     // settings (g_cfg)
     int framegen, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, below30, shallow_queue, post_mid,
-        present_copy, force_fg;
+        present_copy, force_fg, fg_ver, target_hz, fg_mult;
     // state the plugin's own decisions already computed (main.c copies them, never the other way round)
     int started;         // frame generation reached its first injected frame (flip 120)
     int crisis_native;   // a memory-valve crisis released the mid reserve this session (g_work == NULL): FG cannot
@@ -80,7 +78,14 @@ typedef struct {
         real_aa, gv_active, hud_rect, pcopy_on, mid_lru, buf2_boot,
         fast_pace,       // LOG_DIR/fastpace_<TITLE> read at start (FG Fast 3rd-slot cut and phases)
         canvas_mode,     // canvas engine active: 2.36-only rows (mode/sharp/aa/b30/shq) are inert
-        forced60;        // force_fg overrode a native-60 decision this boot (main.c g_forcefg_seen)
+        forced60,        // force_fg overrode a native-60 decision this boot (main.c g_forcefg_seen)
+        active_ver,      // 1 = L3 neural canvas, 2 = 2.37 motion-compensated tier / classic
+        out_hz,          // live HDMI output rate: 60, 100 or 120 (0 -> 60 in host tests)
+        eff_mult,        // effective generated multiplier: 2, 3 or 4
+        hz_pending,      // menu edit differs from live HDMI rate (waiting for X APPLY)
+        hz_err,          // display rejected the requested 100/120 Hz mode
+        hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
+        cv_gv_state;     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
 } OptState;
 
 // g_inert_reason ("INERT: RES 1280x720", "60FPS NATIVE (FG OFF)") -> "res 1280x720", "60fps native (fg off)".
@@ -100,12 +105,14 @@ static inline OptStat opt_stat(int st, const char *why) { OptStat s; s.st = st; 
 // Frame generation itself.
 static inline OptStat opt_fg(const OptState *s)
 {
-    if (!s->framegen) return opt_stat(OPT_OFF, s->detected_60fps ? "60 fps game" : "");
+    int hfr_ok = (s->out_hz >= 100 && s->fps_lock != 60);
+    if (!s->framegen) return opt_stat(OPT_OFF, (s->detected_60fps && !hfr_ok) ? "60 fps game" : "");
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
-    if (s->detected_60fps && s->fps_lock != 30) return opt_stat(OPT_INERT, "60 fps game");
+    if (s->detected_60fps && s->fps_lock != 30 && !hfr_ok) return opt_stat(OPT_INERT, "60 fps game");
     if (!s->started) return opt_stat(OPT_READY, "starting");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
+    if (s->detected_60fps && hfr_ok) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
     return opt_stat(OPT_ACTIVE, s->forced60 ? "forced on 60 fps game" : "");
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
@@ -195,23 +202,28 @@ static inline OptStat opt_aa(const OptState *s)
 }
 static inline OptStat opt_gv(const OptState *s)
 {
+    int hfr_ok = (s->out_hz >= 100 && s->fps_lock != 60);
     if (!s->game_vectors) return opt_stat(OPT_OFF, "");
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
-    if (s->detected_60fps) return opt_stat(OPT_INERT, "60 fps game");
-    // The canvas engine searches and uses the game's vectors by itself, whatever this switch says (field logs of
-    // 2026-12-08: game_vectors=0 and "game vectors used 90 frames"): the row is hidden there (opt_menu_rows_cv).
-    if (s->canvas_mode) return opt_stat(OPT_INERT, "canvas mode");
+    if (s->detected_60fps && s->fps_lock != 30 && !hfr_ok) return opt_stat(OPT_INERT, "60 fps game");
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
+    if (s->canvas_mode) {
+        if (s->cv_gv_state == 3) return opt_stat(OPT_ACTIVE, "locked");
+        if (s->cv_gv_state == 4) return opt_stat(OPT_ACTIVE, "camera vectors");
+        if (s->cv_gv_state == 2) return opt_stat(OPT_READY, "verifying");
+        if (s->cv_gv_state == 1) return opt_stat(OPT_READY, "searching");
+        return opt_stat(OPT_INERT, "not found");
+    }
     return s->gv_active ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_READY, "calibrating");
 }
-// HUD protection: levels 1 and 2 do the same in the classic engine (confidence fallback + the hud_<TITLE> rectangle).
+// HUD protection: ON enables static UI / HUD guard (+ hud_<TITLE> rect when present); OFF disables it live.
 static inline OptStat opt_hud(const OptState *s)
 {
     if (s->hud_protect <= 0) return opt_stat(OPT_OFF, "");
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
-    return opt_stat(OPT_ACTIVE, s->hud_rect ? "hud rect" : "no hud file");
+    return opt_stat(OPT_ACTIVE, s->hud_rect ? "static + hud rect" : "static ui guard");
 }
 // Force FG (force_fg): FG also on a game that runs a native 60, paced to 30. Active: FG runs; "60 fps game: fg forced"
 // once a native-60 decision was overridden.
@@ -230,21 +242,79 @@ static inline OptStat opt_lock(const OptState *s)
     case 20: return opt_stat(OPT_ACTIVE, "pace 20");
     case 30: if (s->detected_60fps && fg) return opt_stat(OPT_ACTIVE, "fg on 60 fps game");
              return fg ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_INERT, "fg not running");
-    case 60: if (s->detected_60fps) return opt_stat(OPT_ACTIVE, "keeps fg off");
+    case 60: if (s->detected_60fps && s->out_hz < 100) return opt_stat(OPT_ACTIVE, "keeps fg off");
+             if (s->out_hz >= 100 && fg) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "pace 60 -> 120" : "pace 60 -> 100");
              return fg ? opt_stat(OPT_INERT, "fg pairs pace") : opt_stat(OPT_ACTIVE, "pace 60");
     default: return opt_stat(OPT_OFF, "");
     }
 }
+
+// FG version (0 = Auto, 1 = L3 neural canvas, 2 = 2.37 motion-search tier / classic).
+static inline OptStat opt_fg_ver(const OptState *s)
+{
+    if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
+    OptStat f = opt_fg(s);
+    if (f.st != OPT_ACTIVE) {
+        if (s->fg_ver <= 0) return opt_stat(OPT_OFF, "");
+        return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
+    }
+    if (!s->canvas_mode)
+        return s->fg_ver == 1 ? opt_stat(OPT_LIMITED, "classic path: 2.37") : opt_stat(OPT_ACTIVE, s->fg_ver == 0 ? "auto -> 2.37" : "2.37");
+    int av = s->active_ver == 2 ? 2 : 1;
+    if (s->fg_ver == 0) return opt_stat(OPT_ACTIVE, av == 1 ? "auto -> l3" : "auto -> 2.37");
+    if (s->fg_ver == 1) return av == 1 ? opt_stat(OPT_ACTIVE, "l3 neural") : opt_stat(OPT_LIMITED, "governor -> 2.37");
+    return av == 2 ? opt_stat(OPT_ACTIVE, "2.37 fast") : opt_stat(OPT_LIMITED, "layout -> l3");
+}
+// HDMI refresh rate (60, 100 or 120 Hz): deferred to game active; unconfirmed 100/120 Hz holds a 15s revert timer.
+static inline OptStat opt_hz(const OptState *s)
+{
+    int thz = s->target_hz > 0 ? s->target_hz : 60;
+    int ohz = s->out_hz > 0 ? s->out_hz : 60;
+    if (s->hz_confirm_s > 0) return opt_stat(OPT_READY, "x keep / o 60 hz");
+    if (s->hz_pending) return opt_stat(OPT_READY, "press x to switch");
+    if (thz <= 60) return opt_stat(OPT_OFF, ohz > 60 ? "press x for 60 hz" : "");
+    if (s->hz_err) return opt_stat(OPT_INERT, "display unsupported");
+    if (!s->started) return opt_stat(OPT_READY, "applies in game");
+    if (ohz == thz) return opt_stat(OPT_ACTIVE, ohz == 120 ? "120 hz rgb 24b" : "100 hz rgb 24b");
+    return opt_stat(OPT_READY, "press x to switch");
+}
+// Frame generation multiplier (2 = x2, 3 = x3, 4 = x4).
+static inline OptStat opt_mult(const OptState *s)
+{
+    int m = s->fg_mult >= 2 ? s->fg_mult : 2;
+    int ohz = s->out_hz > 0 ? s->out_hz : 60;
+    int em = s->eff_mult >= 2 ? s->eff_mult : 2;
+    if (m <= 2) {
+        if (!opt_fg_running(s)) return opt_stat(OPT_OFF, "");
+        if (ohz == 100 && em == 3) return opt_stat(OPT_ACTIVE, "auto x3 (100 hz)");
+        return opt_stat(OPT_ACTIVE, s->detected_60fps && ohz >= 100 ? "x2 (60 -> 120)" : "x2 (1 gen/frame)");
+    }
+    if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
+    OptStat f = opt_fg(s);
+    if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
+    if (ohz < 100) return opt_stat(OPT_LIMITED, "60 hz -> x2 max");
+    if (s->detected_60fps && em <= 2) return opt_stat(OPT_LIMITED, ohz >= 120 ? "60 fps -> x2 (120)" : "60 fps -> x2 (100)");
+    if (ohz == 100 && m == 4) return opt_stat(OPT_LIMITED, "100 hz -> x3 max");
+    if (s->nmid < m - 1) return opt_stat(OPT_LIMITED, s->nmid < 2 ? "1 mid buf: save, restart" : "2 mid bufs -> x3");
+    if (em < m) return opt_stat(OPT_LIMITED, em == 3 ? "capped at x3" : "capped at x2");
+    if (ohz == 100 && em == 3) return opt_stat(OPT_ACTIVE, "x3 (100 hz)");
+    return opt_stat(OPT_ACTIVE, em == 4 ? "x4 (30 -> 120)" : em == 3 ? "x3 (40 -> 120)" : "x2");
+}
+static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
 static inline OptStat opt_row_stat(const OptState *s, int row)
 {
     switch (row) {
     case OPT_ROW_FG: return opt_fg(s);
+    case OPT_ROW_FG_VER: return opt_fg_ver(s);
+    case OPT_ROW_HZ: return opt_hz(s);
+    case OPT_ROW_MULT: return opt_mult(s);
     case OPT_ROW_MODE: return opt_mode(s);
     case OPT_ROW_SHARP: return opt_sharp(s);
     case OPT_ROW_AA: return opt_aa(s);
     case OPT_ROW_GV: return opt_gv(s);
+    case OPT_ROW_HUD: return opt_hud(s);
     case OPT_ROW_B30: return opt_b30(s);
     case OPT_ROW_SHQ: return opt_shq(s);
     case OPT_ROW_FORCE: return opt_force(s);
@@ -265,8 +335,9 @@ static inline const char *opt_word(OptStat t, int applied)
 // nothing to say (off without a reason, no live state). The overlay shows 38 characters at most.
 static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
 {
-    static const char *const names[OPT_ROW_N] = { "FG", "FAST", "SHARPNESS", "AA", "FPS COUNTER", "GAME VECTORS", "HUD",
-                                                  "FPS LOCK", "FORCE FG", "BELOW 30", "LOW LATENCY", "OPACITY" };
+    static const char *const names[OPT_ROW_N] = { "FG", "FG VERSION", "REFRESH", "MULTIPLIER", "FAST", "SHARPNESS", "AA",
+                                                  "FPS COUNTER", "GAME VECTORS", "HUD", "FPS LOCK", "FORCE FG", "BELOW 30",
+                                                  "LOW LATENCY", "OPACITY" };
     if (!cap) return 0;
     out[0] = 0;
     if (row < 0 || row >= OPT_ROW_N || (t.st == OPT_OFF && !t.why[0])) return 0;
@@ -328,6 +399,15 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
     snprintf(v, sizeof(v), "%d", s->fps_lock);
     OPT_TOK(out, cap, &pos, "fps_lock", s->fps_lock ? v : "auto", opt_lock(s), -1);
     if (s->force_fg) OPT_TOK(out, cap, &pos, "force_fg", "on", opt_force(s), 0);
+    if (s->fg_ver) OPT_TOK(out, cap, &pos, "fg_ver", opt_fg_ver_name(s->fg_ver), opt_fg_ver(s), 0);
+    if (s->target_hz > 60 || s->out_hz > 60) {
+        snprintf(v, sizeof(v), "%d", s->target_hz > 0 ? s->target_hz : 60);
+        OPT_TOK(out, cap, &pos, "target_hz", v, opt_hz(s), 0);
+    }
+    if (s->fg_mult > 2) {
+        snprintf(v, sizeof(v), "x%d", s->fg_mult);
+        OPT_TOK(out, cap, &pos, "fg_mult", v, opt_mult(s), 0);
+    }
     if (s->present_copy || s->pcopy_on)
         OPT_TOK(out, cap, &pos, "present_copy", s->present_copy == 1 ? "on" : s->present_copy == 2 ? "off" : "auto",
                 opt_stat(OPT_OFF, s->pcopy_on ? "running" : "not running"), 0);
@@ -353,7 +433,8 @@ static inline size_t opt_changes(char *out, size_t cap, const OptState *a, const
     out[0] = 0;
     size_t pos = 0;
     const struct { const char *name; OptStat (*f)(const OptState *); } k[] = {
-        { "framegen", opt_fg }, { "preset", opt_mode }, { "below30", opt_b30 }, { "shallow_queue", opt_shq }, { "sharpness", opt_sharp },
+        { "framegen", opt_fg }, { "fg_ver", opt_fg_ver }, { "target_hz", opt_hz }, { "fg_mult", opt_mult },
+        { "preset", opt_mode }, { "below30", opt_b30 }, { "shallow_queue", opt_shq }, { "sharpness", opt_sharp },
         { "enhance", opt_aa }, { "game_vectors", opt_gv }, { "hud_protect", opt_hud }, { "fps_lock", opt_lock },
         { "force_fg", opt_force } };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {

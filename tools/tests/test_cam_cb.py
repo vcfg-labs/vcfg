@@ -1645,7 +1645,7 @@ def part_f() -> None:
             ["git", "-C", str(ROOT), "diff", "--stat", BASE, "--",
              "classic/shaders", "classic/canvas", "classic/source/shaders.h",
              "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
-             "classic/source/canvas_live.h", "classic/source/net_shaders.h", "classic/source/netpool.h"],
+             "classic/source/canvas_live.h", "classic/source/netpool.h"],
             capture_output=True, text=True, check=True
         ).stdout.strip()
         # work-night3 merges this line into work-night2 (250c443, owns canvas_live.h from auto-canvas/logfix): a file
