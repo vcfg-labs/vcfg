@@ -2,6 +2,7 @@
 """Host tests for HDMI mode safety (real plugin + real launcher functions)."""
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -57,6 +58,21 @@ memo_fns = "\n".join([
 # plugin_load's block that fills g_pro_res_gt1080 before the game registers its buffers
 _i = MAIN_C.rindex("    if (", 0, MAIN_C.index("static char s_phi_ld["))
 fn_pro_hi = "static void plugin_load_pro_hi(void)\n{\n" + extract_func(MAIN_C[_i:], "    if (") + "\n}"
+# the 2.36 tier's work: the real set-up / release and the io thread's set-up + two-phase drain block
+TIER_H = (ROOT / "classic" / "source" / "c236tier.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+fn_c236_alloc = extract_func(TIER_H, "static int cv_c236_alloc(")
+c236_copies = re.findall(r"memcpy\(w \+ (\w+), (\w+), (\w+) \* 4u\);", fn_c236_alloc)
+assert len(c236_copies) >= 20
+_i = MAIN_C.index("        if (g_canvas_mode && g_inject_on == 8 &&\n            !__atomic_load_n(&cv_c236_user_off")
+_j = MAIN_C.index("        // c236fix: the live A/B toggle of the tier's arbiter", _i)
+c236_code = "\n".join([
+    *(f"#define {at} 0u\n#define {n} 1u\nstatic const uint32_t {code}[1] = {{ 0u }};" for at, code, n in c236_copies),
+    fn_c236_alloc,
+    extract_func(TIER_H, "static void cv_c236_release_ex("),
+    extract_func(MAIN_C, "static void canvas_c236_setup("),
+    extract_func(MAIN_C, "static void hz_sync_fg_ver("),
+    "static void c236_io_tick(void)\n{\n" + MAIN_C[_i:_j] + "}",
+])
 fn_med3 = extract_func(MAIN_C, "static uint32_t med3_u32(")
 hfr60_core = MAIN_C[MAIN_C.index("/* hfr60 regime core */"):MAIN_C.index("/* end hfr60 regime core */")]
 fn_launcher_rec = extract_func(LMAIN_C, "static void launcher_recover_hz_live(void)")
@@ -141,6 +157,28 @@ static fg_config_t g_cfg, g_menu_edit;
 static int g_is_neo = 0, g_pro_res_gt1080 = 0;
 static uint32_t g_bw = 1920, g_bh = 1080, g_cv_short_10th_mb = 0;
 static size_t g_cv_fail_need = 0, g_cv_fail_free = 0, g_cv_fail_short = 0;
+
+/* the 2.36 tier's work memory: alloc_flex_gpu / free_dm_block count what is mapped */
+#define CV_C236_WORK_BYTES 0x583000u
+#define CV_HISTORY_OFFSET 0u
+#define CV_NP_HISTORY 1
+#define CV_SFENCE() ((void)0)
+static int g_canvas_mode = 0, g_inject_on = 8, g_mbuf_state = 1, g_mem_hibernating = 0, g_c236_file_present = 0, g_c236_file_on = 0;
+static int g_cv_c236 = 0, g_cv_lite = 0, g_cv_720 = 0, g_cv_np = 0, g_cv_hist = 0;
+static volatile int g_safe_active = 1, cv_c236_user_off = 0, g_cv_c236_oom = 0;
+static uint8_t g_work_mem[16], *g_work = g_work_mem, *cv_c236_work = NULL;
+static uint32_t cv_c236_flex = 0, cv_c236_prev = 0, cv_c236_keep = 0, cv_c236_zc_seq = 0, cv_c236_pm_seq = 0, cv_c236_ep_seq = 0;
+static uint32_t cv_last_used_c236 = 0;
+static uint64_t cv_c236_pool = 0;
+static uint8_t g_flex_mem[4][64];
+static int g_flex_allocs = 0, g_flex_frees = 0, g_mock_gpu_busy = 0;
+static int sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = 64u << 20; return 0; }
+static void *alloc_flex_gpu(size_t n, size_t al) { (void)n; (void)al; return g_flex_mem[g_flex_allocs++ & 3]; }
+static void free_dm_block(void **p, long *ph, size_t *n, const char *w) { (void)ph; (void)n; (void)w; *p = NULL; g_flex_frees++; }
+static int canvas_release_blocked(void) { return g_mock_gpu_busy; }
+static int cut_blocks8(void) { return 0; }
+static const char *canvas_mode_name(void) { return "test"; }
+static uint64_t cv_addr(uint32_t off) { return off; }
 
 /* Mock VideoOut / AvSetting state shared by real plugin & real launcher functions */
 static int32_t g_mock_getcur_pre_rc = 0;
@@ -232,7 +270,6 @@ static int hz_vo_mod_only(void) { return g_hz_vo_mod; }
 static int hz_query_active(int vo) { (void)vo; g_mock_query_calls++; return g_mock_query_hz; }
 static void hz_sync_timing_for_out(int hz) { __atomic_store_n(&g_out_hz, hz, __ATOMIC_RELEASE); }
 static void hz_sync_flip_rate_hw(void) { g_mock_flip_rate_syncs++; }
-static void hz_sync_fg_ver(void) {}
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (!f) return 0; fclose(f); return 1; }
 static unsigned char *read_all(const char *p, size_t *len) {
     FILE *f = fopen(p, "rb");
@@ -278,7 +315,7 @@ static void lg(const char *fmt, ...) {
 ''' + "\n".join([
     fn_fnv, fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read, fn_init_edid,
     fn_is_conf, fn_conf_save, fn_flush_conf, fn_conf_acc,
-    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, io_ticks, memo_fns, fn_pro_hi, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
+    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, c236_code, io_ticks, memo_fns, fn_pro_hi, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
 ]) + r'''
 
 static void write_hz_live_file(const VoHzLiveFile *hlf) {
@@ -831,6 +868,35 @@ static int case_hz4_pro_memo_fallback(void) {
     return 0;
 }
 
+/* HZ-5: FG version L3 -> 2.37 at every point of the two-phase release: one work block, never a second one over it */
+static int case_hz5_c236_toggle_while_draining(void) {
+    for (int wait = 0; wait < 8; wait++) {
+        g_canvas_mode = 1; g_cfg.fg_ver = 2; g_mock_gpu_busy = 0; cv_last_used_c236 = 0u;
+        g_flex_allocs = g_flex_frees = 0;
+        hz_sync_fg_ver();            /* the menu: FG version 2.37 */
+        c236_io_tick();
+        ASSERT(g_cv_c236 == 2 && cv_c236_work && g_flex_allocs - g_flex_frees == 1);
+        uint8_t *w = cv_c236_work;
+        g_cfg.fg_ver = 1; hz_sync_fg_ver();   /* L3; the GPU still holds a frame: phase 1 only, nothing is unmapped */
+        g_mock_gpu_busy = 1;
+        for (int i = 0; i < wait; i++) c236_io_tick();
+        ASSERT(g_flex_frees == 0 && cv_c236_work == w && g_cv_c236 == (wait >= 2 ? 0 : 2));
+        g_cfg.fg_ver = 2; hz_sync_fg_ver();   /* back to 2.37 before the release */
+        c236_io_tick();
+        ASSERT(g_cv_c236 == 2 && cv_c236_work == w);
+        ASSERT(g_flex_allocs == 1 && g_flex_frees == 0);
+        /* L3 for good: freed once, and only after the GPU let go */
+        g_cfg.fg_ver = 1; hz_sync_fg_ver();
+        for (int i = 0; i < 6; i++) c236_io_tick();
+        ASSERT(g_flex_frees == 0 && cv_c236_work == w && g_cv_c236 == 0);
+        g_mock_gpu_busy = 0;
+        c236_io_tick();
+        ASSERT(g_flex_allocs == 1 && g_flex_frees == 1 && !cv_c236_work && g_cv_c236 == 0);
+    }
+    g_canvas_mode = 0; g_cfg.fg_ver = 0;
+    return 0;
+}
+
 int main(void) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         { "core", case_core },
@@ -844,6 +910,7 @@ int main(void) {
         { "hz3_60fps_title_back_within_5s", case_hz3_60fps_title_back_within_5s },
         { "hz3_inert_at_60hz", case_hz3_inert_at_60hz },
         { "hz4_pro_memo_fallback", case_hz4_pro_memo_fallback },
+        { "hz5_c236_toggle_while_draining", case_hz5_c236_toggle_while_draining },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

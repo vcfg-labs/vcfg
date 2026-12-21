@@ -476,6 +476,14 @@ static int cv_c236_alloc(const char *when)
         if (st == 2) __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
         return st == 2;
     }
+    /* st 1 with the work still mapped: 2.37 was selected again while the io thread waits for the GPU to give the work back
+       (switched to L3). Keep that block: a new one would leak it. After a gap the first tier frame clears its history. */
+    if (st == 1 && cv_c236_work) {
+        __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
+        lg("C236: tier back on (%s): work %p kept\n", when, (void *)cv_c236_work);
+        return 1;
+    }
     if (!((g_cv_lite == 0 || g_cv_lite == 1) && !g_cv_720)) {
         __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
         lg("C236: tier off (%s): the canvas layout %s%s cannot run it (ring, pc-lite or canvas_720): no memory taken, "
