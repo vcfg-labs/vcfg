@@ -22,6 +22,9 @@ import pathlib
 import re
 import subprocess
 
+import test_auto_canvas as ac
+import test_lowmem_valve as lv
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
@@ -110,7 +113,10 @@ DEFINES = "\n".join(
     ]
 )
 
-FN_SAFE_STRIDE = extract_function(MAIN_C, "safe_surface_stride")
+FN_SAFE_STRIDE = extract_function(MAIN_C, "surface_stride_ex") + "\n" + extract_function(MAIN_C, "safe_surface_stride")
+FG8_TABLE_H = (ROOT / "classic" / "source" / "fg8_table.h").read_text(encoding="utf-8").replace("#pragma once", "")   # in the text: its long is the console's
+FN_MID1080 = extract_function(MAIN_C, "mid1080_scale") + "\n" + extract_function(MAIN_C, "mid1080_mask")
+MID1080_STATE = ac.decls(MAIN_C, "g_mid1080", "g_mid1080_w", "g_mid1080_h", "g_mid1080_pitch")
 FN_CALC_RCAS = extract_function(MAIN_C, "calc_rcas_params")
 FN_REAL_AA = extract_function(MAIN_C, "real_aa_on")   # called by rcas_static_flag (bit 5)
 FN_RCAS_STATIC = extract_function(MAIN_C, "rcas_static_flag")
@@ -208,7 +214,21 @@ static uint32_t g_prev_idx = 0, g_prev2_idx = 0;
 static uint64_t g_buf[16];
 
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+__REAL_OWN_ALLOC__
+{MID1080_STATE}
+static int g_cv_np = 0;   /* canvas only */
+static volatile int g_st_fg_on = 0;
+static uint64_t sceKernelGetProcessTime(void) {{ return 0; }}
+static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx) {{ (void)h; (void)idx; return 0; }}
+/* boot steps of vout_fg_ctx_init that have their own suites */
+static int crash_rotate_stale(void) {{ return 1; }}
+static void classic_memo_res_check(void) {{}}
+static int g_ss_miss_new = 0;
+static void ss_miss_drop(void) {{}}
+static int g_ov_only = 0;
+static int native60_blocks_fg(void) {{ return 0; }}
+static void prodiag_log_frame120(uint32_t h) {{ (void)h; }}
+static int g_fg_decided = 0;
 static uint64_t g_pyr_last_cur_base = 0;
 static uint32_t g_pyr_last_w = 0, g_pyr_last_h = 0, g_pyr_parity = 0;
 static inline void pyr_cache_invalidate(void) {{ g_pyr_last_cur_base = 0; g_pyr_last_w = 0; g_pyr_last_h = 0; }}
@@ -535,7 +555,7 @@ static int save_adapt_ini(void) {{ return 0; }}
 
 #include "shaders.h"
 #include "fg_res.h"
-#include "fg8_table.h"
+{FG8_TABLE_H}
 #include "late_tail.h"
 static int vcfg_in_family(const char *t, const char *f) {{ return strcmp(t, f) == 0; }}
 __attribute__((weak)) void vq_on_cadence_window(uint32_t m, uint32_t r, uint32_t ms) {{ (void)m; (void)r; (void)ms; }}
@@ -547,6 +567,8 @@ __attribute__((weak)) void vq_on_cadence_window(uint32_t m, uint32_t r, uint32_t
 {MAIN_ALLOC_PART1}
 {HOOKS_DM_AVAIL_AND_CLOSE}
 {MAIN_ALLOC_PART2}
+{FN_MID1080}
+static size_t neo_tiled_scan_bytes(void) {{ return 0; }}   /* base PS4 */
 {FN_SAFE_STRIDE}
 {MAIN_2BUF_HELPERS}
 {FN_VOUT_FG_CTX_INIT}
@@ -959,7 +981,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     c_path = out_dir / "test_2buf_history_protection.c"
     bc_path = out_dir / "test_2buf_history_protection.bc"
-    c_path.write_text(HARNESS_C, encoding="utf-8")
+    c_path.write_text(lv.host_text(HARNESS_C), encoding="utf-8")
 
     llvm_bin = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(

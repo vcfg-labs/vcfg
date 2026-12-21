@@ -2574,6 +2574,22 @@ SIDE_STUBS = (
 )
 
 
+# main.c VideoOut state the memory valve's last step (crisis_release_mid_reserve) reads, for the harnesses that have no
+# display simulation of their own: no group of ours is registered, nothing is pending
+VIDEO_STUBS = (
+    "static int32_t g_handle = -1;\n"
+    "static volatile int g_st_fg_on __attribute__((unused)) = 0;\n"
+    "static uint32_t g_bw __attribute__((unused)) = 1920, g_bh __attribute__((unused)) = 1080;\n"
+    "static int g_mid1080 __attribute__((unused)) = 0;\n"
+    "static int g_ngame __attribute__((unused)) = 2, g_mbase __attribute__((unused)) = 3, g_nbuf __attribute__((unused)) = 0;\n"
+    "static uint64_t g_buf[16] __attribute__((unused));\n"
+    "typedef struct { uint64_t count; int32_t flipPendingNum, currentBuffer; } VoFlipStatus;\n"
+    "static int32_t read_flip_status(int32_t h, VoFlipStatus *st) { (void)h; memset(st, 0, sizeof(*st)); return 0; }\n"
+    "static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx) { (void)h; (void)idx; return 0; }\n"
+    "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { (void)h; (void)idx; (void)mode; (void)arg; return 0; }\n"
+)
+
+
 def host_text(full_c: str) -> str:
     """The assembled C for the host: Orbis `long` is 64-bit (LLP64 host), own_alloc.h goes in where the harness wants it
     (its overflow line counts instead of STAGE). Also used by the canvas suites (test_canvas_lowmem / _lite, late60)."""
