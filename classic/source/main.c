@@ -2307,6 +2307,7 @@ static int g_cv_c236;
 static uint32_t cv_last_seq;
 static volatile uint32_t cv_last_used_c236;
 static volatile int cv_c236_user_off;
+static volatile int g_cv_c236_oom;
 // out_flags: 3u = write both mid & cur (when FG is active), 2u = write cur only (native/post-only mode).
 static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out, uint32_t out_flags)
 {
@@ -3787,7 +3788,8 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
         __atomic_store_n(&cv_c236_user_off, want_l3 ? 1 : 0, __ATOMIC_RELEASE);
         if (!want_l3 && g_is_neo <= 0) {
             int exp0 = 0;
-            __atomic_compare_exchange_n(&g_cv_c236, &exp0, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (__atomic_compare_exchange_n(&g_cv_c236, &exp0, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
         }
     }
     // Deferred HDMI mode switch: apply only on explicit reason (init, hot-reload, menu-apply/defaults/save), never on Left/Right preview.
@@ -7994,7 +7996,8 @@ static void hz_sync_fg_ver(void)
     __atomic_store_n(&cv_c236_user_off, want_l3 ? 1 : 0, __ATOMIC_RELEASE);
     if (!want_l3 && g_is_neo <= 0) {
         int exp0 = 0;
-        __atomic_compare_exchange_n(&g_cv_c236, &exp0, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (__atomic_compare_exchange_n(&g_cv_c236, &exp0, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
     }
 }
 
@@ -8730,6 +8733,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
                   : (cv_last_seq != 0u) ? (__atomic_load_n(&cv_last_used_c236, __ATOMIC_RELAXED) ? 2 : 1)
                   : ((__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 &&
                       !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE)) ? 2 : 1);
+    s->c236_oom = __atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE);
     s->hz_pending = __atomic_load_n(&g_hz_apply_req, __ATOMIC_ACQUIRE) || (g_menu_open && s->target_hz != ((g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60));
     s->hz_err = __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE);
     {
@@ -9249,9 +9253,23 @@ static void *io_thread(void *arg)
         }
 #if defined(CV_C236) && CV_C236
         if (g_canvas_mode && g_inject_on == 8 &&
+            !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) &&
             (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 || __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 1) &&
             g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE))
             canvas_c236_setup("the canvas pool came back (io thread)");
+        {
+            static int s_c236_idle_l3 = 0;
+            if (g_canvas_mode && __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) == 1 &&
+                __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_flex &&
+                __atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) == 0u) {
+                if (++s_c236_idle_l3 >= 2) {
+                    s_c236_idle_l3 = 0;
+                    cv_c236_release_ex("switched to L3", 1);
+                }
+            } else {
+                s_c236_idle_l3 = 0;
+            }
+        }
         // c236fix: the live A/B toggle of the tier's arbiter (/data/bb_probe/c236tr), every 2 s
         if (g_canvas_mode && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) != 0) cv_c236_tr_io();
 #endif
@@ -15415,9 +15433,6 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         const char *fgp_why = 0, *fgp_pin_why = 0;
         int fg_want = fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why);
         if (fgp_pin_why) STAGE("fg_path NEW ignored: %s (PS4 Pro): classic 2.36", fgp_pin_why);
-        int orig_auto_path = (fg_want == FGP_AUTO);
-        if (fg_want == FGP_AUTO && g_is_neo <= 0 && (g_cfg.fg_ver == 1 || g_cfg.target_hz >= 100 || g_cfg.fg_mult >= 3))
-            fg_want = FGP_NEW;
         const char *fgp_base_why = 0;
         fg_want = fgp_base_classic(fg_want, g_is_neo, m == 8 && !g_bench_enabled && cv_base_classic_title(), &fgp_base_why);
         if (fgp_base_why) STAGE("fg_path AUTO -> CLASSIC for %s: %s (built-in list): classic 2.36 from plugin_load, "
@@ -15489,7 +15504,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         g_fgp_want = fg_want;
-        g_auto_route = (fp == FGP_AUTO || orig_auto_path) && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
+        g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         forcefg_sync_boot(-1, g_auto_route);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
         g_fgp = fp;
         g_fgp_why = fgp_why;
@@ -15548,7 +15563,15 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_memo_boots = classic_memo_boots(g_is_neo, g_auto_canvas, m, g_bench_enabled, cls_title, np_armed);
         g_memo_boots = fgp_memo_boots(g_memo_boots, fp);   // ENGSEL: NEW / CLASSIC read no memo (AUTO: unchanged)
         int has_memo = g_memo_boots ? classic_memo_read(g_ladder_memo_line, sizeof(g_ladder_memo_line)) : 0;
-        if (g_cfg.fg_ver == 1 && g_is_neo <= 0 && !cv_denied) has_memo = 0;   // explicit L3 choice overrides classic-.auto memo
+        int sess_cv = (g_cfg.fg_ver == 1 || g_cfg.target_hz >= 100 || g_cfg.fg_mult >= 3);
+        if (sess_cv && fp == FGP_AUTO && !g_fgp_base && g_is_neo <= 0 && !cv_denied &&
+            m == 8 && !g_bench_enabled && (!cls_title || np_canvas)) {
+            if (has_memo)
+                STAGE("auto_canvas: session override (fg_ver=%d hz=%d mult=%d): classic-%s.auto kept on disk, canvas tried this session",
+                      g_cfg.fg_ver, g_cfg.target_hz, g_cfg.fg_mult, g_title_id);
+            has_memo = 0;
+            g_canvas_mode = 1;
+        }
         if (has_memo) g_canvas_mode = 0;
         if (cv_denied) g_canvas_mode = 0;   // crashfix stopgap: classic 2.36, the pool is not requested (np_start)
         if (g_is_neo > 0 && m == 8 && !g_bench_enabled) {
@@ -15709,10 +15732,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
-            // C236T2 (c236tier.h): the 2.36 tier inside the canvas is ON by default on a base PS4 (frames without trusted
-            // game vectors); the file is an override, read once here (raw kernel IO, as canvas_10bit): "0" / "off" =
-            // the own-flow tiers as before, a CUSA list = only those titles. Also for a start that goes to the canvas
-            // later; the memory is taken at the canvas set-up (cv_c236_alloc), never here.
+            // C236T2 (c236tier.h): default is L3 neural canvas unless fg_ver=2 or override file CV_C236_FILE
+            // enables the 2.36 tier (x2 only; x3/x4 always use L3 neural canvas). Read once here (raw kernel IO, as
+            // canvas_10bit). Memory is taken at the canvas set-up (cv_c236_alloc) or lazily on io_thread, never here.
             static char ct[256];
             ct[0] = 0;
             int cfd = sceKernelOpen(CV_C236_FILE, 0, 0);
@@ -15728,7 +15750,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             __atomic_store_n(&cv_c236_user_off, want_l3 ? 1 : 0, __ATOMIC_RELEASE);
             g_cv_c236 = want_l3 ? 0 : 1;
             STAGE("c236tier: %s %s (%s, fg_ver=%d)", g_title_id,
-                  g_cv_c236 ? "on: canvas frames without game vectors run the classic 2.36 passes"
+                  g_cv_c236 ? "on (x2 only): no-vector x2 canvas frames run the classic 2.36 passes; x3/x4 run L3"
                             : "off (lazy): canvas frames without game vectors run L3 neural canvas",
                   cfd >= 0 ? "override file " CV_C236_FILE : "default L3, no override file", g_cfg.fg_ver);
         }

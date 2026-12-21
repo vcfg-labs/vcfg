@@ -3557,7 +3557,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_C2
         c2 = (uint32_t)c2mode;
 #endif
-        int ok = cv_c236_frame_ok();
+        int ok = (n_mids_out == 1u) && cv_c236_frame_ok();
         c236_ladder = ok && cv_gov_tier == CV_GOV_FULL;
         c236 = !vec && !c2 && c236_ladder;
         c236_shx = vec == 2u && !c2 && c236_ladder;   /* a shadow check on the tier's ladder */

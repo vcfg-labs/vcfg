@@ -461,7 +461,7 @@ static const char *settings_row_guide(int row, int game)
     case 4: return "PERFORMANCE OVERLAY: FPS counter and its corner.";
     case 5: return "BELOW 30 FPS: two generated frames when the game drops under 30 FPS (QUALITY or SHARP, needs spare memory).";
     case 6: return "LOW LATENCY: a shorter frame queue while the game has spare time.";
-    case 7: return "FG VERSION: AUTO (L3 neural canvas), L3 (sharp neural canvas) or 2.37 (lightweight fast tier).";
+    case 7: return "FG VERSION: AUTO (L3 neural canvas), L3 (sharp neural canvas) or 2.37 (lightweight x2 tier; x3/x4 use L3).";
     case 8: return "REFRESH RATE: 60, 100 or 120 Hz HDMI output. Applied in game only (15 s auto-revert if unsupported).";
     case 9: return "MULTIPLIER: X2 (60), X3 (90/100) or X4 (120 FPS). X3 requires 100/120 Hz; X4 requires 120 Hz.";
     default: return game ? "PIPELINE CONTROL: AUTO, or your CUSTOM 05 DEV profile (Triangle opens it)." : "THEME: dark or light app theme.";

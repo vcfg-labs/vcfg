@@ -85,7 +85,8 @@ typedef struct {
         hz_pending,      // menu edit differs from live HDMI rate (waiting for X APPLY)
         hz_err,          // display rejected the requested 100/120 Hz mode
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
-        cv_gv_state;     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
+        cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
+        c236_oom;        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
 } OptState;
 
 // g_inert_reason ("INERT: RES 1280x720", "60FPS NATIVE (FG OFF)") -> "res 1280x720", "60fps native (fg off)".
@@ -263,7 +264,10 @@ static inline OptStat opt_fg_ver(const OptState *s)
     int av = s->active_ver == 2 ? 2 : 1;
     if (s->fg_ver == 0) return opt_stat(OPT_ACTIVE, av == 1 ? "auto -> l3" : "auto -> 2.37");
     if (s->fg_ver == 1) return av == 1 ? opt_stat(OPT_ACTIVE, "l3 neural") : opt_stat(OPT_LIMITED, "governor -> 2.37");
-    return av == 2 ? opt_stat(OPT_ACTIVE, "2.37 fast") : opt_stat(OPT_LIMITED, "layout -> l3");
+    if (av == 2) return opt_stat(OPT_ACTIVE, "2.37 fast");
+    if (s->eff_mult >= 3) return opt_stat(OPT_LIMITED, "x3/x4 -> l3");
+    if (s->c236_oom) return opt_stat(OPT_LIMITED, "2.37 unavailable -> l3");
+    return opt_stat(OPT_LIMITED, "layout -> l3");
 }
 // HDMI refresh rate (60, 100 or 120 Hz): deferred to game active; unconfirmed 100/120 Hz holds a 15s revert timer.
 static inline OptStat opt_hz(const OptState *s)

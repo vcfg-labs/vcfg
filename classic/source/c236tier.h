@@ -191,7 +191,8 @@ _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the
 
 static int g_cv_c236;          /* 0 off, 1 on, memory at the canvas set-up, 2 on with its work, 3 on, the work given back
                                   with the canvas pool (the io thread takes it again) */
-static volatile int cv_c236_user_off; /* 1: FG version L3 selected live in main.c -> bypass 2.36 tier without freeing work */
+static volatile int cv_c236_user_off; /* 1: FG version L3 selected live in main.c -> bypass 2.36 tier */
+static volatile int g_cv_c236_oom;    /* 1: 2.36 tier FlexibleMemory alloc failed (menu status) */
 static uint8_t *cv_c236_work;  /* the tier's own 2.36 work memory */
 static uint32_t cv_c236_flex;  /* 1: cv_c236_work is FlexibleMemory of its own (given back), 0: the netpool block */
 static uint64_t cv_c236_pool;  /* main.c canvas_np_c236: the netpool block for the work (0: none) */
@@ -471,7 +472,10 @@ static void cv_c236_cv_init(void)
 static int cv_c236_alloc(const char *when)
 {
     int st = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
-    if (st == 0 || st == 2) return st == 2;
+    if (st == 0 || st == 2) {
+        if (st == 2) __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
+        return st == 2;
+    }
     if (!((g_cv_lite == 0 || g_cv_lite == 1) && !g_cv_720)) {
         __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
         lg("C236: tier off (%s): the canvas layout %s%s cannot run it (ring, pc-lite or canvas_720): no memory taken, "
@@ -487,6 +491,7 @@ static int cv_c236_alloc(const char *when)
         w = (uint8_t *)(uintptr_t)cv_c236_pool;   /* not touched on the CPU: the first tier frame clears it on the GPU */
     } else {
         if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0 || fa < CV_C236_WORK_BYTES + (16u << 20)) {
+            __atomic_store_n(&g_cv_c236_oom, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
             lg("C236: tier off (%s): FlexibleMemory free 0x%zx < 0x%x + 16 MB kept for the game\n", when, fa, CV_C236_WORK_BYTES);
             return 0;
@@ -495,6 +500,7 @@ static int cv_c236_alloc(const char *when)
         flex = 1u;
     }
     if (!w) {
+        __atomic_store_n(&g_cv_c236_oom, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
         lg("C236: tier off (%s): no FlexibleMemory for the 2.36 work (0x%x bytes)\n", when, CV_C236_WORK_BYTES);
         return 0;
@@ -534,6 +540,7 @@ static int cv_c236_alloc(const char *when)
     cv_c236_work = w;
     cv_c236_flex = flex;
     cv_c236_prev = 0u;
+    __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
     lg("C236: tier armed for %s (%s): work %p 0x%x bytes %s, P = the canvas history %010llx (%s), pool %s; frames "
        "without game vectors run the 2.36 passes on the governor's top tier; tr8 + warp8t (trp) in the work at +0x%x / +0x%x\n",
@@ -547,7 +554,7 @@ static int cv_c236_alloc(const char *when)
 
 /* canvas_forget_pool / canvas_close: the work goes back with the canvas pool (FlexibleMemory unmapped; the netpool block
    stays the pool's). The tier stays on: the io thread takes the work again once the canvas pool is back. */
-static void cv_c236_release(const char *why)
+static void cv_c236_release_ex(const char *why, int to_l3)
 {
     if (!cv_c236_work) return;
     if (cv_c236_flex) {
@@ -562,9 +569,14 @@ static void cv_c236_release(const char *why)
     cv_c236_flex = 0u;
     cv_c236_prev = 0u;
     cv_c236_keep = 0u;
-    int exp = 2;
-    __atomic_compare_exchange_n(&g_cv_c236, &exp, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (to_l3) {
+        __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
+    } else {
+        int exp = 2;
+        __atomic_compare_exchange_n(&g_cv_c236, &exp, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
 }
+static void cv_c236_release(const char *why) { cv_c236_release_ex(why, 0); }
 
 /* may this frame run the tier (the caller decided: no vectors / shadow / c2, the governor's top tier) */
 static int cv_c236_frame_ok(void)
@@ -598,19 +610,16 @@ static int cv_c236_moving(uint32_t slot)
 
 /* the 2.36 passes of build_dcb_flow8 into the canvas DCB (stamps ts[k + 1] after pass k, ts[CV_COUNT + 1] after the
    wait, as the canvas order loop). fresh: a tier entry, the field history is cleared first. NULL: WaitFlipDone refused
-   (status in *wait_status). Multi-mid (n_mids_out 1..3): pyr8..tr8 run once; phase8 + warp8 [+ rcas8] emit per mid. */
+   (status in *wait_status). x2 only (n_mids_out clamped to 1u): x3/x4 use L3 neural canvas so warp8 stays +-16 px safe. */
 static uint32_t *cv_c236_emit_multi(uint32_t *p, uint64_t ts, uint64_t B, uint64_t history, const uint64_t *mid_addrs,
                                     uint32_t n_mids_out, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t slot,
                                     uint32_t seq, int32_t handle, const uint32_t *mid_indices, int cold, int repeat,
                                     int fresh, uint32_t *par_out, int32_t *wait_status, const cv_c236_zc_t *zc)
 {
-    if (n_mids_out < 1u) n_mids_out = 1u;
-    if (n_mids_out > 3u) n_mids_out = 3u;
-    static const uint32_t k_t3[2] = { 21845u, 43691u };
-    static const uint32_t k_t4[3] = { 16384u, 32768u, 49152u };
+    (void)n_mids_out;
     uint64_t mid = mid_addrs[0];
     uint32_t mid_index = mid_indices[0];
-    uint32_t t0_q16 = repeat ? 0u : (n_mids_out == 2u ? k_t3[0] : (n_mids_out == 3u ? k_t4[0] : 0u));
+    uint32_t t0_q16 = 0u;
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint32_t *tb = (uint32_t *)(slotb + 0xB00u);   /* the slot's 2.36 table, as build_dcb_flow8 (unused by the canvas) */
     uint64_t tbl = (uint64_t)(uintptr_t)tb, gb = (uint64_t)(uintptr_t)g_gpu;
@@ -869,24 +878,6 @@ static uint32_t *cv_c236_emit_multi(uint32_t *p, uint64_t ts, uint64_t B, uint64
         p = canvas_stamp(p, ts + (CV_C236_ZST + 5u) * 8u, 1, 0);
     }
     if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
-    uint8_t *cpage = cv_ctl + slot * CV_SLOT_BYTES;
-    for (uint32_t m = 1u; m < n_mids_out; ++m) {
-        uint32_t tm_q16 = repeat ? 0u : (n_mids_out == 2u ? k_t3[m] : k_t4[m]);
-        uint32_t *tbm = (uint32_t *)(cpage + 0x6E00u + (m - 1u) * 0x300u);   /* pre-populated in WC/UC cv_ctl: no CPU-WB DMA_DATA hazard */
-        uint64_t tblm = (uint64_t)(uintptr_t)tbm;
-        memcpy(tbm, tb, 189u * 4u);
-        canvas_scene_texture(tbm + 16, mid_addrs[m], 1920u, 1080u, pitch, tile, dfmt);
-        tbm[29] = (mid_indices[m] & 0x7FFFu) | 0x8000u /*skip_st*/ | (tm_q16 << 16);
-        *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0Au;
-        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)tblm; *p++ = (uint32_t)(tblm >> 32);
-        SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1); PASS_BARRIER();
-        if (zc8on) C236_SET_ABS(wk + CV_C236_W8Z_AT, WARP8Z_RSRC1, WARP8Z_RSRC2);
-        else if (trp) C236_SET_ABS(wk + CV_C236_W8T_AT, WARP8T_RSRC1, WARP8T_RSRC2);
-        else SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2);
-        C236_DISPATCH(D.wx, D.wy); PASS_BARRIER();
-        if (zc8on) { C236_SET_ABS(wk + CV_C236_ZC8_AT, ZC8_RSRC1, ZC8_RSRC2); C236_DISPATCH(128u, 16u); PASS_BARRIER(); }
-        if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
-    }
     if (zc8on) cv_c236_zcp = 3u;
     C236_STAMP(13u);
 #undef C236_SET_ABS
