@@ -5907,7 +5907,9 @@ static int canvas_np_choose(size_t one)
         form = np_fit(pl, &in);
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
         // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
-        if (form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) && !np_scan_refused()) {
+        // pool_fallback: not at all. VideoOut takes DirectMemory only (0x80290013: refused in 33 tester logs, accepted in
+        // none); the try ended the launch as LOWMEM although the 720p rung below may fit
+        if (form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) && !g_np_fb && !np_scan_refused()) {
             form = np_fit_scan(pl, &in, va, size, one);
             if (form == NP_FIT_SCAN && vcfg_in_family(g_title_id, "CUSA02299")) {
                 // one-group titles re-register the game's own buffers together with ours (safe_one_group): a refusal
@@ -6537,7 +6539,10 @@ static void mem_plan_note(const char *where, const char *why, size_t need)
 static int mem_pool_step2(void)
 {
     if (!mem_planner_on()) return np_auto_step2_defer();   // release builds: exactly as before
-    if (!g_auto_canvas || g_np.on || g_auto_np_tried) return 0;
+    // pool_fallback: the kit's flag file arms the pool for every title, so g_np.on alone says nothing about a pool being
+    // there. Without BinLoader (2 of 5 beta21 starts) the armed service has failed by now: the in-process pool is next
+    int lost = g_np_fb && np_lost();
+    if (!g_auto_canvas || (g_np.on && !lost) || g_auto_np_tried) return 0;
     int nopool = np_strike_read();
     MpIn in;
     memset(&in, 0, sizeof(in));
@@ -6545,7 +6550,7 @@ static int mem_pool_step2(void)
     in.sf_on = mem_on(MEM_SYSFLEX) && !nopool;
     in.sf_pass = in.sf_on && sfp_ok_read();
     in.avail.sysflex = sfp_avail();
-    in.physhm = !nopool && np_pool_present();
+    in.physhm = !lost && !nopool && np_pool_present();
     MpOut o = mp_place(&in);
     if (o.where != MP_SYSFLEX) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
@@ -6555,6 +6560,7 @@ static int mem_pool_step2(void)
     g_sfp.src = 1;
     g_sfp.physhm_after = in.physhm;
     g_np_thread_fn = sfp_thread;   // g_mem_plan_str = "sysflex" only once sfp_open has the pool
+    if (lost) np_rearm();
     np_auto_defer_go();
     STAGE("safe mode frame %u: step 2 CANVAS LOWMEM -> sysflex pool (%s, fallback %s), deferring activation", g_flips,
           o.why, in.physhm ? "physhm" : "none");
@@ -6642,9 +6648,15 @@ static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cl
     return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title;
 }
 
+// pool_fallback: 1 = this start tries the canvas although classic-<title>.auto (and .nopool) lie on the disk (gbm_memo_retry)
+static int g_memo_retry = 0;
 static int classic_memo_read(char *out, size_t cap)
 {
     char p[96];
+    if (g_memo_retry) {
+        if (out && cap) out[0] = 0;
+        return 0;
+    }
     classic_memo_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0, 0);
     if (fd < 0) {
@@ -6665,10 +6677,14 @@ static void classic_memo_write(const char *why, uint32_t fmt)
 {
     char p[96], line[192];
     classic_memo_path(p, sizeof(p));
+    const char *pool = "";
+#ifdef VCFG_NETPOOL
+    if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
+#endif
     int n = snprintf(line, sizeof(line),
-                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB) fmt=0x%08x %ux%u neo=%d\n",
+                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s fmt=0x%08x %ux%u neo=%d\n",
                      why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_bw, g_bh, (int)g_is_neo);
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, pool, fmt, g_bw, g_bh, (int)g_is_neo);
     if (n <= 0) return;
     if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1u);
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
@@ -6676,6 +6692,47 @@ static void classic_memo_write(const char *why, uint32_t fmt)
         sceKernelWrite(fd, line, (size_t)n);
         sceKernelClose(fd);
     }
+}
+
+// The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
+static char g_memo_line[192];
+static int classic_memo_mark(char pool)
+{
+    char *at = strstr(g_memo_line, " pool="), p[96];
+    if (!at) return 0;
+    at[6] = pool;
+    classic_memo_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return 0;
+    long n = (long)strlen(g_memo_line), w = (long)sceKernelWrite(fd, g_memo_line, (size_t)n);
+    sceKernelClose(fd);
+    return w == n;
+}
+// plugin_load, before anything reads the memo (raw kernel IO only: stdio faults there)
+static void classic_memo_retry_check(void)
+{
+#ifdef VCFG_NETPOOL
+    if (!g_np_fb || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
+    if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_ok_read())) return;
+    if (!classic_memo_mark('1')) return;   // cannot be marked: classic, or every start would retry
+    g_memo_retry = g_np_retry = 1;
+    STAGE("pool_fallback: classic-%s.auto was written without a pool and sysflex.ok says PASS -> this start tries the canvas "
+          "once more (%s)", g_title_id, g_memo_line);
+#endif
+}
+// the canvas is set up (or its next start takes the display reserve): the memo of the earlier refusal is over
+static void classic_memo_retry_done(void)
+{
+    if (!g_memo_retry) return;
+    char p[96];
+    classic_memo_path(p, sizeof(p));
+    sceKernelUnlink(p);
+#ifdef VCFG_NETPOOL
+    np_strike_path(p, sizeof(p));
+    sceKernelUnlink(p);
+#endif
+    g_memo_retry = 0;
+    STAGE("pool_fallback: frame %u: the canvas is back -> classic-%s.auto deleted", g_flips, g_title_id);
 }
 
 // Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo (classic_memo_res_stale) is deleted; this start keeps
@@ -6693,6 +6750,10 @@ static void classic_memo_res_check(void)
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
 #define classic_memo_res_check() ((void)0)
+#define classic_memo_retry_check() ((void)0)
+#define classic_memo_retry_done() ((void)0)
+#define classic_memo_mark(c) ((void)0)
+#define g_memo_retry 0
 #endif
 
 static int (*g_late60_fallback)(uint32_t fmt) = 0;   // BETAFIX4 A: late60_fallback_write, set in plugin_load
@@ -6715,6 +6776,7 @@ static void ladder_memo_classic_step4(const char *why)
     if (ss_on_refuse(why ? why : "CANVAS LOWMEM")) {
         STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> scanout-%s.early instead of classic-%s.auto",
               g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id, g_title_id);
+        classic_memo_retry_done();
         canvas_lite_drop();
         safe_refuse(why ? why : "CANVAS LOWMEM");
         return;
@@ -6873,6 +6935,7 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (g_auto_canvas && g_canvas_mode && g_detected_60fps && !hfr_allows_60fps_fg()) {
+        if (g_memo_retry) classic_memo_mark('0');   // no memory was asked for: the retry is still open (late60 may use it)
         safe_refuse("60FPS NATIVE");
         return;
     }
@@ -6886,12 +6949,15 @@ static void safe_try_activate(uint32_t handle)
            "64K 0x%zx 2M 0x%zx\n", g_flips, g_pre_mem ? "held" : "given back to the game by a valve", g_pre_size,
            g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
-    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && !g_detected_60fps &&
+    // HFR60T: a native-60 start gets here only at 100 / 120 Hz (60FPS NATIVE above). The canvas is the same at any rate; its
+    // cost at 60 fps is the governor's business
+    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && (!g_detected_60fps || cv_gov_hfr60_on) &&
         (!g_is_neo || pro_cv_ok) && g_bw == 1920u && g_bh == 1080u &&
         g_t_dfmt == 9u && g_cv_scanout_fmt == CV_10BIT_FORMAT) {
         g_cv_10bit = 1;
         g_auto_10bit_used = 1;
-        STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~30 fps)", g_flips, g_cv_scanout_fmt);
+        STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~%d fps)", g_flips, g_cv_scanout_fmt,
+              g_detected_60fps ? 60 : 30);
     }
 #endif
     if (g_canvas_mode && ((g_is_neo && !pro_cv_ok) || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
@@ -7409,6 +7475,7 @@ static void safe_try_activate(uint32_t handle)
               g_ss_held ? "held, the scanout" : "not used", g_title_id);
     __atomic_store_n(&g_hz_apply_req, 1, __ATOMIC_RELEASE);
     g_inert_reason[0] = 0;
+    if (g_canvas_mode) classic_memo_retry_done();
     STAGE("safe mode activated at frame %u: nm=%d base=%d game flip rate was %d, SetFlipRate(0)=0x%08x", g_flips, nm, base,
           (int)g_game_flip_rate, (unsigned)rr);
     lg("safe mode: activated at frame %u (base=%d, extra=%d, SetFlipRate(0)=0x%08x)\n", g_flips, base, nm, (unsigned)rr);
@@ -8996,12 +9063,14 @@ static int fg_live_now(void)
 #ifdef VCFG_NETPOOL
 // betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (physhm_probe.h ph_d_autostart, g_ph_d_noconn):
 // one log line and one notice per session; the canvas decides without the pool as for any pool failure
-/* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it */
-static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0; }
+/* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it
+   (g_sfp.src: the in-process pool took over, it needs no loader) */
+static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }
 static void np_loader_notice(void)
 {
     static int told = 0;
     if (told || !np_loader_gone()) return;
+    if (g_np_fb && !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
     told = 1;
     lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
        "player told to turn the BinLoader on\n", PH_D_PORT);
@@ -12062,6 +12131,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         uint32_t tidx = tile_idx_now();
                         cv_gov_vb_us = vblank_period_us();
                         cv_gov_n_mids = nm_out;
+                        cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
                         if (nm_out > 1u)
@@ -12978,6 +13048,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t tidx = tile_idx_now();
                     cv_gov_vb_us = vblank_period_us();
                     cv_gov_n_mids = nm_out;
+                    cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                     uint32_t mid = mids_i[0];
                     if (nm_out > 1u)
@@ -15338,6 +15409,22 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
     mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+    // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
+    cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
+    if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
+#ifdef VCFG_NETPOOL
+    // pool_fallback (LOG_DIR/pool_fallback, no file or "0" = off): the in-process pool after an armed pool whose creator
+    // did not come, no scanout tried in a pool, one retry of a LOWMEM memo that was written without a pool
+    {
+        char t[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/pool_fallback", 0, 0), t, sizeof(t));
+        g_np_fb = beta_flag_eff(has ? t : NULL, beta_default("pool_fallback"), 1);
+#if VCFG_DEV_REMOTE
+        if (g_np_fb && has && t[0] == '2') g_np_fb = 2;   // dev build: "2" = the creator is not sent (a console with BinLoader off)
+#endif
+        if (g_np_fb) STAGE("pool_fallback: ON%s", g_np_fb == 2 ? " (test: the pool creator is not sent)" : "");
+    }
+#endif
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
 #endif
@@ -15550,6 +15637,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         g_fgp_want = fg_want;
+        if (fp == FGP_AUTO && m == 8 && !g_bench_enabled) classic_memo_retry_check();   // before anything reads the memo
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         forcefg_sync_boot(-1, g_auto_route);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
         g_fgp = fp;
