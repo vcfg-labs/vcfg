@@ -765,6 +765,18 @@ static uint32_t cv_gov_c236_dear;
 static uint32_t cv_own_enc_stale, cv_own_zev_stale, cv_own_pyr_seq, cv_own_pend_active, cv_own_pend_tier, cv_own_logged;
 #endif
 
+/* HFR60T (/data/bb_probe/hfr60_tier, read once by plugin_load; off without the file): the 60 -> 120 regime. A game frame is
+   16.7 ms there and the net alone takes 5.7: FULL pulled a native-60 title to 39.5 fps (CUSA01113), and the rule that reads
+   the class from the period then took it for a 30 fps game, late by nothing, and never measured. With the flag
+   - the class comes from the presenter (main.c: the regime, which knew the rate before FG began), not from a period that
+     our own work may have stretched;
+   - the regime starts on the cheapest generating tier; the normal probe climbs while the game stays on time;
+   - the tier found there is kept for the next entry (a game that drops to 30 fps in heavy scenes comes and goes), and a
+     30 fps phase starts on FULL as always: the verdicts of one frame budget say nothing about the other. */
+static volatile int cv_gov_hfr60_on;
+static volatile uint32_t cv_gov_own60;   /* main.c, before every build: 1 = the 60 -> 120 regime */
+static uint32_t cv_gov_own60_was, cv_gov_own60_tier = 4u, cv_gov_own60_backoff;   /* 4: not entered yet */
+
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
     uint32_t s[CV_GOV_WIN];
@@ -792,6 +804,7 @@ static void cv_gov_reset(void)
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u;
     cv_gov_busy_clear(); cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
+    cv_gov_own60_was = 0u;   /* HFR60T: entered again on the next build */
 }
 /* the mean excess of the period over the game's own period t_nat in the last nb blocks (us; negative: faster) and
    the variance of that mean (us^2: the spread of the periods over the frame count) */
@@ -935,6 +948,29 @@ static uint32_t cv_gov_fps10(int32_t ex, uint32_t t_nat)
     int64_t p = (int64_t)t_nat + ex;
     return p > 0 ? (uint32_t)(10000000ll / p) : 0u;
 }
+/* HFR60T: canvas_build_locked, before the tier of this frame is read */
+static void cv_gov_own60_step(uint64_t now)
+{
+    uint32_t own = __atomic_load_n(&cv_gov_hfr60_on, __ATOMIC_RELAXED) ? __atomic_load_n(&cv_gov_own60, __ATOMIC_RELAXED) : 0u;
+    if (own == cv_gov_own60_was || __atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) return;
+    if (!own) {
+        cv_gov_own60_tier = cv_gov_meas ? cv_gov_meas_tier : cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
+        cv_gov_own60_backoff = cv_gov_backoff;
+    }
+    uint32_t cheapest = g_cv_lite >= 3 ? CV_GOV_FULL : cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP;
+    cv_gov_reset();
+    cv_gov_own60_was = own;
+    if (own) {
+        cv_gov_is60 = 1u;
+        cv_gov_tier = cv_gov_own60_tier <= CV_GOV_OFF ? cv_gov_own60_tier : cheapest;
+        cv_gov_backoff = cv_gov_own60_backoff;
+        cv_gov_down_t = now;
+    }
+    __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+    lg("CANVAS: budget governor: %s: tier %u\n", !own ? "the 60 -> 120 regime ended" :
+       cv_gov_own60_tier <= CV_GOV_OFF ? "the 60 -> 120 regime again, the tier found before" :
+       "the 60 -> 120 regime starts on the cheapest tier", cv_gov_tier);
+}
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
 {
     if (__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) {
@@ -992,6 +1028,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (p25 < hi_thr) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= lo_thr) cv_gov_is60 = 0u;
     }
+    if (cv_gov_own60_was) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period */
     if (cv_gov_is60 != was60) {   /* the game's own rate changed: frames of the old rate do not count */
         /* a measurement, trial or probe across the change would compare periods of two different rates: it is
            cancelled, the tier it started from works again and the windows are collected anew (review) */
@@ -2924,6 +2961,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         cv_stop_why = 0;
     }
     canvas_harvest();
+    cv_gov_own60_step(sceKernelGetProcessTime());
 #if CV_C2
     if (__atomic_load_n(&cv_c2_loading, __ATOMIC_SEQ_CST)) return 0;
 #endif

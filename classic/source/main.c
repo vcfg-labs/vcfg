@@ -6949,12 +6949,15 @@ static void safe_try_activate(uint32_t handle)
            "64K 0x%zx 2M 0x%zx\n", g_flips, g_pre_mem ? "held" : "given back to the game by a valve", g_pre_size,
            g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
-    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && !g_detected_60fps &&
+    // HFR60T: a native-60 start gets here only at 100 / 120 Hz (60FPS NATIVE above). The canvas is the same at any rate; its
+    // cost at 60 fps is the governor's business
+    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && (!g_detected_60fps || cv_gov_hfr60_on) &&
         (!g_is_neo || pro_cv_ok) && g_bw == 1920u && g_bh == 1080u &&
         g_t_dfmt == 9u && g_cv_scanout_fmt == CV_10BIT_FORMAT) {
         g_cv_10bit = 1;
         g_auto_10bit_used = 1;
-        STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~30 fps)", g_flips, g_cv_scanout_fmt);
+        STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~%d fps)", g_flips, g_cv_scanout_fmt,
+              g_detected_60fps ? 60 : 30);
     }
 #endif
     if (g_canvas_mode && ((g_is_neo && !pro_cv_ok) || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
@@ -12128,6 +12131,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         uint32_t tidx = tile_idx_now();
                         cv_gov_vb_us = vblank_period_us();
                         cv_gov_n_mids = nm_out;
+                        cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
                         if (nm_out > 1u)
@@ -13044,6 +13048,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t tidx = tile_idx_now();
                     cv_gov_vb_us = vblank_period_us();
                     cv_gov_n_mids = nm_out;
+                    cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                     uint32_t mid = mids_i[0];
                     if (nm_out > 1u)
@@ -15404,6 +15409,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
     mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+    // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
+    cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
+    if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
 #ifdef VCFG_NETPOOL
     // pool_fallback (LOG_DIR/pool_fallback, no file or "0" = off): the in-process pool after an armed pool whose creator
     // did not come, no scanout tried in a pool, one retry of a LOWMEM memo that was written without a pool

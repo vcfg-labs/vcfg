@@ -722,6 +722,7 @@ static int g_cv_10bit, g_auto_10bit_used, g_detected_60fps, g_out_hz = 60, g_hz_
 static int g_inject_on, g_safe_active, g_adapt_early_crashes, g_fg_off, g_mem_tight, g_cv_lite, g_cv_np, g_auto_np_tried, g_shave_n, g_ss_held;
 static int g_late60_active, g_late60_done, g_late60_flag = 1, g_ladder_notified, g_ladder_inert_ik, g_ladder_native60, g_ladder_60to30_logged;
 static int g_prof_fg_none, g_ss_refused, g_pro_gate_said;
+static int cv_gov_hfr60_on;   /* hfr60_tier: off everywhere but at the end of case_09171() */
 static uint32_t g_t_dfmt, g_cv_scanout_fmt, g_flips = 120, g_ngame = 3, g_avail_reserve_n, g_cv_boot_reserve_n;
 static size_t g_pre_size; static void *g_pre_mem; static long g_pre_mem_phys;
 static struct { uint32_t format; } g_attr;
@@ -801,6 +802,14 @@ static void case_09171(void)
     fresh("CUSA09171", 0, 1);
     ini(FGP_AUTO, 1, 120, 4); boot(); frame120(0, t, sizeof(t));
     CHECK(g_canvas_mode && g_safe_active && g_cv_10bit && !get(MEMO));
+    /* hfr60_tier: the native-60 start at 120 Hz takes the same step; at 60 Hz nothing changes */
+    cv_gov_hfr60_on = 1;
+    fresh("CUSA09171", 0, 1);
+    ini(FGP_AUTO, 0, 120, 4); boot(); frame120(1, t, sizeof(t));
+    CHECK(g_canvas_mode && g_safe_active && g_cv_10bit && !get(MEMO) && strstr(boot_log, "(~60 fps)"));
+    ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
+    CHECK(g_canvas_mode && !g_safe_active && !get(MEMO) && !strcmp(g_inert_reason, "INERT: SAFE 60FPS NATIVE"));
+    cv_gov_hfr60_on = 0;
 }
 '''
 D_MAIN = r'''

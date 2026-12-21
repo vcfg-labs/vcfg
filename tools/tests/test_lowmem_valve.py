@@ -163,6 +163,7 @@ typedef struct {
 #define CV_NP_SCRATCH 16u
 #endif
 static volatile int g_hz_apply_req = 0;
+static volatile int cv_gov_hfr60_on = 0;   /* hfr60_tier (canvas_live.h): off */
 static volatile int g_out_hz = 60, g_hz_last_err = 0;
 static int32_t hfr_desired_flip_rate(void) { return 0; }
 
