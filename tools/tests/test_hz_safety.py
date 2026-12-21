@@ -35,6 +35,7 @@ fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
 fn_flush_conf = extract_func(MAIN_C, "static void hz_flush_confirm_save_io(")
 fn_conf_acc = extract_func(MAIN_C, "static void hz_confirm_accept(")
 fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
+hfr60_core = MAIN_C[MAIN_C.index("/* hfr60 regime core */"):MAIN_C.index("/* end hfr60 regime core */")]
 
 TMP_LOG_DIR = (OUT / "tmp_bb_probe").resolve()
 if TMP_LOG_DIR.exists():
@@ -137,7 +138,7 @@ static void lg(const char *fmt, ...) {
 }
 #define STAGE(...) do { g_stage_count++; } while (0)
 
-''' + fn_priv_enter + "\n" + fn_priv_leave + "\n" + fn_is_conf + "\n" + fn_conf_save + "\n" + fn_flush_conf + "\n" + fn_conf_acc + "\n" + fn_cfg_save + r'''
+''' + fn_priv_enter + "\n" + fn_priv_leave + "\n" + fn_is_conf + "\n" + fn_conf_save + "\n" + fn_flush_conf + "\n" + fn_conf_acc + "\n" + fn_cfg_save + "\n" + hfr60_core + r'''
 
 static int sim_launcher_recover(const VoHzLiveFile *file_in, int have_file,
                                 int32_t pre_grc, const VoModeHfr *pre_cur,
@@ -291,6 +292,56 @@ int main(void) {
         fclose(cf);
         ibuf[got] = 0;
         ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
+    }
+
+    /* 12. HFR 60->120 regime ratchet fix (P0-4) */
+    {
+        /* (a) Late-60 game: 30 fps menu -> 14 ms native capability under 120 Hz x4 pacing (33.4 ms paced, hold 19.4 ms) */
+        Hfr60State st;
+        memset(&st, 0, sizeof(st));
+        for (int i = 0; i < 60; i++)
+            hfr60_regime_step(&st, 120, 1, 0, 0, 4u, 33366u, 33366u, 1000u);
+        ASSERT(st.regime == 0 && st.probe_rem == 0u);
+        int probed = 0;
+        for (int i = 0; i < 20; i++) {
+            uint32_t dtu = st.probe_rem ? 16683u : 33366u;
+            uint32_t hold = st.probe_rem ? 2600u : 19366u;
+            hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
+            if (st.probe_rem) probed = 1;
+        }
+        ASSERT(probed == 1 && st.regime == 1);
+
+        /* (b) Heavy stretch drops out of 60 regime, then recovers back to 60 regime after cooldown */
+        for (int i = 0; i < 24; i++)
+            hfr60_regime_step(&st, 120, 1, 0, 0, 2u, 29000u, 29000u, 0u);
+        ASSERT(st.regime == 0 && st.cooldown > 0u);
+        for (int i = 0; i < 160; i++) {
+            uint32_t dtu = st.probe_rem ? 16683u : 33366u;
+            uint32_t hold = st.probe_rem ? 2600u : 19366u;
+            hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
+        }
+        ASSERT(st.regime == 1);
+
+        /* (c) True self-capped 30 fps game: hold_u small -> 0 probes, never enters regime */
+        memset(&st, 0, sizeof(st));
+        int any_probe = 0;
+        for (int i = 0; i < 300; i++) {
+            hfr60_regime_step(&st, 120, 1, 0, 0, 4u, 33366u, 33366u, 1000u);
+            if (st.probe_rem) any_probe = 1;
+        }
+        ASSERT(any_probe == 0 && st.regime == 0);
+
+        /* (d) GPU-bound 30 fps game appearing fast-unpaced before probe: aborts probe in 4 slow frames and backs off */
+        memset(&st, 0, sizeof(st));
+        int probe_starts = 0, prev_p = 0;
+        for (int i = 0; i < 100; i++) {
+            uint32_t dtu = st.probe_rem ? 30000u : 33366u;
+            uint32_t hold = st.probe_rem ? 0u : 14000u;
+            hfr60_regime_step(&st, 120, 1, 0, 0, st.probe_rem ? 2u : 4u, dtu, dtu, hold);
+            if (st.probe_rem && !prev_p) probe_starts++;
+            prev_p = st.probe_rem != 0;
+        }
+        ASSERT(probe_starts == 1 && st.regime == 0 && st.probe_rem == 0 && st.backoff >= 1u && st.cooldown > 80u);
     }
 
     printf("test_hz_safety: PASS\n");

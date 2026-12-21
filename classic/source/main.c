@@ -143,6 +143,7 @@ static volatile int g_hz_in_priv = 0, g_hz_confirm_save_req = 0;
 static volatile uint32_t g_edid_crc = 0, g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile uint32_t g_last_pace_us = 0u, g_unpaced_frame_us = 33366u;
 static volatile int g_hfr_60_regime = 0;
+static volatile uint32_t g_hfr_60_probe = 0u;
 static volatile int32_t g_hw_flip_rate_applied = -1;
 static volatile uint64_t g_hz_confirm_until = 0;
 static void hz_crash_revert(void);
@@ -7940,8 +7941,9 @@ static uint32_t fg_eff_mult_now(void)
         return 2u;
     }
     uint32_t em = 2u;
-    if (ohz >= 100 && __atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED)) {
-        em = 2u;   // 60 -> 120 or 50 -> 100: never throttle a native-60 game down with x3/x4
+    if (ohz >= 100 && (__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) ||
+                       __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED) > 0u)) {
+        em = 2u;   // 60 -> 120 or 50 -> 100 (or probe): never throttle a native-60 game down with x3/x4
     } else if (ohz >= 120) {
         if (fm >= 4 && g_canvas_mode && g_nmid >= 3) em = 4u;
         else if (fm >= 3 && g_nmid >= 2) em = 3u;
@@ -7958,7 +7960,9 @@ static int32_t hfr_desired_flip_rate(void)
     if (!g_cfg.framegen || g_fg_off || g_ov_only) {
         return (g_game_flip_rate >= 0 && g_game_flip_rate <= 2) ? g_game_flip_rate : 0;
     }
-    if (ohz >= 120 && fg_eff_mult_now() <= 2u && g_cfg.fps_lock != 60 && !__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED))
+    if (ohz >= 120 && fg_eff_mult_now() <= 2u && g_cfg.fps_lock != 60 &&
+        !__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) &&
+        __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED) == 0u)
         return 1;   // 30 -> 60 inside 120 Hz: 2 vblanks per flip (16.68 ms)
     return 0;
 }
@@ -10150,6 +10154,101 @@ static uint32_t b30_feed(uint64_t own_us)
     return b30_feed_us(o, g_b30x.ema_us);
 }
 
+/* hfr60 regime core */
+typedef struct {
+    int regime;
+    uint32_t probe_rem;
+    uint32_t in_cnt;
+    uint32_t out_cnt;
+    uint32_t fast_unp;
+    uint32_t probe_slow;
+    uint32_t cooldown;
+    uint32_t backoff;
+} Hfr60State;
+
+static inline void hfr60_regime_step(Hfr60State *st, int ohz, int fg_active, int lock30_manual,
+                                     int game_flip_rate, uint32_t pair_slots, uint32_t dtu,
+                                     uint32_t m3, uint32_t hold_u)
+{
+    if (lock30_manual || game_flip_rate >= 1 || ohz < 100) {
+        st->regime = 0;
+        st->probe_rem = 0u;
+        st->in_cnt = st->out_cnt = st->fast_unp = st->probe_slow = 0u;
+        st->cooldown = 0u;
+        st->backoff = 0u;
+        return;
+    }
+    if (m3 < 21500u) {
+        st->out_cnt = 0u;
+        st->fast_unp = 0u;
+        st->probe_slow = 0u;
+        if (st->probe_rem > 0u) st->probe_rem--;
+        if (++st->in_cnt >= 8u) {
+            st->regime = 1;
+            st->probe_rem = 0u;
+            st->cooldown = 0u;
+            st->backoff = 0u;
+        }
+        return;
+    }
+    if (st->regime) {
+        st->in_cnt = 0u;
+        if (m3 > 26500u && pair_slots <= 2u) {
+            if (++st->out_cnt >= 16u) {
+                st->regime = 0;
+                st->out_cnt = 0u;
+                st->cooldown = 120u;
+                st->fast_unp = 0u;
+                st->probe_slow = 0u;
+            }
+        } else {
+            st->out_cnt = 0u;
+        }
+        return;
+    }
+    st->in_cnt = 0u;
+    st->out_cnt = 0u;
+    if (!fg_active) {
+        st->probe_rem = 0u;
+        st->fast_unp = 0u;
+        st->probe_slow = 0u;
+        return;
+    }
+    if (st->probe_rem > 0u) {
+        st->probe_rem--;
+        if (dtu > 23500u) {
+            if (++st->probe_slow >= 4u) {
+                st->probe_rem = 0u;
+                st->probe_slow = 0u;
+                uint32_t cd = 180u << (st->backoff < 4u ? st->backoff : 4u);
+                if (cd > 1200u) cd = 1200u;
+                st->cooldown = cd;
+                if (st->backoff < 4u) st->backoff++;
+            }
+        } else {
+            st->probe_slow = 0u;
+        }
+        return;
+    }
+    if (st->cooldown > 0u) {
+        st->cooldown--;
+        st->fast_unp = 0u;
+        return;
+    }
+    uint32_t unp = (dtu > hold_u) ? (dtu - hold_u) : 0u;
+    if (hold_u >= 5000u && unp < 20500u) {
+        if (++st->fast_unp >= 8u) {
+            st->probe_rem = 12u;
+            st->probe_slow = 0u;
+            st->fast_unp = 0u;
+            st->in_cnt = 0u;
+        }
+    } else {
+        st->fast_unp = 0u;
+    }
+}
+/* end hfr60 regime core */
+
 static uint32_t med3_u32(uint32_t a, uint32_t b, uint32_t c)
 {
     if (a > b) { uint32_t t = a; a = b; b = t; }
@@ -10254,19 +10353,18 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         uint32_t unp_ema = (__atomic_load_n(&g_unpaced_frame_us, __ATOMIC_RELAXED) * 3u + unp) >> 2;
         __atomic_store_n(&g_unpaced_frame_us, unp_ema, __ATOMIC_RELEASE);
         {
-            static uint32_t s_hfr60_in, s_hfr60_out;
-            if ((g_cfg.fps_lock == 30 && !g_auto_route) || g_game_flip_rate >= 1) {
-                __atomic_store_n(&g_hfr_60_regime, 0, __ATOMIC_RELEASE);
-                s_hfr60_in = s_hfr60_out = 0u;
-            } else if (m3 < 21500u) {
-                s_hfr60_out = 0u;
-                if (++s_hfr60_in >= 8u) __atomic_store_n(&g_hfr_60_regime, 1, __ATOMIC_RELEASE);
-            } else if (m3 > 26500u && __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED) <= 2u) {
-                s_hfr60_in = 0u;
-                if (++s_hfr60_out >= 16u) __atomic_store_n(&g_hfr_60_regime, 0, __ATOMIC_RELEASE);
-            } else {
-                s_hfr60_in = s_hfr60_out = 0u;
-            }
+            static Hfr60State s_hfr60;
+            int prev_reg = s_hfr60.regime;
+            s_hfr60.regime = __atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+            s_hfr60.probe_rem = __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED);
+            hfr60_regime_step(&s_hfr60, ohz_t, !g_fg_off && g_cfg.framegen,
+                              (g_cfg.fps_lock == 30 && !g_auto_route),
+                              g_game_flip_rate, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED),
+                              dtu, m3, hold_u);
+            __atomic_store_n(&g_hfr_60_regime, s_hfr60.regime, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hfr_60_probe, s_hfr60.probe_rem, __ATOMIC_RELEASE);
+            if (!prev_reg && s_hfr60.regime && ohz_t >= 100 && strncmp(g_inert_reason, "60FPS NATIVE", 12) == 0)
+                g_inert_reason[0] = 0;
         }
         if (ohz_t >= 100 && !g_fg_off && g_cfg.framegen) hz_sync_flip_rate_hw();
         __atomic_store_n(&g_osd_frame_ms_x10, (g_ema_frame_us + 50u) / 100u, __ATOMIC_RELEASE);
