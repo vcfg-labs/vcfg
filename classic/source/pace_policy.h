@@ -3,7 +3,6 @@
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
-#include "slot_plan.h"
 
 // ---- refresh period ----
 // Measured refresh period in Q24.8 us from a window of dvb vblanks spanning dt_us; 0 when the window is unusable.
@@ -214,6 +213,16 @@ static inline uint32_t b30_slots(Below30 *s, uint32_t own_ema_us, uint32_t perio
 static inline uint32_t b30_pace_nvb(uint32_t m_out)
 {
     return (B30_PACE_FOLLOWS_SLOTS && m_out == 3u) ? 3u : 2u;
+}
+// Phase of generated frame k (from 0) of a pair, Q16, from the refreshes it will be shown on: the first one comes on
+// screen p refreshes after the previous real frame, the next ones every `step` refreshes, the new real frame `step`
+// after the last of the n. One rule for every generator (canvas x3 / x4, the 2.36 tier, the classic warp); each one
+// adds only the limits its own shader has. 30 fps x3 at 120 Hz: p 2 -> 1/2, 3/4 (a table indexed by the multiplier
+// said 1/3, 2/3 there, right only at 40 fps).
+static inline uint32_t slot_phase_q16(uint32_t p, uint32_t k, uint32_t n, uint32_t step)
+{
+    uint32_t vb_p_to_c = p + n * step;
+    return vb_p_to_c ? (((p + k * step) << 16) + (vb_p_to_c >> 1)) / vb_p_to_c : 32768u;
 }
 // Display phases of the generated frames, Q16, from the PLL's slot prediction: the previous real stays vb_p_to_m
 // refreshes before the first generated frame, which is followed by vb_m_to_c refreshes until the real (1 for a 2-slot

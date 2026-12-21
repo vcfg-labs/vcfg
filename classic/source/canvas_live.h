@@ -2,7 +2,6 @@
 #pragma once
 #include "canvas_plan.h"
 #include "canvas_weights.h"
-#include "slot_plan.h"
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 #ifndef SHOT_FRAME_INFO_DEFINED
 #define SHOT_FRAME_INFO_DEFINED
@@ -3990,8 +3989,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         uint32_t *fc = t + CV_FT_CTRL / 4u;
         /* the phases of an even pair; canvas_set_phases replaces them right before the submit, when the refreshes this
            pair will be shown on are known */
-        fc[0] = slot_phase_q16(1u, 0u, n_mids_out, 1u) | ft_fl;
-        fc[1] = slot_phase_q16(1u, n_mids_out - 1u, n_mids_out, 1u) | ft_fl;
+        fc[0] = (65536u + (n_mids_out + 1u) / 2u) / (n_mids_out + 1u) | ft_fl;
+        fc[1] = (65536u * n_mids_out + (n_mids_out + 1u) / 2u) / (n_mids_out + 1u) | ft_fl;
         fc[2] = 0u;
         fc[3] = 0u;
         canvas_scene_texture(t + CV_FT_MID0 / 4u, mid_addrs[0], g_cv_720 ? 1280u : 1920u, g_cv_720 ? 720u : 1080u,
