@@ -8368,7 +8368,7 @@ static void hz_revert(void)
             ((VoCfgModeFn)f_cfg)(g_handle, 0, &anym, NULL, (uint32_t)sizeof(anym), 0);
     }
     int cur_hz = (vo > 0 && g_handle >= 0) ? hz_query_active(vo) : -1;
-    for (int wp = 0; rr == 0 && cur_hz > 60 && wp < 5; wp++) {
+    for (int wp = 0; rr == 0 && (cur_hz > 60 || cur_hz < 0) && wp < 5; wp++) {
         sceKernelUsleep(10000);
         cur_hz = hz_query_active(vo);
     }
@@ -8378,6 +8378,10 @@ static void hz_revert(void)
         hz_sync_timing_for_out(cur_hz);
         hz_sync_flip_rate_hw();
         if (cur_hz <= 60) hz_live_marker_clear();
+    } else if (rr == 0) {
+        hz_sync_timing_for_out(60);
+        hz_sync_flip_rate_hw();
+        lg("hz revert: ChangeOutputMode3 rc=0 with unreadable status -> synced timing to 60 Hz, keeping hz_live\n");
     }
 }
 
