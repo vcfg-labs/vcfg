@@ -7882,12 +7882,7 @@ static uint32_t fg_eff_mult_now(void)
     int fm = g_cfg.fg_mult;
     if (fm < 2) fm = 2;
     if (fm > 4) fm = 4;
-    if (!g_cfg.framegen || g_fg_off || ohz < 100 || g_nmid < 2) {
-        __atomic_store_n(&g_eff_mult, 2u, __ATOMIC_RELAXED);
-        return 2u;
-    }
-    int can_multi_cls = g_canvas_mode || !(g_pcopy_avail && g_cfg.present_copy != 2);
-    if (!can_multi_cls) {
+    if (!g_cfg.framegen || g_fg_off || !g_canvas_mode || ohz < 100 || g_nmid < 2) {
         __atomic_store_n(&g_eff_mult, 2u, __ATOMIC_RELAXED);
         return 2u;
     }
@@ -12201,20 +12196,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             t2_q16 = __atomic_load_n(&g_pll_t2_q16, __ATOMIC_ACQUIRE);
                         }
                     }
-                    int hfr_x3_cls = 0;
-                    if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids) {
-                        if (!force_repeat && !g_fg_off && fg_eff_mult_now() >= 3u && !pcopy && g_nmid >= 2 && mi1 != mi2) {
-                            t1_q16 = 21845u;
-                            t2_q16 = 43691u;
-                            two_mids = 1;
-                            mid2_flip_idx = mi2;
-                            third_flip = 1;
-                            hfr_x3_cls = 1;
-                            __atomic_store_n(&g_pair_slots, hfr_pair_nvb(3u), __ATOMIC_RELEASE);
-                        } else {
-                            __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
-                        }
-                    }
+                    if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)
+                        __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
 
                     // 3-slot pair of the below-30 regime (FG Quality): the present-copy block below drops the 2nd generated
                     // frame whenever a copy is possible; it comes back when the copy did not run (pcopy cleared: one copy
@@ -12247,7 +12230,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         if (!pcopy) { two_mids = 1; third_flip = 1; mid2_flip_idx = b30_mid2; }
                         else { t2_q16 = 43690u; __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE); }   // the copy runs
                     }
-                    if (third_flip && !tb_fast && !hfr_x3_cls) b30_win_three++;
+                    if (third_flip && !tb_fast) b30_win_three++;
                     if (mid_lru_on)   // a 2nd generated frame outside the ring (late DirectMemory buffer) leaves the order alone
                         mid_lru_flipped(&g_mid_lru, mi1 - (uint32_t)g_mbase, third_flip && mid2_flip_idx == mi2 && mi2 >= (uint32_t)g_mbase &&
                                         mi2 < (uint32_t)g_mbase + (uint32_t)g_nmid, mi2 - (uint32_t)g_mbase);
@@ -13046,18 +13029,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                         t1_q16 = pll_predict_t_interp_q16(handle, sceKernelGetProcessTime(), dt_enter_us, hold_mid_us);
                     }
                 }
-                if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids) {
-                    if (!force_repeat && !g_fg_off && fg_eff_mult_now() >= 3u && !pcopy && g_nmid >= 2 && mi1 != mi2) {
-                        t1_q16 = 21845u;
-                        t2_q16 = 43691u;
-                        two_mids = 1;
-                        mid2_flip_idx = mi2;
-                        third_flip = 1;
-                        __atomic_store_n(&g_pair_slots, hfr_pair_nvb(3u), __ATOMIC_RELEASE);
-                    } else {
-                        __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
-                    }
-                }
+                if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)
+                    __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
 
                 on_flip_2buf_track(u_idx);
                 int vo_two_buf_now = (g_cfg.two_buffer || g_runtime_2buf || g_ngame == 2 || g_cfg.present_copy == 1);

@@ -297,6 +297,7 @@ static inline OptStat opt_mult(const OptState *s)
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
     if (ohz < 100) return opt_stat(OPT_LIMITED, "60 hz -> x2 max");
+    if (!s->canvas_mode) return opt_stat(OPT_LIMITED, "classic -> x2 max");
     if (s->detected_60fps && em <= 2) return opt_stat(OPT_LIMITED, ohz >= 120 ? "60 fps -> x2 (120)" : "60 fps -> x2 (100)");
     if (ohz == 100 && m == 4) return opt_stat(OPT_LIMITED, "100 hz -> x3 max");
     if (s->nmid < m - 1) return opt_stat(OPT_LIMITED, s->nmid < 2 ? "1 mid buf: save, restart" : "2 mid bufs -> x3");

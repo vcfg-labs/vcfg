@@ -148,7 +148,7 @@ See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md), [docs/ROADMAP.md](docs/ROADMAP
 ## Configuration keys & HFR/L3 files (`config-<TITLE>.ini`, `/data/bb_probe/`)
 
 - `target_hz` (`60` / `100` / `120`): HDMI output refresh rate target (applied in game only; `100`/`120` Hz require confirmation within 15 s or revert automatically to `60` Hz).
-- `fg_mult` (`2` / `3` / `4`): frame generation multiplier (`x2`, `x3`, `x4`). `x3` requires `100`/`120` Hz; `x4` requires `120` Hz. On `2.37` tier, `x3`/`x4` fall back to L3 neural canvas.
+- `fg_mult` (`2` / `3` / `4`): frame generation multiplier (`x2`, `x3`, `x4`). `x3` requires `100`/`120` Hz; `x4` requires `120` Hz. `x3`/`x4` run on L3 neural canvas (classic engine caps at `x2`; on `2.37` tier, `x3`/`x4` fall back to L3 canvas).
 - `fg_ver` (`0` = Auto, `1` = L3, `2` = 2.37): frame generation version selector. `Auto` runs L3 neural canvas for no-vector frames unless overridden by `/data/bb_probe/c236tier`.
 - `cv_gv` (`0` / `1`): enable or disable game motion vector search/use in canvas mode.
 - `/data/bb_probe/hz_confirmed.ini`: atomically written per-display/mode confirmation record preventing repeated 15 s confirmation prompts on verified `100`/`120` Hz modes.
