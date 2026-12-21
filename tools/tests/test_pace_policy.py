@@ -330,16 +330,47 @@ _fn = extract_function(MAIN_C, "static int32_t flip_inner_ex(")
 WANT_FG = _fn[_fn.index("int want_fg = ") + len("int want_fg = "):]
 WANT_FG = WANT_FG[:WANT_FG.index(";")]
 
+# The native-60 gates the block and the want_fg expression call, all from main.c: the late start core (between its own
+# markers) and the 100/120 Hz exceptions. late60_can_start / the late canvas fire branch run only with g_inject_on == 0
+# (test_late60.py drives them); this sequence has FG set up, so the stub below must never be reached.
+NATIVE60_CODE = "\n".join([
+    MAIN_C[MAIN_C.index("/* late60 core (host-tested"):MAIN_C.index("/* end late60 core */")],
+    extract_function(MAIN_C, "static inline int hfr_allows_60fps_fg(void)"),
+    extract_function(MAIN_C, "static inline int native60_blocks_fg(void)"),
+])
+LATE60_MIN = re.search(r"^#define LATE60_MIN_30_WINS\s+(\d+)", MAIN_C, re.M).group(1)
+
 REENABLE_HARNESS = r"""
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include "pace_policy.h"
 #define INJECT_AFTER_FLIPS 120
-static struct { int framegen, fps_lock; } g_cfg;
-static int g_detected_60fps, g_known_game = 1, g_menu_open, g_fg_off, g_inject_on = 8, g_ab_x_flag;
+#define LOG_DIR "."
+#define LATE60_MIN_30_WINS __LATE60_MIN__
+#define LATE60_WAIT_LOG_US 5000000ull
+#define LATE60_NOW_US() 0ull
+static struct { int framegen, fps_lock, target_hz; } g_cfg;
+static int g_detected_60fps, g_known_game = 1, g_menu_open, g_fg_off, g_inject_on = 8, g_ab_x_flag, g_canvas_mode;
 static uint32_t g_last_disk_hash, g_bw = 1920, g_bh = 1080, handle = 0;
-static char g_inert_reason[32];
+static char g_inert_reason[32], g_title_id[16] = "CUSA00001";
+static volatile int g_out_hz = 60, g_hz_last_err, g_fg60_hold;     /* the 60 Hz output: no 60 -> 120 exception */
+static int g_auto_route, g_cls_auto, g_fg60_left, g_ov_only, g_is_neo, g_fmt_supported = 1;
+static int g_late60_30_wins, g_ladder_native60, g_ladder_60to30_logged, g_late60_flag, g_game_flip_rate;
+static volatile int g_late60_active, g_late60_done, g_late60_req, g_mem_hibernating;
+static int g_late60_wait_logged;
+static uint32_t g_late60_wait_checks, g_t_dfmt = 10u, g_cv_scanout_fmt = 0x80000000u;
+static uint64_t g_late60_wait_t_us;
+static volatile uint64_t g_late60_last_alloc_us;
+static volatile uint32_t g_late60_alloc_cnt;
+static struct { uint32_t format; } g_attr;
+static struct { uint32_t rate_changes; } g_vs;
+static int late60_can_start(void) { return 0; }
+static int late60_alloc_quiet_now(void) { return 1; }
+static int fg_forced(void) { return 0; }                          /* force_fg = 0 */
+static void forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n) { (void)bit; (void)what; (void)rfps; (void)n; }
+#define STAGE(...) ((void)0)
+__NATIVE60_CODE__
 static void gv_start(int on) { (void)on; }
 static int mbufs_ready(uint32_t h) { (void)h; return 1; }
 static int fg_res_supported(uint32_t w, uint32_t h) { (void)w; (void)h; return 1; }
@@ -375,7 +406,8 @@ class TestFpsLock60(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        src = REENABLE_HARNESS.replace("__BLOCK__", RATE_BLOCK).replace("__WANT_FG__", WANT_FG)
+        src = (REENABLE_HARNESS.replace("__BLOCK__", RATE_BLOCK).replace("__WANT_FG__", WANT_FG)
+               .replace("__NATIVE60_CODE__", NATIVE60_CODE).replace("__LATE60_MIN__", LATE60_MIN))
         cls.r = rows(compile_and_run(src))
 
     def test_fps_lock_60_is_kept_after_the_drop(self) -> None:

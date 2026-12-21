@@ -3973,8 +3973,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #endif
 #ifdef CV_FLOW_T_PASS
-    static const uint32_t k_ft3[2] = { 21845u, 43691u };
-    static const uint32_t k_ft4_q[2] = { 16384u, 49152u };
     uint32_t ft_mode = 0u, sf_kind = 0u, ft_is_gv = 0u;
     uint32_t fp_i = CV_FLOW_T_PASS, gp_i = CV_GATHER_T_PASS;
     uint32_t fp_y = CV_HY_COUNT, gp_y = CV_HY_COUNT, gp_v = CV_720_COUNT;
@@ -4027,8 +4025,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #ifdef CV_FT_CTRL
         uint32_t ft_fl = (ft_mode << 16) | (sf_kind << 18) | (ft_is_gv ? (1u << 20) : 0u);
         uint32_t *fc = t + CV_FT_CTRL / 4u;
-        fc[0] = ((n_mids_out == 2u) ? k_ft3[0] : k_ft4_q[0]) | ft_fl;
-        fc[1] = ((n_mids_out == 2u) ? k_ft3[1] : k_ft4_q[1]) | ft_fl;
+        /* the phases of an even pair; canvas_set_phases replaces them right before the submit, when the refreshes this
+           pair will be shown on are known */
+        fc[0] = (65536u + (n_mids_out + 1u) / 2u) / (n_mids_out + 1u) | ft_fl;
+        fc[1] = (65536u * n_mids_out + (n_mids_out + 1u) / 2u) / (n_mids_out + 1u) | ft_fl;
         fc[2] = 0u;
         fc[3] = 0u;
         canvas_scene_texture(t + CV_FT_MID0 / 4u, mid_addrs[0], g_cv_720 ? 1280u : 1920u, g_cv_720 ? 720u : 1080u,
@@ -4260,6 +4260,32 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     *out = start;
     return (uint32_t)(p - start);
+}
+
+/* The phases (Q16, in display order) of the pair just built in this slot, before its submit: main.c pll_canvas_pair knows
+   which refreshes it will be shown on. x3 / x4: the first and the last generated frame through ft_ctrl (flow_t +
+   gather_t); the middle one of x4 and the only one of x2 come from writers whose field is built for t = 1/2 and have no
+   phase input. The 2.36 tier (x2): phase8's override (its own limits 1/4..3/4), not on a repeat (its t is 0). */
+static void canvas_set_phases(uint32_t slot, const uint32_t *t_q16, uint32_t n_mids)
+{
+#if CV_C236
+    if (cv_pend_c236) {
+        uint32_t *tb = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00u);
+        if (cv_pend_c236 == 1u) tb[29] = (tb[29] & 0xFFFFu) | (t_q16[0] << 16);
+        CV_SFENCE();
+        return;
+    }
+#endif
+#ifdef CV_FT_CTRL
+    if (n_mids >= 2u) {
+        uint32_t *fc = (uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES + CV_FT_CTRL);
+        fc[0] = (fc[0] & ~0xFFFFu) | (t_q16[0] & 0xFFFFu);
+        fc[1] = (fc[1] & ~0xFFFFu) | (t_q16[n_mids - 1u] & 0xFFFFu);
+        CV_SFENCE();
+    }
+#else
+    (void)slot; (void)t_q16; (void)n_mids;
+#endif
 }
 
 static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,

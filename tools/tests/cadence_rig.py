@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""A virtual console for the pacing code: the real functions of classic/source on a simulated clock.
+
+What is real (extracted from the source text and compiled as is): the multiplier, flip-rate and pair-length decisions,
+the vblank PLL, both pacers, the 60 -> 120 regime, tick()'s frame-time block, and, for both submit paths
+(SubmitAndFlip and VideoOutSubmitFlip), the canvas branch that picks the generated-frame buffers and everything from
+the pre-submit pacer to the last flip; from canvas_live.h the code that writes the phases into the canvas table.
+
+What is simulated: VideoOut (a FIFO of flips, at most one latched per vblank, the hardware flip rate), the GPU (one
+ring: the game's work, the wait for the generated buffers, our passes), the monitor thread (a 500 us poll) and a game
+(CPU work, GPU work, its own limiter, 2 or 3 buffers, two frames in flight).
+
+Used by test_cadence_table.py (the pinned default cadence) and test_slot_plan.py. `build(root)` takes another source
+tree, so the same rig runs the code of an older commit.
+"""
+import dataclasses
+import math
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+VB_US = {60: 1e6 / 59.94, 100: 10000.0, 120: 1e6 / 119.88}
+
+
+def _read(p: pathlib.Path) -> str:
+    return p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def func(src: str, sig: str) -> str:
+    i = src.index(sig)
+    b = src.index("{", src.index(")", i))
+    depth, j = 1, b + 1
+    while depth:
+        depth += (src[j] == "{") - (src[j] == "}")
+        j += 1
+    return src[i:j]
+
+
+def block(src: str, marker: str, start: int = 0) -> str:
+    """The braces block that follows marker, marker included."""
+    i = src.index(marker, start)
+    j = src.index("{", i) + 1
+    depth = 1
+    while depth:
+        depth += (src[j] == "{") - (src[j] == "}")
+        j += 1
+    return src[i:j]
+
+
+def between(src: str, a: str, b: str, start: int = 0) -> str:
+    i = src.index(a, start)
+    return src[i:src.index(b, i)]
+
+
+HARNESS = r"""
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pace_policy.h"
+#include "pace_resync.h"
+@INCLUDES@
+
+typedef void *OrbisPthread;
+typedef struct { uint64_t count, processTime; } VoVblankStatus;
+typedef struct { uint64_t count, processTime; int32_t currentBuffer, flipPendingNum, gcQueueNum; int64_t flipArg; } VoFlipStatus;
+#define lg(...) ((void)0)
+#define lgd(...) ((void)0)
+
+/* ---- the virtual clock, in ns ---- */
+static int64_t T, vb_ns_num, vb_phase;       /* vblank n is at vb_phase + n * vb_ns_num / 1000 */
+static int64_t vb_at(int64_t n) { return vb_phase + n * vb_ns_num / 1000; }
+static int64_t vb_n;                         /* the last vblank that happened */
+static int hw_rate;                          /* sceVideoOutSetFlipRate */
+
+/* ---- VideoOut ---- */
+typedef struct { int buf, frame, kind, ready; uint32_t t_q16; } Flip;   /* kind: 1.. = generated frame, 0 = the real one */
+#define QMAX 64
+static Flip q[QMAX];
+static int qn, qpeak;
+static int on_screen = -1;
+static int64_t last_flip_vb = -100, flip_count, flip_time;
+
+/* ---- GPU: one ring ---- */
+typedef struct { int frame, game_buf, nm, mids[3], stage; int64_t game_ns, canvas_ns, left; } Job;
+#define JMAX 64
+static Job jq[JMAX];
+static int jr, jw;
+static int64_t gpu_done_frame = -1;
+static int64_t done_t[1 << 16];
+static uint64_t stall_ns;                    /* our WaitFlipDone held the ring */
+
+static int buf_busy(int b, int frame)         /* WaitFlipDone in frame's DCB: only flips queued before it count */
+{
+    if (b == on_screen) return 1;
+    for (int i = 0; i < qn; i++) if (q[i].buf == b && q[i].frame < frame) return 1;
+    return 0;
+}
+static void gpu_step(int64_t dt)
+{
+    while (dt > 0 && jr != jw) {
+        Job *j = &jq[jr % JMAX];
+        if (j->stage == 0) { if (buf_busy(j->game_buf, j->frame)) return; j->stage = 1; j->left = j->game_ns; }
+        if (j->stage == 1) {
+            int64_t u = j->left < dt ? j->left : dt;
+            j->left -= u; dt -= u;
+            if (j->left > 0) return;
+            j->stage = 2;
+        }
+        if (j->stage == 2) {
+            for (int i = 0; i < j->nm; i++) if (buf_busy(j->mids[i], j->frame)) { stall_ns += (uint64_t)dt; return; }
+            j->stage = 3; j->left = j->canvas_ns;
+        }
+        if (j->stage == 3) {
+            int64_t u = j->left < dt ? j->left : dt;
+            j->left -= u; dt -= u;
+            if (j->left > 0) return;
+            for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
+            gpu_done_frame = j->frame;
+            done_t[j->frame & 0xFFFF] = T;
+            jr++;
+        }
+    }
+}
+
+/* ---- state of main.c the extracted code reads ---- */
+static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset; } g_cfg;
+static uint64_t g_freq = 1000000000ull;
+static volatile int g_out_hz = 60;
+static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
+static volatile uint32_t g_eff_mult = 2u, g_last_sub_mult = 1u;
+static volatile int g_hfr_60_regime;
+static volatile uint32_t g_hfr_60_probe;
+static int32_t g_game_flip_rate = 0;
+static volatile uint32_t g_vb_win_q8;
+static volatile uint32_t g_last_hz_x10 = 599u;
+static volatile uint64_t g_vblank_t_us, g_vblank_cnt, g_pll_phi_us, g_pll_vb_cnt, g_pll_last_real_vb_us;
+static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u, g_pll_t_interp_q16 = 32768u, g_pll_t2_q16 = 43690u;
+static volatile uint32_t g_pair_slots = 2u, g_pll_t_permille = 500u, g_pll_lock;
+static volatile uint32_t g_last_pace_us, g_unpaced_frame_us = 33366u, g_osd_frame_ms_x10;
+static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
+static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
+static uint64_t g_pair_next, g_pace_next, g_dbl_frames;
+static int64_t g_pace_off;
+static uint32_t g_pace_gap_run, g_pace_timeouts, g_pace_resync, g_pace_fix, g_flips, g_vo_submit_flips;
+static volatile uint64_t g_reals_shown, g_mids_shown, g_rel_t;
+static volatile uint32_t g_cur_pending_flips;
+static volatile int g_last_real_buf = -1;
+static int g_mon_on = 1, g_opt_early, g_pacefix, g_handle = 1, g_pcopy_on, g_pcopy_k, g_rec_shift_applied, g_fast_pace;
+static const char *g_rec_shift_reason;
+static size_t g_s14_tail_extra;
+static char g_inert_reason[32];
+static int g_inject_on = 8, g_is_neo, g_detected_60fps, pace_timer_cfg;
+static uint64_t g_buf[16];
+static uint32_t g_pitch = 1920u, g_bw = 1920u, g_bh = 1080u;
+static uint32_t g_st_fg_hits; static int g_st_fg_path;
+static uint8_t g_slot_three[4];
+static void *g_log; static uint32_t g_ft[FT_N][3], g_ft_w, g_ft_slot[16];
+static uint32_t *g_mon;
+static uint64_t g_last_submit_enter_t, g_vo_last_submit_enter_t, g_injects;
+static volatile uint32_t *g_done; static uint32_t g_last_seq;
+static uint32_t g_lt_n[4];
+#define VCFG_2BUF_TEST 0
+#define INJECT_AFTER_FLIPS 0u
+#define SLOT0 0u
+#define SLOT_SZ 0x1000u
+#define SLOT_TB2_OFF 0x800u
+#define DCB8_SZ 0x1000u
+#define LT_DCB2_DW 0x200u
+static uint32_t gpu_mem[0x8000 / 4];
+static uint8_t *g_gpu = (uint8_t *)gpu_mem;
+#define CC_MON_POLL_US 500u
+#define PLL_LEAD_US  @PLL_LEAD@
+#define PLL_LATCH_US @PLL_LATCH@
+
+/* ---- the game that runs now ---- */
+static int cur_frame, cur_nm, first_flip, cur_mid_buf[3];
+static int64_t cur_game_ns, cost_ns[4];
+static int nbuf_game = 3;
+
+static uint64_t sceKernelGetProcessTime(void) { return (uint64_t)(T / 1000); }
+static uint64_t sceKernelGetProcessTimeCounter(void) { return (uint64_t)T; }
+
+/* ---- what reached the screen ---- */
+typedef struct { int frame, kind; int64_t vb; uint32_t t_q16; } Shown;
+static Shown shown[1 << 17];
+static int nshown;
+
+static int is_mid(int b) { return b >= g_mbase; }
+static uint64_t mon_count; static int mon_last = -1;
+static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us);
+static void rig_canvas_done(uint64_t done_us);
+static void mon_poll(void)
+{
+    static int64_t seen = -1;
+    if (gpu_done_frame > seen) { seen = gpu_done_frame; rig_canvas_done((uint64_t)(T / 1000)); }
+    if (vb_n < 0) return;
+    uint64_t vt = (uint64_t)(vb_at(vb_n) / 1000);
+    g_vblank_t_us = vt; g_vblank_cnt = (uint64_t)vb_n;
+    vblank_pll_update((uint64_t)vb_n, vt);
+    g_cur_pending_flips = (uint32_t)qn;
+    if ((uint64_t)flip_count != mon_count) {
+        if (is_mid(on_screen)) { if (mon_last < 0 || !is_mid(mon_last) || on_screen != mon_last) g_mids_shown++; }
+        else { if (mon_last >= 0 && is_mid(mon_last)) g_reals_shown++; g_last_real_buf = on_screen; }
+        mon_count = (uint64_t)flip_count; mon_last = on_screen;
+    }
+}
+#define STEP_NS 10000
+#define POLL_NS 500000
+static int64_t next_poll = 130000;
+static void advance_to(int64_t t)
+{
+    while (T < t) {
+        int64_t n = T + STEP_NS, v = vb_at(vb_n + 1);
+        if (n > t) n = t;
+        if (v > T && n > v) n = v;
+        if (n > next_poll && next_poll > T) n = next_poll;
+        int64_t dt = n - T;
+        T = n;
+        gpu_step(dt);
+        if (T >= v) {
+            vb_n++;
+            if (qn && q[0].ready && vb_n - last_flip_vb >= hw_rate + 1) {
+                on_screen = q[0].buf; last_flip_vb = vb_n; flip_count++; flip_time = T;
+                if (nshown < (1 << 17)) { shown[nshown].frame = q[0].frame; shown[nshown].kind = q[0].kind;
+                                          shown[nshown].vb = vb_n; shown[nshown].t_q16 = q[0].t_q16; nshown++; }
+                memmove(q, q + 1, sizeof(q[0]) * (size_t)(--qn));
+            }
+        }
+        if (T >= next_poll) { mon_poll(); next_poll += POLL_NS; }
+    }
+}
+static void sceKernelUsleep(uint32_t us) { advance_to(T + (int64_t)us * 1000 + 20000); }
+static void cc_wait_until(uint64_t target) { advance_to((int64_t)target); }
+static int32_t sceVideoOutGetVblankStatus(int32_t h, VoVblankStatus *s)
+{
+    (void)h; s->count = (uint64_t)vb_n; s->processTime = (uint64_t)(vb_at(vb_n) / 1000); return 0;
+}
+static int32_t read_flip_status(int32_t h, VoFlipStatus *s)
+{
+    (void)h; memset(s, 0, sizeof(*s));
+    s->count = (uint64_t)flip_count; s->processTime = (uint64_t)(flip_time / 1000);
+    s->currentBuffer = on_screen; s->flipPendingNum = qn;
+    return 0;
+}
+static uint32_t cc_pending_flips(void) { return g_cur_pending_flips; }
+static int pace_timer_on(void) { return pace_timer_cfg; }
+static void pace_hz(uint32_t hz);
+static void pace_30(void) { pace_hz(30); }
+static int g_slotplan_cfg;
+#define CV_GOV_FULL 0u
+static uint32_t cv_gov_tier;
+static MidLru g_mid_lru;
+
+/* ---- the rest of the hook: nothing here decides about time ---- */
+typedef struct { int busy; } Scr;
+static Scr s_flip_scr[4];
+static int fg_submit_try_enter(int a, int b) { (void)a; (void)b; return 1; }
+static void fg_submit_leave(void) {}
+static void pyr_cache_invalidate(void) {}
+static void lat_fifo_push(uint32_t b, int64_t a, uint64_t t, uint64_t s, uint64_t p) { (void)b; (void)a; (void)t; (void)s; (void)p; }
+static void rec_shift_note_event(const char *w) { (void)w; }
+static void canvas_submit_error(int32_t rc) { (void)rc; }
+static void late60_note_good_fg_frame(void) {}
+static void camvec_note_good_fg_frame(void) {}
+static void pro_cv_note_good_fg_frame(void) {}
+static int tb_title(void) { return 0; }
+static int64_t tb_tag_real_arg(int64_t a) { return a; }
+static void on_flip_2buf_track(uint32_t i) { (void)i; }
+static uint32_t tile_idx_now(void) { return 0u; }
+static void cvmap_note(uint32_t r, uint32_t i, uint32_t m, uint32_t t, uint32_t s, uint32_t n) { (void)r; (void)i; (void)m; (void)t; (void)s; (void)n; }
+static int fgs_canvas_why_now(void) { return 0; }
+static void fgs_note(int w) { (void)w; }
+static int cv_osd_pipeline_ok(void) { return 0; }
+static uint32_t build_dcb_canvas_osd(uint32_t **m, uint64_t b, uint32_t w, uint32_t h, uint32_t p, uint32_t t, uint32_t s, uint32_t sl, uint32_t sq, const uint32_t *tail)
+{ (void)m; (void)b; (void)w; (void)h; (void)p; (void)t; (void)s; (void)sl; (void)sq; (void)tail; return 0u; }
+static uint32_t cv_osd_splice_canvas_dcb(uint32_t *m, uint32_t n, uint64_t b, uint64_t mid, uint32_t p, uint32_t t, uint32_t s, uint32_t f)
+{ (void)m; (void)b; (void)mid; (void)p; (void)t; (void)s; (void)f; return n; }
+static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *m, uint32_t n, uint64_t b, const uint64_t *mid, uint32_t nm, uint32_t p, uint32_t t, uint32_t s, uint32_t f)
+{ (void)m; (void)b; (void)mid; (void)nm; (void)p; (void)t; (void)s; (void)f; return n; }
+static void gv_frame_end(void) {}
+static void gv_note_flip_dt(uint64_t t) { (void)t; }
+static int g_vt_hooked; static uint32_t g_vt_n;
+#define VT_N 1u
+static void vt_dump(void) {}
+static int vout_gpu_flip_title(void) { return 0; }
+static void vout_prepare_flip_tail(uint32_t *t) { (void)t; }
+static int32_t vout_submit_and_flip(uint32_t *m, uint32_t n, int32_t h, uint32_t i, uint32_t mode, int64_t a)
+{ (void)m; (void)n; (void)h; (void)i; (void)mode; (void)a; return -1; }
+static const uint32_t k_nop64_pkt[64] = { 0xC03E1000u };
+static uint32_t dummy_dcb[4096];
+
+/* ---- the canvas table of a slot: which phase each generated frame is made for ---- */
+#define CV_FT_CTRL @FT_CTRL@
+#define CV_FT_MID0 @FT_MID0@
+#define CV_FT_MID1 @FT_MID1@
+#define CV_SLOT_BYTES 0x8000u
+#define CV_SFENCE() ((void)0)
+static uint8_t cv_ctl_mem[4 * CV_SLOT_BYTES];
+static uint8_t *cv_ctl = cv_ctl_mem;
+static int g_cv_720;
+static uint64_t bound[4][CV_SLOT_BYTES / 4];   /* the address a T# of the slot's table points at */
+static uint32_t slot_nm[4];
+static int last_canvas = -1, cur_cold;
+static uint32_t busy_skips;
+static void bind_texture(uint32_t *t, uint64_t a)
+{
+    uint32_t off = (uint32_t)((uint8_t *)t - cv_ctl), s = off / CV_SLOT_BYTES;
+    bound[s][(off % CV_SLOT_BYTES) / 4u] = a;
+}
+#define canvas_scene_texture(t, a, ...) bind_texture((t), (a))
+#define CV_C236 1
+static uint32_t cv_pend_c236, use_c236;      /* 1: the 2.36 tier made this frame (x2 only) */
+@PHASE_FUNCS@
+static void canvas_phases_code(uint32_t *t, const uint64_t *mid_addrs, uint32_t n_mids_out, uint32_t slot)
+{
+    uint64_t mid = mid_addrs[0];
+    const uint32_t ft_mode = 0u, sf_kind = 0u, ft_is_gv = 0u, pitch = 1920u, tile = 0u, dfmt = 10u;
+    (void)mid; (void)ft_mode; (void)sf_kind; (void)ft_is_gv; (void)pitch; (void)tile; (void)dfmt; (void)slot;
+    @NATIVE_MID@
+    if (n_mids_out >= 2u) {
+        @PHASE_CODE@
+    }
+}
+/* the phase of a generated frame as the GPU will read it: 1/2 from the writer that has no phase input, else ft_ctrl */
+static uint32_t mid_phase(uint32_t slot, int buf)
+{
+    uint32_t *t = (uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES);
+    if (!g_canvas_mode || cv_pend_c236) {    /* phase8: the override, 0 = its own 1/2 */
+        uint32_t o = ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] >> 16;
+        return o ? o : 32768u;
+    }
+    uint64_t a = g_buf[buf];
+    if (slot_nm[slot] >= 2u) {
+        if (bound[slot][CV_FT_MID0 / 4u] == a) return t[CV_FT_CTRL / 4u] & 0xFFFFu;
+        if (bound[slot][CV_FT_MID1 / 4u] == a) return t[CV_FT_CTRL / 4u + 1u] & 0xFFFFu;
+    }
+    if (bound[slot][16] == a) return 32768u;
+    printf("ERR no writer for buffer %d\n", buf);
+    exit(3);
+}
+static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
+                                   uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
+                                   uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
+{
+    (void)out; (void)B; (void)pitch; (void)tile; (void)seq; (void)dt_us; (void)route; (void)handle; (void)tail;
+    /* canvas_build_locked: the frame before is still on the GPU -> a native frame; the frame after a gap is cold (the
+       generated frames are copies of the new real one) */
+    if (last_canvas >= 0 && gpu_done_frame < last_canvas) { busy_skips++; return 0u; }
+    cur_cold = last_canvas != cur_frame - 1;
+    last_canvas = cur_frame;
+    slot_nm[slot] = n_mids_out;
+    cv_pend_c236 = use_c236 && n_mids_out == 1u;
+    ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] = mid_indices[0];
+    canvas_phases_code((uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES), mid_addrs, n_mids_out, slot);
+    cur_nm = (int)n_mids_out;
+    for (uint32_t i = 0; i < n_mids_out; i++) cur_mid_buf[i] = (int)mid_indices[i];
+    return 100u;
+}
+static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t pitch, uint32_t tile, uint32_t slot,
+                             uint32_t seq, uint32_t dt_us, uint32_t route, int32_t handle, uint32_t mid_index,
+                             const uint32_t *tail)
+{
+    return canvas_build_multi(out, B, &mid, 1u, pitch, tile, slot, seq, dt_us, route, handle, &mid_index, tail);
+}
+static uint32_t cur_slot;
+static void push_job(int game_buf)   /* cur_nm 0: a native frame */
+{
+    Job *j = &jq[jw++ % JMAX];
+    memset(j, 0, sizeof(*j));
+    j->frame = cur_frame; j->game_buf = game_buf; j->nm = cur_nm;
+    for (int i = 0; i < cur_nm; i++) j->mids[i] = cur_mid_buf[i];
+    j->game_ns = cur_game_ns; j->canvas_ns = cost_ns[cur_nm];
+}
+static int cur_kind;
+static uint32_t over_n;
+static void push_flip(int buf, int ready)
+{
+    if (qn >= QMAX) { printf("ERR queue\n"); exit(4); }
+    Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
+    f.kind = is_mid(buf) ? ++cur_kind : 0;
+    f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
+    q[qn++] = f;
+    if (qn > qpeak) qpeak = qn;
+    if (qn > @FIFO@) over_n++;
+}
+static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d, uint32_t *s, void **cc, uint32_t *cs, uint32_t h, uint32_t index, uint32_t m, int64_t a)
+{
+    (void)wl; (void)w; (void)c; (void)d; (void)s; (void)cc; (void)cs; (void)h; (void)m; (void)a;
+    if (first_flip) { push_job(cur_frame % nbuf_game); first_flip = 0; }
+    push_flip((int)index, gpu_done_frame >= cur_frame);
+    return 0;
+}
+static int32_t vout_submit_dcb(uint32_t *m, uint32_t n) { (void)m; (void)n; push_job(cur_frame % nbuf_game); return 0; }
+static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64_t a)
+{ (void)h; (void)mode; (void)a; push_flip((int)index, 1); return 0; }
+static int canvas_wait_screen(uint32_t slot, uint32_t seq)
+{
+    (void)slot; (void)seq;
+    int64_t end = T + 16683000;
+    while (gpu_done_frame < cur_frame && T < end) sceKernelUsleep(50);
+    return gpu_done_frame >= cur_frame;
+}
+
+/* ---- main.c ---- */
+static int32_t hfr_desired_flip_rate(void);
+@MAIN_FUNCS@
+static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); }
+static void rig_canvas_done(uint64_t done_us) { (void)done_us; @CANVAS_DONE@ }
+@MAIN_EXTRA@
+
+static uint64_t tick_last;
+static void tick_block(uint32_t n)
+{
+    double dt = (double)(T - (int64_t)tick_last) / 1e6;
+    tick_last = (uint64_t)T;
+    @TICK@
+}
+
+static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
+{
+    uint64_t t_hook_in = sceKernelGetProcessTime();
+    uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
+    static uint32_t prev = 0, prev2 = 0;
+    const int has_wl = 0, can_fg8 = 1, want_fg = 1, hib_skip = 0, dcb8 = 1; const uint32_t workload = 0, count = 1, handle = 1, flipMode = 1;
+    const int64_t flipArg = 0; const uint32_t tail_dw = 64; const uint32_t *tail64 = k_nop64_pkt, *tail = k_nop64_pkt;
+    void **dcb = NULL, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = NULL, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
+    uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
+    uint32_t slot = g_flips & 3u, n = 0, flip_idx = index, show_idx = index, mid2_flip_idx = 0, mid3_flip_idx = 0, ncount = 1;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fss = -1;
+    uint32_t hold_mid_us = 0; uint64_t shq_wait = 0, ft_own_us = 0;
+    (void)ncount; (void)ft_own_us; (void)n;
+    cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
+    @GNM_CANVAS@
+    }
+    if (!g_canvas_mode) {
+        uint32_t mi1 = (uint32_t)g_mbase + g_flips % (uint32_t)g_nmid;
+        const int two_mids = 0;
+        __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE);
+        ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] = pll_predict_t_interp_q16((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, hold_mid_us) << 16;
+        @GNM_CLASSIC_SLOTS@
+        flip_idx = mi1; second_flip = 1; cur_nm = 1; cur_mid_buf[0] = (int)mi1;
+    }
+    int pace_p2 = (int)prev2, pace_p1 = (int)prev;
+    prev2 = prev; prev = index;
+    @GNM_NATIVE@
+    static int last_show = -1;
+    int pace_pre = (g_cfg.pace_order == 1) ? 1 : (g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();
+    @GNM_TAIL@
+                }
+}
+
+static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
+{
+    uint64_t t_hook_in = sceKernelGetProcessTime();
+    uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
+    static uint32_t prev = 0, prev2 = 0;
+    const int can_fg8 = 1, want_fg = 1, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
+    const int64_t arg = 0;
+    uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
+    uint32_t *mine = dummy_dcb;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0;
+    uint32_t hold_mid_us = 0;
+    cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
+    @VO_CANVAS@
+    }
+    int pace_p2 = (int)prev2, pace_p1 = (int)prev;
+    prev2 = prev; prev = u_idx;
+    if (n == 0 && g_canvas_mode) {   /* the end of the hook: the game's own flip */
+        g_vo_last_submit_enter_t = sceKernelGetProcessTime();
+        push_job((int)u_idx);
+        vo_submit_flip_raw(handle, index, mode, arg);
+        return;
+    }
+    static int vo_last_show = -1;
+    int pace_pre = (g_cfg.pace_order == 1) ? 1 : (g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();
+    @VO_TAIL@
+}
+
+/* ---- the game ---- */
+static double arg_d(int argc, char **argv, const char *k, double d)
+{
+    size_t n = strlen(k);
+    for (int i = 1; i < argc; i++) if (!strncmp(argv[i], k, n) && argv[i][n] == '=') return atof(argv[i] + n + 1);
+    return d;
+}
+#define A(k, d) arg_d(argc, argv, k, d)
+int main(int argc, char **argv)
+{
+    int hz = (int)A("hz", 60), vout = (int)A("vout", 0), frames = (int)A("frames", 600);
+    double vb_us = A("vb_us", 16683.333);
+    vb_ns_num = (int64_t)(vb_us * 1e6 + 0.5);
+    vb_phase = (int64_t)(A("phase_us", 3000) * 1000);
+    vb_n = -1;
+    g_out_hz = hz; g_last_hz_x10 = hz == 120 ? 1199u : hz == 100 ? 1000u : 599u;
+    g_pll_period_q8 = hz == 120 ? ((8341u << 8) | 171u) : hz == 100 ? (10000u << 8) : ((16683u << 8) | 85u);
+    g_vb_win_q8 = (uint32_t)(vb_us * 256.0 + 0.5);
+    g_cfg.framegen = 1; g_cfg.fps_lock = (int)A("fps_lock", 30); g_cfg.fg_mult = (int)A("mult", 2); g_cfg.target_hz = hz;
+    g_auto_route = (int)A("auto", 1); g_nmid = (int)A("nmid", 1); g_canvas_mode = (int)A("canvas", 1);
+    g_game_flip_rate = (int)A("game_rate", 0); pace_timer_cfg = (int)A("timer", 0); g_cfg.pace_order = (int)A("pace_order", 0);
+    nbuf_game = g_ngame = (int)A("nbuf", 3);
+    int inflight = (int)A("inflight", 2);
+    int64_t lim = (int64_t)(A("limit_us", 0) * 1000);
+    cost_ns[1] = (int64_t)(A("c1", 5200) * 1000); cost_ns[2] = (int64_t)(A("c2", 4000) * 1000); cost_ns[3] = (int64_t)(A("c3", 8300) * 1000);
+    for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
+    @SETUP@
+    use_c236 = (uint32_t)A("c236", 0);
+    cv_gov_tier = (uint32_t)A("tier", 0);
+    if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
+    hz_sync_flip_rate_hw();
+    static double cpu_us[1 << 16], gpu_us[1 << 16];
+    if (frames > (1 << 16)) frames = 1 << 16;
+    for (int i = 0; i < frames; i++) if (scanf("%lf %lf", &cpu_us[i], &gpu_us[i]) != 2) { printf("ERR trace\n"); return 2; }
+    static int64_t content[1 << 16], handed[1 << 16];
+    static uint32_t plan_log[1 << 16][3];
+    int64_t grid = 0, last_hook = 0;
+    T = 1000000;
+    for (int k = 0; k < frames; k++) {
+        if (lim) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
+        for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < k - inflight; advance_to(T + STEP_NS))   /* frames in flight */
+            if (T - t0 > 1000000000) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
+        content[k] = T;
+        advance_to(T + (int64_t)(cpu_us[k] * 1000));
+        if (g_rel_t) {   /* flip_inner_ex: the game's own time release -> hand-over */
+            uint64_t us = sceKernelGetProcessTime() - g_rel_t;
+            g_rel_t = 0;
+            g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us;
+        }
+        handed[k] = T;
+        cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
+        if (vout) g_vo_submit_flips++; else g_flips++;
+        tick_block((uint32_t)k + 1u);
+        uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
+        last_hook = T;
+        if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
+        plan_log[k][0] = g_eff_mult; plan_log[k][1] = g_pair_slots; plan_log[k][2] = (uint32_t)hw_rate;
+    }
+    advance_to(T + 200000000);
+    for (int i = 0; i < nshown; i++)
+        printf("S %d %d %lld %u\n", shown[i].frame, shown[i].kind, (long long)shown[i].vb, shown[i].t_q16);
+    for (int k = 0; k < frames; k++)
+        printf("G %d %lld %lld %lld %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
+               plan_log[k][0], plan_log[k][1], plan_log[k][2]);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u\n", (unsigned long long)(stall_ns / 1000), qpeak, over_n, g_hfr_60_regime, busy_skips);
+    return 0;
+}
+"""
+
+
+def _defs(src: str, name: str) -> str:
+    return re.search(rf"^#define {name}\s+(\S+)", src, re.M).group(1)
+
+
+def source(root: pathlib.Path = ROOT) -> str:
+    """The harness with the pacing code of the tree at root."""
+    s = root / "classic" / "source"
+    m, cl, plan = _read(s / "main.c"), _read(s / "canvas_live.h"), _read(s / "canvas_plan.h")
+    fi = m.index("static int32_t flip_inner_ex(int has_wl")
+    fi = m.index("{\n    RS_HOOK_SCOPE(1);", fi)
+    vo = m.index("int32_t sceVideoOutSubmitFlip_hook(")
+    names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
+             "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
+             "static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)\n{",
+             "static uint32_t vblank_period_us(void)\n{", "static uint32_t vblank_to_next_edge_us(",
+             "static uint32_t pll_predict_t_interp_q16(", "static void pll_commit_frame_vblank(",
+             "static uint32_t pll_adaptive_hold_us(", "static int pace_pcopy(void)\n{", "static void pace_hz(uint32_t hz)\n{",
+             "static void pace_vblank_ex(", "static void pace_pair_ex(", "static uint32_t med3_u32("]
+    new = ["static uint64_t pll_first_mid_vb_us(", "static uint32_t pll_vb_p_to_m("]   # not in the trees before PRES-1
+    names[names.index("static uint32_t pll_predict_t_interp_q16("):0] = [x for x in new if x in m]
+    fns = [func(m, x) for x in names]
+    canvas_pair = "static void pll_canvas_pair(" in m
+    if canvas_pair:
+        fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_pair("))
+        fns.append(func(m, "static void pll_canvas_pair("))
+        planner = "static uint32_t slotplan_pair(" in m
+    if canvas_pair and planner:
+        fns.insert(fns.index(func(m, "static uint32_t fg_eff_mult_now(void)\n{")),
+                   between(m, "// ---- slot planner (slot_plan.h) ----", "static uint32_t fg_eff_mult_now(void)\n{"))
+        fns += [func(m, x) for x in ("static uint32_t slotplan_pair(", "static uint32_t slotplan_mid(",
+                                     "static void slotplan_built(", "static void slotplan_pace(")]
+    fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
+    fns.insert(0, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
+    gnm_canvas = between(m, "                if (g_canvas_mode) {\n                    if (can_fg8 && want_fg) {",
+                         "                } else if (can_fg8 && want_fg) {", fi)
+    vo_canvas = between(m, "            if (g_canvas_mode) {\n                if (can_fg8 && want_fg) {",
+                        "            } else if (can_fg8 && want_fg) {", vo)
+    gnm_tail = between(m, "                uint64_t t_p0 = sceKernelGetProcessTime(), t_p1 = t_p0;",
+                       "                    if (a_n >= 60) {", fi).replace("return rc_hib;", "return;")
+    vo_tail = between(m, "                uint64_t vo_t_p0 = sceKernelGetProcessTime(), vo_t_p1 = vo_t_p0;",
+                      "                if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();\n                return vr1;", vo)
+    vo_tail = vo_tail.replace("return vr_hib;", "return;")
+    tick = block(m, "    if (n > 2 && dt > 5.0 && dt < 200.0) {")
+    classic_slots = between(m, "if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)", "\n\n", fi)
+    tables = "".join(re.findall(r"^    static const uint32_t k_ft\w+\[2\] = .*?;\n", cl, re.M))
+    phase = between(cl, "        uint32_t ft_fl = (ft_mode << 16)", "#endif", cl.index("#ifdef CV_FT_CTRL\n        uint32_t ft_fl"))
+    native = between(cl, "canvas_scene_texture(t + 16, n_mids_out == 3u", ";") + ";"
+    rep = {
+        "@INCLUDES@": f'#include "slot_plan.h"\n#define FG_MULT_AUTO {_defs(m, "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
+        "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),
+        "@FT_CTRL@": _defs(plan, "CV_FT_CTRL"), "@FT_MID0@": _defs(plan, "CV_FT_MID0"), "@FT_MID1@": _defs(plan, "CV_FT_MID1"),
+        "@PHASE_FUNCS@": func(cl, "static void canvas_set_phases(") if canvas_pair else "",
+        "@CANVAS_DONE@": "pll_canvas_done(done_us);" if canvas_pair else "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
+        "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick,
+        "@SETUP@": 'g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "",
+        "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
+        "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
+        "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
+    }
+    out = HARNESS
+    for k, v in rep.items():
+        out = out.replace(k, v)
+    return out
+
+
+def build(root: pathlib.Path = ROOT, keep: pathlib.Path | None = None) -> pathlib.Path:
+    cc = shutil.which("clang") or shutil.which("cc")
+    if cc is None:
+        raise RuntimeError("no host C compiler (clang / cc)")
+    td = keep or pathlib.Path(tempfile.mkdtemp(prefix="cadence_"))
+    td.mkdir(parents=True, exist_ok=True)
+    c, exe = td / "rig.c", td / "rig.exe"
+    c.write_text(source(root), encoding="utf-8")
+    subprocess.run([cc, "-O1", "-Wall", "-Wno-unused-variable", "-Wno-unused-function", "-Wno-unused-but-set-variable",
+                    "-Wno-unused-const-variable", "-D_CRT_SECURE_NO_WARNINGS", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global",
+                    "-I" + str(root / "classic" / "source"), str(c), "-o", str(exe), *([] if os.name == "nt" else ["-lm"])],
+                   check=True)
+    return exe
+
+
+@dataclasses.dataclass
+class Run:
+    shown: list       # (frame, kind, vblank, t)
+    game: list        # per frame (content us, hand-over us, GPU done us, multiplier, pair length, flip rate)
+    end: dict
+    vb_us: float
+
+
+def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
+    """trace: per game frame (CPU us, GPU us)."""
+    vb = VB_US[hz]
+    args = [f"{k}={v}" for k, v in dict(hz=hz, vb_us=vb, frames=len(trace), **kw).items()]
+    out = subprocess.run([str(exe), *args], input="\n".join(f"{c:.3f} {g:.3f}" for c, g in trace), text=True,
+                         capture_output=True, check=True, timeout=120).stdout
+    sh, ga, end = [], [], {}
+    for line in out.splitlines():
+        f = line.split()
+        if f[0] == "S":
+            sh.append((int(f[1]), int(f[2]), int(f[3]), int(f[4]) / 65536.0))
+        elif f[0] == "G":
+            ga.append((int(f[2]) / 1e3, int(f[3]) / 1e3, int(f[4]) / 1e3, int(f[5]), int(f[6]), int(f[7])))
+        elif f[0] == "E":
+            end = {f[i]: int(f[i + 1]) for i in range(1, len(f), 2)}
+        else:
+            raise RuntimeError(line)
+    return Run(sh, ga, end, vb)
+
+
+def pairs(r: Run, first: int, last: int) -> list:
+    """Per real frame k: (refreshes since the real before, [(slot, t) of each generated frame])."""
+    real, mids = {}, {}
+    for fr, kind, vb, t in r.shown:
+        if kind == 0:
+            real[fr] = vb
+        else:
+            mids.setdefault(fr, []).append((vb, t))
+    out = []
+    for k in range(first, last):
+        if k in real and k - 1 in real:
+            out.append((real[k] - real[k - 1], [(vb - real[k - 1], t) for vb, t in mids.get(k, [])]))
+    return out
+
+
+def pattern_rows(ps: list) -> list:
+    """Run lengths of equal pairs, one text row each: slot @ refresh t=phase the frame was made for (due: its slot)."""
+    rows, i = [], 0
+    while i < len(ps):
+        j = i
+        while j < len(ps) and ps[j] == ps[i]:
+            j += 1
+        n, ms = ps[i]
+        cells = [f"mid{q + 1} @{s} t={t:.4f} due={s / n:.4f}" for q, (s, t) in enumerate(ms)]
+        rows.append(f"  {j - i:4d} x  N={n} | " + " | ".join(cells + [f"real @{n}"]))
+        i = j
+    return rows
+
+
+def metrics(r: Run, first: int, last: int) -> dict:
+    """Presentation error of what was on screen: shown time - content time of the picture, ms.
+    rms: around the mean of the run (constant latency, as pace_sim.py); loc: around a 0.5 s moving mean;
+    step: rms of |screen step - content step| between consecutive pictures; fps: game; pics: distinct pictures / s."""
+    pts = []
+    for fr, kind, vb, t in r.shown:
+        if fr < max(first, 1) or fr >= last:
+            continue
+        a, b = r.game[fr - 1][0], r.game[fr][0]
+        pts.append((vb * r.vb_us / 1e3, (a + (b - a) * t) / 1e3 if kind else b / 1e3))
+    e = [d - c for d, c in pts]
+    m = sum(e) / len(e)
+    lo = hi = 0
+    acc, loc = 0.0, []
+    for i, (d, _) in enumerate(pts):
+        while hi < len(pts) and pts[hi][0] <= d + 250.0:
+            acc += e[hi]; hi += 1
+        while pts[lo][0] < d - 250.0:
+            acc -= e[lo]; lo += 1
+        loc.append(e[i] - acc / (hi - lo))
+    st = [(pts[i][0] - pts[i - 1][0]) - (pts[i][1] - pts[i - 1][1]) for i in range(1, len(pts))]
+    rms = lambda v: math.sqrt(sum(x * x for x in v) / len(v))
+    dur = pts[-1][0] - pts[0][0]
+    hold = [round((pts[i][0] - pts[i - 1][0]) * 1e3 / r.vb_us) for i in range(1, len(pts))]
+    return dict(rms=rms([x - m for x in e]), loc=rms(loc), step=rms(st), lat=m, pics=(len(pts) - 1) / dur * 1e3,
+                fps=(last - 1 - first) / (r.game[last - 1][0] - r.game[first][0]) * 1e6, maxhold=max(hold))
