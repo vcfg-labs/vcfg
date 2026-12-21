@@ -3140,9 +3140,9 @@ static void mv_collect(const pm4_frame_t *f)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         if (r->d.depth || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
-        // mv32: 2 x 32-bit FLOAT/SNORM or 16_16_16_16 when a confirmed TAA resolve pass reads it (taa_scan); 16_16 as before
+        // mv32: 2 x 32-bit FLOAT or 16_16_16_16 when a confirmed TAA resolve pass reads it (taa_scan); 16_16 as before
         if (r->d.fmt != 5u &&
-            !((r->d.fmt == 11u && (r->d.num == 7u || r->d.num == 1u)) && g_taa_vel && r->base == g_taa_vel) &&
+            !((r->d.fmt == 11u && r->d.num == 7u) && g_taa_vel && r->base == g_taa_vel) &&
             !(r->d.fmt == 12u && (r->d.num == 7u || r->d.num == 1u || r->d.num == 0u) && g_taa_vel && r->base == g_taa_vel)) continue;
         if (r->w < g_dw / 2u || r->h < g_dh / 2u) continue;
         int j = -1;

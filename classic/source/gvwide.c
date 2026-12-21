@@ -21,7 +21,6 @@ uint32_t gvw_bpp_ext(uint32_t fmt, uint32_t num)
 {
     uint32_t b = gvw_bpp(fmt, num);
     if (b) return b;
-    if (fmt == 11u && num == 1u) return 8u;             // 32_32 SNORM
     if (fmt == 12u && gvw_num_ok(num)) return 8u;       // 16_16_16_16 FLOAT / SNORM / UNORM (TAA-confirmed)
     return 0u;
 }
@@ -42,7 +41,7 @@ int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_
 int gvw_eligible_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
                      uint32_t dw, uint32_t dh, int taa)
 {
-    if ((fmt == 11u && num == 1u) || (fmt == 12u && taa)) {
+    if (fmt == 12u && taa) {
         if (depth) return GVW_DEPTH;
         if (!gvw_bpp_ext(fmt, num)) return GVW_NUM;
         if (flags & (GVW_F_ALIASED | GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
