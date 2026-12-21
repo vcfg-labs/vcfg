@@ -11,10 +11,23 @@ static inline uint32_t vb_period_q8_from_window(uint64_t dvb, uint64_t dt_us)
 {
     if (dvb < 30u || dvb > 100000u || !dt_us) return 0u;
     uint64_t q8 = ((dt_us << 8) + dvb / 2u) / dvb;
+    return (q8 >= (10000ull << 8) && q8 <= (25000ull << 8)) ? (uint32_t)q8 : 0u;
+}
+// HFR (>= 100 Hz) variant allowing 100/120 Hz refresh periods down to 7.5 ms.
+static inline uint32_t vb_period_q8_from_window_hfr(uint64_t dvb, uint64_t dt_us)
+{
+    if (dvb < 30u || dvb > 100000u || !dt_us) return 0u;
+    uint64_t q8 = ((dt_us << 8) + dvb / 2u) / dvb;
     return (q8 >= (7500ull << 8) && q8 <= (25000ull << 8)) ? (uint32_t)q8 : 0u;
 }
-// Fallback when no window was measured yet: the rounded rate in 0.1 Hz (599 = 59.9 Hz, 1000 = 100 Hz, 1199 = 119.9 Hz).
+// Fallback when no window was measured yet: the rounded rate in 0.1 Hz (599 = 59.9 Hz) as before.
 static inline uint32_t vb_period_q8_from_hz10(uint32_t hz10)
+{
+    if (hz10 <= 400u || hz10 >= 800u) hz10 = 599u;
+    return (uint32_t)(((10000000ull << 8) + hz10 / 2u) / hz10);
+}
+// HFR (>= 100 Hz) fallback allowing 1000 (100 Hz) and 1199 (119.9 Hz).
+static inline uint32_t vb_period_q8_from_hz10_hfr(uint32_t hz10)
 {
     if (hz10 <= 400u || hz10 >= 1400u) hz10 = 599u;
     return (uint32_t)(((10000000ull << 8) + hz10 / 2u) / hz10);

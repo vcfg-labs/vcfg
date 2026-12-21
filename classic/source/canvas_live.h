@@ -561,7 +561,7 @@ static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
 static uint32_t cv_last_dt, cv_pending_dt, cv_pending_load, cv_last_handle;
 static volatile int cv_gov_hz_flush;
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_last_used_c236 = 0u;
-static uint32_t cv_gov_last_vb_us = 16683u, cv_gov_last_nm = 1u, cv_gov_last_ps = 2u, cv_gov_meas_tnat = 0u, cv_gov_cur_tnat = 0u;
+static uint32_t cv_gov_last_vb_us = 60u, cv_gov_last_nm = 1u, cv_gov_last_ps = 2u, cv_gov_meas_tnat = 0u, cv_gov_cur_tnat = 0u;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
 static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;   /* cv_fault: 1 native for the session, 2 submit
@@ -966,8 +966,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     if (vb_us < 4000u || vb_us > 25000u) vb_us = CV_GOV_VB_US;
     if (nm_gov < 1u || nm_gov > 4u) nm_gov = 1u;
     if (ps_gov < 2u || ps_gov > 4u) ps_gov = 2u;
-    if (vb_us != cv_gov_last_vb_us || nm_gov != cv_gov_last_nm || ps_gov != cv_gov_last_ps) {
-        cv_gov_last_vb_us = vb_us; cv_gov_last_nm = nm_gov; cv_gov_last_ps = ps_gov;
+    uint32_t vb_cls = vb_us < 9200u ? 120u : (vb_us < 12500u ? 100u : 60u);
+    if (vb_cls != cv_gov_last_vb_us || nm_gov != cv_gov_last_nm || ps_gov != cv_gov_last_ps) {
+        cv_gov_last_vb_us = vb_cls; cv_gov_last_nm = nm_gov; cv_gov_last_ps = ps_gov;
         if (cv_gov_meas) {
             cv_gov_meas = 0u; cv_gov_tier = cv_gov_meas_tier;
             __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
@@ -979,7 +980,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     }
     uint32_t was60 = cv_gov_is60;
     uint32_t t60_us = CV_GOV_VB_US, t30_us = 2u * CV_GOV_VB_US;
-    if (vb_us == CV_GOV_VB_US && nm_gov == 1u) {
+    if (vb_cls == 60u && nm_gov == 1u) {
         if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
     } else {
@@ -1011,7 +1012,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     if (cv_gov_off_all) return;
     uint32_t t_nat = cv_gov_is60 ? t60_us : t30_us;
     cv_gov_cur_tnat = t_nat;
-    uint32_t dbl_pad = (vb_us == CV_GOV_VB_US && nm_gov == 1u) ? (CV_GOV_VB_US / 2u) : (vb_us / 2u);
+    uint32_t dbl_pad = (vb_cls == 60u && nm_gov == 1u) ? (CV_GOV_VB_US / 2u) : (vb_us / 2u);
     int32_t felt = (int32_t)(t_nat / CV_GOV_FELT_DIV);
     uint32_t sum = 0u, dbl = 0u;
     uint64_t sq = 0u;

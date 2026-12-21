@@ -7487,7 +7487,10 @@ static int late60_fallback_write(uint32_t fmt)
 static uint32_t refresh_period_q8(void)
 {
     uint32_t q = __atomic_load_n(&g_vb_win_q8, __ATOMIC_ACQUIRE);
-    return q ? q : vb_period_q8_from_hz10(g_last_hz_x10);
+    if (q) return q;
+    return (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100)
+           ? vb_period_q8_from_hz10_hfr(g_last_hz_x10)
+           : vb_period_q8_from_hz10(g_last_hz_x10);
 }
 
 // ---- q-cpucost (cpu_cost.h): opt-in cuts of the plugin's own CPU work and the CPU plugin line ----
@@ -7846,7 +7849,9 @@ static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)
         uint64_t dc = vb_cnt - prev_cnt;
         uint64_t dt_us = vb_time_us - prev_phi;
         uint64_t meas_q8 = (dt_us << 8) / dc;
-        if (meas_q8 >= (7500ull << 8) && meas_q8 <= (25000ull << 8)) {
+        int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+        uint64_t min_q8 = (ohz >= 100) ? (7500ull << 8) : (10000ull << 8);
+        if (meas_q8 >= min_q8 && meas_q8 <= (25000ull << 8)) {
             uint64_t pred_us = prev_phi + ((dc * (uint64_t)period_q8 + 128ull) >> 8);
             int64_t err_us = (int64_t)vb_time_us - (int64_t)pred_us;
             if (err_us > -4000ll && err_us < 4000ll) {
@@ -7854,11 +7859,11 @@ static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)
                 g_pll_phi_us = (uint64_t)((int64_t)pred_us + (err_us >> 3));
                 int64_t p_adj = err_us / (int64_t)(dc << 2);
                 int64_t new_p = (int64_t)period_q8 + p_adj;
-                int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
                 int64_t nom_p = (ohz == 120) ? (int64_t)((8341u << 8) | 171u)
                               : (ohz == 100) ? (int64_t)(10000u << 8)
                               : (int64_t)((16683u << 8) | 85u);
-                if (new_p >= nom_p - 64 && new_p <= nom_p + 64) {
+                int64_t clamp_q8 = (ohz >= 100) ? 64 : 32;
+                if (new_p >= nom_p - clamp_q8 && new_p <= nom_p + clamp_q8) {
                     g_pll_period_q8 = (uint32_t)new_p;
                 }
             } else {
@@ -9632,7 +9637,10 @@ static void *mon_thread(void *arg)
             double hz = (double)(vs.count - win_vb) * 1e6 / (double)(vs.processTime - win_t);
             g_last_hz_x10 = (uint32_t)(hz * 10.0 + 0.5);
             {
-                uint32_t wq8 = vb_period_q8_from_window(vs.count - win_vb, vs.processTime - win_t);
+                int ohz_m = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+                uint32_t wq8 = (ohz_m >= 100)
+                             ? vb_period_q8_from_window_hfr(vs.count - win_vb, vs.processTime - win_t)
+                             : vb_period_q8_from_window(vs.count - win_vb, vs.processTime - win_t);
                 if (wq8) __atomic_store_n(&g_vb_win_q8, wq8, __ATOMIC_RELEASE);
             }
             uint32_t cn_ = __atomic_exchange_n(&g_cpu_n, 0u, __ATOMIC_ACQ_REL);
@@ -9936,13 +9944,16 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
     if (!g_cfg.dbg_rec_shift && pace_pre && dt_enter_us > 0 && pend_enter <= 1u) {
         max_wait_us = pll_adaptive_hold_us(handle, t0, dt_enter_us, 60000u);
     }
+    int hfr_vb = (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100);
     while ((int64_t)*cnt < target) {
         uint64_t el = sceKernelGetProcessTime() - t0;
         if (!g_cfg.dbg_rec_shift && el >= max_wait_us && cc_pending_flips() <= 1u) {
-            if (max_wait_us >= 60000ull) {
+            if (!hfr_vb || max_wait_us >= 60000ull) {
                 g_pace_off = (int64_t)*cnt - ((int64_t)g_dbl_frames - step);
-                g_pace_timeouts++;
-                do_rec_shift = 0;
+                if (hfr_vb) {
+                    g_pace_timeouts++;
+                    do_rec_shift = 0;
+                }
             }
             break;
         }
@@ -9956,7 +9967,7 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
     }
     {
         static uint32_t s_pre_recover_run = 0;
-        if (pace_pre && !pace_pcopy() && g_pace_off < 0) {
+        if (hfr_vb && pace_pre && !pace_pcopy() && g_pace_off < 0) {
             if (dt_enter_us > 0 && dt_enter_us < 28000ull && pend_enter >= 2u) {
                 if (++s_pre_recover_run >= 8u) {
                     g_pace_off++;
@@ -10044,8 +10055,11 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
             g_pair_next = now + period;
         }
     }
-    uint32_t drain_thr = pace_pre ? (pace_pcopy() ? 3u : 2u) : (pace_pcopy() ? 5u : 4u);
-    if (!pace_pre && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && nvb > 2u) { drain_thr += (nvb - 2u); if (drain_thr > 6u) drain_thr = 6u; }
+    int hfr_p = (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100);
+    uint32_t drain_thr = (!hfr_p && nvb <= 2u)
+                       ? (pace_pcopy() ? 5u : (pace_pre ? 3u : 4u))
+                       : (pace_pre ? (pace_pcopy() ? 3u : 2u) : (pace_pcopy() ? 5u : 4u));
+    if (!pace_pre && hfr_p && nvb > 2u) { drain_thr += (nvb - 2u); if (drain_thr > 6u) drain_thr = 6u; }
     if (cc_pending_flips() >= drain_thr) g_pair_next += g_freq / 500u;   // drain: +2 ms
     g_rel_t = sceKernelGetProcessTime();
 }

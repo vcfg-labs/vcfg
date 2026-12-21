@@ -372,4 +372,19 @@ assert "struct { uint32_t size, pad; uint64_t f[12]; }" not in LMAIN_C
 assert "s_hz_rev_retries < 2" in MAIN_C
 assert "hz monitor: HDMI output changed externally" in MAIN_C
 assert "if (rr == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C or "if (rc1 == 0 && grc2 == 0 && after_hz > 0 && after_hz <= 60)" in LMAIN_C
+
+# Step 4 static checks: P1-6 (60 Hz x2 pacing == beta21) & P1-7 (governor refresh class)
+PACE_H = (ROOT / "classic" / "source" / "pace_policy.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+CV_H = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+assert "q8 >= (10000ull << 8)" in PACE_H and "hz10 >= 800u" in PACE_H
+assert "vb_period_q8_from_window_hfr" in PACE_H and "vb_period_q8_from_hz10_hfr" in PACE_H
+assert "int64_t clamp_q8 = (ohz >= 100) ? 64 : 32;" in MAIN_C
+assert "(!hfr_p && nvb <= 2u)" in MAIN_C and "(pace_pcopy() ? 5u : (pace_pre ? 3u : 4u))" in MAIN_C
+assert "cv_gov_last_vb_us = 60u" in CV_H
+assert "uint32_t vb_cls = vb_us < 9200u ? 120u : (vb_us < 12500u ? 100u : 60u);" in CV_H
+# Confirm 1 us PLL jitter stays in the same refresh class
+_vb_cls = lambda u: 120 if u < 9200 else (100 if u < 12500 else 60)
+assert _vb_cls(16683) == _vb_cls(16684) == 60
+assert _vb_cls(10000) == _vb_cls(10001) == 100
+assert _vb_cls(8341) == _vb_cls(8342) == 120
 print("test_hz_safety static wiring: PASS")
