@@ -8333,6 +8333,18 @@ static void hz_revert(void)
             rr = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
             ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
             hz_priv_leave(&jb, had);
+        } else {
+            /* Process creds may still be elevated after a failed restore: try one unprivileged 60 Hz revert. */
+            if (!g_hz_has_saved && !have_file_saved && f_getcur) {
+                if (((VoGetCurModeFn)f_getcur)(0x7000, &cur_mode) == 0 && vo_mode_valid(&cur_mode))
+                    have_cur = 1;
+            }
+            vo_mode_build_revert60(&rev, g_hz_has_saved ? &g_hz_saved_cur : (have_file_saved ? &file_saved : NULL),
+                                   have_cur ? &cur_mode : NULL);
+            rr = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &rev, NULL, NULL, 0x8000);
+            ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &anym, NULL, NULL, 0);
+            lg("hz revert: unprivileged fallback attempted (broken=%d) rr=0x%08x\n",
+               __atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE), (unsigned)rr);
         }
         if (rr != 0 && !g_hz_need_full_jb && !__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) {
             had = hz_priv_enter(&jb, 1);
@@ -8406,6 +8418,13 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
         else { hz_sync_timing_for_out(60); hz_sync_flip_rate_hw(); }
         return 0;
     }
+    if (__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_hz_last_err, 1, __ATOMIC_RELEASE);
+        lg("hz apply refused: privilege restore previously failed (g_hz_priv_broken=1)\n");
+        snprintf(g_osd_toast, sizeof(g_osd_toast), "HFR BLOCKED: PRIV ERROR");
+        g_osd_toast_until = sceKernelGetProcessTime() + 4000000ull;
+        return -1;
+    }
     int vo = 0, av = 0;
     if (!hz_mods(&vo, &av)) {
         __atomic_store_n(&g_hz_last_err, 1, __ATOMIC_RELEASE);
@@ -8431,6 +8450,14 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
     m.reserved[0] = 0;
     struct jailbreak_backup jb;
     int had = hz_priv_enter(&jb, g_hz_need_full_jb);
+    if (!had) {
+        __atomic_store_n(&g_hz_last_err, 1, __ATOMIC_RELEASE);
+        lg("hz apply refused: hz_priv_enter failed (broken=%d)\n",
+           __atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE));
+        snprintf(g_osd_toast, sizeof(g_osd_toast), "HFR BLOCKED: PRIV ERROR");
+        g_osd_toast_until = sceKernelGetProcessTime() + 4000000ull;
+        return -1;
+    }
     int32_t r0 = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &m, NULL, NULL, 0);
     int32_t r = r0;
     uint64_t used_fl = 0;
@@ -8439,17 +8466,19 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
         r = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &m, NULL, NULL, 0x8000ull);
     }
     hz_priv_leave(&jb, had);
-    if (r != 0 && !g_hz_need_full_jb) {
+    if (r != 0 && !g_hz_need_full_jb && !__atomic_load_n(&g_hz_priv_broken, __ATOMIC_ACQUIRE)) {
         had = hz_priv_enter(&jb, 1);
-        r0 = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &m, NULL, NULL, 0);
-        r = r0;
-        used_fl = 0;
-        if (r != 0) {
-            used_fl = 0x8000ull;
-            r = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &m, NULL, NULL, 0x8000ull);
+        if (had) {
+            r0 = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &m, NULL, NULL, 0);
+            r = r0;
+            used_fl = 0;
+            if (r != 0) {
+                used_fl = 0x8000ull;
+                r = ((AvsChange3Fn)f_chg3)(0x7000, NULL, NULL, &m, NULL, NULL, 0x8000ull);
+            }
+            hz_priv_leave(&jb, had);
+            if (r == 0) g_hz_need_full_jb = 1;
         }
-        hz_priv_leave(&jb, had);
-        if (r == 0) g_hz_need_full_jb = 1;
     }
     int want_hz = hz_from_vo_code(target_code);
     int cur_hz = hz_query_active(vo);
