@@ -74,9 +74,9 @@ static void lite_reset(size_t dm, const char *tid)
 static void game_leaves(size_t dm, size_t left, int tight)
 {
     long p = 0;
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, (long)dm, dm - left, 0x200000u, 3, &p) == 0 && p == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_mem_tight = tight;
 }
 
@@ -210,8 +210,8 @@ static void test_pcl(void)
            "lite history 720p total 0x%zx\n", CV_PCL_SCRATCH_BYTES, CV_PCL_POOL_HY, pcl_need(3, 0x400000u), CV_PCL_POOL_RING,
            pcl_need(4, 0x400000u), lite_need(1, 0x400000u));
     ASSERT(pcl_need(3, 0x400000u) < lite_need(1, 0x400000u) && pcl_need(4, 0x400000u) < pcl_need(3, 0x400000u));
-    size_t left = pcl_need(3, 0x400000u) + 0x600000u;
-    ASSERT(left < lite_need(1, 0x400000u));
+    size_t left = lite_need(1, 0x400000u) - 0x10000u;   // 64 KB too little for the lite pool (the pools grow with the net)
+    ASSERT(left > pcl_need(3, 0x400000u) + 0x400000u);
     lite_reset(0x40000000u, "CUSA00411");
     g_test_720 = 1;
     game_leaves(0x40000000u, left, 1);
@@ -230,8 +230,13 @@ static void test_pcl(void)
     lite_reset(0x40000000u, "CUSA00411");
     g_test_720 = 1; g_test_pcl = 1;
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
-    left = pcl_need(4, 0x400000u) + 0x80000u;   // the pc-lite ring fits, the lite ring (0x400000 + CV_LITE_POOL_RING) not
-    ASSERT(left < lite_need(2, 0x400000u) && left < pcl_need(3, 0x400000u));
+    // Free memory is counted in 2 MB blocks and the two rings are only 1 MB apart (CV_LITE_POOL_RING / CV_PCL_POOL_RING)
+    // inside the same 2 MB step, so where the pc-lite ring fits the lite ring does too; the pc-lite ring is left for a
+    // console short of FlexibleMemory (the lite ring's weights + code block). The old sizes told them apart by 0x80000.
+    left = (pcl_need(4, 0x400000u) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    size_t short_flex = CV_LITE_FLEX_BYTES + 0x400000u;
+    ASSERT(left >= lite_need(2, 0x400000u) && left < pcl_need(3, 0x400000u));
+    g_sim_flex_avail = short_flex;
     game_leaves(0x40000000u, left, 1);
     safe_try_activate(1u);
     printf("pc-lite ring, title not in canvas_ring, 0x%zx free: %s\n", left, g_last_safe_refuse[0] ? g_last_safe_refuse : "activated");
@@ -239,6 +244,7 @@ static void test_pcl(void)
     lite_reset(0x40000000u, "CUSA00411");
     g_test_720 = 1; g_test_pcl = 1; g_test_ring = 1;
     g_ngame = 3; g_game_idx_hi = 3; g_buf[2] = 0x101000000ULL;
+    g_sim_flex_avail = short_flex;
     game_leaves(0x40000000u, left, 1);
     safe_try_activate(1u);
     ASSERT(g_last_safe_refuse[0] == 0 && g_safe_active == 1 && g_cv_lite == 4 && g_pre_work_sz == CV_PCL_POOL_RING);
@@ -311,6 +317,19 @@ static void test_refusal_frees_flex(void)
     ASSERT(refused("CANVAS POOL") && g_cv_flex == NULL && g_pre_work == NULL && g_sim_flex_avail == flex0);
 }
 
+// A game request of a replayed boot. In canvas mode the plugin holds no DirectMemory before frame 120, so a refusal is
+// the game's own and goes to the game (cdd34e8, shave_plugin_holds_dm_in); traces recorded on a classic start answered
+// some of these with an arena shave. A refusal while the plugin holds memory in the range is a failure.
+static int g_replay_refused;
+static int game_alloc(long s, long e, size_t len, size_t align, int type, long *p)
+{
+    int32_t r = sceKernelAllocateDirectMemory(s, e, len, align, type, p);
+    if (r == 0) return 1;
+    ASSERT((uint32_t)r == 0x80020023u && !shave_plugin_holds_dm_in(s, e) && dm_avail_range(s, e, align, NULL) < len);
+    g_replay_refused++;
+    return 0;
+}
+
 __REPLAYS__
 
 struct fit { const char *key; size_t free64k, free2m, ours, flex; int tight, ngame; };
@@ -349,6 +368,7 @@ static void report(struct fit *f)
 typedef void (*replay_fn)(void);
 static void run_trace(const char *key, replay_fn fn, int is_full_baseline)
 {
+    g_replay_refused = 0;
     fn();
     struct fit f = { key, dm_avail(0x10000u), dm_avail(0x200000u), g_pre_size, g_sim_flex_avail, g_mem_tight, g_ngame };
     report(&f);
@@ -356,7 +376,7 @@ static void run_trace(const char *key, replay_fn fn, int is_full_baseline)
     g_cv_lite = 0; g_cv_720 = 0; g_cv_flex = NULL; g_test_720 = 0; g_test_ring = 0; g_test_ctl_ok = 1;
     g_test_pcl = 0;   // the decision as shipped: flags off
     safe_try_activate(1u);
-    printf("    -> frame 120: %s (pool 0x%zx)\n", decision(), g_pre_work_sz);
+    printf("    -> frame 120: %s (pool 0x%zx), refusals of its own the game saw: %d\n", decision(), g_pre_work_sz, g_replay_refused);
     ASSERT(g_cv_lite < 3);
     // never lite where the full canvas was set up before: not tight and the full pool allocated
     if (!was_tight && g_cv_lite) ASSERT(is_full_baseline == 0);
@@ -429,21 +449,17 @@ def main() -> None:
     replays, runs = [], []
     for k in keys:
         flex = FLEX.get(k.split("_")[0], "0x2C00000")
-        replays.append(lm.replay_c(k, flex).replace("id_phys[64]; size_t id_len[64]", "id_phys[1024]; size_t id_len[1024]").replace(f"static void replay_{k}(void)", f"static void replay_{re.sub(r'[^A-Za-z0-9_]', '_', k)}(void)"))
+        replays.append(lm.replay_c(k, flex, own_refusals=True).replace("id_phys[64]; size_t id_len[64]", "id_phys[1024]; size_t id_len[1024]").replace(f"static void replay_{k}(void)", f"static void replay_{re.sub(r'[^A-Za-z0-9_]', '_', k)}(void)"))
         runs.append(f'    run_trace("{k}", replay_{re.sub(r"[^A-Za-z0-9_]", "_", k)}, {int(k in FULL_BASELINE)});')
     tenbit = lv.extract_between(LIVE_H, "/* canvas_10bit:", "/* end canvas_10bit */")   # cv_dfmt_ok (merge with tenbit)
     full_c = (
-        lv.HARNESS_C + PRE + tenbit + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
+        lv.HARNESS_C + PRE + lv.SIDE_STUBS + tenbit + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
         "#ifndef CV_RESERVE_OFF_FLAG\nstatic int g_cv_reserve_off;\n#endif\n"
-        + lv.HOOKS_VMAP + "\n" + lv.MAIN_ALLOC_PART1 + "\n" + lv.HOOKS_CORE
+        + lv.HOOKS_VMAP + "\n" + lv.MAIN_MID1080 + "\n" + lv.MAIN_ALLOC_PART1 + "\n" + lv.HOOKS_CORE
         + "\n" + lv.HOOKS_VQUERY + "\n" + lv.MAIN_ALLOC_PART2 + "\n" + lv.MAIN_SAFE_ACTIVATE + "\n" + lm.RESET_SHAVE
         + TESTS_C.replace("__REPLAYS__", "\n".join(replays)).replace("__RUNS__", "\n".join(runs))
     )
-    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
-    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
-    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    source.write_text(lv.host_text(full_c), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-Wall", "-Wextra",
                     "-Wno-unused-function", "-Werror", "-fno-builtin", "-emit-llvm", "-c", str(source), "-o", str(bitcode)],

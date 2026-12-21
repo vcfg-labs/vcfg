@@ -2561,6 +2561,30 @@ int main(void)
 """
 
 
+# main.c state and calls next to the extracted parts that no memory rule depends on; also used by the canvas suites
+SIDE_STUBS = (
+    "static int g_classic_lean;   /* classic_lean (test_classic_lean): flag absent here */\n"
+    "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
+    "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"
+    "static int ss_on_refuse(const char *w) { (void)w; return 0; }\n"
+    # vo_submit_flip_raw (main.c, wraps the raw VideoOut call + RAWSUB timing from rawsub_stat.h): stubbed to the raw call
+    "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);\n"
+    "static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }\n"
+    "static int g_cv_np = 0;   /* np_slim: scan_margin and the 64 KB np720 scanout, no netpool here */\n"
+)
+
+
+def host_text(full_c: str) -> str:
+    """The assembled C for the host: Orbis `long` is 64-bit (LLP64 host), own_alloc.h goes in where the harness wants it
+    (its overflow line counts instead of STAGE). Also used by the canvas suites (test_canvas_lowmem / _lite, late60)."""
+    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
+    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
+    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
+    full_c = re.sub(r"\blong\b", "int64_t", full_c)
+    full_c = re.sub(r'#define OWN_ALLOC_ON_OVERFLOW\(\)\s*STAGE\([^\n]*\n', '', full_c)
+    return full_c.replace('#include "own_alloc.h"', REAL_OWN_ALLOC_C).replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C)
+
+
 def main() -> None:
     out = ROOT / "build" / "tests"
     out.mkdir(parents=True, exist_ok=True)
@@ -2570,7 +2594,6 @@ def main() -> None:
         HARNESS_C
         + "\n/* The existing trace corpus exercises the legacy allocator. */\n"
         + "static int g_canvas_mode, g_is_neo;\n"
-        + "static int g_classic_lean;   /* classic_lean (test_classic_lean): flag absent here */\n"
         + "static unsigned g_t_dfmt = 10;\n"
         # 9b2 sc 3: the work block stays (canvas frame on the GPU in the real plugin)
         + "static int g_sim_release_blocked;\n"
@@ -2582,12 +2605,7 @@ def main() -> None:
         + "    return g_sim_release_blocked;\n"
         + "}\n"
         + "static void canvas_forget_pool(void) {}\n"
-        + "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
-        + "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"
-        + "static int ss_on_refuse(const char *w) { (void)w; return 0; }\n"
-        # vo_submit_flip_raw (main.c, wraps the raw VideoOut call + RAWSUB timing from rawsub_stat.h): stubbed to the raw call
-        + "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);\n"
-        + "static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }\n"
+        + SIDE_STUBS
         + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
         + "\n"
         + LIVE_TENBIT   # canvas_10bit gate (cv_dfmt_ok) used by safe_try_activate
@@ -2596,7 +2614,6 @@ def main() -> None:
         + "\n"
         + HOOKS_VMAP
         + "\n"
-        + "static int g_cv_np = 0;   /* np_slim: scan_margin and the 64 KB np720 scanout, no netpool here */\n"
         + MAIN_MID1080
         + "\n"
         + MAIN_ALLOC_PART1
@@ -2611,12 +2628,7 @@ def main() -> None:
         + "\n"
         + TESTS_MAIN_C
     )
-    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
-    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
-    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    full_c = re.sub(r'#define OWN_ALLOC_ON_OVERFLOW\(\)\s*STAGE\([^\n]*\n', '', full_c)
-    source.write_text(full_c.replace('#include "own_alloc.h"', REAL_OWN_ALLOC_C).replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
+    source.write_text(host_text(full_c), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     clang_exe = llvm / "clang.exe"
     if clang_exe.exists():
