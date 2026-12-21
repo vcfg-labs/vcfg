@@ -9238,12 +9238,27 @@ static void *io_thread(void *arg)
             canvas_c236_setup("the canvas pool came back (io thread)");
         {
             static int s_c236_idle_l3 = 0;
-            if (g_canvas_mode && __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) == 1 &&
-                __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_flex &&
-                __atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) == 0u) {
+            static int s_c236_draining_l3 = 0;
+            int st_c = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
+            int uoff = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE);
+            if (g_canvas_mode && s_c236_draining_l3) {
+                if (!uoff && cv_c236_work) {
+                    __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
+                    s_c236_draining_l3 = 0;
+                    s_c236_idle_l3 = 0;
+                } else if (!cv_c236_work || !cv_c236_flex) {
+                    s_c236_draining_l3 = 0;
+                } else if (!__atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) && !canvas_release_blocked()) {
+                    s_c236_draining_l3 = 0;
+                    cv_c236_release_ex("switched to L3", 1);
+                }
+            } else if (g_canvas_mode && uoff == 1 && st_c == 2 && cv_c236_flex &&
+                       __atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) == 0u) {
                 if (++s_c236_idle_l3 >= 2) {
                     s_c236_idle_l3 = 0;
-                    cv_c236_release_ex("switched to L3", 1);
+                    /* Phase 1: stop new submissions into the tier; wait for a later tick with !canvas_release_blocked() to unmap. */
+                    __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
+                    s_c236_draining_l3 = 1;
                 }
             } else {
                 s_c236_idle_l3 = 0;

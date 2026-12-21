@@ -556,25 +556,27 @@ static int cv_c236_alloc(const char *when)
    stays the pool's). The tier stays on: the io thread takes the work again once the canvas pool is back. */
 static void cv_c236_release_ex(const char *why, int to_l3)
 {
-    if (!cv_c236_work) return;
-    if (cv_c236_flex) {
-        void *p = cv_c236_work;
-        long ph = -1L;
-        size_t sz = CV_C236_WORK_BYTES;
-        free_dm_block(&p, &ph, &sz, "2.36 tier work");
-    }
-    lg("C236: work %p (%s) given back with the canvas pool (%s)\n", (void *)cv_c236_work,
-       cv_c236_flex ? "FlexibleMemory, unmapped" : "netpool block, kept for the pool", why);
-    cv_c236_work = NULL;
-    cv_c236_flex = 0u;
-    cv_c236_prev = 0u;
-    cv_c236_keep = 0u;
+    uint8_t *w = cv_c236_work;
+    if (!w) return;
+    uint32_t was_flex = cv_c236_flex;
     if (to_l3) {
         __atomic_store_n(&g_cv_c236, 0, __ATOMIC_RELEASE);
     } else {
         int exp = 2;
         __atomic_compare_exchange_n(&g_cv_c236, &exp, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
+    __atomic_store_n(&cv_c236_work, NULL, __ATOMIC_RELEASE);
+    cv_c236_flex = 0u;
+    cv_c236_prev = 0u;
+    cv_c236_keep = 0u;
+    if (was_flex) {
+        void *p = w;
+        long ph = -1L;
+        size_t sz = CV_C236_WORK_BYTES;
+        free_dm_block(&p, &ph, &sz, "2.36 tier work");
+    }
+    lg("C236: work %p (%s) given back with the canvas pool (%s)\n", (void *)w,
+       was_flex ? "FlexibleMemory, unmapped" : "netpool block, kept for the pool", why);
 }
 static void cv_c236_release(const char *why) { cv_c236_release_ex(why, 0); }
 
