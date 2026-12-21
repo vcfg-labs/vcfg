@@ -175,6 +175,7 @@ FLIP = PRELUDE + r"""
 #include <stdarg.h>
 static int g_dbg_hooks, g_bench_enabled, g_safe, g_safe_active, g_mode_raw = 8;
 static int32_t g_game_flip_rate = -1;
+static volatile int32_t g_hw_flip_rate_applied = -1;
 static int32_t hfr_desired_flip_rate(void) { return 0; }
 static int kcalls, klast_rate, lg_bad;
 static uint16_t k_stub_code = 0x25ff;
@@ -286,10 +287,12 @@ __FAMILIES__
 __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
-static int g_is_neo, g_boot_preset, g_canvas_mode, g_c236_file_present, g_cv_c236;
+static int g_is_neo, g_boot_preset, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
 static volatile int g_ov_only, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static uint32_t fg_eff_mult_now(void) { return 2u; }
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
+static volatile int g_out_hz = 60, g_hz_last_err, g_auto_route;
+__REAL_N60__
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
 static volatile int g_fade_hi;   /* option fade_hi: cfg_apply_live logs it */
 static uint32_t g_hud_packed, g_hud_file_packed;
@@ -343,7 +346,8 @@ class AudioFixReload(unittest.TestCase):
         fns = "\n".join([regdef, afdef] + [extract_function(MAIN, sig) for sig in (
             "static void cfg_slim(fg_config_t *c)", "static void adapt_audio_fix_latch(fg_config_t *c)",
             "static void cfg_apply_live(", "static void load_early_adapt_cfg(")])
-        src = RELOAD.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns)
+        n60 = extract_function(MAIN, "static inline int hfr_allows_60fps_fg(void)") + "\n" + extract_function(MAIN, "static inline int native60_blocks_fg(void)")
+        src = RELOAD.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns).replace("__REAL_N60__", n60)
         cls.r = rows(compile_and_run(src))
 
     def test_latch_survives_reload(self) -> None:
@@ -368,7 +372,20 @@ SAVE = r"""
 #include <stddef.h>
 #include <string.h>
 #include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#include <direct.h>
+#ifndef O_RDONLY
+#define O_RDONLY _O_RDONLY
+#endif
+static int win_mkdir(const char *p, int m) { (void)m; return _mkdir(p); }
+#define open _open
+#define read(fd, b, n) _read((fd), (b), (unsigned)(n))
+#define close _close
+#define mkdir(p, m) win_mkdir((p), (int)(m))
+#else
 #include <unistd.h>
+#endif
 #include <sys/stat.h>
 #include "ini_kv.h"
 __FAMILIES__
@@ -402,7 +419,17 @@ static uint64_t g_osd_toast_until;
 static int sceKernelOpen(const char *p, int f, int m) { (void)f; (void)m; return open(p, O_RDONLY); }
 static long sceKernelRead(int fd, void *b, size_t n) { return (long)read(fd, b, n); }
 static int sceKernelClose(int fd) { return close(fd); }
+static volatile uint32_t g_edid_crc;
+static volatile uint64_t g_hz_confirm_until;
+static volatile int g_hz_confirm_save_req;
+static int g_user_reg_mode, g_user_shave_mode;
+static int hz_is_confirmed(uint32_t crc, int hz) { (void)crc; return hz <= 60; }
+static void hz_flush_confirm_save_io(void) {}
+#ifdef _WIN32
+static int sceKernelMkdir(const char *p, int m) { return mkdir(p, m); }
+#else
 static int sceKernelMkdir(const char *p, int m) { return mkdir(p, (mode_t)m); }
+#endif
 static uint64_t sceKernelGetProcessTime(void) { return 0; }
 static uint32_t menu_combo_sanitize(uint32_t c) { return c ? c : MENU_COMBO_DEFAULT; }
 static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
@@ -524,7 +551,7 @@ class AudioFixMenu(unittest.TestCase):
         n60 = extract_function(MAIN, "static inline int hfr_allows_60fps_fg(void)") + "\n" + extract_function(MAIN, "static inline int native60_blocks_fg(void)")
         with tempfile.TemporaryDirectory() as td:
             src = (SAVE.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns)
-                   .replace("__REAL_N60__", n60).replace("__SQUARE__", square).replace("__LOG_DIR__", td))
+                   .replace("__REAL_N60__", n60).replace("__SQUARE__", square).replace("__LOG_DIR__", td.replace("\\", "/")))
             cls.r = rows(compile_and_run(src))
 
     def test_early_window(self) -> None:
