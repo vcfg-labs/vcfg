@@ -2,13 +2,13 @@
 """scanout_share in plugin_load against the FG path of the start: first-start preseed and the memo step.
 
 The preseed (scanout-<title>.early + the one-shot scanout-<title>.seeded stamp, CUSA18723 family, issue #81) is for the
-canvas path only. The base PS4 default of the same family is CLASSIC (cv_base_classic_title), so the path must be decided
-before the preseed. The code of plugin_load is compiled here unchanged on files held in memory: the boot marker step, the
+canvas path only, so the path must be decided before the preseed. Owner 2026-12-22 (every title is AUTO): the family has no
+built-in classic default any more, AUTO is a canvas start as NEW is. The code of plugin_load is compiled here unchanged on files held in memory: the boot marker step, the
 block from the path decision to the end of the memo step, and the reserve step. Only the canvas choice between the last
-two is a model: base PS4 NEW = canvas, every other start = no canvas or no reserve.
+two is a model: CLASSIC = no canvas, NEW and AUTO without a memo = canvas (a Pro start: no reserve).
 
-  base PS4 AUTO / CLASSIC   no .early, no .seeded, no reserved start
-  base PS4 NEW              preseed as before, once; not after a failed start, in safe state 2 or with the flag off
+  base PS4 CLASSIC          no .early, no .seeded, no reserved start
+  base PS4 AUTO / NEW       preseed as before, once; not after a failed start, in safe state 2 or with the flag off
   PS4 Pro (every FG PATH)   never a preseed
   .early after a failed start, base PS4: dropped only when the failed start had taken the reserve (safe-<title>.boot says
   'R'), whatever path the current start has; on a Pro every failed start counts, as before
@@ -79,7 +79,7 @@ static int ps4_stat(const char *p, Ps4Stat *st) { int i = vf_find(p); if (i < 0)
 
 static const char *g_title_id = "";
 static struct { int fg_path, reg_mode, shave_mode, fg_ver, target_hz, fg_mult; } g_cfg;
-static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_safe_early, g_safe_st_boot, g_fgp_base, g_canvas_mode;
+static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_safe_early, g_safe_st_boot, g_canvas_mode;
 static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_held, g_ss_load_measured;
 static int g_adapt_early_crashes, g_adapt_oom_fg_off;
 static int g_ov_only, g_vq_on;   /* issue #41 overlay only (main.c): off here, as before the port */
@@ -120,41 +120,38 @@ static void fresh(const char *title, int neo, int early)
 static void start(int fg_path, int end)
 {
     g_cfg.fg_path = fg_path;
-    g_safe = g_safe_never = g_safe_early = g_fgp_base = g_ss_enabled = g_ss_prev_fail = g_ss_prev_took = g_ss_memo_boot = 0;
+    g_safe = g_safe_never = g_safe_early = g_ss_enabled = g_ss_prev_fail = g_ss_prev_took = g_ss_memo_boot = 0;
     g_ss_miss_new = g_ss_held = g_canvas_mode = 0; g_ss_prev_boot_sec = -1; logbuf[0] = 0; seen_fp = -1;
     boot(8);
     if (end == OK && g_safe_early) { safe_marker(2); if (!g_ss_miss_new) ss_miss_drop(); }   /* frame 120 */
     if (end == CRASH) put(LOG_DIR "/crash-%s.txt");
 }
-static void preseed(const char *title)
+static void preseed(const char *title, int cv)   /* cv: the canvas path, NEW or AUTO */
 {
-    static const int base_classic[] = { FGP_AUTO, FGP_CLASSIC };
-    for (int i = 0; i < 2; i++) {
-        fresh(title, 0, 0);
-        start(base_classic[i], OK);
-        CHECK(seen_fp == FGP_CLASSIC && !EARLY && !STAMP && !g_ss_memo_boot && !g_ss_held);
-        start(FGP_NEW, OK);   /* the stamp is still unused when the player picks NEW */
-        CHECK(seen_fp == FGP_NEW && EARLY && STAMP && g_ss_held);
-    }
-    ss_memo_drop(); start(FGP_NEW, OK);
+    fresh(title, 0, 0);
+    start(FGP_CLASSIC, OK);
+    CHECK(seen_fp == FGP_CLASSIC && !EARLY && !STAMP && !g_ss_memo_boot && !g_ss_held);
+    start(cv, OK);   /* the stamp is still unused when the player leaves CLASSIC */
+    CHECK(seen_fp == cv && EARLY && STAMP && g_ss_held);
+    ss_memo_drop(); start(cv, OK);
     CHECK(!EARLY && STAMP && !g_ss_held);    /* once only */
     fresh(title, 0, 0);
-    start(FGP_AUTO, SILENT); start(FGP_NEW, OK);
+    start(FGP_CLASSIC, SILENT); start(cv, OK);
     CHECK(!EARLY && !STAMP && !g_ss_held);   /* not after a failed start ... */
-    start(FGP_NEW, OK);
+    start(cv, OK);
     CHECK(EARLY && STAMP && g_ss_held);      /* ... but the next one */
     fresh(title, 0, 0);
-    safe_state_write(2); start(FGP_NEW, OK);
+    safe_state_write(2); start(cv, OK);
     CHECK(g_safe_never && !EARLY && !STAMP);
     fresh(title, 0, 0);
-    deny_stamp = 1; start(FGP_NEW, OK); deny_stamp = 0;
+    deny_stamp = 1; start(cv, OK); deny_stamp = 0;
     CHECK(!EARLY && !g_ss_held);
-    flag_on = 0; start(FGP_NEW, OK); flag_on = 1;
+    flag_on = 0; start(cv, OK); flag_on = 1;
     CHECK(!EARLY && !STAMP && !g_ss_held);
     for (int path = FGP_AUTO; path <= FGP_CLASSIC; path++) {
         fresh(title, 1, 0);
         start(path, OK);
-        CHECK(seen_fp == path && !g_fgp_base && !EARLY && !STAMP);
+        CHECK(seen_fp == path && !EARLY && !STAMP);
     }
 }
 static void memo_step(const char *title)
@@ -221,7 +218,7 @@ static void memo_step(const char *title)
 int main(void)
 {
     static const char *const fam[] = { "CUSA18723", "CUSA18742", "CUSA28863" };
-    for (unsigned i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) { preseed(fam[i]); memo_step(fam[i]); }
+    for (unsigned i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) { preseed(fam[i], FGP_NEW); preseed(fam[i], FGP_AUTO); memo_step(fam[i]); }
     memo_step("CUSA08519");   /* the memo step is for every title, the preseed is not */
     for (int path = FGP_AUTO; path <= FGP_CLASSIC; path++) {
         fresh("CUSA08519", 0, 0);
@@ -246,13 +243,12 @@ def main():
     assert pro.count("g_ss_memo_boot = 0;") == 3 and pro.count("g_canvas_mode = ") == 3
     src = (PRELUDE + cut(MAIN, "static int ss_want(", "#define SS_MEMO_STEPS") + cut(MAIN, "enum { SS_NONE = 0,", "/* frame-120 refusal:")
            + cut(MAIN, "static int ss_boot_demote(", "\n") + "\n" + '#define ISSUE81_FAMILY "CUSA18723"\n'
-           + func(HOOKS, "static inline int __attribute__((unused)) cv_base_classic_title(void)")
            + func(HOOKS, "static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)")
            + cut(MAIN, "static void ss_memo_path(", "/* safe_refuse / ladder_memo_classic_step4, once per launch")
            + cut(MAIN, "static void safe_path(", "\n// adapt ini line l sets key")
            + "static void boot(int m)\n{\n        const int m_cfg = m;\n        {\n" + marker + "        }\n        " + block
            + "        seen_fp = fp;\n        if (g_is_neo > 0) g_ss_memo_boot = 0;\n"
-           + "        g_canvas_mode = m == 8 && fp == FGP_NEW;\n" + reserve + "}\n" + TAIL)
+           + "        g_canvas_mode = m == 8 && fp != FGP_CLASSIC;\n" + reserve + "}\n" + TAIL)
     OUT.mkdir(parents=True, exist_ok=True)
     c, bc = OUT / "t.c", OUT / "t.bc"
     c.write_text(src, encoding="utf-8", newline="\n")

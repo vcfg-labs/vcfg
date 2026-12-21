@@ -24,6 +24,7 @@ C. Launcher: fg_path round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini ->
 D. The real decision block of plugin_load, compiled unchanged, plays starts of one title on files held in memory: under
    AUTO a memo boots classic for every fg_ver / target_hz / fg_mult, with and without the pool flag, base PS4 and Pro.
    The CUSA09171 case is replayed with the real frame-120 gate, refusal and ladder: memo, toast, classic at the next start.
+   The titles of the former base PS4 classic default start on the new mode, and on classic with a memo, as every title.
 """
 import json
 import pathlib
@@ -334,57 +335,10 @@ int main(void)
 }
 '''
 check("P: OK" in run_c("engsel_pin", CP), "A: fgp_pin_classic drops NEW only on a Pro pinned title")
-# #81: base PS4 classic default for the CUSA18723 family (cv_base_classic_title): AUTO only, base PS4 only
-CB = r"""
-#include <stdio.h>
-#include <string.h>
-#include "fgpath.h"
-int main(void)
-{
-    const char *w; int bad = 0;
-    if (fgp_base_classic(FGP_AUTO, 0, 1, &w) != FGP_CLASSIC || !w ||
-        strcmp(w, "title defaults to classic 2.36 on a base PS4")) bad = 1;
-    if (fgp_base_classic(FGP_AUTO, 1, 1, &w) != FGP_AUTO || w) bad = 1;         /* PS4 Pro: unchanged */
-    if (fgp_base_classic(FGP_AUTO, 0, 0, &w) != FGP_AUTO || w) bad = 1;         /* not listed */
-    if (fgp_base_classic(FGP_NEW, 0, 1, &w) != FGP_NEW || w) bad = 1;           /* launcher NEW wins */
-    if (fgp_base_classic(FGP_CLASSIC, 0, 1, &w) != FGP_CLASSIC || w) bad = 1;   /* launcher CLASSIC: no reason */
-    printf(bad ? "BC: FAILED\n" : "BC: OK\n");
-    return bad;
-}
-"""
-check("BC: OK" in run_c("engsel_base", CB), "A: fgp_base_classic turns AUTO into CLASSIC only on a base PS4 listed title")
-_dh0 = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
-_i_bct = _dh0.index("static inline int __attribute__((unused)) cv_base_classic_title(void)")
-BCT = r"""
-#include <stdio.h>
-#include <string.h>
-#include "../../overlay/title_families.h"
-static const char *g_title_id;
-""" + _dh0[_i_bct:_dh0.index("\n}\n", _i_bct) + 3] + r"""
-int main(void)
-{
-    static const char *const on[] = { "CUSA18723", "CUSA18742", "CUSA28863",
-                                      "CUSA17419", "CUSA17416", "CUSA18007", "CUSA16490", "CUSA16596" };
-    static const char *const off[] = { "CUSA08519", "CUSA03041", "CUSA08532", "CUSA08568",
-                                       "CUSA16734", "CUSA16725", "CUSA18278", "CUSA16579", "CUSA13801", "CUSA05571", "" };
-    int bad = 0;
-    for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) { g_title_id = on[i]; bad |= !cv_base_classic_title(); }
-    for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) { g_title_id = off[i]; bad |= cv_base_classic_title(); }
-    printf(bad ? "BCT: FAILED\n" : "BCT: OK\n");
-    return bad;
-}
-"""
-check("BCT: OK" in run_c("engsel_base_list", BCT),
-      "A: the base PS4 classic default lists four more titles; CUSA16596 without the rest of its family")
-_m0 = MAIN_C.replace("\r\n", "\n")
-_i_pin = _m0.find("fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why)")
-_i_base = _m0.find("fg_want = fgp_base_classic(fg_want, g_is_neo, m == 8 && !g_bench_enabled && cv_base_classic_title(), &fgp_base_why);")
-_i_eff = _m0.find("int fp = fgp_effective(fg_want, g_is_neo, m, g_bench_enabled, &fgp_why);")
-check(0 <= _i_pin < _i_base < _i_eff, "B: plugin_load applies the base PS4 classic default after the pin, before fgp_effective")
-check(_m0.count("cv_base_classic_title()") == 1, "B: cv_base_classic_title used once (plugin_load)")
-check("if (g_fgp_want != FGP_AUTO && !g_fgp_base)" in func(_m0, "static void ladder_finish_frame120(uint32_t handle)"),
-      "B: the LADDER line has no [fg_path CLASSIC honoured] prefix for the built-in base PS4 default")
-check("g_fgp_base = fgp_base_why != 0;" in _m0, "B: g_fgp_base set from the base PS4 default only")
+# The base PS4 classic default (#81: cv_base_classic_title / fgp_base_classic, CUSA18723 and CUSA17419 families, CUSA16490,
+# CUSA16596) is gone: owner 2026-12-22, "every title is AUTO". Part D plays those titles; its old asserts went with the list
+for _f in ("main.c", "fgpath.h", "debug_hooks.h"):
+    check(not re.search(r"base_classic|g_fgp_base", (SRC / _f).read_text(encoding="utf-8")), f"B: no built-in classic default in {_f}")
 _dh = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
 check('strcmp(g_title_id, "CUSA13801") == 0' in _dh.split("cv_pro_classic_pin_title")[1][:120], "A: CUSA13801 is pinned to classic on Pro")
 check("fgp_pin_classic(g_cfg.fg_path, g_is_neo, cv_pro_classic_pin_title(), &fgp_pin_why)" in MAIN_C.replace("\r\n", "\n"), "B: plugin_load applies the pin before fgp_effective")
@@ -421,7 +375,7 @@ io = io[:io.index("#if defined(CV_C236)")]
 check("if (d == GBM_WRITE && g_fgp == FGP_NEW)" in io and io.index("g_fgp == FGP_NEW") < io.index("busy_memo_write()"),
       "B: NEW writes no busy memo")
 lad = func(MAIN_C, "static void ladder_finish_frame120(uint32_t handle)")
-check("if (g_fgp_want != FGP_AUTO && !g_fgp_base)" in lad and lad.count("step, tag, fgp_pre, why,") == 2, "B: the LADDER line names a non-AUTO choice")
+check("if (g_fgp_want != FGP_AUTO)\n" in lad and lad.count("step, tag, fgp_pre, why,") == 2, "B: the LADDER line names a non-AUTO choice")
 check('"classic 2.36 from plugin_load (launcher FG path CLASSIC 2.36)"' in lad, "B: ladder reason for CLASSIC")
 check("c->fg_path        = 0;" in func(MAIN_C, "static void cfg_defaults(fg_config_t *c)") and
       "c->pro_try        = 0;" in func(MAIN_C, "static void cfg_defaults(fg_config_t *c)"), "B: cfg_defaults sets fg_path / pro_try")
@@ -558,7 +512,7 @@ static int g_ladder_canvas_boot, g_ladder_classic_boot, g_ladder_memo_boot, g_la
 static char g_ladder_memo_line[192], g_cv_fail_tag[64];
 static size_t g_cv_fail_need, g_cv_fail_free, g_cv_fail_short;
 static uint32_t g_cv_short_10th_mb, g_bw, g_bh;
-static int g_fgp_base __attribute__((unused));
+static int g_fgp_base __attribute__((unused));   /* only the sources before the list was removed use it */
 static int (*g_late60_fallback)(uint32_t);
 static int late60_fallback_write(uint32_t f) { (void)f; return 0; }
 enum { SS_NONE = 0, SS_TAKE, SS_DROP, SS_DROP_CLASSIC };
@@ -675,6 +629,21 @@ static void memo_rule(void)
     }
     /* the crash guard list stays: classic without a memo */
     for (int neo = 0; neo <= 1; neo++) EACH_INI(FGP_AUTO) { fresh("CUSA06534", neo, 1); boot(); CHECK(!g_canvas_mode); }
+}
+/* AUTO-3: the titles of the former built-in classic default (owner 2026-12-22: every title is AUTO) */
+static void former_list(void)
+{
+    static const char *const t[] = { "CUSA18723", "CUSA18742", "CUSA28863", "CUSA17419", "CUSA17416", "CUSA18007", "CUSA16490", "CUSA16596" };
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) for (int pf = 0; pf <= 1; pf++) for (int hfr = 0; hfr <= 1; hfr++) {
+        ini(FGP_AUTO, hfr, hfr ? 120 : 60, hfr ? 4 : 2);
+        fresh(t[i], 0, pf); boot();
+        CHECK(g_canvas_mode && g_fgp == FGP_AUTO && g_auto_route && g_np.on == pf);   /* the new mode first */
+        put(MEMO, "CANVAS LOWMEM need=0x1b10000 free=0x200000 short=0x1910000 (25.1MB) fmt=0x80000000 1920x1080 neo=0\n");
+        boot();
+        CHECK(!g_canvas_mode && g_ladder_memo_boot && !g_np.on);   /* a memo, also one from before: classic */
+        ini(FGP_CLASSIC, 0, 60, 2); fresh(t[i], 0, pf); boot();
+        CHECK(!g_canvas_mode && strstr(boot_log, "the launcher's FG path CLASSIC 2.36"));
+    }
 }
 /* classic runs, the ini asks for L3 x4 at 120 Hz: the menu rows and the "options effective" line name what really runs */
 static void classic_status(void)
@@ -807,6 +776,7 @@ D_MAIN = r'''
 int main(void)
 {
     memo_rule();
+    former_list();
     classic_status();
     case_09171();
     printf(fails ? "D: FAILED (%d)\n" : "D: OK\n", fails);

@@ -172,10 +172,11 @@ def test_launcher(tmp):
 def test_engines():
     cls = body(read(CLS), "static void ses_collect(VcfgSession *s, uint64_t now_us)\n{")
     for tok in ("UNSUPPORTED_TITLE", "CRASH_GUARD_FG_OFF", "SAFE_GIVEN_UP", "PRO_CLASSIC_STRIKE", "RES_REJECT_%uX%u",
-                "PRO_RES_TO_CLASSIC", "FG_PIN_CLASSIC", "FG_BASE_CLASSIC"):
+                "PRO_RES_TO_CLASSIC", "FG_PIN_CLASSIC"):
         assert '"%s"' % tok in cls, tok
+    # owner 2026-12-22 (every title is AUTO): no built-in classic default, no token for it; 2.37-beta21 still sends it (doc)
+    assert "FG_BASE_CLASSIC" not in cls
     assert "vs_reason_from_inert(ar, inert, s->w, s->h);" in cls
-    assert cls.index("vs_reason_from_inert(ar, inert") < cls.index('"FG_BASE_CLASSIC"'), "a not-running reason wins"
     assert cls.index("UNSUPPORTED_TITLE") < cls.index("RES_REJECT_") < cls.index("vs_reason_from_inert")
     assert "vs_str(s->apply_reason, sizeof(s->apply_reason), ar);" in cls
     pro = body(read(PRO), "static void ses_collect(VcfgSession *s, uint64_t now_us)\n{")

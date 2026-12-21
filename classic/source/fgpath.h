@@ -48,16 +48,6 @@ static inline int fgp_pin_classic(int want, int neo, int pinned, const char **wh
     return drop ? FGP_CLASSIC : want;
 }
 
-// Base PS4, title listed by cv_base_classic_title: AUTO starts as FG PATH CLASSIC (classic 2.36 from plugin_load, no
-// canvas, no netpool). An explicit launcher NEW / CLASSIC is kept, a PS4 Pro is unchanged. *why set only when AUTO
-// was turned into CLASSIC.
-static inline int fgp_base_classic(int want, int neo, int listed, const char **why)
-{
-    int take = want == FGP_AUTO && neo <= 0 && listed;
-    if (why) *why = take ? "title defaults to classic 2.36 on a base PS4" : 0;
-    return take ? FGP_CLASSIC : want;
-}
-
 // plugin_load, in its order (test_engsel.py: every input).
 static inline int fgp_np_install_ok(int m, int bench, int fp) { return m == 8 && !bench && fp != FGP_CLASSIC; }
 static inline int fgp_canvas_mode(int m, int bench, int cls_title, int np_canvas, int fp)
