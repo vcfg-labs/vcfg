@@ -165,7 +165,8 @@ HARNESS_C = r"""
 
 typedef int64_t off_t;
 typedef struct { void *FunctionPtr; } Detour;
-static int scePthreadGetthreadid(void) { return 1001; }
+static int g_sim_tid = 1001;
+static int scePthreadGetthreadid(void) { return g_sim_tid; }
 int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize);
 
 extern void *memset(void *, int, size_t);

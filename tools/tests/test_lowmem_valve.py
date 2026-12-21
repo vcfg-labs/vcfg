@@ -2477,10 +2477,13 @@ static void test_own_alloc_multithread_and_shave_tail(void)
     ASSERT(own_alloc_now() == 0);
     g_fake_tid = 1001;
 
-    /* 3) E1 live shave-tail regression: release_early_mem / free_dm_block and crisis_release_mid_reserve
-       inside an active shaved arena tail must NOT steal or corrupt the game's shaved flex tail */
+    /* 3) E1 live shave-tail regression (Case B: debug_hooks.h:2713):
+       g_pre_mem_phys [0x3F800000, 0x40000000) lies completely INSIDE [shave_cut, se_end).
+       release_early_mem() and live crisis_release_mid_reserve() must truly free our DM block
+       and leave the game's shaved flex tail untouched (g_flex_vmap_n == 1, orig_len == 0xFF8000u). */
     sim_reset(0x40000000u);
     reset_shave_state();
+    g_fake_tid = 2002;
     own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
@@ -2488,27 +2491,54 @@ static void test_own_alloc_multithread_and_shave_tail(void)
     long pre_e1 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F008000u, 0x4000u, 3, &pre_e1) == 0);
     own_alloc_dec();
+    g_fake_tid = 1001;
     long p_e1 = 0;
-    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0xDFE000u, 0x4000u, 3, &p_e1) == 0);
-    ASSERT(g_shave_n == 1 && g_shaves[0].real_len == 0x7F8000u && g_shaves[0].orig_len == 0xDFE000u);
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0xFF8000u, 0x4000u, 3, &p_e1) == 0);
+    ASSERT(g_shave_n == 1 && g_shaves[0].real_len == 0x7F8000u && g_shaves[0].orig_len == 0xFF8000u);
     void *va_e1 = (void *)0x1209000000ULL;
-    ASSERT(sceKernelMapDirectMemory(&va_e1, 0xDFE000u, 0x33, 0x10, p_e1, 0x4000u) == 0);
+    ASSERT(sceKernelMapDirectMemory(&va_e1, 0xFF8000u, 0x33, 0x10, p_e1, 0x4000u) == 0);
     ASSERT(g_flex_vmap_n == 1);
     long tail_phys_before = g_flex_vmap[0].phys_start;
     uintptr_t tail_va_before = g_flex_vmap[0].va_start;
     uintptr_t tail_ve_before = g_flex_vmap[0].va_end;
+    /* Hold an active own_alloc on another plugin thread while calling release_early_mem on tid 1001 */
+    g_fake_tid = 2002;
+    own_alloc_inc();
+    g_fake_tid = 1001;
+    ASSERT(own_alloc_now() == 0);
     g_mbuf_state = 1;
     release_early_mem();
-    ASSERT(g_pre_mem == NULL && g_own_alloc == 0 && g_own_alloc_ovf == 0);
-    ASSERT(g_shave_n == 1 && g_flex_vmap_n == 1 &&
+    ASSERT(g_pre_mem == NULL);
+    ASSERT(g_shave_n == 1 && g_shaves[0].orig_len == 0xFF8000u && g_flex_vmap_n == 1 &&
            g_flex_vmap[0].phys_start == tail_phys_before &&
            g_flex_vmap[0].va_start == tail_va_before &&
            g_flex_vmap[0].va_end == tail_ve_before);
-    crisis_release_mid_reserve();
-    ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
-    ASSERT(g_shave_n == 1 && g_flex_vmap_n == 1 &&
+    /* Verify our [0x3F800000, 0x40000000) block was truly released in the DM simulator */
+    long chk_p = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &chk_p) == 0 &&
+           chk_p == 0x3F800000L);
+    /* Re-arm g_pre_mem live inside Case B [shave_cut, se_end) and test crisis_release_mid_reserve() */
+    g_pre_mem_phys = chk_p;
+    g_pre_size = 0x800000u;
+    g_pre_mem = NULL;
+    ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
+    g_mbuf_state = 1; g_canvas_mode = 0; g_handle = 1; g_ext_attr_slot = 1;
+    g_ngame = 2; g_mbase = 2; g_nbuf = 3; g_flips = 265; g_gpu_state = 1;
+    g_pre_work = NULL; g_work = NULL; g_pre_work_phys = 0; g_pre_work_sz = 0;
+    g_crisis_release_done = 0; g_crisis_release_attempts = 0; g_crisis_release_busy = 0;
+    ASSERT(crisis_release_mid_reserve() == 1);
+    ASSERT(g_pre_mem == NULL && g_pre_mem_phys == 0 && g_pre_size == 0);
+    ASSERT(g_shave_n == 1 && g_shaves[0].orig_len == 0xFF8000u && g_flex_vmap_n == 1 &&
            g_flex_vmap[0].phys_start == tail_phys_before &&
            g_flex_vmap[0].va_end == tail_ve_before);
+    chk_p = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &chk_p) == 0 &&
+           chk_p == 0x3F800000L);
+    ASSERT(raw_sceKernelReleaseDirectMemory(chk_p, 0x800000u) == 0);
+    g_fake_tid = 2002;
+    own_alloc_dec();
+    g_fake_tid = 1001;
+    ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
 }
 
 int main(void)
