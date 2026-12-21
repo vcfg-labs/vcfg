@@ -22,7 +22,8 @@ import cadence_rig as rig   # noqa: E402
 PINNED = pathlib.Path(__file__).resolve().parent / "fixtures" / "cadence_default.txt"
 FRAMES, WINDOW = 600, 120
 # (CPU us, GPU us after the submit). "own" titles limit themselves to 30 fps, "paced" ones are held by our pacer.
-FAST, SLOW, NATIVE60 = (10000, 6000), (41300, 8000), (8000, 6000)
+# The GPU share is what the console shows: our frame is finished before the game hands over the next one (busy skips 0).
+FAST, SLOW, NATIVE60 = (10000, 3000), (41300, 8000), (8000, 4000)
 OWN30 = dict(limit_us=33366.7)
 SCENES = [
     ("60 Hz x2, game limits itself to 30", 60, FAST, dict(mult=2, nmid=1, **OWN30)),

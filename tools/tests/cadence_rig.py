@@ -174,6 +174,7 @@ static uint32_t g_lt_n[4];
 #define LT_DCB2_DW 0x200u
 static uint32_t gpu_mem[0x8000 / 4];
 static uint8_t *g_gpu = (uint8_t *)gpu_mem;
+#define CC_MON_POLL_US 500u
 #define PLL_LEAD_US  @PLL_LEAD@
 #define PLL_LATCH_US @PLL_LATCH@
 
@@ -251,7 +252,10 @@ static uint32_t cc_pending_flips(void) { return g_cur_pending_flips; }
 static int pace_timer_on(void) { return pace_timer_cfg; }
 static void pace_hz(uint32_t hz);
 static void pace_30(void) { pace_hz(30); }
-static int pacefix_pre_auto(void) { return !g_pcopy_on; }
+static int g_slotplan_cfg;
+#define CV_GOV_FULL 0u
+static uint32_t cv_gov_tier;
+static MidLru g_mid_lru;
 
 /* ---- the rest of the hook: nothing here decides about time ---- */
 typedef struct { int busy; } Scr;
@@ -302,6 +306,8 @@ static uint8_t *cv_ctl = cv_ctl_mem;
 static int g_cv_720;
 static uint64_t bound[4][CV_SLOT_BYTES / 4];   /* the address a T# of the slot's table points at */
 static uint32_t slot_nm[4];
+static int last_canvas = -1, cur_cold;
+static uint32_t busy_skips;
 static void bind_texture(uint32_t *t, uint64_t a)
 {
     uint32_t off = (uint32_t)((uint8_t *)t - cv_ctl), s = off / CV_SLOT_BYTES;
@@ -343,6 +349,11 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
                                    uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
 {
     (void)out; (void)B; (void)pitch; (void)tile; (void)seq; (void)dt_us; (void)route; (void)handle; (void)tail;
+    /* canvas_build_locked: the frame before is still on the GPU -> a native frame; the frame after a gap is cold (the
+       generated frames are copies of the new real one) */
+    if (last_canvas >= 0 && gpu_done_frame < last_canvas) { busy_skips++; return 0u; }
+    cur_cold = last_canvas != cur_frame - 1;
+    last_canvas = cur_frame;
     slot_nm[slot] = n_mids_out;
     cv_pend_c236 = use_c236 && n_mids_out == 1u;
     ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] = mid_indices[0];
@@ -358,7 +369,7 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
     return canvas_build_multi(out, B, &mid, 1u, pitch, tile, slot, seq, dt_us, route, handle, &mid_index, tail);
 }
 static uint32_t cur_slot;
-static void push_job(int game_buf)
+static void push_job(int game_buf)   /* cur_nm 0: a native frame */
 {
     Job *j = &jq[jw++ % JMAX];
     memset(j, 0, sizeof(*j));
@@ -373,7 +384,7 @@ static void push_flip(int buf, int ready)
     if (qn >= QMAX) { printf("ERR queue\n"); exit(4); }
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
     f.kind = is_mid(buf) ? ++cur_kind : 0;
-    f.t_q16 = is_mid(buf) ? mid_phase(cur_slot, buf) : 65536u;
+    f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
     q[qn++] = f;
     if (qn > qpeak) qpeak = qn;
     if (qn > @FIFO@) over_n++;
@@ -421,7 +432,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     void **dcb = NULL, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = NULL, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
     uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
     uint32_t slot = g_flips & 3u, n = 0, flip_idx = index, show_idx = index, mid2_flip_idx = 0, mid3_flip_idx = 0, ncount = 1;
-    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, fss = -1;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fss = -1;
     uint32_t hold_mid_us = 0; uint64_t shq_wait = 0, ft_own_us = 0;
     (void)ncount; (void)ft_own_us; (void)n;
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
@@ -437,6 +448,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     }
     int pace_p2 = (int)prev2, pace_p1 = (int)prev;
     prev2 = prev; prev = index;
+    @GNM_NATIVE@
     static int last_show = -1;
     int pace_pre = (g_cfg.pace_order == 1) ? 1 : (g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();
     @GNM_TAIL@
@@ -452,13 +464,19 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     const int64_t arg = 0;
     uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
     uint32_t *mine = dummy_dcb;
-    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0;
     uint32_t hold_mid_us = 0;
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
     @VO_CANVAS@
     }
     int pace_p2 = (int)prev2, pace_p1 = (int)prev;
     prev2 = prev; prev = u_idx;
+    if (n == 0 && g_canvas_mode) {   /* the end of the hook: the game's own flip */
+        g_vo_last_submit_enter_t = sceKernelGetProcessTime();
+        push_job((int)u_idx);
+        vo_submit_flip_raw(handle, index, mode, arg);
+        return;
+    }
     static int vo_last_show = -1;
     int pace_pre = (g_cfg.pace_order == 1) ? 1 : (g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();
     @VO_TAIL@
@@ -492,6 +510,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
     use_c236 = (uint32_t)A("c236", 0);
+    cv_gov_tier = (uint32_t)A("tier", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
     static double cpu_us[1 << 16], gpu_us[1 << 16];
@@ -527,7 +546,7 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2]);
-    printf("E stall_us %llu qpeak %d over %u regime %d\n", (unsigned long long)(stall_ns / 1000), qpeak, over_n, g_hfr_60_regime);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u\n", (unsigned long long)(stall_ns / 1000), qpeak, over_n, g_hfr_60_regime, busy_skips);
     return 0;
 }
 """
@@ -556,8 +575,15 @@ def source(root: pathlib.Path = ROOT) -> str:
     fns = [func(m, x) for x in names]
     canvas_pair = "static void pll_canvas_pair(" in m
     if canvas_pair:
-        fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_done(uint64_t done_us)\n{"))
-        fns += [func(m, "static void pll_canvas_done(uint64_t done_us)\n{"), func(m, "static void pll_canvas_pair(")]
+        fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_pair("))
+        fns.append(func(m, "static void pll_canvas_pair("))
+        planner = "static uint32_t slotplan_pair(" in m
+    if canvas_pair and planner:
+        fns.insert(fns.index(func(m, "static uint32_t fg_eff_mult_now(void)\n{")),
+                   between(m, "// ---- slot planner (slot_plan.h) ----", "static uint32_t fg_eff_mult_now(void)\n{"))
+        fns += [func(m, x) for x in ("static uint32_t slotplan_pair(", "static uint32_t slotplan_mid(",
+                                     "static void slotplan_built(", "static void slotplan_pace(")]
+    fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
     fns.insert(0, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
     gnm_canvas = between(m, "                if (g_canvas_mode) {\n                    if (can_fg8 && want_fg) {",
                          "                } else if (can_fg8 && want_fg) {", fi)
@@ -574,12 +600,14 @@ def source(root: pathlib.Path = ROOT) -> str:
     phase = between(cl, "        uint32_t ft_fl = (ft_mode << 16)", "#endif", cl.index("#ifdef CV_FT_CTRL\n        uint32_t ft_fl"))
     native = between(cl, "canvas_scene_texture(t + 16, n_mids_out == 3u", ";") + ";"
     rep = {
-        "@INCLUDES@": '#include "slot_plan.h"' if (s / "slot_plan.h").exists() else "",
+        "@INCLUDES@": f'#include "slot_plan.h"\n#define FG_MULT_AUTO {_defs(m, "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
         "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),
         "@FT_CTRL@": _defs(plan, "CV_FT_CTRL"), "@FT_MID0@": _defs(plan, "CV_FT_MID0"), "@FT_MID1@": _defs(plan, "CV_FT_MID1"),
         "@PHASE_FUNCS@": func(cl, "static void canvas_set_phases(") if canvas_pair else "",
         "@CANVAS_DONE@": "pll_canvas_done(done_us);" if canvas_pair else "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
-        "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick, "@SETUP@": "",
+        "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick,
+        "@SETUP@": 'g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "",
+        "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
