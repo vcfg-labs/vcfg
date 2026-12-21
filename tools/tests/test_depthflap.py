@@ -45,8 +45,8 @@ def cl_fn(name: str) -> str:
 
 
 def cl_defines() -> str:
-    out = [ln for ln in CL.splitlines() if re.match(r"#define CV_Z_(BAD_NEW|PROVEN|BAD_PROVEN|STALE|FRESH)\b", ln)]
-    assert len(out) == 5, "CV_Z_* hysteresis / stale constants not in canvas_live.h (DEPTHFIX-b not applied)"
+    out = [ln for ln in CL.splitlines() if re.match(r"#define CV_Z_(BAD_NEW|PROVEN|STALE|FRESH)\b", ln)]
+    assert len(out) == 4, "CV_Z_* hysteresis / stale constants not in canvas_live.h (DEPTHFIX-b not applied)"
     return ("\n".join(out) + "\nstatic uint32_t cv_zbad, cv_zgood_gen, cv_zbad_gen = 0xffffffffu;\n"
             "static uint32_t cv_zstale, cv_zfresh, cv_zstale_gen = 0xffffffffu;\n")
 
@@ -57,7 +57,7 @@ MAIN = r"""
 static void session(const char *title, const char *ver)
 {
     memset((void *)&V, 0, sizeof(V)); memset((void *)&Z, 0, sizeof(Z)); memset(&GC, 0, sizeof(GC));
-    memset(&ZC, 0, sizeof(ZC)); memset(&ZP, 0, sizeof(ZP)); memset(ZR, 0, sizeof(ZR)); g_zr_next = 0;
+    memset(&ZP, 0, sizeof(ZP)); memset(ZR, 0, sizeof(ZR)); g_zr_next = 0;
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0;
     g_gvc_req = 0; g_gvc_vgood = g_gvc_zgood = 0; g_taa_depth = 0;
@@ -86,13 +86,13 @@ int main(void)
     ASSERT(!drop);                                   /* before: dropped at frame 30 of the menu */
     ASSERT(cv_zcheck(1, 2u) == 0);                   /* gameplay again: the run is over */
     for (int i = 1; i <= 900 && !drop; i++) if ((drop = cv_zcheck(0, 2u)) != 0) at = (uint32_t)i;
-    ASSERT(drop == 900u && at == 900u);                     /* proven: only a 30 s run drops it */
+    ASSERT(drop == 0u);                                      /* 3e86c653: proven depth never dropped by cv_zcheck (stale handles it) */
     drop = 0;
     for (int i = 1; i <= 30 && !drop; i++) if (cv_zcheck(0, 4u)) { drop = 1; at = (uint32_t)i; }
     ASSERT(drop && at == 30u);                       /* a new generation (new / seeded target): 30 as before */
     for (int i = 0; i < 29; i++) ASSERT(cv_zcheck(1, 6u) == 0);
     for (int i = 1; i <= 30; i++) { uint32_t r = cv_zcheck(0, 6u); ASSERT(i < 30 ? r == 0 : r == 30u); }
-    printf("A canvas: proven target (>= 30 plausible) kept through a 60-frame menu, dropped after 900; new target after 30\n");
+    printf("A canvas: proven target (>= 30 plausible) kept through 60- and 900-frame runs (3e86c653); new target after 30\n");
 
     /* B. reversed Z from a menu frame; not taken; decided once */
     tg_reset_fs();
@@ -182,8 +182,6 @@ int main(void)
     ASSERT(GC.v.ok && GC.z.ok && V.ok && V.seeded && strstr(fs_get(F08519), "\nz 08a2710000 "));
     sim_now += 11000000u; tick(1);                   /* gameplay: the depth seeded again within 10 s */
     ASSERT(Z.ok && Z.seeded && Z.zrev == 1);
-    __atomic_store_n(&V.c_gen, V.gen, __ATOMIC_RELEASE);
-    V.c_good0 = g_gvc_vgood;
     for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
     tick(1);
     ASSERT(mv_confirmed_holding() == 1);             /* LOCK right away, with the cached targets */
@@ -203,8 +201,6 @@ int main(void)
     tg_reset_fs(); fs_put(F08519, both);
     session("CUSA08519", "01.32");
     tick(1);
-    __atomic_store_n(&V.c_gen, V.gen, __ATOMIC_RELEASE);
-    V.c_good0 = g_gvc_vgood;
     for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
     tick(1);
     ASSERT(mv_confirmed_holding() == 1 && !z_stale_now());
@@ -218,26 +214,51 @@ int main(void)
     ASSERT(!z_stale_now() && mv_confirmed_holding() == 1);
     printf("F stale: proven target implausible 90 frames -> rescan allowed (target kept), 30 plausible end it; "
            "another generation clears it; MSAA geometry pass not picked\n");
-    /* G. P1 #9: DRS in-place depth resize keeps Z.id and updates Z.w/Z.h on complete game scans; fmt/MSAA drop identity */
+    /* G. A.7: DRS 2-scan hysteresis, exact-match priority (no flap), CV_Z_PROVEN kept (Z.gen unchanged),
+       and format/tile/MSAA mismatch drop */
     log_clear();
     Z.ok = 1; Z.id = 1; Z.addr = 0x8a2710000ull; Z.w = 1920u; Z.h = 1080u; Z.zrev = 1;
     Z.d.depth = 1; Z.d.fmt = 3u; Z.d.pitch = 1920u; Z.d.tile = 0u; Z.id_miss = 1u;
-    uint32_t g0 = Z.gen;
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
+    uint32_t g0 = Z.gen, ds0 = Z.drs_seq;
+    for (int i = 0; i < 35; i++) ASSERT(cv_zcheck(1, g0) == 0);
+    ASSERT(cv_zgood_gen >= CV_Z_PROVEN);
     pm4_frame_t df;
     memset(&df, 0, sizeof(df));
     df.nrt = 1u;
     df.rt[0].base = Z.addr; df.rt[0].w = 1728u; df.rt[0].h = 972u;
     df.rt[0].d = Z.d;
     df.rt[0].zfunc[6] = 10u; /* GEQUAL z-tested draws */
+    /* 1st scan at 1728x972 must NOT resize yet */
     gvz_check_identity(&df, 1);
-    ASSERT(Z.ok == 1 && Z.id == 1 && Z.w == 1728u && Z.h == 972u && Z.id_miss == 0u && Z.gen == g0 + 2u);
+    ASSERT(Z.ok == 1 && Z.w == 1920u && Z.h == 1080u && Z.drs_n == 1u && Z.id_miss == 0u && Z.gen == g0 && Z.drs_seq == ds0);
+    ASSERT(!seen("DRS resized in place"));
+    /* 2nd consecutive scan at 1728x972 resizes via Z.drs_seq, keeps Z.gen (CV_Z_PROVEN stays intact), clears Z.id */
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 1 && Z.id == 0 && Z.w == 1728u && Z.h == 972u && Z.id_miss == 0u && Z.gen == g0 && Z.drs_seq == ds0 + 2u);
+    ASSERT(cv_zcheck(0, Z.gen) == 0 && cv_zgood_gen >= CV_Z_PROVEN);
     ASSERT(seen("DRS resized in place") && !seen("lost identity"));
-    /* Same address with MSAA flag must drop identity */
+    /* Same-frame dual-size bind (1728x972 + 1280x720) must keep 1728x972 without resizing or flapping */
     log_clear();
-    df.rt[0].flags = PM4RT_MSAA;
+    df.nrt = 2u;
+    df.rt[1] = df.rt[0]; df.rt[1].w = 1280u; df.rt[1].h = 720u;
+    gvz_check_identity(&df, 1);
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 1 && Z.w == 1728u && Z.h == 972u && Z.drs_n == 0u && Z.gen == g0 && Z.drs_seq == ds0 + 2u);
+    ASSERT(!seen("DRS resized in place") && !seen("lost identity"));
+    /* Format mismatch at exact address drops identity */
+    log_clear();
+    df.nrt = 1u;
+    df.rt[0].d.fmt = 1u;
     gvz_check_identity(&df, 1);
     ASSERT(Z.ok == 0 && Z.id == 0 && seen("lost identity"));
-    printf("G DRS resize: 1920x1080 -> 1728x972 updates Z.w/Z.h and keeps Z.id; MSAA at same address drops identity\n");
+    /* MSAA mismatch at same address drops identity */
+    log_clear();
+    Z.ok = 1; Z.id = 1; Z.d.fmt = 3u; Z.w = 1728u; Z.h = 972u;
+    df.rt[0].d.fmt = 3u; df.rt[0].flags = PM4RT_MSAA;
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 0 && Z.id == 0 && seen("lost identity"));
+    printf("G DRS resize: 2-scan hysteresis, exact-match dual-size safe, Z.gen/CV_Z_PROVEN kept, fmt/MSAA drop identity\n");
     printf("test_depthflap: all checks passed\n");
     return 0;
 }

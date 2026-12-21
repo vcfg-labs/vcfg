@@ -545,11 +545,15 @@ static int g_probe_diag = 0;                    // depth_probe lists the title: 
 // ZFG_REFRESH_US. Written by the IO thread (probe_scan), read by the submit thread: gen odd while being updated.
 #define ZFG_RESCAN_US   10000000u
 #define ZFG_REFRESH_US 120000000u
+#define ZDRS_POLL_US     5000000u
 static int g_zfg = 0;
+static volatile int g_zdrs_poll = 0;
 static struct {
-    volatile uint32_t gen;                       // even = stable
+    volatile uint32_t gen;                       // even = stable (identity changes)
+    volatile uint32_t drs_seq;                   // even = stable (in-place DRS w/h updates keep Z.gen)
     volatile int ok, want_scan, id;
     pm4_desc_t d; uint64_t addr; uint32_t w, h; int zrev;
+    uint32_t drs_w, drs_h, drs_n;                // IO thread: 2-scan DRS hysteresis
     uint32_t found, lost, id_miss;
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
     int seeded;                                              // the target came from gvcache (IO thread writes)
@@ -1977,7 +1981,7 @@ static void frame_begin(void)
     g_mcw.n = 0;                                 // memory-protection cache lives for one frame only
     // gv_scan: a scan in pieces stops at once when the search gave up or main gates it (FG inert / off, canvas stopped)
     if ((g_gvscan && g_scan_state == 1 && (g_scan_done || g_scan_blocked)) ||
-        (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && g_scan_state == 1)) {
+        (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE) && g_scan_state == 1)) {
         pm4_resume_abort(&R.rs); g_scan_state = 0;
     }
     int scan = g_scan_state == 1;
@@ -2083,7 +2087,7 @@ static void cs_now(pm4_csregs_t *o)
 // call is rewritten (returns 0). Calls of <= PM4_MAX_ENTRY entries do not come here: their path is the one before.
 static uint32_t gv_big_call(uint32_t count, void *dcb[], uint32_t *dcbSz, int is_flip)
 {
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE)) {
         if (CF_RUN()) camfol_defer(count, dcb, dcbSz);
         if (g_camraw) camraw_defer(count, dcb, dcbSz);
         return 0;
@@ -2132,7 +2136,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
     }
     if (!g_live || !count || !dcb || !dcbSz) return 0;
     if (count > PM4_MAX_ENTRY) return gv_big_call(count, dcb, dcbSz, is_flip);   // betafix G1 (was: return 0)
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE)) {
         if (CF_RUN()) camfol_defer(count, dcb, dcbSz);   // camnet: the camera CB's live address while LOCKED
         if (g_camraw) camraw_defer(count, dcb, dcbSz);   // camraw: the burst's list
         return 0;
@@ -2437,7 +2441,7 @@ void gv_scan_only_flip(void)
 
 static void gv_frame_end_walk(void)
 {
-    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE)) {
+    if (g_probe && __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE)) {
         if (g_camcb && (g_gcm || g_gcg)) __atomic_add_fetch(&R.frames, 1u, __ATOMIC_RELAXED);
         return;
     }
@@ -4327,6 +4331,7 @@ static void probe_scan(void)
             g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
             uint32_t zg = z_write_begin();
             Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0; Z.id_miss = 0u;
+            Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
             Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
             __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&Z.ok, ok, __ATOMIC_RELEASE);
@@ -5184,6 +5189,7 @@ static void gvc_seed_z(void)
 #ifdef PD_SLOTS
     uint32_t zg = z_write_begin();
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.id_miss = 0u;
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
     __atomic_store_n(&Z.id, !GC.fails && !GC.zfails, __ATOMIC_RELEASE);
     __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
@@ -5191,6 +5197,7 @@ static void gvc_seed_z(void)
 #else
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.id_miss = 0u;
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     __atomic_store_n(&Z.id, !GC.fails && !GC.zfails, __ATOMIC_RELEASE);
     __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
@@ -5330,6 +5337,29 @@ static uint32_t z_tested(const pm4_rt_t *z)
     return z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6];
 }
 static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0; }
+// Read-only reversed-Z lookup (never mutates ZR), used by gvz_check_identity to avoid double-counting before z_pick.
+static int z_rev_peek(const pm4_rt_t *z)
+{
+    uint64_t a = z->base;
+    int k = -1;
+    for (int i = 0; i < ZR_N; i++) if (ZR[i].addr == a) k = i;
+    uint32_t rv = z->zfunc[4] + z->zfunc[6], fw = z->zfunc[1] + z->zfunc[3];
+    if (rv + fw) {
+        if (k >= 0) {
+            int sure = ZR[k].rev >= ZREV_SURE || ZR[k].fwd >= ZREV_SURE;
+            int was = ZR[k].rev > ZR[k].fwd;
+            if (!sure) return (ZR[k].rev + rv) > (ZR[k].fwd + fw);
+            if ((rv > fw) != was && (was ? fw : rv) >= 4u * (was ? ZR[k].rev : ZR[k].fwd)) return rv > fw;
+            return was;
+        }
+        return rv > fw;
+    }
+    if (k >= 0 && ZR[k].rev != ZR[k].fwd) return ZR[k].rev > ZR[k].fwd;
+    if (Z.ok && Z.addr == a) return Z.zrev;
+    if (ZP.ok && ZP.addr == a) return ZP.zrev;
+    if (GC.z.ok && GC.z.addr == a) return GC.z.zrev;
+    return 0;
+}
 // reversed Z of address a: decided once with confidence from the summed z-tested draws of every scan (ZR); a frame
 // without z-tested draws keeps what is known (ZR, the current target, the scanner cache, gvcache), else normal
 static int z_rev_of(const pm4_rt_t *z)
@@ -5376,50 +5406,60 @@ static int z_usable(const pm4_rt_t *z)
 static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
 {
     if (!g_zfg || !complete_game_scan || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
-    int same_d = 0, diff_d = 0, did_drs = 0;
+    int exact_match = 0, diff_d = 0, drs_cand = 0;
     uint32_t drs_w = 0u, drs_h = 0u;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         if (!r->d.depth || r->base != Z.addr) continue;
-        // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one
-        if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) {
-            same_d = 1;
-        } else {
-            uint32_t r_tt = 0u, r_tp = 0u;
-            int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
-            uint32_t r_pitch = tok ? r_tp : r->d.pitch;
-            uint32_t r_tile = tok ? r_tt : r->d.tile;
-            if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt &&
-                r_pitch == Z.d.pitch && r_tile == Z.d.tile &&
-                z_tested(r) > 0u && z_rev_of(r) == Z.zrev &&
-                (r->w != Z.w || r->h != Z.h) && z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
-                same_d = 1;
-                did_drs = 1;
-                drs_w = r->w;
-                drs_h = r->h;
+        uint32_t r_tt = 0u, r_tp = 0u;
+        int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
+        uint32_t r_pitch = tok ? r_tp : r->d.pitch;
+        uint32_t r_tile = tok ? r_tt : r->d.tile;
+        // the published target is single-sample (Z.ok needs it): an MSAA / different-layout surface at the address is another one
+        if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt && r_pitch == Z.d.pitch && r_tile == Z.d.tile) {
+            if (r->w == Z.w && r->h == Z.h) {
+                exact_match = 1;
+            } else if (z_tested(r) > 0u && z_rev_peek(r) == Z.zrev && z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
+                if (!drs_cand) {
+                    drs_cand = 1;
+                    drs_w = r->w;
+                    drs_h = r->h;
+                }
             } else {
                 diff_d = 1;
             }
+        } else {
+            diff_d = 1;
         }
     }
-    if (same_d) {
+    if (exact_match) {
         Z.id_miss = 0u;
-        if (did_drs) {
-            uint32_t zg = z_write_begin();
+        Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u;
+    } else if (drs_cand) {
+        Z.id_miss = 0u;
+        if (Z.drs_w == drs_w && Z.drs_h == drs_h) Z.drs_n++;
+        else { Z.drs_w = drs_w; Z.drs_h = drs_h; Z.drs_n = 1u; }
+        if (Z.drs_n >= 2u) {
+            /* Update w/h under Z.drs_seq without bumping Z.gen so cv_zcheck preserves CV_Z_PROVEN across DRS resizes. */
+            __atomic_add_fetch(&Z.drs_seq, 1u, __ATOMIC_ACQ_REL);
             Z.w = drs_w;
             Z.h = drs_h;
             Z.id_miss = 0u;
-            z_write_end(zg);
+            Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u;
+            __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&Z.drs_seq, 1u, __ATOMIC_ACQ_REL);
+            ZP.ok = 0;
+            ZP.good0 = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE);
             g_zsw_addr = 0; g_zsw_n = 0;
             g_zsw_gen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-            lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (Z.id kept)\n",
+            lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (2 scans)\n",
                (unsigned long long)Z.addr, drs_w, drs_h);
         }
     } else if (diff_d || ++Z.id_miss >= 2u) {
         uint32_t zg = z_write_begin();
         __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
-        Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
+        Z.seeded = 0; Z.id_miss = 0u; Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u; ZP.ok = 0;
         uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
         z_write_end(zg);
@@ -5706,6 +5746,7 @@ static void searchmode_set_locked(int locked)
     int mv_done = __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) || __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED);
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
     __atomic_store_n(&g_search_locked, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_zdrs_poll, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GPS[0].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GPS[1].st, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&GCS[0].st, 0, __ATOMIC_RELEASE);
@@ -5779,6 +5820,20 @@ void gv_io_tick(void)
                 locked = __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE);
             }
             if (!locked || P.active) probe_tick();
+            else if (g_zfg && !g_scan_only && !g_scan_done && !g_probe_idle && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
+                int zst = __atomic_load_n(&g_scan_state, __ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE) && zst == 2) {
+                    int full = !g_scan.abort && g_scan_rs.result <= 1 && g_scan.draws >= GVW_GAME_DRAWS;
+                    gvz_check_identity(&g_scan, full);
+                    __atomic_store_n(&g_scan_state, 0, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_zdrs_poll, 0, __ATOMIC_RELEASE);
+                } else if (!__atomic_load_n(&g_zdrs_poll, __ATOMIC_ACQUIRE) && zst == 0 &&
+                           (!P.t_scan || io_now - P.t_scan >= ZDRS_POLL_US)) {
+                    P.t_scan = io_now;
+                    __atomic_store_n(&g_zdrs_poll, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_scan_state, 1, __ATOMIC_RELEASE);
+                }
+            }
         }
         // motion pairs (gvpairs.h): probes, PAIR records; never in scan-only, cam-only, post-giveup or LOCKED
         if (g_live && !g_scan_only && !g_cam_only_scan && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
@@ -6011,10 +6066,12 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     }
 #endif
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-    if ((g0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t d0 = __atomic_load_n(&Z.drs_seq, __ATOMIC_ACQUIRE);
+    if ((g0 & 1u) || (d0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
     pm4_desc_t d = Z.d; uint64_t a = Z.addr; uint32_t w = Z.w, h = Z.h; int rev = Z.zrev;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0) return 0;
+    if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0 ||
+        __atomic_load_n(&Z.drs_seq, __ATOMIC_ACQUIRE) != d0) return 0;
     uint64_t za = (uint64_t)w * 9u, zb = (uint64_t)h * 16u;
     if (w < 1280u || w > 3840u || h < 720u || h > 2160u || (za >= zb ? za - zb : zb - za) * 10u > zb ||
         (d.fmt < 1u || d.fmt > 3u)) return 0;    // ~16:9 1280..3840x720..2160 Z32F / Z24 / Z16 (depth_near scales texels)
@@ -6052,6 +6109,7 @@ void gv_zfg_invalid(uint32_t gen)
     int seeded = Z.seeded, zid = __atomic_load_n(&Z.id, __ATOMIC_ACQUIRE);
     if (!seeded && !zid && (Z.mem_addr != Z.addr || Z.mem_good)) z_rej_add(Z.addr, Z.d.fmt, Z.w, Z.h, Z.zrev);
     __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
     z_write_end(g + 1u);
@@ -6066,6 +6124,7 @@ void gv_zfg_stale(uint32_t gen, int on)
     __atomic_store_n(&g_zst_gen, gen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_zst_on, on ? 1 : 0, __ATOMIC_RELEASE);
     if (on) __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+    else if (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
     lg("GVZ proven depth %s (target generation %u)\n", on ? "implausible for 90 frames: depth rescan allowed"
                                                         : "plausible again: rescan request ended", gen);
 }
