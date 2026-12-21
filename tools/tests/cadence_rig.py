@@ -193,8 +193,11 @@ static int nshown;
 static int is_mid(int b) { return b >= g_mbase; }
 static uint64_t mon_count; static int mon_last = -1;
 static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us);
+static void rig_canvas_done(uint64_t done_us);
 static void mon_poll(void)
 {
+    static int64_t seen = -1;
+    if (gpu_done_frame > seen) { seen = gpu_done_frame; rig_canvas_done((uint64_t)(T / 1000)); }
     if (vb_n < 0) return;
     uint64_t vt = (uint64_t)(vb_at(vb_n) / 1000);
     g_vblank_t_us = vt; g_vblank_cnt = (uint64_t)vb_n;
@@ -305,6 +308,8 @@ static void bind_texture(uint32_t *t, uint64_t a)
     bound[s][(off % CV_SLOT_BYTES) / 4u] = a;
 }
 #define canvas_scene_texture(t, a, ...) bind_texture((t), (a))
+#define CV_C236 1
+static uint32_t cv_pend_c236, use_c236;      /* 1: the 2.36 tier made this frame (x2 only) */
 @PHASE_FUNCS@
 static void canvas_phases_code(uint32_t *t, const uint64_t *mid_addrs, uint32_t n_mids_out, uint32_t slot)
 {
@@ -320,7 +325,10 @@ static void canvas_phases_code(uint32_t *t, const uint64_t *mid_addrs, uint32_t 
 static uint32_t mid_phase(uint32_t slot, int buf)
 {
     uint32_t *t = (uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES);
-    if (!g_canvas_mode) return ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] >> 16;
+    if (!g_canvas_mode || cv_pend_c236) {    /* phase8: the override, 0 = its own 1/2 */
+        uint32_t o = ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] >> 16;
+        return o ? o : 32768u;
+    }
     uint64_t a = g_buf[buf];
     if (slot_nm[slot] >= 2u) {
         if (bound[slot][CV_FT_MID0 / 4u] == a) return t[CV_FT_CTRL / 4u] & 0xFFFFu;
@@ -336,6 +344,8 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
 {
     (void)out; (void)B; (void)pitch; (void)tile; (void)seq; (void)dt_us; (void)route; (void)handle; (void)tail;
     slot_nm[slot] = n_mids_out;
+    cv_pend_c236 = use_c236 && n_mids_out == 1u;
+    ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] = mid_indices[0];
     canvas_phases_code((uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES), mid_addrs, n_mids_out, slot);
     cur_nm = (int)n_mids_out;
     for (uint32_t i = 0; i < n_mids_out; i++) cur_mid_buf[i] = (int)mid_indices[i];
@@ -390,6 +400,7 @@ static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 static int32_t hfr_desired_flip_rate(void);
 @MAIN_FUNCS@
 static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); }
+static void rig_canvas_done(uint64_t done_us) { (void)done_us; @CANVAS_DONE@ }
 @MAIN_EXTRA@
 
 static uint64_t tick_last;
@@ -480,6 +491,7 @@ int main(int argc, char **argv)
     cost_ns[1] = (int64_t)(A("c1", 5200) * 1000); cost_ns[2] = (int64_t)(A("c2", 4000) * 1000); cost_ns[3] = (int64_t)(A("c3", 8300) * 1000);
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
+    use_c236 = (uint32_t)A("c236", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
     static double cpu_us[1 << 16], gpu_us[1 << 16];
@@ -539,8 +551,14 @@ def source(root: pathlib.Path = ROOT) -> str:
              "static uint32_t pll_predict_t_interp_q16(", "static void pll_commit_frame_vblank(",
              "static uint32_t pll_adaptive_hold_us(", "static int pace_pcopy(void)\n{", "static void pace_hz(uint32_t hz)\n{",
              "static void pace_vblank_ex(", "static void pace_pair_ex(", "static uint32_t med3_u32("]
+    new = ["static uint64_t pll_first_mid_vb_us(", "static uint32_t pll_vb_p_to_m("]   # not in the trees before PRES-1
+    names[names.index("static uint32_t pll_predict_t_interp_q16("):0] = [x for x in new if x in m]
     fns = [func(m, x) for x in names]
-    fns.insert(-1, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
+    canvas_pair = "static void pll_canvas_pair(" in m
+    if canvas_pair:
+        fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_done(uint64_t done_us)\n{"))
+        fns += [func(m, "static void pll_canvas_done(uint64_t done_us)\n{"), func(m, "static void pll_canvas_pair(")]
+    fns.insert(0, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
     gnm_canvas = between(m, "                if (g_canvas_mode) {\n                    if (can_fg8 && want_fg) {",
                          "                } else if (can_fg8 && want_fg) {", fi)
     vo_canvas = between(m, "            if (g_canvas_mode) {\n                if (can_fg8 && want_fg) {",
@@ -559,7 +577,8 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@INCLUDES@": '#include "slot_plan.h"' if (s / "slot_plan.h").exists() else "",
         "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),
         "@FT_CTRL@": _defs(plan, "CV_FT_CTRL"), "@FT_MID0@": _defs(plan, "CV_FT_MID0"), "@FT_MID1@": _defs(plan, "CV_FT_MID1"),
-        "@PHASE_FUNCS@": "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
+        "@PHASE_FUNCS@": func(cl, "static void canvas_set_phases(") if canvas_pair else "",
+        "@CANVAS_DONE@": "pll_canvas_done(done_us);" if canvas_pair else "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
         "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick, "@SETUP@": "",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",

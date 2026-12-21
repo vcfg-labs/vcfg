@@ -34,6 +34,7 @@ SCENES = [
     ("120 Hz x2, game limits itself to 30", 120, FAST, dict(mult=2, nmid=4, **OWN30)),
     ("120 Hz x2, game held by our pacer", 120, FAST, dict(mult=2, nmid=4)),
     ("120 Hz x2, classic 2.36", 120, FAST, dict(mult=2, nmid=3, canvas=0, **OWN30)),
+    ("120 Hz x2, classic 2.36, held by our pacer", 120, FAST, dict(mult=2, nmid=3, canvas=0)),
     ("120 Hz x3, game limits itself to 30", 120, FAST, dict(mult=3, nmid=3, **OWN30)),
     ("120 Hz x3, game held by our pacer", 120, FAST, dict(mult=3, nmid=3)),
     ("120 Hz x3, VideoOut path, game limits itself to 30", 120, FAST, dict(mult=3, nmid=3, vout=1, **OWN30)),
@@ -44,6 +45,7 @@ SCENES = [
     ("60 -> 120, native 60 game, x4 asked", 120, NATIVE60, dict(mult=4, nmid=4, c1=3500, native60=1, limit_us=16683.3)),
     ("60 -> 120, VideoOut path", 120, NATIVE60, dict(mult=4, nmid=4, c1=3500, native60=1, vout=1, limit_us=16683.3)),
     ("100 Hz x2, game limits itself to 30", 100, FAST, dict(mult=2, nmid=3, **OWN30)),
+    ("100 Hz x2, 2.36 tier, game limits itself to 30", 100, FAST, dict(mult=2, nmid=3, c236=1, c1=3000, **OWN30)),
     ("100 Hz x3, game limits itself to 30", 100, FAST, dict(mult=3, nmid=3, **OWN30)),
     ("50 -> 100, native 50 game", 100, NATIVE60, dict(mult=3, nmid=3, c1=3500, native60=1, limit_us=20000.0)),
 ]

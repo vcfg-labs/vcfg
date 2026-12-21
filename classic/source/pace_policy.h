@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
+#include "slot_plan.h"
 
 // ---- refresh period ----
 // Measured refresh period in Q24.8 us from a window of dvb vblanks spanning dt_us; 0 when the window is unusable.
@@ -222,11 +223,10 @@ static inline void pll_slot_phases_q16(uint32_t vb_p_to_m, uint32_t vb_m_to_c, u
 {
     if (vb_p_to_m < 1u) vb_p_to_m = 1u;
     if (vb_m_to_c < 1u) vb_m_to_c = 1u;
-    uint32_t vb_p_to_c = vb_p_to_m + vb_m_to_c;
-    uint32_t t1 = ((vb_p_to_m << 16) + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t1 = slot_phase_q16(vb_p_to_m, 0u, vb_m_to_c, 1u);
     if (t1 < 21845u) t1 = 21845u;
     if (t1 > 43691u) t1 = 43691u;
-    uint32_t t2 = (((vb_p_to_m + 1u) << 16) + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t2 = slot_phase_q16(vb_p_to_m, 1u, vb_m_to_c, 1u);
     if (t2 > 49152u) t2 = 49152u;
     if (t2 < t1) t2 = t1;
     if (t1_q16) *t1_q16 = t1;
