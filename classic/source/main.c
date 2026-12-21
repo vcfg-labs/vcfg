@@ -8561,6 +8561,37 @@ static void hz_confirm_timeout_io(uint64_t now)
     lg("hz confirm: reverted to 60 Hz\n");
 }
 
+static int g_hz_mon_pend = 0;
+static int g_hz_mon_cnt = 0;
+
+static void hz_monitor_step(int live_hz)
+{
+    int ohz_now = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
+    if (live_hz <= 0 || live_hz == ohz_now || __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) {
+        g_hz_mon_pend = 0;
+        g_hz_mon_cnt = 0;
+        return;
+    }
+    if (g_hz_mon_pend == live_hz) {
+        g_hz_mon_cnt++;
+    } else {
+        g_hz_mon_pend = live_hz;
+        g_hz_mon_cnt = 1;
+    }
+    if (g_hz_mon_cnt < 2) return;
+    g_hz_mon_pend = 0;
+    g_hz_mon_cnt = 0;
+    lg("hz monitor: HDMI output changed externally %d -> %d Hz (2 consecutive reads) -> resyncing timing\n", ohz_now, live_hz);
+    STAGE("hz monitor: output changed %d -> %d Hz -> resynced", ohz_now, live_hz);
+    hz_sync_timing_for_out(live_hz);
+    hz_sync_flip_rate_hw();
+    if (live_hz <= 60) {
+        hz_live_marker_clear();
+        g_cfg.target_hz = 60;
+        g_menu_edit.target_hz = 60;
+    }
+}
+
 static void hz_io_tick(uint64_t now)
 {
     if (!g_is_game_proc || g_bench_enabled || g_handle < 0) return;
@@ -8612,18 +8643,11 @@ static void hz_io_tick(uint64_t now)
         (!s_hz_poll_t || now >= s_hz_poll_t + 2000000ull)) {
         s_hz_poll_t = now;
         int live_hz = hz_query_active(g_hz_vo_mod);
-        int ohz_now = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
-        if (live_hz > 0 && live_hz != ohz_now) {
-            lg("hz monitor: HDMI output changed externally %d -> %d Hz -> resyncing timing\n", ohz_now, live_hz);
-            STAGE("hz monitor: output changed %d -> %d Hz -> resynced", ohz_now, live_hz);
-            hz_sync_timing_for_out(live_hz);
-            hz_sync_flip_rate_hw();
-            if (live_hz <= 60) {
-                hz_live_marker_clear();
-                g_cfg.target_hz = 60;
-                g_menu_edit.target_hz = 60;
-            }
-        }
+        hz_monitor_step(live_hz);
+    } else if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) <= 60 ||
+               __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) {
+        g_hz_mon_pend = 0;
+        g_hz_mon_cnt = 0;
     }
 
     static uint64_t s_hz_rev_retry_t = 0;
