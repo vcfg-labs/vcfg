@@ -9,6 +9,7 @@ generated frame. Each case gives the game's frame period on FULL / LITE / CHEAP 
   2  flag on: every tier too dear -> generation off within 8 s, short probes of CHEAP only; only CHEAP fits: it stays.
   3  flag on: LITE fits -> stays there, a failed probe of FULL is under a second; everything fits -> FULL.
   4  the game falls to 30 fps and comes back: FULL for the 30 fps phase, the tier found before at 60; no new search.
+  7  a reset of the governor inside the regime keeps the tier of this phase, not of an older one, and OFF climbs again.
   5  flag off: the same tiers frame by frame, with or without the regime reported by main.c.
   6  the 10-bit scanout gate of safe_try_activate opens at ~60 fps with the flag and stays shut without it.
 """
@@ -83,6 +84,26 @@ int main(void)
     cv_gov_own60 = 1u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; gov_cost(25300u, 25020u, 25010u, 16683u);
     play(10 * S);
     ASSERT(in_tier[3] > 9 * S && slow_us < S / 10);
+
+    printf("7 a reset inside the regime (canvas set up again):\n");
+    hz120(1, 25300u, 25020u, 25010u, 16683u); play(10 * S);
+    ASSERT(cv_gov_tier == CV_GOV_OFF);                        /* the older phase ends on OFF */
+    cv_gov_own60 = 0u; gov_cost(33367u, 33367u, 33367u, 33367u); play(5 * S);
+    cv_gov_own60 = 1u; gov_cost(25300u, 25020u, 16683u, 16683u); play(130 * S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP);                      /* lighter now: the probe brought it back */
+    cv_gov_reset(); play(S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[3] == 0u);  /* this phase's tier, not the older OFF */
+    gov_cost(25300u, 25020u, 25010u, 16683u); play(40 * S);
+    ASSERT(cv_gov_tier == CV_GOV_OFF);
+    cv_gov_reset(); play(S);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_own60_was == 1u);
+    gov_cost(25300u, 25020u, 16683u, 16683u); play(250 * S);  /* OFF kept over the reset: the way back up still works */
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[2] > 5 * S);
+    gov_cost(25300u, 25020u, 25010u, 16683u); play(40 * S);
+    ASSERT(cv_gov_tier == CV_GOV_OFF);
+    cv_gov_own60 = 0u; gov_cost(33367u, 33367u, 33367u, 33367u); play(61 * S);
+    cv_gov_own60 = 1u; gov_cost(25300u, 25020u, 16683u, 16683u); play(2 * S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[3] == 0u);  /* a minute later it is another scene: asked at once */
 
     /* 5: without the flag main.c's regime word changes nothing */
     static uint8_t trace[2][6000];

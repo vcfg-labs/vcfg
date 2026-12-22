@@ -808,6 +808,11 @@ static void cv_gov_clear_win(void)
 }
 static void cv_gov_reset(void)
 {
+    if (cv_gov_own60_was) {   /* HFR60T: the end of the regime, or a reset inside it (canvas set up again): the tier of this
+                                 phase is kept, not the one of an older phase (review of the lead, 22.12) */
+        cv_gov_own60_tier = cv_gov_meas ? cv_gov_meas_tier : cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
+        cv_gov_own60_backoff = cv_gov_backoff; cv_gov_own60_t = sceKernelGetProcessTime();
+    }
     cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = 0u;
     cv_gov_backoff = cv_gov_probing = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull; cv_gov_kept_up = 4u; cv_gov_ceil = 4u; cv_gov_ceil_off = 0;
     cv_gov_meas = cv_gov_meas_backoff = cv_gov_meas_tier = 0u; cv_gov_meas_t = 0ull;
@@ -976,12 +981,9 @@ static void cv_gov_own60_step(uint64_t now)
 {
     uint32_t own = __atomic_load_n(&cv_gov_hfr60_on, __ATOMIC_RELAXED) ? __atomic_load_n(&cv_gov_own60, __ATOMIC_RELAXED) : 0u;
     if (own == cv_gov_own60_was || __atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) return;
-    if (!own) {
-        cv_gov_own60_tier = cv_gov_meas ? cv_gov_meas_tier : cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
-        cv_gov_own60_backoff = cv_gov_backoff; cv_gov_own60_t = now;
-    } else if (cv_gov_own60_tier == CV_GOV_OFF && now - cv_gov_own60_t >= CV_GOV_HOLD_US)
+    cv_gov_reset();   /* the end of the regime: keeps its tier */
+    if (own && cv_gov_own60_tier == CV_GOV_OFF && now - cv_gov_own60_t >= CV_GOV_HOLD_US)
         cv_gov_own60_tier = 4u;   /* "nothing fits" was another scene: the cheapest tier is asked again */
-    cv_gov_reset();
     cv_gov_own60_was = own;
     if (own) {
         cv_gov_is60 = 1u;
