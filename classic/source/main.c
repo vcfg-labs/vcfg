@@ -10208,6 +10208,8 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pen
 // x2_per_us is the time per pair, taken only when the pair before was not held. A game faster than 4 refreshes is not
 // held, over 40 fps it loses the second flip too (g_x2_once). A long row of holds hides the game's own speed, so it ends by
 // itself. Under the player's 30 lock every faster game is held, and one that is held only briefly counts as one of 4.
+// A long hold there would hide a limiter of the game's own for good (it needs only one fast moment to begin): now and then a
+// pair comes one refresh early, and a game that takes 4 refreshes all the same is not held any more.
 // No other hold for such a pair: never 0, the pair timer stays out.
 #define X2_EDGE_US 2000u
 // How long the planner may wait for room in the flip queue (process time, us; 0: not at all). Its pacer holds a game with a
@@ -10228,6 +10230,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
     static uint64_t x2_t0_us, x2_mid_us;   // the x2 pair before: when it came, the vblank its generated frame gets
     static uint32_t x2_per_us, x2_row;     // average time per pair; pairs held in a row
     static uint32_t x2_hold_us;            // how long the pair before was held for its place
+    static uint32_t x2_try, x2_pause;      // 1: the pair before came a refresh early on trial; held pairs before a trial
     if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100) return 0u;
     if (planned) n_gen = 1u;
     int x2 = n_gen == 1u && !planned && hfr_x2_wide();
@@ -10240,11 +10243,17 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
         if (x2_hold_us <= (lock30 ? 2u * X2_EDGE_US : 0u)) x2_per_us = x2_per_us ? (x2_per_us * 15u + per) / 16u : per;
         if (lock30 || x2_per_us > 3u * vb_us + vb_us / 8u) g_x2_once = 0u;
         else if (x2_per_us < 3u * vb_us + vb_us / 16u) g_x2_once = 1u;
+        if (x2_try) {
+            if (per + vb_us / 2u >= 4u * vb_us) x2_per_us = 4u * vb_us;
+            else x2_pause = x2_pause < 2048u ? x2_pause * 2u : 4096u;
+        }
         takes4 = x2_per_us + vb_us / 8u >= 4u * vb_us;
         if (ready && (takes4 || lock30)) due = x2_mid_us + 4u * vb_us;
         while (takes4 && due > now + ready + vb_us + (lock30 ? 2u : 1u) * X2_EDGE_US) due -= vb_us;
         if (!lock30 && x2_row >= 150u && due > now + ready) { due -= vb_us; x2_row = 0u; }
-    } else x2_per_us = x2_row = x2_hold_us = g_x2_once = 0u;
+        x2_try = lock30 && !takes4 && x2_row >= x2_pause && due > now + ready + vb_us + 2u * X2_EDGE_US;
+        if (x2_try) { due -= vb_us; x2_row = 0u; }
+    } else { x2_per_us = x2_row = x2_hold_us = g_x2_once = x2_try = 0u; x2_pause = 32u; }
     uint32_t flips = x2 ? hfr_mid_refreshes() : n_gen;              // flips before the real one
     uint32_t want = planned ? __atomic_load_n(&g_sp_mult, __ATOMIC_RELAXED) : 0u;   // flips of the planner's usual pair
     if (planned) (void)pll_queued_real_us(handle, vb_us, &pend);

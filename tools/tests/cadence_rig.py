@@ -534,6 +534,7 @@ int main(int argc, char **argv)
     use_c236 = (uint32_t)A("c236", 0);
     no_vec = (int)A("no_vec", (double)use_c236);
     rate_works = (int)A("rate_works", 0);
+    int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
     early = (int)A("early", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
@@ -549,7 +550,7 @@ int main(int argc, char **argv)
     int reg_seen = 0;
     T = 1000000;
     for (int k = 0; k < frames; k++) {
-        if (lim) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
+        if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
         for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < k - inflight; advance_to(T + STEP_NS))   /* frames in flight */
             if (T - t0 > 1000000000) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
         content[k] = T;

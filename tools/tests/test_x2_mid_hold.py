@@ -107,6 +107,18 @@ class TestX2MidHold(unittest.TestCase):
                 self.assertAlmostEqual(m["fps"], 29.97, delta=0.1)
                 self.assertEqual(r.end["over"], 0)
 
+    def test_the_lock_finds_a_limiter_of_the_game(self) -> None:
+        """Force FG on a 33.333 ms game that starts fast (CUSA13801): it stayed held, 51-55 ms of latency against 23."""
+        for early in (0, 1):
+            for cpu in (6000, 14000):
+                with self.subTest(early=early, cpu=cpu):
+                    kw = dict(mult=2, nmid=3, auto=0, limit_us=33333.3, early=early)
+                    steady = self.holds(120, trace(cpu, 5500, 200, 200), **kw)[3]["lat"]
+                    mid, real, r, m = self.holds(120, trace(cpu, 5500, 200, 200), limit_from=100, **kw)
+                    self.assertEqual(set(mid), {2})
+                    self.assertGreater(real.get(2, 0), 0.95 * sum(real.values()))
+                    self.assertLess(m["lat"], steady + 1.5)      # as if the limiter had been there from the start
+
     def test_slower_games_keep_two_refreshes(self) -> None:
         mid, real, _, m = self.holds(120, trace(41300, 8000, 800, 800), mult=2, nmid=3)     # 24 fps: pairs of 5
         self.assertEqual(set(mid), {2})
