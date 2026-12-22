@@ -89,7 +89,8 @@ static void mkgame(uint32_t body, uint32_t tail) {
     if (tail) { game[body] = PKT3(0x10, tail - 1, 0); game[body + 1] = 0x68750777u; for (uint32_t i = 2; i < tail; i++) game[body + i] = 0x5A000000u + i; }
     D[0] = &game[190]; S[0] = 8; D[1] = game; S[1] = (body + tail) * 4; C[0] = C[1] = NULL; CS[0] = CS[1] = 0; }
 static void io(int file, const char *t) { f_file = file; strcpy(f_text, t); f_now += 3000000; ups_io(f_now); }
-static void finish(void) { for (uint32_t s = 0; s < UPS_SLOTS; s++) { uint64_t *t = (uint64_t *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80); if (!t[3]) { t[0] = 1000; t[1] = 1500; t[2] = t[3] = 1; } } }
+static int f_skip = -1;   /* a slot the GPU never runs */
+static void finish(void) { for (uint32_t s = 0; s < UPS_SLOTS; s++) { if ((int)s == f_skip) continue; uint64_t *t = (uint64_t *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80); if (!t[3]) { t[0] = 1000; t[1] = 1500; t[2] = t[3] = 1; } } }
 int main(int argc, char **argv)
 {
     int mode = atoi(argv[1]);
@@ -99,7 +100,7 @@ int main(int argc, char **argv)
         void *const gad[3] = { (void *)g_buf[0], (void *)g_buf[1], (void *)g_buf[2] }; void *const *ad = gad; const VoAttr *at = &g_attr;
         ups_front_register(7, 0, &ad, 3, &at);
         ck(ad == gad && at == &g_attr && !g_ups.fn, "flag off: the registration keeps the caller's own pointers, no flip gets a pass");
-        ck(!f_alloc && !f_reg && !g_stage && g_ups.state == 0 && f_wait_idx < 0 && !ups_missed(g_buf[0]), "flag off: no memory, no registration, no log line");
+        ck(!f_alloc && !f_reg && !g_stage && g_ups.state == 0 && f_wait_idx < 0, "flag off: no memory, no registration, no log line");
         ck(vo_register_raw(7, 0, gad, 3, &g_attr) == 1 && f_reg_ad[2] == gad[2] && f_reg_attr.width == 1280, "flag off: the raw registration is passed on");
         return bad; }
     if (mode == 1) {   /* B */
@@ -141,19 +142,29 @@ int main(int argc, char **argv)
         UpsList L; uint32_t n = 2; ck(!ups_front_take(&L, 8, &n, D, S, C, CS, 0) && !ups_front_take(&L, 7, &n, D, S, C, CS, 2) && n == 2, "front: another handle or index: untouched");
         io(1, "50"); ck(g_ups.c100 == 50, "front: live sharpness");
         { uint32_t s0 = g_ups.seq, sl; finish(); sl = (s0 + 1) % UPS_SLOTS; uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + sl * UPS_SLOT_BYTES; f_done = (volatile uint64_t *)(void *)(sb + 0x98); uint64_t t0 = f_now;
-          ups_front_vout(7, 1); const uint32_t *t = (const uint32_t *)sb; int lone = f_alone == 1 && g_ups.seq == s0 + 1 && f_now - t0 == 100 && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8);
+          int r1 = ups_front_vout(7, 1); const uint32_t *t = (const uint32_t *)sb; int lone = f_alone == 1 && g_ups.seq == s0 + 1 && f_now - t0 == 100 && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8);
           int flip = 0; for (uint32_t i = 0; i < f_alone_n / 4; i++) flip |= f_alone_d[i] >> 16 == 0x6875;
-          ck(!ups_missed((uintptr_t)ad[1]), "front, VideoOutSubmitFlip: a finished pass is no miss");
-          f_done = 0; t0 = f_now; ups_front_vout(7, 0); ck(lone && !flip && !f_insub && f_alone == 2 && f_now - t0 >= 40000 && f_now - t0 <= 40100, "front, VideoOutSubmitFlip: one buffer alone, waited for, given up after 40 ms");
-          ups_front_vout(8, 0); ups_front_vout(7, 2); ck(f_alone == 2, "front, VideoOutSubmitFlip: another handle or index: nothing"); for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0; }
-        { uint32_t m0 = g_ups.missed; ck(ups_missed((uintptr_t)ad[0]) && !ups_missed((uintptr_t)ad[1]) && !ups_missed((uintptr_t)gb[3]) && m0 == 1, "miss: the pass given up after 40 ms marks its own buffer only");
-          n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 0) && !ups_missed((uintptr_t)ad[0]) && g_ups.missed == m0, "miss: the next pass into that buffer clears it");
+          ck(r1 == 0 && g_ups.missed == 0, "front, VideoOutSubmitFlip: a finished pass is no miss");
+          f_done = 0; t0 = f_now; r1 = ups_front_vout(7, 0); ck(r1 == -1 && g_ups.missed == 1 && lone && !flip && !f_insub && f_alone == 2 && f_now - t0 >= 40000 && f_now - t0 <= 40100, "front, VideoOutSubmitFlip: one buffer alone, waited for, given up after 40 ms");
+          ck(ups_front_vout(8, 0) == 0 && ups_front_vout(7, 2) == 0 && f_alone == 2, "front, VideoOutSubmitFlip: another handle or index: nothing"); for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0; }
+        { uint32_t m0 = g_ups.missed; int al = f_alone;
+          n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 0) == 1 && g_ups.missed == m0, "miss: a pass that goes out is none");
           for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0;
-          mkgame(40, 0); n = 2; ck(!ups_front_take(&L, 7, &n, D, S, C, CS, 1) && n == 2 && ups_missed((uintptr_t)ad[1]) && !ups_missed((uintptr_t)ad[0]) && g_ups.missed == m0 + 1, "miss: no flip tail"); mkgame(40, 64);
-          n = GV_MAXE - 1; ck(!ups_front_take(&L, 7, &n, D, S, C, CS, 0) && ups_missed((uintptr_t)ad[0]) && g_ups.missed == m0 + 2, "miss: no room in the list");
+          mkgame(40, 0); n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 1) == -1 && n == 2 && g_ups.missed == m0 + 1, "miss: no flip tail"); mkgame(40, 64);
+          n = GV_MAXE - 1; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 0) == -1 && n == GV_MAXE - 1 && g_ups.missed == m0 + 2, "miss: no room in the list");
+          f_wait_idx = -1; uint32_t s0 = g_ups.seq; ups_late(1); const uint32_t *t = (const uint32_t *)(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES);
+          int flip = 0; for (uint32_t i = 0; i < f_alone_n / 4; i++) flip |= f_alone_d[i] >> 16 == 0x6875;
+          ck(f_alone == al + 1 && g_ups.seq == s0 + 1 && f_wait_idx < 0 && !flip && !f_insub && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8),
+             "miss: the late pass goes out alone into the same buffer, without a flip and without waiting for one");
           for (uint32_t i = 0; i < UPS_SLOTS; i++) { g_ups.busy[i] = 1; memset(g_ups.ctl + UPS_SLOTS_OFF + i * UPS_SLOT_BYTES + 0x80, 0, 32); }
-          n = 2; ck(!ups_front_take(&L, 7, &n, D, S, C, CS, 1) && g_ups.missed == m0 + 3, "miss: the slot is still on the GPU"); int al = f_alone; ups_front_vout(7, 1); ck(f_alone == al && g_ups.missed == m0 + 4, "miss, VideoOutSubmitFlip: the slot is still on the GPU");
-          for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0; ck(!REG(0, 2, a7) && !g_ups.stale, "miss: a new registration starts clean"); }
+          al = f_alone; n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 1) == -1 && g_ups.missed == m0 + 3, "miss: the slot is still on the GPU"); ups_late(1);
+          ck(ups_front_vout(7, 1) == -1 && f_alone == al && g_ups.missed == m0 + 4, "miss, VideoOutSubmitFlip and late pass: the slot is still on the GPU");
+          for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0;
+          int lost = 0; for (int i = 0; i < 100; i++) { finish(); n = 2; if (ups_front_take(&L, 7, &n, D, S, C, CS, (uint32_t)i & 1) != 1) { lost++; continue; } if (g_ups.seq % UPS_SLOTS == (uint32_t)f_skip) f_skip = -1;   /* written again: runs */
+              if (i == 5) { memset(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES + 0x80, 0, 32); f_skip = g_ups.seq % UPS_SLOTS; ups_refused(n, L.d); } }
+          f_skip = -1; ck(!lost, "one submit refused by the driver: every later flip has its pass");
+          void *two[2] = { D[0], game }; finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 0); uint32_t sl = g_ups.seq % UPS_SLOTS; ups_refused(2, two); ups_refused(0, NULL);
+          ck(g_ups.busy[sl] == 1, "a refused list without our pass frees nothing"); finish(); }
         ck(REG(0, 2, a10) && g_ups.fn == 0 && !ups_front_take(&L, 7, &n, D, S, C, CS, 0), "front: the game goes to 1080p: its own buffers, no pass");
         ck(!REG(0, 2, a7) && f_alloc == 1 && g_ups.fn == 2, "front: back at 720p: the same memory"); ck(REG(0, 3, a7) && g_ups.fn == 0, "front: more buffers than allocated: untouched"); return bad; }
     /* C, D: the pass, through the real registration */
@@ -178,12 +189,17 @@ int main(int argc, char **argv)
     { const uint32_t *t = (const uint32_t *)(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES); const float *f = (const float *)t;
       ck(t[0] == (uint32_t)(g_buf[1] >> 8) && (t[2] & 0x3FFF) == 1279 && ((t[2] >> 14) & 0x3FFF) == 719 && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8) && (t[10] & 0x3FFF) == 1919 && ((t[10] >> 14) & 0x3FFF) == 1079, "table: the game's buffer 1 in, our buffer 1 out");
       ck(f[18] == 1280.f && f[19] == 720.f && f[20] == 1.f / 1280 && f[16] == 1.f / 1920 && f[22] == 0.8f && !(t[24] & (1u << 15)), "table: scale, sharpness, normalised sampler"); }
-    int e = 0; for (int i = 0; i < 100; i++) { finish(); if (!TAKE(7, (uint32_t)(i % 3))) e++; }
+    int e = 0; for (int i = 0; i < 100; i++) { finish(); if (TAKE(7, (uint32_t)(i % 3)) != 1) e++; }
     ck(!e && f_alloc == 1 && !f_reg, "100 more flips: no further memory or registration");
-    finish(); for (int i = 0; i < 16; i++) e += !TAKE(7, 0); uint32_t sq = g_ups.seq;
-    ck(!e && !TAKE(7, 0) && n == 2 && g_ups.seq == sq, "16 passes not finished by the GPU: the 17th flip goes through untouched, no slot is reused"); finish();
-    mkgame(40, 0); ck(!TAKE(7, 0) && n == 2, "no flip tail: untouched"); mkgame(0, 64);
-    ck(TAKE(7, 2) && n == 2 && L.s[1] / 4 > 64 && L.d[1] != game, "a last buffer that is only the tail is replaced"); mkgame(40, 64);
+    finish(); for (int i = 0; i < 16; i++) e += TAKE(7, 0) != 1; uint32_t sq = g_ups.seq;
+    ck(!e && TAKE(7, 0) == -1 && n == 2 && g_ups.seq == sq, "16 passes not finished by the GPU: the 17th flip goes through untouched, no slot is reused"); finish();
+    mkgame(40, 0); ck(TAKE(7, 0) == -1 && n == 2, "no flip tail: untouched"); mkgame(0, 64); C[1] = &game[100]; CS[1] = 24;
+    ck(TAKE(7, 2) == 1 && n == 2 && L.s[1] / 4 > 64 && L.d[1] != game, "a last buffer that is only the tail is replaced");
+    ck(L.c[1] == &game[100] && L.cs[1] == 24, "and its constant buffer stays in the list");
+    g_upm.ctl = (uint8_t *)alloc_flex_gpu(0x20000u, 0x10000u); n = 2;
+    ck(upm_wrap(&L, &n, D, S, C, CS, 7, 2) == 1 && n == 3 && L.d[1] == D[0] && L.d[2] != game && L.c[2] == &game[100] && L.cs[2] == 24, "the meter (dev): the same"); mkgame(40, 64);
+    C[1] = &game[100]; CS[1] = 24; finish();
+    ck(TAKE(7, 2) == 1 && n == 3 && L.c[1] == &game[100] && !L.c[2] && !L.cs[2], "a last buffer with commands keeps its own, ours has none"); mkgame(40, 64);
     ck(!TAKE(8, 0) && n == 2, "another VideoOut handle: untouched"); return bad; }
 """
 
@@ -195,6 +211,7 @@ def main():
             + func(fg8, "static inline void make_t_ex(") + "\n" + func(fg8, "static inline void make_t(") + "\n")
     (OUT / "fg8_table_min.h").write_text(mini, encoding="utf-8")
     src = (PRE + (SRC / "upscale.h").read_text(encoding="utf-8").replace("#pragma once", "")
+           + (SRC / "ups_meter.h").read_text(encoding="utf-8").replace("#pragma once", "")
            + "\n" + TESTS)
     (OUT / "t.c").write_text(src, encoding="utf-8")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-I", str(OUT),
@@ -209,14 +226,21 @@ def main():
             print(f"mode {mode}: exit {r.returncode} {r.stderr[-500:]}")
             fails += 1
     # the wiring in main.c: one call site, behind the integer test
-    ok = MAIN_C.count("ups_front_take(") == 1 and "if (g_ups.fn && ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("if (g_ups.fn) ups_front_vout(") == 1
+    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1
     print("ok  " if ok else "FAIL", "main.c: one call site for each entry, behind the flag")
-    # a missed pass: the canvas asks before it takes the frame, and a frame it leaves out makes the next one cold
-    cv = (SRC / "canvas_live.h").read_text(encoding="utf-8")
-    i, j, k = cv.find("if (ups_missed(B)) return 0;"), cv.find("if (cv_pending_seq) {   /* the previous"), cv.find("|| cv_last_seq + 1u != seq ||")
-    miss = cv.count("ups_missed(") == 1 and 0 < cv.find("static uint32_t canvas_build_locked(") < i < j < k and MAIN_C.count("#define UPS_MISS_GATE 1") == 1
-    miss = miss and MAIN_C.find("#define UPS_MISS_GATE 1") < MAIN_C.find('#include "canvas_live.h"')
-    print("ok  " if miss else "FAIL", "canvas_live.h: a buffer without our pass is left out before the frame is taken")
+    # a missed pass: in both hooks the frame goes out alone before anything (canvas, 2.36, OSD) can read our buffer, and the
+    # next frame has no partner; the driver's answer to every submit frees the slot of a refused pass
+    miss = MAIN_C.count("if (ups < 0) {") == 2 and MAIN_C.count("ups_late(") == 1 and MAIN_C.count("if (r != 0) ups_refused(count, dcb);") == 1
+    for name, raw in (("static int32_t flip_inner_ex(", "gnm_submit_and_flip_raw("), ("int32_t sceVideoOutSubmitFlip_hook(", "vo_submit_flip_raw(")):
+        body = func(MAIN_C, name)
+        i = body.find("if (ups < 0) {")
+        block = body[i:body.find("\n    }\n", i)]
+        use = [body.find(w) for w in ("canvas_build(", "canvas_build_multi(", "build_dcb_canvas_osd(", "int can_fg8 =", "build_dcb_flow8(")]
+        miss = miss and 0 < i < min(u for u in use if u > 0) and len([u for u in use if u > 0]) >= 4
+        miss = miss and "g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;" in block and "pyr_cache_invalidate();" in block and raw in block and "return " in block
+        if "ups_late(" in block:
+            miss = miss and block.find(raw) < block.find("== 0) ups_late(index);")
+    print("ok  " if miss else "FAIL", "main.c: a buffer without our pass is flipped alone in both hooks, before any reader of it")
     ok = ok and miss
     sys.exit("FAILED" if fails or not ok else print("PASS"))
 

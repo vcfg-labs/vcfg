@@ -3131,9 +3131,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_C2
     if (__atomic_load_n(&cv_c2_loading, __ATOMIC_SEQ_CST)) return 0;
 #endif
-#ifdef UPS_MISS_GATE
-    if (ups_missed(B)) return 0;   /* UPSCALE front: B holds an old picture: native frame, the next one is cold */
-#endif
     if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
         cv_busy_seq = seq;
