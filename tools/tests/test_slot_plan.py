@@ -172,6 +172,36 @@ class TestSlotPlan(unittest.TestCase):
         r = rig.run(self.exe, 120, trace("const", 16.7)[:700] + trace("const", 33.4)[:800], **AUTO)
         self.assertEqual((r.end["reg_changes"], r.end["regime"]), (2, 0))
 
+    def test_a_long_gpu_frame_does_not_cost_generated_frames(self) -> None:
+        """30 fps, 18-22 ms of the game's own GPU work, begun before the hook (CUSA08519): the frame is handed over while 4
+        flips of the pair before are queued, VideoOut takes 6, and pairs of 1 (2) and 3 generated frames took turns: 30 + 54
+        per second on the console, 30 + 90 with a fixed x4."""
+        def load(cpu, gpu, jc, jg, n=1100):
+            r = random.Random(5)
+            return [(max(300.0, r.gauss(cpu, jc)), max(500.0, r.gauss(gpu, jg))) for _ in range(n)]
+        own = dict(nmid=4, c1=5200, c2=6000, c3=6700, early=1)
+        for gpu, jg in ((18000, 500), (18000, 3000), (22000, 1500), (22000, 3000)):
+            for name, cpu, jc, kw in (("30 lock", 600, 100, dict(auto=0)), ("30 lock", 12000, 1000, dict(auto=0)),
+                                      ("own limiter", 5000, 800, dict(limit_us=33333.3)), ("own limiter", 16500, 1500, dict(limit_us=33333.3)),
+                                      ("2 buffers", 600, 100, dict(auto=0, nbuf=2))):
+                if name == "2 buffers" and jg > 1500:
+                    continue        # its GPU work starts when the last picture leaves: 22 + 7 +- 3 ms do not fit 33 every time
+                with self.subTest(game=name, cpu=cpu, gpu=gpu, jitter=jg):
+                    r = rig.run(self.exe, 120, load(cpu, gpu, jc, jg), mult=5, slotplan=4, **own, **kw)
+                    m = rig.metrics(r, 300, 1090)
+                    self.assertAlmostEqual(m["fps"], 30.0, delta=0.1)
+                    self.assertGreater(m["pics"] - m["fps"], 89.5)
+                    self.assertLess(m["loc"], 0.8)
+                    self.assertEqual(r.end["over"], 0)
+
+    def test_waiting_for_room_is_given_up_when_the_game_pays_for_it(self) -> None:
+        """No limiter and no lock: every ms in the hook is a ms of the game. It is tried, for longer and longer pauses."""
+        r = random.Random(5)
+        for cpu, fps in ((33000, 30.3), (28000, 35.7)):
+            tr = [(r.gauss(cpu, 500), r.gauss(18000 if cpu > 30000 else 10000, 1000)) for _ in range(3000)]
+            m = rig.metrics(rig.run(self.exe, 120, tr, mult=5, slotplan=4, nmid=4, c1=5200, c2=6000, c3=6700, early=1), 300, 2990)
+            self.assertGreater(m["fps"], fps - 0.3)
+
     def test_the_236_tier_never_takes_turns_with_the_net(self) -> None:
         """Without game vectors the 2.36 tier makes pairs of one; each entry is cold (one repeated frame)."""
         r = rig.run(self.exe, 120, trace("jit", 16.0, 0.5, gpu=4000.0), **dict(AUTO, c236=1, c1=3000), **OWN60)
