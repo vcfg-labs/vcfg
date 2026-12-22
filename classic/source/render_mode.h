@@ -397,7 +397,7 @@ static void rm_io(void)
         if (r->seen == 2) return;
     }
     // the main target of a loading picture or a menu may come first: the verdict can change until a proven one saw the scene's
-    if (flips >= RM_FLIPS && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
+    if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
         uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h);
         int good = rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws), now = good * 2 + (draws >= 128u);
         g_rm.same = now == g_rm.last ? g_rm.same + 1 : 1;
@@ -407,7 +407,7 @@ static void rm_io(void)
             lg("RENDER MODE: candidate %d at %ux%u: the game's scan-out %ux%u, main target %ux%u (%u draws) -> %s\n", g_rm.k,
                k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], g_ups.own_w, g_ups.own_h, w, h, draws, good ? "works" : "no effect");
         }
-    } else if (flips >= RM_FLIPS && g_rm.result < 0) g_rm.result = 1;   // proven before: only a crash report counts from here
+    } else if (flips >= RM_FLIPS && g_ups.own_w && g_rm.result < 0) g_rm.result = 1;   // proven before: only a crash report counts from here
     // no memory for the 1080p buffers: the canvas refused the low scan-out and wrote classic-<TITLE>.auto. It serves this
     // mode, not the game at 1080p
     char line[16];
@@ -421,7 +421,7 @@ static void rm_io(void)
 // The menu: what the row says. want = the mode in the menu, *boot = the mode this start was made with.
 static int rm_row(int want, int *boot)
 {
-    *boot = g_rm.mode;
+    *boot = want || g_rm.k >= 0 ? g_rm.mode : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_RM_HIDDEN;   // the upscaler is for the base console
     if (g_rs_file) return OPT_RM_FILE;
     if (g_rs_ue.n) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
