@@ -210,7 +210,10 @@ def static_checks():
     for a in ("static void np_plan(", "static void np_plan_at(", "static int np_dm_fits(", "static int np_fit("):
         assert tn.between(now_h, a, "\n}\n") == tn.between(base_h, a, "\n}\n"), a + " differs from " + BASE
     choose = tn.between(m, "static int canvas_np_choose(size_t one)", "// Once per launch, after the activation")
-    assert choose.count("np_fit_scan(") == 1 and "if (form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) && !np_scan_refused())" in choose, \
+    # further conditions may be added (pool_fallback, 69ee0bc: && !g_np_fb), these three may not go
+    gate = re.search(r"if \((form == NP_FIT_NONE[^\n]*)\) \{\n\s*form = np_fit_scan\(", choose)
+    assert choose.count("np_fit_scan(") == 1 and gate and "||" not in gate.group(1) and \
+        "mp_scan_pool_ok(g_sfp.src)" in gate.group(1) and "!np_scan_refused()" in gate.group(1), \
         "np_fit_scan only where np_fit said no"
     assert choose.find("form = np_fit(pl, &in);") < choose.find("np_fit_scan("), "np_fit first"
     rel = tn.between(m, "static void release_early_mem(void)", "static void canvas_work_free(")

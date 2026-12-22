@@ -687,7 +687,9 @@ def static_checks():
     gate = MAIN_C[MAIN_C.rfind("\n", 0, MAIN_C.find('safe_refuse("NO WORK MEM")') - 500):MAIN_C.find('safe_refuse("NO WORK MEM")')]
     assert "!(g_cv_np & CV_NP_SCRATCH)" in gate, "NO WORK MEM gate: not for the pool's scratch"
     start = between(ps4, "static void np_start(void)", "// The frame-120 set-up")
-    assert "__atomic_exchange_n(&started, 1" in start, "np_start: one thread even if both flip hooks race"
+    # the flag is a static of np_start, or g_np_started since pool_fallback (69ee0bc) may start the service once more
+    assert re.search(r"\|\| __atomic_exchange_n\(&(?:started|g_np_started), 1, __ATOMIC_ACQ_REL\)\) return;", start), \
+        "np_start: one thread even if both flip hooks race"
     print("netpool static checks: passed")
 
 

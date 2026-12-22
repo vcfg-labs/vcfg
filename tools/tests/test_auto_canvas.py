@@ -78,6 +78,15 @@ def without(src: str, *heads: str) -> str:
     return src
 
 
+def late_names(have: str, *stubs: tuple[str, str]) -> str:
+    """Stubs for product names a newer source calls from the slices (feat120: pool_fallback, hfr60_tier, slot planner).
+
+    Each feature is off by default and has its own suite; here it stays off. A name the harness text already has, or that
+    this source does not have, gets no stub.
+    """
+    return "".join(code + "\n" for name, code in stubs if not re.search(rf"^static [^\n;(]*\b{name}\b", have, re.M))
+
+
 def lp64(body: str) -> str:
     """C text for the host with the console's 64-bit `long` (Windows has 32 bits)."""
     body = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", body)
@@ -562,6 +571,8 @@ static void stage_nop(const char *fmt, ...) {{ (void)fmt; }}
 static void api_ring_push(const char *fmt, ...) {{ (void)fmt; }}
 
 static fg_config_t g_cfg;
+// the slot planner (feat120, flag file) is off here: test_slot_plan, test_cadence_table
+static int slotplan_on(void) {{ return 0; }}
 {small_fns}
 static int g_fg_off;
 static uint32_t fg_eff_mult_now(void) {{ return 2u; }}
@@ -880,6 +891,9 @@ static int np_same_title(const char *a, const char *b) {{
     return strcmp(a, b) == 0 || vcfg_in_family(a, b);
 }}
 {np_strike}
+{late_names(np_core, ("g_np_fb", "static int g_np_fb = 0;"), ("np_lost", "static int np_lost(void) {{ return 0; }}"))}
+static void np_rearm(void) {{ g_np_started_once = 0; }}
+static volatile int cv_gov_hfr60_on;
 {np_inst}
 
 static void np_start(void) {{
