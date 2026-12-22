@@ -9371,6 +9371,8 @@ static void upm_io(uint64_t now);           // ups_meter.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static void uc_io_tick(uint64_t now);   // uncap.h
+static void neo_io_tick(uint64_t now);  // neomap.h
+static void neo_flip(void);
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
 #endif
@@ -9415,6 +9417,7 @@ static void *io_thread(void *arg)
 #endif
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
+        neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
 #if VCFG_DEV_REMOTE
         wm_tick(sceKernelGetProcessTime());
 #endif
@@ -13219,6 +13222,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();            // test builds: the status poll that let the game out of its wait
     static uint32_t s_boot_flips;   // the first submits are boot stages too (B01: starts that end before the first one)
     uint32_t bf = s_boot_flips < 3 ? ++s_boot_flips : 0;
@@ -13350,6 +13354,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();
     static uint32_t s_wl_boot_flips;
     uint32_t bf = s_wl_boot_flips < 3 ? ++s_wl_boot_flips : 0;
@@ -13449,6 +13454,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t prev_flip_t = g_last;
     uint32_t vf = ++g_vo_submit_flips;
     oom_adapt_flip(vf);   // OOMADAPT: FG-off expiry at 720 flips, test crash
+    neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
 
@@ -13908,6 +13914,8 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
+#include "game_imports.h"   // the game's own calls of a system function, found in its image
+#include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -16605,6 +16613,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     STAGE("hooks installed");
     rs_boot();   // LOG_DIR/render_scale or render_mode > 0 only: before the game runs and creates its render targets
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
+    neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)

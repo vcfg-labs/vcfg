@@ -6,6 +6,8 @@
 //   ue4 <fps>   the same, with the engine's own limiter (t.MaxFPS) at 30..120: "ue4 45" is an even 45 for x2 = 90
 //   vblank      DEV BUILDS, together with the flag LOG_DIR/waitmap (it sits in the hooks of that census): a game that waits
 //               for N refreshes itself between two flips waits for one
+//   neo <k>     (also "neo <k>,<k>") neomap.h: place number k of the game that asks "is this a Pro?" is told yes ("v<k>": a
+//               reader of its answer). For the whole start: only this word is read once
 //   sleep       the same builds and the same second flag: a game that sleeps for the rest of its 33.3 ms does not
 // Without the file again (or with another word) the game gets its own values back within a second.
 // A name that is not in the image, an object of another shape, another help text, a value outside the plausible range:
@@ -18,7 +20,7 @@
 enum { UC_SYNC, UC_FPS, UC_VARS };
 static const char *const k_uc_name[UC_VARS] = { "rhi.SyncInterval", "t.MaxFPS" };
 static const char *const k_uc_help[UC_VARS] = { "Determines the frequency of VSyncs", "Caps FPS to the given value" };
-typedef struct { int on, vbl, slp; uint32_t fps; } UcCmd;   // ue4, vblank, sleep; fps 0 = no number in the flag
+typedef struct { int on, vbl, slp; uint32_t fps, nneo; uint16_t neo[8]; } UcCmd;   // ue4, vblank, sleep; fps 0 = no number in the flag; neo
 typedef struct {
     RsUe u;
     volatile uint32_t *val;        // the two copies, 0 = not found (yet)
@@ -94,6 +96,14 @@ static void uc_parse(const char *s, UcCmd *c)
     c->slp = !strncmp(s, "sleep", 5) && ((uint8_t)s[5] <= ' ');
     c->on = !strncmp(s, "ue4", 3) && ((uint8_t)s[3] <= ' ');
     if (c->on && rs_num(s + 3, &n)) { c->fps = n; c->on = n >= 30u && n <= 120u; }
+    c->nneo = 0;
+    if (!strncmp(s, "neo ", 4))
+        for (const char *q = s + 4; c->nneo < 8u; q++) {
+            const uint32_t v = *q == 'v';
+            if (!(q = rs_num(q + v, &n)) || n >= 1000u) break;
+            c->neo[c->nneo++] = (uint16_t)(n | v << 15);
+            if (*q != ',') break;
+        }
 }
 /* end uncap core */
 
@@ -106,7 +116,7 @@ static int g_uc_state;   // 0 no flag at the start, 1 looking for the variables,
 static void uc_flag(UcCmd *c)
 {
     static char t[32];   // plugin_load first, then the io thread only
-    c->on = c->vbl = c->slp = 0;
+    memset(c, 0, sizeof(*c));
     int fd = sceKernelOpen(LOG_DIR "/uncap", 0, 0);
     if (fd < 0) return;
     long n = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
