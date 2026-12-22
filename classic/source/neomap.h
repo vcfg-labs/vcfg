@@ -3,8 +3,8 @@
 // frame time. Told "Pro" everywhere they would also take the Pro's sizes, memory and shader choices, which a base console
 // cannot serve; so every other place, and this plugin, keep the truth.
 // Off by default, both read once in plugin_load (the game has not run yet):
-//   LOG_DIR/neomap            census: the places of the game's code that ask, into the boot log; in the running game how
-//                             often each asks and on which thread, the likely frame limiters first
+//   LOG_DIR/neomap            census: the places of the game's code that ask, into the boot log, and which of them look like
+//                             the limit of the frame rate; in the running game how often each asks and on which thread
 //   LOG_DIR/uncap "neo <k>"   (or "neo <k>,<k>") the places with these numbers get a yes. Nothing on a real Pro
 //   LOG_DIR/uncap "neo v<k>"  the same for a reader. Most games ask once and keep the answer in a variable of the image: then
 //                             the call is one place for everything, and what counts are the instructions that read the
@@ -12,8 +12,7 @@
 // The numbers come from the image, not from the run, so they are the same in every start: by address; behind them, for a
 // place whose function only hands the answer on, the callers of that function by address, and so on.
 // The place itself is changed: the instruction becomes one of the same length with the answer in it. The census leads a
-// place over a counter in memory near the image. (A counter in the import slot saw nothing on the console: a call that
-// was proven to run after plugin_load did not pass it. The line "import slot" says whether the slot still holds it.)
+// place over a counter in memory near the image. A counter in the import slot as well shows calls the scan did not find.
 #pragma once
 /* neomap core (pure: tools/tests/test_neomap.py compiles it on the PC, behind the cores of render_scale.h and game_imports.h) */
 #define NEO_MAX 1024
@@ -263,44 +262,114 @@ static int neo_shape(const uint8_t *p)
     }
     return 0;
 }
-// A number of the frame rate near the place, in the code or in the image where an instruction there points: its name, 0 = none.
-static const char *neo_hint(uintptr_t at, uintptr_t lo, uintptr_t hi, int (*inside)(uintptr_t va, size_t len))
+// THE LIMIT OF THE FRAME RATE. A game can set it up once, so the number of calls does not find it; the code around the place
+// does. Within NEO_NEAR bytes in the same function: a frame time, a clock that is read, a frame rate. Not to be tried: a
+// function that names a picture larger than 1080p, opens the video output or registers its buffers (there the answer picks
+// what a base console cannot show), and a place that answers for others (the whole game would take the Pro's memory).
+#define NEO_NEAR 0x400u
+#define NEO_FUNC 0x8000u    // no function is searched further than this
+enum { NEO_TIME = 1, NEO_CLOCK = 2, NEO_RATE = 4 };
+enum { NEO_SIZE = 1, NEO_VIDEO = 2, NEO_ALL = 4 };
+enum { NEO_I_CLOCK = 2, NEO_I_VIDEO = 9, NEO_IMPS = 11 };   // GiImp: the two questions, the clocks, the video output
+static void neo_func(uintptr_t at, uintptr_t lo, uintptr_t hi, uintptr_t *from, uintptr_t *to)   // from one "push rbp; mov rbp, rsp" to the next
+{
+    uintptr_t a = at & ~(uintptr_t)15, e = a + 16u;
+    while (a >= lo + 16u && at - a < NEO_FUNC && rs_u32((const uint8_t *)a) != 0xE5894855u) a -= 16u;
+    while (e + 16u <= hi && e - at < NEO_FUNC && rs_u32((const uint8_t *)e) != 0xE5894855u) e += 16u;
+    *from = a; *to = e;
+}
+static int neo_import(const uint8_t *p, uintptr_t lo, uintptr_t hi, const GiImp *im)   // which one a call at p ends in, -1 = none
+{
+    uintptr_t t = gi_to(p + 1);
+    if (p[0] == 0xFFu && p[1] == 0x15u) t = gi_to(p + 2);
+    else if ((p[0] & 0xFEu) != 0xE8u || t < lo || t + 6u > hi || ((const uint8_t *)t)[0] != 0xFFu || ((const uint8_t *)t)[1] != 0x25u) return -1;
+    else t = gi_to((const uint8_t *)t + 2);
+    for (int i = 0; i < NEO_IMPS; i++) if (im[i].slot && im[i].slot == t) return i;
+    return -1;
+}
+static int neo_imm(const uint8_t *p, const uint8_t *lo)   // p = the number of a mov, or the upper half of a mov r64, imm64
+{
+    return rs_mov_imm(p, lo) || (p >= lo + 6 && (p[-5] & 0xF8u) == 0xB8u && (p[-6] & 0xFEu) == 0x48u);
+}
+// The kinds of evidence. *near = distance of the nearest, *num = the nearest number, 0 = none.
+static uint32_t neo_clue(uintptr_t at, uintptr_t lo, uintptr_t hi, const GiImp *im, int (*inside)(uintptr_t va, size_t len), uint32_t *near, const char **num)
 {
     static const struct { uint32_t v; const char *name; } k[] = {
         { 0x41F00000u, "30.0" }, { 0x42700000u, "60.0" }, { 0x3D088889u, "1/30" }, { 0x3C888889u, "1/60" }, { 0x42055555u, "33.33" },
         { 0x41855555u, "16.67" }, { 0x3D088888u, "1/30" }, { 0x3C888888u, "1/60" }, { 0x3D08872Bu, "0.03333" }, { 0x3D072B02u, "0.033" },
         { 33333u, "33333" }, { 33366u, "33366" }, { 33367u, "33367" }, { 16666u, "16666" }, { 16667u, "16667" }, { 16683u, "16683" } };
-    for (uintptr_t a = at > lo + 64u ? at - 64u : lo; a < at + 192u && a + 8u <= hi; a++) {
-        const uintptr_t t = gi_to((const uint8_t *)a);
-        const uint32_t v = rs_u32((const uint8_t *)a), w = !(t & 3u) && inside(t, 4) ? rs_u32((const uint8_t *)t) : 0u;
-        for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (v == k[i].v || w == k[i].v) return k[i].name;
+    uintptr_t from, to;
+    uint32_t what = 0, dnum = NEO_NEAR + 1u;
+    neo_func(at, lo, hi, &from, &to);
+    *near = dnum; *num = 0;
+    for (uintptr_t a = at - from > NEO_NEAR ? at - NEO_NEAR : from; a < at + NEO_NEAR && a + 8u <= to; a++) {
+        const uint8_t *p = (const uint8_t *)a;
+        const uintptr_t t = gi_to(p);
+        const uint32_t v = rs_u32(p), w = !(t & 3u) && inside(t, 4) ? rs_u32((const uint8_t *)t) : 0u, d = (uint32_t)(a > at ? a - at : at - a);
+        const int c = neo_import(p, lo, hi, im);
+        uint32_t is = c >= NEO_I_CLOCK && c < NEO_I_VIDEO ? NEO_CLOCK : 0u;
+        for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+            if (w != k[i].v && (v != k[i].v || (i < 2u && !neo_imm(p, (const uint8_t *)lo)))) continue;   // 00 00 F0 41 is found across two instructions as well
+            is |= i < 2u ? NEO_RATE : NEO_TIME;
+            if (d < dnum) { dnum = d; *num = k[i].name; }
+        }
+        what |= is;
+        if (is && d < *near) *near = d;
     }
+    return what;
+}
+static uint32_t neo_bar(uintptr_t at, uintptr_t lo, uintptr_t hi, const GiImp *im)   // why the place is not to be tried, 0 = nothing seen
+{
+    static const uint16_t big[3][2] = { { 3840, 2160 }, { 3200, 1800 }, { 2560, 1440 } };
+    uintptr_t from, to;
+    uint32_t bar = 0;
+    neo_func(at, lo, hi, &from, &to);
+    for (; from + 8u <= to; from++) {
+        const uint32_t v = rs_u32((const uint8_t *)from);
+        for (int i = 0; i < 3; i++) for (uintptr_t h = from; v == big[i][0] && h + 4u <= to && h < from + 32u; h++) if (rs_u32((const uint8_t *)h) == big[i][1]) bar |= NEO_SIZE;
+        if (neo_import((const uint8_t *)from, lo, hi, im) >= NEO_I_VIDEO) bar |= NEO_VIDEO;
+    }
+    return bar;   // the width with its height behind it: one of them alone is an offset as well
+}
+static uint32_t neo_rank(uint32_t what, uint32_t near)   // more kinds first, then the nearer one; 0 = no evidence
+{
+    return what ? ((3u - (what & 1u) - (what >> 1 & 1u) - (what >> 2)) << 12) + near + 1u : 0u;
+}
+static int neo_for_all(const NeoMap *calls, const NeoMap *readers, uint32_t i)   // place i (the calls, then the readers): others get their answer from it
+{
+    const int r = i >= calls->n, k = (int)(r ? i - calls->n : i);
+    int yes;
+    if (!r && (calls->s[k].kind == NEO_CALL || calls->s[k].kind == NEO_CALLM) && neo_store((const uint8_t *)calls->s[k].at + calls->s[k].len, &yes)) return 1;
+    for (uint32_t j = 0; !r && j < calls->n; j++) if (calls->s[j].via == k) return 1;
+    for (uint32_t j = 0; r && j < readers->n; j++) if (readers->s[j].kind < NEO_VCMP && readers->s[j].via == k) return 1;
     return 0;
 }
-// The order of the list, lowest first. n = asked so far, dn = in the last df frames, mine = on the main or the flip thread.
-// Every frame on those threads, every frame elsewhere, asked now and then (a limiter may be set up once), never. Within the
-// first two few times a frame before often, then a number of the frame rate near it; within the others that number, then the shape.
-static uint32_t neo_order(uint32_t n, uint32_t dn, uint32_t df, int mine, int hint, int shape)
+// The order of the list, lowest first. rank = of the code around the place (0 = none), n = asked so far, dn = in the last df
+// frames, mine = on the main or the flip thread. The evidence first; then every frame on those threads, every frame
+// elsewhere, now and then, never. Within the first two few times a frame before often, within all the shape.
+static uint32_t neo_order(uint32_t rank, uint32_t n, uint32_t dn, uint32_t df, int mine, int shape)
 {
-    const uint32_t r = df ? (uint32_t)((uint64_t)dn * 100u / df) : 0u, kind = !n ? 3u : r < 50u ? 2u : mine ? 0u : 1u;
+    const uint32_t r = df ? (uint32_t)((uint64_t)dn * 100u / df) : 0u, kind = !n ? 4u : r < 50u ? 3u : mine ? 1u : 2u;
     const uint32_t often = r <= 800u ? 0u : r <= 6400u ? 1u : 2u, form = shape ? (uint32_t)shape : 4u;
-    const uint32_t in = kind < 2u ? often << 4 | (uint32_t)!hint << 3 | form : (uint32_t)!hint << 3 | form;
-    return kind << 28 | in << 20 | (r > 0xFFFFFu ? 0xFFFFFu : r);
+    return rank ? rank : kind << 28 | often << 24 | form << 20 | (r > 0xFFFFFu ? 0xFFFFFu : r);
 }
 /* end neomap core */
 
 // The questions. sceKernelHasNeoMode (is the hardware a Pro) is not linked, so it is asked for by name.
 static const char *const k_neo_fn[2] = { "sceKernelIsNeoMode", "sceKernelHasNeoMode" };
+static const char *const k_neo_clock[NEO_I_VIDEO - NEO_I_CLOCK] = { "sceKernelGetProcessTime", "sceKernelGetProcessTimeCounter", "sceKernelReadTsc",
+                                                                   "sceKernelClockGettime", "sceKernelGettimeofday", "clock_gettime", "gettimeofday" };
 #define NEO_LIBKERNEL 0x2001   // the handle of libkernel in every process
 static const char *const k_neo_kind[9] = { "?", "call", "call", "jump", "address", "cmp", "test", "load", "other" };
 #define NEO_SHOW 24            // lines of the list
 static NeoMap g_neo, g_neo_v;   // the places that ask; the readers of the variables that keep the answer
 static OrbisKernelModuleInfo g_neo_mi;
-static GiImp g_neo_imp[2];
+static GiImp g_neo_imp[NEO_IMPS];
 static int g_neo_census;
 static uint32_t g_neo_tries;    // looks for an import that was not there at the start
 static NeoCount *g_neo_cnt;     // [the places, the readers], in memory near the image; 0 = nothing is counted
 static uint32_t g_neo_was[2 * NEO_MAX], g_neo_ord[2 * NEO_MAX];   // io thread: the counts at the last list; the order
+static struct { uint32_t rank; uint8_t what, bar; const char *num; } g_neo_clue[2 * NEO_MAX];   // the code around the places
 static uint32_t g_neo_flip0, g_neo_want;                          // the last list's frame, frames to the next
 static uint64_t g_neo_main;                                       // scePthreadSelf of the thread plugin_load runs on, 0 = fs:[0x10] is something else
 static volatile uint64_t g_neo_flip;                              // of the thread that shows the frames
@@ -332,8 +401,9 @@ static int neo_scan(void)   // 1 = the import was found
     const uint8_t *text = (const uint8_t *)g_neo_mi.segmentInfo[0].address;
     size_t len = rs_readable((uintptr_t)text, g_neo_mi.segmentInfo[0].size, vcfg_va_readable);
     uint64_t t0 = sceKernelGetProcessTime();
-    uint32_t stubs = 0, found = len > 256u ? gi_slots(g_neo_imp, 2, text, text + len, vcfg_va_readable, &stubs) : 0u, nvar = 0;
+    uint32_t stubs = 0, nvar = 0;
     uintptr_t var[8];
+    if (len > 256u) gi_slots(g_neo_imp, NEO_IMPS, text, text + len, vcfg_va_readable, &stubs);
     for (int f = 0; f < 2; f++) if (g_neo_imp[f].slot) neo_sites(&g_neo, f, g_neo_imp[f].slot, text, text + len);
     for (uint32_t k = 0; k < g_neo.n && nvar < 8u; k++) {
         const NeoSite *s = &g_neo.s[k];
@@ -353,8 +423,40 @@ static int neo_scan(void)   // 1 = the import was found
     STAGE("NEOMAP: %u import slots seen, %s at 0x%llx, %s at 0x%llx, %u places (%u dropped), %u us", stubs, k_neo_fn[0],
           g_neo_imp[0].slot ? neo_va(g_neo_imp[0].slot) : 0ull, k_neo_fn[1], g_neo_imp[1].slot ? neo_va(g_neo_imp[1].slot) : 0ull, g_neo.n,
           g_neo.dropped, (unsigned)(sceKernelGetProcessTime() - t0));
+    const int found = g_neo_imp[0].slot || g_neo_imp[1].slot;
     if (found && g_neo_census) neo_print();
-    return found != 0u;
+    return found;
+}
+static void neo_likely(void)   // plugin_load, before the counters change the code: the limit of the frame rate, by the code around the places
+{
+    const uintptr_t lo = (uintptr_t)g_neo_mi.segmentInfo[0].address, hi = lo + rs_readable(lo, g_neo_mi.segmentInfo[0].size, vcfg_va_readable);
+    const uint32_t all = g_neo.n + g_neo_v.n;
+    const uint64_t t0 = sceKernelGetProcessTime();
+    static char line[2][256];   // to be tried, not to be tried
+    size_t l[2] = { 0, 0 };
+    for (uint32_t i = 0; i < all; i++) {
+        const uintptr_t at = neo_site(i)->at;
+        uint32_t near;
+        g_neo_clue[i].what = (uint8_t)neo_clue(at, lo, hi, g_neo_imp, neo_inside, &near, &g_neo_clue[i].num);
+        g_neo_clue[i].bar = g_neo_clue[i].what ? (uint8_t)(neo_bar(at, lo, hi, g_neo_imp) | (neo_for_all(&g_neo, &g_neo_v, i) ? NEO_ALL : 0)) : 0u;
+        g_neo_clue[i].rank = neo_rank(g_neo_clue[i].what, near);
+    }
+    for (uint32_t last = 0;;) {   // by rank; places with the same one by number
+        uint32_t i = all, next = ~0u;
+        for (uint32_t k = 0; k < all; k++) if (g_neo_clue[k].rank > last && g_neo_clue[k].rank < next) next = g_neo_clue[k].rank;
+        for (i = next == ~0u ? all : 0u; i < all; i++) {
+            const int b = g_neo_clue[i].bar != 0u;
+            if (g_neo_clue[i].rank != next || l[b] > 200u) continue;
+            l[b] += (size_t)snprintf(line[b] + l[b], sizeof(line[b]) - l[b], " %s%u (%s%s%s%s)", i >= g_neo.n ? "v" : "", i >= g_neo.n ? i - g_neo.n : i,
+                                     g_neo_clue[i].num ? g_neo_clue[i].num : "", g_neo_clue[i].num && g_neo_clue[i].what & NEO_CLOCK ? ", " : "",
+                                     g_neo_clue[i].what & NEO_CLOCK ? "clock" : "", !b ? "" : g_neo_clue[i].bar & NEO_SIZE ? "; picks a picture size" : g_neo_clue[i].bar & NEO_VIDEO ? "; video output" : "; answers for others");
+        }
+        if (next == ~0u) break;
+        last = next;
+    }
+    STAGE("NEOMAP: the limit of the frame rate, by the code around the places:%s%s%s | %u us", l[0] ? line[0] : " none", l[1] ? " | not to be tried:" : "",
+          l[1] ? line[1] : "", (unsigned)(sceKernelGetProcessTime() - t0));
+    for (uint32_t i = 0; i < all; i++) if (g_neo_clue[i].bar) g_neo_clue[i].rank = 0;
 }
 static uint8_t *neo_near(size_t size)   // executable memory that the whole code of the image reaches with a jump, 0 = none
 {
@@ -398,9 +500,13 @@ static void neo_boot(void)   // plugin_load, after uc_boot
     g_neo_want = 200u;
     g_neo_imp[0].fn = (uintptr_t)sceKernelIsNeoMode;
     if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_fn[1], &has) == 0) g_neo_imp[1].fn = (uintptr_t)has;
+    for (int i = NEO_I_CLOCK; i < NEO_I_VIDEO; i++) if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_clock[i - NEO_I_CLOCK], &has) == 0) g_neo_imp[i].fn = (uintptr_t)has;
+    g_neo_imp[NEO_I_VIDEO].fn = (uintptr_t)sceVideoOutOpen;
+    g_neo_imp[NEO_I_VIDEO + 1].fn = (uintptr_t)sceVideoOutRegisterBuffers;
     int ok = neo_scan();
     if (!ok) STAGE("NEOMAP: the game's import of the question is not there at the start%s", g_uc_cmd.nneo ? ": UNCAP neo does nothing" : ", looking again later");
     if (ok && g_neo_census) {
+        neo_likely();
         neo_count();
         if (g_neo_imp[0].slot) gi_put(g_neo_imp[0].slot, &hk, 8, gi_prot(&g_neo_mi, g_neo_imp[0].slot));
     }
@@ -417,18 +523,18 @@ static void neo_boot(void)   // plugin_load, after uc_boot
 }
 static void neo_list(uint32_t flip)   // io thread: the places in the order of neo_order
 {
-    const uintptr_t lo = (uintptr_t)g_neo_mi.segmentInfo[0].address, hi = lo + g_neo_mi.segmentInfo[0].size;
+    const uintptr_t hi = (uintptr_t)g_neo_mi.segmentInfo[0].address + g_neo_mi.segmentInfo[0].size;
     const uint32_t all = g_neo.n + g_neo_v.n, df = flip - g_neo_flip0;
     uint32_t asked = 0, often = 0;
     uintptr_t slot = 0;
     for (uint32_t i = 0; i < all; i++) {
         const NeoSite *s = neo_site(i);
         const NeoCount *c = &g_neo_cnt[i];
-        const uint32_t n = c->n;
+        const uint32_t n = c->n, dn = n - g_neo_was[i];
         const int mine = c->thr && (c->thr == g_neo_main || c->thr == g_neo_flip);
-        g_neo_ord[i] = neo_order(n, n - g_neo_was[i], df, mine, neo_hint(s->at, lo, hi, neo_inside) != 0, neo_shape((const uint8_t *)s->at + s->len));
+        g_neo_ord[i] = neo_order(g_neo_clue[i].rank, n, dn, df, mine, neo_shape((const uint8_t *)s->at + s->len));
         asked += n != 0u;
-        often += g_neo_ord[i] >> 28 < 2u;
+        often += dn && (uint64_t)dn * 2u >= df;
     }
     if (g_neo_imp[0].slot) memcpy(&slot, (const void *)g_neo_imp[0].slot, 8);
     lg("NEOMAP: frames %u..%u: %u places, %u asked so far, %u every frame | import slot: %s, %u calls through it\n", g_neo_flip0, flip, all, asked, often,
@@ -436,23 +542,32 @@ static void neo_list(uint32_t flip)   // io thread: the places in the order of n
     for (int row = 1; row <= NEO_SHOW; row++) {
         uint32_t i = 0;
         for (uint32_t k = 1; k < all; k++) if (g_neo_ord[k] < g_neo_ord[i]) i = k;
-        if (!all || g_neo_ord[i] >> 28 >= 3u) break;   // what was never asked is not listed
+        if (!all || g_neo_ord[i] >> 28 >= 4u) break;   // what was never asked is listed only with evidence
         const NeoSite *s = neo_site(i);
         const NeoCount *c = &g_neo_cnt[i];
         const uint8_t *p = (const uint8_t *)s->at + s->len;
         const int v = i >= g_neo.n, shape = neo_shape(p);
         const uint32_t dn = c->n - g_neo_was[i];
-        const char *hint = neo_hint(s->at, lo, hi, neo_inside);
+        const char *num = g_neo_clue[i].num;
         char name[33] = "", via[16] = "", hex[52] = "";
         if (g_neo_main && dn && c->thr) scePthreadGetname((OrbisPthread)(uintptr_t)c->thr, name);
         name[32] = 0;
         if (s->via >= 0) snprintf(via, sizeof(via), " of %s%d%s", v && s->kind < NEO_VCMP ? "v" : "", s->via, s->yes ? "" : "~");
         for (uint32_t k = 0; k < 24u && p + 24 <= (const uint8_t *)hi; k++) snprintf(hex + 2u * k, 3, "%02x", p[k]);
-        lg("NEOMAP: #%d %s%u %s 0x%08llx%s | %u.%02u a frame, %u in all, from frame %u, %s%s%s | %s%s%s | %s\n", row, v ? "v" : "", v ? i - g_neo.n : i,
+        lg("NEOMAP: #%d %s%u %s 0x%08llx%s | %u.%02u a frame, %u in all, from frame %u, %s%s%s | %s%s%s%s | %s\n", row, v ? "v" : "", v ? i - g_neo.n : i,
            k_neo_kind[s->kind], neo_va(s->at), via, df ? dn / df : 0u, df ? dn % df * 100u / df : 0u, c->n, c->first ? c->first - 1u : 0u,
            c->thr == g_neo_main ? "main" : c->thr == g_neo_flip ? "flip" : "thread", name[0] ? " " : "", name,
-           shape == 1 ? "flag" : shape == 2 ? "branch" : shape == 3 ? "choice" : "-", hint ? ", near " : "", hint ? hint : "", hex);
+           shape == 1 ? "flag" : shape == 2 ? "branch" : shape == 3 ? "choice" : "-", num ? ", near " : "", num ? num : "", g_neo_clue[i].what & NEO_CLOCK ? ", a clock" : "", hex);
         g_neo_ord[i] = 0xFFFFFFFFu;
+    }
+    static char rest[256];   // the asked places the list had no room for, with their counts
+    size_t l = 0;
+    for (uint32_t i = 0; i <= all; i++) {
+        if (i < all && g_neo_ord[i] >> 28 < 4u)
+            l += (size_t)snprintf(rest + l, sizeof(rest) - l, " %s%u:%u", i >= g_neo.n ? "v" : "", i >= g_neo.n ? i - g_neo.n : i, g_neo_cnt[i].n);
+        if (l < (i < all ? 200u : 1u)) continue;
+        lg("NEOMAP: asked too:%s\n", rest);
+        l = 0;
     }
     for (uint32_t i = 0; i < all; i++) g_neo_was[i] = g_neo_cnt[i].n;
     g_neo_flip0 = flip;

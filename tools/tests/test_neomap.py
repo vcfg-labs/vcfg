@@ -15,7 +15,9 @@ D. an import that is not there at the start: nothing is written, the census find
 E. a game that asks once and keeps the answer in a variable, in six ways, one of them the guarded static of the compilers as
    seen on the console: every reader is found, for a function that only returns the variable its callers and their
    callers; "neo v<k>" turns the answer for that reader and nobody else.
-F. the list: places asked every frame on the main or the flip thread first, a number of the frame rate near a place named.
+F. the list: places asked every frame on the main or the flip thread first; what has no line is named with its count.
+H. the limit of the frame rate by the code around a place: a frame time, a clock, a frame rate in the same function, up to
+   the first and the last byte that count and not one further; not to be tried: a picture above 1080p, the video output, a place that answers for others.
 G. the flag's text; the hook points in the sources.
 """
 import json
@@ -93,7 +95,15 @@ static int ps4_stat(const char *p, Ps4Stat *s) { return census && !strcmp(p, LOG
 static int32_t sceKernelIsNeoMode(void) { return truth; }
 static int32_t has_neo(void) { return truth; }
 static int32_t other(void) { return 77; }
-static int32_t sceKernelDlsym(int h, const char *n, void **p) { *p = (void *)has_neo; return has_there && h == 0x2001 && !strcmp(n, "sceKernelHasNeoMode") ? 0 : -1; }
+static int32_t tsc(void) { return 78; }
+static int32_t gtod(void) { return 79; }
+static int32_t sceVideoOutOpen(void) { return 80; }
+static int32_t sceVideoOutRegisterBuffers(void) { return 81; }
+static int32_t sceKernelDlsym(int h, const char *n, void **p)
+{
+    *p = !strcmp(n, "sceKernelReadTsc") ? (void *)tsc : !strcmp(n, "gettimeofday") ? (void *)gtod : (void *)has_neo;
+    return h == 0x2001 && (*p != (void *)has_neo || (has_there && !strcmp(n, "sceKernelHasNeoMode"))) ? 0 : -1;
+}
 static int rs_image(OrbisKernelModuleInfo *mi)
 {
     memset(mi, 0, sizeof(*mi));
@@ -163,7 +173,7 @@ static void game(int resolved)
     memset(img + SLOTS, 0, IEND - SLOTS);
     for (int i = 0; i < 40; i++) {
         q = rel(STUB(i), "ff25", SLOT(i)); q = put(q, "68"); memcpy(img + q, &i, 4); rel(q + 4, "e9", STUBS);
-        uintptr_t v = (uintptr_t)(i == 17 ? sceKernelIsNeoMode : i == 23 ? has_neo : other);
+        uintptr_t v = (uintptr_t)(i == 17 ? sceKernelIsNeoMode : i == 23 ? has_neo : i == 30 ? tsc : i == 31 ? gtod : i == 32 ? sceVideoOutOpen : i == 33 ? sceVideoOutRegisterBuffers : other);
         if (!resolved) v = (uintptr_t)(img + STUB(i) + 6);
         memcpy(img + SLOT(i), &v, 8);
     }
@@ -374,6 +384,12 @@ int main(void)
         CHECK(reader(R[R_VIA2]) == (int)(R_N + more) - 1 && g_neo_v.s[reader(R[R_VIA2])].via == reader(R[R_WRAP]) && g_neo_v.s[reader(R[R_VIA])].via == reader(R[R_GET]), "form %d: the callers", form);
         for (uint32_t k = 1; k < R_READ + own; k++) CHECK(g_neo_v.s[k].at > g_neo_v.s[k - 1].at, "order of the readers");
         CHECK(strstr(out, "readers and callers of readers (0 dropped), 1 writers, 0 other uses"), "form %d: the lines\n%s", form, out);
+        for (uint32_t k = 0; k < g_neo.n + g_neo_v.n; k++) {        /* who answers for others */
+            const uint32_t v = k - g_neo.n;
+            int all_ = k < g_neo.n ? (int)k == g_neo_v.s[0].via || (int)k == place(F_WRAP) || (int)k == place(F_TURN) || (int)k == place(F_TAIL) :
+                       (int)v == reader(R[R_GET]) || (int)v == reader(R[R_WRAP]) || (own && (int)v == reader(K));
+            CHECK(neo_for_all(&g_neo, &g_neo_v, k) == all_, "form %d: place %s%u answers for others: %d", form, k < g_neo.n ? "" : "v", k < g_neo.n ? k : v, !all_);
+        }
         ask_all(y, -1, "census");
         for (int i = 0; i < R_N; i++) {
             const uint32_t k = (uint32_t)reader(R[i]), n = g_neo_cnt[g_neo.n + k].n;       /* say() runs twice only when a check fails */
@@ -432,10 +448,72 @@ int main(void)
         for (; flips < 2600; flips++) { run(F_HAS); if (flips % 2) WaitForSingleObject(CreateThread(0, 0, elsewhere, 0, 0, 0), 0xFFFFFFFF); }
         on = 0; second(); snprintf(w1, 40, "#1 %d ", place(F_HAS)); CHECK(strstr(out, w1), "every frame on the flip thread before a flag elsewhere: %s", out);
     }
-    CHECK(neo_order(9, 200, 200, 1, 0, 0) < neo_order(9, 200, 200, 0, 1, 1) && neo_order(9, 100, 200, 0, 0, 0) < neo_order(9, 99, 200, 1, 1, 1) && neo_order(1, 0, 200, 0, 0, 0) < neo_order(0, 0, 200, 1, 1, 1), "the four kinds");
-    CHECK(neo_order(9, 1600, 200, 1, 0, 0) < neo_order(9, 1700, 200, 1, 1, 1) && neo_order(9, 300, 200, 1, 1, 0) < neo_order(9, 200, 200, 1, 0, 1), "few times a frame first, then the number");
-    CHECK(neo_order(1, 0, 0, 1, 1, 2) < neo_order(1, 0, 0, 1, 0, 1) && neo_order(1, 0, 9, 1, 0, 1) < neo_order(1, 0, 9, 1, 0, 2) && neo_order(1, 0, 9, 1, 0, 3) < neo_order(1, 0, 9, 1, 0, 0), "now and then: the number, the shape");
-    CHECK(neo_order(~0u, ~0u, 1, 1, 0, 0) < neo_order(~0u, 1, 1, 0, 0, 0), "a huge count stays in its kind");
+    /* more asked places than the list has lines: the others are named with their counts, nobody twice */
+    srand(9); keeper(0); flips = 0; start(1, ""); on = 0;
+    truth = 0; say(K);
+    for (int i = 0; i < R_N; i++) for (int j = 0; j <= i; j++) say(R[i]);
+    for (int i = 0; i < 11; i++) run(asks[i]);
+    flips = 200; second();
+    {
+        uint32_t named = 0;
+        for (uint32_t i = 0; i < g_neo.n + g_neo_v.n; i++) {
+            char row[32], more[32]; const char *v = i >= g_neo.n ? "v" : ""; uint32_t k = i >= g_neo.n ? i - g_neo.n : i, n = g_neo_cnt[i].n;
+            snprintf(row, 32, " %s%u %s 0x", v, k, k_neo_kind[neo_site(i)->kind]); snprintf(more, 32, " %s%u:%u", v, k, n);
+            char *rest = strstr(out, "NEOMAP: asked too:"), *r1 = strstr(out, row), *m = rest ? strstr(rest, more) : 0;
+            while (m && m[strlen(more)] != ' ' && m[strlen(more)] != '\n') m = strstr(m + 1, more);
+            CHECK(n ? !r1 != !m : !r1 == !g_neo_clue[i].rank && !m, "place %s%u, asked %u times: %s %s\n%s", v, k, n, r1 ? "listed" : "-", m ? "named" : "-", out);
+            named += m != 0;
+        }
+        CHECK(named >= 1u, "nobody was left for the short form\n%s", out);
+    }
+    CHECK(neo_order(0, 9, 200, 200, 1, 0) < neo_order(0, 9, 200, 200, 0, 1) && neo_order(0, 9, 100, 200, 0, 0) < neo_order(0, 9, 99, 200, 1, 1) && neo_order(0, 1, 0, 200, 0, 0) < neo_order(0, 0, 0, 200, 1, 1), "the four kinds");
+    CHECK(neo_order(0, 9, 1600, 200, 1, 0) < neo_order(0, 9, 1700, 200, 1, 1) && neo_order(0, 9, 12800, 200, 1, 0) < neo_order(0, 9, 13000, 200, 1, 1), "few times a frame first");
+    CHECK(neo_order(0, 1, 0, 9, 1, 1) < neo_order(0, 1, 0, 9, 1, 2) && neo_order(0, 1, 0, 9, 1, 3) < neo_order(0, 1, 0, 9, 1, 0), "now and then: the shape");
+    CHECK(neo_order(0, ~0u, ~0u, 1, 1, 0) < neo_order(0, ~0u, 1, 1, 0, 0), "a huge count stays in its kind");
+    CHECK(neo_order(neo_rank(1, NEO_NEAR), 0, 0, 200, 0, 0) < neo_order(0, 9, 200, 200, 1, 1), "evidence before any count");
+    CHECK(neo_rank(7, 1023) < neo_rank(3, 0) && neo_rank(6, 1023) < neo_rank(4, 0) && neo_rank(2, 5) < neo_rank(1, 6) && neo_rank(5, 9) == neo_rank(3, 9) && !neo_rank(0, 0), "more kinds, then the nearer one");
+    /* H: function i asks at Q(i) + 0x800, the next function starts at Q(i) + 0x1000 */
+    enum { H_BOTH, H_FAR, H_LAST, H_PAST, H_FIRST, H_BEFORE, H_NEXT, H_SIZE, H_HALF, H_OPEN, H_REG, H_RATE, H_SPLIT, H_HIGH, H_THREE, H_N };
+    _Static_assert(H_N % 7 && 0x31000 + 0x1000 * H_N <= TLEN, "two functions at one place, or outside the code");
+    for (int round = 0; round < 30 && bad < 6; round++) {
+        srand((unsigned)(4000 + round)); keeper(0);
+        const size_t q0 = 0x31000, ask = 0x800;
+        size_t at[H_N];
+        memset(img + q0, 0xCC, TLEN - q0);
+        for (int i = 0; i < H_N; i++) { at[i] = q0 + 0x1000u * (size_t)((i * 7) % H_N) + ask; put(at[i] - ask, IN); imm8(at[i], "833d", "01"); }
+        put(at[H_BOTH] + 0x60, "c743188988083d"); rel(at[H_BOTH] + 0x300, "e8", STUB(30));
+        const float f60 = 60.0f; memcpy(img + SLOTS + 0x800, &f60, 4);
+        rel(at[H_FAR] - 0x100, "c5fa1005", SLOTS + 0x800); rel(at[H_FAR] + 0x200, "ff15", SLOT(31));
+        put(at[H_LAST] + 0x3FF, "8988883c"); put(at[H_PAST] + 0x400, "8988883c");
+        put(at[H_FIRST] - 0x400, "35820000"); put(at[H_BEFORE] - 0x401, "35820000");                      /* 33333 */
+        put(at[H_NEXT] - 0x20, IN); put(at[H_NEXT] - 0x30, "8988083d"); put(at[H_NEXT] + 0x20, IN); rel(at[H_NEXT] + 0x30, "e8", STUB(30));   /* the functions next to it */
+        put(at[H_SIZE] + 0x20, "8988083d"); put(at[H_SIZE] - 0x700, "c705000000" "00800c0000" "b808070000");
+        put(at[H_HALF] + 0x24, "8988083d"); put(at[H_HALF] - 0x700, "b8a0050000" "b8800c0000"); put(at[H_HALF] + 0x700, "b808070000");         /* no pair, or far apart */
+        put(at[H_OPEN] + 0x28, "8988083d"); rel(at[H_OPEN] - 0x300, "e8", STUB(32));   /* near, and no clock */
+        put(at[H_THREE] - 0x180, "b80000f041"); put(at[H_THREE] + 0x110, "8988083d"); rel(at[H_THREE] + 0x150, "e8", STUB(31)); put(at[H_THREE] + 0x200, "b800007042");
+        put(at[H_REG] + 0x2C, "8988083d"); rel(at[H_REG] + 0x700, "e9", STUB(33));
+        put(at[H_RATE] + 0x10, "b80000f041"); put(at[H_SPLIT] + 0x10, "b8000000f04157"); put(at[H_HIGH] + 0x30, "49be000000000000f041");
+        put(R[R_GET] + 0x20, "b9" "8988083d");                       /* the function its callers get the answer from */
+        start(1, "");
+        char want[2][400] = { "", "" }, one[60];
+        static const struct { int i; const char *t; } say_[] = { { H_THREE, "1/30, clock" }, { H_BOTH, "1/30, clock" }, { H_FAR, "60.0, clock" }, { -1, "1/30" }, { H_RATE, "30.0" }, { -2, "1/30; answers for others" }, { H_SIZE, "1/30; picks a picture size" }, { H_HALF, "1/30" },
+            { H_OPEN, "1/30; video output" }, { H_REG, "1/30; video output" }, { H_HIGH, "30.0" }, { H_LAST, "1/60" }, { H_FIRST, "33333" } };
+        int k3 = reader(R[R_VIA]);
+        for (int k = 0; k < 13; k++) {
+            int k2 = say_[k].i == -2 ? reader(R[R_GET]) : say_[k].i < 0 ? k3 : reader(at[say_[k].i]), b = strchr(say_[k].t, ';') != 0;
+            CHECK(k2 >= 0, "function %d is not in the map", say_[k].i);
+            snprintf(one, sizeof(one), " v%d (%s)", k2, say_[k].t); strcat(want[b], one);
+        }
+        char *l = strstr(out, "NEOMAP: the limit of the frame rate, by the code around the places:"), all_[900];
+        snprintf(all_, sizeof(all_), "places:%s | not to be tried:%s | ", want[0], want[1]);
+        CHECK(l && strstr(l, all_), "round %d: wanted %s\ngot %.600s", round, all_, l ? l : "nothing");
+        for (int i = 0; i < 11; i++) for (int j = 0; j < 400; j++) run(asks[i]);
+        flips = 200; on = 0; second();
+        snprintf(one, sizeof(one), "#1 v%d cmp ", reader(at[H_THREE])); CHECK(strstr(out, one) && strstr(out, "near 1/30, a clock"), "evidence comes before the counts: %s", out);
+        snprintf(one, sizeof(one), "#8 v%d cmp ", reader(at[H_LAST])); CHECK(strstr(out, one), "never asked, but listed: %s", out);
+        snprintf(one, sizeof(one), " v%d cmp ", reader(at[H_SIZE])); CHECK(!strstr(out, one), "not to be tried, never asked, and listed: %s", out);
+        flips = 0;
+    }
     /* G */
     UcCmd c;
     uc_parse("neo 3\n", &c); CHECK(c.nneo == 1 && c.neo[0] == 3 && !c.on && !c.slp && !c.vbl, "neo 3");
