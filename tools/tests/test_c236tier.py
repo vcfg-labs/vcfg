@@ -1354,7 +1354,8 @@ def static_checks() -> None:
     arrs = {m.group(1): m.group(0) for m in re.finditer(r"#define (\w+?)_RSRC1[^\n]*\n#define \w+_RSRC2[^\n]*\n#define \w+_NWORDS[^\n]*\n"
                                                          r"static const uint32_t \w+_code\[\d+\] = \{.*?\};", shd, re.S)}
     assert set(arrs) >= {"TR8", "WARP8T"}, "shaders.h: tr8 / warp8t"
-    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8", "ZS8", "ZM8", "ZC8", "WARP8Z", "ZG8", "ZD8", "CV8", "ME3C", "ME1C", "ME3R")}   # CAMCAP R11: the camvec shaders (added)
+    # the arrays of 43b78d6 by name: a feature may add shaders (camvec, ups4), these may not change or go
+    base = {k: arrs[k] for k in ("COARSE1", "COARSE2", "DUMP8", "EGOMO_BM", "EGOMO_PYR", "EGOMO_REF", "EGOMO_SOLVE", "EGOMO_VEC", "FGS8", "FLOW1", "FLOW2", "GHOST", "GM8", "GV8", "GVC8", "GVZ8", "LUMA", "LUMA4", "ME1", "ME2", "ME3", "MF8", "OSD8", "PCOPY8", "PHASE8", "PYR8", "RCAS8", "RECT", "UI8", "WARP", "WARP8", "WARP8G", "XCAM8")}
     assert hashlib.sha256("".join(base[k] for k in sorted(base)).encode()).hexdigest() == SHADERS_43B78D6_SHA, \
         "a classic shader array changed"
     gi = fn_text(MAIN_C, "static void gpu_init(")

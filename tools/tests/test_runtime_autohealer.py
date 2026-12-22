@@ -238,6 +238,7 @@ static int g_sim_reject_extend_over_3 = 0;
 static int g_sim_fail_top_group = 0;
 static uint16_t g_sfr_stub[1] = {{ 0x25FFu }};   /* the hook refuses an empty stub */
 static struct {{ void *StubPtr; }} Detour_sceVideoOutSetFlipRate = {{ g_sfr_stub }};
+#define ups_front_register(...) ((void)0)   /* the upscale stage (feat/upscale, flag file) is off here: test_upscale_stage */
 
 static int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t attrIdx) {{
     (void)handle;
