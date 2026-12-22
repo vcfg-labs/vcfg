@@ -1,0 +1,286 @@
+// RSCALE (feat120 RES, experiment): make a game render fewer pixels by changing ITS OWN resolution constants.
+// Switch: LOG_DIR/render_scale, read once in plugin_load (the game has not run yet). No file: nothing is read, scanned
+// or written. The file is one line:
+//   scan               list the candidates into LOG_DIR/rscale-<TITLE>.txt, write nothing
+//   tag [lo hi]        give every candidate (or number lo..hi) a size of its own a little below 1920x1080: the render
+//                      targets the PM4 scanner sees then name the candidate that made them (rs_tag / rs_untag)
+//   set <n> <w>x<h>    write one candidate (repeat " <n>" for several: "set 3,7 1280x720")
+// A candidate is a place in the game's own image that holds the pair 1920, 1080: two neighbouring int32 (a table or a
+// variable), one 8-byte immediate, or two 4-byte immediates of mov instructions close together. The pattern only
+// proposes; the measured target sizes decide.
+// Every write checks the original bytes first, so a game already changed by a patch file is left alone.
+#pragma once
+/* rscale core (pure: tools/tests/test_render_scale.py compiles this block on the PC) */
+#define RS_MAX 360
+enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an instruction
+       RS_MOVABS,     // the same 8 bytes as the immediate of mov r64, imm64
+       RS_IMM,        // two immediates of mov instructions
+       RS_QUAD };     // two neighbouring int64
+typedef struct {
+    uintptr_t w, h;     // addresses of the two values
+    uint8_t kind, seg;
+    uint16_t h_val;     // 1080 or 1088 (the height rounded up to whole tiles)
+} RsCand;
+typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
+
+static const char *rs_kind_name(int k)
+{
+    static const char *n[5] = { "?", "data", "movabs", "imm", "quad" };
+    return n[k >= 1 && k <= 4 ? k : 0];
+}
+static uint32_t rs_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+// Is p the 4-byte immediate of a "mov r32, imm32" or "mov dword [mem], imm32"? lo = first readable byte.
+// Compares (81 /7, 3D) are no: they ask which size it is, they do not set it.
+static int rs_mov_imm(const uint8_t *p, const uint8_t *lo)
+{
+    size_t b = (size_t)(p - lo);
+    if (b >= 1 && p[-1] >= 0xB8u && p[-1] <= 0xBFu) return 1;
+    if (b >= 2 && p[-2] == 0xC7u && (p[-1] & 0xF8u) == 0x00u && (p[-1] & 7u) != 4u && (p[-1] & 7u) != 5u) return 1;   // [r]
+    if (b >= 3 && p[-3] == 0xC7u && p[-2] == 0x04u) return 1;                                                         // [r+r*n]
+    if (b >= 3 && p[-3] == 0xC7u && (p[-2] & 0xF8u) == 0x40u && (p[-2] & 7u) != 4u) return 1;                         // [r+d8]
+    if (b >= 4 && p[-4] == 0xC7u && p[-3] == 0x44u) return 1;                                                         // [r+r*n+d8]
+    if (b >= 6 && p[-6] == 0xC7u && p[-5] == 0x05u) return 1;                                                         // [rip+d32]
+    if (b >= 6 && p[-6] == 0xC7u && (p[-5] & 0xF8u) == 0x80u && (p[-5] & 7u) != 4u) return 1;                         // [r+d32]
+    if (b >= 7 && p[-7] == 0xC7u && p[-6] == 0x84u) return 1;                                                         // [r+r*n+d32]
+    return 0;
+}
+static int rs_is_h(uint32_t v) { return v == 1080u || v == 1088u; }
+static void rs_add(RsList *l, const uint8_t *w, const uint8_t *h, int kind, int seg, uint32_t hv)
+{
+    if (l->n >= RS_MAX) { l->dropped++; return; }
+    RsCand *c = &l->c[l->n++];
+    c->w = (uintptr_t)w; c->h = (uintptr_t)h; c->kind = (uint8_t)kind; c->seg = (uint8_t)seg; c->h_val = (uint16_t)hv;
+}
+// p: a dword 1920 inside [lo, hi). Decides what it is and adds it.
+#define RS_IMM_REACH 40
+static void rs_look(RsList *l, const uint8_t *p, const uint8_t *lo, const uint8_t *hi, int text, int seg)
+{
+    uint32_t next = p + 8 <= hi ? rs_u32(p + 4) : 0u;
+    if (rs_is_h(next)) {
+        int movabs = text && p - lo >= 2 && (p[-2] & 0xFEu) == 0x48u && p[-1] >= 0xB8u && p[-1] <= 0xBFu;
+        if (movabs) { rs_add(l, p, p + 4, RS_MOVABS, seg, next); return; }
+        if (((uintptr_t)p & 3u) == 0) { rs_add(l, p, p + 4, RS_DATA, seg, next); return; }
+    }
+    if (((uintptr_t)p & 7u) == 0 && p + 16 <= hi && next == 0u && rs_is_h(rs_u32(p + 8)) && rs_u32(p + 12) == 0u) {
+        rs_add(l, p, p + 8, RS_QUAD, seg, rs_u32(p + 8));
+        return;
+    }
+    if (!text || !rs_mov_imm(p, lo)) return;
+    for (int d = 5; d <= RS_IMM_REACH; d++) {   // the nearest height, after the width first
+        const uint8_t *q = p + d;
+        if (q + 4 <= hi && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add(l, p, q, RS_IMM, seg, rs_u32(q)); return; }
+        q = p - d;
+        if (q >= lo && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add(l, p, q, RS_IMM, seg, rs_u32(q)); return; }
+    }
+}
+// The first 16-byte step at or after a that may hold the bytes 80 07 at one of its 16 offsets; steps while a < end and
+// reads up to 16 bytes past the last step. In assembly because this file is built without optimization, and the scan
+// (up to 170 MB of code) is time the player waits.
+static const uint8_t *rs_step(const uint8_t *a, const uint8_t *end, uint32_t *mask)
+{
+    const uint64_t c0 = 0x8080808080808080ull, c1 = 0x0707070707070707ull;
+    uint32_t m = 0;
+    __asm__ volatile(
+        "movq %3, %%xmm4\n\tpunpcklqdq %%xmm4, %%xmm4\n\t"
+        "movq %4, %%xmm5\n\tpunpcklqdq %%xmm5, %%xmm5\n\t"
+        "1: cmpq %2, %0\n\tjae 2f\n\t"
+        "movdqu (%0), %%xmm0\n\tmovdqu 1(%0), %%xmm1\n\t"
+        "pcmpeqb %%xmm4, %%xmm0\n\tpcmpeqb %%xmm5, %%xmm1\n\tpand %%xmm1, %%xmm0\n\t"
+        "pmovmskb %%xmm0, %1\n\taddq $16, %0\n\ttestl %1, %1\n\tjz 1b\n\tsubq $16, %0\n\t"
+        "2:"
+        : "+r"(a), "+r"(m) : "r"(end), "r"(c0), "r"(c1) : "xmm0", "xmm1", "xmm4", "xmm5", "cc", "memory");
+    *mask = m;
+    return a;
+}
+// Every byte offset of [a, a + n). The block belongs to [lo, hi), which is what a look around a hit may read.
+static void rs_scan(RsList *l, const uint8_t *a, size_t n, const uint8_t *lo, const uint8_t *hi, int text, int seg)
+{
+    const uint8_t *end = a + n, *fast = hi - lo > 32 ? hi - 32 : lo;
+    if (end > hi - 4) end = hi - 4;
+    if (fast > end) fast = end;
+    while (a < fast) {
+        uint32_t m = 0;
+        a = rs_step(a, fast, &m);
+        if (!m) break;
+        for (int k = 0; k < 16; k++)
+            if ((m >> k & 1u) && a + k < end && rs_u32(a + k) == 1920u) rs_look(l, a + k, lo, hi, text, seg);
+        a += 16;
+    }
+    for (; a < end; a++) if (rs_u32(a) == 1920u) rs_look(l, a, lo, hi, text, seg);   // the last bytes one by one
+}
+// One segment of the game's image. A writable one ends in .bss: reading an untouched page there would take memory for
+// it, so the scan stops after 1 MB of zeros.
+#define RS_ZERO_STOP 0x100000u
+static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int writable, int seg)
+{
+    size_t off = 0, zeros = 0;
+    while (off < len) {
+        size_t n = len - off < 0x4000u ? len - off : 0x4000u;
+        if (writable) {
+            const uint64_t *q = (const uint64_t *)(lo + off);
+            size_t k = 0;
+            while (k < n / 8u && !q[k]) k++;
+            zeros = k == n / 8u ? zeros + n : 0;
+            if (zeros >= RS_ZERO_STOP) return off;
+            if (zeros) { off += n; continue; }
+        } else {
+            n = len - off;
+        }
+        rs_scan(l, lo + off, n, lo, lo + len, text, seg);
+        off += n;
+    }
+    return off;
+}
+// Size number k of the tag start: 18 widths x 20 heights, all below 1920x1080 and far enough apart to survive an
+// engine that rounds up to 8 or 16 pixels. Neighbouring numbers differ in both, so the height confirms the width.
+static void rs_tag(uint32_t k, uint32_t *w, uint32_t *h)
+{
+    *w = 1888u - 32u * (k % 18u);
+    *h = 1064u - 16u * ((k % 18u + k / 18u) % 20u);
+}
+// The number a target of w x h was made from, -1 = none. Rounding up by at most 15 is undone.
+static int rs_untag(uint32_t w, uint32_t h)
+{
+    if (w > 1888u + 15u || w < 1344u || h > 1064u + 7u || h < 760u) return -1;
+    uint32_t wi = (1888u + 15u - w) / 32u, hi = (1064u + 7u - h) / 16u;
+    if (wi >= 18u || hi >= 20u) return -1;
+    uint32_t wt = 1888u - 32u * wi, ht = 1064u - 16u * hi;
+    if (w < wt || h < ht) return -1;
+    return (int)(wi + 18u * ((hi + 20u - wi) % 20u));
+}
+static int rs_still(const RsCand *c)   // the original bytes are still there
+{
+    return rs_u32((const uint8_t *)c->w) == 1920u && rs_u32((const uint8_t *)c->h) == c->h_val;
+}
+typedef struct { int mode; uint32_t lo, hi, w, h, nset; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set
+static const char *rs_num(const char *s, uint32_t *v)
+{
+    while (*s == ' ') s++;
+    if (*s < '0' || *s > '9') return 0;
+    for (*v = 0; *s >= '0' && *s <= '9'; s++) *v = *v * 10u + (uint32_t)(*s - '0');
+    return s;
+}
+static void rs_parse(const char *s, RsCmd *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->hi = RS_MAX - 1u;
+    if (!strncmp(s, "scan", 4)) c->mode = 1;
+    else if (!strncmp(s, "tag", 3)) {
+        c->mode = 2;
+        const char *q = rs_num(s + 3, &c->lo);
+        if (q) rs_num(q, &c->hi);
+    } else if (!strncmp(s, "set", 3)) {
+        const char *q = s + 2;
+        uint32_t v;
+        do {
+            q = rs_num(q + 1, &v);
+            if (!q || c->nset >= 16u || v >= RS_MAX) return;
+            c->set[c->nset++] = (uint16_t)v;
+        } while (*q == ',');
+        q = rs_num(q, &c->w);
+        if (!q || *q != 'x' || !rs_num(q + 1, &c->h) || c->w < 640u || c->h < 360u || c->w > 1920u || c->h > 1080u) return;
+        c->mode = 3;
+    }
+}
+/* end rscale core */
+
+static int vcfg_va_readable(uintptr_t va, size_t len);   // main.c, next to plugin_load
+static RsList g_rs;
+static RsCmd g_rs_cmd;
+static int g_rs_fd = -1;
+static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void rs_log(const char *fmt, ...)
+{
+    static char b[320];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (g_rs_fd >= 0 && n > 0) sceKernelWrite(g_rs_fd, b, n < (int)sizeof(b) ? (size_t)n : sizeof(b) - 1u);
+}
+static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
+{
+    if (!rs_still(c)) return 0;
+    uintptr_t a = c->w < c->h ? c->w : c->h, e = (c->w > c->h ? c->w : c->h) + 4u;
+    if (c->seg == 0 && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
+    memcpy((void *)c->w, &w, 4);
+    memcpy((void *)c->h, &h, 4);
+    return rs_u32((const uint8_t *)c->w) == w && rs_u32((const uint8_t *)c->h) == h;
+}
+// plugin_load, after the hooks
+static void rs_boot(void)
+{
+    static char t[96];
+    int fd = sceKernelOpen(LOG_DIR "/render_scale", 0, 0);
+    if (fd < 0) return;
+    long tn = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
+    sceKernelClose(fd);
+    t[tn > 0 ? tn : 0] = 0;
+    rs_parse(t, &g_rs_cmd);
+    if (!g_rs_cmd.mode) { STAGE("RSCALE: " LOG_DIR "/render_scale not understood, nothing done"); return; }
+    static OrbisKernelModule list[256];
+    static OrbisKernelModuleInfo mi;
+    size_t nm = 0;
+    int found = 0;
+    if (sceKernelGetModuleList(list, 256, &nm) != 0) nm = 0;
+    for (size_t i = 0; i < nm && i < 256 && !found; i++) {
+        memset(&mi, 0, sizeof(mi));
+        mi.size = sizeof(mi);
+        found = sceKernelGetModuleInfo(list[i], &mi) == 0 && !strcmp(mi.name, "eboot.bin");
+    }
+    if (!found) { STAGE("RSCALE: no eboot.bin among %u modules, nothing done", (unsigned)nm); return; }
+    snprintf(t, sizeof(t), LOG_DIR "/rscale-%s.txt", g_title_id);
+    g_rs_fd = sceKernelOpen(t, 0x601, 0666);
+    uint64_t t0 = sceKernelGetProcessTime();
+    uintptr_t base = (uintptr_t)mi.segmentInfo[0].address;
+    for (uint32_t s = 0; s < mi.segmentCount && s < 4u; s++) {
+        const uint8_t *lo = (const uint8_t *)mi.segmentInfo[s].address;
+        size_t len = mi.segmentInfo[s].size, done = 0;
+        int prot = mi.segmentInfo[s].prot;
+        uint32_t was = g_rs.n;
+        uint64_t t1 = sceKernelGetProcessTime();
+        if (len > 64u && vcfg_va_readable((uintptr_t)lo, 16)) done = rs_segment(&g_rs, lo, len, (prot & 4) != 0, (prot & 2) != 0, (int)s);
+        rs_log("segment %u +0x%llx size 0x%llx prot %d scanned 0x%llx in %u us, %u candidates\n", s,
+               (unsigned long long)((uintptr_t)lo - base), (unsigned long long)len, prot, (unsigned long long)done,
+               (unsigned)(sceKernelGetProcessTime() - t1), g_rs.n - was);
+    }
+    uint32_t written = 0, refused = 0;
+    for (uint32_t k = 0; k < g_rs.n; k++) {
+        const RsCand *c = &g_rs.c[k];
+        uint32_t w = 0, h = 0;
+        if (g_rs_cmd.mode == 2 && k >= g_rs_cmd.lo && k <= g_rs_cmd.hi) rs_tag(k, &w, &h);
+        for (uint32_t j = 0; g_rs_cmd.mode == 3 && j < g_rs_cmd.nset; j++)
+            if (g_rs_cmd.set[j] == k) { w = g_rs_cmd.w; h = g_rs_cmd.h; }
+        // the address as patch files write it: image base 0x400000
+        rs_log("%3u %-6s seg %u w 0x%08llx h %+d %ux%u", k, rs_kind_name(c->kind), c->seg,
+               (unsigned long long)(c->w - base + 0x400000u), (int)((intptr_t)c->h - (intptr_t)c->w), 1920u, c->h_val);
+        const uint8_t *p = (const uint8_t *)c->w - 12;
+        if ((uintptr_t)p >= base) rs_log(" | %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
+        if (w) {
+            int ok = rs_write(c, w, h);
+            written += (uint32_t)ok; refused += (uint32_t)!ok;
+            rs_log(" | -> %ux%u%s", w, h, ok ? "" : " NOT written");
+        }
+        rs_log("\n");
+    }
+    rs_log("end: %u candidates, %u dropped, %u written, %u refused, %u us\n", g_rs.n, g_rs.dropped, written, refused,
+           (unsigned)(sceKernelGetProcessTime() - t0));
+    if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
+    STAGE("RSCALE: mode %d, %u candidates (%u dropped), %u written, %u refused, %u us -> rscale-%s.txt", g_rs_cmd.mode,
+          g_rs.n, g_rs.dropped, written, refused, (unsigned)(sceKernelGetProcessTime() - t0), g_title_id);
+}
+// RegisterBuffers in a tag start: VideoOut refuses the odd sizes of the tags, so a tagged attribute names its candidate
+// and is registered as 1920x1080. The picture may be skewed; the start goes on and the scanner sees the other tags.
+static int g_rs_scanout = -1;   // the candidate that sizes the scan-out, -1 = none seen
+static const VoAttr *rs_scanout_note(const VoAttr *attr, VoAttr *fixed)
+{
+    int k = attr ? rs_untag(attr->width, attr->height) : -1;
+    if (k < 0 || (uint32_t)k >= g_rs.n) return attr;
+    g_rs_scanout = k;
+    STAGE("RSCALE: the scan-out is %ux%u pitch %u = candidate %d -> registered as 1920x1080", attr->width, attr->height,
+          attr->pitchInPixel, k);
+    *fixed = *attr;
+    fixed->width = 1920u; fixed->height = 1080u; fixed->pitchInPixel = 1920u;
+    return fixed;
+}
