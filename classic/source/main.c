@@ -96,6 +96,7 @@ typedef struct {
     int fg_mult;         // Frame generation multiplier: 2 (x2 default), 3 (x3: 30->90/100), 4 (x4: 30->120), 5 (FG_MULT_AUTO, opt_status.h)
     int cv_gv;           // Canvas game vectors toggle: 1 = on (default), 0 = off (separate from Classic game_vectors)
     int render_mode;     // "Render scale": 0 = off (default), 1 = 1600x900, 2 = 1440x810, 3 = 1280x720 (render_mode.h), read at start
+    int uncap_auto;      // "Unlock FPS": 1 = find out whether the game's own limit at 30 can be lifted (uncap_auto.h), read at start
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
@@ -1285,6 +1286,8 @@ static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 static volatile int g_rm_trying __attribute__((unused)) = 0;   // render_mode.h: this start runs on a changed constant that is not proven yet:
 #define RM_TRYING g_rm_trying          // a crash is its fault, the crash handler (debug_hooks.h) adapts nothing
+static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: the same for a place that is told "this is a Pro"
+#define UA_TRYING g_ua_trying
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
 // every adapt writer until the user deletes adapt-<TITLE>.ini or a new plugin version unlinks it
 // (check_title_version_upgrade compares VCFG_TRACE_VERSION, the plugin version, not the game's: a game update alone
@@ -2341,6 +2344,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         OptState os; opt_state_now(&c, &os);
         int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
+        nvis = opt_menu_add_uncap(vis, nvis, os.uc);
         if (m.sel >= nvis) m.sel = nvis ? nvis - 1 : 0;
 #define VIS(r) (opt_menu_index_of(vis, nvis, (r)) >= 0)
         vov_row(&m, "Frame generation", VOV_TOGGLE, c.framegen, 0, "");
@@ -2361,6 +2365,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_B30)) vov_row(&m, "Below 30 FPS", VOV_TOGGLE, c.below30, 0, "");
         if (VIS(OPT_ROW_SHQ)) vov_row(&m, "Low latency", VOV_TOGGLE, c.shallow_queue, 0, "");
         if (VIS(OPT_ROW_RENDER)) vov_row(&m, OPT_RENDER_LABEL, VOV_TEXT, 0, 0, opt_render_name(c.render_mode));
+        if (VIS(OPT_ROW_UNCAP)) vov_row(&m, OPT_UNCAP_LABEL, VOV_TOGGLE, c.uncap_auto, 0, "");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
         for (int i = 0; i < m.nrows && i < nvis; i++) {
@@ -3395,6 +3400,7 @@ static void cfg_defaults(fg_config_t *c)
     c->fg_mult        = 2;
     c->cv_gv          = 1;
     c->render_mode    = 0;
+    c->uncap_auto     = 0;
     cfg_apply_title_defaults(c);
 }
 
@@ -3474,6 +3480,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "fg_mult") == 0) c->fg_mult = (val >= 3 && val <= 5) ? val : 2;   // 5 = Auto
                 else if (strcmp(key, "cv_gv") == 0) c->cv_gv = (val != 0);
                 else if (strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 3) ? val : 0;
+                else if (strcmp(key, "uncap_auto") == 0) c->uncap_auto = (val != 0);
                 else if (strcmp(key, "dbg_mark_gen") == 0) c->dbg_mark_gen = (val != 0);
                 else if (strcmp(key, "dbg_rec_shift") == 0) c->dbg_rec_shift = (val != 0);
                 else if (strcmp(key, "menu_hold_ms") == 0) c->menu_hold_ms = val < 500 ? 500 : (val > 10000 ? 10000 : val);
@@ -4047,6 +4054,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.target_hz     = c.target_hz;
     g_cfg.fg_mult       = c.fg_mult;
     g_cfg.render_mode   = c.render_mode;
+    g_cfg.uncap_auto    = c.uncap_auto;
     g_cfg.overlay_only  = c.overlay_only;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
@@ -8909,6 +8917,7 @@ static void hz_io_tick(uint64_t now)
 }
 
 static int rm_row(int want, int *boot);   // render_mode.h
+static int ua_row(int want, int *boot);   // uncap_auto.h
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -8947,6 +8956,8 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->slotplan = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
     s->rm = rm_row(c->render_mode, &s->rm_boot);
+    s->uncap_auto = c->uncap_auto;
+    s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     if (g_canvas_mode) {
@@ -9135,6 +9146,9 @@ static void cfg_save_game_ini(void)
     fprintf(f, "cv_gv = %d\n", c.cv_gv ? 1 : 0);
 #ifdef OPT_ROW_RENDER   // a host harness without opt_status.h has no such field
     if (c.render_mode) fprintf(f, "render_mode = %d\n", c.render_mode);
+#endif
+#ifdef OPT_ROW_UNCAP
+    if (c.uncap_auto) fprintf(f, "uncap_auto = 1\n");
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
@@ -9392,6 +9406,7 @@ static void dgp_io(uint64_t now);           // draw_guard_ps4.h
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
+static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
@@ -9439,6 +9454,7 @@ static void *io_thread(void *arg)
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+        ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE
         wm_tick(sceKernelGetProcessTime());
 #endif
@@ -13947,6 +13963,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
+#include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -15258,6 +15275,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     case OPT_ROW_B30: c->below30 = !c->below30; break;
     case OPT_ROW_SHQ: c->shallow_queue = !c->shallow_queue; break;
     case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 3)) & 3; break;
+    case OPT_ROW_UNCAP: c->uncap_auto = !c->uncap_auto; break;
     case OPT_ROW_OPACITY: c->menu_opacity += dir * 5; if (c->menu_opacity < 20) c->menu_opacity = 20; if (c->menu_opacity > 100) c->menu_opacity = 100; break;
     default: break;
     }
@@ -15383,6 +15401,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
     OptState os; opt_state_now(&g_menu_edit, &os);   // "Render scale" is there or not, as osd_build_slot shows it
     nvis = opt_menu_add_render(vis, nvis, os.rm);
+    nvis = opt_menu_add_uncap(vis, nvis, os.uc);
     if (g_menu_sel >= nvis) g_menu_sel = nvis ? nvis - 1 : 0;
     if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
     if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
@@ -15394,6 +15413,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         opt_state_now(&g_menu_edit, &os);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
+        nvis = opt_menu_add_uncap(vis, nvis, os.uc);
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         if (row == OPT_ROW_HZ) {
@@ -15985,6 +16005,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     vs_start(g_boot_t0);   // session summary: launch nonce, console id, firmware; DM before the hooks (raw query)
     g_vs.dm_tot = (int)(sceKernelGetDirectMemorySize() >> 20);
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
+    ua_last_start();                      // UNCAP AUTO: did the last start die of a "yes, a Pro" on trial? Before the next line, which would blame the render size
     rm_last_start();                      // RENDER MODE: did the last start die of a changed constant? Before the next line judges it
     beta_exp_heal();                      // BETAHEAL: beta defaults off after a crashed / hung start (before any flag reader)
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
@@ -16650,6 +16671,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     us_boot();   // LOG_DIR/render_scale "ue" only: Unreal 4, the code that reads the render scale (ue_scale.h)
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
     neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
+    ua_boot();   // uncap_auto = 1 only (uncap_auto.h): after the three above, it leaves the start to them
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)

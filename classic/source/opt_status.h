@@ -26,6 +26,9 @@ enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_R
 // "Render scale": not one of the fixed rows, it is there only for a title that can do it (opt_menu_add_render)
 #define OPT_ROW_RENDER OPT_ROW_N
 #define OPT_RENDER_LABEL "Render scale"
+// "Unlock FPS": the same, on a base console only (opt_menu_add_uncap)
+#define OPT_ROW_UNCAP (OPT_ROW_RENDER + 1)
+#define OPT_UNCAP_LABEL "Unlock FPS"
 
 static inline int opt_row_visible(int row, int framegen, int preset, int fps_lock)
 {
@@ -71,6 +74,26 @@ static inline int opt_menu_add_render(int *ids, int n, int rm)
     ids[n - 1] = OPT_ROW_RENDER;
     return n + 1;
 }
+// The state of "Unlock FPS" (main.c ua_row, uncap_auto.h). 0 = the row is not shown.
+enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
+       OPT_UC_OPEN,     // not looked at yet
+       OPT_UC_REF,      // this start measures what the game does by itself
+       OPT_UC_HELD,     // ... and cannot: this plugin holds the game at 30 (60 Hz output, x4, an FPS lock)
+       OPT_UC_TRY,      // this start tries a place in the game that nobody has proven yet
+       OPT_UC_NEXT,     // the next start tries (another) one
+       OPT_UC_ON,       // the limit is off
+       OPT_UC_FREE,     // the game runs above 30 by itself and was never held there so far
+       OPT_UC_NONE,     // everything tried, or nothing to try
+       OPT_UC_WAIT,     // this start tries a render size
+       OPT_UC_FILE };   // a test file (LOG_DIR/uncap, neomap) decides
+// "Unlock FPS" goes in front of the last row (Opacity) too, behind "Render scale".
+static inline int opt_menu_add_uncap(int *ids, int n, int uc)
+{
+    if (uc == OPT_UC_HIDDEN || n < 1 || n >= OPT_ROW_N) return n;
+    ids[n] = ids[n - 1];
+    ids[n - 1] = OPT_ROW_UNCAP;
+    return n + 1;
+}
 // Position of row in ids (the menu index), -1 when hidden.
 static inline int opt_menu_index_of(const int *ids, int n, int row)
 {
@@ -111,7 +134,9 @@ typedef struct {
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         render_mode,     // "Render scale" as set: 0 off, 1..3
-        rm, rm_boot;     // OPT_RM_*; the mode this start was made with
+        rm, rm_boot,     // OPT_RM_*; the mode this start was made with
+        uncap_auto,      // "Unlock FPS" as set
+        uc, uc_boot;     // OPT_UC_*; what this start was made with
 } OptState;
 #define FG_MULT_AUTO 5   // as main.c: the slot planner chooses the multiplier per frame
 
@@ -360,6 +385,26 @@ static inline OptStat opt_render(const OptState *s)
     default: return opt_stat(OPT_READY, "save and restart the game");
     }
 }
+// Unlock FPS: always a new start.
+static inline OptStat opt_uncap(const OptState *s)
+{
+    int on = s->uncap_auto != 0;
+    if (s->uc == OPT_UC_HIDDEN) return opt_stat(OPT_OFF, "");
+    if (s->uc == OPT_UC_FILE) return opt_stat(OPT_INERT, "a test file decides");
+    if (on && s->uc == OPT_UC_NONE) return opt_stat(OPT_INERT, "not possible in this game");
+    if (on && s->uc == OPT_UC_FREE) return opt_stat(OPT_INERT, "no 30 limit seen so far");
+    if (on != (s->uc_boot != 0)) return opt_stat(OPT_READY, "save and restart the game");
+    if (!on) return opt_stat(OPT_OFF, "");
+    switch (s->uc) {
+    case OPT_UC_REF: return opt_stat(OPT_READY, "measuring, keep playing");
+    case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "needs 120 Hz, x2, no lock");
+    case OPT_UC_TRY: return opt_stat(OPT_READY, "trying, keep playing");
+    case OPT_UC_NEXT: return opt_stat(OPT_READY, "trying, restart the game");
+    case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for Render scale");
+    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "up to 60 now");
+    default: return opt_stat(OPT_READY, "save and restart the game");
+    }
+}
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
@@ -379,6 +424,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
     case OPT_ROW_SHQ: return opt_shq(s);
     case OPT_ROW_FORCE: return opt_force(s);
     case OPT_ROW_RENDER: return opt_render(s);
+    case OPT_ROW_UNCAP: return opt_uncap(s);
     default: return opt_stat(OPT_OFF, "");
     }
 }
@@ -401,12 +447,12 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
                                                   "LOW LATENCY", "OPACITY" };
     if (!cap) return 0;
     out[0] = 0;
-    if (row < 0 || row > OPT_ROW_RENDER || (t.st == OPT_OFF && !t.why[0])) return 0;
+    if (row < 0 || row > OPT_ROW_UNCAP || (t.st == OPT_OFF && !t.why[0])) return 0;
     if (row == OPT_ROW_MODE && t.st == OPT_ACTIVE && t.why[0] == 'u') {
         int k = snprintf(out, cap, "Lower input lag, holds 60 below 30 FPS");
         return k > 0;
     }
-    const char *nm = row == OPT_ROW_RENDER ? "RENDER" : (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
+    const char *nm = row == OPT_ROW_RENDER ? "RENDER" : row == OPT_ROW_UNCAP ? "UNLOCK FPS" : (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
     const char *why = t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
     int k = snprintf(out, cap, "%s: %s", nm, why);
@@ -470,6 +516,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
         OPT_TOK(out, cap, &pos, "fg_mult", v, opt_mult(s), 0);
     }
     if (s->render_mode && s->rm != OPT_RM_HIDDEN) OPT_TOK(out, cap, &pos, "render_mode", opt_render_name(s->render_mode), opt_render(s), 0);
+    if (s->uncap_auto && s->uc != OPT_UC_HIDDEN) OPT_TOK(out, cap, &pos, "uncap_auto", "on", opt_uncap(s), 0);
     if (s->present_copy || s->pcopy_on)
         OPT_TOK(out, cap, &pos, "present_copy", s->present_copy == 1 ? "on" : s->present_copy == 2 ? "off" : "auto",
                 opt_stat(OPT_OFF, s->pcopy_on ? "running" : "not running"), 0);
@@ -498,7 +545,7 @@ static inline size_t opt_changes(char *out, size_t cap, const OptState *a, const
         { "framegen", opt_fg }, { "fg_ver", opt_fg_ver }, { "target_hz", opt_hz }, { "fg_mult", opt_mult },
         { "preset", opt_mode }, { "below30", opt_b30 }, { "shallow_queue", opt_shq }, { "sharpness", opt_sharp },
         { "enhance", opt_aa }, { "game_vectors", opt_gv }, { "hud_protect", opt_hud }, { "fps_lock", opt_lock },
-        { "force_fg", opt_force }, { "render_mode", opt_render } };
+        { "force_fg", opt_force }, { "render_mode", opt_render }, { "uncap_auto", opt_uncap } };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
         OptStat x = k[i].f(a), y = k[i].f(b);
         if (x.st == y.st) continue;
