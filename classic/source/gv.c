@@ -2732,10 +2732,25 @@ static void write_scan_file(const pm4_frame_t *f, uint32_t n)
     fclose(o);
 }
 
+// The main target: of those with the shape of the screen (a shadow map is square) the one with the most draws.
+static uint32_t g_main_w, g_main_h, g_main_draws;   // io thread only
+static void main_target_note(const pm4_frame_t *f)
+{
+    uint32_t most = 0;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if ((r->flags & PM4RT_TSONLY) || r->draws <= most || r->w * 9u < r->h * 15u || r->w * 9u > r->h * 17u) continue;
+        most = r->draws;
+        g_main_w = r->w; g_main_h = r->h; g_main_draws = f->draws;
+    }
+}
+uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_main_w; *h = g_main_h; return g_main_draws; }
+
 static void process_scan(void)
 {
     late_report();
     pm4_frame_t *f = &g_scan;
+    main_target_note(f);
     S.scans++;
     S.last_scan_draws = f->draws;
     if (f->abort && f->abort != 99) {
@@ -4062,6 +4077,7 @@ static void probe_scan(void)
 {
     late_report();
     pm4_frame_t *f = &g_scan;
+    main_target_note(f);
     P.scans++;
     pm4_rank(f, g_dw, g_dh);
     write_scan_file(f, P.scans);

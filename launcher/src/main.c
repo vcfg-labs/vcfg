@@ -410,7 +410,7 @@ static size_t keep_keys_append(char *buf, size_t cap, const char *old)
 // Preserve in-game OSD per-title settings that have no row in the launcher UI so saving in the app never resets them.
 static size_t keep_osd_keys_append(char *buf, size_t cap, const char *old)
 {
-    static const char *const k_osd_keys[] = { "hud_protect", "game_vectors", "cv_gv", "dbg_mark_gen", "dbg_rec_shift", "menu_hold_ms", "audio_fix" };
+    static const char *const k_osd_keys[] = { "hud_protect", "game_vectors", "cv_gv", "dbg_mark_gen", "dbg_rec_shift", "menu_hold_ms", "audio_fix", "render_mode" };
     size_t n = strlen(buf);
     if (!old) return n;
     for (size_t i = 0; i < sizeof(k_osd_keys) / sizeof(k_osd_keys[0]); i++) {

@@ -765,6 +765,11 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     if (is_tp_fault) {
         crash_write_both(fd_c, fd_b,
             "  THIRD_PARTY_PRX_FAULT: module='%s' (external plugin crash; SELF-ADAPT skipped)\n", tp_mod);
+#ifndef RM_TRYING   /* host harnesses without render_mode.h */
+#define RM_TRYING 0
+#endif
+    } else if (RM_TRYING) {
+        crash_write_both(fd_c, fd_b, "  RENDER MODE: this start tried a new render size (LOG_DIR/rmode-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
         if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !g_crash_game_oom && g_mbuf_state != 2) {   // PROTRY: skip strike on game OOM or native NO MBUF

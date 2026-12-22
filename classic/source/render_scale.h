@@ -345,7 +345,14 @@ static int vcfg_va_readable(uintptr_t va, size_t len);   // main.c, next to plug
 static RsList g_rs;
 static RsCmd g_rs_cmd;
 static RsUe g_rs_ue;
+static int g_rs_ue_done;               // the image was searched for the variable
+static volatile float *g_rs_ue_val;    // the variable, once the game has made it
+static int g_rs_file;                  // LOG_DIR/render_scale was there at the start: it wins over the config key render_mode
 static int g_rs_fd = -1;
+static const uint8_t k_rm_pct[4] = { 0, 83, 75, 67 };   // r.ScreenPercentage for the config key render_mode (render_mode.h)
+static void rm_choose(uintptr_t base);
+static void rm_not_written(void);
+static void rm_io(void);
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
 {
@@ -374,6 +381,7 @@ static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
     const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
     uintptr_t wlo = 0, whi = 0;
     size_t tlen = 0;
+    g_rs_ue_done = 1;
     for (uint32_t s = 0; s < mi->segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi->segmentInfo[s].address;
         size_t len = rs_readable((uintptr_t)lo, mi->segmentInfo[s].size, vcfg_va_readable);
@@ -386,49 +394,68 @@ static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
     rs_log("unreal 4: %u names, %u uses, %u addresses near them, %u us\n", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n,
            (unsigned)(sceKernelGetProcessTime() - t0));
 }
-// io thread, every pass; mode "pct" only: the flag again once a second, the variable when the game has made it.
+static int rs_image(OrbisKernelModuleInfo *mi)   // the game's own module
+{
+    static OrbisKernelModule list[256];
+    size_t nm = 0;
+    if (sceKernelGetModuleList(list, 256, &nm) != 0) nm = 0;
+    for (size_t i = 0; i < nm && i < 256; i++) {
+        memset(mi, 0, sizeof(*mi));
+        mi->size = sizeof(*mi);
+        if (sceKernelGetModuleInfo(list[i], mi) == 0 && !strcmp(mi->name, "eboot.bin")) return 1;
+    }
+    return 0;
+}
+// io thread, every pass; once a second: the start's verdict (render_mode.h), and Unreal 4: the percentage of the flag
+// ("pct") or of the menu, held in the variable when the game has made it.
 static void rs_io_tick(uint64_t now)
 {
     static uint64_t next;
-    static volatile float *val;
     static float own;   // the game's own value
     static uint32_t told;
-    if (g_rs_cmd.mode != 4 || !g_rs_ue.n || now < next) return;
+    if (now < next) return;
     next = now + 1000000ull;
+    rm_io();
+    if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || g_is_neo > 0) return;   // no Unreal 4 start
     RsCmd c;
-    uint32_t pct = rs_flag(&c) && c.mode == 4 ? c.pct : 0u;
-    if (!val) {
-        val = rs_ue_value(&g_rs_ue, vcfg_va_readable);
-        if (!val) return;
-        own = val[0];
+    uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : k_rm_pct[g_cfg.render_mode & 3];
+    if (!g_rs_ue_done && pct) {   // switched on in the running game
+        static OrbisKernelModuleInfo mi;
+        g_rs_ue_done = 1;
+        if (rs_image(&mi)) rs_ue_boot(&mi);
+    }
+    if (!g_rs_ue.n || (!g_rs_ue_val && !pct)) return;
+    if (!g_rs_ue_val) {
+        g_rs_ue_val = rs_ue_value(&g_rs_ue, vcfg_va_readable);
+        if (!g_rs_ue_val) return;
+        own = g_rs_ue_val[0];
         lg("RSCALE: r.ScreenPercentage found, the game's own value %.1f\n", (double)own);
     }
     float want = pct ? (float)pct : own;
-    rs_ue_hold(val, want);
+    rs_ue_hold(g_rs_ue_val, want);
     if (told != pct + 1u) { told = pct + 1u; lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want); }
 }
-// plugin_load, after the hooks
+// plugin_load, after the hooks: the flag file, else the config key render_mode
 static void rs_boot(void)
 {
     static char t[96];
-    if (!rs_flag(&g_rs_cmd)) return;
-    if (!g_rs_cmd.mode) { STAGE("RSCALE: " LOG_DIR "/render_scale not understood, nothing done"); return; }
-    static OrbisKernelModule list[256];
     static OrbisKernelModuleInfo mi;
-    size_t nm = 0;
-    int found = 0;
-    if (sceKernelGetModuleList(list, 256, &nm) != 0) nm = 0;
-    for (size_t i = 0; i < nm && i < 256 && !found; i++) {
-        memset(&mi, 0, sizeof(mi));
-        mi.size = sizeof(mi);
-        found = sceKernelGetModuleInfo(list[i], &mi) == 0 && !strcmp(mi.name, "eboot.bin");
-    }
-    if (!found) { STAGE("RSCALE: no eboot.bin among %u modules, nothing done", (unsigned)nm); return; }
+    g_rs_file = rs_flag(&g_rs_cmd);
+    if (!g_rs_file && (g_cfg.render_mode <= 0 || g_is_neo > 0)) return;
+    if (g_rs_file && !g_rs_cmd.mode) { STAGE("RSCALE: " LOG_DIR "/render_scale not understood, nothing done"); return; }
+    if (!rs_image(&mi)) { STAGE("RSCALE: no eboot.bin among the modules, nothing done"); return; }
+    if (!g_rs_file) g_rs_cmd.mode = 1;   // the menu's mode: look first, rm_choose decides
     snprintf(t, sizeof(t), LOG_DIR "/rscale-%s.txt", g_title_id);
     g_rs_fd = sceKernelOpen(t, 0x601, 0666);
     uint64_t t0 = sceKernelGetProcessTime();
     uintptr_t base = (uintptr_t)mi.segmentInfo[0].address;
     if (g_rs_cmd.mode == 1 || g_rs_cmd.mode == 4) rs_ue_boot(&mi);
+    if (!g_rs_file && g_rs_ue.n) {   // Unreal 4: nothing in the image is changed, rs_io_tick holds the percentage
+        g_rs_cmd.mode = 0;
+        if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
+        STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode & 3]);
+        return;
+    }
     for (uint32_t s = 0; g_rs_cmd.mode != 4 && s < mi.segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi.segmentInfo[s].address;
         size_t len = mi.segmentInfo[s].size, done = 0;
@@ -441,6 +468,7 @@ static void rs_boot(void)
                (unsigned long long)((uintptr_t)lo - base), (unsigned long long)len, prot, (unsigned long long)done,
                (unsigned)(sceKernelGetProcessTime() - t1), g_rs.n - was);
     }
+    if (!g_rs_file) rm_choose(base);
     uint32_t written = 0, refused = 0;
     for (uint32_t k = 0; k < g_rs.n; k++) {
         const RsCand *c = &g_rs.c[k];
@@ -465,6 +493,7 @@ static void rs_boot(void)
     if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
     STAGE("RSCALE: mode %d, %u candidates (%u dropped), %u written, %u refused, %u us -> rscale-%s.txt", g_rs_cmd.mode,
           g_rs.n, g_rs.dropped, written, refused, (unsigned)(sceKernelGetProcessTime() - t0), g_title_id);
+    if (!g_rs_file && refused) rm_not_written();
 }
 // RegisterBuffers in a tag start: VideoOut refuses the odd sizes of the tags, so a tagged attribute names its candidate
 // and is registered as 1920x1080. The picture may be skewed; the start goes on and the scanner sees the other tags.
