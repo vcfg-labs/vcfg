@@ -52,6 +52,17 @@ static void rs_add(RsList *l, const uint8_t *w, const uint8_t *h, int kind, int 
     RsCand *c = &l->c[l->n++];
     c->w = (uintptr_t)w; c->h = (uintptr_t)h; c->kind = (uint8_t)kind; c->seg = (uint8_t)seg; c->h_val = (uint16_t)hv;
 }
+// Two widths near one height ("width, height, pitch" of a call): the nearer one is the pair, the first one of equals.
+static void rs_add_imm(RsList *l, const uint8_t *w, const uint8_t *h, int seg, uint32_t hv)
+{
+    for (uint32_t k = l->n; k-- > 0u && l->c[k].seg == seg && l->c[k].w + 100u > (uintptr_t)w;) {
+        RsCand *o = &l->c[k];
+        if (o->kind != RS_IMM || o->h != (uintptr_t)h) continue;
+        if (llabs((intptr_t)w - (intptr_t)h) < llabs((intptr_t)o->w - (intptr_t)o->h)) o->w = (uintptr_t)w;
+        return;
+    }
+    rs_add(l, w, h, RS_IMM, seg, hv);
+}
 // p: a dword 1920 inside [lo, hi). Decides what it is and adds it.
 #define RS_IMM_REACH 40
 static void rs_look(RsList *l, const uint8_t *p, const uint8_t *lo, const uint8_t *hi, int text, int seg)
@@ -69,9 +80,9 @@ static void rs_look(RsList *l, const uint8_t *p, const uint8_t *lo, const uint8_
     if (!text || !rs_mov_imm(p, lo)) return;
     for (int d = 5; d <= RS_IMM_REACH; d++) {   // the nearest height, after the width first
         const uint8_t *q = p + d;
-        if (q + 4 <= hi && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add(l, p, q, RS_IMM, seg, rs_u32(q)); return; }
+        if (q + 4 <= hi && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add_imm(l, p, q, seg, rs_u32(q)); return; }
         q = p - d;
-        if (q >= lo && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add(l, p, q, RS_IMM, seg, rs_u32(q)); return; }
+        if (q >= lo && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add_imm(l, p, q, seg, rs_u32(q)); return; }
     }
 }
 // The first 16-byte step at or after a that may hold the bytes 80 07 at one of its 16 offsets; steps while a < end and
@@ -278,8 +289,8 @@ static const VoAttr *rs_scanout_note(const VoAttr *attr, VoAttr *fixed)
     int k = attr ? rs_untag(attr->width, attr->height) : -1;
     if (k < 0 || (uint32_t)k >= g_rs.n) return attr;
     g_rs_scanout = k;
-    STAGE("RSCALE: the scan-out is %ux%u pitch %u = candidate %d -> registered as 1920x1080", attr->width, attr->height,
-          attr->pitchInPixel, k);
+    lg("RSCALE: the scan-out is %ux%u pitch %u = candidate %d -> registered as 1920x1080\n", attr->width, attr->height,
+       attr->pitchInPixel, k);
     *fixed = *attr;
     fixed->width = 1920u; fixed->height = 1080u; fixed->pitchInPixel = 1920u;
     return fixed;
