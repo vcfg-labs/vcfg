@@ -59,6 +59,10 @@ static int opened;                                     /* mprotect calls */
 static int prot_now;                                    /* what the last mprotect left */
 static int sceKernelMprotect(const void *a, size_t n, int prot) { opened++; prot_now = prot; return 0; }
 static void *near_mem;
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
+typedef int64_t off_t;
+static void *file_mem;                                 /* the plugin's buffer for the game's file */
 static int near_n, near_no, near_bad;                  /* tries; 1 = the system gives no memory; memory asked for where a piece is */
 static uintptr_t taken;
 static int sceKernelVirtualQuery(const void *a, int f, OrbisKernelVirtualQueryInfo *q, size_t n)
@@ -68,12 +72,13 @@ static int sceKernelVirtualQuery(const void *a, int f, OrbisKernelVirtualQueryIn
 }
 static int sceKernelMmap(void *a, size_t n, int prot, int fl, int fd, int64_t o, void **p)
 {
+    if (!a) { *p = file_mem = VirtualAlloc(0, n, 0x3000, 4); return prot == 3 && fl == 0x1002 ? 0 : -1; }
     near_bad += (uintptr_t)a < taken + 0x4000 && (uintptr_t)a + n > taken;
     if (near_no || prot != 7 || fl != 0x1012) return -1;
     *p = near_mem = VirtualAlloc(a, n, 0x3000, 0x40);
     return near_mem ? 0 : -1;
 }
-static int sceKernelMunmap(void *a, size_t n) { return 0; }
+static int sceKernelMunmap(void *a, size_t n) { if (a == file_mem) { VirtualFree(a, 0, 0x8000); file_mem = 0; } return 0; }
 static OrbisPthread scePthreadSelf(void) { void *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
 static int scePthreadGetname(OrbisPthread t, char *n) { strcpy(n, t == scePthreadSelf() ? "GameMain" : "?"); return 0; }
 @CORE@
@@ -94,6 +99,18 @@ static int vcfg_va_readable(uintptr_t va, size_t n) { return va >= (uintptr_t)im
 static int ps4_stat(const char *p, Ps4Stat *s) { return census && !strcmp(p, LOG_DIR "/neomap") ? 0 : -1; }
 static int32_t sceKernelIsNeoMode(void) { return truth; }
 static int32_t has_neo(void) { return truth; }
+static int by_name;                                    /* the system gives "is this a PS5?" by its name */
+static int32_t is_ps5(void) { return 0; }
+static uint8_t file[0x90000]; static size_t file_n, file_at; static int file_open, reads;   /* /app0/eboot.bin */
+static int sceKernelOpen(const char *p, int f, int m) { if (strcmp(p, "/app0/eboot.bin") || !file_n) return -1; file_open++; return 5; }
+static int sceKernelClose(int fd) { file_open -= fd == 5; return 0; }
+static off_t sceKernelLseek(int fd, off_t at, int how) { file_at = (size_t)at; return at; }
+static long sceKernelRead(int fd, void *b, size_t n) { reads++; if (file_at > file_n) return 0; if (n > file_n - file_at) n = file_n - file_at; memcpy(b, file + file_at, n); return (long)n; }
+static struct { uint32_t own_w, own_h; } g_ups = { 1920, 1080 };
+static uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = 1600; *h = 900; return 321; }
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = 7u << 20; return 0; }
+static size_t sceKernelGetDirectMemorySize(void) { return 1u << 30; }
+static int32_t sceKernelAvailableDirectMemorySize(off_t a, off_t b, size_t al, off_t *p, size_t *n) { *n = b == 1 << 30 ? 55u << 20 : 0; return 0; }
 static int32_t other(void) { return 77; }
 static int32_t tsc(void) { return 78; }
 static int32_t gtod(void) { return 79; }
@@ -101,6 +118,7 @@ static int32_t sceVideoOutOpen(void) { return 80; }
 static int32_t sceVideoOutRegisterBuffers(void) { return 81; }
 static int32_t sceKernelDlsym(int h, const char *n, void **p)
 {
+    if (h == 0x2001 && !strcmp(n, "sceKernelIsProspero")) { *p = by_name ? (void *)is_ps5 : (void *)1; return by_name ? 0 : -1; }
     *p = !strcmp(n, "sceKernelReadTsc") ? (void *)tsc : !strcmp(n, "gettimeofday") ? (void *)gtod : (void *)has_neo;
     return h == 0x2001 && (*p != (void *)has_neo || (has_there && !strcmp(n, "sceKernelHasNeoMode"))) ? 0 : -1;
 }
@@ -173,7 +191,7 @@ static void game(int resolved)
     memset(img + SLOTS, 0, IEND - SLOTS);
     for (int i = 0; i < 40; i++) {
         q = rel(STUB(i), "ff25", SLOT(i)); q = put(q, "68"); memcpy(img + q, &i, 4); rel(q + 4, "e9", STUBS);
-        uintptr_t v = (uintptr_t)(i == 17 ? sceKernelIsNeoMode : i == 23 ? has_neo : i == 30 ? tsc : i == 31 ? gtod : i == 32 ? sceVideoOutOpen : i == 33 ? sceVideoOutRegisterBuffers : other);
+        uintptr_t v = (uintptr_t)(i == 17 ? sceKernelIsNeoMode : i == 23 ? has_neo : i == 30 ? tsc : i == 31 ? gtod : i == 32 ? sceVideoOutOpen : i == 27 ? is_ps5 : i == 28 ? (void *)sceKernelDlsym : i == 33 ? sceVideoOutRegisterBuffers : other);
         if (!resolved) v = (uintptr_t)(img + STUB(i) + 6);
         memcpy(img + SLOT(i), &v, 8);
     }
@@ -268,9 +286,10 @@ static void ask_all(int y, int told, const char *what)    /* told = the reader t
     if (k >= 0) CHECK(k2 > k && say(K + 0xC0) == (told == -2 || told == k || told == k2), "%s: the function that keeps the answer (v%d), its caller (v%d)", what, k, k2);
 }
 static int run(int f) { return ((int (*)(void))(uintptr_t)(img + F[f]))(); }
+static int run_at(size_t at) { return ((int (*)(void))(uintptr_t)(img + at))(); }
 static void start(int with_census, const char *flag)
 {
-    memset(&g_neo, 0, sizeof(g_neo)); memset(&g_neo_v, 0, sizeof(g_neo_v)); if (near_mem) VirtualFree(near_mem, 0, 0x8000); near_mem = 0; near_n = 0; g_neo_cnt = 0; memset(g_neo_was, 0, sizeof(g_neo_was)); g_neo_flip0 = 0; g_neo_flip = 0; g_neo_slot_n = 0; memset(g_neo_imp, 0, sizeof(g_neo_imp)); g_neo_tries = 0;
+    memset(&g_neo, 0, sizeof(g_neo)); memset(&g_neo_v, 0, sizeof(g_neo_v)); if (near_mem) VirtualFree(near_mem, 0, 0x8000); near_mem = 0; near_n = 0; g_neo_cnt = 0; memset(g_neo_was, 0, sizeof(g_neo_was)); g_neo_flip0 = 0; g_neo_flip = 0; g_neo_slot_n = 0; memset(g_neo_imp, 0, sizeof(g_neo_imp)); g_neo_tries = 0; g_neo_told = 0; g_neo_t300 = 0; g_neo_ps5_n = g_neo_byname = 0;
     census = with_census; uc_parse(flag, &g_uc_cmd); on = 0; out[0] = 0; opened = 0;
     neo_boot();
 }
@@ -282,6 +301,89 @@ static int place(int f)     /* the number of the place in function f, -1 = none 
 static int there = F_HAS;
 static unsigned long elsewhere(void *x) { run(there); return 0; }
 static void second(void) { clk += 1000001; neo_io_tick(clk); }
+/* The game's executable file: the ELF header, its program headers, the code, the import tables; self = inside a SELF with
+   its pieces elsewhere, prop = the properties of those pieces */
+static void w64(size_t at, uint64_t v) { memcpy(file + at, &v, 8); }
+static void w32(size_t at, uint32_t v) { memcpy(file + at, &v, 4); }
+static void phdr(size_t at, uint32_t type, uint64_t off, uint64_t va, uint64_t size) { w32(at, type); w64(at + 8, off); w64(at + 16, va); w64(at + 32, size); w64(at + 40, size); }
+static void make_file(int self, uint64_t prop, const char *name)
+{
+    enum { CODE = 0x4000, LIB = CODE + TLEN, NAMES = 0x18, SYMS = 0x100, REL = 0x200, DYN = 0x400, LIBN = 0x600 };
+    const size_t elf = self ? 32 + 32 * 3 : 0, code = self ? 0x5000 : CODE, lib = self ? 0x1000 : LIB;   /* a SELF: the pieces in another order */
+    static const uint32_t tag[6] = { 0x61000035, 0x61000037, 0x61000039, 0x6100003F, 0x61000029, 0x6100002D }, val[6] = { NAMES, 60, SYMS, 72, REL, 72 };
+    memset(file, 0, sizeof(file));
+    file_n = self ? code + TLEN : LIB + LIBN;
+    if (self) {
+        w32(0, 0x1D3D154F); file[24] = 3;
+        w64(32, 0ull << 20 | 1); w64(40, 0x700);                                     /* the hashes of piece 0: not the piece */
+        w64(64, 0ull << 20 | 0x800 | prop); w64(72, code); w64(96, 3ull << 20 | 0x800 | prop); w64(104, lib);
+    }
+    w32(elf, 0x464C457F); w64(elf + 32, 64); file[elf + 56] = 4;
+    phdr(elf + 64, 1, CODE, 0, TLEN); phdr(elf + 120, 1, CODE + SLOTS, SLOTS, 0); phdr(elf + 176, 2, LIB + DYN, 0, 0x80); phdr(elf + 232, 0x61000000, LIB, 0, LIBN);
+    memcpy(file + code, img, TLEN);
+    strcpy((char *)file + lib + NAMES + 1, "xmpxAdqW7dK#A#B"); strcpy((char *)file + lib + NAMES + 20, name); strcpy((char *)file + lib + NAMES + 40, "WslcK1FQcGI#A#B");
+    w32(lib + SYMS + 24, 40); w32(lib + SYMS + 48, 20);
+    w64(lib + REL, SLOT(17)); w64(lib + REL + 8, 1ull << 32 | 7); w64(lib + REL + 24, SLOT(5)); w64(lib + REL + 32, 0ull << 32 | 7); w64(lib + REL + 48, SLOT(27)); w64(lib + REL + 56, 2ull << 32 | 7);
+    for (int i = 0; i < 6; i++) { w64(lib + DYN + 16 * i, tag[i]); w64(lib + DYN + 16 * i + 8, val[i]); }
+}
+static void ps5_question(void)      /* I: "is this a PS5?" */
+{
+    static uint8_t was[IEND];
+    enum { A = 0x39000, B = 0x3A000, C = 0x3B000 };   /* a call through the stub, one through the slot, a search by name */
+    char fl[40], want[80];
+    for (int how = 0; how < 12 && bad < 6; how++) {
+        /* 0 by name; 1 the file, a SELF; 2 the file, an ELF; 3 the flag's address; from 4 on it is not found */
+        static const char *const why[12] = { 0, 0, 0, 0, "the file is encrypted", "the file is of another image", "the game does not import it", "the file does not open",
+                                             "no such address in the image", "the slot holds no function of the system", "no program headers in the file", "the file is encrypted" };
+        for (int c = 0; c < 2; c++) for (int told = 0; told < 3; told++) {        /* told 1: ps5; 2: neo <k> for the first place */
+            srand((unsigned)(how + 70)); game(1);
+            memset(img + A - 32, 0xCC, 0x2100);
+            size_t q = put(A, "554889e5"); q = rel(q, "e8", STUB(27)); put(q, "83f801" "0f94c0" "0fb6c0" "5dc3");
+            q = put(B, "554889e5"); q = rel(q, "ff15", SLOT(27)); put(q, "83f801" "0f94c0" "0fb6c0" "5dc3");
+            by_name = how == 0;
+            make_file(how != 2, how == 4 ? 2 : how == 11 ? 8 : 0, how == 6 ? "mpxAdqW7dKZ#A#B" : "mpxAdqW7dKY#A#B");
+            if (how == 5) file[0x5000 + (TLEN / 2 & ~0xFFF) + 77] ^= 1;
+            if (how == 7 || how == 3 || how == 8 || how == 9) file_n = 0;
+            if (how == 10) memset(file, 0, 0x400);
+            snprintf(fl, sizeof(fl), "ps5 %x\n", 0x400000 + (how == 8 ? 0x7000000 : how == 9 ? DATA : SLOT(27)));
+            if (how == 9) { uintptr_t in = (uintptr_t)img + 64; memcpy(img + DATA, &in, 8); }
+            memcpy(was, img, IEND); prot_now = 0;
+            start(1, how == 3 || how == 8 || how == 9 ? fl : "");
+            const uint32_t first = g_neo.n - (how < 4 ? 2u : 0u);
+            if (how < 4) CHECK(g_neo.s[first].fn == 2 && g_neo.s[first + 1].fn == 2 && (!first || g_neo.s[first - 1].fn < 2), "way %d: the places come last\n%s", how, out);
+            else { snprintf(want, 80, "not found %s: %s\n", how == 8 || how == 9 ? "from the flag's address" : "from the game's file", why[how]); CHECK(strstr(out, want), "way %d, wanted %s: %s", how, want, out); }
+            for (uint32_t k = 0; k < g_neo.n; k++) CHECK(how < 4 || g_neo.s[k].fn != 2, "way %d: a place of a question that was not found", how);
+            memcpy(img, was, IEND); reads = 0;
+            char ask[40]; snprintf(ask, sizeof(ask), "neo %u", first);
+            if (told == 2 && (how >= 4 || how == 3)) continue;                      /* the address stands in the ps5 flag only */
+            start(c, told == 2 ? ask : told ? (how == 3 || how == 8 || how == 9 ? fl : "ps5") : how == 3 ? "ue4" : "");
+            const int yes = told && how < 4;
+            CHECK(run_at(A) == yes && run_at(B) == (yes && told == 1), "way %d, census %d, told %d: %d %d\n%s", how, c, told, run_at(A), run_at(B), out);
+            truth = 0; CHECK(!run(F_PLAIN) && !run(F_HAS) && is_ps5() == 0, "another question is answered");
+            CHECK(!file_open && !file_mem && (how || !reads), "way %d: the file is left open, or was read for nothing", how);
+            if (told == 1) CHECK(strstr(out, how < 4 ? "UNCAP: ps5: the game is told it runs on a PS5" : "UNCAP: ps5: the game does not ask, or its slot was not found: nothing done"), "way %d: %s", how, out);
+            if (told == 1 && how < 4) CHECK(g_neo_ps5_n == 2u, "%u answers", g_neo_ps5_n);
+            if (told == 2) CHECK(strstr(out, "this place is told it runs on a PS5, 0x"), "%s", out);
+            if (told == 1 && how >= 4 && !c) CHECK(!memcmp(was, img, IEND), "way %d: something was changed", how);
+            if (told == 1 && how < 4 && !c) { size_t d = 0; for (size_t i = 0; i < IEND; i++) d += was[i] != img[i] && i - SLOT(27) >= 8; CHECK(!d, "more than the slot was changed"); }
+            /* the line at frame 600: with either flag, once */
+            flips = 0; on = 0; out[0] = 0; for (int i = 0; i < 30; i++) { second(); flips += 50; }
+            { char *l = strstr(out, "at frame 6"); const int due = c || (told == 1 && how < 4);
+              CHECK(due ? l && !strstr(l + 1, "at frame ") && strstr(out, "scan-out 1920x1080, main target 1600x900 (321 draws), 49.9 flips/s, free: 55 MB direct in one piece, 7 MB flexible") : !l, "way %d, census %d, told %d: %s", how, c, told, out); }
+        }
+        /* a real Pro is told as well: this is another question */
+        if (how == 0) { game(1); size_t q = put(A, "554889e5"); q = rel(q, "e8", STUB(27)); put(q, "5dc3"); g_is_neo = 1; start(0, "ps5"); CHECK(run_at(A) == 1, "a real Pro"); g_is_neo = 0; }
+        /* the game looks a question up by name: counted with the census, the answer is the system's */
+        if (how == 0) for (int c = 0; c < 2; c++) {
+            void *p = 0, *fn;
+            game(1); start(c, "ps5"); memcpy(&fn, img + SLOT(28), 8);
+            CHECK(((int32_t (*)(int, const char *, void **))fn)(0x2001, "sceKernelIsProspero", &p) == 0 && p == (void *)is_ps5, "the search by name");
+            ((int32_t (*)(int, const char *, void **))fn)(0x2001, "sceKernelReadTsc", &p); CHECK(p == (void *)tsc && g_neo_byname == (uint32_t)c, "%u searches", g_neo_byname);
+            flips = 5000; on = 0; second(); CHECK(!c == !strstr(out, "looked up by name: 1"), "the line: %s", out);
+        }
+    }
+    by_name = 0; file_n = 0; flips = 0;
+}
 int main(void)
 {
     static uint8_t was[IEND];
@@ -305,8 +407,8 @@ int main(void)
         CHECK(g_neo.s[place(F_VIA_WRAP)].yes == 1 && g_neo.s[place(F_VIA_TURN)].yes == 0 && g_neo.s[place(F_VIA_TAIL)].yes == 1, "turned round");
         CHECK(place(F_HAS) == 10 && g_neo.s[10].fn == 1 && g_neo.s[place(F_LEA)].kind == NEO_REF, "the other question, the address");
         CHECK(strstr(out, " 10:has-call@") && strstr(out, "~ ") && strstr(out, "NEOMAP: 10 of 11 places are counted"), "the lines\n%s", out);
-        /* C: the census changes the places and one slot, no answer, and counts */
-        memcpy(was + SLOT(17), img + SLOT(17), 8);
+        /* C: the census changes the places and two slots (the question, the search by name), no answer, and counts */
+        memcpy(was + SLOT(17), img + SLOT(17), 8); memcpy(was + SLOT(28), &(void *){ (void *)&neo_dlsym_hook }, 8);
         for (uint32_t k = 0; k < 11; k++) {
             size_t at = g_neo.s[k].at - (uintptr_t)img;
             CHECK((g_neo.s[k].kind == NEO_REF) == !memcmp(was + at, img + at, g_neo.s[k].len), "place %u and its counter", k);
@@ -330,7 +432,7 @@ int main(void)
         on = 0; out[0] = 0; flips = 799; second(); CHECK(!on, "a list too early: %s", out);
         flips = 800; second(); CHECK(strstr(out, "frames 200..800: ") && strstr(out, " 0.00 a frame, 3 in all"), "the second list: %s", out);
         /* no memory near the image */
-        srand((unsigned)(round * 100)); game(1); memcpy(was, img, IEND); memcpy(was + SLOT(17), &(void *){ (void *)&neo_slot_hook }, 8);
+        srand((unsigned)(round * 100)); game(1); memcpy(was, img, IEND); memcpy(was + SLOT(17), &(void *){ (void *)&neo_slot_hook }, 8); memcpy(was + SLOT(28), &(void *){ (void *)&neo_dlsym_hook }, 8);
         near_no = 1; start(1, ""); near_no = 0;
         CHECK(!memcmp(was, img, IEND) && strstr(out, "0 of 11 places are counted: no memory near the image"), "no memory: %s", out);
         flips = 5000; on = 0; second(); CHECK(!on, "a list without counters: %s", out);
@@ -426,6 +528,7 @@ int main(void)
         int y; memset(img, 0x90, 80); put(0, "31c9" "85c0" "488d3d11223344" "0f95c1" "890d00010000"); CHECK(neo_store(img, &y) == (uintptr_t)img + 20 + 0x100 && y == 1, "the guarded static");
     }
     CHECK(!near_bad, "memory asked for where a piece is");
+    ps5_question();
     /* F */
     srand(5); game(1); flips = 0; start(1, ""); on = 0;
     for (flips = 0; flips < 200; flips++) {
@@ -458,7 +561,7 @@ int main(void)
         uint32_t named = 0;
         for (uint32_t i = 0; i < g_neo.n + g_neo_v.n; i++) {
             char row[32], more[32]; const char *v = i >= g_neo.n ? "v" : ""; uint32_t k = i >= g_neo.n ? i - g_neo.n : i, n = g_neo_cnt[i].n;
-            snprintf(row, 32, " %s%u %s 0x", v, k, k_neo_kind[neo_site(i)->kind]); snprintf(more, 32, " %s%u:%u", v, k, n);
+            snprintf(row, 32, " %s%u %s%s 0x", v, k, k_neo_ask[neo_site(i)->fn], k_neo_kind[neo_site(i)->kind]); snprintf(more, 32, " %s%u:%u", v, k, n);
             char *rest = strstr(out, "NEOMAP: asked too:"), *r1 = strstr(out, row), *m = rest ? strstr(rest, more) : 0;
             while (m && m[strlen(more)] != ' ' && m[strlen(more)] != '\n') m = strstr(m + 1, more);
             CHECK(n ? !r1 != !m : !r1 == !g_neo_clue[i].rank && !m, "place %s%u, asked %u times: %s %s\n%s", v, k, n, r1 ? "listed" : "-", m ? "named" : "-", out);
@@ -520,6 +623,9 @@ int main(void)
     uc_parse("neo 3,17,4\r\n", &c); CHECK(c.nneo == 3 && c.neo[1] == 17 && c.neo[2] == 4, "neo 3,17,4");
     uc_parse("neo v3,17,v4", &c); CHECK(c.nneo == 3 && c.neo[0] == 0x8003 && c.neo[1] == 17 && c.neo[2] == 0x8004, "neo v3,17,v4");
     uc_parse("neo 1,2,3,4,5,6,7,8,9,10", &c); CHECK(c.nneo == 8, "at most eight");
+    uc_parse("ps5\r\n", &c); CHECK(c.ps5 && !c.ps5at && !c.nneo && !c.on, "ps5");
+    uc_parse("ps5 1234ab8\n", &c); CHECK(c.ps5 && c.ps5at == 0x1234ab8u, "ps5 with an address: %x", c.ps5at);
+    uc_parse("ps55", &c); CHECK(!c.ps5, "ps55"); uc_parse("neo 3", &c); CHECK(!c.ps5 && !c.ps5at, "neo is not ps5");
     static const char *no[] = { "", "neo", "neo\n", "neo x", "neo3", "neo 1000", "ue4", "sleep", "neo v", "neo vv1" };
     for (int i = 0; i < 10; i++) { uc_parse(no[i], &c); CHECK(!c.nneo, "\"%s\" names a place", no[i]); }
 end:
@@ -530,8 +636,8 @@ end:
 rc = 0
 neo = (SRC / "neomap.h").read_text(encoding="utf-8")
 boot = neo[neo.index("static void neo_boot"):neo.index("static void neo_io_tick")]
-for ok, what in ((boot.index("if (!g_neo_census && !g_uc_cmd.nneo) return;") < boot.index("rs_image("), "no flag: no scan"),
-                 (boot.index("if (!g_neo_census && !g_uc_cmd.nneo) return;") < boot.index("__asm__"), "no flag: nothing is read"),
+for ok, what in ((boot.index("if (!g_neo_census && !g_uc_cmd.nneo && !g_uc_cmd.ps5) return;") < boot.index("rs_image("), "no flag: no scan"),
+                 (boot.index("if (!g_neo_census && !g_uc_cmd.nneo && !g_uc_cmd.ps5) return;") < boot.index("__asm__"), "no flag: nothing is read"),
                  (main.count("neo_boot();") == 1 and main.count("neo_io_tick(") == 2, "one call of each in main.c"),
                  (len(re.findall(r"neo_flip\(\);[^\n]*\n\s*tb_on_game_submit\(\);", main)) == main.count("tb_on_game_submit();") == 3, "the flip thread at every way to submit"),
                  (main.index("uc_boot();") < main.index("neo_boot();"), "the flag is read before neo_boot"),

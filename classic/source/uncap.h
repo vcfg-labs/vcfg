@@ -8,6 +8,7 @@
 //               for N refreshes itself between two flips waits for one
 //   neo <k>     (also "neo <k>,<k>") neomap.h: place number k of the game that asks "is this a Pro?" is told yes ("v<k>": a
 //               reader of its answer). For the whole start: only this word is read once
+//   ps5         neomap.h: the whole game is told yes when it asks "is this a PS5?". For the whole start as well
 //   sleep       the same builds and the same second flag: a game that sleeps for the rest of its 33.3 ms does not
 // Without the file again (or with another word) the game gets its own values back within a second.
 // A name that is not in the image, an object of another shape, another help text, a value outside the plausible range:
@@ -20,7 +21,7 @@
 enum { UC_SYNC, UC_FPS, UC_VARS };
 static const char *const k_uc_name[UC_VARS] = { "rhi.SyncInterval", "t.MaxFPS" };
 static const char *const k_uc_help[UC_VARS] = { "Determines the frequency of VSyncs", "Caps FPS to the given value" };
-typedef struct { int on, vbl, slp; uint32_t fps, nneo; uint16_t neo[8]; } UcCmd;   // ue4, vblank, sleep; fps 0 = no number in the flag; neo
+typedef struct { int on, vbl, slp; uint32_t fps, nneo; uint16_t neo[8]; int ps5; uint32_t ps5at; } UcCmd;   // ue4, vblank, sleep; fps 0 = no number in the flag; neo; ps5, 0 = no address
 typedef struct {
     RsUe u;
     volatile uint32_t *val;        // the two copies, 0 = not found (yet)
@@ -96,6 +97,10 @@ static void uc_parse(const char *s, UcCmd *c)
     c->slp = !strncmp(s, "sleep", 5) && ((uint8_t)s[5] <= ' ');
     c->on = !strncmp(s, "ue4", 3) && ((uint8_t)s[3] <= ' ');
     if (c->on && rs_num(s + 3, &n)) { c->fps = n; c->on = n >= 30u && n <= 120u; }
+    c->ps5 = !strncmp(s, "ps5", 3) && ((uint8_t)s[3] <= ' ');
+    c->ps5at = 0;
+    if (c->ps5)                                                         // "ps5 <hex>": the import slot by its address, for a test
+        for (const char *q = s + 3 + (s[3] == ' '); (*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f'); q++) c->ps5at = c->ps5at << 4 | (uint32_t)(*q <= '9' ? *q - '0' : *q - 'a' + 10);
     c->nneo = 0;
     if (!strncmp(s, "neo ", 4))
         for (const char *q = s + 4; c->nneo < 8u; q++) {
