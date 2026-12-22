@@ -45,13 +45,15 @@ static VoSlot vo_s[4];
 static uint64_t vo_va[16]; static int vo_of[16];     /* index -> address and slot; 0 = free */
 static struct { int idx; uint64_t gpu; } vo_q[64];
 static int vo_qn, vo_cur = -1, vo_stuck, vo_refuse, vo_busy_left, vo_busy_slot = -1, vo_regs, vo_unregs;
+static int vo_closed;
+static uint64_t gpu_va[3];                           /* what the GPU writes until gpu_t */
 static uint64_t vo_count, vo_next = 1000000 + 8333, vo_shown[16];
 static uint64_t gpu_t;                               /* when the GPU is through with everything it was given */
 static uint32_t gpu_label, cv_lab, gpu_seq, cv_seq_sent;
 static void sim_reset_vo(void)
 {
     memset(vo_s, 0, sizeof(vo_s)); memset(vo_va, 0, sizeof(vo_va)); memset(vo_shown, 0, sizeof(vo_shown));
-    vo_qn = 0; vo_cur = -1; vo_stuck = vo_refuse = vo_busy_left = vo_regs = vo_unregs = 0; vo_busy_slot = -1;
+    vo_qn = 0; vo_cur = -1; vo_stuck = vo_refuse = vo_busy_left = vo_regs = vo_unregs = 0; vo_busy_slot = -1; vo_closed = 0; memset(gpu_va, 0, sizeof(gpu_va));
     gpu_label = cv_lab = gpu_seq = cv_seq_sent = 0; gpu_t = T;
 }
 static void world(uint64_t us)                       /* time passes: the GPU finishes, VideoOut shows what is ready */
@@ -111,9 +113,16 @@ static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t sl)
 static int32_t read_flip_status(int32_t h, VoFlipStatus *st)
 {
     ASSERT(h == 1);
+    if (vo_closed) return (int32_t)0x8029000B;
     memset(st, 0, sizeof(*st));
     for (int i = 0; i < vo_qn; i++) { if (vo_q[i].gpu > T) st->gcQueueNum++; else st->flipPendingNum++; }
     st->currentBuffer = vo_cur; st->count = vo_count;
+    return 0;
+}
+static int32_t raw_sceVideoOutClose(int32_t h)       /* every group and flip of the handle is gone */
+{
+    ASSERT(h == 1);
+    memset(vo_s, 0, sizeof(vo_s)); memset(vo_va, 0, sizeof(vo_va)); vo_qn = 0; vo_cur = -1; vo_closed = 1;
     return 0;
 }
 static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { (void)h; (void)mode; (void)arg; vo_flip((uint32_t)idx, T); return 0; }
@@ -133,7 +142,15 @@ def harness():
     # memory that is registered must not go away
     h = sub(h, "static int32_t sceKernelMunmap(void *addr, size_t len)\n{\n",
             "static int32_t sceKernelMunmap(void *addr, size_t len)\n{\n    for (int i = 0; i < 16; i++) "
-            "ASSERT(!(vo_va[i] >= (uint64_t)(uintptr_t)addr && vo_va[i] < (uint64_t)(uintptr_t)addr + len));\n")
+            "ASSERT(!(vo_va[i] >= (uint64_t)(uintptr_t)addr && vo_va[i] < (uint64_t)(uintptr_t)addr + len));\n"
+            "    for (int i = 0; i < 3; i++) ASSERT(!(gpu_t > T && gpu_va[i] >= (uint64_t)(uintptr_t)addr && gpu_va[i] < (uint64_t)(uintptr_t)addr + len));\n")
+    h = sub(h, "static int32_t raw_sceVideoOutClose(int32_t h) { (void)h; return 0; }\n", "")
+    # a thread switch right behind a refused allocation
+    a = h.index("static int32_t raw_sceKernelAllocateDirectMemory(")
+    b = h.index("\n}\n", a)
+    k = h.rindex("    return (int32_t)0x80020023u;", a, b)
+    h = h[:a] + "static void (*g_sim_refused_cb)(void);\n" + h[a:k] + (
+        "    if (g_sim_refused_cb) { void (*cb)(void) = g_sim_refused_cb; g_sim_refused_cb = NULL; cb(); }\n") + h[k:]
     h = sub(h, "    if (g_sim_usleep_cb) g_sim_usleep_cb(usec);\n", "    world(usec);\n    if (g_sim_usleep_cb) g_sim_usleep_cb(usec);\n")
     h = sub(h, "#define STAGE(...) stage_nop(__VA_ARGS__)",
             "static char g_said[400];\nextern int _snprintf(char *, size_t, const char *, ...);\n"
@@ -192,7 +209,7 @@ static void start(int nm, size_t one, size_t free_mb)
     sim_reset_vo();
     g_sim_usleep_cb = NULL;
     memset(&g_ml, 0, sizeof(g_ml)); memset((void *)g_buf, 0, sizeof(g_buf)); memset(g_scan_lin_add, 0, sizeof(g_scan_lin_add));
-    g_ml_n = g_ml_step = g_ml_lock = g_ml_row = g_ml_no = g_ml_backs = g_ml_add = 0; g_ml_at = g_ml_back_at = 0; g_ml_back_t = g_ml_retry_t = 0;
+    g_ml_n = g_ml_step = g_ml_lock = g_ml_row = g_ml_no = g_ml_backs = g_ml_add = 0; g_ml_at = g_ml_back_at = 0; g_ml_back_t = g_ml_look_t = 0; g_ml_waited = g_ml_f0_have = 0;
     g_canvas_mode = 1; g_cfg.framegen = 1; g_cfg.fg_mult = 2; g_cfg.fps_lock = 0; g_fg_off = 0; g_out_hz = 60; g_slotplan = 0;
     g_hfr_60_regime = 0; cv_gov_nm_cap = 0; g_mid_lru.n = 0; g_mem_hibernating = 0; g_fg_submitting = 0; g_hib_sub_vain = 0;
     g_handle = 1; g_ngame = 3; g_game_idx_hi = 3; g_og2_active = 0; g_safe_active = 1; g_gpu_state = 1; g_scan_lin = 0; g_scan_lin_lo = g_scan_lin_hi = 0;
@@ -210,6 +227,7 @@ static void start(int nm, size_t one, size_t free_mb)
     for (int i = 0; i < nm; i++) { g_ext_va[i] = (uint8_t *)g_pre_mem + (size_t)i * one; g_buf[g_mbase + i] = (uint64_t)(uintptr_t)g_ext_va[i]; }
     g_ext_attr_slot = raw_sceVideoOutRegisterBuffers(1, g_mbase, g_ext_va, nm, &g_ext_attr);
     ASSERT(g_ext_attr_slot == 1);
+    g_sim_refused_cb = NULL;
     g_pre_work = g_backing_buf; g_pre_work_phys = -1; g_pre_work_sz = 0x1000; g_work = (uint8_t *)g_pre_work;   /* the canvas pool outside game memory */
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, dm_free() - (free_mb << 20), 0x200000, 0, &hog) == 0);
     ASSERT(dm_avail(0x200000u) == free_mb << 20);
@@ -251,6 +269,7 @@ static int frame_send(void)
         else {
             gpu_t = (gpu_t > T ? gpu_t : T) + 6000; gpu_seq = cv_seq_sent = F.seq;
             g_last_seq = F.seq;
+            for (int i = 0; i < 3; i++) gpu_va[i] = i < F.n ? vo_va[F.mids[i]] : 0;
             for (int i = 0; i < F.n; i++) vo_flip(F.mids[i], gpu_t + 700);   /* the flips follow the label */
             n = F.n;
         }
@@ -296,9 +315,9 @@ static void test_growth(void)
     uint64_t s0 = vo_shown[13], s1 = vo_shown[14], s2 = vo_shown[15];
     play(2);
     ASSERT(vo_shown[13] - s0 > 50 && vo_shown[14] - s1 > 50 && vo_shown[15] - s2 > 50);
-    /* back to x2 and 60 Hz: kept, and used by the ring */
+    /* back to x2 and 60 Hz: kept for half a minute, and used by the ring */
     g_cfg.fg_mult = 2; g_out_hz = 60;
-    ASSERT(play(2) == 1 && g_nmid == 3 && vo_unregs == 0);
+    ASSERT(play(25) == 1 && g_nmid == 3 && vo_unregs == 0);
     ok();
     /* both at once, in one block */
     start(1, ONE, 16);
@@ -461,8 +480,7 @@ static void test_valve(void)
     /* one of ours is on the screen and nothing follows: not even asked for */
     grown();
     world(200000); vo_cur = 13;
-    ASSERT(game_alloc(0x1000000, &p) != 0 && g_nmid == 3 && vo_unregs == 0);
-    ok();
+    ASSERT(game_alloc(0x1000000, &p) != 0 && g_nmid == 1 && vo_unregs == 0 && vo_va[13] && dm_free() == 0);
     grown();
     t2_n = 0; g_sim_usleep_cb = t2_play;
     ASSERT(game_alloc(0x1000000, &p) == 0 && g_nmid == 1 && vo_unreg_in_use == 0);
@@ -472,26 +490,30 @@ static void test_valve(void)
     g_fg_submitting = 1;
     ASSERT(game_alloc(0x1000000, &p) != 0 && g_nmid == 3 && vo_unregs == 0);
     ok();
-    g_fg_submitting = 0; g_hib_sub_vain = 0; world(1000001);
+    g_fg_submitting = 0;
     ASSERT(game_alloc(0x1000000, &p) == 0 && g_nmid == 1);
     ok();
-    /* the screen does not move: nothing is freed, nothing is waited for again at once, and x4 goes on later */
+    /* the screen does not move: nothing is freed, the game waits once, and the memory goes back when the screen moves */
     grown();
     frame_build(); frame_send(); vo_stuck = 1;
-    ASSERT(game_alloc(0x1000000, &p) != 0 && g_nmid == 3 && dm_free() == 0);
     uint64_t t = T;
-    ASSERT(game_alloc(0x1000000, &p) != 0 && T - t < 1000);
-    vo_stuck = 0; ok();
-    ASSERT(run(200) == 3);
-    /* VideoOut refuses for a while (busy), then for good on the older block: the newer one alone goes */
+    ASSERT(game_alloc(0x1000000, &p) != 0 && T - t > 100000 && T - t < 300000 && g_nmid == 1 && dm_free() == 0 && vo_unregs == 0);
+    t = T;
+    for (int i = 0; i < 20; i++) { ASSERT(game_alloc(0x1000000, &p) != 0); io(); }
+    ASSERT(T - t < 1000 && dm_free() == 0 && vo_unregs == 0);
+    vo_stuck = 0; world(100000); io();
+    ASSERT(dm_free() == 16u << 20 && g_ml_n == 0 && vo_unreg_in_use == 0 && strstr(g_said, "all added blocks freed")); ok();
+    ASSERT(run(200) == 1);
+    /* VideoOut refuses for a while (busy), then for longer on the older block: the newer one goes, the older one later */
     grown();
     vo_busy_slot = 3; vo_busy_left = 2;
     ASSERT(game_alloc(0x1000000, &p) == 0 && g_nmid == 1); ok();
     grown();
     vo_busy_slot = 2; vo_busy_left = 1000;
-    ASSERT(game_alloc(0x800000, &p) == 0 && g_nmid == 2 && g_ml_n == 1 && g_mbase == 14);
-    ok();
-    ASSERT(run(200) == 2);
+    ASSERT(game_alloc(0x800000, &p) == 0 && g_nmid == 1 && g_ml_n == 1 && g_mbase == 15 && ml_bytes() == 0x800000u && vo_va[14]);
+    ASSERT(run(200) == 1 && g_ml_n == 1);
+    vo_busy_left = 0; io();
+    ASSERT(g_ml_n == 0 && ml_bytes() == 0); ok();
     /* taken but not registered yet: handed over without closing the gate */
     start(1, ONE, 16);
     play(31); g_out_hz = 120; g_cfg.fg_mult = 4;
@@ -546,6 +568,14 @@ static void test_registers_again(void)
     ASSERT(sceVideoOutRegisterBuffers_hook(1, 3, g, 2, &hdr) >= 0);
     ASSERT(g_nmid == 1 && g_ml_n == 0 && vo_va[15] == g_buf[15] && !vo_va[14] && !vo_va[13] && vo_s[vo_of[15]].at.format == 0x88000000u);
     ASSERT(vo_s[vo_of[15]].n == 1 && g_ext_attr.format == 0x88000000u);
+    /* the same with a slot to spare: the format alone makes ours go first */
+    start(1, ONE, 64);
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 4; ASSERT(play(1) == 3 && g_ml_n == 1);
+    for (int i = 0; i < 3; i++) was[i] = (void *)(uintptr_t)game_va[i];
+    world(100000); vo_cur = -1;
+    ASSERT(sceVideoOutUnregisterBuffers(1, 0) == 0 && sceVideoOutRegisterBuffers_hook(1, 0, was, 3, &at1080) == 0 && g_nmid == 3);
+    ASSERT(sceVideoOutRegisterBuffers_hook(1, 3, g, 2, &hdr) >= 0);
+    ASSERT(g_nmid == 1 && g_ml_n == 0 && vo_va[15] == g_buf[15] && vo_s[vo_of[15]].at.format == 0x88000000u);
     /* memory taken and not registered yet when the game takes those indices: never registered over them */
     start(1, ONE, 64);
     play(1); g_out_hz = 120; g_cfg.fg_mult = 4;
@@ -566,7 +596,8 @@ static void test_scan_kinds(void)
     for (int i = 13; i < 16; i++) ASSERT(tidx_of(g_buf[i]) == 8 && tidx_of(g_buf[i] + g_ext_one - 256) == 8);
     ASSERT(tidx_of(game_va[0]) == 10 && tidx_of(g_buf[13] + g_ext_one) == 10);
     uint64_t was = g_buf[13], was2 = g_buf[14];
-    ASSERT(ml_give_back("test") == 1 && tidx_of(was) == 10 && tidx_of(was2) == 10 && tidx_of(g_buf[15]) == 8);
+    ml_make_room("test");
+    ASSERT(g_nmid == 1 && tidx_of(was) == 10 && tidx_of(was2) == 10 && tidx_of(g_buf[15]) == 8);
     /* tiled: no range at all */
     start(1, ONE, 64); play(1); g_out_hz = 120; g_cfg.fg_mult = 4;
     ASSERT(play(1) == 3 && tidx_of(g_buf[13]) == 10 && !g_scan_lin_add[0][1]);
@@ -650,9 +681,205 @@ static void test_flag(void)
     ASSERT(g_ml_at == 0);
 }
 
+/* two threads of the game run out of memory together: the memory is free, so both are served */
+static long p_other;
+static void other_alloc(void) { ASSERT(game_alloc(0x800000, &p_other) == 0); }
+static void other_leaves(uint32_t us) { (void)us; if (++t2_n == 300) { g_sim_usleep_cb = NULL; g_ml_lock = 0; other_alloc(); } }
+static void other_enters(void) { g_ml_lock = 1; t2_n = 0; g_sim_usleep_cb = other_leaves; }
+static void test_two_threads(void)
+{
+    long p;
+    grown();                                         /* the other one is through before this one looks */
+    g_sim_refused_cb = other_alloc;
+    ASSERT(game_alloc(0x800000, &p) == 0 && g_nmid == 1); ok();
+    grown();                                         /* the other one is still at it, for 150 ms */
+    g_sim_refused_cb = other_enters;
+    ASSERT(game_alloc(0x800000, &p) == 0 && g_nmid == 1); ok();
+}
+/* the io thread is taking the first block: the kernel has given it the memory, nothing is written down yet */
+static MlBlock io_b;
+static void io_has_it(uint32_t us) { (void)us; if (++t2_n == 40) { g_ml[0] = io_b; g_ml_step = 1; g_ml_lock = 0; } }
+static void test_first_block(void)
+{
+    long p;
+    start(1, ONE, 16);
+    memset(&io_b, 0, sizeof(io_b)); io_b.sz = 0x1000000u; io_b.n = 2; io_b.slot = io_b.handle = -1;
+    own_alloc_inc();
+    io_b.va = alloc_dm_range(0, (long)g_sim_dm_total, io_b.sz, 0x200000u, 3, &io_b.phys);
+    own_alloc_dec();
+    ASSERT(io_b.va && dm_free() == 0);
+    g_ml_lock = 1; t2_n = 0; g_sim_usleep_cb = io_has_it;
+    ASSERT(game_alloc(0x1000000, &p) == 0 && ml_bytes() == 0 && !g_mem_hibernating); ok();
+    g_sim_usleep_cb = NULL;
+}
+static void test_slots(void)
+{
+    /* all four VideoOut slots are in use: the game's next group gets one of ours */
+    void *g[2] = { (void *)(uintptr_t)0xA00000000ull, (void *)(uintptr_t)0xA00800000ull };
+    VoAttr aux = at1080; aux.width = 1280; aux.height = 720; aux.pitchInPixel = 1280;
+    for (int k = 0; k < 2; k++) {
+        grown();
+        frame_build(); (void)frame_send();
+        ASSERT(sceVideoOutRegisterBuffers_hook(1, 3, g, 2, k ? &aux : &at1080) >= 0);
+        ASSERT(vo_va[3] && vo_va[4] && g_nmid == 1 && g_mbase == 15 && vo_unreg_in_use == 0);
+        ASSERT(run(200) == 1);
+    }
+}
+static void test_no_help(void)
+{
+    long p, q;
+    /* requests our blocks cannot serve: too large, another range, an alignment that leaves no room */
+    grown();
+    ASSERT(game_alloc(0x20000000, &p) != 0 && g_nmid == 3 && !g_mem_hibernating && vo_unregs == 0);
+    ASSERT(sceKernelAllocateDirectMemory_hook(0, 0x1800000, 0x800000, 0x200000, 0, &p) != 0 && g_nmid == 3 && !g_mem_hibernating);
+    ASSERT(sceKernelAllocateDirectMemory_hook(0x200000, (long)g_sim_dm_total, 0x800000, 0x40000000, 0, &p) != 0 && g_nmid == 3 && !g_mem_hibernating);
+    g_sim_flex_avail = 64u << 20;                    /* the other range again, with enough FlexibleMemory for an arena shave */
+    (void)sceKernelAllocateDirectMemory_hook(0, 0x1800000, 0x800000, 0x200000, 0, &p);
+    ASSERT(g_nmid == 3 && !g_mem_hibernating && vo_unregs == 0);
+    ok();
+    ASSERT(run(3) == 3);
+    /* a range behind our block */
+    start(1, ONE, 32);
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 3; ASSERT(play(1) == 2);
+    q = g_ml[0].phys + 0x800000;
+    ASSERT(raw_sceKernelAllocateDirectMemory(q, q + 0x800000, 0x800000, 0x200000, 0, &p) == 0);
+    ASSERT(sceKernelAllocateDirectMemory_hook(q, (long)g_sim_dm_total, 0x1400000, 0x200000, 0, &p) != 0 && g_nmid == 2 && !g_mem_hibernating);
+    /* 8 MB free, our 8, 24 free: 40 in one piece once ours are back, though the largest free piece is 24 */
+    start(1, ONE, 32);
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 3;
+    ASSERT(play(1) == 2 && dm_avail(0x200000u) == 0x1800000u);
+    q = g_ml[0].phys - 0x800000;
+    ASSERT(raw_sceKernelReleaseDirectMemory(q, 0x800000) == 0);
+    ASSERT(game_alloc(0x2800000, &p) == 0 && p == q && g_nmid == 1); ok();
+}
+static void test_game_releases(void)
+{
+    /* a release of the game that runs over ours: only its own part goes */
+    grown();
+    int lo = g_ml[0].phys < g_ml[1].phys ? 0 : 1;
+    long at = g_ml[lo].phys;
+    ASSERT(sceKernelReleaseDirectMemory_hook(at, 0x800000) == 0 && dm_free() == 0);
+    ASSERT(sceKernelReleaseDirectMemory_hook(g_ml[!lo].phys, 0x800000) == 0 && dm_free() == 0);
+    ASSERT(sceKernelReleaseDirectMemory_hook(at - 0x400000, 0x1000000) == 0 && dm_free() == 0x400000u);
+    ASSERT(run(3) == 3); ok();
+}
+static void test_close(void)
+{
+    /* the game closes VideoOut with a pair on the GPU: the memory goes once the GPU is through, no group is asked for */
+    grown();
+    frame_build(); (void)frame_send();
+    ASSERT(sceVideoOutClose_hook(1) == 0);
+    ASSERT(g_ml_n == 0 && ml_bytes() == 0 && dm_free() == 16u << 20 && vo_unregs == 0 && g_nmid == 1);
+    /* the GPU never gets through: ours stay ours, and the game's new groups in our old slots are left alone */
+    grown();
+    frame_build(); (void)frame_send(); gpu_t = T + 100000000ull;
+    ASSERT(sceVideoOutClose_hook(1) == 0 && dm_free() == 0);
+    vo_closed = 0;
+    for (int i = 0; i < 4; i++) { void *a = (void *)(uintptr_t)(0xA00000000ull + (uint64_t)i * 0x800000u); ASSERT(raw_sceVideoOutRegisterBuffers(1, i, &a, 1, &at1080) == i); }
+    for (int i = 0; i < 50; i++) { io(); world(100000); }
+    ASSERT(vo_unregs == 0 && dm_free() == 0);
+    gpu_t = T;
+    for (int i = 0; i < 50; i++) { io(); world(100000); }
+    ASSERT(vo_unregs == 0 && dm_free() == 16u << 20 && g_ml_n == 0);
+}
+static void test_counted_once(void)
+{
+    /* one block in use, the next one just taken, one shortage: x4 comes back after a minute */
+    long p;
+    start(1, ONE, 16);
+    play(31); g_out_hz = 120; g_cfg.fg_mult = 3; play(1); g_cfg.fg_mult = 4;
+    while (g_ml_step != 1) { io(); world(100000); }
+    ASSERT(g_ml_n == 1 && game_alloc(0x1000000, &p) == 0 && g_nmid == 1);
+    raw_sceKernelReleaseDirectMemory(p, 0x1000000);
+    ASSERT(play(70) == 3); ok();
+}
+static void test_idle(void)
+{
+    /* x4, then the rate goes back: half a minute later the memory is the game's again, and no frame of FG is lost for it */
+    grown();
+    g_cfg.fg_mult = 2; g_out_hz = 60;
+    for (int i = 0; i < 36 * 30; i++) { io(); ASSERT(frame() == 1); }
+    ASSERT(g_nmid == 1 && g_ml_n == 0 && dm_free() == 16u << 20 && vo_unreg_in_use == 0 && g_ml_backs == 0 && !g_mem_hibernating); ok();
+    g_cfg.fg_mult = 4; g_out_hz = 120;                /* and x4 is there again as fast as the first time */
+    ASSERT(play(1) == 3 && g_nmid == 3); ok();
+    /* back within the half minute: nothing was touched */
+    g_cfg.fg_mult = 2; ASSERT(play(20) == 1);
+    int u = vo_unregs;
+    g_cfg.fg_mult = 4; ASSERT(play(1) == 3 && vo_unregs == u);
+    g_cfg.fg_mult = 3; ASSERT(play(40) == 2 && g_nmid == 3 && vo_unregs == u);   /* x3 with three: kept */
+    /* a second thread of the game flips while the first one has a pair in its hands */
+    grown();
+    g_cfg.fg_mult = 2;
+    for (;;) { io(); if (g_ml_step == ML_LEAVE) break; frame(); }
+    F.on = 1; F.built = 1; F.n = 1; F.mids[0] = 13; F.idx = 0; F.seq = ++g_flips;   /* buffers chosen, not built yet */
+    ml_flip(1);
+    ASSERT(g_ml_step == ML_OUT && g_nmid == 1);
+    for (int i = 0; i < 5; i++) { io(); world(100000); }
+    cv_pending_seq = F.seq;
+    ASSERT(frame_send() == 1);                       /* 13 is still registered */
+    world(33333);
+    ASSERT(play(4) == 1 && g_ml_n == 0 && vo_unreg_in_use == 0 && dm_free() == 16u << 20); ok();
+    /* the game asks while they are on the way out */
+    long p;
+    grown();
+    g_cfg.fg_mult = 2;
+    while (g_ml_step != ML_OUT) { io(); frame(); }
+    frame_build(); (void)frame_send();
+    ASSERT(game_alloc(0x1000000, &p) == 0 && vo_unreg_in_use == 0 && g_ml_backs == 0); ok();
+    /* ours dropped altogether: the buffers of the start are all that is left in the tables */
+    grown();
+    uint64_t first = g_buf[15];
+    g_mbuf_state = -1; g_mbase = 16; g_nmid = 0;
+    for (int i = 0; i < 40; i++) { io(); world(100000); }
+    ASSERT(g_ml_n == 0 && dm_free() == 16u << 20 && g_ext_nm == 1 && (uint64_t)(uintptr_t)g_ext_va[0] == first && g_ml_add == 0 && g_mbase == 16 && g_nmid == 0);
+}
+static void test_submit_failed(void)
+{
+    /* a refused submit: its label never comes. The game waits once; ours leave when a later frame got through */
+    long p;
+    grown();
+    world(200000);
+    g_last_seq = 77777;                              /* either label holds them */
+    ASSERT(game_alloc(0x1000000, &p) != 0 && vo_unregs == 0);
+    grown();
+    world(200000);
+    cv_pending_seq = 77777;
+    uint64_t t = T;
+    ASSERT(game_alloc(0x1000000, &p) != 0 && T - t < 300000 && vo_unregs == 0);
+    t = T;
+    for (int i = 0; i < 100; i++) ASSERT(game_alloc(0x1000000, &p) != 0);
+    ASSERT(T - t < 1000 && dm_free() == 0);
+    /* meanwhile the game registers its buffers again and a group in another format: ours of the start alone go with it */
+    void *g[2] = { (void *)(uintptr_t)0xA00000000ull, (void *)(uintptr_t)0xA00800000ull }, *was[3];
+    VoAttr hdr = at1080; hdr.format = 0x88000000u;
+    for (int i = 0; i < 3; i++) was[i] = (void *)(uintptr_t)game_va[i];
+    vo_cur = -1;
+    ASSERT(sceVideoOutUnregisterBuffers(1, 0) == 0 && sceVideoOutRegisterBuffers_hook(1, 0, was, 3, &at1080) == 0 && g_nmid == 1 && vo_va[13]);
+    ASSERT(sceVideoOutUnregisterBuffers(1, 3) == 0);  /* room for its group: our newest one is gone from VideoOut's side */
+    g_ml_n = 1; ml_free(&g_ml[1]);
+    ASSERT(sceVideoOutRegisterBuffers_hook(1, 3, g, 2, &hdr) >= 0 && g_mbuf_state == 1);
+    ASSERT(vo_va[15] == g_buf[15] && vo_s[vo_of[15]].n == 1 && vo_s[vo_of[15]].at.format == 0x88000000u && vo_va[14]);
+    cv_pending_seq = 0; g_last_seq = gpu_label;       /* the canvas tried again */
+    io(); world(100000); io();
+    ASSERT(g_ml_n == 0 && ml_bytes() == 0 && dm_free() == 16u << 20 && vo_unreg_in_use == 0);
+}
+static void test_busy_once(void)
+{
+    /* VideoOut is busy when the group is registered: asked again, not given up */
+    start(1, ONE, 64);
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 4; vo_refuse = (int32_t)0x80290009;
+    ASSERT(play(2) == 1 && vo_regs == 1);
+    vo_refuse = 0;
+    ASSERT(play(4) == 3 && vo_regs == 2); ok();
+    start(1, ONE, 64);                               /* but not for ever */
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 4; vo_refuse = (int32_t)0x80290009;
+    ASSERT(play(60) == 1 && vo_regs == 5 && g_ml_row == OPT_ML_RESTART && dm_free() == 64u << 20); ok();
+}
+
 int main(void)
 {
     test_want(); test_row();
+    test_two_threads(); test_first_block(); test_slots(); test_no_help(); test_game_releases(); test_close(); test_counted_once(); test_busy_once(); test_idle(); test_submit_failed();
     test_growth(); test_memory(); test_refused(); test_valve(); test_registers_again(); test_scan_kinds(); test_flag();
     printf("test_mids_live: PASS\n");
     return 0;
