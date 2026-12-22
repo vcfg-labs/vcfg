@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import unittest
 
+import host_cc  # noqa: E402  (tools/tests)
+
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
 SRC = ROOT / "launcher" / "src"
@@ -19,19 +21,13 @@ SRC = ROOT / "launcher" / "src"
 DV_NONE, DV_CRASH, DV_HINT, DV_NEWVER = 0, 1, 2, 3
 
 
-def _cc() -> str:
-    for name in ("gcc", "cc", "clang"):
-        found = shutil.which(name)
-        if found and not found.endswith(".exe"):
-            return found
-    raise unittest.SkipTest("no host C compiler")
-
-
 def _build(code: str, tmp: pathlib.Path, name: str, extra=()):
     c = tmp / (name + ".c")
-    c.write_text(code, encoding="utf-8")
+    c.write_text(code.replace("@X ", host_cc.EXPORT), encoding="utf-8")   # @X: called from Python
     so = tmp / (name + ".so")
-    subprocess.run([_cc(), "-shared", "-fPIC", "-Wall", "-Werror", "-I", str(SRC), *extra, str(c), "-o", str(so)],
+    if not host_cc.find():
+        raise unittest.SkipTest("no host C compiler")
+    subprocess.run(host_cc.cmd("-shared", "-fPIC", "-Wall", "-Werror", "-I", str(SRC), *extra, str(c), "-o", str(so)),
                    check=True, capture_output=True, text=True)
     return ctypes.CDLL(str(so))
 
@@ -48,9 +44,9 @@ class Out(ctypes.Structure):
 
 WRAP = r'''
 #include "dev_verdict.h"
-DevVerdict wrap_verdict(const DevVerdictIn *in) { return dev_verdict(in); }
-long wrap_flips(const char *s) { return dv_max_flips(s); }
-int wrap_proves(const char *s) { return dv_log_proves_start(s); }
+@X DevVerdict wrap_verdict(const DevVerdictIn *in) { return dev_verdict(in); }
+@X long wrap_flips(const char *s) { return dv_max_flips(s); }
+@X int wrap_proves(const char *s) { return dv_log_proves_start(s); }
 '''
 
 
@@ -157,12 +153,12 @@ typedef struct { char id[12]; } Game;
 typedef struct { int ngames, sel, turned_off; char status[160]; Game games[2]; } App;
 static int g_refreshed;
 static char g_status[160];
-const char *last_status(void) { return g_status; }
+@X const char *last_status(void) { return g_status; }
 static void addlog(App *a, const char *m) { (void)a; (void)m; }
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
 static void refresh_dev_status(Game *g) { (void)g; g_refreshed++; }
 @BODY@
-void run_retry(const char *id, int *turned_off, int *refreshed)
+@X void run_retry(const char *id, int *turned_off, int *refreshed)
 {
     App a; memset(&a, 0, sizeof(a)); g_refreshed = 0;
     a.ngames = 1; snprintf(a.games[0].id, sizeof(a.games[0].id), "%s", id);
@@ -185,12 +181,17 @@ class TestRetryAction(unittest.TestCase):
         cls.tmp = pathlib.Path(tempfile.mkdtemp())
         cls.cfg = cls.tmp / "cfg"
         code = RETRY_STUBS.replace("@BODY@", cls.body)
-        cls.lib = _build(code, cls.tmp, "retry", extra=[f'-DCFGDIR="{cls.cfg}"'])
+        # CFGDIR relative to the current directory: do_retry_game formats it into char fmt[64], enough for the console's
+        # path, too short for a Windows temporary directory
+        cls.cwd = os.getcwd()
+        os.chdir(cls.tmp)
+        cls.lib = _build(code, cls.tmp, "retry", extra=['-DCFGDIR="cfg"'])
         cls.lib.run_retry.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         cls.lib.last_status.restype = ctypes.c_char_p
 
     @classmethod
     def tearDownClass(cls) -> None:
+        os.chdir(cls.cwd)
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def setUp(self) -> None:
@@ -228,13 +229,19 @@ class TestRetryAction(unittest.TestCase):
         self.assertEqual((self.cfg / f"crash-{self.ID}.prev.txt").read_text(), "new crash\n")
 
     def test_a_note_that_stays_is_reported(self) -> None:
-        d = self.cfg / f"safe-{self.ID}.state"   # a non-empty directory: remove() fails
-        d.mkdir()
-        (d / "x").write_text("x")
-        self.run_retry()
-        self.assertIn("COULD NOT BE CLEARED", self.lib.last_status().decode())
+        d = self.cfg / f"safe-{self.ID}.state"   # remove() fails: a non-empty directory; on Windows an open file
+        if os.name == "nt":
+            with open(d, "w"):
+                self.run_retry()
+            self.assertIn("COULD NOT BE CLEARED", self.lib.last_status().decode())
+            d.unlink()
+        else:
+            d.mkdir()
+            (d / "x").write_text("x")
+            self.run_retry()
+            self.assertIn("COULD NOT BE CLEARED", self.lib.last_status().decode())
+            shutil.rmtree(d)
         self.put("safe-CUSA00001.state")
-        shutil.rmtree(d)
         self.run_retry()
         self.assertIn("NOTES CLEARED", self.lib.last_status().decode())
 

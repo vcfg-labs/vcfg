@@ -52,7 +52,7 @@ memo_fns = "\n".join([
     extract_func(MAIN_C, "static int classic_memo_keeps_on_upgrade("),
     extract_func(MAIN_C, "static int classic_memo_res_gt1080(") if "static int classic_memo_res_gt1080(" in MAIN_C else "",
     extract_func(MAIN_C, "static void classic_memo_path("),
-    extract_func(MAIN_C, "static int classic_memo_read("),
+    "static int g_memo_retry;\n" + extract_func(MAIN_C, "static int classic_memo_read("),
     extract_func(MAIN_C, "static void classic_memo_write("),
 ])
 # plugin_load's block that fills g_pro_res_gt1080 before the game registers its buffers

@@ -11,14 +11,14 @@
     cut, a camera-relative matrix is refused, a point behind camera A gives NaN (= no vector).
  C. Canvas runtime (the real canvas_live.h + the gv slices of test_keepvec, memory at fixed addresses so two builds can be
     compared word for word): with cam_mv off the DCB and the descriptor table of every frame (no vectors, depth, game
-    vectors in the shadow and confirmed, bad checks) are identical to the 768fdb1 canvas_live.h. On: xcam8 is dispatched
+    vectors in the shadow and confirmed, bad checks) are identical to the same canvas_live.h built without cam_mv
+    (CV_CAMMV 0; the comparison with the canvas before the feature, 768fdb1, ended with the canvas changes since). On: xcam8 is dispatched
     with its table (game depth T#, the camera target V#, H), the game-vector T# is the 480x270 16_16 FLOAT camera
     target with the gv_wide decode 1 * raw + 0, shadow until 30 good checks with good >= bad, then the vector order;
     15 bad checks in a row -> the shadow again; no capture / no depth -> the frame of the flag-off build.
  D. gv.c cam_confirmed_holding: with cam_mv the trusted camera counts for SEARCH -> LOCKED only after the canvas check
     confirmed it; without cam_mv as before.
 """
-import hashlib
 import json
 import os
 import pathlib
@@ -32,8 +32,8 @@ SRC = ROOT / "classic" / "source"
 LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"]) \
     if (ROOT / "config.json").exists() else pathlib.Path("/usr/bin")
 OUT = ROOT / "build" / "tests" / "cammv"
-BASE_SHA = "768fdb1"
 sys.path.insert(0, str(HERE))
+import test_canvas_runtime   # noqa: E402  (T#/V# writers)
 import test_keepvec as KV   # noqa: E402  (harness text and gv.c slices)
 
 
@@ -441,7 +441,7 @@ int main(void)
     ASSERT(!cv_cam_conf && cam_conf_last == 0 && seen("dropped back to the shadow"));
     frame(1, 0.f, "cam_sh2");
     ASSERT(cv_pend_order == cv_sh_order);
-    ASSERT(V.ok == 0 && cv_mv_off == 0 && cv_mvn_bad == 0 && cv_mvn_good == 0);   /* game-vector state untouched */
+    ASSERT(V.ok == 0 && cv_mvn_bad == 0 && cv_mvn_good == 0);   /* game-vector state untouched */
     /* the camera does not give a pair this frame / no depth: the frame of the flag-off build (no xcam8, no T# swap) */
     cam_cap_ok = 0;
     frame(1, 0.f, "cam_nocap");
@@ -512,20 +512,16 @@ def harness(on: bool) -> str:
     wide = KV.between("// ---- gv_wide: IO thread", "// ---- gv_wide end")
     gv_dfg = KV.between("// ---- depth_fg:", "void gv_scan_gate")
     gv_mfg = KV.between("int gv_mvfg_target(", "int gv_scan_only_on(")
-    gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
-    fg_tbl = KV.DESC[KV.DESC.index("static inline void make_t_ex"):KV.DESC.index("static inline void fill_pcopy8_table")]
+    gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end") + \
+        KV.between("// ---- depthfix:", "// ---- depthfix end")
+    fg_tbl = test_canvas_runtime.T_SRC
     funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
     return (KV.macro("PKT3") + h + FIXED + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") + decls + pstruct +
             funcs + gv_dfg + gv_mfg + gvc_blk + C_STUBS + ("#define CV_CAMMV 1\n" if on else "") + tm + C_MAIN)
 
 
 def part_c() -> None:
-    base_dir = OUT / "base"
-    base_dir.mkdir(parents=True, exist_ok=True)
-    txt = subprocess.run(["git", "-C", str(ROOT), "show", f"{BASE_SHA}:classic/source/canvas_live.h"], capture_output=True,
-                         check=True).stdout
-    (base_dir / "canvas_live.h").write_bytes(txt)
-    base = run_c("cammv_c_base", harness(False), inc_first=base_dir, defines=("MODE_ON=0",))
+    base = run_c("cammv_c_base", harness(False), defines=("MODE_ON=0",))
     off = run_c("cammv_c_off", harness(True), defines=("MODE_ON=0",))
     on = run_c("cammv_c_on", harness(True), defines=("MODE_ON=1",))
     if "SKIP" in (base, off, on):
@@ -535,9 +531,9 @@ def part_c() -> None:
     fo = [l for l in off.splitlines() if l.startswith("F ")]
     assert len(fb) == len(fo) > 80, (len(fb), len(fo))
     diff = [(a, b) for a, b in zip(fb, fo) if a != b]
-    assert not diff, "flag off differs from 768fdb1:\n" + "\n".join(f"{a}\n{b}" for a, b in diff[:6])
+    assert not diff, "flag off differs from the build without cam_mv:\n" + "\n".join(f"{a}\n{b}" for a, b in diff[:6])
     kinds = sorted({l.split()[1] for l in fb})
-    print(f"C flag off: {len(fb)} frames ({', '.join(kinds)}), DCB + descriptor table word for word = {BASE_SHA} canvas_live.h")
+    print(f"C flag off: {len(fb)} frames ({', '.join(kinds)}), DCB + descriptor table word for word = the build without cam_mv")
     fn_ = [l for l in on.splitlines() if l.startswith("F ")]
     assert fn_[:len(fb)] == fb, "cam_mv on, before the flag frames: differs from the base"
     nocap = [l for l in fn_ if l.split()[1] == "cam_nocap"]
@@ -631,10 +627,11 @@ def part_e() -> None:
     out = run_c("cammv_e", PRE + "#include <string.h>\n#include <stdarg.h>\n" + E_MAIN.replace("@FNS@", fns))
     print(out, end="")
     main_c = (SRC / "main.c").read_text(encoding="utf-8")
-    vo = main_c[main_c.index("int32_t sceVideoOutSubmitFlip_hook("):]
-    vo = vo[:vo.index("\n}\n")]
-    tail = vo[vo.rindex("int32_t vr = HOOK_CONTINUE(sceVideoOutSubmitFlip"):]
-    assert "gv_cam_mv_flip();" in tail, "the flip without gv_frame_end must end the follow's frame"
+    vo = cut(main_c, "int32_t sceVideoOutSubmitFlip_hook(")
+    # the last raw flip of the hook (vo_submit_flip_raw calls the original entry) is the path without gv_frame_end
+    tail = vo[max(m.start() for m in re.finditer(r"\bvo_submit_flip_raw\(", vo)):]
+    assert "gv_frame_end();" not in tail and "gv_cam_mv_flip();" in tail, \
+        "the flip without gv_frame_end must end the follow's frame"
     assert "(++CF.rewalk % 30u) == 0u" in cf and "CF.va_ovr" in cf, "periodic re-resolve of a static camera CB"
     print("E static: the FG-skipped VideoOut flip ends the follow's frame; a static camera CB is re-resolved every 30 captures")
 

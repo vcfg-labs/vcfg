@@ -200,7 +200,8 @@ class TestBelow30MainC(unittest.TestCase):
 
     def test_quality_branch_uses_the_existing_second_buffer_only(self) -> None:
         fn = self.FLIP
-        q = fn[fn.index("// 1.1 FG Quality (strict 2x)"):fn.index("on_flip_2buf_track(index);")]
+        a = fn.index("// 1.1 FG Quality (strict 2x)")   # the frames in inject mode with FG off call the tracker before it
+        q = fn[a:fn.index("on_flip_2buf_track(index);", a)]
         # memory tight, except the two buffers of the shave14 reserve (opt-in, test_shave14.py)
         self.assertIn("b30_available(g_cfg.below30, g_nmid, g_mem_tight && g_s14_state != 2, g_cfg.preset, g_fg_off, pace_timer_on(), g_cfg.fps_lock)", q)
         self.assertIn("b30_regime_step(&g_b30, (b30_ok && !force_repeat)", q)
@@ -235,12 +236,19 @@ class TestBelow30MainC(unittest.TestCase):
 
     def test_pacer_and_pll_follow_the_pair(self) -> None:
         fn = self.FLIP
-        self.assertIn("pace_pair_ex((int32_t)handle, dt_enter_us, 1, b30_pace_nvb(g_pair_slots));", fn)
-        self.assertIn("pace_pair_ex((int32_t)handle, dt_enter_us, 0, b30_pace_nvb(g_pair_slots));", fn)
+        # at 60 Hz output as before; at 120 Hz (hfr_out, 5043112) the pair paces every slot itself
+        self.assertIn("int hfr_out = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100;", fn)
+        self.assertIn("pace_pair_ex((int32_t)handle, dt_enter_us, 1, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots));", fn)
+        self.assertIn("pace_pair_ex((int32_t)handle, dt_enter_us, 0, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots));", fn)
         pace = extract_function(MAIN_C, "static void pace_pair_ex(")
         self.assertIn("vb_ticks(g_freq, refresh_period_q8(), nvb)", pace)
+        # a 3-slot pair: 2 generated frames before the real one. Counted from the slots since x3 / x4 (5043112; before:
+        # "g_pair_slots == 3u ? 2u : 1u"), and one flip per 2 refreshes where the output runs at 120 Hz with rate 1
         for name in ("static uint32_t pll_predict_t_interp_q16(", "static void pll_commit_frame_vblank("):
-            self.assertIn("(__atomic_load_n(&g_pair_slots, __ATOMIC_ACQUIRE) == 3u ? 2u : 1u) + extra_mid_vb", extract_function(MAIN_C, name))
+            body = extract_function(MAIN_C, name)
+            self.assertIn("uint32_t ps_now = __atomic_load_n(&g_pair_slots, __ATOMIC_ACQUIRE);", body)
+            self.assertIn("uint32_t n_mids_pll = (flip_step_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;", body)
+            self.assertIn("n_mids_pll * flip_step_vb + extra_mid_vb", body)
         self.assertIn("pll_slot_phases_q16(vb_p_to_m, vb_m_to_c, &t_q16, &t2_q16);", extract_function(MAIN_C, "static uint32_t pll_predict_t_interp_q16("))
         after = fn[fn.index("uint32_t t_pll_q16 = pll_predict_t_interp_q16((int32_t)handle, t_s1"):]
         self.assertIn("tb2_slot[29] = (tb2_slot[29] & 0xFFFFu) | ((t2n & 0xFFFFu) << 16);", after[:900])
@@ -263,13 +271,18 @@ class TestBelow30MainC(unittest.TestCase):
         self.assertIn('else if (strcmp(key, "shallow_queue") == 0) c->shallow_queue = (val != 0);', MAIN_C)
         self.assertIn('fprintf(f, "below30 = %d\\n", c.below30);', MAIN_C)
         self.assertIn('fprintf(f, "shallow_queue = %d\\n", c.shallow_queue);', MAIN_C)
-        self.assertIn("below30=%d shallow_queue=%d\\n", MAIN_C)
+        self.assertIn(" below30=%d shallow_queue=%d ", MAIN_C)
         d = extract_function(MAIN_C, "static void cfg_defaults(")
         self.assertIn("c->below30        = 0;", d)
         self.assertIn("c->shallow_queue  = 0;", d)
-        self.assertEqual(MAIN_C.count("0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0 };"), 2, "g_cfg and g_menu_edit initialisers")
+        # g_cfg and g_menu_edit are initialised by position: both keys must be 0 there (later fields may follow)
         st = MAIN_C[MAIN_C.index("typedef struct {\n    int framegen;"):MAIN_C.index("} fg_config_t;")]
-        self.assertTrue(st.rstrip().endswith("int shallow_queue;   // 0 = off (default: the game is handed back with 3-4 flips pending, as before), 1 = on"))
+        fields = [n.strip() for ln in st.splitlines()[1:] for m in [re.match(r"\s*(?:int|uint32_t) ([^;]*);", ln)] if m for n in m[1].split(",")]
+        for var in ("static volatile fg_config_t g_cfg = {", "static fg_config_t g_menu_edit    = {"):
+            line = MAIN_C[MAIN_C.index(var) + len(var):]
+            vals = [v.strip() for v in re.sub(r"/\*.*?\*/", "", line[:line.index("};")]).split(",")]
+            init = dict(zip(fields, vals + ["0"] * len(fields)))   # what the list leaves out is 0
+            self.assertEqual((init["below30"], init["shallow_queue"], init["gv_conv"], init["framegen"]), ("0", "0", "-1", "1"), var)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ of the target. The old code adopted that as g_pace_off = +1 for good: the
 game was released with real N-1 on screen instead of N-2, 20 ms of game work then waited 30 ms: 24 fps at GPU 31-32 ms.
 pace_resync.h (pace_resync_adopt) skips that gap; a counter drift (the same excess again and again) is still adopted.
 """
+import os
 import pathlib
 import re
 import subprocess
@@ -44,6 +45,7 @@ static int64_t g_dbl_frames_unused;
 static volatile uint64_t g_mids_shown, g_reals_shown;
 static int g_mon_on = 1, g_opt_early = 0, g_pacefix = 0, g_ngame = 2, g_handle = 5, g_last_real_buf = -1, g_mbase = 100;
 static int g_rec_shift_applied = 0;
+static volatile int g_out_hz = 60;   /* the 60 Hz output: the only one these field cases ran at */
 static const char *g_rec_shift_reason = 0;
 static uint32_t g_flips = 0, g_pace_timeouts = 0, g_pace_resync = 0, g_pace_fix = 0;
 static uint64_t g_rel_t = 0;
@@ -155,7 +157,8 @@ def build(old: bool) -> pathlib.Path:
     c.write_text(src, encoding="utf-8")
     exe = td / "t"
     subprocess.run([cc, "-O0", "-Wall", "-Wno-unused-variable", "-Wno-unused-function", "-Wno-unused-parameter",
-                    "-I" + str(ROOT / "classic" / "source"), str(c), "-o", str(exe), "-lm"], check=True)
+                    "-I" + str(ROOT / "classic" / "source"), str(c), "-o", str(exe),
+                    *([] if os.name == "nt" else ["-lm"])], check=True)   # Windows has no separate libm
     return exe
 
 

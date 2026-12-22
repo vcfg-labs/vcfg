@@ -19,6 +19,7 @@
 """
 import importlib.util
 import pathlib
+import re
 
 HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("test_camtrust", HERE / "test_camtrust.py")
@@ -294,6 +295,19 @@ int main(void)
 """
 
 
+def walk_defs(gv: str) -> str:
+    """the walk bounds of the searches: every #define GVS_* that is a plain number"""
+    return "".join(m.group(0) for m in re.finditer(r"^#define GVS_\w+ +\d+u\b.*\n", gv, re.M))
+
+
+def new_z_block(gv: str) -> str:
+    """gv.c: `if (!same) {...}` of the scan that takes another depth target (and ends the slow search of the old one)"""
+    blocks = [T.cut_fn(gv[m.start():], "if (!same) {") for m in re.finditer(r"\bif \(!same\) \{", gv)]
+    blocks = [b for b in blocks if "z_write_begin()" in b and "g_zero_slow" in b]
+    assert len(blocks) == 1, len(blocks)
+    return blocks[0]
+
+
 def part_a() -> None:
     out = T.run_c("camlive_a", INC + '#include "pm4scan.h"\n#include "pm4scan.c"\n#include "camcb.c"\n' + A_MAIN)
     print([x for x in out.splitlines() if x.startswith("A ")][0])
@@ -324,7 +338,9 @@ def part_c() -> None:
     i = cf.index("if (g_cammv && !g_zfg) {")
     assert "g_zfg = 1;" in cf[i:i + 300] and "g_zfg_cam = 1;" in cf[i:i + 300]
     assert "if (!gv_zfg_mbs()) zf[1] = 0u;" in cl, "depth_mbs must exit when gv_zfg_mbs is 0"
-    assert "gv_cam_mv_capture(seq, camh) && zread" in cl
+    # the camera's vectors need the game depth of this frame, at the canvas size (z1080, a stricter zread)
+    assert "gv_cam_mv_capture(seq, camh) && z1080" in cl
+    assert re.search(r"\bint z1080 = 0;", cl) and re.search(r"\bzread = 1;\s*z1080 = \(", cl), "z1080 without zread"
     print("C cam_mv without depth_fg: depth_mbs off, CF.dead drops depth, cam_need avoids 120 s ZFG_REFRESH_US stall")
 
 
@@ -816,7 +832,7 @@ static void gvcam_free_mem(const char *w) { (void)w; }
 
 def part_j() -> None:
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
-    defs = gv[gv.index("#define GVS_SEARCH_WALK_US"):gv.index("static volatile int g_search_locked")]
+    defs = walk_defs(gv)
     blk = T.cut_fn(gv, "if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only")
     code = INC + '#include "pm4scan.h"\n' + defs + f"""
 #define ASSERT(c) do {{ if (!(c)) {{ printf("ASSERT FAILED %d: %s\\n", __LINE__, #c); exit(1); }} }} while (0)
@@ -834,7 +850,8 @@ static uint32_t pick_budget(uint32_t fdt, int cam_only, int slow)
 }}
 int main(void)
 {{
-    ASSERT(pick_budget(16667u, 0, 0) == 25000u);   /* 60 fps fast frame keeps full 25 ms SEARCH walk */
+    ASSERT(pick_budget(0u, 0, 0) == 25000u);       /* the frame time not known yet: the full 25 ms SEARCH walk */
+    ASSERT(pick_budget(16667u, 0, 0) == 5000u);    /* 60 fps gameplay: 5 ms (5043112; was 25 ms, a 1.5 frame stall) */
     ASSERT(pick_budget(33333u, 0, 0) <= 8000u);    /* 30 fps frame caps SEARCH walk <= 8 ms (no 60-88 ms stutter!) */
     ASSERT(pick_budget(33333u, 1, 0) <= 5000u);    /* 30 fps cam-only walk <= 5 ms (no 47 ms CUSA05571 spike!) */
     ASSERT(pick_budget(33333u, 0, 1) <= 5000u);    /* after ZERO_CAND_3SCANS (g_search_slow=1), walk <= 5 ms */
@@ -1114,8 +1131,7 @@ def part_m() -> None:
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
     snip = gv[gv.index("    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;"):
               gv.index("    if (g_gvwide) mvw_scan_log(f);")]
-    z_snip = gv[gv.index("        if (!same) {\n            uint32_t zg = z_write_begin();"):
-                gv.index("        __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);")]
+    z_snip = new_z_block(gv)
     i0 = gv.index("\nstatic void gvs_tick(uint64_t now)\n") + 1
     tick_head = gv[i0:gv.index("    const char *why = NULL;", i0)] + "}\n"
     code = INC + '#include "pm4scan.h"\n' + f"""
@@ -1139,8 +1155,9 @@ static uint64_t g_zero_slow_z = 0;
 static volatile uint32_t g_verdict_req = 0, g_lock = 0, g_gvc_game_n = 0;
 static uint64_t g_scan_t_last = 0;
 static char g_title[16] = "CUSA00207", g_appver[8] = "01.09";
-static struct {{ int ok, c_ok, c_pend; uint64_t addr; }} V;
-static struct {{ volatile int ok; uint32_t gen, found, mem_frames; uint64_t addr, mem_addr; int zrev, seeded, mem_good; pm4_desc_t d; uint32_t w, h; }} Z;
+static struct {{ int ok, c_ok, c_pend, id; uint64_t addr; }} V;
+static struct {{ volatile int ok; uint32_t gen, found, mem_frames; uint64_t addr, mem_addr; int zrev, seeded, mem_good, id; pm4_desc_t d; uint32_t w, h, id_miss, drs_w, drs_h, drs_n; }} Z;
+static uint64_t g_zsw_addr; static uint32_t g_zsw_n, g_zsw_gen; static uint32_t g_walk_stuck_boost, g_walk_stuck_ev;
 static struct {{ int ok; uint64_t addr; }} ZP;
 static struct {{ struct {{ int ok; uint64_t addr; }} v, z; }} GC;
 static struct {{ uint32_t scans; uint64_t t_scan; }} P;
@@ -1209,10 +1226,14 @@ int main(void)
 def part_n() -> None:
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
     mc = (SRC / "main.c").read_text(encoding="utf-8")
-    vout = mc[mc.index("int32_t sceVideoOutSubmitFlip_hook("):]
-    vout = vout[:vout.index("\n}\n") + 3]
-    assert vout.count("gv_note_flip_dt(t_hook_in);") == 3, "sceVideoOutSubmitFlip_hook must record flip dt on all 3 flip exits"
-    defs = gv[gv.index("#define GVS_SEARCH_WALK_US"):gv.index("static volatile int g_search_locked")]
+    vout = T.cut_fn(mc, "int32_t sceVideoOutSubmitFlip_hook(")
+    # every flip of the hook records its dt before any of its exits, through gv_frame_flip (5043112; it was one
+    # gv_note_flip_dt on each of the 3 exits); only the pass-through of a flip nested in a gnm hook returns earlier
+    flip = re.search(r"^    gv_frame_flip\(", vout, re.M)
+    assert flip and len(re.findall(r"\breturn\b", vout[:flip.start()])) == 1 and "vcfg_in_submit_get()" in vout[:flip.start()], \
+        "sceVideoOutSubmitFlip_hook must record the flip dt on every exit"
+    assert "gv_note_flip_dt(" in T.cut_fn(gv, "void gv_frame_flip(")
+    defs = walk_defs(gv)
     note_fn = T.cut_fn(gv, "void gv_note_flip_dt(")
     blk = T.cut_fn(gv, "if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only")
     code = INC + '#include "pm4scan.h"\n' + defs + f"""
@@ -1495,13 +1516,12 @@ static uint8_t fake_gcm[2 * 1024 * 1024];
 
 def part_r() -> None:
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
-    defs = gv[gv.index("#define GVS_SEARCH_WALK_US"):gv.index("static volatile int g_search_locked")]
+    defs = walk_defs(gv)
     note_fn = T.cut_fn(gv, "void gv_note_flip_dt(")
     blk = T.cut_fn(gv, "if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only")
     snip = gv[gv.index("    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;"):
               gv.index("    if (g_gvwide) mvw_scan_log(f);")]
-    z_snip = gv[gv.index("        if (!same) {\n            uint32_t zg = z_write_begin();"):
-                gv.index("        __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);")]
+    z_snip = new_z_block(gv)
     i0 = gv.index("\nstatic void gvs_tick(uint64_t now)\n") + 1
     i1 = gv.index("    const char *why = NULL;", i0)
     tick_head = gv[i0:i1] + "}\n"
@@ -1526,8 +1546,9 @@ static int g_sum_said = 0, g_zero_slow = 0, g_stale = 0;
 static uint64_t g_zero_slow_z = 0, g_scan_t_last = 0;
 static volatile uint32_t g_verdict_req = 0, g_lock = 0;
 static char g_title[16] = "CUSA00207", g_appver[8] = "01.09";
-static struct {{ int ok, c_ok, c_pend; uint64_t addr; }} V;
-static struct {{ volatile int ok; uint32_t gen, found, mem_frames; uint64_t addr, mem_addr; int zrev, seeded, mem_good; pm4_desc_t d; uint32_t w, h; }} Z;
+static struct {{ int ok, c_ok, c_pend, id; uint64_t addr; }} V;
+static struct {{ volatile int ok; uint32_t gen, found, mem_frames; uint64_t addr, mem_addr; int zrev, seeded, mem_good, id; pm4_desc_t d; uint32_t w, h, id_miss, drs_w, drs_h, drs_n; }} Z;
+static uint64_t g_zsw_addr; static uint32_t g_zsw_n, g_zsw_gen; static uint32_t g_walk_stuck_boost, g_walk_stuck_ev;
 static struct {{ int ok; uint64_t addr; }} ZP;
 static struct {{ struct {{ int ok; uint64_t addr; }} v, z; }} GC;
 static struct {{ uint32_t scans; uint64_t t_scan; }} P;

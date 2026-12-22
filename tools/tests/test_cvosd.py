@@ -259,7 +259,7 @@ static void canvas_scene_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h
 static int g_cv_c236 = 0;
 static uint32_t cv_last_seq = 0;
 static volatile uint32_t cv_last_used_c236 = 0;
-static volatile int g_out_hz = 60, cv_c236_user_off = 0, g_cv_gv_state = 0;
+static volatile int g_out_hz = 60, cv_c236_user_off = 0, g_cv_gv_state = 0, g_slotplan = 0;
 static volatile int g_cv_gv_on = 1, g_cv_hud_on = 1;
 static volatile uint32_t cv_mvg_mvmode = 0, cv_mvg_shadow = 0, cv_mvg_vtgt = 0;
 static int gv_canvas_vec_state(void) { return g_cv_gv_state; }
@@ -860,7 +860,8 @@ def check_static_invariants() -> None:
         ).stdout.split()
         # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
         # the option sets it, so their output is b903226's by default
-        assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
+        # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
+        assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
                           "classic/shaders/me1.ll", "classic/shaders/me1c.ll"}, \
             f"unexpected shader diff vs b903226: {d}"
         check_warp_baseline()

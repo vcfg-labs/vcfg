@@ -260,7 +260,7 @@ class Files(unittest.TestCase):
             d = Path(d)
             tp = d / "real_traces.json"
             ob = d / "open.json"
-            tp.write_text(json.dumps([trace("CUSA00009_0x120000000", n_alloc=4)], indent=2) + "\n")
+            tp.write_text(json.dumps([trace("CUSA00009_0x120000000", n_alloc=4)], indent=2) + "\n", newline="\n")
             ob.write_text("[]\n")
             snap = tp.read_bytes()
             cands = [trace("CUSA00005_0x120000000"), trace("CUSA00006_0x120000000", n_alloc=1)]

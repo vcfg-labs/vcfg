@@ -10,6 +10,8 @@
 // armed), once per session, only where the next start would honour it and classic can start.
 #pragma once
 #include <stdint.h>
+#include <string.h>
+#include <stdio.h>
 
 enum { GBM_NONE = 0, GBM_WRITE = 1, GBM_SKIP = 2 };
 #define GBM_WHY "CANVAS GPU BUSY"
@@ -54,6 +56,19 @@ static inline int gbm_pool_yields(int memo, int cls_title)
     return memo && !cls_title;
 }
 
+// pool_fallback: CANVAS LOWMEM in a launch without any pool says "no pool was there", not "the title does not fit". The
+// memo then carries " pool=0 ", and the first start that can have a pool (sysflex.ok says PASS) tries the canvas once more:
+// plugin_load turns the 0 into a 1 on the disk before that start, so a start that is refused, crashes or is closed early
+// leaves an ordinary memo and the next one is classic. The canvas set-up removes the file when it succeeds.
+#define GBM_POOL0 " pool=0 "
+static inline int gbm_memo_retry(const char *memo, int pool_now)
+{
+    const char *w = "CANVAS LOWMEM ";
+    if (!memo || !pool_now || !strstr(memo, GBM_POOL0)) return 0;
+    while (*w && *memo == *w) { w++; memo++; }
+    return *w == 0;
+}
+
 // GOVBUSY6: the busy memo writes netpool-<title>.nopool whenever the pool is on in this session (np_on = g_np.on),
 // as BETAFIX4's late60 writer does. A listed title boots classic because the .nopool stops its forced pool; an unlisted
 // one boots classic from the .auto alone (gbm_pool_yields; before 2026-12-22 it needed the .nopool too, console
@@ -68,4 +83,51 @@ static inline int gbm_nopool_expires(const char *content)
     if (!content) return 0;
     while (*w && *content == *w) { w++; content++; }
     return *w == 0;
+}
+
+// memo_retry: a memo written for a passing reason (the GPU was busy in one scene, no memory at one start) is no verdict
+// for good; only a new plugin version cleared it. The memo carries " left=N next=N ": classic for `left` starts, then one
+// start tries the canvas again. The doubled pause is on the disk before that start, so a start that fails, crashes or is
+// closed early leaves classic for the next 8, 16 .. 64 starts. Format / resolution / hardware refusals are not waited out.
+#define GBM_WAIT_MAX 64u
+static inline unsigned gbm_wait_first(const char *memo)
+{
+    static const char *const k[2] = { GBM_WHY, "CANVAS LOWMEM" };
+    for (int i = 0; memo && i < 2; i++) {
+        size_t n = strlen(k[i]);
+        if (!strncmp(memo, k[i], n) && (memo[n] == ' ' || !memo[n])) return i ? 8u : 4u;
+    }
+    return 0u;
+}
+static inline unsigned gbm_num(const char *m, const char *key, unsigned none)
+{
+    const char *p = strstr(m, key);
+    unsigned v = 0u;
+    if (!p || p[strlen(key)] < '0' || p[strlen(key)] > '9') return none;
+    for (p += strlen(key); *p >= '0' && *p <= '9' && v < 1000u; p++) v = v * 10u + (unsigned)(*p - '0');
+    return v;
+}
+enum { GBW_NONE = 0, GBW_CLASSIC = 1, GBW_TRY = 2 };
+static inline int gbm_wait_step(const char *memo, unsigned *left, unsigned *next)
+{
+    unsigned first = gbm_wait_first(memo);
+    if (!first) return GBW_NONE;
+    *next = gbm_num(memo, " next=", first);
+    if (*next < first) *next = first;
+    if (*next > GBM_WAIT_MAX) *next = GBM_WAIT_MAX;
+    *left = gbm_num(memo, " left=", *next);
+    if (*left > *next) *left = *next;
+    if (*left) { --*left; return GBW_CLASSIC; }
+    *next = *next * 2u > GBM_WAIT_MAX ? GBM_WAIT_MAX : *next * 2u;
+    *left = *next;
+    return GBW_TRY;
+}
+// the memo line with other counters (before " fmt=", where a memo of an older build gets them)
+static inline int gbm_wait_line(char *out, size_t cap, const char *memo, unsigned left, unsigned next)
+{
+    const char *tail = strstr(memo, " fmt="), *head = strstr(memo, " left=");
+    if (!tail) return 0;
+    if (!head || head > tail) head = tail;
+    int n = snprintf(out, cap, "%.*s left=%u next=%u%s", (int)(head - memo), memo, left, next, tail);
+    return n > 0 && (size_t)n < cap;
 }

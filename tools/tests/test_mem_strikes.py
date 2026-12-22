@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 MAIN_C = (SRC / "main.c").read_text(encoding="utf-8")
@@ -86,7 +88,7 @@ def main():
         c = pathlib.Path(tmp) / "s.c"
         c.write_text(HARNESS, encoding="utf-8")
         exe = pathlib.Path(tmp) / "s"
-        subprocess.run(["cc", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)], check=True)
+        subprocess.run(host_cc.cmd("-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)), check=True)
         out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines()
 
     # item indexes: 0 sysflex_probe(stage 1), 3 gf_ladder(5), 4 res_plan(2), 5 borrow(7), 7 load_pause(7)
