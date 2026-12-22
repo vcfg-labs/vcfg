@@ -143,6 +143,7 @@ static volatile uint64_t g_vblank_t_us, g_vblank_cnt, g_pll_phi_us, g_pll_vb_cnt
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u, g_pll_t_interp_q16 = 32768u, g_pll_t2_q16 = 43690u;
 static volatile uint32_t g_pair_slots = 2u, g_pll_t_permille = 500u, g_pll_lock;
 static volatile uint32_t g_last_pace_us, g_unpaced_frame_us = 33366u, g_osd_frame_ms_x10;
+static volatile uint32_t cv_gov_own60;   /* REACH: the native-60 class, set by the hooks */
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
 static volatile uint32_t cv_gov_own60;   /* HFR60T (canvas_live.h): the hooks tell the governor the 60 -> 120 regime */
 static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
@@ -348,6 +349,7 @@ static uint32_t mid_phase(uint32_t slot, int buf)
     printf("ERR no writer for buffer %d\n", buf);
     exit(3);
 }
+static int canvas_release_blocked(void) { return last_canvas >= 0 && gpu_done_frame < last_canvas; }
 static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
                                    uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
                                    uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
@@ -437,7 +439,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     void **dcb = NULL, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = NULL, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
     uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
     uint32_t slot = g_flips & 3u, n = 0, flip_idx = index, show_idx = index, mid2_flip_idx = 0, mid3_flip_idx = 0, ncount = 1;
-    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fss = -1;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fss = -1; uint32_t fifo_wait_us = 0u;
     uint32_t hold_mid_us = 0; uint64_t shq_wait = 0, ft_own_us = 0;
     (void)ncount; (void)ft_own_us; (void)n;
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
@@ -469,7 +471,7 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     const int64_t arg = 0;
     uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
     uint32_t *mine = dummy_dcb;
-    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0; uint32_t fifo_wait_us = 0u;
     uint32_t hold_mid_us = 0;
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
     @VO_CANVAS@
@@ -525,7 +527,8 @@ int main(int argc, char **argv)
     static int64_t content[1 << 16], handed[1 << 16];
     static uint32_t plan_log[1 << 16][3];
     int64_t grid = 0, last_hook = 0;
-    uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u;
+    uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u, reg_changes = 0u;
+    int reg_seen = 0;
     T = 1000000;
     for (int k = 0; k < frames; k++) {
         if (lim) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
@@ -547,6 +550,7 @@ int main(int argc, char **argv)
         if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
+        reg_changes += k && reg_seen != g_hfr_60_regime; reg_seen = g_hfr_60_regime;
         plan_log[k][0] = g_eff_mult; plan_log[k][1] = g_pair_slots; plan_log[k][2] = (uint32_t)hw_rate;
     }
     advance_to(T + 200000000);
@@ -555,8 +559,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes);
     return 0;
 }
 """
@@ -586,7 +590,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     canvas_pair = "static void pll_canvas_pair(" in m
     if canvas_pair:
         fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_pair("))
-        fns.append(func(m, "static void pll_canvas_pair("))
+        fns.append(func(m, "static void pll_canvas_pair("))      # with it: hfr_fifo_wait
         planner = "static uint32_t slotplan_pair(" in m
     if canvas_pair and planner:
         fns.insert(fns.index(func(m, "static uint32_t fg_eff_mult_now(void)\n{")),
