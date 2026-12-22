@@ -1,0 +1,432 @@
+// RENDER MODE (feat120 MODES): the menu row "Render scale", config key render_mode: 0 off (default), 1 Quality 1600x900,
+// 2 Balanced 1440x810, 3 Performance 1280x720. render_scale.h finds the places that hold the game's 1920x1080; here is
+// which one of them is changed, and what a start has taught about it. Unreal Engine 4 needs none of it: its
+// r.ScreenPercentage is held live at 83 / 75 / 67 (rs_io_tick).
+//
+// One place (candidate) is changed per start, the best ranked one that has not failed, at the size the player asked for.
+// Before the change the record gets a mark ("open"). After RM_FLIPS frames the io thread decides:
+//   good       the game's own scan-out has the size asked for and no main target is larger -> "pick", used from then on
+//   no effect  anything else: the mark goes, the next start tries the next candidate
+// Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict
+// showed no frame or had stopped showing them. The candidate is then not used again at that size (a proven one: after the
+// second time in a row) and this start goes on with the next one. A game the player closed early costs nothing.
+// RM_MAX_DEAD dead starts or RM_MAX_TRIES candidates end the search: "not possible in this game", nothing is changed any
+// more.
+//
+// LOG_DIR/rmode-<TITLE>.txt, one line per executable of the title (the hash of its candidate list), the newest first:
+//   title <id> list <hash> app 01.06 none 0 pick 3 ok 8 open -1 mode 3 seen 0 again 0 crash 0 tried 0:1,2:8 end
+// tried = candidate:why, bit 0 = no effect, bit 1..3 = died at mode 1..3. ok = the modes the pick is proven at, the same
+// bits; bit 0 = its main target was seen too, so nothing takes the verdict back any more. A game update is another list, so it starts over; the old line stays for a way back. A line without its "end" or
+// with a value that is no number is damaged and dropped. A line written by hand needs the number of the candidate only
+// ("pick 3", numbers in rscale-<TITLE>.txt) and wins once. Deleting the file starts over.
+//
+// Sizes: a scan-out has to be 16:9 to the pixel for VideoOut, which 1440x810 is (1440x808 and 1440x816 are not). Its rows
+// need no grid: tiled surfaces are padded below (810 -> 832 lines, as 900 -> 960 and 1080 -> 1088), the tiled pitch goes to
+// the grid of 128 (1440 -> 1536, 1600 -> 1664) in the RegisterBuffers hook.
+#pragma once
+/* rmode core (pure: tools/tests/test_render_mode.py compiles this block on the PC) */
+#define RM_LINES 4
+#define RM_TRIED 16
+#define RM_MAX_DEAD 3
+#define RM_MAX_TRIES 6
+#define RM_FLIPS 900u
+#define RM_SURE 5              // seconds in a row the verdict has to be the same
+#define RM_TEXT 1200
+static const uint16_t k_rm_w[4] = { 0, 1600, 1440, 1280 }, k_rm_h[4] = { 0, 900, 810, 720 };
+typedef struct {
+    uint32_t list;                                // the executable's candidate list, 0 = a line written by hand
+    char app[8];                                  // the game's version, for the menu before a scan
+    int none;                                     // 1 = the search is over without a result
+    int pick, ok;                                 // proven candidate (-1 none), modes it is proven at
+    int open, mode, seen, again;                  // start in progress: candidate (-1 none), mode, 0 no frame yet / 1 frames /
+                                                  // 2 they have stopped; starts in a row that ended without a verdict
+    long long crash;                              // signature of the crash report when the mark was set
+    int ntried;
+    struct { uint16_t k, why; } tried[RM_TRIED];
+} RmRec;
+
+static uint32_t rm_hash(const RsList *l, uintptr_t base)
+{
+    uint32_t h = fnv1a_bytes(2166136261u, &l->n, sizeof(l->n));
+    for (uint32_t i = 0; i < l->n; i++) {
+        uint32_t v[4] = { (uint32_t)(l->c[i].w - base), (uint32_t)(l->c[i].h - l->c[i].w), l->c[i].kind, l->c[i].h_val };
+        h = fnv1a_bytes(h, v, sizeof(v));
+    }
+    return h ? h : 1u;
+}
+// The next word of the line in out, "" at its end.
+static const char *rm_word(const char **s, char *out, size_t cap)
+{
+    const char *p = *s;
+    size_t n = 0;
+    while (*p == ' ') p++;
+    for (; *p && *p != ' ' && *p != '\n' && *p != '\r'; p++) if (n + 1u < cap) out[n++] = *p;
+    out[n] = 0;
+    *s = p;
+    return out;
+}
+static int rm_int(const char *s, int lo, int hi, int *v)   // 0 = no number, or outside lo..hi
+{
+    int neg = *s == '-', x = 0;
+    s += neg;
+    if (!*s) return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || x > 99999) return 0;
+        x = x * 10 + (*s - '0');
+    }
+    *v = neg ? -x : x;
+    return *v >= lo && *v <= hi;
+}
+static int rm_tried_read(const char *s, RmRec *r)
+{
+    if (!strcmp(s, "-")) return 1;
+    while (*s) {
+        uint32_t k, why;
+        if (r->ntried >= RM_TRIED || !(s = rs_num(s, &k)) || *s != ':' || !(s = rs_num(s + 1, &why)) || k >= RS_MAX || why > 15u) return 0;
+        r->tried[r->ntried].k = (uint16_t)k;
+        r->tried[r->ntried++].why = (uint16_t)why;
+        if (*s == ',') s++;
+        else if (*s) return 0;
+    }
+    return 1;
+}
+// One line at *s into r, *s behind it. 0 = not usable: damaged, another title's, or empty.
+static int rm_read_line(const char **s, const char *title, RmRec *r)
+{
+    char k[12], v[160];
+    int good = 1, named = 0, end = 0;
+    memset(r, 0, sizeof(*r));
+    r->pick = r->open = -1;
+    while (good && !end && rm_word(s, k, sizeof(k))[0]) {
+        if (!strcmp(k, "end")) { end = 1; continue; }
+        rm_word(s, v, sizeof(v));
+        if (!strcmp(k, "title")) { named = 1; good = !strcmp(v, title); }
+        else if (!strcmp(k, "list")) {
+            for (const char *p = v; *p && good; p++) {
+                int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : -1;
+                good = d >= 0;
+                r->list = r->list << 4 | (uint32_t)(d & 15);
+            }
+        } else if (!strcmp(k, "app")) snprintf(r->app, sizeof(r->app), "%.7s", strcmp(v, "-") ? v : "");
+        else if (!strcmp(k, "none")) good = rm_int(v, 0, 1, &r->none);
+        else if (!strcmp(k, "pick")) good = rm_int(v, -1, RS_MAX - 1, &r->pick);
+        else if (!strcmp(k, "ok")) good = rm_int(v, 0, 15, &r->ok);
+        else if (!strcmp(k, "open")) good = rm_int(v, -1, RS_MAX - 1, &r->open);
+        else if (!strcmp(k, "mode")) good = rm_int(v, 0, 3, &r->mode);
+        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 2, &r->seen);
+        else if (!strcmp(k, "again")) good = rm_int(v, 0, 99, &r->again);
+        else if (!strcmp(k, "crash")) {
+            for (const char *p = v; *p && good; p++) { good = *p >= '0' && *p <= '9'; r->crash = r->crash * 10 + (*p - '0'); }
+        } else if (!strcmp(k, "tried")) good = rm_tried_read(v, r);
+        else good = 0;
+    }
+    while (**s && **s != '\n') (*s)++;
+    if (**s) (*s)++;
+    return good && (named ? end && r->list : r->pick >= 0);
+}
+static int rm_read(const char *s, const char *title, RmRec *rec)   // the usable lines, at most RM_LINES
+{
+    int n = 0;
+    while (*s && n < RM_LINES) n += rm_read_line(&s, title, &rec[n]);
+    return n;
+}
+static int rm_write(char *out, size_t cap, const char *title, const RmRec *rec, int n)
+{
+    size_t at = 0;
+    for (int i = 0; i < n && at < cap; i++) {
+        const RmRec *r = &rec[i];
+        at += (size_t)snprintf(out + at, cap - at, "title %s list %08x app %s none %d pick %d ok %d open %d mode %d seen %d again %d crash %lld tried ",
+                               title, r->list, r->app[0] ? r->app : "-", r->none, r->pick, r->ok, r->open, r->mode, r->seen, r->again, r->crash);
+        for (int j = 0; j < r->ntried && at < cap; j++)
+            at += (size_t)snprintf(out + at, cap - at, "%s%u:%u", j ? "," : "", r->tried[j].k, r->tried[j].why);
+        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s end\n", r->ntried ? "" : "-");
+    }
+    return at < cap ? (int)at : 0;
+}
+// The record of this executable, moved to the front: a line written by hand, else its own, else a new one.
+static RmRec *rm_take(RmRec *rec, int *n, uint32_t list)
+{
+    int own = -1, hand = -1;
+    for (int i = *n - 1; i >= 0; i--) {
+        if (rec[i].list == list) own = i;
+        if (!rec[i].list) hand = i;
+    }
+    int at = hand >= 0 ? hand : own;
+    RmRec r;
+    if (at >= 0) r = rec[at];
+    else {
+        memset(&r, 0, sizeof(r));
+        r.pick = r.open = -1;
+        if (*n < RM_LINES) (*n)++;
+        at = *n - 1;
+    }
+    r.list = list;
+    memmove(&rec[1], &rec[0], (size_t)at * sizeof(r));
+    rec[0] = r;
+    for (int i = 1; i < *n; i++)   // the line the hand-written one replaces
+        if (rec[i].list == list || !rec[i].list) { memmove(&rec[i], &rec[i + 1], (size_t)(*n - i - 1) * sizeof(r)); (*n)--; i--; }
+    return &rec[0];
+}
+static int rm_why(const RmRec *r, int k)
+{
+    for (int i = 0; i < r->ntried; i++) if (r->tried[i].k == k) return r->tried[i].why;
+    return 0;
+}
+static void rm_mark(RmRec *r, int k, int bit)
+{
+    int i = 0;
+    while (i < r->ntried && r->tried[i].k != k) i++;
+    if (i == RM_TRIED) return;
+    if (i == r->ntried) { r->tried[i].k = (uint16_t)k; r->tried[i].why = 0; r->ntried++; }
+    r->tried[i].why |= (uint16_t)(1 << bit);
+}
+// A candidate that died at 1280x720 is out for every size; one that died at a larger size only for that size.
+static int rm_out(int why, int mode) { return (why & (1 | 1 << 3 | 1 << mode)) != 0; }
+static int rm_proven(const RmRec *r, int k, int mode) { return k >= 0 && k == r->pick && (r->ok >> mode & 1); }
+// Ranking. In every game measured the pair in writable data was the right one when there was one; then the 8-byte immediate
+// and the two immediates of a call's arguments (registers, close together); immediates stored into memory fill tables.
+static int rm_rank(const RsCand *c)
+{
+    if (c->h_val != 1080u) return 5;                                       // 1088: a film's height
+    if (c->kind == RS_DATA || c->kind == RS_QUAD) return c->prot & 2 ? 0 : 4;
+    if (c->kind == RS_MOVABS) return 1;
+    const uint8_t w = ((const uint8_t *)c->w)[-1], h = ((const uint8_t *)c->h)[-1];   // the byte in front of an immediate
+    return (w & 0xF8u) == 0xB8u && (h & 0xF8u) == 0xB8u && llabs((intptr_t)c->h - (intptr_t)c->w) <= 14 ? 2 : 3;
+}
+// The candidate for a start at this mode, -1 = none.
+static int rm_next(const RsList *l, const RmRec *r, int mode)
+{
+    if (r->pick >= 0) return (uint32_t)r->pick < l->n && !rm_out(rm_why(r, r->pick), mode) ? r->pick : -1;
+    int out = 0, dead = 0, best = -1, rank = 99;
+    for (int i = 0; i < r->ntried; i++) {
+        if (!rm_out(r->tried[i].why, mode)) continue;
+        out++;
+        dead += (r->tried[i].why & 1) == 0;
+    }
+    if (out >= RM_MAX_TRIES || dead >= RM_MAX_DEAD) return -1;
+    for (uint32_t k = 0; k < l->n; k++) {
+        int q = rm_rank(&l->c[k]);
+        if (q < rank && !rm_out(rm_why(r, (int)k), mode)) { rank = q; best = (int)k; }
+    }
+    return best;
+}
+static void rm_begin(RmRec *r, int k, int mode, long long crash)   // the mark, before anything is changed
+{
+    if (r->mode != mode) r->again = 0;
+    r->open = k; r->mode = mode; r->seen = 0; r->crash = crash;
+}
+// The mark of the start before this one. crash = there is a crash report the mark does not know.
+enum { RM_CLOSED = 1, RM_AGAIN, RM_REFUSED };   // nothing wrong with it; once more; not used again at this size
+static int rm_settle(RmRec *r, int crash, int *died)
+{
+    int k = r->open, proven = rm_proven(r, k, r->mode);
+    *died = k >= 0 && (crash || r->seen != 1);
+    if (k < 0) return 0;
+    r->open = -1;
+    if (!*died && proven) { r->again = 0; return RM_CLOSED; }
+    // not proven: three starts in a row that show frames and end before the verdict are no accident either
+    if (++r->again < (proven ? 2 : *died ? 1 : 3)) return RM_AGAIN;
+    r->again = 0;
+    rm_mark(r, k, r->mode);
+    return RM_REFUSED;
+}
+// so = the game's own scan-out; t = its main target in a frame of that many draws (0 = no scan of a frame yet)
+static int rm_effect(int mode, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint32_t t_h, uint32_t draws)
+{
+    if (so_w != k_rm_w[mode] || so_h != k_rm_h[mode]) return 0;
+    return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);
+}
+static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen = its main target was measured
+{
+    if (!good) {
+        r->open = -1; r->again = 0;
+        if (r->pick == k) { r->pick = -1; r->ok = 0; }
+        rm_mark(r, k, 0);
+        return;
+    }
+    if (r->pick != k) { r->pick = k; r->ok = 0; }
+    if (!(r->ok >> mode & 1)) r->again = 0;
+    r->ok |= 1 << mode | (seen != 0);
+    r->open = k;   // the mark stays: a crash later in the game counts too
+    r->none = 0;
+    for (int i = 0; i < r->ntried; i++) if (r->tried[i].k == k) r->tried[i].why &= (uint16_t)~(1 | 1 << mode);
+}
+// What the menu says when a start at this mode has no candidate: OPT_RM_NOSIZE = another size is still possible.
+static int rm_over(const RsList *l, const RmRec *r)
+{
+    for (int m = 1; m <= 3; m++) if (rm_next(l, r, m) >= 0) return OPT_RM_NOSIZE;
+    return OPT_RM_NONE;
+}
+/* end rmode core */
+
+static struct {
+    RmRec rec[RM_LINES];
+    int n;
+    RmRec *r;        // the record of this executable (rec[0]), 0 = no scan at this start
+    int k, mode;     // changed at this start: candidate (-1 none) and mode; mode also when there was no candidate
+    int st;          // OPT_RM_*, decided at this start; 0 = nothing decided
+    int result;      // the verdict so far, -1 = none
+    int last, same;  // what the measurements say, and for how many seconds
+    BetaWatch watch;
+} g_rm = { .k = -1, .result = -1, .last = -1 };
+
+static int rm_save(void)   // 1 = on the disk
+{
+    static char p[64], tmp[72], t[RM_TEXT];
+    snprintf(p, sizeof(p), LOG_DIR "/rmode-%s.txt", g_title_id);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+    int n = rm_write(t, sizeof(t), g_title_id, g_rm.rec, g_rm.n);
+    int fd = n > 0 ? sceKernelOpen(tmp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666) : -1;
+    if (fd < 0) return 0;
+    long w = (long)sceKernelWrite(fd, t, (size_t)n);
+    sceKernelFsync(fd);   // a hang may need the power switch: the mark has to be there after it
+    sceKernelClose(fd);
+    return w == n && sceKernelRename(tmp, p) >= 0;
+}
+static long long rm_crash_sig(void)
+{
+    static char p[64];
+    static Ps4Stat st;
+    snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+    int rc = ps4_stat(p, &st);
+    return beta_crash_sig(rc == 0, rc == 0 ? (long long)st.st_mtim.tv_sec : 0, rc == 0 ? (long long)st.st_size : 0);
+}
+// The last start died of a changed constant: what the other self-healers would blame on frame generation is taken back
+// before they read it (the crash handler wrote nothing for them, RM_TRYING).
+static void rm_blame(void)
+{
+    static char p[64], t[512];
+    safe_marker(2);
+    snprintf(p, sizeof(p), LOG_DIR "/betaexp-%s.ini", g_title_id);
+    if (mem_read_text(p, t, sizeof(t))) {
+        beta_exp_parse(t, &g_bx);
+        g_bx.exp = 0;   // as a start without the beta defaults: not judged
+        beta_exp_write();
+    }
+    static Ps4Stat st;
+    snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+    if (ps4_stat(p, &st) != 0) return;
+    long long counted = 0;
+    snprintf(p, sizeof(p), LOG_DIR "/memstrike-%s.ini", g_title_id);
+    uint32_t struck = mem_read_text(p, t, sizeof(t)) ? mem_strike_parse(t, &counted) : 0u;
+    int n = mem_strike_format(t, sizeof(t), struck, (long long)st.st_mtim.tv_sec), fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return;
+    if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
+    sceKernelClose(fd);
+}
+// plugin_load, before the first self-healer reads its marks. No record: one refused open.
+static void rm_last_start(void)
+{
+    static char p[64], t[RM_TEXT];
+    snprintf(p, sizeof(p), LOG_DIR "/rmode-%s.txt", g_title_id);
+    if (!mem_read_text(p, t, sizeof(t))) return;
+    g_rm.n = rm_read(t, g_title_id, g_rm.rec);
+    long long sig = rm_crash_sig();
+    for (int i = 0; i < g_rm.n; i++) {
+        RmRec *r = &g_rm.rec[i];
+        int k = r->open, proven = rm_proven(r, k, r->mode), seen = r->seen, crash = sig && sig != r->crash, died;
+        int s = rm_settle(r, crash, &died);
+        if (!s) continue;
+        STAGE("RENDER MODE: the last start at %ux%u with candidate %d (%s): %s%s -> %s", k_rm_w[r->mode], k_rm_h[r->mode], k,
+              proven ? "proven" : "no verdict yet", seen == 0 ? "no frame shown" : seen == 1 ? "frames shown" : "frames had stopped",
+              crash ? ", crash report" : "", s == RM_CLOSED ? "kept" : s == RM_AGAIN ? "one more try" : "not used again at this size");
+        if (died && !proven) rm_blame();
+        rm_save();
+    }
+}
+// rs_boot, after the scan: the candidate of this start as the command "set <n> <w>x<h>", or nothing.
+static void rm_choose(uintptr_t base)
+{
+    int had = g_rm.n, m = g_cfg.render_mode;
+    RmRec *r = g_rm.r = rm_take(g_rm.rec, &g_rm.n, rm_hash(&g_rs, base));
+    g_rm.mode = m;
+    snprintf(r->app, sizeof(r->app), "%.7s", gv_appver());
+    int k = rm_next(&g_rs, r, m);
+    if (k < 0) {
+        g_rm.st = rm_over(&g_rs, r);
+        STAGE("RENDER MODE: %ux%u: no candidate left of %u (%d tried, pick %d) -> the game stays as it is", k_rm_w[m], k_rm_h[m],
+              g_rs.n, r->ntried, r->pick);
+        int none = g_rm.st == OPT_RM_NONE;
+        if (g_rm.n != had || r->none != none) { r->none = none; rm_save(); }
+        return;
+    }
+    int proven = rm_proven(r, k, m);
+    rm_begin(r, k, m, rm_crash_sig());
+    if (!rm_save()) {
+        r->open = -1;
+        STAGE("RENDER MODE: " LOG_DIR "/rmode-%s.txt cannot be written, so the game stays as it is", g_title_id);
+        return;
+    }
+    g_rm.k = k;
+    g_rm.st = proven ? OPT_RM_ON : OPT_RM_TRY;
+    g_rm_trying = !proven;
+    g_ups_auto = 1;
+    g_rs_cmd.mode = 3; g_rs_cmd.nset = 1; g_rs_cmd.set[0] = (uint16_t)k; g_rs_cmd.w = k_rm_w[m]; g_rs_cmd.h = k_rm_h[m];
+    STAGE("RENDER MODE: %ux%u with candidate %d of %u (%s)", k_rm_w[m], k_rm_h[m], k, g_rs.n, proven ? "proven" : "on trial");
+}
+static void rm_result(int good, int seen)
+{
+    RmRec *r = g_rm.r;
+    g_rm.result = good;
+    g_rm_trying = 0;
+    rm_verdict(r, g_rm.k, g_rm.mode, good, seen);
+    snprintf(r->app, sizeof(r->app), "%.7s", gv_appver());
+    g_rm.st = good ? OPT_RM_ON : rm_next(&g_rs, r, g_rm.mode) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
+    r->none = g_rm.st == OPT_RM_NONE;
+    rm_save();
+}
+// rs_boot: the bytes were not the ones the scan had seen, or their page did not open. The game is as it was.
+static void rm_not_written(void)
+{
+    rm_result(0, 0);
+    g_rm.k = -1;
+    g_ups_auto = 0;
+}
+// io thread, once a second
+static void rm_io(void)
+{
+    RmRec *r = g_rm.r;
+    if (g_rm.k < 0) return;
+    uint32_t flips = g_flips + g_vo_submit_flips;
+    if (flips < INJECT_AFTER_FLIPS) return;
+    if (r->open >= 0 && g_rm.result < 0) {
+        int was = r->seen, s = beta_watch_tick(&g_rm.watch, flips);
+        if (s == 1) r->seen = 2;
+        else if (!was || s == 0) r->seen = 1;
+        if (r->seen != was) rm_save();
+        if (r->seen == 2) return;
+    }
+    // the main target of a loading picture or a menu may come first: the verdict can change until a proven one saw the scene's
+    if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
+        uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h);
+        int good = rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws), now = good * 2 + (draws >= 128u);
+        g_rm.same = now == g_rm.last ? g_rm.same + 1 : 1;
+        g_rm.last = now;
+        if (g_rm.same == RM_SURE && (good != g_rm.result || now == 3)) {
+            rm_result(good, now == 3);
+            lg("RENDER MODE: candidate %d at %ux%u: the game's scan-out %ux%u, main target %ux%u (%u draws) -> %s\n", g_rm.k,
+               k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], g_ups.own_w, g_ups.own_h, w, h, draws, good ? "works" : "no effect");
+        }
+    } else if (flips >= RM_FLIPS && g_ups.own_w && g_rm.result < 0) g_rm.result = 1;   // proven before: only a crash report counts from here
+    // no memory for the 1080p buffers: the canvas refused the low scan-out and wrote classic-<TITLE>.auto. It serves this
+    // mode, not the game at 1080p
+    char line[16];
+    if (g_ups.state < 0 && !g_cfg.render_mode && classic_memo_read(line, sizeof(line)) && !strncmp(line, "CANVAS RES", 10)) {
+        char p[96];
+        classic_memo_path(p, sizeof(p));
+        sceKernelUnlink(p);
+        lg("RENDER MODE: switched off -> classic-%s.auto (written at %ux%u) deleted\n", g_title_id, g_ups.own_w, g_ups.own_h);
+    }
+}
+// The menu: what the row says. want = the mode in the menu, *boot = the mode this start was made with.
+static int rm_row(int want, int *boot)
+{
+    *boot = want || g_rm.k >= 0 ? g_rm.mode : 0;   // off, and nothing was changed: no new start needed
+    if (g_is_neo > 0) return OPT_RM_HIDDEN;   // the upscaler is for the base console
+    if (g_rs_file) return OPT_RM_FILE;
+    if (g_rs_ue.n) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
+    if (g_rm.st) return g_rm.st == OPT_RM_ON && g_ups.state < 0 ? OPT_RM_NOMEM : g_rm.st;
+    for (int i = 0; i < g_rm.n && !want; i++)
+        if (g_rm.rec[i].none && g_rm.rec[i].app[0] && !strcmp(g_rm.rec[i].app, gv_appver())) return OPT_RM_HIDDEN;
+    return OPT_RM_OPEN;
+}

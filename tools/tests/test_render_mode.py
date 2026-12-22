@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""RENDER MODE (feat120 MODES): the menu row "Render scale" (classic/source/render_mode.h, config key render_mode).
+
+render_scale.h and render_mode.h are compiled unchanged around a small console (files in memory, a game image with six
+places that hold 1920x1080, a clock) and a game that takes its size from one of them. A "start" is what plugin_load and
+the io thread do: settle the last start, choose and change one place, watch the game, end.
+A. off and no flag files: no scan, no write, no page opened, also after a mode was on; a PS4 Pro the same.
+B. the search: writable data first, then movabs, then close register moves; a place without effect, one that kills the
+   game (crash report, hang without a frame, frames that stop) costs one start each and is not used again; the mark is on
+   the disk before the image is changed; the self-healers do not blame frame generation for it. Nothing left: the image
+   stays untouched, the row says so and goes when the mode is off.
+C. the proven place: used at once, at every size; one crash is forgiven, two in a row are not, also late in the game; an
+   odd menu later does not take the verdict back.
+D. the player closes the game early: nothing is lost; three times in a row counts.
+E. the record: every cut and thousands of damaged copies are read without harm; another title's line is not used; a
+   changed executable starts over and the old one still finds its line; a line written by hand is used; a record that
+   cannot be written means an unchanged game.
+F. the flag files win over the menu.
+G. Unreal 4: nothing in the image is changed, the percentage follows the menu, off gives the game's own value back.
+H. sizes, the texts of the row, where it is in the menu.
+Then the same program with a broken copy of the header has to fail (the mark, the ranking, the limit, the blame).
+"""
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source"
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
+OUT = ROOT / "build" / "tests" / "render_mode"
+
+
+def read(name: str) -> str:
+    return (SRC / name).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def fn(s: str, head: str) -> str:
+    a = s.index(head)
+    return s[a:s.index("\n}\n", a) + 3]
+
+
+MAIN, UPS, RSCALE, RMODE = read("main.c"), read("upscale.h"), read("render_scale.h"), read("render_mode.h")
+RSCALE = RSCALE[:RSCALE.index("static const VoAttr *rs_scanout_note(")]   # only a tag start uses it
+heal = MAIN[MAIN.index("/* beta heal core */"):MAIN.index("/* end beta heal core */")]
+gate = MAIN[MAIN.index("/* mem gate core */"):MAIN.index("/* end mem gate core */")]
+ups = (UPS[UPS.index("typedef struct { int on; uint32_t c100; } UpsCfg;"):UPS.index("// Which scan-outs the stage takes")]
+       + fn(UPS, "static int ups_size_ok(") + "static int g_ups_auto = 0;\n" + fn(UPS, "static const char *ups_flag("))
+real = "".join(fn(MAIN, h) for h in ("static uint32_t fnv1a_bytes(", "static int flag_fd_text(", "static int mem_read_text("))
+marker = fn(MAIN, "static void safe_path(") + fn(MAIN, "static int safe_marker(") + fn(MAIN, "static int beta_exp_write(")
+
+PRE = r"""
+#include <stdarg.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define LOG_DIR "/data/bb_probe"
+#define INJECT_AFTER_FLIPS 120
+#define VM_PROT_ALL 7
+#define VCFG_IS_BETA 1
+#define UPS_OUT_W 1920u
+#define UPS_OUT_H 1080u
+/* files in memory; `log` = what the start did, in order: 'M' record written, 'I' a page of the image opened */
+typedef struct { char path[96]; char data[4096]; long n, mtime; int used; } F;
+static F g_fs[24];
+static struct { int f; long pos; } g_fd[8];
+static long g_mt = 100;
+static int g_writes, g_mprotect, g_modlists, g_readonly;
+static char g_order[64];
+static void order(char c) { size_t n = strlen(g_order); if (n + 1 < sizeof(g_order)) { g_order[n] = c; g_order[n + 1] = 0; } }
+static F *fs_find(const char *p) { for (int i = 0; i < 24; i++) if (g_fs[i].used && !strcmp(g_fs[i].path, p)) return &g_fs[i]; return 0; }
+static int sceKernelOpen(const char *p, int flags, int mode)
+{
+    F *f = fs_find(p);
+    if (flags && g_readonly) return -1;
+    if (!f && !flags) return -1;
+    for (int i = 0; !f; i++) if (!g_fs[i].used) { f = &g_fs[i]; memset(f, 0, sizeof(*f)); f->used = 1; snprintf(f->path, 96, "%s", p); }
+    if (flags) { f->n = 0; f->mtime = ++g_mt; g_writes++; if (strstr(p, "/rmode-")) order('M'); }
+    for (int i = 0; i < 8; i++) if (g_fd[i].f == 0) { g_fd[i].f = (int)(f - g_fs) + 1; g_fd[i].pos = 0; return i + 3; }
+    return -1;
+}
+static long sceKernelRead(int fd, void *b, size_t n)
+{
+    F *f = &g_fs[g_fd[fd - 3].f - 1]; long k = f->n - g_fd[fd - 3].pos;
+    if (k > (long)n) k = (long)n;
+    memcpy(b, f->data + g_fd[fd - 3].pos, (size_t)k); g_fd[fd - 3].pos += k;
+    return k;
+}
+static long sceKernelWrite(int fd, const void *b, size_t n)
+{
+    F *f = &g_fs[g_fd[fd - 3].f - 1];
+    if (f->n + (long)n >= (long)sizeof(f->data)) return -1;
+    memcpy(f->data + f->n, b, n); f->n += (long)n; f->data[f->n] = 0; f->mtime = ++g_mt;
+    return (long)n;
+}
+static int sceKernelClose(int fd) { g_fd[fd - 3].f = 0; return 0; }
+static int sceKernelFsync(int fd) { (void)fd; return 0; }
+static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
+static int sceKernelUnlink(const char *p) { F *f = fs_find(p); if (!f) return -1; f->used = 0; return 0; }
+static int sceKernelRename(const char *a, const char *b) { F *f = fs_find(a); if (!f) return -1; sceKernelUnlink(b); snprintf(f->path, 96, "%s", b); return 0; }
+typedef struct { struct { long tv_sec; } st_mtim; long st_size; } Ps4Stat;
+static int ps4_stat(const char *p, Ps4Stat *st) { F *f = fs_find(p); if (!f) return -1; st->st_mtim.tv_sec = f->mtime; st->st_size = f->n; return 0; }
+static void fs_put(const char *p, const char *t) { int fd = sceKernelOpen(p, 0x601, 0); sceKernelWrite(fd, t, strlen(t)); sceKernelClose(fd); }
+static const char *fs_get(const char *p) { F *f = fs_find(p); if (!f) return ""; f->data[f->n] = 0; return f->data; }
+
+typedef int OrbisKernelModule;
+typedef struct { void *address; uint32_t size; int32_t prot; } Seg;
+typedef struct { size_t size; char name[256]; Seg segmentInfo[4]; uint32_t segmentCount; } OrbisKernelModuleInfo;
+static _Alignas(64) uint8_t g_img[0x18000], g_clean[0x18000];
+enum { DATA = 0x8000, TEXT_LEN = 0x7000, DATA_LEN = 0x1000, HEAP = 0x10000 };
+static int sceKernelGetModuleList(OrbisKernelModule *l, size_t cap, size_t *n) { (void)cap; g_modlists++; l[0] = 1; l[1] = 2; *n = 2; return 0; }
+static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i)
+{
+    snprintf(i->name, sizeof(i->name), "%s", m == 2 ? "eboot.bin" : "libkernel.sprx");
+    i->segmentCount = 2;
+    i->segmentInfo[0] = (Seg){ g_img, TEXT_LEN, 5 }; i->segmentInfo[1] = (Seg){ g_img + DATA, DATA_LEN, 3 };
+    return 0;
+}
+static int g_refuse;
+static int sceKernelMprotect(const void *a, size_t n, int prot) { (void)a; (void)n; if (prot == VM_PROT_ALL) { g_mprotect++; order('I'); } return g_refuse ? -1 : 0; }
+static uint64_t g_now = 1000000;
+static uint64_t sceKernelGetProcessTime(void) { return g_now; }
+static int vcfg_va_readable(uintptr_t va, size_t len) { return va >= (uintptr_t)g_img && va + len <= (uintptr_t)g_img + sizeof(g_img); }
+static int g_talk;
+#define STAGE(...) do { if (g_talk) { printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define lg(...) do { if (g_talk) printf(__VA_ARGS__); } while (0)
+
+static char g_title_id[16] = "TITLE00001";
+static struct { int render_mode; } g_cfg;
+static int g_is_neo = 0, g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
+static uint32_t g_flips, g_vo_submit_flips;
+static volatile int g_rm_trying;
+static struct { int state; uint32_t own_w, own_h; } g_ups;
+static char g_app[8] = "01.00";
+static const char *gv_appver(void) { return g_app; }
+static uint32_t g_tw, g_th, g_td;
+static uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_tw; *h = g_th; return g_td; }
+static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/classic-%s.auto", g_title_id); }
+static int classic_memo_read(char *out, size_t cap) { char p[96]; classic_memo_path(p, sizeof(p)); if (!fs_find(p)) return 0; snprintf(out, cap, "%s", fs_get(p)); return 1; }
+"""
+
+T = r"""
+static int bad;
+#define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define REC LOG_DIR "/rmode-TITLE00001.txt"
+#define CRASH LOG_DIR "/crash-TITLE00001.txt"
+static void put(size_t at, const char *hex) { for (; *hex; hex += 2) { unsigned v; sscanf(hex, "%2x", &v); g_clean[at++] = (uint8_t)v; } }
+/* the places, in the order the scan numbers them */
+enum { MEM = 0, MOVABS, REGS, MOVABS2, FILM, VAR };
+static const uint16_t k_at[6][2] = { { 0x103, 0x10A }, { 0x202, 0x206 }, { 0x301, 0x307 }, { 0x402, 0x406 }, { 0x501, 0x506 }, { DATA + 0x40, DATA + 0x44 } };
+static void image(int var, int shift)
+{
+    memset(g_clean, 0x90, TEXT_LEN); memset(g_clean + TEXT_LEN, 0, sizeof(g_clean) - TEXT_LEN);
+    put(0x100, "c745f880070000c745fc38040000");       /* two stores into a table */
+    put(0x200, "48b88007000038040000");               /* mov rax, imm64 */
+    put(0x300, "b98007000041b838040000");             /* mov ecx, 1920; mov r8d, 1080 */
+    put(0x400, "48b98007000038040000");
+    put(0x500, "ba80070000b940040000");               /* 1920x1088 */
+    if (var) put(DATA + 0x40, "8007000038040000");
+    if (shift) put(0x600, "48b88007000038040000");    /* another version of the game: one place more */
+}
+/* the game */
+static int right, crashes, hangs, stops;              /* the place it takes its size from; bit masks of places it dies of */
+static int scene1080;                                 /* its scene target does not follow the scan-out */
+static uint32_t size_at(int k, int h) { uint32_t v; memcpy(&v, g_img + k_at[k][h], 4); return v; }
+static int changed(int k) { return memcmp(g_img + k_at[k][0], g_clean + k_at[k][0], 4) != 0; }
+static int hit(int mask) { for (int k = 0; k < 6; k++) if ((mask >> k & 1) && changed(k)) return 1; return 0; }
+static int touched(void) { return memcmp(g_img, g_clean, sizeof(g_img)) != 0; }
+static void start(int mode)                           /* plugin_load */
+{
+    memcpy(g_img, g_clean, sizeof(g_img));
+    memset(&g_rs, 0, sizeof(g_rs)); memset(&g_rs_cmd, 0, sizeof(g_rs_cmd)); memset(&g_rs_ue, 0, sizeof(g_rs_ue));
+    g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_file = 0; g_rs_fd = -1;
+    memset(&g_rm, 0, sizeof(g_rm)); g_rm.k = g_rm.result = g_rm.last = -1;
+    memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx));
+    g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0;
+    g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
+    g_cfg.render_mode = mode;
+    rm_last_start();
+    rs_boot();
+}
+static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); }
+static int play(int s)                                /* s seconds of the game; 0 = it died */
+{
+    if (hit(hangs)) { for (int i = 0; i < s; i++) sec(0); return 0; }
+    for (int i = 0; i < s; i++) {
+        if (i == 1) { g_ups.own_w = size_at(right, 0); g_ups.own_h = size_at(right, 1); }
+        if (i == 5) { g_tw = scene1080 ? 1920 : g_ups.own_w; g_th = scene1080 ? 1080 : g_ups.own_h; g_td = 40; }    /* a loading picture */
+        if (i == 45) g_td = 900;
+        if (i == 6 && hit(crashes)) { fs_put(CRASH, "report"); return 0; }
+        if (i >= 8 && hit(stops)) { sec(0); continue; }
+        sec(30);
+    }
+    return !hit(stops);
+}
+static void game(int r, int c, int h, int s) { right = r; crashes = c; hangs = h; stops = s; scene1080 = 0; }
+static void clean(void) { memset(g_fs, 0, sizeof(g_fs)); snprintf(g_app, sizeof(g_app), "01.00"); g_is_neo = 0; g_readonly = g_refuse = 0; }
+static RmRec now(void) { static RmRec r[RM_LINES]; memset(r, 0, sizeof(r)); int n = rm_read(fs_get(REC), g_title_id, r); CHECK(n >= 1, "no record: %s", fs_get(REC)); return r[0]; }
+static int row(int want) { int b; return rm_row(want, &b); }
+static int row_ok(int want, const char *why) { OptState s; memset(&s, 0, sizeof(s)); s.render_mode = want; s.rm = rm_row(want, &s.rm_boot); return !strcmp(opt_render(&s).why, why); }
+
+static void a_off(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0);
+    start(0); play(60);
+    CHECK(!g_writes && !g_mprotect && !g_modlists && !touched() && !g_ups_auto, "off: %d writes, %d pages, %d module lists", g_writes, g_mprotect, g_modlists);
+    CHECK(row(0) == OPT_RM_OPEN && row_ok(0, "") && row_ok(3, "save and restart the game"), "off: the row");
+    start(3); play(60); start(0); play(60);           /* off again: the start before is settled, the game is its own */
+    CHECK(!touched() && !g_mprotect && !g_modlists && !g_ups_auto && row(0) == OPT_RM_OPEN, "off after on");
+    start(0); play(60);
+    CHECK(!g_writes, "off, second start: %d writes", g_writes);
+    clean(); g_is_neo = 1; start(3); play(60);
+    CHECK(!g_writes && !touched() && !g_modlists && row(3) == OPT_RM_HIDDEN && row(0) == OPT_RM_HIDDEN, "PS4 Pro");
+}
+static void b_search(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0);
+    start(3);
+    CHECK(g_rs.n == 6, "%u places", g_rs.n);
+    CHECK(changed(VAR) && size_at(VAR, 0) == 1280 && size_at(VAR, 1) == 720 && !changed(MOVABS), "the variable goes first");
+    CHECK(g_ups_auto && g_rm_trying && row(3) == OPT_RM_TRY && row_ok(3, "trying, keep playing"), "on trial");
+    CHECK(ups_parse(ups_flag((char[48]){ 0 }, 48)).on, "the upscaler is on without its file");
+    play(60);
+    RmRec r = now();
+    CHECK(r.pick == VAR && r.ok == (1 << 3 | 1) && !r.ntried && !g_rm_trying && row_ok(3, "1280x720"), "it works: %s", fs_get(REC));
+
+    /* no variable; the right place is the pair of register moves: movabs, movabs, then this one; never the table's stores */
+    clean(); image(0, 0); game(REGS, 0, 0, 0);
+    int first[3];
+    for (int i = 0; i < 3; i++) { start(3); first[i] = g_rm.k; CHECK(!strncmp(g_order, "MI", 2), "the mark comes before the change: %s", g_order); play(60);
+        CHECK(i == 2 || row_ok(3, "no effect, restart to try on"), "start %d: the row", i); }
+    CHECK(first[0] == MOVABS && first[1] == MOVABS2 && first[2] == REGS, "order %d %d %d", first[0], first[1], first[2]);
+    r = now(); CHECK(r.pick == REGS && r.ntried == 2 && rm_why(&r, MOVABS) == 1, "%s", fs_get(REC));
+
+    /* deadly places: each costs one start, the next one goes on; frame generation is not blamed */
+    for (int how = 0; how < 3; how++) {
+        clean(); image(0, 0); game(REGS, how == 0 ? 1 << MOVABS : 0, how == 1 ? 1 << MOVABS : 0, how == 2 ? 1 << MOVABS : 0);
+        fs_put(CRASH, "an old one");
+        start(3); CHECK(g_rm.k == MOVABS, "how %d", how);
+        fs_put(LOG_DIR "/safe-TITLE00001.boot", "1");
+        g_bx.exp = g_bx.run = 1; beta_exp_write();
+        CHECK(!play(25), "it dies (%d)", how);
+        start(3);
+        CHECK(g_rm.k == MOVABS2 && rm_why(g_rm.r, MOVABS) == 1 << 3, "after death %d: place %d, %s", how, g_rm.k, fs_get(REC));
+        CHECK(!fs_find(LOG_DIR "/safe-TITLE00001.boot"), "the safe mode's mark is gone");
+        BetaExpState b; beta_exp_parse(fs_get(LOG_DIR "/betaexp-TITLE00001.ini"), &b);
+        CHECK(b.exp == 0, "the beta defaults are not judged by that start");
+        long long counted; mem_strike_parse(fs_get(LOG_DIR "/memstrike-TITLE00001.ini"), &counted);
+        CHECK(counted == fs_find(CRASH)->mtime, "the crash report counts as seen");
+        play(60); start(3); CHECK(g_rm.k == REGS, "and on"); play(60); CHECK(now().pick == REGS, "found");
+    }
+    /* everything dies: three starts, then never again */
+    clean(); image(0, 0); game(REGS, 63, 0, 0);
+    for (int i = 0; i < 3; i++) { start(3); CHECK(touched(), "start %d", i); play(60); }
+    for (int i = 0; i < 2; i++) { start(3); CHECK(!touched() && !g_ups_auto && g_rm.k < 0, "after %d dead starts", RM_MAX_DEAD); play(60); }
+    CHECK(!g_writes || g_writes == 1, "only the list is written: %d", g_writes);
+    CHECK(row(3) == OPT_RM_NONE, "row %d", row(3));
+    CHECK(row_ok(3, "not possible in this game") && now().none == 1, "%s", fs_get(REC));
+    CHECK(row_ok(0, ""), "off: no new start needed, the game is as it was");
+    start(0); CHECK(row(0) == OPT_RM_HIDDEN && row(3) != OPT_RM_HIDDEN && !touched(), "and at the next start the row goes");
+    snprintf(g_app, sizeof(g_app), "01.05"); start(0); CHECK(row(0) == OPT_RM_OPEN, "a game update: open again");
+
+    /* nothing has an effect: at most RM_MAX_TRIES starts change the game */
+    clean(); image(1, 1); game(MEM, 0, 0, 0); scene1080 = 1;
+    int n = 0;
+    for (int i = 0; i < 12; i++) { start(3); n += touched(); play(60); }
+    CHECK(n == RM_MAX_TRIES && row(3) == OPT_RM_NONE, "%d starts changed the game", n);
+    /* the scan-out follows but the scene does not: no gain, no effect */
+    clean(); image(1, 0); game(VAR, 0, 0, 0); scene1080 = 1;
+    start(3); play(40); CHECK(now().pick == VAR && !(now().ok & 1), "a loading picture alone: a verdict for now");
+    play(60); CHECK(now().pick == -1 && rm_why(g_rm.r, VAR) == 1, "the scene is still 1080p: %s", fs_get(REC));
+    /* the page does not open: nothing written, the next start tries the next one */
+    clean(); image(0, 0); game(MOVABS, 0, 0, 0); g_refuse = 1; start(3);
+    CHECK(!touched() && !g_ups_auto && !g_rm_trying && row(3) == OPT_RM_NEXT && now().open == -1, "a closed page: %s", fs_get(REC));
+    /* no RegisterBuffers call was seen: that is no measurement */
+    clean(); image(1, 0); game(VAR, 0, 0, 0); start(3); for (int i = 0; i < 60; i++) sec(30);
+    CHECK(now().pick == -1 && !now().ntried && row(3) == OPT_RM_TRY, "no scan-out seen: %s", fs_get(REC));
+}
+static void c_proven(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0);
+    start(3); play(60);
+    start(3); CHECK(!g_rm_trying && row(3) == OPT_RM_ON && changed(VAR), "proven: on at once");
+    CHECK(play(300), "plays");
+    g_tw = 1920; g_th = 1080; g_td = 2000; for (int i = 0; i < 30; i++) sec(30);
+    CHECK(now().pick == VAR, "an odd menu later changes nothing: %s", fs_get(REC));
+    /* the other sizes: the same place, on trial once */
+    for (int m = 1; m <= 2; m++) {
+        start(m); CHECK(g_rm.k == VAR && g_rm_trying && size_at(VAR, 0) == k_rm_w[m] && size_at(VAR, 1) == k_rm_h[m], "mode %d", m);
+        CHECK(play(60) && now().ok == ((1 << 3 | 1) | (m == 2 ? 6 : 2)), "mode %d: %s", m, fs_get(REC));
+    }
+    /* a proven size: one crash is forgiven, a good start forgets it, two in a row are not */
+    crashes = 1 << VAR; start(3); play(60);
+    crashes = 0; start(3); CHECK(changed(VAR), "after one crash"); play(60); CHECK(now().again == 1, "still counted: a later crash would be the second");
+    start(3); CHECK(now().again == 0 && changed(VAR), "a good start forgets it");
+    crashes = 1 << VAR; play(60); start(3); CHECK(changed(VAR), "one"); play(60);
+    start(3); CHECK(!touched() && !g_ups_auto && row_ok(3, "not possible in this game"), "two in a row: %s", fs_get(REC));
+    /* the same late in the game, after the verdict; it dies at the largest size only */
+    clean(); game(VAR, 0, 0, 0); start(1); play(200); fs_put(CRASH, "late"); start(1); CHECK(changed(VAR), "one late crash"); play(200); fs_put(CRASH, "late again");
+    start(1); CHECK(!touched() && row_ok(1, "not at this size") && row_ok(3, "save and restart the game"), "1600x900 only: %s", fs_get(REC));
+    start(3); CHECK(changed(VAR) && play(60) && row(3) == OPT_RM_ON, "1280x720 still works");
+}
+static void d_closed(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0);
+    start(3); play(12); start(3); CHECK(g_rm.k == VAR && now().again == 1, "closed early once: %s", fs_get(REC)); play(12);
+    start(3); CHECK(g_rm.k == VAR, "twice"); play(60);
+    CHECK(now().pick == VAR && now().again == 0, "then played");
+    clean(); for (int i = 0; i < 3; i++) { start(3); CHECK(g_rm.k == VAR, "%d", i); play(12); }
+    start(3); CHECK(g_rm.k != VAR, "three times in a row without a verdict: the next place");
+    clean(); start(3); play(2); start(3); CHECK(g_rm.k == MOVABS, "ended before a frame was shown: that is a death");
+}
+static void e_record(void)
+{
+    static char good[RM_TEXT], t[RM_TEXT + 64];
+    clean(); image(0, 0); game(REGS, 1 << MOVABS, 0, 0);
+    for (int i = 0; i < 3; i++) { start(3); play(60); }
+    snprintf(good, sizeof(good), "%s", fs_get(REC));
+    CHECK(now().pick == REGS && now().ntried == 2, "%s", good);
+    /* every cut: the line is used whole or not at all */
+    for (size_t n = 0; n < strlen(good); n++) {
+        snprintf(t, sizeof(t), "%.*s", (int)n, good); fs_put(REC, t); start(3);
+        CHECK(n + 1 >= strlen(good) ? g_rm.k == REGS : g_rm.k == MOVABS, "cut at %zu: place %d", n, g_rm.k);
+    }
+    srand(7);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(t, sizeof(t), "%s%s", good, good); size_t n = strlen(t);
+        for (int j = 0; j <= rand() % 4; j++) t[(size_t)rand() % n] = (char)(1 + rand() % 255);
+        RmRec r[RM_LINES]; int m = rm_read(t, g_title_id, r);
+        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < RS_MAX && r[j].open < RS_MAX && r[j].mode >= 0 && r[j].mode <= 3 && r[j].ntried <= RM_TRIED, "damaged copy %d", i);
+        if (i < 2000) { fs_put(REC, t); start(3); CHECK(!touched() || g_rm.k >= 0, "damaged copy %d", i); }
+    }
+    snprintf(g_title_id, sizeof(g_title_id), "TITLE00002"); snprintf(t, sizeof(t), LOG_DIR "/rmode-%s.txt", g_title_id);
+    fs_put(t, good); start(3); CHECK(g_rm.k == MOVABS && g_rm.n == 1, "another title's record"); snprintf(g_title_id, sizeof(g_title_id), "TITLE00001");
+    /* the game is updated and later taken back */
+    fs_put(REC, good); crashes = 0; image(0, 1); snprintf(g_app, sizeof(g_app), "01.01");
+    start(3); CHECK(g_rm.n == 2 && g_rm.k == MOVABS, "a new executable starts over"); play(60);
+    image(0, 0); snprintf(g_app, sizeof(g_app), "01.00"); start(3); CHECK(g_rm.n == 2 && g_rm.k == REGS && !g_rm_trying, "the old one finds its line: %s", fs_get(REC));
+    for (int i = 0; i < 6; i++) { image(i & 1, i & 2); start(3); CHECK(g_rm.n <= RM_LINES, "%d lines", g_rm.n); }
+    /* by hand */
+    clean(); image(1, 0); game(MEM, 0, 0, 0); fs_put(REC, "pick 0\n"); start(3); CHECK(g_rm.k == MEM && g_rm_trying && g_rm.n == 1, "by hand");
+    play(60); start(3); CHECK(g_rm.k == MEM && !g_rm_trying && g_rm.n == 1, "by hand, proven: %s", fs_get(REC));
+    fs_put(REC, "pick 300\n"); start(3); CHECK(!touched(), "by hand, no such place");
+    snprintf(t, sizeof(t), "%spick 5\n", good); fs_put(REC, t); image(0, 0); game(REGS, 0, 0, 0); image(1, 0); start(3); CHECK(g_rm.k == VAR, "by hand, added to a record");
+    clean(); g_readonly = 1; start(3); CHECK(!touched() && !g_ups_auto && !g_rm_trying, "a record that cannot be written");
+    /* the longest record fits */
+    RmRec r[RM_LINES]; memset(r, 0, sizeof(r));
+    for (int i = 0; i < RM_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = 1; r[i].pick = r[i].open = 359; r[i].ok = 15; r[i].mode = 3; r[i].again = 99; r[i].crash = 9007199254740991LL;
+        for (int j = 0; j < RM_TRIED; j++) { r[i].tried[j].k = (uint16_t)(344 + j); r[i].tried[j].why = 15; } r[i].ntried = RM_TRIED; }
+    CHECK(rm_write(t, RM_TEXT, "TITLE00001", r, RM_LINES) > 0, "the longest record");
+    RmRec q[RM_LINES]; CHECK(rm_read(t, "TITLE00001", q) == RM_LINES && !memcmp(&q[3], &r[3], sizeof(r[0])), "and comes back the same");
+}
+static void f_flags(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0); fs_put(LOG_DIR "/render_scale", "scan");
+    start(3); play(60); CHECK(!touched() && !fs_find(REC) && !g_ups_auto && row(3) == OPT_RM_FILE && row_ok(3, "a test file decides"), "scan wins");
+    fs_put(LOG_DIR "/render_scale", "set 1 1600x900"); start(3); play(60);
+    CHECK(changed(MOVABS) && !changed(VAR) && size_at(MOVABS, 0) == 1600 && !fs_find(REC), "set wins");
+    fs_put(LOG_DIR "/render_scale", "nonsense"); start(3); CHECK(!touched(), "a file not understood: nothing");
+    clean(); fs_put(LOG_DIR "/upscale", "0"); start(3); char t[48]; CHECK(g_ups_auto && !ups_parse(ups_flag(t, 48)).on, "upscale 0 wins");
+    fs_put(LOG_DIR "/upscale", "120"); CHECK(ups_parse(ups_flag(t, 48)).c100 == 120, "its sharpness too");
+    clean(); start(0); CHECK(!ups_parse(ups_flag(t, 48)).on, "no file, no mode: no upscaler");
+    /* no memory for the upscaler: the row says it; switched off, the canvas's memo about the low scan-out goes */
+    clean(); start(3); g_ups.state = -1; play(60); CHECK(row_ok(3, "no memory to upscale"), "no memory");
+    fs_put(LOG_DIR "/classic-TITLE00001.auto", "CANVAS RES 1280x720"); sec(30); CHECK(fs_find(LOG_DIR "/classic-TITLE00001.auto") != 0, "kept while on");
+    g_cfg.render_mode = 0; sec(30); CHECK(!fs_find(LOG_DIR "/classic-TITLE00001.auto"), "gone when off");
+    fs_put(LOG_DIR "/classic-TITLE00001.auto", "CANVAS LOWMEM"); sec(30); CHECK(fs_find(LOG_DIR "/classic-TITLE00001.auto") != 0, "another reason stays");
+}
+static void name16(size_t at, const char *n) { do { g_clean[at++] = (uint8_t)*n; g_clean[at++] = 0; } while (*n++); }
+static void rip(size_t at, const char *op, size_t to) { put(at, op); int32_t d = (int32_t)(to - (at + 7)); memcpy(g_clean + at + 3, &d, 4); }
+static float *unreal(void)                            /* the engine's start-up code has run */
+{
+    uintptr_t t = (uintptr_t)(g_img + HEAP + 0x1000), p = (uintptr_t)(g_img + HEAP + 0x100);
+    for (int i = 0; i < 64; i++) { g_img[HEAP + 0x1000 + 2 * i] = (uint8_t)("To render in lower resolution and upscale for better performance"[i]); g_img[HEAP + 0x1001 + 2 * i] = 0; }
+    memcpy(g_img + HEAP + 0x108, &t, 8); memcpy(g_img + DATA + 0x208, &p, 8); p += 0x48; memcpy(g_img + DATA + 0x210, &p, 8);
+    float *v = (float *)(g_img + HEAP + 0x148); v[0] = v[1] = 90.0f;
+    return v;
+}
+static void g_unreal(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0);
+    name16(0x3000, "r.ScreenPercentage"); rip(0x1000, "488d3d", DATA + 0x200); rip(0x1007, "488d35", 0x3000);
+    start(1); sec(30);
+    CHECK(!touched() && !fs_find(REC) && !g_ups_auto && row(1) == OPT_RM_WAIT, "Unreal 4: names %u uses %u n %u, row %d", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n, row(1));
+    float *v = unreal(); sec(30); CHECK(v[0] == 83.0f && v[1] == 90.0f && row_ok(1, "83 percent"), "quality: %.1f", v[0]);
+    g_cfg.render_mode = 2; sec(30); CHECK(v[0] == 75.0f, "balanced"); g_cfg.render_mode = 3; sec(30); CHECK(v[0] == 67.0f, "performance");
+    v[0] = 100.0f; sec(30); CHECK(v[0] == 67.0f, "held");
+    g_cfg.render_mode = 0; sec(30); CHECK(v[0] == 90.0f && row_ok(0, ""), "off: the game's own value");
+    start(0); v = unreal(); for (int i = 0; i < 5; i++) sec(30); CHECK(v[0] == 90.0f && !g_modlists, "off from the start: not even searched");
+    g_cfg.render_mode = 3; sec(30); sec(30); CHECK(v[0] == 67.0f && row(3) == OPT_RM_LIVE && !g_mprotect, "switched on in the running game");
+    fs_put(LOG_DIR "/render_scale", "pct 50"); start(3); v = unreal(); sec(30); CHECK(v[0] == 50.0f && row(3) == OPT_RM_FILE, "the flag file wins: %.1f", v[0]);
+}
+static void h_menu(void)
+{
+    static const char *name[4] = { "Off", "Quality", "Balanced", "Performance" };
+    for (int m = 1; m <= 3; m++) {
+        CHECK(k_rm_w[m] * 9 == k_rm_h[m] * 16, "mode %d is 16:9 to the pixel", m);
+        uint32_t pitch = (k_rm_w[m] + 127u) & ~127u, rows = (k_rm_h[m] + 63u) & ~63u;
+        CHECK(ups_size_ok(k_rm_w[m], k_rm_h[m], pitch) && pitch * rows < 1920u * 1088u, "mode %d: %ux%u for the upscaler and in the game's 1080p memory", m, pitch, rows);
+        CHECK(m == 1 || k_rm_w[m] < k_rm_w[m - 1], "smaller step by step");
+    }
+    for (int rm = OPT_RM_HIDDEN; rm <= OPT_RM_FILE; rm++) for (int m = 0; m < 4; m++) for (int b = 0; b < 4; b++) {
+        OptState s; memset(&s, 0, sizeof(s)); s.render_mode = m; s.rm = rm; s.rm_boot = b;
+        char t[64]; opt_row_detail(t, sizeof(t), OPT_ROW_RENDER, opt_row_stat(&s, OPT_ROW_RENDER));
+        CHECK(strlen(t) <= 38, "\"%s\"", t);
+        CHECK(!strcmp(opt_render_name(m), name[m]), "name %d", m);
+    }
+    for (int fg = 0; fg < 2; fg++) for (int p = 0; p < 3; p++) for (int cv = 0; cv < 2; cv++) {
+        int a[OPT_ROW_N], b[OPT_ROW_N], n = opt_menu_rows_cv(fg, p, 0, cv, a), k = opt_menu_add_render(memcpy(b, a, sizeof(b)), n, OPT_RM_HIDDEN);
+        CHECK(k == n && !memcmp(a, b, sizeof(int) * (size_t)n), "hidden: the menu as before");
+        k = opt_menu_add_render(b, n, OPT_RM_OPEN);
+        CHECK(k == n + 1 && k <= OPT_ROW_N && b[k - 1] == OPT_ROW_OPACITY && b[k - 2] == OPT_ROW_RENDER && !memcmp(a, b, sizeof(int) * (size_t)(n - 1)), "shown: in front of Opacity");
+    }
+}
+int main(int argc, char **argv)
+{
+    g_talk = argc > 1; (void)argv;
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); h_menu();
+    printf("%d failures\n", bad);
+    return bad != 0;
+}
+"""
+
+
+def run(name: str, rmode: str) -> tuple[int, str]:
+    c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
+    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, rmode, T]
+    c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
+    r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return 2, r.stderr[:3000]
+    r = subprocess.run([str(LLVM / "lli.exe"), str(bc), *sys.argv[1:]], capture_output=True, text=True, errors="replace")
+    return r.returncode, r.stdout[-6000:] + r.stderr[-1500:]
+
+
+OUT.mkdir(parents=True, exist_ok=True)
+rc, out = run("t", RMODE)
+print(out)
+fail = rc != 0
+# a broken copy has to be noticed
+for name, a, b in (
+    ("no_mark", "    if (!rm_save()) {\n        r->open = -1;", "    if (0) {\n        r->open = -1;"),
+    ("rank", "return c->prot & 2 ? 0 : 4;", "return 4;"),
+    ("limit", "if (out >= RM_MAX_TRIES || dead >= RM_MAX_DEAD) return -1;", ""),
+    ("blame", "if (died && !proven) rm_blame();", ""),
+    ("verdict", "return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);", "return 1;"),
+):
+    assert RMODE.count(a) == 1, name
+    rc, out = run("m_" + name, RMODE.replace(a, b))
+    if rc != 1:
+        print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out[-400:]}")
+        fail = True
+
+# main.c: where the pieces are called, the config key, the crash handler
+load = MAIN[MAIN.index("load_early_adapt_cfg();"):]
+order = [load.index(x) for x in ("rm_last_start();", "beta_exp_heal();", "safe_marker(0)", "rs_boot();")]
+for ok, what in (
+    (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the image changed after them"),
+    ('strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 3) ? val : 0;' in MAIN, "the config key"),
+    ("g_cfg.render_mode   = c.render_mode;" in MAIN, "the early config"),
+    (re.search(r"c->render_mode\s+= 0;", MAIN), "off by default"),
+    ('if (c.render_mode) fprintf(f, "render_mode = %d\\n", c.render_mode);' in MAIN, "the menu's save"),
+    ("case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 3)) & 3; break;" in MAIN, "left / right"),
+    (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == 3, "the row is drawn and counted the same way"),
+    ("if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);" in MAIN, "1440x810 is a size of a tag start too: only that start may change it"),
+    ("} else if (RM_TRYING) {" in read("debug_hooks.h"), "a crash on trial adapts nothing"),
+    ('"render_mode"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
+):
+    if not ok:
+        print("FAIL:", what)
+        fail = True
+print("test_render_mode:", "FAIL" if fail else "PASS")
+sys.exit(1 if fail else 0)

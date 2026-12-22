@@ -15,7 +15,8 @@
 //
 // Switch: LOG_DIR/upscale, absent or "0" = nothing below runs beyond integer tests per flip. Text: the sharpness of the cubic
 // times 100 (10 .. 150, default 80; 50 = Catmull-Rom); anything behind the first number is ignored. The switch is read when the
-// game registers its buffers, the sharpness again every 2 s on the io thread.
+// game registers its buffers, the sharpness again every 2 s on the io thread. Without the file it is on when the menu's render
+// mode has made the game's scan-out smaller (g_ups_auto, render_mode.h).
 //
 // Memory, at the game's registration, once: 8 MB per buffer of the game, DirectMemory when 64 MB stay free for the game, else
 // (SHARED) FlexibleMemory when 16 MB stay free; + 64 KB FlexibleMemory.
@@ -130,6 +131,7 @@ static struct {
     uint8_t *mem, *ctl;
     long phys;
     VoAttr fgame;                      // FRONT: the attributes the game registered
+    uint32_t own_w, own_h;             // size of the game's own set, taken or not
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
     int shared;                        // FRONT: ours are not on the screen, the game's are
     void *fsrc[UPS_FRONT_MAX];         // the game's buffer behind each index
@@ -299,10 +301,11 @@ static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addre
                          handle, start, addresses, num, attr);
 }
 // The flag's text; NULL = no file.
+static int g_ups_auto = 0;   // render_mode.h changed the game's size at this start
 static const char *ups_flag(char *t, size_t cap)
 {
     int fd = sceKernelOpen(LOG_DIR "/upscale", 0, 0);
-    if (fd < 0) return NULL;
+    if (fd < 0) return g_ups_auto ? "" : NULL;
     long n = (long)sceKernelRead(fd, t, cap - 1u);
     sceKernelClose(fd);
     t[n > 0 ? n : 0] = 0;
@@ -315,6 +318,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     const VoAttr *a = *attr;
     static VoAttr at;
     if (start != 0 || !a || !*addresses) return;
+    g_ups.own_w = a->width; g_ups.own_h = a->height;
     if (g_ups.state == 1) g_ups.fn = 0;            // a new primary set: ours only if it is taken below
     if (g_ups.state < 0) return;
     if (!ups_size_ok(a->width, a->height, a->pitchInPixel) || num < 2 || (uint32_t)num > UPS_FRONT_MAX) return;

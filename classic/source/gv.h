@@ -185,6 +185,8 @@ void gv_slot_stats(uint32_t slot);
 void gv_io_tick(void);
 // work-notify: the app version read at load ('' = not known)
 const char *gv_appver(void);
+// The game's main render target in the last scanned frame that had one: its size, and as result that frame's draws (0 = none yet)
+uint32_t gv_main_target(uint32_t *w, uint32_t *h);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);
 // shader code / RSRC of the new passes (from shaders.h, set by main.c)

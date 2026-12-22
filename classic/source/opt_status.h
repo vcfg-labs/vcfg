@@ -23,6 +23,9 @@
 
 enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_COUNTER,
        OPT_ROW_GV, OPT_ROW_HUD, OPT_ROW_LOCK, OPT_ROW_FORCE, OPT_ROW_B30, OPT_ROW_SHQ, OPT_ROW_OPACITY, OPT_ROW_N };
+// "Render scale": not one of the fixed rows, it is there only for a title that can do it (opt_menu_add_render)
+#define OPT_ROW_RENDER OPT_ROW_N
+#define OPT_RENDER_LABEL "Render scale"
 
 static inline int opt_row_visible(int row, int framegen, int preset, int fps_lock)
 {
@@ -48,6 +51,25 @@ static inline int opt_menu_rows_cv(int framegen, int preset, int fps_lock, int c
 {
     (void)canvas;
     return opt_menu_rows(framegen, preset, fps_lock, ids);
+}
+// The state of "Render scale" (main.c rm_row, render_mode.h). 0 = the row is not shown.
+enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
+       OPT_RM_OPEN,     // not tried yet
+       OPT_RM_TRY,      // this start tries a place in the game that nobody has proven yet
+       OPT_RM_ON,       // the game renders at the size of this start
+       OPT_RM_NOMEM,    // ... but there was no memory for the upscaler
+       OPT_RM_NEXT,     // this start's place had no effect, there is another one
+       OPT_RM_NOSIZE,   // not at this size
+       OPT_RM_NONE,     // everything tried
+       OPT_RM_WAIT, OPT_RM_LIVE,   // Unreal Engine 4: its variable not found yet / held
+       OPT_RM_FILE };   // the test file LOG_DIR/render_scale decides
+// "Render scale" goes in front of the last row (Opacity).
+static inline int opt_menu_add_render(int *ids, int n, int rm)
+{
+    if (rm == OPT_RM_HIDDEN || n < 1 || n >= OPT_ROW_N) return n;
+    ids[n] = ids[n - 1];
+    ids[n - 1] = OPT_ROW_RENDER;
+    return n + 1;
 }
 // Position of row in ids (the menu index), -1 when hidden.
 static inline int opt_menu_index_of(const int *ids, int n, int row)
@@ -87,7 +109,9 @@ typedef struct {
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
-        slotplan;        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
+        slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
+        render_mode,     // "Render scale" as set: 0 off, 1..3
+        rm, rm_boot;     // OPT_RM_*; the mode this start was made with
 } OptState;
 #define FG_MULT_AUTO 5   // as main.c: the slot planner chooses the multiplier per frame
 
@@ -314,6 +338,28 @@ static inline OptStat opt_mult(const OptState *s)
     if (ohz == 100 && em == 3) return opt_stat(OPT_ACTIVE, "x3 (100 hz)");
     return opt_stat(OPT_ACTIVE, em == 4 ? "x4 (30 -> 120)" : em == 3 ? "x3 (40 -> 120)" : "x2");
 }
+// Render scale: a change needs a new start, except in Unreal Engine 4.
+static inline const char *opt_render_name(int m) { return m == 1 ? "Quality" : m == 2 ? "Balanced" : m == 3 ? "Performance" : "Off"; }
+static inline OptStat opt_render(const OptState *s)
+{
+    static const char *const size[4] = { "", "1600x900", "1440x810", "1280x720" }, *const pct[4] = { "", "83 percent", "75 percent", "67 percent" };
+    int m = s->render_mode & 3;
+    if (s->rm == OPT_RM_HIDDEN) return opt_stat(OPT_OFF, "");
+    if (s->rm == OPT_RM_FILE) return opt_stat(OPT_INERT, "a test file decides");
+    if (s->rm == OPT_RM_LIVE) return m ? opt_stat(OPT_ACTIVE, pct[m]) : opt_stat(OPT_OFF, "");
+    if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "starting") : opt_stat(OPT_OFF, "");
+    if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "not possible in this game");
+    if (m != s->rm_boot) return opt_stat(OPT_READY, "save and restart the game");
+    if (!m) return opt_stat(OPT_OFF, "");
+    switch (s->rm) {
+    case OPT_RM_TRY: return opt_stat(OPT_READY, "trying, keep playing");
+    case OPT_RM_NEXT: return opt_stat(OPT_LIMITED, "no effect, restart to try on");
+    case OPT_RM_NOSIZE: return opt_stat(OPT_INERT, "not at this size");
+    case OPT_RM_NOMEM: return opt_stat(OPT_LIMITED, "no memory to upscale");
+    case OPT_RM_ON: return opt_stat(OPT_ACTIVE, size[m]);
+    default: return opt_stat(OPT_READY, "save and restart the game");
+    }
+}
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
@@ -332,6 +378,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
     case OPT_ROW_B30: return opt_b30(s);
     case OPT_ROW_SHQ: return opt_shq(s);
     case OPT_ROW_FORCE: return opt_force(s);
+    case OPT_ROW_RENDER: return opt_render(s);
     default: return opt_stat(OPT_OFF, "");
     }
 }
@@ -354,12 +401,12 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
                                                   "LOW LATENCY", "OPACITY" };
     if (!cap) return 0;
     out[0] = 0;
-    if (row < 0 || row >= OPT_ROW_N || (t.st == OPT_OFF && !t.why[0])) return 0;
+    if (row < 0 || row > OPT_ROW_RENDER || (t.st == OPT_OFF && !t.why[0])) return 0;
     if (row == OPT_ROW_MODE && t.st == OPT_ACTIVE && t.why[0] == 'u') {
         int k = snprintf(out, cap, "Lower input lag, holds 60 below 30 FPS");
         return k > 0;
     }
-    const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
+    const char *nm = row == OPT_ROW_RENDER ? "RENDER" : (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
     const char *why = t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
     int k = snprintf(out, cap, "%s: %s", nm, why);
@@ -422,6 +469,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
         if (s->fg_mult == FG_MULT_AUTO) snprintf(v, sizeof(v), "auto"); else snprintf(v, sizeof(v), "x%d", s->fg_mult);
         OPT_TOK(out, cap, &pos, "fg_mult", v, opt_mult(s), 0);
     }
+    if (s->render_mode && s->rm != OPT_RM_HIDDEN) OPT_TOK(out, cap, &pos, "render_mode", opt_render_name(s->render_mode), opt_render(s), 0);
     if (s->present_copy || s->pcopy_on)
         OPT_TOK(out, cap, &pos, "present_copy", s->present_copy == 1 ? "on" : s->present_copy == 2 ? "off" : "auto",
                 opt_stat(OPT_OFF, s->pcopy_on ? "running" : "not running"), 0);
@@ -450,7 +498,7 @@ static inline size_t opt_changes(char *out, size_t cap, const OptState *a, const
         { "framegen", opt_fg }, { "fg_ver", opt_fg_ver }, { "target_hz", opt_hz }, { "fg_mult", opt_mult },
         { "preset", opt_mode }, { "below30", opt_b30 }, { "shallow_queue", opt_shq }, { "sharpness", opt_sharp },
         { "enhance", opt_aa }, { "game_vectors", opt_gv }, { "hud_protect", opt_hud }, { "fps_lock", opt_lock },
-        { "force_fg", opt_force } };
+        { "force_fg", opt_force }, { "render_mode", opt_render } };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
         OptStat x = k[i].f(a), y = k[i].f(b);
         if (x.st == y.st) continue;
