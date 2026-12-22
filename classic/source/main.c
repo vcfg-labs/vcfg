@@ -9338,6 +9338,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
 static void upsrep_dump_io(uint64_t now);   // ups_report.h
 static void upm_io(uint64_t now);           // ups_meter.h
 #endif
+static void rs_io_tick(uint64_t now);   // render_scale.h
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9377,6 +9378,7 @@ static void *io_thread(void *arg)
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
 #endif
+        rs_io_tick(sceKernelGetProcessTime());   // render_scale.h: Unreal 4 mode of the flag LOG_DIR/render_scale
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
