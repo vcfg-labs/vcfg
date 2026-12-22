@@ -56,6 +56,7 @@ static inline int opt_menu_rows_cv(int framegen, int preset, int fps_lock, int c
     return opt_menu_rows(framegen, preset, fps_lock, ids);
 }
 // The state of "Render scale" (main.c rm_row, render_mode.h). 0 = the row is not shown.
+enum { OPT_ML_NONE, OPT_ML_WAIT, OPT_ML_NOMEM, OPT_ML_RESTART, OPT_ML_GAME };   // OptState.ml: mids_live.h, buffers for x3 / x4
 enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_OPEN,     // not tried yet
        OPT_RM_TRY,      // this start tries a place in the game that nobody has proven yet
@@ -119,7 +120,7 @@ typedef struct {
                          // run again until the next start, whatever the config says
     int fg_path;         // last real frame: 0 not generated, 1 SubmitAndFlip path, 2 VideoOutSubmitFlip path
     char fg_why[32];     // g_inert_reason, normalized (opt_norm_reason), "" when none
-    int detected_60fps, mode8, nmid, mem_tight_b30, mem_tight, pace_timer, b30_on, shq_on, rcas_shader, mid_only,
+    int detected_60fps, mode8, nmid, ml, mem_tight_b30, mem_tight, pace_timer, b30_on, shq_on, rcas_shader, mid_only,
         real_aa, gv_active, hud_rect, pcopy_on, mid_lru, buf2_boot,
         fast_pace,       // LOG_DIR/fastpace_<TITLE> read at start (FG Fast 3rd-slot cut and phases)
         canvas_mode,     // canvas engine active: 2.36-only rows (mode/sharp/aa/b30/shq) are inert
@@ -334,6 +335,17 @@ static inline OptStat opt_hz(const OptState *s)
     return opt_stat(OPT_READY, "press x to switch");
 }
 // Frame generation multiplier (2 = x2, 3 = x3, 4 = x4).
+// Fewer generated-frame buffers than the multiplier needs: what mids_live.h does about it; x is what runs meanwhile.
+static inline OptStat opt_mult_few(const OptState *s, int x, const char *why)
+{
+    switch (s->ml) {
+    case OPT_ML_WAIT: return opt_stat(OPT_READY, "getting memory");
+    case OPT_ML_NOMEM: return opt_stat(OPT_LIMITED, x == 3 ? "memory only for x3" : "no free memory -> x2");
+    case OPT_ML_RESTART: return opt_stat(OPT_LIMITED, "save and restart the game");
+    case OPT_ML_GAME: return opt_stat(OPT_LIMITED, x == 3 ? "game took the memory -> x3" : "game took the memory -> x2");
+    default: return opt_stat(OPT_LIMITED, why);
+    }
+}
 static inline OptStat opt_mult(const OptState *s)
 {
     int m = s->fg_mult >= 2 ? s->fg_mult : 2;
@@ -343,7 +355,7 @@ static inline OptStat opt_mult(const OptState *s)
         if (ohz < 100) return opt_stat(OPT_LIMITED, "60 hz -> x2 max");
         if (!s->canvas_mode) return opt_stat(OPT_LIMITED, "classic -> x2 max");
         if (!s->slotplan) return opt_stat(OPT_LIMITED, "no slot planner -> x2");
-        if (s->nmid < 3) return opt_stat(OPT_LIMITED, "too few mid bufs -> x2");
+        if (s->nmid < 3) return opt_mult_few(s, 2, "too few mid bufs -> x2");
         return opt_stat(OPT_ACTIVE, em >= 4 ? "auto: up to x4 now" : em == 3 ? "auto: up to x3 now" : "auto: x2 now");
     }
     if (m <= 2) {
@@ -358,7 +370,7 @@ static inline OptStat opt_mult(const OptState *s)
     if (!s->canvas_mode) return opt_stat(OPT_LIMITED, "classic -> x2 max");
     if (s->detected_60fps && em <= 2) return opt_stat(OPT_LIMITED, ohz >= 120 ? "60 fps -> x2 (120)" : "60 fps -> x2 (100)");
     if (ohz == 100 && m == 4) return opt_stat(OPT_LIMITED, "100 hz -> x3 max");
-    if (s->nmid < m - 1) return opt_stat(OPT_LIMITED, s->nmid < 2 ? "1 mid buf: save, restart" : "2 mid bufs -> x3");
+    if (s->nmid < m - 1) return opt_mult_few(s, s->nmid < 2 ? 2 : 3, s->nmid < 2 ? "1 mid buf: save, restart" : "2 mid bufs -> x3");
     if (em < m) return opt_stat(OPT_LIMITED, em == 3 ? "capped at x3" : "capped at x2");
     if (ohz == 100 && em == 3) return opt_stat(OPT_ACTIVE, "x3 (100 hz)");
     return opt_stat(OPT_ACTIVE, em == 4 ? "x4 (30 -> 120)" : em == 3 ? "x3 (40 -> 120)" : "x2");
