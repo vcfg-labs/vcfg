@@ -5,7 +5,8 @@ The core block of the header is compiled unchanged and run over images built her
 A. every form a pair takes is found once, with the right two addresses: a variable in .data, the immediate of
    mov r64, two mov immediates (stack, RIP-relative, register, with and without REX, height before width), an int64
    pair; what only looks like one is not: a compare, an unaligned pair in data, a lone 1920, a float pair, and the
-   fields 0x780 and 0x438 of a structure (B8..BF or C7 as the operand byte of a load, a compare, movss, lea, VEX).
+   fields 0x780 and 0x438 of a structure (B8..BF or C7 as the operand byte of a load, a compare, movss, lea, VEX),
+   and an address that holds these bytes (mov dword [rip + 0x780xxxx], 0).
 B. random images: the 16-byte steps find exactly what a byte-by-byte search finds, at every alignment and at the end.
 C. the scan of a writable segment stops in .bss and does not read past the stop (reading takes memory from the game).
 D. tag sizes: all 360 numbers differ, stay below 1920x1080, and survive an engine that rounds up to 16 x 8.
@@ -207,6 +208,14 @@ int main(void)
     one("after xor eax, eax", "31c0 bf 80070000 31c9 be 38040000", 33, 1, RS_IMM, 3, 10);
     one("after mov edi, eax", "89c7 be 80070000 89d1 ba 38040000", 33, 1, RS_IMM, 3, 10);
     one("after a call backwards", "e8112233ff bf 80070000 e8112233ff c7442410 38040000", 33, 1, RS_IMM, 6, 19);
+    /* 1920 inside an address: mov dword [rip + 0x780be02], 0 and mov dword [rip + 0x780bd7e], 0, then mov eax, 1080 */
+    one("addresses that read as mov esi / mov ebp, 1920", "c705 02be8007 00000000 488905 a7bd8007 c605 a8bd8007 00 c5f8110d 68bd8007 c705 7ebd8007 00000000 b8 38040000", 33, 1, 0, 0, 0);
+    one("the first byte of an address", "c705 be800700 00000000 b8 38040000", 33, 1, 0, 0, 0);
+    one("1080 inside an address", "bf 80070000 c705 02be3804 00000000", 33, 1, 0, 0, 0);
+    one("or [rip], imm / test [rip], imm / imul eax, [rip], imm", "810d 02be8007 00000000 f705 02be8007 00000000 6905 02be8007 00000000 b8 38040000", 33, 1, 0, 0, 0);
+    one("1920 stored at such an address", "c705 02be8007 80070000 c705 06be8007 38040000", 33, 1, RS_IMM, 6, 16);
+    one("a move right after mov [rip], imm", "c705 02be8007 00000000 be 80070000 b8 38040000", 33, 1, RS_IMM, 11, 16);
+    one("a move right after mov eax, [rip]", "8b05 02be8007 be 80070000 b8 38040000", 33, 1, RS_IMM, 7, 12);
     /* B */
     srand(7);
     uint32_t total = 0;

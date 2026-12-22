@@ -15619,6 +15619,7 @@ static void padhook_install(void)
 }
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
 #include "waitmap.h"        // WAITMAP dev census: what the game waits for between two flips (flag LOG_DIR/waitmap)
+#include "poke.h"           // POKE dev only: a few bytes of the game's image (flag LOG_DIR/poke)
 #include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
@@ -16635,6 +16636,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
+    pk_boot();           // dev build with LOG_DIR/poke only: a few bytes of the game's image (poke.h)
     wm_install();        // dev build with LOG_DIR/waitmap only: the waits of the game's threads (waitmap.h)
     upsrep_install();    // dev build with LOG_DIR/ups_report only: the display size the game is told (ups_report.h)
 #endif

@@ -43,9 +43,21 @@ static int rs_modrm(uint32_t op)
                                     0x6B, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8D };
     return memchr(with, (int)op, sizeof(with)) != 0;
 }
+// An address inside an instruction can hold the pattern too: C7 05 | 7E BD 80 07 | 00 00 00 00 is mov dword [rip +
+// 0x780BD7E], 0, and BD 80 07 00 00 in it reads as mov ebp, 1920. Only an instruction with an immediate of its own behind
+// the address has the two zero bytes; a write there would move the address.
+static int rs_in_rip(const uint8_t *o, size_t b)   // is o the first or second byte of such an address?
+{
+    for (size_t n = 2; n <= 3 && n <= b; n++) {
+        const uint8_t *q = o - n;   // opcode, ModR/M: mov [rip], imm / add, cmp ... [rip], imm / test [rip], imm / imul r, [rip], imm
+        if ((q[1] & 0xC7u) == 0x05u && (q[0] == 0xC7u || q[0] == 0x81u || q[0] == 0xF7u || q[0] == 0x69u)) return 1;
+    }
+    return 0;
+}
 static int rs_op(const uint8_t *o, const uint8_t *lo)
 {
     size_t b = (size_t)(o - lo);
+    if (rs_in_rip(o, b)) return 0;
     if (b >= 1 && rs_modrm(o[-1]) && (o[-1] >= 0x40u || b < 2 || !rs_modrm(o[-2]))) return 0;
     if (b >= 2 && o[-2] == 0x0Fu) return 0;                                  // two-byte opcode: movss, movzx, cvt
     return !(b >= 3 && o[-3] == 0xC5u) && !(b >= 4 && o[-4] == 0xC4u);       // the same with a VEX prefix
