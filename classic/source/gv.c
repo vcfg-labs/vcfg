@@ -6375,6 +6375,7 @@ static void gvs_tick(uint64_t now)
 #ifdef GVCAM_MAX_CAND
     if (__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
         g_scan_t_last = now;
+        g_scan_walk_seen = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);   // walks beside a found target are not search time
         return;
     }
 #endif

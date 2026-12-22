@@ -197,29 +197,8 @@ def gen(src: pathlib.Path, out: pathlib.Path) -> str:
     return "" if r.returncode == 0 else (r.stderr.strip().splitlines() or [f"rc {r.returncode}"])[-1]
 
 
-# Open defect of the generator, not of the shipped code (6ddead7): check_ft_liveness counts a buffer whose last reader is
-# the wait pass itself as alive while flow_t writes gmv_vec, so build.py refuses the layout that ships (lg0 of pc_out).
-# canvas_build never overlaps them: x3 skips the wait pass, x4 runs it and a barrier before flow_t. Until build.py is
-# corrected the headers are compared with the output of a copy that uses the end point of 0248741.
-FT_REFUSAL = "FT_USES gmv_vec overlap', 'pc', 'lg0'"
-FT_INCLUSIVE, FT_EXCLUSIVE = "if rng[0]<=wait_k<=rng[1] or", "if rng[0]<=wait_k<rng[1] or"
-
-
 def gen_tree(out: pathlib.Path) -> None:
     err = gen(tgw.ROOT / "classic" / "canvas", out)
-    if not err:
-        return
-    assert FT_REFUSAL in err, err
-    print("XFAIL build.py refuses the shipped layout with the shipped flags: " + err)
-    copy = out.parent / "src_tree"
-    shutil.rmtree(copy, ignore_errors=True)
-    shutil.copytree(tgw.ROOT / "classic" / "canvas", copy / "classic" / "canvas", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copy2(tgw.ROOT / "classic" / "gen_shaders.py", copy / "classic" / "gen_shaders.py")
-    b = copy / "classic" / "canvas" / "build.py"
-    text = b.read_text(encoding="utf-8")
-    assert text.count(FT_INCLUSIVE) == 1
-    b.write_text(text.replace(FT_INCLUSIVE, FT_EXCLUSIVE), encoding="utf-8")
-    err = gen(b.parent, out)
     assert not err, err
 
 

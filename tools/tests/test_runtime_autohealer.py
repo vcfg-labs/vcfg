@@ -218,6 +218,7 @@ static inline int cusa10249_audio_fix(void) {{
 }}
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
+#define vo_register_raw(h, s, a, n, at) HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *), h, s, a, n, at)   // upscale.h, nothing shared: straight on
 static struct {{ int mode; }} g_rs_cmd;   // render_scale.h, flag off
 static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) {{ (void)f; return a; }}
 static void flush_map_run(void) {{}}

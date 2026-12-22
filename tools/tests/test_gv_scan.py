@@ -35,6 +35,7 @@ SRC = prod.SRC
 GV = prod.GV
 LLVM = prod.LLVM
 OUT = ROOT / "build" / "tests" / "gv_scan"
+prod.OUT = OUT / "prod"   # its run() writes string.h / stdio.h there: not into test_gv_prod's folder
 
 
 def run_c(name: str, body: str) -> str:
@@ -204,14 +205,7 @@ int main(void)
     ASSERT(gv_mvfg_trusted(gen) && gvs_trusted_now());
     io_for(300); g_scan_walk_us += 5000000u; io_for(5);   /* 5 min trusted, 5 s of walk: no bound */
     ASSERT(!g_scan_done && !jseen("NONE"));
-    /* Open product defect (3e86c65): gvs_tick returns early while a target is identified (V.id) and moves only the clock
-       (g_scan_t_last), not g_scan_walk_seen, so the walk time spent beside a trusted target is charged to the CPU budget
-       at the first tick after it is lost. The clock below is checked with the counter where it should be. */
-    if (g_scan_walk_seen != g_scan_walk_us) {
-        printf("B XFAIL gvs_tick: %u ms of walk beside a trusted target would be charged to the search budget after a loss\n",
-               (unsigned)((g_scan_walk_us - g_scan_walk_seen) / 1000u));
-        g_scan_walk_seen = g_scan_walk_us;
-    }
+    ASSERT(g_scan_walk_seen == g_scan_walk_us);   /* walks beside a trusted target never count as search time */
     /* trusted, lost before the canvas confirmed it (no FOUND, nothing in gvcache): the clock goes on from 19 s of 60 */
     __atomic_add_fetch(&V.gen, 2u, __ATOMIC_ACQ_REL); V.id = 0;   /* a revoked target is not identified any more */
     ASSERT(!gvs_trusted_now());

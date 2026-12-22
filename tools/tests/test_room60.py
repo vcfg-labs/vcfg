@@ -13,19 +13,24 @@ of the pair reaches the ring two frames later.
   5  D 16: nothing fits: off within 2 s, short probes with a growing pause; D 13: generation comes back and stays.
   6  D 18 (the game alone makes 40 fps): FG stays on, the frames are not charged to it.
   8  MULTCAP: every tier too dear at x4 -> x2, not off; back to x4 only when the room holds its cost; flag off: as it was.
+  9  the slot planner on: the planned refresh of the pair's first generated frame counts, not two refreshes.
   7  FREE30: the 30 fps lock is released only when a verdict switched FG off; main.c: one sample per pair (the first
      generated frame of an x3 / x4 pair), both lock calls ask, the regime starts for a game of 40 fps or more.
 """
 from __future__ import annotations
 import os
 import pathlib
+import random
 import re
+import shutil
+import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 os.environ.setdefault("VCFG_TEST_OUT", str(ROOT / "build" / "tests" / "room60"))
 sys.path.insert(0, str(HERE))
+import cadence_rig as rig  # noqa: E402
 import test_gpu_governor as G  # noqa: E402
 
 MAIN = r"""
@@ -71,7 +76,7 @@ static void play(uint32_t d, uint64_t us)
            in_tier[0] / 1e6, in_tier[1] / 1e6, in_tier[2] / 1e6, in_tier[3] / 1e6, slow_us / 1e6, steps, cv_gov_tier);
 }
 /* the 30 fps class at 120 Hz, x4 chosen: the game's GPU work takes d, then the canvas; main.c applies the cap */
-static uint32_t capped; static uint64_t cap_t;
+static uint32_t capped, no_room; static uint64_t cap_t;
 static void frame30(uint32_t d)
 {
     static const uint32_t c4[4] = { 10900u, 9800u, 9000u, 0u }, c2[4] = { 5900u, 4000u, 3000u, 0u };
@@ -80,7 +85,7 @@ static void frame30(uint32_t d)
     uint64_t g = pm_t + d, m = pm_t + 4u * VB;
     while (m < g + c + 100u) m += VB;
     uint32_t dt = (uint32_t)(m - pm_t);
-    if (cv_gov_tier < CV_GOV_OFF) rm_push(&cv_room, rm_sample(pm_t, m, g, VB, 4u * VB));
+    if (cv_gov_tier < CV_GOV_OFF && !no_room) rm_push(&cv_room, rm_sample(pm_t, m, g, VB, 4u * VB));
     uint64_t a = sim_now;
     run_one(dt, c, 10u, 0.f);
     in_tier[cv_gov_tier] += sim_now - a;
@@ -110,7 +115,8 @@ int main(void)
     ASSERT((s & RM_LATE) && !(s & RM_OURS) && (s & RM_ROOM_MASK) == 7026u);
     s = rm_sample(100000u, 133368u, 118000u, VB, 2u * VB);           /* and one refresh more by our work */
     ASSERT((s & RM_LATE) && (s & RM_OURS));
-    ASSERT(!rm_sample(100000u, 99000u, 98000u, VB, 2u * VB) && !rm_sample(100000u, 400000u, 113700u, VB, 2u * VB));
+    ASSERT(rm_sample(300000u, 316684u, 298000u, VB, 2u * VB) == (RM_VALID | 18684u));   /* done before the pair before was shown */
+    ASSERT(!rm_sample(100000u, 99000u, 98000u, VB, 2u * VB) && !rm_sample(300000u, 316684u, 190000u, VB, 2u * VB) && !rm_sample(100000u, 400000u, 113700u, VB, 2u * VB));
 
     printf("2 CUSA01113:\n"); start(); play(13700u, 20 * S);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[2] > 19 * S && slow_us < S / 10 && !(tiers & 2u));
@@ -130,11 +136,15 @@ int main(void)
     ASSERT(cv_gov_tier != CV_GOV_OFF && in_tier[3] < 4 * S);
 
     printf("8 x4 too dear at 30 fps, x2 fits:\n"); start(); cv_gov_own60 = 0u; play30(24000u, 90 * S);
-    ASSERT(cv_gov_nm_cap == 1u && capped == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us < 40 * S);
+    ASSERT(cv_gov_nm_cap == 1u && capped == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us < 3 * S);
     play30(24000u, 200 * S);
     ASSERT(cv_gov_nm_cap == 1u && !capped && slow_us < S);       /* no way back while the room of x2 is too small for x4 */
     play30(15000u, 60 * S);
     ASSERT(cv_gov_nm_cap == 0u && slow_us < S);                  /* a lighter scene: the chosen multiplier again */
+    no_room = 1; start(); cv_gov_own60 = 0u; play30(24000u, 90 * S);   /* no samples: the verdict of the windows, x2 all the same */
+    ASSERT(cv_gov_nm_cap == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us > 5 * S && slow_us < 40 * S);
+    no_room = 0; start(); cv_gov_own60 = 0u; play30(35000u, 90 * S);   /* 24 fps by itself: x4 costs it one refresh more, x2 fits and is not charged */
+    ASSERT(cv_gov_nm_cap == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && in_tier[3] < 8 * S);
     start(); cv_gov_own60 = 0u; cv_gov_hfr60_on = 0; play30(24000u, 90 * S);
     ASSERT(cv_gov_nm_cap == 0u && cv_gov_off_all && cv_gov_tier == CV_GOV_OFF);   /* without the flag: as it was */
     /* FREE30: the 30 fps lock goes only with a verdict "off" of the 30 fps class, with the flag */
@@ -146,6 +156,64 @@ int main(void)
     return 0;
 }
 """
+
+
+SAMPLES = r"""
+#include <stdio.h>
+#include "room60.h"
+int main(void)
+{
+    unsigned long long pm, m, g, due; unsigned vb;
+    while (scanf("%llu %llu %llu %u %llu", &pm, &m, &g, &vb, &due) == 5) {
+        unsigned t = due > pm + vb && due - pm < 200000u ? (unsigned)(due - pm) : 0u;     /* as main.c */
+        unsigned s = rm_sample(pm, m, g, vb, t);
+        printf("%d %u\n", !s ? -1 : (s & RM_OURS) ? 2 : (s & RM_LATE) ? 1 : 0, s & RM_ROOM_MASK);
+    }
+    return 0;
+}
+"""
+
+
+def planner() -> None:
+    """9: the slot planner on, both flip paths: the real planner and pacers of main.c on the virtual console. Pairs as the monitor
+    sees them, once with the planned refresh and once with the fixed one of the plain regime."""
+    exe = rig.build()
+    c, sexe = exe.with_name("room.c"), exe.with_name("room.exe")
+    c.write_text(SAMPLES, encoding="utf-8")
+    subprocess.run([shutil.which("clang") or shutil.which("cc"), "-O1", "-w", "-I", str(ROOT / "classic" / "source"), str(c), "-o", str(sexe)], check=True)
+    n, first, fixed_steps = 700, 150, 0
+
+    def play(fps, noise, cost, vout, late_gpu=0.0):
+        rnd, t = random.Random(7), 1e6 / fps
+        own = t - (6000.0 + cost if vout else 0.0) - 300.0           # on the vout path the hook waits for our work: the game has room for it
+        tr = [(max(500.0, own + rnd.uniform(-noise, noise) * 1e3), 6000.0) for _ in range(n)]
+        r = rig.run(exe, 120, tr, mult=5, nmid=4, slotplan=4, vout=vout, no_vec=1, c1=cost + late_gpu, c2=cost + late_gpu, c3=cost + late_gpu,
+                    limit_us=t if not noise else 0)
+        shown = {f: int(3000 + v * r.vb_us) for f, kind, v, _ in r.shown if kind == 1}
+        base = rig.metrics(rig.run(exe, 120, tr, mult=5, nmid=4, slotplan=4, vout=vout, no_vec=1, c1=100, c2=100, c3=100,
+                                   limit_us=t if not noise else 0), first, n - 10)["fps"]
+        rows = [(k, shown[k - 1], shown[k], int(r.game[k][2] - cost - late_gpu), r.due[k]) for k in range(first, n - 5) if k in shown and k - 1 in shown]
+        res = []
+        for plan in (1, 0):
+            use = [x for x in rows if x[4]] if plan else rows
+            inp = "\n".join(f"{pm} {m} {g} {int(r.vb_us)} {due if plan else pm + 2 * int(r.vb_us)}" for _, pm, m, g, due in use)
+            out = subprocess.run([str(sexe)], input=inp, text=True, capture_output=True, check=True).stdout.split("\n")
+            s = [int(x.split()[0]) for x in out if x]
+            s = [x for x in s if x >= 0]
+            steps = sum(s[i:i + 8].count(2) >= 5 for i in range(len(s) - 8)) + sum(s[i:i + 24].count(2) >= (10 if plan else 4) for i in range(len(s) - 24))
+            res.append((len(s), s.count(2), steps))
+        return rig.metrics(r, first, n - 10)["fps"], base, res
+
+    for vout in (0, 1):
+        for fps in (30, 40, 45, 50, 55, 60):
+            for noise in (0, 1.5, 3):
+                f, base, ((ns, ours, steps), (nf, fo, fs)) = play(fps, noise, 3400.0, vout)
+                kept = f > 0.985 * base
+                fixed_steps += kept and fs > 0
+                assert ns > 0.8 * (n - first - 5), ("samples", vout, fps, noise, ns)
+                assert not kept or steps == 0, ("a game at its own rate is told to step down", vout, fps, noise, f, base, ours, ns)
+    assert fixed_steps >= 8, "the fixed refresh would have been good enough"
+    print(f"9 slot planner: on-time games never step down with the planned refresh ({fixed_steps} of 36 cases did with the fixed one)")
 
 
 def wiring() -> None:
@@ -167,6 +235,7 @@ def wiring() -> None:
 def main() -> None:
     G.C_BODY = G.C_BODY[:G.C_BODY.index("int main(int argc, char **argv)")] + MAIN
     print(G.run_lli(G.build_bin()), end="")
+    planner()
     wiring()
     print("test_room60: OK")
 

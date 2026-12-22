@@ -26,6 +26,7 @@ _spec = importlib.util.spec_from_file_location("test_camtrust", HERE / "test_cam
 CT = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CT)
 T = CT.T
+T.own_out("camlive")
 SRC = T.SRC
 INC = CT.INC
 
@@ -1153,7 +1154,7 @@ static uint32_t g_sum_cmax = 0, g_zero_cand_scans = 0, g_zero_cand_gp = 0, g_sum
 static int g_sum_said = 0, g_zero_slow = 0, g_stale = 0, g_verdict_cnt = 0;
 static uint64_t g_zero_slow_z = 0;
 static volatile uint32_t g_verdict_req = 0, g_lock = 0, g_gvc_game_n = 0;
-static uint64_t g_scan_t_last = 0;
+static uint64_t g_scan_t_last = 0; static uint64_t g_scan_walk_us, g_scan_walk_seen;
 static char g_title[16] = "CUSA00207", g_appver[8] = "01.09";
 static struct {{ int ok, c_ok, c_pend, id; uint64_t addr; }} V;
 static struct {{ volatile int ok; uint32_t gen, found, mem_frames; uint64_t addr, mem_addr; int zrev, seeded, mem_good, id; pm4_desc_t d; uint32_t w, h, id_miss, drs_w, drs_h, drs_n; }} Z;
@@ -1543,7 +1544,7 @@ static int g_taa_found = 0, g_mvfg = 1, g_scan_done = 0, g_probe_idle = 0, g_sca
 static volatile int g_search_slow = 0, g_search_locked = 0, g_sum_found_req = 0;
 static uint32_t g_sum_cmax = 0, g_zero_cand_scans = 0, g_zero_cand_gp = 0;
 static int g_sum_said = 0, g_zero_slow = 0, g_stale = 0;
-static uint64_t g_zero_slow_z = 0, g_scan_t_last = 0;
+static uint64_t g_zero_slow_z = 0, g_scan_t_last = 0, g_scan_walk_us, g_scan_walk_seen;
 static volatile uint32_t g_verdict_req = 0, g_lock = 0;
 static char g_title[16] = "CUSA00207", g_appver[8] = "01.09";
 static struct {{ int ok, c_ok, c_pend, id; uint64_t addr; }} V;

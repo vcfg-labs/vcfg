@@ -7214,8 +7214,13 @@ static void safe_try_activate(uint32_t handle)
     size_t cv_pool_extra = 0u;
     if (g_canvas_mode) {
         if (!g_pre_work && !(g_cv_np & CV_NP_SCRATCH)) cv_pool_extra += cv_pool_need();
-        if (!g_pre_gpu) cv_pool_extra += GPU_SZ;
-        if (!cv_ctl) cv_pool_extra += CV_CTL_BYTES;
+        // np_slim puts control + base into FlexibleMemory first (np_slim_ctl_flex, the same test): not DirectMemory then
+        int own_flex = 0;
+#ifdef VCFG_NETPOOL
+        own_flex = g_np_slim && g_cv_np && g_np_slim_own_flex;
+#endif
+        if (!g_pre_gpu && !own_flex) cv_pool_extra += GPU_SZ;
+        if (!cv_ctl && !own_flex) cv_pool_extra += CV_CTL_BYTES;
 #ifdef VCFG_NETPOOL
         if (g_cv_np && !(g_cv_np & CV_NP_HISTORY) && !g_cv_hist)
             cv_pool_extra += (size_t)(CV_CODE_OFFSET - CV_HISTORY_OFFSET);
@@ -9338,6 +9343,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
 static void upsrep_dump_io(uint64_t now);   // ups_report.h
 static void upm_io(uint64_t now);           // ups_meter.h
 #endif
+static void rs_io_tick(uint64_t now);   // render_scale.h
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9377,6 +9383,7 @@ static void *io_thread(void *arg)
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
 #endif
+        rs_io_tick(sceKernelGetProcessTime());   // render_scale.h: Unreal 4 mode of the flag LOG_DIR/render_scale
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
@@ -9831,7 +9838,10 @@ static void *mon_thread(void *arg)
                 if (cv_gov_hfr60_on && rm_pm && g_lp.frames != rm_f && g_lp.pg < g_lp.pe) {   // ROOM60: one sample per pair
                     uint32_t rm_vb = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED);
                     uint32_t rm_ps = __atomic_load_n(&cv_gov_own60, __ATOMIC_RELAXED) ? 2u : __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
-                    if (rm_vb < 12500u) rm_push(&cv_room, rm_sample(rm_pm, g_lp.pm, g_lp.pg, rm_vb, (rm_ps < 2u ? 2u : rm_ps) * rm_vb));
+                    uint32_t rm_t = (rm_ps < 2u ? 2u : rm_ps) * rm_vb;
+                    uint64_t rm_due = __atomic_load_n(&cv_rm_due[(uint32_t)fs.currentBuffer & 31u], __ATOMIC_RELAXED);
+                    if (rm_due) rm_t = rm_due > rm_pm + rm_vb && rm_due - rm_pm < 200000u ? (uint32_t)(rm_due - rm_pm) : 0u;   // slot planner; 0: no sample
+                    if (rm_vb < 12500u) rm_push(&cv_room, rm_sample(rm_pm, g_lp.pm, g_lp.pg, rm_vb, rm_t));
                 }
             }
             last_count = fs.count;
@@ -12492,6 +12502,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         // under the planner the governor sees one class: a pair of another length is not a new regime
                         cv_gov_n_mids = sp_on ? SP_M_MAX : nm_out;
                         cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+                        cv_gov_planned = (uint32_t)sp_on;   // ROOM60: the refresh this pair's first generated frame is planned for
+                        __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                         __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
                         if (nm_out > 1u)
@@ -13420,6 +13432,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     cv_gov_vb_us = vblank_period_us();
                     cv_gov_n_mids = sp_on ? SP_M_MAX : nm_out;
                     cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+                    cv_gov_planned = (uint32_t)sp_on;   // ROOM60: as in the other hook
+                    __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                     uint32_t mid = mids_i[0];
                     if (nm_out > 1u)
@@ -15791,7 +15805,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     beta_ini_note();                      // BETADEF: post_budget / late_tail / fade_hi defaults after BETAHEAL + their line
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
     mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
+#ifdef VCFG_NETPOOL
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+#endif
     // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
     cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
     if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");

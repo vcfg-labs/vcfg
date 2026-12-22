@@ -4,7 +4,9 @@
 //   scan               list the candidates into LOG_DIR/rscale-<TITLE>.txt, write nothing
 //   tag [lo hi]        give every candidate (or number lo..hi) a size of its own a little below 1920x1080: the render
 //                      targets the PM4 scanner sees then name the candidate that made them (rs_tag / rs_untag)
-//   set <n> <w>x<h>    write one candidate (repeat " <n>" for several: "set 3,7 1280x720")
+//   set <n> <w>x<h>    write one candidate (several: "set 3,7 1280x720")
+//   pct <p>            Unreal Engine 4: hold the engine's own r.ScreenPercentage at p (25..100). The scan-out and the HUD
+//                      stay as they are. Read again every second: another number takes effect in the running game
 // A candidate is a place in the game's own image that holds the pair 1920, 1080: two neighbouring int32 (a table or a
 // variable), one 8-byte immediate, or two 4-byte immediates of mov instructions close together. The pattern only
 // proposes; the measured target sizes decide.
@@ -19,6 +21,7 @@ enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an inst
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
+    uint8_t ro;         // its segment is not writable (code, constants, relocated data): open the page before a write
     uint16_t h_val;     // 1080 or 1088 (the height rounded up to whole tiles)
 } RsCand;
 typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
@@ -85,12 +88,12 @@ static void rs_look(RsList *l, const uint8_t *p, const uint8_t *lo, const uint8_
         if (q >= lo && rs_is_h(rs_u32(q)) && rs_mov_imm(q, lo)) { rs_add_imm(l, p, q, seg, rs_u32(q)); return; }
     }
 }
-// The first 16-byte step at or after a that may hold the bytes 80 07 at one of its 16 offsets; steps while a < end and
+// The first 16-byte step at or after a that may hold the bytes b0 b1 at one of its 16 offsets; steps while a < end and
 // reads up to 16 bytes past the last step. In assembly because this file is built without optimization, and the scan
 // (up to 170 MB of code) is time the player waits.
-static const uint8_t *rs_step(const uint8_t *a, const uint8_t *end, uint32_t *mask)
+static const uint8_t *rs_step(const uint8_t *a, const uint8_t *end, uint32_t b0, uint32_t b1, uint32_t *mask)
 {
-    const uint64_t c0 = 0x8080808080808080ull, c1 = 0x0707070707070707ull;
+    const uint64_t c0 = 0x0101010101010101ull * b0, c1 = 0x0101010101010101ull * b1;
     uint32_t m = 0;
     __asm__ volatile(
         "movq %3, %%xmm4\n\tpunpcklqdq %%xmm4, %%xmm4\n\t"
@@ -112,7 +115,7 @@ static void rs_scan(RsList *l, const uint8_t *a, size_t n, const uint8_t *lo, co
     if (fast > end) fast = end;
     while (a < fast) {
         uint32_t m = 0;
-        a = rs_step(a, fast, &m);
+        a = rs_step(a, fast, 0x80u, 0x07u, &m);
         if (!m) break;
         for (int k = 0; k < 16; k++)
             if ((m >> k & 1u) && a + k < end && rs_u32(a + k) == 1920u) rs_look(l, a + k, lo, hi, text, seg);
@@ -126,6 +129,7 @@ static void rs_scan(RsList *l, const uint8_t *a, size_t n, const uint8_t *lo, co
 static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int writable, int seg)
 {
     size_t off = 0, zeros = 0;
+    uint32_t was = l->n;
     while (off < len) {
         size_t n = len - off < 0x4000u ? len - off : 0x4000u;
         if (writable) {
@@ -133,7 +137,7 @@ static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int
             size_t k = 0;
             while (k < n / 8u && !q[k]) k++;
             zeros = k == n / 8u ? zeros + n : 0;
-            if (zeros >= RS_ZERO_STOP) return off;
+            if (zeros >= RS_ZERO_STOP) break;
             if (zeros) { off += n; continue; }
         } else {
             n = len - off;
@@ -141,6 +145,7 @@ static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int
         rs_scan(l, lo + off, n, lo, lo + len, text, seg);
         off += n;
     }
+    for (uint32_t k = was; k < l->n; k++) l->c[k].ro = !writable;
     return off;
 }
 // Size number k of the tag start: 18 widths x 20 heights, all below 1920x1080 and far enough apart to survive an
@@ -164,7 +169,100 @@ static int rs_still(const RsCand *c)   // the original bytes are still there
 {
     return rs_u32((const uint8_t *)c->w) == 1920u && rs_u32((const uint8_t *)c->h) == c->h_val;
 }
-typedef struct { int mode; uint32_t lo, hi, w, h, nset; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set
+static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
+{
+    if (!rs_still(c)) return 0;
+    uintptr_t a = c->w < c->h ? c->w : c->h, e = (c->w > c->h ? c->w : c->h) + 4u;
+    if (c->ro && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
+    memcpy((void *)c->w, &w, 4);
+    memcpy((void *)c->h, &h, 4);
+    return rs_u32((const uint8_t *)c->w) == w && rs_u32((const uint8_t *)c->h) == h;
+}
+// UNREAL ENGINE 4. The render scale is the console variable r.ScreenPercentage. The game's start-up code makes a static
+// object for it: "lea rsi, [name]; lea rdi, [object]; call", or the same inlined with stores into the object. The object
+// is { vtable, variable *, value * }, the value two floats inside the variable (game thread, render thread). So: the name
+// in the read-only data, the code that takes its address, the writable addresses that code names; and once the start-up
+// code has run, the one of them that has this shape. Nothing in the code is changed, only the two floats are held.
+#define RS_UE_MAX 32
+#define RS_UE_NAMES 8   // a linker that does not merge strings leaves one copy per source file that uses the name
+typedef struct {
+    uintptr_t name[RS_UE_NAMES];
+    uintptr_t at[RS_UE_MAX];      // writable addresses near a use, the nearest first
+    uint32_t n, names, uses;
+} RsUe;
+static void rs_ue_name(RsUe *u, const uint8_t *a, const uint8_t *hi)
+{
+    static const char name[] = "r.ScreenPercentage";   // UTF-16 in the game, with its end
+    const uint8_t *end = hi - 2 * sizeof(name) - 16;
+    while (a < end) {
+        uint32_t m = 0;
+        a = rs_step(a, end, 0x00u, 0x2Eu, &m);   // the high byte of 'r' and the '.': rarer than a letter and its 0
+        if (!m) break;
+        for (int k = 0; k < 16; k++) {
+            if (!(m >> k & 1u)) continue;
+            const uint8_t *p = a + k - 1;
+            size_t i = 0;
+            while (i < sizeof(name) && p[2 * i] == (uint8_t)name[i] && p[2 * i + 1] == 0u) i++;
+            if (i == sizeof(name) && u->names < RS_UE_NAMES) u->name[u->names++] = (uintptr_t)p;
+        }
+        a += 16;
+    }
+}
+// The address a "lea / mov r64, [rip + d32]" or "mov [rip + d32], r64" at p names, 0 = none.
+static uintptr_t rs_rip(const uint8_t *p)
+{
+    if ((p[0] & 0xFBu) != 0x48u || (p[1] != 0x8Du && p[1] != 0x89u && p[1] != 0x8Bu) || (p[2] & 0xC7u) != 0x05u) return 0;
+    return (uintptr_t)p + 7u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p + 3);
+}
+static void rs_ue_near(RsUe *u, const uint8_t *q, uintptr_t wlo, uintptr_t whi)
+{
+    uintptr_t t = rs_rip(q);
+    if (t < wlo || t >= whi || (t & 7u)) return;
+    for (uint32_t i = 0; i < u->n; i++) if (u->at[i] == t) return;
+    if (u->n < RS_UE_MAX) u->at[u->n++] = t;
+}
+// Every use of the name in the code [lo, hi); [wlo, whi) = the writable segment.
+static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi)
+{
+    for (uint32_t rex = 0x48u; rex <= 0x4Cu; rex += 4u) {
+        const uint8_t *a = lo, *end = hi - lo > 64 ? hi - 32 : lo;
+        while (a < end) {
+            uint32_t m = 0;
+            a = rs_step(a, end, rex, 0x8Du, &m);
+            if (!m) break;
+            for (int k = 0; k < 16; k++) {
+                const uint8_t *p = a + k;
+                if (!(m >> k & 1u)) continue;
+                uintptr_t t = rs_rip(p);
+                uint32_t i = 0;
+                while (i < u->names && u->name[i] != t) i++;
+                if (i == u->names) continue;
+                u->uses++;
+                for (int d = 4; d <= 160; d++) {
+                    if (p + d + 7 <= hi) rs_ue_near(u, p + d, wlo, whi);
+                    if (d <= 96 && p - d >= lo) rs_ue_near(u, p - d, wlo, whi);
+                }
+            }
+            a += 16;
+        }
+    }
+}
+// The two floats, when one of the addresses is (a field of) the finished object; 0 = not yet, or none of them is.
+static volatile float *rs_ue_value(const RsUe *u, int (*readable)(uintptr_t va, size_t len))
+{
+    for (uint32_t i = 0; i < u->n; i++)
+        for (uintptr_t f = 0; f <= 16u; f += 8u) {
+            uintptr_t o = u->at[i] - f, var, val;
+            if (!readable(o, 24)) continue;
+            memcpy(&var, (const void *)(o + 8u), 8);
+            memcpy(&val, (const void *)(o + 16u), 8);
+            if ((var & 7u) || (val & 3u) || val <= var || val - var >= 0x200u || !readable(var, 8) || !readable(val, 8)) continue;
+            const volatile float *v = (const volatile float *)val;
+            if (v[0] >= 25.0f && v[0] <= 200.0f && v[1] >= 25.0f && v[1] <= 200.0f) return (volatile float *)val;
+        }
+    return 0;
+}
+typedef struct { int mode; uint32_t lo, hi, w, h, nset, pct; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set, 4 pct
 static const char *rs_num(const char *s, uint32_t *v)
 {
     while (*s == ' ') s++;
@@ -181,6 +279,8 @@ static void rs_parse(const char *s, RsCmd *c)
         c->mode = 2;
         const char *q = rs_num(s + 3, &c->lo);
         if (q) rs_num(q, &c->hi);
+    } else if (!strncmp(s, "pct", 3)) {
+        if (rs_num(s + 3, &c->pct) && c->pct >= 25u && c->pct <= 100u) c->mode = 4;
     } else if (!strncmp(s, "set", 3)) {
         const char *q = s + 2;
         uint32_t v;
@@ -199,6 +299,7 @@ static void rs_parse(const char *s, RsCmd *c)
 static int vcfg_va_readable(uintptr_t va, size_t len);   // main.c, next to plugin_load
 static RsList g_rs;
 static RsCmd g_rs_cmd;
+static RsUe g_rs_ue;
 static int g_rs_fd = -1;
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
@@ -210,25 +311,60 @@ static void rs_log(const char *fmt, ...)
     va_end(ap);
     if (g_rs_fd >= 0 && n > 0) sceKernelWrite(g_rs_fd, b, n < (int)sizeof(b) ? (size_t)n : sizeof(b) - 1u);
 }
-static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
+static int rs_flag(RsCmd *c)   // 0 = no flag file
 {
-    if (!rs_still(c)) return 0;
-    uintptr_t a = c->w < c->h ? c->w : c->h, e = (c->w > c->h ? c->w : c->h) + 4u;
-    if (c->seg == 0 && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
-    memcpy((void *)c->w, &w, 4);
-    memcpy((void *)c->h, &h, 4);
-    return rs_u32((const uint8_t *)c->w) == w && rs_u32((const uint8_t *)c->h) == h;
+    static char t[96];   // plugin_load first, then the io thread only
+    int fd = sceKernelOpen(LOG_DIR "/render_scale", 0, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
+    sceKernelClose(fd);
+    t[n > 0 ? n : 0] = 0;
+    rs_parse(t, c);
+    return 1;
+}
+// The Unreal 4 part of the start: the name, its uses, the writable addresses near them.
+static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
+{
+    uint64_t t0 = sceKernelGetProcessTime();
+    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
+    uintptr_t wlo = 0, whi = 0;
+    for (uint32_t s = 0; s < mi->segmentCount && s < 4u; s++) {
+        const uint8_t *lo = (const uint8_t *)mi->segmentInfo[s].address;
+        size_t len = mi->segmentInfo[s].size;
+        if (len <= 256u || !vcfg_va_readable((uintptr_t)lo, 16)) continue;
+        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; }
+        else rs_ue_name(&g_rs_ue, lo, lo + len);
+    }
+    if (g_rs_ue.names && whi) rs_ue_uses(&g_rs_ue, text, text + mi->segmentInfo[0].size, wlo, whi);
+    rs_log("unreal 4: %u names, %u uses, %u addresses near them, %u us\n", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n,
+           (unsigned)(sceKernelGetProcessTime() - t0));
+}
+// io thread, every pass; mode "pct" only: the flag again once a second, the variable when the game has made it.
+static void rs_io_tick(uint64_t now)
+{
+    static uint64_t next;
+    static volatile float *val;
+    static float own;   // the game's own value
+    static uint32_t told;
+    if (g_rs_cmd.mode != 4 || !g_rs_ue.n || now < next) return;
+    next = now + 1000000ull;
+    RsCmd c;
+    uint32_t pct = rs_flag(&c) && c.mode == 4 ? c.pct : 0u;
+    if (!val) {
+        val = rs_ue_value(&g_rs_ue, vcfg_va_readable);
+        if (!val) return;
+        own = val[0];
+        lg("RSCALE: r.ScreenPercentage found, the game's own value %.1f\n", (double)own);
+    }
+    float want = pct ? (float)pct : own;
+    if (val[0] != want || val[1] != want) { val[0] = want; val[1] = want; }
+    if (told != pct + 1u) { told = pct + 1u; lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want); }
 }
 // plugin_load, after the hooks
 static void rs_boot(void)
 {
     static char t[96];
-    int fd = sceKernelOpen(LOG_DIR "/render_scale", 0, 0);
-    if (fd < 0) return;
-    long tn = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
-    sceKernelClose(fd);
-    t[tn > 0 ? tn : 0] = 0;
-    rs_parse(t, &g_rs_cmd);
+    if (!rs_flag(&g_rs_cmd)) return;
     if (!g_rs_cmd.mode) { STAGE("RSCALE: " LOG_DIR "/render_scale not understood, nothing done"); return; }
     static OrbisKernelModule list[256];
     static OrbisKernelModuleInfo mi;
@@ -245,7 +381,8 @@ static void rs_boot(void)
     g_rs_fd = sceKernelOpen(t, 0x601, 0666);
     uint64_t t0 = sceKernelGetProcessTime();
     uintptr_t base = (uintptr_t)mi.segmentInfo[0].address;
-    for (uint32_t s = 0; s < mi.segmentCount && s < 4u; s++) {
+    if (g_rs_cmd.mode == 1 || g_rs_cmd.mode == 4) rs_ue_boot(&mi);
+    for (uint32_t s = 0; g_rs_cmd.mode != 4 && s < mi.segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi.segmentInfo[s].address;
         size_t len = mi.segmentInfo[s].size, done = 0;
         int prot = mi.segmentInfo[s].prot;

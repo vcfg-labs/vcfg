@@ -111,6 +111,14 @@ def find_toolchain():
     raise RuntimeError("no C compiler found")
 
 
+def own_out(suite: str) -> None:
+    """A suite that borrows run_c calls this with its own name: main() below deletes this suite's folder at the end, and
+    with it the files of whoever compiled there at the same time."""
+    global OUT
+    if "VCFG_TEST_OUT" not in os.environ:
+        OUT = ROOT / "build" / "tests" / suite
+
+
 def run_c(name: str, body: str, opt: str = "-O1", extra: tuple = ()) -> str:
     OUT.mkdir(parents=True, exist_ok=True)
     src = OUT / f"{name}.c"
