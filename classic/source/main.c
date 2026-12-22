@@ -12147,12 +12147,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
 #if VCFG_DEV_REMOTE
-    UpsList um0, um1;
-    if (g_upm.on && upm_head(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
+    UpsList um0;
+    if (g_upm.on && upm_wrap(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
         dcb = um0.d; dcbSz = um0.s; if (ccb) ccb = um0.c; if (ccbSz) ccbSz = um0.cs;
-    }
-    if (g_upm.on && upm_end(&um1, &count, dcb, dcbSz, ccb, ccbSz)) {
-        dcb = um1.d; dcbSz = um1.s; if (ccb) ccb = um1.c; if (ccbSz) ccbSz = um1.cs;
     }
 #endif
     UpsList upf;
