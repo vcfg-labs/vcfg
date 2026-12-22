@@ -689,8 +689,8 @@ class TestT6HeadHoleFix(unittest.TestCase):
         self.assertIn(mf8_st["vgprs"], (60, 61), f"mf8 VGPRs unexpected: {mf8_st}")
         self.assertEqual(mf8_st["scratch"], 0, f"mf8 scratch non-zero: {mf8_st}")
 
-        self.assertIn(warp8_st["dwords"], (2840, 2847, 2955), f"warp8 dwords unexpected: {warp8_st}")
-        self.assertEqual(warp8_st["vgprs"], 61, f"warp8 VGPRs must match 2d032b1 (61): {warp8_st}")
+        self.assertIn(warp8_st["dwords"], (2858,), f"warp8 dwords unexpected: {warp8_st}")
+        self.assertEqual(warp8_st["vgprs"], 63, f"warp8 VGPRs must match 2bc964e (1080p mid; 61 before it): {warp8_st}")
         self.assertEqual(warp8_st["scratch"], 0, f"warp8 scratch non-zero: {warp8_st}")
 
     @unittest.skipUnless(SEQ5_DIR.exists() and SEQ4_DIR.exists(), "seq5/seq4 captures not present")
