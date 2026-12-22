@@ -1295,7 +1295,8 @@ def static_checks() -> None:
 
     vout = main_c[main_c.index("int32_t sceVideoOutSubmitFlip_hook("):]
     vout = vout[:vout.index("\n}\n") + 3]
-    assert vout.count("if (!gv_search_locked()) prof_flip();") == 2
+    # the hibernation gate, a missed upscale, the plain flip; none of them without the lock
+    assert vout.count("if (!gv_search_locked()) prof_flip();") == vout.count("prof_flip();") == 3
 
     assert "SEARCH -> LOCKED: scanners off (walk, gvp, pairs, profile, cam)" in gv_c
     assert "LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)" in gv_c
