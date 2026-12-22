@@ -11,6 +11,8 @@ D. tag sizes: all 360 numbers differ, stay below 1920x1080, and survive an engin
 E. the command line of the flag file: scan / tag / set / pct, and nothing for anything else.
 F. Unreal 4, an image in small: from the name r.ScreenPercentage to the two floats of its variable, for both forms of
    the start-up code; nothing before that code ran, for a longer name, a neighbouring variable or a wrong shape.
+G. the write: a candidate in a segment without write permission, whatever its number, gets its page opened first (real
+   page rights: without that the test program dies); a refused page or changed bytes = nothing written.
 """
 import json
 import pathlib
@@ -29,6 +31,16 @@ T = r"""
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+__declspec(dllimport) void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
+__declspec(dllimport) int VirtualProtect(void *, size_t, unsigned long, unsigned long *);
+#define VM_PROT_ALL 7
+static int opened, refuse;
+static int sceKernelMprotect(const void *a, size_t n, int prot)      /* the console's call on the PC's real page rights */
+{
+    unsigned long old;
+    opened++;
+    return refuse || prot != VM_PROT_ALL || !VirtualProtect((void *)a, n, 0x40, &old) ? -1 : 0;
+}
 %s
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -194,6 +206,26 @@ int main(void)
     CHECK(rs_untag(1920, 1080) == -1 && rs_untag(1920, 1088) == -1 && rs_untag(1280, 720) == -1 && rs_untag(960, 540) == -1, "a normal size reads as a tag");
     /* F */
     unreal();
+    /* G: one pair in each kind of segment; the page rights are real, a write to a closed page ends this program */
+    static const struct { const char *name; int text, writable, seg; unsigned long page; } sg[4] = {
+        { "code", 1, 0, 0, 0x20 }, { "data", 0, 1, 1, 0x04 }, { "relocated data", 0, 0, 2, 0x02 }, { "data as segment 0", 0, 1, 0, 0x04 } };
+    for (int i = 0; i < 4; i++) {
+        unsigned long old;
+        uint8_t *m = VirtualAlloc(0, 0x4000, 0x3000, 0x04);
+        memcpy(m + 0x100, "\x80\x07\0\0\x38\x04\0\0", 8);
+        VirtualProtect(m, 0x4000, sg[i].page, &old);
+        memset(&L, 0, sizeof(L)); opened = 0;
+        rs_segment(&L, m, 0x4000, sg[i].text, sg[i].writable, sg[i].seg);
+        CHECK(L.n == 1u, "%%s: %%u candidates", sg[i].name, L.n);
+        if (L.n != 1u) continue;
+        if (!sg[i].writable) {
+            refuse = 1; CHECK(!rs_write(&L.c[0], 1280, 720) && rs_u32(m + 0x100) == 1920u, "%%s: written without the right", sg[i].name); refuse = 0;
+        }
+        opened = 0;
+        CHECK(rs_write(&L.c[0], 1280, 720) && rs_u32(m + 0x100) == 1280u && rs_u32(m + 0x104) == 720u, "%%s: not written", sg[i].name);
+        CHECK(opened == !sg[i].writable, "%%s: page opened %%d times", sg[i].name, opened);
+        CHECK(!rs_write(&L.c[0], 1600, 900) && rs_u32(m + 0x100) == 1280u, "%%s: written over other bytes", sg[i].name);
+    }
     /* E */
     RsCmd c;
     rs_parse("scan\n", &c); CHECK(c.mode == 1, "scan");

@@ -21,6 +21,7 @@ enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an inst
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
+    uint8_t ro;         // its segment is not writable (code, constants, relocated data): open the page before a write
     uint16_t h_val;     // 1080 or 1088 (the height rounded up to whole tiles)
 } RsCand;
 typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
@@ -128,6 +129,7 @@ static void rs_scan(RsList *l, const uint8_t *a, size_t n, const uint8_t *lo, co
 static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int writable, int seg)
 {
     size_t off = 0, zeros = 0;
+    uint32_t was = l->n;
     while (off < len) {
         size_t n = len - off < 0x4000u ? len - off : 0x4000u;
         if (writable) {
@@ -135,7 +137,7 @@ static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int
             size_t k = 0;
             while (k < n / 8u && !q[k]) k++;
             zeros = k == n / 8u ? zeros + n : 0;
-            if (zeros >= RS_ZERO_STOP) return off;
+            if (zeros >= RS_ZERO_STOP) break;
             if (zeros) { off += n; continue; }
         } else {
             n = len - off;
@@ -143,6 +145,7 @@ static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int
         rs_scan(l, lo + off, n, lo, lo + len, text, seg);
         off += n;
     }
+    for (uint32_t k = was; k < l->n; k++) l->c[k].ro = !writable;
     return off;
 }
 // Size number k of the tag start: 18 widths x 20 heights, all below 1920x1080 and far enough apart to survive an
@@ -165,6 +168,15 @@ static int rs_untag(uint32_t w, uint32_t h)
 static int rs_still(const RsCand *c)   // the original bytes are still there
 {
     return rs_u32((const uint8_t *)c->w) == 1920u && rs_u32((const uint8_t *)c->h) == c->h_val;
+}
+static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
+{
+    if (!rs_still(c)) return 0;
+    uintptr_t a = c->w < c->h ? c->w : c->h, e = (c->w > c->h ? c->w : c->h) + 4u;
+    if (c->ro && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
+    memcpy((void *)c->w, &w, 4);
+    memcpy((void *)c->h, &h, 4);
+    return rs_u32((const uint8_t *)c->w) == w && rs_u32((const uint8_t *)c->h) == h;
 }
 // UNREAL ENGINE 4. The render scale is the console variable r.ScreenPercentage. The game's start-up code makes a static
 // object for it: "lea rsi, [name]; lea rdi, [object]; call", or the same inlined with stores into the object. The object
@@ -290,15 +302,6 @@ static void rs_log(const char *fmt, ...)
     int n = vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
     if (g_rs_fd >= 0 && n > 0) sceKernelWrite(g_rs_fd, b, n < (int)sizeof(b) ? (size_t)n : sizeof(b) - 1u);
-}
-static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
-{
-    if (!rs_still(c)) return 0;
-    uintptr_t a = c->w < c->h ? c->w : c->h, e = (c->w > c->h ? c->w : c->h) + 4u;
-    if (c->seg == 0 && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
-    memcpy((void *)c->w, &w, 4);
-    memcpy((void *)c->h, &h, 4);
-    return rs_u32((const uint8_t *)c->w) == w && rs_u32((const uint8_t *)c->h) == h;
 }
 static int rs_flag(RsCmd *c)   // 0 = no flag file
 {
