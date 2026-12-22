@@ -444,6 +444,8 @@ static volatile int g_mem_hibernating = 0;
 {state}
 static struct {{ int ladder, rate_changes; }} g_vs;   // the session summary (vcfg_session.h)
 static uint32_t fg_eff_mult_now(void) {{ return 2u; }}
+// the slot planner (feat120, flag file) is off here: test_slot_plan, test_cadence_table
+static int slotplan_on(void) {{ return 0; }}
 {small_fns}
 {beta_flags}
 static int g_ss_held = 0, g_np_slim_own_flex = 0, g_valve_flex_on = 0;
@@ -599,6 +601,11 @@ static int canvas_np_choose(size_t one) {{
 static void canvas_np_report(size_t one, int nm) {{ (void)one; (void)nm; }}
 
 {np_strike_slice}
+// pool_fallback and hfr60_tier (feat120) are off here; they have their own suites
+static int g_np_fb = 0;
+static int np_lost(void) {{ return 0; }}
+static void np_rearm(void) {{}}
+static volatile int cv_gov_hfr60_on;
 
 static void np_start(void) {{
     g_np_starts++;
