@@ -9370,6 +9370,10 @@ static void upsrep_dump_io(uint64_t now);   // ups_report.h
 static void upm_io(uint64_t now);           // ups_meter.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
+static void uc_io_tick(uint64_t now);   // uncap.h
+#if VCFG_DEV_REMOTE
+static void wm_tick(uint64_t now);      // waitmap.h
+#endif
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9410,6 +9414,10 @@ static void *io_thread(void *arg)
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
 #endif
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
+        uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
+#if VCFG_DEV_REMOTE
+        wm_tick(sceKernelGetProcessTime());
+#endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
@@ -13899,6 +13907,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #endif
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
+#include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -15583,6 +15592,7 @@ static void padhook_install(void)
            ok_r ? "" : ")", hs, hr, hse, hre);
 }
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
+#include "waitmap.h"        // WAITMAP dev census: what the game waits for between two flips (flag LOG_DIR/waitmap)
 #include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
@@ -16594,9 +16604,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_hooks_installed = 1;
     STAGE("hooks installed");
     rs_boot();   // LOG_DIR/render_scale or render_mode > 0 only: before the game runs and creates its render targets
+    uc_boot();   // LOG_DIR/uncap only (uncap.h)
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
+    wm_install();        // dev build with LOG_DIR/waitmap only: the waits of the game's threads (waitmap.h)
     upsrep_install();    // dev build with LOG_DIR/ups_report only: the display size the game is told (ups_report.h)
 #endif
     {
@@ -16641,6 +16653,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
     if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
     voev_remove();
+    __atomic_store_n(&g_wm_on, 0, __ATOMIC_RELEASE);   // waitmap.h: its hooks stay and pass through
     upsrep_remove();
 #endif
     canvas_close();
