@@ -10210,6 +10210,18 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pen
 // itself. Under the player's 30 lock every faster game is held, and one that is held only briefly counts as one of 4.
 // No other hold for such a pair: never 0, the pair timer stays out.
 #define X2_EDGE_US 2000u
+// How long the planner may wait for room in the flip queue (process time, us; 0: not at all). Its pacer holds a game with a
+// cap until g_sp_next + the period anyway: as much of that hold as is needed comes before the submit instead, and the game
+// goes on at the same time. A game with a limiter of its own: sp_room_step finds out whether the wait costs it anything.
+static SpRoom g_sp_room;
+static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t want)
+{
+    if (!g_freq || !g_sp_next) return 0ull;
+    int64_t left = (int64_t)(g_sp_next + vb_ticks(g_freq, refresh_period_q8(), slotplan_n_min())) - (int64_t)sceKernelGetProcessTimeCounter();
+    left = left * 1000000 / (int64_t)g_freq - 1000;                 // the build and the submit themselves
+    if (left > (int64_t)vb_us) { g_sp_room.len = 0u; return now_us + (uint64_t)left; }
+    return sp_room_step(&g_sp_room, now_us, cc_pending_flips() + want > SP_FIFO) ? now_us + 3u * vb_us : 0ull;
+}
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
@@ -10234,6 +10246,8 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
         if (!lock30 && x2_row >= 150u && due > now + ready) { due -= vb_us; x2_row = 0u; }
     } else x2_per_us = x2_row = x2_hold_us = g_x2_once = 0u;
     uint32_t flips = x2 ? hfr_mid_refreshes() : n_gen;              // flips before the real one
+    uint32_t want = planned ? __atomic_load_n(&g_sp_mult, __ATOMIC_RELAXED) : 0u;   // flips of the planner's usual pair
+    uint64_t room_us = planned ? slotplan_room_until(t0, vb_us, want) : 0ull;       // until then room is waited for
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
                    n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : 3u;
     for (;; now = sceKernelGetProcessTime()) {
@@ -10241,7 +10255,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
             uint64_t real = pll_queued_real_us(handle, vb_us, &pend);
             if (!real) pend = cc_pending_flips();
             if (pend + flips + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
-                if (now + ready + vb_us >= due + X2_EDGE_US) { stuck = 0; break; }
+                if (now + ready + vb_us >= due + X2_EDGE_US && (now >= room_us || pend + want <= SP_FIFO)) { stuck = 0; break; }
                 if (!held) held = now;
             }
         }
