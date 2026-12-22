@@ -11,6 +11,8 @@ console calls.
   F. the game's 720p set is registered as ours at 1080p, the pass goes buffer i -> buffer i under the game's own index and
      tail; a 1080p set, a set at another start, too many buffers, PQ, a Pro and too little memory pass through untouched; a
      later 1080p registration switches it off, a later 720p one reuses the memory; SHARED; VideoOutSubmitFlip; missed passes
+  G. ups_pool: SHARED with one buffer in the netpool: only with the full canvas layout, one buffer per index again without it;
+     its place in the pool of the console logs, against the motion pairs
 """
 import json
 import pathlib
@@ -78,7 +80,9 @@ static void sceKernelUsleep(uint32_t us) { f_now += us; if (f_done) *f_done = 1;
 #define f_sceVideoOutGetFlipStatus f_status
 static int32_t sceVideoOutGetFlipStatus(int32_t h, VoFlipStatus *s) { return f_status(h, s); }
 static int g_status_hooked = 1;
+static int g_canvas_mode, g_cv_lite, g_ups_pool_want; static uint32_t g_cv_np, g_prev_idx, g_prev2_idx; static uint64_t g_ups_pool_va;
 #include "fg8_table_min.h"
+#include "pool_min.h"
 """
 TESTS = r"""
 static int bad; static void ck(int c, const char *w) { printf("%s %s\n", c ? "ok  " : "FAIL", w); if (!c) bad++; }
@@ -127,6 +131,29 @@ int main(int argc, char **argv)
         ck(vo_register_raw(7, 0, ad, 2, at) == 1 && f_reg_n == 2 && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1] && f_reg_attr.width == 1280 && f_reg_attr.pitchInPixel == 1280, "front, shared: VideoOut gets the game's own set");
         { void *const all[3] = { ad[0], ad[1], gb[3] }; f_reg = 0; ck(vo_register_raw(7, 0, all, 3, at) < 0 && !f_reg && vo_register_raw(7, 14, all + 2, 1, at) == 1 && f_reg_ad[0] == gb[3] && f_reg_attr.width == 1920, "front, shared: one group with ours refused, our own group passed on"); }
         { UpsList L; uint32_t n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 1) && n == 3 && f_wait_idx == 1, "front, shared: the pass is the same"); }
+        {   /* the one buffer in the netpool */
+            static uint8_t pool[64]; UpsList L; uint32_t n; int e = 0; uint8_t *own = g_ups.mem;
+#define GO(i) (finish(), n = 2, ups_front_take(&L, 7, &n, D, S, C, CS, (i)))
+#define OUTP ((const uint32_t *)(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES))[8]
+#define TWO(x) (g_buf[0] == (uintptr_t)own && g_buf[1] == (uintptr_t)(own + 0x800000) && OUTP == (uint32_t)((uintptr_t)(own + (x) * 0x800000) >> 8))
+#define ONE() (g_buf[0] == (uintptr_t)pool && g_buf[1] == (uintptr_t)pool && OUTP == (uint32_t)((uintptr_t)pool >> 8))
+            uint64_t b2 = g_buf[2]; g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; g_prev_idx = 1; g_prev2_idx = 0;
+            ck(g_ups_pool_want == 1, "pool: asked for when the flag is there and ours are in FlexibleMemory");
+            g_canvas_mode = 1; g_cv_np = NP_ALL; for (int i = 0; i < 4; i++) e += GO(i & 1) != 1 || !TWO(i & 1);
+            ck(!e && !g_ups.pooled, "pool: nothing given: one buffer per index, as before");
+            g_ups_pool_va = (uintptr_t)pool; for (int i = 0; i < 4; i++) e += GO(i & 1) != 1 || !ONE();
+            ck(!e && g_ups.pooled && g_prev_idx == 1 && g_buf[2] == b2, "pool: every index writes and reads the one buffer; no other index is touched");
+            { const uint32_t *t = &OUTP - 8; ck(t[0] == (uint32_t)((uintptr_t)gad[1] >> 8), "pool: the source is still the game's buffer of this index"); }
+            ck(vo_register_raw(7, 0, (void *const *)g_ups.fdst, 2, at) == 1 && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1], "pool: VideoOut still gets the game's own set");
+            for (int k = 0; k < 3; k++) { g_prev_idx = 1; g_canvas_mode = k != 0; g_cv_np = k == 1 ? NP_ALL & ~4u : NP_ALL; g_cv_lite = k == 2 ? 2 : 0;
+                e += GO(0) != 1 || !TWO(0) || g_ups.pooled || g_prev_idx != 0xFFFFFFFFu || g_prev2_idx != 0xFFFFFFFFu; g_prev_idx = 1; e += GO(1) != 1 || !TWO(1) || g_prev_idx != 1;
+                g_canvas_mode = 1; g_cv_np = NP_ALL; g_cv_lite = 0; e += GO(0) != 1 || !ONE(); }
+            ck(!e, "pool: 2.36, a history outside the pool, the ring: back to one buffer per index, that frame has no partner; then the pool again");
+            ck(!REG(0, 2, a7) && !g_ups.pooled && ad[0] == (void *)own && ad[1] == (void *)(own + 0x800000), "pool: a new registration gets one buffer per index");
+            g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; ck(GO(1) == 1 && ONE(), "pool: and the next flip the one in the pool");
+            g_buf[0] = (uintptr_t)own; g_buf[1] = (uintptr_t)(own + 0x800000); ck(GO(1) == 1 && ONE(), "pool: a table written behind our back is put right");
+            f_done = (volatile uint64_t *)(void *)(g_ups.ctl + UPS_SLOTS_OFF + ((g_ups.seq + 1) % UPS_SLOTS) * UPS_SLOT_BYTES + 0x98); g_canvas_mode = 0; ck(ups_front_vout(7, 0) == 0 && TWO(0), "pool: the same on the VideoOutSubmitFlip path"); f_done = 0; f_alone = 0;
+            g_cv_np = 0; g_ups_pool_va = 0; g_ups_pool_want = 0; }
         memset(&g_ups, 0, sizeof(g_ups)); f_reg = 0; f_wait_idx = -1; f_flex -= 1; ck(REG(0, 2, a7) && g_ups.state == -1, "front, shared: less than 16 MB of FlexibleMemory would be left: refused");
         memset(&g_ups, 0, sizeof(g_ups)); f_flex = 0x10000000u; g_safe = 0; ck(REG(0, 2, a7) && g_ups.state == -1, "front, shared: not for 2.36"); f_flex = 0; g_ups.state = 0;
         f_free = 0x4000000u + 0x800000u; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: less than 64 MB would be left: refused"); g_ups.state = 0; f_free = 0x40000000u;
@@ -167,6 +194,15 @@ int main(int argc, char **argv)
           ck(g_ups.busy[sl] == 1, "a refused list without our pass frees nothing"); finish(); }
         ck(REG(0, 2, a10) && g_ups.fn == 0 && !ups_front_take(&L, 7, &n, D, S, C, CS, 0), "front: the game goes to 1080p: its own buffers, no pass");
         ck(!REG(0, 2, a7) && f_alloc == 1 && g_ups.fn == 2, "front: back at 720p: the same memory"); ck(REG(0, 3, a7) && g_ups.fn == 0, "front: more buffers than allocated: untouched"); return bad; }
+    if (mode == 5) {   /* the place in the pool: the groups and views of the console logs */
+        static const uint64_t grp[NP_NG] = { 10813440, 4849664, 8388608, 327680, 524288 }, view[3] = { 0x2049a8000ull, 0x212484000ull, 0x200000000ull };
+        for (int i = 0; i < 3; i++) { NpPlan p; np_plan_at(&p, view[i], 0x2000000, grp); g_np_tail_st = NP_TAIL_FREE; g_np_scan_end = 0;
+            uint64_t v = np_ups_place(&p, view[i], 0x2000000, UPS_BUF_BYTES), from = np_tail_from(p.used); int in = p.mask == NP_ALL && v && !(v & 0xFFFF);
+            for (int g = 0; g < NP_NG; g++) in = in && (view[i] + p.off[g] + p.bytes[g] <= v);
+            ck(in && v + UPS_BUF_BYTES <= view[i] + 0x2000000 && view[i] + from >= v + UPS_BUF_BYTES, "place: behind all five groups, inside the view, on the 64 KB grid, the tail starts after it");
+            ck(!np_ups_place(&p, view[i], 0x2000000, UPS_BUF_BYTES), "place: once"); }
+        NpPlan p; np_plan_at(&p, view[0], 0x2000000, grp); g_np_tail_st = NP_TAIL_FREE; (void)np_tail_from(p.used); ck(!np_ups_place(&p, view[0], 0x2000000, UPS_BUF_BYTES), "place: not when the motion pairs have the tail");
+        g_np_tail_st = NP_TAIL_FREE; np_plan_at(&p, view[0], 0x1800000, grp); ck(!np_ups_place(&p, view[0], 0x1800000, UPS_BUF_BYTES) && g_np_tail_st == NP_TAIL_FREE, "place: a 24 MB pool has no room and its tail stays free"); return bad; }
     /* C, D: the pass, through the real registration */
     void *const gad[3] = { (void *)g_buf[0], (void *)g_buf[1], (void *)g_buf[2] }; void *const *ad = gad; const VoAttr *at = &g_attr;
     UpsList L; uint32_t n;
@@ -210,6 +246,10 @@ def main():
     mini = ("#define GNM_T6_ALT_TILE_MODE_NEO (1u << 24)\nstatic int g_t_is_neo, g_t6_bit_override = -1; static uint64_t g_scan_lin_lo, g_scan_lin_hi;\n"
             + func(fg8, "static inline void make_t_ex(") + "\n" + func(fg8, "static inline void make_t(") + "\n")
     (OUT / "fg8_table_min.h").write_text(mini, encoding="utf-8")
+    np_h = (SRC / "netpool.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    cut = lambda s, a, b: s[s.index(a):s.index(b, s.index(a))]
+    (OUT / "pool_min.h").write_text(cut(np_h, "/* netpool core */", "/* ---- flag file ---- */") + cut(MAIN_C, "/* poolbig core */", "/* end poolbig core */")
+                                    + cut(MAIN_C, "/* ups pool core */", "/* end ups pool core */"), encoding="utf-8")
     src = (PRE + (SRC / "upscale.h").read_text(encoding="utf-8").replace("#pragma once", "")
            + (SRC / "ups_meter.h").read_text(encoding="utf-8").replace("#pragma once", "")
            + "\n" + TESTS)
@@ -219,7 +259,7 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in "0124":
+    for mode in "01245":
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:

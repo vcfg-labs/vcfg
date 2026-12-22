@@ -149,6 +149,7 @@ static void upsrep_dump_io(uint64_t now)
     fd = sceKernelOpen(LOG_DIR "/ups_dump.bin", 0x601, 0666);
     while (fd >= 0 && done < len) {
         size_t n = len - done > 0x40000u ? 0x40000u : len - done;
+        cv_np_fresh((const void *)(uintptr_t)(g_buf[k] + done), (uint32_t)n);   // ups_pool: the netpool is not coherent with the CPU
         if ((long)sceKernelWrite(fd, (const void *)(uintptr_t)(g_buf[k] + done), n) != (long)n) break;
         done += n;
     }
