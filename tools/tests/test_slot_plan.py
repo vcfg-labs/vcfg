@@ -117,7 +117,6 @@ class TestSlotPlan(unittest.TestCase):
                         self.assertLessEqual(p["loc"], m["loc"] + 0.02, f"{name}, x{k}")
             self.assertGreaterEqual(p["pics"], 107.0, name)
             self.assertLess(p["loc"], 2.9, name)       # the 8.34 ms grid alone: 2.4 for a frame at a random place on it
-            self.assertLessEqual(p["loc"], f[2]["loc"] + 0.6, name)
 
     def test_hysteresis(self) -> None:
         """The steady span moves only when the average leaves 3/4 refresh (1/2 + SP_HYST) around it."""

@@ -347,6 +347,7 @@ static uint32_t mid_phase(uint32_t slot, int buf)
     printf("ERR no writer for buffer %d\n", buf);
     exit(3);
 }
+static int canvas_release_blocked(void) { return last_canvas >= 0 && gpu_done_frame < last_canvas; }
 static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
                                    uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
                                    uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
@@ -436,7 +437,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     void **dcb = NULL, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = NULL, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
     uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
     uint32_t slot = g_flips & 3u, n = 0, flip_idx = index, show_idx = index, mid2_flip_idx = 0, mid3_flip_idx = 0, ncount = 1;
-    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fss = -1;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fss = -1; uint32_t fifo_wait_us = 0u;
     uint32_t hold_mid_us = 0; uint64_t shq_wait = 0, ft_own_us = 0;
     (void)ncount; (void)ft_own_us; (void)n;
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
@@ -468,7 +469,7 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     const int64_t arg = 0;
     uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
     uint32_t *mine = dummy_dcb;
-    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0;
+    int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0; uint32_t fifo_wait_us = 0u;
     uint32_t hold_mid_us = 0;
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0;
     @VO_CANVAS@
@@ -585,7 +586,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     canvas_pair = "static void pll_canvas_pair(" in m
     if canvas_pair:
         fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_pair("))
-        fns.append(func(m, "static void pll_canvas_pair("))
+        fns.append(func(m, "static void pll_canvas_pair("))      # with it: hfr_fifo_wait
         planner = "static uint32_t slotplan_pair(" in m
     if canvas_pair and planner:
         fns.insert(fns.index(func(m, "static uint32_t fg_eff_mult_now(void)\n{")),
