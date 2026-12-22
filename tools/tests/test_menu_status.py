@@ -299,7 +299,7 @@ class TestMainMenu(unittest.TestCase):
             self.assertEqual(cond, rid if rid in gated else "", label)   # each gated row tests its own id, in OPT_ROW order
         self.assertIn("int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);", osd)
         self.assertIn("m.rows[i].tag = t.st;", osd)
-        vh = (ROOT / "overlay" / "vov.h").read_text()
+        vh = (ROOT / "overlay" / "vov.h").read_text(encoding="utf-8")
         self.assertIn("enum { VOV_TAG_NONE, VOV_TAG_ACTIVE, VOV_TAG_READY, VOV_TAG_INERT, VOV_TAG_LIMITED };", vh)
         self.assertIn("enum { OPT_OFF, OPT_ACTIVE, OPT_READY, OPT_INERT, OPT_LIMITED };", OPT_H)
         pad = MAIN[MAIN.index("static void pad_menu_real("):MAIN.index("int32_t scePadReadState_hook(")]
@@ -514,7 +514,7 @@ int main(void) {
 @unittest.skipUnless(CLANG, "no host clang")
 class TestApp(unittest.TestCase):
     def test_sharp_and_hidden_rows(self):
-        app = (ROOT / "launcher" / "src" / "app.c").read_text()
+        app = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
         self.assertIn('static const char *mode_name(int p) { return p == 1 ? "FAST" : p == 2 ? "SHARP" : "QUALITY"; }', app)
         with tempfile.TemporaryDirectory() as td:
             t = pathlib.Path(td)

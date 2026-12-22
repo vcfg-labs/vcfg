@@ -36,6 +36,7 @@ import sys
 import tempfile
 import unittest
 import numpy as np
+import host_cc
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "bench"))
@@ -244,7 +245,7 @@ static void lane_entry(int tid) {
         setcontext(&g_main_ctx);
     }
 }
-void run_mf8_grid(void *l1c, void *l1p, void *v2, void *f_out, void *misc, void *gk, void *ft, int nx_groups, int ny_groups) {
+@EXPORT@void run_mf8_grid(void *l1c, void *l1p, void *v2, void *f_out, void *misc, void *gk, void *ft, int nx_groups, int ny_groups) {
     uint8_t tbl[1024] __attribute__((aligned(64)));
     for (int i = 0; i < 1024; i++) tbl[i] = 0;
     *(int32_t*)(tbl + 128) = 1; g_bufs[1] = l1c;  g_sizes[1] = 960 * 540;
@@ -275,9 +276,9 @@ void run_mf8_grid(void *l1c, void *l1p, void *v2, void *f_out, void *misc, void 
     c_p = td_path / "wrap.c"
     so_p = td_path / "mf8.so"
     ll_p.write_text("\n".join(lines) + "\n" + ir_stubs, encoding="utf-8")
-    c_p.write_text(c_src, encoding="utf-8")
+    c_p.write_text(c_src.replace("@EXPORT@", host_cc.EXPORT), encoding="utf-8")
     subprocess.run(
-        [clang_bin, "-O2", "-ffp-contract=off", "-fPIC", "-shared", "-Wno-override-module", str(ll_p), str(c_p), "-o", str(so_p)],
+        host_cc.cmd("-O2", "-ffp-contract=off", "-fPIC", "-shared", "-Wno-override-module", str(ll_p), str(c_p), "-o", str(so_p), posix=True, cc=clang_bin),
         check=True,
     )
     lib = ctypes.CDLL(str(so_p))
@@ -348,7 +349,7 @@ class TestT13FastThinSub8Guard(unittest.TestCase):
         self.assertLessEqual(end_off, 0x1C000, f"Shader region end 0x{end_off:X} > 0x1C000")
 
         if LLC.exists():
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 sp = pathlib.Path(td) / "mf8.s"
                 subprocess.check_call([str(LLC), "-mtriple=amdgcn--", "-mcpu=gfx700", "-O2", str(MF8_LL), "-o", str(sp)])
                 asm = sp.read_text(encoding="utf-8")
@@ -423,7 +424,7 @@ class TestT13FastThinSub8Guard(unittest.TestCase):
         self.assertLessEqual(strut_roi_err, 2, f"Thin strut pixels erased in warp8: {strut_roi_err} error px")
 
         # Verify bit-for-bit parity between compiled mf8.ll and Python vcfg_motion.mf8
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             runner = _build_compiled_mf8_runner(MF8_LL.read_text(encoding="utf-8"), pathlib.Path(td))
             F_c = runner(L1p_full, L1c_full, FT, GK, V2, gm, fade=0, nx_groups=4, ny_groups=8)
             bit_diffs = int(np.count_nonzero(F_c[:8, :16].view(np.uint32) != F_py[:8, :16].view(np.uint32)))
