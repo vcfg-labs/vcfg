@@ -112,6 +112,8 @@ volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
 static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
+static int ups_missed(uint64_t buf);   // UPSCALE front: this buffer of ours holds an old picture (upscale.h)
+#define UPS_MISS_GATE 1   // canvas_live.h asks it
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
 static volatile uint64_t g_osd_toast_until = 0;
@@ -775,8 +777,6 @@ static int g_cv_fence0 __attribute__((unused));
 
 #define VCFG_EFF_MULT_NOW() (__atomic_load_n(&g_eff_mult, __ATOMIC_RELAXED))
 #define VCFG_SUB_MULT_NOW() (__atomic_load_n(&g_last_sub_mult, __ATOMIC_RELAXED))
-static inline int32_t ups_status_map(int32_t cur);   // upscale.h: our upscaled buffer -> the buffer it was made from
-#define VCFG_STATUS_MAP(cur) ups_status_map(cur)
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "slot_plan.h"
@@ -12138,13 +12138,6 @@ static uint32_t fgs_canvas_why_now(void)
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
-    UpsList ups;
-    if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&
-        ups_take(&ups, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, &index)) {
-        dcb = ups.d; dcbSz = ups.s;
-        if (ccb) ccb = ups.c;
-        if (ccbSz) ccbSz = ups.cs;
-    }
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
@@ -12157,12 +12150,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
 #if VCFG_DEV_REMOTE
-    UpsList um0, um1;
-    if (g_upm.on && upm_head(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
+    UpsList um0;
+    if (g_upm.on && upm_wrap(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
         dcb = um0.d; dcbSz = um0.s; if (ccb) ccb = um0.c; if (ccbSz) ccbSz = um0.cs;
-    }
-    if (g_upm.on && upm_end(&um1, &count, dcb, dcbSz, ccb, ccbSz)) {
-        dcb = um1.d; dcbSz = um1.s; if (ccb) ccb = um1.c; if (ccbSz) ccbSz = um1.cs;
     }
 #endif
     UpsList upf;
