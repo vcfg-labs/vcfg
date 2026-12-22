@@ -2371,13 +2371,16 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_UNCAP)) vov_row(&m, OPT_UNCAP_LABEL, VOV_TOGGLE, c.uncap_auto, 0, "");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
+        OptStat cur = opt_stat(OPT_OFF, "");
         for (int i = 0; i < m.nrows && i < nvis; i++) {
             OptStat t = opt_row_stat(&os, vis[i]);
+            if (i == m.sel) cur = t;
             m.rows[i].tag = t.st;   // OPT_ACTIVE / READY / INERT / LIMITED == VOV_TAG_ACTIVE / READY / INERT / LIMITED
             char d[48];
             if (i == m.sel && opt_row_detail(d, sizeof(d), vis[i], t)) vov_cpy(m.status, d, sizeof(m.status));
         }
-        vov_cpy(m.hints, "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x96\xb3 SAVE  \xe2\x97\x8b", sizeof(m.hints));
+        if (os.hold == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_HOLD_WARNING, sizeof(m.status));
+        vov_cpy(m.hints, opt_hints(os.hold, cur), sizeof(m.hints));
     }
     if (!vov_menu(&m, &g_vov_pal, &g_vov_pix, &w, &h)) return;
     *xy_out = (g_bh >= 360u && g_bh < 800u) ? (32u | (2u << 12) | (32u << 16)) : (64u | (64u << 16));
@@ -8926,6 +8929,7 @@ static void hz_io_tick(uint64_t now)
 
 static int rm_row(int want, int *boot);   // render_mode.h
 static int ua_row(int want, int *boot);   // uncap_auto.h
+static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -8966,6 +8970,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->rm = rm_row(c->render_mode, &s->rm_boot);
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
+    s->hold = g_mr_hold;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     if (g_canvas_mode) {
@@ -9101,7 +9106,8 @@ static void cfg_save_game_ini(void)
     sceKernelMkdir(LOG_DIR, 0777);
     FILE *f = fopen(tmp, "w");
     if (!f) {
-        snprintf(g_osd_toast, sizeof(g_osd_toast), "ERR: SAVE FAILED");
+        snprintf(g_osd_toast, sizeof(g_osd_toast), "NOT SAVED: CANNOT WRITE FILE");
+        g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
         lg("config: cannot write %s\n", tmp);
         return;
     }
@@ -9160,14 +9166,85 @@ static void cfg_save_game_ini(void)
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
-    fflush(f);
-    fclose(f);
-    rename(tmp, path);
+    int bad = fflush(f) != 0 || ferror(f);
+    bad |= fclose(f) != 0;
+    if (bad || rename(tmp, path) != 0) {   // disk full, ...: the old file stays as it was
+        snprintf(g_osd_toast, sizeof(g_osd_toast), "NOT SAVED: CANNOT WRITE FILE");
+        g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
+        lg("config: %s of %s failed\n", bad ? "write" : "rename", tmp);
+        return;
+    }
     g_last_disk_hash = 0;
     cfg_reload_from_disk(0);
     snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVED CONFIG-%s.INI", g_title_id);
     g_osd_toast_until = sceKernelGetProcessTime() + 2500000ull;
     lg("config saved to %s\n", path);
+}
+
+// "Frame gen" as the config files have it. The plugin switches it off by itself at times (crash guard, a game that runs
+// at 60); a row the player did not touch must not carry that into his file.
+static int cfg_file_framegen(void)
+{
+    char path[96];
+    uint32_t h = 0;
+    fg_config_t c;
+    cfg_defaults(&c);
+    c.framegen = g_known_game;
+    snprintf(path, sizeof(path), LOG_DIR "/config-%s.ini", g_title_id);
+    (void)parse_ini_file(LOG_DIR "/config.ini", &c, &h);
+    (void)parse_ini_file(path, &c, &h);
+    return c.framegen;
+}
+
+// The menu saves itself (io thread): what the player changed is written as triangle writes it when the menu closes, or
+// when the open menu has not been touched for 3 s (a game can be ended with the menu open). Triangle writes at once.
+// While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
+// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question.
+#define MENU_SAVE_IDLE_US 3000000ull
+static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
+{
+    static fg_config_t was, last;            // the rows as the file has them; the rows at the last pass
+    static uint64_t t_last;
+    static int live, owed;                   // the menu is open or not settled yet; the last write failed
+    const int open = g_menu_open;
+    if (!live && !open) {
+        if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
+        if (!owed) was = g_cfg;              // what the menu will open with
+        return owed;
+    }
+    if (!live) {
+        live = 1; t_last = now;
+        if (!owed) {                         // as pad_menu_real fills g_menu_edit
+            was.fps_lock = forcefg_player_lock();
+            if (g_reg_deferred) { was.reg_mode = g_user_reg_mode; was.shave_mode = g_user_shave_mode; }
+        }
+        last = was;
+    }
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;
+    fg_config_t e = g_menu_edit;
+    const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
+    e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
+    if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
+    const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
+    if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US)))) {
+        cfg_apply_live(&e, NULL);
+        if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;   // for the file only: g_fg_off stays, the reload decides again
+        const uint32_t h = g_last_disk_hash;
+        g_last_disk_hash = 0;
+        cfg_save_game_ini();
+        owed = !g_last_disk_hash;            // a written file was read back
+        if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
+        else { was = e; was.target_hz = g_cfg.target_hz; }
+    }
+    if (open) return owed;
+    if (pick != g_cfg.target_hz) {
+        e.target_hz = pick;
+        g_menu_edit = e;
+        cfg_apply_live(&e, "menu-close");
+        return 1;                            // hz_io_tick applies it; then once more through here
+    }
+    live = 0;
+    return owed;
 }
 
 // the profile's HEADER / STATE line (and the evidence pack's snapshot, gv_evpack_bind): build, display, ladder, memory,
@@ -9413,6 +9490,8 @@ static void dgp_io(uint64_t now);           // draw_guard_ps4.h
 static void lpk_io(uint64_t now);           // live_poke.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
+static uint32_t rm_looking(void);       // render_mode.h
+static void menu_restart_io(uint64_t now);   // menu_restart.h
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
@@ -9450,8 +9529,9 @@ static void *io_thread(void *arg)
         }
         bench_io_tick();
         hz_flush_confirm_save_io();
-        if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         hz_io_tick(sceKernelGetProcessTime());
+        menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
+        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross held on a row that wants a new start (flag LOG_DIR/menu_restart)
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
@@ -9462,6 +9542,7 @@ static void *io_thread(void *arg)
         lpk_io(sceKernelGetProcessTime());           // live_poke.h (dev): LOG_DIR/live_poke, once a second
 #endif
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
+        gv_look_io(sceKernelGetProcessTime(), rm_looking());   // gvlook.h: frames for the verdict of a render mode start
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
@@ -13279,6 +13360,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     static uint32_t s_boot_flips;   // the first submits are boot stages too (B01: starts that end before the first one)
     uint32_t bf = s_boot_flips < 3 ? ++s_boot_flips : 0;
     if (bf) STAGE("SubmitAndFlip #%u enter: count=%u handle=%u index=%u flipMode=%u", bf, count, handle, index, flipMode);
+    gv_look_submit(count, dcb, dcbSz);
+    gv_look_flip();
     gv_note_submit(2, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
@@ -13318,6 +13401,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    gv_look_submit(count, dcb, dcbSz);
     gv_note_submit(0, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 0) : 0u;
@@ -13367,6 +13451,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    gv_look_submit(count, dcb, dcbSz);
     gv_note_submit(1, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 0) : 0u;
@@ -13415,6 +13500,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     static uint32_t s_wl_boot_flips;
     uint32_t bf = s_wl_boot_flips < 3 ? ++s_wl_boot_flips : 0;
     if (bf) STAGE("SubmitAndFlipForWorkload #%u enter: wl=%u count=%u handle=%u index=%u flipMode=%u", bf, workload, count, handle, index, flipMode);
+    gv_look_submit(count, dcb, dcbSz);
+    gv_look_flip();
     gv_note_submit(3, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
@@ -13503,6 +13590,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         return vr;
     }
     int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : 0;   // UPSCALE, front order
+    gv_look_flip();
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
@@ -15477,6 +15565,8 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVING INI...");
     }
 }
+
+#include "menu_restart.h"
 
 // A pad read of the game. Dev builds: the real pad is recorded before the plugin's menu looks at it, and a replayed
 // route replaces it after: the menu always works from the real pad, never from a route.

@@ -36,6 +36,8 @@
 #define RM_MAX_TRIES 6
 #define RM_FLIPS 900u
 #define RM_SURE 5              // seconds in a row the verdict has to be the same
+#define RM_NO_SCANS 3u          // "no effect" is for good: so many more frames of the scene have to agree with the first
+#define RM_LOOK_US 3000000u
 #define RM_TEXT 1200
 static const uint16_t k_rm_w[4] = { 0, 1600, 1440, 1280 }, k_rm_h[4] = { 0, 900, 810, 720 };
 typedef struct {
@@ -283,6 +285,7 @@ static struct {
     int result;      // the verdict so far, -1 = none
     int last, same;  // what the measurements say, and for how many seconds
     uint32_t from;   // the scan they began with
+    int sure;        // the verdict has seen the scene
     BetaWatch watch;
 } g_rm = { .k = -1, .result = -1, .last = -1 };
 
@@ -447,8 +450,10 @@ static void rm_io(void)
         g_rm.same++;
         g_rm.last = now;
         // where the scene alone decides, one scan is not enough
-        if (now >= 0 && g_rm.same >= RM_SURE && (!alone || draws < 128u || scans != g_rm.from) && (good != g_rm.result || now == 3)) {
+        if (now >= 0 && g_rm.same >= RM_SURE && (!alone || draws < 128u || scans != g_rm.from) &&
+            (good || !alone || draws < 128u || scans - g_rm.from >= RM_NO_SCANS) && (good != g_rm.result || now == 3)) {
             rm_result(good, now == 3);
+            g_rm.sure = draws >= 128u;
             lg("RENDER MODE: candidate %d at %ux%u: the game's scan-out %ux%u, main target %ux%u (%u draws) -> %s\n", g_rm.k,
                k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], g_ups.own_w, g_ups.own_h, w, h, draws, good ? "works" : "no effect");
         }
@@ -462,6 +467,14 @@ static void rm_io(void)
         sceKernelUnlink(p);
         lg("RENDER MODE: switched off -> classic-%s.auto (written at %ux%u) deleted\n", g_title_id, g_ups.own_w, g_ups.own_h);
     }
+}
+// io thread: a start on trial has frames walked for it (gvlook.h), one every RM_LOOK_US, until the scene has decided. The search
+// for vectors alone does not do: it ends when it has them, often in front of the first frame of the scene, and is off without
+// frame generation. "Works" ends it; after "no effect" it goes on, ten times as seldom: that may have been a busy menu.
+static uint32_t rm_looking(void)
+{
+    if (g_rm.k < 0 || g_flips + g_vo_submit_flips < RM_FLIPS || (rm_proven(g_rm.r, g_rm.k, g_rm.mode) && (g_rm.r->ok & 1))) return 0;
+    return g_rm.sure ? 10u * RM_LOOK_US : RM_LOOK_US;
 }
 // The menu: what the row says. want = the mode in the menu, *boot = the mode this start was made with.
 static int rm_row(int want, int *boot)
