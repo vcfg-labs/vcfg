@@ -20,7 +20,8 @@
 // with a value that is no number is damaged and dropped. A line written by hand needs the number of the candidate only
 // ("pick 3", numbers in rscale-<TITLE>.txt) and wins once. Deleting the file starts over.
 //
-// Sizes: a scan-out has to be 16:9 to the pixel for VideoOut, which 1440x810 is (1440x808 and 1440x816 are not). Its rows
+// Sizes: a scan-out has to be 16:9 to the pixel for VideoOut, which 1440x810 is (1440x808 and 1440x816 are not). A game may round
+// the rows itself: CUSA13801 registered 1440x812, VideoOut refused it (console, 2026-12-22); upscale.h leaves such rows out. They
 // need no grid: tiled surfaces are padded below (810 -> 832 lines, as 900 -> 960 and 1080 -> 1088), the tiled pitch goes to
 // the grid of 128 (1440 -> 1536, 1600 -> 1664) in the RegisterBuffers hook.
 #pragma once
@@ -233,7 +234,7 @@ static int rm_settle(RmRec *r, int crash, int *died)
 // so = the game's own scan-out; t = its main target in a frame of that many draws (0 = no scan of a frame yet)
 static int rm_effect(int mode, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint32_t t_h, uint32_t draws)
 {
-    if (so_w != k_rm_w[mode] || so_h != k_rm_h[mode]) return 0;
+    if (so_w - k_rm_w[mode] > 15u || so_h - k_rm_h[mode] > 15u) return 0;   // some games round the size up (810 -> 812 rows)
     return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);
 }
 static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen = its main target was measured

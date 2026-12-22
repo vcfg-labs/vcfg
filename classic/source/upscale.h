@@ -34,7 +34,8 @@
 #define UPS_SLOTS 16u                  // command buffers in flight: up to 4 flips per frame, 4 frames
 #define UPS_SLOT_BYTES 0x800u          // table 0x00..0x7F, stamps 0x80..0x9F, command buffer 0x100..
 #define UPS_SLOT_DCB 0x100u
-#define UPS_DCB_DW ((UPS_SLOT_BYTES - UPS_SLOT_DCB) / 4u)
+#define UPS_SLOT_T2 0x780u              // table of the second pass (SHARED, a size VideoOut refuses)
+#define UPS_DCB_DW ((UPS_SLOT_T2 - UPS_SLOT_DCB) / 4u)
 #define UPS_CODE_OFF 0x0u
 #define UPS_SLOTS_OFF 0x2000u
 #define UPS_CTL_BYTES 0x10000u
@@ -63,6 +64,13 @@ static int ups_size_ok(uint32_t w, uint32_t h, uint32_t pitch)
 {
     return w >= 640u && h >= 360u && w < UPS_OUT_W && h < UPS_OUT_H && pitch >= w && pitch <= 4096u;
 }
+// A game may round the rows it is given (810 -> 812). VideoOut takes 16:9 only, and the rows below may be empty: up to 15 of
+// them are left out, on the screen and in our pass alike, so that real and generated frames show the same rectangle.
+static uint32_t ups_rows(uint32_t w, uint32_t h)
+{
+    uint32_t r = w / 16u * 9u;
+    return w % 16u == 0u && h > r && h - r < 16u ? r : h;
+}
 // The flip tail of a command buffer: the driver's NOP packet (0x687507xx) that ends it. 0 = none.
 static uint32_t ups_tail_dw(const uint32_t *dw, uint32_t nd)
 {
@@ -73,22 +81,25 @@ static uint32_t ups_tail_dw(const uint32_t *dw, uint32_t nd)
     }
     return 0u;
 }
-static void ups_fill_table(uint32_t *t, uint64_t src, uint32_t w, uint32_t h, uint32_t pitch, uint64_t dst, uint32_t tidx,
-                           uint32_t c100)
+static void ups_fill_table(uint32_t *t, uint64_t src, uint32_t w, uint32_t h, uint32_t pitch, uint64_t dst, uint32_t ow, uint32_t oh,
+                           uint32_t opitch, uint32_t tidx, uint32_t c100)
 {
     float *f = (float *)(void *)t;
     for (int i = 0; i < 32; i++) t[i] = 0u;
     make_t(t, src, w, h, pitch, tidx);
-    make_t(t + 8, dst, UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tidx);
-    f[16] = 1.0f / (float)UPS_OUT_W; f[17] = 1.0f / (float)UPS_OUT_H; f[18] = (float)w; f[19] = (float)h;
+    make_t(t + 8, dst, ow, oh, opitch, tidx);
+    f[16] = 1.0f / (float)ow; f[17] = 1.0f / (float)oh; f[18] = (float)w; f[19] = (float)h;
     f[20] = 1.0f / (float)w; f[21] = 1.0f / (float)h; f[22] = (float)c100 / 100.0f;
     t[24] = 2u | (2u << 3) | (2u << 6);                   // S#: clamp to edge, normalised, bilinear, no mips
     t[26] = (1u << 20) | (1u << 22);
 }
 // Our pass: wait for the game's rendering, wait until the buffer of this index has left the screen, enlarge, write back.
-// The same packets as build_dcb_post8 (main.c). `wait` = what sceGnmInsertWaitFlipDone wrote (7 dwords). Returns dwords.
+// The same packets as build_dcb_post8 (main.c). `wait` = what sceGnmInsertWaitFlipDone wrote (7 dwords). small: then the second
+// pass, our picture into the game's buffer at UPS_SMALL_W x UPS_SMALL_H. Returns dwords.
+#define UPS_SMALL_W 1280u
+#define UPS_SMALL_H 720u
 static uint32_t ups_build(uint32_t *p0, uint64_t ctl, uint32_t slot, uint32_t seq, uint64_t src, uint32_t src_bytes,
-                          const uint32_t wait[7])
+                          const uint32_t wait[7], int small)
 {
     uint64_t sb = ctl + UPS_SLOTS_OFF + (uint64_t)slot * UPS_SLOT_BYTES, ts = sb + 0x80u, l1 = sb + 0x90u, l2 = sb + 0x98u;
     uint64_t pg = ctl + UPS_CODE_OFF;
@@ -115,6 +126,12 @@ static uint32_t ups_build(uint32_t *p0, uint64_t ctl, uint32_t slot, uint32_t se
     *p++ = PKT3(0x15, 4, 1); *p++ = UPS_OUT_W / 8u; *p++ = UPS_OUT_H / 8u; *p++ = 1; *p++ = 1;
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;
     UPS_ACQ(0x80400000u, 1u, 0ull);
+    if (small) {
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)(sb + UPS_SLOT_T2); *p++ = (uint32_t)((sb + UPS_SLOT_T2) >> 32);
+        *p++ = PKT3(0x15, 4, 1); *p++ = UPS_SMALL_W / 8u; *p++ = UPS_SMALL_H / 8u; *p++ = 1; *p++ = 1;
+        *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;
+        UPS_ACQ(0x80400000u, 1u, 0ull);
+    }
     UPS_EOP(ts + 8u, 0x60000000u, 0u);
     UPS_EOP(l2, 0x40000000u, seq);
     UPS_WAIT(l2, seq);
@@ -133,7 +150,8 @@ static struct {
     int32_t handle;
     uint8_t *mem, *ctl;
     long phys;
-    VoAttr fgame;                      // FRONT: the attributes the game registered
+    VoAttr fgame;                      // FRONT: the attributes the game registered, without the rows ups_rows leaves out
+    uint32_t small;                    // SHARED: VideoOut shows UPS_SMALL_W x H at this pitch in the game's buffers, 0 = as fgame
     uint32_t own_w, own_h;             // size of the game's own set, taken or not
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
     int shared;                        // FRONT: ours are not on the screen, the game's are
@@ -215,10 +233,14 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     const VoAttr *a = &g_ups.fgame;
     uint64_t src = (uint64_t)(uintptr_t)g_ups.fsrc[idx];
     uint32_t rows = a->tilingMode == 0 ? (a->height + 63u) & ~63u : a->height;
-    ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx], tile_idx_now(), g_ups.c100);
+    ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx],
+                   UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100);
+    if (g_ups.small)
+        ups_fill_table((uint32_t *)(void *)(sb + UPS_SLOT_T2), (uint64_t)(uintptr_t)g_ups.fdst[idx], UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, src,
+                       UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u);
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
-    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait);
+    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, g_ups.small != 0u);
 }
 // The submit list with our pass between the game's rendering and its flip tail: L = the game's buffers, the last one without
 // its tail, then ours (pass + tail). 0 = the list stays as it is.
@@ -314,18 +336,43 @@ static int ups_front_vout(int32_t handle, uint32_t idx)
     g_ups.missed++;
     return -1;
 }
-// Every registration of the plugin and the game ends here. SHARED: the game's set goes to VideoOut as the game made it.
-static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
+static int g_ups_auto = 0;   // render_mode.h changed the game's size at this start
+static int32_t vo_register_try(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
 {
-    if (g_ups.shared && g_ups.fn && handle == g_ups.handle && addresses && start >= 0 && (uint32_t)start < g_ups.fn && addresses[0] == g_ups.fdst[start]) {
-        if (num < 0 || (uint32_t)(start + num) > g_ups.fn) return -1;   // the game's and ours in one group: not possible here
-        addresses = g_ups.fsrc + start; attr = &g_ups.fgame;
-    }
     return HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
                          handle, start, addresses, num, attr);
 }
+// The registration of the game's hook ends here. SHARED: the game's set goes to VideoOut, without the rows ups_rows leaves out.
+// Without us the game would be at 1080p, so a size VideoOut refuses must not reach it as an error (it closes the display and
+// dies): then the set is registered as 1280x720, which VideoOut takes, inside the same memory, at the game's pitch or at 1280, and
+// every pass of ours ends with our picture made smaller into it. A set that is not ours to stand in for: only without the rows.
+static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
+{
+    int ours = 0;
+    if (g_ups.shared && g_ups.fn && handle == g_ups.handle && addresses && start >= 0 && (uint32_t)start < g_ups.fn && addresses[0] == g_ups.fdst[start]) {
+        if (num < 0 || (uint32_t)(start + num) > g_ups.fn) return -1;   // the game's and ours in one group: not possible here
+        addresses = g_ups.fsrc + start; attr = &g_ups.fgame;
+        ours = 1;
+    }
+    int32_t r = vo_register_try(handle, start, addresses, num, attr);
+    // refused for its pitch, its size or its aspect
+    if ((r != (int32_t)0x80290004 && r != (int32_t)0x80290005 && r != (int32_t)0x80290008) || !attr || !(g_ups.state || g_ups_auto)) return r;
+    VoAttr a = *attr;
+    a.height = ups_rows(a.width, a.height);
+    int more = a.height != attr->height;
+    if (ours) { more = a.width > UPS_SMALL_W && a.height > UPS_SMALL_H ? 2 : 0; a.width = UPS_SMALL_W; a.height = UPS_SMALL_H; }
+    for (; more; more--) {
+        if (ours && more == 1) a.pitchInPixel = UPS_SMALL_W;
+        int32_t q = vo_register_try(handle, start, addresses, num, &a);
+        STAGE("UPSCALE: VideoOut refused the game's %ux%u pitch %u (0x%08x); as %ux%u pitch %u = 0x%08x", attr->width, attr->height,
+              attr->pitchInPixel, (unsigned)r, a.width, a.height, a.pitchInPixel, (unsigned)q);
+        if (q < 0) continue;
+        if (ours) g_ups.small = a.pitchInPixel;
+        return q;
+    }
+    return r;
+}
 // The flag's text; NULL = no file.
-static int g_ups_auto = 0;   // render_mode.h changed the game's size at this start
 static int ups_pool_flag(void)
 {
     char t[4] = { 0 };
@@ -369,7 +416,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         if (!m && g_is_neo <= 0 && g_safe) {
             if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= need + UPS_KEEP_FLEX) ctl = ups_control();
             if (ctl) m = alloc_flex_gpu(need, 0x10000u);
-            if (m) { memset(m, 0, need); g_ups.shared = 1; g_ups_pool_want = ups_pool_flag(); }
+            if (m) { memset(m, 0, need); g_ups.shared = 1; g_og2 = 0; g_ups_pool_want = ups_pool_flag(); }   // g_og2: no one group, VideoOut does not know ours
         }
         if (!m) {
             STAGE("UPSCALE front: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's; Flexible 0x%zx "
@@ -384,12 +431,16 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     g_ups.pooled = 0;                              // the next flip decides again (ups_place)
     for (int32_t i = 0; i < num; i++) { g_ups.fsrc[i] = (*addresses)[i]; g_ups.fdst[i] = g_ups.mem + (size_t)i * UPS_BUF_BYTES; }
     g_ups.fgame = *a;
+    g_ups.fgame.height = ups_rows(a->width, a->height);
+    g_ups.small = 0u;
     at = *a;
     at.width = UPS_OUT_W; at.height = UPS_OUT_H; at.pitchInPixel = UPS_OUT_W;
     g_ups.handle = handle;
     g_ups.fn = (uint32_t)num;
     STAGE("UPSCALE front: the game's %d buffers %ux%u pitch %u are %s ours of %ux%u (%p, 0x%zx DirectMemory left free), c %u/100", num,
           a->width, a->height, a->pitchInPixel, g_ups.shared ? "SHARED with" : "registered as", UPS_OUT_W, UPS_OUT_H, (void *)g_ups.mem, dm_avail(0x200000u), g_ups.c100);
+    if (g_ups.fgame.height != a->height)
+        STAGE("UPSCALE front: %u rows of the game's %u are shown (16:9)", g_ups.fgame.height, a->height);
     *addresses = g_ups.fdst;
     *attr = &at;
 }
