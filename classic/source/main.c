@@ -15367,8 +15367,6 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         cfg_apply_live(&g_menu_edit, "menu-defaults");
         g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
-        opt_state_now(&g_menu_edit, &os);
-        nvis = opt_menu_add_render(vis, nvis, os.rm);
         if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");
     }
