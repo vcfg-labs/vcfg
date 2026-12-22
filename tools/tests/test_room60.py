@@ -71,7 +71,7 @@ static void play(uint32_t d, uint64_t us)
            in_tier[0] / 1e6, in_tier[1] / 1e6, in_tier[2] / 1e6, in_tier[3] / 1e6, slow_us / 1e6, steps, cv_gov_tier);
 }
 /* the 30 fps class at 120 Hz, x4 chosen: the game's GPU work takes d, then the canvas; main.c applies the cap */
-static uint32_t capped; static uint64_t cap_t;
+static uint32_t capped, no_room; static uint64_t cap_t;
 static void frame30(uint32_t d)
 {
     static const uint32_t c4[4] = { 10900u, 9800u, 9000u, 0u }, c2[4] = { 5900u, 4000u, 3000u, 0u };
@@ -80,7 +80,7 @@ static void frame30(uint32_t d)
     uint64_t g = pm_t + d, m = pm_t + 4u * VB;
     while (m < g + c + 100u) m += VB;
     uint32_t dt = (uint32_t)(m - pm_t);
-    if (cv_gov_tier < CV_GOV_OFF) rm_push(&cv_room, rm_sample(pm_t, m, g, VB, 4u * VB));
+    if (cv_gov_tier < CV_GOV_OFF && !no_room) rm_push(&cv_room, rm_sample(pm_t, m, g, VB, 4u * VB));
     uint64_t a = sim_now;
     run_one(dt, c, 10u, 0.f);
     in_tier[cv_gov_tier] += sim_now - a;
@@ -130,11 +130,15 @@ int main(void)
     ASSERT(cv_gov_tier != CV_GOV_OFF && in_tier[3] < 4 * S);
 
     printf("8 x4 too dear at 30 fps, x2 fits:\n"); start(); cv_gov_own60 = 0u; play30(24000u, 90 * S);
-    ASSERT(cv_gov_nm_cap == 1u && capped == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us < 40 * S);
+    ASSERT(cv_gov_nm_cap == 1u && capped == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us < 3 * S);
     play30(24000u, 200 * S);
     ASSERT(cv_gov_nm_cap == 1u && !capped && slow_us < S);       /* no way back while the room of x2 is too small for x4 */
     play30(15000u, 60 * S);
     ASSERT(cv_gov_nm_cap == 0u && slow_us < S);                  /* a lighter scene: the chosen multiplier again */
+    no_room = 1; start(); cv_gov_own60 = 0u; play30(24000u, 90 * S);   /* no samples: the verdict of the windows, x2 all the same */
+    ASSERT(cv_gov_nm_cap == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us > 5 * S && slow_us < 40 * S);
+    no_room = 0; start(); cv_gov_own60 = 0u; play30(35000u, 90 * S);   /* 24 fps by itself: x4 costs it one refresh more, x2 fits and is not charged */
+    ASSERT(cv_gov_nm_cap == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && in_tier[3] < 8 * S);
     start(); cv_gov_own60 = 0u; cv_gov_hfr60_on = 0; play30(24000u, 90 * S);
     ASSERT(cv_gov_nm_cap == 0u && cv_gov_off_all && cv_gov_tier == CV_GOV_OFF);   /* without the flag: as it was */
     /* FREE30: the 30 fps lock goes only with a verdict "off" of the 30 fps class, with the flag */

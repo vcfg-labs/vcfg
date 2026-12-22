@@ -1022,6 +1022,24 @@ static int cv_gov_cap_take(uint64_t now, uint32_t nm, uint32_t gpu_med)
     cv_gov_cap_from = __atomic_load_n(&cv_room.w, __ATOMIC_ACQUIRE) + CV_GOV_ROOM_SKIP;
     return 1;
 }
+/* the block just ended ran a tenth slower than the game's own rate, and half of its pairs came a refresh late by our work,
+   which does not fit the room: x2 at once instead of 10 s of windows (and before a cheaper tier: fewer generated frames
+   first). 1: taken */
+static int cv_gov_cap_fast(uint64_t now, uint32_t nm, uint32_t sum, uint32_t t_nat, uint32_t gpu_med)
+{
+    if (!cv_gov_hfr60_on || nm < 2u || cv_gov_nm_cap || cv_gov_own60_was || cv_gov_is60 || cv_gov_tier >= CV_GOV_OFF ||
+        sum <= CV_GOV_WIN * (t_nat + t_nat / 10u)) return 0;
+    rm_stat_t s;
+    rm_stat(&cv_room, CV_GOV_WIN, &s);
+    if (s.n < 20u || s.ours < 12u || s.med >= gpu_med + RM_FLIP_US) return 0;
+    uint32_t t = cv_gov_tier, c = cv_gov_tier != CV_GOV_FULL && cv_gov_full_gpu > gpu_med ? cv_gov_full_gpu : gpu_med;
+    if (!cv_gov_cap_take(now, nm, c)) return 0;
+    cv_gov_tier = CV_GOV_FULL; cv_gov_bound = cv_gov_trial = cv_gov_probing = 0u; cv_gov_down_t = now;
+    cv_gov_clear_win(); cv_gov_busy_clear();
+    lg("CANVAS: budget governor: %u of %u pairs a refresh late by our work at x%u on tier %u (canvas %u us, room %u us, period "
+       "%u us of %u): x2\n", s.ours, s.n, nm + 1u, t, gpu_med, s.med, sum / CV_GOV_WIN, t_nat);
+    return 1;
+}
 /* at the end of every block of 24 frames */
 static void cv_gov_cap_step(uint64_t now)
 {
@@ -1186,7 +1204,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     cv_gov_blk[cv_gov_nblk % CV_GOV_LONG] = sum; cv_gov_sq[cv_gov_nblk % CV_GOV_LONG] = sq;
     cv_gov_dbl[cv_gov_nblk % CV_GOV_LONG] = dbl; cv_gov_slk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_slack, 0);
     cv_gov_hblk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_holdr, 0);
-    if (cv_gov_room_step(now, gpu_med)) return;
+    if (cv_gov_room_step(now, gpu_med) || cv_gov_cap_fast(now, nm_gov, sum, t_nat, gpu_med)) return;
     cv_gov_nblk++;   /* 32 bits: 4e9 blocks; a saturated count froze the ring (review RR2: after ~14.5 h at 30 fps) */
     /* the GPU time is an estimate until the timestamps are calibrated: it is only logged, never decides anything */
     const char *gpu_est = cv_rate ? "" : " estimated";
