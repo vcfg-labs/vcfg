@@ -10,7 +10,7 @@ B. a wrong or missing variable changes nothing: another help text, a longer name
 C. the name as the first thing of a segment, and a segment that begins in the middle of the name: no byte before it is read.
 D. holding: an interval above 1 becomes 1, a limit below 60 becomes 60, the number of the flag wins; values that limit
    nothing stay; a new value of the game is noticed and held again; without the flag the game's own values come back.
-E. the flag file: "ue4", "ue4 45"; anything else is off.
+E. the flag file: "ue4", "ue4 45", and the two words for dev builds (their levers: test_waitmap.py); anything else is off.
 F. the source: no flag at the start means no work on the io thread, and the variables are written in one place only.
 """
 import json
@@ -161,7 +161,7 @@ static void holding(void)   /* D */
 {
     static uint32_t s[2], f[2];
     UcVar a = { .val = s }, b = { .val = f };
-    UcCmd on = { 1, 0 }, off = { 0, 0 }, n45 = { 1, 45 };
+    UcCmd on = { .on = 1 }, off = { 0 }, n45 = { .on = 1, .fps = 45 };
     CHECK(uc_want(UC_SYNC, 0, &on) == 0 && uc_want(UC_SYNC, 1, &on) == 1 && uc_want(UC_SYNC, 2, &on) == 1 && uc_want(UC_SYNC, 4, &n45) == 1, "interval");
     CHECK(uc_want(UC_FPS, uc_bits(0.0f), &on) == uc_bits(0.0f) && uc_want(UC_FPS, uc_bits(-1.0f), &on) == uc_bits(-1.0f) &&
           uc_want(UC_FPS, uc_bits(30.0f), &on) == uc_bits(60.0f) && uc_want(UC_FPS, uc_bits(62.0f), &on) == uc_bits(62.0f) &&
@@ -185,6 +185,9 @@ int main(void)
     uc_parse("ue4", &c); CHECK(c.on && !c.fps, "ue4");
     uc_parse("ue4\r\n", &c); CHECK(c.on && !c.fps, "ue4 with a line end");
     uc_parse("ue4 45\n", &c); CHECK(c.on && c.fps == 45, "ue4 45");
+    CHECK(!c.vbl && !c.slp, "ue4 is not a wait lever");
+    uc_parse("vblank\n", &c); CHECK(c.vbl && !c.slp && !c.on, "vblank");
+    uc_parse("sleep", &c); CHECK(c.slp && !c.vbl && !c.on, "sleep");
     static const char *no[] = { "", "1", "ue", "ue45", "ue4 0", "ue4 29", "ue4 121", "off", "vblank", " ue4", "ue4x", "ue445" };
     for (int i = 0; i < 12; i++) { uc_parse(no[i], &c); CHECK(!c.on, "\"%s\" switches it on", no[i]); }
     printf("%d failures\n", bad);

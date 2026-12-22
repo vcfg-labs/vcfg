@@ -6,6 +6,14 @@
 1. the header compiled on the host with stubs: no flag file -> one 'off' line and nothing hooked; with the flag a made-up
    game (two vblank events and a sleep per frame on the flip thread) gives one line with those numbers; the plugin's own
    sleep on the flip thread is counted as its hold and not as a wait of the game.
+2. the lever "vblank" (uncap_wait.h) in the same hooks, before a made-up display: a game that waits N refreshes a frame,
+   on a queue (also one that carries flips) or with sceVideoOutWaitVblank, runs as fast as its work and one refresh allow;
+   a game that counts by the event's counter, waits on a thread that does not flip, or waits an uneven number of times
+   runs exactly as without the lever; without the flag nothing is let through.
+3. the lever "sleep" in the same hooks: a game that sleeps for the rest of 33.3 ms (sceKernelUsleep, usleep, nanosleep; on
+   the flip or the main thread; by the time that has passed or by a deadline) runs as fast as its work; when the lever is
+   taken away it is back at 30, without one long stop. Short sleeps in a loop, a sleep that comes now and then, a thread
+   that is neither main nor flip: untouched.
 """
 import pathlib
 import re
@@ -84,8 +92,14 @@ static int scePthreadGetthreadid(void) { return g_tid; }
 static void *scePthreadSelf(void) { return 0; }
 static int scePthreadGetname(void *t, char *n) { (void)t; strcpy(n, g_tid == 7 ? "Render" : "Game"); return 0; }
 static OrbisKernelEvent g_next;
+static uint64_t g_per, g_last;   // a display: the refresh period in us (0 = none) and the last refresh handed out
+static void refresh(void);
 static int32_t sceKernelWaitEqueue(OrbisKernelEqueue q, OrbisKernelEvent *e, int32_t n, int32_t *out, OrbisKernelUseconds *to)
-{ (void)q; (void)n; (void)to; g_t += 8000; e[0] = g_next; *out = 1; return 0; }
+{
+    (void)q; (void)n; (void)to;
+    if (g_per) { refresh(); g_next.data = (intptr_t)(g_last << 16); } else g_t += 8000;
+    e[0] = g_next; *out = 1; return 0;
+}
 static int32_t sceKernelUsleep(uint32_t us) { g_t += us + 100; return 0; }
 #define usleep usleep_stub
 #define nanosleep nanosleep_stub
@@ -108,8 +122,10 @@ static void *vcfg_hook_install(Detour *d, uint64_t fn, void *hk, const char *nam
 static void *hook_of(const char *n) { for (int i = 0; i < g_nhk; i++) if (!strcmp(g_hk[i].name, n)) return g_hk[i].hk; return 0; }
 static int sceKernelGetModuleList(OrbisKernelModule *l, size_t n, size_t *a) { (void)n; for (int i = 0; i < 5; i++) l[i] = i; *a = 5; return 0; }
 static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i);
+#include "uncap_wait.h"
 #include "waitmap.h"
-int32_t sceVideoOutWaitVblank(int32_t h) { (void)h; g_t += 16000; return 0; }
+static void refresh(void) { if (g_t / g_per <= g_last) g_t = (g_t / g_per + 1) * g_per; g_last = g_t / g_per; }
+int32_t sceVideoOutWaitVblank(int32_t h) { (void)h; if (g_per) g_t = (g_t / g_per + 1) * g_per; else g_t += 16000; return 0; }
 int32_t sceVideoOutIsFlipPending(int32_t h) { (void)h; return 0; }
 int nanosleep(const struct timespec *a, struct timespec *b) { (void)a; (void)b; return 0; }   // = nanosleep_stub
 static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i)
@@ -122,8 +138,82 @@ static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i)
     i->segmentInfo[0].address = (void *)a; i->segmentInfo[0].size = m == 0 ? 0x2000000u : 1u;
     return 0;
 }
-int main(void)
+// "vblank" of uncap_wait.h: a game with work_us of its own work a frame that keeps itself at every Nth refresh. kind 0 waits
+// N times on the queue, 1 = N times with sceVideoOutWaitVblank, 2 = by the counter inside the event, 3 = on a thread that does
+// not flip, 4 = N differs from frame to frame, 5 = as 0, with a flip event on the same queue in between.
+static void game(int kind, uint32_t n, uint64_t per, uint32_t work_us, int on)
 {
+    WmEqFn eq = (WmEqFn)hook_of("sceKernelWaitEqueue");
+    int32_t (*vb)(int32_t) = (int32_t (*)(int32_t))hook_of("sceVideoOutWaitVblank");
+    OrbisKernelEvent ev[4]; int32_t got; uint64_t base = 0, t0 = 0, dt = 0, least = ~0ull, was = 0;
+    memset(&g_uc_vbl, 0, sizeof(g_uc_vbl)); g_uc_vbl_let = 0; g_uc_vbl_on = on; g_per = per; g_last = g_t / per;
+    for (int f = 0; f < 700; f++) {
+        if (f == 400) t0 = g_t;
+        g_t += work_us;
+        g_next.filter = -13; g_next.ident = 7;
+        if (kind == 3) g_tid = 9;
+        if (kind == 2) do { eq(1, ev, 4, &got, 0); } while ((uint64_t)ev[0].data >> 16 < base + n);
+        else for (uint32_t k = 0; k < (kind == 4 ? n + (uint32_t)(f & 1) : n); k++) {
+            memset(ev, 0, sizeof(ev)); got = 0;
+            if (kind == 1) { vb(1); continue; }
+            if (kind == 5 && k == 0) { uint64_t p = g_per, t = g_t; g_per = 0; g_next.ident = 6; eq(1, ev, 4, &got, 0); g_t = t; g_per = p; g_next.ident = 7; }
+            eq(1, ev, 4, &got, 0);
+            if (got != 1 || ev[0].filter != -13 || ev[0].ident != 7) printf("BAD EVENT\n");
+        }
+        base = (uint64_t)ev[0].data >> 16;
+        g_tid = 7;
+        if (f >= 400) { dt = g_t - was; if (dt < least) least = dt; }
+        was = g_t;
+        wm_flip();
+    }
+    printf("GAME %d N %u %u us work %u on %d: %.1f fps, least %u us, let %u strikes %u\n", kind, n, (unsigned)per, work_us, on,
+           300e6 / (double)(g_t - t0), (unsigned)least, g_uc_vbl_let, g_uc_vbl.strikes);
+}
+// "sleep": work_us of work a frame and a limiter by the clock at 33333 us. kind 0 the time since the last frame, 1 a deadline
+// that moves by 33333 us a frame, 2 = 0 in a loop of 1 ms sleeps, 3 = 0 on the main thread, 4 = 0 on a third thread, 5 = 0
+// with nanosleep, 6 a 20 ms sleep in every fifth frame only. The lever is on for frames 0..499, then taken away.
+static void clocked(int kind, uint32_t work_us, int on)
+{
+    int32_t (*us)(uint32_t) = (int32_t (*)(uint32_t))hook_of("sceKernelUsleep");
+    int32_t (*ns)(const struct timespec *, struct timespec *) = (int32_t (*)(const struct timespec *, struct timespec *))hook_of("sceKernelNanosleep");
+    uint64_t last = g_t, next = g_t, t0 = 0, t1 = 0, was = g_t, most = 0;
+    memset(g_uc_slp, 0, sizeof(g_uc_slp)); g_uc_slp_on = on; g_uc_main = 9;
+    for (int f = 0; f < 800; f++) {
+        if (f == 200) t0 = g_t;
+        if (f == 500) { t1 = g_t; g_uc_slp_on = 0; }
+        g_t += work_us;
+        g_tid = kind == 3 ? 9 : kind == 4 ? 11 : 7;
+        next = kind == 1 ? next + 33333u : last + 33333u;
+        if (kind == 6) { if (f % 5 == 0) us(20000); }
+        else if (kind == 2) while (g_t < next) us(1000);
+        else if (kind == 5 && g_t < next) { struct timespec a = { 0, (long)(next - g_t) * 1000 }; ns(&a, 0); }
+        else if (g_t < next) us((uint32_t)(next - g_t));
+        last = g_t;
+        g_tid = 7;
+        if (f > 100 && g_t - was > most) most = g_t - was;
+        was = g_t;
+        wm_flip();
+    }
+    printf("CLOCK %d work %u on %d: %.1f fps, after %.1f fps, longest frame %u us, cuts %u\n", kind, work_us, on, 300e6 / (double)(t1 - t0),
+           300e6 / (double)(g_t - t1), (unsigned)most, g_uc_slp[0].cuts + g_uc_slp[1].cuts);
+}
+int main(int argc, char **argv)
+{
+    (void)argv;
+    if (argc > 2) {
+        g_flag = LOG_DIR "/waitmap";
+        wm_install();
+        for (int on = 0; on < 2; on++) for (int kind = 0; kind < 7; kind++) clocked(kind, 15000, on);
+        clocked(0, 40000, 1);
+        return 0;
+    }
+    if (argc > 1) {
+        g_flag = LOG_DIR "/waitmap";
+        wm_install();
+        for (int on = 0; on < 2; on++) for (int kind = 0; kind < 6; kind++) game(kind, 2, 16683, 9000, on);
+        for (int on = 0; on < 2; on++) { game(0, 4, 8341, 9000, on); game(0, 4, 8341, 3000, on); game(0, 1, 16683, 9000, on); }
+        return 0;
+    }
     wm_install();
     wm_tick(g_t);
     printf("OFF hooks %d\n%s", g_nhk, g_out); g_out[0] = 0;
@@ -157,12 +247,58 @@ int main(void)
 
 
 class Host(unittest.TestCase):
-    def test_census(self):
+    def run_c(self, *args):
         with tempfile.TemporaryDirectory() as d:
             c, exe = pathlib.Path(d) / "w.c", pathlib.Path(d) / "w.exe"
             c.write_text(HARNESS, encoding="utf-8")
             subprocess.run(host_cc.cmd("-O0", "-Wall", "-Werror", "-Wno-unused-function", "-I", str(SRC), str(c), "-o", str(exe)), check=True)
-            out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines()
+            return subprocess.run([str(exe), *args], check=True, capture_output=True, text=True).stdout.splitlines()
+
+    def test_vblank_lever(self):
+        out = self.run_c("vblank")
+        g = {}
+        for l in out:
+            m = re.match(r"GAME (\d) N (\d) (\d+) us work (\d+) on (\d): ([\d.]+) fps, least (\d+) us, let (\d+) strikes (\d+)$", l)
+            self.assertTrue(m, l)
+            v = [float(x) for x in m.groups()]
+            g[tuple(int(x) for x in v[:5])] = v[5:]
+        self.assertEqual(len(g), 18)
+        for k, (fps, least, let, strikes) in g.items():
+            kind, n, per, work, on = k
+            if not on:
+                self.assertEqual((let, strikes), (0, 0), k)          # off: the game keeps its own limit
+                self.assertAlmostEqual(fps, 1e6 / (n * per) if kind != 4 else 1e6 / (2.5 * per), delta=0.3, msg=str(k))
+            elif kind in (0, 1, 5) and n > 1:                          # on: its own work or one refresh, whichever is longer
+                self.assertAlmostEqual(fps, 1e6 / max(work, per), delta=1.0, msg=str(k))
+                self.assertGreater(let, 0, k)
+                self.assertEqual(strikes, 0, k)
+            else:                                                      # not a limiter this lever knows: as without it
+                self.assertAlmostEqual(fps, g[(kind, n, per, work, 0)][0], delta=0.3, msg=str(k))
+                self.assertEqual((let, strikes) == (0, 0), kind != 2, k)   # nothing let through where no steady N was seen
+        self.assertEqual(g[(2, 2, 16683, 9000, 1)][3], 3)              # the counter in the event: let go for good
+
+    def test_sleep_lever(self):
+        g = {}
+        for l in self.run_c("sleep", "1"):
+            m = re.match(r"CLOCK (\d) work (\d+) on (\d): ([\d.]+) fps, after ([\d.]+) fps, longest frame (\d+) us, cuts (\d+)$", l)
+            self.assertTrue(m, l)
+            v = [float(x) for x in m.groups()]
+            g[tuple(int(x) for x in v[:3])] = v[3:]
+        self.assertEqual(len(g), 15)
+        for (kind, work, on), (fps, after, longest, cuts) in g.items():
+            k = (kind, work, on)
+            if on and work < 33333 and kind in (0, 1, 3, 5):
+                self.assertAlmostEqual(fps, 1e6 / (work + 200), delta=0.6, msg=str(k))
+                self.assertGreater(cuts, 300, k)
+                self.assertLess(longest, 34000, k)                     # also after the lever is gone, with a deadline far ahead
+            else:                                                      # untouched
+                self.assertEqual(cuts, 0, k)
+                self.assertEqual((fps, longest), (g[(kind, work, 0)][0], g[(kind, work, 0)][2]) if work < 33333 else (fps, longest), k)
+            if kind != 1 and work < 33333:
+                self.assertAlmostEqual(after, g[(kind, work, 0)][1], delta=0.1, msg=str(k))
+
+    def test_census(self):
+        out = self.run_c()
         self.assertEqual(out[0], "OFF hooks 0")
         self.assertEqual(out[1], "WAITMAP: off (no /data/bb_probe/waitmap)")
         self.assertEqual(out[2], "ON hooks 14")

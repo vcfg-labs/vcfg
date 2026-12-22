@@ -105,6 +105,7 @@ static void wm_flip(void)   // the game's thread, at the flip of a real frame
     if (!__atomic_load_n(&g_wm_on, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&g_wm_flip_tid, scePthreadGetthreadid(), __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_wm_flips, 1u, __ATOMIC_RELAXED);
+    uc_vbl_flip();
 }
 static void wm_poll(int kind, const void *ra) { if (wm_game(ra)) wm_add(kind, ra, 0, 0, 0); }
 static void wm_status_poll(const void *ra) { wm_poll(WM_P_FLIP, ra); }   // sceVideoOutGetFlipStatus: hooked in two_buffer_test.h
@@ -117,6 +118,11 @@ static int wm_eq_kind(int32_t r, const OrbisKernelEvent *ev, const int32_t *out)
         if (ev[i].filter == -13) k = (uint32_t)ev[i].ident == 7u ? WM_EQ_VBL : ((uint32_t)ev[i].ident == 6u ? WM_EQ_FLIP : k);
     if (k) return k;
     return ev->filter == -14 ? WM_EQ_GPU : ev->filter == -11 ? WM_EQ_USER : ev->filter == -15 || ev->filter == -7 ? WM_EQ_TIMER : WM_EQ_OTH;
+}
+static int wm_eq_note(int kind, OrbisKernelEqueue q, const OrbisKernelEvent *ev, const int32_t *out)
+{
+    if (kind == WM_EQ_VBL && *out == 1) uc_vbl_note((uint64_t)(uintptr_t)q, ev);   // uncap.h: one refresh and nothing else
+    return kind;
 }
 enum { WM_H_EQ, WM_H_VBLANK, WM_H_USLEEP, WM_H_PUSLEEP, WM_H_NSLEEP, WM_H_PNSLEEP, WM_H_COND, WM_H_CONDT, WM_H_SEMA, WM_H_EVF,
        WM_H_DONE, WM_H_PVBL, WM_H_PEND, WM_H_GPUWAIT, WM_H_N };
@@ -135,26 +141,45 @@ static Detour g_wm_d[WM_H_N];
 
 typedef int32_t (*WmEqFn)(OrbisKernelEqueue, OrbisKernelEvent *, int32_t, int32_t *, OrbisKernelUseconds *);
 static int32_t wm_eq_hook(OrbisKernelEqueue q, OrbisKernelEvent *ev, int32_t num, int32_t *out, OrbisKernelUseconds *to)
-{ WM_BODY(WM_RAW(WM_H_EQ, WmEqFn)(q, ev, num, out, to), wm_eq_kind(r, ev, out), 0u, 0); }
-static int32_t wm_vblank_hook(int32_t h) { WM_BODY(WM_RAW(WM_H_VBLANK, int32_t (*)(int32_t))(h), WM_VBLANK, 0u, 0); }
+{
+    if (ev && num > 0 && wm_game(__builtin_return_address(0)) && uc_vbl_skip((uint64_t)(uintptr_t)q, ev, out)) return 0;
+    WM_BODY(WM_RAW(WM_H_EQ, WmEqFn)(q, ev, num, out, to), wm_eq_note(wm_eq_kind(r, ev, out), q, ev, out), 0u, 0);
+}
+static int32_t wm_vblank_hook(int32_t h)
+{
+    if (wm_game(__builtin_return_address(0)) && uc_vbl_skip((uint64_t)h, 0, 0)) return 0;
+    WM_BODY(WM_RAW(WM_H_VBLANK, int32_t (*)(int32_t))(h), (uc_vbl_note((uint64_t)h, 0), WM_VBLANK), 0u, 0);
+}
 static int32_t wm_usleep_hook(uint32_t us)
 {
     const void *ra = __builtin_return_address(0);
+    int game = wm_game(ra);
     uint64_t t0 = sceKernelGetProcessTime();
-    int32_t r = WM_RAW(WM_H_USLEEP, int32_t (*)(uint32_t))(us);
-    if (wm_game(ra)) wm_add(WM_USLEEP, ra, sceKernelGetProcessTime() - t0, us, 0);
+    int32_t r = WM_RAW(WM_H_USLEEP, int32_t (*)(uint32_t))(game ? uc_sleep_us(ra, us) : us);
+    if (game) wm_add(WM_USLEEP, ra, sceKernelGetProcessTime() - t0, us, 0);
     else if ((uintptr_t)ra >= g_wm_lo[0] && (uintptr_t)ra < g_wm_hi[0] &&
              scePthreadGetthreadid() == __atomic_load_n(&g_wm_flip_tid, __ATOMIC_RELAXED))
         __atomic_add_fetch(&g_wm_own_us, sceKernelGetProcessTime() - t0, __ATOMIC_RELAXED);
     return r;
 }
-static int32_t wm_pusleep_hook(uint32_t us) { WM_BODY(WM_RAW(WM_H_PUSLEEP, int32_t (*)(uint32_t))(us), WM_USLEEP, us, 0); }
+static int32_t wm_pusleep_hook(uint32_t us)
+{ WM_BODY(WM_RAW(WM_H_PUSLEEP, int32_t (*)(uint32_t))(game ? uc_sleep_us(ra, us) : us), WM_USLEEP, us, 0); }
 static uint64_t wm_ts_us(const struct timespec *t) { return t ? (uint64_t)t->tv_sec * 1000000u + (uint64_t)t->tv_nsec / 1000u : 0u; }
 typedef int32_t (*WmNsFn)(const struct timespec *, struct timespec *);
+// uncap_wait.h may shorten a sleep of the game: a, or the shorter time in *s
+static const struct timespec *wm_ns(const void *ra, int game, const struct timespec *a, uint64_t ask, struct timespec *s)
+{
+    uint32_t us = game && ask < 0xFFFFFFFFu ? uc_sleep_us(ra, (uint32_t)ask) : (uint32_t)ask;
+    if (us == (uint32_t)ask) return a;
+    s->tv_sec = 0;
+    s->tv_nsec = (long)us * 1000;
+    while (s->tv_nsec >= 1000000000l) { s->tv_nsec -= 1000000000l; s->tv_sec++; }
+    return s;
+}
 static int32_t wm_nsleep_hook(const struct timespec *a, struct timespec *b)
-{ uint64_t ask = wm_ts_us(a); WM_BODY(WM_RAW(WM_H_NSLEEP, WmNsFn)(a, b), WM_NSLEEP, ask, 0); }
+{ uint64_t ask = wm_ts_us(a); struct timespec s; WM_BODY(WM_RAW(WM_H_NSLEEP, WmNsFn)(wm_ns(ra, game, a, ask, &s), b), WM_NSLEEP, ask, 0); }
 static int32_t wm_pnsleep_hook(const struct timespec *a, struct timespec *b)
-{ uint64_t ask = wm_ts_us(a); WM_BODY(WM_RAW(WM_H_PNSLEEP, WmNsFn)(a, b), WM_NSLEEP, ask, 0); }
+{ uint64_t ask = wm_ts_us(a); struct timespec s; WM_BODY(WM_RAW(WM_H_PNSLEEP, WmNsFn)(wm_ns(ra, game, a, ask, &s), b), WM_NSLEEP, ask, 0); }
 static int32_t wm_cond_hook(void *c, void *m) { WM_BODY(WM_RAW(WM_H_COND, int32_t (*)(void *, void *))(c, m), WM_COND, 0u, 0); }
 static int32_t wm_condt_hook(void *c, void *m, uint32_t us)
 { WM_BODY(WM_RAW(WM_H_CONDT, int32_t (*)(void *, void *, uint32_t))(c, m, us), WM_CONDT, 0u, WM_TMO); }

@@ -4,6 +4,9 @@
 //   ue4         Unreal Engine 4: hold rhi.SyncInterval at 1 where the game wants more (2 = every second refresh = 30 fps),
 //               and t.MaxFPS at 60 where the game wants less
 //   ue4 <fps>   the same, with the engine's own limiter (t.MaxFPS) at 30..120: "ue4 45" is an even 45 for x2 = 90
+//   vblank      DEV BUILDS, together with the flag LOG_DIR/waitmap (it sits in the hooks of that census): a game that waits
+//               for N refreshes itself between two flips waits for one
+//   sleep       the same builds and the same second flag: a game that sleeps for the rest of its 33.3 ms does not
 // Without the file again (or with another word) the game gets its own values back within a second.
 // A name that is not in the image, an object of another shape, another help text, a value outside the plausible range:
 // nothing is held. Nothing in the game's code is changed.
@@ -15,7 +18,7 @@
 enum { UC_SYNC, UC_FPS, UC_VARS };
 static const char *const k_uc_name[UC_VARS] = { "rhi.SyncInterval", "t.MaxFPS" };
 static const char *const k_uc_help[UC_VARS] = { "Determines the frequency of VSyncs", "Caps FPS to the given value" };
-typedef struct { int on; uint32_t fps; } UcCmd;   // fps 0 = no number in the flag
+typedef struct { int on, vbl, slp; uint32_t fps; } UcCmd;   // ue4, vblank, sleep; fps 0 = no number in the flag
 typedef struct {
     RsUe u;
     volatile uint32_t *val;        // the two copies, 0 = not found (yet)
@@ -87,18 +90,23 @@ static void uc_parse(const char *s, UcCmd *c)
 {
     uint32_t n;
     c->fps = 0;
+    c->vbl = !strncmp(s, "vblank", 6) && ((uint8_t)s[6] <= ' ');
+    c->slp = !strncmp(s, "sleep", 5) && ((uint8_t)s[5] <= ' ');
     c->on = !strncmp(s, "ue4", 3) && ((uint8_t)s[3] <= ' ');
     if (c->on && rs_num(s + 3, &n)) { c->fps = n; c->on = n >= 30u && n <= 120u; }
 }
 /* end uncap core */
 
+#if VCFG_DEV_REMOTE
+#include "uncap_wait.h"
+#endif
 static UcVar g_uc[UC_VARS];
 static UcCmd g_uc_cmd;
 static int g_uc_state;   // 0 no flag at the start, 1 looking for the variables, 2 done looking
 static void uc_flag(UcCmd *c)
 {
     static char t[32];   // plugin_load first, then the io thread only
-    c->on = 0;
+    c->on = c->vbl = c->slp = 0;
     int fd = sceKernelOpen(LOG_DIR "/uncap", 0, 0);
     if (fd < 0) return;
     long n = (long)sceKernelRead(fd, t, sizeof(t) - 1u);
@@ -112,6 +120,12 @@ static void uc_boot(void)
     static OrbisKernelModule list[256];
     static OrbisKernelModuleInfo mi;
     uc_flag(&g_uc_cmd);
+#if VCFG_DEV_REMOTE
+    g_uc_main = scePthreadGetthreadid();
+    g_uc_vbl_on = g_uc_cmd.vbl;
+    g_uc_slp_on = g_uc_cmd.slp;
+    if (g_uc_vbl_on || g_uc_slp_on) { g_uc_state = 2; STAGE("UNCAP: %s, works with " LOG_DIR "/waitmap only", g_uc_vbl_on ? "vblank" : "sleep"); return; }
+#endif
     if (!g_uc_cmd.on) return;
     size_t nm = 0, tlen = 0;
     int found = 0;
@@ -168,5 +182,10 @@ static void uc_io_tick(uint64_t now)
             for (int i = 0; i < UC_VARS; i++) if (!g_uc[i].val) lg("UNCAP: %s not found, nothing held for it\n", k_uc_name[i]);
         }
     }
+#if VCFG_DEV_REMOTE
+    __atomic_store_n(&g_uc_vbl_on, g_uc_cmd.vbl, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_uc_slp_on, g_uc_cmd.slp, __ATOMIC_RELAXED);
+    uc_wait_say(now);
+#endif
     for (int i = 0; i < UC_VARS; i++) if (g_uc[i].val && uc_hold(&g_uc[i], i, &g_uc_cmd)) uc_say(i, &g_uc[i]);
 }
