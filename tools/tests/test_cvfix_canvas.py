@@ -20,6 +20,7 @@ SRC = ROOT / "classic" / "source"
 RT = (ROOT / "tools" / "tests" / "test_canvas_runtime.py").read_text(encoding="utf-8")
 MAIN = (SRC / "main.c").read_text(encoding="utf-8")
 DESC = (SRC / "fg8_table.h").read_text(encoding="utf-8")
+T_SRC = DESC[DESC.index("static uint64_t g_scan_lin_lo"):DESC.index("static inline void fill_pcopy8_table")]   # as test_canvas_runtime
 
 
 def macro(name: str) -> str:
@@ -146,7 +147,7 @@ int main(void) {
 
 
 def main() -> None:
-    code = macro("PKT3") + PRE + DESC[DESC.index("static inline void make_t_ex"):DESC.index("static inline void fill_pcopy8_table")]
+    code = macro("PKT3") + PRE + T_SRC
     code += macro("PASS_BARRIER") + macro("SET_PASS") + CHECKS
     out = ROOT / "build" / "tests" / "cvfix"
     out.mkdir(parents=True, exist_ok=True)

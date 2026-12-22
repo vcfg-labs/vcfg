@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 
+import test_lowmem_valve as lv  # noqa: E402  (host_text: the console's 64-bit long)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
 
@@ -71,6 +73,7 @@ HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#define off_t int64_t   /* 32 bits on Windows */
 #include "title_families.h"
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 #define SHAVE_MAX 512
@@ -79,7 +82,8 @@ static struct { int audio_fix; } g_cfg;
 static int g_stage_alias = 0;
 #define STAGE(...) do { if (strstr(#__VA_ARGS__, "SHAVE ALIAS")) g_stage_alias++; printf(__VA_ARGS__); printf("\n"); } while (0)
 static void api_ring_push(const char *fmt, ...) { printf("ring: %s\n", fmt); }
-static int g_own_alloc = 0;
+static int scePthreadGetthreadid(void) { return 1001; }
+#include "own_alloc.h"
 static uint32_t g_flips = 1;   /* runtime unless a case says boot */
 static int g_gpu_state = 0;
 static uint32_t g_dbg_releases = 0;
@@ -332,9 +336,9 @@ def check_behaviour() -> int:
     with tempfile.TemporaryDirectory() as td:
         c = pathlib.Path(td) / "shave_alias.c"
         exe = pathlib.Path(td) / "shave_alias"
-        c.write_text(src, encoding="utf-8")
+        c.write_text(lv.host_text(src), encoding="utf-8")
         subprocess.run([cc, "-O0", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
-                        "-Wno-unused-but-set-variable", "-I", str(ROOT / "overlay"), str(c), "-o", str(exe)], check=True)
+                        "-Wno-unused-but-set-variable", "-I", str(ROOT / "overlay"), "-I", str(ROOT / "classic" / "source"), str(c), "-o", str(exe)], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True)
         tail = [ln for ln in r.stdout.splitlines() if ln.startswith(("ASSERT", "shave alias", "SHAVE ALIAS"))]
         print("\n".join(tail))

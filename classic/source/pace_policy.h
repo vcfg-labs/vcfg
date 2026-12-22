@@ -214,6 +214,16 @@ static inline uint32_t b30_pace_nvb(uint32_t m_out)
 {
     return (B30_PACE_FOLLOWS_SLOTS && m_out == 3u) ? 3u : 2u;
 }
+// Phase of generated frame k (from 0) of a pair, Q16, from the refreshes it will be shown on: the first one comes on
+// screen p refreshes after the previous real frame, the next ones every `step` refreshes, the new real frame `step`
+// after the last of the n. One rule for every generator (canvas x3 / x4, the 2.36 tier, the classic warp); each one
+// adds only the limits its own shader has. 30 fps x3 at 120 Hz: p 2 -> 1/2, 3/4 (a table indexed by the multiplier
+// said 1/3, 2/3 there, right only at 40 fps).
+static inline uint32_t slot_phase_q16(uint32_t p, uint32_t k, uint32_t n, uint32_t step)
+{
+    uint32_t vb_p_to_c = p + n * step;
+    return vb_p_to_c ? (((p + k * step) << 16) + (vb_p_to_c >> 1)) / vb_p_to_c : 32768u;
+}
 // Display phases of the generated frames, Q16, from the PLL's slot prediction: the previous real stays vb_p_to_m
 // refreshes before the first generated frame, which is followed by vb_m_to_c refreshes until the real (1 for a 2-slot
 // pair, 2 for a 3-slot pair). t1 keeps the monitor clamp [1/3, 2/3] of the 2-slot pair (bit-identical result for
@@ -222,11 +232,10 @@ static inline void pll_slot_phases_q16(uint32_t vb_p_to_m, uint32_t vb_m_to_c, u
 {
     if (vb_p_to_m < 1u) vb_p_to_m = 1u;
     if (vb_m_to_c < 1u) vb_m_to_c = 1u;
-    uint32_t vb_p_to_c = vb_p_to_m + vb_m_to_c;
-    uint32_t t1 = ((vb_p_to_m << 16) + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t1 = slot_phase_q16(vb_p_to_m, 0u, vb_m_to_c, 1u);
     if (t1 < 21845u) t1 = 21845u;
     if (t1 > 43691u) t1 = 43691u;
-    uint32_t t2 = (((vb_p_to_m + 1u) << 16) + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t2 = slot_phase_q16(vb_p_to_m, 1u, vb_m_to_c, 1u);
     if (t2 > 49152u) t2 = 49152u;
     if (t2 < t1) t2 = t1;
     if (t1_q16) *t1_q16 = t1;

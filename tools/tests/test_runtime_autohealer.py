@@ -23,7 +23,10 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import adapt_host as ah  # noqa: E402
 import analyze_telemetry_corpus as atc  # noqa: E402
+import test_auto_canvas as ac  # noqa: E402
+import test_lowmem_valve as lv  # noqa: E402
 
 
 def _extract_c_function(text: str, name: str) -> str:
@@ -98,8 +101,10 @@ def test_classic_adapt_ini_roundtrip() -> None:
         + "\n\n"
         + _extract_c_function(launcher_text, "is_tp_prx_name")
         + "\n\n"
+        + ah.adapt_fns() + ah.BETA_INI_COMMIT + ah.SIG_NAME + ah.FORCEFG_STUB
+        + _extract_c_function(text, "classic_memo_keeps_on_upgrade") + "\n"
         + "\n\n".join(_extract_c_function(text, n) for n in fn_names)
-        + f"\n\nstatic void sim_crash_with_addr(uintptr_t rip_addr, uintptr_t si_addr)\n{{\n    int fd_c = -1, fd_b = -1;\n    uint64_t fake_uctx[36];\n    memset(fake_uctx, 0, sizeof(fake_uctx));\n    fake_uctx[28] = (uint64_t)rip_addr;\n    const void *uctx = rip_addr ? (const void *)fake_uctx : NULL;\n    {crash_self_adapt_body}\n}}\n\nstatic void sim_crash_self_adapt(void)\n{{\n    sim_crash_with_addr(0, 0);\n}}\n"
+        + f"\n\nstatic void sim_crash_with_addr(uintptr_t rip_addr, uintptr_t si_addr)\n{{\n    int fd_c = -1, fd_b = -1;\n    uint64_t fake_uctx[36];\n    memset(fake_uctx, 0, sizeof(fake_uctx));\n    fake_uctx[28] = (uint64_t)rip_addr;\n    int sig = 11;\n    const void *uctx = rip_addr ? (const void *)fake_uctx : NULL;\n    {crash_self_adapt_body}\n}}\n\nstatic void sim_crash_self_adapt(void)\n{{\n    sim_crash_with_addr(0, 0);\n}}\n"
     )
 
     out_dir = ROOT / "build/tests"
@@ -107,7 +112,9 @@ def test_classic_adapt_ini_roundtrip() -> None:
     c_path = out_dir / "runtime_autohealer_c_test.c"
     bc_path = out_dir / "runtime_autohealer_c_test.bc"
 
-    c_source = f"""#include <stdint.h>
+    c_source = f"""#define _INC_STDIO   /* busy_memo.h includes stdio.h; this harness has its own snprintf and files */
+#define _STDIO_H 1
+#include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include "menu_combo.h"
@@ -158,15 +165,26 @@ static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
 static volatile int g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static int g_af_adapt_overridden = 0;
-static size_t g_af_preshave_len = 0;
-static uint64_t g_af_preshave_us = 0, us = 0;
+{ah.OOM_STATE}{ah.ADAPT_STATE}
+static uint64_t us = 0;
+{ac.decls(text, "g_classic_lean", "g_mid1080", "g_hw_flip_rate_applied")}
+static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
+static int g_t_is_neo = 0;
+static int32_t hfr_desired_flip_rate(void) {{ return 0; }}   /* 60 Hz output */
+static size_t neo_tiled_scan_bytes(void) {{ return 0; }}
+static int boot_rotate_prev(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}   /* test_crash_rotate */
+static void release_early_mem(void) {{}}
+static int reg_early_must_defer(size_t t, size_t *f, size_t *n) {{ (void)t; (void)f; (void)n; return 0; }}   /* memory is free: test_real_traces covers it */
+static void reg_early_defer_apply(void) {{}}
+static void reg_defer_marker(int on, size_t f, size_t n) {{ (void)on; (void)f; (void)n; }}
+static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
+#include "busy_memo.h"
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
 static uint32_t g_last_adapt_sig = 0;
 static uint32_t g_flips = 0;
 static volatile uint32_t g_vo_submit_flips = 0;
 static volatile uint32_t g_dbg_alloc_fail = 0;
-static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set before the block) */
 static volatile int g_last_pace_pre = 0;
 static int g_shave_n = 0;
 static int g_ngame = 3;
@@ -199,6 +217,9 @@ static inline int cusa10249_audio_fix(void) {{
     return (strcmp(g_title_id, "CUSA10249") == 0 && (g_cfg.audio_fix == 1 || g_cfg.audio_fix == 2)) ? g_cfg.audio_fix : 0;
 }}
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
+static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
+static struct {{ int mode; }} g_rs_cmd;   // render_scale.h, flag off
+static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) {{ (void)f; return a; }}
 static void flush_map_run(void) {{}}
 static void crash_handlers_install(void) {{}}
 static void pyr_cache_invalidate(void) {{}}
@@ -220,7 +241,8 @@ static int g_sim_slot_nbuf[4];
 static int g_sim_sfr_calls = 0;
 static int g_sim_reject_extend_over_3 = 0;
 static int g_sim_fail_top_group = 0;
-static struct {{ void *StubPtr; }} Detour_sceVideoOutSetFlipRate = {{ NULL }};
+static uint16_t g_sfr_stub[1] = {{ 0x25FFu }};   /* the hook refuses an empty stub */
+static struct {{ void *StubPtr; }} Detour_sceVideoOutSetFlipRate = {{ g_sfr_stub }};
 
 static int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t attrIdx) {{
     (void)handle;
@@ -786,7 +808,7 @@ int main(void) {{
     return 0;
 }}
 """
-    c_path.write_text(c_source, encoding="utf-8")
+    c_path.write_text(lv.host_text(c_source), encoding="utf-8")   # long is 64 bits on the console
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(
         [
@@ -797,6 +819,8 @@ int main(void) {{
             "-emit-llvm",
             "-I",
             str(ROOT / "overlay"),
+            "-I",
+            str(ROOT / "classic" / "source"),
             "-c",
             str(c_path),
             "-o",

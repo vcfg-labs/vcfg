@@ -5,6 +5,8 @@ import re
 import subprocess
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
 
@@ -66,7 +68,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as d:
         c, exe = pathlib.Path(d) / "t.c", pathlib.Path(d) / "t"
         c.write_text("#include <stdint.h>\n" + K_DEF.group(0) + FN.group(0) + CUT.group(0) + MAIN, encoding="utf-8")
-        subprocess.run(["gcc", "-Wall", "-Werror", "-o", str(exe), str(c)], check=True)
+        subprocess.run(host_cc.cmd("-Wall", "-Werror", "-o", str(exe), str(c)), check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True)
         print(r.stdout, end="")
         assert r.returncode == 0, f"test_mvfb_step failed:\n{r.stdout}{r.stderr}"

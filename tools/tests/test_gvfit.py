@@ -10,7 +10,7 @@ A. gvfit.c against its Python reference (tools/gvcal_offline/gvfit_ref.py) on th
    Exclusion: an excluded decode is not proposed again (px excluded -> nothing; +ndc excluded on NDC y-down -> 'fit').
 B. gvfit_order / gvfit_same: the fitted decode at the current index, the rest in their order without its twin.
 C. gv.c glue (GV_FIT 1, the test_gv_walk / test_gvcache harness): a writer-unknown FLOAT target starts the walk at
-   decode 1/6 'px'; the shadow frames (raw = -uv) go through gv_mvfg_fit -> gvf_tick; the fit switches to '-uv' at
+   decode 1/11 'px'; the shadow frames (raw = -uv) go through gv_mvfg_fit -> gvf_tick; the fit switches to '-uv' at
    index 0 (a new target generation, not counted as a failure, '-uv' moved: still 6 decodes), log + gvw note; a later failure of '-uv'
    moves to 'px' (the old current, index 1) and the fit never names '-uv' again; frames of another generation are
    dropped; a fit that names the current decode changes nothing; a seeded target is not fitted; without gv_wide the
@@ -306,16 +306,16 @@ int main(void)
     fsession(1);
     pm4_rt_t r1[1] = { tso(AX, 7, 1920, 1080, 960) };
     scan_rows(r1, 1);
-    ASSERT(V.ok && V.wide && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 6);
+    ASSERT(V.ok && V.wide && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 11);
     uint32_t gen0 = V.gen, lost0 = V.lost;
     feed(40, 0, 0);
     ASSERT(seen("GVF fit of 1524c80000 (16_16 FLOAT 1920x1080) started"));
     ASSERT(seen("GVF 1524c80000 decided: frames"));
     ASSERT(seen("GVF 1524c80000: the fit names decode '-uv' (flow x = -1920 * raw + 0, y = -1080 * raw + 0): it goes to "
-                "the canvas check now, before decode 1/6 'px'"));
-    ASSERT(V.ok && V.wide && V.addr == AX && V.hyp == 0 && !strcmp(V.dec.name, "-uv") && V.nhyp == 6 && V.gen != gen0);
+                "the canvas check now, before decode 1/11 'px'"));
+    ASSERT(V.ok && V.wide && V.addr == AX && V.hyp == 0 && !strcmp(V.dec.name, "-uv") && V.nhyp == 11 && V.gen != gen0);
     ASSERT(V.lost == lost0 && !g_mvw_next_req);                         /* not a failure of 'px' */
-    ASSERT(seen("GVW velocity target cached: 1524c80000") && seen("decode 1/6 '-uv'"));
+    ASSERT(seen("GVW velocity target cached: 1524c80000") && seen("decode 1/11 '-uv'"));
     { int fitn = 0; for (uint32_t i = g_gvwn.tail; i != g_gvwn.head; i++) fitn += strstr(g_gvwn.line[i % GVW_NOTE_N], "FIT 1524c80000 '-uv'") != 0; ASSERT(fitn == 1); }
     printf("C1 ok\n");
     /* trust is per generation: the new decode needs GV_TRUST_GOOD good checks of its own */
@@ -327,7 +327,7 @@ int main(void)
     mvinv_tick();                                        /* IO thread applies it */
     ASSERT(!V.ok && g_mvw_next_req == AX && !g_mvinv_req);
     mvfg_pick();
-    ASSERT(V.ok && V.hyp == 1 && !strcmp(V.dec.name, "px") && V.nhyp == 6);
+    ASSERT(V.ok && V.hyp == 1 && !strcmp(V.dec.name, "px") && V.nhyp == 11);
     ASSERT(g_gvf.excl != 0u);
     feed(60, 0, 40);
     ASSERT(!seen("the fit names decode '-uv'") && V.hyp == 1 && !strcmp(V.dec.name, "px"));
@@ -354,8 +354,8 @@ int main(void)
     ASSERT(g_gvf_seen == 0 && !g_gvf_box.full);
     uint32_t g1 = V.gen;
     feed(40, 1, 0);
-    ASSERT(seen("GVF 1524c80000: the fit names the current decode 1/6 'px': the canvas check goes on (30 good checks to trust)"));
-    ASSERT(V.gen == g1 && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 6);
+    ASSERT(seen("GVF 1524c80000: the fit names the current decode 1/11 'px': the canvas check goes on (30 good checks to trust)"));
+    ASSERT(V.gen == g1 && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 11);
     printf("C3 ok\n");
     /* C4: without gv_wide the box stays empty; a seeded target is not fitted */
     fsession(0);
@@ -395,7 +395,7 @@ def part_c() -> None:
     for k in ("C1 ok", "C2 ok", "C3 ok", "C4 ok", "C6 ok"):
         assert k in out, out[-3000:]
     n = re.search(r"GVF 1524c80000 decided: frames (\d+)", out).group(1)
-    print(f"C gv.c glue: fit -> '-uv' at index 0 after {n} shadow frames (new generation, not a failure, the list keeps 6 decodes), "
+    print(f"C gv.c glue: fit -> '-uv' at index 0 after {n} shadow frames (new generation, not a failure, the list keeps 11 decodes), "
           "'-uv' failing -> 'px' at index 1, never named again; other generation dropped; agreeing fit keeps the decode; "
           "no gv_wide / seeded: nothing")
 
@@ -487,8 +487,7 @@ def part_e() -> None:
     assert "*gen=4; *scale=1.f; return 1;" in pre
     pre = pre.replace("*gen=4; *scale=1.f; return 1;", "*gen=sim_mgen; *scale=1.f; return 1;")
     pre = pre.replace("static int mvfg_mode=0, mvfg_invalid_calls=0;", "static int mvfg_mode=0, mvfg_invalid_calls=0; static uint32_t sim_mgen=4;")
-    code = tcr.macro('PKT3') + pre + tcr.DESC[tcr.DESC.index('static inline void make_t_ex'):
-                                               tcr.DESC.index('static inline void fill_pcopy8_table')]
+    code = tcr.macro('PKT3') + pre + tcr.T_SRC
     code += tcr.macro('PASS_BARRIER') + tcr.macro('SET_PASS') + E_MAIN
     out = run_c("gvfit_canvas", code)
     assert "E canvas ok" in out, out[-3000:]
@@ -519,8 +518,8 @@ static unsigned io_fn(void *u)
 }
 static int is_dec(const float *d)
 {
-    gvw_dec_t h[GVW_MAXH];
-    int n = gvw_hyps(0, 5u, 7u, 0u, 1920u, 1080u, h, GVW_MAXH);
+    gvw_dec_t h[GVW_MAXH_EXT];
+    int n = gvw_hyps_ext(0, 5u, 7u, 0u, 1920u, 1080u, 1920u, 1080u, h, GVW_MAXH_EXT);
     for (int i = 0; i < n; i++) if (d[0] == h[i].ax && d[1] == h[i].ay && d[2] == h[i].bx && d[3] == h[i].by) return 1;
     return 0;
 }
@@ -568,27 +567,32 @@ def part_f() -> None:
 
 # ---------------------------------------------------------------- D: static
 def part_d() -> None:
+    GVC = load("test_gv_walk").GVC
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
     cl = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     gh = (SRC / "gvfit.h").read_text(encoding="utf-8")
     plan = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     gmv = (ROOT / "classic" / "canvas" / "gmv.py").read_text(encoding="utf-8")
     bld = (ROOT / "classic" / "canvas" / "build.py").read_text(encoding="utf-8")
-    assert "#if CV_TRUST && CV_WIDE && defined(GV_HAS_FIT)" in cl
-    assert "if (cv_mv_spend && cv_mv_wpend) gv_mvfg_fit((const float *)(g_work + CV_O(GMV_STATS)), cv_mv_wpgen);" in cl
+    # the canvas reads gmv_stats once (mst, 3e86c65) for the check, the strict check and the fit
+    assert "const float *mst = (const float *)(g_work + CV_O(GMV_STATS));" in cl
+    hook = re.search(r"#if CV_TRUST && CV_WIDE && defined\(GV_HAS_FIT\)\n\s*if \(cv_mv_spend && cv_mv_wpend\) "
+                     r"gv_mvfg_fit\(mst, cv_mv_wpgen\);", cl)
+    assert hook, "the fit gets the shadow frames of a wide target only"
     assert "#define GV_HAS_FIT 1" in (SRC / "gv.h").read_text(encoding="utf-8")
     assert "#if !defined(GV_FIT) && defined(__PS4__)\n#define GV_FIT 1" in gv
-    assert "if (g_gvwide_fg && g_scan_state != 2) gvf_tick();" in gv
-    assert "return g_gvwide_fg ? 3u + GVW_HMAX : 3u;" in gv
+    assert "if (g_gvwide_fg && g_scan_state != 2) gvf_tick();" in GVC.fn("probe_tick")
+    # (the session limit of drops, 3 + the list length, went with the canvas' session-off: 177e4b2)
     # review R-GC1: one writer of V, bad run per generation, failure names its generation, strict px-scale check
-    k = gv.index("void gv_mvfg_invalid(void)\n{")
-    inv = gv[k:k + 900]
+    inv = GVC.fn("gv_mvfg_invalid")
     assert inv.index("if (!g_mvinv_apply) {") < inv.index("mvw_invalid();") < inv.index("__atomic_add_fetch(&V.gen")
     assert "if (!g_mvinv_apply) { __atomic_store_n(&g_mvinv_req," in inv
-    assert "    mvinv_tick();   // the canvas check failed a target generation" in gv
-    assert "if (cv_mv_pgen != cv_mv_bgen) { cv_mv_bgen = cv_mv_pgen; cv_mv_bad = 0; }" in cl
-    assert "if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k((const float *)(g_work + CV_O(GMV_STATS)), .5f);" in cl
-    assert "gv_mvfg_invalid_gen(cv_mv_pgen);" in cl
+    pt = GVC.fn("probe_tick")
+    assert pt.index("mvinv_tick();") < pt.index("gvf_tick();"), "a failed target generation is dropped before the fit"
+    run = re.search(r"if \(cv_mv_pgen != cv_mv_bgen\) \{([^}]*)\}", cl)
+    assert run and "cv_mv_bgen = cv_mv_pgen;" in run.group(1) and re.search(r"cv_mv_bad = [^;]*\b0u?;", run.group(1))
+    assert "if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);" in cl
+    assert cl.count("gv_mvfg_invalid_gen(cv_mv_pgen);") == len(re.findall(r"\bgv_mvfg_invalid_gen\(", cl)) >= 1
     assert "#define GVF_FREE_FIT 0" in (SRC / "gvfit.c").read_text(encoding="utf-8")
     floats = int(re.search(r"#define GVF_STATS_FLOATS (\d+)u", gh).group(1))
     b1 = int(re.search(r"#define GVF_B1 +(\d+)u", gh).group(1))
@@ -597,11 +601,11 @@ def part_d() -> None:
     assert "('gmv_stats',64*48)" in bld
     assert f"b1 = k.op('add', base, {b1})" in gmv and f"b2 = k.op('add', base, {b2})" in gmv
     # speed3: the own flow is loaded only in the 64 sample cells (own_l under on_grid, phi own), still before the store
-    assert "own_l = [_ldf(k, cf, k.op('add', k.op('shl', i, 2), c)) for c in range(4)]" in gmv
-    assert "k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')" in gmv
-    assert gmv.index("own_l = [_ldf(") < gmv.index("k.store_vector('corrected_flow', i, [ax, ay, bx, by])")
+    own = [m.start() for m in re.finditer(r"own_l = \[(?:_ldf\(k, cf, |k\.read\('corrected_flow', )", gmv)]
+    assert own and "k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')" in gmv
+    assert max(own) < gmv.index("k.store_vector('corrected_flow', i, [ax, ay, bx, by])")
     print("D static: canvas hook in the shadow of a wide target, gmv_stats 3 x 64 x 4 floats (block 1 at 256, block 2 "
-          "at 512), own flow read before gmv_resolve overwrites it, GV_FIT on in the plugin, drop limit + fit decodes")
+          "at 512), own flow read before gmv_resolve overwrites it, GV_FIT on in the plugin")
 
 
 # ---------------------------------------------------------------- G: the NP13 console condition (f1x)
